@@ -1,0 +1,1722 @@
+/**
+ * 浏览器开发预览的 mock 层：模拟 omp RPC 会话与本地 PTY 的最小行为，
+ * 让 pnpm dev 无 Tauri 运行时也能完整浏览 UI。桌面运行时不加载本模块逻辑。
+ */
+type EventPayload = Record<string, unknown>
+type EventHandler = (payload: EventPayload) => void
+
+const mockHandlers = new Map<string, Set<EventHandler>>()
+const timers = new Set<ReturnType<typeof setTimeout>>()
+
+function later(delay: number, fn: () => void): void {
+  const timer = setTimeout(() => {
+    timers.delete(timer)
+    fn()
+  }, delay)
+  timers.add(timer)
+}
+
+function emit(channel: string, payload: EventPayload): void {
+  const set = mockHandlers.get(channel)
+  if (!set) return
+  for (const handler of set) handler(payload)
+}
+
+export function ensureMockChannel(channel: string): void {
+  if (!mockHandlers.has(channel)) mockHandlers.set(channel, new Set())
+}
+
+export function subscribeMock(channel: string, handler: EventHandler): () => void {
+  ensureMockChannel(channel)
+  const set = mockHandlers.get(channel)
+  set?.add(handler)
+  return () => {
+    set?.delete(handler)
+  }
+}
+
+function frame(tabId: string, payload: EventPayload): void {
+  emit('omp-frame', { tabId, frame: JSON.stringify(payload) })
+}
+
+function response(tabId: string, id: unknown, ok: boolean, payload?: EventPayload, error?: string): void {
+  frame(tabId, { type: 'response', id, ok, command: '', ...(payload ? { payload } : {}), ...(error ? { error } : {}) })
+}
+
+/** 预览用房间。开房成功后是它，关掉远程后置 null。 */
+const MOCK_ROOM: EventPayload = { room: 'r1', key: 'k1', url: 'https://relay.example.com/r/r1#k1' }
+
+/**
+ * 远程控制的预览快照。字段名与 Rust 侧 `RemoteSnapshot` 一致——
+ * 注册码 / 自定义验证码是明文回显的（用户自己填的，界面要能核对），
+ * 这份占位数据要能把揭示按钮、自定义码输入框这些交互真实跑起来。
+ */
+const MOCK_REMOTE = {
+  config: {
+    relayUrl: 'wss://relay.example.com/ws',
+    deviceId: 'ompdesktop-preview',
+    deviceSecret: 'preview-enroll-code',
+    enrolled: true,
+    enabled: true,
+    codeMode: 'auto' as string,
+    customCode: '',
+    roomTtlDays: 30,
+    viewOnly: false,
+    enrollId: 'omp-1a2b3c4d',
+  },
+  phase: 'running',
+  // 房间随开关生死（与 Rust 侧 start()/stop() 同口径），所以这里可空
+  link: MOCK_ROOM as EventPayload | null,
+  viewOnly: false,
+  code: '842713',
+  phones: 0,
+  message: '',
+  linkExpiresAt: 0,
+  tabs: [],
+}
+
+function previewRemoteSnapshot(): unknown {
+  // 深拷贝一层：调用方（面板 apply）会改草稿，不该污染这份基准数据
+  return JSON.parse(JSON.stringify(MOCK_REMOTE))
+}
+
+/**
+ * 返回快照并派发 `remote://status`。
+ *
+ * Rust 侧每次状态真变了都会 emit，前端据此实时更新图标与面板；
+ * 预览层不发这个事件的话，页脚手机图标永远不会变色，开关的
+ * 视觉反馈只能靠 2 秒轮询——那条路在浏览器里被 isTauriRuntime 挡掉了。
+ */
+function emitRemoteStatus(): EventPayload {
+  const snapshot = JSON.parse(JSON.stringify(MOCK_REMOTE)) as EventPayload
+  emit('remote://status', snapshot)
+  return snapshot
+}
+
+const MOCK_MODELS: EventPayload[] = [
+  { id: 'glm-5.3-flash:high', provider: 'zhipu-coding-plan', name: 'GLM-5.3 Flash (High)', contextWindow: 200000, reasoning: true },
+  { id: 'claude-sonnet-4-6', provider: 'anthropic', name: 'Claude Sonnet 4.6', contextWindow: 200000, reasoning: true },
+  { id: 'gpt-5.2', provider: 'openai', name: 'GPT-5.2', contextWindow: 400000, reasoning: true },
+]
+
+/** 预览用斜杠命令清单（与真实 available_commands_update 同构，name 不带前导 /） */
+const MOCK_COMMANDS: EventPayload[] = [
+  { name: 'model', aliases: ['models'], description: 'Show current model selection', source: 'builtin' },
+  { name: 'fast', description: 'Toggle priority serving for the current model family', input: { hint: '<on|off|status>' }, source: 'builtin' },
+  { name: 'usage', description: 'Show token usage statistics', source: 'builtin' },
+  { name: 'context', description: 'Show context window usage', source: 'builtin' },
+  {
+    name: 'session',
+    description: 'Show session info',
+    input: { hint: 'info|delete|pin' },
+    subcommands: [
+      { name: 'info', description: 'Show session details' },
+      { name: 'delete', description: 'Delete this session' },
+    ],
+    source: 'builtin',
+  },
+  { name: 'todo', description: 'Show phased todo list', source: 'builtin' },
+  { name: 'compact', description: 'Compact conversation context', input: { hint: '[focus]' }, source: 'builtin' },
+]
+
+/**
+ * 预览用可登出凭据清单（get_logout_accounts）。
+ * 刻意给同一 provider 两条（OAuth + API key）——这正是该功能存在的理由：
+ * 登出粒度是单份凭据，UI 必须先列清单再逐条删。
+ *
+ * 必须可变：删除后要真的从清单里移除，否则预览里点「删除」→ 重新拉取仍原样列出，
+ * 界面看起来像没生效。（同 goalMock / btwMock 的处理。）
+ */
+let logoutAccountsMock: EventPayload[] = [
+  {
+    credentialId: 1,
+    provider: 'anthropic',
+    label: 'Claude Pro',
+    detail: 'argus@example.com',
+    type: 'oauth',
+    active: true,
+  },
+  {
+    credentialId: 2,
+    provider: 'anthropic',
+    label: 'ANTHROPIC_API_KEY',
+    detail: 'sk-ant-…f3a1',
+    type: 'api_key',
+    active: false,
+  },
+]
+
+/** 预览用侧问话题：id → 问题文本（btw 造题后供 get_btw_history 回读，模拟会话内累积） */
+const btwMock = new Map<string, string>()
+
+/**
+ * 预览用目标状态（可变：goal 的 create/pause/resume/drop 要靠它体现生命周期）。
+ * 用 `enabled` 表达暂停——与 omp 实测一致（暂停时 mode 仍是 'active'）。
+ */
+let goalMock: EventPayload | null = null
+
+function makeGoalMock(objective: string, tokenBudget?: number): EventPayload {
+  return {
+    enabled: true,
+    mode: 'active',
+    goal: {
+      id: 'goal-mock-1',
+      objective,
+      status: 'active',
+      ...(tokenBudget ? { tokenBudget } : {}),
+      tokensUsed: 1240,
+      timeUsedSeconds: 185,
+      createdAt: Date.now() - 185_000,
+      updatedAt: Date.now(),
+    },
+  }
+}
+
+/** get_btw_history 的预览数据：把本会话问过的话题按新到旧返回（与 omp 顺序一致） */
+function mockBtwRecords(tabId: string): EventPayload[] {
+  void tabId
+  return [...btwMock.entries()]
+    .reverse()
+    .map(([id, question]) => ({
+      id,
+      question,
+      answer: '这是预览模式下的示例回答：侧问不打断主回合。',
+      status: 'complete',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    }))
+}
+
+/**
+ * 预览用子智能体快照（get_subagents）：一个运行中 + 一个终态，便于验证取消/插话只在前者出现。
+ * 必须可变：取消后要真的翻成终态，否则刷新后仍是 running，看起来像没生效。
+ * 字段名照 omp 契约（agent/status/lastUpdate/progress），不要加 SubagentView 不认识的键。
+ *
+ * 两条都挂 parentToolCallId='t2'：下面的脚本化回答派发的是同一批 task 调用，
+ * 详情面板靠这个键把快照与工具条目对齐（否则走 index 回落，掩盖了真实关联路径）。
+ * progress.recentOutput **倒序**（最新在数组头）是 omp 的原生形态——预览按真形状给，
+ * 解析侧的翻转才有得验。
+ */
+let subagentMocks: EventPayload[] = [
+  {
+    id: 'sub-1',
+    index: 0,
+    agent: 'scout',
+    description: 'SplitPane 布局调查',
+    status: 'running',
+    parentToolCallId: 't2',
+    detached: true,
+    lastUpdate: Date.now() - 12_000,
+    progress: {
+      status: 'running',
+      currentTool: 'grep',
+      currentToolArgs: '{pattern: "splitPane", path: "src/views/**"}',
+      lastIntent: '定位 SplitPane 的宽度来源',
+      recentOutput: [
+        '3 处引用集中在 workbench/index.vue，未发现 CSS 变量参与。',
+        'src/views/workbench/index.vue:2418 定义了 --status-bar-h。',
+        '开始检索 splitPane 相关样式。',
+      ],
+      toolCount: 7,
+      // 引擎墙钟：详情面板的「耗时」用这个，不是父工具的派发耗时
+      durationMs: 42_000,
+    },
+  },
+  {
+    id: 'sub-2',
+    index: 1,
+    agent: 'scout',
+    description: 'SettingsSlider 取值链调查',
+    status: 'completed',
+    parentToolCallId: 't2',
+    detached: true,
+    lastUpdate: Date.now() - 180_000,
+    sessionFile: 'mock-subagent-2.jsonl',
+    progress: {
+      status: 'completed',
+      durationMs: 96_000,
+      recentOutput: ['结论：滑块值经 settings store 单向流入，无副作用。'],
+    },
+  },
+]
+
+/** 预览用状态快照：含 systemPrompt/dumpTools，供上下文容量面板估算分类 */
+const MOCK_STATE: EventPayload = {
+  model: 'glm-5.3-flash:high',
+  thinkingLevel: 'medium',
+  isStreaming: false,
+  sessionId: 'mock-session',
+  sessionName: '预览会话',
+  contextUsage: { tokens: 42000, contextWindow: 200000, percent: 21 },
+  tokensPerSecond: 88,
+  messageCount: 2,
+  systemPrompt: [
+    `你是一个编码代理。\n\n# 工具\n使用 read/write 等工具完成任务。\n\n# 技能\n<skills>\n- demo-skill: 预览用技能示例（mock）\n- release-notes: 生成发布说明\n</skills>\n`,
+    '当前项目：ompDesktop（Tauri + Vue 3）',
+  ],
+  todoPhases: [
+    {
+      name: '预览计划',
+      tasks: [
+        { content: '梳理接口协议与差异点', status: 'completed' },
+        { content: '迁移 /api/wms 桥接与开关', status: 'in_progress' },
+        { content: '重写 generate.js 通用规范', status: 'pending' },
+        { content: '等待后端确认字段', status: 'blocked', blocker: '等 /api/wms 协议定稿' },
+      ],
+    },
+  ],
+  dumpTools: [
+    { name: 'read', description: '读取文件内容', parameters: { type: 'object', properties: { path: { type: 'string' } } } },
+    { name: 'write', description: '写入文件内容', parameters: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } } } },
+    { name: 'task', description: '派发子智能体', parameters: { type: 'object', properties: { prompt: { type: 'string' } } } },
+    { name: 'mcp__example-stdio_read_file', description: 'MCP 文件读取（mock）', parameters: { type: 'object', properties: { path: { type: 'string' } } } },
+    { name: 'mcp__example-stdio_search', description: 'MCP 搜索（mock）', parameters: { type: 'object', properties: { query: { type: 'string' } } } },
+    { name: 'mcp__demo-remote_fetch', description: 'MCP 远程抓取（mock）', parameters: { type: 'object', properties: { url: { type: 'string' } } } },
+  ],
+  // 18.6.3+ 用量限制阶段：预览给一个 wrap-up 样例，验证状态条芯片渲染
+  // slowMode 预览置 true：让「低优先级模式」开关在 Web 预览里可见可点（真实环境由
+  // omp 按当前模型与账号上报，不支持的模型根本不显示）
+  slowModeSupported: true,
+  slowModeEnabled: false,
+  slowModeScope: 'global',
+  autoCompactionEnabled: true,
+  usageLimit: { stage: 'wrap_up', resetsAtSec: Math.floor(Date.now() / 1000) + 5400, extraUsage: false },
+}
+
+/** 预览用会话统计：get_session_stats 同构 */
+const MOCK_SESSION_STATS: EventPayload = {
+  sessionId: 'mock-session',
+  userMessages: 2,
+  assistantMessages: 2,
+  toolCalls: 3,
+  toolResults: 3,
+  totalMessages: 4,
+  tokens: { input: 46000, output: 3200, reasoning: 900, cacheRead: 39000, cacheWrite: 1400, total: 49200 },
+  cost: 0,
+  contextUsage: { tokens: 42000, contextWindow: 200000, percent: 21 },
+}
+
+function scriptedAnswer(tabId: string, promptId: unknown, message: string): void {
+  // 真实 omp 的 start/end 两帧都携带完整 content（transcript 的 user 分支按尾部文本
+  // 去重正是为此）。end 帧只给 {id, role} 的话 partsToText 得到空串，与刚推入的
+  // 非空用户消息对不上 → 预览模式每发一条消息就多一个空的「>」气泡。
+  frame(tabId, { type: 'message_start', promptId, message: { id: 'm-user', role: 'user', content: [{ type: 'text', text: message }] } })
+  frame(tabId, {
+    type: 'message_end',
+    promptId,
+    message: { id: 'm-user', role: 'user', content: [{ type: 'text', text: message }] },
+  })
+  // 计划剧本：消息**明确要计划**才走这条 → 回一条「## 实施计划」停下。
+  // 预览必备——智能计划卡片、待确认徽标、模式联动（自动进 plan / 批准恢复）全靠这条链路。
+  //
+  // 判据收紧为「点名的计划请求」，不是 message.includes('计划')：后者会把
+  // 「这个计划怎么改」「看下 plan.md」这类普通提问也吞成计划，误触发模式切换。
+  // 锚定开头 12 字并要求落在常见请求动词上；确认词本身必须排除——它会原样
+  // 再触发一次计划，模型就永远停在计划等待里。
+  const head = message.trim().slice(0, 12)
+  const asksForPlan = /计划|规划|plan/i.test(head) && /帮我|请|出|来|写|做|给我|先|重新/i.test(head)
+  const isPlanConfirm = /^(按计划执行|Run the plan|执行计划)/i.test(message.trim())
+  if (asksForPlan && !isPlanConfirm) {
+    // 消息 id 按次唯一：同一会话可能先后出多份计划，固定 id 会被 transcript
+    // 的消息归并复用（第二轮的增量拼进第一条），也会让「计划 id 变化」类
+    // 联动（模式自动切换）因 id 相同而短路。
+    const planId = `m-plan-${Date.now()}`
+    // agent_start 先行：与普通剧本同一不变量（回合必以 start 开场，streaming 靠它拉起，
+    // 否则计划流式期间运行指示器是灭的）
+    frame(tabId, { type: 'agent_start' })
+    frame(tabId, { type: 'message_start', message: { id: planId, role: 'assistant' } })
+    const plan =
+      '## 实施计划\n\n- 目标：验证智能计划链路\n- 步骤：出计划 → 停下等确认 → 按计划执行\n- 风险：无（预览模式）\n'
+    for (const [index, chunk] of (plan.match(/[\s\S]{1,24}/g) ?? []).entries()) {
+      later(80 + index * 60, () => frame(tabId, { type: 'message_update', message: { id: planId, role: 'assistant' }, data: { type: 'text_delta', delta: chunk } }))
+    }
+    later(120 + (plan.match(/[\s\S]{1,24}/g) ?? []).length * 60, () => {
+      frame(tabId, { type: 'message_end', message: { id: planId, role: 'assistant', stopReason: 'stop' } })
+      frame(tabId, { type: 'agent_end', isTerminal: true })
+    })
+    return
+  }
+  // 审批剧本：消息点名「审批」→ 发一条引擎形态的工具审批 select（英文原文，
+  // 验证桌面端显示层汉化与选项等宽对齐；引擎 RPC 审批见 pi-coding-agent
+  // tools/approval.ts 的 ui.select(全文, ["Approve","Deny"])）。
+  if (message.includes('审批')) {
+    // agent_start 先行（回合不变量，同普通剧本）；随后补 agent_end 收口——
+    // 否则 prompt() 置位的 awaitingResponse 占位永远不消（预览里「思考中」转圈不熄，
+    // ocr 第三轮审计）。对话框由 extension_ui_request 帧驱动，agent_end 不影响它。
+    frame(tabId, { type: 'agent_start' })
+    later(300, () =>
+      frame(tabId, {
+        type: 'extension_ui_request',
+        id: `ui-approval-${Date.now()}`,
+        kind: 'select',
+        title: 'OMP',
+        message: "Allow tool: bash\nReason: approval mode is 'write' (exec tier requires a prompt)\nCommand: dir /b node_modules\\myui\\dist 2>NUL | findstr /i \"input select\"",
+        options: ['Approve', 'Approve bash for this session', 'Deny'],
+      }),
+    )
+    later(900, () => frame(tabId, { type: 'agent_end', isTerminal: true }))
+    return
+  }
+  // 思考块：验证折叠态的一行摘要（首个有内容行）
+  // agent_start 必须先发：900ms 处的 agent_end 靠它把 streaming 拉起来，
+  // 此前被误删成「只有批量段才 start」——于是普通剧本先终态、后 start 再终态，
+  // 预览里的运行指示器会闪一下再灭。
+  frame(tabId, { type: 'agent_start' })
+  later(60, () => {
+    frame(tabId, { type: 'message_start', message: { id: 'm-assistant', role: 'assistant' } })
+    frame(tabId, { type: 'message_update', message: { id: 'm-assistant' }, data: { type: 'thinking_delta', delta: '先看看工程配置与依赖结构，再决定改哪里' } })
+  })
+  // 相邻两个读取 + 一个编辑：验证读类相邻分组（组行统计）与编辑输出的 diff 着色。
+  // t0 批必须**先完整落定**再起 t1：原先 t1 120ms 就 start、t0 批 140ms 才起，
+  // 消息流里工具顺序变成 t1,t0a,t0b,t0c，相邻读分组在预览里根本组不出来
+  // （ocr 第三轮审计）。现 t0 批 40ms 起、300ms 收完，t1 500ms 才起。
+  later(40, () => {
+    frame(tabId, { type: 'tool_execution_start', id: 't0a', name: 'read', args: '{"path":"vite.config.ts"}' })
+    later(180, () => frame(tabId, { type: 'tool_execution_end', id: 't0a', toolName: 'read', status: 'success', durationMs: 141, result: { content: [{ type: 'text', text: "import { defineConfig } from 'vite'\nexport default defineConfig({})" }] } }))
+    frame(tabId, { type: 'tool_execution_start', id: 't0b', name: 'grep', args: '{"pattern":"version","path":"src"}' })
+    later(220, () => frame(tabId, { type: 'tool_execution_end', id: 't0b', toolName: 'grep', status: 'success', durationMs: 98, result: { content: [{ type: 'text', text: 'package.json\n 5|  "version": "0.13.0"' }] } }))
+    frame(tabId, { type: 'tool_execution_start', id: 't0c', name: 'edit', args: '{"path":"package.json"}' })
+    later(260, () =>
+      frame(tabId, {
+        type: 'tool_execution_end',
+        id: 't0c',
+        toolName: 'edit',
+        status: 'success',
+        durationMs: 58,
+        result: {
+          content: [
+            {
+              type: 'text',
+              text: '--- a/package.json\n+++ b/package.json\n@@ -4,3 +4,4 @@\n   "name": "ompdesktop",\n-  "version": "0.13.0"\n+  "version": "0.14.0",\n+  "private": true\n',
+            },
+          ],
+        },
+      }),
+    )
+  })
+
+  later(500, () => {
+    frame(tabId, { type: 'tool_execution_start', id: 't1', name: 'read', args: '{"path":"package.json"}' })
+    later(200, () => frame(tabId, { type: 'tool_execution_update', id: 't1', partialOutput: '{\n  "name": "ompdesktop",\n  "version": "0.13.0"\n}' }))
+    // 结果里带一张 1×1 PNG（data URL）：预览模式可验证工具卡片的结果图片渲染
+    later(350, () =>
+      frame(tabId, {
+        type: 'tool_execution_end',
+        id: 't1',
+        status: 'success',
+        durationMs: 352,
+        result: {
+          content: [
+            { type: 'text', text: '（预览）已读取文件' },
+            {
+              type: 'image',
+              mimeType: 'image/png',
+              data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==',
+            },
+          ],
+        },
+      }),
+    )
+  })
+  // 回合收口在 t1 收尾（500+350=850ms）之后
+  later(900, () => {
+    frame(tabId, { type: 'message_end', message: { id: 'm-assistant', role: 'assistant', stopReason: 'stop' } })
+    frame(tabId, { type: 'agent_end', isTerminal: true })
+  })
+  // 批量 task 派发（t2）：派发即返回（无 tool_execution_update），真状态只在子智能体快照里。
+  // 预览必备——任务面板的智能体行与详情面板的实时输出都靠这条链路，没有它无从验证。
+  later(1020, () => {
+    frame(tabId, { type: 'agent_start' })
+    frame(tabId, { type: 'message_start', message: { id: 'm-assistant-2', role: 'assistant' } })
+    frame(tabId, {
+      type: 'tool_execution_start',
+      id: 't2',
+      name: 'task',
+      args: JSON.stringify({
+        i: '并行调查两个面板组件',
+        tasks: [
+          { task: '摸清 SplitPane 的宽度与折叠实现', solutionSpace: '只读调查', name: 'SplitPane', agent: 'scout' },
+          { task: '摸清 SettingsSlider 的取值链路', solutionSpace: '只读调查', name: 'SettingsSlider', agent: 'scout' },
+        ],
+      }),
+    })
+    later(300, () => frame(tabId, { type: 'tool_execution_end', id: 't2', status: 'success', durationMs: 268 }))
+    // 派发后快照持续推进：详情面板的「当前活动 + 实时输出」随帧增长
+    later(1200, () =>
+      frame(tabId, {
+        type: 'subagent_progress',
+        payload: {
+          index: 0,
+          agent: 'scout',
+          task: '摸清 SplitPane 的宽度与折叠实现',
+          parentToolCallId: 't2',
+          detached: true,
+          sessionFile: 'mock-subagent.jsonl',
+          progress: {
+            id: 'sub-1',
+            status: 'running',
+            currentTool: 'read',
+            currentToolArgs: '{path: "src/views/workbench/index.vue"}',
+            lastIntent: '核对主副窗口的网格列宽',
+            recentOutput: ['已确认右侧栏宽度由 grid 列宽决定，无独立写死值。', '正在读 workbench/index.vue 的布局段。'],
+          },
+        },
+      }),
+    )
+    later(1250, () => {
+      // 终端详情验证：命令带长参数（清单行会截断、详情窗口要显示完整原文）
+      frame(tabId, {
+        type: 'tool_execution_start',
+        id: 't3',
+        name: 'bash',
+        args: JSON.stringify({
+          command: 'pnpm vitest run tests/omp-side-panel.test.ts tests/omp-agent-runs.test.ts --reporter=verbose',
+          i: '跑面板测试',
+        }),
+      })
+      later(300, () => frame(tabId, { type: 'tool_execution_update', id: 't3', partialOutput: '✓ 右侧详情窗口 (7)\n' }))
+      later(640, () =>
+        frame(tabId, {
+          type: 'tool_execution_end',
+          id: 't3',
+          toolName: 'bash',
+          status: 'success',
+          durationMs: 638,
+          result: { content: [{ type: 'text', text: '✓ 右侧详情窗口 (7)\n✓ 子智能体运行详情面板 (12)\n\n20 passed' }] },
+        }),
+      )
+    })
+    later(2000, () => {
+      frame(tabId, { type: 'message_end', message: { id: 'm-assistant-2', role: 'assistant', stopReason: 'stop' } })
+      frame(tabId, { type: 'agent_end', isTerminal: true })
+    })
+  })
+}
+
+function toBase64(text: string): string {
+  const bytes = new TextEncoder().encode(text)
+  let binary = ''
+  for (const byte of bytes) binary += String.fromCharCode(byte)
+  return btoa(binary)
+}
+
+const ptyActive = new Set<string>()
+
+/** 能力清单 mock（浏览器预览用） */
+const MOCK_CAPABILITIES: EventPayload = {
+  subagents: [
+    { name: 'scout', description: 'Fast read-only scout for exploratory codebase research (mock)', tools: ['read', 'grep', 'glob', 'web_search'], model: '@smol', source: 'bundled', disabled: false },
+    { name: 'task', description: 'General-purpose subagent with full capabilities (mock)', tools: [], model: '@task', source: 'bundled', disabled: false },
+    { name: 'demo-writer', description: '预览用自定义子智能体示例', tools: ['read', 'write'], model: '', source: 'user', disabled: false, filePath: 'C:\\Users\\you\\.omp\\agent\\agents\\demo-writer.md' },
+  ],
+  mcpServers: [
+    { name: 'example-stdio', transport: 'stdio', command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem', '.'], url: null, envKeys: [], enabled: true, source: 'user', filePath: 'C:\\Users\\you\\.omp\\agent\\mcp.json' },
+  ],
+  skills: [
+    { name: 'demo-skill', description: '预览用技能示例（mock）', dir: 'C:\\Users\\you\\.omp\\agent\\skills\\demo-skill', source: 'user', disabled: false },
+  ],
+  commands: [
+    {
+      name: 'review',
+      description: '审查当前分支的改动（mock）',
+      argumentHint: '<path>',
+      path: 'C:\\Users\\you\\.omp\\agent\\commands\\review.md',
+      kind: '',
+      tool: '',
+      source: 'user',
+      extensionId: 'slash-command:review',
+      disabled: false,
+    },
+    {
+      name: 'release-notes',
+      description: '根据暂存条目生成更新日志（mock）',
+      argumentHint: '',
+      path: 'C:\\Users\\you\\.omp\\agent\\commands\\release-notes.md',
+      kind: '',
+      tool: '',
+      source: 'user',
+      extensionId: 'slash-command:release-notes',
+      disabled: false,
+    },
+  ],
+  hooks: [
+    {
+      name: 'bash.sh',
+      description: '',
+      argumentHint: '',
+      path: 'C:\\Users\\you\\.omp\\agent\\hooks\\pre\\bash.sh',
+      kind: 'pre',
+      tool: 'bash',
+      source: 'user',
+      extensionId: 'hook:pre:bash:bash.sh',
+      disabled: false,
+    },
+    {
+      name: '*.sh',
+      description: '',
+      argumentHint: '',
+      path: 'C:\\Users\\you\\.omp\\agent\\hooks\\post\\*.sh',
+      kind: 'post',
+      tool: '*',
+      source: 'user',
+      extensionId: 'hook:post:*:*.sh',
+      disabled: true,
+    },
+  ],
+  tools: [
+    {
+      name: 'jira',
+      description: 'jira custom tool',
+      argumentHint: '',
+      path: 'C:\\Users\\you\\.omp\\agent\\tools\\jira.json',
+      kind: 'json',
+      tool: '',
+      source: 'user',
+      extensionId: 'tool:jira',
+      disabled: false,
+    },
+    {
+      name: 'screenshot',
+      description: 'screenshot custom tool',
+      argumentHint: '',
+      path: 'C:\\Users\\you\\.omp\\agent\\tools\\screenshot\\index.ts',
+      kind: 'dir',
+      tool: '',
+      source: 'project',
+      extensionId: 'tool:screenshot',
+      disabled: false,
+    },
+  ],
+  agentDir: 'C:\\Users\\you\\.omp\\agent',
+  userMcpPath: 'C:\\Users\\you\\.omp\\agent\\mcp.json',
+}
+
+/** 已安装插件 mock（`omp plugin list --json` 同构，浏览器预览用） */
+const MOCK_PLUGINS: EventPayload = {
+  npm: [
+    {
+      name: '@dietrichgebert/ponytail',
+      version: '4.10.0',
+      path: 'C:\\Users\\you\\.omp\\plugins\\node_modules\\@dietrichgebert\\ponytail',
+      description: 'Lazy senior dev mode for AI agents. The best code is the code you never wrote.',
+      enabled: true,
+      enabledFeatures: [],
+      availableFeatures: [],
+      extensionCount: 1,
+      skillCount: 1,
+    },
+    {
+      name: 'demo-toolkit',
+      version: '1.2.0',
+      path: 'C:\\Users\\you\\.omp\\plugins\\node_modules\\demo-toolkit',
+      description: '预览用已禁用插件示例（mock）',
+      enabled: false,
+      enabledFeatures: ['web'],
+      availableFeatures: ['web', 'search'],
+      extensionCount: 2,
+      skillCount: 0,
+    },
+  ],
+  marketplace: [
+    {
+      id: 'agent-sdk-dev@claude-plugins-official',
+      name: 'agent-sdk-dev',
+      marketplace: 'claude-plugins-official',
+      scope: 'user',
+      version: '1.0.0',
+      enabled: true,
+      shadowed: false,
+    },
+  ],
+  error: '',
+}
+
+/** 已配置市场源 mock */
+const MOCK_PLUGIN_MARKETPLACES: EventPayload[] = [
+  {
+    name: 'claude-plugins-official',
+    sourceType: 'github',
+    sourceUri: 'anthropics/claude-plugins-official',
+    catalogPath: 'C:\\Users\\you\\.omp\\plugins\\cache\\marketplaces\\claude-plugins-official\\.claude-plugin\\marketplace.json',
+    updatedAt: '2026-09-19T00:00:00.000Z',
+  },
+]
+
+/** 市场可安装插件 mock（取自官方目录的真实条目，覆盖多种 source 形态） */
+const MOCK_MARKETPLACE_PLUGINS: EventPayload[] = [
+  {
+    id: 'agent-sdk-dev@claude-plugins-official',
+    name: 'agent-sdk-dev',
+    marketplace: 'claude-plugins-official',
+    description: 'Development kit for working with the Claude Agent SDK',
+    version: '',
+    category: 'development',
+    author: 'Anthropic',
+    homepage: 'https://github.com/anthropics/claude-plugins-public',
+    sourceKind: 'path',
+    installed: true,
+  },
+  {
+    id: '42crunch-api-security-testing@claude-plugins-official',
+    name: '42crunch-api-security-testing',
+    marketplace: 'claude-plugins-official',
+    description: 'Automate API security directly in Claude Code with 42Crunch — audit OpenAPI specs, detect OWASP API risks, apply AI-powered fixes.',
+    version: '1.5.5',
+    category: 'security',
+    author: '42Crunch',
+    homepage: 'https://42crunch.com',
+    sourceKind: 'git-subdir',
+    installed: false,
+  },
+  {
+    id: 'adobe-for-creativity@claude-plugins-official',
+    name: 'adobe-for-creativity',
+    marketplace: 'claude-plugins-official',
+    description: "Harness Adobe's creative AI-powered tools to edit images and automate design workflows.",
+    version: '',
+    category: 'design',
+    author: 'Adobe',
+    homepage: 'https://github.com/adobe/skills',
+    sourceKind: 'git-subdir',
+    installed: false,
+  },
+  {
+    id: 'ai-plugins@claude-plugins-official',
+    name: 'ai-plugins',
+    marketplace: 'claude-plugins-official',
+    description: 'Set up endorctl and use Endor Labs to scan and fix security risks across your software supply chain.',
+    version: '',
+    category: 'security',
+    author: '',
+    homepage: '',
+    sourceKind: 'url',
+    installed: false,
+  },
+  {
+    id: 'skill-creator@claude-plugins-official',
+    name: 'skill-creator',
+    marketplace: 'claude-plugins-official',
+    description: 'Scaffold, validate and benchmark new skills (mock 条目)',
+    version: '',
+    category: 'productivity',
+    author: 'Anthropic',
+    homepage: '',
+    sourceKind: 'path',
+    installed: false,
+  },
+]
+
+/** 插件体检 mock */
+const MOCK_PLUGIN_DOCTOR: EventPayload[] = [
+  { name: 'plugins_directory', status: 'ok', message: 'Found at C:\\Users\\you\\.omp\\plugins', fixed: false },
+  { name: 'package_manifest', status: 'ok', message: 'Found', fixed: false },
+  { name: 'node_modules', status: 'ok', message: 'Found', fixed: false },
+  { name: '@dietrichgebert/ponytail', status: 'ok', message: 'v4.10.0 - Lazy senior dev mode for AI agents.', fixed: false },
+]
+
+/** omp 全局配置 mock（浏览器预览用，保存时与 patch 合并回显） */
+const MOCK_OMP_CONFIG: EventPayload = {
+  path: 'C:\\Users\\you\\.omp\\agent\\config.yml',
+  exists: true,
+  raw: 'modelRoles:\n  default: zhipu-coding-plan/glm-5.3-flash:high\nsymbolPreset: nerd\ntheme:\n  dark: titanium\n',
+  rawRevision: 'mockrevision0',
+  modelRoles: { default: 'zhipu-coding-plan/glm-5.3-flash:high' },
+  modelRoleStorage: '',
+  themeDark: 'titanium',
+  themeLight: '',
+  symbolPreset: 'nerd',
+  memoryBackend: 'off',
+  approvalMode: 'yolo',
+  startupQuiet: null,
+  startupShowSplash: null,
+  webSearchOrder: [],
+  webSearchExclude: [],
+  enabledModels: [],
+  projectPath: 'F:\\demo\\.omp\\config.yml',
+  projectExists: false,
+}
+
+/** `omp config list` mock：覆盖各类型与分组，足够验证全量设置浏览器的渲染与保存 */
+let MOCK_OMP_ENTRIES: EventPayload[] = [
+  { key: 'theme.dark', tab: 'appearance', kind: 'string', options: [], value: 'titanium', set: true, redacted: false },
+  { key: 'theme.light', tab: 'appearance', kind: 'string', options: [], value: '', set: false, redacted: false },
+  { key: 'symbolPreset', tab: 'appearance', kind: 'enum', options: ['unicode', 'nerd', 'ascii'], value: 'nerd', set: true, redacted: false },
+  { key: 'colorBlindMode', tab: 'appearance', kind: 'boolean', options: [], value: 'false', set: true, redacted: false },
+  { key: 'display.showTokenUsage', tab: 'appearance', kind: 'boolean', options: [], value: '', set: false, redacted: false },
+  { key: 'tui.maxInlineImages', tab: 'appearance', kind: 'number', options: [], value: '8', set: true, redacted: false },
+  { key: 'statusLine.leftSegments', tab: 'appearance', kind: 'array', options: [], value: '["vim","model"]', set: true, redacted: false },
+  { key: 'edit.mode', tab: 'files', kind: 'enum', options: ['apply_patch', 'hashline', 'patch', 'replace', 'sloppy'], value: 'hashline', set: true, redacted: false },
+  { key: 'edit.fuzzyThreshold', tab: 'files', kind: 'number', options: [], value: '0.95', set: true, redacted: false },
+  { key: 'modelRoles', tab: 'internal', kind: 'record', options: [], value: '{"default":"zhipu-coding-plan/glm-5.3-flash:high"}', set: true, redacted: false },
+  { key: 'tools.approvalMode', tab: 'interaction', kind: 'enum', options: ['always-ask', 'write', 'yolo'], value: 'yolo', set: true, redacted: false },
+  { key: 'providers.webSearchOrder', tab: 'providers', kind: 'array', options: [], value: '[]', set: true, redacted: false },
+  { key: 'images.urls.credentials', tab: 'internal', kind: 'record', options: [], value: '', set: true, redacted: true },
+]
+
+/**
+ * 模型管理 mock：自定义供应商（models.yml）+ omp 目录元数据。
+ * 第二个供应商故意与目录里的 `zhipu-coding-plan` 撞名且只留一个模型——
+ * 这是 omp 合并语义的真实形态（同名替换、其余保留），预览要能看到「目录另有的模型」。
+ */
+const MOCK_CUSTOM_PROVIDERS = [
+  {
+    id: 'my-gateway',
+    baseUrl: 'https://gateway.example.com/v1',
+    apiKey: '',
+    api: 'openai-completions',
+    authHeader: false,
+    models: [
+      { id: 'deepseek-chat', name: 'DeepSeek Chat', contextWindow: 131072, maxTokens: 8192, reasoning: false, input: ['text'], supportsTools: true },
+    ],
+  },
+  {
+    id: 'zhipu-coding-plan',
+    alias: '智谱',
+    baseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4',
+    apiKey: '',
+    api: 'openai-completions',
+    authHeader: true,
+    models: [
+      { id: 'glm-5.3-flash', name: 'GLM-5.3 Flash', contextWindow: 200000, maxTokens: 128000, reasoning: true, input: ['text', 'image'], supportsTools: true },
+    ],
+  },
+  {
+    id: 'minimax',
+    alias: 'MiniMax',
+    baseUrl: 'https://api.minimaxi.com/v1',
+    apiKey: '',
+    api: 'openai-completions',
+    authHeader: true,
+    models: [
+      { id: 'MiniMax-M3', name: 'MiniMax M3', contextWindow: 1000000, maxTokens: 128000, reasoning: true, input: ['text', 'image'], supportsTools: true },
+    ],
+  },
+]
+
+const MOCK_CATALOG_MODELS = [
+  { provider: 'zhipu-coding-plan', id: 'glm-5.3-flash', selector: 'zhipu-coding-plan/glm-5.3-flash', name: 'GLM-5.3 Flash', contextWindow: 200000, maxTokens: 128000, reasoning: true, input: ['text', 'image'] },
+  { provider: 'zhipu-coding-plan', id: 'glm-4.5', selector: 'zhipu-coding-plan/glm-4.5', name: 'GLM-4.5', contextWindow: 131072, maxTokens: 98304, reasoning: true, input: ['text'] },
+  { provider: 'anthropic', id: 'claude-sonnet-4-6', selector: 'anthropic/claude-sonnet-4-6', name: 'Claude Sonnet 4.6', contextWindow: 200000, maxTokens: 64000, reasoning: true, input: ['text', 'image'] },
+  { provider: 'minimax', id: 'MiniMax-M3', selector: 'minimax/MiniMax-M3', name: 'MiniMax M3', contextWindow: 1000000, maxTokens: 128000, reasoning: true, input: ['text', 'image'] },
+]
+
+/** 预览用用量统计：近 120 天 × 4 模型 × 3 供应商 × 3 项目的确定性伪随机数据 */
+function buildMockUsageStats(): EventPayload {
+  // 线性同余伪随机：同一进程内结果稳定，刷新面板不会跳数
+  let seed = 20260920
+  const rnd = () => {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return seed / 2147483648
+  }
+  const models: Array<[string, string]> = [
+    ['glm-5.3-flash', 'zhipu-coding-plan'],
+    ['glm-5.3', 'zhipu-coding-plan'],
+    ['claude-sonnet-4-6', 'anthropic'],
+    ['gpt-5.2', 'openai'],
+  ]
+  const projects = ['F:\\projects\\ompDesktop', 'F:\\work\\data-pipeline', 'C:\\Users\\demo\\scratch']
+  const buckets: EventPayload[] = []
+  const sessions: EventPayload[] = []
+  const today = new Date()
+  today.setHours(12, 0, 0, 0)
+
+  for (let back = 119; back >= 0; back--) {
+    const day = new Date(today)
+    day.setDate(day.getDate() - back)
+    const date = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, '0')}-${String(day.getDate()).padStart(2, '0')}`
+    // 工作日活跃度高、周末明显回落，趋势图才有形状
+    const weekend = day.getDay() === 0 || day.getDay() === 6
+    const rounds = Math.round(rnd() * (weekend ? 3 : 9)) + (weekend ? 0 : 1)
+    if (rounds === 0) continue
+    let dayTotal = 0
+    for (let i = 0; i < rounds; i++) {
+      const [model, provider] = models[Math.floor(rnd() * models.length)]
+      const project = projects[Math.floor(rnd() * projects.length)]
+      const input = Math.round(400 + rnd() * 24_000)
+      const output = Math.round(120 + rnd() * 6_000)
+      const cacheRead = Math.round(rnd() * 96_000)
+      const cacheWrite = Math.round(rnd() * 4_000)
+      const total = input + output + cacheRead + cacheWrite
+      dayTotal += total
+      buckets.push({
+        date,
+        model,
+        provider,
+        project,
+        input,
+        output,
+        cacheRead,
+        cacheWrite,
+        reasoning: Math.round(output * 0.35),
+        total,
+        cost: Number((total / 1_000_000 * 2.4).toFixed(4)),
+        messages: 1 + Math.round(rnd() * 6),
+      })
+    }
+    const started = new Date(day)
+    started.setHours(9, Math.round(rnd() * 50), 0, 0)
+    sessions.push({
+      id: `mock-${date}-${back}`,
+      project: projects[Math.floor(rnd() * projects.length)],
+      date,
+      startedAt: started.getTime(),
+      endedAt: started.getTime() + Math.round((10 + rnd() * 240) * 60_000),
+      durationMs: Math.round((10 + rnd() * 240) * 60_000),
+      total: dayTotal,
+      messages: rounds,
+    })
+  }
+  const dates = buckets.map((bucket) => String(bucket.date)).sort()
+  return { buckets, sessions, firstDate: dates[0] ?? '', lastDate: dates[dates.length - 1] ?? '' }
+}
+
+const MOCK_WORKFLOW_SAVED: EventPayload[] = [
+  {
+    id: 'release-review',
+    scope: 'project',
+    name: 'Release review',
+    description: '并行审查实现、测试与发布风险，再汇总报告。',
+    source: 'project',
+    path: 'F:\\demo\\.omp\\workflows\\release-review.json',
+    readable: true,
+    definition: {
+      id: 'release-review',
+      schemaVersion: 1,
+      name: 'Release review',
+      description: '并行审查实现、测试与发布风险，再汇总报告。',
+      parameters: { focus: { type: 'string', description: '要重点检查的目录', default: 'src' } },
+      steps: [
+        { id: 'code', name: 'Code review', kind: 'agent', dependsOn: [], prompt: 'Review {{focus}} for correctness.', agent: 'security-reviewer' },
+        { id: 'tests', name: 'Test review', kind: 'agent', dependsOn: [], prompt: 'Review tests for {{focus}}.' },
+        { id: 'summary', name: 'Summary', kind: 'report', dependsOn: ['code', 'tests'] },
+      ],
+    },
+  },
+]
+
+let MOCK_WORKFLOW_RUNS: EventPayload[] = [
+  {
+    schemaVersion: 1,
+    runId: 'mock-run-1',
+    definitionId: 'release-review',
+    cwd: 'F:\\demo',
+    status: 'completed',
+    createdAt: 1758700000000,
+    updatedAt: 1758700060000,
+    sequence: 9,
+    generation: 1,
+    resumedFrom: null,
+    definition: {
+      id: 'release-review',
+      schemaVersion: 1,
+      name: 'Release review',
+      description: '并行审查实现、测试与发布风险，再汇总报告。',
+      parameters: { focus: { type: 'string', default: 'src' } },
+      steps: [
+        { id: 'code', name: 'Code review', kind: 'agent', dependsOn: [], prompt: 'Review {{param.focus}} for correctness.', agent: 'security-reviewer' },
+        { id: 'tests', name: 'Test review', kind: 'agent', dependsOn: [], prompt: 'Review tests for {{param.focus}}.' },
+        { id: 'summary', name: 'Summary', kind: 'report', dependsOn: ['code', 'tests'] },
+      ],
+    },
+    args: { focus: 'src' },
+    runtimeOptions: { excludedTools: [] },
+    steps: [
+      { id: 'code', kind: 'agent', status: 'completed', dependsOn: [], output: 'No blocking issue found.', attempts: 1, actorId: 'workflow-actor:mock-run-1:code' },
+      { id: 'tests', kind: 'agent', status: 'completed', dependsOn: [], output: 'Coverage gaps are documented.', attempts: 1, actorId: 'workflow-actor:mock-run-1:tests' },
+      { id: 'summary', kind: 'report', status: 'completed', dependsOn: ['code', 'tests'], output: { stepId: 'summary' }, attempts: 0 },
+    ],
+    reports: [{ stepId: 'summary', dependencies: {} }],
+    artifacts: [],
+    questions: [],
+  },
+]
+
+/** 面板反复刷新时复用同一份 mock，避免数字每次重算 */
+let mockUsageCache: EventPayload | null = null
+
+/** 代理配置的内存镜像（预览模式没有 Rust 侧的 network-proxy.json） */
+let mockProxySettings = {
+  enabled: false,
+  scheme: 'http',
+  host: '',
+  port: 8080,
+  username: '',
+  password: '',
+}
+
+export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promise<T> {
+  const tabId = String(args.tabId ?? '')
+  switch (cmd) {
+    case 'agent_start': {
+      later(100, () => frame(tabId, { type: 'ready', protocolVersion: 1 }))
+      later(150, () => frame(tabId, { type: 'session_info_update', sessionId: 'mock-session', sessionName: '预览会话' }))
+      later(180, () => frame(tabId, { type: 'available_commands_update', commands: MOCK_COMMANDS }))
+      return undefined as T
+    }
+    case 'agent_send': {
+      let parsed: EventPayload = {}
+      try {
+        parsed = JSON.parse(String(args.line ?? '{}')) as EventPayload
+      } catch {
+        parsed = {}
+      }
+      const id = parsed.id
+      switch (parsed.type) {
+        case 'get_state':
+          // goal 随会话状态一起回传（含 null：键存在才让前端知道「确实没有目标」）
+          later(30, () => response(tabId, id, true, { state: { ...MOCK_STATE, goal: goalMock } }))
+          break
+        case 'get_session_stats':
+          later(30, () => response(tabId, id, true, MOCK_SESSION_STATS))
+          break
+        case 'get_available_models':
+          later(30, () => response(tabId, id, true, { models: MOCK_MODELS, defaultId: 'glm-5.3-flash:high' }))
+          break
+        case 'get_available_commands':
+          later(30, () => response(tabId, id, true, { commands: MOCK_COMMANDS }))
+          break
+        case 'get_messages_page':
+          later(30, () => response(tabId, id, true, { messages: [], totalMessages: 0 }))
+          break
+        case 'prompt': {
+          const message = String(parsed.message ?? '')
+          const name = /^\/(\S+)/.exec(message.trim())?.[1] ?? ''
+          if (name) {
+            // 本地斜杠命令：只回 command_output，不起 agent 回合（与 omp 一致）
+            later(40, () => frame(tabId, { type: 'command_output', text: `（预览模式）/${name} 的本地输出示例\nSession: mock-session\nCWD: F:\\demo` }))
+            later(60, () => response(tabId, id, true, { agentInvoked: false }))
+            break
+          }
+          later(50, () => scriptedAnswer(tabId, id, message))
+          later(60, () => response(tabId, id, true))
+          break
+        }
+        case 'get_login_providers':
+          later(30, () =>
+            response(tabId, id, true, {
+              providers: [
+                { id: 'anthropic', name: 'Claude Pro', available: true, authenticated: true },
+                { id: 'openai-codex', name: 'ChatGPT Codex', available: true, authenticated: false },
+                { id: 'github-copilot', name: 'GitHub Copilot', available: false, authenticated: false },
+              ],
+            }),
+          )
+          break
+        case 'get_logout_accounts':
+          later(30, () => response(tabId, id, true, { accounts: logoutAccountsMock }))
+          break
+        case 'logout': {
+          // 真的从清单里移除：否则预览里删除后重拉还是原样，看不出功能是否生效
+          const removed = typeof parsed.credentialId === 'number' ? parsed.credentialId : 0
+          logoutAccountsMock = logoutAccountsMock.filter((account) => account.credentialId !== removed)
+          later(40, () => response(tabId, id, true, {}))
+          break
+        }
+        case 'get_subagents':
+          later(30, () => response(tabId, id, true, { subagents: subagentMocks }))
+          break
+        case 'get_subagent_messages':
+          // 子智能体转录：没有它 SubagentPanel 会因字节游标校验失败而常驻报错
+          later(30, () =>
+            response(tabId, id, true, {
+              sessionFile: 'mock-subagent.jsonl',
+              fromByte: 0,
+              nextByte: 0,
+              reset: false,
+              messages: [
+                { id: 'sub-m1', role: 'user', content: '（预览模式）子智能体的任务描述' },
+                { id: 'sub-m2', role: 'assistant', content: '（预览模式）子智能体的执行说明。' },
+              ],
+            }),
+          )
+          break
+        case 'cancel_subagent': {
+          // 取消要把对应行真的改成终态：否则面板刷新后它还是 running，看不出效果
+          const targetId = typeof parsed.subagentId === 'string' ? parsed.subagentId : ''
+          subagentMocks = subagentMocks.map((item) =>
+            item.id === targetId ? { ...item, status: 'aborted', lastUpdate: Date.now() } : item,
+          )
+          later(40, () => response(tabId, id, true, { cancelled: Boolean(targetId) }))
+          break
+        }
+        case 'steer_subagent':
+          later(40, () => response(tabId, id, true, {}))
+          break
+        case 'set_ask_dialog':
+          later(30, () => response(tabId, id, true, { enabled: true }))
+          break
+        case 'set_event_filter':
+          // 白名单命令：回显 omp 实际生效的清单（客户端会忽略内容，这里只求形状一致）
+          later(30, () => response(tabId, id, true, { events: parsed.events ?? null, messageUpdates: parsed.messageUpdates ?? 'full' }))
+          break
+        case 'fork':
+          // 预览模式不分叉文件：回 cancelled=true 让 UI 走「omp 未执行」的非破坏分支
+          later(40, () => response(tabId, id, true, { cancelled: true }))
+          break
+        case 'get_btw_history':
+          later(30, () => response(tabId, id, true, { records: mockBtwRecords(tabId) }))
+          break
+        case 'btw': {
+          // 造一个话题并流式吐几段回答，便于验证增量归并与状态切换
+          const question = String(parsed.question ?? '（空问题）')
+          const recordId = typeof parsed.recordId === 'string' && parsed.recordId ? parsed.recordId : 'btw-mock-1'
+          btwMock.set(recordId, question)
+          later(40, () =>
+            frame(tabId, {
+              type: 'btw_record',
+              record: { id: recordId, question, answer: '', status: 'running', createdAt: Date.now(), updatedAt: Date.now() },
+            }),
+          )
+          const parts = ['这是预览模式下的', '示例回答：', '侧问不打断主回合。']
+          parts.forEach((part, index) => {
+            later(160 + index * 120, () => frame(tabId, { type: 'btw_delta', recordId, delta: part }))
+          })
+          later(160 + parts.length * 120, () =>
+            frame(tabId, {
+              type: 'btw_record',
+              record: {
+                id: recordId,
+                question,
+                answer: parts.join(''),
+                status: 'complete',
+                createdAt: Date.now(),
+                updatedAt: Date.now(),
+              },
+            }),
+          )
+          later(60, () => response(tabId, id, true, { record: { id: recordId, question, answer: '', status: 'running' } }))
+          break
+        }
+        case 'btw_cancel':
+          later(40, () => response(tabId, id, true, { cancelled: false }))
+          break
+        case 'goal': {
+          const op = String(parsed.op ?? 'get')
+          const payload = goalMock ? (goalMock.goal as EventPayload) : null
+          if (op === 'create') {
+            const objective = String(parsed.objective ?? '')
+            if (!objective) {
+              later(30, () => response(tabId, id, false, undefined, 'objective is required when op=create'))
+              break
+            }
+            const budget = typeof parsed.token_budget === 'number' ? parsed.token_budget : undefined
+            goalMock = makeGoalMock(objective, budget)
+          } else if (op === 'pause' && payload) {
+            // 暂停：enabled=false，mode 仍为 active（与 omp 实测一致）
+            goalMock = { ...goalMock, enabled: false, goal: { ...payload, status: 'paused' } }
+          } else if (op === 'resume' && payload) {
+            goalMock = { ...goalMock, enabled: true, goal: { ...payload, status: 'active' } }
+          } else if (op === 'drop') {
+            goalMock = null
+          }
+          // 与 omp 一致：无目标时 goal/state 双 null；有目标时 state 内嵌 enabled/mode/goal
+          later(30, () =>
+            response(tabId, id, true, goalMock ? { goal: goalMock.goal, state: goalMock } : { goal: null, state: null }),
+          )
+          break
+        }
+        case 'bash':
+          later(60, () => response(tabId, id, true, { output: '（预览模式）命令输出省略' }))
+          break
+        // 三个开关类命令：把预览态回写成 omp 的真实响应形状（set_auto_compaction /
+        // abort_retry 只回 { command }，set_slow_mode 回生效后的 enabled），
+        // 好让「点开关 → 乐观值被服务端值校正」这条路径在预览里也走一遍。
+        // 参数一律读 parsed（本 switch 按 parsed.type 分派，RPC 载荷在 parsed 里；
+        // args 只有 {tabId, line}，读它恒得 undefined）。
+        case 'set_slow_mode': {
+          const enabled = parsed.enabled === true
+          MOCK_STATE.slowModeEnabled = enabled
+          later(30, () => response(tabId, id, true, { enabled }))
+          break
+        }
+        case 'set_auto_compaction': {
+          const enabled = parsed.enabled === true
+          MOCK_STATE.autoCompactionEnabled = enabled
+          later(30, () => response(tabId, id, true))
+          break
+        }
+        case 'abort_retry':
+          // 与真实 omp 同形：取消会引来一条 success:false + "Retry cancelled"
+          later(40, () => frame(tabId, { type: 'auto_retry_end', success: false, attempt: 1, finalError: 'Retry cancelled' }))
+          later(60, () => response(tabId, id, true))
+          break
+        default:
+          later(30, () => response(tabId, id, true))
+      }
+      return undefined as T
+    }
+    case 'agent_stop':
+      later(30, () => emit('omp-exit', { tabId, code: 0 }))
+      return undefined as T
+    case 'pty_start': {
+      ptyActive.add(tabId)
+      later(80, () => emit('pty-output', { tabId, data: toBase64('OMP Desktop 预览终端（mock）\r\n') }))
+      later(160, () => emit('pty-output', { tabId, data: toBase64('PS C:\\> ') }))
+      return undefined as T
+    }
+    case 'pty_input': {
+      if (!ptyActive.has(tabId)) return undefined as T
+      const data = String(args.data ?? '')
+      if (data.includes('\r')) {
+        emit('pty-output', { tabId, data: toBase64('\r\n（预览模式）本地终端需要 Tauri 桌面壳。\r\nPS C:\\> ') })
+      } else {
+        emit('pty-output', { tabId, data: toBase64(data) })
+      }
+      return undefined as T
+    }
+    case 'pty_resize':
+    case 'pty_stop':
+      ptyActive.delete(tabId)
+      return undefined as T
+    case 'get_usage_stats': {
+      // 预览模式没有会话文件：返回确定性伪随机数据，完整驱动统计面板
+      mockUsageCache ??= buildMockUsageStats()
+      return mockUsageCache as T
+    }
+    case 'app_perf_snapshot': {
+      // 预览模式没有真实进程树：给一组稳定的假数据，让页脚展示能走通
+      return {
+        available: true,
+        cpuPercent: 3.5,
+        workingSetBytes: 2327 * 1024 * 1024,
+        commitBytes: 7217 * 1024 * 1024,
+        processCount: 162,
+        categories: [
+          { category: 'engine', processCount: 12, workingSetBytes: 1180 * 1024 * 1024 },
+          { category: 'userTool', processCount: 80, workingSetBytes: 640 * 1024 * 1024 },
+          { category: 'ui', processCount: 7, workingSetBytes: 260 * 1024 * 1024 },
+          { category: 'mcp', processCount: 15, workingSetBytes: 247 * 1024 * 1024 },
+        ],
+        top: [
+          { name: 'bun.exe', workingSetBytes: 241 * 1024 * 1024, commitBytes: 959 * 1024 * 1024, category: 'engine' },
+          { name: 'msedgewebview2.exe', workingSetBytes: 260 * 1024 * 1024, commitBytes: 279 * 1024 * 1024, category: 'ui' },
+          { name: 'node.exe', workingSetBytes: 318 * 1024 * 1024, commitBytes: 340 * 1024 * 1024, category: 'userTool' },
+          { name: 'node.exe', workingSetBytes: 125 * 1024 * 1024, commitBytes: 130 * 1024 * 1024, category: 'mcp' },
+        ],
+      } as T
+    }
+    case 'save_transcript_output': {
+      const text = String(args.text ?? '')
+      const folder = 'C:\\Users\\you\\AppData\\Local\\com.argustang.ompdesktop\\transcript-outputs'
+      const format = (() => {
+        try {
+          const value = JSON.parse(text) as unknown
+          return value && typeof value === 'object' ? 'json' : 'text'
+        } catch {
+          return 'text'
+        }
+      })()
+      return {
+        path: `${folder}\\preview-tool-output.${format === 'json' ? 'json' : 'txt'}`,
+        folder,
+        bytes: new TextEncoder().encode(text).length,
+        lines: text ? text.split(/\r\n|\r|\n/).length : 0,
+        format,
+      } as T
+    }
+    case 'list_sessions':
+      return [
+        { id: 'mock-0001', title: '预览历史会话 A', cwd: 'F:\\demo', file: '', timestamp: '2026-09-14T10-00-00Z', modified: 1757900000, size: 1024 },
+        { id: 'mock-0002', title: '预览历史会话 B', cwd: 'F:\\demo', file: '', timestamp: '2026-09-13T09-00-00Z', modified: 1757800000, size: 2048 },
+      ] as T
+    case 'delete_sessions':
+      // 预览模式没有真实会话文件，模拟全部删除成功
+      return Array.isArray(args.files) ? (args.files.length as T) : (0 as T)
+    case 'open_in_app':
+      // 预览模式没有真实文件系统：调用方已做预览拦截，这里兜底静默成功
+      return undefined as T
+    case 'open_url':
+      // 预览模式不真的开浏览器：静默成功
+      return undefined as T
+    case 'read_image_file':
+      // 预览模式没有真实文件系统：给一段占位 base64，输入栏仍能挂出缩略图与预览
+      return ['cHJldmlldy1tb2NrLWltYWdl', 'image/png'] as unknown as T
+    case 'zai_oauth_start':
+      // 预览模式不联网：给一个占位授权页（前端照样会走「开浏览器 → 轮询」的状态机）
+      return { authorizeUrl: 'https://bigmodel.cn/preview-oauth' } as T
+    case 'zai_oauth_poll':
+      // 预览模式不联网：恒 pending，前端会在超时后提示重试（与真实未授权时同形）
+      return { status: 'pending', account: '', plans: [] } as T
+    case 'zai_auth_status':
+      // 预览模式不联网：报「尚未登录」，让状态行展示 none 态
+      return { state: 'none', account: '', capturedAt: '', plans: 0 } as T
+    case 'zcode_proxy_info':
+      // 预览模式没有真实转发器：给一个占位端口与令牌，让「走本地转发器」的
+      // 通道（ZCode 套餐 / MiniMax Code）能正常保存，不会被「转发器不可用」拦下
+      return { port: 48770, token: 'preview-proxy-token' } as T
+    case 'list_provider_models':
+      // 预览模式不联网：返回一组模拟模型 id，便于看「拉取模型」交互
+      return {
+        ok: true,
+        message: '预览：3 个模型',
+        models: ['preview-chat', 'preview-reasoner', 'preview-vision'],
+      } as T
+    case 'lookup_model_metadata': {
+      // 预览模式不联网：给出部分命中 + 一条未命中，便于看「已识别 n/m」两种态
+      const ids = Array.isArray(args.ids) ? (args.ids as string[]) : []
+      const known: Record<string, Record<string, unknown>> = {
+        'preview-chat': { matched: true, contextLength: 131_072, outputLength: 32_768, images: false, reasoning: false },
+        'preview-vision': { matched: true, contextLength: 200_000, outputLength: 64_000, images: true, reasoning: true },
+      }
+      return {
+        fetched: true,
+        savedAt: Date.now(),
+        models: ids.map((id) => [id, known[id] ?? { matched: false }]),
+      } as T
+    }
+    case 'openrouter_catalog_status':
+      // 预览模式：报告一份「已就绪」的目录状态
+      return { fetched: true, savedAt: Date.now(), count: 446, stale: false } as T
+    case 'download_app_update': {
+      // 预览模式不联网：按固定节奏假下载并发进度事件，便于完整走一遍更新交互
+      const total = 5_700_000
+      let downloaded = 0
+      return new Promise<string>((resolve) => {
+        const step = (): void => {
+          downloaded = Math.min(total, downloaded + Math.round(total / 12))
+          emit('app-update://progress', { downloaded, total })
+          if (downloaded < total) later(180, step)
+          else resolve('C:\\Users\\you\\AppData\\Roaming\\com.argustang.ompdesktop\\omp-update-setup.exe')
+        }
+        later(180, step)
+      }) as Promise<T>
+    }
+    case 'install_app_update':
+      // 预览模式不落盘、不退出应用：直接按成功回执（真实安装必然退出进程）
+      return undefined as T
+    case 'app_log_dir':
+      return 'C:\\Users\\you\\AppData\\Local\\com.argustang.ompdesktop\\logs' as T
+    case 'app_log_settings':
+      return { retentionDays: 7, minRetentionDays: 1, maxRetentionDays: 365 } as T
+    case 'set_log_retention':
+      // 预览模式不落盘：按回执原样返回，切换后设置页仍能回显
+      return { retentionDays: Number(args.days ?? 7), minRetentionDays: 1, maxRetentionDays: 365 } as T
+    case 'app_log_tail':
+      // 预览模式拿不到真实日志：给一段占位文本，保留「能复制」的交互链路
+      return {
+        text: '[预览模式] 此处为应用日志尾部占位内容。\\n浏览器预览（pnpm dev）不落盘日志，桌面端才会写入 app.log。',
+        truncated: false,
+        retentionDays: 7,
+      } as T
+    /* ---------- 远程控制：预览模式没有真 relay，但界面要能完整浏览与验排版 ---------- */
+    case 'remote_snapshot':
+      return previewRemoteSnapshot() as T
+    case 'remote_update_config': {
+      // 预览模式不落盘：把 patch 合并回内存快照，「保存后回显」体验与真实一致
+      const patch = (args ?? {}) as EventPayload
+      if (typeof patch.relayUrl === 'string') MOCK_REMOTE.config.relayUrl = patch.relayUrl
+      if (typeof patch.deviceSecret === 'string') MOCK_REMOTE.config.deviceSecret = patch.deviceSecret
+      if (typeof patch.enrollId === 'string') MOCK_REMOTE.config.enrollId = patch.enrollId
+      if (typeof patch.roomTtlDays === 'number') MOCK_REMOTE.config.roomTtlDays = patch.roomTtlDays
+      if (typeof patch.viewOnly === 'boolean') MOCK_REMOTE.config.viewOnly = patch.viewOnly
+      MOCK_REMOTE.config.enrolled = MOCK_REMOTE.config.deviceSecret.trim().length > 0
+      return emitRemoteStatus() as T
+    }
+    case 'remote_set_enabled':
+      // 房间随开关生死：与 Rust 侧 start()/stop() 同口径。关掉时销毁、
+      // 开启时重建——否则预览里会出现「开关是开的但房间不在」的空态。
+      MOCK_REMOTE.config.enabled = args.enabled === true
+      MOCK_REMOTE.phase = MOCK_REMOTE.config.enabled ? 'running' : 'idle'
+      MOCK_REMOTE.link = MOCK_REMOTE.config.enabled ? MOCK_ROOM : null
+      return emitRemoteStatus() as T
+    case 'remote_set_code': {
+      MOCK_REMOTE.config.codeMode = args.mode as 'auto' | 'custom'
+      if (typeof args.customCode === 'string') MOCK_REMOTE.config.customCode = args.customCode
+      MOCK_REMOTE.code = MOCK_REMOTE.config.codeMode === 'custom' ? MOCK_REMOTE.config.customCode : '842713'
+      return emitRemoteStatus() as T
+    }
+    case 'remote_refresh':
+      MOCK_REMOTE.link = { ...MOCK_ROOM }
+      return emitRemoteStatus() as T
+    case 'remote_reset_enrollment':
+      MOCK_REMOTE.config.enrolled = false
+      return emitRemoteStatus() as T
+    case 'read_omp_config':
+      return MOCK_OMP_CONFIG as T
+    case 'save_omp_config': {
+      // 预览模式不落盘：把 patch 合并回快照，保证表单「保存后回显」体验一致
+      const patch = (args.patch ?? {}) as EventPayload
+      return { ...MOCK_OMP_CONFIG, ...patch, exists: true } as T
+    }
+    case 'write_omp_config_raw':
+      return { ...MOCK_OMP_CONFIG, raw: String(args.raw ?? ''), exists: true } as T
+    case 'list_omp_config_entries':
+      return [...MOCK_OMP_ENTRIES] as T
+    case 'save_omp_config_entries': {
+      const patches = (Array.isArray(args.entries) ? args.entries : []) as EventPayload[]
+      MOCK_OMP_ENTRIES = MOCK_OMP_ENTRIES.map((entry) => {
+        const next = patches.find((patch) => patch?.key === entry.key)
+        if (!next) return entry
+        const value = String(next.value ?? '')
+        return { ...entry, value, set: value !== '' } as EventPayload
+      })
+      return { ...MOCK_OMP_CONFIG, exists: true } as T
+    }
+    case 'get_omp_info':
+      return { version: '18.1.20 (web 预览)', configDir: '', configYml: '# 浏览器预览模式：无本地配置', home: '' } as T
+    case 'read_models_config':
+      return { path: 'C:\\Users\\you\\.omp\\agent\\models.yml', providers: MOCK_CUSTOM_PROVIDERS } as T
+    case 'list_omp_models':
+      return MOCK_CATALOG_MODELS as T
+    case 'save_models_provider':
+    case 'delete_models_provider':
+      return undefined as T
+    case 'update_omp': {
+      // 预览模式：模拟后台静默更新（命令按渠道回显，不真的执行）
+      const channel = String(args.channel ?? 'unknown')
+      const targetVersion = String(args.targetVersion ?? '')
+      const spec = targetVersion ? `@oh-my-pi/pi-coding-agent@${targetVersion}` : null
+      const command =
+        channel === 'bun'
+          ? `bun ${spec ? 'add' : 'update'} -g ${spec ?? '@oh-my-pi/pi-coding-agent'}`
+          : channel === 'npm'
+            ? `npm install -g ${spec ?? '@oh-my-pi/pi-coding-agent@latest'}`
+            : 'omp update'
+      return {
+        ok: true,
+        channel,
+        command,
+        output: `（浏览器预览）已模拟静默执行：${command}`,
+        exitCode: 0,
+        versionBefore: '18.1.20',
+        versionAfter: '18.2.0',
+        error: '',
+      } as T
+    }
+    case 'check_omp_install':
+      return {
+        installed: true,
+        version: '18.1.20',
+        rawVersion: 'omp 18.1.20 (web 预览)',
+        path: 'C:\\Users\\you\\.bun\\bin\\omp',
+        channel: 'bun',
+        platform: 'windows',
+        arch: 'x86_64',
+        npmRegistry: 'https://registry.npmjs.org',
+        error: '',
+      } as T
+    case 'list_capabilities':
+      return MOCK_CAPABILITIES as T
+    case 'workflow_capabilities':
+      return { version: 1, features: ['dag', 'typed-actor', 'journal', 'artifact', 'resume'], maxConcurrency: 4, formats: ['json'] } as T
+    case 'workflow_list_saved':
+      return MOCK_WORKFLOW_SAVED as T
+    case 'workflow_get_saved': {
+      const id = String(args.id ?? '')
+      return (MOCK_WORKFLOW_SAVED.find((item) => item.id === id) ?? MOCK_WORKFLOW_SAVED[0]) as T
+    }
+    case 'workflow_save_saved': {
+      const definition = (args.definition ?? {}) as EventPayload
+      const name = String(definition.name ?? 'workflow')
+      const id = name.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'workflow'
+      const entry = {
+        id,
+        name,
+        description: String(definition.description ?? ''),
+        source: 'project',
+        path: `F:\\demo\\.omp\\workflows\\${id}.json`,
+        readable: true,
+        definition,
+      }
+      const index = MOCK_WORKFLOW_SAVED.findIndex((item) => item.id === id)
+      if (index >= 0) MOCK_WORKFLOW_SAVED[index] = entry
+      else MOCK_WORKFLOW_SAVED.push(entry)
+      return entry as T
+    }
+    case 'workflow_delete_saved': {
+      const id = String(args.id ?? '')
+      const index = MOCK_WORKFLOW_SAVED.findIndex((item) => item.id === id)
+      if (index >= 0) MOCK_WORKFLOW_SAVED.splice(index, 1)
+      return undefined as T
+    }
+    case 'workflow_list_runs':
+      return MOCK_WORKFLOW_RUNS as T
+    case 'workflow_get_run': {
+      const runId = String(args.runId ?? '')
+      return (MOCK_WORKFLOW_RUNS.find((item) => item.runId === runId) ?? MOCK_WORKFLOW_RUNS[0]) as T
+    }
+    case 'workflow_start': {
+      const definitionId = String(args.definitionId ?? '')
+      const entry = MOCK_WORKFLOW_SAVED.find((item) => item.id === definitionId)
+      const now = Date.now()
+      const definition = (entry?.definition ?? {}) as EventPayload
+      const steps = Array.isArray(definition.steps) ? definition.steps : []
+      const run = {
+        schemaVersion: 1,
+        runId: `mock-run-${now}`,
+        definitionId,
+        cwd: String(args.cwd ?? 'F:\\demo'),
+        status: 'running',
+        createdAt: now,
+        updatedAt: now,
+        sequence: 1,
+        generation: 1,
+        resumedFrom: null,
+        definition,
+        args: (args.args ?? {}) as EventPayload,
+        runtimeOptions: (args.runtimeOptions ?? {}) as EventPayload,
+        steps: steps.map((step: EventPayload) => ({
+          id: String(step.id ?? ''),
+          kind: String(step.kind ?? 'agent'),
+          status: 'pending',
+          dependsOn: Array.isArray(step.dependsOn) ? step.dependsOn : [],
+          attempts: 0,
+        })),
+        reports: [],
+        artifacts: [],
+        questions: [],
+      }
+      MOCK_WORKFLOW_RUNS.unshift(run)
+      return run.runId as T
+    }
+    case 'workflow_stop': {
+      const runId = String(args.runId ?? '')
+      const run = MOCK_WORKFLOW_RUNS.find((item) => item.runId === runId)
+      if (run) {
+        run.status = 'cancelled'
+        run.updatedAt = Date.now()
+      }
+      return undefined as T
+    }
+    case 'workflow_resume': {
+      const runId = String(args.runId ?? '')
+      const run = MOCK_WORKFLOW_RUNS.find((item) => item.runId === runId)
+      if (run) {
+        run.status = 'running'
+        run.updatedAt = Date.now()
+        if (args.runtimeOptions) run.runtimeOptions = args.runtimeOptions
+      }
+      return runId as T
+    }
+    case 'list_plugins':
+      return MOCK_PLUGINS as T
+    case 'list_plugin_marketplaces':
+      return MOCK_PLUGIN_MARKETPLACES as T
+    case 'list_marketplace_plugins': {
+      const marketplace = String(args.marketplace ?? '')
+      const items = marketplace
+        ? MOCK_MARKETPLACE_PLUGINS.filter((item) => item.marketplace === marketplace)
+        : MOCK_MARKETPLACE_PLUGINS
+      return items as T
+    }
+    case 'plugin_doctor':
+      return MOCK_PLUGIN_DOCTOR as T
+    case 'plugin_install':
+      return {
+        ok: true,
+        command: `omp plugin install ${String(args.target ?? '')}`,
+        output: '（预览模式）已模拟安装，未真的调用 omp',
+        exitCode: 0,
+        error: '',
+      } as T
+    case 'plugin_upgrade':
+      return {
+        ok: true,
+        command: 'omp plugin upgrade',
+        output: '（预览模式）已模拟升级',
+        exitCode: 0,
+        error: '',
+      } as T
+    case 'plugin_uninstall':
+    case 'plugin_set_enabled':
+    case 'plugin_marketplace_add':
+    case 'plugin_marketplace_remove':
+    case 'plugin_marketplace_update':
+      return {
+        ok: true,
+        command: '（预览模式）插件命令已模拟执行',
+        output: '',
+        exitCode: 0,
+        error: '',
+      } as T
+    case 'skill_security_state':
+      return {
+        records: [],
+        blacklist: [],
+        installed: [
+          {
+            pluginId: '@dietrichgebert/ponytail',
+            name: '@dietrichgebert/ponytail',
+            version: '4.10.0',
+            source: 'npm',
+            status: 'unscanned',
+            stale: false,
+            skillCount: 9,
+            quarantinedSkills: [],
+            scannedAt: '',
+          },
+        ],
+      } as T
+    case 'skill_security_scan_plugin':
+      return {
+        pluginId: String(args.pluginId ?? ''),
+        version: '4.10.0',
+        status: 'clean',
+        skills: [],
+        quarantined: [],
+        error: '',
+      } as T
+    case 'skill_security_release':
+      return undefined as T
+    case 'skill_security_repair_prompt':
+      return '（预览模式）修复提示词：请检查该技能目录并移除风险行为。' as T
+    case 'skill_catalog_get_patch':
+      return { hidden: [], modified: {}, custom: [] } as T
+    case 'skill_catalog_set_patch':
+      return undefined as T
+    case 'project_stack_analyze':
+      return {
+        languages: ['typescript', 'rust'],
+        packages: ['vue', 'vite', 'pinia', 'vitest', 'tauri'],
+        manifestFiles: ['package.json', 'Cargo.toml'],
+      } as T
+    case 'save_subagent':
+    case 'delete_subagent':
+    case 'set_subagent_enabled':
+    case 'save_mcp_server':
+    case 'delete_mcp_server':
+    case 'set_mcp_enabled':
+    case 'save_skill':
+    case 'delete_skill':
+    case 'set_skill_enabled':
+    case 'set_resource_enabled':
+    case 'delete_resource':
+    case 'save_command':
+    case 'save_hook':
+    case 'save_tool':
+      return undefined as T
+    case 'probe_mcp_server':
+      return { ok: true, detail: 'mock-server（预览）' } as T
+    case 'git_status':
+      return {
+        isRepository: true,
+        gitAvailable: true,
+        repoRoot: String(args.cwd ?? 'F:\\demo'),
+        branch: 'main',
+        upstream: 'origin/main',
+        detached: false,
+        ahead: 2,
+        behind: 0,
+        operation: null,
+        identityConfigured: true,
+        changes: [
+          { path: 'src/views/workbench/index.vue', kind: 'modified', section: 'unstaged', added: 42, removed: 7 },
+          { path: 'src/api/omp/commands.ts', kind: 'modified', section: 'staged', added: 18, removed: 2 },
+          { path: 'src/stores/modules/omp-git.ts', kind: 'added', section: 'untracked', added: 0, removed: 0 },
+          { path: 'docs/legacy.md', kind: 'renamed', section: 'staged', originalPath: 'docs/old.md', added: 0, removed: 0 },
+        ],
+      } as T
+    case 'git_branches':
+      return [
+        { name: 'main', isCurrent: true, upstream: 'origin/main', commit: 'e1c9bc4', timestamp: 1_790_493_573 },
+        { name: 'feature/git-panel', isCurrent: false, upstream: null, commit: 'a1b2c3d', timestamp: 1_790_400_000 },
+      ] as T
+    case 'git_log': {
+      const skip = Number(args.skip ?? 0)
+      const total = 4
+      const commits = Array.from({ length: Math.max(0, Math.min(3, total - skip)) }, (_, index) => {
+        const n = skip + index
+        return {
+          hash: `hash${n}`,
+          short: `h${n}`,
+          author: 'tester',
+          authorEmail: 'tester@example.com',
+          timestamp: 1_790_493_573 - n * 3600,
+          committer: 'tester',
+          committerTimestamp: 1_790_493_573 - n * 3600,
+          subject: `feat: 预览提交 ${n + 1}`,
+          body: n === 0 ? '这是提交正文的第一行。\n第二行说明改动原因。' : '',
+          refs: n === 0 ? ['main'] : [],
+          // 第二条演示合并：一个提交有多个父提交，泳道图要画汇合
+          parents: n === 1 ? [`hash${n}`, `hash${n + 2}`] : n === 2 ? [`hash${n + 1}`] : [],
+        }
+      })
+      return { commits, hasMore: skip + commits.length < total } as T
+    }
+    case 'git_commit_files':
+      return [
+        { path: 'src/views/workbench/components/GitPanel.vue', added: 120, removed: 8 },
+        { path: 'src/services/omp/git-graph.ts', added: 96, removed: 0 },
+      ] as T
+    case 'git_stage':
+    case 'git_commit':
+    case 'git_create_branch':
+    case 'git_switch_branch':
+    case 'git_discard':
+    case 'git_pull':
+    case 'git_push':
+      return { ok: true, output: '（预览模式）', exitCode: 0 } as T
+    // worktree：必须显式给形状。落到 default 会返回 undefined，调用方取 .path 直接
+    // TypeError（被 catch 吞成「worktree 创建失败」），预览里这个开关等于不可验证。
+    case 'git_worktree_create': {
+      const source = String(args.cwd ?? 'F:/projects/ompDesktop')
+      return {
+        path: `${source}/../.omp-wt-preview`,
+        branch: 'wt/20261009-150407',
+        sourceCwd: source,
+        baseCommit: '0f1e2d3c4b5a69788796a5b4c3d2e1f0a1b2c3d4',
+      } as T
+    }
+    case 'git_worktree_remove':
+      return { ok: true, output: '（预览模式）worktree 已移除', exitCode: 0 } as T
+    case 'git_branch_changes':
+      return [
+        {
+          path: 'src/views/workbench/components/GitPanel.vue',
+          kind: 'modified',
+          section: 'branch',
+          added: 120,
+          removed: 8,
+        },
+      ] as T
+    case 'git_diff':
+      return {
+        path: String(args.path ?? ''),
+        availability: 'patch',
+        patch: [
+          '--- a/src/app.ts',
+          '+++ b/src/app.ts',
+          '@@ -1,3 +1,4 @@',
+          ' const app = createApp()',
+          '+app.use(git)',
+          ' ',
+          ' export default app',
+        ].join('\n'),
+        added: 1,
+        removed: 0,
+        summary: '',
+      } as T
+    case 'import_provider_config':
+      return [
+        { id: 'imported-preview', baseUrl: 'https://api.example.com/v1', apiKey: '', models: ['preview-model'] },
+      ] as T
+    // 预览模式没有真引擎：形状必须与 Rust 结构一致，否则面板读 result.ok 直接炸
+    case 'omp_gc_preview':
+      return {
+        ok: true,
+        applied: false,
+        output: '（预览）将回收 0 个无引用 blob、归档 0 个冷会话、压缩 0 个文件',
+        exitCode: 0,
+        error: '',
+      } as T
+    case 'omp_gc_apply':
+      return { ok: true, applied: true, output: '已回收 0 个无引用 blob', exitCode: 0, error: '' } as T
+    case 'omp_commit_generate':
+      return {
+        ok: true,
+        output: 'feat: preview commit message\n\nGenerated by the mock engine.',
+        exitCode: 0,
+        error: '',
+      } as T
+    // 预览模式没有 Rust 侧配置目录：用内存镜像让「回填 → 改 → 保存」链路能走通
+    case 'proxy_settings_get':
+      return { ...mockProxySettings } as T
+    case 'proxy_settings_set':
+      mockProxySettings = { ...(args.settings as EventPayload) } as typeof mockProxySettings
+      return { ...mockProxySettings } as T
+    case 'app_restart':
+      return undefined as T
+    default:
+      return undefined as T
+  }
+}

@@ -1,0 +1,981 @@
+//! 登录抓取账号 token（按供应商可配置）：内嵌浏览器窗口加载**该供应商的登录页**，
+//! 注入脚本按配置的字段名（localStorage key / cookie 名）取回 token，缺失时可选
+//! 通用探测（三段式 JWT / Bearer 前缀）。
+//!
+//! 回传双通道（远程页面没有 Tauri API）：
+//! - 主：脚本导航到同源标记 URL，Rust 侧 `on_navigation` 拦截（URL 容量 2000+，
+//!   长 token 与诊断清单都装得下，导航被终止不会真的发请求）；
+//! - 兜底：窗口标题（~256 字符上限，长载荷会被截断，解码失败必须留痕）。
+//!
+//! 落盘：应用私有配置目录 `account-tokens.json`（按 providerId 分键，凭据不进
+//! webview localStorage）。下游消费（配额登录态接口等）按供应商取用。
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tauri::{Emitter, Manager};
+
+/// 标题回传前缀（兜底通道）：`ZTOKEN::<urlencoded json>`
+const TITLE_PREFIX: &str = "ZTOKEN::";
+/// 诊断回传前缀：较长时间没有候选时上报页面存储清单（key + 值长度 + 前缀），
+/// 用于弄清该供应商把登录凭据放在哪
+const DIAG_PREFIX: &str = "ZDIAG::";
+/// 主回传通道：脚本导航到该标记路径（query 带数据），Rust 侧 on_navigation 拦截
+const CAPTURE_MARKER: &str = "__ompdesktop_capture__";
+/// 登录窗口尺寸（逻辑像素）
+const WINDOW_SIZE: (f64, f64) = (1020.0, 720.0);
+/// 捕获配置文件名（应用私有配置目录；凭据文件名在读取层 account_tokens）
+const PROFILES_FILE: &str = "login-capture-profiles.json";
+
+/// 一个供应商的登录捕获档案：登录页地址 + 取回哪个字段
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LoginCaptureProfile {
+    pub provider_id: String,
+    /// 显示名（按钮与列表用）
+    pub label: String,
+    /// 登录页地址（登录窗口直接加载）
+    pub login_url: String,
+    /// 期望的 token 字段名（localStorage key 或 cookie 名，按精确匹配优先）
+    pub token_keys: Vec<String>,
+    /// 未配置字段名时是否启用通用探测（三段式 JWT / Bearer 前缀）
+    pub detect_jwt: bool,
+    /// 通用探测的最小长度（防止把普通长字符串当 token）
+    pub min_length: usize,
+    /// 登录窗口标题
+    pub window_title: String,
+}
+
+impl Default for LoginCaptureProfile {
+    fn default() -> Self {
+        Self {
+            provider_id: String::new(),
+            label: String::new(),
+            login_url: String::new(),
+            token_keys: Vec::new(),
+            detect_jwt: true,
+            min_length: 80,
+            window_title: "登录账号".to_string(),
+        }
+    }
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct CapturedCredential {
+    /// token 明文（只落应用私有目录，不 emit 给前端展示）
+    pub token: String,
+    /// 来源标注：`localStorage:<key>` / `cookie:<key>` / `detect`
+    pub source: String,
+    /// 捕获时刻（RFC3339 UTC）
+    pub captured_at: String,
+    /// 同一页面上的其余候选：`<localStorage/cookie 字段名> → 明文`。
+    /// 单 token 的供应商用不到；需要**多把凭据同时在场**的场景（如重置接口的
+    /// 账号 JWT + 业务 token）从这里取，避免为它们再开一套捕获机制。
+    #[serde(default)]
+    pub extras: BTreeMap<String, String>,
+}
+
+fn profiles_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    app.path()
+        .app_config_dir()
+        .map(|dir| dir.join(PROFILES_FILE))
+        .map_err(|error| format!("获取应用配置目录失败：{error}"))
+}
+
+/// MiniMax 捕获档案里的供应商标识（登录页是 platform.minimaxi.com）
+pub(crate) const MINIMAX_PROFILE_ID: &str = "minimax";
+/// MiniMax 控制台的两个登录态字段名。取自控制台前端产物（模块 44738 的
+/// `ACCESS_TOKEN_KEY` 与 `removeTokenCookie`），不是猜的；两把缺一不可
+/// （quota/minimax_reset.rs）。
+pub(crate) const KEY_MINIMAX_ACCESS_TOKEN: &str = "access_token";
+pub(crate) const KEY_MINIMAX_SESSION_COOKIE: &str = "_token";
+
+/// 内置档案：首次运行时落盘，用户可在模型管理里改 URL 与字段名
+fn builtin_profiles() -> Vec<LoginCaptureProfile> {
+    vec![
+        LoginCaptureProfile {
+            provider_id: "zhipu".into(),
+            label: "智谱".into(),
+            login_url: "https://bigmodel.cn/usercenter/info".into(),
+            token_keys: vec!["bigmodel_token_production".into()],
+            detect_jwt: true,
+            min_length: 80,
+            window_title: "登录智谱账号".into(),
+        },
+        // 智谱 Coding Plan 的「可重置额度」需要两把凭据同时在场（quota/zcode_reset.rs）：
+        // 账号 JWT 与业务 access token 缺一不可（实测：只给 JWT → 400，只给 token → 401）。
+        // 两者都挂在登录后的站点存储里，所以一次抓取把字段名配全即可。
+        LoginCaptureProfile {
+            provider_id: "zcode".into(),
+            label: "ZCode 账号".into(),
+            login_url: "https://zcode.z.ai/cn/rewards".into(),
+            token_keys: vec![
+                "zcodejwttoken".into(),
+                "oauth:bigmodel:access_token".into(),
+                "oauth:zai:access_token".into(),
+            ],
+            detect_jwt: false,
+            min_length: 40,
+            window_title: "登录 ZCode 账号".into(),
+        },
+        // MiniMax 编程套餐的「额度重置券」需要两把控制台登录态同时在场
+        // （quota/minimax_reset.rs）：`access_token` 放 localStorage、`_token` 放
+        // Cookie，缺一把都被服务端拒成 1004 not login（2026-10-15 实测：
+        // API Key 无论怎么带头都过不去，所以只能抓控制台会话）。
+        // 字段名取自控制台前端产物（模块 44738 的 ACCESS_TOKEN_KEY 与
+        // removeTokenCookie），不是猜的。
+        LoginCaptureProfile {
+            provider_id: MINIMAX_PROFILE_ID.into(),
+            label: "MiniMax 账号".into(),
+            login_url: "https://platform.minimaxi.com/console/usage".into(),
+            token_keys: vec![
+                KEY_MINIMAX_ACCESS_TOKEN.into(),
+                KEY_MINIMAX_SESSION_COOKIE.into(),
+            ],
+            detect_jwt: false,
+            min_length: 20,
+            window_title: "登录 MiniMax 账号".into(),
+        },
+    ]
+}
+
+/// 读取捕获档案；文件缺失时用内置档案初始化落盘
+fn load_profiles(app: &tauri::AppHandle) -> Result<Vec<LoginCaptureProfile>, String> {
+    let path = profiles_path(app)?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let profiles = builtin_profiles();
+            save_profiles(app, &profiles)?;
+            return Ok(profiles);
+        }
+        Err(error) => return Err(format!("读取捕获档案失败：{error}")),
+    };
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let profiles: Vec<LoginCaptureProfile> =
+        serde_json::from_str(&text).map_err(|error| format!("解析捕获档案失败：{error}"))?;
+    let (profiles, changed) = merge_missing_builtin_profiles(profiles);
+    if changed {
+        save_profiles(app, &profiles)?;
+    }
+    Ok(profiles)
+}
+
+/// 补齐**缺失的内置档案**，返回（合并后列表, 是否需要回写）。
+///
+/// 档案文件只在缺失时初始化，所以后加的内置档案对老用户永远缺席——结果是
+/// 「代码里明明有 MiniMax，用户那边怎么点都抓不到凭据」。这里把缺失的补上，
+/// 只补不存在的 provider_id，绝不覆盖用户在设置里改过的内容。
+///
+/// 纯函数：合并规则要能离线验证，老用户的档案文件长什么样不该靠「跑一次看看」。
+fn merge_missing_builtin_profiles(
+    mut profiles: Vec<LoginCaptureProfile>,
+) -> (Vec<LoginCaptureProfile>, bool) {
+    let mut changed = false;
+    for builtin in builtin_profiles() {
+        if !profiles
+            .iter()
+            .any(|item| item.provider_id.trim() == builtin.provider_id)
+        {
+            profiles.push(builtin);
+            changed = true;
+        }
+    }
+    (profiles, changed)
+}
+
+fn save_profiles(app: &tauri::AppHandle, profiles: &[LoginCaptureProfile]) -> Result<(), String> {
+    let path = profiles_path(app)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| format!("创建配置目录失败：{error}"))?;
+    }
+    let text =
+        serde_json::to_string_pretty(profiles).map_err(|error| format!("序列化捕获档案失败：{error}"))?;
+    crate::file_storage::atomic_write(&path, text.as_bytes())
+}
+
+#[tauri::command]
+pub fn login_capture_profiles_get(app: tauri::AppHandle) -> Result<Vec<LoginCaptureProfile>, String> {
+    load_profiles(&app)
+}
+
+#[tauri::command]
+pub fn login_capture_profiles_set(
+    app: tauri::AppHandle,
+    profiles: Vec<LoginCaptureProfile>,
+) -> Result<(), String> {
+    for profile in &profiles {
+        if profile.provider_id.trim().is_empty() {
+            return Err("捕获档案缺少供应商标识".into());
+        }
+        if profile.login_url.trim().is_empty() {
+            return Err(format!("「{}」缺少登录页地址", profile.label));
+        }
+    }
+    save_profiles(&app, &profiles)
+}
+
+/// 已捕获凭据的元信息（按供应商；token 不回传明文，只报存在性）
+#[tauri::command]
+pub fn account_token_status(app: tauri::AppHandle) -> Result<Value, String> {
+    let path = crate::account_tokens::tokens_path(&app)?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(serde_json::json!({}))
+        }
+        Err(error) => return Err(format!("读取登录凭据失败：{error}")),
+    };
+    let saved: BTreeMap<String, Value> = serde_json::from_str(&text).unwrap_or_default();
+    // 只回报元信息：token 值不进 webview
+    let mut out = serde_json::Map::new();
+    for (provider_id, item) in saved {
+        out.insert(
+            provider_id,
+            serde_json::json!({
+                "source": item.get("source").and_then(Value::as_str).unwrap_or(""),
+                "capturedAt": item.get("capturedAt").and_then(Value::as_str).unwrap_or(""),
+            }),
+        );
+    }
+    Ok(Value::Object(out))
+}
+
+/// 供配额查询复用：按供应商读已捕获的登录 token 明文（转发到读取层，旧调用点不变）
+pub use crate::account_tokens::read_captured_token;
+
+/// 注入到登录页的扫描脚本：按配置的字段名取回 token，未命中且开启通用探测时
+/// 兜底找 JWT / Bearer 形态。长 token 优先走导航通道（容量大），标题仅兜底。
+fn probe_script(profile: &LoginCaptureProfile) -> String {
+    let keys_json = serde_json::to_string(&profile.token_keys).unwrap_or_else(|_| "[]".into());
+    let min_length = profile.min_length.clamp(8, 4096);
+    format!(
+        r#"(function () {{
+  if (window.__ztokenProbe) return;
+  window.__ztokenProbe = true;
+  var TOKEN_PREFIX = '{token_prefix}';
+  var DIAG_PREFIX = '{diag_prefix}';
+  var MARKER = '{marker}';
+  var KEYS = {keys_json};
+  var DETECT = {detect};
+  var MIN_LEN = {min_length};
+  // 主通道：导航到同源标记 URL（Rust on_navigation 拦截，不会真的发出请求）
+  var send = function (kind, data) {{
+    try {{
+      location.href = location.origin + '/' + MARKER + '?kind=' + kind + '&d=' + encodeURIComponent(JSON.stringify(data));
+    }} catch (e) {{
+      // 兜底通道：标题（长度受限，可能被截断）
+      document.title = (kind === 'diag' ? DIAG_PREFIX : TOKEN_PREFIX) + encodeURIComponent(JSON.stringify(data));
+    }}
+  }};
+  var matchesKey = function (name) {{
+    for (var i = 0; i < KEYS.length; i++) {{
+      var k = KEYS[i];
+      if (!k) continue;
+      if (name === k) return true;
+      // 允许「cookie:xxx」「ls:xxx」前缀写法与结尾匹配（部分站点给 key 加前缀）
+      if (k.charAt(k.length - 1) === '*' && name.indexOf(k.slice(0, -1)) === 0) return true;
+      if (name.indexOf(k) !== -1 && k.length >= 8) return true;
+    }}
+    return false;
+  }};
+  var isJwt = function (v) {{
+    return v.length >= MIN_LEN && v.length <= 8192 && v.split('.').length === 3;
+  }};
+  var stripBearer = function (v) {{ return v.replace(/^Bearer\s+/i, ''); }};
+  var rounds = 0;
+  var diagSent = false;
+  var scan = function () {{
+    var found = [];
+    try {{
+      // 1) 配置字段优先：localStorage 与 cookie 各自按字段名取
+      for (var i = 0; i < localStorage.length; i++) {{
+        var k = localStorage.key(i);
+        var v = localStorage.getItem(k) || '';
+        if (matchesKey(k) && v.length >= 8) found.push({{ source: 'localStorage:' + k, value: stripBearer(v) }});
+      }}
+      var parts = document.cookie.split(';');
+      for (var j = 0; j < parts.length; j++) {{
+        var eq = parts[j].indexOf('=');
+        if (eq < 0) continue;
+        var ck = parts[j].slice(0, eq).trim();
+        var cv = '';
+        try {{ cv = decodeURIComponent(parts[j].slice(eq + 1)); }} catch (e) {{ continue; }}
+        if (matchesKey(ck) && cv.length >= 8) found.push({{ source: 'cookie:' + ck, value: stripBearer(cv) }});
+      }}
+      // 2) 没配到才走通用探测
+      if (!found.length && DETECT) {{
+        for (var d = 0; d < localStorage.length; d++) {{
+          var dk = localStorage.key(d);
+          var dv = localStorage.getItem(dk) || '';
+          if (isJwt(dv)) found.push({{ source: 'detect:localStorage:' + dk, value: stripBearer(dv) }});
+        }}
+        var raw = document.cookie.split(';');
+        for (var c = 0; c < raw.length; c++) {{
+          var ceq = raw[c].indexOf('=');
+          if (ceq < 0) continue;
+          var ck2 = raw[c].slice(0, ceq).trim();
+          var cv2 = '';
+          try {{ cv2 = decodeURIComponent(raw[c].slice(ceq + 1)); }} catch (e2) {{ continue; }}
+          if (isJwt(cv2)) found.push({{ source: 'detect:cookie:' + ck2, value: stripBearer(cv2) }});
+        }}
+      }}
+    }} catch (e) {{ /* 存储被策略禁用等场景：下轮再试 */ }}
+    if (found.length) {{
+      send('token', found);
+      return;
+    }}
+    // 25 轮（约 20 秒）仍未命中：上报一次存储清单，帮助定位该供应商把凭据放哪
+    rounds++;
+    if (rounds === 25 && !diagSent) {{
+      diagSent = true;
+      var diag = {{ url: location.href, storage: [], cookies: [] }};
+      try {{
+        for (var s = 0; s < localStorage.length; s++) {{
+          var sk = localStorage.key(s);
+          var sv = localStorage.getItem(sk) || '';
+          diag.storage.push([sk, sv.length, sv.slice(0, 8)]);
+        }}
+        var craw = document.cookie.split(';');
+        for (var q = 0; q < craw.length; q++) {{
+          var qeq = craw[q].indexOf('=');
+          if (qeq >= 0) diag.cookies.push(craw[q].slice(0, qeq).trim());
+        }}
+      }} catch (e3) {{ diag.error = String(e3); }}
+      send('diag', diag);
+    }}
+    setTimeout(scan, 800);
+  }};
+  scan();
+}})();"#
+    , token_prefix = TITLE_PREFIX,
+      diag_prefix = DIAG_PREFIX,
+      marker = CAPTURE_MARKER,
+      keys_json = keys_json,
+      detect = profile.detect_jwt,
+      min_length = min_length
+    )
+}
+
+/// 打开登录窗口并开始轮询（按档案渲染扫描脚本）。抓到候选后：取第一个落盘、
+/// 广播 `auth://token-captured`（只带元信息）、关窗。
+#[tauri::command]
+pub async fn open_login_capture(
+    app: tauri::AppHandle,
+    provider_id: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || open_and_watch(app, provider_id))
+        .await
+        .map_err(|error| format!("登录窗口任务异常：{error}"))?
+}
+
+fn open_and_watch(app: tauri::AppHandle, provider_id: String) -> Result<(), String> {
+    use tauri::{WebviewUrl, WebviewWindowBuilder};
+
+    let profiles = load_profiles(&app)?;
+    let profile = profiles
+        .iter()
+        .find(|item| item.provider_id.trim() == provider_id.trim())
+        .cloned()
+        .ok_or_else(|| format!("没有该供应商的捕获档案：{provider_id}"))?;
+    let login_url: tauri::Url = profile
+        .login_url
+        .trim()
+        .parse()
+        .map_err(|error| format!("登录页地址无效：{error}"))?;
+
+    // 已有该供应商的登录窗口：直接聚焦，不开第二个（一个供应商一窗）
+    let window_label = format!("login-capture-{}", sanitize_label(&profile.provider_id));
+    if let Some(existing) = app.get_webview_window(&window_label) {
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
+    let probe = probe_script(&profile);
+    // Cookie 罐按 URL 查询（WebView2 需要完整 URL），且**登录常被重定向到另一个
+    // 站点**：档案写的是 platform.minimaxi.com，实测登录后停在 platform.minimax.cn。
+    // 只查档案域名会漏掉后者，所以运行时还要查窗口当前页 URL。
+    // 必须在 `WebviewWindowBuilder` 消费 login_url 之前取好。
+    let cookie_url = format!(
+        "{}://{}",
+        login_url.scheme(),
+        login_url.host_str().unwrap_or_default()
+    )
+    .parse::<tauri::Url>()
+    .map_err(|error| format!("登录页地址无效：{error}"))?;
+    // 主回传通道：脚本导航到标记 URL（query 带 kind/d），这里拦截并终止导航
+    let nav_app = app.clone();
+    let nav_provider_id = profile.provider_id.clone();
+    let window = WebviewWindowBuilder::new(&app, &window_label, WebviewUrl::External(login_url))
+        .title(&profile.window_title)
+        .inner_size(WINDOW_SIZE.0, WINDOW_SIZE.1)
+        .initialization_script(&probe)
+        .on_navigation(move |url| {
+            if !url.path().contains(CAPTURE_MARKER) {
+                return true;
+            }
+            let kind = url
+                .query_pairs()
+                .find(|(key, _)| key == "kind")
+                .map(|(_, value)| value.to_string())
+                .unwrap_or_default();
+            let encoded = url
+                .query_pairs()
+                .find(|(key, _)| key == "d")
+                .map(|(_, value)| value.to_string())
+                .unwrap_or_default();
+            handle_capture_payload(&nav_app, &nav_provider_id, &kind, &encoded);
+            false
+        })
+        .build()
+        .map_err(|error| format!("创建登录窗口失败：{error}"))?;
+    log::info!("登录抓取窗口已打开：{}（{}）", profile.label, profile.provider_id);
+
+    // 兜底通道：标题轮询（title 通道可能被长度截断，解码失败必须留痕）
+    let watcher = app.clone();
+    let watcher_profile = profile.clone();
+    let probe_for_eval = probe.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut jar_names_logged = false;
+        let mut diag_logged = false;
+        loop {
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+            let title = match window.title() {
+                Ok(title) => title,
+                Err(_) => return, // 窗口已销毁
+            };
+            // 主动注入扫描脚本（幂等）：initialization_script 对远程 URL 在部分平台
+            // 不生效，eval 是可靠兜底；页面导航后 guard 消失会自然重新启动扫描
+            let _ = window.eval(&probe_for_eval);
+
+            // Cookie 罐读取（**唯一的 HttpOnly 通道**）：控制台把会话放在 Cookie 里，
+            // JS 的 document.cookie 看不见 HttpOnly；而 host-only Cookie（Set-Cookie
+            // 不带 Domain 属性）只挂在签发它的主机上——MiniMax 的 `_token` 正是
+            // 挂在网关 www.minimax.cn（2026-10-18 实测：platform 页可见
+            // .minimax.cn 域属性的 minimax_group_id_v2，却看不到 _token），
+            // 所以必须连**网关域**一起查，只查页面域名永远扑空。
+            // 顺序即优先级：MiniMax 的请求全打网关域，网关那把会话才是有效的，
+            // 放最前——免得档案域名（.com，登录前就被重定向走）里的旧 Cookie
+            // 抢先命中，抓到一把对网关无效的会话。
+            let mut urls = Vec::new();
+            if watcher_profile.provider_id == MINIMAX_PROFILE_ID {
+                if let Ok(gateway) = tauri::Url::parse(crate::quota::minimax_reset::GATEWAY_ORIGIN) {
+                    urls.push(gateway);
+                }
+            }
+            if !urls.contains(&cookie_url) {
+                urls.push(cookie_url.clone());
+            }
+            if let Ok(current) = window.url() {
+                if !urls.contains(&current) {
+                    urls.push(current);
+                }
+            }
+            let mut jar: Vec<(String, String)> = Vec::new();
+            let mut jar_seen_names: Vec<String> = Vec::new();
+            for url in &urls {
+                let (hits, names) = read_cookie_jar(&window, &watcher_profile, url);
+                for name in names {
+                    if !jar_seen_names.contains(&name) {
+                        jar_seen_names.push(name);
+                    }
+                }
+                jar.extend(hits);
+                if !jar.is_empty() {
+                    break;
+                }
+            }
+            // 未命中时把罐内 Cookie **名单**（不含值）记一次：会话 Cookie 改名时
+            // 日志直接给出真名，不用再逆向一遍前端产物
+            if jar.is_empty() && !jar_seen_names.is_empty() && !jar_names_logged {
+                jar_names_logged = true;
+                log::info!(
+                    "[登录抓取·Cookie 罐] {} 未命中字段名 {:?}；罐内 Cookie 名单：{}",
+                    watcher_profile.label,
+                    watcher_profile.token_keys,
+                    jar_seen_names.join("、")
+                );
+            }
+            if !jar.is_empty() {
+                let candidates: Vec<CapturedCredential> = jar
+                    .into_iter()
+                    .map(|(name, value)| CapturedCredential {
+                        token: value,
+                        source: format!("cookiejar:{name}"),
+                        captured_at: chrono_like_now(),
+                        extras: BTreeMap::new(),
+                    })
+                    .collect();
+                log::info!(
+                    "[登录抓取·Cookie 罐] {} 命中 {} 个凭据（{}）",
+                    watcher_profile.label,
+                    candidates.len(),
+                    candidates
+                        .iter()
+                        .map(|item| item.source.as_str())
+                        .collect::<Vec<_>>()
+                        .join("、")
+                );
+                finish_capture(&watcher, &watcher_profile.provider_id, &candidates);
+                let _ = window.close();
+                return;
+            }
+
+            if let Some(encoded) = title.strip_prefix(DIAG_PREFIX) {
+                if !diag_logged {
+                    diag_logged = true;
+                    match urlencoding_decode(encoded) {
+                        Some(decoded) => log::info!(
+                            "[登录抓取诊断·标题通道] {} 页面存储清单：{decoded}",
+                            watcher_profile.label
+                        ),
+                        None => log::warn!(
+                            "[登录抓取诊断·标题通道] {} 解码失败（标题疑似被截断，长度 {}）",
+                            watcher_profile.label,
+                            encoded.len()
+                        ),
+                    }
+                }
+                continue;
+            }
+            if let Some(encoded) = title.strip_prefix(TITLE_PREFIX) {
+                log::info!(
+                    "[登录抓取·标题通道] {} 收到候选回传（编码长度 {}）",
+                    watcher_profile.label,
+                    encoded.len()
+                );
+                match decode_candidates(encoded) {
+                    Ok(candidates) if !candidates.is_empty() => {
+                        finish_capture(&watcher, &watcher_profile.provider_id, &candidates);
+                        let _ = window.close();
+                        return;
+                    }
+                    Ok(_) => continue,
+                    Err(error) => {
+                        log::warn!("[登录抓取·标题通道] 候选解析失败：{error}");
+                        let _ = window.close();
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
+/// 拦截通道的载荷处理：token → 落盘 + 广播 + 关窗；diag → 落日志继续等
+fn handle_capture_payload(app: &tauri::AppHandle, provider_id: &str, kind: &str, encoded: &str) {
+    match kind {
+        "token" => {
+            // URL query_pairs 已做过百分号解码，decode_candidates 里的再解码无害
+            match decode_candidates(encoded) {
+                Ok(candidates) if !candidates.is_empty() => {
+                    finish_capture(app, provider_id, &candidates);
+                }
+                Ok(_) => log::warn!("[登录抓取·导航通道] token 载荷为空"),
+                Err(error) => log::warn!("[登录抓取·导航通道] token 载荷解析失败：{error}"),
+            }
+            close_capture_window(app, provider_id);
+        }
+        "diag" => {
+            let text = urlencoding_decode(encoded).unwrap_or_else(|| encoded.to_string());
+            log::info!("[登录抓取诊断·导航通道] {provider_id} 页面存储清单：{text}");
+        }
+        _ => log::warn!("[登录抓取·导航通道] 未知载荷类型：{kind}"),
+    }
+}
+
+fn close_capture_window(app: &tauri::AppHandle, provider_id: &str) {
+    let label = format!("login-capture-{}", sanitize_label(provider_id));
+    if let Some(window) = app.get_webview_window(&label) {
+        let _ = window.close();
+    }
+}
+
+/* ---------- Cookie 罐（HttpOnly 会话的唯一可读通道） ---------- */
+
+/// Cookie 名匹配：与注入脚本 `matchesKey` 同一套规则（精确 → `前缀*` → 包含）。
+///
+/// 两边共用一个概念却各写一遍时，改了脚本忘了改这里，症状就是「明明有 Cookie
+/// 却报未登录」。包含匹配只在 key ≥ 8 字符时启用：`_token` 这种 6 字符短名
+/// 用 `indexOf` 会把 `x_token_y` 之类无关 Cookie 也捞进来。
+fn cookie_key_matches(name: &str, key: &str) -> bool {
+    let key = key.trim();
+    if key.is_empty() {
+        return false;
+    }
+    if name == key {
+        return true;
+    }
+    if let Some(prefix) = key.strip_suffix('*') {
+        return name.starts_with(prefix);
+    }
+    key.len() >= 8 && name.contains(key)
+}
+
+/// 从 webview 的 Cookie 罐里取档案字段名对应的值（**含 HttpOnly**）。
+///
+/// 为什么必须有这条通道（2026-10-17 实测）：MiniMax 控制台把会话放在 HttpOnly
+/// Cookie `_token` 里，`document.cookie` 永远看不见（诊断清单里同域的
+/// `minimax_group_id_v2` 能看见、`_token` 看不见，就是 HttpOnly 的直接证据）；
+/// 而它的前端 `removeTokenCookie` 也删不掉它，反证同样如此。控制台自己全程
+/// `withCredentials`、产物里 `Bearer` 出现 0 次，凭据只在 Cookie 罐里。
+///
+/// 每个 `token_keys` 都当候选 Cookie 名试一遍（不是只查原样名：站点可能加前缀）。
+/// 读不到返回空 vec 而不是 Err —— 没有 Cookie 只表示「还没登录」，不是错误。
+fn read_cookie_jar(
+    window: &tauri::WebviewWindow,
+    profile: &LoginCaptureProfile,
+    url: &tauri::Url,
+) -> (Vec<(String, String)>, Vec<String>) {
+    let cookies = match window.cookies_for_url(url.clone()) {
+        Ok(cookies) => cookies,
+        Err(error) => {
+            log::warn!("[登录抓取·Cookie 罐] {} 读取失败（{url}）：{error}", profile.label);
+            return (Vec::new(), Vec::new());
+        }
+    };
+    let mut hits: Vec<(String, String)> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    for cookie in cookies {
+        let name = cookie.name().to_string();
+        let value = cookie.value().trim().to_string();
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name.clone());
+        }
+        if value.is_empty() {
+            continue;
+        }
+        let wanted = profile
+            .token_keys
+            .iter()
+            .any(|key| cookie_key_matches(&name, key));
+        if wanted && !hits.iter().any(|(existing, _)| existing == &name) {
+            hits.push((name, value));
+        }
+    }
+    (hits, names)
+}
+
+/// 落盘 + 广播捕获成功（候选来源与数量全部留痕）
+fn finish_capture(app: &tauri::AppHandle, provider_id: &str, candidates: &[CapturedCredential]) {
+    let mut chosen = candidates[0].clone();
+    // 其余候选按来源字段名归档：首个候选之外的 token 在这里仍可取用，
+    // 需要同时用多把凭据的下游（配额重置）不用再开一套捕获流程。
+    for item in candidates.iter().skip(1) {
+        let Some(key) = credential_key(&item.source) else { continue };
+        chosen.extras.entry(key).or_insert_with(|| item.token.clone());
+    }
+    if let Err(error) = save_credential(app, provider_id, &chosen) {
+        log::warn!("登录凭据保存失败：{error}");
+        return;
+    }
+    log::info!(
+        "已捕获登录 token（provider={}，source={}，共 {} 个候选，取第一个）",
+        provider_id,
+        chosen.source,
+        candidates.len()
+    );
+    for (index, item) in candidates.iter().enumerate() {
+        // 全部候选留痕：各家 token 存放位置无文档，第一手观察都在日志里
+        log::info!("候选[{index}] source={} length={}", item.source, item.token.len());
+    }
+    let _ = app.emit(
+        "auth://token-captured",
+        serde_json::json!({
+            "providerId": provider_id,
+            "source": chosen.source,
+            "candidates": candidates.len(),
+        }),
+    );
+}
+
+/// `source` → 字段名的解析在读取层（account_tokens::credential_key）；
+/// 写入侧（extras 归档）与读取侧共用同一套规则，防止两边判定漂移。
+use crate::account_tokens::credential_key;
+
+/// 按字段名取已捕获的凭据明文（转发到读取层，旧调用点不变）
+pub use crate::account_tokens::read_captured_credential;
+
+/// 窗口标签净化：只保留字母数字与 - _，避免 provider id 里的非法字符
+fn sanitize_label(provider_id: &str) -> String {
+    let cleaned: String = provider_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    if cleaned.is_empty() { "default".to_string() } else { cleaned }
+}
+
+/// 标题里的 urlencode JSON → 候选列表
+fn decode_candidates(encoded: &str) -> Result<Vec<CapturedCredential>, String> {
+    let decoded = urlencoding_decode(encoded).ok_or_else(|| "载荷不是合法的 urlencode".to_string())?;
+    let items: Vec<Value> = serde_json::from_str(&decoded).map_err(|error| format!("{error}"))?;
+    let now = chrono_like_now();
+    Ok(items
+        .into_iter()
+        .filter_map(|item| {
+            let token = item.get("value")?.as_str()?.trim().to_string();
+            if token.is_empty() {
+                return None;
+            }
+            Some(CapturedCredential {
+                token,
+                source: item.get("source").and_then(Value::as_str).unwrap_or("").to_string(),
+                captured_at: now.clone(),
+                extras: BTreeMap::new(),
+            })
+        })
+        .collect())
+}
+
+/// 保存凭据到分供应商凭据文件（原子写：明文 token 写到一半中断会留半个文件）
+fn save_credential(
+    app: &tauri::AppHandle,
+    provider_id: &str,
+    credential: &CapturedCredential,
+) -> Result<(), String> {
+    let path = crate::account_tokens::tokens_path(app)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| format!("创建配置目录失败：{error}"))?;
+    }
+    let mut all: BTreeMap<String, Value> = match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|error| format!("解析凭据文件失败：{error}"))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(error) => return Err(format!("读取凭据文件失败：{error}")),
+    };
+    all.insert(provider_id.to_string(), serde_json::to_value(credential).unwrap_or_default());
+    let text =
+        serde_json::to_string_pretty(&all).map_err(|error| format!("序列化凭据失败：{error}"))?;
+    // 凭据文件：落盘后收紧权限（见 atomic_write_credential 的说明）
+    crate::file_storage::atomic_write_credential(&path, text.as_bytes())
+}
+
+/// 简易百分号解码（urlencoding crate 不在依赖里，不值得为一处引入）
+fn urlencoding_decode(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 3 <= bytes.len() => {
+                let hex = &value[i + 1..i + 3];
+                let byte = u8::from_str_radix(hex, 16).ok()?;
+                out.push(byte);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            other => {
+                out.push(other);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn chrono_like_now() -> String {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .map(|ms| {
+            let secs = ms.div_euclid(1000);
+            let millis = ms.rem_euclid(1000);
+            let days = secs.div_euclid(86400);
+            let rem = secs.rem_euclid(86400);
+            let (hour, minute, second) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+            let (year, month, day) = civil_from_days(days);
+            format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+        })
+        .unwrap_or_default()
+}
+
+/// 天数 → 公历（Howard Hinnant 的 civil_from_days 算法）
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encoded(value: &str) -> String {
+        let mut out = String::new();
+        for byte in value.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'~') {
+                out.push(byte as char);
+            } else {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn decodes_urlencoded_candidates() {
+        let json = r#"[{"source":"cookie:bigmodel_token","value":"a.b.c"}]"#;
+        let candidates = decode_candidates(&encoded(json)).unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].source, "cookie:bigmodel_token");
+        assert_eq!(candidates[0].token, "a.b.c");
+        assert!(!candidates[0].captured_at.is_empty());
+    }
+
+    #[test]
+    fn decode_ignores_empty_and_invalid_entries() {
+        let json = r#"[{"source":"x","value":"  "},{},"not-an-object"]"#;
+        assert!(decode_candidates(&encoded(json)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn civil_from_days_matches_known_dates() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(19_723), (2024, 1, 1));
+    }
+
+    #[test]
+    fn sanitize_label_strips_illegal_characters() {
+        assert_eq!(sanitize_label("zhipu-coding"), "zhipu-coding");
+        assert_eq!(sanitize_label("open router/x"), "open_router_x");
+        assert_eq!(sanitize_label("***"), "___");
+        assert_eq!(sanitize_label(""), "default");
+    }
+
+    #[test]
+    fn builtin_profile_is_valid_and_mentions_the_known_cookie() {
+        let profiles = builtin_profiles();
+        let zhipu = profiles
+            .iter()
+            .find(|profile| profile.provider_id == "zhipu")
+            .expect("内置档案应含智谱");
+        assert!(zhipu.login_url.starts_with("https://bigmodel.cn/"));
+        assert!(zhipu.token_keys.iter().any(|key| key == "bigmodel_token_production"));
+        assert!(zhipu.detect_jwt, "通用探测兜底应默认开启");
+    }
+
+    /// 重置额度要两把凭据同时在场，所以 zcode 档案必须把三个字段名都配全，
+    /// 且关掉通用探测——探测出来的 JWT 没有稳定字段名，取用时无从下手。
+    #[test]
+    fn zcode_profile_lists_both_reset_credentials_exactly() {
+        let zcode = builtin_profiles()
+            .into_iter()
+            .find(|profile| profile.provider_id == "zcode")
+            .expect("内置档案应含 zcode");
+        assert!(zcode.login_url.starts_with("https://zcode.z.ai/"));
+        for key in [
+            "zcodejwttoken",
+            "oauth:bigmodel:access_token",
+            "oauth:zai:access_token",
+        ] {
+            assert!(zcode.token_keys.iter().any(|item| item == key), "缺字段 {key}");
+        }
+        assert!(!zcode.detect_jwt);
+    }
+
+    /// MiniMax 额度重置券同样要两把控制台会话（access_token + _token Cookie），
+    /// 字段名必须精确写全：这套业务线只认控制台会话，通用探测出来的 JWT
+    /// 取用时对不上字段名，等于没抓到。
+    #[test]
+    fn minimax_profile_lists_both_reset_credentials_exactly() {
+        let minimax = builtin_profiles()
+            .into_iter()
+            .find(|profile| profile.provider_id == MINIMAX_PROFILE_ID)
+            .expect("内置档案应含 minimax");
+        assert!(minimax.login_url.starts_with("https://platform.minimaxi.com/"));
+        for key in [KEY_MINIMAX_ACCESS_TOKEN, KEY_MINIMAX_SESSION_COOKIE] {
+            assert!(
+                minimax.token_keys.iter().any(|item| item == key),
+                "缺字段 {key}"
+            );
+        }
+        assert!(!minimax.detect_jwt);
+    }
+
+    /// 老用户的档案文件是在后加 MiniMax 之前初始化的，里面没有这条；不补的话
+    /// 用户点「去登录」永远抓不到凭据，而代码看着是齐的——这个分支必须验。
+    #[test]
+    fn merge_backfills_missing_builtin_without_touching_existing_entries() {
+        // 复刻真实老用户档案：zhipu + zcode，且 zcode 是用户改过登录地址的版本
+        let existing = vec![LoginCaptureProfile {
+            provider_id: "zhipu".into(),
+            ..LoginCaptureProfile::default()
+        }, LoginCaptureProfile {
+            provider_id: "zcode".into(),
+            login_url: "https://my.corp.example/zcode".into(),
+            ..LoginCaptureProfile::default()
+        }];
+        let (merged, changed) = merge_missing_builtin_profiles(existing);
+        assert!(changed, "缺内置档案时必须要求回写");
+        assert_eq!(merged.len(), 3);
+        assert!(merged.iter().any(|item| item.provider_id == MINIMAX_PROFILE_ID));
+        // 用户改过的内容不能被内置档案覆盖
+        assert_eq!(
+            merged
+                .iter()
+                .find(|item| item.provider_id == "zcode")
+                .map(|item| item.login_url.as_str()),
+            Some("https://my.corp.example/zcode")
+        );
+    }
+
+    #[test]
+    fn merge_is_idempotent_once_all_builtins_present() {
+        let (merged, _) = merge_missing_builtin_profiles(Vec::new());
+        let (again, changed) = merge_missing_builtin_profiles(merged.clone());
+        assert!(!changed, "补齐后不该反复要求回写");
+        assert_eq!(merged.len(), again.len());
+    }
+
+    #[test]
+    fn probe_script_embeds_configured_keys_and_limits() {
+        let profile = LoginCaptureProfile {
+            provider_id: "demo".into(),
+            label: "示例".into(),
+            login_url: "https://example.com/login".into(),
+            token_keys: vec!["demo_token".into()],
+            detect_jwt: false,
+            min_length: 32,
+            window_title: "登录示例".into(),
+        };
+        let script = probe_script(&profile);
+        assert!(script.contains("demo_token"));
+        assert!(script.contains("var DETECT = false"));
+        assert!(script.contains("var MIN_LEN = 32"));
+        assert!(script.contains(CAPTURE_MARKER));
+    }
+
+    /// Cookie 罐通道的匹配规则必须与注入脚本的 `matchesKey` 等价，
+    /// 且短名（`_token`，6 字符）**不能**用包含匹配——否则
+    /// `xxx_token_yyy` 之类无关 Cookie 会被当成会话凭据落盘。
+    #[test]
+    fn cookie_key_matching_exact_prefix_and_lenient_contain() {
+        assert!(cookie_key_matches("_token", "_token"), "精确名");
+        assert!(cookie_key_matches("bigmodel_token", "bigmodel_token"));
+        // ≥8 字符才允许包含匹配
+        assert!(cookie_key_matches("x_bigmodel_token_y", "bigmodel_token"));
+        assert!(!cookie_key_matches("_token_extra", "_token"), "短名不做包含匹配");
+        assert!(!cookie_key_matches("_oauth_state", "_token"));
+        // 前缀通配
+        assert!(cookie_key_matches("dev_access_token", "dev_access_*"));
+        assert!(!cookie_key_matches("prod_access_token", "dev_access_*"));
+        // 空 key 不匹配任何东西（否则会把整个 Cookie 罐捞回来）
+        assert!(!cookie_key_matches("_token", ""));
+        assert!(!cookie_key_matches("_token", "   "));
+    }
+}

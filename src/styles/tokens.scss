@@ -1,0 +1,294 @@
+// =============================================================================
+// 三七开 web-next 设计 Token · CSS 自定义属性（运行期主题变量）
+// =============================================================================
+// SCSS 编译期常量（$xxx）在 _variables.scss 中，已全局注入。
+// 本文件只定义 CSS 自定义属性（--xxx），定义在 :root / html.dark / html.light。
+//
+// 设计参照：impeccable product register —— Restrained 色彩、密集数据优先、
+// 单一强调色用于主要操作与选中态、等宽数字对齐、固定 rem 阶梯（非 fluid clamp）。
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// 编译期常量兜底：本文件会被两种方式消费——
+// 1) 应用构建：vite additionalData 已注入 _variables.scss（变量已存在，默认值被覆盖）
+// 2) 库构建/独立编译：无注入，使用这里的 !default 兜底
+// -----------------------------------------------------------------------------
+@use './_variables.scss' as vars;
+
+// -----------------------------------------------------------------------------
+// 暗色主题（默认）
+// -----------------------------------------------------------------------------
+:root,
+html.dark {
+  // 表面层级（从深到浅）
+  --bg-base: oklch(0.15 0.012 250);
+  --bg-surface: oklch(0.19 0.014 250);
+  --bg-elevated: oklch(0.22 0.016 250);
+  --bg-overlay: oklch(0.26 0.018 250);
+
+  // 半透明内容面板：低色度跟随外观主题色，透明度跟随界面实心度
+  --surface-translucent: oklch(0.19 0.014 var(--accent-hue) / calc(0.55 + 0.45 * var(--ui-solidity, 0)));
+  --surface-translucent-hover: oklch(0.22 0.016 var(--accent-hue) / calc(0.65 + 0.35 * var(--ui-solidity, 0)));
+
+  // 边框
+  --border-base: oklch(0.28 0.015 250);
+  --border-subtle: oklch(0.24 0.014 250);
+  --border-strong: oklch(0.34 0.016 250);
+
+  // 文字：按 bg-surface 实色估算，secondary/tertiary 保持 normal text >= 4.5:1，
+  // disabled 只用于真正禁用态并保留 >= 3:1 的 UI glyph 可辨识度。
+  --text-primary: oklch(0.92 0.004 250);
+  --text-secondary: oklch(0.78 0.012 250);
+  --text-tertiary: oklch(0.68 0.012 250);
+  --text-disabled: oklch(0.6 0.01 250);
+
+  // 强调色：色相由 --accent-hue 驱动（外观设置主题色，默认青绿 180）
+  --accent-hue: 180;
+  --accent: oklch(0.72 0.15 var(--accent-hue));
+  --accent-hover: oklch(0.77 0.14 var(--accent-hue));
+  --accent-active: oklch(0.67 0.15 var(--accent-hue));
+  --accent-subtle: oklch(0.72 0.15 var(--accent-hue) / 0.12);
+  --accent-fg: oklch(0.15 0.012 250);
+
+  // 表格语义 token：交互底色只在这里绑定动态 accent hue，EP 适配层不再复制色值。
+  --table-header-bg: oklch(0.22 0.016 var(--accent-hue) / 0.4);
+  --table-header-text: var(--text-secondary);
+  --table-row-hover-bg: oklch(0.72 0.15 var(--accent-hue) / 0.06);
+  --table-row-selected-bg: var(--accent-subtle);
+  --table-stripe-bg: oklch(1 0 0 / 0.02);
+  --table-fixed-header-bg: var(--bg-elevated);
+  --table-fixed-row-bg: var(--bg-surface);
+
+  // 涨跌色源与语义映射（默认 A 股惯例：红涨绿跌）
+  --market-red: oklch(0.65 0.22 25);
+  --market-red-subtle: oklch(0.65 0.22 25 / 0.12);
+  --market-green: oklch(0.7 0.17 160);
+  --market-green-subtle: oklch(0.7 0.17 160 / 0.12);
+  --up: var(--market-red);
+  --up-subtle: var(--market-red-subtle);
+  --down: var(--market-green);
+  --down-subtle: var(--market-green-subtle);
+
+  // 状态色
+  --success: oklch(0.7 0.17 160);
+  --warning: oklch(0.75 0.16 75);
+  --danger: oklch(0.62 0.24 27);
+  --info: oklch(0.7 0.13 230);
+
+  // 阴影
+  --shadow-sm: 0 1px 2px oklch(0.05 0 0 / 0.3);
+  --shadow-md: 0 4px 8px oklch(0.05 0 0 / 0.4);
+  --shadow-lg: 0 8px 24px oklch(0.03 0 0 / 0.5);
+
+  --scrim: oklch(0.05 0.005 250 / 0.7);
+
+  --font-sans: #{vars.$font-sans};
+  --font-mono: #{vars.$font-mono};
+
+  // ── 玻璃 token（层次玻璃 · blur 24px）──
+  // 关键：透明度要够低(让背后内容透出)，blur 要够大(模糊感明显)
+  --glass-blur: 24px;
+  --glass-saturation: 180%;
+  // 玻璃背景：色相跟随外观主题，alpha 在「基线」与 1 之间按界面实心度插值。
+  // 这样外壳与内层卡片共享同一套主题色/透明度关系，而不是固定中性深色。
+  --glass-bg: oklch(0.17 0.014 var(--accent-hue) / calc(0.48 + 0.52 * var(--ui-solidity, 0)));
+  --glass-bg-strong: oklch(0.17 0.014 var(--accent-hue) / calc(0.7 + 0.3 * var(--ui-solidity, 0)));
+  // 弹窗族：下拉/对话框/通知/任务面板等浮层，独立滑杆（默认比常驻界面更实，
+  // 否则弹层文字与背后内容糊在一起）
+  --glass-bg-popup: oklch(0.17 0.014 var(--accent-hue) / calc(0.7 + 0.3 * var(--ui-popup-solidity, 0.5)));
+  // 玻璃边框：白色光感边缘
+  --glass-border: oklch(1 0 0 / 0.1);
+  --glass-border-strong: oklch(1 0 0 / 0.18);
+  // 玻璃高光：顶部内阴影模拟环境光反射
+  --glass-highlight: inset 0 1px 0 oklch(1 0 0 / 0.08);
+  // 环境光晕（强调色微光，营造"有光源"氛围）
+  --glow-accent: 0 0 40px oklch(0.72 0.15 var(--accent-hue) / 0.15);
+  --glow-accent-strong: 0 0 60px oklch(0.72 0.15 var(--accent-hue) / 0.28);
+}
+
+// 层级令牌（与主题无关，声明一次）：壳层自绘图层（背景图层/托盘环等）统一取值。
+// EP 浮层走自身 zIndex 管理（自 2000 起递增），与此表互不干扰。
+:root {
+  // 外观不透明度（设置页两个滑杆，App.vue 写内联样式覆盖）：
+  // 0 = 设计基线的玻璃质感，1 = 完全不透明。界面族（侧栏/顶栏/标签栏/输入栏/内容面板）
+  // 与弹窗族（下拉/对话框/通知/任务面板）分开——弹层直接压在其他文字上，
+  // 默认比常驻界面更实才读得清。
+  --ui-solidity: 0;
+  --ui-popup-solidity: 0.5;
+
+  // 界面字号缩放：设置页「界面字号」滑杆写入（App.vue 的内联样式，1 = 设计基线）。
+  //
+  // **旋钮就是 myui 的 `--fs-scale`**（v1.2.0 起字号令牌化）：七级阶梯由 myui 在
+  // `:root, html.dark` 声明为 `calc(<基准px> * var(--fs-scale, 1))`，应用侧 `$fs-*`、
+  // myui 组件、Element Plus 三方读的都是同一批 `--fs-*`，一个旋钮全部缩放。
+  //
+  // 应用侧**刻意不重复声明 `--fs-*`**：此前这里用 `--ui-font-scale` 自己声明过一套，
+  // 与 myui 同名但选择器特异性更低（`:root` 输给 `:root, html.dark`），
+  // 深色模式下 myui 的声明会压过应用侧——字号滑杆在深色主题里静默失效。
+  // 下面这行只是「App.vue 尚未写入」时的兜底默认值（内联样式优先级更高，会被覆盖）。
+  --fs-scale: 1;
+
+  // 跨主题角色 token：供 metadata、紧凑控件与常用图标逐步迁移使用。
+  // metadata 字号 = 最小的 --fs-xs（同一阶梯，随字号设置一起缩放）
+  --font-size-metadata: var(--fs-xs);
+  --control-height-sm: #{vars.$control-height-sm};
+  --control-height-md: #{vars.$control-height-md};
+  --icon-size: #{vars.$icon-size};
+
+  // 自绘标题栏（主窗口 decorations:false）：顶排统一高度 + 单个窗口键宽度。
+  // 侧栏工具行 / 项目栏 / 设置顶栏都按 --chrome-top-height 对齐成同一排，
+  // 窗口键钉在最右，页面顶排用 --window-controls-width 让出位置。
+  --chrome-top-height: 44px;
+  --window-control-width: 44px;
+  // 三枚键 + 两根分隔线（每根 1px 线 + 两侧各 6px，两根共 26px）
+  --window-controls-width: calc(var(--window-control-width) * 3 + 26px);
+
+  // 输入框底高：会话态（ComposerBar）与新建任务欢迎态（welcome-composer）共用，
+  // 由 ComposerTextarea 一处落地，超出后仍按 autosize 继续长高。
+  // 曾在 v1.29.0 一度压到 36px 与顶栏同高，用户实测觉得「太窄」 veto——恢复 110px。
+  --composer-min-height: 110px;
+
+  // 会话区外框（主消息流 + 右侧详情面板）的整体宽度上限。
+  //
+  // 详情面板打开时外框主动往外扩，吃掉单栏态留在两侧的空白，
+  // 扩到这个值即停——窗口再宽也不再摊，正文行长与副窗口内容都不再受益。
+  // 消费方是 workbench/index.vue 的 `.workbench-content-frame.is-session.side-open`，
+  // 那里用 `min(100%, var(--session-shell-max))` 表达「先铺开、再封顶」。
+  --session-shell-max: 1680px;
+
+  // 滚动条槽宽：与 reset.scss 的 ::-webkit-scrollbar 同宽（6px）。
+  //
+  // 会话区需要它是因为消息流是唯一带纵向滚动条的容器，状态条与输入卡没有：
+  // 滚动条只在对话够长时出现，占掉的就是右内边距，于是正文右边界会比
+  // 同屏的状态条 / 输入卡内容往里缩 6px（三者右边界对不齐）。
+  // 消息流改用 `scrollbar-gutter: stable` 恒定占位后，这 6px 就得由右内边距
+  // 抵消回去，否则槽位白占、正文反而比另两处更窄。
+  --scrollbar-gutter-w: 6px;
+
+  // 图表色板取中性偏上的明度，暗底与亮底均满足非文本 UI 3:1。
+  // 运行时 adapter 会把这些 token 转成 ECharts 可消费的 rgb()。
+  --chart-1: oklch(0.62 0.13 var(--accent-hue));
+  --chart-2: oklch(0.62 0.14 150);
+  --chart-3: oklch(0.66 0.14 80);
+  --chart-4: oklch(0.55 0.19 25);
+  --chart-5: oklch(0.58 0.16 300);
+  --chart-6: oklch(0.6 0.13 230);
+  --chart-7: oklch(0.6 0.16 40);
+  --chart-8: oklch(0.6 0.12 165);
+
+  --z-behind: -1;
+  --z-base: 0;
+  --z-raised: 10;
+  --z-sticky: 100;
+  --z-workbench: 200;
+  --z-overlay: 1000;
+  --z-modal: 2000;
+  --z-popover: 2300;
+  --z-toast: 3000;
+  --z-vault: 4000;
+}
+
+// -----------------------------------------------------------------------------
+// 浅色主题（可切换）
+// -----------------------------------------------------------------------------
+html.light {
+  --bg-base: oklch(0.985 0.002 250);
+  --bg-surface: oklch(1 0 0);
+  --bg-elevated: oklch(0.97 0.003 250);
+  --bg-overlay: oklch(1 0 0);
+  --surface-translucent: oklch(0.985 0.012 var(--accent-hue) / calc(0.55 + 0.45 * var(--ui-solidity, 0)));
+  --surface-translucent-hover: oklch(1 0.016 var(--accent-hue) / calc(0.7 + 0.3 * var(--ui-solidity, 0)));
+
+  --border-base: oklch(0.9 0.004 250);
+  --border-subtle: oklch(0.94 0.003 250);
+  --border-strong: oklch(0.82 0.006 250);
+
+  --text-primary: oklch(0.2 0.01 250);
+  --text-secondary: oklch(0.45 0.012 250);
+  --text-tertiary: oklch(0.52 0.01 250);
+  --text-disabled: oklch(0.62 0.005 250);
+
+  --accent-hue: 180;
+  --accent: oklch(0.51 0.13 var(--accent-hue));
+  --accent-hover: oklch(0.46 0.14 var(--accent-hue));
+  --accent-active: oklch(0.42 0.14 var(--accent-hue));
+  --accent-subtle: oklch(0.51 0.13 var(--accent-hue) / 0.1);
+  --accent-fg: oklch(0.99 0 0);
+
+  // 浅色表格：表头保持轻玻璃，hover/selected 仍由主题色相驱动。
+  --table-header-bg: oklch(0.97 0.012 var(--accent-hue) / 0.9);
+  --table-header-text: var(--text-secondary);
+  --table-row-hover-bg: oklch(0.51 0.13 var(--accent-hue) / 0.08);
+  --table-row-selected-bg: var(--accent-subtle);
+  --table-stripe-bg: oklch(0.2 0.01 250 / 0.025);
+  --table-fixed-header-bg: var(--bg-elevated);
+  --table-fixed-row-bg: var(--bg-surface);
+
+  --market-red: oklch(0.52 0.22 25);
+  --market-red-subtle: oklch(0.52 0.22 25 / 0.1);
+  --market-green: oklch(0.5 0.15 160);
+  --market-green-subtle: oklch(0.5 0.15 160 / 0.1);
+
+  --success: oklch(0.5 0.15 160);
+  --warning: oklch(0.53 0.16 75);
+  --danger: oklch(0.5 0.22 27);
+  --info: oklch(0.52 0.13 230);
+
+  --shadow-sm: 0 1px 2px oklch(0.2 0.005 250 / 0.06);
+  --shadow-md: 0 4px 8px oklch(0.2 0.005 250 / 0.08);
+  --shadow-lg: 0 8px 24px oklch(0.2 0.005 250 / 0.1);
+
+  --scrim: oklch(0.2 0.005 250 / 0.4);
+
+  // 玻璃 token（浅色）：保留高明度，同时用低色度主题色维持与暗色一致的外壳气质。
+  --glass-bg: oklch(0.985 0.012 var(--accent-hue) / calc(0.72 + 0.28 * var(--ui-solidity, 0)));
+  --glass-bg-strong: oklch(1 0.006 var(--accent-hue) / calc(0.88 + 0.12 * var(--ui-solidity, 0)));
+  --glass-bg-popup: oklch(1 0.006 var(--accent-hue) / calc(0.88 + 0.12 * var(--ui-popup-solidity, 0.5)));
+  --glass-border: oklch(0.2 0.01 250 / 0.06);
+  --glass-border-strong: oklch(0.2 0.01 250 / 0.12);
+  --glass-highlight: inset 0 1px 0 oklch(1 0 0 / 0.5);
+  --glow-accent: 0 0 40px oklch(0.55 0.13 var(--accent-hue) / 0.12);
+  --glow-accent-strong: 0 0 60px oklch(0.55 0.13 var(--accent-hue) / 0.2);
+}
+
+// -----------------------------------------------------------------------------
+// 透出模式（html[data-translucent="1"]：壁纸图层启用，对齐 zcode-assistant）：
+// 表面全族从实底降为轻纱玻璃——壁纸连续透过整窗，壳层只留一层可读性薄雾。
+// 暗色取 zq useAppearance 实测值（0.3 / 0.42 + blur 12px）。
+// 亮色必须更厚（0.62 / 0.78）：浅色主题文字对比度依赖白底，壁纸亮部
+// （大片白色高光）会直接吃掉深色文字的对比度（实测截图踩坑）。
+// -----------------------------------------------------------------------------
+html[data-translucent='1'] {
+  --surface-translucent: oklch(0.16 0.012 var(--accent-hue) / calc(0.3 + 0.7 * var(--ui-solidity, 0)));
+  --surface-translucent-hover: oklch(0.2 0.014 var(--accent-hue) / calc(0.4 + 0.6 * var(--ui-solidity, 0)));
+  --glass-bg: oklch(0.16 0.012 var(--accent-hue) / calc(0.3 + 0.7 * var(--ui-solidity, 0)));
+  --glass-bg-strong: oklch(0.17 0.014 var(--accent-hue) / calc(0.42 + 0.58 * var(--ui-solidity, 0)));
+  --glass-bg-popup: oklch(0.16 0.012 var(--accent-hue) / calc(0.52 + 0.48 * var(--ui-popup-solidity, 0.5)));
+  /* 直接叠在壁纸上的裸文字（问候语等）的局部光晕底色 */
+  --welcome-text-halo: oklch(0.1 0.01 250 / 0.55);
+}
+
+html[data-translucent='1'].light {
+  --surface-translucent: oklch(1 0.012 var(--accent-hue) / calc(0.5 + 0.5 * var(--ui-solidity, 0)));
+  --surface-translucent-hover: oklch(1 0.016 var(--accent-hue) / calc(0.6 + 0.4 * var(--ui-solidity, 0)));
+  --glass-bg: oklch(1 0.012 var(--accent-hue) / calc(0.5 + 0.5 * var(--ui-solidity, 0)));
+  --glass-bg-strong: oklch(1 0.006 var(--accent-hue) / calc(0.66 + 0.34 * var(--ui-solidity, 0)));
+  --glass-bg-popup: oklch(1 0.006 var(--accent-hue) / calc(0.68 + 0.32 * var(--ui-popup-solidity, 0.5)));
+  --welcome-text-halo: oklch(1 0 0 / 0.75);
+}
+
+// 美股惯例：绿涨红跌。运行时由 global store 映射到根 data 属性。
+html[data-cn-market-color='false'] {
+  --up: var(--market-green);
+  --up-subtle: var(--market-green-subtle);
+  --down: var(--market-red);
+  --down-subtle: var(--market-red-subtle);
+}
+
+// 全局文字默认
+html {
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}

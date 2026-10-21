@@ -1,0 +1,572 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import ElementPlus from 'element-plus'
+import { setupMyUII18n } from 'myui'
+import PluginsPanel from '@/views/settings/components/PluginsPanel.vue'
+import { i18n } from '@/languages'
+import type { PluginCommandResult, PluginSecurityStatus, SkillSecurityState, SkillScanOutcome } from '@/api/omp/types'
+import type { SkillCatalogUserPatch } from '@/config/skillCatalog'
+
+const commandMocks = vi.hoisted(() => ({
+  listPlugins: vi.fn(),
+  listPluginMarketplaces: vi.fn(),
+  listMarketplacePlugins: vi.fn(),
+  getSkillCatalogPatch: vi.fn(),
+  setSkillCatalogPatch: vi.fn(),
+  skillSecurityState: vi.fn(),
+  installPlugin: vi.fn(),
+  runSkillRepair: vi.fn(),
+  rollbackSkillRepair: vi.fn(),
+  addPluginMarketplace: vi.fn(),
+  removePluginMarketplace: vi.fn(),
+  scanPluginSkills: vi.fn(),
+  setPluginEnabled: vi.fn(),
+  confirmDialog: vi.fn(),
+  toast: vi.fn(),
+  notify: vi.fn(),
+}))
+
+vi.mock('@/api/omp/commands', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/api/omp/commands')>()
+  return { ...actual, ...commandMocks }
+})
+
+vi.mock('@/components/MyUI', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/MyUI')>()
+  return {
+    ...actual,
+    confirmDialog: commandMocks.confirmDialog,
+    toast: commandMocks.toast,
+    notify: commandMocks.notify,
+  }
+})
+
+setupMyUII18n(i18n)
+enableAutoUnmount(afterEach)
+
+const EMPTY_CATALOG: SkillCatalogUserPatch = { hidden: [], modified: {}, custom: [] }
+const EMPTY_SECURITY: SkillSecurityState = { records: [], blacklist: [], installed: [] }
+
+function securityStatus(overrides: Partial<PluginSecurityStatus> = {}): PluginSecurityStatus {
+  return {
+    pluginId: 'plugin',
+    name: 'Plugin',
+    version: '1.0.0',
+    source: 'npm',
+    status: 'unscanned',
+    stale: false,
+    skillCount: 1,
+    quarantinedSkills: [],
+    scannedAt: '',
+    ...overrides,
+  }
+}
+
+function scanOutcome(overrides: Partial<SkillScanOutcome> = {}): SkillScanOutcome {
+  return {
+    pluginId: 'plugin',
+    version: '1.0.0',
+    status: 'clean',
+    skills: [],
+    quarantined: [],
+    error: '',
+    ...overrides,
+  }
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+async function mountPanel() {
+  return mount(PluginsPanel, {
+    global: { plugins: [i18n, ElementPlus] },
+    attachTo: document.body,
+  })
+}
+
+beforeEach(() => {
+  setActivePinia(createPinia())
+  localStorage.clear()
+  for (const mock of Object.values(commandMocks)) mock.mockReset()
+  commandMocks.listPlugins.mockResolvedValue({ npm: [], marketplace: [], error: '' })
+  commandMocks.listPluginMarketplaces.mockResolvedValue([])
+  commandMocks.listMarketplacePlugins.mockResolvedValue([])
+  commandMocks.getSkillCatalogPatch.mockResolvedValue(EMPTY_CATALOG)
+  commandMocks.setSkillCatalogPatch.mockResolvedValue(undefined)
+  commandMocks.skillSecurityState.mockResolvedValue(EMPTY_SECURITY)
+  commandMocks.confirmDialog.mockResolvedValue(true)
+  commandMocks.runSkillRepair.mockResolvedValue({
+    skill: 'ask-matt',
+    output: '已移除 SKILL.md 中的外发指令',
+    changedFiles: ['SKILL.md（修改）'],
+    findingFiles: ['SKILL.md'],
+    backupPath: 'C:/appdata/skill-repair-backups/ask-matt/1',
+  })
+  commandMocks.rollbackSkillRepair.mockResolvedValue(undefined)
+  commandMocks.setPluginEnabled.mockResolvedValue({ ok: true })
+  commandMocks.installPlugin.mockResolvedValue({ ok: true, command: '', output: '', exitCode: 0, error: '' })
+})
+
+afterEach(() => {
+  document.body.innerHTML = ''
+})
+
+it('插件命令失败时展示真实原因，而不是「命令退出码 N」这类壳信息', async () => {
+  commandMocks.addPluginMarketplace.mockResolvedValue({
+    ok: false,
+    command: 'omp plugin marketplace add x',
+    error: '命令退出码 1',
+    output:
+      'Failed to add marketplace: fatal: unable to access https://github.com/x.git: schannel: server closed abruptly',
+    exitCode: 1,
+  })
+  const wrapper = await mountPanel()
+  await flushPromises()
+
+  await wrapper.findAll('.plugin-seg-item')[1]!.trigger('click')
+  await flushPromises()
+  await wrapper
+    .findAllComponents({ name: 'MyButton' })
+    .find((button) => button.text().includes('添加市场'))!
+    .vm.$emit('click')
+  await flushPromises()
+  // 对话框 append-to-body，输入框挂在 document.body 上而不属于 wrapper
+  const sourceInput = [...document.body.querySelectorAll<HTMLInputElement>('.el-dialog input')].at(-1)!
+  sourceInput.value = 'https://github.com/x.git'
+  sourceInput.dispatchEvent(new Event('input', { bubbles: true }))
+  sourceInput.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }))
+  await flushPromises()
+
+  const messages = commandMocks.toast.mock.calls.map(([message]) => String(message))
+  expect(messages.some((message) => message.includes('schannel: server closed abruptly'))).toBe(true)
+  expect(messages).not.toContain('命令退出码 1')
+})
+
+describe('插件安全门禁与扫描', () => {
+  it('安检状态缺失时 fail closed，不调用扫描或启用命令', async () => {
+    commandMocks.listPlugins.mockResolvedValue({
+      npm: [
+        {
+          name: 'plugin',
+          version: '1.0.0',
+          path: 'C:/plugin',
+          description: '',
+          enabled: false,
+          enabledFeatures: [],
+          availableFeatures: [],
+          extensionCount: 0,
+          skillCount: 1,
+          skillRoots: [],
+        },
+      ],
+      marketplace: [],
+      error: '',
+    })
+    const wrapper = await mountPanel()
+    await flushPromises()
+
+    wrapper.findComponent({ name: 'ElSwitch' }).vm.$emit('change', true)
+    await flushPromises()
+
+    expect(commandMocks.notify).toHaveBeenCalledWith(
+      expect.objectContaining({ title: '无法确认插件安全状态' }),
+    )
+    expect(commandMocks.scanPluginSkills).not.toHaveBeenCalled()
+    expect(commandMocks.setPluginEnabled).not.toHaveBeenCalled()
+  })
+
+  it('stale 状态必须重扫；只有刷新后的 clean 状态才允许启用', async () => {
+    commandMocks.listPlugins.mockResolvedValue({
+      npm: [
+        {
+          name: 'plugin',
+          version: '1.0.0',
+          path: 'C:/plugin',
+          description: '',
+          enabled: false,
+          enabledFeatures: [],
+          availableFeatures: [],
+          extensionCount: 0,
+          skillCount: 1,
+          skillRoots: [],
+        },
+      ],
+      marketplace: [],
+      error: '',
+    })
+    commandMocks.skillSecurityState
+      .mockResolvedValueOnce({ ...EMPTY_SECURITY, installed: [securityStatus({ stale: true })] })
+      .mockResolvedValue({ ...EMPTY_SECURITY, installed: [securityStatus({ status: 'clean' })] })
+    commandMocks.scanPluginSkills.mockResolvedValue(scanOutcome())
+    const wrapper = await mountPanel()
+    await flushPromises()
+
+    wrapper.findComponent({ name: 'ElSwitch' }).vm.$emit('change', true)
+    await flushPromises()
+
+    expect(commandMocks.confirmDialog).toHaveBeenCalledWith(
+      expect.objectContaining({ title: '需要重新安全扫描' }),
+    )
+    expect(commandMocks.scanPluginSkills).toHaveBeenCalledWith('plugin', '')
+    expect(commandMocks.setPluginEnabled).toHaveBeenCalledWith('plugin', true, undefined)
+  })
+
+  it('扫描全部共享独立锁；任一失败时不发送“全部完成”成功提示', async () => {
+    const firstScan = deferred<SkillScanOutcome>()
+    commandMocks.skillSecurityState.mockResolvedValue({
+      ...EMPTY_SECURITY,
+      installed: [
+        securityStatus({ pluginId: 'one', name: 'One' }),
+        securityStatus({ pluginId: 'two', name: 'Two' }),
+      ],
+    })
+    commandMocks.scanPluginSkills
+      .mockReturnValueOnce(firstScan.promise)
+      .mockRejectedValueOnce(new Error('scan failed'))
+    const wrapper = await mountPanel()
+    await flushPromises()
+
+    await wrapper.findAll('.plugin-seg-item')[2]!.trigger('click')
+    const scanAll = wrapper
+      .findAllComponents({ name: 'MyButton' })
+      .find((button) => button.text().includes('扫描全部'))!
+    scanAll.vm.$emit('click')
+    scanAll.vm.$emit('click')
+    await flushPromises()
+    expect(commandMocks.scanPluginSkills).toHaveBeenCalledTimes(1)
+
+    firstScan.resolve(scanOutcome({ pluginId: 'one' }))
+    await flushPromises()
+    expect(commandMocks.scanPluginSkills).toHaveBeenCalledTimes(2)
+
+    const aggregateSuccess = commandMocks.toast.mock.calls.some(([message]) =>
+      String(message).includes('个插件的扫描'),
+    )
+    expect(aggregateSuccess).toBe(false)
+  })
+
+  it('扫描期间弹出进度对话框，逐条推进到最终结果', async () => {
+    const firstScan = deferred<SkillScanOutcome>()
+    commandMocks.skillSecurityState.mockResolvedValue({
+      ...EMPTY_SECURITY,
+      installed: [
+        securityStatus({ pluginId: 'one', name: 'One' }),
+        securityStatus({ pluginId: 'two', name: 'Two' }),
+      ],
+    })
+    commandMocks.scanPluginSkills.mockReturnValueOnce(firstScan.promise).mockResolvedValueOnce(scanOutcome())
+    const wrapper = await mountPanel()
+    await flushPromises()
+
+    await wrapper.findAll('.plugin-seg-item')[2]!.trigger('click')
+    const scanAll = wrapper
+      .findAllComponents({ name: 'MyButton' })
+      .find((button) => button.text().includes('扫描全部'))!
+    scanAll.vm.$emit('click')
+    await flushPromises()
+
+    // 弹窗 append-to-body，从 document 里取行；未完成的第二个插件仍是「排队中」
+    expect(document.querySelectorAll('.scan-progress-row')).toHaveLength(2)
+    const rows = () => [...document.querySelectorAll<HTMLElement>('.scan-progress-row')]
+    expect(rows()[0]!.textContent).toContain('扫描中')
+    expect(rows()[1]!.textContent).toContain('排队中')
+
+    firstScan.resolve(scanOutcome({ pluginId: 'one' }))
+    await flushPromises()
+    expect(rows()[0]!.textContent).toContain('通过')
+    // 扫描结束后入口仍可回看，不再标「进行中」
+    expect(wrapper.find('.plugin-scan-progress').classes()).not.toContain('running')
+  })
+
+  it('安装进行中弹出进度对话框；同名包冲突时询问是否覆盖，确认后带 --force 重试', async () => {
+    const firstInstall = deferred<PluginCommandResult>()
+    commandMocks.installPlugin
+      .mockReturnValueOnce(firstInstall.promise)
+      .mockResolvedValueOnce({ ok: true, command: '', output: '', exitCode: 0, error: '' })
+    const wrapper = await mountPanel()
+    await flushPromises()
+
+    const custom = wrapper
+      .findAllComponents({ name: 'MyButton' })
+      .find((button) => button.text().includes('自定义安装'))!
+    custom.vm.$emit('click')
+    await flushPromises()
+    // 自定义安装对话框 append-to-body：按「安装目标」定位表单输入框
+    const dialog = [...document.querySelectorAll<HTMLElement>('.el-dialog')].find((item) =>
+      item.textContent?.includes('安装目标'),
+    )!
+    const input = dialog.querySelector<HTMLInputElement>('input')!
+    input.value = 'ponytail@ponytail'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    await flushPromises()
+    dialog.querySelector<HTMLButtonElement>('.el-button--primary')!.click()
+    await flushPromises()
+
+    // 安装未返回前：进度弹窗显示目标名
+    expect(document.querySelector('.install-progress-name')?.textContent).toContain('ponytail@ponytail')
+
+    firstInstall.resolve({
+      ok: false,
+      command: 'omp plugin install ponytail@ponytail',
+      output:
+        '✘ Failed to install ponytail@ponytail: Error: Runtime package name "@dietrichgebert/ponytail" conflicts with installed package "@dietrichgebert/ponytail"',
+      exitCode: 1,
+      error: '',
+    })
+    await flushPromises()
+
+    expect(commandMocks.confirmDialog).toHaveBeenCalledWith(
+      expect.objectContaining({ title: '插件已安装' }),
+    )
+    expect(commandMocks.installPlugin).toHaveBeenNthCalledWith(2, 'ponytail@ponytail', 'user', true)
+    // 安装结果先于安检反馈：装成功就要明说，避免把安检失败读成安装失败
+    expect(commandMocks.toast).toHaveBeenCalledWith('安装完成', { type: 'success' })
+    // 覆盖安装结束后进度弹窗收起（el-dialog 关闭后内容仍挂载，判 overlay 隐藏）
+    const overlay = document.querySelector('.install-progress-name')?.closest<HTMLElement>('.el-overlay')
+    expect(overlay?.style.display).toBe('none')
+  })
+
+  it('AI 修复弹结果对话框；回退走备份并自动重扫', async () => {
+    commandMocks.skillSecurityState.mockResolvedValue({
+      ...EMPTY_SECURITY,
+      blacklist: [
+        {
+          skill: 'ask-matt',
+          reason: '[high] 外发指令',
+          pluginId: 'mattpocock-skills@mattpocock',
+          version: '1.3.1',
+          quarantinedAt: '2026-10-18 20:00:00',
+        },
+      ],
+    })
+    commandMocks.scanPluginSkills.mockResolvedValue(scanOutcome())
+    const wrapper = await mountPanel()
+    await flushPromises()
+
+    await wrapper.findAll('.plugin-seg-item')[2]!.trigger('click')
+    await flushPromises()
+    const aiRepair = wrapper
+      .findAllComponents({ name: 'MyButton' })
+      .find((button) => button.text().includes('AI 修复'))!
+    aiRepair.vm.$emit('click')
+    await flushPromises()
+
+    // 修复结果对话框：改动文件与 AI 自述都在
+    const dialog = [...document.querySelectorAll<HTMLElement>('.el-dialog')].find((item) =>
+      item.textContent?.includes('修复结果'),
+    )!
+    expect(dialog.textContent).toContain('SKILL.md（修改）')
+    expect((dialog.querySelector('textarea') as HTMLTextAreaElement).value).toContain('已移除 SKILL.md 中的外发指令')
+
+    // 回退：确认后走备份路径并触发该插件重扫
+    const rollback = [...dialog.querySelectorAll('button')].find((item) =>
+      item.textContent?.includes('回退'),
+    )!
+    rollback.click()
+    await flushPromises()
+    expect(commandMocks.rollbackSkillRepair).toHaveBeenCalledWith('C:/appdata/skill-repair-backups/ask-matt/1')
+    expect(commandMocks.scanPluginSkills).toHaveBeenCalledWith('mattpocock-skills@mattpocock', '')
+  })
+
+  it('相似插件提醒只弹一次：点「仍要安装」后不再重入提醒', async () => {
+    commandMocks.listPlugins.mockResolvedValue({
+      npm: [
+        {
+          name: 'code-review-helper',
+          version: '1.0.0',
+          path: 'C:/plugins/code-review-helper',
+          description: '',
+          enabled: true,
+          enabledFeatures: [],
+          availableFeatures: [],
+          extensionCount: 0,
+          skillCount: 0,
+          skillRoots: [],
+        },
+      ],
+      marketplace: [],
+      error: '',
+    })
+    const wrapper = await mountPanel()
+    await flushPromises()
+
+    const custom = wrapper
+      .findAllComponents({ name: 'MyButton' })
+      .find((button) => button.text().includes('自定义安装'))!
+    custom.vm.$emit('click')
+    await flushPromises()
+    const installDialog = [...document.querySelectorAll<HTMLElement>('.el-dialog')].find((item) =>
+      item.textContent?.includes('安装目标'),
+    )!
+    const input = installDialog.querySelector<HTMLInputElement>('input')!
+    input.value = 'code-review-helper-extra'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    await flushPromises()
+    installDialog.querySelector<HTMLButtonElement>('.el-button--primary')!.click()
+    await flushPromises()
+
+    // 命中相似：先不安装
+    const similarDialog = [...document.querySelectorAll<HTMLElement>('.el-dialog')].find((item) =>
+      item.textContent?.includes('用途相近'),
+    )!
+    expect(similarDialog.textContent).toContain('code-review-helper')
+    expect(commandMocks.installPlugin).not.toHaveBeenCalled()
+
+    // 「仍要安装」必须真的开始安装，而不是再次弹同一个框（旧实现会原地死循环）
+    const proceed = [...similarDialog.querySelectorAll('button')].find((item) =>
+      item.textContent?.includes('仍要安装'),
+    )!
+    proceed.click()
+    await flushPromises()
+    expect(commandMocks.installPlugin).toHaveBeenCalledTimes(1)
+    expect(commandMocks.installPlugin).toHaveBeenCalledWith('code-review-helper-extra', 'user', false)
+  })
+
+  it('详情对话框的启停开关跟随列表同步（不关框也要更新）', async () => {
+    commandMocks.listPlugins.mockResolvedValue({
+      npm: [
+        {
+          name: 'sync-check',
+          version: '1.0.0',
+          path: 'C:/plugins/sync-check',
+          description: '',
+          enabled: true,
+          enabledFeatures: [],
+          availableFeatures: [],
+          extensionCount: 0,
+          skillCount: 0,
+          skillRoots: [],
+        },
+      ],
+      marketplace: [],
+      error: '',
+    })
+    const wrapper = await mountPanel()
+    await flushPromises()
+
+    // 打开详情（快照实现下，这一步之后 detailPlugin 就再不更新）
+    await wrapper.findAllComponents({ name: 'MyButton' }).find((button) => button.text().includes('详情'))!.vm.$emit('click')
+    await flushPromises()
+
+    // 列表上的开关关掉插件，父层 refreshAll 会把 snapshot 换成 enabled:false
+    commandMocks.listPlugins.mockResolvedValue({
+      npm: [
+        {
+          name: 'sync-check',
+          version: '1.0.0',
+          path: 'C:/plugins/sync-check',
+          description: '',
+          enabled: false,
+          enabledFeatures: [],
+          availableFeatures: [],
+          extensionCount: 0,
+          skillCount: 0,
+          skillRoots: [],
+        },
+      ],
+      marketplace: [],
+      error: '',
+    })
+    await wrapper.find('.plugin-row-actions .el-switch').trigger('click')
+    await flushPromises()
+
+    // 详情对话框里的启用开关 / 状态必须与列表一致，而不是停在打开那一刻的 true
+    const detailDialog = [...document.querySelectorAll<HTMLElement>('.el-dialog')].find((item) =>
+      item.textContent?.includes('sync-check'),
+    )!
+    const detailSwitch = detailDialog.querySelector<HTMLElement>('.el-switch')
+    expect(detailSwitch?.classList.contains('is-checked'), '详情开关必须跟随列表变为关闭').toBe(false)
+  })
+
+  it('市场源管理对话框列出源与目录路径，并支持 GUI 层禁用', async () => {
+    commandMocks.listPluginMarketplaces.mockResolvedValue([
+      {
+        name: 'anthropic-agent-skills',
+        sourceType: 'github',
+        sourceUri: 'anthropics/skills',
+        catalogPath: 'C:/Users/tester/.omp/marketplaces/anthropic/marketplace.json',
+        updatedAt: '2026-10-18 09:00:00',
+      },
+    ])
+    const wrapper = await mountPanel()
+    await flushPromises()
+
+    await wrapper.findAll('.plugin-seg-item')[1]!.trigger('click')
+    await flushPromises()
+    const entry = wrapper
+      .findAllComponents({ name: 'MyButton' })
+      .find((button) => button.text().includes('市场源'))!
+    entry.vm.$emit('click')
+    await flushPromises()
+
+    const dialog = [...document.querySelectorAll<HTMLElement>('.el-dialog')].find((item) =>
+      item.textContent?.includes('市场源管理'),
+    )!
+    expect(dialog.textContent).toContain('anthropic-agent-skills')
+    expect(dialog.textContent).toContain('marketplace.json')
+    // 禁用只动 GUI 层，不调用 omp 命令
+    const disable = [...dialog.querySelectorAll('button')].find((item) => item.textContent?.trim() === '禁用')!
+    disable.click()
+    await flushPromises()
+    expect(commandMocks.removePluginMarketplace).not.toHaveBeenCalled()
+    expect(localStorage.getItem('omp-disabled-marketplaces')).toContain('anthropic-agent-skills')
+  })
+})
+
+describe('推荐清单持久化', () => {
+  it('失败 mutation 单独回滚，等待中的后续 mutation 串行重放', async () => {
+    const firstSave = deferred<void>()
+    const initial: SkillCatalogUserPatch = {
+      hidden: [],
+      modified: {},
+      custom: [
+        { id: 'custom/one', installTarget: 'one', categories: ['general'], summary: 'One' },
+        { id: 'custom/two', installTarget: 'two', categories: ['general'], summary: 'Two' },
+      ],
+    }
+    commandMocks.getSkillCatalogPatch.mockResolvedValue(initial)
+    commandMocks.setSkillCatalogPatch
+      .mockReturnValueOnce(firstSave.promise)
+      .mockResolvedValueOnce(undefined)
+    const wrapper = await mountPanel()
+    await flushPromises()
+
+    await wrapper.findAll('.plugin-seg-item')[1]!.trigger('click')
+    const manage = wrapper
+      .findAllComponents({ name: 'MyButton' })
+      .find((button) => button.text().includes('推荐清单'))!
+    manage.vm.$emit('click')
+    await flushPromises()
+
+    const row = (id: string) =>
+      [...document.querySelectorAll<HTMLElement>('.catalog-list .recommend-row')].find((item) =>
+        item.textContent?.includes(id),
+      )!
+    const hide = (id: string) => {
+      const button = [...row(id).querySelectorAll('button')].find((item) => item.textContent?.trim() === '隐藏')!
+      button.click()
+    }
+
+    hide('custom/one')
+    await flushPromises()
+    expect(row('custom/one').classList.contains('hidden')).toBe(true)
+    hide('custom/two')
+    await flushPromises()
+    expect(commandMocks.setSkillCatalogPatch).toHaveBeenCalledTimes(1)
+
+    firstSave.reject(new Error('disk full'))
+    await flushPromises()
+    expect(commandMocks.setSkillCatalogPatch).toHaveBeenCalledTimes(2)
+    expect(commandMocks.setSkillCatalogPatch.mock.calls[1]?.[0]).toMatchObject({ hidden: ['custom/two'] })
+    expect(row('custom/one').classList.contains('hidden')).toBe(false)
+    expect(row('custom/two').classList.contains('hidden')).toBe(true)
+  })
+})

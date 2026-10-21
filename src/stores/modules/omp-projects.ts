@@ -1,0 +1,435 @@
+/**
+ * 项目元数据与回收站（localStorage 持久化）。
+ *
+ * - 项目 = 工作区路径：类型（开发/设计/日常）、显示名覆盖、归档时间；
+ *   归档项目 = 该项目会话逐条进回收站 + 项目标记不可用（「整组收起」）；
+ *   恢复项目只清项目标记，不动已归档的会话（恢复项目 ≠ 恢复那批会话）；
+ * - 会话归档按 sessionId 记录（隐藏显示，回收站可找回）；
+ * - 回收站：默认开启、保留 30 天，到期由 purgeExpired 真正删除会话文件
+ *   （Rust delete_sessions，仅允许删 agent sessions 目录内的 .jsonl）；
+ * - 回收站关闭时归档 = 立即彻底删除（调用方负责强提示）。
+ */
+import { defineStore } from 'pinia'
+import piniaPersistConfig from '@/stores/helper/persist'
+import { pruneSessionMemories, pruneSessionMemoriesForProject } from '@/services/omp/session-memories'
+import { deleteSessions, listSessions } from '@/api/omp/commands'
+import { projectNameOf as folderNameOf } from '@/stores/modules/omp-tasks'
+import { isTaskBusy } from '@/services/omp/session-registry'
+
+export interface ProjectMeta {
+  path: string
+  /** 业务类型（字符串：内置 dev/design/daily 或用户自建类型；自建类型被删除后保留旧值待重选） */
+  type: string
+  /**
+   * 业务类型是否已由用户显式选定。
+   * ensureMeta 会给每个新路径兜一个默认的 dev，但那不是用户的选择——选完新文件夹后
+   * 靠这个标记区分「默认 dev」与「用户就想要 dev」，前者要弹窗补选业务类型。
+   * 存量数据没有该字段，按未选定处理（不主动弹窗，只在用户再选该目录时提示一次）。
+   */
+  typeChosen?: boolean
+  /** 显示名覆盖（空 = 用目录名） */
+  name?: string
+  /** 有值 = 已归档（回收站中） */
+  archivedAt?: number
+}
+
+export interface ArchivedSession {
+  id: string
+  title: string
+  cwd: string
+  /** 会话文件绝对路径（彻底删除用；历史记录缺失时可能为空） */
+  file: string
+  archivedAt: number
+}
+
+export const RECYCLE_RETENTION_OPTIONS = [7, 15, 30, 60] as const
+
+/** 侧栏视图：按项目分组（可拖动排序）/ 按时间线（全部会话按最近执行排序） */
+export type SidebarViewMode = 'project' | 'time'
+
+const DAY_MS = 86_400_000
+
+interface SessionFilesDeleteResult {
+  ok: boolean
+  requested: number
+  /** IPC 抛错时无法确认实际删除数；正常返回但数量不足时为已知删除数。 */
+  deleted: number | null
+  error: string
+}
+
+function errorText(cause: unknown, fallback: string): string {
+  if (cause instanceof Error && cause.message.trim()) return cause.message
+  const text = String(cause ?? '').trim()
+  return text || fallback
+}
+
+/** 删除文件并给出可判定结果；调用方只有拿到 ok=true 才能提交回收站状态。 */
+async function removeSessionFiles(files: string[]): Promise<SessionFilesDeleteResult> {
+  const valid = [...new Set(files.map((file) => file.trim()).filter(Boolean))]
+  if (!valid.length) return { ok: true, requested: 0, deleted: 0, error: '' }
+  try {
+    const deleted = await deleteSessions(valid)
+    if (deleted !== valid.length) {
+      return {
+        ok: false,
+        requested: valid.length,
+        deleted,
+        error: `会话文件删除不完整（${deleted}/${valid.length}）`,
+      }
+    }
+    return { ok: true, requested: valid.length, deleted, error: '' }
+  } catch (cause) {
+    return {
+      ok: false,
+      requested: valid.length,
+      deleted: null,
+      error: errorText(cause, '会话文件删除失败'),
+    }
+  }
+}
+
+async function removeSessionFilesOrThrow(files: string[]): Promise<void> {
+  const result = await removeSessionFiles(files)
+  if (!result.ok) throw new Error(result.error)
+}
+
+export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
+  state: () => ({
+    projects: {} as Record<string, ProjectMeta>,
+    /** 会话显示名覆盖（sessionId → 名称） */
+    sessionNames: {} as Record<string, string>,
+    /** 置顶会话（sessionId → true，组内置顶排序，对齐 ZCode 任务列表） */
+    pinnedSessions: {} as Record<string, true>,
+    /** 折叠的项目分组（cwd → true） */
+    collapsedGroups: {} as Record<string, true>,
+    /** 项目展示顺序（cwd 列表；拖拽重排后写入，未提及的项目追加在末尾） */
+    projectOrder: [] as string[],
+    /** 侧栏视图：按项目 / 按时间（持久化，默认按项目） */
+    sidebarView: 'project' as SidebarViewMode,
+    archivedSessions: [] as ArchivedSession[],
+    recycleBinEnabled: true,
+    recycleRetentionDays: 30,
+    /** 自动归档：超过闲置周期没有新对话的会话，启动时批量归档 */
+    autoArchiveEnabled: false,
+    autoArchiveDays: 30,
+  }),
+  getters: {
+    /** 已归档项目列表（回收站展示，新→旧） */
+    archivedProjectList(state): ProjectMeta[] {
+      return Object.values(state.projects)
+        .filter((meta) => meta.archivedAt)
+        .sort((a, b) => (b.archivedAt ?? 0) - (a.archivedAt ?? 0))
+    },
+    /** 已归档会话列表（回收站展示，新→旧） */
+    archivedSessionList(state): ArchivedSession[] {
+      return [...state.archivedSessions].sort((a, b) => b.archivedAt - a.archivedAt)
+    },
+  },
+  actions: {
+    /* ---------- 项目元数据 ---------- */
+
+    ensureMeta(path: string): ProjectMeta {
+      const existing = this.projects[path]
+      if (existing) return existing
+      const created: ProjectMeta = { path, type: 'dev' }
+      this.projects[path] = created
+      return created
+    },
+
+    projectTypeOf(path: string): string {
+      return this.projects[path]?.type ?? 'dev'
+    },
+
+    /**
+     * 项目显示名（只读派生，唯一来源）：
+     * 1）项目设置对话框里保存的名称优先；
+     * 2）未命名时用目录名（明确的文件夹名）。
+     * 顶部项目栏 / 侧栏分组 / 项目下拉都走这里，保证同一项目各处名称一致；
+     * 改名只经右键菜单 → 项目设置对话框，展示处不做就地编辑。
+     */
+    projectNameOf(path: string, fallback?: string): string {
+      const named = this.projects[path]?.name?.trim()
+      if (named) return named
+      const given = fallback?.trim()
+      return given || folderNameOf(path ?? '')
+    },
+
+    isProjectArchived(path: string): boolean {
+      return Boolean(this.projects[path]?.archivedAt)
+    },
+
+    isSessionArchived(id: string): boolean {
+      return this.archivedSessions.some((entry) => entry.id === id)
+    },
+
+    setProjectType(path: string, type: string): void {
+      const meta = this.ensureMeta(path)
+      meta.type = type
+      // 走这个动作的都算「用户已经选过」，之后不再因缺类型弹窗
+      meta.typeChosen = true
+    },
+
+    renameProject(path: string, name: string): void {
+      const meta = this.ensureMeta(path)
+      const trimmed = name.trim()
+      if (trimmed) meta.name = trimmed
+      else delete meta.name
+    },
+
+    /**
+     * 项目路径过户（右键「修改文件夹路径」）：把按旧路径记账的全部状态改挂到新路径。
+     * 会话记录本身不在这里改——扫描出口的别名表负责换算 cwd（见 workspace-aliases），
+     * 这里只管桌面端自己的键：元数据 / 排序 / 折叠状态 / 归档会话的 cwd。
+     */
+    rekeyProject(oldPath: string, newPath: string): void {
+      const from = oldPath.trim()
+      const to = newPath.trim()
+      if (!from || !to || from === to) return
+      const meta = this.projects[from]
+      if (meta) {
+        delete this.projects[from]
+        this.projects[to] = meta
+      }
+      this.projectOrder = this.projectOrder.map((path) => (path === from ? to : path))
+      if (this.collapsedGroups[from]) {
+        const next = { ...this.collapsedGroups }
+        delete next[from]
+        next[to] = true
+        this.collapsedGroups = next
+      }
+      for (const entry of this.archivedSessions) {
+        if (entry.cwd === from) entry.cwd = to
+      }
+    },
+
+    /* ---------- 会话显示名 ---------- */
+
+    sessionTitleOf(id: string, fallback: string): string {
+      return this.sessionNames[id]?.trim() || fallback
+    },
+
+    setSessionName(id: string, name: string): void {
+      const trimmed = name.trim()
+      if (trimmed) this.sessionNames[id] = trimmed
+      else delete this.sessionNames[id]
+    },
+
+    /* ---------- 置顶 / 分组折叠 ---------- */
+
+    isSessionPinned(id: string): boolean {
+      return Boolean(this.pinnedSessions[id])
+    },
+
+    toggleSessionPin(id: string): void {
+      if (this.pinnedSessions[id]) delete this.pinnedSessions[id]
+      else this.pinnedSessions[id] = true
+    },
+
+    isGroupCollapsed(cwd: string): boolean {
+      return Boolean(this.collapsedGroups[cwd])
+    },
+
+    toggleGroupCollapsed(cwd: string): void {
+      if (this.collapsedGroups[cwd]) delete this.collapsedGroups[cwd]
+      else this.collapsedGroups[cwd] = true
+    },
+
+    /**
+     * 批量设置分组折叠（只作用于调用方传进来的可见分组）。
+     * 收起时合并写入、展开时逐个删键：列表外的项目（归档等）不在本次操作范围内，
+     * 它们的折叠状态与用户此刻看到的列表无关，不该被顺手改掉。
+     */
+    setGroupsCollapsed(cwds: string[], collapsed: boolean): void {
+      // 整份换新引用：一次批量改动只发一轮响应式通知，语义上也比逐键增删清楚
+      const next = { ...this.collapsedGroups }
+      for (const cwd of cwds) {
+        if (collapsed) next[cwd] = true
+        else delete next[cwd]
+      }
+      this.collapsedGroups = next
+    },
+
+    /* ---------- 项目排序 / 侧栏视图 ---------- */
+
+    /** 项目展示顺序整体写入（拖拽重排后调用；空数组 = 回到默认顺序） */
+    setProjectOrder(order: string[]): void {
+      this.projectOrder = [...order]
+    },
+
+    setSidebarView(view: SidebarViewMode): void {
+      this.sidebarView = view === 'time' ? 'time' : 'project'
+    },
+
+    /* ---------- 归档 / 恢复 ---------- */
+
+    /**
+     * 归档项目（「整组收起」语义）：
+     * 1. 该项目下的**全部会话**逐条归档进回收站（回收站里能逐条找回或彻底删除）；
+     * 2. 项目标记为不可用（archivedAt），侧栏不再出现该分组。
+     *
+     * excludeIds 非空 = 「部分归档」：运行中的会话被调用方保留（归档会打断执行），
+     * 只归档其余会话，**不设项目标记**——保留的会话还要在侧栏显示，整组隐藏会把它们一起藏掉。
+     *
+     * 不依赖「项目标记屏蔽会话」来隐藏——那样之后在同一个目录新建的会话会被旧标记连坐，
+     * 表现为「新建的项目和会话也进了归档」。归档就是归档当时这一批。
+     *
+     * 会话清单以扫盘为准（全量增量扫描）而非调用方已加载的侧栏列表——侧栏只加载最新
+     * 300 条，超限部分不在列表里，但 30 天后 purgeExpired 仍会按项目全量删除它们：
+     * 只按列表归档会出现「从未进过回收站、却被彻底删除」的会话。扫盘失败时直接拒绝，
+     * 保留调用方参数仅用于兼容既有调用签名。
+     */
+    async archiveProject(
+      path: string,
+      _fallbackSessions: Array<{ id: string; title: string; cwd: string; file?: string }> = [],
+      excludeIds: string[] = [],
+    ): Promise<void> {
+      const exclude = new Set(excludeIds)
+      const sessions = await listSessions(1000, true)
+      for (const session of sessions) {
+        if (session.cwd !== path) continue
+        if (exclude.has(session.id)) continue
+        this.archiveSession(session)
+      }
+      // 有运行中的会话被保留：它们还要在侧栏显示，项目标记不能设（设了整组会被隐藏）
+      if (exclude.size > 0) return
+      this.ensureMeta(path).archivedAt = Date.now()
+      // 归档后该项目不在侧栏出现，顺序表里留着只会是死键
+      this.projectOrder = this.projectOrder.filter((cwd) => cwd !== path)
+    },
+
+    /**
+     * 恢复项目可用：**只清掉项目标记，不动已归档的会话**。
+     *
+     * 「恢复项目」表达的是「我要重新开发这个项目」，与之前归档的那批会话无关——
+     * 那些会话留在回收站里，需要时逐条恢复或彻底删除即可（归档时它们已各自入回收站，
+     * 不会因为项目恢复而重新出现在侧栏）。
+     */
+    restoreProject(path: string): void {
+      const meta = this.projects[path]
+      if (meta) delete meta.archivedAt
+    },
+
+    /**
+     * 项目被归档后又在同目录新建了会话：自动恢复该项目可用。
+     *
+     * 「归档」是收起当时那一批，不是把目录永久设为不可用——用户在归档目录里
+     * 继续开工（新建项目/新建会话）就说明它重新启用了，标记不该继续挡着。
+     * 只清项目标记，已归档的旧会话仍留在回收站（恢复项目 ≠ 恢复那批会话）。
+     * 返回是否发生了恢复（调用方可据此提示）。
+     */
+    restoreProjectIfArchived(path: string): boolean {
+      const meta = this.projects[path]
+      if (!meta?.archivedAt) return false
+      this.restoreProject(path)
+      return true
+    },
+
+    /** 归档会话：仅隐藏与记录，不动文件 */
+    archiveSession(task: { id: string; title: string; cwd: string; file?: string }): void {
+      if (this.isSessionArchived(task.id)) return
+      this.archivedSessions.push({
+        id: task.id,
+        title: task.title,
+        cwd: task.cwd,
+        file: task.file ?? '',
+        archivedAt: Date.now(),
+      })
+    },
+
+    restoreSession(id: string): void {
+      this.archivedSessions = this.archivedSessions.filter((entry) => entry.id !== id)
+    },
+
+    /* ---------- 彻底删除（真实删除会话文件） ---------- */
+
+    /** 彻底删除单个归档会话；文件未确认全部删除前不移出回收站。 */
+    async deleteSessionForever(id: string): Promise<void> {
+      const entry = this.archivedSessions.find((item) => item.id === id)
+      if (entry?.file) await removeSessionFilesOrThrow([entry.file])
+      this.restoreSession(id)
+      // 会话已不存在，挂着它的会话记忆也无处可挂
+      pruneSessionMemories(id)
+    },
+
+    /** 彻底删除归档项目：删除归档时点之前产生的该工作区全部会话文件（归档后新产生的保留） */
+    async deleteProjectForever(path: string): Promise<void> {
+      const meta = this.projects[path]
+      if (!meta?.archivedAt) return
+      // 需要的是归档时点之前的「最老」会话，而索引缓存只保留最新的 300 条 → 强制全量增量扫描
+      const sessions = await listSessions(1000, true)
+      const cutoffSec = meta.archivedAt / 1000
+      const files = sessions
+        .filter((session) => session.cwd === path && session.file && session.modified <= cutoffSec)
+        .map((session) => session.file)
+      await removeSessionFilesOrThrow(files)
+      // 扫盘与文件删除都成功后才提交回收站状态。
+      this.archivedSessions = this.archivedSessions.filter((entry) => entry.cwd !== path)
+      delete this.projects[path]
+      pruneSessionMemoriesForProject(path)
+    },
+
+    /** 回收站到期清理：先扫齐全部目标并确认删除，再统一提交会话与项目状态。 */
+    async purgeExpired(): Promise<void> {
+      const now = Date.now()
+      const retentionMs = this.recycleRetentionDays * DAY_MS
+      const expiredSessions = this.archivedSessions.filter((entry) => now - entry.archivedAt >= retentionMs)
+      const expiredProjects = this.archivedProjectList.filter((meta) => now - (meta.archivedAt ?? 0) >= retentionMs)
+      const files = expiredSessions.map((entry) => entry.file)
+
+      if (expiredProjects.length) {
+        // 所有到期项目共用一次全量扫描；任一扫描失败时尚未删除文件或更新状态。
+        const sessions = await listSessions(1000, true)
+        for (const meta of expiredProjects) {
+          const cutoffSec = (meta.archivedAt ?? 0) / 1000
+          files.push(
+            ...sessions
+              .filter((session) => session.cwd === meta.path && session.file && session.modified <= cutoffSec)
+              .map((session) => session.file),
+          )
+        }
+      }
+
+      await removeSessionFilesOrThrow(files)
+
+      if (expiredSessions.length) {
+        const expiredIds = new Set(expiredSessions.map((entry) => entry.id))
+        this.archivedSessions = this.archivedSessions.filter((entry) => !expiredIds.has(entry.id))
+        for (const id of expiredIds) pruneSessionMemories(id)
+      }
+      if (expiredProjects.length) {
+        const expiredPaths = new Set(expiredProjects.map((meta) => meta.path))
+        this.archivedSessions = this.archivedSessions.filter((entry) => !expiredPaths.has(entry.cwd))
+        for (const path of expiredPaths) {
+          delete this.projects[path]
+          pruneSessionMemoriesForProject(path)
+        }
+      }
+    },
+
+    /**
+     * 自动归档闲置会话：最后修改时间（= 最后一次对话）早于闲置周期的会话批量归档，
+     * 归档动作与手动归档一致（受回收站开关与保留期约束）。返回本次归档条数。
+     */
+    async autoArchiveIdleSessions(): Promise<number> {
+      if (!this.autoArchiveEnabled) return 0
+      const cutoffSec = Date.now() / 1000 - this.autoArchiveDays * DAY_MS / 1000
+      let archived = 0
+      try {
+        const sessions = await listSessions(1000, true)
+        for (const session of sessions) {
+          if (session.modified >= cutoffSec || this.isSessionArchived(session.id)) continue
+          // 自动归档不能让仍在 streaming / awaitingResponse 的会话凭空消失。
+          if (isTaskBusy(session.id)) continue
+          this.archiveSession(session)
+          archived += 1
+        }
+      } catch {
+        // 浏览器预览 / 会话目录不可读：静默跳过
+      }
+      return archived
+    },
+  },
+  persist: {
+    ...piniaPersistConfig('ompdesktop-projects'),
+  },
+})

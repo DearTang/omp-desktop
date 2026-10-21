@@ -1,0 +1,443 @@
+#!/usr/bin/env node
+/**
+ * 为 OMP Desktop 创建 Gitee release 并附上构建好的 NSIS 安装器。
+ *
+ * 用法：
+ *   node scripts/publish-gitee-release.mjs <version> <notes-file> [installer-path]
+ *
+ *   version         不带 "v" 前缀的版本号，如 "1.10.0"（tag 为 v1.10.0）
+ *   notes-file      Markdown 文件，内容作为 release 正文
+ *   installer-path  可选；推荐显式传入本次构建的 *-setup.exe。省略时仅在
+ *                   NSIS 目录中找到唯一一个精确匹配版本的文件才兼容旧调用。
+ *
+ * 发布前会同时校验安装器文件名、dist/version.json 的 semver/buildId/buildTime，
+ * 以及安装器是否晚于该构建元数据。网络请求发生前完成全部本地校验。
+ *
+ * Token 解析（取第一个非空者）：
+ *   1. $GITEE_TOKEN 环境变量
+ *   2. 仓库根 .gitee-token 文件（旧约定）
+ *   3. 仓库根 .gitee-token.json 的 access_token 字段
+ *
+ * 任何路径都不得把 token 值打印或写进报错——包括 JSON.parse 自己的 message
+ * （它会内嵌源文件出错位置前后约十个字符的窗口，正好落在 access_token 上）。
+ */
+import { execFileSync } from 'node:child_process'
+import { existsSync, readFileSync } from 'node:fs'
+import { readFile, readdir, stat } from 'node:fs/promises'
+import { basename, dirname, join, resolve } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
+
+const SCRIPT_PATH = fileURLToPath(import.meta.url)
+const ROOT = resolve(dirname(SCRIPT_PATH), '..')
+const OWNER = 'argustang'
+const REPO = 'omp-desktop'
+const API = `https://gitee.com/api/v5/repos/${OWNER}/${REPO}`
+const MAX_ATTEMPTS = 4
+const SEMVER_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
+
+export function normalizeVersion(rawVersion) {
+  const version = String(rawVersion ?? '').trim().replace(/^v/i, '')
+  if (!version) throw new Error('发布版本号不能为空')
+  if (!SEMVER_PATTERN.test(version)) throw new Error(`发布版本号不是有效 semver：${version}`)
+  return version
+}
+
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function hasExactInstallerVersion(fileName, version) {
+  if (!fileName.toLowerCase().endsWith('-setup.exe')) return false
+  const token = new RegExp(`(?<![0-9A-Za-z])v?${escapeRegExp(version)}(?![0-9A-Za-z])`, 'i')
+  return token.test(fileName)
+}
+
+export function assertVersionedInstallerName(fileName, version) {
+  if (!fileName.toLowerCase().endsWith('-setup.exe')) {
+    throw new Error(`安装器 ${fileName} 不是 NSIS *-setup.exe`)
+  }
+  if (!hasExactInstallerVersion(fileName, version)) {
+    throw new Error(`安装器 ${fileName} 不包含精确版本号 ${version}`)
+  }
+  return fileName
+}
+
+/** NSIS 安装器体积下限：Tauri 桌面端正常在数 MB 量级，低于 1 MiB 一定是构建被截断 */
+const MIN_INSTALLER_BYTES = 1024 * 1024
+
+export function assertInstallerSize(fileName, size) {
+  if (size < MIN_INSTALLER_BYTES) {
+    throw new Error(
+      `安装器 ${fileName} 体积异常（${size} 字节）：构建被中断、磁盘写满或被安全软件隔离，` +
+        '它会通过全部本地预检并被当成正式安装包发布。请删除该文件后重新构建。',
+    )
+  }
+  return size
+}
+
+async function validateInstaller(installerPath, version) {
+  const absolutePath = resolve(installerPath)
+  let stats
+  try {
+    stats = await stat(absolutePath)
+  } catch (error) {
+    if (error?.code === 'ENOENT') throw new Error(`指定的安装器路径不存在：${absolutePath}`)
+    throw new Error(`无法读取指定的安装器路径 ${absolutePath}：${error.message}`)
+  }
+  if (!stats.isFile()) throw new Error(`指定的安装器路径不是文件：${absolutePath}`)
+  assertVersionedInstallerName(basename(absolutePath), version)
+  // 文件名版本号 + mtime 都对，但 0 字节/被截断的产物同样能过那两关
+  assertInstallerSize(basename(absolutePath), stats.size)
+  return { path: absolutePath, stats }
+}
+
+function resolveCargoTargetDir() {
+  const envTarget = process.env.CARGO_TARGET_DIR?.trim()
+  if (envTarget) return resolve(envTarget)
+  const metadata = JSON.parse(
+    execFileSync(
+      'cargo',
+      [
+        'metadata',
+        '--manifest-path',
+        join(ROOT, 'src-tauri', 'Cargo.toml'),
+        '--no-deps',
+        '--format-version',
+        '1',
+      ],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+    ),
+  )
+  if (!metadata.target_directory) throw new Error('cargo metadata 未返回 target_directory')
+  return resolve(metadata.target_directory)
+}
+
+export async function resolveAsset({ version, assetPath, nsisDir }) {
+  if (assetPath) {
+    const installer = await validateInstaller(assetPath, version)
+    return installer.path
+  }
+
+  if (!nsisDir) throw new Error('省略安装器路径时必须提供 NSIS 目录')
+  const absoluteDir = resolve(nsisDir)
+  let dirStats
+  try {
+    dirStats = await stat(absoluteDir)
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      throw new Error(`未找到安装包目录 ${absoluteDir}。请先运行 pnpm tauri:build。`)
+    }
+    throw new Error(`无法读取安装包目录 ${absoluteDir}：${error.message}`)
+  }
+  if (!dirStats.isDirectory()) throw new Error(`安装包路径不是目录：${absoluteDir}`)
+
+  const entries = await readdir(absoluteDir, { withFileTypes: true })
+  const candidates = entries
+    .filter((entry) => entry.isFile() && hasExactInstallerVersion(entry.name, version))
+    .map((entry) => join(absoluteDir, entry.name))
+    .sort()
+
+  if (!candidates.length) {
+    throw new Error(`${absoluteDir} 中没有文件名精确包含版本 ${version} 的 *-setup.exe`)
+  }
+  if (candidates.length > 1) {
+    throw new Error(
+      `找到多个版本 ${version} 的安装器：${candidates.map((path) => basename(path)).join(', ')}。请显式传入安装器路径。`,
+    )
+  }
+
+  const installer = await validateInstaller(candidates[0], version)
+  return installer.path
+}
+
+export async function validateBuildMetadata({ root, version, installerPath }) {
+  const metadataPath = join(root, 'dist', 'version.json')
+  let metadataText
+  let metadataStats
+  try {
+    ;[metadataText, metadataStats] = await Promise.all([
+      readFile(metadataPath, 'utf8'),
+      stat(metadataPath),
+    ])
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      throw new Error(`发布前缺少 dist/version.json；请先运行 pnpm build`)
+    }
+    throw new Error(`无法读取 dist/version.json：${error.message}`)
+  }
+
+  let metadata
+  try {
+    metadata = JSON.parse(metadataText)
+  } catch (error) {
+    throw new Error(`dist/version.json 不是有效 JSON：${error.message}`)
+  }
+
+  for (const field of ['buildId', 'semver', 'buildTime']) {
+    if (typeof metadata[field] !== 'string' || !metadata[field].trim()) {
+      throw new Error(`dist/version.json 缺少有效的 ${field}`)
+    }
+  }
+  if (metadata.semver !== version) {
+    throw new Error(
+      `dist/version.json semver ${metadata.semver} 与发布版本 ${version} 不一致；请重新构建前端`,
+    )
+  }
+  if (!Number.isFinite(Date.parse(metadata.buildTime))) {
+    throw new Error(`dist/version.json buildTime 不是有效时间：${metadata.buildTime}`)
+  }
+
+  const installer = await validateInstaller(installerPath, version)
+  if (installer.stats.mtimeMs < metadataStats.mtimeMs) {
+    throw new Error(
+      `安装器 ${basename(installer.path)} 早于 dist/version.json，疑似旧构建产物；请重新构建安装器`,
+    )
+  }
+
+  return {
+    buildId: metadata.buildId,
+    semver: metadata.semver,
+    buildTime: metadata.buildTime,
+  }
+}
+
+function resolveToken() {
+  if (process.env.GITEE_TOKEN?.trim()) return process.env.GITEE_TOKEN.trim()
+  const tokenFile = join(ROOT, '.gitee-token')
+  // 取第一个**非空**者：空的旧约定文件不能短路掉有效的 .gitee-token.json
+  if (existsSync(tokenFile)) {
+    const legacy = readFileSync(tokenFile, 'utf8').trim()
+    if (legacy) return legacy
+  }
+  const jsonTokenFile = join(ROOT, '.gitee-token.json')
+  if (existsSync(jsonTokenFile)) {
+    try {
+      const raw = readFileSync(jsonTokenFile, 'utf8').replace(/^\uFEFF/, '')
+      const parsed = JSON.parse(raw)
+      return typeof parsed?.access_token === 'string' ? parsed.access_token.trim() : ''
+    } catch {
+      // 绝不带 error.message：Node 20+ 的 JSON.parse 报错会内嵌源文件出错位置
+      // 前后约十个字符的窗口，那正是 access_token 所在之处。只说格式问题。
+      throw new Error('解析 .gitee-token.json 失败：文件不是合法 JSON，请检查格式')
+    }
+  }
+  return ''
+}
+
+async function fetchWithRetry(url, init, label) {
+  let lastError
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+    try {
+      return await fetch(url, init)
+    } catch (error) {
+      lastError = error
+      if (attempt < MAX_ATTEMPTS) {
+        const waitMs = 2000 * attempt
+        console.error(`  [${label}] 网络错误(${attempt}/${MAX_ATTEMPTS})，${waitMs}ms 后重试: ${error.message || error}`)
+        await sleep(waitMs)
+      }
+    }
+  }
+  throw lastError
+}
+
+/** 按 tag 查已存在的 release（创建重试后的兜底；查不到返回 null，不抛）。
+ *  GET 也走 Authorization 头而不是 URL 查询参数：带 token 的 URL 会进系统代理
+ *  与各类网络日志，请求头不会。 */
+async function findReleaseByTag(token, tag) {
+  try {
+    const response = await fetchWithRetry(
+      `${API}/releases/tags/${encodeURIComponent(tag)}`,
+      { method: 'GET', headers: { Authorization: `token ${token}` } },
+      'find-release',
+    )
+    if (!response.ok) return null
+    const body = await response.json().catch(() => ({}))
+    return body?.id ? body : null
+  } catch (error) {
+    console.error(`  [find-release] 查询既有 release 失败，按新建处理: ${error.message || error}`)
+    return null
+  }
+}
+
+/**
+ * 查同名附件。
+ *
+ * 只比字节数是不够的：不同版本的安装器长度可能完全相同，此时会把**内容不同**
+ * 的新包误判成"已存在"而跳过上传，release 里留下的还是上一次的旧二进制。
+ * Gitee 的附件元数据不带摘要，所以这里不猜——同名即视为需要覆盖，
+ * 让上传失败时由用户显式决定（AGENTS.md 也明确要求不要自动删改既有 release）。
+ */
+async function findAttachment(token, releaseId, fileName) {
+  try {
+    const response = await fetchWithRetry(
+      `${API}/releases/${releaseId}/attach_files`,
+      { method: 'GET', headers: { Authorization: `token ${token}` } },
+      'list-attach',
+    )
+    if (!response.ok) return null
+    const list = await response.json().catch(() => [])
+    if (!Array.isArray(list)) return null
+    return list.find((item) => item?.name === fileName) ?? null
+  } catch (error) {
+    console.error(`  [list-attach] 列出附件失败，继续尝试上传: ${error.message || error}`)
+    return null
+  }
+}
+
+function usage() {
+  return 'usage: node scripts/publish-gitee-release.mjs <version> <notes-file> [installer-path]'
+}
+
+async function main(argv = process.argv.slice(2)) {
+  const [rawVersion, notesFile, installerPath] = argv
+  if (!rawVersion || !notesFile) throw new Error(usage())
+
+  const version = normalizeVersion(rawVersion)
+  const notes = await readFile(resolve(notesFile), 'utf8')
+  const nsisDir = installerPath
+    ? undefined
+    : join(resolveCargoTargetDir(), 'release', 'bundle', 'nsis')
+  const asset = await resolveAsset({ version, assetPath: installerPath, nsisDir })
+  const metadata = await validateBuildMetadata({ root: ROOT, version, installerPath: asset })
+
+  console.log(`本地发布预检通过：${version}，buildId=${metadata.buildId}`)
+  console.log(`安装器：${asset}`)
+
+  const token = resolveToken()
+  if (!token) {
+    throw new Error(
+      '未找到 Gitee token。设置 $GITEE_TOKEN，或在仓库根创建 .gitee-token / .gitee-token.json。',
+    )
+  }
+
+  const tag = `v${version}`
+  console.log(`=== 创建 Gitee release ${tag} ===`)
+  const createResponse = await fetchWithRetry(
+    `${API}/releases`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json;charset=UTF-8' },
+      body: JSON.stringify({
+        access_token: token,
+        tag_name: tag,
+        name: tag,
+        body: notes,
+        target_commitish: 'main',
+        prerelease: false,
+      }),
+    },
+    'create-release',
+  )
+  let release = await createResponse.json().catch(() => ({}))
+  if (!createResponse.ok || !release.id) {
+    // 重试不是幂等的：请求可能已经到达服务端、只是响应没回来，
+    // 再 POST 同名 tag 会被 Gitee 以「已存在」拒掉。此时 release 其实已建好，
+    // 直接失败会让人以为要删掉重建（AGENTS.md 明确禁止删 tag 重建）。先按 tag 查一次。
+    const existing = await findReleaseByTag(token, tag)
+    if (existing?.id) {
+      console.log(`  release 已存在（id=${existing.id}），复用它继续上传附件`)
+      release = existing
+    } else {
+      throw new Error(`创建 release 失败：${JSON.stringify(release)}`)
+    }
+  }
+
+  const releaseId = release.id
+  console.log(`release id = ${releaseId}`)
+  console.log(`=== 上传资产 ${basename(asset)} ===`)
+  const fileBuffer = await readFile(asset)
+
+  // 附件上传的响应也可能在网络层丢失（POST 实际已成功）。重复 POST 会在同
+  // 一个 release 下挂多份同名安装包，所以「同名且体积一致」判定为上一次
+  // 成功——体积不同说明是另一个构建，不能跳过（跳过了就把旧二进制留在
+  // release 里还报告"完成"；Gitee 附件不支持覆盖，那种情况只能人工处理）。
+  const existing = await findAttachment(token, releaseId, basename(asset))
+  if (existing && Number(existing.size) === fileBuffer.length) {
+    console.log(`附件 ${basename(asset)} 已存在且体积一致（${existing.size} 字节），跳过上传`)
+    console.log(`=== 完成: https://gitee.com/${OWNER}/${REPO}/releases/tag/${tag} ===`)
+    return
+  }
+  if (existing) {
+    console.error(
+      `  [upload] release 下已存在同名附件 ${basename(asset)}（${existing.size} 字节，` +
+        `本地 ${fileBuffer.length} 字节），继续上传；若 Gitee 拒绝覆盖请手动处理`,
+    )
+  }
+
+  let uploadResponse
+  let lastUploadError
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+    const form = new FormData()
+    form.append('access_token', token)
+    form.append('file', new Blob([fileBuffer]), basename(asset))
+    try {
+      uploadResponse = await fetch(`${API}/releases/${releaseId}/attach_files`, {
+        method: 'POST',
+        body: form,
+      })
+      break
+    } catch (error) {
+      lastUploadError = error
+      // 网络错误 ≠ 上传失败：POST 可能已在服务端成功。直接重试会在同一
+      // release 下挂出第二份同名安装包——先查附件，同名已存在即视为
+      // 上一发实际到达，收尾退出而不是再 POST。
+      const confirmed = await findAttachment(token, releaseId, basename(asset))
+      if (confirmed) {
+        console.log(`  [upload] 响应丢失但附件已到达服务器（${confirmed.size} 字节），视为上传成功`)
+        console.log('上传完成')
+        console.log(`=== 完成: https://gitee.com/${OWNER}/${REPO}/releases/tag/${tag} ===`)
+        return
+      }
+      if (attempt < MAX_ATTEMPTS) {
+        const waitMs = 2000 * attempt
+        console.error(`  [upload] 网络错误(${attempt}/${MAX_ATTEMPTS})，${waitMs}ms 后重试: ${error.message || error}`)
+        await sleep(waitMs)
+      }
+    }
+  }
+  if (!uploadResponse) throw lastUploadError
+
+  const uploadResult = await uploadResponse.json().catch(() => ({}))
+  if (!uploadResponse.ok) {
+    throw new Error(
+      `上传资产失败：${JSON.stringify(uploadResult)}。release 已创建，可手动上传：https://gitee.com/${OWNER}/${REPO}/releases/edit/${releaseId}`,
+    )
+  }
+
+  console.log('上传完成')
+  console.log(`=== 完成: https://gitee.com/${OWNER}/${REPO}/releases/tag/${tag} ===`)
+}
+
+function isDirectInvocation() {
+  return Boolean(process.argv[1]) && resolve(process.argv[1]) === SCRIPT_PATH
+}
+
+/**
+ * Node 的 fetch **不读** HTTP(S)_PROXY 环境变量（curl 读，所以 curl 能通、脚本却
+ * `fetch failed` / UND_ERR_CONNECT_TIMEOUT）。本机在企业代理后面时，必须用
+ * `node --use-env-proxy scripts/publish-gitee-release.mjs ...` 运行，
+ * 否则连接直接超时且报错信息不含代理线索，极易误判成 Gitee 挂了。
+ * 这里在真正发请求前自检：检测到代理已配置但未启用时，给出可执行的修复命令。
+ */
+function assertProxyUsable() {
+  const proxy = process.env.HTTPS_PROXY || process.env.HTTPS_PROXY || process.env.https_proxy
+  if (!proxy) return
+  // --use-env-proxy 会把 enableEnvProxy 打开；node 24 起该选项生效后
+  // fetch 内部即走代理，此时不再需要提示
+  const enabled = process.execArgv.some((arg) => arg.includes('use-env-proxy'))
+  if (enabled) return
+  console.warn(
+    `[publish] 检测到代理 ${proxy} 但未启用 —— Node 的 fetch 默认不走代理，` +
+      '直连 Gitee 会超时。请改用：node --use-env-proxy scripts/publish-gitee-release.mjs ...',
+  )
+}
+
+if (isDirectInvocation()) {
+  assertProxyUsable()
+  main().catch((error) => {
+    console.error('发布异常:', error.message || error)
+    process.exitCode = 1
+  })
+}

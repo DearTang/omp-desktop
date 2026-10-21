@@ -1,0 +1,195 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { basename, join } from 'node:path'
+import test from 'node:test'
+
+const scriptUrl = new URL('./publish-gitee-release.mjs', import.meta.url)
+
+async function loadPublishTools() {
+  const source = await readFile(scriptUrl, 'utf8')
+  for (const name of [
+    'normalizeVersion',
+    'assertVersionedInstallerName',
+    'assertInstallerSize',
+    'validateBuildMetadata',
+    'resolveAsset',
+  ]) {
+    assert.match(
+      source,
+      new RegExp(`export\\s+(?:async\\s+)?function\\s+${name}\\b`),
+      `publish-gitee-release.mjs must export ${name}`,
+    )
+  }
+  return import(scriptUrl.href)
+}
+
+async function createReleaseFixture() {
+  const root = await mkdtemp(join(tmpdir(), 'ompdesktop-release-'))
+  const nsisDir = join(root, 'target', 'release', 'bundle', 'nsis')
+  const distDir = join(root, 'dist')
+  await import('node:fs/promises').then(({ mkdir }) => Promise.all([
+    mkdir(nsisDir, { recursive: true }),
+    mkdir(distDir, { recursive: true }),
+  ]))
+  return { root, nsisDir, distDir }
+}
+
+/** 与发布脚本的 MIN_INSTALLER_BYTES 对齐：fixture 必须够大才能过体积下限 */
+const FIXTURE_INSTALLER_BYTES = 1024 * 1024 + 1024
+
+async function writeInstaller(path, mtimeSeconds = 1_000, size = FIXTURE_INSTALLER_BYTES) {
+  await writeFile(path, Buffer.alloc(size, 0x61), 'utf8')
+  const seconds = new Date(mtimeSeconds * 1000)
+  await utimes(path, seconds, seconds)
+}
+
+test('normalizes an optional v prefix and rejects empty versions', async () => {
+  const { normalizeVersion } = await loadPublishTools()
+
+  assert.equal(normalizeVersion(' v1.10.0 '), '1.10.0')
+  assert.throws(() => normalizeVersion('v'), /版本号/)
+})
+
+test('matches the exact installer version rather than a version substring', async () => {
+  const { assertVersionedInstallerName } = await loadPublishTools()
+
+  assert.doesNotThrow(() => {
+    assertVersionedInstallerName('OMP Desktop_1.10.0_x64-setup.exe', '1.10.0')
+  })
+  assert.throws(
+    () => assertVersionedInstallerName('OMP Desktop_1.1.0_x64-setup.exe', '1.10.0'),
+    /版本号 1\.10\.0/,
+  )
+  assert.throws(
+    () => assertVersionedInstallerName('OMP Desktop_1.10.0.exe', '1.10.0'),
+    /NSIS/,
+  )
+})
+
+test('rejects a truncated or zero-byte installer before it can be published', async () => {
+  const { assertInstallerSize, resolveAsset } = await loadPublishTools()
+  const { nsisDir } = await createReleaseFixture()
+  const truncated = join(nsisDir, 'OMP Desktop_1.10.0_x64-setup.exe')
+  await writeInstaller(truncated, 1_000, 0)
+
+  try {
+    // 构建中断 / 磁盘写满 / 被安全软件隔离都会留下这种产物：
+    // 文件名版本号与 mtime 都对，只有体积能识破
+    assert.throws(() => assertInstallerSize('setup.exe', 0), /体积异常/)
+    await assert.rejects(
+      () => resolveAsset({ version: '1.10.0', assetPath: truncated, nsisDir }),
+      /体积异常/,
+    )
+    assert.doesNotThrow(() => assertInstallerSize('setup.exe', FIXTURE_INSTALLER_BYTES))
+  } finally {
+    await rm(nsisDir, { recursive: true, force: true })
+  }
+})
+
+test('explicit installer path is validated instead of accepted by existence alone', async () => {
+  const { resolveAsset } = await loadPublishTools()
+  const { root, nsisDir } = await createReleaseFixture()
+  const installer = join(nsisDir, 'OMP Desktop_1.10.0_x64-setup.exe')
+  await writeInstaller(installer)
+
+  try {
+    assert.equal(
+      await resolveAsset({ version: '1.10.0', assetPath: installer, nsisDir }),
+      installer,
+    )
+    await assert.rejects(
+      resolveAsset({ version: '1.10.0', assetPath: join(nsisDir, 'missing.exe'), nsisDir }),
+      /指定的安装器路径不存在/,
+    )
+    await assert.rejects(
+      resolveAsset({ version: '1.9.0', assetPath: installer, nsisDir }),
+      /不包含精确版本号 1\.9\.0/,
+    )
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('legacy invocation selects the sole exact-version installer without using mtime', async () => {
+  const { resolveAsset } = await loadPublishTools()
+  const { root, nsisDir } = await createReleaseFixture()
+  const oldInstaller = join(nsisDir, 'OMP Desktop_1.9.0_x64-setup.exe')
+  const targetInstaller = join(nsisDir, 'OMP Desktop_1.10.0_x64-setup.exe')
+  await writeInstaller(oldInstaller, 9_999_999_999)
+  await writeInstaller(targetInstaller, 1_000)
+
+  try {
+    assert.equal(
+      await resolveAsset({ version: '1.10.0', nsisDir }),
+      targetInstaller,
+    )
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('ambiguous legacy candidates fail closed and require an explicit path', async () => {
+  const { resolveAsset } = await loadPublishTools()
+  const { root, nsisDir } = await createReleaseFixture()
+  await writeInstaller(join(nsisDir, 'OMP Desktop_1.10.0_x64-setup.exe'), 1_000)
+  await writeInstaller(join(nsisDir, 'OMP Desktop_1.10.0_i386-setup.exe'), 2_000)
+
+  try {
+    await assert.rejects(
+      resolveAsset({ version: '1.10.0', nsisDir }),
+      /找到多个.*请显式传入安装器路径/s,
+    )
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('validates dist metadata version, buildId, buildTime, and installer freshness', async () => {
+  const { validateBuildMetadata } = await loadPublishTools()
+  const { root, distDir, nsisDir } = await createReleaseFixture()
+  const version = '1.10.0'
+  const buildTime = '2026-09-25T05:18:58.922Z'
+  const metadataPath = join(distDir, 'version.json')
+  const installer = join(nsisDir, 'OMP Desktop_1.10.0_x64-setup.exe')
+  await writeFile(metadataPath, JSON.stringify({ buildId: `${version}-${buildTime}`, semver: version, buildTime }))
+  await writeInstaller(installer, 2_000)
+  const metadataTime = new Date(1_500 * 1000)
+  await utimes(metadataPath, metadataTime, metadataTime)
+
+  try {
+    assert.deepEqual(
+      await validateBuildMetadata({ root, version, installerPath: installer }),
+      { buildId: `${version}-${buildTime}`, semver: version, buildTime },
+    )
+
+    const staleInstaller = join(nsisDir, 'OMP Desktop_1.10.0_x64-setup.exe')
+    await utimes(staleInstaller, new Date(1_000 * 1000), new Date(1_000 * 1000))
+    await assert.rejects(
+      validateBuildMetadata({ root, version, installerPath: staleInstaller }),
+      /早于 dist\/version\.json/,
+    )
+
+    await writeFile(metadataPath, JSON.stringify({ buildId: 'release-sha', semver: '1.9.0', buildTime }))
+    await assert.rejects(
+      validateBuildMetadata({ root, version, installerPath: installer }),
+      /semver.*1\.10\.0/,
+    )
+
+    await writeFile(metadataPath, JSON.stringify({ semver: version, buildTime }))
+    await assert.rejects(
+      validateBuildMetadata({ root, version, installerPath: installer }),
+      /buildId/,
+    )
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('release source does not retain newest-mtime selection', async () => {
+  const source = await readFile(scriptUrl, 'utf8')
+  assert.doesNotMatch(source, /newestMtime|newest|按最新/)
+  assert.match(source, /\[installer-path\]/)
+  assert.equal(basename(scriptUrl.pathname), 'publish-gitee-release.mjs')
+  assert.ok((await stat(scriptUrl)).isFile())
+})

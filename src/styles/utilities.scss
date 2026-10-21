@@ -1,0 +1,392 @@
+// =============================================================================
+// 通用工具类
+// =============================================================================
+
+// flex 布局
+.flx-center {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.flx-align-center {
+  display: flex;
+  align-items: center;
+}
+.flx-justify-between {
+  display: flex;
+  justify-content: space-between;
+}
+.flx-wrap {
+  display: flex;
+  flex-wrap: wrap;
+}
+
+// 文字省略
+.sle {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mle {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+// 涨跌色工具类（A 股惯例：红涨绿跌）
+.up {
+  color: var(--up);
+}
+.down {
+  color: var(--down);
+}
+
+// 数字等宽
+.num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+// 页面容器 · 居中 + 自适应限宽
+// 默认最大宽度 90vw，居中对齐。不同页面可通过 --page-max-width 覆盖。
+// 表格密集型页面需要更宽视野，避免横向滚动条；详情页可用 page-narrow 收窄。
+.page-container {
+  --page-max-width: 90vw;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: min(100%, var(--page-max-width));
+  min-width: 0;
+  margin: 0 auto;
+  padding: $space-5;
+}
+
+// 表格密集型页面（日志/管理）用更宽的限宽
+.page-container.page-wide {
+  --page-max-width: 100%;
+  max-width: 100%;
+}
+
+// 详情/仪表盘页面用较窄的限宽，提升信息密度
+.page-container.page-narrow {
+  --page-max-width: 1200px;
+}
+
+// 窄屏收紧 padding
+@media (max-width: 767.98px) {
+  .page-container {
+    padding: $space-3;
+  }
+}
+
+// 内容面板 · 半透明（让背景光晕透出，是毛玻璃层次感的一部分）
+.panel {
+  background: var(--surface-translucent);
+  backdrop-filter: blur(12px) saturate(150%);
+  -webkit-backdrop-filter: blur(12px) saturate(150%);
+  border: 1px solid var(--glass-border);
+  border-radius: $radius-lg;
+  padding: $space-5;
+  box-shadow: var(--glass-highlight);
+  transition: background $duration-base $ease-out, border-color $duration-base $ease-out;
+
+  &.is-interactive:hover {
+    background: var(--surface-translucent-hover);
+    border-color: var(--glass-border-strong);
+  }
+}
+
+// 表格面板：明确宽度约束 + overflow:auto，让 el-table 进入横向滚动模式，
+// fixed 列的 sticky 才有意义（配合 element-theme.scss 的 fixed 列不透明背景）。
+.table-panel {
+  padding: 0;
+  width: 100%;
+  overflow: auto;
+}
+
+// 筛选工具栏：页面筛选区统一外观（配合 .panel 使用：<div class="panel toolbar">）
+// 页面不再各自在 scoped 里复制这段样式。
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  flex-wrap: wrap;
+  margin-bottom: $space-4;
+  padding: $space-3 $space-5;
+
+  // 两端对齐变体：左侧筛选 + 右侧操作按钮（管理页常用）
+  &.between {
+    justify-content: space-between;
+    gap: 0;
+  }
+
+  .toolbar-left,
+  .toolbar-right {
+    display: flex;
+    align-items: center;
+    gap: $space-2;
+  }
+}
+
+// 分页条：表格底部统一分页外观（配合 .table-panel 使用）
+.pagination-wrap {
+  display: flex;
+  justify-content: flex-end;
+  padding: $space-3 $space-5;
+  border-top: 1px solid var(--glass-border);
+}
+
+// 语义文字色
+.text-secondary {
+  color: var(--text-secondary);
+}
+.text-tertiary {
+  color: var(--text-tertiary);
+}
+.text-muted {
+  color: var(--text-tertiary);
+}
+
+// 毛玻璃面板：更强玻璃感，用于需要"悬浮"质感的卡片
+.glass-panel {
+  background: var(--glass-bg);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  border: 1px solid var(--glass-border);
+  border-radius: $radius-lg;
+  box-shadow: var(--glass-highlight), var(--shadow-md);
+  transition: all $duration-base $ease-out;
+
+  &.is-interactive:hover {
+    border-color: var(--glass-border-strong);
+    box-shadow: var(--glass-highlight), var(--glow-accent);
+    transform: translateY(-2px);
+  }
+}
+
+// 强调色发光边（用于选中/激活态的玻璃元素）
+.glow-accent {
+  box-shadow: var(--glass-highlight), var(--glow-accent);
+}
+
+// 发光文字（用于关键数字/标题）
+.glow-text {
+  text-shadow: 0 0 20px oklch(0.72 0.15 var(--accent-hue) / 0.4);
+}
+
+// 路由切换过渡（opacity crossfade，非位移 —— product register 规范）
+.route-fade-enter-active,
+.route-fade-leave-active {
+  transition: opacity $duration-base $ease-out;
+}
+.route-fade-enter-from,
+.route-fade-leave-to {
+  opacity: 0;
+}
+
+// 淡入动画（用于列表/卡片入场）
+@keyframes fadeInUp {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.fade-in-up {
+  animation: fadeInUp $duration-slow $ease-out both;
+}
+
+// 拖拽手柄：六点握把（与 EP Rank 图标同形）。
+// 用 CSS 点阵绘制而不依赖图标注册表 —— MyUI 图标白名单里没有握把类图标，
+// 而 MyIcon 遇到未注册名会渲染成 Unknown 问号。配合 MyDraggableList 的
+// handleProps 展开使用（见 ModelsPanel / PromptsPanel / ComposerBar）。
+.drag-grip {
+  flex-shrink: 0;
+  width: 10px;
+  height: 16px;
+  cursor: grab;
+  opacity: 0.45;
+  // 两列 × 三行圆点
+  background-image: radial-gradient(circle, currentColor 1px, transparent 1.3px);
+  background-size: 5px 5px;
+  background-position: 0 1px;
+  transition: opacity 0.15s ease;
+  // 触屏上按住拖动不要触发页面滚动
+  touch-action: none;
+
+  &:hover {
+    opacity: 0.9;
+  }
+
+  &:active {
+    cursor: grabbing;
+  }
+}
+
+// =============================================================================
+// 动效词汇表（v1.28.0 起）
+// =============================================================================
+//
+// 背景：v1.8.0 曾把所有无限动画归零（空闲 CPU 29% → 7.5%），代价是界面变成
+// 一堆静止的色块——「在跑 / 跑完了 / 需要你」三态只剩颜色可辨，长任务期间
+// 侧栏看着像死了。现在由设置页的「界面动效」开关（默认开）统一接管。
+//
+// 为什么放在全局而不是各组件 scoped：WebView2 只要**页面上存在任意一个**无限
+// 动画就会持续按刷新率出帧，帧泵是「有或没有」的阶跃，不随动画数量增长。
+// 所以正确的省法是让开关能一次性掐断全部，而不是逐个组件做优化。
+//
+// 两档语义（速度与形状都不同，隔着眼也能分辨）：
+//   .is-pulse  1.6s  呼吸 —— 有事在进行：进程存活 / 待确认 / 优化提示词在途。
+//               慢、幅度小，余光可辨不抢戏。
+//   .is-spin   1s    旋转 —— 正在产出：转圈表示「这一刻有东西在动」
+// 另有一条独立的硬切 keyframes（motion-blink）只给正文末尾的流式光标用：
+// 那是文字光标，闪是它的本义，不属于状态动效词汇表。
+//
+// 关闭开关时统一由 html.motion-off 掐断（见文件末尾）；prefers-reduced-motion
+// 下方按「装饰停用 / 状态放慢」两档分别覆盖这三类，html.window-hidden 兜底全停。
+
+@keyframes motion-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+
+  50% {
+    opacity: 0.35;
+    transform: scale(0.82);
+  }
+}
+
+@keyframes motion-spin {
+  from {
+    transform: rotate(0deg);
+  }
+
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes motion-blink {
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.25;
+  }
+}
+
+// 呼吸：进程存活（侧栏存活点）、一次性本地动作在途（优化提示词）。
+// 两处刻意共用同一条曲线与节奏：都是「有事在进行」，只是尺度不同；
+// 语义靠颜色与形状区分（存活点是空心环，优化图标是强调色），不靠动效分档。
+// 唯一例外是正文末尾的流式光标——它是文字光标，沿用下面的硬切 keyframes。
+.is-pulse {
+  animation: motion-pulse 1.6s ease-in-out infinite;
+}
+
+// 旋转：正在产出（任务面板、工具卡、思考中）
+// 线性匀速而非 ease：转圈表达的是「持续在转」，加缓动会读成「有起止的一次动作」。
+.is-spin {
+  animation: motion-spin 1s linear infinite;
+}
+
+// 尊重 reduced-motion：装饰动画停用；状态 spinner 保留但放慢，避免失去“正在处理”语义。
+// .is-pulse（呼吸）归装饰档整体停用——静止的实心/空心已经把状态说清了；
+// .is-spin 归状态档放慢——转圈是「正在处理」的主线索，停了会像卡死。
+// 流式光标（.message-prose.is-caret::after）同为状态指示，一并放慢。
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
+  }
+
+  :where(
+    .fade-in-up,
+    .fb-dot,
+    .pb-preview-strip,
+    .my-status-dot__dot.is-pulse,
+    .is-pulse,
+    [data-motion='decorative']
+  ) {
+    animation: none !important;
+  }
+
+  :where(
+    .my-spinner,
+    .my-icon.is-spinning,
+    .is-busy,
+    .is-spin,
+    .message-prose.is-caret::after,
+    .el-loading-spinner *
+  ) {
+    animation-duration: 2s !important;
+    animation-iteration-count: infinite !important;
+  }
+}
+
+// ── 窗口隐藏（挂到托盘 / 悬浮球收起）时停掉一切动画 ──
+// WebView2 在窗口 hide 后仍按 60fps 出帧（document.hidden 不会翻转），
+// 页面上只要还有任意一个无限动画，GPU/渲染进程就会一直空转。
+// class 由 useWindowVisible 依 Rust 的 window://visibility 事件同步。
+html.window-hidden {
+  *,
+  *::before,
+  *::after {
+    animation-play-state: paused !important;
+    transition: none !important;
+  }
+}
+
+// ── 进行中指示（颜色语义，任何情况下都在）──
+// 与 .is-pulse/.is-spin 配对使用：颜色承担「什么状态」，动效承担「有多急」。
+// 动效关掉后状态依然完整可读——这是「界面动效」开关敢默认打开的前提。
+.is-busy {
+  color: var(--accent);
+}
+
+/* MyIcon 根自身的 .my-icon[data-v] 把 color 钉在内联变量 --my-icon-color 上，
+   特异性 (0,2,0) 恒压过裸 .is-busy (0,1,0)——挂 is-busy 的图标永远吃不到强调色
+   （任务面板计数芯片、输入栏 live-count 实测图标不变色，数字正常）。
+   用元素+双类 (0,2,1) 提权稳赢；变量默认就是 currentColor，覆盖 color 声明即可。 */
+span.my-icon.is-busy {
+  color: var(--accent);
+}
+
+// ── 界面动效总开关（设置页 → 外观，默认开）──
+// 关掉后：动效与过渡归零，界面回到 v1.8.0 的纯静态观感。
+// 放在文件最后是为了盖住上面 prefers-reduced-motion 的「放慢」规则——
+// 那是给系统级无障碍偏好的降级，这里是用户的显式选择，优先级更高。
+//
+// 用「时长 0.01ms + 只播一次」而不是 `animation: none`：Vue <Transition> 靠
+// animationend 做卸载，用 none 会让该事件永不触发、浮层挂起不消失。
+// 0.01ms 下 animationend 照常（立刻）触发，而无限循环被 iteration-count:1 掐断，
+// 帧泵随之归零——正是这个开关要的效果。三个动效关键帧的 100% 态都是静止态
+// （不透明度 1 / scale 1 / rotate 360°），所以瞬时播完的落点就是静态观感。
+html.motion-off {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
+    scroll-behavior: auto !important;
+  }
+
+  // JS 步进的动效（悬浮球脉冲）读同一个开关：关掉就不再起定时器，
+  // 这里把变量压回静态值，保证首帧（开关刚关、变量还没被步进覆盖）也不错位。
+  .fb-dot {
+    --fb-dot-scale: 1;
+    --fb-dot-opacity: 1;
+  }
+}
+

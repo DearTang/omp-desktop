@@ -1,0 +1,84 @@
+/** Global store 状态接口（web-next 精简版） */
+export interface GlobalState {
+  isDark: boolean
+  isCollapse: boolean
+  /** 侧边栏宽度（px，拖拽调整并持久化） */
+  sidebarWidth: number
+  accordion: boolean
+  breadcrumb: boolean
+  tabs: boolean
+  footer: boolean
+  maximize: boolean
+  isMobile: boolean
+  isDrawerOpen: boolean
+  cnMarketColor: boolean
+  backgroundMode: 'glow' | 'grid' | 'image' | 'none'
+  backgroundImage: string
+  backgroundOpacity: number
+  /** 主题色相（oklch hue，默认 180 青绿） */
+  accentHue: number
+  /** 界面实心度 0-1（常驻界面：侧栏/顶栏/标签栏/输入栏/内容面板）；0 = 设计基线玻璃，1 = 完全不透明 */
+  uiSolidity: number
+  /** 弹窗实心度 0-1（浮层：下拉/对话框/通知/任务面板）；独立于界面，避免弹层文字被背后内容糊住 */
+  popupSolidity: number
+  /** 界面字号缩放倍数（12-18px 正文 → 0.857-1.286 倍）：整套 --fs-* 阶梯乘它，1 = 设计基线 */
+  uiFontScale: number
+  /** 界面动效（呼吸点 / 转圈 / 明灭）：false 时由 html.motion-off 掐断全部动效与过渡 */
+  motionEnabled: boolean
+}
+
+/** Auth store 状态接口 */
+export interface AuthState {
+  token: string
+  username: string
+  userId: number
+  email: string
+  is_admin: boolean
+  permissions: string[]
+  authMenuList: MenuOptions[]
+  routeName: string
+}
+
+/** Tabs store 状态接口 */
+export interface TabsState {
+  tabsMenuList: MenuOptions[]
+  tabsMenuValue: string
+}
+
+/** KeepAlive store 状态接口 */
+export interface KeepAliveState {
+  keepAliveName: string[]
+}
+
+/** 菜单 meta 类型 */
+export interface MenuMeta {
+  icon?: string
+  title: string
+  activeMenu?: string
+  isLink?: string
+  isHide?: boolean
+  isFull?: boolean
+  isAffix?: boolean
+  isKeepAlive?: boolean
+  permission?: string
+  component?: string
+}
+
+/** 菜单选项 */
+export interface MenuOptions {
+  path: string
+  name?: string
+  menu_type?: 'directory' | 'page'
+  component?: unknown
+  redirect?: string
+  meta: MenuMeta
+  children?: MenuOptions[]
+}
+
+/** 全局声明 Menu 命名空间 */
+declare global {
+  namespace Menu {
+    type MenuMeta = import('./index').MenuMeta
+    type MenuOptions = import('./index').MenuOptions
+  }
+}

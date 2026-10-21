@@ -1,0 +1,579 @@
+/*
+ * 悬浮球 + 悬停面板样式（对齐 zcode-assistant，token 引用 myui/styles）
+ * 透明窗口的四个关键点（来自 rocketdl 经验）：
+ *  1. body 背景必须 alpha≠0（rgba 0.006 视觉不可见但保留 hit-test，否则窗口穿透）
+ *  2. 不用 backdrop-filter（透明 WebView2 上会出现方形模糊块）
+ *  3. 不用外 box-shadow（超出窗口矩形会被裁剪），球面质感只用 inset 内阴影
+ *  4. html/body/#app 锁死窗口尺寸，防止 webview 视口撑大破坏坐标
+ */
+
+/* ===== 悬浮球窗口 ===== */
+html.omp-float-ball,
+html.omp-float-ball body,
+html.omp-float-ball #app {
+  background: transparent !important;
+  overflow: hidden;
+  /* 窗口 = 球的交互盒（64×64）：外接矩形贴内容，透明死区不再挡桌面点击 */
+  width: 64px !important;
+  height: 64px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+html.omp-float-ball body {
+  background-color: rgba(0, 0, 0, 0.006) !important;
+  transition: none !important;
+}
+
+.fb-stage {
+  width: 64px;
+  height: 64px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  position: relative;
+}
+.fb-ball {
+  width: 64px;
+  height: 64px;
+  display: grid;
+  place-items: center;
+  cursor: grab;
+  user-select: none;
+  position: relative;
+}
+.fb-ball:active {
+  cursor: grabbing;
+}
+/* 固定面板指示：球右上角小亮点 */
+.fb-pin-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  /* 光晕半径 4px：窗口贴球盒（64×64）后 6px 会裁掉 1px */
+  box-shadow: 0 0 4px var(--accent);
+  z-index: 5;
+}
+.fb-inner {
+  position: relative;
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: radial-gradient(circle at 35% 28%, rgba(255, 255, 255, 0.22), transparent 60%),
+    linear-gradient(145deg, oklch(0.3 0.04 250), oklch(0.18 0.02 265));
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.28), inset 0 -4px 8px rgba(0, 0, 0, 0.45);
+}
+.fb-ring-layer {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+}
+.fb-center {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  line-height: 1;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+}
+.fb-line {
+  display: flex;
+  align-items: baseline;
+}
+.fb-pct {
+  font-size: 12px;
+  font-weight: 700;
+}
+.fb-unit {
+  font-size: 8px;
+  color: var(--text-secondary);
+  margin-left: 1px;
+}
+.fb-line-sub {
+  opacity: 0.78;
+}
+.fb-pct-sm {
+  font-size: 10px;
+  font-weight: 600;
+}
+.fb-unit-sm {
+  font-size: 7px;
+  color: var(--text-secondary);
+  margin-left: 1px;
+}
+/* 无配额数据：脉冲小点。
+ * 用 JS 步进而非 CSS animation —— 透明 WebView2 上任意无限动画都会把合成器
+ * 顶到 60fps 持续重光栅（项目已因此把空闲 CPU 从 29% 压到 7.5%）。
+ * CSS 只声明取值，数值由 float-ball 组件每 ~33ms 写一次自定义属性。 */
+.fb-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 8px var(--accent);
+  opacity: var(--fb-dot-opacity, 1);
+  transform: scale(var(--fb-dot-scale, 1));
+}
+
+/* ===== 悬停面板窗口 ===== */
+html.omp-float-panel,
+html.omp-float-panel body,
+html.omp-float-panel #app {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  overflow: hidden;
+}
+html.omp-float-panel body {
+  background-color: transparent;
+}
+.fp-root {
+  width: 100%;
+  height: 100%;
+  /* 高度跟内容走：组件量 .fp-card 的内容需求高度把窗口 resize 到内容高，完整展示不滚动 */
+  /* 贴窗口边（0 内边距）：卡片就是可见内容，窗口外接矩形不再留透明边 */
+  padding: 0;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+}
+.fp-card {
+  /* 不用 flex:1（会被 100% 高的父容器压缩，档位溢出且 scrollHeight 失真）：
+   * min-height 让卡片按内容自然长高，短内容时至少撑满窗口 */
+  min-height: 100%;
+  border-radius: 14px;
+  padding: 14px;
+  background: var(--glass-bg-strong, rgba(24, 26, 32, 0.92));
+  border: 1px solid var(--glass-border-strong, rgba(255, 255, 255, 0.12));
+  /* 只用内阴影：外阴影超出窗口矩形会被裁掉（窗口已贴卡片外沿），
+   * 违反本文件开头的透明窗口铁律 #3。分层感靠 glass-highlight + 底部内阴影 */
+  box-shadow:
+    var(--glass-highlight, inset 0 1px 0 rgba(255, 255, 255, 0.08)),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.25);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  color: var(--text-primary);
+}
+.fp-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.fp-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+/* 手动刷新：与 ✕ 同款幽灵按钮；刷新中图标旋转（短时一次性的旋转可以接受，非无限动画） */
+.fp-refresh {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-tertiary);
+  cursor: pointer;
+}
+.fp-refresh:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-primary);
+}
+.fp-refresh:disabled {
+  cursor: default;
+}
+.fp-refresh.is-refreshing svg {
+  animation: fp-spin 0.9s linear infinite;
+}
+@keyframes fp-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.fp-title {
+  font-weight: 600;
+  font-size: 13px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.fp-pin-badge {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--accent);
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  padding: 0 6px;
+  line-height: 16px;
+}
+.fp-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-tertiary);
+  cursor: pointer;
+}
+.fp-close:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-primary);
+}
+.fp-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+/* 「供应商」行：值靠左、星标靠右（同一基线） */
+.fp-row-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.fp-row-label {
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+.fp-row-value {
+  font-size: 12px;
+  font-family: var(--font-mono);
+}
+/* 只有「供应商」行需要截断：它的值与星标同行（.fp-row-line），不截断会把星标挤出去。
+   套餐行没有这个约束，保持换行——套餐名偏长时截断又没有 tooltip 会读不全。 */
+.fp-row-line .fp-row-value {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fp-quota {
+  margin-top: 4px;
+}
+.fp-quota-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.fp-block {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.fp-block-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.fp-block-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.fp-block-label {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.fp-block-reset {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+.fp-block-value {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 600;
+}
+/* 多源切换：只有一个供应商时整行不渲染，别让孤零零的 tab 占位 */
+.fp-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.fp-tab {
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 18px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--glass-border-strong, rgba(255, 255, 255, 0.12));
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.fp-tab:hover {
+  color: var(--text-primary);
+}
+.fp-tab.active {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+/* 「供应商」行末尾的星标：设为主供应商；已是主供应商的星实心 + 强调色且不可再点。
+   命中区 20×20，与行内 12px 字号对齐后不顶高行。 */
+.fp-provider-star {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  margin: -2px -4px -2px 0;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-tertiary);
+  cursor: pointer;
+}
+/* 用 aria-disabled 而非 disabled：真 disabled 会在设主成功后把键盘焦点丢回 body */
+.fp-provider-star:hover:not([aria-disabled='true']) {
+  color: var(--accent);
+}
+.fp-provider-star.is-primary {
+  color: var(--accent);
+  cursor: default;
+}
+.fp-provider-star[aria-disabled='true'] {
+  cursor: default;
+}
+.fp-provider-star[aria-disabled='true']:not(.is-primary) {
+  opacity: 0.6;
+}
+.fp-empty {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+
+/* 可重置额度（智谱 Coding Plan）：与上面的用量档视觉上分开一档，
+   因为它是「可操作按钮」而不是只读数据 */
+.fp-reset {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--glass-border, rgba(255, 255, 255, 0.08));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.fp-reset-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.fp-reset-copy {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  flex-wrap: wrap;
+}
+.fp-reset-label {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.fp-reset-count {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--accent);
+}
+.fp-reset-expire {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+.fp-reset-btn {
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 18px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid var(--accent);
+  background: transparent;
+  color: var(--accent);
+  cursor: pointer;
+}
+.fp-reset-btn:hover:not(:disabled) {
+  background: var(--accent);
+  color: var(--bg-primary, #fff);
+}
+.fp-reset-btn:disabled {
+  border-color: var(--glass-border-strong, rgba(255, 255, 255, 0.12));
+  color: var(--text-tertiary);
+  cursor: not-allowed;
+}
+.fp-reset-hint {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-tertiary);
+}
+
+/* 配额查询失败：原因可能较长（Rust 侧的报文），限制两行并允许换行，
+ * 不用等宽字体——这是给人读的提示，不是标识符 */
+.fp-quota-error {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+  /* 带「去登录」按钮时排成一行：文案可换行、按钮始终可点 */
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* 未登录时的引导：提示与「去登录」并排，按钮与重置按钮同一视觉语言 */
+.fp-reset-login {
+  margin-left: 6px;
+  padding: 0 8px;
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 18px;
+  color: var(--accent);
+  background: transparent;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.fp-reset-login:hover {
+  background: var(--accent);
+  color: var(--bg-primary, #fff);
+}
+
+/* 积分余额（MiniMax）：与重置券同一业务线，视觉上并入同一组分隔内 */
+.fp-credit {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--glass-border, rgba(255, 255, 255, 0.08));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.fp-credit-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.fp-credit-label {
+  font-size: 11px;
+  color: var(--text-secondary);
+  flex: 1;
+}
+/* 「去登录」复用重置券那枚的样式：同一动作同一视觉语言 */
+.fp-credit-login {
+  padding: 0 8px;
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 18px;
+  color: var(--accent);
+  background: transparent;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  cursor: pointer;
+}
+.fp-credit-login:hover {
+  background: var(--accent);
+  color: var(--bg-primary, #fff);
+}
+.fp-credit-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+/* 余额是这一区的主数字，字号比档位名大一档；0 值降为第三色，
+   与「有余额」形成对比但不发红（0 积分不是错误，是未充值） */
+.fp-credit-value {
+  font-family: var(--font-mono);
+  font-size: 18px;
+  line-height: 22px;
+  color: var(--text-primary);
+}
+.fp-credit-value.is-zero {
+  color: var(--text-tertiary);
+}
+.fp-credit-unit {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.fp-credit-desc {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-tertiary);
+}
+.fp-credit-error {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-tertiary);
+}
+.fp-credit-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: space-between;
+}
+.fp-credit-toggle-label {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+/* 开关：自绘而非引组件库——悬浮面板是独立窗口，只为一个开关拖一整套
+   组件样式不划算；语义按 role=switch + aria-checked 给足 */
+.fp-switch {
+  position: relative;
+  width: 32px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid var(--glass-border-strong, rgba(255, 255, 255, 0.12));
+  border-radius: 999px;
+  background: transparent;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.fp-switch[aria-checked='true'] {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.fp-switch:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+.fp-switch-dot {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--text-tertiary);
+  transition: transform 0.15s ease, background 0.15s ease;
+}
+.fp-switch[aria-checked='true'] .fp-switch-dot {
+  transform: translateX(14px);
+  background: var(--bg-primary, #fff);
+}

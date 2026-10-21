@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "float-panel",
+  "description": "悬浮面板最小能力：事件监听与回传、日志，以及按配额档位数量自适应窗口高度",
+  "windows": ["float-panel"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:event:allow-emit",
+    "core:window:allow-set-size",
+    "log:default"
+  ]
+}

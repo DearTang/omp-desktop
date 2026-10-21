@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720" role="img" aria-labelledby="title desc">
+  <title id="title">MyUI 媒体组件示例封面</title>
+  <desc id="desc">青绿色渐变天空、远山和水面组成的抽象风景。</desc>
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#14243d"/>
+      <stop offset="0.5" stop-color="#236478"/>
+      <stop offset="1" stop-color="#55b6a7"/>
+    </linearGradient>
+    <linearGradient id="water" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3e9b9a"/>
+      <stop offset="1" stop-color="#10243b"/>
+    </linearGradient>
+    <radialGradient id="sun" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#fff4bb"/>
+      <stop offset="1" stop-color="#f2c96d"/>
+    </radialGradient>
+  </defs>
+  <rect width="1280" height="720" fill="url(#sky)"/>
+  <circle cx="965" cy="155" r="72" fill="url(#sun)" opacity=".94"/>
+  <path d="M0 430 170 280l130 116 170-210 190 225 135-140 205 175 130-133 170 128v279H0Z" fill="#17304a" opacity=".82"/>
+  <path d="M0 500 185 355l135 115 180-174 198 190 156-128 200 150 114-82 112 78v216H0Z" fill="#205369" opacity=".88"/>
+  <path d="M0 512c190-45 342 34 520 0s348-39 520 6c91 24 166 19 240 0v202H0Z" fill="url(#water)"/>
+  <path d="M705 555c125-18 245-16 375 2" fill="none" stroke="#bcebdc" stroke-width="8" stroke-linecap="round" opacity=".46"/>
+  <path d="M770 590c82-10 163-8 244 4" fill="none" stroke="#d7f7ec" stroke-width="5" stroke-linecap="round" opacity=".28"/>
+  <g fill="#f4fffb">
+    <path d="m126 117 20 35 39 8-28 29 5 40-36-17-36 17 5-40-28-29 39-8Z" opacity=".9"/>
+    <text x="82" y="280" font-family="system-ui, sans-serif" font-size="70" font-weight="700">MyUI Media</text>
+    <text x="88" y="336" font-family="system-ui, sans-serif" font-size="28" opacity=".78">Image · Preview · Video · Object URL</text>
+  </g>
+</svg>

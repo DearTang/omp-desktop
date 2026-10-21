@@ -1,0 +1,4 @@
+allowBuilds:
+  # 当前 Vite/Vitest 在 Windows 无原生 watcher 也可运行；禁用其安装脚本，避免未审计构建。
+  '@parcel/watcher': false
+  vue-demi: true

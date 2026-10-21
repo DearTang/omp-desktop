@@ -1,0 +1,297 @@
+/**
+ * 会话消息流：贴底跟随的「方向 + 意图」双信号判定 + 正文排版与 ZCode 的对齐口径。
+ *
+ * 回归背景（贴底）：旧实现在每个 scroll 事件上按「距底距离」重算 pinned。
+ * scrollTop 赋值引发的 scroll 事件是**异步派发**的，派发到时流式输出往往已把
+ * scrollHeight 又撑高一截，于是「仍在底部」被误判成「用户上翻」，跟随断在半路
+ * （表现为跑着跑着就停在倒数几行）。现在只在「视口往上走」且「用户确实在滚」时
+ * 解除跟随。
+ */
+import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest'
+import { defineComponent, h, reactive, ref, shallowRef, nextTick } from 'vue'
+import { mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import ElementPlus from 'element-plus'
+import { i18n } from '@/languages'
+import { setupMyUII18n } from 'myui'
+import TranscriptPane from '@/views/workbench/components/TranscriptPane.vue'
+import { createTranscriptState } from '@/services/omp/transcript'
+import type { OmpSession } from '@/services/omp/rpc-client'
+
+setupMyUII18n(i18n)
+
+/**
+ * happy-dom 的 ResizeObserver 是空实现（回调永不触发），不换掉的话
+ * 「内容长高 → RO 补滚 → 滞后 scroll 事件」这条生产上的真实时序根本测不到。
+ * 这里换成可手动触发的桩。
+ */
+let resizeCallbacks: ResizeObserverCallback[] = []
+class FakeResizeObserver implements ResizeObserver {
+  constructor(cb: ResizeObserverCallback) {
+    resizeCallbacks.push(cb)
+  }
+  observe(): void {}
+  unobserve(): void {}
+  disconnect(): void {}
+}
+
+function fireResize(): void {
+  const entries = [] as unknown as ResizeObserverEntry[]
+  // 回调签名要求第二参数，但组件侧的回调从不使用 observer，传 null 即可
+  for (const cb of resizeCallbacks) cb(entries, null as unknown as ResizeObserver)
+}
+
+function makeSession() {
+  return {
+    state: reactive(createTranscriptState()),
+    historyProgress: ref({ loading: false, loaded: 0, total: 0, retained: 0, truncated: false, error: '' }),
+    loadFullHistory: async () => undefined,
+    refreshState: async () => undefined,
+    refreshSessionStats: async () => undefined,
+    renameSession: async () => undefined,
+    setModel: async () => undefined,
+    setThinkingLevel: async () => undefined,
+    setFastMode: async () => undefined,
+    prompt: async () => undefined,
+    abort: async () => undefined,
+    compact: async () => undefined,
+    handoff: async () => undefined,
+  }
+}
+
+/** 可变滚动几何：happy-dom 不做布局，scrollHeight/clientHeight 恒为 0 */
+function fakeScroll(el: HTMLElement, clientHeight: number) {
+  let top = 0
+  let height = clientHeight
+  Object.defineProperty(el, 'clientHeight', { get: () => clientHeight, configurable: true })
+  Object.defineProperty(el, 'scrollHeight', { get: () => height, configurable: true })
+  Object.defineProperty(el, 'scrollTop', {
+    get: () => top,
+    // 与浏览器一致：赋值被夹到 [0, scrollHeight - clientHeight]
+    set: (value: number) => {
+      top = Math.max(0, Math.min(value, height - clientHeight))
+    },
+    configurable: true,
+  })
+  return {
+    grow(by: number) {
+      height += by
+    },
+    setTop(value: number) {
+      top = Math.max(0, Math.min(value, height - clientHeight))
+    },
+    /** 贴底（= scrollHeight - clientHeight），比手写数字稳 */
+    scrollToBottom() {
+      top = Math.max(0, height - clientHeight)
+    },
+    getTop: () => top,
+    getHeight: () => height,
+    getBottom: () => Math.max(0, height - clientHeight),
+  }
+}
+
+/** 悬浮工具按钮数：贴底时只有「历史问题」，脱离跟随时多一个「回到底部」 */
+/**
+ * 「回到底部」按钮是否出现（贴底时不出现 = false，脱离跟随时出现 = true）。
+ *
+ * 断言语义而非按钮总数：工具条上还有历史问题、侧问等常驻入口，按总数断言会让
+ * 「新增一个浮层入口」连带打飞这一整片贴底用例（v1.31 加侧问入口时已发生过一次）。
+ */
+function hasBackToBottom(wrapper: ReturnType<typeof mount>): boolean {
+  return wrapper.find('.float-tools .float-btn--bottom').exists()
+}
+
+function mountPane(session: ReturnType<typeof makeSession>) {
+  return mount(TranscriptPane, {
+    props: { session: session as unknown as OmpSession },
+    global: { plugins: [ElementPlus, i18n] },
+    attachTo: document.body,
+  })
+}
+
+describe('消息流贴底跟随', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    localStorage.clear()
+    document.body.innerHTML = ''
+    resizeCallbacks = []
+    vi.stubGlobal('ResizeObserver', FakeResizeObserver)
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('流式输出把内容顶高时保持跟随，不中途脱离', async () => {
+    const wrapper = mountPane(makeSession())
+    await nextTick()
+
+    const el = wrapper.find('.message-list').element as HTMLElement
+    const geo = fakeScroll(el, 500)
+    geo.grow(2000)
+    geo.scrollToBottom()
+    el.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    expect(hasBackToBottom(wrapper)).toBe(false)
+
+    // 内容长高 → RO 补滚；补滚刚发出内容又长高，随后的 scroll 事件按旧实现
+    // 会误判成「用户上翻」而解除跟随
+    geo.grow(600)
+    fireResize()
+    geo.grow(400)
+    el.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    expect(hasBackToBottom(wrapper)).toBe(false)
+    // 并且要真的被压回底部，而不是停在原地
+    expect(geo.getHeight() - geo.getTop() - 500).toBeLessThanOrEqual(1)
+
+    wrapper.unmount()
+  })
+
+  it('RO 补滚的滞后 scroll 事件不会被算成上翻', async () => {
+    const wrapper = mountPane(makeSession())
+    await nextTick()
+
+    const el = wrapper.find('.message-list').element as HTMLElement
+    const geo = fakeScroll(el, 500)
+    geo.grow(2000)
+    geo.scrollToBottom()
+    el.dispatchEvent(new Event('scroll'))
+    await nextTick()
+
+    // 补滚把 scrollTop 推到新的最大值；事件到达时内容又长了，视口已在底部之上
+    geo.grow(500)
+    fireResize()
+    const afterAuto = geo.getTop()
+    geo.grow(500)
+    el.dispatchEvent(new Event('scroll'))
+    await nextTick()
+
+    // 补滚只向下推，所以这条滞后事件的 scrollTop 不可能小于上一次的值
+    expect(afterAuto).toBe(geo.getBottom() - 500)
+    expect(hasBackToBottom(wrapper)).toBe(false)
+
+    wrapper.unmount()
+  })
+
+  it('用户往上翻才脱离跟随，滚回底部重新跟随', async () => {
+    const wrapper = mountPane(makeSession())
+    await nextTick()
+
+    const el = wrapper.find('.message-list').element as HTMLElement
+    const geo = fakeScroll(el, 500)
+    geo.grow(2000)
+    geo.scrollToBottom()
+    el.dispatchEvent(new Event('scroll'))
+    await nextTick()
+
+    // 往上翻一屏：脱离跟随，「回到底部」出现
+    el.dispatchEvent(new Event('wheel'))
+    geo.setTop(700)
+    el.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    expect(hasBackToBottom(wrapper)).toBe(true)
+
+    // 继续流式输出（内容变高）但视口没动：保持脱离，不被拉回底部
+    geo.grow(800)
+    fireResize()
+    geo.grow(800)
+    el.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    expect(hasBackToBottom(wrapper)).toBe(true)
+
+    // 用户自己滚回底部：重新跟随
+    el.dispatchEvent(new Event('wheel'))
+    geo.scrollToBottom()
+    el.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    expect(hasBackToBottom(wrapper)).toBe(false)
+
+    wrapper.unmount()
+  })
+
+  it('用户慢速上滚（单帧不足 1px）不会被立刻拽回底部', async () => {
+    const wrapper = mountPane(makeSession())
+    await nextTick()
+
+    const el = wrapper.find('.message-list').element as HTMLElement
+    const geo = fakeScroll(el, 500)
+    geo.grow(2000)
+    geo.scrollToBottom()
+    el.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    const bottom = geo.getTop()
+
+    // 触控板惯性：每帧 0.4px，累积几帧才跨过 1px 的方向阈值
+    for (let i = 1; i <= 5; i += 1) {
+      el.dispatchEvent(new Event('wheel'))
+      geo.setTop(geo.getTop() - 0.4)
+      el.dispatchEvent(new Event('scroll'))
+      await nextTick()
+      expect(geo.getTop()).toBeCloseTo(bottom - 0.4 * i, 5)
+    }
+
+    wrapper.unmount()
+  })
+
+  it('切换会话时复位跟随状态，新会话直接停在最新行', async () => {
+    // 切会话走「宿主持有的响应式引用 → 传给同一个组件实例」，与 index.vue 里
+    // activeSession 的下发方式一致。这里不用 wrapper.setProps()：实测它换不掉
+    // 本组件的 session 对象 prop（子组件的 $props 与 watcher 都不动，同仓库其他
+    // 组件却正常），断言会一直绿在「没切过」的状态上——那等于没测。
+    const current = shallowRef(makeSession())
+    const Parent = defineComponent({
+      setup: () => () => h(TranscriptPane as never, { session: current.value as never }),
+    })
+    const wrapper = mount(Parent, {
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await nextTick()
+
+    const el = wrapper.find('.message-list').element as HTMLElement
+    const geo = fakeScroll(el, 500)
+    geo.grow(2000)
+    geo.scrollToBottom()
+    el.dispatchEvent(new Event('scroll'))
+    el.dispatchEvent(new Event('wheel'))
+    geo.setTop(700)
+    el.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    expect(hasBackToBottom(wrapper)).toBe(true)
+
+    current.value = makeSession()
+    // 两拍：watcher 自己再排一次 nextTick 才滚（跟渲染抢同一拍会拿到旧高度）
+    await nextTick()
+    await nextTick()
+    expect(hasBackToBottom(wrapper)).toBe(false)
+    // 主动滚到底，不依赖 ResizeObserver 恰好触发（新旧会话高度相同时它不会触发）
+    expect(geo.getTop()).toBe(geo.getBottom())
+
+    wrapper.unmount()
+  })
+})
+
+describe('消息流排版与 ZCode 的对齐口径', () => {
+  const read = (file: string) => readFileSync(resolve(process.cwd(), file), 'utf8')
+
+  it('正文 14px + 1.75 行高 + 字距，块级元素留白按 ZCode 的 mt-6/mb-4 与 my-4', () => {
+    const md = read('src/views/workbench/components/MessageMarkdown.vue')
+
+    expect(md).toMatch(/\.message-markdown\s*\{[^}]*font-size:\s*\$fs-md;/)
+    expect(md).toMatch(/\.message-markdown\s*\{[^}]*line-height:\s*1\.75;/)
+    expect(md).toMatch(/\.message-markdown\s*\{[^}]*letter-spacing:\s*0\.025em;/)
+    // 标题 24/16（ZCode mt-6 mb-4）、代码块与引用 16（my-4）
+    expect(md).toMatch(/:deep\(blockquote\)\s*\{\s*margin:\s*0 0 \$space-4;/)
+    expect(md).toMatch(/:deep\(pre\)\s*\{\s*margin:\s*0 0 \$space-4;/)
+    expect(md).toContain('margin: $space-6 0 $space-4;')
+  })
+
+  it('用户提问与助手正文同号，避免连读时尺寸跳档', () => {
+    const row = read('src/views/workbench/components/MessageRow.vue')
+
+    expect(row).toMatch(/\.user-text\s*\{[^}]*font-size:\s*\$fs-md;/)
+  })
+})

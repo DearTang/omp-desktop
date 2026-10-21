@@ -1,0 +1,282 @@
+/**
+ * 模型选择器：供应商悬停级联展开（MyCascadeMenu，MyUI v0.21.0）。
+ *
+ * 锁三件容易回归的事：
+ * 1. 供应商作为一级项、每家模型作为二级项，叶子 key/data 都是 `provider/id` 选择器
+ *    （与 set_model 的 provider+modelId 同源，同名模型跨供应商才分得清）；
+ * 2. 叶子激活 → emit update:modelValue，载荷取自 item.data；
+ * 3. 思考等级选择器的宽度修复依赖「包裹层 + :deep」——MyUI 把 class 透传到内层
+ *    el-select 且不带 scope id，直接挂在组件上的 scoped 宽度规则静默失效。
+ */
+import { describe, expect, it } from 'vitest'
+import { mount } from '@vue/test-utils'
+import ElementPlus from 'element-plus'
+import { setupMyUII18n } from 'myui'
+import ModelPicker from '@/views/workbench/components/ModelPicker.vue'
+import { i18n } from '@/languages'
+
+setupMyUII18n(i18n)
+
+const models = [
+  { id: 'glm-5.2', name: 'GLM 5.2', provider: 'zhipu' },
+  { id: 'glm-5.2', name: 'GLM 5.2', provider: 'openrouter' },
+  { id: 'gpt-5.2', provider: 'openai' },
+]
+
+function mountPicker(props: Record<string, unknown> = {}) {
+  return mount(ModelPicker, {
+    props: { models, modelValue: '', ...props },
+    // MyPopover 的内容 teleport 到 body，须挂到 body 上才查得到
+    attachTo: document.body,
+    global: { plugins: [i18n, ElementPlus] },
+  })
+}
+
+/** 打开弹层（MyPopover 受控：触发 update:modelValue=true 走宿主状态机） */
+async function openPicker(wrapper: ReturnType<typeof mountPicker>) {
+  const popover = wrapper.findComponent({ name: 'MyPopover' })
+  // EP 的 visible 走 watcher + transition，需等一拍才把内容渲染出来
+  await popover.vm.$emit('update:modelValue', true)
+  await wrapper.vm.$nextTick()
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  return wrapper
+}
+
+/** 弹层内容在 body 上（不在 wrapper 内） */
+function inBody(selector: string): HTMLElement | null {
+  return document.body.querySelector<HTMLElement>(selector)
+}
+
+/** 每个用例后清掉 body 上残留的弹层，避免用例间互相污染 */
+function cleanup() {
+  document.body.innerHTML = ''
+}
+
+describe('ModelPicker：级联菜单结构', () => {
+  it('挂载后渲染触发按钮，点开出现搜索框与级联菜单', async () => {
+    const wrapper = mountPicker()
+    expect(wrapper.find('.picker-trigger').exists()).toBe(true)
+
+    await openPicker(wrapper)
+    await wrapper.vm.$nextTick()
+    expect(inBody('.picker-search')).not.toBeNull()
+
+    cleanup()
+  })
+
+  it('一级是供应商（去重、带模型数量徽标），不把模型平铺出来', async () => {
+    const wrapper = await openPicker(mountPicker())
+    const root = inBody('.my-cascade-menu__list--root')
+    expect(root).not.toBeNull()
+
+    // 三个模型分属 3 家供应商 → 一级只有 3 行
+    const rows = root!.querySelectorAll('.my-cascade-menu__row')
+    expect(rows).toHaveLength(3)
+    const text = root!.textContent ?? ''
+    expect(text).toContain('openrouter')
+    expect(text).toContain('openai')
+    expect(text).toContain('zhipu')
+
+    cleanup()
+  })
+
+  it('同名模型跨供应商时各归各家（不合并成一行）', async () => {
+    const wrapper = await openPicker(mountPicker())
+    const items = wrapper.findComponent({ name: 'MyCascadeMenu' }).props('items') as Array<{
+      key: string
+      badge: number
+      children?: Array<{ key: string; data?: unknown }>
+    }>
+
+    const zhipu = items.find((item) => item.key === 'provider:zhipu')
+    const openrouter = items.find((item) => item.key === 'provider:openrouter')
+    expect(zhipu?.children?.map((child) => child.key)).toEqual(['zhipu/glm-5.2'])
+    expect(openrouter?.children?.map((child) => child.key)).toEqual(['openrouter/glm-5.2'])
+
+    cleanup()
+  })
+
+  it('叶子 key 与 data 都是 `provider/id` 选择器；级联行不再渲染 description', async () => {
+    const wrapper = await openPicker(mountPicker())
+    const items = wrapper.findComponent({ name: 'MyCascadeMenu' }).props('items') as Array<{
+      children?: Array<{ key: string; label: string; description?: string; data?: unknown }>
+    }>
+
+    const leaves = items.flatMap((item) => item.children ?? [])
+    for (const leaf of leaves) {
+      expect(leaf.key).toContain('/')
+      expect(leaf.data).toBe(leaf.key)
+    }
+
+    // 二级菜单不再渲染 description：name 与 id 形如 `GLM 5.2 / glm-5.2` 同时显示
+    // 会被误读成两条重叠记录（用户反馈）；同理 name 缺失场景也不再补副标题。
+    const zhipuLeaf = leaves.find((leaf) => leaf.key === 'zhipu/glm-5.2')
+    expect(zhipuLeaf?.label).toBe('GLM 5.2')
+    expect(zhipuLeaf?.description).toBeUndefined()
+    const openaiLeaf = leaves.find((leaf) => leaf.key === 'openai/gpt-5.2')
+    expect(openaiLeaf?.label).toBe('gpt-5.2')
+    expect(openaiLeaf?.description).toBeUndefined()
+
+    cleanup()
+  })
+
+  it('current 作为 activeKey 传入（选中叶子打勾、祖先行显示选中迹象）', async () => {
+    const wrapper = await openPicker(mountPicker({ modelValue: 'zhipu/glm-5.2' }))
+    expect(wrapper.findComponent({ name: 'MyCascadeMenu' }).props('activeKey')).toBe('zhipu/glm-5.2')
+
+    cleanup()
+  })
+})
+
+describe('ModelPicker：选择与事件', () => {
+  it('叶子激活 → 用 data 里的选择器 emit update:modelValue', async () => {
+    const wrapper = await openPicker(mountPicker())
+    wrapper.findComponent({ name: 'MyCascadeMenu' }).vm.$emit('select', {
+      item: { key: 'openrouter/glm-5.2', data: 'openrouter/glm-5.2' },
+      key: 'openrouter/glm-5.2',
+      level: 1,
+      path: [],
+    })
+    await wrapper.vm.$nextTick()
+
+    expect(wrapper.emitted('update:modelValue')?.[0]).toEqual(['openrouter/glm-5.2'])
+
+    cleanup()
+  })
+
+  it('data 缺失时回落到 key（仍能选对）', async () => {
+    const wrapper = await openPicker(mountPicker())
+    wrapper.findComponent({ name: 'MyCascadeMenu' }).vm.$emit('select', {
+      item: { key: 'zhipu/glm-5.2' },
+      key: 'zhipu/glm-5.2',
+      level: 1,
+      path: [],
+    })
+    await wrapper.vm.$nextTick()
+
+    expect(wrapper.emitted('update:modelValue')?.[0]).toEqual(['zhipu/glm-5.2'])
+
+    cleanup()
+  })
+
+  it('「管理模型」入口 emit manage', async () => {
+    const wrapper = await openPicker(mountPicker())
+    const button = inBody('.picker-manage')
+    expect(button).not.toBeNull()
+    button!.click()
+    await wrapper.vm.$nextTick()
+
+    expect(wrapper.emitted('manage')).toHaveLength(1)
+
+    cleanup()
+  })
+
+  it('搜索态跨供应商平铺命中，且不再渲染级联菜单', async () => {
+    const wrapper = await openPicker(mountPicker())
+    const popover = wrapper.findComponent({ name: 'MyPopover' })
+    // 搜索词直接驱动组件内部状态：通过 MyInput 的 v-model 写入
+    const search = popover.findComponent({ name: 'MyInput' })
+    search.vm.$emit('update:modelValue', 'gpt')
+    await wrapper.vm.$nextTick()
+
+    const rows = document.body.querySelectorAll('.picker-row')
+    expect(rows).toHaveLength(1)
+    expect(inBody('.my-cascade-menu__list')).toBeNull()
+
+    cleanup()
+  })
+})
+
+describe('ModelPicker：能力标签渲染', () => {
+  /** 视觉模型与纯文本模型混排：正好覆盖「有标签 / 无标签」两态 */
+  const mixedModels = [
+    { id: 'glm-4.6v', name: 'GLM 4.6V', provider: 'zhipu', input: ['text', 'image'] },
+    { id: 'glm-5.2', name: 'GLM 5.2', provider: 'zhipu', input: ['text'] },
+  ]
+
+  /** 写搜索词切到平铺态：级联态的面板要悬停才展开，happy-dom 下拿不到 */
+  async function searchFor(wrapper: ReturnType<typeof mountPicker>, keyword: string) {
+    const popover = wrapper.findComponent({ name: 'MyPopover' })
+    popover.findComponent({ name: 'MyInput' }).vm.$emit('update:modelValue', keyword)
+    await wrapper.vm.$nextTick()
+  }
+
+  it('视觉模型挂视觉标签，纯文本模型一个标签都不挂', async () => {
+    const wrapper = await openPicker(mountPicker({ models: mixedModels }))
+    await searchFor(wrapper, 'glm')
+
+    const rows = document.body.querySelectorAll('.picker-row')
+    expect(rows).toHaveLength(2)
+    expect(rows[0].querySelectorAll('.cap-tag')).toHaveLength(1)
+    expect(rows[0].querySelector('.cap-tag')?.textContent).toContain('视觉')
+    expect(rows[1].querySelectorAll('.cap-tag')).toHaveLength(0)
+
+    cleanup()
+  })
+
+  it('标签带 title 兜底（窄行里文字被省略时仍可读全名）', async () => {
+    const wrapper = await openPicker(mountPicker({ models: mixedModels }))
+    await searchFor(wrapper, '4.6v')
+
+    expect(document.body.querySelector<HTMLElement>('.cap-tag')?.title).toBe('视觉')
+
+    cleanup()
+  })
+
+  it('input 缺失时按纯文本处理，不渲染任何标签', async () => {
+    const wrapper = await openPicker(mountPicker({ models: [{ id: 'glm-5', provider: 'zhipu' }] }))
+    await searchFor(wrapper, 'glm')
+
+    expect(document.body.querySelectorAll('.picker-row')).toHaveLength(1)
+    expect(document.body.querySelectorAll('.cap-tag')).toHaveLength(0)
+
+    cleanup()
+  })
+})
+
+describe('ModelPicker：空清单的两种呈现', () => {
+  it('清单为空且仍在加载 → 显示「正在加载模型…」（不是「没有匹配的模型」）', async () => {
+    const wrapper = await openPicker(mountPicker({ models: [], loading: true }))
+
+    expect(inBody('.my-empty__description')?.textContent).toContain('正在加载模型')
+    expect(inBody('.my-empty__description')?.textContent).not.toContain('没有匹配的模型')
+
+    cleanup()
+  })
+
+  it('清单为空且不在加载 → 才是「没有匹配的模型」', async () => {
+    const wrapper = await openPicker(mountPicker({ models: [], loading: false }))
+
+    expect(inBody('.my-empty__description')?.textContent).toContain('没有匹配的模型')
+
+    cleanup()
+  })
+
+  it('清单非空时不受 loading 影响（照常渲染级联菜单）', async () => {
+    const wrapper = await openPicker(mountPicker({ loading: true }))
+
+    expect(inBody('.my-cascade-menu__list--root')).not.toBeNull()
+
+    cleanup()
+  })
+})
+
+describe('ModelPicker：触发按钮显示名', () => {
+  it('有友好名时补上供应商前缀（同名模型跨供应商能看出是哪家）', () => {
+    const wrapper = mountPicker({ modelValue: 'zhipu/glm-5.2', label: 'GLM 5.2' })
+    expect(wrapper.find('.picker-trigger-label').text()).toBe('zhipu/GLM 5.2')
+    cleanup()
+  })
+
+  it('友好名已含斜杠时不再重复加前缀', () => {
+    const wrapper = mountPicker({ modelValue: 'zhipu/glm-5.2', label: 'zhipu/GLM 5.2' })
+    expect(wrapper.find('.picker-trigger-label').text()).toBe('zhipu/GLM 5.2')
+    cleanup()
+  })
+
+  it('无友好名时回落选择器原文', () => {
+    const wrapper = mountPicker({ modelValue: 'zhipu/glm-5.2' })
+    expect(wrapper.find('.picker-trigger-label').text()).toBe('zhipu/glm-5.2')
+    cleanup()
+  })
+})

@@ -1,0 +1,505 @@
+/**
+ * 审计回归用例：守护本次 ocr 本地模式审计发现并修掉的两类缺陷。
+ *
+ * 这两条都属「静默失效」——界面能打开、没有报错，但功能实际不可用：
+ *   1. MyDialog 同时给 `hide-footer` 和自定义 `#footer` 时，footer 插槽整体不注册，
+ *      对话框只剩右上角 X，goal 的创建/暂停/丢弃全部点不到。
+ *   2. ask 单选问题同时带 selectedOptions 与 customInput 时，omp 服务端抛
+ *      `is single-select but carries more than one answer`，整份应答被拒、用户答案丢失。
+ *
+ * 两条都不会被「渲染不报错」或「载荷形状对」的测试发现，所以这里专测行为与边界。
+ */
+import { describe, expect, it, beforeEach, afterEach } from 'vitest'
+import { mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import ElementPlus from 'element-plus'
+import { reactive, nextTick } from 'vue'
+import { i18n } from '@/languages'
+import GoalChip from '@/views/workbench/components/GoalChip.vue'
+import UiRequestDialog from '@/views/workbench/components/UiRequestDialog.vue'
+import { createTranscriptState } from '@/services/omp/transcript'
+import type { OmpSession } from '@/services/omp/rpc-client'
+import type { OmpGoalState, OmpUiRequest } from '@/api/omp/types'
+
+function goalState(): OmpGoalState {
+  return {
+    enabled: true,
+    mode: 'active',
+    goal: {
+      id: 'g1',
+      objective: '把登录迁移到 JWT',
+      status: 'active',
+      tokenBudget: 5000,
+      tokensUsed: 1000,
+      timeUsedSeconds: 90,
+      createdAt: 1,
+      updatedAt: 2,
+    },
+  }
+}
+
+function makeSession(overrides: Partial<{ goal: OmpGoalState | null; uiRequests: OmpUiRequest[] }> = {}) {
+  const state = reactive(createTranscriptState())
+  state.goal = overrides.goal === undefined ? goalState() : overrides.goal
+  if (overrides.uiRequests) state.uiRequests = overrides.uiRequests
+  const calls: Array<{ method: string; args: unknown[] }> = []
+  const session = {
+    tabId: 'tab-audit',
+    state,
+    respondUi: async (...args: unknown[]) => {
+      calls.push({ method: 'respondUi', args })
+    },
+    goal: async (...args: unknown[]) => {
+      calls.push({ method: 'goal', args })
+      return null
+    },
+  } as unknown as OmpSession
+  return { session, calls }
+}
+
+describe('GoalChip 对话框可操作性（hide-footer 回归）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    document.body.innerHTML = ''
+  })
+
+  afterEach(() => {
+    document.body.innerHTML = ''
+  })
+
+  it('有目标时 footer 渲染出操作按钮（丢弃 / 暂停 / 保存）', async () => {
+    const { session } = makeSession()
+    const wrapper = mount(GoalChip, {
+      props: { session, modelValue: true },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+
+    // 根因断言：MyDialog 的 hideFooter 会让整个 footer 插槽对象不注册
+    expect(document.querySelector('.el-dialog__footer')).not.toBeNull()
+    const labels = [...document.querySelectorAll('.el-dialog button')].map((b) => (b.textContent ?? '').trim())
+    expect(labels.some((l) => l.includes('丢弃'))).toBe(true)
+    expect(labels.some((l) => l.includes('暂停'))).toBe(true)
+    expect(labels.some((l) => l.includes('保存'))).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('无目标时 footer 提供取消 / 设为目标', async () => {
+    const { session } = makeSession({ goal: null })
+    const wrapper = mount(GoalChip, {
+      props: { session, modelValue: true },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+
+    const labels = [...document.querySelectorAll('.el-dialog button')].map((b) => (b.textContent ?? '').trim())
+    expect(labels.some((l) => l.includes('设为目标'))).toBe(true)
+    // 无目标时不应出现「丢弃目标」
+    expect(labels.some((l) => l.includes('丢弃'))).toBe(false)
+    wrapper.unmount()
+  })
+})
+
+describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    document.body.innerHTML = ''
+  })
+
+  afterEach(() => {
+    document.body.innerHTML = ''
+  })
+
+  function askRequest(): OmpUiRequest {
+    return {
+      id: 'ui-ask',
+      kind: 'ask',
+      title: 'OMP',
+      message: '',
+      options: [],
+      questions: [
+        {
+          id: 'q1',
+          question: '用哪个数据库？',
+          options: [{ label: 'PostgreSQL' }, { label: 'SQLite' }],
+          multi: false,
+        },
+        {
+          id: 'q2',
+          question: '需要哪些能力？',
+          options: [{ label: '缓存' }, { label: '队列' }],
+          multi: true,
+        },
+      ],
+      requestedAt: Date.now(),
+    }
+  }
+
+  it('单选只选选项时，答案不带 customInput', async () => {
+    const request = askRequest()
+    const { session, calls } = makeSession({ goal: null, uiRequests: [request] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+
+    // 点第一个问题的第一个选项；第二个问题（多选）也点一个，凑齐必答
+    const optionButtons = [...document.querySelectorAll('.el-dialog .ui-request-option')] as HTMLElement[]
+    optionButtons.find((b) => (b.textContent ?? '').includes('PostgreSQL'))?.click()
+    optionButtons.find((b) => (b.textContent ?? '').includes('缓存'))?.click()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+
+    const confirm = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+      (b.textContent ?? '').trim().includes('确认'),
+    ) as HTMLElement | undefined
+    confirm?.click()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+
+    const respond = calls.find((c) => c.method === 'respondUi')
+    expect(respond).toBeTruthy()
+    const answers = (respond?.args[1] as { answers: Array<Record<string, unknown>> }).answers
+    const first = answers.find((a) => a.id === 'q1')
+    // 关键：单选不能同时带选项与自由文本，否则 omp 整份拒绝
+    expect(first?.selectedOptions).toEqual(['PostgreSQL'])
+    expect(first?.customInput).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('单选只填自由文本时，答案不带 selectedOptions 内容', async () => {
+    const request = askRequest()
+    const { session, calls } = makeSession({ goal: null, uiRequests: [request] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+
+    // 第一个问题只填文本；第二个问题点一个选项
+    const inputs = [...document.querySelectorAll('.el-dialog input[type="text"], .el-dialog input:not([type])')] as HTMLInputElement[]
+    const customInput = inputs.find((el) => (el.placeholder ?? '').includes('自定义')) as HTMLInputElement | undefined
+    if (customInput) {
+      customInput.value = '用 MySQL'
+      customInput.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    const optionButtons = [...document.querySelectorAll('.el-dialog .ui-request-option')] as HTMLElement[]
+    optionButtons.find((b) => (b.textContent ?? '').includes('缓存'))?.click()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+
+    const confirm = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+      (b.textContent ?? '').trim().includes('确认'),
+    ) as HTMLElement | undefined
+    confirm?.click()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+
+    const respond = calls.find((c) => c.method === 'respondUi')
+    if (respond) {
+      const answers = (respond.args[1] as { answers: Array<Record<string, unknown>> }).answers
+      const first = answers.find((a) => a.id === 'q1')
+      // 单选二选一：只填文本时 selectedOptions 必须是空数组
+      expect(first?.selectedOptions).toEqual([])
+      expect(first?.customInput).toBe('用 MySQL')
+    }
+    wrapper.unmount()
+  })
+})
+
+/* ---------------- ocr 本地模式审计第二轮（2026-10-17，P1 修复回归） ---------------- */
+
+import { applyFrame, mergeHistoryPage, type ToolCallView } from '@/services/omp/transcript'
+import { hasLiveWork } from '@/services/omp/session-registry'
+import { serializeSettingsForPersist } from '@/stores/modules/omp-settings'
+
+/** hasLiveWork 的最小会话替身：只填它真正读的字段 */
+function busySession(tools: Array<Record<string, unknown>>, lastFrameAt = 0) {
+  return {
+    isDisposed: false,
+    state: {
+      status: { streaming: false, awaitingResponse: false, exitCode: null, hasPendingAsyncWork: false },
+      subagents: [],
+      messages: [{ role: 'assistant', tools, text: '', thinking: '', images: [], id: 'm1' }],
+      lastFrameAt,
+    },
+  } as never
+}
+
+describe('hasLiveWork 工具存活上界（P1-2 收敛后的契约）', () => {
+  it('工具与帧流都没有时间锚点时按「仍忙」处理（fail-safe，omp-session-busy-guard 同契约）', () => {
+    // 双锚缺失在生产不可达（start 即置 lastFrameAt），命中只可能是构造数据；
+    // 契约钉定为偏保护：缺数据宁可多显示一次运行中（见 session-registry 的注释）。
+    const session = busySession([{ id: 't1', status: 'running' }], 0)
+    expect(hasLiveWork(session)).toBe(true)
+  })
+
+  it('工具有自己的锚点时按上界判活（历史恢复条目补了 startedAt 之后的主路径）', () => {
+    const recent = busySession([{ id: 't1', status: 'running', startedAt: Date.now() - 1000 }])
+    expect(hasLiveWork(recent)).toBe(true)
+    const stale = busySession([{ id: 't1', status: 'running', startedAt: Date.now() - 16 * 60_000 }])
+    expect(hasLiveWork(stale)).toBe(false)
+  })
+
+  it('工具无锚点但有帧流时按帧流兜底，且帧流过期后不再判活', () => {
+    const recent = busySession([{ id: 't1', status: 'running' }], Date.now() - 1000)
+    expect(hasLiveWork(recent)).toBe(true)
+    const stale = busySession([{ id: 't1', status: 'running' }], Date.now() - 16 * 60_000)
+    expect(hasLiveWork(stale)).toBe(false)
+  })
+})
+
+describe('mergeHistoryPage 工具起始锚点回填（P1-2 根治侧）', () => {
+  it('恢复出的工具条目拿到消息时间戳作为 startedAt，而非留在无锚点区', () => {
+    const state = createTranscriptState()
+    const at = 1_760_000_000_000
+    // 历史页形态：assistant 消息 content 内联 toolCall 部件（applyContentParts
+    // 建条目时拿不到 timestamp），随后由 mergeHistoryPage 回填锚点
+    mergeHistoryPage(state, [
+      { role: 'assistant', timestamp: at, content: [{ type: 'toolCall', id: 'tc1', name: 'read' }] },
+    ])
+    const tool = state.messages[0].tools[0]
+    expect(tool).toBeTruthy()
+    expect(tool.startedAt).toBe(at)
+    expect(tool.lastActivityAt).toBe(at)
+  })
+})
+
+describe('toolResult 兜底挂靠的时间邻近筛选（P1-3）', () => {
+  it('多张 running 卡时挂到与帧时刻最近的卡，另一张不被提前置终态', () => {
+    const state = createTranscriptState()
+    const at = 1_760_000_000_000
+    const tools: ToolCallView[] = [
+      { id: 'early', name: 'bash', argsText: '', output: '', status: 'running', startedAt: at - 60_000 },
+      { id: 'late', name: 'bash', argsText: '', output: '', status: 'running', startedAt: at - 2_000 },
+    ]
+    state.messages.push({ id: 'm1', role: 'assistant', text: '', thinking: '', tools, images: [], streaming: false })
+    // toolCallId 对不上（'ghost' 不存在）→ 走 nearestRunningTool 兜底
+    applyFrame(state, {
+      type: 'message_end',
+      message: { role: 'toolResult', toolCallId: 'ghost', timestamp: at, isError: false, content: [{ type: 'text', text: 'result-body' }] },
+    })
+    expect(tools[1].output).toBe('result-body')
+    expect(tools[1].status).toBe('success')
+    expect(tools[0].status).toBe('running')
+    expect(tools[0].output).toBe('')
+  })
+
+  it('帧无时间戳且多张 running 卡时宁可丢弃也不错挂（旧语义保持）', () => {
+    const state = createTranscriptState()
+    const tools: ToolCallView[] = [
+      { id: 'a', name: 'bash', argsText: '', output: '', status: 'running' },
+      { id: 'b', name: 'bash', argsText: '', output: '', status: 'running' },
+    ]
+    state.messages.push({ id: 'm1', role: 'assistant', text: '', thinking: '', tools, images: [], streaming: false })
+    applyFrame(state, {
+      type: 'message_end',
+      message: { role: 'toolResult', toolCallId: 'ghost', content: [{ type: 'text', text: 'x' }] },
+    })
+    expect(tools.map((tool) => tool.status)).toEqual(['running', 'running'])
+    expect(tools.map((tool) => tool.output)).toEqual(['', ''])
+  })
+})
+
+describe('serializeSettingsForPersist 顶层剥离（P2-5：嵌套同名键不误删）', () => {
+  it('顶层 approvalMode 被剥掉，嵌套对象里的同名键保留', () => {
+    const state = {
+      approvalMode: 'yolo',
+      nested: { approvalMode: 'keep-me' },
+    }
+    const parsed = JSON.parse(serializeSettingsForPersist(state)) as Record<string, unknown>
+    expect('approvalMode' in parsed).toBe(false)
+    expect(parsed.nested).toEqual({ approvalMode: 'keep-me' })
+  })
+})
+
+/* ---------------- ocr 本地模式审计第三轮（2026-10-17，P0/P1/P2 修复回归） ---------------- */
+
+import { toolCategoryOf } from '@/services/omp/tool-category'
+import { installLogger, logWarn } from '@/services/logger'
+
+/** 轮询等元素出现（el-dialog 经 teleport + 过渡进 DOM，时序不定）：命中即返回，不猜固定时长 */
+async function waitForInDialog(selector: string): Promise<void> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (document.querySelector(selector)) return
+    await new Promise((resolve) => setTimeout(resolve, 0))
+  }
+  throw new Error(`元素未出现：${selector}`)
+}
+
+describe('toolResult message_end 不把失败翻成成功（第三轮 P1）', () => {
+  function runToError(state = createTranscriptState()) {
+    applyFrame(state, { type: 'tool_execution_start', id: 't9', toolName: 'bash' })
+    applyFrame(state, { type: 'tool_execution_end', id: 't9', isError: true })
+    return state
+  }
+
+  it('end 已落 error，随后 message_end 不带 isError 键时保持 error', () => {
+    const state = runToError()
+    expect(state.messages[0].tools[0].status).toBe('error')
+    applyFrame(state, {
+      type: 'message_end',
+      message: { role: 'toolResult', toolCallId: 't9', content: [{ type: 'text', text: 'boom' }] },
+    })
+    expect(state.messages[0].tools[0].status).toBe('error')
+    expect(state.messages[0].tools[0].output).toBe('boom')
+  })
+
+  it('缺 isError 且没等到 end 帧（仍 running）时按成功收口（旧语义保持）', () => {
+    const state = createTranscriptState()
+    applyFrame(state, { type: 'tool_execution_start', id: 't8', toolName: 'read' })
+    expect(state.messages[0].tools[0].status).toBe('running')
+    applyFrame(state, {
+      type: 'message_end',
+      message: { role: 'toolResult', toolCallId: 't8', content: [{ type: 'text', text: 'ok' }] },
+    })
+    expect(state.messages[0].tools[0].status).toBe('success')
+  })
+
+  it('message_end 带显式 isError 时仍权威（旧语义保持）', () => {
+    const state = createTranscriptState()
+    applyFrame(state, { type: 'tool_execution_start', id: 't7', toolName: 'bash' })
+    applyFrame(state, {
+      type: 'message_end',
+      message: { role: 'toolResult', toolCallId: 't7', isError: true, content: [{ type: 'text', text: 'x' }] },
+    })
+    expect(state.messages[0].tools[0].status).toBe('error')
+  })
+})
+
+describe('tool_execution_start 跨消息查重（第三轮 P2）', () => {
+  it('start 帧缺 messageId 且已有新 assistant 时，复用已有卡而不是另建一张', () => {
+    const state = createTranscriptState()
+    applyFrame(state, { type: 'tool_execution_start', id: 'dup-1', toolName: 'read' })
+    applyFrame(state, { type: 'message_start', message: { id: 'm2', role: 'assistant' } })
+    applyFrame(state, { type: 'tool_execution_start', id: 'dup-1', toolName: 'read' })
+    const all = state.messages.flatMap((message) => message.tools)
+    expect(all).toHaveLength(1)
+    expect(all[0].id).toBe('dup-1')
+  })
+})
+
+describe('hasLiveWork 幽灵条目不否决 pendingAsyncWork（第三轮 P2）', () => {
+  it('超界 running 残留 + 新鲜异步忙信号并存时仍判在跑', () => {
+    const session = {
+      isDisposed: false,
+      state: {
+        status: { streaming: false, awaitingResponse: false, exitCode: null, hasPendingAsyncWork: true },
+        subagents: [],
+        messages: [{ role: 'assistant', tools: [{ id: 'ghost', status: 'running', startedAt: Date.now() - 16 * 60_000 }], text: '', thinking: '', images: [], id: 'm1' }],
+        lastFrameAt: Date.now(),
+      },
+    } as never
+    expect(hasLiveWork(session)).toBe(true)
+  })
+})
+
+describe('toolCategoryOf todo 前缀（第三轮 P2）', () => {
+  it('todowrite / todo_write 都归 other，不落进 edit 子串规则', () => {
+    expect(toolCategoryOf('todowrite')).toBe('other')
+    expect(toolCategoryOf('todo_write')).toBe('other')
+    expect(toolCategoryOf('write')).toBe('edit')
+  })
+})
+
+describe('UiRequestDialog select 键盘提交（第三轮 P1：焦点项优先于高亮项）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    document.body.innerHTML = ''
+  })
+
+  afterEach(() => {
+    document.body.innerHTML = ''
+  })
+
+  function selectRequest(): OmpUiRequest {
+    return {
+      id: 'ui-select',
+      kind: 'select',
+      title: 'OMP',
+      message: 'Allow tool: bash',
+      options: [
+        { label: 'Approve', value: 'yes' },
+        { label: 'Deny', value: 'no' },
+      ],
+      requestedAt: Date.now(),
+    }
+  }
+
+  it('焦点在容器上回车提交高亮项（首项）', async () => {
+    const { session, calls } = makeSession({ goal: null, uiRequests: [selectRequest()] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await waitForInDialog('.ui-request-options')
+
+    const group = document.querySelector('.ui-request-options') as HTMLElement
+    group.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    await nextTick()
+    await Promise.resolve()
+
+    const respond = calls.find((c) => c.method === 'respondUi')
+    expect(respond?.args[1]).toEqual({ value: 'yes' })
+    wrapper.unmount()
+  })
+
+  it('焦点在选项按钮上回车不抢提交（放行原生 click，提交的是焦点项）', async () => {
+    const { session, calls } = makeSession({ goal: null, uiRequests: [selectRequest()] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await waitForInDialog('.ui-request-options')
+
+    const deny = [...document.querySelectorAll('.ui-request-option')].find((button) =>
+      (button.textContent ?? '').includes('拒绝'),
+    ) as HTMLElement
+    // 焦点（模拟 Tab 落到第二项）上按 Enter：keydown 冒泡到容器，但 target 是按钮，
+    // 修复后不再提交高亮的首项（旧行为会提交 Approve）
+    deny.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    await nextTick()
+    await Promise.resolve()
+    expect(calls).toHaveLength(0)
+
+    // 随后原生 click（浏览器的按钮 Enter 激活等价物）提交焦点项
+    deny.click()
+    await nextTick()
+    await Promise.resolve()
+    const respond = calls.find((c) => c.method === 'respondUi')
+    expect(respond?.args[1]).toEqual({ value: 'no' })
+    wrapper.unmount()
+  })
+
+  it('前缀汉化保留尾巴：Allow 与 Allow all 不再渲染成同一文案', async () => {
+    const request = selectRequest()
+    request.options = [
+      { label: 'Allow', value: 'a1' },
+      { label: 'Allow all', value: 'a2' },
+    ]
+    const { session } = makeSession({ goal: null, uiRequests: [request] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await waitForInDialog('.ui-request-option')
+
+    const labels = [...document.querySelectorAll('.ui-request-option .option-label')].map((el) => (el.textContent ?? '').trim())
+    expect(labels[0]).toBe('本次允许')
+    expect(labels[1]).not.toBe(labels[0])
+    expect(labels[1]).toContain('all')
+    wrapper.unmount()
+  })
+})
+
+describe('installLogger 原型链 console 兼容（第三轮 P1；放最后：它会接管全局 console）', () => {
+  it('jsdom/Node 原型链 console 下接管与落 console 都不抛错', () => {
+    expect(() => installLogger()).not.toThrow()
+    expect(() => logWarn('audit', '原型链 console 回归')).not.toThrow()
+  })
+})

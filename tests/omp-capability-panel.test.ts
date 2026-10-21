@@ -1,0 +1,229 @@
+/**
+ * 能力面板（CapabilityPanel）的组件级契约。
+ *
+ * 面板把三段「本会话挂了什么」收进一个弹窗：技能清单 / MCP 运行态 / 扩展上报状态。
+ * 这里测三条最容易漂移的行为：
+ * - omp 上报的技能命令带 `skill:` 前缀、桌面兜底清单不带——展示层必须归一，
+ *   否则切会话（上报 ↔ 兜底）时面板里的技能名会忽长忽短；
+ * - MCP 运行态按服务器展示工具数与 token 估算（从上下文面板迁移过来的读数）；
+ * - 扩展状态段只是排位，渲染（清洗 / 封顶 / 纯文本）仍归 ExtensionWidgetCards。
+ */
+import { describe, expect, it, vi } from 'vitest'
+import { mount } from '@vue/test-utils'
+import type { VueWrapper } from '@vue/test-utils'
+import ElementPlus from 'element-plus'
+import { setupMyUII18n } from 'myui'
+import { readFileSync } from 'node:fs'
+import { i18n } from '@/languages'
+import { createTranscriptState } from '@/services/omp/transcript'
+import CapabilityPanel from '@/views/workbench/components/CapabilityPanel.vue'
+import type { AgentStatus } from '@/services/omp/transcript'
+import { listCapabilities } from '@/api/omp/commands'
+
+setupMyUII18n(i18n)
+
+// 配置态走 mock 桥也要 30ms 延迟；对账警示另有 transcript 层数据驱动，这里不必等它
+vi.mock('@/api/omp/commands', () => ({ listCapabilities: vi.fn().mockRejectedValue(new Error('no ipc')) }))
+
+// 兜底技能清单来自磁盘扫描（~/.omp/agent/skills 等），随机器而变：
+// 固定成一条，才能对「引擎未上报 → 显示磁盘口径提示」这条分支做断言。
+vi.mock('@/services/omp/skill-commands', () => ({
+  fallbackSlashCommands: vi.fn().mockReturnValue([
+    { name: 'ponytail', description: '极简编码风格约束', source: 'skill', subcommands: [] },
+  ]),
+}))
+
+function mountPanel(patch: {
+  commands?: { name: string; description: string; source: string }[]
+  mcpMounted?: AgentStatus['mcpMounted']
+  /** 会话已产出状态帧（omp 的 sessionId 就位）：静默失败警示的前提 */
+  sessionId?: string
+  statuses?: AgentStatus extends never ? never : { key: string; text: string }[]
+  widgets?: { key: string; lines: string[]; more: number }[]
+}) {
+  const state = createTranscriptState()
+  state.status.mcpMounted = patch.mcpMounted ?? []
+  state.status.sessionId = patch.sessionId ?? ''
+  return mount(CapabilityPanel, {
+    props: {
+      status: state.status,
+      commands: patch.commands ?? [],
+      statuses: patch.statuses ?? [],
+      widgets: patch.widgets ?? [],
+      // messages 是必填 prop（CapabilityPanel 的「已用」视图扫它）：
+      // 漏传时组件内 for...of 直接抛 "props.messages is not iterable"，整份文件全挂。
+      messages: [],
+    },
+    global: { plugins: [ElementPlus, i18n] },
+  })
+}
+
+/**
+ * 切到「全部」视图。
+ *
+ * 面板默认 scope='used'（只列本会话实际调用过的技能 / MCP），技能清单、兜底口径
+ * 提示、运行态 MCP 统计全在「全部」视图里——断言那些内容前必须先切，否则读到的
+ * 永远是「已用」视图的空态文案。
+ */
+async function switchToAll(w: VueWrapper): Promise<void> {
+  const button = w.findAll('.scope-switch .el-radio-button').find((node) => node.text() === '全部')
+  expect(button, '应渲染「已用 / 全部」视图切换').toBeTruthy()
+  // 点内部真实的 radio input：el-radio-button 只是包装层，点它不触发 v-model 更新。
+  await button!.find('input[type="radio"]').setValue(true)
+  await Promise.resolve()
+}
+
+describe('能力面板', () => {
+  it('技能名去掉 omp 上报的 skill: 前缀，与兜底清单形态一致', async () => {
+    const w = mountPanel({
+      commands: [
+        { name: 'skill:ponytail', description: '极简编码风格约束', source: 'skill' },
+        { name: 'export', description: '内置命令', source: 'builtin' },
+      ],
+    })
+    await switchToAll(w)
+    expect(w.text()).toContain('ponytail')
+    expect(w.text()).not.toContain('skill:ponytail')
+    // 非 skill 来源的命令不进技能段
+    expect(w.text()).not.toContain('export')
+    expect(w.text()).toContain('极简编码风格约束')
+  })
+
+  it('技能兜底清单（引擎未上报）要标明口径，不冒充本会话可用集合', async () => {
+    // skills.enableSkillCommands 关掉时引擎一条 /skill: 都不注册，
+    // 此时面板列的是磁盘扫描结果——用户点下去用不了，必须说清。
+    const w = mountPanel({ commands: [] })
+    await switchToAll(w)
+    // findAll 而非 find：面板有多个 .panel-hint，find 只取第一个，断言会读到别段的文案。
+    const hints = w.findAll('.panel-hint').map((node) => node.text()).join(' | ')
+    expect(hints).toContain('磁盘扫描')
+    expect(w.text()).toContain('skills.enableSkillCommands')
+  })
+
+  it('引擎已上报技能时不显示口径提示', async () => {
+    const w = mountPanel({
+      commands: [{ name: 'skill:ponytail', description: '极简编码风格约束', source: 'skill' }],
+    })
+    await switchToAll(w)
+    expect(w.text()).not.toContain('磁盘扫描')
+  })
+
+  it('MCP 已挂载按服务器展示工具数与 token 估算', async () => {
+    const w = mountPanel({
+      mcpMounted: [
+        { name: 'mcp__obsidian_read', tokens: 4_050 },
+        { name: 'mcp__obsidian_search', tokens: 4_050 },
+      ],
+    })
+    await switchToAll(w)
+    expect(w.text()).toContain('obsidian')
+    expect(w.text()).toContain('2 个工具')
+    expect(w.text()).toContain('8.1K')
+  })
+
+  it('配置了启用服务器但一条工具都没挂上 → 报静默失败', async () => {
+    const mocked = vi.mocked(listCapabilities)
+    mocked.mockResolvedValueOnce({ mcpServers: [{ name: 'obsidian', enabled: true }] } as never)
+    const w = mountPanel({ sessionId: 'session-1' })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(w.find('p[role="alert"]').text()).toContain('一个工具都没挂上')
+  })
+
+  it('已挂载的服务器都在配置里时不报警', async () => {
+    const mocked = vi.mocked(listCapabilities)
+    mocked.mockResolvedValueOnce({ mcpServers: [{ name: 'chrome-devtools', enabled: true }] } as never)
+    const w = mountPanel({
+      sessionId: 'session-1',
+      mcpMounted: [{ name: 'mcp__chrome_devtools_click', tokens: 0 }],
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(w.find('p[role="alert"]').exists()).toBe(false)
+    await switchToAll(w)
+    // 分组按配置原名（不是首个下划线切出来的 chrome）。
+    // 不能对整段 text() 用 `^chrome\b/m`：VTU 的 text() 是各根节点 textContent
+    // 直接拼接、不插换行，`^`+`m` 只可能匹配整段开头，那条断言永远为真。
+    const names = w.findAll('.entry-name').map((node) => node.text())
+    expect(names).toContain('chrome-devtools')
+    expect(names).not.toContain('chrome')
+  })
+
+  it('「已用」认出 xd:// 设备形态的 MCP 调用（普通 RPC 会话的真实调用形态）', async () => {
+    const mocked = vi.mocked(listCapabilities)
+    mocked.mockResolvedValueOnce({ mcpServers: [{ name: 'obsidian', enabled: true }] } as never)
+    const state = createTranscriptState()
+    const w = mount(CapabilityPanel, {
+      props: {
+        status: state.status,
+        commands: [],
+        statuses: [],
+        widgets: [],
+        messages: [
+          {
+            id: 'm1',
+            role: 'assistant',
+            text: '',
+            thinking: '',
+            streaming: false,
+            tools: [
+              {
+                id: 't1',
+                name: 'write',
+                argsText: '{"content":"{}","path":"xd://mcp__obsidian_search_vault"}',
+                output: '',
+                status: 'success',
+              },
+            ],
+          },
+        ],
+      },
+      global: { plugins: [ElementPlus, i18n] },
+    })
+    await Promise.resolve()
+    // 默认就是「已用」视图：不切 tab 也应看到服务器名
+    expect(w.text()).toContain('obsidian')
+    expect(w.text()).toContain('调用 1 次')
+  })
+
+  it('扩展状态段渲染setStatus 卡片（key + 文本），配置态拉取失败不炸', async () => {
+    const w = mountPanel({
+      statuses: [{ key: 'ponytail', text: '○ 🐴 ponytail: ⚡ FULL' }],
+    })
+    await Promise.resolve()
+    expect(w.find('.ext-card--status').exists()).toBe(true)
+    expect(w.text()).toContain('ponytail: ⚡ FULL')
+  })
+})
+
+describe('能力面板 · 状态条接线（源码契约）', () => {
+  const PANE = readFileSync('src/views/workbench/components/TranscriptPane.vue', 'utf8')
+
+  it('Blocks 入口挂在上下文胶囊右侧，带 aria-expanded 与标题', () => {
+    const contextAt = PANE.indexOf('class="context-trigger"')
+    const capabilityAt = PANE.indexOf('class="capability-trigger"')
+    expect(contextAt).toBeGreaterThan(-1)
+    expect(capabilityAt).toBeGreaterThan(contextAt)
+    const trigger = PANE.match(/<button[^>]*class="capability-trigger"[\s\S]*?<\/button>/)?.[0] ?? ''
+    expect(trigger).toContain(':aria-expanded="capabilityPanelVisible"')
+    expect(trigger).toContain(':title="t(\'omp.capPanelTitle\')"')
+    expect(trigger).toContain('<MyIcon name="Blocks"')
+  })
+
+  it('扩展状态卡不再常驻消息区（只在弹窗内渲染），数据仍来自同一份 state', () => {
+    // 挂载点已删：消息流顶部不再被常驻卡片顶下去
+    expect(PANE).not.toMatch(/<ExtensionWidgetCards/)
+    // 数据经弹窗透传给 CapabilityPanel（statuses / widgets / commands / workspace）
+    const mount = PANE.match(/<CapabilityPanel[\s\S]*?\/>/)?.[0] ?? ''
+    expect(mount).toContain(':statuses="extStatuses"')
+    expect(mount).toContain(':widgets="extWidgets"')
+    expect(mount).toContain(':commands="sessionCommands"')
+    // 弹层限高与上下文面板同一族（popper teleport 到 body，全局类）
+    expect(PANE).toContain('popper-class="capability-panel-popper"')
+  })
+
+  it('开关归会话显示状态，打开时补拉一次引擎状态', () => {
+    expect(PANE).toContain('sessionUi.value.capabilityPanelOpen')
+    expect(PANE).toMatch(/watch\(capabilityPanelVisible[\s\S]{0,200}refreshState/)
+  })
+})

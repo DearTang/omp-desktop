@@ -1,0 +1,2171 @@
+<script setup lang="ts">
+/**
+ * ZCode 式侧栏：顶部操作（新建任务/搜索/Agent 管理 + 回收站/设置）+ 按项目分组的任务列表。
+ * 项目（分组头）：类型徽标 + 右键菜单（修改类型/重命名/修改文件夹路径/归档全部会话/归档项目）；
+ * 会话：右键菜单（归档会话/修改会话名称）；
+ * 归档项进回收站（保留时长与开关见 设置 → 基础），回收站关闭时归档 = 彻底删除。
+ *
+ * 排序：按项目（可按住手柄拖动项目，顺序持久化）/ 按时间（打平所有会话，最近执行在前）。
+ */
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { storeToRefs } from 'pinia'
+import { useLocale } from '@/composables/useLocale'
+import {
+  MyButton,
+  MyCheckbox,
+  MyDialog,
+  MyDraggableList,
+  MyDropdown,
+  MyIcon,
+  MyInput,
+  MyResultState,
+  MySegmented,
+  MyTooltip,
+  confirmDialog,
+  promptDialog,
+  toast,
+} from '@/components/MyUI'
+import type { MyDropdownItem } from '@/components/MyUI'
+import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
+import { useGlobalStore } from '@/stores/modules/global'
+import { relativeTimeKey, useOmpTasksStore } from '@/stores/modules/omp-tasks'
+import { useOmpProjectsStore, type SidebarViewMode } from '@/stores/modules/omp-projects'
+import {
+  allSessions,
+  displayRunState,
+  idleLiveSessions,
+  isTaskAlive,
+  isTaskAwaitingInput,
+  isTaskBusy,
+  killSessionByTabId,
+  killTaskSession,
+  planViewedVersion,
+  visibleRunState,
+  type TaskRunState,
+} from '@/services/omp/session-registry'
+import { getRunRecord, INTERRUPTED_REASON, pruneExpired, reconcileOnStart } from '@/services/omp/session-run-log'
+import { flattenByTime, mergeProjectOrder, orderProjects } from '@/services/omp/sidebar-order'
+import { isTauriRuntime } from '@/api/omp/bridge'
+import { requestUsageRefresh } from '@/services/omp/usage-refresh'
+import { pickFolder } from '@/api/omp/commands'
+import { forgetWorkspaceAliasSource, rekeyWorkspacePath } from '@/services/omp/workspace-aliases'
+import { rekeyProjectMemories } from '@/services/omp/session-memories'
+import { logInfo } from '@/services/logger'
+import { useBusinessTypeLabel } from '@/composables/useBusinessTypeLabel'
+import { useAppPerf } from '@/composables/useAppPerf'
+import { formatFileSize } from '@/utils/format'
+import type { AppPerfCategory } from '@/api/omp/types'
+import { useOmpPromptsStore } from '@/stores/modules/omp-prompts'
+import { appUpdateAvailable, appUpdateTag } from '@/services/omp/app-update-flag'
+import { remoteEnabled } from '@/services/omp/remote-flag'
+import ProjectTypeBadge from '@/views/workbench/components/ProjectTypeBadge.vue'
+import RecycleBinDrawer from '@/views/workbench/components/RecycleBinDrawer.vue'
+import SidebarSessionRow from './components/SidebarSessionRow.vue'
+
+// 「关于」（含检查更新 / 更新历史）与「反馈」都按需加载：
+// 入口 chunk 只留触发按钮，弹窗本体（及 CHANGELOG?raw）进异步 chunk
+const AboutDialog = defineAsyncComponent(() => import('@/views/workbench/components/AboutDialog.vue'))
+const AppFeedbackDialog = defineAsyncComponent(() => import('@/components/AppFeedbackDialog/index.vue'))
+// 远程访问弹窗同理：页脚常驻的只有一个手机图标 + 一个着色用的布尔值
+const RemoteAccessDialog = defineAsyncComponent(() => import('@/components/RemoteAccessDialog/index.vue'))
+// 定时任务管理同理：侧栏入口只有一个按钮，弹窗（含 cron 辅助与模型目录）按需加载
+const ScheduleManagerDialog = defineAsyncComponent(() => import('@/views/workbench/components/ScheduleManagerDialog.vue'))
+const SessionStatsDialog = defineAsyncComponent(() => import('@/views/workbench/components/SessionStatsDialog.vue'))
+
+const route = useRoute()
+const router = useRouter()
+const { t } = useLocale()
+const settings = useOmpSettingsStore()
+const globalStore = useGlobalStore()
+const tasksStore = useOmpTasksStore()
+const projectsStore = useOmpProjectsStore()
+
+const { groupedTasks } = storeToRefs(tasksStore)
+
+const activeTaskId = computed(() => String(route.query.task ?? ''))
+// 测试包带 -test 后缀（__APP_FLAVOR__）：两个应用界面相同，光靠 v1.30.0 分不出谁是谁
+const appVersion = __APP_FLAVOR__ ? `${__APP_VERSION__}-${__APP_FLAVOR__}` : __APP_VERSION__
+const showAutomations = false // ZCode 的自动化入口按需求不做
+
+const recycleVisible = ref(false)
+const aboutOpen = ref(false)
+const feedbackOpen = ref(false)
+/** 远程访问配置弹窗（页脚手机图标入口） */
+const remoteAccessOpen = ref(false)
+/** 定时任务管理抽屉（Agent 管理入口下方） */
+const schedulesOpen = ref(false)
+/** 项目右键 → 会话统计弹窗（当前打开的项目路径） */
+const statsDialog = ref<{ open: boolean; path: string }>({ open: false, path: '' })
+
+/** 归档过滤 + 名称覆盖后的可见分组；组内置顶优先（对齐 ZCode 任务列表） */
+const visibleGroups = computed(() => {
+  const groups = groupedTasks.value
+    .filter((group) => !projectsStore.isProjectArchived(group.cwd))
+    .map((group) => {
+      const tasks = group.tasks
+        .filter((task) => !projectsStore.isSessionArchived(task.id))
+        .map((task) => ({ ...task, title: projectsStore.sessionTitleOf(task.id, task.title) }))
+        .sort((a, b) => {
+          const rank = (id: string) => (projectsStore.isSessionPinned(id) ? 0 : 1)
+          return rank(a.id) - rank(b.id)
+        })
+      return {
+        cwd: group.cwd,
+        project: projectsStore.projectNameOf(group.cwd),
+        type: projectsStore.projectTypeOf(group.cwd),
+        tasks,
+        /** 磁盘上还有会话、只是全部进了回收站：项目保留显示（归不归档项目由用户决定） */
+        allArchived: tasks.length === 0 && group.tasks.length > 0,
+      }
+    })
+    // 项目不因「会话全部归档」从侧栏消失——那是隐性的项目归档，越过了用户的决定；
+    // 只有显式归档项目（上面的 isProjectArchived）或会话文件全部消失后才不出现
+    .filter((group) => group.tasks.length > 0 || group.allArchived)
+  // 项目顺序 = 用户拖出来的顺序（未排过的项目按原相对顺序追加在末尾）
+  return orderProjects(groups, projectsStore.projectOrder)
+})
+
+/**
+ * 各项目下「会话实例运行中」的会话数：项目头右侧徽标的数据源。
+ *
+ * 按项目缓存成 Map 而不是模板里现算：徽标挂在每个分组头上，模板一次渲染要
+ * 对每组遍历全部会话；一个项目几十条会话时，每次重渲染都重扫一遍纯属浪费。
+ * Map 按 cwd 索引，模板只做一次查找。
+ */
+const runningCountByProject = computed(() => {
+  const counts = new Map<string, number>()
+  for (const group of visibleGroups.value) {
+    counts.set(group.cwd, group.tasks.filter((task) => isTaskAlive(task.id)).length)
+  }
+  return counts
+})
+
+/** 折叠分组的预览条数：两种视图共用（分组视图按组、时间视图按整体） */
+const GROUP_PREVIEW = 8
+
+/**
+ * 应用标识（public/favicon.svg，index.html 的站点图标同一份）。
+ * 刻意用 :src 动态绑定而不是 src="..."：静态属性会被 Vite 的资源插件接管去解析
+ * 本地文件，而 public 目录的绝对路径在 vitest（无 public 服务）下解析会直接抛错，
+ * 整个侧栏测试文件起不来。动态绑定不走那条转换，dev / 产物 / 测试三处都稳。
+ */
+const appMarkUrl = '/favicon.svg'
+
+/** 时间视图：打平所有会话，最近执行在前（标题后带项目名作归属提示） */
+const timeEntries = computed(() => flattenByTime(visibleGroups.value))
+
+/**
+ * 时间视图默认只渲染前 GROUP_PREVIEW 条（会话可能有几百条，一次性铺开既慢也没必要）。
+ * 与分组视图的「显示更多」同一个阈值，收起状态下用户看到的信息量一致。
+ */
+const timeExpanded = ref(false)
+
+const visibleTimeEntries = computed(() =>
+  timeExpanded.value ? timeEntries.value : timeEntries.value.slice(0, GROUP_PREVIEW),
+)
+
+const viewOptions = computed(() => [
+  { label: t('omp.sidebarViewProject'), value: 'project' },
+  { label: t('omp.sidebarViewTime'), value: 'time' },
+])
+
+function onViewChange(value: string | number | boolean): void {
+  projectsStore.setSidebarView(String(value) === 'time' ? 'time' : 'project')
+}
+
+/**
+ * 全部收起 / 全部展开：只在「按项目」视图有意义（时间视图没有分组可折）。
+ * 长度守卫不能省：空数组的 every() 恒为 true，会把空列表说成「已全部收起」。
+ */
+const allGroupsCollapsed = computed(
+  () =>
+    visibleGroups.value.length > 0 &&
+    visibleGroups.value.every((group) => projectsStore.isGroupCollapsed(group.cwd)),
+)
+
+/** 作用于 visibleGroups：用户此刻真正看到的那一份，已按持久化顺序排好 */
+function toggleAllGroups(): void {
+  projectsStore.setGroupsCollapsed(
+    visibleGroups.value.map((group) => group.cwd),
+    !allGroupsCollapsed.value,
+  )
+}
+
+/** 拖动项目：只重排可见项目，其余（归档 / 无会话）留在原位 */
+function onProjectReorder(items: Array<{ cwd: string }>): void {
+  projectsStore.setProjectOrder(mergeProjectOrder(projectsStore.projectOrder, items.map((item) => item.cwd)))
+}
+
+/* ---------- 分组折叠 + 「显示更多」（对齐 ZCode：组头折叠、超长列表分页） ---------- */
+
+const expandedGroups = ref(new Set<string>())
+
+/**
+ * 展开的分组默认只显示最近 8 条，点「显示更多」看全部；
+ * 批量归档选择态下不截断——不能让可选项藏在「显示更多」后面。
+ */
+function visibleTasksOf<T extends { id: string }>(group: { cwd: string; tasks: T[] }): T[] {
+  if (expandedGroups.value.has(group.cwd) || batchCwd.value === group.cwd) return group.tasks
+  return group.tasks.slice(0, GROUP_PREVIEW)
+}
+
+function toggleGroupExpand(cwd: string): void {
+  const next = new Set(expandedGroups.value)
+  if (next.has(cwd)) next.delete(cwd)
+  else next.add(cwd)
+  expandedGroups.value = next
+}
+
+/** aria-controls 需要稳定且合法的 DOM id；路径先编码，避免盘符/空格进入 id 语义。 */
+function projectPanelId(cwd: string): string {
+  return `project-group-${encodeURIComponent(cwd)}`
+}
+
+/** 失败红点的过期清理周期：保留期以天计，每小时查一次足够 */
+const PRUNE_INTERVAL_MS = 3_600_000
+let pruneTimer: number | null = null
+
+/** 列表自动刷新周期：会话文件由外部进程持续改写，UI 侧没有事件源，只能定轮扫描 */
+const LIST_REFRESH_MS = 60_000
+let listRefreshTimer: number | null = null
+
+/** Esc 退出批量归档选择态（与各输入框的 Esc 行为不冲突：输入事件不会冒泡到 window 后误伤） */
+function onGlobalKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape' && batchActive.value) exitBatchMode()
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', onGlobalKeydown)
+  // 上次停在「进行中」的会话 = 没能跑完（应用被关 / 崩溃）：改判为失败，让它在侧栏可见
+  const interrupted = reconcileOnStart()
+  if (interrupted.length) {
+    toast(t('omp.sessionInterruptedCount', { n: interrupted.length }), { type: 'warning', duration: 6000 })
+  }
+  void tasksStore.loadTasks()
+  void projectsStore.purgeExpired()
+  // 自动归档闲置会话（设置→基础→回收站可配置周期）：归档后 visibleGroups 响应式收敛
+  void projectsStore.autoArchiveIdleSessions().then((count) => {
+    if (count > 0) logInfo('archive', `自动归档闲置会话 ${count} 个（周期 ${projectsStore.autoArchiveDays} 天）`)
+  })
+  // 失败红点最多保留 1 天：应用长时间开着时靠这个定时器到期清掉（启动那次已在上面处理）
+  pruneTimer = window.setInterval(() => pruneExpired(), PRUNE_INTERVAL_MS)
+  // 列表每分钟自动刷新一次（不强制：命中 30s 节流时自然跳过，冲突时 store 自行排队补跑）
+  listRefreshTimer = window.setInterval(() => void tasksStore.loadTasks(), LIST_REFRESH_MS)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onGlobalKeydown)
+  if (pruneTimer !== null) window.clearInterval(pruneTimer)
+  pruneTimer = null
+  if (listRefreshTimer !== null) window.clearInterval(listRefreshTimer)
+  listRefreshTimer = null
+})
+
+function newTask() {
+  void router.push({ path: '/workbench', query: { task: 'new', t: String(Date.now()) } })
+}
+
+/**
+ * 同一时刻只允许一个右键菜单展开：项目行与会话行各是一个独立 MyDropdown，
+ * 右键另一行时前一个不会自动关闭，会出现菜单叠菜单。
+ * 这里在某个菜单展开时显式关闭其余菜单（MyDropdown 暴露 close() 供互斥管理）。
+ */
+interface DropdownExposed {
+  close?: () => void
+}
+
+const menuRefs = new Map<string, DropdownExposed>()
+
+function setMenuRef(key: string, instance: unknown): void {
+  if (instance) menuRefs.set(key, instance as DropdownExposed)
+  else menuRefs.delete(key)
+}
+
+function onMenuVisibleChange(visible: boolean, key: string): void {
+  if (!visible) return
+  for (const [otherKey, instance] of menuRefs) {
+    if (otherKey !== key) instance.close?.()
+  }
+}
+
+const projectMenuItems = (group: { tasks: unknown[] }): MyDropdownItem[] => {
+  const items: MyDropdownItem[] = [
+    { command: 'setType', label: t('omp.menuSetType') },
+    { command: 'rename', label: t('omp.menuRenameProject') },
+    { command: 'repath', label: t('omp.menuRepathProject') },
+    { command: 'stats', label: t('omp.menuSessionStats') },
+  ]
+  // 有可见会话才有「归档会话」一族操作；全部归档的空分组仍可归档项目本身
+  if (group.tasks.length > 0) {
+    items.push(
+      { command: 'batchArchive', label: t('omp.menuBatchArchive'), divided: true },
+      { command: 'archiveSessions', label: t('omp.menuArchiveAllSessions') },
+    )
+  }
+  items.push({ command: 'archiveProject', label: t('omp.menuArchiveProject'), divided: group.tasks.length === 0 })
+  return items
+}
+
+const sessionMenuItems = (taskId: string): MyDropdownItem[] => {
+  const items: MyDropdownItem[] = []
+  // 只有后台还在跑的会话才给「停止会话」（结束 omp 子进程释放内存，会话记录保留）
+  if (isTaskAlive(taskId)) items.push({ command: 'stop', label: t('omp.menuStopSession') })
+  items.push({
+    command: 'pin',
+    label: projectsStore.isSessionPinned(taskId) ? t('omp.taskUnpin') : t('omp.taskPin'),
+  })
+  // 「继续上次中断的工作」只在**没在跑**且有失败/中断记录时给：
+  // 它会重新跑那一回合（产生费用），对正在跑的会话点它没有意义。
+  // `displayRunState` 可能返回 done（进程在册+空闲+有历史），此时 `isTaskAlive`
+  // 必为 true，所以 done 分支在这里不可达——不可达的来源是 `!isTaskAlive` 这个合取支。
+  if (!isTaskAlive(taskId) && displayRunState(taskId) === 'failed') {
+    items.push({ command: 'restore', label: t('omp.menuRestoreSession') })
+  }
+  items.push(
+    { command: 'rename', label: t('omp.menuRenameSession') },
+    { command: 'archive', label: t('omp.menuArchiveSession'), divided: true },
+  )
+  return items
+}
+
+/** 会话运行结果 → 提示文案（右侧小点；未运行的会话不展示右侧点） */
+const RUN_STATE_LABEL_KEY: Record<Exclude<TaskRunState, 'stopped'>, string> = {
+  running: 'omp.sessionRunRunning',
+  failed: 'omp.sessionRunFailed',
+  done: 'omp.sessionRunDone',
+}
+
+/**
+ * 侧栏展示的运行结果：进程在册时用实时状态，否则回落到持久化记录
+ * （这样「上次失败 / 上次没跑完就关了」在重启后仍显示红点）。
+ *
+ * 走 `visibleRunState` 而不是 `displayRunState`：用户已经点进去看过的失败
+ * 不再挂红点（那是「你还没处理」的提醒，看过了就该撤）。
+ */
+function sessionRunState(taskId: string): TaskRunState {
+  return visibleRunState(taskId)
+}
+
+/** 悬停说明：失败时把原因与错误码一并给出，省得为了看原因去翻会话 */
+function sessionRunTitle(taskId: string): string {
+  const state = sessionRunState(taskId)
+  if (state === 'stopped') return ''
+  const base = t(RUN_STATE_LABEL_KEY[state])
+  if (state !== 'failed') return base
+
+  const record = getRunRecord(taskId)
+  if (!record) return base
+  const reason = record.reason === INTERRUPTED_REASON ? t('omp.sessionRunInterrupted') : record.reason
+  const withCode = record.code ? `${reason} · HTTP ${record.code}` : reason
+  return withCode ? `${base}：${withCode}` : base
+}
+
+/**
+ * 该会话是否在等用户应答（路径护栏授权、OAuth 登录等）。
+ *
+ * 侧栏行会据此加「待确认」标记：这类会话从外面看和普通空闲会话一模一样，
+ * 用户既不知道它在等人点，也可能就把它晾在那儿（这正是空闲回收长期不触发的
+ * 那个现场）。状态本身没有丢，只是没有任何一处把它呈现出来。
+ */
+function sessionAwaitingInput(taskId: string): boolean {
+  // 读一下版本号：「已查看」记账是普通 Map（不可响应），没有这行的话
+  // 用户点进会话后侧栏不会重算，标记会一直挂着（本次修的 bug）。
+  void planViewedVersion()
+  return isTaskAwaitingInput(taskId)
+}
+
+/** 项目行「+」：在该项目下新建会话（由工作台按路由意图创建，默认名「新会话 + 时间戳」） */
+function newSessionInProject(cwd: string) {
+  // 新项目占了这个路径：清掉指向别处的过户别名，该路径从此属于新项目
+  forgetWorkspaceAliasSource(cwd)
+  settings.setActiveWorkspace(cwd)
+  void router.push({ path: '/workbench', query: { task: 'new', cwd, create: '1', t: String(Date.now()) } })
+}
+
+/**
+ * 把某一行滚进视野并闪一下（视图切换与展开由调用方先做完）。
+ *
+ * 三处都不能省：
+ * - 展开分组/「显示更多」后 DOM 要等下一帧才出现，早一帧查元素会静默拿到 null；
+ * - 新会话刚建好、侧栏还没扫到文件时行确实不存在，得允许几帧后再判定失败；
+ * - 只展开不闪一下，长列表里滚到的位置没有视觉落点，用户仍会觉得「没反应」。
+ */
+async function revealTaskRow(taskId: string): Promise<void> {
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    await nextTick()
+    const row = document.getElementById(`wb-task-${taskId}`)
+    if (row) {
+      row.scrollIntoView({ block: 'center', behavior: 'smooth' })
+      row.classList.add('is-located')
+      window.setTimeout(() => row.classList.remove('is-located'), 1400)
+      return
+    }
+    // 用定时器而不是 rAF：窗口不可见时 rAF 会被浏览器挂起，定位会静默卡死
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 16))
+  }
+  toast(t('omp.locateNotFound'), { type: 'info' })
+}
+
+/**
+ * 定位当前会话（工具条按钮）。
+ *
+ * 视图是被叫出来的就不改它：用户在「按时间」里翻列表时被强行切回「按项目」，
+ * 等于为了找一行重排整个侧栏。只在**当前视图里**把那一行露出来——
+ * 时间视图展开「显示更多」，项目视图展开分组与「显示更多」。
+ */
+function locateActiveSession(): void {
+  const target = activeTaskId.value
+  if (!target) {
+    toast(t('omp.locateNoSession'), { type: 'info' })
+    return
+  }
+  const group = visibleGroups.value.find((item) => item.tasks.some((task) => task.id === target))
+  if (!group) {
+    // 新会话还在启动（文件未落盘）或已被归档：列表里没有可定位的条目
+    toast(t('omp.locateNotFound'), { type: 'info' })
+    return
+  }
+  if (projectsStore.sidebarView === 'time') {
+    // 时间视图的截断是一条总开关：目标行只要不在前 GROUP_PREVIEW 条就会被切掉
+    const index = timeEntries.value.findIndex((entry) => entry.task.id === target)
+    if (index >= GROUP_PREVIEW) timeExpanded.value = true
+  } else {
+    if (projectsStore.isGroupCollapsed(group.cwd)) projectsStore.toggleGroupCollapsed(group.cwd)
+    if (group.tasks.length > GROUP_PREVIEW && !expandedGroups.value.has(group.cwd)) {
+      const next = new Set(expandedGroups.value)
+      next.add(group.cwd)
+      expandedGroups.value = next
+    }
+  }
+  void revealTaskRow(target)
+}
+
+function openSearch() {
+  router.push({ query: { ...route.query, palette: '1' } })
+}
+
+function openAgentAdmin() {
+  void router.push({ path: '/settings', query: { section: 'subagents' } })
+}
+
+function openSettings() {
+  void router.push({ path: '/settings' })
+}
+
+/** 用量统计：直达设置页的使用统计分区（与顶部快捷入口同一落点）；重复点击也重拉数据 */
+function openUsage() {
+  requestUsageRefresh()
+  void router.push({ path: '/settings', query: { section: 'usage' } })
+}
+
+function openTask(id: string, cwd: string) {
+  // 同一任务被释放后 URL 可能完全不变；t 作为打开意图，强制工作台重新检查并恢复会话。
+  void router.push({ path: '/workbench', query: { task: id, cwd, t: String(Date.now()) } })
+}
+
+/** 结束后台会话进程（释放内存）；会话记录保留，再点即恢复 */
+function killSession(taskId: string) {
+  killTaskSession(taskId)
+  toast(t('omp.sessionKilled'), { type: 'info' })
+}
+
+/* ---------- 页脚：CPU / 内存占用 + 一键释放 ---------- */
+
+/**
+ * 应用占用读数（进程树口径，5 秒一拍）。
+ *
+ * 内存用**工作集**（与任务管理器「内存」列同源，用户能直接对照），提交量放在
+ * tooltip 明细里。工作集不能当「释放成功」的判据：它能被 EmptyWorkingSet 压低
+ * 而不释放任何真实内存（实测整树截断 2.9GB，提交量 4131MB→4131MB，代价是换页风暴，
+ * 正在跑的会话直接卡顿）。
+ *
+ * 树里「用户项目工具」（tsserver / 索引 / 编译器）不计入主读数：它们随会话结束
+ * 而退出，不是应用的常驻开销（实测这类占树内 47%）。
+ */
+const perf = useAppPerf()
+const perfAvailable = perf.available
+const perfCpuText = perf.cpuText
+const perfMemoryText = perf.memoryText
+
+/** 释放进行中（避免重复点击叠加） */
+const releasing = ref(false)
+
+/**
+ * 一键释放内存 = 结束**空闲**的后台会话进程。
+ *
+ * 只结束「活着但不忙」的会话（idleLiveSessions 已按 isSessionBusy 过滤）：
+ * 正在流式输出、有工具在跑、有子代理在跑的会话一律不碰——结束它们会腰斩当前回合。
+ * 会话记录保留，再点即 resume 重建。
+ *
+ * 这是唯一真能降低内存占用的手段：截断工作集只是把页踢回页面文件。
+ */
+async function releaseIdleSessions(): Promise<void> {
+  if (releasing.value) return
+  // 确认框打开期间会话可能起跑，候选必须在确认之后再取一次。
+  const candidates = idleLiveSessions()
+  if (!candidates.length) {
+    toast(t('omp.perfReleaseNothing'), { type: 'info' })
+    return
+  }
+  const confirmed = await confirmDialog({
+    title: t('omp.perfReleaseTitle'),
+    message: t('omp.perfReleaseConfirm', { n: candidates.length }),
+    type: 'warning',
+    confirmButtonText: t('omp.perfReleaseAction'),
+    cancelButtonText: t('common.cancel'),
+  })
+  if (!confirmed) return
+
+  releasing.value = true
+  try {
+    // 二次过滤：确认框期间这些会话可能已经起跑，起跑的就放过。
+    const targets = idleLiveSessions()
+    // 候选可能全在确认框期间起跑或自然退出：此时一个都没结束，
+    // 不能报成功说「已结束 0 个」——确认框里承诺的是「将结束 N 个」，
+    // 0 个还报成功是自相矛盾。
+    if (!targets.length) {
+      toast(t('omp.perfReleaseNothing'), { type: 'info' })
+      return
+    }
+    for (const session of targets) killSessionByTabId(session.tabId)
+    toast(t('omp.perfReleaseDone', { n: targets.length }), { type: 'success' })
+  } finally {
+    releasing.value = false
+  }
+}
+
+
+/**
+ * 进程性质 → i18n 键。显式表而非拼 key：拼 key 时改一个类别名会静默变成
+ * "找不到词条"的字面量，locale parity 测试查不出来（key 是算出来的，
+ * 不在词条文件里）。
+ */
+const PERF_CATEGORY_LABEL_KEY: Record<AppPerfCategory, string> = {
+  ui: 'omp.perfCategory.ui',
+  engine: 'omp.perfCategory.engine',
+  mcp: 'omp.perfCategory.mcp',
+  userTool: 'omp.perfCategory.userTool',
+}
+/**
+ * 页脚占用明细（tooltip）。
+ *
+ * 四段：总量（工作集 / 提交量）→ 按性质分解 → 树里最大的几个进程。
+ * 性质分解是必需的：用户看到 2GB 时会想知道其中多少是自己的界面、多少是引擎在
+ * 替他项目跑的语言服务——不分解就只能自己猜。
+ */
+const perfDetail = computed(() => {
+  const snapshot = perf.snapshot.value
+  if (!snapshot?.available) return ''
+  const head = t('omp.perfDetailHead', {
+    n: snapshot.processCount,
+    ws: formatFileSize(snapshot.workingSetBytes, 0),
+    commit: formatFileSize(snapshot.commitBytes, 0),
+  })
+  const categories = snapshot.categories.map((item) =>
+    t('omp.perfCategoryRow', {
+      label: t(PERF_CATEGORY_LABEL_KEY[item.category]),
+      size: formatFileSize(item.workingSetBytes, 0),
+      n: item.processCount,
+    }),
+  )
+  const rows = snapshot.top.map(
+    (proc) => `${proc.name} ${formatFileSize(proc.workingSetBytes, 0)}`,
+  )
+  // ElTooltip 的内容按普通文本渲染（white-space:normal），\n 会被折叠：
+  // 多行明细用分隔符接成一段，让换行交给气泡自身宽度。
+  // 分隔符走 i18n：全角空格是中文排版，英文界面下是异体。
+  return [head, ...categories, ...rows].filter(Boolean).join(t('omp.perfDetailSep'))
+})
+
+function timeLabel(modified: number): string {
+  const { key, n } = relativeTimeKey(modified)
+  return t(key, { n })
+}
+
+/* ---------- 项目设置对话框 ---------- */
+
+const projectDialog = ref<{ visible: boolean; path: string; name: string; type: string }>({
+  visible: false,
+  path: '',
+  name: '',
+  type: 'dev',
+})
+
+/** 业务类型选项：来自提示词 store 的动态类型（展示业务类型名称，而非内部编码） */
+const promptsStore = useOmpPromptsStore()
+const { typeLabel } = useBusinessTypeLabel()
+const typeOptions = computed(() => promptsStore.businessTypes.map((type) => ({ value: type, label: typeLabel(type) })))
+
+function openProjectDialog(path: string) {
+  projectDialog.value = {
+    visible: true,
+    path,
+    name: projectsStore.projects[path]?.name ?? '',
+    type: projectsStore.projectTypeOf(path),
+  }
+}
+
+function saveProjectDialog() {
+  const dialog = projectDialog.value
+  projectsStore.setProjectType(dialog.path, dialog.type)
+  projectsStore.renameProject(dialog.path, dialog.name)
+  dialog.visible = false
+  toast(t('omp.projectSaved'), { type: 'success' })
+}
+
+/* ---------- 项目 / 会话操作 ---------- */
+
+function binConfirmMessage(name: string, count?: number): string {
+  if (projectsStore.recycleBinEnabled) {
+    return count === undefined
+      ? t('omp.archiveProjectBinConfirm', {
+          name,
+          n: projectsStore.recycleRetentionDays,
+          entry: t('omp.recycleBinEntry'),
+        })
+      : t('omp.archiveSessionsBinConfirm', {
+          name,
+          n: count,
+          days: projectsStore.recycleRetentionDays,
+          entry: t('omp.recycleBinEntry'),
+        })
+  }
+  return count === undefined
+    ? t('omp.archiveProjectNoBinConfirm', { name })
+    : t('omp.archiveSessionsNoBinConfirm', { name, n: count })
+}
+
+/**
+ * 修改项目文件夹路径（项目搬家 / 复制后改地址簿）：
+ * 桌面端账本整体过户 + 记一条 cwd 别名。resume 的 `--cwd` 取自扫描结果，
+ * 别名在 `listSessions` 出口统一换算，所以历史会话跟着新路径走（对话历史不丢）。
+ * 有存活进程的会话不能过户（进程 cwd 已定）——先停止/关闭再改。
+ */
+async function repathProject(group: { cwd: string; project: string; tasks?: Array<{ id: string }> }) {
+  const oldPath = group.cwd
+  const alive = (group.tasks ?? []).filter((task) => isTaskAlive(task.id))
+  if (alive.length) {
+    toast(t('omp.repathProjectRunning', { n: alive.length }), { type: 'warning' })
+    return
+  }
+  let picked = ''
+  try {
+    picked = (await pickFolder(t('omp.repathProjectPick'))) ?? ''
+  } catch {
+    // 选择框取消 / 失败：静默返回，与归档确认框取消同语义
+    return
+  }
+  const newPath = picked.trim()
+  if (!newPath || newPath === oldPath) return
+  if (projectsStore.projects[newPath]) {
+    toast(t('omp.repathProjectExists', { project: projectsStore.projectNameOf(newPath) }), { type: 'warning' })
+    return
+  }
+  const confirmed = await confirmDialog({
+    title: t('omp.menuRepathProject'),
+    message: t('omp.repathProjectConfirm', { old: oldPath, path: newPath }),
+    type: 'warning',
+  })
+  if (!confirmed) return
+  rekeyWorkspacePath(oldPath, newPath)
+  projectsStore.rekeyProject(oldPath, newPath)
+  rekeyProjectMemories(oldPath, newPath)
+  // 当前工作区 / 最近列表 / 模型目录缓存键跟到新路径：六个面板与模型目录随即按新项目刷新
+  if (settings.activeWorkspace === oldPath) settings.activeWorkspace = newPath
+  settings.recentWorkspaces = settings.recentWorkspaces.map((path) => (path === oldPath ? newPath : path))
+  if (settings.modelCatalogWorkspace === oldPath) settings.modelCatalogWorkspace = newPath
+  toast(t('omp.repathProjectDone', { project: projectsStore.projectNameOf(newPath) }), { type: 'success' })
+}
+
+async function onProjectCommand(item: MyDropdownItem, cwd: string) {
+  const group = visibleGroups.value.find((entry) => entry.cwd === cwd)
+  if (!group) return
+  switch (item.command) {
+    case 'setType':
+    case 'rename':
+      openProjectDialog(cwd)
+      break
+    case 'repath':
+      await repathProject(group)
+      break
+    case 'stats':
+      statsDialog.value = { open: true, path: cwd }
+      break
+    case 'batchArchive':
+      enterBatchMode(cwd)
+      break
+    case 'archiveSessions':
+      await archiveAllSessions(group)
+      break
+    case 'archiveProject':
+      await archiveProject(group)
+      break
+  }
+}
+
+/**
+ * 归档一批会话（单条 / 全部 / 批量选择共用）：先结束后台进程再进回收站；
+ * 回收站关闭时归档即彻底删除（调用方已做过强提示确认）。
+ * 运行中的会话一律跳过（isTaskBusy 含 awaitingResponse 空窗：prompt 已发出、
+ * 首个回应帧未到时杀进程同样打断执行）——全部运行时整批不做。
+ */
+async function archiveSessionList(
+  tasks: Array<{ id: string; title: string; cwd: string; file: string }>,
+): Promise<void> {
+  const running = tasks.filter((task) => isTaskBusy(task.id))
+  const rest = tasks.filter((task) => !isTaskBusy(task.id))
+  if (running.length) {
+    if (!rest.length) {
+      toast(t('omp.archiveAllRunning'), { type: 'warning' })
+      return
+    }
+    toast(t('omp.archiveSkippedRunning', { n: running.length }), { type: 'info' })
+  }
+  for (const task of rest) {
+    // 归档会话前先结束后台进程（会话记录保留在回收站，恢复后可重新打开）
+    killTaskSession(task.id)
+    projectsStore.archiveSession(task)
+  }
+  if (projectsStore.recycleBinEnabled) {
+    toast(t('omp.archivedToBin'), { type: 'success' })
+  } else {
+    for (const task of rest) {
+      await projectsStore.deleteSessionForever(task.id)
+    }
+    toast(t('omp.deletedForever'), { type: 'info' })
+  }
+}
+
+async function archiveAllSessions(group: { cwd: string; project: string; tasks: Array<{ id: string; title: string; cwd: string; file: string }> }) {
+  if (!group.tasks.length) return
+  const confirmed = await confirmDialog({
+    title: t('omp.menuArchiveAllSessions'),
+    message: binConfirmMessage(group.project, group.tasks.length),
+    type: projectsStore.recycleBinEnabled ? 'warning' : 'error',
+  })
+  if (!confirmed) return
+  await archiveSessionList(group.tasks)
+}
+
+/* ---------- 批量归档：项目右键进入，会话行前出现选框，确认后整批归档 ---------- */
+
+/** 批量归档选择态：batchCwd 为空 = 未进入；进入后该项目（含时间视图）的会话行带选框 */
+const batchCwd = ref('')
+const batchSelected = ref(new Set<string>())
+const batchActive = computed(() => batchCwd.value !== '')
+
+/** 批量归档目标项目的会话（时间视图操作条统计用；按 isTaskBusy 派生故随运行态重算） */
+const batchGroup = computed(() => visibleGroups.value.find((group) => group.cwd === batchCwd.value))
+
+/**
+ * 该分组里**可被勾选**（不在跑）的会话数：批量操作条的「共 n」分母。
+ *
+ * 用可选数而非总数：运行中的会话勾不上，全选也选不到它们，拿总数当分母会
+ * 让全选永远差几条、指示灯永远点不满，用户以为界面漏渲染了。
+ */
+function selectableTotalOf(group: { tasks: Array<{ id: string }> }): number {
+  return group.tasks.filter((task) => !isTaskBusy(task.id)).length
+}
+
+/** 该分组里正在跑、因而被排除在批量归档之外的会话数（操作条上明示，让「少了谁」可见） */
+function runningCountOf(group: { tasks: Array<{ id: string }> }): number {
+  return group.tasks.filter((task) => isTaskBusy(task.id)).length
+}
+
+/**
+ * 该分组里「会话实例运行中」的会话数（项目头右侧徽标）。
+ *
+ * 判据用 isTaskAlive（会话行左侧那颗呼吸绿点）而不是批量归档那套 busy 口径：
+ * 徽标必须与行里看得见的点对得上——数字和点数不一致，用户会以为界面漏渲染。
+ * 归档口径更宽（含等回应、后台在途），两处语义不同，不能共用一个函数。
+ * 计的是分组下**全部**会话（不受「显示更多」的折叠影响），否则展开前后数字会跳。
+ */
+function runningSessionCount(group: { cwd: string }): number {
+  return runningCountByProject.value.get(group.cwd) ?? 0
+}
+
+/** 时间视图的操作条不在分组上下文里，用这两个 computed 读目标项目的统计 */
+const batchSelectableTotal = computed(() => (batchGroup.value ? selectableTotalOf(batchGroup.value) : 0))
+const batchRunningCount = computed(() => (batchGroup.value ? runningCountOf(batchGroup.value) : 0))
+
+function enterBatchMode(cwd: string): void {
+  batchCwd.value = cwd
+  batchSelected.value = new Set()
+}
+
+function exitBatchMode(): void {
+  batchCwd.value = ''
+  batchSelected.value = new Set()
+}
+
+/**
+ * 勾选/取消一个会话。**运行中的不可选**：归档要先杀进程，等于腰斩执行，
+ * 所以在选择层就挡住，而不是让用户选完、点归档时才被 toast 拒绝。
+ */
+function toggleBatchSelect(id: string): void {
+  const next = new Set(batchSelected.value)
+  if (next.has(id)) {
+    next.delete(id)
+  } else {
+    if (isTaskBusy(id)) {
+      toast(t('omp.archiveSessionRunning'), { type: 'warning' })
+      return
+    }
+    next.add(id)
+  }
+  batchSelected.value = next
+}
+
+/**
+ * 全选 / 取消全选（作用于该项目的全部会话，不受「显示更多」折叠影响）。
+ * 全选只选**不在跑**的那些：把运行中的会话带进选择集，等于让用户以为能归档它们。
+ */
+function setBatchSelectAll(group: { tasks: Array<{ id: string }> }, on: boolean): void {
+  if (!on) {
+    batchSelected.value = new Set()
+    return
+  }
+  const selectable = group.tasks.filter((task) => !isTaskBusy(task.id))
+  batchSelected.value = new Set(selectable.map((task) => task.id))
+  const skipped = group.tasks.length - selectable.length
+  if (skipped) toast(t('omp.archiveSkippedRunning', { n: skipped }), { type: 'info' })
+}
+
+async function confirmBatchArchive(): Promise<void> {
+  const cwd = batchCwd.value
+  if (!cwd) return
+  const group = visibleGroups.value.find((entry) => entry.cwd === cwd)
+  if (!group) {
+    // 分组已不在（项目被归档等）：选择态随之作废
+    exitBatchMode()
+    return
+  }
+  const selected = group.tasks.filter((task) => batchSelected.value.has(task.id))
+  if (!selected.length) {
+    toast(t('omp.batchArchiveNone'), { type: 'info' })
+    return
+  }
+  const confirmed = await confirmDialog({
+    title: t('omp.menuBatchArchive'),
+    message: binConfirmMessage(group.project, selected.length),
+    type: projectsStore.recycleBinEnabled ? 'warning' : 'error',
+  })
+  if (!confirmed) return
+  await archiveSessionList(selected)
+  exitBatchMode()
+}
+
+async function archiveProject(group: { cwd: string; project: string; tasks?: Array<{ id: string; title: string; cwd: string; file: string }> }) {
+  const tasks = group.tasks ?? []
+  // 预检只为确认文案正确；真正的划分在用户确认后重估（对话框期间会话可能起跑/结束）
+  const preRunning = tasks.filter((task) => isTaskBusy(task.id))
+  const confirmed = await confirmDialog({
+    title: t('omp.menuArchiveProject'),
+    message: preRunning.length
+      ? t('omp.archiveProjectRunningConfirm', {
+          name: group.project,
+          running: preRunning.length,
+          n: tasks.length - preRunning.length,
+        })
+      : binConfirmMessage(group.project),
+    type: projectsStore.recycleBinEnabled ? 'warning' : 'error',
+  })
+  if (!confirmed) return
+  // 确认后重估运行集
+  const runningIds = new Set(tasks.filter((task) => isTaskBusy(task.id)).map((task) => task.id))
+  // 全部会话都在运行：暂不归档（归档必杀进程，等于打断全部执行）
+  if (runningIds.size && runningIds.size === tasks.length) {
+    toast(t('omp.archiveProjectAllRunning'), { type: 'warning' })
+    return
+  }
+  // 部分归档：运行中的会话保留（项目保持显示，等它们跑完再归档）
+  if (runningIds.size) {
+    const rest = tasks.filter((task) => !runningIds.has(task.id))
+    for (const task of rest) killTaskSession(task.id)
+    const archivedBefore = new Set(projectsStore.archivedSessions.map((item) => item.id))
+    await projectsStore.archiveProject(group.cwd, rest, [...runningIds])
+    if (projectsStore.recycleBinEnabled) {
+      toast(t('omp.archiveProjectPartialDone', { n: rest.length, running: runningIds.size }), { type: 'success' })
+    } else {
+      // 只删除本次操作新归档的条目：扫盘可能命中侧栏 300 条窗口外或此前已归档的会话。
+      const added = projectsStore.archivedSessions.filter(
+        (item) => item.cwd === group.cwd && !archivedBefore.has(item.id),
+      )
+      for (const entry of added) await projectsStore.deleteSessionForever(entry.id)
+      toast(t('omp.archiveProjectPartialDone', { n: added.length, running: runningIds.size }), { type: 'info' })
+    }
+    return
+  }
+  // 整组归档 = 该项目下所有会话都不可见：先停掉仍在后台跑的 omp 进程，别让它们白占内存
+  for (const task of tasks) killTaskSession(task.id)
+  // 整组收起：会话逐条进回收站（可逐条找回），项目再标记为不可用。
+  // store 内部会扫盘取全量会话（侧栏列表只有最新 300 条），传入列表仅作扫盘失败的兜底
+  await projectsStore.archiveProject(group.cwd, tasks)
+  if (projectsStore.recycleBinEnabled) {
+    toast(t('omp.archivedToBin'), { type: 'success' })
+  } else {
+    await projectsStore.deleteProjectForever(group.cwd)
+    toast(t('omp.deletedForever'), { type: 'info' })
+  }
+}
+
+async function onTaskCommand(item: MyDropdownItem, task: { id: string; title: string; cwd: string; file: string }) {
+  switch (item.command) {
+    case 'stop':
+      killSession(task.id)
+      break
+    case 'pin':
+      projectsStore.toggleSessionPin(task.id)
+      break
+    case 'restore':
+      await restoreInterruptedSession(task)
+      break
+    case 'rename':
+      await renameSession(task)
+      break
+    case 'archive':
+      await archiveSession(task)
+      break
+  }
+}
+
+/**
+ * 「继续上次中断的工作」（omp `--restore`）。
+ *
+ * 二次确认不是客套：这个动作会**重新跑**上次中断的那一回合（并唤醒当时在跑的
+ * 子代理），直接产生 token 费用，用户此前并未授权这次调用。
+ *
+ * 意图经 URL 的 restore=1 传给工作台（侧栏不直接起进程，会话创建只有工作台一处）。
+ */
+async function restoreInterruptedSession(task: { id: string; cwd: string }) {
+  const confirmed = await confirmDialog({
+    title: t('omp.menuRestoreSession'),
+    message: t('omp.restoreSessionConfirm'),
+    type: 'warning',
+    confirmButtonText: t('omp.restoreSessionConfirmAction'),
+    cancelButtonText: t('common.cancel'),
+  })
+  if (!confirmed) return
+  await router.push({
+    path: '/workbench',
+    query: { task: task.id, cwd: task.cwd, restore: '1', t: String(Date.now()) },
+  })
+}
+
+async function renameSession(task: { id: string; title: string }) {
+  const current = projectsStore.sessionTitleOf(task.id, task.title)
+  const name = await promptDialog({
+    title: t('omp.menuRenameSession'),
+    message: t('omp.renameSessionPrompt'),
+    inputValue: current,
+    inputPlaceholder: current,
+  })
+  if (name === null || !name.trim() || name.trim() === current) return
+  const trimmed = name.trim()
+  projectsStore.setSessionName(task.id, trimmed)
+  // 运行中的同名会话同步给 omp（set_session_name 持久化到会话文件）
+  for (const session of allSessions()) {
+    if (session.state.status.sessionId === task.id) {
+      await session.renameSession(trimmed).catch(() => undefined)
+      break
+    }
+  }
+  toast(t('omp.sessionNameSaved'), { type: 'success' })
+}
+
+async function archiveSession(task: { id: string; title: string; cwd: string; file: string }) {
+  // 运行中的会话不允许归档（含 awaitingResponse 空窗）：归档要先杀进程，等于打断执行
+  if (isTaskBusy(task.id)) {
+    toast(t('omp.archiveSessionRunning'), { type: 'warning' })
+    return
+  }
+  const confirmed = await confirmDialog({
+    title: t('omp.menuArchiveSession'),
+    message: projectsStore.recycleBinEnabled
+      ? t('omp.archiveSessionBinConfirm', { name: task.title, n: projectsStore.recycleRetentionDays, entry: t('omp.recycleBinEntry') })
+      : t('omp.archiveSessionNoBinConfirm', { name: task.title }),
+    type: projectsStore.recycleBinEnabled ? 'warning' : 'error',
+  })
+  if (!confirmed) return
+  // 确认框打开期间会话可能起跑；破坏性动作前必须按最新 busy 状态再拦一次。
+  if (isTaskBusy(task.id)) {
+    toast(t('omp.archiveSessionRunning'), { type: 'warning' })
+    return
+  }
+  // 归档会话前先结束后台进程：归档后条目不可见，留着进程没有任何入口能关它
+  killTaskSession(task.id)
+  projectsStore.archiveSession(task)
+  if (projectsStore.recycleBinEnabled) {
+    toast(t('omp.archivedToBin'), { type: 'success' })
+  } else {
+    await projectsStore.deleteSessionForever(task.id)
+    toast(t('omp.deletedForever'), { type: 'info' })
+  }
+}
+</script>
+
+<template>
+  <div class="wb-sidebar">
+    <!-- deep：整行空白处（含弹性占位）都是 Tauri 拖拽区，按钮/链接自动豁免 -->
+    <div class="wb-logo" data-tauri-drag-region="deep">
+      <!-- 应用标识：顶排左侧、弹性占位之前（唯一不参与交互的装饰位；侧栏过窄时按 @container 退场） -->
+      <img class="wb-app-mark" :src="appMarkUrl" alt="" aria-hidden="true" />
+      <span class="wb-logo-flex" />
+      <!-- 顺序：主题切换 → 用量统计 → 回收站 → 设置 → 收起侧栏（主题挨着使用统计，收起放最外侧） -->
+      <MyTooltip :content="globalStore.isDark ? t('nav.switchDark') : t('nav.switchLight')" placement="bottom">
+        <button
+          type="button"
+          class="wb-tool-btn"
+          :aria-label="globalStore.isDark ? t('nav.switchDark') : t('nav.switchLight')"
+          @click="globalStore.isDark = !globalStore.isDark"
+        >
+          <MyIcon :name="globalStore.isDark ? 'Sunny' : 'Moon'" />
+        </button>
+      </MyTooltip>
+      <MyTooltip :content="t('omp.usageTitle')" placement="bottom">
+        <button type="button" class="wb-tool-btn" :aria-label="t('omp.usageTitle')" @click="openUsage">
+          <MyIcon name="DataLine" />
+        </button>
+      </MyTooltip>
+      <MyTooltip :content="t('omp.recycleBin')" placement="bottom">
+        <button type="button" class="wb-tool-btn" :aria-label="t('omp.recycleBin')" @click="recycleVisible = true">
+          <MyIcon name="TrashRecycle" />
+        </button>
+      </MyTooltip>
+      <MyTooltip :content="t('menu.settings')" placement="bottom">
+        <button type="button" class="wb-tool-btn" :aria-label="t('menu.settings')" @click="openSettings">
+          <MyIcon name="Setting" />
+        </button>
+      </MyTooltip>
+      <MyTooltip :content="t('omp.sidebarCollapse')" placement="bottom">
+        <button
+          type="button"
+          class="wb-tool-btn"
+          :aria-label="t('omp.sidebarCollapse')"
+          :aria-expanded="!globalStore.isCollapse"
+          @click="settings.toggleSidebar()"
+        >
+          <MyIcon name="Fold" />
+        </button>
+      </MyTooltip>
+    </div>
+
+    <div class="wb-actions">
+      <button type="button" class="wb-action" @click="newTask">
+        <MyIcon name="Plus" class="wb-action-icon" />
+        <span class="wb-action-label">{{ t('omp.newTask') }}</span>
+        <kbd class="wb-kbd">Ctrl+N</kbd>
+      </button>
+      <button type="button" class="wb-action" @click="openSearch">
+        <MyIcon name="Search" class="wb-action-icon" />
+        <span class="wb-action-label">{{ t('omp.search') }}</span>
+        <kbd class="wb-kbd">Ctrl+K</kbd>
+      </button>
+      <button v-if="!showAutomations" type="button" class="wb-action" @click="openAgentAdmin">
+        <MyIcon name="Robot" class="wb-action-icon" />
+        <span class="wb-action-label">{{ t('omp.agentAdmin') }}</span>
+      </button>
+      <button type="button" class="wb-action" @click="schedulesOpen = true">
+        <MyIcon name="AlarmClock" class="wb-action-icon" />
+        <span class="wb-action-label">{{ t('omp.schedSidebar') }}</span>
+      </button>
+    </div>
+
+    <!-- 排序规则：按项目（分组，可拖动排序）/ 按时间（打平，最近执行在前） -->
+    <div class="wb-view">
+      <div class="wb-view-seg">
+        <MySegmented
+          :model-value="projectsStore.sidebarView"
+          :options="viewOptions"
+          size="small"
+          block
+          @update:model-value="onViewChange"
+        />
+      </div>
+      <!-- 定位当前会话：展开所属项目并滚动到那一行（多项目/长列表时快速找到当前会话） -->
+      <MyTooltip v-if="isTauriRuntime()" :content="t('omp.locateSession')" placement="bottom">
+        <button type="button" class="wb-tool-btn" :aria-label="t('omp.locateSession')" @click="locateActiveSession">
+          <MyIcon name="Aim" />
+        </button>
+      </MyTooltip>
+      <!-- 手动刷新：与 60s 自动刷新同一条路径（强制重扫） -->
+      <MyTooltip v-if="isTauriRuntime()" :content="t('common.refresh')" placement="bottom">
+        <button
+          type="button"
+          class="wb-tool-btn"
+          :aria-label="t('common.refresh')"
+          :disabled="tasksStore.refreshing"
+          @click="tasksStore.loadTasks(true)"
+        >
+          <MyIcon
+            :name="tasksStore.refreshing ? 'Loading' : 'Refresh'"
+            :class="{ 'is-busy': tasksStore.refreshing }"
+            :spin="tasksStore.refreshing"
+          />
+        </button>
+      </MyTooltip>
+      <!-- 全部收起 / 全部展开：同一枚按钮按状态自切换；时间视图与空列表下不出现 -->
+      <MyTooltip
+        v-if="projectsStore.sidebarView === 'project' && visibleGroups.length"
+        :content="allGroupsCollapsed ? t('omp.expandAllProjects') : t('omp.collapseAllProjects')"
+        placement="bottom"
+      >
+        <button
+          type="button"
+          class="wb-tool-btn"
+          :aria-label="allGroupsCollapsed ? t('omp.expandAllProjects') : t('omp.collapseAllProjects')"
+          :aria-expanded="!allGroupsCollapsed"
+          @click="toggleAllGroups"
+        >
+          <MyIcon :name="allGroupsCollapsed ? 'ArrowRight' : 'ArrowDown'" />
+        </button>
+      </MyTooltip>
+    </div>
+
+    <div class="wb-list" :aria-busy="tasksStore.loading || tasksStore.refreshing" v-loading="tasksStore.loading">
+      <div v-if="tasksStore.error" class="wb-list-error" role="alert" aria-atomic="true">
+        <span class="wb-list-error-text">{{ tasksStore.error }}</span>
+        <MyButton
+          v-if="tasksStore.retryable"
+          size="small"
+          variant="secondary"
+          :loading="tasksStore.refreshing"
+          @click="tasksStore.loadTasks(true)"
+        >
+          {{ t('common.retry') }}
+        </MyButton>
+      </div>
+
+      <MyResultState
+        v-if="!tasksStore.error && visibleGroups.length === 0"
+        type="empty"
+        :title="t('omp.noTasks')"
+        description=""
+        compact
+      />
+
+      <!-- 按项目：项目可按住手柄拖动排序（顺序持久化） -->
+      <MyDraggableList
+        v-if="projectsStore.sidebarView === 'project'"
+        :model-value="visibleGroups"
+        item-key="cwd"
+        handle-only
+        class="wb-groups"
+        @update:model-value="onProjectReorder"
+      >
+        <template #default="{ item: group, dragging, handleProps }">
+          <div class="wb-group" :class="{ 'is-dragging': dragging }">
+            <MyDropdown
+              :ref="(el: unknown) => setMenuRef('project:' + group.cwd, el)"
+              :items="projectMenuItems(group)"
+              trigger="contextmenu"
+              @visible-change="(visible: boolean) => onMenuVisibleChange(visible, 'project:' + group.cwd)"
+              @command="(item: MyDropdownItem) => onProjectCommand(item, group.cwd)"
+            >
+              <div class="wb-group-head">
+                <!-- 拖动手柄与折叠按钮同级，避免 button 内再嵌交互控件。 -->
+                <span class="drag-grip wb-group-grip" :title="t('omp.dragToReorder')" v-bind="handleProps" />
+                <button
+                  type="button"
+                  class="wb-group-title"
+                  :title="group.cwd"
+                  :aria-expanded="!projectsStore.isGroupCollapsed(group.cwd)"
+                  :aria-controls="projectPanelId(group.cwd)"
+                  @click="projectsStore.toggleGroupCollapsed(group.cwd)"
+                >
+                  <!-- 折叠箭头：展开朝下、折叠朝右（直接切图标，不再用 transform 旋转） -->
+                  <MyIcon
+                    :name="projectsStore.isGroupCollapsed(group.cwd) ? 'ArrowRight' : 'ArrowDown'"
+                    class="wb-group-caret"
+                  />
+                  <ProjectTypeBadge :type="group.type" />
+                  <span class="wb-group-name">{{ group.project }}</span>
+                </button>
+                <!-- 右侧读数区：运行中会话数 + 会话总数，整组顶到行尾。
+                     auto 外边距挂在这层：计数框自身的 auto 只能有一段生效，
+                     徽标插进来后两个数字会被分开推到两端。 -->
+                <span class="wb-group-metrics">
+                  <!-- 运行中的会话数：点按会话实例的存活点同一档呼吸（.is-pulse），
+                       数字不闪（闪字看不清），由点负责「还在跑」的信号。0 时不占位。
+                       裸数字对读屏没有意义，故给它对象化名称（点本身是装饰，aria-hidden）。 -->
+                  <span
+                    v-if="runningSessionCount(group)"
+                    class="wb-group-running"
+                    role="img"
+                    :aria-label="t('omp.projectRunningCount', { n: runningSessionCount(group) })"
+                    :title="t('omp.projectRunningCount', { n: runningSessionCount(group) })"
+                  >
+                    <span class="wb-group-running-dot is-pulse" aria-hidden="true" />
+                    {{ runningSessionCount(group) }}
+                  </span>
+                  <!-- 会话数独立成框，钉在 + 号前：原来它挤在项目名尾巴上，量级与名字糊成一片 -->
+                  <span class="wb-group-count">{{ group.tasks.length }}</span>
+                </span>
+                <MyTooltip :content="t('omp.newSessionInProject')" placement="bottom">
+                  <button
+                    type="button"
+                    class="wb-group-add"
+                    :aria-label="`${t('omp.newSessionInProject')}: ${group.project}`"
+                    @click="newSessionInProject(group.cwd)"
+                  >
+                    <MyIcon name="Plus" />
+                  </button>
+                </MyTooltip>
+              </div>
+            </MyDropdown>
+            <div :id="projectPanelId(group.cwd)" class="wb-group-panel">
+              <template v-if="!projectsStore.isGroupCollapsed(group.cwd)">
+                <!-- 批量归档操作条：全选开关 + 已选计数 + 取消 / 归档所选。
+                     分母是「可选数」而非总数：运行中的会话不可选，拿总数当分母会
+                     让全选永远差几个、勾不到满，用户以为漏了。 -->
+                <div v-if="batchCwd === group.cwd" class="wb-batch">
+                  <MyCheckbox
+                    :model-value="selectableTotalOf(group) > 0 && batchSelected.size === selectableTotalOf(group)"
+                    :indeterminate="batchSelected.size > 0 && batchSelected.size < selectableTotalOf(group)"
+                    :aria-label="t('omp.batchSelectAll')"
+                    bare
+                    @update:model-value="(value: boolean | Array<string | number | boolean>) => setBatchSelectAll(group, value === true)"
+                  />
+                  <span class="wb-batch-count">
+                    {{ t('omp.batchSelectedCount', { n: batchSelected.size, total: selectableTotalOf(group) }) }}
+                    <!-- 有运行中会话被排除时明说：用户看得见「为什么少了几条」 -->
+                    <span v-if="runningCountOf(group)" class="wb-batch-running">
+                      {{ t('omp.batchRunningExcluded', { n: runningCountOf(group) }) }}
+                    </span>
+                  </span>
+                  <div class="wb-batch-actions">
+                    <MyButton size="small" variant="ghost" @click="exitBatchMode">
+                      {{ t('common.cancel') }}
+                    </MyButton>
+                    <MyButton size="small" :disabled="batchSelected.size === 0" @click="confirmBatchArchive">
+                      {{ t('omp.batchArchiveSelected') }}
+                    </MyButton>
+                  </div>
+                </div>
+                <!-- 会话全部归档的空分组：项目保留在侧栏，归档与否由用户决定 -->
+                <p v-else-if="group.tasks.length === 0" class="wb-group-empty">
+                  {{ t('omp.allSessionsArchived') }}
+                  <button type="button" class="wb-group-empty-link" @click="recycleVisible = true">
+                    {{ t('omp.recycleBin') }}
+                  </button>
+                </p>
+                <SidebarSessionRow
+                  v-for="task in visibleTasksOf(group)"
+                  :key="task.id"
+                  :task="task"
+                  :active="activeTaskId === task.id"
+                  :pinned="projectsStore.isSessionPinned(task.id)"
+                  :alive="isTaskAlive(task.id)"
+                  :awaiting-input="sessionAwaitingInput(task.id)"
+                  :run-state="sessionRunState(task.id)"
+                  :run-title="sessionRunTitle(task.id)"
+                  :time-text="timeLabel(task.modified)"
+                  :selectable="batchCwd === group.cwd"
+                  :selected="batchSelected.has(task.id)"
+                  :menu-items="sessionMenuItems(task.id)"
+                  :register-menu="(el: unknown) => setMenuRef('session:' + task.id, el)"
+                  :on-menu-visible="(visible: boolean) => onMenuVisibleChange(visible, 'session:' + task.id)"
+                  @open="openTask(task.id, task.cwd)"
+                  @select="toggleBatchSelect(task.id)"
+                  @kill="killSession(task.id)"
+                  @command="(item: MyDropdownItem) => onTaskCommand(item, task)"
+                />
+                <button
+                  v-if="group.tasks.length > GROUP_PREVIEW && !expandedGroups.has(group.cwd) && batchCwd !== group.cwd"
+                  type="button"
+                  class="wb-group-more"
+                  @click="toggleGroupExpand(group.cwd)"
+                >
+                  {{ t('omp.showMoreTasks', { n: group.tasks.length }) }}
+                </button>
+                <button
+                  v-else-if="expandedGroups.has(group.cwd)"
+                  type="button"
+                  class="wb-group-more"
+                  @click="toggleGroupExpand(group.cwd)"
+                >
+                  {{ t('omp.showLessTasks') }}
+                </button>
+              </template>
+            </div>
+          </div>
+        </template>
+      </MyDraggableList>
+
+      <!-- 按时间：不分项目，全部会话按最近执行时间从新到旧（标题下标注所属项目） -->
+      <div v-else class="wb-timeline">
+        <!-- 批量归档选择态在时间视图同样生效：操作条置顶常驻，只有目标项目的行带选框 -->
+        <div v-if="batchActive" class="wb-batch wb-batch--timeline">
+          <span class="wb-batch-count">
+            {{ t('omp.batchSelectedCount', { n: batchSelected.size, total: batchSelectableTotal }) }}
+            <span v-if="batchRunningCount" class="wb-batch-running">
+              {{ t('omp.batchRunningExcluded', { n: batchRunningCount }) }}
+            </span>
+          </span>
+          <div class="wb-batch-actions">
+            <MyButton size="small" variant="ghost" @click="exitBatchMode">
+              {{ t('common.cancel') }}
+            </MyButton>
+            <MyButton size="small" :disabled="batchSelected.size === 0" @click="confirmBatchArchive">
+              {{ t('omp.batchArchiveSelected') }}
+            </MyButton>
+          </div>
+        </div>
+        <SidebarSessionRow
+          v-for="entry in visibleTimeEntries"
+          :key="entry.task.id"
+          :task="entry.task"
+          :active="activeTaskId === entry.task.id"
+          :pinned="projectsStore.isSessionPinned(entry.task.id)"
+          :alive="isTaskAlive(entry.task.id)"
+          :awaiting-input="sessionAwaitingInput(entry.task.id)"
+          :run-state="sessionRunState(entry.task.id)"
+          :run-title="sessionRunTitle(entry.task.id)"
+          :time-text="timeLabel(entry.task.modified)"
+          :project-name="projectsStore.projectNameOf(entry.cwd)"
+          :selectable="batchCwd === entry.cwd"
+          :selected="batchSelected.has(entry.task.id)"
+          :menu-items="sessionMenuItems(entry.task.id)"
+          :register-menu="(el: unknown) => setMenuRef('session:' + entry.task.id, el)"
+          :on-menu-visible="(visible: boolean) => onMenuVisibleChange(visible, 'session:' + entry.task.id)"
+          @open="openTask(entry.task.id, entry.cwd)"
+          @select="toggleBatchSelect(entry.task.id)"
+          @kill="killSession(entry.task.id)"
+          @command="(item: MyDropdownItem) => onTaskCommand(item, entry.task)"
+        />
+        <!-- 条数与分组视图同阈值：超出后按需展开，避免几百条会话一次铺开 -->
+        <button
+          v-if="timeEntries.length > GROUP_PREVIEW && !timeExpanded"
+          type="button"
+          class="wb-group-more"
+          @click="timeExpanded = true"
+        >
+          {{ t('omp.showMoreTasks', { n: timeEntries.length }) }}
+        </button>
+        <button
+          v-else-if="timeExpanded"
+          type="button"
+          class="wb-group-more"
+          @click="timeExpanded = false"
+        >
+          {{ t('omp.showLessTasks') }}
+        </button>
+      </div>
+
+    </div>
+
+    <!--
+      页脚：版本号点击开「关于」/ 右侧信封开反馈。
+      产品名已撤下，图形标识挪到本组件顶排最左端。
+      版本号旁的小绿点表示「有新版本」（点版本号即可进入更新）。
+      版本号右侧是本应用的 CPU / 内存占用（进程树口径），旁边一键释放空闲会话。
+    -->
+    <div class="wb-footer">
+      <button
+        type="button"
+        class="wb-version"
+        :aria-label="t('omp.aboutTitle')"
+        :title="t('omp.footerVersionHint')"
+        @click="aboutOpen = true"
+      >
+        <span class="wb-version-text">v{{ appVersion }}</span>
+      </button>
+      <MyTooltip v-if="appUpdateAvailable" :content="t('omp.appUpdateDot', { version: appUpdateTag })" placement="top">
+        <span class="wb-update-dot" />
+      </MyTooltip>
+      <!--
+        占用读数：只读展示，不做点击动作（点击行为留给旁边的释放按钮）。
+        CPU 首次采样没有基线，显示为「—」而不是假装 0。
+      -->
+      <MyTooltip v-if="perfAvailable" :content="perfDetail" placement="top">
+        <span class="wb-perf">
+          <!-- Activity/Odometer 而不是 Cpu：仓库的图标契约把 Cpu 与人形图标
+               同列黑名单（只有模型选择器与设置页两处白名单），页脚用不了。 -->
+          <MyIcon name="Activity" />
+          <span class="wb-perf-text">{{ perfCpuText }}</span>
+          <MyIcon name="Odometer" />
+          <span class="wb-perf-text">{{ perfMemoryText }}</span>
+        </span>
+      </MyTooltip>
+      <MyTooltip :content="t('omp.perfReleaseHint')" placement="top">
+        <button
+          type="button"
+          class="wb-feedback"
+          :disabled="releasing"
+          :aria-label="t('omp.perfReleaseTitle')"
+          @click="releaseIdleSessions"
+        >
+          <MyIcon name="MagicStick" />
+        </button>
+      </MyTooltip>
+      <span class="wb-footer-flex" />
+      <!--
+        远程访问入口：默认灰色（未启用），启用后转绿。
+        着色只读 remoteEnabled 这一个布尔，由 remote-index 的轮询快照写入，
+        弹窗本体不进入口 chunk。
+      -->
+      <MyTooltip
+        :content="remoteEnabled ? t('omp.remoteOn') : t('omp.remoteAccessEntry')"
+        placement="top"
+      >
+        <button
+          type="button"
+          class="wb-feedback"
+          :class="{ on: remoteEnabled }"
+          :aria-label="t('omp.remoteAccessEntry')"
+          @click="remoteAccessOpen = true"
+        >
+          <MyIcon name="MobilePhone" />
+        </button>
+      </MyTooltip>
+      <MyTooltip :content="t('omp.feedbackTitle')" placement="top">
+        <button type="button" class="wb-feedback" :aria-label="t('omp.feedbackTitle')" @click="feedbackOpen = true">
+          <MyIcon name="Postcard" />
+        </button>
+      </MyTooltip>
+    </div>
+
+    <!-- 关于 / 反馈 / 远程访问：均为按需加载的弹窗（v-if 挂载，关闭即卸载） -->
+    <AboutDialog v-if="aboutOpen" v-model="aboutOpen" />
+    <AppFeedbackDialog v-if="feedbackOpen" v-model="feedbackOpen" />
+    <RemoteAccessDialog v-if="remoteAccessOpen" v-model="remoteAccessOpen" />
+
+    <MyDialog
+      v-model="projectDialog.visible"
+      :title="t('omp.menuProjectSettings')"
+      size="sm"
+      :confirm-text="t('common.save')"
+      :cancel-text="t('common.cancel')"
+      @confirm="saveProjectDialog"
+    >
+      <div class="pd-field">
+        <span class="pd-label">{{ t('omp.projectTypeLabel') }}</span>
+        <div class="pd-types">
+          <button
+            v-for="option in typeOptions"
+            :key="option.value"
+            type="button"
+            class="pd-type"
+            :class="{ active: projectDialog.type === option.value }"
+            @click="projectDialog.type = option.value"
+          >
+            <ProjectTypeBadge :type="option.value" />
+          </button>
+        </div>
+      </div>
+      <div class="pd-field">
+        <span class="pd-label">{{ t('omp.projectNameLabel') }}</span>
+        <MyInput
+          v-model="projectDialog.name"
+          :placeholder="t('omp.projectNamePlaceholder')"
+          maxlength="40"
+        />
+      </div>
+      <p class="pd-hint" :title="projectDialog.path">{{ projectDialog.path }}</p>
+    </MyDialog>
+
+    <RecycleBinDrawer v-model="recycleVisible" />
+
+    <!-- 定时任务管理：Agent 管理入口下方按钮打开 -->
+    <ScheduleManagerDialog v-model="schedulesOpen" />
+
+    <!-- 项目右键 → 会话统计：该项目上下文 token 汇总 -->
+    <SessionStatsDialog
+      v-if="statsDialog.open"
+      :model-value="statsDialog.open"
+      :project-path="statsDialog.path"
+      :project-name="projectsStore.projectNameOf(statsDialog.path)"
+      @update:model-value="statsDialog.open = $event"
+    />
+  </div>
+</template>
+
+<style scoped lang="scss">
+.wb-sidebar {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  /* 顶排要按「侧栏自身宽度」而不是视口宽度做响应式收缩（见下方 @container） */
+  container-type: inline-size;
+  container-name: sidebar;
+  /* 玻璃底：背景光晕/桌面背景图透出，毛玻璃层次的前提 */
+  background: var(--glass-bg-strong);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  border-right: 1px solid var(--border-subtle);
+}
+
+/* 侧栏顶排：与项目栏 / 设置顶栏同高，三者拼成窗口最上面那一整排（可拖动） */
+.wb-logo {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  height: var(--chrome-top-height);
+  padding: 0 $space-3 0 $space-4;
+  font-size: $fs-md;
+  font-weight: 700;
+  color: var(--text-primary);
+  letter-spacing: 0.02em;
+}
+
+.wb-logo-flex {
+  flex: 1;
+}
+
+/* 应用标识：顶排最左端的品牌标记，20px 不超过右侧 26px 工具键，不参与交互 */
+.wb-app-mark {
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  object-fit: contain;
+  user-select: none;
+  // 标记自带辉光，深色底下靠它自己就立得住；这层描边只为浅色主题补一个边界
+  filter: drop-shadow(0 0 1px rgb(0 0 0 / 45%));
+}
+
+/**
+ * 顶排在窄侧栏下的收缩。
+ * 6 枚 26px 工具键 + 品牌标识 + 内边距的最小内容宽约 260px，而侧栏可拖到 220px：
+ * 窄于此就会溢出，并被外层 .workbench-sidebar 的 overflow:hidden 直接裁掉。
+ * 窄了先让品牌标识退场（它是三者里唯一纯装饰的），再把间距收到一半。
+ *
+ * 阈值是 258px 而非 259px：容器查询比的是**内容盒**宽度，`.wb-sidebar` 宽 260px
+ * 时内容盒只有 259px（差 1px 是纵向滚动条占位）——写 259px 会让默认宽度下
+ * 这条收缩规则就命中，品牌标识与占用读数在正常宽度下全都不显示。
+ * 本块必须排在上面那条真规则之后：契约测试的 cssBlock 按首次文本匹配取块。
+ */
+@container sidebar (max-width: 258px) {
+  .wb-logo {
+    gap: $space-1;
+  }
+
+  .wb-app-mark {
+    display: none;
+  }
+}
+
+/* 快捷键说明已搬到主区项目栏（workbench/index.vue），钉在「新建会话」右侧 */
+
+/* 页脚：版本号（开关于）+ 更新小绿点 + 反馈入口 */
+.wb-footer {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: $space-1;
+  padding: $space-2 $space-4;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.wb-version {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border: none;
+  border-radius: $radius-sm;
+  background: transparent;
+  cursor: pointer;
+
+  &:hover {
+    background: var(--bg-elevated);
+
+    .wb-version-text {
+      color: var(--accent);
+    }
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+}
+
+.wb-version-text {
+  font-family: $font-mono;
+  font-size: 10px;
+  color: var(--text-disabled);
+}
+
+/*
+ * 页脚占用读数（CPU / 内存）。
+ * 与版本号同一档字号与配色：它是常驻信息，不是操作入口。
+ * 窄侧栏（<259px）时收起——那一档连品牌标识都退场了，读数比图标更占地方。
+ */
+.wb-perf {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 4px;
+  color: var(--text-disabled);
+  font-size: 10px;
+  cursor: default;
+
+  .wb-perf-text {
+    font-family: $font-mono;
+    font-size: 10px;
+    margin-right: 2px;
+  }
+}
+
+@container sidebar (max-width: 258px) {
+  .wb-perf {
+    display: none;
+  }
+}
+
+/* 有新版本：版本号旁的小绿点（拒绝更新后仍亮 —— 新版本客观存在，点版本号可取回入口） */
+.wb-update-dot {
+  display: inline-block;
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--success);
+  box-shadow: 0 0 6px var(--success);
+}
+
+.wb-footer-flex {
+  flex: 1;
+}
+
+/* 反馈入口（信封图标） */
+/* 反馈 / 远程访问入口（信封与手机图标） */
+.wb-feedback {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: $radius-sm;
+  background: transparent;
+  color: var(--text-tertiary);
+  font-size: 15px;
+  cursor: pointer;
+
+  /* 远程访问已启用：绿点语义 = 「这条通道开着」。悬停仍回到强调色，
+     不然 hover 一次就把「开着」这个状态盖掉，看不出当前态 */
+  &.on {
+    color: var(--success);
+
+    &:hover {
+      color: var(--success);
+    }
+  }
+
+  &:hover {
+    background: var(--bg-elevated);
+    color: var(--accent);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+}
+
+/* 顶部工具：回收站 / 设置（原底部 footer 上移至此） */
+.wb-tool-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: $radius-md;
+  background: transparent;
+  color: var(--text-tertiary);
+  font-size: $fs-sm;
+  cursor: pointer;
+
+  /* 悬停转强调色：与项目栏的 .project-tool-btn 同一口径。
+     只换中性底色在玻璃面上几乎看不出变化，主题色才是「指到哪」的信号。 */
+  &:hover {
+    background: var(--bg-elevated);
+    color: var(--accent);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  /* 刷新进行中禁点：连点会连续触发强制重扫，图标已有旋转反馈 */
+  &:disabled {
+    cursor: default;
+    opacity: 0.7;
+
+    &:hover {
+      background: transparent;
+      color: var(--text-tertiary);
+    }
+  }
+}
+
+.wb-actions {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0 $space-2;
+}
+
+.wb-action {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  padding: 0 $space-2;
+  height: 34px;
+  border: none;
+  border-radius: $radius-md;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: $fs-sm;
+  cursor: pointer;
+  text-align: left;
+  transition: background $duration-fast $ease-out, color $duration-fast $ease-out;
+
+  /* 悬停：底色 + 强调色文字，图标跟着 currentColor 一起变（与项目栏按钮同一口径） */
+  &:hover {
+    background: var(--bg-elevated);
+    color: var(--accent);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+}
+
+.wb-action-icon {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  width: 18px;
+  /* 静止态维持比标签暗一档（原样）；悬停时改由下面这条跟随父级转强调色 */
+  color: var(--text-tertiary);
+  transition: color $duration-fast $ease-out;
+}
+
+/* 悬停时图标与文字同为强调色：只在图标上写 color 会挡住继承，
+   所以由父级 hover 显式覆盖（特异性高于上面的单类选择器）。 */
+.wb-action:hover .wb-action-icon {
+  color: inherit;
+}
+
+.wb-action-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wb-kbd {
+  flex-shrink: 0;
+  padding: 1px 5px;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-sm;
+  font-family: $font-mono;
+  font-size: 10px;
+  color: var(--text-tertiary);
+}
+
+/* 排序规则切换：分段控件占满剩余宽度，右侧让位给刷新 + 折叠按钮 */
+.wb-view {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: $space-1;
+  padding: $space-3 $space-2 0;
+}
+
+/* flex-basis:0 让这一格吃掉剩余宽度，给右侧的折叠按钮腾出位置；
+   block 带来的 width:100% 落在里面的 el-segmented 上，并不参与 flex 行的分配 */
+.wb-view-seg {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.wb-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: $space-3 $space-2;
+  display: flex;
+  flex-direction: column;
+  gap: $space-3;
+}
+
+.wb-list-error {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  padding: $space-2;
+  border: 1px solid var(--danger);
+  border-radius: $radius-md;
+  background: var(--bg-surface);
+  color: var(--danger);
+  font-size: $fs-xs;
+}
+
+.wb-list-error-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* 项目列表：MyDraggableList 自带 flex 纵向布局与 gap，这里只保证横向撑满 */
+.wb-groups {
+  width: 100%;
+  min-width: 0;
+
+  /* 组件把每项包了一层 .my-draggable-list__item：内部 flex 布局需要它撑满 */
+  :deep(.my-draggable-list__item) {
+    width: 100%;
+    min-width: 0;
+  }
+}
+
+/* 时间视图：不分组的平铺列表 */
+.wb-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.wb-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+
+  /* el-dropdown 是 inline-flex 的行向 flex 容器：子项默认只占内容宽，
+     组头因此不会铺满整行，读数区上的 margin-left:auto 完全没有可分配的空白，
+     「运行数 + 会话数 + 加号」会被项目名带在左边。改成块级，组头作为块级 flex 自然撑满。 */
+  > :deep(.el-dropdown) {
+    display: block;
+    width: 100%;
+    min-width: 0;
+  }
+
+  &.is-dragging {
+    opacity: 0.4;
+  }
+}
+
+/* 项目行的拖动手柄：贴在组头最左侧（六点握把样式来自全局 .drag-grip） */
+.wb-group-grip {
+  flex-shrink: 0;
+  margin-left: $space-2;
+  margin-right: -2px;
+}
+
+.wb-group-head {
+  display: flex;
+  align-items: center;
+  gap: $space-1;
+  width: 100%;
+  min-width: 0;
+}
+
+.wb-group-title {
+  display: flex;
+  align-items: center;
+  gap: $space-1;
+  // 不抢占剩余空间：弹性增长与右侧计数框的 margin-left:auto 抢同一块空白，
+  // 结果计数框和 + 号被项目名带在左边。改成「按内容宽、可收缩」，
+  // 由计数框的 auto 外边距把右侧两个控件整体顶到行尾。
+  // 注意：不要在注释里写出下方那个 class 的字面量——ui-accessibility-contract
+  // 的 cssBlock 按首次匹配取块，注释里出现同名选择器会挡住真规则。
+  flex: 0 1 auto;
+  min-width: 0;
+  min-height: 26px;
+  padding: $space-1 $space-2;
+  border: none;
+  background: transparent;
+  /* 对齐 ZCode：项目名靠 600 字重压住整组；子行标题已升为 primary，头部刻意低一档色
+     （secondary）拉开层级——颜色别再往上调，否则和会话行拉不开主次 */
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: $fs-sm;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  border-radius: $radius-sm;
+  user-select: none;
+  transition: background $duration-fast $ease-out, color $duration-fast $ease-out;
+
+  /* 悬停转强调色：组头是项目名的唯一入口，只换底色在玻璃面上太弱 */
+  &:hover {
+    background: var(--bg-elevated);
+    color: var(--accent);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+}
+
+.wb-group-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* 折叠箭头：展开 ArrowDown、折叠 ArrowRight（图标随状态切换，无需 transform） */
+.wb-group-caret {
+  flex-shrink: 0;
+  display: inline-flex;
+  font-size: 12px;
+  color: var(--text-disabled);
+  transition: color $duration-fast $ease-out;
+}
+
+/* 悬停时箭头跟随整行转强调色（静止态保持比项目名更暗，不抢主次） */
+.wb-group-title:hover .wb-group-caret {
+  color: inherit;
+}
+
+/* 右侧读数区：运行中会话数 + 会话总数。margin-left:auto 挂在这层而不是
+   计数框上——auto 只能有一段生效，徽标插进来后两个数字会被推到两端。
+   计数框与 + 号仍在行尾，量级与名字不糊在一起。 */
+.wb-group-metrics {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: $space-1;
+  flex-shrink: 0;
+}
+
+/* 运行中的会话数：绿点 + 数字，点按会话存活点同一档呼吸（.is-pulse）。
+   数字保持静态——闪动的数字读不出来，呼吸只由点负责。 */
+.wb-group-running {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 16px;
+  padding: 0 6px;
+  border-radius: $radius-full;
+  background: color-mix(in srgb, var(--success) 12%, transparent);
+  color: var(--success);
+  font-family: $font-mono;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  user-select: none;
+}
+
+/* 呼吸点：与侧栏会话的「会话实例运行中」那颗点同形同色（6px 空心环 + --success），
+   缩到 0.82 也不至于糊成一团（与 SidebarSessionRow 的 .wb-status 同一档）。 */
+.wb-group-running-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: transparent;
+  border: 1.5px solid currentColor;
+  opacity: 0.9;
+}
+
+/* 分组任务数：独立成框钉在行尾 + 号前，一眼看到量级又不与项目名挤在一起。 */
+.wb-group-count {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 16px;
+  padding: 0 5px;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-full;
+  background: var(--bg-elevated);
+  color: var(--text-tertiary);
+  font-family: $font-mono;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  user-select: none;
+}
+
+.wb-group-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 项目行最右：在该项目下新建会话（靠左的读数区已用 margin-left:auto 占住 auto 外边距） */
+.wb-group-add {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: $radius-sm;
+  background: transparent;
+  color: var(--text-disabled);
+  font-size: $fs-xs;
+  cursor: pointer;
+
+  &:hover {
+    background: var(--accent-subtle);
+    color: var(--accent);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+}
+
+/* 「显示更多 / 收起」：组内超过预览条数时的分页入口（对齐 ZCode） */
+.wb-group-more {
+  align-self: flex-start;
+  margin-left: $space-5;
+  padding: 2px $space-2;
+  border: none;
+  border-radius: $radius-sm;
+  background: transparent;
+  font-size: 10px;
+  color: var(--text-tertiary);
+  cursor: pointer;
+  transition: background $duration-fast $ease-out, color $duration-fast $ease-out;
+
+  &:hover {
+    background: var(--bg-elevated);
+    color: var(--accent);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+}
+
+/* 批量归档操作条：全选开关 + 已选计数 + 取消 / 归档所选（组内顶部 / 时间视图置顶）
+   侧栏固定 210px（$sidebar-width），「取消 + 归档所选」两个中文按钮加计数放不进一行，
+   所以允许换行：动作组带 margin-left:auto，放不下时整组落到第二行仍靠右，
+   而不是把按钮顶出边框。 */
+.wb-batch {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: $space-1 $space-2;
+  margin: 0 $space-2 2px $space-5;
+  padding: $space-1 $space-2;
+  border: 1px solid var(--accent);
+  border-radius: $radius-md;
+  background: var(--accent-subtle);
+
+  &--timeline {
+    margin: 0 0 $space-1;
+    position: sticky;
+    top: 0;
+    z-index: 1;
+  }
+}
+
+/* 计数显式声明 nowrap，加上 flex item 默认的 min-width:auto，最小宽度即整段文字：
+   空间不够时由它把动作组挤到下一行，而不是自己被压扁导致文字溢出 */
+.wb-batch-count {
+  font-size: $fs-xs;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+/* 被排除的运行中会话数：与计数同一行，不另起一行挤走动作组 */
+.wb-batch-running {
+  margin-left: $space-1;
+  color: var(--text-disabled);
+}
+
+/* 动作组：靠右且不参与收缩；一行放不下时整体换行，两个按钮始终成组 */
+.wb-batch-actions {
+  flex-shrink: 0;
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: $space-1;
+}
+
+/* 会话全部归档的空分组提示：项目保留显示，引导去回收站找回 */
+.wb-group-empty {
+  display: flex;
+  align-items: center;
+  gap: $space-1;
+  margin: 0 $space-2 2px $space-5;
+  padding: 2px $space-2;
+  border-radius: $radius-sm;
+  font-size: 10px;
+  color: var(--text-disabled);
+  user-select: none;
+}
+
+.wb-group-empty-link {
+  padding: 0;
+  border: none;
+  background: transparent;
+  font-size: 10px;
+  color: var(--accent);
+  cursor: pointer;
+
+  &:hover {
+    text-decoration: underline;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+}
+
+/* 项目设置对话框 */
+.pd-field {
+  display: flex;
+  align-items: flex-start;
+  gap: $space-3;
+  margin-bottom: $space-4;
+}
+
+.pd-label {
+  flex-shrink: 0;
+  width: 64px;
+  padding-top: 6px;
+  font-size: $fs-sm;
+  color: var(--text-secondary);
+}
+
+.pd-types {
+  display: flex;
+  gap: $space-2;
+}
+
+.pd-type {
+  padding: $space-1 $space-2;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-md;
+  background: transparent;
+  cursor: pointer;
+
+  &.active {
+    border-color: var(--accent);
+    background: var(--accent-subtle);
+  }
+}
+
+.pd-hint {
+  margin: 0;
+  font-family: $font-mono;
+  font-size: $fs-xs;
+  color: var(--text-disabled);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+</style>

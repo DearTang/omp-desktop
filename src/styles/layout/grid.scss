@@ -1,0 +1,158 @@
+// =============================================================================
+// MyUI 12 列响应式栅格 · 对齐 layui grid 能力
+// =============================================================================
+// class API：
+//   容器  .myui-container（响应式定宽 750/970/1170/1330）/ .myui-fluid（100%）
+//   行列  .myui-row + .myui-col-{xs|sm|md|lg|xl}-{1..12}
+//   偏移  .myui-col-{bp}-offset-{0..11}
+//   间距  .myui-row.myui-col-space{1..32}（支持 1/2/4/5/6/8/10/.../32，layui 同款集合）
+//   显隐  .myui-show-{bp}-{block|inline|inline-block}（仅该断点区间显示）
+//         .myui-hide-{bp}（仅该断点区间隐藏）
+// 断点：xs <768 · sm ≥768 · md ≥992 · lg ≥1200 · xl ≥1400（与 layui 一致）
+// Vue typed API 见 components/Grid/MyRow.vue、MyCol.vue（内部生成同样的 class）。
+// =============================================================================
+@use 'sass:math';
+// 库构建/独立编译时无 additionalData 注入，自行引入常量（应用构建中重复 @use 同一模块是幂等的）
+@use '../_variables.scss' as *;
+
+$myui-grid-columns: 12;
+
+$myui-breakpoints: (
+  sm: 768px,
+  md: 992px,
+  lg: 1200px,
+  xl: 1400px,
+);
+
+// layui 支持的列间距集合（1-32 的双数 + 1/5/15/25）
+$myui-space-sizes: 1, 2, 4, 5, 6, 8, 10, 12, 14, 15, 16, 18, 20, 22, 24, 25, 26, 28, 30, 32;
+
+// ── 布局容器 ────────────────────────────────────────────────────────────────
+.myui-container {
+  box-sizing: border-box;
+  margin: 0 auto;
+  padding: 0 $space-3;
+  width: 100%;
+
+  @media (min-width: 768px) { max-width: 750px; }
+  @media (min-width: 992px) { max-width: 970px; }
+  @media (min-width: 1200px) { max-width: 1170px; }
+  @media (min-width: 1400px) { max-width: 1330px; }
+}
+
+.myui-fluid {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 0 $space-3;
+}
+
+// ── 行 ─────────────────────────────────────────────────────────────────────
+.myui-row {
+  display: flex;
+  flex-wrap: wrap;
+
+  &.myui-row-top { align-items: flex-start; }
+  &.myui-row-middle { align-items: center; }
+  &.myui-row-bottom { align-items: flex-end; }
+  &.myui-row-start { justify-content: flex-start; }
+  &.myui-row-center { justify-content: center; }
+  &.myui-row-end { justify-content: flex-end; }
+  &.myui-row-space-around { justify-content: space-around; }
+  &.myui-row-space-between { justify-content: space-between; }
+}
+
+// ── 基础列（xs：全尺寸生效，移动优先） ────────────────────────────────────
+@for $i from 1 through $myui-grid-columns {
+  .myui-col-xs-#{$i} {
+    flex: 0 0 math.percentage(math.div($i, $myui-grid-columns));
+    max-width: math.percentage(math.div($i, $myui-grid-columns));
+    box-sizing: border-box;
+  }
+  .myui-col-xs-offset-#{$i} {
+    margin-left: math.percentage(math.div($i, $myui-grid-columns));
+  }
+}
+
+.myui-col-xs-offset-0 { margin-left: 0; }
+
+// ── 响应式断点列 ───────────────────────────────────────────────────────────
+@each $name, $min in $myui-breakpoints {
+  @media (min-width: $min) {
+    @for $i from 1 through $myui-grid-columns {
+      .myui-col-#{$name}-#{$i} {
+        flex: 0 0 math.percentage(math.div($i, $myui-grid-columns));
+        max-width: math.percentage(math.div($i, $myui-grid-columns));
+        box-sizing: border-box;
+      }
+      .myui-col-#{$name}-offset-#{$i} {
+        margin-left: math.percentage(math.div($i, $myui-grid-columns));
+      }
+    }
+    .myui-col-#{$name}-offset-0 { margin-left: 0; }
+  }
+}
+
+// ── 列间距（layui 同款 space 语义：行负边距 + 列 padding，边缘对齐） ────────
+@each $n in $myui-space-sizes {
+  .myui-row.myui-col-space#{$n} {
+    margin: -#{math.div($n, 2)}px;
+
+    > [class*='myui-col-'] {
+      padding: #{math.div($n, 2)}px;
+    }
+  }
+}
+
+// ── 响应式显隐 ─────────────────────────────────────────────────────────────
+// 仅在该断点区间显示
+.myui-show-xs-block { display: block !important; }
+.myui-show-xs-inline { display: inline !important; }
+.myui-show-xs-inline-block { display: inline-block !important; }
+@media (min-width: 768px) {
+  .myui-show-xs-block, .myui-show-xs-inline, .myui-show-xs-inline-block { display: none !important; }
+}
+
+.myui-show-sm-block, .myui-show-sm-inline, .myui-show-sm-inline-block { display: none !important; }
+@media (min-width: 768px) and (max-width: 991.98px) {
+  .myui-show-sm-block { display: block !important; }
+  .myui-show-sm-inline { display: inline !important; }
+  .myui-show-sm-inline-block { display: inline-block !important; }
+}
+
+.myui-show-md-block, .myui-show-md-inline, .myui-show-md-inline-block { display: none !important; }
+@media (min-width: 992px) and (max-width: 1199.98px) {
+  .myui-show-md-block { display: block !important; }
+  .myui-show-md-inline { display: inline !important; }
+  .myui-show-md-inline-block { display: inline-block !important; }
+}
+
+.myui-show-lg-block, .myui-show-lg-inline, .myui-show-lg-inline-block { display: none !important; }
+@media (min-width: 1200px) and (max-width: 1399.98px) {
+  .myui-show-lg-block { display: block !important; }
+  .myui-show-lg-inline { display: inline !important; }
+  .myui-show-lg-inline-block { display: inline-block !important; }
+}
+
+.myui-show-xl-block, .myui-show-xl-inline, .myui-show-xl-inline-block { display: none !important; }
+@media (min-width: 1400px) {
+  .myui-show-xl-block { display: block !important; }
+  .myui-show-xl-inline { display: inline !important; }
+  .myui-show-xl-inline-block { display: inline-block !important; }
+}
+
+// 仅在该断点区间隐藏
+@media (max-width: 767.98px) {
+  .myui-hide-xs { display: none !important; }
+}
+@media (min-width: 768px) and (max-width: 991.98px) {
+  .myui-hide-sm { display: none !important; }
+}
+@media (min-width: 992px) and (max-width: 1199.98px) {
+  .myui-hide-md { display: none !important; }
+}
+@media (min-width: 1200px) and (max-width: 1399.98px) {
+  .myui-hide-lg { display: none !important; }
+}
+@media (min-width: 1400px) {
+  .myui-hide-xl { display: none !important; }
+}

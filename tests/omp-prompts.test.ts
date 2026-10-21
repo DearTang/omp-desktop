@@ -1,0 +1,140 @@
+/**
+ * 提示词管理 store：
+ * - 内置提示词可编辑（文案覆盖）与启停；
+ * - 业务类型可增删，**名称与编码分离**（改名只动名称，编码保持稳定）；
+ * - 会话内展示顺序按 sessionOrder 排序；
+ * - 排序面板候选 = 该作用域在输入区的完整集合（含全局部分，不过滤停用/空白）；
+ * - 新建任务界面只取全局部分。
+ */
+import { beforeEach, describe, expect, it } from 'vitest'
+import { createPinia, setActivePinia } from 'pinia'
+import {
+  DEFAULT_BUSINESS_TYPES,
+  globalResolvedPrompts,
+  orderedBuiltinsOf,
+  resolvedPrompts,
+  sortCandidatesOf,
+  useOmpPromptsStore,
+} from '@/stores/modules/omp-prompts'
+
+describe('提示词管理 store', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    localStorage.clear()
+  })
+
+  it('内置提示词默认存在且可按作用域取用（全局只有通用助手）', () => {
+    const store = useOmpPromptsStore()
+    expect(store.businessTypes).toEqual(DEFAULT_BUSINESS_TYPES)
+    expect(orderedBuiltinsOf(store.$state, 'global').map((item) => item.key)).toEqual(['common-assist'])
+    expect(orderedBuiltinsOf(store.$state, 'dev').length).toBeGreaterThan(0)
+    // 自建类型没有内置条目
+    expect(orderedBuiltinsOf(store.$state, 'custom-type')).toEqual([])
+  })
+
+  it('内置提示词可编辑与启停：覆盖文案生效、停用后不再出现在解析结果里', () => {
+    const store = useOmpPromptsStore()
+    store.updateBuiltin('common-assist', { label: '我的助手', prompt: '请先读项目说明' })
+    const edited = orderedBuiltinsOf(store.$state, 'global')[0]
+    expect(edited.label).toBe('我的助手')
+    expect(edited.prompt).toBe('请先读项目说明')
+
+    // 清空文案 = 回到内置默认（不会留下空白名称）
+    store.updateBuiltin('common-assist', { label: '   ' })
+    expect(orderedBuiltinsOf(store.$state, 'global')[0].label).toBe('通用助手')
+    // 已改的其它字段不受影响
+    expect(orderedBuiltinsOf(store.$state, 'global')[0].prompt).toBe('请先读项目说明')
+
+    expect(resolvedPrompts(store.$state, 'dev').some((item) => item.id === 'common-assist')).toBe(true)
+    store.toggleBuiltin('common-assist', false)
+    expect(resolvedPrompts(store.$state, 'dev').some((item) => item.id === 'common-assist')).toBe(false)
+  })
+
+  it('业务类型增删：编码自动生成且不可改，改的是显示名；删除连带清理', () => {
+    const store = useOmpPromptsStore()
+    expect(store.addBusinessType('')).toBe('empty')
+    expect(store.addBusinessType('运维巡检')).toBeNull()
+    const code = store.businessTypes[store.businessTypes.length - 1]
+    expect(code).toBe('type-1')
+    expect(store.businessTypeNames[code]).toBe('运维巡检')
+
+    store.addEntry(code, { icon: 'ChatLineRound', label: '巡检', prompt: '巡检清单' })
+    const entryId = store.byType[code][0].id
+    store.setSessionOrder([entryId, 'common-assist'])
+
+    // 改名称：只写显示名覆盖，编码与自定义条目归属都不动
+    store.setBusinessTypeName(code, 'SRE')
+    expect(store.businessTypes).toContain(code)
+    expect(store.businessTypes).not.toContain('SRE')
+    expect(store.businessTypeNames[code]).toBe('SRE')
+    expect(store.byType[code]?.[0]?.label).toBe('巡检')
+    // 清空名称 = 回退默认（此时回退到编码本身）
+    store.setBusinessTypeName(code, '  ')
+    expect(store.businessTypeNames[code]).toBeUndefined()
+
+    store.removeBusinessType(code)
+    expect(store.businessTypes).not.toContain(code)
+    expect(store.byType[code]).toBeUndefined()
+    expect(store.businessTypeNames[code]).toBeUndefined()
+    expect(store.sessionOrder).toEqual(['common-assist'])
+  })
+
+  it('排序面板候选：该作用域在输入区的完整集合（含全局自定义，且不过滤停用/空白）', () => {
+    const store = useOmpPromptsStore()
+    store.addEntry('global', { icon: 'ChatLineRound', label: '继续', prompt: '接着说' })
+    store.addEntry('dev', { icon: 'ChatLineRound', label: '开发话术', prompt: 'd' })
+    const globalId = store.global[0].id
+    // 全局条目停用 + 一个还没填正文的空条目：解析结果里看不到，但排序面板要能排
+    store.updateEntry('global', globalId, { enabled: false })
+    store.addEntry('global', { icon: 'ChatLineRound', label: '', prompt: '' })
+    const emptyId = store.global[1].id
+
+    const shown = resolvedPrompts(store.$state, 'dev').map((item) => item.id)
+    expect(shown).not.toContain(globalId)
+    expect(shown).not.toContain(emptyId)
+
+    const candidates = sortCandidatesOf(store.$state, 'dev').map((item) => item.id)
+    expect(candidates).toContain(globalId)
+    expect(candidates).toContain(emptyId)
+    // 类型自定义 + 全局内置也在其中，且默认顺序里全局部分排在类型内置之前
+    expect(candidates).toContain('common-assist')
+    expect(candidates.indexOf('common-assist')).toBeLessThan(candidates.indexOf(emptyId))
+
+    // 全局作用域只排全局那部分（默认顺序：全局内置 → 全局自定义）
+    const globalCandidates = sortCandidatesOf(store.$state, 'global').map((item) => item.id)
+    expect(globalCandidates).toEqual(['common-assist', globalId, emptyId])
+  })
+
+  it('会话内展示顺序按 sessionOrder：未登记条目保持原相对顺序排在后面', () => {
+    const store = useOmpPromptsStore()
+    store.addEntry('global', { icon: 'ChatLineRound', label: 'G1', prompt: 'g1' })
+    store.addEntry('dev', { icon: 'ChatLineRound', label: 'D1', prompt: 'd1' })
+    const globalId = store.global[0].id
+    store.setSessionOrder([globalId])
+
+    const list = resolvedPrompts(store.$state, 'dev')
+    // 全局自定义被提到最前（已登记），其余保持默认顺序
+    expect(list[0].id).toBe(globalId)
+    expect(list[0].label).toBe('G1')
+    expect(list[list.length - 1].label).toBe('D1')
+  })
+
+  it('新建任务界面只取全局部分（内置通用 + 全局自定义，不含类型提示词）', () => {
+    const store = useOmpPromptsStore()
+    store.addEntry('global', { icon: 'ChatLineRound', label: '全局话术', prompt: 'g' })
+    store.addEntry('dev', { icon: 'ChatLineRound', label: '开发话术', prompt: 'd' })
+
+    const list = globalResolvedPrompts(store.$state)
+    expect(list.map((item) => item.label)).toEqual(['通用助手', '全局话术'])
+    expect(list.every((item) => item.scope === 'global')).toBe(true)
+  })
+
+  it('自定义提示词启停生效（停用后不进入解析结果）', () => {
+    const store = useOmpPromptsStore()
+    store.addEntry('global', { icon: 'ChatLineRound', label: 'X', prompt: 'x' })
+    const id = store.global[0].id
+    expect(resolvedPrompts(store.$state, 'dev').some((item) => item.id === id)).toBe(true)
+    store.updateEntry('global', id, { enabled: false })
+    expect(resolvedPrompts(store.$state, 'dev').some((item) => item.id === id)).toBe(false)
+  })
+})

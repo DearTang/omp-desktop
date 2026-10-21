@@ -1,0 +1,659 @@
+<script setup lang="ts">
+/**
+ * 远程控制设置与连接面板。
+ *
+ * 配置真身在 Rust（`app_data/remote.json`），与日志保留期同一套路：
+ * 注册码属于凭据，不能落进 localStorage（应用会渲染不可信的工具输出）。
+ * 本组件只做镜像与编辑，注册码留空即「保持原值」。
+ *
+ * 两把钥匙，界面上要分清：
+ * - **注册码**（用户填）只在把本机登记到中转服务时用一次；
+ * - **设备密钥**（relay 签发，本机持有）之后每次连接都自动使用。
+ * 所以「设备密钥」这个旧标签现在对应的是注册码，界面上要改口。
+ *
+ * 状态与词条对齐 ZCode「移动端远程控制」的六态，见 i18n 的 `omp.remote.*`。
+ */
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+import QRCode from 'qrcode'
+import { useLocale } from '@/composables/useLocale'
+import { MyButton, MyIcon, MyIconButton, MyToggle, confirmDialog, notify, toast } from '@/components/MyUI'
+import { listenChannel } from '@/api/omp/bridge'
+import {
+  remoteRefresh,
+  remoteResetEnrollment,
+  remoteSetCode,
+  remoteSetEnabled,
+  remoteSnapshot,
+  remoteUpdateConfig,
+} from '@/api/omp/commands'
+import type { RemoteCodeMode, RemotePhase, RemoteSnapshot } from '@/api/omp/types'
+import { logError } from '@/services/logger'
+
+defineOptions({ name: 'RemoteControlPanel' })
+
+const { t } = useLocale()
+
+const snapshot = ref<RemoteSnapshot | null>(null)
+const relayUrl = ref('')
+/**
+ * 注册码。Rust 侧原样回显用户填的值，所以这里**就是真身镜像**——
+ * 直接编辑即可，不再有「留空保持不变」那套草稿语义。
+ */
+const secretDraft = ref('')
+/** 注册码编号。明文回显，用户一眼能看出自己填的是哪一把码。 */
+const enrollIdDraft = ref('')
+/** 自定义验证码明文。同样直接编辑，回显即可核对。 */
+const customCode = ref('')
+/** 注册码是否以明文展示。默认隐藏，点眼睛图标才展开——肩窥/录屏场景下的常规做法。 */
+const secretVisible = ref(false)
+const qrDataUrl = ref('')
+const busy = ref(false)
+/** 用户改过地址输入框。置位后不再被 status 事件回填覆盖。 */
+const relayUrlDirty = ref(false)
+let unlisten: (() => void) | null = null
+let unlistenLockout: (() => void) | null = null
+
+const phase = computed<RemotePhase>(() => snapshot.value?.phase ?? 'idle')
+const link = computed(() => snapshot.value?.link ?? null)
+/** 注册码已填（非空即视为已配，与后端 `missing_prerequisite` 同口径）。 */
+const hasSecret = computed(() => (snapshot.value?.config.deviceSecret ?? '').trim().length > 0)
+/** 是否已在本中转服务注册过（有设备密钥）。false = 下次连接会自动走注册流程。 */
+const enrolled = computed(() => snapshot.value?.config.enrolled ?? false)
+/** 当前房间的 6 位验证码。空 = 未启用二次确认。 */
+const code = computed(() => snapshot.value?.code ?? '')
+const codeMode = computed<RemoteCodeMode>(() => snapshot.value?.config.codeMode ?? 'auto')
+/**
+ * 验证码模式的本地草稿：切「自定义」但码还没填时先只展示输入框，
+ * 不提交后端（立即提交会被「请先填写 6 位数字验证码」打回，输入框
+ * 反而出不来）。提交成功后清；与 RemoteAccessDialog 同一套逻辑。
+ */
+const codeModeDraft = ref<RemoteCodeMode | null>(null)
+const codeModeView = computed<RemoteCodeMode>(() => codeModeDraft.value ?? codeMode.value)
+
+/** 未配齐时给出具体缺哪一项，而不是笼统的「开启失败」 */
+const prerequisite = computed(() => {
+  if (!relayUrl.value.trim()) return t('omp.remoteMissingUrl')
+  if (!hasSecret.value && !secretDraft.value.trim()) return t('omp.remoteMissingSecret')
+  return ''
+})
+
+/** 本机在中转服务里的登记状态 */
+const enrollKey: Record<'yes' | 'no', string> = {
+  yes: 'omp.remoteEnrolled',
+  no: 'omp.remoteNotEnrolled',
+}
+const enrollText = computed(() => t(enrollKey[enrolled.value ? 'yes' : 'no']))
+
+/**
+ * 链接剩余有效时间。
+ *
+ * 必须有一个自��走动的 `now`。早先 computed 里直接 `Date.now()`，
+ * 而 `Date.now()` 不是响应式源 —— computed 只在 snapshot 变化时重算，
+ * 而 status 事件只在状态真的变了才发（会话表没变化时连 publish 都没有），
+ * 于是这行字会一直停在「还剩 7 小时 59 分」，过了 8 小时也不会翻成「已过期」。
+ * 30 秒一跳足够：这里要的是分钟级粒度，不是秒级倒计时。
+ */
+const now = ref(Date.now())
+let expiryTimer: number | null = null
+
+const linkExpiryText = computed(() => {
+  const at = snapshot.value?.linkExpiresAt ?? 0
+  if (!link.value || at <= 0) return ''
+  const left = at - now.value
+  if (left <= 0) return t('omp.remoteLinkExpired')
+  const minutes = Math.ceil(left / 60_000)
+  if (minutes < 60) return t('omp.remoteLinkExpiresIn', { minutes })
+  const hours = Math.floor(minutes / 60)
+  return t('omp.remoteLinkExpiresInHours', { hours, minutes: minutes % 60 })
+})
+
+const PHASE_KEY: Record<RemotePhase, string> = {
+  idle: 'omp.remotePhaseIdle',
+  starting: 'omp.remotePhaseStarting',
+  running: 'omp.remotePhaseWaiting',
+  connecting: 'omp.remotePhaseConnecting',
+  active: 'omp.remotePhaseActive',
+  error: 'omp.remotePhaseError',
+}
+
+const phaseText = computed(() => (snapshot.value?.message ? '' : t(PHASE_KEY[phase.value])))
+
+/** 链接就绪后画二维码。每次链接变化都重画——刷新二维码换了密钥。 */
+async function renderQr(url: string): Promise<void> {
+  if (!url) {
+    qrDataUrl.value = ''
+    return
+  }
+  try {
+    qrDataUrl.value = await QRCode.toDataURL(url, {
+      width: 220,
+      margin: 1,
+      // 深色底浅色前景，与应用深色主题一致；纠错等级 M 够用且码更小
+      color: { dark: '#111114', light: '#ffffff' },
+    })
+  } catch (error) {
+    logError('remote', '生成二维码失败', { message: String(error) })
+    qrDataUrl.value = ''
+  }
+}
+
+function apply(next: RemoteSnapshot): void {
+  snapshot.value = next
+  // 地址以 Rust 为真值回填，但**不能盖掉用户正在敲的内容**：
+  // `remote://status` 在活跃使用中相当频繁（会话标题一变就 publish 一次），
+  // 无条件回填会把输入到一半的地址打回旧值，表现为「边打边自己变回去」。
+  if (!relayUrlDirty.value) relayUrl.value = next.config.relayUrl
+  secretDraft.value = next.config.deviceSecret
+  enrollIdDraft.value = next.config.enrollId
+  customCode.value = next.config.customCode
+  void renderQr(next.link?.url ?? '')
+}
+
+async function load(): Promise<void> {
+  try {
+    apply(await remoteSnapshot())
+  } catch (error) {
+    logError('remote', '读取远程控制状态失败', { message: String(error) })
+  }
+}
+
+async function run(action: () => Promise<RemoteSnapshot>, successKey?: string): Promise<void> {
+  if (busy.value) return
+  busy.value = true
+  try {
+    apply(await action())
+    if (successKey) toast(t(successKey))
+  } catch (error) {
+    // 失败归类在弹窗，toast 只给结果陈述（项目提示规范）
+    toast(t('omp.remoteActionFailed', { error: error instanceof Error ? error.message : String(error) }), {
+      type: 'warning',
+    })
+  } finally {
+    busy.value = false
+  }
+}
+
+/** 失焦即存。地址 / 注册码 / 编号三项共用同一入口。 */
+function saveAndReset(): Promise<void> {
+  return run(async () => {
+    const next = await saveConfig()
+    onConfigSaved()
+    return next
+  })
+}
+
+function saveConfig(): Promise<RemoteSnapshot> {
+  return remoteUpdateConfig({
+    relayUrl: relayUrl.value,
+    deviceSecret: secretDraft.value.trim(),
+    // 编号空串就是「不指定」，与 Rust 的 None 语义一致（走兼容路径）
+    enrollId: enrollIdDraft.value.trim(),
+  })
+}
+
+/** 保存成功（或用户放弃）后重新交回服务端回填权，否则脏标记会一直挂着。 */
+function onConfigSaved(): void {
+  relayUrlDirty.value = false
+}
+
+/**
+ * 重新登记会当场掐断正在用的房间：Rust 侧先销毁房间再重连，
+ * 已连的手机立刻收到「链接已失效」。
+ * 用户点它的意图只是「重新登记一下」，不是「把手机上的人踢掉」——
+ * 按项目的提示规范，这是阻断性操作，要走居中确认框。
+ */
+async function confirmReenroll(): Promise<void> {
+  const confirmed = await confirmDialog({
+    title: t('omp.remoteReenrollTitle'),
+    message: t('omp.remoteReenrollConfirm'),
+    type: 'warning',
+  })
+  if (!confirmed) return
+  await run(remoteResetEnrollment)
+}
+
+function toggle(enabled: boolean): Promise<RemoteSnapshot> {
+  return remoteSetEnabled(enabled)
+}
+
+/**
+ * 切换验证码方式。自定义码现在明文回显，所以没有「填了没填」的中间态：
+ * 输入框有值就直接连同模式一起提交；被后端拒绝（弱口令）时保留输入让人改。
+ */
+function switchCodeMode(mode: RemoteCodeMode): void {
+  const custom = mode === 'custom' ? customCode.value.trim() : ''
+  if (mode === 'custom' && !custom) {
+    // 没填码就切自定义，后端会拒「请先填写 6 位数字验证码」。
+    // 这时只切界面，输入框立刻可用，用户填完失焦再真提交。
+    codeModeDraft.value = 'custom'
+    return
+  }
+  void run(() => remoteSetCode(mode, custom || undefined)).then(() => {
+    if (snapshot.value?.config.codeMode === mode) codeModeDraft.value = null
+  })
+}
+
+/**
+ * 自定义码失焦即存。已经是自定义模式时不必再切一次模式，
+ * 直接改码提交（Rust 侧 `set_code_mode` 同一入口）。
+ */
+function saveCustomCode(): void {
+  const code = customCode.value.trim()
+  if (!code || code === snapshot.value?.config.customCode) return
+  void run(() => remoteSetCode('custom', code)).then(() => {
+    if (snapshot.value?.config.codeMode === 'custom') codeModeDraft.value = null
+  })
+}
+
+/** 链接有效期档位（天）。与 Rust 端 ROOM_TTL_DAY_OPTIONS 一致。 */
+const TTL_OPTIONS = [1, 7, 15, 30]
+
+function saveTtl(days: number): void {
+  void run(() => remoteUpdateConfig({ roomTtlDays: days }))
+}
+
+function saveViewOnly(readOnly: boolean): void {
+  void run(() => remoteUpdateConfig({ viewOnly: readOnly }))
+}
+
+function copyLink(): void {
+  const url = link.value?.url
+  if (!url) return
+  navigator.clipboard
+    .writeText(url)
+    .then(() => toast(t('omp.remoteLinkCopied')))
+    .catch(() => toast(t('omp.remoteLinkCopyFailed'), { type: 'warning' }))
+}
+
+onMounted(async () => {
+  await load()
+  // 状态由 Rust 侧事件驱动：房间就绪、手机接入、连接失败都会推
+  unlisten = await listenChannel('remote://status', (payload) => {
+    apply(payload as unknown as RemoteSnapshot)
+  })
+  // 锁定是安全事件，必须弹出来让人知道「有人在试我的链接」
+  unlistenLockout = await listenChannel('remote://lockout', (payload) => {
+    const reason = String((payload as { reason?: unknown }).reason ?? '')
+    // 按项目提示规范：需要用户关注但无需其做决定的异步事件 → 右上角通知
+    notify({
+      title: t('omp.remoteLockoutTitle'),
+      message: reason || t('omp.remoteLockoutDefault'),
+      type: 'warning',
+    })
+  })
+  // 倒计时的钟。设置分区切走时组件会卸载，忘了清就是每进出一次留一个定时器
+  if (expiryTimer !== null) clearInterval(expiryTimer)
+  expiryTimer = window.setInterval(() => {
+    now.value = Date.now()
+  }, 30_000)
+})
+
+onUnmounted(() => {
+  unlisten?.()
+  unlistenLockout?.()
+  if (expiryTimer !== null) {
+    clearInterval(expiryTimer)
+    expiryTimer = null
+  }
+})
+</script>
+
+<template>
+  <div class="remote-panel">
+    <section class="settings-block">
+      <h3 class="block-title">{{ t('omp.remoteTitle') }}</h3>
+
+      <!-- 字段说明一律收进标签右侧的 ? 图标：七段 .block-hint 段落会把面板
+           顶到必须滚动，收进悬浮层后一屏装得下，说明也还在。 -->
+      <div class="field-row">
+        <span class="field-label">
+          {{ t('omp.remoteRelayUrl') }}
+          <el-tooltip :content="t('omp.remoteRelayUrlHint')" placement="top">
+            <MyIconButton name="Guide" :label="t('omp.remoteHintLabel')" :box-size="20" :size="13" />
+          </el-tooltip>
+        </span>
+        <div class="field-control">
+          <el-input
+            v-model="relayUrl"
+            class="url-input"
+            placeholder="wss://remote.example.com/ws"
+            @input="relayUrlDirty = true"
+            @blur="saveAndReset"
+            @keyup.enter="saveAndReset"
+          />
+        </div>
+      </div>
+
+      <!-- 注册码与编号同一行：两者都是「这把码是谁」的一部分，
+           拆两行只是把同一件事说两遍，还各占一条 120px 标签。 -->
+      <div class="field-row">
+        <span class="field-label">
+          {{ t('omp.remoteDeviceSecret') }}
+          <el-tooltip :content="`${t('omp.remoteSecretHint')} ${t('omp.remoteEnrollIdHint')}`" placement="top">
+            <MyIconButton name="Guide" :label="t('omp.remoteHintLabel')" :box-size="20" :size="13" />
+          </el-tooltip>
+        </span>
+        <div class="field-control">
+          <el-input
+            v-model="secretDraft"
+            class="url-input"
+            :type="secretVisible ? 'text' : 'password'"
+            :placeholder="t('omp.remoteSecretPlaceholder')"
+            @blur="saveAndReset"
+            @keyup.enter="saveAndReset"
+          >
+            <template #suffix>
+              <MyIconButton
+                :name="secretVisible ? 'Hide' : 'View'"
+                :label="secretVisible ? t('omp.remoteSecretHide') : t('omp.remoteSecretShow')"
+                :active="secretVisible"
+                :box-size="22"
+                :size="14"
+                @click="secretVisible = !secretVisible"
+              />
+            </template>
+          </el-input>
+          <el-input
+            v-model="enrollIdDraft"
+            class="id-input"
+            placeholder="omp-1a2b3c4d"
+            @blur="saveAndReset"
+            @keyup.enter="saveAndReset"
+          >
+            <template #prepend>{{ t('omp.remoteEnrollIdShort') }}</template>
+          </el-input>
+        </div>
+      </div>
+
+      <div class="field-row">
+        <span class="field-label">
+          {{ t('omp.remoteEnrollment') }}
+          <el-tooltip :content="t('omp.remoteEnrollmentHint')" placement="top">
+            <MyIconButton name="Guide" :label="t('omp.remoteHintLabel')" :box-size="20" :size="13" />
+          </el-tooltip>
+        </span>
+        <div class="field-control">
+          <span class="enroll-state" :class="{ ok: enrolled }">{{ enrollText }}</span>
+          <MyButton size="small" variant="secondary" outline :disabled="busy" @click="confirmReenroll">
+            <MyIcon name="Refresh" />
+            <span>{{ t('omp.remoteReenroll') }}</span>
+          </MyButton>
+        </div>
+      </div>
+
+      <!-- 验证码：模式 + 自定义码同一行。自定义码明文回显，不再藏「已设置」。 -->
+      <div class="field-row">
+        <span class="field-label">
+          {{ t('omp.remoteCodeMode') }}
+          <el-tooltip :content="`${t('omp.remoteCodeHint')} ${t('omp.remoteCustomCodeHint')}`" placement="top">
+            <MyIconButton name="Guide" :label="t('omp.remoteHintLabel')" :box-size="20" :size="13" />
+          </el-tooltip>
+        </span>
+        <div class="field-control">
+          <el-radio-group
+            :model-value="codeModeView"
+            :disabled="busy"
+            @update:model-value="(value: unknown) => switchCodeMode(value as RemoteCodeMode)"
+          >
+            <el-radio value="auto">{{ t('omp.remoteCodeModeAuto') }}</el-radio>
+            <el-radio value="custom">{{ t('omp.remoteCodeModeCustom') }}</el-radio>
+          </el-radio-group>
+          <el-input
+            v-if="codeModeView === 'custom'"
+            v-model="customCode"
+            maxlength="6"
+            class="code-input"
+            placeholder="246813"
+            @blur="saveCustomCode"
+            @keyup.enter="saveCustomCode"
+          />
+        </div>
+      </div>
+
+      <!-- 有效期 / 只读 / 启用：三个小控件挤一行。它们都是「建房间时按什么算」，
+           各自单开一行的话纵向至少多占三格，而一屏要留给二维码区。 -->
+      <div class="field-row">
+        <span class="field-label">
+          {{ t('omp.remoteRoomOptions') }}
+          <el-tooltip
+            :content="`${t('omp.remoteLinkTtlHint')} ${t('omp.remoteViewOnlyHint')} ${t('omp.remoteSinglePageNote')}`"
+            placement="top"
+          >
+            <MyIconButton name="Guide" :label="t('omp.remoteHintLabel')" :box-size="20" :size="13" />
+          </el-tooltip>
+        </span>
+        <div class="field-control">
+          <el-select
+            :model-value="snapshot?.config.roomTtlDays ?? 30"
+            :disabled="busy"
+            class="ttl-select"
+            @change="(value: unknown) => saveTtl(Number(value))"
+          >
+            <el-option
+              v-for="days in TTL_OPTIONS"
+              :key="days"
+              :value="days"
+              :label="t('omp.remoteLinkTtlOption', { days })"
+            />
+          </el-select>
+          <span class="inline-label">{{ t('omp.remoteViewOnly') }}</span>
+          <MyToggle
+            :model-value="snapshot?.config.viewOnly ?? false"
+            :disabled="busy"
+            @update:model-value="(value) => saveViewOnly(value === true)"
+          />
+          <span class="inline-label">{{ t('omp.remoteEnabled') }}</span>
+          <MyToggle
+            :model-value="snapshot?.config.enabled ?? false"
+            :disabled="busy || Boolean(prerequisite)"
+            @update:model-value="(value) => run(() => toggle(value === true))"
+          />
+        </div>
+      </div>
+
+      <p v-if="prerequisite" class="block-hint warn">{{ prerequisite }}</p>
+    </section>
+
+    <section v-if="snapshot?.config.enabled" class="settings-block">
+      <div class="status-row">
+        <span class="status-dot" :class="phase" />
+        <span class="status-text">{{ phaseText || t('omp.remotePhaseError') }}</span>
+        <span v-if="link" class="status-tag">{{ link.key ? (snapshot?.viewOnly ? t('omp.remoteTagView') : t('omp.remoteTagControl')) : '' }}</span>
+      </div>
+
+      <p v-if="snapshot?.message" class="block-hint warn">{{ snapshot.message }}</p>
+
+      <div v-if="link" class="link-box">
+        <div class="link-main">
+          <img v-if="qrDataUrl" :src="qrDataUrl" class="qr" :alt="t('omp.remoteQrAlt')" />
+          <!-- 二维码右侧一栏：验证码、链接、按钮组全塞进来，省三截纵向空间 -->
+          <div class="link-side">
+            <div v-if="code" class="code-box">
+              <span class="code-label">{{ t('omp.remoteCodeLabel') }}</span>
+              <span class="code-value">{{ code }}</span>
+              <span v-if="linkExpiryText" class="code-hint">{{ linkExpiryText }}</span>
+            </div>
+            <p class="link-text">{{ link.url }}</p>
+            <p class="code-hint">{{ t('omp.remoteCodePanelHint') }}</p>
+            <div class="actions">
+              <MyButton size="small" variant="secondary" outline @click="copyLink">
+                <MyIcon name="CopyDocument" />
+                <span>{{ t('omp.remoteCopyLink') }}</span>
+              </MyButton>
+              <MyButton size="small" variant="secondary" outline @click="run(remoteRefresh)">
+                <MyIcon name="Refresh" />
+                <span>{{ t('omp.remoteRefresh') }}</span>
+              </MyButton>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 房间还在建：没有按钮可点，启停由上面的总开关负责 -->
+      <div v-else class="link-box">
+        <p class="block-hint">{{ t('omp.remoteLinkPending') }}</p>
+      </div>
+    </section>
+  </div>
+</template>
+
+<style scoped lang="scss">
+.remote-panel {
+  display: flex;
+  flex-direction: column;
+  gap: $space-3;
+}
+
+.url-input {
+  width: 300px;
+}
+
+/* 编号跟在注册码右侧同一行（prepend 是「编号」两字，本身就是标签的一部分） */
+.id-input {
+  width: 180px;
+}
+
+.enroll-state {
+  color: var(--text-tertiary);
+  font-size: $fs-sm;
+
+  /* 已注册是好事：用成功色区分，让「填了注册码但没注册上」一眼能看出来 */
+  &.ok {
+    color: var(--success);
+  }
+}
+
+.code-input {
+  width: 132px;
+  /* 验证码是照着敲的，等宽 + 宽字距才不会看错位 */
+  font-family: $font-mono;
+  letter-spacing: 4px;
+}
+
+/* 挤在同一行的小开关的文字标签 */
+.inline-label {
+  color: var(--text-secondary);
+  font-size: $fs-sm;
+}
+
+/* 面板上的验证码：这是用户在手机上要照着敲的那串，必须一眼看到 */
+.code-box {
+  display: flex;
+  align-items: baseline;
+  gap: $space-2;
+}
+
+.code-label {
+  color: var(--text-secondary);
+  font-size: $fs-xs;
+}
+
+.code-value {
+  color: var(--text-primary);
+  font-family: $font-mono;
+  font-size: 28px;
+  font-weight: 600;
+  line-height: 1.1;
+  letter-spacing: 8px;
+}
+
+.code-hint {
+  color: var(--text-tertiary);
+  font-size: $fs-xs;
+}
+
+.status-row {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  margin-bottom: $space-2;
+}
+
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: $radius-full;
+  background: var(--text-disabled);
+
+  &.running,
+  &.active {
+    background: var(--success);
+  }
+
+  &.connecting,
+  &.starting {
+    background: var(--accent);
+  }
+
+  &.error {
+    background: var(--danger);
+  }
+}
+
+.status-text {
+  flex: 1;
+  font-size: $fs-sm;
+}
+
+.status-tag {
+  padding: 1px $space-2;
+  border-radius: $radius-full;
+  background: var(--bg-overlay);
+  color: var(--text-tertiary);
+  font-size: $fs-xs;
+}
+
+.link-box {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: $space-2;
+}
+
+/* 二维码与右栏并排：右栏吃掉剩余宽度，整体高度只剩二维码一格 */
+.link-main {
+  display: flex;
+  gap: $space-4;
+  align-items: stretch;
+  width: 100%;
+}
+
+/* 二维码缩到 168：面板要先装得下字段区，码在手机上扫得到的余量很大 */
+.qr {
+  flex-shrink: 0;
+  width: 168px;
+  height: 168px;
+  border-radius: $radius-md;
+  background: #fff;
+}
+
+.link-side {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: $space-2;
+}
+
+.link-text {
+  margin: 0;
+  color: var(--text-tertiary);
+  font-family: $font-mono;
+  font-size: $fs-xs;
+  word-break: break-all;
+}
+
+.actions {
+  display: flex;
+  gap: $space-2;
+}
+
+.block-hint.warn {
+  color: var(--warning);
+}
+
+/* 有效期下拉、验证码输入与地址输入框同宽：字段右缘对齐 */
+.ttl-select {
+  width: 110px;
+}
+</style>

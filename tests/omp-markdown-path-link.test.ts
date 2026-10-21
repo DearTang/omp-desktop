@@ -1,0 +1,233 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
+import ElementPlus from 'element-plus'
+import { i18n } from '@/languages'
+import { setupMyUII18n } from 'myui'
+import { linkifyPaths, renderMarkdown } from '@/services/omp/markdown'
+import MessageMarkdown from '@/views/workbench/components/MessageMarkdown.vue'
+
+const openExternalUrlMock = vi.hoisted(() => vi.fn().mockResolvedValue(undefined))
+const openInAppMock = vi.hoisted(() => vi.fn().mockResolvedValue(undefined))
+
+vi.mock('@/api/omp/commands', () => ({
+  openExternalUrl: openExternalUrlMock,
+  openInApp: openInAppMock,
+}))
+
+setupMyUII18n(i18n)
+enableAutoUnmount(afterEach)
+
+function anchorOf(html: string): string | null {
+  const host = document.createElement('div')
+  host.innerHTML = html
+  const anchor = host.querySelector('a[data-open-path]')
+  return anchor ? anchor.getAttribute('data-open-path') : null
+}
+
+describe('正文明确路径链接化（linkifyPaths）', () => {
+  it('Windows 盘符路径（反斜杠/正斜杠）与 POSIX、~ 路径都包成 data-open-path 链接', () => {
+    expect(anchorOf(linkifyPaths('改了 F:\\a\\b.ts'))).toBe('F:\\a\\b.ts')
+    expect(anchorOf(linkifyPaths('改了 F:/a/b.ts'))).toBe('F:/a/b.ts')
+    expect(anchorOf(linkifyPaths('见 /usr/local/bin 说明'))).toBe('/usr/local/bin')
+    expect(anchorOf(linkifyPaths('配置在 ~/proj/config.yaml'))).toBe('~/proj/config.yaml')
+  })
+
+  it('URL、相对路径、单段斜杠文本不误报', () => {
+    expect(anchorOf(linkifyPaths('详见 https://example.com/a/b 页面'))).toBeNull()
+    expect(anchorOf(linkifyPaths('src/main.ts 与 a/b/c 都不链接'))).toBeNull()
+    expect(anchorOf(linkifyPaths('句末 /usr 单段不成路径'))).toBeNull()
+  })
+
+  it('路径后的悬挂标点（半角/全角）被剥离，不进 data-open-path', () => {
+    expect(anchorOf(linkifyPaths('（见 F:\\a\\b。）'))).toBe('F:\\a\\b')
+    expect(anchorOf(linkifyPaths('输出在 /var/log/syslog, 之后'))).toBe('/var/log/syslog')
+  })
+
+  it('文本中的 HTML 特殊字符仍被转义，不产生注入面', () => {
+    const html = linkifyPaths('F:\\a<b & c')
+    expect(html).toContain('&lt;b &amp; c')
+    expect(hostOf(html).querySelector('script, b')).toBeNull()
+  })
+
+  it('剥完标点只剩残根（F:）时整段放弃，不产出坏链接', () => {
+    expect(anchorOf(linkifyPaths('盘符 F:. 不是路径'))).toBeNull()
+  })
+
+  it('URL 里的 s:// 不被吞成盘符路径', () => {
+    expect(anchorOf(linkifyPaths('https://example.com'))).toBeNull()
+  })
+})
+
+function hostOf(html: string): HTMLElement {
+  const host = document.createElement('div')
+  host.innerHTML = html
+  return host
+}
+
+describe('渲染全链路：markdown-it → DOMPurify → 段落', () => {
+  it('正文里的路径经 DOMPurify 后 data-open-path 保留，链接走原生 a href', async () => {
+    const segments = await renderMarkdown('打开 F:\\proj\\omp 可见 `F:/proj/src/main.ts`，详见 https://example.com')
+    const html = segments.filter((s) => s.kind === 'html').map((s) => s.html).join('')
+    const host = hostOf(html)
+    const paths = [...host.querySelectorAll('a[data-open-path]')].map((a) => a.getAttribute('data-open-path'))
+    expect(paths).toEqual(['F:\\proj\\omp', 'F:/proj/src/main.ts'])
+    const url = host.querySelector('a[href]')
+    expect(url?.getAttribute('href')).toBe('https://example.com')
+  })
+
+  it('围栏代码块内的路径不链接化（高亮 HTML 不被正则触碰）', async () => {
+    // happy-dom 与 dompurify 3.4 的元素检查不兼容会把 <pre> 剥掉（生产 WebView 正常），
+    // 因此不断言切段形状，只断言 fence 内容原样保留且未被包上路径链接
+    const segments = await renderMarkdown('```\ncd F:\\proj\n```')
+    const joined = segments.map((s) => (s.kind === 'html' ? s.html : s.code)).join('')
+    expect(joined).toContain('cd F:\\proj')
+    expect(joined).not.toContain('data-open-path')
+  })
+})
+
+describe('linkify 尾部裁剪：URL 后紧跟的 markdown/CJK 不吞进链接', () => {
+  async function anchorOf(text: string): Promise<{ href: string; label: string; after: string }> {
+    const segments = await renderMarkdown(text)
+    const html = segments.filter((s) => s.kind === 'html').map((s) => s.html).join('')
+    const host = hostOf(html)
+    const anchor = host.querySelector('a[href]')
+    return {
+      href: anchor?.getAttribute('href') ?? '',
+      label: anchor?.textContent ?? '',
+      after: anchor?.nextSibling?.textContent ?? '',
+    }
+  }
+
+  it('加粗 URL 的尾随 ** 与紧跟的（release 不进 href', async () => {
+    const { href, label, after } = await anchorOf(
+      '**https://gitee.com/argustang/omp-desktop/releases/tag/v1.49.0**（release id 1212792）',
+    )
+    expect(href).toBe('https://gitee.com/argustang/omp-desktop/releases/tag/v1.49.0')
+    expect(label).toBe(href)
+    expect(after.startsWith('**（release')).toBe(true)
+  })
+
+  it('中文句号紧跟 URL 不吞进 href', async () => {
+    const { href, label } = await anchorOf('详见 https://example.com/a。')
+    expect(href).toBe('https://example.com/a')
+    expect(label).toBe(href)
+  })
+
+  it('全角括号包裹 URL 括号不吞、后面中文不吞', async () => {
+    const { href, after } = await anchorOf('（https://example.com/a）结束')
+    expect(href).toBe('https://example.com/a')
+    expect(after.startsWith('）结束')).toBe(true)
+  })
+
+  it('手写 [text](url) 链接不受裁剪影响', async () => {
+    const { href, label } = await anchorOf('[发布页](https://example.com/a)')
+    expect(href).toBe('https://example.com/a')
+    expect(label).toBe('发布页')
+  })
+})
+
+describe('消息组件点击委托', () => {
+  function mountMessage(text: string) {
+    return mount(MessageMarkdown, {
+      props: { text, debounceMs: 0 },
+      global: { plugins: [i18n, ElementPlus] },
+    })
+  }
+
+  it('点击路径链接 → openInApp(explorer) 打开/定位', async () => {
+    const wrapper = mountMessage('打开 F:\\proj\\ompDesktop 看看')
+    await flushPromises()
+
+    await wrapper.find('a[data-open-path]').trigger('click')
+    expect(openInAppMock).toHaveBeenCalledWith('explorer', 'F:\\proj\\ompDesktop')
+  })
+
+  it('点击 URL 链接 → openExternalUrl 唤起系统浏览器（而非 webview 导航）', async () => {
+    const wrapper = mountMessage('详见 https://example.com/docs')
+    await flushPromises()
+
+    const anchor = wrapper.find('a[href]')
+    await anchor.trigger('click')
+    expect(openExternalUrlMock).toHaveBeenCalledWith('https://example.com/docs')
+  })
+
+  // 长正文折叠：工具输出有落盘兜底，正文没有。把几百行 grep/read 结果原样
+  // 粘进回复时（实测单条 21k 字符），markdown 当普通段落铺开，整条回答被顶出视野。
+  it('超长正文默认折叠：只留一行摘要，正文整棵不建', async () => {
+    const wrapper = mountMessage('x'.repeat(4000))
+    await flushPromises()
+
+    const toggle = wrapper.find('.long-text-toggle')
+    expect(toggle.exists()).toBe(true)
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+    // 折叠态下正文段落一个都不渲染
+    expect(wrapper.find('.message-prose').exists()).toBe(false)
+  })
+
+  it('展开后正文铺开，末尾有收起入口', async () => {
+    const wrapper = mountMessage('x'.repeat(4000))
+    await flushPromises()
+
+    await wrapper.find('.long-text-toggle').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('.message-prose').exists()).toBe(true)
+    const collapse = wrapper.findAll('.long-text-toggle').at(-1)!
+    expect(collapse.classes()).toContain('is-collapse')
+    expect(collapse.attributes('aria-expanded')).toBe('true')
+  })
+
+  it('用户手动展开后不再被阈值重新折起', async () => {
+    const wrapper = mountMessage('x'.repeat(4000))
+    await flushPromises()
+    await wrapper.find('.long-text-toggle').trigger('click')
+    await flushPromises()
+
+    // 流式继续追加：仍保持展开
+    await wrapper.setProps({ text: 'x'.repeat(5000) })
+    await flushPromises()
+
+    expect(wrapper.find('.message-prose').exists()).toBe(true)
+  })
+
+  // 用户 2026-10-17 反馈：实施计划与审查报告被当成长文本折叠了。两者都是
+  // 读者要逐条读完的交付物，藏进「展开」后面看起来像卡住没输出。
+  // 断言看**是否处于折叠态**（正文树建没建），不看折叠条在不在——展开态本来
+  // 就挂一条收起入口，那是长内容的既有交互，与本豁免无关。
+  it('结构化清单（实施计划 / 审查报告）超长也不折叠', async () => {
+    const plan = `## 实施计划\n\n${Array.from({ length: 300 }, (_, i) => `- 步骤 ${i}：${'说明'.repeat(6)}`).join('\n')}`
+    const planWrapper = mountMessage(plan)
+    await flushPromises()
+    expect(planWrapper.find('.message-prose').exists(), '计划正文应直接可见').toBe(true)
+
+    const report = `## 代码审查结果\n\n${Array.from({ length: 300 }, (_, i) => `- P1 问题 ${i}：${'描述'.repeat(6)}`).join('\n')}`
+    const reportWrapper = mountMessage(report)
+    await flushPromises()
+    expect(reportWrapper.find('.message-prose').exists(), '审查报告正文应直接可见').toBe(true)
+
+    const table = `## 审查结论\n\n| 文件 | 严重度 |\n| --- | --- |\n${Array.from({ length: 200 }, (_, i) => `| f${i}.ts | P1 |`).join('\n')}`
+    const tableWrapper = mountMessage(table)
+    await flushPromises()
+    expect(tableWrapper.find('.message-prose').exists(), '表格型报告也应豁免').toBe(true)
+
+    // 判据是结构不是关键词：没有二级标题的同长度长文仍照折（保护没被削弱）
+    const plain = mountMessage(Array.from({ length: 400 }, (_, i) => `第 ${i} 行工具输出`).join('\n'))
+    await flushPromises()
+    expect(plain.find('.long-text-toggle').exists(), '裸长文仍应折叠').toBe(true)
+    expect(plain.find('.message-prose').exists(), '折叠态正文不建树').toBe(false)
+
+    // 代码块内的列表/标题不算：围栏之外没有清单结构就不该豁免
+    const withCode = `## 说明\n\n\`\`\`\n- 这不是计划清单\n\`\`\`\n\n${'x'.repeat(4000)}`
+    const codeWrapper = mountMessage(withCode)
+    await flushPromises()
+    expect(codeWrapper.find('.long-text-toggle').exists(), '代码块内的列表不该豁免').toBe(true)
+  })
+
+  it('短正文照常直出，不带折叠条', async () => {
+    const wrapper = mountMessage('简短回答')
+    await flushPromises()
+
+    expect(wrapper.find('.long-text-toggle').exists()).toBe(false)
+    expect(wrapper.find('.message-prose').exists()).toBe(true)
+  })
+})

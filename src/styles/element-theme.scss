@@ -1,0 +1,648 @@
+// =============================================================================
+// Element Plus 主题映射 · 将三七开设计 Token 注入 Element Plus CSS 变量
+// =============================================================================
+// 旧版 (web/) 的缺陷：ThemeDrawer 只 setProperty('--el-color-primary') 单变量，
+// 不生成 light-3/5/7/8/9 色阶，导致自定义主色"渗不下去"——按钮 hover、边框、
+// 浅色背景全都不匹配。本版用 OKLCH 手工生成完整色阶，主色统一渗入所有 EP 组件。
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// 暗色主题（默认）
+// -----------------------------------------------------------------------------
+:root,
+html.dark {
+  // 主色色阶（Element Plus 约定：light-3 最接近主色，light-9 最淡；dark-2 最深）
+  // 全部由 --accent-hue 驱动（外观设置主题色实时生效）——此前写死 180，
+  // 导致 disabled 主按钮等消费色阶的场合不随主题色变化（发送按钮踩坑）
+  --el-color-primary: var(--accent);
+  --el-color-primary-light-3: oklch(0.79 0.12 var(--accent-hue));
+  --el-color-primary-light-5: oklch(0.84 0.09 var(--accent-hue));
+  --el-color-primary-light-7: oklch(0.89 0.06 var(--accent-hue));
+  --el-color-primary-light-8: oklch(0.91 0.045 var(--accent-hue));
+  --el-color-primary-light-9: oklch(0.93 0.03 var(--accent-hue));
+  --el-color-primary-dark-2: oklch(0.64 0.15 var(--accent-hue));
+
+  // 语义色（EP 内置 success/warning/danger/info/error）
+  --el-color-success: var(--success);
+  --el-color-warning: var(--warning);
+  --el-color-danger: var(--danger);
+  --el-color-error: var(--danger);
+  --el-color-info: var(--info);
+
+  // 背景
+  --el-bg-color: var(--bg-surface);
+  --el-bg-color-page: var(--bg-base);
+  --el-bg-color-overlay: var(--bg-overlay);
+  --el-fill-color: var(--bg-elevated);
+  --el-fill-color-light: var(--bg-surface);
+  --el-fill-color-lighter: var(--bg-surface);
+  --el-fill-color-blank: var(--bg-surface);
+
+  // 文字
+  --el-text-color-primary: var(--text-primary);
+  --el-text-color-regular: var(--text-primary);
+  --el-text-color-secondary: var(--text-secondary);
+  --el-text-color-placeholder: var(--text-tertiary);
+
+  // EP 内部字（按钮/输入框/菜单项/表格/下拉项全走这四个变量）接到本应用字号阶梯，
+  // 否则「界面字号」滑杆只放大应用侧 $fs-*，弹窗与下拉选项仍是 EP 写死的 px，
+  // 会出现「界面字大了、按钮和选项没大」的割裂。
+  --el-font-size-small: var(--fs-sm);
+  --el-font-size-base: var(--fs-md);
+  --el-font-size-medium: var(--fs-lg);
+  --el-font-size-large: var(--fs-xl);
+  --el-text-color-disabled: var(--text-disabled);
+
+  // 边框
+  --el-border-color: var(--border-base);
+  --el-border-color-light: var(--border-base);
+  --el-border-color-lighter: var(--border-subtle);
+  --el-border-color-extra-light: var(--border-subtle);
+  --el-border-color-hover: var(--border-strong);
+
+  // 遮罩 & 阴影
+  --el-mask-color: var(--scrim);
+  --el-box-shadow-light: var(--shadow-sm);
+  --el-box-shadow: var(--shadow-md);
+  --el-box-shadow-dark: var(--shadow-lg);
+
+  // 圆角同步
+  --el-border-radius-base: #{$radius-sm};
+  --el-border-radius-small: #{$radius-sm};
+  --el-border-radius-round: #{$radius-md};
+  --el-border-radius-circle: #{$radius-full};
+}
+
+// -----------------------------------------------------------------------------
+// 浅色主题
+// -----------------------------------------------------------------------------
+html.light {
+  --el-color-primary: var(--accent);
+  --el-color-primary-light-3: oklch(0.62 0.12 var(--accent-hue));
+  --el-color-primary-light-5: oklch(0.72 0.1 var(--accent-hue));
+  --el-color-primary-light-7: oklch(0.84 0.07 var(--accent-hue));
+  --el-color-primary-light-8: oklch(0.89 0.05 var(--accent-hue));
+  --el-color-primary-light-9: oklch(0.94 0.03 var(--accent-hue));
+  --el-color-primary-dark-2: oklch(0.46 0.14 var(--accent-hue));
+
+  --el-bg-color: var(--bg-surface);
+  --el-bg-color-page: var(--bg-base);
+  --el-bg-color-overlay: var(--bg-overlay);
+  --el-fill-color: var(--bg-elevated);
+  --el-fill-color-light: var(--bg-elevated);
+  --el-fill-color-lighter: var(--bg-base);
+  --el-fill-color-blank: var(--bg-surface);
+
+  --el-text-color-primary: var(--text-primary);
+  --el-text-color-regular: var(--text-primary);
+  --el-text-color-secondary: var(--text-secondary);
+  --el-text-color-placeholder: var(--text-tertiary);
+  --el-text-color-disabled: var(--text-disabled);
+
+  --el-border-color: var(--border-base);
+  --el-border-color-light: var(--border-base);
+  --el-border-color-lighter: var(--border-subtle);
+  --el-border-color-extra-light: var(--border-subtle);
+  --el-border-color-hover: var(--border-strong);
+
+  // 字号：与暗色块同规则（EP 的 :root 默认值会被本块覆盖，浅色主题必须单列一份）
+  --el-font-size-small: var(--fs-sm);
+  --el-font-size-base: var(--fs-md);
+  --el-font-size-medium: var(--fs-lg);
+  --el-font-size-large: var(--fs-xl);
+}
+
+// -----------------------------------------------------------------------------
+// 全局 EP 组件微调
+// -----------------------------------------------------------------------------
+
+// 字体统一
+.el-button,
+.el-input__wrapper,
+.el-table,
+.el-form-item__label,
+.el-menu-item,
+.el-sub-menu__title {
+  font-family: var(--font-sans);
+}
+
+// 主按钮常态配色（bg/hover/active/文字）由 myui/element-theme 提供（var(--accent) 系，
+// 随主题色联动）。但它的 hover 光晕把色相写死成 180deg（青）——用户把主题色
+// 换成别的色相后，按钮本身变了、光晕还停在青色。上面 disabled 一族补齐后，
+// 这里把光晕也接回 --accent-hue。应用侧样式在 myui/element-theme 之后加载
+// （见 main.ts 的 import 顺序），同特异性后者胜出。
+.el-button--primary:hover {
+  box-shadow: 0 0 16px oklch(72% 0.15 var(--accent-hue) / 0.25);
+}
+
+// myui 未定义 disabled 态变量，EP 回落到写死 180 的色阶 →
+// 发送按钮禁用时不变主题色。这里补齐 disabled 一族，全部跟随 --accent-hue：
+// 必须挂在 .is-disabled 上（EP 同名规则直接重定义变量，特异性更高）。
+.el-button--primary.is-disabled {
+  --el-button-disabled-bg-color: var(--accent-active);
+  --el-button-disabled-border-color: var(--accent-active);
+  --el-button-disabled-text-color: var(--accent-fg);
+  --el-button-disabled-hover-bg-color: var(--accent-active);
+  --el-button-disabled-hover-border-color: var(--accent-active);
+  --el-button-disabled-active-bg-color: var(--accent-active);
+  --el-button-disabled-active-border-color: var(--accent-active);
+  opacity: 0.45;
+}
+
+// 表格 · 半透明玻璃化（光晕从表格透出，hover 行强调色微光）
+.el-table {
+  --el-table-bg-color: transparent;
+  --el-table-tr-bg-color: transparent;
+  --el-table-header-bg-color: var(--table-header-bg);
+  --el-table-border-color: var(--glass-border);
+  --el-table-header-text-color: var(--table-header-text);
+  --el-table-text-color: var(--text-primary);
+  --el-table-row-hover-bg-color: var(--table-row-hover-bg);
+  --el-table-current-row-bg-color: var(--table-row-selected-bg);
+
+  background: transparent !important;
+  font-size: $fs-sm;
+
+  // 表头：主题语义底色 + 强调色底边
+  th.el-table__cell {
+    background: var(--table-header-bg) !important;
+    color: var(--table-header-text);
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    text-transform: none;
+    border-bottom: 1px solid var(--glass-border-strong) !important;
+  }
+
+  // 斑马纹行：极淡半透明（fixed 列除外，否则 sticky 列会透出滚动内容）
+  .el-table__body tr.el-table__row--striped td.el-table__cell:not(.el-table-fixed-column--left):not(.el-table-fixed-column--right) {
+    background: var(--table-stripe-bg) !important;
+  }
+
+  // hover 行：主题语义底色（fixed 列除外，下面叠加不透明底）
+  .el-table__body tr:hover > td.el-table__cell:not(.el-table-fixed-column--left):not(.el-table-fixed-column--right) {
+    background: var(--table-row-hover-bg) !important;
+  }
+
+  // fixed 列必须不透明：sticky 固定列若透明，滚动时其他列内容会透出。
+  // hover 态用双层背景（不透明底 + accent 微光叠加），避免 accent-subtle
+  // 半透明导致下方滚动列内容在 hover 时透出。
+  th.el-table-fixed-column--left,
+  th.el-table-fixed-column--right {
+    background: var(--table-fixed-header-bg) !important;
+  }
+  td.el-table-fixed-column--left,
+  td.el-table-fixed-column--right {
+    background: var(--table-fixed-row-bg) !important;
+  }
+  .el-table__body tr.el-table__row--striped td.el-table__cell.el-table-fixed-column--left,
+  .el-table__body tr.el-table__row--striped td.el-table__cell.el-table-fixed-column--right {
+    background: var(--table-fixed-header-bg) !important;
+  }
+  .el-table__body tr:hover > td.el-table__cell.el-table-fixed-column--left,
+  .el-table__body tr:hover > td.el-table__cell.el-table-fixed-column--right {
+    background: linear-gradient(var(--table-row-hover-bg), var(--table-row-hover-bg)), var(--table-fixed-row-bg) !important;
+  }
+  .el-table__body tr.el-table__row--striped:hover > td.el-table__cell.el-table-fixed-column--left,
+  .el-table__body tr.el-table__row--striped:hover > td.el-table__cell.el-table-fixed-column--right {
+    background: linear-gradient(var(--table-row-hover-bg), var(--table-row-hover-bg)), var(--table-fixed-header-bg) !important;
+  }
+  .el-table__body tr.current-row > td.el-table-fixed-column--left,
+  .el-table__body tr.current-row > td.el-table-fixed-column--right {
+    background: linear-gradient(var(--table-row-selected-bg), var(--table-row-selected-bg)), var(--table-fixed-row-bg) !important;
+  }
+
+  // 单元格底色透明
+  td.el-table__cell {
+    border-bottom: 1px solid var(--glass-border) !important;
+  }
+
+  // 数字列发光（class-name="num" 的列）
+  .num .cell,
+  td.num .cell {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  // 涨跌色
+  .up .cell, td.up .cell { color: var(--up); }
+  .down .cell, td.down .cell { color: var(--down); }
+}
+
+// 菜单：暗色面板
+.el-menu {
+  --el-menu-bg-color: transparent;
+  --el-menu-text-color: var(--text-secondary);
+  --el-menu-hover-bg-color: var(--bg-elevated);
+  --el-menu-hover-text-color: var(--text-primary);
+  --el-menu-active-color: var(--accent);
+  border-right: none;
+}
+
+// 对话框 · 毛玻璃弹层（浮层族：跟随「弹窗不透明度」而非界面不透明度）。
+// 双类选择器提高特异性：myui 包内 element-theme.css 也给对话框写了同一变量的
+// glass-bg-strong 版本（跟随界面滑杆），与本块同特异性、胜负取决于打包顺序——
+// 必须赢下来，否则弹窗滑杆对对话框失效。注释里不写选择器字面量：契约测试按
+// indexOf 取块，字面量会挡住真样式块（cssBlock 首次匹配坑）。
+.el-dialog.el-dialog {
+  --el-dialog-bg-color: var(--glass-bg-popup);
+  /* 必须用插值写：Dart Sass 不在自定义属性的值里展开 SCSS 变量，直接写变量名
+     会原样进产物（声明无效、对话框标题退回 EP 默认字号）。myui v1.2.0 修了
+     同款问题，我们这处是同步过来的副本，一并修正。 */
+  --el-dialog-title-font-size: #{$fs-lg};
+  border-radius: $radius-lg;
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-highlight), var(--shadow-lg);
+  backdrop-filter: blur(calc(var(--glass-blur) + 8px)) saturate(var(--glass-saturation));
+  -webkit-backdrop-filter: blur(calc(var(--glass-blur) + 8px)) saturate(var(--glass-saturation));
+}
+
+// 输入框
+.el-input__wrapper {
+  background-color: var(--bg-elevated);
+  box-shadow: 0 0 0 1px var(--border-base) inset;
+  &:hover {
+    box-shadow: 0 0 0 1px var(--border-strong) inset;
+  }
+  &.is-focus {
+    box-shadow: 0 0 0 1px var(--accent) inset;
+  }
+}
+
+// 分页
+.el-pagination {
+  --el-pagination-button-color: var(--text-secondary);
+  --el-pagination-button-bg-color: transparent;
+  --el-pagination-hover-color: var(--accent);
+}
+
+// 标签
+.el-tag {
+  border-radius: $radius-sm;
+}
+
+// 卡片 · 半透明（配合毛玻璃层次）
+.el-card {
+  --el-card-bg-color: var(--surface-translucent);
+  --el-card-border-color: var(--glass-border);
+  border-radius: $radius-lg;
+  backdrop-filter: blur(12px) saturate(150%);
+  -webkit-backdrop-filter: blur(12px) saturate(150%);
+}
+
+// 滚动条（暗色细滚动条）
+.el-scrollbar__bar {
+  .el-scrollbar__thumb {
+    background-color: var(--border-strong);
+  }
+}
+
+// NProgress 进度条用强调色
+#nprogress .bar {
+  background: var(--accent) !important;
+}
+#nprogress .peg {
+  box-shadow: 0 0 10px var(--accent), 0 0 5px var(--accent) !important;
+}
+
+// ── 浮层毛玻璃（下拉/弹出/通知）──
+// Element Plus 浮层 teleport 到 body，用 !important 覆盖 EP 内联背景
+// 统一处理所有 popper 类型：select / dropdown / popover / date-picker / cascader
+.el-popper.is-light,
+.el-select__popper,
+.el-select-dropdown,
+.el-dropdown__popper,
+.el-dropdown-menu,
+.el-popper.el-dropdown__popper,
+.el-date-editor.el-popper,
+.el-picker__popper {
+  background: var(--glass-bg-popup) !important;
+  border: 1px solid var(--glass-border) !important;
+  box-shadow: var(--glass-highlight), var(--shadow-lg) !important;
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation)) !important;
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation)) !important;
+
+  // 下拉项 hover
+  .el-select-dropdown__item.hover,
+  .el-select-dropdown__item:hover,
+  .el-dropdown-menu__item:hover,
+  .el-dropdown-menu__item:focus {
+    background: var(--accent-subtle) !important;
+    color: var(--accent) !important;
+  }
+
+  // 选中的下拉项
+  .el-select-dropdown__item.selected {
+    color: var(--accent) !important;
+    font-weight: 600;
+  }
+
+  // 箭头也透明
+  .el-popper__arrow::before {
+    background: var(--glass-bg-popup) !important;
+    border-color: var(--glass-border) !important;
+  }
+}
+
+// 空状态/分组标题文字色
+.el-select-dropdown__empty,
+.el-select-group__title {
+  color: var(--text-tertiary) !important;
+}
+
+// ── Tooltip 观感（el-popper.is-dark；此前未覆盖，显示 EP 原生默认）──
+// 约定：tooltip 双主题恒为深色（内容提示惯例），暗色描边 + MyUI 圆角 + 阴影 + 箭头同色。
+.el-popper.is-dark {
+  --el-bg-color-overlay: oklch(0.25 0.01 250 / 0.96);
+  background: var(--el-bg-color-overlay);
+  border: 1px solid oklch(0.98 0.005 250 / 0.16);
+  border-radius: $radius-sm;
+  box-shadow: var(--shadow-md);
+  color: oklch(0.98 0.005 250);
+  /* 必须限宽：EP 不给 popper 设 max-width，一整段字段说明会按 max-content
+     撑开（实测 925px，横贯整个视口，看着像「提示跳出窗口」）。限宽后按词换行。 */
+  max-width: 360px;
+
+  .el-popper__arrow::before {
+    background: var(--el-bg-color-overlay);
+    border: 1px solid oklch(0.98 0.005 250 / 0.16);
+  }
+}
+
+// Popover（el-popper.is-light 系）补圆角与统一描边粗细（玻璃底已由上方覆盖）
+.el-popper.is-light,
+.el-select__popper,
+.el-dropdown__popper,
+.el-picker__popper {
+  border-radius: $radius-md;
+}
+
+// 工作台状态条的 popover 家族（上下文容量 / 能力面板）：内容比触发器高很多，
+// 顶部放不下时翻转也会越出窗口（截图：面板上沿被切在窗口外）。
+// 兜底限高 + 内部滚动：无论怎么定位都不会跑出视口。
+// 写在全局而非组件 scoped —— popper teleport 到 body，拿不到 scope id。
+.context-panel-popper,
+.capability-panel-popper {
+  max-height: calc(100vh - #{$space-4 * 2});
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+// 卡片 hover 微光（用于 .panel 和 .glass-panel 的交互态可按需叠加）
+.el-card:hover {
+  border-color: var(--glass-border-strong);
+}
+
+// ── 高级组件覆盖（drawer/message/notification/upload/tree/tabs/...） ──────────
+
+// 抽屉 · 毛玻璃面板（与 dialog 同视觉层级）
+.el-drawer {
+  --el-drawer-bg-color: var(--glass-bg-popup);
+  border-left: 1px solid var(--glass-border);
+  box-shadow: var(--glass-highlight), var(--shadow-lg);
+  backdrop-filter: blur(calc(var(--glass-blur) + 8px)) saturate(var(--glass-saturation));
+  -webkit-backdrop-filter: blur(calc(var(--glass-blur) + 8px)) saturate(var(--glass-saturation));
+
+  .el-drawer__header {
+    color: var(--text-primary);
+    margin-bottom: 0;
+    padding: $space-4 $space-5;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .el-drawer__body {
+    padding: $space-5;
+  }
+}
+
+// 消息条 / 通知（teleport 到 body 的浮层）
+.el-message {
+  --el-message-bg-color: var(--glass-bg-popup);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-highlight), var(--shadow-md);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+}
+
+// 动作 toast（toast(message, { action }) 的单动作薄封装）
+.el-message.myui-message--action .myui-toast__content {
+  display: inline-flex;
+  align-items: center;
+  gap: $space-2;
+  line-height: 1.5;
+
+  .myui-toast__message {
+    color: var(--text-primary);
+  }
+
+  .myui-toast__action {
+    flex-shrink: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--accent);
+    font: inherit;
+    font-size: $fs-sm;
+    font-weight: 600;
+    cursor: pointer;
+
+    &:hover {
+      color: color-mix(in srgb, var(--accent) 78%, white);
+      text-decoration: underline;
+    }
+
+    &:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+      border-radius: $radius-sm;
+    }
+  }
+}
+
+.el-notification {
+  --el-notification-bg-color: var(--glass-bg-popup);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-highlight), var(--shadow-lg);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+
+  .el-notification__title { color: var(--text-primary); }
+  .el-notification__content { color: var(--text-secondary); }
+}
+
+// 确认框（message-box）
+.el-message-box {
+  --el-messagebox-bg-color: var(--glass-bg-popup);
+  border: 1px solid var(--glass-border);
+  border-radius: $radius-lg;
+  box-shadow: var(--glass-highlight), var(--shadow-lg);
+  backdrop-filter: blur(calc(var(--glass-blur) + 8px)) saturate(var(--glass-saturation));
+  -webkit-backdrop-filter: blur(calc(var(--glass-blur) + 8px)) saturate(var(--glass-saturation));
+
+  .el-message-box__title { color: var(--text-primary); }
+  .el-message-box__message { color: var(--text-secondary); }
+}
+
+// 上传
+.el-upload-dragger {
+  background-color: var(--bg-elevated);
+  border-color: var(--border-base);
+  &:hover { border-color: var(--accent); }
+  .el-icon--upload { color: var(--text-tertiary); }
+  .el-upload__text {
+    color: var(--text-secondary);
+    em { color: var(--accent); }
+  }
+}
+.el-upload-list__item {
+  color: var(--text-secondary);
+  border-radius: $radius-sm;
+  &:hover { background-color: var(--accent-subtle); }
+  .el-upload-list__item-name { color: var(--text-secondary); }
+  .el-icon { color: var(--text-tertiary); }
+}
+
+// 树 / 树选择
+.el-tree {
+  --el-tree-node-hover-bg-color: var(--accent-subtle);
+  --el-tree-text-color: var(--text-secondary);
+  --el-tree-expand-icon-color: var(--text-tertiary);
+  background: transparent;
+  color: var(--text-secondary);
+}
+.el-tree-select__popper .el-tree-node.is-current > .el-tree-node__content {
+  color: var(--accent);
+}
+
+// 穿梭框
+.el-transfer-panel {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-base);
+  border-radius: $radius-md;
+  .el-transfer-panel__header {
+    background: var(--bg-elevated);
+    border-bottom: 1px solid var(--border-base);
+    color: var(--text-secondary);
+  }
+  .el-transfer-panel__body { background: transparent; }
+  .el-transfer-panel__item { color: var(--text-secondary); &:hover { color: var(--accent); } }
+}
+
+// 页内选项卡
+.el-tabs {
+  .el-tabs__item {
+    color: var(--text-secondary);
+    &:hover { color: var(--accent); }
+    &.is-active { color: var(--accent); }
+  }
+  .el-tabs__nav-wrap::after { background-color: var(--border-base); }
+  .el-tabs__active-bar { background-color: var(--accent); }
+}
+
+// 步骤条 / 时间线
+.el-step__title { color: var(--text-secondary); &.is-process { color: var(--text-primary); } &.is-finish { color: var(--accent); } }
+.el-step__description { color: var(--text-tertiary); }
+.el-timeline-item__wrapper { color: var(--text-secondary); }
+.el-timeline-item__timestamp { color: var(--text-tertiary); }
+
+// 折叠面板
+.el-collapse {
+  --el-collapse-header-bg-color: transparent;
+  --el-collapse-content-bg-color: transparent;
+  border-color: var(--border-base);
+  .el-collapse-item__header { color: var(--text-primary); border-bottom-color: var(--border-subtle); }
+  .el-collapse-item__wrap { border-bottom-color: var(--border-subtle); }
+  .el-collapse-item__content { color: var(--text-secondary); }
+}
+
+// 描述列表 / 统计
+.el-descriptions {
+  --el-descriptions-item-bordered-label-background: var(--bg-elevated);
+  .el-descriptions__label { color: var(--text-secondary); }
+  .el-descriptions__content { color: var(--text-primary); }
+  .el-descriptions__body { background: transparent; }
+}
+.el-statistic__head { color: var(--text-tertiary); font-size: $fs-xs; }
+.el-statistic__number { color: var(--text-primary); font-family: var(--font-mono); }
+
+// 日历 / 轮播
+.el-calendar {
+  --el-calendar-bg-color: transparent;
+  background: transparent;
+  .el-calendar__header { color: var(--text-primary); border-bottom-color: var(--border-base); }
+  .el-calendar-table td { border-color: var(--border-subtle); }
+  .el-calendar-day:hover { background: var(--accent-subtle); }
+  .el-calendar-table .is-selected { background: var(--accent-subtle); color: var(--accent); }
+}
+.el-carousel__arrow {
+  background-color: var(--glass-bg-popup);
+  color: var(--text-primary);
+  border: 1px solid var(--glass-border);
+  &:hover { background: var(--accent); color: var(--accent-fg); }
+}
+.el-carousel__indicator.is-active button { background-color: var(--accent); }
+
+// 回顶部（对应 layui fixbar）
+.el-backtop {
+  background-color: var(--glass-bg-popup);
+  color: var(--accent);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-highlight), var(--shadow-md);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  &:hover { background-color: var(--accent); color: var(--accent-fg); }
+}
+
+// 无限加载 / 级联 / 颜色选择 微调
+.el-cascader-panel {
+  .el-cascader-menu { border-right-color: var(--border-subtle); color: var(--text-secondary); }
+}
+.el-color-picker__trigger { border-color: var(--border-base); }
+
+// ── 玻璃效果一键降级（html.no-glass）──────────────────────────────
+// 透明窗口（Tauri 悬浮球/悬浮面板等）必须禁用 backdrop-filter：
+// 透明 WebView2 上玻璃模糊会渲染成方形模糊块。根元素挂 no-glass 即全线实底。
+html.no-glass {
+  .el-dialog,
+  .el-drawer,
+  .el-message,
+  .el-message-box,
+  .el-notification,
+  .el-card,
+  .el-popper.is-light,
+  .el-select__popper,
+  .el-select-dropdown,
+  .el-dropdown__popper,
+  .el-dropdown-menu,
+  .el-popper.el-dropdown__popper,
+  .el-date-editor.el-popper,
+  .el-picker__popper {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+
+  .el-dialog { --el-dialog-bg-color: var(--bg-surface); }
+  .el-drawer { --el-drawer-bg-color: var(--bg-surface); }
+  .el-message { --el-message-bg-color: var(--bg-surface); }
+  .el-message-box { --el-messagebox-bg-color: var(--bg-surface); }
+  .el-notification { --el-notification-bg-color: var(--bg-surface); }
+  .el-card { --el-card-bg-color: var(--bg-surface); }
+
+  .el-popper.is-light,
+  .el-select__popper,
+  .el-select-dropdown,
+  .el-dropdown__popper,
+  .el-dropdown-menu,
+  .el-popper.el-dropdown__popper,
+  .el-date-editor.el-popper,
+  .el-picker__popper {
+    background: var(--bg-surface) !important;
+
+    .el-popper__arrow::before { background: var(--bg-surface) !important; }
+  }
+}
+
+// 主窗口自绘了标题栏（原生装饰已关），webview 顶边就是窗口顶边：
+// EP 通知默认贴视口右上角 16px，正好压住窗口的最大化/关闭键，往下让开一行。
+// 辅助小窗没有窗口键，不加这个偏移。
+html:not(.aux-window) .el-notification {
+  top: calc(var(--chrome-top-height) + 12px);
+}

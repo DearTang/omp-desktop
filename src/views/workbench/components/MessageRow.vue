@@ -1,0 +1,467 @@
+<script setup lang="ts">
+/**
+ * 单条消息行（system / command / user / assistant 四形态 + 轮末小结）。
+ *
+ * 从 TranscriptPane 拆出来的原因： TranscriptPane 的渲染函数直接读了
+ * `message.text`，流式期间每个分片都让**整个消息列表**重建 vnode 再 diff；
+ * 拆成子组件后文本变更只重渲染所在行，其余行 props 引用未变、直接跳过。
+ * 行内的思考折叠、计划卡片等状态也随之内聚为本行私有。
+ */
+import { computed, ref } from 'vue'
+import { useLocale } from '@/composables/useLocale'
+import { MyButton, MyIcon } from '@/components/MyUI'
+import AppImageViewer from '@/components/AppImageViewer.vue'
+import { formatTokenCount } from '@/utils/format'
+import { stripModeDirective } from '@/config/ompPrompts'
+import { formatDurationLong, isPlanMessage, type TurnSummary } from '@/services/omp/turn-stats'
+import { useImageSrcs } from '@/composables/useImageSrcs'
+import type { ChatMessage } from '@/services/omp/transcript'
+import MessageMarkdown from './MessageMarkdown.vue'
+import ToolCard from './ToolCard.vue'
+import ToolGroupRow from './ToolGroupRow.vue'
+import { toolCategoryOf } from '@/services/omp/tool-category'
+import type { ToolCallView } from '@/services/omp/transcript'
+
+
+const props = defineProps<{
+  message: ChatMessage
+  /** 该消息结尾的轮小结（null = 不是挂点） */
+  summary: TurnSummary | null
+  /** 会话是否在流式输出（驱动工具卡时钟与计划按钮禁用） */
+  busy: boolean
+  /** 待确认的计划消息 id（本行命中时展示「执行/调整」按钮） */
+  pendingPlanId: string | null
+  /** 用户问题块挂载回调：父级用它登记锚点，供「历史问题」跳转 */
+  registerQuestion?: (id: string, el: unknown) => void
+  /**
+   * 消息流的「全部展开 / 全部折叠」下压值；null（默认）= 交给每块自己的状态。
+   *
+   * 单向 prop 而非 model：值由消息流统一持有，各行只读。真要让某一行脱离全局
+   * 控制，子组件在自己的切换里把本地强制态置空即可，不必回写父级。
+   */
+  forceExpanded?: boolean | null
+  /**
+   * 老轮次的**工具卡**默认折叠（消息流按「是不是最新一轮」判定）。
+   * 只影响工具卡的初始状态，用户点开一次之后就交给他自己。
+   *
+   * 助手正文不跟着走：正文折叠只看长度阈值（见 MessageMarkdown），
+   * 那条保护对最新一轮同样必要，按轮次放开会把当前正在读的回复撑爆。
+   */
+  collapsedByDefault?: boolean
+  /** 「只看对话」净屏：工具卡整段不渲染（对齐 omp Ctrl+O），思考/正文保留 */
+  hideTools?: boolean
+
+}>()
+
+const emit = defineEmits<{ 'plan-run': []; 'plan-adjust': []; 'open-file': [path: string] }>()
+
+const { t } = useLocale()
+
+/** 本行思考过程展开态（原先是父级的全量 Set，内聚后不再互相影响） */
+const thinkingOpen = ref(false)
+/**
+ * 折叠态思考摘要：首个有内容的行剥掉 Markdown 记号后截断。
+ * 对齐 opencode 的 Thought 标题行——收起时也能知道这段思考在讲什么，
+ * 长会话回看不必逐段展开。
+ */
+const thinkingSummary = computed(() => {
+  const lines = props.message.thinking.split(/\r?\n/)
+  const first = lines.find((line) => line.trim().length > 4) ?? lines[0] ?? ''
+  const clean = first.replace(/^[#>*\-\s]+/, '').trim()
+  if (!clean) return ''
+  // 按码点截断：slice 数的是 UTF-16 码元，emoji/星形符号跨在第 48 位时
+  // 会切出半个代理对（界面显示替换符）。task-hud 的 compact() 同一口径。
+  const chars = Array.from(clean)
+  return chars.length > 48 ? `${chars.slice(0, 48).join('')}…` : clean
+})
+/**
+ * 工具分段：相邻的读类工具（读取/搜索）≥2 个收成组（对齐 omp ReadToolGroup
+ * 与 opencode exploration 组）——调查轮常连发十几个 read/grep，逐卡排列
+ * 会把转录撑成几十屏；非读类与落单的读类保持独立卡片。
+ *
+ * **失败的读类工具不进组**：组头只统计 reads/searches/running，没有失败数，
+ * 组收起时子卡整棵不渲染——收进组里，红框与「输出首行」的错误摘要（本次新增）
+ * 一起消失，与它要解决的「收起态看不出错在哪」正好相反。
+ */
+const toolSegments = computed(() => {
+  const segments: Array<
+    { kind: 'single'; key: string; tool: ToolCallView } | { kind: 'group'; key: string; tools: ToolCallView[] }
+  > = []
+  let run: ToolCallView[] = []
+  const flush = () => {
+    if (run.length >= 2) segments.push({ kind: 'group', key: run[0].id, tools: run })
+    else for (const tool of run) segments.push({ kind: 'single', key: tool.id, tool })
+    run = []
+  }
+  for (const tool of props.message.tools) {
+    const category = toolCategoryOf(tool.name)
+    if ((category === 'read' || category === 'search') && tool.status !== 'error') {
+      run.push(tool)
+      continue
+    }
+    flush()
+    segments.push({ kind: 'single', key: tool.id, tool })
+  }
+  flush()
+  return segments
+})
+
+
+
+/** 图片上下文：blob 目录引导 + URL 解析 + 大图预览态（与 ToolCard 共用同一实现）。
+ *  消息图片是用户/供应商产出的合法外链形态，放行 http(s)。 */
+const {
+  urls: messageImageUrls,
+  previewOpen,
+  previewIndex,
+  openImagePreview,
+} = useImageSrcs(() => props.message.images)
+</script>
+
+<template>
+  <div v-if="props.message.role === 'system'" class="system-line">{{ props.message.text }}</div>
+  <div v-else-if="props.message.role === 'command'" class="command-block">
+    <div v-if="props.message.command" class="command-title">{{ props.message.command }}</div>
+    <pre class="command-output">{{ props.message.text }}</pre>
+  </div>
+  <div
+    v-else-if="props.message.role === 'user'"
+    :ref="(el: unknown) => props.registerQuestion?.(props.message.id, el)"
+    class="user-block"
+  >
+    <span class="user-mark">&gt;</span>
+    <div class="user-main">
+      <div class="user-text">{{ stripModeDirective(props.message.text) }}</div>
+      <div v-if="messageImageUrls.length" class="user-images">
+        <button
+          v-for="(url, index) in messageImageUrls"
+          :key="index"
+          type="button"
+          class="user-image-thumb"
+          :title="t('omp.messageImageZoom')"
+          @click="openImagePreview(index)"
+        >
+          <img :src="url" :alt="t('omp.messageImageAlt')" loading="lazy" />
+        </button>
+      </div>
+    </div>
+    <AppImageViewer
+      v-if="previewOpen && messageImageUrls.length"
+      :urls="messageImageUrls"
+      :initial-index="previewIndex"
+      @close="previewOpen = false"
+    />
+  </div>
+  <div v-else class="assistant-row">
+    <button v-if="props.message.thinking" type="button" class="thinking-block" :class="{ 'is-open': thinkingOpen }" @click="thinkingOpen = !thinkingOpen">
+      <span class="thinking-caret"><MyIcon :name="thinkingOpen ? 'ArrowDown' : 'ArrowRight'" /></span>
+      <MyIcon name="Thinking" class="thinking-icon" />
+      <span class="thinking-label">{{ t('omp.thinkingBlock') }}</span>
+      <span v-if="props.message.streaming && !props.message.text" class="thinking-live">{{ t('omp.thinkingLive') }}</span>
+      <span v-if="!thinkingOpen && thinkingSummary && !(props.message.streaming && !props.message.text)" class="thinking-summary">{{ thinkingSummary }}</span>
+
+    </button>
+    <pre v-if="props.message.thinking && thinkingOpen" class="thinking-body">{{ props.message.thinking }}</pre>
+    <MessageMarkdown
+      v-if="props.message.text"
+      :force="props.forceExpanded"
+      :text="props.message.text"
+      :debounce-ms="props.message.streaming ? 120 : 0"
+      :streaming="props.message.streaming"
+    />
+    <div v-if="props.message.tools.length && !props.hideTools" class="tool-list">
+      <template v-for="segment in toolSegments" :key="segment.key">
+        <ToolCard
+          v-if="segment.kind === 'single'"
+          :tool="segment.tool"
+          :live="props.busy"
+          :force="props.forceExpanded"
+          :default-expanded="!props.collapsedByDefault"
+          @open-file="(path: string) => emit('open-file', path)"
+        />
+        <ToolGroupRow
+          v-else
+          :tools="segment.tools"
+          :live="props.busy"
+          :force="props.forceExpanded"
+          :default-expanded="!props.collapsedByDefault"
+          @open-file="(path: string) => emit('open-file', path)"
+        />
+      </template>
+    </div>
+    <!-- 智能计划：模型主动出的实施计划 → 待确认卡片（确认/回复后按钮消失、徽标保留）。
+         挂在正文**末尾**：计划动辄上百行，按钮顶在开头时正文要滚到底才看得见，
+         确认与否都得先把计划读完才顺手。 -->
+    <div v-if="isPlanMessage(props.message)" class="plan-card" :class="{ 'is-pending': props.pendingPlanId === props.message.id }">
+      <span class="plan-badge">
+        <MyIcon name="Tickets" class="plan-badge-icon" />
+        {{ t('omp.planBadge') }}
+      </span>
+      <template v-if="props.pendingPlanId === props.message.id">
+        <MyButton size="small" variant="primary" :disabled="props.busy" @click="emit('plan-run')">
+          {{ t('omp.planRun') }}
+        </MyButton>
+        <MyButton size="small" variant="secondary" outline :disabled="props.busy" @click="emit('plan-adjust')">
+          {{ t('omp.planAdjust') }}
+        </MyButton>
+      </template>
+    </div>
+  </div>
+  <!-- 每问小结：该问题完成后的 token 消耗与耗时（进行中黄色实时计时，完成绿色） -->
+  <div v-if="props.summary" class="turn-summary" :class="{ 'is-running': props.summary.running }">
+    <span v-if="props.summary.tokens !== null" class="turn-chip">
+      <MyIcon name="DataLine" class="turn-chip-icon" />
+      {{ t('omp.turnTokens', { n: formatTokenCount(props.summary.tokens) }) }}
+    </span>
+    <span class="turn-chip">
+      <MyIcon name="Clock" class="turn-chip-icon" />
+      {{ t('omp.turnElapsed', { time: formatDurationLong(props.summary.durationMs, t) }) }}
+    </span>
+  </div>
+</template>
+
+<style scoped lang="scss">
+.system-line {
+  align-self: center;
+  max-width: 80%;
+  padding: $space-1 $space-3;
+  border-radius: $radius-md;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+  text-align: center;
+}
+
+/* 本地斜杠命令输出：等宽原样呈现，贴近 omp 终端观感 */
+.command-block {
+  align-self: stretch;
+  max-width: 92%;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-md;
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+
+.command-title {
+  padding: $space-1 $space-3;
+  border-bottom: 1px solid var(--border-subtle);
+  font-family: $font-mono;
+  font-size: $fs-xs;
+  color: var(--text-secondary);
+}
+
+.command-output {
+  margin: 0;
+  padding: $space-2 $space-3;
+  font-family: $font-mono;
+  font-size: $fs-xs;
+  line-height: 1.6;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+/* 用户消息：CLI 式 > 引导 + 左侧强调竖线，全宽可读（不再用右对齐气泡） */
+.user-block {
+  display: flex;
+  align-items: baseline;
+  gap: $space-2;
+  padding: $space-2 $space-3;
+  border-left: 2px solid var(--accent);
+  border-radius: 0 $radius-md $radius-md 0;
+  background: var(--accent-subtle);
+}
+
+.user-mark {
+  flex-shrink: 0;
+  font-family: $font-mono;
+  font-size: $fs-sm;
+  line-height: 1.6;
+  color: var(--accent);
+}
+
+/* 正文与图片列：图片跟在提问正文下面（user-block 是行式 flex，这里收拢成一列） */
+.user-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: $space-1;
+}
+
+.user-text {
+  min-width: 0;
+  color: var(--text-primary);
+  /* 与助手正文同号（ZCode text-ui-base 14px）：提问和回答连着读，尺寸跳档会割裂 */
+  font-size: $fs-md;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* 用户消息图片：缩略图等比收进 240×150，点击进大图预览（AppImageViewer，按应用窗口适配，Esc/关闭按钮/点空白处均可退出） */
+.user-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: $space-2;
+}
+
+.user-image-thumb {
+  display: block;
+  padding: 2px;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-sm;
+  background: var(--bg-surface);
+  cursor: zoom-in;
+
+  img {
+    display: block;
+    max-width: 240px;
+    max-height: 150px;
+    object-fit: contain;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+}
+
+/* 助手回复：纯文本流，无边框无气泡，占满可用宽度 */
+.assistant-row {
+  display: flex;
+  flex-direction: column;
+  gap: $space-2;
+}
+
+/* 智能计划卡片：出计划消息的头部徽标；待确认态高亮并挂操作按钮 */
+.plan-card {
+  display: inline-flex;
+  align-items: center;
+  gap: $space-2;
+  align-self: flex-start;
+  padding: $space-1 $space-2;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-md;
+  background: var(--bg-elevated);
+  font-size: $fs-xs;
+
+  &.is-pending {
+    border-color: var(--accent);
+    background: var(--accent-subtle);
+  }
+}
+
+.plan-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: $space-1;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.plan-badge-icon {
+  font-size: 13px;
+}
+
+/* 思考过程：暗灰单行折叠（ZCode 式），正文等宽暗色 */
+.thinking-block {
+  display: inline-flex;
+  align-items: center;
+  gap: $space-2;
+  align-self: flex-start;
+  padding: 2px $space-2;
+  border: none;
+  border-radius: $radius-sm;
+  background: transparent;
+  font-size: $fs-xs;
+  color: var(--text-disabled);
+  cursor: pointer;
+
+  &:hover {
+    color: var(--text-tertiary);
+    background: var(--bg-surface);
+  }
+}
+
+.thinking-caret {
+  display: inline-flex;
+  font-size: 12px;
+}
+
+.thinking-icon {
+  display: inline-flex;
+  font-size: 14px;
+}
+
+.thinking-label {
+  font-weight: 500;
+}
+.thinking-summary {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-tertiary);
+  font-weight: 400;
+}
+
+
+.thinking-live {
+  color: var(--warning);
+}
+
+.thinking-body {
+  margin: 0;
+  padding: $space-2 $space-3;
+  border-left: 2px solid var(--border-subtle);
+  font-family: $font-mono;
+  font-size: $fs-xs;
+  line-height: 1.7;
+  color: var(--text-tertiary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+/* 每问小结：Tokens / 耗时 两枚胶囊，挂在每轮最后一条消息下方（靠左、贴紧上文） */
+.turn-summary {
+  display: flex;
+  justify-content: flex-start;
+  gap: $space-2;
+  /* 消息列表行距是 $space-4：往上收一点，小结贴住内容，不像单独一行漂在右边 */
+  margin-top: -$space-3;
+}
+
+.turn-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: $space-1;
+  padding: 2px $space-2;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-full;
+  background: var(--bg-surface);
+  font-family: $font-mono;
+  font-size: 10px;
+  color: var(--text-secondary);
+
+  .is-running & {
+    border-color: var(--warning);
+    color: var(--warning);
+  }
+}
+
+.turn-chip-icon {
+  font-size: 11px;
+}
+
+
+.tool-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+</style>

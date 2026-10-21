@@ -1,0 +1,1919 @@
+/**
+ * 中转服务的协议集成测试。
+ *
+ * 真的把 relay 起起来，真的开 WebSocket 真的收发帧 —— 协议错位（字段名、
+ * 判别值、配对顺序）只有跑起来才看得见，字面量断言看不见。
+ *
+ * 跑：node --test relay.test.mjs
+ */
+import { test, before, after, describe } from 'node:test'
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { EnrollKeyTable, hashKey } from './enroll-keys.mjs'
+import { WebSocket } from 'ws'
+
+const HERE = fileURLToPath(new URL('.', import.meta.url))
+const SECRET = 'test-enroll-key'
+const PORT = 18787
+const DEVICES_FILE = join(tmpdir(), `omp-relay-test-devices-${process.pid}.json`)
+
+let child
+
+/**
+ * 起一个隔离的 relay 进程。`overrides` 用来改端口/设备表/限流阈值——
+ * 限流相关的用例需要一个阈值很小的实例，否则要么触发不了、要么把
+ * 跑在同一实例上的其它用例一起限掉。
+ */
+async function startRelay(port, overrides = {}) {
+  // 预置的设备表不能被清掉——测试要先写好设备表再起进程
+  const preset = overrides.DEVICES_FILE
+  const devicesFile = preset ?? join(tmpdir(), `omp-relay-devices-${port}.json`)
+  if (!preset) rmSync(devicesFile, { force: true })
+  // 码表同样按实例隔离：默认路径是共享的，多实例会互相污染
+  // 「有没有启用中的码」这个判据（测试里有一例正是要验它为空）
+  const presetKeys = overrides.ENROLL_KEYS_FILE
+  const keysFile = presetKeys ?? join(tmpdir(), `omp-relay-keys-${port}.json`)
+  if (!presetKeys) rmSync(keysFile, { force: true })
+  const proc = spawn(process.execPath, [join(HERE, 'relay.mjs')], {
+    env: {
+      ...process.env,
+      PORT: String(port),
+      HOST: '127.0.0.1',
+      // 故意带尾随空格：CMD 的 `set X=v && node a.mjs` 就是把值设成 "v "，
+      // .env 与 systemd Environment 行同样容易手抖多敲。全套用例都跑在这个
+      // 实例上，env 解析一坏就整片红。
+      DEVICE_SECRET: `${SECRET} `,
+      PUBLIC_URL: `http://127.0.0.1:${port} `,
+      PUBLIC_DIR: join(HERE, 'public'),
+      DEVICES_FILE: devicesFile,
+      ENROLL_KEYS_FILE: keysFile,
+      LOG_LEVEL: 'silent',
+      ...overrides,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  const stderr = []
+  proc.stderr.on('data', (chunk) => stderr.push(chunk.toString()))
+  // 等端口就绪：轮询 /healthz 而不是死等固定毫秒数。
+  // 顺手盯着 stderr：子进程崩了的话这里能直接看到堆栈，
+  // 否则表现只是一堆 ECONNREFUSED，排查起来毫无线索。
+  for (let i = 0; i < 60; i += 1) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/healthz`)
+      if (res.ok) return { proc, port, devicesFile, stderr }
+    } catch {
+      /* 还没起来 */
+    }
+    if (proc.exitCode !== null) {
+      throw new Error(`relay 启动即退出（端口 ${port}）：${stderr.join('')}`)
+    }
+    await new Promise((r) => setTimeout(r, 100))
+  }
+  proc.kill()
+  throw new Error(`relay 启动超时（端口 ${port}）${stderr.join('')}`)
+}
+
+/**
+ * 经 `sh` 载入 .env 再启动 relay —— 复刻真实的部署形态。
+ *
+ * 为什么必须有这个：部署上跑的是 `./run.sh`，里面 `. ./.env`，
+ * 一切配置都过一遍 shell 的变量展开。直接 spawn 传环境变量的测试
+ * 完全绕过这一层，于是 shell 层的问题（`$` 被吃掉）永远测不出来。
+ *
+ * `hashFile` 给定时走 ADMIN_PASSWORD_FILE，否则只靠 .env 里的环境变量。
+ */
+async function startRelayViaShell(port, dir, hashFile, allowCidr = '127.0.0.0/8') {
+  // 路径一律单引号包起来：Windows 的临时目录是 C:\Users\...，反斜杠会被
+  // sh 当转义符，吃掉后半截——症状是「文件明明在那儿，relay 却说没配」。
+  const q = (value) => `'${String(value).replace(/'/g, `'\\''`)}'`
+  const lines = [
+    'set -a',
+    `. ${q(join(dir, '.env'))}`,
+    'set +a',
+    hashFile ? `export ADMIN_PASSWORD_FILE=${q(hashFile)}` : '',
+    `export PORT=${port}`,
+    'export HOST=127.0.0.1',
+    `export PUBLIC_DIR=${q(join(HERE, 'public'))}`,
+    `export DEVICES_FILE=${q(join(dir, 'devices.json'))}`,
+    `export ENROLL_KEYS_FILE=${q(join(dir, 'keys.json'))}`,
+    'export LOG_LEVEL=silent',
+    `export ADMIN_ALLOW_CIDR=${q(allowCidr)}`,
+    `exec ${q(process.execPath)} ${q(join(HERE, 'relay.mjs'))}`,
+  ].filter(Boolean)
+
+  const proc = spawn('sh', ['-c', lines.join('\n')], {
+    env: { PATH: process.env.PATH, HOME: process.env.HOME },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  const stderr = []
+  proc.stderr.on('data', (chunk) => stderr.push(chunk.toString()))
+  for (let i = 0; i < 60; i += 1) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/healthz`)
+      if (res.ok) return { proc, port }
+    } catch {
+      /* 还没起来 */
+    }
+    if (proc.exitCode !== null) throw new Error(`relay 启动即退出：${stderr.join('')}`)
+    await new Promise((r) => setTimeout(r, 100))
+  }
+  proc.kill()
+  throw new Error(`relay 启动超时（端口 ${port}）${stderr.join('')}`)
+}
+
+/**
+ * 主实例。限流阈值放得很宽松：所有用例都来自 127.0.0.1，
+ * 用默认的 60 次/分钟会把整片测试自己限掉。
+ */
+before(async () => {
+  child = await startRelay(PORT, {
+    CONNECT_PER_MIN: '5000',
+    ROOM_CREATE_PER_MIN: '5000',
+    CODE_ATTEMPT_PER_MIN: '5000',
+    // 注册限流同样要放宽：所有用例都来自 127.0.0.1，默认的 5 次/分钟
+    // 会让第二个用例之后的注册全被限掉，后面一片红。
+    ENROLL_ATTEMPT_PER_MIN: '5000',
+    MAX_ROOMS: '500',
+    // 每个用例都用全新设备（见 connectDevice）：设备表上限必须随之放开
+    MAX_DEVICES: '500',
+  })
+})
+
+after(() => {
+  child?.proc.kill()
+  rmSync(DEVICES_FILE, { force: true })
+  rmSync(child?.devicesFile ?? '', { force: true })
+})
+
+/** 开一条连接并收集收到的帧 */
+function connect(port = PORT) {
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`)
+  const frames = []
+  const waiters = []
+  socket.on('message', (raw) => {
+    const frame = JSON.parse(raw.toString())
+    frames.push(frame)
+    for (let i = waiters.length - 1; i >= 0; i -= 1) {
+      const waiter = waiters[i]
+      if (!waiter.match(frame)) continue
+      waiter.resolve(frame)
+      // 等「第 n 个」的 waiter 每来一帧都要被叫一次，它自己决定何时退场；
+      // 普通 waiter 命中即摘除。
+      if (waiter.sticky) {
+        if (waiter.retired) waiters.splice(i, 1)
+      } else {
+        waiters.splice(i, 1)
+      }
+    }
+  })
+  return {
+    socket,
+    frames,
+    send: (obj) => socket.send(JSON.stringify(obj)),
+    /**
+     * 等一帧满足条件的帧。
+     *
+     * 只看「调用之后」到达的帧：直接扫全部历史会把上一轮收过的同形状帧
+     * 再返回一次，循环三次却一次都没等到锁定，看起来像「没锁定」。
+     */
+    wait(match, timeoutMs = 3000) {
+      const from = frames.length
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('等待帧超时')), timeoutMs)
+        const settle = (f) => {
+          clearTimeout(timer)
+          resolve(f)
+        }
+        const hit = frames.slice(from).find(match)
+        if (hit) return settle(hit)
+        waiters.push({ match: (f) => frames.indexOf(f) >= from && match(f), resolve: settle })
+      })
+    },
+    /**
+     * 等第 n 个（1 起）满足条件的帧。
+     *
+     * 必须挂成 sticky：命中一次就摘除的 waiter 只会收到第 1 帧，
+     * 后面第 2、3 帧全部丢失，等第 3 个时永远超时。
+     * 换钥、建房这类场景会出现同形状的第 2 帧，只看「有没有」也会永远
+     * 拿到第一帧——那是测试自身的竞态，会把「没换」误判成「换了」。
+     */
+    waitNth(match, n, timeoutMs = 3000) {
+      return new Promise((resolve, reject) => {
+        const waiter = { match, resolve: null, sticky: true, retired: false }
+        const timer = setTimeout(() => {
+          waiter.retired = true
+          const at = waiters.indexOf(waiter)
+          if (at >= 0) waiters.splice(at, 1)
+          reject(new Error(`等待第 ${n} 个匹配帧超时（实收 ${frames.map((f) => f.t).join(',')}）`))
+        }, timeoutMs)
+        let seen = 0
+        waiter.resolve = () => {
+          seen += 1
+          if (seen < n) return
+          clearTimeout(timer)
+          waiter.retired = true
+          resolve(frames.filter(match).at(-1))
+        }
+        // 调用之前就已经到的帧也算数
+        for (const f of frames) if (match(f)) waiter.resolve(f)
+        if (!waiter.retired) waiters.push(waiter)
+      })
+    },
+    open: () =>
+      new Promise((resolve, reject) => {
+        socket.once('open', resolve)
+        socket.once('error', reject)
+      }),
+  }
+}
+
+const isHelloOk = (f) => f.t === 'hello_ok'
+const isRoom = (f) => f.t === 'room'
+
+/**
+ * 已注册设备的密钥缓存。
+ *
+ * 第一个用例用注册码换密钥，之后的用例都走快路径——这正是协议设计的意图，
+ * 让「注册码不再上网线」这件事在测试里也成立。
+ */
+const enrolled = new Map()
+
+/** 发一帧 hello 并等结果。返回 { conn, hello } 或 { conn, error }。 */
+async function handshake(frame, port = PORT) {
+  const conn = connect(port)
+  await conn.open()
+  conn.send(frame)
+  const reply = await conn.wait((f) => f.t === 'hello_ok' || f.t === 'error')
+  return { conn, reply }
+}
+
+let deviceSeq = 0
+
+/**
+ * 连一台设备。默认每台都是**全新 id**：断线保房后房间跨连接存活，
+ * 共享 id 会让后面的用例复用前面留下的房间（带着旧验证码计数、旧
+ * 手机连接与旧 tabs），状态全串。要测「重连复用」就显式传同一个
+ * deviceId —— 本文件里所有显式 id 的用例都是这个目的。
+ */
+async function connectDevice({ deviceId, port = PORT } = {}) {
+  const id = deviceId ?? `dev-t${(deviceSeq += 1)}`
+  const known = enrolled.get(port)?.get(id)
+  const frame = { t: 'hello', device_id: id, protocol: 2, meta: 'test' }
+  if (known) frame.key = known
+  else frame.enroll = SECRET
+  const { conn, reply } = await handshake(frame, port)
+  if (reply.t === 'hello_ok' && reply.device_key) {
+    if (!enrolled.has(port)) enrolled.set(port, new Map())
+    enrolled.get(port).set(id, reply.device_key)
+  }
+  return conn
+}
+
+/** 开一个房间；code 省略即「不需要二次确认」 */
+async function openRoom(device, { code, viewOnly = false } = {}) {
+  device.send({ t: 'room_create', view_only: viewOnly, ...(code ? { code } : {}) })
+  const frame = await device.wait(isRoom)
+  return frame.link
+}
+
+/**
+ * 连手机。`code` 非空即 hello 自带验证码（手机端记住码后的重连路径），
+ * `port` 用于多实例场景（限流/容量用例各自起一个中转）。
+ */
+async function connectPhone(room, key, { code, port = PORT } = {}) {
+  const phone = connect(port)
+  await phone.open()
+  phone.send({
+    t: 'hello',
+    role: 'phone',
+    room,
+    key,
+    protocol: 2,
+    ...(code ? { code } : {}),
+  })
+  return phone
+}
+
+/* ---------------- 凭据分层 ---------------- */
+
+test('未注册设备拿注册码换一枚属于自己的设备密钥', async () => {
+  const { conn, reply } = await handshake({
+    t: 'hello',
+    device_id: 'dev-new',
+    protocol: 2,
+    enroll: SECRET,
+    meta: 'test',
+  })
+  assert.equal(reply.t, 'hello_ok')
+  assert.equal(reply.enrolled, true)
+  assert.ok(reply.device_key, '注册后必须回一枚设备密钥')
+  assert.ok(reply.key_expires_at > Date.now(), '必须带上设备密钥的到期时间')
+  // 注册码本身绝不能回显
+  assert.notEqual(reply.device_key, SECRET)
+  assert.equal(JSON.stringify(reply).includes(SECRET), false, '响应里不该出现注册码')
+  conn.socket.close()
+})
+
+test('注册码错误被拒', async () => {
+  const { reply } = await handshake({
+    t: 'hello',
+    device_id: 'dev-bad-enroll',
+    protocol: 2,
+    enroll: 'not-the-key',
+    meta: '',
+  })
+  assert.equal(reply.t, 'error')
+  assert.equal(reply.code, 'bad_enroll')
+})
+
+/* ---------------- 注册码多码化 ---------------- */
+
+/**
+ * 多码隔离：每把码限死台数。
+ *
+ * 这组是本次改造的核心断言——单码时代「一把泄露全场沦陷」，现在必须能
+ * 做到「A 的码只能带进 3 台，且用别的码注册不了」。
+ */
+describe('注册码按人分配', () => {
+  let keysFile
+  let relay
+  // 李四那把码：id 与明文都要跨用例共享。用闭包变量而不是 this ——
+  // describe 回调里的 this 指向的不是同一个对象，各用例读到 undefined 是必然的
+  let bob
+
+  before(async () => {
+    keysFile = join(tmpdir(), `omp-relay-multikey-${process.pid}.json`)
+    rmSync(keysFile, { force: true })
+    // 码表必须在 relay **启动前**建好：relay 启动时把表读进内存，
+    // 之后测试侧再改文件它看不见。要模拟「运行中新增一把码」，
+    // 正确做法是重启 relay（面板改码走的是进程内同一个实例）。
+    const seed = new EnrollKeyTable(keysFile, () => {})
+    seed.importExisting('张三', hashKey(SECRET))
+    const created = seed.create('李四')
+    bob = { id: created.id, secret: created.secret }
+
+    relay = await startRelay(PORT + 15, {
+      DEVICE_SECRET: '',
+      ENROLL_KEYS_FILE: keysFile,
+      CONNECT_PER_MIN: '5000',
+      ENROLL_ATTEMPT_PER_MIN: '5000',
+    })
+  })
+
+  after(() => {
+    relay.proc.kill()
+    rmSync(keysFile, { force: true })
+  })
+
+  test('带 enroll_id 时只认那把码，换一把就注册不了', async () => {
+    const wrong = await handshake(
+      { t: 'hello', device_id: 'm-1', protocol: 2, enroll: bob.secret, enroll_id: 'omp-does-not-exist', meta: '' },
+      PORT + 15,
+    )
+    assert.equal(wrong.reply.t, 'error')
+    assert.equal(wrong.reply.code, 'enroll_code_not_found')
+    wrong.conn.socket.close()
+
+    const right = await handshake(
+      { t: 'hello', device_id: 'm-1', protocol: 2, enroll: bob.secret, enroll_id: bob.id, meta: '' },
+      PORT + 15,
+    )
+    assert.equal(right.reply.t, 'hello_ok')
+    right.conn.socket.close()
+  })
+
+  test('编号存在但明文输错：mismatch，不是 not_found', async () => {
+    const { conn, reply } = await handshake(
+      { t: 'hello', device_id: 'm-2', protocol: 2, enroll: 'wrong-secret', enroll_id: bob.id, meta: '' },
+      PORT + 15,
+    )
+    assert.equal(reply.code, 'bad_enroll')
+    conn.socket.close()
+  })
+
+  /**
+   * enroll_id 的真正价值在这一条：明文对得上**另一把**启用中的码时，
+   * 带编号就必须拒。不带编号的老客户端会通过（逐个比对命中那把），
+   * 所以这条也顺带钉住了「编号收紧了校验范围」这个语义变化。
+   */
+  test('明文属于另一把启用中的码：带编号拒，不带编号的老客户端过', async () => {
+    const scoped = await handshake(
+      // SECRET 是张三那把码的明文，却报李四的编号
+      { t: 'hello', device_id: 'm-2b', protocol: 2, enroll: SECRET, enroll_id: bob.id, meta: '' },
+      PORT + 15,
+    )
+    assert.equal(scoped.reply.t, 'error')
+    assert.equal(scoped.reply.code, 'bad_enroll')
+    scoped.conn.socket.close()
+
+    const legacy = await handshake(
+      { t: 'hello', device_id: 'm-2c', protocol: 2, enroll: SECRET, meta: '' },
+      PORT + 15,
+    )
+    assert.equal(legacy.reply.t, 'hello_ok')
+    legacy.conn.socket.close()
+  })
+
+  /**
+   * 停用 / 台数上限 / 吊销这三组都要求 relay 进程**持有**那张码表，
+   * 所以各自起独立实例并预置表——共用一个实例的话，测试侧改文件而
+   * relay 内存不刷新，验的就不是生产真实路径了。
+   */
+  async function withKeyTable(seedFn, body) {
+    const file = join(tmpdir(), `omp-relay-mk-${Math.random().toString(36).slice(2)}-${process.pid}.json`)
+    const seed = new EnrollKeyTable(file, () => {})
+    const ctx = seedFn(seed)
+    const instance = await startRelay(PORT + 16, {
+      DEVICE_SECRET: '',
+      ENROLL_KEYS_FILE: file,
+      CONNECT_PER_MIN: '5000',
+      ENROLL_ATTEMPT_PER_MIN: '5000',
+    })
+    try {
+      await body(PORT + 16, ctx)
+    } finally {
+      instance.proc.kill()
+      rmSync(file, { force: true })
+    }
+  }
+
+  test('停用的码：明确回 disabled 而不是笼统的「注册码不正确」', async () => {
+    await withKeyTable(
+      (seed) => {
+        const created = seed.create('已停用')
+        seed.update(created.id, { disabled: true })
+        return created
+      },
+      async (port, created) => {
+        const { conn, reply } = await handshake(
+          { t: 'hello', device_id: 'm-3', protocol: 2, enroll: created.secret, enroll_id: created.id, meta: '' },
+          port,
+        )
+        assert.equal(reply.code, 'enroll_code_disabled')
+        conn.socket.close()
+      },
+    )
+  })
+
+  test('台数满了：第三台被拒，且报 full', async () => {
+    await withKeyTable(
+      (seed) => seed.create('限额 2 台', 2),
+      async (port, limited) => {
+        for (const id of ['lim-1', 'lim-2']) {
+          const ok = await handshake(
+            { t: 'hello', device_id: id, protocol: 2, enroll: limited.secret, enroll_id: limited.id, meta: '' },
+            port,
+          )
+          assert.equal(ok.reply.t, 'hello_ok', `第 ${id} 台应当注册成功`)
+          ok.conn.socket.close()
+        }
+        const over = await handshake(
+          { t: 'hello', device_id: 'lim-3', protocol: 2, enroll: limited.secret, enroll_id: limited.id, meta: '' },
+          port,
+        )
+        assert.equal(over.reply.code, 'enroll_code_full')
+        over.conn.socket.close()
+      },
+    )
+  })
+
+  test('老客户端不带 enroll_id：仍能在启用码里逐个比对通过', async () => {
+    // 这是迁移不炸的关键：老版本桌面端完全不知道 enroll_id 是什么
+    const legacy = await handshake(
+      { t: 'hello', device_id: 'legacy-1', protocol: 2, enroll: SECRET, meta: '' },
+      PORT + 15,
+    )
+    assert.equal(legacy.reply.t, 'hello_ok')
+    legacy.conn.socket.close()
+  })
+
+  test('吊销一把码：已注册设备照常，吊销后新设备进不来', async () => {
+    await withKeyTable(
+      (seed) => seed.create('临时'),
+      async (port, temp) => {
+        const first = await handshake(
+          { t: 'hello', device_id: 'tmp-1', protocol: 2, enroll: temp.secret, enroll_id: temp.id, meta: '' },
+          port,
+        )
+        assert.equal(first.reply.t, 'hello_ok')
+        const issuedKey = first.reply.device_key
+        first.conn.socket.close()
+
+        // 吊销只挡新设备：已注册那台拿自己的设备密钥回来
+        const back = await handshake(
+          { t: 'hello', device_id: 'tmp-1', protocol: 2, key: issuedKey, meta: '' },
+          port,
+        )
+        assert.equal(back.reply.t, 'hello_ok')
+        back.conn.socket.close()
+
+        // 用一个「表里没有这把码」的实例验证：relay 启动时这张表就没它
+        const file2 = join(tmpdir(), `omp-relay-revoked-${Math.random().toString(36).slice(2)}-${process.pid}.json`)
+        const seed2 = new EnrollKeyTable(file2, () => {})
+        seed2.importExisting('别的码', hashKey(SECRET))
+        const instance2 = await startRelay(PORT + 17, {
+          DEVICE_SECRET: '',
+          ENROLL_KEYS_FILE: file2,
+          CONNECT_PER_MIN: '5000',
+        })
+        try {
+          const fresh = await handshake(
+            { t: 'hello', device_id: 'tmp-2', protocol: 2, enroll: temp.secret, enroll_id: temp.id, meta: '' },
+            PORT + 17,
+          )
+          assert.equal(fresh.reply.code, 'enroll_code_not_found')
+          fresh.conn.socket.close()
+        } finally {
+          instance2.proc.kill()
+          rmSync(file2, { force: true })
+        }
+      },
+    )
+  })
+
+  test('list 永不回显明文', () => {
+    const table = new EnrollKeyTable(keysFile, () => {})
+    const text = JSON.stringify(table.list())
+    assert.equal(text.includes(SECRET), false, '码表接口绝不能带明文')
+    assert.equal(text.includes(bob.secret), false, '码表接口绝不能带明文')
+  })
+})
+
+/* ---------------- 管理面板 ---------------- */
+
+describe('管理面板', () => {
+  const ADMIN_PASSWORD = 'panel-secret-2026'
+  let keysFile
+  let devicesFile
+  let relay
+  let base
+  // 会话 cookie 与刚生成的码：跨用例共享。用闭包变量而不是 this ——
+  // describe 回调里的 this 不是同一个对象，各用例读到 undefined 是必然的
+  let cookie
+  let createdId
+
+  before(async () => {
+    keysFile = join(tmpdir(), `omp-relay-admin-keys-${process.pid}.json`)
+    devicesFile = join(tmpdir(), `omp-relay-admin-dev-${process.pid}.json`)
+    rmSync(keysFile, { force: true })
+    rmSync(devicesFile, { force: true })
+    relay = await startRelay(PORT + 18, {
+      DEVICE_SECRET: '',
+      ENROLL_KEYS_FILE: keysFile,
+      DEVICES_FILE: devicesFile,
+      // 口令用同一套 scrypt 存哈希：面板拿到的是哈希，不是明文
+      ADMIN_PASSWORD_HASH: hashKey(ADMIN_PASSWORD),
+      ADMIN_ALLOW_CIDR: '192.168.1.0/24',
+      CONNECT_PER_MIN: '5000',
+    })
+    base = `http://127.0.0.1:${PORT + 18}`
+  })
+
+  after(() => {
+    relay.proc.kill()
+    rmSync(keysFile, { force: true })
+    rmSync(devicesFile, { force: true })
+  })
+
+  test('网段不在白名单：连 404 都拿不到（不是 401）', async () => {
+    // 从 127.0.0.1 直连，白名单只放行 192.168.1.0/24 ——
+    // 探测器应当完全看不出这里有个面板
+    const res = await fetch(`${base}/admin/api/codes`)
+    assert.equal(res.status, 404)
+  })
+
+  test('没设口令时面板完全不可用（404）', async () => {
+    const file = join(tmpdir(), `omp-relay-noadmin-${process.pid}.json`)
+    const instance = await startRelay(PORT + 20, {
+      DEVICE_SECRET: '',
+      ENROLL_KEYS_FILE: file,
+      DEVICES_FILE: join(tmpdir(), `omp-relay-noadmin-dev-${process.pid}.json`),
+      ADMIN_PASSWORD_HASH: '',
+      ADMIN_ALLOW_CIDR: '127.0.0.0/8',
+    })
+    try {
+      const res = await fetch(`http://127.0.0.1:${PORT + 20}/admin/api/codes`)
+      assert.equal(res.status, 404)
+    } finally {
+      instance.proc.kill()
+      rmSync(file, { force: true })
+    }
+  })
+
+  /**
+   * 回归：scrypt 哈希里的 `$` 会被 `sh` 展开掉。
+   *
+   * 踩过的坑：`.env` 里写 `ADMIN_PASSWORD_HASH="scrypt$盐$派生"`，
+   * dash（多数发行版的 /bin/sh）连双引号内的 `$` 也会做变量展开，
+   * 结果哈希变成 `scrypt盐派生` 的残值，于是**任何口令都是 bad_password**，
+   * 而 relay 日志里什么异常都没有。
+   *
+   * 这条用例刻意让 relay 经由 `sh -c` 载入 .env——直接 spawn 传环境变量
+   * 绕过 shell，正是这个 bug 能一路躲过测试的原因。
+   */
+  test('经 shell 载入 .env：哈希只能走文件，环境变量那条路会被 $ 吃掉', async () => {
+    const dir = join(tmpdir(), `omp-relay-shellpw-${process.pid}`)
+    mkdirSync(dir, { recursive: true })
+    const envFile = join(dir, '.env')
+    const pwFile = join(dir, 'admin-hash')
+    const hash = hashKey(ADMIN_PASSWORD)
+    // 双引号包起来——这正是部署者会写的写法，也是看起来「应该安全」的写法
+    writeFileSync(envFile, `ADMIN_PASSWORD_HASH="${hash}"\n`)
+    writeFileSync(pwFile, `${hash}\n`)
+
+    const login = async (port) => {
+      const res = await fetch(`http://127.0.0.1:${port}/admin/api/login`, {
+        method: 'POST',
+        headers: { 'x-real-ip': '192.168.1.50', 'content-type': 'application/json' },
+        body: JSON.stringify({ password: ADMIN_PASSWORD }),
+      })
+      return { status: res.status, body: await res.json() }
+    }
+
+    // 白名单要和下面请求头里的 x-real-ip 对上。helper 起在 127.0.0.1，
+    // 而用例伪装成 192.168.1.50——两者不一致时拿到的是 404「not found」，
+    // 长得和「没配口令」一模一样，很容易查错方向。
+    const viaFile = await startRelayViaShell(PORT + 21, dir, pwFile, '192.168.1.0/24,127.0.0.0/8')
+    try {
+      const { status, body } = await login(PORT + 21)
+      assert.equal(body.ok, true, `走文件应当登录成功，实际 [${status}] ${JSON.stringify(body)}`)
+    } finally {
+      viaFile.proc.kill()
+    }
+
+    // 反证：同一条路径换成环境变量，sh 会把 $ 展开掉 → 哈希成残值 → 永远登不上。
+    // 这不是「以后要修的 bug」，是这个 bug 存在过的证据；删掉它就等于把这个坑
+    // 的成因从测试里抹掉，下一个人还会照着 README 写 .env 然后卡在这里。
+    const viaEnv = await startRelayViaShell(PORT + 24, dir, null, '192.168.1.0/24,127.0.0.0/8')
+    try {
+      const { status, body } = await login(PORT + 24)
+      assert.equal(status, 401, 'sh 展开 $ 之后哈希对不上，必须是 401')
+      assert.equal(body.error, 'bad_password')
+    } finally {
+      viaEnv.proc.kill()
+    }
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  test('放行网段内：未登录时接口 401，登录成功拿到 cookie', async () => {
+    const unauthed = await fetch(`${base}/admin/api/codes`, {
+      headers: { 'x-real-ip': '192.168.1.50' },
+    })
+    assert.equal(unauthed.status, 401, '未登录应当是 401')
+
+    const bad = await fetch(`${base}/admin/api/login`, {
+      method: 'POST',
+      headers: { 'x-real-ip': '192.168.1.50', 'content-type': 'application/json' },
+      body: JSON.stringify({ password: 'wrong' }),
+    })
+    assert.equal(bad.status, 401)
+    assert.equal((await bad.json()).error, 'bad_password')
+
+    const ok = await fetch(`${base}/admin/api/login`, {
+      method: 'POST',
+      headers: { 'x-real-ip': '192.168.1.50', 'content-type': 'application/json' },
+      body: JSON.stringify({ password: ADMIN_PASSWORD }),
+    })
+    assert.equal(ok.status, 200)
+    const setCookie = ok.headers.get('set-cookie')
+    assert.ok(setCookie.includes('HttpOnly'), 'cookie 必须是 HttpOnly')
+    assert.ok(setCookie.includes('SameSite=Strict'), 'cookie 必须 SameSite=Strict')
+    cookie = setCookie.split(';')[0]
+  })
+
+  test('生成一把码：明文只出现这一次，之后列不出来', async () => {
+    const created = await fetch(`${base}/admin/api/codes`, {
+      method: 'POST',
+      headers: { cookie, 'x-real-ip': '192.168.1.50', 'content-type': 'application/json' },
+      body: JSON.stringify({ label: '王五', maxDevices: 5 }),
+    })
+    assert.equal(created.status, 201)
+    const payload = await created.json()
+    assert.ok(payload.secret, '生成时必须回一次明文')
+    assert.equal(payload.label, '王五')
+    assert.equal(payload.maxDevices, 5)
+    createdId = payload.id
+
+    const again = await fetch(`${base}/admin/api/codes`, {
+      headers: { cookie, 'x-real-ip': '192.168.1.50' },
+    })
+    assert.equal((await again.text()).includes(payload.secret), false, '列表绝不能回显明文')
+  })
+
+  test('改上限 / 吊销即时生效', async () => {
+    const patched = await fetch(`${base}/admin/api/codes/${createdId}`, {
+      method: 'PATCH',
+      headers: { cookie, 'x-real-ip': '192.168.1.50', 'content-type': 'application/json' },
+      body: JSON.stringify({ maxDevices: 2 }),
+    })
+    assert.equal(patched.status, 200)
+    assert.equal((await patched.json()).key.maxDevices, 2)
+
+    const revoked = await fetch(`${base}/admin/api/codes/${createdId}`, {
+      method: 'DELETE',
+      headers: { cookie, 'x-real-ip': '192.168.1.50' },
+    })
+    assert.equal(revoked.status, 200)
+
+    const gone = await fetch(`${base}/admin/api/codes/${createdId}`, {
+      method: 'PATCH',
+      headers: { cookie, 'x-real-ip': '192.168.1.50', 'content-type': 'application/json' },
+      body: JSON.stringify({ label: 'x' }),
+    })
+    assert.equal(gone.status, 404, '吊销后不应还能改')
+  })
+
+  /**
+   * 日志页是这个面板唯一一处「读文件」而不是「读写内存表」的逻辑，
+   * 而且读不到文件时必须**报出原因**而不是安静地返回空列表——
+   * 否则「今天没人访问」和「部署者忘了重定向输出」长得一模一样。
+   *
+   * 这条用例曾经抓不到一个真 bug：整理 import 时把 `open` 删了，
+   * 接口每次都 500，而测试里一条日志相关用例都没有。
+   */
+  test('日志接口：读得到行；读不到时给出原因而不是空列表', async () => {
+    const logFile = join(tmpdir(), `omp-relay-admin-log-${process.pid}.log`)
+    writeFileSync(
+      logFile,
+      [
+        JSON.stringify({ ts: '2026-10-17T10:00:00.000Z', level: 'info', event: 'started' }),
+        JSON.stringify({ ts: '2026-10-17T10:00:01.000Z', level: 'warn', event: 'admin_login_failed', peer: '192.168.1.9' }),
+        'not-json-should-be-filtered',
+        '',
+      ].join('\n'),
+    )
+    const instance = await startRelay(PORT + 22, {
+      DEVICE_SECRET: '',
+      ENROLL_KEYS_FILE: join(tmpdir(), `omp-relay-admin-log-keys-${process.pid}.json`),
+      DEVICES_FILE: join(tmpdir(), `omp-relay-admin-log-dev-${process.pid}.json`),
+      ADMIN_PASSWORD_HASH: hashKey(ADMIN_PASSWORD),
+      // 白名单要含 192.168.1.50：请求头伪装成内网地址，只放回环会拿 404
+      ADMIN_ALLOW_CIDR: '192.168.1.0/24,127.0.0.0/8',
+      LOG_FILE: logFile,
+    })
+    const login = await fetch(`http://127.0.0.1:${PORT + 22}/admin/api/login`, {
+      method: 'POST',
+      headers: { 'x-real-ip': '192.168.1.50', 'content-type': 'application/json' },
+      body: JSON.stringify({ password: ADMIN_PASSWORD }),
+    })
+    const auth = { cookie: login.headers.get('set-cookie').split(';')[0], 'x-real-ip': '192.168.1.50' }
+    try {
+      const res = await fetch(`http://127.0.0.1:${PORT + 22}/admin/api/logs`, { headers: auth })
+      assert.equal(res.status, 200, '日志接口自身不该报错')
+      const body = await res.json()
+      assert.equal(body.error, undefined, '文件存在时不该带 error')
+      assert.ok(body.lines.some((line) => line.includes('"event":"started"')), '应当读到启动那行')
+      // 非 JSON 行要滤掉：面板按 JSON 解析，混进去会渲染出乱码
+      assert.equal(body.lines.some((line) => line.includes('not-json')), false)
+
+      // 按事件名过滤
+      const filtered = await (
+        await fetch(`http://127.0.0.1:${PORT + 22}/admin/api/logs?event=admin_login_failed`, { headers: auth })
+      ).json()
+      assert.equal(filtered.lines.length, 1)
+      assert.ok(filtered.lines[0].includes('admin_login_failed'))
+    } finally {
+      instance.proc.kill()
+      rmSync(logFile, { force: true })
+    }
+
+    // 文件不存在：接口仍 200，但必须带上原因
+    // 换端口：复用同一个端口时上一个实例的 listen 还没释放，startRelay 会超时
+    const missing = await startRelay(PORT + 23, {
+      DEVICE_SECRET: '',
+      ENROLL_KEYS_FILE: join(tmpdir(), `omp-relay-admin-nolog-keys-${process.pid}.json`),
+      DEVICES_FILE: join(tmpdir(), `omp-relay-admin-nolog-dev-${process.pid}.json`),
+      ADMIN_PASSWORD_HASH: hashKey(ADMIN_PASSWORD),
+      ADMIN_ALLOW_CIDR: '192.168.1.0/24,127.0.0.0/8',
+      LOG_FILE: join(tmpdir(), `omp-relay-does-not-exist-${process.pid}.log`),
+    })
+    try {
+      // 会话是每个进程内存里的 map，换实例必须重新登录——复用上一个实例的
+      // cookie 只会拿到 401，看起来像「接口坏了」
+      const again = await fetch(`http://127.0.0.1:${PORT + 23}/admin/api/login`, {
+        method: 'POST',
+        headers: { 'x-real-ip': '192.168.1.50', 'content-type': 'application/json' },
+        body: JSON.stringify({ password: ADMIN_PASSWORD }),
+      })
+      const res = await fetch(`http://127.0.0.1:${PORT + 23}/admin/api/logs`, {
+        headers: { cookie: again.headers.get('set-cookie').split(';')[0], 'x-real-ip': '192.168.1.50' },
+      })
+      assert.equal(res.status, 200)
+      const body = await res.json()
+      assert.ok(body.error, '文件读不到时必须给出原因，否则「没日志」和「读不到」无法区分')
+    } finally {
+      missing.proc.kill()
+    }
+  })
+
+  test('登录尝试过于频繁被限流', async () => {
+    const file = join(tmpdir(), `omp-relay-admin-lim-${process.pid}.json`)
+    const instance = await startRelay(PORT + 19, {
+      DEVICE_SECRET: '',
+      ENROLL_KEYS_FILE: file,
+      DEVICES_FILE: join(tmpdir(), `omp-relay-admin-lim-dev-${process.pid}.json`),
+      ADMIN_PASSWORD_HASH: hashKey(ADMIN_PASSWORD),
+      ADMIN_ALLOW_CIDR: '192.168.1.0/24',
+      ADMIN_LOGIN_LIMIT: '2',
+    })
+    try {
+      const attempt = () =>
+        fetch(`http://127.0.0.1:${PORT + 19}/admin/api/login`, {
+          method: 'POST',
+          headers: { 'x-real-ip': '192.168.1.77', 'content-type': 'application/json' },
+          body: JSON.stringify({ password: 'nope' }),
+        })
+      assert.equal((await attempt()).status, 401)
+      assert.equal((await attempt()).status, 401)
+      assert.equal((await attempt()).status, 429, '第三次应当被限流')
+    } finally {
+      instance.proc.kill()
+      rmSync(file, { force: true })
+    }
+  })
+})
+
+test('已注册设备用设备密钥走快路径，不再需要注册码', async () => {
+  const first = await handshake({ t: 'hello', device_id: 'dev-fast', protocol: 2, enroll: SECRET, meta: '' })
+  const key = first.reply.device_key
+  first.conn.socket.close()
+
+  const { reply } = await handshake({ t: 'hello', device_id: 'dev-fast', protocol: 2, key, meta: '' })
+  assert.equal(reply.t, 'hello_ok')
+  // 走快路径就不再签发新密钥，否则每次连接都轮换等于没有快路径
+  assert.equal(reply.device_key, undefined)
+  assert.ok(reply.key_expires_at > Date.now())
+})
+
+test('设备密钥不能跨设备使用：A 的密钥打不开 B 的身份', async () => {
+  // 这是分层的核心目的。共用一把密钥时这条完全成立不了：
+  // 拿到任意一台的凭据就能冒充任意另一台。
+  const a = await handshake({ t: 'hello', device_id: 'dev-a', protocol: 2, enroll: SECRET, meta: '' })
+  a.conn.socket.close()
+
+  const { reply } = await handshake({
+    t: 'hello',
+    device_id: 'dev-b',
+    protocol: 2,
+    key: a.reply.device_key,
+    meta: '',
+  })
+  assert.equal(reply.t, 'error')
+  assert.equal(reply.code, 'enroll_required', 'B 不在表里，应要求走注册而不是直接放行')
+})
+
+test('注册码错误不影响已注册设备的密钥', async () => {
+  const a = await handshake({ t: 'hello', device_id: 'dev-c', protocol: 2, enroll: SECRET, meta: '' })
+  const key = a.reply.device_key
+  a.conn.socket.close()
+
+  const { reply } = await handshake({ t: 'hello', device_id: 'dev-c', protocol: 2, key, meta: '' })
+  assert.equal(reply.t, 'hello_ok')
+})
+
+test('已注册设备给错设备密钥被拒', async () => {
+  const a = await handshake({ t: 'hello', device_id: 'dev-d', protocol: 2, enroll: SECRET, meta: '' })
+  a.conn.socket.close()
+
+  const { reply } = await handshake({
+    t: 'hello',
+    device_id: 'dev-d',
+    protocol: 2,
+    key: a.reply.device_key.slice(0, -2) + 'xy',
+    meta: '',
+  })
+  assert.equal(reply.t, 'error')
+  assert.equal(reply.code, 'bad_secret')
+})
+
+test('没带注册码就说请先填写，不静默放行', async () => {
+  const { reply } = await handshake({ t: 'hello', device_id: 'dev-no-enroll', protocol: 2, meta: '' })
+  assert.equal(reply.t, 'error')
+  assert.equal(reply.code, 'enroll_required')
+})
+
+test('关闭注册后新设备进不来，已注册设备照常', async () => {
+  // 部署者注册完所有桌面端后把注册码从 .env 删掉，就是这个状态。
+  // 「已注册设备」用手写的设备表构造——注册码没了就没法再走注册流程了。
+  const knownKey = 'pre-provisioned-device-key'
+  const closedFile = join(tmpdir(), `omp-relay-closed-${process.pid}.json`)
+  writeFileSync(
+    closedFile,
+    JSON.stringify({
+      version: 1,
+      devices: {
+        'dev-closed': {
+          keyHash: createHash('sha256').update(knownKey).digest('hex'),
+          label: '预置',
+          createdAt: Date.now(),
+          enrolledAt: Date.now(),
+          expiresAt: Date.now() + 86_400_000,
+        },
+      },
+    }),
+  )
+  const closedKeysFile = join(tmpdir(), `omp-relay-closed-keys-${process.pid}.json`)
+  rmSync(closedKeysFile, { force: true })
+  const closed = await startRelay(PORT + 1, {
+    DEVICE_SECRET: '',
+    DEVICES_FILE: closedFile,
+    // 码表必须每个实例独立：默认路径是共享的，多实例会互相污染
+    // 「有没有启用中的码」这个判据
+    ENROLL_KEYS_FILE: closedKeysFile,
+    CONNECT_PER_MIN: '5000',
+  })
+  try {
+    const stranger = await handshake({ t: 'hello', device_id: 'dev-x', protocol: 2, enroll: 'anything', meta: '' }, PORT + 1)
+    assert.equal(stranger.reply.t, 'error')
+    assert.equal(stranger.reply.code, 'unknown_device')
+
+    // 预置在表里的那台不受影响
+    const known = await handshake({ t: 'hello', device_id: 'dev-closed', protocol: 2, key: knownKey, meta: '' }, PORT + 1)
+    assert.equal(known.reply.t, 'hello_ok')
+  } finally {
+    closed.proc.kill()
+    rmSync(closedFile, { force: true })
+  }
+})
+
+test('设备密钥过期后被拒，客户端据此重新注册', async () => {
+  // 有效期取 1 秒：等两秒就到，不去改系统时间
+  const shortLived = await startRelay(PORT + 2, {
+    DEVICE_KEY_TTL_DAYS: '0.0000116', // ≈1 秒
+    CONNECT_PER_MIN: '5000',
+  })
+  try {
+    const first = await handshake({ t: 'hello', device_id: 'dev-ttl', protocol: 2, enroll: SECRET, meta: '' }, PORT + 2)
+    const key = first.reply.device_key
+    first.conn.socket.close()
+
+    await new Promise((r) => setTimeout(r, 1600))
+
+    const expired = await handshake({ t: 'hello', device_id: 'dev-ttl', protocol: 2, key, meta: '' }, PORT + 2)
+    assert.equal(expired.reply.t, 'error')
+    assert.equal(expired.reply.code, 'key_expired', '过期要单独报错，客户端才知道该重新注册而不是提示密钥错了')
+
+    // 重新注册能恢复
+    const re = await handshake({ t: 'hello', device_id: 'dev-ttl', protocol: 2, enroll: SECRET, meta: '' }, PORT + 2)
+    assert.equal(re.reply.t, 'hello_ok')
+    assert.ok(re.reply.device_key)
+    assert.notEqual(re.reply.device_key, key, '重新注册必须换一枚新密钥')
+  } finally {
+    shortLived.proc.kill()
+    rmSync(shortLived.devicesFile, { force: true })
+  }
+})
+
+test('拒绝协议版本不匹配', async () => {
+  const { reply } = await handshake({ t: 'hello', device_id: 'dev-y', protocol: 999, enroll: SECRET, meta: '' })
+  assert.equal(reply.code, 'bad_protocol')
+})
+
+test('房间往返：设备开房 → 手机凭密钥接入 → 双向转发', async () => {
+  const device = await connectDevice()
+  const { room, key, url } = await openRoom(device)
+
+  // 密钥必须在 fragment 里：这是「服务端与反代都读不到密钥」的前提
+  assert.match(url, new RegExp(`/r/${room}#${key}$`))
+
+  const phone = await connectPhone(room, key)
+  const hello = await phone.wait(isHelloOk)
+  assert.equal(hello.access, 'control')
+
+  // 手机接入要通知桌面端
+  await device.wait((f) => f.t === 'joined')
+
+  // 桌面端 → 手机：payload 原样透传，一个字节都不改
+  const line = '{"type":"message_update","data":{"type":"text_delta","delta":"你好"}}'
+  device.send({ t: 'data', tab: 't1', payload: line })
+  const got = await phone.wait((f) => f.t === 'data' && f.tab === 't1')
+  assert.equal(got.payload, line, 'relay 不得改写会话内容')
+
+  // 手机 → 桌面端
+  const up = '{"id":"m1","type":"prompt","message":"hi","streamingBehavior":"followUp"}'
+  phone.send({ t: 'data', tab: 't1', payload: up })
+  const back = await device.wait((f) => f.t === 'data' && f.tab === 't1')
+  assert.equal(back.payload, up)
+
+  device.socket.close()
+  phone.socket.close()
+})
+
+test('手机密钥错误时拒绝接入', async () => {
+  const device = await connectDevice()
+  device.send({ t: 'room_create', view_only: false })
+  const { room, key } = (await device.wait(isRoom)).link
+
+  const phone = await connectPhone(room, 'wrong-key')
+  const error = await phone.wait((f) => f.t === 'error')
+  assert.equal(error.code, 'bad_key')
+
+  device.socket.close()
+  phone.socket.close()
+})
+
+test('房间链接不含空白字符（环境变量尾随空格会毁掉扫码地址）', async () => {
+  // 上面 before() 给 PUBLIC_URL 塞了尾随空格。这里断言它没渗进 url：
+  // 带空格的地址在浏览器里表现为「域名解析到 127.0.0.1 然后卡住」，
+  // 手机上就是一个扫出来打不开的二维码，排查起来毫无线索。
+  const device = await connectDevice()
+  device.send({ t: 'room_create', view_only: false })
+  const { url, room, key } = (await device.wait(isRoom)).link
+
+  assert.ok(!/\s/.test(url), `链接里不该有空白：${JSON.stringify(url)}`)
+  assert.equal(url, `http://127.0.0.1:${PORT}/r/${room}#${key}`)
+
+  device.socket.close()
+})
+
+test('未知房间被拒', async () => {
+  const phone = await connectPhone('nope-does-not-exist', 'whatever')
+  const error = await phone.wait((f) => f.t === 'error')
+  assert.equal(error.code, 'room_not_found')
+  phone.socket.close()
+})
+
+test('只读房间拒绝手机回写', async () => {
+  const device = await connectDevice()
+  device.send({ t: 'room_create', view_only: true })
+  const { room, key } = (await device.wait(isRoom)).link
+
+  const phone = await connectPhone(room, key)
+  assert.equal((await phone.wait(isHelloOk)).access, 'view')
+
+  phone.send({ t: 'data', tab: 't1', payload: '{"type":"prompt","message":"x"}' })
+  const error = await phone.wait((f) => f.t === 'error')
+  assert.equal(error.code, 'read_only')
+
+  device.socket.close()
+  phone.socket.close()
+})
+
+// ---------------------------------------------------------------- 会话请求
+// 手机端「打开历史会话 / 在项目里新建会话」的两个帧。只读房间必须同样
+// 拒绝——否则只读链接就多了一条让桌面端起进程的路径。
+
+test('可控制房间把会话请求原样转给桌面端', async () => {
+  const device = await connectDevice()
+  device.send({ t: 'room_create', view_only: false })
+  const { room, key } = (await device.wait(isRoom)).link
+
+  const phone = await connectPhone(room, key)
+  assert.equal((await phone.wait(isHelloOk)).access, 'control')
+
+  phone.send({ t: 'session_open', sessionId: 'wb-123' })
+  const opened = await device.wait((f) => f.t === 'session_open')
+  assert.equal(opened.sessionId, 'wb-123')
+
+  phone.send({ t: 'session_create', cwd: '/srv/demo' })
+  const created = await device.wait((f) => f.t === 'session_create')
+  assert.equal(created.cwd, '/srv/demo')
+
+  // 对话模式：手机端只发「哪台会话、哪个档位」，relay 不解释档位含义
+  phone.send({ t: 'session_mode', sessionId: 'wb-123', mode: 'plan' })
+  const mode = await device.wait((f) => f.t === 'session_mode')
+  assert.equal(mode.sessionId, 'wb-123')
+  assert.equal(mode.mode, 'plan')
+
+  // 切换模型：与 mode 同型的控制帧，relay 只做白名单转发
+  phone.send({ t: 'session_model', sessionId: 'wb-123', selector: 'wu-gateway/glm-5.3' })
+  const model = await device.wait((f) => f.t === 'session_model')
+  assert.equal(model.sessionId, 'wb-123')
+  assert.equal(model.selector, 'wu-gateway/glm-5.3')
+
+  device.socket.close()
+  phone.socket.close()
+})
+
+test('只读房间拒绝会话请求', async () => {
+  const device = await connectDevice()
+  device.send({ t: 'room_create', view_only: true })
+  const { room, key } = (await device.wait(isRoom)).link
+
+  const phone = await connectPhone(room, key)
+  assert.equal((await phone.wait(isHelloOk)).access, 'view')
+
+  phone.send({ t: 'session_open', sessionId: 'wb-123' })
+  const error = await phone.wait((f) => f.t === 'error')
+  assert.equal(error.code, 'read_only')
+
+  // 模式切换同样受只读约束：它会让桌面端改写引擎审批档位，是一条写路径。
+  // relay 在 fail() 里会顺手关连接，所以这条要另开一条手机连接来验。
+  const second = await connectPhone(room, key)
+  assert.equal((await second.wait(isHelloOk)).access, 'view')
+  second.send({ t: 'session_mode', sessionId: 'wb-123', mode: 'full' })
+  const modeError = await second.wait((f) => f.t === 'error')
+  assert.equal(modeError.code, 'read_only')
+
+  // 切模型同属写路径（桌面端会 set_model + 对齐思考档 + 可能触发压缩）
+  const third = await connectPhone(room, key)
+  assert.equal((await third.wait(isHelloOk)).access, 'view')
+  third.send({ t: 'session_model', sessionId: 'wb-123', selector: 'prov/model' })
+  const modelError = await third.wait((f) => f.t === 'error')
+  assert.equal(modelError.code, 'read_only')
+
+  device.socket.close()
+  phone.socket.close()
+  second.socket.close()
+  third.socket.close()
+})
+
+test('链接有效期按桌面端选的档位生效，刷新换钥沿用同一档', async () => {
+  const device = await connectDevice()
+  device.send({ t: 'room_create', view_only: false, code: '246813', ttl_days: 30 })
+  const room = await device.wait(isRoom)
+  const days = (room.expires_at - Date.now()) / (24 * 60 * 60 * 1000)
+  assert.ok(days > 29 && days < 31, `期望 30 天，实际 ${days}`)
+
+  device.send({ t: 'room_refresh', code: '246813' })
+  const rotated = await device.waitNth(isRoom, 2)
+  const afterRefresh = (rotated.expires_at - Date.now()) / (24 * 60 * 60 * 1000)
+  assert.ok(afterRefresh > 29 && afterRefresh < 31, `刷新后应沿用 30 天，实际 ${afterRefresh}`)
+
+  device.socket.close()
+})
+
+test('有效期档位不在白名单内：回落默认而不是放行', async () => {
+  // 客户端传来的 TTL 只是建议：部署侧的上限不能被绕过
+  const device = await connectDevice()
+  device.send({ t: 'room_create', view_only: false, ttl_days: 365 })
+  const room = await device.wait(isRoom)
+  const days = (room.expires_at - Date.now()) / (24 * 60 * 60 * 1000)
+  assert.ok(days < 1, `越权档位必须回落默认（默认 8 小时），实际 ${days} 天`)
+
+  device.socket.close()
+})
+
+test('手机带对验证码的 hello 直接通过两步握手', async () => {
+  const device = await connectDevice()
+  device.send({ t: 'room_create', view_only: false, code: '246813' })
+  const { room, key } = (await device.wait(isRoom)).link
+
+  // 这就是手机端「记住验证码 → 重连免重输」走的路径：hello 自带 code
+  const phone = await connectPhone(room, key, { code: '246813' })
+  const ok = await phone.wait(isHelloOk)
+  assert.equal(ok.access, 'control')
+
+  device.socket.close()
+  phone.socket.close()
+})
+
+test('手机带错验证码的 hello 走 bad_code 而不是静默放行', async () => {
+  const device = await connectDevice()
+  device.send({ t: 'room_create', view_only: false, code: '246813' })
+  const { room, key } = (await device.wait(isRoom)).link
+
+  const phone = await connectPhone(room, key, { code: '000000' })
+  const bad = await phone.wait((f) => f.t === 'bad_code')
+  assert.equal(bad.attemptsLeft, 2)
+
+  device.socket.close()
+  phone.socket.close()
+})
+
+test('刷新二维码换密钥：旧地址立即失效', async () => {
+  const device = await connectDevice()
+  device.send({ t: 'room_create', view_only: false })
+  const first = (await device.wait(isRoom)).link
+
+  device.send({ t: 'room_refresh' })
+  // 必须等「第二个」room 帧：只看有没有匹配帧会永远拿到开房那一张
+  const rotated = (await device.waitNth(isRoom, 2)).link
+  assert.notEqual(rotated.key, first.key, '换钥后密钥必须不同')
+  assert.equal(rotated.room, first.room, '房间 id 不变，只换密钥')
+
+  // 旧密钥再也进不去
+  const stale = await connectPhone(first.room, first.key)
+  const error = await stale.wait((f) => f.t === 'error')
+  assert.equal(error.code, 'bad_key')
+
+  device.socket.close()
+  stale.socket.close()
+})
+
+test('会话列表索引原样转发给手机', async () => {
+  const device = await connectDevice()
+  device.send({ t: 'room_create', view_only: false })
+  const { room, key } = (await device.wait(isRoom)).link
+  const phone = await connectPhone(room, key)
+  await phone.wait(isHelloOk)
+
+  const tabs = [{ id: 't1', title: '示例', cwd: 'C:/x', status: 'running', unread: false }]
+  device.send({ t: 'index', tabs })
+  const idx = await phone.wait((f) => f.t === 'index')
+  assert.deepEqual(idx.tabs, tabs)
+
+  device.socket.close()
+  phone.socket.close()
+})
+
+test('桌面端断线保留房间：手机不掉线、重连免换链接', async () => {
+  const device = await connectDevice({ deviceId: 'dev-keep' })
+  device.send({ t: 'room_create', view_only: false })
+  const { room, key } = (await device.wait(isRoom)).link
+  const phone = await connectPhone(room, key)
+  await phone.wait(isHelloOk)
+
+  device.socket.close()
+  // 断线不通知手机关闭、不销毁房间：手机侧再发命令应得到
+  // 「桌面端已离线」而不是「链接已失效」
+  // close 事件在 relay 侧是异步送达的：不等这一拍，data 会被转发给
+  // 还没摘除的旧 socket，手机收不到 no_device 而是干等到超时
+  await new Promise((r) => setTimeout(r, 200))
+  phone.send({ t: 'data', tab: 't1', payload: '{}' })
+  const denied = await phone.wait((f) => f.t === 'error')
+  assert.equal(denied.code, 'no_device')
+  phone.socket.close()
+
+  // 手机重连仍能入房
+  const rephone = await connectPhone(room, key)
+  assert.equal((await rephone.wait(isHelloOk)).t, 'hello_ok')
+  rephone.socket.close()
+
+  // 桌面端重连 room_create 拿回的是同一个房间（roomId 与 key 都不变）
+  const back = await connectDevice({ deviceId: 'dev-keep' })
+  back.send({ t: 'room_create', view_only: false })
+  const revived = (await back.wait(isRoom)).link
+  assert.equal(revived.room, room, '重连必须复用原房间，链接不变')
+  assert.equal(revived.key, key, '重连不换钥')
+  back.socket.close()
+})
+
+test('桌面端断线期间手机保持在线，重连后数据继续转发', async () => {
+  const device = await connectDevice({ deviceId: 'dev-resume' })
+  device.send({ t: 'room_create', view_only: false })
+  const { room, key } = (await device.wait(isRoom)).link
+  const phone = await connectPhone(room, key)
+  await phone.wait(isHelloOk)
+  device.socket.close()
+
+  // 手机连接没有被断掉：桌面回来后同一房间恢复下发
+  const back = await connectDevice({ deviceId: 'dev-resume' })
+  back.send({ t: 'room_create', view_only: false })
+  await back.wait(isRoom)
+  back.send({ t: 'data', tab: 't1', payload: '"ping"' })
+  const got = await phone.wait((f) => f.t === 'data' && f.payload === '"ping"')
+  assert.equal(got.tab, 't1')
+  back.socket.close()
+  phone.socket.close()
+})
+
+test('断线重连换码：房间验证码跟随桌面端最新值', async () => {
+  const device = await connectDevice({ deviceId: 'dev-code' })
+  await openRoom(device, { code: '111111' })
+  device.socket.close()
+
+  const again = await connectDevice({ deviceId: 'dev-code' })
+  const { room, key } = await openRoom(again, { code: '222222' })
+  again.socket.close()
+
+  // 旧码被拒、新码放行：桌面面板显示的码永远就是房间生效的码，
+  // 否则手机照着面板输三次就把房间锁了
+  const stale = await connectPhone(room, key, { code: '111111' })
+  const bad = await stale.wait((f) => f.t === 'bad_code' || f.t === 'hello_ok')
+  assert.equal(bad.t, 'bad_code')
+  stale.socket.close()
+
+  const fresh = await connectPhone(room, key, { code: '222222' })
+  assert.equal((await fresh.wait(isHelloOk)).t, 'hello_ok')
+  fresh.socket.close()
+})
+
+/* ---------------- 6 位验证码二次确认 ---------------- */
+
+test('配了验证码时，拿链接不够：先要验证码', async () => {
+  const device = await connectDevice()
+  const { room, key } = await openRoom(device, { code: '246813' })
+
+  const phone = await connectPhone(room, key)
+  const need = await phone.wait((f) => f.t === 'need_code')
+  assert.equal(need.attemptsLeft, 3)
+  // 关键：此刻**没有**下发 hello_ok，也就还没拿到任何权限
+  assert.equal(phone.frames.some(isHelloOk), false)
+
+  phone.send({ t: 'auth', code: '246813' })
+  const ok = await phone.wait(isHelloOk)
+  assert.equal(ok.access, 'control')
+
+  device.socket.close()
+  phone.socket.close()
+})
+
+test('验证码错误：计入次数并告知剩余', async () => {
+  const device = await connectDevice()
+  const { room, key } = await openRoom(device, { code: '246813' })
+  const phone = await connectPhone(room, key)
+  await phone.wait((f) => f.t === 'need_code')
+
+  phone.send({ t: 'auth', code: '000000' })
+  const bad = await phone.wait((f) => f.t === 'bad_code')
+  assert.equal(bad.attemptsLeft, 2)
+
+  // 还没到上限，房间必须还活着
+  device.socket.close()
+  phone.socket.close()
+})
+
+test('连续三次错误 → 锁定：通知桌面端、销毁房间', async () => {
+  const device = await connectDevice()
+  const { room, key } = await openRoom(device, { code: '246813' })
+
+  const phone = await connectPhone(room, key)
+  await phone.wait((f) => f.t === 'need_code')
+
+  phone.send({ t: 'auth', code: '111111' })
+  await phone.wait((f) => f.t === 'bad_code' && f.attemptsLeft === 2)
+  phone.send({ t: 'auth', code: '222222' })
+  await phone.wait((f) => f.t === 'bad_code' && f.attemptsLeft === 1)
+  phone.send({ t: 'auth', code: '333333' })
+
+  // 桌面端必须收到锁定信号——这是「有人在试我的链接」的唯一提示
+  const lockout = await device.wait((f) => f.t === 'security_lockout')
+  assert.equal(lockout.attempts, 3)
+  assert.match(lockout.reason, /验证码/)
+
+  // 手机端收到的是「已停止」而不是「再试一次」
+  const err = await phone.wait((f) => f.t === 'error')
+  assert.equal(err.code, 'locked')
+
+  // 房间已销毁：链接与验证码同时作废
+  const again = await connectPhone(room, key)
+  assert.equal((await again.wait((f) => f.t === 'error')).code, 'room_not_found')
+  again.socket.close()
+  phone.socket.close()
+})
+
+test('输对一次就清零：中途输错不影响后续', async () => {
+  const device = await connectDevice()
+  const { room, key } = await openRoom(device, { code: '246813' })
+  const phone = await connectPhone(room, key)
+  await phone.wait((f) => f.t === 'need_code')
+
+  phone.send({ t: 'auth', code: '999999' })
+  await phone.wait((f) => f.t === 'bad_code')
+  phone.send({ t: 'auth', code: '246813' })
+  await phone.wait(isHelloOk)
+
+  device.socket.close()
+  phone.socket.close()
+})
+
+test('不配验证码时保持一步接入（向后兼容）', async () => {
+  const device = await connectDevice()
+  const { room, key } = await openRoom(device)
+  const phone = await connectPhone(room, key)
+  await phone.wait(isHelloOk)
+  assert.equal(phone.frames.some((f) => f.t === 'need_code'), false)
+  device.socket.close()
+  phone.socket.close()
+})
+
+test('刷新链接时验证码随之更换，旧码失效', async () => {
+  const device = await connectDevice()
+  const { room, key } = await openRoom(device, { code: '246813' })
+
+  device.send({ t: 'room_refresh', code: '135790' })
+  const second = await device.waitNth(isRoom, 2)
+  assert.notEqual(second.link.key, key, '链接密钥应更换')
+  assert.equal(second.link.room, room, '房间号不变')
+
+  // 新链接 + 旧验证码进不去
+  const phone = await connectPhone(second.link.room, second.link.key)
+  await phone.wait((f) => f.t === 'need_code')
+  phone.send({ t: 'auth', code: '246813' })
+  const bad = await phone.wait((f) => f.t === 'bad_code')
+  assert.equal(bad.attemptsLeft, 2)
+
+  device.socket.close()
+  phone.socket.close()
+})
+
+test('心跳与未知帧', async () => {
+  const device = await connectDevice()
+  device.send({ t: 'ping' })
+  await device.waitNth((f) => f.t === 'pong', 1)
+
+  // 未知帧静默忽略：协议向前兼容，不该把连接踢掉。
+  // 发完必须等第二个 pong 才算断言成立，否则量到的是还没回来的那一次。
+  device.send({ t: 'from_the_future', anything: 1 })
+  device.send({ t: 'ping' })
+  await device.waitNth((f) => f.t === 'pong', 2)
+  assert.equal(device.frames.filter((f) => f.t === 'pong').length, 2)
+  device.socket.close()
+})
+
+/* ---------------- 过期 ---------------- */
+
+test('房间到点一律销毁，手机挂着也不例外', async () => {
+  // 旧逻辑是「有手机接入就跳过回收」，等于有效期由对端是否在线决定。
+  // 这里专门验证最坏情况：手机一直连着，房间照样到点消失。
+  //
+  // TTL 取 3 秒而不是更短：注册要走一次 scrypt，再加几轮往返，
+  // 太短的 TTL 会让房间在手握手的当口就没掉，测的就不是过期逻辑了。
+  const quick = await startRelay(PORT + 3, { ROOM_TTL_MS: '3000', CONNECT_PER_MIN: '5000', MAX_ROOMS: '8', LOG_LEVEL: 'info' })
+  const relayLog = []
+  quick.proc.stdout.on('data', (chunk) => relayLog.push(chunk.toString()))
+  /** 失败时把双方实收的帧与 relay 侧日志一起带出来，否则只能靠猜 */
+  const dump = (phone, device) =>
+    `｜手机：${phone.frames.map((f) => f.t).join(',') || '（无）'}｜桌面：${device.frames.map((f) => f.t).join(',') || '（无）'}｜relay：${relayLog.join('').replace(/\s+/g, ' ').slice(-600)}`
+  try {
+    const device = await connectDevice({ deviceId: 'dev-exp', port: PORT + 3 })
+    const { room, key } = await openRoom(device, { code: '246813' })
+
+    const phone = await connectPhone(room, key, { port: PORT + 3 })
+    await phone.wait((f) => f.t === 'need_code', 8000).catch((e) => {
+      throw new Error(`${e.message}${dump(phone, device)}`)
+    })
+    phone.send({ t: 'auth', code: '246813' })
+    await phone.wait(isHelloOk, 8000).catch((e) => {
+      throw new Error(`${e.message}${dump(phone, device)}`)
+    })
+
+    // 手机在线的状态下等房间过期
+    await phone.wait((f) => f.t === 'closed', 12000).catch((e) => {
+      throw new Error(`${e.message}${dump(phone, device)}`)
+    })
+    const closed = phone.frames.find((f) => f.t === 'closed')
+    assert.match(closed.reason, /到期/)
+
+    // 旧链接彻底作废
+    const again = await connectPhone(room, key, { port: PORT + 3 })
+    const err = await again.wait((f) => f.t === 'error')
+    assert.equal(err.code, 'room_not_found')
+    again.socket.close()
+
+    // 桌面端也知道房间没了，可以自己开新的。
+    // 这一帧在等上面的 closed 时就已经到了，wait 只看调用之后的帧，
+    // 所以这里直接查已收记录。
+    const gone = device.frames.find((f) => f.t === 'room_closed')
+    assert.ok(gone, `桌面端应收到 room_closed，实收：${device.frames.map((f) => f.t).join(',')}`)
+    assert.match(gone.reason, /到期/)
+    device.socket.close()
+    phone.socket.close()
+  } finally {
+    quick.proc.kill()
+    rmSync(quick.devicesFile, { force: true })
+  }
+})
+
+test('房间帧带到期时间，刷新后往后推', async () => {
+  const quick = await startRelay(PORT + 4, { ROOM_TTL_MS: '3600000', CONNECT_PER_MIN: '5000' })
+  try {
+    const device = await connectDevice({ deviceId: 'dev-exp2', port: PORT + 4 })
+    device.send({ t: 'room_create', view_only: false })
+    const first = await device.wait(isRoom)
+    assert.ok(first.expires_at > Date.now(), '建房帧必须带到期时间，否则桌面端没法提前提醒')
+
+    device.send({ t: 'room_refresh' })
+    const second = await device.waitNth(isRoom, 2)
+    assert.ok(second.expires_at >= first.expires_at, '刷新等于重新发一张二维码，到期时间应推后')
+    device.socket.close()
+  } finally {
+    quick.proc.kill()
+    rmSync(quick.devicesFile, { force: true })
+  }
+})
+
+/* ---------------- 容量与限流 ---------------- */
+
+test('房间数达上限时先回收最老的空房间', async () => {
+  const tiny = await startRelay(PORT + 5, { MAX_ROOMS: '2', CONNECT_PER_MIN: '5000', ROOM_CREATE_PER_MIN: '5000' })
+  try {
+    const a = await connectDevice({ deviceId: 'dev-cap-a', port: PORT + 5 })
+    const b = await connectDevice({ deviceId: 'dev-cap-b', port: PORT + 5 })
+    const c = await connectDevice({ deviceId: 'dev-cap-c', port: PORT + 5 })
+
+    const first = await openRoom(a)
+    await openRoom(b)
+    // 两个房间都没有手机接入 → 第三个应该挤掉最老那个
+    const third = await openRoom(c)
+    assert.ok(third.room, '应该先回收空房间而不是直接拒绝')
+
+    // 被回收的那个链接已经失效
+    const dead = await connectPhone(first.room, first.key, { port: PORT + 5 })
+    assert.equal((await dead.wait((f) => f.t === 'error')).code, 'room_not_found')
+    dead.socket.close()
+
+    a.socket.close()
+    b.socket.close()
+    c.socket.close()
+  } finally {
+    tiny.proc.kill()
+    rmSync(tiny.devicesFile, { force: true })
+  }
+})
+
+test('房间全都在用时拒绝新建，而不是硬踢一间', async () => {
+  const tiny = await startRelay(PORT + 6, { MAX_ROOMS: '1', CONNECT_PER_MIN: '5000', ROOM_CREATE_PER_MIN: '5000' })
+  try {
+    const a = await connectDevice({ deviceId: 'dev-cap-d', port: PORT + 6 })
+    const b = await connectDevice({ deviceId: 'dev-cap-e', port: PORT + 6 })
+    const { room, key } = await openRoom(a)
+
+    // 给第一个房间接上手机，让它「不可回收」
+    const phone = await connectPhone(room, key, { port: PORT + 6 })
+    await phone.wait(isHelloOk)
+
+    b.send({ t: 'room_create', view_only: false })
+    const err = await b.wait((f) => f.t === 'error')
+    assert.equal(err.code, 'too_many_rooms')
+
+    a.socket.close()
+    b.socket.close()
+    phone.socket.close()
+  } finally {
+    tiny.proc.kill()
+    rmSync(tiny.devicesFile, { force: true })
+  }
+})
+
+test('建房过于频繁被限流', async () => {
+  const tight = await startRelay(PORT + 7, { ROOM_CREATE_PER_MIN: '3', CONNECT_PER_MIN: '5000', MAX_ROOMS: '64' })
+  try {
+    const device = await connectDevice({ deviceId: 'dev-rl', port: PORT + 7 })
+    for (let i = 0; i < 3; i += 1) device.send({ t: 'room_create', view_only: false })
+    await device.waitNth(isRoom, 3).catch((error) => {
+      throw new Error(`${error.message}｜实收帧：${device.frames.map((f) => f.t).join(',')}`)
+    })
+
+    device.send({ t: 'room_create', view_only: false })
+    const err = await device.wait((f) => f.t === 'error')
+    assert.equal(err.code, 'rate_limited')
+    device.socket.close()
+  } finally {
+    tight.proc.kill()
+    rmSync(tight.devicesFile, { force: true })
+  }
+})
+
+test('验证码尝试过于频繁被限流（跨房间累计）', async () => {
+  // 房间内的 3 次锁定可以被「等一次正确输入清零」绕过，
+  // 按 IP 累计才有真正的上界。这里把房间内锁定调到 100，
+  // 让「跨房间限流」成为唯一会触发的那个——否则锁定总是先赢，
+  // 测的其实是另一条路径。
+  const tight = await startRelay(PORT + 8, {
+    CODE_ATTEMPT_PER_MIN: '4',
+    MAX_CODE_ATTEMPTS: '100',
+    CONNECT_PER_MIN: '5000',
+    MAX_ROOMS: '64',
+  })
+  try {
+    const device = await connectDevice({ deviceId: 'dev-code-rl', port: PORT + 8 })
+    const { room, key } = await openRoom(device, { code: '246813' })
+
+    const phone = await connectPhone(room, key, { port: PORT + 8 })
+    await phone.wait((f) => f.t === 'need_code')
+
+    // 第 5 次尝试就该被拦（阈值 4）
+    for (let i = 0; i < 5; i += 1) {
+      phone.send({ t: 'auth', code: '000001' })
+      const frame = await phone.wait((f) => f.t === 'bad_code' || f.t === 'error')
+      if (frame.t === 'error') {
+        assert.equal(frame.code, 'rate_limited')
+        device.socket.close()
+        phone.socket.close()
+        return
+      }
+    }
+    assert.fail('限流没有生效')
+  } finally {
+    tight.proc.kill()
+    rmSync(tight.devicesFile, { force: true })
+  }
+})
+
+test('建连过于频繁被限流', async () => {
+  const tight = await startRelay(PORT + 9, { CONNECT_PER_MIN: '3' })
+  try {
+    let limited = null
+    for (let i = 0; i < 6 && !limited; i += 1) {
+      const { reply } = await handshake({ t: 'hello', role: 'phone', room: 'nope', key: 'nope', protocol: 2 }, PORT + 9)
+      if (reply.t === 'error' && reply.code === 'rate_limited') limited = reply
+    }
+    assert.ok(limited, '连续建连超过阈值后必须被限流')
+  } finally {
+    tight.proc.kill()
+    rmSync(tight.devicesFile, { force: true })
+  }
+})
+
+/* ---------------- 日志 ---------------- */
+
+test('日志是单行 JSON，且永不包含会话内容', async () => {
+  const logs = []
+  const noisy = await startRelay(PORT + 10, {
+    LOG_LEVEL: 'info',
+    CONNECT_PER_MIN: '5000',
+    ROOM_CREATE_PER_MIN: '5000',
+    CODE_ATTEMPT_PER_MIN: '5000',
+  })
+  // 重新以「不吞输出」的方式起：startRelay 复用 stdio pipe，这里直接读它
+  noisy.proc.stdout.on('data', (chunk) => logs.push(chunk.toString()))
+  try {
+    const device = await connectDevice({ deviceId: 'dev-log', port: PORT + 10 })
+    const { room, key } = await openRoom(device, { code: '246813' })
+    const phone = await connectPhone(room, key, { port: PORT + 10 })
+    await phone.wait((f) => f.t === 'need_code')
+    phone.send({ t: 'auth', code: '246813' })
+    await phone.wait(isHelloOk)
+
+    const secretLine = '{"type":"message_update","data":{"type":"text_delta","delta":"机密内容XYZ"}}'
+    device.send({ t: 'data', tab: 't1', payload: secretLine })
+    await phone.wait((f) => f.t === 'data' && f.tab === 't1')
+
+    await new Promise((r) => setTimeout(r, 300))
+    const text = logs.join('')
+    const lines = text.split('\n').filter(Boolean)
+    assert.ok(lines.length > 0, '应该有日志输出')
+
+    for (const line of lines) {
+      const entry = JSON.parse(line) // 解析失败就说明不是单行 JSON
+      assert.ok(entry.ts && entry.level && entry.event, `字段不全：${line}`)
+    }
+    // 会话内容是这套日志刻意不记的东西
+    assert.equal(text.includes('机密内容XYZ'), false, '日志绝不能落会话内容')
+    assert.equal(text.includes('payload'), false)
+
+    const events = lines.map((l) => JSON.parse(l).event)
+    assert.ok(events.includes('room_created'), `应记录建房，实际：${events.join(',')}`)
+    assert.ok(events.includes('phone_joined'), `应记录手机接入，实际：${events.join(',')}`)
+
+    device.socket.close()
+    phone.socket.close()
+  } finally {
+    noisy.proc.kill()
+    rmSync(noisy.devicesFile, { force: true })
+  }
+})
+
+test('LOG_LEVEL=silent 时不输出任何日志', async () => {
+  const logs = []
+  const quiet = await startRelay(PORT + 11, { LOG_LEVEL: 'silent', CONNECT_PER_MIN: '5000' })
+  quiet.proc.stdout.on('data', (chunk) => logs.push(chunk.toString()))
+  try {
+    const device = await connectDevice({ deviceId: 'dev-quiet', port: PORT + 11 })
+    await openRoom(device)
+    await new Promise((r) => setTimeout(r, 300))
+    assert.equal(logs.join(''), '')
+  } finally {
+    quiet.proc.kill()
+    rmSync(quiet.devicesFile, { force: true })
+  }
+})
+
+/* ---------------- 审计发现 ---------------- */
+
+test('畸形百分号编码返回 400 而不是打挂进程', async () => {
+  // 审计实测：`GET /%` 让 decodeURIComponent 抛 URIError，而调用点是 async 的
+  // http listener —— Node 不消费它的 promise，于是 unhandledRejection 直接把
+  // 进程带走。也就是一行未认证请求就能远程打挂中转服务。
+  const res = await fetch(`http://127.0.0.1:${PORT}/%`, { redirect: 'manual' }).catch((error) => error)
+  assert.equal(res.status, 400, `应回 400，实际 ${res}`)
+
+  // 服务必须还活着
+  const health = await fetch(`http://127.0.0.1:${PORT}/healthz`)
+  assert.equal(health.status, 200, '畸形请求之后服务仍应可用')
+  const body = await health.json()
+  assert.equal(body.ok, true)
+})
+
+test('各类畸形地址都不打挂进程', async () => {
+  for (const path of ['/%', '/%zz', '/%E4%F6', '/../../etc/passwd']) {
+    await fetch(`http://127.0.0.1:${PORT}${path}`, { redirect: 'manual' }).catch(() => null)
+  }
+  const health = await fetch(`http://127.0.0.1:${PORT}/healthz`)
+  assert.equal(health.status, 200)
+})
+
+/* ---------------- 静态托管 ---------------- */
+
+// 主实例的 PUBLIC_DIR 就是仓库里的 public/，里面没有 index.html，
+// 所以下面的用例自建一个带文件的目录。
+describe('静态托管', () => {
+  const dir = join(tmpdir(), `omp-relay-public-${process.pid}`)
+  const page = join(dir, 'index.html')
+  let relay
+
+  before(async () => {
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(page, '<!doctype html><title>mobile</title>')
+    relay = await startRelay(PORT + 26, { PUBLIC_DIR: dir, CONNECT_PER_MIN: '5000' })
+  })
+
+  after(() => {
+    relay?.proc.kill()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  test('目录里有文件时就返回文件，不回「未部署」', async () => {
+    // 这条钉的是实际发生过的事故：relay.mjs 里用了 await stat() /
+    // await readFile() 却没从 node:fs/promises 导入它们，ReferenceError
+    // 被静态托管外层的 try/catch 当成「文件不存在」吞掉——于是 public/
+    // 里文件明明在，首页与每个 assets/*.js 一律 404「手机端页面未部署」。
+    // 未声明的标识符是运行期才炸的，node --check 与既有协议用例都测不出来。
+    const res = await fetch(`http://127.0.0.1:${relay.port}/`)
+    assert.equal(res.status, 200, `应回 200，实际 ${res.status}`)
+    assert.match(await res.text(), /<title>mobile<\/title>/)
+  })
+
+  test('/assets/*.js 正常返回并带 immutable 缓存头', async () => {
+    // 带 hash 的资源内容不会变，缓存一年；index.html 反之，每次回源
+    mkdirSync(join(dir, 'assets'), { recursive: true })
+    const file = join(dir, 'assets', 'index-CbPdZFJ7.js')
+    writeFileSync(file, 'export default 1')
+    const res = await fetch(`http://127.0.0.1:${relay.port}/assets/index-CbPdZFJ7.js`)
+    assert.equal(res.status, 200)
+    assert.equal(await res.text(), 'export default 1')
+    assert.match(res.headers.get('cache-control') ?? '', /immutable/)
+  })
+
+  test('首页必须 no-cache，否则更新后的手机端刷不出来', async () => {
+    const res = await fetch(`http://127.0.0.1:${relay.port}/`)
+    assert.equal(res.headers.get('cache-control'), 'no-cache')
+  })
+
+  test('/r/<room> 回落到首页而不是 404', async () => {
+    // 手机是从 /r/<roomId> 打开的，静态目录里没有这个路径。
+    // 这一条以前也没被覆盖过。
+    const res = await fetch(`http://127.0.0.1:${relay.port}/r/some-room`, { redirect: 'manual' })
+    assert.equal(res.status, 200)
+    assert.match(await res.text(), /<title>mobile<\/title>/)
+  })
+
+  test('静态目录里真没有 index.html 时才回「未部署」', async () => {
+    // 上一条把「回 404」和「文件读不出来」区分开了：404 的正文必须仍是
+    // 那句提示，而不是任何别的东西
+    const empty = join(tmpdir(), `omp-relay-public-empty-${process.pid}`)
+    mkdirSync(empty, { recursive: true })
+    // 端口必须独占：node:test 的用例是并发的，别处已经在跑 PORT+21 的实例，
+    // 抢到同一个端口时 startRelay 的 /healthz 轮询会命中那个**别的**实例，
+    // 于是这里拿到的是它服务的目录（带 index.html）——表现为莫名其妙的 200。
+    const bare = await startRelay(PORT + 25, { PUBLIC_DIR: empty, CONNECT_PER_MIN: '5000' })
+    try {
+      const res = await fetch(`http://127.0.0.1:${bare.port}/`)
+      assert.equal(res.status, 404)
+      assert.match(await res.text(), /手机端页面未部署/)
+    } finally {
+      bare.proc.kill()
+      rmSync(empty, { recursive: true, force: true })
+    }
+  })
+})
+
+test('房间验证码必须是 6 位数字，1 位码会被拒', async () => {
+  // 服务端原先不校验格式：`code: '1'` 的房间等于一个 1 位第二因子，
+  // 空串则整个房间**没有任何第二因子**——而界面上还亮着验证码。
+  const device = await connectDevice({ deviceId: 'dev-code-shape' })
+
+  device.send({ t: 'room_create', view_only: false, code: '1' })
+  const bad = await device.wait((f) => f.t === 'error' || f.t === 'room')
+  assert.equal(bad.t, 'error', '1 位验证码应被拒')
+  assert.equal(bad.code, 'invalid_code')
+
+  device.send({ t: 'room_create', view_only: false, code: '246813' })
+  const good = await device.wait((f) => f.t === 'error' || f.t === 'room')
+  assert.equal(good.t, 'room', '6 位数字应放行')
+
+  device.socket.close()
+})
+
+test('刷新时也校验验证码格式', async () => {
+  const device = await connectDevice({ deviceId: 'dev-code-refresh' })
+  await openRoom(device, { code: '246813' })
+
+  device.send({ t: 'room_refresh', code: '99' })
+  const err = await device.wait((f) => f.t === 'error')
+  assert.equal(err.code, 'invalid_code')
+  device.socket.close()
+})
+
+test('房间被销毁后不能再刷新出链接', async () => {
+  // `entry` 是连接闭包里的引用，只有桌面端自己断连才置空。房间被锁定销毁
+  // 不会碰它，漏判就会给一个已不存在的房间换钥并回一个扫不开的二维码。
+  const device = await connectDevice({ deviceId: 'dev-revive' })
+  const { room, key } = await openRoom(device, { code: '246813' })
+
+  // 手机连错三次把房间锁掉。security_lockout 在循环里就已经发出来了，
+  // 而 wait 只看调用之后的帧，所以直接查已收记录。
+  const phone = await connectPhone(room, key)
+  await phone.wait((f) => f.t === 'need_code')
+  for (let i = 0; i < 3; i += 1) {
+    phone.send({ t: 'auth', code: '000000' })
+    await phone.wait((f) => f.t === 'bad_code' || f.t === 'error')
+  }
+  const lockout = device.frames.find((f) => f.t === 'security_lockout')
+  assert.ok(lockout, `桌面端应收到 security_lockout，实收：${device.frames.map((f) => f.t).join(',')}`)
+
+  device.send({ t: 'room_refresh', code: '246813' })
+  const err = await device.wait((f) => f.t === 'error' || f.t === 'room')
+  assert.equal(err.t, 'error', '死房间不该被刷新复活')
+  assert.equal(err.code, 'no_room')
+
+  device.socket.close()
+  phone.socket.close()
+})
+
+test('同连接重复建房幂等：还是那个房间，不产生孤儿', async () => {
+  const device = await connectDevice({ deviceId: 'dev-orphan' })
+  const first = await openRoom(device)
+  const second = await openRoom(device)
+  // 旧语义是「销旧建新」——但断线保房后这条路径意味着每次重连都换
+  // 链接，手机端的地址天天作废。现在重复建房只是「确保我有房」，
+  // roomId 与 key 都不变，也就根本不可能产生孤儿房间让旧链接续用。
+  assert.equal(first.room, second.room, '重复建房应返回同一房间')
+  assert.equal(first.key, second.key, '重复建房不换钥')
+
+  const alive = await connectPhone(second.room, second.key)
+  await alive.wait(isHelloOk)
+  alive.socket.close()
+  device.socket.close()
+})
+
+test('设备标识为空或超长时拒绝', async () => {
+  // 空串更早就被 `if (frame.role === 'device' || frame.device_id)` 判成非桌面端，
+  // 落到 unknown_role；超长的则会走进设备分支被 bad_device_id 拦下。
+  // 两条都拒，代码不同但语义一致，所以只断言「被拒」。
+  const empty = await handshake({ t: 'hello', device_id: '', protocol: 2, enroll: SECRET, meta: '' })
+  assert.equal(empty.reply.t, 'error')
+  assert.equal(empty.reply.code, 'unknown_role')
+
+  const long = await handshake({ t: 'hello', device_id: 'd'.repeat(200), protocol: 2, enroll: SECRET, meta: '' })
+  assert.equal(long.reply.t, 'error')
+  assert.equal(long.reply.code, 'bad_device_id')
+})
+
+test('注册尝试过于频繁被限流', async () => {
+  // 注册码校验走 scrypt，是唯一「未认证 + 会阻塞主线程」的鉴权分支
+  const tight = await startRelay(PORT + 12, { ENROLL_ATTEMPT_PER_MIN: '2', CONNECT_PER_MIN: '5000' })
+  try {
+    let limited = null
+    for (let i = 0; i < 5 && !limited; i += 1) {
+      const { reply } = await handshake(
+        { t: 'hello', device_id: `dev-enroll-${i}`, protocol: 2, enroll: 'guess', meta: '' },
+        PORT + 12,
+      )
+      if (reply.t === 'error' && reply.code === 'rate_limited') limited = reply
+    }
+    assert.ok(limited, '注册尝试超过阈值后必须被限流')
+  } finally {
+    tight.proc.kill()
+    rmSync(tight.devicesFile, { force: true })
+  }
+})
+
+test('设备数量达上限后拒绝新设备', async () => {
+  const tiny = await startRelay(PORT + 13, { MAX_DEVICES: '2', CONNECT_PER_MIN: '5000', ENROLL_ATTEMPT_PER_MIN: '5000' })
+  try {
+    for (const id of ['dev-cap-1', 'dev-cap-2']) {
+      const { reply } = await handshake({ t: 'hello', device_id: id, protocol: 2, enroll: SECRET, meta: '' }, PORT + 13)
+      assert.equal(reply.t, 'hello_ok', `${id} 应注册成功`)
+    }
+    const extra = await handshake({ t: 'hello', device_id: 'dev-cap-3', protocol: 2, enroll: SECRET, meta: '' }, PORT + 13)
+    assert.equal(extra.reply.t, 'error')
+    assert.equal(extra.reply.code, 'too_many_devices')
+  } finally {
+    tiny.proc.kill()
+    rmSync(tiny.devicesFile, { force: true })
+  }
+})
+
+test('日志里既没有会话内容，也没有房间验证码', async () => {
+  // 之前的日志测试只断言了 payload 不出现。`code` 字段名和「限流原因」
+  // 撞车，将来一句 log.warn('code_rejected', {code}) 就能把 6 位码写进磁盘。
+  const logs = []
+  const noisy = await startRelay(PORT + 14, {
+    LOG_LEVEL: 'info',
+    CONNECT_PER_MIN: '5000',
+    ROOM_CREATE_PER_MIN: '5000',
+    CODE_ATTEMPT_PER_MIN: '5000',
+    ENROLL_ATTEMPT_PER_MIN: '5000',
+  })
+  noisy.proc.stdout.on('data', (chunk) => logs.push(chunk.toString()))
+  const SECRET_CODE = '918273'
+  try {
+    const device = await connectDevice({ deviceId: 'dev-log2', port: PORT + 14 })
+    const { room, key } = await openRoom(device, { code: SECRET_CODE })
+    const phone = await connectPhone(room, key, { port: PORT + 14 })
+    await phone.wait((f) => f.t === 'need_code')
+    phone.send({ t: 'auth', code: '000000' })
+    await phone.wait((f) => f.t === 'bad_code')
+    phone.send({ t: 'auth', code: SECRET_CODE })
+    await phone.wait(isHelloOk)
+    await new Promise((r) => setTimeout(r, 300))
+
+    const text = logs.join('')
+    assert.equal(text.includes(SECRET_CODE), false, `日志绝不能含房间验证码：${text.slice(-400)}`)
+    assert.equal(text.includes(SECRET), false, '日志绝不能含注册码')
+
+    device.socket.close()
+    phone.socket.close()
+  } finally {
+    noisy.proc.kill()
+    rmSync(noisy.devicesFile, { force: true })
+  }
+})

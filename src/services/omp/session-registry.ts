@@ -1,0 +1,789 @@
+/**
+ * 会话客户端注册表：tabId → OmpSession。
+ * 页面被 keep-alive 缓存或重建时，运行中的会话进程与状态不丢。
+ *
+ * 另维护 taskId → tabId 的绑定：侧栏用它在会话行上画「运行中/未运行」小点，
+ * 并支持主动结束会话进程（释放内存；会话记录仍在，可再次点击恢复）。
+ */
+import { computed, ref, shallowRef } from 'vue'
+import type { OmpSession } from './rpc-client'
+import { getRunRecord, isExpired, clearRunningRecord, isFailureHandled, markFailureHandled } from './session-run-log'
+import { findPendingPlanId } from './turn-stats'
+import type { TodoPhaseView } from './transcript'
+
+/**
+ * 计划任务（todoPhases）按 omp sessionId 的暂存。
+ *
+ * omp 的 todo 是**进程内存态**：--resume 恢复会话时不还原（实测
+ * get_state.todoPhases 为空），而桌面端 state.todos 的唯一数据源就是
+ * get_state。于是任何让 runtime 释放的操作（空闲回收、LRU 回收、
+ * 自然退出、手动结束进程）之后切回该会话，resume 重建都会把待办清掉。
+ * releaseRuntime 时把最后的全量快照暂存于此，resume 初始加载完成
+ * （get_state 已把 state.todos 写空）后取回写回（见 workbench createSession）。
+ */
+const stashedTodos = new Map<string, TodoPhaseView[]>()
+/** 暂存上限：不再 resume 的会话也会占位，超限按插入序淘汰最旧。 */
+const MAX_STASHED_TODOS = 64
+
+export function stashSessionTodos(sessionId: string, todos: TodoPhaseView[]): void {
+  if (!sessionId || todos.length === 0) return
+  stashedTodos.set(sessionId, todos.map((phase) => ({ ...phase, tasks: [...phase.tasks] })))
+  while (stashedTodos.size > MAX_STASHED_TODOS) {
+    const oldest = stashedTodos.keys().next().value
+    if (oldest === undefined) break
+    stashedTodos.delete(oldest)
+  }
+}
+
+export function takeStashedTodos(sessionId: string): TodoPhaseView[] | undefined {
+  if (!sessionId) return undefined
+  const todos = stashedTodos.get(sessionId)
+  stashedTodos.delete(sessionId)
+  return todos
+}
+
+/** 最多保留的 live OmpSession runtime；超出后把最旧 runtime 降级为 snapshot。 */
+export const MAX_LIVE_SESSIONS = 8
+/** 最多保留的已退出 transcript snapshot；超过后按 LRU 回收最旧 snapshot。 */
+export const MAX_SESSION_SNAPSHOTS = 32
+/** 语义更明确的别名，供调用方/测试引用而不改变原有 API。 */
+export const MAX_LIVE_SESSION_RUNTIMES = MAX_LIVE_SESSIONS
+
+const liveSessions = new Map<string, OmpSession>()
+const sessionSnapshots = new Map<string, OmpSession>()
+
+interface RuntimeReleaseBinding {
+  previous?: (reason: string) => void
+  hook: (reason: string) => void
+}
+const runtimeReleaseBindings = new WeakMap<OmpSession, RuntimeReleaseBinding>()
+
+/** 当前 UI 偏好的 tab：回收时优先保留，避免切换回来时当前页面突然失效。 */
+let preferredTabId: string | null = null
+
+/** taskId → tabId（响应式：侧栏小点随之联动） */
+const taskSessions = ref<Record<string, string>>({})
+
+/** 注册表代数：register/remove 时递增，让依赖会话清单的 computed 失效重算 */
+const registryTick = ref(0)
+
+function detachRuntimeRelease(session: OmpSession): void {
+  const binding = runtimeReleaseBindings.get(session)
+  if (!binding) return
+  if (session.onRuntimeRelease === binding.hook) session.onRuntimeRelease = binding.previous
+  runtimeReleaseBindings.delete(session)
+}
+
+function attachRuntimeRelease(session: OmpSession): void {
+  if (runtimeReleaseBindings.has(session)) return
+  const previous = session.onRuntimeRelease
+  const hook = (reason: string) => {
+    try {
+      previous?.(reason)
+    } finally {
+      // OmpSession 释放 runtime 后仍保留 transcript；注册表只把它从 live 移入 snapshot。
+      if (liveSessions.get(session.tabId) === session) moveToSnapshot(session)
+    }
+  }
+  runtimeReleaseBindings.set(session, { previous, hook })
+  session.onRuntimeRelease = hook
+}
+
+function pruneSnapshots(): void {
+  while (sessionSnapshots.size > MAX_SESSION_SNAPSHOTS) {
+    let removed = false
+    for (const tabId of sessionSnapshots.keys()) {
+      if (tabId === preferredTabId) continue
+      sessionSnapshots.delete(tabId)
+      removed = true
+      break
+    }
+    // 理论上最多只有一个 preferred；兜底删除最旧项，保证缓存硬上限不被突破。
+    if (!removed) {
+      const oldest = sessionSnapshots.keys().next().value as string | undefined
+      if (oldest === undefined) break
+      sessionSnapshots.delete(oldest)
+    }
+  }
+}
+
+function moveToSnapshot(session: OmpSession): void {
+  const tabId = session.tabId
+  if (liveSessions.get(tabId) === session) liveSessions.delete(tabId)
+  sessionSnapshots.delete(tabId)
+  sessionSnapshots.set(tabId, session)
+  // 降级即回收 runtime：这个会话不再是「在后台跑着」。不清的话 markRunStarted
+  // 写下的 running 会一直悬空，下次启动 reconcileOnStart 改判失败——把一个
+  // 只是被 LRU 挤掉的正常会话标成「运行失败」（与 killTaskSession 同一口径：
+  // 用户/系统主动结束的都不是失败）。这里按 tabId 反查 taskId：LRU 回收走不到
+  // killTaskSession，而一个 tabId 可能被多个 taskId 指向（会话 id 迁移前后）。
+  for (const [taskId, bound] of Object.entries(taskSessions.value)) {
+    if (bound === tabId) clearRunningRecord(taskId)
+  }
+  pruneSnapshots()
+  registryTick.value += 1
+}
+
+function enforceLiveLimit(): void {
+  while (liveSessions.size > MAX_LIVE_SESSIONS) {
+    let candidate: [string, OmpSession] | undefined
+    for (const entry of liveSessions) {
+      if (entry[0] === preferredTabId) continue
+      candidate = entry
+      break
+    }
+    candidate ??= liveSessions.entries().next().value as [string, OmpSession] | undefined
+    if (!candidate) return
+    const [tabId, session] = candidate
+    try {
+      session.dispose()
+    } finally {
+      // 测试替身或异常 dispose 不一定触发 hook；这里仍保证 runtime 不留在 live 表。
+      if (liveSessions.get(tabId) === session) moveToSnapshot(session)
+    }
+  }
+}
+
+export function registerSession(session: OmpSession): void {
+  const tabId = session.tabId
+  const previous = liveSessions.get(tabId) ?? sessionSnapshots.get(tabId)
+  if (previous && previous !== session) {
+    if (liveSessions.get(tabId) === previous) {
+      try {
+        previous.dispose()
+      } finally {
+        liveSessions.delete(tabId)
+      }
+    } else {
+      sessionSnapshots.delete(tabId)
+    }
+    detachRuntimeRelease(previous)
+  }
+
+  attachRuntimeRelease(session)
+  if (session.isDisposed) {
+    liveSessions.delete(tabId)
+    moveToSnapshot(session)
+    return
+  }
+  sessionSnapshots.delete(tabId)
+  liveSessions.delete(tabId)
+  liveSessions.set(tabId, session)
+  enforceLiveLimit()
+  registryTick.value += 1
+}
+
+export function getSession(tabId: string): OmpSession | undefined {
+  // live/snapshot 都是普通 Map；显式读注册表代数，让依赖会话对象的 computed 在回收后失效。
+  void registryTick.value
+  const live = liveSessions.get(tabId)
+  if (live) return live
+  const snapshot = sessionSnapshots.get(tabId)
+  if (snapshot) {
+    // snapshot 采用 LRU：回看一次即可延长保留时间。
+    sessionSnapshots.delete(tabId)
+    sessionSnapshots.set(tabId, snapshot)
+  }
+  return snapshot
+}
+
+export function removeSession(tabId: string): void {
+  const session = liveSessions.get(tabId) ?? sessionSnapshots.get(tabId)
+  if (session) detachRuntimeRelease(session)
+  liveSessions.delete(tabId)
+  sessionSnapshots.delete(tabId)
+  if (preferredTabId === tabId) preferredTabId = null
+  registryTick.value += 1
+}
+
+/** 全部在册会话（live + 有界 snapshot；调用方仍应自行过滤 isDisposed）。 */
+export function allSessions(): OmpSession[] {
+  void registryTick.value
+  return [...liveSessions.values(), ...sessionSnapshots.values()]
+}
+
+/** 只读计数：给生命周期测试/诊断确认 live 与 snapshot 都没有越过硬上限。 */
+export function sessionRegistryCounts(): { live: number; snapshots: number } {
+  void registryTick.value
+  return { live: liveSessions.size, snapshots: sessionSnapshots.size }
+}
+
+/** 模型刷新最多并发 4 路；single-flight 防止保存/登录事件叠成 RPC 风暴。 */
+let refreshAllModelsPromise: Promise<void> | null = null
+export const MODEL_REFRESH_CONCURRENCY = 4
+
+/**
+ * 让所有在册会话重拉 `get_available_models`。
+ *
+ * 触发场景：用户在设置页保存了自定义供应商（增/删/改 model），落盘到 `models.yml`；
+ * 但 omp 子进程内已加载的目录缓存不会主动重读，session.state.models 还是旧的。
+ */
+export function refreshAllSessionModels(): Promise<void> {
+  if (refreshAllModelsPromise) return refreshAllModelsPromise
+
+  const targets = allSessions().filter((session) => !session.isDisposed)
+  const promise = (async () => {
+    let cursor = 0
+    const worker = async () => {
+      while (cursor < targets.length) {
+        const session = targets[cursor]
+        cursor += 1
+        if (!session || session.isDisposed) continue
+        await session.refreshModels().catch(() => undefined)
+      }
+    }
+    const workers = Array.from(
+      { length: Math.min(MODEL_REFRESH_CONCURRENCY, targets.length) },
+      () => worker(),
+    )
+    await Promise.all(workers)
+  })()
+  refreshAllModelsPromise = promise
+  const clear = () => {
+    if (refreshAllModelsPromise === promise) refreshAllModelsPromise = null
+  }
+  promise.then(clear, clear)
+  return promise
+}
+
+export function disposeAllSessions(): void {
+  const all = [...liveSessions.values(), ...sessionSnapshots.values()]
+  // 先摘掉回调，避免 dispose 触发的 runtime-release 重新把对象塞回 snapshot。
+  for (const session of all) detachRuntimeRelease(session)
+  for (const session of all) session.dispose()
+  liveSessions.clear()
+  sessionSnapshots.clear()
+  preferredTabId = null
+  uiCarrierPreferred.value = null
+  taskSessions.value = {}
+  registryTick.value += 1
+}
+
+/** 建会话时登记 taskId ↔ tabId */
+export function bindTaskSession(taskId: string, tabId: string): void {
+  taskSessions.value[taskId] = tabId
+}
+
+/**
+ * 主动结束会话：杀掉 omp 子进程并解除绑定（减少内存占用）。
+ * 会话记录不受影响，侧栏再点即恢复（重新 resume）。
+ *
+ * 只清「进行中」的运行痕迹（用户主动停止不是失败）；已判定的失败保留，
+ * 那是上一次执行的真实结果，正是侧栏该回看的信息。
+ */
+export function killTaskSession(taskId: string): void {
+  const tabId = taskSessions.value[taskId]
+  if (!tabId) return
+  getSession(tabId)?.dispose()
+  removeSession(tabId)
+  delete taskSessions.value[taskId]
+  clearRunningRecord(taskId)
+}
+
+/**
+ * 按 tabId 结束会话（供只有 tabId 的调用方使用，如空闲超时自动退出）。
+ *
+ * 不再经由 taskSessions 反查 taskId：反查不到时旧实现会拿空串去调
+ * killTaskSession，整条链静默无操作，而调用方已经弹了「已释放」——
+ * 界面说释放了，进程其实还在跑。这里直接按 tabId 收口。
+ */
+export function killSessionByTabId(tabId: string): void {
+  getSession(tabId)?.dispose()
+  removeSession(tabId)
+  // 一个 tabId 可能被多个 taskId 指向（会话 id 迁移前后的窗口），
+  // 只清 find 到的第一个会留下悬空的绑定与运行记录
+  const owners = Object.keys(taskSessions.value).filter((id) => taskSessions.value[id] === tabId)
+  for (const id of owners) {
+    delete taskSessions.value[id]
+    clearRunningRecord(id)
+  }
+}
+
+/** 页面侧关闭任务标签时调用（进程可能仍在跑，需一并回收） */
+export function unbindTaskSession(taskId: string): void {
+  const tabId = taskSessions.value[taskId]
+  if (!tabId) return
+  const session = getSession(tabId)
+  if (session) session.dispose()
+  removeSession(tabId)
+  delete taskSessions.value[taskId]
+}
+
+/**
+ * 只解除 taskId → tabId 的绑定（不动注册表、不碰进程）：
+ * 新建会话把内部 new-<ts> 临时 id 迁到会话文件 id 后，清掉旧键用这个——
+ * 误用 unbindTaskSession 会把会话从注册表摘掉，视图立刻失去 activeSession。
+ */
+export function dropTaskBinding(taskId: string): void {
+  delete taskSessions.value[taskId]
+}
+
+/** 会话是否在后台存活（进程未退出且未被主动关闭）：侧栏绿点判定，模板内调用保持响应式 */
+export function isTaskAlive(taskId: string): boolean {
+  const tabId = taskSessions.value[taskId]
+  if (!tabId) return false
+  const session = getSession(tabId)
+  return !!session && !session.isDisposed && session.state.status.exitCode === null
+}
+
+/**
+ * 智能计划待确认：回合已停、消息流末尾挂着「按计划执行 / 调整计划」卡片。
+ *
+ * 判据是**正文内容**（末尾那条计划消息之后没有新的用户消息），与消息流的计划卡片
+ * 同源（findPendingPlanId）。内容判据本身没有上界——消息一直在，标记就一直在——
+ * 所以必须自己加两道门：
+ * - 进程存活：死会话上永远等不到确认，标记只会误导（点进去什么也点不动）；
+ * - 未在生成中：计划正文是流式吐出来的，标题一到就命中，而这时回合还没结束
+ *   （消息流的卡片此刻按钮也是禁用的）。不加这道门，侧栏会在模型还在写计划时
+ *   就催用户确认。
+ * - 且该计划**还没被查看过**（见 viewedPlans）：侧栏的用途是「提醒你去看一眼」，
+ *   看过了就不该继续催。
+ */
+function isPlanAwaitingConfirm(session: OmpSession, taskId: string): boolean {
+  const status = session.state.status
+  if (session.isDisposed || status.exited || status.exitCode !== null) return false
+  if (status.streaming || status.awaitingResponse) return false
+  const planId = findPendingPlanId(session.state.messages)
+  if (planId === null) return false
+  return !isPlanViewed(taskId, planId)
+}
+
+/* ---------- 「已查看」记账（侧栏待办标记的去重） ----------
+ *
+ * 侧栏的「待确认」标记是**提醒去看一眼**，不是权限门：用户已经点进那个会话、
+ * 计划就摆在眼前了，还继续标红点只是在制造噪声。而判据本身是纯内容的
+ * （findPendingPlanId 没有已读概念），所以需要在这里记一笔「这条计划被看过」。
+ *
+ * 记的是 **plan message id** 而非 taskId：同一会话可能先后产出多条计划，
+ * 看过第一条不该把第二条也静默吞掉。
+ * 只存内存：重启后重新提醒一次是可接受的行为（用户未必还记得）。
+ *
+ * `viewedPlansVersion` 是给模板用的响应式信号：Map 本身不可响应，侧栏的
+ * `isTaskAwaitingInput()` 调用不会因记账而重算——记账后递增它来触发重渲染。
+ */
+const viewedPlans = new Map<string, Set<string>>()
+const viewedPlansVersion = ref(0)
+
+/** 侧栏模板读它建立依赖（值本身无意义，只为让「已查看」的写入能触发重算） */
+export function planViewedVersion(): number {
+  return viewedPlansVersion.value
+}
+
+/** 记下某人看过了某会话的某条计划；侧栏读它来抑制重复提醒 */
+export function markPlanViewed(taskId: string, planMessageId: string): void {
+  let seen = viewedPlans.get(taskId)
+  if (!seen) {
+    seen = new Set()
+    viewedPlans.set(taskId, seen)
+  }
+  if (seen.has(planMessageId)) return
+  seen.add(planMessageId)
+  viewedPlansVersion.value += 1
+}
+
+function isPlanViewed(taskId: string, planMessageId: string): boolean {
+  return viewedPlans.get(taskId)?.has(planMessageId) ?? false
+}
+
+/**
+ * 把某任务「当前待确认的计划」记成已查看。会话被打开时调用。
+ *
+ * 返回是否真有记账（供调用方决定要不要刷新侧栏）——没有待确认计划时是 no-op。
+ * 需要外部传 taskId：`OmpSession` 本身不带它（注册表里是 taskId → tabId → session 的反查）。
+ */
+export function markSessionPlansViewed(taskId: string): boolean {
+  const session = getTaskSession(taskId)
+  if (!session) return false
+  const planId = findPendingPlanId(session.state.messages)
+  if (planId === null) return false
+  markPlanViewed(taskId, planId)
+  return true
+}
+
+/**
+ * 该会话是否卡在等用户应答的 UI 请求上（路径护栏授权、OAuth 登录等）。
+ *
+ * 与 isSessionBusy 刻意分开：那个回答「现在动它安不安全」，把工具、子智能体、
+ * 排队计数都算进去；这里只回答「它在等你点一下」——是**需要用户去做点什么**的
+ * 状态，性质不同，值得在侧栏单独立一个提示。混进 isSessionBusy 只会让「有工具在跑」
+ * 也被标成待确认，反而稀释了这个信号。
+ *
+ * 判据有两类，都满足「不处理就永远停在这」：
+ * - 未过期的待应答 UI 请求（extension_ui_request）；**不**按 streaming 门控：
+ *   路径护栏正是在工具执行中途发问的，按「在生成中」过滤会把最常见的场景滤掉；
+ * - 智能计划待确认（见 isPlanAwaitingConfirm）且该计划还没被查看过。这一类原先只在
+ *   消息流内部判定，侧栏看不到——现场里会话停在等确认，用户在侧栏扫过去以为它只是闲着。
+ */
+export function isTaskAwaitingInput(taskId: string): boolean {
+  const session = getTaskSession(taskId)
+  if (!session) return false
+  if (hasPendingUiRequest(session)) return true
+  return isPlanAwaitingConfirm(session, taskId)
+}
+
+/**
+ * 会话最近一次运行的结果（侧栏右侧小点）：
+ * - running：正在生成回复（橙点）；
+ * - failed：最近一个回合失败，或进程异常退出（红点）；
+ * - done：进程存活但当前空闲，上一个回合正常结束（蓝点）；
+ * - stopped：没有后台进程，或还没跑过任何回合（侧栏不展示右侧点，只留左侧灰点）。
+ *
+ * 进程不在册时回落到持久化的运行记录（session-run-log）：这样「上次没跑完就关了」
+ * 或「上次失败后进程已退出」仍然显示红点，而不是退回无状态。
+ */
+export type TaskRunState = 'running' | 'failed' | 'done' | 'stopped'
+
+/** 是否已经跑过真实回合（刚打开的会话没有运行结果可展示） */
+function hasRunHistory(session: OmpSession): boolean {
+  return session.state.messages.some((message) => message.role === 'user' || message.role === 'assistant')
+}
+
+export function taskRunState(taskId: string): TaskRunState {
+  const tabId = taskSessions.value[taskId]
+  const session = tabId ? getSession(tabId) : undefined
+  if (!session || session.isDisposed) return 'stopped'
+  const status = session.state.status
+  if (status.exitCode !== null) return status.exitCode === 0 ? 'stopped' : 'failed'
+  if (status.streaming) return 'running'
+  if (status.lastRunFailed) return 'failed'
+  // 后台在途与 streaming 归为同一个「运行中」：agent 让出回合等子代理时 streaming
+  // 已是 false，但活还没干完——只认 streaming 会把那 17 分钟显示成「已完成」
+  // （实测 duration="17m31s" 的子代理等待期），那是个假信号。
+  // 放在 lastRunFailed 之后：「上一轮失败了」是用户要看到的结果，不该被后台在途盖掉。
+  //
+  // 必须带帧流静默上界：这个位只有三处写入源（get_state 快照 / session_settled /
+  // prompt_result），清它靠的是 agent_start。后台任务自然跑完而 omp 不再发帧时
+  // 它会恒为 true，经 isTaskBusy 把归档与项目清理一起永久堵死。
+  // 判据同样是「帧流还在不在动」——后台任务完成时本来就会发帧。
+  if (status.hasPendingAsyncWork && !isStaleBusy(session.state.lastFrameAt, Date.now())) {
+    return 'running'
+  }
+  return hasRunHistory(session) ? 'done' : 'stopped'
+}
+
+/** 按 taskId 取运行中的会话客户端（无绑定或已回收返回 undefined） */
+export function getTaskSession(taskId: string): OmpSession | undefined {
+  const tabId = taskSessions.value[taskId]
+  return tabId ? getSession(tabId) : undefined
+}
+
+/**
+ * 会话是否「正在忙」——破坏性操作（归档、空闲回收、关标签）的统一拦截口径。
+ *
+ * 判据不能只看「有没有帧流入」：`lastFrameAt` 只在收到帧时前进，而下面几种
+ * 状态期间帧流可以长时间为空，光靠帧间隔会把「正在执行」误判成「闲置」：
+ * - `streaming`：正在流式输出；
+ * - `awaitingResponse`：prompt 已发出、首个回应帧未到；
+ * - 待应答的 `extension_ui_request`：omp 卡在等宿主回答（**仅限未过期的**，
+ *   见 UI_REQUEST_LIVENESS_MS —— 没有上界时整晚不答的请求会废掉自动压缩与超时退出）；
+ * - **有工具仍在 running**：长耗时工具（构建 / sleep）执行期间不再有帧，
+ *   但工具条目自己记着 startedAt，是「确实在干活」的直接证据；
+ * - **有子智能体仍在 running**：detached 子智能体按设计脱离父回合运行，
+ *   父回合的 agent_end 早就发过了 —— 这时父会话看着完全空闲，子进程却还在跑。
+ *   只看 streaming / 帧间隔会把这种会话当闲置杀掉，正在跑的子任务被腰斩；
+ * - **omp 报告后台仍有活干**（`hasPendingAsyncWork`）：async bash / task 子代理 /
+ *   eval 或待投递的结果会在完成时注入后续回合把会话唤醒。它是「会话静默却仍在进行」
+ *   的权威依据，此前只有侧栏小点（taskRunState）在用，忙碌判定漏了它 ——
+ *   结果是「侧栏显示运行中、归档与空闲回收却当成闲置」的自相矛盾。
+ *
+ * 每一条判据都必须有存活上界（UI 请求见 UI_REQUEST_LIVENESS_MS，其余见 STALE_BUSY_MS）。
+ * 任一条永久为真，空闲自动压缩与超时退出就会一起失效——实测一条整晚没人回答的 UI
+ * 请求让会话从 23:20 挂到次日 08:17 未回收，上下文涨到 76 万 token。判断「还在忙」
+ * 可以靠状态位，判断「不再忙」绝不能靠状态位消失。
+ */
+export function isSessionBusy(session: OmpSession | null | undefined): boolean {
+  if (!session || session.isDisposed) return false
+  const status = session.state.status
+  if (status.exitCode !== null) return false
+  if (status.streaming || status.awaitingResponse) return true
+  if (hasPendingUiRequest(session)) return true
+  if (hasRunningTool(session)) return true
+  if (hasRunningSubagent(session)) return true
+  // 后台在途与 taskRunState 同口径：同一份判据两处各写一遍必然走偏，
+  // 复用它避免再出现「小点说在跑、归档却放行」的裂缝。
+  if (status.hasPendingAsyncWork && !isStaleBusy(session.state.lastFrameAt, Date.now())) return true
+  // omp 侧还有排队消息（steer/followUp 未消化完）时同样视为作业中；
+  // 与上面几条同受 STALE_BUSY_MS 约束——排队计数同样只会被新快照刷新。
+  return status.queuedMessageCount > 0 && !isStaleBusy(session.state.lastFrameAt, Date.now())
+}
+
+/**
+ * 后台还在跑、但**当前空闲**的会话（"可释放"的候选）。
+ *
+ * 与 `isSessionBusy` 是同一套判据的反面：这里要挑的是**活着但不忙**的会话——
+ * 正在跑的、流式中的、有工具在跑、有子代理在跑、后台还有活干的，一律排除。
+ *
+ * 用途：「一键释放内存」只能结束这类会话。结束一个正在跑的会话会腰斩当前回合，
+ * 而结束空闲会话只是把进程回收掉（记录保留，再点即 resume 重建），代价最小。
+ *
+ * 排序：先按 tabId 排（注册表插入序 ≈ 开起来的时间），保证结果稳定可预期。
+ */
+export function idleLiveSessions(): OmpSession[] {
+  void registryTick.value
+  return [...liveSessions.values()]
+    .filter((session) => !session.isDisposed && session.state.status.exitCode === null)
+    .filter((session) => !isSessionBusy(session))
+    .sort((a, b) => a.tabId.localeCompare(b.tabId))
+}
+
+/**
+ * 待应答 UI 请求的存活上界（毫秒）。
+ *
+ * UI 请求只有被用户作答（respondUi）才出队。用户整晚不回来是常态，一旦如此，
+ * 这条记录会无限期地把会话钉成「忙」——而空闲自动压缩与超时退出都以 isSessionBusy
+ * 为前置，于是两个功能一起失效（实测：会话涨到 76 万 token 整晚不回收，
+ * 第二天恢复时才被引擎侧 snapcompact 一次性压掉）。
+ *
+ * 上界必须**长于**超时退出时长：真有人对着对话框发呆时仍算忙，不该被回收；
+ * 超过上界则认定「等下去也没人答」，放行回收流程。
+ */
+export const UI_REQUEST_LIVENESS_MS = 60 * 60_000
+
+/**
+ * 帧驱动判据的存活上界（毫秒）。
+ *
+ * 与 UI 请求同源的问题：这几条都靠「某状态位没被清掉」来推断还在忙，
+ * 收尾帧一丢状态位就永久停在 running/true——和 UI 请求一样，会把空闲回收、
+ * 超时退出、归档一起废掉（实测一条整晚没人回答的 UI 请求让会话从 23:20 挂到
+ * 次日 08:17 未回收，上下文涨到 76 万 token）。
+ *
+ * 取值锚在 Bash 工具的 300s 墙钟上限之上，留足余量取 1 小时：
+ * 单个工具不存在合法跑满 1 小时的情形，而卡死的状态位 1 小时后必须放行。
+ *
+ * 子智能体与后台在途标记也用它兜底（见 hasRunningSubagent /
+ * taskRunState）：这两者正常运行时都有帧流在动——detached 子代理推进度、
+ * 后台任务完成都会发帧——所以「帧流静默满一小时」本身就是它们已经消失的证据。
+ * **注意**：原先注释写「子智能体靠 get_subagents 归并自愈」，那是错的——
+ * refreshSubagents 全仓只有会话启动与 SubagentPanel 挂载两个调用点，
+ * 没有任何定时刷新，自愈路径事实上不存在。
+ */
+export const STALE_BUSY_MS = 60 * 60_000
+
+/**
+ * 工具条目的存活上界（毫秒）：**只给界面判据用**，与会话回收用的 STALE_BUSY_MS
+ * 分开——后者是一小时级的不可逆保护口径，这里是「这一条工具卡还值不值得信」。
+ *
+ * 取 bash 引擎 300s 墙钟上限的 3 倍（15 分钟）：合法长任务（构建、全量测试）
+ * 在界面上照常计时，而丢了终态帧的幽灵条目超时后放行，交给 idle→interrupted 降级。
+ */
+export const STALE_TOOL_MS = 15 * 60_000
+
+/**
+ * 判据是否已过期（不再计入忙碌）。
+ *
+ * 拿不到时间锚点时一律按「仍忙」处理：宁可多保护一次，也不能因为数据缺失
+ * 把正在执行的会话误判成闲置而杀掉——这与 hasPendingUiRequest 同一条 fail-safe 原则。
+ */
+function isStaleBusy(anchor: number, now: number): boolean {
+  if (!Number.isFinite(anchor) || anchor <= 0) return false
+  return now - anchor >= STALE_BUSY_MS
+}
+
+/**
+ * 会话此刻是否仍在干活 —— **界面各处「运行中」判定的唯一口径**。
+ *
+ * 判据按可靠性排序：
+ * 1. `streaming` / `awaitingResponse`：当前回合在流式输出或在等首个回应；
+ * 2. **仍有子智能体在册且 running**：detached 子代理按设计脱离父回合运行，
+ *    父回合的 `agent_end` 早就发过了，子进程却还在跑。此时 `streaming` 与
+ *    `awaitingResponse` 全为 false，界面看起来完全空闲（实测 17 分 31 秒的等待期）；
+ * 3. **仍有工具条目 running**：长耗时工具（构建 / sleep）执行期间不再有帧。
+ *
+ * **不要拿 `hasPendingAsyncWork` 当主判据**：它在 `agent_start` 时会被清零
+ * （见 transcript.ts），而后台子智能体推进度本身就会触发新的 agent_start，
+ * 于是「子代理还在跑、标志位已被清」——正是「只有子智能体在跑时底部计时消失」
+ * 的成因。它只能作为补充信号，且必须配存活上界（卡住时恒为 true，会让表盘永久空转）。
+ *
+ * 子智能体与工具**不套** STALE_BUSY_MS 静默上界：那是一小时级的保护口径，
+ * 用于「要不要回收/杀进程」这类不可逆判断；界面上的计时与状态展示需要「此刻」，
+ * 套上界会让已消失的后台任务在屏幕上挂一小时。用户自己看得到子智能体控制台，
+ * 真有幽灵条目（subagent_lifecycle 丢帧）由那里点取消即可。
+ */
+export function hasLiveWork(session: OmpSession | null | undefined): boolean {
+  if (!session || session.isDisposed) return false
+  const status = session.state?.status
+  if (!status) return false
+  // exitCode 用松散 != null 而非 !== null / 真值判断——三种情况要分开：
+  // undefined = 字段缺失（精简状态 / 测试替身，不能当成已退出），
+  // null = 进程还活着，0 与非 0 = 已退出（两种都要拦）。
+  // 真值判断会漏掉 exitCode===0（正常退出），!== null 会误伤 undefined。
+  if (status.exitCode != null) return false
+  if (status.streaming || status.awaitingResponse) return true
+  // subagents / messages 走 ?? []：本函数被界面多处与测试直接调用，
+  // 不能假设调用方构造的是完整的 createTranscriptState（缺字段时判成不在跑，
+  // 表现为指示器整枚消失——宁可少判也不能抛错崩掉整条 computed 链）。
+  if ((session.state.subagents ?? []).some((agent) => agent.status === 'running')) return true
+  // 工具条目套 STALE_TOOL_MS 上界（与 isSessionBusy 的会话级一小时上界不同档）：
+  // 丢了终态帧的 running 条目不能把界面永久钉成「运行中」——任务面板转圈永不熄灭、
+  // 输入栏计时永远走。锚点优先条目自己的 startedAt，其次其最近活动帧，最后会话帧流。
+  // 有 running 条目但全部超界 → 不因它们判活，落到下面的 pendingAsyncWork 分支：
+  // 幽灵条目是「不计入」而不是「否决」——否则一条僵尸卡会压掉另一路新鲜的
+  // 异步忙信号（hasPendingAsyncWork），指示器提前熄灭（ocr 第三轮审计）。
+  const now = Date.now()
+  for (const message of session.state.messages ?? []) {
+    for (const tool of message.tools) {
+      if (tool.status !== 'running') continue
+      const anchor = tool.startedAt ?? tool.lastActivityAt ?? session.state.lastFrameAt
+      // 三个锚点全缺（fresh state 的 lastFrameAt 初值 0）时按「仍忙」处理：
+      // 缺数据宁可多显示一次运行中，也不能让计时器永远走——那会误导用户以为会话还活着。
+      if (!anchor || now - anchor < STALE_TOOL_MS) return true
+    }
+  }
+  return status.hasPendingAsyncWork === true && !isStaleBusy(session.state.lastFrameAt, now)
+}
+
+/**
+ * 是否仍有工具在执行。
+ *
+ * 锚点与 hasLiveWork 同链（startedAt → lastActivityAt → 会话帧流）：缺中间层会把
+ * 「无 startedAt 但 update 帧不断刷新 lastActivityAt」的长任务误判成幽灵。
+ * 两者都拿不到时按「仍忙」处理。
+ */
+function hasRunningTool(session: OmpSession): boolean {
+  const now = Date.now()
+  return session.state.messages.some((message) =>
+    message.tools.some(
+      (tool) =>
+        tool.status === 'running' &&
+        !isStaleBusy(tool.startedAt ?? tool.lastActivityAt ?? session.state.lastFrameAt, now),
+    ),
+  )
+}
+
+/**
+ * 仍有子智能体在跑。
+ *
+ * 加帧流静默上界（不是裸时间界）：detached 子智能体按设计可以脱离父回合跑很久，
+ * 所以不能按「跑了多久」判死；但它活着时一定在发帧（进度、完成、生命周期），
+ * 帧流静默满 STALE_BUSY_MS 本身就是它已经消失的证据。
+ *
+ * 原先这里刻意不设界，理由是「自愈靠 get_subagents 归并」——该假设经核实不成立：
+ * refreshSubagents 全仓只有会话启动与 SubagentPanel 挂载两处调用，没有定时刷新。
+ */
+function hasRunningSubagent(session: OmpSession): boolean {
+  if (!session.state.subagents.some((agent) => agent.status === 'running')) return false
+  return !isStaleBusy(session.state.lastFrameAt, Date.now())
+}
+
+/**
+ * 仍有**未过期**的待应答 UI 请求。
+ *
+ * 过期判定按请求自身的到达时刻，不看会话帧流：帧流停了不代表用户没在对话框前，
+ * 但停太久就说明这条请求已经等不到答案了。
+ */
+function hasPendingUiRequest(session: OmpSession): boolean {
+  const now = Date.now()
+  return session.state.uiRequests.some((request) => {
+    const at = request.requestedAt
+    // 拿不到到达时刻（历史状态、字段缺失）时按「刚到」处理。
+    // 这里必须 fail-safe 偏向保护：若把无法定年的请求当成陈旧，
+    // 「正卡在对话框上」的会话会被立刻判成闲置而误杀——那正是当初把 UI 请求
+    // 计入 isSessionBusy 要避免的事。宁可多保护一次，下一轮还能自然过期。
+    if (typeof at !== 'number' || !Number.isFinite(at)) return true
+    return now - at < UI_REQUEST_LIVENESS_MS
+  })
+}
+
+/** 按 taskId 判忙（归档等既有调用方）：running 已由 taskRunState 覆盖，其余走会话级判定 */
+export function isTaskBusy(taskId: string): boolean {
+  if (taskRunState(taskId) === 'running') return true
+  return isSessionBusy(getTaskSession(taskId))
+}
+
+/* ---------- UI 请求承载会话（单源：登录流程与应答对话框必须选同一个会话） ---------- */
+
+/** 组件级首选（当前打开任务的会话）；失效时回落最新存活会话。shallowRef：会话是类实例，不做深层解包 */
+const uiCarrierPreferred = shallowRef<OmpSession | null>(null)
+
+export function setUiCarrierPreferred(session: OmpSession | null): void {
+  uiCarrierPreferred.value = session
+  preferredTabId = session?.tabId ?? null
+  if (session) {
+    // 重新成为当前 UI 的会话时刷新 LRU 位置。
+    const snapshot = sessionSnapshots.get(session.tabId)
+    if (snapshot === session) {
+      sessionSnapshots.delete(session.tabId)
+      sessionSnapshots.set(session.tabId, session)
+    }
+  }
+}
+
+function isAlive(session: OmpSession | null): session is OmpSession {
+  return !!session && !session.isDisposed && session.state.status.exitCode === null
+}
+
+/**
+ * extension_ui_request 的应答承载会话（响应式）：
+ * 首选当前打开任务的会话，否则取注册表里最新的存活会话。
+ * 设置页的订阅登录与 App 级 UiRequestDialog 都从这里取——两个入口各选各的
+ * 会话会导致「帧发给 A、对话框在答 B」，登录流程静默挂死。
+ */
+export const uiCarrierSession = computed<OmpSession | null>(() => {
+  void registryTick.value
+  if (isAlive(uiCarrierPreferred.value)) return uiCarrierPreferred.value
+  const alive = allSessions().filter(isAlive)
+  return alive.length ? alive[alive.length - 1] : null
+})
+
+/**
+ * 侧栏展示用的运行结果：实时状态有话说就用实时状态，否则回落到持久化记录。
+ *
+ * 「实时状态没话说」包括两种情形：进程根本不在册（重启后 / 已退出），
+ * 以及进程在册但当前空闲且还没跑过任何回合。两种情形下，上次留下的失败
+ * 才是更有信息量的那个——正是用户要回看的「上一次执行结果」。
+ */
+export function displayRunState(taskId: string): TaskRunState {
+  const live = taskRunState(taskId)
+  if (live !== 'stopped') return live
+  const record = getRunRecord(taskId)
+  if (!record || isExpired(record)) return 'stopped'
+  return record.status === 'failed' ? 'failed' : 'running'
+}
+
+/**
+ * 这次失败发生在什么时候（用于与「已查看」水位线比较）。
+ *
+ * 取「实时失败时刻」与「持久化记录时刻」中更晚的那个：两者同源但写入时机略有
+ * 前后差（实时位在 message_end 写，记录在回合收尾写），取晚的那个才是保守口径
+ * ——宁可多挂一次红点，也不要把没看过的失败误判成已处理。
+ */
+function failureAt(taskId: string, session: OmpSession | undefined): number {
+  const record = getRunRecord(taskId)
+  const recordAt = record?.status === 'failed' ? record.at : 0
+  const status = session?.state.status
+  const liveAt = status?.lastRunFailed ? status.lastFailureAt || 0 : 0
+  return Math.max(recordAt, liveAt)
+}
+
+/**
+ * 侧栏小点展示用的运行结果：**看过的失败不再展示**（记录仍在）。
+ *
+ * 红点是「你还没去看」的提醒——用户点进会话、看到报错之后就该撤掉，
+ * 否则它会一直挂在列表里，第二次失败时还会让人误以为是同一次。
+ *
+ * 与 `displayRunState` 的差别只在失败这一态：展示层隐藏已处理的失败，
+ * 右键菜单的「继续上次中断的工作」仍按原始记录判定（那条能力不能被红点消失顺带砍掉）。
+ */
+export function visibleRunState(taskId: string): TaskRunState {
+  const state = displayRunState(taskId)
+  if (state !== 'failed') return state
+  const tabId = taskSessions.value[taskId]
+  const session = tabId ? getSession(tabId) : undefined
+  return isFailureHandled(taskId, failureAt(taskId, session)) ? 'stopped' : 'failed'
+}
+
+/**
+ * 用户看过该会话的失败：记下水位线，侧栏红点随之撤销。
+ *
+ * 触发时机：进入会话（点开就是看）与关闭会话（看过并处理完了）。
+ * 水位线只前进不后退：反复进入不会把「新失败」误标成已处理——新失败的时刻
+ * 一定晚于水位线，仍会重新提示。
+ */
+export function acknowledgeTaskFailure(taskId: string): void {
+  if (!taskId) return
+  const tabId = taskSessions.value[taskId]
+  const session = tabId ? getSession(tabId) : undefined
+  const at = failureAt(taskId, session)
+  if (!at) return
+  markFailureHandled(taskId, Math.max(Date.now(), at))
+}

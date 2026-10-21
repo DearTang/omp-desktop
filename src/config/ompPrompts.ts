@@ -1,0 +1,357 @@
+/**
+ * 对话模式（对齐 ZCode 的四档权限模式）：
+ * - plan 计划模式：先出计划，确认后再动手；
+ * - confirm 变更前确认：每次改动前先说明并等确认；
+ * - edit 自动编辑：直接编辑（默认）；
+ * - full 完全访问：全自主执行，尽量减少确认。
+ * 模式没有独立的 RPC 通道，发送时以指令前缀拼进消息正文。
+ * 另有全局「智能计划」开关（settings.smartPlanEnabled）：开启时按任务复杂度
+ * 自动决定要不要先出实施计划（详见 pendingModeDirectiveKeys），执行档位不变。
+ */
+// 指令词条直接从语言模块取：本文件因此必须保持不引入 i18n 运行时（只用静态数据），
+// 否则会在语言模块与本文件之间形成循环依赖。语言模块自身零 import，方向是单向的。
+import zh from '@/languages/modules/zh'
+import en from '@/languages/modules/en'
+import type { OmpApprovalMode } from '@/config/ompSettings'
+
+export type OmpChatMode = 'plan' | 'confirm' | 'edit' | 'full'
+export type OmpProjectType = 'dev' | 'design' | 'daily'
+
+/** 下拉展示顺序（对齐 ZCode：计划 → 确认 → 自动编辑 → 完全访问） */
+export const CHAT_MODES: OmpChatMode[] = ['plan', 'confirm', 'edit', 'full']
+
+/**
+ * 对话模式 → 引擎级工具审批档位（omp `tools.approvalMode`）。
+ *
+ * 这是两个维度被**合并**成同一个选择器的地方：原先「对话模式」（提示词注入）
+ * 与「工具审批档位」（引擎在工具执行层硬拦）是两个独立控件，要各选各的，
+ * 结果「完全访问 + 写入自动」这种自相矛盾的组合很常见——用户说别问了，引擎
+ * 还是每个 bash 问一次。四档到三档的语义几乎一一对应：
+ *
+ * | 对话模式        | 引擎档位       | 含义                                     |
+ * |-----------------|----------------|------------------------------------------|
+ * | plan 计划        | always-ask     | 只读自动；它想写/执行就真的会被拦下       |
+ * | confirm 变更确认 | always-ask     | 改前确认：引擎在写工具上真的弹确认        |
+ * | edit 自动编辑    | write          | 写自动、exec（bash/eval/task）仍要问      |
+ * | full 完全访问    | yolo           | 全自动：引擎不再弹任何审批                |
+ *
+ * 切换即改该会话的 `--config` overlay 文件，omp 的配置 watcher 会在 200ms 内
+ * 重载，工具执行时每次重新解析档位——**不需要重启会话**（实测见
+ * `approval_overlay.rs` 模块头）。
+ *
+ * 代价：失去自由组合（如「先出计划、批准后完全自动」）。要那个效果就用计划模式
+ * 跑完、再切完全访问，两次点击代替一个组合。
+ */
+export const CHAT_MODE_APPROVAL_TIER: Record<OmpChatMode, OmpApprovalMode> = {
+  plan: 'always-ask',
+  confirm: 'always-ask',
+  edit: 'write',
+  full: 'yolo',
+}
+
+/** 模式 → 图标 + i18n 键（标签/说明/正文指令前缀） */
+export const CHAT_MODE_META: Record<OmpChatMode, { icon: string; labelKey: string; tipKey: string }> = {
+  plan: { icon: 'Document', labelKey: 'omp.modePlan', tipKey: 'omp.modePlanTip' },
+  confirm: { icon: 'Warning', labelKey: 'omp.modeConfirm', tipKey: 'omp.modeConfirmTip' },
+  edit: { icon: 'EditPen', labelKey: 'omp.modeEdit', tipKey: 'omp.modeEditTip' },
+  full: { icon: 'Promotion', labelKey: 'omp.modeFull', tipKey: 'omp.modeFullTip' },
+}
+
+/**
+ * 模式 → 状态点配色：输入栏用一颗点表示「放手的程度」，比图标更快认。
+ * 这是 ompDesktop 自己的语义映射（不来自 omp）：计划=信息蓝、确认=警示黄、
+ * 自动编辑=成功绿、完全访问=危险红。取不到档位时调用方退到中性色，不猜。
+ */
+export const CHAT_MODE_DOT_COLORS: Record<OmpChatMode, string> = {
+  plan: 'var(--info)',
+  confirm: 'var(--warning)',
+  edit: 'var(--success)',
+  full: 'var(--danger)',
+}
+
+/**
+ * 兼容旧持久化值：`agent` 是历史上真实出现过的档位名（v1.7.0 前叫 agent，
+ * 语义等于「自动应用改动」），映射到 edit。其余无法识别的值一律退到默认档
+ * edit——这是有意的默认，不是漏配分支（模式名从未有过 ask 之类的取值）。
+ */
+export function normalizeChatMode(value: unknown): OmpChatMode {
+  if (value === 'plan' || value === 'confirm' || value === 'edit' || value === 'full') return value
+  if (value === 'agent') return 'edit'
+  return 'edit'
+}
+
+/** 特殊模式（非默认 edit）→ 正文指令前缀的 i18n 键 */
+export const CHAT_MODE_DIRECTIVE_KEYS: Record<Exclude<OmpChatMode, 'edit'>, string> = {
+  plan: 'omp.modePlanDirective',
+  confirm: 'omp.modeConfirmDirective',
+  full: 'omp.modeFullDirective',
+}
+
+/**
+ * 本次发送是否需要携带模式指令、携带哪些（纯函数，可单测）。
+ *
+ * 指令由「档位指令 + 智能计划附录」组成，只随「签名变化后的首条消息」整组下发一次
+ * ——此前每条消息都拼前缀，omp 回显后用户气泡被一大段指令淹没，模型每轮也先答一段
+ * 模式确认。签名 = 档位 + 智能开关，任一变化（含智能附录引用的档位名）都整组重发。
+ * - 特殊档位：附带各自指令；计划模式恒为先出计划，不叠加智能附录；
+ * - 智能计划开启：追加复杂度判断附录（简单直接做 / 复杂先出计划等确认）；
+ * - 切回自动编辑且智能关闭（无任何新指令）而上下文里还有旧指令：补一条恢复指令，
+ *   否则模型仍按旧模式行事。
+ */
+export interface ModeDirectiveState {
+  /** 上次下发的签名（`${mode}|${smart}`） */
+  signature: string | null
+  /** 上下文里是否留有生效指令（决定切空时是否补恢复指令） */
+  sent: boolean
+}
+
+export function pendingModeDirectiveKeys(
+  mode: OmpChatMode,
+  smart: boolean,
+  state: ModeDirectiveState | null,
+): { keys: string[]; signature: string; sent: boolean } {
+  const signature = `${mode}|${smart}`
+  const keys: string[] = []
+  if (mode !== 'edit') keys.push(CHAT_MODE_DIRECTIVE_KEYS[mode])
+  if (smart && mode !== 'plan') keys.push('omp.smartPlanDirective')
+  // 新会话（无状态）按当前档位直接下发；已有状态且签名一致：不再下发
+  if (state && state.signature === signature) return { keys: [], signature, sent: state.sent }
+  // 签名变化但新状态没有任何指令（如切回 edit 且智能关闭），而上下文留有旧指令：补恢复指令
+  if (!keys.length && state?.sent) keys.push('omp.modeEditDirective')
+  return { keys, signature, sent: keys.length > 0 }
+}
+
+/**
+ * 各指令词条的起头标记（如「【计划模式】」「[Plan mode]」）——从 i18n 词条**派生**，
+ * 不手抄。手抄镜像会在词条改字时静默失效（剥离在该语言下悄悄不生效、且无任何报错），
+ * 派生则在编译期就跟着词条走，改词条不会漏掉这里。
+ *
+ * 形态约定：标记是「【】」或「[]」包裹的一段，位于词条最前。取不到就把整条词条
+ * 当作标记（剥离语义仍正确：从词条开头切掉词条本身的长度）。
+ */
+const DIRECTIVE_TEXTS: string[] = [
+  zh.omp.modePlanDirective,
+  zh.omp.modeConfirmDirective,
+  zh.omp.modeFullDirective,
+  zh.omp.modeEditDirective,
+  zh.omp.smartPlanDirective,
+  en.omp.modePlanDirective,
+  en.omp.modeConfirmDirective,
+  en.omp.modeFullDirective,
+  en.omp.modeEditDirective,
+  en.omp.smartPlanDirective,
+]
+
+/** 从词条开头截出「【…】」/「[…]」形态的标记；没有该形态时用整条词条兜底 */
+export function directiveMarkerOf(text: string): string {
+  const matched = /^(?:【[^】]*】|\[[^\]]*\])/.exec(text)
+  return matched ? matched[0] : text
+}
+
+export const MODE_DIRECTIVE_MARKERS: readonly string[] = [
+  ...new Set(DIRECTIVE_TEXTS.map(directiveMarkerOf)),
+]
+
+/**
+ * 剥离消息开头的一段或多段模式指令（仅用于展示；各段之间以空行分隔）。
+ * 档位指令与智能附录可能同时存在，故循环剥离直到不再命中标记。
+ *
+ * 只有「整条都剥干净」才返回剥离结果：中途遇到没有空行分隔的段落就整体放弃。
+ * 半剥会把没剥掉的指令段当正文显示（`d1\n\nd2` 这类「只有指令、无正文」的输入
+ * 会渲染出一条指令气泡）；而剥离后为空（消息只有指令）时也原样返回，避免空气泡。
+ */
+export function stripModeDirective(text: string): string {
+  let current = text.trimStart()
+  for (;;) {
+    const marker = MODE_DIRECTIVE_MARKERS.find((item) => current.startsWith(item))
+    if (!marker) break
+    const rest = current.slice(marker.length)
+    // 指令本体是单行：吃掉指令剩余部分与后面的空行，从下一段起保留
+    const blankLine = rest.indexOf('\n\n')
+    // 最后一段指令后面必须跟正文：没有空行说明这条消息只有指令，原样返回交给调用方
+    if (blankLine < 0) return text
+    current = rest.slice(blankLine + 2)
+  }
+  return current.trim() ? current : text
+}
+
+export const PROJECT_TYPES: OmpProjectType[] = ['dev', 'design', 'daily']
+
+/** 项目类型 → i18n 标签键（徽标、菜单、设置共用） */
+export const PROJECT_TYPE_LABEL_KEYS: Record<OmpProjectType, 'omp.projectTypeDev' | 'omp.projectTypeDesign' | 'omp.projectTypeDaily'> = {
+  dev: 'omp.projectTypeDev',
+  design: 'omp.projectTypeDesign',
+  daily: 'omp.projectTypeDaily',
+}
+
+export interface BilingualText {
+  zh: string
+  en: string
+}
+
+export interface QuickPromptDef {
+  key: string
+  icon: string
+  label: BilingualText
+  prompt: BilingualText
+}
+
+export function bilingual(text: BilingualText, locale: string): string {
+  return locale.toLowerCase().startsWith('zh') ? text.zh : text.en
+}
+
+/** 通用快捷提示词：任何项目类型下都排在首位 */
+export const COMMON_QUICK_PROMPT: QuickPromptDef = {
+  key: 'common-assist',
+  icon: 'Ai',
+  label: { zh: '通用助手', en: 'General' },
+  prompt: {
+    zh: '请基于当前项目上下文协助我：先梳理现状与关键问题，再给出可直接执行的建议与下一步行动。',
+    en: 'Help me with the current project context: summarize the current state and key issues first, then give actionable suggestions and next steps.',
+  },
+}
+
+export const QUICK_PROMPTS: Record<OmpProjectType, QuickPromptDef[]> = {
+  dev: [
+    {
+      key: 'dev-review',
+      icon: 'View',
+      label: { zh: '代码审查', en: 'Code review' },
+      prompt: {
+        zh: '请审查当前工作区的最近改动（git diff），从正确性、安全性、性能与可维护性四个维度给出问题清单与修复建议。',
+        en: 'Review the recent changes in this workspace (git diff) and list issues with fix suggestions across correctness, security, performance and maintainability.',
+      },
+    },
+    {
+      key: 'dev-bug',
+      icon: 'Warning',
+      label: { zh: '修复缺陷', en: 'Fix a bug' },
+      prompt: {
+        zh: '我要修复一个缺陷。请先定位相关代码并分析根因，说明结论后给出最小改动的修复方案，并实施与验证。',
+        en: 'I need to fix a bug. Locate the related code, analyze the root cause, then apply and verify a minimal fix.',
+      },
+    },
+    {
+      key: 'dev-tests',
+      icon: 'CircleCheck',
+      label: { zh: '补充测试', en: 'Add tests' },
+      prompt: {
+        zh: '请为核心模块补充单元测试，覆盖主要路径与边界情况，并运行测试确保全部通过。',
+        en: 'Add unit tests for the core modules, covering main paths and edge cases, and run them to make sure everything passes.',
+      },
+    },
+    {
+      key: 'dev-arch',
+      icon: 'Compass',
+      label: { zh: '解读项目', en: 'Explain project' },
+      prompt: {
+        zh: '请梳理当前项目的整体架构：目录结构、技术栈、核心模块与数据流，输出一份简明的项目导读。',
+        en: 'Map the overall architecture of this project: directory layout, tech stack, core modules and data flow, as a concise project guide.',
+      },
+    },
+  ],
+  design: [
+    {
+      key: 'design-ui',
+      icon: 'Brush',
+      label: { zh: '界面方案', en: 'UI design' },
+      prompt: {
+        zh: '请根据当前项目需求设计一套界面方案：信息架构、布局示意、配色与字体建议，并给出可落地的组件清单。',
+        en: 'Design an interface proposal for the current project: information architecture, layout sketches, color and typography suggestions, plus an actionable component list.',
+      },
+    },
+    {
+      key: 'design-review',
+      icon: 'View',
+      label: { zh: '设计走查', en: 'Design audit' },
+      prompt: {
+        zh: '请对当前界面做一次设计走查：视觉一致性、信息层级、间距与可访问性问题，按优先级输出改进建议。',
+        en: 'Run a design audit on the current UI: visual consistency, hierarchy, spacing and accessibility issues, with prioritized improvements.',
+      },
+    },
+    {
+      key: 'design-spec',
+      icon: 'DocumentChecked',
+      label: { zh: '设计规范', en: 'Design spec' },
+      prompt: {
+        zh: '请为当前项目整理一份设计规范：色彩、字体、间距、圆角、阴影与组件状态定义，并标注使用场景。',
+        en: 'Compile a design spec for this project: color, typography, spacing, radius, shadows and component states, with usage guidance.',
+      },
+    },
+    {
+      key: 'design-palette',
+      icon: 'Picture',
+      label: { zh: '配色方案', en: 'Palette' },
+      prompt: {
+        zh: '请为该项目生成一套配色方案（主色、辅色、中性色、语义色），说明使用场景并给出对比度检查结果。',
+        en: 'Generate a color palette for this project (primary, secondary, neutrals, semantic colors) with usage scenarios and contrast check results.',
+      },
+    },
+  ],
+  daily: [
+    {
+      key: 'daily-report',
+      icon: 'Calendar',
+      label: { zh: '工作周报', en: 'Weekly report' },
+      prompt: {
+        zh: '请把我补充的本周要点整理成一份结构清晰的工作周报：进展、数据、问题与下周计划。',
+        en: 'Turn the bullet points I provide into a well-structured weekly report: progress, metrics, issues and next-week plan.',
+      },
+    },
+    {
+      key: 'daily-meeting',
+      icon: 'ChatDotRound',
+      label: { zh: '会议纪要', en: 'Meeting notes' },
+      prompt: {
+        zh: '请把以下会议内容整理成纪要：结论、待办（负责人/截止时间）、风险与后续安排。',
+        en: 'Organize the following meeting transcript into minutes: decisions, action items (owner/deadline), risks and follow-ups.',
+      },
+    },
+    {
+      key: 'daily-polish',
+      icon: 'EditPen',
+      label: { zh: '文案润色', en: 'Polish writing' },
+      prompt: {
+        zh: '请润色以下文字，使其更清晰、专业、简洁，保持原意并简要说明修改点。',
+        en: 'Polish the text below to be clearer, more professional and concise while keeping the original meaning; briefly note the changes.',
+      },
+    },
+    {
+      key: 'daily-summary',
+      icon: 'Document',
+      label: { zh: '文档总结', en: 'Summarize doc' },
+      prompt: {
+        zh: '请阅读我提供的文档或文件，输出：一句话摘要、核心要点、值得注意的细节与建议行动。',
+        en: 'Read the document or files I provide and output: a one-line summary, key points, notable details and suggested actions.',
+      },
+    },
+  ],
+}
+
+/** 当前项目类型下的快捷提示词（通用置顶） */
+export function quickPromptsFor(type: OmpProjectType): QuickPromptDef[] {
+  return [COMMON_QUICK_PROMPT, ...(QUICK_PROMPTS[type] ?? [])]
+}
+
+/**
+ * 提示词优化时附带的场景提示（内置三类各有措辞；自建业务类型无场景提示）。
+ * 只提示「该怎么表述」，不列「要补哪些字段」——列字段会诱导模型凭空补齐
+ * 它并不知道的技术栈 / 评审标准（实测写出 React、具体目录等原文没有的事实）。
+ *
+ * 键类型是 string 而非 OmpProjectType：调用方传的是业务类型编码，除内置三类外
+ * 还可能是用户自建类型（无措辞即无场景提示），收窄成 OmpProjectType 会把它们拒掉。
+ */
+export const OPTIMIZE_SCENE_HINT: Readonly<Record<string, BilingualText | undefined>> = {
+  dev: {
+    zh: '（场景：软件开发项目。措辞向可执行的工程表述靠拢：说清改哪里、期望行为、怎么算通过。）',
+    en: '(Context: software development. Phrase it as an executable engineering request: where to change, expected behavior, how it counts as done.)',
+  },
+  design: {
+    zh: '（场景：设计类项目。措辞向设计交付靠拢：说清交付物形式与判断好坏的标准。）',
+    en: '(Context: design work. Phrase it around the design deliverable: the form of the output and what makes it good.)',
+  },
+  daily: {
+    zh: '（场景：日常办公任务。措辞向可分工的表述靠拢：说清背景、要用的材料和期望格式。）',
+    en: '(Context: daily office work. Phrase it so someone else could pick it up: background, materials to use, expected format.)',
+  },
+}

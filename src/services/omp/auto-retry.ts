@@ -1,0 +1,339 @@
+/**
+ * 错误码自动重试引擎。
+ *
+ * 与 omp 自身重试的关系（实测 v18.2.7）：
+ * omp 内部已有重试（`retry.enabled` 默认开、`retry.maxRetries` 默认 10、指数退避），
+ * 但次数/间隔是全局配置、无法按错误码定制，桌面端也不便去改它（会连带影响用户在
+ * CLI/TUI 里的行为；实测 `set_auto_retry{enabled:false}` 也压不住底层重试）。
+ * 所以这里在最外层再包一层「按错误码定向重试」——omp 内部重试放弃后由本层接手。
+ *
+ * 流程：
+ *   回合真正失败（agent_end 且该回合以 error 收尾）
+ *     → 读错误码（transcript 从 omp 的 errorStatus 提取，缺省从 errorMessage 解析）
+ *     → 命中设置里列出的码才动作，否则留给用户
+ *     → 报文命中「拦截规则」（关键字 / 正则）则放弃：这类错误重试也不会成功（如限额耗尽）
+ *     → 等 retryIntervalSeconds 秒
+ *     → 下发 /retry（OmpSession.retryTurn），该回合重发
+ *     → 仍未成功则累计次数，直到 retryMaxAttempts 次后停手并提示
+ *
+ * 计数挂在「回合」而非「单个错误」上：一次失败安排一次重试，重试成功或用户发新消息即清零，
+ * 避免中间态失败把外层预算提前烧光。
+ */
+import { watch } from 'vue'
+import { i18n } from '@/languages'
+import { toast } from '@/components/MyUI'
+import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
+import { pushSystemLine } from './transcript'
+import type { OmpSession } from './rpc-client'
+
+interface RetryState {
+  /** 本轮失败已重试次数 */
+  attempts: number
+  /** 等待中的定时器 */
+  timer: ReturnType<typeof setTimeout> | null
+  /**
+   * 链条代数：每次取消（用户接管 / 成功 / 关设置）都 +1。
+   * 布尔 `running` 表达不了这个 —— 在途的 fireRetry  await 期间被取消时，
+   * 强行置回 false 会让新失败排上第二个定时器，随后旧的在途把新链条的 attempts
+   * 清零并释放掉新链条的锁，同一次失败被下发两次 /retry 且预算可无限重置。
+   */
+  gen: number
+  /** 正在下发重试的那一代（null = 没有在途下发）；用代数判定归属，避免误释放别人的锁 */
+  runningGen: number | null
+  /** 已处理过的失败时刻（同一失败不重复安排） */
+  handledFailureAt: number
+}
+
+/** tabId → 重试状态 */
+const states = new Map<string, RetryState>()
+
+/** 设置 store 在测试中会重建；仅测试复位时停止，生产环境保持单例监听。 */
+let stopSettingsWatch: (() => void) | null = null
+
+function stateOf(tabId: string): RetryState {
+  let state = states.get(tabId)
+  if (!state) {
+    state = { attempts: 0, timer: null, gen: 0, runningGen: null, handledFailureAt: 0 }
+    states.set(tabId, state)
+  }
+  return state
+}
+
+function clearTimer(state: RetryState): void {
+  if (state.timer !== null) clearTimeout(state.timer)
+  state.timer = null
+}
+
+function clearQueuedRetries(): void {
+  for (const state of states.values()) {
+    clearTimer(state)
+    // 代数 +1：在途的 fireRetry 回来发现自己已失效，整段放弃
+    state.gen += 1
+    state.runningGen = null
+    state.attempts = 0
+    state.handledFailureAt = 0
+  }
+}
+
+/** 关闭设置时立即撤销所有已排队重试；回调仍会二次校验，防止切换与到点竞态。 */
+function ensureSettingsWatch(): void {
+  if (stopSettingsWatch) return
+  const settings = useOmpSettingsStore()
+  stopSettingsWatch = watch(
+    () => settings.autoRetryEnabled,
+    (enabled) => {
+      if (!enabled) clearQueuedRetries()
+    },
+    { flush: 'sync' },
+  )
+}
+
+/** 重置某会话的重试链条（成功、用户接管、预算用尽都走这里） */
+export function cancelAutoRetry(tabId: string): void {
+  const state = states.get(tabId)
+  if (!state) return
+  clearTimer(state)
+  state.gen += 1
+  state.runningGen = null
+  state.attempts = 0
+  state.handledFailureAt = 0
+}
+
+/** 设置里的错误码清单口径：只留合法三位码、去重、升序（面板展示与匹配共用） */
+export function normalizeErrorCodes(codes: readonly number[] | undefined): number[] {
+  const seen = new Set<number>()
+  for (const code of codes ?? []) {
+    const value = Math.trunc(Number(code))
+    if (Number.isFinite(value) && value >= 100 && value <= 599) seen.add(value)
+  }
+  return [...seen].sort((a, b) => a - b)
+}
+
+/** 该错误码是否在重试清单里（0 = 未识别，一律不重试） */
+export function shouldRetryCode(code: number, codes: readonly number[] | undefined): boolean {
+  if (!code) return false
+  return normalizeErrorCodes(codes).includes(code)
+}
+
+/**
+ * 拦截规则的录入口径：去空白、丢空串、按大小写不敏感去重、保持录入顺序。
+ * 规则文本两种形态 —— 普通关键字（子串匹配）与 `/pattern/flags` 形式的正则。
+ */
+export function normalizeBlockRules(rules: readonly string[] | undefined): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const rule of rules ?? []) {
+    const raw = String(rule ?? '').trim()
+    if (!raw) continue
+    const key = raw.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(raw)
+  }
+  return out
+}
+
+/** 规则形态判定：`/pattern/flags`（首尾斜杠且中间非空）按正则解释，其余按普通关键字 */
+function regexPartsOf(raw: string): { pattern: string; flags: string } | null {
+  const match = /^\/(.+)\/([a-z]*)$/is.exec(raw)
+  if (!match) return null
+  return { pattern: match[1], flags: match[2] }
+}
+
+/**
+ * 单条规则是否命中报文文本。
+ * 关键字走大小写不敏感子串匹配；正则默认补 `i`（用户显式写 flags 时以用户为准），
+ * 并强制去掉 `g`/`y` —— 带这两个 flag 的正则在 `test()` 之间有 lastIndex 状态，
+ * 同一规则连测多个报文会时灵时不灵。非法正则一律不命中（录入时已校验，这里兜住手改数据）。
+ */
+export function matchBlockRule(text: string, rule: string): boolean {
+  if (!text) return false
+  const raw = rule.trim()
+  if (!raw) return false
+  const parts = regexPartsOf(raw)
+  if (!parts) return text.toLowerCase().includes(raw.toLowerCase())
+  const flags = (parts.flags || 'i').replace(/[gy]/gi, '') || 'i'
+  try {
+    return new RegExp(parts.pattern, flags.includes('i') ? flags : `${flags}i`).test(text)
+  } catch {
+    return false
+  }
+}
+
+/** 命中的拦截规则原文（无命中返回空串）；文本为空时不匹配任何规则 */
+export function firstMatchingBlockRule(text: string, rules: readonly string[] | undefined): string {
+  if (!text) return ''
+  for (const rule of normalizeBlockRules(rules)) {
+    if (matchBlockRule(text, rule)) return rule
+  }
+  return ''
+}
+
+/**
+ * 录入时的规则校验：返回 'invalid'（空或正则不合法）/ 'duplicate'（与已有规则重复）/
+ * ''（可用），供设置面板即时提示。重复判定与 normalizeBlockRules 同口径（大小写不敏感）。
+ */
+export function validateBlockRule(raw: string, existing: readonly string[] | undefined): '' | 'invalid' | 'duplicate' {
+  const rule = raw.trim()
+  if (!rule) return 'invalid'
+  if (normalizeBlockRules(existing).some((item) => item.toLowerCase() === rule.toLowerCase())) return 'duplicate'
+  const parts = regexPartsOf(rule)
+  if (parts) {
+    try {
+      // eslint-disable-next-line no-new
+      new RegExp(parts.pattern, (parts.flags || 'i').replace(/[gy]/gi, '') || 'i')
+    } catch {
+      return 'invalid'
+    }
+  }
+  return ''
+}
+
+/** 次数与间隔收敛：面板已限制范围，这里兜住手改持久化数据的越界值 */
+export function clampAttempts(value: number): number {
+  if (!Number.isFinite(value)) return 3
+  return Math.min(5, Math.max(1, Math.trunc(value)))
+}
+
+export function clampIntervalSeconds(value: number): number {
+  if (!Number.isFinite(value)) return 2
+  return Math.min(10, Math.max(1, Math.trunc(value)))
+}
+
+/**
+ * 回合结束事件入口（由 OmpSession.onTurnEnd 调用）。
+ * 成功回合清空预算；失败回合按错误码与剩余次数安排一次重试。
+ */
+export function handleTurnEnd(session: OmpSession, failed: boolean): void {
+  const state = stateOf(session.tabId)
+
+  // 回合正常结束（或用户主动打断）：链条到此为止，预算清零
+  if (!failed) {
+    clearTimer(state)
+    state.attempts = 0
+    state.handledFailureAt = 0
+    return
+  }
+
+  const settings = useOmpSettingsStore()
+  ensureSettingsWatch()
+  if (!settings.autoRetryEnabled) {
+    clearTimer(state)
+    state.attempts = 0
+    state.handledFailureAt = 0
+    return
+  }
+
+  const status = session.state.status
+  // 同一失败只处理一次（omp 内部重试可能让同一次失败反复收尾）
+  if (status.lastFailureAt > 0 && status.lastFailureAt === state.handledFailureAt) return
+  state.handledFailureAt = status.lastFailureAt
+
+  const code = status.lastErrorStatus
+  if (!shouldRetryCode(code, settings.retryErrorCodes)) return
+
+  // 拦截规则优先于错误码：报文里出现「重试也没用」的特征（如限额耗尽、余额不足）时
+  // 直接收尾，不再消耗重试次数与等待时间 —— 这类错误等到额度重置才会恢复。
+  const detail = status.lastErrorText
+  const blockedBy = firstMatchingBlockRule(detail, settings.retryBlockRules)
+  if (blockedBy) {
+    pushSystemLine(
+      session.state,
+      i18n.global.t('omp.autoRetryBlocked', { rule: blockedBy, code }),
+    )
+    clearTimer(state)
+    state.attempts = 0
+    return
+  }
+
+  const maxAttempts = clampAttempts(settings.retryMaxAttempts)
+  if (state.attempts >= maxAttempts) {
+    // 预算用尽：明确收尾并告知，避免会话静默停在失败态。
+    // attempts 清零（下一次失败重新从第 1 次计），但 handledFailureAt 保留 ——
+    // 它是「这次失败已处理过」的凭据，清掉会让同一失败再次收尾时重新开一轮重试。
+    pushSystemLine(session.state, i18n.global.t('omp.autoRetryExhausted', { n: maxAttempts }))
+    clearTimer(state)
+    state.attempts = 0
+    return
+  }
+
+  scheduleRetry(session, state, maxAttempts, clampIntervalSeconds(settings.retryIntervalSeconds), code)
+}
+
+function scheduleRetry(session: OmpSession, state: RetryState, maxAttempts: number, seconds: number, code: number): void {
+  // 只在「本代已有在途下发」时拒绝：上一代（已被取消）的在途不影响新一代排程
+  if (state.runningGen !== null && state.runningGen === state.gen) return
+  clearTimer(state)
+  state.attempts += 1
+  const attempt = state.attempts
+  const gen = state.gen
+
+  pushSystemLine(
+    session.state,
+    i18n.global.t('omp.autoRetryScheduled', { attempt, total: maxAttempts, seconds, code }),
+  )
+
+  state.timer = setTimeout(() => {
+    state.timer = null
+    void fireRetry(session, state, gen)
+  }, seconds * 1000)
+}
+
+/**
+ * 到点下发重试：会话已空闲才动作（流式中说明用户或 omp 已在跑，不能插队）。
+ *
+ * `gen` 是本条重试所属的链条代数。await 期间可能被用户取消 / 重建链条，
+ * 回来先对账再动状态，否则会踩到新链条的计数与锁。
+ */
+async function fireRetry(session: OmpSession, state: RetryState, gen: number): Promise<void> {
+  if (gen !== state.gen) return
+  if (state.runningGen === gen) return
+  if (!useOmpSettingsStore().autoRetryEnabled) {
+    state.attempts = 0
+    state.handledFailureAt = 0
+    return
+  }
+  const status = session.state.status
+  if (session.isDisposed || status.exited || status.exitCode !== null || status.streaming) {
+    // 等待期间会话已被关闭或用户已发起新回合：放弃本次，预算清零
+    state.attempts = 0
+    return
+  }
+  state.runningGen = gen
+  try {
+    const started = await session.retryTurn()
+    // 已被取消：不动新链条的任何状态
+    if (gen !== state.gen) return
+    // omp 认为没有可重试的失败回合（例如已被恢复）：停止链条
+    if (!started) state.attempts = 0
+  } catch (error) {
+    if (gen !== state.gen) return
+    const detail = error instanceof Error ? error.message.trim() : String(error ?? '').trim()
+    toast(
+      detail ? i18n.global.t('omp.autoRetryFailedDetail', { detail }) : i18n.global.t('omp.autoRetryFailed'),
+      { type: 'error' },
+    )
+    state.attempts = 0
+  } finally {
+    // 只释放属于自己的锁：新一代的 fireRetry 可能已经把 runningGen 换成自己的代数
+    if (state.runningGen === gen) state.runningGen = null
+  }
+}
+
+/**
+ * 给会话挂上回合结束钩子（会话创建处调用；重复调用只是覆盖同一个回调，无副作用）。
+ * 只挂在工作台的用户会话上 —— 提示词优化等内部静默会话不该被重试。
+ */
+export function attachAutoRetry(session: OmpSession): void {
+  session.onTurnEnd = (failed: boolean) => handleTurnEnd(session, failed)
+  // 用户自己发了消息 / 打断 / 插话：撤销等待中的重试，把控制权让给用户
+  session.onUserInput = () => cancelAutoRetry(session.tabId)
+}
+
+/** 仅供测试：复位单例状态 */
+export function resetAutoRetryForTest(): void {
+  stopSettingsWatch?.()
+  stopSettingsWatch = null
+  for (const [, state] of states) clearTimer(state)
+  states.clear()
+}

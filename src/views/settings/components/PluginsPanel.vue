@@ -1,0 +1,3040 @@
+<script setup lang="ts">
+/**
+ * 插件管理：已安装（启停 / 卸载 / 升级 / 安检徽标）+ 插件市场（浏览 / 安装 / 市场源管理）
+ * + 安全扫描（严格策略：新装/升级自动扫、未扫描不可启用、疑似风险进黑名单禁用）。
+ *
+ * 数据源与取舍见 `src-tauri/src/plugins.rs`：已装清单走 `omp plugin list --json`；
+ * 市场浏览读 `~/.omp/marketplaces.json` 与各市场目录清单（CLI 的 discover 无 JSON 输出）。
+ * 安检执行链见 `src-tauri/src/skill_security.rs`：一次性 omp -p 扫描会话 + 内嵌扫描技能。
+ */
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { useLocale } from '@/composables/useLocale'
+import { MyButton, MySelect, confirmDialog, notify, toast } from '@/components/MyUI'
+import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
+import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
+import { usePluginUpdates } from '@/composables/usePluginUpdates'
+import type {
+  PluginCommandResult,
+  MarketplacePluginEntry,
+  PluginDoctorCheck,
+  PluginNpmEntry,
+  PluginListSnapshot,
+  PluginMarketplaceInstalled,
+  PluginMarketplaceSource,
+  PluginSecurityStatus,
+  SkillBlacklistEntry,
+  SkillScanOutcome,
+  SkillSecurityRecord,
+  SkillSecurityState,
+  SkillSecurityVerdict,
+} from '@/api/omp/types'
+import type { PluginScope } from '@/api/omp/commands'
+import { openExternalUrl } from '@/api/omp/commands'
+import {
+  addPluginMarketplace,
+  analyzeProjectStack,
+  getSkillCatalogPatch,
+  installPlugin,
+  listMarketplacePlugins,
+  listPluginMarketplaces,
+  listPlugins,
+  pluginDoctor,
+  releaseBlacklistedSkill,
+  rollbackSkillRepair,
+  runSkillRepair,
+  removePluginMarketplace,
+  scanPluginSkills,
+  setPluginEnabled,
+  setSkillCatalogPatch,
+  skillRepairPrompt,
+  skillSecurityState,
+  uninstallPlugin,
+  updatePluginMarketplace,
+  upgradePlugins,
+} from '@/api/omp/commands'
+import MarketplaceSourcesDialog from './MarketplaceSourcesDialog.vue'
+import PluginDetailDialog from './PluginDetailDialog.vue'
+import { OMP_RECOMMENDED_MARKETPLACES } from '@/config/ompMarketplaces'
+import { addMissingRecommended, disabledMarketNames, setMarketDisabled } from '@/services/omp/plugin-markets'
+import {
+  EMPTY_SKILL_CATALOG_PATCH,
+  SKILL_CATALOG_BUILTIN,
+  SKILL_CATEGORY_LABEL_KEYS,
+  SKILL_CATEGORY_ORDER,
+  matchCatalog,
+  mergeCatalogEntries,
+  stackTagsOf,
+  type CatalogMatch,
+  type ProjectStackSnapshot,
+  type SkillCatalogEntry,
+  type SkillCatalogUserPatch,
+} from '@/config/skillCatalog'
+import { collectMarketplaceCategories, filterMarketplacePlugins } from '@/utils/plugin-filter'
+
+const { t } = useLocale()
+
+defineOptions({ name: 'PluginsPanel' })
+
+const projectsStore = useOmpProjectsStore()
+const settings = useOmpSettingsStore()
+/** 启动检查出的待更新插件：已安装列表据此置顶 */
+const updates = usePluginUpdates()
+
+/** 推荐市场源（omp 无热度榜，见 src/config/ompMarketplaces.ts 说明） */
+const recommendedMarketplaces = OMP_RECOMMENDED_MARKETPLACES
+
+type ViewKey = 'installed' | 'market' | 'security'
+
+/** 详情对话框的插件统一形状：npm 与市场插件拍平成同一结构 */
+interface PluginDetailRow {
+  kind: 'npm' | 'market'
+  name: string
+  version: string
+  description: string
+  path: string
+  /** 与 setPluginEnabled 的 scope 参数同域：project 作用域的插件不能按默认作用域启停 */
+  scope: PluginScope
+  marketplace: string
+  homepage: string
+  enabled: boolean
+  extensionCount: number
+  skillCount: number
+  enabledFeatures: string[]
+  availableFeatures: string[]
+}
+
+const view = ref<ViewKey>('installed')
+const loading = ref(false)
+/** 非空表示有写操作在执行（用于禁用按钮，避免并发） */
+const busy = ref('')
+const loadError = ref('')
+/** 读请求 generation：旧的清单/市场/安检响应不能覆盖新刷新 */
+let refreshSeq = 0
+let marketLoadSeq = 0
+let securityLoadSeq = 0
+
+const snapshot = ref<PluginListSnapshot>({ npm: [], marketplace: [], error: '' })
+const keyword = ref('')
+
+const sources = ref<PluginMarketplaceSource[]>([])
+/** 市场源管理对话框 + GUI 层禁用名单（禁用不通知 omp，只影响本界面） */
+const sourcesVisible = ref(false)
+const disabledMarkets = ref<string[]>([])
+/** 命令失败详情对话框：toast 报一句原因，完整输出在这里（可复制） */
+const errorDetail = ref<{ visible: boolean; title: string; output: string }>({
+  visible: false,
+  title: '',
+  output: '',
+})
+/**
+ * 详情对话框的选中项只记**身份**（kind + name），行数据用 computed 从当前
+ * snapshot 派生。
+ *
+ * 直接快照整行会在 toggle 成功、父层 refreshAll 之后失效：对话框拿到的仍是打开
+ * 那一刻的 enabled / version，开关弹回原状态、版本永久停在旧值，要关框重点才更新。
+ */
+const detailTarget = ref<{ kind: PluginDetailRow['kind']; name: string } | null>(null)
+const detailPlugin = computed<PluginDetailRow | null>(() => {
+  const target = detailTarget.value
+  if (!target) return null
+  if (target.kind === 'npm') {
+    const entry = snapshot.value.npm.find((item) => item.name === target.name)
+    return entry ? npmDetailOf(entry) : null
+  }
+  const entry = snapshot.value.marketplace.find((item) => item.id === target.name)
+  return entry ? marketDetailOf(entry) : null
+})
+/** 详情对话框开合（数据在 detailTarget，v-model 只管开合） */
+const detailPluginVisible = ref(false)
+/** 相似插件提醒：安装前撞车时三选一（继续 / 禁用旧的再装 / 取消） */
+const similarInstall = ref<{
+  target: string
+  scope: PluginScope
+  matches: Array<{ name: string; shared: string[] }>
+} | null>(null)
+const activeMarket = ref('')
+const marketPlugins = ref<MarketplacePluginEntry[]>([])
+const marketKeyword = ref('')
+const marketCategory = ref('')
+
+const installVisible = ref(false)
+const installTarget = ref('')
+const installScope = ref<PluginScope>('user')
+const installForce = ref(false)
+
+const marketAddVisible = ref(false)
+const marketSourceInput = ref('')
+
+const doctorVisible = ref(false)
+const doctorChecks = ref<PluginDoctorCheck[]>([])
+
+/** 技能安检状态（失败不阻塞插件面板，徽标按未扫描显示） */
+const security = ref<SkillSecurityState>({ records: [], blacklist: [], installed: [] })
+/** 扫描记录按 `插件id@版本` 建索引：模板与详情对话框每次渲染都要查，线性扫会随记录数放大 */
+const securityRecordMap = computed(() => {
+  const map = new Map<string, SkillSecurityRecord>()
+  for (const record of security.value.records) map.set(`${record.pluginId}@${record.version}`, record)
+  return map
+})
+/** 「扫描全部」自己的锁：自动扫描可嵌套在安装/升级的 busy 生命周期里 */
+const scanAllRunning = ref(false)
+let scanAllPromise: Promise<void> | null = null
+/** 长操作进度（模态弹窗）：安装 / AI 修复共用，一条 omp 命令无分段进度，诚实展示目标 + 已耗时 */
+const opProgress = ref<{ running: boolean; title: string; target: string; startedAt: number }>({
+  running: false,
+  title: '',
+  target: '',
+  startedAt: 0,
+})
+const opElapsed = ref(0)
+let opTicker: number | null = null
+
+function startOpTicker(): void {
+  stopOpTicker()
+  opElapsed.value = Math.floor((Date.now() - opProgress.value.startedAt) / 1000)
+  opTicker = window.setInterval(() => {
+    opElapsed.value = Math.floor((Date.now() - opProgress.value.startedAt) / 1000)
+  }, 1000)
+}
+
+function stopOpTicker(): void {
+  if (opTicker !== null) {
+    window.clearInterval(opTicker)
+    opTicker = null
+  }
+}
+/**
+ * 扫描进度（居中对话框展示）。
+ *
+ * 扫描是一次 `omp -p` 会话，单个插件最长 330 秒，期间界面原本只有 tab 栏一行
+ * 小字，安装/升级触发的自动扫描连那行字都被外层 busy 文案盖住——用户看不到任何
+ * 进度。这里单独记一份可枚举的任务清单，弹窗逐条推进，关掉也能从 tab 栏重开。
+ */
+interface ScanProgressRow {
+  pluginId: string
+  name: string
+  /** pending → running → ok / warn / risky / failed */
+  state: 'pending' | 'running' | 'ok' | 'warn' | 'risky' | 'failed'
+  error: string
+}
+const scanProgress = ref<{ running: boolean; startedAt: number; rows: ScanProgressRow[] }>({
+  running: false,
+  startedAt: 0,
+  rows: [],
+})
+const scanProgressVisible = ref(false)
+/** 进度弹窗的秒表：只有弹窗打开且扫描进行中才走，避免无谓的重渲染 */
+const scanElapsed = ref(0)
+let scanTicker: number | null = null
+
+const scanProgressDone = computed(
+  () => scanProgress.value.rows.filter((row) => row.state !== 'pending' && row.state !== 'running').length,
+)
+
+/** 进度行状态标记：静态映射表，模板里不写嵌套三元 */
+const SCAN_STATE_MARK: Record<ScanProgressRow['state'], string> = {
+  pending: '·',
+  running: '…',
+  ok: '✓',
+  warn: '!',
+  risky: '!',
+  failed: '×',
+}
+
+function startScanTicker(): void {
+  stopScanTicker()
+  scanElapsed.value = Math.floor((Date.now() - scanProgress.value.startedAt) / 1000)
+  scanTicker = window.setInterval(() => {
+    scanElapsed.value = Math.floor((Date.now() - scanProgress.value.startedAt) / 1000)
+  }, 1000)
+}
+
+function stopScanTicker(): void {
+  if (scanTicker !== null) {
+    window.clearInterval(scanTicker)
+    scanTicker = null
+  }
+}
+
+function openScanProgress(): void {
+  scanProgressVisible.value = true
+  if (scanProgress.value.running) startScanTicker()
+}
+
+function beginScanProgress(rows: ScanProgressRow[]): void {
+  scanProgress.value = { running: true, startedAt: Date.now(), rows }
+  openScanProgress()
+}
+
+function updateScanRow(pluginId: string, patch: Partial<ScanProgressRow>): void {
+  const row = scanProgress.value.rows.find((item) => item.pluginId === pluginId)
+  if (row) Object.assign(row, patch)
+}
+
+function finishScanProgress(): void {
+  scanProgress.value.running = false
+  stopScanTicker()
+}
+
+/** 结果 → 行状态：失败要留下原因，隔离/风险单独上色 */
+function scanRowStateOf(outcome: SkillScanOutcome | null): Pick<ScanProgressRow, 'state' | 'error'> {
+  if (!outcome) return { state: 'failed', error: '' }
+  if (outcome.status === 'error' || outcome.error) return { state: 'failed', error: outcome.error }
+  if (outcome.quarantined.length > 0 || outcome.status === 'risky') return { state: 'risky', error: '' }
+  if (outcome.status === 'warn') return { state: 'warn', error: '' }
+  return { state: 'ok', error: '' }
+}
+
+function scanRowStateText(row: ScanProgressRow): string {
+  switch (row.state) {
+    case 'running':
+      return t('omp.securityScanRowRunning')
+    case 'ok':
+      return t('omp.securityScanRowOk')
+    case 'warn':
+      return t('omp.securityScanRowWarn')
+    case 'risky':
+      return t('omp.securityScanRowRisky')
+    case 'failed':
+      return t('omp.securityScanRowFailed')
+    default:
+      return t('omp.securityScanRowPending')
+  }
+}
+
+/** 秒 → mm:ss。扫描（单次上限 330 秒）与安装（npm 拉包）共用 */
+function formatElapsed(seconds: number): string {
+  const total = Math.max(0, Math.floor(seconds))
+  const mm = String(Math.floor(total / 60)).padStart(2, '0')
+  const ss = String(total % 60).padStart(2, '0')
+  return `${mm}:${ss}`
+}
+
+/** 安检详情对话框：当前查看的插件扫描记录 */
+const findingsVisible = ref(false)
+const findingsTitle = ref('')
+const findingsVerdicts = ref<SkillSecurityVerdict[]>([])
+/** 修复对话框：技能名 + 生成的修复提示词 */
+const repairVisible = ref(false)
+const repairSkill = ref('')
+const repairText = ref('')
+/** AI 修复结果对话框：自述改动 + 文件 diff + 回退/重扫 */
+const aiRepairResult = ref<{
+  visible: boolean
+  skill: string
+  pluginId: string
+  output: string
+  changedFiles: string[]
+  findingFiles: string[]
+  backupPath: string
+  rolling: boolean
+} | null>(null)
+
+/** 改动文件是否超出 findings 指明的风险范围（超出 → 红字提示，可回退） */
+function isOutOfScopeRepairFile(changed: string): boolean {
+  const result = aiRepairResult.value
+  if (!result?.findingFiles?.length) return false
+  const path = changed.replace(/（[^）]*）$/, '').toLowerCase()
+  return !result.findingFiles.some((file) => path.includes(file.toLowerCase()))
+}
+
+/* ---------- 技能推荐清单（catalog）+ 项目分析 ---------- */
+
+/** 用户层 patch（隐藏 / 覆盖 / 自定义），挂载时拉一次，改动即串行保存 */
+const catalogPatch = ref<SkillCatalogUserPatch>(cloneCatalogPatch(EMPTY_SKILL_CATALOG_PATCH))
+
+type CatalogPatchMutation = (patch: SkillCatalogUserPatch) => void
+interface PendingCatalogMutation {
+  apply: CatalogPatchMutation
+  resolve: (ok: boolean) => void
+}
+
+/** 最近一次确认写入磁盘的快照；失败时从它重放后续 mutation，避免连坐回滚 */
+let catalogPersisted = cloneCatalogPatch(EMPTY_SKILL_CATALOG_PATCH)
+const pendingCatalogMutations: PendingCatalogMutation[] = []
+let catalogDraining = false
+let catalogLoadGeneration = 0
+let catalogRevision = 0
+/** 项目推荐对话框 */
+const recommendVisible = ref(false)
+const recommendProject = ref('')
+const recommendManualPath = ref('')
+const recommendAnalyzing = ref(false)
+const recommendTags = ref<string[]>([])
+const recommendSources = ref<string[]>([])
+const recommendMatches = ref<CatalogMatch[]>([])
+const recommendChecked = ref<string[]>([])
+const recommendInstalling = ref(false)
+/** 推荐清单管理对话框 */
+const catalogVisible = ref(false)
+const catalogCategory = ref('')
+const catalogKeyword = ref('')
+/** 条目编辑 / 新增对话框 */
+const editVisible = ref(false)
+const editDraft = ref<{ id: string; installTarget: string; skill: string; categories: string[]; summary: string; isCustom: boolean } | null>(null)
+
+function cloneCatalogPatch(patch: SkillCatalogUserPatch): SkillCatalogUserPatch {
+  const modified: SkillCatalogUserPatch['modified'] = {}
+  for (const [id, override] of Object.entries(patch.modified)) {
+    modified[id] = {
+      ...(override.summary !== undefined ? { summary: override.summary } : {}),
+      ...(override.categories ? { categories: [...override.categories] } : {}),
+    }
+  }
+  return {
+    hidden: [...patch.hidden],
+    modified,
+    custom: patch.custom.map((entry) => ({
+      ...entry,
+      categories: [...entry.categories],
+    })),
+  }
+}
+
+/** 合并后的可见清单（推荐匹配的数据源） */
+const mergedCatalog = computed(() => mergeCatalogEntries(SKILL_CATALOG_BUILTIN, catalogPatch.value))
+
+/** 已安装的安装目标集合（推荐里标记「已安装」用） */
+const installedTargets = computed(
+  () =>
+    new Set<string>([
+      ...snapshot.value.npm.map((entry) => entry.name),
+      ...snapshot.value.marketplace.map((entry) => entry.id),
+    ]),
+)
+
+/** 项目下拉：侧栏已知且未归档的项目 */
+const projectOptions = computed(() => {
+  const paths = Object.values(projectsStore.projects)
+    .filter((meta) => !meta.archivedAt)
+    .map((meta) => meta.path)
+    .filter(Boolean)
+    .sort()
+  return paths.map((path) => ({ label: projectsStore.projectNameOf(path), value: path }))
+})
+
+const catalogCategoryOptions = computed(() => [
+  { label: t('omp.catalogAllCategories'), value: '' },
+  ...SKILL_CATEGORY_ORDER.map((category) => ({ label: categoryLabel(category), value: category })),
+])
+
+/** 管理视图的行：内置 + 自定义，标记隐藏与自定义，应用 modified 覆盖 */
+const catalogRows = computed(() => {
+  const hidden = new Set(catalogPatch.value.hidden)
+  const rows: Array<{ entry: SkillCatalogEntry; hidden: boolean; custom: boolean }> = []
+  for (const entry of SKILL_CATALOG_BUILTIN) {
+    const override = catalogPatch.value.modified[entry.id]
+    rows.push({
+      entry: {
+        ...entry,
+        categories: override?.categories?.length ? override.categories : entry.categories,
+        summary: override?.summary?.trim() ? override.summary : entry.summary,
+      },
+      hidden: hidden.has(entry.id),
+      custom: false,
+    })
+  }
+  for (const entry of catalogPatch.value.custom) {
+    rows.push({ entry, hidden: hidden.has(entry.id), custom: true })
+  }
+  const keyword = catalogKeyword.value.trim().toLowerCase()
+  const category = catalogCategory.value
+  return rows.filter((row) => {
+    if (category && !row.entry.categories.includes(category)) return false
+    if (!keyword) return true
+    return (
+      row.entry.id.toLowerCase().includes(keyword) ||
+      row.entry.summary.toLowerCase().includes(keyword) ||
+      row.entry.installTarget.toLowerCase().includes(keyword)
+    )
+  })
+})
+
+function categoryLabel(category: string): string {
+  const key = SKILL_CATEGORY_LABEL_KEYS[category]
+  return key ? t(key) : category
+}
+
+const installedCount = computed(() => snapshot.value.npm.length + snapshot.value.marketplace.length)
+
+const filteredNpm = computed(() => {
+  const query = keyword.value.trim().toLowerCase()
+  if (!query) return snapshot.value.npm
+  return snapshot.value.npm.filter(
+    (entry) => entry.name.toLowerCase().includes(query) || entry.description.toLowerCase().includes(query),
+  )
+})
+
+const filteredMarketInstalled = computed(() => {
+  const query = keyword.value.trim().toLowerCase()
+  const matched = query
+    ? snapshot.value.marketplace.filter((entry) => entry.id.toLowerCase().includes(query))
+    : snapshot.value.marketplace
+  // 有更新的置顶：升级提醒已在启动卡片给过，这里不给列表再藏一层
+  const outdatedIds = new Set(updates.outdated.value.map((item) => item.id))
+  return [...matched].sort(
+    (a, b) => Number(outdatedIds.has(b.id)) - Number(outdatedIds.has(a.id)),
+  )
+})
+
+const scopeOptions = computed(() => [
+  { label: t('omp.pluginScopeUser'), value: 'user' },
+  { label: t('omp.pluginScopeProject'), value: 'project' },
+])
+
+const marketOptions = computed(() => [
+  { label: t('omp.pluginMarketAll'), value: '' },
+  ...sources.value
+    .filter((item) => !disabledMarkets.value.includes(item.name))
+    .map((item) => ({ label: item.name, value: item.name })),
+])
+
+const marketCategories = computed(() => collectMarketplaceCategories(marketPlugins.value))
+
+const categoryOptions = computed(() => [
+  { label: t('omp.pluginMarketCategoryAll'), value: '' },
+  ...marketCategories.value.map((item) => ({ label: item, value: item })),
+])
+
+const filteredMarketPlugins = computed(() =>
+  filterMarketplacePlugins(marketPlugins.value, {
+    keyword: marketKeyword.value,
+    category: marketCategory.value,
+  }),
+)
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * 插件命令失败时的可读文案。
+ *
+ * Rust 侧 `error` 恒为「命令退出码 N」这类壳信息，真正的原因在 `output`
+ * （`✘ Failed to add marketplace: fatal: unable to access …`）。原先 `error || output`
+ * 让壳信息把原因整条盖掉，用户只看到「命令退出码 1」，等于没有反馈。
+ */
+function commandErrorText(result: PluginCommandResult): string {
+  return result.output.trim() || result.error || t('omp.pluginCommandFailed')
+}
+
+/** 包一层长操作进度弹窗：升级 / 卸载 / 市场刷新等 ≥3 秒的命令统一用它 */
+async function runOpStep<T>(title: string, target: string, step: () => Promise<T>): Promise<T> {
+  opProgress.value = { running: true, title, target, startedAt: Date.now() }
+  startOpTicker()
+  try {
+    return await step()
+  } finally {
+    opProgress.value.running = false
+    stopOpTicker()
+  }
+}
+
+/** 命令失败：toast 报一句原因，同时把完整输出放进居中对话框（可复制） */
+function failCommand(action: string, result: PluginCommandResult): void {
+  const output = commandErrorText(result)
+  toast(t('common.actionFailed', { reason: output.split('\n')[0]?.trim() || output }), { type: 'error' })
+  errorDetail.value = { visible: true, title: t('common.actionTitleFailed', { action }), output }
+}
+
+function copyErrorDetail(): void {
+  void navigator.clipboard
+    .writeText(errorDetail.value.output)
+    .then(() => toast(t('omp.securityCopied'), { type: 'success' }))
+    .catch(() => toast(t('omp.securityCopyFailed'), { type: 'error' }))
+}
+
+/** 相似插件启发式：名称/描述 token 重叠（长度≥3、去停用词），命中 ≥2 个 token 报提醒 */
+const PLUGIN_STOPWORDS = new Set(['the', 'and', 'for', 'with', 'plugin', 'skill', 'agent', 'tool', 'cli'])
+function pluginTokens(text: string): Set<string> {
+  return new Set(
+    text
+      .toLowerCase()
+      .split(/[^a-z0-9\u4e00-\u9fa5]+/)
+      .filter((token) => token.length >= 3 && !PLUGIN_STOPWORDS.has(token)),
+  )
+}
+
+function similarInstalledPlugins(target: string): Array<{ name: string; shared: string[] }> {
+  const targetTokens = pluginTokens(target)
+  if (targetTokens.size === 0) return []
+  const installed = [
+    ...snapshot.value.npm.map((entry) => ({ name: entry.name, description: entry.description })),
+    ...snapshot.value.marketplace.map((entry) => ({ name: entry.id, description: '' })),
+  ]
+  return installed.flatMap((entry) => {
+    const shared = [...pluginTokens(`${entry.name} ${entry.description}`)].filter((token) =>
+      targetTokens.has(token),
+    )
+    return shared.length >= 2 ? [{ name: entry.name, shared }] : []
+  })
+}
+
+/** 黑名单批量放出：失败扫描可能一次写几十条，逐条点不现实 */
+async function releaseAllBlacklisted(): Promise<void> {
+  const entries = security.value.blacklist
+  if (entries.length === 0 || busy.value) return
+  const confirmed = await confirmDialog({
+    title: t('omp.securityReleaseAll'),
+    message: t('omp.securityReleaseAllConfirm', { n: entries.length }),
+    type: 'warning',
+  })
+  if (!confirmed) return
+  busy.value = t('omp.securityReleasing')
+  let released = 0
+  for (const entry of entries) {
+    try {
+      await releaseBlacklistedSkill(entry.skill)
+      released += 1
+    } catch {
+      // 单条失败继续放其余
+    }
+  }
+  busy.value = ''
+  toast(t('omp.securityReleasedAll', { n: released }), { type: released > 0 ? 'success' : 'error' })
+  await refreshSecurity()
+}
+
+function openPluginDetail(row: PluginDetailRow): void {
+  detailTarget.value = { kind: row.kind, name: row.name }
+  detailPluginVisible.value = true
+}
+
+function npmDetailOf(entry: PluginNpmEntry): PluginDetailRow {
+  return {
+    kind: 'npm',
+    name: entry.name,
+    version: entry.version,
+    description: entry.description,
+    path: entry.path,
+    scope: 'user',
+    marketplace: '',
+    homepage: '',
+    enabled: entry.enabled,
+    extensionCount: entry.extensionCount,
+    skillCount: entry.skillCount,
+    enabledFeatures: entry.enabledFeatures,
+    availableFeatures: entry.availableFeatures,
+  }
+}
+
+function marketDetailOf(entry: PluginMarketplaceInstalled): PluginDetailRow {
+  const record = securityRecordMap.value.get(`${entry.id}@${entry.version}`)
+  return {
+    kind: 'market',
+    name: entry.id,
+    version: entry.version,
+    description: '',
+    path: entry.installPath,
+    scope: scopeOf(entry),
+    marketplace: entry.marketplace,
+    homepage: '',
+    enabled: entry.enabled,
+    extensionCount: 0,
+    skillCount: record?.skills.length ?? securityStatusOf(entry.id)?.skillCount ?? 0,
+    enabledFeatures: [],
+    availableFeatures: [],
+  }
+}
+
+/** 详情对话框的技能摘要：安检记录里的 AI 描述（未扫描则空列表） */
+function detailSkillVerdicts(row: PluginDetailRow | null): SkillSecurityVerdict[] {
+  if (!row) return []
+  return securityRecordMap.value.get(`${row.name}@${row.version}`)?.skills ?? []
+}
+
+function scopeOf(entry: PluginMarketplaceInstalled): PluginScope {
+  return entry.scope === 'project' ? 'project' : 'user'
+}
+
+onMounted(() => {
+  disabledMarkets.value = disabledMarketNames()
+  void refreshAll()
+  void loadCatalogPatch()
+})
+
+// 秒表是 window.setInterval：组件卸载时必须停，否则设置页来回切换会累积定时器
+onUnmounted(() => {
+  stopScanTicker()
+  stopOpTicker()
+})
+
+async function refreshAll(): Promise<void> {
+  const generation = ++refreshSeq
+  loading.value = true
+  loadError.value = ''
+  try {
+    const nextSnapshot = await listPlugins()
+    if (generation !== refreshSeq) return
+    snapshot.value = nextSnapshot
+    if (snapshot.value.error) loadError.value = snapshot.value.error
+  } catch (error) {
+    if (generation === refreshSeq) loadError.value = messageOf(error)
+  }
+
+  try {
+    const nextSources = await listPluginMarketplaces()
+    if (generation !== refreshSeq) return
+    sources.value = nextSources
+    // 默认市场必须避开 GUI 层禁用的源：下拉选项与市场条目都已按禁用名单过滤，
+    // 取 sources[0] 会在首个源被禁用时显示一个不在选项里的值、列表 0 条。
+    const selectable = sources.value.filter((source) => !disabledMarkets.value.includes(source.name))
+    if (activeMarket.value && disabledMarkets.value.includes(activeMarket.value)) {
+      activeMarket.value = ''
+    }
+    if (!activeMarket.value && selectable.length > 0) {
+      activeMarket.value = selectable[0].name
+    }
+    if (activeMarket.value && !sources.value.some((item) => item.name === activeMarket.value)) {
+      activeMarket.value = ''
+    }
+    await loadMarketPlugins()
+  } catch (error) {
+    if (generation === refreshSeq) loadError.value ||= messageOf(error)
+  } finally {
+    if (generation === refreshSeq) loading.value = false
+  }
+  if (generation === refreshSeq) await refreshSecurity()
+}
+
+async function refreshSecurity(): Promise<void> {
+  const generation = ++securityLoadSeq
+  try {
+    const next = await skillSecurityState()
+    if (generation === securityLoadSeq) security.value = next
+  } catch {
+    // 安检状态拉不到（如 omp 不可用）：保留上一次快照，徽标按现有数据显示
+  }
+}
+
+async function loadMarketPlugins(): Promise<void> {
+  const generation = ++marketLoadSeq
+  const source = activeMarket.value
+  if (sources.value.length === 0) {
+    marketPlugins.value = []
+    return
+  }
+  try {
+    const next = await listMarketplacePlugins(source || undefined)
+    if (generation !== marketLoadSeq || source !== activeMarket.value) return
+    // GUI 层禁用的市场不参与浏览（omp 侧源保留，见市场源管理对话框）
+    const hidden = new Set(disabledMarkets.value)
+    marketPlugins.value = next.filter((entry) => !hidden.has(entry.marketplace))
+  } catch (error) {
+    if (generation !== marketLoadSeq || source !== activeMarket.value) return
+    marketPlugins.value = []
+    toast(messageOf(error), { type: 'error' })
+  }
+}
+
+async function runInstallStep(target: string, scope: PluginScope, force: boolean): Promise<PluginCommandResult> {
+  // 安装是一条 omp 命令，npm 拉包可能要几十秒：模态弹窗 + 已耗时，关不掉防止 busy 期间误触
+  opProgress.value = {
+    running: true,
+    title: t('omp.pluginInstallProgressTitle'),
+    target,
+    startedAt: Date.now(),
+  }
+  startOpTicker()
+  try {
+    return await installPlugin(target, scope, force)
+  } finally {
+    opProgress.value.running = false
+    stopOpTicker()
+  }
+}
+
+/**
+ * @param skipSimilar 相似提醒已被用户确认过：重入时必须跳过，否则「仍要安装」会再弹一次同一个框
+ */
+async function performInstall(
+  target: string,
+  scope: PluginScope,
+  force = false,
+  skipSimilar = false,
+): Promise<void> {
+  // busy 防重入：对话框 Enter 可重复触发，并发 spawn 多条安装命令会交错写同一目录
+  if (busy.value) return
+  const value = target.trim()
+  if (!value) {
+    toast(t('omp.pluginRequired'), { type: 'warning' })
+    return
+  }
+  // 用途相近的插件：先提醒，避免装出两个功能重叠的东西
+  if (!force && !skipSimilar) {
+    const matches = similarInstalledPlugins(value)
+    if (matches.length > 0) {
+      similarInstall.value = { target: value, scope, matches }
+      return
+    }
+  }
+  busy.value = t('omp.pluginInstallRunning')
+  try {
+    let result = await runInstallStep(value, scope, force)
+    // 市场插件与已装 npm 包运行时同名（如 ponytail@ponytail vs @dietrichgebert/ponytail）
+    // 会以 conflicts with installed package 失败：问一次是否覆盖，确认就走 --force
+    if (!result.ok && !force && installConflictText(result)) {
+      const overwrite = await confirmDialog({
+        title: t('omp.pluginConflictTitle'),
+        message: t('omp.pluginConflictBody', { target: installConflictText(result) }),
+        type: 'warning',
+      })
+      if (!overwrite) return
+      result = await runInstallStep(value, scope, true)
+    }
+    if (result.ok) {
+      // 先报安装结果再进安检：否则扫描失败的 toast 会盖住一切，
+      // 用户分不清「装失败了」还是「装好了但安检没过」
+      toast(t('omp.pluginInstallDone'), { type: 'success' })
+      installVisible.value = false
+      installTarget.value = ''
+      installForce.value = false
+      await refreshAll()
+      // 严格策略：新装即扫（含此前未经安检的存量插件，一次 omp 扫描会话一个插件）
+      await scanAllPending()
+    } else {
+      failCommand(t('omp.pluginInstall'), result)
+    }
+  } catch (error) {
+    toast(messageOf(error), { type: 'error' })
+  } finally {
+    busy.value = ''
+  }
+}
+
+/** 冲突报文里抠出已安装的运行时包名，弹窗里指名道姓比贴整段错误友好 */
+function installConflictText(result: PluginCommandResult): string {
+  const text = `${result.output}\n${result.error}`
+  const hit = /Runtime package name "(.+?)" conflicts with installed package "(.+?)"/.exec(text)
+  return hit ? hit[2] : ''
+}
+
+function installFromMarket(entry: MarketplacePluginEntry): void {
+  void performInstall(entry.id, 'user')
+}
+
+/** 相似插件提醒：不中断已装插件强行安装 */
+async function proceedInstallDespiteSimilar(): Promise<void> {
+  const pending = similarInstall.value
+  similarInstall.value = null
+  if (!pending) return
+  await performInstall(pending.target, pending.scope, false, true)
+}
+
+/** 相似插件提醒：先禁用撞车的旧插件，再安装新的 */
+async function replaceSimilarAndInstall(): Promise<void> {
+  const pending = similarInstall.value
+  similarInstall.value = null
+  if (!pending) return
+  busy.value = t('omp.pluginDisabling')
+  try {
+    for (const match of pending.matches) {
+      await setPluginEnabled(match.name, false).catch(() => undefined)
+    }
+  } finally {
+    busy.value = ''
+  }
+  await performInstall(pending.target, pending.scope, false, true)
+}
+
+/** 市场条目主页链接：远程数据，仅放行 http(s) 且统一走系统浏览器 */
+function openHomepage(url: string): void {
+  const value = url.trim()
+  if (!/^https?:\/\//i.test(value)) return
+  void openExternalUrl(value).catch(() => undefined)
+}
+
+async function removePluginEntry(name: string, scope?: PluginScope): Promise<void> {
+  const confirmed = await confirmDialog({
+    title: t('omp.pluginUninstallTitle'),
+    message: t('omp.pluginUninstallConfirm', { name }),
+    type: 'warning',
+  })
+  if (!confirmed) return
+  busy.value = t('omp.pluginUninstalling')
+  try {
+    const result = await runOpStep(t('omp.pluginUninstallProgressTitle'), name, () =>
+      uninstallPlugin(name, scope),
+    )
+    if (result.ok) {
+      toast(t('omp.pluginUninstallDone'), { type: 'success' })
+      await refreshAll()
+    } else {
+      failCommand(t('omp.pluginUninstall'), result)
+    }
+  } catch (error) {
+    toast(messageOf(error), { type: 'error' })
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function togglePlugin(name: string, enabled: boolean, scope?: PluginScope): Promise<void> {
+  // 启用前的安检门：隔离中的拒绝、未扫描的先扫（严格策略）
+  if (enabled && !(await guardEnable(name))) return
+  busy.value = enabled ? t('omp.pluginEnabling') : t('omp.pluginDisabling')
+  try {
+    const result = await setPluginEnabled(name, enabled, scope)
+    if (result.ok) {
+      toast(enabled ? t('omp.pluginEnabled') : t('omp.pluginDisabled'), { type: 'success' })
+      await refreshAll()
+    } else {
+      failCommand(enabled ? t('omp.pluginEnableAction') : t('omp.pluginDisableAction'), result)
+    }
+  } catch (error) {
+    toast(messageOf(error), { type: 'error' })
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function upgradePlugin(name?: string, scope?: PluginScope): Promise<void> {
+  busy.value = t('omp.pluginUpgrading')
+  try {
+    const result = await runOpStep(t('omp.pluginUpgradeProgressTitle'), name || t('common.all'), () =>
+      upgradePlugins(name, scope),
+    )
+    if (result.ok) {
+      toast(t('omp.pluginUpgradeDone'), { type: 'success' })
+      await refreshAll()
+      await scanAllPending()
+    } else {
+      failCommand(t('omp.pluginUpgrade'), result)
+    }
+  } catch (error) {
+    toast(messageOf(error), { type: 'error' })
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function submitMarketAdd(): Promise<void> {
+  // busy 防重入：对话框 Enter 可重复触发
+  if (busy.value) return
+  const source = marketSourceInput.value.trim()
+  if (!source) {
+    toast(t('omp.pluginRequired'), { type: 'warning' })
+    return
+  }
+  busy.value = t('omp.pluginMarketAdding')
+  try {
+    const result = await runOpStep(t('omp.pluginMarketProgressAdding'), source, () =>
+      addPluginMarketplace(source),
+    )
+    if (result.ok) {
+      toast(t('omp.pluginMarketAdded'), { type: 'success' })
+      marketAddVisible.value = false
+      marketSourceInput.value = ''
+      await refreshAll()
+    } else {
+      failCommand(t('omp.pluginAddMarket'), result)
+    }
+  } catch (error) {
+    toast(messageOf(error), { type: 'error' })
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function removeMarket(name: string): Promise<void> {
+  const confirmed = await confirmDialog({
+    title: t('omp.pluginRemoveMarketTitle'),
+    message: t('omp.pluginRemoveMarketConfirm', { name }),
+    type: 'warning',
+  })
+  if (!confirmed) return
+  busy.value = t('omp.pluginMarketRemoving')
+  try {
+    const result = await runOpStep(t('omp.pluginMarketProgressRemove'), name, () =>
+      removePluginMarketplace(name),
+    )
+    if (result.ok) {
+      toast(t('omp.pluginMarketRemoved'), { type: 'success' })
+      if (activeMarket.value === name) activeMarket.value = ''
+      await refreshAll()
+    } else {
+      failCommand(t('omp.pluginRemoveMarket'), result)
+    }
+  } catch (error) {
+    toast(messageOf(error), { type: 'error' })
+  } finally {
+    busy.value = ''
+  }
+}
+
+/** name 为空表示全部市场刷新 */
+async function refreshMarket(name?: string): Promise<void> {
+  busy.value = t('omp.pluginMarketUpdating')
+  try {
+    const result = await runOpStep(t('omp.pluginMarketProgressRefresh'), name || t('common.all'), () =>
+      updatePluginMarketplace(name),
+    )
+    if (result.ok) {
+      toast(t('omp.pluginMarketUpdated'), { type: 'success' })
+      await refreshAll()
+    } else {
+      failCommand(t('omp.pluginUpdateMarket'), result)
+    }
+  } catch (error) {
+    toast(messageOf(error), { type: 'error' })
+  } finally {
+    busy.value = ''
+  }
+}
+
+function toggleMarketDisabled(name: string, disabled: boolean): void {
+  setMarketDisabled(name, disabled)
+  disabledMarkets.value = disabledMarketNames()
+  if (activeMarket.value === name) activeMarket.value = ''
+  // 「禁用仅在本界面隐藏」要对当前浏览立即生效：不重拉的话，刚禁用市场的条目
+  // 还留在页面上，直到下一次 refreshAll 才消失。
+  void loadMarketPlugins()
+  toast(disabled ? t('omp.pluginMarketDisabledToast', { name }) : t('omp.pluginMarketEnabledToast', { name }), {
+    type: 'success',
+  })
+}
+
+async function runDoctor(fix = false): Promise<void> {
+  busy.value = t('omp.pluginDoctorRunning')
+  try {
+    doctorChecks.value = await pluginDoctor(fix)
+    doctorVisible.value = true
+  } catch (error) {
+    toast(messageOf(error), { type: 'error' })
+  } finally {
+    busy.value = ''
+  }
+}
+
+/* ---------- 技能安全扫描（严格策略） ---------- */
+
+function securityStatusOf(pluginId: string): PluginSecurityStatus | undefined {
+  return security.value.installed.find((item) => item.pluginId === pluginId)
+}
+
+/** 已装行的安检徽标；无技能的插件不挂徽标 */
+function securityBadgeOf(pluginId: string): { text: string; cls: string } | null {
+  const status = securityStatusOf(pluginId)
+  if (!status || status.skillCount === 0) return null
+  switch (status.status) {
+    case 'clean':
+      return { text: t('omp.securityBadgeClean'), cls: 'ok' }
+    case 'warn':
+      return { text: t('omp.securityBadgeWarn'), cls: 'warn' }
+    case 'risky':
+      return { text: t('omp.securityBadgeRisky'), cls: 'danger' }
+    case 'error':
+      return { text: t('omp.securityBadgeError'), cls: 'warn' }
+    default:
+      return { text: status.stale ? t('omp.securityBadgeStale') : t('omp.securityBadgeUnscanned'), cls: 'ghost' }
+  }
+}
+
+/**
+ * 黑名单行徽标：fail-closed 占位条目（扫描未完成就被临时隔离）与真正判出风险的
+ * 条目分开标识。混用「已隔离」会让用户把「安检没跑完」读成「插件装失败/有毒」。
+ */
+function blacklistBadgeOf(entry: SkillBlacklistEntry): { text: string; cls: string } {
+  return entry.reason.startsWith('扫描未完成')
+    ? { text: t('omp.securityBadgeScanIncomplete'), cls: 'warn' }
+    : { text: t('omp.securityBadgeRisky'), cls: 'danger' }
+}
+
+/** 扫描单个插件；按结果分路反馈（隔离→右上角通知，其余→toast） */
+async function runScan(pluginId: string, name = pluginId): Promise<SkillScanOutcome | null> {
+  // 单独扫描（含启用前的重扫门禁）自带进度：没有已登记的批次就开一个单行弹窗
+  const ownsProgress = !scanProgress.value.running
+  if (ownsProgress) {
+    beginScanProgress([{ pluginId, name, state: 'pending', error: '' }])
+  }
+  updateScanRow(pluginId, { state: 'running', error: '' })
+  try {
+    // 扫描会话用设置里的当前默认模型：omp 全局默认模型额度耗尽时，
+    // 不传 --model 会让整批扫描全灭并 fail-closed 隔离全部技能。
+    const outcome = await scanPluginSkills(pluginId, settings.resolvedModel)
+    await refreshSecurity()
+    updateScanRow(pluginId, scanRowStateOf(outcome))
+    if (outcome.status === 'error' || outcome.error) {
+      toast(t('omp.securityScanFailed', { error: outcome.error }), { type: 'error' })
+      return outcome
+    }
+    if (outcome.quarantined.length > 0) {
+      notify({
+        title: t('omp.securityQuarantinedTitle'),
+        message: t('omp.securityQuarantinedBody', { skills: outcome.quarantined.join('、') }),
+        type: 'warning',
+        duration: 0,
+      })
+    } else if (outcome.status === 'warn') {
+      const warned = outcome.skills.filter((item) => item.verdict === 'warn').length
+      toast(t('omp.securityWarnDone', { n: warned }), { type: 'warning' })
+    } else {
+      toast(t('omp.securityScanDone', { n: outcome.skills.length }), { type: 'success' })
+    }
+    return outcome
+  } catch (error) {
+    const message = messageOf(error)
+    updateScanRow(pluginId, { state: 'failed', error: message })
+    toast(message, { type: 'error' })
+    return null
+  } finally {
+    if (ownsProgress) finishScanProgress()
+  }
+}
+
+async function scanOne(item: PluginSecurityStatus): Promise<void> {
+  // 已有扫描在跑时不静默返回：把进度弹窗调出来，否则点击看起来毫无反应
+  if (busy.value || scanAllRunning.value) {
+    if (scanProgress.value.running) openScanProgress()
+    return
+  }
+  busy.value = t('omp.securityScanning', { name: item.name })
+  try {
+    await runScan(item.pluginId, item.name)
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function runScanAllPending(): Promise<void> {
+  const pending = security.value.installed.filter(
+    (item) => item.skillCount > 0 && (item.status === 'unscanned' || item.status === 'error' || item.stale),
+  )
+  // 自动扫描调用方已经持有 busy；手动扫描才由这里临时占用，不能清掉外层状态。
+  const ownsBusy = !busy.value
+  let completed = 0
+  let failed = 0
+  scanAllRunning.value = true
+  // 进度独立于 busy：安装/升级触发的自动扫描外层占着 busy 文案，原先完全看不到进度。
+  const ownsProgress = pending.length > 0 && !scanProgress.value.running
+  if (ownsProgress) {
+    beginScanProgress(
+      pending.map((item) => ({ pluginId: item.pluginId, name: item.name, state: 'pending', error: '' })),
+    )
+  }
+  try {
+    for (const item of pending) {
+      if (ownsBusy) busy.value = t('omp.securityScanning', { name: item.name })
+      const outcome = await runScan(item.pluginId, item.name)
+      if (outcome && !outcome.error && outcome.status !== 'error') completed += 1
+      else failed += 1
+    }
+  } finally {
+    scanAllRunning.value = false
+    if (ownsBusy) busy.value = ''
+    if (ownsProgress) finishScanProgress()
+  }
+  // runScan 已逐条反馈错误；有任一失败时不能再报“全部完成”。
+  if (pending.length > 0 && failed === 0) {
+    toast(t('omp.securityScanAllDone', { n: completed }), { type: 'success' })
+  }
+}
+
+/** 扫描全部未过检的插件：重复点击/自动收口共享同一个 Promise。 */
+async function scanAllPending(): Promise<void> {
+  if (scanAllPromise) return await scanAllPromise
+  const promise = runScanAllPending()
+  scanAllPromise = promise
+  try {
+    await promise
+  } finally {
+    if (scanAllPromise === promise) scanAllPromise = null
+  }
+}
+
+/** 启用前的安检门：状态缺失 / 风险 / error / stale 一律先拒绝，只有新鲜 clean/warn 才放行。 */
+async function guardEnable(pluginId: string): Promise<boolean> {
+  const status = securityStatusOf(pluginId)
+  if (!status) {
+    notify({
+      title: t('omp.securityStateMissingTitle'),
+      message: t('omp.securityStateMissingBody', { name: pluginId }),
+      type: 'warning',
+    })
+    return false
+  }
+  if (status.skillCount === 0) return true
+  if (status.quarantinedSkills.length > 0 || status.status === 'risky') {
+    notify({
+      title: t('omp.securityBlockedTitle'),
+      message: t('omp.securityBlockedBody', { skills: status.quarantinedSkills.join('、') }),
+      type: 'warning',
+    })
+    return false
+  }
+  if (!status.stale && (status.status === 'clean' || status.status === 'warn')) return true
+
+  const rescanRequired = status.stale || status.status === 'error'
+  const confirmed = await confirmDialog({
+    title: rescanRequired ? t('omp.securityRescanTitle') : t('omp.securityNeedScanTitle'),
+    message: rescanRequired
+      ? t('omp.securityRescanConfirm', { name: status.name })
+      : t('omp.securityNeedScanConfirm', { name: status.name }),
+    type: 'warning',
+  })
+  if (!confirmed) return false
+  const outcome = await runScan(pluginId, status.name)
+  if (!outcome || outcome.error || outcome.status === 'error' || outcome.quarantined.length > 0) return false
+  // refreshSecurity 失败时旧状态仍是 stale/error；状态没能确认新鲜就不能启用。
+  const refreshed = securityStatusOf(pluginId)
+  if (!refreshed || refreshed.stale || refreshed.status === 'error') return false
+  return refreshed.status === 'clean' || refreshed.status === 'warn'
+}
+
+/** 黑名单详情：从扫描记录回看该技能的 findings */
+function verdictOf(entry: SkillBlacklistEntry): SkillSecurityVerdict | undefined {
+  return securityRecordMap.value
+    .get(`${entry.pluginId}@${entry.version}`)
+    ?.skills.find((skill) => skill.name === entry.skill)
+}
+
+function openSecurityFindings(item: PluginSecurityStatus): void {
+  const record = securityRecordMap.value.get(`${item.pluginId}@${item.version}`)
+  findingsTitle.value = `${item.name}@${item.version}`
+  findingsVerdicts.value = record?.skills ?? []
+  findingsVisible.value = true
+}
+
+async function releaseSkillEntry(entry: SkillBlacklistEntry): Promise<void> {
+  const confirmed = await confirmDialog({
+    title: t('omp.securityReleaseTitle'),
+    message: t('omp.securityReleaseConfirm', { skill: entry.skill, reason: entry.reason }),
+    type: 'warning',
+  })
+  if (!confirmed) return
+  busy.value = t('omp.securityReleasing')
+  try {
+    await releaseBlacklistedSkill(entry.skill)
+    toast(t('omp.securityReleased', { skill: entry.skill }), { type: 'success' })
+    await refreshSecurity()
+  } catch (error) {
+    toast(messageOf(error), { type: 'error' })
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function openRepair(entry: SkillBlacklistEntry): Promise<void> {
+  try {
+    repairSkill.value = entry.skill
+    repairText.value = await skillRepairPrompt(entry.skill)
+    repairVisible.value = true
+  } catch (error) {
+    toast(messageOf(error), { type: 'error' })
+  }
+}
+
+/** AI 就地修复：备份 → omp 修复会话 → 结果对话框（改动说明 + 文件 diff + 回退） */
+async function runAiRepair(entry: SkillBlacklistEntry): Promise<void> {
+  if (busy.value) return
+  busy.value = t('omp.securityRepairRunning')
+  opProgress.value = {
+    running: true,
+    title: t('omp.securityRepairProgressTitle'),
+    target: entry.skill,
+    startedAt: Date.now(),
+  }
+  startOpTicker()
+  try {
+    const result = await runSkillRepair(entry.skill, settings.resolvedModel)
+    aiRepairResult.value = {
+      visible: true,
+      skill: result.skill,
+      pluginId: entry.pluginId,
+      output: result.output,
+      changedFiles: result.changedFiles,
+      findingFiles: result.findingFiles,
+      backupPath: result.backupPath,
+      rolling: false,
+    }
+  } catch (error) {
+    toast(messageOf(error), { type: 'error' })
+  } finally {
+    opProgress.value.running = false
+    stopOpTicker()
+    busy.value = ''
+  }
+}
+
+/** 回退最近一次修复：备份拷回技能目录，然后自动重扫（内容已变化，旧记录失效） */
+async function rollbackAiRepair(): Promise<void> {
+  const result = aiRepairResult.value
+  if (!result || result.rolling || busy.value) return
+  const confirmed = await confirmDialog({
+    title: t('omp.securityRepairRollback'),
+    message: t('omp.securityRepairRollbackConfirm', { skill: result.skill }),
+    type: 'warning',
+  })
+  if (!confirmed) return
+  result.rolling = true
+  busy.value = t('omp.securityRepairRolling')
+  try {
+    await rollbackSkillRepair(result.backupPath)
+    toast(t('omp.securityRepairRollbackDone', { skill: result.skill }), { type: 'success' })
+    result.visible = false
+    await refreshSecurity()
+    await runScan(result.pluginId, result.pluginId)
+  } catch (error) {
+    toast(messageOf(error), { type: 'error' })
+  } finally {
+    result.rolling = false
+    busy.value = ''
+  }
+}
+
+/** 修复后重扫：内容变了旧判定失效，直接对该插件跑一次扫描 */
+async function rescanAfterAiRepair(): Promise<void> {
+  const result = aiRepairResult.value
+  if (!result || busy.value) return
+  result.visible = false
+  await runScan(result.pluginId, result.pluginId)
+}
+
+async function copyRepairText(): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(repairText.value)
+    toast(t('omp.securityCopied'), { type: 'success' })
+  } catch {
+    toast(t('omp.securityCopyFailed'), { type: 'error' })
+  }
+}
+
+/** 恢复推荐市场源：把被删掉的内置源补回来（按 sourceUri 去重，幂等） */
+async function restoreRecommendedSources(): Promise<void> {
+  if (busy.value) return
+  const { added, missing } = await addMissingRecommended(sources.value.map((item) => item.sourceUri))
+  if (missing === 0) {
+    toast(t('omp.pluginMarketRestoreNone'), { type: 'info' })
+    return
+  }
+  toast(t('omp.pluginMarketRestoreDone', { n: added }), { type: added > 0 ? 'success' : 'error' })
+  await refreshAll()
+}
+
+/* ---------- 技能推荐清单（catalog）管理 ---------- */
+
+async function loadCatalogPatch(): Promise<void> {
+  const generation = ++catalogLoadGeneration
+  const revision = catalogRevision
+  try {
+    const loaded = cloneCatalogPatch(await getSkillCatalogPatch())
+    // 拉取期间若已有本地 mutation，旧读取结果不能把它覆盖。
+    if (generation !== catalogLoadGeneration || revision !== catalogRevision) return
+    catalogPatch.value = loaded
+    catalogPersisted = cloneCatalogPatch(loaded)
+  } catch {
+    // 拉不到就用空 patch（内置层照常可用）
+  }
+}
+
+function rebuildCatalogFromPersisted(): void {
+  const restored = cloneCatalogPatch(catalogPersisted)
+  for (const mutation of pendingCatalogMutations) mutation.apply(restored)
+  catalogPatch.value = restored
+}
+
+async function drainCatalogMutations(): Promise<void> {
+  if (catalogDraining) return
+  catalogDraining = true
+  try {
+    while (pendingCatalogMutations.length > 0) {
+      const mutation = pendingCatalogMutations[0]!
+      const next = cloneCatalogPatch(catalogPersisted)
+      mutation.apply(next)
+      try {
+        await setSkillCatalogPatch(cloneCatalogPatch(next))
+        catalogPersisted = next
+        pendingCatalogMutations.shift()
+        mutation.resolve(true)
+      } catch (error) {
+        pendingCatalogMutations.shift()
+        // 只撤销失败 mutation；等待队列中的后续 mutation 会重放到最后成功快照上。
+        rebuildCatalogFromPersisted()
+        toast(`${t('omp.catalogSaveFailed')}: ${messageOf(error)}`, { type: 'error' })
+        mutation.resolve(false)
+      }
+    }
+  } finally {
+    catalogDraining = false
+  }
+}
+
+function persistCatalogMutation(apply: CatalogPatchMutation): Promise<boolean> {
+  const next = cloneCatalogPatch(catalogPatch.value)
+  try {
+    apply(next)
+  } catch (error) {
+    toast(`${t('omp.catalogSaveFailed')}: ${messageOf(error)}`, { type: 'error' })
+    return Promise.resolve(false)
+  }
+  catalogRevision += 1
+  catalogPatch.value = next
+  const completion = new Promise<boolean>((resolve) => {
+    pendingCatalogMutations.push({ apply, resolve })
+  })
+  void drainCatalogMutations()
+  return completion
+}
+
+async function toggleCatalogHidden(row: { entry: SkillCatalogEntry; hidden: boolean }): Promise<void> {
+  const id = row.entry.id
+  const willHide = !row.hidden
+  const saved = await persistCatalogMutation((patch) => {
+    const hidden = patch.hidden.filter((item) => item !== id)
+    if (willHide) hidden.push(id)
+    patch.hidden = hidden
+  })
+  if (!saved) return
+  toast(
+    willHide
+      ? t('omp.catalogHiddenDone', { name: id })
+      : t('omp.catalogRestoredDone', { name: id }),
+    { type: 'success' },
+  )
+}
+
+function openEditEntry(row?: { entry: SkillCatalogEntry; custom: boolean }): void {
+  if (row) {
+    editDraft.value = {
+      id: row.entry.id,
+      installTarget: row.entry.installTarget,
+      skill: row.entry.skill ?? '',
+      categories: [...row.entry.categories],
+      summary: row.entry.summary,
+      isCustom: row.custom,
+    }
+  } else {
+    editDraft.value = { id: '', installTarget: '', skill: '', categories: [], summary: '', isCustom: true }
+  }
+  editVisible.value = true
+}
+
+/** 保存编辑：自定义条目直接改；内置条目写 modified 覆盖（不动内置常量） */
+async function saveEditEntry(): Promise<void> {
+  const draft = editDraft.value
+  if (!draft) return
+  const target = draft.installTarget.trim()
+  if (!target) {
+    toast(t('omp.pluginRequired'), { type: 'warning' })
+    return
+  }
+  const categories = [...(draft.categories.length ? draft.categories : ['general'])]
+  const summary = draft.summary.trim() || draft.id || target
+  let apply: CatalogPatchMutation
+  if (draft.isCustom) {
+    const id =
+      draft.id.trim() ||
+      `custom/${target.replace(/^@/, '').replace(/[^a-z0-9._/-]+/gi, '-')}${draft.skill.trim() ? `/${draft.skill.trim()}` : ''}`
+    const entry: SkillCatalogEntry = {
+      id,
+      installTarget: target,
+      ...(draft.skill.trim() ? { skill: draft.skill.trim() } : {}),
+      categories,
+      summary,
+    }
+    apply = (patch) => {
+      patch.custom = [...patch.custom.filter((item) => item.id !== id), entry]
+    }
+  } else {
+    const id = draft.id
+    apply = (patch) => {
+      patch.modified[id] = { categories: [...categories], summary }
+    }
+  }
+  const saved = await persistCatalogMutation(apply)
+  if (!saved) return
+  if (editDraft.value === draft) {
+    editVisible.value = false
+    editDraft.value = null
+  }
+  toast(t('omp.catalogSaved'), { type: 'success' })
+}
+
+async function removeCustomEntry(row: { entry: SkillCatalogEntry; custom: boolean }): Promise<void> {
+  if (!row.custom) return
+  const id = row.entry.id
+  const confirmed = await confirmDialog({
+    title: t('omp.catalogDeleteTitle'),
+    message: t('omp.catalogDeleteConfirm', { name: id }),
+    type: 'warning',
+  })
+  if (!confirmed) return
+  const saved = await persistCatalogMutation((patch) => {
+    patch.custom = patch.custom.filter((item) => item.id !== id)
+    patch.hidden = patch.hidden.filter((item) => item !== id)
+    delete patch.modified[id]
+  })
+  if (!saved) return
+  toast(t('omp.catalogCustomRemoved', { name: id }), { type: 'success' })
+}
+
+/* ---------- 项目分析推荐 ---------- */
+
+function openRecommend(): void {
+  recommendVisible.value = true
+  recommendTags.value = []
+  recommendSources.value = []
+  recommendMatches.value = []
+  recommendChecked.value = []
+  if (!recommendProject.value && projectOptions.value.length > 0) {
+    recommendProject.value = projectOptions.value[0].value
+  }
+}
+
+function toggleRecommendChecked(id: string): void {
+  const index = recommendChecked.value.indexOf(id)
+  if (index >= 0) recommendChecked.value = recommendChecked.value.filter((item) => item !== id)
+  else recommendChecked.value = [...recommendChecked.value, id]
+}
+
+async function analyzeProject(): Promise<void> {
+  const cwd = (recommendManualPath.value.trim() || recommendProject.value).trim()
+  if (!cwd) {
+    toast(t('omp.pluginRecommendNoProject'), { type: 'warning' })
+    return
+  }
+  recommendAnalyzing.value = true
+  try {
+    const stack: ProjectStackSnapshot = await analyzeProjectStack(cwd)
+    const tags = stackTagsOf(stack)
+    recommendTags.value = tags
+    recommendSources.value = stack.manifestFiles
+    const matches = matchCatalog(mergedCatalog.value, tags)
+    recommendMatches.value = matches
+    // 默认勾选：栈命中且未安装的；general 条目让用户自己决定
+    recommendChecked.value = matches
+      .filter((match) => !match.general && !installedTargets.value.has(match.entry.installTarget))
+      .map((match) => match.entry.id)
+    if (matches.length === 0) {
+      toast(t('omp.pluginRecommendEmpty'), { type: 'info' })
+    }
+  } catch (error) {
+    toast(messageOf(error), { type: 'error' })
+  } finally {
+    recommendAnalyzing.value = false
+  }
+}
+
+/** 安装勾选的推荐：按安装目标去重（多个技能条目可能同属一个插件） */
+async function installRecommended(): Promise<void> {
+  const targets = new Set<string>()
+  for (const match of recommendMatches.value) {
+    if (!recommendChecked.value.includes(match.entry.id)) continue
+    if (installedTargets.value.has(match.entry.installTarget)) continue
+    targets.add(match.entry.installTarget)
+  }
+  if (targets.size === 0) {
+    toast(t('omp.pluginRecommendNoneChecked'), { type: 'warning' })
+    return
+  }
+  recommendInstalling.value = true
+  let installed = 0
+  let failed = 0
+  try {
+    for (const target of targets) {
+      try {
+        const result = await installPlugin(target, 'user')
+        if (result.ok) {
+          installed += 1
+        } else {
+          failed += 1
+        }
+      } catch {
+        failed += 1
+      }
+    }
+  } finally {
+    recommendInstalling.value = false
+  }
+  recommendVisible.value = false
+  await refreshAll()
+  const done = t('omp.pluginRecommendDone', { n: installed })
+  if (failed > 0) {
+    toast(`${done}（${failed} ${t('omp.pluginCommandFailed')}）`, { type: 'warning' })
+  } else {
+    toast(done, { type: installed > 0 ? 'success' : 'error' })
+  }
+  // 严格策略：新装即扫
+  if (installed > 0) await scanAllPending()
+}
+
+function openInstall(): void {
+  installTarget.value = ''
+  installScope.value = 'user'
+  installForce.value = false
+  installVisible.value = true
+}
+</script>
+
+<template>
+  <div class="plugin-panel">
+    <div class="plugin-head">
+      <div class="plugin-head-main">
+        <h3 class="plugin-title">{{ t('omp.settingsPlugins') }}</h3>
+        <span class="plugin-count">{{ t('omp.pluginInstalledCount', { n: installedCount }) }}</span>
+      </div>
+      <div class="plugin-head-tools">
+        <el-input
+          v-if="view === 'installed'"
+          v-model="keyword"
+          :placeholder="t('omp.pluginSearchInstalled')"
+          clearable
+          size="small"
+          class="plugin-search"
+        />
+        <el-input
+          v-else
+          v-model="marketKeyword"
+          :placeholder="t('omp.pluginSearchMarket')"
+          clearable
+          size="small"
+          class="plugin-search"
+        />
+        <MyButton variant="secondary" size="small" :loading="loading" @click="refreshAll">
+          {{ t('omp.pluginRefresh') }}
+        </MyButton>
+        <MyButton variant="secondary" size="small" :disabled="Boolean(busy)" @click="runDoctor(false)">
+          {{ t('omp.pluginDoctor') }}
+        </MyButton>
+        <MyButton size="small" :disabled="Boolean(busy)" @click="openInstall">
+          {{ t('omp.pluginCustomInstall') }}
+        </MyButton>
+      </div>
+    </div>
+
+    <div class="plugin-seg">
+      <button type="button" class="plugin-seg-item" :class="{ active: view === 'installed' }" @click="view = 'installed'">
+        {{ t('omp.pluginTabInstalled') }}
+      </button>
+      <button type="button" class="plugin-seg-item" :class="{ active: view === 'market' }" @click="view = 'market'">
+        {{ t('omp.pluginTabMarket') }}
+      </button>
+      <button
+        type="button"
+        class="plugin-seg-item"
+        :class="{ active: view === 'security' }"
+        @click="view = 'security'"
+      >
+        {{ t('omp.pluginTabSecurity') }}
+        <span v-if="security.blacklist.length > 0" class="plugin-seg-dot"></span>
+      </button>
+      <span v-if="busy" class="plugin-busy">{{ busy }}</span>
+      <button
+        v-if="scanProgress.running || scanProgress.rows.length > 0"
+        type="button"
+        class="plugin-scan-progress"
+        :class="{ running: scanProgress.running }"
+        @click="openScanProgress"
+      >
+        {{ t('omp.securityScanProgress', { done: scanProgressDone, total: scanProgress.rows.length }) }}
+      </button>
+    </div>
+
+    <p v-if="loadError" class="plugin-error">{{ loadError }}</p>
+
+    <!-- 已安装 -->
+    <template v-if="view === 'installed'">
+      <div v-if="installedCount === 0 && !loading" class="plugin-empty">
+        <p class="plugin-empty-text">{{ t('omp.pluginEmptyInstalled') }}</p>
+        <div class="plugin-empty-actions">
+          <MyButton size="small" @click="view = 'market'">{{ t('omp.pluginTabMarket') }}</MyButton>
+          <MyButton variant="secondary" size="small" @click="openInstall">{{ t('omp.pluginCustomInstall') }}</MyButton>
+        </div>
+      </div>
+
+      <div v-else class="plugin-list" v-loading="loading">
+        <div
+          v-for="entry in filteredNpm"
+          :key="`npm:${entry.name}`"
+          class="plugin-row"
+          :class="{ disabled: !entry.enabled }"
+        >
+          <div class="plugin-row-main">
+            <div class="plugin-row-title">
+              <span class="plugin-name">{{ entry.name }}</span>
+              <span class="plugin-badge">{{ entry.version || '—' }}</span>
+              <span class="plugin-badge ghost">{{ t('omp.pluginSourceNpm') }}</span>
+              <span
+                v-if="securityBadgeOf(entry.name)"
+                class="plugin-badge"
+                :class="securityBadgeOf(entry.name)?.cls"
+              >
+                {{ securityBadgeOf(entry.name)?.text }}
+              </span>
+            </div>
+            <p v-if="entry.description" class="plugin-desc">{{ entry.description }}</p>
+            <p class="plugin-meta">
+              <span v-if="entry.extensionCount || entry.skillCount">
+                {{ t('omp.pluginCaps', { e: entry.extensionCount, s: entry.skillCount }) }}
+              </span>
+              <span v-if="entry.enabledFeatures.length">
+                {{ t('omp.pluginFeatures', { list: entry.enabledFeatures.join(', ') }) }}
+              </span>
+              <span class="mono">{{ entry.path }}</span>
+            </p>
+          </div>
+          <div class="plugin-row-actions">
+            <el-switch
+              :model-value="entry.enabled"
+              size="small"
+              :disabled="Boolean(busy)"
+              @change="(value: string | number | boolean) => togglePlugin(entry.name, Boolean(value))"
+            />
+            <MyButton size="small" variant="secondary" :disabled="Boolean(busy)" @click="openPluginDetail(npmDetailOf(entry))">
+              {{ t('omp.pluginDetail') }}
+            </MyButton>
+            <MyButton
+              size="small"
+              variant="ghost-danger"
+              :disabled="Boolean(busy)"
+              @click="removePluginEntry(entry.name)"
+            >
+              {{ t('omp.pluginUninstall') }}
+            </MyButton>
+          </div>
+        </div>
+
+        <div
+          v-for="entry in filteredMarketInstalled"
+          :key="`mkt:${entry.id}`"
+          class="plugin-row"
+          :class="{ disabled: !entry.enabled }"
+        >
+          <div class="plugin-row-main">
+            <div class="plugin-row-title">
+              <span class="plugin-name">{{ entry.name }}</span>
+              <span class="plugin-badge">{{ entry.version || '—' }}</span>
+              <span class="plugin-badge ghost">{{ t('omp.pluginSourceMarket') }}</span>
+              <span class="plugin-badge ghost">{{ entry.marketplace }}</span>
+              <span class="plugin-badge ghost">{{ entry.scope }}</span>
+              <span v-if="entry.shadowed" class="plugin-badge warn">{{ t('omp.pluginShadowed') }}</span>
+              <span
+                v-if="updates.outdated.value.some((item) => item.id === entry.id)"
+                class="plugin-badge ok"
+              >
+                {{ t('omp.pluginBadgeUpdate') }}
+              </span>
+              <span
+                v-if="securityBadgeOf(entry.id)"
+                class="plugin-badge"
+                :class="securityBadgeOf(entry.id)?.cls"
+              >
+                {{ securityBadgeOf(entry.id)?.text }}
+              </span>
+            </div>
+            <p class="plugin-meta mono">{{ entry.id }}</p>
+          </div>
+          <div class="plugin-row-actions">
+            <el-switch
+              :model-value="entry.enabled"
+              size="small"
+              :disabled="Boolean(busy)"
+              @change="(value: string | number | boolean) => togglePlugin(entry.id, Boolean(value), scopeOf(entry))"
+            />
+            <MyButton size="small" :disabled="Boolean(busy)" @click="upgradePlugin(entry.id, scopeOf(entry))">
+              {{ t('omp.pluginUpgrade') }}
+            </MyButton>
+            <MyButton size="small" variant="secondary" :disabled="Boolean(busy)" @click="openPluginDetail(marketDetailOf(entry))">
+              {{ t('omp.pluginDetail') }}
+            </MyButton>
+            <MyButton
+              size="small"
+              variant="ghost-danger"
+              :disabled="Boolean(busy)"
+              @click="removePluginEntry(entry.id, scopeOf(entry))"
+            >
+              {{ t('omp.pluginUninstall') }}
+            </MyButton>
+          </div>
+        </div>
+      </div>
+
+      <div class="plugin-foot">
+        <MyButton variant="secondary" size="small" :disabled="Boolean(busy)" @click="upgradePlugin()">
+          {{ t('omp.pluginUpgradeAll') }}
+        </MyButton>
+        <span class="plugin-hint">{{ t('omp.pluginHint') }}</span>
+      </div>
+    </template>
+
+    <!-- 插件市场 -->
+    <template v-else-if="view === 'market'">
+      <div class="market-bar">
+        <MySelect v-model="activeMarket" :options="marketOptions" class="market-select" @update:model-value="loadMarketPlugins" />
+        <MySelect v-model="marketCategory" :options="categoryOptions" class="market-category" />
+        <MyButton variant="secondary" size="small" :disabled="Boolean(busy)" @click="sourcesVisible = true">
+          {{ t('omp.pluginMarketSources') }}
+        </MyButton>
+        <MyButton variant="secondary" size="small" :disabled="Boolean(busy)" @click="marketAddVisible = true">
+          {{ t('omp.pluginAddMarket') }}
+        </MyButton>
+        <MyButton variant="secondary" size="small" :disabled="Boolean(busy)" @click="restoreRecommendedSources">
+          {{ t('omp.pluginMarketRestore') }}
+        </MyButton>
+        <MyButton size="small" :disabled="Boolean(busy)" @click="openRecommend">
+          {{ t('omp.pluginRecommend') }}
+        </MyButton>
+        <MyButton variant="secondary" size="small" :disabled="Boolean(busy)" @click="catalogVisible = true">
+          {{ t('omp.pluginManageCatalog') }}
+        </MyButton>
+      </div>
+
+      <div v-if="sources.length === 0" class="plugin-empty">
+        <p class="plugin-empty-text">{{ t('omp.pluginEmptyMarket') }}</p>
+        <MyButton size="small" @click="marketAddVisible = true">{{ t('omp.pluginAddMarket') }}</MyButton>
+      </div>
+
+      <div v-else-if="filteredMarketPlugins.length === 0" class="plugin-empty">
+        <p class="plugin-empty-text">{{ t('omp.pluginEmptySearch') }}</p>
+      </div>
+
+      <div v-else class="plugin-list" v-loading="loading">
+        <div v-for="entry in filteredMarketPlugins" :key="entry.id" class="plugin-row">
+          <div class="plugin-row-main">
+            <div class="plugin-row-title">
+              <span class="plugin-name">{{ entry.name }}</span>
+              <span v-if="entry.version" class="plugin-badge">{{ entry.version }}</span>
+              <span v-if="entry.category" class="plugin-badge ghost">{{ entry.category }}</span>
+              <span class="plugin-badge ghost">{{ entry.marketplace }}</span>
+            </div>
+            <p v-if="entry.description" class="plugin-desc">{{ entry.description }}</p>
+            <p class="plugin-meta">
+              <span v-if="entry.author">{{ entry.author }}</span>
+              <!-- homepage 来自第三方市场清单：点击时先校验 http(s) 再交系统浏览器打开 -->
+              <a v-if="entry.homepage" href="#" class="plugin-link" @click.prevent="openHomepage(entry.homepage)">
+                {{ t('omp.pluginHomepage') }}
+              </a>
+            </p>
+          </div>
+          <div class="plugin-row-actions">
+            <span v-if="entry.installed" class="plugin-installed-tag">{{ t('omp.pluginInstalled') }}</span>
+            <MyButton v-else size="small" :disabled="Boolean(busy)" @click="installFromMarket(entry)">
+              {{ t('omp.pluginInstall') }}
+            </MyButton>
+          </div>
+        </div>
+      </div>
+    </template>
+
+    <!-- 安全扫描 -->
+    <template v-else>
+      <div class="market-bar">
+        <MyButton
+          variant="secondary"
+          size="small"
+          :disabled="Boolean(busy) || scanAllRunning"
+          @click="scanAllPending"
+        >
+          {{ t('omp.securityScanAll') }}
+        </MyButton>
+        <span class="plugin-hint">{{ t('omp.securityHint') }}</span>
+      </div>
+
+      <div v-if="security.installed.length === 0" class="plugin-empty">
+        <p class="plugin-empty-text">{{ t('omp.securityEmpty') }}</p>
+      </div>
+
+      <div v-else class="plugin-list">
+        <div v-for="item in security.installed" :key="item.pluginId" class="plugin-row">
+          <div class="plugin-row-main">
+            <div class="plugin-row-title">
+              <span class="plugin-name">{{ item.name }}</span>
+              <span class="plugin-badge">{{ item.version || '—' }}</span>
+              <span class="plugin-badge ghost">{{ item.source }}</span>
+              <span class="plugin-badge" :class="securityBadgeOf(item.pluginId)?.cls ?? 'ghost'">
+                {{ securityBadgeOf(item.pluginId)?.text ?? t('omp.securityBadgeNoSkills') }}
+              </span>
+            </div>
+            <p class="plugin-meta">
+              <span>{{ t('omp.securitySkillCount', { n: item.skillCount }) }}</span>
+              <span v-if="item.scannedAt">{{ t('omp.securityScannedAt', { time: item.scannedAt }) }}</span>
+            </p>
+          </div>
+          <div class="plugin-row-actions">
+            <MyButton size="small" :disabled="Boolean(busy) || item.skillCount === 0" @click="scanOne(item)">
+              {{ t('omp.securityScan') }}
+            </MyButton>
+            <MyButton
+              variant="secondary"
+              size="small"
+              :disabled="!securityRecordMap.has(`${item.pluginId}@${item.version}`)"
+              @click="openSecurityFindings(item)"
+            >
+              {{ t('omp.securityFindings') }}
+            </MyButton>
+          </div>
+        </div>
+      </div>
+
+      <div class="security-blacklist-head">
+        <span class="security-blacklist-title">{{ t('omp.securityBlacklistTitle') }}</span>
+        <span class="plugin-count">{{ security.blacklist.length }}</span>
+        <span class="security-blacklist-spacer" />
+        <MyButton
+          size="small"
+          variant="secondary"
+          :disabled="Boolean(busy) || security.blacklist.length === 0"
+          @click="releaseAllBlacklisted"
+        >
+          {{ t('omp.securityReleaseAll') }}
+        </MyButton>
+      </div>
+      <div v-if="security.blacklist.length === 0" class="plugin-empty">
+        <p class="plugin-empty-text">{{ t('omp.securityBlacklistEmpty') }}</p>
+      </div>
+      <div v-else class="plugin-list">
+        <div v-for="entry in security.blacklist" :key="entry.skill" class="plugin-row quarantined">
+          <div class="plugin-row-main">
+            <div class="plugin-row-title">
+              <span class="plugin-name">{{ entry.skill }}</span>
+              <span class="plugin-badge" :class="blacklistBadgeOf(entry).cls">{{ blacklistBadgeOf(entry).text }}</span>
+              <span class="plugin-badge ghost">{{ entry.pluginId }}@{{ entry.version }}</span>
+            </div>
+            <p class="plugin-desc">{{ entry.reason || verdictOf(entry)?.summary }}</p>
+            <p class="plugin-meta">{{ t('omp.securityQuarantinedAt', { time: entry.quarantinedAt }) }}</p>
+          </div>
+          <div class="plugin-row-actions">
+            <MyButton size="small" :disabled="Boolean(busy)" @click="runAiRepair(entry)">
+              {{ t('omp.securityAiRepair') }}
+            </MyButton>
+            <MyButton size="small" :disabled="Boolean(busy)" @click="openRepair(entry)">
+              {{ t('omp.securityRepair') }}
+            </MyButton>
+            <MyButton variant="ghost-danger" size="small" :disabled="Boolean(busy)" @click="releaseSkillEntry(entry)">
+              {{ t('omp.securityRelease') }}
+            </MyButton>
+          </div>
+        </div>
+      </div>
+    </template>
+
+    <!-- 自定义安装 -->
+    <el-dialog v-model="installVisible" :title="t('omp.pluginInstallTitle')" width="520px" append-to-body>
+      <el-form label-width="92px">
+        <el-form-item :label="t('omp.pluginInstallTarget')" required>
+          <el-input
+            v-model="installTarget"
+            :placeholder="t('omp.pluginInstallTargetPlaceholder')"
+            @keyup.enter="performInstall(installTarget, installScope, installForce)"
+          />
+        </el-form-item>
+        <el-form-item :label="t('omp.pluginInstallScope')">
+          <MySelect v-model="installScope" :options="scopeOptions" class="dialog-select" />
+        </el-form-item>
+        <el-form-item :label="t('omp.pluginForce')">
+          <el-switch v-model="installForce" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="installVisible = false">{{ t('common.cancel') }}</el-button>
+        <el-button
+          type="primary"
+          :disabled="Boolean(busy)"
+          @click="performInstall(installTarget, installScope, installForce)"
+        >
+          {{ t('common.confirm') }}
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 长操作进度（安装 / AI 修复）：无分段进度，展示目标与已耗时，模态挡住防误触 -->
+    <el-dialog
+      :model-value="opProgress.running"
+      :title="opProgress.title"
+      width="420px"
+      append-to-body
+      :show-close="false"
+      :close-on-click-modal="false"
+      :close-on-press-escape="false"
+    >
+      <p class="install-progress-name">{{ opProgress.target }}</p>
+      <el-progress :indeterminate="true" :duration="1" :percentage="100" :show-text="false" :stroke-width="6" />
+      <p class="install-progress-elapsed">
+        {{ t('omp.securityScanProgressElapsed', { time: formatElapsed(opElapsed) }) }}
+      </p>
+    </el-dialog>
+
+    <!-- 市场源管理：列表 / 详情 / 刷新 / 删除 / GUI 禁用 -->
+    <MarketplaceSourcesDialog
+      v-model="sourcesVisible"
+      :sources="sources"
+      :disabled-names="disabledMarkets"
+      :busy="Boolean(busy)"
+      @refresh-all="refreshMarket()"
+      @refresh="refreshMarket($event)"
+      @remove="removeMarket($event)"
+      @toggle-disable="toggleMarketDisabled"
+    />
+
+    <!-- 插件详情：概览 / 能力（含 features 开关）/ 安全 -->
+    <PluginDetailDialog
+      v-if="detailPlugin"
+      v-model="detailPluginVisible"
+      :plugin="detailPlugin"
+      :security-status="detailPlugin ? securityStatusOf(detailPlugin.name) : undefined"
+      :skill-verdicts="detailSkillVerdicts(detailPlugin)"
+      :busy="Boolean(busy)"
+      @rescan="(pluginId: string, name: string) => runScan(pluginId, name)"
+      @toggle-enabled="(name: string, enabled: boolean) => togglePlugin(name, enabled, detailPlugin?.scope)"
+    />
+
+    <!-- 命令失败详情：完整输出（可复制），toast 已报一句原因 -->
+    <el-dialog v-model="errorDetail.visible" :title="errorDetail.title" width="640px" append-to-body>
+      <el-input :model-value="errorDetail.output" type="textarea" :rows="14" readonly class="repair-textarea" />
+      <template #footer>
+        <el-button @click="errorDetail.visible = false">{{ t('common.close') }}</el-button>
+        <el-button type="primary" @click="copyErrorDetail">{{ t('omp.commandFailedCopy') }}</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 相似插件提醒：用途相近，装之前先问 -->
+    <el-dialog
+      :model-value="Boolean(similarInstall)"
+      :title="t('omp.pluginSimilarTitle')"
+      width="520px"
+      append-to-body
+      @update:model-value="similarInstall = null"
+    >
+      <template v-if="similarInstall">
+        <p class="dialog-hint">{{ t('omp.pluginSimilarBody', { target: similarInstall.target }) }}</p>
+        <ul class="similar-list">
+          <li v-for="match in similarInstall.matches" :key="match.name">
+            <span class="similar-name mono">{{ match.name }}</span>
+            <span class="similar-shared">{{ t('omp.pluginSimilarShared', { list: match.shared.join(', ') }) }}</span>
+          </li>
+        </ul>
+      </template>
+      <template #footer>
+        <el-button @click="similarInstall = null">{{ t('common.cancel') }}</el-button>
+        <el-button @click="proceedInstallDespiteSimilar">{{ t('omp.pluginSimilarContinue') }}</el-button>
+        <el-button type="primary" @click="replaceSimilarAndInstall">{{ t('omp.pluginSimilarReplace') }}</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 添加市场 -->
+    <el-dialog v-model="marketAddVisible" :title="t('omp.pluginAddMarket')" width="560px" append-to-body>
+      <el-form label-width="92px">
+        <el-form-item :label="t('omp.pluginMarketSource')" required>
+          <el-input
+            v-model="marketSourceInput"
+            :placeholder="t('omp.pluginMarketSourcePlaceholder')"
+            @keyup.enter="submitMarketAdd"
+          />
+        </el-form-item>
+      </el-form>
+      <div class="market-recommend">
+        <span class="market-recommend-label">{{ t('omp.pluginMarketRecommended') }}</span>
+        <button
+          v-for="item in recommendedMarketplaces"
+          :key="item.source"
+          type="button"
+          class="recommend-chip"
+          :title="t(item.noteKey)"
+          @click="marketSourceInput = item.source"
+        >
+          {{ item.label }}
+        </button>
+      </div>
+      <p class="dialog-hint">{{ t('omp.pluginMarketSourceHint') }}</p>
+      <template #footer>
+        <el-button @click="marketAddVisible = false">{{ t('common.cancel') }}</el-button>
+        <el-button type="primary" :disabled="Boolean(busy)" @click="submitMarketAdd">{{ t('common.confirm') }}</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 插件体检 -->
+    <el-dialog v-model="doctorVisible" :title="t('omp.pluginDoctorTitle')" width="560px" append-to-body>
+      <p v-if="doctorChecks.length === 0" class="dialog-hint">{{ t('omp.pluginDoctorEmpty') }}</p>
+      <div v-else class="doctor-list">
+        <div v-for="check in doctorChecks" :key="check.name" class="doctor-row">
+          <span class="doctor-status" :class="check.status">
+            {{ check.status === 'ok' ? '✓' : check.status === 'warning' ? '!' : '×' }}
+          </span>
+          <div class="doctor-main">
+            <p class="doctor-name">{{ check.name }}</p>
+            <p class="doctor-message">{{ check.message }}</p>
+          </div>
+          <span v-if="check.fixed" class="doctor-fixed">{{ t('omp.pluginDoctorFixed') }}</span>
+        </div>
+      </div>
+      <template #footer>
+        <el-button @click="doctorVisible = false">{{ t('common.close') }}</el-button>
+        <el-button type="primary" :disabled="Boolean(busy)" @click="runDoctor(true)">
+          {{ t('omp.pluginDoctorFix') }}
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 安检详情：该插件各技能的判定与 findings -->
+    <el-dialog v-model="findingsVisible" :title="findingsTitle" width="640px" append-to-body>
+      <p v-if="findingsVerdicts.length === 0" class="dialog-hint">{{ t('omp.securityNoFindings') }}</p>
+      <div v-else class="findings-list">
+        <div v-for="verdict in findingsVerdicts" :key="verdict.name" class="findings-skill">
+          <div class="findings-skill-head">
+            <span class="findings-skill-name">{{ verdict.name }}</span>
+            <span class="plugin-badge" :class="verdict.verdict === 'risky' ? 'danger' : verdict.verdict === 'warn' ? 'warn' : 'ok'">
+              {{ verdict.verdict }}
+            </span>
+          </div>
+          <p v-if="verdict.summary" class="plugin-desc">{{ verdict.summary }}</p>
+          <div v-if="verdict.findings.length > 0" class="findings-items">
+            <div v-for="(finding, index) in verdict.findings" :key="index" class="finding-row">
+              <span class="finding-severity" :class="finding.severity">{{ finding.severity }}</span>
+              <div class="finding-main">
+                <p class="finding-loc mono">{{ finding.rule }} · {{ finding.file }}<template v-if="finding.line">:{{ finding.line }}</template></p>
+                <p class="finding-reason">{{ finding.reason }}</p>
+                <p v-if="finding.evidence" class="finding-evidence mono">{{ finding.evidence }}</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <template #footer>
+        <el-button @click="findingsVisible = false">{{ t('common.close') }}</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 修复被隔离的技能：生成提示词，粘贴到任意会话让 agent 就地修复 -->
+    <el-dialog v-model="repairVisible" :title="t('omp.securityRepairTitle') + ' · ' + repairSkill" width="640px" append-to-body>
+      <p class="dialog-hint">{{ t('omp.securityRepairHint') }}</p>
+      <el-input :model-value="repairText" type="textarea" :rows="12" readonly class="repair-textarea" />
+      <template #footer>
+        <el-button @click="repairVisible = false">{{ t('common.close') }}</el-button>
+        <el-button type="primary" @click="copyRepairText">{{ t('omp.securityRepairCopy') }}</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- AI 修复结果：改动说明 + 文件 diff，可回退（备份拷回）或立即重扫 -->
+    <el-dialog
+      v-if="aiRepairResult"
+      v-model="aiRepairResult.visible"
+      :title="t('omp.securityRepairResultTitle') + ' · ' + aiRepairResult.skill"
+      width="640px"
+      append-to-body
+    >
+      <p class="dialog-hint">{{ t('omp.securityRepairChanged') }}</p>
+      <p v-if="aiRepairResult.changedFiles.length === 0" class="dialog-hint">
+        {{ t('omp.securityRepairNoChanges') }}
+      </p>
+      <ul v-else class="repair-changed-list mono">
+        <li
+          v-for="file in aiRepairResult.changedFiles"
+          :key="file"
+          :class="{ 'repair-out-of-scope': isOutOfScopeRepairFile(file) }"
+        >
+          {{ file }}
+          <span v-if="isOutOfScopeRepairFile(file)" class="repair-scope-warn">
+            {{ t('omp.securityRepairOutOfScope') }}
+          </span>
+        </li>
+      </ul>
+      <p class="dialog-hint">{{ t('omp.securityRepairOutput') }}</p>
+      <el-input :model-value="aiRepairResult.output" type="textarea" :rows="10" readonly class="repair-textarea" />
+      <template #footer>
+        <el-button :loading="aiRepairResult.rolling" @click="rollbackAiRepair">
+          {{ t('omp.securityRepairRollback') }}
+        </el-button>
+        <el-button @click="aiRepairResult.visible = false">{{ t('common.close') }}</el-button>
+        <el-button type="primary" @click="rescanAfterAiRepair">{{ t('omp.securityRepairRescan') }}</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 项目推荐：指纹 → catalog 匹配 → 勾选安装（装完自动安检） -->
+    <el-dialog v-model="recommendVisible" :title="t('omp.pluginRecommendTitle')" width="720px" append-to-body>
+      <div class="recommend-bar">
+        <MySelect
+          v-model="recommendProject"
+          :options="projectOptions"
+          :placeholder="t('omp.pluginRecommendProject')"
+          class="recommend-project"
+        />
+        <el-input
+          v-model="recommendManualPath"
+          :placeholder="t('omp.pluginRecommendManual')"
+          size="small"
+          class="recommend-manual"
+          @keyup.enter="analyzeProject"
+        />
+        <MyButton size="small" :loading="recommendAnalyzing" @click="analyzeProject">
+          {{ t('omp.pluginRecommendAnalyze') }}
+        </MyButton>
+      </div>
+      <p v-if="recommendTags.length" class="dialog-hint">
+        {{ t('omp.pluginRecommendTags', { tags: recommendTags.join('、') }) }}
+        <template v-if="recommendSources.length">
+          （{{ t('omp.pluginRecommendSources', { files: recommendSources.join(', ') }) }}）
+        </template>
+      </p>
+      <div v-if="recommendMatches.length === 0" class="plugin-empty">
+        <p class="plugin-empty-text">{{ t('omp.pluginRecommendEmptyHint') }}</p>
+      </div>
+      <div v-else class="recommend-list">
+        <div
+          v-for="match in recommendMatches"
+          :key="match.entry.id"
+          class="recommend-row"
+          :class="{ general: match.general }"
+        >
+          <el-checkbox
+            :model-value="recommendChecked.includes(match.entry.id)"
+            :disabled="installedTargets.has(match.entry.installTarget)"
+            @change="toggleRecommendChecked(match.entry.id)"
+          >
+            <span class="recommend-name">{{ match.entry.skill || match.entry.id }}</span>
+          </el-checkbox>
+          <div class="recommend-main">
+            <p class="plugin-desc">{{ match.entry.summary }}</p>
+            <p class="plugin-meta">
+              <span class="mono">{{ match.entry.installTarget }}</span>
+              <span v-for="category in match.matchedCategories" :key="category" class="plugin-badge ghost">
+                {{ categoryLabel(category) }}
+              </span>
+              <span v-if="match.general" class="plugin-badge ghost">{{ t('omp.catalogCatGeneral') }}</span>
+            </p>
+          </div>
+          <span v-if="installedTargets.has(match.entry.installTarget)" class="plugin-installed-tag">
+            {{ t('omp.pluginInstalled') }}
+          </span>
+        </div>
+      </div>
+      <template #footer>
+        <el-button @click="recommendVisible = false">{{ t('common.cancel') }}</el-button>
+        <el-button
+          type="primary"
+          :loading="recommendInstalling"
+          :disabled="recommendChecked.length === 0"
+          @click="installRecommended"
+        >
+          {{ t('omp.pluginRecommendInstall', { n: recommendChecked.length }) }}
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 推荐清单管理：内置 + 自定义，用户层删改单独存 -->
+    <el-dialog v-model="catalogVisible" :title="t('omp.pluginManageCatalogTitle')" width="720px" append-to-body>
+      <div class="recommend-bar">
+        <MySelect v-model="catalogCategory" :options="catalogCategoryOptions" class="recommend-project" />
+        <el-input
+          v-model="catalogKeyword"
+          :placeholder="t('omp.catalogSearchPlaceholder')"
+          clearable
+          size="small"
+          class="recommend-manual"
+        />
+      </div>
+      <div class="recommend-list catalog-list">
+        <div v-for="row in catalogRows" :key="row.entry.id" class="recommend-row" :class="{ hidden: row.hidden }">
+          <div class="recommend-main">
+            <div class="plugin-row-title">
+              <span class="recommend-name">{{ row.entry.skill || row.entry.id }}</span>
+              <span v-if="row.custom" class="plugin-badge">{{ t('omp.catalogEntryCustom') }}</span>
+              <span v-if="row.hidden" class="plugin-badge warn">{{ t('omp.catalogEntryHidden') }}</span>
+              <span v-for="category in row.entry.categories" :key="category" class="plugin-badge ghost">
+                {{ categoryLabel(category) }}
+              </span>
+            </div>
+            <p class="plugin-desc">{{ row.entry.summary }}</p>
+            <p class="plugin-meta mono">{{ row.entry.installTarget }}</p>
+          </div>
+          <div class="plugin-row-actions">
+            <MyButton variant="secondary" size="small" @click="openEditEntry(row)">
+              {{ t('omp.catalogEdit') }}
+            </MyButton>
+            <MyButton variant="secondary" size="small" @click="toggleCatalogHidden(row)">
+              {{ row.hidden ? t('omp.catalogRestore') : t('omp.catalogHide') }}
+            </MyButton>
+            <MyButton v-if="row.custom" variant="ghost-danger" size="small" @click="removeCustomEntry(row)">
+              {{ t('omp.catalogDelete') }}
+            </MyButton>
+          </div>
+        </div>
+      </div>
+      <template #footer>
+        <el-button @click="catalogVisible = false">{{ t('common.close') }}</el-button>
+        <el-button type="primary" @click="openEditEntry()">{{ t('omp.catalogAdd') }}</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 扫描进度：一次 omp 会话最长 330 秒，必须能看到逐条推进与已耗时 -->
+    <el-dialog
+      v-model="scanProgressVisible"
+      :title="t('omp.securityScanProgressTitle')"
+      width="560px"
+      append-to-body
+      @closed="stopScanTicker"
+    >
+      <div class="scan-progress-head">
+        <span class="scan-progress-count">
+          {{ t('omp.securityScanProgressCount', { done: scanProgressDone, total: scanProgress.rows.length }) }}
+        </span>
+        <span class="scan-progress-elapsed">
+          {{ t('omp.securityScanProgressElapsed', { time: formatElapsed(scanElapsed) }) }}
+        </span>
+      </div>
+      <el-progress
+        :percentage="scanProgress.rows.length ? Math.round((scanProgressDone / scanProgress.rows.length) * 100) : 0"
+        :status="scanProgress.running ? undefined : 'success'"
+        :stroke-width="6"
+      />
+      <div class="scan-progress-list">
+        <div
+          v-for="row in scanProgress.rows"
+          :key="row.pluginId"
+          class="scan-progress-row"
+          :class="row.state"
+        >
+          <span class="scan-progress-mark">{{ SCAN_STATE_MARK[row.state] }}</span>
+          <div class="scan-progress-main">
+            <span class="scan-progress-name">{{ row.name }}</span>
+            <span class="scan-progress-state">{{ scanRowStateText(row) }}</span>
+            <p v-if="row.error" class="scan-progress-error">{{ row.error }}</p>
+          </div>
+        </div>
+      </div>
+      <template #footer>
+        <el-button @click="scanProgressVisible = false">{{ t('common.close') }}</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 条目编辑 / 新增 -->
+    <el-dialog
+      v-model="editVisible"
+      :title="editDraft?.isCustom ? t('omp.catalogAdd') : t('omp.catalogEditTitle')"
+      width="560px"
+      append-to-body
+    >
+      <el-form v-if="editDraft" label-width="92px">
+        <el-form-item :label="t('omp.catalogFieldTarget')" required>
+          <el-input v-model="editDraft.installTarget" :placeholder="t('omp.catalogFieldTargetPlaceholder')" />
+        </el-form-item>
+        <el-form-item :label="t('omp.catalogFieldSkill')">
+          <el-input v-model="editDraft.skill" :placeholder="t('omp.catalogFieldSkillPlaceholder')" />
+        </el-form-item>
+        <el-form-item :label="t('omp.catalogFieldCategories')">
+          <el-checkbox-group v-model="editDraft.categories">
+            <el-checkbox v-for="category in SKILL_CATEGORY_ORDER" :key="category" :value="category">
+              {{ categoryLabel(category) }}
+            </el-checkbox>
+          </el-checkbox-group>
+        </el-form-item>
+        <el-form-item :label="t('omp.catalogFieldSummary')">
+          <el-input v-model="editDraft.summary" type="textarea" :rows="3" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="editVisible = false">{{ t('common.cancel') }}</el-button>
+        <el-button type="primary" @click="saveEditEntry">{{ t('common.confirm') }}</el-button>
+      </template>
+    </el-dialog>
+  </div>
+</template>
+
+<style scoped lang="scss">
+.plugin-panel {
+  display: flex;
+  flex-direction: column;
+  gap: $space-3;
+}
+
+.plugin-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $space-3;
+  flex-wrap: wrap;
+}
+
+.plugin-head-main {
+  display: flex;
+  align-items: baseline;
+  gap: $space-2;
+}
+
+.plugin-title {
+  margin: 0;
+  font-size: $fs-md;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.plugin-count {
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+}
+
+.plugin-head-tools {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  flex-wrap: wrap;
+}
+
+.plugin-search {
+  width: 220px;
+}
+
+.plugin-seg {
+  display: flex;
+  align-items: center;
+  gap: $space-1;
+  padding: 2px;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-md;
+  background: var(--bg-surface);
+  align-self: flex-start;
+}
+
+.plugin-seg-item {
+  padding: 0 $space-3;
+  height: 26px;
+  border: none;
+  border-radius: $radius-sm;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: $fs-sm;
+  cursor: pointer;
+
+  &.active {
+    background: var(--accent-subtle);
+    color: var(--accent);
+  }
+}
+
+.plugin-busy {
+  margin-left: $space-2;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+}
+
+/* 扫描进度入口：扫描中给个可点的实底，结束后退成灰字，仍能回看结果 */
+.plugin-scan-progress {
+  margin-left: $space-2;
+  padding: 1px $space-2;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-sm;
+  background: transparent;
+  color: var(--text-tertiary);
+  font-size: $fs-xs;
+  cursor: pointer;
+
+  &.running {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  &:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+}
+
+.scan-progress-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin-bottom: $space-2;
+  font-size: $fs-xs;
+  color: var(--text-secondary);
+}
+
+.scan-progress-elapsed {
+  color: var(--text-tertiary);
+  font-family: $font-mono;
+}
+
+.scan-progress-list {
+  display: flex;
+  flex-direction: column;
+  gap: $space-1;
+  margin-top: $space-3;
+  max-height: 48vh;
+  overflow-y: auto;
+}
+
+.scan-progress-row {
+  display: flex;
+  align-items: flex-start;
+  gap: $space-2;
+  padding: $space-1 $space-2;
+  border-radius: $radius-sm;
+  background: var(--bg-surface);
+
+  &.running {
+    background: var(--accent-subtle);
+  }
+
+  &.ok .scan-progress-mark {
+    color: var(--success, #67c23a);
+  }
+
+  &.warn .scan-progress-mark {
+    color: var(--warning, #e6a23c);
+  }
+
+  &.risky .scan-progress-mark,
+  &.failed .scan-progress-mark {
+    color: var(--danger, #f56c6c);
+  }
+
+  &.pending .scan-progress-mark {
+    color: var(--text-tertiary);
+  }
+}
+
+.scan-progress-mark {
+  flex-shrink: 0;
+  width: 12px;
+  text-align: center;
+  font-size: $fs-xs;
+}
+
+.scan-progress-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.scan-progress-name {
+  font-size: $fs-xs;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.scan-progress-state {
+  margin-left: $space-2;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+}
+
+.scan-progress-error {
+  margin: $space-1 0 0;
+  font-size: $fs-xs;
+  color: var(--danger, #f56c6c);
+  overflow-wrap: anywhere;
+}
+.install-progress-name {
+  margin: 0 0 $space-3;
+  font-size: $fs-sm;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.install-progress-elapsed {
+  margin: $space-2 0 0;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+  text-align: right;
+  font-family: $font-mono;
+}
+
+.repair-changed-list {
+  margin: 0 0 $space-3;
+  padding: $space-2 $space-3;
+  list-style: none;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-sm;
+  background: var(--bg-surface);
+  max-height: 180px;
+  overflow-y: auto;
+  font-size: $fs-xs;
+  color: var(--text-secondary);
+
+  .repair-out-of-scope {
+    color: var(--danger, #f56c6c);
+  }
+}
+
+.repair-scope-warn {
+  margin-left: $space-2;
+  color: var(--danger, #f56c6c);
+}
+
+.similar-list {
+  margin: 0 0 $space-3;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: $space-1;
+}
+
+.similar-list li {
+  display: flex;
+  align-items: baseline;
+  gap: $space-2;
+  padding: $space-1 $space-2;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-sm;
+  background: var(--bg-surface);
+  font-size: $fs-xs;
+}
+
+.similar-name {
+  color: var(--text-primary);
+}
+
+.similar-shared {
+  color: var(--text-tertiary);
+}
+
+.security-blacklist-spacer {
+  flex: 1;
+}
+
+.plugin-error {
+  margin: 0;
+  font-size: $fs-xs;
+  color: var(--danger, #f56c6c);
+}
+
+.plugin-empty {
+  padding: $space-8 $space-4;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: $space-3;
+  border: 1px dashed var(--border-subtle);
+  border-radius: $radius-md;
+}
+
+.plugin-empty-text {
+  margin: 0;
+  font-size: $fs-sm;
+  color: var(--text-tertiary);
+  text-align: center;
+}
+
+.plugin-empty-actions {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+}
+
+.plugin-list {
+  display: flex;
+  flex-direction: column;
+  gap: $space-2;
+  min-height: 60px;
+  /* 一屏内尽量展示完整：超出部分在本列表内滚动，不拖长整个设置页 */
+  max-height: calc(100vh - 340px);
+  overflow-y: auto;
+}
+
+.plugin-row {
+  display: flex;
+  align-items: center;
+  gap: $space-3;
+  padding: $space-3;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-md;
+  background: var(--bg-surface);
+
+  &.disabled {
+    opacity: 0.6;
+  }
+}
+
+.plugin-row-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.plugin-row-title {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  flex-wrap: wrap;
+}
+
+.plugin-name {
+  font-size: $fs-sm;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.plugin-badge {
+  padding: 1px $space-2;
+  border-radius: $radius-sm;
+  font-size: 11px;
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
+
+  &.ghost {
+    color: var(--text-tertiary);
+    background: transparent;
+    border: 1px solid var(--border-subtle);
+  }
+
+  &.ok {
+    color: var(--success, #67c23a);
+    background: transparent;
+    border: 1px solid var(--success, #67c23a);
+  }
+
+  &.warn {
+    color: var(--warning, #e6a23c);
+    border: 1px solid var(--warning, #e6a23c);
+    background: transparent;
+  }
+
+  &.danger {
+    color: var(--danger, #f56c6c);
+    border: 1px solid var(--danger, #f56c6c);
+    background: transparent;
+  }
+}
+
+.plugin-seg {
+  position: relative;
+}
+
+.plugin-seg-dot {
+  position: absolute;
+  top: 4px;
+  right: 6px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--danger, #f56c6c);
+}
+
+.plugin-row.quarantined {
+  border-color: var(--danger, #f56c6c);
+}
+
+.security-blacklist-head {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  margin-top: $space-4;
+}
+
+.security-blacklist-title {
+  font-size: $fs-sm;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.findings-list {
+  display: flex;
+  flex-direction: column;
+  gap: $space-3;
+  max-height: 55vh;
+  overflow-y: auto;
+}
+
+.findings-skill-head {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+}
+
+.findings-skill-name {
+  font-size: $fs-sm;
+  font-weight: 600;
+  color: var(--text-primary);
+  font-family: $font-mono;
+}
+
+.findings-items {
+  display: flex;
+  flex-direction: column;
+  gap: $space-2;
+  margin-top: $space-2;
+}
+
+.finding-row {
+  display: flex;
+  align-items: flex-start;
+  gap: $space-2;
+  padding: $space-2;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-sm;
+  background: var(--bg-surface);
+}
+
+.finding-severity {
+  flex-shrink: 0;
+  padding: 0 $space-1;
+  border-radius: $radius-sm;
+  font-size: 11px;
+  font-family: $font-mono;
+
+  &.high {
+    color: var(--danger, #f56c6c);
+    border: 1px solid var(--danger, #f56c6c);
+  }
+
+  &.medium {
+    color: var(--warning, #e6a23c);
+    border: 1px solid var(--warning, #e6a23c);
+  }
+
+  &.low {
+    color: var(--text-tertiary);
+    border: 1px solid var(--border-subtle);
+  }
+}
+
+.finding-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.finding-loc {
+  margin: 0;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+}
+
+.finding-reason {
+  margin: $space-1 0 0;
+  font-size: $fs-xs;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.finding-evidence {
+  margin: $space-1 0 0;
+  padding: $space-1 $space-2;
+  border-radius: $radius-sm;
+  background: var(--bg-elevated);
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.repair-textarea {
+  :deep(textarea) {
+    font-family: $font-mono;
+    font-size: $fs-xs;
+  }
+}
+
+.recommend-bar {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  flex-wrap: wrap;
+}
+
+.recommend-project {
+  width: 220px;
+}
+
+.recommend-manual {
+  flex: 1;
+  min-width: 180px;
+}
+
+.recommend-list {
+  display: flex;
+  flex-direction: column;
+  gap: $space-2;
+  margin-top: $space-3;
+  max-height: 46vh;
+  overflow-y: auto;
+}
+
+.catalog-list {
+  max-height: 56vh;
+}
+
+.recommend-row {
+  display: flex;
+  align-items: flex-start;
+  gap: $space-2;
+  padding: $space-2 $space-3;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-md;
+  background: var(--bg-surface);
+
+  &.general {
+    border-style: dashed;
+  }
+
+  &.hidden {
+    opacity: 0.55;
+  }
+}
+
+.recommend-name {
+  font-size: $fs-sm;
+  font-weight: 600;
+  color: var(--text-primary);
+  font-family: $font-mono;
+  overflow-wrap: anywhere;
+}
+
+.recommend-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.catalog-list .plugin-row-actions {
+  flex-shrink: 0;
+}
+
+.plugin-desc {
+  margin: $space-1 0 0;
+  font-size: $fs-xs;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.plugin-meta {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  flex-wrap: wrap;
+  margin: $space-1 0 0;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+}
+
+.plugin-link {
+  color: var(--accent);
+  text-decoration: none;
+
+  &:hover {
+    text-decoration: underline;
+  }
+}
+
+.plugin-row-actions {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: $space-1;
+}
+
+.plugin-installed-tag {
+  font-size: $fs-xs;
+  color: var(--success, #67c23a);
+}
+
+.plugin-foot {
+  display: flex;
+  align-items: center;
+  gap: $space-3;
+  flex-wrap: wrap;
+  margin-top: $space-2;
+}
+
+.plugin-hint {
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+}
+
+.market-bar {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  flex-wrap: wrap;
+}
+
+.market-select {
+  width: 220px;
+}
+
+.market-category {
+  width: 150px;
+}
+
+.dialog-select {
+  width: 100%;
+}
+
+.dialog-hint {
+  margin: 0;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+}
+
+.market-recommend {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  flex-wrap: wrap;
+  margin: 0 0 $space-2;
+}
+
+.market-recommend-label {
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+}
+
+.recommend-chip {
+  padding: 2px $space-2;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-sm;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: $fs-xs;
+  cursor: pointer;
+
+  &:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+}
+
+.mono {
+  font-family: $font-mono;
+}
+
+.doctor-list {
+  display: flex;
+  flex-direction: column;
+  gap: $space-2;
+}
+
+.doctor-row {
+  display: flex;
+  align-items: flex-start;
+  gap: $space-2;
+}
+
+.doctor-status {
+  flex-shrink: 0;
+  width: 16px;
+  text-align: center;
+  font-size: $fs-sm;
+
+  &.ok {
+    color: var(--success, #67c23a);
+  }
+
+  &.warning {
+    color: var(--warning, #e6a23c);
+  }
+
+  &.error {
+    color: var(--danger, #f56c6c);
+  }
+}
+
+.doctor-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.doctor-name {
+  margin: 0;
+  font-size: $fs-sm;
+  color: var(--text-primary);
+}
+
+.doctor-message {
+  margin: 0;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+  overflow-wrap: anywhere;
+}
+
+.doctor-fixed {
+  font-size: $fs-xs;
+  color: var(--success, #67c23a);
+}
+</style>

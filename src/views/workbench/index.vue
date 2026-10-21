@@ -1,0 +1,3470 @@
+<script setup lang="ts">
+
+/**
+ * 主工作台：欢迎态（问候 + 工作区 + 首条消息输入）/ 会话态（消息流 + 输入栏）。
+ * 路由 query.task 驱动：new=新会话欢迎态；<会话id>=打开/切换任务（resume）。
+ */
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { useLocale } from '@/composables/useLocale'
+import { MyButton, MyDialog, MyDropdown, MyIcon, MyPopover, MySelect, MyTooltip, notify, toast } from '@/components/MyUI'
+import type { MyDropdownItem, SelectOption } from '@/components/MyUI'
+import ComposerTextarea from './components/ComposerTextarea.vue'
+import { openInApp, pickFolder, gitWorktreeCreate, gitWorktreeRemove } from '@/api/omp/commands'
+import { isTauriRuntime } from '@/api/omp/bridge'
+import { requestUsageRefresh } from '@/services/omp/usage-refresh'
+import { fallbackSlashCommands, loadSkillCommands } from '@/services/omp/skill-commands'
+import type { OmpCatalogModel, OmpModelInfo, SessionMeta } from '@/api/omp/types'
+import {
+  SIDE_WINDOW_SPLIT_DEFAULT,
+  SIDE_WINDOW_SPLIT_MAX,
+  SIDE_WINDOW_SPLIT_MIN,
+  useOmpSettingsStore,
+} from '@/stores/modules/omp-settings'
+import { useOmpTasksStore } from '@/stores/modules/omp-tasks'
+import { useOmpAutoswitchStore } from '@/stores/modules/omp-autoswitch'
+import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
+import { useOmpTerminalStore } from '@/stores/modules/omp-terminal'
+import { useOmpPromptsStore } from '@/stores/modules/omp-prompts'
+import { OMP_OPEN_TARGETS, OPEN_TARGET_LABEL_KEYS, type OmpOpenTarget } from '@/config/ompOpen'
+import { outputLanguageAppendPrompt } from '@/config/ompSettings'
+import { filterDeclaredModels, mergeDeclaredMissing } from '@/config/ompProviders'
+import { catalogToModelInfos, MODEL_CATALOG_TTL_MS } from '@/services/omp/model-catalog'
+import { CHAT_MODE_APPROVAL_TIER, CHAT_MODE_DOT_COLORS, CHAT_MODE_META, CHAT_MODES, normalizeChatMode, stripModeDirective, type OmpChatMode } from '@/config/ompPrompts'
+import { useBusinessTypeLabel } from '@/composables/useBusinessTypeLabel'
+import { effortsOf, thinkingLevelsFor, configuredLevelOf } from '@/services/omp/thinking-levels'
+import { OmpSession } from '@/services/omp/rpc-client'
+import { classifyOmpExit, fallbackExitDetail } from '@/services/omp/session-exit-reason'
+import { sessionSpawnModelArgs } from '@/services/omp/session-start-args'
+import { findPendingPlanId } from '@/services/omp/turn-stats'
+import {
+  AUTO_TITLE_LENGTH,
+  nameSessionTitle,
+} from '@/services/omp/session-namer'
+import { stdinDisconnectNotice } from '@/services/omp/omp-compat'
+import { useOmpHealth } from '@/composables/useOmpHealth'
+import {
+  acknowledgeTaskFailure,
+  bindTaskSession,
+  dropTaskBinding,
+  getSession,
+  getTaskSession,
+  hasLiveWork,
+  isSessionBusy,
+  killTaskSession,
+  registerSession,
+  removeSession,
+  markSessionPlansViewed,
+  setUiCarrierPreferred,
+  takeStashedTodos,
+} from '@/services/omp/session-registry'
+import { formatDateTime } from '@/utils/format'
+import { parsePromptSequence } from '@/utils/prompt-sequence'
+import type { OmpProjectType } from '@/config/ompPrompts'
+import AppImageViewer from '@/components/AppImageViewer.vue'
+import ComposerBar from './components/ComposerBar.vue'
+import GitPanel from './components/GitPanel.vue'
+import ModelPicker from './components/ModelPicker.vue'
+import ProjectMenu from './components/ProjectMenu.vue'
+import ProjectTypeBadge from './components/ProjectTypeBadge.vue'
+import QuickPromptBar from './components/QuickPromptBar.vue'
+import SlashCommandMenu from './components/SlashCommandMenu.vue'
+import TerminalDock from './components/TerminalDock.vue'
+import TaskHudPanel from './components/TaskHudPanel.vue'
+import TaskSidePanel from './components/TaskSidePanel.vue'
+import { currentTurnTools, summarizeTools, AGENT_STATE_LABEL_KEYS } from './components/task-hud'
+import TranscriptPane from './components/TranscriptPane.vue'
+import SessionStatsDialog from './components/SessionStatsDialog.vue'
+import SessionMemoriesPanel from './components/SessionMemoriesPanel.vue'
+import SubagentPanel from './components/SubagentPanel.vue'
+import BtwPanel from './components/BtwPanel.vue'
+import WorkflowPanel from './components/WorkflowPanel.vue'
+import VsCodeIcon from './components/VsCodeIcon.vue'
+import { composerStateKey, discardComposerState, useComposerExtras } from './components/composer-extras'
+import { discardSessionUi, useSessionUi } from './components/session-ui-state'
+import { useOmpQueueStore } from '@/stores/modules/omp-queue'
+import { slashCommandListboxId, slashCommandOptionId, useSlashCommands } from './components/use-slash-commands'
+import { startAutoCompact, stopAutoCompact } from '@/composables/useAutoCompact'
+import { attachAutoRetry } from '@/services/omp/auto-retry'
+import { attachRunLog, rekeyRunLog } from '@/services/omp/session-run-log'
+import {
+  PENDING_SESSION_ID,
+  claimPendingSessionMemories,
+  guardAllowListFor,
+  guardrailIdsOf,
+  memoryIdsOf,
+  rekeySessionMemories,
+  sessionMemoryPromptFor,
+} from '@/services/omp/session-memories'
+import { logError, logWarn } from '@/services/logger'
+import { compactSession, handoffSession } from '@/services/omp/context-guard'
+
+defineOptions({ name: 'WorkbenchHome' })
+
+/** 会话自动命名：首条消息先用模型总结成标题（≤AUTO_TITLE_LENGTH 字），失败回落到截取式命名 */
+
+const route = useRoute()
+const router = useRouter()
+const { t } = useLocale()
+/** 注入文本里「记忆」这个词的形态：按界面语言给，存储层不引 i18n */
+const memoryLabel = computed(() => t('omp.sessionMemoryInjectLabel'))
+/** 注入文本里「护栏」这个词的形态 */
+const guardLabel = computed(() => t('omp.sessionGuardInjectLabel'))
+const settings = useOmpSettingsStore()
+const health = useOmpHealth()
+const tasksStore = useOmpTasksStore()
+const projectsStore = useOmpProjectsStore()
+const terminalStore = useOmpTerminalStore()
+const extras = useComposerExtras()
+
+const composerRef = ref<InstanceType<typeof ComposerBar> | null>(null)
+/** 顶部项目行：斜杠命令面板的高度天花板，避免顶部一截被它压住 */
+const projectBarEl = ref<HTMLElement | null>(null)
+
+interface OpenTask {
+  taskId: string
+  tabId: string
+  title: string
+  workspace: string
+  exited: boolean
+  /** 初始状态与历史已经 settle；输入可编辑不代表消息已经下发 */
+  ready: boolean
+  /** 新会话：等首条用户消息到达后按内容命名 */
+  pendingTitle: boolean
+}
+
+interface CreatedSession {
+  session: OmpSession
+  /** refreshState + loadHistory 的统一完成信号，用户发送通过 OmpSession 自动等待 */
+  ready: Promise<void>
+}
+
+const openTasks = ref<OpenTask[]>([])
+const welcomeDraft = ref('')
+
+/* ---------- 欢迎页草稿持久化：按工作区存 localStorage，重启/跨页不丢 ---------- */
+
+const WELCOME_DRAFT_PREFIX = 'omp.welcome-draft:'
+
+/** 取走某项目存留的欢迎页草稿；空串 = 没有存留 */
+function loadWelcomeDraft(cwd: string): string {
+  if (!cwd) return ''
+  try {
+    return localStorage.getItem(WELCOME_DRAFT_PREFIX + cwd) ?? ''
+  } catch {
+    return ''
+  }
+}
+
+function saveWelcomeDraft(cwd: string, text: string): void {
+  if (!cwd) return
+  try {
+    if (text) localStorage.setItem(WELCOME_DRAFT_PREFIX + cwd, text)
+    else localStorage.removeItem(WELCOME_DRAFT_PREFIX + cwd)
+  } catch {
+    // 配额 / 隐私模式写失败不影响输入本身，草稿退化为纯内存
+  }
+}
+
+const creating = ref(false)
+/** 欢迎态图片大图预览：点击缩略图打开（与会话态输入栏同一只 AppImageViewer） */
+const welcomePreviewOpen = ref(false)
+const welcomePreviewIndex = ref(0)
+const welcomePreviewUrls = computed(() => extras.images.value.map((image) => image.preview))
+const welcomePreviewCaption = computed(() => extras.images.value[welcomePreviewIndex.value]?.name ?? '')
+function openWelcomeImagePreview(index: number): void {
+  welcomePreviewIndex.value = index
+  welcomePreviewOpen.value = true
+}
+/**
+ * 随新会话传给输入栏的待提交分段：欢迎页选了「单独一行 enter」的多段提示词时，
+ * 首段建会话发出，其余分段由新会话的输入栏排进队列（挂载即消费，发送结束即清空）。
+ */
+const pendingSequence = ref<string[]>([])
+/** 计划/上下文等绕过 ComposerBar 的用户动作共用一把发送锁 */
+const sessionCommandPending = ref(false)
+const previewMode = !isTauriRuntime()
+
+/** 欢迎态命令清单：优先已打开会话里 omp 上报的真实清单，其次内置命令 + 技能命令兜底 */
+const welcomeCommands = computed(() => {
+  for (const task of openTasks.value) {
+    const session = getSession(task.tabId)
+    if (session && session.state.commands.length) return session.state.commands
+  }
+  return fallbackSlashCommands()
+})
+
+const {
+  matches: slashMatches,
+  matchCount: slashMatchCount,
+  index: slashIndex,
+  visible: slashVisible,
+  sub: slashSub,
+  accept: acceptSlash,
+  handleKeydown: handleSlashKeydown,
+} = useSlashCommands(welcomeDraft, welcomeCommands)
+const welcomeSlashListboxId = slashCommandListboxId('welcome-slash-commands')
+const welcomeSlashActiveOptionId = computed(() =>
+  slashVisible.value ? slashCommandOptionId(welcomeSlashListboxId, slashIndex.value) : undefined,
+)
+
+const activeTaskId = computed(() => String(route.query.task ?? ''))
+
+const activeTask = computed(() => openTasks.value.find((task) => task.taskId === activeTaskId.value) ?? null)
+const activeSession = computed<OmpSession | null>(() =>
+  activeTask.value ? getSession(activeTask.value.tabId) ?? null : null,
+)
+
+// 草稿是 welcomeDraft 的持久化镜像：与当前工作区键内容不一致才写（含发送成功清空后的清键）。
+// 会话态下欢迎输入框不渲染、welcomeDraft 不会变，watch 天然只在欢迎态触发。
+// 换项目时二分：稿子已落在旧键（text 未动且 text===旧键内容）→ 不写新键，交给恢复 watch
+// 决定换稿或跟随；悬空稿（旧键没有，比如先打字后选项目）→ 跟随写进新项目键。
+watch([welcomeDraft, () => settings.activeWorkspace], ([text, cwd], [prevText, prevCwd]) => {
+  if (activeTask.value || text === loadWelcomeDraft(cwd)) return
+  if (text === prevText && text === loadWelcomeDraft(prevCwd ?? '')) return
+  saveWelcomeDraft(cwd, text)
+})
+
+// 进入欢迎态（或欢迎页换工作区）时恢复该项目上次的未发内容；
+// 已被发送消费过的键是空的，恢复成空白，不会复活旧消息。
+// 「先打字、后选项目」：activeWorkspace 为空时输入无处落键（saveWelcomeDraft 对空 cwd
+// 直接跳过），换项目时判定「没落到任何键的内容」让它跟随到新项目，而不是凭空消失。
+watch(
+  () => [activeTask.value, settings.activeWorkspace] as const,
+  ([task, cwd], oldValue) => {
+    if (task) return
+    // oldValue 仅在 immediate 首调是 undefined（挂载时输入框必为空，unsaved 恒空串）：
+    // 用可选链取 prevCwd，不走「首调直接 return」——那会让挂载时的草稿恢复失效。
+    const prevCwd = oldValue?.[1]
+    const unsaved =
+      oldValue &&
+      welcomeDraft.value.trim() &&
+      welcomeDraft.value !== loadWelcomeDraft(prevCwd ?? '')
+        ? welcomeDraft.value
+        : ''
+    welcomeDraft.value = loadWelcomeDraft(cwd) || unsaved
+  },
+  { immediate: true },
+)
+
+/** 状态条入口角标：本会话挂载的规则条数（记忆 + 护栏合计） */
+const attachedRuleCount = computed(() =>
+  activeTask.value
+    ? memoryIdsOf(activeTask.value.taskId).length + guardrailIdsOf(activeTask.value.taskId).length
+    : 0,
+)
+
+/** 欢迎页入口角标：预选给下一个新会话的规则条数（记忆 + 护栏合计） */
+const pendingRuleCount = computed(
+  () => memoryIdsOf(PENDING_SESSION_ID).length + guardrailIdsOf(PENDING_SESSION_ID).length,
+)
+
+/**
+ * 护栏 → 注入文本。
+ *
+ * 护栏路径同时进两处：这里（提示词，让模型事先知道边界，多数拦截因此不会发生）
+ * 与 `guardPaths`（omp 进程内的扩展，真拦）。拦截是兜底而非常态。
+ */
+function sessionGuardPromptFor(sessionId: string, projectPath: string): string {
+  const allow = guardAllowListFor(sessionId, projectPath)
+  if (allow.length === 0) return ''
+  return `${guardLabel.value}：${allow.join('、')}`
+}
+
+/** 护栏允许列表的 spawn 入参（JSON）；没有护栏时给 undefined，Rust 就不挂扩展 */
+function guardSpawnArg(sessionId: string, projectPath: string): string | undefined {
+  const allow = guardAllowListFor(sessionId, projectPath)
+  return allow.length ? JSON.stringify(allow) : undefined
+}
+
+/** 全量工具调用：后台完成通知等跨问题的全局判定用 */
+const allTools = computed(() => (activeSession.value ? activeSession.value.state.messages.flatMap((message) => message.tools) : []))
+
+/**
+ * 任务面板的终端/智能体数据源：只取当前问题（最近一条用户消息起）的工具调用。
+ * 「每个问题一份」：新问题发出后，上一问题的记录自动退出面板。
+ */
+const hudTools = computed(() => currentTurnTools(activeSession.value?.state.messages ?? []))
+
+/**
+ * 会话空闲（回合已结束/进程已退出）：仍处 running 的调用在投影里降级为「已中断」。
+ * 判据取 hasLiveWork 的反面（与输入栏、状态条同源）：后台子智能体在跑时不能判 idle，
+ * 否则面板会把仍在推进的条目全标成「已中断」（v1.47.0 修复项）。
+ */
+const hudIdle = computed(() => !hasLiveWork(activeSession.value))
+
+
+/**
+ * 任务面板的聚合结果：右侧详情窗口的清单与面板同源，避免两处各跑一次 summarizeTools。
+ *
+ * 必须带上子智能体快照：后台/批量派发的 task 工具**派发即返回** success，
+ * 工具条目上的终态是「派发成功」而非「子智能体跑完」——不接快照的话，
+ * 跑了十几分钟的子智能体会被显示成「耗时 <1s」（用户实测 01a14259）。
+ */
+const hudSummary = computed(() =>
+  summarizeTools(hudTools.value, { idle: hudIdle.value, subagents: activeSession.value?.state.subagents ?? [] }),
+)
+const hudAgents = computed(() => hudSummary.value.agents)
+const hudRuns = computed(() => hudSummary.value.terminal.runs)
+
+/** 归属各会话自己的显示状态（session-ui-state）：组件级 ref 切会话会串 */
+/** 侧问是**居中对话框**（见下方 btw-dialog），开关走 btwOpen，与 sideTab 无关 */
+const sessionUi = useSessionUi(() => activeSession.value?.tabId)
+
+/** 打开右侧窗口并切到对应 tab：任务面板点哪枚芯片/条目，右侧就展示谁的详情 */
+function openAgentTab(id: string): void {
+  sessionUi.value.focusedAgentId = id
+  sessionUi.value.focusedRunId = ''
+  sessionUi.value.sideTab = 'agents'
+}
+
+function openRunTab(id: string): void {
+  sessionUi.value.focusedRunId = id
+  sessionUi.value.focusedAgentId = ''
+  sessionUi.value.sideTab = 'terminal'
+}
+
+/** 侧问开关（TranscriptPane 状态条上的那枚按钮）：只管自己的对话框，不再动 sideTab */
+function openBtwTab(open: boolean): void {
+  sessionUi.value.btwOpen = open
+}
+
+/**
+ * 后台子智能体完成通知（对齐 ZCode 的 task-notification）：
+ * 只有 run_in_background 的运行才弹——前台完成用户本来就看得到。
+ *
+ * **记账按会话分桶 + 只认 running→终态的边沿**。两者缺一都会误弹：
+ * - 单一模块级 Set（此前）：打开历史会话时 watch 首次触发，把该会话里**早已完成**
+ *   的后台子智能体全当成「刚结束」弹一遍（实测：打开 01a14007 立刻收到两条通知，
+ *   来自几天前那次失败的 scout 调用）。跨会话共享记账等于没有记账。
+ * - 只按「首次见到就通知」：切回旧会话同样会重播该会话的历史。
+ *
+ * 边沿判定用上一拍的 running 快照：上一拍在跑、这一拍已终态，才是真的刚跑完。
+ * 快照与记账同桶同键，切会话自然各算各的。
+ */
+const notifiedBackgroundAgents = new Map<string, Set<string>>()
+/** 上一拍在跑的后台子智能体（按会话分桶），边沿判定的依据 */
+const backgroundRunningSnapshot = new Map<string, Set<string>>()
+/** 每个会话记 50 条：够覆盖一轮里并发派发的量，又不会让 Map 无限长 */
+const MAX_NOTIFIED_PER_SESSION = 50
+
+watch(
+  // 同样要带子智能体快照：不带的话批量派发的子智能体从派发那刻起就是 success，
+  // 边沿（running→终态）永远不成立，完成通知也就永远不触发。
+  () => summarizeTools(allTools.value, { idle: hudIdle.value, subagents: activeSession.value?.state.subagents ?? [] }).agents,
+  (agents) => {
+    const tabId = activeSession.value?.tabId
+    if (!tabId) return
+
+    const notified = notifiedBackgroundAgents.get(tabId) ?? new Set<string>()
+    notifiedBackgroundAgents.set(tabId, notified)
+    const wasRunning = backgroundRunningSnapshot.get(tabId) ?? new Set<string>()
+
+    const runningNow = new Set<string>()
+    for (const agent of agents) {
+      if (!agent.background || agent.state === 'unknown') continue
+      if (agent.state === 'running') {
+        runningNow.add(agent.id)
+        continue
+      }
+      // 边沿：上一拍在跑 → 这一拍已终态。没这条判定，历史条目会被当成新完成弹出来
+      if (!wasRunning.has(agent.id) || notified.has(agent.id)) continue
+      notified.add(agent.id)
+      notify({
+        title: t('omp.agentNotifyTitle'),
+        message: `${agent.label} · ${t(AGENT_STATE_LABEL_KEYS[agent.state])}`,
+        type: agent.state === 'success' ? 'success' : 'warning',
+        duration: 6000,
+      })
+    }
+
+    backgroundRunningSnapshot.set(tabId, runningNow)
+    if (notified.size > MAX_NOTIFIED_PER_SESSION) {
+      // 超出就丢最早的一半：Set 按插入序迭代，保留尾部即可
+      notifiedBackgroundAgents.set(
+        tabId,
+        new Set([...notified].slice(-Math.floor(MAX_NOTIFIED_PER_SESSION / 2))),
+      )
+    }
+  },
+)
+
+/** 最后的运行错误：runtime 出错时 transcript 把提示文案写进 state.lastError
+ * （已知失败是 explainError 归类出的中文，未识别透传原文；匹配用的原文在
+ * status.lastErrorText，供 auto-retry 做关键字匹配）、失败时刻写进
+ * status.lastFailureAt（同批刷新）。提示按「新失败」弹一次：
+ * lastError 是常驻字段（成功回合不清空），此前按报文文本去重——两个会话各挂
+ * 一条不同的旧错误时来回切换，文本交替变化 → 每次切换都重弹旧错误。
+ * 现在按 tabId 记账最后一次的 lastFailureAt：时刻没前进 = 旧错误，不再打扰；
+ * 首次见到某会话（重放/恢复的历史失败）只记账不弹。 */
+const notifiedFailures = new Map<string, number>()
+watch(
+  () => {
+    const session = activeSession.value
+    return session ? `${session.tabId}|${session.state.status.lastFailureAt}` : ''
+  },
+  () => {
+    const session = activeSession.value
+    if (!session) return
+    const { tabId, state } = session
+    const at = state.status.lastFailureAt
+    const seen = notifiedFailures.get(tabId)
+    notifiedFailures.set(tabId, at)
+    if (!state.lastError || seen === undefined || seen === at) return
+    const code = state.status.lastErrorStatus
+    toast(code && code !== 0 ? `${state.lastError} · HTTP ${code}` : state.lastError, { type: 'error', duration: 8_000 })
+  },
+)
+
+/**
+ * 最近打开的会话 id（仅本会话内存）。
+ * 用途：从设置页返回、或任何不带 task query 的 /workbench 跳转时，把当前任务恢复回来 ——
+ * 会话还在后台好好跑着，不该因为「去设置看一眼再回来」就变回欢迎页。
+ */
+const lastTaskId = ref('')
+watch(
+  activeTaskId,
+  (taskId) => {
+    if (taskId && taskId !== 'new') lastTaskId.value = taskId
+  },
+  { immediate: true },
+)
+
+/** keep-alive 重新激活：没有指定 task 时回到最近打开的会话（欢迎态 / 新建任务不受影响） */
+onActivated(() => {
+  // 失活时被停掉的评估循环在这里恢复（start 幂等，重复调用不会起第二个定时器）
+  startAutoCompact()
+  // 从设置页（模型管理）回来：目录可能刚被改过，按 TTL 判定补拉一次
+  ensureWelcomeModelsFresh()
+  const taskId = lastTaskId.value
+  if (activeTaskId.value || !taskId) return
+  if (!openTasks.value.some((task) => task.taskId === taskId)) return
+  void router.replace({ path: '/workbench', query: { task: taskId } })
+})
+
+/**
+ * keep-alive 失活：停掉空闲自动压缩评估循环。
+ * 工作台被 AppMain 的 `<keep-alive>` 缓存，切到设置页只失活不卸载——
+ * 只在 onBeforeUnmount 里停的话，最常见的「切走」路径上定时器仍在后台空转，
+ * 甚至会对已经不可见的会话触发 compact。
+ */
+onDeactivated(() => {
+  stopAutoCompact()
+})
+
+const greeting = computed(() => {
+  const hour = new Date().getHours()
+  if (hour < 6) return t('omp.greetingNight')
+  if (hour < 12) return t('omp.greetingMorning')
+  if (hour < 18) return t('omp.greetingAfternoon')
+  return t('omp.greetingEvening')
+})
+
+const workspaceOptions = computed(() => {
+  const items = [...settings.recentWorkspaces]
+  if (settings.activeWorkspace && !items.includes(settings.activeWorkspace)) {
+    items.unshift(settings.activeWorkspace)
+  }
+  return items
+})
+
+/**
+ * 欢迎态模型候选：`omp models --json` 目录快照（浏览器预览或 omp 不可用时留空，仅展示 placeholder）。
+ *
+ * 取数直接落在 settings.modelCatalog 上——欢迎页与设置页默认模型候选是同一份快照，
+ * 此前各存一份，于是在模型管理里新建的供应商只出现在设置页，欢迎页要重启才见。
+ */
+const welcomeModels = computed<OmpCatalogModel[]>(() => settings.modelCatalog)
+
+/**
+ * 补拉欢迎态模型清单（single-flight + TTL 判定都收口在 ensureModelCatalogFresh）。
+ *
+ * 应用启动已预热（MainWindowRuntime），这里只兜住「预热失败 / 目录过期 /
+ * 换工作区 / 从设置页改完模型回来」这几条路径；失败保留上一次快照，
+ * 旧清单至少还能选，清空则连选择器都空了。
+ */
+async function refreshWelcomeModels(): Promise<void> {
+  const { ensureModelCatalogFresh } = await import('@/services/omp/model-catalog')
+  await ensureModelCatalogFresh().catch(() => undefined)
+}
+
+/**
+ * 目录失效或过期时补拉。
+ *
+ * 触发点：工作区切换、重新激活（从设置页改完模型回来）、以及模型面板落盘后的
+ * invalidateModelCatalog（快照时间戳归零）。此前只在工作区变化时拉一次，
+ * 于是「新建供应商 → 回到欢迎页」看不到新模型，要重启应用才出现。
+ */
+function ensureWelcomeModelsFresh(): void {
+  const stale = Date.now() - settings.modelCatalogAt > MODEL_CATALOG_TTL_MS
+  const workspaceChanged = settings.modelCatalogWorkspace !== settings.activeWorkspace
+  if (settings.modelCatalog.length > 0 && !stale && !workspaceChanged) return
+  void refreshWelcomeModels()
+}
+
+/**
+ * 目录条目 → 选择器清单（与 ModelPicker 的 OmpModelInfo 同构：provider 必填、name 可空）。
+ * 转换走共享的 catalogToModelInfos（含 parseThinkingSpec 归一），过滤按 models.yml 声明清单；
+ * 再并上「声明了但目录快照还没跟上」的模型——保存供应商后快照标脏，重拉完成前
+ * 欢迎页也要能看到新模型（与输入栏的 mergeDeclaredMissing 同一语义）。
+ */
+const welcomeModelChoices = computed<OmpModelInfo[]>(() =>
+  mergeDeclaredMissing(
+    filterDeclaredModels(catalogToModelInfos(welcomeModels.value), settings.providers),
+    settings.providers,
+    (seed) => ({ id: seed.id, provider: seed.provider, name: seed.name, input: ['text'] }),
+  ),
+)
+
+/** 欢迎态图片悬停大图：MyPopover v0.16 非受控模式，无需逐项维护 visible */
+
+/** 快捷键说明：会话级与全局键混列——它们都属于这个应用，顶栏一处列全 */
+const shortcutRows = computed(() => [
+  { keys: 'Enter', label: t('omp.shortcutSend') },
+  { keys: 'Shift + Enter', label: t('omp.shortcutNewline') },
+  { keys: 'Ctrl + Enter', label: t('omp.shortcutInterrupt') },
+  { keys: 'Ctrl + V', label: t('omp.shortcutPasteImage') },
+  { keys: '/', label: t('omp.shortcutSlash') },
+  { keys: 'Ctrl + K', label: t('omp.shortcutSearch') },
+  { keys: 'Ctrl + N', label: t('omp.shortcutNewTask') },
+])
+
+/** 欢迎态模型选择：默认取设置的默认模型；显式选择后立即成为新会话默认 */
+const welcomeModelValue = computed({
+  get: () => settings.resolvedModel || '',
+  set: (value: string) => {
+    settings.defaultModel = value
+    // 与会话态输入栏一致：清掉模型管理里的 selector 级默认，避免两者打架
+    settings.setActiveSelector('')
+  },
+})
+
+/** 欢迎页触发按钮上的模型名：友好名优先，取不到回落选择器原文 */
+const welcomeModelLabel = computed(() => {
+  const selector = welcomeModelValue.value
+  if (!selector) return ''
+  const model = welcomeModels.value.find((item) => item.selector === selector)
+  if (!model) return selector
+  const name = model.name?.trim()
+  return name && name !== model.id ? name : model.id
+})
+
+/** 欢迎页对话模式：这里的修改就是「默认模式」（下一个新会话按它起步）；会话内下拉只改单会话 */
+const welcomeModeValue = computed({
+  get: () => normalizeChatMode(settings.chatMode),
+  set: (value: OmpChatMode) => {
+    settings.chatMode = value
+  },
+})
+
+const welcomeModeMeta = computed(() => CHAT_MODE_META[welcomeModeValue.value])
+
+/** 模式状态点配色：一颗点表示「放手的程度」（计划蓝/确认黄/编辑绿/完全访问红） */
+const welcomeModeDotColor = computed(() => CHAT_MODE_DOT_COLORS[welcomeModeValue.value] ?? 'var(--text-tertiary)')
+
+/** 富下拉选项：在 MyDropdownItem 基础上携带 command/tip/selected（icon 为注册名而非组件） */
+type ModeMenuOption = Omit<MyDropdownItem, 'icon'> & { command: OmpChatMode; icon: string; tip: string; selected?: boolean }
+
+const welcomeModeMenuItems = computed<ModeMenuOption[]>(() =>
+  CHAT_MODES.map((mode) => ({
+    command: mode,
+    label: t(CHAT_MODE_META[mode].labelKey),
+    tip: t(CHAT_MODE_META[mode].tipKey),
+    icon: CHAT_MODE_META[mode].icon,
+    selected: mode === welcomeModeValue.value,
+  })),
+)
+
+function onWelcomeModeCommand(item: MyDropdownItem): void {
+  welcomeModeValue.value = item.command as OmpChatMode
+}
+
+/** 欢迎页思考等级：按所选模型的**真实**可选档位收敛（omp 逐模型上报，目录缺失时全量兜底） */
+const welcomeSelectedModel = computed(
+  () => welcomeModelChoices.value.find((model) => selectorOf(model) === welcomeModelValue.value) ?? null,
+)
+
+/** 与 welcomeModels 的 selector 字段同构（`provider/id`） */
+function selectorOf(model: OmpModelInfo): string {
+  return model.provider ? `${model.provider}/${model.id}` : model.id
+}
+
+const welcomeThinkingOptions = computed<SelectOption[]>(() => {
+  const levels = [...thinkingLevelsFor(welcomeSelectedModel.value)]
+  if (settings.defaultThinking && !levels.includes(settings.defaultThinking)) {
+    levels.unshift(settings.defaultThinking)
+  }
+  return levels.map((level) => ({ value: level, label: `${t('omp.thinking')}: ${level}` }))
+})
+
+const welcomeThinkingValue = computed({
+  get: () => settings.defaultThinking,
+  set: (value: string) => {
+    welcomeThinkingTouched = true
+    settings.defaultThinking = value as typeof settings.defaultThinking
+  },
+})
+
+/** 欢迎页是否手动选过思考等级：没选过时切模型自动取支持的最高档 */
+let welcomeThinkingTouched = false
+
+/**
+ * 默认模型变化（首次解析出 / 用户切换）时对齐思考等级，优先级与输入栏一致：
+ * 模型管理里配了该模型的默认档 → 照它走；用户手动选过 → 保持不动；
+ * 都没配置 → 取该模型支持的最高档。
+ */
+watch(welcomeSelectedModel, (model, previous) => {
+  if (!model) return
+  // 比稳定标识而不是对象引用：welcomeModelChoices 每次目录刷新都产出新对象
+  // （find 命中的是新数组里的元素），原来的 `model === previous` 恒不成立，
+  // 于是每次刷新都会重跑这段逻辑并把用户刚选的档位顶掉
+  const selector = selectorOf(model)
+  if (previous && selector === selectorOf(previous)) return
+  const configured = configuredLevelOf(settings.modelProfiles[selector])
+  if (configured) {
+    settings.defaultThinking = configured
+    return
+  }
+  if (welcomeThinkingTouched) return
+  const efforts = effortsOf(model)
+  const top = efforts?.length ? efforts[efforts.length - 1] : null
+  if (top) settings.defaultThinking = top as typeof settings.defaultThinking
+})
+
+/**
+ * 工作区切换后重拉模型清单；`invalidateModelCatalog`（模型面板落盘）也走这里。
+ * 时间戳归零后 `ensureWelcomeModelsFresh` 会判定为过期并重拉。
+ */
+watch(
+  () => [settings.activeWorkspace, settings.modelCatalogAt] as const,
+  () => {
+    ensureWelcomeModelsFresh()
+  },
+  { immediate: true },
+)
+
+const quickActions = computed(() => [
+  { key: 'terminal', icon: 'Terminal', label: t('omp.terminal'), run: toggleTerminal },
+  { key: 'agents', icon: 'Ai', label: t('omp.agentAdmin'), run: () => router.push({ path: '/settings', query: { section: 'subagents' } }) },
+  { key: 'usage', icon: 'DataLine', label: t('omp.usageTitle'), run: openUsage },
+  { key: 'search', icon: 'Search', label: t('omp.historyTask'), run: () => router.push({ query: { ...route.query, palette: '1' } }) },
+])
+
+/** 使用统计：设置页被 keep-alive 缓存，每次点入口都发刷新信号，面板据此重拉 */
+function openUsage(): void {
+  requestUsageRefresh()
+  void router.push({ path: '/settings', query: { section: 'usage' } })
+}
+
+/** 输入栏 / 欢迎页「管理模型」：跳设置页模型管理（供应商与模型的唯一管理界面） */
+function openModelSettings(): void {
+  void router.push({ path: '/settings', query: { section: 'model' } })
+}
+
+/* ---------- 项目选择（会话窗口左上角） ---------- */
+
+/** 当前项目：打开会话的工作区优先，其次全局默认工作区 */
+const currentProjectPath = computed(() => activeTask.value?.workspace || settings.activeWorkspace)
+
+/**
+ * 当前项目名（只读）：来自项目设置对话框的命名，未命名时用目录名。
+ * 顶部只做展示与切换，改名一律走项目右键菜单 → 项目设置对话框。
+ */
+const currentProjectName = computed(() =>
+  currentProjectPath.value ? projectsStore.projectNameOf(currentProjectPath.value) : t('omp.selectProject'),
+)
+
+const currentProjectType = computed(() => projectsStore.projectTypeOf(currentProjectPath.value))
+
+/* ---------- 业务类型失效校验：业务类型被删除后，启动该项目会话时要求重选 ---------- */
+
+const promptsStore = useOmpPromptsStore()
+
+/** 会话统计弹窗开关（顶部项目名旁按钮） */
+const statsOpen = ref(false)
+
+/**
+ * 工作流 / Git 面板开关保持全局：它们是项目级面板（同一工作区内容一致，
+ * 切换会话不该重置）。会话级面板（侧问/子智能体/记忆/历史/上下文/任务面板）
+ * 一律走 sessionUi，见 session-ui-state。
+ */
+const workflowOpen = ref(false)
+/** 仓库 Git 面板开关（项目行工具栏入口） */
+const gitOpen = ref(false)
+/** Git 面板打开时要定位的文件（工具卡路径按钮写入；空 = 不定位） */
+const gitPreselectPath = ref('')
+
+/**
+ * 当前打开的会话被归档（侧栏右键归档 / 项目归档连带）时，工作台自动退出该会话：
+ * 不退的话消息流还停在已归档的会话上（侧栏已隐藏它，没有任何入口能再关掉）。
+ * immediate：归档记录持久化在 localStorage，刷新后带着 ?task=<已归档id> 直达时
+ * 路由 watcher 会先把这个会话拉起来，这里要在首帧就把它收掉。
+ */
+watch(
+  () => (activeTaskId.value && activeTaskId.value !== 'new' ? projectsStore.isSessionArchived(activeTaskId.value) : false),
+  (archived) => {
+    if (archived) closeTask(activeTaskId.value)
+  },
+  { immediate: true },
+)
+
+/**
+ * UI 请求承载会话的首选 = 当前打开任务的会话（回退逻辑在注册表的 uiCarrierSession）。
+ * 应答对话框（UiRequestDialog）挂在 App 级：工作台被 keep-alive 失活期间（用户在
+ * 设置页发起订阅登录）teleport 弹窗会随失活组件一起脱离文档，必须由常驻组件应答。
+ */
+watch(
+  activeSession,
+  (session) => {
+    setUiCarrierPreferred(session)
+    // 进入会话即视为「看过它待确认的计划」：侧栏的待确认标记是提醒去看一眼，
+    // 人已经到了这里、卡片就摆在眼前，标记不该继续挂着。
+    // 记账不依赖会话实例（注册表按 taskId 反查），所以传 activeTaskId。
+    if (activeTaskId.value) markSessionPlansViewed(activeTaskId.value)
+    // 同理：进入会话也视为「看过上次的失败」——红点是「你还没处理」的提醒，
+    // 人已经点进来了还挂着，就成了永远消不掉的噪声。
+    if (activeTaskId.value) acknowledgeTaskFailure(activeTaskId.value)
+  },
+  { immediate: true },
+)
+
+/**
+ * 历史问题面板分支完成：所选问题恢复为草稿（可能携带历史模式指令，先剥离），
+ * 回填输入栏聚焦，由用户修改后重新发出——发出即走新分支。
+ */
+function onSessionBranched(text: string): void {
+  const draft = stripModeDirective(text).trim()
+  if (draft) void composerRef.value?.fillDraft(draft)
+  composerRef.value?.focus()
+}
+
+/** 业务类型标签：统一走 useBusinessTypeLabel（名称优先、内置走 i18n、自建回退编码） */
+const { typeLabel: typeLabelOf } = useBusinessTypeLabel()
+
+/** 弹窗提问：new = 刚选的新文件夹还没有业务类型；invalid = 原类型被删除需重选 */
+type TypeChoiceReason = 'new' | 'invalid'
+
+const typeChoice = ref<{ open: boolean; path: string; type: string; reason: TypeChoiceReason }>({
+  open: false,
+  path: '',
+  type: 'dev',
+  reason: 'invalid',
+})
+/** 本会话内已提示过的项目（避免同一项目反复弹窗打扰） */
+const typePromptedPaths = new Set<string>()
+/** 正在等待类型确认的调用方（新建任务时要先定类型再建会话，故需要 await） */
+let typeChoiceResolver: (() => void) | null = null
+
+/**
+ * 弹出业务类型选择；返回的 Promise 在弹窗关闭（确认或放弃）后 resolve。
+ * 新建任务流程会 await 它，保证会话建立时类型已定（类型决定会话内展示哪些提示词）。
+ */
+function askProjectType(path: string, reason: TypeChoiceReason): Promise<void> {
+  // 同一时刻只允许一个待选问题：先把上一个放行，避免其调用方永久 await
+  typeChoiceResolver?.()
+  typePromptedPaths.add(path)
+  const current = projectsStore.projectTypeOf(path)
+  typeChoice.value = {
+    open: true,
+    path,
+    // 原类型还在就直接作为默认项，否则回退到第一个可用业务类型
+    type: promptsStore.businessTypes.includes(current) ? current : (promptsStore.businessTypes[0] ?? 'dev'),
+    reason,
+  }
+  return new Promise((resolve) => {
+    typeChoiceResolver = resolve
+  })
+}
+
+/** commit=false（用户放弃/关闭）时不落库：项目保留原类型，下次再选该目录还会提示 */
+function closeTypeChoice(commit: boolean): void {
+  const choice = typeChoice.value
+  typeChoice.value = { open: false, path: '', type: choice.type, reason: 'invalid' }
+  if (commit && choice.path) projectsStore.setProjectType(choice.path, choice.type)
+  const resolver = typeChoiceResolver
+  typeChoiceResolver = null
+  resolver?.()
+}
+
+function confirmTypeChoice(): void {
+  closeTypeChoice(true)
+}
+
+/** 弹窗被关闭（X / 遮罩 / ESC）时走放弃分支：放行等待方，不写业务类型 */
+function onTypeChoiceVisible(visible: boolean): void {
+  if (!visible && typeChoice.value.open) closeTypeChoice(false)
+}
+
+/** 弹窗文案：两种提问原因给不同说明，避免「已被删除」出现在新项目上 */
+const typeChoiceCopy = computed(() =>
+  typeChoice.value.reason === 'new'
+    ? { title: t('omp.promptTypeNewTitle'), hint: t('omp.promptTypeNewHint') }
+    : { title: t('omp.promptTypeChooseTitle'), hint: t('omp.promptTypeChooseHint') },
+)
+
+watch(
+  () => activeTask.value?.workspace,
+  (cwd) => {
+    if (!cwd) return
+    const type = projectsStore.projectTypeOf(cwd)
+    if (promptsStore.businessTypes.includes(type) || typePromptedPaths.has(cwd)) return
+    // 项目携带的业务类型已不存在（被删除）：弹窗要求重新选择
+    void askProjectType(cwd, 'invalid')
+  },
+  { immediate: true },
+)
+
+/** 悬停提示：名称 + 完整路径（项目名可能重名，路径才是唯一标识） */
+const currentProjectTitle = computed(() =>
+  currentProjectPath.value ? `${currentProjectName.value} · ${currentProjectPath.value}` : t('omp.selectProject'),
+)
+
+/* ---------- 顶部栏工具：打开方式 / 底部终端 ---------- */
+
+/** 顶部栏终端按钮：开关工作台底部内嵌终端（默认 cwd 为当前项目） */
+function toggleTerminal() {
+  terminalStore.toggle()
+}
+
+/**
+ * 打开方式下拉：用系统文件管理器或 VS Code 打开当前项目。
+ * VS Code 会以该目录作为工作区打开，同时把它对齐为当前工作区。
+ */
+async function openWith(target: OmpOpenTarget) {
+  settings.openTarget = target
+  const path = currentProjectPath.value
+  if (!path) {
+    toast(t('omp.workspaceRequired'), { type: 'warning' })
+    return
+  }
+  if (!isTauriRuntime()) {
+    toast(t('omp.previewBanner'), { type: 'warning' })
+    return
+  }
+  try {
+    await openInApp(target, path)
+    if (target === 'vscode') settings.setActiveWorkspace(path)
+    toast(t('omp.openedWith', { app: t(OPEN_TARGET_LABEL_KEYS[target]), name: currentProjectName.value }), {
+      type: 'success',
+    })
+  } catch (error) {
+    toast(error instanceof Error ? error.message : t('omp.openFailed'), { type: 'error' })
+  }
+}
+
+/** 打开方式菜单：当前选项 selected 高亮（勾选标记由 MyDropdown 内建） */
+const openWithItems = computed<MyDropdownItem[]>(() =>
+  OMP_OPEN_TARGETS.map((target) => ({
+    command: target,
+    label: t(OPEN_TARGET_LABEL_KEYS[target]),
+    selected: settings.openTarget === target,
+  })),
+)
+
+function onOpenWithCommand(item: MyDropdownItem) {
+  void openWith(String(item.command) as OmpOpenTarget)
+}
+
+/** 可选项目：当前项目 → 有会话的项目 → 最近工作区 → 已登记项目（去重、跳过归档） */
+const projectOptions = computed(() => {
+  const seen = new Set<string>()
+  const options: Array<{ path: string; name: string; type: string }> = []
+  const push = (path: string) => {
+    const trimmed = (path ?? '').trim()
+    if (!trimmed || seen.has(trimmed) || projectsStore.isProjectArchived(trimmed)) return
+    seen.add(trimmed)
+    options.push({
+      path: trimmed,
+      name: projectsStore.projectNameOf(trimmed),
+      type: projectsStore.projectTypeOf(trimmed),
+    })
+  }
+  push(settings.activeWorkspace)
+  for (const group of tasksStore.groupedTasks) push(group.cwd)
+  for (const path of settings.recentWorkspaces) push(path)
+  for (const path of Object.keys(projectsStore.projects)) push(path)
+  return options
+})
+
+async function onCreateProject() {
+  await createProject()
+}
+
+/** 新建项目：打开文件夹选择框作为项目根目录，登记并切换为当前项目 */
+async function createProject() {
+  const picked = await pickFolder(t('omp.pickProjectFolder'))
+  if (!picked) return
+  projectsStore.ensureMeta(picked)
+  // 选到已归档目录（含它自己归档过的）：新建即视为重新启用
+  if (projectsStore.restoreProjectIfArchived(picked)) {
+    toast(t('omp.projectReactivated', { project: projectsStore.projectNameOf(picked) }), { type: 'info' })
+  }
+  // 首次登记的目录只有 ensureMeta 兜的默认 dev，不是用户的选择：让用户定一次业务类型
+  // （不 await：类型只影响提示词与徽标，欢迎态可以先切过去，弹窗盖在上面）
+  if (!projectsStore.projects[picked]?.typeChosen) void askProjectType(picked, 'new')
+  await switchProject(picked)
+}
+
+/**
+ * 切换当前项目：设为当前工作区并回到该项目的欢迎态（新会话草稿）。
+ * 不自动恢复历史会话——避免仅做一次切换就拉起无关的 omp 进程，历史会话仍从侧栏进入。
+ */
+async function switchProject(path: string) {
+  const target = path.trim()
+  if (!target) return
+  settings.setActiveWorkspace(target)
+  if (target === activeTask.value?.workspace) return
+  await router.push({ path: '/workbench', query: { task: 'new', cwd: target, t: String(Date.now()) } })
+}
+
+/** 新会话默认名称：「新会话 + 时间戳」 */
+function defaultSessionTitle(): string {
+  return `${t('omp.newSession')} ${formatDateTime(Date.now())}`
+}
+
+/** 会话名截取（兜底）：折叠空白后取前 AUTO_TITLE_LENGTH 个字 */
+function titleFromText(text: string): string {
+  return Array.from(text.replace(/\s+/g, ' ').trim()).slice(0, AUTO_TITLE_LENGTH).join('')
+}
+
+/**
+ * 首条用户消息后：把「新会话 + 时间戳」替换为按内容生成的标题。
+ * 优先让模型总结成 ≤AUTO_TITLE_LENGTH 字标题（概括用户意图），
+ * 总结失败/超时时回落到截取正文前 AUTO_TITLE_LENGTH 字。
+ */
+async function autoNameSession(session: OmpSession | null, _taskId: string, rawText: string) {
+  // 斜杠命令不是任务内容：保留待命名状态，等真正的首条消息再命名
+  if (rawText.trimStart().startsWith('/') || !session) return
+  // 按 tabId 找任务条目：新建会话的 taskId 会迁成会话文件 id（adoptSessionFileId），按旧 id 找会落空
+  const task = openTasks.value.find((item) => item.tabId === session.tabId)
+  if (!task?.pendingTitle) return
+  // 先同步认领标志位再 await：总结要起一次性 omp 会话（冷启动数秒），
+  // 期间用户再发消息会重复进入本函数，两路各写一次标题互相覆盖
+  task.pendingTitle = false
+  const summarized = await nameSessionTitle(rawText, {
+    cwd: task.workspace,
+    model: settings.resolvedModel,
+  }).catch(() => '')
+  const title = summarized || titleFromText(rawText)
+  if (!title) return
+  const boundTabId = session.tabId
+  task.title = title
+  // 会话文件 id 可能尚未回填（新建会话）：补拉一次状态再登记名称覆盖
+  let sessionId = session.state.status.sessionId
+  if (!sessionId) {
+    await session.refreshState().catch(() => undefined)
+    sessionId = session.state.status.sessionId
+  }
+  // refreshState 期间任务可能已被关闭/替换；旧回调不能再写侧栏或当前会话。
+  if (openTasks.value.find((item) => item.tabId === boundTabId) !== task) return
+  // 侧栏按会话文件 id 显示名称覆盖；omp 侧同步写回会话文件
+  projectsStore.setSessionName(sessionId || task.taskId, title)
+  await session.renameSession(title).catch(() => undefined)
+}
+
+/**
+ * 侧栏延迟刷新：omp 子进程启动后约 3s 才落会话文件（文件头含标题行），
+ * 过早扫描读不到；按 1.5s / 4s / 8s / 15s 四段补刷兜住冷启动与慢盘
+ * （扫描走索引缓存，代价极低）。
+ */
+function refreshTasksSoon(): void {
+  void tasksStore.loadTasks(true)
+  for (const delay of [1500, 4000, 8000, 15000]) {
+    window.setTimeout(() => void tasksStore.loadTasks(true), delay)
+  }
+}
+
+/** 在当前项目新建会话：先按默认名建会话，用户发出首条消息后再按内容命名 */
+async function newSessionInProject() {
+  if (creating.value) return
+  creating.value = true
+  try {
+    let workspace = currentProjectPath.value
+    if (!workspace) {
+      const picked = await pickFolder(t('omp.pickProjectFolder'))
+      if (!picked) return
+      workspace = picked
+      projectsStore.ensureMeta(workspace)
+      // 新选的目录还没有业务类型：先补选再建会话，让会话一开始就带上正确的类型
+      // （类型决定会话输入区展示哪些提示词，建完再问会出现一次错误的 chip 闪现）
+      if (!projectsStore.projects[workspace]?.typeChosen) await askProjectType(workspace, 'new')
+    }
+    settings.setActiveWorkspace(workspace)
+    // 归档项目里继续开工（新建会话）说明它重新启用了：自动恢复可用，否则新会话被旧标记挡住
+    if (projectsStore.restoreProjectIfArchived(workspace)) {
+      toast(t('omp.projectReactivated', { project: projectsStore.projectNameOf(workspace) }), { type: 'info' })
+    }
+    // 会话级 worktree（对齐 omp /wt 语义；该能力 RPC 模式不可达，桌面端自建）：
+    // 新建 wt/<时间戳> 分支 + ~/.omp/wt 下的独立目录，会话的 --cwd 指过去，
+    // 原检出目录不动——并发会话互踩工作区（误清未提交改动）从根上隔离。
+    const prepared = await prepareSessionWorktree(workspace)
+    workspace = prepared.workspace
+    // 同 sendWelcomeMessage：建会话期间用户可能点了别的会话，晚到的 push 不抢路由
+    const taskAtRoute = String(route.query.task ?? '')
+    const taskId = `new-${Date.now()}`
+    const title = defaultSessionTitle()
+    let session: OmpSession
+    try {
+      const created = await createSession({ taskId, title, workspace })
+      session = created.session
+    } catch (error) {
+      // 会话没建起来，worktree 就成了孤儿（没有任何会话指向它）：直接回收。
+      // 这是唯一可安全自动删除的时机——用户还没在树里写过任何东西。
+      // 会话正常结束后**不**自动删（可能有未提交改动，属破坏性操作，交由用户决定）。
+      // git 命令必须在源仓库里执行（不带 cwd 会被 Rust 侧 project_root 拒成
+      // 「请先打开一个项目」），所以传 sourceCwd；失败只记日志，不掩盖启动失败主因。
+      if (prepared.worktreePath && prepared.sourceCwd) {
+        void gitWorktreeRemove(prepared.sourceCwd, prepared.worktreePath).catch((removeError) => {
+          logWarn('workbench', '回收孤儿 worktree 失败', {
+            path: prepared.worktreePath,
+            message: removeError instanceof Error ? removeError.message : String(removeError),
+          })
+        })
+      }
+      startFailedToast(error)
+      return
+    }
+    // 注意：**不要**把 worktree 路径登记成项目。那会让项目下拉里出现一堆
+    // wt-<时间戳> 假项目，且它们只能走「归档 + 彻底删除」链路才清得掉，会永久累积；
+    // 会话本身已按 cwd 分组显示，不需要额外元信息。
+    // 会话文件已生成：把默认名登记给侧栏（发出首条消息后再按内容改写）
+    const sessionId = session.state.status.sessionId
+    if (sessionId) projectsStore.setSessionName(sessionId, title)
+    refreshTasksSoon()
+    if (String(route.query.task ?? '') === taskAtRoute) {
+      await router.push({ path: '/workbench', query: { task: taskId, cwd: workspace } })
+    }
+    // 上次欢迎页没发完的草稿接进新会话：内容搬家（回填成功才清键），
+    // 「重新点新建会话」直接找回上一次没编辑完的内容。键用源项目路径：
+    // 开了会话级 worktree 时 workspace 已指向 wt 目录，草稿是按原项目存的。
+    const draftCwd = prepared.sourceCwd || workspace
+    const carried = loadWelcomeDraft(draftCwd)
+    if (carried.trim()) {
+      await nextTick() // 等会话态的 ComposerBar 渲染出来，composerRef 才有目标
+      if (await composerRef.value?.fillDraft(carried, { overwrite: false })) {
+        saveWelcomeDraft(draftCwd, '')
+      }
+    }
+  } finally {
+    creating.value = false
+  }
+}
+
+/** 侧栏项目行「+」的入口：/workbench?create=1&cwd=<项目> 触发在当前项目新建会话 */
+watch(
+  () => route.query.create,
+  async (flag) => {
+    if (flag !== '1' || route.path !== '/workbench') return
+    await newSessionInProject()
+    if (route.query.create === '1') {
+      const nextQuery = { ...route.query }
+      delete nextQuery.create
+      await router.replace({ path: route.path, query: nextQuery })
+    }
+  },
+  { immediate: true },
+)
+
+async function chooseWorkspace(): Promise<string | null> {
+  const picked = await pickFolder(t('omp.pickWorkspace'))
+  if (picked) settings.setActiveWorkspace(picked)
+  return picked
+}
+
+async function ensureWorkspace(): Promise<string> {
+  if (settings.activeWorkspace) return settings.activeWorkspace
+  const picked = await chooseWorkspace()
+  if (picked) return picked
+  throw new Error(t('omp.workspaceRequired'))
+}
+
+/** 会话启动失败提示：带上后端给的原因（工作区不存在 / omp 起不来等），避免只剩笼统文案 */
+function startFailedToast(error: unknown): void {
+  const detail = error instanceof Error ? error.message.trim() : ''
+  toast(detail ? t('omp.startFailedDetail', { detail }) : t('omp.startFailed'), { type: 'warning' })
+}
+
+/** 每个任务只自动回退一次，防止反复重启 */
+const modelFallbackTried = new Set<string>()
+
+/** resume 找不到会话只自动重开一次 */
+const resumeFallbackTried = new Set<string>()
+
+/** 会话记录的模型已失效：只回退一次（换成当前默认模型重开），防止反复重启 */
+const sessionModelFallbackTried = new Set<string>()
+
+interface CreateSessionOptions {
+  taskId: string
+  title: string
+  resumeId?: string
+  workspace: string
+  /**
+   * 强制指定模型（仅在「会话记录的模型已失效」重试时使用）。
+   * 恢复会话的常规路径**不该**传——见 session-start-args 的说明。
+   */
+  forceModel?: string
+  /**
+   * 自动切换登记的待切换模型。首次进入时从 store 消费（take 即删），
+   * 之后随 options 一起在启动失败的重试里传递，避免重试时丢掉用户要的模型。
+   */
+  pendingModel?: string
+  /**
+   * 恢复「上次没跑完的工作」：给 omp 下发 `--restore`（等价于 CLI 的
+   * `--restore=<session-id>`，与 `--resume` 同族）。
+   *
+   * 与 resume 的区别是它会**接着跑**：上次进程被强杀 / 崩溃时，那一回合的中断点
+   * 与当时在跑的子代理都会被唤醒并继续（`--restore` 的 CLI 语义）。因此：
+   * - 只在用户显式点「继续上次中断的工作」时才带，绝不在普通恢复路径上默认开
+   *   （它会重新产生 token 费用）；
+   * - 只对恢复历史会话有意义，新会话无历史可续。
+   */
+  restoreInterrupted?: boolean
+}
+
+/** 创建会话（新任务或恢复历史任务） */
+async function createSession(options: CreateSessionOptions): Promise<CreatedSession> {
+  const tabId = `wb-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  const session = new OmpSession(tabId)
+  // 恢复会话不传 model / thinking：omp 会按会话文件的记录还原（理由见 session-start-args）
+  // 唯一例外是自动切换登记的待切换模型 —— 那是用户明确要求的改写，覆盖 omp 的还原值。
+  // 读取即消费（take）：会话一旦启动，omp 自己会把模型写回会话文件，无需再留记录。
+  // 取过一次后写回 options，启动失败的重试路径才不会再丢掉它。
+  const pendingModel =
+    options.pendingModel ??
+    (options.resumeId ? useOmpAutoswitchStore().takePendingModel(options.resumeId) : '')
+  options.pendingModel = pendingModel
+  const spawnModel = sessionSpawnModelArgs({
+    resumeId: options.resumeId,
+    defaultModel: settings.resolvedModel,
+    defaultThinking: settings.defaultThinking,
+    forceModel: options.forceModel || pendingModel,
+  })
+  // 新会话以设置里的默认模式起步；会话内模式下拉只改本会话（不回写默认）。
+  //
+  // 恢复历史会话也走这里，即：模式**不随会话还原**，一律按当前全局默认起步。
+  // 这是有意为之，不要顺手加「按会话 id 记住模式」的表（2026-10-16 审计后决定）：
+  //
+  // - 引擎侧档位不落会话文件（resolveApprovalFromContext 每次读 tools.approvalMode），
+  //   真正还原要动 pi-coding-agent：照 `model_change` 的样子写一条 mode_change 事件
+  //   （sessions.rs 的 ModelChangeEvent 是现成范式）。那是引擎的活，不在本仓库。
+  // - 退而求其次记在 GUI（Record<sessionId, OmpChatMode> 持久化）代价高于收益：
+  //   新会话 id 要等 adoptSessionFileId 才从 new-<ts> 变成真 id，这段窗口的记录得迁移；
+  //   删会话要同步清理，漏了就是脏数据；且按会话 id 的表键数无界。
+  //
+  // 触发条件本身也窄：会话内切模式不回写全局默认（ComposerBar 只改 session.chatMode），
+  // 只有「先用完全访问跑 → 改全局默认 → 再恢复该会话」三步都做才会撞上。
+  //
+  // 降级结果是安全的：恢复后模式下拉显示什么，overlay 就写什么，chip 与引擎同源，
+  // 不会出现「界面说 plan、引擎按 yolo 跑」。想全程放行，切一下模式即可——
+  // overlay 热重载后这一步是即时的，比改动之前重启会话快得多。
+  session.chatMode = normalizeChatMode(settings.chatMode)
+  session.onExit = (code) => {
+    const task = openTasks.value.find((item) => item.tabId === tabId)
+    if (task) task.exited = true
+    if (code === null || code === 0) return
+
+    const stderr = session.stderrText
+    const reason = classifyOmpExit(stderr)
+
+    // 非 0 退出必落盘：omp 的 stderr 只在 Rust 侧按 Debug 档旁路记录，
+    // 不经这里就只有 toast 一条线索，关掉窗口即丢 —— 排查「启动即退」只能靠这份日志
+    logError('session', `omp 会话异常退出 code=${code}`, {
+      tab: tabId,
+      task: options.taskId,
+      resume: options.resumeId || null,
+      model: settings.resolvedModel || null,
+      ompVersion: health.current.value || 'unknown',
+      reason,
+      detail: fallbackExitDetail(stderr) || null,
+      stderrTail: stderr.slice(-2000) || null,
+    })
+
+    // 持久化的默认模型失效（omp 升级后模型名变化等）会让 omp 启动即退出：
+    // 清掉它并去掉 --model 自动重试一次，会话不必跟着挂掉
+    const model = settings.resolvedModel
+    if (model && !modelFallbackTried.has(options.taskId) && reason === 'model-not-found') {
+      modelFallbackTried.add(options.taskId)
+      settings.defaultModel = ''
+      settings.setActiveSelector('')
+      toast(t('omp.modelFallback', { model }), { type: 'warning' })
+      removeSession(tabId)
+      openTasks.value = openTasks.value.filter((item) => item.tabId !== tabId)
+      void createSession(options).catch(() => undefined)
+      return
+    }
+
+    // 会话记录的模型已失效（供应商/模型被删或改名）：恢复会话时不传 --model 才会遇到，
+    // 此时 omp 以「Could not restore model ...」启动即退。改用当前默认模型重开一次，历史对话不丢。
+    //
+    // 没有默认模型可换时**不重试**：omp 抛这个错本身就说明它自己也没找到兜底
+    // （内部会先尝试 fallback 并给警告，只有彻底无解才 throw），再跑一遍同样的命令
+    // 只会重复失败——直接把原因说清楚，让用户去设置里挑一个模型。
+    if (options.resumeId && reason === 'session-model-missing') {
+      const fallback = settings.resolvedModel
+      if (!fallback) {
+        toast(t('omp.sessionModelMissingNoFallback'), { type: 'error' })
+        return
+      }
+      if (!sessionModelFallbackTried.has(options.taskId)) {
+        sessionModelFallbackTried.add(options.taskId)
+        // 自动切换登记过待切换模型时优先用它：那是用户明确要求的改写，
+        // 而"会话记录的模型已失效"恰恰说明记录里的值不能用——pending 反而更可能是对的。
+        // 两者都没有才退回全局默认。
+        const retryModel = options.pendingModel || fallback
+        toast(t('omp.sessionModelFallback', { model: retryModel }), { type: 'warning' })
+        removeSession(tabId)
+        openTasks.value = openTasks.value.filter((item) => item.tabId !== tabId)
+        void createSession({ ...options, forceModel: retryModel }).catch(() => undefined)
+        return
+      }
+    }
+
+    // 历史会话已被删除/移动时 omp 启动即退出（Session "x" not found）：
+    // 去掉 --resume 自动重开一次新会话，点击侧栏不再表现为启动报错
+    if (options.resumeId && !resumeFallbackTried.has(options.taskId) && reason === 'session-not-found') {
+      resumeFallbackTried.add(options.taskId)
+      toast(t('omp.resumeMissing'), { type: 'warning' })
+      removeSession(tabId)
+      openTasks.value = openTasks.value.filter((item) => item.tabId !== tabId)
+      // resumeId 清空后已经是全新会话，待切换模型对它没有意义（applyRule 那边也只按 resumeId 匹配）
+      void createSession({ ...options, resumeId: undefined, pendingModel: '' }).catch(() => undefined)
+      return
+    }
+
+    // stdin 通道断开：stderr 首行是 Bun 打印的运行时源码（`Bun.stdin` 的实现首行），
+    // 直接展示等于给用户一段 JS。换成说明故障与出处的文案。
+    if (reason === 'stdin-disconnected') {
+      // 本分支由 stderr 特征进入，与 omp 版本无关（故障出在应用自己的句柄继承），
+      // 所以只陈述检测到的版本，不给「版本过新、可回退」这类无法执行的引导。
+      const notice = stdinDisconnectNotice(health.current.value)
+      toast(
+        t('omp.exitStdinDisconnectedKnownGood', {
+          code,
+          version: notice.version || t('omp.versionUnknown'),
+        }),
+        { type: 'error' },
+      )
+      return
+    }
+
+    const detail = fallbackExitDetail(stderr)
+    toast(detail ? t('omp.exitWithReason', { code, detail }) : t('omp.agentExited', { code }), { type: 'error' })
+  }
+  registerSession(session)
+  bindTaskSession(options.taskId, tabId)
+  // 错误码自动重试：回合失败（stopReason=error）后由引擎按设置决定是否重发
+  attachAutoRetry(session)
+  // 运行记录：回合开始/结束与异常退出落盘（须在 attachAutoRetry 之后，链式保留它的回调）
+  attachRunLog(session, options.taskId)
+
+  // 引擎级审批档位：由对话模式映射而来（CHAT_MODE_APPROVAL_TIER）。
+  //
+  // 此前这里是 store 里一个独立的「工具审批」设置（带项目级覆盖），和对话模式
+  // 并存成两个控件，于是「完全访问 + 写入自动」这种自相矛盾的组合很常见——
+  // 用户说别问了，引擎还是每个 bash 问一次。现在合并成一个选择器。
+  //
+  // 会话内切模式时 ComposerBar 会改写该会话的 overlay 文件即时同步（见 switchApprovalTier）。
+  const spawnApprovalMode = CHAT_MODE_APPROVAL_TIER[normalizeChatMode(session.chatMode ?? settings.chatMode)]
+
+  const openTask: OpenTask = {
+    taskId: options.taskId,
+    tabId,
+    title: options.title,
+    workspace: options.workspace,
+    exited: false,
+    ready: false,
+    // 只有恢复的历史会话才用 omp 里的名称，新会话保留传入的默认名
+    pendingTitle: !options.resumeId,
+  }
+  openTasks.value.push(openTask)
+
+  try {
+    // 新会话：先把欢迎页预选的记忆挂到临时键上，下面拼注入文本才读得到
+    if (options.taskId.startsWith('new-')) claimPendingSessionMemories(options.taskId)
+    await session.start({
+      cwd: options.workspace,
+      resume: options.resumeId,
+      // 恢复会话不传 model / thinking：让 omp 按会话文件的记录还原（见 session-start-args）
+      model: spawnModel.model,
+      thinking: spawnModel.thinking,
+      excludedTools: settings.disabledTools,
+      // 输出语言偏好 + 本会话挂载的记忆/护栏，都走 omp 的 system prompt 追加通道：
+      // 静默注入、每轮持续生效、用户消息零污染。全空时 start 会省掉该 flag。
+      appendSystemPrompt: [
+        outputLanguageAppendPrompt(settings.outputLanguage),
+        sessionMemoryPromptFor(options.taskId, options.workspace, memoryLabel.value),
+        sessionGuardPromptFor(options.taskId, options.workspace),
+      ]
+        .filter(Boolean)
+        .join(' '),
+      // 护栏允许列表：非空时 Rust 把护栏扩展挂进这个进程，越界写入会被真拦下
+      guardPaths: guardSpawnArg(options.taskId, options.workspace),
+      // 引擎级审批档位：与上面按当前对话模式求的是同一个值（Rust 端写 overlay 并下发 --config）
+      approvalMode: spawnApprovalMode,
+      // 不传 proxy：Rust 侧按自己的网络代理配置解析（HTTP/HTTPS 透传、SOCKS5 经本地桥）
+      // 继续上次中断的工作：`--restore` 让 omp 接着跑未完成的回合与子代理。
+      // Rust 端只放行 `--` 开头的 flag，这里传裸 flag（不带 id）：会话身份由
+      // 同批的 --resume 决定。与 --resume 互斥不成立（restore 是 resume 的加强版），
+      // 但**只在用户显式点「继续上次中断的工作」时**才带 —— 见 CreateSessionOptions。
+      cliFlags: options.restoreInterrupted && options.resumeId ? ['--restore'] : undefined,
+    })
+    // start 之后仍要等 omp ready、状态快照和历史分页完成；用户可以先输入，
+    // 但所有消息发送会由 OmpSession 统一等待这个 promise，避免历史与新消息交错。
+    const initialLoad = Promise.allSettled([
+      session.refreshState().then(async () => {
+        // 恢复的会话用 omp 里的名称覆盖侧栏标题（新会话保持默认名等首条消息）
+        const name = session.state.status.sessionName
+        if (name && options.resumeId) openTask.title = name
+        // 新建会话：把 new-<ts> 临时 taskId 统一成 omp 会话文件 id（见 adoptSessionFileId）
+        await adoptSessionFileId(session, openTask, options.taskId)
+      }),
+      session.loadHistory(),
+    ]).then((results) => {
+      // settle 即表示加载阶段结束；失败不会把会话锁死，进程退出时仍由 exited 负责拦截。
+      // 但**不能不看结果**：历史加载失败曾被整段吞掉，用户只看到「刚发的对话不见了」
+      // 且没有任何提示。失败要落到会话状态上，由消息流顶部那条提示条展示 + 给重试。
+      for (const result of results) {
+        if (result.status === 'rejected') {
+          logWarn('session', 'initial load failed', {
+            tabId: session.tabId,
+            message: result.reason instanceof Error ? result.reason.message : String(result.reason),
+          })
+        }
+      }
+      if (!session.isDisposed && !session.state.status.exited) openTask.ready = true
+      // 计划任务恢复：omp 的 todo 是进程内存态，--resume 后 get_state.todoPhases
+      // 为空（实测不随会话文件恢复）；runtime 释放时已按 sessionId 暂存最后全量，
+      // 这里初始加载完成（refreshState 已把 state.todos 写空）之后取回写回。
+      //
+      // 必须**同时写回引擎**（set_todos），不能只补界面态：todoPhases 是会话状态的
+      // 唯一数据源，只填界面会让面板看着正常而引擎侧仍是空的——下一次 todo 工具调用
+      // 基于空列表重建，todo_reminder 不再触发，模型不知道自己处在第几步。
+      const resumeKey = options.resumeId || session.state.status.sessionId
+      const stashed = takeStashedTodos(resumeKey)
+      if (stashed && stashed.length > 0 && !session.isDisposed && !session.state.status.exited) {
+        session.state.todos = stashed
+        void session.setTodos(stashed).catch((error: unknown) => {
+          // 写回失败只降级为「界面有、引擎无」，不打断 resume：失败信息走日志
+          logWarn('session', '待办写回引擎失败（界面已恢复）', {
+            tabId: session.tabId,
+            message: error instanceof Error ? error.message : String(error),
+          })
+        })
+      }
+    })
+    void initialLoad.catch(() => undefined)
+    void session.refreshModels().catch(() => undefined)
+    void session.refreshCommands().catch(() => undefined)
+    void session.refreshSessionStats().catch(() => undefined)
+    return { session, ready: initialLoad }
+  } catch (error) {
+    // 失败回收
+    session.dispose()
+    removeSession(tabId)
+    openTasks.value = openTasks.value.filter((item) => item.tabId !== tabId)
+    throw error
+  }
+}
+
+/**
+ * 会话文件 id 就位后，把 new-<ts> 临时 taskId 迁移成 omp 会话文件 id（幂等）：
+ * - 注册表补一条 文件id → tabId 绑定（侧栏存活/运行小点按文件 id 命中）；
+ * - openTasks 条目改键 → 侧栏再点同一行时路由 watcher 早退，直接回到本会话，
+ *   不再重复拉起一个 resume 进程；
+ * - 仍停在本会话时同步改路由 query，activeTask 不闪空；
+ * - 运行记录键随迁（rekeyRunLog），进行中/失败记录不丢。
+ */
+async function adoptSessionFileId(session: OmpSession, task: OpenTask, currentId: string): Promise<void> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const sessionId = session.state.status.sessionId
+    if (!sessionId) {
+      // 首查早于 omp 就绪（新会话冷启动秒级）：补拉一次再等下一轮
+      await session.refreshState().catch(() => undefined)
+      continue
+    }
+    if (sessionId === currentId) return
+    bindTaskSession(sessionId, task.tabId)
+    task.taskId = sessionId
+    rekeyRunLog(session, sessionId)
+    // 会话记忆的挂载键同迁：不迁的话新会话上勾的记忆会在 id 就位后变成孤儿
+    rekeySessionMemories(currentId, sessionId)
+    // 旧临时键的绑定撤掉（只解绑、不动注册表）：空闲超时按 tabId 反查时才不会拿到旧键、清错运行记录
+    dropTaskBinding(currentId)
+    if (String(route.query.task ?? '') === currentId) {
+      void router.replace({ path: '/workbench', query: { task: sessionId, cwd: task.workspace } })
+    }
+    // 文件 id 就位 = omp 已就绪、会话文件已在磁盘上：此刻刷新侧栏必能扫到。
+    // 「侧栏 + 新建」等先建会话后发消息的路径，此前只有 spawn 后 1.5/4/8s 三段补刷，
+    // 撞上慢冷启动全部落空，之后没有任何事件驱动补刷——新会话直到手动刷新才出现。
+    refreshTasksSoon()
+    return
+  }
+}
+
+/**
+ * 重开会话：让「进程启动参数类」的设置真正生效。
+ *
+ * 覆盖一处——会话记忆（`--append-system-prompt`，进程内不可变），改了不重启就等于没改。
+ * 走 --resume 恢复同一个会话文件，对话历史不丢。
+ *
+ * 工具审批档位曾经也走这里（`--approval-mode` 只被 yargs 在启动时解析一次）。现在它
+ * 改写 overlay 文件即时生效，不再需要重启——这条路径因此只剩记忆一个用途。
+ *
+ * 三道拒绝：正在跑回合时重启会硬杀当前回合（多半是误点）；面板本身也会禁用
+ * 选择器，这里是第二道闸；omp 还没铸出正式会话 id 时拿 new-<ts> 去 --resume
+ * 会开出一个空会话。
+ */
+async function restartSession(reasonKey: string): Promise<void> {
+  const task = activeTask.value
+  const session = activeSession.value
+  if (!task || !session) return
+  if (isSessionBusy(session)) {
+    toast(t('omp.sessionMemoryRestartBusy'), { type: 'warning' })
+    return
+  }
+  const sessionId = session.state.status.sessionId
+  if (!sessionId) {
+    toast(t('omp.sessionMemoryRestartTooEarly'), { type: 'warning' })
+    return
+  }
+  session.dispose()
+  removeSession(task.tabId)
+  // 旧 tabId 不会再用（createSession 铸新的）：它名下的显示状态与计划联动记账
+  // 一并回收，否则每次重开都留一份永不释放的孤儿（closeTask 里有同一组清理）。
+  discardSessionUi(task.tabId)
+  planLinkPrevMode.delete(task.tabId)
+  planLinkSwitching.delete(task.tabId)
+  openTasks.value = openTasks.value.filter((item) => item.tabId !== task.tabId)
+  try {
+    await createSession({ taskId: sessionId, title: task.title, resumeId: sessionId, workspace: task.workspace })
+    toast(t(reasonKey), { type: 'success' })
+  } catch (error) {
+    startFailedToast(error)
+  }
+}
+
+const restartSessionForMemories = (): Promise<void> => restartSession('omp.sessionMemoryRestartDone')
+
+/**
+ * 工具卡上的文件路径 → 打开 Git 面板并定位到该文件。
+ *
+ * preselectPath 只在打开那一刻有意义，所以面板关闭时清掉：否则工具栏那个
+ * 「Git」按钮（只置 gitOpen=true、不碰这个 ref）下次开面板会重放上一次的定位——
+ * 强制切到「变更」页、把旧文件的 diff 收起，文件若已提交还会弹一句误导的提示。
+ * 面板开着时不清，这样连点第二个路径仍能定位（GitPanel 有对应的 watcher）。
+ */
+function openGitAtFile(path: string): void {
+  gitPreselectPath.value = path
+  gitOpen.value = true
+}
+
+watch(gitOpen, (open) => {
+  if (!open) gitPreselectPath.value = ''
+})
+
+/* ---------- 主副窗口分隔条：拖拽 / 键盘 / 双击复位 ----------
+ *
+ * 占比存 settings.sideWindowSplit（副窗口占会话区的百分比），与设置页滑杆同源，
+ * 所以拖完去改滑杆不会打架，反之亦然。上下界取 store 的常量，
+ * 避免「拖到 18% 滑杆却显示不出这个值」。
+ *
+ * 用 grid 而非双 flex：分隔条要占一列，flex 的 flex-grow 分配下多一个兄弟节点
+ * 很难算准（谁该吃掉空隙会随内容变化）。
+ */
+
+/** 会话区容器：拖拽时用它量总宽，算出百分比 */
+const sessionMainRef = ref<HTMLElement>()
+const sideResizing = ref(false)
+
+/**
+ * grid 列宽：两侧各按自己的份数分配。
+ *
+ * ⚠️ `fr` 是**份额比**而不是百分比：写 `1fr` 对 `30fr` 得到的是 1:30，
+ * 副窗口占 30/31 ≈ 97%，不是 70:30。所以主列必须带上互补份数 `100 - split`，
+ * 两者相加才等于整体——这里曾经漏掉，把消息流压到 3%。
+ */
+const sideGridStyle = computed(() => ({
+  gridTemplateColumns: sessionUi.value.sideTab
+    ? `minmax(0, ${100 - settings.sideWindowSplit}fr) 5px minmax(320px, ${settings.sideWindowSplit}fr)`
+    : 'minmax(0, 1fr)',
+}))
+
+/** 拖拽中的解绑函数：重入前先解掉上一次，避免两套监听同时改占比 */
+let stopSideResize: (() => void) | null = null
+
+function clampSplit(value: number): number {
+  return Math.min(SIDE_WINDOW_SPLIT_MAX, Math.max(SIDE_WINDOW_SPLIT_MIN, Math.round(value)))
+}
+
+function startSideResize(event: MouseEvent): void {
+  const container = sessionMainRef.value
+  // 量不到总宽就不拖：没有基准的百分比只会跳
+  if (!container) return
+  stopSideResize?.()
+  event.preventDefault()
+  const rect = container.getBoundingClientRect()
+  if (rect.width <= 0) return
+  sideResizing.value = true
+  // 拖拽期间压掉全局光标与选中：否则指针移出分隔条后光标变回箭头，
+  // 快速拖动还会顺带选中卡片里的文字。
+  const body = document.body
+  const prevCursor = body.style.cursor
+  const prevSelect = body.style.userSelect
+  body.style.cursor = 'col-resize'
+  body.style.userSelect = 'none'
+
+  const onMove = (moveEvent: MouseEvent) => {
+    // 分隔条右移 = 副窗口变宽，所以用「分隔条位置」而不是「右侧剩余」
+    const sideRatio = ((rect.right - moveEvent.clientX) / rect.width) * 100
+    settings.sideWindowSplit = clampSplit(sideRatio)
+  }
+  const onUp = () => {
+    sideResizing.value = false
+    body.style.cursor = prevCursor
+    body.style.userSelect = prevSelect
+    window.removeEventListener('mousemove', onMove)
+    window.removeEventListener('mouseup', onUp)
+    // blur 那个 { once: true } 监听必须显式摘掉：正常 mouseup 结束后它还armed 着，
+    // 下一次无关的窗口失焦会再跑一遍 onUp，把拖拽开始时记下的 body 光标/选中状态
+    // 盖回去——期间别的界面若改过这两项就被悄悄回滚。
+    window.removeEventListener('blur', onUp)
+    stopSideResize = null
+  }
+
+  stopSideResize = onUp
+  window.addEventListener('mousemove', onMove)
+  window.addEventListener('mouseup', onUp)
+  // 指针在窗口外松开时 mouseup 会丢，blur 兜底解绑
+  window.addEventListener('blur', onUp, { once: true })
+}
+
+/** 键盘调整：← 收窄副窗口、→ 放宽；Home/End 直达两界（对齐 ARIA slider 惯例） */
+function onSideResizerKeydown(event: KeyboardEvent): void {
+  const step = event.shiftKey ? 10 : 2
+  let next: number | null = null
+  if (event.key === 'ArrowLeft') next = settings.sideWindowSplit - step
+  else if (event.key === 'ArrowRight') next = settings.sideWindowSplit + step
+  // Home = 最小值、End = 最大值：本元素是 role=separator + aria-valuemin/max，
+  // 读屏按 slider 惯例播报，反着来会让键盘用户拿到与播报相反的结果。
+  else if (event.key === 'Home') next = SIDE_WINDOW_SPLIT_MIN
+  else if (event.key === 'End') next = SIDE_WINDOW_SPLIT_MAX
+  if (next === null) return
+  event.preventDefault()
+  settings.sideWindowSplit = clampSplit(next)
+}
+
+onBeforeUnmount(() => {
+  stopSideResize?.()
+  stopSideResize = null
+})
+
+async function openHistoryTask(meta: SessionMeta) {
+  const existing = openTasks.value.find((task) => task.taskId === meta.id)
+  if (existing) {
+    // 同一个任务被释放后，openTasks 仍会保留工作台条目；用新的路由意图强制 watcher 重跑。
+    void router.push({ path: '/workbench', query: { task: meta.id, cwd: meta.cwd, t: String(Date.now()) } })
+    return
+  }
+  try {
+    await createSession({ taskId: meta.id, title: meta.title || meta.timestamp, resumeId: meta.id, workspace: meta.cwd || settings.activeWorkspace })
+  } catch (error) {
+    startFailedToast(error)
+    return
+  }
+  void router.push({ path: '/workbench', query: { task: meta.id, cwd: meta.cwd, t: String(Date.now()) } })
+}
+
+/** 欢迎态输入框键盘：补全菜单优先，其次 Enter 发送 */
+function onWelcomeKeydown(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229) return
+  if (handleSlashKeydown(event)) return
+  if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return
+  event.preventDefault()
+  void sendWelcomeMessage()
+}
+
+/** 欢迎态发送首条消息：创建会话并立即发出。queueTexts = 多段提示词里首段之后的分段。 */
+/**
+ * 会话级 worktree 的创建（设置开启时）。
+ *
+ * 抽成共用函数：欢迎页发首条消息与项目栏「+」都是建会话入口，两处都要走同一逻辑，
+ * 否则开关只对其中一个生效（此前只有项目栏那条路走了，欢迎页发的会话静默不隔离）。
+ * 失败不阻断（fail-open）：回落原目录开会话，把原因带出来。
+ */
+async function prepareSessionWorktree(
+  workspace: string,
+): Promise<{ workspace: string; worktreePath: string; sourceCwd: string }> {
+  if (!settings.worktreePerSession) return { workspace, worktreePath: '', sourceCwd: '' }
+  try {
+    const created = await gitWorktreeCreate(workspace)
+    // 对返回字段容错：mock/旧后端可能给空对象，直接取 .path 会 TypeError
+    if (!created?.path) return { workspace, worktreePath: '', sourceCwd: '' }
+    toast(t('omp.worktreeCreated', { branch: created.branch }), { type: 'info' })
+    // sourceCwd 一并带回：回收孤儿 worktree 时 Rust 侧的 git 命令必须在源仓库里执行
+    return { workspace: created.path, worktreePath: created.path, sourceCwd: workspace }
+  } catch (error) {
+    toast(
+      t('omp.worktreeCreateFailed', {
+        reason: error instanceof Error ? error.message : String(error),
+      }),
+      { type: 'warning' },
+    )
+    return { workspace, worktreePath: '', sourceCwd: '' }
+  }
+}
+
+async function sendWelcomeMessage(queueTexts: string[] = []) {
+  const text = welcomeDraft.value.trim()
+  const welcomeDraftAtSend = welcomeDraft.value
+  if (!text || creating.value || extras.optimizing.value) return
+  creating.value = true
+  // 挂载前先摆好：输入栏随新会话挂载时会把这些分段排进队列
+  pendingSequence.value = queueTexts
+  try {
+    let workspace = await ensureWorkspace()
+    // 在已归档项目里继续开工：自动恢复该项目可用（新会话不该被旧归档标记挡住）
+    if (projectsStore.restoreProjectIfArchived(workspace)) {
+      toast(t('omp.projectReactivated', { project: projectsStore.projectNameOf(workspace) }), { type: 'info' })
+    }
+    // 会话级 worktree：与项目栏「+」同一条路径（此前漏了这里——欢迎页发首条消息
+    // 是主要的建会话入口，开关在这条路上静默失效）
+    const preparedWorktree = await prepareSessionWorktree(workspace)
+    workspace = preparedWorktree.workspace
+    const taskId = `new-${Date.now()}`
+    // 建会话时先给截取式临时名（createSession 需要标题）；首条消息发出后
+    // autoNameSession 会用模型总结的标题覆盖它（斜杠命令则一直留着默认名）
+    const title = text.startsWith('/') ? defaultSessionTitle() : titleFromText(text) || defaultSessionTitle()
+    // 记下出发时的路由：建会话耗时期间用户可能手动点了别的会话，
+    // 晚到的 push 会把用户刚打开的会话顶回「新建任务」，内容错进新会话
+    const taskAtRoute = String(route.query.task ?? '')
+    const { session } = await createSession({ taskId, title, workspace })
+    const message = extras.buildMessage(text, session)
+    // 模式指令记账发送成功后提交：失败回填草稿重发时，按未提交的旧签名重拼指令
+    const modeCommit = extras.takeModeDirectiveCommit()
+    const images = extras.buildImages()
+    // 先登记首条 prompt，再切路由：它会在 OmpSession 内等待 ready，避免路由渲染后
+    // 用户追加的消息抢在欢迎页首条消息之前下发。
+    const firstPrompt = session.prompt(message, 'followUp', images)
+    void firstPrompt.catch(() => undefined)
+    // 会话建好立即切到会话态：首条消息的 RPC 要等 omp 冷启动（实测 3~8s），
+    // 排在 router 前面会把欢迎页卡成「点了没反应」；会话视图自带「思考中」占位
+    if (welcomeDraft.value === welcomeDraftAtSend) {
+      welcomeDraft.value = ''
+      // 显式清键：不依赖「清空触发的 watch」与路由切换抢时序。
+      // 存稿按源项目路径落键（见 watch），开了会话级 worktree 后 workspace 已指向
+      // wt 目录——用 sourceCwd 清，否则原键里的已发内容会被恢复 watch 回填复活
+      // （与上方「草稿搬家」的 draftCwd 口径一致）
+      saveWelcomeDraft(preparedWorktree.sourceCwd || workspace, '')
+      extras.resetAfterSend()
+    }
+    if (String(route.query.task ?? '') === taskAtRoute) {
+      await router.push({ path: '/workbench', query: { task: taskId, cwd: workspace } })
+    }
+    try {
+      await firstPrompt
+      modeCommit?.()
+      void autoNameSession(session, taskId, text)
+    } catch (error) {
+      // 首条消息发送失败：已切到会话态，把正文回填输入栏，消息不丢
+      //（已建的会话在侧栏可见、可继续）
+      toast(error instanceof Error ? error.message : t('omp.sendFailed'), { type: 'error' })
+      void composerRef.value?.fillDraft(text, { overwrite: false })
+    }
+    // 首条消息落盘后再刷侧栏：spawn 瞬间会话文件头可能尚未写完，过早扫描扫不到
+    // 新会话/新项目（表现为「左侧项目栏没有刚建的项目和会话」）
+    refreshTasksSoon()
+  } catch (error) {
+    startFailedToast(error)
+  } finally {
+    // 分段已随新会话交给输入栏（或会话没建起来，丢弃），别残留到下一次发送
+    pendingSequence.value = []
+    creating.value = false
+  }
+}
+
+/** 欢迎态提示词优化：优化期间不允许发送 */
+async function optimizeWelcomeDraft() {
+  if (!welcomeDraft.value.trim() || extras.optimizing.value || creating.value) return
+  const optimized = await extras.optimizeDraft(welcomeDraft.value)
+  if (optimized !== null) welcomeDraft.value = optimized
+}
+
+interface ComposerSentContext {
+  taskId: string
+  sessionId: string
+  generation: number
+  session: OmpSession
+}
+
+/** 输入栏发出首条消息：按内容命名会话（仅新建会话生效），并补刷侧栏让新会话立即出现 */
+function onComposerSent(text: string, context?: ComposerSentContext) {
+  const session = activeSession.value
+  // Composer 已做 generation 校验；宿主再核对 task/session 身份，防止旧组件事件污染当前任务。
+  if (context && (context.session !== session || context.taskId !== activeTask.value?.taskId || context.sessionId !== session?.tabId)) return
+  const task = openTasks.value.find((item) => item.tabId === session?.tabId)
+  if (task?.pendingTitle) {
+    // 新会话的首条消息已落盘：此刻扫描必能扫到会话文件（「侧栏 + 新建」路径
+    // 建会话后可能隔很久才发首条消息，spawn 后的三段补刷早已跑完）
+    refreshTasksSoon()
+  }
+  void autoNameSession(context?.session ?? session, context?.taskId ?? activeTask.value?.taskId ?? '', text)
+}
+
+function restoreWelcomeDraft() {
+  if (!extras.originalPrompt.value) return
+  welcomeDraft.value = extras.restoreOriginal()
+}
+
+/**
+ * 快捷提示词：普通提示词只回填欢迎输入框；内容含「单独一行 enter」的多段提示词
+ * 等同于自动按下回车——首段直接建会话发出，其余分段随新会话排进待提交队列。
+ */
+function useQuickPrompt(prompt: string) {
+  const { segments, autoSend } = parsePromptSequence(prompt)
+  if (!autoSend) {
+    welcomeDraft.value = prompt
+    extras.originalPrompt.value = ''
+    return
+  }
+  welcomeDraft.value = segments[0]
+  extras.originalPrompt.value = ''
+  void sendWelcomeMessage(segments.slice(1))
+}
+
+/**
+ * 上下文面板快捷操作（/compact、/handoff）：直接走 RPC 方法而不是把命令当消息发出去——
+ * RPC 有明确的结果/错误（能看到省了多少 token、为什么失败），发送后还会补拉用量把状态条刷新，
+ * 否则本地命令不起回合、用量不刷新，看起来像「点了没反应」。
+ * 其余斜杠命令仍回填输入框按正常流程发送。
+ */
+async function runSessionCommand(action: () => Promise<unknown>): Promise<void> {
+  if (sessionCommandPending.value) return
+  sessionCommandPending.value = true
+  try {
+    await action()
+  } finally {
+    sessionCommandPending.value = false
+  }
+}
+
+async function runSlashCommand(command: string) {
+  const session = activeSession.value
+  const slash = command.trim()
+  if (session && (slash === '/compact' || slash.startsWith('/compact '))) {
+    await runSessionCommand(() => compactSession(session, { reason: 'manual', announce: true }))
+    return
+  }
+  if (session && (slash === '/handoff' || slash.startsWith('/handoff '))) {
+    await runSessionCommand(() => handoffSession(session))
+    return
+  }
+  await composerRef.value?.fillDraft(command)
+  await composerRef.value?.submit()
+}
+
+/* ---------- 智能计划 ↔ 对话模式联动 ----------
+ *
+ * 模型判定任务复杂、输出「## 实施计划」停下等确认时，把会话自动切到计划模式
+ * （只读档：等待期间模型动不了文件，误判也安全）；用户点「按计划执行」后恢复
+ * 进入前的档位继续执行。参考 ZCode 的交互：进出计划由模型与确认动作驱动，
+ * 用户不用手动切模式。
+ *
+ * 边界（都是防「自动切档搅乱用户」）：
+ * - 只在回合停下（非流式/非等待首帧）才切：流式期间计划标题一到判据就命中，
+ *   此时切档改变不了进行中的回合，只会让模式显示跳来跳去；
+ * - 待确认期间用户手动切过档位 → 本次不再自动恢复（用户已自己掌舵）；
+ * - 关闭任务即清账，防止 tabId 复用串会话。 */
+
+/** 自动切进计划前各会话的档位（tabId → 进入前模式）；无记录 = 没自动切过 */
+const planLinkPrevMode = new Map<string, OmpChatMode>()
+/**
+ * 联动自己发起的切档记账（tabId → 该次自动切档的目标档位）。
+ *
+ * 不能用单个全局布尔：watcher 只凭「下一个 chatMode 变化」消费它，而
+ * `activeSession` 切会话时同一 watcher 也会触发——A 会话的自动切档标记会被
+ * B 会话的 watcher 回调吃掉，反过来把用户手动切档误判成自动。
+ * 记「目标档位」而不是布尔，还能区分同一次切换里的重复赋值。
+ */
+const planLinkSwitching = new Map<string, OmpChatMode>()
+
+/** 当前活动会话里「已停下等确认」的计划 id：流式/等待首帧期间恒为 null */
+const pendingPlanAwaiting = computed(() => {
+  const session = activeSession.value
+  if (!session || session.isDisposed) return null
+  const status = session.state.status
+  if (status.streaming || status.awaitingResponse || status.exited) return null
+  // exitCode 非 null = 进程已退出（被回收/停止）：计划还挂在消息流里，但会话
+  // 已经不在了。此时切档改的是不存在的 overlay（switchApprovalTier 内部静默
+  // 返回 false），而 toast 照弹——又是「界面说切了、引擎没人听」的一种形态。
+  if (status.exitCode !== null) return null
+  return findPendingPlanId(session.state.messages)
+})
+
+watch(pendingPlanAwaiting, (planId, previous) => {
+  const session = activeSession.value
+  if (!session || planId === previous) return
+  if (!planId) {
+    // 待确认消失且消息流里这份计划已真的不在（用户新追问使其失效）：
+    // 进入前档位记账一并作废——留着会在很久之后的下一次 confirm 按**陈旧档位**恢复。
+    // activeSession 换人造成的 null 不动账（查的是当前会话的消息流，其计划还在）；
+    // 流式忙碌造成的 null 也不动账（计划卡片仍挂在消息流里，findPendingPlanId 非 null）。
+    if (previous && !findPendingPlanId(session.state.messages)) {
+      planLinkPrevMode.delete(session.tabId)
+    }
+    return
+  }
+  // 记录已存在就不覆盖：重复触发（同一份计划被重新解析）不该改「进入前档位」。
+  // 这条必须排在下面算 prev 之前，否则第二次触发会拿「当前已切成的 plan」当基准。
+  if (planLinkPrevMode.has(session.tabId)) return
+  // 已是 plan（用户手选）也记一笔：plan 档引擎是 always-ask 只读，批准后必须去
+  // 可执行档位才动得了手。取 **edit**（写自动、exec 仍问）而不是 full：批准一份
+  // 计划不等于授予全部权限，静默跳到 yolo 会让「计划模式」在用户眼里成了安全模式，
+  // 实际执行时却按完全访问跑（2026-10-17 用户困惑的根因）。
+  // 这条兜底曾经危险——切会话会误删记录，重新触发时把「已切成的 plan」当基准，
+  // 于是每次离开再回来都重记一次。误删修掉后，能走到这里的只剩
+  // 「用户真的手选 plan」这一种情形，兜底才成立。
+  // normalizeChatMode 兜 null：会话未显式设过档位时读全局默认（与 spawn 处
+  // `session.chatMode ?? settings.chatMode` 同口径，别改成裸 normalizeChatMode）。
+  const current = normalizeChatMode(session.chatMode ?? settings.chatMode)
+  const prev: OmpChatMode = current === 'plan' ? 'edit' : current
+  planLinkPrevMode.set(session.tabId, prev)
+  if (session.chatMode !== 'plan') {
+    planLinkSwitching.set(session.tabId, 'plan')
+    session.chatMode = 'plan'
+    void session.switchApprovalTier(CHAT_MODE_APPROVAL_TIER.plan)
+    toast(t('omp.planAutoEnter'), { type: 'info' })
+  }
+})
+
+/**
+ * 待确认期间的手动切档：取消该次的自动恢复（联动自己发起的除外）。
+ *
+ * 必须区分「同一会话的 chatMode 变了」与「切到了别的会话」：绑定
+ * `activeSession.value?.chatMode` 时切会话同样触发，删掉的会是新进入会话的
+ * 记账——计划还挂着待确认，记账却没了，批准后不恢复档位（停在只读 plan）。
+ * 因此把 tabId 一起纳入依赖，tabId 变化的那次直接跳过。
+ */
+watch(
+  [() => activeSession.value?.tabId ?? '', () => activeSession.value?.chatMode ?? ''],
+  ([tabId, chatMode], [prevTabId]) => {
+    if (tabId !== prevTabId) return
+    const session = activeSession.value
+    if (!session) return
+    // 联动自己发起的那一次：消费掉标记，不算手动
+    if (planLinkSwitching.get(session.tabId) === chatMode) {
+      planLinkSwitching.delete(session.tabId)
+      return
+    }
+    planLinkPrevMode.delete(session.tabId)
+  },
+)
+
+/** 计划卡片「按计划执行」：先恢复档位再下发确认，让执行回合直接落在可写档 */
+async function runPlanConfirm() {
+  const session = activeSession.value
+  const status = session?.state.status
+  // awaitingResponse 一并拦：prompt 已受理但首个流式帧未到（可达数秒）时按钮尚未禁用，
+  // 快速双击会向 omp 排进两条「按计划执行」。
+  // exitCode 一并拦：进程已退出（自然退出被 LRU 回收、手动停止都走这条），
+  // 此时 switchApprovalTier 内部静默返回 false，而 prompt 必然失败——
+  // 不拦就是「已恢复到 X 模式」+「发送失败」两条互相矛盾的提示。
+  if (!session || !status || status.streaming || status.awaitingResponse || status.exited || sessionCommandPending.value) return
+  if (status.exitCode !== null) return
+  // pending 必须在**任何 await 之前**置位：下面的 switchApprovalTier 会 await，
+  // 让出事件循环的窗口里快速双击能穿过上面的守卫重入（本函数注释防的就是它）。
+  sessionCommandPending.value = true
+  try {
+    const restore = planLinkPrevMode.get(session.tabId)
+    // switchApprovalTier 返回 true 才提示：false = 进程不在（档位本来就无从改）
+    // 或改写失败（它自己已弹原因）。两种都不该再说「已恢复」。
+    if (restore && session.chatMode !== restore) {
+      planLinkSwitching.set(session.tabId, restore)
+      session.chatMode = restore
+      const applied = await session.switchApprovalTier(CHAT_MODE_APPROVAL_TIER[restore])
+      if (applied) toast(t('omp.planAutoExit', { mode: t(CHAT_MODE_META[restore].labelKey) }), { type: 'success' })
+    }
+    planLinkPrevMode.delete(session.tabId)
+    planLinkSwitching.delete(session.tabId)
+    // 确认消息不走 buildMessage：宿主 extras 可能残留欢迎页附件（会被拼进正文），
+    // 且确认本身也不该触发模式指令记账
+    await session.prompt(t('omp.planRun'), 'followUp')
+  } catch (error) {
+    toast(error instanceof Error ? error.message : t('omp.sendFailed'), { type: 'error' })
+  } finally {
+    sessionCommandPending.value = false
+  }
+}
+
+/** 路由 query 驱动：打开历史任务；t 是同任务重新打开的意图令牌，必须显式监听 */
+watch(
+  () => [route.query.task, route.query.cwd, route.query.t, route.query.restore],
+  async ([task, cwd, , restore]) => {
+    if (route.path !== '/workbench') return
+    if (!task || task === 'new') return
+    const taskId = String(task)
+    // 归档会话在创建进程前拒绝：直达旧链接 / 刷新不能绕过回收站状态。
+    // 必须早于 createSession —— 建了进程再关是白起一次 omp 进程。
+    if (projectsStore.isSessionArchived(taskId)) {
+      if (activeTaskId.value === taskId) await router.replace({ path: '/workbench', query: { task: 'new' } })
+      return
+    }
+    const existing = openTasks.value.find((item) => item.taskId === taskId)
+    if (existing) {
+      const session = getSession(existing.tabId)
+      // 释放只回收 omp 进程，工作台条目可能还在；仅当会话仍存活时才复用。
+      const live = !!session && !session.isDisposed && !session.state.status.exited && session.state.status.exitCode === null
+      if (live) return
+      // 自然退出已释放 runtime；重开前再从注册表摘除旧 tabId，避免每次重开
+      // 都留下一个持有 transcript / 回调的 OmpSession。
+      session?.dispose()
+      removeSession(existing.tabId)
+      openTasks.value = openTasks.value.filter((item) => item.tabId !== existing.tabId)
+    }
+    // 定时任务后台执行中的会话：注册表里已绑定该 taskId，直接挂回工作台复用同一进程。
+    // 不挂的话下一步 createSession 会 resume 同一会话文件，起第二个 omp 进程互踩。
+    // 挂载即接管：此后关闭标签 / 空闲回收按常规路径结束该进程，执行记录由 runner 收尾。
+    const bound = getTaskSession(taskId)
+    if (bound && !bound.isDisposed && !bound.state.status.exited && bound.state.status.exitCode === null) {
+      openTasks.value.push({
+        taskId,
+        tabId: bound.tabId,
+        title: projectsStore.sessionTitleOf(taskId, taskId),
+        workspace: String(cwd || bound.cwd || ''),
+        exited: false,
+        ready: true,
+        pendingTitle: false,
+      })
+      return
+    }
+    if (!previewMode) {
+      const meta: SessionMeta = {
+        id: taskId,
+        title: taskId,
+        // 用 || 而非 ??：侧栏会话的 cwd 可能是空字符串，空目录会让子进程启动直接失败
+        cwd: String(cwd || settings.activeWorkspace || ''),
+        file: '',
+        timestamp: '',
+        modified: 0,
+        size: 0,
+      }
+      try {
+        // restore=1：把「继续上次中断的工作」的意图带进本次恢复（CLI 的 --restore）。
+        // 消费后立刻从 URL 抹掉：它是**一次性**意图，刷新页面不该再续跑一回
+        // （会重复产生费用）。
+        const wantsRestore = restore === '1'
+        if (wantsRestore) {
+          void router.replace({ path: '/workbench', query: { task: taskId, cwd: String(cwd || '') } })
+        }
+        await createSession({
+          taskId,
+          title: meta.title,
+          resumeId: meta.id,
+          workspace: meta.cwd,
+          restoreInterrupted: wantsRestore,
+        })
+      } catch (error) {
+        startFailedToast(error)
+      }
+    }
+  },
+  { immediate: true },
+)
+
+/**
+ * 用户主动关闭当前标签。
+ *
+ * 关闭即视为「看过这个会话的失败」：红点是「你还没处理」的提醒，用户点开看过
+ * 又关掉了，标记就该撤掉（之后真再失败一次会重新亮起）。
+ *
+ * 放在 killTaskSession 之前——它会解绑会话，失败时刻就取不到了。
+ * 只走这条 UI 路径：归档等内部关标签的场景不算「看过」。
+ */
+function closeActiveTask(): void {
+  const taskId = activeTaskId.value
+  if (!taskId || taskId === 'new') return
+  acknowledgeTaskFailure(taskId)
+  closeTask(taskId)
+}
+
+function closeTask(taskId: string) {
+  const task = openTasks.value.find((item) => item.taskId === taskId)
+  if (task) {
+    // 主动关闭标签 = 一并结束后台进程（释放内存）；会话记录保留，可从侧栏再次恢复
+    killTaskSession(taskId)
+    // 已关会话的未发送草稿一并作废（ ComposerBar 卸载保存会因 dispose 跳过，
+    // 这里兜住关闭后台会话的情况，防快照泄漏与恢复时串稿）。快照键是 tabId。
+    discardComposerState(composerStateKey(task.tabId))
+    discardSessionUi(task.tabId)
+    // 待发送队列的存档桶一并丢弃：会话已关，留着就是永不回收的孤儿条目
+    useOmpQueueStore().discardScope(task.taskId)
+    // 完成通知的记账同样按 tabId 存：不清理的话 Map 会随开过的会话数无限增长
+    // （与上面几处同类孤儿状态同点回收）
+    notifiedBackgroundAgents.delete(task.tabId)
+    backgroundRunningSnapshot.delete(task.tabId)
+    // 计划联动的档位记录同批回收：会话已关，防 tabId 复用串档
+    planLinkPrevMode.delete(task.tabId)
+    planLinkSwitching.delete(task.tabId)
+    openTasks.value = openTasks.value.filter((item) => item.taskId !== taskId)
+    if (activeTaskId.value === taskId) {
+      // 显式跳到欢迎态（task=new），否则 onActivated 的「恢复最近会话」会把刚关的任务又拉回来
+      void router.push({ path: '/workbench', query: { task: 'new' } })
+    }
+  }
+}
+
+/* ---------- 文件拖入（图片 → 多模态；其余 → 附件） ---------- */
+
+/** 拖拽悬停提示：Tauri 原生 drag-drop 事件驱动；浏览器预览走 HTML5 事件回退 */
+const dragOver = ref(false)
+let unlistenDragDrop: (() => void) | null = null
+
+/**
+ * 拖入路径分流：图片进图片通道（走 `prompt.images` 的真多模态），其余进附件清单。
+ * 会话态转交 ComposerBar，欢迎态直接进共享 extras。
+ *
+ * 分流是必须的：此前无论拖什么都只进附件，模型收到的是一行文件路径文本、
+ * 得自己再去读文件 —— 于是「模型配了图像识别」却始终没有图像真正进对话。
+ */
+async function addDroppedPaths(paths: string[]): Promise<void> {
+  const composer = composerRef.value
+  const added = composer
+    ? await composer.addDroppedPathsSplit(paths)
+    : await extras.addDroppedPathsSplit(paths)
+  if (added.images > 0) toast(t('omp.imageAttached', { n: added.images }), { type: 'success' })
+  if (added.files > 0) toast(t('omp.attachmentsAdded', { n: added.files }), { type: 'success' })
+}
+
+/** 浏览器预览回退：Tauri 的 dragDropEnabled 会拦截 HTML5 drop，此分支只在浏览器生效 */
+function onHtmlDragOver(event: DragEvent): void {
+  if (isTauriRuntime()) return
+  event.preventDefault()
+  dragOver.value = true
+}
+
+async function onHtmlDrop(event: DragEvent): Promise<void> {
+  if (isTauriRuntime()) return
+  event.preventDefault()
+  dragOver.value = false
+  // 浏览器拿不到文件绝对路径，仅支持图片（base64 多模态）
+  const files = Array.from(event.dataTransfer?.files ?? []).filter((file) => file.type.startsWith('image/'))
+  const added = await extras.addImageFiles(files)
+  if (added > 0) toast(t('omp.imageAttached', { n: added }), { type: 'success' })
+}
+
+onMounted(async () => {
+  // 欢迎页模型候选按声明清单过滤，models.yml 需要先读进来
+  void settings.ensureProviders()
+  void tasksStore.loadTasks()
+  // 欢迎态 `/` 补全的技能兜底：拉一次能力清单（幂等，失败静默，会话建立后以上报为准）
+  void loadSkillCommands(settings.activeWorkspace || undefined)
+  // 空闲自动压缩评估循环（设置里默认关闭，开启后对本页全部在册会话生效）
+  // 工作台是 keep-alive 缓存路由：离开只触发失活不卸载，所以循环的
+  // 停/起必须挂 onDeactivated / onActivated，挂在 onBeforeUnmount 上等于不起作用。
+  startAutoCompact()
+
+  // Tauri 原生文件拖入：整个工作台作为投放区
+  if (isTauriRuntime()) {
+    try {
+      const { getCurrentWebview } = await import('@tauri-apps/api/webview')
+      unlistenDragDrop = await getCurrentWebview().onDragDropEvent((event) => {
+        const payload = event.payload
+        if (payload.type === 'enter' || payload.type === 'over') {
+          dragOver.value = true
+        } else if (payload.type === 'leave') {
+          dragOver.value = false
+        } else if (payload.type === 'drop') {
+          dragOver.value = false
+          if (payload.paths.length) void addDroppedPaths(payload.paths)
+        }
+      })
+    } catch {
+      // 拖拽事件不可用（低版本运行时）：静默降级
+    }
+  }
+})
+
+onBeforeUnmount(() => {
+  unlistenDragDrop?.()
+  unlistenDragDrop = null
+  // 卸载兜底（正常路径是下面的 onDeactivated）
+  stopAutoCompact()
+})
+</script>
+
+<template>
+  <div
+    class="workbench-page"
+    @dragover="onHtmlDragOver"
+    @dragleave="dragOver = false"
+    @drop="onHtmlDrop"
+  >
+    <!-- 项目行：会话态与新建任务态共用（切换项目 / 新建项目 / 新建会话）
+         提到内容框外面、通栏钉在主区顶端：只有这样它才和侧栏工具行、窗口键
+         落在同一条 44px 顶排上，窗口键也才能贴在它右端而不是悬在卡片上沿。
+         deep：整排空白处是 Tauri 拖拽区（双击最大化同样由 Tauri 接管），按钮/下拉自动豁免 -->
+    <div ref="projectBarEl" class="project-bar" data-tauri-drag-region="deep">
+      <ProjectMenu
+        :options="projectOptions"
+        :current-path="currentProjectPath"
+        placement="bottom-start"
+        @select="switchProject"
+        @create="onCreateProject"
+      >
+        <button type="button" class="project-picker" :title="currentProjectTitle">
+          <ProjectTypeBadge v-if="currentProjectPath" :type="currentProjectType" />
+          <MyIcon :name="currentProjectPath ? 'Folder' : 'FolderAdd'" class="project-picker-icon" />
+          <span class="project-picker-name">{{ currentProjectName }}</span>
+          <MyIcon name="ArrowDown" class="project-picker-arrow" />
+        </button>
+      </ProjectMenu>
+      <!-- 会话统计：当前项目的上下文 token 汇总（图标 + 文字，明确是按钮） -->
+      <button type="button" class="project-tool-btn" @click="statsOpen = true">
+        <MyIcon name="DataLine" />
+        <span>{{ t('omp.sessionStatsTitle') }}</span>
+      </button>
+      <span class="project-flex" />
+
+      <!-- 打开方式：系统文件管理器 / VS Code（VS Code 以当前项目为工作区打开） -->
+      <MyDropdown
+        :items="openWithItems"
+        trigger="click"
+        placement="bottom-end"
+        @command="onOpenWithCommand"
+      >
+        <button type="button" class="project-tool-btn" :title="t('omp.openWith')">
+          <MyIcon name="FolderOpened" />
+          <MyIcon name="ArrowDown" class="project-tool-arrow" />
+        </button>
+        <template #item="{ item }">
+          <VsCodeIcon v-if="item.command === 'vscode'" class="open-with-icon" />
+          <MyIcon v-else name="FolderOpened" class="open-with-icon" />
+          <span>{{ item.label }}</span>
+        </template>
+      </MyDropdown>
+
+      <MyTooltip :content="t('omp.gitTitle')" placement="bottom">
+        <button
+          type="button"
+          class="project-tool-btn"
+          :class="{ active: gitOpen }"
+          :disabled="!currentProjectPath"
+          @click="gitOpen = true"
+        >
+          <MyIcon name="Share" />
+        </button>
+      </MyTooltip>
+
+      <MyTooltip :content="t('omp.workflowCenterTitle')" placement="bottom">
+        <button
+          type="button"
+          class="project-tool-btn"
+          :class="{ active: workflowOpen }"
+          :disabled="!currentProjectPath"
+          @click="workflowOpen = true"
+        >
+          <MyIcon name="List" />
+        </button>
+      </MyTooltip>
+
+      <!-- 底部终端面板开关：按钮常驻（它的职责是开关面板），PTY 活着时叠一个运行态点 -->
+      <MyTooltip
+        :content="terminalStore.runningCount > 0 ? t('omp.terminalRunning') : t('omp.terminal')"
+        placement="bottom"
+      >
+        <button
+          type="button"
+          class="project-tool-btn"
+          :class="{ active: terminalStore.open, 'is-running': terminalStore.runningCount > 0 }"
+          @click="toggleTerminal"
+        >
+          <MyIcon name="Terminal" />
+          <span
+            v-if="terminalStore.runningCount > 0"
+            class="project-tool-dot"
+            data-motion="decorative"
+            aria-hidden="true"
+          />
+        </button>
+      </MyTooltip>
+
+      <MyTooltip :content="t('omp.newSessionInProject')" placement="bottom">
+        <button type="button" class="project-action" @click="newSessionInProject">
+          <MyIcon name="Plus" />
+        </button>
+      </MyTooltip>
+
+      <!-- 快捷键：钉在「新建会话」右侧、窗口键左侧。一半条目是全局键（Ctrl+K / Ctrl+N），
+           放在这里既不像原先那样藏在会话底栏要开完会话才够得着，也不占用侧栏顶排的工具位。 -->
+      <MyPopover placement="bottom-end" trigger="click" :width="330">
+        <button
+          type="button"
+          class="project-tool-btn"
+          :aria-label="t('omp.shortcuts')"
+        >
+          <MyIcon name="Unknown" :label="t('omp.shortcuts')" />
+        </button>
+        <template #content>
+          <div class="shortcut-list">
+            <div v-for="row in shortcutRows" :key="row.keys" class="shortcut-row">
+              <kbd>{{ row.keys }}</kbd>
+              <span>{{ row.label }}</span>
+            </div>
+            <p class="shortcut-hint">{{ t('omp.shortcutsHint') }}</p>
+          </div>
+        </template>
+      </MyPopover>
+    </div>
+
+    <div
+      class="workbench-content-frame"
+      :class="{
+        'is-session': Boolean(activeTask && activeSession),
+        'side-open': Boolean(activeTask && activeSession && sessionUi.sideTab),
+      }"
+    >
+      <WorkflowPanel v-model="workflowOpen" :workspace="currentProjectPath" />
+      <GitPanel v-model="gitOpen" :workspace="currentProjectPath" :preselect-path="gitPreselectPath" />
+
+    <!-- 会话态：头部已并入消息流状态条（会话名称交互 + 详情面板），不再单独占一行 -->
+    <template v-if="activeTask && activeSession">
+      <div class="session-pane">
+        <!-- 主区：消息流列 + 分隔条 + 右侧详情窗口横向并排（grid，按设置里的占比分宽）。
+             侧问不在这层——它是居中对话框（见下方 btw-dialog），
+             因此 hud-rail 的 absolute right 只需避开右侧窗口。 -->
+        <div
+          ref="sessionMainRef"
+          class="session-main"
+          :class="{ 'side-resizing': sideResizing }"
+          :style="sideGridStyle"
+        >
+          <!-- 消息流列：副窗口关闭时不渲染分隔条与右侧窗口，本列铺满整宽 -->
+          <div class="session-stream">
+            <TranscriptPane
+            :session="activeSession"
+            @run-slash="runSlashCommand"
+            @plan-run="runPlanConfirm"
+            @plan-adjust="composerRef?.focus()"
+            @close="closeActiveTask"
+            @branched="onSessionBranched"
+            :btw-open="sessionUi.btwOpen"
+            @toggle-btw="openBtwTab(!sessionUi.btwOpen)"
+            @open-file="openGitAtFile"
+          />
+            <!-- 任务面板概览仍在右上角浮着（原位不动）：只收计数与清单，详情进右侧窗口 -->
+            <div class="session-hud-rail">
+              <TaskHudPanel
+                :tab-id="activeSession.tabId"
+                :phases="activeSession.state.todos"
+                :tools="hudTools"
+                :subagents="activeSession.state.subagents"
+                :history-busy="activeSession.historyProgress?.value.loading === true"
+                :idle="hudIdle"
+                :active-agent-id="sessionUi.focusedAgentId"
+                :active-run-id="sessionUi.focusedRunId"
+                @select-agent="openAgentTab"
+                @select-run="openRunTab"
+              />
+            </div>
+            <!-- 输入框跟着主列走：副窗口开着时它只占主列宽，不横跨到副窗下方。
+                 放进 .session-stream 而不是留在 .session-pane 外层——
+                 那样它会是整个会话区的底部横条，副窗底下也有一段（截图可见）。 -->
+            <ComposerBar
+              ref="composerRef"
+              :session="activeSession"
+              :task-id="activeTask.taskId"
+              :ready="activeTask.ready"
+              :menu-ceiling="projectBarEl"
+              :pending-sequence="pendingSequence"
+              :rule-count="attachedRuleCount"
+              @sent="onComposerSent"
+              @open-memories="sessionUi.memoriesOpen = true"
+              @manage-models="openModelSettings"
+            >
+              <!-- 快捷提示词收进输入卡顶部（embedded：去自带内边距，间距由卡片 gap 承担）。
+                   必须走 #prompts 具名插槽——直接当子元素会落进默认插槽，ComposerBar 不渲染默认插槽 -->
+              <template #prompts>
+                <QuickPromptBar
+                  mode="session"
+                  embedded
+                  :cwd="activeTask.workspace"
+                  @select="(prompt) => composerRef?.applyPrompt(prompt)"
+                />
+              </template>
+            </ComposerBar>
+          </div>
+          <!-- 分隔条：只在副窗口开着时出现（副窗口关闭时 grid 只有一列）。
+               role=separator 让读屏能认出这是可调分隔；tabindex 让键盘可达。
+               双击复位到设置里的默认值。 -->
+          <div
+            v-if="sessionUi.sideTab"
+            class="side-resizer"
+            role="separator"
+            tabindex="0"
+            aria-orientation="vertical"
+            :aria-label="t('omp.sideWindowResize')"
+            :aria-valuenow="settings.sideWindowSplit"
+            :aria-valuemin="SIDE_WINDOW_SPLIT_MIN"
+            :aria-valuemax="SIDE_WINDOW_SPLIT_MAX"
+            :title="t('omp.sideWindowResizeTip')"
+            @mousedown.prevent="startSideResize"
+            @keydown="onSideResizerKeydown"
+            @dblclick="settings.sideWindowSplit = SIDE_WINDOW_SPLIT_DEFAULT"
+          />
+          <!-- 右侧详情窗口（子智能体 / 终端 两 tab）：两者全关时不渲染。
+               侧问不在这儿——它是往会话发消息的写操作，已改为居中对话框
+               （见下方 MyDialog）；两个窗口同时操作同一个会话更难排查。 -->
+          <TaskSidePanel
+            v-if="sessionUi.sideTab"
+            :tab-id="activeSession.tabId"
+            :agents="hudAgents"
+            :runs="hudRuns"
+            :detached="activeSession.state.subagents"
+            :session="activeSession"
+            @open-subagents="sessionUi.subagentsOpen = true"
+          />
+        </div>
+      </div>
+      <!-- 后台子智能体控制台（状态条入口，仅会话态）；会话树已并入历史问题面板 -->
+      <SubagentPanel v-model="sessionUi.subagentsOpen" :session="activeSession" />
+      <!-- 侧问：独立对话框（v1.47.0 起）。它是往会话发消息的**写操作**，
+           放进右侧详情窗口不合适——那个窗口只做只读展示。
+           无底栏：侧问靠输入面自带按钮提交，「确认/取消」在这里没有语义；
+           不加 body-scroll：记录列表在 BtwPanel 内部已自带滚动，外层再套一层
+           就是「框里还有一个框」。 -->
+      <MyDialog
+        v-model="sessionUi.btwOpen"
+        :title="t('omp.btwTitle')"
+        width="min(760px, calc(100vw - 48px))"
+        hide-footer
+        dismissable
+      >
+        <div class="btw-dialog">
+          <BtwPanel
+            :model-value="true"
+            embedded
+            :session="activeSession"
+            @update:model-value="sessionUi.btwOpen = $event"
+          />
+        </div>
+      </MyDialog>
+      <!-- 会话记忆（状态条入口，角标显示本会话挂载条数）：记忆属于项目、挂载属于会话 -->
+      <SessionMemoriesPanel
+        v-model="sessionUi.memoriesOpen"
+        :session-id="activeTask.taskId"
+        :project-path="activeTask.workspace"
+        @restart="restartSessionForMemories"
+      />
+    </template>
+
+    <!-- 欢迎态 -->
+    <template v-else>
+      <div class="welcome">
+        <h1 class="welcome-greeting">{{ greeting }}</h1>
+
+        <QuickPromptBar mode="welcome" class="welcome-quick-prompts" :cwd="settings.activeWorkspace" @select="useQuickPrompt" />
+
+        <div class="welcome-composer">
+          <SlashCommandMenu
+            v-if="slashVisible"
+            :commands="slashMatches"
+            :active-index="slashIndex"
+            :total="slashMatchCount"
+            :sub="slashSub"
+            :id="welcomeSlashListboxId"
+            :aria-label="t('omp.welcomePlaceholder')"
+            @accept="acceptSlash"
+            @hover="slashIndex = $event"
+          />
+
+          <!-- 与上方项目行同一套菜单：可切项目、可新建项目（只有「新建项目」才弹文件夹选择框） -->
+          <ProjectMenu
+            class="welcome-project-menu"
+            :options="projectOptions"
+            :current-path="currentProjectPath"
+            placement="top-start"
+            @select="switchProject"
+            @create="onCreateProject"
+          >
+            <button type="button" class="workspace-chip" :title="currentProjectTitle">
+              <MyIcon name="FolderOpened" />
+              <span class="workspace-chip-name">{{ currentProjectName }}</span>
+              <MyIcon name="ArrowDown" class="workspace-chip-arrow" />
+            </button>
+          </ProjectMenu>
+
+          <div v-if="extras.attachments.value.length" class="welcome-attachments">
+            <span
+              v-for="(item, index) in extras.attachments.value"
+              :key="item.path"
+              class="workspace-chip"
+              :title="item.path"
+            >
+              <MyIcon name="Document" />
+              <span class="workspace-chip-name">{{ item.name }}</span>
+              <button type="button" class="attach-remove" @click="extras.removeAttachment(index)">
+                <MyIcon name="Close" />
+              </button>
+            </span>
+          </div>
+
+          <!-- 粘贴的图片（Ctrl+V）：与会话态共用 images，随 prompt 的 images 字段下发；点击缩略图进大图查看器 -->
+          <div v-if="extras.images.value.length" class="welcome-attachments">
+            <span
+              v-for="(image, index) in extras.images.value"
+              :key="image.id"
+              class="welcome-image"
+            >
+              <button
+                type="button"
+                class="welcome-image-thumb"
+                :title="t('omp.messageImageZoom')"
+                :aria-label="`${t('omp.messageImageZoom')}: ${image.name}`"
+                @click="openWelcomeImagePreview(index)"
+              >
+                <img :src="image.preview" :alt="image.name" />
+              </button>
+              <button
+                type="button"
+                class="attach-remove"
+                :title="t('omp.imageRemove')"
+                @click="extras.removeImage(index)"
+              >
+                <MyIcon name="Close" />
+              </button>
+            </span>
+          </div>
+
+          <AppImageViewer
+            v-if="welcomePreviewOpen && welcomePreviewUrls.length"
+            :urls="welcomePreviewUrls"
+            :initial-index="welcomePreviewIndex"
+            :caption="welcomePreviewCaption"
+            @close="welcomePreviewOpen = false"
+          />
+
+          <ComposerTextarea
+            v-model="welcomeDraft"
+            class="welcome-input"
+            role="combobox"
+            aria-autocomplete="list"
+            :aria-expanded="slashVisible"
+            :aria-controls="welcomeSlashListboxId"
+            :aria-activedescendant="welcomeSlashActiveOptionId"
+            :aria-label="t('omp.welcomePlaceholder')"
+            :autosize="{ minRows: 2, maxRows: 8 }"
+            :placeholder="t('omp.welcomePlaceholder')"
+            :disabled="extras.optimizing.value"
+            @keydown="onWelcomeKeydown"
+            @paste="extras.handlePaste"
+          />
+
+          <div class="welcome-composer-footer">
+            <MyTooltip :content="t('omp.attachFiles')" placement="top">
+              <button type="button" class="footer-tool-btn" :disabled="extras.optimizing.value" @click="extras.attach">
+                <MyIcon name="Plus" />
+              </button>
+            </MyTooltip>
+
+            <!-- 对话模式（ZCode 四档）：与会话内输入栏同一套富下拉 -->
+            <MyTooltip :content="welcomeModeMeta ? t(welcomeModeMeta.tipKey) : ''" :disabled="!welcomeModeMeta" placement="top">
+              <MyDropdown
+                :items="welcomeModeMenuItems as unknown as MyDropdownItem[]"
+                trigger="click"
+                placement="top-start"
+                @command="onWelcomeModeCommand"
+              >
+                <button type="button" class="footer-tool-btn mode-btn">
+                  <span class="mode-dot" :style="{ background: welcomeModeDotColor }" />
+                  <span class="mode-btn-label">{{ welcomeModeMeta ? t(welcomeModeMeta.labelKey) : '' }}</span>
+                  <MyIcon name="ArrowDown" class="mode-btn-arrow" />
+                </button>
+                <template #item="{ item }">
+                  <span class="mode-menu-item">
+                    <MyIcon :name="(item as unknown as ModeMenuOption).icon" class="mode-menu-icon" />
+                    <span class="mode-menu-text">
+                      <span class="mode-menu-label">{{ item.label }}</span>
+                      <span class="mode-menu-tip">{{ (item as unknown as ModeMenuOption).tip }}</span>
+                    </span>
+                  </span>
+                </template>
+              </MyDropdown>
+            </MyTooltip>
+
+            <MyTooltip
+              :content="
+                extras.optimizing.value
+                  ? t('omp.optimizing')
+                  : extras.originalPrompt.value
+                    ? t('omp.optimizeRestoreHint')
+                    : t('omp.optimizePrompt')
+              "
+              placement="top"
+            >
+              <button
+                type="button"
+                class="footer-tool-btn optimize-btn accent"
+                :disabled="!welcomeDraft.trim() || creating || extras.optimizing.value || welcomeDraft.trimStart().startsWith('/')"
+                @click="optimizeWelcomeDraft"
+              >
+                <!-- 呼吸而非旋转：与输入栏那颗是同一个动作、同一种动效（.is-pulse，见 ComposerBar） -->
+                <MyIcon
+                  name="MagicStick"
+                  :class="{ 'is-busy': extras.optimizing.value, 'is-pulse': extras.optimizing.value }"
+                />
+              </button>
+            </MyTooltip>
+
+            <MyTooltip v-if="extras.originalPrompt.value" :content="t('omp.restoreOriginal')" placement="top">
+              <button type="button" class="footer-tool-btn accent" @click="restoreWelcomeDraft">
+                <MyIcon name="RefreshLeft" />
+              </button>
+            </MyTooltip>
+
+            <!-- 会话记忆（欢迎页入口）：预选给接下来新建的会话，首个进程就带着它起来 -->
+            <MyTooltip :content="t('omp.sessionRulePanelTitle')" placement="top">
+              <button type="button" class="footer-tool-btn welcome-memory-btn" @click="sessionUi.memoriesOpen = true">
+                <MyIcon name="Collection" />
+                <span v-if="pendingRuleCount > 0" class="welcome-memory-count">{{ pendingRuleCount }}</span>
+              </button>
+            </MyTooltip>
+
+            <span class="welcome-flex" />
+
+            <!-- 模型 + 思考：合并成一只参数胶囊（与会话输入栏同构） -->
+            <span class="welcome-params">
+              <ModelPicker
+                v-model="welcomeModelValue"
+                :models="welcomeModelChoices"
+                :label="welcomeModelLabel"
+                :provider-order="settings.providerOrder"
+                :loading="settings.modelCatalogLoading"
+                @manage="openModelSettings"
+              />
+
+              <div v-if="welcomeThinkingOptions.length" class="welcome-level-select">
+                <MySelect
+                  v-model="welcomeThinkingValue"
+                  :options="welcomeThinkingOptions"
+                  size="small"
+                  :filterable="false"
+                  :placeholder="t('omp.thinking')"
+                />
+              </div>
+            </span>
+
+            <MyButton
+              class="welcome-send-btn"
+              variant="primary"
+              :disabled="!welcomeDraft.trim() || creating || extras.optimizing.value"
+              :loading="creating"
+              @click="sendWelcomeMessage()"
+            >
+              <span class="send-btn-label">{{ t('omp.send') }}</span>
+              <!-- 与会话输入栏同一个图标：ArrowUp 是无杆折角，读起来像尖括号 -->
+              <MyIcon name="Promotion" class="send-btn-icon" />
+            </MyButton>
+          </div>
+        </div>
+
+        <div class="welcome-quick">
+          <button v-for="action in quickActions" :key="action.key" type="button" class="quick-chip" @click="action.run">
+            <MyIcon :name="action.icon" />
+            <span>{{ action.label }}</span>
+          </button>
+        </div>
+
+        <!-- 会话记忆（欢迎页，草稿态）：没有会话可重开，提示语与标记走 draft 口径 -->
+        <SessionMemoriesPanel
+          v-model="sessionUi.memoriesOpen"
+          :session-id="PENDING_SESSION_ID"
+          :project-path="settings.activeWorkspace"
+          :restartable="false"
+        />
+
+        <div v-if="previewMode" class="preview-banner">{{ t('omp.previewBanner') }}</div>
+      </div>
+    </template>
+    </div>
+
+    <!-- 底部内嵌终端：默认 cwd 为当前项目路径，切换项目自动重建会话 -->
+    <TerminalDock v-if="terminalStore.open" :cwd="currentProjectPath" />
+
+    <!-- 文件拖入投放提示：Tauri drag-drop / 浏览器 dragover 触发 -->
+    <div v-if="dragOver" class="drop-overlay" aria-hidden="true">
+      <MyIcon name="Plus" />
+      <span>{{ t('omp.dropToAttach') }}</span>
+    </div>
+
+    <!-- 会话统计：当前项目的上下文 token 汇总（顶部项目名旁按钮） -->
+    <SessionStatsDialog v-model="statsOpen" :project-path="currentProjectPath" :project-name="currentProjectName" />
+
+    <!-- 业务类型选择：新建项目时补选，或原类型被删除后要求重选 -->
+    <MyDialog
+      :model-value="typeChoice.open"
+      :title="typeChoiceCopy.title"
+      size="sm"
+      @update:model-value="onTypeChoiceVisible"
+    >
+      <p class="type-choice-hint">{{ typeChoiceCopy.hint }}</p>
+      <MySelect v-model="typeChoice.type" :options="promptsStore.businessTypes.map((type) => ({ value: type, label: typeLabelOf(type) }))" />
+      <template #footer>
+        <MyButton variant="primary" size="small" @click="confirmTypeChoice">{{ t('common.confirm') }}</MyButton>
+      </template>
+    </MyDialog>
+  </div>
+</template>
+
+<style scoped lang="scss">
+.workbench-page {
+  display: flex;
+  flex-direction: column;
+  // 随父容器（.app-content 显式高度）撑满：输入框永远钉在窗口底部
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  position: relative;
+  // 70% 会话框的最小宽度按右侧主区计算，不能用 viewport 断点代替：
+  // 侧栏可拖宽时同一个 viewport 会对应不同的可用宽度。
+  container-type: inline-size;
+  container-name: workbench;
+}
+
+/* 主页 / 会话态共用模型管理页的圆角内容框；背景图留在 body 底层，
+   框的 --surface-translucent 随界面实心度变化，负责控制壁纸透出程度。
+   row-gap 是顶栏与消息流的分离带：顶部栏是半透明玻璃时，消息流滚出的正文
+   不能直接贴着它（字会透进顶栏背景里干扰读数），中间留一条空的框面缓冲。
+   面板类子元素（Workflow/Git 等 MyDialog）teleport 到 body，不占 flex 位。 */
+.workbench-content-frame {
+  box-sizing: border-box;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  row-gap: $space-2;
+  overflow: hidden;
+  padding: $space-2;
+  border: 1px solid var(--glass-border);
+  border-radius: $radius-lg;
+  background: var(--surface-translucent);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  box-shadow: var(--glass-highlight), var(--shadow-sm);
+  transition: background $duration-base $ease-out, border-color $duration-base $ease-out;
+}
+
+/* 会话态：外框宽度分三种形态。
+
+   单栏（详情面板关）：70% 居中，且不低于 960px —— 消息流本身不需要超宽，
+   两侧留白是刻意的（读长行正文时行长受控更舒适）。窗口再宽也只到这里。
+
+   双栏（详情面板开）：外框主动往外扩，吃掉单栏留下的两侧留白，
+   主 + 副并排铺开；扩到 `--session-shell-max`（tokens.scss）即停，
+   窗口再宽也不再摊。没有这条规则时副窗口只能在固定的 70% 里挤，
+   两侧那 150px 留白永远拿不到，副窗口想宽也宽不了。
+
+   用 `min(100%, …)` 而不是 `width: 100% + max-width`：后者在窗口窄于
+   上限时同样成立，但 max-width 会被同规则的 `min-width: 960px`
+   抢先命中（CSS 规则 max-width 让步于 min-width），写不出「按比例、
+   再封顶」的两段语义。
+
+   ⚠️ 单栏的 min-width 必须带 100% 封顶（实测问题：主区不足 960px 时
+   居中元素溢出容器——实测主区 820px 时外框仍 960px，left 越到侧栏底下、
+   right 超出主区右界 70px，被 body{overflow-x:hidden} 一刀裁掉，
+   表现为「窗口右边界没在框内 + 输出内容被切」）。写 `min(960px, 100%)`
+   后窄窗口下外框跟着容器收缩；并排态本来就 min-width: 0，不受影响。 */
+.workbench-content-frame.is-session {
+  width: 70%;
+  min-width: min(960px, 100%);
+  align-self: center;
+}
+
+.workbench-content-frame.is-session.side-open {
+  width: min(100%, var(--session-shell-max));
+  min-width: 0;
+}
+
+/* 副窗口开着时外框让位：不做「把主副两个窗口一起包住」的容器。
+   此前这一层玻璃卡把消息流与副窗口圈在同一张边框里，视觉上是一个大框被切成
+   两半；要的是两块并排的独立面板。外框此后只剩宽度与四周留白（padding 留着，
+   两枚卡的外侧间距靠它），主列自己拿走那张卡（见下一条），
+   副窗口本来就自带（TaskSidePanel 的 .side-window）。 */
+.workbench-content-frame.side-open {
+  border-color: transparent;
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: none;
+}
+
+/* 主窗口卡片：双栏态下主列自成一块，样式与外框/副窗口同源
+   （同一族玻璃 + 边框 + 圆角），两栏看起来才是两张并排的等权面板。
+   四边等距：基础规则那条 padding-right 是给分隔条留缝的，这里换成卡片内边距。 */
+.workbench-content-frame.side-open .session-stream {
+  /* 双栏态改四边等距，右侧同样走变量：否则任务面板的 right 仍按单栏的
+     4px 量，卡片边框与面板右边框会错开这 4px。 */
+  --stream-pad-right: #{$space-2};
+  padding: $space-2;
+  border: 1px solid var(--glass-border);
+  border-radius: $radius-lg;
+  background: var(--surface-translucent);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  box-shadow: var(--glass-highlight), var(--shadow-sm);
+}
+
+/* 窄窗口无需另设兜底：`width: min(100%, …)` 在容器窄于上限时已经等于 100%，
+   再叠一条 95% 只会把外框从铺满缩回去（两侧各留 2.5% 缝），与并排态
+   「吃掉单栏留白」的目的相反。旧 70% 布局需要这条（1371 ≈ 960/0.7），
+   布局改成 min() 之后它已失去成立前提。 */
+
+/* 文件拖入投放提示：覆盖整页，不拦截拖拽事件（pointer-events: none） */
+.drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: $space-2;
+  border: 2px dashed var(--accent);
+  border-radius: $radius-lg;
+  background: var(--accent-subtle);
+  color: var(--accent);
+  font-size: $fs-lg;
+  font-weight: 600;
+  pointer-events: none;
+}
+
+/* 会话区：主区（消息流 + 右侧栏）+ 可选的侧问停靠面板（横向并排）。
+   面板停靠而非浮层：侧问的用途是「一边看主回合继续跑一边问」，覆盖会遮住转录。 */
+.session-pane {
+  /* 状态条高度：状态条自身与右侧栏都读它（见 TranscriptPane 的 .status-bar
+     与下方 .session-hud-rail）。定在这里是因为这两者一个在 .transcript-pane 内、
+     一个是它的兄弟，变量必须挂在共同祖先上才都能取到。
+     36px = $space-2 上下内边距 + 20px 行高；与输入框静置底高
+     （tokens.scss 的 --composer-min-height）同值，用户拍板的统一高度。 */
+  --status-bar-h: #{$space-2 * 2 + 20px};
+
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: row;
+}
+
+/*
+ * 主区：消息流 | 分隔条 | 右侧详情窗口。
+ *
+ * 用 grid 而非双 flex：分隔条要占一列，而 flex 下多一个兄弟节点很难算准谁该
+ * 吃掉空隙（会随内容变化）。列宽由 `sideGridStyle` 内联给出——副窗口关闭时
+ * 只有一列，消息流铺满。
+ * 侧问自 v1.47.0 起是居中对话框，不再占这里的位置。
+ */
+.session-main {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  align-items: stretch;
+}
+
+/* 消息流列：吃掉除分隔条与副窗口外的全部宽度。
+   纵向 flex：消息流 flex:1 吃掉剩余高度，输入框贴底（跟着本列走，
+   副窗口开着时不会横跨到它下方——见模板里 ComposerBar 的位置）。
+   左右内边距让输入框与分隔条/副窗之间有一条缝，两块面板不贴死。 */
+.session-stream {
+  /* 右侧留白 = 任务面板相对状态条的右偏移量。两者必须同源：
+     状态条是 .session-stream 的 flex 子节点（右边界被 padding-right 内缩），
+     而 .session-hud-rail 是 absolute（相对 .session-stream 的 padding box 定 right）。
+     两处各写一个数就会漂——此前 rail 写死 $space-3(12px)、padding-right 是
+     $space-1(4px) / 双栏态 $space-2(8px)，面板右边框始终不在状态条右边框的延长线上。 */
+  --stream-pad-right: #{$space-1};
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  padding-right: var(--stream-pad-right);
+}
+
+/*
+ * 主副窗口分隔条。
+ *
+ * 常态完全透明（1px 的隐形命中区已经够用），hover / 聚焦时才显出强调色细线——
+ * 拖拽能力的可见性不必常驻，否则它在安静的会话区里一直是一道竖线。
+ * 5px 命中区对齐 TerminalDock 的 dock-resizer（同一套手感）。
+ */
+.side-resizer {
+  cursor: col-resize;
+  background: transparent;
+  border-radius: 1px;
+  /* 拖拽中不参与 hover 高亮：光标已被 body 接管为 col-resize */
+  transition: background-color 0.15s ease;
+
+  &:hover,
+  &:focus-visible {
+    background: var(--accent);
+    outline: none;
+  }
+}
+
+/* 拖拽期间：光标与不可选中由 startSideResize 挂在 body 上，这里只防子元素抢事件 */
+.session-main.side-resizing {
+  .session-stream,
+  :deep(.side-window) {
+    user-select: none;
+  }
+}
+
+/* 右侧栏：纵向排列任务面板与智能体详情；空白区域不拦截消息流交互 */
+.session-hud-rail {
+  position: absolute;
+  /* 顶到状态条下方。用 calc 跟着状态条的高度走，不写死像素：
+     状态条改内边距或字号时这里自动跟上（此前是 48px 魔法数字，
+     状态条一改高度面板就压住右侧读数）。--status-bar-h 由本文件的 .session-pane 定义。 */
+  top: calc(var(--status-bar-h, 36px) + #{$space-2});
+  /* 与状态条右边框同一条线：状态条是 flex 子节点（右边界 = padding box 内缩
+     --stream-pad-right），absolute 的 right 同样从 padding box 量，故同值即对齐。
+     变量由 .session-stream 定义，双栏态切换 padding 时这里自动跟上。 */
+  right: var(--stream-pad-right, #{$space-1});
+  bottom: $space-2;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: $space-2;
+  pointer-events: none;
+
+  > * {
+    pointer-events: auto;
+    min-height: 0;
+  }
+}
+
+/* 侧问对话框：BtwPanel 原本是右侧停靠面板，自带宽度与内部滚动。
+   放进 MyDialog 后要显式给一个视口上限，否则记录列表会把对话框顶到超出屏幕。 */
+.btw-dialog {
+  display: flex;
+  flex-direction: column;
+  height: min(64vh, 560px);
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* 项目选择行：左上角项目切换 + 最右新建会话
+   通栏钉在主区顶端（不在内容框里），高度对齐 --chrome-top-height，
+   右侧留出 --window-controls-width：分隔线 + 三枚窗口键由 WindowControls 画在这里 */
+.project-bar {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  padding: 0 var(--window-controls-width) 0 $space-3;
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+  min-height: var(--chrome-top-height);
+  background: var(--glass-bg);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+
+  /* el-dropdown 为 inline-flex：不放开收缩约束，长项目名会把「+」挤出可视区 */
+  > :deep(.el-dropdown) {
+    min-width: 0;
+    max-width: 100%;
+  }
+}
+
+.project-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: $space-1;
+  /* 尽量展示项目全称（长名才回落省略号），不再用 60% 的窄上限裁剪 */
+  max-width: min(100%, 520px);
+  min-width: 0;
+  padding: 2px $space-2;
+  border: 1px solid transparent;
+  border-radius: $radius-md;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: $fs-xs;
+  font-weight: 600;
+  cursor: pointer;
+
+  &:hover {
+    border-color: var(--border-base);
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+}
+
+.project-picker-icon {
+  display: inline-flex;
+  color: var(--text-disabled);
+}
+
+.project-picker-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-picker-arrow {
+  flex-shrink: 0;
+  font-size: 10px;
+  color: var(--text-disabled);
+}
+
+.project-flex {
+  flex: 1;
+}
+
+/* 顶部栏右侧工具按钮（打开方式 / 终端） */
+.project-tool-btn {
+  position: relative; // 运行态小点要钉在按钮角上
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 24px;
+  padding: 0 $space-1;
+  border: 1px solid transparent;
+  border-radius: $radius-sm;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: $fs-sm;
+  cursor: pointer;
+
+  &:hover,
+  &.active {
+    border-color: var(--border-base);
+    background: var(--bg-elevated);
+    color: var(--accent);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+}
+
+.project-tool-arrow {
+  font-size: 10px;
+  color: var(--text-disabled);
+}
+
+/* ---------- 快捷键说明 ---------- */
+.shortcut-list {
+  display: flex;
+  flex-direction: column;
+  gap: $space-1;
+  font-size: $fs-xs;
+  color: var(--text-secondary);
+}
+
+.shortcut-row {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+
+  kbd {
+    flex-shrink: 0;
+    min-width: 96px;
+    padding: 1px 6px;
+    border: 1px solid var(--border-subtle);
+    border-radius: $radius-sm;
+    background: var(--bg-base);
+    font-family: $font-mono;
+    font-size: 10px;
+    color: var(--text-primary);
+  }
+}
+
+.shortcut-hint {
+  margin: $space-2 0 0;
+  font-size: 10px;
+  color: var(--text-tertiary);
+}
+
+/* 终端运行态：PTY 活着时按钮转主色 + 右下角呼吸点。
+   呼吸而不是常亮，是为了让「一直开着但闲着的终端」和「正在跑东西」在余光里可分。 */
+.project-tool-btn.is-running {
+  color: var(--accent);
+}
+
+.project-tool-dot {
+  position: absolute;
+  right: 1px;
+  bottom: 1px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--success);
+  box-shadow: 0 0 5px var(--success);
+  animation: project-tool-blink 1.6s ease-in-out infinite;
+}
+
+@keyframes project-tool-blink {
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.open-with-icon {
+  margin-right: $space-1;
+  color: var(--text-tertiary);
+}
+
+.open-with-check {
+  margin-left: auto;
+  padding-left: $space-3;
+  color: var(--accent);
+}
+
+.project-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 1px solid transparent;
+  border-radius: $radius-sm;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: $fs-sm;
+  cursor: pointer;
+
+  &:hover {
+    border-color: var(--border-base);
+    background: var(--bg-elevated);
+    color: var(--accent);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+}
+
+.welcome {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: $space-5;
+  padding: $space-6;
+  overflow-y: auto;
+}
+
+.welcome-greeting {
+  margin: 0;
+  font-size: $fs-2xl;
+  font-weight: 600;
+  color: var(--text-primary);
+  /* 透出模式标题直接叠在壁纸上：深字压中灰壁纸看不清。
+     给文字垫一圈随主题的局部光晕（亮色白雾/暗色黑雾），四周壁纸保持可见 */
+  text-shadow:
+    0 1px 12px var(--welcome-text-halo),
+    0 0 28px var(--welcome-text-halo),
+    0 0 44px var(--welcome-text-halo);
+}
+
+.welcome-composer {
+  position: relative;
+  width: min(680px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: $space-2;
+  padding: $space-3;
+  border: 1px solid var(--glass-border);
+  border-radius: $radius-lg;
+  /* 玻璃面板：跟随「界面不透明度」滑杆（与内容框同一族）。
+     曾用 --bg-surface 实底——壁纸模式下玻璃卡会与背景糊成一片，但实底让
+     不透明度滑杆在这块输入区完全失效；改为 strong 档玻璃（基线 0.7），
+     壁纸上仍有足够辨识度，滑杆从最透到实底全程有效。 */
+  background: var(--glass-bg-strong);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  box-shadow: var(--glass-highlight), 0 10px 28px oklch(0.03 0 0 / 0.5);
+
+  &:focus-within {
+    border-color: var(--accent);
+    box-shadow: var(--glass-highlight), 0 10px 28px oklch(0.03 0 0 / 0.5), var(--glow-accent);
+  }
+}
+
+.workspace-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: $space-1;
+  align-self: flex-start;
+  padding: $space-1 $space-2;
+  border: none;
+  border-radius: $radius-md;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: $fs-xs;
+  cursor: pointer;
+
+  &:hover {
+    color: var(--accent);
+  }
+}
+
+.welcome-attachments {
+  display: flex;
+  gap: $space-2;
+  flex-wrap: wrap;
+}
+
+/* 欢迎态粘贴的图片缩略图：点击整块进大图查看器（原悬停 320px 弹层已删） */
+.welcome-image {
+  position: relative;
+  display: inline-flex;
+  width: 56px;
+  height: 56px;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-md;
+  overflow: hidden;
+}
+
+.welcome-image-thumb {
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: none;
+  background: none;
+  cursor: zoom-in;
+
+  img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+}
+
+.welcome-image .attach-remove {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.55);
+  color: #fff;
+}
+
+.attach-remove {
+  display: inline-flex;
+  align-items: center;
+  border: none;
+  background: transparent;
+  color: var(--text-disabled);
+  cursor: pointer;
+  padding: 0;
+
+  &:hover {
+    color: var(--danger);
+  }
+}
+
+/* 无框图标按钮：页脚有九个控件，全带描边会让它们等重、谁都不突出。
+   平时只有图标（tertiary 灰），悬停浮出一层底 —— 视觉重量让给发送按钮。 */
+.footer-tool-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 24px;
+  border: 1px solid transparent;
+  border-radius: $radius-md;
+  background: transparent;
+  color: var(--text-tertiary);
+  font-size: $fs-sm;
+  cursor: pointer;
+
+  &:hover:not(:disabled) {
+    color: var(--text-primary);
+    background: var(--bg-elevated);
+  }
+
+  &:disabled {
+    color: var(--text-disabled);
+    cursor: not-allowed;
+  }
+
+  &.accent {
+    color: var(--accent);
+  }
+}
+
+/* 欢迎页记忆入口的条数角标：与状态条 .status-tool-badge 同一套尺寸口径 */
+.welcome-memory-btn {
+  position: relative;
+}
+
+.welcome-memory-count {
+  position: absolute;
+  top: -5px;
+  right: -6px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 7px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 10px;
+  line-height: 14px;
+  text-align: center;
+}
+
+.optimize-btn {
+  flex-shrink: 0;
+}
+
+.welcome-quick-prompts {
+  padding: 0;
+  background: transparent;
+  justify-content: center;
+}
+
+.workspace-chip-name {
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workspace-chip-arrow {
+  color: var(--text-disabled);
+}
+
+.welcome-input {
+  width: 100%;
+  border: none;
+  outline: none;
+  resize: none;
+  background: transparent;
+  font-size: $fs-sm;
+  line-height: 1.6;
+  color: var(--text-primary);
+  font-family: inherit;
+
+  &::placeholder {
+    color: var(--text-disabled);
+  }
+}
+
+/* 输入框底高不在这里定：ComposerTextarea 已经用 --composer-min-height 统一兜住
+   会话态与欢迎态。曾经这里单独写过 78px，两条规则同特异度、靠打包顺序决胜负，
+   改一处忘一处就会两边不一样。 */
+
+/* 输入面与操作面用一条内嵌分隔线切开（与会话输入栏同构） */
+.welcome-composer-footer {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  flex-wrap: wrap;
+  padding-top: $space-2;
+  border-top: 1px solid var(--border-subtle);
+}
+
+/* 对话模式富下拉触发按钮（footer-tool-btn 定宽方形，这里放开为自适应）。
+   选中态给一层极浅底，和其余静默工具拉开层次。 */
+.welcome-composer-footer .mode-btn {
+  width: auto;
+  gap: $space-1;
+  padding: 0 $space-2;
+  background: oklch(1 0 0 / 0.07);
+  color: var(--text-primary);
+}
+
+.mode-btn-label {
+  font-size: $fs-xs;
+}
+
+.mode-btn-arrow {
+  font-size: 10px;
+  color: var(--text-disabled);
+}
+
+.mode-menu-item {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  min-width: 250px;
+  color: var(--text-secondary);
+}
+
+.mode-menu-icon {
+  flex-shrink: 0;
+  display: inline-flex;
+  color: var(--accent);
+}
+
+.mode-menu-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.mode-menu-label {
+  font-size: $fs-sm;
+}
+
+.mode-menu-tip {
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+}
+
+/* 思考等级：按内容自适应宽度。class 不能挂在 MySelect 上——MyUI 把 $attrs 透传到
+   内层 el-select，不带本组件 scope id，scoped 选择器永远匹配不到（须用包裹层 + :deep）。
+   与 ComposerBar 的 .level-select 同构：拆 .el-select 的 100% 基础宽与 trigger
+   padding/min-width，配合 :filterable="false" 关掉筛选输入框的固有占位。 */
+.welcome-level-select {
+  flex-shrink: 0;
+  display: inline-flex;
+
+  :deep(.el-select) {
+    width: auto !important;
+    min-width: 0;
+  }
+
+  :deep(.el-select .el-select__wrapper) {
+    min-width: 0 !important;
+    padding: 0 $space-2 !important;
+    /* 不要 backdrop-filter：EP 选中文字在 z-index:-1 的 absolute 层，层叠上下文会把它垫没（空白 trigger） */
+    background: transparent;
+  }
+
+  /* 同 ComposerBar：把 absolute+z-index:-1 的选中文字拉回静态层，否则不可见 */
+  :deep(.el-select .el-select__selected-item.el-select__placeholder) {
+    position: static;
+    z-index: auto;
+    width: auto;
+    transform: none;
+    color: var(--text-primary);
+  }
+
+  :deep(.el-select .el-select__placeholder.is-transparent) {
+    color: var(--text-tertiary);
+  }
+
+  :deep(.el-select .el-select__placeholder),
+  :deep(.el-select .el-select__selected-item) {
+    min-width: 0;
+    max-width: none;
+    white-space: nowrap;
+  }
+}
+
+.welcome-flex {
+  flex: 1;
+}
+
+/* ---------- 参数区（模型 + 思考）：与会话输入栏同构 ----------
+ * 与会话输入栏同一套：两个控件各自独立成框，不再合并成一只描边胶囊。
+ * 合并的代价是控件边界消失——极速开关那枚圆点紧贴思考档位时，
+ * 分不清它管的是哪一项。各给一只框更诚实。 */
+.welcome-params {
+  display: inline-flex;
+  align-items: center;
+  /* 与会话输入栏同一套：控件各自独立成框，间距同档 */
+  gap: $space-2;
+  min-width: 0;
+}
+
+.welcome-params :deep(.picker-trigger) {
+  height: 26px;
+  padding: 0 $space-2;
+}
+
+.welcome-params :deep(.picker-trigger:hover:not(:disabled)) {
+  color: var(--accent);
+}
+
+/* 模式状态点：一颗点表示「放手的程度」（计划蓝/确认黄/编辑绿/完全访问红） */
+.mode-dot {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+
+/* 发送：全页唯一的高饱和块，只留图标（文字由 tooltip 承担） */
+.welcome-send-btn {
+  margin-left: $space-1;
+  box-shadow: 0 0 16px oklch(0.72 0.15 var(--accent-hue) / 0.3);
+}
+
+.welcome-send-btn .send-btn-label {
+  display: none;
+}
+
+.welcome-send-btn .send-btn-icon {
+  display: inline-flex;
+}
+
+.welcome-quick {
+  display: flex;
+  gap: $space-2;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.quick-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: $space-1;
+  padding: $space-2 $space-3;
+  border: 1px solid var(--glass-border);
+  border-radius: $radius-md;
+  background: var(--glass-bg);
+  backdrop-filter: blur(12px) saturate(150%);
+  -webkit-backdrop-filter: blur(12px) saturate(150%);
+  color: var(--text-secondary);
+  font-size: $fs-xs;
+  cursor: pointer;
+
+  &:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+}
+
+.preview-banner {
+  font-size: $fs-xs;
+  color: var(--warning);
+}
+
+/* 业务类型弹窗：说明文字与下拉之间留白 */
+.type-choice-hint {
+  margin-bottom: $space-3;
+  font-size: $fs-xs;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+</style>

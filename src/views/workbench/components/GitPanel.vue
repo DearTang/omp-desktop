@@ -1,0 +1,1030 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
+import { useLocale } from '@/composables/useLocale'
+import {
+  MyButton,
+  MyCheckbox,
+  MyDialog,
+  MyIcon,
+  MyInput,
+  MyResultState,
+  MyTextArea,
+  confirmDialog,
+  toast,
+} from '@/components/MyUI'
+import {
+  gitBranchChanges,
+  gitBranches,
+  gitCommit,
+  gitCreateBranch,
+  gitDiff,
+  gitDiscard,
+  gitLog,
+  gitPull,
+  gitPush,
+  gitStage,
+  gitStatus,
+  gitSwitchBranch,
+  ompCommitGenerate,
+} from '@/api/omp/commands'
+import type {
+  GitBranchEntry,
+  GitChangeSection,
+  GitCommandOutput,
+  GitDiffResult,
+  GitFileChange,
+  GitLogEntry,
+  GitStatus,
+} from '@/api/omp/types'
+import { formatRelativeTime } from '@/utils/format'
+import GitDiffView from './GitDiffView.vue'
+import GitCommitGraph from './GitCommitGraph.vue'
+
+/**
+ * preselectPath：打开后要定位并展开的文件（来自工具卡上的路径按钮）。
+ * 非空时面板自动切到「变更」页并展开该文件的 diff；文件不在变更列表里
+ * （已被提交、或已被回滚）会提示一句——静默什么都不发生最让人以为功能坏了。
+ */
+const props = defineProps<{ modelValue: boolean; workspace: string; preselectPath?: string }>()
+const emit = defineEmits<{ 'update:modelValue': [open: boolean] }>()
+const { t } = useLocale()
+
+const open = computed(() => props.modelValue)
+const tab = ref<'changes' | 'branches' | 'history'>('changes')
+
+const loading = ref(false)
+const error = ref('')
+const status = ref<GitStatus | null>(null)
+const branches = ref<GitBranchEntry[]>([])
+const commits = ref<GitLogEntry[]>([])
+const historyHasMore = ref(false)
+const historyLoading = ref(false)
+const branchChanges = ref<GitFileChange[]>([])
+const branchChangesError = ref('')
+const branchChangesLoaded = ref(false)
+
+const commitMessage = ref('')
+const includeUnstaged = ref(false)
+const pushAfterCommit = ref(false)
+const committing = ref(false)
+/** omp commit --dry-run 在跑：要读全量 diff 再让模型写，秒级到分钟级都可能 */
+const messageGenerating = ref(false)
+const pulling = ref(false)
+const pushing = ref(false)
+const busyPath = ref('')
+
+const expanded = ref<string[]>([])
+const diffs = ref<Record<string, GitDiffResult | null>>({})
+const diffErrors = ref<Record<string, string>>({})
+const diffLoadingKey = ref('')
+
+const branchDialogOpen = ref(false)
+const branchName = ref('')
+const branchCreating = ref(false)
+
+/** 面板打开时的轮询间隔：agent 一直在写文件，静态列表几秒就过期。
+ *  不用 fs.watch：写入根本碰不到 .git 元数据，watch 工作区在 Windows 上
+ *  又要处理海量事件，20s 轮询的成本可以忽略。 */
+const AUTO_REFRESH_MS = 20_000
+
+/** 拉取代数：面板常驻且刷新入口多，迟到的响应必须丢弃而不是覆盖新状态 */
+let generation = 0
+let refreshTimer: ReturnType<typeof setInterval> | null = null
+
+const SECTION_ORDER: GitChangeSection[] = ['conflicted', 'staged', 'unstaged', 'untracked']
+const SECTION_KEY: Record<GitChangeSection, string> = {
+  conflicted: 'omp.gitSectionConflicted',
+  staged: 'omp.gitSectionStaged',
+  unstaged: 'omp.gitSectionUnstaged',
+  untracked: 'omp.gitSectionUntracked',
+  branch: 'omp.gitSectionBranch',
+}
+const KIND_CLASS: Record<GitFileChange['kind'], string> = {
+  modified: 'is-modified',
+  added: 'is-added',
+  deleted: 'is-deleted',
+  renamed: 'is-renamed',
+}
+
+const usable = computed(() => !!props.workspace && !!status.value?.isRepository && !!status.value?.gitAvailable)
+
+const sections = computed(() => {
+  const all = status.value?.changes ?? []
+  return SECTION_ORDER.map((id) => ({
+    id,
+    label: t(SECTION_KEY[id]),
+    changes: all.filter((change) => change.section === id),
+  })).filter((group) => group.changes.length > 0)
+})
+
+const stagedPaths = computed(() =>
+  (status.value?.changes ?? []).filter((change) => change.section === 'staged').map((change) => change.path),
+)
+const unstageablePaths = computed(() =>
+  (status.value?.changes ?? [])
+    .filter((change) => change.section === 'unstaged' || change.section === 'untracked')
+    .map((change) => change.path),
+)
+const canCommit = computed(
+  () => !!status.value?.identityConfigured && !committing.value && commitMessage.value.trim().length > 0,
+)
+/** detached HEAD 没有可推的分支，提前禁用而不是让 git 拒绝 */
+const canPush = computed(() => usable.value && !status.value?.detached && !pushing.value)
+
+function messageOf(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause)
+}
+
+function fail(cause: unknown): void {
+  toast(t('omp.gitActionFailed', { reason: messageOf(cause) }), { type: 'error' })
+}
+
+/** 写操作后把 git 的原话交给用户：git 的报错比任何自造文案都有信息量 */
+function reportMutation(result: GitCommandOutput): boolean {
+  if (result.ok) return true
+  toast(t('omp.gitActionFailed', { reason: result.output || `退出码 ${result.exitCode ?? '未知'}` }), {
+    type: 'error',
+  })
+  return false
+}
+
+async function refresh(invalidateDiffs = false): Promise<void> {
+  if (!props.workspace) {
+    status.value = null
+    return
+  }
+  const current = ++generation
+  loading.value = true
+  error.value = ''
+  try {
+    const next = await gitStatus(props.workspace)
+    if (current !== generation) return
+    status.value = next
+    // 工作区变了，已展开的 diff 全部作废；只有写操作才需要，轮询刷新不该打断阅读
+    if (invalidateDiffs) {
+      diffs.value = {}
+      diffErrors.value = {}
+    }
+  } catch (cause) {
+    if (current !== generation) return
+    error.value = messageOf(cause)
+    status.value = null
+  } finally {
+    if (current === generation) loading.value = false
+  }
+}
+
+/** 当前 tab 才拉对应数据：三个 tab 一起请求会让打开面板变成一堆 git 进程 */
+async function loadTab(force = false): Promise<void> {
+  if (!usable.value) return
+  if (tab.value === 'branches' && (force || !branches.value.length)) {
+    const current = generation
+    try {
+      const next = await gitBranches(props.workspace)
+      // 迟到的旧工作区响应必须丢弃：面板开着切工作区时，旧仓库的分支列表
+      // 覆盖新面板（refresh/loadHistory 已有同款守卫，这里漏了）
+      if (current !== generation) return
+      branches.value = next
+    } catch (cause) {
+      if (current === generation) fail(cause)
+    }
+  }
+  if (tab.value === 'history' && (force || !commits.value.length)) {
+    await loadHistory(true)
+  }
+  if (tab.value === 'changes' && (force || !branchChangesLoaded.value)) {
+    await loadBranchChanges()
+  }
+}
+
+async function loadBranchChanges(): Promise<void> {
+  if (!props.workspace) return
+  const current = generation
+  branchChangesError.value = ''
+  if (!status.value?.upstream) {
+    branchChanges.value = []
+    branchChangesLoaded.value = true
+    return
+  }
+  try {
+    const next = await gitBranchChanges(props.workspace)
+    if (current !== generation) return
+    branchChanges.value = next
+  } catch (cause) {
+    if (current !== generation) return
+    // 没有上游 / 首次提交等都属于正常情况，不弹 toast，只是不显示这个区段
+    branchChanges.value = []
+    branchChangesError.value = messageOf(cause)
+  } finally {
+    if (current === generation) branchChangesLoaded.value = true
+  }
+}
+
+async function loadHistory(reset: boolean): Promise<void> {
+  if (!props.workspace || historyLoading.value) return
+  const current = generation
+  historyLoading.value = true
+  try {
+    const page = await gitLog(props.workspace, reset ? 0 : commits.value.length, 50)
+    if (current !== generation) return
+    commits.value = reset ? page.commits : [...commits.value, ...page.commits]
+    historyHasMore.value = page.hasMore
+  } catch (cause) {
+    if (current !== generation) return
+    fail(cause)
+  } finally {
+    if (current === generation) historyLoading.value = false
+  }
+}
+
+async function mutate(run: () => Promise<GitCommandOutput>): Promise<boolean> {
+  try {
+    const result = await run()
+    if (!reportMutation(result)) return false
+    await refresh(true)
+    if (tab.value === 'branches') {
+      const current = generation
+      const next = await gitBranches(props.workspace)
+      if (current === generation) branches.value = next
+    }
+    if (tab.value === 'history') await loadHistory(true)
+    if (tab.value === 'changes') await loadBranchChanges()
+    return true
+  } catch (cause) {
+    fail(cause)
+    return false
+  }
+}
+
+async function setStaged(paths: string[], staged: boolean): Promise<void> {
+  if (!paths.length || busyPath.value) return
+  busyPath.value = paths[0] ?? ''
+  try {
+    await mutate(() => gitStage(props.workspace, paths, staged))
+  } finally {
+    busyPath.value = ''
+  }
+}
+
+/** 丢弃是破坏性操作：必须先确认，且把「不可撤销」和范围说清楚 */
+async function discard(group: { id: GitChangeSection; changes: GitFileChange[] }): Promise<void> {
+  if (busyPath.value || !group.changes.length) return
+  const untracked = group.id === 'untracked'
+  const confirmed = await confirmDialog({
+    title: untracked ? t('omp.gitDiscardUntrackedTitle') : t('omp.gitDiscardTitle'),
+    message: t('omp.gitDiscardConfirm', {
+      n: group.changes.length,
+      files: group.changes.slice(0, 3).map((change) => change.path).join('、'),
+    }),
+    type: 'warning',
+  })
+  if (!confirmed) return
+
+  busyPath.value = 'discard'
+  try {
+    await mutate(() => gitDiscard(props.workspace, group.changes.map((change) => change.path), untracked))
+  } finally {
+    busyPath.value = ''
+  }
+}
+
+async function commit(): Promise<void> {
+  if (committing.value) return
+  if (!status.value?.identityConfigured) {
+    toast(t('omp.gitIdentityMissing'), { type: 'error' })
+    return
+  }
+  if (!stagedPaths.value.length) {
+    toast(t('omp.gitCommitNothingStaged'), { type: 'error' })
+    return
+  }
+  const message = commitMessage.value.trim()
+  if (!message) return
+
+  committing.value = true
+  try {
+    // 勾了「一并提交」才动 index：默认不替用户暂存任何东西
+    if (includeUnstaged.value && unstageablePaths.value.length) {
+      const staged = await gitStage(props.workspace, unstageablePaths.value, true)
+      if (!reportMutation(staged)) return
+    }
+    const result = await gitCommit(props.workspace, message)
+    if (!reportMutation(result)) return
+    commitMessage.value = ''
+    includeUnstaged.value = false
+    toast(t('omp.gitCommitSuccess'))
+    await refresh(true)
+    if (tab.value === 'history') await loadHistory(true)
+    if (tab.value === 'changes') await loadBranchChanges()
+    if (pushAfterCommit.value) await doPush()
+    else pushAfterCommit.value = false
+  } catch (cause) {
+    fail(cause)
+  } finally {
+    committing.value = false
+  }
+}
+
+/**
+ * 从 `omp commit --dry-run` 的输出里抽出提交信息正文。
+ *
+ * 实测（v18.12.2）输出不是干净的 commit message，而是**混合流**：进度行、工具名、
+ * agent 自述、changelog 应用回显，最后才是正文计划：
+ * ```
+ * ● Resolving model...
+ * No staged changes detected, staging all changes...
+ *   └─ glm-5.3-flash
+ * ● Starting commit agent...
+ *   GitFileDiff
+ *   ⎿ files: RELEASE_NOTES_STAGING.md, src-tauri/src/lib.rs
+ * ● agent finished (8 messages, 8 tools)
+ * ● Applying changelog entries...
+ *   ├─ Applying entries for F:\repo\CHANGELOG.md…
+ *   └─ (no changes)
+ *
+ * Split commit plan (dry run):
+ * Commit 1:
+ * fix(skill-security): …
+ *
+ * - …
+ * Changes: src-tauri/src/skill_security.rs (all)
+ * ```
+ * 整段塞进提交框等于让用户自己删十几行垃圾，所以取**最后一行进度/工具回显之后**的全文。
+ *
+ * shortcut: 靠行前缀启发式抽取。两个已知残留：omp 自己的小标题（如
+ * 「Split commit plan (dry run):」）和各 commit 末尾的 `Changes: …` 文件清单会一起带进来。
+ * 它们在正文之外，用户在框里删掉即可。
+ */
+function extractCommitMessage(raw: string): string {
+  const lines = raw.split(/\r?\n/)
+  // 优先按正文起点切：正文首行是常规提交主题（`fix(scope): …`），
+  // 它上面的进度回显一律丢弃。**不能**只看「最后一个噪声行」——正文自身
+  // 也可能命中噪声模式（如 "2 files affected"、行尾 `\S*Git[A-Z]\w*`），
+  // 那会把该行以上的正文整段吞掉。
+  const subject = /^\s*(?:feat|fix|chore|docs|refactor|test|perf|build|ci|style|revert)(?:\([^)]*\))?!?: /
+  const bodyStart = lines.findIndex((line) => subject.test(line))
+  if (bodyStart >= 0) return lines.slice(bodyStart).join('\n').trim()
+  // 没有常规主题（自由格式）时退回「最后一行噪声之后」：此时只能相信
+  // 进度回显都在正文之前，且正文不含噪声模式。
+  const noise = /^\s*(?:[●⎿├└│]|\d+\s*files?\b|\S*Git[A-Z]\w*\s*$)/
+  let lastNoise = -1
+  for (let i = 0; i < lines.length; i += 1) {
+    if (noise.test(lines[i])) lastNoise = i
+  }
+  return lines
+    .slice(lastNoise + 1)
+    .join('\n')
+    .trim()
+}
+
+/**
+ * 用 omp 生成提交信息（`omp commit --dry-run`）。
+ *
+ * 三个刻意为之的约束：
+ * 1. **二次确认**：会调模型产生费用，用户此前没授权这一次调用。
+ * 2. **只填文本框，不自动提交**：Rust 侧恒带 --dry-run，提交与否由用户点。
+ *    已填内容时先问再覆盖——抹掉用户手写的说明是不可逆的信息损失。
+ * 3. **只填抽取出的正文**：`--dry-run` 仍会改 index（实测会把未暂存的改动全部
+ *    stage，`git reset` 可逆），所以按钮文案与确认话术都写明「不提交、可用 git reset 撤销」。
+ */
+async function generateCommitMessage(): Promise<void> {
+  if (messageGenerating.value || !props.workspace) return
+  const hasText = !!commitMessage.value.trim()
+  const confirmed = await confirmDialog({
+    title: t('omp.gitAiGenerateTitle'),
+    message: hasText ? t('omp.gitAiOverwriteConfirm') : t('omp.gitAiGenerateConfirm'),
+    type: 'warning',
+    confirmButtonText: hasText ? t('omp.gitAiOverwriteAction') : t('omp.gitAiGenerateAction'),
+    cancelButtonText: t('common.cancel'),
+  })
+  if (!confirmed) return
+
+  messageGenerating.value = true
+  // 生成可能到分钟级；期间用户继续在输入框里打字是常态。归来时若内容已被改过，
+  // 就不能无条件覆盖——那正是本函数约束 2 说的「抹掉手写说明是不可逆的信息损失」。
+  const before = commitMessage.value
+  try {
+    const result = await ompCommitGenerate(props.workspace)
+    if (!result.ok) {
+      toast(`${t('omp.gitAiGenerateFailed')}${result.error}`, { type: 'error' })
+      return
+    }
+    const generated = extractCommitMessage(result.output)
+    if (!generated) {
+      toast(t('omp.gitAiEmpty'), { type: 'error' })
+      return
+    }
+    if (commitMessage.value !== before) {
+      toast(t('omp.gitAiDiscarded'), { type: 'warning' })
+      return
+    }
+    commitMessage.value = generated
+    toast(t('omp.gitAiFilled'))
+  } catch (cause) {
+    fail(cause)
+  } finally {
+    messageGenerating.value = false
+  }
+}
+
+async function doPull(): Promise<void> {
+  if (pulling.value) return
+  pulling.value = true
+  try {
+    const result = await gitPull(props.workspace)
+    if (!reportMutation(result)) return
+    toast(t('omp.gitPullSuccess'))
+    await refresh(true)
+    if (tab.value === 'changes') await loadBranchChanges()
+  } catch (cause) {
+    fail(cause)
+  } finally {
+    pulling.value = false
+  }
+}
+
+async function doPush(): Promise<void> {
+  if (pushing.value) return
+  pushing.value = true
+  try {
+    const result = await gitPush(props.workspace)
+    if (!reportMutation(result)) return
+    toast(t('omp.gitPushSuccess'))
+    await refresh(true)
+  } catch (cause) {
+    fail(cause)
+  } finally {
+    pushing.value = false
+  }
+}
+
+async function switchTo(branch: GitBranchEntry): Promise<void> {
+  if (branch.isCurrent) return
+  // 仓库有未完成的 merge/rebase 时切分支必然留下更烂的状态，直接拦下
+  if (status.value?.operation) {
+    toast(t('omp.gitSwitchBlocked', { name: status.value.operation }), { type: 'error' })
+    return
+  }
+  await mutate(() => gitSwitchBranch(props.workspace, branch.name))
+}
+
+function openBranchDialog(): void {
+  branchName.value = ''
+  branchDialogOpen.value = true
+}
+
+async function createBranch(): Promise<void> {
+  const name = branchName.value.trim()
+  if (!name || branchCreating.value) return
+  branchCreating.value = true
+  try {
+    const result = await gitCreateBranch(props.workspace, name)
+    if (!reportMutation(result)) return
+    branchDialogOpen.value = false
+    branchName.value = ''
+    await refresh(true)
+    branches.value = await gitBranches(props.workspace)
+  } catch (cause) {
+    fail(cause)
+  } finally {
+    branchCreating.value = false
+  }
+}
+
+function diffKey(section: string, path: string): string {
+  return `${section}:${path}`
+}
+
+function isExpanded(section: string, path: string): boolean {
+  return expanded.value.includes(diffKey(section, path))
+}
+
+async function toggleDiff(section: GitChangeSection, path: string): Promise<void> {
+  const key = diffKey(section, path)
+  const next = expanded.value.includes(key)
+    ? expanded.value.filter((item) => item !== key)
+    : [...expanded.value, key]
+  expanded.value = next
+  if (next.length === 0 || diffs.value[key] !== undefined) return
+  diffLoadingKey.value = key
+  try {
+    const result = await gitDiff(props.workspace, path, section)
+    diffs.value = { ...diffs.value, [key]: result }
+    diffErrors.value = { ...diffErrors.value, [key]: '' }
+  } catch (cause) {
+    diffErrors.value = { ...diffErrors.value, [key]: messageOf(cause) }
+  } finally {
+    if (diffLoadingKey.value === key) diffLoadingKey.value = ''
+  }
+}
+
+/**
+ * 把工具参数里的路径归一到「仓库相对」形态。
+ *
+ * 工具参数常是绝对路径（`F:/proj/src/a.ts`），而 git status 给的一律是仓库相对
+ * （`src/a.ts`）——只统一分隔符的话，绝对路径永远匹配不上，用户点「看这个文件」
+ * 只会拿到一句「当前没有未提交的改动」。
+ */
+function toRepoRelative(path: string): string {
+  const normalized = path.replaceAll('\\', '/').replace(/\/+$/, '')
+  const root = props.workspace.replaceAll('\\', '/').replace(/\/+$/, '')
+  if (!root) return normalized
+  // 大小写不敏感：Windows 盘符与路径段大小写常与 git 记录的不一致
+  const lower = normalized.toLowerCase()
+  const rootLower = root.toLowerCase()
+  if (lower === rootLower) return ''
+  if (lower.startsWith(`${rootLower}/`)) return normalized.slice(root.length + 1)
+  return normalized
+}
+
+/**
+ * 定位并展开 preselectPath 指向的文件。
+ *
+ * 必须在 status 就绪之后调用：变更分组与 section 都来自 git status 的结果，
+ * 拿不到就无从判断这个文件在哪一段（staged / unstaged / untracked）。
+ * 定位不到时提示一句而不是静默返回——用户点了「看这个文件」却毫无反应，
+ * 会直接判定整个功能坏了。
+ */
+async function applyPreselect(): Promise<void> {
+  const wanted = props.preselectPath?.trim()
+  if (!wanted || !status.value) return
+  const target = toRepoRelative(wanted)
+  const match = (status.value.changes ?? []).find((change) => toRepoRelative(change.path) === target)
+  if (!match) {
+    toast(t('omp.gitPreselectMissing', { path: target }), { type: 'info' })
+    return
+  }
+  tab.value = 'changes'
+  // toggleDiff 是「切换」语义：目标已经展开时再点会把用户想看的那一份收起来。
+  // 已经展开就直接返回，让定位是幂等的。
+  if (isExpanded(match.section, match.path)) return
+  await toggleDiff(match.section, match.path)
+}
+
+function shortPath(path: string): string {
+  const parts = path.split('/')
+  return parts.length > 2 ? `…/${parts.slice(-2).join('/')}` : path
+}
+
+function startAutoRefresh(): void {
+  stopAutoRefresh()
+  refreshTimer = setInterval(() => {
+    // 只在面板可见时拉：后台开着面板白跑 git，agent 正在批量写文件时尤其吵
+    if (!document.hidden) void refresh()
+  }, AUTO_REFRESH_MS)
+}
+
+function stopAutoRefresh(): void {
+  if (refreshTimer !== null) {
+    clearInterval(refreshTimer)
+    refreshTimer = null
+  }
+}
+
+function onFocus(): void {
+  if (open.value && !document.hidden) void refresh()
+}
+
+watch(
+  () => props.modelValue,
+  async (value) => {
+    if (value) {
+      await refresh()
+      // 定位必须在 refresh 之后（要读 status.changes 定 section）、loadTab 之前
+      await applyPreselect()
+      void loadTab()
+      startAutoRefresh()
+      window.addEventListener('focus', onFocus)
+    } else {
+      generation += 1
+      // 世代变了，loadHistory 的 finally 不会回来复位；这里必须手动解锁，
+      // 否则下次打开面板时 historyLoading 仍是 true，被首行守卫挡成永久加载中
+      historyLoading.value = false
+      stopAutoRefresh()
+      window.removeEventListener('focus', onFocus)
+    }
+  },
+  { immediate: true },
+)
+
+/**
+ * 面板**已经开着**时又点了一个工具卡路径：modelValue 没变，上面那个 watcher 不会跑，
+ * 新路径就永远不会被定位（界面看着像点了没反应）。这里补一次。
+ *
+ * 只在面板可见时处理：面板关着时 preselectPath 的写入属于「下次打开要定位的目标」，
+ * 打开那一刻由上面的 watcher 负责，这里抢跑会白拉一次 git status。
+ */
+watch(
+  () => props.preselectPath,
+  async () => {
+    if (!props.modelValue) return
+    await refresh()
+    await applyPreselect()
+  },
+)
+
+watch(tab, () => void loadTab())
+
+watch(
+  () => props.workspace,
+  () => {
+    generation += 1
+    historyLoading.value = false
+    status.value = null
+    branches.value = []
+    commits.value = []
+    branchChanges.value = []
+    branchChangesError.value = ''
+    branchChangesLoaded.value = false
+    historyHasMore.value = false
+    error.value = ''
+    expanded.value = []
+    diffs.value = {}
+    diffErrors.value = {}
+    if (open.value) {
+      void refresh(true).then(() => loadTab())
+    }
+  },
+)
+
+/** 收尾：停轮询 + 摘 focus 监听 + 作废在途请求的世代。
+ *
+ * 必须在 onDeactivated 也调一次：工作台被 <keep-alive> 缓存，切到设置页只触发失活、
+ * 不触发卸载，只挂 onBeforeUnmount 的话 20s 一次的 git status 轮询会一路空跑到
+ * 缓存被 LRU 淘汰（onActivated 那边已经会重新 startAutoRefresh）。
+ */
+function teardown(): void {
+  generation += 1
+  historyLoading.value = false
+  stopAutoRefresh()
+  window.removeEventListener('focus', onFocus)
+}
+
+onBeforeUnmount(teardown)
+onDeactivated(teardown)
+</script>
+
+<template>
+  <MyDialog
+    :model-value="open"
+    :title="t('omp.gitTitle')"
+    width="min(920px, calc(100vw - 48px))"
+    hide-footer
+    dismissable
+    @update:model-value="emit('update:modelValue', $event)"
+  >
+    <div class="git-panel">
+      <header class="git-toolbar">
+        <div class="git-tabs">
+          <button type="button" :class="{ active: tab === 'changes' }" @click="tab = 'changes'">
+            {{ t('omp.gitTabChanges') }}
+          </button>
+          <button type="button" :class="{ active: tab === 'branches' }" @click="tab = 'branches'">
+            {{ t('omp.gitTabBranches') }}
+          </button>
+          <button type="button" :class="{ active: tab === 'history' }" @click="tab = 'history'">
+            {{ t('omp.gitTabHistory') }}
+          </button>
+        </div>
+        <span class="git-flex" />
+
+        <div v-if="usable" class="git-branch-pill" :title="status?.repoRoot">
+          <MyIcon name="Share" />
+          <span class="git-branch-name">{{ status?.branch || t('omp.gitDetached') }}</span>
+          <span v-if="status?.ahead" class="git-sync is-ahead">{{ t('omp.gitAhead', { n: status.ahead }) }}</span>
+          <span v-if="status?.behind" class="git-sync is-behind">{{ t('omp.gitBehind', { n: status.behind }) }}</span>
+        </div>
+
+        <MyButton size="small" variant="secondary" :disabled="!usable" :loading="pulling" @click="doPull">
+          <MyIcon name="RefreshLeft" />{{ t('omp.gitPull') }}
+        </MyButton>
+        <MyButton
+          size="small"
+          variant="secondary"
+          :disabled="!canPush"
+          :loading="pushing"
+          :title="status?.detached ? t('omp.gitDetached') : ''"
+          @click="doPush"
+        >
+          <MyIcon name="ArrowUp" />{{ t('omp.gitPush') }}
+        </MyButton>
+        <MyButton
+          size="small"
+          variant="ghost"
+          :loading="loading"
+          :disabled="!props.workspace"
+          :title="t('omp.gitRefresh')"
+          @click="refresh(true)"
+        >
+          <MyIcon name="RefreshRight" />
+        </MyButton>
+      </header>
+
+      <p v-if="status?.operation" class="git-operation">
+        <MyIcon name="Warning" />
+        <span>{{ t('omp.gitSwitchBlocked', { name: status.operation }) }}</span>
+      </p>
+
+      <div v-if="!workspace" class="git-state">{{ t('omp.gitNeedWorkspace') }}</div>
+      <div v-else-if="error" class="git-state is-error">{{ error }}</div>
+      <div v-else-if="loading && !status" class="git-state">{{ t('omp.gitLoading') }}</div>
+      <div v-else-if="status && !status.gitAvailable" class="git-state is-error">
+        {{ t('omp.gitUnavailable') }}
+      </div>
+      <div v-else-if="status && !status.isRepository" class="git-state">
+        {{ t('omp.gitNotRepository') }}
+      </div>
+
+      <template v-else-if="status">
+        <!-- 变更 -->
+        <div v-if="tab === 'changes'" class="git-body">
+          <div class="git-changes">
+            <MyResultState
+              v-if="!sections.length && !branchChanges.length"
+              type="empty"
+              :title="t('omp.gitNoChanges')"
+              compact
+            />
+            <section v-for="group in sections" :key="group.id" class="git-group">
+              <header class="git-group-head">
+                <span class="git-group-label">{{ group.label }}</span>
+                <span class="git-group-count">{{ group.changes.length }}</span>
+                <span class="git-flex" />
+                <MyButton
+                  v-if="group.id === 'staged' || group.id === 'unstaged' || group.id === 'untracked'"
+                  size="small"
+                  variant="ghost"
+                  :disabled="!!busyPath"
+                  @click="setStaged(group.changes.map((item) => item.path), group.id !== 'staged')"
+                >
+                  {{ group.id === 'staged' ? t('omp.gitUnstageAll') : t('omp.gitStageAll') }}
+                </MyButton>
+                <MyButton
+                  v-if="group.id !== 'conflicted'"
+                  size="small"
+                  variant="ghost-danger"
+                  :disabled="!!busyPath"
+                  @click="discard(group)"
+                >
+                  {{ t('omp.gitDiscard') }}
+                </MyButton>
+              </header>
+              <div v-for="change in group.changes" :key="`${change.section}:${change.path}`" class="git-change">
+                <button
+                  type="button"
+                  class="git-change-main"
+                  :aria-expanded="isExpanded(change.section, change.path)"
+                  @click="toggleDiff(change.section, change.path)"
+                >
+                  <MyIcon
+                    :name="isExpanded(change.section, change.path) ? 'ArrowDown' : 'ArrowRight'"
+                    class="git-chevron"
+                  />
+                  <span class="git-kind" :class="KIND_CLASS[change.kind]">
+                    {{ change.kind.charAt(0).toUpperCase() }}
+                  </span>
+                  <span class="git-path" :title="change.path">
+                    <template v-if="change.originalPath">{{ change.originalPath }} → </template>{{ shortPath(change.path) }}
+                  </span>
+                  <span class="git-stats">
+                    <span v-if="change.added" class="is-added">+{{ change.added }}</span>
+                    <span v-if="change.removed" class="is-removed">-{{ change.removed }}</span>
+                  </span>
+                </button>
+                <MyButton
+                  v-if="change.section !== 'conflicted'"
+                  size="small"
+                  variant="ghost"
+                  :disabled="!!busyPath"
+                  @click="setStaged([change.path], change.section !== 'staged')"
+                >
+                  {{ change.section === 'staged' ? t('omp.gitUnstage') : t('omp.gitStage') }}
+                </MyButton>
+                <GitDiffView
+                  v-if="isExpanded(change.section, change.path)"
+                  class="git-change-diff"
+                  :loading="diffLoadingKey === diffKey(change.section, change.path)"
+                  :diff="diffs[diffKey(change.section, change.path)] ?? null"
+                  :error="diffErrors[diffKey(change.section, change.path)] ?? ''"
+                />
+              </div>
+            </section>
+
+            <section v-if="branchChanges.length" class="git-group">
+              <header class="git-group-head">
+                <span class="git-group-label">
+                  {{ t('omp.gitCompareUpstream', { name: status.upstream ?? '' }) }}
+                </span>
+                <span class="git-group-count">{{ branchChanges.length }}</span>
+              </header>
+              <div
+                v-for="change in branchChanges"
+                :key="`branch:${change.path}`"
+                class="git-change"
+              >
+                <button
+                  type="button"
+                  class="git-change-main"
+                  :aria-expanded="isExpanded('branch', change.path)"
+                  @click="toggleDiff('branch', change.path)"
+                >
+                  <MyIcon
+                    :name="isExpanded('branch', change.path) ? 'ArrowDown' : 'ArrowRight'"
+                    class="git-chevron"
+                  />
+                  <span class="git-kind" :class="KIND_CLASS[change.kind]">
+                    {{ change.kind.charAt(0).toUpperCase() }}
+                  </span>
+                  <span class="git-path" :title="change.path">{{ shortPath(change.path) }}</span>
+                  <span class="git-stats">
+                    <span v-if="change.added" class="is-added">+{{ change.added }}</span>
+                    <span v-if="change.removed" class="is-removed">-{{ change.removed }}</span>
+                  </span>
+                </button>
+                <GitDiffView
+                  v-if="isExpanded('branch', change.path)"
+                  class="git-change-diff"
+                  :loading="diffLoadingKey === diffKey('branch', change.path)"
+                  :diff="diffs[diffKey('branch', change.path)] ?? null"
+                  :error="diffErrors[diffKey('branch', change.path)] ?? ''"
+                />
+              </div>
+            </section>
+          </div>
+
+          <div class="git-commit">
+            <p v-if="!status.identityConfigured" class="git-hint is-error">{{ t('omp.gitIdentityMissing') }}</p>
+            <div class="git-commit-input">
+              <MyTextArea
+                v-model="commitMessage"
+                :rows="4"
+                resize="vertical"
+                :placeholder="t('omp.gitCommitMessagePlaceholder')"
+              />
+              <!--
+                放在输入框内而非提交按钮旁：它是「填内容」的辅助，不是「提交」的
+                另一条路径。按下后文本出现在框里，用户看得见、改得动、也能一键清掉。
+              -->
+              <MyButton
+                class="git-commit-ai"
+                size="small"
+                variant="secondary"
+                :disabled="!usable"
+                :loading="messageGenerating"
+                :title="messageGenerating ? t('omp.gitAiGenerating') : ''"
+                @click="generateCommitMessage"
+              >
+                <MyIcon name="MagicStick" />{{ t('omp.gitAiGenerate') }}
+              </MyButton>
+              <!--
+                loading 只转圈不说时长，用户会以为卡死。实测大改动要跑近十分钟，
+                这行提示把量级说清楚。
+              -->
+              <p v-if="messageGenerating" class="git-commit-ai-running">{{ t('omp.gitAiGenerating') }}</p>
+            </div>
+            <div class="git-commit-actions">
+              <MyCheckbox v-model="includeUnstaged" size="small">
+                {{ t('omp.gitIncludeUnstaged') }}
+              </MyCheckbox>
+              <MyCheckbox v-if="canPush" v-model="pushAfterCommit" size="small">
+                {{ t('omp.gitPushAfterCommit') }}
+              </MyCheckbox>
+              <span class="git-flex" />
+              <MyButton variant="primary" :disabled="!canCommit" :loading="committing" @click="commit">
+                {{ t('omp.gitCommit') }}
+              </MyButton>
+            </div>
+          </div>
+        </div>
+
+        <!-- 分支 -->
+        <div v-else-if="tab === 'branches'" class="git-body">
+          <div class="git-toolbar">
+            <span class="git-flex" />
+            <MyButton size="small" variant="secondary" @click="openBranchDialog">
+              <MyIcon name="Plus" />{{ t('omp.gitCreateBranch') }}
+            </MyButton>
+          </div>
+          <div class="git-list">
+            <MyResultState v-if="!branches.length" type="empty" :title="t('omp.gitTabBranches')" compact />
+            <button
+              v-for="branch in branches"
+              :key="branch.name"
+              type="button"
+              class="git-list-item"
+              :class="{ active: branch.isCurrent }"
+              :disabled="busyPath === branch.name"
+              @click="switchTo(branch)"
+            >
+              <MyIcon name="Share" />
+              <span class="git-list-title">{{ branch.name }}</span>
+              <span v-if="branch.isCurrent" class="git-badge">{{ t('omp.gitCurrentBranch') }}</span>
+              <span class="git-flex" />
+              <span v-if="branch.upstream" class="git-list-meta">{{ branch.upstream }}</span>
+              <span v-if="branch.timestamp" class="git-list-meta">
+                {{ formatRelativeTime(branch.timestamp * 1000) }}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <!-- 历史 -->
+        <div v-else class="git-history">
+          <GitCommitGraph
+            :workspace="workspace"
+            :commits="commits"
+            :loading="historyLoading"
+          />
+          <MyButton
+            v-if="historyHasMore"
+            size="small"
+            variant="secondary"
+            :loading="historyLoading"
+            @click="loadHistory(false)"
+          >
+            {{ t('omp.gitLoadMore') }}
+          </MyButton>
+        </div>
+      </template>
+    </div>
+
+    <MyDialog
+      :model-value="branchDialogOpen"
+      :title="t('omp.gitCreateBranch')"
+      width="440px"
+      :confirm-text="t('omp.gitCreateBranch')"
+      :cancel-text="t('omp.workflowCancel')"
+      :confirm-loading="branchCreating"
+      @update:model-value="branchDialogOpen = $event"
+      @confirm="createBranch"
+    >
+      <div class="git-branch-form">
+        <label>
+          <span>{{ t('omp.gitBranchName') }}</span>
+          <MyInput
+            v-model="branchName"
+            :placeholder="t('omp.gitBranchNamePlaceholder')"
+            @keyup.enter="createBranch"
+          />
+        </label>
+        <p class="git-hint">{{ t('omp.gitCreateBranchFrom') }}</p>
+      </div>
+    </MyDialog>
+  </MyDialog>
+</template>
+
+<style scoped lang="scss">
+.git-panel { display: flex; flex-direction: column; gap: 12px; min-height: min(560px, calc(100vh - 200px)); max-height: calc(100vh - 200px); }
+.git-toolbar { display: flex; align-items: center; gap: 8px; }
+.git-tabs { display: flex; gap: 4px; padding: 3px; border: 1px solid var(--border-base); border-radius: $radius-md; }
+.git-tabs button { border: 0; background: transparent; color: var(--text-secondary); padding: 6px 12px; border-radius: calc($radius-md - 2px); cursor: pointer; }
+.git-tabs button.active { color: var(--text-primary); background: var(--bg-elevated); box-shadow: var(--shadow-sm); }
+.git-flex { flex: 1; }
+.git-branch-pill { display: flex; align-items: center; gap: 6px; max-width: 300px; padding: 4px 10px; border: 1px solid var(--border-base); border-radius: 999px; background: var(--bg-surface); font-size: $fs-sm; }
+.git-branch-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.git-sync { font-size: $fs-xs; }
+.git-sync.is-ahead { color: var(--success); }
+.git-sync.is-behind { color: var(--danger); }
+.git-operation { display: flex; align-items: center; gap: 6px; margin: 0; padding: 8px 10px; border: 1px solid var(--border-base); border-radius: $radius-md; background: var(--bg-surface); color: var(--text-secondary); font-size: $fs-sm; }
+.git-state { min-height: 240px; display: grid; place-items: center; color: var(--text-secondary); }
+.git-state.is-error { color: var(--danger); }
+.git-body { display: flex; flex-direction: column; gap: 12px; min-height: 0; flex: 1; }
+.git-changes { flex: 1; min-height: 0; overflow: auto; border: 1px solid var(--border-base); border-radius: $radius-lg; }
+.git-group-head { display: flex; align-items: center; gap: 8px; position: sticky; top: 0; z-index: 1; padding: 8px 10px; background: var(--bg-surface); border-bottom: 1px solid var(--border-base); }
+.git-group-label { font-weight: 600; font-size: $fs-sm; }
+.git-group-count { color: var(--text-tertiary); font-size: $fs-xs; }
+.git-change { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 7px 10px; border-bottom: 1px solid var(--border-base); }
+.git-change:last-child { border-bottom: 0; }
+.git-change-main { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; border: 0; background: transparent; color: inherit; text-align: left; cursor: pointer; }
+.git-chevron { flex: none; color: var(--text-tertiary); }
+.git-kind { width: 18px; height: 18px; display: grid; place-items: center; flex: none; border-radius: $radius-sm; font: 600 10px/1 var(--font-mono); }
+.git-kind.is-modified { color: var(--warning); background: color-mix(in srgb, var(--warning) 16%, transparent); }
+.git-kind.is-added { color: var(--success); background: color-mix(in srgb, var(--success) 16%, transparent); }
+.git-kind.is-deleted { color: var(--danger); background: color-mix(in srgb, var(--danger) 16%, transparent); }
+.git-kind.is-renamed { color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.git-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: $fs-sm var(--font-mono); }
+.git-stats { display: flex; gap: 6px; margin-left: auto; font: $fs-xs var(--font-mono); }
+.git-stats .is-added { color: var(--success); }
+.git-stats .is-removed { color: var(--danger); }
+.git-change-diff { flex-basis: 100%; }
+.git-commit { display: grid; gap: 8px; }
+.git-commit-input { position: relative; display: flex; flex-direction: column; gap: 6px; }
+/* 生成按钮靠右下方，浮在输入框留白的角上：它是辅助动作，不该跟主提交按钮抢注意力 */
+.git-commit-ai { align-self: flex-end; }
+.git-commit-ai-running { margin: 0; color: var(--text-tertiary); font-size: $fs-xs; }
+.git-commit-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.git-hint { margin: 0; color: var(--text-tertiary); font-size: $fs-xs; }
+.git-hint.is-error { color: var(--danger); }
+.git-list { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 2px; }
+.git-list-item { display: flex; align-items: center; gap: 8px; width: 100%; padding: 9px 10px; border: 1px solid transparent; border-radius: $radius-md; background: transparent; color: var(--text-primary); text-align: left; cursor: pointer; }
+.git-list-item:hover { background: var(--surface-translucent-hover); }
+.git-list-item.active { background: var(--bg-elevated); border-color: var(--accent); }
+.git-list-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.git-list-meta { color: var(--text-tertiary); font-size: $fs-xs; white-space: nowrap; }
+.git-badge { flex: none; padding: 1px 6px; border-radius: 999px; background: var(--bg-elevated); border: 1px solid var(--border-base); color: var(--text-secondary); font-size: $fs-xs; }
+.git-history { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 8px; }
+.git-history > button { align-self: center; }
+.git-branch-form { display: grid; gap: 10px; }
+.git-branch-form label { display: grid; gap: 6px; }
+.git-branch-form label > span { color: var(--text-secondary); font-size: $fs-sm; }
+</style>

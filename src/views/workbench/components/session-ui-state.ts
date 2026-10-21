@@ -1,0 +1,121 @@
+/**
+ * 会话窗口的显示状态存储：面板开合、任务面板折叠等，按 tabId 隔离。
+ *
+ * 工作台是单组件实例 + 切换 activeSession 的架构，组件内的 ref 天然跨会话共享——
+ * 会话 A 展开任务面板/详情副窗口，切到会话 B 会原样带过去（显示状态串会话）。
+ * 与 composerSnapshots（composer-extras.ts）同一套路：模块级 Map、键 = tabId、
+ * 超限按最久未访问淘汰、closeTask 时 discard。
+ *
+ * 键用 tabId 不用 taskId：taskId 会中途迁移（new-<ts> → omp 文件 id），
+ * 与草稿快照同一理由。显示状态刻意不落盘：进程回收后重开，默认收起才是合理起点。
+ */
+import { computed, reactive, type ComputedRef } from 'vue'
+
+/**
+ * 详情副窗口的 tab：子智能体目录 / 终端输出。
+ * 空串 = 未打开——副窗口整体由它决定显隐（全关即 hide 回主窗口全宽）。
+ *
+ * 「侧问」不在此列：它是往会话发消息的**写操作**，已改为居中对话框
+ * （见 workbench/index.vue），不放进只读的副窗口。
+ */
+export type SideTab = '' | 'agents' | 'terminal'
+export interface SessionUiState {
+  /** 侧问对话框开关 */
+  btwOpen: boolean
+  /** 子智能体控制台开关 */
+  subagentsOpen: boolean
+  /** 会话记忆面板开关 */
+  memoriesOpen: boolean
+  /** 历史问题面板开关 */
+  historyOpen: boolean
+  /** 上下文容量浮层开关 */
+  contextPanelOpen: boolean
+  /** 能力面板（技能 / MCP / 扩展状态）浮层开关 */
+  capabilityPanelOpen: boolean
+  /** 任务面板整体收起 */
+  hudCollapsed: boolean
+  /** 任务面板区块开合：进程 / 终端 / 智能体 */
+  hudProcOpen: boolean
+  hudTerminalOpen: boolean
+  hudAgentsOpen: boolean
+  /** 详情副窗口展开的子智能体详情 */
+  focusedAgentId: string
+  /** 详情副窗口的当前 tab（子智能体 / 终端）；空串表示副窗口关闭 */
+  sideTab: SideTab
+  /** 详情副窗口展开的终端条目（TerminalRun.id） */
+  focusedRunId: string
+  /** 子智能体控制台的选中项 */
+  selectedSubagentId: string
+  /** 历史问题面板的视图 */
+  historyViewMode: 'list' | 'tree'
+  /**
+   * 消息流的「全部展开 / 全部折叠」下压值；null = 各块自己的状态说了算。
+   * 存 null 而非 false：默认不该有任何强制，点过按钮才进入两态。
+   */
+  forceExpanded: boolean | null
+  /** 「只看对话」净屏：工具卡整段不渲染，只留思考与正文（对齐 omp Ctrl+O） */
+  proseOnly: boolean
+}
+
+const MAX_SESSION_UI = 20
+
+function defaults(): SessionUiState {
+  return {
+    btwOpen: false,
+    subagentsOpen: false,
+    memoriesOpen: false,
+    historyOpen: false,
+    contextPanelOpen: false,
+    capabilityPanelOpen: false,
+    hudCollapsed: false,
+    // 进程是这轮的主要叙事默认展开；终端条目最吵默认收起（与 TaskHudPanel 原默认一致）
+    hudProcOpen: true,
+    hudTerminalOpen: false,
+    hudAgentsOpen: true,
+    focusedAgentId: '',
+    sideTab: '',
+    focusedRunId: '',
+    selectedSubagentId: '',
+    historyViewMode: 'list',
+    forceExpanded: null,
+    proseOnly: false,
+  }
+}
+
+const store = new Map<string, SessionUiState>()
+
+/** 无会话（欢迎态）与单组件挂载（测试）的占位：共享一份，不进取缔表 */
+const ORPHAN = reactive(defaults())
+
+function entryFor(key: string): SessionUiState {
+  let entry = store.get(key)
+  if (!entry) {
+    entry = reactive(defaults())
+    store.set(key, entry)
+    if (store.size > MAX_SESSION_UI) {
+      const oldest = store.keys().next().value
+      if (oldest !== undefined) store.delete(oldest)
+    }
+    return entry
+  }
+  // LRU touch：刚被访问的排到队尾
+  store.delete(key)
+  store.set(key, entry)
+  return entry
+}
+
+/**
+ * 当前会话的显示状态。传 tabId 的 getter（保持响应式，切会话时 computed 重算）；
+ * 空 tabId 落到占位对象。
+ */
+export function useSessionUi(tabId: () => string | undefined): ComputedRef<SessionUiState> {
+  return computed(() => {
+    const key = tabId()
+    return key ? entryFor(key) : ORPHAN
+  })
+}
+
+/** 会话关闭时清理（与 discardComposerState 同点调用），防已关会话的显示状态滞留 */
+export function discardSessionUi(tabId: string | undefined): void {
+  if (tabId) store.delete(tabId)
+}

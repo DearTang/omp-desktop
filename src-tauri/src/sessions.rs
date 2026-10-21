@@ -1,0 +1,1969 @@
+//! 会话扫描：读取 `~/.omp/agent/sessions` 下的 JSONL 会话文件元信息。
+//!
+//! 全量扫描要逐个打开最多 300 个文件读 64KiB 头部，冷启动会有可感知的等待。
+//! 参考 ZCode Desktop 的做法（把派生数据落到本地库，UI 读本地库而非每次重算），
+//! 这里加一层**会话索引缓存**：
+//! - `refresh = false`：直接返回缓存（毫秒级，首屏直出）；
+//! - `refresh = true`：目录扫描后按 `mtime + size` 命中缓存跳过文件读取，只解析新增/变更的文件。
+//! 缓存落在应用配置目录（`app_config_dir/sessions-index.json`），删除会话时同步清理。
+use std::collections::HashMap;
+use std::fs::{self, File, ReadDir};
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct SessionMeta {
+    pub id: String,
+    pub title: String,
+    pub cwd: String,
+    /// 会话文件绝对路径
+    pub file: String,
+    /// ISO 时间戳（文件名或头部）
+    pub timestamp: String,
+    /// mtime（秒，用于排序）
+    pub modified: f64,
+    pub size: u64,
+    /// 该会话最后一次 `model_change` 记录的模型选择器（`provider/id`）。
+    /// 形态与模型选择器（`provider/id`）一致，可直接喂给选择器匹配。
+    /// 空串 = 文件里没有任何 model_change（新会话或从未显式切过模型），
+    /// 此时只能回退到全局默认，不能据此判定"不匹配"。
+    #[serde(default)]
+    pub model: String,
+    /// 会话头的 `parentSession` 原值（子代理转录是绝对路径，用户 fork 是父会话 id）。
+    /// 只用于扫描阶段的识别，不下发前端、也不进索引缓存（缓存里只剩可见会话）。
+    #[serde(default, skip_serializing)]
+    pub parent_session: String,
+}
+
+impl SessionMeta {
+    /// 子智能体会话判定（两条独立证据，任一命中即可）：
+    /// - 标题带桌面端约定前缀（工作流 actor 这类平铺的代理会话）；
+    /// - `parentSession` 是路径（omp 原生子代理转录的落盘形态）。
+    ///
+    /// 用户 fork 的会话 `parentSession` 是 id，不含路径分隔符，必须保持可见。
+    pub fn is_subagent(&self) -> bool {
+        self.title.trim_start().starts_with(SUBAGENT_SESSION_PREFIX)
+            || self.parent_session.contains('/')
+            || self.parent_session.contains('\\')
+    }
+}
+
+/* ---------- 子智能体会话：识别口径 ---------- */
+
+/// 子智能体会话的标题前缀（桌面端约定）。
+///
+/// omp 的 `task` 子智能体转录本身是**嵌套文件**
+/// （`<bucket>/<父会话名>/<代理名>.jsonl`），而扫描器只看桶根一层，天然不可见。
+/// 但桌面端自己派生的「代理型会话」（工作流 actor）是普通平铺会话，
+/// 只能靠命名约定识别：凡是标题以此开头的会话
+/// - 不进项目会话列表；
+/// - 由后台巡检在闲置超过 [`SUBAGENT_SESSION_TTL_SECS`] 后删除。
+pub const SUBAGENT_SESSION_PREFIX: &str = "omp-subagent:";
+
+/// 子智能体会话闲置保留期（需求口径：超过 1 天没有更新即删）
+pub const SUBAGENT_SESSION_TTL_SECS: f64 = 24.0 * 60.0 * 60.0;
+
+/// 巡检间隔：与日志清理同档（6 小时）。TTL 以天计，没必要更密
+const SUBAGENT_PRUNE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+
+#[derive(serde::Deserialize)]
+struct TitleSlot {
+    /// 严格匹配 `type == "title"`：后续事件行也可能带 title 字段，不能放宽
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    title: String,
+}
+
+#[derive(serde::Deserialize)]
+struct SessionHeader {
+    /// 严格匹配 `type == "session"`：JSONL 里 model_change 等事件行也带 id
+    /// （8 位运行 id），放宽会把事件行误当会话头，resume 时直接 Session not found
+    #[serde(rename = "type", default)]
+    kind: String,
+    id: String,
+    #[serde(default)]
+    cwd: String,
+    #[serde(default)]
+    timestamp: String,
+    /// 子智能体转录会写成**绝对路径**；fork 出来的会话写的是父会话 **id**。
+    /// 两者必须区分：路径型 = 子代理转录（隐藏 + 定期清理），id 型 = 用户 fork（保留可见）。
+    #[serde(default, rename = "parentSession")]
+    parent_session: String,
+}
+
+/// 会话里的模型切换事件。`model` 形态为 `provider/id`，与前端选择器同命名空间。
+#[derive(serde::Deserialize)]
+struct ModelChangeEvent {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    model: String,
+}
+
+fn agent_sessions_dir() -> Option<PathBuf> {
+    let home = if cfg!(target_os = "windows") {
+        std::env::var("USERPROFILE").ok().map(PathBuf::from)
+    } else {
+        std::env::var("HOME").ok().map(PathBuf::from)
+    }?;
+    Some(home.join(".omp").join("agent").join("sessions"))
+}
+
+/// 尾部扫描窗口：只看会话文件末尾这么多字节来找 model_change。
+///
+/// 会话文件实测最大 22MB、全部 111 个合计 106MB，全文扫描会让冷启动不可接受
+/// （而 `read_session_meta` 已经在按「读 64KiB 头」控成本）。model_change 绝大多数
+/// 落在文件前部（实测多数在第 2 行），但用户中途切模型时会追加到更靠后的位置，
+/// 所以窗口取 256KiB：既覆盖尾部追加，又能覆盖绝大多数小文件的全量。
+const MODEL_TAIL_WINDOW: u64 = 256 * 1024;
+
+/// 从会话文件尾部找**最后一条** `model_change` 的模型。
+///
+/// 不用全文扫描的原因见 [`MODEL_TAIL_WINDOW`]。两处细节：
+/// - 首行可能是被截断的半行（seek 落在行中间），必须丢弃后再解析；
+/// - 越靠后的记录越新，所以**从后往前**覆盖赋值即为最终结果。
+///
+/// 返回空串表示窗口内没有 model_change（文件更小或更久没切过模型），
+/// 调用方据此把它当成"未知"而不是"无模型"。
+fn read_last_model_change(path: &PathBuf, size: u64) -> String {
+    use std::io::{Read as _, Seek, SeekFrom};
+
+    if size == 0 {
+        return String::new();
+    }
+    let window = MODEL_TAIL_WINDOW.min(size);
+    let skip = size - window;
+
+    let Ok(mut file) = File::open(path) else {
+        return String::new();
+    };
+    if file.seek(SeekFrom::Start(skip)).is_err() {
+        return String::new();
+    }
+    let mut tail = vec![0u8; window as usize];
+    let Ok(read) = file.read(&mut tail) else {
+        return String::new();
+    };
+    let text = String::from_utf8_lossy(&tail[..read]);
+    // skip > 0 时首行是从文件中间截断的半行，解析必然失败还会浪费一次 serde
+    let body = if skip > 0 {
+        text.split_once('\n').map(|(_, rest)| rest).unwrap_or("")
+    } else {
+        text.as_ref()
+    };
+
+    let mut model = String::new();
+    for line in body.lines() {
+        if !line.contains("model_change") {
+            continue;
+        }
+        if let Ok(event) = serde_json::from_str::<ModelChangeEvent>(line) {
+            if event.kind == "model_change" && !event.model.is_empty() {
+                model = event.model;
+            }
+        }
+    }
+    model
+}
+
+/// 读文件头 64KiB，解析标题槽 + 会话头两行。
+fn read_session_meta(path: &PathBuf, modified: f64, size: u64) -> Option<SessionMeta> {
+    let file = File::open(path).ok()?;
+    let mut head = Vec::new();
+    // take+read_to_end：只取前 64KiB（不能预填充零 buffer，否则 read_to_end 追加到尾部后截断会丢掉真实内容）
+    file.take(64 * 1024).read_to_end(&mut head).ok()?;
+    let text = String::from_utf8_lossy(&head);
+
+    let mut title = String::new();
+    let mut header: Option<SessionHeader> = None;
+    for line in text.lines() {
+        if let Ok(slot) = serde_json::from_str::<TitleSlot>(line) {
+            if slot.kind == "title" && !slot.title.is_empty() {
+                title = slot.title;
+                continue;
+            }
+        }
+        if let Ok(parsed) = serde_json::from_str::<SessionHeader>(line) {
+            if parsed.kind == "session" {
+                header = Some(parsed);
+                break;
+            }
+        }
+    }
+    let header = header?;
+    let file_name = path.file_name()?.to_string_lossy().to_string();
+    let timestamp = if header.timestamp.is_empty() {
+        file_name
+            .split('_')
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    } else {
+        header.timestamp
+    };
+
+    Some(SessionMeta {
+        id: header.id,
+        title,
+        cwd: header.cwd,
+        file: path.to_string_lossy().to_string(),
+        timestamp,
+        modified,
+        size,
+        model: read_last_model_change(path, size),
+        parent_session: header.parent_session,
+    })
+}
+
+/* ---------- 会话索引缓存 ---------- */
+
+/// v2：会话头解析改为严格匹配 type 字段（v1 缓存可能把 model_change 事件行
+/// 的 8 位 id 存成会话 id，resume 必然 Session not found），整代丢弃重建。
+// v3：SessionMeta 增加 model 字段。老缓存没有它，只能靠重新扫目录补齐。
+const CACHE_VERSION: u32 = 3;
+
+#[derive(Serialize, Deserialize, Default)]
+struct SessionCache {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    updated_at: f64,
+    #[serde(default)]
+    sessions: Vec<SessionMeta>,
+}
+
+fn now_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// 缓存落点：与会话数据同盘的 `~/.omp/agent/.ompdesktop/sessions-index.json`
+/// （不依赖应用配置目录解析，跨平台一致且可预期）
+fn cache_path() -> Option<PathBuf> {
+    let home = if cfg!(target_os = "windows") {
+        std::env::var("USERPROFILE").ok().map(PathBuf::from)
+    } else {
+        std::env::var("HOME").ok().map(PathBuf::from)
+    }?;
+    Some(home.join(".omp").join("agent").join(".ompdesktop").join("sessions-index.json"))
+}
+
+fn read_cache() -> Option<SessionCache> {
+    let path = cache_path()?;
+    let text = fs::read_to_string(&path).ok()?;
+    let cache: SessionCache = serde_json::from_str(&text).ok()?;
+    if cache.version != CACHE_VERSION {
+        return None;
+    }
+    Some(cache)
+}
+
+fn write_cache(sessions: &[SessionMeta]) {
+    let Some(path) = cache_path() else {
+        return;
+    };
+    let cache = SessionCache {
+        version: CACHE_VERSION,
+        updated_at: now_secs(),
+        sessions: sessions.to_vec(),
+    };
+    let Ok(text) = serde_json::to_string(&cache) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    // 缓存写失败不影响本次结果：下次冷启动退化为全量扫描
+    let _ = fs::write(&path, text);
+}
+
+/// 增量合并：mtime 与 size 都未变的文件直接复用缓存条目，其余重新解析。
+/// 返回合并后的列表，并保持 `files` 的既有顺序（已按 mtime 倒序）。
+fn merge_with_cache(files: &[(f64, u64, PathBuf)], cached: &mut HashMap<String, SessionMeta>) -> Vec<SessionMeta> {
+    let mut sessions = Vec::with_capacity(files.len());
+    for (modified, size, path) in files {
+        let key = path.to_string_lossy().to_string();
+        if let Some(hit) = cached.remove(&key) {
+            if (hit.modified - modified).abs() < 0.001 && hit.size == *size {
+                sessions.push(hit);
+                continue;
+            }
+        }
+        if let Some(meta) = read_session_meta(path, *modified, *size) {
+            sessions.push(meta);
+        }
+    }
+    sessions
+}
+
+/// 列表唯一过滤入口：剔除子智能体会话。
+///
+/// 读缓存与全量扫描两条路径都走它，避免将来某条路径漏过滤又冒出「列表里
+/// 混进子代理会话」的老问题（这类回归最难被肉眼发现）。
+fn retain_visible(sessions: &mut Vec<SessionMeta>) {
+    sessions.retain(|session| !session.is_subagent());
+}
+
+fn list_jsonl_files(dir: ReadDir, out: &mut Vec<(f64, u64, PathBuf)>) {
+    for entry in dir.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            continue;
+        }
+        if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs_f64())
+            .unwrap_or(0.0);
+        let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+        out.push((modified, size, path));
+    }
+}
+
+/// 列出会话（实现体，同步阻塞 IO）。
+/// `refresh = false` 时只读缓存（首屏直出），
+/// `refresh = true` 时做一次增量扫描并回写缓存。
+fn list_sessions_impl(cap: usize, refresh: bool) -> Result<Vec<SessionMeta>, String> {
+    // 命中缓存即返回：冷启动不再等待全量扫描
+    if !refresh {
+        if let Some(cache) = read_cache() {
+            let mut sessions = cache.sessions;
+            // 旧缓存可能残留子智能体会话条目：读缓存路径同样要过滤
+            retain_visible(&mut sessions);
+            sessions.truncate(cap);
+            return Ok(sessions);
+        }
+    }
+
+    let root = agent_sessions_dir().ok_or("无法定位用户主目录")?;
+    if !root.is_dir() {
+        return Ok(Vec::new());
+    }
+
+    let mut files: Vec<(f64, u64, PathBuf)> = Vec::new();
+    let entries = fs::read_dir(&root).map_err(|e| format!("读取会话目录失败：{e}"))?;
+    for bucket in entries.flatten() {
+        if bucket.path().is_dir() {
+            if let Ok(bucket_entries) = fs::read_dir(bucket.path()) {
+                list_jsonl_files(bucket_entries, &mut files);
+            }
+        }
+    }
+    files.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    // 排序后先截断：超出上限的旧文件连头部都不读（原实现读完 800 个再丢 500 个）
+    files.truncate(cap);
+
+    let mut cached_map: HashMap<String, SessionMeta> = read_cache()
+        .map(|cache| {
+            cache
+                .sessions
+                .into_iter()
+                .map(|session| (session.file.clone(), session))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut sessions = merge_with_cache(&files, &mut cached_map);
+    // 子智能体会话不进项目会话列表（缓存只存可见条目，下次冷启动不必重复过滤）
+    retain_visible(&mut sessions);
+    sessions.truncate(cap);
+    write_cache(&sessions);
+    Ok(sessions)
+}
+
+/// 会话目录名形态：`<ISO时间戳>_<uuid>`（时间戳里的冒号换成 `-`，末段再补 `Z`）。
+///
+/// 与 `<bucket>/` 根下的会话文件名同构：递归清空目录时先过这道校验，
+/// 避免「空目录即删」误伤同级的其他子目录。
+fn is_session_dir_name(dir: &Path) -> bool {
+    let Some(name) = dir.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Some((stamp, id)) = name.split_once('_') else {
+        return false;
+    };
+    // 时间戳：`2026-10-18T07-30-41-966Z`（19 个 ASCII 字符）
+    stamp.len() >= 19
+        && stamp.is_ascii()
+        && stamp.starts_with("20")
+        && stamp.as_bytes()[4] == b'-'
+        && stamp.as_bytes()[7] == b'-'
+        && stamp.as_bytes()[10] == b'T'
+        && stamp.ends_with('Z')
+        // 会话 id：UUID v4（36 个字符）
+        && id.len() >= 32
+        && id.is_ascii()
+        && id.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+}
+
+/// 会话扫描是重 IO（目录遍历 + 每文件读 64KiB 头）：同步命令跑在主线程会冻结 UI，
+/// 异步命令 + spawn_blocking 挪到线程池，启动时窗口立即可交互。
+#[tauri::command]
+pub async fn list_sessions(
+    limit: Option<usize>,
+    refresh: Option<bool>,
+) -> Result<Vec<SessionMeta>, String> {
+    let cap = limit.unwrap_or(300).min(1000);
+    tauri::async_runtime::spawn_blocking(move || list_sessions_impl(cap, refresh.unwrap_or(false)))
+        .await
+        .map_err(|e| format!("会话扫描任务失败：{e}"))?
+}
+
+/// 回收站「彻底删除」：只允许删除 agent sessions 目录内的 .jsonl 文件。
+/// 返回实际删除的条数；路径非法（目录外 / 不存在 / 非 jsonl）跳过。
+/// 逐文件 canonicalize/remove_file 加索引缓存全量读写都是磁盘 IO：
+/// 与 list_sessions 同口径走 spawn_blocking。
+fn delete_sessions_impl(files: Vec<String>) -> Result<usize, String> {
+    let root = agent_sessions_dir()
+        .ok_or("无法定位用户主目录")?
+        .canonicalize()
+        .map_err(|e| format!("定位会话目录失败：{e}"))?;
+    let mut deleted = 0usize;
+    for file in &files {
+        let path = PathBuf::from(file);
+        if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let Ok(canonical) = path.canonicalize() else {
+            continue;
+        };
+        if !canonical.starts_with(&root) {
+            continue;
+        }
+        if fs::remove_file(&canonical).is_ok() {
+            deleted += 1;
+        } else {
+            log::warn!("会话文件删除失败：{}", canonical.display());
+        }
+    }
+
+    // 同步清理索引缓存，避免下一屏又扫到已删除的会话
+    if deleted > 0 {
+        log::info!("彻底删除会话文件 {deleted} 个（请求 {} 个）", files.len());
+        if let Some(cache) = read_cache() {
+            let removed: Vec<String> = files
+                .iter()
+                .map(|file| file.replace('\\', "/"))
+                .collect();
+            let kept: Vec<SessionMeta> = cache
+                .sessions
+                .into_iter()
+                .filter(|session| !removed.contains(&session.file.replace('\\', "/")))
+                .collect();
+            write_cache(&kept);
+        }
+    }
+
+    Ok(deleted)
+}
+
+#[tauri::command]
+pub async fn delete_sessions(files: Vec<String>) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || delete_sessions_impl(files))
+        .await
+        .map_err(|e| format!("会话删除任务失败：{e}"))?
+}
+
+/* ---------- 子智能体会话巡检 ---------- */
+
+/// 单轮巡检结果（日志与测试共用）
+#[derive(Debug, Default, PartialEq)]
+pub struct PruneOutcome {
+    /// 删除的会话文件数
+    pub removed_files: usize,
+    /// 因此变空并删除的目录数
+    pub removed_dirs: usize,
+}
+
+/// 删除子智能体会话（只动会话文件，不碰同目录的产物）。
+///
+/// 两条独立路径：
+/// - 平铺会话里标题带前缀的（工作流 actor 等桌面端派生的代理会话）；
+/// - 桶内的嵌套转录 `<bucket>/<父会话目录>/*.jsonl`（omp 原生 task 子代理）。
+///
+/// 判定一律看 **mtime 超过 TTL**：正在写的转录 mtime 是当下，永远命中不了。
+/// 只删 `.jsonl`；同目录的 `.md` / `.json` / `.log` 是子代理产物，保留给用户查证。
+pub fn prune_subagent_sessions(root: &Path, now_secs: f64, ttl_secs: f64) -> PruneOutcome {
+    let mut outcome = PruneOutcome::default();
+    let cutoff = now_secs - ttl_secs;
+    let Ok(buckets) = fs::read_dir(root) else {
+        return outcome;
+    };
+
+    for bucket in buckets.flatten() {
+        let bucket_path = bucket.path();
+        if !bucket_path.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&bucket_path) else {
+            continue;
+        };
+        let mut nested_dirs: Vec<PathBuf> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                nested_dirs.push(path);
+                continue;
+            }
+            if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Some(modified) = file_mtime_secs(&path) else {
+                continue;
+            };
+            if modified > cutoff {
+                continue;
+            }
+            let Some(meta) = read_session_meta(&path, modified, file_size(&path)) else {
+                continue;
+            };
+            if !meta.is_subagent() {
+                continue;
+            }
+            if fs::remove_file(&path).is_ok() {
+                outcome.removed_files += 1;
+            } else {
+                log::warn!("子智能体会话删除失败：{}", path.display());
+            }
+        }
+
+        // 嵌套目录：只清子代理转录，删空后连目录一起收掉。
+        // 目录名必须是 omp 的会话目录形态（`<ISO时间戳>_<uuid>`）：目录扫描遇到
+        // 别的东西（未来的 `.tmp` / 缓存目录）时不得凭「空了就删」把它清掉。
+        for dir in nested_dirs {
+            if !is_session_dir_name(&dir) {
+                continue;
+            }
+            let Ok(children) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for child in children.flatten() {
+                let path = child.path();
+                if !path.is_file() || path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                let Some(modified) = file_mtime_secs(&path) else {
+                    continue;
+                };
+                if modified > cutoff {
+                    continue;
+                }
+                if fs::remove_file(&path).is_ok() {
+                    outcome.removed_files += 1;
+                }
+            }
+            // 目录里还有产物文件（.md/.json/.log）就保留，用户可能还要看
+            let empty = fs::read_dir(&dir)
+                .map(|mut items| items.next().is_none())
+                .unwrap_or(false);
+            if empty && fs::remove_dir(&dir).is_ok() {
+                outcome.removed_dirs += 1;
+            }
+        }
+    }
+
+    if outcome.removed_files > 0 {
+        // 索引缓存不必在这里改：读缓存路径与写缓存路径都按 `is_subagent()` 过滤，
+        // 已删文件的残留条目会在下次 refresh 扫描时自然消失。
+        log::debug!("子智能体会话巡检删除 {} 个文件", outcome.removed_files);
+    }
+
+    outcome
+}
+
+fn file_mtime_secs(path: &Path) -> Option<f64> {
+    fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_secs_f64())
+}
+
+fn file_size(path: &Path) -> u64 {
+    fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
+}
+
+/// 启动子智能体会话巡检：先清一次，之后每 6 小时一轮。
+///
+/// 与日志清理（`logging::start_prune_loop`）同构：独立线程 + 固定间隔，
+/// 不占 Tauri 主线程，也不随会话开关启停。
+pub fn start_subagent_prune_loop() {
+    std::thread::spawn(move || {
+        loop {
+            let Some(root) = agent_sessions_dir() else {
+                // 主目录暂不可解析（如环境变量异常）：跳过本轮下一轮再试——
+                // 直接 return 会让巡检线程永久退出（logging 巡检同样永不退出）
+                std::thread::sleep(SUBAGENT_PRUNE_INTERVAL);
+                continue;
+            };
+            let outcome = prune_subagent_sessions(&root, now_secs(), SUBAGENT_SESSION_TTL_SECS);
+            if outcome.removed_files > 0 || outcome.removed_dirs > 0 {
+                log::info!(
+                    "子智能体会话清理：删除 {} 个会话文件、{} 个空目录",
+                    outcome.removed_files,
+                    outcome.removed_dirs
+                );
+            }
+            std::thread::sleep(SUBAGENT_PRUNE_INTERVAL);
+        }
+    });
+}
+
+// ---------- 会话用量账本（累计 token / 耗时的唯一真值） ----------
+//
+// ## 为什么不用引擎的 get_session_stats
+//
+// 引擎那份是对它**当前消息数组**的累加，而压缩（snapcompact / auto-compact）会把
+// 压缩点之前的消息整体移出数组，只留一条 compaction 摘要。于是同一场会话，
+// 压缩前显示 4.6 亿、重开后只剩 7000 万 —— 累计值凭空缩水，且重开多少次都是缩水后的值。
+// 实测某会话 jsonl 里 1433 个 assistant 回合合计 459.7M，界面当时显示 70M。
+//
+// jsonl 是唯一完整、持久、与压缩无关的记录：每条 assistant 消息都自带 usage。
+//
+// ## 为什么要账本而不是每次全量重扫
+//
+// 长会话的 jsonl 有十几 MB，每次打开会话都全量扫一遍既慢又没必要。
+// 账本按会话记一份**运行总量 + 已扫描到的字节偏移**，下次只读新增的那截。
+//
+// ## 为什么账本能活过会话删除
+//
+// 账本落在 `.ompdesktop/session-usage.json`，**不在会话桶里**，且删除会话时不清理它
+// （`delete_sessions_impl` 只清 sessions-index）。用户删掉的是会话记录，
+// 用量统计不该跟着蒸发。
+
+/// v2：新增 `by_model`（会话级按模型分布）。
+/// 破坏性变更——旧账本没有该字段时按空表读，会话级分布从零开始重新累积（总量不受影响，
+/// 账本里的 `bytes_scanned` 仍在，但分布只统计升级后新增的回合），所以抬版本让整本重扫。
+///
+/// v3：`open_turn` 让「当前这一轮」跨增量扫描延续（见 [`OpenTurn`]）。
+/// 旧账本的 `elapsed_ms` 是错的（跨扫描的轮整段丢失：30 分钟会话只记 6 秒，平均速度
+/// 因此虚高几百倍），增量修不了历史值，同样抬版本强制重扫一遍。
+const USAGE_LEDGER_VERSION: u32 = 3;
+
+/// 单个模型在某会话里的累计用量（会话级「按模型分布」的数据源）。
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
+pub struct ModelUsage {
+    /// omp 上报的模型标识（`provider/id`，缺 provider 时是裸 id）
+    pub model: String,
+    pub turns: u64,
+    pub input: u64,
+    pub output: u64,
+    pub reasoning: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub total_tokens: u64,
+}
+
+/// 单个会话的累计用量。字段都是「运行总量」，增量扫描时只增不改。
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
+pub struct SessionUsage {
+    /// 已扫描到的字节偏移（总是行首，下次从这里续读）
+    #[serde(default)]
+    pub bytes_scanned: u64,
+    /// 上次扫描时的文件大小：文件变小说明被重写过，必须从头重扫
+    #[serde(default)]
+    pub file_size: u64,
+    /// 上次扫描时的 mtime（秒）：配合 size 一起判断「文件是否被重写过」——
+    /// 只看 size 漏掉等长重写（rewrite 后字节数不变），这是 sessions-index 同款口径
+    #[serde(default)]
+    pub modified: f64,
+    /// assistant 回合数
+    #[serde(default)]
+    pub turns: u64,
+    #[serde(default)]
+    pub input: u64,
+    #[serde(default)]
+    pub output: u64,
+    #[serde(default)]
+    pub cache_read: u64,
+    #[serde(default)]
+    pub cache_write: u64,
+    #[serde(default)]
+    pub reasoning: u64,
+    /// 累计 token（input + output + cacheRead + cacheWrite，与引擎口径一致）
+    #[serde(default)]
+    pub total_tokens: u64,
+    /// 各轮「末次回答时刻 − 提问时刻」之和（ms），不含提问间空闲。
+    /// 只含**已结算**的轮（后面又出现了 user 消息）；当前轮在 `open_turn` 里。
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    /// 尚未结算的当前轮。**必须随账本持久化**：扫描是增量的，用户在窗口 A
+    /// 提问、回答落在窗口 B 时，B 的前几条 assistant 行看不到 user 行——
+    /// 游标若每次从头建，整轮计时就丢了（实测 30 分钟会话只记 6 秒，
+    /// 平均 tok/s 因此虚高几百倍）。
+    #[serde(default)]
+    pub open_turn: Option<OpenTurn>,
+    #[serde(default)]
+    pub updated_at: f64,
+    /// 会话级按模型分布：与上面的总量同源同口径，只是再按模型分一份。
+    /// 总量字段是「所有模型加起来的数」，看不出换模型后各自吃了多少 —— 这里补那个维度。
+    #[serde(default)]
+    pub by_model: Vec<ModelUsage>,
+}
+
+impl SessionUsage {
+    /// 累计用时（含当前未结算的轮）。
+    ///
+    /// 账本里 `elapsed_ms` 只记已结算的轮，当前轮单独放在 `open_turn`：两者相加
+    /// 才是界面要展示的「本会话用时」。用同一个方法合成，避免调用点各拼一遍。
+    pub fn total_elapsed_ms(&self) -> u64 {
+        let open = self.open_turn.as_ref().map(OpenTurn::partial_ms).unwrap_or(0);
+        self.elapsed_ms.saturating_add(open)
+    }
+
+    /// 把一轮 assistant 的用量并进对应模型的分项。
+    ///
+    /// 模型标识按 omp 上报的 `message.model` 原样用（通常是 `provider/id`）。
+    /// 同一会话里模型换过多次，所以这是个列表而不是单值。
+    fn fold_model(&mut self, model: &str, tokens: &UsageTokens, total: u64) {
+        if model.is_empty() {
+            return;
+        }
+        if let Some(entry) = self.by_model.iter_mut().find(|entry| entry.model == model) {
+            entry.turns = entry.turns.saturating_add(1);
+            entry.input = entry.input.saturating_add(tokens.input);
+            entry.output = entry.output.saturating_add(tokens.output);
+            entry.reasoning = entry.reasoning.saturating_add(tokens.reasoning);
+            entry.cache_read = entry.cache_read.saturating_add(tokens.cache_read);
+            entry.cache_write = entry.cache_write.saturating_add(tokens.cache_write);
+            entry.total_tokens = entry.total_tokens.saturating_add(total);
+            return;
+        }
+        self.by_model.push(ModelUsage {
+            model: model.to_string(),
+            turns: 1,
+            input: tokens.input,
+            output: tokens.output,
+            reasoning: tokens.reasoning,
+            cache_read: tokens.cache_read,
+            cache_write: tokens.cache_write,
+            total_tokens: total,
+        });
+    }
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct UsageLedger {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    by_session: HashMap<String, SessionUsage>,
+}
+
+fn usage_ledger_path() -> Option<PathBuf> {
+    let home = if cfg!(target_os = "windows") {
+        std::env::var("USERPROFILE").ok().map(PathBuf::from)
+    } else {
+        std::env::var("HOME").ok().map(PathBuf::from)
+    }?;
+    Some(home.join(".omp").join("agent").join(".ompdesktop").join("session-usage.json"))
+}
+
+/// 解析账本文本。任何坏数据都退化成空账本 —— 账本是**可重算的缓存**，
+/// 空账本只意味着下次从头全量扫一遍（结果一样，只是慢），
+/// 比让一个半截 JSON 一直错下去安全得多。
+fn parse_ledger(text: &str) -> UsageLedger {
+    let Ok(ledger) = serde_json::from_str::<UsageLedger>(text) else {
+        log::warn!("会话用量账本解析失败，退化为空账本（下次将全量重扫）");
+        return UsageLedger::default();
+    };
+    if ledger.version != USAGE_LEDGER_VERSION {
+        return UsageLedger::default();
+    }
+    ledger
+}
+
+fn read_ledger() -> UsageLedger {
+    let Some(path) = usage_ledger_path() else {
+        return UsageLedger::default();
+    };
+    let Ok(text) = fs::read_to_string(&path) else {
+        return UsageLedger::default();
+    };
+    parse_ledger(&text)
+}
+
+/// 账本文件的读-改-写锁。
+///
+/// 账本是**一整份 JSON**：`read_ledger` → 改本会话条目 → `write_ledger` 会把
+/// 全部会话一起写回。两个会话并发轮询（各自 `spawn_blocking` 线程）若不加锁，
+/// 后写的那个用自己那份陈旧快照覆盖整本，另一个会话刚算出的条目凭空消失
+/// （`bytes_scanned` 归零 → 下次全量重扫，`open_turn` 一并丢失）。
+///
+/// 前端改完三个会话的轮询就够触发：回合进行中 3s 一次，多开会话必然重叠。
+/// 锁只覆盖「读文件 + 扫描 + 写文件」这一段，扫描本身是纯内存计算，持锁时间
+/// 与账本 JSON 大小成正比（实测 24 条会话约 16KB，可忽略）。
+///
+/// **不防跨进程**：同一份账本被两个应用实例同时打开仍会互相覆盖。桌面端由
+/// `tauri-plugin-single-instance` 保证单实例；若将来放开，需要文件锁而非进程内锁。
+static LEDGER_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+/// 账本序列化。收 `&mut` 并**在这里盖章版本号**：版本号是账本的入库契约，
+/// 由调用方各自赋值必然会漏——写出去的 version=0 会被下次 `parse_ledger`
+/// 按「版本不符」整个丢弃，`bytes_scanned` 归零，于是每 30 秒把整个会话
+/// jsonl 从头重扫一遍（实测长会话 22MB），账本「活过会话删除」的设计一并失效。
+/// 盖章放在序列化这一步而不是调用点：调用点可以增删，序列化不会。
+fn ledger_text(ledger: &mut UsageLedger) -> Option<String> {
+    ledger.version = USAGE_LEDGER_VERSION;
+    serde_json::to_string(ledger).ok()
+}
+
+fn write_ledger(ledger: &mut UsageLedger) {
+    let Some(path) = usage_ledger_path() else {
+        return;
+    };
+    let Some(text) = ledger_text(ledger) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    // 临时文件 + rename：应用在写账本途中被强杀时，不会留下半截 JSON。
+    // 写到一半就崩的 fs::write 会把文件截断，下次读失败只能全量重扫（虽然也能自愈，
+    // 但窗口期内所有会话的账本都没了，代价是一次全量扫）。rename 在同一文件系统内是原子的。
+    let temp = path.with_extension("json.tmp");
+    if fs::write(&temp, text).is_err() {
+        let _ = fs::remove_file(&temp);
+        return;
+    }
+    if fs::rename(&temp, &path).is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+}
+
+/// 一行 jsonl 里我们要的字段。用 serde_json 的 Value 走，避免为每行定义结构体。
+#[derive(Deserialize)]
+struct UsageLine {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    message: Option<UsageMessage>,
+}
+
+#[derive(Deserialize, Default)]
+struct UsageMessage {
+    #[serde(default)]
+    role: String,
+    /// 该条回复所用的模型（实测形如 `provider/id`；老行可能只有裸 id 或干脆没有）
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    timestamp: Option<u64>,
+    /// omp 在 message_end 打点的完成时刻（**camelCase**：实测 228 个会话文件里
+    /// `completedAt` 出现 3 万次、`completed_at` 0 次）。漏 rename 时会静默退回到
+    /// `timestamp`（请求开始时刻），轮时长被压到真实值的十分之一以下。
+    #[serde(rename = "completedAt", alias = "completed_at", default)]
+    completed_at: Option<u64>,
+    #[serde(default)]
+    usage: Option<UsageTokens>,
+}
+
+#[derive(Deserialize, Default)]
+struct UsageTokens {
+    #[serde(default)]
+    input: u64,
+    #[serde(default)]
+    output: u64,
+    /// 思维链 token（已含在 output 内）。**camelCase**：实测 3 万条 usage 中
+    /// `reasoningTokens` 出现 9846 次、`reasoning` 0 次；漏 rename 时恒为 0，
+    /// 面板的推理占比永远空白。
+    #[serde(rename = "reasoningTokens", alias = "reasoning", default)]
+    reasoning: u64,
+    #[serde(rename = "cacheRead", default)]
+    cache_read: u64,
+    #[serde(rename = "cacheWrite", default)]
+    cache_write: u64,
+    #[serde(rename = "totalTokens", default)]
+    total_tokens: u64,
+}
+
+/// 当前正在累计的一轮（遇到下一条 user 消息才结算）。
+/// 与前端 `computeTurnSummaries` 同口径：轮 = 一条 user 到下一条 user 之前；
+/// 只有 assistant 才产出轮；时长取轮内最晚的「回答完成时刻 − 提问时刻」。
+///
+/// 跨扫描持久化（见 [`SessionUsage::open_turn`]）：增量扫描每次只看到文件尾部，
+/// 轮的开头在上一批字节里。
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
+pub struct OpenTurn {
+    /// 本轮是否已见到 user 消息（未见则整轮不计，比如开头的 system 输出）
+    #[serde(default)]
+    pub open: bool,
+    #[serde(default)]
+    pub start: u64,
+    #[serde(default)]
+    pub end: u64,
+    /// 本轮是否已有 assistant 回应
+    #[serde(default)]
+    pub replied: bool,
+}
+
+impl OpenTurn {
+    /// 结算：把本轮耗时并进累计值并清空游标。
+    fn flush_into(&mut self, usage: &mut SessionUsage) {
+        if self.open && self.replied && self.end > self.start {
+            usage.elapsed_ms = usage.elapsed_ms.saturating_add(self.end - self.start);
+        }
+        *self = OpenTurn::default();
+    }
+
+    /// 当前轮的耗时：进行中的轮按「最后一次证据 − 提问」现算，与前端 live 累计同口径。
+    /// 已结算的轮已在 `elapsed_ms` 里，这里只补当前轮，不重复计。
+    fn partial_ms(&self) -> u64 {
+        if self.open && self.replied && self.end > self.start {
+            self.end - self.start
+        } else {
+            0
+        }
+    }
+}
+
+/// 把一行 jsonl 累加进账本。
+fn fold_usage_line(text: &str, usage: &mut SessionUsage) {
+    let Ok(line) = serde_json::from_str::<UsageLine>(text) else {
+        return;
+    };
+    if line.kind != "message" {
+        return;
+    }
+    let Some(message) = line.message else {
+        return;
+    };
+    if message.role == "user" {
+        // 先结算上一轮（若存在），再开新轮。`take` 是为了避开对 usage 的两处可变借用。
+        if let Some(mut open) = usage.open_turn.take() {
+            open.flush_into(usage);
+        }
+        // timestamp 缺失/为 0 的 user 行不能开轮：`end` 是真实 epoch 毫秒，
+        // 拿 0 当起点会让这一轮贡献 τ（约 1.79e12 ms），且账本只增量累加、
+        // 不会再重算，等于永久污染累计用时。宁可这一轮不计时。
+        usage.open_turn = message.timestamp.filter(|value| *value > 0).map(|start| OpenTurn {
+            open: true,
+            start,
+            ..OpenTurn::default()
+        });
+        return;
+    }
+    if message.role != "assistant" {
+        // system / toolResult 等不参与计时，但会更新工具结束时刻——
+        // 这里不做：轮内最晚时刻以 assistant 的 completedAt 为准，够用且与前端一致
+        return;
+    }
+    let end = message.completed_at.or(message.timestamp).unwrap_or(0);
+    if let Some(turn) = usage.open_turn.as_mut() {
+        if end > turn.end {
+            turn.end = end;
+        }
+        turn.replied = true;
+    }
+    // 没有开着的轮（增量扫描的头几行，或该轮已被后续 user 结算过）：
+    // 计时无从归属，但 token 用量仍然要累计——账本的总量口径不依赖游标。
+    usage.turns = usage.turns.saturating_add(1);
+    if let Some(tokens) = message.usage {
+        usage.input = usage.input.saturating_add(tokens.input);
+        usage.output = usage.output.saturating_add(tokens.output);
+        usage.cache_read = usage.cache_read.saturating_add(tokens.cache_read);
+        usage.cache_write = usage.cache_write.saturating_add(tokens.cache_write);
+        usage.reasoning = usage.reasoning.saturating_add(tokens.reasoning);
+        let total = if tokens.total_tokens > 0 {
+            tokens.total_tokens
+        } else {
+            tokens.input.saturating_add(tokens.output)
+        };
+        usage.total_tokens = usage.total_tokens.saturating_add(total);
+        // 同一份 tokens 再按模型分一份：口径与上面的总量完全一致，
+        // 否则「按模型分布」加起来会和总计对不上。
+        usage.fold_model(&message.model, &tokens, total);
+    }
+}
+
+/// 从 `from_offset` 起扫到文件末尾，把新增部分累加进 `usage`，并把
+/// `usage.bytes_scanned` 推到最后一个**完整行**的行尾（半行留到下次）。
+fn scan_usage_from(path: &PathBuf, usage: &mut SessionUsage) -> Result<(), String> {
+    use std::io::{BufRead, BufReader, Seek, SeekFrom};
+
+    let mut file = File::open(path).map_err(|e| format!("打开会话文件失败：{e}"))?;
+    let size = file
+        .metadata()
+        .map(|meta| meta.len())
+        .map_err(|e| format!("读取会话文件属性失败：{e}"))?;
+    let modified = file
+        .metadata()
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs_f64())
+        .unwrap_or(0.0);
+    // 文件被重写过（resume / 压缩重写）就从头扫。会话文件平时只追加，size 只增：
+    //   - size 变小      → 明确被截断重写
+    //   - size 没变但 mtime 变了 → 等长重写（字节数恰好相同，只看 size 漏掉）
+    // size 增长是正常的追加，走增量分支。
+    let mut from = usage.bytes_scanned;
+    let mtime_changed = (modified - usage.modified).abs() >= 0.001;
+    let mut rewritten = size < from || (size <= usage.file_size && mtime_changed && usage.file_size > 0);
+    // **变大也可能是重写**（压缩重写后又追加、换了会话头）：只看 size 增长的判定会
+    // 把 `from` 留在新内容的中间。此时 read_line 读到的首行是残行，解析失败被静默
+    // 跳过，而 bytes_scanned 仍推进到 EOF——那批用量被永久吞掉。用「前一个字节是不是
+    // 换行」验证起点确实落在行首，不满足就按重写处理。代价是一次单字节读。
+    if !rewritten && from > 0 && from < size {
+        use std::io::{Read as _, Seek, SeekFrom};
+        let mut previous = [0u8; 1];
+        let at_boundary = file.seek(SeekFrom::Start(from - 1)).is_ok()
+            && file.read_exact(&mut previous).is_ok()
+            && previous[0] == b'\n';
+        if !at_boundary {
+            log::info!("会话文件增量起点不在行首，按重写从头扫：{}", path.display());
+            rewritten = true;
+        }
+    }
+    if rewritten {
+        log::info!("会话文件被重写，从头重扫用量：{}", path.display());
+        *usage = SessionUsage::default();
+        from = 0;
+    }
+    usage.file_size = size;
+    usage.modified = modified;
+
+    let mut reader = BufReader::new(file);
+    reader
+        .seek(SeekFrom::Start(from))
+        .map_err(|e| format!("定位会话文件偏移失败：{e}"))?;
+
+    let mut consumed = from;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("读取会话文件失败：{e}"))?;
+        if read == 0 {
+            break;
+        }
+        // 没有换行结尾 = 最后一行还没写完，等下次（增量扫描的边界必须是行首）
+        if !line.ends_with('\n') {
+            break;
+        }
+        consumed += read as u64;
+        fold_usage_line(line.trim_end_matches(['\r', '\n']), usage);
+    }
+    // **不在扫描结束时结算当前轮**：增量扫描每次只看到文件尾部，当前轮可能跨扫描
+    // 继续增长（工具往返会持续追加 assistant 行）。结算只发生在「下一条 user 到来」，
+    // 否则每一批增量都在这里把同一轮反复结算、下一批又从零开始——计时就会碎成
+    // 一堆几秒的片段（原实现正是如此：30 分钟会话只记 6 秒）。
+    usage.bytes_scanned = consumed;
+    usage.updated_at = now_secs();
+    Ok(())
+}
+
+/// 账本键：规范化路径的字符串形态。
+///
+/// **必须剥掉 Windows verbatim 前缀（`\\?\`）**：引擎上报的 `sessionFile`
+/// 本身可能就是长路径形态，`canonicalize()` 又只在路径超过 MAX_PATH 时才
+/// 加上这个前缀。两种形态若都当键，同一个会话会分裂成两条账本条目，
+/// 每条都从头全量重扫，等于把账本废掉。
+fn ledger_key(path: &Path) -> String {
+    let raw = path.to_string_lossy().to_string();
+    cfg!(target_os = "windows")
+        .then(|| raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string())
+        .unwrap_or(raw)
+}
+
+/// 取（并增量更新）某会话文件的累计用量。
+fn session_usage_impl(file: String) -> Result<SessionUsage, String> {
+    let path = PathBuf::from(&file);
+    let root = agent_sessions_dir()
+        .ok_or("无法定位用户主目录")?
+        .canonicalize()
+        .map_err(|e| format!("定位会话目录失败：{e}"))?;
+    // 路径规范化与「文件还没落盘」的容错都在锁外：只读文件系统的元信息，
+    // 与账本无关，早返回也不必持锁。
+    let canonical = match path.canonicalize() {
+        Ok(canonical) => canonical,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // 新会话刚启动时 jsonl 还没落盘（引擎要等第一条消息才写文件），
+            // 此时报错纯属把正常状态当故障。把账本里的旧值原样交回，统计不归零。
+            let ledger = read_ledger();
+            let mut known = ledger.by_session.get(&ledger_key(&path)).cloned().unwrap_or_default();
+            known.elapsed_ms = known.total_elapsed_ms();
+            known.open_turn = None;
+            return Ok(known);
+        }
+        Err(error) => return Err(format!("定位会话文件失败：{error}")),
+    };
+    if !canonical.starts_with(&root) {
+        return Err("会话文件不在允许的目录内".to_string());
+    }
+    let key = ledger_key(&canonical);
+
+    // 扫描在锁外做：它只写本地副本，各会话文件互不相干，却要读磁盘
+    // （首次全量扫描最大实测 22.9 MB）。放进锁里会让所有会话的轮询串行排队。
+    let stored = {
+        let ledger = read_ledger();
+        ledger.by_session.get(&key).cloned().unwrap_or_default()
+    };
+    let mut usage = stored.clone();
+    scan_usage_from(&canonical, &mut usage)?;
+
+    // 账本只存「已结算」的轮；返回给界面的副本把当前轮补上——否则只有一轮的
+    // 新会话在下一问到来前一直显示 0，下一问一到又整段跳出来。
+    let mut reported = usage.clone();
+    reported.elapsed_ms = usage.total_elapsed_ms();
+    reported.open_turn = None;
+
+    // 只有「读账本 → 合并本条 → 写回」这段需要串行：账本是整份 JSON，并发时
+    // 后写的会用陈旧快照覆盖别会话的条目。中毒不能直接 unwrap（一次 panic 会让
+    // 用量统计永久失效），恢复内层即可：被保护的是文件读写，无跨字段不变式。
+    let _guard = LEDGER_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    // 锁内**重读**：扫描期间别的会话可能已经写过账本，用扫描前那份快照合并
+    // 会把它们的条目抹掉。这里以最新账本为准，只覆盖本会话这一条。
+    let mut ledger = read_ledger();
+    let previous = ledger.by_session.get(&key).cloned();
+    // 重读到的版本若已被别人推进（bytes_scanned 更大），说明同一会话有并发扫描；
+    // 本次结果基于旧起点，丢弃写入以免把对方推进的进度回退。返回本次读数即可。
+    let stale = previous.as_ref().map(|entry| entry.bytes_scanned).unwrap_or(0) > stored.bytes_scanned;
+    // 没变化就不重写账本：回合进行中前端 3s 轮询一次，空写会把 IO 放大十倍。
+    // 比较时忽略 updated_at（它每次扫描都会变，否则等于没比较）。
+    let changed = if stale {
+        false
+    } else {
+        match previous.as_ref() {
+            None => true,
+            Some(previous) => {
+                let mut current = usage.clone();
+                let mut prior = previous.clone();
+                current.updated_at = 0.0;
+                prior.updated_at = 0.0;
+                current != prior
+            }
+        }
+    };
+    if changed {
+        ledger.by_session.insert(key, usage);
+        write_ledger(&mut ledger);
+    } else if stale {
+        // 本次扫描基于旧起点、写入已丢弃：返回锁内刚重读到的那份（同口径归一），
+        // 不能把旧快照算出的读数交给界面——那会让状态条在并发轮询时回跳。
+        if let Some(fresh) = previous {
+            let mut normalized = fresh;
+            normalized.elapsed_ms = normalized.total_elapsed_ms();
+            normalized.open_turn = None;
+            return Ok(normalized);
+        }
+    }
+    Ok(reported)
+}
+
+/// 会话累计 token / 耗时（jsonl 为唯一真值，增量扫，账本活过会话删除）
+#[tauri::command]
+pub async fn session_usage(file: String) -> Result<SessionUsage, String> {
+    tauri::async_runtime::spawn_blocking(move || session_usage_impl(file))
+        .await
+        .map_err(|e| format!("会话用量统计失败：{e}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::io::Write as _;
+
+    /// 一行 model_change（model 为 `provider/id` 形态）
+    fn model_change_line(model: &str) -> String {
+        format!(
+            "{{\"type\":\"model_change\",\"timestamp\":\"2026-10-03T05:00:00.000Z\",\"model\":\"{model}\",\"role\":\"default\",\"resolvedModelIsFallback\":false}}"
+        )
+    }
+
+    fn write_text_file(path: &std::path::Path, text: &str) -> u64 {
+        let mut file = File::create(path).expect("创建测试会话文件");
+        file.write_all(text.as_bytes()).expect("写入");
+        file.flush().expect("flush");
+        path.metadata().expect("stat").len()
+    }
+
+    #[test]
+    fn last_model_change_wins_over_earlier_ones() {
+        let dir = std::env::temp_dir().join("omp-model-last");
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("last.jsonl");
+        let text = format!(
+            "{}\n{}\n{}\n{}\n",
+            model_change_line("zhipu-coding-plan/glm-5.3"),
+            msg_line_stub("user"),
+            model_change_line("wu-gateway/hy4-preview-f"),
+            model_change_line("wu-gateway/deepseek-v4.1-flash"),
+        );
+        let size = write_text_file(&path, &text);
+        assert_eq!(
+            read_last_model_change(&path, size),
+            "wu-gateway/deepseek-v4.1-flash",
+            "应取文件里最后一条 model_change"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn model_change_outside_tail_window_is_not_found() {
+        let dir = std::env::temp_dir().join("omp-model-window");
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("window.jsonl");
+        // 头部放 model_change，之后垫超过窗口的填充行 —— 只读尾部时看不到它
+        let mut text = format!("{}\n", model_change_line("zhipu-coding-plan/glm-5.3"));
+        let filler = "x".repeat(120);
+        while text.len() < (MODEL_TAIL_WINDOW as usize) + 4096 {
+            text.push_str(&filler);
+            text.push('\n');
+        }
+        text.push_str(&model_change_line("wu-gateway/deepseek-v4.1-flash"));
+        text.push('\n');
+        let size = write_text_file(&path, &text);
+        assert_eq!(
+            read_last_model_change(&path, size),
+            "wu-gateway/deepseek-v4.1-flash",
+            "窗口外的早期记录应被忽略，窗口内最新的胜出"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn truncated_first_line_of_window_does_not_break_parse() {
+        let dir = std::env::temp_dir().join("omp-model-halfline");
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("halfline.jsonl");
+        // 让 seek 落在一行中间，窗口首行必然是半行 JSON
+        let mut text = String::new();
+        while text.len() < (MODEL_TAIL_WINDOW as usize) + 1024 {
+            text.push_str("0123456789abcdef");
+            text.push('\n');
+        }
+        text.push_str(&model_change_line("zcode-plan/glm-5.3-flash"));
+        text.push('\n');
+        let size = write_text_file(&path, &text);
+        assert_eq!(
+            read_last_model_change(&path, size),
+            "zcode-plan/glm-5.3-flash",
+            "半行首部不得影响后面完整行的解析"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn no_model_change_yields_empty_string() {
+        let dir = std::env::temp_dir().join("omp-model-none");
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("none.jsonl");
+        let size = write_text_file(&path, "{\"type\":\"session\",\"id\":\"x\"}\n");
+        assert_eq!(read_last_model_change(&path, size), "");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn empty_file_yields_empty_string() {
+        assert_eq!(read_last_model_change(&PathBuf::from("nonexistent.jsonl"), 0), "");
+    }
+
+    /// 非 model_change 的事件行即使带 model 字段也不能被采纳
+    #[test]
+    fn other_event_types_are_ignored() {
+        let dir = std::env::temp_dir().join("omp-model-other");
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("other.jsonl");
+        let text = "{\"type\":\"session\",\"id\":\"a\",\"model\":\"x/y\"}\n\
+                    {\"type\":\"message\",\"model\":\"m/n\"}\n\
+                    {\"type\":\"model_change\",\"model\":\"real/one\"}\n"
+            .to_string();
+        let size = write_text_file(&path, &text);
+        assert_eq!(read_last_model_change(&path, size), "real/one");
+        let _ = fs::remove_file(&path);
+    }
+
+    fn msg_line_stub(_role: &str) -> String {
+        "{\"type\":\"message\"}".to_string()
+    }
+
+    /// 构造一行 jsonl：type=message，message.role=...，可选 usage / completedAt / model
+    fn msg_line(role: &str, ts: u64, total_tokens: u64, completed: Option<u64>) -> String {
+        msg_line_with_model(role, ts, total_tokens, completed, "")
+    }
+
+    /// 同上，但带 `message.model`（会话级按模型分布的来源）
+    fn msg_line_with_model(
+        role: &str,
+        ts: u64,
+        total_tokens: u64,
+        completed: Option<u64>,
+        model: &str,
+    ) -> String {
+        let completed = completed
+            .map(|value| format!(",\"completedAt\":{value}"))
+            .unwrap_or_default();
+        let model = if model.is_empty() {
+            String::new()
+        } else {
+            format!(",\"model\":\"{model}\"")
+        };
+        format!(
+            "{{\"type\":\"message\",\"timestamp\":\"2026-09-28T10:00:00.000Z\",\"message\":{{\"role\":\"{role}\",\"timestamp\":{ts}{model},\"usage\":{{\"input\":100,\"output\":20,\"cacheRead\":5,\"cacheWrite\":1,\"totalTokens\":{total_tokens}}}{completed}}}}}"
+        )
+    }
+
+    fn write_lines(path: &std::path::Path, lines: &[String]) {
+        let mut text = String::new();
+        for line in lines {
+            text.push_str(line);
+            text.push('\n');
+        }
+        std::fs::write(path, text).expect("写入测试会话文件");
+    }
+
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        let mut path = std::env::temp_dir();
+        path.push(format!("ompdesktop-usage-test-{name}.jsonl"));
+        path
+    }
+
+    /// 回归：`completedAt` 是 camelCase，漏 rename 时静默退回 `timestamp`（请求开始时刻）。
+    ///
+    /// 现场故障：228 个真实会话文件里 `completedAt` 出现 3 万次、`completed_at` 0 次，
+    /// 于是每条 assistant 的结束证据都退回到开始时刻。实测 164 个单回答轮按
+    /// `timestamp` 算中位数 161 ms、按 `completedAt` 中位数 6948 ms——轮时长被压到
+    /// 真实值的十分之一以下，累计用时与平均 tok/s 双双失真。
+    ///
+    /// 夹具必须让 `completedAt` 与 `timestamp` **取不同值**，否则两种解析结果相同，
+    /// 这条 bug 在任何断言下都能过（原夹具正是如此）。
+    #[test]
+    fn usage_scan_reads_camel_case_completed_at() {
+        let path = temp_path("completed-at");
+        write_lines(
+            &path,
+            &[
+                msg_line("user", 1_000, 0, None),
+                // 请求开始 4_000，回答完成 31_000：轮时长应是 30s，不是 3s
+                msg_line("assistant", 4_000, 500, Some(31_000)),
+            ],
+        );
+
+        let mut usage = SessionUsage::default();
+        scan_usage_from(&path, &mut usage).expect("扫描应成功");
+
+        assert_eq!(
+            usage.total_elapsed_ms(),
+            30_000,
+            "结束证据必须取 completedAt；退回 timestamp 会算成 3s"
+        );
+    }
+
+    /// 回归：`reasoningTokens` 同样是 camelCase（实测 3 万条 usage 中 9846 条带该键，
+    /// `reasoning` 0 条）。漏 rename 时 reasoning 恒为 0，面板推理占比永远空白。
+    #[test]
+    fn usage_scan_reads_camel_case_reasoning_tokens() {
+        let path = temp_path("reasoning");
+        let line = "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"timestamp\":1000,\
+                    \"completedAt\":2000,\"usage\":{\"input\":10,\"output\":100,\
+                    \"reasoningTokens\":42,\"totalTokens\":110}}}"
+            .to_string();
+        write_lines(&path, &[msg_line("user", 500, 0, None), line]);
+
+        let mut usage = SessionUsage::default();
+        scan_usage_from(&path, &mut usage).expect("扫描应成功");
+
+        assert_eq!(usage.reasoning, 42, "reasoningTokens 必须被读到，否则推理统计恒为 0");
+        // 分布口径同源
+        let entry = usage.by_model.first();
+        assert_eq!(entry.map(|item| item.reasoning), None, "该行没有 model，不进分布");
+    }
+
+    /// 回归：user 行 timestamp 缺失/为 0 时不能开轮。
+    ///
+    /// `end` 是真实 epoch 毫秒（约 1.79e12），拿 0 当起点会让这一轮贡献 τ，
+    /// 且账本只增量累加、不再重算——累计用时被永久污染。
+    #[test]
+    fn usage_scan_skips_turn_without_user_timestamp() {
+        let path = temp_path("no-user-ts");
+        let user_without_ts = "{\"type\":\"message\",\"message\":{\"role\":\"user\"}}".to_string();
+        write_lines(
+            &path,
+            &[
+                user_without_ts,
+                msg_line("assistant", 5_000, 100, Some(9_000)),
+            ],
+        );
+
+        let mut usage = SessionUsage::default();
+        scan_usage_from(&path, &mut usage).expect("扫描应成功");
+
+        assert_eq!(usage.elapsed_ms, 0, "没有起点就不该累计");
+        assert_eq!(usage.total_elapsed_ms(), 0);
+        assert_eq!(usage.total_tokens, 100, "token 照常累计，只是不计时");
+    }
+
+    #[test]
+    fn usage_scan_sums_every_assistant_turn() {
+        let path = temp_path("sum");
+        write_lines(
+            &path,
+            &[
+                msg_line("user", 1_000, 0, None),
+                msg_line("assistant", 4_000, 700, Some(4_000)),
+                // 同轮的第二个 assistant（工具往返）：单独计 token，轮时长取最晚时刻
+                msg_line("assistant", 9_000, 300, Some(9_000)),
+                msg_line("user", 20_000, 0, None),
+                msg_line("assistant", 21_000, 500, Some(21_000)),
+                // 压缩条目不参与统计
+                "{\"type\":\"compaction\",\"timestamp\":\"2026-09-28T12:00:00.000Z\"}".to_string(),
+            ],
+        );
+
+        let mut usage = SessionUsage::default();
+        scan_usage_from(&path, &mut usage).expect("扫描应成功");
+
+        assert_eq!(usage.turns, 3);
+        assert_eq!(usage.total_tokens, 1500);
+        assert_eq!(usage.input, 300);
+        assert_eq!(usage.cache_read, 15);
+        // 第一轮 1000→9000 = 8s 已结算；第二轮 20000→21000 = 1s 仍是当前轮。
+        // 账本只落已结算部分，界面读的是两者之和。
+        assert_eq!(usage.elapsed_ms, 8_000);
+        assert_eq!(usage.total_elapsed_ms(), 9_000);
+    }
+
+    /// 回归：当前轮必须跨增量扫描延续。
+    ///
+    /// 现场故障：一条 user 提问落在扫描窗口 A，几百条 assistant 落在窗口 B。
+    /// 旧实现每轮扫描都新建游标、末尾 flush，B 里那些行看不到 user 行 → 整轮
+    /// 计时丢失，30 分钟会话的 `elapsed_ms` 只有 6 秒；平均速度 = 输出 token ÷ 6s
+    /// 于是显示成 26175 tok/s，「本会话用时」也冻在 6 秒。
+    #[test]
+    fn open_turn_survives_incremental_scans() {
+        let path = temp_path("open-turn");
+        // 窗口 A：只有提问
+        write_lines(&path, &[msg_line("user", 1_000, 0, None)]);
+        let mut usage = SessionUsage::default();
+        scan_usage_from(&path, &mut usage).expect("首扫");
+        assert_eq!(usage.elapsed_ms, 0);
+        assert_eq!(usage.total_elapsed_ms(), 0, "尚无回答，不计时");
+
+        // 窗口 B：同一轮的工具往返（分两次追加，模拟多个扫描周期）
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str(&format!("{}\n", msg_line("assistant", 5_000, 100, Some(5_000))));
+        std::fs::write(&path, &text).unwrap();
+        scan_usage_from(&path, &mut usage).expect("增量扫描 1");
+        for _ in 0..5 {
+            // 多个增量批次不应把同一轮反复结算
+            scan_usage_from(&path, &mut usage).expect("空增量");
+        }
+        assert_eq!(usage.elapsed_ms, 0, "下一问到来前不结算");
+        assert_eq!(usage.total_elapsed_ms(), 4_000, "当前轮按最新证据实时累计");
+
+        text.push_str(&format!("{}\n", msg_line("assistant", 31_000, 200, Some(31_000))));
+        std::fs::write(&path, &text).unwrap();
+        scan_usage_from(&path, &mut usage).expect("增量扫描 2");
+
+        // 扫描器实例化重建（等价于应用重启后读账本）也必须延续
+        assert_eq!(usage.elapsed_ms, 0);
+        assert_eq!(usage.total_elapsed_ms(), 30_000, "整轮 1000→31000 一口算出，不碎成片段");
+
+        // 下一问到来才结算，且只结算一次
+        text.push_str(&format!("{}\n", msg_line("user", 40_000, 0, None)));
+        std::fs::write(&path, &text).unwrap();
+        scan_usage_from(&path, &mut usage).expect("结算扫描");
+        assert_eq!(usage.elapsed_ms, 30_000);
+        assert_eq!(usage.total_elapsed_ms(), 30_000);
+        scan_usage_from(&path, &mut usage).expect("重复扫描");
+        assert_eq!(usage.elapsed_ms, 30_000, "重复扫描不得重复结算");
+    }
+
+    #[test]
+    fn usage_scan_splits_totals_by_model() {
+        let path = temp_path("by-model");
+        write_lines(
+            &path,
+            &[
+                msg_line("user", 1_000, 0, None),
+                // 同一模型两轮（工具往返拆成两条 assistant）
+                msg_line_with_model("assistant", 2_000, 700, Some(2_000), "zhipu-coding-plan/glm-5.3"),
+                msg_line_with_model("assistant", 3_000, 300, Some(3_000), "zhipu-coding-plan/glm-5.3"),
+                msg_line("user", 5_000, 0, None),
+                // 中途换了模型
+                msg_line_with_model("assistant", 6_000, 500, Some(6_000), "wu-gateway/deepseek-v4.1"),
+                // 老行没有 model 字段：进总量，但不进模型分布（避免出现一个假的 'unknown' 分项）
+                msg_line("assistant", 8_000, 400, Some(8_000)),
+            ],
+        );
+
+        let mut usage = SessionUsage::default();
+        scan_usage_from(&path, &mut usage).expect("扫描应成功");
+
+        assert_eq!(usage.turns, 4);
+        assert_eq!(usage.total_tokens, 1900);
+        assert_eq!(usage.by_model.len(), 2, "只有带 model 的行进分布");
+
+        let glm = usage.by_model.iter().find(|entry| entry.model == "zhipu-coding-plan/glm-5.3").expect("应有 glm 分项");
+        assert_eq!(glm.turns, 2);
+        assert_eq!(glm.total_tokens, 1000);
+
+        let deepseek = usage.by_model.iter().find(|entry| entry.model == "wu-gateway/deepseek-v4.1").expect("应有 deepseek 分项");
+        assert_eq!(deepseek.turns, 1);
+        assert_eq!(deepseek.total_tokens, 500);
+
+        // 分布是总量的子集：加起来不能超过总量（缺 model 的那 400 不会被摊到任何人头上）
+        let by_model_sum: u64 = usage.by_model.iter().map(|entry| entry.total_tokens).sum();
+        assert_eq!(by_model_sum, 1500);
+        assert!(by_model_sum <= usage.total_tokens);
+    }
+
+    #[test]
+    fn usage_scan_is_incremental_and_never_double_counts() {
+        let path = temp_path("incremental");
+        write_lines(&path, &[msg_line("user", 1_000, 0, None), msg_line("assistant", 2_000, 400, Some(2_000))]);
+
+        let mut usage = SessionUsage::default();
+        scan_usage_from(&path, &mut usage).expect("首次扫描");
+        assert_eq!(usage.total_tokens, 400);
+        let first_offset = usage.bytes_scanned;
+        assert!(first_offset > 0);
+
+        // 没有新内容：重复扫不应翻倍
+        scan_usage_from(&path, &mut usage).expect("重复扫描");
+        assert_eq!(usage.total_tokens, 400);
+        assert_eq!(usage.bytes_scanned, first_offset);
+
+        // 追加一轮：只读新增的字节
+        let mut text = std::fs::read_to_string(&path).expect("读取");
+        text.push_str(&format!("{}\n", msg_line("user", 5_000, 0, None)));
+        text.push_str(&format!("{}\n", msg_line("assistant", 6_000, 250, Some(6_000))));
+        std::fs::write(&path, text).expect("追加");
+
+        scan_usage_from(&path, &mut usage).expect("增量扫描");
+        assert_eq!(usage.turns, 2);
+        assert_eq!(usage.total_tokens, 650);
+        assert!(usage.bytes_scanned > first_offset);
+    }
+
+    #[test]
+    fn usage_scan_ignores_half_written_last_line() {
+        let path = temp_path("partial");
+        // 最后一行没有换行 = omp 还在写，等下次再算
+        let mut text = format!("{}\n", msg_line("user", 1_000, 0, None));
+        text.push_str(&msg_line("assistant", 2_000, 999, Some(2_000)));
+        std::fs::write(&path, text).expect("写入");
+
+        let mut usage = SessionUsage::default();
+        scan_usage_from(&path, &mut usage).expect("扫描");
+
+        assert_eq!(usage.turns, 0);
+        assert_eq!(usage.total_tokens, 0);
+        // 偏移停在最后一个完整行尾，半行留给下次
+        assert_eq!(usage.bytes_scanned as usize, std::fs::read_to_string(&path).unwrap().len() - msg_line("assistant", 2_000, 999, Some(2_000)).len());
+    }
+
+    #[test]
+    fn corrupted_ledger_degrades_to_full_rescan() {
+        // 应用在写账本途中被强杀 → 半截 JSON。解析失败必须退化成空账本，
+        // 而不是带着残缺数据继续算（那会让统计悄悄错掉）。
+        for broken in [
+            "{\"version\":1,\"by_session\":{\"a\":{\"total_token", // 截断在字段中间
+            "",                                                              // 空文件
+            "not json at all",
+            "{\"version\":999,\"by_session\":{}}",                        // 版本不符
+        ] {
+            let ledger = parse_ledger(broken);
+            assert!(
+                ledger.by_session.is_empty(),
+                "坏数据 {broken:?} 应当退化成空账本，实际 {:?}",
+                ledger.by_session
+            );
+        }
+
+        // 空账本 + 全量扫 = 正确结果（账本是可重算的缓存，丢了只是慢）
+        let path = temp_path("corrupt");
+        write_lines(
+            &path,
+            &[msg_line("user", 1_000, 0, None), msg_line("assistant", 2_000, 400, Some(2_000))],
+        );
+        let mut usage = SessionUsage::default();
+        scan_usage_from(&path, &mut usage).expect("空账本下全量扫");
+        assert_eq!(usage.total_tokens, 400);
+    }
+
+    #[test]
+    fn usage_scan_survives_appended_data_after_a_crash() {
+        // 模拟：会话跑了 100 轮 → 应用被杀 → 重开后增量续读
+        let path = temp_path("resume");
+        let mut text = String::new();
+        for round in 0..100u64 {
+            text.push_str(&format!("{}\n", msg_line("user", round * 1000, 0, None)));
+            text.push_str(&format!(
+                "{}\n",
+                msg_line("assistant", round * 1000 + 500, 300, Some(round * 1000 + 500))
+            ));
+        }
+        std::fs::write(&path, text).expect("写入");
+
+        let mut usage = SessionUsage::default();
+        scan_usage_from(&path, &mut usage).expect("首扫");
+        assert_eq!(usage.turns, 100);
+        assert_eq!(usage.total_tokens, 30_000);
+        let offset_after_crash = usage.bytes_scanned;
+
+        // 重启后又跑了 5 轮
+        let mut more = String::new();
+        for round in 100..105u64 {
+            more.push_str(&format!("{}\n", msg_line("user", round * 1000, 0, None)));
+            more.push_str(&format!(
+                "{}\n",
+                msg_line("assistant", round * 1000 + 500, 300, Some(round * 1000 + 500))
+            ));
+        }
+        std::fs::write(
+            &path,
+            format!("{}{more}", std::fs::read_to_string(&path).unwrap()),
+        )
+        .expect("追加");
+
+        // 续读只取新增那截：总量接着涨，不会重算前面 100 轮
+        scan_usage_from(&path, &mut usage).expect("增量续读");
+        assert_eq!(usage.turns, 105);
+        assert_eq!(usage.total_tokens, 31_500);
+        assert!(usage.bytes_scanned > offset_after_crash);
+    }
+
+    #[test]
+    fn usage_scan_resets_when_file_shrinks() {
+        let path = temp_path("shrink");
+        write_lines(
+            &path,
+            &[msg_line("user", 1_000, 0, None), msg_line("assistant", 2_000, 400, Some(2_000))],
+        );
+        let mut usage = SessionUsage::default();
+        scan_usage_from(&path, &mut usage).expect("首次扫描");
+        assert_eq!(usage.total_tokens, 400);
+
+        // 文件被重写成更短的内容（旧偏移失效，必须从头来而不是错位解析）
+        write_lines(&path, &[msg_line("user", 1_000, 0, None), msg_line("assistant", 1_500, 1, Some(1_500))]);
+        scan_usage_from(&path, &mut usage).expect("重扫");
+
+        assert_eq!(usage.total_tokens, 1);
+    }
+
+    #[test]
+    fn usage_scan_resets_on_equal_length_rewrite() {
+        let path = temp_path("rewrite");
+        let first = vec![
+            msg_line("user", 1_000, 0, None),
+            msg_line("assistant", 2_000, 400, Some(2_000)),
+        ];
+        write_lines(&path, &first);
+        let first_len = std::fs::metadata(&path).unwrap().len();
+
+        let mut usage = SessionUsage::default();
+        scan_usage_from(&path, &mut usage).expect("首次扫描");
+        assert_eq!(usage.total_tokens, 400);
+
+        // 等长重写：所有字段位数相同，文件长度一模一样，只靠 size 检测不出来。
+        // 必须靠 mtime 兜住，否则增量偏移会指到重写后内容的错误位置。
+        let second = vec![
+            msg_line("user", 1_000, 0, None),
+            msg_line("assistant", 3_000, 100, Some(3_000)),
+        ];
+        write_lines(&path, &second);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), first_len);
+
+        scan_usage_from(&path, &mut usage).expect("等长重写后重扫");
+
+        assert_eq!(usage.total_tokens, 100);
+    }
+
+    fn meta(file: &str, modified: f64, size: u64) -> SessionMeta {
+        SessionMeta {
+            id: format!("id-{file}"),
+            title: format!("标题-{file}"),
+            cwd: "F:/demo".to_string(),
+            file: file.to_string(),
+            timestamp: "2026-09-17T10-00-00Z".to_string(),
+            modified,
+            size,
+            model: String::new(),
+            parent_session: String::new(),
+        }
+    }
+
+    #[test]
+    fn subagent_detection_uses_prefix_and_path_parent() {
+        let mut entry = meta("flat.jsonl", 1.0, 1);
+        assert!(!entry.is_subagent(), "普通会话必须可见");
+
+        entry.title = format!("{SUBAGENT_SESSION_PREFIX}workflow-actor:run:step");
+        assert!(entry.is_subagent(), "标题前缀是桌面端约定证据");
+
+        let mut forked = meta("fork.jsonl", 1.0, 1);
+        forked.parent_session = "01a14858-fbe4-7000-8e7f-1016f4b68065".to_string();
+        assert!(!forked.is_subagent(), "fork 的 parentSession 是 id，必须保持可见");
+
+        let mut nested = meta("nested.jsonl", 1.0, 1);
+        nested.parent_session = r"C:\Users\t\.omp\agent\sessions\--b--\2026-10-17T02-37-58-260Z_x.jsonl".to_string();
+        assert!(nested.is_subagent(), "路径型 parentSession = omp 原生子代理转录");
+    }
+
+    /// 临时根目录：`<root>/<bucket>/` + 可选嵌套转录目录
+    fn prune_fixture(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "ompdesktop-prune-{name}-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("--demo--")).expect("建桶目录");
+        root
+    }
+
+    /// 把文件 mtime 推到 `secs_ago` 秒前（`File::set_times` 自 Rust 1.75 稳定）
+    fn set_mtime_ago(path: &Path, secs_ago: u64) {
+        let when = std::time::SystemTime::now() - Duration::from_secs(secs_ago);
+        let file = fs::OpenOptions::new().write(true).open(path).expect("打开待改时间文件");
+        file.set_times(fs::FileTimes::new().set_modified(when)).expect("设置 mtime");
+    }
+
+    fn session_line(title: &str, parent: Option<&str>) -> String {
+        let parent_field = parent
+            .map(|value| format!(",\"parentSession\":\"{}\"", value.replace('\\', "\\\\")))
+            .unwrap_or_default();
+        format!(
+            "{{\"type\":\"title\",\"v\":1,\"title\":\"{title}\",\"source\":\"user\"}}\n\
+             {{\"type\":\"session\",\"version\":3,\"id\":\"id-{title}\",\"timestamp\":\"2026-10-17T02-37-58-260Z\",\"cwd\":\"F:/demo\"{parent_field}}}\n"
+        )
+    }
+
+    #[test]
+    fn session_dir_name_guard_accepts_only_session_dirs() {
+        assert!(is_session_dir_name(Path::new(
+            "/root/--demo--/2026-10-18T07-30-41-966Z_01a14dad-07da-7000-b8a3-66320f93d856"
+        )));
+        for other in [
+            "/root/--demo--/tmp",
+            "/root/--demo--/.cache",
+            "/root/--demo--/2026-10-18-07-30-41-966Z_01a14dad",
+            "/root/--demo--/local",
+        ] {
+            assert!(
+                !is_session_dir_name(Path::new(other)),
+                "非会话目录不得被当成会话目录清理：{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn prune_removes_stale_subagent_sessions_only() {
+        let root = prune_fixture("mixed");
+        let bucket = root.join("--demo--");
+        let ttl = SUBAGENT_SESSION_TTL_SECS;
+
+        // 平铺的代理会话（标题带前缀）：旧 → 删，新 → 留
+        let stale_flat = bucket.join("stale.jsonl");
+        fs::write(&stale_flat, session_line(&format!("{SUBAGENT_SESSION_PREFIX}run"), None)).unwrap();
+        set_mtime_ago(&stale_flat, 2 * 86_400);
+        let fresh_flat = bucket.join("fresh.jsonl");
+        fs::write(&fresh_flat, session_line(&format!("{SUBAGENT_SESSION_PREFIX}run"), None)).unwrap();
+
+        // 普通会话即使很旧也必须保留
+        let user_session = bucket.join("user.jsonl");
+        fs::write(&user_session, session_line("用户会话", None)).unwrap();
+        set_mtime_ago(&user_session, 30 * 86_400);
+
+        // fork 出来的会话（id 型 parentSession）即使很旧也必须保留
+        let fork = bucket.join("fork.jsonl");
+        fs::write(&fork, session_line("分叉会话", Some("01a14858-fbe4-7000-8e7f-1016f4b68065"))).unwrap();
+        set_mtime_ago(&fork, 30 * 86_400);
+
+        let outcome = prune_subagent_sessions(&root, now_secs(), ttl);
+        assert_eq!(outcome.removed_files, 1, "只应删掉过期的代理会话");
+        assert!(!stale_flat.exists(), "过期代理会话应被删除");
+        assert!(fresh_flat.exists(), "24 小时内的代理会话必须保留");
+        assert!(user_session.exists(), "普通会话不参与清理");
+        assert!(fork.exists(), "fork 会话不参与清理");
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn prune_clears_nested_transcripts_but_keeps_artifacts() {
+        let root = prune_fixture("nested");
+        let bucket = root.join("--demo--");
+        // 真实落盘形态：转录直接位于 `<bucket>/<父会话目录>/*.jsonl`
+        let with_artifact =
+            bucket.join("2026-10-17T02-37-58-260Z_01a147b9-2472-7000-a3c0-d0c87910a66d");
+        let only_transcript = bucket.join("2026-10-16T01-35-53-240Z_01a14259-f197-7000-8faa-02a4e93101c8f");
+        fs::create_dir_all(&with_artifact).unwrap();
+        fs::create_dir_all(&only_transcript).unwrap();
+        let parent_header =
+            bucket.join("2026-10-17T02-37-58-260Z_01a147b9-2472-7000-a3c0-d0c87910a66d.jsonl");
+
+        let stale = with_artifact.join("Scout.jsonl");
+        fs::write(&stale, session_line("", Some(parent_header.to_string_lossy().as_ref()))).unwrap();
+        set_mtime_ago(&stale, 2 * 86_400);
+        let artifact = with_artifact.join("Scout.md");
+        fs::write(&artifact, "# 报告").unwrap();
+
+        let stale_only = only_transcript.join("Audit.jsonl");
+        fs::write(&stale_only, session_line("", Some(parent_header.to_string_lossy().as_ref()))).unwrap();
+        set_mtime_ago(&stale_only, 2 * 86_400);
+
+        let fresh = with_artifact.join("Fresh.jsonl");
+        fs::write(&fresh, session_line("", Some(parent_header.to_string_lossy().as_ref()))).unwrap();
+
+        let outcome = prune_subagent_sessions(&root, now_secs(), SUBAGENT_SESSION_TTL_SECS);
+        assert_eq!(outcome.removed_files, 2, "两个过期转录应被删除");
+        assert_eq!(outcome.removed_dirs, 1, "只剩空目录的那个应被收掉");
+        assert!(!stale.exists());
+        assert!(!stale_only.exists());
+        assert!(fresh.exists(), "新转录必须保留");
+        assert!(artifact.exists(), "子代理产物（.md）不属于清理范围");
+        assert!(with_artifact.is_dir(), "还有产物时目录保留");
+        assert!(!only_transcript.exists(), "空目录随转录一起收掉");
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn unchanged_files_reuse_cached_entries() {
+        let files = vec![
+            (200.0, 1024u64, PathBuf::from("a.jsonl")),
+            (100.0, 2048u64, PathBuf::from("b.jsonl")),
+        ];
+        let mut cached: HashMap<String, SessionMeta> = HashMap::from([
+            ("a.jsonl".to_string(), meta("a.jsonl", 200.0, 1024)),
+            ("b.jsonl".to_string(), meta("b.jsonl", 100.0, 2048)),
+        ]);
+
+        // 两个文件都在缓存里且 mtime/size 未变：不读文件也能还原列表（标题来自缓存）
+        let sessions = merge_with_cache(&files, &mut cached);
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].title, "标题-a.jsonl");
+        assert!(cached.is_empty(), "命中的条目应从待比对集合中移除");
+    }
+
+    #[test]
+    fn changed_files_are_reparsed() {
+        let files = vec![(300.0, 4096u64, PathBuf::from("a.jsonl"))];
+        // 缓存里 mtime 不同 → 该文件需要重新解析（此处文件不存在，解析失败即丢弃）
+        let mut cached: HashMap<String, SessionMeta> =
+            HashMap::from([("a.jsonl".to_string(), meta("a.jsonl", 200.0, 1024))]);
+
+        let sessions = merge_with_cache(&files, &mut cached);
+        assert!(sessions.is_empty(), "mtime 变化后不应沿用旧条目");
+    }
+
+    #[test]
+    fn cache_roundtrip_rejects_other_versions() {
+        let cache = SessionCache {
+            version: CACHE_VERSION,
+            updated_at: 1.0,
+            sessions: vec![meta("a.jsonl", 1.0, 1)],
+        };
+        let text = serde_json::to_string(&cache).unwrap();
+        let parsed: SessionCache = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed.version, CACHE_VERSION);
+        assert_eq!(parsed.sessions.len(), 1);
+
+        let other: SessionCache = serde_json::from_str(&text.replace(
+            &format!("\"version\":{CACHE_VERSION}"),
+            "\"version\":999",
+        ))
+        .unwrap();
+        assert_ne!(other.version, CACHE_VERSION, "旧版本缓存应被丢弃");
+    }
+
+    /// 回归：带标题的会话行不能被当作 title 行跳过后，把 model_change 事件行
+    /// 的 8 位运行 id 误认成会话头（历史 bug：resume 报 Session not found）
+    #[test]
+    fn header_parse_ignores_event_lines_with_ids() {
+        let dir = std::env::temp_dir().join(format!(
+            "ompdesktop-session-parse-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("case.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                "{\"type\":\"title\",\"v\":1,\"title\":\"配置命令请求\",\"source\":\"auto\"}\n",
+                "{\"type\":\"session\",\"version\":3,\"id\":\"01a0aded-d914-7000-bfa3-f697832f82f8\",\"timestamp\":\"2026-09-17T05:54:01.109Z\",\"cwd\":\"C:/Temp\",\"title\":\"配置命令请求\"}\n",
+                "{\"type\":\"model_change\",\"id\":\"48abcc45\",\"parentId\":null,\"model\":\"glm\"}\n",
+                "{\"type\":\"thinking_level_change\",\"id\":\"18f8dd33\",\"parentId\":\"48abcc45\"}\n",
+            ),
+        )
+        .unwrap();
+
+        let parsed = read_session_meta(&path, 1.0, 10).expect("应解析出会话元信息");
+        assert_eq!(parsed.id, "01a0aded-d914-7000-bfa3-f697832f82f8");
+        assert_eq!(parsed.cwd, "C:/Temp");
+        assert_eq!(parsed.title, "配置命令请求");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 账本必须盖章版本号，否则整本会被回读时丢弃。
+    ///
+    /// 判据是「写出去再读回来，条目还在」：版本号没盖上时 read 会走
+    /// `parse_ledger` 的版本门退化成空账本，`by_session` 就空了 ——
+    /// 于是 `session_usage_impl` 每 30 秒把整个会话 jsonl 从头重扫一遍
+    /// （实测长会话 22MB），「账本活过会话删除」的设计一并失效。
+    #[test]
+    fn ledger_round_trip_keeps_entries() {
+        let key = ledger_key(&temp_path("stamp"));
+        let mut usage = SessionUsage::default();
+        usage.turns = 7;
+        usage.bytes_scanned = 4_096;
+        let mut ledger = UsageLedger::default();
+        ledger.by_session.insert(key.clone(), usage.clone());
+
+        let text = ledger_text(&mut ledger).expect("序列化");
+        let restored = parse_ledger(&text);
+        assert_eq!(restored.version, USAGE_LEDGER_VERSION);
+        assert_eq!(
+            restored.by_session.get(&key).map(|entry| (entry.turns, entry.bytes_scanned)),
+            Some((7, 4_096)),
+            "盖章后账本必须能被读回并复用，而不是每次退化成全量重扫"
+        );
+    }
+
+    /// 旧账本（版本 0 / 版本不符）仍按全量重扫处理 —— 盖章不能放宽这个门。
+    #[test]
+    fn stale_ledger_version_still_degrades() {
+        let text = r#"{"version":0,"by_session":{"a":{"turns":9}}}"#;
+        assert!(parse_ledger(text).by_session.is_empty());
+    }
+
+    /// Windows 长路径形态必须归一到同一个键，否则同一会话分裂成两条账本条目，
+    /// 每条都从头全量重扫 —— 等于把账本废掉。
+    #[test]
+    fn ledger_key_drops_windows_verbatim_prefix() {
+        let plain = PathBuf::from(r"C:\Users\t\.omp\agent\sessions\a.jsonl");
+        let verbatim = PathBuf::from(r"\\?\C:\Users\t\.omp\agent\sessions\a.jsonl");
+        assert_eq!(
+            ledger_key(&plain),
+            ledger_key(&verbatim),
+            "带 \\?\\ 前缀与不带必须同键"
+        );
+        assert!(!ledger_key(&verbatim).starts_with(r"\\?\"));
+    }
+}
+

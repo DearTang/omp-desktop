@@ -1,0 +1,1298 @@
+#!/usr/bin/env node
+/**
+ * ompDesktop 远程控制中转服务（自用单文件版）。
+ *
+ * 职责只有两件：
+ *   1. 托管手机端页面（静态文件）
+ *   2. 在桌面端与手机之间按房间转发帧
+ *
+ * **它不解析任何会话内容。** `data` 帧里的 `payload` 恒是 omp 的一行原始
+ * NDJSON，本服务原样字符串转发，一个字节都不看。房间密钥在 URL fragment
+ * （`#key`）里，浏览器根本不会把它发上来，因此服务只见 roomId。
+ *
+ * 部署：见同目录 README.md。最小依赖只有一个 ws。
+ */
+import { createServer } from 'node:http'
+import { readFileSync } from 'node:fs'
+// stat / readFile / open 都要 promises 版：node:fs 的这三个是回调式，
+// await 一个字符串会报 "cb argument must be of type function"。
+//
+// 这个坑的代价是**静默**的：静态托管的每条分支都包在 try/catch 里，
+// ReferenceError 被当成「文件不存在」吞掉，于是 public/ 里文件明明在，
+// 每个 URL（含 /assets/*.js）都回 404「手机端页面未部署」。
+// 漏导入时 node --check 也不报错（未声明标识符是运行期才炸的）。
+import { open, readFile, stat } from 'node:fs/promises'
+import { extname, join, normalize, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { WebSocketServer } from 'ws'
+import { DeviceRegistry } from './devices.mjs'
+import { EnrollKeyTable, hashKey, verifyKey } from './enroll-keys.mjs'
+import { FailureCounter, SlidingWindow } from './ratelimit.mjs'
+import { createLogger } from './log.mjs'
+
+const HERE = fileURLToPath(new URL('.', import.meta.url))
+
+/**
+ * 读环境变量并去空白。
+ *
+ * 别看着多此一举：CMD 的 `set PUBLIC_URL=http://x && node a.mjs` 会把值
+ * 设成 "http://x "（`&&` 前的空格算进值里），.env / systemd Environment
+ * 里手抖多敲一个空格同理。这些值会直接拼进给人扫码的链接，
+ * 一个空格就是一条打不开的地址。
+ */
+const env = (name, fallback = '') => String(process.env[name] ?? fallback).trim()
+const num = (name, fallback) => {
+  const parsed = Number(env(name))
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
+}
+
+const PORT = num('PORT', 8787)
+const HOST = env('HOST', '0.0.0.0')
+/**
+ * 注册码。留空 = **关闭注册**，此后只有已在设备表里的机器能连。
+ *
+ * 沿用这个名字是为了不改现有部署：原先的 `DEVICE_SECRET` 就是这个值，
+ * 只是过去它被直接当成「每台桌面端的连接密钥」用。设备全部注册完之后
+ * 就可以从 .env 里删掉这一行。
+ */
+const ENROLL_KEY = env('DEVICE_SECRET')
+/** 手机端页面的静态目录（放 pnpm build:mobile 的产物）。 */
+const PUBLIC_DIR = resolve(env('PUBLIC_DIR', join(HERE, 'public')))
+/** 设备表。与 .env 同目录，需要 600。 */
+const DEVICES_FILE = resolve(env('DEVICES_FILE', join(HERE, 'devices.json')))
+/** 注册码表。与设备表同目录，需要 600（里面只有哈希，没有明文）。 */
+const ENROLL_KEYS_FILE = resolve(env('ENROLL_KEYS_FILE', join(HERE, 'enroll-keys.json')))
+
+/* ---------------- 管理面板 ---------------- */
+/**
+ * 面板网段白名单，逗号分隔的 CIDR。默认只放行 192.168.0.0/16（家用/办公局域网）。
+ *
+ * 判定发生在**任何鉴权之前**：不在白名单的请求连「面板存不存在」都探测不到。
+ * 这条网段之外要访问，部署者得显式改这里——默认配置下公网打不开面板。
+ */
+const ADMIN_ALLOW_CIDR = env('ADMIN_ALLOW_CIDR', '192.168.0.0/16')
+  .split(',')
+  .map((item) => item.trim())
+  .filter(Boolean)
+/**
+ * 管理口令哈希（scrypt$盐$派生）。留空 = 面板完全关闭。
+ *
+ * **优先读 ADMIN_PASSWORD_FILE**。这不是偏好而是必需：scrypt 哈希里的 `$`
+ * 会被 `sh`（本机是 dash）当作变量展开，双引号也挡不住，于是
+ * `ADMIN_PASSWORD_HASH="scrypt$盐$派生"` 载入后 `$` 全部消失、哈希变残值，
+ * 表现是「怎么输口令都是 bad_password」。走文件彻底绕开 shell 解析。
+ */
+// 文件优先。原顺序写成 `env || file` 会在 .env 里那个被 shell 吃掉 $ 的残值
+// （形如 "scrypt"，非空即真）上短路，文件永远读不到——而残值必然校验不过，
+// 症状就是「配了口令却一直报面板未启用」。
+const ADMIN_PASSWORD_HASH = readSecretFile(env('ADMIN_PASSWORD_FILE', '')) || env('ADMIN_PASSWORD_HASH', '')
+/** 读文件里的密钥值；文件不存在时返回空串（当作「没配」，不报错）。 */
+function readSecretFile(path) {
+  if (!path) return ''
+  try {
+    return readFileSync(resolve(HERE, path), 'utf8').trim()
+  } catch {
+    return ''
+  }
+}
+/** 会话有效期。 */
+const ADMIN_SESSION_MS = num('ADMIN_SESSION_HOURS', 24) * 60 * 60 * 1000
+/** 每 IP 每 15 分钟允许的登录尝试次数。 */
+const ADMIN_LOGIN_LIMIT = num('ADMIN_LOGIN_LIMIT', 5)
+/**
+ * 房间的**绝对**存活上限，到点一律销毁。
+ *
+ * 之前只有「没有手机接入时才回收」的条件，意味着一间只要手机一直挂着，
+ * 房间密钥就能一直用下去。改成绝对的之后，手机会被踢下线、需要重新扫码，
+ * 这是有意的：密钥的有效期必须有个硬上界，不能由对端是否在线来决定。
+ */
+const ROOM_TTL_MS = num('ROOM_TTL_MS', 8 * 60 * 60 * 1000)
+/**
+ * 桌面端可申请的链接有效期档位（天）。表外的值一律回落 ROOM_TTL_MS——
+ * 客户端传来的 TTL 只是建议，上限必须由部署侧掌握。
+ * 与桌面端 config.rs 的 ROOM_TTL_DAY_OPTIONS 保持一致。
+ */
+const ROOM_TTL_DAYS_ALLOWED = new Set([1, 7, 15, 30])
+/** 设备密钥有效期。到期后桌面端用注册码自动重新注册。 */
+const DEVICE_KEY_TTL_MS = num('DEVICE_KEY_TTL_DAYS', 30) * 24 * 60 * 60 * 1000
+const LOG_LEVEL = env('LOG_LEVEL', 'info')
+
+// 容量与速率。默认按「自用、偶尔几个房间」定，不是按公网服务定。
+const MAX_ROOMS = num('MAX_ROOMS', 16)
+const ROOM_CREATE_PER_MIN = num('ROOM_CREATE_PER_MIN', 10)
+const CONNECT_PER_MIN = num('CONNECT_PER_MIN', 60)
+const CODE_ATTEMPT_PER_MIN = num('CODE_ATTEMPT_PER_MIN', 20)
+/** 每 IP 每分钟注册尝试。注册码校验走 scrypt，是唯一会占住主线程的鉴权分支。 */
+const ENROLL_ATTEMPT_PER_MIN = num('ENROLL_ATTEMPT_PER_MIN', 5)
+/** 设备表上限，防止拿着注册码无限追加条目。 */
+const MAX_DEVICES = num('MAX_DEVICES', 64)
+/** 同一 IP 在这个窗口内失败达到该次数就单独告警一条（不拦人，只报警）。 */
+const FAILURE_BURST_WINDOW_MS = num('FAILURE_BURST_WINDOW_MS', 5 * 60 * 1000)
+const FAILURE_BURST_THRESHOLD = num('FAILURE_BURST_THRESHOLD', 30)
+/** 没有房间时多久清一次限流窗口。 */
+const SWEEP_INTERVAL_MS = num('SWEEP_INTERVAL_MS', 5 * 60 * 1000)
+
+const PROTOCOL_VERSION = 2
+
+const log = createLogger({ level: LOG_LEVEL })
+
+const registry = new DeviceRegistry(
+  DEVICES_FILE,
+  // 单码哈希已迁进注册码表；这里只保留它供「未迁完」时兼容读表，
+  // 真正的鉴权判据是 enrollTable。
+  null,
+  DEVICE_KEY_TTL_MS,
+  (event, detail) => log.warn(event, detail),
+)
+
+/**
+ * 注册码表。首次启动时把环境变量里那把 `DEVICE_SECRET` 收成一条
+ * `label=默认` 的记录——于是老版本桌面端（不带 enroll_id）继续可用，
+ * 而新版本可以按人分配独立的码。
+ */
+const enrollTable = new EnrollKeyTable(ENROLL_KEYS_FILE, (event, detail) =>
+  log.warn(event, detail),
+)
+if (ENROLL_KEY && enrollTable.count() === 0) {
+  const imported = enrollTable.importExisting('默认', hashKey(ENROLL_KEY))
+  log.info('enroll_key_imported', { id: imported, source: 'DEVICE_SECRET' })
+}
+if (!enrollTable.anyEnabled()) {
+  // 不直接退出：已注册的设备仍然可以连，只是不能再加新的。
+  // 部署者把码全部停用/吊销是正常操作。
+  log.info('enrollment_closed', { reason: '没有启用中的注册码，新设备无法注册' })
+}
+if (!ADMIN_PASSWORD_HASH) {
+  log.info('admin_disabled', { reason: '未设置 ADMIN_PASSWORD_HASH，管理面板不可用' })
+}
+
+/** 限流器。拒绝时也记账，否则攻击者可以无限重试而不消耗任何配额。 */
+const connectLimiter = new SlidingWindow(CONNECT_PER_MIN, 60_000)
+const roomCreateLimiter = new SlidingWindow(ROOM_CREATE_PER_MIN, 60_000)
+const codeLimiter = new SlidingWindow(CODE_ATTEMPT_PER_MIN, 60_000)
+/** 注册码校验要跑一次 scrypt（同步，约 10ms），不限流就能拿它占住事件循环。 */
+const enrollLimiter = new SlidingWindow(ENROLL_ATTEMPT_PER_MIN, 60_000)
+/** 只统计不拦人：出现得多本身就是信号。 */
+const failureCounter = new FailureCounter(FAILURE_BURST_THRESHOLD, FAILURE_BURST_WINDOW_MS)
+
+/** 定长比较，避免密钥被逐字节试探出来。 */
+function secretEquals(a, b) {
+  const left = Buffer.from(String(a ?? ''))
+  const right = Buffer.from(String(b ?? ''))
+  if (left.length !== right.length) return false
+  return timingSafeEqual(left, right)
+}
+
+const randomToken = () => randomBytes(16).toString('base64url')
+
+/**
+ * 验证码连续输错多少次即锁定房间。
+ *
+ * 锁定会销毁房间并通知桌面端停掉远程，用户重新开启即可恢复。
+ * 代价是「知道房间号的人可以 3 次乱按把远程打死」——这是可接受的 DoS，
+ * 换来的才是「拿到链接也进不去」。房间号是 128 位随机，撞不上；真要防就得
+ * 给「重新开启」也加冷却，自用场景不值得。
+ *
+ * 环境变量只为测试而存在：验证「跨房间的每 IP 限流」需要把这里调高，
+ * 否则房间内锁定总是先触发，压根轮不到限流器。
+ */
+const MAX_CODE_ATTEMPTS = num('MAX_CODE_ATTEMPTS', 3)
+
+/**
+ * 房间验证码必须是 6 位数字。
+ *
+ * 服务端原本对桌面端传来的 `code` 不做任何格式检查，于是 `code: '1'` 就是一个
+ * 1 位的第二因子（按每 IP 20 次/分钟的上限，二十来次就撞中），`code: ''`
+ * 则整个房间**没有任何第二因子**——而「拿到链接还不够，还得知道手机上显示的
+ * 6 位」这个设计全都建立在这个未经校验的输入上。
+ *
+ * 这里**不能**因为格式不对就静默开一个无码房间：用户界面上还亮着验证码，
+ * 实际没有，那是安全上的静默降级。必须拒绝建房。
+ */
+const CODE_PATTERN = /^\d{6}$/
+function isValidRoomCode(raw) {
+  return CODE_PATTERN.test(String(raw ?? '').trim())
+}
+
+/**
+ * 房间表。roomId 进 URL 路径（公开），key 校验手机身份（私密）。
+ * 单房间只允许一个手机页接入 —— 与 ZCode 移动端远程控制的约束一致：
+ * 两端同时往同一个会话发消息会打架。
+ */
+const rooms = new Map()
+
+function createRoom(viewOnly, code, device, ttlDays) {
+  const room = randomToken()
+  const key = randomToken()
+  const now = Date.now()
+  // 链接有效期档位由桌面端建议、本表白名单钳制。存毫秒而不是天数：
+  // 刷新换钥（rotateKey）要按同一档续期，不能退回默认。
+  const ttlMs = ROOM_TTL_DAYS_ALLOWED.has(Number(ttlDays))
+    ? Number(ttlDays) * 24 * 60 * 60 * 1000
+    : ROOM_TTL_MS
+  const entry = {
+    room,
+    key,
+    viewOnly: Boolean(viewOnly),
+    /** 6 位数字验证码。空串 = 不需要二次确认 */
+    code: String(code || '').trim(),
+    /** 已连续输错次数；达到 MAX_CODE_ATTEMPTS 即锁定 */
+    codeAttempts: 0,
+    device: null,
+    deviceId: device,
+    phone: null,
+    tabs: [],
+    createdAt: now,
+    /** 本房间的有效期（毫秒），建房档位，刷新沿用 */
+    ttlMs,
+    /** 绝对到期时间。到点一律销毁，不管有没有手机挂着——见 ROOM_TTL_MS 的说明。 */
+    expiresAt: now + ttlMs,
+  }
+  rooms.set(room, entry)
+  rescheduleExpiry()
+  log.info('room_created', { room, device, viewOnly: entry.viewOnly, hasCode: Boolean(entry.code), ttlMs })
+  return entry
+}
+
+
+/**
+ * 找同设备的活房间（未到期）。桌面端断线重连后 room_create 靠它拿回
+ * 原房间——roomId 与 key 都不变，手机手里的链接才不会因为一次心跳
+ * 超时就作废。
+ */
+function findRoomByDevice(deviceId) {
+  const now = Date.now()
+  for (const entry of rooms.values()) {
+    if (entry.deviceId === deviceId && now < entry.expiresAt) return entry
+  }
+  return null
+}
+
+function destroyRoom(room, reason, event = 'room_destroyed') {
+  const entry = rooms.get(room)
+  if (!entry) return
+  rooms.delete(room)
+  if (entry.device?.readyState === 1) send(entry.device, { t: 'room_closed', reason })
+  if (entry.phone?.readyState === 1) send(entry.phone, { t: 'closed', reason })
+  entry.device = null
+  entry.phone = null
+  rescheduleExpiry()
+  log.info(event, { room, device: entry.deviceId, reason })
+}
+
+/** 换密钥 = 刷新二维码。旧地址立即失效，已连的手机当场断开。 */
+function rotateKey(entry) {
+  entry.key = randomToken()
+  // 换钥等于重新发一张二维码，到期时间按本房间的档位往后推
+  entry.expiresAt = Date.now() + entry.ttlMs
+  rescheduleExpiry()
+  if (entry.phone) {
+    try {
+      entry.phone.close(4003, '链接已刷新')
+    } catch {
+      /* socket 可能已在关闭流程里，忽略 */
+    }
+    entry.phone = null
+  }
+  log.info('room_refreshed', { room: entry.room, device: entry.deviceId })
+  return entry
+}
+
+function send(socket, payload) {
+  if (!socket || socket.readyState !== 1) return
+  socket.send(JSON.stringify(payload))
+}
+
+/** 校验通过，正式授予该连接「这个房间的手机端」身份。 */
+function admitPhone(target, socket, peer) {
+  if (target.phone && target.phone !== socket) {
+    // 顶掉旧页面：手机上「刷新二维码」后旧页面还开着是常态，
+    // 直接拒绝会让用户对着死页面反复扫码
+    try {
+      target.phone.close(4003, '被新页面接管')
+    } catch {
+      /* ignore */
+    }
+  }
+  target.phone = socket
+  send(socket, {
+    t: 'hello_ok',
+    room: target.room,
+    access: target.viewOnly ? 'view' : 'control',
+    tabs: target.tabs,
+  })
+  if (target.device) send(target.device, { t: 'joined', phone_id: randomUUID() })
+  log.info('phone_joined', { room: target.room, peer, access: target.viewOnly ? 'view' : 'control' })
+}
+
+/**
+ * 校验一次提交的验证码。返回 true 表示通过。
+ *
+ * 这里叠了一层**跨房间的**每 IP 限流。房间内的 3 次锁定看着够用，但它
+ * 可以被绕过：攻击者拿到链接后输错 2 次，等锁定计数被一次正确输入清零
+ * （或者干脆每 3 次换一个房间），实际上等于没有上界。按 IP 累计才能给
+ * 在线爆破一个真正的天花板。
+ */
+function checkCode(target, socket, given, peer) {
+  const gate = codeLimiter.hit(peer)
+  if (!gate.allowed) {
+    log.warn('rate_limited', { peer, room: target.room, gate: 'code', count: gate.count, limit: CODE_ATTEMPT_PER_MIN })
+    send(socket, { t: 'error', code: 'rate_limited', message: '尝试过于频繁，请稍后再试' })
+    try {
+      socket.close(4029, 'rate_limited')
+    } catch {
+      /* ignore */
+    }
+    return false
+  }
+  if (secretEquals(given, target.code)) return true
+  rejectCode(target, socket, given, peer)
+  return false
+}
+
+/**
+ * 验证码错误。累计到上限即锁定：通知桌面端停掉远程、通知手机、
+ * 销毁房间（链接与验证码同时作废）。
+ */
+function rejectCode(target, socket, given, peer) {
+  target.codeAttempts += 1
+  const left = MAX_CODE_ATTEMPTS - target.codeAttempts
+  if (left > 0) {
+    log.warn('code_rejected', { room: target.room, peer, attempts: target.codeAttempts })
+    send(socket, { t: 'bad_code', attemptsLeft: left, message: '验证码不正确' })
+    return
+  }
+  const reason = `验证码连续输错 ${target.codeAttempts} 次，远程已停止`
+  log.warn('lockout', { room: target.room, peer, attempts: target.codeAttempts })
+  // 桌面端收到后立刻停远程并弹提醒——这是「别人在试我的链接」的唯一信号
+  if (target.device) {
+    send(target.device, { t: 'security_lockout', reason, attempts: target.codeAttempts })
+  }
+  send(socket, { t: 'error', code: 'locked', message: '验证码错误次数过多，远程已停止' })
+  try {
+    socket.close(4001, 'locked')
+  } catch {
+    /* ignore */
+  }
+  destroyRoom(target.room, reason)
+}
+
+/**
+ * 房间回收调度器。
+ *
+ * 不用固定间隔轮询：那样房间会最多比到期时间多活一个周期（按 60 秒算就是
+ * 一个已经「过期」的链接还能多用一分钟）。改成算出**下一个**要到期的时间，
+ * 睡到那一刻再醒，到期瞬间即销毁。
+ *
+ * 同样周期性地清一下限流窗口，否则 IP 多了内存只增不减。
+ */
+let expiryTimer = null
+function scheduleExpiry() {
+  if (expiryTimer) {
+    clearTimeout(expiryTimer)
+    expiryTimer = null
+  }
+  let earliest = Infinity
+  for (const entry of rooms.values()) {
+    if (entry.expiresAt < earliest) earliest = entry.expiresAt
+  }
+  const now = Date.now()
+  const sweepAll = (at) => {
+    connectLimiter.sweep(at)
+    roomCreateLimiter.sweep(at)
+    codeLimiter.sweep(at)
+    enrollLimiter.sweep(at)
+    // 失败聚合计数器同样要清：扫端口的 IP 会给每一台都留一条永久常驻的 Map
+    failureCounter.sweep(at)
+    // 管理会话挂在同一个清扫点上：另起一个定时器只会多一条永不退出的路径
+    sweepAdminSessions(at)
+  }
+  if (earliest === Infinity) {
+    // 没有房间：睡到下一个清理周期就够了
+    expiryTimer = setTimeout(() => {
+      expiryTimer = null
+      sweepAll(Date.now())
+      scheduleExpiry()
+    }, SWEEP_INTERVAL_MS)
+    expiryTimer.unref?.()
+    return
+  }
+  // 留 50ms 余量，避免「算出来的 deadline 正好是现在」这种边界抖动
+  const delay = Math.max(50, Math.min(earliest - now + 50, SWEEP_INTERVAL_MS))
+  expiryTimer = setTimeout(() => {
+    expiryTimer = null
+    const current = Date.now()
+    for (const [room, entry] of rooms) {
+      // 到期是**无条件**的：以前会 `if (entry.phone) continue`，
+      // 等于「只要手机一直挂着，房间密钥就永不过期」——那不叫有效期。
+      if (current >= entry.expiresAt) {
+        destroyRoom(room, '房间已到期，请回到桌面端重新生成二维码', 'room_expired')
+      }
+    }
+    sweepAll(current)
+    scheduleExpiry()
+  }, delay)
+  expiryTimer.unref?.()
+}
+
+/** 房间集合一变（建/销/换钥）就重算调度。 */
+function rescheduleExpiry() {
+  scheduleExpiry()
+}
+
+/**
+ * 建房前的容量检查。
+ *
+ * 超限时先回收**最老的、且没有手机接入**的房间：那种房间的主人大概率已经
+ * 走了，留着只是占位置。全都在用（都有手机）就真的一间也回收不掉，
+ * 只能拒绝——这时候硬踢一间正在被人用的房间，比让新用户开不了更糟。
+ */
+function makeRoom(deviceId) {
+  if (rooms.size < MAX_ROOMS) return { ok: true }
+  const evictable = [...rooms.values()]
+    .filter((entry) => !entry.phone)
+    .sort((a, b) => a.createdAt - b.createdAt)
+  const victim = evictable[0]
+  if (victim) {
+    destroyRoom(victim.room, '超出房间上限，回收最久未使用的房间', 'capacity')
+    return { ok: true }
+  }
+  return { ok: false }
+}
+
+// ------------------------------------------------------------------ 静态资源
+
+/** `resolveStatic` 的三种结果。分开成常量而不是用 null，避免调用处把 400 误判成 403。 */
+const BAD_REQUEST = Symbol('bad-request')
+const FORBIDDEN = Symbol('forbidden')
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.woff2': 'font/woff2',
+  '.ico': 'image/x-icon',
+}
+
+/**
+ * 解析静态文件路径。必须挡住 `..` 逃逸——否则 relay 会被当成任意文件读取器，
+ * 而它跑在有公网地址的机器上。
+ *
+ * `decodeURIComponent` 对畸形百分号编码（`/%`、`/%zz`）会抛 `URIError`。
+ * 这个函数原先直接往外抛，调用点是 **async 的** http listener，Node 不消费
+ * 它的 promise → unhandledRejection → 进程直接退出。也就是说一行
+ * `GET /%` 就能把中转服务打挂，而且这还是条未认证的请求。实测复现过。
+ */
+function resolveStatic(urlPath) {
+  let decoded
+  try {
+    decoded = decodeURIComponent(urlPath.split('?')[0])
+  } catch {
+    return BAD_REQUEST
+  }
+  const relative = normalize(decoded).replace(/^[/\\]+/, '')
+  const target = resolve(PUBLIC_DIR, relative)
+  if (target !== PUBLIC_DIR && !target.startsWith(PUBLIC_DIR + sep)) return FORBIDDEN
+  return target
+}
+
+// ------------------------------------------------------------------ 管理面板
+
+/**
+ * 面板只在**内网网段**可达，且判定发生在任何鉴权之前。
+ *
+ * 顺序是有意的：不在白名单的请求连「面板存不存在」都探测不到，返回的是
+ * 与普通 404 无法区分的东西。反过来（先 401 再判网段）等于对外暴露一个
+ * 「这里有��需要口令」的入口，可以被无成本地扫出来。
+ */
+function clientIp(req) {
+  // 反代会注入这两个头；都没有就是直连。取 X-Forwarded-For 的**第一跳**
+  // ——那是原始客户端，后面的段是逐级追加的代理自己。
+  const real = String(req.headers['x-real-ip'] ?? '').trim()
+  if (real) return real
+  const forwarded = String(req.headers['x-forwarded-for'] ?? '').trim()
+  if (forwarded) return forwarded.split(',')[0].trim()
+  return String(req.socket?.remoteAddress ?? '')
+}
+
+/** IPv4 → 数值；IPv6 记 0（不进白名单，除非部署者显式放开）。 */
+function ipToNumber(ip) {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(String(ip ?? ''))
+  if (!match) return 0
+  const [a, b, c, d] = match.slice(1, 5).map((part) => Number(part))
+  if ([a, b, c, d].some((part) => part > 255)) return 0
+  return ((a << 24) >>> 0) + (b << 16) + (c << 8) + d
+}
+
+/** '192.168.0.0/16' → { base, mask }。配置写错时整段白名单失效（拒绝优先）。 */
+const ADMIN_CIDRS = ADMIN_ALLOW_CIDR.map((item) => {
+  const [address, bits] = item.split('/')
+  const base = ipToNumber(address)
+  const prefix = Number(bits ?? 32)
+  if (!base || !Number.isFinite(prefix) || prefix < 0 || prefix > 32) {
+    log.warn('admin_cidr_invalid', { cidr: item })
+    return null
+  }
+  const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0
+  return { base: (base & mask) >>> 0, mask }
+}).filter(Boolean)
+
+function ipAllowed(ip) {
+  const value = ipToNumber(ip)
+  if (!value) return false
+  return ADMIN_CIDRS.some((cidr) => (value & cidr.mask) >>> 0 === cidr.base)
+}
+
+/** 会话表。进程内存：重启即失效——管理会话不该比这更持久。 */
+const adminSessions = new Map()
+/** 每 IP 登录尝试。口令爆破是面板唯一值得防的攻击。 */
+const adminLoginLimiter = new SlidingWindow(ADMIN_LOGIN_LIMIT, 15 * 60 * 1000)
+
+function adminPeer(req) {
+  return clientIp(req)
+}
+
+function readCookie(req, name) {
+  const raw = String(req.headers.cookie ?? '')
+  for (const part of raw.split(';')) {
+    const [key, ...rest] = part.trim().split('=')
+    if (key === name) return decodeURIComponent(rest.join('='))
+  }
+  return ''
+}
+
+function json(res, status, payload, headers = {}) {
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    ...headers,
+  })
+  res.end(JSON.stringify(payload))
+}
+
+/** 读请求体。上限 64KB：面板的表单都很小，不设上限就是一条打内存的请求。 */
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = []
+    let size = 0
+    req.on('data', (chunk) => {
+      size += chunk.length
+      if (size > 64 * 1024) {
+        reject(new Error('body too large'))
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      try {
+        const text = Buffer.concat(chunks).toString('utf8')
+        resolve(text ? JSON.parse(text) : {})
+      } catch (error) {
+        reject(new Error(`bad json: ${String(error?.message ?? error)}`))
+      }
+    })
+    req.on('error', reject)
+  })
+}
+
+/** 清理过期会话。挂在既有的清扫定时器上，不另起一个。 */
+function sweepAdminSessions(now = Date.now()) {
+  for (const [token, expires] of adminSessions) {
+    if (expires <= now) adminSessions.delete(token)
+  }
+}
+
+function adminAuthenticated(req) {
+  const token = readCookie(req, 'omp_admin')
+  if (!token) return false
+  const expires = adminSessions.get(token)
+  if (!expires) return false
+  if (expires <= Date.now()) {
+    adminSessions.delete(token)
+    return false
+  }
+  return true
+}
+
+/**
+ * 读 relay 自己的日志给面板看。
+ *
+ * 读**日志文件**而不是 journalctl：部署形态不统一——systemd 起的能上
+ * journald，直接 `./run.sh` 起的 stdout 挂在终端上什么都不留。走文件
+ * 两种形态都拿得到，代价只是部署时把 stdout 重定向到 LOG_FILE 指向的位置。
+ *
+ * 只读末尾 4 MiB：日志会一直长，全量读进来面板一打开就吃掉几百 MB。
+ */
+async function readLogLines({ event = '', limit = 300 } = {}) {
+  const file = resolve(HERE, env('LOG_FILE', 'relay.log'))
+  try {
+    const handle = await open(file, 'r')
+    try {
+      const { size } = await handle.stat()
+      const span = Math.min(size, 4 * 1024 * 1024)
+      const buffer = Buffer.alloc(span)
+      await handle.read(buffer, 0, span, size - span)
+      const lines = buffer
+        .toString('utf8')
+        .split('\n')
+        .filter((line) => line.startsWith('{'))
+        .filter((line) => (event ? line.includes(`"event":"${event}"`) : true))
+        .slice(-limit)
+      return { lines, file }
+    } finally {
+      await handle.close()
+    }
+  } catch (error) {
+    return { lines: [], file, error: String(error?.message ?? error) }
+  }
+}
+/** 审计：谁、从哪、对谁做了什么、结果如何。 */
+function audit(req, action, target, ok, reason = '') {
+  log.warn('admin_audit', { action, target, ok, peer: adminPeer(req), ...(reason ? { reason } : {}) })
+}
+
+/**
+ * 管理面板的请求分发。返回 false 表示「不是本函数该管的」。
+ *
+ * 顺序：网段 → 面板是否启用 → 会话 → 具体路由。**网段在最前**是安全要求，
+ * 其余的顺序只影响提示是否友好。
+ */
+async function handleAdmin(req, res) {
+  const path = (req.url ?? '').split('?')[0]
+  if (!path.startsWith('/admin')) return false
+
+  // 1) 网段白名单。早于一切：探测者拿到的应当是 404 而不是 401。
+  if (!ipAllowed(clientIp(req))) {
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
+    res.end('not found')
+    return true
+  }
+
+  // 2) 面板本身是否启用（没设口令就是没开）
+  if (!ADMIN_PASSWORD_HASH) {
+    json(res, 404, { error: 'admin_disabled' })
+    return true
+  }
+
+  // 3) 登录接口：不需要已有会话，其余都需要
+  if (path === '/admin/api/login') {
+    if (req.method !== 'POST') {
+      json(res, 405, { error: 'method_not_allowed' })
+      return true
+    }
+    const peer = adminPeer(req)
+    const gate = adminLoginLimiter.hit(peer)
+    if (!gate.allowed) {
+      audit(req, 'login', '', false, 'rate_limited')
+      log.warn('admin_login_rate_limited', { peer, count: gate.count, limit: ADMIN_LOGIN_LIMIT })
+      json(res, 429, { error: 'rate_limited' })
+      return true
+    }
+    let body
+    try {
+      body = await readBody(req)
+    } catch (error) {
+      json(res, 400, { error: 'bad_request', reason: String(error?.message ?? error) })
+      return true
+    }
+    // 常量时间比对：口令错没错不体现在耗时上
+    if (!verifyKey(String(body.password ?? ''), ADMIN_PASSWORD_HASH)) {
+      audit(req, 'login', '', false, 'bad_password')
+      log.warn('admin_login_failed', { peer })
+      json(res, 401, { error: 'bad_password' })
+      return true
+    }
+    const token = randomBytes(24).toString('base64url')
+    adminSessions.set(token, Date.now() + ADMIN_SESSION_MS)
+    audit(req, 'login', '', true)
+    const maxAge = Math.floor(ADMIN_SESSION_MS / 1000)
+    json(
+      res,
+      200,
+      { ok: true, expiresIn: maxAge },
+      { 'set-cookie': `omp_admin=${token}; HttpOnly; SameSite=Strict; Path=/admin; Max-Age=${maxAge}` },
+    )
+    return true
+  }
+
+  // 4) 其余接口都要会话
+  if (!adminAuthenticated(req)) {
+    json(res, 401, { error: 'unauthorized' })
+    return true
+  }
+
+  if (path === '/admin/api/logout' && req.method === 'POST') {
+    adminSessions.delete(readCookie(req, 'omp_admin'))
+    audit(req, 'logout', '', true)
+    json(res, 200, { ok: true }, { 'set-cookie': 'omp_admin=; HttpOnly; SameSite=Strict; Path=/admin; Max-Age=0' })
+    return true
+  }
+
+  // 码表：列出 / 生成 / 改 / 吊销
+  if (path === '/admin/api/codes' && req.method === 'GET') {
+    // 带上每把码名下的设备台数，面板不必二次请求
+    json(res, 200, {
+      keys: enrollTable.list().map((record) => ({
+        ...record,
+        deviceCount: registry.countByEnrollId(record.id),
+      })),
+    })
+    return true
+  }
+
+  if (path === '/admin/api/codes' && req.method === 'POST') {
+    let body
+    try {
+      body = await readBody(req)
+    } catch (error) {
+      json(res, 400, { error: 'bad_request', reason: String(error?.message ?? error) })
+      return true
+    }
+    const created = enrollTable.create(body.label, body.maxDevices)
+    audit(req, 'create_code', created.id, true, body.label ? String(body.label) : '')
+    // 明文只在这里出现一次，之后 list() 永远拿不到
+    json(res, 201, {
+      id: created.id,
+      secret: created.secret,
+      label: created.record.label,
+      maxDevices: created.record.maxDevices,
+    })
+    return true
+  }
+
+  const codeMatch = /^\/admin\/api\/codes\/([A-Za-z0-9-]+)$/.exec(path)
+  if (codeMatch) {
+    const id = codeMatch[1]
+    if (!enrollTable.byId(id)) {
+      json(res, 404, { error: 'not_found' })
+      return true
+    }
+    if (req.method === 'PATCH') {
+      let body
+      try {
+        body = await readBody(req)
+      } catch (error) {
+        json(res, 400, { error: 'bad_request', reason: String(error?.message ?? error) })
+        return true
+      }
+      const updated = enrollTable.update(id, body, registry.countByEnrollId(id))
+      audit(req, 'update_code', id, true)
+      json(res, 200, { key: updated })
+      return true
+    }
+    if (req.method === 'DELETE') {
+      const ok = enrollTable.revoke(id)
+      audit(req, 'revoke_code', id, ok)
+      json(res, ok ? 200 : 404, ok ? { ok } : { error: 'not_found' })
+      return true
+    }
+    json(res, 405, { error: 'method_not_allowed' })
+    return true
+  }
+
+  // 设备表：给面板看「哪个码带进来几台」
+  if (path === '/admin/api/devices' && req.method === 'GET') {
+    json(res, 200, { devices: registry.list() })
+    return true
+  }
+
+  // 日志：读的是 journald 里 relay 自己写的那份，与 `journalctl -u <unit>` 同一来源。
+  // 过滤在本地做而不是用 journalctl 的 -g：那个参数要 systemd 237+，
+  // 老版本上会直接报错而不是忽略。
+  if (path === '/admin/api/logs' && req.method === 'GET') {
+    const query = new URLSearchParams((req.url ?? '').split('?')[1] ?? '')
+    const event = String(query.get('event') ?? '').trim()
+    const limit = Math.max(20, Math.min(500, Number(query.get('limit')) || 300))
+    const data = await readLogLines({ event, limit })
+    json(res, 200, data)
+    return true
+  }
+
+  return false
+}
+
+const server = createServer(async (req, res) => {
+  // 管理面板。**网段判定放在最前面**：不在白名单的来源连 404 都拿不到，
+  // 更谈不上知道这里有个需要口令的入口。
+  if ((req.url ?? '').startsWith('/admin')) {
+    const handled = await handleAdmin(req, res)
+    if (handled !== false) return
+    // 走到这里说明路径在 /admin 下但没匹配到任何接口：回 404，
+    // 不落回静态目录——那里只有手机端页面，回落会让人以为面板坏了
+    json(res, 404, { error: 'not_found' })
+    return
+  }
+  // 健康检查：给反代做探活用。顺带把容量暴露出来，方便看是不是快到上限了
+  if (req.url === '/healthz') {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(
+      JSON.stringify({
+        ok: true,
+        rooms: rooms.size,
+        maxRooms: MAX_ROOMS,
+        devices: registry.count(),
+        enrollmentOpen: registry.enrollmentOpen(),
+      }),
+    )
+    return
+  }
+  // 链接形如 /r/<roomId>，回落到手机端首页；密钥在 fragment 里，服务器收不到
+  const candidate = resolveStatic(req.url || '/')
+  if (candidate === BAD_REQUEST) {
+    res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' })
+    res.end('地址编码不合法')
+    return
+  }
+  if (candidate === FORBIDDEN) {
+    res.writeHead(403).end('forbidden')
+    return
+  }
+  let target = candidate
+  try {
+    const info = await stat(target)
+    if (info.isDirectory()) target = join(target, 'index.html')
+    await stat(target)
+  } catch {
+    // SPA 兜底：手机从 /r/<room> 进来，静态目录里没有这个路径，交给前端解析。
+    // index.html 是标准名；mobile.html 是旧构建的产物名，一并认。
+    target = null
+    for (const name of ['index.html', 'mobile.html']) {
+      const candidateIndex = join(PUBLIC_DIR, name)
+      try {
+        await stat(candidateIndex)
+        target = candidateIndex
+        break
+      } catch {
+        /* 试下一个 */
+      }
+    }
+    if (!target) {
+      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
+      res.end('手机端页面未部署：请把 build:mobile 的产物放进 public/')
+      return
+    }
+  }
+  try {
+    const body = await readFile(target)
+    res.writeHead(200, {
+      'content-type': MIME[extname(target)] || 'application/octet-stream',
+      // 手机端资源带 hash，内容不会变；index.html 必须每次回源否则更新不生效
+      'cache-control': target.endsWith('.html') ? 'no-cache' : 'public, max-age=31536000, immutable',
+    })
+    res.end(body)
+  } catch {
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
+    res.end('手机端页面未部署：请把 build:mobile 的产物放进 public/')
+  }
+})
+
+// ------------------------------------------------------------------ WebSocket
+
+const wss = new WebSocketServer({
+  server,
+  path: '/ws',
+  // ws 默认 100 MiB/帧。未认证的一条连接只要发一个满帧，ws 会**先把整条
+  // 缓冲完**再触发 message，峰值内存翻倍——几条并发就 OOM。而 data 帧装的
+  // 只是一行 omp NDJSON（或手机上行的一帧 prompt）。
+  //
+  // 上限取 8 MiB 是为了容纳带图片的 prompt：手机端把图片压到长边 1600px
+  // 后仍是 base64（约原图 1.37 倍），一张高细节截图可以到 1–2 MiB。
+  // 原来的 1 MiB 会把这类消息整帧拒掉，表现为「发了但什么都没发生」。
+  // 与桌面端 `remote::protocol::MAX_PAYLOAD_BYTES` 同一口径。
+  maxPayload: 8 * 1024 * 1024,
+  // 显式关掉：perMessageDeflate 开着的话，一个高压缩比的小包能膨胀成压缩炸弹
+  perMessageDeflate: false,
+})
+
+wss.on('connection', (socket, request) => {
+  const peer = request.socket.remoteAddress
+  /** 反代/直连都可能改写 Host，取不到时留空由 linkOf 兜底 */
+  const requestHost = request.headers.host || ''
+  /** 首帧握手之后才知道对面是谁 */
+  let role = null
+  let entry = null
+  let deviceId = null
+  /** 建房限流按连接计：同一 IP 重连不会继承上一条连接的配额。 */
+  const connId = randomUUID()
+
+  // 建连限流。放在最前面：握手之前就把明显超量的连接挡掉，
+  // 否则攻击者可以在鉴权之前先耗光你的连接数。
+  const connectGate = connectLimiter.hit(peer)
+  if (!connectGate.allowed) {
+    log.warn('rate_limited', { peer, gate: 'connect', count: connectGate.count, limit: CONNECT_PER_MIN })
+    send(socket, { t: 'error', code: 'rate_limited', message: '连接过于频繁，请稍后再试' })
+    socket.close(4029, 'rate_limited')
+    return
+  }
+  log.debug('connect', { peer })
+
+  /**
+   * 握手失败一定要落日志：客户端只看到 socket 关闭，
+   * 服务端不记的话排查时两边对不上，只能靠猜。
+   *
+   * 鉴权类失败额外喂给聚合计数器——单个 IP 反复失败本身就是要报警的事件。
+   */
+  const fail = (code, message, detail = {}) => {
+    log.warn('handshake_rejected', { peer, code, reason: message, ...detail })
+    if (code === 'bad_secret' || code === 'unknown_device' || code === 'key_expired' || code === 'bad_enroll') {
+      if (failureCounter.hit(peer)) {
+        log.error('auth_failure_burst', { peer, count: failureCounter.count(peer) })
+      }
+    }
+    send(socket, { t: 'error', code, message })
+    socket.close(4000, code)
+  }
+
+  socket.on('message', (raw) => {
+    let frame
+    try {
+      frame = JSON.parse(raw.toString())
+    } catch {
+      return fail('bad_frame', '不是合法的 JSON 帧')
+    }
+
+    /* ---------------- 握手 ---------------- */
+    if (!role) {
+      if (frame?.t !== 'hello') return fail('hello_required', '首帧必须是 hello')
+
+      if (frame.role === 'device' || frame.device_id) {
+        if (frame.protocol !== PROTOCOL_VERSION) {
+          // 这条会直接显示在手机上，得说清该做什么，而不是丢一个
+          // 「协议版本不匹配（服务端 2）」让人干瞪眼
+          return fail('bad_protocol', '页面版本与中转服务不一致，请刷新页面；仍不行请联系部署者升级中转服务')
+        }
+        deviceId = String(frame.device_id || '')
+        // device_id 是设备表的主键，空串/超长会让表里出现无法辨认、也无法定向吊销的条目
+        if (!deviceId || deviceId.length > 64) {
+          return fail('bad_device_id', '设备标识不合法')
+        }
+
+        // 快路径：已在册设备直接用设备密钥过，注册码永远不上网线
+        if (frame.key) {
+          const verdict = registry.verify(deviceId, frame.key)
+          if (verdict === 'ok') {
+            const record = registry.get(deviceId)
+            role = 'device'
+            send(socket, {
+              t: 'hello_ok',
+              device_id: deviceId,
+              enrolled: true,
+              key_expires_at: record.expiresAt,
+            })
+            log.debug('connect', { peer, device: deviceId, role: 'device' })
+            return
+          }
+          if (verdict === 'expired') {
+            return fail('key_expired', '设备密钥已过期，请重新注册', { device: deviceId })
+          }
+          if (verdict === 'bad') {
+            return fail('bad_secret', '设备密钥不匹配', { device: deviceId })
+          }
+          // unknown：设备不在表里，落到下面的注册流程
+        }
+
+        // 注册路径：拿注册码换一枚属于这台设备自己的密钥
+        //
+        // 「表里一把都没有」= 部署者关闭注册；而「有表但全部停用」= 码被逐把停用。
+        // 两者对桌面端的处置完全不同：前者要去部署者那儿开注册，后者是「你的码
+        // 被停用、换一把」。合成同一句的话，用户既不知道找谁，也不知道该做什么。
+        if (enrollTable.count() === 0) {
+          return fail('unknown_device', '该设备未注册，且本服务已关闭注册', { device: deviceId })
+        }
+        if (!frame.enroll) {
+          return fail('enroll_required', '请先填写注册码', { device: deviceId })
+        }
+        // 注册码校验走 scrypt（同步阻塞主线程约 10ms），是全服务唯一
+        // 「未认证 + 无限流 + 阻塞事件循环」的鉴权分支。不限流的话几个源
+        // 就能把别人的房间和连接一起拖死。限流必须在跑 scrypt **之前**。
+        const enrollGate = enrollLimiter.hit(peer)
+        if (!enrollGate.allowed) {
+          log.warn('rate_limited', { peer, device: deviceId, gate: 'enroll', count: enrollGate.count, limit: ENROLL_ATTEMPT_PER_MIN })
+          return fail('rate_limited', '注册尝试过于频繁，请稍后再试', { device: deviceId })
+        }
+        // 带 enroll_id 时只校验那一把（一次 scrypt）；不带的是老版本客户端，
+        // 走兼容路径逐个比对启用中的码——CPU 代价更高，日志里能看出来是谁没升级。
+        const enrollId = String(frame.enroll_id ?? '')
+        const verdict = enrollTable.verify(enrollId, frame.enroll, registry.countByEnrollId(enrollId))
+        if (!verdict.ok) {
+          // 四种原因对应四种处置，桌面端据此告诉用户该找谁而不是只说「注册码不对」
+          const REASONS = {
+            not_found: ['enroll_code_not_found', '注册码编号不存在，请向管理员确认'],
+            disabled: ['enroll_code_disabled', '该注册码已被停用，请向管理员申请新的'],
+            full: ['enroll_code_full', '该注册码的设备数已达上限'],
+            mismatch: ['bad_enroll', '注册码不正确'],
+          }
+          const [code, text] = REASONS[verdict.reason] ?? REASONS.mismatch
+          if (!enrollId) {
+            log.warn('enroll_code_unmatched', { peer, device: deviceId, reason: verdict.reason })
+          }
+          return fail(code, text, { device: deviceId })
+        }
+        if (!registry.has(deviceId) && registry.count() >= MAX_DEVICES) {
+          // 不限的话，持有注册码的一方可以无限追加条目
+          return fail('too_many_devices', `设备数量已达上限（${MAX_DEVICES}）`, { device: deviceId })
+        }
+        const issued = registry.enroll(deviceId, frame.meta || peer, Date.now(), verdict.id)
+        enrollTable.markUsed(verdict.id)
+        role = 'device'
+        send(socket, {
+          t: 'hello_ok',
+          device_id: deviceId,
+          device_key: issued.key,
+          enrolled: true,
+          key_expires_at: issued.expiresAt,
+        })
+        log.warn('enrolled', { peer, device: deviceId, enrollKey: verdict.id })
+        return
+      }
+
+      if (frame.role === 'phone') {
+        const target = rooms.get(String(frame.room || ''))
+        if (!target) return fail('room_not_found', '链接已失效，请回到桌面端重新生成')
+        if (!secretEquals(frame.key, target.key)) {
+          return fail('bad_key', '链接密钥不匹配', { room: target.room })
+        }
+        if (frame.protocol !== PROTOCOL_VERSION) {
+          return fail('bad_protocol', `协议版本不匹配（服务端 ${PROTOCOL_VERSION}）`)
+        }
+        // 过期房间在 hello 阶段就拒，不给「先连上再等它被踢」的机会
+        if (Date.now() >= target.expiresAt) {
+          destroyRoom(target.room, '房间已到期，请回到桌面端重新生成二维码', 'room_expired')
+          return fail('room_not_found', '链接已过期，请回到桌面端重新生成', { room: target.room })
+        }
+        if (target.code) {
+          // 两步握手：先不授予任何权限，等验证码。
+          // 这样「拿到链接」本身不构成访问，必须再知道手机上显示的那 6 位。
+          if (frame.code === undefined) {
+            role = 'phone_pending'
+            entry = target
+            return send(socket, {
+              t: 'need_code',
+              attemptsLeft: Math.max(0, MAX_CODE_ATTEMPTS - target.codeAttempts),
+            })
+          }
+          if (!checkCode(target, socket, frame.code, peer)) return
+        }
+        role = 'phone'
+        entry = target
+        admitPhone(target, socket, peer)
+        return
+      }
+
+      return fail('unknown_role', '未知的角色')
+    }
+
+    /* ---------------- 桌面端 → 房间 ---------------- */
+    if (role === 'device') {
+      switch (frame.t) {
+        case 'room_create': {
+          // 建房频率按连接限。一台正常桌面端一生只建一次房，
+          // 连着发十几次的只可能是脚本。
+          const gate = roomCreateLimiter.hit(connId)
+          if (!gate.allowed) {
+            log.warn('rate_limited', { peer, device: deviceId, gate: 'room_create', count: gate.count, limit: ROOM_CREATE_PER_MIN })
+            return send(socket, { t: 'error', code: 'rate_limited', message: '创建房间过于频繁，请稍后再试' })
+          }
+          // 幂等复用：同设备的活房间直接挂回（roomId 与 key 不变）。
+          // 断线即换房会让手机手里的链接当场作废——「心跳超时一次、
+          // 重新扫码一次」没有用户价值，而心跳超时恰恰是公网链路最
+          // 常见的中断方式。同连接重复 room_create 也落到这里：建房
+          // 请求的语义从此是「确保我有房」，不再是「换一间」。
+          const revived = findRoomByDevice(deviceId)
+          if (revived) {
+            if (revived.device && revived.device !== socket) {
+              // 上一条连接还挂着：两条连接同时认领同一房间，下行帧会
+              // 发到已死的一方。顶掉旧的（4003，与「被新页面接管」同语义）。
+              try {
+                revived.device.close(4003, '被新连接接管')
+              } catch {
+                /* 已在关闭流程里，忽略 */
+              }
+            }
+            if (frame.code && !isValidRoomCode(frame.code)) {
+              return send(socket, { t: 'error', code: 'invalid_code', message: '房间验证码必须是 6 位数字' })
+            }
+            // 码与只读写回房间：桌面端面板显示的码必须与房间实际生效的
+            // 一致，否则手机输面板上的码三次就把房间锁了。验证码尝试
+            // 计数保留——中途爆破不该靠重连洗掉。
+            revived.code = String(frame.code ?? revived.code).trim()
+            revived.viewOnly = Boolean(frame.view_only)
+            revived.device = socket
+            entry = revived
+            send(socket, {
+              t: 'room',
+              link: linkOf(revived, requestHost),
+              view_only: revived.viewOnly,
+              expires_at: revived.expiresAt,
+            })
+            log.info('room_reused', { room: revived.room, device: deviceId })
+            break
+          }
+          const capacity = makeRoom(deviceId)
+          if (!capacity.ok) {
+            log.warn('capacity', { peer, device: deviceId, count: rooms.size, limit: MAX_ROOMS })
+            return send(socket, { t: 'error', code: 'too_many_rooms', message: `房间数量已达上限（${MAX_ROOMS}）` })
+          }
+          // 重复 room_create 会把 entry 指向新房，旧房却还留在表里、
+          // device 仍指着这条连接：旧二维码还能一直用满一个 TTL，且 room_destroy
+          // 只作用于 entry 关不掉它们。先把上一个收掉。
+          if (entry) destroyRoom(entry.room, '桌面端重新建房', 'room_destroyed')
+          // 桌面端说「这次不要二次确认」时才是空串；给了却不是 6 位数字属于 bug
+          // 或恶意构造，两种都按「必须有码」处理——空码房间意味着第二因子消失
+          if (frame.code && !isValidRoomCode(frame.code)) {
+            return send(socket, { t: 'error', code: 'invalid_code', message: '房间验证码必须是 6 位数字' })
+          }
+          const target = createRoom(frame.view_only, frame.code, deviceId, frame.ttl_days)
+          entry = target
+          target.device = socket
+          send(socket, {
+            t: 'room',
+            link: linkOf(target, requestHost),
+            view_only: target.viewOnly,
+            expires_at: target.expiresAt,
+          })
+          break
+        }
+        case 'room_refresh': {
+          // 必须同时看 rooms.has()：`entry` 是本连接闭包里的引用，只有桌面端
+          // 自己断连才会置空。房间被**别人**销毁（验证码锁定 / 到期 / 容量回收）
+          // 不会碰它，漏掉这一判就会给一个已经不存在的房间换钥并回一个链接，
+          // 手机扫了必然 room_not_found。
+          if (!entry || !rooms.has(entry.room)) {
+            entry = null
+            return send(socket, { t: 'error', code: 'no_room', message: '房间已失效，请重新开启远程控制' })
+          }
+          rotateKey(entry)
+          // 与建房同一条规矩：给了就必须合法，否则「刷新」会把一个坏码带进新房
+          if (frame.code && !isValidRoomCode(frame.code)) {
+            return send(socket, { t: 'error', code: 'invalid_code', message: '房间验证码必须是 6 位数字' })
+          }
+          // 验证码跟着链接一起换：链接既然作废了，同一个验证码也不该继续有效
+          entry.code = String(frame.code ?? entry.code).trim()
+          entry.codeAttempts = 0
+          send(socket, {
+            t: 'room',
+            link: linkOf(entry, requestHost),
+            view_only: entry.viewOnly,
+            expires_at: entry.expiresAt,
+          })
+          break
+        }
+        case 'room_destroy': {
+          if (entry) destroyRoom(entry.room, '桌面端已关闭')
+          entry = null
+          break
+        }
+        case 'index': {
+          if (!entry) break
+          entry.tabs = Array.isArray(frame.tabs) ? frame.tabs : []
+          if (entry.phone) send(entry.phone, { t: 'index', tabs: entry.tabs })
+          break
+        }
+        case 'data': {
+          if (!entry?.phone) break // 没有手机时不转发，也就不必解析 payload
+          send(entry.phone, { t: 'data', tab: frame.tab, payload: frame.payload })
+          break
+        }
+        case 'ping': {
+          send(socket, { t: 'pong' })
+          break
+        }
+        default:
+          break // 未知帧静默忽略：协议向前兼容
+      }
+      return
+    }
+
+    /* ---------------- 手机待验证：只接受验证码 ---------------- */
+    if (role === 'phone_pending') {
+      if (frame.t !== 'auth') return
+      if (!entry || !rooms.has(entry.room)) {
+        return fail('room_not_found', '链接已失效，请回到桌面端重新生成')
+      }
+      if (!checkCode(entry, socket, frame.code, peer)) return
+      entry.codeAttempts = 0
+      role = 'phone'
+      admitPhone(entry, socket, peer)
+      return
+    }
+
+    /* ---------------- 手机 → 房间 ---------------- */
+    if (role === 'phone') {
+      if (frame.t === 'ping') return send(socket, { t: 'pong' })
+      // 会话请求（打开历史会话 / 在项目里新建 / 切换对话模式 / 切换模型）：与 data
+      // 同样受只读与桌面端在线双重约束，relay 不解析内容只做转发
+      if (frame.t === 'session_open' || frame.t === 'session_create' || frame.t === 'session_mode' || frame.t === 'session_model') {
+        if (!entry) return
+        if (entry.viewOnly) return fail('read_only', '当前链接是只读的')
+        if (!entry.device) return fail('no_device', '桌面端已离线')
+        return send(entry.device, frame)
+      }
+      if (frame.t !== 'data') return
+      if (!entry) return
+      if (entry.viewOnly) {
+        // 只读房间拒收回写。注意这里**不解析** payload：判断权限不依赖会话内容，
+        // 攻击者伪造一个非法的 t 字段骗过检查也没有意义——转发前会再过一次 schema。
+        return fail('read_only', '当前链接是只读的')
+      }
+      if (!entry.device) return fail('no_device', '桌面端已离线')
+      send(entry.device, { t: 'data', tab: frame.tab, payload: frame.payload })
+    }
+  })
+
+  socket.on('close', () => {
+    if (role === 'device' && entry?.device === socket) {
+      // 桌面端断线：房间保留，只摘设备指针。断线即销毁会让桌面端重连
+      // 后拿到全新房间（新 roomId + 新 key），手机上的链接当场作废。
+      // 房间仍按 TTL / 手动关闭 / 验证码锁定销毁；桌面端重连的
+      // room_create 会按 deviceId 找回这里保留的房间。
+      // 手机端不通知：它保持连接，桌面回来后数据流自动恢复；离线期间
+      // 发的命令会被 no_device 拒并触发手机端自动重连。
+      entry.device = null
+      log.info('device_away', { room: entry.room, device: entry.deviceId })
+    } else if (role === 'phone' && entry?.phone === socket) {
+      entry.phone = null
+      log.info('phone_left', { room: entry.room, peer })
+      if (entry.device) send(entry.device, { t: 'left', phone_id: '' })
+    }
+    log.debug('disconnect', { peer })
+  })
+
+  socket.on('error', (error) => {
+    log.warn('internal_error', { peer, reason: error.message })
+  })
+})
+
+/**
+ * 房间的可打开地址。密钥放 fragment —— 浏览器不会把它发到服务器，
+ * 因此不进本服务的任何日志，也不进反代的访问日志。
+ *
+ * 主机名优先取 PUBLIC_URL（反代在前面时，Host 头是内网名，
+ * 直接用会给出手机打不开的地址）；没配就退回本次连接的 Host 头。
+ */
+function linkOf(entry, requestHost) {
+  const base = env('PUBLIC_URL', `http://${requestHost || 'localhost'}`).replace(/\/+$/, '')
+  return { room: entry.room, key: entry.key, url: `${base}/r/${entry.room}#${entry.key}` }
+}
+
+server.listen(PORT, HOST, () => {
+  log.info('started', { version: PROTOCOL_VERSION, reason: `http://${HOST}:${PORT}` })
+  log.info('started', { reason: `房间上限 ${MAX_ROOMS}，设备 ${registry.count()} 台，注册${registry.enrollmentOpen() ? '开放' : '已关闭'}` })
+})
+
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, () => {
+    log.info('stopped', { reason: signal })
+    for (const room of [...rooms.keys()]) destroyRoom(room, '中转服务退出')
+    server.close(() => process.exit(0))
+    setTimeout(() => process.exit(0), 2000).unref()
+  })
+}

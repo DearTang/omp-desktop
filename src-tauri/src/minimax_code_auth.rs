@@ -1,0 +1,815 @@
+//! MiniMax Code 通道的自建登录态：OAuth 设备码登录 + 自管凭据。
+//!
+//! **为什么不再借用客户端会话**：MiniMax Code 的 refresh token 是一次性的，
+//! 谁刷新谁把对方的登录态顶掉（实测踩过）；而且「用户必须装好并登录桌面客户端」
+//! 本身就是不必要的耦合。这里自己走客户端同款 OAuth 设备码登录（client_id
+//! `mcode-public`，PKCE S256，audience `agent-backend`，端点与参数逐字对齐
+//! 客户端 bundle 的 `@mavis/oauth-core`），凭据落在应用私有目录，刷新只动
+//! 自己的一对 token。
+//!
+//! 流程：
+//! ```text
+//! start  POST {account}/oauth2/device/code   client_id+scope+audience+code_challenge(S256)
+//!        → user_code + verification_uri（浏览器里输码/直接打开授权页）
+//! poll   POST {account}/oauth2/token         grant_type=device_code + code_verifier
+//!        → pending / done(access_token+refresh_token) / denied / expired
+//! 刷新   POST {account}/oauth2/token         grant_type=refresh_token（自管 token，可安全轮换）
+//! 调用   Authorization: Bearer <access_token> → agent.minimax.cn/mavis/api/v1/llm/v1/messages
+//! ```
+//!
+//! **安全姿态**：access/refresh token 只落应用私有目录的 `minimax-code-auth.json`
+//! （原子写 + 权限收紧），不进日志、不回 webview（状态命令只报形态与到期时间）。
+
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+/// 客户端公开 client_id（桌面客户端与 CLI 共用；无第三方可用 id）
+const CLIENT_ID: &str = "mcode-public";
+const SCOPE: &str = "agent.default";
+const AUDIENCE: &str = "agent-backend";
+const DEVICE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_code";
+
+/// 登录与刷新走同一个 OAuth 网关，短请求语义
+const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+/// access token 提前视为过期的余量：留 2 分钟让请求飞完
+const EXPIRY_MARGIN_MS: u64 = 120_000;
+/// 内存缓存：登录态一小时有效，没必要每请求都读一次盘
+const CACHE_TTL: Duration = Duration::from_secs(30);
+/// 设备码轮询的默认间隔（上游会给 interval，缺省按标准 5s）
+const DEFAULT_POLL_INTERVAL_SEC: u64 = 5;
+/// 一次设备码授权的默认有效期
+const DEFAULT_DEVICE_TTL_SEC: u64 = 600;
+
+const LOGIN_HINT: &str =
+    "尚未登录 MiniMax 账号：请在模型管理的 MiniMax Code 通道里点击「登录」，完成浏览器授权后重试";
+
+/// 账号区域：决定 OAuth 网关与上游域名（cn = minimax.cn，en = minimax.io）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Region {
+    Cn,
+    En,
+}
+
+impl Region {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Region::Cn => "cn",
+            Region::En => "en",
+        }
+    }
+
+    fn from_str(value: &str) -> Option<Self> {
+        match value.trim() {
+            "cn" => Some(Region::Cn),
+            "en" => Some(Region::En),
+            _ => None,
+        }
+    }
+
+    /// OAuth 网关（登录/刷新）
+    fn account_origin(self) -> &'static str {
+        match self {
+            Region::Cn => "https://account.minimax.cn",
+            Region::En => "https://account.minimax.io",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CodeAuth {
+    pub token: String,
+    pub region: Region,
+}
+
+/* ---------- 自管凭据文件 ---------- */
+
+/// 凭据文件路径由启动时 `install_store_path` 装入（应用私有配置目录，与
+/// account-tokens.json 同级但独立，避免把 OAuth 双 token 塞进「网页抓取
+/// 凭据」的形状里；转发器热路径不持有 AppHandle，运行期只读 OnceLock）。
+static STORE_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+/// 应用启动时调用（`zcode_proxy::spawn` 侧）：固定凭据文件路径。
+pub(crate) fn install_store_path(path: PathBuf) {
+    let _ = STORE_PATH.set(path);
+}
+
+fn store_path() -> Option<&'static std::path::Path> {
+    STORE_PATH.get().map(|path| path.as_path())
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+#[serde(rename_all = "camelCase")]
+struct StoredAuth {
+    region: String,
+    access_token: String,
+    #[serde(default)]
+    refresh_token: String,
+    #[serde(default)]
+    expires_at_ms: u64,
+}
+
+fn load_store() -> Option<StoredAuth> {
+    let text = std::fs::read_to_string(store_path()?).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn save_store(auth: &StoredAuth) {
+    let Some(path) = store_path() else {
+        // 路径没装上（启动时 app_config_dir 失败）：凭据只活在内存缓存里，
+        // 重启即「未登录」。不报日志的话，用户只会看到「登录成功但下次要重登」。
+        log::warn!("MiniMax 登录态未落盘：凭据路径未初始化");
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match serde_json::to_vec_pretty(auth) {
+        Ok(bytes) => {
+            if let Err(error) = crate::file_storage::atomic_write_credential(path, &bytes) {
+                log::warn!("MiniMax 登录态落盘失败：{error}");
+            }
+        }
+        Err(error) => log::warn!("MiniMax 登录态序列化失败：{error}"),
+    }
+}
+
+/* ---------- 取登录态（转发器热路径） ---------- */
+
+static CACHE: Mutex<Option<(CodeAuth, SystemTime)>> = Mutex::new(None);
+
+/// 刷新单飞锁：refresh token 一次性，并发刷新会互相顶掉登录态。
+static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// 取登录态失败的原因。
+///
+/// 区分「凭据失效」与「凭据服务不可达」：前者要 401（引导重新登录），
+/// 后者是网络/网关抖动（应 502 重试）。全当 401 会让 agent 客户端把一次
+/// 瞬断当成凭据错误直接中止任务，而不是重试。
+#[derive(Debug, Clone)]
+pub(crate) enum AuthError {
+    /// 未登录 / refresh token 不被认：需要用户重新登录
+    Invalid(String),
+    /// 账号服务连不上或响应异常：凭据可能仍然有效
+    Unreachable(String),
+}
+
+impl AuthError {
+    fn invalid(message: impl Into<String>) -> Self {
+        Self::Invalid(message.into())
+    }
+
+    fn unreachable(message: impl Into<String>) -> Self {
+        Self::Unreachable(message.into())
+    }
+
+    /// 面向用户的中文说明。
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::Invalid(message) | Self::Unreachable(message) => message,
+        }
+    }
+
+    /// 是否属于「请重新登录」。
+    pub(crate) fn needs_login(&self) -> bool {
+        matches!(self, Self::Invalid(_))
+    }
+}
+
+/// 取可用的 access token：未过期直接用，过期就用自管 refresh token 换新。
+pub(crate) async fn resolve() -> Result<CodeAuth, AuthError> {
+    if let Some(hit) = cached() {
+        return Ok(hit);
+    }
+    // 刷新必须单飞：refresh token 是一次性的（谁刷新谁把对方的登录态顶掉）。
+    // 并发请求在缓存 miss 后同时进入刷新，只有一个能成功，其余拿到 invalid_grant
+    // 被误报成「登录态已失效」——凭据其实有效。
+    // 锁内重查缓存（双检）：等锁期间前一个刷新已经把新 token 写进缓存。
+    let _guard = REFRESH_LOCK.lock().await;
+    if let Some(hit) = cached() {
+        return Ok(hit);
+    }
+    let stored = load_store().ok_or_else(|| AuthError::invalid(LOGIN_HINT))?;
+    let region = Region::from_str(&stored.region).unwrap_or(Region::Cn);
+    if stored.access_token.is_empty() {
+        return Err(AuthError::invalid(LOGIN_HINT));
+    }
+    let resolved = if stored.expires_at_ms > now_ms() + EXPIRY_MARGIN_MS {
+        Ok(CodeAuth { token: stored.access_token.clone(), region })
+    } else if stored.refresh_token.is_empty() {
+        Err(AuthError::invalid(LOGIN_HINT))
+    } else {
+        refresh(stored, region).await
+    }?;
+    if let Ok(mut cache) = CACHE.lock() {
+        *cache = Some((resolved.clone(), SystemTime::now()));
+    }
+    Ok(resolved)
+}
+
+/// 登录态变化（重新登录 / 401 被拒）后清缓存，下个请求重新取。
+pub(crate) fn invalidate() {
+    if let Ok(mut cache) = CACHE.lock() {
+        *cache = None;
+    }
+}
+
+fn cached() -> Option<CodeAuth> {
+    let cache = CACHE.lock().ok()?;
+    let (auth, at) = cache.as_ref()?;
+    (at.elapsed().ok()? < CACHE_TTL).then(|| auth.clone())
+}
+
+/// 用自管 refresh token 换新（自己的 token，轮换无副作用）。
+async fn refresh(stored: StoredAuth, region: Region) -> Result<CodeAuth, AuthError> {
+    let form = [
+        ("grant_type", "refresh_token"),
+        ("refresh_token", stored.refresh_token.as_str()),
+        ("client_id", CLIENT_ID),
+        ("scope", SCOPE),
+        ("audience", AUDIENCE),
+    ];
+    let body = post_form(&format!("{}/oauth2/token", region.account_origin()), &form)
+        .await
+        .map_err(|error| AuthError::unreachable(error))?;
+    // 响应能解析但没有 token：网关不认这枚 refresh token，属凭据失效。
+    let grant = parse_token_grant(&body, now_ms())
+        .ok_or_else(|| AuthError::invalid("MiniMax 登录态已失效，请重新登录"))?;
+    let next = StoredAuth {
+        region: region.as_str().to_string(),
+        access_token: grant.access_token,
+        refresh_token: grant.refresh_token,
+        expires_at_ms: grant.expires_at_ms,
+    };
+    save_store(&next);
+    Ok(CodeAuth { token: next.access_token, region })
+}
+
+/* ---------- OAuth 小工具 ---------- */
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 最小 base64url 编码（无填充）：只用于 PKCE 的 verifier/challenge（各 32 字节）。
+fn base64url(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let byte0 = chunk[0] as u32;
+        let byte1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let byte2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (byte0 << 16) | (byte1 << 8) | byte2;
+        out.push(ALPHABET[(triple >> 18) as usize & 0x3f] as char);
+        out.push(ALPHABET[(triple >> 12) as usize & 0x3f] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[(triple >> 6) as usize & 0x3f] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[triple as usize & 0x3f] as char);
+        }
+    }
+    out
+}
+
+fn pkce_pair() -> (String, String) {
+    use rand::RngCore;
+    let mut raw = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut raw);
+    let verifier = base64url(&raw);
+    let challenge = base64url(&Sha256::digest(verifier.as_bytes()));
+    (verifier, challenge)
+}
+
+/// 表单 POST → JSON。网络/解析错误统一转可读中文。
+async fn post_form(url: &str, form: &[(&str, &str)]) -> Result<Value, String> {
+    let response = crate::http::client()
+        .post(url)
+        .timeout(HTTP_TIMEOUT)
+        .header("accept", "application/json")
+        .form(form)
+        .send()
+        .await
+        .map_err(|error| format!("连接 MiniMax 账号服务失败：{error}"))?;
+    let status = response.status();
+    let text = response
+        .text()
+        .await
+        .map_err(|error| format!("响应读取失败：{error}"))?;
+    serde_json::from_str(&text).map_err(|error| format!("响应不是合法 JSON（HTTP {status}）：{error}"))
+}
+
+/* ---------- 设备码登录流程 ---------- */
+
+/// 一次设备码授权的中间态（start 产出、poll 消费）。
+#[derive(Clone)]
+struct LoginFlow {
+    region: Region,
+    /// 轮询用的字段名 + 码值：标准形态是 `device_code=<device_code>`，
+    /// 账号式网关只发 user_code，要求按 `user_code=<user_code>` 轮询
+    polling_field: &'static str,
+    polling_code: String,
+    code_verifier: String,
+    expires_at_ms: u64,
+}
+
+static FLOW: Mutex<Option<LoginFlow>> = Mutex::new(None);
+
+fn lock_flow() -> std::sync::MutexGuard<'static, Option<LoginFlow>> {
+    FLOW.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn clear_flow() {
+    *lock_flow() = None;
+}
+
+/// `minimax_code_login_start` 的返回值：浏览器授权所需的信息。
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginStart {
+    /// 授权页地址（直接打开；部分网关带 user_code 的完整链接）
+    pub verification_uri: String,
+    /// 用户码：授权页要求输入时展示
+    pub user_code: String,
+    /// 下次轮询的建议间隔（毫秒）
+    pub poll_interval_ms: u64,
+}
+
+/// `minimax_code_login_poll` 的返回值。
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginPoll {
+    /// pending | done | failed
+    pub status: String,
+    /// failed 时的中文原因
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// `minimax_code_auth_status` 的返回值（不回 token 明文）。
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthStatus {
+    /// none（从未登录）| valid | expired
+    pub state: String,
+    /// 到期时间（毫秒时间戳；0 = 未知）
+    pub expires_at_ms: u64,
+}
+
+/// 发起设备码授权：请求授权码并把流程态存内存（每次 start 覆盖上一次）。
+async fn start_login(region: Region) -> Result<LoginStart, String> {
+    let (verifier, challenge) = pkce_pair();
+    let form = [
+        ("client_id", CLIENT_ID),
+        ("scope", SCOPE),
+        ("audience", AUDIENCE),
+        ("code_challenge", challenge.as_str()),
+        ("code_challenge_method", "S256"),
+    ];
+    let body = post_form(&format!("{}/oauth2/device/code", region.account_origin()), &form).await?;
+    let now = now_ms();
+    let parsed = parse_device_authorization(&body, now).ok_or("授权服务返回的数据不完整")?;
+
+    *lock_flow() = Some(LoginFlow {
+        region,
+        polling_field: parsed.polling_field,
+        polling_code: parsed.polling_code,
+        code_verifier: verifier,
+        expires_at_ms: parsed.expires_at_ms,
+    });
+    Ok(LoginStart {
+        verification_uri: parsed.verification_uri,
+        user_code: parsed.user_code,
+        poll_interval_ms: parsed.interval_ms,
+    })
+}
+
+/// 轮询一次令牌端点：pending 继续、done 落盘、failed 带中文原因。
+async fn poll_login() -> LoginPoll {
+    let flow = lock_flow().clone();
+    let Some(flow) = flow else {
+        return LoginPoll { status: "failed".into(), error: Some("登录流程未发起".into()) };
+    };
+    if flow.expires_at_ms <= now_ms() {
+        clear_flow();
+        return LoginPoll { status: "failed".into(), error: Some("授权码已过期，请重新登录".into()) };
+    }
+    let form = [
+        ("grant_type", DEVICE_GRANT_TYPE),
+        (flow.polling_field, flow.polling_code.as_str()),
+        ("client_id", CLIENT_ID),
+        ("code_verifier", flow.code_verifier.as_str()),
+    ];
+    let body = match post_form(&format!("{}/oauth2/token", flow.region.account_origin()), &form).await {
+        Ok(body) => body,
+        Err(error) => return LoginPoll { status: "failed".into(), error: Some(error) },
+    };
+    match classify_token_response(&body, now_ms()) {
+        TokenOutcome::Grant(grant) => {
+            clear_flow();
+            save_store(&StoredAuth {
+                region: flow.region.as_str().to_string(),
+                access_token: grant.access_token,
+                refresh_token: grant.refresh_token,
+                expires_at_ms: grant.expires_at_ms,
+            });
+            invalidate();
+            LoginPoll { status: "done".into(), error: None }
+        }
+        TokenOutcome::Pending => LoginPoll { status: "pending".into(), error: None },
+        TokenOutcome::Denied => {
+            clear_flow();
+            LoginPoll { status: "failed".into(), error: Some("已在浏览器里拒绝授权".into()) }
+        }
+        TokenOutcome::Expired => {
+            clear_flow();
+            LoginPoll { status: "failed".into(), error: Some("授权码已过期，请重新登录".into()) }
+        }
+        TokenOutcome::Failed(reason) => {
+            clear_flow();
+            LoginPoll { status: "failed".into(), error: Some(reason) }
+        }
+    }
+}
+
+/// 登录态只读状态（形态，不含明文）。有 refresh token 时按可用展示：
+/// 第一次调用会自动换新，不该让用户看到一个马上要过期的红点。
+fn auth_status() -> AuthStatus {
+    let Some(stored) = load_store() else {
+        return AuthStatus { state: "none".into(), expires_at_ms: 0 };
+    };
+    let state = if stored.access_token.is_empty() {
+        "none"
+    } else if stored.expires_at_ms > now_ms() + EXPIRY_MARGIN_MS || !stored.refresh_token.is_empty() {
+        "valid"
+    } else {
+        "expired"
+    };
+    AuthStatus { state: state.into(), expires_at_ms: stored.expires_at_ms }
+}
+
+/* ---------- 纯函数（离线可测） ---------- */
+
+struct DeviceAuthorization {
+    /// 轮询令牌端点用的字段名（device_code / user_code）
+    polling_field: &'static str,
+    polling_code: String,
+    user_code: String,
+    verification_uri: String,
+    expires_at_ms: u64,
+    interval_ms: u64,
+}
+
+struct TokenGrant {
+    access_token: String,
+    refresh_token: String,
+    expires_at_ms: u64,
+}
+
+enum TokenOutcome {
+    Grant(TokenGrant),
+    Pending,
+    Denied,
+    Expired,
+    Failed(String),
+}
+
+/// 解析设备码授权响应。两套形态都要认（客户端 bundle 同款宽容度）：
+/// - 标准 OAuth：`device_code` + `expires_in`（秒）+ `interval`（秒）；
+/// - 账号式网关：只有 `user_code`（拿它轮询），`expired_in` 可能是绝对毫秒
+///   时间戳（>= 1e12 时按剩余时间折算），`interval` 是毫秒。
+fn parse_device_authorization(body: &Value, now_ms: u64) -> Option<DeviceAuthorization> {
+    let user_code = body.get("user_code").and_then(Value::as_str)?.trim().to_string();
+    if user_code.is_empty() {
+        return None;
+    }
+    let standard = body
+        .get("device_code")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let expired_in = body.get("expired_in").and_then(Value::as_u64);
+    let account_style = standard.is_none() && expired_in.is_some();
+    // 账号式网关没有 device_code：字段名与码值都用 user_code（客户端同款回退）
+    let (polling_field, polling_code) = match standard {
+        Some(device_code) => ("device_code", device_code.to_string()),
+        None => ("user_code", user_code.clone()),
+    };
+    // 优先用带码的完整链接（实测两区网关都会给）：用户点开即到授权确认页，
+    // 不用再手输 user_code；缺省时回落到纯授权页 + 界面展示码。
+    let verification_uri = body
+        .get("verification_uri_complete")
+        .or_else(|| body.get("verification_uri"))
+        .or_else(|| body.get("verification_url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+
+    let ttl_sec = body
+        .get("expires_in")
+        .and_then(Value::as_u64)
+        .filter(|value| *value > 0)
+        .or_else(|| expired_in.map(|value| normalize_account_expiry(value, now_ms)))
+        .unwrap_or(DEFAULT_DEVICE_TTL_SEC);
+    let interval_ms = body
+        .get("interval")
+        .and_then(Value::as_u64)
+        .filter(|value| *value > 0)
+        .map(|value| if account_style { value } else { value * 1000 })
+        .unwrap_or(DEFAULT_POLL_INTERVAL_SEC * 1000);
+
+    Some(DeviceAuthorization {
+        polling_field,
+        polling_code,
+        user_code,
+        verification_uri: verification_uri.to_string(),
+        expires_at_ms: now_ms.saturating_add(ttl_sec.saturating_mul(1000)),
+        interval_ms,
+    })
+}
+
+/// 账号式 `expired_in`：秒数或绝对毫秒时间戳（见客户端 normalizeAccountExpirySeconds）。
+fn normalize_account_expiry(expired_in: u64, now_ms: u64) -> u64 {
+    if expired_in < 1_000_000_000_000 {
+        return expired_in;
+    }
+    expired_in.saturating_sub(now_ms) / 1000
+}
+
+fn parse_token_grant(body: &Value, now_ms: u64) -> Option<TokenGrant> {
+    let access_token = body.get("access_token").and_then(Value::as_str)?.trim().to_string();
+    if access_token.is_empty() {
+        return None;
+    }
+    let expires_in = body.get("expires_in").and_then(Value::as_u64).filter(|value| *value > 0)?;
+    let refresh_token = body
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_default()
+        .to_string();
+    Some(TokenGrant {
+        access_token,
+        refresh_token,
+        // saturating：expires_in 来自上游响应，是外部输入——
+        // 溢出后回绕成「早已过期」会引发刷新风暴。
+        expires_at_ms: now_ms.saturating_add(expires_in.saturating_mul(1000)),
+    })
+}
+
+/// 令牌端点响应分类：成功体 / pending / slow_down / denied / expired / 其它错误。
+fn classify_token_response(body: &Value, now_ms: u64) -> TokenOutcome {
+    if let Some(grant) = parse_token_grant(body, now_ms) {
+        return TokenOutcome::Grant(grant);
+    }
+    let status = body.get("status").and_then(Value::as_str).unwrap_or_default();
+    match status {
+        "pending" | "slow_down" => return TokenOutcome::Pending,
+        "denied" | "access_denied" => return TokenOutcome::Denied,
+        "expired" | "expired_token" => return TokenOutcome::Expired,
+        _ => {}
+    }
+    match body.get("error").and_then(Value::as_str).unwrap_or_default() {
+        "authorization_pending" | "slow_down" => TokenOutcome::Pending,
+        "access_denied" => TokenOutcome::Denied,
+        "expired_token" => TokenOutcome::Expired,
+        "" => TokenOutcome::Failed("授权服务返回了无法识别的响应".into()),
+        other => TokenOutcome::Failed(format!("授权失败（{other}）")),
+    }
+}
+
+/* ---------- Tauri 命令 ---------- */
+
+#[tauri::command]
+pub async fn minimax_code_login_start(region: String) -> Result<LoginStart, String> {
+    let region = Region::from_str(&region).unwrap_or(Region::Cn);
+    start_login(region).await
+}
+
+#[tauri::command]
+pub async fn minimax_code_login_poll() -> Result<LoginPoll, String> {
+    Ok(poll_login().await)
+}
+
+#[tauri::command]
+pub async fn minimax_code_auth_status() -> Result<AuthStatus, String> {
+    Ok(auth_status())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64url_matches_reference_vectors() {
+        assert_eq!(base64url(b""), "");
+        assert_eq!(base64url(b"f"), "Zg");
+        assert_eq!(base64url(b"fo"), "Zm8");
+        assert_eq!(base64url(b"foo"), "Zm9v");
+        assert_eq!(base64url(&[0xfb, 0xff]), "-_8");
+    }
+
+    #[test]
+    fn pkce_pair_shapes() {
+        let (verifier, challenge) = pkce_pair();
+        // 32 字节 → 43 字符无填充 base64url
+        assert_eq!(verifier.len(), 43);
+        assert!(verifier.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'));
+        assert_eq!(challenge.len(), 43);
+    }
+
+    #[test]
+    fn device_authorization_standard_shape() {
+        let body = serde_json::json!({
+            "device_code": "dc-1",
+            "user_code": "ABCD-EFGH",
+            "verification_uri": "https://account.minimax.cn/device",
+            "verification_uri_complete": "https://account.minimax.cn/device?code=ABCD-EFGH",
+            "expires_in": 600,
+            "interval": 5,
+        });
+        let parsed = parse_device_authorization(&body, 1_000).unwrap();
+        assert_eq!(parsed.polling_field, "device_code");
+        assert_eq!(parsed.polling_code, "dc-1");
+        assert_eq!(parsed.user_code, "ABCD-EFGH");
+        // 带码的完整链接优先：用户点开即到确认页
+        assert_eq!(
+            parsed.verification_uri,
+            "https://account.minimax.cn/device?code=ABCD-EFGH"
+        );
+        assert_eq!(parsed.expires_at_ms, 1_000 + 600_000);
+        assert_eq!(parsed.interval_ms, 5_000);
+    }
+
+    /// 账号式网关：没有 device_code（用 user_code 轮询）、interval 是毫秒、
+    /// expired_in 可能是绝对时间戳。
+    #[test]
+    fn device_authorization_account_style() {
+        let now = 1_700_000_000_000u64;
+        let body = serde_json::json!({
+            "user_code": "ABCD",
+            "verification_uri": "https://account.minimax.cn/device",
+            "expired_in": now + 300_000,
+            "interval": 5000,
+        });
+        let parsed = parse_device_authorization(&body, now).unwrap();
+        assert_eq!(parsed.polling_field, "user_code");
+        assert_eq!(parsed.polling_code, "ABCD");
+        assert_eq!(parsed.interval_ms, 5000);
+        assert_eq!(parsed.expires_at_ms, now + 300_000);
+    }
+
+    #[test]
+    fn device_authorization_rejects_incomplete() {
+        // 没有 user_code / 没有 verification_uri 一律不认
+        assert!(parse_device_authorization(&serde_json::json!({ "device_code": "dc" }), 1).is_none());
+        assert!(
+            parse_device_authorization(&serde_json::json!({ "user_code": "U", "device_code": "D" }), 1).is_none()
+        );
+    }
+
+    #[test]
+    fn token_response_classification() {
+        let now = 1_000_000u64;
+        let grant = serde_json::json!({
+            "access_token": "mmoat_x",
+            "refresh_token": "mmort_x",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "scope": "agent.default",
+        });
+        match classify_token_response(&grant, now) {
+            TokenOutcome::Grant(parsed) => {
+                assert_eq!(parsed.access_token, "mmoat_x");
+                assert_eq!(parsed.refresh_token, "mmort_x");
+                assert_eq!(parsed.expires_at_ms, now + 3_600_000);
+            }
+            _ => panic!("应识别为成功授权"),
+        }
+        for body in [
+            serde_json::json!({ "status": "pending" }),
+            serde_json::json!({ "error": "authorization_pending" }),
+            serde_json::json!({ "error": "slow_down" }),
+        ] {
+            assert!(matches!(classify_token_response(&body, now), TokenOutcome::Pending), "{body}");
+        }
+        for body in [
+            serde_json::json!({ "status": "denied" }),
+            serde_json::json!({ "error": "access_denied" }),
+        ] {
+            assert!(matches!(classify_token_response(&body, now), TokenOutcome::Denied), "{body}");
+        }
+        for body in [
+            serde_json::json!({ "status": "expired" }),
+            serde_json::json!({ "error": "expired_token" }),
+        ] {
+            assert!(matches!(classify_token_response(&body, now), TokenOutcome::Expired), "{body}");
+        }
+        assert!(matches!(
+            classify_token_response(&serde_json::json!({ "error": "invalid_grant" }), now),
+            TokenOutcome::Failed(_)
+        ));
+        // 缺 refresh_token 的成功体仍算授权成功（后续刷新会提示重新登录）
+        match classify_token_response(&serde_json::json!({ "access_token": "t", "expires_in": 60 }), now) {
+            TokenOutcome::Grant(parsed) => assert_eq!(parsed.refresh_token, ""),
+            _ => panic!("无 refresh_token 的成功体仍应识别为授权成功"),
+        }
+    }
+
+    #[test]
+    fn region_roundtrip_and_origins() {
+        assert_eq!(Region::from_str("cn"), Some(Region::Cn));
+        assert_eq!(Region::from_str("en"), Some(Region::En));
+        assert_eq!(Region::from_str("jp"), None);
+        assert_eq!(Region::Cn.account_origin(), "https://account.minimax.cn");
+        assert_eq!(Region::En.account_origin(), "https://account.minimax.io");
+    }
+
+    /// 凭据文件按 camelCase 落盘/读回；老文件缺 refresh_token 不解析失败。
+    #[test]
+    fn store_roundtrip_keeps_camel_case() {
+        let stored = StoredAuth {
+            region: "cn".into(),
+            access_token: "mmoat_a".into(),
+            refresh_token: "mmort_a".into(),
+            expires_at_ms: 123,
+        };
+        let text = serde_json::to_string(&stored).unwrap();
+        assert!(text.contains("\"accessToken\":\"mmoat_a\""), "{text}");
+        let back: StoredAuth = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.expires_at_ms, 123);
+        let legacy: StoredAuth =
+            serde_json::from_str(r#"{"region":"cn","accessToken":"a","expiresAtMs":1}"#).unwrap();
+        assert_eq!(legacy.refresh_token, "");
+    }
+
+    /// expires_in 来自上游响应（外部输入）：溢出必须夹住，
+    /// 否则回绕成「早已过期」引发刷新风暴。
+    #[test]
+    fn token_grant_expiry_saturates_instead_of_wrapping() {
+        let body = serde_json::json!({
+            "access_token": "t",
+            "expires_in": u64::MAX,
+        });
+        let grant = parse_token_grant(&body, 1_000).unwrap();
+        assert_eq!(grant.expires_at_ms, u64::MAX);
+
+        // now 本身接近上限时也不能回绕
+        let near_max = u64::MAX - 10;
+        let grant = parse_token_grant(&body, near_max).unwrap();
+        assert_eq!(grant.expires_at_ms, u64::MAX);
+    }
+
+    /// 错误分类：凭据失效与服务不可达必须能区分开——
+    /// 前者回 401 引导重新登录，后者回 502 让客户端重试。
+    #[test]
+    fn auth_error_distinguishes_invalid_from_unreachable() {
+        let invalid = AuthError::invalid("请重新登录");
+        assert!(invalid.needs_login());
+        assert_eq!(invalid.message(), "请重新登录");
+
+        let unreachable = AuthError::unreachable("连接失败");
+        assert!(!unreachable.needs_login());
+        assert_eq!(unreachable.message(), "连接失败");
+    }
+
+    /// 刷新必须单飞：refresh token 是一次性的，并发刷新会互相顶掉。
+    /// 断言锁真的互斥（临界区不重叠），而不是「任务都跑完了」。
+    #[tokio::test]
+    async fn refresh_lock_is_mutually_exclusive() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let inside = Arc::new(AtomicBool::new(false));
+        let overlapped = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+
+        for _ in 0..4 {
+            let inside = inside.clone();
+            let overlapped = overlapped.clone();
+            handles.push(tokio::spawn(async move {
+                let _guard = super::REFRESH_LOCK.lock().await;
+                // 临界区内发现别人也在里面 → 锁没起作用
+                if inside.swap(true, Ordering::SeqCst) {
+                    overlapped.fetch_add(1, Ordering::SeqCst);
+                }
+                // 让出一次执行权，逼出并发场景
+                tokio::task::yield_now().await;
+                inside.store(false, Ordering::SeqCst);
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+
+        assert_eq!(overlapped.load(Ordering::SeqCst), 0, "刷新锁没有互斥");
+    }
+}

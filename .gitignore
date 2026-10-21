@@ -1,0 +1,60 @@
+node_modules
+# 构建产物整目录忽略。
+# 曾在这里放过一整段 `!dist/...` 白名单（注释称"强制提交可消费的组件库产物"），
+# 但下方 Tauri 段的 `/dist` 整目录规则排在白名单之后，git 不再下探该目录，
+# 白名单从未生效（`git ls-files dist` 为空）。产物一律由构建生成，故整目录忽略。
+.env
+.env.*
+!.env.example
+*.local
+.DS_Store
+
+# 编辑器
+.idea
+.vscode/*
+!.vscode/extensions.json
+
+# 日志
+npm-debug.log*
+pnpm-debug.log*
+  
+# Tauri Rust build artifacts
+/src-tauri/target
+/src-tauri/gen
+/dist
+# Linux（WSL）交叉构建产出的 deb 拷贝
+/dist-linux
+# 手机端（远程控制）独立构建产物 + 部署到 relay 的副本
+/dist-mobile
+/deploy/remote-relay/public
+# 设备表：里面有每台桌面端的密钥哈希，绝不提交
+/deploy/remote-relay/devices.json
+/deploy/remote-relay/devices.json.*.tmp
+# 注册码表：同样只有哈希，但它是「谁能进来」的权威，绝不提交
+/deploy/remote-relay/enroll-keys.json
+/deploy/remote-relay/enroll-keys.json.*.tmp
+# 迁移脚本的备份
+/deploy/remote-relay/*.json.bak-*
+# relay 运行时产物：relay.log 是 peer/room/device 审计流；
+# admin-hash 是管理面板口令哈希（README 的部署步骤就写在仓库里）
+/deploy/remote-relay/*.log
+/deploy/remote-relay/admin-hash
+
+# 发布令牌（位置见 AGENTS.md「发布令牌与远端」节）— 绝不提交
+.gitee-token
+.gitee-token.json
+.github-token.json
+*.token.json
+
+# 本地调试输出（tauri:dev 日志、临时抓取文本、临时脚本/导出）
+/*.log
+/*.txt
+/tmp-*
+/scripts/tmp-*
+
+# CDP 调试用的浏览器 profile（可达数百 MB，且文件名千奇百怪，别让它进 git status）
+/.zcode/
+
+# 工具产物：代码索引库 / 外部参考解包 —— 体积大（数百 MB），绝不提交
+.codegraph/
+.tmp_ref/

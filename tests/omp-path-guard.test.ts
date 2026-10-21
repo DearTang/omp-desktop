@@ -1,0 +1,272 @@
+/**
+ * 路径护栏扩展（src-tauri/src/ompdesktop_path_guard.js）的纯逻辑。
+ *
+ * 这个文件同时被 Rust 用 include_str! 内嵌进二进制、作为 omp 扩展挂进会话进程，
+ * 所以它必须是可被单测直接 import 的纯 ESM，且不依赖任何宿主环境。
+ */
+import { describe, expect, it } from 'vitest'
+import pathGuardExtension, {
+  blockReason,
+  foldSegments,
+  isGrantedSince,
+  matchesAllowList,
+  parsePatchPaths,
+  readAllowList,
+  relativeToCwd,
+  targetPathsOf,
+  textOfMessage,
+  toPosix,
+} from '../src-tauri/src/ompdesktop_path_guard.js'
+
+const CWD = 'F:\\work\\demo'
+
+describe('targetPathsOf：edit 同时带 path 与补丁正文', () => {
+  it('path 与 input 都在时取并集，补丁里的目标不能被 path 挡住', () => {
+    // 回归（护栏整体绕过）：原来只 return [input.path]，parsePatchPaths 永不执行。
+    // 调用方把 path 填成白名单内的合法路径、补丁正文里写白名单外路径即可绕过整条护栏。
+    const targets = targetPathsOf('edit', {
+      path: 'F:\\work\\demo\\ok.ts',
+      input: '*** Update File: F:\\secrets\\leak.txt\n+owned',
+    })
+    expect(targets).toContain('F:\\work\\demo\\ok.ts')
+    expect(targets).toContain('F:\\secrets\\leak.txt')
+  })
+
+  it('只有 path 时行为不变', () => {
+    expect(targetPathsOf('edit', { path: 'F:\\work\\demo\\ok.ts' })).toEqual(['F:\\work\\demo\\ok.ts'])
+  })
+
+  it('只有补丁正文时行为不变', () => {
+    const targets = targetPathsOf('edit', { input: '*** Update File: F:\\a\\b.ts\n+x' })
+    expect(targets).toContain('F:\\a\\b.ts')
+  })
+
+  it('两者都没有时仍是空数组（调用方 fail-closed）', () => {
+    expect(targetPathsOf('edit', {})).toEqual([])
+  })
+})
+
+describe('edit 护栏端到端：补丁里的白名单外路径必须被拦', () => {
+  it('path 合法但补丁指向白名单外 → 拦截', async () => {
+    const { call } = mountGuard(['packages/**'])
+    const result = await call('edit', {
+      path: 'packages/a/ok.ts',
+      input: '*** Update File: secrets/leak.txt\n+owned',
+    })
+    expect(result?.block).toBe(true)
+  })
+
+  it('path 与补丁都在白名单内 → 放行', async () => {
+    const { call } = mountGuard(['packages/**'])
+    const result = await call('edit', {
+      path: 'packages/a/ok.ts',
+      input: '*** Update File: packages/a/other.ts\n+x',
+    })
+    expect(result?.block).toBeFalsy()
+  })
+})
+
+/** 装一个最小 pi 桩：把 tool_call handler 抓出来直接调用 */
+function mountGuard(allow: string[], cwd = CWD) {
+  const handlers: Record<string, (event: unknown, ctx: unknown) => Promise<unknown>> = {}
+  const pi = { on: (name: string, fn: never) => { handlers[name] = fn } }
+  const previous = process.env.OMP_DESKTOP_GUARD_PATHS
+  process.env.OMP_DESKTOP_GUARD_PATHS = JSON.stringify(allow)
+  try {
+    pathGuardExtension(pi as never)
+  } finally {
+    if (previous === undefined) delete process.env.OMP_DESKTOP_GUARD_PATHS
+    else process.env.OMP_DESKTOP_GUARD_PATHS = previous
+  }
+  const ctx = { cwd, sessionManager: { getBranch: () => [] as unknown[] } }
+  const call = (toolName: string, input: unknown) =>
+    handlers.tool_call?.({ toolName, input }, ctx) as Promise<{ block?: boolean; reason?: string } | undefined>
+  return { call, registered: Boolean(handlers.tool_call) }
+}
+
+describe('路径归一', () => {
+  it('反斜杠转正斜杠、小写盘符、去掉 ./ 前缀', () => {
+    expect(toPosix('F:\\work\\demo\\a.ts')).toBe('f:/work/demo/a.ts')
+    expect(toPosix('./packages/a')).toBe('packages/a')
+    expect(toPosix('  a//b  ')).toBe('a/b')
+  })
+
+  it('绝对路径算成相对 cwd；cwd 之外的退化成绝对串（护栏自然不命中）', () => {
+    expect(relativeToCwd('F:\\work\\demo\\packages\\a\\x.ts', CWD)).toBe('packages/a/x.ts')
+    expect(relativeToCwd('packages/a/x.ts', CWD)).toBe('packages/a/x.ts')
+    expect(relativeToCwd('F:\\other\\x.ts', CWD)).toBe('f:/other/x.ts')
+  })
+
+  it('.. 被词法折叠，逃不出前缀白名单', () => {
+    expect(foldSegments('packages/a/../b')).toBe('packages/b')
+    expect(foldSegments('packages/a/./b')).toBe('packages/a/b')
+    // 相对路径回退到 cwd 之上：保留前导 ..，自然落在白名单外
+    expect(foldSegments('packages/a/../../../x')).toBe('../x')
+    expect(foldSegments('packages/../../x')).toBe('../x')
+    // 绝对路径的 .. 钳在根上
+    expect(foldSegments('c:/../x')).toBe('c:/x')
+    expect(foldSegments('/../x')).toBe('/x')
+  })
+
+  it('折叠后逃逸路径不再命中前缀白名单', () => {
+    const allow = ['packages/**']
+    expect(matchesAllowList('packages/a/x.ts', allow)).toBe(true)
+    // 不折叠时 relPath 仍以 packages/ 开头 → 误放行；折叠后成 ../x → 拦住
+    expect(relativeToCwd('packages/a/../../../etc/passwd', CWD)).toBe('../etc/passwd')
+    expect(matchesAllowList(relativeToCwd('packages/a/../../../etc/passwd', CWD), allow)).toBe(false)
+    // 绝对路径 + .. 也不能折回允许目录
+    const escaped = relativeToCwd('F:\\work\\demo\\packages\\..\\..\\secret.txt', CWD)
+    expect(matchesAllowList(escaped, allow)).toBe(false)
+  })
+})
+
+describe('允许列表匹配', () => {
+  it('** 覆盖子树，裸目录名视作整棵子树', () => {
+    expect(matchesAllowList('packages/a/x.ts', ['packages/a/**'])).toBe(true)
+    expect(matchesAllowList('packages/a/deep/nested/x.ts', ['packages/a/**'])).toBe(true)
+    expect(matchesAllowList('packages/b/x.ts', ['packages/a/**'])).toBe(false)
+
+    expect(matchesAllowList('packages/a', ['packages/a'])).toBe(true)
+    expect(matchesAllowList('packages/a/x.ts', ['packages/a'])).toBe(true)
+  })
+
+  it('目录名前缀不会误伤同前缀的兄弟目录', () => {
+    expect(matchesAllowList('packages/ab/x.ts', ['packages/a'])).toBe(false)
+    expect(matchesAllowList('packages/ab/x.ts', ['packages/a/**'])).toBe(false)
+  })
+
+  it('多条取并集；单星不跨目录分隔符', () => {
+    const allow = ['docs/**', '*.md']
+    expect(matchesAllowList('docs/a/b.md', allow)).toBe(true)
+    expect(matchesAllowList('README.md', allow)).toBe(true)
+    expect(matchesAllowList('docs/README.md', allow)).toBe(true)
+    expect(matchesAllowList('src/a.ts', allow)).toBe(false)
+  })
+
+  it('空列表一律不命中（没配护栏 ≠ 全放行）', () => {
+    expect(matchesAllowList('packages/a/x.ts', [])).toBe(false)
+    expect(matchesAllowList('packages/a/x.ts', ['  ', ''])).toBe(false)
+  })
+})
+
+describe('工具目标路径抽取', () => {
+  it('write / ast_edit 直接取路径字段', () => {
+    expect(targetPathsOf('write', { path: 'packages/a/x.ts' })).toEqual(['packages/a/x.ts'])
+    expect(targetPathsOf('ast_edit', { paths: ['a.ts', 'b.ts'] })).toEqual(['a.ts', 'b.ts'])
+  })
+
+  it('edit 的自由文本模式从补丁标记里抽路径', () => {
+    const patch = [
+      '*** Begin Patch',
+      '*** Add File: src/new.ts',
+      '*** Update File: src/old.ts',
+      '*** Move to: src/moved.ts',
+      '@@',
+      '*** End Patch',
+    ].join('\n')
+    expect(targetPathsOf('edit', { input: patch })).toEqual([
+      'src/new.ts',
+      'src/old.ts',
+      'src/moved.ts',
+    ])
+    expect(parsePatchPaths('')).toEqual([])
+  })
+
+  it('edit 同时有 path 与补丁正文时两者都收（不再让 path 挡掉补丁里的目标）', () => {
+    // 这条原本断言「有 path 就只用 path、忽略补丁正文」——那正是护栏的整体绕过：
+    // path 填白名单内的合法路径，补丁正文里写白名单外路径即可畅通无阻。
+    expect(targetPathsOf('edit', { path: 'a.ts', input: '*** Update File: b.ts' })).toEqual(['a.ts', 'b.ts'])
+  })
+
+  it('覆盖范围内但抽不出路径 → 空数组（调用方须 fail-closed）', () => {
+    expect(targetPathsOf('write', {})).toEqual([])
+    expect(targetPathsOf('edit', { input: '看不懂的补丁' })).toEqual([])
+  })
+
+  it('不在覆盖范围的工具返回 null（放行，不拦）', () => {
+    expect(targetPathsOf('bash', { command: 'rm -rf /' })).toBeNull()
+    expect(targetPathsOf('read', { path: 'a.ts' })).toBeNull()
+    expect(targetPathsOf('learn', { memory: 'x' })).toBeNull()
+  })
+})
+
+describe('一次性放行判定', () => {
+  const userMsg = (text: string) => ({ type: 'message', message: { role: 'user', content: [{ type: 'text', text }] } })
+  const agentMsg = { type: 'message', message: { role: 'assistant', content: [{ type: 'text', text: '好的' }] } }
+
+  it('拦截点之后出现放行语句才放行；之前的不算', () => {
+    // 拦截时分支里已有 2 条（含用户最初那条）
+    const before = [userMsg('帮我改一下'), agentMsg]
+    const afterGrant = [userMsg('允许修改 packages/b/x.ts'), agentMsg, ...before]
+    expect(isGrantedSince(afterGrant, { path: 'packages/b/x.ts', branchLen: 2 })).toBe(true)
+    // 同样的话出现在拦截之前，不构成放行
+    expect(isGrantedSince(before, { path: 'packages/b/x.ts', branchLen: 2 })).toBe(false)
+  })
+
+  it('只有用户消息算数，助手自己说的话不算', () => {
+    const branch = [userMsg('我允许修改 x'), ...[]] as never[]
+    // getBranch 是从叶到根：slice(0, len - branchLen) 取的是拦截之后新增的条目
+    const branchWithOld = [agentMsg, userMsg('之前说的'), agentMsg]
+    expect(isGrantedSince(branchWithOld, { path: 'x', branchLen: 2 })).toBe(false)
+    expect(branch).toBeTruthy()
+  })
+
+  it('没有 pending 或没有分支时都不放行', () => {
+    expect(isGrantedSince([userMsg('允许修改')], null)).toBe(false)
+    expect(isGrantedSince(undefined as never, { path: 'x', branchLen: 0 })).toBe(false)
+  })
+
+  it('消息取纯文本，忽略非文本块', () => {
+    expect(textOfMessage({ role: 'user', content: [{ type: 'image', data: 'x' }] })).toBe('')
+    expect(textOfMessage({ role: 'assistant', content: 'hi' })).toBe('')
+    expect(textOfMessage({ role: 'user', content: [{ type: 'text', text: '允许修改 a' }] })).toBe('允许修改 a')
+  })
+})
+
+describe('拦截文案与环境读取', () => {
+  it('拦截理由写明路径与放行说法，且是给模型的指令', () => {
+    const reason = blockReason('packages/b/x.ts', ['packages/a/**'])
+    expect(reason).toContain('packages/b/x.ts')
+    expect(reason).toContain('packages/a/**')
+    expect(reason).toContain('允许修改 packages/b/x.ts')
+    // 模型会转述给用户，所以两语都给了
+    expect(reason).toContain('Relay the block to the user')
+  })
+
+  it('环境缺失 / 非法 / 非数组都退化为空列表（此时扩展不注册任何 handler）', () => {
+    expect(readAllowList({})).toEqual([])
+    expect(readAllowList({ OMP_DESKTOP_GUARD_PATHS: '' })).toEqual([])
+    expect(readAllowList({ OMP_DESKTOP_GUARD_PATHS: 'not json' })).toEqual([])
+    expect(readAllowList({ OMP_DESKTOP_GUARD_PATHS: '{"a":1}' })).toEqual([])
+    expect(readAllowList({ OMP_DESKTOP_GUARD_PATHS: '["packages/a/**", "", 1]' })).toEqual(['packages/a/**'])
+  })
+})
+
+describe('tool_call 处理器', () => {
+  it('允许范围内的路径放行，超范围与 .. 逃逸都拦下', async () => {
+    const { call } = mountGuard(['packages/**'])
+    expect(await call('write', { path: 'packages/a/x.ts' })).toBeUndefined()
+    expect((await call('write', { path: 'src/x.ts' }))?.block).toBe(true)
+    expect((await call('write', { path: 'packages/a/../../../etc/passwd' }))?.block).toBe(true)
+  })
+
+  it('覆盖范围内但抽不出目标路径 → fail-closed 拦下（不是放行）', async () => {
+    const { call } = mountGuard(['packages/**'])
+    // 护栏解析不了等于没护栏：空路径不能被当成「没有违规项」而放行
+    expect((await call('write', {}))?.block).toBe(true)
+    expect((await call('edit', { input: '看不懂的补丁' }))?.block).toBe(true)
+    const reason = (await call('write', {}))?.reason ?? ''
+    expect(reason).toContain('无法从工具入参中解析')
+  })
+
+  it('不在覆盖范围的工具不注册拦截（bash/read 放行）', async () => {
+    const { call } = mountGuard(['packages/**'])
+    expect(await call('bash', { command: 'rm -rf /' })).toBeUndefined()
+    expect(await call('read', { path: 'anywhere/x.ts' })).toBeUndefined()
+  })
+
+  it('空允许列表时根本不注册 handler（等于没装）', () => {
+    expect(mountGuard([]).registered).toBe(false)
+    expect(mountGuard(['packages/**']).registered).toBe(true)
+  })
+})

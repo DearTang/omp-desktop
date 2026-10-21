@@ -1,0 +1,104 @@
+// =============================================================================
+// 设置页表单布局原语（settings-block / block-title / field-row / field-label …）
+// =============================================================================
+//
+// ## 为什么放全局，而不是留在 settings/index.vue 的 scoped 块里
+//
+// 这些类原先定义在 `settings/index.vue` 的 `<style scoped>` 中。scoped 会给选择器加上
+// `[data-v-父组件id]` 后缀，只对**父组件自己模板里**的元素生效 —— 子面板
+// （AutoRetryPanel / RemoteControlPanel / ContextFilesPanel …）内部用的是同名 class，
+// 带上的是子组件自己的 scope id，于是**一条规则都匹配不上**。
+//
+// 表现就是「同一个设置页里，不同面板长得不一样」：标题退回浏览器默认 h3（字号大、
+// 字重粗、有默认外边距），标签退回继承字号、`field-row` 不再是横向 flex 而是竖着堆，
+// 控件也不对齐。自动重试面板是最明显的一处。
+//
+// 搬到这里之后，父组件与子面板共用同一套规则 —— 面板内部自己再覆盖同名类
+// （ModelsPanel / TerminalPanel 都有局部定义）仍然按「局部优先」生效，行为不变。
+
+.settings-block {
+  margin-bottom: $space-6;
+}
+
+.block-title {
+  margin: 0 0 $space-3;
+  font-size: $fs-md;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.block-hint {
+  margin: $space-2 0 0;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+}
+
+/* 说明文字下方的文本型动作（恢复默认等）：无框、accent 色，
+   与 hint 同字号——它是操作但视觉权重远低于控件 */
+.block-link {
+  display: inline-flex;
+  margin-top: $space-1;
+  padding: 0;
+  border: none;
+  background: transparent;
+  font-size: $fs-xs;
+  color: var(--accent);
+  cursor: pointer;
+
+  &:hover {
+    color: var(--accent-hover);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+}
+
+.field-row {
+  display: flex;
+  align-items: flex-start;
+  gap: $space-4;
+  margin-bottom: $space-3;
+}
+
+/*
+ * 标签的固定宽度**只对 .field-row 内的生效**。
+ *
+ * 同一个 `.field-label` 类还被用在另外两种容器里，它们都不该被压成 120px 固定宽：
+ * - ModelsPanel 的 `.field`（grid，96px + 1fr 的标签列，且 label 与 input 同排居中对齐）；
+ * - TerminalPanel 的 `.field-item`（纵向 flex，标签在上、控件在下）。
+ * 这两处各自有局部定义，但局部 `.field-label` 只覆盖了字号配色，没覆盖宽度 ——
+ * 若这里无差别地设 width: 120px / padding-top: 6px，会漏进那两个面板把它们撑歪。
+ */
+.field-row > .field-label {
+  flex-shrink: 0;
+  width: 120px;
+  padding-top: 6px;
+  font-size: $fs-sm;
+  color: var(--text-secondary);
+}
+
+/* 不在 .field-row 里的标签（纵向表单、ModelsPanel 网格等）：只给字号配色 */
+.field-label {
+  color: var(--text-secondary);
+}
+
+.field-control {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  flex-wrap: wrap;
+}
+
+.field-hint {
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+}
+
+/* 滑杆控件的通用宽度：数值区间类字段（次数、间隔、透明度……）都用它 */
+.slider-control {
+  width: 260px;
+}

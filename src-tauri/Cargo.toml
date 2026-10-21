@@ -1,0 +1,86 @@
+[package]
+name = "ompdesktop"
+version = "1.57.0"
+description = "OMP Desktop — oh-my-pi 编码代理桌面客户端（MyUI + Tauri v2）"
+edition = "2021"
+
+# Windows 桌面版只需 rlib；staticlib / cdylib 是 Tauri 移动端产物，
+# 同时生成会额外增加最终链接成本。恢复 Android / iOS 构建时需一并恢复。
+[lib]
+name = "ompdesktop_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "protocol-asset"] }
+tauri-plugin-dialog = "2"
+# 开机自启动（设置→常规开关）
+tauri-plugin-autostart = "2"
+# 配额查询 / 供应商连接测试（quota.rs / models.rs）
+# stream：zcode_proxy 的 SSE 逐字节透传（LLM 响应不能整体缓冲）
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+# ZCode 套餐通道本地转发器（zcode_proxy.rs）：127.0.0.1 上的 shape 改写反代
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+# 日志落盘 + 保留期清理（src/logging.rs）
+log = "0.4"
+tauri-plugin-log = "2"
+# 单实例：已运行时新实例直接退出，并把已有窗口拉到前台
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 托盘配额重置时间本地化显示（tray.rs）
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+serde_yaml = "0.9"
+base64 = "0.22"
+portable-pty = "0.9"
+
+# 远程控制（remote/）：出站 WebSocket 连自建 relay，把 omp 的 NDJSON 帧原样转发给手机。
+# 桌面端只外拨、永不开端口 —— 这是穿透 NAT 的唯一方式。
+# tokio 显式补 Tauri 未开启的特性：net（TCP/TLS 由 tungstenite 驱动）、sync（mpsc 扇出）。
+# 与 Tauri 的 tokio 是同一份（cargo 特性取并集），不会引入第二套运行时。
+tokio = { version = "1", features = ["net", "rt", "time", "sync", "io-util", "macros"] }
+# rustls 而非 native-tls：与 reqwest 的 rustls-tls 保持一致，不额外引入 OpenSSL 依赖
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["rustls-tls-webpki-roots", "connect", "handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+# 设备 id / 房间密钥等随机量
+rand = "0.8"
+# ZCode Client Request Signing V4（zcode_signing.rs）：HKDF→HMAC 握手、AES-GCM
+# 解密签名私钥、Ed25519 业务签名、SHA-256 PoW。全部纯 Rust，与 rustls 栈兼容。
+sha2 = "0.10"
+hmac = "0.12"
+hkdf = "0.12"
+aes-gcm = "0.10"
+ed25519-dalek = { version = "2", features = ["pkcs8"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    # float.rs compact_style：窗口样式手术（GWL_STYLE/SetWindowPos），绕开带
+    # 标题栏样式窗口的 SM_CXMINTRACK 最小宽钳制
+    "Win32_UI_WindowsAndMessaging",
+    # perf.rs：进程树枚举（ToolHelp）与进程内存/CPU 统计（ProcessStatus）
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    # perf.rs：进程命令行（NtQueryInformationProcess / ProcessCommandLineInformation），
+    # 用来区分「应用自己」与「引擎替用户项目拉起的工具」
+    "Wdk_System_Threading",
+] }
+
+[profile.dev]
+incremental = true
+
+# 发布档在体积与编译时间之间取平衡：thin LTO 保留跨 crate 优化，
+# 16 个 codegen unit 恢复并行度；strip 控制产物体积。
+# codegen-units=1 会显著拉长 Windows release 打包，不用于日常发布。
+[profile.release]
+lto = "thin"
+codegen-units = 16
+strip = true
+panic = "unwind"

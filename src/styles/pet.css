@@ -1,0 +1,29 @@
+/**
+ * 桌宠窗口（desktop-pet）透明样式 —— 与 float.css 同源的四个关键点：
+ * 1. body 背景 alpha ≠ 0（0.006）：保留窗口 hit-test，鼠标事件不会穿透到桌面；
+ * 2. 不用 backdrop-filter / 外 box-shadow（会破坏透明合成）；
+ * 3. html/body/#app 锁死窗口尺寸并禁滚动；
+ * 4. 作用域靠 main.ts 注入的 omp-desktop-pet class——本文件经 main.ts 全局引入，
+ *    所有规则必须带该前缀，否则会污染主窗口与悬浮球窗口的布局。
+ */
+html.omp-desktop-pet,
+html.omp-desktop-pet body,
+html.omp-desktop-pet #app {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+/* 必须带 !important：reset.scss 的 html.aux-window body（transparent !important）
+ * 与本规则特异性相同，不带会被压制、窗口 hit-test 失效（鼠标事件穿透到桌面） */
+html.omp-desktop-pet body {
+  background: rgba(0, 0, 0, 0.006) !important;
+}
+
+html.omp-desktop-pet #app {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}

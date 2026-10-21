@@ -1,0 +1,17 @@
+{
+  "name": "ompdesktop-remote-relay",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "ompDesktop 移动端远程控制的中转服务：托管手机页 + 按房间转发帧",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node relay.mjs",
+    "dev": "node --watch relay.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

@@ -1,0 +1,1040 @@
+//! omp RPC 桥：每个会话标签对应一个 `omp --mode rpc` 子进程，
+//! NDJSON 帧经 stdin/stdout 与前端双向流转。
+//!
+//! workflow actor 也复用这里的进程生命周期；普通标签仍只通过 `omp-frame` /
+//! `omp-log` / `omp-exit` 与前端通信，带保留前缀的 actor 则额外交给 Rust observer。
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, State};
+
+use crate::approval_overlay::OverlayLockExt;
+use crate::session_process::{
+    spawn_omp_session, SessionChildStdin, SessionExit, SessionJob, SessionProcess, SessionSpawn,
+};
+
+pub const WORKFLOW_ACTOR_PREFIX: &str = "workflow-actor:";
+
+pub type AgentLineObserver = Arc<dyn Fn(String) + Send + Sync>;
+pub type AgentExitObserver = Arc<dyn Fn(Option<i32>) + Send + Sync>;
+
+#[derive(Clone, Default)]
+pub struct AgentObservers {
+    pub on_stdout: Option<AgentLineObserver>,
+    pub on_exit: Option<AgentExitObserver>,
+}
+
+#[derive(Clone, Default)]
+pub struct AgentStartOptions {
+    pub tab_id: String,
+    pub cwd: String,
+    pub model: Option<String>,
+    pub resume: Option<String>,
+    pub thinking: Option<String>,
+    pub cli_flags: Option<Vec<String>>,
+    /// OMP --tools 白名单；None 时沿用默认工具集，再应用 excluded_tools。
+    pub allowed_tools: Option<Vec<String>>,
+    pub excluded_tools: Option<Vec<String>>,
+    pub append_system_prompt: Option<String>,
+    pub proxy: Option<String>,
+    /// 路径护栏允许列表（JSON 字符串数组）。非空时挂载护栏扩展并注入对应 env。
+    pub guard_paths: Option<String>,
+    /// 引擎级审批档位（always-ask | write | yolo）。非空时写成本会话的 --config
+    /// overlay 文件并随该路径下发；None 时不挂 overlay，由 omp 自己的 config.yml
+    /// `tools.approvalMode` 决定。
+    pub approval_mode: Option<String>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct FrameEvent {
+    #[serde(rename = "tabId")]
+    pub tab_id: String,
+    pub frame: String,
+}
+
+#[derive(Serialize, Clone)]
+pub struct LogEvent {
+    #[serde(rename = "tabId")]
+    pub tab_id: String,
+    pub line: String,
+}
+
+#[derive(Serialize, Clone)]
+pub struct ExitEvent {
+    #[serde(rename = "tabId")]
+    pub tab_id: String,
+    pub code: Option<i32>,
+}
+
+pub struct AgentProcess {
+    pub child: Arc<Mutex<SessionProcess>>,
+    pub stdin: Arc<Mutex<Option<SessionChildStdin>>>,
+    /// Job 由注册表独占；watcher 只共享 child 等待句柄，不延长 Job 生命周期。
+    pub job: SessionJob,
+    exit_notified: Arc<AtomicBool>,
+    on_exit: Option<AgentExitObserver>,
+}
+
+impl AgentProcess {
+    fn notify_exit(&self, code: Option<i32>) {
+        if self.exit_notified.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Some(callback) = &self.on_exit {
+            callback(code);
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct AgentRegistry(pub Mutex<HashMap<String, AgentProcess>>);
+
+impl AgentRegistry {
+    fn remove_if_current(
+        &self,
+        tab_id: &str,
+        child: &Arc<Mutex<SessionProcess>>,
+    ) -> Option<AgentProcess> {
+        let mut processes = self.0.lock().unwrap();
+        let current = processes.get(tab_id)?;
+        if !Arc::ptr_eq(&current.child, child) {
+            return None;
+        }
+        processes.remove(tab_id)
+    }
+}
+
+pub fn is_workflow_actor_tab_id(tab_id: &str) -> bool {
+    tab_id.starts_with(WORKFLOW_ACTOR_PREFIX)
+}
+
+fn emit_frame(app: &AppHandle, tab_id: &str, line: &str) {
+    // 只投递给主窗口：omp-frame 是每个流式分片一条的高频事件，
+    // 用 emit 广播会让悬浮球/面板/桌宠三个小窗也各自反序列化一遍（它们并不监听）。
+    let _ = app.emit_to(
+        "main",
+        "omp-frame",
+        FrameEvent {
+            tab_id: tab_id.to_string(),
+            frame: line.to_string(),
+        },
+    );
+}
+
+/// message_update 帧前缀：omp 的 NDJSON 固定把 type 放首位（实测 10k+ 帧全部命中）。
+/// 前缀不命中时合流自动失效、退化为逐帧直传——失败模式是「没优化」而不是「丢内容」。
+const MESSAGE_UPDATE_PREFIX: &str = "{\"type\":\"message_update\"";
+/// 冲刷间隔随帧大小自适应：interval ≈ 最新帧字节数 / 1000（约 1MB/s 的编译垃圾预算）。
+/// 下限 120ms（与前端流式 markdown 的防抖同频，再密没有观感收益），
+/// 上限 2s（再大的帧也得让 UI 两秒内动一次）。
+const COALESCE_MIN_INTERVAL_MS: u64 = 120;
+const COALESCE_MAX_INTERVAL_MS: u64 = 2_000;
+/// 被合并丢弃的字节累计到这个量就强制冲刷：限制「UI 看到的内容落后真相」的最大字节差。
+const COALESCE_DROP_CAP_BYTES: usize = 8 * 1024 * 1024;
+
+/// message_update 合流器（stdout 帧路径专用）。
+///
+/// omp 对每个 assistant 增量事件都**重发整条消息**：实测一场 75 秒的思考流出
+/// 10655 条 message_update、392.5MB 帧字节（约 142 帧/秒、单帧中位 39KB——34KB
+/// 的思考内容被放大 1.1 万倍）。Tauri 的 emit 把每帧整体序列化成一段 eval 脚本
+/// 交给 WebView2 **当 JS 源码编译**（emit_js → eval），渲染进程因此以每秒几十
+/// MB 的速率制造解析/编译垃圾，V8 来不及回收就一路涨到 ~4GB 堆上限被杀——
+/// 界面表现为「此页存在问题 Out of Memory」（2026-10-05 取证定案的 v1.28.0
+/// 夜间崩溃；WebView2 浏览器主进程同帧积压 eval 串滞留 2.7GB 也是同一根源）。
+///
+/// message_update 携带的 message.content 是**全量**内容（实测单调递增、每帧
+/// 完整覆盖上一帧，前端 applyMessageEvent 亦按权威重建处理），所以连续的
+/// message_update 只保留最新一帧是安全的：丢的只是中间渲染态，不丢内容。
+/// 其余帧类型到达时先冲刷再直传，帧序不乱。
+struct MessageUpdateCoalescer {
+    /// 扣住中的最新 message_update 原始行（后到覆盖先到）
+    pending: Option<String>,
+    /// 本轮扣住的起始时刻：冲刷时限从第一帧算起，长流不得无限拖延
+    pending_since: Option<Instant>,
+    /// 自上次冲刷起被合并丢弃的字节
+    dropped_bytes: usize,
+}
+
+impl MessageUpdateCoalescer {
+    fn push(&mut self, line: &str, now: Instant, emit: &mut impl FnMut(&str)) {
+        if !line.starts_with(MESSAGE_UPDATE_PREFIX) {
+            self.flush(emit);
+            emit(line);
+            return;
+        }
+        match &mut self.pending {
+            Some(held) => {
+                self.dropped_bytes += held.len();
+                *held = line.to_string();
+            }
+            None => {
+                self.pending = Some(line.to_string());
+                self.pending_since = Some(now);
+            }
+        }
+        let held_len = self.pending.as_ref().map_or(0, String::len);
+        let interval_ms = (held_len as u64 / 1000).clamp(COALESCE_MIN_INTERVAL_MS, COALESCE_MAX_INTERVAL_MS);
+        let held_ms = self.pending_since.map_or(0, |at| now.saturating_duration_since(at).as_millis() as u64);
+        if held_ms >= interval_ms || self.dropped_bytes >= COALESCE_DROP_CAP_BYTES {
+            self.flush(emit);
+        }
+    }
+
+    fn flush(&mut self, emit: &mut impl FnMut(&str)) {
+        if let Some(line) = self.pending.take() {
+            emit(&line);
+        }
+        self.pending_since = None;
+        self.dropped_bytes = 0;
+    }
+}
+
+/// stderr 尾部环形缓冲：omp 的 stderr 逐行进 Debug 档（不落盘），但会话异常退出时
+/// 那几行恰恰是唯一线索。留最近若干字节随退出日志一起写进 app.log。
+#[derive(Clone, Default)]
+struct StderrTail {
+    lines: Arc<Mutex<std::collections::VecDeque<String>>>,
+}
+
+/// 尾部缓冲的字节上限：超限丢最旧的一行（与前端 session.stderrText 的环形截断同思路）
+const STDERR_TAIL_BYTES: usize = 8 * 1024;
+
+impl StderrTail {
+    fn push(&self, line: &str) {
+        let line = line.trim_end();
+        if line.is_empty() {
+            return;
+        }
+        let mut guard = self.lines.lock().unwrap();
+        guard.push_back(line.to_string());
+        let mut total: usize = guard.iter().map(|item| item.len() + 1).sum();
+        while total > STDERR_TAIL_BYTES {
+            match guard.pop_front() {
+                Some(dropped) => total = total.saturating_sub(dropped.len() + 1),
+                None => break,
+            }
+        }
+    }
+
+    /// 拼成单行（换行替换为 `⏎`），空缓冲返回空串
+    fn joined(&self) -> String {
+        let guard = self.lines.lock().unwrap();
+        guard.iter().cloned().collect::<Vec<_>>().join(" ⏎ ")
+    }
+}
+
+fn emit_log(app: &AppHandle, tab_id: &str, line: &str) {
+    // omp 的 stderr（运行日志/进度条）只进 Debug 档：排查时可用，平时不占落盘空间
+    // （异常退出时的 stderr 尾部由退出日志单独落盘，见 StderrTail）
+    let clipped: String = line.chars().take(400).collect();
+    log::debug!("[omp:{tab_id}] {clipped}");
+    // 落盘已截断到 400 字符，IPC 侧同样截断：stderr 里偶尔出现超长单行（进度条
+    // 用 \r 不换行时尤其容易），原样投递会白占前端内存（session.stderrText 无上限累积）。
+    let _ = app.emit_to(
+        "main",
+        "omp-log",
+        LogEvent {
+            tab_id: tab_id.to_string(),
+            line: clipped,
+        },
+    );
+}
+
+/// 单行读取上限：omp 的 stderr 偶尔出现用 `\r` 刷新而不换行的进度输出，
+/// 无上限的按行读取会把整段攒进缓冲区；超限后丢弃中段、保留行首，
+/// 诊断信息仍可用，内存不再被单行拖垮。
+const MAX_LINE: usize = 1 << 20; // 1 MiB
+
+fn pipe_lines<R, F>(app: AppHandle, tab_id: String, reader: R, on_line: F)
+where
+    R: Read + Send + 'static,
+    F: Fn(&AppHandle, &str, &str) + Send + Sync + 'static,
+{
+    thread::spawn(move || {
+        let mut buffered = BufReader::new(reader);
+        let mut buf: Vec<u8> = Vec::with_capacity(8192);
+        // 超限丢弃态：行首已留够，中间内容直接 consume 不入缓冲，直到行结束
+        let mut discarding = false;
+        loop {
+            buf.clear();
+            let mut line_complete = false;
+            // 读出一行（或 EOF / 读错误）：手写按行循环，行内累计不超过 MAX_LINE
+            loop {
+                let available = match buffered.fill_buf() {
+                    Ok(slice) => slice,
+                    Err(_) => break,
+                };
+                if available.is_empty() {
+                    break;
+                }
+                // 先把判据落到变量：match 判据的临时借用会活到 match 结束，
+                // 直接在臂内 consume 会和 fill_buf 的借用打架
+                let newline = available.iter().position(|&b| b == b'\n');
+                match newline {
+                    Some(pos) => {
+                        if !discarding {
+                            buf.extend_from_slice(&available[..pos]);
+                        }
+                        buffered.consume(pos + 1);
+                        line_complete = true;
+                        break;
+                    }
+                    None => {
+                        // 先取长度再 consume：consume 参数里引用 available 会与其
+                        // 对 buffered 的借用冲突
+                        let chunk_len = available.len();
+                        if discarding {
+                            buffered.consume(chunk_len);
+                        } else {
+                            let room = MAX_LINE.saturating_sub(buf.len());
+                            let take = chunk_len.min(room);
+                            buf.extend_from_slice(&available[..take]);
+                            buffered.consume(chunk_len);
+                            if buf.len() >= MAX_LINE {
+                                discarding = true;
+                            }
+                        }
+                    }
+                }
+            }
+            discarding = false;
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            if !buf.is_empty() {
+                let line = String::from_utf8_lossy(&buf).to_string();
+                on_line(&app, &tab_id, &line);
+            }
+            // EOF / 读错误（缓冲里剩的当最后一行发完）才收工；正常换行继续下一行
+            if !line_complete {
+                break;
+            }
+        }
+    });
+}
+
+/// 启动互斥：检查与插入之间隔着完整 spawn（秒级窗口），并发同 tab_id 的 agent_start
+/// 会互相覆盖注册表造成不受管理的孤儿会话；串行化整个启动段消除该窗口
+static START_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 启动一个受管 OMP RPC actor。普通 agent 和 workflow actor 共享此实现；
+/// `tab_id` 以 `workflow-actor:` 开头时只额外调用 observer，不把高频帧投给 UI。
+pub(crate) fn start_agent_process(
+    app: &AppHandle,
+    registry: &AgentRegistry,
+    options: AgentStartOptions,
+    observers: AgentObservers,
+) -> Result<u32, String> {
+    let tab_id = options.tab_id.trim().to_string();
+    if tab_id.is_empty() {
+        return Err("会话 tabId 不能为空".to_string());
+    }
+    // 锁到注册表写入为止：查重与插入之间必须串行（否则并发同 tab_id 会互相覆盖），
+    // 但没必要把 PATH 扫描与 CreateProcess 也圈进来——那些是纯 CPU/IO，不碰注册表。
+    // 锁中毒时取回内层错误继续用：一次 spawn panic 不该让之后所有会话都启动失败
+    let _startup_guard = START_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    {
+        let processes = registry.0.lock().unwrap();
+        if processes.contains_key(&tab_id) {
+            return Err(format!("标签 {tab_id} 已有运行中的会话"));
+        }
+    }
+    log::info!(
+        "会话启动 tab={tab_id} cwd={} model={} resume={}",
+        if options.cwd.trim().is_empty() {
+            "-"
+        } else {
+            options.cwd.trim()
+        },
+        options
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("-"),
+        options
+            .resume
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("-")
+    );
+
+    // 工作区目录：空值时由 omp 按自己的规则定位；非空目录不存在直接报错。
+    let workspace = options.cwd.trim();
+    let workspace = (!workspace.is_empty()).then_some(workspace);
+    if let Some(dir) = workspace {
+        if !std::path::Path::new(dir).is_dir() {
+            return Err(format!("工作区目录不存在或不可访问：{dir}"));
+        }
+    }
+
+    let mut args: Vec<String> = vec!["--mode".into(), "rpc".into()];
+    if let Some(dir) = workspace {
+        args.push("--cwd".into());
+        args.push(dir.to_string());
+    }
+    if let Some(m) = options
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        args.push("--model".into());
+        args.push(m.into());
+    }
+    if let Some(r) = options
+        .resume
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        args.push("--resume".into());
+        args.push(r.into());
+    }
+    if let Some(t) = options
+        .thinking
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        args.push("--thinking".into());
+        args.push(t.into());
+    }
+    if let Some(append) = options
+        .append_system_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        args.push("--append-system-prompt".into());
+        args.push(append.into());
+    }
+    for flag in options.cli_flags.unwrap_or_default() {
+        let flag = flag.trim();
+        if flag.starts_with("--") {
+            args.push(flag.into());
+        }
+    }
+    // 引擎级审批档位：走 `--config` overlay 而不是 `--approval-mode`。
+    //
+    // `--approval-mode` 只被 yargs 在启动时解析一次，且走 `override()` 进 runtime
+    // 层（优先级最高），既切不了档又会遮蔽用户 config.yml 里的值。`--config`
+    // 指向的文件落在 overlay 层，omp 在 RPC 模式下对它挂了 watcher：改文件即改档，
+    // 工具执行时每次重新解析（详见 approval_overlay 模块头）。
+    //
+    // 必须放在 cli_flags **之后**：overlay 按顺序合并、后者覆盖前者，用户透传的
+    // --config 不该顶掉用户在当前会话明确选的档位。
+    // 审批档位 overlay 的写入**延后到 spawn 前最后一步**（见下方），
+    // 这样中间任何一处校验失败都不会留下垃圾文件——不需要给每条早退路径
+    // 各挂一次清理，也就不会漏。
+    let approval_mode = options
+        .approval_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    if let Some(mode) = approval_mode.as_deref() {
+        // 只认 omp 认识的三档：拼错的值会让 omp 启动即退出，早失败好过静默不生效
+        if !crate::approval_overlay::is_valid_mode(mode) {
+            return Err(format!("未知的审批模式：{mode}"));
+        }
+    }
+    // 路径护栏：把内嵌的扩展脚本挂进这个 omp 进程，允许列表走 env。
+    let guard_env: Vec<(&str, &str)> = match crate::path_guard::normalize_guard_paths(
+        options.guard_paths.as_deref(),
+    ) {
+        Some(json) => {
+            let extension = crate::path_guard::ensure_extension(&app)?;
+            args.push(crate::path_guard::extension_flag(&extension));
+            // 护栏「配了却不生效」最难查，这里留一条可 grep 的记录：扩展挂了没、允许了几条
+            let count = serde_json::from_str::<Vec<String>>(json).map(|list| list.len()).unwrap_or(0);
+            log::info!(
+                "路径护栏已挂载 tab={tab_id} 扩展={} 允许路径 {count} 条",
+                extension.display()
+            );
+            vec![(crate::path_guard::GUARD_ENV_KEY, json)]
+        }
+        None => Vec::new(),
+    };
+    if let Some(allowed) = options.allowed_tools {
+        if allowed.is_empty() {
+            return Err("OMP 工具白名单不能为空".into());
+        }
+        args.push("--tools".into());
+        args.push(allowed.join(","));
+    } else {
+        let excluded = options.excluded_tools.unwrap_or_default();
+        if !excluded.is_empty() {
+            const ALL_TOOLS: &[&str] = &[
+                "read",
+                "bash",
+                "edit",
+                "write",
+                "grep",
+                "glob",
+                "lsp",
+                "python",
+                "notebook",
+                "browser",
+                "computer",
+                "task",
+                "todo",
+                "web_search",
+                "ask",
+                "memory_edit",
+                "recall",
+                "reflect",
+                "retain",
+            ];
+            let excluded_lower: Vec<String> =
+                excluded.iter().map(|t| t.trim().to_lowercase()).collect();
+            let allowed: Vec<&str> = ALL_TOOLS
+                .iter()
+                .copied()
+                .filter(|t| !excluded_lower.iter().any(|excluded| excluded == *t))
+                .collect();
+            if !allowed.is_empty() {
+                args.push("--tools".into());
+                args.push(allowed.join(","));
+            }
+        }
+    }
+    // 审批档位 overlay：**放在所有可失败校验之后、spawn 之前**。
+    // 文件写入是这条链上最后一件可能留下副作用的事，写成功就意味着紧接着要 spawn；
+    // 放在前面则每条早退路径（护栏扩展落盘、工具白名单校验）都得各挂一次清理。
+    //
+    // 锁从 write 一直持到注册表 insert 之后（见下方）：否则「停止会话」的 remove
+    // 能插进写与 spawn 之间把 omp 正要加载的文件删掉（启动失败报
+    // `Config overlay not found`，与真实操作对不上），或插进 spawn 与 insert 之间
+    // 留下一个 omp 早已不在的孤儿文件。spawn 是同步 CreateProcess、不跨 await。
+    // 两步取锁（先句柄后 guard）：链式会让临时 Arc 在语句末尾 drop。
+    let overlay_lock = crate::approval_overlay::lock_handle(&tab_id);
+    let _overlay_guard = overlay_lock.lock_ignore_poison();
+    let mut has_approval_overlay = false;
+    if let Some(mode) = approval_mode.as_deref() {
+        // overlay 必须先落盘：omp 对 --config 是严格加载，文件缺失直接拒绝启动。
+        // 写失败就得让会话启动失败——静默回落会让界面宣称的档位与引擎实际不符。
+        // 用 write：本函数已持该 tab 的锁，write 按前置条件不再取锁
+        // （它若内部取同一把锁就是自死锁，见函数文档）。
+        let path = crate::approval_overlay::write(app, &tab_id, mode)?;
+        args.push("--config".into());
+        args.push(path.to_string_lossy().to_string());
+        has_approval_overlay = true;
+    }
+    // 代理解析收口到 proxy 模块：HTTP/HTTPS 直接透传（Bun 原生支持、按 userinfo 自动带
+    // Proxy-Authorization），SOCKS 换成本地桥地址（Bun 的 fetch 不支持 socks5://）。
+    // options.proxy 非空时优先——workflow 运行时快照带的显式代理，绕过全局设置。
+    let proxy_url = crate::proxy::effective_url(options.proxy.as_deref());
+    let proxy_url = proxy_url.as_deref();
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let spawned = match spawn_omp_session(&arg_refs, workspace, proxy_url, &guard_env) {
+        Ok(spawned) => spawned,
+        Err(error) => {
+            // 先放锁再清理：remove 内部会取同一把按 tab 的锁，持锁重入 std Mutex
+            // 是自死锁（还会连坐 START_LOCK，堵死之后所有会话启动）。
+            drop(_overlay_guard);
+            // 进程没起来，写下去的 overlay 就是垃圾：不清会在数据目录里越积越多
+            if has_approval_overlay {
+                crate::approval_overlay::remove(app, &tab_id);
+            }
+            log::error!("omp 启动失败 tab={tab_id}: {error}");
+            return Err(format!("启动 omp 失败：{error}"));
+        }
+    };
+    let SessionSpawn {
+        process,
+        job,
+        stdin,
+        stdout,
+        stderr,
+    } = spawned;
+
+    let pid = process.id();
+    let child = Arc::new(Mutex::new(process));
+    let stdin = Arc::new(Mutex::new(Some(stdin)));
+    let exit_notified = Arc::new(AtomicBool::new(false));
+    let workflow_actor = is_workflow_actor_tab_id(&tab_id);
+    let stdout_observer = observers.on_stdout.clone();
+    let exit_observer = observers.on_exit.clone();
+    // 退出诊断用：pid 之外的存活时长 + stderr 尾部，进退出日志
+    let stderr_tail = StderrTail::default();
+    let started_at = std::time::Instant::now();
+
+    // 先登记再启动监视线程：即使根进程极快退出，watcher 也能找到并清理这一代会话。
+    registry.0.lock().unwrap().insert(
+        tab_id.clone(),
+        AgentProcess {
+            child: Arc::clone(&child),
+            stdin: Arc::clone(&stdin),
+            job,
+            exit_notified: Arc::clone(&exit_notified),
+            on_exit: exit_observer.clone(),
+        },
+    );
+    // 至此「写 overlay → spawn → 注册」整段完成，可以放锁：此后的 set/remove 都
+    // 以注册表为准（会话在册才改档，摘走才删文件），不会再出现文件与进程对不上。
+    drop(_overlay_guard);
+
+    // message_update 合流：omp 每个 token 事件都重发全量消息（实测 142 帧/秒、
+    // 一场思考 392MB 帧字节），emit 又是「每帧一段 eval 整包编译」的投递方式，
+    // 不合流的话流式期间渲染进程以几十 MB/s 制造编译垃圾直到 V8 堆打满崩溃。
+    // 合流只影响 emit 给 UI 的帧；observer 仍逐行拿原始流（用量/转录归并要全量）。
+    // Mutex 只是过 pipe_lines 的 Sync 约束：锁只有这根读者线程会碰，无争用。
+    let frame_coalescer = Mutex::new(MessageUpdateCoalescer {
+        pending: None,
+        pending_since: None,
+        dropped_bytes: 0,
+    });
+    pipe_lines(
+        app.clone(),
+        tab_id.clone(),
+        stdout,
+        move |app, tab, line| {
+            if !workflow_actor {
+                // 锁冲突（不该发生）时退化为直传：宁可多发，不可丢帧
+                match frame_coalescer.try_lock() {
+                    Ok(mut coalescer) => coalescer.push(line, Instant::now(), &mut |l| emit_frame(app, tab, l)),
+                    Err(_) => emit_frame(app, tab, line),
+                }
+            }
+            if let Some(observer) = &stdout_observer {
+                observer(line.to_string());
+            }
+        },
+    );
+    pipe_lines(
+        app.clone(),
+        tab_id.clone(),
+        stderr,
+        {
+            let tail = stderr_tail.clone();
+            move |app, tab, line| {
+                tail.push(line);
+                if !workflow_actor {
+                    emit_log(app, tab, line);
+                }
+            }
+        },
+    );
+
+    // 退出监视：短持有锁轮询，避免阻塞 kill 命令；watcher 不持有 Job。
+    let watch_child = Arc::clone(&child);
+    let watch_app = app.clone();
+    let watch_tab = tab_id.clone();
+    let watch_notified = exit_notified.clone();
+    let watch_exit_observer = exit_observer.clone();
+    let watch_pid = pid;
+    let watch_started = started_at;
+    let watch_tail = stderr_tail.clone();
+    thread::spawn(move || loop {
+        let status = match watch_child.lock().unwrap().try_wait() {
+            Ok(status) => status,
+            Err(error) => {
+                log::error!("omp 退出状态读取失败 tab={watch_tab}: {error}");
+                Some(SessionExit { code: None })
+            }
+        };
+        if let Some(status) = status {
+            let registry = watch_app.state::<AgentRegistry>();
+            let removed = registry.inner().remove_if_current(&watch_tab, &watch_child);
+            // 会话进程没了，它那份审批 overlay 也就没用了：不清会在数据目录里越积越多
+            if removed.is_some() {
+                crate::approval_overlay::remove(&watch_app, &watch_tab);
+            }
+            if !watch_notified.swap(true, Ordering::SeqCst) {
+                if let Some(observer) = &watch_exit_observer {
+                    observer(status.code);
+                }
+            }
+            if removed.is_some() && !is_workflow_actor_tab_id(&watch_tab) {
+                // 先投递给前端（不等 stderr 排空），再落盘退出日志
+                let _ = watch_app.emit(
+                    "omp-exit",
+                    ExitEvent {
+                        tab_id: watch_tab.clone(),
+                        code: status.code,
+                    },
+                );
+                // 进程已退出但 stderr 管道可能还有缓冲未读完：宽限一小会儿再取尾部，
+                // 否则「启动即退」这类故障（报错就写在最后一行）会正好丢掉原因
+                thread::sleep(Duration::from_millis(200));
+                let uptime = watch_started.elapsed().as_secs_f64();
+                let tail = watch_tail.joined();
+                // 退出码非 0 才升级为告警：正常收尾（主动停止/EOF）不该刷 warn
+                if status.code.is_some_and(|code| code != 0) {
+                    log::warn!(
+                        "omp 异常退出 tab={watch_tab} pid={watch_pid} code={:?} uptime={uptime:.1}s stderr={}",
+                        status.code,
+                        if tail.is_empty() { "<空>" } else { &tail }
+                    );
+                } else {
+                    log::info!(
+                        "omp 退出 tab={watch_tab} pid={watch_pid} code={:?} uptime={uptime:.1}s",
+                        status.code
+                    );
+                }
+            }
+            break;
+        }
+        thread::sleep(Duration::from_millis(250));
+    });
+
+    log::info!("omp 进程已启动 tab={tab_id} pid={pid}");
+    Ok(pid)
+}
+
+/// 同步向已注册 actor 写一行 NDJSON；调用方应在专用线程中执行。
+pub(crate) fn send_agent_line(
+    registry: &AgentRegistry,
+    tab_id: &str,
+    line: &str,
+) -> Result<(), String> {
+    let stdin = {
+        let processes = registry.0.lock().unwrap();
+        let process = processes.get(tab_id).ok_or_else(|| {
+            log::warn!("发送失败：无运行中会话 tab={tab_id}");
+            format!("标签 {tab_id} 没有运行中的会话")
+        })?;
+        Arc::clone(&process.stdin)
+    };
+    let mut guard = stdin.lock().unwrap();
+    match guard.as_mut() {
+        Some(pipe) => pipe.write_all(format!("{line}\n").as_bytes()).map_err(|e| {
+            log::warn!("写入会话失败 tab={tab_id}: {e}");
+            format!("写入会话失败：{e}")
+        }),
+        None => {
+            log::warn!("发送失败：会话已关闭 tab={tab_id}");
+            Err("会话已关闭".into())
+        }
+    }
+}
+
+/// 停止并回收一个 actor；返回是否找到注册项。
+pub(crate) fn stop_agent_process(registry: &AgentRegistry, tab_id: &str) -> bool {
+    let process = registry.0.lock().unwrap().remove(tab_id);
+    let found = process.is_some();
+    if let Some(process) = process {
+        process.notify_exit(None);
+        terminate_process(&process);
+        wait_process_bounded(process, STOP_WAIT_TIMEOUT);
+    }
+    found
+}
+
+/// runtime 控制记录丢失时，仍按保留前缀清理某次 run 遗留的 actor。
+pub(crate) fn stop_workflow_actors_for_run(registry: &AgentRegistry, run_id: &str) -> Vec<String> {
+    let prefix = format!("{WORKFLOW_ACTOR_PREFIX}{run_id}:");
+    let actor_ids: Vec<String> = registry
+        .0
+        .lock()
+        .unwrap()
+        .keys()
+        .filter(|tab_id| tab_id.starts_with(&prefix))
+        .cloned()
+        .collect();
+    for actor_id in &actor_ids {
+        stop_agent_process(registry, actor_id);
+    }
+    actor_ids
+}
+
+/// 启动会话。
+///
+/// 走 async + spawn_blocking：整条启动链路（PATH 扫描 omp + 校验工作区 +
+/// CreateProcess + Job 绑定）都在里面，同步 command 会把它压在 Tauri 主线程上，
+/// 打开/停止会话标签时整个窗口会卡住。`State` 借用进不了线程池，闭包里用
+/// `app.state::<AgentRegistry>()` 取（与 skill_security 的命令同一写法）。
+#[tauri::command]
+pub async fn agent_start(
+    app: AppHandle,
+    tab_id: String,
+    cwd: String,
+    model: Option<String>,
+    resume: Option<String>,
+    thinking: Option<String>,
+    cli_flags: Option<Vec<String>>,
+    excluded_tools: Option<Vec<String>>,
+    append_system_prompt: Option<String>,
+    proxy: Option<String>,
+    guard_paths: Option<String>,
+    approval_mode: Option<String>,
+) -> Result<(), String> {
+    // tab_id 会被 move 进 AgentStartOptions，observer 闭包需要自己那份
+    let remote_tab = tab_id.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let registry = app.state::<AgentRegistry>();
+        // 远程控制订阅者：把 omp 的原始 NDJSON 行原样喂给中转。
+        // workflow actor 不订阅 —— 它们不是用户在侧栏看到的会话，
+        // 推给手机只会白耗带宽，还会让手机收到陌生 tab 的帧。
+        let observers = if is_workflow_actor_tab_id(&remote_tab) {
+            AgentObservers::default()
+        } else {
+            let hub = app
+                .state::<std::sync::Arc<crate::remote::RemoteHub>>()
+                .inner()
+                .clone();
+            let exit_hub = std::sync::Arc::clone(&hub);
+            let stdout_tab = remote_tab.clone();
+            let exit_tab = remote_tab;
+            AgentObservers {
+                on_stdout: Some(Arc::new(move |line: String| hub.on_agent_frame(&stdout_tab, &line))),
+                on_exit: Some(Arc::new(move |code: Option<i32>| exit_hub.on_agent_exit(&exit_tab, code))),
+            }
+        };
+        start_agent_process(
+            &app,
+            registry.inner(),
+            AgentStartOptions {
+                tab_id,
+                cwd,
+                model,
+                resume,
+                thinking,
+                cli_flags,
+                allowed_tools: None,
+                excluded_tools,
+                append_system_prompt,
+                proxy,
+                guard_paths,
+                approval_mode,
+            },
+            observers,
+        )
+    })
+    .await
+    .map_err(|error| format!("会话启动任务异常：{error}"))?
+    .map(|_| ())
+}
+
+/// 写 stdin 是可能无限期阻塞的操作（omp 停止消费输入、管道写满时）：
+/// ① 异步 + spawn_blocking，不占主线程；② 注册表锁内只克隆 Arc 即释放，
+/// 阻塞写期间不连坐其他标签的会话命令（agent_start/agent_stop/agent_send）。
+#[tauri::command]
+pub async fn agent_send(
+    registry: State<'_, AgentRegistry>,
+    tab_id: String,
+    line: String,
+) -> Result<(), String> {
+    let stdin = {
+        let processes = registry.inner().0.lock().unwrap();
+        let process = processes.get(&tab_id).ok_or_else(|| {
+            log::warn!("发送失败：无运行中会话 tab={tab_id}");
+            format!("标签 {tab_id} 没有运行中的会话")
+        })?;
+        Arc::clone(&process.stdin)
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = stdin.lock().unwrap();
+        match guard.as_mut() {
+            Some(pipe) => pipe.write_all(format!("{line}\n").as_bytes()).map_err(|e| {
+                log::warn!("写入会话失败 tab={tab_id}: {e}");
+                format!("写入会话失败：{e}")
+            }),
+            None => {
+                log::warn!("发送失败：会话已关闭 tab={tab_id}");
+                Err("会话已关闭".into())
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("发送任务异常：{e}"))?
+}
+
+/// 停止会话：同样异步化，回收要等子进程真正退出（最长 5s）
+#[tauri::command]
+pub async fn agent_stop(app: AppHandle, tab_id: String) -> Result<(), String> {
+    log::info!("会话主动停止 tab={tab_id}");
+    let overlay_tab = tab_id.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let registry = app.state::<AgentRegistry>();
+        let found = stop_agent_process(registry.inner(), &tab_id);
+        // 主动停止直接把注册项摘走，不经过退出监视线程，于是 watcher 那条
+        // remove_if_current 分支永远不会命中——overlay 就留在数据目录里了。
+        // 流程 actor（workflow.rs）approval_mode 恒为 None，本就无文件可删，
+        // remove 的 NotFound 分支直接视作成功。
+        if found {
+            crate::approval_overlay::remove(&app, &overlay_tab);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| format!("会话停止任务异常：{error}"))?
+}
+
+/// 应用退出时清掉所有 omp 子进程（见 lib.rs 的 RunEvent::Exit）。
+/// 每个会话已经在创建时进入自己的 Job；正常退出先全部发出终止，再等待根进程回收。
+pub fn kill_all(app: &AppHandle) {
+    let registry = app.state::<AgentRegistry>();
+    let drained: Vec<(String, AgentProcess)> = {
+        let mut guard = registry.inner().0.lock().unwrap();
+        guard.drain().collect()
+    };
+    if !drained.is_empty() {
+        log::info!("退出清场：停止 {} 个 omp 会话", drained.len());
+    }
+    for (_, process) in &drained {
+        process.notify_exit(None);
+        terminate_process(process);
+    }
+    for (_, process) in drained {
+        wait_process(process);
+    }
+}
+
+fn terminate_process(process: &AgentProcess) {
+    if let Err(error) = process.job.terminate() {
+        log::debug!("终止 omp Job 失败（进程可能已退出）: {error}");
+    }
+    #[cfg(not(target_os = "windows"))]
+    if let Err(error) = process.child.lock().unwrap().kill() {
+        log::debug!("终止 omp 根进程失败（进程可能已退出）: {error}");
+    }
+}
+
+fn wait_process(process: AgentProcess) {
+    if let Err(error) = process.child.lock().unwrap().wait() {
+        log::debug!("等待 omp 根进程退出失败: {error}");
+    }
+}
+
+/// 带上限的等待：Job 终止失败 / 进程赖着不走时不会把调用方永久挂住。
+/// 超时只记日志——进程已从注册表摘掉，继续挂着只是残留，不该再阻塞界面。
+fn wait_process_bounded(process: AgentProcess, timeout: std::time::Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let done = {
+            let mut child = process.child.lock().unwrap();
+            match child.try_wait() {
+                Ok(Some(_)) => true,
+                Ok(None) => false,
+                Err(error) => {
+                    log::debug!("轮询 omp 根进程退出失败: {error}");
+                    true
+                }
+            }
+        };
+        if done {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            log::warn!("等待 omp 根进程退出超时（{timeout:?}），不再阻塞");
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// 用户主动停止时的等待上限：Job 已经 terminate 过了，正常路径几百毫秒内就退出
+const STOP_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mu_line(text_bytes: usize) -> String {
+        format!(
+            "{{\"type\":\"message_update\",\"assistantMessageEvent\":{{\"type\":\"thinking_delta\"}},\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"thinking\",\"thinking\":\"{}\"}}]}}}}",
+            "x".repeat(text_bytes)
+        )
+    }
+
+    /// 时限内连续 message_update：只扣不发，冲刷时只出最新一帧
+    #[test]
+    fn consecutive_message_updates_collapse_to_latest() {
+        let mut coalescer = MessageUpdateCoalescer {
+            pending: None,
+            pending_since: None,
+            dropped_bytes: 0,
+        };
+        let mut out: Vec<String> = Vec::new();
+        let now = Instant::now();
+        coalescer.push(&mu_line(10), now, &mut |l| out.push(l.to_string()));
+        coalescer.push(&mu_line(20), now, &mut |l| out.push(l.to_string()));
+        assert!(out.is_empty(), "时限内不得提前冲刷");
+        coalescer.flush(&mut |l| out.push(l.to_string()));
+        assert_eq!(out.len(), 1, "合流后只应剩最新一帧");
+        assert!(out[0].contains(&"x".repeat(20)), "留下的必须是最新内容");
+    }
+
+    /// 非 message_update 帧到达：先冲掉扣住帧再直传，帧序不乱
+    #[test]
+    fn non_message_update_frame_flushes_pending_first() {
+        let mut coalescer = MessageUpdateCoalescer {
+            pending: None,
+            pending_since: None,
+            dropped_bytes: 0,
+        };
+        let mut out: Vec<String> = Vec::new();
+        let now = Instant::now();
+        coalescer.push(&mu_line(10), now, &mut |l| out.push(l.to_string()));
+        coalescer.push("{\"type\":\"message_end\"}", now, &mut |l| out.push(l.to_string()));
+        assert_eq!(out.len(), 2, "message_end 前必须先冲掉扣住的 message_update");
+        assert!(out[0].starts_with(MESSAGE_UPDATE_PREFIX));
+        assert!(out[1].starts_with("{\"type\":\"message_end\""));
+    }
+
+    /// 时间阈值：超过按帧大小算出的冲刷间隔后，下一条（或时间检查）触发冲刷
+    #[test]
+    fn age_over_adaptive_interval_flushes() {
+        let mut coalescer = MessageUpdateCoalescer {
+            pending: None,
+            pending_since: None,
+            dropped_bytes: 0,
+        };
+        let mut out: Vec<String> = Vec::new();
+        // 200KB 的帧 → interval = 200ms（在 120~2000 区间内）
+        let first = Instant::now();
+        coalescer.push(&mu_line(200 * 1024), first, &mut |l| out.push(l.to_string()));
+        assert!(out.is_empty(), "刚扣住时不得冲刷");
+        // +150ms：未到 200ms，继续扣
+        coalescer.push(&mu_line(200 * 1024), first + Duration::from_millis(150), &mut |l| out.push(l.to_string()));
+        assert!(out.is_empty());
+        // +250ms（自扣住起）：超过 200ms → 冲刷，且只剩最新一帧
+        coalescer.push(&mu_line(200 * 1024), first + Duration::from_millis(250), &mut |l| out.push(l.to_string()));
+        assert_eq!(out.len(), 1);
+    }
+
+    /// 字节兜底：被丢弃的量超过 DROP_CAP 立即冲刷，不等到时间阈值
+    #[test]
+    fn drop_cap_forces_flush() {
+        let mut coalescer = MessageUpdateCoalescer {
+            pending: None,
+            pending_since: None,
+            dropped_bytes: 0,
+        };
+        let mut out: Vec<String> = Vec::new();
+        let now = Instant::now();
+        let big = mu_line(4 * 1024 * 1024);
+        coalescer.push(&big, now, &mut |l| out.push(l.to_string()));
+        assert!(out.is_empty(), "首帧扣住");
+        coalescer.push(&big, now, &mut |l| out.push(l.to_string()));
+        assert!(out.is_empty(), "丢弃 4MB 未到 8MB 兜底，继续扣");
+        coalescer.push(&big, now, &mut |l| out.push(l.to_string()));
+        assert_eq!(out.len(), 1, "累计丢弃 8MB 触发兜底冲刷");
+    }
+
+    /// 前缀不匹配（帧形态变化）时直传：合流失效 = 退化为旧行为，不是丢内容
+    #[test]
+    fn unknown_frame_shape_passes_through() {
+        let mut coalescer = MessageUpdateCoalescer {
+            pending: None,
+            pending_since: None,
+            dropped_bytes: 0,
+        };
+        let mut out: Vec<String> = Vec::new();
+        let now = Instant::now();
+        coalescer.push(&mu_line(10), now, &mut |l| out.push(l.to_string()));
+        coalescer.push("{\"type\":\"unknown\", \"x\":1}", now, &mut |l| out.push(l.to_string()));
+        assert_eq!(out.len(), 2);
+        // 再来一个不以预期前缀开头但确是 message_update 语义的行（key 序变了）：直传不合并
+        coalescer.push("{\"message\":{\"content\":[]},\"type\":\"message_update\"}", now, &mut |l| out.push(l.to_string()));
+        assert_eq!(out.len(), 3, "前缀不命中时必须直传，不能吞帧");
+    }
+}

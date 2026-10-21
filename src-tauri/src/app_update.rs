@@ -1,0 +1,324 @@
+//! 应用自更新：下载 Gitee Release 里的 NSIS 安装器，静默安装后自动重启。
+//!
+//! 为什么不用 tauri-plugin-updater：那条链路要求签名密钥 + latest.json 清单产物，
+//! 而本项目的发布流程是「Gitee Release + NSIS 安装器作附件」（见 AGENTS.md 打包节）。
+//! 所以走自研链路（与 myshell 同款）：前端查 release 拿到资产直链 → 后端 reqwest
+//! 下载 → 用户点「立即安装并重启」→ 静默安装 → 重新拉起应用。
+//!
+//! 安全边界：仅 https + **主机白名单（gitee.com 及其子域）** + `.exe` 后缀
+//! + 本地文件存在性 + 安装路径钉死在应用配置目录的固定文件名。
+//! **不做签名/哈希校验**——Gitee 附件没有官方摘要可对，信任来自 HTTPS 与用户在
+//! 弹窗里的显式点击（弹窗不给自动下载）。
+//!
+//! 平台：安装逻辑目前只实现 Windows（本项目只发 NSIS）；其它平台返回明确错误，
+//! 前端退化为「打开下载页」。
+
+use std::io::Write as _;
+#[cfg(windows)]
+use std::process::Stdio;
+use std::time::Duration;
+
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+
+/// 下载超时：安装包约 6MB，慢链路也要给足时间
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+/// 进度事件节流：每 32KB 发一次（6MB ≈ 190 次，进度条平滑又不刷爆 webview）
+const PROGRESS_STEP: u64 = 32 * 1024;
+/// 应用更新下载进度事件名（前端经 listenChannel 订阅）
+const PROGRESS_EVENT: &str = "app-update://progress";
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppDownloadProgress {
+    pub downloaded: u64,
+    pub total: u64,
+}
+
+/// 允许的更新源主机：Gitee 主站 + 其子域 + 附件 CDN。
+/// 附件直链会 302 到 `attachments.gitee.com` / `giteeusercontent.com`，都要放行。
+const ALLOWED_DOWNLOAD_SUFFIXES: [&str; 2] = [".gitee.com", ".giteeusercontent.com"];
+
+/// 域名根（不带前导点）：主站与 CDN 的本体。
+/// 裸域名不会命中上面带点的后缀匹配，所以必须单列。
+const ALLOWED_DOWNLOAD_ROOTS: [&str; 2] = ["gitee.com", "giteeusercontent.com"];
+
+/// 跟随重定向的上限（Gitee 的下载跳一次到 attachments，其余一律可疑）
+const MAX_REDIRECTS: usize = 5;
+
+/// 只放行 https 且主机在白名单内。
+///
+/// 单靠 https + `.exe` 后缀不够：直链虽然来自 Gitee API，但前端可被注入任意
+/// https 链接（被劫持的 API 响应、恶意 release 说明里的链接），那条链接指向的
+/// 任何主机只要以 `.exe` 结尾就会被下载并静默执行。主机白名单把这件事钉死。
+fn ensure_http_url(url: &str) -> Result<(), String> {
+    ensure_allowed_url(&reqwest::Url::parse(url.trim()).map_err(|error| format!("更新链接不是合法 URL：{error}"))?)
+}
+
+/// 从已解析的 URL 上取主机名并判定白名单
+fn ensure_allowed_url(parsed: &reqwest::Url) -> Result<(), String> {
+    if parsed.scheme() != "https" {
+        return Err("仅支持 https 下载链接".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "更新链接缺少主机名".to_string())?
+        .to_ascii_lowercase();
+    let allowed = ALLOWED_DOWNLOAD_ROOTS.contains(&host.as_str())
+        || ALLOWED_DOWNLOAD_SUFFIXES
+            .iter()
+            .any(|suffix| host.ends_with(suffix));
+    if !allowed {
+        return Err(format!("更新源主机不在白名单内：{host}"));
+    }
+    Ok(())
+}
+
+/// 下载更新包到应用配置目录（固定文件名，重下即覆盖），返回本地安装器路径。
+///
+/// 落盘位置用 `app_config_dir` 而不是系统临时目录：部分 Windows 环境的 temp
+/// 不存在或在网络盘上（myshell 踩过），配置目录一定可写且随应用生命周期存在。
+#[tauri::command]
+pub async fn download_app_update(
+    app: AppHandle,
+    window: WebviewWindow,
+    url: String,
+) -> Result<String, String> {
+    ensure_http_url(&url)?;
+    if !url.trim().to_ascii_lowercase().ends_with(".exe") {
+        return Err("更新包必须是 .exe 安装器".to_string());
+    }
+
+    // 每一跳重定向都要重新过白名单。只校验首跳是不够的：reqwest 默认跟随
+    // 最多 10 次跳转且不暴露中间 URL，一个 gitee.com 的链接可以 302 到
+    // 任意主机，那里的 .exe 照样会被落盘并被后续步骤静默执行。
+    let client = reqwest::Client::builder()
+        .timeout(DOWNLOAD_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() > MAX_REDIRECTS {
+                return attempt.error("更新下载重定向次数过多");
+            }
+            match ensure_allowed_url(attempt.url()) {
+                Ok(()) => attempt.follow(),
+                Err(reason) => attempt.error(format!("重定向目标被拒：{reason}")),
+            }
+        }))
+        .build()
+        .map_err(|e| format!("下载客户端构建失败：{e}"))?;
+    let mut response = client
+        .get(url.trim())
+        .send()
+        .await
+        .map_err(|e| format!("下载请求失败：{e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("下载失败：HTTP {}", response.status().as_u16()));
+    }
+    let total = response.content_length().unwrap_or(0);
+
+    let dest = app
+        .path()
+        .app_config_dir()
+        .map_err(|e| format!("获取应用目录失败：{e}"))?
+        .join("omp-update-setup.exe");
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建下载目录失败：{e}"))?;
+    }
+    let mut file = std::fs::File::create(&dest).map_err(|e| format!("创建下载文件失败：{e}"))?;
+
+    // 逐块读写：同步文件写入放在 async 命令里（单块 ≤ 数十 KB，写盘开销可忽略），
+    // 换来的好处是不必为 tokio::fs / futures_util 额外引依赖。
+    let mut downloaded: u64 = 0;
+    let mut last_emitted: u64 = 0;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("读取下载数据失败：{e}"))?
+    {
+        file.write_all(&chunk)
+            .map_err(|e| format!("写入下载文件失败：{e}"))?;
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if downloaded - last_emitted >= PROGRESS_STEP {
+            last_emitted = downloaded;
+            let _ = window.emit(PROGRESS_EVENT, AppDownloadProgress { downloaded, total });
+        }
+    }
+    file.flush().map_err(|e| format!("写入下载文件失败：{e}"))?;
+    drop(file);
+
+    // 末尾补一发 100%：最后一坨不足节流阈值时，前端也能切到「下载完成」
+    let _ = window.emit(
+        PROGRESS_EVENT,
+        AppDownloadProgress {
+            downloaded,
+            total: if total == 0 { downloaded } else { total },
+        },
+    );
+
+    dest.to_str()
+        .map(|value| value.to_string())
+        .ok_or_else(|| "下载路径含非法字符".to_string())
+}
+
+/// 重启脚本：纯 ASCII，三条路径全部由命令行参数传入。
+///
+/// 为什么不把路径写进脚本：脚本文件按 UTF-8 落盘，而 cmd 以本地代码页（简中 GBK）
+/// 解析批处理，路径里一旦有中文就会乱码；改为 `%~1..%~3` 走命令行（CreateProcessW
+/// 传的是 UTF-16，cmd 能正确拿到 Unicode 参数）就绕开了编码问题。
+#[cfg(windows)]
+const APPLY_SCRIPT: &str = "@echo off\r\n\
+setlocal\r\n\
+set \"TARGET_PID=%~1\"\r\n\
+set \"INSTALLER=%~2\"\r\n\
+set \"APP=%~3\"\r\n\
+rem 等主进程退出：NSIS 要替换正在运行的 exe，文件锁必须先释放\r\n\
+powershell -NoProfile -Command \"Wait-Process -Id %TARGET_PID% -ErrorAction SilentlyContinue\" >nul 2>&1\r\n\
+\"%INSTALLER%\" /S\r\n\
+start \"\" \"%APP%\"\r\n\
+del /f /q \"%~f0\" >nul 2>&1\r\n";
+
+/// 把 `std::fs::canonicalize` 产生的 `\\?\` 扩展路径转回普通路径。
+///
+/// canonicalize 的返回值带 `\\?\` 前缀（UNC 形如 `\\?\UNC\server\share`），
+/// 这种路径安全比对没问题，但 cmd 无法直接执行——实测 `cmd /c "\\?\C:\...\x.exe"`
+/// 报「系统找不到指定的路径」（普通路径正常）。曾因此导致更新脚本里
+/// `"%INSTALLER%" /S` 根本没拉起安装器，应用原地重启了旧版本。
+fn display_path(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return rest.to_string();
+    }
+    text.into_owned()
+}
+
+/// 静默安装已下载的更新包并重启应用。
+///
+/// 时序：写重启脚本 → 分离进程拉起 → 自身 exit(0)。
+/// 脚本等到本进程消失后跑 `installer /S`（NSIS 静默模式），装完再 `start` 新版本，
+/// 用户看到的是一次「应用重启」而不是安装向导。
+///
+/// 本项目安装器是 Tauri 默认的 `currentUser` 模式（无需 UAC 提权），所以直接
+/// `Command::spawn` 即可；`app.exit(0)` 之后 Rust 侧不再有收尾动作。
+#[tauri::command]
+pub fn install_app_update(app: AppHandle, installer: String) -> Result<(), String> {
+    // 只执行后端自己下载的固定安装器：路径参数经 canonicalize 后必须与
+    // `app_config_dir/omp-update-setup.exe` 完全一致，堵住 WebView 传入任意
+    // 现存 .exe（如系统命令）让更新脚本静默执行的攻击面
+    let expected = app
+        .path()
+        .app_config_dir()
+        .map_err(|e| format!("获取应用目录失败：{e}"))?
+        .join("omp-update-setup.exe");
+    let installer = std::fs::canonicalize(&installer)
+        .map_err(|_| "安装包不存在（请重新下载）".to_string())?;
+    let expected = std::fs::canonicalize(&expected)
+        .map_err(|_| "安装包不存在（请重新下载）".to_string())?;
+    if installer != expected {
+        return Err("安装包路径无效（仅支持应用下载的更新包）".to_string());
+    }
+    // 传给脚本的用普通形态路径（canonicalize 的 \\?\ 前缀路径 cmd 执行不了）
+    #[cfg(windows)]
+    let installer_cmd = display_path(&expected);
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        /// 不弹控制台窗口
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        /// 与父进程解绑：应用退出后脚本仍要继续跑
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+        let script = app
+            .path()
+            .app_config_dir()
+            .map_err(|e| format!("获取应用目录失败：{e}"))?
+            .join("update-apply.cmd");
+        if let Some(parent) = script.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建脚本目录失败：{e}"))?;
+        }
+        std::fs::write(&script, APPLY_SCRIPT).map_err(|e| format!("写入重启脚本失败：{e}"))?;
+
+        let exe = std::env::current_exe().map_err(|e| format!("获取应用路径失败：{e}"))?;
+        std::process::Command::new("cmd")
+            .arg("/c")
+            .arg(&script)
+            .arg(std::process::id().to_string())
+            .arg(&installer_cmd)
+            .arg(&exe)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+            .spawn()
+            .map_err(|e| format!("启动更新脚本失败：{e}"))?;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, installer);
+        return Err("当前平台暂不支持应用内自动安装，请前往下载页".to_string());
+    }
+
+    // 退出自身：文件锁释放后脚本才会继续安装，随后拉起新版本
+    #[cfg(windows)]
+    log::info!("更新安装脚本已拉起（安装器：{installer_cmd}），应用即将退出");
+    app.exit(0);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ensure_http_url;
+    use reqwest::Url;
+
+    #[test]
+    fn accepts_gitee_release_and_cdn_hosts() {
+        for url in [
+            "https://gitee.com/argustang/omp-desktop/releases/download/v1.2.3/setup.exe",
+            "https://attachments.gitee.com/download/abc/setup.exe",
+            "https://giteeusercontent.com/abc/setup.exe",
+        ] {
+            assert!(ensure_http_url(url).is_ok(), "应放行：{url}");
+        }
+    }
+
+    #[test]
+    fn rejects_non_gitee_hosts_even_over_https_with_exe_suffix() {
+        // 这正是 https + .exe 两条旧规则都放行、但绝不该执行的链接
+        for url in [
+            "https://evil.example/setup.exe",
+            "https://gitee.com.evil.example/setup.exe",
+            "https://notgitee.com/setup.exe",
+            // 后缀写反的钓鱼域名：evil-gitee.com 以 "gitee.com" 结尾但不是 gitee 的子域
+            "https://evil-gitee.com/setup.exe",
+            "https://xgitee.com/setup.exe",
+        ] {
+            let error = ensure_http_url(url).unwrap_err();
+            assert!(error.contains("白名单"), "应被主机白名单拦下：{url} -> {error}");
+        }
+    }
+
+    #[test]
+    fn rejects_non_https_schemes() {
+        for url in [
+            "http://gitee.com/x/setup.exe",
+            "file:///C:/setup.exe",
+            "ftp://gitee.com/setup.exe",
+        ] {
+            assert!(ensure_http_url(url).is_err(), "应拒绝非 https：{url}");
+        }
+    }
+
+    #[test]
+    fn redirect_targets_are_judged_by_the_same_rule() {
+        // 客户端的重定向策略复用同一个判定：首跳合法不代表 302 的目标也合法
+        use super::ensure_allowed_url;
+        assert!(ensure_allowed_url(
+            &Url::parse("https://attachments.gitee.com/download/x/setup.exe").unwrap()
+        )
+        .is_ok());
+        assert!(ensure_allowed_url(&Url::parse("https://evil.example/setup.exe").unwrap()).is_err());
+        // http 降级也必须被拒
+        assert!(ensure_allowed_url(&Url::parse("http://gitee.com/setup.exe").unwrap()).is_err());
+    }
+}

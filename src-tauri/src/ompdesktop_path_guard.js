@@ -1,0 +1,292 @@
+/**
+ * ompDesktop 路径护栏（以 omp 扩展形式加载）
+ *
+ * 用途：把「本会话只许改某些目录」从一句系统提示词，变成真的会被拦下的规则。
+ * 由宿主应用通过 `--extension=<绝对路径>` 挂进来，**不写用户的 ~/.omp 目录**；
+ * 允许路径经环境变量 `OMP_DESKTOP_GUARD_PATHS`（JSON 字符串数组）传入，
+ * 为空则整个扩展不注册任何 handler（等于没装）。
+ *
+ * 覆盖范围与已知边界（产品文案里也照实说，别含糊）：
+ * - 覆盖：write(path) / edit(path，或 apply_patch 等自由文本模式的补丁标记) / ast_edit(paths[])
+ * - 不覆盖：bash（输入只有一个 command 自由串，可靠解析 shell 做不到）、
+ *          以及 learn / manage_skill / rewind 这类没有路径字段但会改文件的工具
+ * - 抽不出目标路径时 **fail-closed 拦截**：护栏解析不了等于没护栏，宁可拦下让人说明
+ *
+ * 放行语义：**只放行紧接着的那一次**。被拦 → 记下 pending → 用户在对话里说一句
+ * 「允许修改」→ 模型重试同一路径时放行一次并清空 pending → 再碰同一路径重新拦。
+ *
+ * 拦下时的 `reason` 会被原样变成工具错误文本喂给模型（agent-loop 的 catch 分支），
+ * 所以它**是写给模型的指令**，不是给人看的日志——用户看到的转述由模型转述。
+ */
+
+const GUARD_ENV = 'OMP_DESKTOP_GUARD_PATHS'
+
+/** 用户放行时说的话里认这个词 */
+const GRANT_PHRASE = '允许修改'
+
+/* ------------------------------------------------------------------ *
+ * 纯逻辑（导出以便单测直接跑这个文件）
+ * ------------------------------------------------------------------ */
+
+/** 把路径统一成正斜杠、小写盘符、去掉 ./ 前缀 */
+export function toPosix(p) {
+  if (typeof p !== 'string') return ''
+  let out = p.replace(/\\/g, '/').trim()
+  out = out.replace(/^\.\//, '')
+  if (/^[A-Za-z]:\//.test(out)) out = out[0].toLowerCase() + out.slice(1)
+  return out.replace(/\/+/g, '/')
+}
+
+/**
+ * 词法折叠 `.` / `..`，不依赖文件系统（路径归一是纯字符串运算）。
+ *
+ * 不折叠会让 `packages/a/../../../x` 以 `packages/` 前缀通过 `packages/**` 白名单，
+ * 而工具真正落盘的位置在允许目录之外——白名单形同虚设。
+ * 绝对路径的 `..` 钳在根上（POSIX 语义），相对路径的 `..` 保留为前导段。
+ */
+export function foldSegments(p) {
+  const drive = p.match(/^([A-Za-z]:)(?=\/|$)/)
+  const rest = drive ? p.slice(drive[1].length) : p
+  const rooted = Boolean(drive) || rest.startsWith('/')
+  const out = []
+  for (const seg of rest.split('/')) {
+    if (seg === '' || seg === '.') continue
+    if (seg === '..') {
+      if (out.length > 0 && out[out.length - 1] !== '..') out.pop()
+      else if (!rooted) out.push('..')
+      continue
+    }
+    out.push(seg)
+  }
+  const joined = out.join('/')
+  if (drive) return `${drive[1]}/${joined}`
+  return rooted ? `/${joined}` : joined
+}
+
+/** 相对 cwd 归一；绝对路径则算出相对 cwd 的部分，cwd 之外的退化成绝对串 */
+export function relativeToCwd(p, cwd) {
+  const norm = foldSegments(toPosix(p))
+  if (!norm) return ''
+  const base = foldSegments(toPosix(cwd || '')).replace(/\/+$/, '')
+  if (base && norm.toLowerCase().startsWith(base + '/')) return norm.slice(base.length + 1)
+  if (base && norm.toLowerCase() === base.toLowerCase()) return ''
+  return norm
+}
+
+/**
+ * 单个模式 → 是否匹配。
+ * - `a/**`  前缀匹配 a 下整棵子树（结尾的 `/**` 不参与 glob 编译）
+ * - `a`     视作目录，匹配 a 本身与其下所有文件
+ * - 其它     走 glob：`*` 不跨 `/`，`**` 跨层级
+ */
+export function patternMatches(pattern, relPath) {
+  const p = toPosix(pattern).replace(/\/+$/, '')
+  if (!p || !relPath) return false
+  if (p.endsWith('/**')) {
+    const dir = p.slice(0, -3).replace(/\/+$/, '')
+    // 光一个 `**` 就是全放行
+    if (!dir) return true
+    return relPath === dir || relPath.startsWith(`${dir}/`)
+  }
+  return globToRegExp(p).test(relPath)
+}
+
+/**
+ * glob → 正则。结尾挂 `(?:/.*)?`，让裸目录名覆盖整棵子树，
+ * 同时避免 `packages/ab` 被 `packages/a` 误匹配。
+ */
+export function patternToRegExp(pattern) {
+  return globToRegExp(toPosix(pattern).replace(/\/+$/, ''))
+}
+
+function globToRegExp(p) {
+  let re = ''
+  for (let i = 0; i < p.length; i += 1) {
+    const ch = p[i]
+    if (ch === '*') {
+      if (p[i + 1] === '*') {
+        i += 1
+        if (p[i + 1] === '/') i += 1
+        re += '(?:.*/)?'
+      } else {
+        re += '[^/]*'
+      }
+    } else if ('.\\+^$|()[]{}'.includes(ch)) {
+      re += `\\${ch}`
+    } else {
+      re += ch
+    }
+  }
+  return new RegExp(`^${re}(?:/.*)?$`)
+}
+
+const matcherCache = new Map()
+
+export function matchesAllowList(relPath, allow) {
+  if (!relPath) return false
+  if (!Array.isArray(allow) || allow.length === 0) return false
+  for (const pattern of allow) {
+    if (typeof pattern !== 'string' || !pattern.trim()) continue
+    if (pattern.endsWith('/**')) {
+      if (patternMatches(pattern, relPath)) return true
+      continue
+    }
+    let re = matcherCache.get(pattern)
+    if (!re) {
+      re = patternToRegExp(pattern)
+      matcherCache.set(pattern, re)
+    }
+    if (re.test(relPath)) return true
+  }
+  return false
+}
+
+/** 从 apply_patch / hashline / sloppy 这类自由文本补丁里抽目标文件 */
+export function parsePatchPaths(text) {
+  if (typeof text !== 'string' || !text) return []
+  const out = []
+  const push = (m) => {
+    const v = m[1].trim()
+    if (v) out.push(v)
+  }
+  for (const m of text.matchAll(/^\*\*\*\s+(?:Add|Update|Delete)\s+File:\s*(.+)$/gm)) push(m)
+  for (const m of text.matchAll(/^\*\*\*\s+Move\s+to:\s*(.+)$/gm)) push(m)
+  return out
+}
+
+/**
+ * 工具 → 目标路径列表。
+ * 返回 `null` 表示**该工具不在护栏覆盖范围**（放行，不拦）；返回数组表示在覆盖范围，
+ * 数组为空表示**抽不出路径**（调用方须 fail-closed 拦截）。
+ */
+export function targetPathsOf(toolName, input) {
+  if (!input || typeof input !== 'object') return []
+  switch (toolName) {
+    case 'write': {
+      if (typeof input.path === 'string' && input.path) return [input.path]
+      return []
+    }
+    case 'edit': {
+      // 两条来源都要收，取并集：只认 path 时，调用方可以把 path 填成白名单内的
+      // 合法路径，同时在 input 的补丁正文里写 `*** Update File: <白名单外路径>`，
+      // 整条护栏就被绕过了（补丁正文里的目标此前从不被检查）。
+      const targets = []
+      if (typeof input.path === 'string' && input.path) targets.push(input.path)
+      // apply_patch / hashline / sloppy：整段补丁塞在一个 input 字符串里
+      if (typeof input.input === 'string') targets.push(...parsePatchPaths(input.input))
+      return targets
+    }
+    case 'ast_edit': {
+      if (Array.isArray(input.paths)) return input.paths.filter((p) => typeof p === 'string' && p)
+      return []
+    }
+    default:
+      return null
+  }
+}
+
+/** 用户消息取纯文本 */
+export function textOfMessage(message) {
+  if (!message || message.role !== 'user') return ''
+  const content = message.content
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter((part) => part && part.type === 'text')
+    .map((part) => part.text || '')
+    .join('\n')
+}
+
+/**
+ * 拦截后用户是否已放行。
+ *
+ * branch 是 `ctx.sessionManager.getBranch()`，**从叶到根**（index 0 = 最新一条）。
+ * 所以「拦截之后新增的条目」是 slice(0, len - 拦截时记录的 len)。
+ */
+export function isGrantedSince(branch, pending, phrase = GRANT_PHRASE) {
+  if (!pending || !Array.isArray(branch)) return false
+  const newer = branch.slice(0, Math.max(0, branch.length - pending.branchLen))
+  return newer.some((entry) => {
+    if (!entry || entry.type !== 'message') return false
+    return textOfMessage(entry.message).includes(phrase)
+  })
+}
+
+/** 拦截时给模型的话：说清发生了什么、让模型转述、以及用户要怎么说 */
+export function blockReason(relPath, allow) {
+  return [
+    `护栏拦截：「${relPath}」不在本会话允许修改的范围内。`,
+    `Path guard blocked: "${relPath}" is outside this session's allowed write scope.`,
+    `当前允许：${allow.join('、') || '(无)'}`,
+    '',
+    '请原样把上面这句话转述给用户，并补充：如果确实需要修改该文件，请用户在对话中回复「允许修改 ' +
+      relPath +
+      '」，然后你重试同一个操作即可通过一次。',
+    'Relay the block to the user and ask them to reply 「允许修改 ' +
+      relPath +
+      '」 if the change is really wanted; retrying the same operation right after that reply is allowed exactly once.',
+  ].join('\n')
+}
+
+/* ------------------------------------------------------------------ *
+ * 扩展入口
+ * ------------------------------------------------------------------ */
+
+/** 读允许列表；环境缺失/不是数组/为空都返回空数组（此时不注册任何 handler） */
+export function readAllowList(env = typeof process !== 'undefined' ? process.env : {}) {
+  const raw = env[GUARD_ENV]
+  if (!raw) return []
+  try {
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter((item) => typeof item === 'string' && item.trim())
+  } catch {
+    return []
+  }
+}
+
+export default function pathGuardExtension(pi) {
+  const allow = readAllowList()
+  if (allow.length === 0) return
+
+  /** @type {{ path: string, branchLen: number } | null} */
+  let pending = null
+
+  /** 记 pending → 判一次性放行 → 返回拦截结果或 undefined */
+  const deny = (ctx, blockedPath, reason) => {
+    const branch = ctx && ctx.sessionManager && ctx.sessionManager.getBranch
+      ? ctx.sessionManager.getBranch()
+      : []
+    // 放行一次就作废：清空 pending 后再碰同一路径会重新被拦
+    if (pending && pending.path === blockedPath && isGrantedSince(branch, pending)) {
+      pending = null
+      return undefined
+    }
+    pending = { path: blockedPath, branchLen: branch.length }
+    return { block: true, reason }
+  }
+
+  pi.on('tool_call', async (event, ctx) => {
+    const paths = targetPathsOf(event.toolName, event.input)
+    // null = 不在覆盖范围（放行）
+    if (paths === null) return undefined
+
+    // 空数组 = 在覆盖范围内却抽不出目标路径。护栏解析不了等于没护栏，
+    // 按 fail-closed 拦下让人说明，不能因为「没匹配到违规项」就放行。
+    if (paths.length === 0) {
+      return deny(
+        ctx,
+        `<${event.toolName}>`,
+        blockReason(`<${event.toolName}> 的目标路径（无法从工具入参中解析）`, allow),
+      )
+    }
+
+    const cwd = ctx && ctx.cwd ? ctx.cwd : ''
+    const rels = paths.map((p) => relativeToCwd(p, cwd))
+    const violated = rels.filter((rel) => !matchesAllowList(rel, allow))
+    if (violated.length === 0) return undefined
+
+    const blockedPath = violated[0]
+    return deny(ctx, blockedPath, blockReason(blockedPath, allow))
+  })
+}

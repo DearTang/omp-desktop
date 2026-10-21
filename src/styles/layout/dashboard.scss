@@ -1,0 +1,64 @@
+// =============================================================================
+// MyUI 仪表盘网格 · 固定行高单元 + 12 列跨度
+// =============================================================================
+// class API：
+//   容器  .db-grid（12 列 CSS Grid；--dashboard-unit 行高单元 / --dashboard-gap 间隔）
+//   单元  .db-cell + .db-col-{xs|sm|md|lg|xl}-{1..12}（列跨度）
+//   高度  .db-row-{1..8}（行高倍数；高 = rows×unit + (rows-1)×gap，Grid span 原生保证）
+// 断点与 grid.scss 一致：xs <768 · sm ≥768 · md ≥992 · lg ≥1200 · xl ≥1400
+// Vue typed API 见 components/Dashboard/DashboardGrid.vue、DashboardCell.vue。
+// =============================================================================
+@use '../_variables.scss' as *;
+
+.db-grid {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  grid-auto-rows: var(--dashboard-unit, 88px);
+  gap: var(--dashboard-gap, $space-4);
+  width: 100%;
+}
+
+.db-cell {
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 0;
+  grid-row: span var(--db-rows, 1);
+
+  // 单元内的库面板/统计卡铺满单元格（类名均带 my- 前缀，避免污染消费者 .panel）
+  > .my-panel,
+  > .my-stat-card,
+  > .my-data-table {
+    height: 100%;
+  }
+}
+
+// ── 列跨度 ──────────────────────────────────────────────────────────────────
+@for $i from 1 through 12 {
+  .db-col-xs-#{$i} {
+    grid-column: span #{$i};
+  }
+}
+
+@media (min-width: 768px) {
+  @for $i from 1 through 12 {
+    .db-col-sm-#{$i} { grid-column: span #{$i}; }
+  }
+}
+
+@media (min-width: 992px) {
+  @for $i from 1 through 12 {
+    .db-col-md-#{$i} { grid-column: span #{$i}; }
+  }
+}
+
+@media (min-width: 1200px) {
+  @for $i from 1 through 12 {
+    .db-col-lg-#{$i} { grid-column: span #{$i}; }
+  }
+}
+
+@media (min-width: 1400px) {
+  @for $i from 1 through 12 {
+    .db-col-xl-#{$i} { grid-column: span #{$i}; }
+  }
+}

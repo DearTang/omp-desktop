@@ -1,0 +1,1819 @@
+<script setup lang="ts">
+/**
+ * 会话消息流：状态条 + 消息列表（用户气泡 / 助手消息 / 工具卡片 / 系统提示），
+ * 内容增长时贴底滚动（用户上翻即暂停跟随）。
+ */
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { useSessionUi } from './session-ui-state'
+import { useLocale } from '@/composables/useLocale'
+import { MyButton, MyIcon, MyPopover, MyResultState, MyTag, MyTooltip, confirmDialog, toast } from '@/components/MyUI'
+import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
+import { openHtmlExport, openInApp } from '@/api/omp/commands'
+import type { OmpSession } from '@/services/omp/rpc-client'
+import { hasLiveWork } from '@/services/omp/session-registry'
+import { computeContextFill, CONTEXT_ALERT_PERCENT } from '@/services/omp/context-fill'
+import { formatRelativeTime, formatTokenCount } from '@/utils/format'
+import { useNow } from '@/composables/useNow'
+import { useSticky } from '@/composables/useSticky'
+import { useViewActive } from '@/composables/useViewActive'
+import { averageTokensPerSecond, computeTurnSummaries, findPendingPlanId, formatDurationLong, sumTurnDuration, type TurnSummary } from '@/services/omp/turn-stats'
+import { sessionUsage, type SessionUsage } from '@/api/omp/commands'
+import { logWarn } from '@/services/logger'
+import ContextPanel from './ContextPanel.vue'
+import CapabilityPanel from './CapabilityPanel.vue'
+import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
+import MessageRow from './MessageRow.vue'
+import QuestionHistoryPanel from './QuestionHistoryPanel.vue'
+
+/** 用量账本轮询间隔：Rust 侧只读新增字节，开销很小。空闲 30s 足够；
+ *  回合进行中缩短到 3s——账本里的当前轮耗时要跟着流式消息往前走，
+ *  否则「本会话用时」每 30 秒才跳一格。 */
+const USAGE_REFRESH_MS = 30_000
+const USAGE_REFRESH_LIVE_MS = 3_000
+
+/**
+ * btwOpen 可选并默认 false：面板本体已迁到 index.vue（停靠在会话区右侧），
+ * 这里只用于点亮入口按钮的激活态。测试与其它宿主只挂 TranscriptPane 时不必提供它。
+ */
+const props = withDefaults(
+  defineProps<{
+    session: OmpSession
+    btwOpen?: boolean
+  }>(),
+  { btwOpen: false },
+)
+const emit = defineEmits<{
+  'run-slash': [command: string]
+  close: []
+  'plan-run': []
+  'plan-adjust': []
+  'open-subagents': []
+  /** 历史问题面板创建了新分支：文本回填输入栏（由 index.vue 处理） */
+  branched: [text: string]
+  /** 侧问面板开关切换：面板本体停靠在 index.vue 的会话区右侧（与消息流并排） */
+  'toggle-btw': []
+  /** 工具卡上的文件路径：父组件打开 Git 面板并定位到该文件 */
+  'open-file': [path: string]
+}>()
+const { t } = useLocale()
+const projectsStore = useOmpProjectsStore()
+const settings = useOmpSettingsStore()
+
+const extStatuses = computed(() => props.session.state.extStatuses)
+/**
+ * 「全部展开 / 全部折叠」的下压值：null = 各块自己说了算（默认）。
+ * 按会话记在 sessionUi 里——切回旧会话时不该还挂着上一次的全局强制态。
+ */
+const forceExpanded = computed<boolean | null>({
+  get: () => sessionUi.value.forceExpanded,
+  set: (value) => {
+    sessionUi.value.forceExpanded = value
+  },
+})
+const extWidgets = computed(() => props.session.state.extWidgets)
+
+/** 本会话 omp 上报的命令清单（技能 / 扩展 / MCP 提示词都在其中），能力面板按它取技能 */
+const sessionCommands = computed(() => props.session.state.commands)
+
+const containerRef = ref<HTMLElement>()
+const pinned = ref(true)
+
+const messages = computed(() => props.session.state.messages)
+const status = computed(() => props.session.state.status)
+
+/**
+ * 「进行中」信号的宽限窗口（毫秒）。
+ *
+ * 取值要盖住一轮之内最长的无帧间隙（工具调用之间、思考首 token 之前），
+ * 又不能大到让真正结束的回合长时间多走。5s 覆盖实测的停顿，
+ * 超时后按最后一帧证据定格，误差上限 5s 且每轮只发生一次。
+ */
+const LIVE_TURN_HOLD_MS = 5_000
+
+/* ---------- 智能计划：待确认判定（纯函数在 turn-stats，与侧栏「待确认」标记共用） ---------- */
+
+/** 待确认的计划消息 id：最后一条计划消息之后还没有新的用户消息（未确认 / 未调整） */
+const pendingPlanId = computed(() => findPendingPlanId(messages.value))
+
+/** 提问已发出、omp 尚无任何回应：消息流末尾展示「思考中」占位（见 pending-row） */
+const awaitingResponse = computed(() => status.value.awaitingResponse === true && !status.value.exited)
+
+/* ---------- 问题级统计：每问小结（Tokens / 耗时）+ 状态条的本会话累计用时 ---------- */
+
+/** 视图激活态：切到设置页后本视图被 keep-alive 缓存，不该继续每秒重算 */
+const viewActive = useViewActive()
+
+/**
+ * 是否有进行中的一轮：只有这时耗时才会变，已完成回合的统计是常量。
+ * 进程退出后残留的 streaming / 工具 running 标记不算——否则计时永远走，
+ * 状态条的「本会话用时」只增不减。
+ */
+const hasLiveTurn = computed(() => hasLiveWork(props.session))
+
+/**
+ * 粘性「进行中」：瞬时信号转假后仍保持 LIVE_TURN_HOLD_MS。
+ *
+ * hasLiveTurn 是个不可靠的**否定**信号——一轮之内相邻工具调用之间、
+ * 思考尚未落首个 token 时，streaming 与工具 running 会同时为假好几秒。
+ * 直接采信它，耗时就会先变灰停走、下一帧到达再把停顿折进去跳秒（用户实测症状）。
+ * 宽限必须同时作用于「表还在走」（useNow 的 holdMs）与「仍按进行中累计」
+ * （这里的 liveTurn），只改其一会变成表走不累计、或累计了不刷新。
+ */
+const isLiveTurn = useSticky(() => hasLiveTurn.value, LIVE_TURN_HOLD_MS)
+
+// useNow 的 holdMs 传 0：宽限窗口已经由 isLiveTurn 提供了。两者串联会叠成两倍——
+// sticky 先撑 5s，enabled 才转假、useNow 再撑 5s，计时器多走 5 秒然后回跳那 5 秒。
+// 累计标记与刷新必须同步（一个停累计一个还在刷、或反过来都会穿帮），由 sticky 统一管。
+const now = useNow(1000, () => viewActive.value && isLiveTurn.value, 0)
+
+const turnSummaries = computed<TurnSummary[]>(() =>
+  computeTurnSummaries(messages.value, now.value, { live: isLiveTurn.value }),
+)
+
+
+/** 消息 → 该消息结尾的小结（一轮的最后一条消息才是挂点）；渲染时按行取用 */
+const messageRows = computed(() => {
+  const byAnchor = new Map<string, TurnSummary>()
+  for (const turn of turnSummaries.value) byAnchor.set(turn.anchorId, turn)
+  // 老轮次默认折叠：本轮之外（且不正在跑）的助手消息一律收起来。
+  // 判据是「是不是最新一轮」而不是滚动位置——按滚动位置折叠会在用户往回翻时
+  // 把他正在读的内容收走，那比不折叠更糟。最新一轮永远展开：它才是当前上下文。
+  const lastTurnAnchor = turnSummaries.value.length
+    ? turnSummaries.value[turnSummaries.value.length - 1].anchorId
+    : ''
+  return messages.value.map((message) => ({
+    message,
+    summary: byAnchor.get(message.id) ?? null,
+    collapsedByDefault: message.role === 'assistant' && message.id !== lastTurnAnchor,
+  }))
+})
+
+/* ---------- 渲染窗口化：只渲染 N 条 ----------
+ * 长会话（历史一次最多 1600 条）全量渲染代价随条数线性走：打开瞬间上千次
+ * markdown 解析、数万 DOM 节点。默认只渲染最近 WINDOW_SIZE 条，向上翻时
+ * 「加载更早」按页补（保持滚动位置）。
+ *
+ * 窗口是**带偏移的切片**而不是「末尾 N 条」：跳到靠前的问题时要把目标挪进
+ * 窗口，而不是把「目标到末尾」整段渲染出来——长会话里那是上千行，markdown
+ * 解析与代码高亮会把主线程堵死，而 scrollIntoView 排在渲染之后的 nextTick 里，
+ * 表现就是「点了问题没反应」。 */
+const WINDOW_SIZE = 80
+const renderCount = ref(WINDOW_SIZE)
+/** 窗口起点：null = 贴着末尾（跟随新消息）；定位到历史位置时为具体下标 */
+const windowStart = ref<number | null>(null)
+
+/** 窗口起点（越界收敛回合法范围；null 表示始终贴末尾） */
+const windowStartIndex = computed(() => {
+  const tail = Math.max(0, messageRows.value.length - renderCount.value)
+  return windowStart.value === null ? tail : Math.min(windowStart.value, tail)
+})
+
+const visibleRows = computed(() => {
+  const start = windowStartIndex.value
+  return messageRows.value.slice(start, start + renderCount.value)
+})
+
+/** 窗口外更早的未渲染条数（「加载更早」按钮的角标） */
+const hiddenCount = computed(() => windowStartIndex.value)
+
+function loadEarlier(): void {
+  const el = containerRef.value
+  // 前插内容会撑高 scrollHeight：记下「距底距离」，渲染后还原，视口不跳
+  const bottomDistance = el ? el.scrollHeight - el.scrollTop : 0
+  renderCount.value += WINDOW_SIZE
+  // 已定位到历史位置时窗口要同步上移，否则新补出来的更早消息落在窗口外
+  if (windowStart.value !== null) windowStart.value = Math.max(0, windowStart.value - WINDOW_SIZE)
+  void nextTick(() => {
+    if (el) el.scrollTop = el.scrollHeight - bottomDistance
+  })
+}
+
+// 同一组件实例被切到别的会话复用时，窗口回默认值；跟随状态一并复位——
+// 切会话不是「用户往上翻」，新会话应当直接停在最新行。
+// 主动滚一次而不是等 ResizeObserver：新旧会话渲染窗口高度恰好相同时 RO 不会触发。
+watch(() => props.session, () => {
+  renderCount.value = WINDOW_SIZE
+  windowStart.value = null
+  pinned.value = true
+  lastScrollTop = 0
+  userScrollAt = 0
+  programJump = false
+  void nextTick(() => scrollToBottom())
+})
+
+/**
+ * 累计用时与累计 token：**唯一真值是会话 jsonl**（Rust 侧增量扫，见 api/omp/commands 的 sessionUsage）。
+ *
+ * 不用引擎的 get_session_stats：它只累加引擎**当前**的消息数组，而压缩会把压缩点之前的
+ * 消息整体移出数组 —— 同一场会话，压缩前 4.6 亿、重开后只剩 7000 万，累计值凭空缩水。
+ * 也不用「记住历史最大值」兜底：那个兜底只能记住装上之后亲眼见过的值，
+ * 已经丢掉的量本地没有任何副本可捞。真值源本身不该退化，就不需要兜底。
+ *
+ * 账本按会话累积且活过会话删除，所以这里既不会变小，也不会因为会话被回收而消失。
+ */
+const usage = shallowRef<SessionUsage | null>(null)
+let usageTimer: ReturnType<typeof setTimeout> | null = null
+/**
+ * `usage` 当前描述的是哪个会话文件。
+ *
+ * `TranscriptPane` 是**同一个实例**随 `activeSession` 换 props（index.vue 只挂一份），
+ * `refreshUsage` 在 `await` 之后无条件写回——切会话时在飞的旧请求晚到，就把上一个
+ * 会话的 token / 用时 / 平均速度贴到新会话状态条上。这里用「文件 → 读数」的归属
+ * 比对把旧结果丢掉，并在切会话的第一帧就清空（不能等新读数回来，否则那一帧仍然
+ * 挂着上一个会话的数字）。
+ */
+let usageKey = ''
+
+async function refreshUsage(): Promise<void> {
+  const file = props.session.state.status.sessionFile
+  if (file !== usageKey) {
+    // 换会话了：旧读数一律作废，先清空再拉新的
+    usageKey = file
+    usage.value = null
+  }
+  if (!file) return
+  try {
+    const next = await sessionUsage(file)
+    // 等待期间又切了会话：这份结果属于旧会话，丢弃
+    if (usageKey !== file || props.session.state.status.sessionFile !== file) return
+    usage.value = next
+  } catch (error) {
+    // 账本读不到不该挡住会话：退回引擎值（下方两个 computed 都有兜底）
+    logWarn('session', '会话用量账本读取失败', {
+      message: error instanceof Error ? error.message : String(error),
+    })
+  }
+}
+
+/** 按「视图是否可见 + 是否有进行中的轮」决定轮询间隔并（重）起定时器 */
+function restartUsageTimer(): void {
+  if (usageTimer) clearInterval(usageTimer)
+  usageTimer = null
+  // 视图被 keep-alive 缓存（切到设置页）时停机：3s 一次的账本扫描没人看得见，
+  // 与 useNow / ToolCard 的可见性门控同一口径。
+  if (!viewActive.value) return
+  if (!props.session.state.status.sessionFile) return
+  usageTimer = setInterval(
+    () => void refreshUsage(),
+    hasLiveTurn.value ? USAGE_REFRESH_LIVE_MS : USAGE_REFRESH_MS,
+  )
+}
+
+/** 增量轮询：账本只读新增字节，轻量。切会话时立刻拉一次。 */
+watch(
+  () => props.session.state.status.sessionFile,
+  () => {
+    restartUsageTimer()
+    void refreshUsage()
+  },
+  { immediate: true },
+)
+
+// 忙碌程度变了才换挡：不能把 hasLiveTurn 塞进上面那个 watcher 的 getter——
+// 数组每次求值都是新引用，等于每帧都重启定时器并发一次磁盘扫描。
+watch(hasLiveTurn, restartUsageTimer)
+
+// 回到前台时补一次：失活期间账本可能已经涨了（会话在后台继续跑）
+watch(viewActive, (active) => {
+  restartUsageTimer()
+  if (active) void refreshUsage()
+})
+
+onBeforeUnmount(() => {
+  if (usageTimer) clearInterval(usageTimer)
+  usageTimer = null
+})
+
+/**
+ * 累计用时：账本优先；账本缺失时退回客户端对已加载轮次的求和（口径同源，只是范围小些）。
+ *
+ * 账本每次返回的 `elapsed_ms` 已含当前轮到**最后一次回答完成时刻**的部分（Rust 侧
+ * 把未结算的当前轮补在返回值上）。但一轮里工具跑几分钟时，assistant 行要等工具
+ * 结束才落盘，账本这段是停的——消息流那份按 `now`/工具结束时刻实时累计，正好补上。
+ * 已结算的轮两者同口径，取较大值只影响「当前轮」，不会来回跳。
+ */
+const sessionElapsedMs = computed(() => {
+  const fromLedger = usage.value?.elapsed_ms ?? 0
+  const fromMessages = sumTurnDuration(turnSummaries.value)
+  return Math.max(fromLedger, fromMessages)
+})
+
+const sessionElapsedText = computed(() => {
+  const total = sessionElapsedMs.value
+  return total > 0 ? formatDurationLong(total, t) : ''
+})
+
+/** 累计 token：账本优先；缺失时退回引擎上报的 total（压缩后会偏小，但好过空白） */
+const sessionTokensTotal = computed(() => {
+  const fromLedger = usage.value?.total_tokens ?? 0
+  return fromLedger > 0 ? fromLedger : status.value.sessionTokens.total
+})
+
+/**
+ * 上下文面板用的账本视图：账本 snake_case → 面板的 camelCase。
+ *
+ * 按模型分布也在这里带出（by_model）。它是 v2 账本才有的字段，旧后端或重扫前为空数组，
+ * 面板会退化成「只有总计、没有分布」，不会崩。
+ *
+ * turns / durationMs 一并带出：面板的汇总指标（回合 / 累计用时）与弹窗同口径，
+ * 这两个值只有账本有（引擎 get_session_stats 不报回合数，压缩后还会缩水）。
+ */
+const contextUsage = computed(() => {
+  const ledger = usage.value
+  if (!ledger) return null
+  return {
+    input: ledger.input,
+    output: ledger.output,
+    cacheRead: ledger.cache_read,
+    cacheWrite: ledger.cache_write,
+    reasoning: ledger.reasoning,
+    totalTokens: ledger.total_tokens,
+    turns: ledger.turns,
+    durationMs: ledger.elapsed_ms,
+    byModel: ledger.by_model ?? [],
+  }
+})
+
+/**
+ * 累计**输出** token —— 算平均速度只能用这个，不能用 sessionTokensTotal。
+ *
+ * total 的口径是 input + output + cacheRead + cacheWrite（见 SessionUsage 注释）：
+ * 一次带长上下文的问答里 input 常常是 output 的十几倍，拿它除以用时算出来的
+ * 「速度」能到几百 tok/s，但模型一个字都没吐那么多——数字大得没有意义。
+ * 引擎自己报的 tokensPerSecond 也是输出侧口径，两个数放在一起才可比。
+ */
+const sessionOutputTokens = computed(() => {
+  const fromLedger = usage.value?.output ?? 0
+  return fromLedger > 0 ? fromLedger : status.value.sessionTokens.output
+})
+
+/**
+ * 两个速度刻意并列，因为它们回答的是不同问题：
+ *   当前 —— 引擎在 partial.usage 帧里报的瞬时值，反映「这一刻吐字多快」，
+ *           遇工具调用/思考会掉到接近 0；
+ *   平均 —— 累计输出 token ÷ 累计用时，反映「这整个会话的体面速度」，不随瞬时卡顿跳变。
+ * 只有一个数字时用户分不清是模型慢还是刚好在跑工具，所以两个都给。
+ */
+const currentSpeed = computed(() => Math.max(0, Math.round(status.value.tokensPerSecond)))
+const averageSpeed = computed(() =>
+  Math.round(averageTokensPerSecond(sessionOutputTokens.value, sessionElapsedMs.value)),
+)
+
+/* ---------- 顶栏自适应收纳：按状态条**实际**宽度逐级藏次级读数 ----------
+ * 窄窗口下读数总宽超出状态条时，overflow:hidden 只会裁掉排在最后的上下文
+ * 胶囊（用户反馈过）。曾用容器查询（@container）分档，实测会误判——1449px
+ * 宽的窗口也触发了 860px 档（速度/用时/导出按钮齐齐消失）——弃用；改为
+ * ResizeObserver 直接量状态条自身：scrollWidth 超出就升档，回退要求留出
+ * 迟滞余量，防止「藏了→不超→退档→又超」在临界宽度来回抖。
+ * 档位（先藏价值最低的）：导出按钮 → 速度 → 用时 → 查看完整会话按钮
+ * → 历史芯片 → 会话 tokens。会话名（flex 自然收缩）与上下文胶囊永不收纳；
+ * 能力入口（Blocks 图标）同样永不收纳——它是扩展状态与 MCP 警示的唯一入口，
+ * 藏了这些信息就没有第二处可看；
+ * 导出按钮、用时、速度在上下文面板里有完整兜底。 */
+const statusBarRef = ref<HTMLElement>()
+const statusHideLevel = ref(0)
+const STATUS_HIDE_MAX = 6
+/** 降档迟滞带宽：余量超过这个值才退档 */
+const STATUS_HIDE_HYSTERESIS = 24
+
+async function adjustStatusHide(): Promise<void> {
+  const el = statusBarRef.value
+  if (!el) return
+  while (statusHideLevel.value < STATUS_HIDE_MAX && el.scrollWidth > el.clientWidth + 1) {
+    statusHideLevel.value++
+    await nextTick()
+  }
+  while (statusHideLevel.value > 0 && el.scrollWidth <= el.clientWidth - STATUS_HIDE_HYSTERESIS) {
+    statusHideLevel.value--
+    await nextTick()
+  }
+}
+
+let statusBarObserver: ResizeObserver | null = null
+
+/* ---------- 贴底跟随：内容实际高度一变就补滚 ----------
+ * 文本长度变化不足以判断布局完成：markdown HTML 异步渲染、图片/代码高亮加载
+ * 都会在 nextTick 之后继续撑高 scrollHeight（表现为"总差一行到不了底"）。
+ * 监听内容块高度（ResizeObserver），pinned 时补滚，覆盖一切延迟布局。
+ *
+ * 解除跟随只认「用户主动往上翻」：scrollTop 赋值触发的 scroll 事件是**异步派发**的，
+ * 派发到的时候流式输出往往又把 scrollHeight 撑高了一截——按那一刻的位置反推
+ * 「离底 48px 以外」就会把仍在底部的状态误判成用户上翻，跟随断在半路
+ * （表现为跑着跑着就停在倒数几行）。
+ *
+ * 两个信号合起来判，缺一不可：
+ *   方向（scrollTop 变小）——补滚只会把视口往下推，所以变小必然不是我们干的；
+ *   意图（滚轮/触摸/键盘翻页）——方向之外，焦点滚动、smooth 跳转、布局变化同样
+ *   会让视口往上走，这些不该算用户的意图。
+ * 只看方向时，触控板极慢上滚（每帧不足 1px）会被判成「没上翻」而立刻被压回
+ * 底部，视图像粘住了一样。
+ */
+const contentRef = ref<HTMLElement>()
+let resizeObserver: ResizeObserver | null = null
+
+/** 距底小于此像素仍算贴底（滚轮一格约 100px，48 足够宽容） */
+const PIN_GAP = 48
+
+/** 主动滚动意图的存活期：拖动滚动条 / 按键后没有 scroll 事件也要能解除跟随 */
+const USER_SCROLL_TTL = 600
+
+/** 上一次 scroll 事件时的 scrollTop：用来判断"这次滚动是往上还是往下" */
+let lastScrollTop = 0
+
+/** 最近一次用户主动滚动的时刻；程序化滚动不写 */
+let userScrollAt = 0
+
+/** 程序化跳转（历史问题）进行中：期间即便落点贴近底部也不重新跟随 */
+let programJump = false
+
+function markUserScroll(): void {
+  userScrollAt = Date.now()
+  programJump = false
+}
+
+const SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '])
+
+function onKeydown(event: KeyboardEvent): void {
+  if (SCROLL_KEYS.has(event.key)) markUserScroll()
+}
+
+onMounted(() => {
+  resizeObserver = new ResizeObserver(() => {
+    if (pinned.value) scrollToBottom()
+  })
+  if (contentRef.value) resizeObserver.observe(contentRef.value)
+  statusBarObserver = new ResizeObserver(() => {
+    void adjustStatusHide()
+  })
+  if (statusBarRef.value) statusBarObserver.observe(statusBarRef.value)
+  void adjustStatusHide()
+})
+
+onBeforeUnmount(() => {
+  resizeObserver?.disconnect()
+  resizeObserver = null
+  statusBarObserver?.disconnect()
+  statusBarObserver = null
+})
+
+function scrollToBottom() {
+  const el = containerRef.value
+  if (!el) return
+  // 语义自洽：回到底部就是重新跟随，不依赖浏览器补派发的那个 scroll 事件。
+  // 也不必同步 lastScrollTop —— scrollTop 恒 ≤ max，而 lastScrollTop 是历史
+  // scrollTop，补滚只会把视口往下推，那条滞后事件的 movedUp 恒为 false。
+  // 窗口也一并回到末尾：跳转把窗口挪到了历史位置，不复位就回不到最新行。
+  windowStart.value = null
+  pinned.value = true
+  programJump = false
+  el.scrollTop = el.scrollHeight
+}
+
+function onScroll() {
+  const el = containerRef.value
+  if (!el) return
+  const now = Date.now()
+  const top = el.scrollTop
+  const gap = el.scrollHeight - top - el.clientHeight
+  const movedUp = top < lastScrollTop - 1
+  lastScrollTop = top
+  const userScrolling = now - userScrollAt <= USER_SCROLL_TTL
+
+  if (pinned.value) {
+    if (userScrolling) {
+      // 用户正在滚：不跟也不拽，位移留给下一次输入判定（小于 1px 的慢速拖动靠这里累积）
+      if (movedUp) pinned.value = gap <= PIN_GAP
+      return
+    }
+    // 非用户触发的偏离（新内容顶高、焦点滚动）一律按最新高度压回底部。
+    // 已到底时 gap≈0，不会再触发下一次 scroll，不会成环。
+    if (gap > 1) el.scrollTop = el.scrollHeight
+    return
+  }
+  // 已脱离跟随：用户自己滚回底部才算重新跟随；跳转过程中不抢
+  if (gap <= PIN_GAP && !programJump) pinned.value = true
+}
+
+/* ---------- 悬浮工具：历史问题跳转 / 回到底部 ---------- */
+
+/** 用户问题锚点：消息 id → DOM 元素（跳转滚动用） */
+const questionRefs = new Map<string, HTMLElement>()
+
+function setQuestionRef(id: string, el: unknown): void {
+  if (el instanceof HTMLElement) questionRefs.set(id, el)
+  else questionRefs.delete(id)
+}
+
+/**
+ * 历史问题面板的开关。清单本身（含会话树）由 QuestionHistoryPanel 持有：
+ * 行 id 是消息流 id，跳转落点与渲染窗口仍归这里。
+ * 开关归会话显示状态（session-ui-state）：组件跨会话复用，ref 会串。
+ */
+const sessionUi = useSessionUi(() => props.session.tabId)
+
+// 侧问面板已是「右侧停靠」而非浮层（与消息流并排），状态提升到 index.vue 的会话区；
+// 这里只保留入口按钮，点击时上抛开关意图。历史面板仍是浮层，两者不再互相遮挡，
+// 所以不再需要互斥。
+function toggleHistory(): void {
+  sessionUi.value.historyOpen = !sessionUi.value.historyOpen
+}
+
+/** 面板请求跳转到某条消息（面板已自行关闭，这里只管滚） */
+function jumpToMessage(messageId: string): void {
+  sessionUi.value.historyOpen = false
+  // 目标问题在渲染窗口外：把窗口挪到它上面（等 nextTick 渲染出锚点再滚）。
+  // 窗口大小保持不变——原来按「目标到末尾」的长度扩窗，长会话里一跳就是上千行
+  // 全量重渲染，markdown 解析把主线程堵住，滚动指令迟迟排不上队（等于点了没反应）。
+  const index = messages.value.findIndex((message) => message.id === messageId)
+  if (index >= 0) {
+    const start = windowStartIndex.value
+    if (index < start || index >= start + renderCount.value) {
+      windowStart.value = Math.max(0, index - Math.floor(WINDOW_SIZE / 3))
+    }
+  }
+  // 同步置位：smooth 动画途中会有几十个 scroll 事件，落点若贴着底部会被
+  // 「用户自己滚回底」判据重新吸住，刚跳过去的位置立刻被流式输出带走
+  pinned.value = false
+  programJump = true
+  void nextTick(() => {
+    questionRefs.get(messageId)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  })
+}
+
+const contextPercentText = computed(() => (status.value.contextPercent > 0 ? `${Math.round(status.value.contextPercent)}%` : '—'))
+
+/** 上下文容量面板：打开时补拉最新状态（分类依赖 get_state 的 systemPrompt/dumpTools）与用量 */
+const panelVisible = computed({
+  get: () => sessionUi.value.contextPanelOpen,
+  set: (value: boolean) => {
+    sessionUi.value.contextPanelOpen = value
+  },
+})
+
+watch(panelVisible, (visible) => {
+  if (!visible) return
+  void props.session.refreshState().catch(() => undefined)
+  void props.session.refreshSessionStats().catch(() => undefined)
+})
+
+/**
+ * 能力面板开关：技能 / MCP / 扩展状态三段。
+ * 开关归会话显示状态（切会话不串），且默认关闭——它是一枚入口，
+ * 不该把消息流常驻顶下去。
+ */
+const capabilityPanelVisible = computed({
+  get: () => sessionUi.value.capabilityPanelOpen,
+  set: (value: boolean) => {
+    sessionUi.value.capabilityPanelOpen = value
+  },
+})
+
+// 打开时补拉一次状态：MCP 运行态工具清单来自 get_state，命令清单可能还没上报
+watch(capabilityPanelVisible, (visible) => {
+  if (!visible) return
+  void props.session.refreshState().catch(() => undefined)
+})
+
+/** 上下文窗口：直接用 omp 上报的真实值 */
+const effectiveContextWindow = computed(() => (status.value.contextWindow > 0 ? status.value.contextWindow : 0))
+
+const contextLabel = computed(() => {
+  const used = status.value.contextTokens
+  const window = effectiveContextWindow.value
+  if (used > 0 && window > 0) {
+    return `${formatTokenCount(used)}/${formatTokenCount(window)}`
+  }
+  return contextPercentText.value
+})
+
+/** 触发条填充比例与告警档位（阈值与设置页上下文提示口径一致） */
+const contextFill = computed(() => computeContextFill(status.value, effectiveContextWindow.value))
+
+/** 占用告警：达到阈值即高亮触发器并提供一键压缩（空闲自动压缩关闭时的兜底提醒） */
+const contextAlert = computed(() => contextFill.value >= CONTEXT_ALERT_PERCENT)
+
+const contextLevelClass = computed(() => {
+  if (contextFill.value >= 90) return 'is-danger'
+  if (contextFill.value >= 70) return 'is-warning'
+  return ''
+})
+
+const sessionTokensText = computed(() =>
+  t('omp.sessionTokens', { n: formatTokenCount(sessionTokensTotal.value) }),
+)
+
+const sessionTitle = computed(() => status.value.sessionName || t('omp.unnamed'))
+
+/* ---------- 会话名称交互：单击显隐 ID / 双击打开详情 ---------- */
+
+const showId = ref(false)
+const infoOpen = ref(false)
+const renaming = ref(false)
+const nameDraft = ref('')
+
+function toggleShowId(): void {
+  showId.value = !showId.value
+}
+
+function openInfo(): void {
+  infoOpen.value = true
+  showId.value = false
+}
+
+async function copySessionId(): Promise<void> {
+  const id = status.value.sessionId
+  if (!id) return
+  try {
+    await navigator.clipboard.writeText(id)
+    toast(t('omp.copiedId'), { type: 'success' })
+  } catch {
+    toast(t('omp.copyIdFailed'), { type: 'warning' })
+  }
+}
+
+function startRename(): void {
+  nameDraft.value = status.value.sessionName || ''
+  renaming.value = true
+}
+
+async function saveRename(): Promise<void> {
+  const name = nameDraft.value.trim()
+  renaming.value = false
+  if (!name || name === status.value.sessionName) return
+  const id = status.value.sessionId
+  const previous = status.value.sessionName
+  status.value.sessionName = name
+  try {
+    // 先落盘再改内存：原来 .catch(() => undefined) 把失败整个吞掉，
+    // 无条件弹「已保存」并把显示名写进 projectsStore，重启后名字又变回去
+    await props.session.renameSession(name)
+  } catch (error) {
+    status.value.sessionName = previous
+    toast(error instanceof Error ? error.message : t('common.actionFailed', { reason: '' }), { type: 'error' })
+    return
+  }
+  if (id) projectsStore.setSessionName(id, name)
+  toast(t('omp.sessionNameSaved'), { type: 'success' })
+}
+
+/** 会话文件所在目录：资源管理器跳转用 */
+const sessionDir = computed(() => {
+  const file = status.value.sessionFile || ''
+  if (!file) return ''
+  const parts = file.split(/[\\/]/)
+  return parts.slice(0, -1).join(file.includes('/') ? '/' : '\\')
+})
+
+async function openSessionDir(): Promise<void> {
+  if (!sessionDir.value) return
+  try {
+    await openInApp('explorer', sessionDir.value)
+  } catch (error) {
+    toast(error instanceof Error ? error.message : t('omp.openFailed'), { type: 'warning' })
+  }
+}
+
+/* ---------- 历史加载提示 ----------
+ * 大会话默认只把最近若干条留在内存里（见 rpc-client 的 loadHistory），
+ * 这里把「加载到哪 / 留了多少 / 丢没丢」如实摆出来，并留一个看全部的入口。
+ * 早先 20 页硬上限把超出部分静默丢掉，用户看到的是「刚发的对话不见了」且毫无提示。
+ *
+ * 取值带一层兜底：这块提示是纯信息性的，却挂在整个消息流的渲染路径上。
+ * 一旦 session 上取不到这个字段就直接抛，整条对话会跟着白屏——代价与
+ * 「少显示一条进度提示」完全不成比例，所以宁可让提示缺席也不能拖垮消息流。 */
+const EMPTY_HISTORY_PROGRESS = { loading: false, loaded: 0, total: 0, retained: 0, truncated: false, error: '' }
+const historyProgress = computed(
+  () => props.session.historyProgress?.value ?? EMPTY_HISTORY_PROGRESS,
+)
+const historyBusy = computed(() => historyProgress.value.loading)
+const historyTruncated = computed(() => historyProgress.value.truncated && !historyProgress.value.loading)
+/** 加载失败文案：由 rpc-client 写进会话状态（初始加载 / 手动全量 / 分支重载共用） */
+const historyError = computed(() => historyProgress.value.error ?? '')
+
+/**
+ * 历史状态芯片（并入标题栏）：短文案进状态栏，完整说明（截断口径 / 错误详情）收进 tooltip。
+ * 三态互斥：失败 > 加载中 > 截断。
+ */
+const historyChipText = computed(() => {
+  if (historyError.value) return t('omp.historyChipError')
+  if (historyBusy.value) {
+    return t('omp.historyChipLoading', { loaded: historyProgress.value.loaded, total: historyProgress.value.total })
+  }
+  return t('omp.historyChipTruncated', { retained: historyProgress.value.retained, total: historyProgress.value.total })
+})
+
+const historyChipTip = computed(() => {
+  if (historyError.value) return `${t('omp.historyLoadFailed')}：${historyError.value}`
+  if (historyBusy.value) {
+    return t('omp.historyLoading', { loaded: historyProgress.value.loaded, total: historyProgress.value.total })
+  }
+  return t('omp.historyTruncated', { retained: historyProgress.value.retained, total: historyProgress.value.total })
+})
+
+/**
+ * 用量限制芯片（omp get_state.usageLimit，18.6.3+）：
+ * wrap-up = 账号达到 5 小时/周期限额后的收尾宽限；low_priority = 已切低优先级。
+ * null = 不在限流阶段，芯片不渲染。
+ *
+ * 重置时间用 formatRelativeTime（「54 分钟后」「3 小时后」）而不是只给 HH:mm：
+ * 该阶段可能是数天级的周期限额，只显示时分会被读成「今天」，而限额重置本可能在后天。
+ */
+const usageLimitChip = computed(() => {
+  const limit = status.value.usageLimit
+  if (!limit) return null
+  const resetsAt = limit.resetsAtSec !== undefined ? formatRelativeTime(limit.resetsAtSec * 1000) : ''
+  if (limit.stage === 'wrap_up') {
+    return {
+      kind: 'wrap_up' as const,
+      text: t('omp.usageLimitWrapUp'),
+      tip: resetsAt ? t('omp.usageLimitWrapUpTip', { time: resetsAt }) : t('omp.usageLimitWrapUpTipNoTime'),
+    }
+  }
+  return {
+    kind: 'low_priority' as const,
+    text: t('omp.usageLimitLowPriority'),
+    tip: resetsAt ? t('omp.usageLimitLowPriorityTip', { time: resetsAt }) : t('omp.usageLimitLowPriorityTipNoTime'),
+  }
+})
+
+async function loadFullHistory(): Promise<void> {
+  // 失败详情落在 session.historyProgress.error 上由提示条展示；
+  // 这里吞掉拒绝，避免重复处理与游离的未处理 Promise
+  await props.session.loadFullHistory().catch(() => undefined)
+}
+
+/* ---------- 导出完整会话 HTML ----------
+ * 全量阅读场景外包给浏览器：omp 的 export_html 生成自包含 HTML（含工具渲染器），
+ * 落盘在会话文件旁边，导出后直接用系统默认程序打开。 */
+const exporting = ref(false)
+
+async function exportSessionHtml(): Promise<void> {
+  if (exporting.value) return
+  const file = status.value.sessionFile
+  if (!file) {
+    toast(t('omp.historyExportNoFile'), { type: 'warning' })
+    return
+  }
+  exporting.value = true
+  try {
+    const target = file.replace(/\.jsonl$/i, '') + '.html'
+    const saved = await props.session.exportHtml(target)
+    const finalPath = saved || target
+    toast(t('omp.historyExported', { path: finalPath }), { type: 'success' })
+    // 导出已成功，打开失败不值得报错——toast 里已有完整路径
+    await openHtmlExport(finalPath).catch(() => undefined)
+  } catch (error) {
+    toast(
+      t('common.actionFailed', { reason: error instanceof Error ? error.message : String(error) }),
+      { type: 'error' },
+    )
+  } finally {
+    exporting.value = false
+  }
+}
+
+/* ---------- 分享会话（omp /share） ----------
+ * /share 是 agent 侧命令（探针确认在命令目录）：端到端加密链接，密钥在 URL fragment
+ * 不落服务器。它走 agent/命令通道，链接出现在消息流里——这里发起并提示去向。
+ * 用 command_output 捕捉：/share 不起回合时输出走 command_output 帧。 */
+const sharing = ref(false)
+
+async function shareSession(): Promise<void> {
+  // 在途标志必须在**进入确认框之前**占住：若等确认后再置，等待期间的第二次点击
+  // 会通过全部守卫叠出第二个确认框，两个都确认就对外发布两次——正是确认门
+  // 最想防的「不可逆动作被重复执行」（与 forkFrom 确认后复查是同型竞态）。
+  if (sharing.value) return
+  const session = props.session
+  if (!session || status.value.streaming || status.value.awaitingResponse || status.value.exited) return
+  // 会话内容离开本机属不可逆的对外发布（与删除同级），且生成的链接本身就是承载
+  // 解密密钥的凭据——先让用户明确知情再发。项目规范：需要用户决策的用居中对话框。
+  sharing.value = true
+  try {
+    const confirmed = await confirmDialog({
+      title: t('omp.shareAction'),
+      message: t('omp.shareConfirm'),
+      type: 'warning',
+    })
+    if (!confirmed) return
+    await session.prompt('/share', 'followUp')
+    toast(t('omp.shareSent'), { type: 'info' })
+  } catch (error) {
+    toast(`${t('common.actionFailed', { reason: error instanceof Error ? error.message : String(error) })}`, {
+      type: 'error',
+    })
+  } finally {
+    sharing.value = false
+  }
+}
+
+/** 取消引擎正在等待的自动重试退避（abort_retry）；结果以系统行形式落进消息流 */
+const cancellingRetry = ref(false)
+
+async function cancelEngineRetry(): Promise<void> {
+  const session = props.session
+  // cancellingRetry：退避中按钮在 auto_retry_end 到达前一直可点，连点会重复下发
+  if (!session || !status.value.retrying || cancellingRetry.value) return
+  cancellingRetry.value = true
+  try {
+    await session.abortRetry()
+  } catch (error) {
+    toast(`${t('common.actionFailed', { reason: error instanceof Error ? error.message : String(error) })}`, {
+      type: 'error',
+    })
+  } finally {
+    cancellingRetry.value = false
+  }
+}
+
+/** set_auto_compaction 的请求序号：与 fast/slow 同构，快速连点时只有最新请求的失败才回滚 */
+let engineCompactionRequestId = 0
+
+/**
+ * 引擎自动压缩开关（omp compaction.enabled 的会话内覆盖）。
+ *
+ * 乐观翻转 + 失败回滚：RPC 只回 { command }，不带新状态，所以先按用户意图改本地值，
+ * 失败再翻回去并提示——否则开关会在点击到响应之间空一拍，看起来像没点上。
+ * 本地写入只此一处（rpc-client 不再回写同一字段），序号保证晚到的失败不覆盖新状态。
+ */
+async function toggleEngineCompaction(enabled: boolean): Promise<void> {
+  const session = props.session
+  if (!session || status.value.exited) return
+  const previous = status.value.autoCompactionEnabled
+  session.state.status.autoCompactionEnabled = enabled
+  const requestId = ++engineCompactionRequestId
+  try {
+    await session.setAutoCompaction(enabled)
+  } catch (error) {
+    if (requestId !== engineCompactionRequestId) return
+    session.state.status.autoCompactionEnabled = previous
+    toast(`${t('common.actionFailed', { reason: error instanceof Error ? error.message : String(error) })}`, {
+      type: 'error',
+    })
+  }
+}
+
+/** 读数文本变化（速度数字跳动、tokens 增长）不改容器宽度，ResizeObserver 不触发——
+ *  这类变化单独挂一针，防止内容悄悄变宽把胶囊顶出去。放在这里是因为依赖的
+ *  computed（sessionTokensText / historyChipText）此时都已初始化（watch 注册
+ *  时会立即跑一次 getter，放早了会踩 TDZ）。
+ *  retrying / usageLimitChip 也必须进来：这两枚芯片的出现/消失同样只改 scrollWidth，
+ *  而它们没有 statusHideLevel 门控（用量限制可持续数小时），漏掉就会把末尾的
+ *  上下文胶囊挤出可视区。 */
+watch(
+  () => [
+    sessionElapsedText.value,
+    averageSpeed.value,
+    currentSpeed.value,
+    sessionTokensText.value,
+    historyChipText.value,
+    status.value.retrying,
+    usageLimitChip.value,
+  ],
+  () => {
+    void adjustStatusHide()
+  },
+  // flush: 'post' —— 回调必须在**渲染之后**跑。默认的 pre-flush 在重渲染前执行，
+  // 此时 retry / 用量限制芯片还没进 DOM，量到的 scrollWidth 是旧值：芯片出现即溢出
+  // 且没有后续触发源时（用量限制芯片在空闲时出现，没有每秒跳动的读数兜底），
+  // 溢出会一直留着，恰好是这条 watch 要治的症状。
+  { flush: 'post' },
+)
+</script>
+
+<template>
+  <div class="transcript-pane">
+    <div ref="statusBarRef" class="status-bar">
+      <span
+        class="status-item status-title"
+        :title="t('omp.sessionInfoTip')"
+        @click="toggleShowId"
+        @dblclick="openInfo"
+      >{{ sessionTitle }}</span>
+      <!-- 批量折叠：长会话里上百张工具卡挨个点开 / 点收太慢。
+           按钮只做「全展开 ⇄ 全折叠」两态，某一处被单独点过即脱离全局控制
+           （子组件在切换时把自己的 force 置 null），不与手动操作打架。
+           纳入隐藏档位：它是个便利开关，窄窗口下该先让位给读数与上下文胶囊。 -->
+      <button
+        v-if="statusHideLevel < 2"
+        type="button"
+        class="status-item collapse-toggle"
+        :class="{ 'is-on': forceExpanded === false }"
+        :title="t(forceExpanded === false ? 'omp.expandAllBlocks' : 'omp.collapseAllBlocks')"
+        @click="forceExpanded = forceExpanded === false ? true : false"
+      >
+        <MyIcon :name="forceExpanded === false ? 'ArrowDown' : 'ArrowUp'" />
+        <span>{{ t(forceExpanded === false ? 'omp.expandAllBlocks' : 'omp.collapseAllBlocks') }}</span>
+      </button>
+      <!-- 「只看对话」净屏：工具卡整段不渲染（对齐 omp Ctrl+O）——比折叠更彻底，
+           长会话回看时把上百张工具行全部让位给对话本身。按会话记忆（sessionUi）。
+           不随 statusHideLevel 收纳：它一旦生效，工具卡整段消失，开关若同时被
+           收纳掉就没有任何入口能切回来（拉宽窗口是唯一出路）。 -->
+      <button
+        type="button"
+        class="status-item collapse-toggle"
+        :class="{ 'is-on': sessionUi.proseOnly }"
+        :title="t(sessionUi.proseOnly ? 'omp.proseOnlyOff' : 'omp.proseOnlyOn')"
+        @click="sessionUi.proseOnly = !sessionUi.proseOnly"
+      >
+        <MyIcon :name="sessionUi.proseOnly ? 'View' : 'Hide'" />
+        <span>{{ t(sessionUi.proseOnly ? 'omp.proseOnlyOff' : 'omp.proseOnlyOn') }}</span>
+      </button>
+      <span
+        v-if="showId && status.sessionId"
+        class="session-id-chip"
+        :title="t('omp.copyId')"
+        @click.stop="copySessionId"
+      >
+        <span class="session-id-text">{{ status.sessionId }}</span>
+        <MyIcon name="Document" class="session-id-copy" />
+      </span>
+      <MyTag v-if="status.fastMode" size="small" type="warning">{{ t('omp.fastMode') }}</MyTag>
+      <!-- 引擎正在等自动重试退避：期间既不流式也不结束，没有这个入口用户只能干等
+           （退避可达数十秒）。点击调 abort_retry，omp 会回一条「已取消」。
+           exited 一并拦：进程若在退避中途断掉，auto_retry_end 永远不来，
+           标记会僵在 true 上，留一个点了没反应的按钮。 -->
+      <button
+        v-if="status.retrying && !status.exited"
+        type="button"
+        class="status-item retry-chip"
+        :class="{ 'is-busy': cancellingRetry }"
+        :disabled="cancellingRetry"
+        :title="t('omp.engineRetryCancel')"
+        @click="cancelEngineRetry"
+      >
+        <MyIcon name="RefreshRight" class="is-spin" />
+        {{ t('omp.engineRetryCancel') }}
+      </button>
+      <!-- 用量限制阶段（wrap-up / 低优先级）：账号配额触顶时解释「为什么变慢了」 -->
+      <MyTooltip v-if="usageLimitChip" :content="usageLimitChip.tip" placement="top">
+        <span class="status-item usage-limit-chip" :class="`is-${usageLimitChip.kind}`">
+          <MyIcon name="Warning" />
+          {{ usageLimitChip.text }}
+        </span>
+      </MyTooltip>
+      <!-- 历史加载状态并入标题栏（原是单独占一行的提示条）：截断/失败挂一枚小芯片，
+           完整说明收进 tooltip；「查看完整会话 / 导出 HTML」作为两个动作选项同排，加载中不出动作 -->
+      <MyTooltip
+        v-if="statusHideLevel < 5 && (historyBusy || historyTruncated || historyError)"
+        :content="historyChipTip"
+        placement="top"
+      >
+        <span class="status-item history-chip" :class="{ 'is-error': historyError }">
+          <MyIcon v-if="historyBusy" name="Loading" class="is-busy is-spin" />
+          {{ historyChipText }}
+        </span>
+      </MyTooltip>
+      <button
+        v-if="statusHideLevel < 4 && !historyBusy && (historyTruncated || historyError)"
+        type="button"
+        class="history-bar-btn"
+        @click="loadFullHistory"
+      >
+        {{ historyError ? t('omp.historyRetry') : t('omp.historyViewAll') }}
+      </button>
+      <button
+        v-if="statusHideLevel < 1 && !historyBusy && (historyTruncated || historyError)"
+        type="button"
+        class="history-bar-btn"
+        :disabled="exporting"
+        @click="exportSessionHtml"
+      >
+        {{ t('omp.historyExport') }}
+      </button>
+      <span class="status-flex" />
+      <!-- 本会话累计用时（各问题耗时之和，不含提问间空闲），排在 token 输出速度前面 -->
+      <MyTooltip v-if="statusHideLevel < 3 && sessionElapsedText" :content="t('omp.sessionElapsedTitle')" placement="top">
+        <span class="status-item status-elapsed">{{ sessionElapsedText }}</span>
+      </MyTooltip>
+      <!-- 两个速度合成一枚：平均在前、当前在后，中间一个竖线分隔。
+           此前是两个独立 chip，窄窗口下状态条会被撑到换行；合成一枚后总宽少一半，
+           且「均 / 现」两个单字配上竖线，在余光里也能分清谁是谁。
+           两者任一为 0（还没开始 / 引擎没上报）就不显示那一段，不留空占位。 -->
+      <span
+        v-if="statusHideLevel < 2 && (averageSpeed > 0 || currentSpeed > 0)"
+        class="status-item status-speed"
+      >
+        <template v-if="averageSpeed > 0">
+          <MyTooltip :content="t('omp.tokensPerSecondAvgTip')" placement="top">
+            <span>{{ t('omp.tokensPerSecondAvgShort', { n: averageSpeed }) }}</span>
+          </MyTooltip>
+        </template>
+        <span v-if="averageSpeed > 0 && currentSpeed > 0" class="status-speed-div" aria-hidden="true">|</span>
+        <template v-if="currentSpeed > 0">
+          <MyTooltip :content="t('omp.tokensPerSecondNowTip')" placement="top">
+            <span>{{ t('omp.tokensPerSecondNowShort', { n: currentSpeed }) }}</span>
+          </MyTooltip>
+        </template>
+      </span>
+      <MyTooltip v-if="statusHideLevel < 6 && status.sessionStatsReady" :content="t('omp.sessionUsageTitle')" placement="top">
+        <span class="status-item status-session">{{ sessionTokensText }}</span>
+      </MyTooltip>
+      <MyTooltip v-if="contextAlert" :content="t('omp.contextAlertTip', { percent: CONTEXT_ALERT_PERCENT })" placement="top">
+        <button type="button" class="context-alert-btn" @click="emit('run-slash', '/compact')">
+          {{ t('omp.actionCompact') }}
+        </button>
+      </MyTooltip>
+      <!-- 后台子智能体控制台的入口已挪到消息流「正在跑那一轮」的每问小结行：
+     子智能体是这一轮的事，挂在与轮次无关的状态条上既看不出是哪一轮，
+     也和右上角那一堆会话级读数混在一起。 -->
+      <!-- 会话规则入口已挪到输入框控制条（ComposerBar），紧挨优化提示词 -->
+      <!-- 引擎级工具审批档位已与「对话模式」合并成同一个选择器（CHAT_MODE_APPROVAL_TIER），
+           顶部不再重复回显档位：档位由输入栏的模式下拉直接改写 overlay 文件并即时生效，
+           状态条挂一份「随模式自动匹配」的镜像只会让人误以为要在这里改。 -->
+      <MyPopover
+        v-model="panelVisible"
+        trigger="click"
+        placement="top-end"
+        :fallback-placements="['bottom-end', 'right-end', 'left-end']"
+        :width="340"
+        :show-arrow="false"
+        popper-class="context-panel-popper"
+      >
+        <button
+          type="button"
+          class="context-trigger"
+          :class="{ 'is-alert': contextAlert }"
+          :title="t('omp.contextCapacity')"
+          :aria-expanded="panelVisible"
+        >
+          <span class="context-bar">
+            <span class="context-bar-fill" :class="contextLevelClass" :style="{ width: `${contextFill}%` }" />
+          </span>
+          <span class="context-text">{{ contextLabel }}</span>
+          <!-- 箭头必须跟着展开状态走：此前写死 ArrowUp，弹层开了箭头也不变，
+               用户分不清点开没有。同 TaskHudPanel / MessageRow 的三元写法。 -->
+          <MyIcon :name="panelVisible ? 'ArrowDown' : 'ArrowUp'" class="context-caret" />
+        </button>
+        <template #content>
+          <ContextPanel
+            :status="status"
+            :avg-speed="averageSpeed"
+            :now-speed="currentSpeed"
+            :session-usage="contextUsage"
+            @run-slash="(command) => emit('run-slash', command)"
+            @toggle-engine-compaction="toggleEngineCompaction"
+          />
+        </template>
+      </MyPopover>
+      <!-- 能力面板：技能 / MCP / 扩展状态三段。
+           此前扩展上报的状态渲染成状态条下方的常驻卡片，把消息流整体往下推
+           （会话窗口只剩读数是不够的，那张卡一直在那儿）。入口贴在上下文胶囊
+           右边——两者都是「这一场会话挂了什么」这一族，位置相邻最省记忆成本。 -->
+      <MyPopover
+        v-model="capabilityPanelVisible"
+        trigger="click"
+        placement="top-end"
+        :fallback-placements="['bottom-end', 'right-end', 'left-end']"
+        :width="340"
+        :show-arrow="false"
+        popper-class="capability-panel-popper"
+      >
+        <button
+          type="button"
+          class="capability-trigger"
+          :title="t('omp.capPanelTitle')"
+          :aria-expanded="capabilityPanelVisible"
+        >
+          <MyIcon name="Blocks" :label="t('omp.capPanelTitle')" />
+        </button>
+        <template #content>
+          <!-- 内容懒渲染：popover 关闭时不建这棵树；打开即建，能力快照随挂载即时拉取。
+               :key 绑会话：面板在 setup 里一次拉取「配置态」MCP 数量，而本组件是
+               单实例复用（切会话不重挂）——不给 key 的话切会话后仍是上一个会话的
+               数，MCP 静默失败警示会误报/漏报（关开一次面板自愈）。 -->
+          <CapabilityPanel
+            v-if="capabilityPanelVisible"
+            :key="props.session.tabId"
+            :status="status"
+            :commands="sessionCommands"
+            :statuses="extStatuses"
+            :widgets="extWidgets"
+            :workspace="props.session.cwd"
+            :messages="messages"
+          />
+        </template>
+      </MyPopover>
+    </div>
+
+    <!-- 会话详情面板（双击会话名称打开）：ID 复制 / 名称改名 / 路径跳转 / 关闭会话 -->
+    <div v-if="infoOpen" class="session-info-panel">
+      <div class="info-head">
+        <span>{{ t('omp.sessionInfoTitle') }}</span>
+        <span class="info-flex" />
+        <button type="button" class="info-close" :aria-label="t('common.close')" @click="infoOpen = false">
+          <MyIcon name="Close" />
+        </button>
+      </div>
+      <div class="info-row">
+        <span class="info-label">{{ t('omp.sessionInfoId') }}</span>
+        <span class="info-value info-mono">{{ status.sessionId || '—' }}</span>
+        <button v-if="status.sessionId" type="button" class="info-action" @click="copySessionId">
+          {{ t('omp.copyId') }}
+        </button>
+      </div>
+      <div class="info-row">
+        <span class="info-label">{{ t('omp.sessionInfoName') }}</span>
+        <template v-if="renaming">
+          <el-input v-model="nameDraft" size="small" class="info-input" @keyup.enter="saveRename" />
+          <button type="button" class="info-action" @click="saveRename">{{ t('common.save') }}</button>
+        </template>
+        <template v-else>
+          <span class="info-value">{{ sessionTitle }}</span>
+          <button type="button" class="info-action" @click="startRename">{{ t('omp.renameName') }}</button>
+        </template>
+      </div>
+      <div class="info-row">
+        <span class="info-label">{{ t('omp.sessionInfoPath') }}</span>
+        <span class="info-value info-mono" :title="status.sessionFile">{{ status.sessionFile || '—' }}</span>
+        <button v-if="status.sessionFile" type="button" class="info-action" @click="openSessionDir">
+          {{ t('omp.openDir') }}
+        </button>
+      </div>
+      <div class="info-row">
+        <span class="info-label">{{ t('omp.sessionInfoExport') }}</span>
+        <span class="info-value">{{ t('omp.historyExportValue') }}</span>
+        <MyButton size="small" variant="secondary" :loading="exporting" @click="exportSessionHtml">
+          {{ t('omp.historyExport') }}
+        </MyButton>
+      </div>
+      <!-- 分享（omp /share）：生成端到端加密链接（密钥在 URL fragment，不落服务器）。
+           链接经 command_output 落进消息流，这里只负责发起与指引。 -->
+      <div class="info-row">
+        <span class="info-label">{{ t('omp.shareLabel') }}</span>
+        <span class="info-value">{{ t('omp.shareValue') }}</span>
+        <MyButton
+          size="small"
+          variant="secondary"
+          :disabled="!!status.streaming || !!status.awaitingResponse || !!status.exited || sharing"
+          :loading="sharing"
+          @click="shareSession"
+        >
+          {{ t('omp.shareAction') }}
+        </MyButton>
+      </div>
+      <div class="info-row">
+        <span class="info-flex" />
+        <MyButton size="small" variant="danger" outline @click="infoOpen = false; emit('close')">
+          {{ t('omp.closeTask') }}
+        </MyButton>
+      </div>
+    </div>
+
+    <div
+      ref="containerRef"
+      class="message-list"
+      @scroll="onScroll"
+      @wheel.passive="markUserScroll"
+      @touchmove.passive="markUserScroll"
+      @keydown="onKeydown"
+    >
+      <div ref="contentRef" class="message-content">
+        <MyResultState
+          v-if="messages.length === 0 && !awaitingResponse"
+          type="empty"
+          :title="t('omp.emptyTranscript')"
+          description=""
+          compact
+        />
+      <!-- 窗口化：窗口外还有更早的消息时，顶部给「加载更早」入口 -->
+      <button v-if="hiddenCount > 0" type="button" class="load-earlier" @click="loadEarlier">
+        {{ t('omp.loadEarlier', { n: Math.min(hiddenCount, WINDOW_SIZE) }) }}
+      </button>
+      <!-- 行渲染在 MessageRow 内完成：流式分片只重渲染所在行，不再全列表 diff -->
+      <MessageRow
+        v-for="row in visibleRows"
+        :key="row.message.id"
+        :message="row.message"
+        :summary="row.summary"
+        :busy="status.streaming === true || awaitingResponse"
+        :pending-plan-id="pendingPlanId"
+        :register-question="setQuestionRef"
+        :force-expanded="forceExpanded"
+        :collapsed-by-default="row.collapsedByDefault"
+        :hide-tools="sessionUi.proseOnly"
+
+        @plan-run="emit('plan-run')"
+        @plan-adjust="emit('plan-adjust')"
+        @open-file="(path: string) => emit('open-file', path)"
+
+      />
+
+      <!-- 提问已发出、omp 还没有任何回应：先给出「思考中」占位并滚动到位，
+           否则用户消息下面一片空白，看不出任务到底有没有在跑 -->
+      <div v-if="awaitingResponse" class="assistant-row pending-row">
+        <span class="thinking-block is-pending">
+          <MyIcon name="Loading" class="thinking-icon is-spin" />
+          <span class="thinking-label">{{ t('omp.thinkingPending') }}</span>
+        </span>
+      </div>
+      </div>
+    </div>
+
+    <!-- 悬浮工具：历史问题 / 回到底部（贴底时隐藏回底按钮） -->
+    <div class="float-tools">
+      <MyTooltip :content="t('omp.historyQuestions')" placement="left">
+        <button
+          type="button"
+          class="float-btn"
+          :class="{ active: sessionUi.historyOpen }"
+          :aria-label="t('omp.historyQuestions')"
+          @click="toggleHistory"
+        >
+          <MyIcon name="Clock" />
+        </button>
+      </MyTooltip>
+      <!-- 侧问：主回合跑着也能问，回答不打断也不进主转录 -->
+      <MyTooltip :content="t('omp.btwTitle')" placement="left">
+        <button
+          type="button"
+          class="float-btn"
+          :class="{ active: props.btwOpen }"
+          :aria-label="t('omp.btwTitle')"
+          @click="emit('toggle-btw')"
+        >
+          <MyIcon name="ChatDotRound" />
+        </button>
+      </MyTooltip>
+      <MyTooltip v-if="!pinned" :content="t('omp.backToBottom')" placement="left">
+        <button
+          type="button"
+          class="float-btn float-btn--bottom"
+          :aria-label="t('omp.backToBottom')"
+          @click="scrollToBottom"
+        >
+          <MyIcon name="ArrowDown" />
+        </button>
+      </MyTooltip>
+    </div>
+
+    <!-- 历史问题面板（新→旧）：当前路径的问题可跳转，任意节点可从该点开新分支 -->
+    <QuestionHistoryPanel
+      v-model="sessionUi.historyOpen"
+      :session="session"
+      @jump="jumpToMessage"
+      @branched="(text) => emit('branched', text)"
+    />
+
+    <!-- 侧问面板已迁到会话区右侧停靠（见 index.vue），不再是浮层 -->
+  </div>
+</template>
+
+<style scoped lang="scss">
+.transcript-pane {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  /* flex:1 而不是 height:100%：输入框现在也在同一列里（跟着主列走，
+     见 workbench/index.vue 的 .session-stream），100% 会把输入框顶出视口。 */
+  flex: 1;
+  min-height: 0;
+}
+
+/* ---------- 历史状态芯片（并入标题栏，替代原先单独占一行的提示条） ----------
+ * 截断 = 灰字短文案（完整说明在 tooltip）；加载中 = 转圈 + 进度；失败 = 红字。
+ * 「查看完整会话 / 导出 HTML」两个动作与芯片同排，加载中不出动作。 */
+.history-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: $space-1;
+  min-width: 0;
+  white-space: nowrap;
+
+  &.is-error {
+    color: var(--danger);
+  }
+}
+
+.history-bar-btn {
+  flex-shrink: 0;
+  padding: 2px $space-2;
+  border: 1px solid transparent;
+  border-radius: $radius-sm;
+  background: transparent;
+  font-size: $fs-xs;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  cursor: pointer;
+
+  &:hover:not(:disabled) {
+    border-color: var(--border-base);
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  &:disabled {
+    cursor: default;
+    opacity: 0.6;
+  }
+}
+
+/* ---------- 会话 ID 徽标与详情面板 ---------- */
+.session-id-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: $space-1;
+  max-width: 300px;
+  padding: 2px $space-2;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-md;
+  background: var(--bg-elevated);
+  cursor: copy;
+
+  &:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+}
+
+.session-id-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: $font-mono;
+  font-size: 10px;
+  color: var(--text-tertiary);
+}
+
+.session-id-copy {
+  flex-shrink: 0;
+  display: inline-flex;
+  font-size: 10px;
+  color: var(--text-disabled);
+}
+
+.session-info-panel {
+  position: absolute;
+  /* 挂在状态条下方：跟着 --status-bar-h 走（变量由宿主 .session-pane 定义），
+     状态条改内边距时这里自动跟上——此前写死 44px，状态条加高后被压住一条边。 */
+  top: calc(var(--status-bar-h, 36px) + #{$space-2});
+  right: $space-3;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: $space-2;
+  width: min(480px, 92%);
+  padding: $space-3;
+  border: 1px solid var(--glass-border);
+  border-radius: $radius-lg;
+  /* 浮层面板：跟随「弹窗不透明度」 */
+  background: var(--glass-bg-popup);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  box-shadow: var(--glass-highlight), var(--shadow-lg);
+}
+
+.info-head {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  font-size: $fs-sm;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.info-flex {
+  flex: 1;
+}
+
+.info-close {
+  display: inline-flex;
+  border: none;
+  background: transparent;
+  color: var(--text-tertiary);
+  cursor: pointer;
+
+  &:hover {
+    color: var(--text-primary);
+  }
+}
+
+.info-row {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  min-width: 0;
+}
+
+.info-label {
+  flex-shrink: 0;
+  width: 60px;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+}
+
+.info-value {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: $fs-xs;
+  color: var(--text-primary);
+}
+
+.info-mono {
+  font-family: $font-mono;
+  color: var(--text-secondary);
+}
+
+.info-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.info-action {
+  flex-shrink: 0;
+  padding: 2px $space-2;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-sm;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 10px;
+  cursor: pointer;
+
+  &:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+}
+
+/* ---------- 悬浮工具：历史问题 / 回到底部 ---------- */
+.float-tools {
+  position: absolute;
+  right: $space-4;
+  bottom: $space-3;
+  z-index: 8;
+  display: flex;
+  flex-direction: column;
+  gap: $space-2;
+}
+
+.float-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--border-base);
+  border-radius: 50%;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  cursor: pointer;
+  box-shadow: var(--shadow-md);
+
+  &:hover,
+  &.active {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+}
+
+/* 状态条与底部输入卡是同一屏的两张卡：同圆角、同描边、同底色、同投影、同内边距。
+ * 此前状态条是「窗口顶边的一条通栏」——无圆角、只有一道下边框、内边距也比输入卡
+ * 薄一档，读起来像系统状态栏而不是本应用的一部分，而它承载的恰恰是同一批会话读数。
+ * 现在两边用同一组值（输入卡见 ComposerBar 的 .composer-bar）。
+ *
+ * 高度抽成变量、由宿主 .session-pane 定义：右侧栏 .session-hud-rail 用 calc()
+ * 顶到本条下方，改内边距时不必再同步手改那个魔法数字（它此前写死 48px）。
+ * 变量不能定义在本元素上——右侧栏是本面板的兄弟而非后代，取不到。 */
+.status-bar {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  padding: $space-2 $space-4;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-lg;
+  box-shadow: var(--glass-highlight), 0 10px 28px oklch(0.03 0 0 / 0.5);
+  /* 玻璃底：跟随「界面不透明度」滑杆（与底部输入卡同族）。背后是滚动的消息流，
+     载体是半透明玻璃时正文不会贴着它滚——内容框有 row-gap 分离带（见 index.vue）。 */
+  background: var(--glass-bg-strong);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  flex-shrink: 0;
+  min-height: var(--status-bar-h, 36px);
+  /* 状态条是单行：窄窗口下宁可让左侧标题先收缩，也不能让右侧读数换行。
+     换行会把顶栏撑成两行高度，还会把消息流整体顶下去一截。
+     窄窗口的次级读数收纳不用 CSS 断点（容器查询会误判宽度），由组件里的
+     ResizeObserver 按实际 scrollWidth 逐级隐藏（见 statusHideLevel）。 */
+  flex-wrap: nowrap;
+  overflow: hidden;
+}
+
+.status-item {
+  font-size: $fs-xs;
+  color: var(--text-secondary);
+  /* 读数不参与收缩：被压到两行的「平均 42tok/s」比直接省略更糟 */
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+/* 用量限制阶段芯片：wrap-up 琥珀、低优先级蓝灰，图标 + 文字（不单靠颜色） */
+.usage-limit-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: $radius-full;
+  font-weight: 600;
+}
+
+.usage-limit-chip.is-wrap_up {
+  color: var(--warning);
+  background: color-mix(in oklab, var(--warning) 12%, transparent);
+}
+
+.usage-limit-chip.is-low_priority {
+  color: var(--text-secondary);
+  background: var(--surface-translucent-hover);
+}
+
+/* 自动重试中的取消入口：可点击的胶囊，颜色提示「正在自动重试」而非报错 */
+.retry-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border: 1px solid color-mix(in oklab, var(--accent) 30%, transparent);
+  border-radius: $radius-full;
+  background: color-mix(in oklab, var(--accent) 10%, transparent);
+  color: var(--accent);
+  font-size: $fs-xs;
+  font-weight: 600;
+  cursor: pointer;
+
+  &:hover {
+    background: color-mix(in oklab, var(--accent) 18%, transparent);
+  }
+
+  &:disabled {
+    cursor: default;
+    opacity: 0.6;
+  }
+}
+
+/* 会话名是状态条里唯一该被压缩的东西：右侧读数（用时 / 两个速度 / token 总量）
+   都要保持完整可读，所以给它 min-width:0 让省略真正生效。
+   max-width 只封顶、不封底——不给 min-width:0 的话 flex 项不肯缩到内容宽以下，
+   省略号不会出现（这是 flex 收缩的默认 min-width:auto 行为）。 */
+.status-title {
+  min-width: 0;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.status-flex {
+  flex: 1;
+}
+
+.status-session {
+  font-family: $font-mono;
+}
+
+/* 两个速度合成一枚：数字用等宽，位数变化时不会把分隔线推来推去 */
+.status-speed {
+  display: inline-flex;
+  align-items: center;
+  gap: $space-1;
+  font-family: $font-mono;
+  font-variant-numeric: tabular-nums;
+}
+
+.status-speed-div {
+  color: var(--text-disabled);
+}
+
+/* 批量折叠按钮：与上下文容量 / 审批入口同一套形态（静默边框 + hover 浮起），
+   常态不用强调色，只在「全部折叠」生效时点亮——它是模式而非动作。 */
+.collapse-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px $space-1;
+  border: 1px solid transparent;
+  border-radius: $radius-sm;
+  background: transparent;
+  cursor: pointer;
+
+  &:hover {
+    border-color: var(--border-base);
+    background: var(--bg-elevated);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  &.is-on {
+    border-color: var(--border-base);
+    color: var(--text-primary);
+  }
+}
+
+.context-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: $space-1;
+  padding: 2px $space-1;
+  border: 1px solid transparent;
+  border-radius: $radius-sm;
+  background: transparent;
+  cursor: pointer;
+
+  &:hover {
+    border-color: var(--border-base);
+    background: var(--bg-elevated);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  /* 占用告警：触发器整体转告警色，扫一眼可见 */
+  &.is-alert {
+    border-color: var(--danger);
+
+    .context-text {
+      color: var(--danger);
+    }
+
+    .context-caret {
+      color: var(--danger);
+    }
+  }
+}
+
+.context-alert-btn {
+  padding: 2px $space-2;
+  border: 1px solid var(--danger);
+  border-radius: $radius-sm;
+  background: transparent;
+  font-size: $fs-xs;
+  color: var(--danger);
+  cursor: pointer;
+
+  &:hover {
+    background: var(--danger-subtle, rgba(220, 38, 38, 0.08));
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--danger);
+    outline-offset: 1px;
+  }
+}
+
+/* 能力面板入口：与上下文触发器同族的图标钮（hover 才显边框，常态不抢读数） */
+.capability-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: $radius-sm;
+  background: transparent;
+  font-size: 14px;
+  color: var(--text-tertiary);
+  cursor: pointer;
+
+  &:hover {
+    border-color: var(--border-base);
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+}
+
+/* 状态条原先还有一枚工具按钮（子智能体控制台入口，26px 见方的图标按钮 +
+   右上角数量角标），已随入口一起删除：入口改到消息流每问小结行
+   （MessageRow 的 .agent-chip），这里不再保留样式。 */
+
+.context-bar {
+  display: block;
+  width: 96px;
+  height: 6px;
+  border-radius: $radius-sm;
+  overflow: hidden;
+  background: var(--bg-elevated);
+}
+
+.context-bar-fill {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.2s ease;
+
+  &.is-warning {
+    background: var(--warning);
+  }
+
+  &.is-danger {
+    background: var(--danger);
+  }
+}
+
+.context-text {
+  font-family: $font-mono;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+}
+
+.context-caret {
+  font-size: $fs-xs;
+  color: var(--text-disabled);
+}
+
+.message-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  /* 滚动条槽位恒定占位（否则「对话短时对齐、对话长后突然错开 6px」），
+     再由右内边距把这 6px 抵消回去：槽位若就这么压在内容右边，正文右边界
+     会比同屏无滚动条的状态条 / 输入卡内容往里缩 6px，表现为用户报的
+     「上下文框 / 输出展示框 / 输入框三者左右对不齐」（实测 1247 / 1225 / 1230）。
+     两行合起来：占位恒定 + 净内边距不变 → 三者右边界始终同一条线。 */
+  scrollbar-gutter: stable;
+  padding: $space-4 calc(#{$space-4} - var(--scrollbar-gutter-w, 6px)) $space-6 $space-4;
+}
+
+/* 贴底滚动的观察对象：内容实际高度（含异步渲染的 markdown/图片） */
+.message-content {
+  display: flex;
+  flex-direction: column;
+  gap: $space-4;
+}
+
+/* 「加载更早」：窗口化渲染的顶部入口（贴中、弱化） */
+.load-earlier {
+  align-self: center;
+  padding: $space-1 $space-3;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-full;
+  background: var(--bg-surface);
+  font-size: $fs-xs;
+  color: var(--text-secondary);
+  cursor: pointer;
+
+  &:hover {
+    color: var(--accent);
+    border-color: var(--accent);
+  }
+}
+
+/* 以下为「等待回应」占位行专用（行级样式已随模板迁至 MessageRow） */
+.assistant-row {
+  display: flex;
+  flex-direction: column;
+  gap: $space-2;
+}
+
+.pending-row {
+  align-items: flex-start;
+}
+
+.thinking-block {
+  display: inline-flex;
+  align-items: center;
+  gap: $space-2;
+  align-self: flex-start;
+  padding: 2px $space-2;
+  border: none;
+  border-radius: $radius-sm;
+  background: transparent;
+  font-size: $fs-xs;
+  color: var(--text-disabled);
+}
+
+/* 等待回应占位：不是按钮（点不了），用强调色表意「正在跑」（不再旋转出帧） */
+.thinking-block.is-pending {
+  color: var(--accent);
+  cursor: default;
+}
+
+.thinking-icon {
+  display: inline-flex;
+  font-size: 14px;
+}
+
+.thinking-label {
+  font-weight: 500;
+
+}
+</style>

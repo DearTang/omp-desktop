@@ -1,0 +1,452 @@
+<script setup lang="ts">
+/**
+ * 助手消息 Markdown 渲染：流式增量下 120ms 防抖重渲染；
+ * 历史恢复的消息一次性完整出现（debounceMs=0），跳过防抖立即渲染，加快打开速度。
+ *
+ * 渲染结果按「正文段 / 代码块段」交替（见 splitMarkdown）：正文走 v-html，
+ * 代码块交给 MarkdownCodeBlock 渲染成编辑器式外壳——长短块观感统一，
+ * 复制/换行/折叠也才有地方挂。
+ *
+ * **超长正文默认折叠**：工具输出有落盘兜底，正文没有——把几百行 grep/read
+ * 输出原样粘进回复时（实测单条 21k 字符），markdown 会把它当普通段落铺开，
+ * 整条回答被顶出视野且无从收起。代码块有折叠，正文此前没有，是同一类噪音的漏网路径。
+ */
+import { computed, ref, watch, onBeforeUnmount } from 'vue'
+import { openExternalUrl, openInApp } from '@/api/omp/commands'
+import { toast, MyIcon } from '@/components/MyUI'
+import { useI18n } from 'vue-i18n'
+import { renderMarkdown, type MarkdownSegment } from '@/services/omp/markdown'
+import MarkdownCodeBlock from './MarkdownCodeBlock.vue'
+
+const { t } = useI18n()
+
+const props = withDefaults(
+  defineProps<{ text: string; debounceMs?: number; streaming?: boolean; force?: boolean | null }>(),
+  {
+    debounceMs: 120,
+    streaming: false,
+    // 显式 undefined 而非留空：withDefaults 里不写这个键时 Vue 用 prop 类型的
+    // 布尔推断（default: false），于是「没传 force」会变成 force=false，
+    // `?? collapsed.value` 永远走不到，每段长正文都被强行展开。
+    force: undefined,
+  },
+)
+
+const segments = ref<MarkdownSegment[]>([])
+
+/** 超长正文折叠阈值：与代码块的 12 行/3000 字节同一量级，按字符数近似 */
+const LONG_TEXT_CHARS = 3000
+
+/**
+ * 长正文折叠态。用户手动点过之后就交给他自己，不再被阈值覆盖。
+ *
+ * **折叠只看长度，不看轮次**：这条阈值是防「把几百行 grep/read 输出原样粘进回复」
+ * （实测单条 21k 字符）把整条回答顶出视野——那份保护对最新一轮同样必要，
+ * 按轮次放开反而会把当前正在读的回复撑爆。短正文则从不折叠（模板三处门控都要求
+ * isLong），老轮次里一两行的短回复摊着也不占地方。
+ */
+const collapsed = ref(false)
+const userToggled = ref(false)
+const isLong = computed(() => props.text.length > LONG_TEXT_CHARS)
+
+/**
+ * 实施计划 / 审查报告这类**结构化清单**不折叠（用户 2026-10-17 反馈）。
+ *
+ * 折叠阈值防的是「几百行 grep/read 输出原样铺开」（实测单条 21k 字符）；
+ * 而计划与报告天然就是长文，且读者正是要逐条读它——按长度收起来等于把结论
+ * 藏进「展开」后面，看起来像卡住/没输出。
+ *
+ * 判据取结构特征而非关键词：正文有二级标题（`## `），且含列表行或表格行。
+ * 这样标题里恰好提到「计划」二字的其他长文不会跟着被豁免（关键词判据的坑），
+ * 而真正的计划 / 审查报告一律不折。
+ * 代码块不参与：这里的 text 是原始 markdown，围栏内的列表/标题不该带整篇正文
+ * 进豁免，所以判据只看围栏之外的部分。
+ *
+ * 列表行**不锚行尾**（没有 `[ \t]*$`）：`\S` 已吃到行尾，尾部空白组无可回溯，
+ * 加上就让所有列表行都判不中（实测 plan/table 全 false）。行首 + 列表记号足够
+ * 判别，正文里的普通段落不会命中。
+ */
+const STRUCTURED_LIST_RE = /^[ \t]*(?:[-*+][ \t]+\S|\d+[.)][ \t]+\S|\|[^\n]*\|)/m
+const STRUCTURED_PLAN_RE = /^##[ \t]+\S/m
+/**
+ * 围栏代码块剥离（含流式未闭合的那一段）。
+ *
+ * 两个都要认：```` ``` ```` 与 `~~~`；未闭合的围栏（流式中常见——正文还在长）
+ * 必须一路吃到结尾，否则代码块里的 `## 标题` + `- 列表` 会把整条消息误判成
+ * 结构化清单而不折叠，长代码回复直接铺满屏。
+ */
+const FENCE_RE = /^(?:[ \t]*)(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n[ \t]*\1[^\n]*(?:\n|$)|$)/gm
+function isStructuredPlan(text: string): boolean {
+  const outside = text.includes('```') || text.includes('~~~') ? text.replace(FENCE_RE, '') : text
+  return STRUCTURED_PLAN_RE.test(outside) && STRUCTURED_LIST_RE.test(outside)
+}
+
+watch(
+  [() => props.text, isLong],
+  () => {
+    if (!userToggled.value) collapsed.value = isLong.value && !isStructuredPlan(props.text)
+  },
+  { immediate: true },
+)
+
+/**
+ * 消息流的「全部展开 / 全部折叠」下压值。ownForce 是本地覆盖：用户手动点过
+ * 某一处之后，这一处就脱离全局控制（ownForce 变 null）。
+ *
+ * 用普通 prop 而非 defineModel：值只由消息流单向持有，回写没有意义；
+ * 而且 force 并不在 defineProps 的类型里，defineModel 读不到它（恒为 undefined），
+ * `?? collapsed.value` 于是恒成立——全局折叠会静默失效。
+ */
+const ownForce = ref<boolean | null | undefined>(undefined)
+const effectiveCollapsed = computed(() => {
+  // props.force 与 ToolCard 同义（true = 全部展开），而这里要的是**折叠**值，
+  // 所以必须取反：不取反的话按「全部折叠」正文反而铺开，与工具卡方向相反。
+  // null/undefined 原样透传，让下面的 `?? collapsed.value` 继续兜底。
+  const external = props.force === null || props.force === undefined ? null : !props.force
+  const forced = ownForce.value !== undefined ? ownForce.value : external
+  return forced ?? collapsed.value
+})
+
+/**
+ * 手动切换。先退出强制态（否则「全部展开」之后点某一段收不起来），
+ * 再按**当前可见态**翻转：`force` 覆盖期间 collapsed 可能与界面相反
+ * （collapsed=false 而 force 让它显示为折叠），按 `!collapsed` 翻的结果与
+ * 用户预期相反——点一下看着像没反应。
+ */
+function toggleCollapsed(): void {
+  const wasCollapsed = effectiveCollapsed.value
+  ownForce.value = null
+  userToggled.value = true
+  collapsed.value = !wasCollapsed
+}
+
+let timer: ReturnType<typeof setTimeout> | null = null
+
+function render(text: string) {
+  void renderMarkdown(text)
+    .then((rendered) => {
+      segments.value = rendered
+    })
+    .catch(() => {
+      // 渲染器加载失败：退化为转义纯文本，内容至少不丢（也不留 unhandled rejection）
+      const escape = document.createElement('div')
+      escape.textContent = text
+      segments.value = [{ kind: 'html', html: escape.innerHTML }]
+    })
+}
+
+/**
+ * 按文本长度自适应防抖：长消息整条重解析的成本随长度走，120ms 一刀切会让
+ * 超长回复的流式渲染挤占主线程；超过阈值后拉长间隔，肉眼仍是"持续在出字"。
+ */
+function debounceFor(text: string): number {
+  if (props.debounceMs <= 0) return 0
+  if (text.length > 200_000) return 800
+  if (text.length > 60_000) return 400
+  return props.debounceMs
+}
+
+watch(
+  () => props.text,
+  (text) => {
+    if (timer) clearTimeout(timer)
+    const delay = debounceFor(text)
+    if (delay <= 0) {
+      render(text)
+      return
+    }
+    timer = setTimeout(() => {
+      timer = null
+      render(text)
+    }, delay)
+  },
+  { immediate: true },
+)
+
+onBeforeUnmount(() => {
+  // 卸载后清掉挂起的防抖：不再触发已卸载组件的渲染
+  if (timer) clearTimeout(timer)
+})
+
+/**
+ * v-html 段内的链接与路径点击委托：
+ * - `<a href>`：webview 里 target=_blank 不会唤起系统浏览器，统一改走 Rust
+ *   open_url（http/https 白名单 → 默认浏览器）；
+ * - `<a data-open-path>`：markdown.ts 识别出的明确路径 → 资源管理器打开/定位。
+ */
+function onContentClick(event: MouseEvent) {
+  const anchor = (event.target as HTMLElement).closest('a')
+  if (!anchor) return
+  const href = anchor.getAttribute('href')
+  const path = anchor.getAttribute('data-open-path')
+  if (!href && !path) return
+  event.preventDefault()
+  if (href) {
+    void openExternalUrl(href).catch(() => {
+      // 协议被 Rust 侧拒绝（非 http/https）或系统调用失败：无兜底动作，提示即可
+      toast(t('omp.openFailed'), { type: 'warning' })
+    })
+    return
+  }
+  void openInApp('explorer', path!).catch((error: unknown) => {
+    toast(error instanceof Error ? error.message : t('omp.openFailed'), { type: 'warning' })
+  })
+}
+</script>
+
+<template>
+  <div class="message-markdown" data-testid="message-markdown" @click="onContentClick">
+    <!-- 超长正文：折叠态只留一行摘要（规模 + 展开按钮），正文整棵不建 -->
+    <button
+      v-if="isLong && effectiveCollapsed"
+      type="button"
+      class="long-text-toggle"
+      :aria-expanded="false"
+      @click.stop="toggleCollapsed"
+    >
+      <MyIcon name="ArrowRight" />
+      <span>{{ t('omp.longTextCollapsed', { n: segments.length }) }}</span>
+    </button>
+    <template v-for="(segment, index) in segments" :key="index">
+      <!-- 正文段：净化后的 HTML 已在服务层过 DOMPurify，这里只做展示。
+           首/末段才做首尾 margin 归零——段与段之间（文字↔代码块）要留自然间距，
+           每段都归零会把两者之间的间隔一起吃掉。
+           is-caret 只挂在最后一段且正在流式输出时：光标要落在**文字末尾**，
+           挂在代码块后面会变成「代码块在打字」，语义是错的。
+           折叠态下正文整棵不渲染（v-if，非 v-show）：几百行 HTML 的解析与建树
+           是这类消息的主要开销，不该在收起时照付。 -->
+      <div
+        v-if="segment.kind === 'html' && !(isLong && effectiveCollapsed)"
+        class="message-prose"
+        :class="{
+          'is-first': index === 0,
+          'is-last': index === segments.length - 1,
+          'is-caret': props.streaming && index === segments.length - 1,
+        }"
+        v-html="segment.html"
+      />
+      <MarkdownCodeBlock v-if="segment.kind === 'code' && !(isLong && effectiveCollapsed)" :block="segment" />
+    </template>
+    <!-- 展开态的收起入口：长内容一旦铺开，用户需要一个不滚动就能折回去的抓手 -->
+    <button
+      v-if="isLong && !effectiveCollapsed"
+      type="button"
+      class="long-text-toggle is-collapse"
+      :aria-expanded="true"
+      @click.stop="toggleCollapsed"
+    >
+      <MyIcon name="ArrowDown" />
+      <span>{{ t('omp.longTextCollapse') }}</span>
+    </button>
+  </div>
+</template>
+
+<style scoped lang="scss">
+/* 助手正文排版：纯文本流观感（对齐 ZCode transcript），宽松行距 + 克制的块级元素样式。
+ * 数值口径取自 ZCode 实测（app.asar 内 renderer chunk）：
+ *   正文 text-ui-base 14px / leading-[1.75] / tracking-wide
+ *   标题 mt-6 mb-4，行内代码 12px，代码块 my-4，引用 my-4 pl-3，列表 my-3 pl-5 */
+.message-markdown {
+  font-size: $fs-md;
+  line-height: 1.75;
+  /* ZCode 正文带 tracking-wide：13px 中文不加字距会显挤，14px 配 0.025em 才够松 */
+  letter-spacing: 0.025em;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+/* 流式光标：挂在**最后一个块级子元素**内部，而不是容器上。
+ * 容器的子节点是 markdown 出来的块级元素（<p> / <ul> / <pre>…），::after 若作为
+ * 容器的子盒排在块级兄弟之后，会被匿名块盒包住——渲染成文字下方**另起一行**的
+ * 孤立光标，还多出一行高度。挂到 :last-child 内部才落在正文末尾。
+ * 必须经 :deep()：子节点是 v-html 出来的，不带本组件作用域属性，直接写
+ * `> :last-child` 会被编译成 `:last-child[data-v]` 而永远匹配不到。 */
+.message-prose.is-caret > :deep(*:last-child)::after {
+  content: '';
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-left: 2px;
+  vertical-align: text-bottom;
+  background: var(--accent);
+  animation: motion-blink 1s step-end infinite;
+}
+
+/* 正文段的所有块级规则都收在这里，不挂在 .message-markdown 上：
+ * 父组件的 :deep() 会一路伸进**后代**的 DOM，挂在 .message-markdown 上的
+ * :deep(pre) 会命中 MarkdownCodeBlock 内部的 <pre>/<code>。段与代码块是兄弟节点，
+ * 隔着这一层包裹就够不着了。段内是 v-html 出来的节点、不带本组件作用域属性，
+ * 所以每条规则仍要带 :deep()。 */
+.message-prose {
+  &.is-first :deep(> *:first-child) {
+    margin-top: 0;
+  }
+
+  &.is-last :deep(> *:last-child) {
+    margin-bottom: 0;
+  }
+
+  :deep(p) {
+    margin: 0 0 $space-3;
+  }
+
+  :deep(h1),
+  :deep(h2),
+  :deep(h3),
+  :deep(h4),
+  :deep(h5),
+  :deep(h6) {
+    margin: $space-6 0 $space-4;
+    font-weight: 600;
+    line-height: 1.4;
+    color: var(--text-primary);
+  }
+
+  :deep(h1) {
+    font-size: 1.3em;
+  }
+
+  :deep(h2) {
+    font-size: 1.15em;
+  }
+
+  :deep(h3),
+  :deep(h4),
+  :deep(h5),
+  :deep(h6) {
+    font-size: 1em;
+  }
+
+  :deep(ul),
+  :deep(ol) {
+    margin: 0 0 $space-3;
+    padding-left: $space-5;
+  }
+
+  :deep(li) {
+    margin: $space-1 0;
+  }
+
+  /* 行内代码：等宽 + 淡底小胶囊（ZCode 同款：只底色不描边） */
+  :deep(code) {
+    padding: 2px 6px;
+    border-radius: $radius-sm;
+    background: var(--bg-elevated);
+    font-family: $font-mono;
+    font-size: $fs-xs;
+    color: var(--text-primary);
+  }
+
+  /* 兜底：没被切段取走的 <pre>（引用 / 列表项里的缩进代码块）仍要有代码块观感。
+     code 要一并压掉 hljs 主题给的 overflow-x:auto，否则 pre 和 code 各有一层
+     横向滚动条——与 MarkdownCodeBlock 里的同名处理是同一个坑。 */
+  :deep(pre) {
+    margin: 0 0 $space-4;
+    padding: $space-3;
+    border: 1px solid var(--border-subtle);
+    border-radius: $radius-md;
+    background: #0d1117;
+    overflow-x: auto;
+    line-height: 1.6;
+
+    code {
+      display: block;
+      padding: 0;
+      border: none;
+      border-radius: 0;
+      background: transparent;
+      font-size: $fs-xs;
+      line-height: inherit;
+      color: #c9d1d9;
+      white-space: pre;
+      overflow: visible;
+    }
+  }
+
+  :deep(blockquote) {
+    margin: 0 0 $space-4;
+    padding: 0 0 0 $space-3;
+    border-left: 2px solid var(--border-strong);
+    color: var(--text-secondary);
+  }
+
+  :deep(table) {
+    margin: 0 0 $space-3;
+    border-collapse: collapse;
+    font-size: $fs-xs;
+    max-width: 100%;
+    display: block;
+    overflow-x: auto;
+
+    th,
+    td {
+      padding: $space-1 $space-2;
+      border: 1px solid var(--border-subtle);
+      text-align: left;
+      vertical-align: top;
+    }
+
+    th {
+      background: var(--bg-elevated);
+      font-weight: 600;
+      white-space: nowrap;
+    }
+  }
+
+  :deep(a) {
+    color: var(--accent);
+    text-decoration: none;
+
+    &:hover {
+      text-decoration: underline;
+    }
+  }
+
+  :deep(strong) {
+    font-weight: 600;
+  }
+
+  :deep(hr) {
+    margin: $space-3 0;
+    border: none;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  :deep(img) {
+    max-width: 100%;
+    border-radius: $radius-md;
+  }
+}
+
+/* 超长正文的折叠条：一行摘要 + 箭头，与 MarkdownCodeBlock 的标题栏同一视觉重量。
+   折叠态不是「内容消失了」——摘要行必须说清规模（n 段），
+   否则用户会以为这条回答本身就是这么短。 */
+.long-text-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: $space-1;
+  margin: 0 0 $space-3;
+  padding: 2px 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-sm;
+  background: var(--bg-surface);
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+  cursor: pointer;
+
+  &:hover {
+    color: var(--accent);
+    background: var(--bg-elevated);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  /* 展开态的收起按钮在正文末尾：靠下边距与正文拉开，不贴在最后一段后面 */
+  &.is-collapse {
+    margin: $space-3 0 0;
+  }
+}
+</style>

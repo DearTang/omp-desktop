@@ -1,0 +1,831 @@
+/**
+ * 侧栏（WorkbenchSidebar）三项行为：
+ * 1. 排序规则切换：按项目 / 按时间（时间视图打平并展示所属项目名）；
+ * 2. 项目拖拽排序：重排后写入持久化顺序；
+ * 3. 失败红点：进程不在册时仍按持久化记录展示失败状态与原因。
+ *
+ * 侧栏依赖 router / pinia / MyUI，按工作台测试的同一套挂载方式。
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createMemoryHistory, createRouter } from 'vue-router'
+import { enableAutoUnmount, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import ElementPlus from 'element-plus'
+import { i18n } from '@/languages'
+import { setupMyUII18n } from 'myui'
+import WorkbenchSidebar from '@/layouts/WorkbenchSidebar.vue'
+import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
+import { useOmpTasksStore } from '@/stores/modules/omp-tasks'
+import { markRunFailed, resetRunLogForTest } from '@/services/omp/session-run-log'
+import * as sessionRegistry from '@/services/omp/session-registry'
+
+/**
+ * 每个用例结束自动卸载组件：用例若因超时提前失败，末尾的手动 unmount 不会执行，
+ * 泄漏的组件（含挂载期发起的异步 loadTasks）会继续跑并污染后续用例——
+ * 表现为后续用例读到演示会话 `F:\demo` 而非自己 seed 的数据。
+ */
+enableAutoUnmount(afterEach)
+afterEach(() => vi.restoreAllMocks())
+
+// 侧栏会拉会话列表与做归档清理：桥接层统一给空实现，避免真实 IPC
+vi.mock('@/api/omp/bridge', async () => {
+  const mock = await import('@/api/omp/mock')
+  return {
+    isTauriRuntime: () => true,
+    invokeCommand: <T,>(cmd: string, args?: Record<string, unknown>) => mock.invokeMock<T>(cmd, args),
+    listenChannel: (channel: string, handler: (payload: Record<string, unknown>) => void) =>
+      mock.subscribeMock(channel, handler),
+    parseFrame: (line: string) => {
+      try {
+        return JSON.parse(line) as Record<string, unknown>
+      } catch {
+        return null
+      }
+    },
+  }
+})
+
+// 批量归档确认框直接放行（真实 MessageBox 在 happy-dom 里点不动；确认语义另由文案断言覆盖）
+const { confirmDialogMock } = vi.hoisted(() => ({ confirmDialogMock: vi.fn<(options: unknown) => Promise<boolean>>() }))
+vi.mock('@/components/MyUI', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/MyUI')>()
+  return { ...actual, confirmDialog: (options: unknown) => confirmDialogMock(options) }
+})
+
+setupMyUII18n(i18n)
+
+const emptyView = { render: () => null }
+
+/** 每个用例共用一个 pinia：seedTasks 写入的 store 必须就是挂载组件读到的那个 */
+let pinia: ReturnType<typeof createPinia>
+
+async function mountSidebar() {
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      { path: '/', redirect: '/workbench' },
+      { path: '/workbench', name: 'WorkbenchHome', component: emptyView },
+      { path: '/settings', name: 'Settings', component: emptyView },
+    ],
+  })
+  await router.push('/workbench')
+  await router.isReady()
+
+  const wrapper = mount(WorkbenchSidebar, {
+    global: { plugins: [router, i18n, ElementPlus, pinia] },
+    attachTo: document.body,
+  })
+  await flushPromises()
+  return { wrapper, router }
+}
+
+/**
+ * 直接往任务 store 里塞数据（侧栏渲染的唯一数据源）。
+ * 同时把 loadedAt 置为「刚加载过」，让侧栏 onMounted 的 loadTasks 提前返回——
+ * 否则 mock 桥接层会把演示会话覆盖进来，用例就测不到自己铺的数据了。
+ */
+function seedTasks(tasks: Array<{ id: string; title: string; cwd: string; modified: number }>) {
+  const tasksStore = useOmpTasksStore()
+  tasksStore.setTasks(
+    tasks.map((task) => ({
+      id: task.id,
+      title: task.title,
+      cwd: task.cwd,
+      file: `${task.cwd}\\${task.id}.jsonl`,
+      timestamp: '2026-09-21T10:00:00Z',
+      modified: task.modified,
+      size: 1024,
+    })),
+  )
+  tasksStore.loadedAt = Date.now()
+}
+
+beforeEach(() => {
+  pinia = createPinia()
+  setActivePinia(pinia)
+  resetRunLogForTest()
+  confirmDialogMock.mockReset()
+  confirmDialogMock.mockResolvedValue(true)
+})
+
+describe('侧栏排序规则', () => {
+  it('默认按项目分组：每个项目一个分组头', async () => {
+    seedTasks([
+      { id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 },
+      { id: 'b', title: '会话 B', cwd: 'F:\\proj2', modified: 200 },
+    ])
+    const { wrapper } = await mountSidebar()
+
+    expect(wrapper.findAll('.wb-group-title')).toHaveLength(2)
+    expect(wrapper.find('.wb-timeline').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('切到按时间：打平成一条列表，按最近执行排序，并标出所属项目', async () => {
+    seedTasks([
+      { id: 'old', title: '旧会话', cwd: 'F:\\proj1', modified: 100 },
+      { id: 'new', title: '新会话', cwd: 'F:\\proj2', modified: 900 },
+    ])
+    const { wrapper } = await mountSidebar()
+    const projectsStore = useOmpProjectsStore()
+
+    projectsStore.setSidebarView('time')
+    await flushPromises()
+
+    // 分组头消失，两条会话平铺
+    expect(wrapper.findAll('.wb-group-title')).toHaveLength(0)
+    const rows = wrapper.findAll('.wb-timeline .wb-task')
+    expect(rows).toHaveLength(2)
+
+    // 最近执行的排在前面
+    expect(rows[0].text()).toContain('新会话')
+    expect(rows[1].text()).toContain('旧会话')
+
+    // 时间视图下每条会话标出所属项目（目录名）
+    const labels = wrapper.findAll('.wb-timeline .wb-task-project').map((node) => node.text())
+    expect(labels).toEqual(['proj2', 'proj1'])
+    wrapper.unmount()
+  })
+
+  it('切回按项目后恢复分组展示', async () => {
+    seedTasks([{ id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 100 }])
+    const { wrapper } = await mountSidebar()
+    const projectsStore = useOmpProjectsStore()
+
+    projectsStore.setSidebarView('time')
+    await flushPromises()
+    projectsStore.setSidebarView('project')
+    await flushPromises()
+
+    expect(wrapper.findAll('.wb-group-title')).toHaveLength(1)
+    expect(wrapper.find('.wb-timeline').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('时间视图默认只铺前 8 条，可展开看全部（与分组视图同阈值）', async () => {
+    seedTasks(
+      Array.from({ length: 11 }, (_, index) => ({
+        id: `t${index}`,
+        title: `会话 ${index}`,
+        cwd: 'F:\\proj1',
+        // 序号越大越新，方便断言顺序
+        modified: 1000 - index,
+      })),
+    )
+    const { wrapper } = await mountSidebar()
+    useOmpProjectsStore().setSidebarView('time')
+    await flushPromises()
+
+    expect(wrapper.findAll('.wb-timeline .wb-task')).toHaveLength(8)
+
+    const more = wrapper.find('.wb-timeline .wb-group-more')
+    expect(more.text()).toContain('11')
+    await more.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.findAll('.wb-timeline .wb-task')).toHaveLength(11)
+    wrapper.unmount()
+  })
+})
+
+describe('项目排序持久化', () => {
+  it('按持久化顺序渲染分组', async () => {
+    seedTasks([
+      { id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 100 },
+      { id: 'b', title: '会话 B', cwd: 'F:\\proj2', modified: 200 },
+    ])
+    const projectsStore = useOmpProjectsStore()
+    projectsStore.setProjectOrder(['F:\\proj2', 'F:\\proj1'])
+
+    const { wrapper } = await mountSidebar()
+
+    const names = wrapper.findAll('.wb-group-name').map((node) => node.text())
+    expect(names).toEqual(['proj2', 'proj1'])
+    wrapper.unmount()
+  })
+
+  it('每个项目行渲染拖动手柄（handleProps 已展开到元素上）', async () => {
+    seedTasks([{ id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 100 }])
+
+    const { wrapper } = await mountSidebar()
+
+    const grip = wrapper.find('.wb-group-grip')
+    expect(grip.exists()).toBe(true)
+    // MyDraggableList 靠这个属性识别手柄（handle-only 模式下只有它能起拖）
+    expect(grip.attributes('data-my-drag-handle')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('拖动后写入持久化顺序（可见项重排合并回完整顺序）', async () => {
+    seedTasks([
+      { id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 100 },
+      { id: 'b', title: '会话 B', cwd: 'F:\\proj2', modified: 200 },
+    ])
+    const projectsStore = useOmpProjectsStore()
+    projectsStore.setProjectOrder(['F:\\proj1', 'F:\\proj2'])
+
+    const { wrapper } = await mountSidebar()
+    const list = wrapper.findComponent({ name: 'MyDraggableList' })
+    expect(list.exists()).toBe(true)
+
+    // 模拟组件拖完回传的新顺序：proj2 拖到 proj1 前面
+    list.vm.$emit('update:modelValue', [
+      { cwd: 'F:\\proj2' },
+      { cwd: 'F:\\proj1' },
+    ])
+    await flushPromises()
+
+    expect(projectsStore.projectOrder).toEqual(['F:\\proj2', 'F:\\proj1'])
+    wrapper.unmount()
+  })
+})
+
+describe('项目头：运行中会话数徽标', () => {
+  it('按会话实例运行数展示徽标，排在会话总数左边', async () => {
+    seedTasks([
+      { id: 'a1', title: 'A 运行中', cwd: 'F:\\proj1', modified: 300 },
+      { id: 'a2', title: 'A 空闲', cwd: 'F:\\proj1', modified: 200 },
+      { id: 'b1', title: 'B 运行中', cwd: 'F:\\proj2', modified: 100 },
+    ])
+    vi.spyOn(sessionRegistry, 'isTaskAlive').mockImplementation((id: string) => id === 'a1' || id === 'b1')
+
+    const { wrapper } = await mountSidebar()
+
+    const badges = wrapper.findAll('.wb-group-running')
+    expect(badges).toHaveLength(2)
+    expect(badges.map((node) => node.text())).toEqual(['1', '1'])
+    // 呼吸点按会话实例存活点同一档动效（.is-pulse）
+    expect(badges[0].find('.wb-group-running-dot').classes()).toContain('is-pulse')
+    // 悬停说明写清是「该项目下正在运行」
+    expect(badges[0].attributes('title')).toContain('该项目有 1 个会话正在运行')
+
+    // 位置：徽标在会话总数左边（两者同属右侧读数区）
+    const metrics = wrapper.find('.wb-group-metrics')
+    const children = metrics.element.children
+    expect(children[0].classList.contains('wb-group-running')).toBe(true)
+    expect(children[1].classList.contains('wb-group-count')).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('没有会话在运行时不占位（徽标不出现）', async () => {
+    seedTasks([{ id: 'a1', title: 'A 空闲', cwd: 'F:\\proj1', modified: 300 }])
+    vi.spyOn(sessionRegistry, 'isTaskAlive').mockReturnValue(false)
+
+    const { wrapper } = await mountSidebar()
+
+    expect(wrapper.find('.wb-group-running').exists()).toBe(false)
+    // 会话总数照常展示
+    expect(wrapper.find('.wb-group-count').text()).toBe('1')
+    wrapper.unmount()
+  })
+})
+
+describe('失败红点（跨进程重启）', () => {
+  it('进程不在册时按持久化记录展示失败状态与原因', async () => {
+    seedTasks([{ id: 'task-failed', title: '失败会话', cwd: 'F:\\proj1', modified: 100 }])
+    markRunFailed('task-failed', 429, 'Rate limit reached')
+
+    const { wrapper } = await mountSidebar()
+
+    const dot = wrapper.find('.wb-run-dot')
+    expect(dot.exists()).toBe(true)
+    expect(dot.classes()).toContain('status-danger')
+    expect(dot.attributes('style')).toContain('--status-color: var(--danger)')
+
+    // 悬停说明带上原因与错误码
+    const html = wrapper.html()
+    expect(html).toContain('Rate limit reached')
+    expect(html).toContain('429')
+    wrapper.unmount()
+  })
+
+  it('没有运行记录的会话不展示右侧结果点', async () => {
+    seedTasks([{ id: 'task-clean', title: '干净会话', cwd: 'F:\\proj1', modified: 100 }])
+
+    const { wrapper } = await mountSidebar()
+
+    expect(wrapper.find('.wb-run-dot').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('超过保留期的失败不再展示红点', async () => {
+    seedTasks([{ id: 'task-old', title: '很久以前失败', cwd: 'F:\\proj1', modified: 100 }])
+    markRunFailed('task-old', 500, 'boom', Date.now() - 86_400_000 * 2)
+
+    const { wrapper } = await mountSidebar()
+
+    expect(wrapper.find('.wb-run-dot').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('用户看过之后红点消失（不再重复提醒已处理的失败）', async () => {
+    seedTasks([{ id: 'task-failed', title: '失败会话', cwd: 'F:\\proj1', modified: 100 }])
+    markRunFailed('task-failed', 429, 'Rate limit reached')
+
+    const { wrapper } = await mountSidebar()
+    expect(wrapper.find('.wb-run-dot').exists()).toBe(true)
+
+    // 用户点进会话看过（进入即打点）
+    sessionRegistry.acknowledgeTaskFailure('task-failed')
+    await flushPromises()
+
+    expect(wrapper.find('.wb-run-dot').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('看过之后又失败一次：红点重新亮起', async () => {
+    seedTasks([{ id: 'task-failed', title: '失败会话', cwd: 'F:\\proj1', modified: 100 }])
+    const first = Date.now()
+    markRunFailed('task-failed', 500, 'boom', first)
+
+    const { wrapper } = await mountSidebar()
+    sessionRegistry.acknowledgeTaskFailure('task-failed')
+    await flushPromises()
+    expect(wrapper.find('.wb-run-dot').exists()).toBe(false)
+
+    // 同一会话后来又失败一次（时刻更晚）
+    markRunFailed('task-failed', 500, 'boom again', first + 1000)
+    await flushPromises()
+
+    expect(wrapper.find('.wb-run-dot').exists()).toBe(true)
+    wrapper.unmount()
+  })
+})
+
+describe('会话全部归档：项目保留在侧栏（归档项目是用户的显式决定）', () => {
+  it('全部会话归档后分组仍在，给出空态提示与回收站入口', async () => {
+    seedTasks([
+      { id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 },
+      { id: 'b', title: '会话 B', cwd: 'F:\\proj2', modified: 200 },
+    ])
+    const projectsStore = useOmpProjectsStore()
+    projectsStore.archiveSession({ id: 'a', title: '会话 A', cwd: 'F:\\proj1', file: 'F:\\proj1\\a.jsonl' })
+
+    const { wrapper } = await mountSidebar()
+
+    // proj1 的会话全归档：分组头仍在（提示 + 回收站入口），proj2 不受影响
+    expect(wrapper.findAll('.wb-group-title')).toHaveLength(2)
+    const empty = wrapper.find('.wb-group-empty')
+    expect(empty.exists()).toBe(true)
+    expect(empty.text()).toContain('全部会话已归档')
+    expect(wrapper.find('.wb-group-empty-link').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('显式归档项目后分组才消失', async () => {
+    seedTasks([{ id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 }])
+    const projectsStore = useOmpProjectsStore()
+    // 归档项目（扫盘经桥接 mock，demo 会话的 cwd 不同不会被连坐；传入列表兜底）
+    await projectsStore.archiveProject('F:\\proj1', [
+      { id: 'a', title: '会话 A', cwd: 'F:\\proj1', file: 'F:\\proj1\\a.jsonl' },
+    ])
+
+    const { wrapper } = await mountSidebar()
+
+    expect(wrapper.findAll('.wb-group-title')).toHaveLength(0)
+    wrapper.unmount()
+  })
+})
+
+describe('单会话归档 busy 守卫', () => {
+  it('确认框期间从空闲变为 busy 时，确认后复查并放弃归档', async () => {
+    seedTasks([{ id: 'task', title: '会话', cwd: 'F:\\proj1', modified: 100 }])
+    const busySpy = vi
+      .spyOn(sessionRegistry, 'isTaskBusy')
+      .mockReturnValueOnce(false)
+      .mockReturnValue(true)
+    const projectsStore = useOmpProjectsStore()
+    const { wrapper } = await mountSidebar()
+
+    const dropdown = wrapper
+      .findAllComponents({ name: 'MyDropdown' })
+      .find((candidate) =>
+        ((candidate.props('items') as Array<{ command?: string }>) ?? []).some((item) => item.command === 'archive'),
+      )
+    expect(dropdown).toBeDefined()
+    dropdown!.vm.$emit('command', { command: 'archive', label: '归档会话' })
+    await flushPromises()
+
+    expect(confirmDialogMock).toHaveBeenCalledTimes(1)
+    expect(busySpy).toHaveBeenCalledTimes(2)
+    expect(projectsStore.isSessionArchived('task')).toBe(false)
+  })
+})
+
+describe('批量归档：项目右键进入选择态', () => {
+  /** 找到项目行的下拉（items 里有 batchArchive 命令；会话行菜单没有） */
+  function findProjectDropdown(wrapper: VueWrapper) {
+    return wrapper
+      .findAllComponents({ name: 'MyDropdown' })
+      .find((dropdown) =>
+        ((dropdown.props('items') as Array<{ command?: string }>) ?? []).some((item) => item.command === 'batchArchive'),
+      )
+  }
+
+  it('勾选 → 确认 → 批量归档；Esc 退出选择态', async () => {
+    seedTasks([
+      { id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 },
+      { id: 'b', title: '会话 B', cwd: 'F:\\proj1', modified: 200 },
+      { id: 'c', title: '会话 C', cwd: 'F:\\proj2', modified: 100 },
+    ])
+    const projectsStore = useOmpProjectsStore()
+    const { wrapper } = await mountSidebar()
+
+    // 右键菜单命令「批量归档会话」（模拟 MyDropdown 的 command 事件）
+    const dropdown = findProjectDropdown(wrapper)
+    expect(dropdown).toBeDefined()
+    dropdown!.vm.$emit('command', { command: 'batchArchive', label: '批量归档会话…' })
+    await flushPromises()
+
+    // 选择态：操作条出现，proj1 的两行带选框（proj2 不带）
+    expect(wrapper.find('.wb-batch').exists()).toBe(true)
+    expect(wrapper.findAll('.wb-task-check')).toHaveLength(2)
+
+    /**
+     * 自适应结构：侧栏固定 210px，「取消 + 归档所选」两个中文按钮加计数放不进一行。
+     * 回归现场：操作条原先是单行 flex + 一个 flex:1 占位，「归档所选」被顶出右边框。
+     * 现在两个按钮包在 .wb-batch-actions 里（靠右、不收缩），容器允许换行。
+     */
+    const batchBar = wrapper.find('.wb-batch')
+    expect(batchBar.find('.wb-batch-actions').exists()).toBe(true)
+    expect(batchBar.find('.wb-batch-flex').exists()).toBe(false)
+    // 动作组必须包住「取消 / 归档所选」两个按钮，换行时整组一起落行
+    const batchButtons = batchBar.findAll('.wb-batch-actions button')
+    expect(batchButtons).toHaveLength(2)
+    expect(batchButtons[0].text()).toBe('取消')
+    expect(batchButtons[1].text()).toContain('归档所选')
+
+    // 点行 = 勾选（不再打开会话），计数联动
+    await wrapper.findAll('.wb-task')[0].trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.wb-batch-count').text()).toContain('1')
+    await wrapper.findAll('.wb-task')[1].trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.wb-batch-count').text()).toContain('2')
+
+    // 确认：两个会话进回收站，proj2 不受影响，选择态退出
+    const confirmButton = wrapper.findAll('.wb-batch button').at(-1)
+    expect(confirmButton!.text()).toContain('归档所选')
+    await confirmButton!.trigger('click')
+    await flushPromises()
+
+    expect(projectsStore.isSessionArchived('a')).toBe(true)
+    expect(projectsStore.isSessionArchived('b')).toBe(true)
+    expect(projectsStore.isSessionArchived('c')).toBe(false)
+    expect(wrapper.find('.wb-batch').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('时间视图复用同一选择态：置顶操作条与项目视图同构', async () => {
+    seedTasks([
+      { id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 },
+      { id: 'b', title: '会话 B', cwd: 'F:\\proj1', modified: 200 },
+    ])
+    const projectsStore = useOmpProjectsStore()
+    const { wrapper } = await mountSidebar()
+
+    // 选择态从项目视图进入，切到时间视图后由置顶的第二处操作条接管（两处模板必须同步改）
+    findProjectDropdown(wrapper)!.vm.$emit('command', { command: 'batchArchive', label: '批量归档会话…' })
+    await flushPromises()
+    projectsStore.setSidebarView('time')
+    await flushPromises()
+
+    const batchBar = wrapper.find('.wb-batch--timeline')
+    expect(batchBar.exists()).toBe(true)
+    expect(batchBar.find('.wb-batch-actions').exists()).toBe(true)
+    expect(batchBar.find('.wb-batch-flex').exists()).toBe(false)
+    const batchButtons = batchBar.findAll('.wb-batch-actions button')
+    expect(batchButtons).toHaveLength(2)
+    expect(batchButtons[0].text()).toBe('取消')
+    expect(batchButtons[1].text()).toContain('归档所选')
+  })
+
+  it('Esc 退出选择态且不归档任何会话', async () => {
+    seedTasks([{ id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 }])
+    const projectsStore = useOmpProjectsStore()
+    const { wrapper } = await mountSidebar()
+
+    findProjectDropdown(wrapper)!.vm.$emit('command', { command: 'batchArchive', label: '批量归档会话…' })
+    await flushPromises()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await flushPromises()
+
+    expect(wrapper.find('.wb-batch').exists()).toBe(false)
+    expect(projectsStore.isSessionArchived('a')).toBe(false)
+    wrapper.unmount()
+  })
+})
+
+describe('批量归档：运行中的会话不可选', () => {
+  function enterBatch(wrapper: VueWrapper) {
+    wrapper
+      .findAllComponents({ name: 'MyDropdown' })
+      .find((dropdown) =>
+        ((dropdown.props('items') as Array<{ command?: string }>) ?? []).some((item) => item.command === 'batchArchive'),
+      )!
+      .vm.$emit('command', { command: 'batchArchive', label: '批量归档会话…' })
+    return flushPromises()
+  }
+
+  it('点运行中的会话勾不上；非运行中的照常勾选', async () => {
+    seedTasks([
+      { id: 'busy', title: '运行中', cwd: 'F:\\proj1', modified: 300 },
+      { id: 'idle', title: '空闲', cwd: 'F:\\proj1', modified: 200 },
+    ])
+    vi.spyOn(sessionRegistry, 'isTaskBusy').mockImplementation((id: string) => id === 'busy')
+    const { wrapper } = await mountSidebar()
+    await enterBatch(wrapper)
+
+    // 运行中的那行点不动
+    await wrapper.findAll('.wb-task')[0].trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.wb-batch-count').text()).toContain('0')
+
+    // 空闲的照常勾上
+    await wrapper.findAll('.wb-task')[1].trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.wb-batch-count').text()).toContain('1')
+    wrapper.unmount()
+  })
+
+  it('全选只选非运行中的会话，并明示被排除的数量', async () => {
+    seedTasks([
+      { id: 'busy1', title: '运行中 1', cwd: 'F:\\proj1', modified: 300 },
+      { id: 'busy2', title: '运行中 2', cwd: 'F:\\proj1', modified: 250 },
+      { id: 'idle', title: '空闲', cwd: 'F:\\proj1', modified: 200 },
+    ])
+    vi.spyOn(sessionRegistry, 'isTaskBusy').mockImplementation((id: string) => id.startsWith('busy'))
+    const { wrapper } = await mountSidebar()
+    await enterBatch(wrapper)
+
+    // 分母是「可选数」：3 条里只有 1 条能选
+    expect(wrapper.find('.wb-batch-count').text()).toContain('0 / 1')
+    expect(wrapper.find('.wb-batch-running').text()).toContain('2')
+
+    await wrapper.find('.wb-batch input[type="checkbox"], .wb-batch .el-checkbox').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.wb-batch-count').text()).toContain('1 / 1')
+    wrapper.unmount()
+  })
+
+  it('全部会话都在运行时不给出可勾选项', async () => {
+    seedTasks([
+      { id: 'busy1', title: '运行中 1', cwd: 'F:\\proj1', modified: 300 },
+      { id: 'busy2', title: '运行中 2', cwd: 'F:\\proj1', modified: 200 },
+    ])
+    vi.spyOn(sessionRegistry, 'isTaskBusy').mockReturnValue(true)
+    const projectsStore = useOmpProjectsStore()
+    const { wrapper } = await mountSidebar()
+    await enterBatch(wrapper)
+
+    expect(wrapper.find('.wb-batch-count').text()).toContain('0 / 0')
+    const confirmButton = wrapper.findAll('.wb-batch button').at(-1)
+    await confirmButton!.trigger('click')
+    await flushPromises()
+
+    expect(confirmDialogMock).not.toHaveBeenCalled()
+    expect(projectsStore.isSessionArchived('busy1')).toBe(false)
+    expect(projectsStore.isSessionArchived('busy2')).toBe(false)
+    wrapper.unmount()
+  })
+})
+
+describe('定位当前会话', () => {
+  /**
+   * 真实故障现场：项目下有几十个会话，分组默认只铺前 8 条（GROUP_PREVIEW），
+   * 当前会话排在后面时「定位」必须做三件事——切回按项目、展开分组、展开「显示更多」，
+   * 最后滚到那一行。只做前两件（或展开后没等一帧）在界面上的表现就是「点了没反应」。
+   */
+  it('会话被折叠在「显示更多」之后：定位要展开并滚动到该行', async () => {
+    seedTasks(
+      Array.from({ length: 30 }, (_, index) => ({
+        id: `s${index}`,
+        title: `会话 ${index}`,
+        cwd: 'F:\\proj1',
+        modified: 1000 - index,
+      })),
+    )
+    const { wrapper, router } = await mountSidebar()
+    await router.push({ path: '/workbench', query: { task: 's27', cwd: 'F:\\proj1' } })
+    await flushPromises()
+
+    // happy-dom 不实现布局，scrollIntoView 也不存在：记录调用目标
+    const scrolled: string[] = []
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+      value: function (this: HTMLElement) {
+        scrolled.push(this.id)
+      },
+      configurable: true,
+      writable: true,
+    })
+
+    // 折叠前：第 27 条不在 DOM 里
+    expect(wrapper.find('#wb-task-s27').exists()).toBe(false)
+
+    const locate = wrapper
+      .findAll('.wb-view .wb-tool-btn')
+      .find((node) => node.attributes('aria-label') === '定位当前会话')
+    expect(locate).toBeDefined()
+    await locate!.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('#wb-task-s27').exists()).toBe(true)
+    expect(scrolled).toContain('wb-task-s27')
+
+    wrapper.unmount()
+  })
+
+  it('时间视图下定位：不切换视图，展开「显示更多」后滚动', async () => {
+    seedTasks(
+      Array.from({ length: 20 }, (_, index) => ({
+        id: `t${index}`,
+        title: `会话 ${index}`,
+        cwd: 'F:\\proj1',
+        modified: 1000 - index,
+      })),
+    )
+    const { wrapper, router } = await mountSidebar()
+    await router.push({ path: '/workbench', query: { task: 't15' } })
+    await flushPromises()
+    useOmpProjectsStore().setSidebarView('time')
+    await flushPromises()
+
+    const scrolled: string[] = []
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+      value: function (this: HTMLElement) {
+        scrolled.push(this.id)
+      },
+      configurable: true,
+      writable: true,
+    })
+
+    // 时间视图同样只铺前 8 条：第 15 条要等「显示更多」才出现
+    expect(wrapper.findAll('.wb-timeline .wb-task')).toHaveLength(8)
+
+    const locate = wrapper
+      .findAll('.wb-view .wb-tool-btn')
+      .find((node) => node.attributes('aria-label') === '定位当前会话')
+    await locate!.trigger('click')
+    await flushPromises()
+
+    // 视图不动：为了找一行把整个侧栏重排是更大的干扰
+    expect(useOmpProjectsStore().sidebarView).toBe('time')
+    expect(wrapper.findAll('.wb-timeline .wb-task')).toHaveLength(20)
+    expect(scrolled).toContain('wb-task-t15')
+    wrapper.unmount()
+  })
+
+  it('折叠的项目分组：定位要展开它再滚动', async () => {
+    seedTasks([{ id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 }])
+    const { wrapper, router } = await mountSidebar()
+    await router.push({ path: '/workbench', query: { task: 'a' } })
+    await flushPromises()
+    const projectsStore = useOmpProjectsStore()
+    projectsStore.toggleGroupCollapsed('F:\\proj1')
+    await flushPromises()
+    expect(wrapper.find('#wb-task-a').exists()).toBe(false)
+
+    const scrolled: string[] = []
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+      value: function (this: HTMLElement) {
+        scrolled.push(this.id)
+      },
+      configurable: true,
+      writable: true,
+    })
+
+    const locate = wrapper
+      .findAll('.wb-view .wb-tool-btn')
+      .find((node) => node.attributes('aria-label') === '定位当前会话')
+    await locate!.trigger('click')
+    await flushPromises()
+
+    expect(projectsStore.isGroupCollapsed('F:\\proj1')).toBe(false)
+    expect(scrolled).toContain('wb-task-a')
+    wrapper.unmount()
+  })
+})
+
+describe('侧栏项目分组批量折叠', () => {
+  /**
+   * 批量折叠按钮：按 aria-label 定位而非位置——同一行左侧还有刷新按钮，
+   * 取第一个 `.wb-tool-btn` 会拿到刷新。视图切换/空列表下按钮不存在时返回 undefined。
+   */
+  function foldAllButton(wrapper: VueWrapper) {
+    return wrapper
+      .findAll('.wb-view .wb-tool-btn')
+      .find((node) => ['全部收起', '全部展开'].includes(node.attributes('aria-label') ?? ''))
+  }
+
+  function sessionRows(wrapper: VueWrapper) {
+    return wrapper.findAll('.wb-group-panel .wb-task')
+  }
+
+  it('一键收起全部项目分组，再按一次全部展开', async () => {
+    seedTasks([
+      { id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 },
+      { id: 'b', title: '会话 B', cwd: 'F:\\proj2', modified: 200 },
+      { id: 'c', title: '会话 C', cwd: 'F:\\proj3', modified: 100 },
+    ])
+    const { wrapper } = await mountSidebar()
+    const projectsStore = useOmpProjectsStore()
+
+    expect(sessionRows(wrapper)).toHaveLength(3)
+    const button = foldAllButton(wrapper)
+    expect(button?.attributes('aria-label')).toBe('全部收起')
+
+    await button!.trigger('click')
+    await flushPromises()
+
+    // 三个分组头都还在，会话行全部收进折叠态
+    expect(wrapper.findAll('.wb-group-title')).toHaveLength(3)
+    expect(sessionRows(wrapper)).toHaveLength(0)
+    expect(projectsStore.isGroupCollapsed('F:\\proj1')).toBe(true)
+    expect(projectsStore.isGroupCollapsed('F:\\proj2')).toBe(true)
+    expect(projectsStore.isGroupCollapsed('F:\\proj3')).toBe(true)
+
+    // 同一枚按钮自切换成「全部展开」
+    expect(foldAllButton(wrapper)?.attributes('aria-label')).toBe('全部展开')
+    await foldAllButton(wrapper)!.trigger('click')
+    await flushPromises()
+
+    expect(sessionRows(wrapper)).toHaveLength(3)
+    expect(projectsStore.isGroupCollapsed('F:\\proj1')).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('部分收起时按钮仍显示「全部收起」，一次补齐所有分组', async () => {
+    seedTasks([
+      { id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 },
+      { id: 'b', title: '会话 B', cwd: 'F:\\proj2', modified: 200 },
+    ])
+    const projectsStore = useOmpProjectsStore()
+    // 用户只手动折了 proj1
+    projectsStore.toggleGroupCollapsed('F:\\proj1')
+    const { wrapper } = await mountSidebar()
+
+    expect(sessionRows(wrapper)).toHaveLength(1)
+    expect(foldAllButton(wrapper)?.attributes('aria-label')).toBe('全部收起')
+
+    await foldAllButton(wrapper)!.trigger('click')
+    await flushPromises()
+
+    expect(sessionRows(wrapper)).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('单组折叠不影响按钮语义：全折后按钮变「全部展开」', async () => {
+    seedTasks([{ id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 }])
+    const projectsStore = useOmpProjectsStore()
+    const { wrapper } = await mountSidebar()
+
+    await wrapper.find('.wb-group-title').trigger('click')
+    await flushPromises()
+
+    expect(sessionRows(wrapper)).toHaveLength(0)
+    expect(foldAllButton(wrapper)?.attributes('aria-label')).toBe('全部展开')
+    wrapper.unmount()
+  })
+
+  it('按时间视图没有分组可折，按钮不出现', async () => {
+    seedTasks([
+      { id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 },
+      { id: 'b', title: '会话 B', cwd: 'F:\\proj2', modified: 200 },
+    ])
+    const projectsStore = useOmpProjectsStore()
+    const { wrapper } = await mountSidebar()
+
+    expect(foldAllButton(wrapper)).toBeDefined()
+
+    projectsStore.setSidebarView('time')
+    await flushPromises()
+
+    expect(foldAllButton(wrapper)).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('没有项目时不出现按钮（空列表的 every() 恒真会把状态说反）', async () => {
+    seedTasks([])
+    const { wrapper } = await mountSidebar()
+
+    expect(foldAllButton(wrapper)).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('批量折叠后切到按时间，会话仍完整列出（折叠不参与时间视图派生）', async () => {
+    seedTasks([
+      { id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 },
+      { id: 'b', title: '会话 B', cwd: 'F:\\proj2', modified: 200 },
+    ])
+    const projectsStore = useOmpProjectsStore()
+    const { wrapper } = await mountSidebar()
+
+    await foldAllButton(wrapper)!.trigger('click')
+    await flushPromises()
+    projectsStore.setSidebarView('time')
+    await flushPromises()
+
+    expect(wrapper.findAll('.wb-timeline .wb-task')).toHaveLength(2)
+    wrapper.unmount()
+  })
+})

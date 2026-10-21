@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="960" viewBox="0 0 720 960" role="img" aria-labelledby="title desc">
+  <title id="title">MyUI 竖版媒体示例</title>
+  <desc id="desc">紫蓝渐变背景上的抽象几何海报。</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#251747"/>
+      <stop offset="0.55" stop-color="#5058a8"/>
+      <stop offset="1" stop-color="#40a99b"/>
+    </linearGradient>
+    <linearGradient id="ring" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#f0c7ff"/>
+      <stop offset="1" stop-color="#9ff4e4"/>
+    </linearGradient>
+  </defs>
+  <rect width="720" height="960" rx="36" fill="url(#bg)"/>
+  <circle cx="360" cy="388" r="225" fill="none" stroke="url(#ring)" stroke-width="42" opacity=".88"/>
+  <circle cx="360" cy="388" r="132" fill="#171b39" opacity=".72"/>
+  <path d="M225 605 495 335M205 370l310 310" stroke="#fff" stroke-width="22" stroke-linecap="round" opacity=".18"/>
+  <g fill="#f7fbff" font-family="system-ui, sans-serif" text-anchor="middle">
+    <text x="360" y="380" font-size="68" font-weight="750">MyUI</text>
+    <text x="360" y="438" font-size="28" opacity=".76">MEDIA PREVIEW</text>
+    <text x="360" y="790" font-size="44" font-weight="650">Stable local SVG</text>
+    <text x="360" y="838" font-size="25" opacity=".72">No external image request</text>
+  </g>
+</svg>

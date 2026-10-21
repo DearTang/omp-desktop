@@ -1,0 +1,263 @@
+/**
+ * 通用配额协议的纯函数契约测试。
+ *
+ * 这层是托盘 / 悬浮球 / 悬浮面板 / 自动切换四处的共同口径来源，
+ * 一旦这里漂移，界面之间就会各说各话（面板说 70% 黄、球说 70% 绿）。
+ */
+import { describe, expect, it } from 'vitest'
+import {
+  canResetWindow,
+  metricDrained,
+  metricLabel,
+  metricPercent,
+  metricValueText,
+  primaryMetric,
+  ringMetrics,
+  snapshotDrained,
+  snapshotTitle,
+  sortMetrics,
+  suggestQuotaPreset,
+  tightestMetric,
+  usageTone,
+  windowLabel,
+} from '@/utils/quota'
+import type { QuotaMetric, QuotaSnapshot } from '@/api/omp/types'
+
+function metric(partial: Partial<QuotaMetric> & { key: string }): QuotaMetric {
+  return {
+    kind: 'percent',
+    window: 'none',
+    label: '',
+    unit: '',
+    usedPercent: null,
+    used: null,
+    total: null,
+    remaining: null,
+    resetsAt: '',
+    ...partial,
+  }
+}
+
+function snapshot(metrics: QuotaMetric[]): QuotaSnapshot {
+  return {
+    providerId: 'zhipu',
+    providerName: '智谱 GLM',
+    planName: 'Coding Plan',
+    accountLabel: '',
+    metrics,
+    fetchedAt: '2026-01-02T03:04:05.000Z',
+  }
+}
+
+describe('metricPercent', () => {
+  it('直给的 usedPercent 是唯一真源，不再从 used/total 二次推算', () => {
+    // 故意让 used/total 推出来是 50，直给 37：必须以直给的为准
+    const m = metric({ key: 'a', usedPercent: 37, used: 50, total: 100 })
+    expect(metricPercent(m)).toBe(37)
+  })
+
+  it('缺 usedPercent 时才回落到 used/total', () => {
+    expect(metricPercent(metric({ key: 'a', used: 88, total: 100 }))).toBe(88)
+  })
+
+  it('total<=0 与 NaN 都当作「没有比值」', () => {
+    expect(metricPercent(metric({ key: 'a', used: 5, total: 0 }))).toBeNull()
+    expect(metricPercent(metric({ key: 'a', usedPercent: Number.NaN }))).toBeNull()
+    expect(metricPercent(metric({ key: 'a', usedPercent: Number.POSITIVE_INFINITY }))).toBeNull()
+    expect(metricPercent(null)).toBeNull()
+  })
+
+  it('百分比夹在 0–100', () => {
+    expect(metricPercent(metric({ key: 'a', usedPercent: 140 }))).toBe(100)
+    expect(metricPercent(metric({ key: 'a', usedPercent: -5 }))).toBe(0)
+  })
+})
+
+describe('档位排序与选取', () => {
+  const mixed = [
+    metric({ key: 'balance', kind: 'amount', window: 'none', remaining: 12.5, unit: 'USD' }),
+    metric({ key: 'month', window: 'month', usedPercent: 60 }),
+    metric({ key: 'week', window: 'week', usedPercent: 88 }),
+    metric({ key: 'fiveHour', window: 'fiveHour', kind: 'count', unit: '次', used: 37, total: 100 }),
+  ]
+
+  it('按 5小时 → 每周 → 每月 → 无周期 排序，占比档优先于余额档', () => {
+    expect(sortMetrics(mixed).map((m) => m.key)).toEqual(['fiveHour', 'week', 'month', 'balance'])
+  })
+
+  it('不改动入参数组', () => {
+    const input = [...mixed]
+    sortMetrics(input)
+    expect(input.map((m) => m.key)).toEqual(['balance', 'month', 'week', 'fiveHour'])
+  })
+
+  it('悬浮球双环只取有比值的前两档，余额档不参与', () => {
+    const onlyBalance = [mixed[0]]
+    expect(ringMetrics(snapshot(onlyBalance))).toEqual([])
+    expect(ringMetrics(snapshot(mixed)).map((m) => m.key)).toEqual(['fiveHour', 'week'])
+  })
+
+  it('只有一档时只出一个环，不补位', () => {
+    const one = snapshot([mixed[2]])
+    expect(ringMetrics(one).map((m) => m.key)).toEqual(['week'])
+    expect(primaryMetric(one)?.key).toBe('week')
+  })
+
+  it('主档位取时间窗最靠前且有比值的那档', () => {
+    expect(primaryMetric(snapshot(mixed))?.key).toBe('fiveHour')
+    // 纯余额快照没有「主档位」：绝对量画不成环，明确不参与
+    expect(primaryMetric(snapshot([mixed[0]]))).toBeNull()
+  })
+
+  it('最紧张的一档按占比取最大；全无占比时退化为第一个有余额的', () => {
+    expect(tightestMetric(snapshot(mixed))?.key).toBe('week')
+    expect(tightestMetric(snapshot([mixed[0]]))?.key).toBe('balance')
+    expect(tightestMetric(snapshot([]))).toBeNull()
+    expect(tightestMetric(null)).toBeNull()
+  })
+})
+
+describe('耗尽判定', () => {
+  it('占比打满即耗尽', () => {
+    expect(metricDrained(metric({ key: 'a', usedPercent: 100 }))).toBe(true)
+    expect(metricDrained(metric({ key: 'a', usedPercent: 99.9 }))).toBe(false)
+  })
+
+  it('余额类剩余为 0 即耗尽，剩余为 null 不会误判', () => {
+    expect(metricDrained(metric({ key: 'a', kind: 'amount', remaining: 0 }))).toBe(true)
+    expect(metricDrained(metric({ key: 'a', kind: 'amount', remaining: 0.01 }))).toBe(false)
+    expect(metricDrained(metric({ key: 'a', kind: 'amount' }))).toBe(false)
+  })
+
+  it('快照任一档耗尽即整档耗尽；空快照不算', () => {
+    expect(snapshotDrained(snapshot([metric({ key: 'a', usedPercent: 10 }), metric({ key: 'b', usedPercent: 100 })]))).toBe(true)
+    expect(snapshotDrained(snapshot([metric({ key: 'a', usedPercent: 10 })]))).toBe(false)
+    expect(snapshotDrained(snapshot([]))).toBe(false)
+    expect(snapshotDrained(null)).toBe(false)
+  })
+
+  it('used>=total 的次数档在归一化后同样判为耗尽', () => {
+    expect(snapshotDrained(snapshot([metric({ key: 'a', kind: 'count', used: 100, total: 100 })]))).toBe(true)
+  })
+})
+
+describe('值文案与配色', () => {
+  it('有比值走百分比；次数类额外给出分子分母', () => {
+    expect(metricValueText(metric({ key: 'a', window: 'week', usedPercent: 88.4 }))).toBe('已用 88%')
+    expect(
+      metricValueText(metric({ key: 'a', window: 'fiveHour', kind: 'count', unit: '次', used: 37, total: 100 })),
+    ).toBe('已用 37%（37/100 次）')
+  })
+
+  it('无比值走剩余量 + 单位', () => {
+    expect(metricValueText(metric({ key: 'a', kind: 'amount', remaining: 12.5, unit: 'USD' }))).toBe('剩余 12.50 USD')
+    expect(metricValueText(metric({ key: 'a', kind: 'credits', remaining: 3000, unit: '积分' }))).toBe('剩余 3,000 积分')
+    expect(metricValueText(metric({ key: 'a', kind: 'amount', remaining: 3 }))).toBe('剩余 3')
+  })
+
+  it('只给 used 时退回已用文案；全空给占位符', () => {
+    expect(metricValueText(metric({ key: 'a', used: 42, unit: '次' }))).toBe('已用 42 次')
+    expect(metricValueText(metric({ key: 'a' }))).toBe('—')
+    expect(metricValueText(null)).toBe('—')
+  })
+
+  /**
+   * 剩余量口径（设置项 quotaDisplayMode = 'remaining'）：
+   * 占比档换算成剩余百分比，次数类补绝对剩余量；缺省口径必须仍是「已用」——
+   * 面板/球/托盘三处共用同一函数，默认值一改三处全变。
+   */
+  it('剩余量口径：占比档换算成剩余百分比，两端不越界', () => {
+    expect(metricValueText(metric({ key: 'a', window: 'week', usedPercent: 36.4 }), 'remaining')).toBe('剩余 64%')
+    expect(metricValueText(metric({ key: 'a', window: 'week', usedPercent: 0 }), 'remaining')).toBe('剩余 100%')
+    expect(metricValueText(metric({ key: 'a', window: 'week', usedPercent: 100 }), 'remaining')).toBe('剩余 0%')
+    // 缺省仍是已用口径
+    expect(metricValueText(metric({ key: 'a', window: 'week', usedPercent: 36.4 }))).toBe('已用 36%')
+  })
+
+  it('剩余量口径：次数类补绝对剩余量，余额类两种口径文案一致', () => {
+    expect(
+      metricValueText(metric({ key: 'a', window: 'fiveHour', kind: 'count', unit: '次', used: 370, total: 1000 }), 'remaining'),
+    ).toBe('剩余 63%（630/1,000 次）')
+    // 余额 / 积分类没有「已用」可言，两种口径下都讲剩余
+    const money = metric({ key: 'a', kind: 'amount', remaining: 12.5, unit: 'USD' })
+    expect(metricValueText(money, 'remaining')).toBe('剩余 12.50 USD')
+    expect(metricValueText(money, 'used')).toBe('剩余 12.50 USD')
+  })
+
+  it('剩余量口径：有绝对剩余量时优先给绝对量（余额类最直观）', () => {
+    expect(metricValueText(metric({ key: 'a', kind: 'credits', remaining: 3000, unit: '积分' }), 'remaining')).toBe(
+      '剩余 3,000 积分',
+    )
+    // 全空仍是占位符
+    expect(metricValueText(metric({ key: 'a' }), 'remaining')).toBe('—')
+  })
+
+  it('颜色阈值与托盘一致：<70 绿 / 70–89 橙 / ≥90 红 / 无数据灰', () => {
+    expect(usageTone(0)).toBe('accent')
+    expect(usageTone(69.9)).toBe('accent')
+    expect(usageTone(70)).toBe('warning')
+    expect(usageTone(89.9)).toBe('warning')
+    expect(usageTone(90)).toBe('danger')
+    expect(usageTone(100)).toBe('danger')
+    expect(usageTone(null)).toBe('idle')
+  })
+
+  it('档位名：供应商给了 label 就用它，否则按时间窗回落', () => {
+    expect(windowLabel('fiveHour')).toBe('每5小时')
+    expect(windowLabel('none')).toBe('额度')
+    expect(metricLabel(metric({ key: 'a', label: '', window: 'week' }))).toBe('每周')
+    expect(metricLabel(metric({ key: 'a', label: '   ', window: 'month' }))).toBe('每月')
+    expect(metricLabel(metric({ key: 'a', label: ' 余额 ', window: 'none' }))).toBe('余额')
+  })
+
+  /**
+   * 重置额度的解锁门槛：只有「还有次数 + 能取到占比 + 占比达标」三条同时满足才放行。
+   * 取不到占比时宁可不放行——重置次数稀缺，不能因为数据缺失被当成用满而白扣。
+   */
+  it('重置按钮：仅用量达门槛且还有次数时放行', () => {
+    expect(canResetWindow(3, 90)).toBe(true)
+    expect(canResetWindow(3, 99.9)).toBe(true)
+    expect(canResetWindow(1, 100)).toBe(true)
+    // 用量未达门槛：还够用，重置是浪费次数
+    expect(canResetWindow(3, 89.9)).toBe(false)
+    expect(canResetWindow(3, 36)).toBe(false)
+    expect(canResetWindow(3, 0)).toBe(false)
+  })
+
+  it('重置按钮：没有次数或取不到占比时一律不放行', () => {
+    expect(canResetWindow(0, 100)).toBe(false)
+    expect(canResetWindow(0, null)).toBe(false)
+    // 数据缺失（该档占比取不到）：不判为「用满」，按钮保持灰调
+    expect(canResetWindow(3, null)).toBe(false)
+    expect(canResetWindow(3, undefined)).toBe(false)
+    expect(canResetWindow(3, Number.NaN)).toBe(false)
+  })
+
+  it('快照标题拼接', () => {
+    expect(snapshotTitle(snapshot([]))).toBe('智谱 GLM · Coding Plan')
+    expect(snapshotTitle({ ...snapshot([]), planName: '' })).toBe('智谱 GLM')
+    expect(snapshotTitle({ ...snapshot([]), providerName: '', planName: '' })).toBe('zhipu')
+  })
+})
+
+describe('suggestQuotaPreset 按域名预选查询模板', () => {
+  it('MiniMax 双区域名（含旧域名）识别为 minimax-coding-plan', () => {
+    expect(suggestQuotaPreset('https://api.minimaxi.com/v1')).toBe('minimax-coding-plan')
+    expect(suggestQuotaPreset('https://api.minimax.cn/anthropic')).toBe('minimax-coding-plan')
+    expect(suggestQuotaPreset('https://api.minimax.io/v1')).toBe('minimax-coding-plan')
+  })
+
+  it('智谱国内（含子域）与国际站识别为 zhipu-coding-plan', () => {
+    expect(suggestQuotaPreset('https://open.bigmodel.cn/api/coding/paas/v4')).toBe('zhipu-coding-plan')
+    expect(suggestQuotaPreset('https://bigmodel.cn')).toBe('zhipu-coding-plan')
+    expect(suggestQuotaPreset('https://api.z.ai/api/paas/v4')).toBe('zhipu-coding-plan')
+  })
+
+  it('中转 / 陌生 / 空地址回落 generic-http，伪造后缀不误判', () => {
+    expect(suggestQuotaPreset('https://openrouter.ai/api/v1')).toBe('generic-http')
+    expect(suggestQuotaPreset('')).toBe('generic-http')
+    expect(suggestQuotaPreset('   ')).toBe('generic-http')
+    // 主机名后还挂了别的域：不是 MiniMax 站点
+    expect(suggestQuotaPreset('https://api.minimax.cn.example.com/v1')).toBe('generic-http')
+  })
+})

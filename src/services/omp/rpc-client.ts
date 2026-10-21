@@ -1,0 +1,1676 @@
+/**
+ * 单个 agent 会话标签的 RPC 客户端。
+ *
+ * 职责：与 Rust 侧的 `omp --mode rpc` 子进程一一对应——
+ * 启动/停止子进程、按标签过滤事件帧、命令-响应关联（id 配对 + 超时）、
+ * 把事件帧归并进响应式的 TranscriptState。
+ */
+import { reactive, ref } from 'vue'
+import { i18n } from '@/languages'
+import { notify, toast } from '@/components/MyUI'
+import { logWarn } from '@/services/logger'
+import { listenChannel, parseFrame } from '@/api/omp/bridge'
+import { sendAgentInput, setApprovalOverlay, startAgent, stopAgent } from '@/api/omp/commands'
+import type { OmpGoalState, OmpImageContent, OmpLoginProvider, OmpLogoutAccount, RawFrame } from '@/api/omp/types'
+import {
+  applyCommands,
+  applyFrame,
+  applyModels,
+  applySessionStats,
+  applySnapshot,
+  applySubagents,
+  createTranscriptState,
+  mergeHistoryPage,
+  parseBtwRecord,
+  parseGoalState,
+  parseSessionTree,
+  responseOutcome,
+  setTranscriptNoticeHandler,
+  str,
+  subagentTranscriptToMessages,
+  trimOldestTurns,
+} from './transcript'
+import type { BtwRecordView, ChatMessage, SessionTreeView, TodoPhaseView, TranscriptState } from './transcript'
+import { notifyPetTool } from './pet-bridge'
+import { MESSAGE_UPDATES_MODE, SESSION_EVENT_ALLOWLIST } from './session-events'
+import { stashSessionTodos } from './session-registry'
+import type { OmpChatMode } from '@/config/ompPrompts'
+import type { OmpApprovalMode } from '@/config/ompSettings'
+
+// transcript 只负责解析，通知出口由宿主（本层，已知 UI 组件库）注入：
+// 解析层若直接 import MyUI，会把整个组件库拖进所有间接依赖它的纯逻辑模块
+// （model-catalog 就是其中之一），单测加载时间从 3.7s 涨到 33s 并超时。
+setTranscriptNoticeHandler(({ title, message }) => notify({ title, message, type: 'warning' }))
+
+export type StreamBehavior = 'steer' | 'followUp'
+
+export interface OmpSessionStartOptions {
+  cwd: string
+  model?: string
+  resume?: string
+  thinking?: string
+  /** 原样透传的 CLI flags（Rust 端只接受 -- 开头的项）；会话自动命名用 --no-session 阻止落盘 */
+  cliFlags?: string[]
+  excludedTools?: string[]
+  /** 追加到 omp 系统提示词的文本（输出语言等静默偏好） */
+  appendSystemPrompt?: string
+  /** HTTP 代理地址（Rust 端注入 HTTP(S)_PROXY 环境变量） */
+  proxy?: string
+  /** 路径护栏允许列表（JSON 字符串数组）；非空时挂载护栏扩展，越界写入会被真拦下 */
+  guardPaths?: string
+  /** 引擎级工具审批档位（always-ask | write | yolo）：Rust 端写进本会话的 --config overlay
+   *  并随进程下发；omp 的配置 watcher 会热重载该文件，运行中切档不需要重启 */
+  approvalMode?: string
+}
+
+interface PendingRequest {
+  resolve: (payload: Record<string, unknown>) => void
+  reject: (error: Error) => void
+  timer: ReturnType<typeof setTimeout>
+}
+
+const DEFAULT_TIMEOUT_MS = 180_000
+/** UI 应答（extension_ui_response）的短超时：omp 对部分方法不回帧，等太久没有意义 */
+const UI_RESPONSE_TIMEOUT_MS = 8_000
+/**
+ * 命令清单拉取超时：可选增强，等不到就退回内置兜底清单。
+ * omp 启动本身要约 3s，启动瞬间并发下发的命令要到 ready 之后才被处理（实测总耗时约 7-8s），
+ * 所以给足余量；它已不在会话启动的关键路径上，超时只影响 `/` 补全清单。
+ */
+const COMMANDS_TIMEOUT_MS = 30_000
+/** omp RPC ready 握手超时：防止启动异常时所有待发送命令永久等待 */
+const READY_TIMEOUT_MS = 30_000
+/** OAuth 登录全程（浏览器授权 + 粘贴回调）用户操作时间不可控，给足 10 分钟 */
+const LOGIN_TIMEOUT_MS = 600_000
+/**
+ * 每页请求条数。注意这只是**请求值**：omp 侧还有字节上限
+ * （MAX_RPC_MESSAGE_PAGE_BYTES = 768 KiB，见 rpc-messages.ts），大消息会话里
+ * 字节上限先于条数生效 —— 实测 5 KB/条时一页只装得下约 140 条，达不到这里的 200。
+ * 所以任何「200 × N = 总条数」的估算都不成立，别再用它推算能翻多少页。
+ */
+const HISTORY_PAGE_LIMIT = 200
+/**
+ * 分页兜底上限。真死循环（cursor 不前进）由下面的 seenCursors 直接拦掉，
+ * 这两个只是防「会话被反复追加、永远追不上」的极端情况，不是容量规划。
+ * 实测最大会话约 3000 条 ≈ 22 页；2000 页对应 ~40 万条，10 分钟墙钟则先于它触发。
+ */
+const HISTORY_MAX_PAGES = 2000
+const HISTORY_MAX_ELAPSED_MS = 10 * 60_000
+/**
+ * 默认只保留最近这么多条消息。
+ *
+ * 大动辄数千条、数 MB，全部塞进 reactive 数组的内存开销远超收益；而用户开一个
+ * 长会话真正要看的是最近那几轮。丢掉多少会在提示条上写明，并留「查看完整会话」。
+ * 注意这只是**内存**口径：分页照样翻到末尾，所以进度与「共多少条」始终是真实的。
+ */
+const HISTORY_RETAIN_MESSAGES = 400
+/** 瞬时错误（会话正忙 / 分页途中被追加）的重试次数与退避 */
+const HISTORY_RETRY_LIMIT = 3
+const HISTORY_RETRY_BACKOFF_MS = 400
+
+/**
+ * 分页被会话占用的瞬时错误判定。
+ *
+ * omp 对 get_messages_page 的忙态回的是 code=session_busy + 文本
+ * "Cannot page messages while the session is changing"（流式/压缩期间都算忙），
+ * cursor 过期是 code=stale_cursor + "RPC message cursor is stale"。
+ * omp 自家 SDK 把这四种形态一律当可重试瞬时错误（见 pi-coding-agent rpc-messages.ts），
+ * 这里对齐：code 优先，文本兜底（老版本帧里 code 可能缺席）。
+ */
+function isTransientHistoryError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null | undefined)?.code
+  if (code === 'session_busy' || code === 'stale_cursor') return true
+  const text = error instanceof Error ? error.message : String(error)
+  return (
+    text.includes('session_busy') ||
+    text.includes('stale_cursor') ||
+    text.includes('Cannot page messages while the session is changing') ||
+    text.includes('RPC message cursor is stale')
+  )
+}
+
+/** 分页忙态（会话正在流式/压缩）：可向用户解释并等待，与硬错误区分开 */
+function isHistoryBusyError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null | undefined)?.code
+  if (code === 'session_busy') return true
+  const text = error instanceof Error ? error.message : String(error)
+  return text.includes('session_busy') || text.includes('Cannot page messages while the session is changing')
+}
+
+/** RPC v2 传输分片的单片上限（omp RpcFrameDecoder：256 KiB） */
+const RPC_CHUNK_SIZE = 256 * 1024
+/** RPC v2 逻辑帧总量上限（omp RpcFrameDecoder：64 MiB） */
+const RPC_MAX_CHUNK_BYTES = 64 * 1024 * 1024
+/** v2 只有超过 1 MiB 传输上限的逻辑帧才会进入分片序列 */
+const RPC_MIN_CHUNK_BYTES = 1024 * 1024
+/** 每轮结束后的会话统计刷新延迟：等 omp 落盘用量后再拉，避免拿到过期数据 */
+const STATS_REFRESH_DELAY_MS = 400
+
+/**
+ * todo 工具收尾帧（计划任务只在 get_state 里，需要据此补拉）。
+ * RPC 契约里工具名字段是 `toolName`（toolCallId/toolName/result/isError），
+ * `name` 是 SDK 事件流的老键名——两个都认。
+ */
+function isTodoFrame(frame: RawFrame): boolean {
+  if (frame.type !== 'tool_execution_end') return false
+  const name = (str(frame, 'toolName', 'name') || '').toLowerCase()
+  return name === 'todo' || name === 'todos' || name === 'todowrite' || name === 'todo_write' || name === 'tasks'
+}
+
+/** 去掉会改写上下文占用/来源的字段；跨 state/stats 请求只保留仍然可信的部分。 */
+function withoutContextSnapshot(value: unknown): unknown {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return value
+  const copy = { ...(value as Record<string, unknown>) }
+  delete copy.contextUsage
+  delete copy.systemPrompt
+  delete copy.dumpTools
+  return copy
+}
+
+/**
+ * 模型 selector → omp `set_model` 的载荷（**纯函数，可单测**）。
+ *
+ * omp 的 RPC 契约是分开的 `provider` + `modelId`（服务端按这两字段精确匹配：
+ * `models.find(m => m.provider === provider && m.id === modelId)`）。只发 `{ model }`
+ * 会让两边都是 undefined，恒定返回 `Model not found: undefined/undefined`，切换静默失败。
+ *
+ * selector 支持两种写法：
+ * - `provider/id`：直接拆开；
+ * - 裸 `id`：用可用模型清单反查归属供应商（同名模型跨供应商时以清单第一项为准），
+ *   查不到则返回 null —— 由调用方报错，绝不静默发一个注定失败的请求。
+ */
+export function setModelPayload(
+  selector: string,
+  available: ReadonlyArray<{ id: string; provider?: string }>,
+): { provider: string; modelId: string } | null {
+  const trimmed = selector.trim()
+  if (!trimmed) return null
+  const slash = trimmed.indexOf('/')
+  if (slash > 0) {
+    const provider = trimmed.slice(0, slash)
+    const modelId = trimmed.slice(slash + 1)
+    if (!modelId) return null
+    return { provider, modelId }
+  }
+  const owner = available.find((item) => item.id === trimmed)?.provider
+  if (!owner) return null
+  return { provider: owner, modelId: trimmed }
+}
+
+/**
+ * get_login_providers 响应 → 登录通道清单（**纯函数，可单测**）。
+ * 未知字段容忍：缺 id 的条目丢弃；available/authenticated 缺省按 false 处理。
+ */
+export function parseLoginProviders(raw: unknown): OmpLoginProvider[] {
+  if (!Array.isArray(raw)) return []
+  const providers: OmpLoginProvider[] = []
+  for (const item of raw) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) continue
+    const record = item as Record<string, unknown>
+    const id = typeof record.id === 'string' ? record.id : ''
+    if (!id) continue
+    providers.push({
+      id,
+      name: typeof record.name === 'string' && record.name ? record.name : id,
+      available: record.available === true,
+      authenticated: record.authenticated === true,
+    })
+  }
+  return providers
+}
+
+/**
+ * get_logout_accounts 响应 → 可登出凭据清单（**纯函数，可单测**）。
+ * 未知字段容忍：缺 credentialId（非整数）的条目丢弃——没有它就没法执行登出。
+ * active 的排前面，便于 UI 把「正在用的那条」摆在显眼位置。
+ */
+export function parseLogoutAccounts(raw: unknown): OmpLogoutAccount[] {
+  if (!Array.isArray(raw)) return []
+  const accounts: OmpLogoutAccount[] = []
+  for (const item of raw) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) continue
+    const record = item as Record<string, unknown>
+    const credentialId = record.credentialId
+    if (typeof credentialId !== 'number' || !Number.isSafeInteger(credentialId)) continue
+    const provider = typeof record.provider === 'string' ? record.provider : ''
+    accounts.push({
+      credentialId,
+      provider,
+      label: typeof record.label === 'string' && record.label ? record.label : provider,
+      detail: typeof record.detail === 'string' ? record.detail : '',
+      type: record.type === 'oauth' ? 'oauth' : 'api_key',
+      active: record.active === true,
+    })
+  }
+  accounts.sort((a, b) => Number(b.active) - Number(a.active))
+  return accounts
+}
+
+/**
+ * 协议 v2 的 rpc_chunk 分片重组（**纯类，可单测**，对齐 omp RpcFrameDecoder）：
+ * omp 在 v2 下把超过 1MiB 的逻辑帧按 256KiB 切成 `{type:'rpc_chunk', chunkId, index,
+ * count, byteLength, data(base64)}` 物理帧序列；收齐后拼字节 → UTF-8 → JSON。
+ * 重组失败（乱序/中断/长度不符/解码失败）丢弃该序列并记 warn——大帧通常是
+ * get_tree 这类可重拉的响应，不能让坏序列拖垮整个帧流。
+ */
+export class RpcChunkReassembler {
+  private pending: {
+    chunkId: string
+    count: number
+    byteLength: number
+    nextIndex: number
+    bytes: Uint8Array[]
+    received: number
+  } | null = null
+
+  /** 送入一个物理帧；返回重组完成的逻辑帧（普通帧原样透传，分片未收齐/失败返回 null） */
+  push(frame: RawFrame): RawFrame | null {
+    if (frame.type !== 'rpc_chunk') {
+      // 普通帧插入分片序列中间 = 序列已坏：清掉残片，帧本身照常透传
+      if (this.pending) {
+        this.pending = null
+        logWarn('session', 'rpc_chunk 序列被普通帧中断，已丢弃残片')
+      }
+      return frame
+    }
+    const chunkId = typeof frame.chunkId === 'string' ? frame.chunkId : ''
+    const index = typeof frame.index === 'number' && Number.isSafeInteger(frame.index) ? frame.index : -1
+    const count = typeof frame.count === 'number' && Number.isSafeInteger(frame.count) ? frame.count : 0
+    const byteLength =
+      typeof frame.byteLength === 'number' && Number.isSafeInteger(frame.byteLength) ? frame.byteLength : -1
+    const data = typeof frame.data === 'string' ? frame.data : ''
+    const maxCount = Math.ceil(RPC_MAX_CHUNK_BYTES / RPC_CHUNK_SIZE)
+    if (
+      !chunkId ||
+      chunkId.length > 128 ||
+      count < 2 ||
+      count > maxCount ||
+      index < 0 ||
+      index >= count ||
+      !data ||
+      byteLength < RPC_MIN_CHUNK_BYTES ||
+      byteLength > RPC_MAX_CHUNK_BYTES
+    ) {
+      this.pending = null
+      return null
+    }
+    let chunk: Uint8Array
+    try {
+      chunk = decodeBase64Bytes(data)
+    } catch {
+      this.pending = null
+      return null
+    }
+    if (chunk.byteLength === 0 || chunk.byteLength > RPC_CHUNK_SIZE) {
+      this.pending = null
+      return null
+    }
+
+    // index=0 始终代表一个新序列：omp 可能在前一序列尚未收齐时因重试/重连
+    // 直接开始下一条；不能因为残留 pending 而把新序列的首片丢掉。
+    if (index === 0) {
+      if (this.pending) {
+        logWarn('session', 'rpc_chunk 收到新序列首片，已丢弃旧残片', { chunkId })
+      }
+      this.pending = { chunkId, count, byteLength, nextIndex: 0, bytes: [], received: 0 }
+    } else if (!this.pending) {
+      return null
+    }
+
+    const pending = this.pending
+    if (pending.chunkId !== chunkId || pending.count !== count || pending.byteLength !== byteLength || pending.nextIndex !== index) {
+      this.pending = null
+      logWarn('session', 'rpc_chunk 序列不连续，已丢弃残片', { chunkId, index })
+      return null
+    }
+    // 先按声明长度做累计上限检查，再接收当前片；避免异常 count/length
+    // 让 pending 在真正收齐前无限吃掉内存。
+    if (pending.received > pending.byteLength - chunk.byteLength) {
+      this.pending = null
+      logWarn('session', 'rpc_chunk 累计长度超过声明，已丢弃', { chunkId })
+      return null
+    }
+    pending.bytes.push(chunk)
+    pending.received += chunk.byteLength
+    pending.nextIndex += 1
+    if (pending.nextIndex < pending.count) return null
+    this.pending = null
+    if (pending.received !== pending.byteLength) {
+      logWarn('session', 'rpc_chunk 重组长度与声明不符，已丢弃', { chunkId })
+      return null
+    }
+    try {
+      const total = new Uint8Array(pending.received)
+      let offset = 0
+      for (const part of pending.bytes) {
+        total.set(part, offset)
+        offset += part.byteLength
+      }
+      const logical = parseFrame(new TextDecoder('utf-8', { fatal: true }).decode(total))
+      return logical
+    } catch (error) {
+      logWarn('session', 'rpc_chunk 重组解码失败', { chunkId, message: error instanceof Error ? error.message : String(error) })
+      return null
+    }
+  }
+
+  reset(): void {
+    this.pending = null
+  }
+}
+
+/** base64 → 字节（校验字符、canonical 形式与长度，对齐 omp decodeBase64 的严格度） */
+function decodeBase64Bytes(data: string): Uint8Array {
+  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(data)) {
+    throw new Error('invalid base64')
+  }
+  const binary = atob(data)
+  let canonical = ''
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i += 1) {
+    const byte = binary.charCodeAt(i)
+    bytes[i] = byte
+    canonical += String.fromCharCode(byte)
+  }
+  if (btoa(canonical) !== data) throw new Error('invalid base64')
+  return bytes
+}
+
+export class OmpSession {
+  readonly tabId: string
+  readonly state: TranscriptState = reactive(createTranscriptState())
+
+  /**
+   * 本会话当前对话模式（会话级覆盖）：由创建方按全局默认（settings.chatMode）赋初值，
+   * 会话内模式下拉只改这里，不回写全局默认。null = 尚未初始化（发送时回落全局默认）。
+   *
+   * 一个选择器同时决定两个维度：本字段供提示词注入，引擎级审批档位由
+   * `CHAT_MODE_APPROVAL_TIER` 映射出（`switchApprovalTier` 在会话运行中同步）。
+   *
+   * **必须经 ref 暴露**：类的普通属性赋值不产生 Vue 依赖，读取它的 computed
+   * （输入栏模式下拉、状态条档位 chip）不会重算——切模式时赋值成功了，界面却
+   * 停在旧档（曾表现为「怎么点都是完全访问」）。与下面的 readyState 同一理由。
+   */
+  private readonly chatModeState = ref<OmpChatMode | null>(null)
+
+  get chatMode(): OmpChatMode | null {
+    return this.chatModeState.value
+  }
+
+  set chatMode(value: OmpChatMode | null) {
+    this.chatModeState.value = value
+  }
+
+  /**
+   * 已下发给本会话的模式指令签名（`${mode}|${smart}`，见 pendingModeDirectiveKeys）：
+   * 档位或智能计划开关任一变化，下一条消息整组重发指令。null = 还没发过。
+   */
+  modeSignature: string | null = null
+
+  /** 上下文里是否留有生效的模式指令（决定切回无指令状态时是否补恢复指令） */
+  modeDirectiveSent = false
+
+  /** omp 子进程的 stderr 累积（omp-log 通道）：启动失败（模型不存在等）诊断用 */
+  stderrText = ''
+
+  /**
+   * 启动时的工作区目录。远程控制的会话列表要显示它（手机端列表按工作区组织），
+   * 而 transcript 状态里没有这个字段——Rust 侧只透传帧，不带启动参数。
+   */
+  cwd = ''
+
+  /** 协议 v2 rpc_chunk 分片重组器（会话内单例：分片序列跨多帧有状态） */
+  private readonly chunkReassembler = new RpcChunkReassembler()
+
+  /** stderr 累积上限：诊断只取首行，长会话里无限追加会白白吃掉内存 */
+  private static readonly STDERR_LIMIT = 64 * 1024
+
+  /**
+   * 回合开始回调（agent_start 且此前空闲）：会话运行记录据此写下「进行中」。
+   * 与 onTurnEnd 配对——中间若是应用被强杀，记录会停在「进行中」，下次启动即判定异常关闭。
+   */
+  onTurnStart?: () => void
+
+  /**
+   * 回合结束回调（agent_end 之后）：自动重试引擎据此判定「刚结束的回合是否失败」。
+   * 参数是该回合是否以 error 收尾（status.lastRunFailed）。
+   */
+  onTurnEnd?: (failed: boolean) => void
+
+  /** 用户接管回调（发消息 / 打断 / 插话）：自动重试引擎据此撤销等待中的重试 */
+  onUserInput?: () => void
+
+  /**
+   * 用户主动打断标记：abort/abortAndPrompt 会把当前回合作废，
+   * 这类收尾不该触发自动重试（用户已表达「不要这轮」）。
+   * 新回合开始（agent_start）时复位——否则空闲时按下的 abort 会一直挂着，
+   * 把下一轮真实的失败也误判成「用户不要」。
+   */
+  private userAborted = false
+
+  private seq = 0
+  private pending = new Map<string, PendingRequest>()
+  private unlisteners: Array<() => void> = []
+  private started = false
+  private disposed = false
+
+  /** 协议 ready 状态用 ref 持有：宿主 computed 能追踪，不把生命周期字段塞进 transcript。 */
+  private readonly readyState = ref(false)
+  private readySettled = false
+  private readyTimer: ReturnType<typeof setTimeout> | null = null
+  private readonly readyPromise: Promise<void>
+  private resolveReady!: () => void
+  private rejectReady!: (error: Error) => void
+  /** 宿主初始状态/历史加载完成后才允许用户消息真正下发。 */
+  private initialLoadPromise: Promise<void> = Promise.resolve()
+
+  private statsTimer: ReturnType<typeof setTimeout> | null = null
+  private stateTimer: ReturnType<typeof setTimeout> | null = null
+  /** 已弹过提醒的 todo_reminder attempt（只提醒首次与最后一次） */
+  private todoReminderAttempt = 0
+  /** 当前提醒 episode 是否仍在进行；attempt=1 可开启新 episode */
+  private todoReminderEpisodeActive = false
+
+  /**
+   * runtime 释放通知（自然退出或主动 dispose 共用）。
+   * 注册表用它把 live OmpSession 降级成有界 snapshot；transcript 仍留在对象上供回看。
+   */
+  onRuntimeRelease?: (reason: string) => void
+
+  onExit?: (code: number | null) => void
+
+  /** 各类状态快照的 latest-wins 代数：旧 RPC 响应不得回写新状态。 */
+  private stateSnapshotGeneration = 0
+  private modelsSnapshotGeneration = 0
+  private commandsSnapshotGeneration = 0
+  private statsSnapshotGeneration = 0
+  private subagentsSnapshotGeneration = 0
+  /** state/stats 都会写 context 字段，单独记录其跨请求的 latest-wins 代数。 */
+  private contextSnapshotGeneration = 0
+
+  constructor(tabId: string) {
+    this.tabId = tabId
+    this.readyPromise = new Promise<void>((resolve, reject) => {
+      this.resolveReady = resolve
+      this.rejectReady = reject
+    })
+    // 启动失败时可能没有 send() 等待者；先挂一个内部 catch，避免 deferred reject 变成未处理拒绝。
+    void this.readyPromise.catch(() => undefined)
+  }
+
+  /** omp 已发出 ready 握手帧。 */
+  get isReady(): boolean {
+    return this.readyState.value
+  }
+
+  /** 宿主把初始状态与历史加载 promise 交给会话；用户发送会自动等待它。 */
+  setInitialLoadPromise(promise: Promise<void>): void {
+    this.initialLoadPromise = promise
+  }
+
+  /** 等待协议 ready。尚未调用 start() 时立即失败，不留下悬挂 promise。 */
+  waitUntilReady(): Promise<void> {
+    if (!this.started) return Promise.reject(new Error('会话尚未启动'))
+    return this.readyPromise
+  }
+
+  /** 用户动作的真正下发闸门：协议 ready + 宿主初始数据加载均完成。 */
+  async waitForInputReady(): Promise<void> {
+    await this.waitUntilReady()
+    await this.initialLoadPromise
+    if (this.disposed || this.state.status.exited) throw new Error('会话已退出')
+  }
+
+  private markReady(): void {
+    if (this.readySettled) return
+    this.readySettled = true
+    this.readyState.value = true
+    if (this.readyTimer !== null) {
+      clearTimeout(this.readyTimer)
+      this.readyTimer = null
+    }
+    this.resolveReady()
+  }
+
+  private failReady(reason: string): void {
+    if (this.readyTimer !== null) {
+      clearTimeout(this.readyTimer)
+      this.readyTimer = null
+    }
+    if (this.readySettled) return
+    this.readySettled = true
+    this.readyState.value = false
+    this.rejectReady(new Error(reason))
+  }
+
+  async start(options: OmpSessionStartOptions): Promise<void> {
+    if (this.started) return
+    this.started = true
+
+    // 逐个注册并在失败时回滚：this.unlisteners 要三个都成功才赋值，
+    // 中途失败时已注册的监听会变成无人回收的泄漏
+    const offs: Array<() => void> = []
+    try {
+      offs.push(
+        await listenChannel('omp-frame', (payload) => {
+          if (payload.tabId !== this.tabId) return
+          const frame = parseFrame(String(payload.frame ?? ''))
+          if (!frame) return
+          // 协议 v2：超 1MiB 的逻辑帧被切成 rpc_chunk 物理帧序列，先重组再归并
+          const logical = this.chunkReassembler.push(frame)
+          if (logical) this.onFrame(logical)
+        }),
+      )
+      offs.push(
+        await listenChannel('omp-log', (payload) => {
+          if (payload.tabId !== this.tabId) return
+          // 只留尾部：诊断读的是最近一次失败原因，超限时截掉开头而不是无限增长
+          this.stderrText = (this.stderrText + `${String(payload.line ?? '')}\n`).slice(
+            -OmpSession.STDERR_LIMIT,
+          )
+        }),
+      )
+      offs.push(
+        await listenChannel('omp-exit', (payload) => {
+          if (payload.tabId !== this.tabId) return
+          // 主动关闭（dispose → stopAgent）也会触发退出事件：不再回调 onExit，避免误报「异常退出」
+          if (this.disposed) return
+          const code = typeof payload.code === 'number' ? payload.code : null
+          this.state.status.exited = true
+          this.state.status.exitCode = code
+          this.state.status.streaming = false
+          this.readyState.value = false
+          // 进程已死：占位不能留着转（否则永远转不完）
+          this.state.status.awaitingResponse = false
+          // ready 前退出时，正在等待的用户发送要立即失败，不能等握手超时。
+          this.failReady('会话在 ready 前退出')
+          // 进程已死：在途命令立即失败，不能挂到各自 30-180s 超时
+          this.failAllPending('omp 进程已退出')
+          try {
+            this.onExit?.(code)
+          } finally {
+            // 自然退出后保留 transcript 供查看，但立即释放 RPC runtime 与监听闭包。
+            this.releaseRuntime('omp 进程已退出')
+          }
+        }),
+      )
+    } catch (error) {
+      for (const off of offs) {
+        try {
+          off()
+        } catch {
+          // 回滚失败不影响原始错误继续上抛
+        }
+      }
+      this.started = false
+      throw error
+    }
+    this.unlisteners = offs
+    this.cwd = options.cwd
+
+    this.readyTimer = setTimeout(() => this.failReady('会话启动超时'), READY_TIMEOUT_MS)
+    try {
+      await startAgent({
+        tabId: this.tabId,
+        cwd: options.cwd,
+        model: options.model || undefined,
+        resume: options.resume || undefined,
+        thinking: options.thinking || undefined,
+        cliFlags: options.cliFlags?.length ? options.cliFlags : undefined,
+        excludedTools: options.excludedTools?.length ? options.excludedTools : undefined,
+        appendSystemPrompt: options.appendSystemPrompt?.trim() || undefined,
+        proxy: options.proxy || undefined,
+        guardPaths: options.guardPaths?.trim() || undefined,
+        approvalMode: options.approvalMode || undefined,
+      })
+    } catch (error) {
+      this.failReady(error instanceof Error ? error.message : String(error))
+      throw error
+    }
+    // 会话（含 resume 恢复的历史会话）以启动时刻作为空闲计时起点
+    this.state.lastFrameAt = Date.now()
+    // 协商 RPC 协议 v2：让 omp 对超过 1MiB 的大响应（长会话的 get_tree / 命令清单）
+    // 走 rpc_chunk 分帧而不是直接报 "exceeded the transport limit"。旧版 omp 无此命令，
+    // 失败静默留在 v1（此时大响应会被 omp 侧判失败，对应面板给出加载错误，不影响会话本身）。
+    void this.send('negotiate_protocol', { protocolVersion: 2 }).catch(() => undefined)
+    // 事件白名单：只让 omp 下发我们真正消费的会话事件（未列出的 cache_warming_* 等
+    // 一律挡在 omp 侧，省 IPC 与渲染开销）。清单见 services/omp/session-events.ts。
+    // 控制帧（extension_ui_request 等）天然绕过该过滤，登录与确认弹窗不受影响——见
+    // services/omp/session-events.ts 的文件头取证说明。
+    // messageUpdates 显式传 'full'：与 Rust 侧 MessageUpdateCoalescer 的「取最新一帧」
+    // 实现绑定；改 'delta' 必须同步改合流器，否则静默丢字。
+    void this.send('set_event_filter', { events: [...SESSION_EVENT_ALLOWLIST], messageUpdates: MESSAGE_UPDATES_MODE }).catch(
+      () => undefined,
+    )
+    // 订阅子智能体事件帧（subagent_lifecycle/progress → state.subagents）。
+    // 档位取 'progress'：'events' 档还会推原始会话事件（subagent_event），而
+    // transcript.ts 明确忽略它（避免噪音），多推纯属浪费。
+    // 旧版 omp 无此命令：失败静默（子智能体控制台退化为打开时手动刷新）。
+    void this.send('set_subagent_subscription', { level: 'progress' })
+      .then(() => this.refreshSubagents())
+      .catch(() => undefined)
+    // 开启 ask 批量问答：开启后 omp 把一次 ask 工具调用的全部问题打包成一个
+    // extension_ui_request（method:'ask'）下发，宿主一次答完，替代逐条串行弹窗。
+    // 旧版 omp 无此命令 → 失败静默，继续走原有的逐条 select/input 路径（功能自然降级）。
+    void this.setAskDialog(true).catch(() => undefined)
+  }
+
+  /**
+   * 切换本会话的引擎级审批档位：改写该会话的 `--config` overlay 文件即可，
+   * omp 的配置 watcher 会热重载它，之后每次工具执行都按新档位判定——**不需要
+   * 重启会话**（旧实现只能重启整个 agent，等的就是那几秒）。
+   *
+   * 会话进程还没起来时返回 false：启动时 Rust 会按 `approvalMode` 选项落盘，
+   * 档位已经在那里了，不需要再改。调用方据此决定要不要弹「已切换」提示——
+   * 进程已不在时弹一个"成功"再紧跟一个"发送失败"，是两条互相矛盾的反馈。
+   *
+   * 失败同样返回 false，但**已自行弹 toast**（AGENTS.md「操作即时反馈 → toast」）：
+   * 状态条 chip 读的是本地映射值，改写失败时它照样显示新档位，用户会以为切了
+   * 而引擎没切——这正是本轮改动想消灭的「界面与引擎各说各话」，静默吞错等于
+   * 把它换个地方复刻。
+   */
+  async switchApprovalTier(tier: OmpApprovalMode): Promise<boolean> {
+    // 进程未起 / runtime 已释放：启动时 Rust 会按当前 chatMode 组参下发，档位已经在
+    // 那里，不需要也不该再改（overlay 文件此时还不存在或已被清理）。
+    if (!this.started || this.disposed) return false
+    // ready 之前静默 return 是错的：spawn 已按**旧** chatMode 组参、档位也在启动时
+    // 写进了 overlay，而界面已经显示新档位 —— 正是本方法注释要消灭的
+    // 「界面与引擎各说各话」。等 ready 到位后再改一次即可对齐。
+    //
+    // 用 `await` 而不是 `.then(() => this.switchApprovalTier(tier))` 递归：
+    // runtime 释放后 `readyState` 被置回 false，而 `readyPromise` 早已 resolve
+    // （failReady 对 settled 的 promise 是空操作），递归版本会在微任务里
+    // 永远重入、饿死事件循环——已退出会话的模式按钮因此能把界面点死。
+    if (!this.readyState.value) {
+      try {
+        await this.readyPromise
+      } catch {
+        return false
+      }
+      // 等到的 ready 之后 runtime 可能又被释放：再判一次，不满足就放弃（上面已判 disposed）
+      if (!this.readyState.value || this.disposed) return false
+    }
+    try {
+      await setApprovalOverlay(this.tabId, tier)
+      return true
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      logWarn('session', `切审批档位失败 tab=${this.tabId} tier=${tier}`, { detail: reason })
+      toast(i18n.global.t('common.actionFailed', { reason }), { type: 'error' })
+      return false
+    }
+  }
+
+  /** 主动结束：释放 runtime，并通知 Rust 停止子进程。 */
+  dispose(): void {
+    if (this.disposed) return
+    this.releaseRuntime('会话已关闭')
+    void stopAgent(this.tabId).catch(() => undefined)
+  }
+
+  /** 只释放运行时资源，保留 transcript / stderr 等供退出后的界面回看。 */
+  private releaseRuntime(reason: string): void {
+    if (this.disposed) return
+    this.disposed = true
+    // 先作废所有快照代数：dispose 之后即使 RPC promise 正常 resolve，也不能再写 reactive state。
+    this.stateSnapshotGeneration += 1
+    this.modelsSnapshotGeneration += 1
+    this.commandsSnapshotGeneration += 1
+    this.statsSnapshotGeneration += 1
+    this.subagentsSnapshotGeneration += 1
+    this.contextSnapshotGeneration += 1
+    this.historyGen += 1
+    // 计划任务是 omp 进程内存态，--resume 不恢复；释放时按 sessionId 暂存最后全量，
+    // resume 重建初始加载完成后由工作台取回（见 session-registry.takeStashedTodos）。
+    if (this.state.status.sessionId && this.state.todos.length > 0) {
+      stashSessionTodos(this.state.status.sessionId, this.state.todos)
+    }
+    this.state.status.exited = true
+    this.state.status.streaming = false
+    this.state.status.awaitingResponse = false
+    this.failReady(reason)
+    this.readyState.value = false
+    if (this.statsTimer !== null) clearTimeout(this.statsTimer)
+    this.statsTimer = null
+    if (this.stateTimer !== null) clearTimeout(this.stateTimer)
+    this.stateTimer = null
+    for (const off of this.unlisteners) off()
+    this.unlisteners = []
+    this.chunkReassembler.reset()
+    this.failAllPending(reason)
+    this.initialLoadPromise = Promise.resolve()
+    try {
+      this.onRuntimeRelease?.(reason)
+    } catch (error) {
+      // runtime 释放不能被宿主回调异常打断；否则 listener/pending 可能来不及收尾。
+      logWarn('session', 'runtime release callback failed', { message: error instanceof Error ? error.message : String(error) })
+    }
+  }
+
+  /** 清算全部未决请求（进程退出/会话关闭）：立即 reject，不等各自超时 */
+  private failAllPending(reason: string): void {
+    for (const [, request] of this.pending) {
+      clearTimeout(request.timer)
+      request.reject(new Error(reason))
+    }
+    this.pending.clear()
+  }
+
+  get isDisposed(): boolean {
+    return this.disposed
+  }
+
+  /**
+   * 宿主回调逐个隔离。omp-frame 走的是多会话共享通道，回调抛错若不接住，
+   * 会连带吞掉本帧剩余的收尾逻辑（用量补拉、状态刷新、重试判定），
+   * 更糟的是它还会冒泡到 dispatch 层，让其它会话这一帧也收不到。
+   */
+  private safeCallback<T>(tag: string, fn: ((arg: T) => void) | undefined, arg: T): void {
+    if (!fn) return
+    try {
+      fn(arg)
+    } catch (error) {
+      logWarn('session', `回调 ${tag} 抛错`, { message: String(error) })
+    }
+  }
+
+  /** 同上，但作用于无参的内部收尾动作 */
+  private safeVoid(tag: string, fn: () => void): void {
+    try {
+      fn()
+    } catch (error) {
+      logWarn('session', `收尾动作 ${tag} 抛错`, { message: String(error) })
+    }
+  }
+
+  private onFrame(frame: RawFrame): void {
+    // listener 注销与 Tauri 退出事件之间可能还有一帧在途；释放后不再归并任何帧。
+    if (this.disposed) return
+    if (frame.type === 'ready') {
+      this.markReady()
+      return
+    }
+    if (frame.type === 'response' && typeof frame.id === 'string') {
+      this.resolvePending(frame.id, frame)
+      return
+    }
+    // applyFrame 会把 agent_start 的 streaming 置 true，先取「是否从空闲进入新回合」
+    const wasStreaming = this.state.status.streaming
+    this.state.lastFrameAt = Date.now()
+    try {
+      applyFrame(this.state, frame)
+    } catch (error) {
+      // 解析层抛错只丢这一帧：不能连带吞掉下面回合收尾/用量补拉那一串逻辑
+      logWarn('session', '归并帧失败', { type: frame.type, message: String(error) })
+      return
+    }
+    // 从空闲进入的新回合（排队消息 / 定时触发等未经 prompt() 的问题）同样按新问题处理
+    if (frame.type === 'agent_start' && !wasStreaming) {
+      // 新回合开始：清掉「用户已打断」标记（回合收尾不该自动重试；用户主动打断不算失败）
+      this.userAborted = false
+      // todo_reminder 的 episode 由 attempt=1 识别；omp 的 continuation 也可能发
+      // agent_start，不能在这里把同一 episode 的提醒状态重置。
+      // 运行记录写「进行中」：若应用中途被关掉，这条记录会留给下次启动判定异常关闭
+      this.safeVoid('onTurnStart', () => this.onTurnStart?.())
+    }
+    // 工具调用开始 → 桌宠即时小动作（petdex 官方桌面端要靠本地 hook 服务器收这个，
+    // 我们直接在 omp 事件流的宿主侧转发；工具名字段两套都认，见 isTodoFrame）
+    const startedTool = str(frame, 'toolName', 'name')
+    if (frame.type === 'tool_execution_start' && startedTool) {
+      void notifyPetTool(startedTool)
+    }
+    this.safeVoid('flushSilentRequests', () => this.flushSilentRequests())
+    if (frame.type === 'message_end' || frame.type === 'agent_end') this.scheduleStatsRefresh()
+    // 回合收尾：把「本轮是否失败」交给自动重试引擎（用户主动打断不算失败）
+    if (frame.type === 'agent_end') {
+      const failed = this.state.status.lastRunFailed && !this.userAborted
+      this.userAborted = false
+      this.safeCallback('onTurnEnd', this.onTurnEnd, failed)
+    }
+    // 计划任务（todoPhases）只在 get_state 里，没有推送帧：
+    // todo 工具收尾、turn_end（每个 turn 一把工具跑完）、回合首尾都补拉，
+    // 保证「跟着开发过程实时更新进度」。不再按问题清空——计划是会话级的。
+    if (
+      frame.type === 'agent_start' ||
+      frame.type === 'turn_end' ||
+      frame.type === 'agent_end' ||
+      isTodoFrame(frame)
+    ) {
+      this.scheduleStateRefresh()
+    }
+    // model_changed / thinking_level_changed 帧不带数据（实测就是 `{"type":"model_changed"}`）：
+    // 只能补拉 get_state 才能拿到新模型（status.model 是输入栏选择器的数据源）
+    if (frame.type === 'model_changed' || frame.type === 'thinking_level_changed') {
+      this.scheduleStateRefresh()
+    }
+    // 本地斜杠命令（/compact、/model 等）不起 agent 回合，没有 message_*/agent_end 帧：
+    // 用量与状态只能在这里补拉，否则上下文状态条会停在命令执行前的数字（看起来「没反应」）。
+    // prompt_result 是这类命令的终态帧（agentInvoked=false），一并兜住
+    if (frame.type === 'command_output' || frame.type === 'prompt_result') {
+      this.scheduleStatsRefresh()
+      this.scheduleStateRefresh()
+    }
+    // 外部改了 omp 配置（models.yml 等，CLI 或编辑器）：模型清单与状态实时跟上，不等下次开会话
+    if (frame.type === 'config_update') {
+      void this.refreshModels().catch(() => undefined)
+      this.scheduleStateRefresh()
+    }
+    // todo 提醒帧：omp 发现 AI 迟迟不更新计划任务。异步关注事件 → 右上角通知；
+    // attempt 单调递增，只在首次与最后一次提醒，避免长回合反复刷屏。
+    // omp 的 attempt=1 也表示新 episode（提醒计数会从 1 重新开始），不能沿用上一轮的最大值。
+    if (frame.type === 'todo_reminder') {
+      const attempt =
+        typeof frame.attempt === 'number' && Number.isSafeInteger(frame.attempt) && frame.attempt > 0
+          ? frame.attempt
+          : 1
+      const maxAttempts =
+        typeof frame.maxAttempts === 'number' && Number.isSafeInteger(frame.maxAttempts) && frame.maxAttempts > 0
+          ? frame.maxAttempts
+          : 0
+      if (attempt === 1) {
+        // 同一 episode 的重复首帧不再弹一次；真正的新 episode 从 1 重新计。
+        if (this.todoReminderEpisodeActive) return
+        this.todoReminderEpisodeActive = true
+        this.todoReminderAttempt = 0
+      } else if (!this.todoReminderEpisodeActive) {
+        // 断线重连可能丢掉 attempt=1 首帧；仍以当前 attempt 开启新 episode。
+        this.todoReminderEpisodeActive = true
+        this.todoReminderAttempt = 0
+      }
+      if (attempt > this.todoReminderAttempt && (attempt === 1 || attempt === maxAttempts)) {
+        this.todoReminderAttempt = attempt
+        const count = Array.isArray(frame.todos) ? frame.todos.length : 0
+        toast(i18n.global.t('omp.todoReminder', { n: count, attempt, max: maxAttempts || attempt }), {
+          type: 'info',
+        })
+      }
+      if (maxAttempts > 0 && attempt >= maxAttempts) this.todoReminderEpisodeActive = false
+    }
+  }
+
+  /** 每轮结束（含中断）后刷新会话用量；防抖合并连续帧 */
+  private scheduleStatsRefresh(): void {
+    if (this.disposed) return
+    if (this.statsTimer !== null) clearTimeout(this.statsTimer)
+    this.statsTimer = setTimeout(() => {
+      this.statsTimer = null
+      void this.refreshSessionStats().catch(() => undefined)
+    }, STATS_REFRESH_DELAY_MS)
+  }
+
+  /** 计划任务变化后补拉 get_state（todoPhases） */
+  private scheduleStateRefresh(): void {
+    if (this.disposed) return
+    if (this.stateTimer !== null) clearTimeout(this.stateTimer)
+    this.stateTimer = setTimeout(() => {
+      this.stateTimer = null
+      void this.refreshState().catch(() => undefined)
+    }, STATS_REFRESH_DELAY_MS)
+  }
+  /** method 型 UI 请求（setWidget 等）不入对话框，直接回空确认 */
+  private flushSilentRequests(): void {
+    if (this.state.silentRequests.length === 0) return
+    const pending = [...this.state.silentRequests]
+    this.state.silentRequests = []
+    for (const request of pending) {
+      void this.send('extension_ui_response', { id: request.id, confirmed: true }).catch(() => undefined)
+    }
+  }
+
+  private resolvePending(id: string, frame: RawFrame): void {
+    const request = this.pending.get(id)
+    if (!request) return
+    this.pending.delete(id)
+    clearTimeout(request.timer)
+    const outcome = responseOutcome(frame)
+    if (outcome.ok) {
+      request.resolve(outcome.payload)
+    } else {
+      const error = new Error(typeof frame.error === 'string' ? frame.error : '命令执行失败')
+      // omp 的错误帧带 machine-readable code（如 get_messages_page 忙态的 session_busy），
+      // 只透传文本会把可重试判定逼成字符串匹配；code 挂上，调用方按语义处理
+      if (typeof frame.code === 'string') (error as Error & { code?: string }).code = frame.code
+      request.reject(error)
+    }
+  }
+
+  private async send(type: string, payload: Record<string, unknown> = {}, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<Record<string, unknown>> {
+    // omp 进程启动与 RPC ready 是两件事：ready 之前不把命令写进 stdin。
+    await this.waitUntilReady()
+    if (this.disposed || this.state.status.exited) throw new Error('会话已退出')
+    // extension_ui_response 等协议要求帧 id 回显 UI 请求的原 id（payload.id）。
+    // pending 键必须与实际发出的帧 id 同源——此前信封 id 被 payload 展开覆盖，
+    // 导致响应帧永远配不上 pending、每个应答都挂满超时
+    const id = typeof payload.id === 'string' ? payload.id : `ui-${this.seq++}`
+    const promise = new Promise<Record<string, unknown>>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id)
+        reject(new Error(`命令 ${type} 超时`))
+      }, timeoutMs)
+      this.pending.set(id, { resolve, reject, timer })
+    })
+    try {
+      await sendAgentInput(this.tabId, JSON.stringify({ id, type, ...payload }))
+    } catch (error) {
+      // 写 stdin 失败：立即清掉 pending 与定时器，不留到超时
+      const request = this.pending.get(id)
+      if (request) {
+        clearTimeout(request.timer)
+        this.pending.delete(id)
+      }
+      throw error
+    }
+    return promise
+  }
+
+  /* ---------- 面向页面的命令封装 ---------- */
+
+  async prompt(message: string, behavior: StreamBehavior = 'followUp', images?: OmpImageContent[]): Promise<void> {
+    // 用户意图先记录；真正写入 RPC 前仍要等 omp ready 与宿主初始加载结束。
+    this.onUserInput?.()
+    await this.waitForInputReady()
+    // 记录原文：本地斜杠命令的输出帧不带命令名，用它标注输出块来源
+    this.state.lastPrompt = message
+    // 问题已发出、等首个回应帧：这段空窗期界面上要有「思考中」占位，
+    // 否则用户消息下面一片空白，看不出任务在不在跑
+    this.state.status.awaitingResponse = true
+    try {
+      await this.send('prompt', {
+        message,
+        streamingBehavior: behavior,
+        ...(images?.length ? { images } : {}),
+      })
+    } catch (error) {
+      // 发送失败：不能留着永远转不完的占位（失败原因由调用方 toast）
+      this.state.status.awaitingResponse = false
+      throw error
+    }
+    // 任务面板是会话级计划，跨回合常驻：新问题开始不预清空，
+    // 计划随 todo 工具 / turn_end 实时刷新
+    this.scheduleStateRefresh()
+  }
+
+  /** 打断当前回合并立即发送（队列的「立即执行」；omp abort_and_prompt） */
+  async abortAndPrompt(message: string, images?: OmpImageContent[]): Promise<void> {
+    // 用户已用新消息顶掉这一轮：被打断回合的收尾不该触发自动重试
+    this.onUserInput?.()
+    await this.waitForInputReady()
+    this.userAborted = true
+    this.state.lastPrompt = message
+    this.state.status.awaitingResponse = true
+    try {
+      await this.send('abort_and_prompt', {
+        message,
+        ...(images?.length ? { images } : {}),
+      })
+    } catch (error) {
+      this.state.status.awaitingResponse = false
+      throw error
+    }
+    this.scheduleStateRefresh()
+  }
+
+  /** 追加一条「插话」（omp steer）：立即插入当前回合，可打断剩余工具调用 */
+  async steer(message: string, images?: OmpImageContent[]): Promise<void> {
+    this.onUserInput?.()
+    await this.waitForInputReady()
+    this.state.lastPrompt = message
+    await this.send('steer', { message, ...(images?.length ? { images } : {}) })
+  }
+
+  /** 追加一条「追问」（omp follow_up）：当前回合结束后再处理（追问属于新问题） */
+  async followUp(message: string, images?: OmpImageContent[]): Promise<void> {
+    this.onUserInput?.()
+    await this.waitForInputReady()
+    this.state.lastPrompt = message
+    // 追问同样要等 omp 起新回合：空窗期也给出「思考中」占位
+    this.state.status.awaitingResponse = true
+    try {
+      await this.send('follow_up', { message, ...(images?.length ? { images } : {}) })
+    } catch (error) {
+      this.state.status.awaitingResponse = false
+      throw error
+    }
+    this.scheduleStateRefresh()
+  }
+
+  /**
+   * 中止当前回合。
+   *
+   * `abort_bash` 是必需的一并发：omp 的 bash 工具**并发**于常规命令序列化运行
+   * （RPC 文档「Shell 是常规命令序列化中的一个例外」），agent 回合被 abort 后
+   * 那条命令仍会跑到自然结束。只发 `abort` 时用户会看到「点了停止但命令还在跑」，
+   * 长编译 / 长测试尤其明显。两条并发下发：谁先到谁生效，另一条失败（未知命令的
+   * 老版本 omp）只记 warn，不影响另一条已生效的路径。
+   */
+  async abort(): Promise<void> {
+    await this.waitForInputReady()
+    this.userAborted = true
+    await Promise.all([
+      this.send('abort'),
+      // 老版本 omp 没有 abort_bash；失败只记日志，abort 那条已生效
+      this.send('abort_bash').catch((error: unknown) => {
+        logWarn('session', 'abort_bash 未生效', { detail: error instanceof Error ? error.message : String(error) })
+      }),
+    ])
+  }
+
+  /**
+   * 重试最近一个失败回合（自动重试引擎与「重试」按钮共用）。
+   *
+   * RPC 没有 retry 命令，改写走消息通道的 `/retry`：omp 会剥掉失败的 assistant 回合
+   * 并按新回合重新发送请求（实测返回 agentInvoked=true，HTTP 立即重发）。
+   * `/retry` 自身也要经 prompt 下发，所以这里不能复用 prompt()（它会改 lastPrompt）。
+   *
+   * 返回 omp 是否真的开始重试（false = 没有可重试的失败回合）。
+   */
+  async retryTurn(): Promise<boolean> {
+    await this.waitForInputReady()
+    // 重试同样是「发出后等回应」：空窗期也要有「思考中」占位
+    this.state.status.awaitingResponse = true
+    let payload: Record<string, unknown>
+    try {
+      payload = await this.send('prompt', { message: '/retry' })
+    } catch (error) {
+      this.state.status.awaitingResponse = false
+      throw error
+    }
+    const started = payload.agentInvoked === true
+    // 没有可重试的失败回合：omp 不会起新回合，占位必须立刻收起
+    if (!started) this.state.status.awaitingResponse = false
+    return started
+  }
+
+  /**
+   * 把暂存的待办写回引擎（omp RPC `set_todos`）。
+   *
+   * 为什么不能只恢复界面态：`get_state.todoPhases` 是会话状态的唯一数据源，
+   * 而 omp 的待办本身是**进程内存态**（--resume 不还原，见 session-registry）。
+   * 只把数组塞回 `state.todos` 的后果是界面显示一切正常、引擎侧却是空的：
+   * todo 工具下一次调用会基于空列表重建，todo_reminder 也不再触发，
+   * 模型不知道自己处在第几步。写回后引擎与界面同源。
+   *
+   * 失败静默：这是「resume 后的体验补全」，不该让 resume 本身失败。
+   */
+  async setTodos(phases: TodoPhaseView[]): Promise<void> {
+    const payload = phases.map((phase) => ({
+      name: phase.name,
+      tasks: phase.tasks.map((task) => ({
+        content: task.content,
+        status: task.status,
+        ...(task.blocker ? { blocker: task.blocker } : {}),
+      })),
+    }))
+    await this.send('set_todos', { phases: payload })
+  }
+
+  async refreshState(): Promise<void> {
+    const generation = ++this.stateSnapshotGeneration
+    const contextGeneration = ++this.contextSnapshotGeneration
+    const payload = await this.send('get_state')
+    // latest-wins：只有当前代数且 runtime 仍存活时，才允许快照写回 state。
+    if (this.disposed || generation !== this.stateSnapshotGeneration) return
+    // 兼容两种包裹：{state:{...}} 与直接返回 state 本体
+    const snapshot = payload.state ?? payload
+    applySnapshot(this.state, contextGeneration === this.contextSnapshotGeneration ? snapshot : withoutContextSnapshot(snapshot))
+  }
+
+  async refreshModels(): Promise<void> {
+    const generation = ++this.modelsSnapshotGeneration
+    const payload = await this.send('get_available_models')
+    if (this.disposed || generation !== this.modelsSnapshotGeneration) return
+    applyModels(this.state, payload.models, payload.defaultId)
+  }
+
+  /**
+   * 拉取可用斜杠命令（启动帧 available_commands_update 之外的兜底通道）。
+   * 这是可选增强：调用方必须容错，失败只影响 `/` 补全清单，不影响会话可用性。
+   * 超时也给短一些（响应含全部内置 + 技能 + 扩展命令，帧较大），避免半个 pending 挂很久。
+   */
+  async refreshCommands(timeoutMs = COMMANDS_TIMEOUT_MS): Promise<void> {
+    const generation = ++this.commandsSnapshotGeneration
+    const payload = await this.send('get_available_commands', {}, timeoutMs)
+    if (this.disposed || generation !== this.commandsSnapshotGeneration) return
+    applyCommands(this.state, payload.commands)
+  }
+
+  /** 拉取本会话累计用量（get_session_stats，omp 侧 `/session` 同源） */
+  async refreshSessionStats(): Promise<void> {
+    const generation = ++this.statsSnapshotGeneration
+    const contextGeneration = ++this.contextSnapshotGeneration
+    const payload = await this.send('get_session_stats')
+    if (this.disposed || generation !== this.statsSnapshotGeneration) return
+    applySessionStats(this.state, contextGeneration === this.contextSnapshotGeneration ? payload : withoutContextSnapshot(payload))
+  }
+
+  /**
+   * 切换模型。omp 的 RPC 契约是**分开的 provider + modelId**（见 setModelPayload）；
+   * 归属查不到时抛错，由调用方提示用户，而不是发一个注定失败的请求。
+   */
+  async setModel(selector: string): Promise<void> {
+    const payload = setModelPayload(selector, this.state.models)
+    if (!payload) {
+      throw new Error(i18n.global.t('omp.modelSwitchNotFound', { model: selector.trim() }))
+    }
+    await this.send('set_model', payload)
+  }
+
+  async setThinkingLevel(level: string): Promise<void> {
+    await this.send('set_thinking_level', { level })
+  }
+
+  async setFastMode(enabled: boolean): Promise<void> {
+    await this.send('set_fast_mode', { enabled })
+  }
+
+  /**
+   * 低优先级服务层（omp `/slow`，18.3.1+）：更便宜但更慢的服务档位。
+   *
+   * omp 侧对不支持的模型直接报错（`Slow mode is unavailable for the current model.`），
+   * 与 set_fast_mode 同构，调用方负责回滚乐观更新。
+   */
+  async setSlowMode(enabled: boolean): Promise<boolean> {
+    const payload = await this.send('set_slow_mode', { enabled })
+    return payload.enabled === true
+  }
+
+  /**
+   * omp 引擎自身的自动压缩开关（compaction.enabled 的会话内覆盖）。
+   *
+   * 与桌面端「空闲自动压缩」不同：那个由 GUI 在空闲时主动 compact，这个由引擎在
+   * 上下文触顶时自己压缩。关掉它只影响本会话，不改用户 settings。
+   *
+   * **不回写本地状态**：响应只回 { command }，没有新值可依；而调用方（ContextPanel →
+   * TranscriptPane）已经做了乐观写入，两处都写就成了同一字段的两个写者——
+   * 快速连点两次时，先发的响应晚到会把后点的状态覆盖成相反值。写入只由调用方负责。
+   */
+  async setAutoCompaction(enabled: boolean): Promise<void> {
+    await this.send('set_auto_compaction', { enabled })
+  }
+
+  /**
+   * 取消引擎正在等待的自动重试退避（omp abort_retry）。
+   *
+   * 退避可长达数十秒，期间会话不流式也不结束；没有这个入口用户只能干等。
+   * 取消会引来 `auto_retry_end {success:false, finalError:"Retry cancelled"}`。
+   */
+  async abortRetry(): Promise<void> {
+    await this.send('abort_retry')
+  }
+
+  /** omp 侧队列出队粒度：one-at-a-time 每回合一条 / all 整队一次 */
+  async setSteeringMode(mode: 'all' | 'one-at-a-time'): Promise<void> {
+    await this.send('set_steering_mode', { mode })
+  }
+
+  async setFollowUpMode(mode: 'all' | 'one-at-a-time'): Promise<void> {
+    await this.send('set_follow_up_mode', { mode })
+  }
+
+  /** 插话时机：immediate 工具调用之间即可打断 / wait 回合结束后 */
+  async setInterruptMode(mode: 'immediate' | 'wait'): Promise<void> {
+    await this.send('set_interrupt_mode', { mode })
+  }
+
+  async compact(): Promise<void> {
+    await this.waitForInputReady()
+    await this.send('compact')
+  }
+
+  async renameSession(name: string): Promise<void> {
+    await this.send('set_session_name', { name })
+  }
+
+  /**
+   * 导出会话为独立 HTML（omp RPC export_html，响应 { path }）。
+   * outputPath 建议显式给：omp 缺省会写进自身 cwd（即会话工程目录根），
+   * 不是用户可预期的落点——由调用方按会话文件位置推导。
+   */
+  async exportHtml(outputPath: string): Promise<string> {
+    const payload = await this.send('export_html', { outputPath })
+    return typeof payload.path === 'string' ? payload.path : ''
+  }
+
+  /** 生成交接文档并就地压缩（omp RPC handoff；omp 侧拒绝流式中调用） */
+  async handoff(customInstructions?: string): Promise<Record<string, unknown>> {
+    await this.waitForInputReady()
+    return this.send('handoff', customInstructions ? { customInstructions } : {})
+  }
+
+  async respondUi(requestId: string, fields: Record<string, unknown>): Promise<void> {
+    this.state.uiRequests = this.state.uiRequests.filter((request) => request.id !== requestId)
+    // UI 应答按尽力而为处理：实测 omp 对部分扩展方法不回响应帧，等满默认超时
+    // 只会把拒绝漏成「未处理的 Promise 拒绝」刷日志；失败只记 warn，不再向上抛
+    await this.send('extension_ui_response', { id: requestId, ...fields }, UI_RESPONSE_TIMEOUT_MS).catch((error) => {
+      logWarn('session', 'extension_ui_response 应答未确认', { requestId, message: error instanceof Error ? error.message : String(error) })
+    })
+  }
+
+  /**
+   * 拉取会话全量历史（get_messages_page 按 cursor 向后翻页）。
+   *
+   * 契约（实测 v18）：请求 `{ cursor?, limit }`，响应 `{ messages, nextCursor?, totalMessages }`；
+   * 页从最老消息开始向后推进，`nextCursor` 缺席即到尾。此前实现发的是 `before`、读的是
+   * `hasMore`/`nextBefore` —— omp 两边都不认识，循环在第一页后即 break，长会话只加载
+   * 到前 200 条原始消息，「本会话用时」与消息流在中断/重开后大幅缩水（实测 2.6h → 0.8h）。
+   *
+   * 翻页期间 omp 会因 streaming/compacting 拒绝（session_busy）：这里直接失败，
+   * 由调用方静默容错（历史是打开会话时的增强，不是关键路径）。
+   *
+   * historyGen：分支切换（reloadTranscript）会作废在途的分页循环——树面板允许在
+   * 非流式但初始分页未完时分支，两路并发写 messages 会把新旧路径混在一条流里。
+   */
+  private historyGen = 0
+
+  /**
+   * 历史加载状态，供提示条展示。
+   * - loaded/total：已翻到的条数 / 引擎通告的总量（**引擎口径**：含 toolResult 等
+   *   不单独成条的原始消息）；
+   * - retained：当前实际留在内存里、真正渲染出来的条数（toolResult 已并入所属
+   *   工具卡，故必然小于 loaded）；
+   * - truncated：确实有内容被保留窗口裁掉，用户可主动「查看完整会话」；
+   * - error：最近一次加载失败的展示文案（空 = 无失败）。放在会话状态而非
+   *   组件局部 ref：初始加载 / 「查看完整会话」/ 分支重载三条路径共用同一个提示条。
+   *
+   * retained 与 loaded 口径不同，**不可直接比大小**（见 loadHistory 里 truncated 的判据）。
+   */
+  readonly historyProgress = ref({ loading: false, loaded: 0, total: 0, retained: 0, truncated: false, error: '' })
+
+  /**
+   * 拉取历史。
+   *
+   * 分两件事：
+   * 1. **翻到 nextCursor 为空为止**。早先这里有 20 页硬上限，超出部分被静默丢弃，
+   *    用户表现为「刚发的对话不见了」且没有任何提示——宁可慢，不能少。
+   * 2. **默认只保留最近 HISTORY_RETAIN_MESSAGES 条**。大动��的会话动辄数千条，
+   *    全部塞进 reactive 数组的内存开销远超收益；每页合并后丢掉更早的整轮。
+   *    丢多少一定会在提示条上写明，并留「查看完整会话」的入口。
+   */
+  async loadHistory(options: { retainAll?: boolean } = {}): Promise<void> {
+    const gen = this.historyGen
+    if (this.disposed) return
+    const retainAll = options.retainAll === true
+    const progress = this.historyProgress
+    let cursor: string | undefined
+    let totalMessages: number | undefined
+    let loadedMessages = 0
+    const seenCursors = new Set<string>()
+    const startedAt = Date.now()
+    // 骨架索引随每次分页重建（分支重载 / 全量重拉都走这里）；全量（retainAll）
+    // 不产生裁剪，重置后自然为空，「更早历史」索引行随之消失
+    this.state.historyTurns = []
+    progress.value = { loading: true, loaded: 0, total: 0, retained: 0, truncated: false, error: '' }
+    try {
+      for (let page = 0; page < HISTORY_MAX_PAGES; page += 1) {
+        if (this.disposed || this.historyGen !== gen) return
+        if (Date.now() - startedAt > HISTORY_MAX_ELAPSED_MS) {
+          throw new Error('RPC message pagination exceeded the time budget')
+        }
+        if (cursor !== undefined) {
+          if (seenCursors.has(cursor)) throw new Error('RPC message pagination repeated a cursor')
+          seenCursors.add(cursor)
+        }
+        const payload = await this.sendHistoryPage(cursor)
+        if (this.disposed || this.historyGen !== gen) return
+        const advertisedTotal = payload.totalMessages
+        if (!Number.isSafeInteger(advertisedTotal) || (advertisedTotal as number) < 0) {
+          throw new Error('RPC message pagination returned an invalid total')
+        }
+        if (totalMessages !== undefined && totalMessages !== advertisedTotal) {
+          throw new Error('RPC message pagination returned an inconsistent total')
+        }
+        totalMessages = advertisedTotal as number
+        if (!Array.isArray(payload.messages)) throw new Error('RPC message pagination returned invalid messages')
+        loadedMessages += payload.messages.length
+        if (loadedMessages > totalMessages) throw new Error('RPC message pagination exceeded the advertised total')
+        mergeHistoryPage(this.state, payload.messages)
+        // 每页合并完就收一次：把「翻到哪」与「内存里留多少」两件事分开，
+        // 进度条上的 loaded 是真实翻到的位置，retained 才是用户能看到的条数
+        const retained = retainAll
+          ? this.state.messages.length
+          : trimOldestTurns(this.state, HISTORY_RETAIN_MESSAGES)
+        progress.value = {
+          loading: true,
+          loaded: loadedMessages,
+          total: totalMessages,
+          retained,
+          // 截断判据必须与 retained 同口径：**只认「确实裁掉了内容」**（骨架索引非空）。
+          // 此前拿 retained（渲染条数，toolResult 已并入工具卡不单独成条）与
+          // loadedMessages（omp 原始消息数，含 toolResult）比大小，两个口径本就不同：
+          // 实测本仓会话 623 条原始消息只渲染 308 条，恒为 true —— 于是每次都谎报
+          // 「未完整加载」、永远挂着「查看完整会话」，点完还是同一个数字，看着像卡住。
+          truncated: this.state.historyTurns.length > 0,
+          error: '',
+        }
+        // 新旧契约都认：优先 nextCursor（v18 实际字段），旧字段 nextBefore 仅作兜底
+        const next =
+          typeof payload.nextCursor === 'string' && payload.nextCursor
+            ? payload.nextCursor
+            : typeof payload.nextBefore === 'string' || typeof payload.nextBefore === 'number'
+              ? String(payload.nextBefore)
+              : undefined
+        if (next === undefined) {
+          if (loadedMessages !== totalMessages) {
+            throw new Error('RPC message pagination ended before the advertised total')
+          }
+          return
+        }
+        if (next === cursor || seenCursors.has(next)) throw new Error('RPC message pagination repeated a cursor')
+        cursor = next
+      }
+      throw new Error('RPC message pagination exceeded the page budget')
+    } catch (error) {
+      // 失败文案写进会话状态：忙态给可行动的人话（等本轮结束再重试），其余原样透出；
+      // 此前点击「查看完整会话」的失败只落进组件局部 ref，初始加载失败更是只进日志，
+      // 两条路都到不了用户眼前。日志同步落一份，方便事后取证
+      if (this.historyGen === gen) {
+        progress.value = {
+          ...progress.value,
+          loading: false,
+          error: isHistoryBusyError(error)
+            ? i18n.global.t('omp.historyBusy')
+            : error instanceof Error
+              ? error.message
+              : String(error),
+        }
+      }
+      logWarn('session', '历史分页失败', {
+        tabId: this.tabId,
+        message: error instanceof Error ? error.message : String(error),
+      })
+      throw error
+    } finally {
+      if (this.historyGen === gen) progress.value = { ...progress.value, loading: false }
+    }
+  }
+
+  /**
+   * 载入完整历史（用户在提示条上点「查看完整会话」）：清掉保留窗口的裁剪再翻一遍。
+   *
+   * 失败时回滚清空动作：分页从最老消息开始、逐页追加，不先清空会和保留窗口里的
+   * 最新消息错序，所以必须清；但清完就翻页失败的话，用户眼前的最近 400 条也被
+   * 抹掉了——按 gen 守卫回滚，只有没有被更新的加载（gen 已变）接管时才还原。
+   */
+  async loadFullHistory(): Promise<void> {
+    const gen = ++this.historyGen
+    const previous = this.state.messages
+    const previousTurns = this.state.historyTurns
+    this.state.messages = []
+    try {
+      await this.loadHistory({ retainAll: true })
+    } catch (error) {
+      if (this.historyGen === gen && !this.disposed) {
+        this.state.messages = previous
+        this.state.historyTurns = previousTurns
+      }
+      throw error
+    }
+  }
+
+  /**
+   * 取一页历史，瞬时错误退避重试。
+   *
+   * 这两类错误原先直接把整次加载打断、并被上游 allSettled 静默吞掉：
+   * - `session_busy`：会话正在流式 / 压缩时 omp 直接拒翻页，重开一个繁忙会话会整个空白；
+   * - `stale_cursor`：翻页途中追加了一条消息，后续页的 cursor 校验（含 messageCount）就失效了。
+   */
+  private async sendHistoryPage(cursor: string | undefined): Promise<Record<string, unknown>> {
+    let lastError: unknown
+    for (let attempt = 0; attempt <= HISTORY_RETRY_LIMIT; attempt += 1) {
+      try {
+        return await this.send('get_messages_page', {
+          ...(cursor !== undefined ? { cursor } : {}),
+          limit: HISTORY_PAGE_LIMIT,
+        })
+      } catch (error) {
+        lastError = error
+        if (!isTransientHistoryError(error) || attempt === HISTORY_RETRY_LIMIT) throw error
+        if (this.disposed) throw error
+        await new Promise((resolve) => setTimeout(resolve, HISTORY_RETRY_BACKOFF_MS * (attempt + 1)))
+      }
+    }
+    throw lastError
+  }
+
+  /* ---------- 会话树（分支 / 树导航） ---------- */
+
+  /** 拉取会话树（get_tree：条目父子结构 + 当前活动叶子） */
+  async getSessionTree(): Promise<SessionTreeView> {
+    const payload = await this.send('get_tree')
+    return parseSessionTree(payload.tree, payload.leafId)
+  }
+
+  /**
+   * 从指定条目创建新分支（omp RPC branch）：所选消息恢复为可编辑草稿文本返回，
+   * 会话活动端点移到新分支。返回后应调 reloadTranscript() 重载消息流；
+   * 草稿文本（选 user 消息时非空）由调用方回填输入栏，用户改完再发出。
+   */
+  async branchAt(entryId: string): Promise<{ text: string; cancelled: boolean }> {
+    const payload = await this.send('branch', { entryId })
+    return { text: typeof payload.text === 'string' ? payload.text : '', cancelled: payload.cancelled === true }
+  }
+
+  /**
+   * 分叉到**新的会话文件**（omp RPC fork）：把历史（到 entryId 为止，省略则整会话）
+   * 连同产物写进一个新会话文件，当前会话随即切到那里。
+   *
+   * 与 branch 的区别（实测确认）：branch 在同一文件内移动活动端点，原路径仍在树里；
+   * fork 是把会话搬到新文件，原文件保持完整——侧栏因此会多出一条会话。适用
+   * 「从这点另开一个方向，且不想让原会话被改动」。
+   *
+   * 返回值与 branch 同形：cancelled=true 表示 omp 未执行（无历史可分叉等）；
+   * 实测成功的返回是 `{cancelled:false}` 且不带 text。
+   */
+  async forkAt(entryId?: string): Promise<{ text: string; cancelled: boolean }> {
+    const payload = await this.send('fork', entryId ? { entryId } : {})
+    return { text: typeof payload.text === 'string' ? payload.text : '', cancelled: payload.cancelled === true }
+  }
+
+  /* ---------- 目标模式（goal） ---------- */
+
+  /**
+   * 目标读改（omp RPC goal）。
+   *
+   * op 语义（实测）：
+   * - `get`：读当前目标（无目标时返回 `{goal:null, state:null}`）
+   * - `create`：建目标，**不会自动起跑 agent**——目标登记后等你下一条消息，
+   *   所以 UI 不需要「这会立即开始执行」的告诫；`objective` 必填（缺了 omp 报错）
+   * - `pause` / `resume` / `drop`：暂停、恢复、丢弃
+   *
+   * `token_budget` 是**下划线**参数名（omp 命令表如此，实测接受）。
+   * 返回归一成 OmpGoalState | null；同时把结果写进 state.goal，
+   * 让不依赖 goal_updated 帧的调用路径也能立刻看到变化。
+   */
+  async goal(
+    op: 'get' | 'create' | 'resume' | 'pause' | 'drop',
+    options: { objective?: string; tokenBudget?: number } = {},
+  ): Promise<OmpGoalState | null> {
+    const payload = await this.send('goal', {
+      op,
+      ...(options.objective ? { objective: options.objective } : {}),
+      ...(options.tokenBudget && options.tokenBudget > 0 ? { token_budget: options.tokenBudget } : {}),
+    })
+    // 应答把 state 放在顶层；缺它就退回用 goal 字段自己拼（老版本可能只回 goal）
+    const next = parseGoalState(payload.state) ?? parseGoalState(payload)
+    if (!this.disposed) this.state.goal = next
+    return next
+  }
+
+  /* ---------- 宿主交互能力开关 ---------- */
+
+  /**
+   * 开启/关闭 ask 批量问答（omp RPC set_ask_dialog）。
+   * 开启后，一次 ask 工具调用的全部问题打包成单个 extension_ui_request（method:'ask'）
+   * 下发，宿主一次答完；关闭则退回 omp 默认的逐条 select/input 路径。
+   * 返回值是 omp 实际生效的设置（不是我们请求的值）。
+   */
+  async setAskDialog(enabled: boolean): Promise<boolean> {
+    const payload = await this.send('set_ask_dialog', { enabled })
+    return payload.enabled === true
+  }
+
+  /* ---------- 侧问（btw：主回合不中断的旁路提问） ---------- */
+  /**
+   * 提一个侧问（omp RPC btw）。
+   * `recordId` 省略 = 新话题；给出 = 在该话题下追问。
+   * 回答经 btw_delta / btw_record 帧流式回到 state.btw，不进主转录。
+   */
+  async btw(question: string, recordId?: string): Promise<void> {
+    await this.send('btw', { question, ...(recordId ? { recordId } : {}) })
+  }
+
+  /** 取消运行中的侧问（recordId 省略 = 取消当前运行的那个）。返回是否真的取消了 */
+  async btwCancel(recordId?: string): Promise<boolean> {
+    const payload = await this.send('btw_cancel', recordId ? { recordId } : {})
+    return payload.cancelled === true
+  }
+
+  /** 侧问历史（新到旧）；用于会话恢复后补齐面板内容 */
+  async btwHistory(): Promise<void> {
+    const payload = await this.send('get_btw_history')
+    const records = payload.records
+    if (!Array.isArray(records)) return
+    const parsed = records.map(parseBtwRecord).filter((item): item is BtwRecordView => item !== null)
+    // 服务端按新到旧返回；面板按时间正序展示，这里翻过来保持「先后」直觉
+    this.state.btw = parsed.reverse()
+  }
+
+  /**
+   * 分支切换后重载消息流：清空本地消息再全量翻页（当前路径已变；在途分页循环作废）。
+   * 失败时回滚清空动作（gen 守卫，同 loadFullHistory）：留旧路径的内容好过留一块空白，
+   * 失败文案由 historyProgress.error 呈现，用户可从提示条重试。
+   */
+  async reloadTranscript(): Promise<void> {
+    if (this.disposed) return
+    const gen = ++this.historyGen
+    const previous = this.state.messages
+    const previousTurns = this.state.historyTurns
+    this.state.messages = []
+    try {
+      await this.loadHistory()
+    } catch (error) {
+      if (this.historyGen === gen && !this.disposed) {
+        this.state.messages = previous
+        this.state.historyTurns = previousTurns
+      }
+      throw error
+    }
+  }
+
+  /* ---------- 子智能体（Agent Hub 数据面） ---------- */
+
+  /** 拉取子智能体当前快照；快照外的本地终态项由 applySubagents 保留 */
+  async refreshSubagents(): Promise<void> {
+    const generation = ++this.subagentsSnapshotGeneration
+    const payload = await this.send('get_subagents')
+    if (this.disposed || generation !== this.subagentsSnapshotGeneration) return
+    applySubagents(this.state, payload.subagents)
+  }
+
+  /**
+   * 增量拉取子智能体转录（get_subagent_messages）。
+   * 响应含 fromByte/nextByte（字节游标）与 reset（转录文件被截断/替换 → 调用方清空本地缓存重来）。
+   * existingMessages 只用于跨页 toolResult 回挂，不会发进 RPC。
+   */
+  async subagentMessages(selector: {
+    subagentId?: string
+    sessionFile?: string
+    fromByte?: number
+    existingMessages?: ChatMessage[]
+  }): Promise<{
+    sessionFile: string
+    fromByte: number
+    nextByte: number
+    reset: boolean
+    messages: ChatMessage[]
+  }> {
+    const requestedFromByte =
+      typeof selector.fromByte === 'number' && Number.isSafeInteger(selector.fromByte) && selector.fromByte >= 0
+        ? selector.fromByte
+        : undefined
+    const payload = await this.send('get_subagent_messages', {
+      ...(selector.subagentId ? { subagentId: selector.subagentId } : {}),
+      ...(selector.sessionFile ? { sessionFile: selector.sessionFile } : {}),
+      ...(requestedFromByte !== undefined ? { fromByte: requestedFromByte } : {}),
+    })
+    const fromByte = payload.fromByte
+    const nextByte = payload.nextByte
+    if (
+      typeof fromByte !== 'number' ||
+      !Number.isSafeInteger(fromByte) ||
+      fromByte < 0 ||
+      typeof nextByte !== 'number' ||
+      !Number.isSafeInteger(nextByte) ||
+      nextByte < fromByte
+    ) {
+      throw new Error('get_subagent_messages returned an invalid byte cursor')
+    }
+    return {
+      sessionFile: typeof payload.sessionFile === 'string' ? payload.sessionFile : '',
+      fromByte,
+      nextByte,
+      reset: payload.reset === true,
+      messages: subagentTranscriptToMessages(payload.messages, fromByte, payload.reset === true ? [] : selector.existingMessages),
+    }
+  }
+
+  /* ---------- Provider 登录（OAuth 订阅服务） ---------- */
+
+  /** OAuth 登录通道清单（get_login_providers：id/name/available/authenticated） */
+  async loginProviders(): Promise<OmpLoginProvider[]> {
+    const payload = await this.send('get_login_providers')
+    return parseLoginProviders(payload.providers)
+  }
+
+  /**
+   * 发起 Provider 登录（omp RPC login）。omp 会经 extension_ui_request 发出
+   * open_url（浏览器授权页，UiRequestDialog 自动打开）与 input（粘贴回调地址/授权码）帧，
+   * 全程由现有 UI 请求对话框驱动；进度经 notify 帧弹右上角通知。
+   */
+  async loginProvider(providerId: string): Promise<void> {
+    await this.send('login', { providerId }, LOGIN_TIMEOUT_MS)
+  }
+
+  /* ---------- Provider 登出（凭据清除） ---------- */
+
+  /**
+   * 该 provider 下可登出的凭据清单（get_logout_accounts）。
+   * 一条 provider 可能存有多份凭据（API key 与 OAuth 各一），所以登出是「选一条删」而非
+   * 「整供应商清空」。旧版 omp / mock 无此命令时 `accounts` 缺席 → 返回空清单。
+   */
+  async logoutAccounts(providerId: string): Promise<OmpLogoutAccount[]> {
+    const payload = await this.send('get_logout_accounts', { providerId })
+    return parseLogoutAccounts(payload.accounts)
+  }
+
+  /**
+   * 删除一份已存凭据（omp RPC logout）。
+   * 返回 remainingSource：非空表示该 provider 仍有其它凭据生效（例如删了 OAuth 但
+   * 环境变量里的 API key 还在），调用方据此提示用户「并未完全登出」。
+   * 凭据已不存在时 omp 侧返回失败（幂等性由调用方处理：重拉清单即可）。
+   */
+  async logoutProvider(providerId: string, credentialId: number): Promise<string> {
+    const payload = await this.send('logout', { providerId, credentialId })
+    return typeof payload.remainingSource === 'string' ? payload.remainingSource : ''
+  }
+
+  /* ---------- 子智能体控制 ---------- */
+
+  /**
+   * 硬取消一个运行中的子智能体（cancel_subagent）。
+   * 返回 false = 该子智能体已不在运行（可能刚刚自己结束），不算错误。
+   * 状态无需手动改：omp 会推 subagent_lifecycle 帧，applySubagentFrame 负责归并。
+   */
+  async cancelSubagent(subagentId: string): Promise<boolean> {
+    const payload = await this.send('cancel_subagent', { subagentId })
+    return payload.cancelled === true
+  }
+
+  /**
+   * 以「用户身份」给运行中的子智能体发一条引导消息（steer_subagent）。
+   * 与主会话的 steer 语义一致：在不打断其当前工具执行的前提下插入指示。
+   */
+  async steerSubagent(subagentId: string, message: string): Promise<void> {
+    await this.send('steer_subagent', { subagentId, message })
+  }
+}

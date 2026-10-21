@@ -1,0 +1,22 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "OMP Desktop Test",
+  "mainBinaryName": "ompdesktop-test",
+  "identifier": "com.argustang.ompdesktop.test",
+  "version": "0.0.0-test",
+  "build": {
+    "beforeBuildCommand": "pnpm build --mode test"
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "startMenuFolder": "OMP Desktop Test"
+      }
+    }
+  }
+}

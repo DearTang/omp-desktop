@@ -1,0 +1,785 @@
+<script setup lang="ts">
+/**
+ * 任务面板（会话窗口右上角，默认展开）——右侧任务概览 HUD：
+ * - 进程：AI 的 todoPhases（阶段 + 任务状态 + 完成度）；
+ * - 终端：bash 工具调用的统计（累计耗时 · 后台数）与逐条命令；
+ * - 智能体：task 工具调起的子智能体列表与执行状态（六态词汇表 + 类型/后台标记，
+ *   对齐 ZCode 的子代理投影）。
+ *
+ * 布局（v1.28.0 调整）：冻结行只留**计数**，三个区块的标题与折叠开关都收进面板体内。
+ * 此前进程清单的标题行浮在冻结行、清单在面板体，标题与内容被面板边缘割开，
+ * 读起来像两个东西。现在冻结行是「概览条」（进程 x/y · 终端 n · 智能体 n），
+ * 点计数可展开对应区块；区块自己的头留在内容上方。
+ */
+import { computed, ref, type Ref } from 'vue'
+import { useLocale } from '@/composables/useLocale'
+import { useNow } from '@/composables/useNow'
+import { useViewActive } from '@/composables/useViewActive'
+import { MyIcon, MyTag } from '@/components/MyUI'
+import type { SubagentView, ToolCallView, TodoItemView, TodoPhaseView, TodoStatus } from '@/services/omp/transcript'
+import {
+  agentRunStateSemantics,
+  statusCssStyle,
+  todoStatusSemantics,
+  type StatusSemantics,
+} from '@/services/omp/status-semantics'
+import {
+  agentElapsedMs,
+  summarizeTools,
+  translateTaskText,
+  AGENT_STATE_LABEL_KEYS,
+  type AgentRunState,
+} from './task-hud'
+import { formatDurationLong } from '@/services/omp/turn-stats'
+import { useSessionUi } from './session-ui-state'
+
+
+const { t } = useLocale()
+const props = defineProps<{
+  phases: TodoPhaseView[]
+  tools: ToolCallView[]
+  activeAgentId?: string | null
+  /**
+   * 子智能体实时快照。后台/批量派发的 task 工具派发即返回 success，
+   * 工具条目上的终态是「派发成功」而非「子智能体跑完」——不接快照的话面板会把
+   * 还在跑的子智能体显示成「耗时 <1s」（用户实测 01a14259）。
+   */
+  subagents?: SubagentView[]
+  /** 右侧详情窗口当前展开的终端条目（用于高亮选中项） */
+  activeRunId?: string | null
+  /** 会话空闲（回合已结束/进程已退出）：仍处 running 的调用降级为「已中断」 */
+  idle?: boolean
+  /** 会话历史正在重载（切分支 / 查看完整会话）：清空期沿用上一帧可见性，防面板闪退 */
+  historyBusy?: boolean
+  tabId?: string
+}>()
+const emit = defineEmits<{ 'select-agent': [id: string]; 'select-run': [id: string] }>()
+
+/**
+ * 面板开合归会话显示状态（session-ui-state）：组件跨会话复用，ref 会串——
+ * 会话 A 收起任务面板后切到会话 B 仍停着收起态（用户 2026-10-15 报的串状态）。
+ * 用 computed 包装保留 Ref<boolean> 接口，调用方（计数芯片 toggleSection）不改。
+ */
+const sessionUi = useSessionUi(() => props.tabId)
+
+/** 整个面板默认展开（用户可收起，收起状态跟随会话） */
+const collapsed = computed({
+  get: () => sessionUi.value.hudCollapsed,
+  set: (value: boolean) => {
+    sessionUi.value.hudCollapsed = value
+  },
+})
+/**
+ * 区块默认开合：进程是这轮的主要叙事，默认展开；终端是命令流水，默认收起——
+ * 它的条目最吵（等宽长命令），默认摊开会把进程清单挤出视野。
+ */
+const procOpen = computed({
+  get: () => sessionUi.value.hudProcOpen,
+  set: (value: boolean) => {
+    sessionUi.value.hudProcOpen = value
+  },
+})
+const terminalOpen = computed({
+  get: () => sessionUi.value.hudTerminalOpen,
+  set: (value: boolean) => {
+    sessionUi.value.hudTerminalOpen = value
+  },
+})
+const agentsOpen = computed({
+  get: () => sessionUi.value.hudAgentsOpen,
+  set: (value: boolean) => {
+    sessionUi.value.hudAgentsOpen = value
+  },
+})
+
+interface CountChip {
+  key: 'proc' | 'terminal' | 'agents'
+  titleKey: 'omp.hudProcessTitle' | 'omp.hudTerminalTitle' | 'omp.hudAgentsTitle'
+  icon: string
+  count: number
+  text: string
+  /** 运行中：靠数字闪烁表达，不写「运行」二字 */
+  busy: boolean
+  open: Ref<boolean>
+}
+
+/** 概览条的三枚计数芯片：同一份描述驱动，改行为不用三处同步改 */
+const countChips = computed<CountChip[]>(() => [
+  {
+    key: 'proc',
+    titleKey: 'omp.hudProcessTitle',
+    icon: 'List',
+    count: total.value,
+    text: `${done.value}/${total.value}`,
+    busy: running.value > 0,
+    open: procOpen,
+  },
+  {
+    key: 'terminal',
+    titleKey: 'omp.hudTerminalTitle',
+    icon: 'Terminal',
+    count: terminal.value.total,
+    text: `${terminal.value.done}/${terminal.value.total}`,
+    busy: terminal.value.running > 0,
+    open: terminalOpen,
+  },
+  {
+    key: 'agents',
+    titleKey: 'omp.hudAgentsTitle',
+    icon: 'Robot',
+    count: agents.value.length,
+    text: `${agentsDone.value}/${agents.value.length}`,
+    busy: agentsRunning.value > 0,
+    open: agentsOpen,
+  },
+])
+
+/**
+ * 点计数芯片切换区块。面板收起时点「展开」要先撑开面板：
+ * 此前只翻区块开关——todo-body 是 v-show 隐藏的，点了没有任何可见变化，
+ * 是一枚死按钮。展开动作永远生效；收起动作在面板收起时无从谈起，忽略。
+ */
+function toggleSection(chip: CountChip): void {
+  chip.open.value = !chip.open.value
+  if (chip.open.value) collapsed.value = false
+}
+
+/* ---------- 进程（todoPhases） ---------- */
+
+const allTasks = computed(() => props.phases.flatMap((phase) => phase.tasks))
+const total = computed(() => allTasks.value.length)
+const done = computed(() => allTasks.value.filter((task) => task.status === 'completed').length)
+/**
+ * 执行中计数：会话空闲（回合已结束 / 进程已退出）时，in_progress 只是上一回合的残留状态，
+ * 不能再算「执行中」——否则会话已经停了，面板还挂着「执行中 1」。
+ */
+const running = computed(() =>
+  props.idle ? 0 : allTasks.value.filter((task) => task.status === 'in_progress').length,
+)
+
+/** 空闲时仍停留在 in_progress 的条目：展示为「已中断」（暂停图标），与真实执行区分 */
+function isPaused(task: TodoItemView): boolean {
+  return props.idle === true && task.status === 'in_progress'
+}
+
+function taskSemantics(task: TodoItemView): StatusSemantics {
+  return isPaused(task) ? agentRunStateSemantics('interrupted') : todoStatusSemantics(task.status)
+}
+
+function taskIcon(task: TodoItemView): string {
+  return taskSemantics(task).icon
+}
+
+/**
+ * 是否给图标挂转圈：真的在执行，而不是空闲态残留的 in_progress。
+ * 后者语义是「已中断」（暂停图标），让它转起来等于把停掉的活儿说成在跑。
+ */
+function isTodoBusy(task: TodoItemView): boolean {
+  return task.status === 'in_progress' && !isPaused(task)
+}
+
+function taskIconTitle(task: TodoItemView): string {
+  return isPaused(task) ? t('omp.agentStateInterrupted') : statusLabel(task.status)
+}
+
+const STATUS_LABEL_KEY: Record<TodoStatus, string> = {
+  pending: 'omp.todoPending',
+  in_progress: 'omp.todoInProgress',
+  completed: 'omp.todoCompleted',
+  blocked: 'omp.todoBlocked',
+  abandoned: 'omp.todoAbandoned',
+}
+
+function statusLabel(status: TodoStatus): string {
+  return t(STATUS_LABEL_KEY[status])
+}
+
+/** 任务原文（悬停 title 保留模型原文，避免术语映射后与工具输出对不上） */
+function taskTitle(task: TodoItemView): string {
+  return task.blocker ? `${task.content}（${task.blocker}）` : task.content
+}
+
+/**
+ * 阶段名 / 任务名：渲染前做术语映射（英文 → 当前语言），未命中保留原文。
+ * 只覆盖 AI 写出的计划任务文本；终端命令与智能体标签不在此列。
+ */
+function taskLabel(task: TodoItemView): string {
+  return translateTaskText(task.content, t)
+}
+
+function phaseLabel(name: string): string {
+  return translateTaskText(name, t)
+}
+
+/* ---------- 终端 / 智能体（工具调用聚合，六态展示状态） ---------- */
+
+const summary = computed(() =>
+  summarizeTools(props.tools, { idle: props.idle === true, subagents: props.subagents ?? [] }),
+)
+const terminal = computed(() => summary.value.terminal)
+const agents = computed(() => summary.value.agents)
+/** 智能体：已完成（非运行中）/ 正在运行，芯片「x/y」与闪烁都取这两值 */
+const agentsRunning = computed(() => agents.value.filter((agent) => agent.state === 'running').length)
+const agentsDone = computed(() => agents.value.length - agentsRunning.value)
+
+
+/** 每秒时钟：驱动运行中智能体的「已运行 x 分 x 秒」（无运行中智能体 / 视图被缓存时停表） */
+const viewActive = useViewActive()
+const now = useNow(1000, () => viewActive.value && agents.value.some((agent) => agent.state === 'running'))
+
+function agentDuration(agent: (typeof agents.value)[number]): string {
+  const ms = agentElapsedMs(agent, now.value)
+  return ms === undefined ? '' : formatDurationLong(ms, t)
+}
+
+/** 终端区块头部摘要：「15秒 · 1后台」（无后台调用时只显示耗时） */
+const terminalMeta = computed(() => {
+  const parts: string[] = []
+  if (terminal.value.totalMs > 0) parts.push(formatDurationLong(terminal.value.totalMs, t))
+  if (terminal.value.background > 0) parts.push(t('omp.hudBackground', { n: terminal.value.background }))
+  return parts.join(' · ')
+})
+
+/** 六态智能体/终端展示状态的唯一语义投影。 */
+function stateSemantics(state: AgentRunState): StatusSemantics {
+  return agentRunStateSemantics(state)
+}
+
+function stateLabel(state: AgentRunState): string {
+  return t(AGENT_STATE_LABEL_KEYS[state])
+}
+
+/**
+ * 面板显隐：三个数据源（计划 / 终端 / 智能体）任一非空就渲染。
+ *
+ * 历史重载（切分支、查看完整会话）期间 rpc-client 会把 messages 清空再翻页，
+ * 终端与智能体两个源瞬间归零，`v-if` 直接把整块 section 拆掉 ——
+ * 表现为「任务面板莫名其妙消失又出现」。重载是过程态不是空态，
+ * 期间沿用上一帧的可见性，翻完再收敛。
+ */
+const lastNonEmpty = ref(false)
+const visible = computed(() => {
+  const nonEmpty = total.value > 0 || terminal.value.total > 0 || agents.value.length > 0
+  if (nonEmpty) lastNonEmpty.value = true
+  // 只有确定加载完了才允许收回：清空只发生在历史重载那一刻
+  return nonEmpty || (lastNonEmpty.value && props.historyBusy === true)
+})
+</script>
+
+<template>
+  <section v-if="visible" class="todo-panel" :class="{ collapsed }">
+    <!-- 冻结行 = 概览条：只摆三个计数，点哪个展开/收起哪个区块。
+         区块自己的标题行在面板体内（见下），冻结行不再重复区块名与箭头。
+         计数芯片的可访问名必须是「区块名 + 数」：光秃秃的「3/5」读屏听不出管的是哪块。 -->
+    <header class="todo-head">
+      <span class="todo-title">{{ t('omp.hudTitle') }}</span>
+      <button
+        v-for="chip in countChips"
+        :key="chip.key"
+        v-show="chip.count > 0"
+        type="button"
+        class="hud-count"
+        :class="{ 'is-open': chip.open.value }"
+        :aria-expanded="chip.open.value"
+        :aria-label="`${t(chip.titleKey)}: ${chip.text}`"
+        :title="t(chip.titleKey)"
+        @click="toggleSection(chip)"
+      >
+        <!-- 运行中靠图标与数字一起闪：不再挂「运行 n」标签，概览条一列三枚更整齐 -->
+        <MyIcon :name="chip.icon" class="hud-count-icon" :class="{ 'is-busy': chip.busy, 'is-pulse': chip.busy }" />
+        <span class="hud-count-num" :class="{ 'is-busy': chip.busy }">{{ chip.text }}</span>
+      </button>
+      <span class="todo-flex" />
+      <button
+        type="button"
+        class="todo-toggle"
+        :title="collapsed ? t('omp.todoExpand') : t('omp.todoCollapse')"
+        :aria-expanded="!collapsed"
+        @click="collapsed = !collapsed"
+      >
+        <MyIcon :name="collapsed ? 'ArrowUp' : 'ArrowDown'" />
+      </button>
+    </header>
+
+    <div v-show="!collapsed" class="todo-body">
+      <!-- 进程：标题行与清单同在面板体内，冻结行只留计数 -->
+      <div v-if="total > 0" class="hud-section">
+        <button type="button" class="hud-section-head" :aria-expanded="procOpen" @click="procOpen = !procOpen">
+          <MyIcon :name="procOpen ? 'ArrowDown' : 'ArrowRight'" class="hud-chevron" />
+          <span class="hud-section-title">{{ t('omp.hudProcessTitle') }}</span>
+          <span class="hud-section-meta">{{ done }}/{{ total }}</span>
+        </button>
+        <div v-show="procOpen" class="hud-section-body">
+          <div v-for="(phase, index) in phases" :key="`${phase.name}-${index}`" class="todo-phase">
+            <div v-if="phase.name" class="todo-phase-name" :title="phase.name">{{ phaseLabel(phase.name) }}</div>
+            <ul class="todo-list">
+              <li
+                v-for="(task, taskIndex) in phase.tasks"
+                :key="`${task.content}-${taskIndex}`"
+                class="todo-item"
+                :class="[task.status, taskSemantics(task).className, { paused: isPaused(task) }]"
+                :style="statusCssStyle(taskSemantics(task))"
+              >
+                <MyIcon
+                  :name="taskIcon(task)"
+                  class="todo-icon"
+                  :class="{ 'is-spin': isTodoBusy(task) }"
+                  :title="taskIconTitle(task)"
+                />
+                <span class="todo-text" :title="taskTitle(task)">{{ taskLabel(task) }}</span>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </div>
+
+      <!-- 终端：bash 调用统计与命令清单 -->
+      <div v-if="terminal.total > 0" class="hud-section">
+        <button type="button" class="hud-section-head" :aria-expanded="terminalOpen" @click="terminalOpen = !terminalOpen">
+          <MyIcon :name="terminalOpen ? 'ArrowDown' : 'ArrowRight'" class="hud-chevron" />
+          <span class="hud-section-title">{{ t('omp.hudTerminalTitle') }}</span>
+          <span class="hud-section-meta">{{ terminal.done }}/{{ terminal.total }}</span>
+          <span v-if="terminalMeta" class="hud-section-meta">{{ terminalMeta }}</span>
+        </button>
+        <div v-show="terminalOpen" class="hud-section-body">
+          <ul class="todo-list">
+            <!-- 点条目 → 右侧详情窗口展开该命令的输出（此前是纯 li，点不动也看不到内容） -->
+            <li v-for="run in terminal.runs" :key="run.id" class="hud-run-row">
+              <button
+                type="button"
+                class="todo-item hud-run"
+                :class="[
+                  `hud-state-${run.state}`,
+                  stateSemantics(run.state).className,
+                  { 'is-active': run.id === props.activeRunId },
+                ]"
+                :style="statusCssStyle(stateSemantics(run.state))"
+                @click="emit('select-run', run.id)"
+              >
+                <MyIcon
+                  :name="stateSemantics(run.state).icon"
+                  class="todo-icon"
+                  :class="{ 'is-spin': run.state === 'running' }"
+                  :title="stateLabel(run.state)"
+                />
+                <code class="hud-run-cmd" :title="run.command">{{ run.command || '—' }}</code>
+                <span v-if="run.background" class="hud-run-flag">{{ t('omp.agentBackground') }}</span>
+                <span v-else-if="run.durationMs != null" class="hud-section-meta">{{ formatDurationLong(run.durationMs, t) }}</span>
+              </button>
+            </li>
+          </ul>
+        </div>
+      </div>
+
+      <!-- 智能体：task 工具调起的子智能体 -->
+      <div v-if="agents.length > 0" class="hud-section">
+        <button type="button" class="hud-section-head" :aria-expanded="agentsOpen" @click="agentsOpen = !agentsOpen">
+          <MyIcon :name="agentsOpen ? 'ArrowDown' : 'ArrowRight'" class="hud-chevron" />
+          <span class="hud-section-title">{{ t('omp.hudAgentsTitle') }}</span>
+          <span class="hud-section-meta">{{ agentsDone }}/{{ agents.length }}</span>
+        </button>
+        <div v-show="agentsOpen" class="hud-section-body">
+          <ul class="todo-list">
+            <li v-for="agent in agents" :key="agent.id">
+              <!-- 点击条目 → 右侧展开该子智能体的运行详情 -->
+              <button
+                type="button"
+                class="todo-item agent-item"
+                :class="[
+                  `hud-state-${agent.state}`,
+                  stateSemantics(agent.state).className,
+                  { 'is-active': agent.id === props.activeAgentId },
+                ]"
+                :style="statusCssStyle(stateSemantics(agent.state))"
+                :title="agent.prompt || agent.label"
+                @click="emit('select-agent', agent.id)"
+              >
+                <MyIcon
+                  :name="stateSemantics(agent.state).icon"
+                  class="todo-icon"
+                  :class="{ 'is-spin': agent.state === 'running' }"
+                  :title="stateLabel(agent.state)"
+                />
+                <span class="todo-text">{{ agent.label }}</span>
+                <MyTag v-if="agent.type" size="small" effect="plain" class="hud-agent-type">{{ agent.type }}</MyTag>
+                <span v-if="agent.background" class="hud-run-flag">{{ t('omp.agentBackground') }}</span>
+                <!-- 时长文案随状态走，与 AgentDetailPanel / TerminalRunPanel 同口径：
+                     运行中「已运行 x」是活的读数，跑完后同一位置换成「耗时 x」。
+                     此前这里无条件取「已运行」，完成的与失败的也顶着「已运行」，
+                     肉眼分不出这三个状态。 -->
+                <span v-if="agentDuration(agent)" class="hud-agent-time">
+                  {{
+                    t(agent.state === 'running' ? 'omp.agentElapsedRunning' : 'omp.agentElapsedDone', {
+                      time: agentDuration(agent),
+                    })
+                  }}
+                </span>
+              </button>
+            </li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+</template>
+
+<style scoped lang="scss">
+/* 位于会话区右侧栏（.session-hud-rail）内：详情面板展开时两者按比例分高 */
+.todo-panel {
+  flex: 0 1 auto;
+  width: 320px;
+  max-width: 100%;
+  max-height: 60%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: $space-2;
+  padding: $space-2 $space-3;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-md;
+  /* 浮层面板：跟随「弹窗不透明度」——压在消息流之上，需比常驻界面更实才读得清 */
+  background: var(--glass-bg-popup, var(--bg-surface));
+  box-shadow: var(--shadow-md);
+  backdrop-filter: blur(var(--glass-blur, 8px));
+  font-size: $fs-xs;
+
+  &.collapsed {
+    width: auto;
+    max-height: none;
+  }
+}
+
+/* 冻结行：概览条（标题 + 三个计数），不参与 body 滚动 */
+.todo-head {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: $space-1;
+}
+
+/* 计数芯片：图标 + 数字，点它展开对应区块。
+   收起态用描边表达「有内容但没展开」，展开态填一层强调底——两态不靠颜色单独区分，
+   底色与描边都在，色弱/暗色下也读得出开合。
+   .is-open:hover 必须显式写：&:hover 与 &.is-open 同权重（各 0,2,0），谁后声明谁赢，
+   只写 &:hover 时展开态的 hover 永远不生效，指针悬上去没有任何反馈。 */
+.hud-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 $space-1;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-sm;
+  background: transparent;
+  color: var(--text-tertiary);
+  font: inherit;
+  font-size: $fs-xs;
+  cursor: pointer;
+  transition: background $duration-fast ease, color $duration-fast ease,
+    border-color $duration-fast ease;
+
+  &:hover {
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+  }
+
+  &.is-open {
+    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+    background: var(--accent-subtle);
+    color: var(--accent);
+  }
+
+  &.is-open:hover {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+}
+
+.hud-count-icon {
+  display: inline-flex;
+  font-size: 11px;
+}
+
+.hud-count-num {
+  font-family: $font-mono;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+/* 运行中的数字：与图标一起闪。不写「运行」二字，闪烁本身就是状态；
+   .is-busy（全局）只着色，这里补的是「还在跑」的动态信号。
+   reduced-motion 下装饰动效整体停用（utilities.scss），静止的强调色仍读得出重点。 */
+.hud-count-num.is-busy {
+  animation: hud-count-blink 1.2s ease-in-out infinite;
+}
+
+@keyframes hud-count-blink {
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.4;
+  }
+}
+
+/* 执行中标签：概览条末尾的全局态，与三个计数不是一类东西，间距拉开一点 */
+.hud-running-tag {
+  margin-left: $space-1;
+}
+
+.todo-title {
+  font-weight: 600;
+  color: var(--text-primary);
+  margin-right: $space-1;
+}
+
+.todo-flex {
+  flex: 1;
+}
+
+.todo-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: $radius-sm;
+  background: transparent;
+  color: var(--text-disabled);
+  font-size: $fs-xs;
+  cursor: pointer;
+
+  &:hover {
+    background: var(--bg-elevated);
+    color: var(--accent);
+  }
+}
+
+.todo-body {
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: $space-2;
+}
+
+/* 区块：可折叠的分组（进程 / 终端 / 智能体） */
+.hud-section {
+  display: flex;
+  flex-direction: column;
+  gap: $space-1;
+}
+
+.hud-section-head {
+  display: flex;
+  align-items: center;
+  gap: $space-1;
+  padding: 2px $space-1;
+  border: none;
+  border-radius: $radius-sm;
+  background: transparent;
+  color: var(--text-tertiary);
+  cursor: pointer;
+  text-align: left;
+
+  &:hover {
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+  }
+}
+
+.hud-chevron {
+  display: inline-flex;
+  font-size: 10px;
+  color: var(--text-disabled);
+}
+
+.hud-section-title {
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.hud-section-meta {
+  flex-shrink: 0;
+  font-family: $font-mono;
+  font-size: 10px;
+  color: var(--text-disabled);
+}
+
+.hud-section-body {
+  display: flex;
+  flex-direction: column;
+  gap: $space-1;
+}
+
+.todo-phase {
+  display: flex;
+  flex-direction: column;
+  gap: $space-1;
+}
+
+.todo-phase-name {
+  color: var(--text-tertiary);
+  font-weight: 600;
+}
+
+.todo-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.todo-item {
+  display: flex;
+  align-items: flex-start;
+  gap: $space-1;
+  padding: 2px $space-1;
+  border-radius: $radius-sm;
+  color: var(--text-secondary);
+  line-height: 1.5;
+
+  &.in_progress {
+    background: var(--accent-subtle);
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  &.completed .todo-text {
+    color: var(--text-disabled);
+    text-decoration: line-through;
+  }
+}
+
+/* 所有领域状态共用 helper 注入的 --status-color；这里不再按状态散落主题色。 */
+.todo-icon {
+  flex-shrink: 0;
+  margin-top: 3px;
+  color: var(--status-color, var(--text-tertiary));
+}
+
+/* 空闲态残留的 in_progress：撤销「执行中」布局高亮，语义色已由 helper 投影为 warning。 */
+.todo-item.paused {
+  background: transparent;
+  color: var(--text-secondary);
+  font-weight: 400;
+}
+
+.todo-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* 智能体条目：可点击（打开右侧详情），运行中高亮。
+   行高统一：条目是单行（label 省略号截断），固定行高 + 垂直居中，标签与时长不许把行撑高 ——
+   此前 label 折行、MyTag 20px 高、时长各自为政，一列里每行高度都不一样（用户 2026-10-16 报）。 */
+.agent-item {
+  width: 100%;
+  min-height: 22px;
+  align-items: center;
+  border: none;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+
+  &:hover {
+    background: var(--bg-elevated);
+  }
+
+  &.is-active {
+    background: var(--accent-subtle);
+  }
+}
+
+/* 单行条目里图标不再为折行文本预留上边距（.todo-item 的 margin-top: 3px 是给多行文本对齐的） */
+.agent-item .todo-icon {
+  margin-top: 0;
+}
+
+.agent-item .todo-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hud-agent-type {
+  flex-shrink: 0;
+  max-width: 90px;
+  /* 标签自身高 20px，行高 22px 时上下只剩 1px，视觉上会顶掉行距：夹到 16px 与同行的等宽数字齐平 */
+  height: 16px;
+
+  :deep(span) {
+    overflow: hidden;
+    max-width: 90px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+.hud-agent-time {
+  flex-shrink: 0;
+  font-family: $font-mono;
+  font-size: 10px;
+  color: var(--text-disabled);
+}
+
+/* 终端命令行：等宽 + 耗时/后台标记靠右 */
+.hud-run {
+  align-items: baseline;
+}
+
+/* 终端条目同为可点击按钮（与 .agent-item 同规格）：打开右侧详情看输出 */
+.hud-run {
+  width: 100%;
+  border: none;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+
+  &:hover {
+    background: var(--bg-elevated);
+  }
+
+  &.is-active {
+    background: var(--accent-subtle);
+  }
+}
+
+/* li 只当语义容器：条目本体已是 button，列表符要去掉、padding 交给 button */
+.hud-run-row {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.hud-run-cmd {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: $font-mono;
+  font-size: 10px;
+  color: var(--text-secondary);
+}
+
+.hud-run-flag {
+  flex-shrink: 0;
+  font-size: 10px;
+  color: var(--text-tertiary);
+}
+</style>

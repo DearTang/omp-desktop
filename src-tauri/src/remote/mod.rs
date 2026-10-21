@@ -1,0 +1,1200 @@
+//! 远程控制：把 omp 的 NDJSON 帧经自建 relay 转发给手机。
+//!
+//! ## 拓扑
+//!
+//! ```text
+//!   手机浏览器 ──wss──> relay（你的服务器，托管手机页 + 纯管道转发）
+//!                        ▲
+//!                        │ 出站 wss（桌面端只外拨，永不开端口）
+//!                   ompDesktop ──NDJSON 逐行──> omp --mode rpc
+//! ```
+//!
+//! 桌面端**只外拨**。这是穿透 NAT 的唯一方式：本机在路由器后面，inbound 端口
+//! 映射不可用；出站连接在无公网 IP、严格 NAT、公司防火墙下都能建立。
+//!
+//! ## 为什么自己建，而不是用 omp 自带的 collab
+//!
+//! omp 有完整的远程协作子系统（`collab/` + `wss://my.omp.sh`），但它的 host
+//! 端 `CollabHost` 吃 `InteractiveModeContext`，靠 `sessionManager.snapshotForReplication`
+//! 复制整份会话状态，重度依赖 TUI 的 `ui.requestRender()` / `statusLine`。
+//! 那是 TUI 专属能力，`--mode rpc` 模式下既没有 `/collab` 命令也没有对应 RPC
+//! 方法（实测七种 collab_* type 全部 Unknown command，`omp collab list` 恒空）。
+//! 而桌面端持有的本来就是现成的 stdio 管道，做零解析转发反而最省。
+//!
+//! ## 关键约束：Rust 侧不解析帧
+//!
+//! `payload` 恒为 omp 的一行原始 NDJSON，本模块只做路由，不解释帧语义。
+//! 解析发生在手机端（复用 `transcript.ts`）与桌面端渲染层——全仓因此只有一份
+//! 帧语义实现，不存在 Rust 与 TS 各维护一套、慢慢分叉的问题。
+
+pub mod config;
+pub mod protocol;
+
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::sync::mpsc;
+
+use crate::agent::{self, AgentRegistry};
+use config::{CodeMode, RemoteConfig, RemoteConfigPublic};
+use protocol::{
+    DesktopToRelay, RelayToDesktop, RemoteLink, RemoteTab, MAX_PAYLOAD_BYTES, PROTOCOL_VERSION,
+};
+
+/// 验证码连续输错多少次即停远程。必须与 relay 的 `MAX_CODE_ATTEMPTS` 一致，
+/// 否则两端对「还剩几次」的认知会错位。
+pub const MAX_CODE_ATTEMPTS: u32 = 3;
+
+/// 本机地址豁免 TLS 要求。回环上的连接不经过任何网络，抓包的人本来就
+/// 能看到本机上的任何东西，要求 wss 只会让自测跑不起来。
+fn is_loopback_url(url: &str) -> bool {
+    ["ws://127.0.0.1", "ws://localhost", "ws://[::1]"]
+        .iter()
+        .any(|prefix| url.starts_with(prefix))
+}
+
+/// 毫秒时间戳 → 可读文本。只用于日志与快照里的「到期」说明。
+fn format_millis(value: i64) -> String {
+    if value <= 0 {
+        return "未知时间".to_string();
+    }
+    let delta = value.saturating_sub(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0),
+    );
+    if delta <= 0 {
+        return "已到期".to_string();
+    }
+    let minutes = delta / 60_000;
+    if minutes < 60 {
+        format!("{minutes} 分钟后")
+    } else if minutes < 60 * 24 {
+        format!("{} 小时 {} 分后", minutes / 60, minutes % 60)
+    } else {
+        format!("{} 天后", minutes / (60 * 24))
+    }
+}
+
+/// 状态机。对齐 ZCode「移动端远程控制」的六态，前端词条也按同一口径写。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RemotePhase {
+    /// 未开启（没配地址 / 没密钥 / 开关关）
+    Idle,
+    /// 启动中（正在连 relay）
+    Starting,
+    /// 等待手机连接（已连上 relay，房间已开，手机还没扫码）
+    Running,
+    /// 正在连接手机（relay 报告有手机接入，正在建流）
+    Connecting,
+    /// 手机已连接
+    Active,
+    /// 连接失败
+    Error,
+}
+
+/// 状态快照。事件与命令返回同一个结构，前端只有一种消费路径。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteSnapshot {
+    pub config: RemoteConfigPublic,
+    pub phase: RemotePhase,
+    pub link: Option<RemoteLink>,
+    /// 房间密钥的到期时间（毫秒时间戳），0 = 未知。面板据此显示倒计时。
+    pub link_expires_at: i64,
+    pub view_only: bool,
+    /// 当前房间的 6 位验证码（空串 = 未启用二次确认）。
+    /// 面板要把它显示得足够醒目——它是用户在手机上要敲的那串。
+    pub code: String,
+    /// 当前手机接入数（正常上限为 1，relay 单页配对）
+    pub phones: usize,
+    /// 最近一次失败原因（中文，可直接展示）；无失败时为空串
+    pub message: String,
+    pub tabs: Vec<RemoteTab>,
+}
+
+/// 出站队列容量。
+///
+/// 上界而非无界：relay 卡住而 socket 未断时，无界队列会被 omp 的高频流灌爆。
+/// 满了就丢帧并计数——**这是有意的取舍**：等手机不如让会话跑下去。
+/// 代价是丢 `response` 帧时手机端的请求会等到超时（可重试），
+/// 好过反向背压把正在跑的 agent 卡死。手机端断流后会自动重连补齐。
+const OUTBOUND_CAPACITY: usize = 4096;
+
+/// 心跳间隔与超时。手机/relay 任一侧静默失效都要能被发现，
+/// 否则界面停在「手机已连接」而实际早已不通。
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 重连退避上限。中转服务临时不可用时不该把日志刷爆。
+const RECONNECT_MAX: Duration = Duration::from_secs(30);
+
+/// 握手期连续失败多少次即停用远程。
+///
+/// 握手期失败几乎都是协议层不匹配（`hello_required` / `bad_protocol` /
+/// 首帧非 hello 这类），重连一万次结果完全相同：实测 `hello_required`
+/// 曾按 1s→2s→4s→8s→16s→30s×N 的退避空转 87 次、持续 1.5 小时，
+/// 期间远程控制完全不可用而日志刷了 174 行。留 5 次容错给中途抖动的
+/// 网络，够了；再往上只是把同一句话重复 30 秒一次。
+const MAX_HANDSHAKE_FAILURES: u32 = 5;
+
+/// 握手期某个错误是否应立刻停用远程。返回停用原因（None = 继续重试）。
+///
+/// 与 `bad_enroll` 的判定同级：`bad_protocol` 是「重试无意义」—— 页面上显示的
+/// 服务端版本与客户端对不上，改设置也没用，只能等两边升级。
+/// 停用原因直接复用 relay 自己的文案：那份文案本来就是给用户看的，
+/// 本地再复述一遍只会出现两个说法。
+fn fatal_handshake_error(code: &str, message: &str, failures: u32) -> Option<String> {
+    if code == "bad_protocol" {
+        return Some(message.to_string());
+    }
+    if failures >= MAX_HANDSHAKE_FAILURES {
+        return Some(format!(
+            "连续 {failures} 次握手失败，已停止重试：{message}"
+        ));
+    }
+    None
+}
+
+/// 这一帧是否要求房间里至少有台手机。
+///
+/// 只有会话内容与列表如此：房间里没人时它们没有任何接收方，推上去纯属
+/// 浪费上行带宽，也等于让桌面上在写的内容白白过一遍链路。
+/// 握手、开房、刷新、销毁、心跳一律不设门槛——它们决定的是链接本身
+/// 能不能建出来，门槛加在这里会表现为「扫了码永远连不上」。
+fn needs_phone(frame: &DesktopToRelay) -> bool {
+    matches!(frame, DesktopToRelay::Data { .. } | DesktopToRelay::Index { .. })
+}
+
+/// 状态变化事件名。前端设置面板与侧栏入口都监听它。
+pub const STATUS_EVENT: &str = "remote://status";
+/// 验证码错误达上限被锁定的事件。与 STATUS_EVENT 分开是为了让它
+/// **必达**：锁定是需要用户立刻知道的安全事件，不能只混在状态变化里。
+pub const LOCKOUT_EVENT: &str = "remote://lockout";
+
+/// 手机请求打开/新建会话的事件。会话的恢复与新建都要渲染层的
+/// session-registry（Rust 侧只握裸管道），所以这里只做转发：
+/// `{"t":"session_open","sessionId":…}` / `{"t":"session_create","cwd":…}`。
+pub const SESSION_REQUEST_EVENT: &str = "remote://session-request";
+
+/// 自定义验证码被拒的原因 → 可直接展示的中文。
+fn reason_code_message(reason: &'static str) -> String {
+    match reason {
+        "长度" => "验证码必须是 6 位数字".to_string(),
+        "digit" => "验证码只能包含数字".to_string(),
+        "same" => "验证码不能是同一个数字重复 6 次".to_string(),
+        "sequence" => "验证码不能是连续递增或递减的序列".to_string(),
+        "weak" => "这个验证码太常见，请换一串".to_string(),
+        _ => "验证码不可用".to_string(),
+    }
+}
+
+pub struct RemoteHub {
+    app: AppHandle,
+    config: Mutex<RemoteConfig>,
+    phase: Mutex<RemotePhase>,
+    link: Mutex<Option<RemoteLink>>,
+    view_only: Mutex<bool>,
+    /// 当前房间用的验证码。本地生成、中转只做校验，所以这里就是真相来源。
+    current_code: Mutex<String>,
+    phones: AtomicUsize,
+    tabs: Mutex<Vec<RemoteTab>>,
+    message: Mutex<String>,
+    /// 房间密钥到期时间（毫秒时间戳）。面板的倒计时读它。
+    link_expires_at: Mutex<i64>,
+    /// 出站帧队列。连接断开时置空——旧连接的残留 sender 会让新连接误判为「已连」。
+    sink: Mutex<Option<mpsc::Sender<String>>>,
+    /// 连接代次。旧连接的收尾逻辑据此自我淘汰，
+    /// 避免「A 连接刚断、B 连接刚建，A 的收尾把 B 的状态清了」。
+    generation: AtomicU64,
+    /// 连接循环的归属标记。每次 start() 自增；循环醒来发现令牌变了就退出。
+    ///
+    /// 只看 `running` 是不够的：退避用的 `sleep` 不可取消，stop() 把 running
+    /// 置 false 之后，紧跟着的 start() 又把它置回 true，于是旧循环睡醒时
+    /// 读到的是「正在运行」，继续握手 —— 两个循环同时连、同时申请房间。
+    /// 令牌把「有没有被取代」和「开关开没开」分成两件事。
+    loop_token: AtomicU64,
+    /// 掉帧计数，只进日志。持续增长说明手机端网络跟不上。
+    dropped: AtomicU64,
+    /// 是否还打算保持连接。stop 时置 false，让重连循环自行退出。
+    running: AtomicBool,
+    /// 是否已连上 relay。omp 每一帧都会走 send()，这个原子量让
+    /// 「远程没开」时的热路径只付一次 relaxed 读，不必每帧抢互斥锁。
+    active: AtomicBool,
+}
+
+impl RemoteHub {
+    pub fn new(app: AppHandle) -> Self {
+        let config = config::load(&app);
+        Self {
+            app,
+            config: Mutex::new(config),
+            // 启动一律停在 Idle：真正的连接由 lib.rs setup 在 manage 之后按
+            // enabled 决定是否发起。这里不做「预判」——那时连 relay 都还没连上。
+            phase: Mutex::new(RemotePhase::Idle),
+            link: Mutex::new(None),
+            view_only: Mutex::new(true),
+            current_code: Mutex::new(String::new()),
+            phones: AtomicUsize::new(0),
+            tabs: Mutex::new(Vec::new()),
+            message: Mutex::new(String::new()),
+            link_expires_at: Mutex::new(0),
+            sink: Mutex::new(None),
+            generation: AtomicU64::new(0),
+            loop_token: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            running: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+        }
+    }
+
+    pub fn snapshot(&self) -> RemoteSnapshot {
+        RemoteSnapshot {
+            config: self.config.lock().unwrap().to_public(),
+            phase: *self.phase.lock().unwrap(),
+            link: self.link.lock().unwrap().clone(),
+            link_expires_at: *self.link_expires_at.lock().unwrap(),
+            view_only: *self.view_only.lock().unwrap(),
+            code: self.current_code.lock().unwrap().clone(),
+            phones: self.phones.load(Ordering::Relaxed),
+            message: self.message.lock().unwrap().clone(),
+            tabs: self.tabs.lock().unwrap().clone(),
+        }
+    }
+
+    fn set_phase(&self, phase: RemotePhase, message: &str) {
+        {
+            let mut guard = self.phase.lock().unwrap();
+            if *guard == phase && message.is_empty() {
+                return;
+            }
+            *guard = phase;
+        }
+        if !message.is_empty() {
+            *self.message.lock().unwrap() = message.to_string();
+        } else if phase != RemotePhase::Error {
+            self.message.lock().unwrap().clear();
+        }
+        log::info!("远程控制状态 → {phase:?} {message}");
+        self.emit_status();
+    }
+
+    fn emit_status(&self) {
+        let _ = self.app.emit(STATUS_EVENT, self.snapshot());
+    }
+
+    /// 转发手机端的会话请求给渲染层。
+    ///
+    /// 恢复历史会话、新建会话、切换对话模式都需要渲染层的会话状态
+    /// （Rust 侧只握裸管道，没有会话元数据），所以这里只做形状转换与转发，
+    /// 不在此处校验 sessionId/cwd/mode 是否合法——渲染层按在册列表校验即可。
+    fn emit_session_request(&self, payload: serde_json::Value) {
+        log::info!("远程：手机请求 {payload}，转交渲染层处理");
+        let _ = self.app.emit(SESSION_REQUEST_EVENT, payload);
+    }
+
+    /// 握手帧入队。**必须同步完成**：`Sender::send` 是 async fn，写成
+    /// `let _ = tx.send(text)` 只会丢掉 future，帧一字节都进不了队列，
+    /// 结果是 relay 收到的第一帧是 data，被以 `hello_required` 拒绝。
+    /// 抽成函数是为了让这条约束能被测试钉住。
+    fn enqueue_handshake(sender: &mpsc::Sender<String>, text: String) {
+        if let Err(error) = sender.try_send(text) {
+            log::warn!("远程握手帧入队失败：{error}");
+        }
+    }
+
+    /// 投递一帧到 relay。队列满即丢弃并计数（见 OUTBOUND_CAPACITY 的取舍说明）。
+    fn send(&self, frame: &DesktopToRelay) {
+        // omp 每个 delta 都会走到这里；远程没开时先用一次原子读挡掉，
+        // 省掉序列化与互斥锁
+        if !self.active.load(Ordering::Relaxed) {
+            return;
+        }
+        // 房间里没人时，会话内容与列表没有任何接收方：推上去纯属浪费上行带宽，
+        // 也是「桌面上在写什么」白白过一遍链路。手机接入时由 Joined 事件补推一次。
+        if needs_phone(frame) && self.phones.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let text = match serde_json::to_string(frame) {
+            Ok(text) => text,
+            Err(error) => {
+                log::warn!("远程帧序列化失败：{error}");
+                return;
+            }
+        };
+        let sender = self.sink.lock().unwrap().clone();
+        let Some(sender) = sender else {
+            return; // 刚断开还没清 active：连接任务会兜住
+        };
+        match sender.try_send(text) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                if dropped % 100 == 1 {
+                    log::warn!("远程出站队列已满，累计丢弃 {dropped} 帧（手机端网络跟不上）");
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                // 写侧已关闭：连接正在收尾，交给连接任务统一处理
+            }
+        }
+    }
+
+    /// omp 子进程吐出一行 NDJSON —— 由 agent.rs 的 observer 调用。
+    pub fn on_agent_frame(&self, tab_id: &str, line: &str) {
+        if line.len() > MAX_PAYLOAD_BYTES {
+            log::warn!("远程帧超限 {tab_id}：{} 字节，丢弃", line.len());
+            return;
+        }
+        self.send(&DesktopToRelay::Data {
+            tab: tab_id.to_string(),
+            payload: line.to_string(),
+        });
+    }
+
+    /// omp 子进程退出。手机上对应会话要立刻显示为已结束，否则会一直转圈。
+    pub fn on_agent_exit(&self, tab_id: &str, code: Option<i32>) {
+        let payload = serde_json::json!({
+            "type": "omp_exit",
+            "tabId": tab_id,
+            "code": code,
+        })
+        .to_string();
+        self.send(&DesktopToRelay::Data {
+            tab: tab_id.to_string(),
+            payload,
+        });
+    }
+
+    /// 手机发来一行 NDJSON —— 写进对应会话的 stdin。
+    ///
+    /// 未知 tab 直接拒绝：房间密钥泄露后，攻击者能对任意 tabId 灌帧，
+    /// 这里必须挡在写入之前（写进去就等于在别人的会话里发消息）。
+    fn on_phone_payload(&self, tab_id: &str, payload: &str) {
+        if payload.len() > MAX_PAYLOAD_BYTES {
+            log::warn!("远程上行帧超限 {tab_id}：{} 字节，拒绝", payload.len());
+            return;
+        }
+        // 桌面端这一侧的兜底。只读房间里 relay 也会拦，但真正的写入动作
+        // 发生在本模块（写 omp 的 stdin），而这里是唯一能保证「只读就是只读」
+        // 的地方——中转漏检、或房间密钥泄露后有人直连中转，都不能把
+        // 帧写进用户的会话。
+        if *self.view_only.lock().unwrap() {
+            log::warn!("只读房间收到上行帧 {tab_id}，拒绝");
+            return;
+        }
+        // 按手机端的会话键找到条目，实际写入目标是它的 runtime：
+        // 历史会话（只有会话文件、没在跑）runtime 为空，没有 stdin 可写。
+        // 把「会话键」与「管道标识」分开，是因为手机要能列出未运行的会话，
+        // 而它们的 id 是会话文件 id，与渲染层 tabId 不是一回事。
+        let runtime = {
+            let tabs = self.tabs.lock().unwrap();
+            match tabs.iter().find(|tab| tab.id == tab_id) {
+                Some(tab) if !tab.runtime.is_empty() => Some(tab.runtime.clone()),
+                Some(_) => None,
+                None => {
+                    log::warn!("远程上行引用未知会话 {tab_id}，拒绝");
+                    return;
+                }
+            }
+        };
+        let Some(runtime) = runtime else {
+            log::warn!("远程上行指向未运行的会话 {tab_id}，拒绝");
+            return;
+        };
+        // send_agent_line 是**同步**的：它持 stdin 锁做阻塞 write_all，
+        // 而 agent.rs 自己的约定是「调用方在专用线程里执行」。在 tokio
+        // worker 上直接调，一旦 omp 停止消费、管道写满，这个 worker 就被
+        // 永久占住，同一个 runtime 上的其它远程连接一起僵掉。
+        let app = self.app.clone();
+        let body = payload.to_string();
+        tauri::async_runtime::spawn_blocking(move || {
+            let registry = app.state::<AgentRegistry>();
+            if let Err(error) = agent::send_agent_line(&registry, &runtime, &body) {
+                log::warn!("远程上行写入失败 {runtime}：{error}");
+            }
+        });
+    }
+
+    /// 渲染层推送会话列表。手机据此渲染首页。
+    pub fn publish_index(&self, tabs: Vec<RemoteTab>) {
+        *self.tabs.lock().unwrap() = tabs.clone();
+        self.send(&DesktopToRelay::Index { tabs });
+        self.emit_status();
+    }
+
+    fn relay_url(&self) -> String {
+        self.config.lock().unwrap().relay_url.trim().to_string()
+    }
+
+    /// 装/卸出站队列。`active` 与 `sink` 必须同进同出——
+    /// send() 靠 active 的原子读做热路径短路，两者错位要么丢帧要么空转。
+    fn set_sink(&self, sender: Option<mpsc::Sender<String>>) {
+        let installed = sender.is_some();
+        *self.sink.lock().unwrap() = sender;
+        self.active
+            .store(installed, Ordering::Relaxed);
+    }
+
+    /// 开启：起一个后台任务连 relay 并申请房间。重复调用是幂等的。
+    pub fn start(self: &Arc<Self>) {
+        let config = self.config.lock().unwrap().clone();
+        if let Some(missing) = config.missing_prerequisite() {
+            let text = match missing {
+                "relayUrl" => "未配置远程服务地址",
+                _ => "未配置设备密钥",
+            };
+            self.set_phase(RemotePhase::Idle, text);
+            return;
+        }
+        if self.running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // 换令牌：上一次 start() 起的循环（可能正卡在不可取消的退避 sleep 里）
+        // 醒来后会发现自己已被取代并自行退出
+        self.loop_token.fetch_add(1, Ordering::SeqCst);
+        self.set_phase(RemotePhase::Starting, "");
+        let hub = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            hub.run_connection_loop().await;
+        });
+    }
+
+    /// 关闭：清 running 让重连循环退出，销毁房间，断开手机。
+    pub fn stop(&self) {
+        self.running.store(false, Ordering::SeqCst);
+        // 代次 +1：正在跑的那个连接任务下次醒来即失效
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.send(&DesktopToRelay::RoomDestroy);
+        // 队列的接收端在连接任务里，这里只断 sender；连接任务退出时会自行清理
+        self.set_sink(None);
+        *self.link.lock().unwrap() = None;
+        *self.link_expires_at.lock().unwrap() = 0;
+        self.phones.store(0, Ordering::Relaxed);
+        self.set_phase(RemotePhase::Idle, "");
+    }
+
+    /// 忘掉本机的设备密钥，下次握手改用注册码重新注册。
+    ///
+    /// 两处调用：relay 报 `key_expired`（自动），以及用户在面板上点
+    /// 「重新注册」（怀疑密钥泄露、或换了 relay 但地址没改）。
+    fn forget_device_key(&self) {
+        let mut config = self.config.lock().unwrap();
+        if config.device_key.trim().is_empty() {
+            return;
+        }
+        config.forget_device_key();
+        if let Err(error) = config::save(&self.app, &config) {
+            log::warn!("清除设备密钥失败：{error}");
+        }
+        log::info!("已清除本机设备密钥，下次连接将重新注册");
+    }
+
+    /// 刷新二维码：换一把新密钥，旧地址立即作废。
+    /// 验证码一并换新——链接既然作废，同一个码不该继续有效。
+    pub fn refresh(self: &Arc<Self>) {
+        let code = self.config.lock().unwrap().effective_code();
+        *self.current_code.lock().unwrap() = code.clone();
+        self.send(&DesktopToRelay::RoomRefresh { code });
+        *self.link.lock().unwrap() = None;
+        *self.link_expires_at.lock().unwrap() = 0;
+        // 刷新期间不应继续展示旧地址
+        self.emit_status();
+    }
+
+    /// 验证码连续输错达上限：relay 已销毁房间，这里把远程彻底停掉。
+    ///
+    /// 停得比「断开」更彻底——**连总开关一起关掉并落盘**。理由是这属于
+    /// 安全事件：如果只断连接、开关还开着，重连循环会立刻又开一个新房间，
+    /// 攻击者就能反复触发，用户根本来不及处理。要恢复必须由用户手动重新开启。
+    fn on_lockout(self: &Arc<Self>, reason: &str, attempts: u32) {
+        // relay 报来的次数是权威值，但两端常量必须一致才谈得上「对齐」——
+        // relay 侧改了阈值而这里没跟上时，attempts 会小于本地上限，
+        // 那说明服务端放宽了策略。此时仍然停远程（宁可严），但把差异记进日志，
+        // 否则这个常量会一直是个没人读的装饰。
+        if attempts < MAX_CODE_ATTEMPTS {
+            log::warn!(
+                "中转服务的验证码容错次数（{attempts}）与本端（{MAX_CODE_ATTEMPTS}）不一致，两端需同步调整"
+            );
+        }
+        log::error!("远程安全锁定：{reason}（累计 {attempts} 次）");
+        self.shutdown_with_error(reason);
+        // 单独再发一次：前端要据此弹提醒，状态快照里只有 message 容易被忽略
+        let _ = self.app.emit(
+            LOCKOUT_EVENT,
+            serde_json::json!({ "reason": reason, "attempts": attempts }),
+        );
+    }
+
+    /// 永久性失败的统一收尾：**总开关关掉并落盘**，重连循环退出，状态停在
+    /// Error 并保留原因。只断连接不关开关的话，重连循环会立刻再试一轮，
+    /// 而永久性错误（验证码锁定、注册码被拒）重试一万次也是同样结果。
+    fn shutdown_with_error(&self, reason: &str) {
+        {
+            let mut config = self.config.lock().unwrap();
+            if config.enabled {
+                config.enabled = false;
+                let snapshot = config.clone();
+                if let Err(error) = config::save(&self.app, &snapshot) {
+                    log::warn!("停用远程控制时落盘失败：{error}");
+                }
+            }
+        }
+        self.running.store(false, Ordering::SeqCst);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.set_sink(None);
+        *self.link.lock().unwrap() = None;
+        *self.link_expires_at.lock().unwrap() = 0;
+        *self.current_code.lock().unwrap() = String::new();
+        self.phones.store(0, Ordering::Relaxed);
+        self.set_phase(RemotePhase::Error, reason);
+    }
+
+    /// 验证码方式切换。自定义码非法时直接报错，不静默改配置。
+    pub fn set_code_mode(self: &Arc<Self>, mode: CodeMode, custom: Option<String>) -> Result<(), String> {
+        {
+            let mut config = self.config.lock().unwrap();
+            if let Some(code) = custom {
+                let normalized = config::validate_custom_code(&code).map_err(reason_code_message)?;
+                config.custom_code = normalized;
+            }
+            config.code_mode = mode;
+            if mode == CodeMode::Custom && config.custom_code.is_empty() {
+                return Err("请先填写 6 位数字验证码".into());
+            }
+        }
+        let snapshot = self.config.lock().unwrap().clone();
+        config::save(&self.app, &snapshot)?;
+        self.emit_status();
+        Ok(())
+    }
+
+    fn config_mut(&self) -> std::sync::MutexGuard<'_, RemoteConfig> {
+        self.config.lock().unwrap()
+    }
+
+    /// 落库配置。地址或密钥变更时必须断开重连——旧连接握着手里的旧凭据，
+    /// 留着会出现「改了地址却还连着旧 relay」的错觉。
+    pub fn update_config(
+        self: &Arc<Self>,
+        relay_url: Option<String>,
+        device_secret: Option<String>,
+        room_ttl_days: Option<u32>,
+        view_only: Option<bool>,
+        enroll_id: Option<String>,
+    ) -> Result<(), String> {
+        // 只有凭据/地址变更才需要断开重连；有效期档位只影响之后建的房间，
+        // 在跑的房间由用户点「刷新二维码」主动按新档续期，改档不该踢掉手机。
+        let mut credentials_changed = false;
+        {
+            let mut config = self.config_mut();
+            if let Some(url) = relay_url {
+                let changed = url.trim() != config.relay_url.trim();
+                config.relay_url = url.trim().to_string();
+                // 换了中转服务 = 换了一套设备表，旧设备密钥在那边不存在。
+                // 不清掉的话新地址会一直报 unknown_device，而用户看不出原因。
+                if changed {
+                    config.forget_device_key();
+                    credentials_changed = true;
+                }
+            }
+            if let Some(secret) = device_secret {
+                if secret.trim() != config.device_secret.trim() {
+                    config.forget_device_key();
+                    credentials_changed = true;
+                }
+                config.device_secret = secret.trim().to_string();
+            }
+            if let Some(days) = room_ttl_days {
+                // 白名单外的值钳回默认：UI 下拉不会产出，兜的是手改 JSON
+                config.room_ttl_days = config::normalize_room_ttl_days(days);
+            }
+            if let Some(read_only) = view_only {
+                config.view_only = read_only;
+            }
+            if let Some(id) = enroll_id {
+                let next = id.trim().to_string();
+                // 编号变了 = 换了一把码，本机那把设备密钥属于旧码名下。
+                // 不清掉的话新码的台数上限算不进这台，新码的配额被白占。
+                if next != config.enroll_id {
+                    config.forget_device_key();
+                    credentials_changed = true;
+                }
+                config.enroll_id = next;
+            }
+        }
+        let snapshot_config = self.config.lock().unwrap().clone();
+        config::save(&self.app, &snapshot_config)?;
+        if credentials_changed {
+            self.stop();
+            if snapshot_config.enabled {
+                self.start();
+            }
+        }
+        self.emit_status();
+        Ok(())
+    }
+
+    /// 清掉本机设备密钥并立刻用注册码重新连一次。
+    ///
+    /// 断开重连是必须的：光落盘不管的话，连接任务手里还握着一把作废的密钥，
+    /// 用户点了按钮却什么都没发生。
+    pub fn reset_enrollment(self: &Arc<Self>) -> Result<(), String> {
+        self.forget_device_key();
+        let was_enabled = self.config.lock().unwrap().enabled;
+        self.stop();
+        if was_enabled {
+            self.start();
+        }
+        self.emit_status();
+        Ok(())
+    }
+
+    pub fn set_enabled(self: &Arc<Self>, enabled: bool) -> Result<(), String> {
+        {
+            let mut config = self.config_mut();
+            if config.enabled == enabled {
+                return Ok(());
+            }
+            config.enabled = enabled;
+        }
+        let snapshot_config = self.config.lock().unwrap().clone();
+        config::save(&self.app, &snapshot_config)?;
+        if enabled {
+            self.start();
+        } else {
+            self.stop();
+        }
+        self.emit_status();
+        Ok(())
+    }
+
+    /// 连接 + 重连主循环。整个生命周期只跑在一个任务里，
+    /// 退避在这里统一处理，避免每个失败分支各写一套重试。
+    async fn run_connection_loop(self: Arc<Self>) {
+        let mut backoff = Duration::from_secs(1);
+        // 本循环持有的连接代次，循环外还要用它判断收尾时「我是不是最新一代」
+        let mut generation = 0u64;
+        // 握手期服务端明确拒绝的连续失败次数。**只在 connect_once 里自增**
+        // （那是唯一知道「这是握手拒绝而非网络抖动」的地方），握手成功归零。
+        // 单靠退避上限不够：协议层不匹配会一路退避到 30s 再无限重试，
+        // 远程实际已不可用，日志却每 30 秒重复同一句。
+        let mut handshake_failures = 0u32;
+        // 本循环的归属令牌。被新的 start() 取代就退出
+        let my_token = self.loop_token.load(Ordering::SeqCst);
+        let superseded = || self.loop_token.load(Ordering::SeqCst) != my_token;
+        while self.running.load(Ordering::SeqCst) && !superseded() {
+            generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+
+            match self.connect_once(generation, &mut handshake_failures).await {
+                Ok(()) => {
+                    // 正常断开（对方关的、服务重启的）：退避重置
+                    backoff = Duration::from_secs(1);
+                }
+                Err(error) => {
+                    if !self.running.load(Ordering::SeqCst) || superseded() {
+                        break;
+                    }
+                    log::warn!("远程连接失败（{}s 后重试）：{error}", backoff.as_secs());
+                    self.set_phase(RemotePhase::Error, &error);
+                }
+            }
+
+            if !self.running.load(Ordering::SeqCst) || superseded() {
+                break;
+            }
+            // 退避要可被取代打断。单纯 sleep 的话，stop() 之后紧跟着的
+            // start() 会把 running 置回 true，睡醒的旧循环读到的仍是「运行中」，
+            // 于是两个循环同时握手、同时申请房间。
+            let wait = tokio::time::sleep(backoff);
+            tokio::pin!(wait);
+            tokio::select! {
+                _ = &mut wait => {}
+                _ = Self::wait_for_supersede(Arc::clone(&self), my_token) => break,
+            }
+            backoff = (backoff * 2).min(RECONNECT_MAX);
+        }
+
+        // 收尾：只在本代仍是最新连接时清状态，否则会踩掉刚建好的下一代
+        if !superseded() && self.generation.load(Ordering::SeqCst) <= generation {
+            self.set_sink(None);
+            *self.link.lock().unwrap() = None;
+            *self.link_expires_at.lock().unwrap() = 0;
+            self.phones.store(0, Ordering::Relaxed);
+            if self.running.load(Ordering::SeqCst) {
+                self.set_phase(RemotePhase::Error, "远程连接已断开");
+            } else {
+                self.set_phase(RemotePhase::Idle, "");
+            }
+        }
+    }
+
+    /// 单次连接：握手 → 申请房间 → 收发循环，直到断开。
+    ///
+    /// 收 `&Arc<Self>` 而非 `&self`：锁定处理要改的是 hub 的整体状态
+    /// （停连接、落盘开关），而它们散落在各个 `&self` 方法里，
+    /// 拿不到 Arc 就没法在需要时重新取一次连接任务句柄。
+    ///
+    /// `my_generation` 是本代连接的身份。收尾时只有「我仍是最新一代」
+    /// 才允许清 sink——否则 stop() 之后紧跟着的 start() 已经把新连接的
+    /// sender 装上了，这一代无条件 set_sink(None) 会把它顶掉。表现是面板
+    /// 仍显示「手机已连接」而所有帧静默丢失，日志里什么都没有。
+    async fn connect_once(
+        self: &Arc<Self>,
+        my_generation: u64,
+        handshake_failures: &mut u32,
+    ) -> Result<(), String> {
+        let url = self.relay_url();
+        if url.is_empty() {
+            return Err("未配置远程服务地址".into());
+        }
+        self.set_phase(RemotePhase::Starting, "");
+        log::info!("远程控制：连接 relay {url}");
+
+        // 设备密钥与注册码都是长期凭据，明文过网等于把它们交给链路上的任何人。
+        // 回环地址是唯一的例外（本机自测），其余一律要求 TLS。
+        if !url.starts_with("wss://") && !is_loopback_url(&url) {
+            return Err("远程服务地址必须以 wss:// 开头（凭据不允许明文传输）".into());
+        }
+
+        let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+            // 默认 64 MiB。异常或恶意的中转推一个大帧，桌面端会先把它整个
+            // 分配下来才轮到 MAX_PAYLOAD_BYTES 那一关生效——限制必须落在
+            // 传输层，而不是解析之后。
+            max_message_size: Some(MAX_PAYLOAD_BYTES),
+            ..Default::default()
+        };
+        // 连接超时：目标不可达时 TCP connect 会挂到系统级超时（Windows 上
+        // 约两分钟），这期间既进不了 select! 也感知不到 stop()，退避形同虚设。
+        // 第三个参数是 enable_nagle（connect_async 内部也传 true），
+        // 帧大小上限走 WebSocketConfig。
+        let (stream, _) = tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio_tungstenite::connect_async_with_config(&url, Some(config), true),
+        )
+        .await
+        .map_err(|_| "连接远程服务超时（15 秒）".to_string())?
+        .map_err(|error| format!("连接远程服务失败：{error}"))?;
+        let (mut sink, mut source) = stream.split();
+        let (tx, mut rx) = mpsc::channel::<String>(OUTBOUND_CAPACITY);
+
+        // 握手帧也走队列：sink 归写侧任务独占，旁路直接 send 会与它并发写同一个
+        // WebSocket（tungstenite 的 sink 不允许），帧序也会乱。
+        //
+        // 优先用设备密钥走快路径；没有才退回注册码。两条路径互斥，
+        // 绝不能同时发——那等于每次连接都把注册码送上网络。
+        let (key, enroll, device_id, view_only, enroll_id) = {
+            let config = self.config.lock().unwrap();
+            let device_key = config.device_key.trim().to_string();
+            (
+                if device_key.is_empty() { None } else { Some(device_key) },
+                if config.has_device_key() {
+                    None
+                } else {
+                    Some(config.device_secret.trim().to_string())
+                },
+                config.device_id.clone(),
+                config.view_only,
+                // 空串 = 不带该字段，relay 走兼容路径逐个比对启用码
+                match config.enroll_id.trim() {
+                    "" => None,
+                    id => Some(id.to_string()),
+                },
+            )
+        };
+        let hello = DesktopToRelay::Hello {
+            device_id,
+            key,
+            enroll,
+            enroll_id,
+            protocol: PROTOCOL_VERSION,
+            meta: format!("{} {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS),
+        };
+        if let Ok(text) = serde_json::to_string(&hello) {
+            Self::enqueue_handshake(&tx, text);
+        }
+        self.set_sink(Some(tx));
+
+        // 写侧任务：从队列取帧发出去，与读侧互不阻塞
+        let writer = tokio::spawn(async move {
+            while let Some(text) = rx.recv().await {
+                if sink
+                    .send(tokio_tungstenite::tungstenite::Message::Text(text))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
+        heartbeat.tick().await; // 首次 tick 立即返回，跳过
+        let mut last_recv = tokio::time::Instant::now();
+        let mut handshake_done = false;
+
+        let result = loop {
+            tokio::select! {
+                incoming = source.next() => {
+                    let Some(message) = incoming else {
+                        break Err("远程服务关闭了连接".to_string());
+                    };
+                    let text = match message {
+                        Ok(tokio_tungstenite::tungstenite::Message::Text(text)) => text,
+                        Ok(tokio_tungstenite::tungstenite::Message::Close(_)) => {
+                            break Err("远程服务请求断开".to_string())
+                        }
+                        Ok(_) => continue,
+                        Err(error) => break Err(format!("连接错误：{error}")),
+                    };
+                    last_recv = tokio::time::Instant::now();
+                    let frame: RelayToDesktop = match serde_json::from_str(&text) {
+                        Ok(frame) => frame,
+                        Err(error) => {
+                            log::warn!("无法解析的远程帧：{error}");
+                            continue;
+                        }
+                    };
+                    match frame {
+                        RelayToDesktop::HelloOk { device_id: assigned, device_key, key_expires_at, .. } => {
+                            handshake_done = true;
+                            // 刚注册时 relay 会回一枚新密钥，必须落盘；快路径重连时是空的。
+                            // 不落盘的话每次启动都要重新注册，注册码就等于天天上网线。
+                            if let Some(issued) = device_key.filter(|k| !k.trim().is_empty()) {
+                                let mut config = self.config.lock().unwrap();
+                                config.device_key = issued;
+                                if let Err(error) = config::save(&self.app, &config) {
+                                    log::warn!("设备密钥落盘失败，下次启动需重新注册：{error}");
+                                }
+                                log::info!("设备已在中转服务注册");
+                            }
+                            if key_expires_at > 0 {
+                                log::info!("设备密钥有效期至 {}", format_millis(key_expires_at));
+                            }
+                            log::info!("远程握手通过，设备 {assigned}");
+                            // 握手一旦通过，此前的握手失败计数就该清零：它衡量的是
+                            // 「连续握手被拒」，不是「连接总失败」。连上又断的房间刷新
+                            // 不该让下一次真正的握手拒绝直接顶到停用上限。
+                            *handshake_failures = 0;
+                            self.set_phase(RemotePhase::Running, "");
+                            self.emit_status();
+                            // 验证码在本地生成：relay 只负责比对，不生成也不持有真值来源。
+                            // 有效期档位同样由本端决定，relay 白名单钳制。
+                            //
+                            // 重连（link 还在）时沿用 current_code：relay 会按设备
+                            // 复用房间的旧码，这里若换成新生成的码，面板显示的码与
+                            // 房间实际生效的码就会错位——手机照面板输三次就把房间
+                            // 锁死了。relay 端房间已死时，旧码直接用于新建，同样
+                            // 自洽。首次建房（link 为空）才生成新码。
+                            let (ttl_days, fresh_code) = {
+                                let config = self.config.lock().unwrap();
+                                (config.room_ttl_days, config.effective_code())
+                            };
+                            let existing = if self.link.lock().unwrap().is_some() {
+                                self.current_code.lock().unwrap().clone()
+                            } else {
+                                String::new()
+                            };
+                            // 防御：空码复用等于把二次确认静默关掉
+                            let code = if existing.trim().is_empty() { fresh_code } else { existing };
+                            *self.current_code.lock().unwrap() = code.clone();
+                            self.send(&DesktopToRelay::RoomCreate { view_only, code, ttl_days });
+                        }
+                        RelayToDesktop::Room { link, view_only: room_view_only, expires_at } => {
+                            *self.view_only.lock().unwrap() = room_view_only;
+                            *self.link.lock().unwrap() = Some(link.clone());
+                            *self.link_expires_at.lock().unwrap() = expires_at;
+                            log::info!(
+                                "远程房间就绪 {}（{}），{} 到期",
+                                link.room,
+                                if room_view_only { "只读" } else { "可控制" },
+                                format_millis(expires_at)
+                            );
+                            self.emit_status();
+                        }
+                        RelayToDesktop::Joined { phone_id } => {
+                            // 先置位再补推 Index：send 的门槛靠这个计数放行
+                            self.phones.store(1, Ordering::Relaxed);
+                            log::info!("远程手机接入 {phone_id}");
+                            self.set_phase(RemotePhase::Connecting, "");
+                            self.emit_status();
+                            // 补一份会话列表：手机刚连上时还没有
+                            let tabs = self.tabs.lock().unwrap().clone();
+                            self.send(&DesktopToRelay::Index { tabs });
+                            self.set_phase(RemotePhase::Active, "");
+                        }
+                        RelayToDesktop::Left { phone_id } => {
+                            self.phones.store(0, Ordering::Relaxed);
+                            log::info!("远程手机断开 {phone_id}");
+                            self.set_phase(RemotePhase::Running, "");
+                        }
+                        RelayToDesktop::RoomClosed { reason } => {
+                            *self.link.lock().unwrap() = None;
+                            *self.link_expires_at.lock().unwrap() = 0;
+                            self.phones.store(0, Ordering::Relaxed);
+                            self.set_phase(RemotePhase::Running, &reason);
+                        }
+                        RelayToDesktop::Data { tab, payload } => self.on_phone_payload(&tab, &payload),
+                        RelayToDesktop::SessionOpen { session_id } => self.emit_session_request(
+                            serde_json::json!({ "t": "session_open", "sessionId": session_id }),
+                        ),
+                        RelayToDesktop::SessionCreate { cwd } => self.emit_session_request(
+                            serde_json::json!({ "t": "session_create", "cwd": cwd }),
+                        ),
+                        RelayToDesktop::SessionMode { session_id, mode } => self.emit_session_request(
+                            serde_json::json!({ "t": "session_mode", "sessionId": session_id, "mode": mode }),
+                        ),
+                        RelayToDesktop::SessionModel { session_id, selector } => self.emit_session_request(
+                            serde_json::json!({ "t": "session_model", "sessionId": session_id, "selector": selector }),
+                        ),
+                        RelayToDesktop::SecurityLockout { reason, attempts } => {
+                            self.on_lockout(&reason, attempts);
+                        }
+                        RelayToDesktop::Error { code, message } => {
+                            log::warn!("远程服务返回错误 {code}：{message}");
+                            // 设备密钥过期/被吊销：清掉本机记录再断，让下一次重连
+                            // 自动走注册码重新注册。不清的话会拿着同一把废密钥
+                            // 无限重试，每次都得到同样的 key_expired。
+                            if code == "key_expired" || code == "unknown_device" || code == "bad_secret" {
+                                self.forget_device_key();
+                            }
+                            // 注册码被拒是永久性错误：重试永远得到同一个结果，
+                            // 每 30 秒空转一次还消耗 relay 的注册限流。像验证码
+                            // 锁定一样直接关掉总开关并落盘，让面板回到「未启用」，
+                            // 由用户改对注册码后重新开启。
+                            if code == "bad_enroll" {
+                                self.shutdown_with_error(&message);
+                                break Err(message);
+                            }
+                            if !handshake_done {
+                                // 服务端明确拒绝的握手失败：先判要不要直接停用。
+                                // 只对「服务端给了 code 的」计数 —— 连接超时、
+                                // 心跳超时这类网络抖动重连一次就好，算进去会让
+                                // 断网几分钟就永久停用远程。
+                                *handshake_failures = handshake_failures.saturating_add(1);
+                                if let Some(fatal) =
+                                    fatal_handshake_error(&code, &message, *handshake_failures)
+                                {
+                                    log::error!("远程握手连续失败，已停用远程控制：{fatal}");
+                                    self.shutdown_with_error(&fatal);
+                                    break Err(fatal);
+                                }
+                                break Err(message);
+                            }
+                            self.set_phase(RemotePhase::Error, &message);
+                        }
+                        RelayToDesktop::Pong => {}
+                    }
+                }
+
+                _ = heartbeat.tick() => {
+                    if last_recv.elapsed() > HEARTBEAT_TIMEOUT {
+                        break Err("远程服务心跳超时".to_string());
+                    }
+                    // 心跳走队列而不是直连 sink：与业务帧同一条有序通道
+                    self.send(&DesktopToRelay::Ping);
+                }
+
+                // 必须是普通分支而不是 select! 的 else 分支：
+                // else 只在「其余分支全部就绪且禁用」时触发，而上面两个分支
+                // 都是永不完成的长驻 await，else 永远不会执行 —— 本地关开关
+                // 就再也传不到读循环里。
+                _ = self.until_disconnected() => {
+                    break Err("远程控制已关闭".to_string());
+                }
+            }
+        };
+
+        // 只在本代仍是最新连接时清 sink，避免顶掉刚装好的下一代
+        if self.generation.load(Ordering::SeqCst) == my_generation {
+            self.set_sink(None);
+        }
+        writer.abort();
+        result
+    }
+
+    /// 轮询 `running`。tokio::select! 需要一个可 await 的分支来感知本地关闭，
+    /// 没有真正的通知通道可用时这是最小代价的写法（20s 心跳节奏，感知够快）。
+    async fn until_disconnected(&self) {
+        while self.running.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// 轮询「我是否已被新的 start() 取代」。与 until_disconnected 同理，
+    /// 只是看的是令牌而不是开关——开关会被下一次 start() 立刻置回 true。
+    async fn wait_for_supersede(hub: Arc<Self>, my_token: u64) {
+        loop {
+            if hub.loop_token.load(Ordering::SeqCst) != my_token {
+                return;
+            }
+            if !hub.running.load(Ordering::SeqCst) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
+
+// ------------------------------------------------------------------ Tauri 命令
+
+#[tauri::command]
+pub fn remote_snapshot(hub: State<'_, std::sync::Arc<RemoteHub>>) -> RemoteSnapshot {
+    hub.snapshot()
+}
+
+#[tauri::command]
+pub fn remote_update_config(
+    hub: State<'_, std::sync::Arc<RemoteHub>>,
+    relay_url: Option<String>,
+    device_secret: Option<String>,
+    room_ttl_days: Option<u32>,
+    view_only: Option<bool>,
+    enroll_id: Option<String>,
+) -> Result<RemoteSnapshot, String> {
+    hub.update_config(relay_url, device_secret, room_ttl_days, view_only, enroll_id)?;
+    Ok(hub.snapshot())
+}
+
+#[tauri::command]
+pub fn remote_set_enabled(
+    hub: State<'_, std::sync::Arc<RemoteHub>>,
+    enabled: bool,
+) -> Result<RemoteSnapshot, String> {
+    hub.set_enabled(enabled)?;
+    Ok(hub.snapshot())
+}
+
+/// 忘掉本机设备密钥，下次连接用注册码重新注册一枚。
+///
+/// 用于「设备密钥疑似泄露」或「换了中转服务但地址填错」两种情况——
+/// 这两种都会表现为「明明配了却连不上」，没有这个按钮就只能手删配置文件。
+#[tauri::command]
+pub fn remote_reset_enrollment(
+    hub: State<'_, std::sync::Arc<RemoteHub>>,
+) -> Result<RemoteSnapshot, String> {
+    hub.reset_enrollment()?;
+    Ok(hub.snapshot())
+}
+
+#[tauri::command]
+pub fn remote_refresh(hub: State<'_, std::sync::Arc<RemoteHub>>) -> RemoteSnapshot {
+    hub.refresh();
+    hub.snapshot()
+}
+
+#[tauri::command]
+pub fn remote_publish_index(
+    hub: State<'_, std::sync::Arc<RemoteHub>>,
+    tabs: Vec<RemoteTab>,
+) -> Result<(), String> {
+    hub.publish_index(tabs);
+    Ok(())
+}
+
+/// 切换验证码方式。自定义码非法时后端直接拒绝并给出原因，
+/// 不做静默兜底——静默降级会让用户以为有二次确认而实际没有。
+#[tauri::command]
+pub fn remote_set_code(
+    hub: State<'_, std::sync::Arc<RemoteHub>>,
+    mode: CodeMode,
+    custom_code: Option<String>,
+) -> Result<RemoteSnapshot, String> {
+    hub.set_code_mode(mode, custom_code)?;
+    Ok(hub.snapshot())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase_serializes_as_camel_case() {
+        // 前端按这些字面量选文案，拼错不会报错只会静默落到默认分支
+        assert_eq!(
+            serde_json::to_string(&RemotePhase::Idle).unwrap(),
+            r#""idle""#
+        );
+        assert_eq!(
+            serde_json::to_string(&RemotePhase::Running).unwrap(),
+            r#""running""#
+        );
+    }
+
+    /// 握手帧必须真的进队列。
+    ///
+    /// 回归的是「`let _ = tx.send(text)` 丢掉 future」：那样 hello 一字节都
+    /// 发不出去，relay 收到的第一帧是 data，直接以 `hello_required` 拒绝，
+    /// 表现是远程控制永远停在「连接失败：首帧必须是 hello」。
+    #[test]
+    fn handshake_frame_really_enters_queue() {
+        let (tx, mut rx) = mpsc::channel::<String>(OUTBOUND_CAPACITY);
+        RemoteHub::enqueue_handshake(&tx, r#"{"t":"hello"}"#.to_string());
+        assert_eq!(rx.try_recv().unwrap(), r#"{"t":"hello"}"#);
+    }
+
+    /// 协议版本不匹配重试无意义：第一次就必须停用。
+    #[test]
+    fn bad_protocol_is_fatal_on_first_failure() {
+        let fatal = fatal_handshake_error("bad_protocol", "版本不一致", 1)
+            .expect("版本不匹配不该重试");
+        assert_eq!(fatal, "版本不一致", "沿用 relay 原文案，不另造说法");
+    }
+
+    /// 回归 `hello_required` 空转 87 次：同类拒绝累计到上限必须停用。
+    #[test]
+    fn repeated_handshake_rejection_eventually_goes_fatal() {
+        let msg = "首帧必须是 hello";
+        for failures in 1..MAX_HANDSHAKE_FAILURES {
+            assert!(
+                fatal_handshake_error("hello_required", msg, failures).is_none(),
+                "第 {failures} 次仍应重试（给网络抖动留余量）"
+            );
+        }
+        let fatal = fatal_handshake_error("hello_required", msg, MAX_HANDSHAKE_FAILURES)
+            .expect("达到上限必须停用，否则会 30s 一次无限空转");
+        assert!(fatal.contains(msg), "停用原因要带上服务端原文：{fatal}");
+    }
+
+    /// 计数只加在握手期：握手通过后的错误不能触发停用判定。
+    /// （调用点保证只在 `!handshake_done` 时调用本函数，这里钉住边界值。）
+    #[test]
+    fn fatal_reason_stays_out_of_reach_before_threshold() {
+        assert!(fatal_handshake_error("hello_required", "x", 0).is_none());
+    }
+
+    /// 门槛只挡内容帧，不能挡建链帧。
+    ///
+    /// 这是本改动的全部风险点：门槛一旦误伤 room_create，手机扫了码
+    /// 永远停在「等待手机」，而且桌面端看不出任何异常。
+    #[test]
+    fn only_content_frames_need_a_phone() {
+        assert!(needs_phone(&DesktopToRelay::Data { tab: "t".into(), payload: "{}".into() }));
+        assert!(needs_phone(&DesktopToRelay::Index { tabs: Vec::new() }));
+
+        for frame in [
+            DesktopToRelay::RoomDestroy,
+            DesktopToRelay::Ping,
+            DesktopToRelay::RoomRefresh { code: "123456".into() },
+            DesktopToRelay::RoomCreate { view_only: false, code: String::new(), ttl_days: 30 },
+        ] {
+            assert!(!needs_phone(&frame), "建链帧被门槛挡住，手机将永远连不上");
+        }
+        // hello 带设备密钥，不能因为逐字段构造而漏掉判定
+        let hello = DesktopToRelay::Hello {
+            device_id: "d".into(),
+            key: None,
+            enroll: None,
+            enroll_id: None,
+            protocol: PROTOCOL_VERSION,
+            meta: String::new(),
+        };
+        assert!(!needs_phone(&hello));
+    }
+}

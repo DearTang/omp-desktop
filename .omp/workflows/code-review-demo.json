@@ -1,0 +1,104 @@
+{
+  "schemaVersion": 1,
+  "id": "code-review-demo",
+  "name": "代码评审流水线（演示）",
+  "description": "演示四种步骤节点与并行扇入：collect 先摸清目标模块，三个 reviewer 并行审查，join 合并，report 汇总说明，最后 artifact 落盘成 Markdown。",
+  "parameters": {
+    "target": {
+      "type": "string",
+      "description": "要评审的目录或文件",
+      "default": "src"
+    }
+  },
+  "steps": [
+    {
+      "id": "collect",
+      "name": "摸清目标",
+      "description": "agent 节点：读代码、产出结构化上下文，供下游并行复用",
+      "kind": "agent",
+      "prompt": "阅读 {{param.target}} 下的代码，总结这个目录的职责、关键模块与对外接口。只读，不要修改任何文件。",
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "summary": { "type": "string" },
+          "entryPoints": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["summary"],
+        "additionalProperties": false
+      },
+      "maxRepairs": 2
+    },
+    {
+      "id": "review-correctness",
+      "name": "正确性审查",
+      "description": "agent 节点，与下面两个 reviewer 并行执行",
+      "kind": "agent",
+      "dependsOn": ["collect"],
+      "prompt": "基于这份上下文做正确性审查，找逻辑错误、边界遗漏和错误处理缺口：\n{{steps.collect}}\n只报告有证据的问题，给出文件与行号。",
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "findings": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["findings"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "review-security",
+      "name": "安全审查",
+      "description": "agent 节点，与其他 reviewer 并行执行",
+      "kind": "agent",
+      "dependsOn": ["collect"],
+      "prompt": "基于这份上下文做安全审查：注入、越权、路径穿越、密钥泄露、危险命令拼接：\n{{steps.collect}}\n没有发现就返回空数组。",
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "findings": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["findings"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "review-style",
+      "name": "可维护性审查",
+      "description": "agent 节点，与其他 reviewer 并行执行",
+      "kind": "agent",
+      "dependsOn": ["collect"],
+      "prompt": "基于这份上下文评审可维护性：命名、重复逻辑、过度抽象、注释与实现是否一致：\n{{steps.collect}}\n挑影响最大的三条。",
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "findings": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["findings"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "merge",
+      "name": "合并评审结果",
+      "description": "join 节点：不调模型，把三个并行 reviewer 的输出按步骤 id 收成一个对象",
+      "kind": "join",
+      "dependsOn": ["review-correctness", "review-security", "review-style"]
+    },
+    {
+      "id": "summary",
+      "name": "汇总报告",
+      "description": "report 节点：依赖输出 + 固定说明文字，收进运行记录的「报告」区",
+      "kind": "report",
+      "dependsOn": ["merge"],
+      "content": "以上三个视角的审查结论。空数组表示该视角未发现问题。"
+    },
+    {
+      "id": "report-md",
+      "name": "导出评审报告",
+      "description": "artifact 节点：把上游报告写到运行目录 artifacts/ 下，运行记录里可点击打开",
+      "kind": "artifact",
+      "dependsOn": ["summary"],
+      "artifactName": "code-review.md",
+      "artifactType": "markdown"
+    }
+  ]
+}

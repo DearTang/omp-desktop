@@ -1,0 +1,671 @@
+//! 通用配额查询：**一套协议 + 多个查询器**，取代此前「智谱专用」的单条链路。
+//!
+//! - 协议：`QuotaSnapshot`（`providerId → metrics[]`），metric 由
+//!   「数值语义 kind × 时间窗 window × 取值方式」三个正交维度描述，
+//!   覆盖积分 / 金额 / 次数 / 5 小时占比 / 周占比 / 月占比，每条自带刷新时间。
+//! - 查询器有两类，**输出同一份快照**，所以托盘 / 悬浮球 / 面板只认一种形状：
+//!   1. 内置适配器（`zhipu-coding-plan`：limits 数组靠 `type` 判别；`minimax-coding-plan`：
+//!      model_remains 按 model_name 挑档 + 剩余百分比反转 + 周窗状态门控——都是点路径表达不了的）；
+//!   2. 声明式 HTTP（`generic-http`，`newapi-balance` 只是它的预填模板）：
+//!      请求 + 点路径候选表，**不执行用户脚本**——路径表是纯数据，能离线跑单测，
+//!      也不在 Rust 侧开任意代码执行面。
+//! - 凭据：默认复用该供应商 models.yml 里的 apiKey（不过 webview）；
+//!   需要独立 Key 时填自定义凭据，只落应用私有配置目录，不进 localStorage。
+
+mod adapters;
+mod extract;
+pub mod minimax_credit;
+pub mod minimax_reset;
+pub mod zai_oauth;
+pub mod zcode_reset;
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tauri::{Emitter, Manager};
+
+use extract::{normalize, number_at, text_at, timestamp_to_rfc3339};
+
+/// 声明式 HTTP 超时夹取范围（秒）：下限免得立刻超时，上限免得一个源把轮询挂住
+const TIMEOUT_BOUNDS: (u64, u64) = (1, 60);
+
+/* ---------- 协议（与前端 src/api/omp/types.ts 一一对应） ---------- */
+
+/// 一档配额。`used_percent` 是唯一真源：环 / 百分比文案 / 颜色阈值只读它。
+#[derive(Serialize, Clone, Default, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaMetric {
+    /// 快照内唯一；内置适配器固定 fiveHour / week / month / balance
+    pub key: String,
+    /// percent | credits | amount | count
+    pub kind: String,
+    /// fiveHour | week | month | none
+    pub window: String,
+    /// 空串 = 由前端按 kind+window 走 i18n 推导
+    pub label: String,
+    /// percent 恒 '%'；其余由供应商给（USD / CNY / 积分 / 次）
+    pub unit: String,
+    pub used_percent: Option<f64>,
+    pub used: Option<f64>,
+    pub total: Option<f64>,
+    pub remaining: Option<f64>,
+    /// 本档刷新/重置时刻（RFC3339 UTC）；空串 = 供应商未给
+    pub resets_at: String,
+}
+
+#[derive(Serialize, Clone, Default, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaSnapshot {
+    /// models.yml 里的 provider id（omp 内置目录的也用它自己的 id）
+    pub provider_id: String,
+    pub provider_name: String,
+    pub plan_name: String,
+    /// 查询实际打到的 API 根地址（适配器解析后的值）；前端按它识别
+    /// 「这是不是 Coding Plan 端点」来决定是否展示可重置额度
+    pub base_url: String,
+    /// 脱敏账号标识（JWT email / userId），无则空
+    pub account_label: String,
+    pub metrics: Vec<QuotaMetric>,
+    /// 本次查询时刻（RFC3339 UTC）
+    pub fetched_at: String,
+    /// 查询失败原因（成功时为空串）。
+    ///
+    /// **失败的源也必须出现在载荷里**（2026-10-17 改）：以前 `quota_refresh_all`
+    /// 用 `if let Ok(...)` 把失败源直接丢弃，面板于是既看不到这家的任何条目、
+    /// 也拿不到失败原因——用户视角就是「配了没反应、刷新没用」。
+    /// 带空 metrics + 错误文案进来，前端能区分「没配」与「配了但查不通」。
+    #[serde(default)]
+    pub error: String,
+}
+
+impl QuotaSnapshot {
+    /// 构造骨架：适配器只管往里塞 metric，公共字段在这里一次填齐。
+    pub fn new(provider_id: &str, provider_name: &str) -> Self {
+        Self {
+            provider_id: provider_id.to_string(),
+            provider_name: provider_name.to_string(),
+            plan_name: String::new(),
+            base_url: String::new(),
+            account_label: String::new(),
+            metrics: Vec::new(),
+            fetched_at: extract::now_rfc3339(),
+            error: String::new(),
+        }
+    }
+}
+
+/* ---------- 查询配置（前端维护，落应用私有配置目录） ---------- */
+
+/// 点路径候选：按顺序取第一个能解析成数字的值，再乘 scale。
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PathSpec {
+    pub paths: Vec<String>,
+    /// 单位换算（New API 的 quota 是 500000 一单位）
+    pub scale: Option<f64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MetricSpec {
+    pub key: String,
+    pub kind: String,
+    pub window: String,
+    pub label: String,
+    pub unit: String,
+    pub used_percent: PathSpec,
+    pub used: PathSpec,
+    pub total: PathSpec,
+    pub remaining: PathSpec,
+    pub resets_at: PathSpec,
+}
+
+/// 声明式请求。`newapi-balance` 预置模板也只是「一份填好的这个结构」。
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HttpRequestSpec {
+    pub method: String,
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+    /// bearer | raw | none（只在 headers 没显式写 Authorization 时生效）
+    pub auth_header: String,
+    pub body: String,
+    pub timeout_sec: u64,
+    pub plan_name: Vec<String>,
+    pub account_label: Vec<String>,
+    pub metrics: Vec<MetricSpec>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+#[serde(rename_all = "camelCase", default)]
+pub struct QuotaSource {
+    pub provider_id: String,
+    pub provider_name: String,
+    pub enabled: bool,
+    /// zhipu-coding-plan | minimax-coding-plan | newapi-balance | generic-http
+    pub preset: String,
+    /// 智谱国际站（api.z.ai 用裸 Authorization，国内 bigmodel.cn 用 Bearer）；
+    /// MiniMax 国际站（api.minimax.io，国内 api.minimaxi.com）
+    pub international: bool,
+    /// providerKey（沿用 models.yml 的 apiKey） | custom
+    pub credential: String,
+    pub custom_credential: String,
+    pub base_url: String,
+    pub request: HttpRequestSpec,
+    /// 自定义模板变量：额外支持 `{{name}}` 渲染（如 New API 的 `{{userId}}`）
+    pub extra_vars: BTreeMap<String, String>,
+    // 查询间隔已全局统一在前端 store（QUOTA_REFRESH_MS = 30 秒），不再逐源配置。
+    // 旧配置文件里的 `refreshMinutes` 由 serde 默认忽略，无需迁移脚本。
+}
+
+impl QuotaSource {
+    fn uses_provider_key(&self) -> bool {
+        !matches!(self.credential.as_str(), "custom" | "accountToken")
+    }
+}
+
+/* ---------- 模板变量 ---------- */
+
+/// `{{apiKey}} / {{baseUrl}} / {{providerId}}` + `extraVars` 里任意 `{{name}}` 的替换。
+/// baseUrl 去掉尾斜杠：url 模板里通常直接拼 `/api/...`，留着尾斜杠会出 `//api`。
+fn render_template(text: &str, source: &QuotaSource, credential: &str) -> String {
+    let mut out = text
+        .replace("{{apiKey}}", credential)
+        .replace("{{baseUrl}}", source.base_url.trim().trim_end_matches('/'))
+        .replace("{{providerId}}", source.provider_id.trim());
+    for (name, value) in &source.extra_vars {
+        out = out.replace(&format!("{{{{{name}}}}}"), value);
+    }
+    out
+}
+
+/* ---------- 声明式查询器 ---------- */
+
+async fn run_declarative(
+    source: &QuotaSource,
+    spec: &HttpRequestSpec,
+    credential: &str,
+) -> Result<QuotaSnapshot, String> {
+    let url = render_template(&spec.url, source, credential);
+    if url.trim().is_empty() {
+        return Err("未配置查询地址".into());
+    }
+    let method = match spec.method.trim().to_ascii_uppercase().as_str() {
+        "" | "GET" => reqwest::Method::GET,
+        "POST" => reqwest::Method::POST,
+        other => return Err(format!("不支持的请求方法：{other}")),
+    };
+    let timeout = spec.timeout_sec.clamp(TIMEOUT_BOUNDS.0, TIMEOUT_BOUNDS.1);
+    let mut request = crate::http::client()
+        .request(method, &url)
+        .timeout(Duration::from_secs(timeout));
+    // headers 里显式写了 Authorization 就不注入：用户自己写的 `Bearer {{apiKey}}` 优先，
+    // 免得「模板里带了占位符」和「authHeader 模式」两处打架。
+    let explicit_auth = spec
+        .headers
+        .keys()
+        .any(|name| name.eq_ignore_ascii_case("authorization"));
+    if !explicit_auth && !credential.is_empty() {
+        match spec.auth_header.as_str() {
+            "bearer" => request = request.header("Authorization", format!("Bearer {credential}")),
+            "raw" => request = request.header("Authorization", credential),
+            _ => {}
+        }
+    }
+    for (name, value) in &spec.headers {
+        request = request.header(name, render_template(value, source, credential));
+    }
+    if !spec.body.trim().is_empty() {
+        request = request.body(render_template(&spec.body, source, credential));
+    }
+
+    let response = request
+        .send()
+        .await
+        .map_err(|error| format!("配额请求失败：{error}"))?;
+    let status = response.status();
+    let text = response
+        .text()
+        .await
+        .map_err(|error| format!("配额响应读取失败：{error}"))?;
+    if !status.is_success() {
+        return Err(format!("配额接口返回 HTTP {status}"));
+    }
+    let root: Value =
+        serde_json::from_str(&text).map_err(|error| format!("配额响应不是合法 JSON：{error}"))?;
+
+    let mut snapshot = QuotaSnapshot::new(&source.provider_id, &source.provider_name);
+    snapshot.base_url = source.base_url.trim().trim_end_matches('/').to_string();
+    if let Some(plan) = text_at(&root, &spec.plan_name) {
+        snapshot.plan_name = plan;
+    }
+    if let Some(account) = text_at(&root, &spec.account_label) {
+        snapshot.account_label = account;
+    }
+    for (index, metric_spec) in spec.metrics.iter().enumerate() {
+        snapshot.metrics.push(extract_metric(&root, metric_spec, index));
+    }
+    Ok(snapshot)
+}
+
+/// 一条 metric：缺省 kind/window 兜底，避免声明漏填让前端拿到空串进未知分支。
+fn extract_metric(root: &Value, spec: &MetricSpec, index: usize) -> QuotaMetric {
+    let key = match spec.key.trim() {
+        "" => format!("m{index}"),
+        key => key.to_string(),
+    };
+    let kind = match spec.kind.trim() {
+        "" if !spec.used_percent.paths.is_empty() => "percent",
+        "" => "amount",
+        kind => kind,
+    };
+    let window = match spec.window.trim() {
+        "" => "none",
+        window => window,
+    };
+    QuotaMetric {
+        key,
+        kind: kind.to_string(),
+        window: window.to_string(),
+        label: spec.label.trim().to_string(),
+        unit: spec.unit.trim().to_string(),
+        used_percent: number_at(root, &spec.used_percent),
+        used: number_at(root, &spec.used),
+        total: number_at(root, &spec.total),
+        remaining: number_at(root, &spec.remaining),
+        resets_at: spec
+            .resets_at
+            .paths
+            .iter()
+            .filter_map(|path| extract::value_at(root, path))
+            .find_map(timestamp_to_rfc3339)
+            .unwrap_or_default(),
+    }
+}
+
+/* ---------- 统一入口 ---------- */
+
+/// 按 preset 分派。**所有查询器都从这里出，所以快照形状永远一致。**
+pub async fn query(source: &QuotaSource, app: Option<&tauri::AppHandle>) -> Result<QuotaSnapshot, String> {
+    let credential = resolve_credential(source, app);
+    let mut snapshot = match source.preset.as_str() {
+        adapters::PRESET_ZHIPU => adapters::query_zhipu(source, &credential).await?,
+        adapters::PRESET_MINIMAX => adapters::query_minimax(source, &credential, app).await?,
+        _ => {
+            let spec = adapters::resolve_request(source);
+            run_declarative(source, &spec, &credential).await?
+        }
+    };
+    snapshot.provider_id = source.provider_id.trim().to_string();
+    if snapshot.provider_name.trim().is_empty() {
+        snapshot.provider_name = source.provider_name.trim().to_string();
+    }
+    if snapshot.fetched_at.is_empty() {
+        snapshot.fetched_at = extract::now_rfc3339();
+    }
+    normalize(&mut snapshot);
+    Ok(snapshot)
+}
+
+fn resolve_credential(source: &QuotaSource, app: Option<&tauri::AppHandle>) -> String {
+    if source.credential == "accountToken" {
+        // 登录抓取的官网 token：按 providerId 从应用私有目录取
+        return app
+            .and_then(|handle| crate::auth_capture::read_captured_token(handle, &source.provider_id))
+            .unwrap_or_default();
+    }
+    if source.uses_provider_key() {
+        crate::models::provider_credential(&source.provider_id)
+            .map(|(_, key)| key)
+            .unwrap_or_default()
+    } else {
+        source.custom_credential.trim().to_string()
+    }
+}
+
+/// 按查询模板给出默认端点根地址（源里 `baseUrl` 为空时用）。
+///
+/// 与适配器 `query_zhipu` / `query_minimax` 里的 `default_root` 同一张表，
+/// 供失败快照补 `base_url`——前端按域名识别供应商（重置券/积分区块、
+/// 「去登录」入口都挂在这上面），空域名等于整块功能消失。
+fn default_base_url(source: &QuotaSource) -> &'static str {
+    match source.preset.as_str() {
+        adapters::PRESET_ZHIPU => {
+            if source.international {
+                "https://api.z.ai"
+            } else {
+                "https://bigmodel.cn"
+            }
+        }
+        adapters::PRESET_MINIMAX => {
+            if source.international {
+                "https://api.minimax.io"
+            } else {
+                "https://api.minimaxi.com"
+            }
+        }
+        _ => "",
+    }
+}
+
+/* ---------- 配置存储（应用私有目录，不过 webview） ---------- */
+
+const SOURCES_FILE: &str = "quota-sources.json";
+/// 旧版单供应商 Key 文件：迁移后删除
+const LEGACY_ZHIPU_KEY_FILE: &str = "zhipu-quota-key.json";
+
+fn config_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    app.path()
+        .app_config_dir()
+        .map_err(|error| format!("获取应用配置目录失败：{error}"))
+}
+
+fn sources_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    Ok(config_dir(app)?.join(SOURCES_FILE))
+}
+
+/// 读取全部配额源；首次运行时把旧版智谱 Key 迁成一条内置适配器配置。
+#[tauri::command]
+pub async fn quota_sources_get(app: tauri::AppHandle) -> Result<Vec<QuotaSource>, String> {
+    tauri::async_runtime::spawn_blocking(move || load_sources(&app))
+        .await
+        .map_err(|error| format!("读取配额配置任务异常：{error}"))?
+}
+
+fn load_sources(app: &tauri::AppHandle) -> Result<Vec<QuotaSource>, String> {
+    let path = sources_path(app)?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(format!("读取配额配置失败：{error}")),
+    };
+    let mut sources: Vec<QuotaSource> = if text.trim().is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(&text).map_err(|error| format!("解析配额配置失败：{error}"))?
+    };
+    if sources.is_empty() && migrate_legacy_zhipu_key(app) {
+        sources.push(legacy_zhipu_source());
+        save_sources(app, &sources)?;
+    }
+    Ok(sources)
+}
+
+/// 旧版 `zhipu-quota-key.json` 还在就搬进新配置，搬完删原文件。
+/// 搬完即删：留着等于给同一份凭据多留一个明文副本。
+fn migrate_legacy_zhipu_key(app: &tauri::AppHandle) -> bool {
+    let Ok(legacy) = config_dir(app).map(|dir| dir.join(LEGACY_ZHIPU_KEY_FILE)) else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(&legacy) else {
+        return false;
+    };
+    let key = serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|value| value.get("key").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_default();
+    let _ = std::fs::remove_file(&legacy);
+    !key.trim().is_empty()
+}
+
+fn legacy_zhipu_source() -> QuotaSource {
+    QuotaSource {
+        provider_id: "zhipu".into(),
+        provider_name: "智谱 GLM".into(),
+        enabled: true,
+        preset: adapters::PRESET_ZHIPU.into(),
+        international: false,
+        credential: "custom".into(),
+        custom_credential: String::new(),
+        base_url: String::new(),
+        request: HttpRequestSpec::default(),
+        extra_vars: BTreeMap::new(),
+    }
+}
+
+fn save_sources(app: &tauri::AppHandle, sources: &[QuotaSource]) -> Result<(), String> {
+    let path = sources_path(app)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| format!("创建配置目录失败：{error}"))?;
+    }
+    let text = serde_json::to_string_pretty(sources)
+        .map_err(|error| format!("序列化配额配置失败：{error}"))?;
+    // 配额源含供应商 API Key：落盘后收紧权限（见 atomic_write_credential 的说明）
+    crate::file_storage::atomic_write_credential(&path, text.as_bytes())
+}
+
+/// 整体覆盖配额源列表（设置页保存）
+#[tauri::command]
+pub async fn quota_sources_set(
+    app: tauri::AppHandle,
+    sources: Vec<QuotaSource>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || save_sources(&app, &sources))
+        .await
+        .map_err(|error| format!("写入配额配置任务异常：{error}"))?
+}
+
+/// 设置页「试查询」：拿草稿直接查一次，不落盘。
+#[tauri::command]
+pub async fn quota_query_test(app: tauri::AppHandle, source: QuotaSource) -> Result<QuotaSnapshot, String> {
+    if source.provider_id.trim().is_empty() {
+        return Err("缺少供应商".into());
+    }
+    query(&source, Some(&app)).await
+}
+
+/// 手动刷新全部启用的配额源（悬浮面板刷新按钮）。
+/// 不依赖主窗口 webview：Rust 直接查询并走与前端广播同一条链
+/// （托盘 + `quota://updated`），面板 / 悬浮球 / 托盘即时更新。
+#[tauri::command]
+pub async fn quota_refresh_all(app: tauri::AppHandle) -> Result<(), String> {
+    let load_app = app.clone();
+    let sources = tauri::async_runtime::spawn_blocking(move || load_sources(&load_app))
+        .await
+        .map_err(|error| format!("读取配额配置任务异常：{error}"))?
+        .map_err(|error| format!("读取配额配置失败：{error}"))?;
+    let enabled: Vec<QuotaSource> = sources.into_iter().filter(|source| source.enabled).collect();
+    if enabled.is_empty() {
+        return Ok(());
+    }
+    let mut snapshots: Vec<QuotaSnapshot> = Vec::with_capacity(enabled.len());
+    for source in &enabled {
+        // 单源失败不拦其余源（手动刷新要的是「尽量新」），但**失败源仍进载荷**：
+        // 丢弃它会让界面既没有这家、也没有失败原因，用户只能看到「配了没反应」。
+        match query(source, Some(&app)).await {
+            Ok(snapshot) => snapshots.push(snapshot),
+            Err(error) => {
+                log::warn!("配额查询失败 {}：{error}", source.provider_id);
+                let mut failed = QuotaSnapshot::new(
+                    &source.provider_id,
+                    if source.provider_name.trim().is_empty() {
+                        &source.provider_id
+                    } else {
+                        &source.provider_name
+                    },
+                );
+                // 失败快照也要能识别供应商：面板按 baseUrl 域名决定重置券/积分区块
+                // 与「去登录」入口，源里 baseUrl 为空时按 preset 补默认端点，
+                // 否则用户看到配额报错却没有登录入口（与前端 store 同一张表）
+                failed.base_url = if source.base_url.trim().is_empty() {
+                    default_base_url(source).to_string()
+                } else {
+                    source.base_url.trim().trim_end_matches('/').to_string()
+                };
+                failed.error = error;
+                snapshots.push(failed);
+            }
+        }
+    }
+    // primary 沿用上次广播值（它来自主窗口的默认模型选择，Rust 不掌握）
+    let last = crate::tray::last_quota();
+    let primary = last
+        .as_ref()
+        .and_then(|payload| payload.get("primary").and_then(Value::as_str).map(str::to_string));
+    // 展示口径同样沿用上次广播：缺了它 DisplayMode 会兜底成「已用」，
+    // 于是用户选了「剩余量」却在这条刷新路径上被悄悄翻回去（托盘文案与颜色都跟着变）。
+    let display_mode = last
+        .as_ref()
+        .and_then(|payload| payload.get("displayMode").cloned())
+        .unwrap_or_else(|| Value::String("used".to_string()));
+    let payload = serde_json::json!({
+        "primary": primary,
+        "snapshots": snapshots,
+        "displayMode": display_mode,
+    });
+    crate::tray::refresh_tray(&app, &payload);
+    let _ = app.emit("quota://updated", payload);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn metric_spec(key: &str, remaining_paths: &[&str], used_percent_paths: &[&str]) -> MetricSpec {
+        let to_spec = |paths: &[&str]| PathSpec {
+            paths: paths.iter().map(|p| p.to_string()).collect(),
+            scale: None,
+        };
+        MetricSpec {
+            key: key.to_string(),
+            remaining: to_spec(remaining_paths),
+            used_percent: to_spec(used_percent_paths),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn source_defaults_disable_itself() {
+        // serde default 出来的空配置必须是「关的」：读取侧拿不到字段时不能默认开查询
+        let source: QuotaSource = serde_json::from_str("{}").unwrap();
+        assert!(!source.enabled);
+        assert_eq!(source.preset, "");
+        assert!(source.uses_provider_key());
+    }
+
+    #[test]
+    fn credential_source_switches_on_custom_only() {
+        let mut source = QuotaSource {
+            credential: "custom".into(),
+            ..Default::default()
+        };
+        assert!(!source.uses_provider_key());
+        source.credential = "providerKey".into();
+        assert!(source.uses_provider_key());
+    }
+
+    /// 旧配置文件里带 `refreshMinutes`（该字段已删，间隔改全局统一 30 秒）必须仍能解析：
+    /// 用户的 quota-sources.json 是长期资产，删字段不能让老文件整个读不出来
+    /// （前端解析失败会静默成空列表 = 所有源凭空消失）。serde 默认忽略未知字段，这里锁住。
+    #[test]
+    fn source_round_trips_through_the_persisted_file_shape() {
+        let json = r#"[{
+          "providerId": "relay", "providerName": "中转站", "enabled": true,
+          "preset": "generic-http", "credential": "custom", "customCredential": "K",
+          "baseUrl": "https://relay.example.com", "refreshMinutes": 15,
+          "extraVars": { "userId": "42" },
+          "request": {
+            "method": "GET", "url": "{{baseUrl}}/api/user/self", "authHeader": "bearer",
+            "headers": { "New-Api-User": "{{userId}}" }, "timeoutSec": 10,
+            "metrics": [{ "key": "balance", "kind": "amount", "window": "none", "unit": "USD",
+              "remaining": { "paths": ["data.quota"], "scale": 0.000002 } }]
+          }
+        }]"#;
+        let parsed: Vec<QuotaSource> = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].extra_vars.get("userId").map(String::as_str), Some("42"));
+        assert_eq!(parsed[0].request.metrics[0].remaining.scale, Some(0.000002));
+        // 写回磁盘的形状必须还能读回来（配置是长期资产，不能只在内存里活一轮）
+        let back: Vec<QuotaSource> = serde_json::from_str(&serde_json::to_string(&parsed).unwrap()).unwrap();
+        assert_eq!(back[0].provider_id, "relay");
+        assert_eq!(back[0].request.headers.get("New-Api-User").map(String::as_str), Some("{{userId}}"));
+    }
+
+    /// 外部落盘的真实配置全字段形状（含 null scale / 空 headers 的显式写法）：
+    /// 手工编辑或脚本写入的文件若解析失败会被前端静默成空列表，这里锁住解析口径。
+    #[test]
+    fn deserializes_fully_explicit_external_file_shape() {
+        let json = r#"[{
+          "providerId": "zhipu-coding-plan", "providerName": "zhipu-coding-plan",
+          "enabled": true, "preset": "zhipu-coding-plan", "international": false,
+          "credential": "providerKey", "customCredential": "", "baseUrl": "",
+          "request": { "method": "GET", "url": "", "headers": {}, "authHeader": "bearer",
+            "body": "", "timeoutSec": 15, "planName": [], "accountLabel": [], "metrics": [] },
+          "extraVars": {}, "refreshMinutes": 10
+        }, {
+          "providerId": "openRouter", "providerName": "openRouter",
+          "enabled": true, "preset": "generic-http", "international": false,
+          "credential": "providerKey", "customCredential": "",
+          "baseUrl": "https://openrouter.ai/api/v1",
+          "request": { "method": "GET", "url": "{{baseUrl}}/credits", "headers": {},
+            "authHeader": "bearer", "body": "", "timeoutSec": 15, "planName": [], "accountLabel": [],
+            "metrics": [{ "key": "balance", "kind": "amount", "window": "none", "label": "",
+              "unit": "USD",
+              "usedPercent": { "paths": [], "scale": null },
+              "used": { "paths": ["data.total_usage"], "scale": null },
+              "total": { "paths": ["data.total_credits"], "scale": null },
+              "remaining": { "paths": [], "scale": null },
+              "resetsAt": { "paths": [], "scale": null } }] },
+          "extraVars": {}, "refreshMinutes": 10
+        }]"#;
+        let parsed: Vec<QuotaSource> = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed.iter().all(|source| source.enabled));
+        let openrouter = &parsed[1];
+        assert_eq!(openrouter.request.url, "{{baseUrl}}/credits");
+        assert_eq!(openrouter.request.metrics[0].used.paths, ["data.total_usage"]);
+        assert_eq!(openrouter.request.metrics[0].remaining.scale, None);
+    }
+
+    #[test]
+    fn template_renders_placeholders_and_trims_base_url() {
+        let mut source = QuotaSource {
+            base_url: "https://example.com/".into(),
+            provider_id: "my-provider".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            render_template("{{baseUrl}}/api/x?id={{providerId}}", &source, "K"),
+            "https://example.com/api/x?id=my-provider"
+        );
+        assert_eq!(render_template("Bearer {{apiKey}}", &source, "K"), "Bearer K");
+        source.extra_vars.insert("userId".into(), "42".into());
+        assert_eq!(render_template("u={{userId}}", &source, "K"), "u=42");
+    }
+
+    #[test]
+    fn extract_metric_fills_defaults_for_under_specified_entries() {
+        let root = serde_json::json!({ "a": { "pct": 42 }, "b": { "left": 3.5 } });
+        let percent = extract_metric(&root, &metric_spec("", &[], &["a.pct"]), 7);
+        assert_eq!(percent.key, "m7", "漏填 key 时按位置兜底，保证快照内唯一");
+        assert_eq!(percent.kind, "percent", "只给 usedPercent 就该判成占比");
+        assert_eq!(percent.window, "none");
+        assert_eq!(percent.used_percent, Some(42.0));
+
+        let balance = extract_metric(&root, &metric_spec("balance", &["b.left"], &[]), 0);
+        assert_eq!(balance.kind, "amount", "没写 kind 的绝对量默认按金额");
+        assert_eq!(balance.remaining, Some(3.5));
+    }
+
+    #[test]
+    fn extract_metric_reads_reset_time_from_first_parsable_candidate() {
+        let root = serde_json::json!({ "a": "nope", "b": 1_757_000_000_000i64 });
+        let spec = MetricSpec {
+            key: "k".into(),
+            used: PathSpec {
+                paths: vec!["a".into()],
+                scale: None,
+            },
+            resets_at: PathSpec {
+                paths: vec!["a".into(), "b".into()],
+                scale: None,
+            },
+            ..Default::default()
+        };
+        let metric = extract_metric(&root, &spec, 0);
+        assert_eq!(metric.resets_at, "2025-09-04T15:33:20.000Z");
+    }
+}

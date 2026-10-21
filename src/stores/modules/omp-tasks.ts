@@ -1,0 +1,154 @@
+/**
+ * 会话列表（ZCode 式侧栏）：omp 会话即任务，按项目（工作区）分组、带相对时间。
+ */
+import { defineStore } from 'pinia'
+import { listSessions } from '@/api/omp/commands'
+import type { SessionMeta } from '@/api/omp/types'
+import { useOmpSettingsStore } from './omp-settings'
+
+/**
+ * 子智能体会话的标题前缀（**与 Rust `sessions::SUBAGENT_SESSION_PREFIX` 同值**）。
+ *
+ * Rust 侧已在扫描阶段过滤并定期清理，这里是渲染层兜底：
+ * 旧版本后端 / 预览 mock 可能把这类会话塞进来，侧栏与搜索面板都不该看到它们。
+ */
+export const SUBAGENT_SESSION_PREFIX = 'omp-subagent:'
+
+export interface TaskItem {
+  id: string
+  title: string
+  cwd: string
+  /** 会话文件绝对路径（回收站彻底删除用） */
+  file: string
+  timestamp: string
+  modified: number
+  /**
+   * 会话文件里最后一次 `model_change` 记录的模型选择器（`provider/id`）。
+   * 空串 = 未知（会话文件里没有该事件），不能据此判定模型不匹配。
+   * 只对**未运行**的会话有意义：运行中的会话以 omp 运行时上报的 model 为准。
+   */
+  model?: string
+}
+
+export const useOmpTasksStore = defineStore('ompdesktop-tasks', {
+  state: () => ({
+    tasks: [] as TaskItem[],
+    loading: false,
+    /** 后台增量刷新中（不遮罩已有列表） */
+    refreshing: false,
+    /** 刷新进行中收到的强制请求：当前扫描结束后合并补跑一次 */
+    refreshQueued: false,
+    /** 最近一次列表读取失败的原因；空字符串表示当前没有读取错误 */
+    error: '',
+    /** 最近一次列表读取失败时间（成功刷新后保留，供排障与展示） */
+    lastFailedAt: 0,
+    /** 最近一次失败是否可通过 loadTasks(true) 重试 */
+    retryable: false,
+    loadedAt: 0,
+  }),
+  getters: {
+    /** 按 cwd 分组（新→旧），组内按 modified 倒序 */
+    groupedTasks(state): Array<{ project: string; cwd: string; tasks: TaskItem[] }> {
+      const settings = useOmpSettingsStore()
+      const groups = new Map<string, TaskItem[]>()
+      const order: string[] = []
+      const sorted = [...state.tasks].sort((a, b) => b.modified - a.modified)
+      for (const task of sorted) {
+        const key = task.cwd || '/'
+        if (!groups.has(key)) {
+          groups.set(key, [])
+          order.push(key)
+        }
+        groups.get(key)?.push(task)
+      }
+      // 当前工作区置顶
+      order.sort((a, b) => {
+        const aActive = a === settings.activeWorkspace ? -1 : 0
+        const bActive = b === settings.activeWorkspace ? -1 : 0
+        return aActive - bActive
+      })
+      return order.map((cwd) => ({
+        cwd,
+        project: projectNameOf(cwd),
+        tasks: groups.get(cwd) ?? [],
+      }))
+    },
+  },
+  actions: {
+    /**
+     * 两段式加载（对齐 ZCode 的本地库直出思路）：
+     * 1. 无数据时先读本地索引缓存直出（毫秒级，首屏不再空等全量扫描）；
+     * 2. 随后做一次增量刷新（只解析 mtime/size 变化的文件）覆盖式更新。
+     */
+    async loadTasks(force = false): Promise<void> {
+      if (this.loading || this.refreshing) {
+        // 新建会话的补刷可能撞上首屏扫描；直接丢弃会让新文件直到手动刷新才出现
+        if (force) this.refreshQueued = true
+        return
+      }
+      if (!force && Date.now() - this.loadedAt < 30_000) return
+
+      const hadTasks = this.tasks.length > 0
+      if (!hadTasks) this.loading = true
+      try {
+        if (!hadTasks) {
+          try {
+            const cached = await listSessions(300, false)
+            if (cached.length) this.setTasks(cached)
+          } catch {
+            // 缓存不可用（首次运行 / 预览模式）：走下面的全量刷新
+          }
+          this.loading = false
+        }
+
+        this.refreshing = true
+        const sessions = await listSessions(300, true)
+        this.setTasks(sessions)
+        this.error = ''
+        this.retryable = false
+        this.loadedAt = Date.now()
+      } catch (cause) {
+        // 空列表可能是真实结果，也可能是桥接/权限失败；保留错误元数据，禁止伪装成成功空态。
+        this.error = cause instanceof Error ? cause.message : String(cause ?? 'Unknown error')
+        this.lastFailedAt = Date.now()
+        this.retryable = true
+      } finally {
+        this.loading = false
+        this.refreshing = false
+        if (this.refreshQueued) {
+          this.refreshQueued = false
+          void this.loadTasks(true)
+        }
+      }
+    },
+
+    setTasks(sessions: SessionMeta[]) {
+      this.tasks = sessions
+        .filter((session) => !session.title.trimStart().startsWith(SUBAGENT_SESSION_PREFIX))
+        .map((session) => ({
+          id: session.id,
+          title: session.title || session.timestamp || session.id.slice(0, 8),
+          cwd: session.cwd,
+          file: session.file,
+          timestamp: session.timestamp,
+          modified: session.modified,
+          model: session.model,
+        }))
+    },
+  },
+})
+
+export function projectNameOf(cwd: string): string {
+  const normalized = cwd.replaceAll('\\', '/').replace(/\/+$/, '')
+  return normalized.split('/').filter(Boolean).pop() || normalized || '/'
+}
+
+/** 相对时间文案键（复用 i18n 既有 date.* 命名空间） */
+export function relativeTimeKey(modified: number): { key: string; n: number } {
+  const diffMinutes = Math.max(1, Math.round((Date.now() / 1000 - modified) / 60))
+  if (diffMinutes < 60) return { key: 'date.minutesAgo', n: diffMinutes }
+  const diffHours = Math.round(diffMinutes / 60)
+  if (diffHours < 24) return { key: 'date.hoursAgo', n: diffHours }
+  const diffDays = Math.round(diffHours / 24)
+  return { key: 'date.daysAgo', n: diffDays }
+}

@@ -1,0 +1,453 @@
+/**
+ * 助手消息 Markdown 渲染：markdown-it + highlight.js（核心+常用语言）+ DOMPurify。
+ * 全部依赖动态加载，落在懒加载 chunk，不占入口 gzip 预算。
+ */
+import type MarkdownIt from 'markdown-it'
+
+/**
+ * 正文里的「明确路径」识别（点击后在系统文件管理器中打开/定位）。
+ *
+ * 三种锚点：Windows 盘符（`F:\a\b` / `F:/a/b`）、POSIX 绝对路径（`/usr/local`，
+ * 至少两段）、家目录（`~/x`）。各带负向后行断言：
+ * - 盘符分支排除字母数字前缀，避免把 `https://` 里的 `s://` 吞成盘符路径；
+ * - POSIX 分支额外排除 `:` 与 `/` 前缀，避免匹配 URL（`https://a.com/b`）内部。
+ *
+ * 字符集只排空白与 Windows 非法字符，中文路径名可命中；行尾标点由
+ * TRAILING_PUNCT 剥离（`F:\a\b。` → `F:\a\b`）。
+ */
+const PATH_ANCHOR_RE =
+  /(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s<>"'|?*]+|(?<![A-Za-z0-9:~/])~?\/[A-Za-z0-9._+-]+(?:\/[A-Za-z0-9._+-]+)+/g
+
+/** 剥离后必须仍是完整路径（防止 `F:\.` 剥成裸盘符 `F` 之类的残根） */
+const VALID_PATH_RE = /^(?:[A-Za-z]:[\\/].+|~?\/.+)$/
+
+/** 路径末尾的悬挂标点：中文路径后常跟全角标点，需剥掉再判有效性 */
+const TRAILING_PUNCT: Record<string, true> = {
+  '.': true,
+  ',': true,
+  ';': true,
+  ':': true,
+  '!': true,
+  '?': true,
+  ')': true,
+  ']': true,
+  '}': true,
+  "'": true,
+  '"': true,
+  '\\': true,
+  '/': true,
+  '，': true,
+  '。': true,
+  '；': true,
+  '：': true,
+  '！': true,
+  '？': true,
+  '）': true,
+  '】': true,
+  '》': true,
+  '”': true,
+  '’': true,
+  '、': true,
+  '…': true,
+}
+
+/**
+ * 把文本中的明确路径包成 `<a data-open-path="...">`，其余部分 HTML 转义。
+ * 挂在 markdown-it 的 text / code_inline 规则上：链接（URL）与代码块（fence）
+ * 各有自己的 token，不会被本函数碰到。
+ */
+export function linkifyPaths(text: string): string {
+  let out = ''
+  let last = 0
+  for (const match of text.matchAll(PATH_ANCHOR_RE)) {
+    const start = match.index
+    let candidate = match[0]
+    while (candidate.length > 1 && TRAILING_PUNCT[candidate[candidate.length - 1]]) {
+      candidate = candidate.slice(0, -1)
+    }
+    if (!VALID_PATH_RE.test(candidate)) continue
+    out += escapeHtmlText(text.slice(last, start))
+    // escapeHtmlText 不转义引号：属性值上下文安全依赖两个正则分支都排除 "'，
+    // 若放宽 PATH_ANCHOR_RE 字符集，这里必须换成全量属性转义
+    out += `<a data-open-path="${escapeHtmlText(candidate)}">${escapeHtmlText(candidate)}</a>`
+    last = start + candidate.length
+  }
+  return out + escapeHtmlText(text.slice(last))
+}
+
+let renderer: ((text: string) => string) | null = null
+let rendering: Promise<(text: string) => string> | null = null
+
+async function loadRenderer(): Promise<(text: string) => string> {
+  const [markdownItModule, domPurifyModule, hljsModule, ts, js, python, json, bash, yaml, xml, markdownLang] =
+    await Promise.all([
+      import('markdown-it'),
+      import('dompurify'),
+      import('highlight.js/lib/core'),
+      import('highlight.js/lib/languages/typescript'),
+      import('highlight.js/lib/languages/javascript'),
+      import('highlight.js/lib/languages/python'),
+      import('highlight.js/lib/languages/json'),
+      import('highlight.js/lib/languages/bash'),
+      import('highlight.js/lib/languages/yaml'),
+      import('highlight.js/lib/languages/xml'),
+      import('highlight.js/lib/languages/markdown'),
+    ])
+
+  // 懒加载 chunk 内引入官方暗色高亮主题（代码块固定深底，深浅主题均可读）
+  await import('highlight.js/styles/github-dark.css')
+
+  const MarkdownItConstructor = markdownItModule.default
+  const hljs = hljsModule.default
+  hljs.registerLanguage('typescript', ts.default)
+  hljs.registerLanguage('javascript', js.default)
+  hljs.registerLanguage('python', python.default)
+  hljs.registerLanguage('json', json.default)
+  hljs.registerLanguage('bash', bash.default)
+  hljs.registerLanguage('shell', bash.default)
+  hljs.registerLanguage('yaml', yaml.default)
+  hljs.registerLanguage('xml', xml.default)
+  hljs.registerLanguage('html', xml.default)
+  hljs.registerLanguage('markdown', markdownLang.default)
+
+  const md: MarkdownIt = new MarkdownItConstructor({
+    html: false,
+    linkify: true,
+    breaks: true,
+    highlight(code, lang) {
+      const language = typeof lang === 'string' ? lang.split(/\s+/)[0].toLowerCase() : ''
+      // 代码块高亮缓存：流式期间整条消息每 120ms 重解析一次，但已完成的代码块
+      // 内容不变——按（语言+代码）缓存后，重解析只剩最后一个还在生长的块要真算，
+      // 长回复的成本从二次方降回近线性。
+      const key = `${language}\u0000${code}`
+      const cached = highlightCache.get(key)
+      if (cached !== undefined) return cached
+      // 只返回**内容**：markdown-it 的 fence 规则自己会套上 <pre><code class="language-x">
+      // （见 markdown-it/lib/renderer.mjs），这里再包一层 code 会产出嵌套的 <code>，
+      // 切段时读到的 innerHTML 也就多带了一个元素。hljs / 转义的内容本身都已转义。
+      let html: string
+      if (language && hljs.getLanguage(language)) {
+        try {
+          html = hljs.highlight(code, { language }).value
+        } catch {
+          // 高亮失败回退到转义展示
+          html = md.utils.escapeHtml(code)
+        }
+      } else {
+        html = md.utils.escapeHtml(code)
+      }
+      if (highlightCache.size >= HIGHLIGHT_CACHE_LIMIT) {
+        const oldest = highlightCache.keys().next().value
+        if (oldest !== undefined) highlightCache.delete(oldest)
+      }
+      highlightCache.set(key, html)
+      return html
+    },
+  })
+
+  /**
+   * linkify-it 的 URL 边界修正：`*` 是 RFC3986 合法子分隔符、CJK 字符在其
+   * unicode 字符集内，于是 `**https://a/b**（release id …`（加粗 URL）与
+   * `详见 https://a/b。`（中文紧跟 URL）会把尾随 `**`、全角标点乃至整段中文
+   * 吞进链接（href 与显示文本都错）。这里把 linkify 产出的链接
+   * （markup === 'linkify'，手写 `[text](url)` 不动）尾部这些字符裁掉，
+   * 裁掉的部分还原成链接后的普通文本。
+   *
+   * ponytail: 判据是「第一个非 ASCII 字符处切断 + 尾随 `*` 裁掉」。中间含
+   * 非 ASCII 的真链接（未编码的中文路径 URL）会被切断，其后段落还原成普通
+   * 文本——比中文行文紧跟 URL 的频率低得多；真要支持时换成对 href 的
+   * 域名/路径分段判定。仅裁尾部 `*`：URL 中部的 `*`（RFC3986 子分隔符）保留。
+   */
+  md.core.ruler.push('linkify_tail_trim', (state) => {
+    for (const block of state.tokens) {
+      const kids = block.type === 'inline' ? block.children : null
+      if (!kids) continue
+      for (let i = 0; i < kids.length; i++) {
+        const open = kids[i]
+        if (open.type !== 'link_open' || open.markup !== 'linkify') continue
+        const text = kids[i + 1]
+        if (!text || text.type !== 'text') continue
+        let close = i + 2
+        while (close < kids.length && kids[close].type !== 'link_close') close += 1
+        if (close >= kids.length) continue
+
+        const label = text.content
+        let end = label.length
+        for (let c = 0; c < label.length; c++) {
+          if (label.charCodeAt(c) > 0x7e) {
+            end = c
+            break
+          }
+        }
+        while (end > 0 && label[end - 1] === '*') end -= 1
+        const tail = label.slice(end)
+        if (!tail || !end) continue
+
+        // href 是 label 过 normalizeLink 的产物，尾部对应同一段 tail；
+        // 解码失败（异常 % 序列）就整段放弃，不留「显示对、打开错」的链接
+        let keptHref: string
+        try {
+          const decoded = decodeURI(open.attrGet('href') ?? '')
+          if (!decoded.endsWith(tail)) continue
+          keptHref = decoded.slice(0, decoded.length - tail.length)
+        } catch {
+          continue
+        }
+        text.content = label.slice(0, end)
+        open.attrSet('href', md.normalizeLink(keptHref))
+        const restored = new state.Token('text', '', 0)
+        restored.content = tail
+        kids.splice(close + 1, 0, restored)
+      }
+    }
+  })
+
+  // 明确路径转可点击链接（点击后由消息组件交给系统文件管理器）。
+  // 只作用于正文文本与行内代码 token：URL 已被 linkify 切成链接 token、
+  // 围栏代码块走 fence 规则，都不会经过这里，正则也就不会碰高亮 HTML。
+  md.renderer.rules.text = (tokens, idx) => linkifyPaths(tokens[idx].content)
+  md.renderer.rules.code_inline = (tokens, idx) => `<code>${linkifyPaths(tokens[idx].content)}</code>`
+
+  const purify = domPurifyModule.default
+  // AI 输出中的链接统一新窗口打开：webview 内同窗导航会把整个应用替换掉
+  purify.addHook('afterSanitizeAttributes', (node) => {
+    if (node instanceof HTMLAnchorElement && node.getAttribute('href')) {
+      node.setAttribute('target', '_blank')
+      node.setAttribute('rel', 'noopener noreferrer')
+    }
+  })
+  return (text: string) => purify.sanitize(md.render(text))
+}
+
+/** 代码块高亮缓存（见 highlight 回调注释）：键 = 语言 + NUL + 代码原文 */
+const HIGHLIGHT_CACHE_LIMIT = 400
+const highlightCache = new Map<string, string>()
+
+/**
+ * 渲染结果缓存：同一条文本重复渲染时直接复用。
+ * 命中场景：切会话/切页回来（keep-alive 重建 MessageMarkdown）、窗口重排、
+ * 同一消息的多次重渲染。流式期间文本每次都在变，命中不了，所以按容量淘汰，
+ * 避免长会话把历史正文全留在内存里。
+ *
+ * 容量按**字符数**而不是条数：键就是正文本身，流式期间每 120ms 换一轮键，
+ * 120 条上限下驻留的可能是 120 段接近完整长度的消息（几十 MB），
+ * 而且会把真正该复用的历史条目挤掉。按总字符封顶才能真正兜住峰值内存。
+ */
+const CACHE_CHAR_BUDGET = 2_000_000
+const cache = new Map<string, MarkdownSegment[]>()
+/** 当前已缓存的总字符数（增量维护，淘汰时减去） */
+let cacheChars = 0
+
+/** 淘汰最旧的条目直到腾出 `incoming` 字符的空间；整条超预算的直接不入缓存 */
+function evictFor(incoming: number): void {
+  if (incoming > CACHE_CHAR_BUDGET) return
+  while (cacheChars + incoming > CACHE_CHAR_BUDGET && cache.size > 0) {
+    // Map 保持插入序：先删最早的一条（够用即可，无需精确 LRU）
+    const oldest = cache.keys().next().value
+    if (oldest === undefined) break
+    cacheChars -= oldest.length
+    cache.delete(oldest)
+  }
+}
+
+/** 每 tick 都要用，提到模块级免得反复分配 */
+const utf8Encoder = new TextEncoder()
+
+/**
+ * 代码块折叠阈值。
+ *
+ * 12 行 / 3000 字节（此前 24 行 / 4000，与工具长输出同口径）。两者不该一样：
+ * 工具超长输出有落盘兜底、界面上只留一个文件路径，展开与否无痛；
+ * 正文代码块没有任何兜底，展开就是几十屏内容糊在消息流里、
+ * 把这一轮的回答整体顶出视野。折叠得比工具更早。
+ * 用户仍可随时手动展开。
+ */
+const FOLD_CODE_LINES = 12
+const FOLD_CODE_BYTES = 3000
+
+/** 语言展示名：只覆盖 highlight.js 实际注册的那几种，其余回落到原始 token */
+const LANGUAGE_LABELS: Record<string, string> = {
+  ts: 'TypeScript',
+  tsx: 'TSX',
+  js: 'JavaScript',
+  jsx: 'JSX',
+  py: 'Python',
+  sh: 'Shell',
+  bash: 'Shell',
+  zsh: 'Shell',
+  yml: 'YAML',
+  yaml: 'YAML',
+  html: 'HTML',
+  xml: 'XML',
+  md: 'Markdown',
+  json: 'JSON',
+  toml: 'TOML',
+  sql: 'SQL',
+  css: 'CSS',
+  rs: 'Rust',
+  go: 'Go',
+  java: 'Java',
+  c: 'C',
+  cpp: 'C++',
+  rb: 'Ruby',
+  php: 'PHP',
+}
+
+/** 标题栏语言色点：按语言族取色，未命中走中性灰 */
+const LANGUAGE_DOTS: Record<string, string> = {
+  ts: 'blue', tsx: 'blue', js: 'yellow', jsx: 'yellow',
+  py: 'green', rb: 'red', go: 'cyan', rs: 'orange',
+  java: 'orange', c: 'purple', cpp: 'purple', php: 'purple',
+  json: 'yellow', html: 'orange', xml: 'orange', css: 'blue',
+  sh: 'green', bash: 'green', zsh: 'green', yml: 'purple', yaml: 'purple',
+}
+
+/** 从 markdown-it 产出的 `language-xxx` 类名里取语言标签（只吃安全字符） */
+function codeBlockLanguage(pre: Element): string {
+  const className = pre.querySelector('code')?.getAttribute('class') ?? ''
+  return /language-([\w+#-]+)/.exec(className)?.[1]?.toLowerCase() ?? ''
+}
+
+/** 展示名：命中别名表就用友好名，否则原样显示语言 token */
+function codeLanguageLabel(language: string): string {
+  return LANGUAGE_LABELS[language] ?? language.toUpperCase()
+}
+
+/** 色点归属：语言族 key，组件按此上色 */
+function codeLanguageDot(language: string): string {
+  return LANGUAGE_DOTS[language] ?? 'plain'
+}
+
+/**
+ * 可见行数：markdown-it 的 fence 规则保证内容以换行结尾，那一个换行不占一行。
+ * 多数回该 1 会让行号槽尾部挂一个没有对应文本的编号、标题栏行数多报 1，
+ * 还会让实际 24 行的块在第 23 行就被判折叠。
+ */
+function countVisibleLines(code: string): number {
+  if (!code) return 0
+  const count = code.split(/\r\n|\r|\n/).length
+  return /\n$/.test(code) ? count - 1 : count
+}
+
+/** 一段代码块（供 MarkdownCodeBlock 渲染成编辑器式外壳） */
+export interface CodeSegment {
+  kind: 'code'
+  /** 原始语言 token（`ts` / `python` / 空串），同时用于 hljs 类名 */
+  language: string
+  /** 标题栏展示名 */
+  label: string
+  /** 标题栏语言色点归属 */
+  dot: string
+  /** 原始代码（复制用） */
+  code: string
+  /** 行数（空代码块为 0） */
+  lines: number
+  /** UTF-8 字节数 */
+  bytes: number
+  /** 是否默认收起（超折叠阈值） */
+  folded: boolean
+  /** 已高亮的 `<code>` 内容 HTML */
+  highlighted: string
+}
+
+/** 一段普通正文（散文 / 表格 / 列表 / 引用…） */
+export interface HtmlSegment {
+  kind: 'html'
+  html: string
+}
+
+/** 段对象进缓存后全仓共享，只读；任何写路径都会静默污染所有命中同文本的消息 */
+export type MarkdownSegment = Readonly<HtmlSegment> | Readonly<CodeSegment>
+
+/**
+ * 文本节点重新序列化回 HTML。
+ *
+ * 只用于**文本节点内容**这一个上下文（段内直接子节点），那里引号不需要转义；
+ * 不要挪去属性值上下文用。与浏览器 innerHTML 的转义口径一致，U+00A0 这里保留
+ * 字面量而不是编成 `&nbsp;`，回解析结果相同。
+ */
+function escapeHtmlText(text: string): string {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
+
+/**
+ * 把净化后的 HTML 切成「正文段 / 代码块段」交替的序列。
+ *
+ * 代码块此前只在超长时套一层 `<details>`，短块是个裸深色方块——正文里两种
+ * 观感割裂。切成段之后由 MarkdownCodeBlock 统一渲染成编辑器式外壳（标题栏 +
+ * 行号槽 + 复制/换行），长短块观感一致，折叠也变成外壳自己的状态而非 DOM 技巧。
+ *
+ * 入参**必须**是已净化的 HTML：本函数只重新序列化，不做任何净化，而产物会直接
+ * 进 v-html。唯一生产调用方是 renderMarkdown，内部先过 DOMPurify。
+ *
+ * 只取**顶层** `<pre>`：列表项 / 引用里的缩进代码块仍留在正文段中，按正文样式
+ * 呈现（markdown-it 的围栏代码块默认在顶层，命中不到是极少数情况）。
+ */
+export function splitMarkdown(html: string): MarkdownSegment[] {
+  if (!html.includes('<pre')) return [{ kind: 'html', html }]
+  const host = document.createElement('div')
+  host.innerHTML = html
+
+  const segments: MarkdownSegment[] = []
+  let buffer = ''
+
+  const flush = (): void => {
+    // 块级元素之间的空白文本节点不产生任何渲染效果，丢掉免得空段变空 div
+    if (!buffer.trim()) {
+      buffer = ''
+      return
+    }
+    segments.push({ kind: 'html', html: buffer })
+    buffer = ''
+  }
+
+  for (const node of Array.from(host.childNodes)) {
+    if (node instanceof HTMLPreElement) {
+      const codeEl = node.querySelector('code')
+      const code = codeEl?.textContent ?? node.textContent ?? ''
+      const lines = countVisibleLines(code)
+      const bytes = utf8Encoder.encode(code).byteLength
+      flush()
+      const language = codeBlockLanguage(node)
+      segments.push({
+        kind: 'code',
+        language,
+        label: codeLanguageLabel(language),
+        dot: codeLanguageDot(language),
+        code,
+        lines,
+        bytes,
+        folded: lines > FOLD_CODE_LINES || bytes > FOLD_CODE_BYTES,
+        highlighted: codeEl?.innerHTML ?? '',
+      })
+      continue
+    }
+    // 元素走浏览器自己的序列化（属性值转义完备）；其余（文本/注释）按文本转义
+    buffer += node instanceof HTMLElement ? node.outerHTML : escapeHtmlText(node.textContent ?? '')
+  }
+  flush()
+  return segments
+}
+
+export async function renderMarkdown(text: string): Promise<MarkdownSegment[]> {
+  const cached = cache.get(text)
+  if (cached !== undefined) return cached
+  if (!renderer) {
+    // 加载失败时重置缓存允许下次重试：否则一次离线首启会让 rejected promise
+    // 永久固化，此后所有消息渲染全部失败
+    rendering = rendering ?? loadRenderer().catch((error) => {
+      rendering = null
+      throw error
+    })
+    renderer = await rendering
+  }
+  // 切段结果进缓存：流式期间每 120ms 重渲染一次，重复解析整段 DOM 太贵。
+  const segments = splitMarkdown(renderer(text))
+  evictFor(text.length)
+  // 整条正文本身就超过预算（大到不值得缓存），直接返回不入缓存
+  if (text.length <= CACHE_CHAR_BUDGET) {
+    cache.set(text, segments)
+    cacheChars += text.length
+  }
+  return segments
+}

@@ -1,0 +1,2223 @@
+<script setup lang="ts">
+/**
+ * 会话输入栏：待提交队列 + 图片/附件 + 对话模式 + 提示词优化 + 模型/思考等级/排队模式/极速开关。
+ *
+ * - 队列：流式输出中回车不再丢消息，先排进本地队列（可拖动排序 / 编辑 / 立即执行 / 删除），
+ *   回合结束后按顺序自动发送；Ctrl+Enter 直接打断当前回合发送（omp abort_and_prompt）。
+ * - 图片：粘贴或选择后压缩成 base64，随 prompt 的 images 字段下发（多模态）。
+ * - 斜杠命令走 omp 原生解析（原样下发，不加模式前缀）：输入 / 弹出补全（Tab/Enter 接受、Esc 关闭），
+ *   菜单按来源分组（内置 / 技能 / MCP 提示词 / 扩展 / 自定义 / 项目文件）。
+ * - 模型与思考等级的修改即时下发到 omp（set_model / set_thinking_level）。
+ */
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useLocale } from '@/composables/useLocale'
+import {
+  MyButton,
+  MyDraggableList,
+  MyCommandPalette,
+  MyDropdown,
+  MyIcon,
+  MySelect,
+  MyToggle,
+  MyTooltip,
+  toast,
+} from '@/components/MyUI'
+import type { CommandItem, MyDropdownItem, SelectOption } from '@/components/MyUI'
+import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
+import { toOmpImages, useOmpQueueStore } from '@/stores/modules/omp-queue'
+import type { QueuedMessage } from '@/stores/modules/omp-queue'
+import { compactIfModelOverflow } from '@/services/omp/context-guard'
+import { thinkingLevelsFor, defaultLevelOf, carryThinkingLevelToModel } from '@/services/omp/thinking-levels'
+import type { ThinkingLevel } from '@/stores/modules/omp-settings'
+import { filterDeclaredModels, mergeDeclaredMissing } from '@/config/ompProviders'
+import { catalogToModelInfos } from '@/services/omp/model-catalog'
+import { supportsFastMode } from '@/services/omp/fast-mode'
+import {
+  CHAT_MODE_APPROVAL_TIER,
+  CHAT_MODE_DOT_COLORS,
+  CHAT_MODE_META,
+  CHAT_MODES,
+  normalizeChatMode,
+  type OmpChatMode,
+} from '@/config/ompPrompts'
+import { parsePromptSequence } from '@/utils/prompt-sequence'
+import { fallbackSlashCommands, loadSkillCommands } from '@/services/omp/skill-commands'
+import { useNow } from '@/composables/useNow'
+import { currentTurnTools, summarizeTools } from './task-hud'
+import { useSticky } from '@/composables/useSticky'
+import { useViewActive } from '@/composables/useViewActive'
+import { formatDurationLong } from '@/services/omp/turn-stats'
+import type { OmpSession, StreamBehavior } from '@/services/omp/rpc-client'
+import { hasLiveWork } from '@/services/omp/session-registry'
+import AppImageViewer from '@/components/AppImageViewer.vue'
+import SlashCommandMenu from './SlashCommandMenu.vue'
+import ComposerTextarea from './ComposerTextarea.vue'
+import QueueEditDialog from './QueueEditDialog.vue'
+import ModelPicker from './ModelPicker.vue'
+import GoalChip from './GoalChip.vue'
+import {
+  composerStateKey,
+  saveComposerState,
+  takeComposerState,
+  useComposerExtras,
+  type ComposerStateSnapshot,
+} from './composer-extras'
+import { slashCommandListboxId, slashCommandOptionId, useSlashCommands } from './use-slash-commands'
+import {
+  exitPromptHistory,
+  pushPromptHistory,
+  resetPromptHistoryCursor,
+  stepPromptHistory,
+  usePromptHistoryList,
+} from './prompt-history'
+
+
+const props = defineProps<{
+  session: OmpSession | null
+  taskId?: string
+  ready?: boolean
+  /** 斜杠命令面板的高度天花板（会话态传顶部项目行），透传给 SlashCommandMenu */
+  menuCeiling?: HTMLElement | null
+  /**
+   * 挂载时排进待提交队列的提示词分段（欢迎页选中多段提示词、首条消息建会话后，
+   * 由宿主随新会话一起传进来；队列归属在本组件的 ensureScope 之后才写入，不会被清掉）。
+   */
+  pendingSequence?: string[]
+  /**
+   * 本会话挂载的规则条数：控制条上「会话规则」按钮的角标（0 条不显示角标）。
+   * 入口原本挂在消息流状态条上，与优化提示词这类「对当前输入动手」的操作隔着一整个消息区；
+   * 挪到输入框旁边后，两者同属「这轮要怎么发出去」的一组。
+   */
+  ruleCount?: number
+}>()
+
+interface ComposerSendContext {
+  taskId: string
+  sessionId: string
+  generation: number
+  session: OmpSession
+}
+
+/** 发送成功（会话名自动生成等宿主逻辑需要拿到原始正文）；open-agent：打开子智能体详情；manage-models：去设置页模型管理 */
+const emit = defineEmits<{
+  sent: [text: string, context?: ComposerSendContext]
+  /** 打开「会话规则」面板（原先由消息流状态条上的按钮触发，现挪到输入框控制条） */
+  'open-memories': []
+  'manage-models': []
+}>()
+const { t } = useLocale()
+
+/**
+ * 运行指示的粘性窗口：轮内两次工具调用之间 turnRunning 会瞬间翻假，
+ * 5 秒内恢复就不断表（与 TranscriptPane 的 LIVE_TURN_HOLD_MS 同值同义）。
+ */
+const TURN_HOLD_MS = 5_000
+
+const settings = useOmpSettingsStore()
+const queue = useOmpQueueStore()
+const extras = useComposerExtras()
+
+const draft = ref('')
+
+/* ---------- prompt 历史（↑/↓ 召回，Ctrl+↑ 选择器） ---------- */
+
+const historyPickerOpen = ref(false)
+/** 上限内的历史，倒序（最新的在前）。过滤与键盘导航交给 MyCommandPalette——
+ *  与 Ctrl+K 全局搜索同一套交互，不为同一个动作另造一个弹窗。 */
+const promptHistoryEntries = usePromptHistoryList(
+  () => props.session?.tabId,
+  () => settings.promptHistoryLimit,
+)
+const historyItems = computed<CommandItem[]>(() =>
+  promptHistoryEntries.value.map((text, index) => ({
+    id: `p${index}`,
+    label: text.length > 120 ? `${text.slice(0, 120)}…` : text,
+    run: () => applyHistoryPick(text),
+  })),
+)
+const sending = ref(false)
+const inputRef = ref<InstanceType<typeof ComposerTextarea> | null>(null)
+/** 编辑中的队列项正文（不含模式指令与附件清单）：对话框打开期间由它持有。
+ *  声明在顶部：切会话的同步 watch（immediate）里会清它，放后段会踩 TDZ */
+const editBody = ref('')
+/** 编辑对话框是否打开 */
+const queueEditOpen = ref(false)
+
+const streaming = computed(() => props.session?.state.status.streaming ?? false)
+const sessionReady = computed(() => props.ready ?? true)
+/**
+ * 模型候选按 models.yml 声明清单收紧（omp 会把内置目录其余模型同名追加进来，
+ * 模型管理里只配 2 个智谱模型时选择器会多出十几个没人要的）。providers 异步
+ * 加载，就位后本 computed 自动重算。
+ *
+ * 会话上报的清单（get_available_models）要等 omp 子进程握手后才到——新建/恢复会话
+ * 的头几秒里它是空的，此时**回落应用启动预热好的目录快照**：同一条选择器不该因为
+ * 「进程刚起」就变成空列表。会话清单就位后自动切回（它是权威，含运行时鉴权结论）。
+ *
+ * 收紧后再把「声明了但 omp 还没上报」的模型并进去：模型管理保存供应商只落盘
+ * models.yml，在跑的 omp 不重读该文件（实测探针），不补齐的话新模型要重启才可见。
+ */
+const models = computed(() => {
+  const sessionModels = filterDeclaredModels(props.session?.state.models ?? [], settings.providers)
+  const base =
+    sessionModels.length > 0
+      ? sessionModels
+      : filterDeclaredModels(catalogToModelInfos(settings.modelCatalog), settings.providers)
+  return mergeDeclaredMissing(base, settings.providers, (seed) => ({
+    id: seed.id,
+    provider: seed.provider,
+    name: seed.name,
+    input: ['text'],
+  }))
+})
+/** 清单仍在加载：无候选且目录拉取在途（仅冷启动窗口内为真，拉完仍空就是真的空） */
+const modelsLoading = computed(() => models.value.length === 0 && settings.modelCatalogLoading)
+/**
+ * 「不能直发、只能排队」的忙态：本地有在途操作（优化提示词 / 发送在途 / 出队在途）。
+ *
+ * 刻意**不含** `awaitingResponse`：那不是本地锁，而是 omp 侧「prompt 已发出、等首个
+ * 回应帧」的窗口。这段窗口里模型往往一个字都还没吐（用户报的正是这个），把草稿
+ * 弹回去等于让用户在回合刚开始、看到任何输出之前就无法再输入。
+ */
+const busy = computed(() => optimizing.value || sending.value)
+
+/**
+ * 「这一轮已经起来了」：正在流式输出，或已发出 prompt 但首个回应帧未到。
+ *
+ * 两者都要——回合起始的空窗期（awaitingResponse）里用户看到的界面与流式中毫无区别，
+ * 此时回车就该排队；只认 streaming 会在那段窗口里把消息并发直发出去，和正在
+ * 起步的回合抢同一个回合槽。真正的排队出口在 awaitTurnEnd：出队 watcher 盯着
+ * streaming 与 awaitingResponse 两项，首个回应帧到达（awaitingResponse 转 false）
+ * 就会把队首发出去。
+ */
+const turnInFlight = computed(
+  () =>
+    (props.session?.state.status.streaming ?? false) ||
+    (props.session?.state.status.awaitingResponse ?? false),
+)
+/** omp 自身队列长度（用 steer/followUp 直发时 omp 侧排队） */
+const sessionQueued = computed(() => props.session?.state.status.queuedMessageCount ?? 0)
+
+/**
+ * omp 原生队列的只读条目（steering 排前、followUp 随后，与引擎的出队顺序一致）。
+ *
+ * `liveSteered` 是「已经插进流里的引导条数」：它们属于本轮、下一轮就不再出现，
+ * 标出来免得用户以为还有那么多条没跑。
+ */
+const nativeQueueRows = computed(() => {
+  const native = props.session?.state.status.nativeQueue
+  if (!native) return []
+  const clip = (text: string) => (text.length > 120 ? `${text.slice(0, 120)}…` : text)
+  const steering = native.steering.map((text, index) => ({
+    kind: 'steering' as const,
+    text: clip(text),
+    live: index < native.liveSteered,
+  }))
+  const followUp = native.followUp.map((text: string) => ({ kind: 'followUp' as const, text: clip(text), live: false }))
+  return [...steering, ...followUp]
+})
+
+/**
+ * 目标管理对话框开关。
+ * 无目标时由控件行的目标按钮打开（新建），有目标时点芯片打开（管理）。
+ * 挂在 ComposerBar 而不是芯片内部：芯片只在有目标时渲染，拿不到「无目标时新建」的入口。
+ */
+const goalOpen = ref(false)
+
+/**
+ * 供应商 id → 别名（缺省 = id）：传给 ModelPicker 让级联一级 / 触发按钮用别名。
+ * 取 settings.providers 里所有自定义供应商的 alias，自定义没覆盖的（内置 omp）继续用 id。
+ */
+const providerAliases = computed<Record<string, string>>(() => {
+  const map: Record<string, string> = {}
+  for (const provider of settings.providers) {
+    map[provider.id] = provider.alias || provider.id
+  }
+  return map
+})
+
+/** 供应商展示顺序：模型管理页拖拽排好的清单原样传给选择器，分组序保持一致 */
+const providerOrderList = computed(() => settings.providerOrder)
+
+/**
+ * 对话模式（ZCode 四档）：会话级——只改本会话，全局默认在设置页/欢迎页调整。
+ *
+ * 一个选择器同时决定两个维度：提示词（指令前缀）与引擎级审批档位
+ * （CHAT_MODE_APPROVAL_TIER）。后者在会话运行中直接改 overlay 文件即时生效，
+ * 不必重启会话——所以这里没有任何「重启中」的中间态。
+ */
+const chatModeValue = computed({
+  get: () => normalizeChatMode(props.session?.chatMode ?? settings.chatMode),
+  set: (value: OmpChatMode) => {
+    if (props.session) {
+      props.session.chatMode = value
+      void props.session.switchApprovalTier(CHAT_MODE_APPROVAL_TIER[value])
+    } else {
+      settings.chatMode = value
+    }
+  },
+})
+
+const currentModeMeta = computed(() => CHAT_MODE_META[chatModeValue.value])
+
+/** 模式状态点配色：一颗点表示「放手的程度」（计划蓝/确认黄/编辑绿/完全访问红） */
+const modeDotColor = computed(() => CHAT_MODE_DOT_COLORS[chatModeValue.value] ?? 'var(--text-tertiary)')
+
+/** 富下拉选项：在 MyDropdownItem 基础上携带 command/tip/selected（icon 为注册名而非组件） */
+type ModeMenuOption = Omit<MyDropdownItem, 'icon'> & { command: OmpChatMode; icon: string; tip: string; selected?: boolean }
+
+const modeMenuItems = computed<ModeMenuOption[]>(() =>
+  CHAT_MODES.map((mode) => ({
+    command: mode,
+    label: t(CHAT_MODE_META[mode].labelKey),
+    tip: t(CHAT_MODE_META[mode].tipKey),
+    icon: CHAT_MODE_META[mode].icon,
+    selected: mode === chatModeValue.value,
+  })),
+)
+
+function onModeCommand(item: MyDropdownItem): void {
+  chatModeValue.value = item.command as OmpChatMode
+}
+
+/**
+ * 模型选择：交给 ModelPicker（搜索优先 + 供应商分组下钻 + 管理模型入口）。
+ * omp 的可用模型清单里同一模型可能来自多个供应商（官网 / 网关 / 编码套餐），
+ * 平铺一列根本分不清；按 provider 分组后先认供应商再挑模型。
+ */
+
+/** 触发按钮上的模型显示名：优先友好名，取不到退回选择器原文 */
+const modelPickerLabel = computed(() => {
+  const selector = modelValue.value
+  if (!selector) return ''
+  const model = currentModel.value
+  if (!model) return selector
+  const name = model.name?.trim()
+  return name && name !== model.id ? name : model.id
+})
+
+/** 当前模型可选思考等级：不支持思考的模型返回空 → 选择器整体隐藏 */
+const thinkingLevels = computed(() => thinkingLevelsFor(currentModel.value))
+
+/** omp 认为的该模型默认等级（提示用；glm-5.3 家族为 max） */
+const modelDefaultLevel = computed(() => defaultLevelOf(currentModel.value))
+
+/** 思考选择器的悬停说明：可选档位由 omp 上报，顺带给出模型自己的默认档 */
+const thinkingTip = computed(() => {
+  const levels = thinkingLevels.value
+  if (!levels.length) return t('omp.thinking')
+  const base = t('omp.thinkingLevelsTip', { levels: levels.join(' / ') })
+  const preset = modelDefaultLevel.value
+  return preset ? `${base}\n${t('omp.thinkingModelDefault', { level: preset })}` : base
+})
+
+const thinkingOptions = computed<SelectOption[]>(() => {
+  const levels = [...thinkingLevels.value]
+  // 当前生效等级永远可见：即使不在模型收敛清单里，也插到首位，避免下拉显示成空壳
+  const current = props.session?.state.status.thinkingLevel || settings.defaultThinking
+  if (current && !levels.includes(current as (typeof levels)[number])) {
+    levels.unshift(current as (typeof levels)[number])
+  }
+  return levels.map((level) => ({
+    value: level,
+    label: `${t('omp.thinking')}: ${level}`,
+  }))
+})
+
+const modelValue = computed({
+  get: () => props.session?.state.status.model || settings.resolvedModel || '',
+  set: async (value: string) => {
+    // 会话内切换只改本会话（omp set_model）；全局默认在设置页/欢迎页调整
+    if (!props.session || !value) return
+    const session = props.session
+    // 切换失败必须让用户看见：此前 catch 成空吞掉错误，界面看起来「点了没反应、
+    // 还是原来的模型」——正是 omp 报 Model not found 时的表现
+    try {
+      await session.setModel(value)
+    } catch (error) {
+      toast(error instanceof Error ? error.message : t('omp.modelSwitchFailed', { model: value }), { type: 'error' })
+      return
+    }
+    // 新模型可能不接受当前思考等级（实测 glm-5.2 只吃 high/max、minimal 会被拒）：
+    // 按 omp 上报的清单就近迁移，避免切换后每次提交都撞「等级不受支持」
+    await carryThinkingLevelTo(value)
+    // 新模型窗口可能装不下当前上下文（切到小窗口模型）：主动压缩，否则本轮请求会被拒
+    void compactIfModelOverflow(session)
+  },
+})
+
+/**
+ * 切模型后把思考等级对齐到新模型。逻辑在 thinking-levels.ts 的共享函数里
+ * （手机端远程切模型走同一条路，单一实现防止两端口径漂移），这里只喂参。
+ */
+async function carryThinkingLevelTo(selector: string): Promise<void> {
+  const session = props.session
+  if (!session) return
+  await carryThinkingLevelToModel(session, selector, {
+    available: models.value,
+    touched: thinkingTouched.value,
+    defaultThinking: settings.defaultThinking,
+    profiles: settings.modelProfiles,
+  })
+}
+
+/** 用户是否手动选过思考等级：选过才在切模型时就近迁移，否则切模型默认拉满最高档 */
+const thinkingTouched = ref(false)
+
+const thinkingValue = computed({
+  get: () => props.session?.state.status.thinkingLevel || settings.defaultThinking,
+  set: async (value: string) => {
+    thinkingTouched.value = true
+    // 会话内调整只改本会话（omp set_thinking_level）；全局默认在设置页/欢迎页调整
+    const session = props.session
+    if (!session || !value) return
+    const previous = session.state.status.thinkingLevel || settings.defaultThinking
+    // 就地乐观更新显示（omp 的状态回报有延迟），失败回滚
+    session.state.status.thinkingLevel = value
+    try {
+      await session.setThinkingLevel(value)
+    } catch {
+      session.state.status.thinkingLevel = previous
+      toast(t('omp.thinkingUnsupported', { level: value }), { type: 'warning' })
+    }
+  },
+})
+
+/**
+ * omp 侧切模型（输入 /model、/fast 家族切换、外部改配置）也会让窗口变小：
+ * 模型上报值一变就检查一次上下文是否装得下（与输入栏选择器同一道检查，内部有并发保护）
+ */
+watch(
+  () => props.session?.state.status.model,
+  (model, previous) => {
+    if (!model || model === previous || !props.session) return
+    void compactIfModelOverflow(props.session)
+  },
+)
+
+/** 当前模型元数据：status.model 是 `provider/id` 选择器（get_state 归一后），兼容裸 id */
+const currentModel = computed(() => {
+  const current = props.session?.state.status.model ?? ''
+  if (!current) return undefined
+  const bare = current.includes('/') ? current.slice(current.indexOf('/') + 1) : current
+  return (
+    models.value.find((item) => item.id === current || item.id === bare) ??
+    models.value.find((item) => `${item.provider ?? ''}/${item.id}` === current)
+  )
+})
+
+/** set_fast_mode 的请求序号：快速连点时只有最新请求的失败才允许回滚 */
+let fastRequestId = 0
+/**
+ * 极速模式开关的可见性：设置里的功能门 + 当前模型真的能切服务层级，两道门都过才出现。
+ *
+ * 功能门默认关闭（设置 → 新建会话默认 → 极速模式功能），关着就不提供这个能力；
+ * 开启后再走 services/omp/fast-mode（对齐 omp 内部 serviceTierFamily），未知一律隐藏 ——
+ * 与慢速模式同一条原则：常驻一个必然报错的开关只会让人反复试。
+ *
+ * 目录未就绪 / 会话模型不在目录里时，currentModel 为空，回落到会话模型选择器字符串
+ * （`provider/id` 写法本身带供应商线索，serviceTierFamily 会据前缀归类），
+ * 避免冷启动那十几秒里把开关先藏掉、加载完再凭空冒出来。
+ */
+const fastSupported = computed(() => {
+  const session = props.session
+  if (!session || !settings.fastModeFeatureEnabled) return false
+  return supportsFastMode(currentModel.value ?? { id: session.state.status.model ?? '' })
+})
+/**
+ * 极速模式开关的读值。
+ *
+ * 不能写成 `status.fastMode ?? settings.fastMode`：status 里 fastMode 硬初始化为
+ * false（不是 undefined），`??` 永远短路到 false，settings 的初值成了死代码，
+ * 于是乐观写入 settings 立刻被读值忽略 —— 表现为「点了没反应」。
+ * 这里显式判 undefined，没拿到会话状态时才回落到全局偏好。
+ */
+const fastEnabled = computed(() => {
+  const sessionFast = props.session?.state.status.fastMode
+  return sessionFast === undefined ? settings.fastMode : sessionFast
+})
+/**
+ * 可见性由 fastSupported 门控（判定失败即隐藏），这里仍保留运行时兜底：
+ * 前端只能判「这族有没有层级旋钮」，服务商侧是否真接受（配额、账号类型、
+ * 特定模型不支持 fast SKU）仍由 omp 回答，失败就回滚开关并 toast。
+ */
+const fastValue = computed({
+  get: () => fastEnabled.value,
+  set: async (value: boolean) => {
+    const session = props.session
+    const previous = fastEnabled.value
+    // 乐观更新必须写到会话状态本身（读值看的就是它），settings 只是无会话时的初值。
+    settings.fastMode = value
+    if (!session) return
+    session.state.status.fastMode = value
+    // 快速连点会产生重叠的 RPC：晚到的失败不得回滚更新的、已被服务端确认的状态，
+    // 所以每次请求领一个序号，只有仍是最新请求的失败才允许回滚。
+    const requestId = ++fastRequestId
+    try {
+      await session.setFastMode(value)
+    } catch (error) {
+      if (requestId !== fastRequestId) return
+      // 模型不支持或服务商拒绝：回滚开关，避免界面显示成已开启
+      settings.fastMode = previous
+      session.state.status.fastMode = previous
+      toast(t('omp.fastModeUnsupported'), { type: 'warning' })
+      console.warn('[omp] set_fast_mode 失败', error)
+    }
+  },
+})
+
+const { attachments, images, optimizing, originalPrompt } = extras
+
+/**
+ * 低优先级服务层（omp `/slow`）开关。
+ *
+ * 与极速模式的关键差别：**必须按能力门控**。omp 只对 anthropic 账号（走账号级
+ * 开关）与带 flex 层的模型（按会话切）支持，其余模型调用即报错
+ * （`Slow mode is unavailable for the current model.`）。而「支持与否」是 omp 按
+ * 当前模型算出来的，前端无从推断（要看账号类型与模型 serviceTiers），
+ * 所以读 omp 上报的 slowModeSupported —— 它是唯一权威判据，未知一律不显示。
+ */
+let slowRequestId = 0
+const slowSupported = computed(() => props.session?.state.status.slowModeSupported === true)
+const slowEnabled = computed(() => props.session?.state.status.slowModeEnabled === true)
+/** 账号级开关会波及其它会话，提示里要讲清楚，别让用户以为只影响当前会话 */
+const slowTip = computed(() => {
+  const scope =
+    props.session?.state.status.slowModeScope === 'global' ? t('omp.slowModeScopeGlobal') : t('omp.slowModeScopeSession')
+  return `${t('omp.slowMode')} · ${scope}`
+})
+const slowValue = computed({
+  get: () => slowEnabled.value,
+  set: async (value: boolean) => {
+    const session = props.session
+    if (!session) return
+    const previous = slowEnabled.value
+    // 乐观更新写到会话状态本身（读值看的就是它），与 fastValue 同构
+    session.state.status.slowModeEnabled = value
+    const requestId = ++slowRequestId
+    try {
+      // omp 回的是生效后的真实值：以它为准，避免乐观值与服务端不一致
+      const applied = await session.setSlowMode(value)
+      if (requestId === slowRequestId) session.state.status.slowModeEnabled = applied
+    } catch (error) {
+      if (requestId !== slowRequestId) return
+      session.state.status.slowModeEnabled = previous
+      toast(t('omp.slowModeUnsupported'), { type: 'warning' })
+      console.warn('[omp] set_slow_mode 失败', error)
+    }
+  },
+})
+
+/* ---------- 斜杠命令补全（对齐 omp：输入 / 打开、Tab/Enter 接受、Esc 关闭） ---------- */
+/** 命令清单：以 omp 上报为准（实测 120+ 条，含技能与扩展），未上报时用内置 + 技能命令兜底 */
+const commands = computed(() => {
+  const live = props.session?.state.commands ?? []
+  return live.length ? live : fallbackSlashCommands()
+})
+
+/* ---------- 运行指示（底部工具条左侧，紧跟模式/工具图标） ---------- */
+
+const viewActive = useViewActive()
+
+/**
+ * 「正在跑」的判据与消息流一致（统一走 hasLiveWork，见其注释里的判据排序）。
+ * 只认 streaming 会漏掉两段最需要安抚的窗口：发出问题到收到第一个字之间
+ * （streaming 还是 false，只有 awaitingResponse），以及 detached 子智能体在跑
+ * 而父回合早已 agent_end 的那段静默（实测可达十几分钟）。
+ */
+const turnRunning = computed(() => hasLiveWork(props.session))
+
+/**
+ * 粘性：轮与轮之间有工具调用间隙，turnRunning 会瞬间翻假。
+ * 直接绑 useNow 会让计时器在间隙里停表、恢复时又跳一下（见 useNow 的宽限期说明），
+ * 所以累计标记与刷新必须同一个来源 —— 这与 TranscriptPane 的 isLiveTurn 同一套做法。
+ */
+const liveTurn = useSticky(() => turnRunning.value, TURN_HOLD_MS)
+
+/** 时钟只在真的在跑时走；holdMs 传 0，宽限窗口已由 liveTurn 提供（两者串联会叠成两倍） */
+const now = useNow(1000, () => viewActive.value && liveTurn.value, 0)
+
+/**
+ * 本轮已跑时长：从**最后一条用户消息的时间戳**起算（从尾部倒扫，O(k)）。
+ *
+ * 不能用 computeTurnSummaries 的最后一轮 durationMs：flush 会丢弃「只有提问、
+ * 还没有任何回应」的轮次（turn-stats 里防挂空行的那条规则），于是 awaitingResponse
+ * 窗口里 turns 的末位是上一轮**已完成**的小结——表盘转着，秒数却冻结在旧值，
+ * 首帧到达后猛跳。直接扫到最后一条 user 消息就没有这个洞。
+ * 也因此不必在这里整段重算轮次（那是 TranscriptPane 已在做的事），流式期间省一份 O(N)。
+ */
+const liveElapsedMs = computed(() => {
+  const list = props.session?.state?.messages ?? []
+  for (let index = list.length - 1; index >= 0; index -= 1) {
+    const message = list[index]
+    if (message.role === 'user') return Math.max(0, now.value - (message.timestamp ?? 0))
+  }
+  return 0
+})
+
+const liveElapsedText = computed(() =>
+  liveElapsedMs.value >= 1000 ? formatDurationLong(liveElapsedMs.value, t) : '',
+)
+
+/**
+ * 本轮运行中的子智能体数与终端调用数（图标 + 数字，画在运行时长右边）。
+ *
+ * 口径与任务面板一致（summarizeTools），但只看**当前轮**：芯片要回答的是
+ * 「现在这一轮在跑什么」，混入上一轮的记录会一直挂着不消。
+ * idle 时 running 全被降级为 interrupted，数字自然归零——回合结束就该灭。
+ * 两侧（工具调用型 + detached 后台）去重，同一只不会算两次。
+ *
+ * idle 直接取 turnRunning 的反面：summarizeTools 会把 running 降级成 interrupted，
+ * 判据若与 turnRunning 各写一遍必然走偏——上一轮就因为多了一个 hasPendingAsyncWork
+ * 条件而出现「指示器亮着、子智能体数却是 0」。
+ */
+const liveRunCounts = computed(() => {
+  const session = props.session
+  if (!session) return { agents: 0, terminal: 0 }
+  // 带子智能体快照：批量/后台派发的 task 工具派发即返回 success，工具态恒为「已完成」，
+  // 不接快照的话这里数出来永远是 0（子智能体明明在跑）。
+  const tools = currentTurnTools(session.state.messages)
+  const summary = summarizeTools(tools, {
+    idle: !turnRunning.value,
+    subagents: session.state.subagents ?? [],
+  })
+  // detached 快照与工具条目必须按**快照 id**去重（agent.subagentId vs item.id），
+  // 不是工具调用 id：两者不同域（工具侧是 `call_xxx` / `call_xxx#0`，快照侧是
+  // 子智能体自己的 id，如 `SplitPane` / `bg_14`）。拿工具 id 去比永远不中，
+  // 于是每只已被工具条目覆盖的后台子智能体都被再算一次 —— 实测 1 只在跑显示 2。
+  // 口径与 TaskSidePanel 的 seenSnapshotIds 同一份依据。
+  const detached = (session.state.subagents ?? []).filter((item) => item.status === 'running')
+  const seenSnapshotIds = new Set(summary.agents.map((agent) => agent.subagentId).filter(Boolean))
+  // 快照是**整棵会话树**的（孙代理也推送到同一个 subagentEventBus），而面板只列
+  // 本轮的 task 工具调用。孙代理的 parentToolCallId 指向的是它父代理自己会话里的
+  // 工具调用，本轮工具切片里没有这个 id —— 照单全收就会出现「面板 0/5、输入栏 16」
+  // （实测 5 只直属 + 7 只孙代理 + 5 只重复计）。只认两类：被本轮工具条目命中的，
+  // 和压根没有父关联的（eval / IRC 起的后台作业，它们脱离回合独立跑）。
+  const turnToolIds = new Set(tools.map((tool) => tool.id))
+  const detachedExtra = detached.filter(
+    (item) =>
+      !seenSnapshotIds.has(item.id) &&
+      (item.parentToolCallId === undefined || turnToolIds.has(item.parentToolCallId)),
+  ).length
+  return {
+    agents: summary.agents.filter((agent) => agent.state === 'running').length + detachedExtra,
+    terminal: summary.terminal.running,
+  }
+})
+
+/** 本会话挂载的规则条数（0 时不显示角标） */
+const attachedRuleCount = computed(() => props.ruleCount ?? 0)
+
+const {
+  matches: slashMatches,
+  matchCount: slashMatchCount,
+  index: slashIndex,
+  visible: slashVisible,
+  sub: slashSub,
+  accept: acceptSlash,
+  handleKeydown: handleSlashKeydown,
+} = useSlashCommands(draft, commands)
+const slashListboxId = slashCommandListboxId('composer-slash-commands')
+const slashActiveOptionId = computed(() =>
+  slashVisible.value ? slashCommandOptionId(slashListboxId, slashIndex.value) : undefined,
+)
+
+/* ---------- 待提交队列 ---------- */
+
+/** 队列按会话隔离：切换到别的任务时清空，避免消息发错会话 */
+let composerGeneration = 0
+/**
+ * 本实例是否持有出队锁。queue 是跨组件存活的 store，`draining` 为真时
+ * drainQueue / runQueuedNow 都会拒绝入队。
+ * 卸载时必须把「自己搁置的锁」捡回来：在途请求回来时 isCurrentBinding 已为假，
+ * finally 不会复位，同 taskId 重挂后 draining 永远是 true，队列彻底死掉。
+ */
+let holdsDrain = false
+
+function acquireDrain(): void {
+  queue.draining = true
+  holdsDrain = true
+}
+
+function releaseDrain(): void {
+  if (!holdsDrain) return
+  holdsDrain = false
+  queue.draining = false
+}
+
+/**
+ * 绑定切换（切会话/切任务）时与 store 的出队锁对齐。
+ *
+ * `queue.ensureScope` 在 scope 变化时会把 `draining` 复位成 false，而本实例的
+ * `holdsDrain` 还留着 true —— 之后任意一次 releaseDrain 都会去清一把**不属于自己的**锁，
+ * 恰好可能放走另一个正在出队的实例。绑定一变就把自己记的持锁状态丢掉。
+ */
+watch(
+  () => (props.taskId ?? '') + '|' + (props.session?.tabId ?? ''),
+  () => {
+    holdsDrain = false
+  },
+)
+
+function currentBinding(): ComposerSendContext | null {
+  const session = props.session
+  if (!session) return null
+  return {
+    taskId: props.taskId ?? '',
+    sessionId: session.tabId ?? '',
+    generation: composerGeneration,
+    session,
+  }
+}
+
+function isCurrentBinding(binding: ComposerSendContext | null): binding is ComposerSendContext {
+  return !!binding && composerGeneration === binding.generation && (props.taskId ?? '') === binding.taskId && props.session === binding.session && (props.session?.tabId ?? '') === binding.sessionId
+}
+
+/**
+ * 稳定会话身份（session 对象 + tabId）：新建会话的 taskId 会从 new-<ts> 迁移成 omp 文件
+ * id（adoptSessionFileId），那是**同一个会话**——按 isCurrentBinding（含 taskId/generation）
+ * 判定会把迁移窗口误判成「切了会话」，丢掉在途发送的后续分段/清理。
+ * 「成功后的清理与提交」类守卫用这个；「失败提示」类守卫仍用 isCurrentBinding
+ * （卸载后的旧实例不该再弹全局 toast）。
+ */
+function isCurrentConversation(binding: ComposerSendContext | null): boolean {
+  return !!binding && props.session === binding.session && (props.session?.tabId ?? '') === binding.sessionId
+}
+
+/** 当前输入状态快照（草稿 + 附件 + 图片 + 优化原文）：切走会话时存，防未发送内容串会话 */
+function currentComposerSnapshot(): ComposerStateSnapshot {
+  return {
+    draft: draft.value,
+    attachments: [...extras.attachments.value],
+    // 快照只留可重建的最小字段：preview 由 mimeType+data 重建，驻留内存省一半
+    images: extras.images.value.map(({ id, name, mimeType, data }) => ({ id, name, mimeType, data })),
+    originalPrompt: extras.originalPrompt.value,
+  }
+}
+
+/** 把快照铺回输入框；无快照（新会话/欢迎态回来首次进入）铺成空白，顺带收掉行内编辑态 */
+function applyComposerSnapshot(snapshot: ComposerStateSnapshot | null): void {
+  draft.value = snapshot?.draft ?? ''
+  extras.attachments.value = snapshot ? [...snapshot.attachments] : []
+  extras.images.value = snapshot
+    ? snapshot.images.map((image) => ({ ...image, preview: `data:${image.mimeType};base64,${image.data}` }))
+    : []
+  extras.originalPrompt.value = snapshot?.originalPrompt ?? ''
+  queueEditOpen.value = false
+  editBody.value = ''
+}
+
+watch(
+  () => [props.taskId ?? '', props.session?.tabId ?? '', props.session] as const,
+  (next, previous) => {
+    const taskChanged = !previous || previous[0] !== next[0]
+    const sessionChanged = !previous || previous[1] !== next[1] || previous[2] !== next[2]
+    if (!taskChanged && !sessionChanged) return
+    composerGeneration += 1
+    // 旧发送的 finally 不得把新任务的锁/草稿状态改回去。
+    sending.value = false
+    // 草稿/附件按会话隔离：watch 回调时 props 已换成新会话，但 draft/extras 还挂着
+    // 旧会话的值 —— 必须先存旧的、再铺新的，顺序不能反。快照键用 tabId（会话进程
+    // 唯一且稳定）：taskId 会中途迁移（new-<ts> → 文件 id），带 taskId 会在迁移瞬间
+    // 换键清空启动期间输入的草稿。恢复放队列换 scope 之后，这样清编辑态触发的
+    // 补出队看到的是新会话自己的队列。已 dispose 的旧会话（closeTask 先 kill 再切走/
+    // 重开）不留快照，否则 closeTask 侧的 discard 会被这里复活成孤儿条目。
+    if (previous && !previous[2]?.isDisposed) saveComposerState(composerStateKey(previous[1]), currentComposerSnapshot())
+    // 队列不再在切会话时清空：待发送的消息（含图片与附件）可能已攒很久，
+    // 随切走凭空消失就是用户输入丢失。ensureScope 内部按 scope 存档/取回，
+    // 各会话的队列互不干扰；只有显式「清空」按钮或会话关闭才真的丢弃。
+    queue.ensureScope(next[0])
+    applyComposerSnapshot(takeComposerState(composerStateKey(next[1])))
+  },
+  { immediate: true, flush: 'sync' },
+)
+
+/**
+ * 文本入队（当前草稿，或提示词的后续分段）。
+ * withAttachments=false 用于提示词后续分段：附件/图片归首段消息，不重复带。
+ */
+function enqueueText(text: string, options: { withAttachments?: boolean } = {}): boolean {
+  const session = props.session
+  const body = text.trim()
+  if (!body || !session) return false
+  const withAttachments = options.withAttachments !== false
+  // 附件清单随项快照：入队后输入框会清空附件，行内编辑要靠它把清单原样重建回来
+  const itemAttachments = withAttachments ? extras.attachmentPaths() : []
+  queue.enqueue({
+    text: extras.buildMessage(body, session, { attachments: itemAttachments }),
+    // 模式指令记账随队列项快照：出队发送成功才提交，项被删除则随项丢弃
+    modeCommit: extras.takeModeDirectiveCommit() ?? undefined,
+    preview: body,
+    behavior: 'followUp',
+    images: withAttachments ? extras.buildQueuedImages() : [],
+    attachments: itemAttachments,
+    summary: withAttachments ? extras.attachmentSummary() : '',
+  })
+  return true
+}
+
+/** 当前草稿入队（流式输出中回车 / 队列模式下发送） */
+function enqueueCurrent(): boolean {
+  if (busy.value || !enqueueText(draft.value)) return false
+  draft.value = ''
+  extras.resetAfterSend()
+  toast(t('omp.queueAdded'), { type: 'success' })
+  return true
+}
+
+/**
+ * 回合结束后按序出队：此时已无进行中的回合，统一按 followUp 下发
+ * （omp 只在流式期要求 streamingBehavior，非流式下带 steer 无意义）。
+ */
+async function drainQueue(): Promise<void> {
+  const session = props.session
+  const binding = currentBinding()
+  if (!session || !binding || !isCurrentBinding(binding) || queue.draining || !queue.items.length) return
+  if (session.state.status.streaming || session.state.status.exited || session.state.status.exitCode !== null) return
+  if (session.state.status.awaitingResponse) return
+  // 直发（sending）在途时不能让出队再插一脚，否则两条消息并发进同一个回合
+  if (sending.value) return
+  // 编辑对话框打开时不出队：出队会把用户正在改的那条摘走，
+  // 对话框随即指向一个不存在的项，改到一半的正文无声丢失
+  if (queueEditOpen.value) return
+  acquireDrain()
+  const item = queue.take()
+  if (!item) {
+    releaseDrain()
+    return
+  }
+  try {
+    await session.prompt(item.text, 'followUp', toOmpImages(item.images))
+    if (!isCurrentBinding(binding)) return
+    item.modeCommit?.()
+  } catch (error) {
+    if (isCurrentBinding(binding)) {
+      queue.restore(item) // 发送失败插回队首，消息不丢（记账也随项保留，重发成功再提交）
+      toast(error instanceof Error ? error.message : t('omp.sendFailed'), { type: 'error' })
+    }
+  } finally {
+    if (isCurrentBinding(binding)) releaseDrain()
+  }
+}
+
+/** 队列项「立即执行」：流式中打断当前回合（abort_and_prompt），空闲则直发 */
+async function runQueuedNow(id: string): Promise<void> {
+  const session = props.session
+  const binding = currentBinding()
+  const item = queue.items.find((entry) => entry.id === id)
+  if (
+    !session ||
+    !binding ||
+    !isCurrentBinding(binding) ||
+    !item ||
+    queue.draining ||
+    sending.value ||
+    optimizing.value ||
+    session.state.status.exited ||
+    session.state.status.exitCode !== null ||
+    session.state.status.awaitingResponse
+  ) return
+  acquireDrain()
+  try {
+    if (session.state.status.streaming) await session.abortAndPrompt(item.text, toOmpImages(item.images))
+    else await session.prompt(item.text, 'followUp', toOmpImages(item.images))
+    if (!isCurrentBinding(binding)) return
+    item.modeCommit?.()
+    queue.remove(id) // 成功才出队：失败时消息留在队列里
+  } catch (error) {
+    if (isCurrentBinding(binding)) toast(error instanceof Error ? error.message : t('omp.sendFailed'), { type: 'error' })
+  } finally {
+    if (isCurrentBinding(binding)) releaseDrain()
+  }
+}
+
+// 回合结束 → 出队下一条
+watch(
+  [streaming, () => queue.items.length, () => props.session?.state.status.awaitingResponse],
+  () => {
+    void drainQueue()
+  },
+)
+
+onMounted(() => {
+  // 过滤模型候选需要 models.yml 的声明清单（工作台此前只在打开模型管理时才读）
+  void settings.ensureProviders()
+  // 会话清单未就位时的兜底（见 models 的说明）：应用启动已预热，这里只兜
+  // 「预热失败 / 目录过期」——ensureModelCatalogFresh 先做 TTL 判定，新鲜时零成本返回
+  void import('@/services/omp/model-catalog')
+    .then(({ ensureModelCatalogFresh }) => ensureModelCatalogFresh())
+    .catch(() => undefined)
+  // 欢迎页多段提示词：首条消息已随新会话发出，剩余分段在这里按序排进队列
+  // （此时 ensureScope 已在本组件 setup 里按新任务 id 跑过，入队不会被清掉）
+  for (const text of props.pendingSequence ?? []) enqueueText(text, { withAttachments: false })
+  void drainQueue()
+  // 会话命令尚未上报时 `/` 补全的技能兜底（幂等，工作台挂载时已带 cwd 拉取）
+  void loadSkillCommands()
+})
+
+onBeforeUnmount(() => {
+  // 切到欢迎态等卸载场景也要留住未发送内容（再进会话时恢复）；
+  // 会话已被主动关闭（dispose 同步先于卸载）则不留，closeTask 侧也会显式清理
+  if (!props.session?.isDisposed) {
+    saveComposerState(composerStateKey(props.session?.tabId), currentComposerSnapshot())
+  }
+  // 让所有尚未 settle 的发送/出队回调失效；不触碰共享 queue 的内容，只把自己持有的锁还回去
+  composerGeneration += 1
+  sending.value = false
+  releaseDrain()
+})
+
+/** 队列拖动重排：直接把新顺序写回 store（拖拽即改发送顺序） */
+function onQueueReorder(items: QueuedMessage[]): void {
+  queue.items = items
+}
+
+/** 队列项预览：单行截断 */
+function queuePreview(item: QueuedMessage): string {
+  return item.preview.length > 80 ? `${item.preview.slice(0, 80)}…` : item.preview
+}
+
+/**
+ * 队列项编辑：走独立对话框（QueueEditDialog），不再行内编辑。
+ *
+ * 行内编辑的三个硬伤：窄面板里只有两行高、图片与附件只能看不能删、
+ * 想改一段长文本得在几像素高的框里挪光标。队列项的 images / attachments
+ * 快照本来就在（入队后输入框已清空），缺的只是编辑 UI。
+ */
+const editingItem = ref<QueuedMessage | null>(null)
+
+/** 进入编辑：正文取原始输入（不含模式指令与附件清单） */
+function startQueueEdit(item: QueuedMessage): void {
+  editingItem.value = item
+  editBody.value = item.preview
+  queueEditOpen.value = true
+}
+
+/** 退出编辑且不落盘 */
+function cancelQueueEdit(): void {
+  queueEditOpen.value = false
+  editingItem.value = null
+  editBody.value = ''
+}
+
+/**
+ * 保存编辑：用改后的正文与附件重建下发载荷（与入队走同一条 buildMessage），
+ * preview 同步成用户写的内容。附件清单传回本项自己那份 —— 输入框此刻的附件
+ * 属于下一条消息，拿它重建会把本项的文件名抹掉。
+ *
+ * 图片与附件被删改后必须**连带重建 text**：正文的附件清单是从 attachments
+ * 生成的，两者不同步会让模型收到「说了要传哪些文件、实际一个都没带」的载荷。
+ */
+function commitQueueEdit(payload: {
+  text: string
+  images: QueuedMessage['images']
+  attachments: string[]
+}): void {
+  const session = props.session
+  const item = editingItem.value
+  const body = payload.text.trim()
+  if (!session || !item || !body) {
+    cancelQueueEdit()
+    return
+  }
+  // 附件清单传本项自己那份：输入框此刻的附件属于下一条消息，
+  // 拿它重建会把本项的文件名抹掉。
+  const text = extras.buildMessage(body, session, { attachments: payload.attachments })
+  queue.replaceAttachments(item.id, {
+    images: payload.images,
+    attachments: payload.attachments,
+    text,
+    summary: queueEditSummary(payload.images.length, payload.attachments.length),
+  })
+  queue.updateText(item.id, {
+    text,
+    preview: body,
+    modeCommit: extras.takeModeDirectiveCommit() ?? undefined,
+  })
+  cancelQueueEdit()
+}
+
+/** 队列项副标题：附件与图片数量摘要（与 composer-extras.attachmentSummary 同一口径） */
+function queueEditSummary(imageCount: number, fileCount: number): string {
+  const parts: string[] = []
+  if (fileCount) parts.push(t('omp.queueFiles', { n: fileCount }))
+  if (imageCount) parts.push(t('omp.queueImages', { n: imageCount }))
+  return parts.join(' · ')
+}
+
+// 正在编辑的项被出队 / 清空 / 删掉时不能让编辑态悬空（否则对话框指向一个不存在的项）
+watch(
+  () => queue.items.map((item) => item.id).join(','),
+  () => {
+    if (editingItem.value && !queue.items.some((item) => item.id === editingItem.value?.id)) cancelQueueEdit()
+  },
+)
+
+// 收起的闸门放下后要主动补一次出队：编辑期间 drainQueue 是提前返回的，
+// 而上面的 watcher 只盯着 streaming / 队列长度，不看编辑态——
+// 不补这一下，用户存完或放弃编辑后消息会一直卡在队列里发不出去。
+watch(editingItem, (item, previous) => {
+  if (previous && !item) void drainQueue()
+})
+
+async function optimize() {
+  if (!draft.value.trim() || optimizing.value || sending.value) return
+  const binding = currentBinding()
+  const draftAtStart = draft.value
+  // staleness 谓词传进 optimizeDraft：originalPrompt 的写入本身带守卫，
+  // 不再依赖切走后清理（清理够不到已被换掉的新会话回退原文，只能把被砸的值再清掉）
+  const optimized = await extras.optimizeDraft(draftAtStart, { isStale: () => !isCurrentConversation(binding) })
+  if (optimized === null) return
+  // 优化在途时切了会话：结果属于旧会话，不写进新会话的草稿
+  if (!isCurrentConversation(binding)) return
+  draft.value = optimized
+}
+
+function restore() {
+  if (!originalPrompt.value) return
+  draft.value = extras.restoreOriginal()
+}
+
+/** Ctrl+↑：打开可搜索的 prompt 历史选择器 */
+function openHistoryPicker(): void {
+  if (!historyItems.value.length) return
+  historyPickerOpen.value = true
+}
+
+
+/**
+ * 历史召回是**程序写** draft，与用户手打同为一次 watch 触发。
+ * 不做标记的话下面那个 watch 会在召回的同一拍把游标重置，↑ 只能生效一次。
+ */
+let historyWriteGuard = false
+watch(draft, () => {
+  if (historyWriteGuard) {
+    historyWriteGuard = false
+    return
+  }
+  exitPromptHistory(props.session?.tabId)
+})
+
+/**
+ * ↑/↓ 召回历史。
+ *
+ * 只在**光标停在首行（↑）/ 末行（↓）且没有选区**时才接管：多行草稿的中间
+ * 位置必须仍然能移动光标，否则用户就没法编辑草稿的第 2 行。
+ */
+function handleHistoryKeydown(event: KeyboardEvent): boolean {
+  const limit = settings.promptHistoryLimit
+  if (limit <= 0) return false
+  if (event.key === 'ArrowUp' && (event.ctrlKey || event.metaKey)) {
+    event.preventDefault()
+    openHistoryPicker()
+    return true
+  }
+  if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return false
+  // Ctrl/Alt/Shift 加持的方向键另有语义（选词、单词跳转），一律不碰
+  if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return false
+
+  const el = event.target as HTMLTextAreaElement | null
+  if (!el || typeof el.selectionStart !== 'number') return false
+  // 有选区说明用户正在选文本：方向键是「扩展选区」的原生行为，不该被劫持
+  if (el.selectionStart !== el.selectionEnd) return false
+  // 到达文本边界才接管：↑ 只在光标前没有换行（即处于首行）时召回，
+  // ↓ 只在光标后没有换行（即处于末行）时回退草稿。
+  // 中间位置一律放行——否则用户没法把光标移到草稿的第 2 行去编辑。
+  const before = el.value.slice(0, el.selectionStart)
+  const after = el.value.slice(el.selectionEnd)
+  const atEdge = event.key === 'ArrowUp' ? !before.includes('\n') : !after.includes('\n')
+  if (!atEdge) return false
+
+  const next = stepPromptHistory(props.session?.tabId, event.key === 'ArrowUp' ? -1 : 1, draft.value, limit)
+  if (next === null) return false
+  event.preventDefault()
+  historyWriteGuard = true
+  draft.value = next
+  // 召回的内容要把光标推到末尾，否则接着打会插到中间
+  void nextTick(() => {
+    el.setSelectionRange(next.length, next.length)
+  })
+  return true
+}
+
+/** 选择器里选中一条：填进输入框并聚焦，光标在末尾 */
+function applyHistoryPick(text: string): void {
+  historyPickerOpen.value = false
+  resetPromptHistoryCursor(props.session?.tabId)
+  historyWriteGuard = true
+  draft.value = text
+  void nextTick(() => {
+    inputRef.value?.focus()
+  })
+}
+
+
+
+function onKeydown(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229) return
+  // 补全菜单打开时，方向键/Tab/Enter/Esc 归菜单，避免直接发送未补全的命令
+  if (handleSlashKeydown(event)) return
+
+  // prompt 历史：Ctrl+↑ 开选择器，↑/↓ 逐条召回。
+  // 必须在斜杠菜单判断之后——菜单打开时方向键归菜单，否则在补全途中会被历史抢走。
+  if (handleHistoryKeydown(event)) return
+  if (event.key !== 'Enter') return
+  // Ctrl/Cmd+Enter：立即执行（打断当前回合并发送）
+  if (event.ctrlKey || event.metaKey) {
+    event.preventDefault()
+    void submitInterrupt()
+    return
+  }
+  if (event.shiftKey) return
+  event.preventDefault()
+  void submit()
+}
+
+/** 只移除本次已发送的附件/图片，等待启动期间用户新加的内容保留。 */
+function clearSubmittedExtras(attachmentPaths: string[], imageIds: string[]): void {
+  for (let index = extras.attachments.value.length - 1; index >= 0; index -= 1) {
+    if (attachmentPaths.includes(extras.attachments.value[index]?.path ?? '')) extras.removeAttachment(index)
+  }
+  for (let index = extras.images.value.length - 1; index >= 0; index -= 1) {
+    if (imageIds.includes(extras.images.value[index]?.id ?? '')) extras.removeImage(index)
+  }
+}
+
+/** 发送草稿；流式输出中自动转为入队，避免消息被吞掉 */
+async function submit() {
+  const text = draft.value.trim()
+  const session = props.session
+  const binding = currentBinding()
+  if (!text || !session || !binding || !isCurrentBinding(binding) || session.state.status.exited || busy.value) return
+  if (turnInFlight.value) {
+    enqueueCurrent()
+    return
+  }
+  // 启动期间 prompt 会在 OmpSession 内等待 ready；这里先记住快照，
+  // 用户等待期间继续输入的新草稿/附件不能被成功回调一起清掉。
+  const attachmentPaths = extras.attachments.value.map((item) => item.path)
+  const imageIds = extras.images.value.map((item) => item.id)
+  const draftAtSubmit = draft.value
+  sending.value = true
+  try {
+    const message = extras.buildMessage(text, session)
+    // 记账发送成功后提交：失败不提交（草稿保留，重发时按旧签名重拼指令）
+    const modeCommit = extras.takeModeDirectiveCommit()
+    await session.prompt(message, 'followUp', extras.buildImages())
+    // 成功后的清理按稳定会话身份判定：taskId 迁移（new-<ts> → 文件 id）是同一会话，
+    // 不能因为 taskId 变了就把已发出的消息的记账/草稿清理全部跳过（草稿残留 → 重发风险）
+    if (isCurrentConversation(binding)) {
+      modeCommit?.()
+      emit('sent', text, binding)
+      // 已发送的正文进 prompt 历史（失败不入栈：重发时草稿还在，不该记两次）
+      pushPromptHistory(props.session?.tabId, text)
+      clearSubmittedExtras(attachmentPaths, imageIds)
+      if (draft.value === draftAtSubmit) {
+        draft.value = ''
+        extras.originalPrompt.value = ''
+      }
+    }
+  } catch (error) {
+    if (isCurrentBinding(binding)) toast(error instanceof Error ? error.message : t('omp.sendFailed'), { type: 'error' })
+  } finally {
+    if (isCurrentBinding(binding)) sending.value = false
+  }
+}
+
+/** Ctrl+Enter：有草稿发草稿，否则发队首；流式中打断当前回合立即执行 */
+async function submitInterrupt() {
+  const session = props.session
+  const binding = currentBinding()
+  // queue.draining 必须一起看：出队/插话/立即执行三条路径都持这把锁，
+  // 只判 sending 的话，abort 的 await 窗口里 watcher 也能把同一个队首取走 → 发两次
+  // awaitingResponse 要单独挡回来：它不是本地忙态（busy 已不含它），但此刻回合还没
+  // 真正开跑，既打断不了也没有第二个回合槽可插 —— 直发 prompt 会和正在起步的
+  // 回合并发抢槽。这条窗口里用户仍可照常用回车把消息排进队列。
+  if (
+    !session ||
+    !binding ||
+    !isCurrentBinding(binding) ||
+    session.state.status.exited ||
+    busy.value ||
+    sending.value ||
+    queue.draining ||
+    (session.state.status.streaming ? false : session.state.status.awaitingResponse)
+  ) return
+  const text = draft.value.trim()
+  const draftAtSubmit = draft.value
+  const attachmentPaths = extras.attachments.value.map((item) => item.path)
+  const imageIds = extras.images.value.map((item) => item.id)
+  const head = queue.head
+
+  let payload: { text: string; images: QueuedMessage['images']; behavior: StreamBehavior } | null = null
+  let modeCommit: (() => void) | null = null
+  if (text) {
+    // 入队保留 UI 字段（id/name/preview）：队列项与编辑对话框靠它们认人与展示，
+    // 真正下发前再由 toOmpImages 剥成线格式。
+    payload = { text: extras.buildMessage(text, session), images: extras.buildQueuedImages(), behavior: 'followUp' }
+    modeCommit = extras.takeModeDirectiveCommit()
+  } else if (head) {
+    payload = { text: head.text, images: head.images, behavior: head.behavior }
+  }
+  if (!payload) return
+  // 线格式在真正下发前剥一次：payload.images 仍带 UI 字段（供删图与记账），
+  // 发给 omp 的只该有 type/data/mimeType。
+  const wireImages = toOmpImages(payload.images)
+
+  sending.value = true
+  acquireDrain()
+  try {
+    if (session.state.status.streaming) {
+      await session.abortAndPrompt(payload.text, wireImages)
+    } else {
+      await session.prompt(payload.text, payload.behavior, wireImages)
+    }
+    if (!isCurrentBinding(binding)) return
+    modeCommit?.()
+    // 成功后才清草稿/出队：失败时内容原样保留，且 sending 防护避免 Ctrl+Enter 重复触发并发下发
+    if (text) {
+      emit('sent', text, binding)
+      clearSubmittedExtras(attachmentPaths, imageIds)
+      if (draft.value === draftAtSubmit) {
+        draft.value = ''
+        extras.originalPrompt.value = ''
+      }
+    } else if (head) {
+      head.modeCommit?.()
+      queue.remove(head.id)
+    }
+  } catch (error) {
+    if (isCurrentBinding(binding)) toast(error instanceof Error ? error.message : t('omp.sendFailed'), { type: 'error' })
+  } finally {
+    if (isCurrentBinding(binding)) sending.value = false
+    releaseDrain()
+  }
+}
+
+/* ---------- 图片（多模态 images 字段）：粘贴 / 拖入，不再提供独立选图入口 ---------- */
+
+/** 大图预览：点击缩略图打开 AppImageViewer（按应用窗口适配，可缩放 / 平移 / 关闭） */
+const previewOpen = ref(false)
+const previewIndex = ref(0)
+const previewUrls = computed(() => images.value.map((image) => image.preview))
+const previewCaption = computed(() => images.value[previewIndex.value]?.name ?? '')
+function openImagePreview(index: number): void {
+  previewIndex.value = index
+  previewOpen.value = true
+}
+
+async function onPaste(event: ClipboardEvent) {
+  await extras.handlePaste(event)
+}
+
+/* 快捷键说明已搬到侧栏顶排（WorkbenchSidebar）：里面一半是全局键，
+   只在会话里露出来等于让全局能力在没开会话时不可见。 */
+
+/** 快捷提示词回填；错误恢复可用 overwrite:false，避免覆盖等待期间的新输入。返回是否真的回填了。 */
+async function fillDraft(text: string, options: { overwrite?: boolean } = {}): Promise<boolean> {
+  if (options.overwrite === false && draft.value.trim()) return false
+  const binding = currentBinding()
+  draft.value = text
+  originalPrompt.value = ''
+  await nextTick()
+  // 回填在途时切了会话：正文已随快照留在旧会话，focus 和成功返回不再给新会话
+  // （用稳定会话身份判定：taskId 迁移是同一会话，不算切换）
+  if (!isCurrentConversation(binding)) return false
+  // v0.16.0 起 MyTextArea expose focus()
+  inputRef.value?.focus()
+  return true
+}
+
+/* ---------- 扩展预填输入框（omp UI 子协议 set_editor_text） ---------- */
+
+/**
+ * 采纳扩展请求的输入框预填。
+ *
+ * 观察的是**当前会话**的 state（ComposerBar 只绑 activeSession），所以后台会话
+ * 发的预填不会流进用户眼前的草稿：它留在各自会话上，等用户切回该会话时才被采纳。
+ *
+ * 两条约束，缺一条就是「界面行为与用户预期错位」：
+ * 1. 草稿非空一律跳过：用户正在写的内容不能被预填覆盖（扩展下次再发即可）；
+ * 2. 无论采纳与否都清掉 state.editorPrefill：否则「先写草稿 → 切走 → 回来」会
+ *    看到一帧迟到的预填，突然盖住刚敲的内容。
+ */
+watch(
+  () => props.session?.state.editorPrefill,
+  (prefill) => {
+    if (!prefill) return
+    const target = props.session?.state
+    if (!target) return
+    // 无论采纳与否都消费掉这帧（见约束 2）
+    target.editorPrefill = null
+    if (draft.value.trim()) return
+    void fillDraft(prefill.text)
+  },
+  { deep: false },
+)
+
+/**
+ * 应用一条提示词（输入区上沿的提示词 chip）。
+ * - 内容含「单独一行 enter」→ 等同于自动按下回车：首段直接发出，其余分段按顺序排进
+ *   待提交队列，上一段回合结束后再发下一段（顺序可继续在队列里调整/删除）；
+ * - 不含 enter 行 → 只回填草稿，等用户自己回车（保持原有行为）。
+ */
+async function applyPrompt(text: string): Promise<void> {
+  const binding = currentBinding()
+  const { segments, autoSend } = parsePromptSequence(text)
+  if (!autoSend) {
+    await fillDraft(text)
+    return
+  }
+  // 草稿非空：不覆盖也不自动发送，别把用户正在写的内容冲掉
+  if (!(await fillDraft(segments[0], { overwrite: false }))) return
+  const draftAtSend = draft.value
+  await submit()
+  // 发送在途时切了会话：首段随快照留在旧会话，剩余分段不能再排进新会话的队列。
+  // 稳定会话身份判定：taskId 迁移（new-<ts> → 文件 id）是同一会话，迁移期间
+  // submit 在途不能丢掉后续分段（isCurrentBinding 会误判成切换）
+  if (!isCurrentConversation(binding)) return
+  // 草稿没被消费 = submit 中途早退（会话忙/已退出/无会话）：整条序列按序入队，避免首段留在草稿里反而排在最后
+  if (draft.value === draftAtSend) {
+    draft.value = ''
+    extras.resetAfterSend()
+    segments.forEach((item, index) => enqueueText(item, { withAttachments: index === 0 }))
+    return
+  }
+  // 附件与图片归首段消息，后续分段不重复携带
+  for (const item of segments.slice(1)) enqueueText(item, { withAttachments: false })
+}
+
+defineExpose({
+  submit,
+  fillDraft,
+  applyPrompt,
+  focus: () => inputRef.value?.focus(),
+  /** 宿主把拖入的文件路径转交进来（Tauri drag-drop 事件在页面层统一接管）。
+   *  内部按扩展名分流：图片进图片通道（真多模态），其余进附件清单。 */
+  addDroppedPathsSplit: (paths: string[]) => extras.addDroppedPathsSplit(paths),
+})
+</script>
+
+<template>
+  <div class="composer-bar" :aria-busy="!sessionReady">
+    <!-- 快捷提示词条：宿主以 prompts 插槽传入，收进输入卡顶部（embed 形态去自带内边距） -->
+    <slot name="prompts" />
+
+    <!-- 目标模式（goal）：常驻挂载（内部仅在已有目标时渲染芯片）；
+         无目标时点下方控件行的目标按钮即可新建。 -->
+    <div v-if="session" class="composer-goal">
+      <GoalChip v-model="goalOpen" :session="session" />
+    </div>
+
+    <!-- 待提交队列：流式中回车排到这里，可拖动排序 / 编辑 / 立即执行 / 删除 -->
+    <div v-if="queue.items.length" class="composer-queue">      <div class="queue-head">
+        <MyIcon name="List" class="queue-icon" />
+        <span class="queue-title">{{ t('omp.queueTitle', { n: queue.items.length }) }}</span>
+        <span class="queue-hint">{{ t('omp.queueHint') }}</span>
+        <span class="queue-flex" />
+        <button type="button" class="queue-btn" @click="queue.clear()">{{ t('omp.queueClear') }}</button>
+      </div>
+      <!-- 排序走拖动手柄；keyboard 让整行可聚焦，↑/↓/Home/End 同样能改顺序（键盘可达）。
+           该 prop 的默认值本就是 true，这里显式写出：依赖库默认值等于把「键盘可达」
+           这条不变量寄托在别人身上，myui 一改默认就静默失效。 -->
+      <MyDraggableList
+        :model-value="queue.items"
+        item-key="id"
+        handle-only
+        keyboard
+        class="queue-list"
+        @update:model-value="onQueueReorder"
+      >
+        <template #default="{ item, index, dragging, handleProps }">
+          <div class="queue-item" :class="{ 'is-head': index === 0, 'is-dragging': dragging }">
+            <span class="drag-grip" :title="t('omp.dragToReorder')" v-bind="handleProps" />
+            <span class="queue-index">{{ index + 1 }}</span>
+            <span class="queue-text" :title="item.text">{{ queuePreview(item) }}</span>
+            <span v-if="item.summary" class="queue-summary">{{ item.summary }}</span>
+            <MyTooltip :content="t('omp.queueEdit')" placement="top">
+              <button
+                type="button"
+                class="queue-btn"
+                :aria-label="`${t('omp.queueEdit')}: ${queuePreview(item)}`"
+                @click="startQueueEdit(item)"
+              >
+                <MyIcon name="EditPen" />
+              </button>
+            </MyTooltip>
+            <MyTooltip :content="t('omp.queueRunNow')" placement="top">
+              <button type="button" class="queue-btn queue-run" @click="runQueuedNow(item.id)">
+                <MyIcon name="VideoPlay" />
+              </button>
+            </MyTooltip>
+            <MyTooltip :content="t('omp.queueRemove')" placement="top">
+              <button type="button" class="queue-btn" @click="queue.remove(item.id)">
+                <MyIcon name="Close" />
+              </button>
+            </MyTooltip>
+          </div>
+        </template>
+      </MyDraggableList>
+      <div v-if="sessionQueued" class="queue-omp">{{ t('omp.queueOmpCount', { n: sessionQueued }) }}</div>
+      <!-- omp 原生队列（只读）：本地队列空、但 omp 侧排了消息时给出内容而不只是个数。
+           不可编辑——omp 的 promote / remove 按消息文本寻址，重名即误操作。 -->
+      <div v-if="nativeQueueRows.length" class="queue-native">
+        <div class="queue-native-head">{{ t('omp.queueNativeTitle') }}</div>
+        <div v-for="(row, index) in nativeQueueRows" :key="`${row.kind}-${index}`" class="queue-native-row">
+          <span class="queue-native-kind">{{ row.kind === 'steering' ? t('omp.queueNativeSteer') : t('omp.queueNativeFollow') }}</span>
+          <span class="queue-native-text">{{ row.text }}</span>
+          <span v-if="row.live" class="queue-native-live">{{ t('omp.queueNativeLive') }}</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- 队列项编辑对话框：独立窗口宽度够写长文本，也能删图/删附件
+         （行内编辑只有两行高、附件只能看不能删） -->
+    <QueueEditDialog
+      v-model:open="queueEditOpen"
+      :item="editingItem"
+      :body="editBody"
+      @save="commitQueueEdit"
+    />
+
+    <!-- 图片缩略图：点击打开大图查看器（AppImageViewer，按应用窗口适配） -->
+    <div v-if="images.length" class="composer-images">
+      <span v-for="(image, index) in images" :key="image.id" class="image-chip">
+        <button
+          type="button"
+          class="image-thumb"
+          :title="t('omp.messageImageZoom')"
+          :aria-label="`${t('omp.messageImageZoom')}: ${image.name}`"
+          @click="openImagePreview(index)"
+        >
+          <img :src="image.preview" :alt="image.name" />
+        </button>
+        <button
+          type="button"
+          class="image-remove"
+          :title="t('omp.imageRemove')"
+          @click="extras.removeImage(index)"
+        >
+          <MyIcon name="Close" />
+        </button>
+      </span>
+    </div>
+
+    <div v-if="attachments.length" class="composer-attachments">
+      <span v-for="(item, index) in attachments" :key="item.path" class="attach-chip" :title="item.path">
+        <MyIcon name="Document" />
+        <span class="attach-name">{{ item.name }}</span>
+        <button type="button" class="attach-remove" :title="t('omp.attachmentRemove')" @click="extras.removeAttachment(index)">
+          <MyIcon name="Close" />
+        </button>
+      </span>
+    </div>
+
+    <SlashCommandMenu
+      v-if="slashVisible"
+      :commands="slashMatches"
+      :active-index="slashIndex"
+      :total="slashMatchCount"
+      :sub="slashSub"
+      :id="slashListboxId"
+      :ceiling="menuCeiling"
+      :aria-label="t('omp.inputPlaceholder')"
+      @accept="acceptSlash"
+      @hover="slashIndex = $event"
+    />
+
+    <ComposerTextarea
+      ref="inputRef"
+      v-model="draft"
+      role="combobox"
+      aria-autocomplete="list"
+      :aria-expanded="slashVisible"
+      :aria-controls="slashListboxId"
+      :aria-activedescendant="slashActiveOptionId"
+      :aria-label="t('omp.inputPlaceholder')"
+      :autosize="{ minRows: 3, maxRows: 14 }"
+      :placeholder="t('omp.inputPlaceholder')"
+      :disabled="!props.session || props.session.state.status.exited || optimizing"
+      @keydown="onKeydown"
+      @paste="onPaste"
+    />
+
+    <div class="composer-controls">
+      <MyTooltip :content="t('omp.attachFiles')" placement="top">
+        <button type="button" class="tool-btn" :disabled="optimizing" @click="extras.attach">
+          <MyIcon name="Plus" />
+        </button>
+      </MyTooltip>
+
+      <!-- 对话模式（ZCode 四档）：图标 + 名称 + 说明的富下拉 -->
+      <MyTooltip :content="currentModeMeta ? t(currentModeMeta.tipKey) : ''" :disabled="!currentModeMeta" placement="top">
+        <MyDropdown
+          :items="modeMenuItems as unknown as MyDropdownItem[]"
+          trigger="click"
+          placement="top-start"
+          @command="onModeCommand"
+        >
+          <button type="button" class="tool-btn mode-btn">
+            <span class="mode-dot" :style="{ background: modeDotColor }" />
+            <span class="mode-btn-label">{{ currentModeMeta ? t(currentModeMeta.labelKey) : '' }}</span>
+            <MyIcon name="ArrowDown" class="mode-btn-arrow" />
+          </button>
+          <template #item="{ item }">
+            <span class="mode-menu-item">
+              <MyIcon :name="(item as unknown as ModeMenuOption).icon" class="mode-menu-icon" />
+              <span class="mode-menu-text">
+                <span class="mode-menu-label">{{ item.label }}</span>
+                <span class="mode-menu-tip">{{ (item as unknown as ModeMenuOption).tip }}</span>
+              </span>
+            </span>
+          </template>
+        </MyDropdown>
+      </MyTooltip>
+
+      <MyTooltip
+        :content="optimizing ? t('omp.optimizing') : originalPrompt ? t('omp.optimizeRestoreHint') : t('omp.optimizePrompt')"
+        placement="top"
+      >
+        <button
+          type="button"
+          class="tool-btn optimize-btn"
+          :disabled="!draft.trim() || sending || optimizing || draft.trimStart().startsWith('/')"
+          @click="optimize"
+        >
+          <!-- 呼吸而非旋转：优化提示词是一次性的本地动作，期间不产出、也不确定成败；
+               转圈会把它读成排在队里的持续任务。与侧栏存活灯同一档 .is-pulse，
+               节奏与曲线完全一致；scale 是 transform，不影响按钮尺寸与布局。 -->
+          <MyIcon name="MagicStick" :class="{ 'is-busy': optimizing, 'is-pulse': optimizing }" />
+        </button>
+      </MyTooltip>
+
+      <!-- 会话规则：紧挨优化提示词。挂载条数角标（0 条不显示） -->
+      <MyTooltip :content="t('omp.sessionRulePanelTitle')" placement="top">
+        <button type="button" class="tool-btn rule-btn" @click="emit('open-memories')">
+          <MyIcon name="Collection" />
+          <span v-if="attachedRuleCount > 0" class="rule-btn-count">{{ attachedRuleCount }}</span>
+        </button>
+      </MyTooltip>
+
+      <!-- 目标模式（goal）：有目标时高亮，点开管理；无目标时点开新建 -->
+      <MyTooltip :content="t('omp.goalTitle')" placement="top">
+        <button
+          type="button"
+          class="tool-btn goal-btn"
+          :class="{ 'is-active': !!session?.state.goal }"
+          :aria-label="t('omp.goalTitle')"
+          @click="goalOpen = true"
+        >
+          <MyIcon name="Aim" />
+        </button>
+      </MyTooltip>
+
+      <MyTooltip v-if="originalPrompt" :content="t('omp.restoreOriginal')" placement="top">
+        <button type="button" class="tool-btn restore-btn" @click="restore">
+          <MyIcon name="RefreshLeft" />
+        </button>
+      </MyTooltip>
+
+      <!-- 运行指示：贴着左侧工具图标的一枚小胶囊（表盘 + 已跑时长）。
+           此前这轮耗时只出现在每问小结行，而小结行要等该轮**结束**才渲染——
+           正在跑的时候那里是空的，长任务期间输入栏毫无反馈（用户反馈「偶尔消失」）。
+           挂在 liveTurn 上，跑完即隐；宽限期让它扛过工具调用间隙不闪断。
+           位置随参考图放在工具条左侧而非正中：那里是「这轮在发生什么」的语义区，
+           正中那段空白留给弹性占位，视觉上更安静。 -->
+      <span v-if="liveTurn" class="turn-running">
+        <!-- role=status 只套在**不变**的标签上：套在整枚胶囊上会让读屏器每秒
+             把「运行中 42秒」整句重报一遍（aria-live 按 text 变化触发）。
+             标签挂载时播报一次「运行中」，表盘与秒数对读屏隐藏（视觉信息，无增量语义）。 -->
+        <span class="turn-running-dial" aria-hidden="true">
+          <MyIcon name="Loading" class="is-busy is-spin" />
+        </span>
+        <span class="turn-running-label" role="status">{{ t('omp.turnRunning') }}</span>
+        <span v-if="liveElapsedText" class="turn-running-time" aria-hidden="true">{{ liveElapsedText }}</span>
+      </span>
+
+      <!-- 本轮运行中的子智能体 / 终端：只有「图标 + 数字」，紧跟运行时长。
+           从每问小结行搬到这里：那里一回合结束就定格，数字会变成上一轮的历史读数；
+           输入栏才是「这一轮还在跑」的现场。数字随 liveTurn 一起隐现。 -->
+      <template v-if="liveTurn">
+        <span v-if="liveRunCounts.agents > 0" class="live-count" :title="t('omp.hudAgentsTitle')">
+          <MyIcon name="Robot" class="live-count-icon is-busy is-pulse" />
+          <span class="live-count-num">{{ liveRunCounts.agents }}</span>
+        </span>
+        <span v-if="liveRunCounts.terminal > 0" class="live-count" :title="t('omp.hudTerminalTitle')">
+          <MyIcon name="Terminal" class="live-count-icon is-busy is-pulse" />
+          <span class="live-count-num">{{ liveRunCounts.terminal }}</span>
+        </span>
+      </template>
+
+      <span class="composer-flex" />
+
+      <!-- 模型 + 思考 + 极速：三个独立控件（此前合并成一只胶囊，
+             极速开关紧贴思考档位，分不清它管的是哪一项） -->
+      <span class="composer-params">
+        <!-- 模型选择：搜索优先 + 供应商分组下钻（上百条模型平铺滚不动） -->
+        <ModelPicker
+          v-model="modelValue"
+          :models="models"
+          :label="modelPickerLabel"
+          :provider-aliases="providerAliases"
+          :provider-order="providerOrderList"
+          :loading="modelsLoading"
+          :disabled="!props.session"
+          @manage="emit('manage-models')"
+        />
+
+        <!-- 思考等级：可选档位来自 omp 逐模型上报的 thinking.efforts。
+             filterable 必须关：EP 筛选输入框默认占位约 150px（size=20），
+             不关的话 width:auto 的 trigger 永远比选中文字宽一截。 -->
+        <MyTooltip :content="thinkingTip" placement="top">
+          <div v-if="thinkingOptions.length" class="level-select">
+            <MySelect
+              v-model="thinkingValue"
+              :options="thinkingOptions"
+              size="small"
+              :filterable="false"
+              style="width: auto"
+              :placeholder="t('omp.thinking')"
+            />
+          </div>
+        </MyTooltip>
+
+        <!-- 极速模式：只在当前模型能切服务层级时出现（同 slowSupported 的门控原则） -->
+        <MyTooltip v-if="fastSupported" :content="t('omp.fastMode')" placement="top">
+          <MyToggle v-model="fastValue" size="small" :aria-label="t('omp.fastMode')" />
+        </MyTooltip>
+
+        <!-- 低优先级模式：只在 omp 上报支持时出现（不支持时 omp 会直接报错，
+             常驻一个必然失败的开关只会让人反复试）。 -->
+        <MyTooltip v-if="slowSupported" :content="slowTip" placement="top">
+          <MyToggle v-model="slowValue" size="small" :aria-label="t('omp.slowMode')" />
+        </MyTooltip>
+      </span>
+
+      <MyButton
+        v-if="streaming"
+        class="send-btn"
+        size="small"
+        variant="danger"
+        outline
+        @click="props.session?.abort()"
+      >
+        {{ t('omp.stop') }}
+      </MyButton>
+      <MyButton
+        v-else
+        class="send-btn"
+        size="small"
+        variant="primary"
+        :disabled="!draft.trim() || !props.session || optimizing || sending"
+        :loading="sending"
+        @click="submit"
+      >
+        <span class="send-btn-label">{{ t('omp.send') }}</span>
+        <!-- Promotion 而非 ArrowUp：Element Plus 的 ArrowUp 是一条**无杆**的 `^` 折角
+             （两笔从顶点向左右下），文字标签又被 .send-btn-label 藏了，渲染出来就是
+             一个光秃秃的尖括号。Promotion 是带杆的纸飞机，读作「发出去」。 -->
+        <MyIcon name="Promotion" class="send-btn-icon" />
+      </MyButton>
+    </div>
+
+    <!-- 图片大图查看器：铺满应用窗口，Esc / 关闭按钮 / 点空白处退出 -->
+    <AppImageViewer
+      v-if="previewOpen && previewUrls.length"
+      :urls="previewUrls"
+      :initial-index="previewIndex"
+      :caption="previewCaption"
+      @close="previewOpen = false"
+    />
+
+    <!-- prompt 历史选择器（Ctrl+↑）：复用 MyCommandPalette，与 Ctrl+K 全局搜索同一套
+         过滤与键盘导航。hotkey=false：热键由输入框自己拦（方向键要先让给斜杠菜单）。 -->
+    <MyCommandPalette
+      :model-value="historyPickerOpen"
+      :items="historyItems"
+      :placeholder="t('omp.promptHistoryPlaceholder')"
+      :max-visible="30"
+      :hotkey="false"
+      @update:model-value="historyPickerOpen = $event"
+    />
+  </div>
+</template>
+
+<style scoped lang="scss">
+.composer-bar {
+  position: relative;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  /* 层间距统一 3px（用户拍板：提示词条 / 输入面 / 操作条每一层等距；
+     不在 $space 阶梯上，勿“顺手规范”成 4px/8px） */
+  gap: 3px;
+  /* 与顶栏状态条同构（见 motion-switch 契约测试）：两张卡内边距必须一致，
+     2026-10-05 按用户反馈一起从 $space-3 收薄到 $space-2 */
+  padding: $space-2 $space-4;
+  /* 四角全圆的浮卡（与欢迎页输入卡同语言）：外层内容框自带 $space-2 内边距，
+     四角圆得开、底角露出的是框面而不是窗口边 */
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-lg;
+  /* 玻璃底：跟随「界面不透明度」滑杆（与顶栏状态条、欢迎页输入卡同族）。
+     曾用 --bg-surface 实底，理由是毛玻璃会透出滚动消息干扰阅读——改用 strong
+     档玻璃并给内容框留 row-gap 分离带后，正文不再贴着卡片背景滚动，两头兼顾。 */
+  background: var(--glass-bg-strong);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  box-shadow: var(--glass-highlight), 0 10px 28px oklch(0.03 0 0 / 0.5);
+}
+
+/* ---------- 目标模式（goal） ---------- */
+/* 芯片行：只在有目标时由 GoalChip 自己渲染内容；容器常驻（高度为 0 不占位） */
+.composer-goal {
+  display: flex;
+  min-width: 0;
+}
+
+/* 控件行的目标按钮：有目标时点亮，提示「本会话正在跟踪一个目标」 */
+.tool-btn.goal-btn.is-active {
+  color: var(--accent);
+}
+
+/* ---------- 待提交队列 ---------- */
+.composer-queue {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: $space-2;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-md;
+  background: var(--bg-elevated);
+}
+
+.queue-head {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  padding-bottom: $space-1;
+  font-size: $fs-xs;
+  color: var(--text-secondary);
+}
+
+.queue-icon {
+  display: inline-flex;
+  color: var(--accent);
+}
+
+.queue-title {
+  font-weight: 600;
+}
+
+.queue-hint,
+.queue-omp {
+  font-size: 10px;
+  color: var(--text-tertiary);
+}
+
+.queue-omp {
+  padding-top: $space-1;
+}
+
+/* omp 原生队列（只读）：与本地队列视觉区分——它是引擎侧状态，用户改不了 */
+.queue-native {
+  padding-top: $space-1;
+  border-top: 1px solid var(--border-subtle);
+  margin-top: $space-1;
+}
+
+.queue-native-head {
+  font-size: 10px;
+  color: var(--text-tertiary);
+  padding-bottom: 2px;
+}
+
+.queue-native-row {
+  display: flex;
+  align-items: baseline;
+  gap: $space-1;
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.queue-native-kind {
+  flex-shrink: 0;
+  color: var(--text-tertiary);
+}
+
+.queue-native-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.queue-native-live {
+  flex-shrink: 0;
+  color: var(--success);
+}
+
+.queue-flex {
+  flex: 1;
+}
+
+/* MyDraggableList 自带 flex 纵向布局，这里只收紧间距并撑满项宽 */
+.queue-list {
+  gap: 2px;
+}
+
+.queue-list :deep(.my-draggable-list__item) {
+  flex-shrink: 0;
+  width: 100%;
+}
+
+.queue-item {
+  display: flex;
+  align-items: center;
+  gap: $space-1;
+  padding: 2px $space-2;
+  border-radius: $radius-sm;
+
+  &.is-head {
+    background: var(--accent-subtle);
+  }
+
+  &.is-dragging {
+    opacity: 0.4;
+  }
+
+  /* 编辑态：整行变成输入面，文本左对齐更好改；圆角沿用行高，光标不再上下跳 */
+  &.is-editing {
+    background: var(--bg-surface);
+  }
+}
+
+.queue-index {
+  flex-shrink: 0;
+  width: 16px;
+  font-family: $font-mono;
+  font-size: 10px;
+  color: var(--text-disabled);
+}
+
+.queue-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: $fs-xs;
+  color: var(--text-primary);
+}
+
+.queue-summary {
+  flex-shrink: 0;
+  font-size: 10px;
+  color: var(--text-tertiary);
+}
+
+.queue-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 $space-1;
+  border: none;
+  border-radius: $radius-sm;
+  background: transparent;
+  color: var(--text-tertiary);
+  font-size: $fs-xs;
+  cursor: pointer;
+
+  &:hover:not(:disabled) {
+    background: var(--bg-surface);
+    color: var(--text-primary);
+  }
+
+  &:disabled {
+    color: var(--text-disabled);
+    cursor: not-allowed;
+  }
+}
+
+.queue-run:hover:not(:disabled) {
+  color: var(--accent);
+}
+
+/* ---------- 图片 / 附件 ---------- */
+.composer-images {
+  display: flex;
+  gap: $space-2;
+  flex-wrap: wrap;
+}
+
+.image-chip {
+  position: relative;
+  display: inline-flex;
+  width: 56px;
+  height: 56px;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-md;
+  overflow: hidden;
+}
+
+/* 点击整块缩略图打开大图查看器（原悬停 320px 弹层看不清，已移除） */
+.image-thumb {
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: none;
+  background: none;
+  cursor: zoom-in;
+
+  img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+}
+
+.image-remove {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.55);
+  color: #fff;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.composer-attachments {
+  display: flex;
+  gap: $space-2;
+  flex-wrap: wrap;
+}
+
+.attach-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: $space-1;
+  max-width: 260px;
+  padding: $space-1 $space-2;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-md;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: $fs-xs;
+}
+
+.attach-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attach-remove {
+  display: inline-flex;
+  align-items: center;
+  border: none;
+  background: transparent;
+  color: var(--text-disabled);
+  cursor: pointer;
+  padding: 0;
+
+  &:hover {
+    color: var(--danger);
+  }
+}
+
+/* 子智能体角标样式已随角标一起挪到 MessageRow（.agent-chip 等）。 */
+
+/* ---------- 控制条 ---------- */
+/* 无框图标按钮：底栏有九个控件，全带描边会让它们等重、谁都不突出。
+   平时只有图标（tertiary 灰），悬停浮出一层底 —— 视觉重量让给发送按钮。 */
+.tool-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 28px;
+  height: 26px;
+  padding: 0 $space-1;
+  border: 1px solid transparent;
+  border-radius: $radius-md;
+  background: transparent;
+  color: var(--text-tertiary);
+  font-size: $fs-sm;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+
+  &:hover:not(:disabled) {
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+  }
+
+  &:disabled {
+    color: var(--text-disabled);
+    cursor: not-allowed;
+  }
+}
+
+.restore-btn {
+  color: var(--accent);
+  border-color: var(--accent);
+
+  &:hover:not(:disabled) {
+    color: var(--accent-hover);
+  }
+}
+
+/* 会话规则：角标走等宽数字，和旁边智能体角标一致；0 条不渲染角标 */
+.rule-btn {
+  flex-shrink: 0;
+  gap: 2px;
+}
+
+.rule-btn-count {
+  font-family: $font-mono;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.optimize-btn {
+  flex-shrink: 0;
+}
+
+/* 输入面与操作面用一条内嵌分隔线切开：工具条退成「面板的脚」，
+   而不是和输入框挤在同一层的一排按钮 */
+.composer-controls {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  flex-wrap: wrap;
+  padding-top: $space-2;
+  border-top: 1px solid var(--border-subtle);
+}
+
+/* 运行指示：底部工具条左侧的小胶囊。
+   尺寸对齐同排的 .tool-btn（26px 高），否则它会在这排图标里显得是个外来物。
+   形态上刻意区别于工具按钮——它不可点，是状态读数：一枚转动的表盘配已跑时长。
+   时长用等宽字体：每秒都在变，等宽才不会让后面的控件左右抖动。 */
+.turn-running {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 26px;
+  /* 不设固定宽度：秒数从 1 秒长到 1 小时，容器跟着走，
+     固定宽度会在刚满 1 分钟时整块跳一下。 */
+  min-width: 0;
+  padding: 0 $space-2;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+  border-radius: $radius-full;
+  background: var(--accent-subtle);
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.turn-running-dial {
+  display: inline-flex;
+  font-size: 12px;
+}
+
+.turn-running-time {
+  font-family: $font-mono;
+  font-size: $fs-xs;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+
+.turn-running-label {
+  font-size: $fs-xs;
+}
+
+/* 运行计数（子智能体 / 终端）：与 .turn-running 同族但更轻——它是补充读数，
+   不该和运行时长抢视觉重量，所以不加底色，只靠图标着色 + 等宽数字。 */
+.live-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  padding: 0 $space-1;
+  white-space: nowrap;
+}
+
+.live-count-icon {
+  display: inline-flex;
+  font-size: 12px;
+}
+
+.live-count-num {
+  font-family: $font-mono;
+  font-size: $fs-xs;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent);
+}
+
+/* 思考等级：选项文案只有「思考: low」这类短词，按内容自适应即可，不占固定 170px。
+   class 不能挂在 MySelect 上——MyUI 把 $attrs 透传到内层 el-select，不带本组件
+   scope id，scoped 选择器永远匹配不到（须用包裹层 + :deep）。
+
+   el-select 自带 min-width 与 trigger padding，导致「思考: max」也会撑出比
+   内容宽出 100px+ 的固定宽度。拆掉 .el-select 的最小宽度与 padding，
+   让 trigger 完全按选中文字自适应；el-input--small 的高度保留（小号输入规范）。 */
+.level-select {
+  flex-shrink: 0;
+  display: inline-flex;     /* 让容器按 trigger 内容宽度收敛 */
+
+  :deep(.el-select) {
+    width: auto !important;
+    min-width: 0;
+  }
+
+  :deep(.el-select .el-select__wrapper) {
+    min-width: 0 !important;
+    padding: 0 $space-2 !important;
+    /* 不要在这里加背景/backdrop-filter：会建 stacking context，
+       EP 把选中文字放在 z-index:-1 的 absolute 层，垫进背景后就再也画不出来了（白屏空 trigger） */
+    background: transparent;
+  }
+
+  /* EP 把单选选中文字渲染成 .selected-item.placeholder（absolute + z-index:-1）。
+     wrapper 的 backdrop-filter 会创建层叠上下文把 -1 层垫到背景之后 → 文字不可见。
+     拉回静态层并去掉 absolute，trigger 才有字。 */
+  :deep(.el-select .el-select__selected-item.el-select__placeholder) {
+    position: static;
+    z-index: auto;
+    width: auto;
+    transform: none;
+    color: var(--text-primary);
+  }
+
+  :deep(.el-select .el-select__placeholder.is-transparent) {
+    color: var(--text-tertiary);
+  }
+
+  :deep(.el-select .el-select__selected-item) {
+    min-width: 0;
+    max-width: none;
+    white-space: nowrap;
+  }
+}
+
+/* 对话模式富下拉：触发按钮 + 菜单行（图标 / 名称 / 说明，选中勾由 MyDropdown 内建）。
+   选中态给一层极浅底，和其余静默工具拉开层次。 */
+.mode-btn {
+  width: auto;
+  gap: $space-1;
+  padding: 0 $space-2;
+  background: oklch(1 0 0 / 0.07);
+  color: var(--text-primary);
+}
+
+.mode-btn-label {
+  font-size: $fs-xs;
+}
+
+.mode-btn-arrow {
+  font-size: 10px;
+  color: var(--text-disabled);
+}
+
+.mode-menu-item {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  min-width: 250px;
+  color: var(--text-secondary);
+}
+
+.mode-menu-icon {
+  flex-shrink: 0;
+  display: inline-flex;
+  color: var(--accent);
+}
+
+.mode-menu-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.mode-menu-label {
+  font-size: $fs-sm;
+  color: var(--text-primary);
+}
+
+.mode-menu-tip {
+  font-size: 10px;
+  color: var(--text-tertiary);
+}
+
+.composer-flex {
+  flex: 1;
+}
+
+/* ---------- 参数区（模型 + 思考 + 极速） ----------
+ * 三个控件各自独立成框（模型 / 思考 / 极速），不再合并成一只胶囊。
+ * 此前合并的理由是「底栏有九个等重的框」——但合并后三者挤在一只描边框里，
+ * 极速开关那个圆点紧贴思考档位，分不清它管的是极速还是思考；
+ * 三个控件本来就是三件不同的事（用哪个模型 / 想多深 / 要不要快），
+ * 各给一只框更诚实。框的数量是刻意选的，不是副作用。 */
+.composer-params {
+  display: inline-flex;
+  align-items: center;
+  /* 控件之间的间距与工具条同档，保持底栏一列的节奏一致 */
+  gap: $space-2;
+  min-width: 0;
+}
+
+/* 模型选择触发器：与其他控件同高，只压掉内部留白 */
+.composer-params :deep(.picker-trigger) {
+  height: 26px;
+  padding: 0 $space-2;
+}
+
+.composer-params :deep(.picker-trigger:hover:not(:disabled)) {
+  color: var(--accent);
+}
+
+.composer-params :deep(.el-select__wrapper) {
+  padding: 0 $space-2 !important;
+}
+
+/* ---------- 模式状态点 ----------
+ * 一颗点表示「放手的程度」（计划蓝/确认黄/编辑绿/完全访问红），比图标更快认 */
+.mode-dot {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+
+/* ---------- 发送按钮：全屏唯一的高饱和块 ---------- */
+.send-btn {
+  margin-left: $space-1;
+  box-shadow: 0 0 16px oklch(0.72 0.15 var(--accent-hue) / 0.3);
+}
+
+/* 发送只留图标：文字由 tooltip 承担，把宽度让给输入内容 */
+.send-btn-label {
+  display: none;
+}
+
+.send-btn-icon {
+  display: inline-flex;
+}
+
+</style>

@@ -1,0 +1,1509 @@
+/**
+ * 桌面命令的类型化封装：前端统一从这里调用 Rust 侧命令，
+ * 不直接触碰 @tauri-apps/api（bridge 内懒加载）。
+ */
+import { invokeCommand } from './bridge'
+import { resolveWorkspacePath } from '@/services/omp/workspace-aliases'
+import type { OmpInstallChannel } from '@/config/ompInstall'
+import type { OmpOpenTarget } from '@/config/ompOpen'
+import type { ZcodeProxyInfo } from '@/config/ompProviders'
+import type { ProjectStackSnapshot, SkillCatalogUserPatch } from '@/config/skillCatalog'
+import type {
+  AppPerfSnapshot,
+  CapabilitiesSnapshot,
+  LoginCaptureProfile,
+  GitBranchEntry,
+  GitCommandOutput,
+  GitCommitFile,
+  GitDiffResult,
+  GitFileChange,
+  GitLogPage,
+  GitStatus,
+  McpProbeResult,
+  MarketplacePluginEntry,
+  PluginCommandResult,
+  PluginDoctorCheck,
+  PluginListSnapshot,
+  PluginMarketplaceSource,
+  MinimaxCodeAuthStatus,
+  MinimaxCodeLoginPoll,
+  MinimaxCodeLoginStart,
+  SkillRepairRunResult,
+  SkillScanOutcome,
+  SkillSecurityState,
+  OmpCatalogModel,
+  OmpConfigEntry,
+  OmpConfigEntryPatch,
+  OmpConfigPatch,
+  OmpConfigSnapshot,
+  OmpContextFile,
+  ContextBackupEntry,
+  OmpCustomProvider,
+  OmpInfo,
+  OmpInstallStatus,
+  OmpModelsConfig,
+  OmpUpdateResult,
+  EvolutionCandidate,
+  EvolutionScanResult,
+  EvolutionStatus,
+  EvolutionSuggestion,
+  EvolutionSuggestionsFile,
+  EvolutionAutoApplyResult,
+  EvolutionAutoState,
+  EvolutionBlockEntry,
+  ImportedProviderInfo,
+  LogSettings,
+  LogTail,
+  MinimaxCreditFallbackResult,
+  MinimaxCreditStatus,
+  MinimaxResetCard,
+  MinimaxResetStatus,
+  MinimaxResetResult,
+  ModelMetadataResult,
+  OpenRouterCatalogStatus,
+  QuotaSnapshot,
+  QuotaSource,
+  ResetResult,
+  ResetStatus,
+  SessionMeta,
+  TestConnectionResult,
+  ProviderModelsResult,
+  ProxySettings,
+  ProxyTestResult,
+  RemoteCodeMode,
+  RemoteSnapshot,
+  RemoteTab,
+  UsageStats,
+  WindowsTerminalFont,
+  WorkflowActorRuntimeOptions,
+  ZaiOauthPollResult,
+  ZaiOauthStart,
+  ZaiAuthStatus,
+  WorkflowCapabilities,
+  WorkflowDefinition,
+  WorkflowRunDetail,
+  WorkflowRunSummary,
+  WorkflowSavedEntry,
+} from './types'
+
+export interface AgentStartOptions {
+  tabId: string
+  cwd: string
+  model?: string
+  resume?: string
+  thinking?: string
+  /** Agent 管理页禁用能力直传的 CLI flags（--no-extensions 等） */
+  cliFlags?: string[]
+  /** 禁用能力聚合出的工具排除清单（Rust 端映射为 --tools 白名单） */
+  excludedTools?: string[]
+  /** 追加到 omp 系统提示词的文本（Rust 端映射为 --append-system-prompt，如输出语言偏好） */
+  appendSystemPrompt?: string
+  /** HTTP 代理地址（Rust 端注入 HTTP(S)_PROXY 环境变量） */
+  proxy?: string
+  /** 路径护栏允许列表（JSON 字符串数组）；非空时 Rust 挂载护栏扩展并注入 OMP_DESKTOP_GUARD_PATHS */
+  guardPaths?: string
+  /** 引擎级工具审批档位（Rust 端写进本会话的 --config overlay）；留空 = 交给 omp 自己的 config.yml */
+  approvalMode?: string
+}
+
+export interface SavedTranscriptOutput {
+  path: string
+  folder: string
+  bytes: number
+  lines: number
+  format: 'json' | 'text'
+}
+
+/** 单个模型在某会话里的累计用量（会话级「按模型分布」的数据源） */
+export interface SessionModelUsage {
+  model: string
+  turns: number
+  input: number
+  output: number
+  reasoning: number
+  cache_read: number
+  cache_write: number
+  total_tokens: number
+}
+
+/** 会话累计用量（对应 Rust 的 SessionUsage，字段一一对应） */
+export interface SessionUsage {
+  /** 已扫描到的字节偏移；下次只读新增的那截 */
+  bytes_scanned: number
+  file_size: number
+  modified: number
+  /** assistant 回合数 */
+  turns: number
+  input: number
+  output: number
+  cache_read: number
+  cache_write: number
+  reasoning: number
+  /** 累计 token（input + output + cacheRead + cacheWrite） */
+  total_tokens: number
+  /** 各轮「末次回答 − 提问」之和（ms），不含提问间空闲 */
+  elapsed_ms: number
+  updated_at: number
+  /** 会话级按模型分布；旧版后端不返回时为 undefined，调用方一律 `?? []` */
+  by_model?: SessionModelUsage[]
+}
+
+export interface PtyStartOptions {
+  tabId: string
+  cwd?: string
+  shellPath?: string
+  cols?: number
+  rows?: number
+}
+
+export function startAgent(options: AgentStartOptions): Promise<void> {
+  return invokeCommand('agent_start', { ...options })
+}
+
+export function sendAgentInput(tabId: string, line: string): Promise<void> {
+  return invokeCommand('agent_send', { tabId, line })
+}
+
+export function stopAgent(tabId: string): Promise<void> {
+  return invokeCommand('agent_stop', { tabId })
+}
+
+/**
+ * 改写该会话的审批档位 overlay（Rust 端 set_approval_overlay）。
+ *
+ * 只在会话进程运行时有意义：omp 的配置 watcher 会重载该文件，之后每次工具执行
+ * 都按新档位判定——不需要重启会话。会话没起来时报错（文件不存在），不静默成功。
+ */
+export function setApprovalOverlay(tabId: string, mode: string): Promise<void> {
+  return invokeCommand('set_approval_overlay', { tabId, mode })
+}
+
+export function startPty(options: PtyStartOptions): Promise<void> {
+  return invokeCommand('pty_start', { ...options })
+}
+
+export function sendPtyInput(tabId: string, data: string): Promise<void> {
+  return invokeCommand('pty_input', { tabId, data })
+}
+
+export function resizePty(tabId: string, cols: number, rows: number): Promise<void> {
+  return invokeCommand<void>('pty_resize', { tabId, cols, rows })
+}
+
+/**
+ * 读 Windows Terminal PowerShell profile 的字体配置。
+ * Rust 侧读不到（无 WT / JSON 损坏 / 字段缺失）→ 返回 null，前端 fallback 到通用字体探测。
+ * 浏览器预览模式下 mock 未注册该命令 → 返回 undefined，统一在 wrapper 归一为 null。
+ */
+export function readWindowsTerminalFont(): Promise<WindowsTerminalFont | null> {
+  return invokeCommand<WindowsTerminalFont | null | undefined>('read_windows_terminal_font').then(
+    (value) => value ?? null,
+  )
+}
+
+export function stopPty(tabId: string): Promise<void> {
+  return invokeCommand('pty_stop', { tabId })
+}
+
+/**
+ * 列出会话：`refresh = false` 只读本地索引缓存（毫秒级，首屏直出），
+ * `refresh = true` 做增量扫描（只解析 mtime/size 变化的文件）并回写缓存。
+ *
+ * 项目改路径后 omp 会话文件里记的 cwd 仍是旧地址：在扫描出口统一经别名表换算，
+ * 侧栏分组 / 归档过滤 / resume 的 `--cwd` 因此全部看到新路径（历史会话随迁）。
+ */
+export async function listSessions(limit = 300, refresh = false): Promise<SessionMeta[]> {
+  const sessions = await invokeCommand<SessionMeta[]>('list_sessions', { limit, refresh })
+  return sessions.map((session) =>
+    session.cwd ? { ...session, cwd: resolveWorkspacePath(session.cwd) } : session,
+  )
+}
+
+/** 将超长工具输出写入应用缓存目录；目标路径完全由 Rust 生成，不接受前端传绝对路径。 */
+export function saveTranscriptOutput(toolName: string, text: string): Promise<SavedTranscriptOutput> {
+  return invokeCommand<SavedTranscriptOutput>('save_transcript_output', { toolName, text })
+}
+
+/** 回收站彻底删除：删除 agent sessions 目录内的会话文件（Rust 端做目录边界校验） */
+export function deleteSessions(files: string[]): Promise<number> {
+  return invokeCommand<number>('delete_sessions', { files })
+}
+
+/**
+ * 会话累计 token / 耗时：扫会话 jsonl 累加（Rust 端增量，只读新增字节）。
+ *
+ * 这是唯一可信的累计口径 —— 引擎的 `get_session_stats` 只累加它**当前**的消息数组，
+ * 压缩会把压缩点之前的消息移出数组，于是同一场会话压缩前 4.6 亿、重开后只剩 7000 万。
+ * 账本落在 `.ompdesktop/session-usage.json`，删除会话时不清，会话没了统计还在。
+ */
+export function sessionUsage(file: string): Promise<SessionUsage> {
+  return invokeCommand<SessionUsage>('session_usage', { file })
+}
+
+export function getOmpInfo(): Promise<OmpInfo> {
+  return invokeCommand<OmpInfo>('get_omp_info')
+}
+
+/** 检查本机 omp 的安装状态（版本 / 路径 / 渠道），未安装时 error 给出原因 */
+export function checkOmpInstall(): Promise<OmpInstallStatus> {
+  return invokeCommand<OmpInstallStatus>('check_omp_install')
+}
+
+/**
+ * 后台静默更新 omp：只传安装渠道，具体命令由 Rust 白名单映射并隐藏窗口执行，
+ * 全程不打开终端，输出随结果返回。`targetVersion` 是版本检查时已验证二进制对齐的
+ * 版本号，Rust 侧钉版本安装（空 / 非法则退回渠道默认的 @latest）。
+ */
+export function updateOmp(channel: OmpInstallChannel, targetVersion?: string): Promise<OmpUpdateResult> {
+  return invokeCommand<OmpUpdateResult>('update_omp', { channel, targetVersion })
+}
+
+/* ---------- omp gc：存储垃圾回收 ---------- */
+
+/**
+ * 可选的清理项（对应 `omp gc` 的布尔/取值开关）。
+ *
+ * 固定枚举而非任意字符串：Rust 侧有一道同名白名单，这里给的是**编译期受控**的
+ * 子集，双重收口后才拼命令行。
+ */
+export const OMP_GC_FLAGS = [
+  '--blobs',
+  '--archive',
+  '--wal',
+  '--stale',
+  '--compress',
+] as const
+export type OmpGcFlag = (typeof OMP_GC_FLAGS)[number]
+
+/** `omp gc` 的执行结果（Rust 侧结构） */
+export interface OmpGcResult {
+  ok: boolean
+  /** 是否真的执行了清理（false = 仅预览，没动任何文件） */
+  applied: boolean
+  /** omp 的原始输出（人可读，直接展示） */
+  output: string
+  exitCode: number | null
+  error: string
+}
+
+/** 预览清理范围：omp 的 gc 默认就是 dry-run，不传 --apply 不会改动任何文件。 */
+export function ompGcPreview(flags: OmpGcFlag[] = []): Promise<OmpGcResult> {
+  return invokeCommand<OmpGcResult>('omp_gc_preview', { flags: [...flags] })
+}
+
+/**
+ * 真正执行清理：**不可逆**（会归档冷会话、回收 blob、压缩文件）。
+ * 调用方必须先经对话框二次确认。
+ */
+export function ompGcApply(flags: OmpGcFlag[] = []): Promise<OmpGcResult> {
+  return invokeCommand<OmpGcResult>('omp_gc_apply', { flags: [...flags] })
+}
+
+/* ---------- omp commit：让引擎生成提交信息 ---------- */
+
+/** `omp commit --dry-run` 的结果 */
+export interface OmpCommitMessage {
+  ok: boolean
+  /**
+   * omp 原样输出。**人读文本**，不是 JSON——`omp commit` 没有 `--json`。
+   * 所以只做「填进提交框让用户改」，不做结构化解析。
+   */
+  output: string
+  exitCode: number | null
+  error: string
+}
+
+/**
+ * 让 omp 读当前仓库的 diff 生成提交信息。
+ *
+ * 两个必须知道的约束：
+ * 1. Rust 侧**恒带 `--dry-run`**，不会真的提交、不会改 CHANGELOG、不推送。
+ *    提交与否由用户在 Git 面板里点。
+ * 2. **会调用模型产生费用**。调用方必须先经对话框确认。
+ *
+ * 不开放附加上下文参数：自由文本要过 Windows 的 cmd /C，是注入面。
+ */
+export function ompCommitGenerate(cwd: string, model?: string): Promise<OmpCommitMessage> {
+  return invokeCommand<OmpCommitMessage>('omp_commit_generate', { cwd, model })
+}
+
+/** 用外部程序打开当前项目目录（explorer = 系统文件管理器；vscode = 以该目录为工作区打开） */
+export function openInApp(target: OmpOpenTarget, path: string): Promise<void> {
+  return invokeCommand('open_in_app', { target, path })
+}
+
+/** 用系统默认浏览器打开 http(s) 链接（Rust 侧只放行 http/https） */
+export function openExternalUrl(url: string): Promise<void> {
+  return invokeCommand('open_url', { url })
+}
+
+/** 用系统默认程序打开导出的会话 HTML（Rust 侧只放行已存在的 .html 文件） */
+export function openHtmlExport(path: string): Promise<void> {
+  return invokeCommand('open_html_export', { path })
+}
+
+/**
+ * 读一张本地图片为 base64（Rust `read_image_file`）。
+ *
+ * 只在 Tauri 运行时用得上：文件拖入被 `onDragDropEvent` 接管时前端拿不到 `File`，
+ * 只有路径。粘贴走 HTML5 paste，能直接拿到 `File`，不需要这条。
+ *
+ * 返回的 `data` 是纯 base64（无 `data:` 前缀），与 `FileReader` 那条路同构，
+ * 两条链路可以共用同一个 `ComposerImage` 结构。
+ */
+export function readImageFile(path: string): Promise<{ data: string; mimeType: string }> {
+  return invokeCommand<[string, string]>('read_image_file', { path }).then(([data, mimeType]) => ({
+    data,
+    mimeType,
+  }))
+}
+
+/**
+ * 应用更新包下载（Rust 侧 reqwest 落盘到应用配置目录），返回本地安装器路径。
+ * 进度经 `app-update://progress` 事件推送（前端走 listenChannel 订阅），不在这里返回。
+ */
+export function downloadAppUpdate(url: string): Promise<string> {
+  return invokeCommand<string>('download_app_update', { url })
+}
+
+/**
+ * 静默安装已下载的更新包并重启应用。
+ * 注意：调用成功后当前进程会立即退出（由重启脚本接管安装与拉起新版本）。
+ */
+export function installAppUpdate(installer: string): Promise<void> {
+  return invokeCommand('install_app_update', { installer })
+}
+
+/** 应用日志目录绝对路径（反馈弹窗展示 + 一键打开） */
+export function appLogDir(): Promise<string> {
+  return invokeCommand<string>('app_log_dir')
+}
+
+/** 当前日志设置（保留天数 + 可调区间），设置页回填用 */
+export function appLogSettings(): Promise<LogSettings> {
+  return invokeCommand<LogSettings>('app_log_settings')
+}
+
+/**
+ * 修改日志保留天数。Rust 侧落盘到 `app_data/logging.json` 并立即巡检一次，
+ * 返回落定后的设置（回显以 Rust 为准，前端不做二次兜底）。
+ */
+export function setLogRetention(days: number): Promise<LogSettings> {
+  return invokeCommand<LogSettings>('set_log_retention', { days })
+}
+
+/**
+ * 取日志尾部（默认 64KB，上限 256KB），反馈弹窗「复制日志」用。
+ * 让用户提 Issue 时能直接贴出最近日志，而不用自己去目录里手抄。
+ */
+export function appLogTail(bytes?: number): Promise<LogTail> {
+  return invokeCommand<LogTail>('app_log_tail', { bytes: bytes ?? null })
+}
+
+export function getUsageStats(): Promise<UsageStats> {
+  return invokeCommand<UsageStats>('get_usage_stats')
+}
+
+/**
+ * 应用进程树的 CPU / 内存快照（页脚展示用）。
+ *
+ * 每次调用都会在 Rust 侧与上一拍做 CPU 时间差分，因此**必须按固定间隔调用**：
+ * 间隔过短读数噪声大，间隔过长读数过时。首次调用没有基线，cpuPercent 为 null。
+ */
+export function appPerfSnapshot(): Promise<AppPerfSnapshot> {
+  return invokeCommand<AppPerfSnapshot>('app_perf_snapshot')
+}
+
+/** 桌宠窗口开关（Rust 侧懒创建/隐藏，与悬浮球同机制） */
+export function petSet(visible: boolean): Promise<void> {
+  return invokeCommand('pet_set', { visible })
+}
+
+/**
+ * 桌宠右键菜单：在鼠标处弹出原生菜单（窗口已收紧到精灵大小，HTML 菜单放不下）。
+ * 文案按当前语言传入；选择结果经 pet://menu 事件回到桌宠窗口。
+ */
+export function petOpenMenu(labels: {
+  random: string
+  manage: string
+  hide: string
+}): Promise<void> {
+  return invokeCommand('pet_open_menu', { labels })
+}
+
+/** 选择文件夹：桌面走原生对话框，浏览器预览回落 window.prompt */
+export async function pickFolder(title: string): Promise<string | null> {
+  const { isTauriRuntime } = await import('./bridge')
+  if (isTauriRuntime()) {
+    const { open } = await import('@tauri-apps/plugin-dialog')
+    const picked = await open({ directory: true, title, multiple: false })
+    return typeof picked === 'string' ? picked : null
+  }
+  return window.prompt(`${title}（预览模式：请输入完整路径）`)
+}
+
+/** 选择附件文件（多选）：桌面返回绝对路径，浏览器预览只能拿到文件名 */
+export async function pickFiles(title: string): Promise<string[]> {
+  const { isTauriRuntime } = await import('./bridge')
+  if (isTauriRuntime()) {
+    const { open } = await import('@tauri-apps/plugin-dialog')
+    const picked = await open({ title, multiple: true, directory: false })
+    if (!picked) return []
+    return Array.isArray(picked) ? picked : [picked]
+  }
+  return new Promise((resolve) => {
+    const input = document.createElement('input')
+    input.type = 'file'
+    input.multiple = true
+    input.addEventListener('change', () => {
+      resolve(Array.from(input.files ?? []).map((file) => file.name))
+    })
+    input.addEventListener('cancel', () => resolve([]), { once: true })
+    input.click()
+  })
+}
+
+// ============ 模型管理（omp models.yml） ============
+
+export function readModelsConfig(): Promise<OmpModelsConfig> {
+  return invokeCommand<OmpModelsConfig>('read_models_config')
+}
+
+/** 新增/更新一个自定义供应商（整体覆盖其 models 列表） */
+export function saveModelsProvider(provider: OmpCustomProvider): Promise<void> {
+  return invokeCommand('save_models_provider', { provider })
+}
+
+export function deleteModelsProvider(id: string): Promise<void> {
+  return invokeCommand('delete_models_provider', { id })
+}
+
+/** `omp models --json`：自动获取上下文长度 / 类型 / 最大输出 */
+export function listOmpModels(cwd?: string): Promise<OmpCatalogModel[]> {
+  return invokeCommand<OmpCatalogModel[]>('list_omp_models', { cwd: cwd || null })
+}
+
+/** 从其它工具的配置文件导入供应商（path 缺省 = 按各工具默认路径探测） */
+export function importProviderConfig(source: string, path?: string): Promise<ImportedProviderInfo[]> {
+  return invokeCommand<ImportedProviderInfo[]>('import_provider_config', { source, path: path || null })
+}
+
+/** 打开系统文件选择框挑配置文件（json / yml / yaml） */
+export async function pickConfigFile(title: string): Promise<string | null> {
+  const { isTauriRuntime } = await import('./bridge')
+  if (isTauriRuntime()) {
+    const { open } = await import('@tauri-apps/plugin-dialog')
+    const picked = await open({
+      title,
+      multiple: false,
+      directory: false,
+      filters: [
+        { name: 'config', extensions: ['json', 'jsonc', 'yml', 'yaml'] },
+        { name: 'all', extensions: ['*'] },
+      ],
+    })
+    return typeof picked === 'string' ? picked : null
+  }
+  return window.prompt(`${title}（预览模式：请输入完整路径）`)
+}
+
+// ============ omp 全局设置（config.yml：模型角色 / 界面 / 行为 / 搜索） ============
+
+/** 读取 omp 全局配置与当前工作区项目级配置状态 */
+export function readOmpConfig(cwd?: string): Promise<OmpConfigSnapshot> {
+  return invokeCommand<OmpConfigSnapshot>('read_omp_config', { cwd: cwd || null })
+}
+
+/** 保存配置改动：只覆盖 patch 给出的键，其余键原样保留；返回保存后的最新快照 */
+export function saveOmpConfig(patch: OmpConfigPatch, cwd?: string): Promise<OmpConfigSnapshot> {
+  return invokeCommand<OmpConfigSnapshot>('save_omp_config', { patch, cwd: cwd || null })
+}
+
+/**
+ * 高级：整份 YAML 覆盖写入（Rust 侧先校验可解析且根节点为映射）。
+ *
+ * `baseRevision` 是读取时拿到的内容指纹：磁盘内容在此之后被外部改过（另一窗口、
+ * 手改文件、omp CLI）时 Rust 会拒绝覆盖，避免无声吞掉那些改动。此时 error 以
+ * `CONFIG_CONFLICT__` 开头，调用方据此提示「请重新读取」。
+ */
+export function writeOmpConfigRaw(raw: string, baseRevision?: string, cwd?: string): Promise<OmpConfigSnapshot> {
+  return invokeCommand<OmpConfigSnapshot>('write_omp_config_raw', {
+    raw,
+    baseRevision: baseRevision ?? null,
+    cwd: cwd || null,
+  })
+}
+
+/** Rust 抛出的整份覆盖写冲突错误前缀（见 omp_config::CONFLICT_RAW_WRITE） */
+export const CONFIG_CONFLICT_PREFIX = '__CONFIG_CONFLICT__ '
+
+export function isConfigConflictError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+  return message.includes(CONFIG_CONFLICT_PREFIX)
+}
+
+/** `omp config list`：列出 omp 支持的全部设置项（分组 / 类型 / 枚举取值 / 当前值） */
+export function listOmpConfigEntries(cwd?: string): Promise<OmpConfigEntry[]> {
+  return invokeCommand<OmpConfigEntry[]>('list_omp_config_entries', { cwd: cwd || null })
+}
+
+/** 按 dotted key 批量写回设置项；返回保存后的最新快照 */
+export function saveOmpConfigEntries(entries: OmpConfigEntryPatch[], cwd?: string): Promise<OmpConfigSnapshot> {
+  return invokeCommand<OmpConfigSnapshot>('save_omp_config_entries', { entries, cwd: cwd || null })
+}
+
+// ============ 插件管理（omp plugin CLI） ============
+//
+// 已装清单 / doctor 走 CLI 的 --json；市场浏览读 ~/.omp/marketplaces.json 与各市场
+// 目录清单（CLI 的 discover / marketplace list 不支持 --json，见 Rust plugins.rs 注释）。
+
+/** 安装作用域：user（默认，全局）/ project（仅当前项目） */
+export type PluginScope = 'user' | 'project'
+
+export function listPlugins(): Promise<PluginListSnapshot> {
+  return invokeCommand<PluginListSnapshot>('list_plugins')
+}
+
+export function listPluginMarketplaces(): Promise<PluginMarketplaceSource[]> {
+  return invokeCommand<PluginMarketplaceSource[]>('list_plugin_marketplaces')
+}
+
+/** 列出市场里的可安装插件；不传 marketplace = 汇总全部已配置市场 */
+export function listMarketplacePlugins(marketplace?: string): Promise<MarketplacePluginEntry[]> {
+  return invokeCommand<MarketplacePluginEntry[]>('list_marketplace_plugins', { marketplace: marketplace || null })
+}
+
+/** 安装插件：target 支持 npm 包名 / github:user/repo / 本地路径 / name@marketplace */
+export function installPlugin(target: string, scope?: PluginScope, force = false): Promise<PluginCommandResult> {
+  return invokeCommand<PluginCommandResult>('plugin_install', { target, scope: scope || null, force })
+}
+
+export function uninstallPlugin(name: string, scope?: PluginScope): Promise<PluginCommandResult> {
+  return invokeCommand<PluginCommandResult>('plugin_uninstall', { name, scope: scope || null })
+}
+
+export function setPluginEnabled(name: string, enabled: boolean, scope?: PluginScope): Promise<PluginCommandResult> {
+  return invokeCommand<PluginCommandResult>('plugin_set_enabled', { name, enabled, scope: scope || null })
+}
+
+/** 升级市场插件：不传 name = 升级全部有更新的插件 */
+export function upgradePlugins(name?: string, scope?: PluginScope): Promise<PluginCommandResult> {
+  return invokeCommand<PluginCommandResult>('plugin_upgrade', { name: name || null, scope: scope || null })
+}
+
+export function addPluginMarketplace(source: string): Promise<PluginCommandResult> {
+  return invokeCommand<PluginCommandResult>('plugin_marketplace_add', { source })
+}
+
+export function removePluginMarketplace(name: string): Promise<PluginCommandResult> {
+  return invokeCommand<PluginCommandResult>('plugin_marketplace_remove', { name })
+}
+
+/** 重新拉取市场目录（不重装插件）；不传 name = 更新全部市场 */
+export function updatePluginMarketplace(name?: string): Promise<PluginCommandResult> {
+  return invokeCommand<PluginCommandResult>('plugin_marketplace_update', { name: name || null })
+}
+
+export function pluginDoctor(fix = false): Promise<PluginDoctorCheck[]> {
+  return invokeCommand<PluginDoctorCheck[]>('plugin_doctor', { fix })
+}
+
+// ============ 技能安全扫描（严格策略：新装/升级必扫，黑名单禁用） ============
+
+/** 安检面板状态：扫描记录 + 黑名单 + 已装插件的聚合状态 */
+export function skillSecurityState(): Promise<SkillSecurityState> {
+  return invokeCommand<SkillSecurityState>('skill_security_state')
+}
+
+/**
+ * 扫描单个插件当前版本携带的全部技能；risky / 含 medium 的 warn 自动进黑名单。
+ * `model` 用当前会话/默认模型跑扫描会话（留空 = omp 全局默认模型）。
+ */
+export function scanPluginSkills(pluginId: string, model?: string): Promise<SkillScanOutcome> {
+  return invokeCommand<SkillScanOutcome>('skill_security_scan_plugin', {
+    pluginId,
+    model: model || null,
+  })
+}
+
+/** 放出黑名单技能：移除记录并解除 omp disabledExtensions 的 `skill:<名>` 禁用 */
+export function releaseBlacklistedSkill(skill: string): Promise<void> {
+  return invokeCommand('skill_security_release', { skill })
+}
+
+/** 生成「修复此技能」对话提示词（携带风险明细，粘到任意会话让 agent 就地修复） */
+export function skillRepairPrompt(skill: string): Promise<string> {
+  return invokeCommand<string>('skill_security_repair_prompt', { skill })
+}
+
+/** AI 就地修复被隔离技能：备份 → omp 修复会话 → 返回自述改动与文件 diff */
+export function runSkillRepair(skill: string, model?: string): Promise<SkillRepairRunResult> {
+  return invokeCommand<SkillRepairRunResult>('skill_repair_run', { skill, model: model || null })
+}
+
+/** 回退最近一次 AI 修复（备份拷回技能目录） */
+export function rollbackSkillRepair(backupPath: string): Promise<void> {
+  return invokeCommand<void>('skill_repair_rollback', { backupPath })
+}
+
+export interface PluginFeaturesResult {
+  plugin: string
+  enabledFeatures: string[]
+  availableFeatures: string[]
+}
+
+/** 查询/修改插件可开关能力（omp plugin features --enable/--disable） */
+export function pluginFeatures(
+  name: string,
+  enable?: string[],
+  disable?: string[],
+): Promise<PluginFeaturesResult> {
+  return invokeCommand<PluginFeaturesResult>('plugin_features', {
+    name,
+    enable: enable?.length ? enable : null,
+    disable: disable?.length ? disable : null,
+  })
+}
+
+// ============ 技能推荐清单（catalog 用户层 + 项目指纹） ============
+
+/** 读用户层 patch（隐藏 / 覆盖 / 自定义）；无文件时返回空对象 */
+export function getSkillCatalogPatch(): Promise<SkillCatalogUserPatch> {
+  return invokeCommand<SkillCatalogUserPatch>('skill_catalog_get_patch')
+}
+
+/** 整体保存用户层 patch（Rust 侧做结构校验；内置层在前端常量里，不经这里） */
+export function setSkillCatalogPatch(patch: SkillCatalogUserPatch): Promise<void> {
+  return invokeCommand('skill_catalog_set_patch', { patch })
+}
+
+/** 读项目清单文件（package.json / Cargo.toml / …）抽语言与依赖名 */
+export function analyzeProjectStack(cwd: string): Promise<ProjectStackSnapshot> {
+  return invokeCommand<ProjectStackSnapshot>('project_stack_analyze', { cwd })
+}
+
+// ============ Agent 能力清单（子智能体 / MCP / 技能 / 扩展） ============
+
+export function listCapabilities(cwd?: string): Promise<CapabilitiesSnapshot> {
+  return invokeCommand<CapabilitiesSnapshot>('list_capabilities', { cwd: cwd || null })
+}
+
+export interface SubagentDraft {
+  name: string
+  description: string
+  tools?: string[]
+  model?: string
+  thinkingLevel?: string
+  systemPrompt: string
+}
+
+export function saveSubagent(draft: SubagentDraft): Promise<void> {
+  return invokeCommand('save_subagent', { ...draft })
+}
+
+export function deleteSubagent(name: string): Promise<void> {
+  return invokeCommand('delete_subagent', { name })
+}
+
+export function setSubagentEnabled(name: string, enabled: boolean): Promise<void> {
+  return invokeCommand('set_subagent_enabled', { name, enabled })
+}
+
+// ============ Dynamic Workflow ============
+
+export function workflowCapabilities(): Promise<WorkflowCapabilities> {
+  return invokeCommand('workflow_capabilities')
+}
+
+export function listSavedWorkflows(cwd?: string): Promise<WorkflowSavedEntry[]> {
+  return invokeCommand('workflow_list_saved', cwd ? { cwd } : {})
+}
+
+export function getSavedWorkflow(cwd: string, id: string): Promise<WorkflowSavedEntry> {
+  return invokeCommand('workflow_get_saved', { cwd, id })
+}
+
+export function saveWorkflow(cwd: string, definition: WorkflowDefinition): Promise<WorkflowSavedEntry> {
+  return invokeCommand('workflow_save_saved', { cwd, definition })
+}
+
+export function deleteWorkflow(cwd: string, id: string, scope?: 'user' | 'project'): Promise<void> {
+  return invokeCommand('workflow_delete_saved', { cwd, id, scope: scope ?? null })
+}
+
+export function startWorkflow(
+  cwd: string,
+  definitionId: string,
+  args: Record<string, unknown>,
+  runtimeOptions?: WorkflowActorRuntimeOptions,
+): Promise<string> {
+  return invokeCommand('workflow_start', { cwd, definitionId, args, runtimeOptions: runtimeOptions ?? null })
+}
+
+export function listWorkflowRuns(cwd?: string): Promise<WorkflowRunSummary[]> {
+  return invokeCommand('workflow_list_runs', cwd ? { cwd } : {})
+}
+
+export function getWorkflowRun(cwd: string, runId: string): Promise<WorkflowRunDetail> {
+  return invokeCommand('workflow_get_run', { cwd, runId })
+}
+
+export function stopWorkflow(cwd: string, runId: string): Promise<void> {
+  return invokeCommand('workflow_stop', { cwd, runId })
+}
+
+export function resumeWorkflow(
+  cwd: string,
+  runId: string,
+  runtimeOptions?: WorkflowActorRuntimeOptions,
+): Promise<string> {
+  return invokeCommand('workflow_resume', { cwd, runId, runtimeOptions: runtimeOptions ?? null })
+}
+
+export interface McpServerDraft {
+  name: string
+  transport: 'stdio' | 'http'
+  command?: string
+  args?: string[]
+  url?: string
+  env?: Record<string, string>
+}
+
+export function saveMcpServer(draft: McpServerDraft): Promise<void> {
+  return invokeCommand('save_mcp_server', { ...draft })
+}
+
+export function deleteMcpServer(name: string, cwd?: string): Promise<void> {
+  return invokeCommand('delete_mcp_server', { name, cwd: cwd || null })
+}
+
+export function setMcpEnabled(name: string, enabled: boolean, cwd?: string): Promise<void> {
+  return invokeCommand('set_mcp_enabled', { name, enabled, cwd: cwd || null })
+}
+
+export function probeMcpServer(name: string, cwd?: string, timeoutMs = 6000): Promise<McpProbeResult> {
+  return invokeCommand<McpProbeResult>('probe_mcp_server', { name, cwd: cwd || null, timeoutMs })
+}
+
+export function saveSkill(name: string, description: string, content: string): Promise<void> {
+  return invokeCommand('save_skill', { name, description, content })
+}
+
+export function deleteSkill(dir: string, cwd?: string): Promise<void> {
+  // cwd 必须带上：后端要靠它把项目级技能目录纳入可删除范围
+  return invokeCommand('delete_skill', { dir, cwd: cwd || null })
+}
+
+export function setSkillEnabled(name: string, enabled: boolean): Promise<void> {
+  return invokeCommand('set_skill_enabled', { name, enabled })
+}
+
+/* ---------- 命令 / 钩子 / 工具（omp capability 原生目录） ---------- */
+
+/** 启停命令 / 钩子 / 工具：写 config.yml `disabledExtensions` */
+export function setResourceEnabled(extensionId: string, enabled: boolean): Promise<void> {
+  return invokeCommand('set_resource_enabled', { extensionId, enabled })
+}
+
+/* ---------- 上下文文件（AGENTS.md / RULES.md / SYSTEM.md / APPEND_SYSTEM.md） ---------- */
+
+/** 列出四类上下文文件 × 用户/项目作用域的现状与内容（不存在时 exists=false、content 空） */
+export function listContextFiles(cwd?: string): Promise<OmpContextFile[]> {
+  return invokeCommand<OmpContextFile[]>('list_context_files', { cwd: cwd || null })
+}
+
+/** 保存上下文文件（已存在的写回原位置——含被 .omp/ 遮蔽的根目录 AGENTS.md；否则在首选位置新建）
+ *
+ * `baseRevision`：打开编辑器时读到的 `revision`。传了就做乐观并发校验——
+ * 磁盘被别处改过（演化建议写入、另一个窗口、手改文件）时直接失败，
+ * 避免后写者静默吞掉前者。不传则沿用旧行为（无条件覆盖）。 */
+export function saveContextFile(
+  kind: OmpContextFile['kind'],
+  scope: OmpContextFile['scope'],
+  content: string,
+  cwd?: string,
+  baseRevision?: string,
+): Promise<OmpContextFile> {
+  return invokeCommand<OmpContextFile>('save_context_file', {
+    kind,
+    scope,
+    content,
+    cwd: cwd || null,
+    baseRevision: baseRevision || null,
+  })
+}
+
+/* ---------- 上下文文件备份（秒级快照，可预览与回滚） ---------- */
+
+/** 备份列表，按时间倒序（只含秒级快照，不含按天命名的旧备份） */
+export function listContextBackups(
+  kind: OmpContextFile['kind'],
+  scope: OmpContextFile['scope'],
+  cwd?: string,
+): Promise<ContextBackupEntry[]> {
+  return invokeCommand<ContextBackupEntry[]>('list_context_backups', {
+    kind,
+    scope,
+    cwd: cwd || null,
+  })
+}
+
+/** 读一份备份的内容（预览） */
+export function readContextBackup(
+  kind: OmpContextFile['kind'],
+  scope: OmpContextFile['scope'],
+  backup: string,
+  cwd?: string,
+): Promise<string> {
+  return invokeCommand<string>('read_context_backup', { kind, scope, backup, cwd: cwd || null })
+}
+
+/** 回滚到指定备份（回滚前会自动把当前内容再存一份） */
+export function restoreContextBackup(
+  kind: OmpContextFile['kind'],
+  scope: OmpContextFile['scope'],
+  backup: string,
+  cwd?: string,
+): Promise<OmpContextFile> {
+  return invokeCommand<OmpContextFile>('restore_context_backup', {
+    kind,
+    scope,
+    backup,
+    cwd: cwd || null,
+  })
+}
+
+/** 写盘并留一份秒级快照（「点优化先备份」用），返回写盘后的条目（含新指纹） */
+export function snapshotContextFile(
+  kind: OmpContextFile['kind'],
+  scope: OmpContextFile['scope'],
+  content: string,
+  cwd?: string,
+  baseRevision?: string,
+): Promise<OmpContextFile> {
+  return invokeCommand<OmpContextFile>('snapshot_context_file', {
+    kind,
+    scope,
+    content,
+    cwd: cwd || null,
+    baseRevision: baseRevision || null,
+  })
+}
+
+/** 只保留最近 20 份备份，返回删除数量 */
+export function pruneContextBackups(
+  kind: OmpContextFile['kind'],
+  scope: OmpContextFile['scope'],
+  cwd?: string,
+): Promise<number> {
+  return invokeCommand<number>('prune_context_backups', { kind, scope, cwd: cwd || null })
+}
+
+/* ---------- 自进化链路（会话扫描 → 候选 → 蒸馏 → 人工确认 → 写上下文文件） ---------- */
+
+/** 演化状态（开关、上次扫描时间、累计记录与待审阅数） */
+export function evolutionStatus(): Promise<EvolutionStatus> {
+  return invokeCommand<EvolutionStatus>('evolution_status')
+}
+
+/** 扫描 omp 会话文件，返回重复失败的命令候选（阈值：≥3 次 / ≥2 会话 / ≥2 天） */
+export function evolutionScan(): Promise<EvolutionScanResult> {
+  return invokeCommand<EvolutionScanResult>('evolution_scan')
+}
+
+export function evolutionSetEnabled(enabled: boolean): Promise<void> {
+  return invokeCommand<void>('evolution_set_enabled', { enabled })
+}
+
+export function evolutionListSuggestions(): Promise<EvolutionSuggestionsFile> {
+  return invokeCommand<EvolutionSuggestionsFile>('evolution_list_suggestions')
+}
+
+/** 落库蒸馏产物。Rust 侧逐条校验（长度/禁用词/指纹存在/去重），
+ *  返回 `[已保存数, 被丢弃原因]` —— 不合格的那条不会进待审阅列表。
+ *  `cwd` 用于项目级去重：不传时读不到 `<工作区>/.omp/AGENTS.md`，那条校验会失败。 */
+export function evolutionSaveSuggestions(
+  items: EvolutionSuggestion[],
+  cwd?: string,
+): Promise<[number, string[]]> {
+  return invokeCommand<[number, string[]]>('evolution_save_suggestions', {
+    items,
+    cwd: cwd || null,
+  })
+}
+
+/** 把一条建议写入目标上下文文件（带 revision 校验与预算检查）。
+ *  `textOverride` 为用户手动改写后的正文；省略则用建议原文。 */
+export function evolutionApply(
+  id: string,
+  cwd?: string,
+  textOverride?: string,
+): Promise<OmpContextFile> {
+  return invokeCommand<OmpContextFile>('evolution_apply', {
+    id,
+    cwd: cwd || null,
+    textOverride: textOverride || null,
+  })
+}
+
+/** 拒绝一条建议，并把其指纹加入永久黑名单 */
+export function evolutionReject(id: string): Promise<void> {
+  return invokeCommand<void>('evolution_reject', { id })
+}
+
+/** 自动写入开关（默认关；开启会让新会话的常驻指令被自动改动） */
+export function evolutionSetAutoEnabled(enabled: boolean): Promise<void> {
+  return invokeCommand<void>('evolution_set_auto_enabled', { enabled })
+}
+
+/** 自动运行的当日状态：引擎据此决定开机要不要跑一次 */
+export function evolutionAutoState(): Promise<EvolutionAutoState> {
+  return invokeCommand<EvolutionAutoState>('evolution_auto_state')
+}
+
+/** 自动路径的扫描：只看最近 7 天，阈值也更严（5 次 / 3 会话 / 3 天） */
+export function evolutionAutoScan(): Promise<EvolutionScanResult> {
+  return invokeCommand<EvolutionScanResult>('evolution_auto_scan')
+}
+
+/** 自动写入：直接落盘，不等人工确认（单轮最多 3 条） */
+export function evolutionAutoApply(
+  items: EvolutionSuggestion[],
+  cwd?: string,
+): Promise<EvolutionAutoApplyResult> {
+  return invokeCommand<EvolutionAutoApplyResult>('evolution_auto_apply', {
+    items,
+    cwd: cwd || null,
+  })
+}
+
+/** 永久黑名单（指纹 + 最近失败证据） */
+export function evolutionBlocklist(): Promise<EvolutionBlockEntry[]> {
+  return invokeCommand<EvolutionBlockEntry[]>('evolution_blocklist')
+}
+
+/** 拉黑一个指纹：已写入的规则会同时从专属文件移除 */
+export function evolutionBlock(fp: string, cwd?: string): Promise<void> {
+  return invokeCommand<void>('evolution_block', { fp, cwd: cwd || null })
+}
+
+/** 解除拉黑：相关条目回到待审阅 */
+export function evolutionUnblock(fp: string): Promise<void> {
+  return invokeCommand<void>('evolution_unblock', { fp })
+}
+
+/** 物理删除一条建议记录（不拉黑；已写入的规则会一并从文件移除） */
+export function evolutionDeleteSuggestion(id: string, cwd?: string): Promise<void> {
+  return invokeCommand<void>('evolution_delete_suggestion', { id, cwd: cwd || null })
+}
+
+/** 停用一条已写入的规则：从文件移除，记录保留 */
+export function evolutionDisable(id: string, cwd?: string): Promise<void> {
+  return invokeCommand<void>('evolution_disable', { id, cwd: cwd || null })
+}
+
+/** 重新启用一条停用的规则：按原锚点插回 */
+export function evolutionEnable(id: string, cwd?: string): Promise<OmpContextFile> {
+  return invokeCommand<OmpContextFile>('evolution_enable', { id, cwd: cwd || null })
+}
+
+/* ---------- 仓库 git（状态 / 暂存 / 提交 / 分支 / 拉取 / 历史） ---------- */
+
+/** 读工作区 git 快照。不在仓库内或没装 git 都走 isRepository/gitAvailable 空态，不抛错 */
+export function gitStatus(cwd?: string): Promise<GitStatus> {
+  return invokeCommand<GitStatus>('git_status', { cwd: cwd || null })
+}
+
+/** 本地分支列表（当前分支置顶，其余按最近提交时间倒序） */
+export function gitBranches(cwd?: string): Promise<GitBranchEntry[]> {
+  return invokeCommand<GitBranchEntry[]>('git_branches', { cwd: cwd || null })
+}
+
+/** 提交历史分页：skip 为已加载条数 */
+export function gitLog(cwd: string | undefined, skip: number, limit = 50): Promise<GitLogPage> {
+  return invokeCommand<GitLogPage>('git_log', { cwd: cwd || null, skip, limit })
+}
+
+/** 某个提交改了哪些文件。合并提交返回空列表（git 对合并默认不给单边差异） */
+export function gitCommitFiles(cwd: string | undefined, hash: string): Promise<GitCommitFile[]> {
+  return invokeCommand<GitCommitFile[]>('git_commit_files', { cwd: cwd || null, hash })
+}
+
+/** 暂存 / 取消暂存。paths 必须是仓库根相对路径，Rust 侧拒绝绝对路径与 .. 逃逸 */
+export function gitStage(cwd: string | undefined, paths: string[], staged: boolean): Promise<GitCommandOutput> {
+  return invokeCommand<GitCommandOutput>('git_stage', { cwd: cwd || null, paths, staged })
+}
+
+/** 按当前暂存区内容提交（不代为暂存，前端先决定要不要包含未暂存改动） */
+export function gitCommit(cwd: string | undefined, message: string): Promise<GitCommandOutput> {
+  return invokeCommand<GitCommandOutput>('git_commit', { cwd: cwd || null, message })
+}
+
+/** 新建并切到分支；startPoint 省略时从当前 HEAD 起 */
+export function gitCreateBranch(cwd: string | undefined, name: string, startPoint?: string): Promise<GitCommandOutput> {
+  return invokeCommand<GitCommandOutput>('git_create_branch', {
+    cwd: cwd || null,
+    name,
+    startPoint: startPoint || null,
+  })
+}
+
+/** 切换到已有本地分支 */
+export function gitSwitchBranch(cwd: string | undefined, name: string): Promise<GitCommandOutput> {
+  return invokeCommand<GitCommandOutput>('git_switch_branch', { cwd: cwd || null, name })
+}
+
+/** 快进拉取。分叉时 git 会拒绝并把原因带回来（不会偷偷生成 merge commit） */
+export function gitPull(cwd?: string): Promise<GitCommandOutput> {
+  return invokeCommand<GitCommandOutput>('git_pull', { cwd: cwd || null })
+}
+
+/** 推送当前分支；无上游时按 branch.<name>.remote → pushDefault → origin → 唯一远端 解析并 --set-upstream */
+export function gitPush(cwd?: string): Promise<GitCommandOutput> {
+  return invokeCommand<GitCommandOutput>('git_push', { cwd: cwd || null })
+}
+
+/** 会话级 worktree 创建结果（Rust git_worktree_create） */
+export interface SessionWorktreeCreated {
+  /** worktree 绝对路径（会话 --cwd 指向这里） */
+  path: string
+  /** 新建分支名 wt/<时间戳> */
+  branch: string
+  sourceCwd: string
+  baseCommit: string
+}
+
+/**
+ * 为项目创建会话级 worktree（对齐 omp /wt 语义）：
+ * 新建 wt/<时间戳> 分支、检出独立目录（~/.omp/wt 下），原检出目录不动。
+ */
+export function gitWorktreeCreate(cwd?: string): Promise<SessionWorktreeCreated> {
+  return invokeCommand<SessionWorktreeCreated>('git_worktree_create', { cwd: cwd || null })
+}
+
+/** 删除 worktree（路径必须在 ~/.omp/wt 内，Rust 侧强校验） */
+export function gitWorktreeRemove(cwd: string | undefined, path: string): Promise<GitCommandOutput> {
+  return invokeCommand<GitCommandOutput>('git_worktree_remove', { cwd: cwd || null, path })
+}
+
+/** 丢弃改动：untracked=false 还原已跟踪文件到 HEAD，untracked=true 直接删文件 */
+export function gitDiscard(cwd: string | undefined, paths: string[], untracked: boolean): Promise<GitCommandOutput> {
+  return invokeCommand<GitCommandOutput>('git_discard', { cwd: cwd || null, paths, untracked })
+}
+
+/** 单文件 unified diff。section 决定比哪一侧：staged / unstaged / untracked / branch */
+export function gitDiff(cwd: string | undefined, path: string, section: string): Promise<GitDiffResult> {
+  return invokeCommand<GitDiffResult>('git_diff', { cwd: cwd || null, path, section })
+}
+
+/** 本地分支相对上游的差异文件列表（等价于「这个 PR 改了什么」） */
+export function gitBranchChanges(cwd?: string): Promise<GitFileChange[]> {
+  return invokeCommand<GitFileChange[]>('git_branch_changes', { cwd: cwd || null })
+}
+
+/** 删除命令 / 钩子 / 工具（Rust 侧做扫描根目录边界校验） */
+export function deleteResource(path: string, cwd?: string): Promise<void> {
+  return invokeCommand('delete_resource', { path, cwd: cwd || null })
+}
+
+export interface CommandDraft {
+  name: string
+  description: string
+  argumentHint?: string
+  content: string
+  scope?: 'user' | 'project'
+  cwd?: string
+}
+
+/** 新建 / 覆盖斜杠命令：<cfg>/commands/<name>.md */
+export function saveCommand(draft: CommandDraft): Promise<void> {
+  return invokeCommand('save_command', {
+    name: draft.name,
+    description: draft.description,
+    argumentHint: draft.argumentHint ?? '',
+    content: draft.content,
+    scope: draft.scope ?? null,
+    cwd: draft.cwd ?? null,
+  })
+}
+
+export interface HookDraft {
+  hookType: 'pre' | 'post'
+  /** 目标工具名（`*` = 所有工具） */
+  tool: string
+  content: string
+  scope?: 'user' | 'project'
+  cwd?: string
+}
+
+/** 新建 / 覆盖钩子脚本：<cfg>/hooks/<pre|post>/<tool>.sh */
+export function saveHook(draft: HookDraft): Promise<void> {
+  return invokeCommand('save_hook', {
+    hookType: draft.hookType,
+    tool: draft.tool,
+    content: draft.content,
+    scope: draft.scope ?? null,
+    cwd: draft.cwd ?? null,
+  })
+}
+
+export interface ToolDraft {
+  name: string
+  kind: 'json' | 'md' | 'script'
+  description: string
+  content?: string
+  scope?: 'user' | 'project'
+  cwd?: string
+}
+
+/** 新建 / 覆盖自定义工具：<cfg>/tools/<name>.{json,md,ts} */
+export function saveTool(draft: ToolDraft): Promise<void> {
+  return invokeCommand('save_tool', {
+    name: draft.name,
+    kind: draft.kind,
+    description: draft.description,
+    content: draft.content ?? '',
+    scope: draft.scope ?? null,
+    cwd: draft.cwd ?? null,
+  })
+}
+
+/* ---------- 模型连接测试 / 配置导入导出 ---------- */
+
+export function testProviderConnection(baseUrl: string, apiKey?: string): Promise<TestConnectionResult> {
+  return invokeCommand('test_provider_connection', { baseUrl, apiKey: apiKey || undefined })
+}
+
+/** 「拉取模型」：GET {baseUrl}/models 读回供应商真实模型 id 清单（Rust 侧发起，免 CORS） */
+export function listProviderModels(baseUrl: string, apiKey?: string, api?: string): Promise<ProviderModelsResult> {
+  return invokeCommand<ProviderModelsResult>('list_provider_models', {
+    baseUrl,
+    apiKey: apiKey || null,
+    api: api || null,
+  })
+}
+
+export function exportModelsConfig(path: string): Promise<void> {
+  return invokeCommand('export_models_config', { path })
+}
+
+/* ---------- OpenRouter 模型目录（上下文 / 输出 / 能力的真实来源） ---------- */
+
+/**
+ * 按模型 id 批量查询 OpenRouter 目录：供应商 `GET /models` 只回 id 清单，
+ * 上下文长度与能力靠这里补全（拉取模型列表、导入供应商后调用）。
+ */
+export function lookupModelMetadata(ids: string[]): Promise<ModelMetadataResult> {
+  return invokeCommand<ModelMetadataResult>('lookup_model_metadata', { ids })
+}
+
+/** OpenRouter 目录状态；refresh = true 强制重拉（设置页「立即更新」） */
+export function openrouterCatalogStatus(refresh = false): Promise<OpenRouterCatalogStatus> {
+  return invokeCommand<OpenRouterCatalogStatus>('openrouter_catalog_status', { refresh })
+}
+
+/* ---------- 通用配额查询 ---------- */
+
+/** 读取全部配额源配置（落应用私有配置目录，凭据不进 localStorage） */
+export function quotaSourcesGet(): Promise<QuotaSource[]> {
+  return invokeCommand('quota_sources_get')
+}
+
+/** 整体覆盖配额源列表（设置页保存） */
+export function quotaSourcesSet(sources: QuotaSource[]): Promise<void> {
+  return invokeCommand('quota_sources_set', { sources })
+}
+
+/** 「试查询」：拿草稿直接查一次，不落盘（设置页即时验证配置对不对） */
+export function quotaQueryTest(source: QuotaSource): Promise<QuotaSnapshot> {
+  return invokeCommand('quota_query_test', { source })
+}
+
+/** 悬浮球窗口：懒创建，之后仅 show/hide */
+export function floatBallSet(visible: boolean): Promise<void> {
+  return invokeCommand('float_ball_set', { visible })
+}
+
+/** 悬停信息面板：显示 / 收起 / 关闭（✕，含取消固定） */
+export function showFloatPanel(): Promise<void> {
+  return invokeCommand('show_float_panel')
+}
+
+export function hideFloatPanel(): Promise<void> {
+  return invokeCommand('hide_float_panel')
+}
+
+export function closeFloatPanel(): Promise<void> {
+  return invokeCommand('close_float_panel')
+}
+
+/** 切换面板固定态，返回固定后的状态 */
+export function toggleFloatPanelPin(): Promise<boolean> {
+  return invokeCommand<boolean>('toggle_float_panel_pin')
+}
+
+export function floatPanelPinned(): Promise<boolean> {
+  return invokeCommand<boolean>('float_panel_pinned')
+}
+
+/** 球上鼠标离开：通知信息面板延迟收起（经后端广播到面板窗口） */
+export function emitBallLeave(): Promise<void> {
+  return invokeCommand('ball_leave')
+}
+
+/** 最近一次广播的配额（悬浮球/面板挂载立即出数） */
+export function lastQuota<T>(): Promise<T | null> {
+  return invokeCommand<T | null>('last_quota')
+}
+
+/**
+ * 主窗口轮询到最新配额后广播：更新托盘，并推给悬浮球 / 面板两个小窗
+ * （单一数据源，小窗不再各自请求 API）。
+ */
+export function broadcastQuota(payload: unknown): Promise<void> {
+  return invokeCommand('broadcast_quota', { payload })
+}
+
+/** 面板按内容 resize 后重摆位置（贴底时长高的面板要收回屏幕内） */
+export function floatPanelReposition(): Promise<void> {
+  return invokeCommand('float_panel_reposition')
+}
+
+/** 手动刷新全部启用的配额源（悬浮面板刷新按钮）：Rust 侧查询并广播，面板/球/托盘即时更新 */
+export function quotaRefreshAll(): Promise<void> {
+  return invokeCommand('quota_refresh_all')
+}
+
+/** 读取智谱 Coding Plan 可重置额度（zcode.z.ai 的 coding-plan/reset/status） */
+export function zcodeResetStatus(): Promise<ResetStatus> {
+  return invokeCommand<ResetStatus>('zcode_reset_status')
+}
+
+/** 执行一次重置。幂等键由 Rust 生成：同一次操作重发不会二次扣额度。 */
+export function zcodeResetUse(resetType: string, idempotencyKey: string): Promise<ResetResult> {
+  return invokeCommand<ResetResult>('zcode_reset_use', { resetType, idempotencyKey })
+}
+
+/** 生成重置幂等键（一次点击一个键，失败重试时复用同一个） */
+export function zcodeResetIdempotencyKey(): Promise<string> {
+  return invokeCommand<string>('zcode_reset_idempotency_key')
+}
+
+/* ---------- MiniMax 编程套餐：额度重置券 ---------- */
+
+/** 读取 MiniMax 可用重置券（网关的 backend/account/reset_card/list，只含未过期的） */
+export function minimaxResetStatus(): Promise<MinimaxResetStatus> {
+  return invokeCommand<MinimaxResetStatus>('minimax_reset_status')
+}
+
+/**
+ * 消耗一张重置券。
+ *
+ * 传**整张卡**：use 真正回传的幂等键与来源标签（outBizNo / sourceType）
+ * 都是卡自带字段，拆开传容易拿 cardId 冒充幂等键（实测会被服务端回 NOT_FOUND）。
+ * 失败重试复用同一张卡即可：服务端按 outBizNo 去重，重发回 REPLAYED 不二次扣。
+ */
+export function minimaxResetUse(card: MinimaxResetCard): Promise<MinimaxResetResult> {
+  return invokeCommand<MinimaxResetResult>('minimax_reset_use', { card })
+}
+
+/* ---------- MiniMax 编程套餐：积分余额 ---------- */
+
+/**
+ * 读取积分余额与「积分自动消耗」开关。
+ *
+ * 与重置券共用同一套控制台登录态：未登录时 Rust 侧直接报错，
+ * 调用方按「先去登录」处理（面板上有登录入口）。
+ */
+export function minimaxCreditStatus(): Promise<MinimaxCreditStatus> {
+  return invokeCommand<MinimaxCreditStatus>('minimax_credit_status')
+}
+
+/**
+ * 写入「积分自动消耗」开关。返回值是服务端回读值，调用方据此同步 UI，
+ * 写失败时它是旧值，不必再补一次读。
+ */
+export function minimaxCreditSetFallback(enabled: boolean): Promise<MinimaxCreditFallbackResult> {
+  return invokeCommand<MinimaxCreditFallbackResult>('minimax_credit_set_fallback', { enabled })
+}
+
+/**
+ * 发起 z.ai 站 OAuth 授权，返回要在系统浏览器里打开的授权页地址。
+ *
+ * `site` 区分国内版（bigmodel，默认）与国际版（zai）：两个 provider 的 tokenUrl
+ * 相同但签发的 token 不同类，拿国内站的 token 打国际站的业务面会被拒。
+ *
+ * 与 `openLoginCapture` 的分工：后者抓的是「登录态 token」（给重置额度用），
+ * 这里换的是「该账号名下的 zcode-api-key」——系数类活动投放在 billing 平面，
+ * 只有 bigmodel 站的 key 时 billing 平面恒空。
+ */
+export function zaiOauthStart(site?: 'bigmodel' | 'zai'): Promise<ZaiOauthStart> {
+  return invokeCommand<ZaiOauthStart>('zai_oauth_start', { provider: site ?? null })
+}
+
+/**
+ * 查一次授权状态。`done` 时带 apiKey（只回主窗口）与该账号可领取的套餐。
+ * 单次网络抖动被 Rust 侧吞成 `pending`，所以前端按 pending 继续等即可。
+ */
+export function zaiOauthPoll(): Promise<ZaiOauthPollResult> {
+  return invokeCommand<ZaiOauthPollResult>('zai_oauth_poll')
+}
+
+/**
+ * 查当前 z.ai 登录态是否可用（探活 `agent/configs`）。
+ *
+ * ZCode 的 JWT 不带 exp，单看载荷判不出是否失效，所以以「服务端还认不认」为准。
+ * 用于设置页常驻展示认证状态，以及每次启动应用时的检查提醒。
+ */
+export function zaiAuthStatus(): Promise<ZaiAuthStatus> {
+  return invokeCommand<ZaiAuthStatus>('zai_auth_status')
+}
+
+/** 本地 ZCode 套餐通道转发器（127.0.0.1）的端口与令牌；未启动时 reject */
+export function zcodeProxyInfo(): Promise<ZcodeProxyInfo> {
+  return invokeCommand<ZcodeProxyInfo>('zcode_proxy_info')
+}
+
+/* ---------- MiniMax Code 通道的自建 OAuth 登录（设备码流程） ---------- */
+
+/** 发起设备码授权：返回授权页地址与用户码（浏览器里完成授权） */
+export function minimaxCodeLoginStart(region: 'cn' | 'en' = 'cn'): Promise<MinimaxCodeLoginStart> {
+  return invokeCommand<MinimaxCodeLoginStart>('minimax_code_login_start', { region })
+}
+
+/** 轮询一次授权结果：pending / done（凭据已在 Rust 侧落盘）/ failed */
+export function minimaxCodeLoginPoll(): Promise<MinimaxCodeLoginPoll> {
+  return invokeCommand<MinimaxCodeLoginPoll>('minimax_code_login_poll')
+}
+
+/** 登录态只读状态（形态，不含 token 明文） */
+export function minimaxCodeAuthStatus(): Promise<MinimaxCodeAuthStatus> {
+  return invokeCommand<MinimaxCodeAuthStatus>('minimax_code_auth_status')
+}
+
+/** 打开指定供应商的登录窗口，登录后按配置字段自动抓取 token 落盘（token 不回 webview） */
+export function openLoginCapture(providerId: string): Promise<void> {
+  return invokeCommand('open_login_capture', { providerId })
+}
+
+/** 读取登录捕获档案（各供应商的登录页地址与取回字段） */
+export function loginCaptureProfilesGet(): Promise<LoginCaptureProfile[]> {
+  return invokeCommand<LoginCaptureProfile[]>('login_capture_profiles_get')
+}
+
+/** 保存登录捕获档案 */
+export function loginCaptureProfilesSet(profiles: LoginCaptureProfile[]): Promise<void> {
+  return invokeCommand('login_capture_profiles_set', { profiles })
+}
+
+/** 已保存登录凭据的元信息（按供应商；不含 token 值） */
+export function accountTokenStatus(): Promise<Record<string, { source?: string; capturedAt?: string }> | null> {
+  return invokeCommand('account_token_status')
+}
+
+/** 托盘/悬浮球唤起主窗口 */
+export function showMainWindow(): Promise<void> {
+  return invokeCommand('show_main_window')
+}
+
+export function autostartEnabled(): Promise<boolean> {
+  return invokeCommand('autostart_enabled')
+}
+
+export function autostartSet(enable: boolean): Promise<void> {
+  return invokeCommand('autostart_set', { enable })
+}
+
+/* ---------- 网络代理 ---------- */
+
+/** 代理配置：真身在应用私有配置目录（凭据段不进 localStorage），这里读回显 */
+export function proxySettingsGet(): Promise<ProxySettings> {
+  return invokeCommand<ProxySettings>('proxy_settings_get')
+}
+
+/** 保存代理配置：Rust 侧落盘 + 生效（SOCKS 会重建本地桥） */
+export function proxySettingsSet(settings: ProxySettings): Promise<ProxySettings> {
+  return invokeCommand<ProxySettings>('proxy_settings_set', { settings })
+}
+
+/**
+ * 测试代理连通性。传**当前填写的值**而非已保存的配置——测试的意义就是先验证再保存。
+ * SOCKS 由 Rust 复用本地桥同一条握手路径测，不用前端探测。
+ */
+export function proxyTestConnection(settings: ProxySettings): Promise<ProxyTestResult> {
+  return invokeCommand<ProxyTestResult>('proxy_test_connection', { settings })
+}
+
+/**
+ * 重启应用：与托盘「重启」同一条路径（Rust 侧先清场再拉起）。
+ * 代理只在会话进程启动时注入，改完代理必须重启才能让设置真正生效。
+ */
+export function appRestart(): Promise<void> {
+  return invokeCommand('app_restart')
+}
+
+/* ---------- 远程控制 ---------- */
+
+/** 状态快照：设置面板与侧栏入口的唯一数据源。 */
+export function remoteSnapshot(): Promise<RemoteSnapshot> {
+  return invokeCommand<RemoteSnapshot>('remote_snapshot')
+}
+
+/**
+ * 写配置。参数传 `undefined` 表示该项不变——注册码不需要每次都回传，
+ * 留空即保持已存的值。
+ */
+export function remoteUpdateConfig(options: {
+  relayUrl?: string
+  deviceSecret?: string
+  roomTtlDays?: number
+  viewOnly?: boolean
+  /** 注册码编号（哪一把码）。留空 = 走兼容路径逐个比对。 */
+  enrollId?: string
+}): Promise<RemoteSnapshot> {
+  return invokeCommand<RemoteSnapshot>('remote_update_config', {
+    relayUrl: options.relayUrl ?? null,
+    deviceSecret: options.deviceSecret ?? null,
+    roomTtlDays: options.roomTtlDays ?? null,
+    viewOnly: options.viewOnly ?? null,
+    enrollId: options.enrollId ?? null,
+  })
+}
+
+/**
+ * 清掉本机设备密钥，下次连接用注册码重新注册一枚。
+ *
+ * 用于「设备密钥疑似泄露」或「换了中转服务但地址没改」——这两种都会表现为
+ * 「明明配了却连不上」，没有这个出口就只能手删配置文件。
+ */
+export function remoteResetEnrollment(): Promise<RemoteSnapshot> {
+  return invokeCommand<RemoteSnapshot>('remote_reset_enrollment')
+}
+
+export function remoteSetEnabled(enabled: boolean): Promise<RemoteSnapshot> {
+  return invokeCommand<RemoteSnapshot>('remote_set_enabled', { enabled })
+}
+
+/** 换密钥 = 刷新二维码。旧地址立即作废，已连的手机当场断开。 */
+export function remoteRefresh(): Promise<RemoteSnapshot> {
+  return invokeCommand<RemoteSnapshot>('remote_refresh')
+}
+
+/**
+ * 推送会话列表。桌面端渲染层是唯一知道「有哪些会话、叫什么、在不在跑」的地方，
+ * 中转与手机都靠这张表渲染首页 —— 它们都不认识本地会话。
+ */
+export function remotePublishIndex(tabs: RemoteTab[]): Promise<void> {
+  return invokeCommand<void>('remote_publish_index', { tabs })
+}
+
+/**
+ * 切换验证码方式。自定义码非法时后端直接拒绝并给出原因（`reject` 的文案），
+ * 不做静默兜底——静默降级会让用户以为有二次确认而实际没有。
+ */
+export function remoteSetCode(mode: RemoteCodeMode, customCode?: string): Promise<RemoteSnapshot> {
+  return invokeCommand<RemoteSnapshot>('remote_set_code', {
+    mode,
+    customCode: customCode ?? null,
+  })
+}

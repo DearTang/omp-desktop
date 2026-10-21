@@ -1,0 +1,358 @@
+<script setup lang="ts">
+/**
+ * 技能管理：真实清单（项目 .omp/skills、用户 ~/.omp/agent/skills、
+ * 自动习得 managed-skills、.agent[s]/skills），SKILL.md frontmatter 驱动；
+ * 禁用写入 omp config.yml 的 skills.ignoredSkills。
+ */
+import { computed, ref } from 'vue'
+import { useLocale } from '@/composables/useLocale'
+import { MyButton, MyTooltip, confirmDialog, toast } from '@/components/MyUI'
+import type { SkillEntry } from '@/api/omp/types'
+import { deleteSkill, listCapabilities, saveSkill, setSkillEnabled } from '@/api/omp/commands'
+import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
+import { useWorkspaceScopedRefresh } from '@/composables/useWorkspaceScopedRefresh'
+
+const { t } = useLocale()
+const settings = useOmpSettingsStore()
+
+const entries = ref<SkillEntry[]>([])
+const loading = ref(false)
+const saving = ref(false)
+const loadError = ref('')
+const keyword = ref('')
+
+const dialogVisible = ref(false)
+const draft = ref({ name: '', description: '', content: '' })
+
+const filtered = computed(() => {
+  const query = keyword.value.trim().toLowerCase()
+  if (!query) return entries.value
+  return entries.value.filter(
+    (entry) => entry.name.toLowerCase().includes(query) || entry.description.toLowerCase().includes(query),
+  )
+})
+
+function sourceLabel(source: SkillEntry['source']): string {
+  if (source === 'project') return t('omp.capSourceProject')
+  if (source === 'user') return t('omp.capSourceUser')
+  if (source === 'managed') return t('omp.capSourceManaged')
+  return t('omp.capSourceAgents')
+}
+
+/** 用户/自动习得目录下的技能可删除；项目与 .agent 来源只读 */
+const removable = (entry: SkillEntry) => entry.source === 'user' || entry.source === 'managed'
+
+const generation = useWorkspaceScopedRefresh(refresh)
+
+async function refresh() {
+  const current = generation()
+  loading.value = true
+  loadError.value = ''
+  try {
+    const snapshot = await listCapabilities(settings.activeWorkspace || undefined)
+    if (current !== generation()) return // 已被工作区切换后的请求取代，丢弃迟到结果
+    entries.value = snapshot.skills
+  } catch (error) {
+    if (current !== generation()) return
+    loadError.value = error instanceof Error ? error.message : t('omp.capLoadFailed')
+  } finally {
+    if (current !== generation()) return
+    loading.value = false
+  }
+}
+
+function openCreate() {
+  draft.value = { name: '', description: '', content: '' }
+  dialogVisible.value = true
+}
+
+async function confirmSave() {
+  const name = draft.value.name.trim()
+  const description = draft.value.description.trim()
+  if (!name || !description) {
+    toast(t('omp.skillRequired'), { type: 'warning' })
+    return
+  }
+  saving.value = true
+  try {
+    await saveSkill(name, description, draft.value.content)
+    dialogVisible.value = false
+    toast(t('omp.skillSaved'), { type: 'success' })
+    await refresh()
+  } catch (error) {
+    toast(error instanceof Error ? error.message : t('omp.capLoadFailed'), { type: 'error' })
+  } finally {
+    saving.value = false
+  }
+}
+
+async function toggle(entry: SkillEntry, enabled: boolean) {
+  if (saving.value) return
+  saving.value = true
+  try {
+    await setSkillEnabled(entry.name, enabled)
+    // 重新按名字查当前列表再回写：await 期间 refresh() 可能已经换掉了整份数组，
+    // 打在 await 之前捕获的旧对象上等于写进了一个已经不在界面上的对象
+    const target = entries.value.find((item) => item.name === entry.name)
+    if (target) target.disabled = !enabled
+  } catch (error) {
+    toast(error instanceof Error ? error.message : t('omp.capLoadFailed'), { type: 'error' })
+  } finally {
+    saving.value = false
+  }
+}
+
+async function remove(entry: SkillEntry) {
+  const confirmed = await confirmDialog({
+    title: t('omp.skillRemoveTitle'),
+    message: t('omp.skillRemoveConfirm', { name: entry.name }),
+    type: 'warning',
+  })
+  if (!confirmed) return
+  saving.value = true
+  try {
+    // cwd 必须传：后端靠它把项目级技能目录纳入可删除范围，
+    // 否则 source==='project' 的条目永远返回「仅支持删除一级扫描目录下的技能」
+    await deleteSkill(entry.dir, settings.activeWorkspace || undefined)
+    toast(t('omp.skillRemoved'), { type: 'info' })
+    await refresh()
+  } catch (error) {
+    toast(error instanceof Error ? error.message : t('omp.capLoadFailed'), { type: 'error' })
+  } finally {
+    saving.value = false
+  }
+}
+</script>
+
+<template>
+  <div class="cap-panel" :aria-busy="loading || saving">
+    <div class="cap-head">
+      <div class="cap-head-main">
+        <h3 class="cap-title">{{ t('omp.settingsSkills') }}</h3>
+        <span class="cap-count">{{ t('omp.skillInstalled', { n: entries.length }) }}</span>
+      </div>
+      <div class="cap-head-tools">
+        <el-input
+          v-model="keyword"
+          :placeholder="t('omp.capSearchPlaceholder')"
+          :aria-label="t('omp.capSearchPlaceholder')"
+          clearable
+          size="small"
+          class="cap-search"
+        />
+        <MyButton variant="secondary" size="small" :loading="loading" @click="refresh">{{ t('omp.capRefresh') }}</MyButton>
+        <MyButton size="small" @click="openCreate">{{ t('omp.skillNew') }}</MyButton>
+      </div>
+    </div>
+
+    <p v-if="loadError" class="cap-error" role="alert">{{ loadError }}</p>
+
+    <div v-if="!loadError && filtered.length === 0 && !loading" class="cap-empty">
+      <p class="cap-empty-text">{{ t('omp.skillEmpty') }}</p>
+      <MyButton size="small" @click="openCreate">{{ t('omp.skillNew') }}</MyButton>
+    </div>
+
+    <div
+      v-if="!loadError && (loading || filtered.length > 0)"
+      class="cap-list"
+      :aria-busy="loading || saving"
+      v-loading="loading"
+    >
+      <div v-for="entry in filtered" :key="entry.dir" class="cap-row" :class="{ disabled: entry.disabled }">
+        <div class="cap-row-main">
+          <div class="cap-row-title">
+            <span class="cap-name">{{ entry.name }}</span>
+            <el-tag size="small" effect="plain" :type="entry.source === 'project' ? 'warning' : entry.source === 'managed' ? 'info' : 'success'">
+              {{ sourceLabel(entry.source) }}
+            </el-tag>
+            <!-- hide / disable-model-invocation：不进自动匹配但可显式调用 -->
+            <MyTooltip v-if="entry.hidden" :content="t('omp.skillHiddenTip')" placement="top">
+              <el-tag size="small" effect="plain" type="info">{{ t('omp.skillHiddenTag') }}</el-tag>
+            </MyTooltip>
+            <!-- 更低优先级目录存在同名副本：副本被 omp 静默遮蔽 -->
+            <MyTooltip
+              v-if="entry.shadowedBy"
+              :content="t('omp.skillShadowedTip', { sources: entry.shadowedBy })"
+              placement="top"
+            >
+              <el-tag size="small" effect="plain" type="warning">{{ t('omp.skillShadowedTag') }}</el-tag>
+            </MyTooltip>
+          </div>
+          <p class="cap-desc">{{ entry.description || '—' }}</p>
+        </div>
+        <div class="cap-row-actions">
+          <el-switch
+            :model-value="!entry.disabled"
+            :disabled="saving"
+            :aria-label="entry.name"
+            size="small"
+            @change="(value: string | number | boolean) => toggle(entry, Boolean(value))"
+          />
+          <el-button
+            v-if="removable(entry)"
+            size="small"
+            text
+            type="danger"
+            :aria-label="`${t('omp.remove')}: ${entry.name}`"
+            @click="remove(entry)"
+          >{{ t('omp.remove') }}</el-button>
+        </div>
+      </div>
+    </div>
+
+    <el-dialog v-model="dialogVisible" :title="t('omp.skillNew')" width="560px" append-to-body>
+      <el-form label-width="92px">
+        <el-form-item :label="t('omp.skillName')" required>
+          <el-input
+            v-model="draft.name"
+            :aria-label="t('omp.skillName')"
+            :placeholder="t('omp.skillNamePlaceholder')"
+          />
+        </el-form-item>
+        <el-form-item :label="t('omp.skillDesc')" required>
+          <el-input
+            v-model="draft.description"
+            :aria-label="t('omp.skillDesc')"
+            :placeholder="t('omp.skillDescPlaceholder')"
+          />
+        </el-form-item>
+        <el-form-item :label="t('omp.skillContent')">
+          <el-input
+            v-model="draft.content"
+            type="textarea"
+            :rows="8"
+            :aria-label="t('omp.skillContent')"
+            :placeholder="t('omp.skillContentPlaceholder')"
+          />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="dialogVisible = false">{{ t('common.cancel') }}</el-button>
+        <el-button type="primary" @click="confirmSave">{{ t('common.confirm') }}</el-button>
+      </template>
+    </el-dialog>
+  </div>
+</template>
+
+<style scoped lang="scss">
+.cap-panel {
+  display: flex;
+  flex-direction: column;
+  gap: $space-3;
+}
+
+.cap-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $space-3;
+  flex-wrap: wrap;
+}
+
+.cap-head-main {
+  display: flex;
+  align-items: baseline;
+  gap: $space-2;
+}
+
+.cap-title {
+  margin: 0;
+  font-size: $fs-md;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.cap-count {
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+}
+
+.cap-head-tools {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+}
+
+.cap-search {
+  width: 220px;
+}
+
+.cap-error {
+  margin: 0;
+  font-size: $fs-xs;
+  color: var(--danger, #f56c6c);
+}
+
+.cap-empty {
+  padding: $space-8 $space-4;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: $space-3;
+  border: 1px dashed var(--border-subtle);
+  border-radius: $radius-md;
+}
+
+.cap-empty-text {
+  margin: 0;
+  font-size: $fs-sm;
+  color: var(--text-tertiary);
+}
+
+.cap-list {
+  display: flex;
+  flex-direction: column;
+  gap: $space-2;
+  min-height: 60px;
+}
+
+.cap-row {
+  display: flex;
+  align-items: center;
+  gap: $space-3;
+  padding: $space-3;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-md;
+  background: var(--bg-surface);
+
+  &.disabled {
+    opacity: 0.6;
+  }
+}
+
+.cap-row-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.cap-row-title {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  flex-wrap: wrap;
+}
+
+.cap-name {
+  font-size: $fs-sm;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.cap-desc {
+  margin: $space-1 0 0;
+  font-size: $fs-xs;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.cap-row-actions {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: $space-1;
+}
+</style>

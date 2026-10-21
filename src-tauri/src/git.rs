@@ -1,0 +1,2138 @@
+// 仓库 git 操作：状态 / 暂存 / 提交 / 分支 / 拉取 / 历史。
+//
+// 全量 spawn 本机真实 git 可执行文件，不引 libgit2/gix：换来零新增原生编译依赖，
+// 且凭证助手、用户自配 hooks、ssh agent 的行为与用户自己在终端里敲 git 完全一致。
+//
+// 解析一律走 `-z`（NUL 分隔）。不加 -z 时 core.quotePath 默认会把非 ASCII 路径
+// C 引用成八进制转义（`文档.md` → `"\346\226\207..."`），含换行的文件名还会破坏
+// 按行切分；-z 两个问题一起解决。代价是重命名记录的路径占两个 NUL 字段，
+// 且 status 与 numstat 两处的字段顺序相反（见 parse_rename_order 注释）。
+//
+// 所有命令都是阻塞进程 IO，按 crate 约定走 spawn_blocking，不占主线程。
+
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+
+use crate::omp_bin::kill_process_tree;
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+/// 只读命令（status/log/for-each-ref/rev-parse）：大仓库 status 偏慢，给 15s
+const READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// 写命令（add/commit/switch）：会触发 hooks 与 index 锁，给 60s
+const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+/// 拉取：走网络 + 可能触发 pre-merge hook，给 5min
+const NETWORK_TIMEOUT: Duration = Duration::from_secs(300);
+/// 推送：pre-push hook 可能跑完整测试流水线，10min 才不算误杀
+const PUSH_TIMEOUT: Duration = Duration::from_secs(600);
+/// stdout 采集上限。status 在超大仓库可能上百 MB，截断比撑爆内存合理
+const MAX_STDOUT_BYTES: usize = 8 * 1024 * 1024;
+/// 单个 diff 正文回给前端的行数上限：超出只给头部并标记 truncated
+const MAX_DIFF_LINES: usize = 2000;
+/// 统计未跟踪文件行数的单文件读取上限
+const UNTRACKED_STAT_MAX_BYTES: usize = 1024 * 1024;
+/// 统计未跟踪行数的总预算与文件数上限：build 目录动辄上万个未跟踪文件
+const UNTRACKED_STAT_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+const UNTRACKED_STAT_MAX_FILES: usize = 2000;
+/// 错误回显上限：git 的报错可能很长，UI 里只给个可读的摘要
+const MAX_STDERR_CHARS: usize = 4000;
+/// 单次历史分页上限
+const MAX_LOG_LIMIT: usize = 200;
+
+/// 会被 git 从父进程环境继承的「当前仓库」变量。
+/// 应用自身不带这些，但 omp 会话/pre-push hook 可能经由进程环境把它们注入回来，
+/// 一旦残留就会串仓：在 A 仓库面板里执行 git 却落在 B 仓库上。
+const GIT_LOCAL_ENV_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_GRAFT_FILE",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_IMPLICIT_WORK_TREE",
+];
+
+/// merge/rebase/cherry-pick 进行中的标记位。
+/// 不靠 `git status` 的文案判断：这些提示语在各 git 版本上措辞并不一致。
+const OPERATION_MARKERS: &[(&str, &str)] = &[
+    ("MERGE_HEAD", "merge"),
+    ("CHERRY_PICK_HEAD", "cherry-pick"),
+    ("REVERT_HEAD", "revert"),
+    ("REBASE_HEAD", "rebase"),
+    ("BISECT_LOG", "bisect"),
+    ("rebase-merge", "rebase"),
+    ("rebase-apply", "rebase"),
+];
+
+// ---------------------------------------------------------------- 数据结构
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitFileChange {
+    /// 仓库根相对路径（与 `status -z` 输出一致）
+    pub path: String,
+    /// 重命名的原路径
+    pub original_path: Option<String>,
+    /// modified | added | deleted | renamed
+    pub kind: String,
+    /// staged | unstaged | untracked | conflicted
+    pub section: String,
+    pub added: i64,
+    pub removed: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitStatus {
+    /// 工作区所在目录不是 git 仓库（不是错误，是正常空态）
+    pub is_repository: bool,
+    /// 本机找不到 git 可执行文件
+    pub git_available: bool,
+    pub repo_root: String,
+    /// None = detached HEAD
+    pub branch: Option<String>,
+    pub upstream: Option<String>,
+    pub detached: bool,
+    pub ahead: i64,
+    pub behind: i64,
+    /// merge/rebase/cherry-pick 等进行中（有未完成的仓库状态时禁止切分支）
+    pub operation: Option<String>,
+    /// 未配置 user.name / user.email，提交必失败，提前告诉前端
+    pub identity_configured: bool,
+    pub changes: Vec<GitFileChange>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitBranchEntry {
+    pub name: String,
+    pub is_current: bool,
+    pub upstream: Option<String>,
+    pub commit: Option<String>,
+    pub timestamp: Option<i64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitLogEntry {
+    pub hash: String,
+    pub short: String,
+    pub author: String,
+    pub author_email: String,
+    /// author 时间（epoch 秒）
+    pub timestamp: i64,
+    /// 提交人（committer）：与 author 可能不同（rebase / cherry-pick 会改）
+    pub committer: String,
+    pub committer_timestamp: i64,
+    pub subject: String,
+    /// 正文（不含首行）；可能多行
+    pub body: String,
+    /// `HEAD -> main` / `tag: v1.0` 里的引用名
+    pub refs: Vec<String>,
+    /// 父提交 hash：泳道图靠它判断分叉与合并
+    pub parents: Vec<String>,
+}
+
+/// 单个提交改动的文件
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCommitFile {
+    pub path: String,
+    pub added: i64,
+    pub removed: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitLogPage {
+    pub commits: Vec<GitLogEntry>,
+    /// 多取一条判出来的「还有更多」
+    pub has_more: bool,
+}
+
+/// 写操作的统一结果：命令失败不抛错，交前端展示 git 自己的报错
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCommandOutput {
+    pub ok: bool,
+    pub output: String,
+    pub exit_code: Option<i32>,
+}
+
+/// 单文件 diff
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiffResult {
+    pub path: String,
+    /// patch | empty | binary | truncated | unavailable
+    pub availability: String,
+    /// unified diff 正文
+    pub patch: String,
+    pub added: i64,
+    pub removed: i64,
+    /// 解析不出原因时给 UI 一句话说明
+    pub summary: String,
+}
+
+// ---------------------------------------------------------------- 进程执行
+
+struct GitOutput {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    /// 输出超上限被截断：解析结果不可信，调用方必须当失败处理
+    truncated: bool,
+}
+
+fn truncate_chars(value: String, cap: usize) -> String {
+    if value.chars().count() <= cap {
+        return value;
+    }
+    let mut out: String = value.chars().take(cap).collect();
+    out.push('…');
+    out
+}
+
+/// 在 PATH 与常见安装位置里找 git 可执行文件，进程内缓存一次。
+///
+/// 不额外 spawn `git --version` 探测：直接在 PATH 的每个目录里找文件，
+/// 省掉每个候选一次进程创建（最坏 3 次 × 3s 超时）。
+fn resolve_git_binary() -> Option<String> {
+    static CACHE: OnceLock<Option<String>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            if let Some(configured) = std::env::var_os("OMP_DESKTOP_GIT") {
+                let path = PathBuf::from(&configured);
+                if path.is_file() {
+                    return Some(path.to_string_lossy().into_owned());
+                }
+            }
+            if let Some(path_value) = std::env::var_os("PATH") {
+                for directory in std::env::split_paths(&path_value) {
+                    // Windows 上 git 恒为真二进制；POSIX 安装同名无扩展名
+                    for name in ["git.exe", "git"] {
+                        let candidate = directory.join(name);
+                        if candidate.is_file() {
+                            return Some(candidate.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+            }
+            // PATH 里没有（例如 git 装在自定义目录后 PATH 被会话环境覆盖）
+            let mut extras: Vec<PathBuf> = Vec::new();
+            for key in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+                if let Some(base) = std::env::var_os(key) {
+                    let root = PathBuf::from(base).join("Git");
+                    extras.push(root.join("cmd").join("git.exe"));
+                    extras.push(root.join("bin").join("git.exe"));
+                }
+            }
+            extras
+                .into_iter()
+                .find(|candidate| candidate.is_file())
+                .map(|found| found.to_string_lossy().into_owned())
+        })
+        .clone()
+}
+
+fn git_command() -> Result<Command, String> {
+    let binary = resolve_git_binary().ok_or("未找到 git，请先安装 Git for Windows 并加入 PATH")?;
+    let mut command = Command::new(binary);
+    // GUI 进程拉起控制台子进程会闪黑窗，与 spawn_omp 同一口径压制
+    #[cfg(target_os = "windows")]
+    command.creation_flags(0x0800_0000);
+    for name in GIT_LOCAL_ENV_VARS {
+        command.env_remove(name);
+    }
+    // 只读命令别去抢 index 锁，否则会和用户终端里的 git 互相等待
+    command.env("GIT_OPTIONAL_LOCKS", "0");
+    command.env("GIT_PAGER", "cat");
+    command.env("GIT_FLUSH", "1");
+    Ok(command)
+}
+
+/// 读满上限就置位标记并停止累积：让调用方能立刻杀掉仍在写管道的进程，
+/// 否则 read 线程会一直挂在 EOF 上，join 不回来。
+fn read_capped<R: Read>(mut pipe: R, cap: usize, capped: Arc<AtomicBool>) -> (Vec<u8>, bool) {
+    let mut out: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut truncated = false;
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if out.len() + n > cap {
+                    out.extend_from_slice(&buf[..cap.saturating_sub(out.len())]);
+                    truncated = true;
+                    capped.store(true, Ordering::Relaxed);
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+        }
+    }
+    (out, truncated)
+}
+
+fn run_git(args: &[String], cwd: &Path, timeout: Duration) -> Result<GitOutput, String> {
+    if args.is_empty() {
+        return Err("git 命令为空".to_string());
+    }
+    let mut command = git_command()?;
+    let mut child = command
+        .args(args)
+        .current_dir(cwd)
+        // stdin 置空：git 弹用户名/密码时立刻 EOF 失败，而不是挂到超时
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("启动 git 失败：{err}"))?;
+
+    let capped = Arc::new(AtomicBool::new(false));
+    // 必须先起读线程再轮询：管道写满会让子进程阻塞在 write，导致永远等不到退出
+    let stdout_handle = child.stdout.take().map(|pipe| {
+        let flag = Arc::clone(&capped);
+        std::thread::spawn(move || read_capped(pipe, MAX_STDOUT_BYTES, flag))
+    });
+    let stderr_handle = child.stderr.take().map(|pipe| {
+        let flag = Arc::clone(&capped);
+        std::thread::spawn(move || read_capped(pipe, MAX_STDOUT_BYTES, flag))
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if capped.load(Ordering::Relaxed) {
+            kill_process_tree(&mut child);
+            return Err(format!("git 输出超过 {} MB 上限，已终止", MAX_STDOUT_BYTES / 1024 / 1024));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    // 树杀：git 可能已经 fork 出 gpg / ssh / hook 子进程
+                    kill_process_tree(&mut child);
+                    return Err(format!("git 命令超时（超过 {} 秒），已终止", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            Err(err) => return Err(format!("等待 git 命令失败：{err}")),
+        }
+    };
+
+    let (stdout, out_truncated) = stdout_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_else(|| (Vec::new(), false));
+    let (stderr, err_truncated) = stderr_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_else(|| (Vec::new(), false));
+
+    Ok(GitOutput {
+        code: status.code(),
+        // git 的路径与提交信息在 Windows 上也走 UTF-8（-z 不做引号转义）
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: truncate_chars(
+            String::from_utf8_lossy(&stderr).into_owned().trim().to_string(),
+            MAX_STDERR_CHARS,
+        ),
+        truncated: out_truncated || err_truncated,
+    })
+}
+
+/// 成功时拿 stdout；失败时把 git 自己的报错带上——它们的信息量远高于自造文案
+fn run_git_text(args: &[String], cwd: &Path, timeout: Duration) -> Result<String, String> {
+    let output = run_git(args, cwd, timeout)?;
+    // 截断的输出不能拿去解析：status 少一半记录 = 面板谎报「工作区干净」
+    if output.truncated {
+        return Err("git 输出超出上限，结果不完整".to_string());
+    }
+    if output.code == Some(0) {
+        return Ok(output.stdout);
+    }
+    Err(git_failure(args, &output))
+}
+
+fn git_failure(args: &[String], output: &GitOutput) -> String {
+    let command = args.join(" ");
+    if !output.stderr.is_empty() {
+        return output.stderr.clone();
+    }
+    match output.code {
+        Some(code) => format!("`git {command}` 退出码 {code}"),
+        None => format!("`git {command}` 被信号中断"),
+    }
+}
+
+/// 写操作结果：失败也返回 Ok，把 git 报错原样交给前端展示
+fn run_git_mutation(args: &[String], cwd: &Path, timeout: Duration) -> Result<GitCommandOutput, String> {
+    log::info!("git 命令：{}（cwd={}）", args.join(" "), cwd.display());
+    match run_git(args, cwd, timeout) {
+        Ok(output) => {
+            let mut ok = output.code == Some(0);
+            let text = if output.truncated {
+                ok = false;
+                format!(
+                    "git 输出超过 {} MB 上限，结果可能不完整",
+                    MAX_STDOUT_BYTES / 1024 / 1024
+                )
+            } else if output.stdout.trim().is_empty() {
+                output.stderr.clone()
+            } else {
+                let mut text = output.stdout.trim().to_string();
+                if !output.stderr.is_empty() {
+                    text.push('\n');
+                    text.push_str(&output.stderr);
+                }
+                text
+            };
+            if !ok {
+                log::warn!("git 命令失败：{} exit={:?}", args.join(" "), output.code);
+            }
+            Ok(GitCommandOutput {
+                ok,
+                output: truncate_chars(text, MAX_STDERR_CHARS),
+                exit_code: output.code,
+            })
+        }
+        Err(err) => Ok(GitCommandOutput {
+            ok: false,
+            output: err,
+            exit_code: None,
+        }),
+    }
+}
+
+// ---------------------------------------------------------------- 仓库定位
+
+fn args_of(values: &[&str]) -> Vec<String> {
+    values.iter().map(|value| value.to_string()).collect()
+}
+
+/// 工作区路径校验：必须是非空**绝对**路径且为已存在目录。
+/// 与 context_files::project_root 同一口径——Tauri 命令参数对前端不可信。
+fn project_root(cwd: Option<&str>) -> Result<PathBuf, String> {
+    let cwd = cwd
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or("请先打开一个项目")?;
+    let path = PathBuf::from(cwd);
+    if !path.is_absolute() {
+        return Err(format!("工作区必须是绝对路径：{cwd}"));
+    }
+    if !path.is_dir() {
+        return Err(format!("工作区目录不存在或不可访问：{cwd}"));
+    }
+    Ok(path)
+}
+
+struct RepoLocation {
+    root: PathBuf,
+    git_dir: PathBuf,
+}
+
+fn locate_repo(cwd: &Path) -> Result<RepoLocation, String> {
+    let output = run_git(
+        &args_of(&["rev-parse", "--show-toplevel", "--absolute-git-dir"]),
+        cwd,
+        READ_TIMEOUT,
+    )?;
+    if output.code != Some(0) {
+        return Err(git_failure(&args_of(&["rev-parse"]), &output));
+    }
+    let mut lines = output.stdout.lines().filter(|line| !line.trim().is_empty());
+    let root = lines
+        .next()
+        .map(|line| PathBuf::from(line.trim()))
+        .ok_or("无法定位仓库根目录")?;
+    let git_dir = lines
+        .next()
+        .map(|line| PathBuf::from(line.trim()))
+        .ok_or("无法定位 .git 目录")?;
+    Ok(RepoLocation { root, git_dir })
+}
+
+fn empty_status(cwd: &Path, git_available: bool, is_repository: bool) -> GitStatus {
+    GitStatus {
+        is_repository,
+        git_available,
+        repo_root: cwd.to_string_lossy().into_owned(),
+        branch: None,
+        upstream: None,
+        detached: false,
+        ahead: 0,
+        behind: 0,
+        operation: None,
+        identity_configured: false,
+        changes: Vec::new(),
+    }
+}
+
+// ---------------------------------------------------------------- 解析
+
+/// 取第 n 个空格之后的内容（路径本身可能含空格，不能按空白切）
+fn tail_after_spaces(value: &str, spaces: usize) -> Option<&str> {
+    let mut seen = 0usize;
+    for (index, byte) in value.bytes().enumerate() {
+        if byte == b' ' {
+            seen += 1;
+            if seen == spaces {
+                return Some(&value[index + 1..]);
+            }
+        }
+    }
+    None
+}
+
+struct RawEntry {
+    /// porcelain v2 的记录类型：'1' | '2' | 'u' | '?'
+    tag: char,
+    /// 两列状态码，如 "MM" / "R."
+    xy: String,
+    path: String,
+    original_path: Option<String>,
+}
+
+struct RawStatus {
+    branch: Option<String>,
+    detached: bool,
+    upstream: Option<String>,
+    ahead: i64,
+    behind: i64,
+    entries: Vec<RawEntry>,
+}
+
+/// 解析 `git status --porcelain=v2 --branch -z`。
+///
+/// 字段数按记录类型各不相同，写死每种类型「路径之前有几个字段」：
+/// - `1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>` → 7
+/// - `2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>` → 8，且**下一个字段是原路径**
+/// - `u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>` → 9
+/// - `? <path>` → 1
+fn parse_status(raw: &str) -> RawStatus {
+    let mut parsed = RawStatus {
+        branch: None,
+        detached: false,
+        upstream: None,
+        ahead: 0,
+        behind: 0,
+        entries: Vec::new(),
+    };
+    let fields: Vec<&str> = raw.split('\0').collect();
+    let mut index = 0usize;
+    while index < fields.len() {
+        let field = fields[index];
+        index += 1;
+        if field.is_empty() {
+            continue;
+        }
+        if let Some(rest) = field.strip_prefix("# branch.head ") {
+            let name = rest.trim();
+            if name == "(detached)" {
+                parsed.detached = true;
+            } else {
+                parsed.branch = Some(name.to_string());
+            }
+            continue;
+        }
+        if let Some(rest) = field.strip_prefix("# branch.upstream ") {
+            let name = rest.trim();
+            if !name.is_empty() {
+                parsed.upstream = Some(name.to_string());
+            }
+            continue;
+        }
+        if let Some(rest) = field.strip_prefix("# branch.ab ") {
+            let mut parts = rest.split_whitespace();
+            parsed.ahead = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            parsed.behind = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            continue;
+        }
+        if field.starts_with('#') {
+            continue;
+        }
+
+        let Some((tag, rest)) = field.split_once(' ') else {
+            continue;
+        };
+        let Some(tag) = tag.chars().next() else { continue };
+        // XY 是紧跟记录类型之后的定长两列（".M" / "MM" / "R."），
+        // 必须从 rest 取——类型标记本身只有 "1"/"2"/"u"/"?" 一个字符
+        let xy: String = rest.chars().take(2).collect();
+        let spaces = match tag {
+            '1' => 7,
+            '2' => 8,
+            'u' => 9,
+            '?' => 1,
+            _ => continue,
+        };
+        if tag == '?' {
+            parsed.entries.push(RawEntry {
+                tag,
+                xy,
+                path: rest.to_string(),
+                original_path: None,
+            });
+            continue;
+        }
+        let Some(path) = tail_after_spaces(rest, spaces) else {
+            continue;
+        };
+        // parse_rename_order: status 的 2 记录里「新路径在表头、原路径是下一个 NUL 字段」，
+        // 与 numstat 的顺序正好相反（那里是原路径在前）
+        let original_path = if tag == '2' {
+            let next = fields.get(index).copied().unwrap_or("").to_string();
+            index += 1;
+            if next.is_empty() {
+                None
+            } else {
+                Some(next)
+            }
+        } else {
+            None
+        };
+        parsed.entries.push(RawEntry {
+            tag,
+            xy,
+            path: path.to_string(),
+            original_path,
+        });
+    }
+    parsed
+}
+
+/// 解析 `git diff --numstat -z`，返回「路径 → (新增行, 删除行)」。
+///
+/// parse_rename_order: 重命名/复制时第三个字段为空，原路径与新路径各占一个 NUL 字段，
+/// 且**顺序与 status 的 2 记录相反**（这里原路径在前）。二进制文件增删给 `-`，按 0 计。
+fn parse_numstat(raw: &str) -> HashMap<String, (i64, i64)> {
+    let mut stats = HashMap::new();
+    let fields: Vec<&str> = raw.split('\0').collect();
+    let mut index = 0usize;
+    while index < fields.len() {
+        let field = fields[index];
+        index += 1;
+        if field.is_empty() {
+            continue;
+        }
+        let mut parts = field.splitn(3, '\t');
+        let added = parts.next().unwrap_or("");
+        let removed = parts.next().unwrap_or("");
+        let path = parts.next().unwrap_or("");
+        let (key, consumed) = if path.is_empty() {
+            let renamed = fields.get(index + 1).copied().unwrap_or("").to_string();
+            index += 2;
+            (renamed, 2)
+        } else {
+            (path.to_string(), 0)
+        };
+        let _ = consumed;
+        if key.is_empty() {
+            continue;
+        }
+        stats.insert(
+            key,
+            (
+                added.trim().parse::<i64>().unwrap_or(0),
+                removed.trim().parse::<i64>().unwrap_or(0),
+            ),
+        );
+    }
+    stats
+}
+
+fn kind_from_code(code: char) -> &'static str {
+    match code {
+        'A' => "added",
+        'D' => "deleted",
+        'R' | 'C' => "renamed",
+        _ => "modified",
+    }
+}
+
+/// 同一文件可能同时有已暂存与未暂存改动（`MM`），拆成两条分属两个 section
+fn section_kind(entry: &RawEntry) -> Vec<(&'static str, &'static str)> {
+    if entry.tag == '?' {
+        return vec![("untracked", "added")];
+    }
+    if entry.tag == 'u' {
+        return vec![("conflicted", "modified")];
+    }
+    let mut chars = entry.xy.chars();
+    let x = chars.next().unwrap_or('.');
+    let y = chars.next().unwrap_or('.');
+    let mut out = Vec::new();
+    if x != '.' && x != ' ' {
+        out.push(("staged", kind_from_code(x)));
+    }
+    if y != '.' && y != ' ' {
+        out.push(("unstaged", kind_from_code(y)));
+    }
+    out
+}
+
+fn build_changes(raw: &RawStatus, staged_stats: &HashMap<String, (i64, i64)>, unstaged_stats: &HashMap<String, (i64, i64)>) -> Vec<GitFileChange> {
+    let mut changes = Vec::new();
+    for entry in &raw.entries {
+        for (section, kind) in section_kind(entry) {
+            let stats = if section == "staged" {
+                staged_stats.get(&entry.path)
+            } else {
+                unstaged_stats.get(&entry.path)
+            };
+            // 未跟踪文件不进 numstat（没被 Git 比较过），前端按 0 呈现
+            let (added, removed) = stats.copied().unwrap_or((0, 0));
+            changes.push(GitFileChange {
+                path: entry.path.clone(),
+                original_path: entry.original_path.clone(),
+                kind: kind.to_string(),
+                section: section.to_string(),
+                added,
+                removed,
+            });
+        }
+    }
+    changes
+}
+
+/// 解析 `git log --format=%H%x00%h%x00%an%x00%ae%x00%at%x00%cn%x00%ct%x00%s%x00%b%x00%D%x00%P%x1e`。
+/// 记录分隔符用 ASCII GS(0x1e)，字段用 NUL：正常提交信息里两者都不会出现，
+/// 正文里的换行不受影响（换行不是分隔符）。
+fn parse_log(raw: &str) -> Vec<GitLogEntry> {
+    raw.split('\u{1e}')
+        .map(|record| record.trim())
+        .filter(|record| !record.is_empty())
+        .filter_map(|record| {
+            let mut fields = record.split('\0');
+            let mut next = || fields.next().unwrap_or("");
+            let hash = next().trim().to_string();
+            if hash.is_empty() {
+                return None;
+            }
+            // 严格按 --format 的字段顺序取，别跳着读
+            let short = next().trim().to_string();
+            let author = next().trim().to_string();
+            let author_email = next().trim().to_string();
+            let timestamp = next().trim().parse::<i64>().unwrap_or(0);
+            let committer = next().trim().to_string();
+            let committer_timestamp = next().trim().parse::<i64>().unwrap_or(0);
+            let subject = next().to_string();
+            let body = next().trim().to_string();
+            let refs = parse_decorations(next());
+            let parents = next()
+                .split_whitespace()
+                .map(|value| value.to_string())
+                .collect();
+            Some(GitLogEntry {
+                hash,
+                short,
+                author,
+                author_email,
+                timestamp,
+                committer,
+                committer_timestamp,
+                subject,
+                body,
+                refs,
+                parents,
+            })
+        })
+        .collect()
+}
+
+/// `--decorate` 的输出形如 `HEAD -> main, tag: v1.0, origin/main, main`
+fn parse_decorations(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(|item| match item.strip_prefix("HEAD -> ") {
+            Some(target) => target.trim().to_string(),
+            None => match item.strip_prefix("tag: ") {
+                Some(tag) => tag.trim().to_string(),
+                None => item.trim_end_matches(" (HEAD)").trim().to_string(),
+            },
+        })
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
+/// 解析 `git for-each-ref refs/heads --format=a%00b%00c%00d`：字段 NUL 分隔、记录换行分隔。
+/// `for-each-ref` 不会标出当前分支，is_current 由调用方解析 HEAD 后回填。
+fn parse_for_each_ref(raw: &str) -> Vec<GitBranchEntry> {
+    let mut branches: Vec<GitBranchEntry> = raw
+        .split('\n')
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| {
+            let mut fields = line.split('\0');
+            let name = fields.next()?.trim().to_string();
+            if name.is_empty() {
+                return None;
+            }
+            Some(GitBranchEntry {
+                is_current: false,
+                upstream: fields
+                    .next()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(|value| value.to_string()),
+                commit: fields
+                    .next()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(|value| value.to_string()),
+                timestamp: fields.next().and_then(|value| value.trim().parse().ok()),
+                name,
+            })
+        })
+        .collect();
+    branches.sort_by(|left, right| {
+        right
+            .timestamp
+            .unwrap_or(0)
+            .cmp(&left.timestamp.unwrap_or(0))
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    branches
+}
+
+fn parse_current_branch(raw: &str) -> Option<String> {
+    let name = raw.trim();
+    if name.is_empty() || name == "(detached)" {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+/**
+ * 解析一个仓库内的相对路径，并确认它**没有经符号链接跑出仓库**。
+ *
+ * `repo_relative_paths` 只做词法校验（拒绝对路径、拒 `..` 段），而
+ * 词法挡不住链接：仓库里放一个 `secret -> C:\Users\<你>\.ssh\id_rsa`，
+ * 它就是个合法的未跟踪项，`root.join("secret")` 再 `fs::read` 会
+ * **穿过 reparse point 把私钥内容读出来**当 diff 正文显示。
+ *
+ * 做法是 canonicalize 之后做包含性断言——和 `capabilities.rs` 的删除类命令
+ * 同一套约定。`fs::canonicalize` 在 Windows 上会展开 junction/symlink。
+ *
+ * `base` 也要 canonicalize：`git rev-parse --show-toplevel` 给的路径
+ * 在 Windows 上可能是短路径或带 `\\?\` 前缀，与 join 后的结果逐字比会误判。
+ */
+fn resolve_inside_repo(base: &Path, relative: &str) -> Result<PathBuf, String> {
+    let base_real = std::fs::canonicalize(base)
+        .map_err(|err| format!("无法解析仓库根目录：{err}"))?;
+    let target_real = std::fs::canonicalize(base_real.join(relative))
+        .map_err(|err| format!("无法解析文件（可能已被删除）：{err}"))?;
+    if !target_real.starts_with(&base_real) {
+        return Err("文件超出仓库范围（可能是指向仓库外的链接）".to_string());
+    }
+    Ok(target_real)
+}
+
+/// 仓库相对路径校验：拒绝绝对路径与 `..` 逃逸。
+/// `git add -- <path>` 会照单全收，逃出仓库等于把工作区外的文件塞进 index。
+fn repo_relative_paths(paths: &[String]) -> Result<Vec<String>, String> {
+    if paths.is_empty() {
+        return Err("未选择任何文件".to_string());
+    }
+    if paths.len() > 500 {
+        return Err("单次最多操作 500 个文件".to_string());
+    }
+    let mut out: Vec<String> = Vec::with_capacity(paths.len());
+    for path in paths {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('-') {
+            return Err(format!("文件路径不能以 - 开头：{trimmed}"));
+        }
+        if Path::new(trimmed).is_absolute() {
+            return Err(format!("文件路径必须是仓库内相对路径：{trimmed}"));
+        }
+        let normalized = trimmed.replace('\\', "/");
+        if normalized.split('/').any(|segment| segment == "..") {
+            return Err(format!("文件路径不能超出仓库范围：{trimmed}"));
+        }
+        if !out.contains(&normalized) {
+            out.push(normalized);
+        }
+    }
+    if out.is_empty() {
+        return Err("未选择任何文件".to_string());
+    }
+    Ok(out)
+}
+
+/// 分支名预检：只挡住会让 git 把参数当选项解析的情况，
+/// 完整规则交给 `git check-ref-format` 之外的 git 自身报错
+fn check_ref_name(name: &str, label: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label}不能为空"));
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!("{label}不能以 - 开头"));
+    }
+    if trimmed.contains(['\0', '\r', '\n']) {
+        return Err(format!("{label}包含非法控制字符"));
+    }
+    Ok(trimmed.to_string())
+}
+
+// ---------------------------------------------------------------- 命令实现
+
+fn git_status_impl(cwd: Option<String>) -> Result<GitStatus, String> {
+    let workspace = project_root(cwd.as_deref())?;
+    if resolve_git_binary().is_none() {
+        return Ok(empty_status(&workspace, false, false));
+    }
+    let repo = match locate_repo(&workspace) {
+        Ok(repo) => repo,
+        // 不在仓库里是正常空态，不该弹错误提示
+        Err(_) => return Ok(empty_status(&workspace, true, false)),
+    };
+
+    let raw_status = run_git_text(
+        &args_of(&["status", "--porcelain=v2", "--branch", "-z"]),
+        &repo.root,
+        READ_TIMEOUT,
+    )?;
+    let parsed = parse_status(&raw_status);
+
+    // 行数统计失败不该拖垮整份状态：退化成 0 增删
+    let staged_stats = run_git_text(
+        &args_of(&["diff", "--cached", "--numstat", "-z", "--find-renames", "--"]),
+        &repo.root,
+        READ_TIMEOUT,
+    )
+    .map(|raw| parse_numstat(&raw))
+    .unwrap_or_default();
+    let unstaged_stats = run_git_text(
+        &args_of(&["diff", "--numstat", "-z", "--find-renames", "--"]),
+        &repo.root,
+        READ_TIMEOUT,
+    )
+    .map(|raw| parse_numstat(&raw))
+    .unwrap_or_default();
+
+    let identity_configured = run_git_text(
+        &args_of(&["config", "--get", "user.email"]),
+        &repo.root,
+        READ_TIMEOUT,
+    )
+    .map(|value| !value.trim().is_empty())
+    .unwrap_or(false);
+
+    let operation = OPERATION_MARKERS
+        .iter()
+        .find(|(marker, _)| repo.git_dir.join(marker).exists())
+        .map(|(_, label)| (*label).to_string());
+
+    let mut changes = build_changes(&parsed, &staged_stats, &unstaged_stats);
+    // 未跟踪文件没有 numstat 行数，单独读一遍补上，否则整片都是 +0
+    let untracked: Vec<String> = changes
+        .iter()
+        .filter(|change| change.section == "untracked")
+        .map(|change| change.path.clone())
+        .collect();
+    let untracked_lines = count_untracked_lines(&repo.root, &untracked);
+    if !untracked_lines.is_empty() {
+        for change in changes.iter_mut() {
+            if change.section == "untracked" {
+                if let Some(added) = untracked_lines.get(&change.path) {
+                    change.added = *added;
+                }
+            }
+        }
+    }
+
+    Ok(GitStatus {
+        is_repository: true,
+        git_available: true,
+        repo_root: repo.root.to_string_lossy().into_owned(),
+        branch: parsed.branch.clone(),
+        upstream: parsed.upstream.clone(),
+        detached: parsed.detached,
+        ahead: parsed.ahead,
+        behind: parsed.behind,
+        operation,
+        identity_configured,
+        changes,
+    })
+}
+
+#[tauri::command]
+pub async fn git_status(cwd: Option<String>) -> Result<GitStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || git_status_impl(cwd))
+        .await
+        .map_err(|e| format!("读取 git 状态任务异常：{e}"))?
+}
+
+fn git_branches_impl(cwd: Option<String>) -> Result<Vec<GitBranchEntry>, String> {
+    let workspace = project_root(cwd.as_deref())?;
+    let repo = locate_repo(&workspace)?;
+    let raw = run_git_text(
+        &args_of(&[
+            "for-each-ref",
+            "refs/heads",
+            "--format=%(refname:short)%00%(upstream:short)%00%(objectname)%00%(committerdate:unix)",
+        ]),
+        &repo.root,
+        READ_TIMEOUT,
+    )?;
+    let mut branches = parse_for_each_ref(&raw);
+    if let Some(current) = parse_current_branch(
+        &run_git_text(&args_of(&["rev-parse", "--abbrev-ref", "HEAD"]), &repo.root, READ_TIMEOUT)?,
+    ) {
+        for branch in branches.iter_mut() {
+            if branch.name == current {
+                branch.is_current = true;
+            }
+        }
+    }
+    // 当前分支置顶，其余按最近提交时间倒序
+    let current_index = branches.iter().position(|branch| branch.is_current);
+    if let Some(index) = current_index {
+        let entry = branches.remove(index);
+        branches.insert(0, entry);
+    }
+    Ok(branches)
+}
+
+#[tauri::command]
+pub async fn git_branches(cwd: Option<String>) -> Result<Vec<GitBranchEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || git_branches_impl(cwd))
+        .await
+        .map_err(|e| format!("读取 git 分支任务异常：{e}"))?
+}
+
+fn git_log_impl(cwd: Option<String>, skip: Option<usize>, limit: Option<usize>) -> Result<GitLogPage, String> {
+    let workspace = project_root(cwd.as_deref())?;
+    let repo = locate_repo(&workspace)?;
+    let skip = skip.unwrap_or(0);
+    let limit = limit.unwrap_or(50).clamp(1, MAX_LOG_LIMIT);
+    let raw = run_git_text(
+        &args_of(&[
+            "log",
+            // 不用 --all：会把 refs/ 下的内部引用也拉进来
+            "HEAD",
+            "--branches",
+            "--date-order",
+            "--topo-order",
+            &format!("--skip={skip}"),
+            // 多取一条判 has_more，省掉一次 count 往返
+            &format!("--max-count={}", limit + 1),
+            // %b 是正文（可多行）；%P 是父提交列表，泳道图靠它算分叉/合并
+            "--format=%H%x00%h%x00%an%x00%ae%x00%at%x00%cn%x00%ct%x00%s%x00%b%x00%D%x00%P%x1e",
+        ]),
+        &repo.root,
+        READ_TIMEOUT,
+    )?;
+    // 空仓（还没有任何提交）时 git 报错，按「没有历史」而不是错误处理
+    if raw.trim().is_empty() {
+        return Ok(GitLogPage {
+            commits: Vec::new(),
+            has_more: false,
+        });
+    }
+    let mut commits = parse_log(&raw);
+    let has_more = commits.len() > limit;
+    commits.truncate(limit);
+    Ok(GitLogPage { commits, has_more })
+}
+
+#[tauri::command]
+pub async fn git_log(
+    cwd: Option<String>,
+    skip: Option<usize>,
+    limit: Option<usize>,
+) -> Result<GitLogPage, String> {
+    tauri::async_runtime::spawn_blocking(move || git_log_impl(cwd, skip, limit))
+        .await
+        .map_err(|e| format!("读取提交历史任务异常：{e}"))?
+}
+
+fn git_stage_impl(cwd: Option<String>, paths: Vec<String>, staged: bool) -> Result<GitCommandOutput, String> {
+    let workspace = project_root(cwd.as_deref())?;
+    let repo = locate_repo(&workspace)?;
+    let paths = repo_relative_paths(&paths)?;
+    // `--` 之后才是位置参数：路径以 - 开头时不会被 git 当成选项
+    // 取消暂存用 `restore --staged`：只把 index 退回 HEAD，不动工作区内容
+    let mut args = if staged {
+        args_of(&["add", "--"])
+    } else {
+        args_of(&["restore", "--staged", "--"])
+    };
+    args.extend(paths);
+    run_git_mutation(&args, &repo.root, WRITE_TIMEOUT)
+}
+
+#[tauri::command]
+pub async fn git_stage(
+    cwd: Option<String>,
+    paths: Vec<String>,
+    staged: bool,
+) -> Result<GitCommandOutput, String> {
+    tauri::async_runtime::spawn_blocking(move || git_stage_impl(cwd, paths, staged))
+        .await
+        .map_err(|e| format!("git 暂存任务异常：{e}"))?
+}
+
+fn git_commit_impl(cwd: Option<String>, message: String) -> Result<GitCommandOutput, String> {
+    let workspace = project_root(cwd.as_deref())?;
+    let repo = locate_repo(&workspace)?;
+    let message = message.trim();
+    if message.is_empty() {
+        return Err("提交信息不能为空".to_string());
+    }
+    if message.contains('\0') {
+        return Err("提交信息包含非法字符".to_string());
+    }
+    run_git_mutation(
+        &args_of(&["commit", "-m", message]),
+        &repo.root,
+        WRITE_TIMEOUT,
+    )
+}
+
+#[tauri::command]
+pub async fn git_commit(cwd: Option<String>, message: String) -> Result<GitCommandOutput, String> {
+    tauri::async_runtime::spawn_blocking(move || git_commit_impl(cwd, message))
+        .await
+        .map_err(|e| format!("git 提交任务异常：{e}"))?
+}
+
+fn git_create_branch_impl(
+    cwd: Option<String>,
+    name: String,
+    start_point: Option<String>,
+) -> Result<GitCommandOutput, String> {
+    let workspace = project_root(cwd.as_deref())?;
+    let repo = locate_repo(&workspace)?;
+    let name = check_ref_name(&name, "分支名")?;
+    let mut args = vec!["switch".to_string(), "-c".to_string(), name];
+    if let Some(start) = start_point {
+        // 以 - 开头会被 git 当成选项；`--` 之后才是位置参数
+        args.push("--".to_string());
+        args.push(check_ref_name(&start, "起点")?);
+    }
+    run_git_mutation(&args, &repo.root, WRITE_TIMEOUT)
+}
+
+#[tauri::command]
+pub async fn git_create_branch(
+    cwd: Option<String>,
+    name: String,
+    start_point: Option<String>,
+) -> Result<GitCommandOutput, String> {
+    tauri::async_runtime::spawn_blocking(move || git_create_branch_impl(cwd, name, start_point))
+        .await
+        .map_err(|e| format!("git 新建分支任务异常：{e}"))?
+}
+
+fn git_switch_branch_impl(cwd: Option<String>, name: String) -> Result<GitCommandOutput, String> {
+    let workspace = project_root(cwd.as_deref())?;
+    let repo = locate_repo(&workspace)?;
+    let name = check_ref_name(&name, "分支名")?;
+    run_git_mutation(&args_of(&["switch", &name]), &repo.root, WRITE_TIMEOUT)
+}
+
+#[tauri::command]
+pub async fn git_switch_branch(cwd: Option<String>, name: String) -> Result<GitCommandOutput, String> {
+    tauri::async_runtime::spawn_blocking(move || git_switch_branch_impl(cwd, name))
+        .await
+        .map_err(|e| format!("git 切换分支任务异常：{e}"))?
+}
+
+fn git_pull_impl(cwd: Option<String>) -> Result<GitCommandOutput, String> {
+    let workspace = project_root(cwd.as_deref())?;
+    let repo = locate_repo(&workspace)?;
+    // --ff-only：GUI 里的「拉取」不该偷偷生成 merge commit。
+    // 分叉时宁可失败并把 git 的原话报上去，让用户自己决定 rebase 还是 merge。
+    run_git_mutation(
+        &args_of(&["pull", "--ff-only", "--no-rebase"]),
+        &repo.root,
+        NETWORK_TIMEOUT,
+    )
+}
+
+#[tauri::command]
+pub async fn git_pull(cwd: Option<String>) -> Result<GitCommandOutput, String> {
+    tauri::async_runtime::spawn_blocking(move || git_pull_impl(cwd))
+        .await
+        .map_err(|e| format!("git 拉取任务异常：{e}"))?
+}
+
+// ---------------------------------------------------------------- 提交详情
+
+/// 提交 hash 校验：前端参数不可信，`--upload-pack=...` 这类值会被 git 当选项执行。
+/// 这里只放行十六进制短 hash。
+fn check_commit_hash(hash: &str) -> Result<String, String> {
+    let trimmed = hash.trim();
+    if trimmed.len() < 7 || trimmed.len() > 64 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("无效的提交 hash".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn git_commit_files_impl(cwd: Option<String>, hash: String) -> Result<Vec<GitCommitFile>, String> {
+    let workspace = project_root(cwd.as_deref())?;
+    let repo = locate_repo(&workspace)?;
+    let hash = check_commit_hash(&hash)?;
+    let raw = run_git_text(
+        &args_of(&[
+            "diff-tree",
+            "-r",
+            "-z",
+            "--numstat",
+            "--no-commit-id",
+            &hash,
+        ]),
+        &repo.root,
+        READ_TIMEOUT,
+    )?;
+    // 合并提交默认不产出单边差异（-m 会按每个父提交各出一份，重复到没法看），
+    // 这里如实返回空列表，由前端说明是合并提交而不是假装没改动
+    let stats = parse_numstat(&raw);
+    let mut files: Vec<GitCommitFile> = stats
+        .into_iter()
+        .map(|(path, (added, removed))| GitCommitFile { path, added, removed })
+        .collect();
+    files.sort_by(|left, right| {
+        (right.added + right.removed)
+            .cmp(&(left.added + left.removed))
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    Ok(files)
+}
+
+#[tauri::command]
+pub async fn git_commit_files(cwd: Option<String>, hash: String) -> Result<Vec<GitCommitFile>, String> {
+    tauri::async_runtime::spawn_blocking(move || git_commit_files_impl(cwd, hash))
+        .await
+        .map_err(|e| format!("读取提交详情任务异常：{e}"))?
+}
+
+// ---------------------------------------------------------------- diff
+
+/// 统计未跟踪文件的行数。
+///
+/// 未跟踪文件不进 `diff --numstat`（git 还没比较过它们），不给行数的话
+/// 变更列表里一整片都是 +0/-0，扫不出规模。逐文件封顶 + 总预算封顶：
+/// 直接 readFile 全部未跟踪文件会让进程吃下数 GiB（ZCode 在这里翻过车）。
+/// 撞到 NUL 判为二进制直接放弃——数出来的行数没人看。
+fn count_untracked_lines(root: &Path, paths: &[String]) -> HashMap<String, i64> {
+    let mut counts = HashMap::new();
+    let mut budget = UNTRACKED_STAT_TOTAL_BYTES;
+    for path in paths.iter().take(UNTRACKED_STAT_MAX_FILES) {
+        // 目录折叠记录（path 以 / 结尾）没有可读内容
+        if path.ends_with('/') {
+            continue;
+        }
+        if budget == 0 {
+            break;
+        }
+        // 先用 metadata 判大小再读：直接 read 会把整个文件吃进内存，
+        // 一个几百 MB 的未跟踪文件就能把 GUI 进程拖到 OOM（预算形同虚设）
+        // 指向仓库外的链接直接跳过：读它等于把工作区外的文件内容
+        // 当成未跟踪文件内容送进界面（私钥、配置片段都可能）
+        let Ok(target) = resolve_inside_repo(root, path) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::metadata(&target) else {
+            continue;
+        };
+        if meta.len() > UNTRACKED_STAT_MAX_BYTES as u64 {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&target) else {
+            continue;
+        };
+        if bytes.len() > UNTRACKED_STAT_MAX_BYTES || bytes.contains(&0) {
+            continue;
+        }
+        budget = budget.saturating_sub(bytes.len());
+        let text = String::from_utf8_lossy(&bytes);
+        // 文件末尾无换行时 git 的行数语义是「换行符数 + 1」
+        let added = text.matches('\n').count() as i64 + i64::from(!text.is_empty() && !text.ends_with('\n'));
+        counts.insert(path.clone(), added);
+    }
+    counts
+}
+
+/// 未跟踪文件没有 base 版本，`git diff` 给不出 patch，只能手工合成。
+///
+/// 不能用 `git diff --no-index`：Windows 上它会带平台相关的头部，
+/// 而且拿空设备当一侧时行为随版本漂移。统一合成最稳的 unified diff 形态。
+fn synthesize_untracked_patch(path: &str, bytes: &[u8]) -> Result<(String, i64, i64), String> {
+    if bytes.contains(&0) {
+        return Err("二进制文件没有可预览的文本差异".to_string());
+    }
+    if bytes.len() > UNTRACKED_STAT_MAX_BYTES {
+        return Err(format!("文件超过 {} KB，差异过大已省略", UNTRACKED_STAT_MAX_BYTES / 1024));
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let ends_with_newline = text.is_empty() || text.ends_with('\n');
+    let body = if text.is_empty() {
+        Vec::new()
+    } else {
+        text.trim_end_matches('\n').split('\n').map(|line| format!("+{line}")).collect()
+    };
+    let line_count = body.len();
+    let mut patch = vec![
+        "--- /dev/null".to_string(),
+        format!("+++ b/{path}"),
+        format!("@@ -0,0 +1,{line_count} @@"),
+    ];
+    patch.extend(body);
+    if !ends_with_newline {
+        patch.push("\\ No newline at end of file".to_string());
+    }
+    Ok((patch.join("\n"), line_count as i64, 0))
+}
+
+/// 按 hunk 头与 +/- 前缀数行，与 `diff --numstat` 的口径保持一致
+fn count_patch_lines(patch: &str) -> (i64, i64) {
+    let mut added = 0i64;
+    let mut removed = 0i64;
+    for line in patch.lines() {
+        if line.starts_with("@@") {
+            continue;
+        }
+        if line.starts_with('+') && !line.starts_with("+++") {
+            added += 1;
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            removed += 1;
+        }
+    }
+    (added, removed)
+}
+
+fn diff_result(path: &str, patch: String) -> GitDiffResult {
+    let mut lines: Vec<&str> = patch.lines().collect();
+    let truncated = lines.len() > MAX_DIFF_LINES;
+    if truncated {
+        lines.truncate(MAX_DIFF_LINES);
+    }
+    let text = lines.join("\n");
+    let (added, removed) = count_patch_lines(&text);
+    let availability = if text.trim().is_empty() {
+        "empty"
+    } else if truncated {
+        "truncated"
+    } else {
+        "patch"
+    };
+    GitDiffResult {
+        path: path.to_string(),
+        availability: availability.to_string(),
+        summary: if truncated {
+            format!("差异超过 {MAX_DIFF_LINES} 行，仅显示前 {MAX_DIFF_LINES} 行")
+        } else {
+            String::new()
+        },
+        patch: text,
+        added,
+        removed,
+    }
+}
+
+fn git_diff_impl(cwd: Option<String>, path: String, section: String) -> Result<GitDiffResult, String> {
+    let workspace = project_root(cwd.as_deref())?;
+    let repo = locate_repo(&workspace)?;
+    let rel = repo_relative_paths(std::slice::from_ref(&path))?
+        .into_iter()
+        .next()
+        .unwrap_or(path.clone());
+
+    if section == "untracked" {
+        // 词法校验挡不住指向仓库外的符号链接，这里补包含性断言
+        let target = resolve_inside_repo(&repo.root, &rel)?;
+        // 与 count_untracked_lines 同一道闸：先判大小再读，
+        // 否则一个超大未跟踪文件会在合成 patch 之前先撑爆内存
+        let size = std::fs::metadata(&target).map(|meta| meta.len()).unwrap_or(0);
+        if size > UNTRACKED_STAT_MAX_BYTES as u64 {
+            return Ok(GitDiffResult {
+                path: rel,
+                availability: "truncated".to_string(),
+                summary: format!("文件超过 {} KB，差异过大已省略", UNTRACKED_STAT_MAX_BYTES / 1024),
+                patch: String::new(),
+                added: 0,
+                removed: 0,
+            });
+        }
+        let bytes = std::fs::read(&target)
+            .map_err(|err| format!("读取未跟踪文件失败：{err}"))?;
+        let (patch, _, _) = synthesize_untracked_patch(&rel, &bytes)?;
+        return Ok(diff_result(&rel, patch));
+    }
+
+    let mut args = args_of(&["diff", "--no-ext-diff", "--no-color", "--binary", "--find-renames"]);
+    if section == "staged" {
+        args.push("--cached".to_string());
+    } else if section == "branch" {
+        // 分支对比必须三点：只看「自打共同祖先以来」的差异，
+        // 两点写法会把上游新增的提交也算成自己的回退
+        let upstream = git_status_impl(cwd.clone())?
+            .upstream
+            .ok_or("当前分支没有上游分支")?;
+        // upstream 来自 `.git/config` 的 branch.<name>.remote + .merge 拼出来的
+        // 字符串，同样要过 ref 名校验：它落在 `--` **之前**，`--` 挡不住
+        // 一个以 - 开头的选项。分支名过了校验而这里不过，是口径不一致。
+        let upstream = check_ref_name(&upstream, "上游分支")?;
+        args.push(format!("{upstream}...HEAD"));
+    } else if section != "unstaged" {
+        return Err(format!("未知的变更区段：{section}"));
+    }
+    args.push("--".to_string());
+    args.push(rel.clone());
+
+    let output = run_git(&args, &repo.root, READ_TIMEOUT)?;
+    if output.truncated {
+        return Ok(GitDiffResult {
+            path: rel,
+            availability: "truncated".to_string(),
+            summary: "差异输出过大，已省略".to_string(),
+            patch: String::new(),
+            added: 0,
+            removed: 0,
+        });
+    }
+    if output.code != Some(0) {
+        return Err(git_failure(&args, &output));
+    }
+    if output.stdout.contains("GIT binary patch") || output.stdout.contains("Binary files ") {
+        return Ok(GitDiffResult {
+            path: rel,
+            availability: "binary".to_string(),
+            summary: "二进制文件没有可预览的文本差异".to_string(),
+            patch: String::new(),
+            added: 0,
+            removed: 0,
+        });
+    }
+    Ok(diff_result(&rel, output.stdout))
+}
+
+#[tauri::command]
+pub async fn git_diff(
+    cwd: Option<String>,
+    path: String,
+    section: String,
+) -> Result<GitDiffResult, String> {
+    tauri::async_runtime::spawn_blocking(move || git_diff_impl(cwd, path, section))
+        .await
+        .map_err(|e| format!("读取差异任务异常：{e}"))?
+}
+
+fn git_branch_changes_impl(cwd: Option<String>) -> Result<Vec<GitFileChange>, String> {
+    let workspace = project_root(cwd.as_deref())?;
+    let repo = locate_repo(&workspace)?;
+    let upstream = git_status_impl(cwd.clone())?
+        .upstream
+        .ok_or("当前分支没有上游分支")?;
+    // 同上：这条也落在 `--` 之前的参数位，必须过 ref 名校验
+    let upstream = check_ref_name(&upstream, "上游分支")?;
+    let stats = run_git_text(
+        &args_of(&[
+            "diff",
+            "--numstat",
+            "-z",
+            "--find-renames",
+            &format!("{upstream}...HEAD"),
+            "--",
+        ]),
+        &repo.root,
+        READ_TIMEOUT,
+    )
+    .map(|raw| parse_numstat(&raw))
+    .unwrap_or_default();
+    let mut changes: Vec<GitFileChange> = stats
+        .into_iter()
+        .map(|(path, (added, removed))| GitFileChange {
+            path,
+            original_path: None,
+            kind: "modified".to_string(),
+            section: "branch".to_string(),
+            added,
+            removed,
+        })
+        .collect();
+    // 名字/顺序都是 git 给的，前端按增删量降序看重点
+    changes.sort_by(|left, right| {
+        (right.added + right.removed)
+            .cmp(&(left.added + left.removed))
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    Ok(changes)
+}
+
+#[tauri::command]
+pub async fn git_branch_changes(cwd: Option<String>) -> Result<Vec<GitFileChange>, String> {
+    tauri::async_runtime::spawn_blocking(move || git_branch_changes_impl(cwd))
+        .await
+        .map_err(|e| format!("读取分支对比任务异常：{e}"))?
+}
+
+// ---------------------------------------------------------------- 丢弃与推送
+
+fn git_discard_impl(cwd: Option<String>, paths: Vec<String>, untracked: bool) -> Result<GitCommandOutput, String> {
+    let workspace = project_root(cwd.as_deref())?;
+    let repo = locate_repo(&workspace)?;
+    let paths = repo_relative_paths(&paths)?;
+    if !untracked {
+        return run_git_mutation(
+            &{
+                let mut args = args_of(&["restore", "--worktree", "--"]);
+                args.extend(paths);
+                args
+            },
+            &repo.root,
+            WRITE_TIMEOUT,
+        );
+    }
+    // 丢弃未跟踪改动 = 删文件，Rust 侧逐个删：git 没有「丢弃未跟踪」的子命令
+    let mut failed: Vec<String> = Vec::new();
+    for path in &paths {
+        // 目录折叠记录无法直接删，交给 git clean
+        if path.ends_with('/') {
+            let mut args = args_of(&["clean", "-fd", "--", path]);
+            args.truncate(3);
+            args.push(path.clone());
+            let result = run_git_mutation(&args, &repo.root, WRITE_TIMEOUT)?;
+            if !result.ok {
+                failed.push(format!("{path}：{}", result.output));
+            }
+            continue;
+        }
+        let target = repo.root.join(path);
+        // 只删文件本身：目标是符号链接时删的是链接，不会穿透到仓库外
+        if target.is_file() || target.is_symlink() {
+            if let Err(err) = std::fs::remove_file(&target) {
+                failed.push(format!("{path}：{err}"));
+            }
+        } else if target.exists() {
+            failed.push(format!("{path}：目标不是文件"));
+        }
+    }
+    if failed.is_empty() {
+        log::info!("git 丢弃未跟踪文件 {} 个", paths.len());
+        Ok(GitCommandOutput {
+            ok: true,
+            output: String::new(),
+            exit_code: Some(0),
+        })
+    } else {
+        Ok(GitCommandOutput {
+            ok: false,
+            output: failed.join("\n"),
+            exit_code: Some(1),
+        })
+    }
+}
+
+#[tauri::command]
+pub async fn git_discard(
+    cwd: Option<String>,
+    paths: Vec<String>,
+    untracked: bool,
+) -> Result<GitCommandOutput, String> {
+    tauri::async_runtime::spawn_blocking(move || git_discard_impl(cwd, paths, untracked))
+        .await
+        .map_err(|e| format!("git 丢弃改动任务异常：{e}"))?
+}
+
+/// 推送目标解析：`branch.<name>.remote` → `remote.pushDefault` → 名为 origin 的
+/// remote → 仓库里唯一的 remote。都没有就让用户自己配，不要瞎猜。
+fn resolve_push_remote(root: &Path, branch: &str) -> Option<String> {
+    let config = |key: &str| -> Option<String> {
+        let value = run_git_text(&args_of(&["config", "--get", key]), root, READ_TIMEOUT).ok()?;
+        let trimmed = value.trim().to_string();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    };
+    if let Some(remote) = config(&format!("branch.{branch}.remote")) {
+        return Some(remote);
+    }
+    if let Some(remote) = config("remote.pushDefault") {
+        return Some(remote);
+    }
+    let listed = run_git_text(&args_of(&["remote"]), root, READ_TIMEOUT).unwrap_or_default();
+    let remotes: Vec<&str> = listed.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    if remotes.iter().any(|remote| *remote == "origin") {
+        return Some("origin".to_string());
+    }
+    match remotes.as_slice() {
+        [only] => Some((*only).to_string()),
+        _ => None,
+    }
+}
+
+fn git_push_impl(cwd: Option<String>) -> Result<GitCommandOutput, String> {
+    let workspace = project_root(cwd.as_deref())?;
+    let repo = locate_repo(&workspace)?;
+    let status = git_status_impl(cwd.clone())?;
+    let branch = match (status.detached, status.branch.as_deref()) {
+        (false, Some(name)) if !name.is_empty() => name.to_string(),
+        // detached HEAD 没有可推的 ref，硬推等于把用户当诱饵
+        _ => return Err("当前处于游离 HEAD，没有可推送的分支".to_string()),
+    };
+    let args = if status.upstream.is_some() {
+        args_of(&["push"])
+    } else {
+        let remote = resolve_push_remote(&repo.root, &branch)
+            .ok_or("没有上游分支，也找不到可用的远端；请先为该分支设置上游")?;
+        args_of(&["push", "--set-upstream", &remote, &branch])
+    };
+    run_git_mutation(&args, &repo.root, PUSH_TIMEOUT)
+}
+
+#[tauri::command]
+pub async fn git_push(cwd: Option<String>) -> Result<GitCommandOutput, String> {
+    tauri::async_runtime::spawn_blocking(move || git_push_impl(cwd))
+        .await
+        .map_err(|e| format!("git 推送任务异常：{e}"))?
+}
+
+// ---------------------------------------------------------------- 会话级 worktree
+//
+// 对齐 omp 的 /wt 语义（该命令只在 TUI 的 interactive-mode 里有，RPC 模式不可达——
+// 已核对 omp 18.8.6 源码 modes/interactive-mode.ts），桌面端自建：
+// `git worktree add -b wt/<时间戳> <路径>` 把会话隔离进独立工作树，
+// 原检出目录不动。路径落在 omp 管理的 worktree 基目录（~/.omp/wt），
+// 让 `omp worktree list/clear` 也能看见。
+
+/// worktree 基目录：与 omp 的 `getWorktreeDir()` 同源（~/.omp/wt）。
+/// 主目录定位沿用仓库约定（USERPROFILE，非 Windows 回退 HOME，见 plugins.rs / capabilities.rs）。
+fn omp_worktree_base() -> Result<PathBuf, String> {
+    worktree_base_in(std::env::var_os("USERPROFILE"), std::env::var_os("HOME"))
+}
+
+/// 纯函数形态：便于单测直接喂参数，不用改进程级环境变量（影响并行测试的其他线程）。
+/// 空串也算缺失：CMD 的 `set X=` 会留下空值。**先逐个 filter 再 or**——若先 `.or()`
+/// 再 filter，`Some("")` 会短路掉 HOME，回退永远轮不到（回调测试踩过这个顺序坑）。
+fn worktree_base_in(userprofile: Option<std::ffi::OsString>, home: Option<std::ffi::OsString>) -> Result<PathBuf, String> {
+    let home = userprofile
+        .filter(|v| !v.is_empty())
+        .or_else(|| home.filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .ok_or("无法定位用户主目录（USERPROFILE / HOME）")?;
+    Ok(home.join(".omp").join("wt"))
+}
+
+/// 默认分支名：wt/<yyyymmdd-hhmmss>，与 omp `defaultSessionWorktreeBranch` 同口径
+fn session_worktree_branch_name(now: chrono::DateTime<chrono::Local>) -> String {
+    format!("wt/{}", now.format("%Y%m%d-%H%M%S"))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionWorktreeCreated {
+    /// worktree 绝对路径（会话启动的 --cwd 应指向这里）
+    pub path: String,
+    /// 新建分支名
+    pub branch: String,
+    /// 分叉自哪个检出目录
+    pub source_cwd: String,
+    /// 分叉时的 HEAD（提示用）
+    pub base_commit: String,
+}
+
+fn git_worktree_create_impl(cwd: Option<String>) -> Result<SessionWorktreeCreated, String> {
+    let workspace = project_root(cwd.as_deref())?;
+    let repo = locate_repo(&workspace)?;
+    let branch = session_worktree_branch_name(chrono::Local::now());
+    check_ref_name(&branch, "分支名")?;
+
+    // rev-parse HEAD 在空仓库里 exit 128。错误原因可能有多种（git 未安装、超时、
+    // .git 损坏、索引锁……），不能全吞成「没有提交」——那会把用户引去 commit 而不是
+    // 排查仓库。保留原始报错并追加空仓库提示，高频场景可读，其余场景不失真。
+    let base_commit = run_git_text(&args_of(&["rev-parse", "--verify", "HEAD"]), &repo.root, READ_TIMEOUT)
+        .map_err(|e| format!("无法读取 HEAD（若仓库还没有任何提交则无法分叉）：{e}"))?
+        .trim()
+        .to_string();
+
+    // 路径 = ~/.omp/wt/<branch slug>-<主仓库路径 hash>，与 omp 命名规则一致；
+    // 主仓库路径 hash 用同样截断的简单指纹即可——只求唯一性，不求与 omp 逐位相同
+    let slug: String = branch
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    let hash_input = repo.root.to_string_lossy();
+    let hash: u64 = hash_input.bytes().fold(0xcbf29ce484222325u64, |acc, b| {
+        (acc ^ b as u64).wrapping_mul(0x100000001b3)
+    });
+    let base = omp_worktree_base()?;
+    // slug 生成时已把非 [A-Za-z0-9.\-_] 全映射成 '-'，'/' 不可能残留，无需再 replace
+    let worktree_path = base.join(format!("{}-{:016x}", slug, hash));
+    if worktree_path.exists() {
+        return Err(format!("worktree 路径已存在：{}", worktree_path.display()));
+    }
+    std::fs::create_dir_all(&base).map_err(|e| format!("创建 worktree 基目录失败：{e}"))?;
+
+    // worktree add 在源仓库上执行：-b 新建分支，路径与分支名都已本地校验
+    let path_str = worktree_path.to_string_lossy().to_string();
+    let args = args_of(&["worktree", "add", "-b", &branch, &path_str]);
+    let result = run_git_mutation(&args, &repo.root, WRITE_TIMEOUT)?;
+    if !result.ok {
+        return Err(format!("git worktree add 失败：{}", result.output));
+    }
+    Ok(SessionWorktreeCreated {
+        path: worktree_path.to_string_lossy().to_string(),
+        branch,
+        source_cwd: repo.root.to_string_lossy().to_string(),
+        base_commit,
+    })
+}
+
+/// 为当前项目创建会话级 worktree（对齐 omp /wt：新分支 + 独立目录，原检出不动）。
+#[tauri::command]
+pub async fn git_worktree_create(cwd: Option<String>) -> Result<SessionWorktreeCreated, String> {
+    tauri::async_runtime::spawn_blocking(move || git_worktree_create_impl(cwd))
+        .await
+        .map_err(|e| format!("git worktree 创建任务异常：{e}"))?
+}
+
+/// 删除会话级 worktree：`git worktree remove --force <path>` + 分支已推进时保留分支。
+/// 校验只放行 omp worktree 基目录下的路径——防止误删任意目录。
+fn git_worktree_remove_impl(cwd: Option<String>, path: String) -> Result<GitCommandOutput, String> {
+    let workspace = project_root(cwd.as_deref())?;
+    let repo = locate_repo(&workspace)?;
+    let target = PathBuf::from(path.trim());
+    if target.as_os_str().is_empty() {
+        return Err("worktree 路径不能为空".to_string());
+    }
+    let canonical = target.canonicalize().map_err(|e| format!("worktree 路径无效：{e}"))?;
+    let base = omp_worktree_base()?;
+    // 基目录也要 canonicalize 才能与已规范化的 target 比出正确结果（Windows 上会
+    // 带上 \\?\ 前缀与真实大小写）。此前写 `unwrap_or(base)` 静默降级成拿未规范化的
+    // base 去比，一旦基目录不存在，严格断言就变成软检查且只表现为「拒绝删除」——
+    // 这里让异常显式化，原因直接进错误信息。
+    let base_canonical = base
+        .canonicalize()
+        .map_err(|e| format!("worktree 基目录不可用（{}）：{e}", base.display()))?;
+    if !canonical.starts_with(&base_canonical) {
+        return Err(format!(
+            "拒绝删除：{} 不在 omp worktree 基目录（{}）内",
+            canonical.display(),
+            base_canonical.display()
+        ));
+    }
+    let path_str = canonical.to_string_lossy().to_string();
+    // --force：会话结束后残留的未跟踪产物（构建缓存等）不应挡住清理
+    run_git_mutation(&args_of(&["worktree", "remove", "--force", &path_str]), &repo.root, WRITE_TIMEOUT)
+}
+
+/// 删除指定 worktree（路径必须在 ~/.omp/wt 内）；分支是否删除由 git 的分支状态决定由前端另行处理。
+#[tauri::command]
+pub async fn git_worktree_remove(cwd: Option<String>, path: String) -> Result<GitCommandOutput, String> {
+    tauri::async_runtime::spawn_blocking(move || git_worktree_remove_impl(cwd, path))
+        .await
+        .map_err(|e| format!("git worktree 删除任务异常：{e}"))?
+}
+
+
+// ---------------------------------------------------------------- 单测
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 实测样本（`git status --porcelain=v2 --branch -z`）：
+    /// 记录 2 表头是**新**路径，原路径是紧随其后的 NUL 字段
+    fn sample_status() -> String {
+        [
+            "# branch.oid d1456247c4613b537fa395b530a1577188087297",
+            "# branch.head main",
+            "# branch.upstream origin/main",
+            "# branch.ab +2 -1",
+            "1 .M N... 100644 100644 100644 ce01 ce01 a.txt",
+            "2 R. N... 100644 100644 100644 587b 587b R100 renamed 中文.txt",
+            "delete me.txt",
+            "1 A. N... 000000 100644 100644 0000 19d9 staged.txt",
+            "? untracked.txt",
+            "",
+        ]
+        .join("\0")
+    }
+
+    #[test]
+    fn parses_branch_metadata() {
+        let parsed = parse_status(&sample_status());
+        assert_eq!(parsed.branch.as_deref(), Some("main"));
+        assert_eq!(parsed.upstream.as_deref(), Some("origin/main"));
+        // git 原样输出：落后用负数表示（-1 = behind 1）
+        assert_eq!((parsed.ahead, parsed.behind), (2, -1));
+        assert!(!parsed.detached);
+    }
+
+    // ------------------------------------------------------------ 会话级 worktree
+
+    #[test]
+    fn worktree_branch_name_matches_omp_format() {
+        // 与 omp defaultSessionWorktreeBranch 同口径：wt/<yyyymmdd-hhmmss>
+        use chrono::TimeZone;
+        let now = chrono::Local.with_ymd_and_hms(2026, 10, 9, 15, 4, 7).unwrap();
+        assert_eq!(session_worktree_branch_name(now), "wt/20261009-150407");
+    }
+
+    #[test]
+    fn worktree_base_requires_home() {
+        // 基目录定位走 USERPROFILE → HOME 双回退（仓库约定，见 plugins.rs）；
+        // 两者都缺时必须报错而不是落到相对路径。
+        // 直接喂参数调纯函数，**不改进程级环境变量**：set_var/remove_var 影响同进程
+        // 所有线程，而 src/ 下各测试编进同一二进制并行跑，会给别的用例制造 flake。
+        assert!(worktree_base_in(None, None).is_err());
+        // 空串同样算缺失（CMD 里 `set X=` 会留下空值）
+        assert!(worktree_base_in(Some("".into()), None).is_err());
+        // 空串的 USERPROFILE 必须回退到 HOME（此前 .or() 先于 filter 短路，回退轮不到）
+        let fallback = worktree_base_in(Some("".into()), Some("/home/tester".into())).expect("空串应回退 HOME");
+        assert_eq!(fallback, PathBuf::from("/home/tester").join(".omp").join("wt"));
+    }
+
+    #[test]
+    fn worktree_base_prefers_userprofile_then_home() {
+        let from_profile = worktree_base_in(Some("C:\\Users\\tester".into()), Some("/home/tester".into()))
+            .expect("有 USERPROFILE 时应成功");
+        assert_eq!(from_profile, PathBuf::from("C:\\Users\\tester").join(".omp").join("wt"));
+        // 非 Windows（或 USERPROFILE 缺失）回退 HOME
+        let from_home = worktree_base_in(None, Some("/home/tester".into())).expect("回退 HOME 应成功");
+        assert_eq!(from_home, PathBuf::from("/home/tester").join(".omp").join("wt"));
+    }
+
+    #[test]
+    fn parses_all_record_types_with_chinese_paths() {
+        let parsed = parse_status(&sample_status());
+        // -z 不做引号转义：中文路径原样落地
+        let rename = parsed
+            .entries
+            .iter()
+            .find(|entry| entry.tag == '2')
+            .expect("重命名记录");
+        assert_eq!(rename.path, "renamed 中文.txt");
+        assert_eq!(rename.original_path.as_deref(), Some("delete me.txt"));
+        assert_eq!(rename.xy, "R.");
+
+        let untracked = parsed
+            .entries
+            .iter()
+            .find(|entry| entry.tag == '?')
+            .expect("未跟踪记录");
+        assert_eq!(untracked.path, "untracked.txt");
+        assert_eq!(parsed.entries.len(), 4);
+    }
+
+    #[test]
+    fn splits_staged_and_unstaged_of_same_file() {
+        let raw = "1 MM N... 100644 100644 100644 a b both.txt";
+        let parsed = parse_status(raw);
+        let sections = section_kind(&parsed.entries[0]);
+        assert_eq!(sections, vec![("staged", "modified"), ("unstaged", "modified")]);
+    }
+
+    #[test]
+    fn classifies_added_deleted_and_conflicted() {
+        assert_eq!(section_kind(&entry_with("1 A. N... 100644 100644 100644 a b path.txt")), vec![("staged", "added")]);
+        assert_eq!(section_kind(&entry_with("1 .D N... 100644 100644 100644 a b path.txt")), vec![("unstaged", "deleted")]);
+        assert_eq!(section_kind(&entry_with("1 .A N... 100644 100644 100644 a b path.txt")), vec![("unstaged", "added")]);
+        assert_eq!(section_kind(&entry_with("u UU N... 100644 100644 100644 100644 a b c path.txt")), vec![("conflicted", "modified")]);
+        assert_eq!(section_kind(&entry_with("? path.txt")), vec![("untracked", "added")]);
+    }
+
+    /// 走真实解析器取第一条记录：测试辅助不再复刻一遍字段计数逻辑
+    fn entry_with(record: &str) -> RawEntry {
+        parse_status(record).entries.into_iter().next().expect("应解析出记录")
+    }
+
+    #[test]
+    fn detached_head_has_no_branch_name() {
+        let parsed = parse_status("# branch.head (detached)\n");
+        assert!(parsed.detached);
+        assert_eq!(parsed.branch, None);
+    }
+
+    /// 实测样本（`git diff --cached --numstat -z`）：重命名时路径字段为空，
+    /// 原路径与新路径各占一个字段，且**原路径在前**（与 status 的 2 记录相反）
+    #[test]
+    fn parses_numstat_with_renames() {
+        let raw = ["0\t0\t", "delete me.txt", "renamed 中文.txt", "1\t0\tstaged.txt", ""].join("\0");
+        let stats = parse_numstat(&raw);
+        assert_eq!(stats.get("renamed 中文.txt"), Some(&(0, 0)));
+        assert_eq!(stats.get("staged.txt"), Some(&(1, 0)));
+        assert_eq!(stats.len(), 2);
+    }
+
+    #[test]
+    fn treats_binary_dash_counts_as_zero() {
+        let raw = "-\t-\tlogo.png";
+        assert_eq!(parse_numstat(raw).get("logo.png"), Some(&(0, 0)));
+    }
+
+    #[test]
+    fn builds_changes_with_stats_per_section() {
+        let parsed = parse_status(&sample_status());
+        let mut staged = HashMap::new();
+        staged.insert("staged.txt".to_string(), (1, 0));
+        let mut unstaged = HashMap::new();
+        unstaged.insert("a.txt".to_string(), (1, 1));
+        let changes = build_changes(&parsed, &staged, &unstaged);
+        // 4 条：a.txt 未暂存 / renamed(仅暂存) / staged.txt(仅暂存) / untracked.txt
+        assert_eq!(changes.len(), 4);
+        let renamed = changes.iter().find(|item| item.kind == "renamed").unwrap();
+        assert_eq!(renamed.section, "staged");
+        assert_eq!(renamed.original_path.as_deref(), Some("delete me.txt"));
+        let added = changes.iter().find(|item| item.path == "staged.txt").unwrap();
+        assert_eq!((added.section.as_str(), added.added), ("staged", 1));
+        let modified = changes.iter().find(|item| item.path == "a.txt").unwrap();
+        assert_eq!((modified.section.as_str(), modified.removed), ("unstaged", 1));
+        let untracked = changes.iter().find(|item| item.path == "untracked.txt").unwrap();
+        assert_eq!((untracked.section.as_str(), untracked.added), ("untracked", 0));
+    }
+
+    #[test]
+    fn parses_log_records() {
+        // 字段顺序必须与 --format 严格一致：H h an ae at cn ct s b D P
+        let raw = concat!(
+            "abc123\0abc1234\0tester\0t@e.com\01790493573\0tester\01790493600\0",
+            "feat: 初始提交\0第一行正文\n第二行\0HEAD -> main\0def456 abc123\u{1e}\n"
+        );
+        let commits = parse_log(raw);
+        assert_eq!(commits.len(), 1);
+        let entry = &commits[0];
+        assert_eq!(entry.subject, "feat: 初始提交");
+        assert_eq!(entry.refs, vec!["main".to_string()]);
+        assert_eq!(entry.timestamp, 1_790_493_573);
+        assert_eq!(entry.committer_timestamp, 1_790_493_600);
+        assert_eq!(entry.author_email, "t@e.com");
+        // 正文多行不能把记录拆散
+        assert_eq!(entry.body, "第一行正文\n第二行");
+        // 泳道图靠父提交判断分叉与合并
+        assert_eq!(entry.parents, vec!["def456".to_string(), "abc123".to_string()]);
+    }
+
+    #[test]
+    fn log_record_without_body_still_parses() {
+        let raw = concat!(
+            "abc123\0a1\0tester\0t@e.com\01790493573\0tester\01790493573\0",
+            "fix: 空正文\0\0\0\u{1e}\n"
+        );
+        let commits = parse_log(raw);
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].body, "");
+        assert!(commits[0].parents.is_empty());
+    }
+
+    #[test]
+    fn rejects_hashes_git_would_read_as_options() {
+        // 这类值会被 git 当成选项执行，必须在进 git 之前挡住
+        assert!(check_commit_hash("--upload-pack=touch /tmp/pwn").is_err());
+        assert!(check_commit_hash("-x").is_err());
+        assert!(check_commit_hash("abc").is_err());
+        assert!(check_commit_hash("zabc123").is_err());
+        assert!(check_commit_hash(&format!("{}; rm -rf /", "a".repeat(40))).is_err());
+        assert_eq!(check_commit_hash("  abc1234  ").unwrap(), "abc1234");
+    }
+
+    #[test]
+    fn parses_decorations_with_tags_and_remotes() {
+        let refs = parse_decorations("HEAD -> main, tag: v1.0.0, origin/main, main");
+        assert_eq!(
+            refs,
+            vec![
+                "main".to_string(),
+                "v1.0.0".to_string(),
+                "origin/main".to_string(),
+                "main".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_branch_list() {
+        // 用 \u{0} 显式写 NUL：Rust 的 \0 后接数字不会被当成八进制转义，
+        // 但写成 \01790493573 这种形态可读性太差，读者分不清分隔符在哪
+        let raw = concat!(
+            "main\u{0}origin/main\u{0}abc123\u{0}1790493573\n",
+            "feature\u{0}\u{0}def456\u{0}1790490000\n"
+        );
+        let branches = parse_for_each_ref(raw);
+        assert_eq!(branches.len(), 2);
+        assert_eq!(branches[0].timestamp, Some(1_790_493_573));
+        assert_eq!(branches[1].timestamp, Some(1_790_490_000));
+        // 时间倒序：main 最近提交过，排在前面
+        assert_eq!(branches[0].name, "main");
+        assert_eq!(branches[0].upstream.as_deref(), Some("origin/main"));
+        assert_eq!(branches[1].upstream, None);
+    }
+
+    #[test]
+    fn rejects_paths_escaping_the_repo() {
+        assert!(repo_relative_paths(&["../outside.txt".to_string()]).is_err());
+        assert!(repo_relative_paths(&["a/../../b.txt".to_string()]).is_err());
+        assert!(repo_relative_paths(&["C:/Windows/x.txt".to_string()]).is_err());
+        assert!(repo_relative_paths(&["-rf".to_string()]).is_err());
+        assert!(repo_relative_paths(&[]).is_err());
+    }
+
+    #[test]
+    fn accepts_and_dedupes_repo_relative_paths() {
+        let paths = vec![
+            "src/a.ts".to_string(),
+            "src\\b.ts".to_string(),
+            "src/a.ts".to_string(),
+            "  ".to_string(),
+        ];
+        assert_eq!(
+            repo_relative_paths(&paths).unwrap(),
+            vec!["src/a.ts".to_string(), "src/b.ts".to_string()]
+        );
+    }
+
+    #[test]
+    fn rejects_branch_names_git_would_read_as_options() {
+        assert!(check_ref_name("-force", "分支名").is_err());
+        assert!(check_ref_name("  ", "分支名").is_err());
+        assert!(check_ref_name("feat/ok", "分支名").is_ok());
+    }
+
+    #[test]
+    fn synthesizes_untracked_patch() {
+        let (patch, added, removed) = synthesize_untracked_patch("a.txt", b"one\ntwo\n").unwrap();
+        assert_eq!(
+            patch,
+            "--- /dev/null\n+++ b/a.txt\n@@ -0,0 +1,2 @@\n+one\n+two"
+        );
+        assert_eq!((added, removed), (2, 0));
+    }
+
+    #[test]
+    fn untracked_patch_marks_missing_trailing_newline() {
+        let (patch, added, _) = synthesize_untracked_patch("a.txt", b"one").unwrap();
+        assert!(patch.ends_with("\\ No newline at end of file"));
+        assert_eq!(added, 1);
+    }
+
+    #[test]
+    fn untracked_patch_rejects_binary_and_oversized() {
+        assert!(synthesize_untracked_patch("a.bin", b"ok\0bad").is_err());
+        let big = vec![b'a'; UNTRACKED_STAT_MAX_BYTES + 1];
+        assert!(synthesize_untracked_patch("big.txt", &big).is_err());
+    }
+
+    #[test]
+    fn counts_patch_lines_ignoring_headers() {
+        let patch = "--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n-old\n+new\n ctx";
+        assert_eq!(count_patch_lines(patch), (1, 1));
+    }
+
+    #[test]
+    fn diff_result_marks_truncation() {
+        let patch = (0..MAX_DIFF_LINES + 5)
+            .map(|index| format!("+line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let result = diff_result("x.txt", patch);
+        assert_eq!(result.availability, "truncated");
+        assert_eq!(result.patch.lines().count(), MAX_DIFF_LINES);
+        assert!(!result.summary.is_empty());
+    }
+
+    #[test]
+    fn diff_result_reports_empty_for_no_change() {
+        let result = diff_result("x.txt", String::new());
+        assert_eq!(result.availability, "empty");
+        assert_eq!((result.added, result.removed), (0, 0));
+    }
+
+    #[test]
+    fn counts_untracked_lines_within_budget() {
+        let dir = std::env::temp_dir().join(format!("ompdesktop-git-stat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("two.txt"), "a\nb\n").unwrap();
+        std::fs::write(dir.join("no-newline.txt"), "a\nb").unwrap();
+        std::fs::write(dir.join("empty.txt"), "").unwrap();
+        std::fs::write(dir.join("bin.dat"), [0u8, 1, 2]).unwrap();
+
+        let paths = ["two.txt", "no-newline.txt", "empty.txt", "bin.dat", "missing.txt"]
+            .iter()
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>();
+        let counts = count_untracked_lines(&dir, &paths);
+
+        assert_eq!(counts.get("two.txt"), Some(&2));
+        // 末尾无换行：换行符数 + 1
+        assert_eq!(counts.get("no-newline.txt"), Some(&2));
+        // 空文件确实是 0 行，要保留条目：它仍是可暂存/可丢弃的入口
+        assert_eq!(counts.get("empty.txt"), Some(&0));
+        // 二进制与读不到的文件都跳过（数出来的行数没人看）
+        assert_eq!(counts.get("bin.dat"), None);
+        assert_eq!(counts.get("missing.txt"), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 指向仓库外的符号链接不能被读成未跟踪文件内容。
+    ///
+    /// 这是审计发现的越界读：仓库里放一个 `secret -> ~/.ssh/id_rsa`，
+    /// 它是合法的未跟踪项，`root.join("secret")` 再 `fs::read` 会穿过
+    /// reparse point 把私钥内容当 diff 正文显示出来。词法校验挡不住，
+    /// 所以补了 canonicalize 之后的包含性断言。
+    ///
+    /// Windows 上建符号链接要开发者模式或管理员权限，测试环境不一定有；
+    /// 建不出来就只验证正向路径，不让这条测试在普通机器上假红。
+    #[test]
+    fn symlink_escaping_repo_is_not_read() {
+        let dir = std::env::temp_dir().join(format!("omp-symlink-{}", std::process::id()));
+        let outside_dir = std::env::temp_dir().join(format!("omp-symlink-out-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        std::fs::write(dir.join("inside.txt"), "ok\n").unwrap();
+        std::fs::write(outside_dir.join("secret.txt"), "PRIVATE KEY MATERIAL\n").unwrap();
+
+        // 正向：仓库内的普通文件必须照常读得到
+        let inside = resolve_inside_repo(&dir, "inside.txt").unwrap();
+        assert!(inside.ends_with("inside.txt"));
+        assert_eq!(std::fs::read_to_string(&inside).unwrap(), "ok\n");
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside_dir.join("secret.txt"), dir.join("link.txt")).unwrap();
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_file(outside_dir.join("secret.txt"), dir.join("link.txt")).is_err() {
+            eprintln!("跳过符号链接用例：本机没有创建链接的权限");
+            std::fs::remove_dir_all(&dir).ok();
+            std::fs::remove_dir_all(&outside_dir).ok();
+            return;
+        }
+
+        // 越界：链接指向仓库外，必须被拒
+        let escaped = resolve_inside_repo(&dir, "link.txt");
+        assert!(
+            escaped.is_err(),
+            "指向仓库外的链接不该被放行，实际解析到：{escaped:?}"
+        );
+        // count_untracked_lines 走同一道闸：这类文件直接被跳过
+        let counts = count_untracked_lines(&dir, &["link.txt".to_string()]);
+        assert!(counts.is_empty(), "越界链接不该出现在行数统计里：{counts:?}");
+
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&outside_dir).ok();
+    }
+}
