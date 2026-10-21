@@ -2916,6 +2916,10 @@ export default {
     footerVersionHint: 'Click for version and updates',
     /** Footer usage readout and one-click release (process-tree scope) */
     perfDetailHead: 'This app process tree — {n} processes, memory {ws} (commit {commit}):',
+    /** One category row (label / size / n) */
+    perfCategoryRow: '{label} {size} ({n})',
+    /** Separator between detail rows (tooltip renders plain text, so \n collapses) */
+    perfDetailSep: '  ·  ',
     /** Process category breakdown (tooltip) */
     perfCategory: {
       ui: 'Interface',
