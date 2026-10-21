@@ -51,6 +51,9 @@ pnpm-debug.log*
 /*.txt
 /tmp-*
 /scripts/tmp-*
+# 一次性脚本/中间产物（点前缀，临时分析用）
+/.tmp-*
+/scripts/.tmp-*
 
 # CDP 调试用的浏览器 profile（可达数百 MB，且文件名千奇百怪，别让它进 git status）
 /.zcode/
