@@ -294,6 +294,28 @@ describe('失败「已查看」水位线', () => {
 
     expect(isFailureHandled('file-id-1', 2000)).toBe(true)
     // 旧键不再残留（否则同一个失败会被两处记账）
+
+    expect(isFailureHandled('new-1700000000000', 2000)).toBe(false)
+  })
+
+  it('迁移目标已有水位线时：保留目标的水位线，删掉旧键（水位线不倒退）', () => {
+    const session = {
+      onTurnStart: undefined,
+      onTurnEnd: undefined,
+      onExit: undefined,
+      state: { status: { lastErrorStatus: 0 }, lastError: '' },
+      stderrText: '',
+    }
+    attachRunLog(session as unknown as OmpSession, 'new-1700000000000')
+    markFailureHandled('new-1700000000000', 3000)
+    // 目标键已有更新的水位线（用户后来又看过一次）
+    markFailureHandled('file-id-1', 9000)
+
+    rekeyRunLog(session, 'file-id-1')
+
+    // 目标水位线保持 9000，不能被旧键的 3000 覆盖
+    expect(isFailureHandled('file-id-1', 5000)).toBe(true)
+    // 旧键必须删掉：留着就是永久孤儿
     expect(isFailureHandled('new-1700000000000', 2000)).toBe(false)
   })
 

@@ -1,6 +1,6 @@
 {
   "name": "ompdesktop",
-  "version": "1.57.0",
+  "version": "1.58.0",
   "type": "module",
   "description": "OMP Desktop — oh-my-pi（omp）编码代理桌面客户端：Tauri v2 + MyUI 统一设计架构，RPC 模式驱动本地 omp，含多标签会话、工具卡片、PTY 终端与设置中心。",
   "private": true,
@@ -41,7 +41,7 @@
     "dompurify": "^3.2.4",
     "highlight.js": "^11.11.1",
     "markdown-it": "^14.1.0",
-    "myui": "git+https://gitee.com/argustang/my-ui.git#v1.3.0",
+    "myui": "git+https://gitee.com/argustang/my-ui.git#v1.4.0",
     "qrcode": "1.5.4"
   },
   "devDependencies": {

@@ -83,6 +83,7 @@ pub fn setup(app: &App) -> tauri::Result<()> {
             "refresh_quota" => {
                 let _ = app.emit("quota://refresh-requested", ());
             }
+            "export_logs" => crate::log_export::spawn(app.clone()),
             "restart" => crate::restart_app(app),
             "quit" => app.exit(0),
             _ => {}
@@ -272,6 +273,13 @@ fn build_menu<M: Manager<R>, R: tauri::Runtime>(
             None::<&str>,
         )?));
     }
+    kinds.push(MenuItemKind::MenuItem(MenuItem::with_id(
+        app,
+        "export_logs",
+        "导出日志",
+        true,
+        None::<&str>,
+    )?));
     kinds.push(MenuItemKind::MenuItem(MenuItem::with_id(
         app,
         "restart",

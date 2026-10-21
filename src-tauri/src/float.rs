@@ -83,26 +83,29 @@ fn compact_style(window: &tauri::WebviewWindow, width: f64, height: f64) {
                 // 不判的话会把 WS_POPUP 之外的样式位（含 WS_VISIBLE）全剥掉，窗口损坏。
                 let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
                 if style == 0 {
+                    // 读样式失败：跳过样式收紧，但下面的 set_size 仍要执行
+                    // （尺寸收紧与样式收紧是两件事，各自有各的失败面）。
                     log::warn!("float: 读取窗口样式失败，跳过样式收紧");
-                    return;
+                } else {
+                    let popup_style = (style | WS_POPUP as isize)
+                        & !(WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX) as isize;
+                    SetWindowLongPtrW(hwnd, GWL_STYLE, popup_style);
+                    // SetWindowPos 返回 FALSE = 帧重算被跳过：WS_CAPTION 残留会让
+                    // set_size 仍被 SM_CXMINTRACK 钳制，整个收紧静默失效。
+                    if SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
+                    ) == 0
+                    {
+                        log::warn!("float: 窗口样式收紧未生效（SetWindowPos 失败）");
+                    }
                 }
-                let popup_style = (style | WS_POPUP as isize)
-                    & !(WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX) as isize;
-                SetWindowLongPtrW(hwnd, GWL_STYLE, popup_style);
-                // SetWindowPos 返回 FALSE = 帧重算被跳过：WS_CAPTION 残留会让
-                // set_size 仍被 SM_CXMINTRACK 钳制，整个收紧静默失效。
-                if SetWindowPos(
-                    hwnd,
-                    std::ptr::null_mut(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
-                ) == 0
-                {
-                    log::warn!("float: 窗口样式收紧未生效（SetWindowPos 失败）");
-                }
+
             }
         }
     }

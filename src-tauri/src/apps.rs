@@ -51,7 +51,10 @@ fn spawn_detached(cmd: &mut Command, what: &str) -> Result<(), String> {
 }
 
 /// 系统文件管理器：目录直接打开；文件在父目录中选中定位。
-fn open_in_file_manager(path: &str) -> Result<(), String> {
+///
+/// `pub(crate)`：托盘「导出日志」打完包要在资源管理器里定位那个 zip，
+/// 复用这里的 `/select` 归一化与坏路径校验，不再写第二份。
+pub(crate) fn open_in_file_manager(path: &str) -> Result<(), String> {
     let target = std::path::Path::new(path);
     // 对话里提到的路径可能并不存在，explorer 对坏路径是静默失败——
     // 这里提前校验，把明确错误还给前端 toast

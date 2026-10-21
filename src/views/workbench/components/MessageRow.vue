@@ -12,7 +12,7 @@ import { useLocale } from '@/composables/useLocale'
 import { MyButton, MyIcon } from '@/components/MyUI'
 import AppImageViewer from '@/components/AppImageViewer.vue'
 import { formatTokenCount } from '@/utils/format'
-import { stripModeDirective } from '@/config/ompPrompts'
+import { stripModeDirective, stripSkillExpansion } from '@/config/ompPrompts'
 import { formatDurationLong, isPlanMessage, type TurnSummary } from '@/services/omp/turn-stats'
 import { useImageSrcs } from '@/composables/useImageSrcs'
 import type { ChatMessage } from '@/services/omp/transcript'
@@ -56,6 +56,13 @@ const props = defineProps<{
 const emit = defineEmits<{ 'plan-run': []; 'plan-adjust': []; 'open-file': [path: string] }>()
 
 const { t } = useLocale()
+
+/**
+ * 用户气泡正文：剥掉模式指令，再剥掉误粘进来的技能展开正文。
+ *
+ * 两者都只影响**展示**：磁盘里的原始正文不动（那是引擎与模型之间的真实记录）。
+ */
+const userText = computed(() => stripSkillExpansion(stripModeDirective(props.message.text)))
 
 /** 本行思考过程展开态（原先是父级的全量 Set，内聚后不再互相影响） */
 const thinkingOpen = ref(false)
@@ -131,7 +138,7 @@ const {
   >
     <span class="user-mark">&gt;</span>
     <div class="user-main">
-      <div class="user-text">{{ stripModeDirective(props.message.text) }}</div>
+      <div class="user-text">{{ userText }}</div>
       <div v-if="messageImageUrls.length" class="user-images">
         <button
           v-for="(url, index) in messageImageUrls"

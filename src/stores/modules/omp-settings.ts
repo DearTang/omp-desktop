@@ -59,7 +59,14 @@ export const PROMPT_HISTORY_LIMIT_MIN = 0
 export const PROMPT_HISTORY_LIMIT_MAX = 200
 export const PROMPT_HISTORY_LIMIT_STEP = 10
 
-/** 记忆相关工具（禁用后映射为 --tools 白名单排除项） */
+/**
+ * 记忆相关工具名。
+ *
+ * 语义是「用户要关记忆」——Rust 端据此给会话的 overlay 写上
+ * `memory.backend: off`，而不是拿这些名字去拼 `--tools` 白名单：
+ * omp 对 RPC 宿主默认 `memory.backend: off`，记忆工具压根不注册，
+ * 白名单里写上它们会让会话启动即退。
+ */
 const MEMORY_TOOLS = ['memory_edit', 'recall', 'reflect', 'retain']
 
 /** omp models.yml 允许的线协议（api 字段） */
@@ -348,7 +355,12 @@ export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
     resolvedModel(state): string {
       return state.activeSelector || state.defaultModel
     },
-    /** 禁用记忆时聚合出的工具排除清单（映射为 --tools 白名单） */
+    /**
+     * 禁用记忆时的工具排除清单。
+     *
+     * 语义是「关掉记忆子系统」：Rust 端据此给会话 overlay 写
+     * `memory.backend: off`（见 agent.rs），不再拼 `--tools` 白名单。
+     */
     disabledTools(state): string[] {
       return state.memoryToolsDisabled ? [...MEMORY_TOOLS] : []
     },

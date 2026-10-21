@@ -133,3 +133,61 @@ describe('斜杠命令面板高度收敛（不被顶部横栏压住）', () => {
     tight.wrapper.unmount()
   })
 })
+
+/**
+ * 光标锚定：token 取**光标前**的最后一段 `/命令名`，不再要求整段草稿就是一个命令。
+ * 回归原因：旧实现用 `^\/(\S*)$` 锚整个草稿，先写好问题再回到开头补 `/` 时
+ * 草稿里有空格/换行，菜单永远不出现。
+ */
+describe('斜杠补全以光标为锚点', () => {
+  const list = [command('compact', 'builtin'), command('skill:alpha', 'skill')]
+  const commands = ref(list)
+
+  /** 草稿 + 光标位置；光标缺省 = 末尾（老行为） */
+  function at(draftText: string, caret?: number) {
+    const draft = ref(draftText)
+    const cursor = ref<number | null>(caret ?? null)
+    const state = useSlashCommands(draft, commands, cursor)
+    return { draft, cursor, state }
+  }
+
+  it('光标停在草稿中间的行首 / 时出菜单', () => {
+    const { state } = at('/\n这个问题帮我看看', 1)
+    expect(state.visible.value).toBe(true)
+    expect(state.matches.value.map((item) => item.name)).toEqual(['compact', 'skill:alpha'])
+  })
+
+  it('多行草稿里在第二行起 / 也能命中', () => {
+    // 光标停在 /com| 之后：查询是 "com"，只有 compact 命中
+    const { state } = at('先看这个问题\n/com', 11)
+    expect(state.visible.value).toBe(true)
+    expect(state.matches.value.map((item) => item.name)).toEqual(['compact'])
+  })
+
+  it('光标在命令之后（命令已完整、光标移到行尾正文）时不出菜单', () => {
+    const { state } = at('/compact 这段说明', 17)
+    expect(state.visible.value).toBe(false)
+  })
+
+  it('接受补全只替换命令片段，草稿其余部分保留，并给出新光标位置', () => {
+    const { draft, state } = at('/com\n后面这段话要留着', 4)
+    state.accept(0)
+    expect(draft.value).toBe('/compact \n后面这段话要留着')
+    expect(state.caretAfterAccept.value).toBe('/compact '.length)
+    // 接受后菜单保持关闭
+    expect(state.visible.value).toBe(false)
+  })
+
+  it('路径里的斜杠不当作命令（前导必须是行首或空白）', () => {
+    const { state } = at('see api/govern/retry', 20)
+    expect(state.visible.value).toBe(false)
+  })
+
+  it('未传光标时退化为草稿末尾（老调用方行为不变）', () => {
+    const draft = ref('/com')
+    const state = useSlashCommands(draft, ref(list))
+    expect(state.visible.value).toBe(true)
+    state.accept(0)
+    expect(draft.value).toBe('/compact ')
+  })
+})

@@ -142,7 +142,7 @@ const runningCountByProject = computed(() => {
 })
 
 /** 折叠分组的预览条数：两种视图共用（分组视图按组、时间视图按整体） */
-const GROUP_PREVIEW = 8
+const GROUP_PREVIEW = 6
 
 /**
  * 应用标识（public/favicon.svg，index.html 的站点图标同一份）。
@@ -186,10 +186,13 @@ const allGroupsCollapsed = computed(
 
 /** 作用于 visibleGroups：用户此刻真正看到的那一份，已按持久化顺序排好 */
 function toggleAllGroups(): void {
+  const collapse = !allGroupsCollapsed.value
   projectsStore.setGroupsCollapsed(
     visibleGroups.value.map((group) => group.cwd),
-    !allGroupsCollapsed.value,
+    collapse,
   )
+  // 收起即结束该组的「显示更多」临时视图，否则再展开还是全量（见 expandedGroups 注释）
+  if (collapse) clearGroupExpand(visibleGroups.value.map((group) => group.cwd))
 }
 
 /** 拖动项目：只重排可见项目，其余（归档 / 无会话）留在原位 */
@@ -202,8 +205,12 @@ function onProjectReorder(items: Array<{ cwd: string }>): void {
 const expandedGroups = ref(new Set<string>())
 
 /**
- * 展开的分组默认只显示最近 8 条，点「显示更多」看全部；
+ * 分组默认只显示最近 GROUP_PREVIEW 条，点「显示更多」看全部；
  * 批量归档选择态下不截断——不能让可选项藏在「显示更多」后面。
+ *
+ * 这份展开态是**临时视图**，不跨折叠记忆：项目收起时一并清掉，
+ * 再展开回到 GROUP_PREVIEW 条。否则用户点过一次「显示更多」后，
+ * 收起 / 展开（甚至批量收起 / 展开）都会原样铺满全量，看起来像阈值失效。
  */
 function visibleTasksOf<T extends { id: string }>(group: { cwd: string; tasks: T[] }): T[] {
   if (expandedGroups.value.has(group.cwd) || batchCwd.value === group.cwd) return group.tasks
@@ -215,6 +222,21 @@ function toggleGroupExpand(cwd: string): void {
   if (next.has(cwd)) next.delete(cwd)
   else next.add(cwd)
   expandedGroups.value = next
+}
+
+/** 清掉这些分组的展开态（折叠 / 批量收起时调用） */
+function clearGroupExpand(cwds: string[]): void {
+  const hit = cwds.filter((cwd) => expandedGroups.value.has(cwd))
+  if (hit.length === 0) return
+  const next = new Set(expandedGroups.value)
+  for (const cwd of hit) next.delete(cwd)
+  expandedGroups.value = next
+}
+
+/** 组头点击：切换折叠，并在收起时结束该组的「显示更多」 */
+function toggleGroupCollapse(cwd: string): void {
+  projectsStore.toggleGroupCollapsed(cwd)
+  if (projectsStore.isGroupCollapsed(cwd)) clearGroupExpand([cwd])
 }
 
 /** aria-controls 需要稳定且合法的 DOM id；路径先编码，避免盘符/空格进入 id 语义。 */
@@ -548,35 +570,40 @@ const PERF_CATEGORY_LABEL_KEY: Record<AppPerfCategory, string> = {
   userTool: 'omp.perfCategory.userTool',
 }
 /**
- * 页脚占用明细（tooltip）。
+ * 占用明细（悬停气泡）。
  *
- * 四段：总量（工作集 / 提交量）→ 按性质分解 → 树里最大的几个进程。
- * 性质分解是必需的：用户看到 2GB 时会想知道其中多少是自己的界面、多少是引擎在
- * 替他项目跑的语言服务——不分解就只能自己猜。
+ * 三段：总量（工作集 / 提交量）→ 按性质分解 → 树里最大的几个进程，每项一行、
+ * 名称靠左用量靠右。性质分解是必需的：用户看到 2GB 时会想知道其中多少是自己的
+ * 界面、多少是引擎在替他项目跑的语言服务——不分解就只能自己猜。
+ *
+ * 用量一律 formatFileSize（B / KB / MB / GB 自动进位），只把整数的 ".0" 去掉：
+ * 「529.0 MB」读起来像精度噪声，「1.5 GB」的小数却是有效信息。
  */
-const perfDetail = computed(() => {
-  const snapshot = perf.snapshot.value
-  if (!snapshot?.available) return ''
-  const head = t('omp.perfDetailHead', {
-    n: snapshot.processCount,
-    ws: formatFileSize(snapshot.workingSetBytes, 0),
-    commit: formatFileSize(snapshot.commitBytes, 0),
-  })
-  const categories = snapshot.categories.map((item) =>
-    t('omp.perfCategoryRow', {
-      label: t(PERF_CATEGORY_LABEL_KEY[item.category]),
-      size: formatFileSize(item.workingSetBytes, 0),
-      n: item.processCount,
-    }),
-  )
-  const rows = snapshot.top.map(
-    (proc) => `${proc.name} ${formatFileSize(proc.workingSetBytes, 0)}`,
-  )
-  // ElTooltip 的内容按普通文本渲染（white-space:normal），\n 会被折叠：
-  // 多行明细用分隔符接成一段，让换行交给气泡自身宽度。
-  // 分隔符走 i18n：全角空格是中文排版，英文界面下是异体。
-  return [head, ...categories, ...rows].filter(Boolean).join(t('omp.perfDetailSep'))
-})
+function formatUsage(bytes: number): string {
+  return formatFileSize(bytes, 1).replace(/\.0(?= )/, '')
+}
+
+const perfHeadText = computed(() =>
+  t('omp.perfDetailHead', { n: perf.processCount.value }),
+)
+const perfCommitText = computed(() =>
+  t('omp.perfDetailCommit', { commit: formatUsage(perf.commitBytes.value) }),
+)
+const perfCategoryRows = computed(() =>
+  perf.categories.value.map((item) => ({
+    key: item.category,
+    name: `${t(PERF_CATEGORY_LABEL_KEY[item.category])}${t('omp.perfCategoryCount', { n: item.processCount })}`,
+    size: formatUsage(item.workingSetBytes),
+  })),
+)
+/** 同名进程会重复出现（多个 msedgewebview2），key 用「下标 + 名字」保唯一 */
+const perfProcessRows = computed(() =>
+  (perf.snapshot.value?.top ?? []).map((proc, index) => ({
+    key: `${index}-${proc.name}`,
+    name: proc.name,
+    size: formatUsage(proc.workingSetBytes),
+  })),
+)
 
 function timeLabel(modified: number): string {
   const { key, n } = relativeTimeKey(modified)
@@ -1172,7 +1199,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                   :title="group.cwd"
                   :aria-expanded="!projectsStore.isGroupCollapsed(group.cwd)"
                   :aria-controls="projectPanelId(group.cwd)"
-                  @click="projectsStore.toggleGroupCollapsed(group.cwd)"
+                  @click="toggleGroupCollapse(group.cwd)"
                 >
                   <!-- 折叠箭头：展开朝下、折叠朝右（直接切图标，不再用 transform 旋转） -->
                   <MyIcon
@@ -1377,9 +1404,18 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
       <!--
         占用读数：只读展示，不做点击动作（点击行为留给旁边的释放按钮）。
         CPU 首次采样没有基线，显示为「—」而不是假装 0。
+        明细走 MyPopover 而不是纯文本 tooltip：每项一行、名称与用量左右分开，
+        纯文本气泡只能挤成一整段（单位也混在句子里读不出来）。
       -->
-      <MyTooltip v-if="perfAvailable" :content="perfDetail" placement="top">
-        <span class="wb-perf">
+      <el-tooltip
+        v-if="perfAvailable"
+        :trigger="['hover', 'focus']"
+        placement="top-end"
+        popper-class="perf-panel-popper"
+      >
+        <!-- 可聚焦才能用键盘看到明细（hover-only 气泡对键盘用户不可达）。
+             不加 role="button"：它不可点击，报成按钮反而误导。 -->
+        <span class="wb-perf" tabindex="0" :aria-label="perfHeadText">
           <!-- Activity/Odometer 而不是 Cpu：仓库的图标契约把 Cpu 与人形图标
                同列黑名单（只有模型选择器与设置页两处白名单），页脚用不了。 -->
           <MyIcon name="Activity" />
@@ -1387,7 +1423,31 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
           <MyIcon name="Odometer" />
           <span class="wb-perf-text">{{ perfMemoryText }}</span>
         </span>
-      </MyTooltip>
+        <!-- 内容走 content 插槽：tooltip 的 content 属性只能是一段文字，
+             多行对齐的表格塞不进去。气泡观感仍是 tooltip 的深色（is-dark）。 -->
+        <template #content>
+          <div class="perf-panel">
+            <div class="perf-panel-head">
+              <span class="perf-panel-title">{{ perfHeadText }}</span>
+              <span class="perf-panel-total">{{ perfMemoryText }}</span>
+            </div>
+            <div class="perf-panel-sub">{{ perfCommitText }}</div>
+            <div class="perf-panel-rows">
+              <div v-for="row in perfCategoryRows" :key="row.key" class="perf-panel-row">
+                <span class="perf-panel-name">{{ row.name }}</span>
+                <span class="perf-panel-size">{{ row.size }}</span>
+              </div>
+            </div>
+            <div class="perf-panel-label">{{ t('omp.perfDetailTop') }}</div>
+            <div class="perf-panel-rows">
+              <div v-for="row in perfProcessRows" :key="row.key" class="perf-panel-row">
+                <span class="perf-panel-name perf-panel-name--proc">{{ row.name }}</span>
+                <span class="perf-panel-size">{{ row.size }}</span>
+              </div>
+            </div>
+          </div>
+        </template>
+      </el-tooltip>
       <MyTooltip :content="t('omp.perfReleaseHint')" placement="top">
         <button
           type="button"
@@ -1396,7 +1456,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
           :aria-label="t('omp.perfReleaseTitle')"
           @click="releaseIdleSessions"
         >
-          <MyIcon name="MagicStick" />
+          <MyIcon name="Broom" />
         </button>
       </MyTooltip>
       <span class="wb-footer-flex" />
@@ -1600,6 +1660,12 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
   color: var(--text-disabled);
   font-size: 10px;
   cursor: default;
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+    color: var(--text-secondary);
+  }
 
   .wb-perf-text {
     font-family: $font-mono;

@@ -17,7 +17,7 @@ import type {
   OmpUiRequest,
   RawFrame,
 } from '@/api/omp/types'
-import { stripModeDirective } from '@/config/ompPrompts'
+import { stripModeDirective, stripSkillExpansion } from '@/config/ompPrompts'
 import { i18n } from '@/languages'
 import { logWarn } from '../logger'
 import { explainError } from './error-explain'
@@ -1305,8 +1305,19 @@ export function mergeHistoryPage(
   let index = startIndex
   for (const raw of messages) {
     if (!isRecord(raw)) continue
-    const role = str(raw, 'role')
+    // 磁盘 entry 形态（type:"custom_message"）没有 role：此前整条被丢弃，
+    // 历史恢复后用户用 /skill: 发的问题直接消失。只给这几类补 role——
+    // 其它 custom 条目（tool_execution_start 等）本来就没有正文，补成 custom
+    // 只会凭空多出「引擎提示（note）」行。
+    const entryType = str(raw, 'type')
+    const customType = str(raw, 'customType')
+    const raw2 =
+      entryType === 'custom_message' && (customType === 'skill-prompt' || customType === 'launch-completion')
+        ? { ...raw, role: 'custom' }
+        : raw
+    const role = str(raw2, 'role')
     index += 1
+    if (pushSkillPromptMessage(state, raw2)) continue
     if (role === 'toolResult') {
       // 工具结果不是独立消息：结束时刻挂回对应工具卡（轮计时证据）
       const resultCallId = str(raw, 'toolCallId', 'id')
@@ -1340,7 +1351,7 @@ export function mergeHistoryPage(
       // 压缩过的长会话恢复后看不到压缩点，分支摘要凭空消失。
       // 收敛成一行系统提示，语义不冒充模型发言。
       if (ENGINE_NOTE_LABELS[role]) {
-        pushEngineNote(state, raw, ENGINE_NOTE_LABELS[role], engineNoteKind(role))
+        pushEngineNote(state, raw2, ENGINE_NOTE_LABELS[role], engineNoteKind(role))
       }
       continue
     }
@@ -1420,7 +1431,7 @@ export function summarizeHistoryTurns(messages: ChatMessage[]): HistoryTurnSumma
       current = {
         question:
           message.role === 'user'
-            ? singleLineText(stripModeDirective(message.text)).slice(0, HISTORY_TURN_QUESTION_MAX)
+            ? singleLineText(stripSkillExpansion(stripModeDirective(message.text))).slice(0, HISTORY_TURN_QUESTION_MAX)
             : '',
         timestamp: message.timestamp,
         messageCount: 0,
@@ -1936,6 +1947,90 @@ const ENGINE_NOTE_LABELS: Record<string, string> = {
  */
 const SYSTEM_NOTICE_ENVELOPE = /^<system-notice>[\s\S]*<\/system-notice>$/
 
+/**
+ * `skill-prompt` 是**用户发起的请求**，不是引擎笔记。
+ *
+ * omp 把 `/skill:<名> <参数>` 记成 custom 条目（磁盘 entry 形态 type:"custom_message"，
+ * 实时/分页是 role:"custom"）：正文是整段 SKILL.md + `User: <参数>`，真正的提问在
+ * `details.args` 里。桌面端此前把它当 ENGINE_NOTE_LABELS.custom 渲染成一行
+ * 「引擎提示：<整段技能全文>」，于是用户消息在转录、问题历史、会话树里同时消失。
+ * 这里按 omp 自己的口径（`isUserRequestEntry`：attribution === "user"）还原成用户消息，
+ * 正文与 omp TUI 的 `titleTextFromSkillPrompt` 一致：`/skill:<名> <参数>`。
+ *
+ * 自动加载的技能（autoloadSkills）同为 skill-prompt，但 display:false 且 attribution
+ * 缺省，属于上下文注入，不在此列（仍走引擎笔记，保持不可见）。
+ */
+function skillPromptText(raw: RawFrame): string | null {
+  if (str(raw, 'customType') !== 'skill-prompt') return null
+  const details = sub(raw, 'details')
+  if (!details) return null
+  const name = str(details, 'name').trim()
+  if (!name) return null
+  const args = str(details, 'args').trim()
+  const prompt = str(details, 'prompt').trim()
+  // 与 omp skillPromptTitleInput 同序：显式 prompt → 名称+参数 → 名称
+  const text = prompt || (args ? `/skill:${name} ${args}` : `/skill:${name}`)
+  if (str(raw, 'attribution') === 'user') return text
+  // 兜底：omp 未写 attribution 时，只有「可见 + 带用户参数/prompt」才认定为用户请求
+  if (!str(raw, 'attribution') && bool(raw, 'display') !== false && (args || prompt)) return text
+  return null
+}
+
+/**
+ * `launch-completion` = 受管后台进程（daemon）的结束通知。
+ *
+ * omp 记成 custom 条目：正文是英文模板 `Supervised process <名> failed with exit code 127.`，
+ * 结构化明细在 `details.daemons`（name / state / exitCode）。此前按通用 custom 渲染成
+ * 「引擎提示：Supervised process … failed with exit code 127.」——中英混杂的原始报文，
+ * 用户既看不出这是自己拉起的后台进程，也看不出失败原因。判据沿用 omp 自己的
+ * （state==='failed' 或 exitCode≠0 即失败），译成中文系统行。
+ */
+function daemonNoticeText(raw: RawFrame): string | null {
+  if (str(raw, 'customType') !== 'launch-completion') return null
+  const details = sub(raw, 'details')
+  const daemons = details ? list(details, 'daemons') : null
+  const lines: string[] = []
+  for (const item of daemons ?? []) {
+    if (!isRecord(item)) continue
+    const name = str(item, 'name').trim()
+    if (!name) continue
+    const exitCode = num(item, 'exitCode')
+    const failed = str(item, 'state') === 'failed' || (exitCode !== undefined && exitCode !== 0)
+    const head = i18n.global.t(failed ? 'omp.engineDaemonFailed' : 'omp.engineDaemonCompleted', { name })
+    lines.push(exitCode === undefined ? head : `${head}${i18n.global.t('omp.engineDaemonExitCode', { code: exitCode })}`)
+  }
+  if (lines.length) return lines.join(i18n.global.t('omp.sentenceSeparator'))
+  // 没有 details（老版本 omp / 裁剪过的历史）：从英文正文里回捞，不让原始报文漏回界面
+  const text = engineNoteText(str(raw, 'content', 'text'))
+  const match = /Supervised process\s+(.+?)\s+([a-z]+)(?:\s+with exit code\s+(-?\d+))?/.exec(text)
+  if (!match) return null
+  const head = i18n.global.t(match[2] === 'failed' || (match[3] !== undefined && match[3] !== '0') ? 'omp.engineDaemonFailed' : 'omp.engineDaemonCompleted', { name: match[1] })
+  return match[3] === undefined ? head : `${head}${i18n.global.t('omp.engineDaemonExitCode', { code: match[3] })}`
+}
+
+/** 用户发起的 skill 请求 → 一条真正的用户消息；返回 true 表示已接管该条目 */
+function pushSkillPromptMessage(state: TranscriptState, raw: RawFrame): boolean {
+  const text = skillPromptText(raw)
+  if (!text) return false
+  const rawId = str(raw, 'id')
+  if (rawId && findMessage(state, rawId)) return true
+  if (!rawId) {
+    // 实时帧无 id 时按尾部同文去重（与 user 分支同口径）
+    const last = state.messages[state.messages.length - 1]
+    if (last?.role === 'user' && last.text === text) return true
+  }
+  state.messages.push({
+    id: rawId || `skill-user-${state.messages.length}-${Date.now()}`,
+    role: 'user',
+    text,
+    thinking: '',
+    tools: [],
+    streaming: false,
+    timestamp: timestampOf(raw) ?? Date.now(),
+  })
+  return true
+}
+
 function pushEngineNote(state: TranscriptState, raw: RawFrame, fallbackKey: string, kindLabel: string): void {
   // custom 条目的 `display: false` 是 omp 自己的可见性约定：只进模型上下文、不进转录
   // （eval-state-context 等内部 system-reminder 全是这一类），omp TUI 的渲染器同样按它
@@ -1945,6 +2040,15 @@ function pushEngineNote(state: TranscriptState, raw: RawFrame, fallbackKey: stri
   if (rawId && findMessage(state, rawId)) return
   const detail = engineNoteText(str(raw, 'summary', 'content', 'text'))
   if (SYSTEM_NOTICE_ENVELOPE.test(detail)) return
+  // 受管后台进程的结束通知：译成中文系统行，不套「引擎提示：」这层壳
+  const daemon = daemonNoticeText(raw)
+  if (daemon) {
+    const tail = state.messages.slice(-20)
+    if (!rawId && tail.some((message) => message.role === 'system' && message.text === daemon)) return
+    pushSystem(state, daemon)
+    if (rawId) state.messages[state.messages.length - 1].id = rawId
+    return
+  }
   const label = i18n.global.t(fallbackKey)
   const text = detail
     ? i18n.global.t('omp.engineNoteWithDetail', { label, detail })
@@ -2078,6 +2182,15 @@ function applyMessageEvent(state: TranscriptState, phase: string, frame: RawFram
   if (!message) return
   const rawRole = str(message, 'role')
   const role = rawRole === 'user' ? 'user' : rawRole === 'system' ? 'system' : 'assistant'
+  // 用户发起的 /skill: 请求（custom + skill-prompt）先还原成用户消息：
+  // 它和引擎笔记同属 custom，若不先拦，会被下面的 ENGINE_NOTE_LABELS 当
+  // 「引擎提示」整段摊进转录，用户问题在历史/会话树里同时消失。
+  // start/update 也要拦：只拦 end 的话这两相会落到 assistant 分支，
+  // 把整段 SKILL.md 当成模型正文渲染。
+  if (rawRole === 'custom' && skillPromptText(message) !== null) {
+    if (phase === 'message_end') pushSkillPromptMessage(state, message)
+    return
+  }
   // 结构性条目实时到达（custom / compactionSummary / branchSummary）：
   // 此前归一进 assistant，引擎摘要与自定义卡片（advisor 的审查笔记就是其中一种）
   // 被当成模型正文渲染——用户既分不清这是谁说的，也会误以为是模型自己的结论。
@@ -2766,13 +2879,16 @@ export function subagentTranscriptToMessages(
       // 否则子代理面板里那段「它压过什么」同样不可见；custom 的 display:false
       // 是给模型的内部上下文，同样不能摊到面板里。
       if (ENGINE_NOTE_LABELS[role] && !(role === 'custom' && bool(item, 'display') === false)) {
+        const daemon = daemonNoticeText(item)
         const note: ChatMessage = {
           id: str(item, 'id') || `sub-${pageStart}-${out.length}`,
           role: 'system',
-          text: i18n.global.t('omp.engineNoteWithDetail', {
-            label: i18n.global.t(ENGINE_NOTE_LABELS[role]),
-            detail: engineNoteText(str(item, 'summary', 'content', 'text')) || i18n.global.t('omp.engineNoteBare'),
-          }),
+          text:
+            daemon ??
+            i18n.global.t('omp.engineNoteWithDetail', {
+              label: i18n.global.t(ENGINE_NOTE_LABELS[role]),
+              detail: engineNoteText(str(item, 'summary', 'content', 'text')) || i18n.global.t('omp.engineNoteBare'),
+            }),
           thinking: '',
           tools: [],
           streaming: false,
@@ -2872,14 +2988,35 @@ export function parseSessionTree(rawTree: unknown, rawLeafId: unknown): SessionT
     const record = raw as RawFrame
     const entry = sub(record, 'entry')
     const children = Array.isArray(field(record, 'children')) ? (field(record, 'children') as unknown[]) : []
-    if (!entry || str(entry, 'type') !== 'message') return children.length ? { lifted: children } : null
+    if (!entry) return children.length ? { lifted: children } : null
     const id = str(entry, 'id')
+    const entryTime = str(entry, 'timestamp')
+    // 用户发起的 `/skill:` 请求记成 custom_message 条目（不是 role:"user" 消息）：
+    // 直接跳过的话，历史问题面板的树里就没有这条提问——面板以树为准，
+    // 消息流里有也显示不出来（用户查不到自己刚提的问题）。
+    if (str(entry, 'type') === 'custom_message') {
+      const skillText = skillPromptText(entry)
+      if (!skillText || !id) return children.length ? { lifted: children } : null
+      return {
+        node: {
+          id,
+          parentId: parentOf.get(id) ?? null,
+          role: 'user',
+          text: skillText,
+          timestamp: timestampOf(entry) ?? (entryTime ? Date.parse(entryTime) || undefined : undefined),
+          label: str(record, 'label') || undefined,
+          children: [],
+          active: activePath.has(id),
+          branchCount: 0,
+        },
+      }
+    }
+    if (str(entry, 'type') !== 'message') return children.length ? { lifted: children } : null
     const message = sub(entry, 'message') ?? {}
     const rawRole = str(message, 'role')
     if (!id || (rawRole !== 'user' && rawRole !== 'assistant')) return children.length ? { lifted: children } : null
     const content = field(message, 'content')
     const text = typeof content === 'string' ? content : Array.isArray(content) ? partsToText(content) : ''
-    const entryTime = str(entry, 'timestamp')
     return {
       node: {
         id,

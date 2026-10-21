@@ -3,15 +3,15 @@ import { mount } from '@vue/test-utils'
 import ElementPlus from 'element-plus'
 import { setupMyUII18n } from 'myui'
 import { i18n } from '@/languages'
-import { applySnapshot, createTranscriptState, type ToolCallView } from '@/services/omp/transcript'
+import { applySnapshot, createTranscriptState, type SubagentView, type ToolCallView } from '@/services/omp/transcript'
 import TaskHudPanel from '@/views/workbench/components/TaskHudPanel.vue'
 import { agentElapsedMs, agentLabel, agentPrompt, currentTurnTools, isBackgroundArgs, summarizeTools, terminalCommandFull, translateTaskText } from '@/views/workbench/components/task-hud'
 
 setupMyUII18n(i18n)
 
-function mountPanel(phases: unknown[], tools: ToolCallView[] = [], idle = false, historyBusy = false) {
+function mountPanel(phases: unknown[], tools: ToolCallView[] = [], idle = false, historyBusy = false, subagents: SubagentView[] = []) {
   return mount(TaskHudPanel, {
-    props: { phases: phases as never, tools, idle, historyBusy },
+    props: { phases: phases as never, tools, idle, historyBusy, subagents },
     global: { plugins: [i18n, ElementPlus] },
   })
 }
@@ -455,5 +455,49 @@ describe('任务面板：终端 / 智能体聚合', () => {
     const wrapper = mountPanel([], [], false, true)
     expect(wrapper.find('.todo-panel').exists()).toBe(false)
     wrapper.unmount()
+  })
+
+  it('终端区块头：有运行中命令才出停止按钮，点击向外抛 stop-terminal', async () => {
+    const idleRun: ToolCallView[] = [
+      { id: 'c1', name: 'bash', argsText: '{"command":"ls"}', output: '', status: 'success' },
+    ]
+    const settled = mountPanel([], idleRun)
+    expect(settled.find('.hud-stop').exists()).toBe(false)
+    settled.unmount()
+
+    const running: ToolCallView[] = [
+      { id: 'c2', name: 'bash', argsText: '{"command":"pnpm build"}', output: '', status: 'running' },
+    ]
+    const wrapper = mountPanel([], running)
+    const stop = wrapper.find('.hud-stop')
+    expect(stop.exists()).toBe(true)
+    await stop.trigger('click')
+    expect(wrapper.emitted('stop-terminal')).toHaveLength(1)
+    // 停止按钮与折叠头是兄弟：button 不能嵌套 button
+    expect(stop.element.parentElement?.classList.contains('hud-section-bar')).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('智能体行：只有「运行中 + 已知快照 id」才出停止按钮（无 id 点了必然空转）', async () => {
+    const tools: ToolCallView[] = [
+      { id: 'a1', name: 'task', argsText: '{"agent":"scout","prompt":"查仓库"}', output: '', status: 'running' },
+      { id: 'a2', name: 'task', argsText: '{"agent":"coder"}', output: '', status: 'success', durationMs: 1200 },
+    ]
+    // 快照命中 a1（按 parentToolCallId 关联），a2 已结束
+    const subagents: SubagentView[] = [
+      { id: 'bg_1', index: 0, agent: 'scout', status: 'running', parentToolCallId: 'a1' },
+    ]
+    const wrapper = mountPanel([], tools, false, false, subagents)
+    const stops = wrapper.findAll('.hud-stop')
+    expect(stops).toHaveLength(1)
+    await stops[0]!.trigger('click')
+    // 抛出的是面板条目 id，快照 id 由宿主解析
+    expect(wrapper.emitted('stop-agent')?.[0]).toEqual(['a1'])
+    wrapper.unmount()
+
+    // 没有快照 → 无从得知子智能体 id → 不渲染按钮
+    const noSnapshot = mountPanel([], tools, false, false, [])
+    expect(noSnapshot.findAll('.hud-stop')).toHaveLength(0)
+    noSnapshot.unmount()
   })
 })

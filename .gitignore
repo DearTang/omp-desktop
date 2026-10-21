@@ -61,3 +61,6 @@ pnpm-debug.log*
 # 工具产物：代码索引库 / 外部参考解包 —— 体积大（数百 MB），绝不提交
 .codegraph/
 .tmp_ref/
+
+# xrepo 自动化产物（部署私钥/应用私钥/令牌），不可上传
+.xrepo/

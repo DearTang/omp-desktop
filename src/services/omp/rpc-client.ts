@@ -1056,6 +1056,18 @@ export class OmpSession {
   }
 
   /**
+   * 只中止运行中的 shell 命令，不打断 agent 回合（omp abort_bash）。
+   *
+   * 没有 per-command 粒度：omp 侧 `abortBash(){ this.bash.abort() }` 遍历中止**全部**
+   * 运行中的命令，因此调用方在文案上必须说「全部」。失败向上抛——老版本 omp 无此命令，
+   * 调用方需要把原因说给用户听，不能像 abort() 那样静音。
+   */
+  async abortBash(): Promise<void> {
+    await this.waitForInputReady()
+    await this.send('abort_bash')
+  }
+
+  /**
    * 重试最近一个失败回合（自动重试引擎与「重试」按钮共用）。
    *
    * RPC 没有 retry 命令，改写走消息通道的 `/retry`：omp 会剥掉失败的 assistant 回合

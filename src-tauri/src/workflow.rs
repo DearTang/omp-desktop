@@ -60,6 +60,19 @@ fn try_acquire_actor_slot() -> Option<ActorSlot> {
     }
 }
 
+/// workflow actor 的默认工具白名单。
+///
+/// **每个名字都必须能在该会话里注册上**：`--tools` 里出现一个没注册的名字，
+/// omp 启动即退（exit 2，`validateToolNames`）。可用性既取决于名字存不存在
+/// （内置目录），也取决于本会话挂没挂上（`memory.backend` / `hasUI` 等门控）。
+///
+/// 实测（omp 18.12.3，`--mode rpc-ui` 逐个试）：可用 read/bash/edit/write/grep/glob/
+/// lsp/task/todo/web_search/ask/eval/wait；不可用 python/notebook/browser/computer
+/// （名字已从内置目录移除）、memory_edit/recall/reflect/retain（RPC 宿主默认
+/// `memory.backend: off`，压根没注册）、checkpoint/rewind/ast_grep/find（本会话未挂）。
+///
+/// 记忆工具**故意不在**默认名单里：它们由 `memory.backend` 控制，actor 走
+/// overlay（见 agent.rs），不在这里硬列——列了就是启动即退。
 const WORKFLOW_DEFAULT_TOOLS: &[&str] = &[
     "read",
     "bash",
@@ -68,16 +81,8 @@ const WORKFLOW_DEFAULT_TOOLS: &[&str] = &[
     "grep",
     "glob",
     "lsp",
-    "python",
-    "notebook",
-    "browser",
-    "computer",
     "todo",
     "web_search",
-    "memory_edit",
-    "recall",
-    "reflect",
-    "retain",
     "eval",
     "wait",
 ];
@@ -2778,6 +2783,41 @@ mod tests {
         }))
         .unwrap();
         assert!(validate_args(&definition, &json!({})).is_ok());
+    }
+
+    /// workflow actor 的默认白名单里**不能**出现 omp 认不出的工具名。
+    ///
+    /// 回归：`--tools` 里出现一个没注册的名字，omp 启动即退（exit 2，
+    /// `Unknown tools in --tools: …`）。原默认名单含 python/notebook/browser/
+    /// computer（omp 18.x 已从内置目录移除）与四个记忆工具（RPC 宿主默认
+    /// `memory.backend: off`，压根没注册）——workflow actor 每次都起不来。
+    #[test]
+    fn default_workflow_tools_are_all_registrable() {
+        // 名字必须都在 omp 的内置目录里（不在目录里的直接判 Unknown）
+        const BUILTIN: &[&str] = &[
+            "read", "bash", "edit", "ast_grep", "ast_edit", "ask", "debug", "ida", "eval",
+            "github", "glob", "grep", "find", "lsp", "checkpoint", "rewind", "context_notes",
+            "new_context", "security_scan", "task", "wait", "todo", "web_search", "write",
+            "memory_edit", "retain", "recall", "reflect", "learn", "manage_skill",
+        ];
+        for tool in WORKFLOW_DEFAULT_TOOLS {
+            assert!(
+                BUILTIN.contains(tool),
+                "{tool} 不在 omp 内置工具目录里，放进 --tools 会让 actor 启动即退"
+            );
+        }
+        // 记忆工具在 RPC 宿主上不注册（memory.backend 默认 off），不能进白名单
+        for tool in ["memory_edit", "recall", "reflect", "retain"] {
+            assert!(
+                !WORKFLOW_DEFAULT_TOOLS.contains(&tool),
+                "{tool} 在 RPC 宿主上不注册，不能进 --tools 白名单"
+            );
+        }
+        // ask 会向用户提问，workflow actor 无处可问（actor 收到交互 UI 帧即报错）
+        assert!(
+            !WORKFLOW_DEFAULT_TOOLS.contains(&"ask"),
+            "ask 会请求交互 UI，workflow actor 不能带"
+        );
     }
 
     #[test]

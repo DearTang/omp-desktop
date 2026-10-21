@@ -126,6 +126,68 @@ describe('ModelPicker：级联菜单结构', () => {
 
     cleanup()
   })
+
+  /**
+   * 用户报的现象：同一个模型选择器，有时 a 在上有时 a 在下。
+   * 根因是上游两条通道顺序不同（CLI `omp models --json` 字母序、
+   * RPC get_available_models 按 models.yml 声明序），选择器不能沿用数组顺序。
+   */
+  it('一级供应商未登记时按字母序，与输入顺序无关', async () => {
+    const shuffled = [
+      { id: 'glm-5.2', provider: 'zhipu' },
+      { id: 'gpt-5.2', provider: 'openai' },
+      { id: 'm3', provider: 'minimax' },
+    ]
+    const wrapper = await openPicker(mountPicker({ models: shuffled }))
+    const items = wrapper.findComponent({ name: 'MyCascadeMenu' }).props('items') as Array<{ key: string }>
+
+    expect(items.map((item) => item.key)).toEqual(['provider:minimax', 'provider:openai', 'provider:zhipu'])
+
+    cleanup()
+  })
+
+  it('一级按 providerOrder 排（已登记在前），未登记的字母序追加', async () => {
+    const wrapper = await openPicker(
+      mountPicker({
+        models: [
+          { id: 'a', provider: 'alpha' },
+          { id: 'z', provider: 'zeta' },
+          { id: 'o', provider: 'openai' },
+        ],
+        providerOrder: ['omp:zeta', 'custom:openai'],
+      }),
+    )
+    const items = wrapper.findComponent({ name: 'MyCascadeMenu' }).props('items') as Array<{ key: string }>
+
+    expect(items.map((item) => item.key)).toEqual(['provider:zeta', 'provider:openai', 'provider:alpha'])
+
+    cleanup()
+  })
+
+  it('同一供应商下的模型按 id 排序，不沿用上游顺序', async () => {
+    const wrapper = await openPicker(
+      mountPicker({
+        models: [
+          { id: 'glm-5.3', provider: 'zhipu' },
+          { id: 'glm-4.5', provider: 'zhipu' },
+          { id: 'glm-5', provider: 'zhipu' },
+        ],
+      }),
+    )
+    const items = wrapper.findComponent({ name: 'MyCascadeMenu' }).props('items') as Array<{
+      key: string
+      children?: Array<{ key: string }>
+    }>
+
+    const zhipu = items.find((item) => item.key === 'provider:zhipu')
+    expect(zhipu?.children?.map((child) => child.key)).toEqual([
+      'zhipu/glm-4.5',
+      'zhipu/glm-5',
+      'zhipu/glm-5.3',
+    ])
+
+    cleanup()
+  })
 })
 
 describe('ModelPicker：选择与事件', () => {

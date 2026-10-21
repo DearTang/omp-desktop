@@ -18,8 +18,22 @@ const props = withDefaults(defineProps<Props>(), {
 const model = defineModel<string>({ required: true })
 const inputRef = useTemplateRef<InstanceType<typeof MyTextArea>>('input')
 
+/**
+ * 写回光标位置。补全回填 `draft` 是**异步**的（v-model → 父组件 → 再下发），
+ * 必须在 nextTick 之后调用，否则会被 autosize/重渲染重置到末尾。
+ * $el 是 MyFieldShell 的根，真正的 textarea 在它内部（ElInput 不暴露 DOM 引用）。
+ */
+function setCaret(position: number): void {
+  const root = (inputRef.value as unknown as { $el?: HTMLElement } | null)?.$el
+  const textarea = root?.querySelector('textarea')
+  if (!textarea) return
+  textarea.focus()
+  textarea.setSelectionRange(position, position)
+}
+
 defineExpose({
   focus: () => (inputRef.value as unknown as { focus?: () => void } | null)?.focus?.(),
+  setCaret,
 })
 </script>
 

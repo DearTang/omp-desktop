@@ -101,7 +101,13 @@ const groups = computed(() => {
   }
   const rank = providerIdOrder(props.providerOrder ?? [])
   return [...map.entries()]
-    .map(([provider, models]) => ({ provider, models }))
+    // 二级按模型 id 排序：上游两条通道顺序不同（CLI `omp models --json` 字母序、
+    // RPC get_available_models 按 models.yml 声明序），不收敛的话会话握手前后
+    // 同一家展开出来的模型顺序会跳。一级的未登记兜底同为字母序，口径一致。
+    .map(([provider, models]) => ({
+      provider,
+      models: [...models].sort((a, b) => a.id.localeCompare(b.id)),
+    }))
     .sort((a, b) => {
       const rankA = rank.get(a.provider)
       const rankB = rank.get(b.provider)

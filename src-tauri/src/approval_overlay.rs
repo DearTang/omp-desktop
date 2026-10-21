@@ -132,20 +132,60 @@ pub(crate) fn normalize_mode(mode: &str) -> String {
     mode.trim().to_string()
 }
 
-/// 写入某会话的 overlay：`tools.approvalMode` 一个键，返回文件路径。
+/// 写入某会话的 overlay，返回文件路径。
+///
+/// overlay 承载**两类**会话级设置：
+/// - `tools.approvalMode`：引擎级审批档位（always-ask | write | yolo）。
+/// - `memory.backend: off`：关掉记忆子系统的**唯一正确**方式。
+///
+/// **为什么记忆禁用不走 `--tools` 白名单**（这是本仓库实测踩过的坑）：
+/// `--tools` 里只要出现一个**该会话没注册**的名字，omp 就启动即退（exit 2）：
+/// - 名字压根不存在 → `Unknown tools in --tools: python, notebook, browser, computer`；
+/// - 名字存在但本会话没挂上 → `Built-in tools unavailable in this session: memory_edit, …`。
+/// 记忆工具属后者：`memory.backend` 对 RPC 宿主默认 `off`（omp 的
+/// `protocolDefault: ["rpc","acp"]`），于是 `memory_edit/recall/reflect/retain`
+/// 永远不注册——把白名单写全就是必死的启动失败。
+///
+/// 而 `memory.backend` 是**设置项**（omp `cfgMemoryBackend`，值域
+/// off/local/hindsight/mnemopi/sharpshooter），走 `--config` overlay 正是它的正规
+/// 通道：overlay 层优先级高于项目层与全局层（`#mergeOwnLayers` 的合并顺序
+/// global → project → configOverlay → overrides），写 `off` 一定盖住用户的全局
+/// `local`。
 ///
 /// **前提：调用方已持有 `lock_handle(tab_id)` 的写入锁。** 本函数不取锁——
 /// 锁必须覆盖启动路径「写 overlay → spawn → 注册表 insert」整段（见
 /// `start_agent_process`），若在函数内部再取同一把 `std::sync::Mutex` 会
 /// 自死锁（回归：ocr 第三轮审计 P0）。omp 对 `--config` 指向的文件采用
 /// **严格**加载，缺失会直接报 `Config overlay not found` 起不来。
-pub(crate) fn write(app: &tauri::AppHandle, tab_id: &str, mode: &str) -> Result<PathBuf, String> {
-    if !is_valid_mode(mode) {
-        return Err(format!("未知的审批模式：{mode}"));
+pub(crate) fn write(
+    app: &tauri::AppHandle,
+    tab_id: &str,
+    mode: Option<&str>,
+    memory_off: bool,
+) -> Result<PathBuf, String> {
+    if let Some(mode) = mode {
+        if !is_valid_mode(mode) {
+            return Err(format!("未知的审批模式：{mode}"));
+        }
     }
     let path = overlay_path(app, tab_id)?;
-    crate::file_storage::atomic_write(&path, format!("tools:\n  approvalMode: {mode}\n").as_bytes())?;
+    crate::file_storage::atomic_write(&path, render_overlay(mode, memory_off).as_bytes())?;
     Ok(path)
+}
+
+/// 渲染 overlay 的 YAML 内容。
+///
+/// 键顺序固定（tools → memory）：两个键都写时 YAML 是两个顶层映射，顺序无关，
+/// 但固定顺序让测试与人工排查都能一眼对上。
+pub(crate) fn render_overlay(mode: Option<&str>, memory_off: bool) -> String {
+    let mut yaml = String::new();
+    if let Some(mode) = mode {
+        yaml.push_str(&format!("tools:\n  approvalMode: {mode}\n"));
+    }
+    if memory_off {
+        yaml.push_str("memory:\n  backend: off\n");
+    }
+    yaml
 }
 
 /// 删除某会话的 overlay；不存在视作成功（退出与停止两条路径都会走到）。
@@ -247,20 +287,85 @@ pub async fn set_approval_overlay(
         if !path.is_file() {
             return Err(format!("会话 {tab_id} 没有运行中的审批配置，无法改档"));
         }
-        crate::file_storage::atomic_write(&path, format!("tools:\n  approvalMode: {normalized}\n").as_bytes())
-            .map_err(|error| format!("写入审批档位失败：{error}"))
+        // 热切档是「读-改-写」：必须**保住**启动时写下的 `memory.backend: off`。
+        // 整份重写只留 approvalMode 会把记忆禁用悄悄摘掉（overlay 被 watcher
+        // 热重载 → 记忆后端按全局配置复活），用户界面上开关还显示着「禁用」。
+        let memory_off = memory_off_in_file(&path);
+        crate::file_storage::atomic_write(
+            &path,
+            render_overlay(Some(&normalized), memory_off).as_bytes(),
+        )
+        .map_err(|error| format!("写入审批档位失败：{error}"))
     })
     .await
     .map_err(|error| format!("审批档位写入任务异常：{error}"))?
 }
 
+/// 读回 overlay 里「记忆已关」的标记。
+///
+/// 只认本模块自己写出的那种形状：顶层 `memory:` 段下一行 `backend: off`。
+/// 文件由 `render_overlay` 生成（YAML 键名固定），不需要通用 YAML 解析器；
+/// 万一被外部改坏，最坏结果是记忆禁用被摘掉（退回 omp 自己的配置），
+/// 不会让会话起不来。
+fn memory_off_in_file(path: &std::path::Path) -> bool {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let mut in_memory = false;
+    for line in content.lines() {
+        let trimmed = line.trim_end();
+        if trimmed == "memory:" {
+            in_memory = true;
+            continue;
+        }
+        if in_memory {
+            // 顶层键（无缩进）出现 → 记忆段结束
+            if !line.starts_with(' ') && !line.starts_with('\t') {
+                return false;
+            }
+            if trimmed.trim_start() == "backend: off" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{is_valid_mode, lock_handle, normalize_mode, safe_tab_id, OverlayLockExt};
+    use super::{is_valid_mode, lock_handle, normalize_mode, render_overlay, safe_tab_id, OverlayLockExt};
+
+    /// overlay 内容必须同时表达「审批档位」与「记忆禁用」两个键，且互不覆盖。
+    ///
+    /// 回归背景：记忆禁用原先走 `--tools` 白名单，白名单里含 omp 没注册的名字
+    /// 会让会话启动即退（exit 2）；改走 overlay 后，两个键必须能在同一份 YAML
+    /// 里共存——热切档重写文件时若漏掉 memory 段，记忆会悄悄复活。
+    #[test]
+    fn overlay_renders_both_keys() {
+        let both = render_overlay(Some("yolo"), true);
+        assert!(both.contains("approvalMode: yolo"), "应有审批档位：{both}");
+        assert!(both.contains("backend: off"), "应有记忆禁用：{both}");
+        // 两个键是两个顶层映射：tools 段与 memory 段各自独立成段
+        assert!(both.starts_with("tools:\n"), "tools 段应在前：{both}");
+        assert!(both.contains("\nmemory:\n"), "memory 段应独立：{both}");
+
+        // 只有档位：不该凭空多出 memory 段（overlay 层会盖住用户的全局记忆配置）
+        let only_mode = render_overlay(Some("write"), false);
+        assert!(only_mode.contains("approvalMode: write"));
+        assert!(!only_mode.contains("memory:"), "不该写 memory 段：{only_mode}");
+
+        // 只有记忆禁用：不该凭空多出 tools 段（会盖住用户自己的审批档位）
+        let only_memory = render_overlay(None, true);
+        assert!(only_memory.contains("backend: off"));
+        assert!(!only_memory.contains("tools:"), "不该写 tools 段：{only_memory}");
+
+        // 全空：overlay 内容为空串（调用方不该在这种情况下建 overlay）
+        assert_eq!(render_overlay(None, false), "");
+    }
 
     /// 校验值与落盘值必须是同一个：原先校验 trim、落盘写原文，带空白的 mode
-    /// 会产出 `approvalMode: \nyolo` —— YAML 严格解析下变 null、yolo 成裸键，
-    /// omp 热重载失败而前端已按成功返回（界面新档位 / 引擎旧档位）。
+    /// 会产出 `approvalMode: \nyolo` —— YAML 严格解析下 approvalMode 变 null、yolo 成
+    /// 根级裸键，omp 热重载失败而前端已按成功返回（界面新档位 / 引擎旧档位）。
     #[test]
     fn normalize_matches_validated_value() {
         for (raw, expected) in [
@@ -351,5 +456,43 @@ mod tests {
         assert!(c.try_lock().is_ok(), "不同 tab 的锁不该被挡住");
         drop(guard);
         assert!(b.try_lock().is_ok(), "释放后同 tab 应能再拿");
+    }
+
+    /// 热切档重写 overlay 后，记忆禁用的标记必须还在。
+    ///
+    /// 回归：热切档原先整份重写只留 `approvalMode`，启动时写下的
+    /// `memory.backend: off` 被抹掉 → omp 的 watcher 热重载 → 记忆后端按全局
+    /// 配置复活，而界面开关还显示「禁用」。
+    #[test]
+    fn memory_off_survives_approval_mode_rewrite() {
+        let dir = std::env::temp_dir().join(format!("omp-overlay-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let path = dir.join("wb-test.yml");
+        std::fs::write(&path, render_overlay(Some("yolo"), true)).expect("写 overlay");
+
+        assert!(
+            super::memory_off_in_file(&path),
+            "写出的 overlay 应能被认回记忆禁用"
+        );
+
+        // 模拟热切档：读-改-写后记忆标记仍在
+        let memory_off = super::memory_off_in_file(&path);
+        std::fs::write(&path, render_overlay(Some("write"), memory_off)).expect("重写 overlay");
+        assert!(
+            super::memory_off_in_file(&path),
+            "切档后记忆禁用标记不应丢失"
+        );
+
+        // 没有记忆段的文件读出来是 false（而不是误判 true）
+        std::fs::write(&path, render_overlay(Some("write"), false)).expect("重写 overlay");
+        assert!(
+            !super::memory_off_in_file(&path),
+            "没写 memory 段时不应认成禁用"
+        );
+
+        // 文件不存在时同样按 false 处理（不能让热切档整体失败）
+        assert!(!super::memory_off_in_file(&dir.join("missing.yml")));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

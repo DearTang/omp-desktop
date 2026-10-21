@@ -162,7 +162,7 @@ describe('侧栏排序规则', () => {
     wrapper.unmount()
   })
 
-  it('时间视图默认只铺前 8 条，可展开看全部（与分组视图同阈值）', async () => {
+  it('时间视图默认只铺前 6 条，可展开看全部（与分组视图同阈值）', async () => {
     seedTasks(
       Array.from({ length: 11 }, (_, index) => ({
         id: `t${index}`,
@@ -176,7 +176,7 @@ describe('侧栏排序规则', () => {
     useOmpProjectsStore().setSidebarView('time')
     await flushPromises()
 
-    expect(wrapper.findAll('.wb-timeline .wb-task')).toHaveLength(8)
+    expect(wrapper.findAll('.wb-timeline .wb-task')).toHaveLength(6)
 
     const more = wrapper.find('.wb-timeline .wb-group-more')
     expect(more.text()).toContain('11')
@@ -184,6 +184,71 @@ describe('侧栏排序规则', () => {
     await flushPromises()
 
     expect(wrapper.findAll('.wb-timeline .wb-task')).toHaveLength(11)
+    wrapper.unmount()
+  })
+})
+
+describe('分组「显示更多」是临时视图', () => {
+  /**
+   * 用户报的现象：点过「显示更多」后，把项目收起再展开，17 条照旧铺满，
+   * 看起来像阈值失效——只有重启应用才复位。折叠应结束该组的展开态。
+   */
+  function seedProject(count: number) {
+    seedTasks(
+      Array.from({ length: count }, (_, index) => ({
+        id: `s${index}`,
+        title: `会话 ${index}`,
+        cwd: 'F:\\proj1',
+        modified: 1000 - index,
+      })),
+    )
+  }
+
+  it('展开全部后收起项目，再展开回到预览条数', async () => {
+    seedProject(17)
+    const { wrapper } = await mountSidebar()
+
+    expect(wrapper.findAll('.wb-group-panel .wb-task')).toHaveLength(6)
+
+    await wrapper.find('.wb-group-more').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('.wb-group-panel .wb-task')).toHaveLength(17)
+
+    // 收起
+    await wrapper.find('.wb-group-title').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('.wb-group-panel .wb-task')).toHaveLength(0)
+
+    // 再展开：回到 6 条，而不是记忆里的 17 条
+    await wrapper.find('.wb-group-title').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('.wb-group-panel .wb-task')).toHaveLength(6)
+    expect(wrapper.find('.wb-group-more').text()).toContain('17')
+
+    wrapper.unmount()
+  })
+
+  it('批量收起同样结束展开态，再批量展开回到预览条数', async () => {
+    seedProject(17)
+    const { wrapper } = await mountSidebar()
+
+    await wrapper.find('.wb-group-more').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('.wb-group-panel .wb-task')).toHaveLength(17)
+
+    const foldAll = wrapper
+      .findAll('.wb-view .wb-tool-btn')
+      .find((node) => node.attributes('aria-label') === '全部收起')
+    await foldAll!.trigger('click')
+    await flushPromises()
+
+    const unfoldAll = wrapper
+      .findAll('.wb-view .wb-tool-btn')
+      .find((node) => node.attributes('aria-label') === '全部展开')
+    await unfoldAll!.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.findAll('.wb-group-panel .wb-task')).toHaveLength(6)
     wrapper.unmount()
   })
 })
@@ -592,7 +657,7 @@ describe('批量归档：运行中的会话不可选', () => {
 
 describe('定位当前会话', () => {
   /**
-   * 真实故障现场：项目下有几十个会话，分组默认只铺前 8 条（GROUP_PREVIEW），
+   * 真实故障现场：项目下有几十个会话，分组默认只铺前 6 条（GROUP_PREVIEW），
    * 当前会话排在后面时「定位」必须做三件事——切回按项目、展开分组、展开「显示更多」，
    * 最后滚到那一行。只做前两件（或展开后没等一帧）在界面上的表现就是「点了没反应」。
    */
@@ -659,8 +724,8 @@ describe('定位当前会话', () => {
       writable: true,
     })
 
-    // 时间视图同样只铺前 8 条：第 15 条要等「显示更多」才出现
-    expect(wrapper.findAll('.wb-timeline .wb-task')).toHaveLength(8)
+    // 时间视图同样只铺前 6 条：第 15 条要等「显示更多」才出现
+    expect(wrapper.findAll('.wb-timeline .wb-task')).toHaveLength(6)
 
     const locate = wrapper
       .findAll('.wb-view .wb-tool-btn')

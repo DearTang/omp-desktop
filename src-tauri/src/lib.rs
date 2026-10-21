@@ -7,14 +7,17 @@ mod account_tokens;
 mod approval_overlay;
 mod auth_capture;
 mod capabilities;
+mod clipboard_files;
 mod context_files;
 mod evolution;
+mod engine_caps;
 mod file_storage;
 mod float;
 mod git;
 mod http;
 mod image_files;
 mod info;
+mod log_export;
 mod logging;
 mod minimax_code_auth;
 mod models;
@@ -264,6 +267,8 @@ pub fn run() {
                 apps::open_html_export,
                 // 拖入的图片在 Tauri 下只有路径（HTML5 drop 被拦截），读成 base64 才能走多模态
                 image_files::read_image_file,
+                // 粘贴的文件只有剪贴板 CF_HDROP 里有路径（WebView2 的 File.path 恒为 null）
+                clipboard_files::clipboard_file_paths,
                 usage::get_usage_stats,
                 perf::app_perf_snapshot,
                 capabilities::list_capabilities,

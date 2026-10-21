@@ -395,6 +395,36 @@ describe('新 RPC 方法的命令名与载荷（对照 omp 命令表）', () => 
     expect('blocker' in first.tasks[1]).toBe(false)
   })
 
+  it('abortBash 只发 abort_bash，不打断回合（任务面板的「停止命令」用它）', async () => {
+    const session = new OmpSession('tab-abort-bash-only')
+    // 私有成员替身：本类没有公开注入点，测试里按已知形状赋值（非外部输入）
+    const internals: { started: boolean; markReady: () => void } = session as never
+    internals.started = true
+    internals.markReady()
+    const sentTypes: string[] = []
+    const send = vi.fn(async (type: string) => {
+      sentTypes.push(type)
+      return {}
+    })
+    const target: { send: unknown } = session as never
+    target.send = send
+
+    await session.abortBash()
+
+    // 只此一条：发了 abort 等于顺手把整个回合作废，与「只停命令」的语义相反
+    expect(sentTypes).toEqual(['abort_bash'])
+  })
+
+  it('abortBash 失败向上抛（老版本无该命令时调用方要能说出原因）', async () => {
+    const session = new OmpSession('tab-abort-bash-legacy')
+    const internals: { started: boolean; markReady: () => void } = session as never
+    internals.started = true
+    internals.markReady()
+    const target: { send: unknown } = session as never
+    target.send = vi.fn().mockRejectedValue(new Error('Unknown command: abort_bash'))
+    await expect(session.abortBash()).rejects.toThrow('abort_bash')
+  })
+
   it('set_auto_compaction 不回写本地状态（写入只由调用方负责，避免同字段两个写者）', async () => {
     const session = new OmpSession('tab-autocompact')
     ;(session as unknown as { send: unknown }).send = vi.fn().mockResolvedValue({})

@@ -20,9 +20,13 @@ const readImageFile = vi.fn(async (path: string) => ({
   mimeType: 'image/png',
 }))
 
+/** 剪贴板文件的桩：真实实现读 Windows CF_HDROP，见 src-tauri/src/clipboard_files.rs */
+const clipboardFilePaths = vi.fn(async (): Promise<string[]> => [])
+
 vi.mock('@/api/omp/commands', () => ({
   pickFiles: vi.fn(async () => []),
   readImageFile: (path: string) => readImageFile(path),
+  clipboardFilePaths: () => clipboardFilePaths(),
 }))
 
 setupMyUII18n(i18n)
@@ -107,5 +111,83 @@ describe('拖入文件按类型分流', () => {
     const extras = mountExtras()
     const added = await extras.addDroppedPathsSplit(['   ', 'C:/pics/one.png', ''])
     expect(added).toEqual({ images: 1, files: 0 })
+  })
+})
+
+/**
+ * 粘贴分流：WebView2 的 paste 事件里 `File.path` 恒为 null，文件真路径只能从
+ * 系统剪贴板（Rust 的 CF_HDROP）取。取到就走拖入那套分流；取不到（截图、
+ * 浏览器里的图、剪贴板被占）退回 HTML5 图片，带文本的粘贴一律放行给输入框。
+ */
+function pasteEvent(options: { text?: string; files?: Array<{ type: string; name?: string }> } = {}): {
+  event: ClipboardEvent
+  prevented: () => boolean
+} {
+  let prevented = false
+  const files = (options.files ?? []).map(
+    (spec) => new File(['x'], spec.name ?? 'shot.png', { type: spec.type }),
+  )
+  const clipboardData = {
+    items: files.map((file) => ({ kind: 'file', type: file.type, getAsFile: () => file })),
+    getData: (type: string) => (type === 'text/plain' ? (options.text ?? '') : ''),
+  }
+  const event = {
+    clipboardData,
+    preventDefault: () => {
+      prevented = true
+    },
+  } as unknown as ClipboardEvent
+  return { event, prevented: () => prevented }
+}
+
+describe('粘贴文件与图片', () => {
+  beforeEach(() => {
+    readImageFile.mockClear()
+    clipboardFilePaths.mockReset()
+    clipboardFilePaths.mockResolvedValue([])
+  })
+
+  it('图片走 HTML5 File，非图片走剪贴板路径，并吞掉粘贴', async () => {
+    clipboardFilePaths.mockResolvedValue(['C:/pics/shot.png', 'C:/docs/readme.md'])
+    const extras = mountExtras()
+    const { event, prevented } = pasteEvent({ files: [{ type: 'image/png', name: 'shot.png' }] })
+
+    expect(await extras.handlePaste(event)).toBe(true)
+    expect(prevented()).toBe(true)
+    // 剪贴板里的图片路径被过滤掉：那批字节已经以 File 形式进来了，不再按路径读原图
+    expect(extras.attachmentPaths()).toEqual(['C:/docs/readme.md'])
+    expect(extras.images.value).toHaveLength(1)
+    expect(readImageFile).not.toHaveBeenCalled()
+  })
+
+  it('带文本的粘贴不接管（在输入框里正常插入文本）', async () => {
+    clipboardFilePaths.mockResolvedValue(['C:/docs/readme.md'])
+    const extras = mountExtras()
+    const { event, prevented } = pasteEvent({ text: '一段文本', files: [{ type: 'image/png' }] })
+
+    expect(await extras.handlePaste(event)).toBe(false)
+    expect(prevented()).toBe(false)
+    expect(clipboardFilePaths).not.toHaveBeenCalled()
+    expect(extras.attachmentPaths()).toEqual([])
+  })
+
+  it('拿不到路径时退回 HTML5 图片粘贴', async () => {
+    const extras = mountExtras()
+    const { event, prevented } = pasteEvent({ files: [{ type: 'image/png', name: 'shot.png' }] })
+
+    expect(await extras.handlePaste(event)).toBe(true)
+    expect(prevented()).toBe(true)
+    expect(extras.images.value).toHaveLength(1)
+  })
+
+  it('剪贴板没有路径的非图片文件：吞掉粘贴但不产生附件', async () => {
+    const extras = mountExtras()
+    const { event, prevented } = pasteEvent({ files: [{ type: 'text/plain', name: 'notes.txt' }] })
+
+    // 有 file item 就必须同步吞掉（否则默认行为会往输入框里插文件名文本）；
+    // 但拿不到路径时无从挂附件，只能什么都不做
+    expect(await extras.handlePaste(event)).toBe(false)
+    expect(prevented()).toBe(true)
+    expect(extras.attachmentPaths()).toEqual([])
   })
 })

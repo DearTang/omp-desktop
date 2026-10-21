@@ -20,6 +20,30 @@ use crate::session_process::{
 
 pub const WORKFLOW_ACTOR_PREFIX: &str = "workflow-actor:";
 
+/// 记忆子系统的工具名（omp 侧 `MEMORY_BACKEND_TOOL_NAMES` 的子集）。
+///
+/// 桌面端的「禁用记忆工具」开关只认这几个名字：命中的即视为「用户要关记忆」，
+/// 于是本会话的 overlay 写上 `memory.backend: off`。
+///
+/// 为什么不逐个排除而要换成后端开关：omp 对 RPC 宿主默认 `memory.backend: off`
+/// （`protocolDefault: ["rpc","acp"]`），记忆工具因此**默认就不注册**；
+/// 用 `--tools` 排除它们需要列出「全部工具减去记忆工具」，而那份全量名单里
+/// 有 omp 已无的名字（python/notebook/browser/computer）→ 启动即退。
+/// `learn` 不在此列：它由 `autolearn.enabled` 单独控制，与后端无关。
+const MEMORY_TOOL_NAMES: &[&str] = &["memory_edit", "recall", "reflect", "retain"];
+
+/// 排除清单里点名了记忆工具 → 用户要关记忆子系统。
+///
+/// 大小写与首尾空白都不敏感（前端词条、配置手改都可能带来噪声）。
+fn wants_memory_off(excluded_tools: Option<&[String]>) -> bool {
+    excluded_tools.is_some_and(|tools| {
+        tools
+            .iter()
+            .map(|tool| tool.trim().to_lowercase())
+            .any(|tool| MEMORY_TOOL_NAMES.contains(&tool.as_str()))
+    })
+}
+
 pub type AgentLineObserver = Arc<dyn Fn(String) + Send + Sync>;
 pub type AgentExitObserver = Arc<dyn Fn(Option<i32>) + Send + Sync>;
 
@@ -374,7 +398,19 @@ pub(crate) fn start_agent_process(
         }
     }
 
-    let mut args: Vec<String> = vec!["--mode".into(), "rpc".into()];
+    // 启动模式：**优先 `rpc-ui`**，它比 `rpc` 多注册一个 `ask` 工具
+    // （模型向用户提问）。实测同一 omp 18.12.3：rpc 的 dumpTools 11 个没有 ask，
+    // rpc-ui 12 个有 ask ——`--mode rpc` 下 hasUI=false，`AskTool.createIf` 的门槛
+    // `canPromptUser ?? hasUI` 不成立，模型压根调不到提问。
+    //
+    // `rpc-ui` 是 18.4.x 才有的模式，老 omp 收到这个值会启动即退。桌面端不钉
+    // 最低 omp 版本，所以先探测再决定（探测失败一律当不支持，退回 rpc 仍能起会话）。
+    let mode = if crate::engine_caps::supports_rpc_ui() {
+        "rpc-ui"
+    } else {
+        "rpc"
+    };
+    let mut args: Vec<String> = vec!["--mode".into(), mode.into()];
     if let Some(dir) = workspace {
         args.push("--cwd".into());
         args.push(dir.to_string());
@@ -462,48 +498,26 @@ pub(crate) fn start_agent_process(
         }
         None => Vec::new(),
     };
+    // 记忆工具禁用：走 overlay 的 `memory.backend: off`，**不再**用 `--tools` 白名单。
+    //
+    // `--tools` 排除法在这个引擎上行不通（实测 omp 18.12.3）：
+    // 白名单里只要有一个**该会话没注册**的名字，omp 就启动即退（exit 2）——
+    //   - 名字不存在 → `Unknown tools in --tools: python, notebook, browser, computer`
+    //   - 名字存在但本会话没挂上 → `Built-in tools unavailable in this session: …`
+    // 记忆工具属后者：`memory.backend` 对 RPC 宿主默认 `off`（omp 的
+    // `protocolDefault: ["rpc","acp"]`），于是 memory_edit/recall/reflect/retain
+    // 永远不注册——「排除记忆工具」= 白名单写全 = 每次开会话都启动失败。
+    //
+    // `memory.backend` 是**设置项**（值域 off/local/hindsight/mnemopi/sharpshooter），
+    // overlay 层优先级高于项目层与全局层，写 `off` 一定盖住用户的全局配置。
+    // 它是启动期设置（会话建好后换后端要重开会话），与界面上的开关语义一致。
+    let memory_off = wants_memory_off(options.excluded_tools.as_deref());
     if let Some(allowed) = options.allowed_tools {
         if allowed.is_empty() {
             return Err("OMP 工具白名单不能为空".into());
         }
         args.push("--tools".into());
         args.push(allowed.join(","));
-    } else {
-        let excluded = options.excluded_tools.unwrap_or_default();
-        if !excluded.is_empty() {
-            const ALL_TOOLS: &[&str] = &[
-                "read",
-                "bash",
-                "edit",
-                "write",
-                "grep",
-                "glob",
-                "lsp",
-                "python",
-                "notebook",
-                "browser",
-                "computer",
-                "task",
-                "todo",
-                "web_search",
-                "ask",
-                "memory_edit",
-                "recall",
-                "reflect",
-                "retain",
-            ];
-            let excluded_lower: Vec<String> =
-                excluded.iter().map(|t| t.trim().to_lowercase()).collect();
-            let allowed: Vec<&str> = ALL_TOOLS
-                .iter()
-                .copied()
-                .filter(|t| !excluded_lower.iter().any(|excluded| excluded == *t))
-                .collect();
-            if !allowed.is_empty() {
-                args.push("--tools".into());
-                args.push(allowed.join(","));
-            }
-        }
     }
     // 审批档位 overlay：**放在所有可失败校验之后、spawn 之前**。
     // 文件写入是这条链上最后一件可能留下副作用的事，写成功就意味着紧接着要 spawn；
@@ -516,16 +530,17 @@ pub(crate) fn start_agent_process(
     // 两步取锁（先句柄后 guard）：链式会让临时 Arc 在语句末尾 drop。
     let overlay_lock = crate::approval_overlay::lock_handle(&tab_id);
     let _overlay_guard = overlay_lock.lock_ignore_poison();
-    let mut has_approval_overlay = false;
-    if let Some(mode) = approval_mode.as_deref() {
+    let mut has_overlay = false;
+    if approval_mode.is_some() || memory_off {
         // overlay 必须先落盘：omp 对 --config 是严格加载，文件缺失直接拒绝启动。
         // 写失败就得让会话启动失败——静默回落会让界面宣称的档位与引擎实际不符。
         // 用 write：本函数已持该 tab 的锁，write 按前置条件不再取锁
         // （它若内部取同一把锁就是自死锁，见函数文档）。
-        let path = crate::approval_overlay::write(app, &tab_id, mode)?;
+        let path =
+            crate::approval_overlay::write(app, &tab_id, approval_mode.as_deref(), memory_off)?;
         args.push("--config".into());
         args.push(path.to_string_lossy().to_string());
-        has_approval_overlay = true;
+        has_overlay = true;
     }
     // 代理解析收口到 proxy 模块：HTTP/HTTPS 直接透传（Bun 原生支持、按 userinfo 自动带
     // Proxy-Authorization），SOCKS 换成本地桥地址（Bun 的 fetch 不支持 socks5://）。
@@ -540,7 +555,7 @@ pub(crate) fn start_agent_process(
             // 是自死锁（还会连坐 START_LOCK，堵死之后所有会话启动）。
             drop(_overlay_guard);
             // 进程没起来，写下去的 overlay 就是垃圾：不清会在数据目录里越积越多
-            if has_approval_overlay {
+            if has_overlay {
                 crate::approval_overlay::remove(app, &tab_id);
             }
             log::error!("omp 启动失败 tab={tab_id}: {error}");

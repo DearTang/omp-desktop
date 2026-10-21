@@ -20,6 +20,7 @@ import {
   sumBuckets,
   toDayKey,
   usageYears,
+  weekColumns,
   yearDayKeys,
 } from '@/utils/usage'
 
@@ -51,6 +52,24 @@ function daysAgo(n: number): string {
 }
 
 describe('用量统计：日期区间', () => {
+  it('yearDayKeys 覆盖整年（含闰年 2 月 29 日）', () => {
+    expect(yearDayKeys(2024)).toHaveLength(366)
+    expect(yearDayKeys(2024)[0]).toBe('2024-01-01')
+    expect(yearDayKeys(2024).at(-1)).toBe('2024-12-31')
+    expect(yearDayKeys(2025)).toHaveLength(365)
+  })
+
+  it('weekColumns 按周一起算补齐两侧整周', () => {
+    // 2026-01-01 是周四：前面补 3 天，年末 12-31 是周四：后面补 3 天
+    expect(weekColumns('2026-01-01', '2026-12-31')).toBe(53)
+    // 2024 闰年 366 天，1-1 周一、12-31 周二 → 53 周
+    expect(weekColumns('2024-01-01', '2024-12-31')).toBe(53)
+    // 一整周
+    expect(weekColumns('2026-01-05', '2026-01-11')).toBe(1)
+    expect(weekColumns('2026-01-11', '2026-01-05')).toBe(0)
+    expect(weekColumns('bad', '2026-01-05')).toBe(0)
+  })
+
   it('dayKeysBetween 生成闭区间日期序列', () => {
     expect(dayKeysBetween('2026-09-01', '2026-09-04')).toEqual([
       '2026-09-01',

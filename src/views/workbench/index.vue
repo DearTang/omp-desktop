@@ -7,7 +7,7 @@
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, MyDialog, MyDropdown, MyIcon, MyPopover, MySelect, MyTooltip, notify, toast } from '@/components/MyUI'
+import { MyButton, MyDialog, MyDropdown, MyIcon, MyPopover, MySelect, MyTooltip, confirmDialog, notify, toast } from '@/components/MyUI'
 import type { MyDropdownItem, SelectOption } from '@/components/MyUI'
 import ComposerTextarea from './components/ComposerTextarea.vue'
 import { openInApp, pickFolder, gitWorktreeCreate, gitWorktreeRemove } from '@/api/omp/commands'
@@ -30,7 +30,7 @@ import { OMP_OPEN_TARGETS, OPEN_TARGET_LABEL_KEYS, type OmpOpenTarget } from '@/
 import { outputLanguageAppendPrompt } from '@/config/ompSettings'
 import { filterDeclaredModels, mergeDeclaredMissing } from '@/config/ompProviders'
 import { catalogToModelInfos, MODEL_CATALOG_TTL_MS } from '@/services/omp/model-catalog'
-import { CHAT_MODE_APPROVAL_TIER, CHAT_MODE_DOT_COLORS, CHAT_MODE_META, CHAT_MODES, normalizeChatMode, stripModeDirective, type OmpChatMode } from '@/config/ompPrompts'
+import { CHAT_MODE_APPROVAL_TIER, CHAT_MODE_DOT_COLORS, CHAT_MODE_META, CHAT_MODES, normalizeChatMode, stripModeDirective, stripSkillExpansion, type OmpChatMode } from '@/config/ompPrompts'
 import { useBusinessTypeLabel } from '@/composables/useBusinessTypeLabel'
 import { effortsOf, thinkingLevelsFor, configuredLevelOf } from '@/services/omp/thinking-levels'
 import { OmpSession } from '@/services/omp/rpc-client'
@@ -194,6 +194,10 @@ const welcomeCommands = computed(() => {
   return fallbackSlashCommands()
 })
 
+/** 欢迎态输入框光标（斜杠补全以光标为锚点；null = 按草稿末尾处理） */
+const welcomeCursor = ref<number | null>(null)
+const welcomeInputRef = ref<InstanceType<typeof ComposerTextarea> | null>(null)
+
 const {
   matches: slashMatches,
   matchCount: slashMatchCount,
@@ -202,7 +206,20 @@ const {
   sub: slashSub,
   accept: acceptSlash,
   handleKeydown: handleSlashKeydown,
-} = useSlashCommands(welcomeDraft, welcomeCommands)
+  caretAfterAccept: welcomeCaretAfterAccept,
+} = useSlashCommands(welcomeDraft, welcomeCommands, welcomeCursor)
+
+watch(welcomeCaretAfterAccept, (position) => {
+  if (position === null) return
+  welcomeCaretAfterAccept.value = null
+  void nextTick(() => welcomeInputRef.value?.setCaret(position))
+})
+
+function syncWelcomeCursor(event: Event): void {
+  const target = event.target as HTMLTextAreaElement | null
+  if (!target || typeof target.selectionStart !== 'number') return
+  welcomeCursor.value = target.selectionStart
+}
 const welcomeSlashListboxId = slashCommandListboxId('welcome-slash-commands')
 const welcomeSlashActiveOptionId = computed(() =>
   slashVisible.value ? slashCommandOptionId(welcomeSlashListboxId, slashIndex.value) : undefined,
@@ -322,6 +339,52 @@ function openRunTab(id: string): void {
   sessionUi.value.focusedRunId = id
   sessionUi.value.focusedAgentId = ''
   sessionUi.value.sideTab = 'terminal'
+}
+
+/**
+ * 任务面板的行内停止：子智能体按快照 id 硬中止（cancel_subagent），终端走 abort_bash。
+ *
+ * 智能体 id 有两套：面板发的是条目 id（工具调用 id 或 `${id}#${index}`），
+ * cancel_subagent 只认快照自己的 id，所以必须经 hudAgents 换一次键。
+ * 换不到就不发请求——必然 cancelled=false 的调用只会让用户以为按钮坏了。
+ */
+async function stopAgentRun(id: string): Promise<void> {
+  const session = activeSession.value
+  const agent = hudAgents.value.find((item) => item.id === id)
+  if (!session || !agent?.subagentId) return
+  const confirmed = await confirmDialog({
+    title: t('omp.hudStopAgent'),
+    message: t('omp.hudStopAgentConfirm'),
+    type: 'warning',
+  })
+  if (!confirmed) return
+  try {
+    const cancelled = await session.cancelSubagent(agent.subagentId)
+    if (cancelled) toast(t('omp.hudStopAgentDone'), { type: 'success' })
+    else toast(t('omp.hudStopAgentNoop'), { type: 'info' })
+    // 状态不手动改：omp 推 subagent_lifecycle 帧；补拉快照兜住竞态
+    await session.refreshSubagents().catch(() => undefined)
+  } catch (error) {
+    toast(`${t('omp.hudStopAgentFailed')}${error instanceof Error ? error.message : String(error)}`, { type: 'error' })
+  }
+}
+
+/** 停止运行中的 shell 命令（不打断 agent 回合）。omp 无单条粒度，确认框里说明了「全部」 */
+async function stopTerminalRuns(): Promise<void> {
+  const session = activeSession.value
+  if (!session) return
+  const confirmed = await confirmDialog({
+    title: t('omp.hudStopTerminal'),
+    message: t('omp.hudStopTerminalConfirm'),
+    type: 'warning',
+  })
+  if (!confirmed) return
+  try {
+    await session.abortBash()
+    toast(t('omp.hudStopTerminalDone'), { type: 'success' })
+  } catch (error) {
+    toast(`${t('omp.hudStopTerminalFailed')}${error instanceof Error ? error.message : String(error)}`, { type: 'error' })
+  }
 }
 
 /** 侧问开关（TranscriptPane 状态条上的那枚按钮）：只管自己的对话框，不再动 sideTab */
@@ -729,11 +792,11 @@ watch(
 )
 
 /**
- * 历史问题面板分支完成：所选问题恢复为草稿（可能携带历史模式指令，先剥离），
- * 回填输入栏聚焦，由用户修改后重新发出——发出即走新分支。
+ * 历史问题面板分支完成：所选问题恢复为草稿（可能携带历史模式指令与误粘的
+ * 技能展开正文，先剥离），回填输入栏聚焦，由用户修改后重新发出——发出即走新分支。
  */
 function onSessionBranched(text: string): void {
-  const draft = stripModeDirective(text).trim()
+  const draft = stripSkillExpansion(stripModeDirective(text)).trim()
   if (draft) void composerRef.value?.fillDraft(draft)
   composerRef.value?.focus()
 }
@@ -2263,6 +2326,8 @@ onBeforeUnmount(() => {
                 :active-run-id="sessionUi.focusedRunId"
                 @select-agent="openAgentTab"
                 @select-run="openRunTab"
+                @stop-agent="stopAgentRun"
+                @stop-terminal="stopTerminalRuns"
               />
             </div>
             <!-- 输入框跟着主列走：副窗口开着时它只占主列宽，不横跨到副窗下方。
@@ -2443,6 +2508,7 @@ onBeforeUnmount(() => {
           />
 
           <ComposerTextarea
+            ref="welcomeInputRef"
             v-model="welcomeDraft"
             class="welcome-input"
             role="combobox"
@@ -2455,6 +2521,10 @@ onBeforeUnmount(() => {
             :placeholder="t('omp.welcomePlaceholder')"
             :disabled="extras.optimizing.value"
             @keydown="onWelcomeKeydown"
+            @keyup="syncWelcomeCursor"
+            @input="syncWelcomeCursor"
+            @click="syncWelcomeCursor"
+            @select="syncWelcomeCursor"
             @paste="extras.handlePaste"
           />
 

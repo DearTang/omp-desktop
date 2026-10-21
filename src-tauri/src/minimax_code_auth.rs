@@ -80,10 +80,23 @@ impl Region {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct CodeAuth {
     pub token: String,
     pub region: Region,
+}
+
+/// 脱敏 Debug：token 只报长度与存在性。
+/// derive Debug 会把 token 明文写进任何 `{:?}` 格式化——本模块的姿态是
+/// 凭据零日志，一行 `log::debug!("{auth:?}")` 就破防。
+impl std::fmt::Debug for CodeAuth {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CodeAuth")
+            .field("token", &"<redacted>")
+            .field("region", &self.region)
+            .finish()
+    }
 }
 
 /* ---------- 自管凭据文件 ---------- */
@@ -102,7 +115,7 @@ fn store_path() -> Option<&'static std::path::Path> {
     STORE_PATH.get().map(|path| path.as_path())
 }
 
-#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 struct StoredAuth {
     region: String,
@@ -111,6 +124,19 @@ struct StoredAuth {
     refresh_token: String,
     #[serde(default)]
     expires_at_ms: u64,
+}
+
+/// 脱敏 Debug：access/refresh token 一律不显形（理由同 CodeAuth）。
+impl std::fmt::Debug for StoredAuth {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StoredAuth")
+            .field("region", &self.region)
+            .field("access_token", &"<redacted>")
+            .field("refresh_token", &"<redacted>")
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
 }
 
 fn load_store() -> Option<StoredAuth> {
@@ -233,7 +259,11 @@ async fn refresh(stored: StoredAuth, region: Region) -> Result<CodeAuth, AuthErr
         ("scope", SCOPE),
         ("audience", AUDIENCE),
     ];
-    let body = post_form(&format!("{}/oauth2/token", region.account_origin()), &form)
+    let body = post_form(
+        crate::http::client(),
+        &format!("{}/oauth2/token", region.account_origin()),
+        &form,
+    )
         .await
         .map_err(|error| AuthError::unreachable(error))?;
     // 响应能解析但没有 token：网关不认这枚 refresh token，属凭据失效。
@@ -288,9 +318,29 @@ fn pkce_pair() -> (String, String) {
     (verifier, challenge)
 }
 
+/// 状态码是不是「服务暂时不可达」（不是凭据问题）。
+///
+/// 5xx 与 429 走这条：网关抽风或限流，凭据本身可能完全有效。
+/// 400（invalid_grant）不在此列——那才是真正的凭据失效。
+fn is_transient_status(status: u16) -> bool {
+    (500..=599).contains(&status) || status == 429
+}
+
 /// 表单 POST → JSON。网络/解析错误统一转可读中文。
-async fn post_form(url: &str, form: &[(&str, &str)]) -> Result<Value, String> {
-    let response = crate::http::client()
+///
+/// **5xx 与 429 单独短路**：这类响应体常常也是合法 JSON（如
+/// `{"error":"temporarily_unavailable"}`），若放行到解析层，调用方会把它
+/// 当成「响应里没有 token」→ 判成凭据失效（401），而账号其实只是暂时抽风。
+///
+/// client 走参数：测试要连本机 127.0.0.1 的服务，必须 `no_proxy`——
+/// reqwest 0.12 默认探测 Windows 系统代理（WinINET），会把 127.0.0.1
+/// 也发给代理外拨，直接 dns error。
+async fn post_form(
+    client: &reqwest::Client,
+    url: &str,
+    form: &[(&str, &str)],
+) -> Result<Value, String> {
+    let response = client
         .post(url)
         .timeout(HTTP_TIMEOUT)
         .header("accept", "application/json")
@@ -299,6 +349,9 @@ async fn post_form(url: &str, form: &[(&str, &str)]) -> Result<Value, String> {
         .await
         .map_err(|error| format!("连接 MiniMax 账号服务失败：{error}"))?;
     let status = response.status();
+    if is_transient_status(status.as_u16()) {
+        return Err(format!("账号服务暂时不可用（HTTP {status}）"));
+    }
     let text = response
         .text()
         .await
@@ -373,7 +426,12 @@ async fn start_login(region: Region) -> Result<LoginStart, String> {
         ("code_challenge", challenge.as_str()),
         ("code_challenge_method", "S256"),
     ];
-    let body = post_form(&format!("{}/oauth2/device/code", region.account_origin()), &form).await?;
+    let body = post_form(
+        crate::http::client(),
+        &format!("{}/oauth2/device/code", region.account_origin()),
+        &form,
+    )
+    .await?;
     let now = now_ms();
     let parsed = parse_device_authorization(&body, now).ok_or("授权服务返回的数据不完整")?;
 
@@ -407,9 +465,21 @@ async fn poll_login() -> LoginPoll {
         ("client_id", CLIENT_ID),
         ("code_verifier", flow.code_verifier.as_str()),
     ];
-    let body = match post_form(&format!("{}/oauth2/token", flow.region.account_origin()), &form).await {
+    let body = match post_form(
+        crate::http::client(),
+        &format!("{}/oauth2/token", flow.region.account_origin()),
+        &form,
+    )
+    .await
+    {
         Ok(body) => body,
-        Err(error) => return LoginPoll { status: "failed".into(), error: Some(error) },
+        // 传输错误 / 5xx / 429 都是「暂时不可达」：设备码还有效，
+        // 下一拍再问即可。报 failed 会让前端 stop() 掉整个流程——
+        // 用户明明已在浏览器里授权成功，却因一次网络抖动被判失败、授权码作废。
+        Err(error) => {
+            log::warn!("MiniMax 设备码轮询暂时不可用（保持轮询）：{error}");
+            return LoginPoll { status: "pending".into(), error: None };
+        }
     };
     match classify_token_response(&body, now_ms()) {
         TokenOutcome::Grant(grant) => {
@@ -811,5 +881,111 @@ mod tests {
         }
 
         assert_eq!(overlapped.load(Ordering::SeqCst), 0, "刷新锁没有互斥");
+    }
+
+    /// 5xx / 429 是「服务暂时不可达」，不是凭据失效——
+    /// 它们的响应体常常也是合法 JSON（{"error":"temporarily_unavailable"}），
+    /// 放行到解析层会被判成「没拿到 token」→ 401，把网关抖动说成凭据死亡。
+    #[test]
+    fn transient_status_is_not_credential_problem() {
+        for status in [429, 500, 502, 503, 504] {
+            assert!(is_transient_status(status), "{status} 应算暂时不可达");
+        }
+        // 400（invalid_grant）与其它 4xx 才是凭据问题
+        for status in [400, 401, 403, 404] {
+            assert!(!is_transient_status(status), "{status} 不应算暂时不可达");
+        }
+    }
+
+    /// Debug 不得显形 token：任何 `{:?}` 都会进日志。
+    #[test]
+    fn debug_output_redacts_tokens() {
+        let auth = CodeAuth { token: "secret-access-token".into(), region: Region::Cn };
+        let text = format!("{auth:?}");
+        assert!(!text.contains("secret-access-token"), "{text}");
+
+        let stored = StoredAuth {
+            region: "cn".into(),
+            access_token: "mmoat_secret".into(),
+            refresh_token: "mmort_secret".into(),
+            expires_at_ms: 1,
+        };
+        let text = format!("{stored:?}");
+        assert!(!text.contains("mmoat_secret"), "{text}");
+        assert!(!text.contains("mmort_secret"), "{text}");
+
+    }
+
+    /// 端到端：503 + 合法 JSON 错误体必须被 post_form 短路成 Err，
+    /// 而不是解析成功后再被上层判成「凭据失效」。
+    #[tokio::test]
+    async fn post_form_short_circuits_server_error_with_json_body() {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+
+        // 本机开了系统代理时，reqwest 0.12 会把 127.0.0.1 也发给代理外拨
+        // （它默认探测 WinINET），本地测试服务会变成 dns error。
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("构建测试客户端失败");
+        let router = axum::Router::new().route(
+            "/oauth2/token",
+            axum::routing::post(|| async {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    r#"{"error":"temporarily_unavailable"}"#,
+                )
+                    .into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("local_addr").port();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let url = format!("http://127.0.0.1:{port}/oauth2/token");
+        let error = post_form(&client, &url, &[("grant_type", "refresh_token")])
+            .await
+            .expect_err("503 必须短路成 Err");
+        assert!(error.contains("暂时不可用"), "{error}");
+        assert!(error.contains("503"), "{error}");
+
+        server.abort();
+    }
+
+    /// 400（invalid_grant）不短路：它要走到解析层，由上层判成凭据失效。
+    #[tokio::test]
+    async fn post_form_keeps_client_error_for_credential_diagnosis() {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+
+        // 本机开了系统代理时，reqwest 0.12 会把 127.0.0.1 也发给代理外拨
+        // （它默认探测 WinINET），本地测试服务会变成 dns error。
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("构建测试客户端失败");
+        let router = axum::Router::new().route(
+            "/oauth2/token",
+            axum::routing::post(|| async {
+                (StatusCode::BAD_REQUEST, r#"{"error":"invalid_grant"}"#).into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("local_addr").port();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let url = format!("http://127.0.0.1:{port}/oauth2/token");
+        // 不短路：body 解析成功，由 classify_token_response 判成 Failed
+        let body = post_form(&client, &url, &[("grant_type", "refresh_token")])
+            .await
+            .expect("400 不该被短路");
+        assert_eq!(body.get("error").and_then(|v| v.as_str()), Some("invalid_grant"));
+
+        server.abort();
     }
 }

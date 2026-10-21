@@ -21,7 +21,7 @@ import { computed, ref, watch } from 'vue'
 import { useLocale } from '@/composables/useLocale'
 import { MyIcon, MyTag, MyTooltip, confirmDialog, toast } from '@/components/MyUI'
 import { relativeTimeKey, useOmpTasksStore } from '@/stores/modules/omp-tasks'
-import { stripModeDirective } from '@/config/ompPrompts'
+import { stripModeDirective, stripSkillExpansion } from '@/config/ompPrompts'
 import type { OmpSession } from '@/services/omp/rpc-client'
 import type { HistoryTurnSummary, SessionTreeNodeView, SessionTreeView } from '@/services/omp/transcript'
 import { formatDurationLong } from '@/services/omp/turn-stats'
@@ -80,8 +80,8 @@ function defaultCollapsed(view: SessionTreeView): Set<string> {
   return next
 }
 
-/** 展示与配对共用：剥离对话模式指令后的问题正文 */
-const displayText = (raw: string): string => stripModeDirective(raw).trim()
+/** 展示与配对共用：剥离对话模式指令与误粘的技能展开后的问题正文 */
+const displayText = (raw: string): string => stripSkillExpansion(stripModeDirective(raw)).trim()
 
 const rows = computed<QuestionRow[]>(() =>
   buildQuestionRows(props.session?.state.messages ?? [], tree.value, displayText),

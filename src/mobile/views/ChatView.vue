@@ -11,7 +11,7 @@ import ApproveView from './ApproveView.vue'
 import { renderMarkdown, type MarkdownSegment } from '@/services/omp/markdown'
 import type { ChatMessage } from '@/services/omp/transcript'
 import type { OmpImageContent } from '@/api/omp/types'
-import { CHAT_MODES, stripModeDirective, type OmpChatMode } from '@/config/ompPrompts'
+import { CHAT_MODES, stripModeDirective, stripSkillExpansion, type OmpChatMode } from '@/config/ompPrompts'
 import TaskPanel from './TaskPanel.vue'
 import { currentTurnTools, summarizeTools } from '@/views/workbench/components/task-hud'
 import { fileToMobileImage, type MobileImage } from '../utils/image'
@@ -324,7 +324,7 @@ function segmentsFor(message: ChatMessage): MarkdownSegment[] {
   // 用户行还要剥掉模式指令前缀：它是给模型的静默设定，不是他打字的内容，
   // 桌面端（MessageRow）也在展示层剥掉，手机端不同步的话会看到一大段
   // 自己没写过的文字凭空冒出来。
-  const text = message.role === 'user' ? stripModeDirective(message.text) : message.text
+  const text = message.role === 'user' ? stripSkillExpansion(stripModeDirective(message.text)) : message.text
   return text ? [{ kind: 'html', html: escapeHtml(text) }] : []
 }
 

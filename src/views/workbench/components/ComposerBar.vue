@@ -137,6 +137,11 @@ const historyItems = computed<CommandItem[]>(() =>
 )
 const sending = ref(false)
 const inputRef = ref<InstanceType<typeof ComposerTextarea> | null>(null)
+/**
+ * 输入框光标位置（textarea.selectionStart）。斜杠补全以光标为锚点，
+ * 所以每次按键/点击/选择都要同步；null = 尚未拿到（composable 按末尾处理）。
+ */
+const cursorPos = ref<number | null>(null)
 /** 编辑中的队列项正文（不含模式指令与附件清单）：对话框打开期间由它持有。
  *  声明在顶部：切会话的同步 watch（immediate）里会清它，放后段会踩 TDZ */
 const editBody = ref('')
@@ -616,7 +621,26 @@ const {
   sub: slashSub,
   accept: acceptSlash,
   handleKeydown: handleSlashKeydown,
-} = useSlashCommands(draft, commands)
+  caretAfterAccept,
+} = useSlashCommands(draft, commands, cursorPos)
+
+/**
+ * 补全回填后把光标放回 token 之后：v-model 回写是异步的，必须等下一帧。
+ * 不设的话光标会停在末尾——在「先写问题、再回开头补 /」的场景里，
+ * 用户接着打字会插到问题结尾而不是命令参数处。
+ */
+watch(caretAfterAccept, (position) => {
+  if (position === null) return
+  caretAfterAccept.value = null
+  void nextTick(() => inputRef.value?.setCaret(position))
+})
+
+/** 同步 textarea 光标：keyup/click/select 都会改变它，input 按键不足以覆盖鼠标移动 */
+function syncCursor(event: Event): void {
+  const target = event.target as HTMLTextAreaElement | null
+  if (!target || typeof target.selectionStart !== 'number') return
+  cursorPos.value = target.selectionStart
+}
 const slashListboxId = slashCommandListboxId('composer-slash-commands')
 const slashActiveOptionId = computed(() =>
   slashVisible.value ? slashCommandOptionId(slashListboxId, slashIndex.value) : undefined,
@@ -1439,6 +1463,10 @@ defineExpose({
       :placeholder="t('omp.inputPlaceholder')"
       :disabled="!props.session || props.session.state.status.exited || optimizing"
       @keydown="onKeydown"
+      @keyup="syncCursor"
+      @input="syncCursor"
+      @click="syncCursor"
+      @select="syncCursor"
       @paste="onPaste"
     />
 

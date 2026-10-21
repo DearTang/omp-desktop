@@ -47,6 +47,10 @@ let timer: number | null = null
 let mounted = 0
 /** 平台不支持（available=false）：终态，不再轮询 */
 let unsupported = false
+/** 连续「平台不支持」的拍数：一次不算数——单次 false 可能是采样异常，
+ * 当成永久结论会让读数消失到重启。连续 3 拍（15 秒）才认。 */
+const UNSUPPORTED_STREAK_LIMIT = 3
+let unavailableStreak = 0
 /** 连续失败次数：首次失败记一条日志，别让读数静默冻结到用户怀疑人生 */
 let failures = 0
 
@@ -58,9 +62,16 @@ async function poll(): Promise<void> {
     snapshot.value = next
     failures = 0
     // 平台不支持是终态：继续每 5 秒打一次 IPC 永远不会有数据，纯空转。
+    // 但单次 false 不足以定性——采样任务异常也会走到这里（后端已改回 Err，
+    // 这里再兜一层），连续 3 拍才认。
     if (!next.available) {
-      unsupported = true
-      stopTimer()
+      unavailableStreak += 1
+      if (unavailableStreak >= UNSUPPORTED_STREAK_LIMIT) {
+        unsupported = true
+        stopTimer()
+      }
+    } else {
+      unavailableStreak = 0
     }
   } catch (error) {
     // 采样失败不是错误状态：保留上一拍读数，别让页脚闪成空。

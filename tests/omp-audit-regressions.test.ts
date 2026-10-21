@@ -147,10 +147,18 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     })
     await new Promise((resolve) => setTimeout(resolve, 50))
 
-    // 点第一个问题的第一个选项；第二个问题（多选）也点一个，凑齐必答
-    const optionButtons = [...document.querySelectorAll('.el-dialog .ui-request-option')] as HTMLElement[]
+    // 一次呈现一题：先在第 1 题选一个选项，再翻到第 2 题选一个，凑齐必答
+    const optionButtons = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
     optionButtons.find((b) => (b.textContent ?? '').includes('PostgreSQL'))?.click()
-    optionButtons.find((b) => (b.textContent ?? '').includes('缓存'))?.click()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    // 翻页到第 2 题（多选）
+    const next = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+      (b.getAttribute('aria-label') ?? '').includes('下一题'),
+    ) as HTMLElement | undefined
+    next?.click()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    const multiButtons = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    multiButtons.find((b) => (b.textContent ?? '').includes('缓存'))?.click()
     await new Promise((resolve) => setTimeout(resolve, 30))
 
     const confirm = [...document.querySelectorAll('.el-dialog button')].find((b) =>
@@ -179,7 +187,7 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     })
     await new Promise((resolve) => setTimeout(resolve, 50))
 
-    // 第一个问题只填文本；第二个问题点一个选项
+    // 第一个问题只填文本；翻到第二个问题点一个选项
     const inputs = [...document.querySelectorAll('.el-dialog input[type="text"], .el-dialog input:not([type])')] as HTMLInputElement[]
     const customInput = inputs.find((el) => (el.placeholder ?? '').includes('自定义')) as HTMLInputElement | undefined
     if (customInput) {
@@ -187,8 +195,13 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
       customInput.dispatchEvent(new Event('input', { bubbles: true }))
     }
     await new Promise((resolve) => setTimeout(resolve, 30))
-    const optionButtons = [...document.querySelectorAll('.el-dialog .ui-request-option')] as HTMLElement[]
-    optionButtons.find((b) => (b.textContent ?? '').includes('缓存'))?.click()
+    const next = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+      (b.getAttribute('aria-label') ?? '').includes('下一题'),
+    ) as HTMLElement | undefined
+    next?.click()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    const multiButtons = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    multiButtons.find((b) => (b.textContent ?? '').includes('缓存'))?.click()
     await new Promise((resolve) => setTimeout(resolve, 30))
 
     const confirm = [...document.querySelectorAll('.el-dialog button')].find((b) =>
@@ -205,6 +218,220 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
       expect(first?.selectedOptions).toEqual([])
       expect(first?.customInput).toBe('用 MySQL')
     }
+    wrapper.unmount()
+  })
+
+  /**
+   * 逐题呈现（本次改动的核心交互）：一次只显示一题，翻页不丢答案，
+   * 末题提交时整份 answers[] 一次送出（omp 要求长度与 questions[] 一致）。
+   */
+  it('一次只呈现一题，翻页不丢答案，末题提交整份', async () => {
+    const request = askRequest()
+    const { session, calls } = makeSession({ goal: null, uiRequests: [request] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+
+    // 初始只呈现第 1 题：第 2 题的选项不在 DOM 里
+    const firstPage = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    expect(firstPage.some((b) => (b.textContent ?? '').includes('PostgreSQL'))).toBe(true)
+    expect(firstPage.some((b) => (b.textContent ?? '').includes('缓存'))).toBe(false)
+    // 题号指示是 1 / 2
+    expect(document.querySelector('.el-dialog .ask-pager-count')?.textContent?.trim()).toBe('1 / 2')
+
+    // 选第 1 题的选项
+    firstPage.find((b) => (b.textContent ?? '').includes('PostgreSQL'))?.click()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+
+    // 翻到第 2 题
+    const next = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+      (b.getAttribute('aria-label') ?? '').includes('下一题'),
+    ) as HTMLElement | undefined
+    next?.click()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(document.querySelector('.el-dialog .ask-pager-count')?.textContent?.trim()).toBe('2 / 2')
+    const secondPage = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    expect(secondPage.some((b) => (b.textContent ?? '').includes('缓存'))).toBe(true)
+
+    // 翻回第 1 题：答案还在
+    const prev = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+      (b.getAttribute('aria-label') ?? '').includes('上一题'),
+    ) as HTMLElement | undefined
+    prev?.click()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    const back = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    expect(
+      back.find((b) => (b.textContent ?? '').includes('PostgreSQL'))?.className ?? '',
+    ).toContain('is-chosen')
+
+    // 走到末题并作答后提交：answers[] 一次带齐两题
+    next?.click()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    const multiButtons = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    multiButtons.find((b) => (b.textContent ?? '').includes('缓存'))?.click()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    const confirm = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+      (b.textContent ?? '').trim().includes('确认'),
+    ) as HTMLElement | undefined
+    confirm?.click()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+
+    const respond = calls.find((c) => c.method === 'respondUi')
+    expect(respond).toBeTruthy()
+    const answers = (respond?.args[1] as { answers: Array<Record<string, unknown>> }).answers
+    // omp 校验：answers 长度与 questions 长度一致，顺序一致
+    expect(answers).toHaveLength(2)
+    expect(answers[0]?.id).toBe('q1')
+    expect(answers[0]?.selectedOptions).toEqual(['PostgreSQL'])
+    expect(answers[1]?.id).toBe('q2')
+    expect(answers[1]?.selectedOptions).toEqual(['缓存'])
+    wrapper.unmount()
+  })
+
+  /**
+   * 键盘：↑↓ 只移动高亮，空格才把高亮项写进草稿，Enter 是推进。
+   *
+   * 用「↑↓ 改选中态」是不行的：多选题上那会把用户的勾选一路改掉——
+   * 用户想加一项，按两下方向键就把上一项取消了。
+   *
+   * 用「Enter 选中」也不行：Enter 同时是「推进」，焦点停在选项上时
+   * 按两下就会把刚选的那项又切掉（双击陷阱）。故选中改由空格承担。
+   */
+  it('方向键只移动高亮，空格才选中，Enter 是推进', async () => {
+    const request = askRequest()
+    const { session, calls } = makeSession({ goal: null, uiRequests: [request] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+
+    const card = document.querySelector('.el-dialog .ui-request-ask') as HTMLElement
+    // ↓ 移动高亮到第 2 项
+    card.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    const highlighted = [...document.querySelectorAll('.el-dialog .ask-option')]
+    expect(highlighted[1]?.className ?? '').toContain('is-highlight')
+    // 高亮 ≠ 选中：还没写进草稿
+    expect(highlighted[1]?.className ?? '').not.toContain('is-chosen')
+
+    // 空格选中高亮项
+    card.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }))
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    const afterSpace = [...document.querySelectorAll('.el-dialog .ask-option')]
+    expect(afterSpace[1]?.className ?? '').toContain('is-chosen')
+
+    // 再按一次空格：单选仍是选中（不像点击那样取消），不会把答案清空
+    card.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }))
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    const afterSecondSpace = [...document.querySelectorAll('.el-dialog .ask-option')]
+    expect(afterSecondSpace[1]?.className ?? '').toContain('is-chosen')
+    wrapper.unmount()
+  })
+
+  /**
+   * Enter 提交要走完整性校验：末题没答完时不能发出应答。
+   * 校验不能只挂在按钮的 disabled 上——键盘路径绕过了按钮禁用态。
+   */
+  it('末题未答完时按 Enter 不发出应答', async () => {
+    const request = askRequest()
+    const { session, calls } = makeSession({ goal: null, uiRequests: [request] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+
+    const card = document.querySelector('.el-dialog .ui-request-ask') as HTMLElement
+    // 第 1 题作答
+    const firstPage = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    firstPage.find((b) => (b.textContent ?? '').includes('PostgreSQL'))?.click()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    // Enter 推进到末题（第 2 题）
+    card.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(document.querySelector('.el-dialog .ask-pager-count')?.textContent?.trim()).toBe('2 / 2')
+    // 末题未作答，再按 Enter：整份不发
+    card.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(calls.find((c) => c.method === 'respondUi')).toBeFalsy()
+    wrapper.unmount()
+  })
+
+  /**
+   * 焦点在自由回答框里时，方向键/Enter 归输入框，卡片不得劫持。
+   *
+   * 回归：卡片上的 keydown 处理器此前无条件 `preventDefault` 方向键与 Enter，
+   * 用户在回答框里按 ↑↓ 想移动光标、按 Enter 想换行，全被吃掉——
+   * 表现为「输入框里方向键和回车失灵」。
+   */
+  it('焦点在自由回答框时方向键与 Enter 不被卡片劫持', async () => {
+    const request = askRequest()
+    const { session, calls } = makeSession({ goal: null, uiRequests: [request] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+
+    const input = [...document.querySelectorAll('.el-dialog input')].find(
+      (el) => (el.getAttribute('placeholder') ?? '').includes('自定义'),
+    ) as HTMLInputElement | undefined
+    expect(input).toBeTruthy()
+
+    const arrow = new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })
+    input?.dispatchEvent(arrow)
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    // 未被 preventDefault → 浏览器原生处理光标移动
+    expect(arrow.defaultPrevented).toBe(false)
+
+    const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+    input?.dispatchEvent(enter)
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(enter.defaultPrevented).toBe(false)
+    // 也没误触发提交
+    expect(calls.find((c) => c.method === 'respondUi')).toBeFalsy()
+    wrapper.unmount()
+  })
+
+  /**
+   * 末题未作答时不能提交：omp 的应答契约要求每题都有答案
+   * （少一个 answer 整份被拒：`Ask dialog response must carry N answers`）。
+   */
+  it('末题未作答时提交按钮禁用', async () => {
+    const request = askRequest()
+    const { session, calls } = makeSession({ goal: null, uiRequests: [request] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+
+    // 第 1 题作答后翻到第 2 题，此时末题未作答 → 提交按钮禁用
+    const firstPage = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    firstPage.find((b) => (b.textContent ?? '').includes('PostgreSQL'))?.click()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    const next = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+      (b.getAttribute('aria-label') ?? '').includes('下一题'),
+    ) as HTMLElement | undefined
+    next?.click()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+
+    const confirm = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+      (b.textContent ?? '').trim().includes('确认'),
+    ) as HTMLButtonElement | undefined
+    expect(confirm?.disabled).toBe(true)
+    // 禁用时点不动，不会发出应答
+    confirm?.click()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(calls.find((c) => c.method === 'respondUi')).toBeFalsy()
     wrapper.unmount()
   })
 })

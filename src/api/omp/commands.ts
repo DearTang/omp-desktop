@@ -2,7 +2,7 @@
  * 桌面命令的类型化封装：前端统一从这里调用 Rust 侧命令，
  * 不直接触碰 @tauri-apps/api（bridge 内懒加载）。
  */
-import { invokeCommand } from './bridge'
+import { invokeCommand, isTauriRuntime } from './bridge'
 import { resolveWorkspacePath } from '@/services/omp/workspace-aliases'
 import type { OmpInstallChannel } from '@/config/ompInstall'
 import type { OmpOpenTarget } from '@/config/ompOpen'
@@ -356,6 +356,18 @@ export function readImageFile(path: string): Promise<{ data: string; mimeType: s
     data,
     mimeType,
   }))
+}
+
+/**
+ * 系统剪贴板里的文件路径（资源管理器复制/剪切的那批）。
+ *
+ * WebView2 的 paste 事件里 `File.path` 恒为 null（实测），附件通道又是路径制的，
+ * 所以只能问 Rust 要剪贴板的 `CF_HDROP`。浏览器预览没有系统剪贴板，返回空数组。
+ */
+export async function clipboardFilePaths(): Promise<string[]> {
+  const { isTauriRuntime } = await import('./bridge')
+  if (!isTauriRuntime()) return []
+  return invokeCommand<string[]>('clipboard_file_paths')
 }
 
 /**

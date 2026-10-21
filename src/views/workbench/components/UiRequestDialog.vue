@@ -228,7 +228,10 @@ interface AskDraft {
 
 const askDrafts = ref<Record<string, AskDraft>>({})
 
-/** 为 ask 请求初始化草稿：单选预选 recommended，多选留空 */
+/** 当前呈现第几题（一次 ask 打包多题，界面上一次只呈现一题） */
+const askPage = ref(0)
+
+/** 为 ask 请求初始化草稿：单选预选 recommended，多选留空；翻页回到第一题 */
 function resetAskDrafts(): void {
   const current = request.value
   const drafts: Record<string, AskDraft> = {}
@@ -241,6 +244,8 @@ function resetAskDrafts(): void {
     drafts[question.id] = { selected: preselected, custom: '' }
   }
   askDrafts.value = drafts
+  askPage.value = 0
+  askHighlight.value = 0
 }
 
 /**
@@ -274,6 +279,25 @@ function toggleAskOption(questionId: string, label: string, multi: boolean): voi
 
 function isAskChosen(questionId: string, label: string): boolean {
   return askDraft(questionId).selected.includes(label)
+}
+
+/**
+ * 键盘选中（空格）：单选**设为该项**，多选切换。
+ *
+ * 与点击的 `toggleAskOption` 的差别只在单选：点击已选中项是「取消选择」（用户
+ * 想要空答案），而键盘按空格重复落在同一项上应当保持选中——否则键盘用户
+ * 连按两次空格就把答案清空了，没有任何提示。
+ */
+function selectAskOption(questionId: string, label: string, multi: boolean): void {
+  const draft = askDraft(questionId)
+  if (multi) {
+    const index = draft.selected.indexOf(label)
+    if (index >= 0) draft.selected.splice(index, 1)
+    else draft.selected.push(label)
+  } else {
+    draft.selected = [label]
+  }
+  askDrafts.value = { ...askDrafts.value, [questionId]: draft }
 }
 
 /** 单选问题已选中选项时，不再接受自由文本（omp 侧会拒绝两者并存的答案） */
@@ -314,6 +338,92 @@ const askComplete = computed(() => {
     return draft.selected.length > 0 || draft.custom.trim().length > 0
   })
 })
+
+/** 当前页的那道题（界面上一次只呈现一题） */
+const askCurrent = computed(() => (request.value?.questions ?? [])[askPage.value] ?? null)
+
+/** 还有下一题吗 */
+const askHasNext = computed(() => askPage.value < (request.value?.questions?.length ?? 0) - 1)
+
+/** 键盘高亮的选项下标（与「已选中」是两件事，见 onAskKeydown） */
+const askHighlight = ref(0)
+
+/** 选项组 DOM（↑↓ 移动后把焦点落到高亮项，屏幕阅读器才跟得上） */
+const askOptionGroup = ref<HTMLElement | null>(null)
+
+function focusAskOption(index: number): void {
+  void nextTick(() => {
+    askOptionGroup.value?.querySelectorAll<HTMLButtonElement>('.ask-option')[index]?.focus()
+  })
+}
+
+/**
+ * 「继续」在非末题上是「下一题」，在末题上是「提交」。
+ *
+ * 末题提交前必须过 `askComplete`：每题都得有答案，少一个 omp 就拒掉整份
+ * （`Ask dialog response must carry N answers`）。这条检查不能只挂在按钮的
+ * disabled 上——Enter 键走的是同一个函数，绕过了按钮禁用态。
+ */
+function askAdvance(): void {
+  if (askHasNext.value) {
+    askPage.value += 1
+    askHighlight.value = 0
+    return
+  }
+  if (!askComplete.value) return
+  confirmAsk()
+}
+
+/**
+ * 键盘：↑↓ 移动高亮，空格选中高亮项，Enter 推进（下一题 / 提交），Esc 忽略。
+ *
+ * 三条约定，各自对应一种输入设备，互不打架：
+ * - **↑↓ 只移动高亮**（改 `askHighlight`），不动草稿。若方向键直接改选中态，
+ *   多选题上用户想加一项、按两下方向键就把上一项取消了。
+ * - **空格 = 选中高亮项**（单选设为该项、多选切换）。与点击同语义，但单选
+ *   不会因重复按而清空——键盘用户没有「取消选择」的需求（取消走 Esc）。
+ * - **Enter = 推进**，与页脚「继续」按钮同一语义。若 Enter 也用来选中，
+ *   焦点停在某个选项上时按两下就会把刚选的那项又切掉（双击陷阱）。
+ *
+ * **焦点在输入框里时一律放行**：自由回答框是输入控件，↑↓ 是移动光标、
+ * Enter 是确认输入。卡片若抢走这些键，用户就没法正常打字。
+ */
+function onAskKeydown(event: KeyboardEvent): void {
+  const question = askCurrent.value
+  if (!question) return
+  const options = question.options
+  const target = event.target
+  if (!(target instanceof HTMLElement)) return
+  // 输入控件：方向键归光标、Enter 归输入，不劫持
+  if (target.closest('input, textarea')) return
+  // 翻页与页脚按钮：交给原生激活（否则空格会被我们改成「选中选项」）
+  if (!target.closest('.ask-option') && target.closest('button')) return
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    if (!options.length) return
+    event.preventDefault()
+    const delta = event.key === 'ArrowDown' ? 1 : -1
+    const next = (askHighlight.value + delta + options.length) % options.length
+    askHighlight.value = next
+    focusAskOption(next)
+    return
+  }
+  if (event.key === ' ') {
+    if (!options.length) return
+    event.preventDefault()
+    const label = options[askHighlight.value]?.label
+    if (label) selectAskOption(question.id, label, question.multi)
+    return
+  }
+  if (event.key === 'Enter') {
+    event.preventDefault()
+    askAdvance()
+    return
+  }
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    cancel()
+  }
+}
 
 function confirmAsk(): void {
   const current = request.value
@@ -470,44 +580,85 @@ function confirmEditor() {
         <MyTextArea v-model="editorValue" :rows="8" />
       </template>
 
-      <!-- ask：一次 ask 工具调用的全部问题，批量作答（omp 侧 set_ask_dialog 开启后才会来） -->
-      <div v-else-if="request.kind === 'ask'" class="ui-request-ask">
-        <div v-for="question in request.questions ?? []" :key="question.id" class="ask-question">
-          <div class="ask-head">
-            <span v-if="question.header" class="ask-header">{{ question.header }}</span>
-            <span class="ask-text">{{ question.question }}</span>
-            <span v-if="question.multi" class="ask-multi-hint">{{ t('omp.askMultiHint') }}</span>
+      <!-- ask：一次 ask 工具调用的全部问题（omp 侧 set_ask_dialog 开启后才会来）。
+           一次只呈现一题：题多时全铺开会把题干挤成一小块，看不清在问什么。
+           注意这是**呈现层**分页——应答仍是整份一次提交（omp 校验 answers 长度
+           与 questions 一致，少一个就整份被拒）。 -->
+      <div
+        v-else-if="request.kind === 'ask' && askCurrent"
+        class="ui-request-ask"
+        tabindex="0"
+        @keydown="onAskKeydown"
+      >
+        <div class="ask-head">
+          <div class="ask-head-main">
+            <span v-if="askCurrent.header" class="ask-header">{{ askCurrent.header }}</span>
+            <span class="ask-text">{{ askCurrent.question }}</span>
+            <span v-if="askCurrent.multi" class="ask-multi-hint">{{ t('omp.askMultiHint') }}</span>
           </div>
-          <!-- 选项沿用 select 分支的按钮形态（与既有交互一致），选中态靠 aria-pressed + is-chosen -->
-          <div class="ui-request-options">
+          <!-- 逐题翻页：多题时才出现 -->
+          <div v-if="(request.questions?.length ?? 0) > 1" class="ask-pager">
             <MyButton
-              v-for="(option, index) in question.options"
-              :key="option.label"
-              class="ui-request-option"
-              :class="{ 'is-chosen': isAskChosen(question.id, option.label) }"
-              :aria-pressed="isAskChosen(question.id, option.label)"
-              @click="toggleAskOption(question.id, option.label, question.multi)"
+              variant="ghost"
+              size="small"
+              :disabled="askPage === 0"
+              :aria-label="t('omp.askPreviousQuestion')"
+              @click="askPage -= 1; askHighlight = 0"
             >
+              <MyIcon name="ArrowLeft" />
+            </MyButton>
+            <span class="ask-pager-count">{{ askPage + 1 }} / {{ request.questions?.length }}</span>
+            <MyButton
+              variant="ghost"
+              size="small"
+              :disabled="!askHasNext"
+              :aria-label="t('omp.askNextQuestion')"
+              @click="askPage += 1; askHighlight = 0"
+            >
+              <MyIcon name="ArrowRight" />
+            </MyButton>
+          </div>
+        </div>
+
+        <!-- 选项：编号 + 主标 + 副描述（多选多一个方框标记） -->
+        <div ref="askOptionGroup" class="ui-request-options">
+          <button
+            v-for="(option, index) in askCurrent.options"
+            :key="option.label"
+            type="button"
+            class="ask-option"
+            :class="{
+              'is-chosen': isAskChosen(askCurrent.id, option.label),
+              'is-highlight': index === askHighlight,
+            }"
+            :aria-pressed="isAskChosen(askCurrent.id, option.label)"
+            @focus="askHighlight = index"
+            @click="toggleAskOption(askCurrent.id, option.label, askCurrent.multi)"
+          >
+            <span v-if="askCurrent.multi" class="ask-box" :class="{ 'is-on': isAskChosen(askCurrent.id, option.label) }" aria-hidden="true" />
+            <span v-else class="ask-index" aria-hidden="true">{{ index + 1 }}.</span>
+            <span class="option-copy">
               <span class="option-label">
                 {{ option.label }}
-                <span v-if="question.recommended === index" class="ask-recommended">
+                <span v-if="askCurrent.recommended === index" class="ask-recommended">
                   {{ t('omp.askRecommended') }}
                 </span>
               </span>
               <span v-if="option.description" class="option-desc">{{ option.description }}</span>
-            </MyButton>
-          </div>
-          <MyInput
-            v-model="askDraft(question.id).custom"
-            size="small"
-            :disabled="customDisabled(question.id, question.multi)"
-            :placeholder="
-              customDisabled(question.id, question.multi)
-                ? t('omp.askCustomDisabled')
-                : t('omp.askCustomPlaceholder')
-            "
-          />
+            </span>
+          </button>
         </div>
+
+        <MyInput
+          v-model="askDraft(askCurrent.id).custom"
+          size="small"
+          :disabled="customDisabled(askCurrent.id, askCurrent.multi)"
+          :placeholder="
+            customDisabled(askCurrent.id, askCurrent.multi)
+              ? t('omp.askCustomDisabled')
+              : t('omp.askCustomPlaceholder')
+          "
+        />
       </div>
 
       <div v-else class="ui-request-fallback">{{ t('omp.uiRequestFallback') }}</div>
@@ -530,10 +681,20 @@ function confirmEditor() {
         <MyButton variant="primary" @click="confirmBoolean(true)">{{ t('common.yes') }}</MyButton>
       </template>
       <template v-else-if="request && request.kind === 'ask'">
-        <MyButton @click="cancel">{{ t('common.cancel') }}</MyButton>
-        <MyButton variant="primary" :disabled="!askComplete" @click="confirmAsk">
-          {{ t('common.confirm') }}
-        </MyButton>
+        <!-- 键盘提示 + 按钮：非末题按「继续」是翻到下一题，末题才是提交整份 -->
+        <div class="ui-request-footer">
+          <div class="ui-request-keys">
+            <span>{{ t('omp.askKeyboardHint') }}</span>
+          </div>
+          <MyButton @click="cancel">{{ t('common.cancel') }}</MyButton>
+          <MyButton
+            variant="primary"
+            :disabled="!askHasNext && !askComplete"
+            @click="askAdvance"
+          >
+            {{ askHasNext ? t('omp.askNext') : t('common.confirm') }}
+          </MyButton>
+        </div>
       </template>
       <template v-else-if="request && (request.kind === 'input' || request.kind === 'editor')">
         <MyButton @click="cancel">{{ t('common.cancel') }}</MyButton>
@@ -805,30 +966,44 @@ function confirmEditor() {
   white-space: normal;
 }
 
-/* ---------- ask：多问题 ---------- */
+/* ---------- ask：逐题呈现的提问卡片 ---------- */
 
 .ui-request-ask {
   display: flex;
   flex-direction: column;
-  gap: $space-4;
+  gap: $space-3;
   max-height: 52vh;
   overflow-y: auto;
+  /* 键盘操作（↑↓/Enter/Esc）需要焦点落在卡片上 */
+  outline: none;
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
 }
 
-.ask-question {
-  display: flex;
-  flex-direction: column;
-  gap: $space-2;
-}
-
+/* 题干行：左边 chip + 问题，右边翻页控件 */
 .ask-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: $space-3;
+}
+
+.ask-head-main {
   display: flex;
   align-items: baseline;
   gap: $space-2;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .ask-header {
+  flex: none;
+  padding: 1px $space-2;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-full;
   font-size: $fs-xs;
   font-weight: 600;
   color: var(--text-tertiary);
@@ -837,6 +1012,7 @@ function confirmEditor() {
 .ask-text {
   font-size: $fs-sm;
   color: var(--text-primary);
+  overflow-wrap: anywhere;
 }
 
 .ask-multi-hint {
@@ -844,10 +1020,82 @@ function confirmEditor() {
   color: var(--text-tertiary);
 }
 
-/* 选中态：底色 + 边框，不单靠颜色区分（同时有 aria-pressed） */
-.ui-request-option.is-chosen {
-  border-color: var(--accent);
-  background: color-mix(in oklab, var(--accent) 12%, transparent);
+/* 逐题翻页：‹ n/N › */
+.ask-pager {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: $space-1;
+}
+
+.ask-pager-count {
+  min-width: 48px;
+  text-align: center;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 选项：编号（单选）/ 方框（多选）+ 主标 + 副描述 */
+.ask-option {
+  display: flex;
+  width: 100%;
+  align-items: flex-start;
+  gap: $space-2;
+  padding: $space-2 $space-3;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-md;
+  background: var(--bg-base);
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+  transition:
+    background $duration-fast ease,
+    border-color $duration-fast ease;
+
+  &:hover {
+    background: var(--bg-elevated);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  /* 选中态：底色 + 边框，不单靠颜色区分（同时有 aria-pressed） */
+  &.is-chosen {
+    border-color: var(--accent);
+    background: color-mix(in oklab, var(--accent) 12%, transparent);
+  }
+
+  /* 键盘高亮：与「已选中」是两件事，只改边框色 */
+  &.is-highlight {
+    border-color: var(--border-strong);
+  }
+}
+
+.ask-box {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin-top: 3px;
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+
+  &.is-on {
+    border-color: var(--accent);
+    background: var(--accent);
+  }
+}
+
+.ask-index {
+  flex: none;
+  width: 20px;
+  margin-top: 1px;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
 }
 
 .ask-recommended {

@@ -685,6 +685,14 @@ export default {
     engineNoteBare: 'no body',
     engineNoteWithDetail: '{label}: {detail}',
     engineNoteBareKind: '{label} ({kind})',
+    // Supervised background process (launch-completion) completion notice
+    engineDaemonFailed: 'Background process {name} failed',
+    engineDaemonCompleted: 'Background process {name} finished',
+    engineDaemonExitCode: ' (exit code {code})',
+    // Tray "export logs" result notices
+    trayExportLogsDone: 'Logs exported ({n} files)',
+    trayExportLogsFailed: 'Log export failed: {reason}',
+    trayExportLogsUnknown: 'unknown error',
     listSeparator: ', ',
     sentenceSeparator: '; ',
     // Observability events (stream rules hit / config warnings / advisor review and cost)
@@ -698,6 +706,10 @@ export default {
     askRecommended: 'Recommended',
     askCustomPlaceholder: 'Or type a custom answer (optional)',
     askCustomDisabled: 'An option is selected; clear it first to type a custom answer',
+    askPreviousQuestion: 'Previous question',
+    askNextQuestion: 'Next question',
+    askNext: 'Continue',
+    askKeyboardHint: '↑ ↓ to move the highlight, Space to select, Enter to continue, Esc to dismiss',
     // Model fallback system lines (transcript)
     retryFallbackApplied: 'Model fallback: {from} → {to}',
     retryFallbackAppliedRole: 'Model fallback: {from} → {to} ({role})',
@@ -2527,6 +2539,15 @@ export default {
     hudTerminalTitle: 'Terminal',
     hudAgentsTitle: 'Agents',
     hudBackground: '{n} background',
+    hudStopAgent: 'Stop this subagent',
+    hudStopTerminal: 'Stop all running commands',
+    hudStopAgentConfirm: 'Stop this subagent? Its in-flight work will be hard-stopped.',
+    hudStopAgentDone: 'Subagent stopped',
+    hudStopAgentNoop: 'That subagent is no longer running',
+    hudStopAgentFailed: 'Stop failed: ',
+    hudStopTerminalConfirm: 'Stop all running commands? omp has no per-command control — other commands in this session will be aborted too.',
+    hudStopTerminalDone: 'Running commands stopped',
+    hudStopTerminalFailed: 'Stop command failed: ',
     // Right-side detail window (subagents / terminal / side-ask tabs)
     sideWindowTitle: 'Detail window',
     sideWindowClose: 'Close detail window',
@@ -2914,12 +2935,14 @@ export default {
     appUpdateNoAsset: 'This release has no installer attached — retry later or download it from the release page',
     appUpdateDot: 'OMP Desktop {version} available',
     footerVersionHint: 'Click for version and updates',
-    /** Footer usage readout and one-click release (process-tree scope) */
-    perfDetailHead: 'This app process tree — {n} processes, memory {ws} (commit {commit}):',
-    /** One category row (label / size / n) */
-    perfCategoryRow: '{label} {size} ({n})',
-    /** Separator between detail rows (tooltip renders plain text, so \n collapses) */
-    perfDetailSep: '  ·  ',
+    /** Usage popover header: process-tree process count (working set sits on the right) */
+    perfDetailHead: 'App process tree · {n} processes',
+    /** Sub-line under the header: commit charge (real memory pressure) */
+    perfDetailCommit: 'Commit {commit}',
+    /** Group title for the largest processes in the popover */
+    perfDetailTop: 'Largest processes',
+    /** Process count appended to a category name */
+    perfCategoryCount: ' ({n})',
     /** Process category breakdown (tooltip) */
     perfCategory: {
       ui: 'Interface',

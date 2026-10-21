@@ -53,7 +53,14 @@ const props = defineProps<{
   historyBusy?: boolean
   tabId?: string
 }>()
-const emit = defineEmits<{ 'select-agent': [id: string]; 'select-run': [id: string] }>()
+const emit = defineEmits<{
+  'select-agent': [id: string]
+  'select-run': [id: string]
+  /** 停止该智能体（传条目 id：快照 id 由宿主解析，面板不猜） */
+  'stop-agent': [id: string]
+  /** 停止运行中的终端命令（omp 无单条粒度，宿主按「全部」处理） */
+  'stop-terminal': []
+}>()
 
 /**
  * 面板开合归会话显示状态（session-ui-state）：组件跨会话复用，ref 会串——
@@ -250,6 +257,16 @@ function stateLabel(state: AgentRunState): string {
 }
 
 /**
+ * 能否对这条智能体发停止：运行中 + 已知子智能体快照 id。
+ *
+ * 没有快照 id 时按钮不渲染——cancel_subagent 只认子智能体自己的 id，
+ * 拿工具调用 id 去调必然返回 cancelled=false，点了等于空转。
+ */
+function canStopAgent(agent: (typeof agents.value)[number]): boolean {
+  return agent.state === 'running' && !!agent.subagentId
+}
+
+/**
  * 面板显隐：三个数据源（计划 / 终端 / 智能体）任一非空就渲染。
  *
  * 历史重载（切分支、查看完整会话）期间 rpc-client 会把 messages 清空再翻页，
@@ -335,12 +352,25 @@ const visible = computed(() => {
 
       <!-- 终端：bash 调用统计与命令清单 -->
       <div v-if="terminal.total > 0" class="hud-section">
-        <button type="button" class="hud-section-head" :aria-expanded="terminalOpen" @click="terminalOpen = !terminalOpen">
-          <MyIcon :name="terminalOpen ? 'ArrowDown' : 'ArrowRight'" class="hud-chevron" />
-          <span class="hud-section-title">{{ t('omp.hudTerminalTitle') }}</span>
-          <span class="hud-section-meta">{{ terminal.done }}/{{ terminal.total }}</span>
-          <span v-if="terminalMeta" class="hud-section-meta">{{ terminalMeta }}</span>
-        </button>
+        <!-- 停止按钮不能嵌进 .hud-section-head（它是 button）：并排放在同一行的容器里 -->
+        <div class="hud-section-bar">
+          <button type="button" class="hud-section-head" :aria-expanded="terminalOpen" @click="terminalOpen = !terminalOpen">
+            <MyIcon :name="terminalOpen ? 'ArrowDown' : 'ArrowRight'" class="hud-chevron" />
+            <span class="hud-section-title">{{ t('omp.hudTerminalTitle') }}</span>
+            <span class="hud-section-meta">{{ terminal.done }}/{{ terminal.total }}</span>
+            <span v-if="terminalMeta" class="hud-section-meta">{{ terminalMeta }}</span>
+          </button>
+          <button
+            v-if="terminal.running > 0"
+            type="button"
+            class="hud-stop"
+            :title="t('omp.hudStopTerminal')"
+            :aria-label="t('omp.hudStopTerminal')"
+            @click="emit('stop-terminal')"
+          >
+            <MyIcon name="VideoPause" />
+          </button>
+        </div>
         <div v-show="terminalOpen" class="hud-section-body">
           <ul class="todo-list">
             <!-- 点条目 → 右侧详情窗口展开该命令的输出（此前是纯 li，点不动也看不到内容） -->
@@ -380,7 +410,7 @@ const visible = computed(() => {
         </button>
         <div v-show="agentsOpen" class="hud-section-body">
           <ul class="todo-list">
-            <li v-for="agent in agents" :key="agent.id">
+            <li v-for="agent in agents" :key="agent.id" class="hud-agent-row">
               <!-- 点击条目 → 右侧展开该子智能体的运行详情 -->
               <button
                 type="button"
@@ -414,6 +444,19 @@ const visible = computed(() => {
                     })
                   }}
                 </span>
+              </button>
+              <!-- 停止按钮是条目的**兄弟**而不是子节点：button 不能嵌套 button。
+                   只在运行中且快照 id 已知时出现——cancel_subagent 要的是子智能体
+                   自己的 id，拿工具调用 id 去调必然 cancelled=false。 -->
+              <button
+                v-if="canStopAgent(agent)"
+                type="button"
+                class="hud-stop"
+                :title="t('omp.hudStopAgent')"
+                :aria-label="t('omp.hudStopAgent')"
+                @click="emit('stop-agent', agent.id)"
+              >
+                <MyIcon name="VideoPause" />
               </button>
             </li>
           </ul>
@@ -579,6 +622,19 @@ const visible = computed(() => {
   gap: $space-1;
 }
 
+/* 区块标题行与停止按钮并排：停止按钮不能嵌在 .hud-section-head 里（那是 button） */
+.hud-section-bar {
+  display: flex;
+  align-items: center;
+  gap: $space-1;
+}
+
+/* 行容器内让标题按钮吃掉剩余宽度，停止按钮靠右。
+   不能直接给 .hud-section-head 加 flex:1：区块是 column 容器，那会变成纵向拉伸。 */
+.hud-section-bar .hud-section-head {
+  flex: 1;
+}
+
 .hud-section-head {
   display: flex;
   align-items: center;
@@ -590,11 +646,54 @@ const visible = computed(() => {
   color: var(--text-tertiary);
   cursor: pointer;
   text-align: left;
+  min-width: 0;
 
   &:hover {
     background: var(--bg-elevated);
     color: var(--text-secondary);
   }
+}
+
+/* 停止按钮（终端区块头 / 智能体行共用）：小号方形图标按钮。
+   危险色只出现在悬停态——常驻红按钮在只读面板里视觉噪音太大，
+   但 aria-label 与 title 一直说明它做什么。 */
+.hud-stop {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-sm;
+  background: transparent;
+  color: var(--text-tertiary);
+  font-size: 11px;
+  cursor: pointer;
+  transition: color $duration-fast ease, border-color $duration-fast ease,
+    background $duration-fast ease;
+
+  &:hover {
+    border-color: var(--warning);
+    background: color-mix(in srgb, var(--warning) 15%, transparent);
+    color: var(--warning);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+}
+
+/* 智能体行：条目与停止按钮并排（条目占满剩余宽度） */
+.hud-agent-row {
+  display: flex;
+  align-items: center;
+  gap: $space-1;
+  list-style: none;
+  padding: 0;
+  margin: 0;
 }
 
 .hud-chevron {
@@ -687,6 +786,9 @@ const visible = computed(() => {
    此前 label 折行、MyTag 20px 高、时长各自为政，一列里每行高度都不一样（用户 2026-10-16 报）。 */
 .agent-item {
   width: 100%;
+  /* 行内还有停止按钮：占满剩余宽度，label 的省略号才有参照宽度 */
+  flex: 1;
+  min-width: 0;
   min-height: 22px;
   align-items: center;
   border: none;

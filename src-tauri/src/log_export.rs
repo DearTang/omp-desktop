@@ -1,0 +1,504 @@
+//! 托盘「导出日志」：应用日志 + omp CLI 日志打成一个 zip，完成后在资源管理器中定位。
+//!
+//! 口径对齐 ZCode 的反馈导出（反编译其 app.asar 取证）：
+//! - 时间窗 **最近 3 天**（其 `lookbackDays` 默认 3，只作用于日志类路径）；
+//! - 产物 `ompdesktop-logs-YYYYMMDD-HHmmss.zip`，附 `about.txt` 构建信息；
+//! - 完成后在文件管理器中选中该 zip；失败只报错，不留半成品。
+//!
+//! 与 ZCode 的一处差异：它还打包 CLI config（自带 contentPolicy 脱敏规则）。
+//! 我们只导日志 —— 配置文件里可能带 API Key，收益远小于风险。
+//!
+//! 入包前统一过 `redact::scrub`：应用日志落盘时已脱敏，重复 scrub 幂等；
+//! CLI 日志由 omp 自己写入，脱敏责任只能落在这里。
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, Runtime};
+use zip::write::SimpleFileOptions;
+use zip::ZipWriter;
+
+use crate::redact::{scrub, MASK};
+
+/// 导出时间窗（天），与 ZCode 反馈导出同口径
+const LOOKBACK_DAYS: u64 = 3;
+/// 应用日志纳入上限：应用日志单文件 512KB 轮转，3 天正常也就几 MB
+const MAX_APP_BYTES: u64 = 14 * 1024 * 1024;
+/// CLI 日志纳入上限：实测一天数百个小文件，3 天可上千个，不设上限包体会失控
+const MAX_CLI_BYTES: u64 = 20 * 1024 * 1024;
+/// 结果回传事件（主窗口监听后 toast）
+const EVENT: &str = "log-export://result";
+
+/// 导出是磁盘 + 压缩的重活：并发触发只会互相拖慢，第二个请求直接忽略
+static EXPORTING: AtomicBool = AtomicBool::new(false);
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+struct ExportResult {
+    ok: bool,
+    path: String,
+    files: usize,
+    error: String,
+}
+
+/// 托盘菜单点击入口：立即返回，打包在阻塞线程池里做
+pub fn spawn<R: Runtime>(app: AppHandle<R>) {
+    if EXPORTING.swap(true, Ordering::SeqCst) {
+        log::info!("日志导出已在进行中，忽略重复触发");
+        return;
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        // 守卫而非裸 store：export_impl 里任何 panic 都会跳过收尾语句，
+        // 标志一旦卡在 true，此后每次点「导出日志」都被当成重复触发静默忽略。
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                EXPORTING.store(false, Ordering::SeqCst);
+            }
+        }
+        let _reset = Reset;
+
+        let result = export_impl(&app);
+        if let Ok(done) = &result {
+            // 定位失败不影响「已导出」这个事实，只记日志
+            if let Err(error) = crate::apps::open_in_file_manager(&done.path) {
+                log::warn!("日志导出后定位文件失败：{error}");
+            }
+        }
+        let payload = result.unwrap_or_else(|error| ExportResult {
+            ok: false,
+            path: String::new(),
+            files: 0,
+            error,
+        });
+        let _ = app.emit_to("main", EVENT, payload);
+    });
+}
+
+fn export_impl<R: Runtime>(app: &AppHandle<R>) -> Result<ExportResult, String> {
+    let since = SystemTime::now()
+        .checked_sub(Duration::from_secs(LOOKBACK_DAYS * 86_400))
+        .unwrap_or(UNIX_EPOCH);
+    let app_dir = app
+        .path()
+        .app_log_dir()
+        .map_err(|error| format!("获取日志目录失败：{error}"))?;
+    export_to(&app_dir, cli_log_dir().as_deref(), &export_dir(app)?, since)
+}
+
+/// 导出的可测核心：目录与时间窗都由调用方给，便于用临时目录跑完整链路。
+fn export_to(
+    app_dir: &Path,
+    cli_dir: Option<&Path>,
+    target_dir: &Path,
+    since: SystemTime,
+) -> Result<ExportResult, String> {
+    let (app_files, app_dropped) = within_budget(recent_files(app_dir, since), MAX_APP_BYTES);
+    let (cli_files, cli_dropped) = within_budget(
+        cli_dir.map(|dir| recent_files(dir, since)).unwrap_or_default(),
+        MAX_CLI_BYTES,
+    );
+    if app_files.is_empty() && cli_files.is_empty() {
+        return Err(format!("近 {LOOKBACK_DAYS} 天没有可导出的日志"));
+    }
+
+    std::fs::create_dir_all(target_dir).map_err(|error| format!("创建导出目录失败：{error}"))?;
+    let zip_path = target_dir.join(format!(
+        "ompdesktop-logs-{}.zip",
+        chrono::Local::now().format("%Y%m%d-%H%M%S")
+    ));
+    let about = about_text(
+        app_dir,
+        cli_dir,
+        app_files.len() + cli_files.len(),
+        app_dropped + cli_dropped,
+    );
+    let (files, bytes) = write_bundle(&zip_path, &app_files, &cli_files, &about)?;
+    log::info!("日志导出完成：{}（{files} 个文件，{bytes} 字节）", zip_path.display());
+    Ok(ExportResult {
+        ok: true,
+        path: zip_path.to_string_lossy().into_owned(),
+        files,
+        error: String::new(),
+    })
+}
+
+/// 导出目录：优先系统「下载」目录（用户找得到），拿不到再退回应用数据目录。
+fn export_dir<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
+    if let Ok(dir) = app.path().download_dir() {
+        return Ok(dir);
+    }
+    app.path()
+        .app_local_data_dir()
+        .map(|dir| dir.join("log-exports"))
+        .map_err(|error| format!("无法定位导出目录：{error}"))
+}
+
+/// omp CLI 日志目录（`~/.omp/logs`），与 skill_security 的探测口径一致。
+fn cli_log_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+    Some(Path::new(&home).join(".omp").join("logs"))
+}
+
+/// 目录内 `since` 之后修改过的 `*.log`，按 mtime 升序（最旧在前）。
+///
+/// 时钟回拨（mtime 在未来）同样算「最近」，与 `logging::is_expired` 同口径：
+/// 宁多收一份，也不要因为系统时间异常把日志整体漏掉。
+fn recent_files(dir: &Path, since: SystemTime) -> Vec<(PathBuf, u64)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(PathBuf, SystemTime, u64)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("log") {
+                return None;
+            }
+            let meta = entry.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let mtime = meta.modified().ok()?;
+            if mtime < since {
+                return None;
+            }
+            Some((path, mtime, meta.len()))
+        })
+        .collect();
+    files.sort_by_key(|(_, mtime, _)| *mtime);
+    files
+        .into_iter()
+        .map(|(path, _, size)| (path, size))
+        .collect()
+}
+
+/// 容量预算：从最新往前收，收不下的跳过并继续收更旧的；
+/// 单个文件本身就超预算时也丢弃 —— 让一个巨无霸挤掉其余全部日志没有意义。
+/// 返回（保留清单，丢弃数）。
+fn within_budget(files: Vec<(PathBuf, u64)>, budget: u64) -> (Vec<(PathBuf, u64)>, usize) {
+    let mut kept: Vec<(PathBuf, u64)> = Vec::new();
+    let mut total = 0u64;
+    let mut dropped = 0usize;
+    for (path, size) in files.into_iter().rev() {
+        if total.saturating_add(size) > budget {
+            dropped += 1;
+            continue;
+        }
+        total += size;
+        kept.push((path, size));
+    }
+    kept.reverse();
+    (kept, dropped)
+}
+
+/// 打包：`logs/` 应用日志、`omp-logs/` CLI 日志、`about.txt`。
+///
+/// 单个日志读失败（Windows 下文件可能被占用）只跳过并记日志，
+/// 不因为一份日志读不到就让整次导出失败。
+fn write_bundle(
+    zip_path: &Path,
+    app_files: &[(PathBuf, u64)],
+    cli_files: &[(PathBuf, u64)],
+    about: &str,
+) -> Result<(usize, u64), String> {
+    let file = File::create(zip_path).map_err(|error| format!("创建压缩包失败：{error}"))?;
+    let mut zip = ZipWriter::new(file);
+    // zip 的默认时间戳是 1980（未开 time 特性）：解压出来满屏 1980 年反而干扰排障，
+    // 统一写成导出时刻。用 chrono 构造，不为此多开一个依赖特性。
+    let now = chrono::Local::now();
+    use chrono::{Datelike, Timelike};
+    let stamp = zip::DateTime::from_date_and_time(
+        now.year().clamp(1980, 2107) as u16,
+        now.month() as u8,
+        now.day() as u8,
+        now.hour() as u8,
+        now.minute() as u8,
+        now.second() as u8,
+    )
+    .unwrap_or_default();
+    let options = SimpleFileOptions::default().last_modified_time(stamp);
+    let mut count = 0usize;
+    for (prefix, files) in [("logs", app_files), ("omp-logs", cli_files)] {
+        for (path, _) in files {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let mut bytes = Vec::new();
+            match File::open(path).and_then(|mut file| file.read_to_end(&mut bytes)) {
+                Ok(_) => {}
+                Err(error) => {
+                    log::warn!("导出日志时跳过 {}：{error}", path.display());
+                    continue;
+                }
+            }
+            let text = scrub(&String::from_utf8_lossy(&bytes));
+            zip.start_file(format!("{prefix}/{name}"), options)
+                .map_err(|error| format!("写入压缩包失败：{error}"))?;
+            zip.write_all(text.as_bytes())
+                .map_err(|error| format!("写入压缩包失败：{error}"))?;
+            count += 1;
+        }
+    }
+    zip.start_file("about.txt", options)
+        .map_err(|error| format!("写入压缩包失败：{error}"))?;
+    zip.write_all(about.as_bytes())
+        .map_err(|error| format!("写入压缩包失败：{error}"))?;
+    let file = zip.finish().map_err(|error| format!("完成压缩包失败：{error}"))?;
+    let bytes = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    Ok((count, bytes))
+}
+
+/// 包内说明：用户把 zip 发出去时，接收方不用再问「什么版本、哪个目录」。
+fn about_text(app_dir: &Path, cli_dir: Option<&Path>, included: usize, dropped: usize) -> String {
+    let mut text = String::from("OMP Desktop 日志导出\n");
+    text.push_str(&format!(
+        "导出时间：{}\n",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S %:z")
+    ));
+    text.push_str(&format!("应用版本：{}\n", env!("CARGO_PKG_VERSION")));
+    text.push_str(&format!(
+        "运行环境：{} {}\n",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
+    text.push_str(&format!("时间窗：最近 {LOOKBACK_DAYS} 天\n"));
+    text.push_str(&format!("应用日志目录：{}\n", app_dir.display()));
+    if let Some(dir) = cli_dir {
+        text.push_str(&format!("omp CLI 日志目录：{}\n", dir.display()));
+    }
+    text.push_str(&format!("纳入文件：{included} 个\n"));
+    if dropped > 0 {
+        text.push_str(&format!("因容量上限未纳入：{dropped} 个（更旧的日志）\n"));
+    }
+    text.push_str(
+        "\n目录结构：\n  logs/      应用日志（OMP Desktop）\n  omp-logs/  omp CLI 日志\n  about.txt  本文件\n",
+    );
+    text.push_str(&format!(
+        "\n所有文本已脱敏：凭据、URL userinfo、邮箱、IP 与主机名以 {MASK} 代替。\n"
+    ));
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ompdesktop-exporttest-{tag}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn touch(path: &Path, age_secs: u64, payload: &[u8]) {
+        fs::write(path, payload).unwrap();
+        let mtime = SystemTime::now() - Duration::from_secs(age_secs);
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(mtime))
+            .unwrap();
+    }
+
+    #[test]
+    fn 只收时间窗内的日志文件() {
+        let dir = temp_dir("window");
+        touch(&dir.join("recent.log"), 60, b"new");
+        touch(&dir.join("old.log"), LOOKBACK_DAYS * 86_400 + 60, b"old");
+        // 非 .log 文件不碰
+        touch(&dir.join("notes.txt"), 60, b"x");
+
+        let since = SystemTime::now() - Duration::from_secs(LOOKBACK_DAYS * 86_400);
+        let files = recent_files(&dir, since);
+        let names: Vec<String> = files
+            .iter()
+            .map(|(path, _)| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["recent.log".to_string()]);
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn 超预算从最旧开始丢弃() {
+        let files = vec![
+            (PathBuf::from("old.log"), 600u64),
+            (PathBuf::from("mid.log"), 300),
+            (PathBuf::from("new.log"), 100),
+        ];
+        let (kept, dropped) = within_budget(files, 400);
+        assert_eq!(dropped, 1);
+        let names: Vec<String> = kept
+            .iter()
+            .map(|(path, _)| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        // 保留顺序仍是「旧 → 新」，只是最旧那份让位
+        assert_eq!(names, vec!["mid.log".to_string(), "new.log".to_string()]);
+    }
+
+    #[test]
+    fn 单个文件超预算也丢弃() {
+        let files = vec![(PathBuf::from("huge.log"), 10_000u64)];
+        let (kept, dropped) = within_budget(files, 1024);
+        assert!(kept.is_empty());
+        assert_eq!(dropped, 1);
+    }
+
+    /// 真实数据冒烟：拿本机 `~/.omp/logs` 实跑一遍收集 + 打包。
+    /// 假数据证明不了真实目录里的文件名、编码与并发写入这条路走得通，
+    /// 而 CLI 日志一天数百个小文件正是最容易出岔子的形态。CI 无数据，默认忽略。
+    #[test]
+    #[ignore = "读真实 ~/.omp/logs，CI 上无数据"]
+    fn real_cli_logs_bundle() {
+        let dir = cli_log_dir().expect("本机应有 ~/.omp/logs");
+        let since = SystemTime::now() - Duration::from_secs(LOOKBACK_DAYS * 86_400);
+        let (files, _dropped) = within_budget(recent_files(&dir, since), MAX_CLI_BYTES);
+        assert!(!files.is_empty(), "近 {LOOKBACK_DAYS} 天应有 CLI 日志：{}", dir.display());
+        println!("真实 CLI 日志 {} 个文件", files.len());
+        let out = temp_dir("real");
+        let zip_path = out.join("real.zip");
+        let (count, bytes) = write_bundle(&zip_path, &[], &files, "about").expect("真实日志应能打包");
+        println!("入包 {count} 个，zip {bytes} 字节");
+        assert_eq!(count, files.len(), "预算内的文件应全部入包");
+        assert!(bytes > 0);
+        let archive = zip::ZipArchive::new(File::open(&zip_path).unwrap()).unwrap();
+        assert_eq!(archive.len(), files.len() + 1, "应含 about.txt");
+        fs::remove_dir_all(&out).ok();
+    }
+
+    /// 真实数据端到端：应用日志目录（实测 10MB+）与 CLI 日志目录一起走完整导出。
+    /// 与 real_cli_logs_bundle 的区别是它也覆盖应用日志侧 —— 那才是
+    /// `export_impl` 实际取的两个目录，且能验证 scrub 在真实日志上不炸。
+    #[test]
+    #[ignore = "读真实日志目录，CI 上无数据"]
+    fn real_app_and_cli_logs_export() {
+        let local = std::env::var_os("LOCALAPPDATA").expect("Windows 应有 LOCALAPPDATA");
+        let app_dir = Path::new(&local)
+            .join("com.argustang.ompdesktop")
+            .join("logs");
+        assert!(app_dir.is_dir(), "应用日志目录不存在：{}", app_dir.display());
+        let cli_dir = cli_log_dir().expect("本机应有 ~/.omp/logs");
+        let out = temp_dir("real-e2e");
+        let since = SystemTime::now() - Duration::from_secs(LOOKBACK_DAYS * 86_400);
+        let result = export_to(&app_dir, Some(&cli_dir), &out, since).expect("导出应成功");
+        println!("导出 {} 个文件 → {}", result.files, result.path);
+        assert!(result.files > 0);
+        let mut archive = zip::ZipArchive::new(File::open(&result.path).unwrap()).unwrap();
+        let names: Vec<String> = (0..archive.len())
+            .map(|index| archive.by_index(index).unwrap().name().to_string())
+            .collect();
+        assert!(names.iter().any(|name| name.starts_with("logs/")), "应含应用日志");
+        assert!(names.iter().any(|name| name.starts_with("omp-logs/")), "应含 CLI 日志");
+        assert!(names.iter().any(|name| name == "about.txt"));
+        fs::remove_dir_all(&out).ok();
+    }
+
+    /// 端到端：应用日志目录 + CLI 日志目录 → zip 落盘并可解压。
+    /// 这条覆盖 export_to 的分组装配（前缀、about、时间窗过滤），
+    /// 上面几个用例只覆盖各自的纯函数。
+    #[test]
+    fn 完整导出链路产出可解压的压缩包() {
+        let root = temp_dir("e2e");
+        let app_dir = root.join("app-logs");
+        let cli_dir = root.join("cli-logs");
+        let out_dir = root.join("out");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&cli_dir).unwrap();
+        touch(&app_dir.join("app.log"), 60, b"app body\n");
+        touch(&cli_dir.join("omp.log"), 60, b"cli body\n");
+        // 时间窗外的文件不该进来
+        touch(&app_dir.join("ancient.log"), LOOKBACK_DAYS * 86_400 + 600, b"old\n");
+
+        let since = SystemTime::now() - Duration::from_secs(LOOKBACK_DAYS * 86_400);
+        let result = export_to(&app_dir, Some(&cli_dir), &out_dir, since).expect("导出应成功");
+        assert!(result.ok);
+        assert_eq!(result.files, 2, "只应有 app.log 与 omp.log");
+        assert!(result.path.ends_with(".zip"));
+        assert!(Path::new(&result.path).is_file());
+
+        let mut archive = zip::ZipArchive::new(File::open(&result.path).unwrap()).unwrap();
+        assert!(archive.by_name("logs/app.log").is_ok());
+        assert!(archive.by_name("omp-logs/omp.log").is_ok());
+        assert!(archive.by_name("logs/ancient.log").is_err(), "时间窗外不应入包");
+        let mut about = String::new();
+        archive
+            .by_name("about.txt")
+            .unwrap()
+            .read_to_string(&mut about)
+            .unwrap();
+        assert!(about.contains("纳入文件：2 个"), "{about}");
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// 两个目录都空（或都超时间窗）时必须明确报错，不能产出一个只有 about.txt 的空包。
+    #[test]
+    fn 无日志时明确报错且不落盘() {
+        let root = temp_dir("empty");
+        let out_dir = root.join("out");
+        let since = SystemTime::now() - Duration::from_secs(LOOKBACK_DAYS * 86_400);
+        let error = export_to(&root.join("missing"), None, &out_dir, since).expect_err("应报错");
+        assert!(error.contains("没有可导出的日志"), "{error}");
+        assert!(!out_dir.exists(), "失败时不应留下目录或半成品");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// 打包往返：目录结构、脱敏、about.txt 三项都要成立。
+    #[test]
+    fn 打包结构正确且内容已脱敏() {
+        let dir = temp_dir("bundle");
+        let app_file = dir.join("app.log");
+        let cli_file = dir.join("omp.2026-10-21.1.log");
+        fs::write(&app_file, "INFO 启动\n").unwrap();
+        fs::write(&cli_file, "Authorization: Bearer sk-abcdefghijklmnop\n").unwrap();
+        let zip_path = dir.join("out.zip");
+
+        let app_files = vec![(app_file, 18u64)];
+        let cli_files = vec![(cli_file, 42u64)];
+        let (count, bytes) =
+            write_bundle(&zip_path, &app_files, &cli_files, "about-body").expect("打包应成功");
+        assert_eq!(count, 2);
+        assert!(bytes > 0);
+
+        let mut archive = zip::ZipArchive::new(File::open(&zip_path).unwrap()).unwrap();
+        let names: Vec<String> = (0..archive.len())
+            .map(|index| archive.by_index(index).unwrap().name().to_string())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "logs/app.log".to_string(),
+                "omp-logs/omp.2026-10-21.1.log".to_string(),
+                "about.txt".to_string(),
+            ]
+        );
+
+        let mut cli_text = String::new();
+        archive
+            .by_name("omp-logs/omp.2026-10-21.1.log")
+            .unwrap()
+            .read_to_string(&mut cli_text)
+            .unwrap();
+        assert!(!cli_text.contains("sk-abcdefghijklmnop"), "{cli_text}");
+        assert!(cli_text.contains(MASK), "{cli_text}");
+
+        let mut about = String::new();
+        archive
+            .by_name("about.txt")
+            .unwrap()
+            .read_to_string(&mut about)
+            .unwrap();
+        assert!(about.contains("about-body"));
+
+        fs::remove_dir_all(&dir).ok();
+    }
+}

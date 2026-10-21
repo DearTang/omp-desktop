@@ -334,6 +334,20 @@ export function yearDayKeys(year: number): string[] {
   return dayKeysBetween(`${year}-01-01`, `${year}-12-31`)
 }
 
+/**
+ * 日期区间在「周一起算」的贡献网格里占几列（两侧补齐整周，与 MyContributionGrid 同规则）。
+ * 热力图按列宽反推格子边长时要用它；非法区间返回 0。
+ */
+export function weekColumns(start: string, end: string): number {
+  const first = parseDayKey(start)
+  const last = parseDayKey(end)
+  if (!first || !last || last < first) return 0
+  const lead = (first.getDay() + 6) % 7
+  const trail = 6 - ((last.getDay() + 6) % 7)
+  const days = Math.round((last.getTime() - first.getTime()) / 86_400_000) + 1
+  return (lead + days + trail) / 7
+}
+
 /** 单日最高 token（汇总卡「峰值」） */
 export function peakDayTotal(buckets: UsageBucket[]): number {
   const perDay = new Map<string, number>()

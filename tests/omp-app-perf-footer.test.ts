@@ -141,7 +141,7 @@ describe('占用轮询（useAppPerf）', () => {
   afterEach(() => {
     vi.useRealTimers()
   })
-  it('平台不支持时停掉轮询：available=false 是终态，继续打 IPC 纯空转', async () => {
+  it('连续 3 拍平台不支持才停轮询：单次 false 可能是采样异常', async () => {
     const { useAppPerf } = await import('@/composables/useAppPerf')
     const { mount } = await import('@vue/test-utils')
     const { defineComponent, h } = await import('vue')
@@ -164,12 +164,61 @@ describe('占用轮询（useAppPerf）', () => {
     })
     const wrapper = mount(Host)
     await flushPromises()
-
     expect(snapshotMock).toHaveBeenCalledTimes(1)
 
-    // 推进一个轮询周期（5s）：不应该再有第二次调用
-    await vi.advanceTimersByTimeAsync(6_000)
+    // 第 1、2 拍还不够定性：仍在轮询
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(snapshotMock).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(snapshotMock).toHaveBeenCalledTimes(3)
+
+    // 第 3 拍（累计 streak=3）确认「平台不支持」：停掉定时器，不再有第 4 拍
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(snapshotMock).toHaveBeenCalledTimes(3)
+    wrapper.unmount()
+  })
+
+  it('单拍 available=false 后恢复可用，读数继续更新（不锁死终态）', async () => {
+    const { useAppPerf } = await import('@/composables/useAppPerf')
+    const { mount } = await import('@vue/test-utils')
+    const { defineComponent, h } = await import('vue')
+
+    // 第一拍 false（采样异常），之后都 true
+    snapshotMock
+      .mockResolvedValueOnce({
+        available: false,
+        cpuPercent: null,
+        workingSetBytes: 0,
+        commitBytes: 0,
+        processCount: 0,
+        categories: [],
+        top: [],
+      })
+      .mockResolvedValue({
+        available: true,
+        cpuPercent: 3,
+        workingSetBytes: 1024,
+        commitBytes: 2048,
+        processCount: 2,
+        categories: [],
+        top: [],
+      })
+
+    const Host = defineComponent({
+      setup() {
+        useAppPerf()
+        return () => h('div')
+      },
+    })
+    const wrapper = mount(Host)
+    await flushPromises()
     expect(snapshotMock).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(snapshotMock).toHaveBeenCalledTimes(2)
+    // 恢复后仍在轮询
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(snapshotMock).toHaveBeenCalledTimes(3)
     wrapper.unmount()
   })
 

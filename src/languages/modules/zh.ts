@@ -688,6 +688,14 @@ export default {
     engineNoteBare: '无正文',
     engineNoteWithDetail: '{label}：{detail}',
     engineNoteBareKind: '{label}（{kind}）',
+    // 受管后台进程（launch-completion）的结束通知
+    engineDaemonFailed: '后台进程 {name} 运行失败',
+    engineDaemonCompleted: '后台进程 {name} 已结束',
+    engineDaemonExitCode: '（退出码 {code}）',
+    // 托盘「导出日志」结果提示
+    trayExportLogsDone: '日志已导出（{n} 个文件）',
+    trayExportLogsFailed: '导出日志失败：{reason}',
+    trayExportLogsUnknown: '未知错误',
     listSeparator: '、',
     sentenceSeparator: '；',
     // 行为可观测事件（流规则命中 / 配置警告 / 顾问模型审查与费用）
@@ -701,6 +709,10 @@ export default {
     askRecommended: '推荐',
     askCustomPlaceholder: '也可以直接输入自定义回答（可选）',
     askCustomDisabled: '已选择选项，如需自定义请先取消选择',
+    askPreviousQuestion: '上一题',
+    askNextQuestion: '下一题',
+    askNext: '继续',
+    askKeyboardHint: '↑ ↓ 移动高亮，空格选中，Enter 继续，Esc 忽略',
     // 模型降级系统行（转录区）
     retryFallbackApplied: '模型降级：{from} → {to}',
     retryFallbackAppliedRole: '模型降级：{from} → {to}（{role}）',
@@ -2521,6 +2533,15 @@ export default {
     hudTerminalTitle: '终端',
     hudAgentsTitle: '智能体',
     hudBackground: '{n} 后台',
+    hudStopAgent: '停止这个子智能体',
+    hudStopTerminal: '停止全部运行中的命令',
+    hudStopAgentConfirm: '确认停止这个子智能体？它正在执行的工作将被硬中止。',
+    hudStopAgentDone: '已停止子智能体',
+    hudStopAgentNoop: '该子智能体已不在运行',
+    hudStopAgentFailed: '停止失败：',
+    hudStopTerminalConfirm: '确认停止全部运行中的命令？omp 没有单条粒度，同一会话里其它正在跑的命令会一起被中止。',
+    hudStopTerminalDone: '已停止运行中的命令',
+    hudStopTerminalFailed: '停止命令失败：',
     // 右侧详情窗口（子智能体 / 终端 / 侧问 三 tab）
     sideWindowTitle: '详情窗口',
     sideWindowClose: '关闭详情窗口',
@@ -2902,12 +2923,14 @@ export default {
     appUpdateNoAsset: '该版本没有提供安装包，请稍后再试或到发布页手动下载',
     appUpdateDot: 'OMP Desktop 有新版本 {version}',
     footerVersionHint: '点击查看版本与更新',
-    /** 页脚占用读数与一键释放（进程树口径） */
-    perfDetailHead: '本应用进程树 {n} 个进程，内存 {ws}（提交 {commit}）：',
-    /** 单个性质的占用行（label / size / n） */
-    perfCategoryRow: '{label} {size}（{n}）',
-    /** 明细各行之间的分隔符（tooltip 内容按普通文本渲染，\n 会被折叠） */
-    perfDetailSep: '　',
+    /** 占用气泡抬头：进程树进程数（右侧主读数是工作集） */
+    perfDetailHead: '本应用进程树 · {n} 个进程',
+    /** 气泡抬头下的副标：提交量（真实内存压力） */
+    perfDetailCommit: '提交 {commit}',
+    /** 气泡里「占用最大的进程」分组标题 */
+    perfDetailTop: '占用最大的进程',
+    /** 性质行名称后面的进程数（紧贴名称，如「引擎（8）」） */
+    perfCategoryCount: '（{n}）',
     /** 进程性质分解（tooltip） */
     perfCategory: {
       ui: '界面',

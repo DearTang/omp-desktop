@@ -2018,3 +2018,211 @@ describe('omp 行为可观测事件与原生队列', () => {
     expect(notes).toHaveLength(2)
   })
 })
+
+/**
+ * 用户发起的 /skill: 请求 = custom + customType:"skill-prompt"。
+ *
+ * 回归原因：桌面端把它当 ENGINE_NOTE_LABELS.custom 渲染成「引擎提示：<整段技能全文>」，
+ * 于是用户问题在转录里冒充系统提示、在问题历史与会话树里完全消失（omp 用
+ * details.args 承载真正的提问，条目里没有 role:"user" 消息）。
+ */
+describe('用户发起的 skill 请求还原为用户消息', () => {
+  const args = '需求梳理\n1. 重试接口管理\n2. 重试规则配置'
+  const details = { name: 'grill-with-docs', path: 'C:/skills/grill-with-docs/SKILL.md', args }
+  const body = '[IMPORTANT: User invoked the "grill-with-docs" skill; follow its instructions. Full skill below.]\n\n...'
+
+  it('实时流：skill-prompt 落成用户消息，正文是 /skill:名 + 参数', () => {
+    const state = createTranscriptState()
+    applyFrame(state, frame('message_start', { message: { id: 's1', role: 'custom', customType: 'skill-prompt', display: true, attribution: 'user', details, content: body } }))
+    applyFrame(state, frame('message_end', { message: { id: 's1', role: 'custom', customType: 'skill-prompt', display: true, attribution: 'user', details, content: body } }))
+
+    expect(state.messages).toHaveLength(1)
+    expect(state.messages[0].role).toBe('user')
+    expect(state.messages[0].text).toBe(`/skill:grill-with-docs ${args}`)
+    // 不能被当成引擎笔记
+    expect(state.messages[0].text).not.toContain('引擎提示')
+    expect(state.messages[0].text).not.toContain('IMPORTANT')
+  })
+
+  it('历史分页：entry 形态（type/custom_message，无 role）同样还原', () => {
+    const state = createTranscriptState()
+    mergeHistoryPage(state, [
+      { type: 'custom_message', id: 'e1', customType: 'skill-prompt', display: true, attribution: 'user', details, content: body },
+    ])
+
+    expect(state.messages).toHaveLength(1)
+    expect(state.messages[0].role).toBe('user')
+    expect(state.messages[0].text).toBe(`/skill:grill-with-docs ${args}`)
+  })
+
+  it('同一 id 重复加载不重复入列', () => {
+    const state = createTranscriptState()
+    const entry = { type: 'custom_message', id: 'e1', customType: 'skill-prompt', display: true, attribution: 'user', details, content: body }
+    mergeHistoryPage(state, [entry])
+    mergeHistoryPage(state, [entry])
+    expect(state.messages.filter((message) => message.role === 'user')).toHaveLength(1)
+  })
+
+  it('自动加载的技能（display:false / 无 attribution）不进转录', () => {
+    const state = createTranscriptState()
+    mergeHistoryPage(state, [
+      { role: 'custom', id: 'a1', customType: 'skill-prompt', display: false, details: { name: 'ponytail', args: '' }, content: '技能正文' },
+    ])
+    expect(state.messages).toHaveLength(0)
+  })
+
+  it('没有 details.name 的 skill-prompt 仍按引擎笔记处理', () => {
+    const state = createTranscriptState()
+    mergeHistoryPage(state, [{ role: 'custom', customType: 'skill-prompt', display: true, content: '普通自定义卡片' }])
+    expect(state.messages[0].role).toBe('system')
+  })
+})
+
+/**
+ * 受管后台进程（launch-completion）的结束通知。
+ *
+ * 回归原因：此前按通用 custom 渲染成「引擎提示：Supervised process omnido-server
+ * failed with exit code 127.」——中英混杂的原始报文，用户既看不出这是自己拉起的后台
+ * 进程，也看不出失败原因。判据沿用 omp 自己的（state==='failed' 或 exitCode≠0 即失败）。
+ */
+describe('受管后台进程结束通知', () => {
+  const daemon = { name: 'xrepo-login-b', id: 'd1', state: 'failed', exitCode: 127 }
+
+  it('实时流：译成中文系统行，不带「引擎提示」壳', () => {
+    const state = createTranscriptState()
+    applyFrame(state, {
+      type: 'message_end',
+      message: {
+        id: 'lc-1',
+        role: 'custom',
+        customType: 'launch-completion',
+        display: true,
+        attribution: 'agent',
+        details: { daemons: [daemon] },
+        content: 'Supervised process xrepo-login-b failed with exit code 127.',
+      },
+    } as never)
+
+    expect(state.messages).toHaveLength(1)
+    expect(state.messages[0].role).toBe('system')
+    expect(state.messages[0].text).toContain('xrepo-login-b')
+    expect(state.messages[0].text).toContain('127')
+    expect(state.messages[0].text).not.toContain('引擎提示')
+    expect(state.messages[0].text).not.toContain('Supervised process')
+  })
+
+  it('历史分页：entry 形态（type/custom_message，无 role）同样落中文行', () => {
+    const state = createTranscriptState()
+    mergeHistoryPage(state, [
+      {
+        type: 'custom_message',
+        id: 'lc-2',
+        customType: 'launch-completion',
+        display: true,
+        attribution: 'agent',
+        details: { daemons: [daemon] },
+        content: 'Supervised process xrepo-login-b failed with exit code 127.',
+      },
+    ])
+
+    expect(state.messages).toHaveLength(1)
+    expect(state.messages[0].text).toContain('xrepo-login-b')
+    expect(state.messages[0].text).not.toContain('引擎提示')
+  })
+
+  it('没有 details 时从英文正文回捞，原始报文不漏回界面', () => {
+    const state = createTranscriptState()
+    mergeHistoryPage(state, [
+      {
+        id: 'lc-3',
+        role: 'custom',
+        customType: 'launch-completion',
+        display: true,
+        content: 'Supervised process xrepo-login-b failed with exit code 127.',
+      },
+    ])
+
+    expect(state.messages[0].text).toContain('xrepo-login-b')
+    expect(state.messages[0].text).not.toContain('Supervised process')
+  })
+
+  it('正常结束的进程不算失败', () => {
+    const state = createTranscriptState()
+    mergeHistoryPage(state, [
+      {
+        id: 'lc-4',
+        role: 'custom',
+        customType: 'launch-completion',
+        display: true,
+        details: { daemons: [{ name: 'dev-server', state: 'completed', exitCode: 0 }] },
+        content: 'Supervised process dev-server completed with exit code 0.',
+      },
+    ])
+
+    expect(state.messages[0].text).toContain('dev-server')
+    expect(state.messages[0].text).not.toContain('127')
+  })
+})
+
+/**
+ * 会话树里的 `/skill:` 提问。
+ *
+ * 回归原因：omp 把用户发起的技能请求记成 custom_message 条目（不是 role:"user" 消息），
+ * 树解析只认 type:"message"，于是这条提问在历史问题面板的树里不存在——面板以树为准，
+ * 用户在自己刚提的问题里搜不到。
+ */
+describe('会话树包含 skill 提问', () => {
+  const skillDetails = { name: 'grill-with-docs', path: 'C:/skills/grill-with-docs/SKILL.md', args: '需求梳理' }
+  const skillEntry = {
+    type: 'custom_message',
+    customType: 'skill-prompt',
+    display: true,
+    attribution: 'user',
+    details: skillDetails,
+    content: '[IMPORTANT: User invoked ...]',
+    id: 'e1',
+    parentId: null,
+    timestamp: '2026-10-21T03:01:41.000Z',
+  }
+
+  it('custom_message 的 skill-prompt 条目还原成 user 节点', () => {
+    const view = parseSessionTree([{ entry: skillEntry, children: [] }], 'e1')
+
+    expect(view.nodes).toHaveLength(1)
+    expect(view.nodes[0].role).toBe('user')
+    expect(view.nodes[0].text).toBe('/skill:grill-with-docs 需求梳理')
+    expect(view.nodes[0].active).toBe(true)
+  })
+
+  it('非 skill 的 custom_message 条目不进树', () => {
+    const view = parseSessionTree(
+      [
+        {
+          entry: {
+            type: 'custom_message',
+            customType: 'launch-completion',
+            display: true,
+            attribution: 'agent',
+            content: 'Supervised process x failed with exit code 127.',
+            id: 'e2',
+            parentId: null,
+            timestamp: '2026-10-21T03:01:41.000Z',
+          },
+          children: [],
+        },
+      ],
+      'e2',
+    )
+
+    expect(view.nodes).toHaveLength(0)
+  })
+
+  it('skill 条目与消息流里的用户消息同文（问题历史配得上）', () => {
+    const state = createTranscriptState()
+    mergeHistoryPage(state, [{ ...skillEntry, id: 'e1' }])
+    const view = parseSessionTree([{ entry: skillEntry, children: [] }], 'e1')
+
+    expect(state.messages[0].role).toBe('user')
+    expect(view.nodes[0].text).toBe(state.messages[0].text)
+  })
+})

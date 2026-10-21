@@ -4,6 +4,8 @@ import { useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/modules/auth'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { isTauriRuntime } from '@/api/omp/bridge'
+import { toast } from '@/components/MyUI'
+import { useLocale } from '@/composables/useLocale'
 import { useOmpHealth } from '@/composables/useOmpHealth'
 import { usePluginUpdates } from '@/composables/usePluginUpdates'
 import { logError } from '@/services/logger'
@@ -13,6 +15,7 @@ import { uiCarrierSession } from '@/services/omp/session-registry'
 defineOptions({ name: 'MainWindowRuntime' })
 
 const router = useRouter()
+const { t } = useLocale()
 const authStore = useAuthStore()
 const settingsStore = useOmpSettingsStore()
 const health = useOmpHealth()
@@ -80,6 +83,21 @@ async function installTauriListeners(): Promise<void> {
         .then(({ stopPetStateBridge }) => stopPetStateBridge())
         .catch((error) => reportFailure('pet-hidden', error))
     }),
+  )
+  addRuntimeDisposer(
+    await listen<{ ok?: unknown; path?: unknown; files?: unknown; error?: unknown }>(
+      'log-export://result',
+      async (event) => {
+        const payload = event.payload ?? {}
+        if (payload.ok === true) {
+          toast(t('omp.trayExportLogsDone', { n: Number(payload.files) || 0 }), { type: 'success' })
+          return
+        }
+        const reason =
+          typeof payload.error === 'string' && payload.error ? payload.error : t('omp.trayExportLogsUnknown')
+        toast(t('omp.trayExportLogsFailed', { reason }), { type: 'error' })
+      },
+    ),
   )
   addRuntimeDisposer(
     await listenChannel('quota://refresh-requested', () => {

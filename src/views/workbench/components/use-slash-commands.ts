@@ -1,8 +1,12 @@
 /**
- * 输入框斜杠命令补全：草稿整体是「/命令名」时进入一级补全；
+ * 输入框斜杠命令补全：**光标所在位置**的「/命令名」进入一级补全；
  * 「/父命令 + 空格」且该命令在二级清单（ompSubcommands.ts）中时进入二级提示，
  * 直接展示子命令与中文用法，继续输入可按子命令名模糊过滤。
  * 交互约定对齐 omp 终端：输入 / 打开、↑↓ 移动、Tab/Enter 接受、Esc 关闭。
+ *
+ * token 以**光标**为锚点（与 omp 的 `lL()` 同构：`(?:^|\s)\/([^\s/]*)$`），
+ * 不再要求整段草稿就是一个 `/命令`：先写问题、再回到开头补 `/`，或在第二行
+ * 起 `/`，都必须出菜单。未传光标时退化为「草稿末尾」，老调用方行为不变。
  *
  * 过滤用模糊匹配（utils/slash-fuzzy.ts）而非前缀匹配：技能名是长 kebab 串，
  * 前缀匹配等于逼用户背名字开头。空 token（刚输入 /）时仍按来源分组的上报顺序，
@@ -36,6 +40,12 @@ export interface SlashSubContext {
   items: OmpSubcommandGroup['subcommands']
 }
 
+/** 补全语境在草稿里的区间：`start` 是 `/` 的下标，`end` 是光标（token 结束处） */
+interface TokenSpan {
+  start: number
+  end: number
+}
+
 /** 按来源排序（同来源保持 omp 上报顺序，保证菜单分组顺序与键盘索引一致） */
 export function sortBySource(commands: OmpSlashCommand[]): OmpSlashCommand[] {
   return commands
@@ -47,34 +57,75 @@ export function sortBySource(commands: OmpSlashCommand[]): OmpSlashCommand[] {
     .map((entry) => entry.command)
 }
 
-export function useSlashCommands(draft: Ref<string>, commands: Ref<OmpSlashCommand[]>) {
-  /** null = 不在一级补全语境（含空草稿、已带参数、多行文本） */
-  const token = computed(() => {
-    const match = /^\/(\S*)$/.exec(draft.value)
-    return match ? match[1].toLowerCase() : null
+/**
+ * @param cursor 光标位置（textarea.selectionStart）。缺省或非有限值 = 草稿末尾。
+ *   只在**光标之前**找 token：光标落在正文中间时，后面的文字不该影响命中。
+ */
+export function useSlashCommands(
+  draft: Ref<string>,
+  commands: Ref<OmpSlashCommand[]>,
+  cursor?: Ref<number | null>,
+) {
+  /**
+   * 光标位置（已钳制到草稿长度）：所有语境判定都以它为右边界。
+   * 缺省或非有限值 = 草稿末尾（兼容未接线光标的调用方）。
+   */
+  const caret = computed(() => {
+    const text = draft.value
+    const raw = cursor?.value
+    if (typeof raw !== 'number' || !Number.isFinite(raw)) return text.length
+    return Math.min(Math.max(0, Math.trunc(raw)), text.length)
+  })
+
+  /** null = 光标前没有「/命令名」片段（含已带参数、正文里没有斜杠） */
+  const token = computed<(TokenSpan & { query: string }) | null>(() => {
+    const end = caret.value
+    const before = draft.value.slice(0, end)
+    // 与 omp 的 lL() 同构：前导必须是行首或空白（`a/b` 这种路径/分数不算命令），
+    // 命令名段不含 `/`——路径里的 `/api/govern/x` 只把最后一段当命令名。
+    const match = /(^|\s)\/([^\s/]*)$/.exec(before)
+    if (!match) return null
+    return {
+      query: match[2].toLowerCase(),
+      start: match.index + match[1].length,
+      end,
+    }
   })
 
   /**
-   * 二级提示语境：「/mcp 」「/mcp ad」这类「/父命令 空格 子前缀」单行草稿。
+   * 二级提示语境：「/mcp 」「/mcp ad」这类「/父命令 空格 子前缀」。
    * 收起规则：父命令不在清单、子命令过滤无命中（用户在敲自由参数）、
    * 参数段含任何空白（「/mcp  」双空格、「/mcp add 」已选完子命令在写参数）。
    *
    * 这里刻意仍用前缀过滤、不跟一级共用模糊匹配：二级是十几条短名字，前缀无歧义；
    * 模糊会让 `/mcp ad` 把 reload（段内含 "ad"）也捞进来，反而挡在 add 前面。
    */
-  const sub = computed<SlashSubContext | null>(() => {
-    const text = draft.value
-    if (text.includes('\n') || text.includes('\t')) return null
-    const spaceAt = text.indexOf(' ')
-    if (spaceAt <= 1) return null
-    const group = OMP_SUBCOMMAND_GROUPS[text.slice(1, spaceAt).toLowerCase()]
+  const subToken = computed<(TokenSpan & SlashSubContext) | null>(() => {
+    const end = caret.value
+    const before = draft.value.slice(0, end)
+    // 父命令段用 +\S：多一个空格（「/mcp  」「/mcp add x」）就整体不匹配——
+    // 与旧实现「参数段含任何空白即收起二级」同义，但不再假设草稿从第 0 位开始。
+    const match = /(^|\s)\/(\S+)\s(\S*)$/.exec(before)
+    if (!match) return null
+    const group = OMP_SUBCOMMAND_GROUPS[match[2].toLowerCase()]
     if (!group) return null
-    const argText = text.slice(spaceAt + 1)
-    if (/[\s]/.test(argText)) return null
+    const argText = match[3]
     const token = argText.toLowerCase()
     const items = group.subcommands.filter((item) => !token || item.name.toLowerCase().startsWith(token))
     if (items.length === 0) return null
-    return { command: group.command, aboutKey: group.aboutKey, items }
+    return {
+      command: group.command,
+      aboutKey: group.aboutKey,
+      items,
+      start: match.index + match[1].length,
+      end,
+    }
+  })
+
+  const sub = computed<SlashSubContext | null>(() => {
+    const current = subToken.value
+    if (!current) return null
+    return { command: current.command, aboutKey: current.aboutKey, items: current.items }
   })
 
   /**
@@ -84,8 +135,8 @@ export function useSlashCommands(draft: Ref<string>, commands: Ref<OmpSlashComma
   const ranked = computed<SlashCommandHit[]>(() => {
     const current = token.value
     if (current === null) return []
-    if (!current) return sortBySource(commands.value)
-    return rankSlashCommands(commands.value, current)
+    if (!current.query) return sortBySource(commands.value)
+    return rankSlashCommands(commands.value, current.query)
   })
 
   /** 命中总数（未截断）：菜单底部提示用 */
@@ -102,6 +153,13 @@ export function useSlashCommands(draft: Ref<string>, commands: Ref<OmpSlashComma
   const visible = computed(
     () => dismissedAt.value !== draft.value && (matches.value.length > 0 || sub.value !== null),
   )
+
+  /**
+   * 最近一次接受补全后的光标位置。宿主在 accept / handleKeydown 之后读它并写回
+   * textarea（v-model 回写是异步的，必须等 nextTick，所以位置由本 composable 记账，
+   * 而不是让宿主从 DOM 反推）。null = 没有待处理的位置。
+   */
+  const caretAfterAccept = ref<number | null>(null)
 
   /** 当前生效的条目数：二级面板优先（两个语境不会同时展示） */
   function activeCount(): number {
@@ -130,20 +188,27 @@ export function useSlashCommands(draft: Ref<string>, commands: Ref<OmpSlashComma
     index.value = (index.value + step + total) % total
   }
 
+  /** 只替换 token 区间，草稿其余部分原样保留（在先写问题、后补命令的场景里这是必需的） */
+  function replaceSpan(span: TokenSpan, text: string): void {
+    const next = `${draft.value.slice(0, span.start)}${text}${draft.value.slice(span.end)}`
+    draft.value = next
+    dismissedAt.value = next
+    caretAfterAccept.value = span.start + text.length
+  }
+
   /** 接受补全：一级回填「/命令 」，二级回填「/mcp 子命令 」（参数位置留空格，与 omp 一致） */
   function accept(target = index.value): void {
-    const context = sub.value
+    const context = subToken.value
     if (context) {
       const item = context.items[target]
       if (!item) return
-      draft.value = `/${context.command} ${item.name} `
-      dismissedAt.value = draft.value
+      replaceSpan(context, `/${context.command} ${item.name} `)
       return
     }
     const command = matches.value[target]
-    if (!command) return
-    draft.value = `/${command.name} `
-    dismissedAt.value = draft.value
+    const span = token.value
+    if (!command || !span) return
+    replaceSpan(span, `/${command.name} `)
   }
 
   /** 菜单打开时消费键盘事件；返回 true 表示已处理，调用方不要再触发发送 */
@@ -172,5 +237,5 @@ export function useSlashCommands(draft: Ref<string>, commands: Ref<OmpSlashComma
     return false
   }
 
-  return { matches, matchCount, index, visible, sub, accept, move, handleKeydown }
+  return { matches, matchCount, index, visible, sub, accept, move, handleKeydown, caretAfterAccept }
 }

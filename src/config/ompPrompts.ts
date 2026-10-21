@@ -175,6 +175,44 @@ export function stripModeDirective(text: string): string {
   return current.trim() ? current : text
 }
 
+/**
+ * 剥掉误粘进用户消息的**技能展开正文**。
+ *
+ * 背景：旧版桌面端把 omp 的技能展开（`custom` + `customType:"skill-prompt"`）
+ * 渲染成一行「引擎提示：<整段技能正文>」。用户复制那一行再粘回输入框，这段正文
+ * 就以**用户消息**的身份永久落进会话文件（`role:user`），之后每次读这个会话
+ * （历史问题、提问历史、别的工具读文件）都会看到它。
+ *
+ * 只在形态可判定时才动手，三个特征同时成立才剥：
+ *   1. omp 的展开头，且**模板特征串齐全**：`[IMPORTANT: User invoked the "X" skill`
+ *      且以 `Full skill below.]` 收尾（这是 omp 的模板原文，见其 skill 展开模板）；
+ *      只凭前半截会误伤「用户正文里引用了这半句话」的情形；
+ *   2. 后面跟着模板的结束标记 `User: `——其后是**用户的真实提问**（技能参数）；
+ *   3. 中间不越过另一个展开头（`(?!\[IMPORTANT:)`）。
+ *
+ * 剥的范围：展开头 → `User: ` 之前（含旧版的「引擎提示：」标签）。`User: ` 之后的
+ * 提问原样保留。剥完没剩东西就回退原文本。
+ */
+const SKILL_EXPANSION =
+  /\[IMPORTANT: User invoked the "[^"]*" skill[^\]]*Full skill below\.\](?:(?!\[IMPORTANT:).)*?User: /s
+
+/** 旧版渲染给技能展开加的标签，剥展开时顺带去掉 */
+const SKILL_EXPANSION_LABEL = /(?:引擎提示|Engine note)[：:]\s*/
+
+/**
+ * 去掉误粘的技能展开段，保留其余正文（含 `User:` 后的真实提问）。
+ */
+export function stripSkillExpansion(text: string): string {
+  const match = SKILL_EXPANSION.exec(text)
+  if (!match) return text
+  const before = text.slice(0, match.index).replace(SKILL_EXPANSION_LABEL, '')
+  const rest = text.slice(match.index + match[0].length)
+  const joined = `${before}${rest}`
+  // 剥完没剩什么（这条消息只有技能展开）：保留原样，避免空气泡
+  if (!joined.trim()) return text
+  return joined.trimStart()
+}
+
 export const PROJECT_TYPES: OmpProjectType[] = ['dev', 'design', 'daily']
 
 /** 项目类型 → i18n 标签键（徽标、菜单、设置共用） */

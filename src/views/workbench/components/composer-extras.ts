@@ -8,7 +8,7 @@
 import { ref } from 'vue'
 import { useLocale } from '@/composables/useLocale'
 import { toast } from '@/components/MyUI'
-import { pickFiles, readImageFile } from '@/api/omp/commands'
+import { clipboardFilePaths, pickFiles, readImageFile } from '@/api/omp/commands'
 import type { OmpImageContent } from '@/api/omp/types'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import type { QueuedImage } from '@/stores/modules/omp-queue'
@@ -292,23 +292,36 @@ export function useComposerExtras() {
   }
 
   /**
-   * 处理粘贴事件：剪贴板里有图片时收进图片列表并吞掉事件（避免插入文件路径文本）。
-   * 返回 true 表示已消费该事件。
+   * 处理粘贴事件：剪贴板里有文件时收进附件/图片列表并吞掉事件（避免插入文件路径文本）。
+   * 返回 true 表示至少收进了内容。
+   *
+   * 带文本一律不接管（Word/Excel/浏览器复制会图文并存，劫持成附件就不是用户要的粘贴）。
+   * 图片走 HTML5 `File`（压缩链路不变）；非图片文件拿不到路径 —— WebView2 的
+   * `File.path` 恒为 null，真路径只在系统剪贴板的 `CF_HDROP` 里，问 Rust 要。
    */
   async function handlePaste(event: ClipboardEvent): Promise<boolean> {
-    const items = event.clipboardData?.items
-    if (!items) return false
-    const files: File[] = []
-    for (const item of Array.from(items)) {
-      if (item.kind !== 'file' || !item.type.startsWith('image/')) continue
-      const file = item.getAsFile()
-      if (file) files.push(file)
-    }
-    if (!files.length) return false
+    const data = event.clipboardData
+    if (!data) return false
+    const items = Array.from(data.items ?? [])
+    // 带文本一律不接管（Word/Excel/浏览器复制会图文并存，劫持成附件就不是用户要的粘贴）
+    if (data.getData('text/plain')) return false
+    if (!items.some((item) => item.kind === 'file')) return false
+
+    // 必须在第一个 await 之前：paste 的默认行为在处理器同步返回后就执行了
     event.preventDefault()
-    await addImageFiles(files)
-    toast(t('omp.imageAttached', { n: files.length }), { type: 'success' })
-    return true
+
+    // 图片仍走 HTML5 File（压缩链路不变）；只有非图片文件需要系统路径 ——
+    // WebView2 的 File.path 恒为 null，真路径只在剪贴板的 CF_HDROP 里
+    const files = items
+      .filter((item) => item.type.startsWith('image/'))
+      .map((item) => item.getAsFile())
+      .filter((file): file is File => file !== null)
+    const imageCount = await addImageFiles(files)
+    const fileCount = addAttachmentPaths((await clipboardFilePaths()).filter((path) => !isImagePath(path)))
+
+    if (imageCount > 0) toast(t('omp.imageAttached', { n: imageCount }), { type: 'success' })
+    if (fileCount > 0) toast(t('omp.attachmentsAdded', { n: fileCount }), { type: 'success' })
+    return imageCount > 0 || fileCount > 0
   }
 
   /**

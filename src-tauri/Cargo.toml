@@ -1,6 +1,6 @@
 [package]
 name = "ompdesktop"
-version = "1.57.0"
+version = "1.58.0"
 description = "OMP Desktop — oh-my-pi 编码代理桌面客户端（MyUI + Tauri v2）"
 edition = "2021"
 
@@ -34,6 +34,11 @@ serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 serde_yaml = "0.9"
 base64 = "0.22"
+# 托盘「导出日志」打 zip（log_export.rs）。
+# 只开 deflate + flate2 后端：默认特性会拖进 zstd/lzma/bzip2 一堆压缩器，
+# 日志文本用不着，体积与编译时间都要付账。
+zip = { version = "4", default-features = false, features = ["deflate-flate2"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 portable-pty = "0.9"
 
 # 远程控制（remote/）：出站 WebSocket 连自建 relay，把 omp 的 NDJSON 帧原样转发给手机。

@@ -62,7 +62,7 @@ pub enum ProcCategory {
 }
 
 /// 一类进程的汇总。
-#[derive(Serialize, Clone, Default)]
+#[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct PerfCategoryStat {
     pub category: ProcCategory,
@@ -71,7 +71,10 @@ pub struct PerfCategoryStat {
 }
 
 /// 采样结果。`available=false` 表示当前平台未实现（前端隐藏展示）。
-#[derive(Serialize, Clone, Default)]
+///
+/// 不 derive Default：Default 的 `available=false` 会被误当成「平台不支持」
+/// 这个永久结论（前端据此停轮询），而「构造一个空快照」没有合法用途。
+#[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct AppPerfSnapshot {
     pub available: bool,
@@ -89,7 +92,7 @@ pub struct AppPerfSnapshot {
     pub top: Vec<PerfProcess>,
 }
 
-#[derive(Serialize, Clone, Default)]
+#[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct PerfProcess {
     pub name: String,
@@ -138,11 +141,15 @@ fn cpu_percent_of(delta_ticks: u64, elapsed_secs: f64, cores: usize) -> Option<f
 
 /// 采样并返回当前占用。走 spawn_blocking：Toolhelp 快照 + 逐进程取内存/CPU
 /// 是同步系统调用，不能占着 Tauri 的异步运行时线程。
+///
+/// 采样任务本身失败（panic / 运行时关停竞态）时**返回 Err**，不返回
+/// `Default`：`Default` 的 `available` 是 false，前端会把它当成「平台不支持」
+/// 这个永久结论，从此不再轮询——一次瞬时故障就让页脚读数消失到重启。
 #[tauri::command]
-pub async fn app_perf_snapshot() -> AppPerfSnapshot {
+pub async fn app_perf_snapshot() -> Result<AppPerfSnapshot, String> {
     tauri::async_runtime::spawn_blocking(sample_snapshot)
         .await
-        .unwrap_or_default()
+        .map_err(|error| format!("占用采样任务失败：{error}"))
 }
 
 fn sample_snapshot() -> AppPerfSnapshot {

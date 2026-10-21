@@ -8,13 +8,19 @@
  *
  * 渲染交给 MyUI 的 MyContributionGrid（v0.21.0）：日期网格、分级、月份轴、图例与
  * 统计都由库内纯函数承担，本组件只给出窗口与每日计数。
+ *
+ * 格子边长不再由库内固定值决定（见样式里的 --contrib-cell）：库内是
+ * `12px × --fs-scale`，整年 53～54 列在字号调大后必然宽过卡片，得拖横条才看得全。
+ * 这里按卡片实际宽度反推，整年刚好铺满。
  */
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useLocale } from '@/composables/useLocale'
+import { useGlobalStore } from '@/stores/modules/global'
 import { MyContributionGrid, MySelect } from '@/components/MyUI'
 import type { UsageBucket } from '@/api/omp/types'
+import { clampFontScale } from '@/utils/appearance'
 import { formatTokenCount, formatNumber } from '@/utils/format'
-import { dailyTotals, streaksOf, usageYears, yearDayKeys } from '@/utils/usage'
+import { dailyTotals, streaksOf, usageYears, weekColumns, yearDayKeys } from '@/utils/usage'
 
 defineOptions({ name: 'UsageHeatmap' })
 
@@ -26,6 +32,7 @@ const props = defineProps<{
 }>()
 
 const { t } = useLocale()
+const globalStore = useGlobalStore()
 
 const years = computed(() => usageYears(props.buckets, props.firstDate, props.lastDate))
 
@@ -59,6 +66,59 @@ const cells = computed(() => dates.value.map((date, index) => ({ date, count: va
 function cellLabel(cell: { date: string; count: number }): string {
   return `${cell.date} · ${formatTokenCount(cell.count)} tokens`
 }
+
+/** 卡片内容宽度（contentRect 已排除内边距与边框；RO 首次回调即给出当前尺寸） */
+const cardWidth = ref(0)
+const cardRef = ref<HTMLElement | null>(null)
+let observer: ResizeObserver | null = null
+
+onMounted(() => {
+  if (!cardRef.value) return
+  if (typeof ResizeObserver === 'undefined') {
+    // 无 RO 的环境（个别测试）：退化为一次性读数，减去卡片左右内边距
+    cardWidth.value = Math.max(0, cardRef.value.clientWidth - 32)
+    return
+  }
+  observer = new ResizeObserver((entries) => {
+    cardWidth.value = entries[0]?.contentRect.width ?? 0
+  })
+  observer.observe(cardRef.value)
+})
+
+onBeforeUnmount(() => {
+  observer?.disconnect()
+  observer = null
+})
+
+/** 周几标签列宽（库内 min-width: 28px × --fs-scale） */
+const WEEKDAY_COLUMN = 28
+/** 标签列与网格之间的 flex 间距（库内 .my-contribution-grid__chart 的 gap） */
+const CHART_GAP = 8
+
+/**
+ * 格子边长按卡片实测宽度反推，整年铺满一屏、不出横向滚动条。
+ *
+ * 库内 `--contrib-cell` 是 `cellSize × --fs-scale`，而整年有 53～54 列：默认
+ * 12 在字号放大后单行 900px 上下，宽过卡片，必须拖横条才看得全。这里把卡片
+ * 宽度扣掉标签列后均分给每一列，再除回 --fs-scale（库内会再乘一次）。
+ *
+ * 上限 12（宽屏不放大成方块）；窄窗口先压格子，压到 6 以下就把列间距从 3 收到 1，
+ * 再不够才轮到 4px 下限——正常情况下整年始终一屏放得下。
+ */
+const heatLayout = computed(() => {
+  const width = cardWidth.value
+  const columns = weekColumns(heatWindow.value.start, heatWindow.value.end)
+  if (!width || !columns) return { cell: 12, gap: 3 }
+  const scale = clampFontScale(globalStore.uiFontScale)
+  const fixed = WEEKDAY_COLUMN * scale + CHART_GAP
+  // 每列留 0.5px 余量：格子宽是小数，浏览器逐列取整会累积出几像素的溢出，
+  // 卡到边界时会凭空冒出一条横条
+  const slack = columns * 0.5
+  const fit = (gap: number) => (width - fixed - (columns - 1) * gap - slack) / columns / scale
+  const roomy = fit(3)
+  if (roomy >= 6) return { cell: Math.min(12, roomy), gap: 3 }
+  return { cell: Math.min(12, Math.max(4, fit(1))), gap: 1 }
+})
 
 /**
  * 自算统计，不用库内的那套。
@@ -100,12 +160,14 @@ const ariaLabel = computed(
       </div>
     </div>
 
-    <div class="heat-card">
+    <div ref="cardRef" class="heat-card">
       <MyContributionGrid
         :data="cells"
         :start="heatWindow.start"
         :end="heatWindow.end"
         :week-start="1"
+        :cell-size="heatLayout.cell"
+        :gap="heatLayout.gap"
         :title="t('omp.usageActivity')"
         :aria-label="ariaLabel"
         :cell-label="cellLabel"
@@ -161,12 +223,22 @@ const ariaLabel = computed(
   border-radius: $radius-md;
   background: var(--bg-surface);
 
-  /* 库内自带标题栏，这里已有区块标题，隐掉重复的一行 */
+  /*
+   * 库内自带标题栏与卡片皮（1px 边框 + 16px 内边距 + 圆角）：这里已有一层卡片，
+   * 再套一层既多一道边框，又白吃掉 34px 宽度（整年 53 列正是缺这点宽度才要拖动）。
+   */
+  :deep(.my-contribution-grid) {
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+
   :deep(.my-contribution-grid__title) {
     display: none;
   }
 
-  /* 热力图本体横向可滚，避免窄容器下把面板撑宽 */
+  /* 反推后的格子铺满整行；只有窗口窄到触及 6px 下限时才退化为横向滚动 */
   :deep(.my-contribution-grid__scroll) {
     overflow-x: auto;
   }
