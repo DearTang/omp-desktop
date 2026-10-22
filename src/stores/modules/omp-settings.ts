@@ -201,7 +201,7 @@ export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
      * autoCompactEnabled / autoCompactIdleMinutes / autoCompactThreshold 是独立的
      * 第二套阈值系统，与引擎各判各的还会互相打架，已删除。
      */
-    sessionIdleExitEnabled: false,
+    sessionIdleExitEnabled: true,
     sessionIdleExitMinutes: 5,
     /**
      * prompt 历史保留条数（每会话独立，上限内的最近 N 条）。

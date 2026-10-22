@@ -1267,6 +1267,10 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
     case 'openrouter_catalog_status':
       // 预览模式：报告一份「已就绪」的目录状态
       return { fetched: true, savedAt: Date.now(), count: 446, stale: false } as T
+    case 'fetch_releases_page':
+      // 预览模式不联网；但 fetchLatestRelease 在预览下根本不调它，这里只保证
+      // 命令表完整（漏了会在 mock 中间件里抛「未实现」）
+      return '' as T
     case 'download_app_update': {
       // 预览模式不联网：按固定节奏假下载并发进度事件，便于完整走一遍更新交互
       const total = 5_700_000

@@ -91,3 +91,38 @@ describe('配额查询对话框草稿拷贝', () => {
     expect(text).toContain('Bearer {{apiKey}}')
   })
 })
+
+describe('StepFun 查询模板（step-plan）', () => {
+  it('双通道凭据项与站点开关可见；请求编辑器收起（形状由 Rust 适配器固定）', async () => {
+    const source = blankQuotaSource('stepfun', 'StepFun')
+    source.enabled = true
+    source.preset = 'step-plan'
+    const wrapper = await mountDialog(source)
+    const text = document.body.textContent ?? ''
+
+    // 「两者都要」是 StepFun 独有的第三通道选项，别家不显示
+    expect(text).toContain('两者都要（登录态 + API Key）')
+    // 国际站开关走 StepFun 自己的域名文案
+    expect(text).toContain('国际站（api.stepfun.ai）')
+    // 声明式请求编辑器不该出现（step-plan 是适配器模板）
+    expect(text).not.toContain('请求与字段映射')
+  })
+
+  it('切到 step-plan 时预选双通道凭据（省得用户自己发现要切）', async () => {
+    const source = blankQuotaSource('stepfun', 'StepFun')
+    source.enabled = true
+    const wrapper = await mountDialog(source)
+    const vm = wrapper.vm as unknown as { draft: QuotaSource }
+
+    // 对话框 teleport 到 body，按钮不在 wrapper 子树里，从 document 取
+    const chip = [...document.body.querySelectorAll<HTMLElement>('button')].find((button) =>
+      button.textContent?.includes('StepFun Step Plan'),
+    )
+    expect(chip).toBeTruthy()
+    chip!.click()
+    await wrapper.vm.$nextTick()
+
+    expect(vm.draft.preset).toBe('step-plan')
+    expect(vm.draft.credential).toBe('both')
+  })
+})

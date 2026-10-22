@@ -485,7 +485,7 @@ describe('任务面板：终端 / 智能体聚合', () => {
     ]
     // 快照命中 a1（按 parentToolCallId 关联），a2 已结束
     const subagents: SubagentView[] = [
-      { id: 'bg_1', index: 0, agent: 'scout', status: 'running', parentToolCallId: 'a1' },
+      { id: 'bg_1', index: 0, agent: 'scout', status: 'running', parentToolCallId: 'a1', lastUpdate: Date.now() },
     ]
     const wrapper = mountPanel([], tools, false, false, subagents)
     const stops = wrapper.findAll('.hud-stop')

@@ -253,6 +253,15 @@ describe('suggestQuotaPreset 按域名预选查询模板', () => {
     expect(suggestQuotaPreset('https://api.z.ai/api/paas/v4')).toBe('zhipu-coding-plan')
   })
 
+  it('StepFun 国内 / 国际站识别为 step-plan', () => {
+    expect(suggestQuotaPreset('https://api.stepfun.com/v1')).toBe('step-plan')
+    expect(suggestQuotaPreset('https://api.stepfun.ai/v1')).toBe('step-plan')
+    // Step Plan 通道（/step_plan 前缀）同属 StepFun
+    expect(suggestQuotaPreset('https://api.stepfun.com/step_plan')).toBe('step-plan')
+    // 主机名后挂了别的域不算
+    expect(suggestQuotaPreset('https://api.stepfun.com.example.com/v1')).toBe('generic-http')
+  })
+
   it('中转 / 陌生 / 空地址回落 generic-http，伪造后缀不误判', () => {
     expect(suggestQuotaPreset('https://openrouter.ai/api/v1')).toBe('generic-http')
     expect(suggestQuotaPreset('')).toBe('generic-http')

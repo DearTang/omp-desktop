@@ -22,6 +22,7 @@
 | [04-page-patterns.md](./04-page-patterns.md) | 页面骨架规范：筛选+表格+分页+弹窗标准模板 |
 | [05-components.md](./05-components.md) | 组件与 composables 规范：复用什么、怎么写新组件 |
 | [06-conventions.md](./06-conventions.md) | 命名/TS 纪律/权限/keepAlive/菜单与后端适配约定 |
+| [packing.md](./packing.md) | 打包发布流水线：触发词、确认门、令牌位置、步骤 |
 
 ## 框架分层总览
 

@@ -1404,13 +1404,15 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
       <!--
         占用读数：只读展示，不做点击动作（点击行为留给旁边的释放按钮）。
         CPU 首次采样没有基线，显示为「—」而不是假装 0。
-        明细走 MyPopover 而不是纯文本 tooltip：每项一行、名称与用量左右分开，
-        纯文本气泡只能挤成一整段（单位也混在句子里读不出来）。
+        明细走 tooltip 的 content 插槽而不是纯文本 content：每项一行、名称与用量
+        左右分开，纯文本气泡只能挤成一整段（单位也混在句子里读不出来）。
+        底色走 effect="light"：跟随暗色/亮色与实心度设置，和下拉、对话框同一族。
       -->
       <el-tooltip
         v-if="perfAvailable"
         :trigger="['hover', 'focus']"
         placement="top-end"
+        effect="light"
         popper-class="perf-panel-popper"
       >
         <!-- 可聚焦才能用键盘看到明细（hover-only 气泡对键盘用户不可达）。
@@ -1424,7 +1426,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
           <span class="wb-perf-text">{{ perfMemoryText }}</span>
         </span>
         <!-- 内容走 content 插槽：tooltip 的 content 属性只能是一段文字，
-             多行对齐的表格塞不进去。气泡观感仍是 tooltip 的深色（is-dark）。 -->
+             多行对齐的表格塞不进去。 -->
         <template #content>
           <div class="perf-panel">
             <div class="perf-panel-head">

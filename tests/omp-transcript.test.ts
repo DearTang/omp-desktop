@@ -818,6 +818,19 @@ describe('omp transcript 归并', () => {
     setTranscriptNoticeHandler(null)
   })
 
+  it('动态设备挂载公告不进对话流，其余 notice 照常', () => {
+    const state = createTranscriptState()
+    applyFrame(state, frame('notice', { level: 'info', source: 'xdev', message: 'xd://: mounted mcp__mem0_recall, mcp__mem0_remember' }))
+    applyFrame(state, frame('notice', { level: 'info', source: 'xdev', message: 'xd://: unmounted mcp__a' }))
+    // 无 source 时按正文兜住（老版本 / 裁剪过的帧）
+    applyFrame(state, frame('notice', { content: 'xd://: mounted mcp__chrome_devtools_click' }))
+    expect(state.messages).toHaveLength(0)
+    // 同一通道的其它 notice 不能被误吞
+    applyFrame(state, frame('notice', { source: 'priority', message: 'The current model has no service-tier control' }))
+    expect(state.messages).toHaveLength(1)
+    expect(state.messages[0].text).toContain('service-tier')
+  })
+
   it('未识别的 notice 原文透传，不被吞掉', () => {
     const notifyMock = vi.fn<(payload: { title: string; message: string }) => void>()
     setTranscriptNoticeHandler(notifyMock)

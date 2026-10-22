@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { reactive } from 'vue'
+import { createTranscriptState } from '@/services/omp/transcript'
 import type { OmpSession } from '@/services/omp/rpc-client'
 import {
+  MAX_LIVE_SESSIONS,
   MODEL_REFRESH_CONCURRENCY,
   disposeAllSessions,
   refreshAllSessionModels,
@@ -18,6 +21,8 @@ interface FakeSession {
 function fakeSession(tabId: string, refreshModels: () => Promise<void>): FakeSession {
   const session = {
     tabId,
+    // 注册表的 live 回收要判「忙不忙」，读的是 state——替身也得有这份状态。
+    state: reactive(createTranscriptState()),
     isDisposed: false,
     refreshModels: vi.fn(refreshModels),
     dispose: vi.fn(() => {
@@ -56,12 +61,15 @@ describe('全会话模型刷新', () => {
     expect(second.refreshModels).toHaveBeenCalledTimes(1)
   })
 
-  it('刷新并发最多 4 路，完成后继续消费剩余会话', async () => {
+  it('刷新只覆盖还活着的会话，并行发起且不超过并发上限', async () => {
     let active = 0
     let maxActive = 0
     let started = 0
     const pending: Array<() => void> = []
-    const sessions = Array.from({ length: 7 }, (_, index) => {
+    // 注册比 live 上限多一个：最老的那个会被 LRU 降级（runtime 已释放 = 进程没了），
+    // 刷新的对象是「还活着的会话」，它不该再被刷新——刷新的是引擎里的模型目录，
+    // 进程都没了，问不到。
+    const sessions = Array.from({ length: MAX_LIVE_SESSIONS + 1 }, (_, index) => {
       const item = fakeSession(`s${index}`, async () => {
         started += 1
         active += 1
@@ -77,18 +85,24 @@ describe('全会话模型刷新', () => {
       return item
     })
 
-    const refresh = refreshAllSessionModels()
-    await vi.waitFor(() => expect(started).toBe(MODEL_REFRESH_CONCURRENCY))
-    expect(maxActive).toBe(MODEL_REFRESH_CONCURRENCY)
+    const evicted = sessions[0]
+    const alive = sessions.slice(1)
 
-    while (started < sessions.length) {
+    const refresh = refreshAllSessionModels()
+    await vi.waitFor(() => expect(started).toBe(alive.length))
+    // 并行发起：活着的会话同时在刷，不是排成一条队一个个来。
+    expect(maxActive).toBe(alive.length)
+    expect(maxActive).toBeLessThanOrEqual(MODEL_REFRESH_CONCURRENCY)
+
+    while (started < alive.length) {
       pending.shift()?.()
       await new Promise((resolve) => setTimeout(resolve, 0))
     }
     while (pending.length > 0) pending.shift()?.()
     await refresh
 
-    expect(maxActive).toBe(MODEL_REFRESH_CONCURRENCY)
-    for (const session of sessions) expect(session.refreshModels).toHaveBeenCalledTimes(1)
+    expect(maxActive).toBe(alive.length)
+    expect(evicted.refreshModels).not.toHaveBeenCalled()
+    for (const session of alive) expect(session.refreshModels).toHaveBeenCalledTimes(1)
   })
 })

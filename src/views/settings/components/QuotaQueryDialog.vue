@@ -115,20 +115,30 @@ const PRESET_OPTIONS = [
   { value: 'newapi-balance', label: 'omp.quotaPresetNewApi', hint: 'omp.quotaPresetHintNewapiBalance' },
   { value: 'zhipu-coding-plan', label: 'omp.quotaPresetZhipu', hint: 'omp.quotaPresetHintZhipuCodingPlan' },
   { value: 'minimax-coding-plan', label: 'omp.quotaPresetMinimax', hint: 'omp.quotaPresetHintMinimaxCodingPlan' },
+  { value: 'step-plan', label: 'omp.quotaPresetStep', hint: 'omp.quotaPresetHintStepPlan' },
 ] as const
 
 const presetHint = computed(() => PRESET_OPTIONS.find((item) => item.value === draft.value.preset)?.hint ?? 'omp.quotaPresetHintGenericHttp')
 
 const isZhipu = computed(() => draft.value.preset === 'zhipu-coding-plan')
 const isMinimax = computed(() => draft.value.preset === 'minimax-coding-plan')
+const isStep = computed(() => draft.value.preset === 'step-plan')
 const isNewApi = computed(() => draft.value.preset === 'newapi-balance')
 const isGeneric = computed(() => draft.value.preset === 'generic-http')
 /** 适配器类模板：请求形状由 Rust 侧适配器固定，无需展示声明式编辑器 */
-const showRequestEditor = computed(() => !isZhipu.value && !isMinimax.value)
+const showRequestEditor = computed(() => !isZhipu.value && !isMinimax.value && !isStep.value)
 /** 适配器模板的国内 / 国际双站点切换：域名与鉴权都不同，文案跟模板走 */
-const showInternational = computed(() => isZhipu.value || isMinimax.value)
-const internationalLabelKey = computed(() => (isMinimax.value ? 'omp.quotaInternationalMinimax' : 'omp.quotaInternational'))
-const internationalHintKey = computed(() => (isMinimax.value ? 'omp.quotaInternationalHintMinimax' : 'omp.quotaInternationalHint'))
+const showInternational = computed(() => isZhipu.value || isMinimax.value || isStep.value)
+const internationalLabelKey = computed(() => {
+  if (isMinimax.value) return 'omp.quotaInternationalMinimax'
+  if (isStep.value) return 'omp.quotaInternationalStep'
+  return 'omp.quotaInternational'
+})
+const internationalHintKey = computed(() => {
+  if (isMinimax.value) return 'omp.quotaInternationalHintMinimax'
+  if (isStep.value) return 'omp.quotaInternationalHintStep'
+  return 'omp.quotaInternationalHint'
+})
 
 function applyPreset(value: string): void {
   draft.value.preset = value
@@ -136,6 +146,11 @@ function applyPreset(value: string): void {
   if (value === 'newapi-balance') {
     if (!('userId' in draft.value.extraVars)) draft.value.extraVars.userId = ''
     if (!draft.value.credential) draft.value.credential = 'custom'
+  }
+  // StepFun 双通道：订阅额度走控制台登录态、账户余额走 API Key，
+  // 预选 both 省得用户自己发现要切（只在新配置的默认值上生效，不改已有配置）
+  if (value === 'step-plan' && draft.value.credential === 'providerKey') {
+    draft.value.credential = 'both'
   }
   tested.value = null
   testError.value = ''
@@ -281,10 +296,11 @@ onBeforeUnmount(() => {
           <el-radio-group v-model="draft.credential" size="small">
             <el-radio value="providerKey">{{ t('omp.quotaCredentialProvider') }}</el-radio>
             <el-radio value="accountToken">{{ t('omp.quotaCredentialAccount') }}</el-radio>
+            <el-radio v-if="isStep" value="both">{{ t('omp.quotaCredentialBoth') }}</el-radio>
             <el-radio value="custom">{{ t('omp.quotaCredentialCustom') }}</el-radio>
           </el-radio-group>
           <!-- 登录 token 模式：打开该供应商官网登录窗口抓取，token 自动注入后续查询 -->
-          <div v-if="draft.credential === 'accountToken'" class="qd-account-token">
+          <div v-if="draft.credential === 'accountToken' || (isStep && draft.credential === 'both')" class="qd-account-token">
             <MyButton
               variant="secondary"
               size="small"
@@ -297,6 +313,7 @@ onBeforeUnmount(() => {
             <span v-if="tokenCaptured" class="qd-token-badge">✓ {{ tokenCaptured }}</span>
             <span v-else class="qd-hint">{{ t('omp.quotaCredentialAccountHint') }}</span>
           </div>
+          <p v-if="isStep && draft.credential === 'both'" class="qd-hint">{{ t('omp.quotaCredentialBothHint') }}</p>
           <el-input
             v-if="draft.credential === 'custom'"
             v-model="draft.customCredential"

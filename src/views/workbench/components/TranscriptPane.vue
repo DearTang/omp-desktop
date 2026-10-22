@@ -98,6 +98,15 @@ const pendingPlanId = computed(() => findPendingPlanId(messages.value))
 /** 提问已发出、omp 尚无任何回应：消息流末尾展示「思考中」占位（见 pending-row） */
 const awaitingResponse = computed(() => status.value.awaitingResponse === true && !status.value.exited)
 
+/**
+ * 会话进程尚未发出 ready 握手（切进新会话/恢复会话的冷启动窗口，实测 3~8s）。
+ * 期间消息数组必然是空的，但它不是空会话——只是内容还没到。
+ *
+ * 只认显式 false：测试替身与老 mock 没有这个字段，undefined 一律按已就绪处理，
+ * 免得它们把「发送第一条消息开始会话」这条空态从断言里挤掉。
+ */
+const sessionStarting = computed(() => props.session.isReady === false && !status.value.exited)
+
 /* ---------- 问题级统计：每问小结（Tokens / 耗时）+ 状态条的本会话累计用时 ---------- */
 
 /** 视图激活态：切到设置页后本视图被 keep-alive 缓存，不该继续每秒重算 */
@@ -1168,21 +1177,37 @@ watch(
       @keydown="onKeydown"
     >
       <div ref="contentRef" class="message-content">
+        <!-- 空态分三种：进程冷启动中 / 历史还在翻页（切会话、恢复长会话的常见瞬间）
+             都说明「内容在路上」，直接显示「发送第一条消息开始会话」会让用户以为消息真没了；
+             只有确实加载完且无历史时才是真空态。 -->
         <MyResultState
-          v-if="messages.length === 0 && !awaitingResponse"
+          v-if="messages.length === 0 && !awaitingResponse && !historyBusy && !sessionStarting"
           type="empty"
           :title="t('omp.emptyTranscript')"
           description=""
           compact
         />
+        <div
+          v-else-if="messages.length === 0 && (historyBusy || sessionStarting)"
+          class="transcript-loading"
+          role="status"
+        >
+          <MyIcon name="Loading" class="is-busy is-spin" />
+          <span>
+            {{ historyBusy ? t('omp.historyLoading', { loaded: historyProgress.loaded, total: historyProgress.total }) : t('omp.sessionStarting') }}
+          </span>
+        </div>
       <!-- 窗口化：窗口外还有更早的消息时，顶部给「加载更早」入口 -->
       <button v-if="hiddenCount > 0" type="button" class="load-earlier" @click="loadEarlier">
         {{ t('omp.loadEarlier', { n: Math.min(hiddenCount, WINDOW_SIZE) }) }}
       </button>
-      <!-- 行渲染在 MessageRow 内完成：流式分片只重渲染所在行，不再全列表 diff -->
+      <!-- 行渲染在 MessageRow 内完成：流式分片只重渲染所在行，不再全列表 diff。
+           key 必须带会话身份：历史消息 id 由 mergeHistoryPage 合成 `hist-<序号>`，
+           两个会话必然重名——只按 id 做 key 时 Vue 会跨会话复用行实例，
+           上一个会话的正文/markdown 渲染结果会短暂挂在新会话的行上。 -->
       <MessageRow
         v-for="row in visibleRows"
-        :key="row.message.id"
+        :key="`${props.session.tabId}:${row.message.id}`"
         :message="row.message"
         :summary="row.summary"
         :busy="status.streaming === true || awaitingResponse"
@@ -1758,6 +1783,17 @@ watch(
   display: flex;
   flex-direction: column;
   gap: $space-4;
+}
+
+/* 历史加载中的占位：会话刚切进来、历史还在翻页时的过程态（贴中、弱化） */
+.transcript-loading {
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  gap: $space-2;
+  padding: $space-2 $space-3;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
 }
 
 /* 「加载更早」：窗口化渲染的顶部入口（贴中、弱化） */

@@ -25,7 +25,7 @@ pnpm install && pnpm check
 
 ```bash
 # 发布 tag 提交已校验的 dist/myui-lib.* 与声明文件
-pnpm add myui@git+https://gitee.com/argustang/my-ui.git#v0.13.0
+pnpm add myui@git+https://gitee.com/argustang/my-ui.git#v1.5.1
 ```
 
 或 `package.json`：
@@ -33,7 +33,7 @@ pnpm add myui@git+https://gitee.com/argustang/my-ui.git#v0.13.0
 ```json
 {
   "dependencies": {
-    "myui": "git+https://gitee.com/argustang/my-ui.git#v0.13.0"
+    "myui": "git+https://gitee.com/argustang/my-ui.git#v1.5.1"
   }
 }
 ```
@@ -88,6 +88,21 @@ createApp(App).use(i18n).mount('#app')
 | `myui/element-theme` | `--el-*` → MyUI 令牌映射、Element Plus 组件与弹层（dialog/drawer/message/messagebox/notification/tooltip/popover 及下拉 popper）观感 | 写入 EP 自有的 `--el-*` 与组件 class，**不声明新的全局自定义属性** |
 
 共存契约：若消费方已有自己的 `--accent/--bg-base/--up/--down` 等同名令牌且色板不同，**不要引入 `myui/styles` 或 `myui/tokens`**；改为引入 `myui/layout-styles` + `myui/element-theme`，由消费方 tokens.scss 提供 MyUI 组件引用的变量——注意该组合不含组件外观样式（`.my-field`、`.my-panel` 视觉等仅在 `myui/styles`），需要完整观感时应采用 MyUI 标准色板或自行补样式。若全盘采用 MyUI 色板，则直接引 `myui/styles`。注意 `--up/--down`（涨跌色）与 `--glass-*` 已包含在 MyUI 令牌中。`myui/element-theme` 始终可选。
+
+### 特异性与加载顺序（v1.5.0 起）
+
+`element-theme` 分**两层**，规则不同：
+
+| 层 | 写法 | 特异性 | 为什么 |
+|---|---|---|---|
+| 变量层 | `:root, html.dark` / `html.light` / `html:root` | (0,1,x) 与 (0,2,0) | 只声明 `--el-*`，与 EP 的 `:root` 竞争。`html:root` = (0,2,0) 稳定压过 EP 的 `:root` (0,1,0)，不依赖加载顺序 |
+| 结构层 | `html .el-xxx` | (0,1,1) 起 | EP 的自定义属性与组件规则是按需 chunk 懒加载的，加载顺序由代码分割决定，消费方无法约定。裸 `.el-xxx` 与 EP 同为 (0,1,0)，后加载者胜 |
+
+**消费方覆盖边界**：结构层带 `html ` 前缀后，想覆盖某条 `.el-xxx` 的属性，选择器要**同时**够到同样的特异性——`html .el-dialog { … }` 或更高。仅写 `.el-dialog { … }`（(0,1,0)）会被本库反超，与 v1.5.0 之前的行为不同。
+
+变量层不受影响：消费方在 `:root` / `html.light` / `html.dark` 里覆盖 `--el-*` 或 `--accent` 仍然生效，且**推荐只改 `--accent` 一处**——`--accent-hover/-active/-subtle`、`--glow-accent*` 以及 EP 的 12 个 `--el-color-primary-*` 色阶全部由它派生（相对色语法 `oklch(from var(--accent) …)`，需 Chrome 119+ / Safari 16.4+ / Firefox 128+）。
+
+**例外**：EP 自身的特化态（`.el-form-item.is-error .el-input__wrapper` (0,5,0)、`.el-upload.is-disabled .el-upload-dragger` (0,4,0)、`.el-tabs--border-card>…` (0,5,x) 等 16 条）本就该由 EP 赢——它们是错误态/禁用态/border-card 变体，本库的通用规则不该盖掉。这些不回退。
 
 ### 透明窗口降级（Tauri 悬浮球/悬浮面板）
 
@@ -174,7 +189,7 @@ pnpm check        # 应用 + 库全部门禁（typecheck/test/build/预算/lib�
 1. 更新 `package.json` version（SemVer：导出面破坏性变更加 major，新增组件/props 加 minor，修复加 patch）。
 2. `pnpm check` 全绿。
 3. `pnpm build:lib` 后确认 `dist/myui-lib.js/css`、`dist/myui-media.js/css`、`element-theme.css` 与声明文件都被 Git 白名单纳入。
-4. 提交并打 tag：`git tag v0.13.0 && git push origin main v0.13.0`。
+4. 提交并打 tag：`git tag v1.5.1 && git push origin main v1.5.1`。
 5. 消费方把依赖 tag 指到新版本。
 
 `prepublishOnly` 已配置为 typecheck + test + build:lib + check:lib，将来若发布 npm registry，直接 `pnpm publish` 即可安全拦截。

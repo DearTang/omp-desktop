@@ -16,6 +16,7 @@ mod adapters;
 mod extract;
 pub mod minimax_credit;
 pub mod minimax_reset;
+pub mod step;
 pub mod zai_oauth;
 pub mod zcode_reset;
 
@@ -293,6 +294,7 @@ pub async fn query(source: &QuotaSource, app: Option<&tauri::AppHandle>) -> Resu
     let mut snapshot = match source.preset.as_str() {
         adapters::PRESET_ZHIPU => adapters::query_zhipu(source, &credential).await?,
         adapters::PRESET_MINIMAX => adapters::query_minimax(source, &credential, app).await?,
+        adapters::PRESET_STEP => step::query_step(source, &credential, app).await?,
         _ => {
             let spec = adapters::resolve_request(source);
             run_declarative(source, &spec, &credential).await?
@@ -316,6 +318,8 @@ fn resolve_credential(source: &QuotaSource, app: Option<&tauri::AppHandle>) -> S
             .and_then(|handle| crate::auth_capture::read_captured_token(handle, &source.provider_id))
             .unwrap_or_default();
     }
+    // "both"（StepFun 专用）：控制台登录态由适配器自己按固定档案读，
+    // 这里仍返回 API Key，余额查询才能用
     if source.uses_provider_key() {
         crate::models::provider_credential(&source.provider_id)
             .map(|(_, key)| key)
@@ -344,6 +348,13 @@ fn default_base_url(source: &QuotaSource) -> &'static str {
                 "https://api.minimax.io"
             } else {
                 "https://api.minimaxi.com"
+            }
+        }
+        adapters::PRESET_STEP => {
+            if source.international {
+                "https://api.stepfun.ai"
+            } else {
+                "https://api.stepfun.com"
             }
         }
         _ => "",

@@ -1,27 +1,25 @@
 /**
- * 桌面端「应用更新」检查：查 Gitee 公开 Release（匿名可读，无需令牌）。
+ * 桌面端「应用更新」检查：读 Gitee 公开的 release 列表页，取最新 tag 与安装器直链。
  *
- * 为什么不再用 version.json：那是 Web 部署时代的做法 —— 清单与应用同源，
- * 桌面版里 `version.json` 就是「当前这份构建」自己的产物，buildId 恒等，
- * 比对结果永远是「已是最新」，检测不到任何新版本。
- * 改为比对发布平台的 release tag（与打包流程同源：tag = vX.Y.Z）。
+ * 为什么不用 `api/v5/.../releases/latest`：Gitee 对匿名调用该 API 一律返回
+ * 403 `Forbidden (Rate Limit Exceeded)`（2026-10-21 实测：任何仓库、任何 UA、
+ * 任何出口 IP 都如此，带 access_token 才 200）。应用里不该内置私人令牌，
+ * 所以改读仍然匿名可读的 HTML 列表页；解析是纯字符串匹配，失败一律返回 null。
  *
- * 同时解析 release 附件里的 NSIS 安装器直链：应用内下载 + 静默安装都靠它，
- * 正常流程不再跳转 Gitee 下载页（见 services/omp/session… 之外的应用更新 store）。
+ * 为什么不走 webview 的 fetch：列表页没有 `Access-Control-Allow-Origin`，
+ * 会被同源策略挡下，因此由 Rust 侧取 HTML（`fetch_releases_page`）。
+ *
+ * 为什么不用 version.json：那是 Web 部署时代的做法 —— 清单与应用同源，
+ * 桌面版里它就是「当前这份构建」自己的产物，buildId 恒等，永远检测不到新版本。
  */
+import { fetchReleasesPage } from '@/api/omp/commands'
 import { isTauriRuntime } from '@/api/omp/bridge'
 import { compareVersions } from './omp-version'
 
+const SITE = 'https://gitee.com'
 const OWNER = 'argustang'
 const REPO = 'omp-desktop'
-const RELEASE_LATEST_URL = `https://gitee.com/api/v5/repos/${OWNER}/${REPO}/releases/latest`
-const RELEASE_TAG_URL = (tag: string) => `https://gitee.com/${OWNER}/${REPO}/releases/tag/${tag}`
-/**
- * 超时按「冷连接实测」定，不按热连接：首次请求要建连 + TLS 握手，
- * 实测 Gitee releases/latest 冷 5.05s / 热 0.35s。8s 只比冷连接多 3s 余量，
- * 弱网下必然踩线，表现为「检查更新失败」或空手而归。
- */
-const REQUEST_TIMEOUT = 20_000
+const RELEASE_TAG_URL = (tag: string) => `${SITE}/${OWNER}/${REPO}/releases/tag/${tag}`
 
 /** 浏览器预览模式的模拟最新版本（仅用于演示「有更新」态，不联网） */
 const PREVIEW_RELEASE_VERSION = '0.99.0'
@@ -40,7 +38,10 @@ export interface AppRelease {
   assetUrl: string
   /** 安装器文件名（展示与日志用） */
   assetName: string
-  /** 安装器字节数（0 = 未提供） */
+  /**
+   * 安装器字节数。列表页不提供，恒为 0（进度条的 total 由 Rust 从
+   * Content-Length 推、经进度事件回传）。保留字段是为了不改状态机契约。
+   */
   assetSize: number
 }
 
@@ -59,44 +60,83 @@ export function isRemoteNewer(current: string, remote: string): boolean {
   return compareSemver(remote, current) > 0
 }
 
-interface ReleaseAsset {
-  name: string
-  url: string
-  size: number
-}
+/**
+ * 列表页里一个 release 块的起始标记。
+ *
+ * 不能带 `g`：`exec` 会把 `lastIndex` 留在正则对象上，下一次调用从上次位置
+ * 继续找，第二次就找不到首块、`tag` 变 undefined。这里只需要第一个匹配。
+ */
+const RELEASE_BLOCK = /<div class='release-tag-item' data-tag='([^']+)'/
+/** release 块的开头标记（用于切出首个块的内容） */
+const BLOCK_START = "class='release-tag-item'"
+/** 时间戳：`<span class='release-time' data-commit-date='2026-10-21 20:16:34 +0800'>` */
+const RELEASE_TIME = /class='release-time' data-commit-date='([^']+)'/
+/** 安装器直链：release 下载区里以 .exe 结尾的相对链接 */
+const INSTALLER_LINK = /href="(\/[^"]*\/releases\/download\/[^"]+\.exe)"/g
 
-/** release 附件 → 安装器条目（只认 .exe，优先 `*-setup.exe` 这个 NSIS 命名） */
-function pickInstallerAsset(assets: unknown): ReleaseAsset | null {
-  if (!Array.isArray(assets)) return null
-  const exes: ReleaseAsset[] = []
-  for (const raw of assets) {
-    if (!raw || typeof raw !== 'object') continue
-    const record = raw as Record<string, unknown>
-    const name = typeof record.name === 'string' ? record.name : ''
-    const url = typeof record.browser_download_url === 'string' ? record.browser_download_url : ''
-    if (!url || !name.toLowerCase().endsWith('.exe')) continue
-    const size = typeof record.size === 'number' && record.size > 0 ? record.size : 0
-    exes.push({ name, url, size })
+/**
+ * 切出**首个** release 块的内容（不含下一个块的起始标签）。
+ *
+ * 为什么必须切块：安装器链接在整页里搜的话，最新 release 没挂 exe 时
+ * （CI 还没产出、或只发了源码 tag）会命中**旧版本**的安装器直链——
+ * 应用于是把旧版本当成新版本下载安装。块内搜才不会跨版本串味。
+ */
+function firstReleaseBlock(html: string): { tag: string; body: string } | null {
+  const match = RELEASE_BLOCK.exec(html)
+  if (!match) return null
+  const start = match.index
+  const next = html.indexOf(BLOCK_START, start + match[0].length)
+  return {
+    tag: decodeEntities(match[1]).trim(),
+    body: next >= 0 ? html.slice(start, next) : html.slice(start),
   }
-  if (exes.length === 0) return null
-  return exes.find((item) => item.name.toLowerCase().endsWith('-setup.exe')) ?? exes[0]
 }
 
-/** Gitee releases/latest 响应 → 视图模型（字段缺失即视为解析失败） */
-export function parseReleasePayload(payload: unknown): AppRelease | null {
-  if (!payload || typeof payload !== 'object') return null
-  const record = payload as Record<string, unknown>
-  const tag = typeof record.tag_name === 'string' ? record.tag_name.trim() : ''
+/** HTML 实体反转义（只处理会出现在链接与文本里的几种） */
+function decodeEntities(text: string): string {
+  return text
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+}
+
+/**
+ * release 列表页 HTML → 视图模型；解析失败返回 null。
+ *
+ * 只取**第一个** release 块（列表按发布时间倒序，首块即最新）。安装器直链优先
+ * `-setup.exe`（NSIS 命名），没有就取该页第一个 exe；一个都没有则 assetUrl 为空，
+ * 前端退化为「打开下载页」。
+ */
+export function parseReleasesPage(html: string): AppRelease | null {
+  if (typeof html !== 'string' || !html) return null
+
+  const block = firstReleaseBlock(html)
+  if (!block) return null
+  const tag = block.tag
   if (!tag) return null
-  const asset = pickInstallerAsset(record.assets)
+
+  // 时间与安装器都只在首个块内找：列表页里每块都有，跨块搜会串到旧版本
+  const publishedAt = RELEASE_TIME.exec(block.body)?.[1]?.trim() ?? ''
+
+  const links: { name: string; url: string }[] = []
+  for (const match of block.body.matchAll(INSTALLER_LINK)) {
+    const url = `${SITE}${decodeEntities(match[1])}`
+    const name = decodeURIComponent(url.split('/').pop() ?? '')
+    links.push({ name, url })
+  }
+  const asset =
+    links.find((item) => item.name.toLowerCase().endsWith('-setup.exe')) ?? links[0] ?? null
+
   return {
     version: tag.replace(/^v/i, ''),
     tag,
     url: RELEASE_TAG_URL(tag),
-    publishedAt: typeof record.created_at === 'string' ? record.created_at : '',
+    publishedAt,
     assetUrl: asset?.url ?? '',
     assetName: asset?.name ?? '',
-    assetSize: asset?.size ?? 0,
+    assetSize: 0,
   }
 }
 
@@ -115,19 +155,9 @@ export async function fetchLatestRelease(): Promise<AppRelease | null> {
       assetSize: 5_700_000,
     }
   }
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT)
   try {
-    const response = await fetch(RELEASE_LATEST_URL, {
-      cache: 'no-store',
-      signal: controller.signal,
-      headers: { Accept: 'application/json' },
-    })
-    if (!response.ok) return null
-    return parseReleasePayload(await response.json())
+    return parseReleasesPage(await fetchReleasesPage())
   } catch {
     return null
-  } finally {
-    clearTimeout(timer)
   }
 }

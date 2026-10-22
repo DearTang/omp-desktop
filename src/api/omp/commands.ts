@@ -371,6 +371,16 @@ export async function clipboardFilePaths(): Promise<string[]> {
 }
 
 /**
+ * Gitee release 列表页 HTML（Rust `fetch_releases_page`）。
+ *
+ * 为什么由 Rust 取：该页没有 `Access-Control-Allow-Origin`，webview 里直接
+ * fetch 会被 CORS 挡下；而匿名调用 API v5 已被 Gitee 限流成 403。
+ */
+export function fetchReleasesPage(): Promise<string> {
+  return invokeCommand<string>('fetch_releases_page')
+}
+
+/**
  * 应用更新包下载（Rust 侧 reqwest 落盘到应用配置目录），返回本地安装器路径。
  * 进度经 `app-update://progress` 事件推送（前端走 listenChannel 订阅），不在这里返回。
  */
@@ -779,10 +789,12 @@ export interface McpServerDraft {
   args?: string[]
   url?: string
   env?: Record<string, string>
+  /** 写入层级：`project` 写 `<cwd>/.omp/mcp.json`（只有该项目起它的进程），其余写用户级 */
+  scope?: 'user' | 'project'
 }
 
-export function saveMcpServer(draft: McpServerDraft): Promise<void> {
-  return invokeCommand('save_mcp_server', { ...draft })
+export function saveMcpServer(draft: McpServerDraft, cwd?: string): Promise<void> {
+  return invokeCommand('save_mcp_server', { ...draft, cwd: cwd || null })
 }
 
 export function deleteMcpServer(name: string, cwd?: string): Promise<void> {

@@ -91,6 +91,8 @@ pub(crate) const MINIMAX_PROFILE_ID: &str = "minimax";
 /// （quota/minimax_reset.rs）。
 pub(crate) const KEY_MINIMAX_ACCESS_TOKEN: &str = "access_token";
 pub(crate) const KEY_MINIMAX_SESSION_COOKIE: &str = "_token";
+/// StepFun 捕获档案里的供应商标识（登录页是 platform.stepfun.com）
+pub(crate) const STEP_PROFILE_ID: &str = "stepfun";
 
 /// 内置档案：首次运行时落盘，用户可在模型管理里改 URL 与字段名
 fn builtin_profiles() -> Vec<LoginCaptureProfile> {
@@ -137,6 +139,21 @@ fn builtin_profiles() -> Vec<LoginCaptureProfile> {
             detect_jwt: false,
             min_length: 20,
             window_title: "登录 MiniMax 账号".into(),
+        },
+        // StepFun（阶跃星辰）Step Plan 订阅额度只在控制台登录态下可见
+        // （`QueryStepPlanRateLimit`，Oasis-Token Cookie 鉴权）；按量计费的
+        // 账户余额走 API Key，不在这条链上。
+        // `Oasis-Webid` 与 token 所属设备不一致时服务端回 401
+        // "oasis-token is embezzled"（CodexBar / Pulse 两个参考实现实证），
+        // 所以一并抓；抓不到不阻塞——Cookie 罐里那把 Oasis-Token 才是必选项。
+        LoginCaptureProfile {
+            provider_id: STEP_PROFILE_ID.into(),
+            label: "StepFun 账号".into(),
+            login_url: "https://platform.stepfun.com/plan-usage".into(),
+            token_keys: vec!["Oasis-Token".into(), "Oasis-Webid".into()],
+            detect_jwt: false,
+            min_length: 20,
+            window_title: "登录 StepFun 账号".into(),
         },
     ]
 }
@@ -907,6 +924,21 @@ mod tests {
         assert!(!minimax.detect_jwt);
     }
 
+    /// StepFun Step Plan 订阅额度只认控制台会话（Oasis-Token Cookie），
+    /// Oasis-Webid 与 token 所属设备不一致时服务端直接 401，两个都要配。
+    #[test]
+    fn step_profile_lists_the_console_session_cookies() {
+        let step = builtin_profiles()
+            .into_iter()
+            .find(|profile| profile.provider_id == STEP_PROFILE_ID)
+            .expect("内置档案应含 stepfun");
+        assert!(step.login_url.starts_with("https://platform.stepfun.com/"));
+        for key in ["Oasis-Token", "Oasis-Webid"] {
+            assert!(step.token_keys.iter().any(|item| item == key), "缺字段 {key}");
+        }
+        assert!(!step.detect_jwt, "会话 Cookie 不是 JWT，通用探测只会捞出无关令牌");
+    }
+
     /// 老用户的档案文件是在后加 MiniMax 之前初始化的，里面没有这条；不补的话
     /// 用户点「去登录」永远抓不到凭据，而代码看着是齐的——这个分支必须验。
     #[test]
@@ -922,8 +954,9 @@ mod tests {
         }];
         let (merged, changed) = merge_missing_builtin_profiles(existing);
         assert!(changed, "缺内置档案时必须要求回写");
-        assert_eq!(merged.len(), 3);
+        assert_eq!(merged.len(), 4);
         assert!(merged.iter().any(|item| item.provider_id == MINIMAX_PROFILE_ID));
+        assert!(merged.iter().any(|item| item.provider_id == STEP_PROFILE_ID));
         // 用户改过的内容不能被内置档案覆盖
         assert_eq!(
             merged

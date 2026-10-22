@@ -103,10 +103,12 @@ describe('idleLiveSessions（可释放候选）', () => {
   })
 
   it('候选按 tabId 排序，结果稳定可预期', () => {
+    // 用 2 个会话而不是 3 个：live 上限是 2（每个 live runtime 是一整棵进程树），
+    // 第 3 个注册进来会被 LRU 降级成 snapshot——而 snapshot 没有进程，
+    // 本来就不该出现在「可释放」候选里。此处要验的是**排序**，不该被上限牵连。
     registerSession(fakeSession('tab-b'))
     registerSession(fakeSession('tab-a'))
-    registerSession(fakeSession('tab-c'))
-    expect(idleLiveSessions().map((item) => item.tabId)).toEqual(['tab-a', 'tab-b', 'tab-c'])
+    expect(idleLiveSessions().map((item) => item.tabId)).toEqual(['tab-a', 'tab-b'])
   })
 })
 

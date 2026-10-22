@@ -34,6 +34,19 @@ pub struct AppDownloadProgress {
     pub total: u64,
 }
 
+/// 更新检查抓取的页面：Gitee release 列表页。
+///
+/// 为什么不用 `api/v5/.../releases/latest`：Gitee 对该 API 的**匿名**调用一律
+/// 返回 403 `Forbidden (Rate Limit Exceeded)`（实测 2026-10-21：换 UA / Referer /
+/// 出口 IP、换任何仓库都同样 403，带 access_token 才 200）。HTML 页仍匿名可读，
+/// 所以改从列表页取 tag 与安装器直链。
+///
+/// URL 硬编码、不接受前端参数：这个命令只服务一处用途，不对外做通用抓取器。
+const RELEASES_PAGE: &str = "https://gitee.com/argustang/omp-desktop/releases";
+
+/// 页面抓取超时（与旧前端预算一致：冷连接 5s 量级，留足余量）
+const PAGE_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// 允许的更新源主机：Gitee 主站 + 其子域 + 附件 CDN。
 /// 附件直链会 302 到 `attachments.gitee.com` / `giteeusercontent.com`，都要放行。
 const ALLOWED_DOWNLOAD_SUFFIXES: [&str; 2] = [".gitee.com", ".giteeusercontent.com"];
@@ -71,6 +84,28 @@ fn ensure_allowed_url(parsed: &reqwest::Url) -> Result<(), String> {
         return Err(format!("更新源主机不在白名单内：{host}"));
     }
     Ok(())
+}
+
+/// 取 Gitee release 列表页 HTML，交给前端解析 tag 与安装器直链。
+///
+/// 为什么在 Rust 侧抓：该页没有 `Access-Control-Allow-Origin`（实测），
+/// webview 里直接 fetch 会被 CORS 挡下；reqwest 不受同源策略约束。
+#[tauri::command]
+pub async fn fetch_releases_page() -> Result<String, String> {
+    let response = crate::http::client()
+        .get(RELEASES_PAGE)
+        .timeout(PAGE_TIMEOUT)
+        .header(reqwest::header::ACCEPT, "text/html")
+        .send()
+        .await
+        .map_err(|e| format!("获取发布页失败：{e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("获取发布页失败：HTTP {}", response.status().as_u16()));
+    }
+    response
+        .text()
+        .await
+        .map_err(|e| format!("读取发布页失败：{e}"))
 }
 
 /// 下载更新包到应用配置目录（固定文件名，重下即覆盖），返回本地安装器路径。
@@ -270,6 +305,22 @@ pub fn install_app_update(app: AppHandle, installer: String) -> Result<(), Strin
 mod tests {
     use super::ensure_http_url;
     use reqwest::Url;
+
+    /// 联网用例：默认不跑（CI / 离线环境不该依赖 Gitee）。
+    /// 手动验证：`cargo test --manifest-path src-tauri/Cargo.toml live_releases_page -- --ignored`
+    #[tokio::test]
+    #[ignore = "需要网络：验证 Gitee release 列表页仍匿名可读、且含安装器直链"]
+    async fn live_releases_page_is_reachable_without_token() {
+        let html = super::fetch_releases_page().await.expect("匿名抓取 release 列表页应成功");
+        assert!(
+            html.contains("release-tag-item"),
+            "页面结构变了：找不到 release 块标记（解析器需同步调整）"
+        );
+        assert!(
+            !html.contains("Rate Limit Exceeded"),
+            "被限流：匿名抓取策略失效"
+        );
+    }
 
     #[test]
     fn accepts_gitee_release_and_cdn_hosts() {

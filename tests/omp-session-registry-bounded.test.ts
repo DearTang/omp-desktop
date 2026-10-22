@@ -83,6 +83,33 @@ describe('会话注册表 runtime 边界', () => {
     expect(sessionRegistryCounts().live).toBeLessThanOrEqual(MAX_LIVE_SESSIONS)
   })
 
+  it('正在跑的会话不被回收（腰斩当前回合），改回收空闲的那个', () => {
+    const busy = fakeSession('busy-oldest', '正在跑')
+    busy.session.state.status.streaming = true
+    const idle = fakeSession('idle-next', '空闲')
+    registerSession(busy.session)
+    registerSession(idle.session)
+    // 会话数顶过上限：最旧的 busy 不能动，只能动空闲的
+    for (let i = 0; i <= MAX_LIVE_SESSIONS; i += 1) {
+      registerSession(fakeSession(`filler-${i}`, `填充 ${i}`).session)
+    }
+
+    expect(busy.dispose).not.toHaveBeenCalled()
+    expect(idle.dispose).toHaveBeenCalledTimes(1)
+    expect(busy.session.isDisposed).toBe(false)
+  })
+
+  it('全都忙时宁可暂时超限，也不腰斩任何回合', () => {
+    const sessions = Array.from({ length: MAX_LIVE_SESSIONS + 1 }, (_, index) =>
+      fakeSession(`all-busy-${index}`, `忙 ${index}`),
+    )
+    for (const item of sessions) item.session.state.status.streaming = true
+    for (const item of sessions) registerSession(item.session)
+
+    for (const item of sessions) expect(item.dispose).not.toHaveBeenCalled()
+    expect(sessionRegistryCounts().live).toBeGreaterThan(MAX_LIVE_SESSIONS)
+  })
+
   it('自然退出的会话保留 transcript，且 runtime 不再计入 live', () => {
     const item = fakeSession('natural-registry', '退出前仍可回看')
     registerSession(item.session)

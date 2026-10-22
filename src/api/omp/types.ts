@@ -545,11 +545,14 @@ export interface QuotaSource {
   providerId: string
   providerName: string
   enabled: boolean
-  /** zhipu-coding-plan | minimax-coding-plan | newapi-balance | generic-http */
+  /** zhipu-coding-plan | minimax-coding-plan | step-plan | newapi-balance | generic-http */
   preset: string
-  /** 国际站：智谱 api.z.ai（裸 Authorization）、MiniMax api.minimax.io；国内站走默认域名 */
+  /** 国际站：智谱 api.z.ai（裸 Authorization）、MiniMax api.minimax.io、
+   *  StepFun api.stepfun.ai；国内站走默认域名 */
   international: boolean
-  /** providerKey（沿用 models.yml 的 apiKey） | custom */
+  /** providerKey（沿用 models.yml 的 apiKey） | custom | accountToken | both。
+   *  `both` 仅 StepFun：同时查控制台登录态（Step Plan 订阅额度）与 API Key
+   *  （按量计费账户余额），任一侧有数据即展示 */
   credential: string
   customCredential: string
   baseUrl: string

@@ -1,17 +1,22 @@
-// 安装本地 git 钩子：pre-commit 跑 Rust 单测。
+// 安装本地 git 钩子：pre-commit 跑 Rust 单测 + 前端类型检查。
 //
-// 为什么需要：仓库没有任何 CI 与 lint 配置，`test:rust` 也不会被自动执行。
-// 演化链路的指纹/脱敏/阈值全在 Rust 里，没有钩子等于"写了测试但永不运行"。
+// 为什么需要：仓库没有任何 CI，`test:rust` / `test:typecheck` 都不会被自动执行。
+// 演化链路的指纹/脱敏/阈值全在 Rust 里，类型契约全在 TS 里，没有钩子等于
+// "写了测试但永不运行"——实测 vue-tsc 曾静默红着积累到 11 处错误。
 //
-// 为什么不是 `pnpm check`：仓库当前有存量失败（vue-tsc 19 行、
-// tests/omp-sidebar 2 个用例），把完整 check 挂进 pre-commit 会让每次提交
-// 都被存量问题挡住。等这些修完后，把下面改成 `pnpm check` 即可。
+// 为什么不是 `pnpm check`：build + 全量 vitest（实测 300 秒）不适合每次提交；
+// typecheck（约 60 秒）+ rust 单测（约 30 秒）是可接受的提交前成本。
 //
-// 用法：node scripts/install-git-hooks.mjs
+// 为什么保留 xrepo-guard：钩子文件可能已被别的工具追加过凭据检查段
+// （`# xrepo-guard v2` 之后的内容），重装时必须原样保留，否则等于拆掉防线。
+//
+// 用法：node scripts/install-git-hooks.mjs（package.json 的 prepare 会自动跑）
 // 跳过本次检查：SKIP_CHECK=1 git commit -m "..."
-import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
+
+const MARKER = '# xrepo-guard'
 
 const HOOK = `#!/bin/sh
 # 由 scripts/install-git-hooks.mjs 生成。跳过：SKIP_CHECK=1 git commit ...
@@ -19,6 +24,11 @@ if [ "$SKIP_CHECK" = "1" ]; then
   echo "[pre-commit] SKIP_CHECK=1，跳过检查"
   exit 0
 fi
+echo "[pre-commit] pnpm test:typecheck（可 Ctrl-C 中止）"
+pnpm test:typecheck || {
+  echo "[pre-commit] 类型检查未通过；修好后重试，或用 SKIP_CHECK=1 跳过"
+  exit 1
+}
 echo "[pre-commit] pnpm test:rust（可 Ctrl-C 中止）"
 pnpm test:rust || {
   echo "[pre-commit] Rust 测试未通过；修好后重试，或用 SKIP_CHECK=1 跳过"
@@ -35,11 +45,15 @@ const dir = join(
 mkdirSync(dir, { recursive: true })
 const target = join(dir, 'pre-commit')
 const existed = existsSync(target)
-writeFileSync(target, HOOK, 'utf8')
+const existing = existed ? readFileSync(target, 'utf8') : ''
+// 别的工具追加的守卫段（含自己的 shebang）原样接在末尾
+const guardAt = existing.indexOf(MARKER)
+const guard = guardAt >= 0 ? `\n#!/bin/sh\n${existing.slice(guardAt)}` : ''
+writeFileSync(target, HOOK + guard, 'utf8')
 try {
   chmodSync(target, 0o755)
 } catch {
   // Windows 不依赖可执行位
 }
-console.log(`${existed ? '已覆盖' : '已安装'} ${target}`)
+console.log(`${existed ? '已覆盖' : '已安装'} ${target}${guard ? '（已保留凭据守卫段）' : ''}`)
 console.log('跳过检查：SKIP_CHECK=1 git commit -m "..."')

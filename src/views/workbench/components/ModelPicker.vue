@@ -268,6 +268,7 @@ function manage(): void {
     placement="top-end"
     :width="POPOVER_WIDTH"
     :disabled="disabled"
+    popper-class="model-picker-popper"
     :popper-style="{ padding: '0' }"
     @update:model-value="onVisibleChange"
   >

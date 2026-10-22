@@ -19,6 +19,8 @@ use super::{HttpRequestSpec, MetricSpec, PathSpec, QuotaMetric, QuotaSnapshot, Q
 pub const PRESET_ZHIPU: &str = "zhipu-coding-plan";
 /// MiniMax Coding Plan（model_remains 数组按 model_name 挑档 + 剩余百分比反转）
 pub const PRESET_MINIMAX: &str = "minimax-coding-plan";
+/// 阶跃星辰 StepFun（控制台登录态查 Step Plan 订阅额度 + API Key 查账户余额）
+pub const PRESET_STEP: &str = "step-plan";
 /// New API / one-api 中转站：预填的声明式请求
 pub const PRESET_NEWAPI: &str = "newapi-balance";
 /// 完全自定义的声明式请求

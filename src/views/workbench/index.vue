@@ -27,7 +27,7 @@ import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { useOmpTerminalStore } from '@/stores/modules/omp-terminal'
 import { useOmpPromptsStore } from '@/stores/modules/omp-prompts'
 import { OMP_OPEN_TARGETS, OPEN_TARGET_LABEL_KEYS, type OmpOpenTarget } from '@/config/ompOpen'
-import { outputLanguageAppendPrompt } from '@/config/ompSettings'
+import { askToolAppendPrompt, outputLanguageAppendPrompt } from '@/config/ompSettings'
 import { filterDeclaredModels, mergeDeclaredMissing } from '@/config/ompProviders'
 import { catalogToModelInfos, MODEL_CATALOG_TTL_MS } from '@/services/omp/model-catalog'
 import { CHAT_MODE_APPROVAL_TIER, CHAT_MODE_DOT_COLORS, CHAT_MODE_META, CHAT_MODES, normalizeChatMode, stripModeDirective, stripSkillExpansion, type OmpChatMode } from '@/config/ompPrompts'
@@ -1355,6 +1355,7 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
       // 静默注入、每轮持续生效、用户消息零污染。全空时 start 会省掉该 flag。
       appendSystemPrompt: [
         outputLanguageAppendPrompt(settings.outputLanguage),
+        askToolAppendPrompt(settings.outputLanguage),
         sessionMemoryPromptFor(options.taskId, options.workspace, memoryLabel.value),
         sessionGuardPromptFor(options.taskId, options.workspace),
       ]

@@ -85,14 +85,16 @@ describe('设置页「关于」进入即检查更新', () => {
 })
 
 describe('应用更新检查的超时预算', () => {
-  const service = read('src/services/omp/app-update.ts')
+  // 抓页面这一步已移到 Rust（列表页无 CORS 头，webview 直接 fetch 会被挡），
+  // 超时常量也随之落到 app_update.rs；前端不再有自己的预算。
+  const rust = read('src-tauri/src/app_update.rs')
 
-  it('超时常量按冷连接留足余量（实测冷 5.05s / 热 0.35s）', () => {
-    const match = service.match(/const REQUEST_TIMEOUT = ([\d_]+)/)
+  it('页面抓取超时按冷连接留足余量（实测冷 5.05s / 热 0.35s）', () => {
+    const match = rust.match(/const PAGE_TIMEOUT: Duration = Duration::from_secs\((\d+)\)/)
     expect(match).not.toBeNull()
-    const timeout = Number((match as RegExpMatchArray)[1].replace(/_/g, ''))
+    const timeout = Number((match as RegExpMatchArray)[1])
     // 8s 只比冷连接多 3s，弱网必然踩线；20s 才是有意义的余量
-    expect(timeout).toBeGreaterThanOrEqual(15_000)
+    expect(timeout).toBeGreaterThanOrEqual(15)
   })
 })
 

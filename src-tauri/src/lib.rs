@@ -377,6 +377,7 @@ pub fn run() {
                 logging::app_log_settings,
                 logging::app_log_tail,
                 logging::set_log_retention,
+                app_update::fetch_releases_page,
                 app_update::download_app_update,
                 app_update::install_app_update,
                 quota::quota_sources_get,

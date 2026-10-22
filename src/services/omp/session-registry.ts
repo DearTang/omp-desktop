@@ -42,8 +42,26 @@ export function takeStashedTodos(sessionId: string): TodoPhaseView[] | undefined
   return todos
 }
 
-/** 最多保留的 live OmpSession runtime；超出后把最旧 runtime 降级为 snapshot。 */
-export const MAX_LIVE_SESSIONS = 8
+/**
+ * 最多保留的 live OmpSession runtime；超出后把最旧 runtime 降级为 snapshot。
+ *
+ * 4 而不是 8：每个 runtime 是**一整棵**进程树（bun + 整套 MCP + 各自的索引进程），
+ * 实测单棵 0.3–4.3 GB（重 MCP 拉满时），开满就吃掉好几 GB。超出部分降级为
+ * snapshot，切回时 resume 重建，代价是几秒启动。
+ *
+ * 取 4 的依据：这是「同时有多个任务在跑」与「会话开太多忘关」之间的平衡点。
+ * 实测两棵就占 6.4–7.1 GB / 83 进程（其中 MCP 一族占三成，而 MCP 是**每会话一份**
+ * ——每会话一棵自己的进程树，各自 spawn 各自的 MCP），但**正在跑的会话一个都不能
+ * 砍**，所以这个上界只约束「跑完之后还赖着不走的会话」。
+ *
+ * 只影响「同时开超过 4 个会话」：多出来的那个降级为 snapshot（进程结束、记录
+ * 保留），切回时几秒重建。用户主动开的会话不会被踢——LRU 排除当前标签，
+ * 且空闲会话还有「空闲自动退出」之外的显式释放入口（页脚扫帚）。
+ *
+ * 回收只动**空闲**会话（见 enforceLiveLimit）：正在跑的回合被降级等于腰斩它。
+ * 全都忙时宁可暂时超限，等空闲回收扫描在忙→闲的边沿重新收敛。
+ */
+export const MAX_LIVE_SESSIONS = 4
 /** 最多保留的已退出 transcript snapshot；超过后按 LRU 回收最旧 snapshot。 */
 export const MAX_SESSION_SNAPSHOTS = 32
 /** 语义更明确的别名，供调用方/测试引用而不改变原有 API。 */
@@ -124,15 +142,29 @@ function moveToSnapshot(session: OmpSession): void {
   registryTick.value += 1
 }
 
-function enforceLiveLimit(): void {
+/**
+ * live 会话超出上限时的回收：把最旧的 runtime 降级为 snapshot。
+ *
+ * 只回收**空闲**的：正在跑的回合被 dispose 会腰斩它（与页脚「一键释放内存」
+ * 同一把尺子，见 isSessionBusy）。全都在忙时宁可暂时超限——那些进程正在干活，
+ * 杀掉丢的是用户的工作；等它们闲下来再收（由空闲回收扫描重新调用本函数收敛）。
+ *
+ * 保留两个：当前 UI 会话（preferredTabId）与刚注册进来的这个（exclude）——
+ * 后者是用户正要用的，踢掉等于白开。
+ *
+ * 导出：空闲回收扫描（useAutoCompact）在会话忙→闲时重新调用它收敛上限。
+ */
+export function enforceLiveLimit(exclude?: OmpSession): void {
   while (liveSessions.size > MAX_LIVE_SESSIONS) {
     let candidate: [string, OmpSession] | undefined
     for (const entry of liveSessions) {
+      if (entry[1] === exclude) continue
       if (entry[0] === preferredTabId) continue
+      if (isSessionBusy(entry[1])) continue
       candidate = entry
       break
     }
-    candidate ??= liveSessions.entries().next().value as [string, OmpSession] | undefined
+    // 全在忙（或只剩当前 UI 会话）：本轮不回收，等它们闲下来再说。
     if (!candidate) return
     const [tabId, session] = candidate
     try {
@@ -169,7 +201,7 @@ export function registerSession(session: OmpSession): void {
   sessionSnapshots.delete(tabId)
   liveSessions.delete(tabId)
   liveSessions.set(tabId, session)
-  enforceLiveLimit()
+  enforceLiveLimit(session)
   registryTick.value += 1
 }
 

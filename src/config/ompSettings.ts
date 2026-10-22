@@ -146,6 +146,27 @@ export function outputLanguageAppendPrompt(language: unknown): string {
   return OUTPUT_LANGUAGE_APPEND_PROMPTS[normalizeOutputLanguage(language)]
 }
 
+/**
+ * 提问方式 → 会话启动时追加的系统提示。
+ *
+ * 背景：`rpc-ui` 会话已注册 ask 工具（引擎实测 dumpTools 含 ask），弹窗链路
+ * （set_ask_dialog → extension_ui_request/ask → UiRequestDialog）也通了，
+ * 但模型只在系统提示里看到一行 `Ask: \`ask\`` 的路由名，遇到「该由用户拍板的选择」
+ * 仍倾向在正文里列 Q1…Qn 让用户手打答案——实测一次需求梳理会话问了 18 个编号问题、
+ * ask 调用 0 次。这段把「可枚举决策走工具」写成硬约束。
+ *
+ * 「没有 ask 工具就忽略」是给旧版 omp 的兜底：`--mode rpc` 回落路径里 ask 根本没注册，
+ * 不点名会让模型调用不存在的工具。
+ */
+const ASK_TOOL_APPEND_PROMPTS: Record<OmpOutputLanguage, string> = {
+  zh: '提问方式：需要用户在若干互斥方案中拍板、且选项可枚举时，必须调用 ask 工具一次提交全部问题（每题 2–5 个短选项，用 description 写明取舍，用 recommended 标出推荐项），不要在回复正文里罗列编号问题让用户手打答案；能从代码或工具里查到的事实自己查，不要问用户。若本会话工具集里没有 ask 工具，本条不适用。',
+  en: 'Asking the user: when the user must decide between mutually exclusive, enumerable options, call the ask tool and submit every question in one call (2-5 short options per question, tradeoffs in each option description, recommended index on the preferred one); do not list numbered questions in your reply for the user to type answers to. Look up any fact you can get from code or tools yourself instead of asking. If this session has no ask tool, ignore this instruction.',
+}
+
+export function askToolAppendPrompt(language: unknown): string {
+  return ASK_TOOL_APPEND_PROMPTS[normalizeOutputLanguage(language)]
+}
+
 /** 输出语言选项的 i18n 键（走全局键类型，键名 typo 编译期即暴露） */
 export const OMP_OUTPUT_LANGUAGE_LABEL_KEYS: Record<OmpOutputLanguage, OmpI18nKey> = {
   zh: 'omp.outputLangZh',

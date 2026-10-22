@@ -19,10 +19,11 @@ vi.mock('@/services/omp/session-registry', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/services/omp/session-registry')>()),
   allSessions: vi.fn(() => []),
   killSessionByTabId: vi.fn(),
+  enforceLiveLimit: vi.fn(),
 }))
 vi.mock('@/components/MyUI', () => ({ toast: vi.fn() }))
 
-import { allSessions, killSessionByTabId } from '@/services/omp/session-registry'
+import { allSessions, enforceLiveLimit, killSessionByTabId } from '@/services/omp/session-registry'
 import { toast } from '@/components/MyUI'
 import { effectiveSessionIdleExitMinutes, evaluateAutoCompactOnce, resetAutoCompactForTest } from '@/composables/useAutoCompact'
 // evaluateAutoCompactOnce 现在会 import context-guard（其内部用到 toast/i18n），
@@ -133,6 +134,19 @@ describe('会话超时自动退出', () => {
 
     evaluateAutoCompactOnce()
     expect(killSessionByTabId).not.toHaveBeenCalled()
+  })
+
+  it('每拍扫完重新收敛 live 上限（注册表在「全都忙」时会暂时放过）', () => {
+    const settings = useOmpSettingsStore()
+    settings.sessionIdleExitEnabled = false
+    const busy = idleSession('tab-busy', 30)
+    Object.assign(busy.state.status, { streaming: true })
+    vi.mocked(allSessions).mockReturnValue([busy] as never)
+
+    evaluateAutoCompactOnce()
+    // 忙的会话不参与回收，但上限仍要在这一拍后被重新检查一次
+    expect(enforceLiveLimit).toHaveBeenCalledTimes(1)
+    expect(enforceLiveLimit).toHaveBeenCalledWith()
   })
 
   it('卡在待应答 extension_ui_request 上时不释放（同样没有帧流入）', () => {

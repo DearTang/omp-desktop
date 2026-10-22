@@ -1062,12 +1062,14 @@ fn save_mcp_server_impl(
     args: Option<Vec<String>>,
     url: Option<String>,
     env: Option<std::collections::HashMap<String, String>>,
+    scope: Option<String>,
+    cwd: Option<String>,
 ) -> Result<(), String> {
     let name = name.trim().to_string();
     if name.is_empty() {
         return Err("服务器名称不能为空".to_string());
     }
-    let path = agent_dir().ok_or("无法定位用户主目录")?.join("mcp.json");
+    let path = mcp_target_path(scope.as_deref(), cwd.as_deref())?;
     // 「文件不存在」与「文件存在但解析失败」必须分开：后者若也回落成空骨架，
     // 用户手改 mcp.json 引入一个逗号之后，在 GUI 里保存任意一个服务器就会把
     // 整份文件替换成 {"mcpServers":{}}——所有 server 定义连同 env 里的密钥
@@ -1097,7 +1099,7 @@ fn save_mcp_server_impl(
         if let Some(env) = env.filter(|map| !map.is_empty()) {
             let mut env_node = Map::new();
             for (key, value) in env {
-                env_node.insert(key, JsonValue::String(value));
+                env_node.insert(key, JsonValue::String(value.to_string()));
             }
             node.insert("env".to_string(), JsonValue::Object(env_node));
         }
@@ -1117,6 +1119,24 @@ fn save_mcp_server_impl(
     write_mcp_file(&path, &root)
 }
 
+/// 新建服务器写到哪个文件：`scope=project` 写 `<cwd>/.omp/mcp.json`，其余写用户级
+/// `~/.omp/agent/mcp.json`。
+///
+/// 项目级是 omp 原生路径（`src/discovery/builtin.ts`：`<cwd>/.omp/mcp.json`），
+/// 同名时**项目级遮蔽用户级**（capability 去重「先到先得」，项目级 priority 更高）。
+/// 它的用处正是省内存：重 MCP（codegraph 索引、浏览器自动化）放项目级，
+/// 只有那个项目开会话才起它的进程；放用户级则每个项目、每个会话都起一份。
+fn mcp_target_path(scope: Option<&str>, cwd: Option<&str>) -> Result<PathBuf, String> {
+    if scope.map(|value| value.trim().to_lowercase()) == Some("project".to_string()) {
+        let cwd = cwd
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or("项目级 MCP 需要先选定工作区".to_string())?;
+        return Ok(Path::new(cwd).join(".omp").join("mcp.json"));
+    }
+    Ok(agent_dir().ok_or("无法定位用户主目录")?.join("mcp.json"))
+}
+
 #[tauri::command]
 pub async fn save_mcp_server(
     name: String,
@@ -1125,9 +1145,11 @@ pub async fn save_mcp_server(
     args: Option<Vec<String>>,
     url: Option<String>,
     env: Option<std::collections::HashMap<String, String>>,
+    scope: Option<String>,
+    cwd: Option<String>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        save_mcp_server_impl(name, transport, command, args, url, env)
+        save_mcp_server_impl(name, transport, command, args, url, env, scope, cwd)
     })
     .await
     .map_err(|e| format!("MCP 操作任务失败：{e}"))?
@@ -1892,6 +1914,37 @@ mod tests {
         let parsed: Result<JsonValue, String> = serde_json::from_str(corrupt)
             .map_err(|err| format!("解析 mcp.json 失败，已放弃写入以免覆盖现有配置：{err}"));
         assert!(parsed.is_err(), "语法错误的 mcp.json 不得被当成空配置接受");
+    }
+
+    /// 新建 MCP 服务器写到哪个文件：项目级必须落在 omp 原生认的项目路径上。
+    ///
+    /// 落错路径的后果是「保存成功但引擎不认」：omp 的项目级 MCP 只读
+    /// `<cwd>/.omp/mcp.json`（`src/discovery/builtin.ts`），写到别的目录等于没写。
+    /// 另一个方向也不能错：项目级要求有工作区，没工作区就退回用户级，
+    /// 否则会写到 `/.omp/mcp.json` 这种凭空路径。
+    #[test]
+    fn mcp_target_path_follows_scope() {
+        let project = mcp_target_path(Some("project"), Some("F:/work/proj")).unwrap();
+        assert_eq!(
+            project,
+            Path::new("F:/work/proj").join(".omp").join("mcp.json")
+        );
+
+        // 大小写与空白都要认
+        let project = mcp_target_path(Some(" Project "), Some("F:/work/proj")).unwrap();
+        assert_eq!(
+            project,
+            Path::new("F:/work/proj").join(".omp").join("mcp.json")
+        );
+
+        // 用户级：默认与显式 user 都落到 agent 目录
+        let user = mcp_target_path(None, Some("F:/work/proj")).unwrap();
+        assert_eq!(user, agent_dir().unwrap().join("mcp.json"));
+        assert_eq!(mcp_target_path(Some("user"), None).unwrap(), user);
+
+        // 项目级但没有工作区：必须报错，不能凭空造路径
+        assert!(mcp_target_path(Some("project"), None).is_err());
+        assert!(mcp_target_path(Some("project"), Some("   ")).is_err());
     }
 
     /// 用户级子智能体文件的 frontmatter 必须被真实解析器吃下，且字段各归其位。

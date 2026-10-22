@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
 import {
   OMP_OUTPUT_LANGUAGES,
+  askToolAppendPrompt,
   normalizeOutputLanguage,
   outputLanguageAppendPrompt,
 } from '@/config/ompSettings'
@@ -34,6 +35,27 @@ describe('outputLanguageAppendPrompt（system prompt 注入文案）', () => {
 
   it('异常语言值归一后仍有文案（不产生空注入）', () => {
     expect(outputLanguageAppendPrompt(normalizeOutputLanguage('jp'))).toBe(outputLanguageAppendPrompt('zh'))
+  })
+})
+
+describe('askToolAppendPrompt（提问方式的 system prompt 注入文案）', () => {
+  it('点名 ask 工具与「别再在正文列编号问题」的禁令，且中英各自成文', () => {
+    const zh = askToolAppendPrompt('zh')
+    const en = askToolAppendPrompt('en')
+    expect(zh).toContain('ask 工具')
+    expect(zh).toContain('不要在回复正文里罗列编号问题')
+    // 没有 ask 工具（旧版 omp 回落 rpc）时必须自我失效，否则会诱导调用不存在的工具
+    expect(zh).toContain('没有 ask 工具')
+    expect(en).toContain('ask tool')
+    expect(en).toContain('do not list numbered questions')
+    expect(en).toContain('no ask tool')
+    // 单行：注入文本经 cmd /C 转发，内嵌换行是 cmd 解析的边缘行为
+    expect(zh).not.toContain('\n')
+    expect(en).not.toContain('\n')
+  })
+
+  it('异常语言值归一后回落中文文案', () => {
+    expect(askToolAppendPrompt(normalizeOutputLanguage('jp'))).toBe(askToolAppendPrompt('zh'))
   })
 })
 

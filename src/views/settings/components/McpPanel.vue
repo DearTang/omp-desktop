@@ -11,6 +11,7 @@ import type { McpServerEntry } from '@/api/omp/types'
 import { deleteMcpServer, listCapabilities, probeMcpServer, saveMcpServer, setMcpEnabled } from '@/api/omp/commands'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { useWorkspaceScopedRefresh } from '@/composables/useWorkspaceScopedRefresh'
+import { overlapsBuiltinBrowser } from '@/services/omp/browser-mcp-overlap'
 
 type ProbeState = { probing: boolean; ok: boolean | null; detail: string }
 
@@ -31,6 +32,7 @@ const draft = ref({
   args: '',
   url: '',
   env: '',
+  scope: 'user' as 'user' | 'project',
 })
 
 const filtered = computed(() => {
@@ -54,6 +56,17 @@ function endpointLabel(entry: McpServerEntry): string {
 
 function sourceLabel(entry: McpServerEntry): string {
   return entry.source === 'project' ? t('omp.capSourceProject') : t('omp.capSourceUser')
+}
+
+/** 当前工作区名（项目级作用域需要它；没有工作区时只能写用户级） */
+const workspaceLabel = computed(() => settings.activeWorkspace || '')
+
+/** 项目级作用域是否可选：没选工作区就写不了 `<cwd>/.omp/mcp.json` */
+const canUseProjectScope = computed(() => Boolean(settings.activeWorkspace))
+
+/** 与引擎内建 browser 能力重叠的条目（引擎的过滤名单没覆盖 chrome-devtools） */
+function isBrowserOverlap(entry: McpServerEntry): boolean {
+  return overlapsBuiltinBrowser({ name: entry.name, command: entry.command, args: entry.args })
 }
 
 function probeOf(entry: McpServerEntry): ProbeState {
@@ -103,7 +116,15 @@ async function refresh() {
 }
 
 function openCreate() {
-  draft.value = { name: '', transport: 'stdio', command: '', args: '', url: '', env: '' }
+  draft.value = {
+    name: '',
+    transport: 'stdio',
+    command: '',
+    args: '',
+    url: '',
+    env: '',
+    scope: canUseProjectScope.value ? 'project' : 'user',
+  }
   dialogVisible.value = true
 }
 
@@ -119,6 +140,10 @@ async function confirmSave() {
   }
   if (draft.value.transport === 'http' && !draft.value.url.trim()) {
     toast(t('omp.mcpRequired'), { type: 'warning' })
+    return
+  }
+  if (draft.value.scope === 'project' && !canUseProjectScope.value) {
+    toast(t('omp.mcpScopeNeedsWorkspace'), { type: 'warning' })
     return
   }
   const env: Record<string, string> = {}
@@ -140,20 +165,28 @@ async function confirmSave() {
     return
   }
   try {
-    // 项目作用域（<cwd>/.omp/mcp.json）的同名服务器优先级高于用户目录：
-    // 同名时新建项会被完全遮蔽（界面提示成功但列表不可见），保存前拦截
-    if (entries.value.some((entry) => entry.name === name && entry.source === 'project')) {
+    // 写用户级时，项目作用域（<cwd>/.omp/mcp.json）的同名服务器优先级更高：
+    // 同名时新建项会被完全遮蔽（界面提示成功但列表不可见），保存前拦截。
+    // 写项目级则是覆盖同一文件里的同名项——那是正常的编辑，放行。
+    if (
+      draft.value.scope === 'user' &&
+      entries.value.some((entry) => entry.name === name && entry.source === 'project')
+    ) {
       toast(t('omp.mcpShadowedByProject', { name }), { type: 'warning' })
       return
     }
-    await saveMcpServer({
-      name,
-      transport: draft.value.transport,
-      command: draft.value.command.trim() || undefined,
-      args: draft.value.args.split(/[,\s]+/).map((arg) => arg.trim()).filter(Boolean),
-      url: draft.value.url.trim() || undefined,
-      env: Object.keys(env).length ? env : undefined,
-    })
+    await saveMcpServer(
+      {
+        name,
+        transport: draft.value.transport,
+        command: draft.value.command.trim() || undefined,
+        args: draft.value.args.split(/[,\s]+/).map((arg) => arg.trim()).filter(Boolean),
+        url: draft.value.url.trim() || undefined,
+        env: Object.keys(env).length ? env : undefined,
+        scope: draft.value.scope,
+      },
+      settings.activeWorkspace || undefined,
+    )
     dialogVisible.value = false
     toast(t('omp.mcpSaved'), { type: 'success' })
     await refresh()
@@ -241,6 +274,7 @@ async function probe(entry: McpServerEntry) {
             <span v-if="entry.envKeys.length" class="cap-meta">{{ t('omp.mcpEnvCount', { n: entry.envKeys.length }) }}</span>
           </div>
           <p class="cap-desc mono">{{ endpointLabel(entry) }}</p>
+          <p v-if="isBrowserOverlap(entry)" class="cap-desc mcp-overlap-hint">{{ t('omp.mcpBrowserOverlapHint') }}</p>
           <p v-if="probeOf(entry).detail" class="cap-probe-detail" :class="{ ok: probeOf(entry).ok === true, fail: probeOf(entry).ok === false }">
             {{ probeOf(entry).detail }}
           </p>
@@ -271,6 +305,17 @@ async function probe(entry: McpServerEntry) {
             <el-radio value="stdio">stdio</el-radio>
             <el-radio value="http">http</el-radio>
           </el-radio-group>
+        </el-form-item>
+        <el-form-item :label="t('omp.mcpScope')">
+          <el-radio-group v-model="draft.scope">
+            <el-radio value="user">{{ t('omp.capSourceUser') }}</el-radio>
+            <el-radio value="project" :disabled="!canUseProjectScope">{{ t('omp.capSourceProject') }}</el-radio>
+          </el-radio-group>
+          <p class="block-hint">
+            {{ draft.scope === 'project'
+              ? t('omp.mcpScopeProjectHint', { workspace: workspaceLabel })
+              : t('omp.mcpScopeUserHint') }}
+          </p>
         </el-form-item>
         <template v-if="draft.transport === 'stdio'">
           <el-form-item :label="t('omp.mcpCommand')" required>
@@ -427,6 +472,12 @@ async function probe(entry: McpServerEntry) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 重叠提示要能读完：与 .cap-desc 的省略号相反，多行展开 */
+.mcp-overlap-hint {
+  white-space: normal;
+  color: var(--text-tertiary);
 }
 
 .mono {

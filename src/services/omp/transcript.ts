@@ -1794,6 +1794,9 @@ export function applyFrame(state: TranscriptState, frame: RawFrame): void {
       break
     }
     case 'notice': {
+      // 动态设备挂载公告（omp 每次挂上 MCP 工具就发一条 `xd://: mounted <工具名,…>`）：
+      // 设备清单是技术噪音，MCP 可用性由能力面板单独呈现，不进对话流。
+      if (isDeviceRosterNotice(frame, str(frame, 'content', 'text', 'message'))) break
       const raw = str(frame, 'content', 'text', 'message')
       if (raw) {
         const localized = persistenceNoticeText(raw)
@@ -2097,6 +2100,21 @@ function pushSystem(state: TranscriptState, text: string): void {
   } catch {
     // 监听器异常不影响系统行本身已经入列
   }
+}
+
+/**
+ * omp 的动态设备挂载公告（`notice` 帧，source=`xdev`）：正文形如
+ * `xd://: mounted mcp__a, mcp__b` / `xd://: unmounted …`。
+ *
+ * 它只说「哪些工具挂上了」，属于运行期内部事件：新会话一次性挂载几十个 MCP 工具时
+ * 会连刷好几行，用户既读不懂也没有可做的动作（MCP 可用性由能力面板呈现）。
+ * source 是主判据，正文前缀兜住不带 source 的帧。
+ */
+const DEVICE_ROSTER_NOTICE = /^xd:\/\/: (?:un)?mounted\b/
+
+function isDeviceRosterNotice(frame: RawFrame, raw: string): boolean {
+  if (str(frame, 'source') === 'xdev') return true
+  return DEVICE_ROSTER_NOTICE.test(raw.trim())
 }
 
 /**

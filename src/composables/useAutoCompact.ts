@@ -18,7 +18,7 @@
  */
 import { i18n } from '@/languages'
 import { toast } from '@/components/MyUI'
-import { allSessions, isSessionBusy, killSessionByTabId } from '@/services/omp/session-registry'
+import { allSessions, enforceLiveLimit, isSessionBusy, killSessionByTabId } from '@/services/omp/session-registry'
 import { compactSession, sessionContextOverflow } from '@/services/omp/context-guard'
 import { useOmpQueueStore } from '@/stores/modules/omp-queue'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
@@ -115,6 +115,11 @@ export function evaluateAutoCompactOnce(): void {
       }
     }
   }
+
+  // live 上限的收敛：注册表在「候选全都忙」时会暂时放过（宁可超限也不腰斩
+  // 正在跑的回合），所以每拍扫完再收一次——此刻已经有会话闲下来可以被回收。
+  // 没超限时它什么都不做。
+  enforceLiveLimit()
 }
 
 /** 工作台挂载时启动评估循环（单例；会话的启停由注册表与 disposed 判定自然覆盖） */

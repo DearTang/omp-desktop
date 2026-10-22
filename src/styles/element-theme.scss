@@ -117,40 +117,40 @@ html.light {
 // -----------------------------------------------------------------------------
 
 // 字体统一
-.el-button,
-.el-input__wrapper,
-.el-table,
-.el-form-item__label,
-.el-menu-item,
-.el-sub-menu__title {
+html .el-button,
+html .el-input__wrapper,
+html .el-table,
+html .el-form-item__label,
+html .el-menu-item,
+html .el-sub-menu__title {
   font-family: var(--font-sans);
 }
 
 // 主按钮常态配色（bg/hover/active/文字）由 myui/element-theme 提供（var(--accent) 系，
-// 随主题色联动）。但它的 hover 光晕把色相写死成 180deg（青）——用户把主题色
-// 换成别的色相后，按钮本身变了、光晕还停在青色。上面 disabled 一族补齐后，
-// 这里把光晕也接回 --accent-hue。应用侧样式在 myui/element-theme 之后加载
+// 随主题色联动）。myui v1.5.0 起主色色阶改为由 --accent 经相对色语法派生
+// （oklch(from var(--accent) …)），不再有写死的 180 色相，故这里的光晕同样
+// 直接用 --accent 派生即可跟随主题色。应用侧样式在 myui/element-theme 之后加载
 // （见 main.ts 的 import 顺序），同特异性后者胜出。
-.el-button--primary:hover {
-  box-shadow: 0 0 16px oklch(72% 0.15 var(--accent-hue) / 0.25);
+html .el-button--primary:hover {
+  box-shadow: 0 0 16px oklch(from var(--accent) l c h / 0.25);
 }
 
-// myui 未定义 disabled 态变量，EP 回落到写死 180 的色阶 →
-// 发送按钮禁用时不变主题色。这里补齐 disabled 一族，全部跟随 --accent-hue：
+// 主按钮 disabled 态：全部跟随 --accent-hue（发送按钮禁用时不变主题色）。
 // 必须挂在 .is-disabled 上（EP 同名规则直接重定义变量，特异性更高）。
-.el-button--primary.is-disabled {
+// EP 2.14 的 .el-button 只有 bg/border/text 三个 disabled 变量，没有
+// hover/active 变体——写那四个等于没写（myui v1.5.1 新增的 check:el-vars
+// 门禁就是拦这类死声明），故这里只给三条。
+// text-color 必须加 !important：myui v1.5.0 给 html.dark .el-button
+// (0,2,1) 的禁用文字色加了 !important，本块 (0,1,2) 压不过它。
+html .el-button--primary.is-disabled {
   --el-button-disabled-bg-color: var(--accent-active);
   --el-button-disabled-border-color: var(--accent-active);
-  --el-button-disabled-text-color: var(--accent-fg);
-  --el-button-disabled-hover-bg-color: var(--accent-active);
-  --el-button-disabled-hover-border-color: var(--accent-active);
-  --el-button-disabled-active-bg-color: var(--accent-active);
-  --el-button-disabled-active-border-color: var(--accent-active);
+  --el-button-disabled-text-color: var(--accent-fg) !important;
   opacity: 0.45;
 }
 
 // 表格 · 半透明玻璃化（光晕从表格透出，hover 行强调色微光）
-.el-table {
+html .el-table {
   --el-table-bg-color: transparent;
   --el-table-tr-bg-color: transparent;
   --el-table-header-bg-color: var(--table-header-bg);
@@ -229,7 +229,7 @@ html.light {
 }
 
 // 菜单：暗色面板
-.el-menu {
+html .el-menu {
   --el-menu-bg-color: transparent;
   --el-menu-text-color: var(--text-secondary);
   --el-menu-hover-bg-color: var(--bg-elevated);
@@ -243,7 +243,7 @@ html.light {
 // glass-bg-strong 版本（跟随界面滑杆），与本块同特异性、胜负取决于打包顺序——
 // 必须赢下来，否则弹窗滑杆对对话框失效。注释里不写选择器字面量：契约测试按
 // indexOf 取块，字面量会挡住真样式块（cssBlock 首次匹配坑）。
-.el-dialog.el-dialog {
+html .el-dialog.el-dialog {
   --el-dialog-bg-color: var(--glass-bg-popup);
   /* 必须用插值写：Dart Sass 不在自定义属性的值里展开 SCSS 变量，直接写变量名
      会原样进产物（声明无效、对话框标题退回 EP 默认字号）。myui v1.2.0 修了
@@ -257,7 +257,7 @@ html.light {
 }
 
 // 输入框
-.el-input__wrapper {
+html .el-input__wrapper {
   background-color: var(--bg-elevated);
   box-shadow: 0 0 0 1px var(--border-base) inset;
   &:hover {
@@ -269,19 +269,19 @@ html.light {
 }
 
 // 分页
-.el-pagination {
+html .el-pagination {
   --el-pagination-button-color: var(--text-secondary);
   --el-pagination-button-bg-color: transparent;
   --el-pagination-hover-color: var(--accent);
 }
 
 // 标签
-.el-tag {
+html .el-tag {
   border-radius: $radius-sm;
 }
 
 // 卡片 · 半透明（配合毛玻璃层次）
-.el-card {
+html .el-card {
   --el-card-bg-color: var(--surface-translucent);
   --el-card-border-color: var(--glass-border);
   border-radius: $radius-lg;
@@ -290,7 +290,7 @@ html.light {
 }
 
 // 滚动条（暗色细滚动条）
-.el-scrollbar__bar {
+html .el-scrollbar__bar {
   .el-scrollbar__thumb {
     background-color: var(--border-strong);
   }
@@ -307,14 +307,14 @@ html.light {
 // ── 浮层毛玻璃（下拉/弹出/通知）──
 // Element Plus 浮层 teleport 到 body，用 !important 覆盖 EP 内联背景
 // 统一处理所有 popper 类型：select / dropdown / popover / date-picker / cascader
-.el-popper.is-light,
-.el-select__popper,
-.el-select-dropdown,
-.el-dropdown__popper,
-.el-dropdown-menu,
-.el-popper.el-dropdown__popper,
-.el-date-editor.el-popper,
-.el-picker__popper {
+html .el-popper.is-light,
+html .el-select__popper,
+html .el-select-dropdown,
+html .el-dropdown__popper,
+html .el-dropdown-menu,
+html .el-popper.el-dropdown__popper,
+html .el-date-editor.el-popper,
+html .el-picker__popper {
   background: var(--glass-bg-popup) !important;
   border: 1px solid var(--glass-border) !important;
   box-shadow: var(--glass-highlight), var(--shadow-lg) !important;
@@ -344,36 +344,47 @@ html.light {
 }
 
 // 空状态/分组标题文字色
-.el-select-dropdown__empty,
-.el-select-group__title {
+html .el-select-dropdown__empty,
+html .el-select-group__title {
   color: var(--text-tertiary) !important;
 }
 
 // ── Tooltip 观感（el-popper.is-dark；此前未覆盖，显示 EP 原生默认）──
 // 约定：tooltip 双主题恒为深色（内容提示惯例），暗色描边 + MyUI 圆角 + 阴影 + 箭头同色。
-.el-popper.is-dark {
-  --el-bg-color-overlay: oklch(0.25 0.01 250 / 0.96);
-  background: var(--el-bg-color-overlay);
-  border: 1px solid oklch(0.98 0.005 250 / 0.16);
+// 关键：EP 的 .el-popper.is-dark 读 --el-popper-bg-color-dark（不是 --el-bg-color-overlay），
+// 覆盖后者是打空靶——深色主题下 --el-text-color-primary 转为浅色，tooltip 就成了浅底深字。
+// 故这里只改契约变量，EP 的 background / 箭头底色 / --el-fill-color-blank 会一起跟上
+// （myui v1.5.0 同款修复）。
+html .el-popper.is-dark {
+  --el-popper-bg-color-dark: oklch(0.25 0.01 250 / 0.96);
   border-radius: $radius-sm;
+  border: 1px solid oklch(0.98 0.005 250 / 0.16);
   box-shadow: var(--shadow-md);
+  // EP 写 color: var(--el-bg-color)（深色主题下即深底深字），必须显式压过
   color: oklch(0.98 0.005 250);
   /* 必须限宽：EP 不给 popper 设 max-width，一整段字段说明会按 max-content
      撑开（实测 925px，横贯整个视口，看着像「提示跳出窗口」）。限宽后按词换行。 */
   max-width: 360px;
 
   .el-popper__arrow::before {
-    background: var(--el-bg-color-overlay);
     border: 1px solid oklch(0.98 0.005 250 / 0.16);
   }
 }
 
 // Popover（el-popper.is-light 系）补圆角与统一描边粗细（玻璃底已由上方覆盖）
-.el-popper.is-light,
-.el-select__popper,
-.el-dropdown__popper,
-.el-picker__popper {
+html .el-popper.is-light,
+html .el-select__popper,
+html .el-dropdown__popper,
+html .el-picker__popper {
   border-radius: $radius-md;
+}
+
+// 显式指定宽度的弹层不受库侧 360px 上限约束：myui v1.5.0 给所有 .el-popper 加了
+// max-width: min(360px, 100vw - 32px)（防长提示按 max-content 撑满视口），
+// 但本应用的模型选择器弹层宽度随供应商名动态算到 420px（ModelPicker.POPOVER_WIDTH），
+// 被压到 360px 后内容换行错位。双类选择器提权到 (0,2,1)，稳压库侧 (0,1,1)。
+html .el-popper.model-picker-popper {
+  max-width: calc(100vw - 32px);
 }
 
 // 工作台状态条的 popover 家族（上下文容量 / 能力面板）：内容比触发器高很多，
@@ -389,10 +400,10 @@ html.light {
 
 // 页脚占用明细气泡（perf-panel）：每项一行，名称靠左、用量靠右。
 // 写在全局而非组件 scoped —— popper teleport 到 body，拿不到 scope id。
-// 气泡就是 el-tooltip 的深色款（.el-popper.is-dark，双主题恒深），底色、描边、
-// 阴影、箭头全部沿用它；这里只改内边距与排版。
+// 底色/描边/阴影/箭头由上面 .el-popper.is-light 玻璃款统一提供（跟随暗/亮主题与
+// 实心度设置），这里只改内边距与排版，文字色一律用语义 token，不写死深色。
 // 双类选择器提权：EP 的 .el-popper 自带 5px 11px 内边距，裸类名赢不了。
-.el-popper.perf-panel-popper {
+html .el-popper.perf-panel-popper {
   padding: #{$space-3};
   max-width: 320px;
   line-height: 1.4;
@@ -403,6 +414,9 @@ html.light {
   display: flex;
   flex-direction: column;
   gap: $space-2;
+  /* 兜底：EP 的 is-light 不保证 popper 自身 color 跟随主题，子元素已逐个用
+     语义 token 上色，这里再兜一层，避免将来新增行忘记写 color 变隐形。 */
+  color: var(--text-primary);
 }
 
 .perf-panel-head {
@@ -415,7 +429,7 @@ html.light {
   flex: 1;
   min-width: 0;
   font-size: $fs-xs;
-  color: oklch(0.8 0.005 250);
+  color: var(--text-secondary);
 }
 
 /* 主读数：与页脚同一个数（工作集），放大一号加粗，气泡里第一眼看到的是它 */
@@ -424,19 +438,19 @@ html.light {
   font-size: $fs-sm;
   font-weight: 600;
   white-space: nowrap;
-  color: oklch(0.98 0.005 250);
+  color: var(--text-primary);
 }
 
 .perf-panel-sub {
-  color: oklch(0.72 0.008 250);
+  color: var(--text-tertiary);
   font-family: $font-mono;
   font-size: $fs-xs;
 }
 
 .perf-panel-label {
   padding-top: $space-1;
-  border-top: 1px solid oklch(0.98 0.005 250 / 0.14);
-  color: oklch(0.72 0.008 250);
+  border-top: 1px solid var(--border-subtle);
+  color: var(--text-tertiary);
   font-size: $fs-xs;
 }
 
@@ -461,7 +475,7 @@ html.light {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: oklch(0.86 0.005 250);
+  color: var(--text-secondary);
 }
 
 .perf-panel-name--proc {
@@ -473,19 +487,19 @@ html.light {
   flex-shrink: 0;
   font-family: $font-mono;
   font-variant-numeric: tabular-nums;
-  color: oklch(0.98 0.005 250);
+  color: var(--text-primary);
   white-space: nowrap;
 }
 
 // 卡片 hover 微光（用于 .panel 和 .glass-panel 的交互态可按需叠加）
-.el-card:hover {
+html .el-card:hover {
   border-color: var(--glass-border-strong);
 }
 
 // ── 高级组件覆盖（drawer/message/notification/upload/tree/tabs/...） ──────────
 
 // 抽屉 · 毛玻璃面板（与 dialog 同视觉层级）
-.el-drawer {
+html .el-drawer {
   --el-drawer-bg-color: var(--glass-bg-popup);
   border-left: 1px solid var(--glass-border);
   box-shadow: var(--glass-highlight), var(--shadow-lg);
@@ -504,7 +518,7 @@ html.light {
 }
 
 // 消息条 / 通知（teleport 到 body 的浮层）
-.el-message {
+html .el-message {
   --el-message-bg-color: var(--glass-bg-popup);
   border: 1px solid var(--glass-border);
   box-shadow: var(--glass-highlight), var(--shadow-md);
@@ -513,7 +527,7 @@ html.light {
 }
 
 // 动作 toast（toast(message, { action }) 的单动作薄封装）
-.el-message.myui-message--action .myui-toast__content {
+html .el-message.myui-message--action .myui-toast__content {
   display: inline-flex;
   align-items: center;
   gap: $space-2;
@@ -547,8 +561,11 @@ html.light {
   }
 }
 
-.el-notification {
-  --el-notification-bg-color: var(--glass-bg-popup);
+html .el-notification {
+  // EP 2.14 的 .el-notification 底色是 background-color: var(--el-bg-color-overlay)，
+  // **不读** --el-notification-bg-color（该名字在本版本无人消费）。只声明变量
+  // 等于什么都没做，故这里直接落属性（myui v1.5.0 同款修复）。
+  background-color: var(--glass-bg-popup);
   border: 1px solid var(--glass-border);
   box-shadow: var(--glass-highlight), var(--shadow-lg);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
@@ -559,8 +576,10 @@ html.light {
 }
 
 // 确认框（message-box）
-.el-message-box {
-  --el-messagebox-bg-color: var(--glass-bg-popup);
+html .el-message-box {
+  // 同 .el-notification：EP 读的是 background-color: var(--el-bg-color)，
+  // --el-messagebox-bg-color 在本版本无人消费（myui v1.5.0 同款修复）。
+  background-color: var(--glass-bg-popup);
   border: 1px solid var(--glass-border);
   border-radius: $radius-lg;
   box-shadow: var(--glass-highlight), var(--shadow-lg);
@@ -572,7 +591,7 @@ html.light {
 }
 
 // 上传
-.el-upload-dragger {
+html .el-upload-dragger {
   background-color: var(--bg-elevated);
   border-color: var(--border-base);
   &:hover { border-color: var(--accent); }
@@ -582,7 +601,7 @@ html.light {
     em { color: var(--accent); }
   }
 }
-.el-upload-list__item {
+html .el-upload-list__item {
   color: var(--text-secondary);
   border-radius: $radius-sm;
   &:hover { background-color: var(--accent-subtle); }
@@ -591,19 +610,19 @@ html.light {
 }
 
 // 树 / 树选择
-.el-tree {
+html .el-tree {
   --el-tree-node-hover-bg-color: var(--accent-subtle);
   --el-tree-text-color: var(--text-secondary);
   --el-tree-expand-icon-color: var(--text-tertiary);
   background: transparent;
   color: var(--text-secondary);
 }
-.el-tree-select__popper .el-tree-node.is-current > .el-tree-node__content {
+html .el-tree-select__popper .el-tree-node.is-current > .el-tree-node__content {
   color: var(--accent);
 }
 
 // 穿梭框
-.el-transfer-panel {
+html .el-transfer-panel {
   background: var(--bg-surface);
   border: 1px solid var(--border-base);
   border-radius: $radius-md;
@@ -617,7 +636,7 @@ html.light {
 }
 
 // 页内选项卡
-.el-tabs {
+html .el-tabs {
   .el-tabs__item {
     color: var(--text-secondary);
     &:hover { color: var(--accent); }
@@ -628,13 +647,13 @@ html.light {
 }
 
 // 步骤条 / 时间线
-.el-step__title { color: var(--text-secondary); &.is-process { color: var(--text-primary); } &.is-finish { color: var(--accent); } }
-.el-step__description { color: var(--text-tertiary); }
-.el-timeline-item__wrapper { color: var(--text-secondary); }
-.el-timeline-item__timestamp { color: var(--text-tertiary); }
+html .el-step__title { color: var(--text-secondary); &.is-process { color: var(--text-primary); } &.is-finish { color: var(--accent); } }
+html .el-step__description { color: var(--text-tertiary); }
+html .el-timeline-item__wrapper { color: var(--text-secondary); }
+html .el-timeline-item__timestamp { color: var(--text-tertiary); }
 
 // 折叠面板
-.el-collapse {
+html .el-collapse {
   --el-collapse-header-bg-color: transparent;
   --el-collapse-content-bg-color: transparent;
   border-color: var(--border-base);
@@ -644,34 +663,36 @@ html.light {
 }
 
 // 描述列表 / 统计
-.el-descriptions {
+html .el-descriptions {
   --el-descriptions-item-bordered-label-background: var(--bg-elevated);
   .el-descriptions__label { color: var(--text-secondary); }
   .el-descriptions__content { color: var(--text-primary); }
   .el-descriptions__body { background: transparent; }
 }
-.el-statistic__head { color: var(--text-tertiary); font-size: $fs-xs; }
-.el-statistic__number { color: var(--text-primary); font-family: var(--font-mono); }
+html .el-statistic__head { color: var(--text-tertiary); font-size: $fs-xs; }
+html .el-statistic__number { color: var(--text-primary); font-family: var(--font-mono); }
 
 // 日历 / 轮播
-.el-calendar {
-  --el-calendar-bg-color: transparent;
+html .el-calendar {
+  // EP 的 .el-calendar 底色是 background-color: var(--el-fill-color-blank)，
+  // 没有 --el-calendar-bg-color 这个变量——声明它等于没写（死 --el-* 声明，
+  // myui v1.5.1 新增的 check:el-vars 门禁就是拦这类）。要透明直接落 background。
   background: transparent;
   .el-calendar__header { color: var(--text-primary); border-bottom-color: var(--border-base); }
   .el-calendar-table td { border-color: var(--border-subtle); }
   .el-calendar-day:hover { background: var(--accent-subtle); }
   .el-calendar-table .is-selected { background: var(--accent-subtle); color: var(--accent); }
 }
-.el-carousel__arrow {
+html .el-carousel__arrow {
   background-color: var(--glass-bg-popup);
   color: var(--text-primary);
   border: 1px solid var(--glass-border);
   &:hover { background: var(--accent); color: var(--accent-fg); }
 }
-.el-carousel__indicator.is-active button { background-color: var(--accent); }
+html .el-carousel__indicator.is-active button { background-color: var(--accent); }
 
 // 回顶部（对应 layui fixbar）
-.el-backtop {
+html .el-backtop {
   background-color: var(--glass-bg-popup);
   color: var(--accent);
   border: 1px solid var(--glass-border);
@@ -682,10 +703,10 @@ html.light {
 }
 
 // 无限加载 / 级联 / 颜色选择 微调
-.el-cascader-panel {
+html .el-cascader-panel {
   .el-cascader-menu { border-right-color: var(--border-subtle); color: var(--text-secondary); }
 }
-.el-color-picker__trigger { border-color: var(--border-base); }
+html .el-color-picker__trigger { border-color: var(--border-base); }
 
 // ── 玻璃效果一键降级（html.no-glass）──────────────────────────────
 // 透明窗口（Tauri 悬浮球/悬浮面板等）必须禁用 backdrop-filter：
@@ -709,11 +730,16 @@ html.no-glass {
     -webkit-backdrop-filter: none !important;
   }
 
+  // 降级走实底。dialog/drawer/message 的底色在 EP 里确实走
+  // --el-dialog-bg-color / --el-drawer-bg-color / --el-message-bg-color，
+  // 改变量即可；message-box 与 notification 读的是 --el-bg-color /
+  // --el-bg-color-overlay，必须直接落属性（--el-messagebox-bg-color 与
+  // --el-notification-bg-color 在 EP 2.14 无人消费，声明了也不生效）。
   .el-dialog { --el-dialog-bg-color: var(--bg-surface); }
   .el-drawer { --el-drawer-bg-color: var(--bg-surface); }
   .el-message { --el-message-bg-color: var(--bg-surface); }
-  .el-message-box { --el-messagebox-bg-color: var(--bg-surface); }
-  .el-notification { --el-notification-bg-color: var(--bg-surface); }
+  .el-message-box { background: var(--bg-surface); }
+  .el-notification { background: var(--bg-surface); }
   .el-card { --el-card-bg-color: var(--bg-surface); }
 
   .el-popper.is-light,

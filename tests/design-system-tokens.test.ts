@@ -243,6 +243,55 @@ describe('ECharts 与用量统计消费语义色板', () => {
   })
 })
 
+describe('Element Plus 覆盖层特异性契约', () => {
+  it('顶层 EP 结构层选择器带 html 前缀（myui v1.5.0 起的库侧契约）', () => {
+    // myui v1.5.0 起 element-theme 的结构层统一写成 `html .el-xxx`（0,1,1），
+    // 不再依赖样式表加载顺序。应用侧若留裸 `.el-xxx`（0,1,0），库侧会反超，
+    // 应用自己的覆盖（表格语义 token、弹窗族玻璃底等）静默失效。
+    // 只查顶层（行首无缩进）：嵌套在 html.no-glass 之类父规则里的选择器
+    // 特异性由父级提供，不受此契约约束。
+    const bare = elementTheme
+      .split(/\r?\n/)
+      .filter((line) => /^\.el-/.test(line))
+      .map((line) => line.trim())
+    expect(bare, `裸 .el- 选择器会被库侧反超：\n${bare.join('\n')}`).toEqual([])
+  })
+
+  it('不再声明 Element Plus 无人消费的死 --el-* 变量', () => {
+    // EP 2.14.5 不读这三个名字，声明了等于什么都没做：
+    // notification 读 --el-bg-color-overlay，messagebox 读 --el-bg-color，
+    // calendar 无人提及。必须直接落 background/background-color。
+    for (const dead of [
+      '--el-notification-bg-color',
+      '--el-messagebox-bg-color',
+      '--el-calendar-bg-color',
+    ]) {
+      expect(elementTheme, dead).not.toContain(`${dead}:`)
+    }
+    expect(elementTheme).toContain('background-color: var(--glass-bg-popup)')
+  })
+
+  it('EP 2.14 的按钮禁用态只有 bg/border/text 三个变量', () => {
+    // EP 的 .el-button 只消费这三个；hover/active 变体在 2.14 不存在，
+    // 写那四个等于死声明。
+    for (const dead of [
+      '--el-button-disabled-hover-bg-color',
+      '--el-button-disabled-hover-border-color',
+      '--el-button-disabled-active-bg-color',
+      '--el-button-disabled-active-border-color',
+    ]) {
+      expect(elementTheme, dead).not.toContain(`${dead}:`)
+    }
+  })
+
+  it('tooltip 走 EP 契约变量 --el-popper-bg-color-dark', () => {
+    // EP 的 .el-popper.is-dark 读的是这个变量；覆盖 --el-bg-color-overlay
+    // 是打空靶（深色主题下 tooltip 会成浅底深字）。
+    expect(elementTheme).toContain('--el-popper-bg-color-dark:')
+    expect(elementTheme).not.toContain('--el-bg-color-overlay: oklch(0.25 0.01 250 / 0.96)')
+  })
+})
+
 describe('prefers-reduced-motion 防线', () => {
   const reducedMotion = section(
     utilities,

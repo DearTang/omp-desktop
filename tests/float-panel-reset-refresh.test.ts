@@ -110,3 +110,39 @@ describe('悬浮面板 · 重置后刷新配额', () => {
     expect(commands.quotaRefreshAll).toHaveBeenCalledTimes(1)
   })
 })
+
+describe('悬浮面板 · StepFun 登录态失效', () => {
+  /** StepFun 快照：订阅额度查询失败（登录态没了），API 域名标识供应商 */
+  function stepSnapshot(): QuotaSnapshot {
+    return {
+      providerId: 'stepfun',
+      providerName: 'StepFun',
+      planName: '',
+      baseUrl: 'https://api.stepfun.com',
+      accountLabel: '',
+      metrics: [],
+      fetchedAt: '2026-10-19T00:00:00Z',
+      error: 'StepFun 控制台登录态已失效，请重新登录阶跃星辰账号',
+    }
+  }
+
+  it('登录态失效时给出「去登录」入口，且打开的是 stepfun 档案', async () => {
+    vi.mocked(commands.lastQuota).mockResolvedValue({
+      primary: 'stepfun',
+      snapshots: [stepSnapshot()],
+    } as never)
+    vi.mocked(commands.floatPanelPinned).mockResolvedValue(false)
+    const wrapper = mount(FloatPanel, { global: { plugins: [createPinia(), i18n] } })
+    await flushPromises()
+
+    // StepFun 没有重置券/次数概念：不展示重置区
+    expect(wrapper.find('.fp-reset').exists()).toBe(false)
+
+    const login = wrapper.find('.fp-reset-login')
+    expect(login.exists()).toBe(true)
+    await login.trigger('click')
+    await flushPromises()
+
+    expect(commands.openLoginCapture).toHaveBeenCalledWith('stepfun')
+  })
+})

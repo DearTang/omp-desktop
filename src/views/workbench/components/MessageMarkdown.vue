@@ -122,12 +122,24 @@ function toggleCollapsed(): void {
 
 let timer: ReturnType<typeof setTimeout> | null = null
 
+/**
+ * 渲染代数：异步渲染（`renderMarkdown` 首次要加载渲染器）晚到时不能覆盖更新的正文。
+ *
+ * 两种真实路径：流式期间 120ms 防抖赶不上新分片；以及**切换会话**时消息流是单实例
+ * 复用，`hist-N` 这类历史 id 在两个会话里必然重名（`mergeHistoryPage` 合成），
+ * Vue 会复用行实例——旧会话那次渲染晚到，就把上一个会话的正文贴在了新会话的行上。
+ */
+let renderGeneration = 0
+
 function render(text: string) {
+  const generation = ++renderGeneration
   void renderMarkdown(text)
     .then((rendered) => {
+      if (generation !== renderGeneration) return
       segments.value = rendered
     })
     .catch(() => {
+      if (generation !== renderGeneration) return
       // 渲染器加载失败：退化为转义纯文本，内容至少不丢（也不留 unhandled rejection）
       const escape = document.createElement('div')
       escape.textContent = text

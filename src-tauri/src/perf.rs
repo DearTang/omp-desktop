@@ -346,16 +346,30 @@ mod platform {
         }
     }
 
+    /// 已知 MCP 服务的**包名标记**。
+    ///
+    /// 有些 MCP 服务起的根本不是叫 "xxx-mcp" 的进程：chrome-devtools-mcp 起的是
+    /// `node.exe`（命令行 `node …\chrome-devtools-mcp\build\src\bin\chrome-devtools-mcp.js`），
+    /// 「进程名带 mcp」判不出来；而它拉起的浏览器是 `chrome.exe`，命令行里只有
+    /// `--user-data-dir=…\chrome-devtools-mcp\chrome-profile`，同样没有任何 mcp 标记。
+    /// 两者都因此掉进「跟随父进程」——父进程是引擎会话时，浏览器那 1.8 GB 会被
+    /// 记成「引擎占用」，页脚读数直接失真（实测 engine 3482MB / mcp 787MB，
+    /// 真实 MCP 是 2575MB）。
+    const MCP_PACKAGE_MARKERS: [&str; 1] = ["chrome-devtools-mcp"];
+
     /// 是不是 MCP 服务（引擎替用户配的服务）。
     ///
-    /// 判据要盖住「名字里带 mcp」与「命令行带 --mcp」两种形态：myshell-mcp /
-    /// mem0-mcp / chrome-devtools-mcp 靠名字，codegraph 靠 `--mcp`。
+    /// 判据要盖住「名字里带 mcp」「命令行带 --mcp」「命令行带已知 MCP 包名」三种形态：
+    /// myshell-mcp / mem0-mcp 靠名字，codegraph 靠 `--mcp`，chrome-devtools-mcp 靠包名。
     /// **必须先判 MCP**：codegraph 名字里带 "codegraph"（下面 user tool 特征之一），
     /// 但它是 MCP 服务，按名字判会错。
     pub fn is_mcp(cmdline: &str, name: &str) -> bool {
         cmdline.contains("--mcp")
             || cmdline.contains("serve --mcp")
             || name.to_lowercase().contains("mcp")
+            || MCP_PACKAGE_MARKERS
+                .iter()
+                .any(|marker| cmdline.contains(marker))
     }
 
     /// 是不是「用户项目的工具链」——语言服务 / 索引 / 构建器，服务的是用户的项目。
@@ -612,6 +626,45 @@ mod tests {
         assert_eq!(
             categorize("", "node.exe", Some(ProcCategory::UserTool)),
             ProcCategory::UserTool
+        );
+    }
+
+    /// chrome-devtools-mcp 起的是 `node.exe`、拉起的是 `chrome.exe`——两者的
+    /// 进程名都不带 "mcp"，命令行里也只有包名/配置目录这一处标记。
+    /// 漏判的后果是整棵浏览器子树（实测 1.8 GB / 21 个进程）掉进「跟随父进程」，
+    /// 被记成引擎占用，页脚读数失真。
+    #[cfg(windows)]
+    #[test]
+    fn 归类_chrome_devtools_mcp_的_node_与它拉起的浏览器都归_mcp() {
+        use super::platform::{categorize, is_mcp};
+        use super::ProcCategory;
+
+        // MCP 服务本体：进程名是 node.exe，只有命令行里的包名可认
+        let server = "node G:\\npmRepo\\node_modules\\chrome-devtools-mcp\\build\\src\\bin\\chrome-devtools-mcp.js";
+        assert!(is_mcp(server, "node.exe"));
+        assert_eq!(categorize(server, "node.exe", None), ProcCategory::Mcp);
+
+        // 它拉起的浏览器：命令行里只有 --user-data-dir 指向该 MCP 的配置目录
+        let browser = "C:\\Users\\argus\\AppData\\Local\\Google\\Chrome\\Application\\chrome.exe --type=renderer --user-data-dir=C:\\Users\\argus\\.cache\\chrome-devtools-mcp\\chrome-profile";
+        assert!(is_mcp(browser, "chrome.exe"));
+        assert_eq!(categorize(browser, "chrome.exe", None), ProcCategory::Mcp);
+
+        // 浏览器主进程：命令行不含 profile 目录（只有 --user-data-dir 在别处时），
+        // 但包名仍会出现在路径里——两种形态都必须认
+        let browser_root = "C:\\Users\\argus\\AppData\\Local\\Google\\Chrome\\Application\\chrome.exe --allow-pre-commit-input --user-data-dir=C:\\Users\\argus\\.cache\\chrome-devtools-mcp\\chrome-profile";
+        assert_eq!(
+            categorize(browser_root, "chrome.exe", None),
+            ProcCategory::Mcp
+        );
+
+        // 引擎优先级不变：跑在引擎命令行里的进程仍归引擎，不被 MCP 判据抢走
+        assert_eq!(
+            categorize(
+                "bun.exe G:\\npmRepo\\node_modules\\@oh-my-pi\\pi-coding-agent\\dist\\cli.js --mode rpc-ui",
+                "bun.exe",
+                None
+            ),
+            ProcCategory::Engine
         );
     }
 }

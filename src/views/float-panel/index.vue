@@ -199,6 +199,8 @@ const rows = computed(() => (current.value ? sortMetrics(current.value.metrics) 
  */
 const ZHIPU_HOST_SUFFIXES = ['bigmodel.cn', 'z.ai']
 const MINIMAX_HOST_SUFFIXES = ['minimaxi.com', 'minimax.cn', 'minimax.io', 'minimax.chat']
+/** StepFun 控制台登录态（Step Plan 订阅额度只认它）：API 域名即套餐站 */
+const STEP_HOSTS = ['api.stepfun.com', 'api.stepfun.ai']
 
 function hostOf(baseUrl: string): string {
   try {
@@ -217,15 +219,17 @@ const minimaxError = ref('')
 const resettingCard = ref('')
 
 /** 当前查看的供应商属于哪一家的套餐站；都不是则不展示重置区 */
-const resetVendor = computed<'zhipu' | 'minimax' | null>(() => {
+const resetVendor = computed<'zhipu' | 'minimax' | 'step' | null>(() => {
   const host = hostOf(current.value?.baseUrl ?? '')
   if (!host) return null
   if (ZHIPU_HOST_SUFFIXES.some((suffix) => host === suffix || host.endsWith(`.${suffix}`))) return 'zhipu'
   if (MINIMAX_HOST_SUFFIXES.some((suffix) => host === suffix || host.endsWith(`.${suffix}`))) return 'minimax'
+  if (STEP_HOSTS.includes(host)) return 'step'
   return null
 })
 
-const showReset = computed(() => resetVendor.value !== null)
+/** 重置区只对真有「可重置额度」的两家展示；StepFun 没有重置券/次数概念 */
+const showReset = computed(() => resetVendor.value === 'zhipu' || resetVendor.value === 'minimax')
 
 /**
  * 配额错误是否属于登录态失效。判据是两家服务端自己的措辞
@@ -242,7 +246,9 @@ const quotaErrorNeedsLogin = computed(() => {
 /** 配额错误旁的「去登录」：按识别出的供应商走对应登录通道 */
 function quotaLogin(): void {
   if (resetVendor.value === 'minimax') void goMinimaxLogin()
-  else void goLoginCapture()
+  else if (resetVendor.value === 'zhipu') void goLoginCapture()
+  // StepFun：账号级登录态，与 providerId 无关，固定走内置 stepfun 档案
+  else if (resetVendor.value === 'step') void openLoginCapture('stepfun')
 }
 
 /**

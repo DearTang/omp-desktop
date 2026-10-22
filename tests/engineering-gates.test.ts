@@ -1,10 +1,22 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { parseConfigFileTextToJson } from 'typescript'
 import { describe, expect, it } from 'vitest'
 
 const ROOT = process.cwd()
 const read = (file: string) => readFileSync(resolve(ROOT, file), 'utf8')
 const readJson = <T>(file: string): T => JSON.parse(read(file)) as T
+
+/**
+ * tsconfig 系列是 JSONC（允许注释——tsconfig.node.json 一直带注释），
+ * 裸 JSON.parse 会在遇到 `//` 时直接抛 SyntaxError。走 TypeScript 自己的
+ * 解析器，和 tsc 读同一份配置，判据与实际生效的编译面一致。
+ */
+const readTsconfig = <T>(file: string): T => {
+  const parsed = parseConfigFileTextToJson(file, read(file))
+  if (parsed.error) throw new Error(`${file} 解析失败：${parsed.error.messageText}`)
+  return parsed.config as T
+}
 
 interface PackageManifest {
   scripts: Record<string, string>
@@ -47,8 +59,8 @@ describe('engineering gate contract', () => {
   })
 
   it('adds the test infrastructure contract to the root TypeScript build', () => {
-    const rootConfig = readJson<{ references?: Array<{ path: string }> }>('tsconfig.json')
-    const testConfig = readJson<{ include?: string[] }>('tsconfig.test.json')
+    const rootConfig = readTsconfig<{ references?: Array<{ path: string }> }>('tsconfig.json')
+    const testConfig = readTsconfig<{ include?: string[] }>('tsconfig.test.json')
 
     expect(rootConfig.references).toContainEqual({ path: './tsconfig.test.json' })
     // 全量测试文件都要被类型检查（2026-09 审计前只有本文件被检查，110 个测试

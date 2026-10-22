@@ -8,13 +8,14 @@
  */
 import { computed, ref, watch } from 'vue'
 import { Handle, Position, VueFlow } from '@vue-flow/core'
-import type { Connection, GraphEdge, GraphNode } from '@vue-flow/core'
+import type { Connection } from '@vue-flow/core'
 import '@vue-flow/core/dist/style.css'
 import '@vue-flow/core/dist/theme-default.css'
 import type { WorkflowStepDefinition, WorkflowStepKind } from '@/api/omp/types'
 import { useLocale } from '@/composables/useLocale'
 import { analyzeWorkflowDefinition } from '@/services/omp/workflow-definition'
 import { graphToSteps, nextNodePosition, nextStepId, stepsToGraph } from '@/services/omp/workflow-graph'
+import type { WorkflowGraphEdge, WorkflowGraphNode } from '@/services/omp/workflow-graph'
 import { MyButton, MyInput, MySelect, MyTextArea, toast } from '@/components/MyUI'
 import type { SelectOption } from '@/components/MyUI'
 
@@ -23,8 +24,8 @@ const emit = defineEmits<{ 'update:steps': [steps: WorkflowStepDefinition[]] }>(
 const { t } = useLocale()
 
 const initial = stepsToGraph(props.steps)
-const nodes = ref<GraphNode[]>(initial.nodes)
-const edges = ref<GraphEdge[]>([])
+const nodes = ref<WorkflowGraphNode[]>(initial.nodes)
+const edges = ref<WorkflowGraphEdge[]>([])
 edges.value = initial.edges
 const selectedId = ref('')
 
@@ -32,8 +33,11 @@ const STEP_KINDS: WorkflowStepKind[] = ['agent', 'report', 'artifact', 'join']
 const kindOptions: SelectOption[] = STEP_KINDS.map((kind) => ({ value: kind, label: kind }))
 const artifactTypeOptions: SelectOption[] = ['file', 'markdown', 'json', 'text'].map((value) => ({ value, label: value }))
 
-const selectedNode = computed(() => nodes.value.find((node) => node.id === selectedId.value) ?? null)
-const selectedStep = computed(() => (selectedNode.value?.data as WorkflowStepDefinition | undefined) ?? null)
+const selectedNode = computed<WorkflowGraphNode | null>(() => {
+  const id = selectedId.value
+  return (nodes.value as WorkflowGraphNode[]).find((node) => node.id === id) ?? null
+})
+const selectedStep = computed<WorkflowStepDefinition | null>(() => selectedNode.value?.data ?? null)
 
 const currentSteps = computed(() => graphToSteps(nodes.value, edges.value))
 const analysis = computed(() => analyzeWorkflowDefinition({ schemaVersion: 1, name: 'draft', steps: currentSteps.value }))
@@ -60,7 +64,7 @@ function addStep(kind: WorkflowStepKind): void {
   const id = nextStepId(currentSteps.value)
   nodes.value = [
     ...nodes.value,
-    { id, type: 'workflow', position: nextNodePosition(nodes.value), data: { id, kind } } as GraphNode,
+    { id, type: 'workflow', position: nextNodePosition(nodes.value), data: { id, kind } },
   ]
   selectedId.value = id
 }
@@ -81,7 +85,7 @@ function onConnect(connection: Connection): void {
   edges.value = [...edges.value, { id: `${source}=>${target}`, source, target }]
 }
 
-function onEdgeDoubleClick({ edge }: { edge: GraphEdge }): void {
+function onEdgeDoubleClick({ edge }: { edge: WorkflowGraphEdge }): void {
   edges.value = edges.value.filter((item) => item.id !== edge.id)
 }
 
@@ -142,7 +146,7 @@ watch(schemaText, (text) => {
   }
 })
 
-function onNodeClick({ node }: { node: GraphNode }): void {
+function onNodeClick({ node }: { node: WorkflowGraphNode }): void {
   selectedId.value = node.id
 }
 </script>
@@ -202,7 +206,12 @@ function onNodeClick({ node }: { node: GraphNode }): void {
         </label>
         <label v-if="selectedStep.kind === 'agent'" class="wf-field">
           <span>{{ t('omp.workflowStepPrompt') }} *</span>
-          <MyTextArea v-model="selectedStep.prompt" :rows="5" resize="vertical" />
+          <MyTextArea
+            :model-value="selectedStep.prompt ?? ''"
+            :rows="5"
+            resize="vertical"
+            @update:model-value="selectedStep.prompt = $event"
+          />
         </label>
         <label v-if="selectedStep.kind === 'agent'" class="wf-field">
           <span>{{ t('omp.workflowStepAgent') }}</span>
@@ -227,7 +236,12 @@ function onNodeClick({ node }: { node: GraphNode }): void {
         </label>
         <label v-if="selectedStep.kind === 'report' || selectedStep.kind === 'artifact'" class="wf-field wf-field-wide">
           <span>{{ t('omp.workflowStepContent') }}</span>
-          <MyTextArea v-model="selectedStep.content" :rows="5" resize="vertical" />
+          <MyTextArea
+            :model-value="selectedStep.content ?? ''"
+            :rows="5"
+            resize="vertical"
+            @update:model-value="selectedStep.content = $event"
+          />
         </label>
         <template v-if="selectedStep.kind === 'artifact'">
           <label class="wf-field">
