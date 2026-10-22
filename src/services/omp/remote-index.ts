@@ -16,6 +16,7 @@
  */
 import { listSessions, remotePublishIndex, remoteSnapshot } from '@/api/omp/commands'
 import type { RemoteTab, SessionMeta } from '@/api/omp/types'
+import { i18n } from '@/languages'
 import { isTauriRuntime } from '@/api/omp/bridge'
 import { allSessions, isSessionBusy } from './session-registry'
 import type { OmpSession } from './rpc-client'
@@ -97,7 +98,8 @@ function historyTab(meta: SessionMeta): RemoteTab {
     id: meta.id,
     sessionId: meta.id,
     runtime: '',
-    title: meta.title || meta.timestamp || meta.id.slice(0, 8),
+    // 与桌面端侧栏同口径：标题槽为空时不显示裸时间戳
+    title: meta.title || i18n.global.t('omp.unnamedSession'),
     cwd: meta.cwd,
     status: 'stopped',
     unread: false,

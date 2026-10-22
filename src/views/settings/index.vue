@@ -27,6 +27,7 @@ import {
   LOG_RETENTION_CHOICES,
   type ThinkingLevel,
 } from '@/stores/modules/omp-settings'
+import { MAX_LIVE_SESSIONS_MIN } from '@/services/omp/session-registry'
 import { CHAT_MODE_META, CHAT_MODES, normalizeChatMode, type OmpChatMode } from '@/config/ompPrompts'
 import {
   OMP_OUTPUT_LANGUAGES,
@@ -1102,6 +1103,23 @@ function backToWorkbench() {
             </div>
           </template>
           <p v-if="settings.sessionIdleExitEnabled" class="block-hint">{{ t('omp.sessionIdleExitHint') }}</p>
+
+          <!-- 存活会话数上限：同时保留的 omp 进程数，超出后最旧的空闲会话降级为快照 -->
+          <div class="field-row">
+            <span class="field-label">{{ t('omp.maxLiveSessionsLabel') }}</span>
+            <div class="field-control">
+              <MySlider
+                v-model="settings.maxLiveSessions"
+                :min="MAX_LIVE_SESSIONS_MIN"
+                :max="12"
+                :step="1"
+                :unit="t('omp.unitItems')"
+                :aria-label="t('omp.maxLiveSessionsLabel')"
+                class="slider-control"
+              />
+            </div>
+          </div>
+          <p class="block-hint">{{ t('omp.maxLiveSessionsHint') }}</p>
 
           <!-- 会话级 worktree：新建会话先建 wt 时间戳分支与独立工作树，原检出目录不动 -->
           <div class="field-row">

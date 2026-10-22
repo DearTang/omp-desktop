@@ -37,6 +37,37 @@ beforeEach(() => {
   listSessionsMock.mockReset()
 })
 
+describe('未命名会话的标题兜底', () => {
+  const unnamed: SessionMeta = {
+    id: '01a16402-2450-7000-adef-1be266e14a26',
+    // omp 在 rpc 模式下不写标题槽：扫描出来的 title 是空串
+    title: '',
+    cwd: 'F:\\tmp',
+    file: 'F:\\tmp\\a.jsonl',
+    timestamp: '2026-10-22T14:27:04.400Z',
+    modified: 100,
+    size: 10,
+  }
+
+  it('标题槽为空时显示「未命名会话 + 日期」，不再显示裸 ISO 时间戳', () => {
+    const store = useOmpTasksStore()
+    store.setTasks([unnamed])
+    expect(store.tasks[0]!.title).toBe('未命名会话 2026-10-22')
+  })
+
+  it('omp 自己有名字的会话标题原样保留', () => {
+    const store = useOmpTasksStore()
+    store.setTasks([{ ...unnamed, title: '每日Token趋势及日总量线' }])
+    expect(store.tasks[0]!.title).toBe('每日Token趋势及日总量线')
+  })
+
+  it('时间戳缺失时退化为纯文案', () => {
+    const store = useOmpTasksStore()
+    store.setTasks([{ ...unnamed, timestamp: '' }])
+    expect(store.tasks[0]!.title).toBe('未命名会话')
+  })
+})
+
 describe('会话列表刷新', () => {
   it('扫描进行中收到的强制刷新会合并补跑，避免新会话只靠手动刷新出现', async () => {
     let finishFirstScan!: (sessions: SessionMeta[]) => void

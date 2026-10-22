@@ -10,7 +10,7 @@
  * - **内置提示词同样可编辑**（builtinEdits 覆盖默认文案）+ 可启停；自定义可增删改；
  * - 会话内展示顺序由 sessionOrder 统一决定（跨内置/自定义的 id 序列，
  *   在设置页「修改排序」里拖拽维护）；新建任务界面只展示全局部分。
- * 解析出口 resolvedPrompts(type, cwd)：内置（启停/覆盖/排序）→ 全局自定义 → 项目自定义 → 类型自定义。
+ * 解析出口 resolvedPrompts(type, cwd)：项目自定义 → 内置（启停/覆盖/排序）→ 全局自定义 → 类型自定义。
  */
 import { defineStore } from 'pinia'
 import piniaPersistConfig from '@/stores/helper/persist'
@@ -285,9 +285,12 @@ function isShowable(item: { prompt: string }): boolean {
 }
 
 /**
- * 某作用域下参与会话提示词的全部条目（不按启停/空正文过滤），
- * 默认顺序与 resolvedPrompts 一致：
- * 全局内置 → 类型内置 → 全局自定义 → 项目自定义 → 类型自定义。
+ * 某作用域下参与会话提示词的全部条目（不按启停/空正文过滤）。
+ *
+ * **默认顺序**（用户没有手动拖过 sessionOrder 时）：项目自定义 → 全局内置 →
+ * 类型内置 → 全局自定义 → 类型自定义。项目级排最前是刻意的：它是用户为
+ * **这一个项目**专门写的话术，比通用助手和类型默认更贴近当前工作；
+ * 输入区 chip 一排下来第一个就是它，不用在十几个通用项里翻。
  * 解析结果与排序面板都基于它，避免两处各写一遍导致「列表少一批条目」。
  */
 function entriesOf(store: PromptStateLike, type: string, cwd?: string): ResolvedPrompt[] {
@@ -307,12 +310,12 @@ function entriesOf(store: PromptStateLike, type: string, cwd?: string): Resolved
   const globalBuiltins = toBuiltin('global')
   const globalCustom = toCustom(store.global, 'global', 'global')
   const projectCustom = cwd ? toCustom(store.byProject[projectScopeOf(cwd)] ?? [], projectScopeOf(cwd), 'project') : []
-  if (type === 'global') return [...globalBuiltins, ...projectCustom, ...globalCustom]
+  if (type === 'global') return [...projectCustom, ...globalBuiltins, ...globalCustom]
   return [
+    ...projectCustom,
     ...globalBuiltins,
     ...toBuiltin(type),
     ...globalCustom,
-    ...projectCustom,
     ...toCustom(store.byType[type] ?? [], type, 'type'),
   ]
 }

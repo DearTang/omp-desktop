@@ -204,6 +204,16 @@ export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
     sessionIdleExitEnabled: true,
     sessionIdleExitMinutes: 5,
     /**
+     * 同时保留的存活会话进程上限（LRU）：超出后最旧的**空闲**会话被降级为
+     * transcript snapshot（进程结束、记录保留，切回时几秒 resume 重建）。
+     *
+     * 真身在 `session-registry.ts` 的 MAX_LIVE_SESSIONS（默认 4，含理由与实测数据），
+     * 这里是可调界面值；不 import 那个常量：store 被大量测试 mock 注册表时
+     * 会连带把默认值变成 undefined（mock factory 漏一个导出即整个 store 起不来）。
+     * 改动务必两处同步（registry 的常量测试会兜住）。
+     */
+    maxLiveSessions: 4,
+    /**
      * prompt 历史保留条数（每会话独立，上限内的最近 N 条）。
      * ↑ / ↓ 逐条召回，Ctrl+↑ 打开可搜索的选择器；0 = 关闭该功能。
      */

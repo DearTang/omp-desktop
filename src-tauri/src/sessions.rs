@@ -6,7 +6,7 @@
 //! - `refresh = false`：直接返回缓存（毫秒级，首屏直出）；
 //! - `refresh = true`：目录扫描后按 `mtime + size` 命中缓存跳过文件读取，只解析新增/变更的文件。
 //! 缓存落在应用配置目录（`app_config_dir/sessions-index.json`），删除会话时同步清理。
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, ReadDir};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -50,6 +50,20 @@ impl SessionMeta {
             || self.parent_session.contains('/')
             || self.parent_session.contains('\\')
     }
+}
+
+/// 被侧栏折叠掉的会话副本 + 家族里保留的那条（回收站「重复副本」分区用）。
+///
+/// 侧栏按家族去重后只显示一条，其余副本文件仍在磁盘上但不可见；这里把它们
+/// 连同「与哪条重复」一起列出，用户可确认后批量删除。
+#[derive(Serialize, Deserialize, Clone)]
+pub struct SessionDuplicate {
+    /// 被折叠的副本本体
+    pub session: SessionMeta,
+    /// 家族里保留的那条的文件路径（UI 用来标注「与哪个会话重复」）
+    pub kept_file: String,
+    /// 家族里保留的那条的会话 id
+    pub kept_id: String,
 }
 
 /* ---------- 子智能体会话：识别口径 ---------- */
@@ -311,6 +325,95 @@ fn retain_visible(sessions: &mut Vec<SessionMeta>) {
     sessions.retain(|session| !session.is_subagent());
 }
 
+/// 会话家族根：沿 `parentSession` 一路回溯到没有父亲的会话 id。
+///
+/// omp 的 `--resume` 会 fork 出一个新文件（新 id、`parentSession` 指向被恢复的
+/// 会话），所以「打开一次历史会话」就在盘上多一个同内容副本；桌面端重启 /
+/// 切会话反复触发同一会话时，副本数量随打开次数线性增长——侧栏表现为
+/// 「同一个会话出现好几次」。
+///
+/// 只解析 id 型 parentSession：路径型（omp 原生子代理转录）已被
+/// [`retain_visible`] 剔除，不会走到这里。
+///
+/// **确定性要求**：同一家族的任意成员必须得到同一个根，否则折叠与副本清单
+/// （都按根分组）会把同一家族拆成两组，折叠漏项、回收站也就漏报。
+/// 因此走查上限只用于防御异常数据（成环 / 超长链），截断点必须与入口无关：
+/// 命中已访问节点（成环）时取该环上**字典序最小**的 id 作为根，任何入口都收敛到同一值。
+fn family_root_of(
+    id: &str,
+    parents: &HashMap<String, String>,
+    memo: &mut HashMap<String, String>,
+) -> String {
+    if let Some(hit) = memo.get(id) {
+        return hit.clone();
+    }
+    let mut chain: Vec<String> = vec![id.to_string()];
+    let mut cursor = id.to_string();
+    let root;
+    loop {
+        let Some(parent) = parents.get(&cursor) else {
+            // 到头了：最后一个就是根（普通链的必然出口）
+            root = chain.pop().unwrap_or_else(|| id.to_string());
+            break;
+        };
+        if chain.iter().any(|seen| seen == parent) {
+            // 成环（异常数据）：环上没有唯一「根」，取字典序最小者，
+            // 保证从环上任何节点进入都得到同一个值
+            root = chain.iter().min().cloned().unwrap_or_else(|| id.to_string());
+            break;
+        }
+        chain.push(parent.clone());
+        cursor = parent.clone();
+    }
+    for member in chain {
+        memo.insert(member, root.clone());
+    }
+    root
+}
+
+/// 同一会话家族只保留最新的一条。
+///
+/// 家族 = 通过 `parentSession` 串起来的全部副本（根 + 各级 fork）。判据是
+/// **内容同源**而不是标题相同：fork 出来的副本把父会话整段历史复制过去，
+/// 标题槽原样继承，两个真正不同的会话也可能标题撞车。
+///
+/// 保留 `modified` 最大的那条（用户最近动过的那条）；并列时取列表里靠前的
+/// （调用方已按 mtime 倒序，稳定）。被折叠的条目只是不在列表里显示，文件本身
+/// 不动——用户仍可在回收站 / 目录里找到它们。
+fn collapse_family_duplicates(sessions: &mut Vec<SessionMeta>) {
+    if sessions.len() < 2 {
+        return;
+    }
+    let parents: HashMap<String, String> = sessions
+        .iter()
+        .filter(|session| !session.parent_session.is_empty())
+        .map(|session| (session.id.clone(), session.parent_session.clone()))
+        .collect();
+    if parents.is_empty() {
+        return;
+    }
+
+    let mut memo: HashMap<String, String> = HashMap::new();
+    // 按 mtime 倒序扫（调用方保证）：每个家族第一条即为该家族最新条目。
+    // winners 只用来判「这个家族的保留位是否已被占」，值没有意义——用 HashSet
+    // 比 HashMap<_, usize> 更贴近语义（占位即可，不需要记录下标）
+    let mut winners: HashSet<String> = HashSet::new();
+    let mut keep = vec![true; sessions.len()];
+    for (index, session) in sessions.iter().enumerate() {
+        let root = family_root_of(&session.id, &parents, &mut memo);
+        if !winners.insert(root) {
+            keep[index] = false;
+        }
+    }
+    // retain 按顺序访问，与 keep 的下标一一对应
+    let mut index = 0;
+    sessions.retain(|_| {
+        let keep_it = keep[index];
+        index += 1;
+        keep_it
+    });
+}
+
 fn list_jsonl_files(dir: ReadDir, out: &mut Vec<(f64, u64, PathBuf)>) {
     for entry in dir.flatten() {
         let path = entry.path();
@@ -342,6 +445,8 @@ fn list_sessions_impl(cap: usize, refresh: bool) -> Result<Vec<SessionMeta>, Str
             let mut sessions = cache.sessions;
             // 旧缓存可能残留子智能体会话条目：读缓存路径同样要过滤
             retain_visible(&mut sessions);
+            // 缓存由旧版本写入时可能带 fork 副本，两条路径口径必须一致
+            collapse_family_duplicates(&mut sessions);
             sessions.truncate(cap);
             return Ok(sessions);
         }
@@ -378,9 +483,78 @@ fn list_sessions_impl(cap: usize, refresh: bool) -> Result<Vec<SessionMeta>, Str
     let mut sessions = merge_with_cache(&files, &mut cached_map);
     // 子智能体会话不进项目会话列表（缓存只存可见条目，下次冷启动不必重复过滤）
     retain_visible(&mut sessions);
+    // resume 产生的 fork 副本折叠成一条：否则每打开一次历史会话，侧栏就多一行同内容会话
+    collapse_family_duplicates(&mut sessions);
     sessions.truncate(cap);
     write_cache(&sessions);
     Ok(sessions)
+}
+
+/// 从已过滤的会话清单算出被折叠的副本（[`collapse_family_duplicates`] 的补集）。
+///
+/// 与折叠共用同一套判据（家族根 + 列表顺序），因此「留下的 + 被报告的 = 输入集合」恒成立。
+/// 调用方需保证 `sessions` 已按 mtime 倒序、且已过 [`retain_visible`]。
+fn report_session_duplicates(sessions: &[SessionMeta]) -> Vec<SessionDuplicate> {
+    let parents: HashMap<String, String> = sessions
+        .iter()
+        .filter(|session| !session.parent_session.is_empty())
+        .map(|session| (session.id.clone(), session.parent_session.clone()))
+        .collect();
+    if parents.is_empty() {
+        return Vec::new();
+    }
+
+    let mut duplicates = Vec::new();
+    let mut memo: HashMap<String, String> = HashMap::new();
+    // 每个家族的保留条目 = 列表里该族第一条（与折叠同口径）
+    let mut winners: HashMap<String, SessionMeta> = HashMap::new();
+    for session in sessions {
+        let root = family_root_of(&session.id, &parents, &mut memo);
+        match winners.get(&root) {
+            Some(winner) => duplicates.push(SessionDuplicate {
+                session: session.clone(),
+                kept_file: winner.file.clone(),
+                kept_id: winner.id.clone(),
+            }),
+            None => {
+                winners.insert(root, session.clone());
+            }
+        }
+    }
+    duplicates
+}
+
+/// 被 [`collapse_family_duplicates`] 折叠掉的会话副本（回收站「重复副本」分区用）。
+///
+/// 侧栏折叠只是**不展示**这些文件，它们仍各占几 MB 磁盘、且用户看不到它们存在。
+/// 这个函数把「同一会话的第 2..n 个副本」显式算出来，让用户确认后批量删除。
+///
+/// 与列表同口径：只扫桶根一层、同样过子代理过滤；不做缓存合并——副本清单的价值就在
+/// 「此刻的真实情况」，复用缓存条目反而可能漏掉新产生的副本关系。
+fn list_session_duplicates_impl(cap: usize) -> Result<Vec<SessionDuplicate>, String> {
+    let root = agent_sessions_dir().ok_or("无法定位用户主目录")?;
+    if !root.is_dir() {
+        return Ok(Vec::new());
+    }
+
+    let mut files: Vec<(f64, u64, PathBuf)> = Vec::new();
+    let entries = fs::read_dir(&root).map_err(|e| format!("读取会话目录失败：{e}"))?;
+    for bucket in entries.flatten() {
+        if bucket.path().is_dir() {
+            if let Ok(bucket_entries) = fs::read_dir(bucket.path()) {
+                list_jsonl_files(bucket_entries, &mut files);
+            }
+        }
+    }
+    files.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    files.truncate(cap);
+
+    let mut sessions: Vec<SessionMeta> = files
+        .iter()
+        .filter_map(|(modified, size, path)| read_session_meta(path, *modified, *size))
+        .collect();
+    retain_visible(&mut sessions);
+    Ok(report_session_duplicates(&sessions))
 }
 
 /// 会话目录名形态：`<ISO时间戳>_<uuid>`（时间戳里的冒号换成 `-`，末段再补 `Z`）。
@@ -419,6 +593,16 @@ pub async fn list_sessions(
     tauri::async_runtime::spawn_blocking(move || list_sessions_impl(cap, refresh.unwrap_or(false)))
         .await
         .map_err(|e| format!("会话扫描任务失败：{e}"))?
+}
+
+/// 列出被折叠的会话副本（回收站「重复副本」分区）。
+/// 同样走 spawn_blocking，理由同 [`list_sessions`]。
+#[tauri::command]
+pub async fn list_session_duplicates(limit: Option<usize>) -> Result<Vec<SessionDuplicate>, String> {
+    let cap = limit.unwrap_or(500).min(2000);
+    tauri::async_runtime::spawn_blocking(move || list_session_duplicates_impl(cap))
+        .await
+        .map_err(|e| format!("会话副本扫描任务失败：{e}"))?
 }
 
 /// 回收站「彻底删除」：只允许删除 agent sessions 目录内的 .jsonl 文件。
@@ -1177,7 +1361,6 @@ pub async fn session_usage(file: String) -> Result<SessionUsage, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
     use std::io::Write as _;
 
     /// 一行 model_change（model 为 `provider/id` 形态）
@@ -1716,6 +1899,184 @@ mod tests {
         let mut nested = meta("nested.jsonl", 1.0, 1);
         nested.parent_session = r"C:\Users\t\.omp\agent\sessions\--b--\2026-10-17T02-37-58-260Z_x.jsonl".to_string();
         assert!(nested.is_subagent(), "路径型 parentSession = omp 原生子代理转录");
+    }
+
+    /// resume 一次就在盘上多一个同内容副本（omp 的 --resume 会 fork 新文件），
+    /// 侧栏表现为「同一个会话出现好几次」。折叠后每个家族只留最新一条。
+    #[test]
+    fn family_duplicates_collapse_to_the_newest_member() {
+        let root = meta("root.jsonl", 500.0, 10);
+        let mut first = meta("first.jsonl", 400.0, 10);
+        first.id = "01a16454-345a-7000-b7db-e7836cb2291b".to_string();
+        first.parent_session = "id-root.jsonl".to_string();
+        let mut second = meta("second.jsonl", 300.0, 10);
+        second.id = "01a16461-998f-7000-a70e-2e2c80849257".to_string();
+        second.parent_session = "id-root.jsonl".to_string();
+        // 与家族无关的会话：即使标题相同也不得被折叠
+        let unrelated = meta("other.jsonl", 200.0, 10);
+
+        let mut sessions = vec![root, first, second, unrelated];
+        collapse_family_duplicates(&mut sessions);
+        assert_eq!(
+            sessions.iter().map(|s| s.file.as_str()).collect::<Vec<_>>(),
+            vec!["root.jsonl", "other.jsonl"],
+            "家族内只留最新（mtime 最大）那条，无关会话必须保留"
+        );
+    }
+
+    /// 多级 fork（父 → 子 → 孙）同属一个家族，也要收到一条。
+    #[test]
+    fn nested_family_chain_collapses_to_one_entry() {
+        let root = meta("root.jsonl", 100.0, 10);
+        let mut middle = meta("middle.jsonl", 300.0, 10);
+        middle.id = "mid".to_string();
+        middle.parent_session = "id-root.jsonl".to_string();
+        let mut leaf = meta("leaf.jsonl", 200.0, 10);
+        leaf.id = "leaf".to_string();
+        leaf.parent_session = "mid".to_string();
+
+        let mut sessions = vec![middle, root, leaf];
+        collapse_family_duplicates(&mut sessions);
+        assert_eq!(sessions.len(), 1, "三级链只留一条");
+        assert_eq!(sessions[0].file, "middle.jsonl", "留 mtime 最大的那条");
+    }
+
+    /// 没有 parentSession 时不得做任何折叠（普通列表原样返回）。
+    #[test]
+    fn no_parent_links_means_no_collapse() {
+        let mut sessions = vec![
+            meta("a.jsonl", 300.0, 10),
+            meta("b.jsonl", 200.0, 10),
+            meta("c.jsonl", 100.0, 10),
+        ];
+        collapse_family_duplicates(&mut sessions);
+        assert_eq!(sessions.len(), 3);
+    }
+
+    /// 用户主动 fork 出来的会话同样是 id 型 parentSession：同源内容折叠成一条，
+    /// 根会话仍在（家族里最新的一条），不会把用户的分叉整个吞掉。
+    #[test]
+    fn user_fork_keeps_the_newest_branch_only() {
+        let root = meta("root.jsonl", 100.0, 10);
+        let mut branch = meta("branch.jsonl", 900.0, 10);
+        branch.id = "branch".to_string();
+        branch.parent_session = "id-root.jsonl".to_string();
+
+        let mut sessions = vec![branch, root];
+        collapse_family_duplicates(&mut sessions);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].file, "branch.jsonl", "分支比根更新时留分支");
+    }
+
+    /// parentSession 成环（异常数据）必须收敛，不能死循环。
+    #[test]
+    fn cyclic_parent_links_terminate() {
+        let mut a = meta("a.jsonl", 300.0, 10);
+        a.id = "a".to_string();
+        a.parent_session = "b".to_string();
+        let mut b = meta("b.jsonl", 200.0, 10);
+        b.id = "b".to_string();
+        b.parent_session = "a".to_string();
+
+        let mut sessions = vec![a, b];
+        collapse_family_duplicates(&mut sessions);
+        assert_eq!(sessions.len(), 1, "环状链按同一家族处理，只留一条");
+    }
+
+    /// 回归：成环时家族根必须与**入口无关**。
+    ///
+    /// 曾经按「走满上限时的最后一个节点」定根，同一环从不同节点进入会得到不同根，
+    /// 折叠与副本清单都把家族拆成两组——折叠漏项、回收站漏报。现在取环上字典序
+    /// 最小者，任何入口都收敛到同一值。
+    #[test]
+    fn family_root_is_entry_point_independent_on_cycles() {
+        let parents: HashMap<String, String> =
+            HashMap::from([("a".to_string(), "b".to_string()), ("b".to_string(), "c".to_string()), ("c".to_string(), "a".to_string())]);
+
+        let mut memo = HashMap::new();
+        let from_a = family_root_of("a", &parents, &mut memo);
+        let mut memo2 = HashMap::new();
+        let from_b = family_root_of("b", &parents, &mut memo2);
+        let mut memo3 = HashMap::new();
+        let from_c = family_root_of("c", &parents, &mut memo3);
+
+        assert_eq!(from_a, from_b, "同一环从 a 与 b 进入必须同根");
+        assert_eq!(from_b, from_c, "同一环从 b 与 c 进入必须同根");
+        assert_eq!(from_a, "a", "环上字典序最小的 id 作为根");
+    }
+
+    /// 回归：超长链（异常数据）也不得与入口相关地给出不同根。
+    ///
+    /// 曾经有 64 层走查上限，超过后截断点随入口漂移；现在改成环检测 + 无深度上限，
+    /// 链上任意入口都走到同一个末端。
+    #[test]
+    fn family_root_is_entry_point_independent_on_long_chains() {
+        let mut parents: HashMap<String, String> = HashMap::new();
+        // 100 层链：n0 <- n1 <- ... <- n99（n99 是根）
+        for index in 0..100 {
+            parents.insert(format!("n{index:02}"), format!("n{:02}", index + 1));
+        }
+
+        let mut memo = HashMap::new();
+        let from_head = family_root_of("n00", &parents, &mut memo);
+        let mut memo2 = HashMap::new();
+        let from_middle = family_root_of("n50", &parents, &mut memo2);
+        let mut memo3 = HashMap::new();
+        let from_tail = family_root_of("n99", &parents, &mut memo3);
+
+        assert_eq!(from_head, "n100", "链头走到链尾根");
+        assert_eq!(from_head, from_middle, "链中与链头必须同根");
+        assert_eq!(from_head, from_tail, "链尾自身即根");
+    }
+
+    /// 副本清单（回收站「重复副本」分区）必须与折叠口径互为补集：
+    /// 折叠留下的 + 被折叠掉的 = 全部可见会话，且副本条目带着「保留的是哪条」。
+    #[test]
+    fn duplicate_report_lists_exactly_the_folded_entries() {
+        let root = meta("root.jsonl", 500.0, 10);
+        let mut first = meta("first.jsonl", 400.0, 10);
+        first.id = "kid1".to_string();
+        first.parent_session = "id-root.jsonl".to_string();
+        let mut second = meta("second.jsonl", 300.0, 10);
+        second.id = "kid2".to_string();
+        second.parent_session = "id-root.jsonl".to_string();
+        let unrelated = meta("other.jsonl", 200.0, 10);
+
+        let sessions = vec![root, first, second, unrelated];
+        let duplicates = report_session_duplicates(&sessions);
+
+        assert_eq!(duplicates.len(), 2, "两个 fork 副本都应被报告");
+        assert_eq!(duplicates[0].session.file, "first.jsonl");
+        assert_eq!(duplicates[1].session.file, "second.jsonl");
+        for entry in &duplicates {
+            assert_eq!(entry.kept_file, "root.jsonl", "保留条目必须是家族最新那条");
+            assert_eq!(entry.kept_id, "id-root.jsonl");
+        }
+
+        // 折叠与报告互补：两边并起来就是原始可见集合
+        let mut collapsed = sessions.clone();
+        collapse_family_duplicates(&mut collapsed);
+        assert_eq!(collapsed.len() + duplicates.len(), sessions.len());
+    }
+
+    /// 没有 parentSession 的普通列表：副本清单必须为空（不能把无关会话算成副本）。
+    #[test]
+    fn duplicate_report_empty_without_parent_links() {
+        let sessions = vec![meta("a.jsonl", 300.0, 10), meta("b.jsonl", 200.0, 10)];
+        assert!(report_session_duplicates(&sessions).is_empty());
+    }
+
+    /// 子智能体会话不得进副本清单（它们本就不在侧栏，谈不上「折叠」）。
+    #[test]
+    fn duplicate_report_skips_subagent_sessions() {
+        let root = meta("root.jsonl", 500.0, 10);
+        let mut nested = meta("nested.jsonl", 400.0, 10);
+        nested.id = "kid".to_string();
+        nested.parent_session = r"C:\Users\t\.omp\agent\sessions\--b--\x.jsonl".to_string();
+
+        let mut sessions = vec![root, nested];
+        retain_visible(&mut sessions);
+        assert!(report_session_duplicates(&sessions).is_empty());
     }
 
     /// 临时根目录：`<root>/<bucket>/` + 可选嵌套转录目录

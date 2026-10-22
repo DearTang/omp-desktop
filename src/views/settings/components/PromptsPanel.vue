@@ -33,6 +33,8 @@ import {
   type PromptScope,
 } from '@/stores/modules/omp-prompts'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
+import { useOmpTasksStore } from '@/stores/modules/omp-tasks'
+import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 
 defineOptions({ name: 'PromptsPanel' })
 
@@ -40,6 +42,8 @@ const { t } = useLocale()
 const { typeLabel, defaultTypeLabel } = useBusinessTypeLabel()
 const store = useOmpPromptsStore()
 const projectsStore = useOmpProjectsStore()
+const tasksStore = useOmpTasksStore()
+const settings = useOmpSettingsStore()
 const route = useRoute()
 
 /** '' = 全部（默认：查询所有提示词） */
@@ -60,33 +64,50 @@ watch(
 )
 
 /**
- * 项目作用域候选：只列配过项目级提示词的项目。
- * 不列侧栏全部项目——绝大多数项目没有项目级提示词，全列出来只会让
- * 几百项的下拉更难用；想给新项目配提示词时，项目行右键「项目提示词」
- * 直接带着 cwd 打开本面板（见 WorkbenchSidebar）。
+ * 项目作用域候选：全部已知项目（配过的 + 项目元数据 + 侧栏分组 + 最近工作区），
+ * 不只是配过提示词的那些——否则「想给某项目配第一条」时下拉里根本没有它，
+ * 用户只能先去侧栏建会话再回来。已归档项目仍列出（提示词是配置，归档项目
+ * 恢复后还在用），按项目名排序方便翻。
+ *
+ * 按「规范化路径」去重：同一目录在侧栏分组里是 `F:\demo`、在最近工作区里
+ * 可能是 `F:/demo`（不同入口写入时的分隔符不一致），直接去重会列出两行
+ * 同名项目，用户会以为配了两份。保留**先出现**的那个原样字符串做值——
+ * 项目提示词按它存取，改成规范形式会让已存的条目读不到。
  */
 const projectScopes = computed<string[]>(() => {
-  const paths = new Set<string>(Object.keys(store.byProject).map(projectPathOfScope).filter((p): p is string => p !== null))
-  return [...paths].sort()
+  const byKey = new Map<string, string>()
+  const push = (path: string | undefined) => {
+    const trimmed = (path ?? '').trim()
+    if (!trimmed) return
+    const key = trimmed.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+    if (!byKey.has(key)) byKey.set(key, trimmed)
+  }
+  for (const scopeKey of Object.keys(store.byProject)) push(projectPathOfScope(scopeKey) ?? undefined)
+  for (const meta of Object.values(projectsStore.projects)) push(meta.path)
+  for (const group of tasksStore.groupedTasks) push(group.cwd)
+  for (const path of settings.recentWorkspaces) push(path)
+  push(settings.activeWorkspace)
+  // 当前作用域若是项目，无论如何要留在候选里（下拉要能显示已选值）
+  push(projectPathOfScope(scope.value) ?? undefined)
+  return [...byKey.values()].sort((a, b) => (projectsStore.projectNameOf(a) || a).localeCompare(projectsStore.projectNameOf(b) || b))
 })
 
 /**
- * 作用域下拉：全部 / 全局 / 各业务类型 / 配过提示词的各项目（分组渲染）。
+ * 作用域下拉：全部 / 全局 / 各业务类型 / 全部已知项目（分组渲染）。
  * 项目排在最后：它们是「某一个具体项目」，业务类型是「一类项目」，
- * 用户通常先按类型找，找不到才按项目翻。
+ * 用户通常先按类型找，找不到才按项目翻。filterable 打开——项目多了靠翻
+ * 是找不到的，而这里的项目名与目录名一致，打字过滤是自然动作。
  */
 const scopeGroups = computed(() => [
   { label: '', options: [{ label: t('omp.promptScopeAll'), value: '' }, { label: t('omp.promptScopeGlobal'), value: 'global' }] },
   { label: t('omp.promptScopeTypeGroup'), options: store.businessTypes.map((type) => ({ label: typeLabel(type), value: type })) },
-  ...(projectScopes.value.length
-    ? [{
-        label: t('omp.promptScopeProjectGroup'),
-        options: projectScopes.value.map((path) => ({
-          label: projectsStore.projectNameOf(path) || path,
-          value: projectScopeOf(path),
-        })),
-      }]
-    : []),
+  {
+    label: t('omp.promptScopeProjectGroup'),
+    options: projectScopes.value.map((path) => ({
+      label: projectsStore.projectNameOf(path) || path,
+      value: projectScopeOf(path),
+    })),
+  },
 ])
 
 interface BuiltinRow {
@@ -142,9 +163,44 @@ function scopeBadgeLabel(scope: PromptScope): string {
   return path === null ? typeLabel(scope) : `${t('omp.promptScopeProject')} · ${projectsStore.projectNameOf(path) || path}`
 }
 
-function addEntry(): void {
-  const target: PromptScope = scope.value === '' ? 'global' : scope.value
-  store.addEntry(target, { icon: 'ChatLineSquare', label: '', prompt: '' })
+/**
+ * 新增提示词弹窗。
+ *
+ * 不再「点一下在列表底部插一条空白行」：空白行没有名称也没有正文，
+ * 用户看到的是列表突然多出一行空壳、且没有任何地方告诉他该填什么，
+ * 于是要么愣住、要么以为按钮坏了。改成弹窗一次填完（名称 + 正文必填），
+ * 作用域在弹窗里选——「全部」视图下原来直接落到 global，现在给个明确的选择，
+ * 省得用户想给某项目加提示词时还得先切作用域再点新增。
+ */
+const addOpen = ref(false)
+const addDraft = ref<{ scope: PromptScope; label: string; prompt: string }>({ scope: 'global', label: '', prompt: '' })
+
+/** 新增弹窗的作用域选项：与工具栏下拉同口径（含全部已知项目） */
+const addScopeOptions = computed(() => [
+  { label: t('omp.promptScopeGlobal'), value: 'global' },
+  ...store.businessTypes.map((type) => ({ label: typeLabel(type), value: type })),
+  ...projectScopes.value.map((path) => ({
+    label: `${t('omp.promptScopeProject')} · ${projectsStore.projectNameOf(path) || path}`,
+    value: projectScopeOf(path),
+  })),
+])
+
+function openAdd(): void {
+  // 「全部」视图没法定目标作用域：默认落到全局（与旧行为一致），用户在弹窗里可改
+  addDraft.value = { scope: scope.value === '' ? 'global' : scope.value, label: '', prompt: '' }
+  addOpen.value = true
+}
+
+function confirmAdd(): void {
+  const label = addDraft.value.label.trim()
+  const prompt = addDraft.value.prompt.trim()
+  if (!label || !prompt) {
+    toast(t('omp.promptAddRequired'), { type: 'warning' })
+    return
+  }
+  store.addEntry(addDraft.value.scope, { icon: 'ChatLineSquare', label, prompt })
+  addOpen.value = false
+  toast(t('omp.promptAddSaved'), { type: 'success' })
 }
 
 /* ---------- 业务类型管理（只改名称，编码只读） ---------- */
@@ -265,7 +321,7 @@ function saveSort(): void {
         <span class="toolbar-title">{{ t('omp.settingsPrompts') }}</span>
         <span class="toolbar-hint">{{ t('omp.promptScopeHint') }}</span>
       </div>
-      <MySelect v-model="scope" :groups="scopeGroups" size="small" class="scope-select" />
+      <MySelect v-model="scope" :groups="scopeGroups" size="small" filterable class="scope-select" />
       <MyButton variant="secondary" size="small" @click="openTypeManage">
         <template #prefix><MyIcon name="Setting" /></template>
         {{ t('omp.promptManageTypes') }}
@@ -274,7 +330,7 @@ function saveSort(): void {
         <template #prefix><MyIcon name="Swap" /></template>
         {{ t('omp.promptSortOpen') }}
       </MyButton>
-      <MyButton variant="primary" size="small" @click="addEntry">
+      <MyButton variant="primary" size="small" @click="openAdd">
         <template #prefix><MyIcon name="Plus" /></template>
         {{ t('omp.promptAdd') }}
       </MyButton>
@@ -341,6 +397,28 @@ function saveSort(): void {
       <p v-if="isEmpty && isProjectScope" class="section-hint">{{ t('omp.promptScopeProjectEmpty') }}</p>
       <p v-else-if="isEmpty" class="section-hint">{{ t('omp.promptCustomEmpty') }}</p>
     </section>
+
+    <!-- 新增提示词：一次填完（名称 + 正文必填），作用域在弹窗里选。
+         空白行改弹窗的理由见 openAdd 注释。 -->
+    <MyDialog v-model="addOpen" :title="t('omp.promptAddTitle')" size="sm" dismissable>
+      <div class="add-field">
+        <span class="add-label">{{ t('omp.promptScopeLabel') }}</span>
+        <MySelect v-model="addDraft.scope" :options="addScopeOptions" size="small" filterable class="add-scope" />
+      </div>
+      <div class="add-field">
+        <span class="add-label">{{ t('omp.promptLabelPlaceholder') }}</span>
+        <MyInput v-model="addDraft.label" size="small" :placeholder="t('omp.promptLabelPlaceholder')" maxlength="40" />
+      </div>
+      <div class="add-field">
+        <span class="add-label">{{ t('omp.promptTextPlaceholder') }}</span>
+        <MyTextArea v-model="addDraft.prompt" :autosize="{ minRows: 3, maxRows: 10 }" :placeholder="t('omp.promptTextPlaceholder')" />
+      </div>
+      <p class="add-hint">{{ t('omp.promptAutoSendHint') }}</p>
+      <template #footer>
+        <MyButton variant="secondary" size="small" @click="addOpen = false">{{ t('common.cancel') }}</MyButton>
+        <MyButton variant="primary" size="small" @click="confirmAdd">{{ t('common.save') }}</MyButton>
+      </template>
+    </MyDialog>
 
     <!-- 业务类型管理：只改名称，编码（内部标识）只读 -->
     <MyDialog v-model="typeManageOpen" :title="t('omp.promptManageTypes')" size="sm" dismissable>
@@ -569,6 +647,42 @@ function saveSort(): void {
 }
 
 /* ---------- 业务类型管理 ---------- */
+
+/* ---------- 新增提示词弹窗 ---------- */
+
+.add-field {
+  display: flex;
+  align-items: flex-start;
+  gap: $space-2;
+  margin-bottom: $space-3;
+}
+
+.add-label {
+  flex-shrink: 0;
+  width: 64px;
+  padding-top: 5px;
+  font-size: $fs-xs;
+  color: var(--text-secondary);
+  text-align: right;
+}
+
+.add-scope {
+  flex: 1;
+  min-width: 0;
+}
+
+.add-field :deep(.el-textarea__inner) {
+  font-family: inherit;
+  font-size: $fs-sm;
+  line-height: 1.6;
+}
+
+.add-hint {
+  margin: 0;
+  font-size: 10px;
+  line-height: 1.6;
+  color: var(--text-disabled);
+}
 
 .type-hint {
   margin: 0 0 $space-2;

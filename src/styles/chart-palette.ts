@@ -24,6 +24,9 @@ const FALLBACK_COLORS = [
   'rgb(47, 145, 124)',
 ] as const
 
+/** 语义色（合计线这类「不属于数据系列」的线条）在无样式表环境（测试 / 预览）的兜底中性灰 */
+const FALLBACK_TEXT_COLOR = 'rgb(140, 140, 140)'
+
 const themeRevision = shallowRef(0)
 const colorCache = new Map<string, string>()
 
@@ -104,4 +107,20 @@ export function createChartPalette(): string[] {
     })
   })
   return palette
+}
+
+/**
+ * 解析任意语义 CSS token（如 `--text-primary`）为 rgb()。
+ *
+ * 用于「不属于数据系列」的图表元素：合计线、坐标轴、网格线、提示框文字。
+ * 与色板同一条链路（Canvas 归一 → CSSOM 探针），但 token 名与主题都由调用方指定，
+ * 因此不能缓存——同一模块里混用两组 token 名时 Map 会串味。
+ */
+export function resolveSemanticColor(tokenName: string, fallback = FALLBACK_TEXT_COLOR): string {
+  void themeRevision.value
+  if (typeof window === 'undefined' || typeof document === 'undefined') return fallback
+
+  const raw = window.getComputedStyle(document.documentElement).getPropertyValue(tokenName).trim()
+  if (!raw) return fallback
+  return cssColorToRgb(raw, fallback)
 }

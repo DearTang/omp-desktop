@@ -35,6 +35,7 @@ import {
   activeDates,
   cacheHitRate,
   dailyModelSeries,
+  dailyTotals,
   dayKeysBetween,
   durationParts,
   filterByRange,
@@ -49,6 +50,7 @@ import {
   type UsageQuickRange,
 } from '@/utils/usage'
 import { usageRefreshTick } from '@/services/omp/usage-refresh'
+import { resolveSemanticColor } from '@/styles/chart-palette'
 import ECharts from '@/components/ECharts/index.vue'
 import UsageDonut from './UsageDonut.vue'
 import UsageHeatmap from './UsageHeatmap.vue'
@@ -252,6 +254,7 @@ function dayLabel(key: string): string {
  *
  * 与图例不同，零值模型不进列表——区间里没跑过的模型挂在图上只会把当日的真实
  * 构成冲淡；同时保留「当日总计」，一眼能看出这一天有多重。
+ * 日总量线自身也从列表里剔除：标题已经是当日总计，再列一遍是重复信息。
  */
 function trendTooltip(raw: unknown): string {
   const list = (Array.isArray(raw) ? raw : [raw]) as Array<{
@@ -267,7 +270,7 @@ function trendTooltip(raw: unknown): string {
       value: Number(item.value ?? 0),
       marker: String(item.marker ?? ''),
     }))
-    .filter((row) => row.value > 0)
+    .filter((row) => row.value > 0 && row.label !== t('omp.usageDailyTotal'))
     .sort((a, b) => b.value - a.value)
   const day = rangeDates.value[list[0]?.dataIndex ?? 0] ?? ''
   const total = rows.reduce((sum, row) => sum + row.value, 0)
@@ -310,17 +313,33 @@ const trendOption = computed(() => {
       type: 'value',
       axisLabel: { fontSize: 10, formatter: (value: number) => formatTokenCount(value) },
     },
-    series: series.map((item) => ({
-      name: modelLabel(item.model),
-      type: 'line',
-      smooth: true,
-      showSymbol: singleDay,
-      symbolSize: singleDay ? 9 : 4,
-      sampling: 'lttb',
-      lineStyle: { width: 2 },
-      emphasis: { focus: 'series' },
-      data: item.data,
-    })),
+    series: [
+      ...series.map((item) => ({
+        name: modelLabel(item.model),
+        type: 'line',
+        smooth: true,
+        showSymbol: singleDay,
+        symbolSize: singleDay ? 9 : 4,
+        sampling: 'lttb',
+        lineStyle: { width: 2 },
+        emphasis: { focus: 'series' },
+        data: item.data,
+      })),
+      // 日总量线：压在最上层（总量 >= 任一模型分量），回答「这一天总共烧了多少」
+      {
+        name: t('omp.usageDailyTotal'),
+        type: 'line',
+        smooth: false,
+        showSymbol: singleDay,
+        symbolSize: singleDay ? 9 : 4,
+        sampling: 'lttb',
+        z: 10,
+        lineStyle: { width: 2, color: resolveSemanticColor('--text-primary') },
+        itemStyle: { color: resolveSemanticColor('--text-primary') },
+        emphasis: { focus: 'series' },
+        data: dailyTotals(rangeBuckets.value, dates),
+      },
+    ],
   }
 })
 </script>

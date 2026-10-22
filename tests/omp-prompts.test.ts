@@ -160,7 +160,23 @@ describe('项目级提示词', () => {
     expect(resolvedPrompts(store.$state, 'dev').some((item) => item.id === id)).toBe(false)
   })
 
-  it('项目作用域的排序候选 = 全局部分 + 该项目项目级条目', () => {
+  it('项目级提示词默认排在该项目输入区的最前', () => {
+    const store = useOmpPromptsStore()
+    store.addEntry('global', { icon: 'ChatLineRound', label: '继续', prompt: '接着说' })
+    const scope = projectScopeOf('/repo/a')
+    store.addEntry(scope, { icon: 'ChatLineRound', label: 'A 的话术', prompt: 'a' })
+    const projectId = store.byProject[scope][0].id
+
+    // 默认顺序（未拖过 sessionOrder）：项目自定义在最前，其后才是全局内置 / 自定义
+    const list = resolvedPrompts(store.$state, 'dev', '/repo/a')
+    expect(list[0].id).toBe(projectId)
+    // 新建任务态（welcome）同样：项目级 → 全局内置 → 全局自定义
+    expect(globalResolvedPrompts(store.$state, '/repo/a')[0].id).toBe(projectId)
+    // 别的项目看不到它，顺序回到全局内置打头
+    expect(resolvedPrompts(store.$state, 'dev', '/repo/b')[0].id).toBe('common-assist')
+  })
+
+  it('项目作用域的排序候选 = 该项目项目级条目 + 全局部分', () => {
     const store = useOmpPromptsStore()
     store.addEntry('global', { icon: 'ChatLineRound', label: '继续', prompt: '接着说' })
     const scope = projectScopeOf('/repo/a')
@@ -168,9 +184,9 @@ describe('项目级提示词', () => {
     const globalId = store.global[0].id
     const projectId = store.byProject[scope][0].id
 
+    // 候选集顺序与输入区默认顺序一致：项目级 → 全局内置 → 全局自定义
     const candidates = sortCandidatesOf(store.$state, scope, '/repo/a').map((item) => item.id)
-    // 默认顺序：全局内置 → 全局自定义 → 项目级
-    expect(candidates).toEqual(['common-assist', globalId, projectId])
+    expect(candidates).toEqual([projectId, 'common-assist', globalId])
     // 换项目的候选集不含对方的项目级条目
     expect(sortCandidatesOf(store.$state, projectScopeOf('/repo/b'), '/repo/b').map((item) => item.id)).not.toContain(projectId)
   })

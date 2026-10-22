@@ -178,6 +178,17 @@ export function setApprovalOverlay(tabId: string, mode: string): Promise<void> {
   return invokeCommand('set_approval_overlay', { tabId, mode })
 }
 
+/**
+ * 计划待确认闸门（会话态）：关掉/恢复引擎的 todo 自动续跑提醒。
+ *
+ * pending=true 写 `todo.reminders: false`，false 恢复 true。与审批档位共用同一份
+ * overlay 文件（Rust 端读-改-写，另外两个键原样保留），omp 的 watcher 热重载，
+ * 不需要重启会话。会话没起来时报错（overlay 不存在），不静默成功。
+ */
+export function setPlanPending(tabId: string, pending: boolean): Promise<void> {
+  return invokeCommand('set_plan_pending', { tabId, pending })
+}
+
 export function startPty(options: PtyStartOptions): Promise<void> {
   return invokeCommand('pty_start', { ...options })
 }
@@ -227,6 +238,23 @@ export function saveTranscriptOutput(toolName: string, text: string): Promise<Sa
 /** 回收站彻底删除：删除 agent sessions 目录内的会话文件（Rust 端做目录边界校验） */
 export function deleteSessions(files: string[]): Promise<number> {
   return invokeCommand<number>('delete_sessions', { files })
+}
+
+/**
+ * 被侧栏折叠掉的会话副本（同一会话的第 2..n 个文件，omp `--resume` 每次 fork 一个）。
+ *
+ * 侧栏按家族去重后不展示它们，但文件仍在磁盘上；这个列表让用户在回收站
+ * 里看见并批量清理。`keptFile` 指向家族里保留的那条，UI 据此标注「与哪条重复」。
+ */
+export interface SessionDuplicate {
+  session: SessionMeta
+  keptFile: string
+  keptId: string
+}
+
+/** 列出被折叠的会话副本（回收站「重复副本」分区数据源） */
+export function listSessionDuplicates(limit = 500): Promise<SessionDuplicate[]> {
+  return invokeCommand<SessionDuplicate[]>('list_session_duplicates', { limit })
 }
 
 /**

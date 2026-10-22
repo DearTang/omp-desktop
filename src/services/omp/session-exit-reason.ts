@@ -88,6 +88,40 @@ export function pickRetryModel(input: {
   return pending || input.fallback || input.recorded
 }
 
+/**
+ * 启动失败后的回退决策。
+ *
+ * 三种回退各自独立、各只该触发一次；「能不能触发」看的是**本次打开链**已经用过哪些
+ * ——不是 taskId：按 taskId 永久记会让同一会话第二次被打开时不再尝试回退，
+ * 模型还原失败就此变成死路（实测：重开 01a162e5 始终 exit 1，而显式 --model
+ * 同款立刻就能起）。链内记账则防住无限重启。
+ */
+export type SessionFallbackKind = 'model' | 'session-model' | 'resume'
+
+/**
+ * 这次启动失败该走哪个回退；null 表示没有可用回退（直接报错给用户）。
+ *
+ * `tried` 是本次打开链已用过的回退。`usableRecorded` 是 stderr 里报出来的那个模型
+ * 经目录校验后确实可用（见 restoreFailedModel 的说明：不能只靠正则）。
+ */
+export function pickSessionFallback(input: {
+  reason: OmpExitReasonKind | null
+  /** 链内已用过的回退 */
+  tried: ReadonlySet<SessionFallbackKind>
+  /** 全局默认模型（空 = 没有可回退的默认模型） */
+  fallbackModel: string
+  /** stderr 里报出来的模型，经目录校验后确实存在 */
+  usableRecorded: string
+}): SessionFallbackKind | null {
+  if (input.reason === 'model-not-found') return input.tried.has('model') ? null : 'model'
+  if (input.reason === 'session-model-missing') {
+    if (input.tried.has('session-model')) return null
+    return input.fallbackModel || input.usableRecorded ? 'session-model' : null
+  }
+  if (input.reason === 'session-not-found') return input.tried.has('resume') ? null : 'resume'
+  return null
+}
+
 /** Bun 打在出错位置的源码帧：`<行号> | <源码原文>`。 */
 const SOURCE_FRAME = /^\d+\s*\|/
 

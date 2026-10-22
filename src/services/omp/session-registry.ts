@@ -7,6 +7,7 @@
  */
 import { computed, ref, shallowRef } from 'vue'
 import type { OmpSession } from './rpc-client'
+import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { getRunRecord, isExpired, clearRunningRecord, isFailureHandled, markFailureHandled } from './session-run-log'
 import { findPendingPlanId } from './turn-stats'
 import type { TodoPhaseView } from './transcript'
@@ -43,7 +44,7 @@ export function takeStashedTodos(sessionId: string): TodoPhaseView[] | undefined
 }
 
 /**
- * 最多保留的 live OmpSession runtime；超出后把最旧 runtime 降级为 snapshot。
+ * 同时保留的 live OmpSession runtime 默认上限；超出后把最旧 runtime 降级为 snapshot。
  *
  * 4 而不是 8：每个 runtime 是**一整棵**进程树（bun + 整套 MCP + 各自的索引进程），
  * 实测单棵 0.3–4.3 GB（重 MCP 拉满时），开满就吃掉好几 GB。超出部分降级为
@@ -54,18 +55,40 @@ export function takeStashedTodos(sessionId: string): TodoPhaseView[] | undefined
  * ——每会话一棵自己的进程树，各自 spawn 各自的 MCP），但**正在跑的会话一个都不能
  * 砍**，所以这个上界只约束「跑完之后还赖着不走的会话」。
  *
- * 只影响「同时开超过 4 个会话」：多出来的那个降级为 snapshot（进程结束、记录
+ * 只影响「同时开的会话数超过上限」：多出来的那个降级为 snapshot（进程结束、记录
  * 保留），切回时几秒重建。用户主动开的会话不会被踢——LRU 排除当前标签，
  * 且空闲会话还有「空闲自动退出」之外的显式释放入口（页脚扫帚）。
  *
  * 回收只动**空闲**会话（见 enforceLiveLimit）：正在跑的回合被降级等于腰斩它。
  * 全都忙时宁可暂时超限，等空闲回收扫描在忙→闲的边沿重新收敛。
+ *
+ * 界面可调（设置 → 会话管理「存活会话数上限」，默认 4），真值经 liveSessionLimit()
+ * 读取；取不到 store（测试替身 / 早期启动）时回落本常量。
  */
 export const MAX_LIVE_SESSIONS = 4
+/** 存活会话上限的下界：1 等于禁用后台会话，与「多开会话」的产品形态矛盾 */
+export const MAX_LIVE_SESSIONS_MIN = 2
 /** 最多保留的已退出 transcript snapshot；超过后按 LRU 回收最旧 snapshot。 */
 export const MAX_SESSION_SNAPSHOTS = 32
 /** 语义更明确的别名，供调用方/测试引用而不改变原有 API。 */
 export const MAX_LIVE_SESSION_RUNTIMES = MAX_LIVE_SESSIONS
+
+/**
+ * 当前生效的存活会话上限：设置里的值（受下界约束），异常时回落 MAX_LIVE_SESSIONS。
+ *
+ * 每次调用都读 store 而不是缓存：用户改设置要立刻生效，而 registerSession 与
+ * enforceLiveLimit 都是同步路径，缓存只会引入「改了不生效」的第二套状态。
+ */
+export function liveSessionLimit(): number {
+  try {
+    const settings = useOmpSettingsStore()
+    const value = Math.round(settings.maxLiveSessions)
+    return Number.isFinite(value) ? Math.max(MAX_LIVE_SESSIONS_MIN, value) : MAX_LIVE_SESSIONS
+  } catch {
+    // 无活跃 Pinia（测试替身 / 早于 app.use(pinia) 的调用）：用默认值
+    return MAX_LIVE_SESSIONS
+  }
+}
 
 const liveSessions = new Map<string, OmpSession>()
 const sessionSnapshots = new Map<string, OmpSession>()
@@ -155,7 +178,7 @@ function moveToSnapshot(session: OmpSession): void {
  * 导出：空闲回收扫描（useAutoCompact）在会话忙→闲时重新调用它收敛上限。
  */
 export function enforceLiveLimit(exclude?: OmpSession): void {
-  while (liveSessions.size > MAX_LIVE_SESSIONS) {
+  while (liveSessions.size > liveSessionLimit()) {
     let candidate: [string, OmpSession] | undefined
     for (const entry of liveSessions) {
       if (entry[1] === exclude) continue

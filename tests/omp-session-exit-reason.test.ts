@@ -5,6 +5,7 @@ import {
   fallbackExitDetail,
   firstLine,
   pickRetryModel,
+  pickSessionFallback,
   restoreFailedModel,
 } from '@/services/omp/session-exit-reason'
 import { stdinDisconnectNotice } from '@/services/omp/omp-compat'
@@ -173,6 +174,49 @@ describe('pickRetryModel', () => {
   it('三者全空：返回空串（调用方据此提示用户去设置里挑模型）', () => {
     expect(pickRetryModel({ fallback: '', recorded: '' })).toBe('')
     expect(pickRetryModel({ pendingModel: 'a/b', fallback: '', recorded: '' })).toBe('a/b')
+  })
+})
+
+describe('pickSessionFallback', () => {
+  const base = { fallbackModel: 'zhipu/glm-5.3', usableRecorded: 'stepFun/step-5-preview' }
+
+  it('按失败原因选对应回退', () => {
+    expect(pickSessionFallback({ ...base, reason: 'model-not-found', tried: new Set() })).toBe('model')
+    expect(pickSessionFallback({ ...base, reason: 'session-model-missing', tried: new Set() })).toBe('session-model')
+    expect(pickSessionFallback({ ...base, reason: 'session-not-found', tried: new Set() })).toBe('resume')
+  })
+
+  it('链内已用过的回退不再触发（防无限重启）', () => {
+    expect(pickSessionFallback({ ...base, reason: 'model-not-found', tried: new Set(['model']) })).toBeNull()
+    expect(pickSessionFallback({ ...base, reason: 'session-model-missing', tried: new Set(['session-model']) })).toBeNull()
+    expect(pickSessionFallback({ ...base, reason: 'session-not-found', tried: new Set(['resume']) })).toBeNull()
+  })
+
+  it('会话模型没能还原又没有可回退的模型：不重试（让用户去设置里挑）', () => {
+    expect(
+      pickSessionFallback({
+        reason: 'session-model-missing',
+        tried: new Set(),
+        fallbackModel: '',
+        usableRecorded: '',
+      }),
+    ).toBeNull()
+  })
+
+  it('没有默认模型但 stderr 里那个模型可用：照样重试（omp 自己认它）', () => {
+    expect(
+      pickSessionFallback({
+        reason: 'session-model-missing',
+        tried: new Set(),
+        fallbackModel: '',
+        usableRecorded: 'stepFun/step-5-preview',
+      }),
+    ).toBe('session-model')
+  })
+
+  it('未识别的失败原因没有回退（直接报错给用户）', () => {
+    expect(pickSessionFallback({ ...base, reason: null, tried: new Set() })).toBeNull()
+    expect(pickSessionFallback({ ...base, reason: 'stdin-disconnected', tried: new Set() })).toBeNull()
   })
 })
 

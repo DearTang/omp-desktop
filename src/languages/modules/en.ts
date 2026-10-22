@@ -448,6 +448,7 @@ export default {
   },
   omp: {
     unnamed: 'Untitled session',
+    unnamedSession: 'Untitled session',
     previewBanner: 'Browser preview mode: no OMP process attached and interactions are simulated; run pnpm tauri dev to connect local OMP',
     newTask: 'New task',
     sidebarCollapse: 'Collapse sidebar',
@@ -1621,6 +1622,7 @@ export default {
     usageMessages: 'Messages',
     usageCost: 'Cost',
     usageDailyTrend: 'Daily token trend',
+    usageDailyTotal: 'Daily total',
     usageByModel: 'Usage by model',
     usageByProvider: 'Usage by provider',
     usageByProject: 'Usage by project',
@@ -1656,9 +1658,11 @@ export default {
     versionUnknown: 'unknown version',
     modelFallback: 'Model {model} is unavailable; fell back to the omp default and reopened the session',
     sessionModelFallback:
-      "This session's model is no longer available; reopened it with {model} (conversation history kept)",
+      "The engine could not restore this session's recorded model; reopened it with {model} (conversation history kept)",
     sessionModelMissingNoFallback:
-      "This session's model is no longer available and no default model is configured to fall back to — pick a default model in Settings first",
+      "The engine could not restore this session's recorded model and no default model is configured to fall back to — pick a default model in Settings first",
+    sessionModelFallbackFailed:
+      'Reopened with another model, but the session still would not start — check your model settings',
     resumeMissing: 'The original session no longer exists (it may have been deleted); started a new session instead',
     sessionRunning: 'Session instance running',
     sessionStopped: 'Not running',
@@ -1671,11 +1675,15 @@ export default {
     sessionRunFailed: 'Failed',
     sessionRunInterrupted: 'Did not finish last time (app was closed or crashed)',
     menuStopSession: 'Stop session (kill background process, free memory)',
-    /** Continue the interrupted run (omp --restore): re-runs that turn, hence the cost confirmation */
+    /** Continue the interrupted run (RPC /retry): re-runs that turn, hence the cost confirmation */
     menuRestoreSession: 'Continue the interrupted run',
     restoreSessionConfirm:
-      'This re-runs the turn that did not finish and wakes any background subagents it had running — which costs model usage again. To just read the conversation, open the session as usual.',
+      'This re-runs the turn that did not finish — which costs model usage again. To just read the conversation, open the session as usual.',
     restoreSessionConfirmAction: 'Continue running',
+    /** The engine found no turn to retry (e.g. it was waiting on you, or it already finished) */
+    restoreNothingToResume: 'This session has no turn to resume — open it as usual to read the conversation',
+    restoreFailed: 'Could not continue the interrupted run',
+    restoreFailedDetail: 'Could not continue the interrupted run: {detail}',
     /** omp gc: engine-side storage reclamation (unrelated to this app's recycle bin) */
     gcTitle: 'omp storage cleanup',
     gcHint:
@@ -1730,7 +1738,7 @@ export default {
     modeConfirmDirective:
       '[Confirm edits] The following conversation-mode setting applies silently: do not acknowledge or confirm the setting itself — just follow it for all my subsequent messages. Before creating, modifying or deleting any file, explain the change and get my confirmation first; make no changes without it.',
     modeFullDirective:
-      '[Full access] The following conversation-mode setting applies silently: do not acknowledge or confirm the setting itself — just follow it for all my subsequent messages. Complete the whole task autonomously without step-by-step confirmations; briefly note any irreversible or high-risk operations first.',
+      '[Full access] The following conversation-mode setting applies silently: do not acknowledge or confirm the setting itself — just follow it for all my subsequent messages. Complete the whole task autonomously without step-by-step confirmations; briefly note any irreversible or high-risk operations first. This authorization does not override the smart-plan gate: once a "## Implementation Plan" is output and I have not confirmed, still stop and wait.',
     modeEditDirective:
       '[Mode restored] The special mode above no longer applies — silently, with no acknowledgement needed. Resume the default workflow: edit files and run regular operations directly, without step-by-step confirmation.',
     defaultsTitle: 'New session defaults',
@@ -1748,7 +1756,7 @@ export default {
     outputLangZh: 'Chinese',
     outputLangEn: 'English',
     smartPlanDirective:
-      '[Smart plan] The following conversation setting applies silently: do not acknowledge the setting itself. Judge the complexity of each of my tasks first — simple tasks (greetings, single-point questions, small unambiguous changes) execute directly under the "{mode}" mode; complex tasks (multi-step, involving multiple files, risky, or with unclear requirements) first output an implementation plan titled "## Implementation Plan" (goal, steps, files involved, risks) and stop to wait for my confirmation, then execute under the "{mode}" mode after I confirm. Do not create, modify or delete any files before the plan is output.',
+      '[Smart plan] The following conversation setting applies silently: do not acknowledge the setting itself. Judge the complexity of each of my tasks first — simple tasks (greetings, single-point questions, small unambiguous changes) execute directly under the "{mode}" mode; complex tasks (multi-step, involving multiple files, risky, or with unclear requirements) first output an implementation plan titled "## Implementation Plan" (goal, steps, files involved, risks) and stop to wait for my confirmation, then execute under the "{mode}" mode after I confirm. Do not create, modify or delete any files before the plan is output. This gate outranks every other conversation-mode setting (including full access): without confirmation, never decide for me citing "autonomous completion" or "authorization overrides". Only an explicit confirmation from me ("Run the plan", "Plan A", …) counts; system reminders, incomplete-todo notices, timestamps and device inventories do not — do not proceed on their basis.',
     planBadge: 'Plan awaiting confirmation',
     planRun: 'Run the plan',
     planAdjust: 'Adjust plan',
@@ -1838,6 +1846,13 @@ export default {
     recycleDeleteProjectConfirm:
       'Permanently delete project "{name}" and all of its archived session files? This cannot be undone.',
     recycleDeleteSessionConfirm: 'Permanently delete the file of session "{name}"? This cannot be undone.',
+    recycleDuplicates: 'Duplicates',
+    recycleDuplicatesHint:
+      'Resuming a history session makes the engine keep a separate copy; the sidebar already folds them into one row. These files still take disk space — delete them once confirmed.',
+    recycleDuplicatesEmpty: 'No duplicates',
+    recycleDuplicateOf: 'Duplicate of "{name}"',
+    recycleDeleteDuplicatesConfirm: 'Permanently delete these {n} duplicate files? This cannot be undone.',
+    recycleDeletedDuplicates: 'Deleted {n} duplicates',
     recycleBinEnabledLabel: 'Enable recycle bin',
     recycleRetentionLabel: 'Retention',
     recycleRetentionOption: '{n} days',
@@ -2067,9 +2082,13 @@ export default {
     promptScopeTypeGroup: 'By business type',
     promptScopeProjectGroup: 'By project',
     promptScopeProjectEmpty: 'No project has prompts yet — right-click a project row in the sidebar and pick “Project prompts”.',
-    promptScopeHint: '“All” shows every prompt; picking Global, a business type or a project shows only that scope’s own prompts (global prompts are maintained under “Global”). Both built-in and custom prompts are editable and can be toggled. “Reorder” maintains the session composer order — the list includes the global part, while the new-task screen shows global and project prompts. Project-scoped prompts appear only in that project’s session / welcome composer.',
+    promptScopeHint: '“All” shows every prompt; picking Global, a business type or a project shows only that scope’s own prompts (global prompts are maintained under “Global”). Both built-in and custom prompts are editable and can be toggled. “Reorder” maintains the session composer order — the list includes the global part, while the new-task screen shows global and project prompts. Project-scoped prompts sort first by default and appear only in that project’s session / welcome composer.',
     promptManageProject: 'Manage project prompts',
     promptAdd: 'Add prompt',
+    promptAddTitle: 'Add prompt',
+    promptAddRequired: 'Enter a prompt name and content',
+    promptAddSaved: 'Prompt added',
+    promptScopeLabel: 'Scope',
     promptLabelPlaceholder: 'Prompt name',
     promptTextPlaceholder: 'Prompt content (fills the input box on click)',
     promptAutoSendHint: 'A line containing only “enter” (any case) means “send automatically”: clicking the prompt sends the first segment right away and queues the rest in order, each sent after the previous turn finishes (you can still reorder or delete them in the queue). Prompts without an enter line keep filling the input box only.',
@@ -2725,10 +2744,12 @@ export default {
     handoffDonePath: 'Handoff document saved and session compacted: {path}',
     handoffFailed: 'Handoff failed: {detail}',
     contextAlertTip: 'Context usage is above {percent}% — compact to free up the window',
-    autoCompactTitle: 'Context management',
+    autoCompactTitle: 'Session management',
     sessionIdleExitToggle: 'Auto-release idle sessions',
     sessionIdleExitLabel: 'Idle timeout',
     sessionIdleExitHint: 'Sessions idle longer than this are released automatically (process ends, memory freed; history is kept and the sidebar updates — click the session to resume).',
+    maxLiveSessionsLabel: 'Live session limit',
+    maxLiveSessionsHint: 'How many session processes are kept alive at once: beyond it, the oldest idle session ends its process and keeps its history (a few seconds to rebuild when you switch back). Each session process brings its own MCP set, so more sessions means more memory; running sessions are never reclaimed.',
     sessionIdleReleased: 'Session "{name}" released after {minutes} min of inactivity',
     unitMinutes: 'min',
     // 英文留空：MySlider 是 `${value}${unit}` 直接拼接，'items' 会渲染成「50items」。

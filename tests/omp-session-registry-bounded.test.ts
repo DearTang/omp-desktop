@@ -1,13 +1,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { reactive } from 'vue'
+import { createPinia, setActivePinia } from 'pinia'
 import { createTranscriptState, type TranscriptState } from '@/services/omp/transcript'
 import type { OmpSession } from '@/services/omp/rpc-client'
+import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import {
   MAX_LIVE_SESSIONS,
+  MAX_LIVE_SESSIONS_MIN,
   MAX_SESSION_SNAPSHOTS,
   allSessions,
   disposeAllSessions,
   getSession,
+  liveSessionLimit,
   registerSession,
   sessionRegistryCounts,
   setUiCarrierPreferred,
@@ -55,6 +59,7 @@ function fakeSession(tabId: string, text: string): FakeSession {
 
 afterEach(() => {
   disposeAllSessions()
+  setActivePinia(createPinia())
 })
 
 describe('会话注册表 runtime 边界', () => {
@@ -129,5 +134,42 @@ describe('会话注册表 runtime 边界', () => {
     expect(sessionRegistryCounts().snapshots).toBeLessThanOrEqual(MAX_SESSION_SNAPSHOTS)
     expect(getSession('snapshot-7')?.state.messages[0]?.text).toBe('历史 7')
     expect(getSession('snapshot-39')?.state.messages[0]?.text).toBe('历史 39')
+  })
+})
+
+describe('存活会话上限可配（设置 → 会话管理，默认 4）', () => {
+  it('默认值就是 4', () => {
+    setActivePinia(createPinia())
+    expect(useOmpSettingsStore().maxLiveSessions).toBe(MAX_LIVE_SESSIONS)
+    expect(liveSessionLimit()).toBe(MAX_LIVE_SESSIONS)
+  })
+
+  it('设置里的值即时生效：调大就多留，调小立刻回收', () => {
+    setActivePinia(createPinia())
+    const settings = useOmpSettingsStore()
+    settings.maxLiveSessions = 6
+    const many = Array.from({ length: 8 }, (_, index) => fakeSession(`grow-${index}`, `会话 ${index}`))
+    for (const item of many) registerSession(item.session)
+    expect(sessionRegistryCounts().live).toBe(6)
+
+    settings.maxLiveSessions = 2
+    registerSession(fakeSession('shrink', '触发收敛').session)
+    expect(sessionRegistryCounts().live).toBeLessThanOrEqual(2)
+    // 记录没丢：被回收的会话仍可回看
+    expect(getSession('grow-0')?.state.messages[0]?.text).toBe('会话 0')
+  })
+
+  it('低于下界时钳到下界（1 = 禁用后台会话，与产品形态矛盾）', () => {
+    setActivePinia(createPinia())
+    const settings = useOmpSettingsStore()
+    settings.maxLiveSessions = 1
+    expect(liveSessionLimit()).toBe(MAX_LIVE_SESSIONS_MIN)
+    settings.maxLiveSessions = 0
+    expect(liveSessionLimit()).toBe(MAX_LIVE_SESSIONS_MIN)
+  })
+
+  it('取不到设置 store 时回落默认值（早于 app.use(pinia) 的调用）', () => {
+    setActivePinia(null as unknown as ReturnType<typeof createPinia>)
+    expect(liveSessionLimit()).toBe(MAX_LIVE_SESSIONS)
   })
 })

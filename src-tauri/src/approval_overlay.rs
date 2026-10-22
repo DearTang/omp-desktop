@@ -134,9 +134,22 @@ pub(crate) fn normalize_mode(mode: &str) -> String {
 
 /// 写入某会话的 overlay，返回文件路径。
 ///
-/// overlay 承载**两类**会话级设置：
+/// overlay 承载**三类**会话级设置：
 /// - `tools.approvalMode`：引擎级审批档位（always-ask | write | yolo）。
 /// - `memory.backend: off`：关掉记忆子系统的**唯一正确**方式。
+/// - `todo.reminders: false`：计划待确认期间掐掉引擎的 todo 自动续跑提醒。
+///
+/// **为什么计划待确认要掐 todo 提醒**：`TodoTracker#checkCompletion` 在回合收尾时
+/// 若发现未完成的 todo，会往会话追加一条 developer 消息
+/// 「You stopped with N incomplete todo item(s)…」并 `scheduleAgentContinue` 自动
+/// 接着跑。那条消息在 RPC 宿主里的观感与「用户要求继续」无法区分——2026-10-22 的
+/// 事故正是模型据此在「## 实施计划」门口自行拍板执行。`todo.reminders` 是引擎的
+/// 正规设置项（`tools/settings.ts`，默认 true），走 overlay 即可按会话关掉它，
+/// 不必改引擎。
+///
+/// 这个键只由 `set_plan_pending`（会话态热切换）写：启动路径一律传 false——
+/// 计划是在会话跑起来之后才由模型产出的，起步时无从预知（历史会话要等消息加载完
+/// 才知道末尾挂没挂计划，而那个窗口里没有回合在跑，引擎的提醒也发不出来）。
 ///
 /// **为什么记忆禁用不走 `--tools` 白名单**（这是本仓库实测踩过的坑）：
 /// `--tools` 里只要出现一个**该会话没注册**的名字，omp 就启动即退（exit 2）：
@@ -162,6 +175,7 @@ pub(crate) fn write(
     tab_id: &str,
     mode: Option<&str>,
     memory_off: bool,
+    plan_pending: bool,
 ) -> Result<PathBuf, String> {
     if let Some(mode) = mode {
         if !is_valid_mode(mode) {
@@ -169,18 +183,24 @@ pub(crate) fn write(
         }
     }
     let path = overlay_path(app, tab_id)?;
-    crate::file_storage::atomic_write(&path, render_overlay(mode, memory_off).as_bytes())?;
+    crate::file_storage::atomic_write(
+        &path,
+        render_overlay(mode, memory_off, plan_pending).as_bytes(),
+    )?;
     Ok(path)
 }
 
 /// 渲染 overlay 的 YAML 内容。
 ///
-/// 键顺序固定（tools → memory）：两个键都写时 YAML 是两个顶层映射，顺序无关，
-/// 但固定顺序让测试与人工排查都能一眼对上。
-pub(crate) fn render_overlay(mode: Option<&str>, memory_off: bool) -> String {
+/// 键顺序固定（tools → todo → memory）：多个顶层映射顺序无关，但固定顺序让测试
+/// 与人工排查都能一眼对上。
+pub(crate) fn render_overlay(mode: Option<&str>, memory_off: bool, plan_pending: bool) -> String {
     let mut yaml = String::new();
     if let Some(mode) = mode {
         yaml.push_str(&format!("tools:\n  approvalMode: {mode}\n"));
+    }
+    if plan_pending {
+        yaml.push_str("todo:\n  reminders: false\n");
     }
     if memory_off {
         yaml.push_str("memory:\n  backend: off\n");
@@ -293,12 +313,46 @@ pub async fn set_approval_overlay(
         let memory_off = memory_off_in_file(&path);
         crate::file_storage::atomic_write(
             &path,
-            render_overlay(Some(&normalized), memory_off).as_bytes(),
+            render_overlay(Some(&normalized), memory_off, plan_pending_in_file(&path)).as_bytes(),
         )
         .map_err(|error| format!("写入审批档位失败：{error}"))
     })
     .await
     .map_err(|error| format!("审批档位写入任务异常：{error}"))?
+}
+
+/// 计划待确认闸门（前端会话态）：会话以「## 实施计划」待确认起步时把引擎的
+/// todo 自动续跑提醒关掉，用户批准（「按计划执行」/ 自己回复）后再打开。
+///
+/// 与 `set_approval_overlay` 同一把按 tab 的锁、同一种「读-改-写」：两类键
+/// （approvalMode / memory / todo）共用一份 overlay，单独写任一类都会把另外
+/// 两类悄悄抹掉。omp 对 overlay 目录挂了 watcher（200ms debounce），改完即生效，
+/// 不需要重启会话——这正是它能在「模型刚出完计划」与「用户点批准」之间切的原因。
+#[tauri::command]
+pub async fn set_plan_pending(
+    app: tauri::AppHandle,
+    tab_id: String,
+    pending: bool,
+) -> Result<(), String> {
+    let lock = lock_handle(&tab_id);
+    tauri::async_runtime::spawn_blocking(move || {
+        // 句柄先于 guard 声明（move 进闭包），guard 才不会提前释放
+        let _guard = lock.lock_ignore_poison();
+        let dir = overlay_dir(&app)?;
+        let path = dir.join(format!("{}.yml", safe_tab_id(&tab_id)));
+        if !path.is_file() {
+            return Err(format!("会话 {tab_id} 没有运行中的配置 overlay"));
+        }
+        let memory_off = memory_off_in_file(&path);
+        let mode = approval_mode_in_file(&path);
+        crate::file_storage::atomic_write(
+            &path,
+            render_overlay(mode.as_deref(), memory_off, pending).as_bytes(),
+        )
+        .map_err(|error| format!("写入计划待确认状态失败：{error}"))
+    })
+    .await
+    .map_err(|error| format!("计划待确认写入任务异常：{error}"))?
 }
 
 /// 读回 overlay 里「记忆已关」的标记。
@@ -331,6 +385,62 @@ fn memory_off_in_file(path: &std::path::Path) -> bool {
     false
 }
 
+/// 读回 overlay 里的「计划待确认」标记（`todo:` 段下 `reminders: false`）。
+///
+/// 与 `memory_off_in_file` 同一套段解析思路：只认本模块写出的形状，读不出来时
+/// 按 false（提醒开着）处理——最坏结果是引擎又发 todo 续跑提醒，不会让会话起不来。
+fn plan_pending_in_file(path: &std::path::Path) -> bool {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let mut in_todo = false;
+    for line in content.lines() {
+        let trimmed = line.trim_end();
+        if trimmed == "todo:" {
+            in_todo = true;
+            continue;
+        }
+        if in_todo {
+            if !line.starts_with(' ') && !line.starts_with('\t') {
+                return false;
+            }
+            if trimmed.trim_start() == "reminders: false" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 读回 overlay 里的审批档位（`tools:` 段下 `approvalMode: <值>`）。
+///
+/// `set_plan_pending` 重写文件时要原样保留档位：它拿不到 mode 参数（那次调用
+/// 与档位无关），丢掉就会把会话打回 omp 自己的 `config.yml` 档位。
+fn approval_mode_in_file(path: &std::path::Path) -> Option<String> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let mut in_tools = false;
+    for line in content.lines() {
+        let trimmed = line.trim_end();
+        if trimmed == "tools:" {
+            in_tools = true;
+            continue;
+        }
+        if in_tools {
+            if !line.starts_with(' ') && !line.starts_with('\t') {
+                return None;
+            }
+            let entry = trimmed.trim_start();
+            if let Some(value) = entry.strip_prefix("approvalMode:") {
+                let value = value.trim();
+                if is_valid_mode(value) {
+                    return Some(value.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::{is_valid_mode, lock_handle, normalize_mode, render_overlay, safe_tab_id, OverlayLockExt};
@@ -342,7 +452,7 @@ mod tests {
     /// 里共存——热切档重写文件时若漏掉 memory 段，记忆会悄悄复活。
     #[test]
     fn overlay_renders_both_keys() {
-        let both = render_overlay(Some("yolo"), true);
+        let both = render_overlay(Some("yolo"), true, false);
         assert!(both.contains("approvalMode: yolo"), "应有审批档位：{both}");
         assert!(both.contains("backend: off"), "应有记忆禁用：{both}");
         // 两个键是两个顶层映射：tools 段与 memory 段各自独立成段
@@ -350,17 +460,40 @@ mod tests {
         assert!(both.contains("\nmemory:\n"), "memory 段应独立：{both}");
 
         // 只有档位：不该凭空多出 memory 段（overlay 层会盖住用户的全局记忆配置）
-        let only_mode = render_overlay(Some("write"), false);
+        let only_mode = render_overlay(Some("write"), false, false);
         assert!(only_mode.contains("approvalMode: write"));
         assert!(!only_mode.contains("memory:"), "不该写 memory 段：{only_mode}");
 
         // 只有记忆禁用：不该凭空多出 tools 段（会盖住用户自己的审批档位）
-        let only_memory = render_overlay(None, true);
+        let only_memory = render_overlay(None, true, false);
         assert!(only_memory.contains("backend: off"));
         assert!(!only_memory.contains("tools:"), "不该写 tools 段：{only_memory}");
 
         // 全空：overlay 内容为空串（调用方不该在这种情况下建 overlay）
-        assert_eq!(render_overlay(None, false), "");
+        assert_eq!(render_overlay(None, false, false), "");
+    }
+
+    /// 计划待确认键：与档位、记忆禁用三方共存，且单独出现时不带别的段。
+    ///
+    /// 回归背景（2026-10-22 事故）：模型出完「## 实施计划」后收到引擎的
+    /// 「You stopped with N incomplete todo item(s)」developer 提醒，把它当成
+    /// 用户授权继续执行。`todo.reminders: false` 必须在同一份 overlay 里与
+    /// 另外两个键和平共处——任何一个键把另一个挤掉，用户界面就会与引擎实际不符。
+    #[test]
+    fn plan_pending_key_coexists_with_other_keys() {
+        let all = render_overlay(Some("write"), true, true);
+        assert!(all.contains("approvalMode: write"), "档位不该被挤掉：{all}");
+        assert!(all.contains("backend: off"), "记忆禁用不该被挤掉：{all}");
+        assert!(all.contains("todo:\n  reminders: false\n"), "应有计划待确认键：{all}");
+        // 三个顶层段互不粘连：todo 段前后都必须是行首的顶层键
+        assert!(all.contains("\ntodo:\n"), "todo 段应独立成段：{all}");
+        assert!(all.contains("reminders: false\n"), "键值形态应固定：{all}");
+
+        // 只有计划待确认：不带别的段（不覆盖用户的档位与记忆配置）
+        let only_plan = render_overlay(None, false, true);
+        assert_eq!(only_plan, "todo:\n  reminders: false\n");
+        assert!(!only_plan.contains("tools:"), "不该写 tools 段：{only_plan}");
+        assert!(!only_plan.contains("memory:"), "不该写 memory 段：{only_plan}");
     }
 
     /// 校验值与落盘值必须是同一个：原先校验 trim、落盘写原文，带空白的 mode
@@ -468,7 +601,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("omp-overlay-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("建临时目录");
         let path = dir.join("wb-test.yml");
-        std::fs::write(&path, render_overlay(Some("yolo"), true)).expect("写 overlay");
+        std::fs::write(&path, render_overlay(Some("yolo"), true, false)).expect("写 overlay");
 
         assert!(
             super::memory_off_in_file(&path),
@@ -477,14 +610,14 @@ mod tests {
 
         // 模拟热切档：读-改-写后记忆标记仍在
         let memory_off = super::memory_off_in_file(&path);
-        std::fs::write(&path, render_overlay(Some("write"), memory_off)).expect("重写 overlay");
+        std::fs::write(&path, render_overlay(Some("write"), memory_off, false)).expect("重写 overlay");
         assert!(
             super::memory_off_in_file(&path),
             "切档后记忆禁用标记不应丢失"
         );
 
         // 没有记忆段的文件读出来是 false（而不是误判 true）
-        std::fs::write(&path, render_overlay(Some("write"), false)).expect("重写 overlay");
+        std::fs::write(&path, render_overlay(Some("write"), false, false)).expect("重写 overlay");
         assert!(
             !super::memory_off_in_file(&path),
             "没写 memory 段时不应认成禁用"
@@ -492,6 +625,70 @@ mod tests {
 
         // 文件不存在时同样按 false 处理（不能让热切档整体失败）
         assert!(!super::memory_off_in_file(&dir.join("missing.yml")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 计划待确认标记在另外两类键的重写后都必须原样留着。
+    ///
+    /// 事故现场：模型出计划 → 前端把 `todo.reminders` 关掉 → 用户此时切了个对话
+    /// 模式（走 `set_approval_overlay` 重写文件）。若那条路径不读回 todo 段，
+    /// 引擎的自动续跑提醒立刻复活，等于闸门被一次普通切档悄悄拆掉。
+    #[test]
+    fn plan_pending_survives_approval_mode_rewrite() {
+        let dir = std::env::temp_dir().join(format!("omp-overlay-test-plan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let path = dir.join("wb-test.yml");
+        // 起步：档位 + 记忆禁用 + 计划待确认三键齐备
+        std::fs::write(&path, render_overlay(Some("always-ask"), true, true)).expect("写 overlay");
+        assert!(super::plan_pending_in_file(&path), "应认回计划待确认");
+        assert!(super::memory_off_in_file(&path), "记忆禁用应在");
+        assert_eq!(
+            super::approval_mode_in_file(&path).as_deref(),
+            Some("always-ask"),
+            "档位应能读回"
+        );
+
+        // 热切档：读-改-写后 todo 段还在（这正是 set_approval_overlay 的行为）
+        let memory_off = super::memory_off_in_file(&path);
+        let plan_pending = super::plan_pending_in_file(&path);
+        std::fs::write(&path, render_overlay(Some("write"), memory_off, plan_pending))
+            .expect("重写 overlay");
+        assert!(super::plan_pending_in_file(&path), "切档后计划待确认不应丢失");
+        assert!(super::memory_off_in_file(&path), "切档后记忆禁用不应丢失");
+
+        // 批准计划：只翻 todo 段，档位与记忆禁用原样保留
+        let memory_off = super::memory_off_in_file(&path);
+        let mode = super::approval_mode_in_file(&path);
+        std::fs::write(&path, render_overlay(mode.as_deref(), memory_off, false)).expect("重写 overlay");
+        assert!(!super::plan_pending_in_file(&path), "批准后提醒应恢复");
+        assert_eq!(
+            super::approval_mode_in_file(&path).as_deref(),
+            Some("write"),
+            "批准不应改动档位"
+        );
+        assert!(super::memory_off_in_file(&path), "批准不应改动记忆禁用");
+
+        // 段解析的边界：todo 段写成别的值、或段不存在时按 false（提醒开着）
+        std::fs::write(&path, "todo:\n  reminders: true\n").expect("写 overlay");
+        assert!(!super::plan_pending_in_file(&path), "reminders: true 不算待确认");
+        std::fs::write(&path, "tools:\n  approvalMode: write\n").expect("写 overlay");
+        assert!(!super::plan_pending_in_file(&path), "没有 todo 段不算待确认");
+        assert_eq!(
+            super::approval_mode_in_file(&path).as_deref(),
+            Some("write"),
+            "档位段应能单独读回"
+        );
+        assert!(
+            super::approval_mode_in_file(&dir.join("missing.yml")).is_none(),
+            "文件缺失时档位读不出来"
+        );
+        // 段被外部改坏（非法档位值）：按没有档位处理，而不是把坏值写回文件
+        std::fs::write(&path, "tools:\n  approvalMode: yolo!!\n").expect("写 overlay");
+        assert!(
+            super::approval_mode_in_file(&path).is_none(),
+            "非法档位值不该被读回"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

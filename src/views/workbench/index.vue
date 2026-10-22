@@ -10,7 +10,7 @@ import { useLocale } from '@/composables/useLocale'
 import { MyButton, MyDialog, MyDropdown, MyIcon, MyPopover, MySelect, MyTooltip, confirmDialog, notify, toast } from '@/components/MyUI'
 import type { MyDropdownItem, SelectOption } from '@/components/MyUI'
 import ComposerTextarea from './components/ComposerTextarea.vue'
-import { openInApp, pickFolder, gitWorktreeCreate, gitWorktreeRemove } from '@/api/omp/commands'
+import { openInApp, pickFolder, gitWorktreeCreate, gitWorktreeRemove, setPlanPending } from '@/api/omp/commands'
 import { isTauriRuntime } from '@/api/omp/bridge'
 import { requestUsageRefresh } from '@/services/omp/usage-refresh'
 import { fallbackSlashCommands, loadSkillCommands } from '@/services/omp/skill-commands'
@@ -34,7 +34,14 @@ import { CHAT_MODE_APPROVAL_TIER, CHAT_MODE_DOT_COLORS, CHAT_MODE_META, CHAT_MOD
 import { useBusinessTypeLabel } from '@/composables/useBusinessTypeLabel'
 import { effortsOf, thinkingLevelsFor, configuredLevelOf } from '@/services/omp/thinking-levels'
 import { OmpSession } from '@/services/omp/rpc-client'
-import { classifyOmpExit, fallbackExitDetail, pickRetryModel, restoreFailedModel } from '@/services/omp/session-exit-reason'
+import {
+  classifyOmpExit,
+  fallbackExitDetail,
+  pickRetryModel,
+  pickSessionFallback,
+  restoreFailedModel,
+  type SessionFallbackKind,
+} from '@/services/omp/session-exit-reason'
 import { sessionSpawnModelArgs } from '@/services/omp/session-start-args'
 import { findPendingPlanId } from '@/services/omp/turn-stats'
 import {
@@ -132,6 +139,13 @@ interface OpenTask {
   ready: boolean
   /** 新会话：等首条用户消息到达后按内容命名 */
   pendingTitle: boolean
+  /**
+   * 恢复的历史会话标题槽为空（omp 在 rpc 模式下不写标题）：用户在本会话
+   * 发出第一条消息时补一次命名，否则侧栏一直显示「未命名会话 + 日期」。
+   *
+   * 只在**标题确实为空**时置位：omp 自己有名字的会话不得被覆盖。
+   */
+  pendingUnnamedTitle: boolean
 }
 
 interface CreatedSession {
@@ -1001,10 +1015,13 @@ async function autoNameSession(session: OmpSession | null, _taskId: string, rawT
   if (rawText.trimStart().startsWith('/') || !session) return
   // 按 tabId 找任务条目：新建会话的 taskId 会迁成会话文件 id（adoptSessionFileId），按旧 id 找会落空
   const task = openTasks.value.find((item) => item.tabId === session.tabId)
-  if (!task?.pendingTitle) return
+  // 两类待命名：新会话（pendingTitle）与标题槽为空的历史会话（pendingUnnamedTitle）。
+  // 后者是 omp 在 rpc 模式下不生成标题的兜底——用户在这个会话里发第一条消息时补上。
+  if (!task || (!task.pendingTitle && !task.pendingUnnamedTitle)) return
   // 先同步认领标志位再 await：总结要起一次性 omp 会话（冷启动数秒），
   // 期间用户再发消息会重复进入本函数，两路各写一次标题互相覆盖
   task.pendingTitle = false
+  task.pendingUnnamedTitle = false
   const summarized = await nameSessionTitle(rawText, {
     cwd: task.workspace,
     model: settings.resolvedModel,
@@ -1159,15 +1176,6 @@ function startFailedToast(error: unknown): void {
   toast(detail ? t('omp.startFailedDetail', { detail }) : t('omp.startFailed'), { type: 'warning' })
 }
 
-/** 每个任务只自动回退一次，防止反复重启 */
-const modelFallbackTried = new Set<string>()
-
-/** resume 找不到会话只自动重开一次 */
-const resumeFallbackTried = new Set<string>()
-
-/** 会话记录的模型已失效：只回退一次（换成当前默认模型重开），防止反复重启 */
-const sessionModelFallbackTried = new Set<string>()
-
 interface CreateSessionOptions {
   taskId: string
   title: string
@@ -1184,16 +1192,29 @@ interface CreateSessionOptions {
    */
   pendingModel?: string
   /**
-   * 恢复「上次没跑完的工作」：给 omp 下发 `--restore`（等价于 CLI 的
-   * `--restore=<session-id>`，与 `--resume` 同族）。
+   * 恢复「上次没跑完的工作」：会话起来后接着跑上次中断的那一回合。
    *
-   * 与 resume 的区别是它会**接着跑**：上次进程被强杀 / 崩溃时，那一回合的中断点
-   * 与当时在跑的子代理都会被唤醒并继续（`--restore` 的 CLI 语义）。因此：
-   * - 只在用户显式点「继续上次中断的工作」时才带，绝不在普通恢复路径上默认开
+   * **不能下发 `--restore`**：引擎在 `--mode`（含 `--mode rpc`）下硬拒该 flag
+   * （cli/args.ts 的 validateRestoreLaunch：「--restore requires an interactive
+   * terminal (not --print or --mode)」），桌面端每次带它都会启动即退（exit 2）。
+   * 且 RPC 协议没有 restore 命令，`--restore` 的「补记中断收尾 + 唤醒子代理」
+   * 语义在 RPC 下拿不到。
+   *
+   * 桌面端的等价实现是**恢复会话 + 下发 `/retry`**：引擎的 /retry 会剥掉上次
+   * 失败/中止的 assistant 回合并重新发起（实测 agentInvoked=true）。因此：
+   * - 只在用户显式点「继续上次中断的工作」时才发，绝不在普通恢复路径上默认开
    *   （它会重新产生 token 费用）；
    * - 只对恢复历史会话有意义，新会话无历史可续。
    */
   restoreInterrupted?: boolean
+  /**
+   * 本次「打开链」内已经用过的回退（按 kind 去重）。
+   *
+   * 熔断必须**按打开链**而不是按 taskId：按 taskId 永久熔断会让同一会话
+   * 第二次被打开时不再尝试回退——用户看到的模型还原失败就此变成死路
+   * （实测：重开 01a162e5 始终 exit 1，而显式 --model 同款立刻就能起）。
+   */
+  fallbackTried?: Set<SessionFallbackKind>
 }
 
 /** 创建会话（新任务或恢复历史任务） */
@@ -1254,17 +1275,29 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
       stderrTail: stderr.slice(-2000) || null,
     })
 
+    // 启动失败后的回退：三种回退各只触发一次，且**按本次打开链**记账
+    // （不是 taskId：按 taskId 永久记会让同一会话第二次被打开时不再尝试回退，
+    //  模型还原失败就此变成死路——实测重开 01a162e5 始终 exit 1）。
+    const tried = options.fallbackTried ?? new Set<SessionFallbackKind>()
+    const fallbackModel = settings.resolvedModel
+    // stderr 尾部只留 64KB（rpc-client 的 slice）：尾行可能正好切在模型名中间，
+    // `stepFun/step-5-prev` 与完整名形态相同、正则分不出。对照模型目录确认存在
+    // 才用它——目录里没有的名字当 --model 传下去，第二次启动只会以另一种方式失败。
+    const known = new Set(settings.modelCatalog.map((item) => item.selector))
+    const recorded = restoreFailedModel(stderr)
+    const usableRecorded = recorded && (known.size === 0 || known.has(recorded)) ? recorded : ''
+    const fallback = pickSessionFallback({ reason, tried, fallbackModel, usableRecorded })
+
     // 持久化的默认模型失效（omp 升级后模型名变化等）会让 omp 启动即退出：
     // 清掉它并去掉 --model 自动重试一次，会话不必跟着挂掉
-    const model = settings.resolvedModel
-    if (model && !modelFallbackTried.has(options.taskId) && reason === 'model-not-found') {
-      modelFallbackTried.add(options.taskId)
+    if (fallback === 'model' && fallbackModel) {
+      tried.add('model')
       settings.defaultModel = ''
       settings.setActiveSelector('')
-      toast(t('omp.modelFallback', { model }), { type: 'warning' })
+      toast(t('omp.modelFallback', { model: fallbackModel }), { type: 'warning' })
       removeSession(tabId)
       openTasks.value = openTasks.value.filter((item) => item.tabId !== tabId)
-      void createSession(options).catch(() => undefined)
+      void createSession({ ...options, fallbackTried: tried }).catch(() => undefined)
       return
     }
 
@@ -1278,42 +1311,46 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
     // （实测 stepFun/step-5-preview：`--resume <id>` 必退，`--resume <id> --model <同款>` 正常起）。
     // 那时会话文件里记的模型名依然有效，把它从 stderr 里取回显式塞进 --model 即可绕过，
     // 不需要用户先去设置里挑模型。
-    if (options.resumeId && reason === 'session-model-missing') {
-      const fallback = settings.resolvedModel
-      // stderr 尾部只留 64KB（rpc-client 的 slice）：尾行可能正好切在模型名中间，
-      // `stepFun/step-5-prev` 与完整名形态相同、正则分不出。对照模型目录确认存在
-      // 才用它——目录里没有的名字当 --model 传下去，第二次启动只会以另一种方式失败。
-      const known = new Set(settings.modelCatalog.map((item) => item.selector))
-      const recorded = restoreFailedModel(stderr)
-      const usable = recorded && (known.size === 0 || known.has(recorded)) ? recorded : ''
-      if (!fallback && !usable) {
-        toast(t('omp.sessionModelMissingNoFallback'), { type: 'error' })
-        return
-      }
-      if (!sessionModelFallbackTried.has(options.taskId)) {
-        sessionModelFallbackTried.add(options.taskId)
-        // 自动切换登记过待切换模型时优先用它：那是用户明确要求的改写，
-        // 而"会话记录的模型已失效"恰恰说明记录里的值不能用——pending 反而更可能是对的。
-        // 两者都没有才退回全局默认；全局默认也没有时用 stderr 里报出来的那个模型
-        // （omp 自己认它，见上）。选择规则见 pickRetryModel。
-        const retryModel = pickRetryModel({ pendingModel: options.pendingModel, fallback, recorded: usable })
-        toast(t('omp.sessionModelFallback', { model: retryModel }), { type: 'warning' })
-        removeSession(tabId)
-        openTasks.value = openTasks.value.filter((item) => item.tabId !== tabId)
-        void createSession({ ...options, forceModel: retryModel }).catch(() => undefined)
-        return
-      }
+    if (fallback === 'session-model' && options.resumeId) {
+      tried.add('session-model')
+      // 自动切换登记过待切换模型时优先用它：那是用户明确要求的改写，
+      // 而"会话记录的模型已失效"恰恰说明记录里的值不能用——pending 反而更可能是对的。
+      // 两者都没有才退回全局默认；全局默认也没有时用 stderr 里报出来的那个模型
+      // （omp 自己认它，见上）。选择规则见 pickRetryModel。
+      const retryModel = pickRetryModel({
+        pendingModel: options.pendingModel,
+        fallback: fallbackModel,
+        recorded: usableRecorded,
+      })
+      toast(t('omp.sessionModelFallback', { model: retryModel }), { type: 'warning' })
+      removeSession(tabId)
+      openTasks.value = openTasks.value.filter((item) => item.tabId !== tabId)
+      void createSession({ ...options, forceModel: retryModel, fallbackTried: tried }).catch(() => undefined)
+      return
+    }
+
+    // 会话记录的模型没能还原、又没有可回退的模型：说清楚，让用户去设置里挑一个。
+    // 区分两种「没有回退」：从来没得回退（缺默认模型）vs 回退过一次仍然失败
+    // （换过模型了还是起不来）——后者说「缺默认模型」是把用户引向错误的修复动作。
+    if (reason === 'session-model-missing' && !fallback) {
+      toast(
+        tried.has('session-model')
+          ? t('omp.sessionModelFallbackFailed')
+          : t('omp.sessionModelMissingNoFallback'),
+        { type: 'error' },
+      )
+      return
     }
 
     // 历史会话已被删除/移动时 omp 启动即退出（Session "x" not found）：
     // 去掉 --resume 自动重开一次新会话，点击侧栏不再表现为启动报错
-    if (options.resumeId && !resumeFallbackTried.has(options.taskId) && reason === 'session-not-found') {
-      resumeFallbackTried.add(options.taskId)
+    if (fallback === 'resume' && options.resumeId) {
+      tried.add('resume')
       toast(t('omp.resumeMissing'), { type: 'warning' })
       removeSession(tabId)
       openTasks.value = openTasks.value.filter((item) => item.tabId !== tabId)
       // resumeId 清空后已经是全新会话，待切换模型对它没有意义（applyRule 那边也只按 resumeId 匹配）
-      void createSession({ ...options, resumeId: undefined, pendingModel: '' }).catch(() => undefined)
+      void createSession({ ...options, resumeId: undefined, pendingModel: '', fallbackTried: tried }).catch(() => undefined)
       return
     }
 
@@ -1361,6 +1398,9 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
     ready: false,
     // 只有恢复的历史会话才用 omp 里的名称，新会话保留传入的默认名
     pendingTitle: !options.resumeId,
+    // 恢复的会话若标题槽为空（调用方只能给占位名），等用户在本会话发第一条
+    // 消息时补命名；omp 自己有名字的会话不置位，避免覆盖既有标题
+    pendingUnnamedTitle: !!options.resumeId && !options.title.trim(),
   }
   openTasks.value.push(openTask)
 
@@ -1389,11 +1429,6 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
       // 引擎级审批档位：与上面按当前对话模式求的是同一个值（Rust 端写 overlay 并下发 --config）
       approvalMode: spawnApprovalMode,
       // 不传 proxy：Rust 侧按自己的网络代理配置解析（HTTP/HTTPS 透传、SOCKS5 经本地桥）
-      // 继续上次中断的工作：`--restore` 让 omp 接着跑未完成的回合与子代理。
-      // Rust 端只放行 `--` 开头的 flag，这里传裸 flag（不带 id）：会话身份由
-      // 同批的 --resume 决定。与 --resume 互斥不成立（restore 是 resume 的加强版），
-      // 但**只在用户显式点「继续上次中断的工作」时**才带 —— 见 CreateSessionOptions。
-      cliFlags: options.restoreInterrupted && options.resumeId ? ['--restore'] : undefined,
     })
     // start 之后仍要等 omp ready、状态快照和历史分页完成；用户可以先输入，
     // 但所有消息发送会由 OmpSession 统一等待这个 promise，避免历史与新消息交错。
@@ -1402,6 +1437,8 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
         // 恢复的会话用 omp 里的名称覆盖侧栏标题（新会话保持默认名等首条消息）
         const name = session.state.status.sessionName
         if (name && options.resumeId) openTask.title = name
+        // 标题槽为空的会话 omp 也没有名字：占位标题留着，等用户在本会话发
+        // 第一条消息时由 autoNameSession 补命名（pendingUnnamedTitle）
         // 新建会话：把 new-<ts> 临时 taskId 统一成 omp 会话文件 id（见 adoptSessionFileId）
         await adoptSessionFileId(session, openTask, options.taskId)
       }),
@@ -1440,6 +1477,12 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
       }
     })
     void initialLoad.catch(() => undefined)
+    // 继续上次中断的工作：历史与状态都加载完之后再下发 /retry。
+    // 顺序不能反——/retry 要剥掉上次失败/中止的 assistant 回合并重发，
+    // 那回合还在历史里；历史没到位时重试会作用在错误的上下文上。
+    if (options.restoreInterrupted && options.resumeId) {
+      void initialLoad.then(() => continueInterruptedTurn(session)).catch(() => undefined)
+    }
     void session.refreshModels().catch(() => undefined)
     void session.refreshCommands().catch(() => undefined)
     void session.refreshSessionStats().catch(() => undefined)
@@ -1450,6 +1493,29 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
     removeSession(tabId)
     openTasks.value = openTasks.value.filter((item) => item.tabId !== tabId)
     throw error
+  }
+}
+
+/**
+ * 「继续上次中断的工作」：下发 /retry 让引擎接着跑上次没跑完的那一回合。
+ *
+ * 这是 CLI `--restore` 在 RPC 模式下的桌面端等价物（引擎在 --mode 下硬拒 --restore，
+ * 见 CreateSessionOptions.restoreInterrupted）。引擎的 /retry 会剥掉上次失败/中止的
+ * assistant 回合并重新发起（实测 agentInvoked=true）。
+ *
+ * **没有可重试的回合要说清楚，不能静默**：引擎对「尾部不是失败/中止回合」的会话
+ * 返回 agentInvoked=false（例如上次是在等用户回答、或已经跑完了）。这时静默返回
+ * 等于让用户以为在继续，其实什么都没发生——如实告知即可。
+ */
+async function continueInterruptedTurn(session: OmpSession): Promise<void> {
+  try {
+    const started = await session.retryTurn()
+    if (!started) {
+      toast(t('omp.restoreNothingToResume'), { type: 'info' })
+    }
+  } catch (error) {
+    const detail = error instanceof Error ? error.message.trim() : ''
+    toast(detail ? t('omp.restoreFailedDetail', { detail }) : t('omp.restoreFailed'), { type: 'error' })
   }
 }
 
@@ -1525,6 +1591,7 @@ async function restartSession(reasonKey: string): Promise<void> {
   discardSessionUi(task.tabId)
   planLinkPrevMode.delete(task.tabId)
   planLinkSwitching.delete(task.tabId)
+  planGateOpen.delete(task.tabId)
   openTasks.value = openTasks.value.filter((item) => item.tabId !== task.tabId)
   try {
     await createSession({ taskId: sessionId, title: task.title, resumeId: sessionId, workspace: task.workspace })
@@ -1657,7 +1724,7 @@ async function openHistoryTask(meta: SessionMeta) {
     return
   }
   try {
-    await createSession({ taskId: meta.id, title: meta.title || meta.timestamp, resumeId: meta.id, workspace: meta.cwd || settings.activeWorkspace })
+    await createSession({ taskId: meta.id, title: meta.title || t('omp.unnamedSession'), resumeId: meta.id, workspace: meta.cwd || settings.activeWorkspace })
   } catch (error) {
     startFailedToast(error)
     return
@@ -1793,9 +1860,10 @@ function onComposerSent(text: string, context?: ComposerSentContext) {
   // Composer 已做 generation 校验；宿主再核对 task/session 身份，防止旧组件事件污染当前任务。
   if (context && (context.session !== session || context.taskId !== activeTask.value?.taskId || context.sessionId !== session?.tabId)) return
   const task = openTasks.value.find((item) => item.tabId === session?.tabId)
-  if (task?.pendingTitle) {
+  if (task && (task.pendingTitle || task.pendingUnnamedTitle)) {
     // 新会话的首条消息已落盘：此刻扫描必能扫到会话文件（「侧栏 + 新建」路径
-    // 建会话后可能隔很久才发首条消息，spawn 后的三段补刷早已跑完）
+    // 建会话后可能隔很久才发首条消息，spawn 后的三段补刷早已跑完）。
+    // 未命名的历史会话同理：命名写回后要让侧栏尽快看到新标题
     refreshTasksSoon()
   }
   void autoNameSession(context?.session ?? session, context?.taskId ?? activeTask.value?.taskId ?? '', text)
@@ -1891,6 +1959,36 @@ const pendingPlanAwaiting = computed(() => {
   return findPendingPlanId(session.state.messages)
 })
 
+/**
+ * 引擎 todo 续跑提醒的闸门（tabId → 当前是否关着）。
+ *
+ * 与 pendingPlanAwaiting 同步：计划挂在那里等确认时关掉引擎的
+ * 「You stopped with N incomplete todo item(s)」自动续跑提醒，计划被批准
+ * （按钮 / 用户自己回复都算）后恢复。两个方向的写入都失败容忍——写不进去只是
+ * 提醒早晚一步复活，不拦用户操作，下次状态变化会再试。
+ */
+const planGateOpen = new Map<string, boolean>()
+
+watch(pendingPlanAwaiting, (planId) => {
+  const session = activeSession.value
+  if (!session) return
+  // 关着才写：已经是关着的（同一份计划被重新解析、或重复触发）不再下发，
+  // 免得每次消息流抖动都去打一次 Rust
+  if (planId && planGateOpen.get(session.tabId) !== true) {
+    planGateOpen.set(session.tabId, true)
+    void setPlanPending(session.tabId, true).catch((error) => {
+      logWarn('plan', '关闭 todo 续跑提醒失败', { tab: session.tabId, error: String(error) })
+    })
+    return
+  }
+  if (!planId && planGateOpen.get(session.tabId) === true) {
+    planGateOpen.set(session.tabId, false)
+    void setPlanPending(session.tabId, false).catch((error) => {
+      logWarn('plan', '恢复 todo 续跑提醒失败', { tab: session.tabId, error: String(error) })
+    })
+  }
+})
+
 watch(pendingPlanAwaiting, (planId, previous) => {
   const session = activeSession.value
   if (!session || planId === previous) return
@@ -1976,6 +2074,8 @@ async function runPlanConfirm() {
     }
     planLinkPrevMode.delete(session.tabId)
     planLinkSwitching.delete(session.tabId)
+    // 引擎 todo 续跑提醒的恢复交给 planGateOpen watcher：它盯着 pendingPlanAwaiting，
+    // 这里的 prompt 一发出去计划就不再是「末尾最后一条」，watcher 随即翻假并恢复提醒。
     // 确认消息不走 buildMessage：宿主 extras 可能残留欢迎页附件（会被拼进正文），
     // 且确认本身也不该触发模式指令记账
     await session.prompt(t('omp.planRun'), 'followUp')
@@ -2046,13 +2146,16 @@ watch(
         exited: false,
         ready: true,
         pendingTitle: false,
+        pendingUnnamedTitle: false,
       })
       return
     }
     if (!previewMode) {
       const meta: SessionMeta = {
         id: taskId,
-        title: taskId,
+        // 占位标题：标题槽为空时 createSession 据此置 pendingUnnamedTitle，
+        // 用户在本会话发第一条消息后补命名；omp 自己有名字时 refreshState 会覆盖它
+        title: t('omp.unnamedSession'),
         // 用 || 而非 ??：侧栏会话的 cwd 可能是空字符串，空目录会让子进程启动直接失败
         cwd: String(cwd || settings.activeWorkspace || ''),
         file: '',
@@ -2061,7 +2164,7 @@ watch(
         size: 0,
       }
       try {
-        // restore=1：把「继续上次中断的工作」的意图带进本次恢复（CLI 的 --restore）。
+        // restore=1：把「继续上次中断的工作」的意图带进本次恢复（会话起来后下发 /retry）。
         // 消费后立刻从 URL 抹掉：它是**一次性**意图，刷新页面不该再续跑一回
         // （会重复产生费用）。
         const wantsRestore = restore === '1'
@@ -2117,6 +2220,9 @@ function closeTask(taskId: string) {
     // 计划联动的档位记录同批回收：会话已关，防 tabId 复用串档
     planLinkPrevMode.delete(task.tabId)
     planLinkSwitching.delete(task.tabId)
+    // 闸门记账同批回收：会话已关（overlay 随进程消失），留着会让下次同 tabId
+    // 复用时误判「闸门已关」而跳过下发
+    planGateOpen.delete(task.tabId)
     openTasks.value = openTasks.value.filter((item) => item.taskId !== taskId)
     if (activeTaskId.value === taskId) {
       // 显式跳到欢迎态（task=new），否则 onActivated 的「恢复最近会话」会把刚关的任务又拉回来

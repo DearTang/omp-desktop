@@ -1216,8 +1216,17 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
     }
     case 'list_sessions':
       return [
-        { id: 'mock-0001', title: '预览历史会话 A', cwd: 'F:\\demo', file: '', timestamp: '2026-09-14T10-00-00Z', modified: 1757900000, size: 1024 },
-        { id: 'mock-0002', title: '预览历史会话 B', cwd: 'F:\\demo', file: '', timestamp: '2026-09-13T09-00-00Z', modified: 1757800000, size: 2048 },
+        { id: 'mock-0001', title: '预览历史会话 A', cwd: 'F:\\demo', file: '', timestamp: '2026-09-14T10:00:00Z', modified: 1757900000, size: 1024 },
+        { id: 'mock-0002', title: '预览历史会话 B', cwd: 'F:\\demo', file: '', timestamp: '2026-09-13T09:00:00Z', modified: 1757800000, size: 2048 },
+      ] as T
+    case 'list_session_duplicates':
+      // 预览模式没有真实会话文件：给一条示例让回收站分区不空着
+      return [
+        {
+          session: { id: 'mock-0002', title: '预览历史会话 B', cwd: 'F:\\demo', file: 'F:\\demo\\mock-0002.jsonl', timestamp: '2026-09-13T09:00:00Z', modified: 1757800000, size: 2048 },
+          keptFile: 'F:\\demo\\mock-0001.jsonl',
+          keptId: 'mock-0001',
+        },
       ] as T
     case 'delete_sessions':
       // 预览模式没有真实会话文件，模拟全部删除成功

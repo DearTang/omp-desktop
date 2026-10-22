@@ -2,6 +2,7 @@
  * 会话列表（ZCode 式侧栏）：omp 会话即任务，按项目（工作区）分组、带相对时间。
  */
 import { defineStore } from 'pinia'
+import { i18n } from '@/languages'
 import { listSessions } from '@/api/omp/commands'
 import type { SessionMeta } from '@/api/omp/types'
 import { useOmpSettingsStore } from './omp-settings'
@@ -127,7 +128,10 @@ export const useOmpTasksStore = defineStore('ompdesktop-tasks', {
         .filter((session) => !session.title.trimStart().startsWith(SUBAGENT_SESSION_PREFIX))
         .map((session) => ({
           id: session.id,
-          title: session.title || session.timestamp || session.id.slice(0, 8),
+          // 会话文件的标题槽为空（omp 在 rpc 模式下不生成标题，且恢复历史会话时
+          // 不触发命名）时显示「未命名会话 + 日期」：裸 ISO 时间戳既读不出内容，
+          // 也和 fork 副本的默认标题一模一样，用户分不出哪条是哪条。
+          title: session.title || unnamedTitle(session.timestamp),
           cwd: session.cwd,
           file: session.file,
           timestamp: session.timestamp,
@@ -141,6 +145,23 @@ export const useOmpTasksStore = defineStore('ompdesktop-tasks', {
 export function projectNameOf(cwd: string): string {
   const normalized = cwd.replaceAll('\\', '/').replace(/\/+$/, '')
   return normalized.split('/').filter(Boolean).pop() || normalized || '/'
+}
+
+/**
+ * 标题槽为空的会话显示名：「未命名会话 + 日期」。
+ *
+ * 日期只取 `YYYY-MM-DD`：带上时分秒后一屏未命名会话的时间戳几乎全不一样，
+ * 用户仍会把它们当成可区分的标题。同日多个未命名会话靠时间列（modified）区分。
+ *
+ * 时间戳取不到（老会话文件没有 header timestamp）时退化为纯文案。
+ *
+ * 导出：侧栏（setTasks）与回收站折叠副本分区（RecycleBinDrawer）必须同口径，
+ * 否则同一个未命名会话在两处显示成不同名字。
+ */
+export function unnamedTitle(timestamp: string): string {
+  const label = i18n.global.t('omp.unnamedSession')
+  const day = timestamp.slice(0, 10)
+  return /^\d{4}-\d{2}-\d{2}$/.test(day) ? `${label} ${day}` : label
 }
 
 /** 相对时间文案键（复用 i18n 既有 date.* 命名空间） */

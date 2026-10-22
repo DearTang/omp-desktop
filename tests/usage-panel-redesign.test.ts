@@ -26,7 +26,7 @@ describe('使用统计面板：日期框与趋势提示', () => {
     const panel = read(PANEL)
     expect(panel).toContain('formatter: trendTooltip')
     // 零值模型不进提示列表
-    expect(panel).toMatch(/\.filter\(\(row\) => row\.value > 0\)/)
+    expect(panel).toMatch(/\.filter\(\(row\) => row\.value > 0/)
     // 标题带上当日合计
     expect(panel).toContain('${escapeHtml(dayLabel(day))} - ${formatTokenCount(total)} tokens')
     // 模型名来自 omp 目录，必须转义后拼 HTML

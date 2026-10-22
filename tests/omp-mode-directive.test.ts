@@ -145,6 +145,37 @@ describe('MODE_DIRECTIVE_MARKERS 从 i18n 词条派生', () => {
   })
 })
 
+// 2026-10-22 事故回归：模型出完「## 实施计划」后收到 omp 的 system-reminder
+// （todo 未完成），把它读成「系统要求继续」，引用「完全访问 = 自主完成」替用户拍板
+// 按方案 A 执行了。修复在词条里把闸门写成显式优先：任何模式下都不覆盖，且系统
+// 注入不算确认。
+describe('智能计划闸门：优先级与确认来源写死在词条里', () => {
+  for (const locale of ['zh', 'en'] as const) {
+    const module = locale === 'zh' ? zh : en
+    const smart = String(module.omp.smartPlanDirective)
+    const full = String(module.omp.modeFullDirective)
+
+    it(`${locale}：智能附录声明自己压过其他模式设定（含完全访问）`, () => {
+      expect(smart).toContain(locale === 'zh' ? '优先级高于' : 'outranks')
+      expect(smart.toLowerCase()).toContain(locale === 'zh' ? '完全访问' : 'full access')
+    })
+
+    it(`${locale}：智能附录声明系统提醒 / todo 提示不算确认`, () => {
+      expect(smart).toContain(locale === 'zh' ? '系统提醒' : 'system reminders')
+      expect(smart).toContain(locale === 'zh' ? 'todo' : 'incomplete-todo')
+    })
+
+    it(`${locale}：完全访问词条自认不覆盖确认闸门`, () => {
+      expect(full).toContain(locale === 'zh' ? '不覆盖' : 'does not override')
+    })
+
+    it(`${locale}：两条词条仍为单行（剥离依赖无空行）`, () => {
+      expect(smart).not.toContain('\n\n')
+      expect(full).not.toContain('\n\n')
+    })
+  }
+})
+
 describe('buildMessage（会话记账的一次性行为）', () => {
   it('档位 + 智能：仅首条消息整组携带指令，记账发送成功后提交，后续消息是纯正文（会话模式与全局默认解耦）', () => {
     const vm = mountExtras()

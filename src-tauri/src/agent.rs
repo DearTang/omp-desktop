@@ -537,7 +537,7 @@ pub(crate) fn start_agent_process(
         // 用 write：本函数已持该 tab 的锁，write 按前置条件不再取锁
         // （它若内部取同一把锁就是自死锁，见函数文档）。
         let path =
-            crate::approval_overlay::write(app, &tab_id, approval_mode.as_deref(), memory_off)?;
+            crate::approval_overlay::write(app, &tab_id, approval_mode.as_deref(), memory_off, false)?;
         args.push("--config".into());
         args.push(path.to_string_lossy().to_string());
         has_overlay = true;
