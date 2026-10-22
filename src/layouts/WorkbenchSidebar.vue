@@ -29,6 +29,7 @@ import {
 import type { MyDropdownItem } from '@/components/MyUI'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { useGlobalStore } from '@/stores/modules/global'
+import { projectScopeOf } from '@/stores/modules/omp-prompts'
 import { relativeTimeKey, useOmpTasksStore } from '@/stores/modules/omp-tasks'
 import { useOmpProjectsStore, type SidebarViewMode } from '@/stores/modules/omp-projects'
 import {
@@ -316,6 +317,7 @@ const projectMenuItems = (group: { tasks: unknown[] }): MyDropdownItem[] => {
     { command: 'setType', label: t('omp.menuSetType') },
     { command: 'rename', label: t('omp.menuRenameProject') },
     { command: 'repath', label: t('omp.menuRepathProject') },
+    { command: 'projectPrompts', label: t('omp.promptManageProject') },
     { command: 'stats', label: t('omp.menuSessionStats') },
   ]
   // 有可见会话才有「归档会话」一族操作；全部归档的空分组仍可归档项目本身
@@ -641,6 +643,19 @@ function saveProjectDialog() {
   toast(t('omp.projectSaved'), { type: 'success' })
 }
 
+/**
+ * 项目级提示词：打开设置页的提示词分区，作用域直接选中该项目。
+ *
+ * 走路由 query 而不是在侧栏弹第二个对话框：提示词管理面板是设置页的一块，
+ * 从项目行直达等于「带着 cwd 跳到那一格」——与上下文文件面板的
+ * `?section=context` 同一条路（见 settings/index.vue 的 section 处理）。
+ * scope 用 `project:<cwd>` 前缀，PromptsPanel 按前缀还原路径。
+ */
+function openProjectPrompts(cwd: string) {
+  if (!cwd) return
+  router.push({ path: '/settings', query: { section: 'prompts', scope: projectScopeOf(cwd) } })
+}
+
 /* ---------- 项目 / 会话操作 ---------- */
 
 function binConfirmMessage(name: string, count?: number): string {
@@ -715,6 +730,9 @@ async function onProjectCommand(item: MyDropdownItem, cwd: string) {
       break
     case 'repath':
       await repathProject(group)
+      break
+    case 'projectPrompts':
+      openProjectPrompts(cwd)
       break
     case 'stats':
       statsDialog.value = { open: true, path: cwd }

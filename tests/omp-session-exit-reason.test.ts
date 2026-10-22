@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import {
   classifyOmpExit,
+  errorLine,
   fallbackExitDetail,
   firstLine,
+  pickRetryModel,
+  restoreFailedModel,
 } from '@/services/omp/session-exit-reason'
 import { stdinDisconnectNotice } from '@/services/omp/omp-compat'
 
@@ -20,6 +23,16 @@ ENOTCONN: socket is not connected, open
 
       at R8e (G:\\npmRepo\\node_modules\\@oh-my-pi\\pi-coding-agent\\dist\\cli.js:48355:4381)
       at lB (G:\\npmRepo\\node_modules\\@oh-my-pi\\pi-coding-agent\\dist\\cli.js:48398:70)`
+
+/**
+ * 真实 stderr 样本：omp 18.12.6 `--resume` 一个记录模型为 stepFun/step-5-preview 的会话。
+ * Bun 先打数行源码帧，真正的 `error:` 在最后（2026-10-22 实测）。
+ */
+const RESTORE_MODEL_STDERR = `34242 | del _make_archive
+34243 | \`;var Bxs=()=>{};function _Br(e,t){if(e==="*")return;return e===void 0?t:qn(e,t)}async function Mid(e,t){let n=e<MASK>t??Pid;switch(e<MASK>n){case"projects":return kxs(n);case"sessions":return Cxs(_Br(e<MASK>t,t),n);case"session":return Ixs(e<MASK>h(".jsonl")?qn(e.id,t):e.id,n);case"prompts":return _xs(e<MASK>y,_Br(e<MASK>t,t),n);case"recaps":return Pxs(_Br(e<MASK>t,t),n)}}function Oid(e){let t=Hxs(e);if(t instanceof q<MASK>s)return;switch(t<MASK>n){case"projects":return"a<MASK>s()";case"session":return\`a<MASK>n(\${t.id})\`;case"prompts":if(t<MASK>y)return\`a<MASK>h(\${J<MASK>y(t<MASK>y)})\`;return\`a<MASK>s()\`;case"sessions":case"recaps":return\`a<MASK>s(\${t<MASK>n})\`}}}}
+error: Could not restore model stepFun/step-5-preview
+      at ood (G:\\npmRepo\\node_modules\\@oh-my-pi\\pi-coding-agent\\dist\\cli.js:34247:20356)
+      at processTicksAndRejections (native:7:39)`
 
 describe('classifyOmpExit', () => {
   it('识别 stdin 通道断开', () => {
@@ -77,6 +90,89 @@ describe('fallbackExitDetail', () => {
     const detail = fallbackExitDetail(long)
     expect(detail.length).toBeLessThan(long.length)
     expect(detail.endsWith('…')).toBe(true)
+  })
+
+  it('Bun 源码帧后面的真错误行才是退出原因（2026-10-22 实测样本）', () => {
+    // 回归：stderr 首行是 Bun 打的源码帧 `34242 | del _make_archive`，
+    // 按首行给用户看就是把一段运行时源码当退出原因
+    expect(fallbackExitDetail(RESTORE_MODEL_STDERR)).toBe('Could not restore model stepFun/step-5-preview')
+  })
+})
+
+describe('errorLine', () => {
+  it('取到的 error 行不带 `error:` 前缀', () => {
+    expect(errorLine('error: boom\n  at x')).toBe('boom')
+  })
+
+  it('没有 error 行时回落首行（老版本 omp / 别的失败形态）', () => {
+    expect(errorLine('boom\nat x')).toBe('boom')
+    expect(errorLine('')).toBe('')
+  })
+
+  it('回落也跳过 Bun 源码帧：错误行换形态（不带 error: 前缀）时不给用户看 JS', () => {
+    // 修前：回落走裸首行，拿到 `34242 | del _make_archive`
+    const stderr = `34242 | del _make_archive
+34243 | \`;var Bxs=()=>{};\`
+boom: something broke
+      at ood (cli.js:1:2)`
+    expect(errorLine(stderr)).toBe('boom: something broke')
+  })
+})
+
+describe('restoreFailedModel', () => {
+  it('取回会话记录的模型名：omp 自己认它，显式塞进 --model 即可绕过', () => {
+    // 实测：`--resume <id>` 必退，`--resume <id> --model stepFun/step-5-preview` 正常起 RPC
+    expect(restoreFailedModel(RESTORE_MODEL_STDERR)).toBe('stepFun/step-5-preview')
+  })
+
+  it('stderr 里没有该错误时返回空串（调用方照旧走全局默认）', () => {
+    expect(restoreFailedModel('error: something else')).toBe('')
+    expect(restoreFailedModel('')).toBe('')
+  })
+
+  it('尾行被 64KB 截断：正则分不出残片与完整名（形态相同），校验在调用方', () => {
+    // `stepFun/step-5-prev` 与完整名形态一致，本层只能做到「不抓路径残片」；
+    // 「这个模型真的存在吗」由调用方对照模型目录判断（见 workbench 分支）。
+    // 这里只断言：残片仍会被取出（调用方负责否掉它），而不是静默变成空串——
+    // 空串会让「有默认模型」的场景也走不到重试。
+    expect(restoreFailedModel('error: Could not restore model stepFun/step-5-prev')).toBe('stepFun/step-5-prev')
+  })
+
+  it('堆栈里的路径残片不会被当成模型名（必须带 provider/id 两段）', () => {
+    expect(restoreFailedModel('error: Could not restore model at cli.js:34247:20356')).toBe('')
+    expect(restoreFailedModel('error: Could not restore model G:\\npmRepo\\node_modules')).toBe('')
+  })
+
+  it('带子路径的模型 id（openrouter 形态）也能完整取回', () => {
+    const stderr = 'error: Could not restore model openRouter/inclusionai/ling-3.1-flash\n  at x'
+    expect(restoreFailedModel(stderr)).toBe('openRouter/inclusionai/ling-3.1-flash')
+  })
+})
+
+describe('pickRetryModel', () => {
+  it('pending 与 recorded 相同：跳过 pending，改用全局默认', () => {
+    // 修前：pending 优先，而它正是本次 restore 失败报出来的模型，原样再试必再失败
+    expect(pickRetryModel({ pendingModel: 'stepFun/step-5-preview', fallback: 'zhipu/glm-5.3', recorded: 'stepFun/step-5-preview' })).toBe(
+      'zhipu/glm-5.3',
+    )
+  })
+
+  it('pending 与 recorded 不同：pending 优先（用户明确要求的改写）', () => {
+    expect(pickRetryModel({ pendingModel: 'minimax/M3', fallback: 'zhipu/glm-5.3', recorded: 'stepFun/step-5-preview' })).toBe('minimax/M3')
+  })
+
+  it('没有 pending：全局默认优先于 recorded', () => {
+    expect(pickRetryModel({ fallback: 'zhipu/glm-5.3', recorded: 'stepFun/step-5-preview' })).toBe('zhipu/glm-5.3')
+    expect(pickRetryModel({ pendingModel: '', fallback: 'zhipu/glm-5.3', recorded: 'stepFun/step-5-preview' })).toBe('zhipu/glm-5.3')
+  })
+
+  it('没有默认模型：用 stderr 里报出来的那个（omp 自己认它）', () => {
+    expect(pickRetryModel({ fallback: '', recorded: 'stepFun/step-5-preview' })).toBe('stepFun/step-5-preview')
+  })
+
+  it('三者全空：返回空串（调用方据此提示用户去设置里挑模型）', () => {
+    expect(pickRetryModel({ fallback: '', recorded: '' })).toBe('')
+    expect(pickRetryModel({ pendingModel: 'a/b', fallback: '', recorded: '' })).toBe('a/b')
   })
 })
 

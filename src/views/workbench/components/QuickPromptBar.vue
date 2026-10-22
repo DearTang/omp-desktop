@@ -31,8 +31,8 @@ const projectType = computed(() => projects.projectTypeOf(props.cwd || settings.
 
 const prompts = computed(() =>
   props.mode === 'welcome'
-    ? globalResolvedPrompts(promptsStore.$state)
-    : resolvedPrompts(promptsStore.$state, projectType.value),
+    ? globalResolvedPrompts(promptsStore.$state, props.cwd || settings.activeWorkspace)
+    : resolvedPrompts(promptsStore.$state, projectType.value, props.cwd || settings.activeWorkspace),
 )
 
 /** chip 悬停说明：含「单独一行 enter」的多段提示词额外提示它是自动发送 + 后续排队 */

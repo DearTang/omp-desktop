@@ -1,43 +1,92 @@
 <script setup lang="ts">
 /**
- * 提示词管理：按作用域（全部 / 全局 / 业务类型）配置提示词。
- * - 「全部」：展示所有提示词（内置 + 自定义，跨业务类型），带类型徽标；
- * - 「全局」/ 某个业务类型：**只展示该作用域自己的提示词**（全局提示词在「全局」里维护），
- *   但「修改排序」的列表是该作用域在输入区的完整集合（含全局可用部分）——
- *   顺序是全局唯一的 sessionOrder，少一批条目就等于那部分永远排不了。
+ * 提示词管理：按作用域（全部 / 全局 / 业务类型 / 项目）配置提示词。
+ * - 「全部」：展示所有提示词（内置 + 自定义，跨业务类型与项目），带类型徽标；
+ * - 「全局」/ 某个业务类型 / 某个项目：**只展示该作用域自己的提示词**
+ *   （全局提示词在「全局」里维护），但「修改排序」的列表是该作用域在输入区的
+ *   完整集合（含全局可用部分）——顺序是全局唯一的 sessionOrder，
+ *   少一批条目就等于那部分永远排不了。
  * - 业务类型可管理（增 / 改名 / 删）：编码自动生成且只读，改的是显示名；
  *   删除后引用它的项目在下次启动会话时要求重选。
+ * - 项目级提示词：只在该项目的会话 / 欢迎态输入区展示；入口有两处——
+ *   作用域下拉的「按项目」分组（只列配过的项目），以及侧栏项目行右键
+ *   「管理项目提示词」（带 cwd 直达，给还没配过的新项目用）；
+ *   项目本身不在这里增删（那是侧栏项目的事），这里只按 cwd 记条目。
  * - 内置与自定义提示词**均可编辑**与启停（内置不可删除）。
  *
  * 数据绑定注意：自定义行必须直接引用 store 里的响应式条目（就地编辑），
  * 不能展开成副本——否则「全部」视图下的编辑写进副本、改动会丢失。
  */
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { useBusinessTypeLabel } from '@/composables/useBusinessTypeLabel'
 import { useLocale } from '@/composables/useLocale'
 import { MyButton, MyDialog, MyDraggableList, MyIcon, MyInput, MySelect, MyTextArea, MyToggle, confirmDialog, toast } from '@/components/MyUI'
 import {
   customEntriesOf,
   orderedBuiltinsOf,
+  projectPathOfScope,
+  projectScopeOf,
   sortCandidatesOf,
   useOmpPromptsStore,
   type PromptEntry,
   type PromptScope,
 } from '@/stores/modules/omp-prompts'
+import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 
 defineOptions({ name: 'PromptsPanel' })
 
 const { t } = useLocale()
 const { typeLabel, defaultTypeLabel } = useBusinessTypeLabel()
 const store = useOmpPromptsStore()
+const projectsStore = useOmpProjectsStore()
+const route = useRoute()
 
 /** '' = 全部（默认：查询所有提示词） */
 const scope = ref<PromptScope | ''>('')
 
-const scopeOptions = computed(() => [
-  { label: t('omp.promptScopeAll'), value: '' },
-  { label: t('omp.promptScopeGlobal'), value: 'global' },
-  ...store.businessTypes.map((type) => ({ label: typeLabel(type), value: type })),
+/**
+ * 侧栏项目行「管理项目提示词」直达：`?section=prompts&scope=project:<cwd>`。
+ * 该路径可能还没配过任何提示词（下拉里没有它），所以这里不校验候选集，
+ * 只要带 project: 前缀就按项目作用域打开——空态文案会告诉用户怎么加第一条。
+ */
+watch(
+  () => route.query.scope,
+  (value) => {
+    if (typeof value !== 'string' || !value.startsWith('project:')) return
+    scope.value = value
+  },
+  { immediate: true },
+)
+
+/**
+ * 项目作用域候选：只列配过项目级提示词的项目。
+ * 不列侧栏全部项目——绝大多数项目没有项目级提示词，全列出来只会让
+ * 几百项的下拉更难用；想给新项目配提示词时，项目行右键「项目提示词」
+ * 直接带着 cwd 打开本面板（见 WorkbenchSidebar）。
+ */
+const projectScopes = computed<string[]>(() => {
+  const paths = new Set<string>(Object.keys(store.byProject).map(projectPathOfScope).filter((p): p is string => p !== null))
+  return [...paths].sort()
+})
+
+/**
+ * 作用域下拉：全部 / 全局 / 各业务类型 / 配过提示词的各项目（分组渲染）。
+ * 项目排在最后：它们是「某一个具体项目」，业务类型是「一类项目」，
+ * 用户通常先按类型找，找不到才按项目翻。
+ */
+const scopeGroups = computed(() => [
+  { label: '', options: [{ label: t('omp.promptScopeAll'), value: '' }, { label: t('omp.promptScopeGlobal'), value: 'global' }] },
+  { label: t('omp.promptScopeTypeGroup'), options: store.businessTypes.map((type) => ({ label: typeLabel(type), value: type })) },
+  ...(projectScopes.value.length
+    ? [{
+        label: t('omp.promptScopeProjectGroup'),
+        options: projectScopes.value.map((path) => ({
+          label: projectsStore.projectNameOf(path) || path,
+          value: projectScopeOf(path),
+        })),
+      }]
+    : []),
 ])
 
 interface BuiltinRow {
@@ -50,7 +99,7 @@ interface BuiltinRow {
 
 /** 内置行（按所选作用域取；编辑经 store.updateBuiltin 写入覆盖层） */
 const builtinRows = computed<BuiltinRow[]>(() => {
-  // 「全部」= 全局内置 + 各业务类型内置；选定作用域时只取该作用域自己的内置提示词
+  // 「全部」= 全局内置 + 各业务类型内置；项目作用域没有内置条目
   const scopes: PromptScope[] = scope.value === '' ? ['global', ...store.businessTypes] : [scope.value]
   return scopes.flatMap((rowScope) =>
     orderedBuiltinsOf(store.$state, rowScope).map((item) => ({
@@ -71,6 +120,11 @@ const customRows = computed<CustomRow[]>(() => {
     for (const type of store.businessTypes) {
       for (const entry of store.byType[type] ?? []) rows.push({ entry, scope: type })
     }
+    // 项目级条目排最后并带项目徽标：它们只对一个项目可见，是最小作用域
+    for (const path of projectScopes.value) {
+      const projectScope = projectScopeOf(path)
+      for (const entry of store.byProject[projectScope] ?? []) rows.push({ entry, scope: projectScope })
+    }
     return rows
   }
   return customEntriesOf(store.$state, scope.value).map((entry) => ({ entry, scope: scope.value }))
@@ -78,8 +132,14 @@ const customRows = computed<CustomRow[]>(() => {
 
 const isEmpty = computed(() => builtinRows.value.length === 0 && customRows.value.length === 0)
 
+/** 当前作用域是不是某个具体项目（项目级没有内置条目，空态文案要另给一句指路） */
+const isProjectScope = computed(() => projectPathOfScope(scope.value) !== null)
+
+/** 徽标文字：全局 / 业务类型名 / 项目名（项目级条目带「项目」字样以免与类型混淆） */
 function scopeBadgeLabel(scope: PromptScope): string {
-  return scope === 'global' ? t('omp.promptScopeGlobal') : typeLabel(scope)
+  if (scope === 'global') return t('omp.promptScopeGlobal')
+  const path = projectPathOfScope(scope)
+  return path === null ? typeLabel(scope) : `${t('omp.promptScopeProject')} · ${projectsStore.projectNameOf(path) || path}`
 }
 
 function addEntry(): void {
@@ -172,10 +232,13 @@ function openSort(): void {
   if (scope.value === '') return
   // 业务类型可能刚被删掉而 scope 还指着它：这时 sortCandidatesOf 拿不到该类型，
   // 列表会只剩全局部分，保存后全局提示词被整体重排到最前
-  if (scope.value !== 'global' && !store.businessTypes.includes(scope.value)) {
+  if (scope.value !== 'global' && projectPathOfScope(scope.value) === null && !store.businessTypes.includes(scope.value)) {
     scope.value = 'global'
   }
-  sortRows.value = sortCandidatesOf(store.$state, scope.value).map((item) => ({
+  // 项目作用域要把该项目自己的 cwd 传进去：候选集 = 全局部分 + 该项目项目级条目，
+  // 与该项目输入区真实看到的集合一致（否则项目级条目永远排不了顺序）
+  const cwd = scope.value === 'global' ? undefined : (projectPathOfScope(scope.value) ?? undefined)
+  sortRows.value = sortCandidatesOf(store.$state, scope.value, cwd).map((item) => ({
     id: item.id, label: item.label, enabled: item.enabled, scope: item.scope,
   }))
   sortOpen.value = true
@@ -202,7 +265,7 @@ function saveSort(): void {
         <span class="toolbar-title">{{ t('omp.settingsPrompts') }}</span>
         <span class="toolbar-hint">{{ t('omp.promptScopeHint') }}</span>
       </div>
-      <MySelect v-model="scope" :options="scopeOptions" size="small" class="scope-select" />
+      <MySelect v-model="scope" :groups="scopeGroups" size="small" class="scope-select" />
       <MyButton variant="secondary" size="small" @click="openTypeManage">
         <template #prefix><MyIcon name="Setting" /></template>
         {{ t('omp.promptManageTypes') }}
@@ -275,7 +338,8 @@ function saveSort(): void {
         </div>
       </div>
 
-      <p v-if="isEmpty" class="section-hint">{{ t('omp.promptCustomEmpty') }}</p>
+      <p v-if="isEmpty && isProjectScope" class="section-hint">{{ t('omp.promptScopeProjectEmpty') }}</p>
+      <p v-else-if="isEmpty" class="section-hint">{{ t('omp.promptCustomEmpty') }}</p>
     </section>
 
     <!-- 业务类型管理：只改名称，编码（内部标识）只读 -->

@@ -10,6 +10,9 @@
 
 ## 待发布条目
 
-(v1.59.0 已发布，条目已汇入 CHANGELOG；下一个版本从这里开始积累。)
+- ✨ 提示词管理新增**项目级提示词**：按 cwd 归属，只在该项目的会话 / 欢迎态输入区展示；管理入口两处——设置 → 提示词管理的作用域下拉「按项目」分组（只列配过的项目），侧栏项目行右键「管理项目提示词」（带 cwd 直达，新项目也能用）；「全部」视图带「项目 · 名称」徽标，项目作用域同样支持启停 / 就地编辑 / 拖拽排序（顺序沿用全局唯一的 sessionOrder）
+- 🐛 项目栏「新建会话」四处：改用全局当前项目作工作区（此前取当前会话自己的 workspace，开了会话级 worktree 时新会话会建进 wt 子目录、且把当前项目永久改成 wt 路径）；草稿搬家只在新会话真的切到前台时才做（此前无条件往 `composerRef` 回填，建会话耗时期间用户已点到别的会话时，欢迎页存留草稿会写进那个无关会话——即「新建会话把别处内容带进来了」），未搬成的草稿留在原键不丢；会话文件 id 就位时先改路由再改 openTasks 键（反序会让 `activeTask` 的 find 瞬间匹配不上，会话态整棵卸载重挂、草稿 watch 的守卫在该窗口失效）；路由 watcher 增补 sessionId 反查兜底——`openTasks` 还留着 `new-<ts>` 而侧栏已扫到文件 id 时，按文件 id 找不到条目会 resume 同一会话文件、起第二个 omp 进程并新开 tab，原 tab 里未发送的草稿按 tabId 存档从此取不回（即「切到别的会话再切回，内容消失」），现在命中在册会话就补做迁移并复用同一 tab
+- 🐛 会话启动即退的排障信息不再是一段运行时源码：omp 18.12.x fatal 时 Bun 把出错行的源码原文（`34242 | del _make_archive`）打在 stderr 最前面、真正的 `error: ...` 排在最后，此前取首行当原因，用户看到的就是天书；现在取真正的 error 行。同时「会话记录的模型已失效」的自动重试不再依赖本地默认模型——从 stderr 里取回 omp 自己报出的模型显式塞进 `--model`（实测 omp 的 restore 路径对配置里在、CLI 也认的模型也会抛这个错，带上同一个 `--model` 即正常起 RPC），没有默认模型时历史会话也能自动恢复而不是直接报错
+- ✨ 新增 `docs/11-dev-and-ui-spec.md`：开发与界面规范——弹层唯一入口表（MyDialog / confirmDialog / promptDialog / notify / toast，禁止 el-dialog / ElMessage*）、宽度档位（sm 420 / md 520 / lg 720，不手写 width）、设置面板骨架与可复用资产清单、新功能 checklist；配套 `src/styles/utilities.scss` 下沉 `.dialog-hint` / `.dialog-select` / `.dialog-body` 三个弹窗内部全局类（原 HooksPanel 与配额查询弹窗各写一份逐字相同的样式）
 
 baseline: v1.59.0

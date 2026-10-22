@@ -12,6 +12,7 @@ import {
   DEFAULT_BUSINESS_TYPES,
   globalResolvedPrompts,
   orderedBuiltinsOf,
+  projectScopeOf,
   resolvedPrompts,
   sortCandidatesOf,
   useOmpPromptsStore,
@@ -136,5 +137,68 @@ describe('提示词管理 store', () => {
     expect(resolvedPrompts(store.$state, 'dev').some((item) => item.id === id)).toBe(true)
     store.updateEntry('global', id, { enabled: false })
     expect(resolvedPrompts(store.$state, 'dev').some((item) => item.id === id)).toBe(false)
+  })
+})
+
+describe('项目级提示词', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    localStorage.clear()
+  })
+
+  it('项目级提示词只在该项目的解析结果里出现', () => {
+    const store = useOmpPromptsStore()
+    const scope = projectScopeOf('/repo/a')
+    store.addEntry(scope, { icon: 'ChatLineRound', label: 'A 的话术', prompt: 'a' })
+    const id = store.byProject[scope][0].id
+
+    // 该项目（会话态 + 新建任务态）看得到
+    expect(resolvedPrompts(store.$state, 'dev', '/repo/a').some((item) => item.id === id)).toBe(true)
+    expect(globalResolvedPrompts(store.$state, '/repo/a').some((item) => item.id === id)).toBe(true)
+    // 别的项目与不传 cwd 时看不到
+    expect(resolvedPrompts(store.$state, 'dev', '/repo/b').some((item) => item.id === id)).toBe(false)
+    expect(resolvedPrompts(store.$state, 'dev').some((item) => item.id === id)).toBe(false)
+  })
+
+  it('项目作用域的排序候选 = 全局部分 + 该项目项目级条目', () => {
+    const store = useOmpPromptsStore()
+    store.addEntry('global', { icon: 'ChatLineRound', label: '继续', prompt: '接着说' })
+    const scope = projectScopeOf('/repo/a')
+    store.addEntry(scope, { icon: 'ChatLineRound', label: 'A 的话术', prompt: 'a' })
+    const globalId = store.global[0].id
+    const projectId = store.byProject[scope][0].id
+
+    const candidates = sortCandidatesOf(store.$state, scope, '/repo/a').map((item) => item.id)
+    // 默认顺序：全局内置 → 全局自定义 → 项目级
+    expect(candidates).toEqual(['common-assist', globalId, projectId])
+    // 换项目的候选集不含对方的项目级条目
+    expect(sortCandidatesOf(store.$state, projectScopeOf('/repo/b'), '/repo/b').map((item) => item.id)).not.toContain(projectId)
+  })
+
+  it('删除项目级条目：entry 与排序登记一并清理', () => {
+    const store = useOmpPromptsStore()
+    const scope = projectScopeOf('/repo/a')
+    store.addEntry(scope, { icon: 'ChatLineRound', label: 'A 的话术', prompt: 'a' })
+    const id = store.byProject[scope][0].id
+    store.setSessionOrder([id, 'common-assist'])
+
+    store.removeEntry(scope, id)
+    expect(store.byProject[scope]).toEqual([])
+    expect(store.sessionOrder).toEqual(['common-assist'])
+    expect(resolvedPrompts(store.$state, 'dev', '/repo/a').some((item) => item.id === id)).toBe(false)
+  })
+
+  it('项目级条目与业务类型条目互不串台（同 id 空间、不同归属）', () => {
+    const store = useOmpPromptsStore()
+    store.addEntry('dev', { icon: 'ChatLineRound', label: '类型话术', prompt: 't' })
+    store.addEntry(projectScopeOf('/repo/a'), { icon: 'ChatLineRound', label: '项目话术', prompt: 'p' })
+    const typeId = store.byType.dev[0].id
+    const projectId = store.byProject[projectScopeOf('/repo/a')][0].id
+    expect(typeId).not.toBe(projectId)
+
+    // 项目条目不会漏进别的项目，类型条目对所有项目可见
+    const list = resolvedPrompts(store.$state, 'dev', '/repo/b').map((item) => item.id)
+    expect(list).toContain(typeId)
+    expect(list).not.toContain(projectId)
   })
 })

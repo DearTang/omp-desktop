@@ -34,7 +34,7 @@ import { CHAT_MODE_APPROVAL_TIER, CHAT_MODE_DOT_COLORS, CHAT_MODE_META, CHAT_MOD
 import { useBusinessTypeLabel } from '@/composables/useBusinessTypeLabel'
 import { effortsOf, thinkingLevelsFor, configuredLevelOf } from '@/services/omp/thinking-levels'
 import { OmpSession } from '@/services/omp/rpc-client'
-import { classifyOmpExit, fallbackExitDetail } from '@/services/omp/session-exit-reason'
+import { classifyOmpExit, fallbackExitDetail, pickRetryModel, restoreFailedModel } from '@/services/omp/session-exit-reason'
 import { sessionSpawnModelArgs } from '@/services/omp/session-start-args'
 import { findPendingPlanId } from '@/services/omp/turn-stats'
 import {
@@ -45,6 +45,7 @@ import { stdinDisconnectNotice } from '@/services/omp/omp-compat'
 import { useOmpHealth } from '@/composables/useOmpHealth'
 import {
   acknowledgeTaskFailure,
+  allSessions,
   bindTaskSession,
   dropTaskBinding,
   getSession,
@@ -1041,8 +1042,15 @@ function refreshTasksSoon(): void {
 async function newSessionInProject() {
   if (creating.value) return
   creating.value = true
+  // 出发时停在哪：建会话耗时（omp 冷启动秒级），期间用户可能点了别的会话。
+  // 同步读 route（vue-router 的 currentRoute 是同步 ref），晚到的 push 只在用户
+  // 仍停在原处时才执行，不把人家刚打开的会话顶回新会话。
+  const taskAtRoute = String(route.query.task ?? '')
   try {
-    let workspace = currentProjectPath.value
+    // 用全局当前项目，不用 currentProjectPath：后者在会话态取的是**那个会话自己的
+    // workspace**——开了会话级 worktree 的会话它是 wt 子目录，照它建新会话会把新会话
+    // 建进 wt 里，还把 activeWorkspace 永久改成 wt 路径（项目下拉、草稿键全跟着歪）。
+    let workspace = settings.activeWorkspace
     if (!workspace) {
       const picked = await pickFolder(t('omp.pickProjectFolder'))
       if (!picked) return
@@ -1053,7 +1061,7 @@ async function newSessionInProject() {
       if (!projectsStore.projects[workspace]?.typeChosen) await askProjectType(workspace, 'new')
     }
     settings.setActiveWorkspace(workspace)
-    // 归档项目里继续开工（新建会话）说明它重新启用了：自动恢复可用，否则新会话被旧标记挡住
+    // 归档项目里继续开工（新建会话）说明它重新启用了：自动恢复可用，否则新会话被旧归档标记挡住
     if (projectsStore.restoreProjectIfArchived(workspace)) {
       toast(t('omp.projectReactivated', { project: projectsStore.projectNameOf(workspace) }), { type: 'info' })
     }
@@ -1062,8 +1070,6 @@ async function newSessionInProject() {
     // 原检出目录不动——并发会话互踩工作区（误清未提交改动）从根上隔离。
     const prepared = await prepareSessionWorktree(workspace)
     workspace = prepared.workspace
-    // 同 sendWelcomeMessage：建会话期间用户可能点了别的会话，晚到的 push 不抢路由
-    const taskAtRoute = String(route.query.task ?? '')
     const taskId = `new-${Date.now()}`
     const title = defaultSessionTitle()
     let session: OmpSession
@@ -1094,15 +1100,21 @@ async function newSessionInProject() {
     const sessionId = session.state.status.sessionId
     if (sessionId) projectsStore.setSessionName(sessionId, title)
     refreshTasksSoon()
-    if (String(route.query.task ?? '') === taskAtRoute) {
+    // 新会话是否被推到前台：建会话耗时（omp 冷启动秒级），用户可能已经点了别的会话。
+    // 只有真的切过来了才往下搬草稿——否则 composerRef 是那个会话的输入栏，
+    // 照搬会把草稿写进无关会话，用户看到的是「新会话把别处的内容带进来了」。
+    // 判定必须在 push 之前做：push 一执行 route.task 就是新 taskId，之后再比就恒真。
+    const becameForeground = String(route.query.task ?? '') === taskAtRoute
+    if (becameForeground) {
       await router.push({ path: '/workbench', query: { task: taskId, cwd: workspace } })
     }
     // 上次欢迎页没发完的草稿接进新会话：内容搬家（回填成功才清键），
     // 「重新点新建会话」直接找回上一次没编辑完的内容。键用源项目路径：
     // 开了会话级 worktree 时 workspace 已指向 wt 目录，草稿是按原项目存的。
+    // 没搬成的草稿留在原键：下次进欢迎态或新会话真正前台时仍能找回，不会丢。
     const draftCwd = prepared.sourceCwd || workspace
     const carried = loadWelcomeDraft(draftCwd)
-    if (carried.trim()) {
+    if (becameForeground && carried.trim()) {
       await nextTick() // 等会话态的 ComposerBar 渲染出来，composerRef 才有目标
       if (await composerRef.value?.fillDraft(carried, { overwrite: false })) {
         saveWelcomeDraft(draftCwd, '')
@@ -1262,9 +1274,19 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
     // 没有默认模型可换时**不重试**：omp 抛这个错本身就说明它自己也没找到兜底
     // （内部会先尝试 fallback 并给警告，只有彻底无解才 throw），再跑一遍同样的命令
     // 只会重复失败——直接把原因说清楚，让用户去设置里挑一个模型。
+    // 例外：omp 18.12.x 的 restore 路径对「配置里在、CLI 也认」的模型也会抛这个错
+    // （实测 stepFun/step-5-preview：`--resume <id>` 必退，`--resume <id> --model <同款>` 正常起）。
+    // 那时会话文件里记的模型名依然有效，把它从 stderr 里取回显式塞进 --model 即可绕过，
+    // 不需要用户先去设置里挑模型。
     if (options.resumeId && reason === 'session-model-missing') {
       const fallback = settings.resolvedModel
-      if (!fallback) {
+      // stderr 尾部只留 64KB（rpc-client 的 slice）：尾行可能正好切在模型名中间，
+      // `stepFun/step-5-prev` 与完整名形态相同、正则分不出。对照模型目录确认存在
+      // 才用它——目录里没有的名字当 --model 传下去，第二次启动只会以另一种方式失败。
+      const known = new Set(settings.modelCatalog.map((item) => item.selector))
+      const recorded = restoreFailedModel(stderr)
+      const usable = recorded && (known.size === 0 || known.has(recorded)) ? recorded : ''
+      if (!fallback && !usable) {
         toast(t('omp.sessionModelMissingNoFallback'), { type: 'error' })
         return
       }
@@ -1272,8 +1294,9 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
         sessionModelFallbackTried.add(options.taskId)
         // 自动切换登记过待切换模型时优先用它：那是用户明确要求的改写，
         // 而"会话记录的模型已失效"恰恰说明记录里的值不能用——pending 反而更可能是对的。
-        // 两者都没有才退回全局默认。
-        const retryModel = options.pendingModel || fallback
+        // 两者都没有才退回全局默认；全局默认也没有时用 stderr 里报出来的那个模型
+        // （omp 自己认它，见上）。选择规则见 pickRetryModel。
+        const retryModel = pickRetryModel({ pendingModel: options.pendingModel, fallback, recorded: usable })
         toast(t('omp.sessionModelFallback', { model: retryModel }), { type: 'warning' })
         removeSession(tabId)
         openTasks.value = openTasks.value.filter((item) => item.tabId !== tabId)
@@ -1435,7 +1458,7 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
  * - 注册表补一条 文件id → tabId 绑定（侧栏存活/运行小点按文件 id 命中）；
  * - openTasks 条目改键 → 侧栏再点同一行时路由 watcher 早退，直接回到本会话，
  *   不再重复拉起一个 resume 进程；
- * - 仍停在本会话时同步改路由 query，activeTask 不闪空；
+ * - 仍停在本会话时**先**同步改路由 query、**再**改 openTasks 键，activeTask 不闪空；
  * - 运行记录键随迁（rekeyRunLog），进行中/失败记录不丢。
  */
 async function adoptSessionFileId(session: OmpSession, task: OpenTask, currentId: string): Promise<void> {
@@ -1448,15 +1471,19 @@ async function adoptSessionFileId(session: OmpSession, task: OpenTask, currentId
     }
     if (sessionId === currentId) return
     bindTaskSession(sessionId, task.tabId)
+    // 先改路由再改键：反序的话 openTasks 里已是新键、route 还是旧键，activeTask 的
+    // find 一瞬间谁都匹配不上 → activeTask / activeSession 变 null，会话态整棵卸载
+    // （ComposerBar 卸载重挂、消息流重渲染），草稿 watch 的 activeTask 守卫也在那个
+    // 窗口失效。替换是同步提交的，两侧不会出现「键已改、路由未改」的中间态。
+    if (String(route.query.task ?? '') === currentId) {
+      void router.replace({ path: '/workbench', query: { task: sessionId, cwd: task.workspace } })
+    }
     task.taskId = sessionId
     rekeyRunLog(session, sessionId)
     // 会话记忆的挂载键同迁：不迁的话新会话上勾的记忆会在 id 就位后变成孤儿
     rekeySessionMemories(currentId, sessionId)
     // 旧临时键的绑定撤掉（只解绑、不动注册表）：空闲超时按 tabId 反查时才不会拿到旧键、清错运行记录
     dropTaskBinding(currentId)
-    if (String(route.query.task ?? '') === currentId) {
-      void router.replace({ path: '/workbench', query: { task: sessionId, cwd: task.workspace } })
-    }
     // 文件 id 就位 = omp 已就绪、会话文件已在磁盘上：此刻刷新侧栏必能扫到。
     // 「侧栏 + 新建」等先建会话后发消息的路径，此前只有 spawn 后 1.5/4/8s 三段补刷，
     // 撞上慢冷启动全部落空，之后没有任何事件驱动补刷——新会话直到手动刷新才出现。
@@ -1682,6 +1709,9 @@ async function sendWelcomeMessage(queueTexts: string[] = []) {
   const welcomeDraftAtSend = welcomeDraft.value
   if (!text || creating.value || extras.optimizing.value) return
   creating.value = true
+  // 出发时停在哪：建会话耗时（omp 冷启动秒级），期间用户可能点了别的会话。
+  // 同步读 route，晚到的 push 不把用户刚打开的会话顶回「新建任务」。
+  const taskAtRoute = String(route.query.task ?? '')
   // 挂载前先摆好：输入栏随新会话挂载时会把这些分段排进队列
   pendingSequence.value = queueTexts
   try {
@@ -1698,9 +1728,6 @@ async function sendWelcomeMessage(queueTexts: string[] = []) {
     // 建会话时先给截取式临时名（createSession 需要标题）；首条消息发出后
     // autoNameSession 会用模型总结的标题覆盖它（斜杠命令则一直留着默认名）
     const title = text.startsWith('/') ? defaultSessionTitle() : titleFromText(text) || defaultSessionTitle()
-    // 记下出发时的路由：建会话耗时期间用户可能手动点了别的会话，
-    // 晚到的 push 会把用户刚打开的会话顶回「新建任务」，内容错进新会话
-    const taskAtRoute = String(route.query.task ?? '')
     const { session } = await createSession({ taskId, title, workspace })
     const message = extras.buildMessage(text, session)
     // 模式指令记账发送成功后提交：失败回填草稿重发时，按未提交的旧签名重拼指令
@@ -1983,6 +2010,28 @@ watch(
       session?.dispose()
       removeSession(existing.tabId)
       openTasks.value = openTasks.value.filter((item) => item.tabId !== existing.tabId)
+    }
+    // 迁移没跟上的兜底：新建会话的 openTasks 条目可能还留着 new-<ts>（adoptSessionFileId
+    // 的重试窗口没抢到 sessionId，或补刷侧栏早于它），而侧栏早就扫到了 omp 会话文件 id。
+    // 用户点侧栏那一行时按文件 id 找不到条目，往下走会 resume 同一个会话文件、起第二个
+    // omp 进程，还新开一个 tab——原 tab 里未发送的草稿按 tabId 存档，从此取不回来
+    // （表现为「切到别的会话再切回，内容消失」）。
+    // 这里按 sessionId 反查在册会话：命中就补做迁移（改键 + 补绑定）并复用同一 tab。
+    const bySessionId = allSessions().find(
+      (session) => !session.isDisposed && session.state.status.sessionId === taskId,
+    )
+    if (bySessionId) {
+      const stale = openTasks.value.find((item) => item.tabId === bySessionId.tabId)
+      if (stale) {
+        bindTaskSession(taskId, bySessionId.tabId)
+        if (stale.taskId !== taskId) {
+          dropTaskBinding(stale.taskId)
+          rekeyRunLog(bySessionId, taskId)
+          rekeySessionMemories(stale.taskId, taskId)
+        }
+        stale.taskId = taskId
+        return
+      }
     }
     // 定时任务后台执行中的会话：注册表里已绑定该 taskId，直接挂回工作台复用同一进程。
     // 不挂的话下一步 createSession 会 resume 同一会话文件，起第二个 omp 进程互踩。

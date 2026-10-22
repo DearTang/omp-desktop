@@ -45,17 +45,91 @@ export function classifyOmpExit(stderr: string): OmpExitReasonKind | null {
   return null
 }
 
-/** 取首行非空文本作原因摘要（omp 的报错常带整段堆栈，只留最有用的一行） */
+/**
+ * 从 `Could not restore model <provider>/<id>` 里取回模型名。
+ *
+ * omp 18.12.x 会对「models.yml 里有、CLI --model 也认」的模型报 restore 失败
+ * （实测 stepFun/step-5-preview：`--resume <id>` 必退，带同一个 `--model` 正常
+ * 起 RPC）。此时会话文件里记的模型名依然有效，只是 omp 的还原路径自己走不通
+ * ——把它显式塞回 --model 即可绕过。取不到（stderr 被截断/别的失败形态）返回
+ * 空串，调用方照旧走全局默认。
+ *
+ * 模型名限定 `provider/id` 形态（id 允许再带 `/`，openrouter 的模型 id 就是
+ * `inclusionai/ling-3.1-flash`）：防的是把堆栈/路径残片当成模型名。
+ * **不能**靠正则判断「尾行被 64KB 截断」——`stepFun/step-5-prev` 与完整名
+ * 形态相同。那一层校验在调用方做：拿到的名字要在模型目录里真的存在才用
+ * （见 workbench 的 session-model-missing 分支）。
+ */
+const MODEL_SELECTOR = /Could not restore model ([\w.-]+(?:\/[\w.-]+)+)/
+
+export function restoreFailedModel(stderr: string): string {
+  const match = stderr.match(MODEL_SELECTOR)
+  return match ? match[1] : ''
+}
+
+/**
+ * 「会话记录的模型已失效」时选重试用哪个模型。
+ *
+ * 优先级：用户明确要求的 pending（自动切换登记）→ 全局默认 → stderr 里报出来的
+ * 那个模型（omp 自己认它，见 restoreFailedModel）。
+ *
+ * pending 与 recorded 相同时**跳过 pending**：那正是本次 restore 失败报出来的
+ * 模型，原样再试一次必再失败（omp 的 restore 路径对配置里在、CLI 也认的模型
+ * 也抛这个错）。此时优先全局默认，其次才轮到 pending。
+ *
+ * 纯函数：三个入参都由调用方从 store / options / stderr 取好，逻辑可单测。
+ */
+export function pickRetryModel(input: {
+  pendingModel?: string
+  fallback: string
+  recorded: string
+}): string {
+  const pending = input.pendingModel && input.pendingModel !== input.recorded ? input.pendingModel : ''
+  return pending || input.fallback || input.recorded
+}
+
+/** Bun 打在出错位置的源码帧：`<行号> | <源码原文>`。 */
+const SOURCE_FRAME = /^\d+\s*\|/
+
+/**
+ * 取首个非空行作原因摘要（omp 的报错常带整段堆栈，只留最有用的一行）。
+ * 仅供 fallbackExitDetail 在找不到 error 行时兜底。
+ */
 export function firstLine(text: string): string {
   return text.split('\n').map((line) => line.trim()).find(Boolean) ?? ''
 }
 
+/** 跳过源码帧后的首个非空行：回落路径也不能把运行时源码当退出原因。 */
+function firstMeaningfulLine(stderr: string): string {
+  return (
+    stderr
+      .split('\n')
+      .map((line) => line.trim())
+      .find((line) => line && !SOURCE_FRAME.test(line)) ?? ''
+  )
+}
+
 /**
- * 兜底摘要：首行可能是运行时源码（无空格的长标识符、裸函数头等），这类内容对用户
- * 毫无意义，超过长度也一并截断。
+ * 从 stderr 里取出 omp 真正的错误行。
+ *
+ * 为什么不能直接取首行：Bun 抛出 Error 时先打印出错位置的源码帧
+ * （`34242 | del _make_archive` + 若干行 `34243 | \`;var ...`），真正的
+ * `error: Could not restore model ...` 排在**最后**。按首行展示就是把一段
+ * 运行时源码当成退出原因。
+ *
+ * 回落也不回到裸首行：源码帧一律跳过，否则换个 omp 版本把错误行改成不带
+ * `error:` 前缀的形态时，用户看到的又是一段 JS。
  */
+export function errorLine(stderr: string): string {
+  const lines = stderr.split('\n').map((line) => line.trim())
+  const error = lines.find((line) => /^error:\s*\S/.test(line))
+  if (error) return error.replace(/^error:\s*/, '')
+  return firstMeaningfulLine(stderr)
+}
+
+/** 兜底摘要：取真正的错误行（找不到才回落首行），超长截断。 */
 export function fallbackExitDetail(stderr: string, limit = 200): string {
-  const line = firstLine(stderr)
+  const line = errorLine(stderr)
   if (!line) return ''
   return line.length > limit ? `${line.slice(0, limit)}…` : line
 }
