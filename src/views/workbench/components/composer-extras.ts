@@ -16,6 +16,7 @@ import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { optimizePrompt } from '@/services/omp/prompt-optimizer'
 import {
   CHAT_MODE_META,
+  modeDirectiveKeysFor,
   normalizeChatMode,
   pendingModeDirectiveKeys,
   type ModeDirectiveState,
@@ -414,11 +415,17 @@ export function useComposerExtras() {
    * 指令（“确认后按「自动编辑」执行”），所以档位切换时附录一并重发。
    *
    * 记账不在这里写会话：见 takeModeDirectiveCommit，发送成功后才提交。
+   *
+   * `forceModeDirective` / `planApproval` 都绕开签名判定，把当前档位的指令整组
+   * 重发一次。前者用于「刚切过档位、需要让新指令当场生效」（计划批准后恢复原
+   * 档位）；后者额外约束**不能**拼 plan 档指令（那条写着「在此之前不要创建、
+   * 修改或删除任何文件」，与执行意图直接矛盾），调用方需先把 session.chatMode
+   * 改回恢复档位。
    */
   function buildMessage(
     text: string,
     session?: { chatMode: OmpChatMode | null; modeSignature: string | null; modeDirectiveSent: boolean },
-    options: { attachments?: string[] } = {},
+    options: { attachments?: string[]; forceModeDirective?: boolean; planApproval?: boolean } = {},
   ): string {
     pendingModeCommit = null
     // 斜杠命令由 omp 解析首个 token，必须原样下发：加了模式前缀就不再是命令。
@@ -432,7 +439,15 @@ export function useComposerExtras() {
     const state: ModeDirectiveState | null = session
       ? { signature: session.modeSignature, sent: session.modeDirectiveSent }
       : null
-    const pending = pendingModeDirectiveKeys(mode, smart, state)
+    // planApproval 额外把 plan 档指令剔掉：那是批准执行的回合，带上「不要创建、
+    // 修改或删除任何文件」等于让模型拒绝执行用户刚批准的事。
+    const keys = modeDirectiveKeysFor(mode, smart).filter((key) =>
+      options.planApproval ? key !== 'omp.modePlanDirective' : true,
+    )
+    const pending =
+      options.planApproval || options.forceModeDirective
+        ? { keys, signature: `${mode}|${smart}`, sent: true }
+        : pendingModeDirectiveKeys(mode, smart, state)
     for (const key of pending.keys) {
       parts.push(key === 'omp.smartPlanDirective' ? t(key, { mode: t(CHAT_MODE_META[mode].labelKey) }) : t(key))
     }

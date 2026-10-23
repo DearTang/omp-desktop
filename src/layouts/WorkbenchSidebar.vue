@@ -399,12 +399,16 @@ function sessionAwaitingInput(taskId: string): boolean {
   return isTaskAwaitingInput(taskId)
 }
 
-/** 项目行「+」：在该项目下新建会话（由工作台按路由意图创建，默认名「新会话 + 时间戳」） */
+/**
+ * 项目行「+」：进该项目的「新建任务」欢迎态（与侧栏顶排「新建任务」同一条路，
+ * 只是顺带把项目切过去）。不再单独建会话进程——那会让「上一次没提交的输入」
+ * 只活在内存快照里，重启即丢；欢迎态的草稿按项目键落 localStorage。
+ */
 function newSessionInProject(cwd: string) {
   // 新项目占了这个路径：清掉指向别处的过户别名，该路径从此属于新项目
   forgetWorkspaceAliasSource(cwd)
   settings.setActiveWorkspace(cwd)
-  void router.push({ path: '/workbench', query: { task: 'new', cwd, create: '1', t: String(Date.now()) } })
+  void router.push({ path: '/workbench', query: { task: 'new', cwd, t: String(Date.now()) } })
 }
 
 /**

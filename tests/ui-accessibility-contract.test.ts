@@ -184,8 +184,8 @@ describe('核心 UI 可访问性源码契约', () => {
     const sidebar = read('src/layouts/WorkbenchSidebar.vue')
     const composer = read('src/views/workbench/components/ComposerBar.vue')
 
-    // 位置：项目栏里，紧跟「新建会话」的 + 之后（窗口键靠 .project-bar 的 padding 让位）
-    const plusAt = workbenchTemplate.indexOf('@click="newSessionInProject"')
+    // 位置：项目栏里，紧跟「新建任务」的 + 之后（窗口键靠 .project-bar 的 padding 让位）
+    const plusAt = workbenchTemplate.indexOf("query: { task: 'new', cwd: currentProjectPath")
     const popoverAt = workbenchTemplate.indexOf('<MyPopover', plusAt)
     expect(plusAt).toBeGreaterThan(-1)
     expect(popoverAt).toBeGreaterThan(plusAt)

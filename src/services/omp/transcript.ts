@@ -600,7 +600,8 @@ function modelSelector(value: unknown): string {
  *
  * 两个来源的字段完整度不同，且到达顺序不固定：
  * - `get_state` / `model_changed` 带 provider（权威，形如 `wu-gateway/glm-5.3-flash`）；
- * - `message_*` 帧的 `message.model` 常常只有裸 id（形如 `glm-5.3-flash`）。
+ * - `message_*` 帧的 `message.model` 是**该条消息**的模型（描述过去），只做冷启动
+ *   播种（调用方已判空），不再参与覆盖。
  *
  * 若直接赋值，一次「消息帧 → get_state」交替就会让选择器显示名在
  * `provider/id` 与裸 id 之间闪烁。这里按以下规则取舍：
@@ -2262,7 +2263,10 @@ function applyMessageEvent(state: TranscriptState, phase: string, frame: RawFram
   const event = sub(frame, 'assistantMessageEvent') ?? sub(frame, 'data')
 
   const messageModel = modelSelector(field(message, 'model'))
-  if (messageModel) assignModel(state.status, messageModel)
+  // per-message model 只做冷启动播种（status.model 空、首个 get_state 未到）：
+  // 会话内切模型后，仍在跑的旧回合消息带的是旧模型标识，覆盖进去会让输入栏
+  // 在新旧模型之间反复跳——get_state 随后又修回新模型，就是用户实测的闪烁
+  if (messageModel && !state.status.model) assignModel(state.status, messageModel)
   // system 消息此前同样漏进 assistant 正文（归一化区分了它，却没有对应分支落到
   // assistant 处理）。系统行才是它的位置：与压缩/重试提示同一形态，不冒充模型发言。
   if (role === 'system') {

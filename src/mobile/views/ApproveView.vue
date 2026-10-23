@@ -34,7 +34,8 @@ watch(request, (current) => {
   if (current.kind === 'input') inputValue.value = ''
   if (current.kind === 'editor') editorValue.value = ''
   if (current.kind === 'ask') {
-    // 推荐项预选：多选按 recommended 展开，单选推荐项就是默认值
+    // 推荐项预选：单选与多选都预选（多选不支持勾多个，预选推荐项即默认答案），
+    // 用户要改就点别的项或在自由输入框里输入
     const drafts: Record<string, { selected: string[]; custom: string }> = {}
     for (const question of current.questions ?? []) {
       const recommended = question.recommended
@@ -152,31 +153,23 @@ function askDraft(id: string): { selected: string[]; custom: string } {
   return created
 }
 
-function toggleAskOption(questionId: string, label: string, multi: boolean): void {
+/**
+ * 点选：单选语义——点已选项取消，点别的项替换。
+ *
+ * 多选问题也走这里：手机端同样不勾选多个，要答多项在自由输入框里用文字说明
+ * （与桌面端 UiRequestDialog 同一口径）。
+ */
+function toggleAskOption(questionId: string, label: string): void {
   const draft = askDraft(questionId)
-  if (multi) {
-    const index = draft.selected.indexOf(label)
-    if (index >= 0) draft.selected.splice(index, 1)
-    else draft.selected.push(label)
-  } else {
-    draft.selected = draft.selected.includes(label) && draft.selected.length === 1 ? [] : [label]
-  }
+  draft.selected = draft.selected.includes(label) && draft.selected.length === 1 ? [] : [label]
   askDrafts.value = { ...askDrafts.value, [questionId]: draft }
 }
 
-/** 单选已选中选项时不再接受自由文本（omp 会拒绝两者并存的答案） */
-function customDisabled(questionId: string, multi: boolean): boolean {
-  return !multi && askDraft(questionId).selected.length > 0
-}
-
 /** 单选必须二选一：选项与自由文本互斥，否则整份 answers 被服务端拒 */
-function buildAnswer(question: { id: string; multi: boolean }): Record<string, unknown> {
+function buildAnswer(question: { id: string }): Record<string, unknown> {
   const draft = askDraft(question.id)
   const custom = draft.custom.trim()
-  if (!question.multi) {
-    return custom ? { id: question.id, selectedOptions: [], customInput: custom } : { id: question.id, selectedOptions: draft.selected }
-  }
-  return { id: question.id, selectedOptions: draft.selected, ...(custom ? { customInput: custom } : {}) }
+  return custom ? { id: question.id, selectedOptions: [], customInput: custom } : { id: question.id, selectedOptions: draft.selected.slice(0, 1) }
 }
 
 const askComplete = computed(() => {
@@ -228,6 +221,7 @@ function confirmEditor(): void {
         <section v-for="question in request.questions ?? []" :key="question.id" class="question">
           <p v-if="question.header" class="q-head">{{ question.header }}</p>
           <p class="q-text">{{ question.question }}</p>
+          <p v-if="question.multi" class="q-multi-hint">可选多项，请在下方输入框里一并说明</p>
           <button
             v-for="option in question.options"
             :key="option.label"
@@ -235,9 +229,9 @@ function confirmEditor(): void {
             class="option"
             :class="{ on: isAskChosen(question.id, option.label) }"
             :disabled="!canWrite"
-            @click="toggleAskOption(question.id, option.label, question.multi)"
+            @click="toggleAskOption(question.id, option.label)"
           >
-            <span class="option-mark">{{ question.multi ? '☐' : '○' }}</span>
+            <span class="option-mark">○</span>
             <span class="option-body">
               <span class="option-label">{{ option.label }}</span>
               <span v-if="option.description" class="option-desc">{{ option.description }}</span>
@@ -247,8 +241,8 @@ function confirmEditor(): void {
             v-model="askDraft(question.id).custom"
             class="input multi"
             rows="1"
-            :disabled="!canWrite || customDisabled(question.id, question.multi)"
-            placeholder="其他回答…"
+            :disabled="!canWrite"
+            placeholder="也可以直接输入自定义回答（多项请在此一并说明）"
           />
         </section>
         <button type="button" class="send" :disabled="!canWrite || !askComplete" @click="confirmAsk">提交回答</button>
@@ -466,6 +460,13 @@ function confirmEditor(): void {
   color: var(--text-secondary);
   font-size: $fs-sm;
   line-height: 1.6;
+}
+
+/* 多选提示：桌面端不勾选多个，多项答案走自由输入框 */
+.q-multi-hint {
+  margin: 0;
+  color: var(--text-tertiary);
+  font-size: $fs-xs;
 }
 
 .input {

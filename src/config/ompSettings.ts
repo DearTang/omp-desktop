@@ -157,14 +157,97 @@ export function outputLanguageAppendPrompt(language: unknown): string {
  *
  * 「没有 ask 工具就忽略」是给旧版 omp 的兜底：`--mode rpc` 回落路径里 ask 根本没注册，
  * 不点名会让模型调用不存在的工具。
+ *
+ * 「提问时机」写在这里而不是只写在档位指令里，是**覆盖面的考虑**：
+ * 档位指令只在非 edit 档下发（`pendingModeDirectiveKeys` 里 `mode !== 'edit'` 才 push），
+ * 自动编辑档 + 智能计划关闭的会话根本收不到任何档位指令——阶段规则若只挂在
+ * 指令里，这些会话仍会随时弹窗。system prompt 是每会话必达的通道，规则放这里
+ * 才能覆盖所有档位。档位指令里的同款措辞是**加强**（消息里离模型更近）。
  */
 const ASK_TOOL_APPEND_PROMPTS: Record<OmpOutputLanguage, string> = {
-  zh: '提问方式：需要用户在若干互斥方案中拍板、且选项可枚举时，必须调用 ask 工具一次提交全部问题（每题 2–5 个短选项，用 description 写明取舍，用 recommended 标出推荐项），不要在回复正文里罗列编号问题让用户手打答案；能从代码或工具里查到的事实自己查，不要问用户。若本会话工具集里没有 ask 工具，本条不适用。',
-  en: 'Asking the user: when the user must decide between mutually exclusive, enumerable options, call the ask tool and submit every question in one call (2-5 short options per question, tradeoffs in each option description, recommended index on the preferred one); do not list numbered questions in your reply for the user to type answers to. Look up any fact you can get from code or tools yourself instead of asking. If this session has no ask tool, ignore this instruction.',
+  zh: '提问方式：需要用户在若干互斥方案中拍板、且选项可枚举时，必须调用 ask 工具一次提交全部问题（每题 2–5 个短选项，用 description 写明取舍，用 recommended 标出推荐项），不要在回复正文里罗列编号问题让用户手打答案；能从代码或工具里查到的事实自己查，不要问用户。提问时机：只在设计阶段提问——即尚未产出实施计划之前，设计阶段内把待拍板的问题一次问完；一旦计划已获我确认、或本就是无需计划的简单任务而你直接开始执行，即进入执行阶段：不再提问，遇到取舍自行决定并在最终说明里列出。若当前对话模式另有明确限定，以该限定为准。若本会话工具集里没有 ask 工具，本条不适用。',
+  en: 'Asking the user: when the user must decide between mutually exclusive, enumerable options, call the ask tool and submit every question in one call (2-5 short options per question, tradeoffs in each option description, recommended index on the preferred one); do not list numbered questions in your reply for the user to type answers to. Look up any fact you can get from code or tools yourself instead of asking. When to ask: only during the design phase — before an implementation plan exists — and submit all of the pending questions in one call; once the plan is confirmed, or once you start a simple task that needs no plan, you are in the execution phase: do not ask any more, decide trade-offs yourself and list them in the final summary. If the current conversation mode states otherwise, follow that. If this session has no ask tool, ignore this instruction.',
 }
 
 export function askToolAppendPrompt(language: unknown): string {
   return ASK_TOOL_APPEND_PROMPTS[normalizeOutputLanguage(language)]
+}
+
+/**
+ * 设计质疑闸门 → 会话启动时追加的系统提示。
+ *
+ * 背景：功能越堆越多，用户记不住自己定过的设计原则，agent 不问就照做，
+ * 于是同一类信息开出第二种呈现位置、同一需求出现两套写法。这段把
+ * 「何时必须停下来问」写成硬约束；权威清单在 docs/12-design-review.md
+ * （命中触发清单 = 新提示 / 新页面 / 新依赖 / 改规范 / 与规则冲突 / 需求含糊 /
+ * 破坏兼容）。
+ *
+ * 文案形态与 askToolAppendPrompt 同构：强约束措辞 + 具体触发枚举 + 没有 ask
+ * 工具时自我失效（旧版 omp 回落 rpc 时 ask 未注册，不点名会诱导调用不存在的
+ * 工具）。保持单行——注入文本经 Windows `cmd /C` 转发，命令行内嵌换行是 cmd
+ * 解析的边缘行为。
+ *
+ * 「设计阶段」限定同样必要：这道闸门问的是**动手前**的取舍，而执行阶段
+ * （已出计划并获确认）不该再回头改设计。规则同样写进 system prompt 而非只挂
+ * 档位指令——档位指令在自动编辑档 + 智能计划关闭时根本不下发（覆盖面缺口，
+ * 见 askToolAppendPrompt 的同段说明）。
+ */
+const CHALLENGE_GATE_APPEND_PROMPTS: Record<OmpOutputLanguage, string> = {
+  zh: '设计质疑闸门（动手前必查）：需求命中任一条件时必须先用 ask 工具把疑点一次问完再实现——新增或改动任何用户可见提示、新增页面或面板、引入新依赖或新的系统提示词注入、修改 AGENTS.md 或 docs/ 下的规范、需求与既有规则冲突、需求含糊到无法判定验收、删除或重命名既有导出符号；不要替用户拍板，也不要以「授权已覆盖」为由跳过；能从代码或文档里查到的事实自己查，不要问用户。提问时机：只在设计阶段提问——即尚未产出实施计划之前，设计阶段内把疑点一次问完；一旦计划已获我确认、或本就是无需计划的简单任务而你直接开始执行，即进入执行阶段：不再提问，遇到取舍自行决定并在最终说明里列出。若当前对话模式另有明确限定，以该限定为准。若本会话工具集里没有 ask 工具，本条不适用。',
+  en: 'Design challenge gate (check before acting): when a request matches any of these, settle every doubt with the ask tool in one call before implementing — adding or changing any user-visible notice, adding a page or panel, introducing a new dependency or a new system-prompt injection, editing AGENTS.md or the docs/ specifications, a request that conflicts with an existing rule, a requirement too vague to verify, or deleting/renaming an existing exported symbol; never decide for the user and never skip this citing "authorization already granted"; look up any fact you can get from code or docs yourself instead of asking. When to ask: only during the design phase — before an implementation plan exists — and submit all doubts in one call; once the plan is confirmed, or once you start a simple task that needs no plan, you are in the execution phase: do not ask any more, decide trade-offs yourself and list them in the final summary. If the current conversation mode states otherwise, follow that. If this session has no ask tool, ignore this instruction.',
+}
+
+export function challengeGateAppendPrompt(language: unknown): string {
+  return CHALLENGE_GATE_APPEND_PROMPTS[normalizeOutputLanguage(language)]
+}
+
+/**
+ * 交付物验收闭环 → 会话启动时追加的系统提示。
+ *
+ * 背景：实测两个同类任务（单文件 HTML/SVG 动画），另一款 harness 的产出
+ * 明显更好，差异不在模型也不在文风，而在**有没有把「看实物」变成硬约束**。
+ * 它系统性地走「渲染 → 看 → 修」；本侧 113 轮的会话里模型截图 5 次、
+ * 在页面里跑了 62 次探针，却把同一项脚掌偏差反复量到 turn 354，最终
+ * 自述 "I've been repeatedly measuring the same thing — a loop"。
+ *
+ * 所以这段写三件事：
+ * 1. 视觉产物（页面 / 动画 / 图表 / 幻灯片 / UI）必须渲染后亲眼确认，
+ *    不能只靠几何推算宣告完成；
+ * 2. 看不了图（无视觉能力或渲染环境缺失）时改用程序化探针，并如实说明
+ *    「未做视觉确认」——实测另一款 harness 的最终回复正是这么写的，
+ *    可信度远高于 silently 假定正确；
+ * 3. 反测量循环：同一指标连续 3 次读数无变化即停止，那说明它已稳定，
+ *    剩下的偏差是几何固有量（如脚掌长度），不是待修缺陷。
+ *
+ * 单行：注入文本经 Windows `cmd /C` 转发（同 outputLanguageAppendPrompt）。
+ */
+const VERIFICATION_LOOP_APPEND_PROMPTS: Record<OmpOutputLanguage, string> = {
+  zh: '交付验收闭环：产物是页面、动画、图表、幻灯片或任何用户将要观看的视觉内容时，必须先渲染再亲眼确认（浏览器打开、截图、或读取渲染结果），不得只凭几何推算与代码审阅就宣告完成；确认后只修真实缺陷，不追逐无关差异。若当前模型无法查看图像、或本机没有可用渲染环境，改用程序化探针验证（DOM 审计、几何量扫描、功能用例），并在最终说明里如实写明「未做视觉确认」与已完成的替代验证，不要默默假定产物正确。同一指标连续 3 次读数无变化即停止测量——那说明它已稳定，剩余偏差通常是几何固有量（例如脚掌长度导致的偏心），不是待修缺陷；发现自己在重复测量同一件事时立刻停下。',
+  en: 'Verification loop before delivering: when the deliverable is something the user will watch — a page, animation, chart, slide deck or any visual output — render it first and confirm with your own eyes (open it in a browser, take a screenshot, or read the rendered result); do not declare it done from geometry and code review alone. After confirming, fix only real defects and do not chase unrelated differences. If you cannot view images, or no renderer is available on this machine, verify with programmatic probes instead (DOM audit, geometric sweep, functional cases) and state plainly in your final message that visual confirmation was not performed and what you verified instead — never silently assume the output is correct. Stop measuring once the same metric reads the same value three times in a row: that means it is stable, and the remaining offset is usually an intrinsic geometric quantity (for example the eccentricity caused by foot length), not a defect to fix. If you notice you are re-measuring the same thing, stop immediately.',
+}
+
+export function verificationLoopAppendPrompt(language: unknown): string {
+  return VERIFICATION_LOOP_APPEND_PROMPTS[normalizeOutputLanguage(language)]
+}
+
+/**
+ * 最终回复的表达约定 → 会话启动时追加的系统提示。
+ *
+ * 背景：同源实测——另一款 harness 的 system prompt 专门禁掉了
+ * 「A → B → fails」这类箭头链与自造简写，并要求首句直接给结论；
+ * 它的最终回复因此明显更易读。本侧的 Personality 段虽要求 terse，
+ * 但没划出「压缩到看不懂」的边界，模型仍会输出箭头链与指代不明的编号。
+ *
+ * 三条约束：首句给结论；正文写完整句子（禁箭头链、禁自造标签交叉引用）；
+ * 本轮全部结论必须在最后一条文本消息里，工具调用之后的补充文本可能不展示。
+ */
+const COMMUNICATION_APPEND_PROMPTS: Record<OmpOutputLanguage, string> = {
+  zh: '表达约定：最终回复的第一句直接给出结论或结果（用户只想知道「发生了什么 / 做出来了什么」），支撑细节与推理放在之后。正文用完整句子书写，不要用「A → B → 失败」这类箭头链、不要用自造简写或编号标签让读者回头对照，需要说明的概念就地写全。本轮的全部答案、结论与交付说明必须写在最后一条文本消息里，且其后不再有工具调用——工具调用之间穿插的文本可能不会展示给用户；中途出现的重要信息要在最终消息里重述。',
+  en: 'Communication style: open your final message with the outcome or result — the thing the user would ask for if they wanted the short version — and put supporting detail and reasoning after it. Write in complete sentences: no arrow chains such as "A → B → fails", no shorthand or numbered labels you invented that force the reader to look back, and spell out any concept where it is needed. Everything the user needs from this turn — answers, findings, conclusions and deliverables — must be in your final text message, with no tool calls after it, because text between tool calls may not be shown; restate anything important that only appeared mid-turn.',
+}
+
+export function communicationAppendPrompt(language: unknown): string {
+  return COMMUNICATION_APPEND_PROMPTS[normalizeOutputLanguage(language)]
 }
 
 /** 输出语言选项的 i18n 键（走全局键类型，键名 typo 编译期即暴露） */

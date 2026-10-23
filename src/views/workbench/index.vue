@@ -10,7 +10,7 @@ import { useLocale } from '@/composables/useLocale'
 import { MyButton, MyDialog, MyDropdown, MyIcon, MyPopover, MySelect, MyTooltip, confirmDialog, notify, toast } from '@/components/MyUI'
 import type { MyDropdownItem, SelectOption } from '@/components/MyUI'
 import ComposerTextarea from './components/ComposerTextarea.vue'
-import { openInApp, pickFolder, gitWorktreeCreate, gitWorktreeRemove, setPlanPending } from '@/api/omp/commands'
+import { openInApp, pickFolder, gitWorktreeCreate, setPlanPending } from '@/api/omp/commands'
 import { isTauriRuntime } from '@/api/omp/bridge'
 import { requestUsageRefresh } from '@/services/omp/usage-refresh'
 import { fallbackSlashCommands, loadSkillCommands } from '@/services/omp/skill-commands'
@@ -27,10 +27,10 @@ import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { useOmpTerminalStore } from '@/stores/modules/omp-terminal'
 import { useOmpPromptsStore } from '@/stores/modules/omp-prompts'
 import { OMP_OPEN_TARGETS, OPEN_TARGET_LABEL_KEYS, type OmpOpenTarget } from '@/config/ompOpen'
-import { askToolAppendPrompt, outputLanguageAppendPrompt } from '@/config/ompSettings'
+import { askToolAppendPrompt, challengeGateAppendPrompt, communicationAppendPrompt, outputLanguageAppendPrompt, verificationLoopAppendPrompt } from '@/config/ompSettings'
 import { filterDeclaredModels, mergeDeclaredMissing } from '@/config/ompProviders'
 import { catalogToModelInfos, MODEL_CATALOG_TTL_MS } from '@/services/omp/model-catalog'
-import { CHAT_MODE_APPROVAL_TIER, CHAT_MODE_DOT_COLORS, CHAT_MODE_META, CHAT_MODES, normalizeChatMode, stripModeDirective, stripSkillExpansion, type OmpChatMode } from '@/config/ompPrompts'
+import { CHAT_MODE_APPROVAL_TIER, CHAT_MODE_DOT_COLORS, CHAT_MODE_META, CHAT_MODES, isPlanApprovalText, normalizeChatMode, stripModeDirective, stripSkillExpansion, type OmpChatMode } from '@/config/ompPrompts'
 import { useBusinessTypeLabel } from '@/composables/useBusinessTypeLabel'
 import { effortsOf, thinkingLevelsFor, configuredLevelOf } from '@/services/omp/thinking-levels'
 import { OmpSession } from '@/services/omp/rpc-client'
@@ -42,7 +42,7 @@ import {
   restoreFailedModel,
   type SessionFallbackKind,
 } from '@/services/omp/session-exit-reason'
-import { sessionSpawnModelArgs } from '@/services/omp/session-start-args'
+import { sessionSpawnModelArgs, usableRecordedModel } from '@/services/omp/session-start-args'
 import { findPendingPlanId } from '@/services/omp/turn-stats'
 import {
   AUTO_TITLE_LENGTH,
@@ -55,6 +55,7 @@ import {
   allSessions,
   bindTaskSession,
   dropTaskBinding,
+  getRenderSession,
   getSession,
   getTaskSession,
   hasLiveWork,
@@ -134,7 +135,6 @@ interface OpenTask {
   tabId: string
   title: string
   workspace: string
-  exited: boolean
   /** 初始状态与历史已经 settle；输入可编辑不代表消息已经下发 */
   ready: boolean
   /** 新会话：等首条用户消息到达后按内容命名 */
@@ -243,8 +243,16 @@ const welcomeSlashActiveOptionId = computed(() =>
 const activeTaskId = computed(() => String(route.query.task ?? ''))
 
 const activeTask = computed(() => openTasks.value.find((task) => task.taskId === activeTaskId.value) ?? null)
+/**
+ * 当前渲染的会话。
+ *
+ * 走 `getRenderSession` 而非 `getSession`：后者会把 runtime 已释放的 snapshot 会话
+ * 一并返回（那是「退出后回看 transcript」的语义），而这里是渲染链路——冷启动期间
+ * 让一个已 dispose 的旧会话占着会话态模板，消息流会显示它的历史快照，
+ * 即「新会话顶部冒出别处输出」。live + 未退出才渲染，见 getRenderSession 的注释。
+ */
 const activeSession = computed<OmpSession | null>(() =>
-  activeTask.value ? getSession(activeTask.value.tabId) ?? null : null,
+  activeTask.value ? getRenderSession(activeTask.value.tabId) ?? null : null,
 )
 
 // 草稿是 welcomeDraft 的持久化镜像：与当前工作区键内容不一致才写（含发送成功清空后的清键）。
@@ -275,6 +283,29 @@ watch(
         ? welcomeDraft.value
         : ''
     welcomeDraft.value = loadWelcomeDraft(cwd) || unsaved
+  },
+  { immediate: true },
+)
+
+/**
+ * 「新建任务」入口带的 cwd：项目行「+」/手机端新建会话跳 `?task=new&cwd=<项目>`，
+ * 由这里把全局工作区切过去（欢迎态没有会话，activeWorkspace 就是它的项目）。
+ * 归档项目里继续开工视为重新启用：不恢复的话新会话会被旧归档标记挡住
+ * （与旧「新建会话」链路同一条语义，见 restoreProjectIfArchived）。
+ * 在欢迎态草稿 watch 之前同步执行：先切项目，草稿恢复 watch 才会读到该项目的键。
+ */
+watch(
+  () => [route.query.task, route.query.cwd] as const,
+  ([task, cwd], oldValue) => {
+    if (route.path !== '/workbench' || task !== 'new') return
+    const target = String(cwd ?? '').trim()
+    if (!target || target === settings.activeWorkspace) return
+    // 用户自己在下拉里切了项目又跳同一个 task=new：cwd 已与旧值相同则无意图，不抢
+    if (oldValue && String(oldValue[1] ?? '').trim() === target && oldValue[0] === task) return
+    settings.setActiveWorkspace(target)
+    if (projectsStore.restoreProjectIfArchived(target)) {
+      toast(t('omp.projectReactivated', { project: projectsStore.projectNameOf(target) }), { type: 'info' })
+    }
   },
   { immediate: true },
 )
@@ -640,15 +671,14 @@ const welcomeModeMeta = computed(() => CHAT_MODE_META[welcomeModeValue.value])
 /** 模式状态点配色：一颗点表示「放手的程度」（计划蓝/确认黄/编辑绿/完全访问红） */
 const welcomeModeDotColor = computed(() => CHAT_MODE_DOT_COLORS[welcomeModeValue.value] ?? 'var(--text-tertiary)')
 
-/** 富下拉选项：在 MyDropdownItem 基础上携带 command/tip/selected（icon 为注册名而非组件） */
-type ModeMenuOption = Omit<MyDropdownItem, 'icon'> & { command: OmpChatMode; icon: string; tip: string; selected?: boolean }
+/** 富下拉选项：在 MyDropdownItem 基础上携带 command/tip/selected */
+type ModeMenuOption = Omit<MyDropdownItem, 'icon'> & { command: OmpChatMode; tip: string; selected?: boolean }
 
 const welcomeModeMenuItems = computed<ModeMenuOption[]>(() =>
   CHAT_MODES.map((mode) => ({
     command: mode,
     label: t(CHAT_MODE_META[mode].labelKey),
     tip: t(CHAT_MODE_META[mode].tipKey),
-    icon: CHAT_MODE_META[mode].icon,
     selected: mode === welcomeModeValue.value,
   })),
 )
@@ -1055,108 +1085,6 @@ function refreshTasksSoon(): void {
   }
 }
 
-/** 在当前项目新建会话：先按默认名建会话，用户发出首条消息后再按内容命名 */
-async function newSessionInProject() {
-  if (creating.value) return
-  creating.value = true
-  // 出发时停在哪：建会话耗时（omp 冷启动秒级），期间用户可能点了别的会话。
-  // 同步读 route（vue-router 的 currentRoute 是同步 ref），晚到的 push 只在用户
-  // 仍停在原处时才执行，不把人家刚打开的会话顶回新会话。
-  const taskAtRoute = String(route.query.task ?? '')
-  try {
-    // 用全局当前项目，不用 currentProjectPath：后者在会话态取的是**那个会话自己的
-    // workspace**——开了会话级 worktree 的会话它是 wt 子目录，照它建新会话会把新会话
-    // 建进 wt 里，还把 activeWorkspace 永久改成 wt 路径（项目下拉、草稿键全跟着歪）。
-    let workspace = settings.activeWorkspace
-    if (!workspace) {
-      const picked = await pickFolder(t('omp.pickProjectFolder'))
-      if (!picked) return
-      workspace = picked
-      projectsStore.ensureMeta(workspace)
-      // 新选的目录还没有业务类型：先补选再建会话，让会话一开始就带上正确的类型
-      // （类型决定会话输入区展示哪些提示词，建完再问会出现一次错误的 chip 闪现）
-      if (!projectsStore.projects[workspace]?.typeChosen) await askProjectType(workspace, 'new')
-    }
-    settings.setActiveWorkspace(workspace)
-    // 归档项目里继续开工（新建会话）说明它重新启用了：自动恢复可用，否则新会话被旧归档标记挡住
-    if (projectsStore.restoreProjectIfArchived(workspace)) {
-      toast(t('omp.projectReactivated', { project: projectsStore.projectNameOf(workspace) }), { type: 'info' })
-    }
-    // 会话级 worktree（对齐 omp /wt 语义；该能力 RPC 模式不可达，桌面端自建）：
-    // 新建 wt/<时间戳> 分支 + ~/.omp/wt 下的独立目录，会话的 --cwd 指过去，
-    // 原检出目录不动——并发会话互踩工作区（误清未提交改动）从根上隔离。
-    const prepared = await prepareSessionWorktree(workspace)
-    workspace = prepared.workspace
-    const taskId = `new-${Date.now()}`
-    const title = defaultSessionTitle()
-    let session: OmpSession
-    try {
-      const created = await createSession({ taskId, title, workspace })
-      session = created.session
-    } catch (error) {
-      // 会话没建起来，worktree 就成了孤儿（没有任何会话指向它）：直接回收。
-      // 这是唯一可安全自动删除的时机——用户还没在树里写过任何东西。
-      // 会话正常结束后**不**自动删（可能有未提交改动，属破坏性操作，交由用户决定）。
-      // git 命令必须在源仓库里执行（不带 cwd 会被 Rust 侧 project_root 拒成
-      // 「请先打开一个项目」），所以传 sourceCwd；失败只记日志，不掩盖启动失败主因。
-      if (prepared.worktreePath && prepared.sourceCwd) {
-        void gitWorktreeRemove(prepared.sourceCwd, prepared.worktreePath).catch((removeError) => {
-          logWarn('workbench', '回收孤儿 worktree 失败', {
-            path: prepared.worktreePath,
-            message: removeError instanceof Error ? removeError.message : String(removeError),
-          })
-        })
-      }
-      startFailedToast(error)
-      return
-    }
-    // 注意：**不要**把 worktree 路径登记成项目。那会让项目下拉里出现一堆
-    // wt-<时间戳> 假项目，且它们只能走「归档 + 彻底删除」链路才清得掉，会永久累积；
-    // 会话本身已按 cwd 分组显示，不需要额外元信息。
-    // 会话文件已生成：把默认名登记给侧栏（发出首条消息后再按内容改写）
-    const sessionId = session.state.status.sessionId
-    if (sessionId) projectsStore.setSessionName(sessionId, title)
-    refreshTasksSoon()
-    // 新会话是否被推到前台：建会话耗时（omp 冷启动秒级），用户可能已经点了别的会话。
-    // 只有真的切过来了才往下搬草稿——否则 composerRef 是那个会话的输入栏，
-    // 照搬会把草稿写进无关会话，用户看到的是「新会话把别处的内容带进来了」。
-    // 判定必须在 push 之前做：push 一执行 route.task 就是新 taskId，之后再比就恒真。
-    const becameForeground = String(route.query.task ?? '') === taskAtRoute
-    if (becameForeground) {
-      await router.push({ path: '/workbench', query: { task: taskId, cwd: workspace } })
-    }
-    // 上次欢迎页没发完的草稿接进新会话：内容搬家（回填成功才清键），
-    // 「重新点新建会话」直接找回上一次没编辑完的内容。键用源项目路径：
-    // 开了会话级 worktree 时 workspace 已指向 wt 目录，草稿是按原项目存的。
-    // 没搬成的草稿留在原键：下次进欢迎态或新会话真正前台时仍能找回，不会丢。
-    const draftCwd = prepared.sourceCwd || workspace
-    const carried = loadWelcomeDraft(draftCwd)
-    if (becameForeground && carried.trim()) {
-      await nextTick() // 等会话态的 ComposerBar 渲染出来，composerRef 才有目标
-      if (await composerRef.value?.fillDraft(carried, { overwrite: false })) {
-        saveWelcomeDraft(draftCwd, '')
-      }
-    }
-  } finally {
-    creating.value = false
-  }
-}
-
-/** 侧栏项目行「+」的入口：/workbench?create=1&cwd=<项目> 触发在当前项目新建会话 */
-watch(
-  () => route.query.create,
-  async (flag) => {
-    if (flag !== '1' || route.path !== '/workbench') return
-    await newSessionInProject()
-    if (route.query.create === '1') {
-      const nextQuery = { ...route.query }
-      delete nextQuery.create
-      await router.replace({ path: route.path, query: nextQuery })
-    }
-  },
-  { immediate: true },
-)
-
 async function chooseWorkspace(): Promise<string | null> {
   const picked = await pickFolder(t('omp.pickWorkspace'))
   if (picked) settings.setActiveWorkspace(picked)
@@ -1234,6 +1162,8 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
     defaultModel: settings.resolvedModel,
     defaultThinking: settings.defaultThinking,
     forceModel: options.forceModel || pendingModel,
+    recordedModel: options.resumeId ? tasksStore.recordedModelOf(options.resumeId) : '',
+    knownSelectors: settings.modelCatalog.map((item) => item.selector),
   })
   // 新会话以设置里的默认模式起步；会话内模式下拉只改本会话（不回写默认）。
   //
@@ -1256,7 +1186,17 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
   session.chatMode = normalizeChatMode(settings.chatMode)
   session.onExit = (code) => {
     const task = openTasks.value.find((item) => item.tabId === tabId)
-    if (task) task.exited = true
+    // 进程没了就必须把条目从 openTasks 摘掉：activeSession 只渲染 live 会话
+    // （getRenderSession），留着 exited 条目会让 activeTask 非空而 activeSession 为 null，
+    // 会话态模板直接消失、用户被弹回欢迎态。exit 后要回看 transcript 的路径是侧栏
+    // 重新 resume（route watcher 会重建条目），不需要它继续占位。
+    openTasks.value = openTasks.value.filter((item) => item.tabId !== tabId)
+    // 当前正停在这个会话上：显式跳欢迎态，别让 onActivated 的「恢复最近会话」
+    // 把一个刚退出的 taskId 又拉回来（closeTask 里同一处理）。
+    // 用 task.taskId 而非 options.taskId：新建会话的 new-<ts> 可能已迁成文件 id。
+    if (task && activeTaskId.value === task.taskId) {
+      void router.replace({ path: '/workbench', query: { task: 'new' } })
+    }
     if (code === null || code === 0) return
 
     const stderr = session.stderrText
@@ -1283,9 +1223,18 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
     // stderr 尾部只留 64KB（rpc-client 的 slice）：尾行可能正好切在模型名中间，
     // `stepFun/step-5-prev` 与完整名形态相同、正则分不出。对照模型目录确认存在
     // 才用它——目录里没有的名字当 --model 传下去，第二次启动只会以另一种方式失败。
-    const known = new Set(settings.modelCatalog.map((item) => item.selector))
+    //
+    // 存在性判定**大小写不敏感**（撞名场景下会话文件记 `stepFun/step-5-preview`、
+    // 目录里是 `stepfun/step-5-preview`，大小写不敏感匹配才算「模型还在」），
+    // 命中则用目录的**真实写法**作为重试值——直接拿原样名字当 --model 会让引擎
+    // 落到内置 provider 的端点上（实测 `api.stepfun.ai` 而非用户自配的
+    // `api.stepfun.com/step_plan/v1`）。
+    //
+    // catalog 为空（尚未加载）时不否掉记录值，与旧语义一致：那时无从判断，
+    // 宁可让回退试一次，也不要过早把用户推向「去设置里挑模型」。
+    const knownSelectors = settings.modelCatalog.map((item) => item.selector)
     const recorded = restoreFailedModel(stderr)
-    const usableRecorded = recorded && (known.size === 0 || known.has(recorded)) ? recorded : ''
+    const usableRecorded = recorded ? usableRecordedModel(recorded, knownSelectors) : ''
     const fallback = pickSessionFallback({ reason, tried, fallbackModel, usableRecorded })
 
     // 持久化的默认模型失效（omp 升级后模型名变化等）会让 omp 启动即退出：
@@ -1311,12 +1260,16 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
     // （实测 stepFun/step-5-preview：`--resume <id>` 必退，`--resume <id> --model <同款>` 正常起）。
     // 那时会话文件里记的模型名依然有效，把它从 stderr 里取回显式塞进 --model 即可绕过，
     // 不需要用户先去设置里挑模型。
+    //
+    // 这条路径现在只是**兜底**：`sessionSpawnModelArgs` 已在 resume 前把「记录值与目录
+    // 大小写不一致」的选择器归一成 `--model`（见 createSession），撞名会话第一次启动
+    // 就成功，走不到这里。走到这里的只剩模型真被删/改名——提示文案要说清这一点。
     if (fallback === 'session-model' && options.resumeId) {
       tried.add('session-model')
       // 自动切换登记过待切换模型时优先用它：那是用户明确要求的改写，
       // 而"会话记录的模型已失效"恰恰说明记录里的值不能用——pending 反而更可能是对的。
       // 两者都没有才退回全局默认；全局默认也没有时用 stderr 里报出来的那个模型
-      // （omp 自己认它，见上）。选择规则见 pickRetryModel。
+      // （omp 自己认它，见上；已按目录大小写归一，见 usableRecorded）。选择规则见 pickRetryModel。
       const retryModel = pickRetryModel({
         pendingModel: options.pendingModel,
         fallback: fallbackModel,
@@ -1394,7 +1347,6 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
     tabId,
     title: options.title,
     workspace: options.workspace,
-    exited: false,
     ready: false,
     // 只有恢复的历史会话才用 omp 里的名称，新会话保留传入的默认名
     pendingTitle: !options.resumeId,
@@ -1419,6 +1371,9 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
       appendSystemPrompt: [
         outputLanguageAppendPrompt(settings.outputLanguage),
         askToolAppendPrompt(settings.outputLanguage),
+        challengeGateAppendPrompt(settings.outputLanguage),
+        verificationLoopAppendPrompt(settings.outputLanguage),
+        communicationAppendPrompt(settings.outputLanguage),
         sessionMemoryPromptFor(options.taskId, options.workspace, memoryLabel.value),
         sessionGuardPromptFor(options.taskId, options.workspace),
       ]
@@ -1432,6 +1387,12 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
     })
     // start 之后仍要等 omp ready、状态快照和历史分页完成；用户可以先输入，
     // 但所有消息发送会由 OmpSession 统一等待这个 promise，避免历史与新消息交错。
+    //
+    // **必须显式交给会话**（setInitialLoadPromise）：waitForInputReady 等的
+    // initialLoadPromise 默认是一条已 resolve 的空 promise，不接就等于没有闸门——
+    // 欢迎态首条消息会在 omp ready 后立刻下发，而此刻 loadHistory 可能还在翻页
+    // （长会话数十页、秒级），首条 prompt 的 message_* 帧与历史页交错归并，
+    // 用户看到的就是「新会话顶部冒出别的内容」。
     const initialLoad = Promise.allSettled([
       session.refreshState().then(async () => {
         // 恢复的会话用 omp 里的名称覆盖侧栏标题（新会话保持默认名等首条消息）
@@ -1476,6 +1437,9 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
         })
       }
     })
+    // 闸门必须在任何 await 用户动作之前就位：initialLoad 自身也要 settle（不是 reject），
+    // 所以这里包一层 catch——加载失败不该把会话锁死（进程退出仍由 exited 负责拦截）。
+    session.setInitialLoadPromise(initialLoad.then(() => undefined))
     void initialLoad.catch(() => undefined)
     // 继续上次中断的工作：历史与状态都加载完之后再下发 /retry。
     // 顺序不能反——/retry 要剥掉上次失败/中止的 assistant 回合并重发，
@@ -2048,6 +2012,30 @@ watch(
   },
 )
 
+/**
+ * 恢复会话的进入前档位（自动切进 plan 时记下的那个）并清掉联动记账。
+ *
+ * 按钮批准与打字批准两条路径共用：按钮路径见 `runPlanConfirm`，打字路径见
+ * `submit`。此前只有按钮路径会恢复——用户直接打字回复计划时
+ * `session.chatMode` 停在 plan（引擎 always-ask 只读档），此后每个写工具
+ * 都被引擎拦下弹审批，用户以为「批准了计划」实际得到「只读模式」。
+ *
+ * `silent` 用于打字路径：那里紧接着就发用户自己的消息，toast 会抢在它前面，
+ * 两条提示叠在一起读起来像故障。
+ */
+async function restorePlanMode(session: OmpSession, silent = false): Promise<void> {
+  const restore = planLinkPrevMode.get(session.tabId)
+  if (!restore || session.chatMode === restore) return
+  planLinkSwitching.set(session.tabId, restore)
+  session.chatMode = restore
+  // switchApprovalTier 返回 true 才提示：false = 进程不在（档位本来就无从改）
+  // 或改写失败（它自己已弹原因）。两种都不该再说「已恢复」。
+  const applied = await session.switchApprovalTier(CHAT_MODE_APPROVAL_TIER[restore])
+  if (applied && !silent) {
+    toast(t('omp.planAutoExit', { mode: t(CHAT_MODE_META[restore].labelKey) }), { type: 'success' })
+  }
+}
+
 /** 计划卡片「按计划执行」：先恢复档位再下发确认，让执行回合直接落在可写档 */
 async function runPlanConfirm() {
   const session = activeSession.value
@@ -2063,27 +2051,63 @@ async function runPlanConfirm() {
   // 让出事件循环的窗口里快速双击能穿过上面的守卫重入（本函数注释防的就是它）。
   sessionCommandPending.value = true
   try {
-    const restore = planLinkPrevMode.get(session.tabId)
-    // switchApprovalTier 返回 true 才提示：false = 进程不在（档位本来就无从改）
-    // 或改写失败（它自己已弹原因）。两种都不该再说「已恢复」。
-    if (restore && session.chatMode !== restore) {
-      planLinkSwitching.set(session.tabId, restore)
-      session.chatMode = restore
-      const applied = await session.switchApprovalTier(CHAT_MODE_APPROVAL_TIER[restore])
-      if (applied) toast(t('omp.planAutoExit', { mode: t(CHAT_MODE_META[restore].labelKey) }), { type: 'success' })
-    }
+    await restorePlanMode(session)
     planLinkPrevMode.delete(session.tabId)
     planLinkSwitching.delete(session.tabId)
     // 引擎 todo 续跑提醒的恢复交给 planGateOpen watcher：它盯着 pendingPlanAwaiting，
     // 这里的 prompt 一发出去计划就不再是「末尾最后一条」，watcher 随即翻假并恢复提醒。
-    // 确认消息不走 buildMessage：宿主 extras 可能残留欢迎页附件（会被拼进正文），
-    // 且确认本身也不该触发模式指令记账
-    await session.prompt(t('omp.planRun'), 'followUp')
+    // 确认消息不走 buildMessage 的常规路径：宿主 extras 可能残留欢迎页附件（会被拼进正文），
+    // 且确认本身不该触发模式指令记账。**但档位指令必须重发**：模型上下文里留着的
+    // 仍是刚才的 plan 档指令，不重发的话「执行阶段不再提问」这条边界不会生效——
+    // 恢复的是引擎档位（overlay），恢复不了模型收到的指令。
+    // forceModeDirective 绕开签名判定（签名没变，但上下文里的指令是旧的）。
+    const confirmText = extras.buildMessage(t('omp.planRun'), session, {
+      attachments: [],
+      forceModeDirective: true,
+    })
+    // 记账闭包先取走、发送成功后再提交：取晚了会被下一次 buildMessage 覆盖
+    // （用户在 await 窗口里发新消息就会覆盖），提交早了则失败重发时丢指令。
+    const modeCommit = extras.takeModeDirectiveCommit()
+    await session.prompt(confirmText, 'followUp')
+    modeCommit?.()
   } catch (error) {
     toast(error instanceof Error ? error.message : t('omp.sendFailed'), { type: 'error' })
   } finally {
     sessionCommandPending.value = false
   }
+}
+
+/**
+ * 打字批准计划的宿主钩子（ComposerBar `onBeforeSend`）。
+ *
+ * 两条路径的分工：点「按计划执行」走 `runPlanConfirm`，打字走这里。返回 true
+ * 表示宿主已把会话恢复成执行档，输入框据此改用执行档指令拼装。
+ *
+ * 判定条件是两个同时成立：
+ * - 消息流末尾挂着待确认的计划（`findPendingPlanId` 非空）；
+ * - 用户这句话是指名批准（`isPlanApprovalText`）——说「这里改成 X」是调整计划，
+ *   那种情况留在 plan 档是对的，让模型重新出计划。
+ *
+ * 未命中时返回 false，输入框按常规路径拼装（此时仍是 plan 档指令）。
+ */
+async function approvePlanByTyping(text: string): Promise<boolean> {
+  const session = activeSession.value
+  if (!session || session.isDisposed) return false
+  if (session.state.status.exitCode !== null) return false
+  if (findPendingPlanId(session.state.messages) === null) return false
+  if (!isPlanApprovalText(text)) return false
+  // 恢复档位会写 overlay 文件（await），与发送排在同一把 sessionCommandPending
+  // 锁外——这里先占锁再恢复，防止恢复期间用户又点了一次「按计划执行」重入。
+  if (sessionCommandPending.value) return false
+  sessionCommandPending.value = true
+  try {
+    await restorePlanMode(session, true)
+    planLinkPrevMode.delete(session.tabId)
+    planLinkSwitching.delete(session.tabId)
+  } finally {
+    sessionCommandPending.value = false
+  }
+  return true
 }
 
 /** 路由 query 驱动：打开历史任务；t 是同任务重新打开的意图令牌，必须显式监听 */
@@ -2143,7 +2167,6 @@ watch(
         tabId: bound.tabId,
         title: projectsStore.sessionTitleOf(taskId, taskId),
         workspace: String(cwd || bound.cwd || ''),
-        exited: false,
         ready: true,
         pendingTitle: false,
         pendingUnnamedTitle: false,
@@ -2317,7 +2340,7 @@ onBeforeUnmount(() => {
     @dragleave="dragOver = false"
     @drop="onHtmlDrop"
   >
-    <!-- 项目行：会话态与新建任务态共用（切换项目 / 新建项目 / 新建会话）
+    <!-- 项目行：会话态与新建任务态共用（切换项目 / 新建项目 / 新建任务）
          提到内容框外面、通栏钉在主区顶端：只有这样它才和侧栏工具行、窗口键
          落在同一条 44px 顶排上，窗口键也才能贴在它右端而不是悬在卡片上沿。
          deep：整排空白处是 Tauri 拖拽区（双击最大化同样由 Tauri 接管），按钮/下拉自动豁免 -->
@@ -2406,13 +2429,20 @@ onBeforeUnmount(() => {
         </button>
       </MyTooltip>
 
-      <MyTooltip :content="t('omp.newSessionInProject')" placement="bottom">
-        <button type="button" class="project-action" @click="newSessionInProject">
+      <!-- 新建任务：跳欢迎态并保持当前项目（未提交的输入由欢迎态按项目键持久化，
+           不会再因建会话 / 重启丢失）。与侧栏顶排「新建任务」同一界面。 -->
+      <MyTooltip :content="t('omp.newTask')" placement="bottom">
+        <button
+          type="button"
+          class="project-action"
+          :aria-label="t('omp.newTask')"
+          @click="router.push({ path: '/workbench', query: { task: 'new', cwd: currentProjectPath, t: String(Date.now()) } })"
+        >
           <MyIcon name="Plus" />
         </button>
       </MyTooltip>
 
-      <!-- 快捷键：钉在「新建会话」右侧、窗口键左侧。一半条目是全局键（Ctrl+K / Ctrl+N），
+      <!-- 快捷键：钉在「新建任务」右侧、窗口键左侧。一半条目是全局键（Ctrl+K / Ctrl+N），
            放在这里既不像原先那样藏在会话底栏要开完会话才够得着，也不占用侧栏顶排的工具位。 -->
       <MyPopover placement="bottom-end" trigger="click" :width="330">
         <button
@@ -2497,6 +2527,7 @@ onBeforeUnmount(() => {
               :menu-ceiling="projectBarEl"
               :pending-sequence="pendingSequence"
               :rule-count="attachedRuleCount"
+              :on-before-send="approvePlanByTyping"
               @sent="onComposerSent"
               @open-memories="sessionUi.memoriesOpen = true"
               @manage-models="openModelSettings"
@@ -2706,7 +2737,6 @@ onBeforeUnmount(() => {
                 </button>
                 <template #item="{ item }">
                   <span class="mode-menu-item">
-                    <MyIcon :name="(item as unknown as ModeMenuOption).icon" class="mode-menu-icon" />
                     <span class="mode-menu-text">
                       <span class="mode-menu-label">{{ item.label }}</span>
                       <span class="mode-menu-tip">{{ (item as unknown as ModeMenuOption).tip }}</span>
@@ -3543,12 +3573,6 @@ onBeforeUnmount(() => {
   gap: $space-2;
   min-width: 250px;
   color: var(--text-secondary);
-}
-
-.mode-menu-icon {
-  flex-shrink: 0;
-  display: inline-flex;
-  color: var(--accent);
 }
 
 .mode-menu-text {

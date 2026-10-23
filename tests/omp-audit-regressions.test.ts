@@ -21,6 +21,18 @@ import { createTranscriptState } from '@/services/omp/transcript'
 import type { OmpSession } from '@/services/omp/rpc-client'
 import type { OmpGoalState, OmpUiRequest } from '@/api/omp/types'
 
+/**
+ * 渲染冲刷：两次 nextTick。
+ *
+ * 组件里的焦点搬运（focusAskOption）自身挂在一个 nextTick 上，事件处理后要再等
+ * 一拍才看得到 DOM 结果；挂载时 teleport 的 .el-dialog 也要一拍才进 document。
+ * 用确定性 tick 而不是 sleep：不绑定真实时间，也不会把竞态藏成超时。
+ */
+async function flush(): Promise<void> {
+  await nextTick()
+  await nextTick()
+}
+
 function goalState(): OmpGoalState {
   return {
     enabled: true,
@@ -136,6 +148,154 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
       requestedAt: Date.now(),
     }
   }
+
+  /**
+   * 多选问题按单选处理：点两个选项只保留最后一个，且不允许勾选态残留。
+   *
+   * 桌面端不支持勾选多个（复选框在窄卡片上看不出选了几个），要答多项请在
+   * 第 4 项自由输入框里用文字说明——界面上由 askMultiHint 指明。
+   */
+  it('多选问题只保留单选：点两个选项只发后点的那个', async () => {
+    const request = askRequest()
+    const { session, calls } = makeSession({ goal: null, uiRequests: [request] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await flush()
+
+    // 第 1 题（单选）
+    const first = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    first.find((b) => (b.textContent ?? '').includes('PostgreSQL'))?.click()
+    await flush()
+    // 翻到第 2 题（多选）：连点两个选项
+    const next = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+      (b.getAttribute('aria-label') ?? '').includes('下一题'),
+    ) as HTMLElement | undefined
+    next?.click()
+    await flush()
+    const multi = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    multi.find((b) => (b.textContent ?? '').includes('缓存'))?.click()
+    await flush()
+    multi.find((b) => (b.textContent ?? '').includes('队列'))?.click()
+    await flush()
+
+    // 只保留后点的「队列」，且前一个不再是选中态
+    const after = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    expect(after.find((b) => (b.textContent ?? '').includes('队列'))?.className ?? '').toContain('is-chosen')
+    expect(after.find((b) => (b.textContent ?? '').includes('缓存'))?.className ?? '').not.toContain('is-chosen')
+
+    const confirm = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+      (b.textContent ?? '').trim().includes('确认'),
+    ) as HTMLElement | undefined
+    confirm?.click()
+    await flush()
+
+    const respond = calls.find((c) => c.method === 'respondUi')
+    const payload = respond?.args[1] as { answers: Array<Record<string, unknown>> } | undefined
+    const answers = payload?.answers ?? []
+    const second = answers.find((a) => a.id === 'q2')
+    expect(second?.selectedOptions).toEqual(['队列'])
+    wrapper.unmount()
+  })
+
+  /**
+   * 方向键必须能移到第 4 项（自由输入框）。
+   *
+   * 回归：askHighlight 的循环此前只按 options.length 取模，第 4 项永远高亮不了
+   * ——键盘用户只能靠 Tab 或鼠标才能进输入框，「↑↓ 走完所有选项」的约定不成立。
+   */
+  it('方向键可移到第 4 项（自由输入框）', async () => {
+    const request = askRequest()
+    const { session } = makeSession({ goal: null, uiRequests: [request] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await flush()
+
+    const card = document.querySelector('.el-dialog .ui-request-ask') as HTMLElement
+    // 第 1 题有 2 个选项 + 第 4 项 = 3 个可高亮项；按两次 ↓ 落在第 4 项上
+    card.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+    await flush()
+    card.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+    await flush()
+
+    // 第 4 项那一行带高亮类，焦点也落到它的输入框里
+    expect(document.querySelector('.ask-option--custom')?.className ?? '').toContain('is-highlight')
+    expect(document.activeElement).toBe(
+      document.querySelector('.ask-option--custom input'),
+    )
+    wrapper.unmount()
+  })
+
+  /**
+   * 第 4 项上按空格 = 光标进输入框（不写草稿）。
+   *
+   * 与「空格 = 选中选项」分开：输入框不是选项，选中它没有意义，用户要的是开始打字。
+   */
+  it('第 4 项上按空格把焦点送进输入框', async () => {
+    const request = askRequest()
+    const { session, calls } = makeSession({ goal: null, uiRequests: [request] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await flush()
+
+    const card = document.querySelector('.el-dialog .ui-request-ask') as HTMLElement
+    card.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+    await flush()
+    card.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+    await flush()
+    card.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }))
+    await flush()
+
+    expect(document.activeElement).toBe(document.querySelector('.ask-option--custom input'))
+    // 空格不进草稿：没有选项被选中，也没有提交
+    const chosen = [...document.querySelectorAll('.el-dialog .ask-option.is-chosen')]
+    expect(chosen).toHaveLength(0)
+    expect(calls.find((c) => c.method === 'respondUi')).toBeFalsy()
+    wrapper.unmount()
+  })
+
+  /**
+   * 第 4 项上按 Enter = 聚焦输入框，**不翻页**。
+   *
+   * 回归：焦点落在 `.el-dialog` 容器上时，方向键已能把高亮移到第 4 项，但那时的
+   * Enter 走的是 askAdvance——第 2 题填完文本按 Enter 会直接跳到第 3 题，
+   * omp 收齐 N 份答案的契约被绕过（少答一题整份被拒）。
+   * 提交语义只由输入框内的 @keydown.enter 承担（见上一用例）。
+   */
+  it('第 4 项上按 Enter 只聚焦输入框，不翻页也不提交', async () => {
+    const request = askRequest()
+    const { session, calls } = makeSession({ goal: null, uiRequests: [request] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await flush()
+
+    const card = document.querySelector('.el-dialog .ui-request-ask') as HTMLElement
+    // 第 1 题：2 个选项 + 第 4 项，按两次 ↓ 落在第 4 项
+    card.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+    await flush()
+    card.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+    await flush()
+
+    card.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    await flush()
+
+    // 焦点进输入框，仍停在第 1 题，没有发出应答
+    expect(document.activeElement).toBe(document.querySelector('.ask-option--custom input'))
+    expect(document.querySelector('.el-dialog .ask-pager-count')?.textContent?.trim()).toBe('1 / 2')
+    expect(calls.find((c) => c.method === 'respondUi')).toBeFalsy()
+    wrapper.unmount()
+  })
 
   it('单选只选选项时，答案不带 customInput', async () => {
     const request = askRequest()
@@ -288,6 +448,174 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     expect(answers[0]?.selectedOptions).toEqual(['PostgreSQL'])
     expect(answers[1]?.id).toBe('q2')
     expect(answers[1]?.selectedOptions).toEqual(['缓存'])
+    wrapper.unmount()
+  })
+
+  /**
+   * 窗口打开后焦点落在 `.el-dialog` 容器上时，↑↓/Enter/Esc 必须生效。
+   *
+   * 回归：ask 的 keydown 原先只挂在卡片 `@keydown` 上，而 EP 的 focus trap 用
+   * `focus-start-el: "container"`——弹窗打开后焦点在对话框容器（卡片的祖先）上，
+   * 卡片及其子元素都不是事件目标，于是「打开后按上下键/回车毫无反应」。
+   * select 分支早因同一根因改挂 document，ask 分支漏改。
+   */
+  it('焦点在对话框容器上时方向键与回车仍生效', async () => {
+    const request = askRequest()
+    const { session } = makeSession({ goal: null, uiRequests: [request] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await flush()
+
+    const dialog = document.querySelector('.el-dialog') as HTMLElement
+    // ↓ 移动高亮到第 2 项（目标 = 容器，即真实打开态的焦点位置）
+    dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+    await flush()
+    expect(
+      (document.querySelectorAll('.el-dialog .ask-option')[1]?.className ?? ''),
+    ).toContain('is-highlight')
+
+    // 空格选中高亮项
+    dialog.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }))
+    await flush()
+    expect(
+      (document.querySelectorAll('.el-dialog .ask-option')[1]?.className ?? ''),
+    ).toContain('is-chosen')
+    wrapper.unmount()
+  })
+
+  /**
+   * document 级监听不得串到别的对话框。
+   *
+   * 归属按「同一个 .el-dialog」判定：焦点在 EP 焦点容器上时目标是卡片的祖先，
+   * 按 contains 会把上面那条正在修的场景原样漏掉，因此只能比对 dialog 根。
+   * 别的弹层（输入框叠在 ask 之上）里的按键必须放行，否则用户在第二个弹窗里
+   * 连回车都发不出去。
+   */
+  it('document 级键盘不串到另一个对话框', async () => {
+    const request = askRequest()
+    const { session, calls } = makeSession({ goal: null, uiRequests: [request] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await flush()
+
+    // 另一个对话框的容器（不属于本卡片所在 dialog）
+    const foreign = document.createElement('div')
+    foreign.className = 'el-dialog'
+    document.body.appendChild(foreign)
+    foreign.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    foreign.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await flush()
+    expect(calls.find((c) => c.method === 'respondUi')).toBeFalsy()
+    foreign.remove()
+    wrapper.unmount()
+  })
+
+  /**
+   * 自由输入框 = 第 4 个选项：选中别的选项后直接打字，自动让位。
+   *
+   * 旧行为是输入框被 disabled + 「如需自定义请先取消选择」——用户得先手动取消
+   * 已选项才能打字。现在按「第 4 项」处理：一打字就清掉其他已选项，无需取消。
+   */
+  it('已选选项后再打字，自动切到第 4 项（无需先取消选择）', async () => {
+    const request = askRequest()
+    const { session, calls } = makeSession({ goal: null, uiRequests: [request] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await flush()
+
+    // 第 1 题先点一个选项
+    const optionButtons = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    optionButtons.find((b) => (b.textContent ?? '').includes('PostgreSQL'))?.click()
+    await flush()
+
+    // 直接打字：输入框必须仍可写，且其他选项被自动取消
+    const input = [...document.querySelectorAll('.el-dialog input')].find(
+      (el) => (el.getAttribute('placeholder') ?? '').includes('自定义'),
+    ) as HTMLInputElement | undefined
+    expect(input?.disabled).toBeFalsy()
+    input!.value = '用 MySQL'
+    input!.dispatchEvent(new Event('input', { bubbles: true }))
+    await flush()
+    expect(
+      (optionButtons.find((b) => (b.textContent ?? '').includes('PostgreSQL'))?.className ?? ''),
+    ).not.toContain('is-chosen')
+
+    // 翻到第 2 题（多选）并提交：第 1 题只发文本，不与选项并存（omp 单选契约）
+    const next = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+      (b.getAttribute('aria-label') ?? '').includes('下一题'),
+    ) as HTMLElement | undefined
+    next?.click()
+    await flush()
+    const multiButtons = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    multiButtons.find((b) => (b.textContent ?? '').includes('缓存'))?.click()
+    await flush()
+    const confirm = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+      (b.textContent ?? '').trim().includes('确认'),
+    ) as HTMLElement | undefined
+    confirm?.click()
+    await flush()
+
+    const respond = calls.find((c) => c.method === 'respondUi')
+    // respondUi 的第二个参数固定为载荷对象（session 替身按调用顺序记录），
+    // 这里只读 answers 一个字段，故显式命名该形状而不是逐点访问。
+    const payload = respond?.args[1] as { answers: Array<Record<string, unknown>> } | undefined
+    const answers = payload?.answers ?? []
+    const first = answers.find((a) => a.id === 'q1')
+    expect(first?.selectedOptions).toEqual([])
+    expect(first?.customInput).toBe('用 MySQL')
+    wrapper.unmount()
+  })
+
+  /**
+   * 第 4 项里按 Enter = 确认第 4 项。
+   *
+   * 末题直接提交；非末题先翻页（答案已写进草稿）——omp 收齐 N 份答案的契约
+   * 不能被 Enter 绕过后少发几份。
+   */
+  it('自由输入框里按 Enter 推进（末题提交）', async () => {
+    const request = askRequest()
+    const { session, calls } = makeSession({ goal: null, uiRequests: [request] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await flush()
+
+    const input = [...document.querySelectorAll('.el-dialog input')].find(
+      (el) => (el.getAttribute('placeholder') ?? '').includes('自定义'),
+    ) as HTMLInputElement | undefined
+    input!.value = '用 MySQL'
+    input!.dispatchEvent(new Event('input', { bubbles: true }))
+    // Enter：非末题先翻页，不发应答
+    input!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    await flush()
+    expect(document.querySelector('.el-dialog .ask-pager-count')?.textContent?.trim()).toBe('2 / 2')
+    expect(calls.find((c) => c.method === 'respondUi')).toBeFalsy()
+
+    // 末题填内容再按 Enter：整份提交
+    const second = [...document.querySelectorAll('.el-dialog input')].find(
+      (el) => (el.getAttribute('placeholder') ?? '').includes('自定义'),
+    ) as HTMLInputElement | undefined
+    second!.value = '缓存与队列都要'
+    second!.dispatchEvent(new Event('input', { bubbles: true }))
+    second!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    await flush()
+
+    const respond = calls.find((c) => c.method === 'respondUi')
+    const payload = respond?.args[1] as { answers: Array<Record<string, unknown>> } | undefined
+    const answers = payload?.answers ?? []
+    expect(answers.map((a) => a.id)).toEqual(['q1', 'q2'])
+    expect(answers.find((a) => a.id === 'q2')?.customInput).toBe('缓存与队列都要')
     wrapper.unmount()
   })
 

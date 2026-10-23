@@ -10,7 +10,7 @@ import { createPinia } from 'pinia'
 import ElementPlus from 'element-plus'
 import { i18n } from '@/languages'
 import { setupMyUII18n } from 'myui'
-import { directiveMarkerOf, MODE_DIRECTIVE_MARKERS as markers, pendingModeDirectiveKeys, stripModeDirective, type OmpChatMode } from '@/config/ompPrompts'
+import { directiveMarkerOf, isPlanApprovalText, MODE_DIRECTIVE_MARKERS as markers, pendingModeDirectiveKeys, stripModeDirective, type OmpChatMode } from '@/config/ompPrompts'
 import { useComposerExtras } from '@/views/workbench/components/composer-extras'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import zh from '@/languages/modules/zh'
@@ -173,6 +173,29 @@ describe('智能计划闸门：优先级与确认来源写死在词条里', () =
       expect(smart).not.toContain('\n\n')
       expect(full).not.toContain('\n\n')
     })
+
+    // 设计疑点节：计划必须单列一节，模型才有固定的落点写「哪里和既有原则冲突」，
+    // 否则质疑只存在于模型脑内，用户看不到、也无法逐条驳回
+    it(`${locale}：智能计划要求计划里单列设计疑点一节`, () => {
+      expect(smart).toContain(locale === 'zh' ? '设计疑点与待确认项' : 'Design doubts and open questions')
+      expect(smart).toContain(locale === 'zh' ? '没有疑点则写「无」' : 'write "none"')
+    })
+
+    // 2026-10-23 用户反馈：完全访问下仍弹窗问设计问题。根因是「必须调用 ask」
+    // 写成了无条件硬约束，没有阶段概念。修复把「设计阶段可问 / 执行阶段不问」
+    // 写进词条——两个阶段词条都要有，否则自动编辑档（不下发档位指令、
+    // 只吃智能附录）会缺边界。
+    it(`${locale}：智能计划词条声明设计阶段 / 执行阶段边界`, () => {
+      expect(smart).toContain(locale === 'zh' ? '设计阶段' : 'design phase')
+      expect(smart).toContain(locale === 'zh' ? '执行阶段' : 'execution phase')
+      expect(smart).toContain(locale === 'zh' ? '不再提问' : 'do not ask any more')
+    })
+
+    it(`${locale}：完全访问词条声明设计阶段 / 执行阶段边界`, () => {
+      expect(full).toContain(locale === 'zh' ? '设计阶段' : 'design phase')
+      expect(full).toContain(locale === 'zh' ? '执行阶段' : 'execution phase')
+      expect(full).toContain(locale === 'zh' ? '不再提问' : 'do not ask any more')
+    })
   }
 })
 
@@ -237,6 +260,39 @@ describe('buildMessage（会话记账的一次性行为）', () => {
     expect(vm.extras.buildMessage('你好', makeSession('edit'))).toBe('你好')
   })
 
+  // 2026-10-23：计划批准后恢复原档位时，模型上下文里留着的仍是 plan 档指令，
+  // 「执行阶段不再提问」的边界不会生效。forceModeDirective 让新档位指令当场重发。
+  it('forceModeDirective：签名未变也强制重发当前档位指令（计划批准后恢复原档位用）', () => {
+    const vm = mountExtras()
+    vm.settings.chatMode = 'full'
+    vm.settings.smartPlanEnabled = true
+    const session = makeSession('full')
+
+    // 首条下发一次，提交记账
+    expect(vm.extras.buildMessage('做这个功能', session)).toContain('【完全访问】')
+    vm.extras.takeModeDirectiveCommit()?.()
+
+    // 签名一致时常规路径不再带指令
+    expect(vm.extras.buildMessage('继续', session)).toBe('继续')
+
+    // 强制路径无视签名，把当前档位指令重发
+    const forced = vm.extras.buildMessage('按计划执行', session, { forceModeDirective: true })
+    expect(forced).toContain('【完全访问】')
+    expect(forced.endsWith('按计划执行')).toBe(true)
+  })
+
+  it('forceModeDirective 不受会话签名记账影响：强制发一次后常规路径仍按签名判定', () => {
+    const vm = mountExtras()
+    vm.settings.chatMode = 'full'
+    vm.settings.smartPlanEnabled = false
+    const session = makeSession('full')
+
+    const forced = vm.extras.buildMessage('按计划执行', session, { forceModeDirective: true })
+    expect(forced).toContain('【完全访问】')
+    // 强制路径不写签名：常规路径仍会因「签名未提交」重发，说明两者互不干扰
+    expect(session.modeSignature).toBeNull()
+  })
+
   it('会话未初始化模式（chatMode=null）时回落全局默认', () => {
     const vm = mountExtras()
     vm.settings.chatMode = 'full'
@@ -257,5 +313,73 @@ describe('buildMessage（会话记账的一次性行为）', () => {
     const first = vm.extras.buildMessage('你好', session)
     expect(first).toContain('【计划模式】')
     expect(first.endsWith('你好')).toBe(true)
+  })
+
+  // 2026-10-23：打字批准计划时 session.chatMode 已被宿主恢复成执行档，
+  // 但消息仍要走 buildMessage——planApproval 保证不把 plan 档指令
+  // （「在此之前不要创建、修改或删除任何文件」）拼进执行意图里。
+  it('planApproval：不拼 plan 档指令，改拼当前（已恢复）档位的指令', () => {
+    const vm = mountExtras()
+    vm.settings.chatMode = 'full'
+    vm.settings.smartPlanEnabled = true
+    const session = makeSession('full')
+
+    const text = vm.extras.buildMessage('按计划执行', session, { planApproval: true })
+    expect(text).toContain('【完全访问】')
+    expect(text).not.toContain('【计划模式】')
+    expect(text.endsWith('按计划执行')).toBe(true)
+  })
+
+  it('planApproval：自动编辑档（恢复目标）下只带智能附录，不带 plan 指令', () => {
+    const vm = mountExtras()
+    vm.settings.chatMode = 'edit'
+    vm.settings.smartPlanEnabled = true
+    const session = makeSession('edit')
+
+    const text = vm.extras.buildMessage('按计划执行', session, { planApproval: true })
+    expect(text).toContain('【智能计划】')
+    expect(text).not.toContain('【计划模式】')
+  })
+
+  // 宿主恢复失败（planLinkPrevMode 没有记账）时 session.chatMode 仍是 plan：
+  // 这条消息必须仍然不拼 plan 指令——那一条写着「在此之前不要创建、修改或删除
+  // 任何文件」，与用户刚批准的「按计划执行」直接矛盾，会让模型拒绝动手。
+  it('planApproval：宿主没能恢复档位（chatMode 仍是 plan）也不拼 plan 指令', () => {
+    const vm = mountExtras()
+    vm.settings.chatMode = 'plan'
+    vm.settings.smartPlanEnabled = false
+    const session = makeSession('plan')
+
+    const text = vm.extras.buildMessage('按计划执行', session, { planApproval: true })
+    expect(text).not.toContain('【计划模式】')
+    expect(text.endsWith('按计划执行')).toBe(true)
+  })
+})
+
+describe('isPlanApprovalText（打字批准计划的识别）', () => {
+  it('指名批准的措辞命中', () => {
+    expect(isPlanApprovalText('按计划执行')).toBe(true)
+    expect(isPlanApprovalText(' 按计划来吧 ')).toBe(true)
+    expect(isPlanApprovalText('方案 A')).toBe(true)
+    expect(isPlanApprovalText('继续实施')).toBe(true)
+    expect(isPlanApprovalText('执行计划')).toBe(true)
+    expect(isPlanApprovalText('批准')).toBe(true)
+    expect(isPlanApprovalText('就按这个方案')).toBe(true)
+    expect(isPlanApprovalText('同意该方案')).toBe(true)
+  })
+
+  it('调整计划 / 追问 / 空文本不算批准（留在 plan 档让模型重新出计划）', () => {
+    expect(isPlanApprovalText('这里改成 X')).toBe(false)
+    expect(isPlanApprovalText('第三步的路径不对')).toBe(false)
+    expect(isPlanApprovalText('先看看第二个文件')).toBe(false)
+    expect(isPlanApprovalText('')).toBe(false)
+    expect(isPlanApprovalText('   ')).toBe(false)
+  })
+
+  it('否定式优先：一句里同时出现批准词与取消词时按不批准处理', () => {
+    expect(isPlanApprovalText('先别按计划执行')).toBe(false)
+    expect(isPlanApprovalText('暂时不执行计划')).toBe(false)
+    expect(isPlanApprovalText('等等，先取消')).toBe(false)
+    expect(isPlanApprovalText('暂缓批准')).toBe(false)
   })
 })

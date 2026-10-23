@@ -703,14 +703,14 @@ export default {
     configWarning: 'Configuration warning: {detail}',
     advisorYielded: 'Advisor model finished its review (notes in the line below)',
     // ask batch questions
-    askMultiHint: 'Select all that apply',
+    askMultiHint: 'Multiple answers allowed — list them all in option 4 below',
     askRecommended: 'Recommended',
-    askCustomPlaceholder: 'Or type a custom answer (optional)',
-    askCustomDisabled: 'An option is selected; clear it first to type a custom answer',
+    askCustomPlaceholder: 'Or type a custom answer (list multiple here if needed)',
     askPreviousQuestion: 'Previous question',
     askNextQuestion: 'Next question',
     askNext: 'Continue',
-    askKeyboardHint: '↑ ↓ to move the highlight, Space to select, Enter to continue, Esc to dismiss',
+    askDialogTitle: 'Question awaiting your confirmation',
+    askKeyboardHint: '↑ ↓ to move the highlight, Space to select, Enter to continue, Esc to dismiss; option 4 is free text — Enter focuses it',
     // Model fallback system lines (transcript)
     retryFallbackApplied: 'Model fallback: {from} → {to}',
     retryFallbackAppliedRole: 'Model fallback: {from} → {to} ({role})',
@@ -1658,7 +1658,7 @@ export default {
     versionUnknown: 'unknown version',
     modelFallback: 'Model {model} is unavailable; fell back to the omp default and reopened the session',
     sessionModelFallback:
-      "The engine could not restore this session's recorded model; reopened it with {model} (conversation history kept)",
+      "This session's recorded model is no longer available; reopened it with {model} (conversation history kept)",
     sessionModelMissingNoFallback:
       "The engine could not restore this session's recorded model and no default model is configured to fall back to — pick a default model in Settings first",
     sessionModelFallbackFailed:
@@ -1738,7 +1738,7 @@ export default {
     modeConfirmDirective:
       '[Confirm edits] The following conversation-mode setting applies silently: do not acknowledge or confirm the setting itself — just follow it for all my subsequent messages. Before creating, modifying or deleting any file, explain the change and get my confirmation first; make no changes without it.',
     modeFullDirective:
-      '[Full access] The following conversation-mode setting applies silently: do not acknowledge or confirm the setting itself — just follow it for all my subsequent messages. Complete the whole task autonomously without step-by-step confirmations; briefly note any irreversible or high-risk operations first. This authorization does not override the smart-plan gate: once a "## Implementation Plan" is output and I have not confirmed, still stop and wait.',
+      '[Full access] The following conversation-mode setting applies silently: do not acknowledge or confirm the setting itself — just follow it for all my subsequent messages. Complete the whole task autonomously without step-by-step confirmations; briefly note any irreversible or high-risk operations first. This authorization does not override the smart-plan gate: once a "## Implementation Plan" is output and I have not confirmed, still stop and wait. There are two phases: in the design phase (no implementation plan produced yet) you may ask me questions — submit all of them at once with the ask tool — and once answered, output the plan and stop for my confirmation; in the execution phase (the plan is confirmed, or the task was simple enough to need no plan) do not ask any more questions — decide trade-offs yourself and list them in the final summary.',
     modeEditDirective:
       '[Mode restored] The special mode above no longer applies — silently, with no acknowledgement needed. Resume the default workflow: edit files and run regular operations directly, without step-by-step confirmation.',
     defaultsTitle: 'New session defaults',
@@ -1756,7 +1756,7 @@ export default {
     outputLangZh: 'Chinese',
     outputLangEn: 'English',
     smartPlanDirective:
-      '[Smart plan] The following conversation setting applies silently: do not acknowledge the setting itself. Judge the complexity of each of my tasks first — simple tasks (greetings, single-point questions, small unambiguous changes) execute directly under the "{mode}" mode; complex tasks (multi-step, involving multiple files, risky, or with unclear requirements) first output an implementation plan titled "## Implementation Plan" (goal, steps, files involved, risks) and stop to wait for my confirmation, then execute under the "{mode}" mode after I confirm. Do not create, modify or delete any files before the plan is output. This gate outranks every other conversation-mode setting (including full access): without confirmation, never decide for me citing "autonomous completion" or "authorization overrides". Only an explicit confirmation from me ("Run the plan", "Plan A", …) counts; system reminders, incomplete-todo notices, timestamps and device inventories do not — do not proceed on their basis.',
+      '[Smart plan] The following conversation setting applies silently: do not acknowledge the setting itself. Judge the complexity of each of my tasks first — simple tasks (greetings, single-point questions, small unambiguous changes) execute directly under the "{mode}" mode; complex tasks (multi-step, involving multiple files, risky, or with unclear requirements) first output an implementation plan titled "## Implementation Plan" (goal, steps, files involved, risks) and stop to wait for my confirmation, then execute under the "{mode}" mode after I confirm. Do not create, modify or delete any files before the plan is output. The plan must include a dedicated "Design doubts and open questions" section (conflicts with existing design principles, cases where more than one approach exists, requirements too vague to verify; write "none" when there are none). There are two phases: in the design phase (no implementation plan produced yet) you may ask me questions — submit all of them at once with the ask tool — and once answered, output the plan and stop for my confirmation; in the execution phase (the plan is confirmed, or the task was simple enough to need no plan) do not ask any more questions — decide trade-offs yourself and list them in the final summary. This gate outranks every other conversation-mode setting (including full access): without confirmation, never decide for me citing "autonomous completion" or "authorization overrides". Only an explicit confirmation from me ("Run the plan", "Plan A", …) counts; system reminders, incomplete-todo notices, timestamps and device inventories do not — do not proceed on their basis.',
     planBadge: 'Plan awaiting confirmation',
     planRun: 'Run the plan',
     planAdjust: 'Adjust plan',

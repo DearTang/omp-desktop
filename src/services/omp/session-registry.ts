@@ -251,6 +251,32 @@ export function removeSession(tabId: string): void {
   registryTick.value += 1
 }
 
+/**
+ * 渲染层取会话：**只给 live**，已 dispose / 已退出的会话一律 undefined。
+ *
+ * 与 getSession 的差别在 snapshot：后者会把 runtime 已释放（LRU 降级、进程退出）
+ * 的会话也返回，用于「退出后回看 transcript」。渲染链路不能这么用——那种会话的
+ * `state.messages` 是它自己最后那一刻的快照，与用户当前要看的会话不是同一份数据。
+ * 新开会话冷启动（omp ready + 历史翻页要数秒）期间若让这种旧会话占着会话态模板，
+ * 消息流会短暂显示上一个会话的内容，即「新会话顶部冒出别处输出」。
+ *
+ * 退出后回看请显式走 getSession（调用方自己承担这是历史数据的语义）。
+ */
+export function getRenderSession(tabId: string): OmpSession | undefined {
+  // 显式读注册表代数：与 getSession 同口径，回收后 computed 能失效重算
+  void registryTick.value
+  const live = liveSessions.get(tabId)
+  if (!live) return undefined
+  // dispose / 进程退出双重判定：live 表里的会话也可能刚被 releaseRuntime 置 disposed
+  // （hook 会搬去 snapshot，但异常路径下兜底判断更稳）
+  if (live.isDisposed) return undefined
+  // 两个状态都要看，缺一个就有漏：`releaseRuntime`（LRU 降级 / 主动 dispose）只置
+  // exited 不动 exitCode，而进程自然退出走 SessionExit 帧只置 exitCode
+  if (live.state.status.exited) return undefined
+  if (live.state.status.exitCode !== null) return undefined
+  return live
+}
+
 /** 全部在册会话（live + 有界 snapshot；调用方仍应自行过滤 isDisposed）。 */
 export function allSessions(): OmpSession[] {
   void registryTick.value

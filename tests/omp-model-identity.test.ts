@@ -66,4 +66,41 @@ describe('模型标识稳定性', () => {
     }
     expect([...seen]).toEqual(['wu-gateway/glm-5.3-flash'])
   })
+
+  // 会话内切模型后旧回合仍在跑：消息帧带的是旧模型标识，绝不能把它写回 status，
+  // 否则输入栏在新模型与旧模型之间反复跳（get_state 随后又修回新模型）
+  it('会话内切模型后旧回合消息帧不把 status 打回旧模型', () => {
+    const state = createTranscriptState()
+
+    applySnapshot(state, { model: { id: 'glm-5.3-flash', provider: 'wu-gateway' } })
+    expect(state.status.model).toBe('wu-gateway/glm-5.3-flash')
+
+    // 切到新模型：model_changed + get_state
+    applyFrame(state, { type: 'model_changed' })
+    applySnapshot(state, { model: { id: 'glm-5.2', provider: 'wu-gateway' } })
+    expect(state.status.model).toBe('wu-gateway/glm-5.2')
+
+    // 旧回合仍在流式，消息帧带旧模型（裸 id）
+    applyFrame(state, frame('message_update', {
+      message: { role: 'assistant', content: [{ type: 'text', text: '旧回合还在吐' }], model: { id: 'glm-5.3-flash' } },
+    }))
+    expect(state.status.model).toBe('wu-gateway/glm-5.2')
+
+    // 新回合消息帧带新模型（裸 id）：同样不覆盖，值保持稳定
+    applyFrame(state, frame('message_update', {
+      message: { role: 'assistant', content: [{ type: 'text', text: '新回合' }], model: { id: 'glm-5.2' } },
+    }))
+    expect(state.status.model).toBe('wu-gateway/glm-5.2')
+  })
+
+  // 冷启动：首个 get_state 未到时消息帧要能播种，否则那几秒选择器显示空占位
+  it('status.model 为空时消息帧仍播种（冷启动首帧）', () => {
+    const state = createTranscriptState()
+    expect(state.status.model).toBe('')
+
+    applyFrame(state, frame('message_update', {
+      message: { role: 'assistant', content: [{ type: 'text', text: 'hi' }], model: { id: 'glm-5.3-flash', provider: 'wu-gateway' } },
+    }))
+    expect(state.status.model).toBe('wu-gateway/glm-5.3-flash')
+  })
 })

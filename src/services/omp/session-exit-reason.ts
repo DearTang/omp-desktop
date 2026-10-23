@@ -59,6 +59,13 @@ export function classifyOmpExit(stderr: string): OmpExitReasonKind | null {
  * **不能**靠正则判断「尾行被 64KB 截断」——`stepFun/step-5-prev` 与完整名
  * 形态相同。那一层校验在调用方做：拿到的名字要在模型目录里真的存在才用
  * （见 workbench 的 session-model-missing 分支）。
+ *
+ * **注意大小写**：这个名字是会话文件里的**原始记录值**，可能与当前 models.yml
+ * 的 provider key 不一致（2026-10-23 实测：自定义 `stepFun` 与内置 `stepfun`
+ * 撞名时，引擎 provider 索引按小写归一使该模型在索引里撞成歧义，`--resume` 必退）。
+ * 调用方把它塞进 `--model` 前应先按模型目录归一大小写
+ * （见 `session-start-args.ts` 的 `normalizeRecordedSelector`）——原样传会落到
+ * 内置 provider 的端点上，而不是用户自己配的那个。
  */
 const MODEL_SELECTOR = /Could not restore model ([\w.-]+(?:\/[\w.-]+)+)/
 

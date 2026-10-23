@@ -25,6 +25,8 @@
 - 版本号唯一来源 `src-tauri/Cargo.toml`；Cargo 缓存 `CARGO_HOME=G:/Rust/cargo_cache`，
   target-dir 由 `G:/Rust/cargo_cache/config.toml` 指向 `G:/Rust/cargo_target`。
 - 自进化链路（会话扫描 → 候选 → 人工确认 → 写 `AGENTS.evolved.md`）：`docs/agent-evolution.md`。
+- **开发前设计质疑闸门 / 设计红线单一权威**：`docs/12-design-review.md`
+  （命中触发清单必须先停下问，不得直接实现）。
 - **发布 / 打包**：见 `docs/packing.md`（触发词、确认门、令牌位置、完整步骤）。
 
 ## 导航

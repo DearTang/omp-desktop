@@ -49,12 +49,12 @@ export const CHAT_MODE_APPROVAL_TIER: Record<OmpChatMode, OmpApprovalMode> = {
   full: 'yolo',
 }
 
-/** 模式 → 图标 + i18n 键（标签/说明/正文指令前缀） */
-export const CHAT_MODE_META: Record<OmpChatMode, { icon: string; labelKey: string; tipKey: string }> = {
-  plan: { icon: 'Document', labelKey: 'omp.modePlan', tipKey: 'omp.modePlanTip' },
-  confirm: { icon: 'Warning', labelKey: 'omp.modeConfirm', tipKey: 'omp.modeConfirmTip' },
-  edit: { icon: 'EditPen', labelKey: 'omp.modeEdit', tipKey: 'omp.modeEditTip' },
-  full: { icon: 'Promotion', labelKey: 'omp.modeFull', tipKey: 'omp.modeFullTip' },
+/** 模式 → i18n 键（标签/说明/正文指令前缀） */
+export const CHAT_MODE_META: Record<OmpChatMode, { labelKey: string; tipKey: string }> = {
+  plan: { labelKey: 'omp.modePlan', tipKey: 'omp.modePlanTip' },
+  confirm: { labelKey: 'omp.modeConfirm', tipKey: 'omp.modeConfirmTip' },
+  edit: { labelKey: 'omp.modeEdit', tipKey: 'omp.modeEditTip' },
+  full: { labelKey: 'omp.modeFull', tipKey: 'omp.modeFullTip' },
 }
 
 /**
@@ -111,14 +111,59 @@ export function pendingModeDirectiveKeys(
   state: ModeDirectiveState | null,
 ): { keys: string[]; signature: string; sent: boolean } {
   const signature = `${mode}|${smart}`
-  const keys: string[] = []
-  if (mode !== 'edit') keys.push(CHAT_MODE_DIRECTIVE_KEYS[mode])
-  if (smart && mode !== 'plan') keys.push('omp.smartPlanDirective')
+  const keys = modeDirectiveKeysFor(mode, smart)
   // 新会话（无状态）按当前档位直接下发；已有状态且签名一致：不再下发
   if (state && state.signature === signature) return { keys: [], signature, sent: state.sent }
   // 签名变化但新状态没有任何指令（如切回 edit 且智能关闭），而上下文留有旧指令：补恢复指令
   if (!keys.length && state?.sent) keys.push('omp.modeEditDirective')
   return { keys, signature, sent: keys.length > 0 }
+}
+
+/**
+ * 某档位（+ 智能开关）应当下发的指令键（不查记账）。
+ *
+ * 与 pendingModeDirectiveKeys 的「本次要不要发」判定分开：后者看签名是否变过，
+ * 这里只回答「这个档位对应哪些指令」。强制重发场景（计划批准后恢复原档位）
+ * 需要后者——签名没变，但模型上下文里留着的仍是旧档位的指令。
+ */
+export function modeDirectiveKeysFor(mode: OmpChatMode, smart: boolean): string[] {
+  const keys: string[] = []
+  if (mode !== 'edit') keys.push(CHAT_MODE_DIRECTIVE_KEYS[mode])
+  if (smart && mode !== 'plan') keys.push('omp.smartPlanDirective')
+  return keys
+}
+
+/**
+ * 用户消息是否构成「批准计划」（打字路径，非点「按计划执行」按钮）。
+ *
+ * 为什么需要：点按钮走 `runPlanConfirm` 会恢复进入前的对话模式；而用户直接
+ * 打字回复计划时没有任何路径改回它——`session.chatMode` 停在 plan（引擎
+ * always-ask 只读档），此后每个写工具都会被引擎拦下弹审批。用户以为
+ * 「批准了计划」，实际得到的是「只读模式 + 每步审批」。
+ *
+ * 判定是**指名式**的：必须出现「按计划执行 / 方案 A / 继续实施」这类指向计划的
+ * 词。说「这里改成 X」是调整计划，不是批准——那种情况留在 plan 档是对的。
+ * 命中不了就退回按钮路径（用户点一下即可），错误方向是「没执行」而非
+ * 「乱弹审批」，可自愈。
+ *
+ * 不匹配否定式：用户说「先别做 / 等等」也不该被当成批准。
+ */
+const PLAN_APPROVAL_PATTERNS: readonly RegExp[] = [
+  /按计划(执行|来|做|走|推进)/,
+  /^方案\s*[A-Za-z0-9一二三四五六]/,
+  /继续(实施|执行|开发|实现)/,
+  /^(执行|实施)(计划|吧|下去)/,
+  /批准/,
+  /同意(该|此|这个)?方案/,
+  /就按(这个|该|此)?(方案|计划)/,
+]
+
+export function isPlanApprovalText(text: string): boolean {
+  const trimmed = text.trim()
+  if (!trimmed) return false
+  // 否定式先行：一句里同时出现「按计划」和「先别」时，按不批准处理
+  if (/(先别|暂时不|先不要|等等|暂缓|取消)/.test(trimmed)) return false
+  return PLAN_APPROVAL_PATTERNS.some((pattern) => pattern.test(trimmed))
 }
 
 /**

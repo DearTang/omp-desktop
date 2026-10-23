@@ -1,18 +1,13 @@
 /**
- * 新建会话（项目栏「+」）的回归。
+ * 「新建任务」统一入口的回归（项目栏「+」/侧栏项目行「+」→ 欢迎态）。
  *
- * 锁四处修复：
- * 1. `newSessionInProject` 用 `settings.activeWorkspace` 而非 `currentProjectPath`：
- *    会话态时后者是**那个会话自己的 workspace**（开了 worktree 就是 wt 子目录），
- *    照它建新会话会把新会话建进 wt，并把 activeWorkspace 永久改成 wt 路径。
- * 2. 草稿搬家只在新会话真的切到前台时才发生：建会话耗时（omp 冷启动秒级），用户可能
- *    已经点了别的会话，此时 `composerRef` 是那个会话的输入栏，照搬会把草稿写进
- *    无关会话；未搬成的草稿留在原键，不丢。
- * 3. `adoptSessionFileId` 先改路由再改 openTasks 键：反序会让 activeTask 的 find
- *    瞬间谁都匹配不上 → 会话态整棵卸载重挂。
- * 4. 路由 watcher 增加 sessionId 反查兜底：openTasks 还留着 new-<ts> 而侧栏已扫到
- *    文件 id 时，按文件 id 找不到条目会 resume 同一会话文件、起第二个 omp 进程并
- *    新开 tab——原 tab 里未发送的草稿按 tabId 存档，从此取不回来。
+ * 锁三处修复：
+ * 1. 两个「+」都不再直接建会话进程：一律进 `?task=new` 欢迎态，
+ *    未提交的输入走欢迎态按项目键的 localStorage 持久化（重启 / 切走都不丢）。
+ *    此前「新建会话」另起一条 createSession 链路，草稿只在内存快照里，重启即丢。
+ * 2. `?task=new&cwd=<项目>` 的 cwd 必须被消费：否则「+」跳过去项目没切，
+ *    草稿键还是上一个项目的（手机端新建会话同样跳这条路由）。
+ * 3. 欢迎态草稿按 cwd 分键、发送后清键：切项目不串稿，发送成功不复活旧内容。
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryHistory, createRouter } from 'vue-router'
@@ -24,6 +19,7 @@ import { i18n } from '@/languages'
 import { setupMyUII18n } from 'myui'
 import WorkbenchHome from '@/views/workbench/index.vue'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
+import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { disposeAllSessions, getTaskSession } from '@/services/omp/session-registry'
 
 /** 每个 tab 分配唯一 mock sessionId：mock 默认把所有会话推成同一个 'mock-session'，
@@ -51,9 +47,9 @@ vi.mock('@/api/omp/bridge', async () => {
             if (parsed.sessionId === 'mock-session') parsed.sessionId = unique
             const nested = parsed.payload
             if (nested && typeof nested === 'object') {
-              const state = (nested as Record<string, unknown>).state
-              if (state && typeof state === 'object' && (state as Record<string, unknown>).sessionId === 'mock-session') {
-                ;(state as Record<string, unknown>).sessionId = unique
+              const state = (nested as { state?: { sessionId?: string } }).state
+              if (state && typeof state === 'object' && state.sessionId === 'mock-session') {
+                state.sessionId = unique
               }
             }
             handler({ ...payload, frame: JSON.stringify(parsed) })
@@ -99,8 +95,8 @@ async function mountWorkbench() {
   return { wrapper, router, pinia }
 }
 
-function composerText(wrapper: VueWrapper): string {
-  const el = wrapper.find('.composer-bar textarea').element as HTMLTextAreaElement
+function welcomeText(wrapper: VueWrapper): string {
+  const el = wrapper.find('.welcome-input textarea').element as HTMLTextAreaElement
   return el.value
 }
 
@@ -110,94 +106,74 @@ afterEach(() => {
 
 enableAutoUnmount(afterEach)
 
-describe('新建会话（项目栏「+」）', () => {
-  it('建会话时不切走：存留草稿照常搬进新会话，键被清掉', async () => {
+describe('新建任务入口（统一进欢迎态）', () => {
+  it('?task=new&cwd=<项目> 切到该项目，草稿按该项目键落盘（重启不丢）', async () => {
     localStorage.clear()
-    localStorage.setItem('omp.welcome-draft:F:\\projY', '欢迎页未发出的草稿')
     const { wrapper, router, pinia } = await mountWorkbench()
     const settings = useOmpSettingsStore(pinia)
-    settings.activeWorkspace = 'F:\\projY'
+    const draftOf = (cwd: string) => localStorage.getItem(`omp.welcome-draft:${cwd}`)
+
+    // 先停在另一个项目：证明 cwd 真的把全局工作区切了过去
+    settings.activeWorkspace = 'F:\\projA'
     await flushPromises()
 
-    await router.push({ path: '/workbench', query: { task: 'new', cwd: 'F:\\projY', create: '1', t: '1' } })
-    await vi.waitFor(() => expect(wrapper.find('.composer-bar').exists()).toBe(true), { timeout: 8000 })
-    await new Promise((resolve) => setTimeout(resolve, 600))
+    // 等价「项目行 +」/ 手机端新建会话的路由
+    await router.push({ path: '/workbench', query: { task: 'new', cwd: 'F:\\projY', t: '1' } })
     await flushPromises()
 
-    expect(composerText(wrapper), '存留草稿应搬进新会话').toBe('欢迎页未发出的草稿')
-    expect(localStorage.getItem('omp.welcome-draft:F:\\projY'), '搬家后键应清掉').toBe(null)
+    expect(settings.activeWorkspace, 'cwd 应把工作区切到目标项目').toBe('F:\\projY')
+    expect(wrapper.find('.welcome').exists(), '应停在欢迎态（不建会话）').toBe(true)
+    expect(wrapper.find('.composer-bar').exists(), '不得直接起会话输入栏').toBe(false)
+
+    await wrapper.find('.welcome-input textarea').setValue('没提交的内容')
+    await flushPromises()
+    expect(draftOf('F:\\projY'), '未提交内容应按目标项目键持久化').toBe('没提交的内容')
+
+    // 切走再回来（等价重启后重新进入）：内容从键里恢复
+    await router.push({ path: '/workbench', query: { task: 'new', cwd: 'F:\\projA', t: '2' } })
+    await flushPromises()
+    expect(welcomeText(wrapper), '切到别的项目应读那个项目的草稿').toBe('')
+
+    await router.push({ path: '/workbench', query: { task: 'new', cwd: 'F:\\projY', t: '3' } })
+    await flushPromises()
+    expect(welcomeText(wrapper), '回到该项目应恢复上次未提交的内容').toBe('没提交的内容')
     wrapper.unmount()
   })
 
-  it('新建会话在欢迎页之后切换再切回，草稿保留', async () => {
+  it('归档项目里点「+」：视为重新启用，不弹归档拦截', async () => {
     localStorage.clear()
     const { wrapper, router, pinia } = await mountWorkbench()
     const settings = useOmpSettingsStore(pinia)
-    settings.activeWorkspace = 'F:\\projX'
+    const projects = useOmpProjectsStore(pinia)
+    projects.ensureMeta('F:\\archived')
+    projects.archiveProject('F:\\archived')
+
+    await router.push({ path: '/workbench', query: { task: 'new', cwd: 'F:\\archived', t: '1' } })
     await flushPromises()
 
-    await router.push({ path: '/workbench', query: { task: 'new', cwd: 'F:\\projX', create: '1', t: '1' } })
-    await vi.waitFor(() => expect(wrapper.find('.composer-bar').exists()).toBe(true), { timeout: 8000 })
-    const newTaskId = await vi.waitFor(() => {
-      const id = String(router.currentRoute.value.query.task)
-      expect(id, '应已迁移到文件 id').toMatch(/^mock-session-/)
-      return id
-    }, { timeout: 8000 })
-    await new Promise((resolve) => setTimeout(resolve, 500))
-    await flushPromises()
-
-    await wrapper.find('.composer-bar textarea').setValue('新会话里未发送的内容')
-    await flushPromises()
-
-    // 切到历史会话再切回
-    await router.push({ path: '/workbench', query: { task: 'mock-task-1', cwd: 'F:\\projX', t: '2' } })
-    await vi.waitFor(() => expect(wrapper.find('.composer-bar').exists()).toBe(true), { timeout: 8000 })
-    await new Promise((resolve) => setTimeout(resolve, 500))
-    await flushPromises()
-
-    await router.push({ path: '/workbench', query: { task: newTaskId, cwd: 'F:\\projX', t: '3' } })
-    await vi.waitFor(() => expect(wrapper.find('.composer-bar').exists()).toBe(true), { timeout: 8000 })
-    await new Promise((resolve) => setTimeout(resolve, 500))
-    await flushPromises()
-
-    expect(composerText(wrapper), '切回新会话草稿应保留').toBe('新会话里未发送的内容')
+    expect(settings.activeWorkspace).toBe('F:\\archived')
+    expect(projects.isProjectArchived('F:\\archived'), '归档项目里继续开工应恢复可用').toBe(false)
+    expect(wrapper.find('.welcome').exists()).toBe(true)
     wrapper.unmount()
   })
 
-  it('按 openTasks 里的 taskId 切回（等价侧栏点那一行）复用同一 tab，草稿保留', async () => {
+  it('欢迎态发送后建会话，草稿键被清掉（不复活已发送内容）', async () => {
     localStorage.clear()
+    localStorage.setItem('omp.welcome-draft:F:\\projZ', '待发送的内容')
     const { wrapper, router, pinia } = await mountWorkbench()
     const settings = useOmpSettingsStore(pinia)
-    settings.activeWorkspace = 'F:\\projX'
-    await flushPromises()
 
-    await router.push({ path: '/workbench', query: { task: 'new', cwd: 'F:\\projX', create: '1', t: '1' } })
+    await router.push({ path: '/workbench', query: { task: 'new', cwd: 'F:\\projZ', t: '1' } })
+    await flushPromises()
+    expect(welcomeText(wrapper), '进入欢迎态应恢复该项目的草稿').toBe('待发送的内容')
+
+    // 走真实发送链路（与「新建任务界面发出首条消息」同一条）
+    await wrapper.find('.welcome-send-btn').trigger('click')
     await vi.waitFor(() => expect(wrapper.find('.composer-bar').exists()).toBe(true), { timeout: 8000 })
-    await new Promise((resolve) => setTimeout(resolve, 600))
     await flushPromises()
 
-    // 侧栏点行给的是 openTasks 里的 taskId（已从 new-<ts> 迁到 omp 文件 id）
-    interface OpenTaskDiag { taskId: string; tabId: string }
-    const vm = wrapper.vm as unknown as { openTasks: OpenTaskDiag[] }
-    const task = vm.openTasks[vm.openTasks.length - 1]
-    expect(task.taskId, '应已迁移到文件 id').toMatch(/^mock-session-/)
-
-    await wrapper.find('.composer-bar textarea').setValue('未发送的草稿')
-    await flushPromises()
-
-    await router.push({ path: '/workbench', query: { task: 'mock-task-1', cwd: 'F:\\projX', t: '2' } })
-    await vi.waitFor(() => expect(wrapper.find('.composer-bar').exists()).toBe(true), { timeout: 8000 })
-    await new Promise((resolve) => setTimeout(resolve, 500))
-    await flushPromises()
-
-    await router.push({ path: '/workbench', query: { task: task.taskId, cwd: 'F:\\projX', t: '3' } })
-    await vi.waitFor(() => expect(wrapper.find('.composer-bar').exists()).toBe(true), { timeout: 8000 })
-    await new Promise((resolve) => setTimeout(resolve, 600))
-    await flushPromises()
-
-    // 复用同一 tab：新起一个 tab 就等于草稿快照（按 tabId 存）取不回来
-    expect(getTaskSession(task.taskId)?.tabId, '切回不得新建 tab').toBe(task.tabId)
-    expect(composerText(wrapper), '切回草稿应保留').toBe('未发送的草稿')
+    expect(getTaskSession(String(router.currentRoute.value.query.task)), '应已建立会话进程').toBeTruthy()
+    expect(localStorage.getItem('omp.welcome-draft:F:\\projZ'), '发送成功应清掉草稿键').toBe(null)
     wrapper.unmount()
   })
 })

@@ -74,6 +74,23 @@ export const useOmpTasksStore = defineStore('ompdesktop-tasks', {
         tasks: groups.get(cwd) ?? [],
       }))
     },
+    /**
+     * 会话文件里记录的模型选择器；未知（没有 model_change 事件）返回空串。
+     *
+     * 消费方是 `sessionSpawnModelArgs` 的撞名归一：引擎的 provider 索引大小写
+     * 不敏感、models.yml 合并大小写敏感，自定义 provider id 与内置只差大小写时
+     * `--resume` 必抛 `Could not restore model`（实测 `stepFun` vs 内置 `stepfun`）。
+     * 把记录值按目录大小写归一后显式传给 `--model`，一次启动就成，不再走
+     * 「exit 1 → 回退重开 → 弹提示」。
+     *
+     * getter 而非 action：侧栏列表已在内存，查找 O(n) 且只在开会话时发生。
+     */
+    recordedModelOf(state) {
+      return (sessionId: string): string => {
+        if (!sessionId) return ''
+        return state.tasks.find((task) => task.id === sessionId)?.model?.trim() ?? ''
+      }
+    },
   },
   actions: {
     /**

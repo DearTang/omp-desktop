@@ -89,6 +89,16 @@ const props = defineProps<{
    * 挪到输入框旁边后，两者同属「这轮要怎么发出去」的一组。
    */
   ruleCount?: number
+  /**
+   * 发送前的宿主钩子：返回 true 表示「本条是批准待确认的计划」，宿主已把会话
+   * 档位恢复成执行档（`restorePlanMode`），本组件据此改用执行档指令拼装
+   * （`planApproval`）——plan 档指令写着「在此之前不要创建、修改或删除任何
+   * 文件」，与执行意图直接矛盾。
+   *
+   * 为什么必须由宿主做：恢复档位要动 `planLinkPrevMode` / overlay 写锁这些
+   * 属于工作台的状态，输入框不该知道它们的存在。异步是因为恢复要写 overlay。
+   */
+  onBeforeSend?: (text: string) => Promise<boolean> | boolean
 }>()
 
 interface ComposerSendContext {
@@ -268,15 +278,14 @@ const currentModeMeta = computed(() => CHAT_MODE_META[chatModeValue.value])
 /** 模式状态点配色：一颗点表示「放手的程度」（计划蓝/确认黄/编辑绿/完全访问红） */
 const modeDotColor = computed(() => CHAT_MODE_DOT_COLORS[chatModeValue.value] ?? 'var(--text-tertiary)')
 
-/** 富下拉选项：在 MyDropdownItem 基础上携带 command/tip/selected（icon 为注册名而非组件） */
-type ModeMenuOption = Omit<MyDropdownItem, 'icon'> & { command: OmpChatMode; icon: string; tip: string; selected?: boolean }
+/** 富下拉选项：在 MyDropdownItem 基础上携带 command/tip/selected */
+type ModeMenuOption = Omit<MyDropdownItem, 'icon'> & { command: OmpChatMode; tip: string; selected?: boolean }
 
 const modeMenuItems = computed<ModeMenuOption[]>(() =>
   CHAT_MODES.map((mode) => ({
     command: mode,
     label: t(CHAT_MODE_META[mode].labelKey),
     tip: t(CHAT_MODE_META[mode].tipKey),
-    icon: CHAT_MODE_META[mode].icon,
     selected: mode === chatModeValue.value,
   })),
 )
@@ -1125,7 +1134,11 @@ async function submit() {
   const draftAtSubmit = draft.value
   sending.value = true
   try {
-    const message = extras.buildMessage(text, session)
+    // 打字批准计划：宿主先恢复会话档位（引擎 overlay + 模式记账），再按执行档
+    // 拼装指令。按钮路径走 runPlanConfirm，打字路径没有等价物——不恢复的话
+    // session.chatMode 停在 plan，引擎 always-ask 会把每个写工具拦下弹审批。
+    const planApproval = (await props.onBeforeSend?.(text)) === true
+    const message = extras.buildMessage(text, session, { planApproval })
     // 记账发送成功后提交：失败不提交（草稿保留，重发时按旧签名重拼指令）
     const modeCommit = extras.takeModeDirectiveCommit()
     await session.prompt(message, 'followUp', extras.buildImages())
@@ -1492,7 +1505,6 @@ defineExpose({
           </button>
           <template #item="{ item }">
             <span class="mode-menu-item">
-              <MyIcon :name="(item as unknown as ModeMenuOption).icon" class="mode-menu-icon" />
               <span class="mode-menu-text">
                 <span class="mode-menu-label">{{ item.label }}</span>
                 <span class="mode-menu-tip">{{ (item as unknown as ModeMenuOption).tip }}</span>
@@ -2168,12 +2180,6 @@ defineExpose({
   gap: $space-2;
   min-width: 250px;
   color: var(--text-secondary);
-}
-
-.mode-menu-icon {
-  flex-shrink: 0;
-  display: inline-flex;
-  color: var(--accent);
 }
 
 .mode-menu-text {

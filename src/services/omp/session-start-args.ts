@@ -25,11 +25,70 @@ export interface SessionSpawnModelInput {
    * omp 因 `Could not restore model ...` 退出后，改用它重开一次。
    */
   forceModel?: string
+  /**
+   * 会话文件里记录的模型选择器（`provider/id`；`SessionMeta.model`）。
+   * 空 = 未知（文件里没有 model_change 事件），不能据此判定模型不匹配。
+   */
+  recordedModel?: string
+  /**
+   * 当前模型目录里可用的选择器（`settings.modelCatalog[].selector`）。
+   * 用于把记录值按目录的真实大小写归一。
+   */
+  knownSelectors?: readonly string[]
 }
 
 export interface SessionSpawnModelArgs {
   model?: string
   thinking?: string
+}
+
+/**
+ * 按目录的真实大小写归一一个选择器；目录里没有时原样返回。
+ *
+ * 为什么需要：引擎的 provider 索引是**大小写不敏感**的（`provider.toLowerCase()`
+ * 作 key，`model-resolver.ts` 的 `buildProviderIndex`），而 models.yml 的合并是
+ * **大小写敏感**的（`mergeByModelKey` 用原样 `provider\0id`）。于是自定义 provider
+ * id 若与内置目录只差大小写（实测 `stepFun` vs 内置 `stepfun`、`openRouter` vs
+ * `openrouter`），同一模型在索引里出现两行 → 撞成 `null` 歧义哨兵 →
+ * `resolveSessionModelSelector` 返回 undefined → `--resume` 直接抛
+ * `Could not restore model <selector>` 并 exit 1。
+ *
+ * 归一只是把记录值换成目录里的规范写法，模型仍是同一个；目录里查不到时（模型真的
+ * 被删/改名）原样返回，让调用方走既有的失效回退。
+ */
+export function normalizeRecordedSelector(
+  selector: string,
+  knownSelectors: readonly string[],
+): string {
+  const value = selector.trim()
+  if (!value) return ''
+  if (knownSelectors.includes(value)) return value
+  const lower = value.toLowerCase()
+  const hit = knownSelectors.find((item) => item.toLowerCase() === lower)
+  return hit ?? value
+}
+
+/**
+ * stderr 里报出来的记录模型是否还能用；能用则返回**目录里的真实写法**，失效返回空串。
+ *
+ * 与 {@link normalizeRecordedSelector} 的差别在「查不到时」：那个原样返回（调用方
+ * 自己做归一），这个返回空串——因为调用方（工作台的启动失败回退）要据此决定
+ * 「要不要重试」，空串 = 模型真被删/改名，不再重试而是提示用户去设置里挑。
+ *
+ * 判定大小写不敏感：撞名时会话文件记 `stepFun/step-5-preview`、目录里是
+ * `stepfun/step-5-preview`，严格按字符串比对会把「模型还在」误判成「已失效」。
+ *
+ * 空目录 = catalog 尚未加载，无从判断：原样返回记录值，让回退去试一次
+ * （与 2026-10-23 之前的 `known.size === 0 || known.has(...)` 语义一致）。
+ *
+ * 返回真实写法而不是原样值，是因为引擎对 `--model` 的解析会挑「有鉴权」的那行：
+ * 撞名时原样传 `stepFun/...` 会落到**内置** provider 的端点上（实测
+ * `api.stepfun.ai`），用户自配的 `api.stepfun.com/step_plan/v1` 被静默换掉。
+ */
+export function usableRecordedModel(recorded: string, knownSelectors: readonly string[]): string {
+  if (!recorded) return ''
+  if (knownSelectors.length === 0) return recorded
+  return knownSelectors.find((item) => item.toLowerCase() === recorded.toLowerCase()) ?? ''
 }
 
 /** 计算 `start()` 要传的 model / thinking（见文件头：恢复会话一律留空给 omp 还原） */
@@ -40,6 +99,18 @@ export function sessionSpawnModelArgs(input: SessionSpawnModelInput): SessionSpa
       thinking: input.defaultThinking || undefined,
     }
   }
-  // 恢复会话：只覆盖「会话模型已失效」这一种已知失败，其余交给 omp 自己还原
-  return input.forceModel ? { model: input.forceModel } : {}
+  if (input.forceModel) return { model: input.forceModel }
+  // 恢复会话：只覆盖「会话模型已失效」这一种已知失败，其余交给 omp 自己还原。
+  //
+  // 记录值的大小写与目录不一致时，显式传给 --model 归一后的选择器：
+  // 这是上面 normalizeRecordedSelector 说的撞名场景——引擎的还原路径
+  // （resolveSessionModelSelector → modelRegistry.find）对两行撞键直接判歧义，
+  // 而 CLI 的 --model 路径（findExactCliModel）能挑到有鉴权的那行。显式传既避开
+  // 失败，又保证绑定的是**自定义** provider（实测撞名时若把旧选择器原样传给
+  // --model，会落到内置 provider 的端点上）。
+  if (input.recordedModel && input.knownSelectors?.length) {
+    const normalized = normalizeRecordedSelector(input.recordedModel, input.knownSelectors)
+    if (normalized && normalized !== input.recordedModel.trim()) return { model: normalized }
+  }
+  return {}
 }

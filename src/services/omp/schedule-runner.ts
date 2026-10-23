@@ -11,7 +11,7 @@
 import { i18n } from '@/languages'
 import { notify } from '@/components/MyUI'
 import { CHAT_MODE_APPROVAL_TIER, CHAT_MODE_META, normalizeChatMode, pendingModeDirectiveKeys } from '@/config/ompPrompts'
-import { outputLanguageAppendPrompt } from '@/config/ompSettings'
+import { askToolAppendPrompt, challengeGateAppendPrompt, communicationAppendPrompt, outputLanguageAppendPrompt, verificationLoopAppendPrompt } from '@/config/ompSettings'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { isScheduleDue, useOmpSchedulesStore, type ScheduleTask } from '@/stores/modules/omp-schedules'
@@ -105,7 +105,13 @@ async function executeSchedule(task: ScheduleTask, trigger: 'cron' | 'manual'): 
       model: task.model || settings.resolvedModel || undefined,
       thinking: task.thinking || settings.defaultThinking || undefined,
       approvalMode: CHAT_MODE_APPROVAL_TIER[normalizeChatMode(task.mode)],
-      appendSystemPrompt: outputLanguageAppendPrompt(settings.outputLanguage),
+      appendSystemPrompt: [
+        outputLanguageAppendPrompt(settings.outputLanguage),
+        askToolAppendPrompt(settings.outputLanguage),
+        challengeGateAppendPrompt(settings.outputLanguage),
+        verificationLoopAppendPrompt(settings.outputLanguage),
+        communicationAppendPrompt(settings.outputLanguage),
+      ].join(' '),
     })
     registerSession(session)
     const sessionId = await waitSessionId(session)

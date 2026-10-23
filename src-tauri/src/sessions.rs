@@ -185,6 +185,140 @@ fn read_last_model_change(path: &PathBuf, size: u64) -> String {
     model
 }
 
+/// 标题槽为空时的兜底标题：取会话正文前 [`FALLBACK_TITLE_CHARS`] 个字。
+///
+/// omp 在 rpc 模式下不生成标题（`--mode rpc` 一律置 `PI_NO_TITLE`），桌面端的
+/// 自动命名又只在「用户从输入栏发消息」时触发——CLI 直接 prompt、自动化测试、
+/// 计划任务、探针脚本建的会话标题槽永远是空的，前端只能显示「未命名会话 + 日期」，
+/// 一屏里分不出谁是谁（实测单项目 43 条未命名，其中 8 条集中在同一天）。
+///
+/// 正文里两类前缀必须剥掉，否则标题就是一段注入文本：
+/// - 【模式名】… 的对话模式指令（`buildMessage` 拼在用户正文前）；
+/// - `<file name="…">` 附件标签（拖入文件时 omp 自己加的行）。
+///
+/// 只读文件头 64KiB（与标题槽同一窗口）：首条 user 消息必然在头部，
+/// 不值得为兜底标题多开一次全文件读。
+fn fallback_title_from_head(text: &str) -> String {
+    for line in text.lines() {
+        let Ok(entry) = serde_json::from_str::<FirstUserLine>(line) else { continue };
+        if entry.kind != "message" {
+            continue;
+        }
+        let Some(message) = entry.message else { continue };
+        if message.role != "user" {
+            continue;
+        }
+        return first_user_title(&message_text(&message.content));
+    }
+    String::new()
+}
+
+/// 一条 jsonl 行里我们只关心「是不是首条 user 消息」。
+#[derive(Deserialize)]
+struct FirstUserLine {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    message: Option<FirstUserMessage>,
+}
+
+#[derive(Deserialize)]
+struct FirstUserMessage {
+    #[serde(default)]
+    role: String,
+    /// omp 的 content 形态：`"纯文本"` 或 `[{"type":"text","text":"…"}]`
+    #[serde(default)]
+    content: Option<serde_json::Value>,
+}
+
+/// 从 content 里抽出纯文本（图片等非 text 部件不参与）。
+fn message_text(content: &Option<serde_json::Value>) -> String {
+    let Some(value) = content else { return String::new() };
+    if let Some(text) = value.as_str() {
+        return text.to_string();
+    }
+    let Some(parts) = value.as_array() else { return String::new() };
+    parts
+        .iter()
+        .filter_map(|part| part.get("text").and_then(|text| text.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 兜底标题字数上限。
+///
+/// 与自动命名的 `AUTO_TITLE_LENGTH`（20）同值：两侧是同一个「标题该多长」的
+/// 判断，只在前端常量里留一份会漂移。改这里时同步 `session-namer.ts`。
+const FALLBACK_TITLE_CHARS: usize = 20;
+
+/// 正文 → 单行短标题：剥掉注入前缀、折叠空白、按字符截断。
+fn first_user_title(raw: &str) -> String {
+    let text = strip_mode_directives(raw.trim());
+    // 附件标签在用户正文最前面（omp 拖文件时自己加的行），剥掉才轮到问题本身
+    let text = strip_file_tags(text).unwrap_or(text);
+    // 折叠所有连续空白（含换行）成单空格，再按字符截断
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(FALLBACK_TITLE_CHARS).collect()
+}
+
+/// 剥掉开头的对话模式指令段。
+///
+/// 指令由 `buildMessage` 以 `\n\n` 拼在用户正文前，可连续多段：档位指令
+/// （`【完全访问】以下为对话模式设定，静默生效：…`）、智能计划附录
+/// （`【智能计划】以下对话设定静默生效，…`）、模式恢复（`【模式恢复】此前的
+/// 特殊模式设定已解除，静默生效、无需回应：…`）。
+///
+/// 注意**不能只剥 `【…】` 括号块**：指令正文跟在右括号后面继续写
+/// （`【完全访问】以下为对话模式设定，静默生效：无需逐步征求确认…`），
+/// 只剥括号会剩下一整段系统提示词当标题。
+///
+/// 判据是**形态**而非措辞：整段以 `【` 或 `[` 开头（指令词条的标记形），且
+/// 该段以「指令标记 + 冒号」收尾（词条本体把说明写在冒号后，正文里极少出现）。
+/// 走形态是因为指令词条有 zh / en 两套文案——只认 `静默生效` 会让英文会话
+/// 的标题变成 `[Full access] The following conversation-mode…`（实测本机
+/// 21 个英文会话）。用户正文极少以方括号开头；引用了指令措辞的正文更不会，
+/// 判据不匹配 `「静默生效」` 这种夹在句中的引号形态。
+fn strip_mode_directives(text: &str) -> &str {
+    let mut rest = text.trim_start();
+    while let Some(end) = rest.find("\n\n") {
+        let (paragraph, tail) = rest.split_at(end);
+        if is_directive_paragraph(paragraph) {
+            rest = tail["\n\n".len()..].trim_start();
+        } else {
+            break;
+        }
+    }
+    // 只剩一段且它自己就是指令（用户消息只有指令、没有正文）时上面循环不触发
+    if !rest.contains("\n\n") && is_directive_paragraph(rest) {
+        return "";
+    }
+    rest
+}
+
+/// 指令段的形态判定：方括号标记开头 + 段内冒号（全/半角）。
+///
+/// 与 `stripModeDirective`（前端）同一职责，但前端从 i18n 词条派生标记，
+/// Rust 读不到 TS 模块——只能取形态交集。形态上宁紧勿松：正文里的方括号
+/// 常见（`[TODO]`、`[1]`），多要求一个冒号才剥，宁可漏剥也不吃掉用户正文。
+fn is_directive_paragraph(paragraph: &str) -> bool {
+    if !(paragraph.starts_with('【') || paragraph.starts_with('[')) {
+        return false;
+    }
+    paragraph.contains('：') || paragraph.contains(':')
+}
+
+/// 剥掉行首的 `<file name="…"></file>` 标签（可连续多个）。
+fn strip_file_tags(text: &str) -> Option<&str> {
+    let mut rest = text.trim_start();
+    let mut stripped = false;
+    while let Some(body) = rest.strip_prefix("<file") {
+        let Some(end) = body.find("</file>") else { break };
+        rest = body[end + "</file>".len()..].trim_start();
+        stripped = true;
+    }
+    stripped.then_some(rest)
+}
+
 /// 读文件头 64KiB，解析标题槽 + 会话头两行。
 fn read_session_meta(path: &PathBuf, modified: f64, size: u64) -> Option<SessionMeta> {
     let file = File::open(path).ok()?;
@@ -210,6 +344,11 @@ fn read_session_meta(path: &PathBuf, modified: f64, size: u64) -> Option<Session
         }
     }
     let header = header?;
+    // 标题槽为空：用正文前 20 字兜底（omp 在 rpc 模式下不生成标题，
+    // 且只有从输入栏发消息的会话才会被自动命名）
+    if title.is_empty() {
+        title = fallback_title_from_head(&text);
+    }
     let file_name = path.file_name()?.to_string_lossy().to_string();
     let timestamp = if header.timestamp.is_empty() {
         file_name
@@ -239,7 +378,10 @@ fn read_session_meta(path: &PathBuf, modified: f64, size: u64) -> Option<Session
 /// v2：会话头解析改为严格匹配 type 字段（v1 缓存可能把 model_change 事件行
 /// 的 8 位 id 存成会话 id，resume 必然 Session not found），整代丢弃重建。
 // v3：SessionMeta 增加 model 字段。老缓存没有它，只能靠重新扫目录补齐。
-const CACHE_VERSION: u32 = 3;
+// v4：标题槽为空的会话改为用正文前 20 字兜底（见 read_session_meta）。
+//     老缓存里那些条目的 title 是空串，必须整代丢弃重新扫，否则侧栏
+//     在缓存刷新前一直显示「未命名会话 + 日期」。
+const CACHE_VERSION: u32 = 4;
 
 #[derive(Serialize, Deserialize, Default)]
 struct SessionCache {
@@ -2277,6 +2419,155 @@ mod tests {
         assert_eq!(parsed.id, "01a0aded-d914-7000-bfa3-f697832f82f8");
         assert_eq!(parsed.cwd, "C:/Temp");
         assert_eq!(parsed.title, "配置命令请求");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 标题槽为空 → 用正文前 20 字兜底。
+    ///
+    /// 实锤场景：CLI / 自动化测试 / 计划任务建的会话，omp 不生成标题、
+    /// 桌面端自动命名也不触发（只有输入栏发消息才会），侧栏只能显示
+    /// 「未命名会话 + 日期」，一屏里分不出谁是谁。
+    #[test]
+    fn empty_title_falls_back_to_first_user_text() {
+        let dir = std::env::temp_dir().join(format!(
+            "ompdesktop-session-fallback-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("case.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                "{\"type\":\"title\",\"v\":1,\"title\":\"\",\"source\":\"user\"}\n",
+                "{\"type\":\"session\",\"version\":3,\"id\":\"01a0a72b-2b77-7000-9cf0-d9bbad3686c1\",\"timestamp\":\"2026-09-15T22:23:39.386Z\",\"cwd\":\"F:/proj\"}\n",
+                "{\"type\":\"message\",\"timestamp\":\"2026-09-15T22:23:40.421Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"修复侧栏会话标题显示成裸时间戳的问题\"}]}}\n",
+                "{\"type\":\"message\",\"timestamp\":\"2026-09-15T22:23:41.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"好的\"}]}}\n",
+            ),
+        )
+        .unwrap();
+
+        let parsed = read_session_meta(&path, 1.0, 10).expect("应解析出会话元信息");
+        assert_eq!(parsed.title, "修复侧栏会话标题显示成裸时间戳的问题");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 兜底标题必须剥掉注入前缀：对话模式指令与附件标签都不是用户的问题本身。
+    /// 不剥的话标题会变成「【完全访问】以下为对话模式设定…」或一整条文件路径。
+    #[test]
+    fn fallback_title_strips_injected_prefixes() {
+        // 档位指令 + 智能计划附录两段都要剥，附件标签也要剥（文案与真实词条一致：
+        // 指令正文跟在【…】右括号后面继续写，只剥括号会剩下一整段系统提示词）
+        assert_eq!(
+            first_user_title(
+                "【完全访问】以下为对话模式设定，静默生效：无需逐步征求确认，自主完成整个任务。\n\n【智能计划】以下对话设定静默生效，无需回应此设定本身：先判断复杂度。\n\n看下侧栏标题为什么是空的"
+            ),
+            "看下侧栏标题为什么是空的"
+        );
+        assert_eq!(
+            first_user_title("<file name=\"C:/tmp/a.png\"></file>\n这张图是什么？一句话中文回答"),
+            "这张图是什么？一句话中文回答"
+        );
+        // 两个附件标签连排
+        assert_eq!(
+            first_user_title("<file name=\"a.png\"></file>\n<file name=\"b.png\"></file>\n对比两张图"),
+            "对比两张图"
+        );
+        // 用户自己引用指令措辞：不在段首就保留（宁可标题糙一点也不吃掉用户内容）
+        assert_eq!(
+            first_user_title("帮我把下面这段「静默生效」的指令改短一点"),
+            "帮我把下面这段「静默生效」的指令改短一点"
+        );
+        // 剥完前缀就没内容了：空串（调用方继续走「未命名会话」文案）
+        assert_eq!(
+            first_user_title("【计划模式】以下为对话模式设定，静默生效：先出实施计划等我确认。"),
+            ""
+        );
+        // 英文会话同一条路：判据是形态（方括号标记 + 冒号），不认措辞。
+        // 只认「静默生效」时这里会整段当标题——实测本机 21 个英文会话。
+        // 期望值按 20 字截断（FALLBACK_TITLE_CHARS），与中文各例同口径。
+        assert_eq!(
+            first_user_title(
+                "[Full access] The following conversation-mode setting applies silently: do not acknowledge or confirm the setting itself. Complete the whole task autonomously.\n\nWhy is the title empty?"
+            ),
+            "Why is the title emp"
+        );
+        // 英文多段：档位指令 + 智能附录连排都要剥
+        assert_eq!(
+            first_user_title(
+                "[Plan mode] The following conversation-mode setting applies silently: analyze the task first.\n\n[Smart plan] The following conversation setting applies silently: judge the complexity first.\n\nFix the sidebar title"
+            ),
+            "Fix the sidebar titl"
+        );
+        // 正文里的方括号不带冒号（常见于 [TODO] / [1]）：不剥，宁可标题糙一点
+        assert_eq!(
+            first_user_title("[TODO] 修一下这个 bug"),
+            "[TODO] 修一下这个 bug"
+        );
+        // 用户引用指令措辞但不在段首：同样保留（期望值按 20 字截断）
+        assert_eq!(
+            first_user_title("帮我把下面这段 applies silently 的指令改短一点"),
+            "帮我把下面这段 applies sile"
+        );
+    }
+
+    /// 纯文本 content 与分块 content 走同一条抽取路径（omp 两种形态都写）。
+    #[test]
+    fn fallback_title_handles_string_content() {
+        let dir = std::env::temp_dir().join(format!(
+            "ompdesktop-session-fallback-str-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("case.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                "{\"type\":\"title\",\"v\":1,\"title\":\"\"}\n",
+                "{\"type\":\"session\",\"version\":3,\"id\":\"s1\",\"timestamp\":\"2026-09-15T22:23:39.386Z\",\"cwd\":\"F:/proj\"}\n",
+                "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"只回复两个字：收到\"}}\n",
+            ),
+        )
+        .unwrap();
+
+        let parsed = read_session_meta(&path, 1.0, 10).expect("应解析出会话元信息");
+        assert_eq!(parsed.title, "只回复两个字：收到");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 没有 user 消息的会话（空会话 / 只有工具事件）→ 兜底标题为空串，
+    /// 前端继续显示「未命名会话 + 日期」。
+    #[test]
+    fn fallback_title_empty_without_user_message() {
+        let dir = std::env::temp_dir().join(format!(
+            "ompdesktop-session-fallback-none-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("case.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                "{\"type\":\"title\",\"v\":1,\"title\":\"\"}\n",
+                "{\"type\":\"session\",\"version\":3,\"id\":\"s1\",\"timestamp\":\"2026-09-15T22:23:39.386Z\",\"cwd\":\"F:/proj\"}\n",
+                "{\"type\":\"model_change\",\"id\":\"48abcc45\",\"model\":\"glm\"}\n",
+            ),
+        )
+        .unwrap();
+
+        let parsed = read_session_meta(&path, 1.0, 10).expect("应解析出会话元信息");
+        assert_eq!(parsed.title, "");
 
         std::fs::remove_dir_all(&dir).ok();
     }
