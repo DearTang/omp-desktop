@@ -10,11 +10,6 @@
 
 ## 待发布条目
 
-- ✨ 新增 `/omp-pack` 打包钩子（用户级 `~/.omp/agent/hooks/pre/omp-pack.ts`，不进版本库）：自然语言「打包 / 帮我打包 / pack」经 input 事件改写为 `/omp-pack` 命令，两路入口都能触发；把 `docs/packing.md` 的九步发布流水线变成可执行实现——版本升降级、更新日志汇总、构建、提交推送、打 tag、发布 Gitee Release、清空暂存区。执行体走 slash 命令而非 input 处理器，因为 omp 事件处理器只有 30 秒预算而构建要数分钟，命令 handler 无超时；默认 dry-run 只到展示版本号与更新日志为止，`--force` 才走完整流程。项目适配全部按 cwd 探测（版本来源依次试 `src-tauri/Cargo.toml`、`Cargo.toml`、`package.json`），任何项目可用
-- ✨ 打包钩子在待发布条目为空时自动向 AGENTS.md 补「待发布条目日常积累」规则（带 `<!-- omp-pack:staging-rule -->` 标记判重，插在「项目要点」节之后，幂等），并提示规则从下一个新会话起生效——该规则原先只写在打包时才读的 `docs/packing.md` 里，日常 agent 读不到，正是条目长期为空的原因
-- 🛠️ 打包钩子不再自动改写 `RELEASE_NOTES_STAGING.md`：实测机器代写 11 条候选有 2 条重复、1 条尾部残缺，emoji 只能按路径猜，猜错会让版本号从 patch 虚升 minor，而错误内容会经 CHANGELOG.md 推到 Gitee 不可逆。改为只读罗列 baseline 之后的变更文件及其头部注释首句当素材，条目由人写
-- 🐛 修复打包钩子三处加载期与解析缺陷：`pi.execGlobal` 与 `pi.cwd` 在 ExtensionAPI 上并不存在（运行时必崩，改用 `pi.exec` 与 ctx.cwd）；staging 条目正则因非 multiline 的 `$` 配惰性量词只抓到第一行，四条条目会静默丢三条；小节被清空后残留的模板占位行被当成有效条目，会渲染出一版空 changelog
-- 🛠️ 打包钩子不再生成 changelog 概述段：机器从长条目截断只会产出读不通的碎片（按标点切会切坏含半角冒号的 `<!-- omp-pack:staging-rule -->` 标记，按全角冒号切又切不短长前缀），而解析器不读该段、纯属人工润色，改为留空并在展示时提示可自行补一句
-- ✨ 待发布条目为空时，钩子明确请**当前会话的 agent** 按规则自己补写本次会话产出，并划定边界（只写自己参与的改动，不代写用户此前的未提交工作），写完直接重跑——填补规则刚写入 AGENTS.md 时当前会话尚未积累、直接打包会缺说明的断层
+（暂无——完成新功能 / 修复后在此追加一行）
 
-baseline: v1.63.0
+baseline: v1.64.0
