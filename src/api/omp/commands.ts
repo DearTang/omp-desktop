@@ -1303,6 +1303,11 @@ export function emitBallLeave(): Promise<void> {
   return invokeCommand('ball_leave')
 }
 
+/** 对话完成提示音（Windows 系统声音方案的默认响声；非 Windows 为 no-op） */
+export function playDoneSound(): Promise<void> {
+  return invokeCommand('play_done_sound')
+}
+
 /** 最近一次广播的配额（悬浮球/面板挂载立即出数） */
 export function lastQuota<T>(): Promise<T | null> {
   return invokeCommand<T | null>('last_quota')

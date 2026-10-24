@@ -27,6 +27,7 @@ import type {
 import WorkflowGraphEditor from './WorkflowGraphEditor.vue'
 import { analyzeWorkflowDefinition } from '@/services/omp/workflow-definition'
 import { outputLanguageAppendPrompt } from '@/config/ompSettings'
+import { composePersonaPrompt } from '@/stores/modules/omp-personas'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { formatDateTime } from '@/utils/format'
 
@@ -370,11 +371,16 @@ function parseParameter(name: string, parameter: WorkflowParameterDefinition, ra
 }
 
 function workflowRuntimeOptions() {
+  // 人格（角色覆盖）：与工作台新会话同一通道、同一措辞。
+  // Rust 侧 resolve_workflow_agent_policy 会把这段拼在 actor 的 append_system_prompt 里，
+  // 顺序在子智能体自己的 systemPrompt 之后——人格是「这场运行以什么身份干活」的
+  // 运行级设定，不区分步骤（步骤级人格要改 Rust 的 step 结构，暂不做）。
+  const persona = composePersonaPrompt(settings.outputLanguage)
   return {
-    // 不传 proxy：Rust 侧按自己的网络代理配置解析（HTTP/HTTPS 透传、SOCKS5 经本地桥），
+    // 不传 proxy：Rust 侧按自己的网络代理配置解析（HTTP/HTTPS 透射、SOCKS5 经本地桥），
     // 全局设置对 workflow 里的子会话同样生效
     excludedTools: [...settings.disabledTools],
-    appendSystemPrompt: outputLanguageAppendPrompt(settings.outputLanguage),
+    appendSystemPrompt: [outputLanguageAppendPrompt(settings.outputLanguage), persona].filter(Boolean).join(' '),
   }
 }
 

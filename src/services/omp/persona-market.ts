@@ -17,6 +17,7 @@
  * 合计数 MB，全量缓存会撑爆 localStorage 并拖慢启动；正文按需拉取（导入那一刻才要）。
  */
 import { createPersona, listPersonas } from '@/stores/modules/omp-personas'
+import { saveSubagent } from '@/api/omp/commands'
 
 /** 拉取超时：市场是可选功能，慢于 20s 就当失败，不占住导入面板 */
 const FETCH_TIMEOUT_MS = 20_000
@@ -99,6 +100,20 @@ function localizedName(channel: PersonaChannel, locale: string): string {
   return channel.name
 }
 
+/**
+ * 团队里的一位成员（主理人或普通成员）。
+ *
+ * 成员自带 promptFile：主理人与成员的正文是**分开的文件**，导入时要分别拉。
+ * `role` 只用于展示与导入顺序（主理人先落人格，成员再落子智能体）。
+ */
+export interface MarketMember {
+  id: string
+  name: string
+  profession: string
+  promptFile: string
+  role: 'lead' | 'member'
+}
+
 /** 一条市场专家（宽解析后的最小可用形态） */
 export interface MarketExpert {
   id: string
@@ -111,6 +126,10 @@ export interface MarketExpert {
   promptFile: string
   /** 所属分类 id（manifest 的 categoryId，如 `02-Engineering`） */
   categoryId: string
+  /** agent = 单人专家；team = 团队（主理人 + 成员，见 members） */
+  expertType: 'agent' | 'team'
+  /** 团队成员（含主理人，主理人 role='lead'）；单人专家为空数组 */
+  members: MarketMember[]
 }
 
 /** 市场分类（清单 categories[] 的最小形态） */
@@ -172,6 +191,8 @@ export function parsePersonaMarket(raw: unknown, locale: string): PersonaMarket 
       const id = typeof record.id === 'string' ? record.id : ''
       const promptFile = typeof record.promptFile === 'string' ? record.promptFile : ''
       if (!id || !promptFile) return null
+      // 团队型专家才带 members；单人专家一律空数组（UI 据此分岔，不靠字段存在性猜）
+      const members = record.expertType === 'team' ? parseMembers(record.members, locale) : []
       return {
         id,
         name: localized(record.displayName, locale) || id,
@@ -180,10 +201,33 @@ export function parsePersonaMarket(raw: unknown, locale: string): PersonaMarket 
         tags: stringArray(record.tags),
         promptFile,
         categoryId: typeof record.categoryId === 'string' ? record.categoryId : '',
+        expertType: record.expertType === 'team' ? 'team' : 'agent',
+        members,
       }
     })
     .filter((item): item is MarketExpert => item !== null)
   return { categories, experts }
+}
+
+/** 宽解析团队成员：缺 id 或缺 promptFile 的成员导入不了，跳过 */
+function parseMembers(raw: unknown, locale: string): MarketMember[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .map((item): MarketMember | null => {
+      if (!item || typeof item !== 'object') return null
+      const record = item as Record<string, unknown>
+      const id = typeof record.id === 'string' ? record.id : ''
+      const promptFile = typeof record.promptFile === 'string' ? record.promptFile : ''
+      if (!id || !promptFile) return null
+      return {
+        id,
+        name: localized(record.displayName, locale) || id,
+        profession: localized(record.profession, locale),
+        promptFile,
+        role: record.role === 'lead' ? 'lead' : 'member',
+      }
+    })
+    .filter((item): item is MarketMember => item !== null)
 }
 
 /* ---------- 清单缓存（localStorage，按渠道各一份） ---------- */
@@ -281,4 +325,77 @@ export async function importPersonaFromMarket(channelId: string, expert: MarketE
 export function isExpertImported(channelId: string, expertId: string): boolean {
   const key = `${channelId}:${expertId}`
   return listPersonas().some((item) => item.origin?.expertId === key)
+}
+
+/** 拉取一个市场正文文件并剥掉 frontmatter；失败原样抛（调用方决定兜底） */
+async function fetchPromptBody(channel: PersonaChannel, promptFile: string): Promise<string> {
+  const response = await fetch(promptUrl(channel, promptFile), { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) })
+  if (!response.ok) throw new Error(`HTTP ${response.status}`)
+  const body = stripFrontmatter(await response.text())
+  if (!body) throw new Error('empty prompt file')
+  return body
+}
+
+/** 从正文 frontmatter 里取 description（子智能体的描述靠它；取不到用 profession 兜底） */
+function frontmatterDescription(raw: string, fallback: string): string {
+  const text = raw.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n')
+  if (!text.startsWith('---\n')) return fallback
+  const end = text.indexOf('\n---', 4)
+  if (end < 0) return fallback
+  const match = /^description:\s*(.+)$/m.exec(text.slice(0, end))
+  const value = match?.[1]?.trim().replace(/^["']|["']$/g, '')
+  return value || fallback
+}
+
+/** 一次团队导入的结果：人格装没装上、成员装了几个、哪几个失败了 */
+export interface TeamImportResult {
+  personaId: string
+  /** 成功落为子智能体的成员名 */
+  installedMembers: string[]
+  /** 失败的成员名（正文拉取失败 / saveSubagent 报错） */
+  failedMembers: string[]
+}
+
+/**
+ * 导入一个团队型专家：主理人正文 → 人格，成员正文 → 子智能体。
+ *
+ * 为什么不回滚：一次写多个文件，中途失败时已装好的部分是有价值的（人格与
+ * 部分成员），回滚会让「重试」更复杂。改为把失败的成员名带回界面，让用户
+ * 知道哪几个没装上、可以重试。
+ *
+ * 成员逐个独立处理：一个成员拉取失败不影响其他成员。
+ */
+export async function importTeamFromMarket(channelId: string, expert: MarketExpert): Promise<TeamImportResult> {
+  const channel = personaChannelOf(channelId)
+  if (!channel) throw new Error(`未知渠道：${channelId}`)
+  // 主理人用专家自己的 promptFile（manifest 的团队级字段），members 里的 lead 与之相同
+  const leadBody = await fetchPromptBody(channel, expert.promptFile)
+  const members = expert.members.filter((member) => member.role !== 'lead')
+  const created = createPersona(expert.name, leadBody, {
+    expertId: `${channelId}:${expert.id}`,
+    profession: expert.profession,
+    team: members.map((member) => member.name),
+  })
+  if (!created) throw new Error('invalid persona')
+
+  const installedMembers: string[] = []
+  const failedMembers: string[] = []
+  for (const member of members) {
+    try {
+      const response = await fetch(promptUrl(channel, member.promptFile), { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const text = await response.text()
+      const body = stripFrontmatter(text)
+      if (!body) throw new Error('empty prompt file')
+      await saveSubagent({
+        name: member.id,
+        description: frontmatterDescription(text, member.profession || member.name),
+        systemPrompt: body,
+      })
+      installedMembers.push(member.name)
+    } catch {
+      failedMembers.push(member.name)
+    }
+  }
+  return { personaId: created.id, installedMembers, failedMembers }
 }

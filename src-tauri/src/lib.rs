@@ -21,6 +21,7 @@ mod log_export;
 mod logging;
 mod minimax_code_auth;
 mod models;
+mod notify_sound;
 mod omp_bin;
 mod omp_config;
 mod omp_env;
@@ -428,6 +429,7 @@ pub fn run() {
                 remote::remote_set_code,
                 remote::remote_reset_enrollment,
                 show_main_window,
+                notify_sound::play_done_sound,
                 app_restart,
             ],
         ))

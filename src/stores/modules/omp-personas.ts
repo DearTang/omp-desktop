@@ -31,8 +31,11 @@ export interface Persona {
    * 导入来源。`expertId` 是**渠道限定键**（`<渠道 id>:<专家 id>`，如
    * `workbuddy:ContentCreator`）：两个渠道有同 id 的专家（同源 manifest），
    * 不带渠道前缀会互相顶掉已导入的条目。手写条目没有这个字段。
+   *
+   * `team` 只在团队型专家导入时出现：记成员名清单，供人格库的「团队 · N 位成员」
+   * 徽标悬停展示（不存正文——成员正文在子智能体里，人格这边只留名）。
    */
-  origin?: { expertId: string; profession: string }
+  origin?: { expertId: string; profession: string; team?: string[] }
   enabled: boolean
   updatedAt: number
 }
@@ -64,7 +67,12 @@ function readPersona(value: unknown): Persona | null {
     source: item.source === 'market' ? 'market' : 'manual',
     origin:
       item.origin && typeof item.origin === 'object' && typeof item.origin.expertId === 'string'
-        ? { expertId: item.origin.expertId, profession: String(item.origin.profession ?? '') }
+        ? {
+            expertId: item.origin.expertId,
+            profession: String(item.origin.profession ?? ''),
+            // 旧数据没有 team 字段：缺省不当成空团队（那会让徽标显示「0 位成员」）
+            team: Array.isArray(item.origin.team) ? item.origin.team.filter((name): name is string => typeof name === 'string') : undefined,
+          }
         : undefined,
     enabled: item.enabled !== false,
     updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : 0,

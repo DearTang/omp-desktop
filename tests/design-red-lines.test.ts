@@ -59,7 +59,7 @@ const LEGACY: Record<string, number> = {
   'src/views/settings/components/ContextFilesPanel.vue': 5,
   'src/views/settings/components/MarketplaceSourcesDialog.vue': 3,
   'src/views/settings/components/ModelsPanel.vue': 4,
-  'src/views/settings/components/PersonasPanel.vue': 2,
+  'src/views/settings/components/PersonasPanel.vue': 3,
   'src/views/settings/components/PluginDetailDialog.vue': 6,
   'src/views/settings/components/PromptsPanel.vue': 4,
   'src/views/settings/components/RemoteControlPanel.vue': 1,

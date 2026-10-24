@@ -60,6 +60,17 @@ export const PROMPT_HISTORY_LIMIT_MAX = 200
 export const PROMPT_HISTORY_LIMIT_STEP = 10
 
 /**
+ * ask 超时时长的界与步进（分钟）。
+ *
+ * 上下界同时约束设置页滑杆与弹窗倒计时：滑杆是「承诺」，倒计时是「实际执行」。
+ * 下界 1 分钟：再短用户来不及读完题干；上界 30 分钟：与「会话空闲退出」同界，
+ * 两处时长概念一致，用户不用记两套数字。
+ */
+export const ASK_TIMEOUT_MINUTES_MIN = 1
+export const ASK_TIMEOUT_MINUTES_MAX = 30
+export const ASK_TIMEOUT_MINUTES_STEP = 1
+
+/**
  * 记忆相关工具名。
  *
  * 语义是「用户要关记忆」——Rust 端据此给会话的 overlay 写上
@@ -203,6 +214,18 @@ export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
      */
     sessionIdleExitEnabled: true,
     sessionIdleExitMinutes: 5,
+    /**
+     * ask 提问弹窗超时自动执行：超过设定时长未作答，按各题的推荐项提交整份答案。
+     *
+     * 只对 ask 提问卡片生效——select 审批不接这套（审批没有 recommended 字段，
+     * 「超时自动放行」等于替用户批准命令执行，风险不对等）。
+     * 默认关闭：超时代答是「模型替你拍板」，得用户自己选择要这个便利。
+     *
+     * 单题没有推荐项时**不提交**：没有默认答案可发，只能停下等人
+     * （omp 会拒绝空 answers，见 UiRequestDialog.confirmAsk 的注释）。
+     */
+    askTimeoutEnabled: false,
+    askTimeoutMinutes: 5,
     /**
      * 同时保留的存活会话进程上限（LRU）：超出后最旧的**空闲**会话被降级为
      * transcript snapshot（进程结束、记录保留，切回时几秒 resume 重建）。
@@ -353,6 +376,8 @@ export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
     proxyPassword: '',
     /** 悬浮球（桌面置顶配额小球，可从托盘/设置开关） */
     floatBallEnabled: false,
+    /** 对话完成提醒：窗口不在前台时播放系统提示音并闪烁任务栏（agent_end 时触发） */
+    doneNoticeEnabled: false,
     /** 桌宠（petdex 像素桌宠置顶小窗，跟随会话运行状态换动作） */
     desktopPetEnabled: false,
     /** 选中的桌宠（petdex slug；空 = 首次开启时随机挑一只） */

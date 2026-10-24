@@ -11,11 +11,34 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useLocale } from '@/composables/useLocale'
 import { MyButton, MyDialog, MyIcon, MyInput, MyTextArea, notify } from '@/components/MyUI'
 import { openExternalUrl } from '@/api/omp/commands'
+import {
+  ASK_TIMEOUT_MINUTES_MAX,
+  ASK_TIMEOUT_MINUTES_MIN,
+  useOmpSettingsStore,
+} from '@/stores/modules/omp-settings'
 import type { OmpAskAnswer } from '@/api/omp/types'
 import type { OmpSession } from '@/services/omp/rpc-client'
 
 const props = defineProps<{ session: OmpSession | null }>()
 const { t } = useLocale()
+
+/**
+ * 设置项惰性读取。
+ *
+ * 不写 `const settings = useOmpSettingsStore()`：该 store 在 setup 同步执行时就要
+ * 拿到 active pinia，而这个组件被多个不装 pinia 的测试直接 mount（审批 i18n 用例
+ * 只装 ElementPlus + i18n）。超时功能只属于 ask 分支，select/confirm 分支根本
+ * 不碰它——没必要为了一个可选功能把全部门槛抬高。
+ */
+function askTimeoutSettings(): { enabled: boolean; minutes: number } {
+  try {
+    const store = useOmpSettingsStore()
+    return { enabled: store.askTimeoutEnabled, minutes: store.askTimeoutMinutes }
+  } catch {
+    // 没有 pinia（测试 / 预览环境）：按「功能关闭」处理，倒计时不显示
+    return { enabled: false, minutes: ASK_TIMEOUT_MINUTES_MIN }
+  }
+}
 
 const request = computed(() => props.session?.state.uiRequests[0] ?? null)
 
@@ -248,9 +271,12 @@ function resetAskDrafts(): void {
         : []
     drafts[question.id] = { selected: preselected, custom: '' }
   }
+  // 起表（幂等：表已在跑就不重启，见 startAskTimer）。resetAskDrafts 之后
+  // [askDrafts, askPage] 的 watch 还会补触发一次，被那条幂等挡掉。
   askDrafts.value = drafts
   askPage.value = 0
   askHighlight.value = 0
+  startAskTimer()
 }
 
 /**
@@ -372,6 +398,61 @@ const askCurrent = computed(() => (request.value?.questions ?? [])[askPage.value
 /** 还有下一题吗 */
 const askHasNext = computed(() => askPage.value < (request.value?.questions?.length ?? 0) - 1)
 
+/**
+ * 倒计时剩余毫秒数。null = 本次 ask 不走超时（功能关闭 / 无推荐项可发）。
+ *
+ * 用「剩余毫秒 + 一个 1 秒 interval」而不是「到期时刻 + 计算差值」：
+ * 页面失焦时浏览器会节流 interval，但剩余量是本地单调递减的，不会因为
+ * 节流跳过一整段——顶多少走几拍，不会提前或延后一个量级。
+ */
+const askRemainingMs = ref<number | null>(null)
+let askTimer: number | null = null
+
+/**
+ * 本次 ask 是否已经因为超时提交过。
+ *
+ * 用来把「从没起过表」和「起过又停了」区分开：归零后 askRemainingMs 回到 null，
+ * 若只看它就会把「已自动作答」误显示成「本题没有推荐项」——答案都发出去了，
+ * 再说一句等用户选择是错的。提交后对话框本身也会被 omp 收走，这只是兜底。
+ * 用 ref 而非裸变量：askTimeoutBlocked 要依赖它的变化重算。
+ */
+const askAutoAnswered = ref(false)
+
+/**
+ * 倒计时文案（mm:ss）。null = 本次 ask 不显示倒计时。
+ *
+ * 与设置项的解耦点：这里只读 `askRemainingMs`，功能是否开启、时长多少都由
+ * startAskTimer 决定——界面不重复实现一遍「该不该显示」的判定，两边不会打架。
+ */
+const askCountdownText = computed(() => {
+  const left = askRemainingMs.value
+  if (left === null) return null
+  const total = Math.max(0, Math.ceil(left / 1000))
+  const minutes = Math.floor(total / 60)
+  const seconds = total % 60
+  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
+})
+
+/** 剩余 30 秒内切换成紧迫文案（颜色也变，见样式） */
+const askCountdownUrgent = computed(() => (askRemainingMs.value ?? 0) <= 30_000)
+
+/**
+ * 超时开着、但当前 ask 无法自动作答 → 提示用户「不会自动提交」。
+ *
+ * 只在**从来没起过表**时为真：起过又停（用户改过答案、或已自动提交）说明题本身
+ * 是有推荐项的，那句话会是错的提示。用户改过答案时正确表现就是什么都不显示——
+ * 所以这里只判「缺 recommended」这一种原因，不判「用户改过答案」。
+ */
+const askTimeoutBlocked = computed(() => {
+  if (askAutoAnswered.value) return false
+  if (request.value?.kind !== 'ask' || askRemainingMs.value !== null) return false
+  if (!askTimeoutSettings().enabled) return false
+  const questions = request.value?.questions ?? []
+  return questions.some(
+    (question) => question.recommended === undefined || question.options[question.recommended] === undefined,
+  )
+})
+
 /** 键盘高亮的选项下标（与「已选中」是两件事，见 onAskKeydown） */
 const askHighlight = ref(0)
 
@@ -380,6 +461,145 @@ const askOptionGroup = ref<HTMLElement | null>(null)
 
 /** ask 卡片根节点：document 级键盘监听用它把按键限定在本对话框内 */
 const askCard = ref<HTMLElement | null>(null)
+
+/* ---------- ask 超时自动作答 ---------- */
+
+/**
+ * 整份答案能否全部按推荐项发出。
+ *
+ * 逐题判定而不是只看第一题：一次 ask 打包多题，任一题没有 recommended
+ * 就不能自动提交——omp 会拒绝空 answers（`must carry N answers`），
+ * 而替用户猜一个选项比不猜更糟。
+ *
+ * 多选题也算：桌面端本来就把 multi 当单选呈现、只发一个 selectedOptions
+ * （见 buildAnswer 的注释），推荐项对它同样成立。
+ *
+ * 单选预选 recommended 时草稿已带着那一项（见 resetAskDrafts），所以判定条件是
+ * 「没有自行输入过」而不是「没有选中过」：预选的那一项本来就是推荐项，照它提交
+ * 与用户手动确认同结果。真正的排除项是**用户改过答案**——选了别的选项、或敲了
+ * 自由文本——那说明推荐项不是他要的，超时再按推荐发就是覆盖用户的明确选择。
+ */
+function canAutoAnswerAll(): boolean {
+  const questions = request.value?.questions ?? []
+  if (!questions.length) return false
+  return questions.every((question) => {
+    const recommended = question.recommended
+    if (recommended === undefined || question.options[recommended] === undefined) return false
+    const draft = askDraft(question.id)
+    // 用户自己敲了文本 → 不用推荐项
+    if (draft.custom.trim().length > 0) return false
+    // 选了别的选项（或取消了预选）→ 不用推荐项
+    return draft.selected.length === 0 || draft.selected[0] === question.options[recommended]?.label
+  })
+}
+
+/** 停表并清空倒计时（请求切换 / 用户已作答 / 组件卸载） */
+function stopAskTimer(): void {
+  if (askTimer !== null) {
+    window.clearInterval(askTimer)
+    askTimer = null
+  }
+  askRemainingMs.value = null
+}
+
+/**
+ * 起表。功能关闭、当前不是 ask、或存在无推荐项的题时都不起——
+ * 后两者让倒计时根本不显示，用户不会看到一个「到点了却不执行」的计时器。
+ *
+ * 幂等：剩余量已有值（表在跑）时直接返回。`[askDrafts, askPage]` 的 watch 会在
+ * resetAskDrafts 之后补触发一次（Vue 的 flush pre 是微任务），靠这条挡住，
+ * 不会把用户已经看过的剩余时间冲回整段。
+ */
+function startAskTimer(): void {
+  if (askRemainingMs.value !== null) return
+  const current = request.value
+  if (current?.kind !== 'ask') return
+  const { enabled, minutes: rawMinutes } = askTimeoutSettings()
+  if (!enabled) return
+  if (!canAutoAnswerAll()) return
+  const minutes = Math.min(
+    Math.max(rawMinutes, ASK_TIMEOUT_MINUTES_MIN),
+    ASK_TIMEOUT_MINUTES_MAX,
+  )
+  askRemainingMs.value = minutes * 60_000
+  // 新起一张表 = 本次 ask 还没自动作答过（新请求进来时 resetAskDrafts 也会走到这）
+  askAutoAnswered.value = false
+  askTimer = window.setInterval(() => {
+    const left = (askRemainingMs.value ?? 0) - 1000
+    if (left > 0) {
+      askRemainingMs.value = left
+      return
+    }
+    stopAskTimer()
+    askAutoAnswered.value = true
+    submitAskByRecommended()
+  }, 1000)
+}
+
+/**
+ * 超时动作：按各题推荐项组装整份答案并提交。
+ *
+ * 只发 selectedOptions，不带 customInput——omp 的单选校验会拒绝双答案
+ * （`is single-select but carries more than one answer`），见 buildAnswer 的注释。
+ */
+function submitAskByRecommended(): void {
+  const current = request.value
+  if (current?.kind !== 'ask' || !current.questions?.length) return
+  const answers: OmpAskAnswer[] = current.questions.map((question) => {
+    const recommended = question.recommended ?? 0
+    const option = question.options[recommended]
+    return { id: question.id, selectedOptions: option ? [option.label] : [] }
+  })
+  void props.session?.respondUi(current.id, { answers })
+}
+
+/**
+ * 用户每动一次（点选项 / 打字 / 翻页）就重新起表：超时从「最后一次操作」算。
+ * startAskTimer 幂等，resetAskDrafts 之后补触发的那次不会冲掉已显示的时间。
+ */
+watch([askDrafts, askPage], () => {
+  if (request.value?.kind !== 'ask') return
+  startAskTimer()
+})
+
+/**
+ * 用户改了答案（选了别的项 / 敲了文本）就停表。
+ *
+ * 不能只靠起表侧的判定：表一旦跑起来，用户后续的选择不会自动收回它——
+ * 归零时仍会按推荐项提交，把用户明确的答案覆盖掉。这里盯住「还能不能自动答」，
+ * 一旦不能就停表并把剩余量清成 null，倒计时行随之切换成说明文案。
+ */
+watch(
+  () => canAutoAnswerAll(),
+  (canAuto) => {
+    if (canAuto || request.value?.kind !== 'ask') return
+    stopAskTimer()
+  },
+)
+
+/**
+ * 设置页改了开关或时长 → 重起表。
+ *
+ * 用户可能在弹窗开着的时候去设置页改时长（双屏、或先开了设置再回来），
+ * 不起表的话新时长对当前这个弹窗不生效，表现为「改了没用」。
+ *
+ * 同样惰性取 store：没有 pinia 时监听一组常量，永不触发，也不会挂。
+ */
+watch(
+  () => {
+    const { enabled, minutes } = askTimeoutSettings()
+    return [enabled, minutes]
+  },
+  () => {
+    if (request.value?.kind !== 'ask') return
+    stopAskTimer()
+    startAskTimer()
+  },
+)
+
+onBeforeUnmount(() => {
+  stopAskTimer()
+})
 
 /**
  * 把焦点落到第 index 个可选项上，下标覆盖第 4 项（自由输入框）。
@@ -410,15 +630,32 @@ function focusAskCustom(): void {
  * 末题提交前必须过 `askComplete`：每题都得有答案，少一个 omp 就拒掉整份
  * （`Ask dialog response must carry N answers`）。这条检查不能只挂在按钮的
  * disabled 上——Enter 键走的是同一个函数，绕过了按钮禁用态。
+ *
+ * 翻页后必须把焦点搬回选项序列（首项）：翻页前的焦点持有者（选项按钮 / 翻页
+ * 按钮 / 页脚按钮）会随 v-if 重渲染被销毁或留在原页脚，焦点掉到 body 或停在
+ * 一个不属于新题目的按钮上。此时后续按键的目标既不在选项序列、也不在输入框，
+ * onAskKeydown 的按钮豁免与「同一个 .el-dialog」归属判定都会放行——表现就是
+ * 「第 1 题按 Enter 确认后，第 2 题上下键失灵」。搬焦点同时让屏幕阅读器
+ * 跟着高亮项走（↑↓ 原本就依赖焦点搬运，见 focusAskOption）。
  */
 function askAdvance(): void {
   if (askHasNext.value) {
     askPage.value += 1
     askHighlight.value = 0
+    focusAskOption(0)
     return
   }
   if (!askComplete.value) return
   confirmAsk()
+}
+
+/** 翻页按钮（上一题 / 下一题）：翻完同样要把焦点搬回新题的选项序列 */
+function askGoPage(delta: number): void {
+  const next = askPage.value + delta
+  if (next < 0 || next >= (request.value?.questions?.length ?? 0)) return
+  askPage.value = next
+  askHighlight.value = 0
+  focusAskOption(0)
 }
 
 /**
@@ -451,14 +688,26 @@ function onAskKeydown(event: KeyboardEvent): void {
   // 那是卡片的祖先而非后代，所以只能按「同一个 el-dialog」判定归属：按 contains 会把
   // 正在修的「焦点在容器上按键没反应」原样漏掉。跨弹层（ask 之上又叠一个弹窗）时
   // 目标属于另一个 dialog，这里直接放行。
-  if (askCard.value?.closest('.el-dialog') !== (event.target as HTMLElement)?.closest?.('.el-dialog')) return
+  const dialogRoot = askCard.value?.closest('.el-dialog')
+  const targetRoot = (event.target as HTMLElement | null)?.closest?.('.el-dialog')
+  if (dialogRoot !== targetRoot) {
+    // 兜底：翻页前的焦点持有者（选项按钮 / 翻页按钮）随 v-if 重渲染被销毁后，
+    // EP 的 focus trap 只能把焦点丢回 body——此后按键目标既不在卡片里、也不在
+    // 任何对话框内，上面的归属判定会放行，方向键与 Esc 一起失灵。
+    // 此时若卡片自身仍在渲染（ask 在队首），就当「焦点本该在卡片上」接管：
+    // 目标不在别的弹层里，就没有别人的键盘语义可保护。
+    if (targetRoot || !askCard.value?.isConnected) return
+    if (document.querySelector('.el-dialog')) return
+  }
   const options = question.options
   const target = event.target
   if (!(target instanceof HTMLElement)) return
   // 输入控件：方向键归光标、Enter 归输入，不劫持
   if (target.closest('input, textarea')) return
-  // 翻页与页脚按钮：交给原生激活（否则空格会被我们改成「选中选项」）
-  if (!target.closest('.ask-option') && target.closest('button')) return
+  // 翻页与页脚按钮：方向键与空格交给原生激活（否则空格会被我们改成「选中选项」）。
+  // **Esc 例外**：这些按钮没有 Esc 语义，焦点停在它们上面时 Esc 仍是「放弃作答」，
+  // 早先把按钮整类豁免掉，Esc 跟着一起失灵（翻页后焦点落在页脚按钮上时尤其明显）。
+  if (target.closest('button') && !(target.closest('.ask-option') || event.key === 'Escape')) return
   // 可高亮项总数 = 选项 + 第 4 项（自由输入框）
   const total = options.length + 1
   const customIndex = options.length
@@ -524,6 +773,9 @@ watch(request, (current) => {
   if (current.kind === 'input') inputValue.value = ''
   if (current.kind === 'editor') editorValue.value = ''
   if (current.kind === 'ask') resetAskDrafts()
+  // 非 ask 请求（select / confirm / input…）不接超时：停掉上一个 ask 的表，
+  // 否则倒计时会在别的弹窗上继续跑并替用户提交一份早已失效的答案。
+  else stopAskTimer()
   if (current.kind === 'notify') {
     notify({ title: current.title, message: current.message, type: 'info' })
     void props.session?.respondUi(current.id, { confirmed: true })
@@ -700,7 +952,7 @@ function confirmEditor() {
               size="small"
               :disabled="askPage === 0"
               :aria-label="t('omp.askPreviousQuestion')"
-              @click="askPage -= 1; askHighlight = 0"
+              @click="askGoPage(-1)"
             >
               <MyIcon name="ArrowLeft" />
             </MyButton>
@@ -710,12 +962,28 @@ function confirmEditor() {
               size="small"
               :disabled="!askHasNext"
               :aria-label="t('omp.askNextQuestion')"
-              @click="askPage += 1; askHighlight = 0"
+              @click="askGoPage(1)"
             >
               <MyIcon name="ArrowRight" />
             </MyButton>
           </div>
         </div>
+
+        <!-- 超时倒计时：功能开启且本题可自动作答时才显示。
+             「某题没有推荐项」时改成一句说明——用户该知道为什么没有计时器。 -->
+        <p
+          v-if="askCountdownText"
+          class="ask-countdown"
+          :class="{ 'ask-countdown--urgent': askCountdownUrgent }"
+          role="timer"
+          aria-live="off"
+        >
+          <MyIcon name="Clock" class="ask-countdown-icon" />
+          <span>{{ t('omp.askTimeoutCountdown', { time: askCountdownText }) }}</span>
+        </p>
+        <p v-else-if="askTimeoutBlocked" class="ask-countdown ask-countdown--blocked">
+          {{ t('omp.askTimeoutNoRecommended') }}
+        </p>
 
         <!-- 选项 + 第 4 项（自由输入）在同一个容器里：方向键的循环、焦点搬运
              都按这个容器的子元素顺序走，编号也就自然续在选项数之后。
@@ -735,9 +1003,6 @@ function confirmEditor() {
             @click="toggleAskOption(askCurrent.id, option.label)"
           >
             <span class="ask-index" aria-hidden="true">{{ index + 1 }}.</span>
-            <!-- 选中标识：实心圆点。位置紧贴编号，颜色跟随选中态，
-                 让"哪个是默认答案"不依赖边框色也能一眼看出（无障碍兜底）。 -->
-            <span v-if="isAskChosen(askCurrent.id, option.label)" class="ask-chosen-dot" aria-hidden="true" />
             <span class="option-copy">
               <span class="option-label">
                 {{ option.label }}
@@ -1144,6 +1409,35 @@ function confirmEditor() {
   color: var(--text-tertiary);
 }
 
+/* 超时倒计时：独立一行，紧跟题干。图标 + 文字，颜色用警告色而不是强调色——
+   它是「时间在流失」的提示，不是主操作。role="timer" 已标，不再 aria-live
+   每秒播报（屏幕阅读器会被 60 次播报刷屏）。 */
+.ask-countdown {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  margin: 0;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+
+  /* 剩余 30 秒内：切到警告色，让「快没时间了」不只靠数字变化表达 */
+  &--urgent {
+    color: var(--warning);
+    font-weight: 600;
+  }
+
+  /* 有题没有推荐项：说明为什么不自动提交。中性色，不是错误 */
+  &--blocked {
+    color: var(--text-tertiary);
+  }
+}
+
+.ask-countdown-icon {
+  flex: none;
+  width: $icon-size;
+  height: $icon-size;
+}
+
 /* 逐题翻页：‹ n/N › */
 .ask-pager {
   display: flex;
@@ -1187,16 +1481,15 @@ function confirmEditor() {
     outline-offset: 1px;
   }
 
-  /* 选中态：淡青底 + 左侧圆点（见 .ask-chosen-dot）。刻意不加粗边框——
-     深色主题下 1px 亮青边在整行上过于抢眼，用户反馈「选区顶上加粗的绿线
-     不需要」。边框留给键盘高亮（is-highlight）表达焦点位置。 */
+  /* 选中态：淡青底。刻意不加粗边框——深色主题下 1px 亮青边在整行上过于抢眼，
+     用户反馈「选区顶上加粗的绿线不需要」。边框留给键盘高亮（is-highlight）
+     表达焦点位置。 */
   &.is-chosen {
     background: color-mix(in oklab, var(--accent) 12%, transparent);
   }
 
   /* 键盘高亮：焦点在哪一行（与「已选中」是两件事），只改边框色。
-     高亮落在已选项上时也上色——那时边框就是「焦点 + 答案」的合并提示，
-     淡青底 + 圆点已经独立表达了选中，不会混淆。 */
+     高亮落在已选项上时也上色——那时边框就是「焦点 + 答案」的合并提示。 */
   &.is-highlight {
     border-color: var(--border-strong);
   }
@@ -1233,16 +1526,6 @@ function confirmEditor() {
   font-size: $fs-xs;
   color: var(--text-tertiary);
   font-variant-numeric: tabular-nums;
-}
-
-/* 选中标识：编号右侧的实心圆点。与边框/底色三路并行，任一失效仍认得出选中项 */
-.ask-chosen-dot {
-  flex: none;
-  align-self: center;
-  width: 8px;
-  height: 8px;
-  border-radius: $radius-full;
-  background: var(--accent);
 }
 
 .ask-recommended {

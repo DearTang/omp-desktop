@@ -9,7 +9,7 @@
  *
  * 两条都不会被「渲染不报错」或「载荷形状对」的测试发现，所以这里专测行为与边界。
  */
-import { describe, expect, it, beforeEach, afterEach } from 'vitest'
+import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import ElementPlus from 'element-plus'
@@ -18,6 +18,7 @@ import { i18n } from '@/languages'
 import GoalChip from '@/views/workbench/components/GoalChip.vue'
 import UiRequestDialog from '@/views/workbench/components/UiRequestDialog.vue'
 import { createTranscriptState } from '@/services/omp/transcript'
+import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import type { OmpSession } from '@/services/omp/rpc-client'
 import type { OmpGoalState, OmpUiRequest } from '@/api/omp/types'
 
@@ -84,6 +85,35 @@ function makeSession(overrides: Partial<{ goal: OmpGoalState | null; uiRequests:
   return { session, calls }
 }
 
+/**
+ * ask 请求替身：两题（一单选一多选），一次 ask 打包多题的最小形态。
+ * 放在文件级：多个 describe 都要用它构造「翻页后键盘」场景。
+ */
+function askRequest(): OmpUiRequest {
+  return {
+    id: 'ui-ask',
+    kind: 'ask',
+    title: 'OMP',
+    message: '',
+    options: [],
+    questions: [
+      {
+        id: 'q1',
+        question: '用哪个数据库？',
+        options: [{ label: 'PostgreSQL' }, { label: 'SQLite' }],
+        multi: false,
+      },
+      {
+        id: 'q2',
+        question: '需要哪些能力？',
+        options: [{ label: '缓存' }, { label: '队列' }],
+        multi: true,
+      },
+    ],
+    requestedAt: Date.now(),
+  }
+}
+
 describe('GoalChip 对话框可操作性（hide-footer 回归）', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
@@ -138,31 +168,6 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
   afterEach(() => {
     document.body.innerHTML = ''
   })
-
-  function askRequest(): OmpUiRequest {
-    return {
-      id: 'ui-ask',
-      kind: 'ask',
-      title: 'OMP',
-      message: '',
-      options: [],
-      questions: [
-        {
-          id: 'q1',
-          question: '用哪个数据库？',
-          options: [{ label: 'PostgreSQL' }, { label: 'SQLite' }],
-          multi: false,
-        },
-        {
-          id: 'q2',
-          question: '需要哪些能力？',
-          options: [{ label: '缓存' }, { label: '队列' }],
-          multi: true,
-        },
-      ],
-      requestedAt: Date.now(),
-    }
-  }
 
   /**
    * 多选问题按单选处理：点两个选项只保留最后一个，且不允许勾选态残留。
@@ -920,6 +925,295 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     const gap = primaryBox.left - cancelBox.right
     expect(gap).toBeLessThanOrEqual(8)
     expect(gap).toBeGreaterThanOrEqual(0)
+    wrapper.unmount()
+  })
+})
+
+/**
+ * 翻页后键盘必须仍然可用（用户报「第 1 题直接 Enter 确认了，第 2 题就不可以
+ * 上下确认了」）。
+ *
+ * 根因是两条叠在一起：翻页前的焦点持有者随 v-if 重渲染被销毁后，EP 的 focus
+ * trap 只能把焦点丢回 body；而 onAskKeydown 的归属判定只认「同一个 .el-dialog」，
+ * 目标在 body 上时直接放行——方向键与 Esc 一起失灵。
+ *
+ * 三条进入第 2 题的路径都要覆盖，因为焦点落点各不相同：
+ *   A. 焦点在选项按钮上按 Enter（按钮被销毁 → 焦点掉 body）
+ *   B. 点翻页「下一题」按钮（Chrome 点击即聚焦 → 焦点停在 pager 按钮上）
+ *   C. 点页脚「继续」按钮（焦点停在页脚按钮上）
+ */
+describe('UiRequestDialog ask 翻页后键盘仍可用', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    document.body.innerHTML = ''
+  })
+
+  afterEach(() => {
+    document.body.innerHTML = ''
+  })
+
+  /** 选项高亮类名快照：用来判断方向键是否真的搬动了高亮 */
+  function highlights(): string[] {
+    return [...document.querySelectorAll('.el-dialog .ask-option')].map((o) => o.className)
+  }
+  /** 从当前焦点（或 body）发一次方向键，返回高亮是否变化 */
+  async function pressArrowDown(): Promise<boolean> {
+    const before = highlights()
+    const from = (document.activeElement as HTMLElement | null) ?? document.body
+    from.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+    await flush()
+    return JSON.stringify(highlights()) !== JSON.stringify(before)
+  }
+
+  it('A：焦点在选项按钮上按 Enter 翻页后，方向键仍搬动高亮', async () => {
+    const request = askRequest()
+    const { session } = makeSession({ goal: null, uiRequests: [request] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await flush()
+
+    const firstOption = document.querySelectorAll('.el-dialog .ask-option')[0] as HTMLElement
+    firstOption.focus()
+    firstOption.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    await flush()
+    expect(document.querySelector('.el-dialog .ask-pager-count')?.textContent?.trim()).toBe('2 / 2')
+
+    // 焦点可能已被丢回 body：这正是复现路径，方向键必须仍然生效
+    expect(await pressArrowDown()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('B：点翻页按钮进入第 2 题后，方向键仍搬动高亮', async () => {
+    const request = askRequest()
+    const { session } = makeSession({ goal: null, uiRequests: [request] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await flush()
+
+    const next = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+      (b.getAttribute('aria-label') ?? '').includes('下一题'),
+    ) as HTMLElement
+    next.focus()
+    next.click()
+    await flush()
+    expect(document.querySelector('.el-dialog .ask-pager-count')?.textContent?.trim()).toBe('2 / 2')
+
+    expect(await pressArrowDown()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('C：点页脚继续按钮进入第 2 题后，方向键与 Esc 仍生效', async () => {
+    const request = askRequest()
+    const { session, calls } = makeSession({ goal: null, uiRequests: [request] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await flush()
+
+    const cont = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+      (b.textContent ?? '').trim().includes('继续'),
+    ) as HTMLElement
+    cont.focus()
+    cont.click()
+    await flush()
+    expect(document.querySelector('.el-dialog .ask-pager-count')?.textContent?.trim()).toBe('2 / 2')
+
+    expect(await pressArrowDown()).toBe(true)
+
+    // Esc 是唯一的放弃路径：焦点停在页脚按钮上时不得被按钮豁免吃掉
+    const esc = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    ;(document.activeElement as HTMLElement).dispatchEvent(esc)
+    await flush()
+    expect(esc.defaultPrevented).toBe(true)
+    expect(calls.find((c) => c.method === 'respondUi')).toBeTruthy()
+    wrapper.unmount()
+  })
+
+  it('翻页后焦点搬回新题首项，屏幕阅读器跟得上', async () => {
+    const request = askRequest()
+    const { session } = makeSession({ goal: null, uiRequests: [request] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await flush()
+
+    const cont = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+      (b.textContent ?? '').trim().includes('继续'),
+    ) as HTMLElement
+    cont.focus()
+    cont.click()
+    await flush()
+    await waitFor(() => document.activeElement === document.querySelectorAll('.el-dialog .ask-option')[0])
+    // 焦点与高亮一致：都在新题首项
+    expect(document.activeElement).toBe(document.querySelectorAll('.el-dialog .ask-option')[0])
+    expect(document.querySelectorAll('.el-dialog .ask-option')[0]?.className ?? '').toContain('is-highlight')
+    wrapper.unmount()
+  })
+})
+
+/**
+ * ask 超时自动作答（倒计时归零 → 按各题推荐项提交整份答案）。
+ *
+ * 三条契约各自对应一种失效方式，都是「界面不报错但答案错了」：
+ *   1. 归零要真的发答案，且每题都带推荐项（少一题 omp 整份拒收）。
+ *   2. 用户自己改过答案后不得再自动提交——那是覆盖用户的明确选择。
+ *   3. 有题没有推荐项时不起表，也不能在归零时提交（omp 拒空 answers）。
+ * 另外默认关闭：超时代答是「模型替你拍板」，要用户自己选。
+ */
+describe('UiRequestDialog ask 超时自动作答', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    document.body.innerHTML = ''
+    // 倒计时是 1 秒 interval：用假计时器推进，不睡真时间
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    document.body.innerHTML = ''
+  })
+
+  /** 打开一个带推荐项的 ask（两题都有 recommended） */
+  function recommendedAsk(): OmpUiRequest {
+    const request = askRequest()
+    request.questions![0]!.recommended = 0
+    request.questions![1]!.recommended = 1
+    return request
+  }
+
+  /** 推进假计时器并冲刷微任务（interval 回调改的是 ref，模板要一拍才更新） */
+  async function tick(seconds: number): Promise<void> {
+    for (let i = 0; i < seconds; i += 1) {
+      await vi.advanceTimersByTimeAsync(1000)
+      await nextTick()
+    }
+  }
+
+  it('倒计时归零：按各题推荐项提交整份答案', async () => {
+    const store = useOmpSettingsStore()
+    store.askTimeoutEnabled = true
+    store.askTimeoutMinutes = 1
+    const { session, calls } = makeSession({ goal: null, uiRequests: [recommendedAsk()] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await flush()
+
+    // 倒计时行显示中（mm:ss，初始 01:00）
+    const countdown = document.querySelector('.el-dialog .ask-countdown')
+    expect(countdown?.textContent ?? '').toContain('01:00')
+
+    // 推进 60 秒到点
+    await tick(60)
+    const respond = calls.find((c) => c.method === 'respondUi')
+    expect(respond).toBeTruthy()
+    // respondUi 的第二个参数固定为载荷对象（session 替身按调用顺序记录）；
+    // 这里只读 answers，故显式命名该形状而不是逐点访问。
+    const payload = respond?.args[1] as { answers: Array<Record<string, unknown>> } | undefined
+    const answers = payload?.answers ?? []
+    // 每题都带推荐项：少一题 omp 会整份拒收
+    expect(answers).toHaveLength(2)
+    expect(answers[0]?.selectedOptions).toEqual(['PostgreSQL'])
+    expect(answers[1]?.selectedOptions).toEqual(['队列'])
+    // 到点后倒计时行消失
+    expect(document.querySelector('.el-dialog .ask-countdown')).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('默认关闭：不显示倒计时，也不会自动提交', async () => {
+    const store = useOmpSettingsStore()
+    expect(store.askTimeoutEnabled).toBe(false)
+    const { session, calls } = makeSession({ goal: null, uiRequests: [recommendedAsk()] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await flush()
+    expect(document.querySelector('.el-dialog .ask-countdown')).toBeNull()
+
+    await tick(120)
+    expect(calls.find((c) => c.method === 'respondUi')).toBeFalsy()
+    wrapper.unmount()
+  })
+
+  it('用户改了答案就停表：不再自动提交', async () => {
+    const store = useOmpSettingsStore()
+    store.askTimeoutEnabled = true
+    store.askTimeoutMinutes = 1
+    const { session, calls } = makeSession({ goal: null, uiRequests: [recommendedAsk()] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await flush()
+    expect(document.querySelector('.el-dialog .ask-countdown')).not.toBeNull()
+
+    // 第 1 题改选另一个选项（不是推荐项）→ 倒计时必须收起来
+    const options = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    options.find((b) => (b.textContent ?? '').includes('SQLite'))?.click()
+    await flush()
+    expect(document.querySelector('.el-dialog .ask-countdown')).toBeNull()
+
+    // 再等一个超时周期：不得发出任何应答
+    await tick(90)
+    expect(calls.find((c) => c.method === 'respondUi')).toBeFalsy()
+    wrapper.unmount()
+  })
+
+  it('有题没有推荐项：不起表，只提示不会自动提交', async () => {
+    const store = useOmpSettingsStore()
+    store.askTimeoutEnabled = true
+    store.askTimeoutMinutes = 1
+    // 只给第 1 题推荐项，第 2 题没有
+    const request = askRequest()
+    request.questions![0]!.recommended = 0
+    const { session, calls } = makeSession({ goal: null, uiRequests: [request] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await flush()
+
+    // 没有倒计时，取而代之的是「本题没有推荐项」的说明
+    const countdown = document.querySelector('.el-dialog .ask-countdown')
+    expect(countdown?.className ?? '').toContain('ask-countdown--blocked')
+    expect(countdown?.textContent ?? '').toContain('没有推荐项')
+
+    await tick(90)
+    expect(calls.find((c) => c.method === 'respondUi')).toBeFalsy()
+    wrapper.unmount()
+  })
+
+  it('倒计时数字随时间递减', async () => {
+    const store = useOmpSettingsStore()
+    store.askTimeoutEnabled = true
+    store.askTimeoutMinutes = 5
+    const { session } = makeSession({ goal: null, uiRequests: [recommendedAsk()] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await flush()
+    expect(document.querySelector('.el-dialog .ask-countdown')?.textContent ?? '').toContain('05:00')
+
+    await tick(30)
+    expect(document.querySelector('.el-dialog .ask-countdown')?.textContent ?? '').toContain('04:30')
     wrapper.unmount()
   })
 })

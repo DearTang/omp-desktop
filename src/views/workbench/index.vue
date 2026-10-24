@@ -97,6 +97,7 @@ import { useOmpQueueStore } from '@/stores/modules/omp-queue'
 import { slashCommandListboxId, slashCommandOptionId, useSlashCommands } from './components/use-slash-commands'
 import { startAutoCompact, stopAutoCompact } from '@/composables/useAutoCompact'
 import { attachAutoRetry } from '@/services/omp/auto-retry'
+import { attachDoneNotice } from '@/services/omp/done-notice'
 import { attachRunLog, rekeyRunLog } from '@/services/omp/session-run-log'
 import {
   PENDING_SESSION_ID,
@@ -1337,6 +1338,8 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
   bindTaskSession(options.taskId, tabId)
   // 错误码自动重试：回合失败（stopReason=error）后由引擎按设置决定是否重发
   attachAutoRetry(session)
+  // 完成提醒：窗口不在前台时出声 + 任务栏闪烁（同样链式包装，保留上面的回调）
+  attachDoneNotice(session)
   // 运行记录：回合开始/结束与异常退出落盘（须在 attachAutoRetry 之后，链式保留它的回调）
   attachRunLog(session, options.taskId)
 

@@ -21,9 +21,12 @@ import {
   useOmpSettingsStore,
   SIDE_WINDOW_SPLIT_MAX,
   SIDE_WINDOW_SPLIT_MIN,
-  PROMPT_HISTORY_LIMIT_MAX,
   PROMPT_HISTORY_LIMIT_MIN,
+  PROMPT_HISTORY_LIMIT_MAX,
   PROMPT_HISTORY_LIMIT_STEP,
+  ASK_TIMEOUT_MINUTES_MIN,
+  ASK_TIMEOUT_MINUTES_MAX,
+  ASK_TIMEOUT_MINUTES_STEP,
   LOG_RETENTION_CHOICES,
   type ThinkingLevel,
 } from '@/stores/modules/omp-settings'
@@ -863,6 +866,21 @@ function backToWorkbench() {
         </section>
 
         <section class="settings-block">
+          <h3 class="block-title">{{ t('omp.doneNoticeLabel') }}</h3>
+          <div class="field-row">
+            <span class="field-label">{{ t('omp.doneNoticeLabel') }}</span>
+            <div class="field-control">
+              <MyToggle
+                v-model="settings.doneNoticeEnabled"
+                :aria-label="t('omp.doneNoticeLabel')"
+                :disabled="!isTauriRuntime()"
+              />
+            </div>
+          </div>
+          <p class="block-hint">{{ t('omp.doneNoticeHint') }}</p>
+        </section>
+
+        <section class="settings-block">
           <h3 class="block-title">{{ t('omp.desktopPetLabel') }}</h3>
           <div class="field-row">
             <span class="field-label">{{ t('omp.desktopPetLabel') }}</span>
@@ -1104,6 +1122,32 @@ function backToWorkbench() {
             </div>
           </template>
           <p v-if="settings.sessionIdleExitEnabled" class="block-hint">{{ t('omp.sessionIdleExitHint') }}</p>
+
+          <!-- ask 提问弹窗超时：超过时长未作答就按各题推荐项提交整份答案。
+               只对 ask 卡片生效；单题没有推荐项时停下等人，不猜。 -->
+          <div class="field-row">
+            <span class="field-label">{{ t('omp.askTimeoutToggle') }}</span>
+            <div class="field-control">
+              <MyToggle v-model="settings.askTimeoutEnabled" :aria-label="t('omp.askTimeoutToggle')" />
+            </div>
+          </div>
+          <template v-if="settings.askTimeoutEnabled">
+            <div class="field-row">
+              <span class="field-label">{{ t('omp.askTimeoutLabel') }}</span>
+              <div class="field-control">
+                <MySlider
+                  v-model="settings.askTimeoutMinutes"
+                  :min="ASK_TIMEOUT_MINUTES_MIN"
+                  :max="ASK_TIMEOUT_MINUTES_MAX"
+                  :step="ASK_TIMEOUT_MINUTES_STEP"
+                  :unit="t('omp.unitMinutes')"
+                  :aria-label="t('omp.askTimeoutLabel')"
+                  class="slider-control"
+                />
+              </div>
+            </div>
+          </template>
+          <p v-if="settings.askTimeoutEnabled" class="block-hint">{{ t('omp.askTimeoutHint') }}</p>
 
           <!-- 存活会话数上限：同时保留的 omp 进程数，超出后最旧的空闲会话降级为快照 -->
           <div class="field-row">

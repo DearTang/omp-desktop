@@ -25,6 +25,7 @@ import {
 import {
   fetchPersonaMarket,
   importPersonaFromMarket,
+  importTeamFromMarket,
   isExpertImported,
   listPersonaChannels,
   readMarketCache,
@@ -209,9 +210,22 @@ async function refreshMarket(): Promise<void> {
   await loadMarket(marketChannel.value)
 }
 
+/** 导入入口：团队走团队导入（人格 + 成员子智能体），单人走原路径 */
 async function importExpert(expert: MarketExpert): Promise<void> {
   importingId.value = expert.id
   try {
+    if (expert.expertType === 'team') {
+      const result = await importTeamFromMarket(marketChannel.value, expert)
+      selectPersona(result.personaId)
+      const failed = result.failedMembers.length
+      toast(
+        failed
+          ? t('omp.personaTeamImportPartial', { name: expert.name, ok: result.installedMembers.length, failed })
+          : t('omp.personaTeamImported', { name: expert.name, members: result.installedMembers.length }),
+        { type: failed ? 'warning' : 'success' },
+      )
+      return
+    }
     const { id } = await importPersonaFromMarket(marketChannel.value, expert)
     selectPersona(id)
     toast(t('omp.personaImported', { name: expert.name }), { type: 'success' })
@@ -257,6 +271,14 @@ async function importExpert(expert: MarketExpert): Promise<void> {
           <div class="row-title">
             <span class="row-name">{{ item.name }}</span>
             <span v-if="item.source === 'market'" class="row-badge">{{ t('omp.personaSourceMarket') }}</span>
+            <!-- 团队徽标：悬停列出成员名——成员本体在设置页子智能体里，这里只给索引 -->
+            <span
+              v-if="item.origin?.team?.length"
+              class="row-badge row-badge--team"
+              :title="t('omp.personaTeamMembers', { names: item.origin.team.join('、') })"
+            >
+              {{ t('omp.personaTeamBadge', { n: item.origin.team.length }) }}
+            </span>
             <span v-if="item.id === active?.id" class="row-badge row-badge--active">{{ t('omp.personaActiveBadge') }}</span>
           </div>
           <p class="row-body">{{ item.body }}</p>
@@ -348,6 +370,10 @@ async function importExpert(expert: MarketExpert): Promise<void> {
             <div class="market-item-title">
               <span class="market-item-name">{{ expert.name }}</span>
               <span v-if="expert.profession" class="market-item-profession">{{ expert.profession }}</span>
+              <!-- 团队徽标 + 成员数：让用户在点导入前就知道这会装下几个人 -->
+              <span v-if="expert.expertType === 'team'" class="market-item-team">
+                {{ t('omp.personaTeamBadge', { n: expert.members.filter((m) => m.role !== 'lead').length }) }}
+              </span>
             </div>
             <p class="market-item-desc">{{ expert.description }}</p>
           </div>
@@ -366,7 +392,7 @@ async function importExpert(expert: MarketExpert): Promise<void> {
             :loading="importingId === expert.id"
             @click="importExpert(expert)"
           >
-            {{ t('omp.personaMarketImport') }}
+            {{ expert.expertType === 'team' ? t('omp.personaMarketImportTeam') : t('omp.personaMarketImport') }}
           </MyButton>
         </div>
         <p v-if="marketLoading" class="market-hint">{{ t('omp.personaMarketLoading') }}</p>
@@ -479,6 +505,13 @@ async function importExpert(expert: MarketExpert): Promise<void> {
   &--active {
     background: var(--accent-subtle);
     color: var(--accent);
+  }
+
+  /* 团队徽标用信息色而不是强调色：强调色已经给了「使用中」，
+     这里要能与「市场」「使用中」并排区分 */
+  &--team {
+    background: color-mix(in srgb, var(--info) 18%, transparent);
+    color: var(--info);
   }
 }
 
@@ -623,6 +656,15 @@ async function importExpert(expert: MarketExpert): Promise<void> {
 
 .market-item-profession {
   color: var(--text-tertiary);
+  font-size: 10px;
+}
+
+/* 市场里的团队徽标：与人格行的团队徽标同色系，两处一眼能对应上 */
+.market-item-team {
+  padding: 0 4px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--info) 18%, transparent);
+  color: var(--info);
   font-size: 10px;
 }
 
