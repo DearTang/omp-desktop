@@ -62,19 +62,17 @@ describe('askToolAppendPrompt（提问方式的 system prompt 注入文案）', 
   })
 
   // 2026-10-23 用户反馈：完全访问下仍弹窗问设计问题。根因是「必须调用 ask」
-  // 是无条件硬约束，没有阶段概念。阶段边界必须写进 system prompt（每会话必达），
-  // 只挂在档位指令里覆盖不到自动编辑档——它不下发档位指令。
-  it('声明提问时机：设计阶段可问、执行阶段不问，且中英各自成文', () => {
+  // 是无条件硬约束，没有阶段概念；阶段限定只作句尾补充时压不住主句。
+  // 修复把「只在设计阶段调用、执行阶段禁止」提为文案主句（见 ompSettings.ts），
+  // 阶段边界必须写进 system prompt（每会话必达），只挂在档位指令里覆盖不到
+  // 自动编辑档——它不下发档位指令。
+  it('把提问权限定在设计阶段，执行阶段明令禁止调用 ask，且中英各自成文', () => {
     const zh = askToolAppendPrompt('zh')
     const en = askToolAppendPrompt('en')
-    expect(zh).toContain('提问时机')
-    expect(zh).toContain('设计阶段')
-    expect(zh).toContain('执行阶段')
-    expect(zh).toContain('不再提问')
-    expect(en).toContain('When to ask')
-    expect(en).toContain('design phase')
-    expect(en).toContain('execution phase')
-    expect(en).toContain('do not ask any more')
+    expect(zh).toContain('只在设计阶段')
+    expect(zh).toContain('禁止调用 ask')
+    expect(en).toContain('only during the design phase')
+    expect(en).toContain('do not call the ask tool')
   })
 })
 
@@ -109,17 +107,13 @@ describe('challengeGateAppendPrompt（设计质疑闸门的 system prompt 注入
     expect(challengeGateAppendPrompt(normalizeOutputLanguage('jp'))).toBe(challengeGateAppendPrompt('zh'))
   })
 
-  it('声明提问时机：设计阶段可问、执行阶段不问（与 ask 注入同口径）', () => {
+  it('把提问权限定在设计阶段，执行阶段明令禁止调用 ask（与 ask 注入同口径）', () => {
     const zh = challengeGateAppendPrompt('zh')
     const en = challengeGateAppendPrompt('en')
-    expect(zh).toContain('提问时机')
-    expect(zh).toContain('设计阶段')
-    expect(zh).toContain('执行阶段')
-    expect(zh).toContain('不再提问')
-    expect(en).toContain('When to ask')
-    expect(en).toContain('design phase')
-    expect(en).toContain('execution phase')
-    expect(en).toContain('do not ask any more')
+    expect(zh).toContain('只在设计阶段')
+    expect(zh).toContain('禁止调用 ask')
+    expect(en).toContain('only during the design phase')
+    expect(en).toContain('do not call the ask tool')
   })
 })
 

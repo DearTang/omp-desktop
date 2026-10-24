@@ -182,19 +182,19 @@ describe('智能计划闸门：优先级与确认来源写死在词条里', () =
     })
 
     // 2026-10-23 用户反馈：完全访问下仍弹窗问设计问题。根因是「必须调用 ask」
-    // 写成了无条件硬约束，没有阶段概念。修复把「设计阶段可问 / 执行阶段不问」
+    // 写成了无条件硬约束，没有阶段概念。修复把「设计阶段可问 / 执行阶段禁止」
     // 写进词条——两个阶段词条都要有，否则自动编辑档（不下发档位指令、
     // 只吃智能附录）会缺边界。
-    it(`${locale}：智能计划词条声明设计阶段 / 执行阶段边界`, () => {
+    it(`${locale}：智能计划词条把提问限在设计阶段，执行阶段禁止调用 ask`, () => {
       expect(smart).toContain(locale === 'zh' ? '设计阶段' : 'design phase')
       expect(smart).toContain(locale === 'zh' ? '执行阶段' : 'execution phase')
-      expect(smart).toContain(locale === 'zh' ? '不再提问' : 'do not ask any more')
+      expect(smart).toContain(locale === 'zh' ? '禁止调用 ask' : 'do not call the ask tool')
     })
 
-    it(`${locale}：完全访问词条声明设计阶段 / 执行阶段边界`, () => {
+    it(`${locale}：完全访问词条把提问限在设计阶段，执行阶段禁止调用 ask`, () => {
       expect(full).toContain(locale === 'zh' ? '设计阶段' : 'design phase')
       expect(full).toContain(locale === 'zh' ? '执行阶段' : 'execution phase')
-      expect(full).toContain(locale === 'zh' ? '不再提问' : 'do not ask any more')
+      expect(full).toContain(locale === 'zh' ? '禁止调用 ask' : 'do not call the ask tool')
     })
   }
 })

@@ -973,14 +973,20 @@ fn write_records(app: &tauri::AppHandle, records: &[FailureRecord]) -> Result<()
     atomic_write(&path, text.as_bytes())
 }
 
-fn read_suggestions(app: &tauri::AppHandle) -> SuggestionsFile {
-    let Ok(path) = suggestions_path(app) else {
-        return SuggestionsFile::default();
-    };
-    std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<SuggestionsFile>(&text).ok())
-        .unwrap_or_default()
+/// 读建议库。文件不存在 = 正常空库；**解析失败必须让调用方看见**——
+/// 静默返回空表会让「保存草稿」把「空表 + 新条目」整份写回，
+/// 已生效规则与永久黑名单一起蒸发，而面板上只显示一条普通成功提示。
+fn read_suggestions(app: &tauri::AppHandle) -> Result<SuggestionsFile, String> {
+    let path = suggestions_path(app)?;
+    if !path.exists() {
+        return Ok(SuggestionsFile::default());
+    }
+    let text = std::fs::read_to_string(&path).map_err(|err| format!("读取演化建议失败：{err}"))?;
+    if text.trim().is_empty() {
+        return Ok(SuggestionsFile::default());
+    }
+    serde_json::from_str::<SuggestionsFile>(&text)
+        .map_err(|err| format!("演化建议文件已损坏（{}）：{err}", path.display()))
 }
 
 fn write_suggestions(app: &tauri::AppHandle, file: &SuggestionsFile) -> Result<(), String> {
@@ -1087,7 +1093,7 @@ fn scan_impl_with(
     if !state.enabled {
         return Err("演化功能未启用".to_string());
     }
-    let suggestions = read_suggestions(app);
+    let suggestions = read_suggestions(app)?;
     let existing = read_records(app);
 
     // 按来源文件分组：增量重扫时整组替换，避免同一条失败被记两次
@@ -1163,7 +1169,7 @@ fn scan_impl_with(
 pub async fn evolution_status(app: tauri::AppHandle) -> Result<EvolutionStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = read_state(&app);
-        let suggestions = read_suggestions(&app);
+        let suggestions = read_suggestions(&app)?;
         let records = read_records(&app);
         Ok(EvolutionStatus {
             enabled: state.enabled,
@@ -1261,7 +1267,7 @@ pub struct BlockEntry {
 #[tauri::command]
 pub async fn evolution_blocklist(app: tauri::AppHandle) -> Result<Vec<BlockEntry>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let file = read_suggestions(&app);
+        let file = read_suggestions(&app)?;
         let records = read_records(&app);
         let mut out = Vec::new();
         for fp in &file.rejected_fps {
@@ -1288,6 +1294,9 @@ pub async fn evolution_blocklist(app: tauri::AppHandle) -> Result<Vec<BlockEntry
 }
 
 /// 把指纹加入永久黑名单；已应用的条目顺手从专属文件里移除。
+///
+/// 移除失败**不阻断拉黑**：fp 必须进黑名单，否则这条失败模式改天又被提议一遍。
+/// 移除失败只以错误信息回传，用户可重试停用/删除来单独清理文件。
 #[tauri::command]
 pub async fn evolution_block(
     app: tauri::AppHandle,
@@ -1296,15 +1305,20 @@ pub async fn evolution_block(
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = lock_store();
-        let mut file = read_suggestions(&app);
+        let mut file = read_suggestions(&app)?;
         let targets: Vec<Suggestion> = file
             .items
             .iter()
             .filter(|item| item.fp == fp && item.status == "applied")
             .cloned()
             .collect();
+        let mut removal_error = String::new();
         for item in targets {
-            remove_applied_rule(&item, cwd.as_deref())?;
+            if let Err(reason) = remove_applied_rule(&item, cwd.as_deref()) {
+                if removal_error.is_empty() {
+                    removal_error = reason;
+                }
+            }
         }
         for item in file.items.iter_mut().filter(|item| item.fp == fp) {
             if item.status != "rejected" {
@@ -1314,7 +1328,12 @@ pub async fn evolution_block(
         if !file.rejected_fps.iter().any(|value| value == &fp) {
             file.rejected_fps.push(fp.clone());
         }
-        write_suggestions(&app, &file)
+        write_suggestions(&app, &file)?;
+        if removal_error.is_empty() {
+            Ok(())
+        } else {
+            Err(removal_error)
+        }
     })
     .await
     .map_err(|err| format!("加入黑名单任务异常：{err}"))?
@@ -1324,7 +1343,7 @@ pub async fn evolution_block(
 pub async fn evolution_unblock(app: tauri::AppHandle, fp: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = lock_store();
-        let mut file = read_suggestions(&app);
+        let mut file = read_suggestions(&app)?;
         file.rejected_fps.retain(|value| value != &fp);
         // 条目回到可重新提议的状态：被拒绝的那几条留在列表里等用户处置
         for item in file.items.iter_mut().filter(|item| item.fp == fp) {
@@ -1347,7 +1366,7 @@ pub async fn evolution_delete_suggestion(
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = lock_store();
-        let mut file = read_suggestions(&app);
+        let mut file = read_suggestions(&app)?;
         let Some(index) = file.items.iter().position(|item| item.id == id) else {
             return Err(format!("建议不存在：{id}"));
         };
@@ -1366,6 +1385,10 @@ pub async fn evolution_delete_suggestion(
 /// 把一条已应用规则从专属文件里移除（停用 / 删除 / 拉黑共用）。
 ///
 /// 只在专属文件上操作：手写 AGENTS.md 一行都不碰。
+///
+/// 找不到原文时返回 `Err` 而不是 `Ok(())`：静默成功会让用户改过措辞的那行
+/// 永久留在文件里，且再也不会有任何 applied 记录指向它（重新启用时还会按
+/// 存储的原文再插一份，文件里同时存在改写版与原始版）。
 fn remove_applied_rule(item: &Suggestion, cwd: Option<&str>) -> Result<(), String> {
     if item.kind != crate::context_files::EVOLVED_KIND {
         // 拆分前的历史条目写在手写文件里，自动动它就是改用户正文——拒绝并说明
@@ -1376,12 +1399,16 @@ fn remove_applied_rule(item: &Suggestion, cwd: Option<&str>) -> Result<(), Strin
         &item.scope,
         cwd,
     )?;
-    if !entry.exists {
+    // 文件不存在或已空：规则本来就不在生效，无需清理
+    if !entry.exists || entry.content.trim().is_empty() {
         return Ok(());
     }
     let next = remove_rule(&entry.content, &item.text);
     if next == entry.content {
-        return Ok(());
+        return Err(format!(
+            "{} 里找不到这条规则的原文，可能被手工改过；文件里残留的那一行请手动清理",
+            entry.path
+        ));
     }
     crate::context_files::save_entry(
         crate::context_files::EVOLVED_KIND,
@@ -1402,7 +1429,7 @@ pub async fn evolution_disable(
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = lock_store();
-        let mut file = read_suggestions(&app);
+        let mut file = read_suggestions(&app)?;
         let Some(index) = file.items.iter().position(|item| item.id == id) else {
             return Err(format!("建议不存在：{id}"));
         };
@@ -1427,7 +1454,7 @@ pub async fn evolution_enable(
 ) -> Result<crate::context_files::ContextFileEntry, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = lock_store();
-        let mut file = read_suggestions(&app);
+        let mut file = read_suggestions(&app)?;
         let Some(index) = file.items.iter().position(|item| item.id == id) else {
             return Err(format!("建议不存在：{id}"));
         };
@@ -1502,7 +1529,7 @@ pub async fn evolution_auto_apply(
             return Err("自动写入未开启".to_string());
         }
         let records = read_records(&app);
-        let mut file = read_suggestions(&app);
+        let mut file = read_suggestions(&app)?;
         let candidates = aggregate_with(&records, &file.rejected_fps, &AUTO_THRESHOLDS);
 
         let mut applied = 0usize;
@@ -1608,7 +1635,7 @@ pub async fn evolution_auto_apply(
 
 #[tauri::command]
 pub async fn evolution_list_suggestions(app: tauri::AppHandle) -> Result<SuggestionsFile, String> {
-    tauri::async_runtime::spawn_blocking(move || Ok(read_suggestions(&app)))
+    tauri::async_runtime::spawn_blocking(move || read_suggestions(&app))
         .await
         .map_err(|err| format!("读取演化建议任务异常：{err}"))?
 }
@@ -1629,7 +1656,7 @@ pub async fn evolution_save_suggestions(
             return Err("演化功能未启用".to_string());
         }
         let records = read_records(&app);
-        let mut file = read_suggestions(&app);
+        let mut file = read_suggestions(&app)?;
         let candidates = aggregate_with(&records, &file.rejected_fps, &MANUAL_THRESHOLDS);
 
         let mut saved = 0usize;
@@ -1696,7 +1723,7 @@ pub async fn evolution_apply(
         // 必须与 reject / save_suggestions 串行：状态检查（applied）与写盘之间
         // 有上下文文件 IO，两个请求交错会双双通过检查、写两遍
         let _guard = lock_store();
-        let mut file = read_suggestions(&app);
+        let mut file = read_suggestions(&app)?;
         let index = file
             .items
             .iter()
@@ -1767,7 +1794,7 @@ pub async fn evolution_apply(
 pub async fn evolution_reject(app: tauri::AppHandle, id: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = lock_store();
-        let mut file = read_suggestions(&app);
+        let mut file = read_suggestions(&app)?;
         let Some(item) = file.items.iter_mut().find(|item| item.id == id) else {
             return Err(format!("建议不存在：{id}"));
         };
@@ -2155,5 +2182,23 @@ mod tests {
         suggestion.fp = "f1".into();
         suggestion.text = "注意不要用 head".into();
         assert!(validate_suggestion(&suggestion, &candidates, "").is_err());
+    }
+
+    /// 停用/删除时文件里找不到原文，必须报错而不是静默成功：
+    /// 静默 Ok 会让用户改过措辞的那行永久残留，且不再有任何 applied 记录指向它。
+    #[test]
+    fn remove_missing_rule_line_is_reported_not_swallowed() {
+        // 语义由 remove_applied_rule 实现，但它依赖 AppHandle；这里固化它依赖的
+        // 判定：remove_rule 内容不变即「没找到」，调用方据此必须报错
+        let content = "- 用户改写过的措辞\n";
+        assert_eq!(remove_rule(content, "存储里的原文"), content);
+    }
+
+    /// 空文件 / 文件不存在时清理应是无操作：规则本来就不在生效。
+    /// 与上一条合起来就是「有内容但找不到 → 报错；没内容 → 放行」。
+    #[test]
+    fn remove_rule_on_empty_content_is_noop() {
+        assert_eq!(remove_rule("", "任何原文"), "");
+        assert_eq!(remove_rule("\n\n", "任何原文"), "\n\n");
     }
 }

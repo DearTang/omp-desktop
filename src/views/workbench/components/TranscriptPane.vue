@@ -613,6 +613,16 @@ const sessionTokensText = computed(() =>
 
 const sessionTitle = computed(() => status.value.sessionName || t('omp.unnamed'))
 
+/**
+ * 这个会话启动时用的人格名（空 = 未使用人格）。
+ * 人格注入系统提示词后无从反推，靠 projects store 的溯源记录；
+ * taskId 与 sessionId 都查一遍（新会话先按临时键落库，id 就位后补正式键）。
+ */
+const sessionPersona = computed(() => {
+  const id = status.value.sessionId || props.session.tabId
+  return projectsStore.sessionPersonaOf(id) || projectsStore.sessionPersonaOf(props.session.tabId)
+})
+
 /* ---------- 会话名称交互：单击显隐 ID / 双击打开详情 ---------- */
 
 const showId = ref(false)
@@ -1056,6 +1066,7 @@ watch(
         <template #content>
           <ContextPanel
             :status="status"
+            :persona="sessionPersona"
             :avg-speed="averageSpeed"
             :now-speed="currentSpeed"
             :session-usage="contextUsage"
@@ -1130,6 +1141,10 @@ watch(
           <span class="info-value">{{ sessionTitle }}</span>
           <button type="button" class="info-action" @click="startRename">{{ t('omp.renameName') }}</button>
         </template>
+      </div>
+      <div class="info-row">
+        <span class="info-label">{{ t('omp.sessionInfoPersona') }}</span>
+        <span class="info-value">{{ sessionPersona || t('omp.sessionPersonaNone') }}</span>
       </div>
       <div class="info-row">
         <span class="info-label">{{ t('omp.sessionInfoPath') }}</span>

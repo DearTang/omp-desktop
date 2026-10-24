@@ -240,10 +240,10 @@ function resetAskDrafts(): void {
   const drafts: Record<string, AskDraft> = {}
   for (const question of current?.questions ?? []) {
     const recommended = question.recommended
-    // 单选与多选都预选推荐项：多选不再支持勾多个，预选推荐项就是「默认答案」，
-    // 用户要改就点别的项或在第 4 项里输入
+    // 单选预选 recommended：推荐项就是「默认答案」，用户要改就点别的项或在第 4 项里输入。
+    // 多选不预选：多选没有默认答案，预选等于替用户先答了一半。
     const preselected =
-      recommended !== undefined && question.options[recommended]
+      !question.multi && recommended !== undefined && question.options[recommended]
         ? [question.options[recommended].label]
         : []
     drafts[question.id] = { selected: preselected, custom: '' }
@@ -306,6 +306,20 @@ function selectAskOption(questionId: string, label: string): void {
  */
 function confirmAskCustom(): void {
   askAdvance()
+}
+
+/**
+ * 第 4 项输入框里按 Esc = 退出输入态，把键盘导航交还给选项序列。
+ *
+ * 焦点从输入框上移开后，卡片上的方向键与空格才能选中选项（输入控件内这些键归
+ * 光标）。落点取最后一个选项：Esc 的语义是「往回退一步」，退到刚过来的那一格；
+ * 若仍落在第 4 项上，等于没退出输入态。ESC 也不忽略整张卡片——忽略走焦点在
+ * 容器上时的 Esc，两者不冲突。
+ */
+function onAskCustomEsc(): void {
+  const options = askCurrent.value?.options ?? []
+  askHighlight.value = Math.max(options.length - 1, 0)
+  focusAskOption(askHighlight.value)
 }
 
 /**
@@ -411,16 +425,18 @@ function askAdvance(): void {
  * 键盘：↑↓ 移动高亮，空格选中高亮项，Enter 推进（下一题 / 提交），Esc 忽略。
  *
  * 三条约定，各自对应一种输入设备，互不打架：
- * - **↑↓ 只移动高亮**（改 `askHighlight`），不动草稿。若方向键直接改选中态，
- *   用户想改主意、按两下方向键就把刚选的取消了。
- * - **空格 = 选中高亮项**（单选设为该项）。与点击同语义，但单选
- *   不会因重复按而清空——键盘用户没有「取消选择」的需求（取消走 Esc）。
+ * - **↑↓ 移动即选中**（改 `askHighlight` 并写草稿）。用户要的是「光标走到哪，
+ *   哪个就是我的答案」——高亮与选中分成两套视觉时，界面会出现「光标在 3、
+ *   绿色还在 1」的割裂。单选问题下两者本就该一致，方向键一并写草稿最直白。
+ * - **空格 = 选中高亮项**（与方向键同语义，保留给「停在原地想再确认一次」的场景）。
  * - **Enter = 推进**，与页脚「继续」按钮同一语义。若 Enter 也用来选中，
  *   焦点停在某个选项上时按两下就会把刚选的那项又切掉（双击陷阱）。
  *
  * 高亮项下标覆盖第 4 项（自由输入框）：它也是选项序列的一员，方向键要在
- * 选项与输入框之间循环。末项按空格 = 聚焦输入框（让用户直接打字）；
- * 末项按 Enter 同样只聚焦输入框（提交由输入框内的 @keydown.enter 负责）。
+ * 选项与输入框之间循环。**移到第 4 项 = 清掉已选项**：那一格的答案是用户自己
+ * 敲的文本，草稿里留着选项会让 omp 的双答案校验拒掉整份应答（单选契约）。
+ * 末项按空格同样只聚焦输入框；末项按 Enter 也只聚焦输入框
+ * （提交由输入框内的 @keydown.enter 负责）。
  *
  * **焦点在输入框里时一律放行**：自由回答框是输入控件，↑↓ 是移动光标、
  * Enter 是确认输入。卡片若抢走这些键，用户就没法正常打字。
@@ -452,6 +468,16 @@ function onAskKeydown(event: KeyboardEvent): void {
     const next = (askHighlight.value + delta + total) % total
     askHighlight.value = next
     focusAskOption(next)
+    // 移动即选中：绿色跟着光标走，不留在默认项上（用户报「光标在 3、绿底还在 1」）。
+    // 第 4 项例外——那一格清空选中，答案以用户敲的文本为准（单选二选一契约）。
+    if (next === customIndex) {
+      const draft = askDraft(question.id)
+      draft.selected = []
+      askDrafts.value = { ...askDrafts.value, [question.id]: draft }
+      return
+    }
+    const label = options[next]?.label
+    if (label) selectAskOption(question.id, label)
     return
   }
   if (event.key === ' ') {
@@ -709,6 +735,9 @@ function confirmEditor() {
             @click="toggleAskOption(askCurrent.id, option.label)"
           >
             <span class="ask-index" aria-hidden="true">{{ index + 1 }}.</span>
+            <!-- 选中标识：实心圆点。位置紧贴编号，颜色跟随选中态，
+                 让"哪个是默认答案"不依赖边框色也能一眼看出（无障碍兜底）。 -->
+            <span v-if="isAskChosen(askCurrent.id, option.label)" class="ask-chosen-dot" aria-hidden="true" />
             <span class="option-copy">
               <span class="option-label">
                 {{ option.label }}
@@ -720,7 +749,9 @@ function confirmEditor() {
             </span>
           </button>
 
-          <!-- 第 4 项：自由输入。多选问题也走这里说明（桌面端不勾选多个） -->
+          <!-- 第 4 项：自由输入。多选问题也走这里说明（桌面端不勾选多个）。
+               输入框与上面选项等高（32px，走 EP 默认尺寸，不再 size="small"），
+               宽度撑满编号右侧的剩余空间，视觉上与选项 1-3 是同一行。 -->
           <div
             class="ask-option ask-option--custom"
             :class="{ 'is-highlight': askHighlight === askCurrent.options.length }"
@@ -728,10 +759,10 @@ function confirmEditor() {
             <span class="ask-index" aria-hidden="true">{{ (askCurrent.options?.length ?? 0) + 1 }}.</span>
             <MyInput
               v-model="askDraft(askCurrent.id).custom"
-              size="small"
               :placeholder="t('omp.askCustomPlaceholder')"
               @update:model-value="(value: string) => onAskCustomInput(askCurrent.id, value)"
               @keydown.enter="confirmAskCustom"
+              @keydown.esc="onAskCustomEsc"
             />
           </div>
         </div>
@@ -757,19 +788,23 @@ function confirmEditor() {
         <MyButton variant="primary" @click="confirmBoolean(true)">{{ t('common.yes') }}</MyButton>
       </template>
       <template v-else-if="request && request.kind === 'ask'">
-        <!-- 键盘提示 + 按钮：非末题按「继续」是翻到下一题，末题才是提交整份 -->
+        <!-- 键盘提示 + 按钮：非末题按「继续」是翻到下一题，末题才是提交整份。
+             两个按钮紧挨在一起（gap 6px）：EP 的 .el-button + .el-button 会加
+             margin-left:12px，取消与继续之间因此被拉开一截——看着像两组操作。 -->
         <div class="ui-request-footer">
           <div class="ui-request-keys">
             <span>{{ t('omp.askKeyboardHint') }}</span>
           </div>
-          <MyButton @click="cancel">{{ t('common.cancel') }}</MyButton>
-          <MyButton
-            variant="primary"
-            :disabled="!askHasNext && !askComplete"
-            @click="askAdvance"
-          >
-            {{ askHasNext ? t('omp.askNext') : t('common.confirm') }}
-          </MyButton>
+          <div class="ui-request-actions">
+            <MyButton @click="cancel">{{ t('common.cancel') }}</MyButton>
+            <MyButton
+              variant="primary"
+              :disabled="!askHasNext && !askComplete"
+              @click="askAdvance"
+            >
+              {{ askHasNext ? t('omp.askNext') : t('common.confirm') }}
+            </MyButton>
+          </div>
         </div>
       </template>
       <template v-else-if="request && (request.kind === 'input' || request.kind === 'editor')">
@@ -922,6 +957,19 @@ function confirmEditor() {
   align-items: center;
   gap: $space-3;
   justify-content: space-between;
+}
+
+/* 页脚右侧的动作组：cancel + primary 贴在一起，覆写 EP 的
+   .el-button + .el-button { margin-left: 12px }（那 12px 会把取消和继续
+   拆成两组）。放在 scoped 里即可，EP 的选择器特异性低于 .ui-request-actions .el-button。 */
+.ui-request-actions {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+
+  .el-button + .el-button {
+    margin-left: 0;
+  }
 }
 
 .ui-request-keys {
@@ -1139,13 +1187,16 @@ function confirmEditor() {
     outline-offset: 1px;
   }
 
-  /* 选中态：底色 + 边框，不单靠颜色区分（同时有 aria-pressed） */
+  /* 选中态：淡青底 + 左侧圆点（见 .ask-chosen-dot）。刻意不加粗边框——
+     深色主题下 1px 亮青边在整行上过于抢眼，用户反馈「选区顶上加粗的绿线
+     不需要」。边框留给键盘高亮（is-highlight）表达焦点位置。 */
   &.is-chosen {
-    border-color: var(--accent);
     background: color-mix(in oklab, var(--accent) 12%, transparent);
   }
 
-  /* 键盘高亮：与「已选中」是两件事，只改边框色 */
+  /* 键盘高亮：焦点在哪一行（与「已选中」是两件事），只改边框色。
+     高亮落在已选项上时也上色——那时边框就是「焦点 + 答案」的合并提示，
+     淡青底 + 圆点已经独立表达了选中，不会混淆。 */
   &.is-highlight {
     border-color: var(--border-strong);
   }
@@ -1159,10 +1210,18 @@ function confirmEditor() {
       background: var(--bg-base);
     }
 
-    /* 输入框撑满编号右侧的剩余宽度，与选项文案左缘对齐 */
-    .el-input {
-      flex: 1;
+    /* 输入框撑满编号右侧的剩余宽度，与选项文案左缘对齐。
+       直接子元素是 MyFieldShell（div.my-field，flex column），EP 的 .el-input 在
+       它内部——只给内层 .el-input 设 flex 无处可伸（父级不是行），实测外层
+       my-field 会按内容收缩到约 220px。故宽度钉在直接子层，内层随之满宽。 */
+    > .my-field {
+      flex: 1 1 0%;
+      width: 100%;
       min-width: 0;
+    }
+
+    .el-input {
+      width: 100%;
     }
   }
 }
@@ -1176,9 +1235,23 @@ function confirmEditor() {
   font-variant-numeric: tabular-nums;
 }
 
+/* 选中标识：编号右侧的实心圆点。与边框/底色三路并行，任一失效仍认得出选中项 */
+.ask-chosen-dot {
+  flex: none;
+  align-self: center;
+  width: 8px;
+  height: 8px;
+  border-radius: $radius-full;
+  background: var(--accent);
+}
+
 .ask-recommended {
   margin-left: $space-2;
+  padding: 1px $space-2;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-full;
   font-size: $fs-xs;
-  color: var(--success);
+  font-weight: 600;
+  color: var(--text-tertiary);
 }
 </style>

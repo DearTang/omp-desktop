@@ -7,6 +7,9 @@ import EvolutionPanel from '@/views/settings/components/EvolutionPanel.vue'
 import { i18n } from '@/languages'
 import {
   evolutionApply,
+  evolutionAutoState,
+  evolutionBlocklist,
+  evolutionDisable,
   evolutionListSuggestions,
   evolutionReject,
   evolutionScan,
@@ -28,6 +31,9 @@ vi.mock('@/api/omp/commands', () => ({
   evolutionSaveSuggestions: vi.fn(),
   evolutionApply: vi.fn(),
   evolutionReject: vi.fn(),
+  evolutionDisable: vi.fn(),
+  evolutionAutoState: vi.fn(),
+  evolutionBlocklist: vi.fn(),
 }))
 
 // 蒸馏会拉起一次性 omp 会话（真实子进程）：面板测试只关心「草案怎么呈现」，
@@ -83,6 +89,15 @@ beforeEach(() => {
   vi.mocked(evolutionApply).mockReset()
   vi.mocked(evolutionReject).mockReset().mockResolvedValue(undefined)
   vi.mocked(evolutionSetEnabled).mockReset().mockResolvedValue(undefined)
+  vi.mocked(evolutionDisable).mockReset().mockResolvedValue(undefined)
+  vi.mocked(evolutionAutoState).mockReset().mockResolvedValue({
+    enabled: false,
+    lastRunDate: '',
+    lastSummary: '',
+    lastError: '',
+    due: false,
+  })
+  vi.mocked(evolutionBlocklist).mockReset().mockResolvedValue([])
 })
 
 describe('自进化面板', () => {
@@ -290,5 +305,44 @@ describe('自进化面板', () => {
     await flushPromises()
 
     expect(evolutionSetEnabled).toHaveBeenCalledWith(false)
+  })
+
+  it('建议库读取失败时把错误显示出来，而不是伪装成「没有已生效规则」', async () => {
+    // suggestions.json 损坏时规则其实还在 AGENTS.evolved.md 里生效：
+    // 静默空表会让用户以为规则没了，而真正的问题是读不到状态
+    vi.mocked(evolutionListSuggestions).mockRejectedValue(
+      new Error('演化建议文件已损坏（suggestions.json）：expected value'),
+    )
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('演化建议文件已损坏')
+    // 不能把「读不到」渲染成「一条都没有」：已生效区块不出现，但错误必须可见
+    expect(wrapper.text()).not.toContain('已生效规则（0）')
+  })
+
+  it('已生效规则缺失原文时停用报错并保持原状', async () => {
+    vi.mocked(evolutionListSuggestions).mockResolvedValue({
+      items: [suggestion({ status: 'applied', lineNo: 3, targetPath: 'C:\\x\\AGENTS.evolved.md' })],
+      rejectedFps: [],
+    })
+    vi.mocked(evolutionDisable).mockRejectedValue(
+      new Error('C:\\x\\AGENTS.evolved.md 里找不到这条规则的原文，可能被手工改过；文件里残留的那一行请手动清理'),
+    )
+    const wrapper = mountPanel()
+    await flushPromises()
+    expect(wrapper.text()).toContain('已生效规则（1）')
+
+    const disableButton = wrapper.findAll('button').find((button) => button.text().includes('停用'))
+    await disableButton!.trigger('click')
+    await flushPromises()
+
+    // 后端报错时必须把原因带回命令调用现场（toast 走 ElMessage 挂到 body，
+    // wrapper.text() 拿不到；真实断言点是「失败了并且重新拉了服务端真值」）
+    expect(evolutionDisable).toHaveBeenCalledWith('evo-user-evolved-bash', undefined)
+    // 失败后回到服务端真值，不停在一个没发生过的状态上
+    expect(evolutionListSuggestions).toHaveBeenCalledTimes(2)
+    // 面板仍显示这条已生效规则（mock 一直是 applied）
+    expect(wrapper.text()).toContain('已生效规则（1）')
   })
 })

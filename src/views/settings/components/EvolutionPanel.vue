@@ -94,6 +94,9 @@ async function refresh(): Promise<void> {
     suggestions.value = file.items
     error.value = ''
   } catch (err) {
+    // 建议库读不到/损坏时必须说出来：静默空表会让「已生效规则」整段消失，
+    // 而规则其实还在 AGENTS.evolved.md 里对新会话生效（看着像没问题）
+    suggestions.value = []
     error.value = messageOf(err)
   }
 }
@@ -334,6 +337,13 @@ async function runAutoNow(): Promise<void> {
 async function act(kind: 'disable' | 'enable' | 'delete' | 'block', item: EvolutionSuggestion): Promise<void> {
   rowBusyId.value = item.id
   const cwd = settings.activeWorkspace || undefined
+  // 项目级落点在 <工作区>/.omp/，没有工作区时 Rust 侧会拒绝——
+  // 先在这里说清原因，与 apply() 同口径
+  if (item.scope === 'project' && !cwd) {
+    rowBusyId.value = ''
+    toast(t('omp.contextNeedWorkspace'), { type: 'warning' })
+    return
+  }
   try {
     if (kind === 'disable') await evolutionDisable(item.id, cwd)
     else if (kind === 'enable') await evolutionEnable(item.id, cwd)
@@ -355,7 +365,16 @@ async function act(kind: 'disable' | 'enable' | 'delete' | 'block', item: Evolut
       { type: 'success' },
     )
   } catch (err) {
-    toast(t('common.actionFailed', { reason: messageOf(err) }), { type: 'error' })
+    // Rust 侧以 `conflict:` 前缀标记乐观并发失败（设置页编辑器刚保存过同一文件）：
+    // 走 i18n 文案而不是把 Rust 的中文原文塞进英文界面
+    const reason = messageOf(err)
+    if (reason.startsWith('conflict:')) {
+      toast(t('omp.contextFileConflict'), { type: 'error' })
+      await refresh()
+      await refreshAuto()
+      return
+    }
+    toast(t('common.actionFailed', { reason }), { type: 'error' })
     // 失败时回到服务端真值，避免界面停在一个没发生过的状态上
     await refresh()
     await refreshAuto()

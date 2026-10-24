@@ -37,6 +37,11 @@ const props = defineProps<{
   runTitle: string
   /** 相对时间文案 */
   timeText: string
+  /**
+   * 该会话启动时用的人格名（空 = 未使用人格，不渲染徽标）。
+   * 人格注入后无从反推，由 projects store 的 sessionPersonas 提供。
+   */
+  persona?: string
   /** 时间视图下展示的所属项目名（项目视图留空，归属由分组头表达） */
   projectName?: string
   /** 批量归档选择态：行首展示选框，点行改为勾选 */
@@ -105,6 +110,12 @@ const aliveStatusStyle = computed(() => ({
         </MyTooltip>
         <span class="wb-task-body">
           <span class="wb-task-title">{{ task.title }}</span>
+          <!-- 人格徽标：这个会话启动时用的是哪条人格。注入之后无从反推，
+               带上它日后才分得清「哪个会话是 DBA 人格」。 -->
+          <span v-if="persona" class="wb-task-persona" :title="t('omp.sessionPersonaBadge', { name: persona })">
+            <MyIcon name="Robot" class="wb-task-persona-icon" />
+            <span class="wb-task-persona-name">{{ persona }}</span>
+          </span>
           <span v-if="showProject" class="wb-task-project">{{ projectName }}</span>
         </span>
         <span class="wb-task-time">{{ timeText }}</span>
@@ -284,6 +295,29 @@ const aliveStatusStyle = computed(() => ({
   white-space: nowrap;
   font-size: var(--font-size-metadata);
   color: var(--text-tertiary);
+}
+
+/* 人格徽标：与项目名同一行级（metadata 字号），用强调色把它从「归属信息」
+   里区分出来——它是「这个会话以什么身份在干活」，比项目名更该被看见 */
+.wb-task-persona {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  max-width: 100%;
+  font-size: var(--font-size-metadata);
+  color: var(--accent);
+}
+
+.wb-task-persona-icon {
+  flex-shrink: 0;
+}
+
+.wb-task-persona-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* 状态点的悬停热区：小点本身只有 6px，撑到 12px 才好悬停确认文字 */

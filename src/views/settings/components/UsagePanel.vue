@@ -329,7 +329,7 @@ const trendOption = computed(() => {
       {
         name: t('omp.usageDailyTotal'),
         type: 'line',
-        smooth: false,
+        smooth: true,
         showSymbol: singleDay,
         symbolSize: singleDay ? 9 : 4,
         sampling: 'lttb',

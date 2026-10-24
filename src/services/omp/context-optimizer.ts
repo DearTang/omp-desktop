@@ -198,7 +198,11 @@ export async function reviewContext(
   if (!sections.length) return []
   // 只审前 N 段：意见输出随段落数线性膨胀，超过这个量模型开始稀释。
   // 明确告诉模型范围，别让它对看不见的段落编意见
-  const base = adviceInstruction(sections.slice(0, MAX_SECTIONS))
+  // 挂接行不进模型视野：见 splitImportLine 注释
+  const { body } = splitImportLine(sections)
+  // body 序号 -> 原文序号：模型只看到 body，回吐的序号要翻译回原文
+  const indexToOriginal = bodyIndexToOriginal(sections)
+  const base = adviceInstruction(body.slice(0, MAX_SECTIONS))
   // 驳回意见：只对上一轮被驳回的段落追加要求，不重跑整份
   const feedbackLines = Object.entries(options.feedback ?? {})
     .map(([index, note]) => `段落 ${index} 的上轮意见被驳回，用户要求：${note}`)
@@ -215,16 +219,57 @@ export async function reviewContext(
   for (const raw of parsed) {
     const item = raw as Partial<ContextAdvice>
     const index = typeof item.index === 'number' ? item.index : -1
-    if (index < 0 || index >= sections.length) continue
+    // 序号按送进模型的 body 解释，回吐时要映射回原文序号，
+    // 否则用户确认的就是另一段
+    if (index < 0 || index >= body.length) continue
     if (typeof item.suggestion !== 'string' || !item.suggestion.trim()) continue
+    const originalIndex = indexToOriginal.get(index) ?? index
     out.push({
-      index,
-      original: sections[index],
+      index: originalIndex,
+      original: sections[originalIndex],
       suggestion: item.suggestion.trim(),
       rationale: typeof item.rationale === 'string' ? item.rationale.trim() : '',
     })
   }
   return out
+}
+
+/**
+ * `@AGENTS.evolved.md` 挂接行：自进化专属文件靠它进入上下文，但它对模型
+ * 只是「一行没信息量的 @路径」，而提示词又要求「去掉空话与重复」——
+ * 不豁免的话模型会删它、改它或并进段落，届时全部自进化规则静默失效。
+ */
+const IMPORT_LINE = '@AGENTS.evolved.md'
+
+/** 是否是挂接行（整行 trim 后精确相等，与 Rust 侧 has_import 同口径） */
+export function isImportLine(section: string): boolean {
+  return section.trim() === IMPORT_LINE
+}
+
+/**
+ * 把挂接行从段落列表里摘出来，返回「可交给模型的段落 + 挂接行原值」。
+ * 空串表示没有挂接行（此时优化的是别种上下文文件，或 AGENTS.md 还没挂接）。
+ */
+export function splitImportLine(sections: string[]): { body: string[]; importLine: string } {
+  let importLine = ''
+  const body = sections.filter((section) => {
+    if (importLine || !isImportLine(section)) return true
+    importLine = section
+    return false
+  })
+  return { body, importLine }
+}
+
+/** body 序号 -> 原文序号：模型只看到 body，确认项要翻译回原文定位 */
+export function bodyIndexToOriginal(sections: string[]): Map<number, number> {
+  const { body } = splitImportLine(sections)
+  const map = new Map<number, number>()
+  sections.forEach((section, index) => {
+    if (isImportLine(section)) return
+    const at = body.indexOf(section)
+    if (at >= 0) map.set(at, index)
+  })
+  return map
 }
 
 /** 段落级一致性：未确认段落在新正文里必须原样存在 */
@@ -257,25 +302,45 @@ export async function rewriteContext(
   options: { cwd?: string } = {},
 ): Promise<{ content: string; usedModel: boolean }> {
   const sections = splitSections(content)
+  // 挂接行不参与改写：模型既看不到它，也无从确认它，写回时按原样拼回
+  const { body, importLine } = splitImportLine(sections)
+  // 原文序号 -> body 序号；只保留落在 body 内的确认项（模型按 body 序号解释）
+  const originalToBody = new Map<number, number>()
+  for (const [bodyIndex, originalIndex] of bodyIndexToOriginal(sections)) {
+    originalToBody.set(originalIndex, bodyIndex)
+  }
   const accepted = decisions
     .filter((item) => item.accepted && item.suggestion.trim())
     .map((item) => ({ index: item.index, suggestion: item.suggestion.trim() }))
+    .flatMap((item) => {
+      const mapped = originalToBody.get(item.index)
+      return typeof mapped === 'number'
+        ? [{ index: mapped, suggestion: item.suggestion }]
+        : []
+    })
 
   if (!accepted.length) return { content, usedModel: false }
 
   const localMerge = (): string => {
-    const parts = sections.map((text, index) => {
+    const parts = body.map((text, index) => {
       const hit = accepted.find((item) => item.index === index)
       return hit ? hit.suggestion : text
     })
-    return `${parts.join('\n\n')}\n`
+    const merged = `${parts.join('\n\n')}\n`
+    return importLine ? `${merged.trimEnd()}\n\n${importLine}\n` : merged
   }
 
+  if (!body.length) return { content: localMerge(), usedModel: false }
+
   try {
-    const answer = await runOnce(rewriteInstruction(sections, accepted), options.cwd)
-    const body = answer.trim().replace(/^```[\w-]*\r?\n([\s\S]*?)\r?\n?```$/, '$1').trim()
-    if (body && verifyUnconfirmed(sections, accepted, body) === null) {
-      return { content: `${body}\n`, usedModel: true }
+    const answer = await runOnce(rewriteInstruction(body, accepted), options.cwd)
+    const modelBody = answer.trim().replace(/^```[\w-]*\r?\n([\s\S]*?)\r?\n?```$/, '$1').trim()
+    if (modelBody && verifyUnconfirmed(body, accepted, modelBody) === null) {
+      const merged = `${modelBody.trimEnd()}\n`
+      return {
+        content: importLine ? `${merged.trimEnd()}\n\n${importLine}\n` : merged,
+        usedModel: true,
+      }
     }
   } catch {
     // 模型失败不该阻塞用户：退回本地拼接

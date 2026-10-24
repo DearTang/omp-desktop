@@ -33,6 +33,21 @@ async function flush(): Promise<void> {
   await nextTick()
 }
 
+/**
+ * 轮询等一个条件成立（用于「焦点已搬到位」这类异步 DOM 结果）。
+ *
+ * 用宏任务（setTimeout 0）轮询而不是 nextTick：focusAskOption 内部的
+ * nextTick 回调要真实宏任务才 flush 得动，nextTick 轮询会空转到超时。
+ * 与 waitForInDialog 同口径；不猜时长，条件成立即返回。
+ */
+async function waitFor(condition: () => boolean): Promise<void> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (condition()) return
+    await new Promise((resolve) => setTimeout(resolve, 0))
+  }
+  throw new Error('条件未在预期轮次内成立')
+}
+
 function goalState(): OmpGoalState {
   return {
     enabled: true,
@@ -620,15 +635,15 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
   })
 
   /**
-   * 键盘：↑↓ 只移动高亮，空格才把高亮项写进草稿，Enter 是推进。
+   * 键盘：↑↓ 移动即选中（绿色跟着光标走），Enter 是推进。
    *
-   * 用「↑↓ 改选中态」是不行的：多选题上那会把用户的勾选一路改掉——
-   * 用户想加一项，按两下方向键就把上一项取消了。
+   * 高亮与选中分成两套视觉是不可用的：用户按方向键把光标移到第 3 项，
+   * 绿色却还留在默认项上，界面读作「我选的是第 1 项」——方向键必须一并写草稿。
    *
-   * 用「Enter 选中」也不行：Enter 同时是「推进」，焦点停在选项上时
-   * 按两下就会把刚选的那项又切掉（双击陷阱）。故选中改由空格承担。
+   * 「Enter 选中」仍不可行：Enter 同时是「推进」，焦点停在选项上时按两下
+   * 就会把刚选的那项又切掉（双击陷阱）。
    */
-  it('方向键只移动高亮，空格才选中，Enter 是推进', async () => {
+  it('方向键移动即选中，Enter 是推进', async () => {
     const request = askRequest()
     const { session, calls } = makeSession({ goal: null, uiRequests: [request] })
     const wrapper = mount(UiRequestDialog, {
@@ -639,25 +654,26 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     await new Promise((resolve) => setTimeout(resolve, 50))
 
     const card = document.querySelector('.el-dialog .ui-request-ask') as HTMLElement
-    // ↓ 移动高亮到第 2 项
+    // ↓ 移动高亮到第 2 项，并直接写进草稿
     card.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
     await new Promise((resolve) => setTimeout(resolve, 30))
-    const highlighted = [...document.querySelectorAll('.el-dialog .ask-option')]
-    expect(highlighted[1]?.className ?? '').toContain('is-highlight')
-    // 高亮 ≠ 选中：还没写进草稿
-    expect(highlighted[1]?.className ?? '').not.toContain('is-chosen')
+    const afterDown = [...document.querySelectorAll('.el-dialog .ask-option')]
+    expect(afterDown[1]?.className ?? '').toContain('is-highlight')
+    expect(afterDown[1]?.className ?? '').toContain('is-chosen')
+    // 第 1 项的选中被方向键带走（不是残留默认值）
+    expect(afterDown[0]?.className ?? '').not.toContain('is-chosen')
 
-    // 空格选中高亮项
+    // 空格仍是选中（停在原地重复确认不清空答案）
     card.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }))
     await new Promise((resolve) => setTimeout(resolve, 30))
     const afterSpace = [...document.querySelectorAll('.el-dialog .ask-option')]
     expect(afterSpace[1]?.className ?? '').toContain('is-chosen')
 
-    // 再按一次空格：单选仍是选中（不像点击那样取消），不会把答案清空
-    card.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }))
+    // Enter 是推进：翻到第 2 题，不发应答
+    card.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
     await new Promise((resolve) => setTimeout(resolve, 30))
-    const afterSecondSpace = [...document.querySelectorAll('.el-dialog .ask-option')]
-    expect(afterSecondSpace[1]?.className ?? '').toContain('is-chosen')
+    expect(document.querySelector('.el-dialog .ask-pager-count')?.textContent?.trim()).toBe('2 / 2')
+    expect(calls.find((c) => c.method === 'respondUi')).toBeFalsy()
     wrapper.unmount()
   })
 
@@ -760,6 +776,150 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     confirm?.click()
     await new Promise((resolve) => setTimeout(resolve, 30))
     expect(calls.find((c) => c.method === 'respondUi')).toBeFalsy()
+    wrapper.unmount()
+  })
+
+  /**
+   * 单选预选 recommended：推荐项就是默认答案。
+   *
+   * 用户点「继续」前答案已在草稿里（推荐项），不需要再手动点一次。
+   */
+  it('单选预选推荐项：打开就带着默认答案', async () => {
+    const request = askRequest()
+    // 只给这道题标推荐项：共享 fixture 不带 recommended，其余用例的前提
+    // （「未作答」「无选中态」）才不会被打默认选中破坏
+    request.questions![0]!.recommended = 0
+    const { session, calls } = makeSession({ goal: null, uiRequests: [request] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await flush()
+
+    const first = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    expect(first.find((b) => (b.textContent ?? '').includes('PostgreSQL'))?.className ?? '').toContain('is-chosen')
+
+    // 直接提交（推荐项已是答案）：q1 发推荐项，q2 仍须作答
+    const next = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+      (b.getAttribute('aria-label') ?? '').includes('下一题'),
+    ) as HTMLElement | undefined
+    next?.click()
+    await flush()
+    const second = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    second.find((b) => (b.textContent ?? '').includes('队列'))?.click()
+    await flush()
+    const confirm = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+      (b.textContent ?? '').trim().includes('确认'),
+    ) as HTMLElement | undefined
+    confirm?.click()
+    await flush()
+
+    const respond = calls.find((c) => c.method === 'respondUi')
+    // respondUi 的第二个参数固定为载荷对象（session 替身按调用顺序记录），
+    // 这里只读 answers 一个字段，故显式命名该形状而不是逐点访问。
+    const payload = respond?.args[1] as { answers: Array<Record<string, unknown>> } | undefined
+    const answers = payload?.answers ?? []
+    expect(answers.find((a) => a.id === 'q1')?.selectedOptions).toEqual(['PostgreSQL'])
+    wrapper.unmount()
+  })
+
+  /**
+   * 多选不预选推荐项。
+   *
+   * 多选没有默认答案，预选等于替用户先答了一半；界面也只是单选呈现，预选
+   * 会让用户以为「这一项已经被我选了」。
+   */
+  it('多选问题不预选推荐项', async () => {
+    const request = askRequest()
+    request.questions![1]!.recommended = 1
+    const { session } = makeSession({ goal: null, uiRequests: [request] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await flush()
+
+    const next = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+      (b.getAttribute('aria-label') ?? '').includes('下一题'),
+    ) as HTMLElement | undefined
+    next?.click()
+    await flush()
+
+    const chosen = [...document.querySelectorAll('.el-dialog .ask-option.is-chosen')]
+    expect(chosen).toHaveLength(0)
+    // 末题未作答 → 提交按钮禁用（预选若残留，这里会变成可用）
+    const confirm = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+      (b.textContent ?? '').trim().includes('确认'),
+    ) as HTMLButtonElement | undefined
+    expect(confirm?.disabled).toBe(true)
+    wrapper.unmount()
+  })
+
+  /**
+   * 第 4 项输入框里按 Esc = 退出输入态，把键盘导航交还给选项序列。
+   *
+   * 焦点必须离开输入框：否则 ↑↓ 归光标、空格归输入，键盘用户就没法用方向键
+   * 回到选项 1-3。Esc 也不得忽略整张卡片——忽略走焦点在容器上的 Esc。
+   */
+  it('第 4 项输入框里按 Esc 把焦点交还给选项，不取消卡片', async () => {
+    const request = askRequest()
+    const { session, calls } = makeSession({ goal: null, uiRequests: [request] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await flush()
+
+    // 落到第 4 项（第 1 题：2 个选项 + 输入框）
+    const card = document.querySelector('.el-dialog .ui-request-ask') as HTMLElement
+    card.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+    await flush()
+    card.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+    await flush()
+    await waitFor(() => document.activeElement === document.querySelector('.ask-option--custom input'))
+
+    // 输入框里按 Esc：焦点回到选项按钮（不是输入框），卡片也没有被取消。
+    // focusAskOption 自己挂了一个 nextTick，所以这里等「焦点确实搬走了」再断言。
+    const input = document.querySelector('.ask-option--custom input') as HTMLInputElement
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await waitFor(() => document.activeElement !== null && document.activeElement !== input)
+    expect(document.activeElement).toBe(document.querySelectorAll('.el-dialog .ask-option')[1])
+    expect(calls.find((c) => c.method === 'respondUi')).toBeFalsy()
+
+    // Esc 之后方向键重新可用：↓ 把高亮（与焦点）搬到第 4 项
+    card.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+    await waitFor(() => document.activeElement === document.querySelector('.ask-option--custom input'))
+    expect(document.querySelector('.ask-option--custom')?.className ?? '').toContain('is-highlight')
+    wrapper.unmount()
+  })
+
+  /**
+   * 页脚「取消」与「继续 / 确认」必须紧挨在一起。
+   *
+   * Element Plus 的 `.el-button + .el-button` 带 margin-left:12px，两个按钮
+   * 之间因此被拉开一截，看着像两组操作。用 .ui-request-actions 包一层 + gap
+   * 覆写掉它。这里直接读计算样式，测的是最终视觉结果而不是类名。
+   */
+  it('页脚取消与继续按钮间距不超过 8px', async () => {
+    const request = askRequest()
+    const { session } = makeSession({ goal: null, uiRequests: [request] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await flush()
+
+    const buttons = [...document.querySelectorAll('.el-dialog .ui-request-actions .el-button')] as HTMLElement[]
+    expect(buttons).toHaveLength(2)
+    const cancelBox = buttons[0]!.getBoundingClientRect()
+    const primaryBox = buttons[1]!.getBoundingClientRect()
+    const gap = primaryBox.left - cancelBox.right
+    expect(gap).toBeLessThanOrEqual(8)
+    expect(gap).toBeGreaterThanOrEqual(0)
     wrapper.unmount()
   })
 })

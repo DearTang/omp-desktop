@@ -10,6 +10,7 @@
  * - 模型与思考等级的修改即时下发到 omp（set_model / set_thinking_level）。
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { useLocale } from '@/composables/useLocale'
 import {
   MyButton,
@@ -55,6 +56,7 @@ import ComposerTextarea from './ComposerTextarea.vue'
 import QueueEditDialog from './QueueEditDialog.vue'
 import ModelPicker from './ModelPicker.vue'
 import GoalChip from './GoalChip.vue'
+import PersonaChip from './PersonaChip.vue'
 import {
   composerStateKey,
   saveComposerState,
@@ -126,8 +128,14 @@ const TURN_HOLD_MS = 5_000
 const settings = useOmpSettingsStore()
 const queue = useOmpQueueStore()
 const extras = useComposerExtras()
+const router = useRouter()
 
 const draft = ref('')
+
+/** 人格库管理：跳设置页提示词分区（人格库挂在那里，不另开一页） */
+function openPersonaSettings(): void {
+  void router.push({ path: '/settings', query: { section: 'prompts' } })
+}
 
 /* ---------- prompt 历史（↑/↓ 召回，Ctrl+↑ 选择器） ---------- */
 
@@ -1512,6 +1520,12 @@ defineExpose({
             </span>
           </template>
         </MyDropdown>
+      </MyTooltip>
+
+      <!-- 人格（角色覆盖）：与模式档位并排，但只在新会话生效——tooltip 写明，
+           别让用户以为点了就换人（omp 的 system prompt 进程内不可变） -->
+      <MyTooltip :content="t('omp.personaSwitchTip')" placement="top">
+        <PersonaChip :on-manage="openPersonaSettings" />
       </MyTooltip>
 
       <MyTooltip

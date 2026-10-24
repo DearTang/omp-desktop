@@ -371,7 +371,8 @@ function sessionRunState(taskId: string): TaskRunState {
   return visibleRunState(taskId)
 }
 
-/** 悬停说明：失败时把原因与错误码一并给出，省得为了看原因去翻会话 */
+/**
+ * 悬停说明：失败时把原因与错误码一并给出，省得为了看原因去翻会话 */
 function sessionRunTitle(taskId: string): string {
   const state = sessionRunState(taskId)
   if (state === 'stopped') return ''
@@ -383,6 +384,16 @@ function sessionRunTitle(taskId: string): string {
   const reason = record.reason === INTERRUPTED_REASON ? t('omp.sessionRunInterrupted') : record.reason
   const withCode = record.code ? `${reason} · HTTP ${record.code}` : reason
   return withCode ? `${base}：${withCode}` : base
+}
+
+/**
+ * 该会话启动时用的人格名（空串 = 未使用人格，侧栏不渲染徽标）。
+ *
+ * 取**并集**：新建会话先按临时 taskId 落库（那一刻 omp 还没铸出会话文件 id），
+ * id 就位后 adoptSessionFileId 会再按正式 id 写一份。旧键不删，所以两边都要查。
+ */
+function sessionPersonaLabel(taskId: string): string {
+  return projectsStore.sessionPersonaOf(taskId)
 }
 
 /**
@@ -1310,6 +1321,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                   :run-state="sessionRunState(task.id)"
                   :run-title="sessionRunTitle(task.id)"
                   :time-text="timeLabel(task.modified)"
+                  :persona="sessionPersonaLabel(task.id)"
                   :selectable="batchCwd === group.cwd"
                   :selected="batchSelected.has(task.id)"
                   :menu-items="sessionMenuItems(task.id)"
@@ -1372,6 +1384,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
           :run-state="sessionRunState(entry.task.id)"
           :run-title="sessionRunTitle(entry.task.id)"
           :time-text="timeLabel(entry.task.modified)"
+          :persona="sessionPersonaLabel(entry.task.id)"
           :project-name="projectsStore.projectNameOf(entry.cwd)"
           :selectable="batchCwd === entry.cwd"
           :selected="batchSelected.has(entry.task.id)"

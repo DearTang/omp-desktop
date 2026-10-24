@@ -1,0 +1,651 @@
+<script setup lang="ts">
+/**
+ * 人格库：可复用的角色定义清单，选中后注入新会话的系统提示词。
+ *
+ * 与提示词管理（同分区的 PromptsPanel）刻意分开两条列表：那条是「快捷指令」
+ * （点击回填输入框、每次产生一条用户消息），这条是「角色覆盖」（整个会话生效）。
+ * 混在一张表里，用户分不清点一下会发生什么。
+ *
+ * 市场导入：WorkBuddy 专家市场是公开只读接口（429 位专家 / 15 分类），
+ * 运行时按需拉取，原文不进安装包。失败只影响导入，手写链路照常。
+ */
+import { computed, ref } from 'vue'
+import { useLocale } from '@/composables/useLocale'
+import { MyButton, MyDialog, MyIcon, MyInput, MySelect, MyTextArea, MyToggle, confirmDialog, toast } from '@/components/MyUI'
+import {
+  activePersona,
+  createPersona,
+  listPersonas,
+  removePersona,
+  selectPersona,
+  setPersonaEnabled,
+  updatePersona,
+  type Persona,
+} from '@/stores/modules/omp-personas'
+import {
+  fetchPersonaMarket,
+  importPersonaFromMarket,
+  isExpertImported,
+  listPersonaChannels,
+  readMarketCache,
+  type MarketExpert,
+} from '@/services/omp/persona-market'
+import { formatDateTime } from '@/utils/format'
+
+defineOptions({ name: 'PersonasPanel' })
+
+const { t, locale } = useLocale()
+
+/** 列表直接读模块级响应式数组（就地启停 / 删除即持久化，与提示词面板同一套路） */
+const personas = computed(() => listPersonas())
+const active = computed(() => activePersona())
+
+/* ---------- 列表搜索 ---------- */
+
+const keyword = ref('')
+
+/** 人格库本地搜索：名称与正文都参与匹配（正文才是注入内容，按名字找不到时可翻正文）。
+ *  与技能 / MCP 面板同一模式：小输入框 + clearable，无结果时给一句区分「没有条目」与「没有匹配」。 */
+const filteredPersonas = computed(() => {
+  const query = keyword.value.trim().toLowerCase()
+  if (!query) return personas.value
+  return personas.value.filter(
+    (item) => item.name.toLowerCase().includes(query) || item.body.toLowerCase().includes(query),
+  )
+})
+
+/* ---------- 手写条目 ---------- */
+
+const addOpen = ref(false)
+const addDraft = ref({ name: '', body: '' })
+const editingId = ref('')
+const editOpen = ref(false)
+const editDraft = ref({ name: '', body: '' })
+
+function openAdd(): void {
+  addDraft.value = { name: '', body: '' }
+  addOpen.value = true
+}
+
+function confirmAdd(): void {
+  const name = addDraft.value.name.trim()
+  const body = addDraft.value.body.trim()
+  if (!name || !body) {
+    toast(t('omp.personaAddRequired'), { type: 'warning' })
+    return
+  }
+  createPersona(name, body)
+  addOpen.value = false
+  toast(t('omp.personaAddSaved'), { type: 'success' })
+}
+
+function openEdit(item: Persona): void {
+  editingId.value = item.id
+  editDraft.value = { name: item.name, body: item.body }
+  editOpen.value = true
+}
+
+function confirmEdit(): void {
+  if (!updatePersona(editingId.value, editDraft.value)) {
+    toast(t('omp.personaAddRequired'), { type: 'warning' })
+    return
+  }
+  editOpen.value = false
+  editingId.value = ''
+  toast(t('omp.personaEditSaved'), { type: 'success' })
+}
+
+async function remove(item: Persona): Promise<void> {
+  const confirmed = await confirmDialog({
+    title: t('omp.personaDelete'),
+    message: t('omp.personaDeleteConfirm', { name: item.name }),
+    type: 'warning',
+  })
+  if (!confirmed) return
+  removePersona(item.id)
+  toast(t('omp.personaDeleted'), { type: 'info' })
+}
+
+/* ---------- 市场导入（多渠道 + 本地缓存） ---------- */
+
+const marketOpen = ref(false)
+const marketLoading = ref(false)
+const marketError = ref('')
+const marketExperts = ref<MarketExpert[]>([])
+const marketCategories = ref<Array<{ id: string; name: string }>>([])
+const marketKeyword = ref('')
+const marketCategory = ref('')
+const marketChannel = ref('')
+/** 当前清单的缓存时间戳（0 = 本次会话刚拉的，没走缓存）；用于「缓存于 …」提示 */
+const marketFetchedAt = ref(0)
+const importingId = ref('')
+
+const channels = computed(() => listPersonaChannels(locale.value))
+
+const filteredExperts = computed(() => {
+  const query = marketKeyword.value.trim().toLowerCase()
+  return marketExperts.value.filter((item) => {
+    if (marketCategory.value && item.categoryId !== marketCategory.value) return false
+    if (!query) return true
+    return (
+      item.name.toLowerCase().includes(query) ||
+      item.profession.toLowerCase().includes(query) ||
+      item.description.toLowerCase().includes(query)
+    )
+  })
+})
+
+/** 缓存时间的人类可读形态：今天只给时刻，更早的给日期 + 时刻 */
+const marketCacheLabel = computed(() => {
+  if (!marketFetchedAt.value) return ''
+  const date = new Date(marketFetchedAt.value)
+  const time = `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+  const sameDay = date.toDateString() === new Date().toDateString()
+  return sameDay ? time : formatDateTime(marketFetchedAt.value)
+})
+
+/** 打开弹窗：先用缓存把列表填上（秒开），再后台刷新；无缓存时才转圈等 */
+async function openMarket(): Promise<void> {
+  marketOpen.value = true
+  marketKeyword.value = ''
+  marketCategory.value = ''
+  marketError.value = ''
+  if (!marketChannel.value) marketChannel.value = channels.value[0]?.id ?? ''
+  const cached = readMarketCache(marketChannel.value)
+  if (cached) {
+    marketExperts.value = cached.market.experts
+    marketCategories.value = cached.market.categories
+    marketFetchedAt.value = cached.fetchedAt
+  }
+  await loadMarket(marketChannel.value, true)
+}
+
+/** 切渠道：同样先缓存后刷新 */
+async function switchChannel(channelId: string): Promise<void> {
+  marketChannel.value = channelId
+  marketKeyword.value = ''
+  marketCategory.value = ''
+  const cached = readMarketCache(channelId)
+  if (cached) {
+    marketExperts.value = cached.market.experts
+    marketCategories.value = cached.market.categories
+    marketFetchedAt.value = cached.fetchedAt
+  } else {
+    marketExperts.value = []
+    marketCategories.value = []
+    marketFetchedAt.value = 0
+  }
+  await loadMarket(channelId, true)
+}
+
+/** 拉清单：成功才换数据与缓存时间，失败保留当前列表并说明原因。
+ *  `silent` = 打开弹窗时的自动拉取（失败不弹 toast，弹窗内的提示行已说明）；
+ *  非 silent = 用户点了「刷新」，成功给一句回执。 */
+async function loadMarket(channelId: string, silent = false): Promise<void> {
+  marketLoading.value = true
+  marketError.value = ''
+  try {
+    const market = await fetchPersonaMarket(channelId, locale.value)
+    marketExperts.value = market.experts
+    marketCategories.value = market.categories
+    marketFetchedAt.value = Date.now()
+    if (!market.experts.length) marketError.value = t('omp.personaMarketEmpty')
+    else if (!silent) toast(t('omp.personaMarketRefreshed', { n: market.experts.length }), { type: 'success' })
+  } catch (error) {
+    // 有缓存时不清空列表：用户仍能浏览与导入旧数据，只是看不到最新
+    marketError.value = marketExperts.value.length
+      ? t('omp.personaMarketStale')
+      : error instanceof Error
+        ? error.message
+        : String(error)
+  } finally {
+    marketLoading.value = false
+  }
+}
+
+/** 立即刷新（面板按钮）：绕过日期戳强制拉一次，用于「我就要最新的」 */
+async function refreshMarket(): Promise<void> {
+  if (!marketChannel.value || marketLoading.value) return
+  await loadMarket(marketChannel.value)
+}
+
+async function importExpert(expert: MarketExpert): Promise<void> {
+  importingId.value = expert.id
+  try {
+    const { id } = await importPersonaFromMarket(marketChannel.value, expert)
+    selectPersona(id)
+    toast(t('omp.personaImported', { name: expert.name }), { type: 'success' })
+  } catch (error) {
+    toast(t('common.actionFailed', { reason: error instanceof Error ? error.message : String(error) }), { type: 'error' })
+  } finally {
+    importingId.value = ''
+  }
+}
+</script>
+
+<template>
+  <div class="personas-panel">
+    <div class="panel-head">
+      <div class="panel-head-main">
+        <h3 class="panel-title">{{ t('omp.personaPanelTitle') }}</h3>
+        <span class="panel-hint">{{ t('omp.personaPanelHint') }}</span>
+      </div>
+      <div class="panel-head-tools">
+        <MyInput
+          v-model="keyword"
+          size="small"
+          clearable
+          class="persona-search"
+          :placeholder="t('omp.personaSearchList')"
+          :aria-label="t('omp.personaSearchList')"
+        />
+        <MyButton variant="secondary" size="small" @click="openMarket">
+          <template #prefix><MyIcon name="Download" /></template>
+          {{ t('omp.personaMarketOpen') }}
+        </MyButton>
+        <MyButton variant="primary" size="small" @click="openAdd">
+          <template #prefix><MyIcon name="Plus" /></template>
+          {{ t('omp.personaAdd') }}
+        </MyButton>
+      </div>
+    </div>
+
+    <div class="persona-rows">
+      <div v-for="item in filteredPersonas" :key="item.id" class="persona-row" :class="{ off: !item.enabled, 'is-active': item.id === active?.id }">
+        <MyToggle :model-value="item.enabled" size="small" @update:model-value="(value: boolean | string | number) => setPersonaEnabled(item.id, Boolean(value))" />
+        <div class="row-main">
+          <div class="row-title">
+            <span class="row-name">{{ item.name }}</span>
+            <span v-if="item.source === 'market'" class="row-badge">{{ t('omp.personaSourceMarket') }}</span>
+            <span v-if="item.id === active?.id" class="row-badge row-badge--active">{{ t('omp.personaActiveBadge') }}</span>
+          </div>
+          <p class="row-body">{{ item.body }}</p>
+        </div>
+        <div class="row-actions">
+          <MyButton v-if="item.id !== active?.id" variant="secondary" size="small" :disabled="!item.enabled" @click="selectPersona(item.id)">
+            {{ t('omp.personaSelect') }}
+          </MyButton>
+          <MyButton v-else variant="secondary" size="small" @click="selectPersona('')">
+            {{ t('omp.personaUnselect') }}
+          </MyButton>
+          <button type="button" class="row-btn" :title="t('omp.personaEdit')" @click="openEdit(item)">
+            <MyIcon name="Edit" />
+          </button>
+          <button type="button" class="row-btn row-btn--danger" :title="t('omp.personaDelete')" @click="remove(item)">
+            <MyIcon name="Delete" />
+          </button>
+        </div>
+      </div>
+
+      <p v-if="personas.length === 0" class="section-hint">{{ t('omp.personaEmptyHint') }}</p>
+      <p v-else-if="filteredPersonas.length === 0" class="section-hint">{{ t('omp.personaNoMatch') }}</p>
+    </div>
+
+    <!-- 新增人格 -->
+    <MyDialog v-model="addOpen" :title="t('omp.personaAddTitle')" size="sm" dismissable>
+      <div class="add-field">
+        <span class="add-label">{{ t('omp.personaName') }}</span>
+        <MyInput v-model="addDraft.name" size="small" :placeholder="t('omp.personaNamePlaceholder')" maxlength="40" />
+      </div>
+      <div class="add-field">
+        <span class="add-label">{{ t('omp.personaBody') }}</span>
+        <MyTextArea v-model="addDraft.body" :autosize="{ minRows: 4, maxRows: 14 }" :placeholder="t('omp.personaBodyPlaceholder')" />
+      </div>
+      <p class="add-hint">{{ t('omp.personaBodyHint') }}</p>
+      <template #footer>
+        <MyButton variant="secondary" size="small" @click="addOpen = false">{{ t('common.cancel') }}</MyButton>
+        <MyButton variant="primary" size="small" @click="confirmAdd">{{ t('common.save') }}</MyButton>
+      </template>
+    </MyDialog>
+
+    <!-- 编辑人格 -->
+    <MyDialog v-model="editOpen" :title="t('omp.personaEditTitle')" size="sm" dismissable>
+      <div class="add-field">
+        <span class="add-label">{{ t('omp.personaName') }}</span>
+        <MyInput v-model="editDraft.name" size="small" :placeholder="t('omp.personaNamePlaceholder')" maxlength="40" />
+      </div>
+      <div class="add-field">
+        <span class="add-label">{{ t('omp.personaBody') }}</span>
+        <MyTextArea v-model="editDraft.body" :autosize="{ minRows: 4, maxRows: 14 }" :placeholder="t('omp.personaBodyPlaceholder')" />
+      </div>
+      <template #footer>
+        <MyButton variant="secondary" size="small" @click="editOpen = false">{{ t('common.cancel') }}</MyButton>
+        <MyButton variant="primary" size="small" @click="confirmEdit">{{ t('common.save') }}</MyButton>
+      </template>
+    </MyDialog>
+
+    <!-- 市场导入 -->
+    <MyDialog v-model="marketOpen" :title="t('omp.personaMarketTitle')" width="min(720px, calc(100vw - 48px))" dismissable>
+      <div class="market-tools">
+        <MyInput
+          v-model="marketKeyword"
+          size="small"
+          clearable
+          class="market-search"
+          :placeholder="t('omp.personaMarketSearch')"
+          :aria-label="t('omp.personaMarketSearch')"
+        />
+        <MySelect
+          :model-value="marketChannel"
+          :options="channels.map((channel) => ({ label: channel.name, value: channel.id }))"
+          size="small"
+          class="market-channel"
+          :aria-label="t('omp.personaMarketChannel')"
+          @update:model-value="(value: unknown) => switchChannel(String(value))"
+        />
+        <MySelect v-model="marketCategory" :options="[{ label: t('omp.personaMarketAllCats'), value: '' }, ...marketCategories.map((cat) => ({ label: cat.name, value: cat.id }))]" size="small" class="market-cat" />
+      </div>
+      <div class="market-status">
+        <span v-if="marketCacheLabel" class="market-cache">{{ t('omp.personaMarketCachedAt', { time: marketCacheLabel }) }}</span>
+        <span v-else class="market-cache">{{ t('omp.personaMarketNoCache') }}</span>
+        <MyButton variant="secondary" size="small" :loading="marketLoading" class="market-refresh" @click="refreshMarket">
+          {{ t('omp.personaMarketRefresh') }}
+        </MyButton>
+      </div>
+      <div class="market-list" :aria-busy="marketLoading">
+        <div v-for="expert in filteredExperts" :key="expert.id" class="market-item">
+          <div class="market-item-main">
+            <div class="market-item-title">
+              <span class="market-item-name">{{ expert.name }}</span>
+              <span v-if="expert.profession" class="market-item-profession">{{ expert.profession }}</span>
+            </div>
+            <p class="market-item-desc">{{ expert.description }}</p>
+          </div>
+          <MyButton
+            v-if="isExpertImported(marketChannel, expert.id)"
+            variant="secondary"
+            size="small"
+            disabled
+          >
+            {{ t('omp.personaMarketImported') }}
+          </MyButton>
+          <MyButton
+            v-else
+            variant="primary"
+            size="small"
+            :loading="importingId === expert.id"
+            @click="importExpert(expert)"
+          >
+            {{ t('omp.personaMarketImport') }}
+          </MyButton>
+        </div>
+        <p v-if="marketLoading" class="market-hint">{{ t('omp.personaMarketLoading') }}</p>
+        <p v-else-if="marketError" class="market-hint market-hint--error">{{ t('omp.personaMarketFailed', { reason: marketError }) }}</p>
+        <p v-else-if="filteredExperts.length === 0" class="market-hint">{{ t('omp.personaMarketEmpty') }}</p>
+      </div>
+      <template #footer>
+        <MyButton variant="secondary" size="small" @click="marketOpen = false">{{ t('common.close') }}</MyButton>
+      </template>
+    </MyDialog>
+  </div>
+</template>
+
+<style scoped lang="scss">
+.personas-panel {
+  display: flex;
+  flex-direction: column;
+  gap: $space-3;
+}
+
+.panel-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: $space-3;
+}
+
+.panel-head-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.panel-title {
+  margin: 0;
+  font-size: $fs-sm;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.panel-hint {
+  color: var(--text-tertiary);
+  font-size: $fs-xs;
+  line-height: 1.5;
+}
+
+.panel-head-tools {
+  display: flex;
+  flex-shrink: 0;
+  gap: $space-2;
+}
+
+/* 列表搜索：与技能 / MCP 面板同宽同档（220px） */
+.persona-search {
+  width: 220px;
+}
+
+.persona-rows {
+  display: flex;
+  flex-direction: column;
+  gap: $space-2;
+}
+
+.persona-row {
+  display: flex;
+  align-items: flex-start;
+  gap: $space-2;
+  padding: $space-2;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-md;
+  background: var(--bg-surface);
+
+  &.off {
+    opacity: 0.55;
+  }
+
+  &.is-active {
+    border-color: var(--accent);
+  }
+}
+
+.row-main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: $space-1;
+  min-width: 0;
+}
+
+.row-title {
+  display: flex;
+  align-items: center;
+  gap: $space-1;
+}
+
+.row-name {
+  font-size: $fs-sm;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.row-badge {
+  padding: 0 4px;
+  border-radius: 2px;
+  background: var(--bg-elevated);
+  color: var(--text-tertiary);
+  font-size: 10px;
+
+  &--active {
+    background: var(--accent-subtle);
+    color: var(--accent);
+  }
+}
+
+.row-body {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: $fs-xs;
+  line-height: 1.5;
+  max-height: 84px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.row-actions {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: $space-1;
+}
+
+.row-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: $space-1;
+  border: none;
+  border-radius: $radius-sm;
+  background: transparent;
+  color: var(--text-tertiary);
+  cursor: pointer;
+
+  &:hover {
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+  }
+
+  &--danger:hover {
+    color: var(--danger);
+  }
+}
+
+.section-hint {
+  margin: 0;
+  padding: $space-3;
+  color: var(--text-tertiary);
+  font-size: $fs-xs;
+  text-align: center;
+}
+
+.add-field {
+  display: flex;
+  flex-direction: column;
+  gap: $space-1;
+  margin-bottom: $space-2;
+}
+
+.add-label {
+  color: var(--text-secondary);
+  font-size: $fs-xs;
+}
+
+.add-hint {
+  margin: 0;
+  color: var(--text-tertiary);
+  font-size: $fs-xs;
+  line-height: 1.5;
+}
+
+.market-tools {
+  display: flex;
+  gap: $space-2;
+  margin-bottom: $space-2;
+}
+
+.market-search {
+  flex: 1;
+}
+
+.market-channel {
+  width: 200px;
+}
+
+.market-cat {
+  width: 140px;
+}
+
+/* 缓存状态行：左一句「清单缓存于 …」、右一个刷新按钮。
+   用三级色而不是警告色——看旧数据是正常状态（断网、今天已刷过都这样），
+   只有用户点了刷新还失败才值得变色，那由 market-hint--error 承担。 */
+.market-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $space-2;
+  margin-bottom: $space-2;
+}
+
+.market-cache {
+  color: var(--text-tertiary);
+  font-size: $fs-xs;
+}
+
+.market-refresh {
+  flex-shrink: 0;
+}
+
+.market-list {
+  display: flex;
+  flex-direction: column;
+  gap: $space-1;
+  max-height: 420px;
+  overflow-y: auto;
+}
+
+.market-item {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  padding: $space-2;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-sm;
+}
+
+.market-item-main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.market-item-title {
+  display: flex;
+  align-items: center;
+  gap: $space-1;
+}
+
+.market-item-name {
+  font-size: $fs-sm;
+  color: var(--text-primary);
+}
+
+.market-item-profession {
+  color: var(--text-tertiary);
+  font-size: 10px;
+}
+
+.market-item-desc {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: $fs-xs;
+  line-height: 1.4;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.market-hint {
+  margin: 0;
+  padding: $space-3;
+  color: var(--text-tertiary);
+  font-size: $fs-xs;
+  text-align: center;
+
+  &--error {
+    color: var(--warning);
+  }
+}
+</style>

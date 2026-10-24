@@ -57,6 +57,7 @@ import AutoSwitchPanel from './components/AutoSwitchPanel.vue'
 import CommandsPanel from './components/CommandsPanel.vue'
 import HooksPanel from './components/HooksPanel.vue'
 import PromptsPanel from './components/PromptsPanel.vue'
+import PersonasPanel from './components/PersonasPanel.vue'
 import McpPanel from './components/McpPanel.vue'
 import ModelsPanel from './components/ModelsPanel.vue'
 import ContextFilesPanel from './components/ContextFilesPanel.vue'
@@ -1356,6 +1357,8 @@ function backToWorkbench() {
 
       <template v-if="activeKey == 'prompts'">
         <PromptsPanel />
+        <!-- 人格库：与提示词管理同一分区、两条列表（快捷指令 vs 角色覆盖） -->
+        <PersonasPanel />
       </template>
 
       <template v-if="activeKey == 'ompConfig'">

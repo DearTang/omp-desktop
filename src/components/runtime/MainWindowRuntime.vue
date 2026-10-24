@@ -191,6 +191,14 @@ async function startRuntimeServices(): Promise<void> {
   // 每天首次启动跑一次自进化（内部先查 due，未启用或今天跑过就什么都不做）
   startEvolutionEngine()
   runtimeDisposers.push(stopEvolutionEngine)
+  const { startPersonaMarketEngine, stopPersonaMarketEngine } = await import('@/services/omp/persona-market-engine')
+  if (disposed) {
+    stopEvolutionEngine()
+    return
+  }
+  // 每天首次启动刷一次专家市场清单（内部查日期戳，失败静默且保留旧缓存）
+  startPersonaMarketEngine()
+  runtimeDisposers.push(stopPersonaMarketEngine)
 }
 
 onMounted(() => {

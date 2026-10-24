@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { splitSections, verifyUnconfirmed } from '@/services/omp/context-optimizer'
+import {
+  bodyIndexToOriginal,
+  isImportLine,
+  splitImportLine,
+  splitSections,
+  verifyUnconfirmed,
+} from '@/services/omp/context-optimizer'
 
 /**
  * 段落级一致性是「整份重生成」的唯一防线：模型顺手改掉未确认段落
@@ -51,5 +57,42 @@ describe('上下文优化的段落级校验', () => {
     const content = `${sections.join('\n\n')}\n`
     expect(splitSections(content)).toHaveLength(60)
     expect(splitSections(content).at(-1)).toBe('- 规则 60')
+  })
+})
+
+/**
+ * `@AGENTS.evolved.md` 挂接行必须从模型视野里消失。
+ *
+ * 它不携带任何可优化信息，而提示词偏偏要求「去掉空话与重复」——
+ * 模型删掉它、改一个字或并进段落，AGENTS.evolved.md 里全部自进化规则
+ * 就对新会话静默失效，而用户看到的是「优化成功」。
+ */
+describe('优化流程豁免自进化挂接行', () => {
+  const content = '# 全局规则\n\n## Windows 工具约定\n- 用 glob 列目录\n\n@AGENTS.evolved.md\n'
+
+  it('识别挂接行：整行 trim 后精确相等', () => {
+    expect(isImportLine('@AGENTS.evolved.md')).toBe(true)
+    expect(isImportLine('  @AGENTS.evolved.md  ')).toBe(true)
+    expect(isImportLine('@AGENTS-evolved.md')).toBe(false)
+    expect(isImportLine('指令见 @AGENTS.evolved.md')).toBe(false)
+    expect(isImportLine('- @AGENTS.evolved.md')).toBe(false)
+  })
+
+  it('从段落列表摘出挂接行，其余段落顺序不变', () => {
+    const sections = splitSections(content)
+    expect(splitImportLine(sections)).toEqual({
+      body: ['# 全局规则', '## Windows 工具约定\n- 用 glob 列目录'],
+      importLine: '@AGENTS.evolved.md',
+    })
+    // 没有挂接行时原样返回，不造一行
+    expect(splitImportLine(['# A', '- b'])).toEqual({ body: ['# A', '- b'], importLine: '' })
+  })
+
+  it('body 序号能映射回原文序号（模型只看到 body）', () => {
+    const sections = splitSections(content)
+    // body[0]=# 全局规则 -> 原文 0；body[1]=Windows 节 -> 原文 1；挂接行不在映射内
+    expect(bodyIndexToOriginal(sections).get(0)).toBe(0)
+    expect(bodyIndexToOriginal(sections).get(1)).toBe(1)
+    expect(bodyIndexToOriginal(sections).size).toBe(2)
   })
 })

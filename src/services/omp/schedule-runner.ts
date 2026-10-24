@@ -12,6 +12,7 @@ import { i18n } from '@/languages'
 import { notify } from '@/components/MyUI'
 import { CHAT_MODE_APPROVAL_TIER, CHAT_MODE_META, normalizeChatMode, pendingModeDirectiveKeys } from '@/config/ompPrompts'
 import { askToolAppendPrompt, challengeGateAppendPrompt, communicationAppendPrompt, outputLanguageAppendPrompt, verificationLoopAppendPrompt } from '@/config/ompSettings'
+import { composePersonaPrompt } from '@/stores/modules/omp-personas'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { isScheduleDue, useOmpSchedulesStore, type ScheduleTask } from '@/stores/modules/omp-schedules'
@@ -111,7 +112,9 @@ async function executeSchedule(task: ScheduleTask, trigger: 'cron' | 'manual'): 
         challengeGateAppendPrompt(settings.outputLanguage),
         verificationLoopAppendPrompt(settings.outputLanguage),
         communicationAppendPrompt(settings.outputLanguage),
-      ].join(' '),
+        // 人格（角色覆盖）：与工作台新会话共用同一份合成逻辑
+        composePersonaPrompt(settings.outputLanguage),
+      ].filter(Boolean).join(' '),
     })
     registerSession(session)
     const sessionId = await waitSessionId(session)

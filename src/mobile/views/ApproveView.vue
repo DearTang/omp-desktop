@@ -34,13 +34,15 @@ watch(request, (current) => {
   if (current.kind === 'input') inputValue.value = ''
   if (current.kind === 'editor') editorValue.value = ''
   if (current.kind === 'ask') {
-    // 推荐项预选：单选与多选都预选（多选不支持勾多个，预选推荐项即默认答案），
-    // 用户要改就点别的项或在自由输入框里输入
+    // 推荐项预选：只对单选生效（推荐项 = 默认答案），多选没有默认答案，
+    // 预选等于替用户先答了一半。用户要改就点别的项或在自由输入框里输入。
     const drafts: Record<string, { selected: string[]; custom: string }> = {}
     for (const question of current.questions ?? []) {
       const recommended = question.recommended
       const preselected =
-        recommended !== undefined && question.options[recommended] ? [question.options[recommended]!.label] : []
+        !question.multi && recommended !== undefined && question.options[recommended]
+          ? [question.options[recommended]!.label]
+          : []
       drafts[question.id] = { selected: preselected, custom: '' }
     }
     askDrafts.value = drafts

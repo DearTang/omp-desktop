@@ -165,8 +165,8 @@ export function outputLanguageAppendPrompt(language: unknown): string {
  * 才能覆盖所有档位。档位指令里的同款措辞是**加强**（消息里离模型更近）。
  */
 const ASK_TOOL_APPEND_PROMPTS: Record<OmpOutputLanguage, string> = {
-  zh: '提问方式：需要用户在若干互斥方案中拍板、且选项可枚举时，必须调用 ask 工具一次提交全部问题（每题 2–5 个短选项，用 description 写明取舍，用 recommended 标出推荐项），不要在回复正文里罗列编号问题让用户手打答案；能从代码或工具里查到的事实自己查，不要问用户。提问时机：只在设计阶段提问——即尚未产出实施计划之前，设计阶段内把待拍板的问题一次问完；一旦计划已获我确认、或本就是无需计划的简单任务而你直接开始执行，即进入执行阶段：不再提问，遇到取舍自行决定并在最终说明里列出。若当前对话模式另有明确限定，以该限定为准。若本会话工具集里没有 ask 工具，本条不适用。',
-  en: 'Asking the user: when the user must decide between mutually exclusive, enumerable options, call the ask tool and submit every question in one call (2-5 short options per question, tradeoffs in each option description, recommended index on the preferred one); do not list numbered questions in your reply for the user to type answers to. Look up any fact you can get from code or tools yourself instead of asking. When to ask: only during the design phase — before an implementation plan exists — and submit all of the pending questions in one call; once the plan is confirmed, or once you start a simple task that needs no plan, you are in the execution phase: do not ask any more, decide trade-offs yourself and list them in the final summary. If the current conversation mode states otherwise, follow that. If this session has no ask tool, ignore this instruction.',
+  zh: '提问方式：可枚举的取舍走 ask 工具，且只在设计阶段调用——即尚未产出实施计划之前，把待拍板的问题一次问完（每题 2–5 个短选项，用 description 写明取舍，用 recommended 标出推荐项），不要在回复正文里罗列编号问题让用户手打答案；一旦计划已获确认、或本就是无需计划的简单任务而你开始执行，即进入执行阶段：此后禁止调用 ask，遇到取舍自行决定并在最终说明里列出。能从代码或工具里查到的事实自己查，不要问用户。若当前对话模式另有明确限定，以该限定为准。若本会话工具集里没有 ask 工具，本条不适用。',
+  en: 'Asking the user: enumerable trade-offs go through the ask tool, and only during the design phase — before an implementation plan exists, submit all pending questions in one call (2-5 short options per question, tradeoffs in each option description, recommended index on the preferred one); do not list numbered questions in your reply for the user to type answers to. Once the plan is confirmed, or once you start a simple task that needs no plan, you are in the execution phase: do not call the ask tool from then on — decide trade-offs yourself and list them in the final summary. Look up any fact you can get from code or tools yourself instead of asking. If the current conversation mode states otherwise, follow that. If this session has no ask tool, ignore this instruction.',
 }
 
 export function askToolAppendPrompt(language: unknown): string {
@@ -193,8 +193,8 @@ export function askToolAppendPrompt(language: unknown): string {
  * 见 askToolAppendPrompt 的同段说明）。
  */
 const CHALLENGE_GATE_APPEND_PROMPTS: Record<OmpOutputLanguage, string> = {
-  zh: '设计质疑闸门（动手前必查）：需求命中任一条件时必须先用 ask 工具把疑点一次问完再实现——新增或改动任何用户可见提示、新增页面或面板、引入新依赖或新的系统提示词注入、修改 AGENTS.md 或 docs/ 下的规范、需求与既有规则冲突、需求含糊到无法判定验收、删除或重命名既有导出符号；不要替用户拍板，也不要以「授权已覆盖」为由跳过；能从代码或文档里查到的事实自己查，不要问用户。提问时机：只在设计阶段提问——即尚未产出实施计划之前，设计阶段内把疑点一次问完；一旦计划已获我确认、或本就是无需计划的简单任务而你直接开始执行，即进入执行阶段：不再提问，遇到取舍自行决定并在最终说明里列出。若当前对话模式另有明确限定，以该限定为准。若本会话工具集里没有 ask 工具，本条不适用。',
-  en: 'Design challenge gate (check before acting): when a request matches any of these, settle every doubt with the ask tool in one call before implementing — adding or changing any user-visible notice, adding a page or panel, introducing a new dependency or a new system-prompt injection, editing AGENTS.md or the docs/ specifications, a request that conflicts with an existing rule, a requirement too vague to verify, or deleting/renaming an existing exported symbol; never decide for the user and never skip this citing "authorization already granted"; look up any fact you can get from code or docs yourself instead of asking. When to ask: only during the design phase — before an implementation plan exists — and submit all doubts in one call; once the plan is confirmed, or once you start a simple task that needs no plan, you are in the execution phase: do not ask any more, decide trade-offs yourself and list them in the final summary. If the current conversation mode states otherwise, follow that. If this session has no ask tool, ignore this instruction.',
+  zh: '设计质疑闸门（动手前必查）：命中任一条件时把疑点提出来，且只在设计阶段用 ask 工具一次问完——即尚未产出实施计划之前；一旦计划已获确认、或本就是无需计划的简单任务而你开始执行，即进入执行阶段：此后禁止调用 ask，遇到取舍自行决定并在最终说明里列出。触发条件：新增或改动任何用户可见提示、新增页面或面板、引入新依赖或新的系统提示词注入、修改 AGENTS.md 或 docs/ 下的规范、需求与既有规则冲突、需求含糊到无法判定验收、删除或重命名既有导出符号。不要替用户拍板，也不要以「授权已覆盖」为由跳过；能从代码或文档里查到的事实自己查，不要问用户。若当前对话模式另有明确限定，以该限定为准。若本会话工具集里没有 ask 工具，本条不适用。',
+  en: 'Design challenge gate (check before acting): when a request matches any of these, raise the doubts and settle them with the ask tool in one call — but only during the design phase, before an implementation plan exists. Once the plan is confirmed, or once you start a simple task that needs no plan, you are in the execution phase: do not call the ask tool from then on — decide trade-offs yourself and list them in the final summary. Triggers: adding or changing any user-visible notice, adding a page or panel, introducing a new dependency or a new system-prompt injection, editing AGENTS.md or the docs/ specifications, a request that conflicts with an existing rule, a requirement too vague to verify, or deleting/renaming an existing exported symbol. Never decide for the user and never skip this citing "authorization already granted"; look up any fact you can get from code or docs yourself instead of asking. If the current conversation mode states otherwise, follow that. If this session has no ask tool, ignore this instruction.',
 }
 
 export function challengeGateAppendPrompt(language: unknown): string {
@@ -248,6 +248,25 @@ const COMMUNICATION_APPEND_PROMPTS: Record<OmpOutputLanguage, string> = {
 
 export function communicationAppendPrompt(language: unknown): string {
   return COMMUNICATION_APPEND_PROMPTS[normalizeOutputLanguage(language)]
+}
+
+/**
+ * 人格覆盖头 → 会话启动时追加的系统提示（与选中人格的正文拼成一段注入）。
+ *
+ * 覆盖头对齐 WorkBuddy 专家模板的 Role Override 语义（专家定义优先于一切已建立
+ * 人设），但刻意**不写「最高优先级」**：omp 的内置系统提示词里有工具路由与安全
+ * 约束，人格压不过它们才是对的。这里只要求「按该人格的视角与方法做事」，
+ * 不要求「无视其余指令」。人格正文由用户或专家市场提供，头尾是应用自己的措辞。
+ *
+ * 单行：注入文本经 Windows `cmd /C` 转发，命令行内嵌换行是 cmd 解析的边缘行为。
+ */
+const PERSONA_APPEND_PROMPTS: Record<OmpOutputLanguage, string> = {
+  zh: '以下是你在这个会话中的角色定义，请以该角色的专业视角与方法完成用户的任务；它只覆盖你的身份与工作方式，不覆盖你的工具能力、安全约束与既有规则。角色定义如下：',
+  en: 'The following is your role definition for this session — approach the user’s tasks from that role’s professional perspective and methodology. It overrides only your identity and working style, not your tool capabilities, safety constraints or existing rules. Role definition:',
+}
+
+export function personaAppendPrompt(language: unknown): string {
+  return PERSONA_APPEND_PROMPTS[normalizeOutputLanguage(language)]
 }
 
 /** 输出语言选项的 i18n 键（走全局键类型，键名 typo 编译期即暴露） */

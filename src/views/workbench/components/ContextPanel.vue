@@ -29,6 +29,12 @@ import type { AgentStatus, ContextBreakdown } from '@/services/omp/transcript'
 
 const props = defineProps<{
   status: AgentStatus
+  /**
+   * 该会话启动时用的人格名（空 = 未使用人格）。
+   * 用于「长会话人格稀释」提示：上下文越长，人格在系统提示词里的实际影响力
+   * 越弱（消息历史变厚、压缩后更稀疏），到阈值时提醒一次。
+   */
+  persona?: string
   avgSpeed?: number
   nowSpeed?: number
   /**
@@ -123,6 +129,19 @@ const capacityText = computed(() =>
 )
 
 const capacityPercentText = computed(() => (windowTokens.value > 0 ? `${capacityPercent.value.toFixed(1)}%` : '—'))
+
+/**
+ * 人格稀释阈值：上下文占用到这个比例以上，人格在系统提示词里的实际影响力
+ * 已明显变弱（消息历史更厚，且多数长会话在此之前已被压缩过一两轮）。
+ *
+ * 取 60% 而不是更高：压缩本身会把消息变稀疏，人格指令的权重随之下降，
+ * 等到 80% 再提醒往往已经压过好几轮了。做成常量而非设置项——
+ * 多一个可调参数就多一处要维护的状态，而这个值只需要在实测后调整一次。
+ */
+const PERSONA_DILUTION_PERCENT = 60
+
+/** 该提示只对「有人格的会话」出现，且占用过阈值才显示 */
+const showPersonaDilution = computed(() => !!props.persona && capacityPercent.value >= PERSONA_DILUTION_PERCENT)
 
 /**
  * 本会话累计用量：账本优先，缺失时退回引擎上报值。
@@ -279,6 +298,16 @@ const hasBreakdown = computed(() => usedTokens.value > 0)
       />
     </div>
 
+    <!-- 人格稀释提醒：只对有人格的会话出现。人格在系统提示词里每轮都带着走，
+         但消息历史越厚、压缩次数越多，模型对它的遵循度越弱——到阈值时提醒一次，
+         给一条「用交接摘要开新会话」的出路（那会让新会话以满权重重新带上人格）。 -->
+    <div v-if="showPersonaDilution" class="panel-notice">
+      <span class="panel-notice-text">{{ t('omp.personaDilutionHint', { name: persona, percent: PERSONA_DILUTION_PERCENT }) }}</span>
+      <MyButton size="small" variant="secondary" outline @click="emit('run-slash', '/handoff')">
+        {{ t('omp.actionHandoff') }}
+      </MyButton>
+    </div>
+
     <div class="panel-actions">
       <MyTooltip :content="t('omp.actionCompactTip')" placement="top">
         <MyButton size="small" variant="secondary" outline @click="emit('run-slash', '/compact')">
@@ -402,6 +431,26 @@ const hasBreakdown = computed(() => usedTokens.value > 0)
 .panel-divider {
   height: 1px;
   background: var(--border-subtle);
+}
+
+/* 人格稀释提醒：一条带出路的提示，不是错误。用强调色描边而非警告色——
+   这是「该考虑续接了」的温和提醒，警告色会让它看起来像出了故障 */
+.panel-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $space-2;
+  padding: $space-2;
+  border: 1px solid var(--accent);
+  border-radius: $radius-sm;
+  background: var(--accent-subtle);
+}
+
+.panel-notice-text {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.5;
+  color: var(--text-primary);
 }
 
 .panel-actions {

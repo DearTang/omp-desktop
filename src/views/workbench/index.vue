@@ -28,6 +28,7 @@ import { useOmpTerminalStore } from '@/stores/modules/omp-terminal'
 import { useOmpPromptsStore } from '@/stores/modules/omp-prompts'
 import { OMP_OPEN_TARGETS, OPEN_TARGET_LABEL_KEYS, type OmpOpenTarget } from '@/config/ompOpen'
 import { askToolAppendPrompt, challengeGateAppendPrompt, communicationAppendPrompt, outputLanguageAppendPrompt, verificationLoopAppendPrompt } from '@/config/ompSettings'
+import { composePersonaPrompt, activePersona } from '@/stores/modules/omp-personas'
 import { filterDeclaredModels, mergeDeclaredMissing } from '@/config/ompProviders'
 import { catalogToModelInfos, MODEL_CATALOG_TTL_MS } from '@/services/omp/model-catalog'
 import { CHAT_MODE_APPROVAL_TIER, CHAT_MODE_DOT_COLORS, CHAT_MODE_META, CHAT_MODES, isPlanApprovalText, normalizeChatMode, stripModeDirective, stripSkillExpansion, type OmpChatMode } from '@/config/ompPrompts'
@@ -74,6 +75,7 @@ import AppImageViewer from '@/components/AppImageViewer.vue'
 import ComposerBar from './components/ComposerBar.vue'
 import GitPanel from './components/GitPanel.vue'
 import ModelPicker from './components/ModelPicker.vue'
+import PersonaChip from './components/PersonaChip.vue'
 import ProjectMenu from './components/ProjectMenu.vue'
 import ProjectTypeBadge from './components/ProjectTypeBadge.vue'
 import QuickPromptBar from './components/QuickPromptBar.vue'
@@ -769,6 +771,11 @@ function openModelSettings(): void {
   void router.push({ path: '/settings', query: { section: 'model' } })
 }
 
+/** 人格切换条的「管理」：跳设置页提示词分区（人格库挂在那里） */
+function openPersonaSettings(): void {
+  void router.push({ path: '/settings', query: { section: 'prompts' } })
+}
+
 /* ---------- 项目选择（会话窗口左上角） ---------- */
 
 /** 当前项目：打开会话的工作区优先，其次全局默认工作区 */
@@ -1359,6 +1366,12 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
   try {
     // 新会话：先把欢迎页预选的记忆挂到临时键上，下面拼注入文本才读得到
     if (options.taskId.startsWith('new-')) claimPendingSessionMemories(options.taskId)
+    // 人格溯源：注入前先把人格名抓下来（注入是纯文本合成，事后反推不出是谁）。
+    // 先按 taskId 落库——此刻 omp 还没铸出会话文件 id（spawn 过程中才有），
+    // 与 autoNameSession 同款时间窗；id 就位后按正式 id 再写一份，
+    // 侧栏取「taskId 或 sessionId 有一个命中就算」的并集，两边都能显示。
+    const personaName = activePersona()?.name ?? ''
+    if (personaName) projectsStore.setSessionPersona(options.taskId, personaName)
     await session.start({
       cwd: options.workspace,
       resume: options.resumeId,
@@ -1376,6 +1389,8 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
         communicationAppendPrompt(settings.outputLanguage),
         sessionMemoryPromptFor(options.taskId, options.workspace, memoryLabel.value),
         sessionGuardPromptFor(options.taskId, options.workspace),
+        // 人格（角色覆盖）：当前选中的人格整段进系统提示词，只对新会话生效
+        composePersonaPrompt(settings.outputLanguage),
       ]
         .filter(Boolean)
         .join(' '),
@@ -1512,6 +1527,11 @@ async function adoptSessionFileId(session: OmpSession, task: OpenTask, currentId
     rekeyRunLog(session, sessionId)
     // 会话记忆的挂载键同迁：不迁的话新会话上勾的记忆会在 id 就位后变成孤儿
     rekeySessionMemories(currentId, sessionId)
+    // 人格溯源同迁：启动时按临时 taskId 落库（那一刻还没有正式 id），
+    // 迁完侧栏按会话 id 也能查到；旧键保留不删——侧栏取并集，多一个命中无害，
+    // 而删掉它会让「id 迁移失败重试」的路径丢掉记录
+    const persona = projectsStore.sessionPersonaOf(currentId)
+    if (persona) projectsStore.setSessionPersona(sessionId, persona)
     // 旧临时键的绑定撤掉（只解绑、不动注册表）：空闲超时按 tabId 反查时才不会拿到旧键、清错运行记录
     dropTaskBinding(currentId)
     // 文件 id 就位 = omp 已就绪、会话文件已在磁盘上：此刻刷新侧栏必能扫到。
@@ -2782,6 +2802,11 @@ onBeforeUnmount(() => {
                 <MyIcon name="Collection" />
                 <span v-if="pendingRuleCount > 0" class="welcome-memory-count">{{ pendingRuleCount }}</span>
               </button>
+            </MyTooltip>
+
+            <!-- 人格（角色覆盖）：与模式档位同一族。放在模式旁，两个都是「这场会话怎么干活」的开关 -->
+            <MyTooltip :content="t('omp.personaSwitchTip')" placement="top">
+              <PersonaChip :on-manage="openPersonaSettings" />
             </MyTooltip>
 
             <span class="welcome-flex" />

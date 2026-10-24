@@ -198,6 +198,23 @@ pub(crate) fn has_import(content: &str) -> bool {
     content.lines().any(|line| line.trim() == EVOLVED_IMPORT)
 }
 
+/// 内存里补上导入行（纯函数，不落盘）：`ensure_import` 的正文加工版。
+///
+/// 给「任何覆盖手写 AGENTS.md 的写入路径」用：那些路径拿不到也管不了
+/// scope/cwd（快照回滚只认一个路径），但同样不能把导入行写丢。
+pub(crate) fn ensure_import_line(content: &str) -> String {
+    if has_import(content) {
+        return content.to_string();
+    }
+    let mut next = content.trim_end().to_string();
+    if !next.is_empty() {
+        next.push_str("\n\n");
+    }
+    next.push_str(EVOLVED_IMPORT);
+    next.push('\n');
+    next
+}
+
 /// 确保手写 AGENTS.md 里存在 `@AGENTS.evolved.md` 导入行，返回「这次是否追加了」。
 ///
 /// 自进化每次写入前都要确认这一行存在：缺了它专属文件的内容对新会话完全不生效，
@@ -210,12 +227,7 @@ pub(crate) fn ensure_import(scope: &str, cwd: Option<&str>) -> Result<bool, Stri
     if has_import(&entry.content) {
         return Ok(false);
     }
-    let mut next = entry.content.trim_end().to_string();
-    if !next.is_empty() {
-        next.push_str("\n\n");
-    }
-    next.push_str(EVOLVED_IMPORT);
-    next.push('\n');
+    let next = ensure_import_line(&entry.content);
     save_entry(
         "agents",
         scope,
@@ -294,6 +306,15 @@ fn save_context_file_impl(
     if exists {
         backup_before_write(&path, 10);
     }
+    // 手写 AGENTS.md 必须保住导入行：设置页编辑器、「优化提示词」整份重生成、
+    // 秒级快照回滚都是直接覆盖该文件，没有这道兜底时导入行一丢，
+    // AGENTS.evolved.md 里全部自进化规则对新会话静默失效，而面板看起来一切正常。
+    // 位置不挑：`@path` 按包含它的文件解析，放哪一行都能挂上。
+    let content = if kind == "agents" {
+        ensure_import_line(&content)
+    } else {
+        content
+    };
     atomic_write(&path, content.as_bytes()).map_err(|err| format!("写入上下文文件失败：{err}"))?;
     Ok(ContextFileEntry {
         kind,
@@ -358,6 +379,49 @@ pub async fn read_context_backup(
     .map_err(|e| format!("读取备份任务异常：{e}"))?
 }
 
+/// 回滚的同步内核：命令只是把它丢进 spawn_blocking。
+/// 单独拆出来是为了让单测能直接驱动这条路径（含导入行补回）。
+fn restore_context_backup_impl(
+    kind: &str,
+    scope: &str,
+    backup: &str,
+    cwd: Option<&str>,
+) -> Result<ContextFileEntry, String> {
+    let _guard = WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let paths = candidates(kind, scope, cwd)?;
+    let (path, _) = resolve(&paths);
+    crate::file_storage::restore_snapshot(&path, backup, crate::file_storage::SNAPSHOT_KEEP)?;
+    // 回滚到一份旧快照可能把导入行送回「还没挂接自进化」的年代，
+    // 之后所有自进化规则对新会话静默失效。回滚后按当前内容补一次。
+    let (content, readable, revision) = read_entry(&path);
+    if kind == "agents" && readable && !has_import(&content) {
+        let next = ensure_import_line(&content);
+        if crate::file_storage::atomic_write(&path, next.as_bytes()).is_ok() {
+            let (fixed, fixed_readable, fixed_revision) = read_entry(&path);
+            return Ok(ContextFileEntry {
+                kind: kind.to_string(),
+                scope: scope.to_string(),
+                exists: true,
+                readable: fixed_readable,
+                path: path.to_string_lossy().into_owned(),
+                content: fixed,
+                revision: fixed_revision,
+            });
+        }
+    }
+    Ok(ContextFileEntry {
+        kind: kind.to_string(),
+        scope: scope.to_string(),
+        exists: true,
+        readable,
+        path: path.to_string_lossy().into_owned(),
+        content,
+        revision,
+    })
+}
+
 /// 回滚到指定备份（回滚前会自动把当前内容再存一份）
 #[tauri::command]
 pub async fn restore_context_backup(
@@ -367,23 +431,8 @@ pub async fn restore_context_backup(
     cwd: Option<String>,
 ) -> Result<ContextFileEntry, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let _guard = WRITE_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let scope = parse_scope(scope.as_deref())?;
-        let paths = candidates(&kind, scope, cwd.as_deref())?;
-        let (path, _) = resolve(&paths);
-        crate::file_storage::restore_snapshot(&path, &backup, crate::file_storage::SNAPSHOT_KEEP)?;
-        let (content, readable, revision) = read_entry(&path);
-        Ok(ContextFileEntry {
-            kind,
-            scope: scope.to_string(),
-            exists: true,
-            readable,
-            path: path.to_string_lossy().into_owned(),
-            content,
-            revision,
-        })
+        restore_context_backup_impl(&kind, scope, &backup, cwd.as_deref())
     })
     .await
     .map_err(|e| format!("回滚上下文文件任务异常：{e}"))?
@@ -476,8 +525,9 @@ mod tests {
         let dir = temp_project("save");
         let entry = save(&dir, "hello\n", None).expect("首次保存应成功");
         assert!(entry.exists);
-        assert_eq!(fs::read_to_string(&entry.path).unwrap(), "hello\n");
-        // 返回的指纹必须与「按磁盘内容重算」一致，否则下次保存会误报冲突
+        // 落盘的是「正文 + 导入行」：返回的指纹必须与磁盘一致
+        let on_disk = fs::read_to_string(&entry.path).unwrap();
+        assert_eq!(on_disk, "hello\n\n@AGENTS.evolved.md\n");
         assert_eq!(entry.revision, content_revision(Path::new(&entry.path)));
         fs::remove_dir_all(dir).unwrap();
     }
@@ -505,12 +555,15 @@ mod tests {
         let first = save(&dir, "v1\n", None).expect("首次保存应成功");
 
         let second = save(&dir, "v2\n", Some(&first.revision)).expect("基线一致应成功");
-        assert_eq!(fs::read_to_string(&second.path).unwrap(), "v2\n");
+        // 每次落盘都会带上导入行，所以比较的是「正文在、导入行唯一」
+        let text = fs::read_to_string(&second.path).unwrap();
+        assert!(text.contains("v2"), "正文应写进去：{text}");
+        assert_eq!(text.matches("@AGENTS.evolved.md").count(), 1, "导入行只能有一行：{text}");
         assert_ne!(second.revision, first.revision, "内容变了指纹必须变");
 
         // 空基线按「无基线」处理（首次创建不做冲突判定）
         let third = save(&dir, "v3\n", Some("")).expect("空基线应放行");
-        assert_eq!(fs::read_to_string(&third.path).unwrap(), "v3\n");
+        assert!(fs::read_to_string(&third.path).unwrap().contains("v3"));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -570,6 +623,71 @@ mod tests {
 
         fs::remove_dir_all(dir).unwrap();
         fs::remove_dir_all(empty).unwrap();
+    }
+
+    /// 手写 AGENTS.md 的任何覆盖路径（设置页保存、优化写回、快照回滚）
+    /// 都不能把导入行写丢：丢了它，AGENTS.evolved.md 里全部规则对新会话静默失效。
+    #[test]
+    fn save_agents_always_keeps_import_line() {
+        let dir = temp_project("save-import");
+        let path = dir.join(".omp").join("AGENTS.md");
+
+        // 新建文件：即便用户交了没有导入行的正文，落盘也必须补上
+        let created = save(&dir, "# 手写正文\n", None).expect("新建应成功");
+        let text = fs::read_to_string(&created.path).unwrap();
+        assert_eq!(text, "# 手写正文\n\n@AGENTS.evolved.md\n");
+        assert_eq!(created.path, path.to_string_lossy().into_owned());
+
+        // 覆盖时用户（或模型）删掉了导入行：仍要补回，且不重复
+        let overwritten = save(&dir, "# 改写后的正文\n", Some(&created.revision))
+            .expect("覆盖应成功");
+        let text = fs::read_to_string(&overwritten.path).unwrap();
+        assert_eq!(text.matches("@AGENTS.evolved.md").count(), 1, "不能补出第二行：{text}");
+        assert!(text.contains("# 改写后的正文"), "用户正文不能被改：{text}");
+
+        // 已有导入行时一个字符都不能动：用户调整过位置/写法也不重排
+        let kept = save(
+            &dir,
+            "@AGENTS.evolved.md\n\n# 导入行放在最上面\n",
+            Some(&overwritten.revision),
+        )
+        .expect("覆盖应成功");
+        assert_eq!(fs::read_to_string(&kept.path).unwrap(), "@AGENTS.evolved.md\n\n# 导入行放在最上面\n");
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 纯函数版补行：不依赖 scope/cwd，供任何只拿到正文的写入路径使用。
+    #[test]
+    fn ensure_import_line_is_idempotent_pure() {
+        assert_eq!(ensure_import_line(""), "@AGENTS.evolved.md\n");
+        assert_eq!(ensure_import_line("a\n"), "a\n\n@AGENTS.evolved.md\n");
+        // 已有即原样返回（含 CRLF、前后空白等形态都不动）
+        let existing = "a\r\n\r\n  @AGENTS.evolved.md  \r\n";
+        assert_eq!(ensure_import_line(existing), existing);
+    }
+
+    /// 回滚到「还没挂接自进化」的旧快照后必须补回导入行：
+    /// 否则 rules 文件还在，但新会话一条都读不到。
+    #[test]
+    fn rollback_restores_import_line() {
+        let dir = temp_project("rollback-import");
+        let path = dir.join(".omp").join("AGENTS.md");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "# 旧正文，没有导入行\n").unwrap();
+        let old = crate::file_storage::snapshot_of(&path, 20).expect("应能创建快照");
+        fs::write(&path, "# 新正文\n\n@AGENTS.evolved.md\n").unwrap();
+
+        let entry = restore_context_backup_impl("agents", "project", &old, Some(dir.to_str().unwrap()))
+            .expect("回滚应成功");
+        assert!(
+            has_import(&entry.content),
+            "回滚到旧快照后导入行必须补回：{:?}",
+            entry.content
+        );
+        assert!(entry.content.contains("# 旧正文"), "快照正文不能被丢：{:?}", entry.content);
+
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

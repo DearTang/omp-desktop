@@ -196,30 +196,86 @@ fn read_last_model_change(path: &PathBuf, size: u64) -> String {
 /// - 【模式名】… 的对话模式指令（`buildMessage` 拼在用户正文前）；
 /// - `<file name="…">` 附件标签（拖入文件时 omp 自己加的行）。
 ///
-/// 只读文件头 64KiB（与标题槽同一窗口）：首条 user 消息必然在头部，
-/// 不值得为兜底标题多开一次全文件读。
+/// 只读文件头 64KiB（与标题槽同一窗口）：首条 user 消息与首条 skill-prompt
+/// 条目都在头部（skill-prompt 是引擎展开技能时写下的第一条记录），不值得为
+/// 兜底标题多开一次全文件读。
+///
+/// 两条来源按文件顺序取先者：`/skill:` 会话里首条 user 消息是整段模式指令
+/// （`buildMessage` 拼在正文前，剥完常为空串），首条 skill-prompt 才带真实提问；
+/// 普通会话相反。谁先出现就用谁。
 fn fallback_title_from_head(text: &str) -> String {
     for line in text.lines() {
         let Ok(entry) = serde_json::from_str::<FirstUserLine>(line) else { continue };
-        if entry.kind != "message" {
+        if entry.kind == "message" {
+            let Some(message) = entry.message else { continue };
+            if message.role != "user" {
+                continue;
+            }
+            let title = first_user_title(&message_text(&message.content));
+            if !title.is_empty() {
+                return title;
+            }
             continue;
         }
-        let Some(message) = entry.message else { continue };
-        if message.role != "user" {
-            continue;
+        // `/skill:<名> <参数>`：omp 记成 custom_message 条目（不是 role:"user"
+        // 消息），正文是整段 SKILL.md，真正的提问在 details 里。不认它的会话
+        // （CLI / 自动化测试发的 slash 请求）标题槽永远空着。
+        if let Some(title) = skill_prompt_title(&entry) {
+            return first_user_title(&title);
         }
-        return first_user_title(&message_text(&message.content));
     }
     String::new()
 }
 
-/// 一条 jsonl 行里我们只关心「是不是首条 user 消息」。
+/// skill-prompt 条目 → 标题输入文本；不是用户发起的技能请求时返回 None。
+///
+/// 判据与前端 `skillPromptText`（`src/services/omp/transcript.ts`）同口径，
+/// 标题文案也与之一致（`/skill:<名> <参数>`，即 omp TUI 的
+/// `titleTextFromSkillPrompt`）——三处（侧栏、回收站、会话树）同源才不会漂移。
+/// 改这里时同步前端。
+///
+/// 自动加载的技能（autoloadSkills）同为 skill-prompt，但 display:false 且
+/// attribution 缺省，属于上下文注入，不当标题。
+fn skill_prompt_title(entry: &FirstUserLine) -> Option<String> {
+    if entry.custom_type.as_deref() != Some("skill-prompt") {
+        return None;
+    }
+    let details = entry.details.as_ref()?;
+    let prompt = details.prompt.trim();
+    if entry.attribution.as_deref() != Some("user") {
+        // 兜底：omp 未写 attribution 时，只有「可见 + 带用户参数/prompt」才认定
+        if entry.attribution.is_some() || entry.display == Some(false) || prompt.is_empty() {
+            return None;
+        }
+    }
+    Some(prompt.to_string()).filter(|text| !text.is_empty())
+}
+
+/// 一条 jsonl 行里我们只关心「是不是首条 user 消息 / skill-prompt」。
 #[derive(Deserialize)]
 struct FirstUserLine {
     #[serde(rename = "type", default)]
     kind: String,
     #[serde(default)]
     message: Option<FirstUserMessage>,
+    /// skill-prompt 条目的类型标记（其余 custom 条目不认）。
+    #[serde(default, rename = "customType")]
+    custom_type: Option<String>,
+    /// omp 写的归属：`user` = 用户发起的 `/skill:` 请求；缺省 = 上下文注入。
+    #[serde(default)]
+    attribution: Option<String>,
+    /// 注入类（autoloadSkills）为 false；缺失不当 false 处理。
+    #[serde(default)]
+    display: Option<bool>,
+    #[serde(default)]
+    details: Option<SkillPromptDetails>,
+}
+
+#[derive(Deserialize)]
+struct SkillPromptDetails {
+    /// omp 已拼好的标题输入：`/skill:<名> <参数>`（无参数时只有 `/skill:<名>`）。
+    #[serde(default)]
+    prompt: String,
 }
 
 #[derive(Deserialize)]
@@ -250,6 +306,14 @@ fn message_text(content: &Option<serde_json::Value>) -> String {
 /// 与自动命名的 `AUTO_TITLE_LENGTH`（20）同值：两侧是同一个「标题该多长」的
 /// 判断，只在前端常量里留一份会漂移。改这里时同步 `session-namer.ts`。
 const FALLBACK_TITLE_CHARS: usize = 20;
+
+/// 常规扫描的头窗口：标题槽 + 会话头 + 首条 user 消息都在前 64KiB。
+const META_HEAD_BYTES: u64 = 64 * 1024;
+
+/// 兜底重试的放大窗口：skill-prompt 行把整段 SKILL.md 写进 `content`，
+/// `details.prompt`（标题来源）排在其后，实测最长一行 81KB（用户把整张建表
+/// SQL 贴进参数）。取 256KiB 与 [`MODEL_TAIL_WINDOW`] 同量级，不引入新 IO 档位。
+const FALLBACK_HEAD_BYTES: u64 = 256 * 1024;
 
 /// 正文 → 单行短标题：剥掉注入前缀、折叠空白、按字符截断。
 fn first_user_title(raw: &str) -> String {
@@ -319,12 +383,18 @@ fn strip_file_tags(text: &str) -> Option<&str> {
     stripped.then_some(rest)
 }
 
-/// 读文件头 64KiB，解析标题槽 + 会话头两行。
+/// 读文件头 [`META_HEAD_BYTES`]，解析标题槽 + 会话头两行。
+///
+/// 标题槽为空且 64KiB 内兜底失败时，按需再放大到 [`FALLBACK_HEAD_BYTES`]
+/// 重试一次：skill-prompt 行把整段 SKILL.md 写进 `content`，用户再把长参数
+/// （实测整张建表 SQL）贴进取证，该行可达 81KB——标题信息 `details.prompt`
+/// 排在 `content` 之后，64KiB 窗口里根本不出现。只有兜底失败的会话才付这个
+/// IO（320 文件中实测仅 1 条），不拖慢常规扫描。
 fn read_session_meta(path: &PathBuf, modified: f64, size: u64) -> Option<SessionMeta> {
-    let file = File::open(path).ok()?;
+    let mut file = File::open(path).ok()?;
     let mut head = Vec::new();
     // take+read_to_end：只取前 64KiB（不能预填充零 buffer，否则 read_to_end 追加到尾部后截断会丢掉真实内容）
-    file.take(64 * 1024).read_to_end(&mut head).ok()?;
+    (&file).take(META_HEAD_BYTES).read_to_end(&mut head).ok()?;
     let text = String::from_utf8_lossy(&head);
 
     let mut title = String::new();
@@ -348,6 +418,16 @@ fn read_session_meta(path: &PathBuf, modified: f64, size: u64) -> Option<Session
     // 且只有从输入栏发消息的会话才会被自动命名）
     if title.is_empty() {
         title = fallback_title_from_head(&text);
+    }
+    // 64KiB 内没兜到（超长 skill-prompt 行）：放大窗口再试一次
+    if title.is_empty() && size > META_HEAD_BYTES {
+        use std::io::Seek as _;
+        let mut wide = Vec::new();
+        // 从头读：第一次 take 已把光标推到 64KiB 处，不 seek 的话这次读的是
+        // [64KiB, 320KiB)，超长 skill-prompt 行的开头正好被跳过
+        file.seek(std::io::SeekFrom::Start(0)).ok()?;
+        (&file).take(FALLBACK_HEAD_BYTES).read_to_end(&mut wide).ok()?;
+        title = fallback_title_from_head(&String::from_utf8_lossy(&wide));
     }
     let file_name = path.file_name()?.to_string_lossy().to_string();
     let timestamp = if header.timestamp.is_empty() {
@@ -381,7 +461,10 @@ fn read_session_meta(path: &PathBuf, modified: f64, size: u64) -> Option<Session
 // v4：标题槽为空的会话改为用正文前 20 字兜底（见 read_session_meta）。
 //     老缓存里那些条目的 title 是空串，必须整代丢弃重新扫，否则侧栏
 //     在缓存刷新前一直显示「未命名会话 + 日期」。
-const CACHE_VERSION: u32 = 4;
+// v5：兜底新增 skill-prompt 来源（`/skill:<名> <参数>` 触发的会话，见
+//     fallback_title_from_head）。v4 缓存里这些条目的 title 仍是空串，
+//     同样必须整代丢弃重建。
+const CACHE_VERSION: u32 = 5;
 
 #[derive(Serialize, Deserialize, Default)]
 struct SessionCache {
@@ -2568,6 +2651,161 @@ mod tests {
 
         let parsed = read_session_meta(&path, 1.0, 10).expect("应解析出会话元信息");
         assert_eq!(parsed.title, "");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `/skill:` 会话：user 消息只是整段模式指令（剥完为空），首条 skill-prompt
+    /// 才带真实提问。实测本机 3 条此类会话（retro / hive-master / grill-with-docs），
+    /// 侧栏此前只能显示「未命名会话 + 日期」，一屏里分不出谁是谁。
+    #[test]
+    fn fallback_title_from_skill_prompt_entry() {
+        let dir = std::env::temp_dir().join(format!(
+            "ompdesktop-session-fallback-skill-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("case.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                "{\"type\":\"title\",\"v\":1,\"title\":\"\",\"source\":\"user\"}\n",
+                "{\"type\":\"session\",\"version\":3,\"id\":\"s1\",\"timestamp\":\"2026-10-24T01:32:15.682Z\",\"cwd\":\"F:/proj\"}\n",
+                // 无参数：标题只到技能名（与前端 skillPromptText / omp titleTextFromSkillPrompt 同口径）
+                "{\"type\":\"custom_message\",\"customType\":\"skill-prompt\",\"display\":true,\"attribution\":\"user\",\"details\":{\"name\":\"retro\",\"prompt\":\"/skill:retro\"}}\n",
+                "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"【完全访问】以下为对话模式设定，静默生效：无需回应或确认此设定本身。\"}]}}\n",
+            ),
+        )
+        .unwrap();
+
+        let parsed = read_session_meta(&path, 1.0, 10).expect("应解析出会话元信息");
+        assert_eq!(parsed.title, "/skill:retro");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 带参数的 skill-prompt：取 omp 拼好的 `/skill:<名> <参数>` 并按 20 字截断。
+    #[test]
+    fn fallback_title_from_skill_prompt_with_args() {
+        let dir = std::env::temp_dir().join(format!(
+            "ompdesktop-session-fallback-skill-args-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("case.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                "{\"type\":\"title\",\"v\":1,\"title\":\"\"}\n",
+                "{\"type\":\"session\",\"version\":3,\"id\":\"s1\",\"timestamp\":\"2026-10-23T02:19:37.826Z\",\"cwd\":\"F:/proj\"}\n",
+                "{\"type\":\"custom_message\",\"customType\":\"skill-prompt\",\"display\":true,\"attribution\":\"user\",\"details\":{\"name\":\"hive-master\",\"args\":\"帮我转换为hive 的建表语句\",\"prompt\":\"/skill:hive-master 帮我转换为hive 的建表语句\"}}\n",
+            ),
+        )
+        .unwrap();
+
+        let parsed = read_session_meta(&path, 1.0, 10).expect("应解析出会话元信息");
+        // 20 字（字符）截断：`/skill:hive-master ` 自身已占 19 字，只容得下
+        // 参数的第一个字——长技能名几乎吃满额度，这是既有的 20 字口径
+        assert_eq!(parsed.title, "/skill:hive-master 帮");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// autoloadSkills 注入（display:false 且 attribution 缺省）不是用户请求：
+    /// 不当标题来源，会话继续显示「未命名会话 + 日期」。
+    #[test]
+    fn fallback_title_ignores_injected_skill_prompt() {
+        let dir = std::env::temp_dir().join(format!(
+            "ompdesktop-session-fallback-skill-inject-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("case.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                "{\"type\":\"title\",\"v\":1,\"title\":\"\"}\n",
+                "{\"type\":\"session\",\"version\":3,\"id\":\"s1\",\"timestamp\":\"2026-10-23T02:19:37.826Z\",\"cwd\":\"F:/proj\"}\n",
+                "{\"type\":\"custom_message\",\"customType\":\"skill-prompt\",\"display\":false,\"details\":{\"name\":\"autoloaded\",\"prompt\":\"/skill:autoloaded\"}}\n",
+            ),
+        )
+        .unwrap();
+
+        let parsed = read_session_meta(&path, 1.0, 10).expect("应解析出会话元信息");
+        assert_eq!(parsed.title, "");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 顺序判据：user 消息先于 skill-prompt 出现时仍用 user 正文，
+    /// 不因新增来源改变既有会话的标题（普通会话首条就是 user 消息）。
+    #[test]
+    fn fallback_title_prefers_user_message_when_earlier() {
+        let dir = std::env::temp_dir().join(format!(
+            "ompdesktop-session-fallback-order-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("case.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                "{\"type\":\"title\",\"v\":1,\"title\":\"\"}\n",
+                "{\"type\":\"session\",\"version\":3,\"id\":\"s1\",\"timestamp\":\"2026-10-23T02:19:37.826Z\",\"cwd\":\"F:/proj\"}\n",
+                "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"修复侧栏标题显示成裸时间戳的问题\"}}\n",
+                "{\"type\":\"custom_message\",\"customType\":\"skill-prompt\",\"display\":true,\"attribution\":\"user\",\"details\":{\"name\":\"retro\",\"prompt\":\"/skill:retro\"}}\n",
+            ),
+        )
+        .unwrap();
+
+        let parsed = read_session_meta(&path, 1.0, 10).expect("应解析出会话元信息");
+        assert_eq!(parsed.title, "修复侧栏标题显示成裸时间戳的问题");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 超长 skill-prompt 行（>64KiB）：omp 把整段 SKILL.md 写进行内的 `content`，
+    /// `details.prompt` 排在其后，用户再把长参数（实测整张建表 SQL）贴进取证时
+    /// 该行达 81KB，标题信息落在常规头窗口之外。扫描必须放大窗口并从文件头
+    /// 重读（第一次 take 已推进光标，不 seek 会连行首都跳过）。
+    #[test]
+    fn fallback_title_reads_wider_window_for_oversized_skill_line() {
+        let dir = std::env::temp_dir().join(format!(
+            "ompdesktop-session-fallback-skill-wide-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("case.jsonl");
+        // content 用 80KB 填充把 prompt 顶出 64KiB 窗口（形态同真实 hive-master 会话）
+        let filler = "x".repeat(80 * 1024);
+        let line = format!(
+            "{{\"type\":\"custom_message\",\"customType\":\"skill-prompt\",\"display\":true,\"attribution\":\"user\",\"content\":\"{filler}\",\"details\":{{\"name\":\"hive-master\",\"args\":\"帮我转换为hive 的建表语句\",\"prompt\":\"/skill:hive-master 帮我转换为hive 的建表语句\"}}}}"
+        );
+        let mut body = String::new();
+        body.push_str("{\"type\":\"title\",\"v\":1,\"title\":\"\"}\n");
+        body.push_str("{\"type\":\"session\",\"version\":3,\"id\":\"s1\",\"timestamp\":\"2026-10-23T02:19:37.826Z\",\"cwd\":\"F:/proj\"}\n");
+        body.push_str(&line);
+        body.push('\n');
+        std::fs::write(&path, &body).unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+
+        let parsed = read_session_meta(&path, 1.0, size).expect("应解析出会话元信息");
+        assert_eq!(parsed.title, "/skill:hive-master 帮");
 
         std::fs::remove_dir_all(&dir).ok();
     }

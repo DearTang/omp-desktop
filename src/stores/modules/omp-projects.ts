@@ -98,6 +98,15 @@ export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
     projects: {} as Record<string, ProjectMeta>,
     /** 会话显示名覆盖（sessionId → 名称） */
     sessionNames: {} as Record<string, string>,
+    /**
+     * 会话人格溯源（sessionId → 人格名）。
+     *
+     * 人格在会话启动那一刻注入系统提示词，之后没有地方再记录它是谁——
+     * 开着两个不同人格的会话，过几天回去分不清哪个是哪个。这里补上记录。
+     * 存**名称**而非人格 id：人格可改名、可删除，id 会失效，而名称是
+     * 「这个会话当初用的是什么角色」的直接答案。
+     */
+    sessionPersonas: {} as Record<string, string>,
     /** 置顶会话（sessionId → true，组内置顶排序，对齐 ZCode 任务列表） */
     pinnedSessions: {} as Record<string, true>,
     /** 折叠的项目分组（cwd → true） */
@@ -212,6 +221,23 @@ export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
       const trimmed = name.trim()
       if (trimmed) this.sessionNames[id] = trimmed
       else delete this.sessionNames[id]
+    },
+
+    /* ---------- 会话人格溯源 ---------- */
+
+    /** 该会话启动时用的人格名（没有记录或未使用人格 → 空串） */
+    sessionPersonaOf(id: string): string {
+      return this.sessionPersonas[id]?.trim() ?? ''
+    },
+
+    /**
+     * 登记会话的人格。空名（未使用人格）时删键——与 setSessionName 同语义，
+     * 免得「没用人格」也要占一个空串条目，列表遍历时还得再判一次。
+     */
+    setSessionPersona(id: string, name: string): void {
+      const trimmed = name.trim()
+      if (trimmed) this.sessionPersonas[id] = trimmed
+      else delete this.sessionPersonas[id]
     },
 
     /* ---------- 置顶 / 分组折叠 ---------- */
