@@ -66,3 +66,9 @@ pnpm-debug.log*
 
 # xrepo 自动化产物（部署私钥/应用私钥/令牌），不可上传
 .xrepo/
+
+# 本机钩子：打包流程等单机能力（.omp/hooks/pre/omp-pack.ts），不随仓库分发。
+# 入过 v1.62.0 又被撤下：它引用的 docs/packing.md 九步流水线在本仓库只是
+# 运行手册，钩子带 --dry-run/--force 旗标与触发词匹配，随仓库分发会让别人
+# 的 omp 会话在「打包」二字上触发不完整流程。留在本机即可。
+/.omp/hooks/
