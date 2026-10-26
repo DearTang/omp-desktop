@@ -12,6 +12,9 @@ use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::lock_util::lock;
+use crate::session_process::SessionJob;
+
 #[derive(Serialize, Clone)]
 pub struct PtyOutputEvent {
     #[serde(rename = "tabId")]
@@ -33,6 +36,15 @@ pub struct PtySession {
     pub master: Arc<Mutex<Box<dyn portable_pty::MasterPty + Send>>>,
     pub writer: Arc<Mutex<Box<dyn Write + Send>>>,
     pub child: Arc<Mutex<Box<dyn portable_pty::Child + Send + Sync>>>,
+    /// 终端整棵进程树的 Job 归属。
+    ///
+    /// portable-pty 的 `kill()` 只对 shell 本身 `TerminateProcess`：用户在终端里
+    /// 起的 dev server / 构建 watch 是它的后代，关标签或退出应用都不会被带走，
+    /// 端口与 CPU 照占。挂进 Job 后 `terminate()` 连根终止，退出时句柄关闭也一并回收。
+    ///
+    /// `None` = 建 Job 或挂入失败（例如宿主本身已被某个 Job 收编，Windows 不允许
+    /// 跨 Job 嵌套）——此时终端照常可用，只是退回「只杀 shell」的旧行为。
+    pub job: Option<SessionJob>,
 }
 
 #[derive(Default)]
@@ -46,15 +58,63 @@ const DEFAULT_ROWS: u16 = 32;
 static PTY_START_LOCK: Mutex<()> = Mutex::new(());
 
 /// spawn 之后的任何早退都必须终止子进程：Rust 的 Child 不带 kill-on-drop，
-/// 直接 drop 会留下一个没人管的 shell 进程。
-struct KillOnDrop(Option<Box<dyn portable_pty::Child + Send + Sync>>);
+/// 直接 drop 会留下一个没人管的 shell 进程。守卫里同时带上 Job，让早退也走
+/// 整树终止（Job 兜住 shell 的后代，KillOnDrop 只杀 shell 本身）。
+struct KillOnDrop(Option<Box<dyn portable_pty::Child + Send + Sync>>, Option<SessionJob>);
 
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
+        if let Some(job) = &self.1 {
+            let _ = job.terminate();
+        }
         if let Some(child) = self.0.as_mut() {
             let _ = child.kill();
         }
     }
+}
+
+/// 把终端的 shell 挂进专属 Job，返回 None 表示没能挂上（终端照常可用）。
+///
+/// 失败不阻断启动：宿主本身若已被某个 Job 收编，Windows 拒绝跨 Job 挂入，
+/// 这时只能保留旧的「只杀 shell」语义——让终端起不来是更糟的失败模式。
+#[cfg(target_os = "windows")]
+fn attach_job(child: &(dyn portable_pty::Child + Send + Sync)) -> Option<SessionJob> {
+    let job = match SessionJob::new() {
+        Ok(job) => job,
+        Err(error) => {
+            log::warn!("终端 Job 创建失败，退回只终止 shell：{error}");
+            return None;
+        }
+    };
+    let Some(handle) = child.as_raw_handle() else {
+        log::warn!("终端 shell 未暴露进程句柄，退回只终止 shell");
+        return None;
+    };
+    match job.attach_handle(handle) {
+        Ok(()) => Some(job),
+        Err(error) => {
+            log::warn!("终端挂入 Job 失败，退回只终止 shell：{error}");
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn attach_job(_child: &(dyn portable_pty::Child + Send + Sync)) -> Option<SessionJob> {
+    None
+}
+
+/// 终止一个终端会话：先整树终止（Job），再兜底杀 shell。
+///
+/// 两条路径都留着是因为 `job` 可能为 None（见 `attach_job`），而且 Job 终止
+/// 之后 shell 句柄仍需要显式处理——portable-pty 的 `WinChild` 不会自行回收。
+fn terminate_session(session: &PtySession) {
+    if let Some(job) = &session.job {
+        if let Err(error) = job.terminate() {
+            log::debug!("终止终端 Job 失败（进程可能已退出）：{error}");
+        }
+    }
+    let _ = lock(&session.child).kill();
 }
 
 fn default_shell() -> &'static str {
@@ -97,9 +157,9 @@ fn pty_start_impl(
 ) -> Result<(), String> {
     let registry = app.state::<PtyRegistry>();
     // 整段串行化：查重与注册之间不能有第二个调用插进来
-    let _start_guard = PTY_START_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let _start_guard = lock(&PTY_START_LOCK);
     {
-        let sessions = registry.inner().0.lock().unwrap();
+        let sessions = lock(&registry.inner().0);
         if sessions.contains_key(&tab_id) {
             return Err(format!("标签 {tab_id} 已有运行中的终端"));
         }
@@ -147,8 +207,11 @@ fn pty_start_impl(
             format!("启动 shell 失败：{e}")
         })?;
     drop(pair.slave);
+    // 越早挂 Job 越好：挂上之前 shell 已经能派生后代（例如 profile 里的启动命令），
+    // 那部分若漏挂在 Job 外，退出时就收不回来了。
+    let job = attach_job(child.as_ref());
     // 取读写端的任何一步失败都会走 ? 早退，先挂上 kill-on-drop 兜住子进程
-    let mut guard = KillOnDrop(Some(child));
+    let mut guard = KillOnDrop(Some(child), job);
 
     let reader = pair
         .master
@@ -196,12 +259,14 @@ fn pty_start_impl(
     // 先注册进表，再启动 watcher。watcher 的第一次 try_wait 就在线程入口执行
     // （没有先 sleep），若这段时间里 shell 已经退出，它那次 remove 会扑空，
     // 紧接着的 insert 就把一个已死的会话永久留在注册表里——正是本次要修的泄漏。
-    registry.inner().0.lock().unwrap().insert(
+    lock(&registry.inner().0).insert(
         tab_id.clone(),
         PtySession {
             master,
             writer: Arc::new(Mutex::new(writer)),
             child: Arc::clone(&watch_child),
+            // 守卫里的 Job 交接给会话：从此刻起由注册表负责整树终止
+            job: guard.1.take(),
         },
     );
 
@@ -210,7 +275,7 @@ fn pty_start_impl(
     let watcher_child = Arc::clone(&watch_child);
     thread::spawn(move || loop {
         let exited = {
-            let mut guard = watcher_child.lock().unwrap();
+            let mut guard = lock(&watcher_child);
             // 运行中时 try_wait 返回 Ok(None)：必须拿到 Some 才算退出，
             // is_ok() 判断会在终端启动后立刻误报 pty-exit
             guard.try_wait().ok().flatten().is_some()
@@ -255,13 +320,13 @@ fn pty_input_impl(app: &AppHandle, tab_id: String, data: String) -> Result<(), S
     let registry = app.state::<PtyRegistry>();
     // 先把 Arc 克隆出来再放锁：管道写会阻塞，占着注册表锁会让所有终端命令排队
     let writer = {
-        let sessions = registry.inner().0.lock().unwrap();
+        let sessions = lock(&registry.inner().0);
         let session = sessions
             .get(&tab_id)
             .ok_or_else(|| format!("标签 {tab_id} 没有运行中的终端"))?;
         Arc::clone(&session.writer)
     };
-    let mut writer = writer.lock().unwrap();
+    let mut writer = lock(&writer);
     writer
         .write_all(data.as_bytes())
         .and_then(|_| writer.flush())
@@ -287,13 +352,13 @@ pub fn pty_resize(
 ) -> Result<(), String> {
     // 同 pty_input：先拿 Arc，再放注册表锁
     let master = {
-        let sessions = registry.inner().0.lock().unwrap();
+        let sessions = lock(&registry.inner().0);
         let session = sessions
             .get(&tab_id)
             .ok_or_else(|| format!("标签 {tab_id} 没有运行中的终端"))?;
         Arc::clone(&session.master)
     };
-    let resized = master.lock().unwrap().resize(PtySize {
+    let resized = lock(&master).resize(PtySize {
         rows,
         cols,
         pixel_width: 0,
@@ -308,25 +373,102 @@ pub fn pty_resize(
 #[tauri::command]
 pub fn pty_stop(registry: State<PtyRegistry>, tab_id: String) -> Result<(), String> {
     log::info!("终端主动停止 tab={tab_id}");
-    let session = registry.inner().0.lock().unwrap().remove(&tab_id);
+    let session = lock(&registry.inner().0).remove(&tab_id);
     if let Some(session) = session {
-        let _ = session.child.lock().unwrap().kill();
+        terminate_session(&session);
     }
     Ok(())
 }
 
 /// 应用退出时清掉所有 PTY 会话（见 lib.rs 的 RunEvent::Exit）。
-/// 终端里跑着的是交互式 shell，父进程退出不会带走它，必须显式杀。
+/// 终端里跑着的是交互式 shell，父进程退出不会带走它，必须显式杀；
+/// 用户在终端里起的任务（dev server / watch）是 shell 的后代，靠 Job 一并终止。
 pub fn kill_all(app: &AppHandle) {
     let registry = app.state::<PtyRegistry>();
     let drained: Vec<(String, PtySession)> = {
-        let mut guard = registry.inner().0.lock().unwrap();
+        let mut guard = lock(&registry.inner().0);
         guard.drain().collect()
     };
     if !drained.is_empty() {
         log::info!("退出清场：停止 {} 个终端会话", drained.len());
     }
     for (_, session) in drained {
-        let _ = session.child.lock().unwrap().kill();
+        terminate_session(&session);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// 起一个不依赖终端输入的执行体，返回 (会话, Job)。
+    ///
+    /// 不在测试里往 PTY 写命令：ConPTY 会先发 `ESC[6n` 光标查询并等应答，
+    /// 没有真实终端模拟器时输入不生效。这里让 shell 自己带着命令启动，
+    /// 测的是「shell 与其后代是否在同一个 Job 里」这一件事。
+    fn spawn_session(command_line: &str) -> PtySession {
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("创建测试 PTY");
+        let mut builder = CommandBuilder::new("cmd.exe");
+        builder.args(["/C", command_line]);
+        let child = pair.slave.spawn_command(builder).expect("启动测试 shell");
+        let job = attach_job(child.as_ref()).expect("测试环境应能挂入 Job");
+        // 读端必须存在：ConPTY 在没有任何读端时输出会积压在管道里
+        let mut reader = pair.master.try_clone_reader().expect("取读取端");
+        thread::spawn(move || {
+            let mut sink = [0u8; 4096];
+            while matches!(reader.read(&mut sink), Ok(n) if n > 0) {}
+        });
+        let writer = pair.master.take_writer().expect("取写入端");
+        PtySession {
+            master: Arc::new(Mutex::new(pair.master)),
+            writer: Arc::new(Mutex::new(writer)),
+            child: Arc::new(Mutex::new(child)),
+            job: Some(job),
+        }
+    }
+
+    /// 终端进程必须进入 Job：`kill()` 只杀 shell，终端里跑的 dev server 是它的
+    /// 后代，不归 Job 管就会在关标签/退出应用后继续占端口。
+    #[test]
+    fn shell_is_placed_in_its_own_job() {
+        let session = spawn_session("ping -n 30 127.0.0.1 >NUL");
+        let job = session.job.as_ref().expect("会话应持有 Job");
+        assert_eq!(
+            job.active_processes().expect("查询 Job 进程数"),
+            1,
+            "挂入后 Job 内应恰好有 shell 一个进程"
+        );
+        terminate_session(&session);
+    }
+
+    /// `terminate_session` 必须把 Job 清空：残留的作业进程意味着关标签后
+    /// 后台任务还在跑。
+    #[test]
+    fn terminate_session_empties_the_job() {
+        let session = spawn_session("ping -n 30 127.0.0.1 >NUL");
+        terminate_session(&session);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let alive = session
+                .job
+                .as_ref()
+                .and_then(|job| job.active_processes().ok())
+                .unwrap_or(0);
+            if alive == 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Job 终止后仍有 {alive} 个终端进程存活"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 }

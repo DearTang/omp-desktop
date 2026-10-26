@@ -41,9 +41,11 @@ const TIMEOUT_SEC: u64 = 15;
 const OASIS_APPID: &str = "20700";
 const OASIS_PLATFORM: &str = "web";
 
-/// 登录抓取档案 id（`auth_capture` 内置档案的键，与配额源 providerId 无关：
-/// Step Plan 登录态是全账号级的，不随供应商 id 变）
-use crate::auth_capture::STEP_PROFILE_ID as CAPTURE_PROVIDER;
+/// 登录抓取档案 id（`auth_capture` 内置档案的键）。
+///
+/// **默认档案**是 `stepfun`：存量用户已登录的那把会话就挂在它下面。
+/// 阶跃同一家第二个账号会有自己的档案（按配额源的「账号档案」字段取），
+/// 两个账号的 Step Plan 订阅额度互不相通。
 
 /* ---------- 配置解析 ---------- */
 
@@ -81,14 +83,14 @@ struct ConsoleSession {
     webid: String,
 }
 
-fn console_session(app: Option<&tauri::AppHandle>) -> Option<ConsoleSession> {
+fn console_session(app: Option<&tauri::AppHandle>, profile: &str) -> Option<ConsoleSession> {
     let app = app?;
-    let token = crate::auth_capture::read_captured_credential(app, CAPTURE_PROVIDER, "Oasis-Token")?;
+    let token = crate::auth_capture::read_captured_credential(app, profile, "Oasis-Token")?;
     let token = token.trim().to_string();
     if token.is_empty() {
         return None;
     }
-    let webid = crate::auth_capture::read_captured_credential(app, CAPTURE_PROVIDER, "Oasis-Webid")
+    let webid = crate::auth_capture::read_captured_credential(app, profile, "Oasis-Webid")
         .unwrap_or_default()
         .trim()
         .to_string();
@@ -102,7 +104,12 @@ fn console_session(app: Option<&tauri::AppHandle>) -> Option<ConsoleSession> {
 /// - `credential = accountToken`：控制台登录态 → 订阅额度（Coding/Token Plan）；
 /// - `credential = providerKey | custom`：API Key → 账户余额；
 /// - `credential = both`：两条都查，合并进同一快照（余额附在订阅额度后面）。
-pub async fn query_step(source: &QuotaSource, credential: &str, app: Option<&tauri::AppHandle>) -> Result<QuotaSnapshot, String> {
+pub async fn query_step(
+    source: &QuotaSource,
+    credential: &str,
+    profile: &str,
+    app: Option<&tauri::AppHandle>,
+) -> Result<QuotaSnapshot, String> {
     let mut snapshot = QuotaSnapshot::new(&source.provider_id, &source.provider_name);
     let endpoints = endpoints(source);
     snapshot.base_url = endpoints.api.clone();
@@ -116,7 +123,7 @@ pub async fn query_step(source: &QuotaSource, credential: &str, app: Option<&tau
     let mut console_error = String::new();
 
     if want_console {
-        match console_session(app) {
+        match console_session(app, profile) {
             Some(session) => match query_plan(&endpoints, &session).await {
                 Ok((metrics, plan_name)) => {
                     snapshot.metrics.extend(metrics);

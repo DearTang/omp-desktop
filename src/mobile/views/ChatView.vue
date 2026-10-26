@@ -1,67 +1,208 @@
 <script setup lang="ts">
 /**
- * 会话页：实时 transcript + 输入框。
+ * 会话页：实时转录 + 输入区。
  *
- * 数据全部来自 `@/services/omp/transcript` 的共享状态机（store 里那个
- * shallowRef map），渲染层只做展示与滚动，不重复实现任何帧归并逻辑。
+ * 渲染层**不再自己实现**——消息行、工具卡、任务面板、上下文面板、审批弹窗
+ * 全部直接复用桌面工作台的组件（`@/views/workbench/components/*`），于是
+ * 「电脑上看到什么，浏览器里就是什么」。帧归并仍在共享状态机
+ * `@/services/omp/transcript`（两端同一份），这里只做展示与滚动。
+ *
+ * 复用成立的前提：这些组件的数据源只有 `TranscriptState` 与纯函数聚合，
+ * 不碰 Pinia store、不碰 Tauri；Tauri 才有的三个动作（开外链 / 本地打开 /
+ * 超长输出落盘）由 `src/api/omp/web-bridge.ts` 换成浏览器替身。
  */
 import { computed, nextTick, ref, watch } from 'vue'
-import { remote } from '../store'
-import ApproveView from './ApproveView.vue'
-import { renderMarkdown, type MarkdownSegment } from '@/services/omp/markdown'
-import type { ChatMessage } from '@/services/omp/transcript'
+import { useLocale } from '@/composables/useLocale'
+import { MyButton, MyIcon, MyPopover, MySelect, MyTooltip, confirmDialog, toast } from '@/components/MyUI'
+import type { SelectOption } from '@/components/MyUI'
+import MessageRow from '@/views/workbench/components/MessageRow.vue'
+import TaskHudPanel from '@/views/workbench/components/TaskHudPanel.vue'
+import ExtensionWidgetCards from '@/views/workbench/components/ExtensionWidgetCards.vue'
+import ContextPanel from '@/views/workbench/components/ContextPanel.vue'
+import UiRequestDialog from '@/views/workbench/components/UiRequestDialog.vue'
+import SlashCommandMenu from '@/views/workbench/components/SlashCommandMenu.vue'
+import {
+  slashCommandListboxId,
+  slashCommandOptionId,
+  useSlashCommands,
+} from '@/views/workbench/components/use-slash-commands'
+import {
+  AGENT_STATE_LABEL_KEYS,
+  currentTurnTools,
+  summarizeTools,
+  type AgentRun,
+  type TerminalRun,
+} from '@/views/workbench/components/task-hud'
+import {
+  averageTokensPerSecond,
+  computeTurnSummaries,
+  findPendingPlanId,
+  formatDurationLong,
+  sumTurnDuration,
+  type TurnSummary,
+} from '@/services/omp/turn-stats'
+import { useNow } from '@/composables/useNow'
+import {
+  CHAT_MODES,
+  CHAT_MODE_META,
+  isPlanApprovalText,
+  normalizeChatMode,
+  type OmpChatMode,
+} from '@/config/ompPrompts'
 import type { OmpImageContent } from '@/api/omp/types'
-import { CHAT_MODES, stripModeDirective, stripSkillExpansion, type OmpChatMode } from '@/config/ompPrompts'
-import TaskPanel from './TaskPanel.vue'
-import { currentTurnTools, summarizeTools } from '@/views/workbench/components/task-hud'
+import { remote } from '../store'
 import { fileToMobileImage, type MobileImage } from '../utils/image'
-import { logWarn } from '@/services/logger'
 
 const props = withDefaults(defineProps<{ tab: string; showBack?: boolean }>(), { showBack: true })
 const emit = defineEmits<{ back: [] }>()
 
+const { t } = useLocale()
+
 const draft = ref('')
 const sending = ref(false)
 const scroller = ref<HTMLElement | null>(null)
+const inputRef = ref<HTMLTextAreaElement | null>(null)
+const cursorPos = ref<number | null>(null)
 /** 贴底跟随：用户上翻看历史时必须关掉，否则会被强行拽回底部 */
 const stickToBottom = ref(true)
-/** 上下文/计划面板默认收起：手机上首屏该给消息流 */
-const panelOpen = ref(false)
 
 /**
- * markdown 渲染完成信号在这里无条件读一次。
+ * 可见行数上限。
  *
- * 早先只在 segmentsFor() 里读——而 segmentsFor 是 v-for 的数据源，
- * 它返回空数组时循环体根本不执行，那次读取也就没发生，
- * 渲染 effect 从未订阅 renderTick，于是 markdown 就绪后界面永远不更新，
- * 表现为流式回复是个空气泡（不报错、不空白，只是不动）。
- *
- * 关键是要挂在 **state**（模板必读）上而不是 visible：
- * visible 一旦也依赖 renderTick，watcher 就会被自己的输出唤醒，
- * 形成 renderOne → renderTick → visible → watcher → renderOne 的死循环，
- * 表现为标签页吃满一个核。
+ * 桌面端整列渲染（电脑性能够）；同一份产物也要跑在手机浏览器里，一屏挂几百个
+ * MessageRow（每个都带 markdown 渲染 effect）会卡住首屏。store 侧历史本身按
+ * 40 条 × 10 页封顶（≈400 条），这里再收一道，只渲染最近 120 行。
+ * shortcut: 定长窗口；若要求「Web 端也能滚到会话第一条」需换成虚拟滚动。
  */
-const state = computed(() => {
-  void renderTick.value
-  return remote.sessions.get(props.tab)
+const RENDER_WINDOW = 120
+
+/** 宿主会话：桌面组件按 `TranscriptHost`（state + respondUi）消费 */
+const host = computed(() => remote.host(props.tab))
+
+const state = computed(() => remote.sessions.get(props.tab))
+const messages = computed(() => state.value?.messages ?? [])
+const status = computed(() => state.value?.status)
+const visible = computed(() => messages.value.slice(-RENDER_WINDOW))
+
+const busy = computed(() => Boolean(status.value?.streaming || status.value?.awaitingResponse))
+const live = computed(() => remote.isLive(props.tab))
+const canWrite = computed(() => remote.canWrite() && live.value)
+const title = computed(() => remote.tabs.value.find((item) => item.id === props.tab)?.title ?? t('mobile.home.title'))
+
+/* ---------- 每问小结 / 计划卡（与桌面 TranscriptPane 同一批纯函数） ---------- */
+
+const now = useNow(1000)
+const turnSummaries = computed<TurnSummary[]>(() =>
+  computeTurnSummaries(messages.value, now.value, { live: busy.value }),
+)
+const pendingPlanId = computed(() => findPendingPlanId(messages.value))
+const rows = computed(() => {
+  const byAnchor = new Map<string, TurnSummary>()
+  for (const turn of turnSummaries.value) byAnchor.set(turn.anchorId, turn)
+  const lastAnchor = turnSummaries.value.length ? turnSummaries.value[turnSummaries.value.length - 1].anchorId : ''
+  return visible.value.map((message) => ({
+    message,
+    summary: byAnchor.get(message.id) ?? null,
+    // 老轮次的工具卡默认收起，最新一轮展开：判据是「是不是最新一轮」。
+    // 按滚动位置折叠会把用户正在读的内容收走。
+    collapsedByDefault: message.role === 'assistant' && message.id !== lastAnchor,
+  }))
 })
 
-const messages = computed<ChatMessage[]>(() => state.value?.messages ?? [])
+/** 「全部展开 / 全部折叠」与「只看对话」净屏（与桌面同一组动作） */
+const forceExpanded = ref<boolean | null>(null)
+const proseOnly = ref(false)
 
-const busy = computed(() => Boolean(state.value?.status.streaming || state.value?.status.awaitingResponse))
+/* ---------- 任务面板（进程 / 终端 / 智能体） ---------- */
 
-/** 会话是否在桌面端运行中（历史会话没有 stdin，任何命令都发不出去） */
-const live = computed(() => remote.isLive(props.tab))
+const hudTools = computed(() => currentTurnTools(messages.value))
+/**
+ * 空闲判定：桌面用 `hasLiveWork`（还要看本机注册表的运行记录），Web 端没有注册表，
+ * 用状态快照四个信号近似。宁可把「已结束」判晚一点，也不能把在跑的判成已中断
+ * ——后者是用户看得见的错。
+ */
+const hudIdle = computed(() => {
+  const s = status.value
+  if (!s) return true
+  if (s.exited || s.exitCode != null) return true
+  if (s.streaming || s.awaitingResponse || s.hasPendingAsyncWork) return false
+  return !(state.value?.subagents ?? []).some((agent) => agent.status === 'running')
+})
+const hudSummary = computed(() =>
+  summarizeTools(hudTools.value, { idle: hudIdle.value, subagents: state.value?.subagents ?? [] }),
+)
 
-const canWrite = computed(() => remote.canWrite() && live.value)
+/**
+ * 详情抽屉：点面板行展开。
+ *
+ * 桌面端这块是右侧副窗口 + `get_subagent_messages` 增量拉子会话转录。本次范围只
+ * 对齐「展示」，抽屉里给的是快照已有的内容（任务描述 / 实时明细 / 输出尾窗）——
+ * 拉子会话文件需要在 Web 端再加一条 RPC 通道，属新增协议面。
+ */
+const detail = ref<{ kind: 'agent' | 'run'; id: string } | null>(null)
+const detailAgent = computed<AgentRun | null>(() =>
+  detail.value?.kind === 'agent'
+    ? hudSummary.value.agents.find((item) => item.id === detail.value?.id) ?? null
+    : null,
+)
+const detailRun = computed<TerminalRun | null>(() =>
+  detail.value?.kind === 'run'
+    ? hudSummary.value.terminal.runs.find((item) => item.id === detail.value?.id) ?? null
+    : null,
+)
+const detailTitle = computed(() => detailAgent.value?.label ?? detailRun.value?.commandFull ?? '')
+const detailStateKey = computed(() => {
+  const entry = detailAgent.value ?? detailRun.value
+  return entry ? AGENT_STATE_LABEL_KEYS[entry.state] : ''
+})
+const detailText = computed(
+  () => detailAgent.value?.output || detailAgent.value?.progress?.lastIntent || detailRun.value?.output || '',
+)
 
-const title = computed(() => remote.tabs.value.find((item) => item.id === props.tab)?.title ?? '会话')
+function elapsedOf(startedAt?: number, durationMs?: number): string {
+  if (typeof durationMs === 'number') return formatDurationLong(durationMs, t)
+  if (typeof startedAt === 'number') return formatDurationLong(Math.max(0, now.value - startedAt), t)
+  return ''
+}
 
-/* ---------- 上下文占用 / 计划任务 ---------- */
+async function stopAgent(id: string): Promise<void> {
+  const agent = hudSummary.value.agents.find((item) => item.id === id)
+  if (!agent?.subagentId || !canWrite.value) return
+  const confirmed = await confirmDialog({
+    title: t('omp.hudStopAgent'),
+    message: t('omp.hudStopAgentConfirm'),
+    type: 'warning',
+  })
+  if (!confirmed) return
+  try {
+    const cancelled = await remote.cancelSubagent(props.tab, agent.subagentId)
+    toast(cancelled ? t('omp.hudStopAgentDone') : t('omp.hudStopAgentNoop'), { type: cancelled ? 'success' : 'info' })
+    // 状态不手动改：omp 推 subagent_lifecycle 帧，补拉快照兜住竞态
+    await remote.refreshSubagents(props.tab).catch(() => undefined)
+  } catch (error) {
+    toast(`${t('omp.hudStopAgentFailed')}${error instanceof Error ? error.message : String(error)}`, { type: 'error' })
+  }
+}
 
-const status = computed(() => state.value?.status)
+async function stopTerminal(): Promise<void> {
+  if (!canWrite.value) return
+  const confirmed = await confirmDialog({
+    title: t('omp.hudStopTerminal'),
+    message: t('omp.hudStopTerminalConfirm'),
+    type: 'warning',
+  })
+  if (!confirmed) return
+  try {
+    await remote.abortBash(props.tab)
+    toast(t('omp.hudStopTerminalDone'), { type: 'success' })
+  } catch (error) {
+    toast(`${t('omp.hudStopTerminalFailed')}${error instanceof Error ? error.message : String(error)}`, { type: 'error' })
+  }
+}
 
-/** 上下文占用百分比。优先 omp 直报的 percent，其次 tokens/window 自算。 */
+/* ---------- 上下文占用 ---------- */
+
+/** 进度条口径与桌面 ContextPanel 一致：优先 omp 直报，其次 tokens / window 自算 */
 const contextPercent = computed(() => {
   const s = status.value
   if (!s) return 0
@@ -70,51 +211,59 @@ const contextPercent = computed(() => {
   }
   return Math.min(100, Math.max(0, Math.round(s.contextPercent)))
 })
-
-/** 上限为 0 表示 omp 没给窗口大小，此时不画进度条（画一条满格等于谎报溢出） */
-const contextKnown = computed(() => {
-  const s = status.value
-  return Boolean(s && s.contextWindow > 0 && s.contextTokens > 0)
-})
-
-const todos = computed(() => state.value?.todos ?? [])
-
-/* ---------- 任务面板计数：与 TaskPanel 同源聚合（总量与 idle 无关，不需近似口径） ---------- */
-const taskTools = computed(() => currentTurnTools(messages.value))
-const taskSummary = computed(() => summarizeTools(taskTools.value, {}))
-const terminalTotal = computed(() => taskSummary.value.terminal.runs.length)
-const agentTotal = computed(() => taskSummary.value.agents.length)
-const todoDone = computed(() =>
-  todos.value.reduce((sum, phase) => sum + phase.tasks.filter((task) => task.status === 'completed').length, 0),
+/** 窗口大小未知时不画进度条（画一条满格等于谎报溢出） */
+const contextKnown = computed(() =>
+  Boolean(status.value && status.value.contextWindow > 0 && status.value.contextTokens > 0),
 )
-const todoTotal = computed(() => todos.value.reduce((sum, phase) => sum + phase.tasks.length, 0))
+const contextOpen = ref(false)
+const averageSpeed = computed(() =>
+  averageTokensPerSecond(status.value?.sessionTokens.total ?? 0, sumTurnDuration(turnSummaries.value)),
+)
 
-/* ---------- 模型 / 思考等级 ---------- */
+async function toggleEngineCompaction(enabled: boolean): Promise<void> {
+  try {
+    await remote.setAutoCompaction(props.tab, enabled)
+  } catch (error) {
+    toast(t('common.actionFailed', { reason: error instanceof Error ? error.message : String(error) }), { type: 'error' })
+  }
+}
+
+/* ---------- 模型 / 思考 / 模式 ---------- */
 
 const models = computed(() => state.value?.models ?? [])
 const currentModel = computed(() => status.value?.model ?? '')
 const thinkingLevel = computed(() => status.value?.thinkingLevel ?? '')
-
-/**
- * 当前模型条目。`status.model` 是 `provider/id` 选择器（桌面端 ModelPicker 同口径），
- * 按裸 id 去比一个都匹配不上——思考等级下拉会静默退化成只显示当前值。
- */
+/** `status.model` 是 `provider/id` 选择器（与桌面 ModelPicker 同口径），按裸 id 比一个都匹配不上 */
 const currentSpec = computed(() =>
-  models.value.find(
-    (model) => (model.provider ? `${model.provider}/${model.id}` : model.id) === currentModel.value,
-  ),
+  models.value.find((model) => (model.provider ? `${model.provider}/${model.id}` : model.id) === currentModel.value),
 )
-
-/** omp 逐模型上报的思考强度清单是权威来源；拿不到时至少显示当前档 */
-const thinkingOptions = computed(() => {
-  const efforts = currentSpec.value?.thinking?.efforts ?? []
-  const levels = efforts.length ? [...efforts] : []
+const thinkingOptions = computed<string[]>(() => {
+  const levels = [...(currentSpec.value?.thinking?.efforts ?? [])]
   // 当前生效档永远可见：模型清单缺这一档时，下拉不能显示成空壳
   if (thinkingLevel.value && !levels.includes(thinkingLevel.value)) levels.unshift(thinkingLevel.value)
   return levels
 })
 
-async function chooseModel(selector: string): Promise<void> {
+const modelOptions = computed<SelectOption[]>(() =>
+  models.value.map((model) => ({
+    value: model.provider ? `${model.provider}/${model.id}` : model.id,
+    label: `${model.name || model.id}${model.provider ? ` · ${model.provider}` : ''}`,
+  })),
+)
+const thinkingSelectOptions = computed<SelectOption[]>(() =>
+  thinkingOptions.value.map((level) => ({ value: level, label: level })),
+)
+const modeOptions = computed<SelectOption[]>(() =>
+  CHAT_MODES.map((mode) => ({ value: mode, label: t(CHAT_MODE_META[mode].labelKey) })),
+)
+
+/** 当前档位：本地刚切过的优先，其次桌面端上报值；未运行会话回落默认档 edit */
+const chatMode = computed<OmpChatMode>(() => remote.modeOf(props.tab) || 'edit')
+
+// MySelect 的 update:modelValue 载荷是 unknown（桌面 ContextFilesPanel 的
+// onPickProject 同一写法），这里统一收成字符串再判空。
+async function chooseModel(value: unknown): Promise<void> {
+  const selector = String(value)
   if (!selector || selector === currentModel.value) return
   try {
     await remote.setModel(props.tab, selector)
@@ -123,7 +272,8 @@ async function chooseModel(selector: string): Promise<void> {
   }
 }
 
-async function chooseThinking(level: string): Promise<void> {
+async function chooseThinking(value: unknown): Promise<void> {
+  const level = String(value)
   if (!level || level === thinkingLevel.value) return
   try {
     await remote.setThinkingLevel(props.tab, level)
@@ -132,30 +282,47 @@ async function chooseThinking(level: string): Promise<void> {
   }
 }
 
-/* ---------- 对话模式 ---------- */
+/** 进 plan 档前记一笔原档位：批准后要把执行档位还回去（与桌面 planLinkPrevMode 同义） */
+const prevModeBeforePlan = ref<OmpChatMode | null>(null)
 
-/**
- * 当前档位。历史会话（没在跑）没有上报值，回落 `edit`（桌面端默认档），
- * 但选择器禁用——模式切换要靠桌面端改写 overlay，进程不在时改了也没有承载者。
- */
-const chatMode = computed<OmpChatMode>(() => remote.modeOf(props.tab) || 'edit')
-
-/** 档位 → 中文标签（手机页固定中文，与 index.html 的 lang 一致） */
-const MODE_LABELS: Record<OmpChatMode, string> = {
-  plan: '计划',
-  confirm: '确认',
-  edit: '自动编辑',
-  full: '完全访问',
-}
-
-async function chooseMode(value: string): Promise<void> {
-  const mode = value as OmpChatMode
-  if (!mode || mode === chatMode.value) return
+async function chooseMode(value: unknown): Promise<void> {
+  const mode = normalizeChatMode(String(value))
+  if (mode === chatMode.value) return
+  // 恢复目标取 edit 而不是 full：批准一份计划不等于授予全部权限（桌面 2026-10-17 的教训）
+  if (mode === 'plan') prevModeBeforePlan.value = chatMode.value === 'plan' ? 'edit' : chatMode.value
   try {
     await remote.setMode(props.tab, mode)
   } catch (error) {
     remote.link.detail = error instanceof Error ? error.message : String(error)
   }
+}
+
+/**
+ * 「按计划执行」：恢复进入 plan 前的档位，再下发确认消息。
+ *
+ * 与桌面 `runPlanConfirm` 同一套语义。恢复的是引擎审批档位（overlay 热生效），
+ * 模型上下文里留着的仍是 plan 档指令，所以确认消息必须强制重发新档位指令
+ * （`sendPlanApproval` 内部处理，并剔掉与执行矛盾的 plan 指令）。
+ */
+async function runPlanConfirm(): Promise<void> {
+  if (!canWrite.value || sending.value) return
+  if (status.value?.exitCode != null) return
+  const restore = prevModeBeforePlan.value ?? 'edit'
+  sending.value = true
+  stickToBottom.value = true
+  try {
+    if (chatMode.value === 'plan') await remote.setMode(props.tab, restore)
+    await remote.sendPlanApproval(props.tab, t('omp.planRun'))
+    prevModeBeforePlan.value = null
+  } catch (error) {
+    toast(t('omp.sendFailed', { error: error instanceof Error ? error.message : String(error) }), { type: 'error' })
+  } finally {
+    sending.value = false
+  }
+}
+
+function adjustPlan(): void {
+  inputRef.value?.focus()
 }
 
 /* ---------- 图片附件 ---------- */
@@ -188,144 +355,46 @@ function buildImages(): OmpImageContent[] {
   return images.value.map((image) => ({ type: 'image' as const, data: image.data, mimeType: image.mimeType }))
 }
 
-/* ---------- 斜杠命令补全 ---------- */
+/* ---------- 斜杠命令补全（复用桌面菜单与匹配逻辑） ---------- */
 
-/** 输入以 `/` 开头且没空格时给出候选；omp 上报的 name 不带前导斜杠 */
-const commandQuery = computed(() => {
-  const text = draft.value
-  if (!text.startsWith('/') || text.includes(' ')) return null
-  return text.slice(1).toLowerCase()
-})
-
-const commandMatches = computed(() => {
-  if (commandQuery.value === null) return []
-  const commands = state.value?.commands ?? []
-  const hits = commands.filter(
-    (command) =>
-      command.name.toLowerCase().startsWith(commandQuery.value!) ||
-      command.aliases.some((alias) => alias.toLowerCase().startsWith(commandQuery.value!)),
-  )
-  return hits.slice(0, 8)
-})
-
-function useCommand(name: string): void {
-  draft.value = `/${name} `
-  void remote.loadCommands(props.tab)
-}
-
-
-/* ---------- markdown 渲染 ---------- */
-
-/**
- * 渲染结果存普通 Map，另用一个计数器驱动视图更新。
- *
- * 早先用 `shallowRef<Map>` + `new Map(rendered.value)` 整体替换，看着原子，
- * 实际是读-改-写竞态：watch 回调是 async 的，流式期间会重入多次，
- * 两次都快照到同一份旧 Map，后写的把先写的条目整个盖掉。
- * 普通 Map 不会被快照，永远是最新值。
- *
- * **值里必须带文本长度**：早先只存 `MarkdownSegment[]`，用
- * `rendered.get(id)?.length === message.text.length` 判缓存命中——
- * 前者是分段数（1~5），后者是字符数（几百上千），两者恒不相等，
- * 于是每次 revision 变化都会对整段历史重跑一遍渲染调度。
- */
-const rendered = new Map<string, { length: number; segments: MarkdownSegment[] }>()
-const renderTick = ref(0)
-
-/** 只渲染最后若干条：手机上一次性渲染几百条长回复会卡住首屏 */
-const RENDER_WINDOW = 40
-
-const visible = computed(() => messages.value.slice(-RENDER_WINDOW))
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/\n/g, '<br>')
-}
-
-/**
- * 正在渲染中的消息 id → 该次渲染开始时的文本长度。
- *
- * 流式期间每一帧都会触发一次重渲染，若不加约束，这些 renderMarkdown 会
- * **并发执行并乱序完成**，最后写进 rendered 的可能是较早（较短）的那次，
- * 于是界面停在半截内容上。这里用「尾随合并」：渲染期间再来新内容只记下
- * 最新长度，等当前这次结束再补一次。
- */
-const rendering = new Map<string, number>()
-
-async function renderOne(message: ChatMessage): Promise<void> {
-  const length = message.text.length
-  if (!length) return
-  if (rendered.get(message.id)?.length === length) return
-  if (rendering.has(message.id)) {
-    rendering.set(message.id, length)
-    return
-  }
-  rendering.set(message.id, length)
-  try {
-    const segments = await renderMarkdown(message.text)
-    // 写回时用**实际渲染的**那一份文本长度，不是刚进来时的 length：
-    // await 期间内容可能又长了，写早了就让下次多跑一遍
-    rendered.set(message.id, { length: message.text.length, segments })
-    renderTick.value += 1
-  } catch (error) {
-    // 单条渲染失败退回纯文本兜底即可，不该把整页带崩
-    logWarn('remote', 'markdown 渲染失败，退回纯文本', { message: String(error) })
-  } finally {
-    const latest = rendering.get(message.id)
-    rendering.delete(message.id)
-    // 渲染期间内容又长了：补一次，拿到最新的一版
-    if (latest !== undefined && latest !== message.text.length) {
-      void renderOne(message)
-    }
-  }
-}
-
-function scheduleRender(list: ChatMessage[]): void {
-  for (const message of list) {
-    if (message.role !== 'assistant' || !message.text) continue
-    if (rendered.get(message.id)?.length === message.text.length) continue
-    void renderOne(message)
-  }
-}
-
-/**
- * 订阅 store 的 revision（每落一批帧自增），而不是 watch 消息数组。
- *
- * 前两条路都试过，都不稳：watch 消息数组只在新消息**追加**时触发，
- * applyFrame 后续就地改写 `message.text` 就不再触发；换成 computed 去追踪
- * 每条的 `.text.length` 同样会漏。把信号放到真正发生变更的 store 那一侧，
- * 组件直接 watch 它，行为才是确定的。
- *
- * 直接渲染、不做防抖合并：合并定时器会被每一帧重置，而流式帧间隔
- * （实测 120ms）小于合并窗口（200ms），定时器永远等不到触发 ——
- * 表现为回复永远停在纯文本兜底。store 侧已按 rAF 逐帧批处理，
- * 这里的触发频率天然被限住了，再加一层合并只会饿死自己。
- */
-watch(
-  () => remote.revision.value,
-  () => scheduleRender(messages.value),
-  { immediate: true },
+const commandList = computed(() => state.value?.commands ?? [])
+const {
+  matches: slashMatches,
+  matchCount: slashMatchCount,
+  index: slashIndex,
+  visible: slashVisible,
+  sub: slashSub,
+  accept: acceptSlashAt,
+  handleKeydown: slashKeydown,
+  caretAfterAccept,
+} = useSlashCommands(draft, commandList, cursorPos)
+const slashListboxId = slashCommandListboxId('remote-slash-commands')
+const slashActiveOptionId = computed(() =>
+  slashVisible.value ? slashCommandOptionId(slashListboxId, slashIndex.value) : undefined,
 )
 
-function segmentsFor(message: ChatMessage): MarkdownSegment[] {
-  if (message.role === 'assistant') {
-    // 缓存只在文本长度一致时有效：流式期间 text 一直在长，
-    // 拿着过期的 segments 显示会停在半截
-    const ready = rendered.get(message.id)
-    if (ready && ready.length === message.text.length) return ready.segments
-    // markdown 还没渲染完时先显示原文：带符号的原文只是短暂难看，
-    // 空气泡会让人以为功能坏了 —— 后者不能接受
-    return message.text ? [{ kind: 'html', html: escapeHtml(message.text) }] : []
-  }
-  // 用户与系统行是纯文本，escape 后直接用，不必拉起 markdown-it。
-  // 用户行还要剥掉模式指令前缀：它是给模型的静默设定，不是他打字的内容，
-  // 桌面端（MessageRow）也在展示层剥掉，手机端不同步的话会看到一大段
-  // 自己没写过的文字凭空冒出来。
-  const text = message.role === 'user' ? stripSkillExpansion(stripModeDirective(message.text)) : message.text
-  return text ? [{ kind: 'html', html: escapeHtml(text) }] : []
+// 补全回填后把光标放回 token 之后：v-model 回写是异步的，必须等下一帧
+watch(caretAfterAccept, (position) => {
+  if (position === null) return
+  caretAfterAccept.value = null
+  void nextTick(() => inputRef.value?.setSelectionRange(position, position))
+})
+
+/** 同步 textarea 光标：keyup/click 都会改变它，只监听 input 覆盖不到鼠标移动 */
+function syncCursor(event: Event): void {
+  const target = event.target as HTMLTextAreaElement | null
+  if (!target || typeof target.selectionStart !== 'number') return
+  cursorPos.value = target.selectionStart
+}
+
+function acceptSlash(index: number): void {
+  acceptSlashAt(index)
+}
+
+/** 上下文面板的「/命令」入口：斜杠命令原样下发（store 不拼指令前缀） */
+function runSlashCommand(command: string): void {
+  contextOpen.value = false
+  void sendText(command)
 }
 
 /* ---------- 滚动 ---------- */
@@ -345,42 +414,32 @@ async function scrollToBottom(force = false): Promise<void> {
 }
 
 /**
- * 贴底跟随要跟的是**内容高度**，不是消息条数。
- *
- * 早先 watch 的是 `messages.length`，而 applyFrame 在流式期间是就地改写
- * `message.text`（`transcript.ts` 里 push / 赋值），数组长度永不变 ——
- * 于是只有新消息追加时才滚动，几百个 text_delta 期间视图一动不动，
- * 表现为「回复永远停在第一段」。远程控制的主要用法就是看着它跑。
- *
- * 改成 watch 可见区的总字符数：流式每帧 text 都在变，这个量每次都变，
- * 而用户上翻时 stickToBottom 为 false，scrollToBottom 会自己短路。
+ * 贴底跟随跟的是**内容高度**，不是消息条数：流式期间 applyFrame 是就地改写
+ * `message.text`，数组长度不变，watch length 会让视图在几百个 delta 期间一动不动。
  */
 const contentSize = computed(() => {
   let total = 0
   for (const message of messages.value) total += message.text.length
   return total
 })
-
 watch(contentSize, () => void scrollToBottom(), { immediate: true })
 
-/* ---------- 交互 ---------- */
+/* ---------- 生命周期 ---------- */
 
 /**
- * 切换会话必须重新拉取。
- *
- * 宽屏（≥900px）下左栏常驻，`v-if="currentTab"` 从 t1 切到 t2 时一直为真，
- * **组件实例不会重建，onMounted 也不会再跑**。只靠 onMounted 的话，
- * 新会话永远不会被 openTab，sessions 里连条目都没有，界面就一直空着
- * 且没有任何恢复入口。用 watch 覆盖 immediate，切会话必走同一条路径。
+ * 切会话必须重新拉取：宽屏下左栏常驻，组件实例不重建、onMounted 不会再跑。
+ * 只靠 onMounted 的话新会话永远不会被 openTab，界面一直空着且没有恢复入口。
  */
 watch(
   () => props.tab,
   async (tab) => {
-    if (!tab) return
+    detail.value = null
+    forceExpanded.value = null
+    proseOnly.value = false
+    prevModeBeforePlan.value = null
     stickToBottom.value = true
     await remote.openTab(tab)
-    // 头部三块增强信息（模型下拉 / 上下文条 / 斜杠补全）都靠这三次拉取。
-    // 并行发起：它们互不依赖，且各自失败都只是少一块显示。
+    // 头部三块增强信息（模型下拉 / 上下文条 / 斜杠补全）互不依赖，并行发起
     void remote.loadModels(tab)
     void remote.loadStats(tab)
     void remote.loadCommands(tab)
@@ -389,13 +448,7 @@ watch(
   { immediate: true },
 )
 
-/**
- * 会话被桌面端恢复起来（历史条目 → 运行中条目）后要补拉一次。
- *
- * 打开历史会话时它还没有 stdin，那三次拉取全部失败；等 index 把它带成
- * 运行中，模型下拉与上下文条才第一次拿得到数据。不补这一次，用户会一直
- * 看着「未知模型」与空上下文条，除非退出再进来。
- */
+/** 会话被桌面端恢复起来（历史条目 → 运行中条目）后补拉一次，否则一直显示「未知模型」 */
 watch(live, (value, previous) => {
   if (!value || previous) return
   const tab = props.tab
@@ -404,22 +457,33 @@ watch(live, (value, previous) => {
   void remote.loadCommands(tab)
 })
 
-async function send(): Promise<void> {
-  const text = draft.value.trim()
-  if (!text || sending.value || !canWrite.value) return
+/* ---------- 发送 ---------- */
+
+async function sendText(text: string): Promise<void> {
+  if (!text.trim() || sending.value || !canWrite.value) return
   const payloadImages = buildImages()
   sending.value = true
-  draft.value = ''
   stickToBottom.value = true
   try {
     await remote.send(props.tab, text, payloadImages.length ? payloadImages : undefined)
     images.value = []
   } catch (error) {
-    // 发送失败要把草稿与图片还回去：清空后失败 = 用户辛苦打的内容直接消失
-    draft.value = text
-    remote.link.detail = error instanceof Error ? error.message : String(error)
+    toast(t('omp.sendFailed', { error: error instanceof Error ? error.message : String(error) }), { type: 'error' })
+    throw error
   } finally {
     sending.value = false
+  }
+}
+
+async function send(): Promise<void> {
+  const text = draft.value.trim()
+  if (!text || sending.value || !canWrite.value) return
+  draft.value = ''
+  try {
+    await sendText(text)
+  } catch {
+    // 发送失败把草稿还回去：清空后失败 = 用户辛苦打的内容直接消失
+    draft.value = text
   }
 }
 
@@ -432,179 +496,263 @@ async function abort(): Promise<void> {
   }
 }
 
-const TOOL_STATUS: Record<string, string> = {
-  running: '运行中',
-  success: '完成',
-  error: '失败',
+/**
+ * 批准后打字续跑：与点按钮同一条路径（恢复档位 + 强制重发档位指令），
+ * 只是正文用用户自己写的那句。
+ */
+async function approvePlanByTyping(text: string): Promise<void> {
+  const restore = prevModeBeforePlan.value ?? 'edit'
+  sending.value = true
+  stickToBottom.value = true
+  try {
+    await remote.setMode(props.tab, restore)
+    await remote.sendPlanApproval(props.tab, text)
+    prevModeBeforePlan.value = null
+  } catch (error) {
+    draft.value = text
+    toast(t('omp.sendFailed', { error: error instanceof Error ? error.message : String(error) }), { type: 'error' })
+  } finally {
+    sending.value = false
+  }
 }
 
 /**
- * 图片载荷 → 可显示 URL。
+ * 键盘入口：补全菜单打开时先让菜单吃掉方向键/Tab/Enter/Esc（`slashKeydown`
+ * 返回 true 即已处理），否则 Enter 发送、Shift+Enter 换行。
+ * 中文输入法合成期间的 Enter 不发送（与桌面 ComposerBar 同一道守卫）。
  *
- * 与桌面端 `image-src.ts` 的 `imageSrcOf` 同一口径，但少了 blob 分支：
- * `blob:sha256:<hash>` 指向电脑本地 blobs 目录，桌面端靠 asset protocol
- * 映射，手机端没有那个文件系统入口，只能由模板显示一句来源说明。
+ * 打字批准计划：与桌面同一判据——必须是指名批准，说「这里改成 X」是调整计划，
+ * 那种情况留在 plan 档让模型重新出计划才是对的。
  */
-function imageSrc(image: { data: string; mimeType: string }): string {
-  if (/^(data|https?):/i.test(image.data)) return image.data
-  return `data:${image.mimeType};base64,${image.data}`
+function onKeydown(event: KeyboardEvent): void {
+  if (slashKeydown(event)) return
+  if (event.isComposing || event.keyCode === 229) return
+  if (event.key !== 'Enter' || event.shiftKey) return
+  event.preventDefault()
+  const text = draft.value.trim()
+  if (!text || !canWrite.value || sending.value) return
+  if (pendingPlanId.value && chatMode.value === 'plan' && isPlanApprovalText(text)) {
+    draft.value = ''
+    void approvePlanByTyping(text)
+    return
+  }
+  void send()
 }
-
 </script>
 
 <template>
   <div class="chat">
     <header class="chat-head">
       <!-- 宽屏左栏就在旁边，返回键是多余的 -->
-      <button v-if="props.showBack" type="button" class="back" @click="emit('back')">‹ 返回</button>
+      <button v-if="props.showBack" type="button" class="back" @click="emit('back')">{{ t('mobile.chat.back') }}</button>
       <div class="chat-title">
         <span class="chat-name">{{ title }}</span>
-        <span class="head-sub">{{ currentModel || '未知模型' }}</span>
+        <span class="head-sub">{{ currentModel || t('mobile.chat.unknownModel') }}</span>
       </div>
-      <button
-        v-if="busy && canWrite"
-        type="button"
-        class="abort"
-        @click="abort"
-      >
-        停止
-      </button>
+      <MyButton v-if="busy && canWrite" size="small" variant="secondary" outline @click="abort">
+        {{ t('mobile.chat.stop') }}
+      </MyButton>
     </header>
 
     <!-- 模型 / 思考 / 模式常驻：远程控制最常见的三个动作，藏进标题栏等于没有 -->
     <div class="picker">
-      <label class="picker-label">模型</label>
-      <select
+      <label class="picker-label">{{ t('mobile.chat.model') }}</label>
+      <MySelect
         class="picker-select"
-        :value="currentModel"
+        :model-value="currentModel"
+        :options="modelOptions"
         :disabled="!canWrite"
-        @change="chooseModel(($event.target as HTMLSelectElement).value)"
-      >
-        <option
-          v-for="model in models"
-          :key="model.id"
-          :value="model.provider ? `${model.provider}/${model.id}` : model.id"
-        >
-          {{ model.name || model.id }}{{ model.provider ? ` · ${model.provider}` : '' }}
-        </option>
-        <option v-if="!models.length" :value="currentModel">{{ currentModel || '未知模型' }}</option>
-      </select>
-      <label class="picker-label">思考</label>
-      <select
+        size="small"
+        :placeholder="t('mobile.chat.unknownModel')"
+        @update:model-value="chooseModel"
+      />
+      <label class="picker-label">{{ t('mobile.chat.thinking') }}</label>
+      <MySelect
         class="picker-select"
-        :value="thinkingLevel"
+        :model-value="thinkingLevel"
+        :options="thinkingSelectOptions"
         :disabled="!canWrite"
-        @change="chooseThinking(($event.target as HTMLSelectElement).value)"
-      >
-        <option v-for="level in thinkingOptions" :key="level" :value="level">{{ level }}</option>
-        <option v-if="!thinkingOptions.length" :value="thinkingLevel">{{ thinkingLevel || '不支持' }}</option>
-      </select>
-      <label class="picker-label">模式</label>
-      <select
+        size="small"
+        :placeholder="t('mobile.chat.unsupported')"
+        @update:model-value="chooseThinking"
+      />
+      <label class="picker-label">{{ t('mobile.chat.modeLabel') }}</label>
+      <MySelect
         class="picker-select"
-        :value="chatMode"
+        :model-value="chatMode"
+        :options="modeOptions"
         :disabled="!canWrite"
-        @change="chooseMode(($event.target as HTMLSelectElement).value)"
-      >
-        <option v-for="mode in CHAT_MODES" :key="mode" :value="mode">
-          {{ MODE_LABELS[mode] }}
-        </option>
-      </select>
+        size="small"
+        @update:model-value="chooseMode"
+      />
     </div>
 
-    <!-- 上下文占用 + 计划任务：同一行点开，节省手机纵向空间 -->
+    <!-- 状态条：上下文占用 + 展开控制 + 净屏（与桌面 TranscriptPane 同一组动作） -->
     <div class="status-strip">
-      <button type="button" class="strip-btn" @click="panelOpen = !panelOpen">
-        <span v-if="contextKnown" class="ctx">
-          <span class="ctx-bar">
-            <span class="ctx-fill" :class="{ warn: contextPercent >= 90 }" :style="{ width: `${contextPercent}%` }" />
-          </span>
-          <span class="ctx-text">上下文 {{ contextPercent }}%</span>
-        </span>
-        <span v-else class="ctx-text">上下文未知</span>
-        <span v-if="todoTotal" class="todo-count">计划 {{ todoDone }}/{{ todoTotal }}</span>
-        <span v-if="terminalTotal" class="todo-count">终端 {{ terminalTotal }}</span>
-        <span v-if="agentTotal" class="todo-count">智能体 {{ agentTotal }}</span>
-        <span class="strip-arrow" :class="{ open: panelOpen }">▾</span>
-      </button>
-    </div>
-
-    <div v-if="panelOpen && (todoTotal || terminalTotal || agentTotal)" class="todos">
-      <TaskPanel :tab="props.tab" />
-    </div>
-
-    <div ref="scroller" class="stream" @scroll.passive="onScroll">
-      <div v-if="!messages.length" class="empty">还没有消息。</div>
-
-      <article
-        v-for="message in visible"
-        :key="message.id"
-        class="msg"
-        :class="[message.role, { streaming: message.streaming }]"
+      <MyPopover
+        v-model="contextOpen"
+        trigger="click"
+        placement="bottom-start"
+        :width="320"
+        :show-arrow="false"
+        popper-class="remote-context-popper"
       >
-        <p v-if="message.role === 'system' || message.role === 'command'" class="line plain">
-          {{ message.text }}
-        </p>
-
-        <template v-else>
-          <div class="bubble">
-            <!-- 图片：data: / 纯 base64 直出；blob:sha256 引用指向电脑本地 blobs 目录，
-                 手机端没有它的文件系统权限，只能说明来源（桌面端的 asset protocol 映射在此不可用） -->
-            <span v-for="(image, imageIndex) in message.images ?? []" :key="imageIndex" class="img">
-              <img
-                v-if="!image.data.startsWith('blob:')"
-                :src="imageSrc(image)"
-                :alt="image.mimeType"
-                loading="lazy"
-              />
-              <span v-else class="img-missing">图片已存到电脑本地，手机端无法显示</span>
+        <template #reference>
+          <button type="button" class="strip-btn">
+            <span v-if="contextKnown" class="ctx">
+              <span class="ctx-bar">
+                <span
+                  class="ctx-fill"
+                  :class="{ warn: contextPercent >= 90 }"
+                  :style="{ width: `${contextPercent}%` }"
+                />
+              </span>
+              <span class="ctx-text">{{ t('mobile.chat.context', { n: contextPercent }) }}</span>
             </span>
-            <template v-for="(segment, index) in segmentsFor(message)" :key="index">
-              <pre v-if="segment.kind === 'code'" class="code"><code>{{ segment.code }}</code></pre>
-              <!-- eslint-disable-next-line vue/no-v-html -->
-              <div v-else class="rich" v-html="segment.html" />
-            </template>
-            <span v-if="message.streaming" class="caret" />
-          </div>
-
-          <details v-for="tool in message.tools" :key="tool.id" class="tool">
-            <summary>
-              <span class="tool-name">{{ tool.name }}</span>
-              <span class="tool-status" :class="tool.status">{{ TOOL_STATUS[tool.status] ?? '未知' }}</span>
-            </summary>
-            <pre class="tool-body">{{ tool.argsText || tool.output }}</pre>
-          </details>
+            <span v-else class="ctx-text">{{ t('mobile.chat.contextUnknown') }}</span>
+            <MyIcon :name="contextOpen ? 'ArrowUp' : 'ArrowDown'" class="strip-caret" />
+          </button>
         </template>
-      </article>
+        <ContextPanel
+          v-if="status"
+          :status="status"
+          :avg-speed="averageSpeed"
+          :now-speed="status.tokensPerSecond ?? 0"
+          @run-slash="runSlashCommand"
+          @toggle-engine-compaction="toggleEngineCompaction"
+        />
+      </MyPopover>
+      <span class="strip-flex" />
+      <MyTooltip :content="t(forceExpanded === false ? 'omp.expandAllBlocks' : 'omp.collapseAllBlocks')" placement="top">
+        <button
+          type="button"
+          class="strip-icon"
+          :class="{ 'is-on': forceExpanded === false }"
+          :aria-label="t(forceExpanded === false ? 'omp.expandAllBlocks' : 'omp.collapseAllBlocks')"
+          @click="forceExpanded = forceExpanded === false ? true : false"
+        >
+          <MyIcon :name="forceExpanded === false ? 'ArrowDown' : 'ArrowUp'" />
+        </button>
+      </MyTooltip>
+      <MyTooltip :content="t(proseOnly ? 'omp.proseOnlyOff' : 'omp.proseOnlyOn')" placement="top">
+        <button
+          type="button"
+          class="strip-icon"
+          :class="{ 'is-on': proseOnly }"
+          :aria-label="t(proseOnly ? 'omp.proseOnlyOff' : 'omp.proseOnlyOn')"
+          @click="proseOnly = !proseOnly"
+        >
+          <MyIcon :name="proseOnly ? 'View' : 'Hide'" />
+        </button>
+      </MyTooltip>
     </div>
 
-    <!-- 审批面板贴在输入区上方：它是阻塞态，位置必须固定而不是混在消息流里 -->
-    <ApproveView :tab="props.tab" />
+    <!-- 扩展状态卡（setStatus / setWidget）：插件在说话就有地方看 -->
+    <ExtensionWidgetCards :statuses="state?.extStatuses ?? []" :widgets="state?.extWidgets ?? []" />
+
+    <div class="stream-wrap">
+      <div ref="scroller" class="stream" @scroll.passive="onScroll">
+        <p v-if="!messages.length" class="empty">{{ t('mobile.chat.empty') }}</p>
+
+        <!-- 行渲染复用桌面 MessageRow：思考折叠、工具卡分组、计划卡、每问小结
+             都在它内部，两端口径因此不可能漂移。
+             key 带会话身份：历史消息 id 由 mergeHistoryPage 合成 `hist-<序号>`，
+             两个会话必然重名，只按 id 做 key 会跨会话复用行实例。 -->
+        <MessageRow
+          v-for="row in rows"
+          :key="`${props.tab}:${row.message.id}`"
+          :message="row.message"
+          :summary="row.summary"
+          :busy="busy"
+          :pending-plan-id="pendingPlanId"
+          :force-expanded="forceExpanded"
+          :collapsed-by-default="row.collapsedByDefault"
+          :hide-tools="proseOnly"
+          @plan-run="runPlanConfirm"
+          @plan-adjust="adjustPlan"
+        />
+
+        <!-- 提问已发出、omp 还没有任何回应：给「思考中」占位，否则看不出任务在不在跑 -->
+        <div v-if="status?.awaitingResponse && !status?.exited" class="pending-row">
+          <MyIcon name="Loading" class="pending-icon" />
+          <span>{{ t('omp.thinkingPending') }}</span>
+        </div>
+      </div>
+
+      <!-- 任务面板：进程 / 终端 / 智能体（桌面对话窗右上角那一块）。
+           宽屏贴右上浮层（与桌面 session-hud-rail 同位置）；窄屏随流滚动，
+           否则浮层会盖住消息流——手机上消息流才是主体。 -->
+      <div class="hud-rail">
+        <TaskHudPanel
+          :tab-id="props.tab"
+          :phases="state?.todos ?? []"
+          :tools="hudTools"
+          :subagents="state?.subagents ?? []"
+          :idle="hudIdle"
+          :active-agent-id="detail?.kind === 'agent' ? detail.id : null"
+          :active-run-id="detail?.kind === 'run' ? detail.id : null"
+          @select-agent="(id: string) => (detail = { kind: 'agent', id })"
+          @select-run="(id: string) => (detail = { kind: 'run', id })"
+          @stop-agent="stopAgent"
+          @stop-terminal="stopTerminal"
+        />
+      </div>
+
+      <!-- 详情抽屉：点面板行开，只给快照已有的内容（见脚本注释） -->
+      <aside v-if="detailAgent || detailRun" class="detail">
+        <header class="detail-head">
+          <span class="detail-title">{{ detailTitle }}</span>
+          <span v-if="detailStateKey" class="detail-state">{{ t(detailStateKey) }}</span>
+          <span class="detail-time">
+            {{
+              elapsedOf(
+                detailAgent?.startedAt ?? detailRun?.startedAt,
+                detailAgent?.durationMs ?? detailRun?.durationMs,
+              )
+            }}
+          </span>
+          <button type="button" class="detail-close" :aria-label="t('common.close')" @click="detail = null">
+            <MyIcon name="Close" />
+          </button>
+        </header>
+        <p v-if="detailAgent?.prompt" class="detail-prompt">{{ detailAgent.prompt }}</p>
+        <pre class="detail-body">{{ detailText || t('mobile.code.noOutput') }}</pre>
+      </aside>
+    </div>
+
+    <!-- 审批 / ask / 选择 / 输入：桌面同一个弹窗，阻塞态位置固定 -->
+    <UiRequestDialog :session="host" />
 
     <footer class="composer">
       <p v-if="!canWrite" class="readonly">
-        {{ live ? '当前链接是只读的，无法发送消息。' : '会话未在电脑上运行：已请求电脑端恢复，稍候即可发送。' }}
+        {{ live ? t('mobile.approve.readOnly') : t('mobile.chat.waitResume') }}
       </p>
       <!-- 待发送图片：缩略图 + 单张删除；发送成功才清空 -->
       <div v-if="images.length" class="composer-images">
         <span v-for="image in images" :key="image.id" class="image-chip">
           <img :src="image.preview" :alt="image.name" />
-          <button type="button" class="image-remove" :aria-label="`移除 ${image.name}`" @click="removeImage(image.id)">
+          <button
+            type="button"
+            class="image-remove"
+            :aria-label="t('mobile.chat.removeImage', { name: image.name })"
+            @click="removeImage(image.id)"
+          >
             ×
           </button>
         </span>
       </div>
-      <!-- 斜杠命令补全：只在 `/` 开头且没空格时出现 -->
-      <ul v-if="commandMatches.length" class="cmds">
-        <li v-for="command in commandMatches" :key="command.name">
-          <button type="button" class="cmd" @click="useCommand(command.name)">
-            <span class="cmd-name">/{{ command.name }}</span>
-            <span v-if="command.description" class="cmd-desc">{{ command.description }}</span>
-          </button>
-        </li>
-      </ul>
+      <SlashCommandMenu
+        v-if="slashVisible"
+        :commands="slashMatches"
+        :active-index="slashIndex"
+        :total="slashMatchCount"
+        :sub="slashSub"
+        :id="slashListboxId"
+        :aria-label="t('mobile.chat.inputPlaceholder')"
+        @accept="acceptSlash"
+        @hover="slashIndex = $event"
+      />
       <div class="composer-row">
-        <!-- 附件入口：accept=image/* 让手机直接给相册/拍照选择器 -->
         <input
           ref="fileInput"
           type="file"
@@ -613,32 +761,52 @@ function imageSrc(image: { data: string; mimeType: string }): string {
           class="file-input"
           @change="addImageFiles(($event.target as HTMLInputElement).files)"
         />
-        <button
-          type="button"
-          class="attach"
-          :disabled="!canWrite || imageBusy"
-          :aria-label="imageBusy ? '处理图片中' : '添加图片'"
-          @click="fileInput?.click()"
-        >
-          {{ imageBusy ? '…' : '＋图' }}
-        </button>
+        <MyTooltip :content="imageBusy ? t('mobile.chat.processingImage') : t('mobile.chat.addImage')" placement="top">
+          <button
+            type="button"
+            class="attach"
+            :disabled="!canWrite || imageBusy"
+            :aria-label="imageBusy ? t('mobile.chat.processingImage') : t('mobile.chat.addImage')"
+            @click="fileInput?.click()"
+          >
+            <MyIcon name="Picture" />
+          </button>
+        </MyTooltip>
         <textarea
+          ref="inputRef"
           v-model="draft"
           class="input"
           rows="1"
-          :placeholder="canWrite ? '输入消息…（/ 开头是命令）' : '只读模式'"
+          :placeholder="canWrite ? t('mobile.chat.inputPlaceholder') : t('mobile.chat.readOnlyPlaceholder')"
           :disabled="!canWrite"
-          @keydown.enter.exact.prevent="send"
+          :aria-label="t('mobile.chat.inputPlaceholder')"
+          role="combobox"
+          :aria-expanded="slashVisible"
+          :aria-controls="slashListboxId"
+          :aria-activedescendant="slashActiveOptionId"
+          @keydown="onKeydown"
+          @keyup="syncCursor"
+          @click="syncCursor"
         />
-        <button
-          v-if="!busy"
-          type="button"
-          class="send"
+        <MyButton
+          v-if="busy"
+          size="small"
+          variant="secondary"
+          outline
+          :disabled="!canWrite"
+          @click="abort"
+        >
+          {{ t('mobile.chat.stop') }}
+        </MyButton>
+        <MyButton
+          v-else
+          size="small"
+          variant="primary"
           :disabled="!canWrite || !draft.trim() || sending"
           @click="send"
         >
-          发送
-        </button>
+          {{ t('mobile.chat.send') }}
+        </MyButton>
       </div>
     </footer>
   </div>
@@ -648,143 +816,128 @@ function imageSrc(image: { data: string; mimeType: string }): string {
 .chat {
   display: flex;
   flex-direction: column;
-  flex: 1;
+  height: 100%;
   min-height: 0;
-  /* 宽屏限宽居中：整屏铺满的文本行太长，读起来眼睛要横跨整个显示器。
-     手机窄屏下 max-width 不生效，行为与之前一致。 */
-  max-width: 920px;
-  width: 100%;
-  margin: 0 auto;
+  background: var(--bg-base);
+  color: var(--text-primary);
 }
 
 .chat-head {
-  flex: none;
   display: flex;
   align-items: center;
   gap: $space-2;
   padding: $space-2 $space-3;
-  /* env(safe-area-inset-top)：刘海屏否则顶栏被遮 */
-  padding-top: calc(#{$space-2} + env(safe-area-inset-top));
   border-bottom: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
+  flex-shrink: 0;
 }
 
 .back {
-  flex: none;
-  padding: 0;
   border: 0;
   background: none;
   color: var(--accent);
-  font: inherit;
-  font-size: $fs-md;
+  font-size: $fs-sm;
   cursor: pointer;
+  padding: $space-1;
 }
 
 .chat-title {
-  flex: 1;
   min-width: 0;
+  flex: 1;
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
-  gap: 1px;
+  gap: 2px;
 }
 
 .chat-name {
-  max-width: 100%;
+  font-size: $fs-sm;
+  font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-weight: 500;
 }
 
 .head-sub {
-  max-width: 100%;
-  color: var(--text-tertiary);
   font-size: $fs-xs;
-  font-weight: 400;
+  color: var(--text-tertiary);
+  font-family: $font-mono;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.abort {
-  flex: none;
-  padding: $space-1 $space-3;
-  border: 1px solid var(--border-base);
-  border-radius: $radius-sm;
-  background: transparent;
-  color: var(--danger);
-  font: inherit;
-  font-size: $fs-sm;
-  cursor: pointer;
-}
-
-/* 模型/思考/模式：标签列 + 控件列，三行等高；窄屏也不挤 */
 .picker {
-  flex: none;
-  display: grid;
-  grid-template-columns: auto 1fr;
-  gap: $space-1 $space-2;
+  display: flex;
   align-items: center;
-  padding: $space-2 $space-3;
+  gap: $space-1;
+  padding: $space-1 $space-3;
   border-bottom: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
+  flex-wrap: wrap;
+  flex-shrink: 0;
 }
 
 .picker-label {
-  color: var(--text-tertiary);
   font-size: $fs-xs;
+  color: var(--text-tertiary);
 }
 
 .picker-select {
-  min-width: 0;
-  min-height: 32px;
-  padding: 0 $space-2;
-  border: 1px solid var(--border-base);
-  border-radius: $radius-sm;
-  background: var(--bg-base);
-  color: var(--text-primary);
-  font: inherit;
-  font-size: $fs-sm;
+  width: 116px;
+
+  @media (min-width: 900px) {
+    width: 170px;
+  }
 }
 
-/* 上下文条 + 计划计数挤在一行：手机上每多一行就少两行消息 */
 .status-strip {
-  flex: none;
-  padding: 0 $space-3;
-  border-bottom: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
-}
-
-.strip-btn {
   display: flex;
   align-items: center;
   gap: $space-2;
-  width: 100%;
-  min-height: 30px;
-  padding: 0;
+  padding: $space-1 $space-3;
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.strip-btn,
+.strip-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: $space-1;
   border: 0;
+  border-radius: $radius-sm;
   background: none;
-  color: var(--text-tertiary);
-  font: inherit;
+  color: var(--text-secondary);
   font-size: $fs-xs;
   cursor: pointer;
+  padding: 2px $space-1;
+
+  &:hover {
+    background: var(--bg-elevated);
+  }
+
+  &.is-on {
+    color: var(--accent);
+  }
+}
+
+.strip-flex {
+  flex: 1;
+}
+
+.strip-caret {
+  font-size: $fs-xs;
 }
 
 .ctx {
-  flex: 1;
-  min-width: 0;
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: $space-2;
+  gap: $space-1;
 }
 
 .ctx-bar {
-  flex: 1;
-  max-width: 120px;
+  width: 46px;
   height: 4px;
-  border-radius: $radius-full;
-  background: var(--bg-overlay);
+  border-radius: 2px;
+  background: var(--bg-elevated);
   overflow: hidden;
 }
 
@@ -794,305 +947,179 @@ function imageSrc(image: { data: string; mimeType: string }): string {
   background: var(--accent);
 
   &.warn {
-    background: var(--danger);
+    background: var(--warning);
   }
 }
 
-.todo-count {
-  flex: none;
-}
-
-.strip-arrow {
-  flex: none;
-  display: inline-block;
-  transform: rotate(-90deg);
-
-  &.open {
-    transform: none;
-  }
-}
-
-.todos {
-  flex: none;
-  max-height: 30vh;
-  overflow-y: auto;
-  padding: $space-2 $space-3;
-  border-bottom: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
-}
-
-/* 图片：限高避免一张竖图吃掉整屏；blob: 引用取不到原件，只给一行说明 */
-.img {
-  display: block;
-  margin-bottom: $space-2;
-
-  img {
-    display: block;
-    max-width: 100%;
-    max-height: 320px;
-    border-radius: $radius-md;
-  }
-}
-
-.img-missing {
-  color: var(--text-tertiary);
+.ctx-text {
   font-size: $fs-xs;
-}
-
-/* 斜杠命令补全：贴在输入框上方，最多多 8 条 */
-.cmds {
-  margin: 0 0 $space-2;
-  padding: 0;
-  list-style: none;
-  max-height: 160px;
-  overflow-y: auto;
-  border: 1px solid var(--border-subtle);
-  border-radius: $radius-md;
-  background: var(--bg-base);
-}
-
-.cmd {
-  display: flex;
-  align-items: baseline;
-  gap: $space-2;
-  width: 100%;
-  padding: $space-2 $space-3;
-  border: 0;
-  background: none;
-  color: inherit;
-  font: inherit;
-  font-size: $fs-sm;
-  text-align: left;
-  cursor: pointer;
-
-  &:active {
-    background: var(--bg-elevated);
-  }
-}
-
-.cmd-name {
-  flex: none;
   font-family: $font-mono;
+  color: var(--text-secondary);
+}
+
+.stream-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+.stream {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: $space-2;
+  padding: $space-3;
+  overscroll-behavior: contain;
+}
+
+.empty {
+  margin: $space-6 0;
+  text-align: center;
+  color: var(--text-tertiary);
+  font-size: $fs-sm;
+}
+
+.pending-row {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  align-self: flex-start;
+  padding: $space-2 $space-3;
+  border-radius: $radius-md;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: $fs-sm;
+}
+
+.pending-icon {
   color: var(--accent);
 }
 
-.cmd-desc {
+.hud-rail {
+  display: none;
+
+  @media (min-width: 900px) {
+    display: block;
+    position: absolute;
+    top: $space-2;
+    right: $space-2;
+    width: min(320px, 40%);
+    max-height: calc(100% - #{$space-4});
+    overflow-y: auto;
+    z-index: 3;
+  }
+}
+
+.detail {
+  position: absolute;
+  inset: auto 0 0 0;
+  max-height: 55%;
+  display: flex;
+  flex-direction: column;
+  gap: $space-1;
+  padding: $space-2 $space-3;
+  background: var(--bg-surface);
+  border-top: 1px solid var(--border-base);
+  z-index: 4;
+
+  @media (min-width: 900px) {
+    inset: 0 0 0 auto;
+    width: min(420px, 60%);
+    max-height: 100%;
+    border-top: 0;
+    border-left: 1px solid var(--border-base);
+  }
+}
+
+.detail-head {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  flex-shrink: 0;
+}
+
+.detail-title {
   flex: 1;
   min-width: 0;
-  color: var(--text-tertiary);
-  font-size: $fs-xs;
+  font-size: $fs-sm;
+  font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.stream {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
-  padding: $space-3;
-}
-
-.msg {
-  margin-bottom: $space-4;
-}
-
-.line.plain {
-  margin: 0;
+.detail-state,
+.detail-time {
+  font-size: $fs-xs;
   color: var(--text-tertiary);
-  font-size: $fs-sm;
-  white-space: pre-wrap;
-}
-
-.bubble {
-  padding: $space-3;
-  border-radius: $radius-lg;
-  background: var(--bg-surface);
-  font-size: $fs-md;
-  line-height: 1.7;
-  word-break: break-word;
-}
-
-.msg.user .bubble {
-  background: var(--accent-subtle);
-}
-
-/*
- * 打字光标用静态方块，不做闪烁动画。
- * 无限 CSS 动画会强制合成器按 60fps 持续出帧——本项目实测过桌面端空闲 29% CPU
- * 就是被一个无限动画拖上来的（见性能记录）。光标闪烁的收益远小于这个代价，
- * 真要提示「在输出」，让下面那个 dot 元素常驻就够了。
- */
-.caret {
-  display: inline-block;
-  width: 7px;
-  height: 1em;
-  margin-left: 2px;
-  vertical-align: text-bottom;
-  background: var(--accent);
-}
-
-.rich :deep(p) {
-  margin: 0 0 $space-2;
-}
-
-.rich :deep(p:last-child) {
-  margin-bottom: 0;
-}
-
-.rich :deep(ul),
-.rich :deep(ol) {
-  margin: $space-2 0;
-  padding-left: $space-5;
-}
-
-.rich :deep(h1),
-.rich :deep(h2),
-.rich :deep(h3) {
-  margin: $space-3 0 $space-2;
-  font-size: $fs-lg;
-}
-
-.rich :deep(a) {
-  color: var(--accent);
-}
-
-.code {
-  margin: $space-2 0;
-  padding: $space-2 $space-3;
-  border-radius: $radius-md;
-  background: var(--bg-base);
-  color: var(--text-secondary);
   font-family: $font-mono;
-  font-size: $fs-xs;
-  line-height: 1.6;
-  overflow-x: auto;
 }
 
-.tool {
-  margin-top: $space-2;
-  border: 1px solid var(--border-subtle);
-  border-radius: $radius-md;
-  font-size: $fs-xs;
-}
-
-.tool summary {
-  display: flex;
-  align-items: center;
-  gap: $space-2;
-  padding: $space-2 $space-3;
+.detail-close {
+  border: 0;
+  background: none;
+  color: var(--text-tertiary);
   cursor: pointer;
-  list-style: none;
-
-  &::-webkit-details-marker {
-    display: none;
-  }
+  padding: $space-1;
+  display: inline-flex;
 }
 
-.tool-name {
-  flex: 1;
-  font-family: $font-mono;
-  color: var(--text-secondary);
-}
-
-.tool-status {
-  color: var(--text-tertiary);
-
-  &.running {
-    color: var(--accent);
-  }
-
-  &.error {
-    color: var(--danger);
-  }
-
-  &.success {
-    color: var(--success);
-  }
-}
-
-.tool-body {
+.detail-prompt {
   margin: 0;
-  padding: $space-2 $space-3;
-  border-top: 1px solid var(--border-subtle);
-  color: var(--text-tertiary);
+  font-size: $fs-xs;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.detail-body {
+  margin: 0;
+  flex: 1;
+  overflow: auto;
   font-family: $font-mono;
   font-size: $fs-xs;
+  line-height: 1.55;
+  color: var(--text-primary);
   white-space: pre-wrap;
-  word-break: break-all;
-  max-height: 240px;
-  overflow: auto;
+  overflow-wrap: anywhere;
 }
 
 .composer {
-  flex: none;
-  padding: $space-2 $space-3;
-  padding-bottom: calc(#{$space-2} + env(safe-area-inset-bottom));
+  display: flex;
+  flex-direction: column;
+  gap: $space-1;
+  padding: $space-2 $space-3 calc(#{$space-2} + env(safe-area-inset-bottom, 0px));
   border-top: 1px solid var(--border-subtle);
   background: var(--bg-surface);
+  position: relative;
 }
 
 .readonly {
-  margin: 0 0 $space-2;
-  color: var(--warning);
+  margin: 0;
   font-size: $fs-xs;
+  color: var(--warning);
 }
 
-.composer-row {
-  display: flex;
-  align-items: flex-end;
-  gap: $space-2;
-}
-
-/* 原生 file input 只做触发源：display:none 会让部分安卓 WebView 的
-   click() 失效，改成视觉上收起但仍可点击 */
-.file-input {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  opacity: 0;
-  pointer-events: none;
-}
-
-.attach {
-  flex: none;
-  min-height: 40px;
-  padding: 0 $space-3;
-  border: 1px solid var(--border-base);
-  border-radius: $radius-md;
-  background: var(--bg-base);
-  color: var(--text-secondary);
-  font: inherit;
-  font-size: $fs-sm;
-  cursor: pointer;
-
-  &:disabled {
-    opacity: 0.4;
-    cursor: default;
-  }
-}
-
-/* 待发送图片：横排缩略图，超出可横向滚动 */
 .composer-images {
   display: flex;
-  gap: $space-2;
-  margin-bottom: $space-2;
-  overflow-x: auto;
-  -webkit-overflow-scrolling: touch;
+  gap: $space-1;
+  flex-wrap: wrap;
 }
 
 .image-chip {
   position: relative;
-  flex: none;
+  display: inline-block;
 
   img {
-    display: block;
-    width: 64px;
-    height: 64px;
+    width: 52px;
+    height: 52px;
     object-fit: cover;
-    border-radius: $radius-md;
-    border: 1px solid var(--border-subtle);
+    border-radius: $radius-sm;
+    border: 1px solid var(--border-base);
   }
 }
 
@@ -1100,64 +1127,58 @@ function imageSrc(image: { data: string; mimeType: string }): string {
   position: absolute;
   top: -6px;
   right: -6px;
-  width: 20px;
-  height: 20px;
-  padding: 0;
-  border: 0;
+  width: 18px;
+  height: 18px;
+  line-height: 16px;
   border-radius: 50%;
-  background: var(--bg-overlay);
-  color: var(--text-primary);
-  font-size: $fs-xs;
-  line-height: 20px;
+  border: 0;
+  background: var(--danger);
+  color: var(--bg-base);
   cursor: pointer;
+  font-size: $fs-xs;
+}
+
+.composer-row {
+  display: flex;
+  align-items: flex-end;
+  gap: $space-1;
+}
+
+.file-input {
+  display: none;
+}
+
+.attach {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: $radius-sm;
+  border: 1px solid var(--border-base);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+
+  &:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
 }
 
 .input {
   flex: 1;
-  min-height: 40px;
-  max-height: 140px;
-  padding: $space-2 $space-3;
+  min-width: 0;
+  resize: none;
+  border-radius: $radius-sm;
   border: 1px solid var(--border-base);
-  border-radius: $radius-md;
   background: var(--bg-base);
   color: var(--text-primary);
-  font: inherit;
-  /* iOS 上字号 <16px 会触发聚焦时自动放大页面 */
-  font-size: 16px;
-  resize: none;
-
-  &:focus {
-    outline: none;
-    border-color: var(--accent);
-  }
-
-  &:disabled {
-    color: var(--text-disabled);
-  }
-}
-
-.send {
-  flex: none;
-  min-height: 40px;
-  padding: 0 $space-4;
-  border: 0;
-  border-radius: $radius-md;
-  background: var(--accent);
-  color: var(--accent-fg);
-  font: inherit;
   font-size: $fs-sm;
-  cursor: pointer;
-
-  &:disabled {
-    opacity: 0.4;
-    cursor: default;
-  }
-}
-
-.empty {
-  padding: $space-10 0;
-  color: var(--text-tertiary);
-  font-size: $fs-sm;
-  text-align: center;
+  font-family: inherit;
+  line-height: 1.5;
+  padding: $space-2;
+  max-height: 160px;
 }
 </style>

@@ -25,7 +25,7 @@ pnpm install && pnpm check
 
 ```bash
 # 发布 tag 提交已校验的 dist/myui-lib.* 与声明文件
-pnpm add myui@git+https://gitee.com/argustang/my-ui.git#v1.5.1
+pnpm add myui@git+https://gitee.com/argustang/my-ui.git#v1.5.2
 ```
 
 或 `package.json`：
@@ -33,7 +33,7 @@ pnpm add myui@git+https://gitee.com/argustang/my-ui.git#v1.5.1
 ```json
 {
   "dependencies": {
-    "myui": "git+https://gitee.com/argustang/my-ui.git#v1.5.1"
+    "myui": "git+https://gitee.com/argustang/my-ui.git#v1.5.2"
   }
 }
 ```

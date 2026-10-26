@@ -49,7 +49,6 @@ const PAGE_SIZE: u32 = 20;
 /// 抓取时按它找、下游取用时也按它取，两边各写一份字面量必然漂移。
 use crate::auth_capture::{
     KEY_MINIMAX_ACCESS_TOKEN as KEY_ACCESS_TOKEN, KEY_MINIMAX_SESSION_COOKIE as KEY_SESSION_COOKIE,
-    MINIMAX_PROFILE_ID as CAPTURE_PROVIDER,
 };
 
 /* ---------- 协议 ---------- */
@@ -116,20 +115,28 @@ pub struct MinimaxCredentials {
 /// `withCredentials`、产物里 `Bearer` 出现 0 次。原先「缺 access_token 就报错」
 /// 等于把「Cookie 已就位」误判成「未登录」，于是永远提示用户重新登录，
 /// 而重登后仍可能还是没有它。
-pub fn load_credentials(app: &tauri::AppHandle) -> Result<MinimaxCredentials, String> {
-    let access = crate::auth_capture::read_captured_credential(app, CAPTURE_PROVIDER, KEY_ACCESS_TOKEN);
-    let cookie = crate::auth_capture::read_captured_credential(app, CAPTURE_PROVIDER, KEY_SESSION_COOKIE);
+///
+/// **按供应商取**（2026-10-26 改）：控制台会话天然是账号级的，同一家第二个
+/// 账号要能各自登录、各自看券，就必须按 provider id 取凭据——写死单一档案
+/// 会让两个供应商共用同一把会话，券与积分互相串味。
+pub fn load_credentials(
+    app: &tauri::AppHandle,
+    provider_id: &str,
+) -> Result<MinimaxCredentials, String> {
+    let id = provider_id.trim();
+    let access = crate::auth_capture::read_captured_credential(app, id, KEY_ACCESS_TOKEN);
+    let cookie = crate::auth_capture::read_captured_credential(app, id, KEY_SESSION_COOKIE);
     match (access, cookie) {
         (access_token, Some(session_cookie)) => Ok(MinimaxCredentials {
             access_token: access_token.unwrap_or_default(),
             session_cookie,
         }),
-        (Some(_), None) => {
-            Err("登录信息不完整：缺少会话凭据（_token Cookie）。请重新登录 MiniMax 账号。".into())
-        }
-        (None, None) => {
-            Err("尚未获取 MiniMax 登录信息，请先登录 MiniMax 账号（积分与重置券只在控制台登录态下可见）".into())
-        }
+        (Some(_), None) => Err(format!(
+            "登录信息不完整：缺少会话凭据（_token Cookie）。请重新登录 {id} 的 MiniMax 账号。"
+        )),
+        (None, None) => Err(format!(
+            "尚未获取 {id} 的 MiniMax 登录信息，请先登录该账号（积分与重置券只在控制台登录态下可见）"
+        )),
     }
 }
 
@@ -269,8 +276,13 @@ fn read_cards(body: &Value, now_ms: i64) -> (Vec<ResetCard>, i64) {
 }
 
 /// 读一次可用重置券。
-pub async fn fetch_status(app: &tauri::AppHandle) -> Result<ResetStatus, String> {
-    let creds = load_credentials(app)?;
+///
+/// 按供应商取该供应商自己的登录态：券是账号级资源，两个账号的券互不相通。
+pub async fn fetch_status(
+    app: &tauri::AppHandle,
+    provider_id: &str,
+) -> Result<ResetStatus, String> {
+    let creds = load_credentials(app, provider_id)?;
     let response = crate::http::client()
         .get(format!(
             "{GATEWAY_ORIGIN}{LIST_PATH}?page=1&size={PAGE_SIZE}"
@@ -289,20 +301,23 @@ pub async fn fetch_status(app: &tauri::AppHandle) -> Result<ResetStatus, String>
         .unwrap_or(i64::MAX);
     let (cards, total) = read_cards(&body, now_ms);
     Ok(ResetStatus {
-        account_label: account_label(&creds.access_token),
+        account_label: account_label(&creds),
         cards,
         total,
         fetched_at: super::extract::now_rfc3339(),
     })
 }
 
-/// 从 access token 取账号标识（JWT payload 的 email → user_id → sub）；
-/// 非 JWT 或解析失败一律空串（只影响面板上的一句标识，不影响主流程）。
+/// 取账号标识：access token 优先（它是登录账号的那把），退到会话 Cookie
+/// （Cookie 本身也是 JWT，payload 里带 user.id）。
 ///
-/// 复用智谱那边的实现：两处都是「登录的是哪个账号」，字段优先级必须一致，
-/// 否则同一账号在两个面板显示成不同标识。
-fn account_label(access_token: &str) -> String {
-    super::zcode_reset::jwt_account_label(access_token)
+/// 只看 access token 的话，MiniMax 侧恒为空串——控制台登录常常只有 Cookie。
+fn account_label(creds: &MinimaxCredentials) -> String {
+    let from_access = super::zcode_reset::jwt_account_label(&creds.access_token);
+    if !from_access.is_empty() {
+        return from_access;
+    }
+    super::zcode_reset::jwt_account_label(&creds.session_cookie)
 }
 
 /// `outcome` → 是否算「重置已生效」。
@@ -320,7 +335,11 @@ fn outcome_applied(outcome: &str) -> bool {
 /// 当幂等键，服务端一律回 NOT_FOUND——界面报「该重置券已失效」，券其实还在。
 /// 控制台传的同样是从整张卡对象解出的这两个字段。
 /// 重试**复用同一张卡**：服务端按 out_biz_no 幂等，网络抖动重发不会二次扣。
-pub async fn use_reset(app: &tauri::AppHandle, card: &ResetCard) -> Result<ResetResult, String> {
+pub async fn use_reset(
+    app: &tauri::AppHandle,
+    provider_id: &str,
+    card: &ResetCard,
+) -> Result<ResetResult, String> {
     let out_biz_no = card.out_biz_no.trim();
     if out_biz_no.is_empty() {
         return Err("这张券缺少幂等键（out_biz_no），请刷新重置券列表后重试".into());
@@ -331,7 +350,7 @@ pub async fn use_reset(app: &tauri::AppHandle, card: &ResetCard) -> Result<Reset
         card.source_type.trim()
     };
 
-    let creds = load_credentials(app)?;
+    let creds = load_credentials(app, provider_id)?;
     let payload = serde_json::json!({ "source_type": source_type, "out_biz_no": out_biz_no });
     let response = crate::http::client()
         .post(format!("{GATEWAY_ORIGIN}{USE_PATH}"))
@@ -350,7 +369,7 @@ pub async fn use_reset(app: &tauri::AppHandle, card: &ResetCard) -> Result<Reset
         .to_ascii_uppercase();
 
     // 执行后立刻回读一次，让前端拿到扣减后的真实剩余数
-    let remaining = match fetch_status(app).await {
+    let remaining = match fetch_status(app, provider_id).await {
         Ok(status) => status.cards.len() as i64,
         Err(_) => -1,
     };
@@ -363,17 +382,22 @@ pub async fn use_reset(app: &tauri::AppHandle, card: &ResetCard) -> Result<Reset
 
 /* ---------- Tauri 命令 ---------- */
 
+/// 读重置券。`account_profile` 决定读哪个账号的登录态——券是账号级资源。
 #[tauri::command]
-pub async fn minimax_reset_status(app: tauri::AppHandle) -> Result<ResetStatus, String> {
-    fetch_status(&app).await
+pub async fn minimax_reset_status(
+    app: tauri::AppHandle,
+    account_profile: String,
+) -> Result<ResetStatus, String> {
+    fetch_status(&app, &account_profile).await
 }
 
 #[tauri::command]
 pub async fn minimax_reset_use(
     app: tauri::AppHandle,
+    account_profile: String,
     card: ResetCard,
 ) -> Result<ResetResult, String> {
-    use_reset(&app, &card).await
+    use_reset(&app, &account_profile, &card).await
 }
 
 #[cfg(test)]

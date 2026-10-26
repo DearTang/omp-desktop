@@ -16,12 +16,22 @@ import { openExternalUrl, openInApp } from '@/api/omp/commands'
 import { toast, MyIcon } from '@/components/MyUI'
 import { useI18n } from 'vue-i18n'
 import { renderMarkdown, type MarkdownSegment } from '@/services/omp/markdown'
+import { numberPlanSegments, PLAN_BLOCK_ATTR, type NumberedSegment } from '@/services/omp/plan-annotations'
 import MarkdownCodeBlock from './MarkdownCodeBlock.vue'
 
 const { t } = useI18n()
 
 const props = withDefaults(
-  defineProps<{ text: string; debounceMs?: number; streaming?: boolean; force?: boolean | null }>(),
+  defineProps<{
+    text: string
+    debounceMs?: number
+    streaming?: boolean
+    force?: boolean | null
+    /** 计划正文块可点（写批注）。默认关：普通回复与手机端不需要这笔注入开销 */
+    annotatable?: boolean
+    /** 已写过批注的块序号（用于高亮） */
+    notedBlocks?: number[]
+  }>(),
   {
     debounceMs: 120,
     streaming: false,
@@ -29,10 +39,28 @@ const props = withDefaults(
     // 布尔推断（default: false），于是「没传 force」会变成 force=false，
     // `?? collapsed.value` 永远走不到，每段长正文都被强行展开。
     force: undefined,
+    annotatable: false,
+    notedBlocks: () => [],
   },
 )
 
+const emit = defineEmits<{ 'plan-block-click': [block: number, excerpt: string] }>()
+
 const segments = ref<MarkdownSegment[]>([])
+
+/**
+ * 块编号：只在可批注时重建 DOM 注入 `data-plan-block`（见 plan-annotations）。
+ * 不可批注时原样透传——长会话里为每条消息付一次序列化不划算。
+ */
+const numbered = computed<{ items: NumberedSegment[]; excerpts: Map<number, string> }>(() => {
+  if (!props.annotatable) {
+    return { items: segments.value.map((segment) => ({ segment, block: null })), excerpts: new Map() }
+  }
+  return numberPlanSegments(segments.value, new Set(props.notedBlocks))
+})
+
+/** 可批注块的正文摘录：点击时随事件交给宿主（宿主据此填批注条目） */
+const blockExcerpts = computed(() => numbered.value.excerpts)
 
 /** 超长正文折叠阈值：与代码块的 12 行/3000 字节同一量级，按字符数近似 */
 const LONG_TEXT_CHARS = 3000
@@ -185,10 +213,14 @@ onBeforeUnmount(() => {
  * - `<a href>`：webview 里 target=_blank 不会唤起系统浏览器，统一改走 Rust
  *   open_url（http/https 白名单 → 默认浏览器）；
  * - `<a data-open-path>`：markdown.ts 识别出的明确路径 → 资源管理器打开/定位。
+ * - `[data-plan-block]`（可批注的计划正文）：点块 → 通知宿主加一条批注。
  */
 function onContentClick(event: MouseEvent) {
   const anchor = (event.target as HTMLElement).closest('a')
-  if (!anchor) return
+  if (!anchor) {
+    if (props.annotatable) onPlanBlockClick(event)
+    return
+  }
   const href = anchor.getAttribute('href')
   const path = anchor.getAttribute('data-open-path')
   if (!href && !path) return
@@ -204,10 +236,31 @@ function onContentClick(event: MouseEvent) {
     toast(error instanceof Error ? error.message : t('omp.openFailed'), { type: 'warning' })
   })
 }
+
+/**
+ * 计划块点击 → 写批注。
+ *
+ * 有选区时**放行不拦**：用户在选字复制/核对，这时弹批注就是在抢操作
+ * （与输入框方向键不劫持选区的同一条原则）。链接已在调用方优先判定，不会被吞。
+ */
+function onPlanBlockClick(event: MouseEvent) {
+  const selection = window.getSelection()
+  if (selection && selection.toString().trim() && !selection.isCollapsed) return
+  const hit = (event.target as HTMLElement).closest(`[${PLAN_BLOCK_ATTR}]`)
+  if (!hit) return
+  const block = Number(hit.getAttribute(PLAN_BLOCK_ATTR))
+  if (!Number.isSafeInteger(block) || block <= 0) return
+  emit('plan-block-click', block, blockExcerpts.value.get(block) ?? '')
+}
 </script>
 
 <template>
-  <div class="message-markdown" data-testid="message-markdown" @click="onContentClick">
+  <div
+    class="message-markdown"
+    :class="{ annotatable: props.annotatable }"
+    data-testid="message-markdown"
+    @click="onContentClick"
+  >
     <!-- 超长正文：折叠态只留一行摘要（规模 + 展开按钮），正文整棵不建 -->
     <button
       v-if="isLong && effectiveCollapsed"
@@ -219,7 +272,7 @@ function onContentClick(event: MouseEvent) {
       <MyIcon name="ArrowRight" />
       <span>{{ t('omp.longTextCollapsed', { n: segments.length }) }}</span>
     </button>
-    <template v-for="(segment, index) in segments" :key="index">
+    <template v-for="(item, index) in numbered.items" :key="index">
       <!-- 正文段：净化后的 HTML 已在服务层过 DOMPurify，这里只做展示。
            首/末段才做首尾 margin 归零——段与段之间（文字↔代码块）要留自然间距，
            每段都归零会把两者之间的间隔一起吃掉。
@@ -228,16 +281,29 @@ function onContentClick(event: MouseEvent) {
            折叠态下正文整棵不渲染（v-if，非 v-show）：几百行 HTML 的解析与建树
            是这类消息的主要开销，不该在收起时照付。 -->
       <div
-        v-if="segment.kind === 'html' && !(isLong && effectiveCollapsed)"
+        v-if="item.segment.kind === 'html' && !(isLong && effectiveCollapsed)"
         class="message-prose"
         :class="{
           'is-first': index === 0,
           'is-last': index === segments.length - 1,
           'is-caret': props.streaming && index === segments.length - 1,
         }"
-        v-html="segment.html"
+        v-html="item.segment.html"
       />
-      <MarkdownCodeBlock v-if="segment.kind === 'code' && !(isLong && effectiveCollapsed)" :block="segment" />
+      <!-- 代码段也算一块：外层套 data-plan-block 才能点击写批注（属性落在包装层，
+           不侵入 MarkdownCodeBlock 的根节点与其自身样式） -->
+      <div
+        v-else-if="item.segment.kind === 'code' && !(isLong && effectiveCollapsed) && item.block !== null"
+        class="code-segment"
+        :class="{ 'is-noted': notedBlocks.includes(item.block) }"
+        :data-plan-block="item.block"
+      >
+        <MarkdownCodeBlock :block="item.segment" />
+      </div>
+      <MarkdownCodeBlock
+        v-else-if="item.segment.kind === 'code' && !(isLong && effectiveCollapsed)"
+        :block="item.segment"
+      />
     </template>
     <!-- 展开态的收起入口：长内容一旦铺开，用户需要一个不滚动就能折回去的抓手 -->
     <button
@@ -427,6 +493,45 @@ function onContentClick(event: MouseEvent) {
   :deep(img) {
     max-width: 100%;
     border-radius: $radius-md;
+  }
+}
+
+/* 计划批注：可点块在悬停时描一圈虚线，告诉用户「这一段能单独提意见」。
+ * 属性由 plan-annotations 注入到 v-html 顶层元素上，不带本组件作用域属性，
+ * 因此必须 :deep；已批注的块用实线 + 强调色区分「这条已经写过」。 */
+.message-markdown.annotatable {
+  :deep([data-plan-block]) {
+    border-radius: $radius-sm;
+    cursor: pointer;
+    outline: 1px dashed transparent;
+    outline-offset: 2px;
+
+    &:hover {
+      outline-color: var(--border-strong);
+      background: var(--bg-surface);
+    }
+
+    &.is-noted {
+      outline-color: var(--accent);
+      outline-style: solid;
+    }
+  }
+}
+
+/* 代码段包装层：只承担批注锚点，不参与代码块自身的排版 */
+.code-segment {
+  border-radius: $radius-sm;
+  outline: 1px dashed transparent;
+  outline-offset: 2px;
+  cursor: pointer;
+
+  &:hover {
+    outline-color: var(--border-strong);
+  }
+
+  &.is-noted {
+    outline-color: var(--accent);
+    outline-style: solid;
   }
 }
 

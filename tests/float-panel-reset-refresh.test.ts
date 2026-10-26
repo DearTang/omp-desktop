@@ -59,6 +59,8 @@ function zhipuSnapshot(): QuotaSnapshot {
       { key: 'week', kind: 'percent', window: 'week', label: '', unit: '%', usedPercent: 95, used: null, total: null, remaining: null, resetsAt: '' },
     ],
     fetchedAt: '2026-10-19T00:00:00Z',
+    // 账号档案：存量智谱登录态挂在内置 `zcode` 档案下（不等于 provider id）
+    accountProfile: 'zcode',
   }
 }
 
@@ -123,10 +125,12 @@ describe('悬浮面板 · StepFun 登录态失效', () => {
       metrics: [],
       fetchedAt: '2026-10-19T00:00:00Z',
       error: 'StepFun 控制台登录态已失效，请重新登录阶跃星辰账号',
+      // 账号档案：StepFun 内置档案 id 是 `stepfun`
+      accountProfile: 'stepfun',
     }
   }
 
-  it('登录态失效时给出「去登录」入口，且打开的是 stepfun 档案', async () => {
+  it('登录态失效时给出「去登录」入口，且打开的是该账号的档案', async () => {
     vi.mocked(commands.lastQuota).mockResolvedValue({
       primary: 'stepfun',
       snapshots: [stepSnapshot()],
@@ -143,6 +147,6 @@ describe('悬浮面板 · StepFun 登录态失效', () => {
     await login.trigger('click')
     await flushPromises()
 
-    expect(commands.openLoginCapture).toHaveBeenCalledWith('stepfun')
+    expect(commands.openLoginCapture).toHaveBeenCalledWith('stepfun', undefined)
   })
 })

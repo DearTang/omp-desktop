@@ -18,7 +18,7 @@
  */
 import { i18n } from '@/languages'
 import { toast } from '@/components/MyUI'
-import { allSessions, enforceLiveLimit, isSessionBusy, killSessionByTabId } from '@/services/omp/session-registry'
+import { allSessions, enforceLiveLimit, isSessionBusy, isTabKeepAlive, killSessionByTabId } from '@/services/omp/session-registry'
 import { compactSession, sessionContextOverflow } from '@/services/omp/context-guard'
 import { useOmpQueueStore } from '@/stores/modules/omp-queue'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
@@ -105,7 +105,9 @@ export function evaluateAutoCompactOnce(): void {
     if (session.state.lastFrameAt <= 0) continue
 
     // ② 会话超时自动退出：空闲超过设定时长即释放进程（记录保留，侧栏状态同步更新）。
-    if (settings.sessionIdleExitEnabled) {
+    // 保活会话豁免：用户显式要求「别自动回收我」，所以不看这条超时。
+    // 越界兜底压缩（①）照旧作用于保活会话——压缩不是杀进程，不压它反而没法继续用。
+    if (settings.sessionIdleExitEnabled && !isTabKeepAlive(session.tabId)) {
       const exitMinutes = effectiveSessionIdleExitMinutes(settings)
       if (now - session.state.lastFrameAt >= exitMinutes * 60_000) {
         const name = status.sessionName || session.tabId

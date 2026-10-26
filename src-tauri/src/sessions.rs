@@ -14,6 +14,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use crate::lock_util::lock;
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct SessionMeta {
@@ -1535,7 +1536,7 @@ fn session_usage_impl(file: String) -> Result<SessionUsage, String> {
     // 只有「读账本 → 合并本条 → 写回」这段需要串行：账本是整份 JSON，并发时
     // 后写的会用陈旧快照覆盖别会话的条目。中毒不能直接 unwrap（一次 panic 会让
     // 用量统计永久失效），恢复内层即可：被保护的是文件读写，无跨字段不变式。
-    let _guard = LEDGER_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = lock(&LEDGER_LOCK);
     // 锁内**重读**：扫描期间别的会话可能已经写过账本，用扫描前那份快照合并
     // 会把它们的条目抹掉。这里以最新账本为准，只覆盖本会话这一条。
     let mut ledger = read_ledger();

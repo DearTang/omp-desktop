@@ -45,6 +45,7 @@ npm start
 | `DEVICES_FILE` | `./devices.json` | 设备表，需要 600 权限 |
 | `ADMIN_PASSWORD_FILE` | 无 | 管理面板口令哈希（scrypt 盐+派生）。留空 = 面板完全关闭。**用文件而不是 `ADMIN_PASSWORD_HASH` 环境变量**：哈希里的 `$` 会被 `sh` 当变量展开（`/bin/sh` 在多数发行版是 dash，双引号也挡不住），展开后哈希成残值，表现为「怎么输口令都是 bad_password」而日志里毫无异常 |
 | `ADMIN_ALLOW_CIDR` | `192.168.0.0/16` | 面板来源网段白名单，逗号分隔 CIDR。判定发生在**任何鉴权之前**：不在白名单的请求连 404 都拿不到 |
+| `TRUST_PROXY` | 关闭 | **前面挂了反代时才设 `1`**。开启后采信反代注入的 `X-Real-IP`/`X-Forwarded-For`（真实客户端 IP 只存在于这两个头里）。默认关闭：这两个头是客户端可控的，开着等于让访客自己填网段白名单 |
 | `LOG_FILE` | `./relay.log` | 管理面板日志页读的就是这个文件。`run.sh` 已把 stdout 重定向过去；用 systemd 时改成 journald 的路径即可 |
 | `DEVICE_KEY_TTL_DAYS` | `30` | 设备密钥有效期，到期后桌面端自动重新注册 |
 | `PUBLIC_URL` | 请求的 Host 头 | 二维码里链接的域名，手机必须能打开 |
@@ -164,7 +165,15 @@ jq 'select(.event=="auth_failure_burst")' relay.log
 
 ## 前面挂个反代
 
-TLS 建议交给 nginx / Caddy，本服务只管 WS。关键是这两行：
+TLS 建议交给 nginx / Caddy，本服务只管 WS。
+
+**挂了反代就要设 `TRUST_PROXY=1`**（在 `.env` 或 systemd 的 `Environment=` 里）。
+不设的话服务认不出真实客户端 IP：所有请求的来源都是 `127.0.0.1`，面板的
+网段白名单与按 IP 的限流都会失真（要么谁都进不去，要么全都算在同一个 IP 上）。
+
+**反代必须覆盖（而不是透传）下面两个头**。访客自带的 `X-Real-IP` 一旦被透传，
+就等于让访客自己填网段白名单——加一个 `X-Real-IP: 192.168.0.1` 就能从外网
+进到面板的登录流程，登录限流也能靠轮换该头绕过去。
 
 ```nginx
 location /ws {
@@ -173,10 +182,16 @@ location /ws {
     proxy_set_header Upgrade    $http_upgrade;   # 缺这两行 WS 握手会失败
     proxy_set_header Connection "upgrade";
     proxy_read_timeout 3600s;                    # 默认 60s 会把空闲的连接掐掉
+    # 下面两行必须**覆盖**（不能透传客户端自带的同名头）
+    proxy_set_header X-Real-IP         $remote_addr;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
 }
 location / {
     proxy_pass http://127.0.0.1:8787;
     proxy_set_header Host $host;
+    # 同上：覆盖而非透传
+    proxy_set_header X-Real-IP         $remote_addr;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
 }
 ```
 
@@ -245,7 +260,11 @@ WantedBy=multi-user.target
 
 ## 健康检查
 
-`GET /healthz` → `{"ok":true,"rooms":N}`
+`GET /healthz` → `{"ok":true}`
+
+无鉴权的公开端点只回存活状态。房间数、设备数、当前能否注册这些运营信息
+在管理面板里看（面板受网段白名单 + 口令保护）——挂在公开端点上等于告诉
+攻击者「现在能不能拿新设备密钥」。
 
 ## 部署后自查
 

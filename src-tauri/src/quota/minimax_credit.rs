@@ -86,12 +86,19 @@ fn int_field_loose(body: &Value, key: &str) -> i64 {
 
 /// 从 access token 取账号标识。与重置券同源（都走 `zcode_reset::jwt_account_label`），
 /// 字段优先级必须一致，否则同一账号在两个面板显示成不同标识。
-fn account_label(access_token: &str) -> String {
-    super::zcode_reset::jwt_account_label(access_token)
+///
+/// access token 缺失时退到会话 Cookie（它也是 JWT，payload 带 user.id）——
+/// 控制台登录常常只有 Cookie，没有它 MiniMax 侧恒为空串。
+fn account_label(creds: &super::minimax_reset::MinimaxCredentials) -> String {
+    let from_access = super::zcode_reset::jwt_account_label(&creds.access_token);
+    if !from_access.is_empty() {
+        return from_access;
+    }
+    super::zcode_reset::jwt_account_label(&creds.session_cookie)
 }
 
 /// 解析 `token_plan_credit` 响应。纯函数，便于离线跑单测。
-fn read_credit(body: &Value, access_token: &str) -> CreditStatus {
+fn read_credit(body: &Value, creds: &super::minimax_reset::MinimaxCredentials) -> CreditStatus {
     CreditStatus {
         total_credits: int_field_loose(body, "total_credits"),
         used_credits: int_field_loose(body, "used_credits"),
@@ -100,15 +107,20 @@ fn read_credit(body: &Value, access_token: &str) -> CreditStatus {
             .get("token_plan_credit_fallback_enabled")
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        account_label: account_label(access_token),
+        account_label: account_label(creds),
     }
 }
 
 /* ---------- 接口调用 ---------- */
 
 /// 拉取积分余额与开关状态。
-pub async fn fetch_status(app: &tauri::AppHandle) -> Result<CreditStatus, String> {
-    let creds = load_credentials(app)?;
+///
+/// 按供应商取该供应商自己的登录态：积分是账号级资源，两个账号互不相通。
+pub async fn fetch_status(
+    app: &tauri::AppHandle,
+    provider_id: &str,
+) -> Result<CreditStatus, String> {
+    let creds = load_credentials(app, provider_id)?;
     let response = crate::http::client()
         .get(format!("{CREDIT_ORIGIN}{CREDIT_PATH}"))
         .headers(gateway_headers(&creds, false)?)
@@ -117,15 +129,19 @@ pub async fn fetch_status(app: &tauri::AppHandle) -> Result<CreditStatus, String
         .await
         .map_err(|error| format!("连接 MiniMax 网关失败：{error}"))?;
     let body = read_json(response, "积分余额查询").await?;
-    Ok(read_credit(&body, &creds.access_token))
+    Ok(read_credit(&body, &creds))
 }
 
 /// 写入「积分自动消耗」开关。
 ///
 /// 服务端回读 `token_plan_credit_fallback_enabled`，直接以它为准：
 /// 写失败时这个字段会是旧值，前端据此回滚 UI，不必再补一次读。
-pub async fn set_fallback(app: &tauri::AppHandle, enabled: bool) -> Result<CreditFallbackResult, String> {
-    let creds = load_credentials(app)?;
+pub async fn set_fallback(
+    app: &tauri::AppHandle,
+    provider_id: &str,
+    enabled: bool,
+) -> Result<CreditFallbackResult, String> {
+    let creds = load_credentials(app, provider_id)?;
     let payload = serde_json::json!({ "enabled": enabled });
     let response = crate::http::client()
         .put(format!("{CREDIT_ORIGIN}{FALLBACK_PATH}"))
@@ -157,17 +173,22 @@ fn read_fallback_echo(body: &Value, requested: bool) -> bool {
 
 /* ---------- Tauri 命令 ---------- */
 
+/// 读积分余额。`account_profile` 决定读哪个账号的登录态——积分是账号级资源。
 #[tauri::command]
-pub async fn minimax_credit_status(app: tauri::AppHandle) -> Result<CreditStatus, String> {
-    fetch_status(&app).await
+pub async fn minimax_credit_status(
+    app: tauri::AppHandle,
+    account_profile: String,
+) -> Result<CreditStatus, String> {
+    fetch_status(&app, &account_profile).await
 }
 
 #[tauri::command]
 pub async fn minimax_credit_set_fallback(
     app: tauri::AppHandle,
+    account_profile: String,
     enabled: bool,
 ) -> Result<CreditFallbackResult, String> {
-    set_fallback(&app, enabled).await
+    set_fallback(&app, &account_profile, enabled).await
 }
 
 #[cfg(test)]
@@ -175,9 +196,9 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// read_credit 只解析响应体，账号标识单独从 token 取，测试传空串即可。
+    /// read_credit 只解析响应体，账号标识单独从凭据取，测试用空凭据即可。
     fn parse(body: Value) -> CreditStatus {
-        read_credit(&body, "")
+        read_credit(&body, &super::super::minimax_reset::MinimaxCredentials::default())
     }
 
     #[test]

@@ -41,6 +41,8 @@ const FILES = [
   'src/views/workbench/components/GitDiffView.vue',
   'src/views/workbench/components/GitCommitGraph.vue',
   'src/views/workbench/components/ComposerBar.vue',
+  // 快捷提示词条：临时提示词的新增 / 删除 / 撤销与管理入口文案同样要守护
+  'src/views/workbench/components/QuickPromptBar.vue',
   // 转录区：状态条芯片（重试取消 / 用量限制）、分享确认、引擎压缩开关的词条同样要守护
   'src/views/workbench/components/TranscriptPane.vue',
   // 任务面板三件套：概览（TaskHudPanel）+ 右侧详情窗口与其两个详情面板，

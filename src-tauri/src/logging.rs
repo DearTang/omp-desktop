@@ -66,10 +66,50 @@ pub fn install_panic_hook() {
             .location()
             .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
             .unwrap_or_else(|| "<未知位置>".to_string());
-        log::error!("Rust panic @ {location}：{info}");
+        let message = format!("Rust panic @ {location}：{info}");
+        log::error!("{message}");
+        // 兜底：直接追加到日志目录下的 panic.log。
+        //
+        // 为什么需要这一层：panic 常发生在 tao 的 event loop 线程（主线程），
+        // 而 `log::error!` 走的是 tauri-plugin-log 的写入路径 —— event loop
+        // 一崩，Rust runtime 立刻 abort()，插件的缓冲区还没刷盘，这条唯一的
+        // 线索就丢了（实测 Windows 事件日志里只有 0xc0000409，没有 panic 文本）。
+        // 直接用 std::fs 写：不依赖任何插件，且不持锁，abort 前一定落盘。
+        write_panic_fallback(&message);
         PANIC_HOOK_ACTIVE.store(0, Ordering::SeqCst);
         previous(info);
     }));
+}
+
+/// panic 兜底落盘：`%LOCALAPPDATA%\<identifier>\logs\panic.log`
+///
+/// 与 `system::mark_launch` 同一目录口径（硬编码正式 identifier）。
+fn write_panic_fallback(message: &str) {
+    use std::io::Write;
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(local)
+        .join("com.argustang.ompdesktop")
+        .join("logs");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("panic.log"))
+    else {
+        return;
+    };
+    let _ = writeln!(file, "[{}] {message}", now_stamp_public());
+}
+
+/// 本地时区时间戳（毫秒精度），供 panic 兜底落盘复用。
+///
+/// 与日志插件用的 `now_stamp` 同一实现，避免两处时间格式不一致。
+pub fn now_stamp_public() -> String {
+    now_stamp()
 }
 
 /// 当前生效的日志保留天数（总是落在合法区间内）

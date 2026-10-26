@@ -188,6 +188,41 @@ describe('ModelPicker：级联菜单结构', () => {
 
     cleanup()
   })
+
+  /**
+   * 用户报「模型选择顺序不一致」：管理页模型表按 models.yml 声明序（可拖拽重排），
+   * 选择器却按字母序——两边同一供应商的模型顺序对不上。
+   */
+  it('二级按 modelOrder 声明序排（= 管理页表格序），未登记的字母序追加', async () => {
+    const wrapper = await openPicker(
+      mountPicker({
+        models: [
+          { id: 'hy4-preview-f', provider: 'wu-gateway' },
+          { id: 'glm-5.3-flash', provider: 'wu-gateway' },
+          { id: 'deepseek-v4.1-flash', provider: 'wu-gateway' },
+          { id: 'extra-a', provider: 'wu-gateway' },
+          { id: 'another', provider: 'wu-gateway' },
+        ],
+        modelOrder: { 'wu-gateway': ['glm-5.3-flash', 'deepseek-v4.1-flash', 'hy4-preview-f'] },
+      }),
+    )
+    const items = wrapper.findComponent({ name: 'MyCascadeMenu' }).props('items') as Array<{
+      key: string
+      children?: Array<{ key: string }>
+    }>
+
+    const wu = items.find((item) => item.key === 'provider:wu-gateway')
+    expect(wu?.children?.map((child) => child.key)).toEqual([
+      'wu-gateway/glm-5.3-flash',
+      'wu-gateway/deepseek-v4.1-flash',
+      'wu-gateway/hy4-preview-f',
+      // 未登记的按字母序追加在已登记之后
+      'wu-gateway/another',
+      'wu-gateway/extra-a',
+    ])
+
+    cleanup()
+  })
 })
 
 describe('ModelPicker：选择与事件', () => {

@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use tauri::Manager;
+use crate::lock_util::lock;
 
 /// overlay 目录：`app_data_dir()/approval-overlays`。
 fn overlay_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -233,7 +234,7 @@ static OVERLAY_LOCKS: LazyLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
 /// 某 tab 的写入锁句柄：调用方持有它即持锁，guard 的生命周期由调用方局部变量决定
 /// （不需要伪造 `'static`）。锁本体存在 `OVERLAY_LOCKS` 表里，活到进程结束。
 pub(crate) fn lock_handle(tab_id: &str) -> Arc<Mutex<()>> {
-    let mut guard = OVERLAY_LOCKS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut guard = lock(&OVERLAY_LOCKS);
     Arc::clone(
         guard
             .entry(safe_tab_id(tab_id))
@@ -267,7 +268,7 @@ impl OverlayLockExt for Mutex<()> {
     fn lock_ignore_poison(&self) -> std::sync::MutexGuard<'_, ()> {
         // 中毒时取回内层继续用：锁内只做文件 IO，一次 panic 不该让该会话此后的
         // 所有写都失败。
-        self.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        lock(&self)
     }
 }
 

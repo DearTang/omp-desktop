@@ -24,9 +24,11 @@
 //! 上游固定、`x-api-key` 用 omp 请求里自带的那把；`x-zcode-proxy-token`
 //! 令牌头挡住本机其它进程蹭转发器烧套餐。
 //!
-//! 端口：默认 48770，被占则向上扫描；端口漂移时把 models.yml 里带令牌头的
-//! 供应商 baseUrl 一起改过来（omp 是启动时读配置的，端口变了必须跟着改，
-//! 否则套餐通道全部连接拒绝）。
+//! 端口：默认 48770，被占则向上扫描。models.yml 是跨构建共享的（dev/verify
+//! 各有自己的转发器端口，裸 `omp` 也读同一份），所以每次启动与每次起会话前都
+//! 对齐一次端点：**配置里那个端口上已经没有转发器在服务，才改写到本次端口并
+//! 同步令牌**；端口上另有实例在跑就不动（那份配置对它有效）。omp 只在进程启动
+//! 时读配置，错一次的观感就是套餐通道全部「connection refused」。
 
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -179,7 +181,12 @@ fn save_persist(app: &tauri::AppHandle, persist: &ProxyPersist) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Err(error) = std::fs::write(&path, bytes) {
+    // 原子写 + 收紧权限：
+    // - 原子写：原来的裸 fs::write 在写到一半被杀会留下半截 JSON，下次启动
+    //   解析失败静默回落默认值 → 令牌被重置 → models.yml 里带
+    //   x-zcode-proxy-token 头的供应商全部 403，症状与「代理没起」一模一样。
+    // - 权限：文件里存着本地转发器的 128 位令牌，是能直接用的凭据。
+    if let Err(error) = crate::file_storage::atomic_write_credential(&path, &bytes) {
         log::warn!("zcode-proxy 持久化失败：{error}");
     }
 }
@@ -301,7 +308,7 @@ fn bind_listener(preferred: u16) -> std::net::TcpListener {
     listener
 }
 
-/// 应用启动时调用：起服务、写状态、端口漂移时同步 models.yml。
+/// 应用启动时调用：起服务、写状态，并把 models.yml 里走本机的套餐通道对齐到本次端点。
 /// 失败只记日志——转发器起不来时前端拿不到端口，套餐通道回落直连 ultra。
 pub fn spawn(app: tauri::AppHandle) {
     // 安装登录凭据路径：plan 通道的 JWT 与 MiniMax Code 的 OAuth 凭据（forward
@@ -337,14 +344,17 @@ pub fn spawn(app: tauri::AppHandle) {
             },
         );
     }
-    if port != persist.port {
-        let old_port = persist.port;
-        tauri::async_runtime::spawn_blocking(move || match resync_models_yml_port(port) {
+    // 每次启动都对齐一次端点：models.yml 是跨构建共享的（dev/verify 各有自己的
+    // 端口，裸 omp 也读同一份），而 omp 只在进程启动时读它——一次错配就是一整轮
+    // 「connection refused」（见 sync_providers 注释）。没有需要改的就不写盘。
+    if port != 0 {
+        let token_for_sync = token.clone();
+        tauri::async_runtime::spawn_blocking(move || match sync_models_yml_endpoint(port, &token_for_sync) {
             Ok(changed) if changed > 0 => {
-                log::info!("zcode-proxy 端口漂移 {old_port}->{port}：models.yml 已同步 {changed} 处");
+                log::info!("zcode-proxy 端点已对齐到 127.0.0.1:{port}（models.yml {changed} 处）");
             }
             Ok(_) => {}
-            Err(error) => log::warn!("zcode-proxy models.yml 端口同步失败：{error}"),
+            Err(error) => log::warn!("zcode-proxy models.yml 端点对齐失败：{error}"),
         });
     }
     app.manage(ProxyState(Arc::new(Mutex::new(ProxyRuntime {
@@ -386,14 +396,120 @@ fn build_router(state: ProxyState) -> Router {
         .with_state(state)
 }
 
-/* ---------- models.yml 端口同步 ---------- */
+/* ---------- models.yml 端点对齐 ---------- */
 
-/// 把 models.yml 里带令牌头、且 baseUrl 指向本转发器的供应商改写到新端口。
-/// 只在端口漂移时调用（常态是 0 处改动）。返回改动条数。
+/// `http://127.0.0.1:{port}/{id}/{anthropic|zcode-plan|minimax-code}` →
+/// (端口, 供应商段, 通道段)；非本机转发器 URL 返回 None。
 ///
-/// 与启动补修 / UI 保存共用 models.yml 的写锁：这三处都是「读 → 改 → 写」，
+/// 转发器 URL 的唯一定义处：改写与探活都走这里，两处形状判断不许分叉
+/// （分叉的后果是「识别得出但改不对」或反之）。
+fn parse_proxy_url(base_url: &str) -> Option<(u16, String, String)> {
+    let rest = base_url.trim().strip_prefix("http://")?;
+    let (host_port, path) = rest.split_once('/')?;
+    let (host, port) = host_port.split_once(':')?;
+    if host != "127.0.0.1" && host != "localhost" {
+        return None;
+    }
+    let port: u16 = port.parse().ok()?;
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    if segments.len() != 2 || segments[0].is_empty() {
+        return None;
+    }
+    let channel = segments[1];
+    if ![PROVIDER_CHANNEL_SEGMENT, PLAN_CHANNEL_SEGMENT, MINIMAX_CODE_CHANNEL_SEGMENT]
+        .contains(&channel)
+    {
+        return None;
+    }
+    Some((port, segments[0].to_string(), channel.to_string()))
+}
+
+/// `http://127.0.0.1:{port}/{id}/{anthropic|zcode-plan|minimax-code}` → 换端口；
+/// 非转发器 URL 返回 None。
+fn rewrite_proxy_port(base_url: &str, new_port: u16) -> Option<String> {
+    let (_, provider_id, channel) = parse_proxy_url(base_url)?;
+    Some(format!("http://127.0.0.1:{new_port}/{provider_id}/{channel}"))
+}
+
+/// 本机回环端口上是否还有进程在服务。超时只兜「被防火墙吞包」这类非拒绝，
+/// 正常关闭的端口在 Windows 上立即 RST，代价可忽略。
+fn loopback_port_alive(port: u16) -> bool {
+    std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        std::time::Duration::from_millis(300),
+    )
+    .is_ok()
+}
+
+/// 把 providers 里走本机转发器的供应商对齐到本次实例的端点（纯函数，探活结论由
+/// 调用方注入）。返回改动的供应商条数。
+///
+/// 判据是**探活而不是「端口与本进程持久化端口是否相同」**：models.yml 是共享文件
+/// （dev/verify 构建与裸 omp 读同一份），任何实例换过端口、用户手改成 48770 这类
+/// 默认值、或从旧备份导入，都会留下一份「端口上没人服务」的配置；而本实例的端口
+/// 未必漂移过，只看漂移永远修不回来（2026-10-26 实测：转发器在 25496，配置写
+/// 48770，套餐通道全部 connection refused，omp 还按 10 次退避重试）。
+///
+/// 端口上另有实例在服务时不动：那份配置对它是有效的，抢过来只会把对方打断。
+/// 令牌与端口是同一个端点的两半，必须一起写——只改端口会让请求打到新端口却被
+/// 旧令牌挡成 403，症状同样是「转发器不可用」。
+fn sync_providers(
+    providers: &mut serde_yaml::Mapping,
+    port: u16,
+    token: &str,
+    alive: impl Fn(u16) -> bool,
+) -> usize {
+    let base_key = crate::models::key("baseUrl");
+    let headers_key = crate::models::key("headers");
+    let mut changed = 0usize;
+    for (_id, node) in providers.iter_mut() {
+        let Some(map) = node.as_mapping_mut() else { continue };
+        let Some(base_url) = map.get(&base_key).and_then(|value| value.as_str()) else { continue };
+        let Some((configured_port, _, _)) = parse_proxy_url(base_url) else { continue };
+        // 令牌头是「这个供应商走本机转发器」的标记：没有它的（远端直连 fallback、
+        // 用户自己的本地服务）一律不碰
+        let Some(token_key) = map
+            .get(&headers_key)
+            .and_then(|value| value.as_mapping())
+            .and_then(|headers| {
+                headers
+                    .keys()
+                    .find(|name| name.as_str().map(|name| name.eq_ignore_ascii_case(TOKEN_HEADER)).unwrap_or(false))
+                    .cloned()
+            })
+        else {
+            continue;
+        };
+        if configured_port != port && alive(configured_port) {
+            continue;
+        }
+        let base_url = base_url.to_string();
+        let mut dirty = false;
+        if configured_port != port {
+            if let Some(rewritten) = rewrite_proxy_port(&base_url, port) {
+                map.insert(base_key.clone(), serde_yaml::Value::String(rewritten));
+                dirty = true;
+            }
+        }
+        if let Some(headers) = map.get_mut(&headers_key).and_then(|value| value.as_mapping_mut()) {
+            if headers.get(&token_key).and_then(|value| value.as_str()) != Some(token) {
+                headers.insert(token_key, serde_yaml::Value::String(token.to_string()));
+                dirty = true;
+            }
+        }
+        if dirty {
+            changed += 1;
+        }
+    }
+    changed
+}
+
+/// 把 models.yml 里走本机转发器的供应商对齐到 `(port, token)`（本次实例的端点）。
+/// 返回改动条数；没有需要改的就完全不写盘。
+///
+/// 与启动补修 / UI 保存共用 models.yml 的写锁：这几处都是「读 → 改 → 写」，
 /// 交错执行会把先写的那份改动整份丢掉。
-fn resync_models_yml_port(new_port: u16) -> Result<usize, String> {
+fn sync_models_yml_endpoint(port: u16, token: &str) -> Result<usize, String> {
     crate::models::with_models_write(|| {
         let mut root = crate::models::read_root()?;
         if !root.is_mapping() {
@@ -405,27 +521,7 @@ fn resync_models_yml_port(new_port: u16) -> Result<usize, String> {
         else {
             return Ok(0);
         };
-        let mut changed = 0usize;
-        for (_id, node) in providers.iter_mut() {
-            let Some(map) = node.as_mapping_mut() else { continue };
-            let is_proxied = map
-                .get(crate::models::key("headers"))
-                .and_then(|value| value.as_mapping())
-                .map(|headers| {
-                    headers
-                        .keys()
-                        .any(|name| name.as_str().map(|name| name.eq_ignore_ascii_case(TOKEN_HEADER)).unwrap_or(false))
-                })
-                .unwrap_or(false);
-            if !is_proxied {
-                continue;
-            }
-            let base_key = crate::models::key("baseUrl");
-            let Some(base_url) = map.get(&base_key).and_then(|value| value.as_str()) else { continue };
-            let Some(rewritten) = rewrite_proxy_port(base_url, new_port) else { continue };
-            map.insert(base_key, serde_yaml::Value::String(rewritten));
-            changed += 1;
-        }
+        let changed = sync_providers(providers, port, token, loopback_port_alive);
         if changed > 0 {
             crate::models::write_root(&root)?;
         }
@@ -433,28 +529,24 @@ fn resync_models_yml_port(new_port: u16) -> Result<usize, String> {
     })
 }
 
-/// `http://127.0.0.1:{port}/{id}/{anthropic|zcode-plan|minimax-code}` → 换端口；
-/// 非转发器 URL 返回 None。
-fn rewrite_proxy_port(base_url: &str, new_port: u16) -> Option<String> {
-    let rest = base_url.trim().strip_prefix("http://")?;
-    let (host_port, path) = rest.split_once('/')?;
-    let host = host_port.split(':').next()?;
-    if host != "127.0.0.1" && host != "localhost" {
-        return None;
+/// 起会话前调用：omp 只在进程启动时读 models.yml，配置错在这里就是整整一轮
+/// 「connection refused」。一次小文件读 + 偶尔一次探活，不必省。
+pub fn sync_models_yml_before_session(app: &tauri::AppHandle) {
+    let Some(state) = app.try_state::<ProxyState>() else { return };
+    let runtime = state.snapshot();
+    if runtime.port == 0 {
+        return;
     }
-    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
-    if segments.len() != 2 || segments[0].is_empty() {
-        return None;
+    match sync_models_yml_endpoint(runtime.port, &runtime.token) {
+        Ok(changed) if changed > 0 => {
+            log::info!(
+                "zcode-proxy 端点已对齐到 127.0.0.1:{}（models.yml {changed} 处）",
+                runtime.port
+            );
+        }
+        Ok(_) => {}
+        Err(error) => log::warn!("zcode-proxy models.yml 端点对齐失败：{error}"),
     }
-    if ![PROVIDER_CHANNEL_SEGMENT, PLAN_CHANNEL_SEGMENT, MINIMAX_CODE_CHANNEL_SEGMENT]
-        .contains(&segments[1])
-    {
-        return None;
-    }
-    Some(format!(
-        "http://127.0.0.1:{new_port}/{}/{}",
-        segments[0], segments[1]
-    ))
 }
 
 /* ---------- 转发 ---------- */
@@ -1707,6 +1799,153 @@ mod tests {
         assert!(is_models_probe(&Method::GET, "v1/models"));
         assert!(!is_models_probe(&Method::POST, "models"));
         assert!(!is_models_probe(&Method::GET, "v1/messages"));
+    }
+
+    /// 端点对齐的决策表：只有「配置的端口上没人服务」才改写到本次端口，
+    /// 并连带把令牌写成同一个端点的。端口上另有实例在服务时一个字都不许动
+    /// （那份配置对它是有效的，抢过来会把对方打断）。
+    #[test]
+    fn sync_rewrites_only_dead_endpoints_and_keeps_live_siblings() {
+        fn providers_yaml() -> serde_yaml::Mapping {
+            serde_yaml::from_str::<serde_yaml::Value>(
+                r#"
+zhipu-coding-plan:
+  baseUrl: http://127.0.0.1:48770/zhipu-coding-plan/anthropic
+  headers:
+    x-zcode-proxy-token: old-token
+minimax:
+  baseUrl: http://127.0.0.1:48770/minimax/minimax-code
+  headers:
+    x-zcode-proxy-token: old-token
+remote:
+  baseUrl: https://zcode.z.ai/api/v1/ultra/anthropic
+no-token:
+  baseUrl: http://127.0.0.1:48770/local/anthropic
+"#,
+            )
+            .unwrap()
+            .as_mapping()
+            .unwrap()
+            .clone()
+        }
+
+        let mut providers = providers_yaml();
+        // 48770 上没人服务：两条转发器通道都改写到 25496，令牌一并同步
+        let changed = sync_providers(&mut providers, 25496, "live-token", |_| false);
+        assert_eq!(changed, 2, "两条走转发器的通道都应改写");
+        let plan = providers.get("zhipu-coding-plan").unwrap();
+        assert_eq!(
+            plan.get("baseUrl").and_then(|v| v.as_str()),
+            Some("http://127.0.0.1:25496/zhipu-coding-plan/anthropic")
+        );
+        assert_eq!(
+            plan.get("headers").and_then(|v| v.get("x-zcode-proxy-token")).and_then(|v| v.as_str()),
+            Some("live-token")
+        );
+        // 远端直连与没有令牌头的本地服务不属于本转发器：一个字都不碰
+        assert_eq!(
+            providers.get("remote").unwrap().get("baseUrl").and_then(|v| v.as_str()),
+            Some("https://zcode.z.ai/api/v1/ultra/anthropic")
+        );
+        assert_eq!(
+            providers.get("no-token").unwrap().get("baseUrl").and_then(|v| v.as_str()),
+            Some("http://127.0.0.1:48770/local/anthropic")
+        );
+
+        // 幂等：已经对齐过再跑一次没有任何改动（否则每次起会话都重写文件）
+        let again = sync_providers(&mut providers, 25496, "live-token", |_| false);
+        assert_eq!(again, 0, "已对齐的配置不应再次写盘");
+
+        // 48770 上另有实例在服务：保留它的配置与令牌
+        let mut siblings = providers_yaml();
+        let changed = sync_providers(&mut siblings, 25496, "live-token", |port| port == 48770);
+        assert_eq!(changed, 0, "端口上另有实例在服务时不得抢占");
+        assert_eq!(
+            siblings.get("zhipu-coding-plan").unwrap().get("headers").and_then(|v| v.get("x-zcode-proxy-token")).and_then(|v| v.as_str()),
+            Some("old-token")
+        );
+
+        // 端口已是本次端口、只有令牌还是旧实例留下的：只修令牌
+        // （令牌错配的观感同样是「转发器不可用」，只是状态码变 403）
+        let mut stale_token = serde_yaml::from_str::<serde_yaml::Value>(
+            r#"
+zhipu-coding-plan:
+  baseUrl: http://127.0.0.1:25496/zhipu-coding-plan/anthropic
+  headers:
+    x-zcode-proxy-token: old-token
+"#,
+        )
+        .unwrap()
+        .as_mapping()
+        .unwrap()
+        .clone();
+        let changed = sync_providers(&mut stale_token, 25496, "live-token", |_| false);
+        assert_eq!(changed, 1, "只有令牌过期的那一条才该改");
+        assert_eq!(
+            stale_token.get("zhipu-coding-plan").unwrap().get("headers").and_then(|v| v.get("x-zcode-proxy-token")).and_then(|v| v.as_str()),
+            Some("live-token")
+        );
+    }
+
+    /// 探活必须真的问一句「这个端口上有人吗」：空端口（本次故障的状态）判死，
+    /// 有监听判活。判反了要么永远不修（现状），要么把别的实例抢过来。
+    #[test]
+    fn loopback_probe_distinguishes_live_and_dead_ports() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let port = listener.local_addr().expect("local_addr").port();
+        assert!(loopback_port_alive(port), "有监听器的端口必须判活");
+        drop(listener);
+        // 关闭后 Windows 立即 RST；给一小段时间兜住内核回收
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while loopback_port_alive(port) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!loopback_port_alive(port), "已关闭的端口必须判死");
+    }
+
+    /// 真实文件端到端：`~/.omp/agent/models.yml` 里配着一个没人服务的端口
+    /// （本次故障的现场）→ 跑一次对齐 → 文件的 baseUrl 与令牌都变成本次实例的。
+    ///
+    /// 会改进程级 USERPROFILE，默认忽略；单独跑：
+    /// `cargo test --lib sync_models_yml_endpoint_repairs -- --ignored --test-threads=1`
+    #[test]
+    #[ignore = "修改进程级 USERPROFILE，需单线程手动运行"]
+    fn sync_models_yml_endpoint_repairs_real_file() {
+        let home = std::env::temp_dir().join(format!("zcode-proxy-sync-{}", std::process::id()));
+        let agent = home.join(".omp").join("agent");
+        std::fs::create_dir_all(&agent).unwrap();
+        // 选一个必然没人监听的端口：绑一个再立刻释放
+        let probe = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let dead_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        std::fs::write(
+            agent.join("models.yml"),
+            format!(
+                "providers:\n  zhipu-coding-plan:\n    baseUrl: http://127.0.0.1:{dead_port}/zhipu-coding-plan/anthropic\n    apiKey: k\n    headers:\n      x-zcode-proxy-token: old-token\n  remote:\n    baseUrl: https://zcode.z.ai/api/v1/ultra/anthropic\n"
+            ),
+        )
+        .unwrap();
+
+        let previous = std::env::var_os("USERPROFILE");
+        std::env::set_var("USERPROFILE", &home);
+        let changed = sync_models_yml_endpoint(25496, "live-token");
+        match previous {
+            Some(value) => std::env::set_var("USERPROFILE", value),
+            None => std::env::remove_var("USERPROFILE"),
+        }
+
+        assert_eq!(changed.unwrap(), 1, "只有走转发器的那一条该改");
+        let text = std::fs::read_to_string(agent.join("models.yml")).unwrap();
+        assert!(
+            text.contains("baseUrl: http://127.0.0.1:25496/zhipu-coding-plan/anthropic"),
+            "死端口应被改写到本次端口：{text}"
+        );
+        assert!(text.contains("x-zcode-proxy-token: live-token"), "令牌应一并同步：{text}");
+        assert!(
+            text.contains("baseUrl: https://zcode.z.ai/api/v1/ultra/anthropic"),
+            "远端直连不许动：{text}"
+        );
+        std::fs::remove_dir_all(home).ok();
     }
 
     /// 绑定出来的 listener 必须是非阻塞的——tokio 的 `from_std` 把这一点列为

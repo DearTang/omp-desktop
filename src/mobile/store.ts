@@ -12,22 +12,24 @@ import {
   applyModels,
   applySessionStats,
   applySnapshot,
+  applySubagents,
   createTranscriptState,
   mergeHistoryPage,
   responseOutcome,
   type TranscriptState,
 } from '@/services/omp/transcript'
 import type { OmpImageContent, RawFrame } from '@/api/omp/types'
-import { pendingModeDirectiveKeys, type OmpChatMode } from '@/config/ompPrompts'
+import { modeDirectiveKeysFor, pendingModeDirectiveKeys, type OmpChatMode } from '@/config/ompPrompts'
 import zh from '@/languages/modules/zh'
+import type { TranscriptHost } from '@/services/omp/session-contract'
 import { RemoteTransport, parseLink, type AuthState, type LinkState, type RemoteTab } from './transport'
 
 /**
  * selector → omp `set_model` 载荷（与 rpc-client 的同名纯函数逐字同构）。
  *
- * 内联而不是 import：rpc-client 的模块图会拖进 MyUI 组件库与 Tauri 命令，
- * 手机构建刻意不引这些（见 mobile/main.ts 的文件头），引进来等于把整张桌面
- * UI 拖进产物。两份实现在 tests/omp-model-switch.test.ts 里对同一组边界断言。
+ * 内联而不是 import：rpc-client 的模块图会拖进 Tauri 命令层（`setApprovalOverlay`
+ * 之类的本机 IPC），Web 产物不该有那条路径。两份实现在 tests/omp-model-switch.test.ts
+ * 里对同一组边界断言。
  */
 function setModelPayload(
   selector: string,
@@ -49,11 +51,15 @@ const REQUEST_TIMEOUT = 180_000
 /** 历史分页单独的更短超时：一页就是几百 KB 的大帧，弱网下等 180 秒才
  *  判失败，用户早就以为它死了；30 秒足够正常链路走完一个来回。 */
 const HISTORY_TIMEOUT = 30_000
-/** 每页条数从 200 降到 40：弱网（丢帧数万级的链路）下 200 条的大帧
- *  根本挤不过去，历史一个字都到不了手机；小页多翻几页，牺牲时延换可达。
- *  页数上限相应放大，总覆盖量维持在同一量级。 */
+/**
+ * 每页 40 条：弱网（丢帧数万级的链路）下 200 条的大帧根本挤不过去，
+ * 历史一个字都到不了手机；小页多翻几页，牺牲时延换可达。
+ * 页数上限 10：总量约 400 条，与桌面端的会话保留窗口同口径
+ * （`rpc-client` 的 HISTORY_RETAIN_MESSAGES = 400）——两端「能看见多少历史」
+ * 一致，也让 Web 端不必一次渲染上千条 MessageRow（手机首屏会卡）。
+ */
 const HISTORY_PAGE_LIMIT = 40
-const HISTORY_MAX_PAGES = 50
+const HISTORY_MAX_PAGES = 10
 
 export interface TabView {
   id: string
@@ -140,6 +146,13 @@ class MobileRemote {
   readonly fatal = shallowRef('')
   /** 会话列表。数组整体替换（index 帧是全量快照），不做增量 diff。 */
   readonly tabs = shallowRef<TabView[]>([])
+  /**
+   * tabId → 宿主会话适配器（复用桌面组件用的稳定对象，见 `host()`）。
+   *
+   * 必须缓存：它作为 prop 传进桌面组件，每帧新建会让组件里
+   * `watch(() => props.session)` 反复触发（弹窗刚填的输入被重置）。
+   */
+  private hosts = new Map<string, TranscriptHost>()
   /**
    * tabId → 解析后的会话状态。
    *
@@ -361,7 +374,7 @@ class MobileRemote {
     })
   }
 
-  private ensureSession(tab: string): TranscriptState {
+  ensureSession(tab: string): TranscriptState {
     let state = this.sessions.get(tab)
     if (!state) {
       state = reactive(createTranscriptState()) as TranscriptState
@@ -392,6 +405,58 @@ class MobileRemote {
     })
     transport.sendToTab(tab, JSON.stringify(envelope))
     return promise
+  }
+
+  /**
+   * 会话宿主适配器：把「一个远程会话」呈现成桌面组件认识的 `TranscriptHost`。
+   *
+   * 桌面组件（审批弹窗）原先吃 `OmpSession` 类，那个类的模块图会把 Tauri 命令层
+   * 拖进 Web 产物。这里按同形契约（`state` + `respondUi`）实现，于是**同一个组件**
+   * 两端共用。`hosts` 缓存保证对象引用稳定（见字段注释）——每帧新建会让组件里的
+   * `watch(() => props.session)` 反复触发，刚填的输入被重置。
+   */
+  host(tab: string): TranscriptHost {
+    const cached = this.hosts.get(tab)
+    if (cached) return cached
+    const store = this
+    const host: TranscriptHost = {
+      get state() {
+        return store.ensureSession(tab)
+      },
+      respondUi: (requestId, fields) => this.respondUi(tab, requestId, fields),
+    }
+    this.hosts.set(tab, host)
+    return host
+  }
+
+  /**
+   * 上下文面板「引擎自动压缩」开关（set_auto_compaction）。
+   * 与桌面的「空闲自动压缩」是两回事：这个改 omp 引擎自己的触顶压缩开关。
+   */
+  setAutoCompaction(tab: string, enabled: boolean): Promise<void> {
+    return this.request(tab, 'set_auto_compaction', { enabled }).then(() => undefined)
+  }
+
+  /** 停止运行中的终端命令（abort_bash）：omp 无单条粒度，面板的「停终端」即此 */
+  abortBash(tab: string): Promise<void> {
+    return this.request(tab, 'abort_bash').then(() => undefined)
+  }
+
+  /** 停止子智能体（cancel_subagent）：返回 omp 是否真的取消了一个在跑的代理 */
+  cancelSubagent(tab: string, subagentId: string): Promise<boolean> {
+    return this.request(tab, 'cancel_subagent', { subagentId }).then((payload) => payload.cancelled === true)
+  }
+
+  /** 补拉子智能体快照（get_subagents）：取消后对齐状态，与桌面同一个归并函数 */
+  async refreshSubagents(tab: string): Promise<void> {
+    const payload = await this.request(tab, 'get_subagents')
+    applySubagents(this.ensureSession(tab), payload.subagents)
+    this.revision.value += 1
+  }
+
+  /** 主动压缩上下文（compact）：上下文面板里的「立即压缩」入口 */
+  compact(tab: string): Promise<void> {
+    return this.request(tab, 'compact').then(() => undefined)
   }
 
   /**
@@ -505,6 +570,23 @@ class MobileRemote {
       streamingBehavior: 'followUp',
       ...(images?.length ? { images } : {}),
     })
+  }
+
+  /**
+   * 批准计划：下发确认消息，并**强制重发当前档位指令**。
+   *
+   * 桌面 `runPlanConfirm` 的同义实现。恢复档位改的是引擎审批 overlay（`session_mode`
+   * 控制帧），但模型上下文里留着的仍是 plan 档指令（那条写着「在此之前不要创建、
+   * 修改或删除任何文件」）——不重发的话用户批准完计划，模型仍在拒绝动手。plan 档
+   * 指令本身必须剔掉：它与「执行刚批准的计划」直接矛盾。签名照常记账，避免后续
+   * 每条消息都重复带指令。
+   */
+  sendPlanApproval(tab: string, text: string): Promise<void> {
+    const mode = this.modeOf(tab) || 'edit'
+    const keys = modeDirectiveKeysFor(mode, false).filter((key) => key !== 'omp.modePlanDirective')
+    this.modeDirectives.set(tab, { signature: `${mode}|false`, sent: keys.length > 0 })
+    const body = [...keys.map((key) => MODE_DIRECTIVE_TEXTS[key] ?? ''), text].filter(Boolean).join('\n\n')
+    return this.request(tab, 'prompt', { message: body, streamingBehavior: 'followUp' })
   }
 
   /** 斜杠命令原样下发（指令前缀会让 omp 认不出首个 token 是命令） */

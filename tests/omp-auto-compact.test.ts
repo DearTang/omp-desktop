@@ -24,6 +24,7 @@ vi.mock('@/services/omp/session-registry', async (importOriginal) => ({
 vi.mock('@/components/MyUI', () => ({ toast: vi.fn() }))
 
 import { allSessions, enforceLiveLimit, killSessionByTabId } from '@/services/omp/session-registry'
+import { bindTaskSession, setSessionKeepAlive } from '@/services/omp/session-registry'
 import { toast } from '@/components/MyUI'
 import { effectiveSessionIdleExitMinutes, evaluateAutoCompactOnce, resetAutoCompactForTest } from '@/composables/useAutoCompact'
 // evaluateAutoCompactOnce 现在会 import context-guard（其内部用到 toast/i18n），
@@ -289,5 +290,48 @@ describe('越界兜底压缩（切换小窗口模型）', () => {
     // 第二拍：仍在冷却窗口内，不下发
     evaluateAutoCompactOnce()
     expect(session.compact).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('保活会话豁免空闲超时退出', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    resetAutoCompactForTest()
+    vi.mocked(allSessions).mockReturnValue([])
+  })
+
+  it('标了保活的会话空闲超时也不释放，普通会话照旧释放', () => {
+    const settings = useOmpSettingsStore()
+    settings.sessionIdleExitEnabled = true
+    settings.sessionIdleExitMinutes = 5
+    const kept = idleSession('tab-kept', 30)
+    const normal = idleSession('tab-normal', 30)
+    vi.mocked(allSessions).mockReturnValue([kept, normal] as never)
+
+    // 保活按会话 id 存、运行时按 tabId 查 → 绑定表是两者唯一的对照表
+    bindTaskSession('task-kept', 'tab-kept')
+    setSessionKeepAlive('task-kept', true)
+
+    evaluateAutoCompactOnce()
+    expect(killSessionByTabId).toHaveBeenCalledWith('tab-normal')
+    expect(killSessionByTabId).not.toHaveBeenCalledWith('tab-kept')
+  })
+
+  it('取消保活后同一条会话重新纳入超时退出', () => {
+    const settings = useOmpSettingsStore()
+    settings.sessionIdleExitEnabled = true
+    settings.sessionIdleExitMinutes = 5
+    const kept = idleSession('tab-kept', 30)
+    vi.mocked(allSessions).mockReturnValue([kept] as never)
+    bindTaskSession('task-kept', 'tab-kept')
+    setSessionKeepAlive('task-kept', true)
+
+    evaluateAutoCompactOnce()
+    expect(killSessionByTabId).not.toHaveBeenCalled()
+
+    setSessionKeepAlive('task-kept', false)
+    evaluateAutoCompactOnce()
+    expect(killSessionByTabId).toHaveBeenCalledWith('tab-kept')
   })
 })

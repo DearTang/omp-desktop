@@ -30,7 +30,7 @@ import type { QueuedMessage } from '@/stores/modules/omp-queue'
 import { compactIfModelOverflow } from '@/services/omp/context-guard'
 import { thinkingLevelsFor, defaultLevelOf, carryThinkingLevelToModel } from '@/services/omp/thinking-levels'
 import type { ThinkingLevel } from '@/stores/modules/omp-settings'
-import { filterDeclaredModels, mergeDeclaredMissing } from '@/config/ompProviders'
+import { filterDeclaredModels, filterDisabledModels, mergeDeclaredMissing } from '@/config/ompProviders'
 import { catalogToModelInfos } from '@/services/omp/model-catalog'
 import { supportsFastMode } from '@/services/omp/fast-mode'
 import {
@@ -55,6 +55,9 @@ import SlashCommandMenu from './SlashCommandMenu.vue'
 import ComposerTextarea from './ComposerTextarea.vue'
 import QueueEditDialog from './QueueEditDialog.vue'
 import ModelPicker from './ModelPicker.vue'
+import ComposerMore from './ComposerMore.vue'
+import type { ComposerMoreItem } from './composer-more'
+import { useCollapsibleRow } from './use-collapsible-row'
 import GoalChip from './GoalChip.vue'
 import PersonaChip from './PersonaChip.vue'
 import {
@@ -179,6 +182,8 @@ const sessionReady = computed(() => props.ready ?? true)
  *
  * 收紧后再把「声明了但 omp 还没上报」的模型并进去：模型管理保存供应商只落盘
  * models.yml，在跑的 omp 不重读该文件（实测探针），不补齐的话新模型要重启才可见。
+ *
+ * 最后剔除被禁用的供应商（模型管理里的启用开关）：禁用后各选择界面都查不到它。
  */
 const models = computed(() => {
   const sessionModels = filterDeclaredModels(props.session?.state.models ?? [], settings.providers)
@@ -186,12 +191,13 @@ const models = computed(() => {
     sessionModels.length > 0
       ? sessionModels
       : filterDeclaredModels(catalogToModelInfos(settings.modelCatalog), settings.providers)
-  return mergeDeclaredMissing(base, settings.providers, (seed) => ({
+  const merged = mergeDeclaredMissing(base, settings.providers, (seed) => ({
     id: seed.id,
     provider: seed.provider,
     name: seed.name,
     input: ['text'],
   }))
+  return filterDisabledModels(merged, settings.disabledProviders)
 })
 /** 清单仍在加载：无候选且目录拉取在途（仅冷启动窗口内为真，拉完仍空就是真的空） */
 const modelsLoading = computed(() => models.value.length === 0 && settings.modelCatalogLoading)
@@ -468,9 +474,14 @@ const fastValue = computed({
   set: async (value: boolean) => {
     const session = props.session
     const previous = fastEnabled.value
-    // 乐观更新必须写到会话状态本身（读值看的就是它），settings 只是无会话时的初值。
-    settings.fastMode = value
-    if (!session) return
+    // 无会话（欢迎态）时改的是「新会话起步值」，写全局；有会话时**只**写该会话的
+    // 状态——此前无条件写 settings.fastMode，会话里点一下就把全局默认改了，
+    // 之后每个新会话都带着极速模式起来（会话隔离泄漏）。
+    if (!session) {
+      settings.fastMode = value
+      return
+    }
+    // 乐观更新必须写到会话状态本身（读值看的就是它）
     session.state.status.fastMode = value
     // 快速连点会产生重叠的 RPC：晚到的失败不得回滚更新的、已被服务端确认的状态，
     // 所以每次请求领一个序号，只有仍是最新请求的失败才允许回滚。
@@ -480,7 +491,6 @@ const fastValue = computed({
     } catch (error) {
       if (requestId !== fastRequestId) return
       // 模型不支持或服务商拒绝：回滚开关，避免界面显示成已开启
-      settings.fastMode = previous
       session.state.status.fastMode = previous
       toast(t('omp.fastModeUnsupported'), { type: 'warning' })
       console.warn('[omp] set_fast_mode 失败', error)
@@ -598,7 +608,7 @@ const liveRunCounts = computed(() => {
   if (!session) return { agents: 0, terminal: 0 }
   // 带子智能体快照：批量/后台派发的 task 工具派发即返回 success，工具态恒为「已完成」，
   // 不接快照的话这里数出来永远是 0（子智能体明明在跑）。
-  const tools = currentTurnTools(session.state.messages)
+  const tools = currentTurnTools(session.state.messages ?? [])
   const summary = summarizeTools(tools, {
     idle: !turnRunning.value,
     subagents: session.state.subagents ?? [],
@@ -629,6 +639,83 @@ const liveRunCounts = computed(() => {
 
 /** 本会话挂载的规则条数（0 时不显示角标） */
 const attachedRuleCount = computed(() => props.ruleCount ?? 0)
+
+/* ---------- 底栏收纳：一行放不下时把次要控件收进「更多」 ---------- */
+
+const controlsRef = ref<HTMLElement | null>(null)
+/** 左侧次要图标簇（优化 / 规则 / 目标 / 还原） */
+const secondaryRef = ref<HTMLElement | null>(null)
+/** 尾部组（思考档位 / 极速 / 低优先级）：与左侧簇同一个开关位一起收纳 */
+const tailRef = ref<HTMLElement | null>(null)
+
+const { collapsed: controlsCollapsed } = useCollapsibleRow({
+  rowRef: () => controlsRef.value,
+  groups: () => [secondaryRef.value, tailRef.value],
+  // 行宽需求会随这些内容变：模型名/思考档位文案、运行时长每秒变长、计数出现、
+  // 开关是否渲染。ResizeObserver 只看得到行宽（不变），所以必须靠签名驱动重测。
+  signature: () =>
+    [
+      modelValue.value,
+      thinkingValue.value,
+      liveElapsedText.value,
+      String(liveRunCounts.value.agents),
+      String(liveRunCounts.value.terminal),
+      String(streaming.value),
+      String(fastSupported.value),
+      String(slowSupported.value),
+      String(!!originalPrompt.value),
+      String(!!draft.value.trim()),
+    ].join('|'),
+})
+
+/** 「更多」弹层条目：与行内控件同一批动作，只是换了个位置 */
+const moreItems = computed<ComposerMoreItem[]>(() => {
+  const items: ComposerMoreItem[] = [
+    {
+      key: 'optimize',
+      label: originalPrompt.value ? t('omp.restoreOriginal') : t('omp.optimizePrompt'),
+      icon: originalPrompt.value ? 'RefreshLeft' : 'MagicStick',
+      disabled: !draft.value.trim() || sending.value || optimizing.value || draft.value.trimStart().startsWith('/'),
+    },
+    { key: 'memories', label: t('omp.sessionRulePanelTitle'), icon: 'Collection', badge: attachedRuleCount.value || undefined },
+    { key: 'goal', label: t('omp.goalTitle'), icon: 'Aim' },
+  ]
+  if (thinkingOptions.value.length) {
+    items.push({
+      key: 'thinking',
+      label: t('omp.thinking'),
+      icon: 'Thinking',
+      kind: 'segment',
+      // 行内下拉的标签是「思考: high」，弹层行首已有「思考」，这里只留档位名
+      options: thinkingOptions.value.map((option) => ({ value: String(option.value), label: String(option.value) })),
+      value: thinkingValue.value as string,
+    })
+  }
+  if (fastSupported.value) items.push({ key: 'fast', label: t('omp.fastMode'), kind: 'switch', checked: fastEnabled.value })
+  if (slowSupported.value) items.push({ key: 'slow', label: t('omp.slowMode'), kind: 'switch', checked: slowEnabled.value })
+  return items
+})
+
+function onMoreAction(key: string): void {
+  if (key === 'optimize') {
+    if (originalPrompt.value) restore()
+    else void optimize()
+  } else if (key === 'memories') {
+    emit('open-memories')
+  } else if (key === 'goal') {
+    goalOpen.value = true
+  }
+}
+
+function onMoreToggle(key: string, value: boolean): void {
+  if (key === 'fast') fastValue.value = value
+  else if (key === 'slow') slowValue.value = value
+}
+
+/** 弹层里的分段单选（思考档位）：与行内下拉同一个写入口 */
+function onMoreChoose(key: string, value: string): void {
+  if (key === 'thinking') thinkingValue.value = value
+}
 
 const {
   matches: slashMatches,
@@ -1256,6 +1343,28 @@ async function onPaste(event: ClipboardEvent) {
   await extras.handlePaste(event)
 }
 
+/**
+ * 切会话时收掉输入栏自己的瞬时 UI 状态。
+ *
+ * 工作台是「单个 ComposerBar 换 activeSession」的架构，这些 ref 挂在组件实例上，
+ * 不重置的话：会话 A 打开的历史面板 / 目标弹窗 / 大图预览会原样留在会话 B，
+ * 「思考档手动选过」的标记还会让 B 的切模型逻辑按 A 的选择走——都是显示状态串会话。
+ * 与 composerSnapshots、session-ui-state 同一思路：会话级 UI 随绑定清。
+ * 草稿 / 附件 / 图片那类**内容**不在此列：它们在另一个 watch 里按 tabId 存取，
+ * 切回来要还原（见 applyComposerSnapshot）。
+ */
+watch(
+  () => props.session?.tabId ?? '',
+  () => {
+    historyPickerOpen.value = false
+    goalOpen.value = false
+    thinkingTouched.value = false
+    editingItem.value = null
+    previewOpen.value = false
+    previewIndex.value = 0
+  },
+)
+
 /* 快捷键说明已搬到侧栏顶排（WorkbenchSidebar）：里面一半是全局键，
    只在会话里露出来等于让全局能力在没开会话时不可见。 */
 
@@ -1491,7 +1600,7 @@ defineExpose({
       @paste="onPaste"
     />
 
-    <div class="composer-controls">
+    <div ref="controlsRef" class="composer-controls" :class="{ 'is-collapsed': controlsCollapsed }">
       <MyTooltip :content="t('omp.attachFiles')" placement="top">
         <button type="button" class="tool-btn" :disabled="optimizing" @click="extras.attach">
           <MyIcon name="Plus" />
@@ -1523,54 +1632,68 @@ defineExpose({
       </MyTooltip>
 
       <!-- 人格（角色覆盖）：与模式档位并排，但只在新会话生效——tooltip 写明，
-           别让用户以为点了就换人（omp 的 system prompt 进程内不可变） -->
+           别让用户以为点了就换人（omp 的 system prompt 进程内不可变）。
+           按会话记：这里选的人格只属于本会话，不会串到别的会话或新建任务页 -->
       <MyTooltip :content="t('omp.personaSwitchTip')" placement="top">
-        <PersonaChip :on-manage="openPersonaSettings" />
+        <PersonaChip :on-manage="openPersonaSettings" :session-id="props.taskId ?? ''" />
       </MyTooltip>
 
-      <MyTooltip
-        :content="optimizing ? t('omp.optimizing') : originalPrompt ? t('omp.optimizeRestoreHint') : t('omp.optimizePrompt')"
-        placement="top"
-      >
-        <button
-          type="button"
-          class="tool-btn optimize-btn"
-          :disabled="!draft.trim() || sending || optimizing || draft.trimStart().startsWith('/')"
-          @click="optimize"
+      <!-- 次要图标簇（优化 / 会话规则 / 目标 / 还原）：一行放不下时整组收进行尾
+           「更多」弹层。收纳与否由 use-collapsible-row 按实测行宽判定，不写断点：
+           模型名长短、运行指示出现与否都会改行宽，断点猜不准。 -->
+      <span v-if="!controlsCollapsed" ref="secondaryRef" class="composer-secondary">
+        <MyTooltip
+          :content="optimizing ? t('omp.optimizing') : originalPrompt ? t('omp.optimizeRestoreHint') : t('omp.optimizePrompt')"
+          placement="top"
         >
-          <!-- 呼吸而非旋转：优化提示词是一次性的本地动作，期间不产出、也不确定成败；
-               转圈会把它读成排在队里的持续任务。与侧栏存活灯同一档 .is-pulse，
-               节奏与曲线完全一致；scale 是 transform，不影响按钮尺寸与布局。 -->
-          <MyIcon name="MagicStick" :class="{ 'is-busy': optimizing, 'is-pulse': optimizing }" />
-        </button>
-      </MyTooltip>
+          <button
+            type="button"
+            class="tool-btn optimize-btn"
+            :disabled="!draft.trim() || sending || optimizing || draft.trimStart().startsWith('/')"
+            @click="optimize"
+          >
+            <!-- 呼吸而非旋转：优化提示词是一次性的本地动作，期间不产出、也不确定成败；
+                 转圈会把它读成排在队里的持续任务。与侧栏存活灯同一档 .is-pulse，
+                 节奏与曲线完全一致；scale 是 transform，不影响按钮尺寸与布局。 -->
+            <MyIcon name="MagicStick" :class="{ 'is-busy': optimizing, 'is-pulse': optimizing }" />
+          </button>
+        </MyTooltip>
 
-      <!-- 会话规则：紧挨优化提示词。挂载条数角标（0 条不显示） -->
-      <MyTooltip :content="t('omp.sessionRulePanelTitle')" placement="top">
-        <button type="button" class="tool-btn rule-btn" @click="emit('open-memories')">
-          <MyIcon name="Collection" />
-          <span v-if="attachedRuleCount > 0" class="rule-btn-count">{{ attachedRuleCount }}</span>
-        </button>
-      </MyTooltip>
+        <!-- 会话规则：紧挨优化提示词。挂载条数角标（0 条不显示） -->
+        <MyTooltip :content="t('omp.sessionRulePanelTitle')" placement="top">
+          <button type="button" class="tool-btn rule-btn" @click="emit('open-memories')">
+            <MyIcon name="Collection" />
+            <span v-if="attachedRuleCount > 0" class="rule-btn-count">{{ attachedRuleCount }}</span>
+          </button>
+        </MyTooltip>
 
-      <!-- 目标模式（goal）：有目标时高亮，点开管理；无目标时点开新建 -->
-      <MyTooltip :content="t('omp.goalTitle')" placement="top">
-        <button
-          type="button"
-          class="tool-btn goal-btn"
-          :class="{ 'is-active': !!session?.state.goal }"
-          :aria-label="t('omp.goalTitle')"
-          @click="goalOpen = true"
-        >
-          <MyIcon name="Aim" />
-        </button>
-      </MyTooltip>
+        <!-- 目标模式（goal）：有目标时高亮，点开管理；无目标时点开新建 -->
+        <MyTooltip :content="t('omp.goalTitle')" placement="top">
+          <button
+            type="button"
+            class="tool-btn goal-btn"
+            :class="{ 'is-active': !!session?.state.goal }"
+            :aria-label="t('omp.goalTitle')"
+            @click="goalOpen = true"
+          >
+            <MyIcon name="Aim" />
+          </button>
+        </MyTooltip>
 
-      <MyTooltip v-if="originalPrompt" :content="t('omp.restoreOriginal')" placement="top">
-        <button type="button" class="tool-btn restore-btn" @click="restore">
-          <MyIcon name="RefreshLeft" />
-        </button>
-      </MyTooltip>
+        <MyTooltip v-if="originalPrompt" :content="t('omp.restoreOriginal')" placement="top">
+          <button type="button" class="tool-btn restore-btn" @click="restore">
+            <MyIcon name="RefreshLeft" />
+          </button>
+        </MyTooltip>
+      </span>
+      <ComposerMore
+        v-else
+        :items="moreItems"
+        :label="t('omp.composerMore')"
+        @action="onMoreAction"
+        @toggle="onMoreToggle"
+        @choose="onMoreChoose"
+      />
 
       <!-- 运行指示：贴着左侧工具图标的一枚小胶囊（表盘 + 已跑时长）。
            此前这轮耗时只出现在每问小结行，而小结行要等该轮**结束**才渲染——
@@ -1605,21 +1728,31 @@ defineExpose({
 
       <span class="composer-flex" />
 
-      <!-- 模型 + 思考 + 极速：三个独立控件（此前合并成一只胶囊，
-             极速开关紧贴思考档位，分不清它管的是哪一项） -->
+      <!-- 模型选择：搜索优先 + 供应商分组下钻（上百条模型平铺滚不动）。
+             核心四项之一，永不收纳；行宽实在不够时只有它的名字走省略号
+             （完整名由 title 与下拉面板承担） -->
       <span class="composer-params">
-        <!-- 模型选择：搜索优先 + 供应商分组下钻（上百条模型平铺滚不动） -->
         <ModelPicker
           v-model="modelValue"
           :models="models"
           :label="modelPickerLabel"
           :provider-aliases="providerAliases"
           :provider-order="providerOrderList"
+          :model-order="settings.declaredModelOrder"
           :loading="modelsLoading"
           :disabled="!props.session"
           @manage="emit('manage-models')"
         />
+      </span>
 
+      <!-- 尾部可收纳组：思考档位 + 服务层级开关（极速 / 低优先级）。
+           与左侧图标簇同一个开关位：放不下就一起收进「更多」，
+           收完整行只剩核心四项，模型名才不必被截到读不出来。 -->
+      <span
+        v-if="!controlsCollapsed && (thinkingOptions.length || fastSupported || slowSupported)"
+        ref="tailRef"
+        class="composer-tail"
+      >
         <!-- 思考等级：可选档位来自 omp 逐模型上报的 thinking.efforts。
              filterable 必须关：EP 筛选输入框默认占位约 150px（size=20），
              不关的话 width:auto 的 trigger 永远比选中文字宽一截。 -->
@@ -2059,20 +2192,45 @@ defineExpose({
   display: flex;
   align-items: center;
   gap: $space-2;
-  flex-wrap: wrap;
+  /* 恒为一行：换行会把发送/停止按钮甩到第二行行首（用户反馈的「选项被换行」），
+     输入卡高度也会随内容跳。放不下时整组次要控件收进行尾「更多」。 */
+  flex-wrap: nowrap;
   padding-top: $space-2;
   border-top: 1px solid var(--border-subtle);
+
+  /* 子项一律不收缩：挤到 65px 时「完全访问」会逐字竖排成四行（实测）。
+     唯一例外是已收起次要项之后的参数区（见 .is-collapsed）：
+     先牺牲按钮，再牺牲模型名。 */
+  > * {
+    flex-shrink: 0;
+  }
+
+  &.is-collapsed > .composer-params {
+    flex-shrink: 1;
+  }
+}
+
+/* 可收纳的两组：左侧图标簇与尾部组（思考档位 / 服务层级开关）。
+   gap 与底栏同档，组内不收缩（收缩会把图标挤扁），要收就整组收进「更多」。 */
+.composer-secondary,
+.composer-tail {
+  display: inline-flex;
+  align-items: center;
+  gap: $space-2;
+  flex-shrink: 0;
 }
 
 /* 运行指示：底部工具条左侧的小胶囊。
    尺寸对齐同排的 .tool-btn（26px 高），否则它会在这排图标里显得是个外来物。
    形态上刻意区别于工具按钮——它不可点，是状态读数：一枚转动的表盘配已跑时长。
-   时长用等宽字体：每秒都在变，等宽才不会让后面的控件左右抖动。 */
+   时长用等宽字体：每秒都在变，等宽才不会让后面的控件左右抖动。
+   不收缩：这排里它是「现在跑了多久」的唯一读数，被压掉尾数等于没有。 */
 .turn-running {
   display: inline-flex;
   align-items: center;
   gap: 3px;
   height: 26px;
+  flex-shrink: 0;
   /* 不设固定宽度：秒数从 1 秒长到 1 小时，容器跟着走，
      固定宽度会在刚满 1 分钟时整块跳一下。 */
   min-width: 0;
@@ -2216,22 +2374,26 @@ defineExpose({
   flex: 1;
 }
 
-/* ---------- 参数区（模型 + 思考 + 极速） ----------
- * 三个控件各自独立成框（模型 / 思考 / 极速），不再合并成一只胶囊。
- * 此前合并的理由是「底栏有九个等重的框」——但合并后三者挤在一只描边框里，
- * 极速开关那个圆点紧贴思考档位，分不清它管的是极速还是思考；
- * 三个控件本来就是三件不同的事（用哪个模型 / 想多深 / 要不要快），
- * 各给一只框更诚实。框的数量是刻意选的，不是副作用。 */
+/* ---------- 参数区（模型选择） ----------
+ * 核心四项之一，永不收纳。overflow:hidden 让 scrollWidth 如实反映自然宽度 ——
+ * 收纳判定靠它算「全展开要多宽」；收缩本身由 .composer-controls.is-collapsed
+ * 授权（先收起次要按钮，才轮到模型名截断省略号）。 */
 .composer-params {
   display: inline-flex;
   align-items: center;
   /* 控件之间的间距与工具条同档，保持底栏一列的节奏一致 */
   gap: $space-2;
   min-width: 0;
+  overflow: hidden;
 }
 
-/* 模型选择触发器：与其他控件同高，只压掉内部留白 */
+/* 模型选择触发器：与其他控件同高，只压掉内部留白。
+   min-width:0 必须给：它是参数区的 flex 子项，默认 min-width:auto 会卡在
+   「glm-5.3-flash:high」这种不换行文本的 min-content（实测 152px）上，
+   于是把思考档位挤出可见范围。放开后模型名自己走省略号，
+   完整名仍由 title 与下拉面板承担。 */
 .composer-params :deep(.picker-trigger) {
+  min-width: 0;
   height: 26px;
   padding: 0 $space-2;
 }
@@ -2253,8 +2415,10 @@ defineExpose({
   border-radius: 50%;
 }
 
-/* ---------- 发送按钮：全屏唯一的高饱和块 ---------- */
+/* ---------- 发送按钮：全屏唯一的高饱和块 ----------
+ * 永不收缩、永不换行：它掉到第二行行首就是用户报的「选项被换行」 */
 .send-btn {
+  flex-shrink: 0;
   margin-left: $space-1;
   box-shadow: 0 0 16px oklch(0.72 0.15 var(--accent-hue) / 0.3);
 }

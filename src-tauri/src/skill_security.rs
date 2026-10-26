@@ -539,11 +539,12 @@ fn collect_scan_targets() -> Result<Vec<ScanTarget>, String> {
 
 /// 沙盒目录：本次扫描的 cwd，内嵌扫描技能
 fn build_sandbox() -> Result<PathBuf, String> {
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|value| value.as_nanos())
-        .unwrap_or(0);
-    let sandbox = std::env::temp_dir().join(format!("ompdesktop-scan-{unique}"));
+    // 目录名用**随机**字节，不用时间戳：时间戳可被推测（纳秒值虽难猜，
+    // 但同机其它进程能读到本进程启动时间），而沙盒路径会出现在日志与
+    // 报错里——可预测的名字等于给了别人一个「在沙盒建好之前抢占同名目录」
+    // 的窗口。随机字节没有这个问题。
+    let unique = rand::random::<u64>();
+    let sandbox = std::env::temp_dir().join(format!("ompdesktop-scan-{unique:016x}"));
     let skill_dir = sandbox.join(".omp").join("skills").join("omp-skill-security-scan");
     fs::create_dir_all(&skill_dir).map_err(|err| format!("创建扫描沙盒失败：{err}"))?;
     fs::write(skill_dir.join("SKILL.md"), SCANNER_SKILL_MD)

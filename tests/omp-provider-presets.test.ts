@@ -11,6 +11,8 @@ import {
   ZHIPU_ANTHROPIC_MAX_TOKENS_CAP,
   applyZcodeChannel,
   filterDeclaredModels,
+  filterDisabledModels,
+  filterDisabledSelectors,
   isZcodePlanChannel,
   mergeModelIds,
   mergePresetModels,
@@ -143,6 +145,40 @@ describe('模型候选按声明清单收紧（omp 内置目录同名追加的逆
   it('models 为空（纯 baseUrl 覆盖 / discovery 型）与未自定义的供应商不过滤', () => {
     expect(filterDeclaredModels(models, [{ id: 'zhipu-coding-plan', models: [] }])).toHaveLength(4)
     expect(filterDeclaredModels(models, [{ id: 'other', models: [{ id: 'x' }] }])).toHaveLength(4)
+  })
+})
+
+describe('禁用供应商后各选择界面查不到它', () => {
+  const models = [
+    { provider: 'zhipu-coding-plan', id: 'glm-5.3-flash' },
+    { provider: 'anthropic', id: 'claude-sonnet-4-6' },
+    { id: 'bare-model' },
+  ]
+
+  it('被禁用的供应商名下的模型被剔除，其余不动', () => {
+    const out = filterDisabledModels(models, ['zhipu-coding-plan'])
+    expect(out.map((model) => model.id)).toEqual(['claude-sonnet-4-6', 'bare-model'])
+  })
+
+  it('禁用名单为空时原样返回（不多一次拷贝外的加工）', () => {
+    expect(filterDisabledModels(models, [])).toHaveLength(3)
+  })
+
+  it('provider 缺失的条目无从判定归属，保留', () => {
+    const out = filterDisabledModels(models, ['anthropic'])
+    expect(out.map((model) => model.id)).toEqual(['glm-5.3-flash', 'bare-model'])
+  })
+
+  it('选择器按 provider 前缀剔除，裸 id 保留', () => {
+    const selectors = ['zhipu-coding-plan/glm-5.3-flash', 'anthropic/claude-sonnet-4-6', 'bare-model']
+    expect(filterDisabledSelectors(selectors, ['zhipu-coding-plan'])).toEqual([
+      'anthropic/claude-sonnet-4-6',
+      'bare-model',
+    ])
+  })
+
+  it('禁用名单里有空白项时按空处理，不误伤任何供应商', () => {
+    expect(filterDisabledSelectors(['a/b', 'c/d'], ['  '])).toEqual(['a/b', 'c/d'])
   })
 })
 

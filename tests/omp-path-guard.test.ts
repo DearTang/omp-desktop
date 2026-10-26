@@ -91,6 +91,21 @@ describe('路径归一', () => {
     expect(toPosix('  a//b  ')).toBe('a/b')
   })
 
+  it('扩展路径前缀（\\\\?\\）剥掉后按普通路径归一', () => {
+    // 不剥前缀时结果是 /?/C:/x，匹配不上任何白名单——合法路径被误拦
+    expect(toPosix('\\\\?\\F:\\work\\demo\\packages\\a\\x.ts')).toBe('f:/work/demo/packages/a/x.ts')
+    expect(relativeToCwd('\\\\?\\F:\\work\\demo\\packages\\a\\x.ts', CWD)).toBe('packages/a/x.ts')
+    // UNC 形态
+    expect(toPosix('\\\\?\\UNC\\server\\share\\a.ts')).toBe('//server/share/a.ts')
+  })
+
+  it('NTFS 备用数据流截到主文件名', () => {
+    // ADS 的目标仍是 file.txt 本身，冒号必须去掉
+    expect(toPosix('F:\\work\\demo\\packages\\a\\x.ts:hidden')).toBe('f:/work/demo/packages/a/x.ts')
+    // 盘符的冒号保留
+    expect(toPosix('c:/x.ts')).toBe('c:/x.ts')
+  })
+
   it('绝对路径算成相对 cwd；cwd 之外的退化成绝对串（护栏自然不命中）', () => {
     expect(relativeToCwd('F:\\work\\demo\\packages\\a\\x.ts', CWD)).toBe('packages/a/x.ts')
     expect(relativeToCwd('packages/a/x.ts', CWD)).toBe('packages/a/x.ts')

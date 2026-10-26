@@ -108,6 +108,63 @@ const taskSessions = ref<Record<string, string>>({})
 /** 注册表代数：register/remove 时递增，让依赖会话清单的 computed 失效重算 */
 const registryTick = ref(0)
 
+/**
+ * 保活会话（会话 id → true）：用户显式标记「别自动回收我」的会话。
+ *
+ * 内存态、应用运行期有效，不落盘——进程本就随应用退出消失，重启后重开会话
+ * 需要重新点一次。键与侧栏行 id 同源（= omp 会话文件 id = taskSessions 的键）；
+ * omp `--resume` 每次 fork 出新文件 id，由工作台 adoptSessionFileId 随迁
+ * （见 rekeySessionKeepAlive），所以「关标签再打开」仍保活。
+ *
+ * 唯一作用是豁免**自动**回收：空闲超时退出（useAutoCompact）、存活数上限
+ * （enforceLiveLimit）与「一键释放内存」的批量候选（idleLiveSessions）。
+ * 显式停止 / 关标签照常生效——保活挡的是自动策略，不是用户自己点的结束。
+ */
+const keepAliveIds = ref<Record<string, true>>({})
+
+/** 该会话是否被保活（taskId 视角：侧栏菜单与状态点共用） */
+export function isSessionKeepAlive(taskId: string): boolean {
+  return Boolean(taskId && keepAliveIds.value[taskId])
+}
+
+/** 设置 / 取消保活；空 id 是空操作（还没铸出文件 id 的会话无从标记） */
+export function setSessionKeepAlive(taskId: string, keep: boolean): void {
+  if (!taskId) return
+  if (keep) keepAliveIds.value[taskId] = true
+  else delete keepAliveIds.value[taskId]
+}
+
+/**
+ * 会话 id 迁移时把保活标记带过去（new-<ts> → 文件 id、resume fork 出的新 id）。
+ *
+ * 与 rekeyRunLog / rekeySessionMemories 同一批迁移点：不迁的话，重启会话或
+ * 关标签后重开（`--resume` 必然 fork 新 id）保护就静默失效。
+ */
+export function rekeySessionKeepAlive(fromId: string, toId: string): void {
+  if (!fromId || !toId || fromId === toId) return
+  if (!keepAliveIds.value[fromId]) return
+  if (!keepAliveIds.value[toId]) keepAliveIds.value[toId] = true
+  delete keepAliveIds.value[fromId]
+}
+
+/** 仅供测试：清空保活标记（应用运行期有效，测试之间互不污染） */
+export function resetKeepAliveForTest(): void {
+  keepAliveIds.value = {}
+}
+
+/**
+ * tabId 视角的保活判定：两条自动回收按运行时对象遍历，手上只有 tabId。
+ *
+ * 反查 taskSessions 的绑定（与 moveToSnapshot 清理运行记录同一口径）：侧栏标记
+ * 按会话 id 存，运行时按 tabId 存，这张绑定表是两者唯一的对照表。
+ */
+export function isTabKeepAlive(tabId: string): boolean {
+  for (const [taskId, bound] of Object.entries(taskSessions.value)) {
+    if (bound === tabId && keepAliveIds.value[taskId]) return true
+  }
+  return false
+}
+
 function detachRuntimeRelease(session: OmpSession): void {
   const binding = runtimeReleaseBindings.get(session)
   if (!binding) return
@@ -175,19 +232,24 @@ function moveToSnapshot(session: OmpSession): void {
  * 保留两个：当前 UI 会话（preferredTabId）与刚注册进来的这个（exclude）——
  * 后者是用户正要用的，踢掉等于白开。
  *
+ * 保活会话独立于上限：既不计入计数（用户标记的就是「这条不在额度内」），
+ * 也永不成为回收候选。于是总 live 进程数可以超过上限——这是显式豁免的代价，
+ * 标记由用户逐个点出，不是系统自行扩张。
+ *
  * 导出：空闲回收扫描（useAutoCompact）在会话忙→闲时重新调用它收敛上限。
  */
 export function enforceLiveLimit(exclude?: OmpSession): void {
-  while (liveSessions.size > liveSessionLimit()) {
+  while (countedLiveSessions() > liveSessionLimit()) {
     let candidate: [string, OmpSession] | undefined
     for (const entry of liveSessions) {
       if (entry[1] === exclude) continue
       if (entry[0] === preferredTabId) continue
       if (isSessionBusy(entry[1])) continue
+      if (isTabKeepAlive(entry[0])) continue
       candidate = entry
       break
     }
-    // 全在忙（或只剩当前 UI 会话）：本轮不回收，等它们闲下来再说。
+    // 全在忙（或只剩当前 UI 会话 / 只剩保活会话）：本轮不回收，等它们闲下来再说。
     if (!candidate) return
     const [tabId, session] = candidate
     try {
@@ -197,6 +259,15 @@ export function enforceLiveLimit(exclude?: OmpSession): void {
       if (liveSessions.get(tabId) === session) moveToSnapshot(session)
     }
   }
+}
+
+/** 计入存活上限的 live 会话数（保活会话不占名额，见 enforceLiveLimit 的注释） */
+function countedLiveSessions(): number {
+  let count = 0
+  for (const tabId of liveSessions.keys()) {
+    if (!isTabKeepAlive(tabId)) count += 1
+  }
+  return count
 }
 
 export function registerSession(session: OmpSession): void {
@@ -596,6 +667,8 @@ export function isSessionBusy(session: OmpSession | null | undefined): boolean {
  *
  * 用途：「一键释放内存」只能结束这类会话。结束一个正在跑的会话会腰斩当前回合，
  * 而结束空闲会话只是把进程回收掉（记录保留，再点即 resume 重建），代价最小。
+ * 保活会话不进候选：批量释放同样属于「自动回收」，用户已显式要求别动它
+ * （单条「停止会话」/行尾 X 仍可结束，那是显式动作）。
  *
  * 排序：先按 tabId 排（注册表插入序 ≈ 开起来的时间），保证结果稳定可预期。
  */
@@ -604,6 +677,7 @@ export function idleLiveSessions(): OmpSession[] {
   return [...liveSessions.values()]
     .filter((session) => !session.isDisposed && session.state.status.exitCode === null)
     .filter((session) => !isSessionBusy(session))
+    .filter((session) => !isTabKeepAlive(session.tabId))
     .sort((a, b) => a.tabId.localeCompare(b.tabId))
 }
 

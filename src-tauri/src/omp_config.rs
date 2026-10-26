@@ -63,6 +63,9 @@ pub struct OmpConfigSnapshot {
     /// `enabledModels` 白名单（空 = 未设置，全部模型可用）。
     /// 会话侧（RPC get_available_models / set_model）按它过滤；空列表写回时删除该键。
     pub enabled_models: Vec<String>,
+    /// `task.maxConcurrency`：单会话内可并发的子智能体数上限（omp 默认 32，未设置为 None）。
+    /// 引擎侧是 session 级信号量——「每个会话各算一份」，多开会话的总并发是该值的倍数。
+    pub task_max_concurrency: Option<u64>,
     /// 当前工作区项目级配置（只读展示）：`<cwd>/.omp/config.yml`
     pub project_path: String,
     pub project_exists: bool,
@@ -85,6 +88,23 @@ pub struct OmpConfigPatch {
     pub web_search_order: Option<Vec<String>>,
     pub web_search_exclude: Option<Vec<String>>,
     pub enabled_models: Option<Vec<String>>,
+    /// `task.maxConcurrency`：外层 None = 不修改；内层 None = 删除该键（回退引擎默认 32）。
+    ///
+    /// **必须带 `deserialize_with`**：serde 对 `Option<Option<T>>` 的默认实现会把
+    /// JSON `null` 直接折成外层 `None`（= 不修改），内层那个「删键」分支永远不可达，
+    /// 于是并发上限一旦设置就再也删不掉。这里的自定义函数把「字段缺失」与
+    /// 「显式 null」分开：缺失 → `None`，null → `Some(None)`，数值 → `Some(Some(n))`。
+    #[serde(default, deserialize_with = "double_option")]
+    pub task_max_concurrency: Option<Option<u64>>,
+}
+
+/// 「缺字段 / null / 有值」三态反序列化：缺失 → None，null → Some(None)，值 → Some(Some(v))。
+fn double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 /// `omp config list` 解析出的单个设置项（全量设置浏览器的数据源）
@@ -208,6 +228,12 @@ fn bool_at(root: &Value, path: &[&str]) -> Option<bool> {
     lookup(root, path).and_then(Value::as_bool)
 }
 
+/// 读取 `task.maxConcurrency` 这类数值键。非数字值（手改坏的 `"eight"`、
+/// 误写成序列）一律按「未设置」处理：界面显示空而非把脏值回显成生效值。
+fn number_at(root: &Value, path: &[&str]) -> Option<u64> {
+    lookup(root, path).and_then(Value::as_u64)
+}
+
 fn string_list_at(root: &Value, path: &[&str]) -> Vec<String> {
     lookup(root, path)
         .and_then(Value::as_sequence)
@@ -240,6 +266,27 @@ fn string_map_at(root: &Value, path: &[&str]) -> BTreeMap<String, String> {
 }
 
 /* ---------- YAML 写入助手 ---------- */
+
+/// 写入 `task.maxConcurrency`（单会话内子智能体并发上限）。
+///
+/// **校验与落盘必须走同一个函数**：UI 传来的值先在这里过一遍值域，
+/// 再写进 YAML——分成两步的话，校验放前端、后端只管写，
+/// 绕过界面的调用方就能把 0 / 65 写进配置。
+///
+/// 值域 1..=64：0 在引擎里是「不限」，但上游记录过某些版本把 0 clamp 成 1
+/// （并发退化为串行）；写坏比不写更危险，因此不提供 0 这一档。
+fn set_task_max_concurrency(root: &mut Value, value: u64) -> Result<(), String> {
+    if !(1..=64).contains(&value) {
+        return Err(format!(
+            "task.maxConcurrency 必须是 1 到 64 的整数（收到 {value}）"
+        ));
+    }
+    set_at(
+        root,
+        &["task", "maxConcurrency"],
+        Some(Value::Number(value.into())),
+    )
+}
 
 /// 删除 `path` 指向的键，并顺带清理因此变空的父映射链（避免残留 `theme: {}`）
 fn remove_at(root: &mut Value, path: &[&str]) -> Result<(), String> {
@@ -382,6 +429,7 @@ fn snapshot(cwd: Option<&str>) -> Result<OmpConfigSnapshot, String> {
         web_search_order: string_list_at(&root, &["providers", "webSearchOrder"]),
         web_search_exclude: string_list_at(&root, &["providers", "webSearchExclude"]),
         enabled_models: string_list_at(&root, &["enabledModels"]),
+        task_max_concurrency: number_at(&root, &["task", "maxConcurrency"]),
         project_path,
         project_exists,
     })
@@ -452,6 +500,13 @@ fn save_omp_config_impl(patch: OmpConfigPatch, cwd: Option<String>) -> Result<Om
     }
     if let Some(list) = patch.enabled_models.as_ref() {
         set_string_list(&mut root, &["enabledModels"], list)?;
+    }
+    if let Some(limit) = patch.task_max_concurrency {
+        match limit {
+            Some(value) => set_task_max_concurrency(&mut root, value)?,
+            // 清空 = 删键，回退 omp 内置默认 32
+            None => remove_at(&mut root, &["task", "maxConcurrency"])?,
+        }
     }
 
     write_root(&root)?;
@@ -1027,6 +1082,77 @@ mod tests {
         assert_eq!(roles.get("smol").map(String::as_str), Some("c/d"));
         // 非字符串值不应进入角色表
         assert!(!roles.contains_key("broken"));
+    }
+
+    /// 回归：`taskMaxConcurrency` 必须在 JSON 上区分「字段缺失」与「显式 null」。
+    ///
+    /// 曾经的 bug：直接写 `Option<Option<u64>>`，serde 把 null 折成外层 None
+    /// （= 不修改），`remove_at` 的删键分支永远不可达——并发上限设过之后删不掉。
+    #[test]
+    fn task_max_concurrency_patch_distinguishes_absent_from_null() {
+        let absent: OmpConfigPatch = serde_json::from_str("{}").unwrap();
+        assert!(
+            absent.task_max_concurrency.is_none(),
+            "字段缺失必须读成「不修改」"
+        );
+
+        let explicit_null: OmpConfigPatch =
+            serde_json::from_str(r#"{"taskMaxConcurrency": null}"#).unwrap();
+        assert_eq!(
+            explicit_null.task_max_concurrency,
+            Some(None),
+            "显式 null 必须读成「删除该键」"
+        );
+
+        let value: OmpConfigPatch = serde_json::from_str(r#"{"taskMaxConcurrency": 8}"#).unwrap();
+        assert_eq!(value.task_max_concurrency, Some(Some(8)));
+    }
+
+    #[test]
+    fn task_max_concurrency_round_trips_and_prunes_empty_parent() {
+        let mut root = parse("modelRoles:\n  default: a/b\n");
+        // 写入 4：保留其余键，落在 task.maxConcurrency
+        set_at(
+            &mut root,
+            &["task", "maxConcurrency"],
+            Some(Value::Number(4u64.into())),
+        )
+        .unwrap();
+        assert_eq!(number_at(&root, &["task", "maxConcurrency"]), Some(4));
+        assert_eq!(string_at(&root, &["modelRoles", "default"]), "a/b");
+
+        // 删除：键与空的父映射 task 一并清掉（不残留 `task: {}`）
+        remove_at(&mut root, &["task", "maxConcurrency"]).unwrap();
+        assert_eq!(number_at(&root, &["task", "maxConcurrency"]), None);
+        assert!(!render(&root).contains("task"), "应连带清掉空的 task 段");
+    }
+
+    #[test]
+    fn task_max_concurrency_reads_dirty_value_as_unset() {
+        // 手改坏的字符串 / 序列不能回显成「生效值」，界面按未设置（空）处理
+        let root = parse("task:\n  maxConcurrency: eight\n");
+        assert_eq!(number_at(&root, &["task", "maxConcurrency"]), None);
+        let list = parse("task:\n  maxConcurrency: [8]\n");
+        assert_eq!(number_at(&list, &["task", "maxConcurrency"]), None);
+    }
+
+    #[test]
+    fn task_max_concurrency_rejects_zero_and_out_of_range() {
+        // 0 在引擎里是「不限」，但上游有把 0 clamp 成 1（串行）的版本；
+        // 越界值与 0 一律拒绝，写坏比不写更危险。
+        for bad in [0u64, 65, 999] {
+            let mut root = parse("{}\n");
+            let error = set_task_max_concurrency(&mut root, bad).unwrap_err();
+            assert!(
+                error.contains("task.maxConcurrency") && error.contains(&bad.to_string()),
+                "错误信息要点名键与收到的值：{error}"
+            );
+            // 被拒后配置不得留下半写状态
+            assert_eq!(number_at(&root, &["task", "maxConcurrency"]), None);
+        }
+        let mut ok = parse("{}\n");
+        set_task_max_concurrency(&mut ok, 64).unwrap();
+        assert_eq!(number_at(&ok, &["task", "maxConcurrency"]), Some(64));
     }
 
     #[test]

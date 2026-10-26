@@ -8,15 +8,16 @@ export { elementPlusLocales, type ElementPlusLocaleKey } from './element-plus'
 
 const STORAGE_KEY = 'myui-locale'
 
-function readStoredLocale(): LocaleCode {
-  if (typeof window === 'undefined') return DEFAULT_LOCALE
+/** 用户显式选过的语言；未选择（无记录）返回 null，由调用方决定回退。 */
+export function getExplicitLocale(): LocaleCode | null {
+  if (typeof window === 'undefined') return null
   try {
     const value = window.localStorage.getItem(STORAGE_KEY) as LocaleCode | null
     if (value && (SUPPORTED_LOCALES as readonly string[]).includes(value)) return value
   } catch {
-    // 隐私模式等异常时直接回退默认。
+    // 隐私模式等异常时按「未选择」处理。
   }
-  return DEFAULT_LOCALE
+  return null
 }
 
 /**
@@ -31,7 +32,7 @@ const messages: Record<LocaleCode, DeepMessageRecord> = { en, 'zh-CN': zh }
 export const i18n = createI18n<DeepMessageRecord, LocaleCode, false>({
   legacy: false,
   globalInjection: true,
-  locale: readStoredLocale(),
+  locale: getStoredLocale(),
   fallbackLocale: DEFAULT_LOCALE,
   messages,
 })
@@ -56,8 +57,9 @@ export function setLocale(code: LocaleCode) {
   }
 }
 
+/** 桌面端初始语言：有记录用记录，否则回退默认（中文）。 */
 export function getStoredLocale(): LocaleCode {
-  return readStoredLocale()
+  return getExplicitLocale() ?? DEFAULT_LOCALE
 }
 
 export default i18n

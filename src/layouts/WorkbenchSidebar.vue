@@ -36,12 +36,15 @@ import {
   allSessions,
   displayRunState,
   idleLiveSessions,
+  isSessionKeepAlive,
   isTaskAlive,
+  getTaskSession,
   isTaskAwaitingInput,
   isTaskBusy,
   killSessionByTabId,
   killTaskSession,
   planViewedVersion,
+  setSessionKeepAlive,
   visibleRunState,
   type TaskRunState,
 } from '@/services/omp/session-registry'
@@ -55,8 +58,7 @@ import { rekeyProjectMemories } from '@/services/omp/session-memories'
 import { logInfo } from '@/services/logger'
 import { useBusinessTypeLabel } from '@/composables/useBusinessTypeLabel'
 import { useAppPerf } from '@/composables/useAppPerf'
-import { formatFileSize } from '@/utils/format'
-import type { AppPerfCategory } from '@/api/omp/types'
+import AppPerfPanel from './components/AppPerfPanel.vue'
 import { useOmpPromptsStore } from '@/stores/modules/omp-prompts'
 import { appUpdateAvailable, appUpdateTag } from '@/services/omp/app-update-flag'
 import { remoteEnabled } from '@/services/omp/remote-flag'
@@ -127,17 +129,47 @@ const visibleGroups = computed(() => {
   return orderProjects(groups, projectsStore.projectOrder)
 })
 
+/** 项目头三档计数的固定展示顺序：绿（运行中）→ 黄（运行完成）→ 红（失败） */
+const PROJECT_STATE_ORDER = ['running', 'done', 'failed'] as const
+type ProjectStateKey = (typeof PROJECT_STATE_ORDER)[number]
+
+/** 档位 → i18n 键（徽标的 title / aria-label） */
+const PROJECT_STATE_LABEL_KEY: Record<ProjectStateKey, string> = {
+  running: 'omp.projectRunningCount',
+  done: 'omp.projectDoneCount',
+  failed: 'omp.projectFailedCount',
+}
+
+interface ProjectStateCounts {
+  running: number
+  done: number
+  failed: number
+}
+
+const EMPTY_STATE_COUNTS: ProjectStateCounts = { running: 0, done: 0, failed: 0 }
+
 /**
- * 各项目下「会话实例运行中」的会话数：项目头右侧徽标的数据源。
+ * 各项目下按会话状态分档的会话数：项目头右侧三档徽标的数据源。
+ *
+ * 只统计**进程存活**的会话（isTaskAlive）：这个读数回答的是「该项目现在有几条
+ * 会话在跑、各跑成什么样」，进程已退出的历史会话不在此列（它们的记录在行内）。
+ * 状态取 visibleRunState——与行内右侧状态点同源，所以三档数字与行里的点数
+ * 永远对得上；stopped（存活但还没跑过回合）不进任何一档。
  *
  * 按项目缓存成 Map 而不是模板里现算：徽标挂在每个分组头上，模板一次渲染要
  * 对每组遍历全部会话；一个项目几十条会话时，每次重渲染都重扫一遍纯属浪费。
  * Map 按 cwd 索引，模板只做一次查找。
  */
-const runningCountByProject = computed(() => {
-  const counts = new Map<string, number>()
+const stateCountByProject = computed(() => {
+  const counts = new Map<string, ProjectStateCounts>()
   for (const group of visibleGroups.value) {
-    counts.set(group.cwd, group.tasks.filter((task) => isTaskAlive(task.id)).length)
+    const entry: ProjectStateCounts = { running: 0, done: 0, failed: 0 }
+    for (const task of group.tasks) {
+      if (!isTaskAlive(task.id)) continue
+      const state = visibleRunState(task.id)
+      if (state === 'running' || state === 'done' || state === 'failed') entry[state] += 1
+    }
+    counts.set(group.cwd, entry)
   }
   return counts
 })
@@ -333,8 +365,14 @@ const projectMenuItems = (group: { tasks: unknown[] }): MyDropdownItem[] => {
 
 const sessionMenuItems = (taskId: string): MyDropdownItem[] => {
   const items: MyDropdownItem[] = []
-  // 只有后台还在跑的会话才给「停止会话」（结束 omp 子进程释放内存，会话记录保留）
-  if (isTaskAlive(taskId)) items.push({ command: 'stop', label: t('omp.menuStopSession') })
+  // 只有后台还在跑的会话才给「停止会话」与「保活」：进程没了，
+  // 前者无从结束、后者也无从保护。
+  if (isTaskAlive(taskId)) {
+    items.push(
+      { command: 'stop', label: t('omp.menuStopSession') },
+      { command: 'keepAlive', label: isSessionKeepAlive(taskId) ? t('omp.menuUnkeepAlive') : t('omp.menuKeepAlive') },
+    )
+  }
   items.push({
     command: 'pin',
     label: projectsStore.isSessionPinned(taskId) ? t('omp.taskUnpin') : t('omp.taskPin'),
@@ -526,6 +564,15 @@ const perf = useAppPerf()
 const perfAvailable = perf.available
 const perfCpuText = perf.cpuText
 const perfMemoryText = perf.memoryText
+/** 面板抬头（无障碍名与面板共用一份） */
+const perfHeadText = computed(() => t('omp.perfDetailHead', { n: perf.processCount.value }))
+// 面板各读数：script setup 只解包顶层 ref，perf 的属性是 ref、必须在这里取出
+const perfProcessCount = perf.processCount
+const perfWorkingSetBytes = perf.workingSetBytes
+const perfCommitBytes = perf.commitBytes
+const perfCategories = perf.categories
+const perfSessions = perf.sessions
+const perfTop = computed(() => perf.snapshot.value?.top ?? [])
 
 /** 释放进行中（避免重复点击叠加） */
 const releasing = ref(false)
@@ -576,51 +623,34 @@ async function releaseIdleSessions(): Promise<void> {
 
 
 /**
- * 进程性质 → i18n 键。显式表而非拼 key：拼 key 时改一个类别名会静默变成
- * "找不到词条"的字面量，locale parity 测试查不出来（key 是算出来的，
- * 不在词条文件里）。
- */
-const PERF_CATEGORY_LABEL_KEY: Record<AppPerfCategory, string> = {
-  ui: 'omp.perfCategory.ui',
-  engine: 'omp.perfCategory.engine',
-  mcp: 'omp.perfCategory.mcp',
-  userTool: 'omp.perfCategory.userTool',
-}
-/**
- * 占用明细（悬停气泡）。
+ * 会话 tabId → 会话标题（占用面板「各会话占用」分区用）。
  *
- * 三段：总量（工作集 / 提交量）→ 按性质分解 → 树里最大的几个进程，每项一行、
- * 名称靠左用量靠右。性质分解是必需的：用户看到 2GB 时会想知道其中多少是自己的
- * 界面、多少是引擎在替他项目跑的语言服务——不分解就只能自己猜。
+ * 标题取侧栏同一份来源（projectsStore.sessionTitleOf，含用户改名），保证
+ * 面板里看到的名字与侧栏一致；取不到时回落到引擎上报的会话名。
  *
- * 用量一律 formatFileSize（B / KB / MB / GB 自动进位），只把整数的 ".0" 去掉：
- * 「529.0 MB」读起来像精度噪声，「1.5 GB」的小数却是有效信息。
+ * 两段来源：
+ * 1. 侧栏可见会话 —— 遍历可见分组，按 taskId 找到绑定的 tabId；
+ * 2. 所有在跑的会话 —— 工作流 actor（后台任务）的 tabId 不在侧栏里，
+ *    但同样占真实内存，不给它标题就会在面板里显示成裸 tabId。
+ *    引擎上报的会话名（status.sessionName）这时是唯一的可读名字。
  */
-function formatUsage(bytes: number): string {
-  return formatFileSize(bytes, 1).replace(/\.0(?= )/, '')
-}
-
-const perfHeadText = computed(() =>
-  t('omp.perfDetailHead', { n: perf.processCount.value }),
-)
-const perfCommitText = computed(() =>
-  t('omp.perfDetailCommit', { commit: formatUsage(perf.commitBytes.value) }),
-)
-const perfCategoryRows = computed(() =>
-  perf.categories.value.map((item) => ({
-    key: item.category,
-    name: `${t(PERF_CATEGORY_LABEL_KEY[item.category])}${t('omp.perfCategoryCount', { n: item.processCount })}`,
-    size: formatUsage(item.workingSetBytes),
-  })),
-)
-/** 同名进程会重复出现（多个 msedgewebview2），key 用「下标 + 名字」保唯一 */
-const perfProcessRows = computed(() =>
-  (perf.snapshot.value?.top ?? []).map((proc, index) => ({
-    key: `${index}-${proc.name}`,
-    name: proc.name,
-    size: formatUsage(proc.workingSetBytes),
-  })),
-)
+const perfSessionTitles = computed<Record<string, string>>(() => {
+  const titles: Record<string, string> = {}
+  for (const group of visibleGroups.value) {
+    for (const task of group.tasks) {
+      const session = getTaskSession(task.id)
+      if (!session) continue
+      const name = projectsStore.sessionTitleOf(task.id, '') || session.state.status.sessionName
+      if (name.trim()) titles[session.tabId] = name.trim()
+    }
+  }
+  for (const session of allSessions()) {
+    if (titles[session.tabId]) continue
+    const name = session.state.status.sessionName
+    if (name.trim()) titles[session.tabId] = name.trim()
+  }
+  return titles
+})
 
 function timeLabel(modified: number): string {
   const { key, n } = relativeTimeKey(modified)
@@ -834,15 +864,14 @@ function runningCountOf(group: { tasks: Array<{ id: string }> }): number {
 }
 
 /**
- * 该分组里「会话实例运行中」的会话数（项目头右侧徽标）。
+ * 该分组的三档状态计数（项目头右侧徽标）。
  *
- * 判据用 isTaskAlive（会话行左侧那颗呼吸绿点）而不是批量归档那套 busy 口径：
- * 徽标必须与行里看得见的点对得上——数字和点数不一致，用户会以为界面漏渲染。
- * 归档口径更宽（含等回应、后台在途），两处语义不同，不能共用一个函数。
- * 计的是分组下**全部**会话（不受「显示更多」的折叠影响），否则展开前后数字会跳。
+ * 判据用 isTaskAlive + visibleRunState，与行内右侧状态点同一口径——数字和点数
+ * 不一致，用户会以为界面漏渲染。计的是分组下**全部**会话（不受「显示更多」
+ * 折叠影响），否则展开前后数字会跳。
  */
-function runningSessionCount(group: { cwd: string }): number {
-  return runningCountByProject.value.get(group.cwd) ?? 0
+function stateCountsOf(group: { cwd: string }): ProjectStateCounts {
+  return stateCountByProject.value.get(group.cwd) ?? EMPTY_STATE_COUNTS
 }
 
 /** 时间视图的操作条不在分组上下文里，用这两个 computed 读目标项目的统计 */
@@ -975,6 +1004,13 @@ async function onTaskCommand(item: MyDropdownItem, task: { id: string; title: st
     case 'stop':
       killSession(task.id)
       break
+    case 'keepAlive': {
+      // 切换后立即提示：反馈只有 6px 状态点变色，加一句 toast 才不用凑近看
+      const next = !isSessionKeepAlive(task.id)
+      setSessionKeepAlive(task.id, next)
+      toast(next ? t('omp.sessionKeepAliveOn') : t('omp.sessionKeepAliveOff'), { type: 'success' })
+      break
+    }
     case 'pin':
       projectsStore.toggleSessionPin(task.id)
       break
@@ -1242,23 +1278,29 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                   <ProjectTypeBadge :type="group.type" />
                   <span class="wb-group-name">{{ group.project }}</span>
                 </button>
-                <!-- 右侧读数区：运行中会话数 + 会话总数，整组顶到行尾。
-                     auto 外边距挂在这层：计数框自身的 auto 只能有一段生效，
-                     徽标插进来后两个数字会被分开推到两端。 -->
+                <!-- 右侧读数区：三档状态计数（绿运行中 / 黄已完成 / 红失败）+ 会话总数，
+                     整组顶到行尾。auto 外边距挂在这层：计数框自身的 auto 只能有一段
+                     生效，徽标插进来后两组数字会被分开推到两端。
+                     三档固定顺序，0 的档不占位；裸数字对读屏没有意义，故每档都给
+                     对象化名称（点本身是装饰，aria-hidden）。 -->
                 <span class="wb-group-metrics">
-                  <!-- 运行中的会话数：点按会话实例的存活点同一档呼吸（.is-pulse），
-                       数字不闪（闪字看不清），由点负责「还在跑」的信号。0 时不占位。
-                       裸数字对读屏没有意义，故给它对象化名称（点本身是装饰，aria-hidden）。 -->
-                  <span
-                    v-if="runningSessionCount(group)"
-                    class="wb-group-running"
-                    role="img"
-                    :aria-label="t('omp.projectRunningCount', { n: runningSessionCount(group) })"
-                    :title="t('omp.projectRunningCount', { n: runningSessionCount(group) })"
-                  >
-                    <span class="wb-group-running-dot is-pulse" aria-hidden="true" />
-                    {{ runningSessionCount(group) }}
-                  </span>
+                  <template v-for="state in PROJECT_STATE_ORDER" :key="state">
+                    <span
+                      v-if="stateCountsOf(group)[state]"
+                      class="wb-group-state"
+                      :class="`is-${state}`"
+                      role="img"
+                      :aria-label="t(PROJECT_STATE_LABEL_KEY[state], { n: stateCountsOf(group)[state] })"
+                      :title="t(PROJECT_STATE_LABEL_KEY[state], { n: stateCountsOf(group)[state] })"
+                    >
+                      <span
+                        class="wb-group-state-dot"
+                        :class="{ 'is-pulse': state === 'running' }"
+                        aria-hidden="true"
+                      />
+                      {{ stateCountsOf(group)[state] }}
+                    </span>
+                  </template>
                   <!-- 会话数独立成框，钉在 + 号前：原来它挤在项目名尾巴上，量级与名字糊成一片 -->
                   <span class="wb-group-count">{{ group.tasks.length }}</span>
                 </span>
@@ -1318,6 +1360,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                   :pinned="projectsStore.isSessionPinned(task.id)"
                   :alive="isTaskAlive(task.id)"
                   :awaiting-input="sessionAwaitingInput(task.id)"
+                  :keep-alive="isSessionKeepAlive(task.id)"
                   :run-state="sessionRunState(task.id)"
                   :run-title="sessionRunTitle(task.id)"
                   :time-text="timeLabel(task.modified)"
@@ -1381,6 +1424,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
           :pinned="projectsStore.isSessionPinned(entry.task.id)"
           :alive="isTaskAlive(entry.task.id)"
           :awaiting-input="sessionAwaitingInput(entry.task.id)"
+          :keep-alive="isSessionKeepAlive(entry.task.id)"
           :run-state="sessionRunState(entry.task.id)"
           :run-title="sessionRunTitle(entry.task.id)"
           :time-text="timeLabel(entry.task.modified)"
@@ -1463,26 +1507,15 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
         <!-- 内容走 content 插槽：tooltip 的 content 属性只能是一段文字，
              多行对齐的表格塞不进去。 -->
         <template #content>
-          <div class="perf-panel">
-            <div class="perf-panel-head">
-              <span class="perf-panel-title">{{ perfHeadText }}</span>
-              <span class="perf-panel-total">{{ perfMemoryText }}</span>
-            </div>
-            <div class="perf-panel-sub">{{ perfCommitText }}</div>
-            <div class="perf-panel-rows">
-              <div v-for="row in perfCategoryRows" :key="row.key" class="perf-panel-row">
-                <span class="perf-panel-name">{{ row.name }}</span>
-                <span class="perf-panel-size">{{ row.size }}</span>
-              </div>
-            </div>
-            <div class="perf-panel-label">{{ t('omp.perfDetailTop') }}</div>
-            <div class="perf-panel-rows">
-              <div v-for="row in perfProcessRows" :key="row.key" class="perf-panel-row">
-                <span class="perf-panel-name perf-panel-name--proc">{{ row.name }}</span>
-                <span class="perf-panel-size">{{ row.size }}</span>
-              </div>
-            </div>
-          </div>
+          <AppPerfPanel
+            :process-count="perfProcessCount"
+            :working-set-bytes="perfWorkingSetBytes"
+            :commit-bytes="perfCommitBytes"
+            :categories="perfCategories"
+            :top="perfTop"
+            :sessions="perfSessions"
+            :session-titles="perfSessionTitles"
+          />
         </template>
       </el-tooltip>
       <MyTooltip :content="t('omp.perfReleaseHint')" placement="top">
@@ -2033,8 +2066,8 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
   color: inherit;
 }
 
-/* 右侧读数区：运行中会话数 + 会话总数。margin-left:auto 挂在这层而不是
-   计数框上——auto 只能有一段生效，徽标插进来后两个数字会被推到两端。
+/* 右侧读数区：三档状态计数 + 会话总数。margin-left:auto 挂在这层而不是
+   计数框上——auto 只能有一段生效，徽标插进来后两组数字会被推到两端。
    计数框与 + 号仍在行尾，量级与名字不糊在一起。 */
 .wb-group-metrics {
   margin-left: auto;
@@ -2044,32 +2077,47 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
   flex-shrink: 0;
 }
 
-/* 运行中的会话数：绿点 + 数字，点按会话存活点同一档呼吸（.is-pulse）。
-   数字保持静态——闪动的数字读不出来，呼吸只由点负责。 */
-.wb-group-running {
+/* 项目头状态徽标：一颗实心点 + 数字，按会话状态着色（绿运行中 / 黄已完成 / 红失败）。
+   点用实心而非空心环——这个读数是「会话跑成什么样」的结果，不是「进程在不在」的
+   空心标记；行内那颗存活点仍保持空心，两处语义靠位置与形状分开。
+   数字保持静态（闪动的数字读不出来），呼吸只由「运行中」那档的点负责。 */
+.wb-group-state {
   display: inline-flex;
   align-items: center;
   gap: 3px;
   height: 16px;
   padding: 0 6px;
   border-radius: $radius-full;
-  background: color-mix(in srgb, var(--success) 12%, transparent);
-  color: var(--success);
   font-family: $font-mono;
   font-size: 10px;
   font-variant-numeric: tabular-nums;
   line-height: 1;
   user-select: none;
+
+  /* 三档配色与 status-semantics.ts 的 TASK_RUN_STATE_SEMANTICS 同源：
+     running=success / done=warning / failed=danger */
+  &.is-running {
+    background: color-mix(in srgb, var(--success) 12%, transparent);
+    color: var(--success);
+  }
+
+  &.is-done {
+    background: color-mix(in srgb, var(--warning) 12%, transparent);
+    color: var(--warning);
+  }
+
+  &.is-failed {
+    background: color-mix(in srgb, var(--danger) 12%, transparent);
+    color: var(--danger);
+  }
 }
 
-/* 呼吸点：与侧栏会话的「会话实例运行中」那颗点同形同色（6px 空心环 + --success），
-   缩到 0.82 也不至于糊成一团（与 SidebarSessionRow 的 .wb-status 同一档）。 */
-.wb-group-running-dot {
+/* 状态点：实心圆，颜色继承所在徽标。6px 与行内状态点同尺，缩到 0.82 也不糊。 */
+.wb-group-state-dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: transparent;
-  border: 1.5px solid currentColor;
+  background: currentColor;
   opacity: 0.9;
 }
 

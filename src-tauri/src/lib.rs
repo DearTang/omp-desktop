@@ -9,6 +9,7 @@ mod auth_capture;
 mod capabilities;
 mod clipboard_files;
 mod context_files;
+mod crash_marker;
 mod evolution;
 mod engine_caps;
 mod file_storage;
@@ -17,6 +18,7 @@ mod git;
 mod http;
 mod image_files;
 mod info;
+mod lock_util;
 mod log_export;
 mod logging;
 mod minimax_code_auth;
@@ -156,6 +158,14 @@ pub fn run() {
                 std::env::consts::OS,
                 std::env::consts::ARCH
             );
+            // 异常退出取证：写本次的存活标记，并检查上次是否非正常结束。
+            // 必须放在 setup 最前面 —— 它要在日志插件接管后第一时间把
+            // 「上次是被强杀的」这条关键证据落进 app.log，否则下次再发生仍然无痕。
+            if let Ok(log_dir) = app.path().app_log_dir() {
+                for finding in crash_marker::mark_started(&log_dir) {
+                    log::error!("{finding}");
+                }
+            }
             // 开机自启动：修正失效/不规范的启动项（应用更新、目录搬迁后自动纠正），
             // 并把当前登记状态写进日志，便于排查「自启动没生效」
             system::bootstrap(app.handle());
@@ -387,6 +397,7 @@ pub fn run() {
                 quota::quota_sources_set,
                 quota::quota_query_test,
                 quota::quota_refresh_all,
+                quota::quota_login_profile,
                 quota::zcode_reset::zcode_reset_status,
                 quota::zcode_reset::zcode_reset_use,
                 quota::zcode_reset::zcode_reset_idempotency_key,
@@ -448,6 +459,15 @@ pub fn run() {
                     pty::kill_all(app);
                 }
                 _ => {}
+            }
+            // 存活标记只在**真正退出**时删：RunEvent::Exit 是「进程即将结束」的
+            // 最后一次回调，ExitRequested 还可能被 prevent_exit 拦下（那就不算退出）。
+            // 被强杀 / 崩溃时这里根本不会执行 —— 标记残留，下次启动据此报异常退出。
+            // 用引用匹配：RunEvent 只 derive 了 Debug，匹配会把它移走。
+            if matches!(&event, tauri::RunEvent::Exit) {
+                if let Ok(log_dir) = app.path().app_log_dir() {
+                    crash_marker::mark_clean_exit(&log_dir);
+                }
             }
         });
 }

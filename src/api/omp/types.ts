@@ -505,6 +505,26 @@ export interface QuotaSnapshot {
    *  带空 metrics + 这段文案——否则界面既看不到这家、也拿不到原因。
    *  可选：旧版本广播出去的快照没有这个字段 */
   error?: string
+  /** **账号档案**（登录抓取的凭据档案 id）：账号级资源（重置券 / 积分 /
+   *  订阅额度）按它取登录态。可选：旧版本快照没有这个字段 */
+  accountProfile?: string
+  /** **登录页模板档案** id：派生该账号的登录捕获档案时用它（登录页与取回字段
+   *  跟模板一样，只有账号不同）。空串 = 该线没有登录档案。
+   *  可选：旧版本广播出去的快照没有这个字段 */
+  captureTemplate?: string
+}
+
+/**
+ * 一条线该用哪个登录档案（Rust 侧 `quota_login_profile` 算出）。
+ *
+ * 规则只有 Rust 侧一份实现：前端自己算必然与它漂移（按 A 登录、按 B 取数，
+ * 登录成功却仍说未登录）。
+ */
+export interface QuotaLoginProfile {
+  /** 这条源绑定的账号档案 id（取凭据用） */
+  profile: string
+  /** 登录页模板档案 id（派生捕获档案用；空串 = 该线没有登录档案） */
+  template: string
 }
 
 /** 点路径候选：按顺序取第一个能解析成数字的值，再乘 scale */
@@ -560,6 +580,10 @@ export interface QuotaSource {
   /** 自定义模板变量：额外支持 {{name}} 渲染（如 New API 的 {{userId}}） */
   extraVars: Record<string, string>
   // 查询间隔已全局统一（quota store 的 QUOTA_REFRESH_MS），不再按源配置
+  /** **账号档案**（登录抓取的凭据档案 id）：账号级资源（重置券 / 积分 /
+   *  订阅额度）按它取登录态。空串 = 尚未分配（Rust 侧读配置时算好并落盘）。
+   *  可选：旧版配置文件没有这个字段 */
+  accountProfile?: string
 }
 
 /** 广播载荷：primary = 生效的默认配额供应商（用户显式指定，或回落到第一个启用的源），
@@ -826,6 +850,12 @@ export interface OmpConfigSnapshot {
   webSearchExclude: string[]
   /** `enabledModels` 白名单（空 = 未设置，全部模型可用）；只约束会话侧的模型选择器 */
   enabledModels: string[]
+  /**
+   * `task.maxConcurrency`：单会话内可并发的子智能体数上限。
+   * null = 未设置（走 omp 内置默认 32）。引擎侧是 session 级信号量，
+   * 每个会话各算一份——多开会话的总并发是该值的倍数。
+   */
+  taskMaxConcurrency: number | null
   /** 当前工作区项目级配置路径（只读展示） */
   projectPath: string
   projectExists: boolean
@@ -877,6 +907,10 @@ export interface OmpConfigPatch {
   webSearchOrder?: string[]
   webSearchExclude?: string[]
   enabledModels?: string[]
+  /**
+   * `task.maxConcurrency`：省略 = 不修改；null = 删除该键（回退 omp 内置默认 32）。
+   */
+  taskMaxConcurrency?: number | null
 }
 
 /** omp 安装状态（Rust check_omp_install）：用于「未安装 → 引导安装 / 已安装 → 提示更新」 */
@@ -970,6 +1004,8 @@ export interface AppPerfSnapshot {
   categories: AppPerfCategoryStat[]
   /** 工作集最大的若干进程 */
   top: AppPerfProcess[]
+  /** 各会话占用（按工作集降序）：按会话根进程的子树聚合 */
+  sessions: AppPerfSession[]
 }
 
 /** 进程性质：界面 / 引擎 / MCP 服务 / 用户项目的工具链 */
@@ -986,6 +1022,16 @@ export interface AppPerfProcess {
   workingSetBytes: number
   commitBytes: number
   category: AppPerfCategory
+}
+
+/** 一个会话的占用合计：该会话根进程及其全部后代 */
+export interface AppPerfSession {
+  /** 会话标签 id（前端用它取会话标题） */
+  tabId: string
+  workingSetBytes: number
+  commitBytes: number
+  /** 该会话的进程数（根进程 + 后代） */
+  processCount: number
 }
 
 /** 子智能体条目（Rust list_capabilities，来源 ~/.omp/agent/agents、.omp/agents 与内置） */

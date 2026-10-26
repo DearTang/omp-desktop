@@ -14,6 +14,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::approval_overlay::OverlayLockExt;
+use crate::lock_util::lock;
 use crate::session_process::{
     spawn_omp_session, SessionChildStdin, SessionExit, SessionJob, SessionProcess, SessionSpawn,
 };
@@ -102,6 +103,9 @@ pub struct AgentProcess {
     pub job: SessionJob,
     exit_notified: Arc<AtomicBool>,
     on_exit: Option<AgentExitObserver>,
+    /// 会话根进程 pid：占用采样按它展开该会话的整棵进程子树。
+    /// 单独存一份而不去锁 child 读——watcher 每 250ms 轮询那个互斥量。
+    pub pid: u32,
 }
 
 impl AgentProcess {
@@ -124,12 +128,24 @@ impl AgentRegistry {
         tab_id: &str,
         child: &Arc<Mutex<SessionProcess>>,
     ) -> Option<AgentProcess> {
-        let mut processes = self.0.lock().unwrap();
+        let mut processes = lock(&self.0);
         let current = processes.get(tab_id)?;
         if !Arc::ptr_eq(&current.child, child) {
             return None;
         }
         processes.remove(tab_id)
+    }
+
+    /// 在跑的会话：tabId → 根进程 pid。
+    ///
+    /// 占用采样（perf.rs）按 pid 展开子树求和，把「这条会话占了多少内存」算准。
+    /// 在进阻塞线程**之前**取完：注册表锁不进采样临界区。
+    pub fn session_pids(&self) -> Vec<(String, u32)> {
+        let processes = lock(&self.0);
+        processes
+            .iter()
+            .map(|(tab_id, process)| (tab_id.clone(), process.pid))
+            .collect()
     }
 }
 
@@ -234,7 +250,7 @@ impl StderrTail {
         if line.is_empty() {
             return;
         }
-        let mut guard = self.lines.lock().unwrap();
+        let mut guard = lock(&self.lines);
         guard.push_back(line.to_string());
         let mut total: usize = guard.iter().map(|item| item.len() + 1).sum();
         while total > STDERR_TAIL_BYTES {
@@ -247,7 +263,7 @@ impl StderrTail {
 
     /// 拼成单行（换行替换为 `⏎`），空缓冲返回空串
     fn joined(&self) -> String {
-        let guard = self.lines.lock().unwrap();
+        let guard = lock(&self.lines);
         guard.iter().cloned().collect::<Vec<_>>().join(" ⏎ ")
     }
 }
@@ -361,9 +377,9 @@ pub(crate) fn start_agent_process(
     // 锁到注册表写入为止：查重与插入之间必须串行（否则并发同 tab_id 会互相覆盖），
     // 但没必要把 PATH 扫描与 CreateProcess 也圈进来——那些是纯 CPU/IO，不碰注册表。
     // 锁中毒时取回内层错误继续用：一次 spawn panic 不该让之后所有会话都启动失败
-    let _startup_guard = START_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _startup_guard = lock(&START_LOCK);
     {
-        let processes = registry.0.lock().unwrap();
+        let processes = lock(&registry.0);
         if processes.contains_key(&tab_id) {
             return Err(format!("标签 {tab_id} 已有运行中的会话"));
         }
@@ -547,6 +563,10 @@ pub(crate) fn start_agent_process(
     // options.proxy 非空时优先——workflow 运行时快照带的显式代理，绕过全局设置。
     let proxy_url = crate::proxy::effective_url(options.proxy.as_deref());
     let proxy_url = proxy_url.as_deref();
+    // omp 只在本进程启动时读一次 models.yml：套餐通道的转发器地址若与本次实例的
+    // 端口/令牌不一致（另一构建写过、旧备份导入过、用户手改过），这一整个回合就是
+    // connection refused。起会话前对齐一次，代价是一次小文件读。
+    crate::zcode_proxy::sync_models_yml_before_session(app);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let spawned = match spawn_omp_session(&arg_refs, workspace, proxy_url, &guard_env) {
         Ok(spawned) => spawned,
@@ -582,7 +602,7 @@ pub(crate) fn start_agent_process(
     let started_at = std::time::Instant::now();
 
     // 先登记再启动监视线程：即使根进程极快退出，watcher 也能找到并清理这一代会话。
-    registry.0.lock().unwrap().insert(
+    lock(&registry.0).insert(
         tab_id.clone(),
         AgentProcess {
             child: Arc::clone(&child),
@@ -590,6 +610,7 @@ pub(crate) fn start_agent_process(
             job,
             exit_notified: Arc::clone(&exit_notified),
             on_exit: exit_observer.clone(),
+            pid,
         },
     );
     // 至此「写 overlay → spawn → 注册」整段完成，可以放锁：此后的 set/remove 都
@@ -648,7 +669,7 @@ pub(crate) fn start_agent_process(
     let watch_started = started_at;
     let watch_tail = stderr_tail.clone();
     thread::spawn(move || loop {
-        let status = match watch_child.lock().unwrap().try_wait() {
+        let status = match lock(&watch_child).try_wait() {
             Ok(status) => status,
             Err(error) => {
                 log::error!("omp 退出状态读取失败 tab={watch_tab}: {error}");
@@ -711,14 +732,14 @@ pub(crate) fn send_agent_line(
     line: &str,
 ) -> Result<(), String> {
     let stdin = {
-        let processes = registry.0.lock().unwrap();
+        let processes = lock(&registry.0);
         let process = processes.get(tab_id).ok_or_else(|| {
             log::warn!("发送失败：无运行中会话 tab={tab_id}");
             format!("标签 {tab_id} 没有运行中的会话")
         })?;
         Arc::clone(&process.stdin)
     };
-    let mut guard = stdin.lock().unwrap();
+    let mut guard = lock(&stdin);
     match guard.as_mut() {
         Some(pipe) => pipe.write_all(format!("{line}\n").as_bytes()).map_err(|e| {
             log::warn!("写入会话失败 tab={tab_id}: {e}");
@@ -733,7 +754,7 @@ pub(crate) fn send_agent_line(
 
 /// 停止并回收一个 actor；返回是否找到注册项。
 pub(crate) fn stop_agent_process(registry: &AgentRegistry, tab_id: &str) -> bool {
-    let process = registry.0.lock().unwrap().remove(tab_id);
+    let process = lock(&registry.0).remove(tab_id);
     let found = process.is_some();
     if let Some(process) = process {
         process.notify_exit(None);
@@ -838,7 +859,7 @@ pub async fn agent_send(
     line: String,
 ) -> Result<(), String> {
     let stdin = {
-        let processes = registry.inner().0.lock().unwrap();
+        let processes = lock(&registry.inner().0);
         let process = processes.get(&tab_id).ok_or_else(|| {
             log::warn!("发送失败：无运行中会话 tab={tab_id}");
             format!("标签 {tab_id} 没有运行中的会话")
@@ -846,7 +867,7 @@ pub async fn agent_send(
         Arc::clone(&process.stdin)
     };
     tauri::async_runtime::spawn_blocking(move || {
-        let mut guard = stdin.lock().unwrap();
+        let mut guard = lock(&stdin);
         match guard.as_mut() {
             Some(pipe) => pipe.write_all(format!("{line}\n").as_bytes()).map_err(|e| {
                 log::warn!("写入会话失败 tab={tab_id}: {e}");
@@ -888,7 +909,7 @@ pub async fn agent_stop(app: AppHandle, tab_id: String) -> Result<(), String> {
 pub fn kill_all(app: &AppHandle) {
     let registry = app.state::<AgentRegistry>();
     let drained: Vec<(String, AgentProcess)> = {
-        let mut guard = registry.inner().0.lock().unwrap();
+        let mut guard = lock(&registry.inner().0);
         guard.drain().collect()
     };
     if !drained.is_empty() {
@@ -899,7 +920,9 @@ pub fn kill_all(app: &AppHandle) {
         terminate_process(process);
     }
     for (_, process) in drained {
-        wait_process(process);
+        // 与单会话停止同一口径：Job 终止成功后进程必然立即退出，但若那条路径
+        // 自己失败了，无上限的 wait() 会把事件循环永久挂住（窗口已消失、进程不退）。
+        wait_process_bounded(process, STOP_WAIT_TIMEOUT);
     }
 }
 
@@ -908,14 +931,8 @@ fn terminate_process(process: &AgentProcess) {
         log::debug!("终止 omp Job 失败（进程可能已退出）: {error}");
     }
     #[cfg(not(target_os = "windows"))]
-    if let Err(error) = process.child.lock().unwrap().kill() {
+    if let Err(error) = lock(&process.child).kill() {
         log::debug!("终止 omp 根进程失败（进程可能已退出）: {error}");
-    }
-}
-
-fn wait_process(process: AgentProcess) {
-    if let Err(error) = process.child.lock().unwrap().wait() {
-        log::debug!("等待 omp 根进程退出失败: {error}");
     }
 }
 
@@ -925,7 +942,7 @@ fn wait_process_bounded(process: AgentProcess, timeout: std::time::Duration) {
     let deadline = std::time::Instant::now() + timeout;
     loop {
         let done = {
-            let mut child = process.child.lock().unwrap();
+            let mut child = lock(&process.child);
             match child.try_wait() {
                 Ok(Some(_)) => true,
                 Ok(None) => false,

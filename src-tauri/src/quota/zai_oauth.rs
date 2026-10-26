@@ -31,6 +31,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::http::client;
+use crate::lock_util::lock;
 
 /// OAuth 网关（授权与计费都在这一侧）
 const OAUTH_BASE: &str = "https://zcode.z.ai/api/v1/oauth/cli";
@@ -160,7 +161,7 @@ static FLOW: Mutex<Option<FlowState>> = Mutex::new(None);
 
 fn lock_flow() -> std::sync::MutexGuard<'static, Option<FlowState>> {
     // 毒化只在持锁期间 panic 时出现；这里退化成清空即可（本流程无不可恢复状态）
-    FLOW.lock().unwrap_or_else(|error| error.into_inner())
+    lock(&FLOW)
 }
 
 /* ---------- HTTP 小工具 ---------- */

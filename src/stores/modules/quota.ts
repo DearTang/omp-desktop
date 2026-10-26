@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { broadcastQuota, quotaQueryTest, quotaSourcesGet, quotaSourcesSet } from '@/api/omp/commands'
+import { broadcastQuota, quotaLoginProfile, quotaQueryTest, quotaSourcesGet, quotaSourcesSet } from '@/api/omp/commands'
 import { isTauriRuntime, listenChannel } from '@/api/omp/bridge'
 import type { QuotaBroadcast, QuotaSnapshot, QuotaSource } from '@/api/omp/types'
 import { defaultBaseUrlForPreset, snapshotDrained, suggestQuotaPreset } from '@/utils/quota'
@@ -66,6 +66,8 @@ export function blankQuotaSource(providerId: string, providerName: string, baseU
       metrics: [],
     },
     extraVars: {},
+    // 账号档案：空串 = 尚未分配（Rust 侧保存时算好并落盘）
+    accountProfile: '',
   }
 }
 
@@ -84,6 +86,28 @@ const dueAt: Map<string, number> = new Map()
  * 表现为「配了两家，只有一家显示数据，另一家永远空白」。
  */
 const sourceSeq: Map<string, number> = new Map()
+
+/**
+ * preset → 登录页模板档案 id（Rust 侧算，按 preset 缓存）。
+ *
+ * 规则只在 Rust 侧有一份实现（`quota_login_profile`）：这里不复制映射表，
+ * 复制出来的第二份必然与它漂移（前端按 A 登录、Rust 按 B 取数）。
+ */
+const templateCache = new Map<string, string>()
+
+async function captureTemplateOf(source: QuotaSource): Promise<string> {
+  const preset = source.preset.trim()
+  if (!preset) return ''
+  const cached = templateCache.get(preset)
+  if (cached !== undefined) return cached
+  try {
+    const resolved = await quotaLoginProfile(preset, source.providerId, source.accountProfile)
+    templateCache.set(preset, resolved.template)
+    return resolved.template
+  } catch {
+    return ''
+  }
+}
 
 export const useQuotaStore = defineStore('omp-quota', {
   state: (): QuotaState => ({
@@ -193,12 +217,17 @@ export const useQuotaStore = defineStore('omp-quota', {
 
     /** 整体覆盖配置并立即按新配置重排轮询 */
     async saveSources(sources: QuotaSource[]): Promise<void> {
+      // 档案由 Rust 侧分配（同一家的第二个账号要另起一个档案）：
+      // 先按提交值更新本地状态，保存成功后回读一次把 Rust 的分配结果带回来。
       this.sources = sources
       // 停用/删除的源必须当场失去快照：用户保存完就该看到列表变化，
       // 不用等下一轮查询（面板此时还渲染着上一份快照，看起来就是「保存没生效」）
       this.pruneSnapshots()
       if (!isTauriRuntime()) return
       await quotaSourcesSet(sources)
+      // 回读：Rust 落盘时才算好每个源绑哪个账号档案，前端拿到的必须是那个结果
+      // （提交值里新加的源没有档案，留着会让面板按 providerId 取别人的凭据）
+      await this.loadSources()
       // 新启用的源立刻到期，别让用户保存完还要等一个旧间隔
       for (const source of this.enabledSources) {
         if (!dueAt.has(source.providerId)) dueAt.set(source.providerId, 0)
@@ -248,6 +277,9 @@ export const useQuotaStore = defineStore('omp-quota', {
         // 面板的供应商列表里根本看不到这家，用户无从判断是「没配」还是「配了查不通」。
         // 先前的快照要一起丢掉——留着上一轮的数字等于展示陈旧数据冒充当前状态。
         const previous = this.snapshots[id]
+        // 模板档案要先取到再做快照赋值：把 await 放进含 `...this.snapshots` 的对象字面量里，
+        // 展开会在 await 之前求值，恢复后用旧基座整体覆盖，并发刷新时后来的源会抹掉先写的源
+        const captureTemplate = previous?.captureTemplate || (await captureTemplateOf(source))
         this.snapshots = {
           ...this.snapshots,
           [id]: {
@@ -261,6 +293,11 @@ export const useQuotaStore = defineStore('omp-quota', {
             metrics: [],
             fetchedAt: new Date().toISOString(),
             error: message,
+            // 失败态也要带档案与模板：面板的「去登录」靠它们定位该账号的捕获档案，
+            // 缺了就只剩一句报错、没有入口
+            accountProfile: previous?.accountProfile || source.accountProfile || '',
+            // 模板档案只在 Rust 侧有一份规则：不在这里复制映射表（复制必漂移）
+            captureTemplate,
           },
         }
         return 'error'

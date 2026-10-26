@@ -27,6 +27,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use crate::lock_util::lock;
 
 /// 客户端公开 client_id（桌面客户端与 CLI 共用；无第三方可用 id）
 const CLIENT_ID: &str = "mcode-public";
@@ -376,7 +377,7 @@ struct LoginFlow {
 static FLOW: Mutex<Option<LoginFlow>> = Mutex::new(None);
 
 fn lock_flow() -> std::sync::MutexGuard<'static, Option<LoginFlow>> {
-    FLOW.lock().unwrap_or_else(|error| error.into_inner())
+    lock(&FLOW)
 }
 
 fn clear_flow() {

@@ -22,6 +22,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useLocale } from '@/composables/useLocale'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
+import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { MyButton, MyDateRangeField, MyEmpty, MySegmented } from '@/components/MyUI'
 import { getUsageStats } from '@/api/omp/commands'
 import { isTauriRuntime } from '@/api/omp/bridge'
@@ -59,6 +60,22 @@ defineOptions({ name: 'UsagePanel' })
 
 const { t } = useLocale()
 const projectsStore = useOmpProjectsStore()
+const settingsStore = useOmpSettingsStore()
+
+/**
+ * 供应商 id → 展示名（models.yml 里的 alias）。
+ *
+ * 用量统计里的 provider 是 omp 写进会话的 provider **id**，不是别名：
+ * 自建供应商（`minimax-wu`）没有内置预设名，原样显示 id 时用户根本认不出
+ * 那是哪一家。models.yml 是 id 的真源，所以别名也从那里取。
+ */
+const providerAliases = computed<Record<string, string>>(() => {
+  const map: Record<string, string> = {}
+  for (const provider of settingsStore.providers) {
+    map[provider.id] = provider.alias || provider.id
+  }
+  return map
+})
 
 const loading = ref(false)
 const stats = ref<UsageStats | null>(null)
@@ -126,6 +143,9 @@ async function load(): Promise<void> {
 }
 
 onMounted(() => {
+  // 供应商别名来自 models.yml：设置页入口已读过，但面板可能被 keep-alive 之外的
+  // 路径直接挂载（工作台跳转），读一次保证别名表不是空的
+  void settingsStore.ensureProviders()
   void load()
 })
 
@@ -222,7 +242,9 @@ const modelRows = computed(() =>
 )
 
 const providerRows = computed(() =>
-  foldPivotRows(pivot(rangeBuckets.value, 'provider', t('omp.usageUnknownProvider')), 5, t('omp.usageOther')),
+  // 供应商不折叠：折叠会让第 6 名起的小供应商彻底消失（本机 11 个供应商时
+  // 第二家 MiniMax 会被折进「其他」，用户以为它没用量）。
+  pivot(rangeBuckets.value, 'provider', t('omp.usageUnknownProvider'), providerAliases.value),
 )
 
 const projectRows = computed(() => pivot(rangeBuckets.value, 'project', t('omp.usageUnknownProject')))

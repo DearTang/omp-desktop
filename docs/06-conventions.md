@@ -74,4 +74,10 @@ pnpm dev         # 起本地 + 浏览器过一遍改动页面（暗/亮主题都
 
 - 包管理器 **pnpm**（禁 npm/yarn lock 混入）；Python 侧 uv。
 - 依赖升级原则：跟随主版本锁文件统一升，不单独页面级 hack。
+- **`vue-tsc` 钉死 3.3.11**（不是 `^` 范围）：3.3.12/3.3.13 的模板代码生成会把
+  组件 prop 值里的 `//`（任何 URL）改写成块注释，生成的虚拟文件解析中断 ——
+  整个文件的模板作用域随之塌缩，`v-for` 变量报「Cannot find name」，而报错位置
+  与那处 URL 毫无关系（本仓 `LoginCaptureDialog.vue` 的 URL placeholder、
+  `settings/index.vue` 的 URL prop 都会触发）。已知上游缺陷
+  vuejs/language-tools#6264，暂无修复版；上游发新版后再放开。
 - SCSS 全局注入：`@use "@/styles/_variables.scss" as *;`（vite additionalData）——组件里直接用 `$space-2` 等，无需 import；**也意味着 `_variables.scss` 里不能写 CSS 规则**。

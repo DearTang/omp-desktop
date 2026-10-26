@@ -79,6 +79,14 @@ pub struct QuotaSnapshot {
     /// 带空 metrics + 错误文案进来，前端能区分「没配」与「配了但查不通」。
     #[serde(default)]
     pub error: String,
+    /// **账号档案**（登录抓取的凭据档案 id）：账号级资源（重置券 / 积分 /
+    /// 订阅额度）按它取登录态。前端据此调取数命令，避免两家共用一把会话。
+    #[serde(default)]
+    pub account_profile: String,
+    /// **登录页模板档案** id：派生该账号的登录捕获档案时用它（登录页与取回字段
+    /// 跟模板一样，只有账号不同）。空串 = 该线没有登录档案。
+    #[serde(default)]
+    pub capture_template: String,
 }
 
 impl QuotaSnapshot {
@@ -93,6 +101,8 @@ impl QuotaSnapshot {
             metrics: Vec::new(),
             fetched_at: extract::now_rfc3339(),
             error: String::new(),
+            account_profile: String::new(),
+            capture_template: String::new(),
         }
     }
 }
@@ -159,6 +169,13 @@ pub struct QuotaSource {
     pub extra_vars: BTreeMap<String, String>,
     // 查询间隔已全局统一在前端 store（QUOTA_REFRESH_MS = 30 秒），不再逐源配置。
     // 旧配置文件里的 `refreshMinutes` 由 serde 默认忽略，无需迁移脚本。
+    /// **账号档案**（登录抓取的凭据档案 id）：账号级资源按它取登录态。
+    ///
+    /// 空串 = 尚未分配（读配置时由 [`assign_account_profiles`] 算好并落盘）。
+    /// 账号级资源（智谱重置券、阶跃订阅额度、MiniMax 券与积分）天然是账号级的：
+    /// 同一家第二个账号必须有自己的档案，否则两个供应商共用一把会话，
+    /// 界面上两个胶囊内容一模一样（这正是「切到另一个供应商不生效」的根因）。
+    pub account_profile: String,
 }
 
 impl QuotaSource {
@@ -166,6 +183,76 @@ impl QuotaSource {
         !matches!(self.credential.as_str(), "custom" | "accountToken")
     }
 }
+
+/* ---------- 账号档案（账号级资源按它取登录态） ---------- */
+
+/// 该条线**内置**的登录档案 id（存量用户已登录的那把会话就挂在它下面）。
+///
+/// MiniMax 没有内置档案：它天生一家一账号，档案直接用 provider id
+/// （`minimax` / `minimax-wu`），凭据各落各的键。
+fn builtin_account_profile(preset: &str) -> Option<&'static str> {
+    match preset {
+        adapters::PRESET_ZHIPU => Some("zcode"),
+        adapters::PRESET_STEP => Some(crate::auth_capture::STEP_PROFILE_ID),
+        _ => None,
+    }
+}
+
+/// 该条线的**登录页模板**档案 id：给新账号派生捕获档案时复用它的字段名。
+///
+/// 与 [`builtin_account_profile`] 分开的原因：MiniMax 的取数档案是 provider id，
+/// 但它的登录页模板仍是内置的 `minimax`（登录页与取回字段都一样，只有账号不同）。
+pub fn capture_template_profile(preset: &str) -> Option<&'static str> {
+    match preset {
+        adapters::PRESET_ZHIPU => Some("zcode"),
+        adapters::PRESET_MINIMAX => Some(crate::auth_capture::MINIMAX_PROFILE_ID),
+        adapters::PRESET_STEP => Some(crate::auth_capture::STEP_PROFILE_ID),
+        _ => None,
+    }
+}
+
+/// 给所有源算好账号档案：**同一条线的内置档案只给第一个源**。
+///
+/// 「第一个」= 首次分配时的配置顺序。此后档案绑定**落盘**、不再重算——
+/// 设置页保存一条源会把它挪到列表末尾（`filter` + `push`），若按顺序重算，
+/// 存量用户已登录的那把会话会在改一次配置后易主，两个供应商又串味。
+fn assign_account_profiles(sources: &mut [QuotaSource]) -> bool {
+    let mut taken: Vec<String> = Vec::new();
+    let mut changed = false;
+    for source in sources.iter_mut() {
+        let explicit = source.account_profile.trim().to_string();
+        let profile = if !explicit.is_empty() {
+            explicit
+        } else {
+            match builtin_account_profile(&source.preset) {
+                Some(builtin) if !taken.iter().any(|item| item == builtin) => builtin.to_string(),
+                _ => source.provider_id.trim().to_string(),
+            }
+        };
+        if !taken.iter().any(|item| item == &profile) {
+            taken.push(profile.clone());
+        }
+        if source.account_profile != profile {
+            source.account_profile = profile;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// 该源该用哪个登录档案（档案字段为空时按单源规则兜底）。
+///
+/// 供「试查询」用：草稿还没进配置列表，没有顺序可言。
+pub fn account_profile_of(source: &QuotaSource) -> String {
+    let explicit = source.account_profile.trim();
+    if !explicit.is_empty() {
+        return explicit.to_string();
+    }
+    builtin_account_profile(&source.preset)
+        .map(|profile| profile.to_string())
+        .unwrap_or_else(|| source.provider_id.trim().to_string())
+}
+
 
 /* ---------- 模板变量 ---------- */
 
@@ -182,6 +269,22 @@ fn render_template(text: &str, source: &QuotaSource, credential: &str) -> String
     out
 }
 
+/// **URL 专用的**模板渲染：凭据一律不进 URL。
+///
+/// 为什么单独一套：URL 会出现在错误信息里（reqwest 的 `Error` Display 带
+/// 完整 URL），而错误串一路走到悬浮面板的 `<span>{{ current.error }}</span>`
+/// ——把 `{{apiKey}}` 渲染进 URL 等于把明文 Key 显示在屏幕上、也写进日志。
+/// 凭据该走的地方是请求头（`auth_header`）与请求体。
+fn render_url_template(text: &str, source: &QuotaSource) -> String {
+    let mut out = text
+        .replace("{{baseUrl}}", source.base_url.trim().trim_end_matches('/'))
+        .replace("{{providerId}}", source.provider_id.trim());
+    for (name, value) in &source.extra_vars {
+        out = out.replace(&format!("{{{{{name}}}}}"), value);
+    }
+    out
+}
+
 /* ---------- 声明式查询器 ---------- */
 
 async fn run_declarative(
@@ -189,7 +292,11 @@ async fn run_declarative(
     spec: &HttpRequestSpec,
     credential: &str,
 ) -> Result<QuotaSnapshot, String> {
-    let url = render_template(&spec.url, source, credential);
+    // 凭据不许进 URL：模板里写了就报错，不静默渲染
+    if spec.url.contains("{{apiKey}}") {
+        return Err("查询地址里不能放 {{apiKey}}：凭据会随 URL 出现在错误信息与日志中，请改用请求头".into());
+    }
+    let url = render_url_template(&spec.url, source);
     if url.trim().is_empty() {
         return Err("未配置查询地址".into());
     }
@@ -225,7 +332,9 @@ async fn run_declarative(
     let response = request
         .send()
         .await
-        .map_err(|error| format!("配额请求失败：{error}"))?;
+        // reqwest 的错误串带完整 URL（含用户自己拼进去的查询参数），
+        // 而这个错误会一路显示到悬浮面板。统一过一遍脱敏再出去。
+        .map_err(|error| format!("配额请求失败：{}", crate::redact::scrub(&error.to_string())))?;
     let status = response.status();
     let text = response
         .text()
@@ -291,10 +400,13 @@ fn extract_metric(root: &Value, spec: &MetricSpec, index: usize) -> QuotaMetric 
 /// 按 preset 分派。**所有查询器都从这里出，所以快照形状永远一致。**
 pub async fn query(source: &QuotaSource, app: Option<&tauri::AppHandle>) -> Result<QuotaSnapshot, String> {
     let credential = resolve_credential(source, app);
+    // 账号级资源（券 / 积分 / 订阅额度）按**账号档案**取登录态：
+    // 同一家第二个账号有自己的档案，两个供应商不再共用一把会话。
+    let profile = account_profile_of(source);
     let mut snapshot = match source.preset.as_str() {
         adapters::PRESET_ZHIPU => adapters::query_zhipu(source, &credential).await?,
-        adapters::PRESET_MINIMAX => adapters::query_minimax(source, &credential, app).await?,
-        adapters::PRESET_STEP => step::query_step(source, &credential, app).await?,
+        adapters::PRESET_MINIMAX => adapters::query_minimax(source, &credential, &profile, app).await?,
+        adapters::PRESET_STEP => step::query_step(source, &credential, &profile, app).await?,
         _ => {
             let spec = adapters::resolve_request(source);
             run_declarative(source, &spec, &credential).await?
@@ -307,18 +419,24 @@ pub async fn query(source: &QuotaSource, app: Option<&tauri::AppHandle>) -> Resu
     if snapshot.fetched_at.is_empty() {
         snapshot.fetched_at = extract::now_rfc3339();
     }
+    // 快照带上档案：前端要按它调账号级取数命令（券 / 积分 / 重置次数）
+    snapshot.account_profile = profile.clone();
+    snapshot.capture_template = capture_template_profile(&source.preset).unwrap_or_default().to_string();
     normalize(&mut snapshot);
     Ok(snapshot)
 }
 
 fn resolve_credential(source: &QuotaSource, app: Option<&tauri::AppHandle>) -> String {
     if source.credential == "accountToken" {
-        // 登录抓取的官网 token：按 providerId 从应用私有目录取
+        // 登录抓取的官网 token：按**账号档案**从应用私有目录取
+        // （同一家第二个账号各有各的档案，不能都读同一个键）
         return app
-            .and_then(|handle| crate::auth_capture::read_captured_token(handle, &source.provider_id))
+            .and_then(|handle| {
+                crate::auth_capture::read_captured_token(handle, &account_profile_of(source))
+            })
             .unwrap_or_default();
     }
-    // "both"（StepFun 专用）：控制台登录态由适配器自己按固定档案读，
+    // "both"（StepFun 专用）：控制台登录态由适配器自己按档案读，
     // 这里仍返回 API Key，余额查询才能用
     if source.uses_provider_key() {
         crate::models::provider_credential(&source.provider_id)
@@ -328,6 +446,7 @@ fn resolve_credential(source: &QuotaSource, app: Option<&tauri::AppHandle>) -> S
         source.custom_credential.trim().to_string()
     }
 }
+
 
 /// 按查询模板给出默认端点根地址（源里 `baseUrl` 为空时用）。
 ///
@@ -399,6 +518,11 @@ fn load_sources(app: &tauri::AppHandle) -> Result<Vec<QuotaSource>, String> {
     };
     if sources.is_empty() && migrate_legacy_zhipu_key(app) {
         sources.push(legacy_zhipu_source());
+    }
+    // 分配账号档案（存量配置没有这个字段）：算完**立刻落盘**，
+    // 让「哪个供应商用哪把会话」成为稳定事实——否则用户改一次配置
+    // （设置页保存会把源挪到列表末尾）就可能让存量登录态易主。
+    if assign_account_profiles(&mut sources) {
         save_sources(app, &sources)?;
     }
     Ok(sources)
@@ -430,18 +554,48 @@ fn legacy_zhipu_source() -> QuotaSource {
         international: false,
         credential: "custom".into(),
         custom_credential: String::new(),
+        account_profile: "zcode".into(),
         base_url: String::new(),
         request: HttpRequestSpec::default(),
         extra_vars: BTreeMap::new(),
     }
 }
 
+/// 配额源的地址校验。
+///
+/// 用户自填的第三方网关是**允许**的（这是功能本身），所以不限制主机；
+/// 但协议必须收敛到 http/https：`file:` / `javascript:` 之类交给 HTTP 客户端
+/// 没有意义，只会变成一条看不懂的失败。
+fn validate_source(source: &QuotaSource) -> Result<(), String> {
+    let base = source.base_url.trim();
+    if base.is_empty() {
+        return Ok(());
+    }
+    let parsed = reqwest::Url::parse(base)
+        .map_err(|error| format!("「{}」的查询地址不是合法 URL：{error}", source.provider_id))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(format!(
+            "「{}」的查询地址只支持 http/https，实际是 {}",
+            source.provider_id,
+            parsed.scheme()
+        ));
+    }
+    Ok(())
+}
+
 fn save_sources(app: &tauri::AppHandle, sources: &[QuotaSource]) -> Result<(), String> {
+    for source in sources {
+        validate_source(source)?;
+    }
+    // 落盘前补齐账号档案：新加的源还没有档案绑定，
+    // 而档案决定它读哪把会话（不补就是 provider id 与内置档案两种语义混用）。
+    let mut sources = sources.to_vec();
+    assign_account_profiles(&mut sources);
     let path = sources_path(app)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| format!("创建配置目录失败：{error}"))?;
     }
-    let text = serde_json::to_string_pretty(sources)
+    let text = serde_json::to_string_pretty(&sources)
         .map_err(|error| format!("序列化配额配置失败：{error}"))?;
     // 配额源含供应商 API Key：落盘后收紧权限（见 atomic_write_credential 的说明）
     crate::file_storage::atomic_write_credential(&path, text.as_bytes())
@@ -465,6 +619,42 @@ pub async fn quota_query_test(app: tauri::AppHandle, source: QuotaSource) -> Res
         return Err("缺少供应商".into());
     }
     query(&source, Some(&app)).await
+}
+
+/// 一条线该用哪个登录档案（前端「去登录」据此派生捕获档案）。
+///
+/// 返回两个值：
+/// - `template`：登录页模板档案 id（同一家第二个账号复用它的字段名与登录页）；
+/// - `profile`：这条源实际绑定的账号档案（取凭据用）。
+///
+/// 前端不自己算这两者：档案规则在 Rust 侧只有一份实现，两边各算一套
+/// 必然漂移（前端按 A 登录、Rust 按 B 取数，登录成功却仍说未登录）。
+#[tauri::command]
+pub async fn quota_login_profile(
+    preset: String,
+    provider_id: String,
+    account_profile: Option<String>,
+) -> Result<QuotaLoginProfile, String> {
+    let source = QuotaSource {
+        provider_id,
+        preset,
+        account_profile: account_profile.unwrap_or_default(),
+        ..Default::default()
+    };
+    Ok(QuotaLoginProfile {
+        profile: account_profile_of(&source),
+        template: capture_template_profile(&source.preset).unwrap_or_default().to_string(),
+    })
+}
+
+/// 登录档案信息（前端据此派生捕获档案并调取数命令）。
+#[derive(Serialize, Clone, Default, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaLoginProfile {
+    /// 这条源绑定的账号档案 id（取凭据用）
+    pub profile: String,
+    /// 登录页模板档案 id（派生捕获档案用；空串 = 该线没有登录档案）
+    pub template: String,
 }
 
 /// 手动刷新全部启用的配额源（悬浮面板刷新按钮）。
@@ -506,6 +696,8 @@ pub async fn quota_refresh_all(app: tauri::AppHandle) -> Result<(), String> {
                     source.base_url.trim().trim_end_matches('/').to_string()
                 };
                 failed.error = error;
+                failed.account_profile = account_profile_of(source);
+                failed.capture_template = capture_template_profile(&source.preset).unwrap_or_default().to_string();
                 snapshots.push(failed);
             }
         }
@@ -678,5 +870,154 @@ mod tests {
         };
         let metric = extract_metric(&root, &spec, 0);
         assert_eq!(metric.resets_at, "2025-09-04T15:33:20.000Z");
+    }
+
+    /// 同一条线的**第二个**账号必须拿到自己的档案：
+    /// 账号级资源（重置券 / 积分 / 订阅额度）共用一把会话就是看错账。
+    #[test]
+    fn second_account_of_the_same_line_gets_its_own_profile() {
+        let mut sources = vec![
+            QuotaSource {
+                provider_id: "minimax".into(),
+                preset: adapters::PRESET_MINIMAX.into(),
+                ..Default::default()
+            },
+            QuotaSource {
+                provider_id: "minimax-wu".into(),
+                preset: adapters::PRESET_MINIMAX.into(),
+                ..Default::default()
+            },
+        ];
+        assign_account_profiles(&mut sources);
+        assert_eq!(sources[0].account_profile, "minimax");
+        assert_eq!(sources[1].account_profile, "minimax-wu");
+    }
+
+    /// 智谱 / 阶跃的内置档案（存量用户已登录的那把会话）只给**第一个**源：
+    /// 第二个源另起档案，两个账号各看各的。
+    #[test]
+    fn builtin_profile_goes_to_the_first_source_only() {
+        let mut sources = vec![
+            QuotaSource {
+                provider_id: "zhipu-coding-plan".into(),
+                preset: adapters::PRESET_ZHIPU.into(),
+                ..Default::default()
+            },
+            QuotaSource {
+                provider_id: "zhipu-wu".into(),
+                preset: adapters::PRESET_ZHIPU.into(),
+                ..Default::default()
+            },
+        ];
+        assign_account_profiles(&mut sources);
+        assert_eq!(sources[0].account_profile, "zcode");
+        assert_eq!(sources[1].account_profile, "zhipu-wu");
+    }
+
+    /// 档案绑定**落盘**、不再重算：设置页保存会把源挪到列表末尾，
+    /// 若按顺序重算，存量用户已登录的那把会话会在改一次配置后易主。
+    #[test]
+    fn assigned_profile_is_sticky_across_reassignment() {
+        let mut sources = vec![
+            QuotaSource {
+                provider_id: "zhipu-wu".into(),
+                preset: adapters::PRESET_ZHIPU.into(),
+                ..Default::default()
+            },
+            QuotaSource {
+                provider_id: "zhipu-coding-plan".into(),
+                preset: adapters::PRESET_ZHIPU.into(),
+                ..Default::default()
+            },
+        ];
+        assign_account_profiles(&mut sources);
+        // 换顺序后重算：已分配的档案不许易主
+        sources.reverse();
+        assert!(!assign_account_profiles(&mut sources), "已分配的档案不该被重算改掉");
+        // 换顺序后两个档案各归各家：先拿到内置档案的那个保住它，另一个保住 provider id
+        let zhipu_wu = sources.iter().find(|s| s.provider_id == "zhipu-wu").unwrap();
+        assert_eq!(zhipu_wu.account_profile, "zcode");
+        let zhipu_plan = sources
+            .iter()
+            .find(|s| s.provider_id == "zhipu-coding-plan")
+            .unwrap();
+        assert_eq!(zhipu_plan.account_profile, "zhipu-coding-plan");
+    }
+
+    /// 登录模板档案与取数档案**分开**：MiniMax 的取数档案是 provider id，
+    /// 登录页模板仍是内置的 `minimax`（登录页一样，只有账号不同）。
+    #[test]
+    fn login_template_is_independent_from_the_credential_profile() {
+        assert_eq!(
+            capture_template_profile(adapters::PRESET_MINIMAX),
+            Some("minimax")
+        );
+        let source = QuotaSource {
+            provider_id: "minimax-wu".into(),
+            preset: adapters::PRESET_MINIMAX.into(),
+            ..Default::default()
+        };
+        assert_eq!(account_profile_of(&source), "minimax-wu");
+    }
+
+    /// 存量配置（两个智谱 + 两个 MiniMax + 一个阶跃，都没有 accountProfile 字段）
+    /// 首次读入后，内置档案必须落在**用户原本登录的那个源**上，
+    /// 其余各源另起档案——否则升级一次就有账号开始看别人的额度。
+    #[test]
+    fn legacy_config_keeps_existing_logins_on_their_own_sources() {
+        let json = r#"[
+          { "providerId": "zhipu-coding-plan", "providerName": "zhipu-coding-plan",
+            "enabled": true, "preset": "zhipu-coding-plan", "credential": "providerKey" },
+          { "providerId": "minimax", "providerName": "minimax",
+            "enabled": true, "preset": "minimax-coding-plan", "credential": "providerKey" },
+          { "providerId": "stepFun", "providerName": "stepFun",
+            "enabled": true, "preset": "step-plan", "credential": "providerKey" },
+          { "providerId": "minimax-wu", "providerName": "minimax-wu",
+            "enabled": true, "preset": "minimax-coding-plan", "credential": "providerKey" },
+          { "providerId": "zhipu-wu", "providerName": "zhipu-wu",
+            "enabled": true, "preset": "zhipu-coding-plan", "credential": "providerKey" }
+        ]"#;
+        let mut sources: Vec<QuotaSource> = serde_json::from_str(json).unwrap();
+        // 存量文件没有这个字段：解析出来必须是空串，交给分配逻辑兜底
+        assert!(sources.iter().all(|source| source.account_profile.is_empty()));
+        assign_account_profiles(&mut sources);
+        let profile_of = |id: &str| {
+            sources
+                .iter()
+                .find(|source| source.provider_id == id)
+                .unwrap()
+                .account_profile
+                .clone()
+        };
+        // 存量登录态挂在 zcode / minimax / stepfun 三个内置档案下：归第一个源
+        assert_eq!(profile_of("zhipu-coding-plan"), "zcode");
+        assert_eq!(profile_of("minimax"), "minimax");
+        assert_eq!(profile_of("stepFun"), "stepfun");
+        // 后加的第二个账号各起档案，不再共用会话
+        assert_eq!(profile_of("minimax-wu"), "minimax-wu");
+        assert_eq!(profile_of("zhipu-wu"), "zhipu-wu");
+
+        // 落盘再读回来：分配结果必须是持久事实，不是内存里的临时值
+        let round_trip: Vec<QuotaSource> =
+            serde_json::from_str(&serde_json::to_string(&sources).unwrap()).unwrap();
+        assert_eq!(
+            round_trip
+                .iter()
+                .find(|source| source.provider_id == "zhipu-coding-plan")
+                .unwrap()
+                .account_profile,
+            "zcode"
+        );
+        assert_eq!(
+            round_trip
+                .iter()
+                .find(|source| source.provider_id == "zhipu-wu")
+                .unwrap()
+                .account_profile,
+            "zhipu-wu"
+        );
+        // 再分配一次不该有任何变化（读配置每次都会调它）
+        let mut again = round_trip;
+        assert!(!assign_account_profiles(&mut again), "第二次读取不该改动已有档案");
     }
 }

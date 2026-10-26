@@ -67,6 +67,26 @@ describe('模型档案与供应商管理', () => {
     expect(store.hiddenProviders).toEqual([])
   })
 
+  it('供应商禁用开关：禁用后进名单，重新启用即移除', () => {
+    const store = useOmpSettingsStore()
+    store.setProviderEnabled('my-gateway', false)
+    store.setProviderEnabled('my-gateway', false)
+    expect(store.disabledProviders).toEqual(['my-gateway'])
+
+    store.setProviderEnabled('my-gateway', true)
+    expect(store.disabledProviders).toEqual([])
+  })
+
+  it('删除自定义供应商时一并清掉它的禁用记录（重新添加不继承旧状态）', () => {
+    const store = useOmpSettingsStore()
+    store.upsertProvider(provider('my-gateway'))
+    store.setProviderEnabled('my-gateway', false)
+
+    store.removeProvider('my-gateway')
+
+    expect(store.disabledProviders).toEqual([])
+  })
+
   it('目录与档案一次写入：带时间戳、保留用户手调值且不逐条调用 action', () => {
     const store = useOmpSettingsStore()
     expect(store.modelCatalog).toEqual([])

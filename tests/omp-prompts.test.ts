@@ -4,13 +4,12 @@
  * - 业务类型可增删，**名称与编码分离**（改名只动名称，编码保持稳定）；
  * - 会话内展示顺序按 sessionOrder 排序；
  * - 排序面板候选 = 该作用域在输入区的完整集合（含全局部分，不过滤停用/空白）；
- * - 新建任务界面只取全局部分。
+ * - 新建任务界面与会话输入区同一套解析（项目级 + 全局 + 当前业务类型）。
  */
 import { beforeEach, describe, expect, it } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import {
   DEFAULT_BUSINESS_TYPES,
-  globalResolvedPrompts,
   orderedBuiltinsOf,
   projectScopeOf,
   resolvedPrompts,
@@ -120,14 +119,20 @@ describe('提示词管理 store', () => {
     expect(list[list.length - 1].label).toBe('D1')
   })
 
-  it('新建任务界面只取全局部分（内置通用 + 全局自定义，不含类型提示词）', () => {
+  it('新建任务界面按当前项目业务类型解析（与会话输入区同一套条目）', () => {
     const store = useOmpPromptsStore()
     store.addEntry('global', { icon: 'ChatLineRound', label: '全局话术', prompt: 'g' })
     store.addEntry('dev', { icon: 'ChatLineRound', label: '开发话术', prompt: 'd' })
 
-    const list = globalResolvedPrompts(store.$state)
-    expect(list.map((item) => item.label)).toEqual(['通用助手', '全局话术'])
-    expect(list.every((item) => item.scope === 'global')).toBe(true)
+    // 欢迎页走 resolvedPrompts(项目业务类型, cwd)——开发项目能看到开发类型的内置与自定义
+    const list = resolvedPrompts(store.$state, 'dev')
+    expect(list.map((item) => item.label)).toContain('通用助手')
+    expect(list.map((item) => item.label)).toContain('全局话术')
+    expect(list.map((item) => item.label)).toContain('开发话术')
+    expect(list.map((item) => item.label)).toContain('代码审查')
+    // 全局部分仍占多数档位（scope 语义未变）
+    expect(list.some((item) => item.scope === 'global')).toBe(true)
+    expect(list.some((item) => item.scope === 'dev')).toBe(true)
   })
 
   it('自定义提示词启停生效（停用后不进入解析结果）', () => {
@@ -152,9 +157,8 @@ describe('项目级提示词', () => {
     store.addEntry(scope, { icon: 'ChatLineRound', label: 'A 的话术', prompt: 'a' })
     const id = store.byProject[scope][0].id
 
-    // 该项目（会话态 + 新建任务态）看得到
+    // 该项目（会话态 + 新建任务态同一套解析）看得到
     expect(resolvedPrompts(store.$state, 'dev', '/repo/a').some((item) => item.id === id)).toBe(true)
-    expect(globalResolvedPrompts(store.$state, '/repo/a').some((item) => item.id === id)).toBe(true)
     // 别的项目与不传 cwd 时看不到
     expect(resolvedPrompts(store.$state, 'dev', '/repo/b').some((item) => item.id === id)).toBe(false)
     expect(resolvedPrompts(store.$state, 'dev').some((item) => item.id === id)).toBe(false)
@@ -170,8 +174,6 @@ describe('项目级提示词', () => {
     // 默认顺序（未拖过 sessionOrder）：项目自定义在最前，其后才是全局内置 / 自定义
     const list = resolvedPrompts(store.$state, 'dev', '/repo/a')
     expect(list[0].id).toBe(projectId)
-    // 新建任务态（welcome）同样：项目级 → 全局内置 → 全局自定义
-    expect(globalResolvedPrompts(store.$state, '/repo/a')[0].id).toBe(projectId)
     // 别的项目看不到它，顺序回到全局内置打头
     expect(resolvedPrompts(store.$state, 'dev', '/repo/b')[0].id).toBe('common-assist')
   })

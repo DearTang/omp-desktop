@@ -22,7 +22,7 @@ import { MyButton, MyDialog, MyIcon } from '@/components/MyUI'
 import type { QuotaMetricSpec, QuotaPathSpec, QuotaSnapshot, QuotaSource } from '@/api/omp/types'
 import { metricLabel, metricValueText, snapshotTitle } from '@/utils/quota'
 import { useQuotaStore, quotaDisplayMode } from '@/stores/modules/quota'
-import { accountTokenStatus, openLoginCapture } from '@/api/omp/commands'
+import { accountTokenStatus, openLoginCapture, quotaLoginProfile } from '@/api/omp/commands'
 import { isTauriRuntime, listenChannel } from '@/api/omp/bridge'
 
 defineOptions({ name: 'QuotaQueryDialog' })
@@ -73,18 +73,51 @@ let captureUnlisten: (() => void) | null = null
 async function refreshTokenStatus(): Promise<void> {
   if (!isTauriRuntime()) return
   try {
+    // 凭据落在**账号档案**键下（同一家第二个账号另起档案），不是 provider id：
+    // 拿 provider id 去查，第二个账号永远显示「未捕获」
+    const profile = await resolveLoginProfile()
     const status = await accountTokenStatus()
-    const meta = status?.[draft.value.providerId]
+    const meta = profile ? status?.[profile] : undefined
     tokenCaptured.value = meta?.source ?? ''
   } catch {
     tokenCaptured.value = ''
   }
 }
 
+/** 该草稿的账号档案 id（Rust 算；空 = 没有登录档案的线，如纯 API 中转） */
+async function resolveLoginProfile(): Promise<string> {
+  if (!draft.value.providerId.trim()) return ''
+  try {
+    const resolved = await quotaLoginProfile(
+      draft.value.preset,
+      draft.value.providerId,
+      draft.value.accountProfile,
+    )
+    return resolved.profile
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * 打开该供应商的登录抓取窗口。
+ *
+ * 档案与模板都由 Rust 算（`quota_login_profile`）：同一家第二个账号有自己的
+ * 档案，登录页则沿用内置模板档案（登录页与取回字段一样，只有账号不同）。
+ * 前端不自己算档案：算错就是「按 A 登录、按 B 取数」，登录成功却仍报未登录。
+ */
 async function openLoginCaptureForProvider(): Promise<void> {
   if (!isTauriRuntime()) return
+  const providerId = draft.value.providerId
+  if (!providerId) return
   try {
-    await openLoginCapture(draft.value.providerId)
+    const resolved = await quotaLoginProfile(
+      draft.value.preset,
+      providerId,
+      draft.value.accountProfile,
+    )
+    if (!resolved.profile) return
+    await openLoginCapture(resolved.profile, resolved.template || undefined)
   } catch {
     // open_login_capture 的 Err 都有明确文案；此处不弹窗是因为登录窗口本身就是响应
   }
@@ -98,9 +131,11 @@ watch(
   },
   { immediate: true },
 )
-void listenChannel('auth://token-captured', (payload) => {
+void listenChannel('auth://token-captured', async (payload) => {
   const info = payload as { providerId?: string; source?: string } | null
-  if (info?.providerId === draft.value.providerId) {
+  // 事件带的 providerId 是**账号档案** id（凭据就落在那个键下）
+  const profile = await resolveLoginProfile()
+  if (profile && info?.providerId === profile) {
     tokenCaptured.value = info.source ?? ''
   }
 }).then((off) => {
@@ -314,6 +349,8 @@ onBeforeUnmount(() => {
             <span v-else class="qd-hint">{{ t('omp.quotaCredentialAccountHint') }}</span>
           </div>
           <p v-if="isStep && draft.credential === 'both'" class="qd-hint">{{ t('omp.quotaCredentialBothHint') }}</p>
+          <p v-else-if="isStep" class="qd-hint">{{ t('omp.quotaCredentialStepSingleHint') }}</p>
+          <p v-else-if="isMinimax" class="qd-hint">{{ t('omp.quotaCredentialMinimaxHint') }}</p>
           <el-input
             v-if="draft.credential === 'custom'"
             v-model="draft.customCredential"

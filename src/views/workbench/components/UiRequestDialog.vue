@@ -17,9 +17,11 @@ import {
   useOmpSettingsStore,
 } from '@/stores/modules/omp-settings'
 import type { OmpAskAnswer } from '@/api/omp/types'
-import type { OmpSession } from '@/services/omp/rpc-client'
+import type { TranscriptHost } from '@/services/omp/session-contract'
 
-const props = defineProps<{ session: OmpSession | null }>()
+// 只依赖宿主契约（state + respondUi）而不是 OmpSession 类：远程控制 Web 端的会话
+// 替身结构上同样满足它，同一个审批弹窗两端复用，不必再写第二套。
+const props = defineProps<{ session: TranscriptHost | null }>()
 const { t } = useLocale()
 
 /**

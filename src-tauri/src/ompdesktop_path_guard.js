@@ -28,13 +28,41 @@ const GRANT_PHRASE = '允许修改'
  * 纯逻辑（导出以便单测直接跑这个文件）
  * ------------------------------------------------------------------ */
 
-/** 把路径统一成正斜杠、小写盘符、去掉 ./ 前缀 */
+/**
+ * 把路径统一成正斜杠、小写盘符、去掉 ./ 前缀。
+ *
+ * 两处 Windows 特有的形态在这里一并处理：
+ * - `\\?\` 扩展路径前缀（`\\?\C:\x`）：剥掉前缀再归一，否则它会被当成
+ *   相对路径，`foldSegments` 产出的 `/?/C:/x` 匹配不上任何白名单——
+ *   合法路径被误拦（fail-closed，方向安全但体验差）。
+ * - NTFS 备用数据流（`file.txt:hidden`）：冒号后的流名必须去掉。
+ *   ADS 的目标仍是 `file.txt` 本身，保留冒号会让同一文件被当成两个路径。
+ */
 export function toPosix(p) {
   if (typeof p !== 'string') return ''
   let out = p.replace(/\\/g, '/').trim()
+  // 扩展路径前缀：\\?\C:\x → C:/x；\\?\UNC\server\share → //server/share
+  // 注意反斜杠转正斜杠后是 `//?/`（两个斜杠），不是 `/?/`。
+  let unc = false
+  if (out.startsWith('//?/')) {
+    out = out.slice(4)
+    if (out.startsWith('UNC/')) {
+      out = '//' + out.slice(4)
+      unc = true
+    }
+  }
   out = out.replace(/^\.\//, '')
   if (/^[A-Za-z]:\//.test(out)) out = out[0].toLowerCase() + out.slice(1)
-  return out.replace(/\/+/g, '/')
+  // 压缩连续斜杠。UNC 的前导 `//` 是语义的一部分（表示「服务器/共享」），
+  // 压成 `/` 会把 UNC 路径变成普通绝对路径——两者在 Windows 上不是一回事。
+  out = unc ? '//' + out.slice(2).replace(/\/+/g, '/') : out.replace(/\/+/g, '/')
+  // 备用数据流：只留盘符里的那个冒号（`c:/x` 保留），其余截断
+  const drive = out.match(/^([A-Za-z]:\/)(.*)$/)
+  if (drive) {
+    const colon = drive[2].indexOf(':')
+    out = colon >= 0 ? drive[1] + drive[2].slice(0, colon) : drive[1] + drive[2]
+  }
+  return out
 }
 
 /**

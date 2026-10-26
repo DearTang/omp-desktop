@@ -732,6 +732,7 @@ const MOCK_OMP_CONFIG: EventPayload = {
   webSearchOrder: [],
   webSearchExclude: [],
   enabledModels: [],
+  taskMaxConcurrency: 32,
   projectPath: 'F:\\demo\\.omp\\config.yml',
   projectExists: false,
 }
@@ -1192,6 +1193,10 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
           { name: 'msedgewebview2.exe', workingSetBytes: 260 * 1024 * 1024, commitBytes: 279 * 1024 * 1024, category: 'ui' },
           { name: 'node.exe', workingSetBytes: 318 * 1024 * 1024, commitBytes: 340 * 1024 * 1024, category: 'userTool' },
           { name: 'node.exe', workingSetBytes: 125 * 1024 * 1024, commitBytes: 130 * 1024 * 1024, category: 'mcp' },
+        ],
+        sessions: [
+          { tabId: 'mock-0001', workingSetBytes: 1180 * 1024 * 1024, commitBytes: 2900 * 1024 * 1024, processCount: 34 },
+          { tabId: 'mock-0002', workingSetBytes: 260 * 1024 * 1024, commitBytes: 640 * 1024 * 1024, processCount: 12 },
         ],
       } as T
     }

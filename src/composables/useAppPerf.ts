@@ -111,6 +111,8 @@ export function useAppPerf() {
   const processCount = computed(() => snapshot.value?.processCount ?? 0)
   /** 按性质分解 */
   const categories = computed(() => snapshot.value?.categories ?? [])
+  /** 各会话占用（按工作集降序，后端已排好） */
+  const sessions = computed(() => snapshot.value?.sessions ?? [])
   /** 内存展示文本：工作集，1 位小数 */
   const memoryText = computed(() => formatFileSize(workingSetBytes.value, 1))
   /** CPU 展示文本：整数百分比 */
@@ -145,6 +147,7 @@ export function useAppPerf() {
     memoryText,
     processCount,
     categories,
+    sessions,
     snapshot,
   }
 }

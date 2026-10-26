@@ -5,6 +5,7 @@
  * - 浏览器开发预览（pnpm dev）：回落到 mock 调度器，界面可完整浏览。
  */
 import type { RawFrame } from './types'
+import { webBridgeDispatch } from './web-bridge'
 import { logError } from '@/services/logger'
 
 type EventPayload = Record<string, unknown>
@@ -63,9 +64,16 @@ function toError(cause: unknown): Error {
   return new Error(cause == null ? '未知错误' : String(cause))
 }
 
-/** 桌面命令调用（浏览器预览下由 mock 层拦截） */
+/**
+ * 桌面命令调用。非 Tauri 运行时的两条分流：
+ * 1. 远程控制 Web 端装了 webBridge 替身（浏览器能做的：开外链 / 落盘下载）→ 用它；
+ * 2. 否则是 `pnpm dev` 浏览器预览 → mock 调度器（编译期常量把守，见 loadMock）。
+ * 顺序不能反：Web 产物是生产构建，DEV 恒为 false，mock 那条路在它里面根本不存在。
+ */
 export async function invokeCommand<T>(cmd: string, args?: EventPayload): Promise<T> {
   if (!isTauriRuntime()) {
+    const bridged = webBridgeDispatch()?.(cmd, args ?? {})
+    if (bridged !== undefined) return (await bridged) as T
     const mock = await loadMock()
     return mock.invokeMock<T>(cmd, args)
   }

@@ -16,6 +16,7 @@ use serde::Serialize;
 
 use crate::capabilities::agent_dir;
 use crate::file_storage::{atomic_write, backup_before_write, digest_of};
+use crate::lock_util::lock;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -271,9 +272,7 @@ fn save_context_file_impl(
     base_revision: Option<String>,
 ) -> Result<ContextFileEntry, String> {
     // 中毒的锁照样放行：前一个写者 panic 不该让上下文文件永久不可写
-    let _guard = WRITE_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = lock(&WRITE_LOCK);
     let kind = kind.trim().to_string();
     let scope = parse_scope(scope.as_deref())?;
     let paths = candidates(&kind, scope, cwd.as_deref())?;
@@ -387,9 +386,7 @@ fn restore_context_backup_impl(
     backup: &str,
     cwd: Option<&str>,
 ) -> Result<ContextFileEntry, String> {
-    let _guard = WRITE_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = lock(&WRITE_LOCK);
     let paths = candidates(kind, scope, cwd)?;
     let (path, _) = resolve(&paths);
     crate::file_storage::restore_snapshot(&path, backup, crate::file_storage::SNAPSHOT_KEEP)?;
@@ -471,9 +468,7 @@ pub async fn snapshot_context_file(
 ) -> Result<ContextFileEntry, String> {
     tauri::async_runtime::spawn_blocking(move || {
         // 与保存共用一把锁：中间被别的写入方插进来，快照就不是「写盘后那一刻」
-        let _guard = WRITE_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = lock(&WRITE_LOCK);
         let scope = parse_scope(scope.as_deref())?;
         let entry = save_context_file_impl(
             kind.clone(),

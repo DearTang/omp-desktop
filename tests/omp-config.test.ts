@@ -78,6 +78,15 @@ describe('omp 配置读写（浏览器预览走 mock）', () => {
     const next = await writeOmpConfigRaw(raw)
     expect(next.raw).toBe(raw)
   })
+
+  it('子智能体并发上限可写入、可回显，清空即删键回退默认', async () => {
+    const set = await saveOmpConfig({ taskMaxConcurrency: 4 })
+    expect(set.taskMaxConcurrency).toBe(4)
+
+    // null = 删除该键（回退 omp 内置默认 32）
+    const cleared = await saveOmpConfig({ taskMaxConcurrency: null })
+    expect(cleared.taskMaxConcurrency).toBeNull()
+  })
 })
 
 describe('omp 配置 raw 覆盖写的并发冲突检测', () => {
@@ -151,6 +160,8 @@ describe('omp 配置面板文案', () => {
       'omp.configTabTasks',
       'omp.configTabTools',
       'omp.configTabConfig',
+      'omp.configTaskConcurrency',
+      'omp.configTaskConcurrencyHint',
     ]) {
       expectBilingual(key)
     }

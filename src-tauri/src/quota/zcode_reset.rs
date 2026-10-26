@@ -28,7 +28,11 @@ const TIMEOUT_SEC: u64 = 15;
 /// ZCode 对幂等键的长度上限（asar: `t.length>64` 即拒绝）
 const MAX_IDEMPOTENCY_KEY: usize = 64;
 
-/// 捕获档案里的供应商标识：登录页是 zcode.z.ai，凭据字段与 ZCode 桌面端同名
+/// 捕获档案里的供应商标识：登录页是 zcode.z.ai，凭据字段与 ZCode 桌面端同名。
+///
+/// **默认档案**是 `zcode`：存量用户已登录的那把会话就挂在它下面，
+/// 第一个智谱配额源继承它（现状无损）。同一家第二个账号用自己的档案
+/// （按配额源的「账号档案」字段取），两个账号的重置次数互不相通。
 const CAPTURE_PROVIDER: &str = "zcode";
 /// 账号 JWT 的字段名（与 ZCode 凭据库同名，抓取脚本按它精确匹配）
 const KEY_ZCODE_JWT: &str = "zcodejwttoken";
@@ -82,15 +86,18 @@ pub struct ZcodeCredentials {
 /// 业务 token 在捕获档案里的候选字段名：两个 provider 各签发一把
 const ACCESS_TOKEN_KEYS: [&str; 2] = ["oauth:bigmodel:access_token", "oauth:zai:access_token"];
 
-fn load_credentials(app: &tauri::AppHandle) -> Result<ZcodeCredentials, String> {
-    let jwt = crate::auth_capture::read_captured_credential(app, CAPTURE_PROVIDER, KEY_ZCODE_JWT);
+fn load_credentials(app: &tauri::AppHandle, profile: &str) -> Result<ZcodeCredentials, String> {
+    let profile = profile.trim();
+    let jwt = crate::auth_capture::read_captured_credential(app, profile, KEY_ZCODE_JWT);
     let access = ACCESS_TOKEN_KEYS
         .iter()
-        .find_map(|key| crate::auth_capture::read_captured_credential(app, CAPTURE_PROVIDER, key));
+        .find_map(|key| crate::auth_capture::read_captured_credential(app, profile, key));
 
     match (jwt, access) {
         (Some(jwt), Some(access_token)) => Ok(ZcodeCredentials { jwt, access_token }),
-        (None, None) => Err("尚未获取 ZCode 登录信息，请先在设置里登录 ZCode 账号".into()),
+        (None, None) => Err(format!(
+            "尚未获取 ZCode 登录信息，请先登录该账号（{profile}）"
+        )),
         (None, Some(_)) => {
             Err("登录信息不完整：缺少账号凭据（zcodejwttoken）。请重新登录 ZCode 账号。".into())
         }
@@ -227,8 +234,11 @@ fn read_window(data: &Value, slot: &str, now_ms: i64) -> ResetWindow {
 }
 
 /// 读一次可重置额度。
-pub async fn fetch_status(app: &tauri::AppHandle) -> Result<ResetStatus, String> {
-    let creds = load_credentials(app)?;
+///
+/// 按**账号档案**取登录态：重置次数是账号级资源，同一家第二个账号
+/// 必须读自己的档案，否则两个供应商显示的是同一份次数。
+pub async fn fetch_status(app: &tauri::AppHandle, profile: &str) -> Result<ResetStatus, String> {
+    let creds = load_credentials(app, profile)?;
     let response = crate::http::client()
         .get(format!("{RESET_ORIGIN}{STATUS_PATH}"))
         .headers(reset_headers(&creds, false)?)
@@ -257,10 +267,14 @@ pub async fn fetch_status(app: &tauri::AppHandle) -> Result<ResetStatus, String>
     })
 }
 
-/// 从 JWT payload 取账号标识（email → user_id → sub）；解析失败回退空串。
+/// 从 JWT payload 取账号标识（email → user_id → sub → user.id）；
+/// 非 JWT 或解析失败一律空串（只影响面板上的一句标识，不影响主流程）。
 ///
-/// `zai_oauth` 复用同一实现：两处都要「登录的是哪个账号」，字段优先级必须一致，
-/// 否则同一个账号在两处会显示成不同标识。
+/// 复用智谱那边的实现：两处都是「登录的是哪个账号」，字段优先级必须一致，
+/// 否则同一账号在两个面板显示成不同标识。
+///
+/// `user.id` 是 MiniMax 控制台会话 Cookie 的形状（payload 里是嵌套的
+/// `user: { id }`），没有它 MiniMax 侧恒为空串——面板上就分不出是哪个账号的券。
 pub(crate) fn jwt_account_label(jwt: &str) -> String {
     let parts: Vec<&str> = jwt.trim().split('.').collect();
     if parts.len() != 3 {
@@ -278,6 +292,16 @@ pub(crate) fn jwt_account_label(jwt: &str) -> String {
             if !value.trim().is_empty() {
                 return value.to_string();
             }
+        }
+    }
+    // 嵌套形状：MiniMax 会话 Cookie 的 payload 是 `user: { id }`
+    if let Some(value) = node
+        .get("user")
+        .and_then(|user| user.get("id"))
+        .and_then(Value::as_str)
+    {
+        if !value.trim().is_empty() {
+            return value.to_string();
         }
     }
     String::new()
@@ -299,6 +323,7 @@ fn wire_reset_type(reset_type: &str) -> Result<&'static str, String> {
 /// 网络抖动重发不会二次扣额度。
 pub async fn use_reset(
     app: &tauri::AppHandle,
+    profile: &str,
     reset_type: &str,
     idempotency_key: &str,
 ) -> Result<ResetResult, String> {
@@ -307,7 +332,7 @@ pub async fn use_reset(
     if key.is_empty() || key.len() > MAX_IDEMPOTENCY_KEY {
         return Err("幂等键为空或超过 64 字符".into());
     }
-    let creds = load_credentials(app)?;
+    let creds = load_credentials(app, profile)?;
     let body = serde_json::json!({ "idempotency_key": key, "reset_type": wire_type });
 
     let response = crate::http::client()
@@ -325,7 +350,7 @@ pub async fn use_reset(
         .unwrap_or(false);
 
     // 执行后立刻回读一次，让前端拿到扣减后的真实剩余数
-    let remaining = match fetch_status(app).await {
+    let remaining = match fetch_status(app, profile).await {
         Ok(status) => match wire_type {
             "FIVE_HOUR" => status.five_hour.available as i64,
             _ => status.week.available as i64,
@@ -338,17 +363,21 @@ pub async fn use_reset(
 /* ---------- Tauri 命令 ---------- */
 
 #[tauri::command]
-pub async fn zcode_reset_status(app: tauri::AppHandle) -> Result<ResetStatus, String> {
-    fetch_status(&app).await
+pub async fn zcode_reset_status(
+    app: tauri::AppHandle,
+    account_profile: String,
+) -> Result<ResetStatus, String> {
+    fetch_status(&app, &account_profile).await
 }
 
 #[tauri::command]
 pub async fn zcode_reset_use(
     app: tauri::AppHandle,
+    account_profile: String,
     reset_type: String,
     idempotency_key: String,
 ) -> Result<ResetResult, String> {
-    use_reset(&app, &reset_type, &idempotency_key).await
+    use_reset(&app, &account_profile, &reset_type, &idempotency_key).await
 }
 
 /// 供前端生成幂等键：每次点击一个，**必须是 UUID v4**。
@@ -470,6 +499,27 @@ mod tests {
             "7"
         );
         assert_eq!(jwt_account_label("not-a-jwt"), "");
+    }
+
+    /// MiniMax 控制台会话 Cookie 的 payload 是嵌套的 `user: { id }`：
+    /// 没有这层兜底，MiniMax 侧的账号标识恒为空串，面板分不出是哪家账号的券。
+    #[test]
+    fn jwt_account_label_falls_back_to_nested_user_id() {
+        let encode = |raw: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+        assert_eq!(
+            jwt_account_label(&format!("h.{}.s", encode(br#"{"user":{"id":"490925521416826881"}}"#))),
+            "490925521416826881"
+        );
+        // 顶层字段优先于嵌套
+        assert_eq!(
+            jwt_account_label(&format!("h.{}.s", encode(br#"{"email":"a@b.c","user":{"id":"9"}}"#))),
+            "a@b.c"
+        );
+        // 嵌套里没有 id 时不返回空串以外的东西
+        assert_eq!(
+            jwt_account_label(&format!("h.{}.s", encode(br#"{"user":{"name":"x"}}"#))),
+            ""
+        );
     }
 
     #[test]

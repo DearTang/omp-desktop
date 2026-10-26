@@ -247,8 +247,7 @@ const quotaErrorNeedsLogin = computed(() => {
 function quotaLogin(): void {
   if (resetVendor.value === 'minimax') void goMinimaxLogin()
   else if (resetVendor.value === 'zhipu') void goLoginCapture()
-  // StepFun：账号级登录态，与 providerId 无关，固定走内置 stepfun 档案
-  else if (resetVendor.value === 'step') void openLoginCapture('stepfun')
+  else if (resetVendor.value === 'step') void goStepLogin()
 }
 
 /**
@@ -299,7 +298,12 @@ let resetLoadSeq = 0
 async function loadResetStatus(): Promise<void> {
   const seq = ++resetLoadSeq
   const vendor = resetVendor.value
-  if (!vendor) {
+  // 券与积分是**账号级**资源：按当前查看的供应商取它自己的登录态，
+  // 取不到就是这家没登录（不拿别家的数字顶上）。
+  // 档案由 Rust 随快照下发：两家同供应商的账号各有各的档案，
+  // 用 providerId 当键会让两个账号共用一把会话（看错账）。
+  const profile = current.value?.accountProfile ?? ''
+  if (!vendor || !profile) {
     resetStatus.value = null
     resetError.value = ''
     minimaxStatus.value = null
@@ -310,7 +314,7 @@ async function loadResetStatus(): Promise<void> {
   }
   try {
     if (vendor === 'zhipu') {
-      const status = await zcodeResetStatus()
+      const status = await zcodeResetStatus(profile)
       // await 期间供应商可能已切换：迟到的旧响应不得写进新供应商的状态
       //（catch 里本就有同款代数校验，try 成功路径此前漏了）
       if (seq !== resetLoadSeq) return
@@ -319,14 +323,14 @@ async function loadResetStatus(): Promise<void> {
       minimaxStatus.value = null
       minimaxError.value = ''
     } else {
-      const status = await minimaxResetStatus()
+      const status = await minimaxResetStatus(profile)
       if (seq !== resetLoadSeq) return
       minimaxStatus.value = status
       minimaxError.value = ''
       resetStatus.value = null
       resetError.value = ''
       // 积分与重置券同源：一次拉两份，切换供应商时不会出现「重置有了、积分还没到」
-      await loadCreditStatus()
+      await loadCreditStatus(profile)
     }
   } catch (error) {
     if (seq !== resetLoadSeq) return
@@ -356,7 +360,7 @@ async function runReset(resetType: string, label: string): Promise<void> {
   try {
     // 幂等键一次点击一个：失败重试复用它，服务端按键去重，不会二次扣额度
     const key = await zcodeResetIdempotencyKey()
-    const result = await zcodeResetUse(resetType, key)
+    const result = await zcodeResetUse(current.value?.accountProfile ?? '', resetType, key)
     toast(
       result.used ? t('omp.quotaResetDone', { label }) : t('omp.quotaResetNotApplied'),
       { type: result.used ? 'success' : 'warning' },
@@ -373,11 +377,31 @@ async function runReset(resetType: string, label: string): Promise<void> {
   }
 }
 
-/** 未登录 ZCode：直接开登录窗口抓取凭据，抓到后自动重取重置状态 */
+/**
+ * 未登录 ZCode：直接开登录窗口抓取凭据，抓到后自动重取重置状态。
+ *
+ * 档案与模板都来自快照（Rust 侧算好）：同一家第二个账号有自己的档案，
+ * 登录页则沿用内置 zcode 模板（登录页一样，只有账号不同）。
+ */
 async function goLoginCapture(): Promise<void> {
+  const profile = current.value?.accountProfile ?? ''
+  const template = current.value?.captureTemplate ?? ''
+  if (!profile) return
   try {
-    await openLoginCapture('zcode')
+    await openLoginCapture(profile, template || undefined)
     // 登录窗口在独立 webview 里跑；抓到 token 后 Rust 广播 auth://token-captured
+  } catch (error) {
+    toast(error instanceof Error ? error.message : String(error), { type: 'warning' })
+  }
+}
+
+/** 未登录 StepFun 控制台：按该源的账号档案登录（内置 stepfun 档案是模板） */
+async function goStepLogin(): Promise<void> {
+  const profile = current.value?.accountProfile ?? ''
+  const template = current.value?.captureTemplate ?? ''
+  if (!profile) return
+  try {
+    await openLoginCapture(profile, template || undefined)
   } catch (error) {
     toast(error instanceof Error ? error.message : String(error), { type: 'warning' })
   }
@@ -416,9 +440,11 @@ const minimaxCards = computed<MinimaxResetCard[]>(() => minimaxStatus.value?.car
 /** 消耗一张券。传整张卡（幂等键 outBizNo 在卡里）；失败重试复用同一张，服务端回 REPLAYED 不二次扣 */
 async function runMinimaxReset(card: MinimaxResetCard): Promise<void> {
   if (resettingCard.value) return
+  const profile = current.value?.accountProfile ?? ''
+  if (!profile) return
   resettingCard.value = card.cardId
   try {
-    const result = await minimaxResetUse(card)
+    const result = await minimaxResetUse(profile, card)
     if (result.used) {
       toast(t('omp.quotaResetDone', { label: t('omp.quotaResetFull') }), { type: 'success' })
     } else if (result.outcome === 'LOCK_BUSY') {
@@ -438,10 +464,18 @@ async function runMinimaxReset(card: MinimaxResetCard): Promise<void> {
   }
 }
 
-/** 未登录 MiniMax 控制台：开登录窗口抓会话，抓到后自动重取重置状态 */
+/**
+ * 未登录 MiniMax 控制台：开登录窗口抓会话，抓到后自动重取重置状态。
+ *
+ * 登录的是**当前查看的这家**账号：以内置 `minimax` 档案为模板派生一条
+ * （登录页与取回字段一样，只有账号不同），凭据因此落在独立的 provider 键下。
+ */
 async function goMinimaxLogin(): Promise<void> {
+  const profile = current.value?.accountProfile ?? ''
+  const template = current.value?.captureTemplate ?? ''
+  if (!profile) return
   try {
-    await openLoginCapture('minimax')
+    await openLoginCapture(profile, template || undefined)
   } catch (error) {
     toast(error instanceof Error ? error.message : String(error), { type: 'warning' })
   }
@@ -465,15 +499,21 @@ const showCredit = computed(() => resetVendor.value === 'minimax')
 /** 余额数字：无数据（未拉到）显示「—」，拉到 0 显示「0」——两者含义不同 */
 const creditRemainingText = computed(() => (credit.value ? credit.value.remainingCredits.toLocaleString() : '—'))
 
-async function loadCreditStatus(): Promise<void> {
+/**
+ * 积分取数：按**当前查看的供应商**取它自己的登录态。
+ *
+ * `providerId` 由调用方传入（切换供应商时由 loadResetStatus 传入当前那家），
+ * 不在这里读 current —— await 期间供应商可能已切走，参数化才不会串号。
+ */
+async function loadCreditStatus(profile: string): Promise<void> {
   const seq = ++creditLoadSeq
-  if (resetVendor.value !== 'minimax') {
+  if (resetVendor.value !== 'minimax' || !profile) {
     credit.value = null
     creditError.value = ''
     return
   }
   try {
-    const status = await minimaxCreditStatus()
+    const status = await minimaxCreditStatus(profile)
     if (seq !== creditLoadSeq) return
     credit.value = status
     creditError.value = ''
@@ -495,9 +535,11 @@ async function loadCreditStatus(): Promise<void> {
  */
 async function toggleCreditFallback(next: boolean): Promise<void> {
   if (creditUpdating.value) return
+  const profile = current.value?.accountProfile ?? ''
+  if (!profile) return
   creditUpdating.value = true
   try {
-    const result = await minimaxCreditSetFallback(next)
+    const result = await minimaxCreditSetFallback(profile, next)
     if (credit.value) credit.value = { ...credit.value, fallbackEnabled: result.fallbackEnabled }
     toast(next ? t('omp.creditFallbackOn') : t('omp.creditFallbackOff'), { type: 'success' })
   } catch (error) {
@@ -506,7 +548,7 @@ async function toggleCreditFallback(next: boolean): Promise<void> {
     })
     // 失败后回读一次真实状态：乐观更新已被服务端返回值挡住，但请求根本没成功时
     // 本地状态仍停在切换前，这里确保与服务端一致
-    await loadCreditStatus()
+    await loadCreditStatus(profile)
   } finally {
     creditUpdating.value = false
   }
@@ -544,10 +586,24 @@ function syncWindowHeight(): void {
 
 watch(rows, () => syncWindowHeight())
 
-/** 切供应商：重置额度只对智谱有意义，换源就重取一次（切走时内部会清空） */
+/** 切供应商：重置额度与积分按当前这家的登录态取，换源就重取一次 */
 watch(selectedId, () => {
   void loadResetStatus()
 })
+
+/**
+ * 当前查看的供应商变了就重取（不只 watch 胶囊）。
+ *
+ * 胶囊以外的路径也会换掉当前供应商：面板收起再打开时 `selectedId` 被重置为 null
+ * （回到主供应商）、广播刷新后主供应商可能换人。只 watch 胶囊的话，
+ * 这两种情况下券与积分还是上一家的数据——而它们是账号级资源，串号等于看错账。
+ */
+watch(
+  () => current.value?.providerId ?? '',
+  () => {
+    void loadResetStatus()
+  },
+)
 
 // 冷启动/广播迟到：onMounted 时快照可能还没到（showReset=false，loadResetStatus 直接
 // 返回），之后快照到位时没人再触发加载——重置区就永远空白。判定从「不展示」翻到
@@ -627,7 +683,7 @@ function toneOf(metric: QuotaMetric): string {
     <div class="fp-card">
       <div class="fp-header">
         <span class="fp-title">
-          OMP Desktop<span v-if="pinned" class="fp-pin-badge">已固定</span>
+          OMP Desktop<span v-if="pinned" class="fp-pin-badge">{{ t('omp.floatPanelPinnedBadge') }}</span>
         </span>
         <span class="fp-header-actions">
           <button
@@ -635,8 +691,8 @@ function toneOf(metric: QuotaMetric): string {
             class="fp-refresh"
             :class="{ 'is-refreshing': refreshing }"
             :disabled="refreshing"
-            :aria-label="refreshing ? '正在刷新配额' : '刷新配额'"
-            :title="refreshing ? '正在刷新配额' : '刷新配额'"
+            :aria-label="refreshing ? t('omp.floatPanelRefreshing') : t('omp.floatPanelRefresh')"
+            :title="refreshing ? t('omp.floatPanelRefreshing') : t('omp.floatPanelRefresh')"
             @click="refreshNow"
           >
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -644,7 +700,7 @@ function toneOf(metric: QuotaMetric): string {
               <path d="M21 3v6h-6" />
             </svg>
           </button>
-          <button class="fp-close" type="button" :title="pinned ? '收起面板（取消固定）' : '收起面板'" @click="closeFloatPanel().catch(() => undefined)">
+          <button class="fp-close" type="button" :title="pinned ? t('omp.floatPanelCollapsePinned') : t('omp.floatPanelCollapse')" @click="closeFloatPanel().catch(() => undefined)">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M18 6 6 18" />
               <path d="m6 6 12 12" />
@@ -692,6 +748,11 @@ function toneOf(metric: QuotaMetric): string {
         <div class="fp-row">
           <span class="fp-row-label">套餐</span>
           <span class="fp-row-value">{{ current.planName || '—' }}</span>
+        </div>
+        <!-- 账号标识：同一家两个账号的套餐数字不一样，标识让人一眼确认读到的是哪个账号 -->
+        <div v-if="current.accountLabel" class="fp-row">
+          <span class="fp-row-label">{{ t('omp.quotaAccount') }}</span>
+          <span class="fp-row-value">{{ current.accountLabel }}</span>
         </div>
 
         <div class="fp-quota">

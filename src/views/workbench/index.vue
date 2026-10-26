@@ -28,8 +28,8 @@ import { useOmpTerminalStore } from '@/stores/modules/omp-terminal'
 import { useOmpPromptsStore } from '@/stores/modules/omp-prompts'
 import { OMP_OPEN_TARGETS, OPEN_TARGET_LABEL_KEYS, type OmpOpenTarget } from '@/config/ompOpen'
 import { askToolAppendPrompt, challengeGateAppendPrompt, communicationAppendPrompt, outputLanguageAppendPrompt, verificationLoopAppendPrompt } from '@/config/ompSettings'
-import { composePersonaPrompt, activePersona } from '@/stores/modules/omp-personas'
-import { filterDeclaredModels, mergeDeclaredMissing } from '@/config/ompProviders'
+import { composePersonaPromptFor, resolveSessionPersona, rekeySessionPersona, setSessionPersona } from '@/stores/modules/omp-personas'
+import { filterDeclaredModels, filterDisabledModels, mergeDeclaredMissing } from '@/config/ompProviders'
 import { catalogToModelInfos, MODEL_CATALOG_TTL_MS } from '@/services/omp/model-catalog'
 import { CHAT_MODE_APPROVAL_TIER, CHAT_MODE_DOT_COLORS, CHAT_MODE_META, CHAT_MODES, isPlanApprovalText, normalizeChatMode, stripModeDirective, stripSkillExpansion, type OmpChatMode } from '@/config/ompPrompts'
 import { useBusinessTypeLabel } from '@/composables/useBusinessTypeLabel'
@@ -44,6 +44,8 @@ import {
   type SessionFallbackKind,
 } from '@/services/omp/session-exit-reason'
 import { sessionSpawnModelArgs, usableRecordedModel } from '@/services/omp/session-start-args'
+import { guardInjectionFor, ruleCountFor } from './components/guard-injection'
+import { loadWelcomeDraft, saveWelcomeDraft } from './components/welcome-draft'
 import { findPendingPlanId } from '@/services/omp/turn-stats'
 import {
   AUTO_TITLE_LENGTH,
@@ -63,6 +65,7 @@ import {
   isSessionBusy,
   killTaskSession,
   registerSession,
+  rekeySessionKeepAlive,
   removeSession,
   markSessionPlansViewed,
   setUiCarrierPreferred,
@@ -76,6 +79,9 @@ import ComposerBar from './components/ComposerBar.vue'
 import GitPanel from './components/GitPanel.vue'
 import ModelPicker from './components/ModelPicker.vue'
 import PersonaChip from './components/PersonaChip.vue'
+import ComposerMore from './components/ComposerMore.vue'
+import type { ComposerMoreItem } from './components/composer-more'
+import { useCollapsibleRow } from './components/use-collapsible-row'
 import ProjectMenu from './components/ProjectMenu.vue'
 import ProjectTypeBadge from './components/ProjectTypeBadge.vue'
 import QuickPromptBar from './components/QuickPromptBar.vue'
@@ -93,6 +99,8 @@ import WorkflowPanel from './components/WorkflowPanel.vue'
 import VsCodeIcon from './components/VsCodeIcon.vue'
 import { composerStateKey, discardComposerState, useComposerExtras } from './components/composer-extras'
 import { discardSessionUi, useSessionUi } from './components/session-ui-state'
+import { buildPlanFeedback, writePlanNotes, type PlanAnnotationDraft } from '@/services/omp/plan-annotations'
+import { discardTempPrompts } from './components/temp-prompts'
 import { useOmpQueueStore } from '@/stores/modules/omp-queue'
 import { slashCommandListboxId, slashCommandOptionId, useSlashCommands } from './components/use-slash-commands'
 import { startAutoCompact, stopAutoCompact } from '@/composables/useAutoCompact'
@@ -161,28 +169,7 @@ const openTasks = ref<OpenTask[]>([])
 const welcomeDraft = ref('')
 
 /* ---------- 欢迎页草稿持久化：按工作区存 localStorage，重启/跨页不丢 ---------- */
-
-const WELCOME_DRAFT_PREFIX = 'omp.welcome-draft:'
-
-/** 取走某项目存留的欢迎页草稿；空串 = 没有存留 */
-function loadWelcomeDraft(cwd: string): string {
-  if (!cwd) return ''
-  try {
-    return localStorage.getItem(WELCOME_DRAFT_PREFIX + cwd) ?? ''
-  } catch {
-    return ''
-  }
-}
-
-function saveWelcomeDraft(cwd: string, text: string): void {
-  if (!cwd) return
-  try {
-    if (text) localStorage.setItem(WELCOME_DRAFT_PREFIX + cwd, text)
-    else localStorage.removeItem(WELCOME_DRAFT_PREFIX + cwd)
-  } catch {
-    // 配额 / 隐私模式写失败不影响输入本身，草稿退化为纯内存
-  }
-}
+/* 键规则与读写在 welcome-draft.ts（纯逻辑，工作台主文件不掺这块） */
 
 const creating = ref(false)
 /** 欢迎态图片大图预览：点击缩略图打开（与会话态输入栏同一只 AppImageViewer） */
@@ -315,32 +302,28 @@ watch(
 
 /** 状态条入口角标：本会话挂载的规则条数（记忆 + 护栏合计） */
 const attachedRuleCount = computed(() =>
-  activeTask.value
-    ? memoryIdsOf(activeTask.value.taskId).length + guardrailIdsOf(activeTask.value.taskId).length
-    : 0,
+  activeTask.value ? ruleCountFor(activeTask.value.taskId) : 0,
 )
 
 /** 欢迎页入口角标：预选给下一个新会话的规则条数（记忆 + 护栏合计） */
-const pendingRuleCount = computed(
-  () => memoryIdsOf(PENDING_SESSION_ID).length + guardrailIdsOf(PENDING_SESSION_ID).length,
-)
+const pendingRuleCount = computed(() => ruleCountFor(PENDING_SESSION_ID))
 
 /**
- * 护栏 → 注入文本。
+ * 护栏 → 注入文本与 spawn 入参。
  *
- * 护栏路径同时进两处：这里（提示词，让模型事先知道边界，多数拦截因此不会发生）
+ * 护栏路径同时进两处：提示词（让模型事先知道边界，多数拦截因此不会发生）
  * 与 `guardPaths`（omp 进程内的扩展，真拦）。拦截是兜底而非常态。
+ *
+ * 两侧由 `guard-injection.ts` 一次算出：允许列表只有一份来源，
+ * 不会出现「提示词说能改、实际被拦」这种两边判据漂移。
  */
 function sessionGuardPromptFor(sessionId: string, projectPath: string): string {
-  const allow = guardAllowListFor(sessionId, projectPath)
-  if (allow.length === 0) return ''
-  return `${guardLabel.value}：${allow.join('、')}`
+  return guardInjectionFor(sessionId, projectPath, guardLabel.value).prompt
 }
 
 /** 护栏允许列表的 spawn 入参（JSON）；没有护栏时给 undefined，Rust 就不挂扩展 */
 function guardSpawnArg(sessionId: string, projectPath: string): string | undefined {
-  const allow = guardAllowListFor(sessionId, projectPath)
-  return allow.length ? JSON.stringify(allow) : undefined
+  return guardInjectionFor(sessionId, projectPath, guardLabel.value).spawnArg
 }
 
 /** 全量工具调用：后台完成通知等跨问题的全局判定用 */
@@ -619,12 +602,17 @@ function ensureWelcomeModelsFresh(): void {
  * 转换走共享的 catalogToModelInfos（含 parseThinkingSpec 归一），过滤按 models.yml 声明清单；
  * 再并上「声明了但目录快照还没跟上」的模型——保存供应商后快照标脏，重拉完成前
  * 欢迎页也要能看到新模型（与输入栏的 mergeDeclaredMissing 同一语义）。
+ *
+ * 末尾剔除被禁用的供应商（模型管理里的启用开关），与会话输入栏同口径。
  */
 const welcomeModelChoices = computed<OmpModelInfo[]>(() =>
-  mergeDeclaredMissing(
-    filterDeclaredModels(catalogToModelInfos(welcomeModels.value), settings.providers),
-    settings.providers,
-    (seed) => ({ id: seed.id, provider: seed.provider, name: seed.name, input: ['text'] }),
+  filterDisabledModels(
+    mergeDeclaredMissing(
+      filterDeclaredModels(catalogToModelInfos(welcomeModels.value), settings.providers),
+      settings.providers,
+      (seed) => ({ id: seed.id, provider: seed.provider, name: seed.name, input: ['text'] }),
+    ),
+    settings.disabledProviders,
   ),
 )
 
@@ -718,6 +706,45 @@ const welcomeThinkingValue = computed({
 
 /** 欢迎页是否手动选过思考等级：没选过时切模型自动取支持的最高档 */
 let welcomeThinkingTouched = false
+
+/* ---------- 欢迎态底栏收纳：与输入栏同一套判定，放不下就整组收进「更多」 ---------- */
+
+const welcomeFooterRef = ref<HTMLElement | null>(null)
+const welcomeSecondaryRef = ref<HTMLElement | null>(null)
+
+const { collapsed: welcomeCollapsed } = useCollapsibleRow({
+  rowRef: () => welcomeFooterRef.value,
+  groups: () => [welcomeSecondaryRef.value],
+  signature: () =>
+    [
+      welcomeModelValue.value,
+      welcomeThinkingValue.value,
+      String(!!extras.originalPrompt.value),
+      String(!!welcomeDraft.value.trim()),
+      String(creating.value),
+    ].join('|'),
+})
+
+const welcomeMoreItems = computed<ComposerMoreItem[]>(() => [
+  {
+    key: 'optimize',
+    label: extras.originalPrompt.value ? t('omp.restoreOriginal') : t('omp.optimizePrompt'),
+    icon: extras.originalPrompt.value ? 'RefreshLeft' : 'MagicStick',
+    disabled:
+      !welcomeDraft.value.trim() || creating.value || extras.optimizing.value || welcomeDraft.value.trimStart().startsWith('/'),
+  },
+  { key: 'memories', label: t('omp.sessionRulePanelTitle'), icon: 'Collection', badge: pendingRuleCount.value || undefined },
+])
+
+function onWelcomeMoreAction(key: string): void {
+  if (key === 'optimize') {
+    if (extras.originalPrompt.value) restoreWelcomeDraft()
+    else void optimizeWelcomeDraft()
+  } else if (key === 'memories') {
+    // script 里要显式 .value：useSessionUi 返回的是 ComputedRef（模板里才自动解包）
+    sessionUi.value.memoriesOpen = true
+  }
+}
 
 /**
  * 默认模型变化（首次解析出 / 用户切换）时对齐思考等级，优先级与输入栏一致：
@@ -1369,12 +1396,12 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
   try {
     // 新会话：先把欢迎页预选的记忆挂到临时键上，下面拼注入文本才读得到
     if (options.taskId.startsWith('new-')) claimPendingSessionMemories(options.taskId)
-    // 人格溯源：注入前先把人格名抓下来（注入是纯文本合成，事后反推不出是谁）。
-    // 先按 taskId 落库——此刻 omp 还没铸出会话文件 id（spawn 过程中才有），
-    // 与 autoNameSession 同款时间窗；id 就位后按正式 id 再写一份，
-    // 侧栏取「taskId 或 sessionId 有一个命中就算」的并集，两边都能显示。
-    const personaName = activePersona()?.name ?? ''
-    if (personaName) projectsStore.setSessionPersona(options.taskId, personaName)
+    // 人格（角色覆盖）：**按会话**取——本会话记的是什么就注入什么。
+    // 恢复历史会话时沿用当初那一条；新会话取全局默认（欢迎态 chip 选的就是它），
+    // 取到的立刻按 taskId 落库（此刻 omp 还没铸出会话文件 id，id 就位后迁过去）。
+    // 名称快照（侧栏徽标/会话详情）由 store 一并写好，两处同源。
+    const persona = resolveSessionPersona(options.taskId)
+    if (persona) setSessionPersona(options.taskId, persona.id)
     await session.start({
       cwd: options.workspace,
       resume: options.resumeId,
@@ -1392,8 +1419,8 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
         communicationAppendPrompt(settings.outputLanguage),
         sessionMemoryPromptFor(options.taskId, options.workspace, memoryLabel.value),
         sessionGuardPromptFor(options.taskId, options.workspace),
-        // 人格（角色覆盖）：当前选中的人格整段进系统提示词，只对新会话生效
-        composePersonaPrompt(settings.outputLanguage),
+        // 人格（角色覆盖）：本会话的人格整段进系统提示词，只对新会话生效
+        composePersonaPromptFor(persona, settings.outputLanguage),
       ]
         .filter(Boolean)
         .join(' '),
@@ -1528,11 +1555,16 @@ async function adoptSessionFileId(session: OmpSession, task: OpenTask, currentId
     }
     task.taskId = sessionId
     rekeyRunLog(session, sessionId)
+    // 保活标记同迁：不迁的话，用户标过保活的会话在 id 就位后就掉出保护范围
+    // （新会话走 new-<ts> → 文件 id；resume 会 fork 出新 id，两种都会换键）
+    rekeySessionKeepAlive(currentId, sessionId)
     // 会话记忆的挂载键同迁：不迁的话新会话上勾的记忆会在 id 就位后变成孤儿
     rekeySessionMemories(currentId, sessionId)
-    // 人格溯源同迁：启动时按临时 taskId 落库（那一刻还没有正式 id），
-    // 迁完侧栏按会话 id 也能查到；旧键保留不删——侧栏取并集，多一个命中无害，
-    // 而删掉它会让「id 迁移失败重试」的路径丢掉记录
+    // 人格同迁：启动时按临时 taskId 落库（那一刻还没有正式 id），
+    // 迁完按会话 id 也能查到；旧键保留不删——迁移失败重试要靠它
+    rekeySessionPersona(currentId, sessionId)
+    // 人格溯源（名称快照）同迁：侧栏按会话 id 也能查到；旧键保留不删——
+    // 侧栏取并集，多一个命中无害，而删掉它会让「id 迁移失败重试」的路径丢掉记录
     const persona = projectsStore.sessionPersonaOf(currentId)
     if (persona) projectsStore.setSessionPersona(sessionId, persona)
     // 旧临时键的绑定撤掉（只解绑、不动注册表）：空闲超时按 tabId 反查时才不会拿到旧键、清错运行记录
@@ -1576,6 +1608,8 @@ async function restartSession(reasonKey: string): Promise<void> {
   // 旧 tabId 不会再用（createSession 铸新的）：它名下的显示状态与计划联动记账
   // 一并回收，否则每次重开都留一份永不释放的孤儿（closeTask 里有同一组清理）。
   discardSessionUi(task.tabId)
+  // 临时提示词同样按旧 tabId 回收：重启换新 tabId，旧键留着就是 sessionStorage 孤儿
+  discardTempPrompts(task.tabId)
   planLinkPrevMode.delete(task.tabId)
   planLinkSwitching.delete(task.tabId)
   planGateOpen.delete(task.tabId)
@@ -2101,6 +2135,52 @@ async function runPlanConfirm() {
 }
 
 /**
+ * 计划批注草稿写回（MessageRow → 会话显示状态）。
+ *
+ * 草稿按**计划消息 id** 记账而不是按会话：同一会话可能先后产出多份计划，
+ * 各份的批注互不覆盖（与 side/recycle 的 viewedPlans 同一理由）。
+ */
+function onPlanNotesChange(planId: string, draft: PlanAnnotationDraft | null): void {
+  writePlanNotes(sessionUi.value.planNotes, planId, draft)
+}
+
+/**
+ * 「按批注修订」：把批注拼成结构化反馈发回模型，让它重出一版计划。
+ *
+ * 与 runPlanConfirm 的分工：
+ * - **不恢复档位**——批注是「要下一版计划」，会话必须留在 plan 档（退出档位由
+ *   后续真正的「按计划执行」负责，planLinkPrevMode 记录因此原样保留）；
+ * - **不走 buildMessage**——plan 档指令已按签名下发过，重发只会让模型再答一段
+ *   模式确认；批注正文本身就是要说的话。
+ * 守卫与 runPlanConfirm 逐条对齐（busy/exited/exitCode 都要拦）：差异只在恢复档位那步。
+ */
+async function runPlanAnnotate(planId: string) {
+  const session = activeSession.value
+  const status = session?.state.status
+  if (!session || !status || status.streaming || status.awaitingResponse || status.exited || sessionCommandPending.value) return
+  if (status.exitCode !== null) return
+  const draft = sessionUi.value.planNotes[planId]
+  if (!draft) return
+  const feedback = buildPlanFeedback({
+    notes: Object.values(draft.blocks),
+    global: draft.global,
+    t,
+  })
+  if (!feedback) return
+  sessionCommandPending.value = true
+  try {
+    await session.prompt(feedback, 'followUp')
+    // 发送成功才清账：失败时批注原样留着，用户可以改完再发（不该丢他刚写的内容）
+    writePlanNotes(sessionUi.value.planNotes, planId, null)
+    toast(t('omp.planAnnotateSent'), { type: 'success' })
+  } catch (error) {
+    toast(error instanceof Error ? error.message : t('omp.sendFailed'), { type: 'error' })
+  } finally {
+    sessionCommandPending.value = false
+  }
+}
+
+/**
  * 打字批准计划的宿主钩子（ComposerBar `onBeforeSend`）。
  *
  * 两条路径的分工：点「按计划执行」走 `runPlanConfirm`，打字走这里。返回 true
@@ -2174,6 +2254,7 @@ watch(
         if (stale.taskId !== taskId) {
           dropTaskBinding(stale.taskId)
           rekeyRunLog(bySessionId, taskId)
+          rekeySessionKeepAlive(stale.taskId, taskId)
           rekeySessionMemories(stale.taskId, taskId)
         }
         stale.taskId = taskId
@@ -2257,6 +2338,8 @@ function closeTask(taskId: string) {
     // 这里兜住关闭后台会话的情况，防快照泄漏与恢复时串稿）。快照键是 tabId。
     discardComposerState(composerStateKey(task.tabId))
     discardSessionUi(task.tabId)
+    // 临时提示词同批回收：会话已关，「仅本次有效」的条目不该留在 sessionStorage 里
+    discardTempPrompts(task.tabId)
     // 待发送队列的存档桶一并丢弃：会话已关，留着就是永不回收的孤儿条目
     useOmpQueueStore().discardScope(task.taskId)
     // 完成通知的记账同样按 tabId 存：不清理的话 Map 会随开过的会话数无限增长
@@ -2516,6 +2599,8 @@ onBeforeUnmount(() => {
             @run-slash="runSlashCommand"
             @plan-run="runPlanConfirm"
             @plan-adjust="composerRef?.focus()"
+            @plan-notes-change="onPlanNotesChange"
+            @plan-annotate-send="runPlanAnnotate"
             @close="closeActiveTask"
             @branched="onSessionBranched"
             :btw-open="sessionUi.btwOpen"
@@ -2562,7 +2647,9 @@ onBeforeUnmount(() => {
                   mode="session"
                   embedded
                   :cwd="activeTask.workspace"
+                  :session-key="() => activeTask?.tabId"
                   @select="(prompt) => composerRef?.applyPrompt(prompt)"
+                  @manage="openPersonaSettings"
                 />
               </template>
             </ComposerBar>
@@ -2636,7 +2723,13 @@ onBeforeUnmount(() => {
       <div class="welcome">
         <h1 class="welcome-greeting">{{ greeting }}</h1>
 
-        <QuickPromptBar mode="welcome" class="welcome-quick-prompts" :cwd="settings.activeWorkspace" @select="useQuickPrompt" />
+        <QuickPromptBar
+          mode="welcome"
+          class="welcome-quick-prompts"
+          :cwd="settings.activeWorkspace"
+          @select="useQuickPrompt"
+          @manage="openPersonaSettings"
+        />
 
         <div class="welcome-composer">
           <SlashCommandMenu
@@ -2738,7 +2831,7 @@ onBeforeUnmount(() => {
             @paste="extras.handlePaste"
           />
 
-          <div class="welcome-composer-footer">
+          <div ref="welcomeFooterRef" class="welcome-composer-footer" :class="{ 'is-collapsed': welcomeCollapsed }">
             <MyTooltip :content="t('omp.attachFiles')" placement="top">
               <button type="button" class="footer-tool-btn" :disabled="extras.optimizing.value" @click="extras.attach">
                 <MyIcon name="Plus" />
@@ -2769,48 +2862,58 @@ onBeforeUnmount(() => {
               </MyDropdown>
             </MyTooltip>
 
-            <MyTooltip
-              :content="
-                extras.optimizing.value
-                  ? t('omp.optimizing')
-                  : extras.originalPrompt.value
-                    ? t('omp.optimizeRestoreHint')
-                    : t('omp.optimizePrompt')
-              "
-              placement="top"
-            >
-              <button
-                type="button"
-                class="footer-tool-btn optimize-btn accent"
-                :disabled="!welcomeDraft.trim() || creating || extras.optimizing.value || welcomeDraft.trimStart().startsWith('/')"
-                @click="optimizeWelcomeDraft"
-              >
-                <!-- 呼吸而非旋转：与输入栏那颗是同一个动作、同一种动效（.is-pulse，见 ComposerBar） -->
-                <MyIcon
-                  name="MagicStick"
-                  :class="{ 'is-busy': extras.optimizing.value, 'is-pulse': extras.optimizing.value }"
-                />
-              </button>
-            </MyTooltip>
-
-            <MyTooltip v-if="extras.originalPrompt.value" :content="t('omp.restoreOriginal')" placement="top">
-              <button type="button" class="footer-tool-btn accent" @click="restoreWelcomeDraft">
-                <MyIcon name="RefreshLeft" />
-              </button>
-            </MyTooltip>
-
-            <!-- 会话记忆（欢迎页入口）：预选给接下来新建的会话，首个进程就带着它起来 -->
-            <MyTooltip :content="t('omp.sessionRulePanelTitle')" placement="top">
-              <button type="button" class="footer-tool-btn welcome-memory-btn" @click="sessionUi.memoriesOpen = true">
-                <MyIcon name="Collection" />
-                <span v-if="pendingRuleCount > 0" class="welcome-memory-count">{{ pendingRuleCount }}</span>
-              </button>
-            </MyTooltip>
-
             <!-- 人格（角色覆盖）：与模式档位同一族。放在模式旁，两个都是「这场会话怎么干活」的开关 -->
             <MyTooltip :content="t('omp.personaSwitchTip')" placement="top">
               <PersonaChip :on-manage="openPersonaSettings" />
             </MyTooltip>
+
+            <!-- 次要簇（优化提示词 / 还原 / 会话记忆）：底栏恒为一行，放不下时整组
+                 收进行尾「更多」，与会话输入栏同一套判定（见 use-collapsible-row） -->
+            <span v-if="!welcomeCollapsed" ref="welcomeSecondaryRef" class="welcome-secondary">
+              <MyTooltip
+                :content="
+                  extras.optimizing.value
+                    ? t('omp.optimizing')
+                    : extras.originalPrompt.value
+                      ? t('omp.optimizeRestoreHint')
+                      : t('omp.optimizePrompt')
+                "
+                placement="top"
+              >
+                <button
+                  type="button"
+                  class="footer-tool-btn optimize-btn accent"
+                  :disabled="!welcomeDraft.trim() || creating || extras.optimizing.value || welcomeDraft.trimStart().startsWith('/')"
+                  @click="optimizeWelcomeDraft"
+                >
+                  <!-- 呼吸而非旋转：与输入栏那颗是同一个动作、同一种动效（.is-pulse，见 ComposerBar） -->
+                  <MyIcon
+                    name="MagicStick"
+                    :class="{ 'is-busy': extras.optimizing.value, 'is-pulse': extras.optimizing.value }"
+                  />
+                </button>
+              </MyTooltip>
+
+              <MyTooltip v-if="extras.originalPrompt.value" :content="t('omp.restoreOriginal')" placement="top">
+                <button type="button" class="footer-tool-btn accent" @click="restoreWelcomeDraft">
+                  <MyIcon name="RefreshLeft" />
+                </button>
+              </MyTooltip>
+
+              <!-- 会话记忆（欢迎页入口）：预选给接下来新建的会话，首个进程就带着它起来 -->
+              <MyTooltip :content="t('omp.sessionRulePanelTitle')" placement="top">
+                <button type="button" class="footer-tool-btn welcome-memory-btn" @click="sessionUi.memoriesOpen = true">
+                  <MyIcon name="Collection" />
+                  <span v-if="pendingRuleCount > 0" class="welcome-memory-count">{{ pendingRuleCount }}</span>
+                </button>
+              </MyTooltip>
+            </span>
+            <ComposerMore
+              v-else
+              :items="welcomeMoreItems"
+              :label="t('omp.composerMore')"
+              @action="onWelcomeMoreAction"
+            />
 
             <span class="welcome-flex" />
 
@@ -2821,6 +2924,7 @@ onBeforeUnmount(() => {
                 :models="welcomeModelChoices"
                 :label="welcomeModelLabel"
                 :provider-order="settings.providerOrder"
+                :model-order="settings.declaredModelOrder"
                 :loading="settings.modelCatalogLoading"
                 @manage="openModelSettings"
               />
@@ -3532,7 +3636,11 @@ onBeforeUnmount(() => {
 .welcome-quick-prompts {
   padding: 0;
   background: transparent;
-  justify-content: center;
+  /* 宽度必须给死：欢迎页是 column flex + align-items:center，条子不指定宽度就
+     按内容收缩，而「放得下几个 chip」又按这条自己的宽度算 —— 自我收缩成
+     一个 chip 的宽度，行尾「更多」被 overflow:hidden 裁掉，点不到。
+     取与 .welcome-composer 同宽，左边界对齐输入卡。 */
+  width: min(680px, 100%);
 }
 
 .workspace-chip-name {
@@ -3571,9 +3679,29 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: $space-2;
-  flex-wrap: wrap;
+  /* 与会话输入栏同构：恒为一行。换行会把发送按钮甩到第二行行首，
+     放不下时次要簇整组收进行尾「更多」（判定见 use-collapsible-row） */
+  flex-wrap: nowrap;
   padding-top: $space-2;
   border-top: 1px solid var(--border-subtle);
+
+  /* 与会话输入栏同构：子项默认不收缩（收缩会把「完全访问」挤成竖排），
+     只有收起次要项之后的参数区允许截断模型名 */
+  > * {
+    flex-shrink: 0;
+  }
+
+  &.is-collapsed > .welcome-params {
+    flex-shrink: 1;
+  }
+}
+
+/* 可收纳的次要簇（优化提示词 / 还原 / 会话记忆）：组内不收缩，要收就整组收 */
+.welcome-secondary {
+  display: inline-flex;
+  align-items: center;
+  gap: $space-2;
+  flex-shrink: 0;
 }
 
 /* 对话模式富下拉触发按钮（footer-tool-btn 定宽方形，这里放开为自适应）。
@@ -3673,11 +3801,22 @@ onBeforeUnmount(() => {
   /* 与会话输入栏同一套：控件各自独立成框，间距同档 */
   gap: $space-2;
   min-width: 0;
+  /* overflow:hidden 让 scrollWidth 如实反映自然宽度 —— 收纳判定靠它算
+     「全展开要多宽」，所以**基础态不许收缩**（组一收缩，组宽就跟着变小，
+     判定量到的需求偏小，于是「明明放不下却没收起」）。
+     截断只在 .is-collapsed 下开：先收起次要按钮，再轮到模型名。 */
+  overflow: hidden;
 }
 
 .welcome-params :deep(.picker-trigger) {
+  /* 与会话输入栏同因：min-width:auto 会卡在模型名的 min-content 上，
+     把思考档位挤出可见范围；放开后模型名走省略号 */
+  min-width: 0;
   height: 26px;
   padding: 0 $space-2;
+  /* 欢迎卡只有 680px 宽，触发器默认 200px 上限会把整行挤爆。
+     压到 160px 后单行放得下，完整模型名仍由 title 与下拉面板承担。 */
+  max-width: 160px;
 }
 
 .welcome-params :deep(.picker-trigger:hover:not(:disabled)) {
@@ -3692,8 +3831,10 @@ onBeforeUnmount(() => {
   border-radius: 50%;
 }
 
-/* 发送：全页唯一的高饱和块，只留图标（文字由 tooltip 承担） */
+/* 发送：全页唯一的高饱和块，只留图标（文字由 tooltip 承担）。
+   永不收缩、永不换行：它掉到第二行行首就是用户报的「选项被换行」 */
 .welcome-send-btn {
+  flex-shrink: 0;
   margin-left: $space-1;
   box-shadow: 0 0 16px oklch(0.72 0.15 var(--accent-hue) / 0.3);
 }

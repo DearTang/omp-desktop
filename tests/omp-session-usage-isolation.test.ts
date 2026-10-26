@@ -138,11 +138,14 @@ describe('会话用量不跨会话串读数', () => {
 
 describe('账本读-改-写加锁（Rust 侧源码契约）', () => {
   const source = readFileSync('src-tauri/src/sessions.rs', 'utf8')
+  const lockUtil = readFileSync('src-tauri/src/lock_util.rs', 'utf8')
 
   it('锁覆盖「重读账本 → 合并 → 写回」整段', () => {
     const body = source.slice(source.indexOf('fn session_usage_impl'))
-    const lockAt = body.indexOf('LEDGER_LOCK.lock()')
-    expect(lockAt, '账本并发覆盖的修复被删掉了：缺少 LEDGER_LOCK').toBeGreaterThan(-1)
+    // 取锁统一走中毒容忍的 `crate::lock_util::lock`，所以锚点是 `lock(&LEDGER_LOCK)`
+    // 而不是 `LEDGER_LOCK.lock()`：后者会被一次等价的写法统一机械打破，而契约没变。
+    const lockAt = body.indexOf('lock(&LEDGER_LOCK)')
+    expect(lockAt, '账本并发覆盖的修复被删掉了：缺少 LEDGER_LOCK 加锁').toBeGreaterThan(-1)
     // 锁之前允许读账本（扫描要拿起点快照、且扫描本身刻意在锁外做磁盘 IO），
     // 但**锁之后**必须重读一次再写：用扫描前那份陈旧快照合并会抹掉别会话的条目。
     const rereadAt = body.indexOf('read_ledger()', lockAt)
@@ -153,8 +156,11 @@ describe('账本读-改-写加锁（Rust 侧源码契约）', () => {
 
   it('锁中毒不 panic（一次 panic 不能让用量统计永久失效）', () => {
     const body = source.slice(source.indexOf('fn session_usage_impl'))
-    const lockAt = body.indexOf('LEDGER_LOCK.lock()')
-    // 限定锁获取点之后的一小段，避免文件别处有同款写法时误判为通过
-    expect(body.slice(lockAt, lockAt + 200)).toContain('poisoned.into_inner()')
+    // 拆成两处断言：账本必须走统一的取锁入口（不退化成裸 unwrap），
+    // 而该入口本身必须做中毒恢复。任一处退化都会红。
+    const lockAt = body.indexOf('lock(&LEDGER_LOCK)')
+    expect(lockAt, '账本取锁必须走中毒容忍的 lock()').toBeGreaterThan(-1)
+    expect(body.slice(lockAt, lockAt + 40), '账本取锁不得退回裸 unwrap').not.toContain('.unwrap()')
+    expect(lockUtil, 'lock_util::lock 必须恢复中毒的锁').toContain('into_inner()')
   })
 })

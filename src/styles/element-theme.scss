@@ -398,98 +398,24 @@ html .el-popper.model-picker-popper {
   overscroll-behavior: contain;
 }
 
-// 页脚占用明细气泡（perf-panel）：每项一行，名称靠左、用量靠右。
-// 写在全局而非组件 scoped —— popper teleport 到 body，拿不到 scope id。
+// 页脚占用明细气泡（perf-panel）的容器样式：popper teleport 到 body，
+// 拿不到组件 scope id，所以容器规则必须留在全局。面板**内容**的样式在
+// AppPerfPanel.vue 内（scoped 够用）。
 // 底色/描边/阴影/箭头由上面 .el-popper.is-light 玻璃款统一提供（跟随暗/亮主题与
 // 实心度设置），这里只改内边距与排版，文字色一律用语义 token，不写死深色。
 // 双类选择器提权：EP 的 .el-popper 自带 5px 11px 内边距，裸类名赢不了。
 html .el-popper.perf-panel-popper {
   padding: #{$space-3};
   max-width: 320px;
+  /* 限高 + 内部滚动：会话多时面板会撑到窗口外（每行 18px，10 条会话加
+     三节明细已近 500px），与上下文/能力面板同一套兜底。 */
+  max-height: calc(100vh - #{$space-4 * 2});
+  overflow-y: auto;
+  overscroll-behavior: contain;
   line-height: 1.4;
   font-size: $fs-xs;
 }
 
-.perf-panel {
-  display: flex;
-  flex-direction: column;
-  gap: $space-2;
-  /* 兜底：EP 的 is-light 不保证 popper 自身 color 跟随主题，子元素已逐个用
-     语义 token 上色，这里再兜一层，避免将来新增行忘记写 color 变隐形。 */
-  color: var(--text-primary);
-}
-
-.perf-panel-head {
-  display: flex;
-  align-items: baseline;
-  gap: $space-3;
-}
-
-.perf-panel-title {
-  flex: 1;
-  min-width: 0;
-  font-size: $fs-xs;
-  color: var(--text-secondary);
-}
-
-/* 主读数：与页脚同一个数（工作集），放大一号加粗，气泡里第一眼看到的是它 */
-.perf-panel-total {
-  font-family: $font-mono;
-  font-size: $fs-sm;
-  font-weight: 600;
-  white-space: nowrap;
-  color: var(--text-primary);
-}
-
-.perf-panel-sub {
-  color: var(--text-tertiary);
-  font-family: $font-mono;
-  font-size: $fs-xs;
-}
-
-.perf-panel-label {
-  padding-top: $space-1;
-  border-top: 1px solid var(--border-subtle);
-  color: var(--text-tertiary);
-  font-size: $fs-xs;
-}
-
-.perf-panel-rows {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-/* 名称与用量之间是「弹性间距」而非固定像素：名字长的进程与名字短的进程
-   用量都能对齐到同一列，读起来是一张表而不是两段文字。 */
-.perf-panel-row {
-  display: flex;
-  align-items: baseline;
-  gap: $space-3;
-  line-height: 1.5;
-}
-
-.perf-panel-name {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text-secondary);
-}
-
-.perf-panel-name--proc {
-  font-family: $font-mono;
-  font-size: $fs-xs;
-}
-
-.perf-panel-size {
-  flex-shrink: 0;
-  font-family: $font-mono;
-  font-variant-numeric: tabular-nums;
-  color: var(--text-primary);
-  white-space: nowrap;
-}
 
 // 卡片 hover 微光（用于 .panel 和 .glass-panel 的交互态可按需叠加）
 html .el-card:hover {

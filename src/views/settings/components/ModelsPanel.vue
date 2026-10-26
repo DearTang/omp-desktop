@@ -58,6 +58,7 @@ import {
   applyZcodeChannel,
   canonicalizeMinimaxForSave,
   canonicalizePlanForSave,
+  filterDisabledModels,
   isProxyPlanBaseUrl,
   mergePresetModels,
   minimaxChannelOf,
@@ -110,8 +111,12 @@ const compactOpen = ref(false)
  *
  * 两边都要：目录快照里有内置供应商（omp login 登录来的），models.yml 里只有
  * 自定义供应商——漏一边就会出现「登录拿到的模型没有阈值」。
+ *
+ * 被禁用的供应商剔除：这里列的模型即「可以设阈值的候选」，禁用家的模型在
+ * 任何选择界面都不该出现（已写入的阈值原样保留，重新启用即恢复）。
  */
 const compactTargets = computed(() => {
+  const disabled = settings.disabledProviders
   const merged = new Map<string, { provider: string; modelId: string; contextWindow?: number }>()
   for (const provider of settings.providers) {
     const id = provider.id?.trim()
@@ -138,7 +143,7 @@ const compactTargets = computed(() => {
       contextWindow: row.contextWindow && row.contextWindow > 0 ? row.contextWindow : undefined,
     })
   }
-  return [...merged.values()]
+  return filterDisabledModels([...merged.values()], disabled)
 })
 
 /** 供应商展示名：列表用别名，弹窗里跟列表保持一致 */
@@ -576,6 +581,8 @@ interface ProviderEntry {
   /** 同 id 的 omp 目录另外提供的模型数（会话里同样可选，删列表条目不会消失） */
   builtinCount: number
   hidden: boolean
+  /** 已禁用：模型选择界面不再列出它，但卡片仍在（否则无法重新启用） */
+  disabled: boolean
 }
 
 function providerActive(entry: ProviderEntry): boolean {
@@ -588,8 +595,41 @@ function providerActionLabel(entry: ProviderEntry): string {
   return `${action}: ${entry.alias || entry.id}`
 }
 
+/**
+ * 电源按钮的无障碍名称与提示。
+ *
+ * 名称说「当前状态」（稳定不变，屏幕阅读器读出来是事实），
+ * 提示说「点一下会怎样」（动作），两者不能混：名称随状态变会让读屏用户失去参照。
+ */
+function providerToggleLabel(entry: ProviderEntry): string {
+  const state = entry.disabled ? t('omp.providerDisabledBadge') : t('omp.providerEnabledBadge')
+  return `${entry.alias || entry.id}：${state}`
+}
+
+/** 悬停提示：下一步动作 */
+function providerToggleHint(entry: ProviderEntry): string {
+  const action = entry.disabled ? t('omp.providerEnable') : t('omp.providerDisable')
+  return `${action}: ${entry.alias || entry.id}`
+}
+
+/**
+ * 切换供应商启停。
+ *
+ * 只翻桌面端的 localStorage 标记（不写 omp 配置）：所有模型选择界面即时过滤，
+ * 指向它的默认模型 / 角色 / 规则原样保留，重新启用即恢复。
+ * 面板卡片照常留在列表里——禁用的供应商也必须能在这里点回来。
+ */
+function toggleProvider(entry: ProviderEntry): void {
+  // 电源按钮是「切换」：当前是启用的（disabled=false），点一下就变成禁用。
+  const enabled = entry.disabled
+  settings.setProviderEnabled(entry.id, enabled)
+  const name = entry.alias || entry.id
+  toast(enabled ? t('omp.providerEnabled', { name }) : t('omp.providerDisabled', { name }), { type: 'info' })
+}
+
 const allEntries = computed<ProviderEntry[]>(() => {
   const hidden = new Set(settings.hiddenProviders)
+  const disabled = new Set(settings.disabledProviders)
   const customs: ProviderEntry[] = settings.providers.map((provider) => {
     // 卡片计数给「omp 实际会供出来的总数」= 列表里的 + 同 id 目录另外提供的
     const builtin = builtinExtrasFor(provider.id, provider.models.map((model) => model.id))
@@ -604,6 +644,7 @@ const allEntries = computed<ProviderEntry[]>(() => {
       customCount: provider.models.length,
       builtinCount: builtin.length,
       hidden: hidden.has(providerKey('custom', provider.id)),
+      disabled: disabled.has(provider.id),
     }
   })
   const builtins: ProviderEntry[] = ompProviders.value.map((provider) => ({
@@ -617,6 +658,7 @@ const allEntries = computed<ProviderEntry[]>(() => {
     customCount: 0,
     builtinCount: 0,
     hidden: hidden.has(providerKey('omp', provider.id)),
+    disabled: disabled.has(provider.id),
   }))
   return [...customs, ...builtins]
 })
@@ -1640,6 +1682,7 @@ onBeforeRouteLeave(async () => {
               :class="{
                 active: providerActive(entry),
                 'is-dragging': dragging,
+                'is-off': entry.disabled,
               }"
               @click="selectProvider(entry.kind, entry.id)"
             >
@@ -1667,16 +1710,32 @@ onBeforeRouteLeave(async () => {
                     {{ entry.modelCount }}
                   </span>
                 </span>
-                <span class="pc-meta" :title="entry.baseUrl || entry.id">
-                  {{
-                    entry.kind === 'custom'
-                      ? `${entry.baseUrl || '—'} · ${entry.api}`
-                      : t('omp.providerBuiltinMeta', { n: entry.modelCount })
-                  }}
+                <span class="pc-meta">
+                  <span class="pc-meta-text" :title="entry.baseUrl || entry.id">
+                    {{
+                      entry.kind === 'custom'
+                        ? `${entry.baseUrl || '—'} · ${entry.api}`
+                        : t('omp.providerBuiltinMeta', { n: entry.modelCount })
+                    }}
+                  </span>
+                  <!-- 「已禁用」徽标放第二行：放第一行会把供应商名挤成首字母（卡片只有 236px 宽） -->
+                  <span v-if="entry.disabled" class="pc-badge off-badge">{{ t('omp.providerDisabledBadge') }}</span>
                 </span>
               </button>
-              <!-- 配额入口已移到顶部工具栏（作用于当前选中供应商），与删除同级保留的只有删除 -->
+              <!-- 配额入口已移到顶部工具栏（作用于当前选中供应商）；与删除、启用开关同级 -->
               <div class="pc-actions">
+                <!-- 启用/禁用：常显（禁用态一眼可辨，且要能点回来）；不靠悬停 -->
+                <button
+                  type="button"
+                  class="pc-action power"
+                  :class="{ 'is-off': entry.disabled }"
+                  :aria-pressed="entry.disabled ? 'false' : 'true'"
+                  :aria-label="providerToggleLabel(entry)"
+                  :title="providerToggleHint(entry)"
+                  @click.stop="toggleProvider(entry)"
+                >
+                  <MyIcon name="Power" />
+                </button>
                 <!-- 默认供应商：点亮后球 / 面板 / 托盘优先展示这家；未开配额的置灰不可点 -->
                 <button
                   type="button"
@@ -2549,8 +2608,8 @@ onBeforeRouteLeave(async () => {
   gap: $space-1;
   width: 100%;
   padding: $space-3;
-  /* 右上角并排两个 24px 图标按钮（星标 + 删除）+ 2px 间距 + 2px 贴边 */
-  padding-right: 58px;
+  /* 右上角并排三个 24px 图标按钮（启用开关 + 星标 + 删除）+ 2px 间距 + 2px 贴边 */
+  padding-right: 84px;
   border: none;
   border-radius: inherit;
   background: transparent;
@@ -2587,6 +2646,15 @@ onBeforeRouteLeave(async () => {
   color: var(--text-primary);
 }
 
+/* 禁用态：供应商名与地址走 disabled 色（卡片本身保留边框，便于点回来启用） */
+.provider-card.is-off .pc-name {
+  color: var(--text-disabled);
+}
+
+.provider-card.is-off .pc-meta {
+  color: var(--text-disabled);
+}
+
 .pc-badge {
   flex-shrink: 0;
   padding: 0 $space-1;
@@ -2595,6 +2663,12 @@ onBeforeRouteLeave(async () => {
   font-size: $fs-xs;
   line-height: 15px;
   color: var(--accent);
+}
+
+/* 「已禁用」徽标：与默认/配额角标同形状，用中性色而非 accent，避免误读成选中态 */
+.pc-badge.off-badge {
+  color: var(--text-disabled);
+  border-color: var(--border-base);
 }
 
 .pc-flex {
@@ -2832,6 +2906,18 @@ onBeforeRouteLeave(async () => {
     cursor: not-allowed;
   }
 
+  /* 启用开关：常显（与星标同规则）——禁用态必须一眼可辨，且要能点回来。
+     关闭态用警示色，与「删除」同为破坏性操作的视觉邻域但语义不同（可恢复）。 */
+  &.power {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  &.power:hover,
+  &.power.is-off {
+    color: var(--warning);
+  }
+
   &:focus-visible {
     opacity: 1;
     pointer-events: auto;
@@ -2854,10 +2940,21 @@ onBeforeRouteLeave(async () => {
 }
 
 .pc-meta {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
   margin: $space-1 0 0;
   font-family: $font-mono;
   font-size: $fs-xs;
   color: var(--text-tertiary);
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+/* 第二行文本自己承担省略：徽标是 flex 项，不能一起被 ellipsis 裁掉 */
+.pc-meta-text {
+  flex: 0 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

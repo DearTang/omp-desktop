@@ -396,7 +396,7 @@ fn hosts(text: &str) -> Vec<Span> {
             && last_label.len() >= 2
             && last_label.as_bytes()[0].is_ascii_alphabetic()
             && !is_file_extension(last_label);
-        if is_host {
+        if is_host && !is_local_host(&text[start..end]) {
             // 首尾各留一个字符：够区分两台主机，又不暴露名字
             out.push((start + 1, end - 1));
         }
@@ -432,6 +432,21 @@ const FILE_EXTENSIONS: [&str; 19] = [
 fn is_file_extension(label: &str) -> bool {
     let lower = label.to_ascii_lowercase();
     FILE_EXTENSIONS.contains(&lower.as_str())
+}
+
+/// 本机主机名豁免。
+///
+/// `127.0.0.1` / `0.0.0.0` 由 `ipv4()` 单独豁免；这里管的是**名字形态**的
+/// 本机：排障时「连不上 localhost:5173」「WS 握手 localhost.localdomain」
+/// 是最常见的一类信息，遮成 `l<已遮罩>n` 只会让人更看不懂。
+///
+/// 只认明确的本机名，不做后缀猜测（`.local` 是 mDNS 域，可能指向别的机器）。
+fn is_local_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    lower == "localhost"
+        || lower == "localhost.localdomain"
+        || lower.ends_with(".localhost")
+        || lower == "host.docker.internal"
 }
 
 fn is_host_byte(byte: u8) -> bool {
@@ -581,14 +596,23 @@ mod tests {
         assert!(out.contains(":3128"), "端口不遮：{out}");
     }
 
+    /// 本机地址不该被遮：排障时「连不上 127.0.0.1:5173」是最常见的一类信息，
+    /// 遮掉只会让人更看不懂。真主机名照旧遮。
     #[test]
     fn loopback_and_wildcard_are_kept() {
         for text in [
             "SOCKS5 本地桥已启动：127.0.0.1:25496",
             "监听 0.0.0.0:8080",
+            "连不上 127.0.0.1:5173",
+            "连不上 localhost:5173",
+            "WS 握手 localhost.localdomain",
+            "访问 app.localhost 失败",
         ] {
-            assert_eq!(scrub(text), text, "回环/通配不是主机标识：{text}");
+            assert_eq!(scrub(text), text, "本机地址不应被遮：{text}");
         }
+        // 远端主机名照旧遮
+        let out = scrub("访问 myserver.example.com 失败");
+        assert!(out.contains(MASK), "远端主机名应遮罩：{out}");
     }
 
     #[test]
@@ -622,3 +646,4 @@ mod tests {
         assert_eq!(out, "git 命令：commit -m release: v1.2.3（cwd=F:\\projects\\x）");
     }
 }
+

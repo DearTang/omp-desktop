@@ -378,6 +378,38 @@ export function mergeDeclaredMissing<T extends { provider?: string; id: string }
   return missing.length > 0 ? [...models, ...missing] : models
 }
 
+/**
+ * 去掉被禁用供应商名下的模型。
+ *
+ * provider 缺失的条目无法判定归属，一律保留——与 filterDeclaredModels 同款保守口径：
+ * 宁可多列一个也不要把能用的模型藏掉。
+ */
+export function filterDisabledModels<T extends { provider?: string }>(
+  models: T[],
+  disabled: ReadonlyArray<string>,
+): T[] {
+  const off = new Set(disabled.map((id) => id.trim()).filter(Boolean))
+  if (off.size === 0) return models
+  return models.filter((model) => !model.provider || !off.has(model.provider))
+}
+
+/**
+ * 去掉属于被禁用供应商的 `provider/id` 选择器。
+ *
+ * 只认带斜杠的完整选择器：裸 id（ompid 与 provider 同名）无从判断归属，保留。
+ */
+export function filterDisabledSelectors(
+  selectors: string[],
+  disabled: ReadonlyArray<string>,
+): string[] {
+  const off = new Set(disabled.map((id) => id.trim()).filter(Boolean))
+  if (off.size === 0) return selectors
+  return selectors.filter((selector) => {
+    const slash = selector.indexOf('/')
+    return slash <= 0 || !off.has(selector.slice(0, slash))
+  })
+}
+
 /* ---------- 智谱 Coding Plan 的「调用通道」三态 ----------
  * 智谱系端点有三种调法：标准 Coding Plan 模型端点（openai-completions）、同 host
  * 的 Anthropic 兼容端点（ZCode 桌面版 2026-10-03 取证的同款形态，思考参数

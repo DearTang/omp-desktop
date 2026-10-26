@@ -202,6 +202,14 @@ export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
     fastModeFeatureEnabled: false,
     /** 极速模式默认状态：新会话起步值；会话内切换只改单会话 */
     fastMode: false,
+    /**
+     * 专家角色库导入功能开关（全局，默认关闭）。
+     *
+     * 关闭时子智能体面板不渲染「从专家库导入」入口，导入服务与弹窗代码保留未删。
+     * 默认关闭的理由：一次可导入数百个子智能体，每个定义都会被 omp 全量读入并压成
+     * 一行写进 task 工具的描述，直接影响模型选人与 prompt 体积，需要单独评估后再放行。
+     */
+    expertLibraryEnabled: false,
     /** 禁用记忆工具（会话启动映射为 --tools 白名单） */
     memoryToolsDisabled: false,
     /**
@@ -324,6 +332,15 @@ export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
     /** 本地移除的供应商（omp 内置目录删不掉，这里只做隐藏） */
     hiddenProviders: [] as string[],
     /**
+     * 被禁用的供应商（provider id，不含 kind 前缀）。
+     *
+     * 只影响桌面端：禁用后各模型选择界面不再列出它名下的模型，但 omp 侧
+     * 仍然可用（终端 CLI、会话内 /model），也**不改动**指向它的既有引用
+     * （默认模型 / 模型角色 / 定时任务 / 自动切换规则）——重新启用即恢复。
+     * 用 provider id 而非 providerKey：同一 id 的自定义与内置卡片语义一致。
+     */
+    disabledProviders: [] as string[],
+    /**
      * 默认配额供应商（providerId；空串 = 自动：跟随当前默认模型的供应商，再退回第一个有数据的源）。
      * 决定悬浮球 / 悬浮面板 / 托盘优先展示哪一家；只有已开启配额查询的供应商能被设为默认（面板侧约束）。
      */
@@ -391,6 +408,19 @@ export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
       return state.activeSelector || state.defaultModel
     },
     /**
+     * provider id → 声明模型 id 顺序（models.yml 声明序，含管理页拖拽重排后的落盘结果）。
+     * 只含显式声明了 models 的自定义供应商；会话模型选择器二级排序跟随它，
+     * 与模型管理页的模型表顺序保持一致（未声明的目录并入项按字母序追加）。
+     */
+    declaredModelOrder(state): Record<string, string[]> {
+      const map: Record<string, string[]> = {}
+      for (const provider of state.providers) {
+        if (provider.models.length === 0) continue
+        map[provider.id] = provider.models.map((model) => model.id)
+      }
+      return map
+    },
+    /**
      * 禁用记忆时的工具排除清单。
      *
      * 语义是「关掉记忆子系统」：Rust 端据此给会话 overlay 写
@@ -443,6 +473,7 @@ export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
       const stale = providerKey('custom', id)
       this.providerOrder = this.providerOrder.filter((key) => key !== stale)
       this.hiddenProviders = this.hiddenProviders.filter((key) => key !== stale)
+      this.disabledProviders = this.disabledProviders.filter((item) => item !== id)
     },
 
     /* ---------- 供应商展示顺序 / 本地移除 ---------- */
@@ -494,6 +525,17 @@ export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
     /** 恢复展示被本地移除的供应商（单个传 key，不传 = 全部恢复） */
     restoreProviders(key?: string) {
       this.hiddenProviders = key ? this.hiddenProviders.filter((item) => item !== key) : []
+    },
+
+    /**
+     * 启用 / 禁用一家供应商（provider id）。禁用后各模型选择界面不再列出它，
+     * 但 models.yml 与 omp 侧配置不动：重新启用即原样恢复。
+     */
+    setProviderEnabled(id: string, enabled: boolean) {
+      const trimmed = id.trim()
+      if (!trimmed) return
+      const rest = this.disabledProviders.filter((item) => item !== trimmed)
+      this.disabledProviders = enabled ? rest : [...rest, trimmed]
     },
 
     /** 会话默认模型（单选）：空串 = 跟随 omp 默认 */

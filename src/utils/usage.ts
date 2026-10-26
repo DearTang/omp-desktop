@@ -187,11 +187,15 @@ export function cacheHitRate(tokens: UsageTokens): number {
 /**
  * 透视到指定维度，按总量降序。
  * 未知取值统一落到 `unknownLabel`；项目行附完整路径作为 hint。
+ *
+ * `labelOverrides`：外部给定的展示名（供应商场景用 models.yml 里的 alias）。
+ * 命中的 id 用外部名字，其余照常走各自的命名规则——外部表只覆盖它知道的。
  */
 export function pivot(
   buckets: UsageBucket[],
   dimension: UsageDimension,
   unknownLabel = '',
+  labelOverrides?: Record<string, string>,
 ): UsagePivotRow[] {
   const groups = new Map<string, UsageTokens>()
   for (const bucket of buckets) {
@@ -210,11 +214,12 @@ export function pivot(
       key,
       label: key === ''
         ? unknownLabel
-        : dimension === 'provider'
-          ? (providerLabel(key) || key)
-          : dimension === 'project'
-            ? (projectLabel(key) || key)
-            : key,
+        : labelOverrides?.[key]?.trim() ||
+          (dimension === 'provider'
+            ? (providerLabel(key) || key)
+            : dimension === 'project'
+              ? (projectLabel(key) || key)
+              : key),
       hint: dimension === 'project' ? key : '',
       tokens,
       percent: total > 0 ? (tokens.total / total) * 100 : 0,

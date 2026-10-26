@@ -136,6 +136,21 @@ describe('用量统计：多维度透视', () => {
     expect(rows[1].label).toBe('Anthropic Claude')
   })
 
+  /// 自建供应商没有内置预设名（如 `minimax-wu`），原样显示 id 时用户认不出
+  /// 那是哪一家。外部别名表（models.yml 的 alias）要能覆盖展示名，
+  /// 且只覆盖它知道的——没命中的照常走内置映射。
+  it('外部别名表覆盖供应商展示名，未命中的照常走内置映射', () => {
+    const rows = pivot(
+      [bucket({ provider: 'minimax-wu', total: 100 }), bucket({ provider: 'anthropic', total: 50 })],
+      'provider',
+      '未知供应商',
+      { 'minimax-wu': 'minimax-code-wu' },
+    )
+    expect(rows[0].key).toBe('minimax-wu')
+    expect(rows[0].label).toBe('minimax-code-wu')
+    expect(rows[1].label).toBe('Anthropic Claude')
+  })
+
   it('按项目分组：label 取目录名，hint 保留完整路径', () => {
     const rows = pivot(buckets, 'project')
     expect(rows[0].key).toBe('F:\\proj\\a')

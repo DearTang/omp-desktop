@@ -21,6 +21,8 @@ use std::time::UNIX_EPOCH;
 use chrono::{DateTime, Local, TimeZone};
 use serde::Serialize;
 
+use crate::lock_util::lock;
+
 /// 聚合桶：日期 × 模型 × 供应商 × 项目 的用量明细（前端按区间过滤后自行透视）。
 #[derive(Serialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
@@ -344,11 +346,7 @@ fn scan(root: &Path) -> (Vec<UsageBucket>, Vec<UsageSession>) {
     let mut merged: BTreeMap<(String, String, String, String), UsageBucket> = BTreeMap::new();
     let mut sessions: Vec<UsageSession> = Vec::new();
 
-    let guard = cache().lock();
-    let mut cache_guard = match guard {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    let mut cache_guard = lock(&cache());
     for path in &files {
         let stamp = file_stamp(path).unwrap_or((0, 0));
         let cached = cache_guard

@@ -541,8 +541,17 @@ fn run_quiet(
     let mut cmd = {
         let mut cmd = Command::new("cmd");
         cmd.arg("/C");
-        for arg in argv {
-            cmd.arg(arg);
+        // 程序名裸写、只给参数加引号，与 omp_bin::push_cmd_arg /
+        // capabilities::push_cmd_program 同一套规则。
+        //
+        // 程序名**不能**整体加引号：`cmd /C "node" "--version"` 会把
+        // `"node" "--version"` 连成一个不存在的可执行名，退出码 1 报
+        // 「不是内部或外部命令」（实测）。argv[0] 由渠道白名单固定，不含空格，
+        // 因此裸写即可；参数仍逐个加引号防元字符注入。
+        let (program, args) = argv.split_first().expect("argv 已在函数入口判空");
+        cmd.raw_arg(*program);
+        for arg in args {
+            crate::omp_bin::push_cmd_arg(&mut cmd, arg);
         }
         cmd
     };
@@ -1119,5 +1128,26 @@ mod tests {
         }
         // 空/纯空白等价于不传
         assert_eq!(commit_argv(Some("  ")), vec!["omp", "commit", "--dry-run"]);
+    }
+
+    /// 回归：`run_quiet` 的 argv[0] 是**程序名**，不能整体加引号。
+    ///
+    /// 曾经的 bug：整个 argv 都交给 `push_cmd_arg`，生成 `cmd /C "where" "cmd"`。
+    /// cmd 对首个引号段做特殊处理，把 `"where" "cmd"` 连成一个不存在的可执行名，
+    /// 退出码 1 报「不是内部或外部命令」——Windows 上 omp 更新 / 存储回收 /
+    /// 生成提交信息三个入口全部恒定失败。
+    ///
+    /// 用 `where` 做被测程序：它在 System32 里必然存在，且「找不到目标」时
+    /// 退出码是 0，能干净地区分「命令根本没被启动」（1）与「启动了但没命中」。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn run_quiet_keeps_program_name_unquoted() {
+        let (code, _) = run_quiet(&["where", "cmd.exe"], Duration::from_secs(20), None, "测试")
+            .expect("where 应能启动");
+        assert_eq!(
+            code,
+            Some(0),
+            "程序名被整体加引号时 cmd 找不到该命令（退出码 1）"
+        );
     }
 }

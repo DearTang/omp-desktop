@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_yaml::{Mapping, Value};
 
 use crate::omp_bin::spawn_omp;
+use crate::lock_util::lock;
 
 const MODELS_TIMEOUT: Duration = Duration::from_secs(25);
 
@@ -175,9 +176,7 @@ static MODELS_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// 在独占锁内执行一次 models.yml 的读改写。
 pub(crate) fn with_models_write<T>(run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     // 中毒的锁照样放行：前一个写者 panic 不该让模型配置永久不可写
-    let _guard = MODELS_WRITE_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = lock(&MODELS_WRITE_LOCK);
     run()
 }
 
@@ -201,7 +200,11 @@ pub(crate) fn write_root(root: &Value) -> Result<(), String> {
     let text = serde_yaml::to_string(root).map_err(|e| format!("序列化 models.yml 失败：{e}"))?;
     // 原子写：models.yml 里存着全部供应商与明文 API Key，写到一半被中断会整份报废，
     // 而用户手上没有任何备份。同 crate 的 omp_config 走的是同一条路径。
-    crate::file_storage::atomic_write(&path, text.as_bytes())
+    //
+    // 权限收紧（0600）：文件里是明文 API Key，且**替换语义会用新临时文件覆盖旧
+    // inode**——即使原文件是 omp 以 0600 写的，替换后新文件按 umask 变成 0644，
+    // 权限被静默放宽。同机其他用户读到即得全部供应商密钥。
+    crate::file_storage::atomic_write_credential(&path, text.as_bytes())
         .map_err(|e| format!("写入 {} 失败：{e}", path.display()))
 }
 

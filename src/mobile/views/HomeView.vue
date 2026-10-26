@@ -10,8 +10,11 @@
  * 折叠状态存 sessionStorage：手机上切到会话再返回，不该把刚展开的组又收起。
  */
 import { computed, onUnmounted, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { remote } from '../store'
 import { groupTabs, relativeTime, type Organize, type SortBy } from '../utils/group'
+
+const { t } = useI18n()
 
 const props = withDefaults(defineProps<{ compact?: boolean }>(), { compact: false })
 const emit = defineEmits<{ open: [id: string] }>()
@@ -107,28 +110,27 @@ function openTab(tab: { id: string; runtime?: string }): void {
   emit('open', tab.id)
 }
 
-const STATUS_TEXT: Record<string, string> = {
-  idle: '空闲',
-  running: '运行中',
-  completed: '已完成',
-  error: '错误',
-  stopped: '未运行',
-}
+const STATUS_TEXT = computed<Record<string, string>>(() => ({
+  idle: t('mobile.home.status.idle'),
+  running: t('mobile.home.status.running'),
+  completed: t('mobile.home.status.completed'),
+  error: t('mobile.home.status.error'),
+  stopped: t('mobile.home.status.stopped'),
+}))
 </script>
 
 <template>
   <div class="home" :class="{ compact: props.compact }">
     <!-- 宽屏左栏已经由外层给了标题位，这里不再重复 -->
     <header v-if="!props.compact" class="home-head">
-      <h1 class="home-title">远程控制</h1>
+      <h1 class="home-title">{{ t('mobile.app.placeholderTitle') }}</h1>
       <p class="home-sub">
-        {{ groups.length }} 个工作区 · {{ tabs.length }} 个会话<span v-if="runningCount"
-          > · {{ runningCount }} 个运行中</span
-        ><span v-if="remote.link.access === 'view'"> · 只读</span>
+        {{ t('mobile.home.summary', { workspaces: groups.length, sessions: tabs.length }) }}<span
+          v-if="runningCount"
+          > · {{ t('mobile.home.runningCount', { n: runningCount }) }}</span
+        ><span v-if="remote.link.access === 'view'"> · {{ t('mobile.home.readOnly') }}</span>
       </p>
-      <p class="home-note">
-        列出电脑上的运行中会话与历史会话；点未运行的会话会让电脑端把它恢复起来。链接失效后需回到电脑端重新生成二维码。
-      </p>
+      <p class="home-note">{{ t('mobile.home.note') }}</p>
     </header>
 
     <div class="toolbar">
@@ -138,42 +140,44 @@ const STATUS_TEXT: Record<string, string> = {
           type="button"
           class="tool-button"
           :disabled="!remote.canWrite()"
-          :title="remote.canWrite() ? '' : '只读链接不能新建会话'"
+          :title="remote.canWrite() ? '' : t('mobile.home.readOnlyCannotCreate')"
           @click="creating = true"
         >
-          ＋ 新建对话
+          ＋ {{ t('mobile.home.newChat') }}
         </button>
         <select
           v-if="creating"
           class="tool-select"
-          aria-label="选择项目"
+          :aria-label="t('mobile.home.selectProject')"
           @change="pickWorkspace($event)"
         >
-          <option value="">选择项目…</option>
+          <option value="">{{ t('mobile.home.selectProjectHint') }}</option>
           <option v-for="cwd in workspaces" :key="cwd" :value="cwd">{{ cwd }}</option>
         </select>
       </div>
       <p v-if="props.compact" class="home-sub compact-sub">
-        {{ tabs.length }} 个会话<span v-if="runningCount"> · {{ runningCount }} 个运行中</span>
+        {{ t('mobile.home.sessionCount', { n: tabs.length }) }}<span v-if="runningCount">
+          · {{ t('mobile.home.runningCount', { n: runningCount }) }}</span
+        >
       </p>
       <div class="toolbar-actions">
         <select
           class="tool-select"
           :value="pref.organize"
-          aria-label="整理方式"
+          :aria-label="t('mobile.home.organizeBy')"
           @change="pref = { ...pref, organize: ($event.target as HTMLSelectElement).value as Organize }"
         >
-          <option value="workspace">按工作区</option>
-          <option value="timeline">按时间线</option>
+          <option value="workspace">{{ t('mobile.home.byWorkspace') }}</option>
+          <option value="timeline">{{ t('mobile.home.byTimeline') }}</option>
         </select>
         <select
           class="tool-select"
           :value="pref.sortBy"
-          aria-label="排序方式"
+          :aria-label="t('mobile.home.sortBy')"
           @change="pref = { ...pref, sortBy: ($event.target as HTMLSelectElement).value as SortBy }"
         >
-          <option value="updated">更新时间</option>
-          <option value="created">创建时间</option>
+          <option value="updated">{{ t('mobile.home.sortUpdated') }}</option>
+          <option value="created">{{ t('mobile.home.sortCreated') }}</option>
         </select>
         <button
           v-if="pref.organize === 'workspace' && groups.length"
@@ -181,7 +185,7 @@ const STATUS_TEXT: Record<string, string> = {
           class="tool-button"
           @click="toggleAll"
         >
-          {{ allCollapsed ? '展开全部' : '收起全部' }}
+          {{ allCollapsed ? t('mobile.home.expandAll') : t('mobile.home.collapseAll') }}
         </button>
       </div>
     </div>
@@ -218,8 +222,8 @@ const STATUS_TEXT: Record<string, string> = {
               </span>
               <span v-if="!group.key" class="tab-path">{{ tab.cwd }}</span>
               <span class="tab-meta">
-                <span v-if="tab.updatedAt">更新于 {{ relativeTime(tab.updatedAt, now) }}</span>
-                <span v-if="tab.unread" class="tab-unread">有新消息</span>
+                <span v-if="tab.updatedAt">{{ t('mobile.home.updatedAt', { at: relativeTime(tab.updatedAt, now) }) }}</span>
+                <span v-if="tab.unread" class="tab-unread">{{ t('mobile.home.unread') }}</span>
               </span>
             </button>
           </li>
@@ -228,9 +232,9 @@ const STATUS_TEXT: Record<string, string> = {
     </div>
 
     <p v-else-if="remote.link.state === 'ready'" class="empty">
-      电脑上还没有会话记录。<br />在电脑上开一个会话后，这里会出现。
+      {{ t('mobile.home.emptyDetail') }}<br />{{ t('mobile.home.emptyHint') }}
     </p>
-    <p v-else class="empty">正在获取会话列表…</p>
+    <p v-else class="empty">{{ t('mobile.home.loading') }}</p>
   </div>
 </template>
 

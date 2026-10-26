@@ -23,6 +23,7 @@ use crate::agent::{
 };
 use crate::capabilities::resolve_subagent;
 use crate::file_storage::atomic_write;
+use crate::lock_util::lock;
 
 pub const WORKFLOW_SCHEMA_VERSION: u64 = 1;
 const MAX_CONCURRENT_ACTORS: usize = 4;
@@ -371,7 +372,7 @@ pub struct RunControl {
 
 impl WorkflowRuntime {
     fn insert_if_absent(&self, run_id: &str) -> Option<Arc<RunControl>> {
-        let mut active = self.active.lock().unwrap();
+        let mut active = lock(&self.active);
         if active.contains_key(run_id) {
             return None;
         }
@@ -381,15 +382,15 @@ impl WorkflowRuntime {
     }
 
     fn get(&self, run_id: &str) -> Option<Arc<RunControl>> {
-        self.active.lock().unwrap().get(run_id).cloned()
+        lock(&self.active).get(run_id).cloned()
     }
 
     fn active_ids(&self) -> Vec<String> {
-        self.active.lock().unwrap().keys().cloned().collect()
+        lock(&self.active).keys().cloned().collect()
     }
 
     fn remove(&self, run_id: &str) {
-        self.active.lock().unwrap().remove(run_id);
+        lock(&self.active).remove(run_id);
     }
 }
 
@@ -403,15 +404,15 @@ impl RunControl {
     }
 
     fn add_actor(&self, actor_id: &str) {
-        self.actors.lock().unwrap().insert(actor_id.to_string());
+        lock(&self.actors).insert(actor_id.to_string());
     }
 
     fn remove_actor(&self, actor_id: &str) {
-        self.actors.lock().unwrap().remove(actor_id);
+        lock(&self.actors).remove(actor_id);
     }
 
     fn actor_ids(&self) -> Vec<String> {
-        self.actors.lock().unwrap().iter().cloned().collect()
+        lock(&self.actors).iter().cloned().collect()
     }
 }
 

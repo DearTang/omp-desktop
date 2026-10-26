@@ -10,10 +10,13 @@
  * 而断点切换对用户是无感的——把窗口拉宽就自动变成两栏。
  */
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useLocale } from '@/composables/useLocale'
 import { remote } from './store'
 import HomeView from './views/HomeView.vue'
 import ChatView from './views/ChatView.vue'
 import CodeView from './views/CodeView.vue'
+
+const { t, elementPlusLocale } = useLocale()
 
 const currentTab = ref('')
 
@@ -56,9 +59,9 @@ onUnmounted(() => media?.removeEventListener('change', onMediaChange))
 /** 顶部状态条只在异常态出现。正常时让内容占满屏幕，手机上寸土寸金。 */
 const banner = computed(() => {
   const { state, detail } = remote.link
-  if (state === 'reconnecting') return detail || '连接中断，正在重连…'
-  if (state === 'error') return detail || '连接失败'
-  if (state === 'connecting') return '正在连接桌面端…'
+  if (state === 'reconnecting') return detail || t('mobile.app.reconnecting')
+  if (state === 'error') return detail || t('mobile.app.error')
+  if (state === 'connecting') return t('mobile.app.connecting')
   return ''
 })
 
@@ -73,6 +76,9 @@ watch(ready, (value) => {
 </script>
 
 <template>
+  <!-- EP 自身文案（空态 / 分页等）的 locale 在根上注入：浮层虽 teleport 到 body，
+       provide/inject 走组件实例树——与桌面 App.vue 同一做法 -->
+  <el-config-provider :locale="elementPlusLocale">
   <div class="mobile-shell">
     <div v-if="banner" class="banner" :class="bannerKind">
       <span>{{ banner }}</span>
@@ -82,12 +88,12 @@ watch(ready, (value) => {
         class="banner-action"
         @click="remote.retryNow()"
       >
-        立即重连
+        {{ t('mobile.app.retryNow') }}
       </button>
     </div>
 
     <div v-if="fatal" class="fatal">
-      <p class="fatal-title">无法连接</p>
+      <p class="fatal-title">{{ t('mobile.app.fatalTitle') }}</p>
       <p class="fatal-detail">{{ fatal }}</p>
     </div>
 
@@ -110,15 +116,15 @@ watch(ready, (value) => {
           @back="currentTab = ''"
         />
         <div v-else-if="wide" class="placeholder">
-          <p class="placeholder-title">远程控制</p>
-          <p class="placeholder-hint">从左侧选择一个会话查看与操作</p>
+          <p class="placeholder-title">{{ t('mobile.app.placeholderTitle') }}</p>
+          <p class="placeholder-hint">{{ t('mobile.app.placeholderHint') }}</p>
         </div>
         <HomeView v-else @open="(id: string) => (currentTab = id)" />
       </main>
     </div>
   </div>
+  </el-config-provider>
 </template>
-
 <style scoped lang="scss">
 .mobile-shell {
   display: flex;
@@ -128,98 +134,93 @@ watch(ready, (value) => {
   height: 100dvh;
   background: var(--bg-base);
   color: var(--text-primary);
-  font-family: $font-sans;
-  font-size: $fs-md;
-  -webkit-font-smoothing: antialiased;
 }
 
 .banner {
-  flex: none;
+  flex-shrink: 0;
   display: flex;
   align-items: center;
-  justify-content: center;
   gap: $space-2;
-  padding: $space-2 $space-3;
-  font-size: $fs-sm;
-  text-align: center;
-  background: var(--bg-overlay);
+  padding: $space-1 $space-3;
+  font-size: $fs-xs;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border-subtle);
   color: var(--text-secondary);
 
   &.error {
-    background: color-mix(in oklab, var(--danger) 22%, var(--bg-surface));
-    color: var(--text-primary);
+    background: var(--danger-subtle);
+    color: var(--danger);
   }
 }
 
-/* 重连倒计时期间给一个跳过退避的入口：刚把网络接回来的人不该干等 30 秒 */
 .banner-action {
-  flex: none;
-  padding: 0 $space-2;
-  border: 1px solid var(--border-base);
-  border-radius: $radius-sm;
-  background: transparent;
+  border: 0;
+  background: none;
   color: var(--accent);
-  font: inherit;
   font-size: $fs-xs;
   cursor: pointer;
-}
-
-.body {
-  display: flex;
-  flex: 1;
-  min-height: 0;
-}
-
-.pane {
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  min-width: 0;
-}
-
-.pane-main {
-  flex: 1;
-}
-
-.pane-list {
-  flex: none;
-  width: 320px;
-  border-right: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
-}
-
-.placeholder {
-  margin: auto;
-  padding: $space-6;
-  text-align: center;
-}
-
-.placeholder-title {
-  margin: 0 0 $space-2;
-  font-size: $fs-xl;
-  font-weight: 600;
-}
-
-.placeholder-hint {
-  margin: 0;
-  color: var(--text-tertiary);
-  font-size: $fs-sm;
+  padding: 0 $space-1;
 }
 
 .fatal {
-  margin: auto;
-  padding: $space-6;
+  padding: $space-6 $space-4;
   text-align: center;
 }
 
 .fatal-title {
   margin: 0 0 $space-2;
-  font-size: $fs-lg;
+  font-size: $fs-md;
+  font-weight: 600;
+  color: var(--danger);
 }
 
 .fatal-detail {
   margin: 0;
-  color: var(--text-tertiary);
   font-size: $fs-sm;
+  color: var(--text-secondary);
+}
+
+.body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+.pane {
+  min-width: 0;
+  min-height: 0;
+}
+
+.pane-list {
+  flex: 0 0 300px;
+  border-right: 1px solid var(--border-subtle);
+  overflow-y: auto;
+}
+
+.pane-main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+.placeholder {
+  margin: auto;
+  max-width: 26em;
+  padding: $space-6 $space-4;
+  text-align: center;
+  color: var(--text-tertiary);
+}
+
+.placeholder-title {
+  margin: 0 0 $space-2;
+  font-size: $fs-md;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.placeholder-hint {
+  margin: 0;
+  font-size: $fs-sm;
+  line-height: 1.6;
 }
 </style>

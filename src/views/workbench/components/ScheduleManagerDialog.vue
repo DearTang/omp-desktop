@@ -29,6 +29,7 @@ import { optimizePrompt } from '@/services/omp/prompt-optimizer'
 import { cronDescribeKey, nextCronRun, parseCron } from '@/services/omp/cron'
 import { CHAT_MODES, CHAT_MODE_META } from '@/config/ompPrompts'
 import { formatCost, formatDateTime } from '@/utils/format'
+import { filterDisabledModels } from '@/config/ompProviders'
 import ModelPicker from './ModelPicker.vue'
 import ProjectTypeBadge from './ProjectTypeBadge.vue'
 
@@ -147,7 +148,7 @@ function nextRunLabel(task: ScheduleTask): string {
   return next ? t('omp.schedNextRun', { time: formatDateTime(next) }) : t('omp.schedNoNext')
 }
 
-/** 归属项目：下拉之外的「选择文件夹」入口（浏览器预览回落 window.prompt） */
+/** 归属项目：下拉之外的「选择文件夹」入口（浏览器预览回落输入对话框） */
 async function chooseProjectFolder(): Promise<void> {
   const folder = await pickFolder(t('omp.schedPickFolder'))
   if (folder && editing.value) editing.value.cwd = folder
@@ -180,6 +181,9 @@ const projectOptions = computed(() => {
 
 const catalog = ref<OmpModelInfo[]>([])
 const catalogLoading = ref(false)
+
+/** 选择器候选：剔除被禁用的供应商（模型管理里的启用开关） */
+const catalogModels = computed(() => filterDisabledModels(catalog.value, settings.disabledProviders))
 
 watch(
   () => [visible.value, editing.value, editing.value?.cwd],
@@ -515,10 +519,11 @@ watch(visible, (open) => {
             <span class="field-label">{{ t('omp.schedModel') }}</span>
             <ModelPicker
               v-model="editing.model"
-              :models="catalog"
+              :models="catalogModels"
               :label="modelLabel"
               :provider-aliases="providerAliases"
               :provider-order="providerOrderList"
+              :model-order="settings.declaredModelOrder"
               :loading="catalogLoading"
               @manage="manageModels"
             />

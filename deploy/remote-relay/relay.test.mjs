@@ -19,10 +19,25 @@ import { WebSocket } from 'ws'
 
 const HERE = fileURLToPath(new URL('.', import.meta.url))
 const SECRET = 'test-enroll-key'
-const PORT = 18787
+/**
+ * 端口基址：按进程 PID 派生，避免「上一次测试运行遗留的 relay 进程」与本次
+ * 撞同一批端口（撞上时新实例绑定失败，而探活会打到旧实例上，断言就跑在旧状态上）。
+ * 同一进程内各用例用 `PORT + N` 错开，实例之间不会互撞。
+ */
+const PORT = 18787 + (process.pid % 200) * 32
 const DEVICES_FILE = join(tmpdir(), `omp-relay-test-devices-${process.pid}.json`)
 
 let child
+
+/**
+ * 记录本次运行起过的所有 relay 进程。
+ *
+ * 为什么要记：Windows 上 `child.kill()` 虽然会终止进程，但 relay 的
+ * stdout/stderr 管道仍被测试进程持有；只要有一个实例活着，`node --test`
+ * 就等着管道关闭而**永不退出**（表现为测试全部通过、命令却超时）。
+ * 各用例自己 kill 之外，这里兜底在 `after` 里把剩下的全清掉。
+ */
+const startedProcs = new Set()
 
 /**
  * 起一个隔离的 relay 进程。`overrides` 用来改端口/设备表/限流阈值——
@@ -39,6 +54,11 @@ async function startRelay(port, overrides = {}) {
   const presetKeys = overrides.ENROLL_KEYS_FILE
   const keysFile = presetKeys ?? join(tmpdir(), `omp-relay-keys-${port}.json`)
   if (!presetKeys) rmSync(keysFile, { force: true })
+  // 实例标识：/healthz 会带上它。用来确认「连上的是**本次**的实例」——
+  // 端口被上一次遗留的 relay 占着时，新实例绑定失败，而 /healthz 轮询
+  // 会打到旧进程上（它还活着），于是断言跑在旧实例的状态上。
+  // 症状极难查：登录返回 429 而不是 401（限流器在旧实例里已计数）。
+  const instanceId = overrides.INSTANCE_ID ?? `pid-${process.pid}-${port}-${Date.now()}`
   const proc = spawn(process.execPath, [join(HERE, 'relay.mjs')], {
     env: {
       ...process.env,
@@ -53,20 +73,54 @@ async function startRelay(port, overrides = {}) {
       DEVICES_FILE: devicesFile,
       ENROLL_KEYS_FILE: keysFile,
       LOG_LEVEL: 'silent',
+      INSTANCE_ID: instanceId,
       ...overrides,
     },
-    stdio: ['ignore', 'pipe', 'pipe'],
+    // stdin 用 pipe：relay 读到 EOF 就知道父进程（测试进程）没了，自行退出。
+    // 用 'ignore' 时 Windows 上没有可读的 stdin，relay 收不到这个信号，
+    // 只能靠「父进程守卫」——而 sh -c 'exec node ...' 在 MSYS 下不替换进程，
+    // 守卫看到的父进程是 sh，sh 死了 relay 还活着（端口被占、测试不退出）。
+    stdio: ['pipe', 'pipe', 'pipe'],
   })
   const stderr = []
   proc.stderr.on('data', (chunk) => stderr.push(chunk.toString()))
+  startedProcs.add(proc)
+  proc.once('exit', () => startedProcs.delete(proc))
+  // 连同子进程一起结束：Windows 上 relay 自己也可能派生子进程。
+  proc.killRelay = () => {
+    if (process.platform === 'win32') {
+      try {
+        spawn('taskkill', ['/F', '/T', '/PID', String(proc.pid)], { stdio: 'ignore' })
+      } catch {
+        /* 已退出 */
+      }
+    }
+    try {
+      proc.kill()
+    } catch {
+      /* 已退出 */
+    }
+  }
   // 等端口就绪：轮询 /healthz 而不是死等固定毫秒数。
   // 顺手盯着 stderr：子进程崩了的话这里能直接看到堆栈，
   // 否则表现只是一堆 ECONNREFUSED，排查起来毫无线索。
   for (let i = 0; i < 60; i += 1) {
     try {
       const res = await fetch(`http://127.0.0.1:${port}/healthz`)
-      if (res.ok) return { proc, port, devicesFile, stderr }
-    } catch {
+      if (res.ok) {
+        const body = await res.json().catch(() => ({}))
+        if (body.instanceId && body.instanceId !== instanceId) {
+          // 端口上是别的实例（多半是上一次遗留的进程）：本次实例没起来
+          proc.kill()
+          throw new Error(
+            `端口 ${port} 上是另一个 relay 实例（${body.instanceId} ≠ ${instanceId}）：` +
+              `新实例绑定失败而 /healthz 命中了旧进程。${stderr.join('')}`,
+          )
+        }
+        return { proc, port, devicesFile, stderr }
+      }
+    } catch (error) {
+      if (error instanceof Error && error.message.includes('另一个 relay 实例')) throw error
       /* 还没起来 */
     }
     if (proc.exitCode !== null) {
@@ -91,6 +145,9 @@ async function startRelayViaShell(port, dir, hashFile, allowCidr = '127.0.0.0/8'
   // 路径一律单引号包起来：Windows 的临时目录是 C:\Users\...，反斜杠会被
   // sh 当转义符，吃掉后半截——症状是「文件明明在那儿，relay 却说没配」。
   const q = (value) => `'${String(value).replace(/'/g, `'\\''`)}'`
+  // 实例标识：与 startRelay 同一个道理——端口被占时探活会打到旧实例上，
+  // 没有它就分不出「本次实例没起来」与「本次实例已就绪」。
+  const instanceId = `shell-${process.pid}-${port}-${Date.now()}`
   const lines = [
     'set -a',
     `. ${q(join(dir, '.env'))}`,
@@ -103,20 +160,56 @@ async function startRelayViaShell(port, dir, hashFile, allowCidr = '127.0.0.0/8'
     `export ENROLL_KEYS_FILE=${q(join(dir, 'keys.json'))}`,
     'export LOG_LEVEL=silent',
     `export ADMIN_ALLOW_CIDR=${q(allowCidr)}`,
+    `export TRUST_PROXY=1`,
+    `export INSTANCE_ID=${q(instanceId)}`,
     `exec ${q(process.execPath)} ${q(join(HERE, 'relay.mjs'))}`,
   ].filter(Boolean)
 
   const proc = spawn('sh', ['-c', lines.join('\n')], {
     env: { PATH: process.env.PATH, HOME: process.env.HOME },
-    stdio: ['ignore', 'pipe', 'pipe'],
+    // stdin 用 pipe：sh 把它传给 exec 出来的 node，relay 据此感知父进程退出
+    stdio: ['pipe', 'pipe', 'pipe'],
   })
   const stderr = []
   proc.stderr.on('data', (chunk) => stderr.push(chunk.toString()))
+  startedProcs.add(proc)
+  proc.once('exit', () => startedProcs.delete(proc))
+  // **连同子进程一起结束**：Windows 上 `sh` 是 MSYS 的脚本，`exec` 并不会
+  // 替换进程，而是让 sh 留着、node 作为它的子进程跑。`proc.kill()` 杀的是 sh，
+  // node 活了下来——端口被占、stdio 管道不关闭，测试进程永不退出。
+  // `taskkill /T` 按进程树杀，一次解决。
+  const killRelay = () => {
+    if (process.platform === 'win32') {
+      try {
+        spawn('taskkill', ['/F', '/T', '/PID', String(proc.pid)], { stdio: 'ignore' })
+      } catch {
+        /* 已退出 */
+      }
+    }
+    try {
+      proc.kill()
+    } catch {
+      /* 已退出 */
+    }
+  }
+  // 调用方拿这个去结束实例（普通 kill 只杀 sh，node 子进程会活下来）
+  proc.killRelay = killRelay
   for (let i = 0; i < 60; i += 1) {
     try {
       const res = await fetch(`http://127.0.0.1:${port}/healthz`)
-      if (res.ok) return { proc, port }
-    } catch {
+      if (res.ok) {
+        const body = await res.json().catch(() => ({}))
+        if (body.instanceId && body.instanceId !== instanceId) {
+          proc.kill()
+          throw new Error(
+            `端口 ${port} 上是另一个 relay 实例（${body.instanceId} ≠ ${instanceId}）：` +
+              `本次实例没起来而探活命中了旧进程。${stderr.join('')}`,
+          )
+        }
+        return { proc, port }
+      }
+    } catch (error) {
+      if (error instanceof Error && error.message.includes('另一个 relay 实例')) throw error
       /* 还没起来 */
     }
     if (proc.exitCode !== null) throw new Error(`relay 启动即退出：${stderr.join('')}`)
@@ -146,6 +239,23 @@ before(async () => {
 
 after(() => {
   child?.proc.kill()
+  // 兜底：把本次运行起过的、还活着的实例全部结束（含 Windows 上 sh 下的 node 子进程）。
+  // Windows 上只要有一个 relay 活着，测试进程持有的 stdio 管道就不关闭，
+  // `node --test` 会一直等下去——测试全过但命令不返回。
+  for (const proc of startedProcs) {
+    // 先关 stdin：relay 读到 EOF 就自己退出（这是它能可靠收到的退出信号）
+    try {
+      proc.stdin?.end()
+    } catch {
+      /* 已退出 */
+    }
+    try {
+      proc.killRelay?.()
+    } catch {
+      /* 已经退出 */
+    }
+  }
+  startedProcs.clear()
   rmSync(DEVICES_FILE, { force: true })
   rmSync(child?.devicesFile ?? '', { force: true })
 })
@@ -366,7 +476,7 @@ describe('注册码按人分配', () => {
   })
 
   after(() => {
-    relay.proc.kill()
+    relay.proc.stdin?.end(); relay.proc.killRelay?.()
     rmSync(keysFile, { force: true })
   })
 
@@ -437,7 +547,7 @@ describe('注册码按人分配', () => {
     try {
       await body(PORT + 16, ctx)
     } finally {
-      instance.proc.kill()
+      instance.proc.stdin?.end(); instance.proc.killRelay?.()
       rmSync(file, { force: true })
     }
   }
@@ -529,7 +639,7 @@ describe('注册码按人分配', () => {
           assert.equal(fresh.reply.code, 'enroll_code_not_found')
           fresh.conn.socket.close()
         } finally {
-          instance2.proc.kill()
+          instance2.proc.stdin?.end(); instance2.proc.killRelay?.()
           rmSync(file2, { force: true })
         }
       },
@@ -569,13 +679,16 @@ describe('管理面板', () => {
       // 口令用同一套 scrypt 存哈希：面板拿到的是哈希，不是明文
       ADMIN_PASSWORD_HASH: hashKey(ADMIN_PASSWORD),
       ADMIN_ALLOW_CIDR: '192.168.1.0/24',
+      // 这个实例模拟「挂在反代后面」：真实客户端 IP 只存在于 x-real-ip 头里，
+      // 不开 TRUST_PROXY 的话服务只认得到 socket 的 127.0.0.1。
+      TRUST_PROXY: '1',
       CONNECT_PER_MIN: '5000',
     })
     base = `http://127.0.0.1:${PORT + 18}`
   })
 
   after(() => {
-    relay.proc.kill()
+    relay.proc.stdin?.end(); relay.proc.killRelay?.()
     rmSync(keysFile, { force: true })
     rmSync(devicesFile, { force: true })
   })
@@ -585,6 +698,44 @@ describe('管理面板', () => {
     // 探测器应当完全看不出这里有个面板
     const res = await fetch(`${base}/admin/api/codes`)
     assert.equal(res.status, 404)
+  })
+
+  /**
+   * 回归：访客自带的 X-Real-IP 不得用来绕过网段白名单。
+   *
+   * 原实现无条件采信 X-Real-IP / X-Forwarded-For：外网访客加一个
+   * `X-Real-IP: 192.168.1.50` 就能骗过白名单进到面板的登录流程，
+   * 而且**登录限流也用这个值做键**——轮换该头即等于绕过爆破上限。
+   *
+   * 修法：采信这两个头必须由部署者**显式声明**（`TRUST_PROXY=1`，表示
+   * 「我前面确实有反代，且反代会覆盖这两个头」）。没声明就一律只认 socket
+   * 地址——访客伪造的头连看都不看。
+   *
+   * 本用例用一个**没开** TRUST_PROXY 的实例：它模拟「直接对外暴露」，
+   * 此时伪造的头必须无效。
+   */
+  test('访客伪造 X-Real-IP 不能进面板（未开 TRUST_PROXY 时）', async () => {
+    const file = join(tmpdir(), `omp-relay-noproxy-keys-${process.pid}.json`)
+    const instance = await startRelay(PORT + 27, {
+      DEVICE_SECRET: '',
+      ENROLL_KEYS_FILE: file,
+      DEVICES_FILE: join(tmpdir(), `omp-relay-noproxy-dev-${process.pid}.json`),
+      ADMIN_PASSWORD_HASH: hashKey(ADMIN_PASSWORD),
+      // 白名单只放行 192.168.1.0/24；直连的 socket 是 127.0.0.1 → 不在白名单
+      ADMIN_ALLOW_CIDR: '192.168.1.0/24',
+      // 不开 TRUST_PROXY：这两个头是访客自己带的，不采信
+      TRUST_PROXY: '',
+    })
+    try {
+      for (const header of [{ 'x-real-ip': '192.168.1.50' }, { 'x-forwarded-for': '192.168.1.50' }]) {
+        const res = await fetch(`http://127.0.0.1:${PORT + 27}/admin/api/codes`, { headers: header })
+        assert.equal(res.status, 404, `伪造 ${Object.keys(header)[0]} 不应让访客进到面板`)
+      }
+    } finally {
+      instance.proc.stdin?.end()
+      instance.proc.killRelay?.()
+      rmSync(file, { force: true })
+    }
   })
 
   test('没设口令时面板完全不可用（404）', async () => {
@@ -600,7 +751,7 @@ describe('管理面板', () => {
       const res = await fetch(`http://127.0.0.1:${PORT + 20}/admin/api/codes`)
       assert.equal(res.status, 404)
     } finally {
-      instance.proc.kill()
+      instance.proc.stdin?.end(); instance.proc.killRelay?.()
       rmSync(file, { force: true })
     }
   })
@@ -643,7 +794,7 @@ describe('管理面板', () => {
       const { status, body } = await login(PORT + 21)
       assert.equal(body.ok, true, `走文件应当登录成功，实际 [${status}] ${JSON.stringify(body)}`)
     } finally {
-      viaFile.proc.kill()
+      viaFile.proc.killRelay?.()
     }
 
     // 反证：同一条路径换成环境变量，sh 会把 $ 展开掉 → 哈希成残值 → 永远登不上。
@@ -655,7 +806,7 @@ describe('管理面板', () => {
       assert.equal(status, 401, 'sh 展开 $ 之后哈希对不上，必须是 401')
       assert.equal(body.error, 'bad_password')
     } finally {
-      viaEnv.proc.kill()
+      viaEnv.proc.killRelay?.()
     }
     rmSync(dir, { recursive: true, force: true })
   })
@@ -778,7 +929,7 @@ describe('管理面板', () => {
       assert.equal(filtered.lines.length, 1)
       assert.ok(filtered.lines[0].includes('admin_login_failed'))
     } finally {
-      instance.proc.kill()
+      instance.proc.stdin?.end(); instance.proc.killRelay?.()
       rmSync(logFile, { force: true })
     }
 
@@ -807,7 +958,7 @@ describe('管理面板', () => {
       const body = await res.json()
       assert.ok(body.error, '文件读不到时必须给出原因，否则「没日志」和「读不到」无法区分')
     } finally {
-      missing.proc.kill()
+      missing.proc.stdin?.end(); missing.proc.killRelay?.()
     }
   })
 
@@ -819,6 +970,8 @@ describe('管理面板', () => {
       DEVICES_FILE: join(tmpdir(), `omp-relay-admin-lim-dev-${process.pid}.json`),
       ADMIN_PASSWORD_HASH: hashKey(ADMIN_PASSWORD),
       ADMIN_ALLOW_CIDR: '192.168.1.0/24',
+      // 这个实例用 x-real-ip 区分「同一个 IP 的多次尝试」——开着才认这个头
+      TRUST_PROXY: '1',
       ADMIN_LOGIN_LIMIT: '2',
     })
     try {
@@ -832,7 +985,7 @@ describe('管理面板', () => {
       assert.equal((await attempt()).status, 401)
       assert.equal((await attempt()).status, 429, '第三次应当被限流')
     } finally {
-      instance.proc.kill()
+      instance.proc.stdin?.end(); instance.proc.killRelay?.()
       rmSync(file, { force: true })
     }
   })
@@ -936,7 +1089,7 @@ test('关闭注册后新设备进不来，已注册设备照常', async () => {
     const known = await handshake({ t: 'hello', device_id: 'dev-closed', protocol: 2, key: knownKey, meta: '' }, PORT + 1)
     assert.equal(known.reply.t, 'hello_ok')
   } finally {
-    closed.proc.kill()
+    closed.proc.stdin?.end(); closed.proc.killRelay?.()
     rmSync(closedFile, { force: true })
   }
 })
@@ -964,7 +1117,7 @@ test('设备密钥过期后被拒，客户端据此重新注册', async () => {
     assert.ok(re.reply.device_key)
     assert.notEqual(re.reply.device_key, key, '重新注册必须换一枚新密钥')
   } finally {
-    shortLived.proc.kill()
+    shortLived.proc.stdin?.end(); shortLived.proc.killRelay?.()
     rmSync(shortLived.devicesFile, { force: true })
   }
 })
@@ -1456,7 +1609,7 @@ test('房间到点一律销毁，手机挂着也不例外', async () => {
     device.socket.close()
     phone.socket.close()
   } finally {
-    quick.proc.kill()
+    quick.proc.stdin?.end(); quick.proc.killRelay?.()
     rmSync(quick.devicesFile, { force: true })
   }
 })
@@ -1474,7 +1627,7 @@ test('房间帧带到期时间，刷新后往后推', async () => {
     assert.ok(second.expires_at >= first.expires_at, '刷新等于重新发一张二维码，到期时间应推后')
     device.socket.close()
   } finally {
-    quick.proc.kill()
+    quick.proc.stdin?.end(); quick.proc.killRelay?.()
     rmSync(quick.devicesFile, { force: true })
   }
 })
@@ -1503,7 +1656,7 @@ test('房间数达上限时先回收最老的空房间', async () => {
     b.socket.close()
     c.socket.close()
   } finally {
-    tiny.proc.kill()
+    tiny.proc.stdin?.end(); tiny.proc.killRelay?.()
     rmSync(tiny.devicesFile, { force: true })
   }
 })
@@ -1527,7 +1680,7 @@ test('房间全都在用时拒绝新建，而不是硬踢一间', async () => {
     b.socket.close()
     phone.socket.close()
   } finally {
-    tiny.proc.kill()
+    tiny.proc.stdin?.end(); tiny.proc.killRelay?.()
     rmSync(tiny.devicesFile, { force: true })
   }
 })
@@ -1546,7 +1699,7 @@ test('建房过于频繁被限流', async () => {
     assert.equal(err.code, 'rate_limited')
     device.socket.close()
   } finally {
-    tight.proc.kill()
+    tight.proc.stdin?.end(); tight.proc.killRelay?.()
     rmSync(tight.devicesFile, { force: true })
   }
 })
@@ -1582,7 +1735,7 @@ test('验证码尝试过于频繁被限流（跨房间累计）', async () => {
     }
     assert.fail('限流没有生效')
   } finally {
-    tight.proc.kill()
+    tight.proc.stdin?.end(); tight.proc.killRelay?.()
     rmSync(tight.devicesFile, { force: true })
   }
 })
@@ -1597,7 +1750,7 @@ test('建连过于频繁被限流', async () => {
     }
     assert.ok(limited, '连续建连超过阈值后必须被限流')
   } finally {
-    tight.proc.kill()
+    tight.proc.stdin?.end(); tight.proc.killRelay?.()
     rmSync(tight.devicesFile, { force: true })
   }
 })
@@ -1646,7 +1799,7 @@ test('日志是单行 JSON，且永不包含会话内容', async () => {
     device.socket.close()
     phone.socket.close()
   } finally {
-    noisy.proc.kill()
+    noisy.proc.stdin?.end(); noisy.proc.killRelay?.()
     rmSync(noisy.devicesFile, { force: true })
   }
 })
@@ -1661,7 +1814,7 @@ test('LOG_LEVEL=silent 时不输出任何日志', async () => {
     await new Promise((r) => setTimeout(r, 300))
     assert.equal(logs.join(''), '')
   } finally {
-    quiet.proc.kill()
+    quiet.proc.stdin?.end(); quiet.proc.killRelay?.()
     rmSync(quiet.devicesFile, { force: true })
   }
 })
@@ -1759,7 +1912,7 @@ describe('静态托管', () => {
       assert.equal(res.status, 404)
       assert.match(await res.text(), /手机端页面未部署/)
     } finally {
-      bare.proc.kill()
+      bare.proc.stdin?.end(); bare.proc.killRelay?.()
       rmSync(empty, { recursive: true, force: true })
     }
   })
@@ -1861,7 +2014,7 @@ test('注册尝试过于频繁被限流', async () => {
     }
     assert.ok(limited, '注册尝试超过阈值后必须被限流')
   } finally {
-    tight.proc.kill()
+    tight.proc.stdin?.end(); tight.proc.killRelay?.()
     rmSync(tight.devicesFile, { force: true })
   }
 })
@@ -1877,7 +2030,7 @@ test('设备数量达上限后拒绝新设备', async () => {
     assert.equal(extra.reply.t, 'error')
     assert.equal(extra.reply.code, 'too_many_devices')
   } finally {
-    tiny.proc.kill()
+    tiny.proc.stdin?.end(); tiny.proc.killRelay?.()
     rmSync(tiny.devicesFile, { force: true })
   }
 })
@@ -1913,7 +2066,78 @@ test('日志里既没有会话内容，也没有房间验证码', async () => {
     device.socket.close()
     phone.socket.close()
   } finally {
-    noisy.proc.kill()
+    noisy.proc.stdin?.end(); noisy.proc.killRelay?.()
     rmSync(noisy.devicesFile, { force: true })
+  }
+})
+
+/**
+ * 回归：stdin 不是管道时**不能**把「读到 EOF」当成父进程退出。
+ *
+ * /dev/null（systemd 的默认 `StandardInput=null`）、重定向文件、`inherit`
+ * 到无终端的环境都会在启动瞬间给出 EOF。曾经的判据是 `!process.stdin.isTTY`，
+ * 于是这些部署形态下 relay 起来就 `stopped stdin_closed` 退出，
+ * `Restart=always` 让它无限重启，端口一次都没真正服务过。
+ *
+ * 判据必须是「stdin 真的是父进程能关掉的那一端」——管道在 Node 里是 net.Socket。
+ */
+test('stdin 是 /dev/null 时不会启动即退出', async () => {
+  const port = PORT + 15
+  const devicesFile = join(tmpdir(), `omp-relay-nullstdin-devices-${port}.json`)
+  rmSync(devicesFile, { force: true })
+  // 不用 startRelay：它固定用 pipe，正是这里要避开的那种 stdin
+  const proc = spawn(process.execPath, [join(HERE, 'relay.mjs')], {
+    env: {
+      ...process.env,
+      PORT: String(port),
+      HOST: '127.0.0.1',
+      DEVICE_SECRET: SECRET,
+      PUBLIC_URL: `http://127.0.0.1:${port}`,
+      PUBLIC_DIR: join(HERE, 'public'),
+      DEVICES_FILE: devicesFile,
+      ENROLL_KEYS_FILE: join(tmpdir(), `omp-relay-nullstdin-keys-${port}.json`),
+      LOG_LEVEL: 'info',
+      INSTANCE_ID: `null-stdin-${port}`,
+    },
+    // 关键：'ignore' 在 Windows 上重定向到 NUL、POSIX 上是 /dev/null —— 都立即 EOF
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  const logs = []
+  proc.stdout.on('data', (chunk) => logs.push(chunk.toString()))
+  proc.stderr.on('data', (chunk) => logs.push(chunk.toString()))
+  startedProcs.add(proc)
+  proc.once('exit', () => startedProcs.delete(proc))
+  proc.killRelay = () => {
+    try {
+      proc.kill()
+    } catch {
+      /* 已退出 */
+    }
+  }
+  try {
+    // 等到端口真的能服务（而不只是「进程还没退」）
+    for (let i = 0; i < 60; i += 1) {
+      if (proc.exitCode !== null) break
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}/healthz`)
+        if (res.ok) break
+      } catch {
+        /* 还没起来 */
+      }
+      await new Promise((r) => setTimeout(r, 100))
+    }
+    assert.equal(
+      proc.exitCode,
+      null,
+      `stdin 为 /dev/null 时 relay 不该退出，实际退出码 ${proc.exitCode}：${logs.join('').slice(-400)}`,
+    )
+    const res = await fetch(`http://127.0.0.1:${port}/healthz`)
+    assert.equal(res.status, 200, '/healthz 必须可用')
+    // 再等一会儿，确保不是「稍后才因 EOF 退出」
+    await new Promise((r) => setTimeout(r, 500))
+    assert.equal(proc.exitCode, null, `relay 在 stdin EOF 后仍然退出了：${logs.join('').slice(-400)}`)
+  } finally {
+    proc.killRelay()
+    rmSync(devicesFile, { force: true })
   }
 })

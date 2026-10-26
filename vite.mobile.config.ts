@@ -1,26 +1,31 @@
 import { defineConfig } from 'vite'
 import { resolve } from 'node:path'
 import vue from '@vitejs/plugin-vue'
+import AutoImport from 'unplugin-auto-import/vite'
+import Components from 'unplugin-vue-components/vite'
+import { ElementPlusResolver } from 'unplugin-vue-components/resolvers'
 
 /**
- * 手机端（远程控制）的独立构建。
+ * 远程控制端（手机 + 电脑浏览器）的独立构建。
  *
- * 与桌面端 `vite.config.ts` 分开是刻意的，有三个硬理由：
+ * 与桌面端 `vite.config.ts` 分开是刻意的，但「依赖隔离」那条已让位给功能一致：
  *
- * 1. **产物隔离**：输出到 `dist-mobile/`，中转服务只需要这一个目录。
+ * 1. **产物隔离**（仍成立）：输出到 `dist-mobile/`，中转服务只需要这一个目录。
  *    合并进主构建会把整个桌面端的 chunk 一起塞进 dist，部署到公网机器上
  *    白白暴露一堆用不到的资源。
- * 2. **依赖隔离**：手机页跑在普通浏览器里，没有 Tauri IPC。这里的入口
- *    一旦 import 到 `@/api/omp/bridge`（Tauri / mock 双分支）就会把
- *    `@tauri-apps/api` 拖进产物。分开配置能把这事在构建期就暴露出来。
- * 3. **入口文件名**：入口放在 `src/mobile/index.html` 而不是仓库根，
+ * 2. **入口文件名**（仍成立）：入口放在 `src/mobile/index.html` 而不是仓库根，
  *    输出才会叫 `index.html`。Vite 对 HTML 入口的输出名取自源文件基名，
- *    具名 input 改不了（试过，rolldown 还会拒收改 bundle 的插件）。
- *    而中转服务的 SPA 兜底、以及任何现成的静态托管默认都只认 `index.html`
- *    ——手机是从 `/r/<roomId>` 打开的，拿不到兜底就是一片白屏。
+ *    具名 input 改不了。而中转服务的 SPA 兜底只认 `index.html`——
+ *    手机是从 `/r/<roomId>` 打开的，拿不到兜底就是一片白屏。
+ * 3. ~~依赖隔离：不引 MyUI / Element Plus~~（已撤销）：宽屏浏览器端要与工作台
+ *    同一套展示，就必须复用 MessageRow / ToolCard / TaskHudPanel / ContextPanel /
+ *    UiRequestDialog 这些桌面组件，而它们建立在 MyUI（及其下的 Element Plus）之上。
+ *    代价是产物变大，换的是「同一份实现、两端不再各画一套」。仍保留的硬约束：
+ *    不得拖进 Tauri 专属路径——`@tauri-apps/api` 只允许出现在懒加载分支里
+ *    （见 `src/api/omp/bridge.ts`），Tauri 才有的三个动作由
+ *    `src/api/omp/web-bridge.ts` 装浏览器替身。
  *
- * 解析逻辑（transcript.ts）与 markdown 渲染（services/omp/markdown.ts）
- * 两边共用同一份源码，不复制。
+ * 解析逻辑（transcript.ts）、markdown 渲染、样式 token 与桌面端共用同一份源码。
  */
 export default defineConfig({
   /**
@@ -35,7 +40,20 @@ export default defineConfig({
    * `/r/assets/x.js`，落到中转的 SPA 兜底上返回 index.html，页面直接白屏。
    */
   base: '/',
-  plugins: [vue()],
+  plugins: [
+    vue(),
+    // EP 按需样式注入（与桌面 vite.config.ts 同一套）：本产物模板层的 el-*
+    // （外壳的 el-config-provider）由 resolver 引入对应样式；MyUI 包内组件
+    // 自 v0.19.0 起每模块自带按需样式副作用，resolver 无需扫 node_modules。
+    AutoImport({
+      resolvers: [ElementPlusResolver({ importStyle: 'css' })],
+      dts: false,
+    }),
+    Components({
+      resolvers: [ElementPlusResolver({ importStyle: 'css' })],
+      dts: false,
+    }),
+  ],
   resolve: {
     // root 变了，别名仍要指向仓库的 src —— 共用的 transcript.ts / markdown.ts 都在那
     alias: {

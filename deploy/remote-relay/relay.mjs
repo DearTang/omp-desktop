@@ -13,6 +13,7 @@
  * 部署：见同目录 README.md。最小依赖只有一个 ws。
  */
 import { createServer } from 'node:http'
+import { Socket as NetSocket } from 'node:net'
 import { readFileSync } from 'node:fs'
 // stat / readFile / open 都要 promises 版：node:fs 的这三个是回调式，
 // await 一个字符串会报 "cb argument must be of type function"。
@@ -27,7 +28,7 @@ import { fileURLToPath } from 'node:url'
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { WebSocketServer } from 'ws'
 import { DeviceRegistry } from './devices.mjs'
-import { EnrollKeyTable, hashKey, verifyKey } from './enroll-keys.mjs'
+import { EnrollKeyTable, hashKey, verifyKeyAsync } from './enroll-keys.mjs'
 import { FailureCounter, SlidingWindow } from './ratelimit.mjs'
 import { createLogger } from './log.mjs'
 
@@ -49,6 +50,12 @@ const num = (name, fallback) => {
 
 const PORT = num('PORT', 8787)
 const HOST = env('HOST', '0.0.0.0')
+/**
+ * 实例标识（可选）：部署者自设，用于确认「连上的是不是本次启动的实例」。
+ * 端口被占时新实例绑定失败，而探活请求会打到**旧**实例上（它还活着）——
+ * 没有这个标识就无法分辨，症状是「断言跑在旧实例的状态上」（限流器已计数等）。
+ */
+const INSTANCE_ID = env('INSTANCE_ID', '')
 /**
  * 注册码。留空 = **关闭注册**，此后只有已在设备表里的机器能连。
  *
@@ -512,14 +519,36 @@ function resolveStatic(urlPath) {
  * 与普通 404 无法区分的东西。反过来（先 401 再判网段）等于对外暴露一个
  * 「这里有��需要口令」的入口，可以被无成本地扫出来。
  */
+/**
+ * 是否采信反代注入的 `X-Real-IP` / `X-Forwarded-For`。
+ *
+ * **默认关闭**。这两个头是客户端可控的：无条件采信等于把「面板的网段白名单」
+ * 交给访客自己填——加一个 `X-Real-IP: 192.168.1.50` 就能从外网进到面板的
+ * 登录流程，连登录限流都能靠轮换该头绕过去。
+ *
+ * 什么时候该开：**确实在本机前面挂了反代**（nginx / Caddy），且反代
+ * **覆盖**（而不是透传）这两个头。此时 socket 地址恒为 127.0.0.1，
+ * 真实客户端 IP 只存在于头里，不采信就分不出是谁。
+ *
+ * 开这个开关的责任在部署者：反代必须覆盖式地设置
+ * `proxy_set_header X-Real-IP $remote_addr;`（README 的示例已按此写）。
+ */
+const TRUST_PROXY = /^(1|true|yes|on)$/i.test(env('TRUST_PROXY', ''))
+
+/**
+ * 取真实客户端 IP。
+ *
+ * `TRUST_PROXY` 开启时按「反代注入的头 → 第一个 X-Forwarded-For 跳」取；
+ * 关闭时一律用 socket 地址（也就是真正连上来的那个 IP）。
+ */
 function clientIp(req) {
-  // 反代会注入这两个头；都没有就是直连。取 X-Forwarded-For 的**第一跳**
-  // ——那是原始客户端，后面的段是逐级追加的代理自己。
+  const socketIp = String(req.socket?.remoteAddress ?? '')
+  if (!TRUST_PROXY) return socketIp
   const real = String(req.headers['x-real-ip'] ?? '').trim()
   if (real) return real
   const forwarded = String(req.headers['x-forwarded-for'] ?? '').trim()
   if (forwarded) return forwarded.split(',')[0].trim()
-  return String(req.socket?.remoteAddress ?? '')
+  return socketIp
 }
 
 /** IPv4 → 数值；IPv6 记 0（不进白名单，除非部署者显式放开）。 */
@@ -703,8 +732,10 @@ async function handleAdmin(req, res) {
       json(res, 400, { error: 'bad_request', reason: String(error?.message ?? error) })
       return true
     }
-    // 常量时间比对：口令错没错不体现在耗时上
-    if (!verifyKey(String(body.password ?? ''), ADMIN_PASSWORD_HASH)) {
+    // 常量时间比对：口令错没错不体现在耗时上。
+    // 走**异步** KDF：同步 scryptSync 会阻塞事件循环约 10ms，
+    // 面板登录是未认证路径，不能让它把整个服务卡住。
+    if (!(await verifyKeyAsync(String(body.password ?? ''), ADMIN_PASSWORD_HASH))) {
       audit(req, 'login', '', false, 'bad_password')
       log.warn('admin_login_failed', { peer })
       json(res, 401, { error: 'bad_password' })
@@ -830,18 +861,19 @@ const server = createServer(async (req, res) => {
     json(res, 404, { error: 'not_found' })
     return
   }
-  // 健康检查：给反代做探活用。顺带把容量暴露出来，方便看是不是快到上限了
+  // 健康检查：给反代做探活用。
+  // **只回 ok**：房间数/设备数/「当前能否注册」都是运营信息，尤其
+  // enrollmentOpen 直接告诉攻击者「现在能拿新设备密钥」，这类情报不该
+  // 挂在无鉴权的公开端点上。面板（受网段 + 口令保护）里已经能看到这些。
+  //
+  // instanceId 是**部署者自己设**的实例标识（env），仅用于「确认连上的是
+  // 不是本次启动的那个实例」——端口被占时新实例起不来，而探活会打到旧实例
+  // 上。不设则不出现在响应里（不对外暴露任何东西）。
   if (req.url === '/healthz') {
+    const payload = { ok: true }
+    if (INSTANCE_ID) payload.instanceId = INSTANCE_ID
     res.writeHead(200, { 'content-type': 'application/json' })
-    res.end(
-      JSON.stringify({
-        ok: true,
-        rooms: rooms.size,
-        maxRooms: MAX_ROOMS,
-        devices: registry.count(),
-        enrollmentOpen: registry.enrollmentOpen(),
-      }),
-    )
+    res.end(JSON.stringify(payload))
     return
   }
   // 链接形如 /r/<roomId>，回落到手机端首页；密钥在 fragment 里，服务器收不到
@@ -913,7 +945,10 @@ const wss = new WebSocketServer({
 })
 
 wss.on('connection', (socket, request) => {
-  const peer = request.socket.remoteAddress
+  // 与 HTTP 路径同一套可信判定（见 clientIp）：反代在回环上时采信它注入的头
+  // （拿到真实客户端 IP，限流才有意义），否则一律用 socket 地址——
+  // 客户端伪造的头一律不算数。
+  const peer = clientIp(request)
   /** 反代/直连都可能改写 Host，取不到时留空由 linkOf 兜底 */
   const requestHost = request.headers.host || ''
   /** 首帧握手之后才知道对面是谁 */
@@ -951,7 +986,21 @@ wss.on('connection', (socket, request) => {
     socket.close(4000, code)
   }
 
+  // 消息处理是 **async**：注册码校验走异步 scrypt（同步版会阻塞事件循环）。
+  // ws 不会消费 handler 返回的 promise，所以内部必须自己兜住异常——
+  // 一次未捕获的 rejection 会打成 unhandledRejection 并可能终止进程。
   socket.on('message', (raw) => {
+    void handleMessage(raw).catch((error) => {
+      log.warn('internal_error', { peer, reason: String(error?.message ?? error) })
+      try {
+        socket.close(1011, 'internal_error')
+      } catch {
+        /* 已在关闭流程里，忽略 */
+      }
+    })
+  })
+
+  async function handleMessage(raw) {
     let frame
     try {
       frame = JSON.parse(raw.toString())
@@ -1010,18 +1059,24 @@ wss.on('connection', (socket, request) => {
         if (!frame.enroll) {
           return fail('enroll_required', '请先填写注册码', { device: deviceId })
         }
-        // 注册码校验走 scrypt（同步阻塞主线程约 10ms），是全服务唯一
-        // 「未认证 + 无限流 + 阻塞事件循环」的鉴权分支。不限流的话几个源
-        // 就能把别人的房间和连接一起拖死。限流必须在跑 scrypt **之前**。
-        const enrollGate = enrollLimiter.hit(peer)
+        // 注册码校验走 scrypt。它是全服务唯一「未认证」的鉴权分支，
+        // 所以限流必须在跑 KDF **之前**。
+        //
+        // 限流键带**注册码编号**：只按 peer 限的话，一个共享出口（公司 NAT、
+        // 同一个反代）的所有客户端共用一个桶——一个人用错密码就把全服注册
+        // 卡死；而换 IP（或直连）就能绕过。按码分桶之后，爆破某一把码的
+        // 代价与其它码互不干扰。
+        const enrollId = String(frame.enroll_id ?? '')
+        const enrollGate = enrollLimiter.hit(`${peer}|${enrollId}`)
         if (!enrollGate.allowed) {
           log.warn('rate_limited', { peer, device: deviceId, gate: 'enroll', count: enrollGate.count, limit: ENROLL_ATTEMPT_PER_MIN })
           return fail('rate_limited', '注册尝试过于频繁，请稍后再试', { device: deviceId })
         }
-        // 带 enroll_id 时只校验那一把（一次 scrypt）；不带的是老版本客户端，
+        // KDF 走**异步** scrypt：同步版会阻塞事件循环约 10ms，
+        // 未认证请求打过来就是全服务停顿（所有在途 WS 帧一起卡）。
+        // 带 enroll_id 时只校验那一把（一次 KDF）；不带的是老版本客户端，
         // 走兼容路径逐个比对启用中的码——CPU 代价更高，日志里能看出来是谁没升级。
-        const enrollId = String(frame.enroll_id ?? '')
-        const verdict = enrollTable.verify(enrollId, frame.enroll, registry.countByEnrollId(enrollId))
+        const verdict = await enrollTable.verifyAsync(enrollId, frame.enroll, registry.countByEnrollId(enrollId))
         if (!verdict.ok) {
           // 四种原因对应四种处置，桌面端据此告诉用户该找谁而不是只说「注册码不对」
           const REASONS = {
@@ -1246,7 +1301,7 @@ wss.on('connection', (socket, request) => {
       if (!entry.device) return fail('no_device', '桌面端已离线')
       send(entry.device, { t: 'data', tab: frame.tab, payload: frame.payload })
     }
-  })
+  }
 
   socket.on('close', () => {
     if (role === 'device' && entry?.device === socket) {
@@ -1295,4 +1350,76 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
     server.close(() => process.exit(0))
     setTimeout(() => process.exit(0), 2000).unref()
   })
+}
+
+/**
+ * 父进程退出即自尽。
+ *
+ * **为什么需要**：Windows 上 `process.on('SIGTERM')` 不会被触发——Node 只在
+ * POSIX 语义下把信号投递给进程，Windows 上 `kill` 发的是 TerminateProcess，
+ * 走不到 JS 处理器。结果是「被 kill 的 relay 进程不会退出」：
+ * 部署脚本重启服务时旧实例还占着端口，新实例绑定失败；测试里则表现为
+ * 端口被上一次遗留的实例占着、探活打到旧实例上，断言跑在旧状态上
+ * （登录返回 429 而不是 401 这类极难查的错）。
+ *
+ * 做法：定期确认父进程**还在**。父进程没了就自己退——孤儿进程不留端口。
+ *
+ * 判据用「父进程是否还存在」而不是「ppid 是否变化」：Windows 上
+ * `sh -c "exec node ..."` 的 exec 不替换进程（MSYS 的行为），node 的
+ * 父进程是 sh；sh 被杀后 node 会被重新领养，ppid 变了但仍是「父进程没了」
+ * 这件事要等下一次轮询才看得出来。直接问「那个 pid 还在吗」更准。
+ */
+if (process.platform === 'win32' && process.ppid) {
+  const initialParent = process.ppid
+  // signal 0 = 只问「这个 pid 还在吗」，不真的发信号。
+  // Node 在 Windows 上也实现了这个语义：进程不存在时抛 ESRCH。
+  const parentAlive = (pid) => {
+    try {
+      process.kill(pid, 0)
+      return true
+    } catch {
+      return false
+    }
+  }
+  const parentWatch = setInterval(() => {
+    // 父进程 PID 变了（被 init 领养）或父进程已不存在 → 自己退
+    if (process.ppid !== initialParent || !parentAlive(initialParent)) {
+      clearInterval(parentWatch)
+      log.info('stopped', { reason: 'parent_gone' })
+      process.exit(0)
+    }
+  }, 2000)
+  parentWatch.unref?.()
+}
+
+/**
+ * stdin 关闭即退出。
+ *
+ * 父进程守卫在 Windows 上不够可靠：`sh -c "exec node ..."` 的 exec 不替换
+ * 进程（MSYS 行为），relay 的父进程是那个 sh；测试结束杀 sh 时，relay 作为
+ * 它的子进程活了下来——端口被占、stdio 管道不关闭，调用方永远等不到退出。
+ *
+ * stdin 关闭是更直接的信号：父进程（测试进程）退出时它的管道写端一并关闭，
+ * relay 读到 EOF 就知道自己该走了。
+ *
+ * **只在 stdin 真的是管道时启用**：判据必须是「父进程能关掉的那一端」。
+ * `!isTTY` 太宽——`/dev/null`（含 systemd 默认的 `StandardInput=null`）、
+ * 重定向文件、`inherit` 到无终端的环境都会让 `!isTTY` 成立，而它们**当场**
+ * 就给出 EOF：relay 启动后立刻 `stopped stdin_closed` 退出，systemd 的
+ * `Restart=always` 于是无限重启，端口一次都没真正服务过。
+ *
+ * 管道在 Node 里是 `net.Socket`（IPC/pipe 句柄）；字符设备与普通文件是
+ * `fs.ReadStream`。两者用构造类型区分，不依赖 `_handle` 之类的内部字段。
+ */
+if (process.stdin && process.stdin instanceof NetSocket) {
+  process.stdin.on('end', () => {
+    log.info('stopped', { reason: 'stdin_closed' })
+    process.exit(0)
+  })
+  process.stdin.on('close', () => {
+    log.info('stopped', { reason: 'stdin_closed' })
+    process.exit(0)
+  })
+  // 没有数据可读时也让 stdin 保持「已连接」状态，否则 end 永远不会触发
+  process.stdin.resume()
 }

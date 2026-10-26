@@ -50,6 +50,12 @@ const props = defineProps<{
    * 目标：选择器的一级顺序与模型管理页看到的卡片顺序一致。
    */
   providerOrder?: string[]
+  /**
+   * provider id → 声明模型 id 顺序（可选）：models.yml 里各供应商的模型声明序，
+   * 即模型管理页表格的顺序（含拖拽重排）。二级按它排，未登记的按字母序追加；
+   * 不传时整体字母序（旧行为）。
+   */
+  modelOrder?: Record<string, string[]>
 }>()
 
 const emit = defineEmits<{
@@ -101,13 +107,25 @@ const groups = computed(() => {
   }
   const rank = providerIdOrder(props.providerOrder ?? [])
   return [...map.entries()]
-    // 二级按模型 id 排序：上游两条通道顺序不同（CLI `omp models --json` 字母序、
-    // RPC get_available_models 按 models.yml 声明序），不收敛的话会话握手前后
-    // 同一家展开出来的模型顺序会跳。一级的未登记兜底同为字母序，口径一致。
-    .map(([provider, models]) => ({
-      provider,
-      models: [...models].sort((a, b) => a.id.localeCompare(b.id)),
-    }))
+    // 二级按 models.yml 声明序（= 模型管理页表格顺序，含拖拽重排），未登记的
+    // 目录并入项按字母序追加在已登记之后——与一级 providerOrder 的兜底口径一致。
+    // 上游两条通道数组序不同（CLI 字母序、RPC 声明序），不收敛的话握手前后会跳。
+    .map(([provider, models]) => {
+      const order = props.modelOrder?.[provider]
+      const modelRank = new Map<string, number>()
+      for (const id of order ?? []) if (!modelRank.has(id)) modelRank.set(id, modelRank.size)
+      return {
+        provider,
+        models: [...models].sort((a, b) => {
+          const rankA = modelRank.get(a.id)
+          const rankB = modelRank.get(b.id)
+          if (rankA !== undefined && rankB !== undefined) return rankA - rankB
+          if (rankA !== undefined) return -1
+          if (rankB !== undefined) return 1
+          return a.id.localeCompare(b.id)
+        }),
+      }
+    })
     .sort((a, b) => {
       const rankA = rank.get(a.provider)
       const rankB = rank.get(b.provider)

@@ -51,6 +51,7 @@ use crate::file_storage::{atomic_write, config_path_in};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+use crate::lock_util::lock;
 
 // ============ 数据模型 ============
 
@@ -1386,7 +1387,7 @@ fn probe_mcp_stdio(name: String, node: JsonValue, timeout_ms: Option<u64>) -> Re
             thread::spawn(move || {
                 let reader = BufReader::new(stderr);
                 for line in reader.lines().map_while(Result::ok) {
-                    let mut sink = sink.lock().unwrap_or_else(|poison| poison.into_inner());
+                    let mut sink = lock(&sink);
                     sink.push_str(line.trim());
                     sink.push('\n');
                     // 只留尾部：长日志没有诊断价值，还会把提示气泡撑爆
@@ -1395,7 +1396,7 @@ fn probe_mcp_stdio(name: String, node: JsonValue, timeout_ms: Option<u64>) -> Re
                         sink.drain(..boundary);
                     }
                 }
-                *done.lock().unwrap_or_else(|poison| poison.into_inner()) = true;
+                *lock(&done) = true;
             });
         }
         let (tx, rx) = mpsc::channel();
@@ -1435,13 +1436,13 @@ fn probe_mcp_stdio(name: String, node: JsonValue, timeout_ms: Option<u64>) -> Re
     let _ = child.wait();
     // stderr 线程同样不 join：有界轮询，超时就用已收到的部分（部分日志比没有强）
     for _ in 0..30 {
-        if *stderr_done.lock().unwrap_or_else(|poison| poison.into_inner()) {
+        if *lock(&stderr_done) {
             break;
         }
         thread::sleep(Duration::from_millis(10));
     }
     let tail = {
-        let sink = stderr_tail.lock().unwrap_or_else(|poison| poison.into_inner());
+        let sink = lock(&stderr_tail);
         sink.trim().to_string()
     };
     let with_tail = |head: &str| {

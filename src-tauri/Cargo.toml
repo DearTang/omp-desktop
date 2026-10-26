@@ -1,6 +1,6 @@
 [package]
 name = "ompdesktop"
-version = "1.64.0"
+version = "1.65.0"
 description = "OMP Desktop — oh-my-pi 编码代理桌面客户端（MyUI + Tauri v2）"
 edition = "2021"
 
@@ -11,10 +11,17 @@ name = "ompdesktop_lib"
 crate-type = ["rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+# 与 dependencies 里的 tauri 保持同一条版本线（2.12+）：tauri-build 负责生成
+# 配置相关代码，版本落后会与运行时的 tauri 不匹配。
+tauri-build = { version = "2.7", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon", "protocol-asset"] }
+# 版本下限 2.12：tauri 2.12 才是第一个把 tao 顶到 0.37 的版本，而 tao 0.37
+# 才修掉 Windows 上的「cannot move state from Destroyed」崩溃（tao#1180 /
+# #1310，0.37.0 的 PR #1157：收到 WM_ENDSESSION 时直接退出进程）。tao 是
+# 传递依赖，cargo 只跟着 tauri-runtime-wry 的约束解析 —— tauri 不钉住，
+# 下次重新解析依赖就可能退回 tao 0.35.x，崩溃随之回来。
+tauri = { version = "2.12", features = ["tray-icon", "protocol-asset"] }
 tauri-plugin-dialog = "2"
 # 开机自启动（设置→常规开关）
 tauri-plugin-autostart = "2"

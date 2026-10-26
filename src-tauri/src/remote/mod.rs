@@ -40,6 +40,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::mpsc;
 
 use crate::agent::{self, AgentRegistry};
+use crate::lock_util::lock;
 use config::{CodeMode, RemoteConfig, RemoteConfigPublic};
 use protocol::{
     DesktopToRelay, RelayToDesktop, RemoteLink, RemoteTab, MAX_PAYLOAD_BYTES, PROTOCOL_VERSION,
@@ -51,10 +52,25 @@ pub const MAX_CODE_ATTEMPTS: u32 = 3;
 
 /// 本机地址豁免 TLS 要求。回环上的连接不经过任何网络，抓包的人本来就
 /// 能看到本机上的任何东西，要求 wss 只会让自测跑不起来。
+///
+/// 主机名必须**精确**匹配：`ws://127.0.0.1.evil.com` 不是回环。
+/// 原来的 `starts_with` 前缀判断会把它放行，于是「明文传输豁免」这条
+/// 安全边界形同虚设——设备密钥与全部会话内容会走明文 WebSocket 发给
+/// 攻击者服务器，而界面上看不出任何异常（地址看着像本机）。
 fn is_loopback_url(url: &str) -> bool {
-    ["ws://127.0.0.1", "ws://localhost", "ws://[::1]"]
-        .iter()
-        .any(|prefix| url.starts_with(prefix))
+    let Some(rest) = url.trim().strip_prefix("ws://") else {
+        return false;
+    };
+    // IPv6 字面量带方括号（`[::1]:8787`），要先摘掉整段再判，
+    // 否则按 ':' 切端口会把主机名切成 `[`。
+    if let Some(inner) = rest.strip_prefix('[') {
+        let host = inner.split(']').next().unwrap_or("");
+        return host == "::1";
+    }
+    // 主机段到第一个 '/' 或 ':' 为止（端口在 IPv4/域名后）
+    let host = rest.split(['/', '?']).next().unwrap_or("");
+    let host = host.split_once(':').map(|(name, _)| name).unwrap_or(host);
+    matches!(host, "127.0.0.1" | "localhost")
 }
 
 /// 毫秒时间戳 → 可读文本。只用于日志与快照里的「到期」说明。
@@ -256,30 +272,30 @@ impl RemoteHub {
 
     pub fn snapshot(&self) -> RemoteSnapshot {
         RemoteSnapshot {
-            config: self.config.lock().unwrap().to_public(),
-            phase: *self.phase.lock().unwrap(),
-            link: self.link.lock().unwrap().clone(),
-            link_expires_at: *self.link_expires_at.lock().unwrap(),
-            view_only: *self.view_only.lock().unwrap(),
-            code: self.current_code.lock().unwrap().clone(),
+            config: lock(&self.config).to_public(),
+            phase: *lock(&self.phase),
+            link: lock(&self.link).clone(),
+            link_expires_at: *lock(&self.link_expires_at),
+            view_only: *lock(&self.view_only),
+            code: lock(&self.current_code).clone(),
             phones: self.phones.load(Ordering::Relaxed),
-            message: self.message.lock().unwrap().clone(),
-            tabs: self.tabs.lock().unwrap().clone(),
+            message: lock(&self.message).clone(),
+            tabs: lock(&self.tabs).clone(),
         }
     }
 
     fn set_phase(&self, phase: RemotePhase, message: &str) {
         {
-            let mut guard = self.phase.lock().unwrap();
+            let mut guard = lock(&self.phase);
             if *guard == phase && message.is_empty() {
                 return;
             }
             *guard = phase;
         }
         if !message.is_empty() {
-            *self.message.lock().unwrap() = message.to_string();
+            *lock(&self.message) = message.to_string();
         } else if phase != RemotePhase::Error {
-            self.message.lock().unwrap().clear();
+            lock(&self.message).clear();
         }
         log::info!("远程控制状态 → {phase:?} {message}");
         self.emit_status();
@@ -328,7 +344,7 @@ impl RemoteHub {
                 return;
             }
         };
-        let sender = self.sink.lock().unwrap().clone();
+        let sender = lock(&self.sink).clone();
         let Some(sender) = sender else {
             return; // 刚断开还没清 active：连接任务会兜住
         };
@@ -385,7 +401,7 @@ impl RemoteHub {
         // 发生在本模块（写 omp 的 stdin），而这里是唯一能保证「只读就是只读」
         // 的地方——中转漏检、或房间密钥泄露后有人直连中转，都不能把
         // 帧写进用户的会话。
-        if *self.view_only.lock().unwrap() {
+        if *lock(&self.view_only) {
             log::warn!("只读房间收到上行帧 {tab_id}，拒绝");
             return;
         }
@@ -394,7 +410,7 @@ impl RemoteHub {
         // 把「会话键」与「管道标识」分开，是因为手机要能列出未运行的会话，
         // 而它们的 id 是会话文件 id，与渲染层 tabId 不是一回事。
         let runtime = {
-            let tabs = self.tabs.lock().unwrap();
+            let tabs = lock(&self.tabs);
             match tabs.iter().find(|tab| tab.id == tab_id) {
                 Some(tab) if !tab.runtime.is_empty() => Some(tab.runtime.clone()),
                 Some(_) => None,
@@ -424,27 +440,27 @@ impl RemoteHub {
 
     /// 渲染层推送会话列表。手机据此渲染首页。
     pub fn publish_index(&self, tabs: Vec<RemoteTab>) {
-        *self.tabs.lock().unwrap() = tabs.clone();
+        *lock(&self.tabs) = tabs.clone();
         self.send(&DesktopToRelay::Index { tabs });
         self.emit_status();
     }
 
     fn relay_url(&self) -> String {
-        self.config.lock().unwrap().relay_url.trim().to_string()
+        lock(&self.config).relay_url.trim().to_string()
     }
 
     /// 装/卸出站队列。`active` 与 `sink` 必须同进同出——
     /// send() 靠 active 的原子读做热路径短路，两者错位要么丢帧要么空转。
     fn set_sink(&self, sender: Option<mpsc::Sender<String>>) {
         let installed = sender.is_some();
-        *self.sink.lock().unwrap() = sender;
+        *lock(&self.sink) = sender;
         self.active
             .store(installed, Ordering::Relaxed);
     }
 
     /// 开启：起一个后台任务连 relay 并申请房间。重复调用是幂等的。
     pub fn start(self: &Arc<Self>) {
-        let config = self.config.lock().unwrap().clone();
+        let config = lock(&self.config).clone();
         if let Some(missing) = config.missing_prerequisite() {
             let text = match missing {
                 "relayUrl" => "未配置远程服务地址",
@@ -474,8 +490,8 @@ impl RemoteHub {
         self.send(&DesktopToRelay::RoomDestroy);
         // 队列的接收端在连接任务里，这里只断 sender；连接任务退出时会自行清理
         self.set_sink(None);
-        *self.link.lock().unwrap() = None;
-        *self.link_expires_at.lock().unwrap() = 0;
+        *lock(&self.link) = None;
+        *lock(&self.link_expires_at) = 0;
         self.phones.store(0, Ordering::Relaxed);
         self.set_phase(RemotePhase::Idle, "");
     }
@@ -485,7 +501,7 @@ impl RemoteHub {
     /// 两处调用：relay 报 `key_expired`（自动），以及用户在面板上点
     /// 「重新注册」（怀疑密钥泄露、或换了 relay 但地址没改）。
     fn forget_device_key(&self) {
-        let mut config = self.config.lock().unwrap();
+        let mut config = lock(&self.config);
         if config.device_key.trim().is_empty() {
             return;
         }
@@ -499,11 +515,11 @@ impl RemoteHub {
     /// 刷新二维码：换一把新密钥，旧地址立即作废。
     /// 验证码一并换新——链接既然作废，同一个码不该继续有效。
     pub fn refresh(self: &Arc<Self>) {
-        let code = self.config.lock().unwrap().effective_code();
-        *self.current_code.lock().unwrap() = code.clone();
+        let code = lock(&self.config).effective_code();
+        *lock(&self.current_code) = code.clone();
         self.send(&DesktopToRelay::RoomRefresh { code });
-        *self.link.lock().unwrap() = None;
-        *self.link_expires_at.lock().unwrap() = 0;
+        *lock(&self.link) = None;
+        *lock(&self.link_expires_at) = 0;
         // 刷新期间不应继续展示旧地址
         self.emit_status();
     }
@@ -537,7 +553,7 @@ impl RemoteHub {
     /// 而永久性错误（验证码锁定、注册码被拒）重试一万次也是同样结果。
     fn shutdown_with_error(&self, reason: &str) {
         {
-            let mut config = self.config.lock().unwrap();
+            let mut config = lock(&self.config);
             if config.enabled {
                 config.enabled = false;
                 let snapshot = config.clone();
@@ -549,9 +565,9 @@ impl RemoteHub {
         self.running.store(false, Ordering::SeqCst);
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.set_sink(None);
-        *self.link.lock().unwrap() = None;
-        *self.link_expires_at.lock().unwrap() = 0;
-        *self.current_code.lock().unwrap() = String::new();
+        *lock(&self.link) = None;
+        *lock(&self.link_expires_at) = 0;
+        *lock(&self.current_code) = String::new();
         self.phones.store(0, Ordering::Relaxed);
         self.set_phase(RemotePhase::Error, reason);
     }
@@ -559,7 +575,7 @@ impl RemoteHub {
     /// 验证码方式切换。自定义码非法时直接报错，不静默改配置。
     pub fn set_code_mode(self: &Arc<Self>, mode: CodeMode, custom: Option<String>) -> Result<(), String> {
         {
-            let mut config = self.config.lock().unwrap();
+            let mut config = lock(&self.config);
             if let Some(code) = custom {
                 let normalized = config::validate_custom_code(&code).map_err(reason_code_message)?;
                 config.custom_code = normalized;
@@ -569,14 +585,14 @@ impl RemoteHub {
                 return Err("请先填写 6 位数字验证码".into());
             }
         }
-        let snapshot = self.config.lock().unwrap().clone();
+        let snapshot = lock(&self.config).clone();
         config::save(&self.app, &snapshot)?;
         self.emit_status();
         Ok(())
     }
 
     fn config_mut(&self) -> std::sync::MutexGuard<'_, RemoteConfig> {
-        self.config.lock().unwrap()
+        lock(&self.config)
     }
 
     /// 落库配置。地址或密钥变更时必须断开重连——旧连接握着手里的旧凭据，
@@ -629,7 +645,7 @@ impl RemoteHub {
                 config.enroll_id = next;
             }
         }
-        let snapshot_config = self.config.lock().unwrap().clone();
+        let snapshot_config = lock(&self.config).clone();
         config::save(&self.app, &snapshot_config)?;
         if credentials_changed {
             self.stop();
@@ -647,7 +663,7 @@ impl RemoteHub {
     /// 用户点了按钮却什么都没发生。
     pub fn reset_enrollment(self: &Arc<Self>) -> Result<(), String> {
         self.forget_device_key();
-        let was_enabled = self.config.lock().unwrap().enabled;
+        let was_enabled = lock(&self.config).enabled;
         self.stop();
         if was_enabled {
             self.start();
@@ -664,7 +680,7 @@ impl RemoteHub {
             }
             config.enabled = enabled;
         }
-        let snapshot_config = self.config.lock().unwrap().clone();
+        let snapshot_config = lock(&self.config).clone();
         config::save(&self.app, &snapshot_config)?;
         if enabled {
             self.start();
@@ -724,8 +740,8 @@ impl RemoteHub {
         // 收尾：只在本代仍是最新连接时清状态，否则会踩掉刚建好的下一代
         if !superseded() && self.generation.load(Ordering::SeqCst) <= generation {
             self.set_sink(None);
-            *self.link.lock().unwrap() = None;
-            *self.link_expires_at.lock().unwrap() = 0;
+            *lock(&self.link) = None;
+            *lock(&self.link_expires_at) = 0;
             self.phones.store(0, Ordering::Relaxed);
             if self.running.load(Ordering::SeqCst) {
                 self.set_phase(RemotePhase::Error, "远程连接已断开");
@@ -790,7 +806,7 @@ impl RemoteHub {
         // 优先用设备密钥走快路径；没有才退回注册码。两条路径互斥，
         // 绝不能同时发——那等于每次连接都把注册码送上网络。
         let (key, enroll, device_id, view_only, enroll_id) = {
-            let config = self.config.lock().unwrap();
+            let config = lock(&self.config);
             let device_key = config.device_key.trim().to_string();
             (
                 if device_key.is_empty() { None } else { Some(device_key) },
@@ -867,7 +883,7 @@ impl RemoteHub {
                             // 刚注册时 relay 会回一枚新密钥，必须落盘；快路径重连时是空的。
                             // 不落盘的话每次启动都要重新注册，注册码就等于天天上网线。
                             if let Some(issued) = device_key.filter(|k| !k.trim().is_empty()) {
-                                let mut config = self.config.lock().unwrap();
+                                let mut config = lock(&self.config);
                                 config.device_key = issued;
                                 if let Err(error) = config::save(&self.app, &config) {
                                     log::warn!("设备密钥落盘失败，下次启动需重新注册：{error}");
@@ -893,23 +909,23 @@ impl RemoteHub {
                             // 锁死了。relay 端房间已死时，旧码直接用于新建，同样
                             // 自洽。首次建房（link 为空）才生成新码。
                             let (ttl_days, fresh_code) = {
-                                let config = self.config.lock().unwrap();
+                                let config = lock(&self.config);
                                 (config.room_ttl_days, config.effective_code())
                             };
-                            let existing = if self.link.lock().unwrap().is_some() {
-                                self.current_code.lock().unwrap().clone()
+                            let existing = if lock(&self.link).is_some() {
+                                lock(&self.current_code).clone()
                             } else {
                                 String::new()
                             };
                             // 防御：空码复用等于把二次确认静默关掉
                             let code = if existing.trim().is_empty() { fresh_code } else { existing };
-                            *self.current_code.lock().unwrap() = code.clone();
+                            *lock(&self.current_code) = code.clone();
                             self.send(&DesktopToRelay::RoomCreate { view_only, code, ttl_days });
                         }
                         RelayToDesktop::Room { link, view_only: room_view_only, expires_at } => {
-                            *self.view_only.lock().unwrap() = room_view_only;
-                            *self.link.lock().unwrap() = Some(link.clone());
-                            *self.link_expires_at.lock().unwrap() = expires_at;
+                            *lock(&self.view_only) = room_view_only;
+                            *lock(&self.link) = Some(link.clone());
+                            *lock(&self.link_expires_at) = expires_at;
                             log::info!(
                                 "远程房间就绪 {}（{}），{} 到期",
                                 link.room,
@@ -925,7 +941,7 @@ impl RemoteHub {
                             self.set_phase(RemotePhase::Connecting, "");
                             self.emit_status();
                             // 补一份会话列表：手机刚连上时还没有
-                            let tabs = self.tabs.lock().unwrap().clone();
+                            let tabs = lock(&self.tabs).clone();
                             self.send(&DesktopToRelay::Index { tabs });
                             self.set_phase(RemotePhase::Active, "");
                         }
@@ -935,8 +951,8 @@ impl RemoteHub {
                             self.set_phase(RemotePhase::Running, "");
                         }
                         RelayToDesktop::RoomClosed { reason } => {
-                            *self.link.lock().unwrap() = None;
-                            *self.link_expires_at.lock().unwrap() = 0;
+                            *lock(&self.link) = None;
+                            *lock(&self.link_expires_at) = 0;
                             self.phones.store(0, Ordering::Relaxed);
                             self.set_phase(RemotePhase::Running, &reason);
                         }
@@ -1113,6 +1129,37 @@ pub fn remote_set_code(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 回环豁免必须按**精确主机名**判。
+    ///
+    /// 回归的是前缀判断：`ws://127.0.0.1.evil.com` 曾被判成回环，于是
+    /// 「明文传输豁免」这条边界失效——设备密钥与全部会话内容会走明文
+    /// WebSocket 发给攻击者服务器，界面上却看不出任何异常。
+    #[test]
+    fn loopback_exemption_requires_exact_host() {
+        for ok in [
+            "ws://127.0.0.1",
+            "ws://127.0.0.1:8787",
+            "ws://127.0.0.1:8787/ws",
+            "ws://localhost",
+            "ws://localhost:8787/ws",
+            "ws://[::1]",
+            "ws://[::1]:8787/ws",
+        ] {
+            assert!(is_loopback_url(ok), "回环地址应放行：{ok}");
+        }
+        for bad in [
+            "ws://127.0.0.1.evil.com/ws",
+            "ws://localhost.evil.com/ws",
+            "ws://127.0.0.1x/ws",
+            "ws://localhost.evil/ws",
+            "wss://127.0.0.1.evil.com/ws",
+            "https://127.0.0.1/ws",
+            "ws://10.0.0.1:8787/ws",
+        ] {
+            assert!(!is_loopback_url(bad), "非回环地址不应放行明文：{bad}");
+        }
+    }
 
     #[test]
     fn phase_serializes_as_camel_case() {

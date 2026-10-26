@@ -9,7 +9,8 @@
  *   界面只展示名称（businessTypeNames 覆盖 → 内置 i18n 词条 → 编码兜底），编码不可改；
  * - **内置提示词同样可编辑**（builtinEdits 覆盖默认文案）+ 可启停；自定义可增删改；
  * - 会话内展示顺序由 sessionOrder 统一决定（跨内置/自定义的 id 序列，
- *   在设置页「修改排序」里拖拽维护）；新建任务界面只展示全局部分。
+ *   在设置页「修改排序」里拖拽维护）；新建任务界面与会话输入区同一套解析
+ *   （项目级 + 全局 + 当前业务类型——欢迎页属于某个项目，那套词条同样该能点到）。
  * 解析出口 resolvedPrompts(type, cwd)：项目自定义 → 内置（启停/覆盖/排序）→ 全局自定义 → 类型自定义。
  */
 import { defineStore } from 'pinia'
@@ -321,20 +322,15 @@ function entriesOf(store: PromptStateLike, type: string, cwd?: string): Resolved
 }
 
 /**
- * 输入条解析（会话态）：全局可用部分（全局内置 + 全局自定义）+ 当前项目自定义
- * + 当前业务类型部分（类型内置 + 类型自定义），做成一组后按 sessionOrder 排序
- * （启停在此过滤）。cwd 给定时追加该项目的项目级提示词（新建任务态同样生效——
- * 欢迎页也属于某个项目，项目级提示词理应看得到）。
+ * 输入条解析（会话态与新建任务态共用）：全局可用部分（全局内置 + 全局自定义）
+ * + 当前项目自定义 + 当前业务类型部分（类型内置 + 类型自定义），做成一组后按
+ * sessionOrder 排序（启停在此过滤）。cwd 给定时追加该项目的项目级提示词——
+ * 欢迎页也属于某个项目，新建任务态同样走这条（两端条目一致，用户不必背两套清单）。
  */
 export function resolvedPrompts(store: PromptStateLike, type: string, cwd?: string): ResolvedPrompt[] {
   return sortBySessionOrder(entriesOf(store, type, cwd), store.sessionOrder).filter(
     (item) => item.enabled && isShowable(item),
   )
-}
-
-/** 新建任务界面：只展示全局可用部分（内置通用 + 项目级 + 全局自定义），同样按 sessionOrder 排序 */
-export function globalResolvedPrompts(store: PromptStateLike, cwd?: string): ResolvedPrompt[] {
-  return resolvedPrompts(store, 'global', cwd)
 }
 
 /**

@@ -305,41 +305,80 @@ describe('项目排序持久化', () => {
   })
 })
 
-describe('项目头：运行中会话数徽标', () => {
-  it('按会话实例运行数展示徽标，排在会话总数左边', async () => {
+describe('项目头：按会话状态分档的计数徽标', () => {
+  it('只统计进程存活的会话，按绿（运行中）→ 黄（完成）→ 红（失败）排序', async () => {
     seedTasks([
       { id: 'a1', title: 'A 运行中', cwd: 'F:\\proj1', modified: 300 },
-      { id: 'a2', title: 'A 空闲', cwd: 'F:\\proj1', modified: 200 },
-      { id: 'b1', title: 'B 运行中', cwd: 'F:\\proj2', modified: 100 },
+      { id: 'a2', title: 'A 已完成', cwd: 'F:\\proj1', modified: 200 },
+      { id: 'a3', title: 'A 失败', cwd: 'F:\\proj1', modified: 150 },
+      { id: 'a4', title: 'A 进程已退出', cwd: 'F:\\proj1', modified: 120 },
+      { id: 'b1', title: 'B 失败', cwd: 'F:\\proj2', modified: 100 },
     ])
-    vi.spyOn(sessionRegistry, 'isTaskAlive').mockImplementation((id: string) => id === 'a1' || id === 'b1')
+    vi.spyOn(sessionRegistry, 'isTaskAlive').mockImplementation((id: string) => id !== 'a4')
+    vi.spyOn(sessionRegistry, 'visibleRunState').mockImplementation((id: string) => {
+      if (id === 'a1') return 'running'
+      if (id === 'a2') return 'done'
+      if (id === 'a3' || id === 'b1') return 'failed'
+      // a4：进程已退出——即使有失败记录也不计入项目头（口径是「在跑的会话」）
+      return 'failed'
+    })
 
     const { wrapper } = await mountSidebar()
 
-    const badges = wrapper.findAll('.wb-group-running')
-    expect(badges).toHaveLength(2)
-    expect(badges.map((node) => node.text())).toEqual(['1', '1'])
-    // 呼吸点按会话实例存活点同一档动效（.is-pulse）
-    expect(badges[0].find('.wb-group-running-dot').classes()).toContain('is-pulse')
-    // 悬停说明写清是「该项目下正在运行」
-    expect(badges[0].attributes('title')).toContain('该项目有 1 个会话正在运行')
+    const groups = wrapper.findAll('.wb-group-metrics')
+    // 项目一：三档齐全，顺序固定绿→黄→红
+    const first = groups[0].findAll('.wb-group-state')
+    expect(first.map((node) => node.text())).toEqual(['1', '1', '1'])
+    expect(first.map((node) => node.classes().find((name) => name.startsWith('is-')))).toEqual([
+      'is-running',
+      'is-done',
+      'is-failed',
+    ])
+    // 点已改实心：这里是 .wb-group-state-dot（旧空心环 .wb-group-running-dot 已移除）
+    expect(first[0].find('.wb-group-state-dot').exists()).toBe(true)
+    expect(wrapper.find('.wb-group-running-dot').exists()).toBe(false)
+    // 呼吸只挂在「运行中」那档的点上（数字不闪）
+    expect(first[0].find('.wb-group-state-dot').classes()).toContain('is-pulse')
+    expect(first[1].find('.wb-group-state-dot').classes()).not.toContain('is-pulse')
+    expect(first[1].classes()).not.toContain('is-pulse')
 
-    // 位置：徽标在会话总数左边（两者同属右侧读数区）
-    const metrics = wrapper.find('.wb-group-metrics')
-    const children = metrics.element.children
-    expect(children[0].classList.contains('wb-group-running')).toBe(true)
-    expect(children[1].classList.contains('wb-group-count')).toBe(true)
+    // 悬停说明按档位分开
+    expect(first[0].attributes('title')).toContain('该项目有 1 个会话正在运行')
+    expect(first[1].attributes('title')).toContain('该项目有 1 个会话已跑完待查看')
+    expect(first[2].attributes('title')).toContain('该项目有 1 个会话运行失败')
+
+    // 项目二只有失败一档：0 的档不占位
+    const second = groups[1].findAll('.wb-group-state')
+    expect(second).toHaveLength(1)
+    expect(second[0].classes()).toContain('is-failed')
+
+    // 位置：三档徽标都在会话总数左边（同属右侧读数区）
+    const children = groups[0].element.children
+    expect(children[children.length - 1].classList.contains('wb-group-count')).toBe(true)
+    expect(children[children.length - 2].classList.contains('wb-group-state')).toBe(true)
     wrapper.unmount()
   })
 
-  it('没有会话在运行时不占位（徽标不出现）', async () => {
+  it('没有存活的会话时不占位（一档徽标都不出现）', async () => {
     seedTasks([{ id: 'a1', title: 'A 空闲', cwd: 'F:\\proj1', modified: 300 }])
     vi.spyOn(sessionRegistry, 'isTaskAlive').mockReturnValue(false)
 
     const { wrapper } = await mountSidebar()
 
-    expect(wrapper.find('.wb-group-running').exists()).toBe(false)
+    expect(wrapper.findAll('.wb-group-state')).toHaveLength(0)
     // 会话总数照常展示
+    expect(wrapper.find('.wb-group-count').text()).toBe('1')
+    wrapper.unmount()
+  })
+
+  it('存活但从未跑过回合（stopped）的会话不进任何一档', async () => {
+    seedTasks([{ id: 'a1', title: 'A 刚打开', cwd: 'F:\\proj1', modified: 300 }])
+    vi.spyOn(sessionRegistry, 'isTaskAlive').mockReturnValue(true)
+    vi.spyOn(sessionRegistry, 'visibleRunState').mockReturnValue('stopped')
+
+    const { wrapper } = await mountSidebar()
+
+    expect(wrapper.findAll('.wb-group-state')).toHaveLength(0)
     expect(wrapper.find('.wb-group-count').text()).toBe('1')
     wrapper.unmount()
   })
@@ -692,13 +731,21 @@ describe('定位当前会话', () => {
       .find((node) => node.attributes('aria-label') === '定位当前会话')
     expect(locate).toBeDefined()
     await locate!.trigger('click')
-    await flushPromises()
-
-    expect(wrapper.find('#wb-task-s27').exists()).toBe(true)
-    expect(scrolled).toContain('wb-task-s27')
+    // 定位是**异步**的：展开「显示更多」后要等 DOM 出现那一行，再等下一帧
+    // 才有 scrollIntoView 的调用机会（见 WorkbenchSidebar 的 revealTaskRow：
+    // 展开后 DOM 要等下一帧才出现，早一帧查元素会静默拿到 null）。
+    // 轮询到条件成立而不是等固定时长：这条链路的帧数不固定。
+    await vi.waitFor(
+      () => {
+        expect(wrapper.find('#wb-task-s27').exists()).toBe(true)
+        expect(scrolled).toContain('wb-task-s27')
+      },
+      { timeout: 5000, interval: 20 },
+    )
 
     wrapper.unmount()
-  })
+    // 30 行实测约 17s（happy-dom 里每行挂 ElementPlus 下拉），默认 15s 必红
+  }, 40000)
 
   it('时间视图下定位：不切换视图，展开「显示更多」后滚动', async () => {
     seedTasks(
@@ -738,7 +785,10 @@ describe('定位当前会话', () => {
     expect(wrapper.findAll('.wb-timeline .wb-task')).toHaveLength(20)
     expect(scrolled).toContain('wb-task-t15')
     wrapper.unmount()
-  })
+    // 20 行在 happy-dom 里挂载 ElementPlus 下拉的实测成本约 12s（1 行用例约 1s，
+    // 线性增长）。默认 15s 只剩 3s 余量，机器稍慢就会红——这条本身断言的是
+    // 「展开后滚到目标行」，不是性能，给它确定的预算。
+  }, 30000)
 
   it('折叠的项目分组：定位要展开它再滚动', async () => {
     seedTasks([{ id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 }])
@@ -891,6 +941,55 @@ describe('侧栏项目分组批量折叠', () => {
     await flushPromises()
 
     expect(wrapper.findAll('.wb-timeline .wb-task')).toHaveLength(2)
+    wrapper.unmount()
+  })
+})
+
+describe('会话右键「保活」', () => {
+  /** 找到某个会话行的下拉（按 items 里的 command 定位） */
+  function findSessionDropdown(wrapper: VueWrapper, command: string) {
+    return wrapper
+      .findAllComponents({ name: 'MyDropdown' })
+      .find((candidate) =>
+        ((candidate.props('items') as Array<{ command?: string }>) ?? []).some((item) => item.command === command),
+      )
+  }
+
+  it('进程没在跑时不给「保活」（没进程可保护）', async () => {
+    seedTasks([{ id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 }])
+    vi.spyOn(sessionRegistry, 'isTaskAlive').mockReturnValue(false)
+    const { wrapper } = await mountSidebar()
+
+    expect(findSessionDropdown(wrapper, 'keepAlive')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('进程在跑时给「保活」，点完变「取消保活」且状态点转黄', async () => {
+    seedTasks([{ id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 }])
+    vi.spyOn(sessionRegistry, 'isTaskAlive').mockReturnValue(true)
+    const { wrapper } = await mountSidebar()
+
+    const dropdown = findSessionDropdown(wrapper, 'keepAlive')
+    expect(dropdown).toBeDefined()
+    const label = (dropdown!.props('items') as Array<{ command?: string; label?: string }>).find(
+      (item) => item.command === 'keepAlive',
+    )?.label
+    expect(label).toBe('保活（不被自动回收）')
+
+    // 状态点初始是运行绿
+    expect(wrapper.find('.wb-status').attributes('style')).toContain('var(--success)')
+
+    dropdown!.vm.$emit('command', { command: 'keepAlive', label: '保活（不被自动回收）' })
+    await flushPromises()
+
+    expect(sessionRegistry.isSessionKeepAlive('a')).toBe(true)
+    // 菜单项与状态点都跟着变
+    const after = findSessionDropdown(wrapper, 'keepAlive')!
+    const afterLabel = (after.props('items') as Array<{ command?: string; label?: string }>).find(
+      (item) => item.command === 'keepAlive',
+    )?.label
+    expect(afterLabel).toBe('取消保活')
+    expect(wrapper.find('.wb-status').attributes('style')).toContain('var(--warning)')
     wrapper.unmount()
   })
 })

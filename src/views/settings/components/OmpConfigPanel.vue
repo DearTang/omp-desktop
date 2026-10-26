@@ -11,11 +11,12 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, toast } from '@/components/MyUI'
+import { MyButton, MyNumberField, toast } from '@/components/MyUI'
 import { isConfigConflictError, listOmpModels, openInApp, readOmpConfig, saveOmpConfig, writeOmpConfigRaw } from '@/api/omp/commands'
 import { isTauriRuntime } from '@/api/omp/bridge'
 import type { OmpConfigPatch, OmpConfigSnapshot } from '@/api/omp/types'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
+import { filterDisabledSelectors } from '@/config/ompProviders'
 import { useOmpTerminalStore } from '@/stores/modules/omp-terminal'
 import OmpConfigBrowser from './OmpConfigBrowser.vue'
 import {
@@ -70,6 +71,11 @@ const startupQuiet = ref(false)
 const startupShowSplash = ref(false)
 const webSearchOrder = ref<string[]>([])
 const webSearchExclude = ref<string[]>([])
+/**
+ * 单会话内子智能体并发上限（omp `task.maxConcurrency`）。
+ * null = 未设置 → 保存时删键 → 回退 omp 内置默认 32。
+ */
+const taskMaxConcurrency = ref<number | null>(null)
 
 /** 高级：整份 YAML */
 const rawDraft = ref('')
@@ -112,6 +118,7 @@ function apply(snapshot: OmpConfigSnapshot) {
   startupShowSplash.value = snapshot.startupShowSplash ?? false
   webSearchOrder.value = [...snapshot.webSearchOrder]
   webSearchExclude.value = [...snapshot.webSearchExclude]
+  taskMaxConcurrency.value = snapshot.taskMaxConcurrency ?? null
 }
 
 async function load() {
@@ -127,10 +134,16 @@ async function load() {
   }
 }
 
+/**
+ * 模型角色可选的 selector 清单。
+ * 被禁用的供应商剔除（模型管理里的启用开关）：禁用后不再出现在候选里，
+ * 但已保存的角色绑定原样保留（不静默改用户配置）。
+ */
 async function fetchModelSelectors() {
   try {
     const models = await listOmpModels(settings.activeWorkspace || undefined)
-    modelSelectors.value = models.map((model) => model.selector).filter(Boolean)
+    const selectors = models.map((model) => model.selector).filter(Boolean)
+    modelSelectors.value = filterDisabledSelectors(selectors, settings.disabledProviders)
   } catch {
     // omp 不可用时留空：输入框仍可手填 selector
     modelSelectors.value = []
@@ -174,6 +187,11 @@ async function save() {
       startupShowSplash: startupShowSplash.value,
       webSearchOrder: webSearchOrder.value,
       webSearchExclude: webSearchExclude.value,
+      // 空输入 = 删键（回退引擎默认 32）；非空则夹到 1..64 再提交
+      taskMaxConcurrency:
+        taskMaxConcurrency.value === null
+          ? null
+          : Math.min(64, Math.max(1, Math.round(taskMaxConcurrency.value))),
     }
 
     apply(await saveOmpConfig(patch, settings.activeWorkspace || undefined))
@@ -372,6 +390,22 @@ function runConfigList() {
         <span class="field-label">{{ t('omp.configStartupSplash') }}</span>
         <div class="field-control">
           <el-switch v-model="startupShowSplash" />
+        </div>
+      </div>
+      <!-- 单会话内子智能体并发上限：防止单一任务一次性铺开太多子智能体
+           拖垮模型侧的并发额度。引擎侧是 session 级信号量，按会话各算一份。 -->
+      <div class="field-row">
+        <span class="field-label">{{ t('omp.configTaskConcurrency') }}</span>
+        <div class="field-control">
+          <MyNumberField
+            v-model="taskMaxConcurrency"
+            :min="1"
+            :max="64"
+            :step="1"
+            size="small"
+            :aria-label="t('omp.configTaskConcurrency')"
+          />
+          <span class="field-hint">{{ t('omp.configTaskConcurrencyHint') }}</span>
         </div>
       </div>
     </section>

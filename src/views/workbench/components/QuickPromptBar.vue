@@ -1,42 +1,77 @@
-<script setup lang="ts">
 /**
- * 对话输入区上方的快捷提示词条：全局提示词 + 项目业务类型提示词（内置 + 自定义，
- * 支持启停与排序，管理入口见 设置 → 提示词管理），点击回填输入框（不直接发送）。
- * - 会话态（session）：全局 + 当前业务类型，按「修改排序」维护的顺序展示；
- * - 新建任务态（welcome）：只展示全局可用部分；
+ * 对话输入区上方的快捷提示词条：临时提示词 + 全局提示词 + 项目业务类型提示词。
+ * - 临时提示词（仅会话态，sessionKey 传入当前 tabId）：琥珀 chip 排在最前，
+ *   名称旁 x 一键删除（带撤销 toast），`+` 号弹窗新增；只在本会话有效，
+ *   存 sessionStorage、关会话即清，维护入口不在设置页（见 temp-prompts.ts）；
+ * - 项目提示词（内置 + 自定义，支持启停与排序）：管理入口 = 行首设置按钮，
+ *   跳 设置 → 提示词管理；点击回填输入框（不直接发送）；
+ * - 会话态（session）：全局 + 当前业务类型 + 项目级，按「修改排序」维护的顺序展示；
+ * - 新建任务态（welcome）：与会话态同一套解析（项目级 + 全局 + 当前业务类型）——
+ *   欢迎页属于某个项目，那个项目的业务类型提示词与全局词条一样该能直接点到；
+ *   临时提示词不出现（没有会话可归属）；
  * - **溢出折叠**：提示词超过窗口宽度时，放不下的收进行尾「更多」弹层
- *   （测量行渲染全部 chip 实测宽度，ResizeObserver 跟随窗口变化重算）。
+ *   （测量行渲染全部 chip 实测宽度，ResizeObserver 跟随窗口变化重算）；
+ *   行首固定组的宽度同样从测量行实测扣除，临时词再多也不会裁掉项目 chip。
  */
+<script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { MyPopover } from '@/components/MyUI'
+import { MyButton, MyDialog, MyIcon, MyInput, MyPopover, MyTextArea, toast } from '@/components/MyUI'
 import { useLocale } from '@/composables/useLocale'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
-import { useOmpPromptsStore, globalResolvedPrompts, resolvedPrompts } from '@/stores/modules/omp-prompts'
+import { useOmpPromptsStore, resolvedPrompts } from '@/stores/modules/omp-prompts'
+import { addTempPrompt, removeTempPrompt, restoreTempPrompt, useTempPrompts } from './temp-prompts'
 import { parsePromptSequence } from '@/utils/prompt-sequence'
 
 const props = withDefaults(
-  defineProps<{ cwd?: string; mode?: 'session' | 'welcome'; embedded?: boolean }>(),
-  { cwd: '', mode: 'session', embedded: false },
+  defineProps<{
+    cwd?: string
+    mode?: 'session' | 'welcome'
+    embedded?: boolean
+    /** 当前会话的 tabId（getter）：临时提示词按它键控隔离，欢迎态传空串 */
+    sessionKey?: () => string | undefined
+  }>(),
+  { cwd: '', mode: 'session', embedded: false, sessionKey: undefined },
 )
 
-const emit = defineEmits<{ (event: 'select', prompt: string): void }>()
+const emit = defineEmits<{ (event: 'select', prompt: string): void; (event: 'manage'): void }>()
 
 const settings = useOmpSettingsStore()
 const projects = useOmpProjectsStore()
 const promptsStore = useOmpPromptsStore()
+const tempPrompts = useTempPrompts(() => props.sessionKey?.())
 const { t } = useLocale()
 
 const projectType = computed(() => projects.projectTypeOf(props.cwd || settings.activeWorkspace))
 
-const prompts = computed(() =>
-  props.mode === 'welcome'
-    ? globalResolvedPrompts(promptsStore.$state, props.cwd || settings.activeWorkspace)
-    : resolvedPrompts(promptsStore.$state, projectType.value, props.cwd || settings.activeWorkspace),
+const storedPrompts = computed(() =>
+  resolvedPrompts(promptsStore.$state, projectType.value, props.cwd || settings.activeWorkspace),
 )
 
+/**
+ * chip 渲染所需的最小字段。不复用 store 的 `ResolvedPrompt`：那条的 `source`
+ * 联合是给设置页与排序面板用的语义（builtin/global/type/project），临时提示词
+ * 不属于任何一档，把 'temp' 塞进去会让所有消费方多背一个用不上的分支。
+ */
+interface PromptChip {
+  id: string
+  label: string
+  prompt: string
+}
+
+/**
+ * 临时提示词转成 chip 形态，排在最前。
+ * 只在会话态渲染：欢迎态没有会话，「仅当前会话可用」无从归属。
+ */
+const tempChips = computed<PromptChip[]>(() =>
+  props.mode === 'session' ? tempPrompts.value.map((item) => ({ id: item.id, label: item.label, prompt: item.prompt })) : [],
+)
+
+/** 合并列表：临时提示词在前，项目提示词随后（溢出 watch 的依赖；渲染分别取两组） */
+const prompts = computed<PromptChip[]>(() => [...tempChips.value, ...storedPrompts.value])
+
 /** chip 悬停说明：含「单独一行 enter」的多段提示词额外提示它是自动发送 + 后续排队 */
-function chipTitle(item: (typeof prompts.value)[number]): string {
+function chipTitle(item: PromptChip): string {
   const { segments, autoSend } = parsePromptSequence(item.prompt)
   if (!autoSend) return item.prompt
   return `${item.prompt}\n\n${t('omp.promptAutoQueued', { n: segments.length })}`
@@ -48,21 +83,31 @@ function chipTitle(item: (typeof prompts.value)[number]): string {
 const CHIP_GAP = 8
 
 const barRef = ref<HTMLElement | null>(null)
+const prefixMeasureRef = ref<HTMLElement | null>(null)
 const moreMeasureRef = ref<HTMLElement | null>(null)
 const chipEls = new Map<string, HTMLElement>()
 /** 可见数量；-1 = 尚未测量（先全量渲染，避免首帧闪烁） */
 const visibleCount = ref(-1)
 const moreOpen = ref(false)
 
-const visiblePrompts = computed(() => (visibleCount.value >= 0 ? prompts.value.slice(0, visibleCount.value) : prompts.value))
-const hiddenPrompts = computed(() => (visibleCount.value >= 0 ? prompts.value.slice(visibleCount.value) : []))
+/** 项目提示词按可见数量切片；临时提示词常驻可见（不进「更多」：它们是行首控件，折叠了位置就乱了） */
+const visibleStoredPrompts = computed(() =>
+  visibleCount.value >= 0 ? storedPrompts.value.slice(0, visibleCount.value) : storedPrompts.value,
+)
+const hiddenStoredPrompts = computed(() =>
+  visibleCount.value >= 0 ? storedPrompts.value.slice(visibleCount.value) : ([] as typeof storedPrompts.value),
+)
 
 function setChipRef(id: string, el: unknown): void {
   if (el) chipEls.set(id, el as HTMLElement)
   else chipEls.delete(id)
 }
 
-/** 按实测宽度算能放下几个 chip；放不下全部时为「更多」按钮预留宽度 */
+/**
+ * 按实测宽度算能放下几个项目提示词 chip。
+ * 行首固定组（临时 chip + 两个按钮）与「更多」按钮都从可用宽度里预留：
+ * 前者宽度随临时词数量变，用测量行实测；后者固定约 56px。
+ */
 function recompute(): void {
   const bar = barRef.value
   if (!bar) return
@@ -70,15 +115,21 @@ function recompute(): void {
   const style = window.getComputedStyle(bar)
   const available = bar.clientWidth - parseFloat(style.paddingLeft || '0') - parseFloat(style.paddingRight || '0')
   if (available <= 0) return
-  const widths = prompts.value.map((item) => chipEls.get(item.id)?.offsetWidth ?? 0)
+  const prefixWidth = prefixMeasureRef.value?.offsetWidth ?? 0
+  const usable = available - (prefixWidth > 0 ? prefixWidth + CHIP_GAP : 0)
+  if (usable <= 0) {
+    visibleCount.value = 0
+    return
+  }
+  const widths = storedPrompts.value.map((item) => chipEls.get(item.id)?.offsetWidth ?? 0)
   if (widths.length === 0) {
     visibleCount.value = 0
     return
   }
   if (widths.some((value) => value === 0)) return // 测量行尚未挂载完成
   const total = widths.reduce((sum, value) => sum + value, 0) + CHIP_GAP * (widths.length - 1)
-  if (total <= available) {
-    visibleCount.value = prompts.value.length
+  if (total <= usable) {
+    visibleCount.value = storedPrompts.value.length
     return
   }
   const moreWidth = (moreMeasureRef.value?.offsetWidth ?? 56) + CHIP_GAP
@@ -86,7 +137,7 @@ function recompute(): void {
   let count = 0
   for (let index = 0; index < widths.length; index += 1) {
     const needed = widths[index] + (index > 0 ? CHIP_GAP : 0)
-    if (acc + needed > available - moreWidth) break
+    if (acc + needed > usable - moreWidth) break
     acc += needed
     count += 1
   }
@@ -96,6 +147,35 @@ function recompute(): void {
 function onSelectHidden(id: string, prompt: string): void {
   moreOpen.value = false
   emit('select', prompt)
+}
+
+/** 新增：名称与正文必填（与设置页新增提示词同一套校验话术，不另造一种） */
+function confirmAdd(): void {
+  const label = addDraft.value.label.trim()
+  const prompt = addDraft.value.prompt.trim()
+  if (!label || !prompt) {
+    toast(t('omp.promptAddRequired'), { type: 'warning' })
+    return
+  }
+  addTempPrompt(props.sessionKey?.(), { label, prompt })
+  addOpen.value = false
+}
+
+/**
+ * 删除：直接移除 + 带撤销的 toast。
+ * 不弹确认框——这些词本就「本次有效」，删错重加一个的成本极低；
+ * 撤销按**原条目**回填（不是复制一条新 id），否则删了再恢复会串味。
+ */
+function removeTemp(item: PromptChip): void {
+  const removed = removeTempPrompt(props.sessionKey?.(), item.id)
+  if (!removed) return
+  toast(t('omp.tempPromptDeleted', { name: removed.label }), {
+    type: 'success',
+    action: {
+      label: t('omp.tempPromptUndo'),
+      onClick: () => restoreTempPrompt(props.sessionKey?.(), removed),
+    },
+  })
 }
 
 let observer: ResizeObserver | null = null
@@ -115,20 +195,69 @@ onBeforeUnmount(() => {
   observer = null
 })
 
-// 提示词集合变化（切业务类型 / 编辑提示词 / 语言切换）后重新测量
-watch(prompts, () => {
+/**
+ * 需要重算的两类变化合并成一个 watch：
+ * - 项目提示词集合变化（切业务类型 / 编辑提示词 / 语言切换）——宽度变；
+ * - 临时提示词增删——行首固定组宽度变，会挤占项目 chip 的空间。
+ * 分开写两份同样的 nextTick 逻辑只会多一处要同步修改的地方。
+ */
+watch([prompts, tempPrompts], () => {
   visibleCount.value = -1
   void nextTick(async () => {
     await nextTick()
     recompute()
   })
 })
+
+/** 新增临时提示词弹窗 */
+const addOpen = ref(false)
+const addDraft = ref<{ label: string; prompt: string }>({ label: '', prompt: '' })
+
+function openAdd(): void {
+  addDraft.value = { label: '', prompt: '' }
+  addOpen.value = true
+}
 </script>
 
 <template>
   <div ref="barRef" class="quick-prompt-bar" :class="{ 'is-embedded': embedded }">
+    <!-- 行首固定组：临时提示词（仅会话态，琥珀底，名称旁 x 一键删除）+ 新增 + 号 + 提示词管理入口。
+         包一层 div 只为整体测量宽度（溢出计算要把它从可用宽度里整块扣掉）。 -->
+    <div class="qp-prefix">
+      <template v-if="mode === 'session'">
+        <span v-for="item in tempChips" :key="`temp-${item.id}`" class="qp-chip qp-chip--temp" :title="chipTitle(item)">
+          <button type="button" class="qp-chip-body" @click="emit('select', item.prompt)">
+            <span>{{ item.label }}</span>
+          </button>
+          <button
+            type="button"
+            class="qp-chip-remove"
+            :aria-label="t('omp.tempPromptRemove')"
+            :title="t('omp.tempPromptRemove')"
+            @click="removeTemp(item)"
+          >
+            <MyIcon name="Close" />
+          </button>
+        </span>
+        <!-- 新增临时提示词：只影响当前会话，不进设置页 -->
+        <button type="button" class="qp-action" :aria-label="t('omp.tempPromptAdd')" :title="t('omp.tempPromptAdd')" @click="openAdd">
+          <MyIcon name="Plus" />
+        </button>
+      </template>
+      <!-- 提示词管理入口：跳设置 → 提示词管理（与项目提示词的维护入口同一个） -->
+      <button
+        type="button"
+        class="qp-action"
+        :aria-label="t('omp.tempPromptManageTip')"
+        :title="t('omp.tempPromptManageTip')"
+        @click="emit('manage')"
+      >
+        <MyIcon name="Setting" />
+      </button>
+    </div>
+
     <button
-      v-for="item in visiblePrompts"
+      v-for="item in visibleStoredPrompts"
       :key="item.id"
       type="button"
       class="qp-chip"
@@ -140,7 +269,7 @@ watch(prompts, () => {
 
     <!-- 溢出部分：行尾「更多」弹层（纯文字 + 强调色，与提示词 chip 区分） -->
     <MyPopover
-      v-if="hiddenPrompts.length > 0"
+      v-if="hiddenStoredPrompts.length > 0"
       v-model="moreOpen"
       trigger="click"
       placement="top-start"
@@ -149,12 +278,12 @@ watch(prompts, () => {
       :popper-style="{ padding: '6px' }"
     >
       <button type="button" class="qp-more">
-        <span>{{ t('omp.promptMore', { n: hiddenPrompts.length }) }}</span>
+        <span>{{ t('omp.promptMore', { n: hiddenStoredPrompts.length }) }}</span>
       </button>
       <template #content>
         <div class="qp-more-list">
           <button
-            v-for="item in hiddenPrompts"
+            v-for="item in hiddenStoredPrompts"
             :key="item.id"
             type="button"
             class="qp-more-item"
@@ -167,11 +296,21 @@ watch(prompts, () => {
       </template>
     </MyPopover>
 
-    <!-- 测量行：渲染全部 chip（不可见、不参与交互），只用于实测宽度 -->
+    <!-- 测量行：渲染项目提示词全部 chip + 行首固定组（不可见、不参与交互），只用于实测宽度 -->
     <div class="qp-measure" aria-hidden="true">
+      <div ref="prefixMeasureRef" class="qp-prefix">
+        <template v-if="mode === 'session'">
+          <span v-for="item in tempChips" :key="`m-temp-${item.id}`" class="qp-chip qp-chip--temp" tabindex="-1">
+            <span class="qp-chip-body"><span>{{ item.label }}</span></span>
+            <span class="qp-chip-remove"><MyIcon name="Close" /></span>
+          </span>
+          <button type="button" class="qp-action" tabindex="-1"><MyIcon name="Plus" /></button>
+        </template>
+        <button type="button" class="qp-action" tabindex="-1"><MyIcon name="Setting" /></button>
+      </div>
       <button
-        v-for="item in prompts"
-        :key="item.id"
+        v-for="item in storedPrompts"
+        :key="`m-${item.id}`"
         :ref="(el) => setChipRef(item.id, el)"
         type="button"
         class="qp-chip"
@@ -183,6 +322,23 @@ watch(prompts, () => {
         <span>{{ t('omp.promptMore', { n: 9 }) }}</span>
       </button>
     </div>
+
+    <!-- 新增临时提示词：一次填完（名称 + 正文必填）。只在当前会话有效，不进设置页 -->
+    <MyDialog v-model="addOpen" :title="t('omp.tempPromptAddTitle')" size="sm" dismissable>
+      <div class="qp-add-field">
+        <span class="qp-add-label">{{ t('omp.promptLabelPlaceholder') }}</span>
+        <MyInput v-model="addDraft.label" size="small" :placeholder="t('omp.promptLabelPlaceholder')" maxlength="40" />
+      </div>
+      <div class="qp-add-field">
+        <span class="qp-add-label">{{ t('omp.promptTextPlaceholder') }}</span>
+        <MyTextArea v-model="addDraft.prompt" :autosize="{ minRows: 3, maxRows: 10 }" :placeholder="t('omp.promptTextPlaceholder')" />
+      </div>
+      <p class="qp-add-hint">{{ t('omp.tempPromptHint') }}</p>
+      <template #footer>
+        <MyButton variant="secondary" size="small" @click="addOpen = false">{{ t('common.cancel') }}</MyButton>
+        <MyButton variant="primary" size="small" @click="confirmAdd">{{ t('common.save') }}</MyButton>
+      </template>
+    </MyDialog>
   </div>
 </template>
 
@@ -203,6 +359,93 @@ watch(prompts, () => {
   &.is-embedded {
     padding: 0;
     background: transparent;
+  }
+}
+
+/* 行首固定组（临时提示词 + 新增 + 管理入口）：不收缩，项目提示词放不下时收进「更多」 */
+.qp-prefix {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  flex-shrink: 0;
+}
+
+/* 临时提示词 chip：琥珀底（与侧栏「等待确认」行同一配方），
+   和中性底的项目提示词一眼可分——用户扫一眼就知道这排是「本次临时的」。
+   名字旁带 x：这一排的生命周期是会话，删一个的成本比重加一个还低。 */
+.qp-chip--temp {
+  gap: 0;
+  padding: 0 $space-1 0 $space-3;
+  border-color: color-mix(in srgb, var(--warning) 45%, transparent);
+  background: color-mix(in srgb, var(--warning) 16%, var(--bg-base));
+  color: var(--warning);
+
+  &:hover {
+    border-color: var(--warning);
+  }
+}
+
+/* chip 内两个可点区域：名称（回填输入框）与 x（删除）。
+   拆成两个 button 而不是一个 chip + 内部 click 判断——嵌套 button 不合法，
+   合成一个则「点名字误删」防不住。 */
+.qp-chip-body {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+
+  span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+.qp-chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  margin-left: 2px;
+  padding: 0;
+  border: none;
+  border-radius: $radius-full;
+  background: transparent;
+  color: var(--warning);
+  cursor: pointer;
+
+  &:hover {
+    background: color-mix(in srgb, var(--warning) 24%, transparent);
+    color: var(--text-primary);
+  }
+}
+
+/* 行首两个动作按钮（新增 / 提示词管理）：26px 无框图标按钮，
+   与输入卡底栏 .tool-btn 同档；放最左不缩，项目 chip 放不下时由它们让位。 */
+.qp-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 26px;
+  height: 26px;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-md;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  cursor: pointer;
+
+  &:hover {
+    border-color: var(--accent);
+    color: var(--accent);
   }
 }
 
@@ -304,5 +547,37 @@ watch(prompts, () => {
   visibility: hidden;
   pointer-events: none;
   white-space: nowrap;
+}
+
+/* ---------- 新增临时提示词弹窗 ---------- */
+/* 表单排布与设置页「新增提示词」同构（标签右对齐 + 控件占满），
+   同一类弹窗两处观感不一致会被读成两个功能。 */
+.qp-add-field {
+  display: flex;
+  align-items: flex-start;
+  gap: $space-2;
+  margin-bottom: $space-3;
+}
+
+.qp-add-label {
+  flex-shrink: 0;
+  width: 64px;
+  padding-top: 5px;
+  font-size: $fs-xs;
+  color: var(--text-secondary);
+  text-align: right;
+}
+
+.qp-add-field :deep(.el-textarea__inner) {
+  font-family: inherit;
+  font-size: $fs-sm;
+  line-height: 1.6;
+}
+
+.qp-add-hint {
+  margin: 0;
+  font-size: $fs-xs;
+  line-height: 1.6;
+  color: var(--text-disabled);
 }
 </style>

@@ -20,7 +20,7 @@
  * 迁移会把环境变量里那把码收成一条 `label=默认` 的记录，因此**老版本桌面端
  * 完全不受影响**：它不带 `enroll_id`，走「逐个比对启用码」的兼容路径。
  */
-import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto'
+import { randomBytes, scrypt, scryptSync, timingSafeEqual } from 'node:crypto'
 import { readFileSync, renameSync, writeFileSync } from 'node:fs'
 
 const SCRYPT_KEYLEN = 32
@@ -58,6 +58,30 @@ export function verifyKey(value, stored) {
     return false
   }
   return equals(candidate, derived)
+}
+
+/**
+ * 异步版的 `verifyKey`。
+ *
+ * **为什么要有异步版**：同步 `scryptSync` 会把整个 Node 事件循环卡住约 10ms。
+ * 注册校验在**未认证**的请求路径上（任何人只要知道 relay 地址就能打），
+ * 一次阻塞就是一次全服务停顿——所有在途的 WebSocket 帧、所有在等响应的
+ * 桌面端都跟着卡。异步版把 KDF 挪到 libuv 线程池，事件循环不被占。
+ *
+ * 错误语义与同步版一致：哈希损坏或格式不对一律当作不匹配。
+ */
+export function verifyKeyAsync(value, stored) {
+  const [scheme, salt, derived] = String(stored ?? '').split('$')
+  if (scheme !== 'scrypt' || !salt || !derived) return Promise.resolve(false)
+  return new Promise((resolve) => {
+    scrypt(String(value ?? ''), salt, SCRYPT_KEYLEN, (error, candidate) => {
+      if (error) {
+        resolve(false)
+        return
+      }
+      resolve(equals(candidate.toString('base64'), derived))
+    })
+  })
 }
 
 /** 引用键：短、可读、可直接口述给部署者。面板与桌面端都拿它当主键。 */
@@ -206,6 +230,31 @@ export class EnrollKeyTable {
     for (const [id, record] of this.keys) {
       if (record.disabled) continue
       if (verifyKey(value, record.hash)) {
+        if (deviceCount >= record.maxDevices) return { ok: false, reason: 'full', id }
+        return { ok: true, id }
+      }
+    }
+    return { ok: false, reason: 'mismatch' }
+  }
+
+  /**
+   * 异步版 `verify`（见 `verifyKeyAsync` 的理由：同步 KDF 会阻塞事件循环）。
+   *
+   * 返回值与同步版逐字段一致，调用方不必改判据。
+   */
+  async verifyAsync(enrollId, value, deviceCount = 0) {
+    if (enrollId) {
+      const record = this.byId(enrollId)
+      if (!record) return { ok: false, reason: 'not_found' }
+      if (record.disabled) return { ok: false, reason: 'disabled' }
+      if (!(await verifyKeyAsync(value, record.hash))) return { ok: false, reason: 'mismatch' }
+      if (deviceCount >= record.maxDevices) return { ok: false, reason: 'full' }
+      return { ok: true, id: enrollId }
+    }
+    // 兼容路径：不带 id 的老客户端。逐个比对启用中的码。
+    for (const [id, record] of this.keys) {
+      if (record.disabled) continue
+      if (await verifyKeyAsync(value, record.hash)) {
         if (deviceCount >= record.maxDevices) return { ok: false, reason: 'full', id }
         return { ok: true, id }
       }

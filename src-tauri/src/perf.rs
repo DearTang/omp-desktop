@@ -43,9 +43,13 @@
 //! 不除核数的话，多核机器上的读数会远超 100%。
 
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Instant;
+use tauri::{AppHandle, Manager};
+
+use crate::agent::AgentRegistry;
+
 /// 进程性质（只用于明细分解，不影响主读数）。
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 #[serde(rename_all = "camelCase")]
@@ -90,6 +94,8 @@ pub struct AppPerfSnapshot {
     pub categories: Vec<PerfCategoryStat>,
     /// 占用最大的若干进程（按工作集降序）
     pub top: Vec<PerfProcess>,
+    /// 各会话占用（按工作集降序）：按会话根进程的子树聚合
+    pub sessions: Vec<PerfSession>,
 }
 
 #[derive(Serialize, Clone)]
@@ -99,6 +105,17 @@ pub struct PerfProcess {
     pub working_set_bytes: u64,
     pub commit_bytes: u64,
     pub category: ProcCategory,
+}
+
+/// 一个会话的占用合计（该会话根进程及其全部后代）。
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct PerfSession {
+    /// 会话标签 id（前端用它取会话标题）
+    pub tab_id: String,
+    pub working_set_bytes: u64,
+    pub commit_bytes: u64,
+    pub process_count: u32,
 }
 
 /// 单个进程的采样值。
@@ -139,6 +156,47 @@ fn cpu_percent_of(delta_ticks: u64, elapsed_secs: f64, cores: usize) -> Option<f
     Some(percent.clamp(0.0, 100.0))
 }
 
+/// 进程树上的一个采样点（聚合用的最小信息：工作集与提交量）。
+#[derive(Clone, Copy, Default)]
+struct ProcUsage {
+    working_set_bytes: u64,
+    commit_bytes: u64,
+}
+
+/// 按 pid 展开 root 的整棵后代树，把树内各进程的工作集 / 提交量求和。
+///
+/// 树外的进程一律不算：会话之间不串账（两条会话各自拉起的 MCP 与浏览器
+/// 记在各自名下）。
+///
+/// 根进程本身可能已经退出（采样与退出有竞态），此时 usage 里查不到它，
+/// 只累加还活着的后代。
+fn aggregate_subtree(
+    root: u32,
+    children: &HashMap<u32, Vec<u32>>,
+    usage: &HashMap<u32, ProcUsage>,
+) -> (u64, u64, u32) {
+    let mut working_set = 0u64;
+    let mut commit = 0u64;
+    let mut count = 0u32;
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut stack = vec![root];
+    while let Some(pid) = stack.pop() {
+        // seen 兜住父子关系成环（进程表里理论上不会出现）：不设防就是死循环
+        if !seen.insert(pid) {
+            continue;
+        }
+        if let Some(entry) = usage.get(&pid) {
+            working_set += entry.working_set_bytes;
+            commit += entry.commit_bytes;
+            count += 1;
+        }
+        if let Some(kids) = children.get(&pid) {
+            stack.extend(kids.iter().copied());
+        }
+    }
+    (working_set, commit, count)
+}
+
 /// 采样并返回当前占用。走 spawn_blocking：Toolhelp 快照 + 逐进程取内存/CPU
 /// 是同步系统调用，不能占着 Tauri 的异步运行时线程。
 ///
@@ -146,23 +204,26 @@ fn cpu_percent_of(delta_ticks: u64, elapsed_secs: f64, cores: usize) -> Option<f
 /// `Default`：`Default` 的 `available` 是 false，前端会把它当成「平台不支持」
 /// 这个永久结论，从此不再轮询——一次瞬时故障就让页脚读数消失到重启。
 #[tauri::command]
-pub async fn app_perf_snapshot() -> Result<AppPerfSnapshot, String> {
-    tauri::async_runtime::spawn_blocking(sample_snapshot)
+pub async fn app_perf_snapshot(app: AppHandle) -> Result<AppPerfSnapshot, String> {
+    // 会话 pid 列表在**进阻塞线程之前**取完：注册表锁不进采样临界区，
+    // 采样线程只读自己那份快照。
+    let session_pids = app.state::<AgentRegistry>().inner().session_pids();
+    tauri::async_runtime::spawn_blocking(move || sample_snapshot(session_pids))
         .await
         .map_err(|error| format!("占用采样任务失败：{error}"))
 }
 
-fn sample_snapshot() -> AppPerfSnapshot {
-    platform::sample()
+fn sample_snapshot(session_pids: Vec<(String, u32)>) -> AppPerfSnapshot {
+    platform::sample(session_pids)
 }
 
 #[cfg(not(windows))]
 mod platform {
-    use super::{AppPerfSnapshot, PerfCategoryStat, PerfProcess};
+    use super::{AppPerfSnapshot, PerfCategoryStat, PerfProcess, PerfSession};
 
     /// 非 Windows 暂不实现：进程树枚举与性质判定没有等价 API，
     /// 与其给一个口径不同的假数字，不如明确不可用。
-    pub fn sample() -> AppPerfSnapshot {
+    pub fn sample(_session_pids: Vec<(String, u32)>) -> AppPerfSnapshot {
         AppPerfSnapshot {
             available: false,
             cpu_percent: None,
@@ -171,6 +232,7 @@ mod platform {
             process_count: 0,
             categories: Vec::<PerfCategoryStat>::new(),
             top: Vec::<PerfProcess>::new(),
+            sessions: Vec::<PerfSession>::new(),
         }
     }
 }
@@ -178,13 +240,14 @@ mod platform {
 #[cfg(windows)]
 mod platform {
     use super::{
-        cpu_percent_of, AppPerfSnapshot, Baseline, PerfCategoryStat, PerfProcess, ProcCategory,
-        ProcSample, BASELINE, TOP_N,
+        aggregate_subtree, cpu_percent_of, AppPerfSnapshot, Baseline, PerfCategoryStat, PerfProcess,
+        PerfSession, ProcCategory, ProcSample, ProcUsage, BASELINE, TOP_N,
     };
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::mem;
     use std::time::Instant;
+    use crate::lock_util::lock;
     use windows_sys::Wdk::System::Threading::{
         NtQueryInformationProcess, ProcessCommandLineInformation,
     };
@@ -439,10 +502,10 @@ mod platform {
         std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
     }
 
-    pub fn sample() -> AppPerfSnapshot {
+    pub fn sample(session_pids: Vec<(String, u32)>) -> AppPerfSnapshot {
         // 锁覆盖整次采样：两次采样并发时，后到的那次若拿旧基线做差分，
         // 算出来的 CPU 增量会跨两次采样间隔，读数直接翻倍。
-        let mut guard = BASELINE.lock().unwrap_or_else(|error| error.into_inner());
+        let mut guard = lock(&BASELINE);
 
         let table = process_table();
         let names: HashMap<u32, String> = table
@@ -454,6 +517,11 @@ mod platform {
             .map(|(pid, ppid, _)| (*pid, *ppid))
             .collect();
         let pids = tree_pids(&table);
+        // 父子表（pid → 子 pid 列表）：会话子树聚合要用
+        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (pid, ppid, _) in &table {
+            children.entry(*ppid).or_default().push(*pid);
+        }
 
         let mut procs: HashMap<u32, ProcSample> = HashMap::with_capacity(pids.len());
         let mut total_ws = 0u64;
@@ -489,6 +557,20 @@ mod platform {
                 },
             );
         }
+
+        // 聚合用的最小信息：工作集 / 提交量
+        let usage: HashMap<u32, ProcUsage> = procs
+            .iter()
+            .map(|(pid, sample)| {
+                (
+                    *pid,
+                    ProcUsage {
+                        working_set_bytes: sample.working_set_bytes,
+                        commit_bytes: sample.commit_bytes,
+                    },
+                )
+            })
+            .collect();
 
         let now = Instant::now();
         let cpu_percent = match guard.as_ref() {
@@ -533,6 +615,22 @@ mod platform {
             .collect();
         category_stats.sort_by(|a, b| b.working_set_bytes.cmp(&a.working_set_bytes));
 
+        // 各会话占用：按会话根进程的子树聚合（树外进程不计入，会话之间不串账）
+        let mut sessions: Vec<PerfSession> = session_pids
+            .into_iter()
+            .map(|(tab_id, pid)| {
+                let (working_set_bytes, commit_bytes, process_count) =
+                    aggregate_subtree(pid, &children, &usage);
+                PerfSession {
+                    tab_id,
+                    working_set_bytes,
+                    commit_bytes,
+                    process_count,
+                }
+            })
+            .collect();
+        sessions.sort_by(|a, b| b.working_set_bytes.cmp(&a.working_set_bytes));
+
         AppPerfSnapshot {
             available: true,
             cpu_percent,
@@ -541,6 +639,7 @@ mod platform {
             process_count: procs.len() as u32,
             categories: category_stats,
             top,
+            sessions,
         }
     }
 }
@@ -569,6 +668,115 @@ mod tests {
     #[test]
     fn 读数夹在零到一百之间_差值异常时不越界() {
         assert_eq!(cpu_percent_of(u64::MAX, 1.0, 1), Some(100.0));
+    }
+
+    /// 会话占用聚合：子树内的进程全算这条会话的账，树外的一个都不算。
+    #[test]
+    fn 会话占用按子树聚合_树外进程不计入() {
+        use super::{aggregate_subtree, ProcUsage};
+        use std::collections::HashMap;
+
+        // 10 → 11 → 12（会话 A 的子树），20 → 21（会话 B 的子树），30 是树外
+        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+        children.insert(10, vec![11]);
+        children.insert(11, vec![12]);
+        children.insert(20, vec![21]);
+        let mut usage: HashMap<u32, ProcUsage> = HashMap::new();
+        usage.insert(
+            10,
+            ProcUsage {
+                working_set_bytes: 100,
+                commit_bytes: 200,
+            },
+        );
+        usage.insert(
+            11,
+            ProcUsage {
+                working_set_bytes: 20,
+                commit_bytes: 30,
+            },
+        );
+        usage.insert(
+            12,
+            ProcUsage {
+                working_set_bytes: 3,
+                commit_bytes: 4,
+            },
+        );
+        usage.insert(
+            20,
+            ProcUsage {
+                working_set_bytes: 500,
+                commit_bytes: 600,
+            },
+        );
+        usage.insert(
+            21,
+            ProcUsage {
+                working_set_bytes: 50,
+                commit_bytes: 60,
+            },
+        );
+        usage.insert(
+            30,
+            ProcUsage {
+                working_set_bytes: 9999,
+                commit_bytes: 9999,
+            },
+        );
+
+        // 会话 A：10 + 11 + 12 = 123 工作集 / 234 提交量 / 3 个进程
+        assert_eq!(aggregate_subtree(10, &children, &usage), (123, 234, 3));
+        // 会话 B 只算自己那棵：树外的 30 不进来
+        assert_eq!(aggregate_subtree(20, &children, &usage), (550, 660, 2));
+    }
+
+    /// 根进程已退出（采样与退出有竞态）：只累加还活着的后代，不算已退出的根。
+    #[test]
+    fn 会话根已退出时只算活着的后代() {
+        use super::{aggregate_subtree, ProcUsage};
+        use std::collections::HashMap;
+
+        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+        children.insert(10, vec![11]);
+        let mut usage: HashMap<u32, ProcUsage> = HashMap::new();
+        usage.insert(
+            11,
+            ProcUsage {
+                working_set_bytes: 40,
+                commit_bytes: 50,
+            },
+        );
+
+        assert_eq!(aggregate_subtree(10, &children, &usage), (40, 50, 1));
+    }
+
+    /// 父子关系成环时不许死循环（进程表理论上不会出现，但采样器不能被它挂住）。
+    #[test]
+    fn 父子关系成环时不死循环() {
+        use super::{aggregate_subtree, ProcUsage};
+        use std::collections::HashMap;
+
+        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+        children.insert(10, vec![11]);
+        children.insert(11, vec![10]);
+        let mut usage: HashMap<u32, ProcUsage> = HashMap::new();
+        usage.insert(
+            10,
+            ProcUsage {
+                working_set_bytes: 1,
+                commit_bytes: 1,
+            },
+        );
+        usage.insert(
+            11,
+            ProcUsage {
+                working_set_bytes: 1,
+                commit_bytes: 1,
+            },
+        );
+
+        assert_eq!(aggregate_subtree(10, &children, &usage), (2, 2, 2));
     }
 
     /// 归类判据：MCP 优先于名字特征（codegraph 名字带 "codegraph" 但它是 MCP），

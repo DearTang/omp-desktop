@@ -3,6 +3,7 @@
  * 不直接触碰 @tauri-apps/api（bridge 内懒加载）。
  */
 import { invokeCommand, isTauriRuntime } from './bridge'
+import { promptDialog } from '@/components/MyUI'
 import { resolveWorkspacePath } from '@/services/omp/workspace-aliases'
 import type { OmpInstallChannel } from '@/config/ompInstall'
 import type { OmpOpenTarget } from '@/config/ompOpen'
@@ -57,6 +58,7 @@ import type {
   MinimaxCreditFallbackResult,
   MinimaxCreditStatus,
   MinimaxResetCard,
+  QuotaLoginProfile,
   MinimaxResetStatus,
   MinimaxResetResult,
   ModelMetadataResult,
@@ -481,7 +483,23 @@ export function petOpenMenu(labels: {
   return invokeCommand('pet_open_menu', { labels })
 }
 
-/** 选择文件夹：桌面走原生对话框，浏览器预览回落 window.prompt */
+/**
+ * 浏览器预览模式的路径输入。
+ *
+ * 用 MyUI 的 `promptDialog` 而不是 `window.prompt`：原生弹窗无法 i18n、
+ * 样式不可控，且在部分 webview 里会被拦截。桌面运行时走原生对话框，
+ * 这条分支只在 `pnpm dev` 开浏览器时命中。
+ */
+async function promptPathInPreview(title: string): Promise<string | null> {
+  const value = await promptDialog({
+    message: `${title}（预览模式：请输入完整路径）`,
+    title,
+  })
+  const trimmed = value?.trim()
+  return trimmed ? trimmed : null
+}
+
+/** 选择文件夹：桌面走原生对话框，浏览器预览回落输入框 */
 export async function pickFolder(title: string): Promise<string | null> {
   const { isTauriRuntime } = await import('./bridge')
   if (isTauriRuntime()) {
@@ -489,7 +507,7 @@ export async function pickFolder(title: string): Promise<string | null> {
     const picked = await open({ directory: true, title, multiple: false })
     return typeof picked === 'string' ? picked : null
   }
-  return window.prompt(`${title}（预览模式：请输入完整路径）`)
+  return promptPathInPreview(title)
 }
 
 /** 选择附件文件（多选）：桌面返回绝对路径，浏览器预览只能拿到文件名 */
@@ -554,7 +572,7 @@ export async function pickConfigFile(title: string): Promise<string | null> {
     })
     return typeof picked === 'string' ? picked : null
   }
-  return window.prompt(`${title}（预览模式：请输入完整路径）`)
+  return promptPathInPreview(title)
 }
 
 // ============ omp 全局设置（config.yml：模型角色 / 界面 / 行为 / 搜索） ============
@@ -1331,14 +1349,41 @@ export function quotaRefreshAll(): Promise<void> {
   return invokeCommand('quota_refresh_all')
 }
 
-/** 读取智谱 Coding Plan 可重置额度（zcode.z.ai 的 coding-plan/reset/status） */
-export function zcodeResetStatus(): Promise<ResetStatus> {
-  return invokeCommand<ResetStatus>('zcode_reset_status')
+/**
+ * 读取智谱 Coding Plan 可重置额度（zcode.z.ai 的 coding-plan/reset/status）。
+ *
+ * `accountProfile` 决定读**哪个账号**的登录态：重置次数是账号级资源，
+ * 同一家第二个账号要能各自看各自的次数——共用一把会话就是看错账。
+ */
+export function zcodeResetStatus(accountProfile: string): Promise<ResetStatus> {
+  return invokeCommand<ResetStatus>('zcode_reset_status', { accountProfile })
 }
 
 /** 执行一次重置。幂等键由 Rust 生成：同一次操作重发不会二次扣额度。 */
-export function zcodeResetUse(resetType: string, idempotencyKey: string): Promise<ResetResult> {
-  return invokeCommand<ResetResult>('zcode_reset_use', { resetType, idempotencyKey })
+export function zcodeResetUse(
+  accountProfile: string,
+  resetType: string,
+  idempotencyKey: string,
+): Promise<ResetResult> {
+  return invokeCommand<ResetResult>('zcode_reset_use', { accountProfile, resetType, idempotencyKey })
+}
+
+/**
+ * 一条线该用哪个登录档案（前端「去登录」据此派生捕获档案）。
+ *
+ * 规则只有 Rust 侧一份实现：前端自己算必然与 Rust 漂移（按 A 登录、按 B 取数，
+ * 登录成功却仍说未登录）。
+ */
+export function quotaLoginProfile(
+  preset: string,
+  providerId: string,
+  accountProfile?: string,
+): Promise<QuotaLoginProfile> {
+  return invokeCommand<QuotaLoginProfile>('quota_login_profile', {
+    preset,
+    providerId,
+    accountProfile: accountProfile ?? null,
+  })
 }
 
 /** 生成重置幂等键（一次点击一个键，失败重试时复用同一个） */
@@ -1346,11 +1391,17 @@ export function zcodeResetIdempotencyKey(): Promise<string> {
   return invokeCommand<string>('zcode_reset_idempotency_key')
 }
 
+
 /* ---------- MiniMax 编程套餐：额度重置券 ---------- */
 
-/** 读取 MiniMax 可用重置券（网关的 backend/account/reset_card/list，只含未过期的） */
-export function minimaxResetStatus(): Promise<MinimaxResetStatus> {
-  return invokeCommand<MinimaxResetStatus>('minimax_reset_status')
+/**
+ * 读取 MiniMax 可用重置券（网关的 backend/account/reset_card/list，只含未过期的）。
+ *
+ * `accountProfile` 决定读**哪个账号**的登录态：券是账号级资源，同一家第二个账号
+ * 要能各自看各自的券——共用一把会话就是看错账。
+ */
+export function minimaxResetStatus(accountProfile: string): Promise<MinimaxResetStatus> {
+  return invokeCommand<MinimaxResetStatus>('minimax_reset_status', { accountProfile })
 }
 
 /**
@@ -1360,8 +1411,11 @@ export function minimaxResetStatus(): Promise<MinimaxResetStatus> {
  * 都是卡自带字段，拆开传容易拿 cardId 冒充幂等键（实测会被服务端回 NOT_FOUND）。
  * 失败重试复用同一张卡即可：服务端按 outBizNo 去重，重发回 REPLAYED 不二次扣。
  */
-export function minimaxResetUse(card: MinimaxResetCard): Promise<MinimaxResetResult> {
-  return invokeCommand<MinimaxResetResult>('minimax_reset_use', { card })
+export function minimaxResetUse(
+  accountProfile: string,
+  card: MinimaxResetCard,
+): Promise<MinimaxResetResult> {
+  return invokeCommand<MinimaxResetResult>('minimax_reset_use', { accountProfile, card })
 }
 
 /* ---------- MiniMax 编程套餐：积分余额 ---------- */
@@ -1369,21 +1423,26 @@ export function minimaxResetUse(card: MinimaxResetCard): Promise<MinimaxResetRes
 /**
  * 读取积分余额与「积分自动消耗」开关。
  *
- * 与重置券共用同一套控制台登录态：未登录时 Rust 侧直接报错，
- * 调用方按「先去登录」处理（面板上有登录入口）。
+ * 与重置券共用同一套控制台登录态（同样按 `accountProfile` 取该账号自己的）：
+ * 未登录时 Rust 侧直接报错，调用方按「先去登录」处理（面板上有登录入口）。
  */
-export function minimaxCreditStatus(): Promise<MinimaxCreditStatus> {
-  return invokeCommand<MinimaxCreditStatus>('minimax_credit_status')
+export function minimaxCreditStatus(accountProfile: string): Promise<MinimaxCreditStatus> {
+  return invokeCommand<MinimaxCreditStatus>('minimax_credit_status', { accountProfile })
 }
 
 /**
  * 写入「积分自动消耗」开关。返回值是服务端回读值，调用方据此同步 UI，
  * 写失败时它是旧值，不必再补一次读。
  */
-export function minimaxCreditSetFallback(enabled: boolean): Promise<MinimaxCreditFallbackResult> {
-  return invokeCommand<MinimaxCreditFallbackResult>('minimax_credit_set_fallback', { enabled })
+export function minimaxCreditSetFallback(
+  accountProfile: string,
+  enabled: boolean,
+): Promise<MinimaxCreditFallbackResult> {
+  return invokeCommand<MinimaxCreditFallbackResult>('minimax_credit_set_fallback', {
+    accountProfile,
+    enabled,
+  })
 }
-
 /**
  * 发起 z.ai 站 OAuth 授权，返回要在系统浏览器里打开的授权页地址。
  *
@@ -1438,9 +1497,14 @@ export function minimaxCodeAuthStatus(): Promise<MinimaxCodeAuthStatus> {
   return invokeCommand<MinimaxCodeAuthStatus>('minimax_code_auth_status')
 }
 
-/** 打开指定供应商的登录窗口，登录后按配置字段自动抓取 token 落盘（token 不回 webview） */
-export function openLoginCapture(providerId: string): Promise<void> {
-  return invokeCommand('open_login_capture', { providerId })
+/**
+ * 打开指定供应商的登录窗口，登录后按配置字段自动抓取 token 落盘（token 不回 webview）。
+ *
+ * `templateProviderId`：目标供应商还没有捕获档案时，以它的档案为模板派生一条
+ * （同一家第二个账号走这条路：登录页与取回字段一样，只有账号不同）。
+ */
+export function openLoginCapture(providerId: string, templateProviderId?: string): Promise<void> {
+  return invokeCommand('open_login_capture', { providerId, templateProviderId: templateProviderId ?? null })
 }
 
 /** 读取登录捕获档案（各供应商的登录页地址与取回字段） */

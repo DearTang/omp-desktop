@@ -463,69 +463,91 @@ fn used_metric(key: &str, used_percent: f64, item: &Value, reset_field: &str) ->
     }
 }
 
-/// 查询 MiniMax Coding Plan 配额。
+/// MiniMax 的网关 origin：控制台会话端点只在网关域上（推理域没有这条业务线）。
 ///
-/// **会话优先**（2026-10-18 定稿）：`coding_plan/remains` 已改为只认控制台 Cookie
-/// ——完全不带凭据也回 `1004 cookie is missing`，API Key 不再是这条线的凭据。
-/// 所以只要已捕获控制台会话就直接走会话端点（与重置券、积分同一套登录态，
-/// 三处数字同源），Key 通道只作为「还没登录」时的诊断路径保留——
-/// 它的失败文案会引导用户去登录，而不是误导用户检查 Key。
+/// 国内站 `www.minimax.cn`，国际站 `www.minimax.io`（两个域名的同一路径都存在）。
+fn minimax_gateway_origin(international: bool) -> &'static str {
+    if international {
+        "https://www.minimax.io"
+    } else {
+        "https://www.minimax.cn"
+    }
+}
+
+/// MiniMax 配额查询走哪条通道。
 ///
-/// 这样也避免了「Key 是 A 账号、登录的是 B 账号」时的数据混源：
-/// Key 通道结构性失效后，会话是唯一有效来源，不存在两处取数。
-pub async fn query_minimax(
-    source: &QuotaSource,
-    _credential: &str,
-    app: Option<&tauri::AppHandle>,
-) -> Result<QuotaSnapshot, String> {
-    let default_root = if source.international {
+/// **由「凭据模式」决定**（2026-10-26 改）：此前是「有控制台登录态就走会话通道」，
+/// 而会话凭据按固定档案 `minimax` 取——于是同一家第二个供应商（另一个账号）
+/// 也查到第一个账号的套餐数字，界面上两个胶囊内容一模一样。
+/// 现在：`providerKey` / `custom` 走该供应商自己的 Key，`accountToken` 走该
+/// 供应商自己的控制台会话，两条通道都按 provider 隔离。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MinimaxChannel {
+    /// 用该供应商自己的 API Key（models.yml 里那把，或单独填的）
+    Key,
+    /// 用该供应商自己的控制台会话（登录抓取的 Cookie）
+    Session,
+}
+
+/// 通道选择：纯函数，便于离线验证「这个源该走哪条通道」。
+pub fn minimax_channel(source: &QuotaSource) -> MinimaxChannel {
+    if source.credential == "accountToken" {
+        MinimaxChannel::Session
+    } else {
+        MinimaxChannel::Key
+    }
+}
+
+/// Key 通道的推理域根：去掉结尾的 `/v1`。
+///
+/// 配额源里填的地址常直接抄 models.yml 的 `baseUrl`（`https://api.minimaxi.com/v1`），
+/// 而 Key 端点自带 `/v1/api/...` 前缀——不去掉就拼出 `/v1/v1/api/...`（实测 404）。
+fn minimax_api_root(base_url: &str, international: bool) -> String {
+    let default_root = if international {
         "https://api.minimax.io"
     } else {
         "https://api.minimaxi.com"
     };
-    let root = match source.base_url.trim() {
+    let raw = match base_url.trim() {
         "" => default_root.to_string(),
         value => value.trim().trim_end_matches('/').to_string(),
     };
-
-    // 已登录：直接走会话端点，别先打一发注定失败的 Key 请求（配额 30 秒一轮，
-    // 省下的是每次刷新都白挨的一发）
-    if let Some(app) = app {
-        if super::minimax_reset::load_credentials(app).is_ok() {
-            return query_minimax_by_session(source, app).await;
-        }
-    }
-    // 未登录：走 Key 通道。服务端现在回「cookie is missing」，
-    // 换会话通道再失败一次，两条理由拼在一起告诉用户该登录
-    match query_minimax_by_key(source, &root, _credential).await {
-        Ok(snapshot) => Ok(snapshot),
-        Err(error) => {
-            if !needs_console_session(&error) {
-                return Err(error);
-            }
-            log::warn!("MiniMax Key 通道不可用（{error}），改用控制台会话查询");
-            let session_result = match app {
-                Some(handle) => query_minimax_by_session(source, handle).await,
-                None => Err("尚未登录 MiniMax 控制台（配额查询需要控制台会话）".into()),
-            };
-            session_result.map_err(|session_error| {
-                format!("{error}；改用控制台会话后仍失败：{session_error}")
-            })
-        }
+    match raw.strip_suffix("/v1") {
+        Some(stripped) => stripped.to_string(),
+        None => raw,
     }
 }
 
-/// 该错误是否表示「这条业务线只认控制台会话」。
+/// 查询 MiniMax Coding Plan 配额。
 ///
-/// 判据取服务端自己的措辞（`cookie is missing` / `not login`）而不是错误码：
-/// 1004 在不同端点上含义不同（`remains_percent` 上是 1016 Key 无效），
-/// 认准文案才不会在不该换通道时多跑一次。
-fn needs_console_session(error: &str) -> bool {
-    let lower = error.to_lowercase();
-    lower.contains("cookie is missing") || lower.contains("not login") || lower.contains("请先登录")
+/// 通道由 [`minimax_channel`] 决定（凭据模式即通道选择器）：
+/// - `providerKey` / `custom` → Key 通道，用**该供应商自己的** Key。
+///   实测（2026-10-26）`sk-cp-` 系列 Key 在 `coding_plan/remains` 上可用，
+///   且天然按 Key 区分账号：两个 MiniMax 账号的 5 小时/每周占比完全不同。
+/// - `accountToken` → 控制台会话通道，与重置券、积分同一套登录态，
+///   凭据按**账号档案**取（**不再写死单一档案**），三处数字同源。
+///
+/// 两条通道都不借用别家凭据：取不到就说取不到，不拿别人的数字顶上。
+pub async fn query_minimax(
+    source: &QuotaSource,
+    credential: &str,
+    profile: &str,
+    app: Option<&tauri::AppHandle>,
+) -> Result<QuotaSnapshot, String> {
+    let root = minimax_api_root(source.base_url.trim(), source.international);
+
+    match minimax_channel(source) {
+        MinimaxChannel::Session => {
+            let handle = app.ok_or_else(|| {
+                "该供应商尚未登录 MiniMax 控制台（配额查询需要控制台会话）".to_string()
+            })?;
+            query_minimax_by_session(source, profile, handle).await
+        }
+        MinimaxChannel::Key => query_minimax_by_key(source, &root, credential).await,
+    }
 }
 
-/// 服务端是否要求控制台会话（与 [`needs_console_session`] 同判据，供查询侧判断）
+/// 服务端是否要求控制台会话（供会话通道判断：登录态失效要重登）。
 fn response_needs_session(body: &Value) -> bool {
     let msg = body
         .get("base_resp")
@@ -536,7 +558,25 @@ fn response_needs_session(body: &Value) -> bool {
     lower.contains("cookie is missing") || lower.contains("not login")
 }
 
-/// Key 通道：原有实现，签名拆出来只为让会话兜底能复用同一套错误分类。
+/// Key 通道的业务错误码 → 人话。
+///
+/// **1004 在这里是「这把 Key 不行」**：服务端那句 "cookie is missing, log in again"
+/// 是通用话术（会话通道与 Key 通道共用），照抄会把用户引去查一个根本没问题的
+/// 登录态——用户会反复重登一个已经登好的账号；面板还会因此弹出「去登录」按钮。
+/// 所以这条**不拼服务端文案**。
+fn minimax_key_error(code: i64, msg: &str) -> String {
+    if code == 1004 {
+        return "MiniMax 接口拒绝了这把 Key（code 1004）：该 Key 无效或未订阅 Coding Plan".into();
+    }
+    format!("MiniMax 接口错误（code {code}）：{msg}")
+}
+
+/// Key 通道：按该供应商自己的 API Key 查编程套餐额度。
+///
+/// 错误分类：**Key 通道的 1004 是「这把 Key 不行」**（实测无效 Key 回
+/// `1004 cookie is missing, log in again` —— 文案是服务端误导性的通用话术），
+/// 不能照抄会话通道的判据说「请去登录控制台」：用户会去查一个根本没问题的
+/// 登录态。
 async fn query_minimax_by_key(source: &QuotaSource, root: &str, api_key: &str) -> Result<QuotaSnapshot, String> {
     if api_key.is_empty() {
         return Err("请先填写 API Key".into());
@@ -567,12 +607,16 @@ async fn query_minimax_by_key(source: &QuotaSource, root: &str, api_key: &str) -
                 .and_then(|base| base.get("status_msg"))
                 .and_then(Value::as_str)
                 .unwrap_or("未知错误");
-            return Err(format!("MiniMax 接口错误（code {code}）：{msg}"));
+            // 1004 在 Key 通道上是「这把 Key 不行」：服务端文案是通用话术
+            // （"cookie is missing, log in again"），照抄会把用户引去查登录态。
+            return Err(minimax_key_error(code, msg));
         }
     }
 
     let mut snapshot = QuotaSnapshot::new(&source.provider_id, &source.provider_name);
     snapshot.base_url = root.to_string();
+    // Key 通道不回套餐名：给一个稳定展示名，面板「套餐」行不再显示「—」
+    snapshot.plan_name = "MiniMax Coding Plan".into();
     snapshot.account_label = jwt_account_label(api_key);
     snapshot.metrics = minimax_metrics(&response);
     if snapshot.metrics.is_empty() {
@@ -581,19 +625,17 @@ async fn query_minimax_by_key(source: &QuotaSource, root: &str, api_key: &str) -
     Ok(snapshot)
 }
 
-/// 会话通道：控制台端点 + 已捕获的控制台 Cookie（与重置券、积分同一套登录态）。
+/// 会话通道：控制台端点 + **该账号自己**的控制台 Cookie（与重置券、积分同一套登录态）。
 ///
-/// 走 `www.minimax.cn`（控制台同域，`_token` Cookie 正是挂在 `.minimax.cn` 上）；
-/// 用户显式填了 `baseUrl` 就用填的，否则用控制台默认域名。
+/// 走网关域（`_token` Cookie 正是挂在网关域上）：`source.base_url` 是**推理域**
+/// （api.minimaxi.com），拿它当网关根会拼出不存在的路径，所以这里不读它。
 async fn query_minimax_by_session(
     source: &QuotaSource,
+    profile: &str,
     app: &tauri::AppHandle,
 ) -> Result<QuotaSnapshot, String> {
-    let creds = super::minimax_reset::load_credentials(app)?;
-    let root = match source.base_url.trim() {
-        "" => super::minimax_reset::GATEWAY_ORIGIN.to_string(),
-        value => value.trim().trim_end_matches('/').to_string(),
-    };
+    let creds = super::minimax_reset::load_credentials(app, profile)?;
+    let root = minimax_gateway_origin(source.international).to_string();
     let headers = super::minimax_reset::gateway_headers(&creds, false)?;
     let response: Value = crate::http::client()
         .get(format!("{root}/backend/account/token_plan/remains_percent"))
@@ -630,7 +672,15 @@ async fn query_minimax_by_session(
     snapshot.base_url = root;
     // 会话端点不回套餐名：给一个稳定展示名，面板「套餐」行不再显示「—」
     snapshot.plan_name = "MiniMax Coding Plan".into();
-    snapshot.account_label = super::zcode_reset::jwt_account_label(&creds.access_token);
+    // 账号标识：access token 优先，退到会话 Cookie（它也是 JWT，带 user.id）
+    snapshot.account_label = {
+        let from_access = super::zcode_reset::jwt_account_label(&creds.access_token);
+        if from_access.is_empty() {
+            super::zcode_reset::jwt_account_label(&creds.session_cookie)
+        } else {
+            from_access
+        }
+    };
     snapshot.metrics = minimax_console_metrics(&response);
     if snapshot.metrics.is_empty() {
         return Err("响应里没有编程套餐（general）额度：该账号可能未订阅 Coding Plan".into());
@@ -802,17 +852,59 @@ mod tests {
         assert!(minimax_console_metrics(&json!({})).is_empty());
     }
 
-    /// 通道切换的判据是服务端自己的措辞，不是错误码——1004 在不同端点含义不同
-    /// （remains_percent 上 Key 无效是 1016），认文案才不会误切换。
+    /// 通道由**凭据模式**决定，且与供应商标识无关：
+    /// 同一个 provider 的两种模式走两条不同的取数通道（Key 通道按 Key 区分账号，
+    /// 会话通道按该 provider 自己的登录态），两个供应商之间不共享任何凭据。
     #[test]
-    fn console_session_detection_matches_server_phrasing() {
-        assert!(needs_console_session("MiniMax 接口错误（code 1004）：cookie is missing, log in again"));
-        assert!(needs_console_session("MiniMax 接口错误（code 1004）：not login"));
-        assert!(needs_console_session("尚未获取 MiniMax 登录信息，请先登录 MiniMax 账号"));
-        // Key 无效 / 网络失败不该触发换通道
-        assert!(!needs_console_session("MiniMax 接口错误（code 1016）：invalid api key"));
-        assert!(!needs_console_session("配额请求失败：timeout"));
-        assert!(!needs_console_session("响应里没有编程套餐（general）额度"));
+    fn minimax_channel_follows_credential_mode() {
+        let mut source = QuotaSource {
+            provider_id: "minimax-wu".into(),
+            ..Default::default()
+        };
+        // 默认（沿用供应商 Key）走 Key 通道
+        assert_eq!(minimax_channel(&source), MinimaxChannel::Key);
+        source.credential = "custom".into();
+        assert_eq!(minimax_channel(&source), MinimaxChannel::Key);
+        // 登录 token 模式走控制台会话
+        source.credential = "accountToken".into();
+        assert_eq!(minimax_channel(&source), MinimaxChannel::Session);
+        // 通道选择与 provider id 无关：两个供应商各自按自己的模式走
+        source.provider_id = "minimax".into();
+        assert_eq!(minimax_channel(&source), MinimaxChannel::Session);
+    }
+
+    /// Key 通道的 1004 是「这把 Key 不行」，不是「请去登录控制台」——
+    /// 服务端那句 "cookie is missing, log in again" 是通用话术，照抄会把用户
+    /// 引去查一个根本没问题的登录态。
+    #[test]
+    fn key_channel_1004_is_reported_as_key_problem() {
+        let msg = minimax_key_error(1004, "cookie is missing, log in again");
+        assert!(msg.contains("该 Key 无效"), "Key 通道文案：{msg}");
+        assert!(!msg.contains("登录"), "Key 通道不该把用户引去登录控制台：{msg}");
+        // 其它码照旧
+        assert!(minimax_key_error(1016, "invalid api key").contains("1016"));
+    }
+
+    /// 配额源里填的地址常直接抄 models.yml 的 `baseUrl`（带 `/v1`），
+    /// 而 Key 端点自带 `/v1/api/...` 前缀——不去掉就拼出 `/v1/v1/api/...`（实测 404）。
+    #[test]
+    fn minimax_api_root_strips_trailing_v1() {
+        assert_eq!(minimax_api_root("", false), "https://api.minimaxi.com");
+        assert_eq!(minimax_api_root("", true), "https://api.minimax.io");
+        assert_eq!(
+            minimax_api_root("https://api.minimaxi.com/v1", false),
+            "https://api.minimaxi.com"
+        );
+        // 带尾斜杠也要归一
+        assert_eq!(
+            minimax_api_root("https://api.minimaxi.com/v1/", false),
+            "https://api.minimaxi.com"
+        );
+        // 自建网关：原样保留（它的端点形状由自己定）
+        assert_eq!(
+            minimax_api_root("https://relay.example.com", false),
+            "https://relay.example.com"
+        );
     }
 
     #[test]

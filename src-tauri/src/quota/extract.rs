@@ -199,6 +199,8 @@ mod tests {
             metrics,
             fetched_at: String::new(),
             error: String::new(),
+            account_profile: String::new(),
+            capture_template: String::new(),
         }
     }
 

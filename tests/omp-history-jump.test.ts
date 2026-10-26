@@ -19,7 +19,7 @@ import { createTranscriptState, type ChatMessage, type SessionTreeView } from '@
 
 setupMyUII18n(i18n)
 
-const PAIRS = 60 // 120 条消息 > 渲染窗口 WINDOW_SIZE(80)，逼出「先扩窗再滚」
+const PAIRS = 60 // 120 条消息 > 渲染窗口初值，逼出「先扩窗再滚」
 const BIG_PAIRS = 600 // 1200 条：真实长会话量级
 
 function userMessage(id: string, text: string): ChatMessage {

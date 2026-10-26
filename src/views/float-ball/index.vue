@@ -23,8 +23,11 @@ import type { QuotaDisplayMode } from '@/utils/quota'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { useGlobalStore } from '@/stores/modules/global'
 import { useWindowVisible } from '@/composables/useWindowVisible'
+import { useLocale } from '@/composables/useLocale'
 
 defineOptions({ name: 'FloatBall' })
+
+const { t } = useLocale()
 
 const settings = useOmpSettingsStore()
 const globalStore = useGlobalStore()
@@ -292,8 +295,8 @@ function onKeydown(event: KeyboardEvent): void {
       role="button"
       tabindex="0"
       :aria-pressed="pinned"
-      :aria-label="pinned ? '面板已固定：单击球收起，双击打开主界面' : '单击固定面板，双击打开主界面'"
-      :title="pinned ? '面板已固定：单击球收起，双击打开主界面' : '单击固定面板，双击打开主界面'"
+      :aria-label="pinned ? t('omp.floatBallPinnedHint') : t('omp.floatBallUnpinnedHint')"
+      :title="pinned ? t('omp.floatBallPinnedHint') : t('omp.floatBallUnpinnedHint')"
       @keydown="onKeydown"
       @mousedown="onMouseDown"
       @mouseenter="onMouseEnter"

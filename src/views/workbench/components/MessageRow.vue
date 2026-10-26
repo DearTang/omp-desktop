@@ -7,13 +7,14 @@
  * 拆成子组件后文本变更只重渲染所在行，其余行 props 引用未变、直接跳过。
  * 行内的思考折叠、计划卡片等状态也随之内聚为本行私有。
  */
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, MyIcon } from '@/components/MyUI'
+import { MyButton, MyIcon, MyTextArea, confirmDialog } from '@/components/MyUI'
 import AppImageViewer from '@/components/AppImageViewer.vue'
 import { formatTokenCount } from '@/utils/format'
 import { stripModeDirective, stripSkillExpansion } from '@/config/ompPrompts'
 import { formatDurationLong, isPlanMessage, type TurnSummary } from '@/services/omp/turn-stats'
+import type { PlanAnnotationDraft } from '@/services/omp/plan-annotations'
 import { useImageSrcs } from '@/composables/useImageSrcs'
 import type { ChatMessage } from '@/services/omp/transcript'
 import MessageMarkdown from './MessageMarkdown.vue'
@@ -50,10 +51,28 @@ const props = defineProps<{
   collapsedByDefault?: boolean
   /** 「只看对话」净屏：工具卡整段不渲染（对齐 omp Ctrl+O），思考/正文保留 */
   hideTools?: boolean
+  /**
+   * 本行的计划批注草稿（仅待确认的计划行有值）。
+   *
+   * 草稿真身在会话显示状态里（session-ui-state 的 planNotes），这里只读；
+   * 编辑经 plan-notes-change 回写——单向 prop 与 MessageMarkdown 的 force 同套路。
+   */
+  planNotes?: PlanAnnotationDraft | null
+  /**
+   * 是否支持计划批注。**手机端不传**：手机 ChatView 复用本组件但还没接批注链路，
+   * 默认 false 让两端的界面与现在完全一致，不会出现点了没反应的发按钮。
+   */
+  planAnnotatable?: boolean
 
 }>()
 
-const emit = defineEmits<{ 'plan-run': []; 'plan-adjust': []; 'open-file': [path: string] }>()
+const emit = defineEmits<{
+  'plan-run': []
+  'plan-adjust': []
+  'plan-annotate-send': []
+  'plan-notes-change': [draft: PlanAnnotationDraft | null]
+  'open-file': [path: string]
+}>()
 
 const { t } = useLocale()
 
@@ -123,6 +142,116 @@ const {
   previewIndex,
   openImagePreview,
 } = useImageSrcs(() => props.message.images)
+
+/* ---------- 计划批注（块级 + 全局） ----------
+ *
+ * 草稿真身在会话显示状态里（session-ui-state 的 planNotes），本组件只做编辑与展示：
+ * 每次改动整份 draft 回传（emit plan-notes-change），宿主用 writePlanNotes 落账。
+ * 不在这里持有副本——消息行会被复用到别的会话（history id 重名），本地副本会串稿。
+ */
+
+/**
+ * 是否进入计划批注态（块可点 + 批注区可见）。
+ *
+ * 三个条件缺一不可，`!busy` 也是其中一条：会话忙碌时计划正文正在被重写/重渲染，
+ * 此时点块会把批注绑到半截内容上；同一份判定同时驱动块锚点与批注区，
+ * 否则会出现「按钮在、点了没反应」。
+ */
+const planPending = computed(
+  () =>
+    props.planAnnotatable === true &&
+    !props.busy &&
+    isPlanMessage(props.message) &&
+    props.pendingPlanId === props.message.id,
+)
+
+/** 已写批注的块序号（高亮用；块序号是渲染期注入的位置序号，见 plan-annotations） */
+const notedBlocks = computed(() =>
+  Object.keys(props.planNotes?.blocks ?? {})
+    .map(Number)
+    .filter((n) => Number.isSafeInteger(n)),
+)
+
+/** 有内容的批注条数（空条目不算：点块后犹豫没写，不该计进「N 条批注」） */
+const planNoteCount = computed(() =>
+  Object.values(props.planNotes?.blocks ?? {}).filter((note) => note.note.trim()).length,
+)
+
+const globalNote = computed(() => props.planNotes?.global ?? '')
+
+/** 整份草稿的浅拷贝回传：宿主那边的 reactive 对象不能被本组件直接改（单向数据流） */
+function cloneDraft(): PlanAnnotationDraft {
+  const source = props.planNotes
+  return {
+    blocks: Object.fromEntries(
+      Object.entries(source?.blocks ?? {}).map(([key, note]) => [key, { ...note }]),
+    ),
+    global: source?.global ?? '',
+  }
+}
+
+function publish(draft: PlanAnnotationDraft): void {
+  emit('plan-notes-change', draft)
+}
+
+/**
+ * 点正文块 → 加一条批注（已存在则不动，只滚去聚焦）。
+ *
+ * 不自动聚焦新条目：点块的人此刻视线在正文，强行把焦点抢到卡片上会打断「边读边点」。
+ * 但宿主需要在插入后滚一下，否则新增条目掉在可视区外面（长计划下卡片在底部）。
+ *
+ * 块点击是**指针便利**，不是唯一入口：键盘用户走「调整计划」（聚焦输入框后打字），
+ * 那条路一直没有变。不给每块加 tabindex——一份计划几十个块，Tab 序列会烂掉，
+ * 而键盘可达的替代路径本来就在。
+ */
+function onBlockClick(block: number, excerpt: string): void {
+  const draft = cloneDraft()
+  if (!draft.blocks[String(block)]) draft.blocks[String(block)] = { block, excerpt, note: '' }
+  publish(draft)
+  void nextTick(() => noteInputs.get(block)?.focus())
+}
+
+const noteInputs = new Map<number, { focus: () => void }>()
+
+function setNoteInput(block: number, el: unknown): void {
+  if (el && typeof (el as { focus?: unknown }).focus === 'function') {
+    noteInputs.set(block, el as { focus: () => void })
+  } else {
+    noteInputs.delete(block)
+  }
+}
+
+function updateNote(block: number, note: string): void {
+  const draft = cloneDraft()
+  const key = String(block)
+  const existing = draft.blocks[key]
+  if (!existing) return
+  draft.blocks[key] = { ...existing, note }
+  publish(draft)
+}
+
+function updateGlobal(note: string): void {
+  const draft = cloneDraft()
+  draft.global = note
+  publish(draft)
+}
+
+function removeNote(block: number): void {
+  const draft = cloneDraft()
+  delete draft.blocks[String(block)]
+  publish(draft)
+}
+
+/** 清空：草稿清空 = 宿主删键（writePlanNotes 收到空 draft 会删），这里只需回传空草稿 */
+async function clearNotes(): Promise<void> {
+  const confirmed = await confirmDialog({
+    title: t('omp.planAnnotateClear'),
+    message: t('omp.planAnnotateClearConfirm'),
+    type: 'warning',
+  })
+  if (!confirmed) return
+  emit('plan-notes-change', null)
+}
 </script>
 
 <template>
@@ -175,6 +304,9 @@ const {
       :text="props.message.text"
       :debounce-ms="props.message.streaming ? 120 : 0"
       :streaming="props.message.streaming"
+      :annotatable="planPending"
+      :noted-blocks="notedBlocks"
+      @plan-block-click="onBlockClick"
     />
     <div v-if="props.message.tools.length && !props.hideTools" class="tool-list">
       <template v-for="segment in toolSegments" :key="segment.key">
@@ -212,6 +344,70 @@ const {
           {{ t('omp.planAdjust') }}
         </MyButton>
       </template>
+    </div>
+    <!-- 计划批注：点正文任一块写意见，攒在卡片里（本身就是预览），一键「按批注修订」发回。
+         不做浮动气泡：块旁边飘定位/翻转/失焦关闭/流式重排四类坑，而卡片与既有
+         「确认按钮放正文末尾」同思路——读完计划，手就落在卡片上。 -->
+    <div v-if="planPending" class="plan-annotate">
+      <div class="plan-annotate-head">
+        <span class="plan-annotate-title">
+          <MyIcon name="EditPen" class="plan-badge-icon" />
+          {{ planNoteCount ? t('omp.planNotesTitle', { n: planNoteCount }) : t('omp.planAnnotateHint') }}
+        </span>
+        <span class="plan-annotate-flex" />
+        <MyButton
+          v-if="planNoteCount || globalNote.trim()"
+          size="small"
+          variant="ghost"
+          :disabled="props.busy"
+          @click="clearNotes"
+        >
+          {{ t('omp.planAnnotateClear') }}
+        </MyButton>
+        <MyButton
+          size="small"
+          variant="primary"
+          :disabled="props.busy || (!planNoteCount && !globalNote.trim())"
+          @click="emit('plan-annotate-send')"
+        >
+          {{ t('omp.planAnnotateSend') }}
+        </MyButton>
+      </div>
+      <!-- 块级条目：按块序排列（新增的插在对应位置，与正文顺序一致，不按点击先后） -->
+      <div
+        v-for="note in Object.values(props.planNotes?.blocks ?? {}).sort((a, b) => a.block - b.block)"
+        :key="note.block"
+        class="plan-note"
+      >
+        <div class="plan-note-head">
+          <span class="plan-note-excerpt" :title="note.excerpt">{{ note.excerpt }}</span>
+          <button
+            type="button"
+            class="plan-note-remove"
+            :aria-label="t('omp.planNoteRemove')"
+            :title="t('omp.planNoteRemove')"
+            @click="removeNote(note.block)"
+          >
+            <MyIcon name="Close" />
+          </button>
+        </div>
+        <MyTextArea
+          :ref="(el: unknown) => setNoteInput(note.block, el)"
+          :model-value="note.note"
+          class="plan-note-input"
+          :autosize="{ minRows: 2, maxRows: 6 }"
+          :placeholder="t('omp.planNotePlaceholder')"
+          @update:model-value="(value: string) => updateNote(note.block, value)"
+        />
+      </div>
+      <!-- 全局意见：不针对某一段、属于整份计划的补充（对齐 plannotator 的 global comment） -->
+      <MyTextArea
+        :model-value="globalNote"
+        class="plan-note-input"
+        :autosize="{ minRows: 1, maxRows: 4 }"
+        :placeholder="t('omp.planNoteGlobalPlaceholder')"
+        @update:model-value="updateGlobal"
+      />
     </div>
   </div>
   <!-- 每问小结：该问题完成后的 token 消耗与耗时（进行中黄色实时计时，完成绿色） -->
@@ -371,6 +567,78 @@ const {
 
 .plan-badge-icon {
   font-size: 13px;
+}
+
+/* 计划批注区：卡片下方独立一块（计划正文动辄上百行，批注长期挂在末尾）。
+   与 .plan-card 同一族但整行铺开——条目是表单，不该再挤在胶囊里。 */
+.plan-annotate {
+  display: flex;
+  flex-direction: column;
+  gap: $space-2;
+  padding: $space-3;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-md;
+  background: var(--bg-elevated);
+}
+
+.plan-annotate-head {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+}
+
+.plan-annotate-title {
+  display: inline-flex;
+  align-items: center;
+  gap: $space-1;
+  min-width: 0;
+}
+
+.plan-annotate-flex {
+  flex: 1;
+}
+
+.plan-note {
+  display: flex;
+  flex-direction: column;
+  gap: $space-1;
+}
+
+.plan-note-head {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+}
+
+/* 摘录：单行省略，标题全文走 title 属性（长计划里摘录偶尔重复，靠悬停确认） */
+.plan-note-excerpt {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: $fs-xs;
+  color: var(--text-secondary);
+  border-left: 2px solid var(--accent);
+  padding-left: $space-2;
+}
+
+.plan-note-remove {
+  display: inline-flex;
+  padding: 2px;
+  border: none;
+  border-radius: $radius-sm;
+  background: transparent;
+  font-size: $fs-xs;
+  color: var(--text-disabled);
+  cursor: pointer;
+
+  &:hover {
+    color: var(--danger);
+    background: var(--bg-surface);
+  }
 }
 
 /* 思考过程：暗灰单行折叠（ZCode 式），正文等宽暗色 */

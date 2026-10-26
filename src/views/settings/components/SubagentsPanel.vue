@@ -6,11 +6,12 @@
  */
 import { computed, ref } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, MyIcon, confirmDialog, toast } from '@/components/MyUI'
+import { MyButton, MyIcon, MyToggle, confirmDialog, toast } from '@/components/MyUI'
 import type { SubagentEntry } from '@/api/omp/types'
 import { deleteSubagent, listCapabilities, saveSubagent, setSubagentEnabled } from '@/api/omp/commands'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { useWorkspaceScopedRefresh } from '@/composables/useWorkspaceScopedRefresh'
+import ExpertLibraryDialog from './ExpertLibraryDialog.vue'
 
 const { t } = useLocale()
 const settings = useOmpSettingsStore()
@@ -20,6 +21,8 @@ const loading = ref(false)
 const loadError = ref('')
 const keyword = ref('')
 const sourceFilter = ref<'all' | SubagentEntry['source']>('all')
+/** 专家角色库导入弹窗 */
+const libraryOpen = ref(false)
 
 const dialogVisible = ref(false)
 const editing = ref<SubagentEntry | null>(null)
@@ -46,6 +49,12 @@ const filtered = computed(() => {
 // 仅 user 目录的条目可编辑/删除：后端 save_subagent 只写用户目录、
 // find_agent_file 只搜用户目录，project 条目操作会静默失效（保存被项目同名遮蔽）或必然报错
 const fileBacked = (entry: SubagentEntry) => entry.source === 'user'
+
+/**
+ * 已占用名字的全集（不限来源）：项目级 `.omp/agents/<id>.md` 的优先级高于用户级，
+ * 撞上同名时写进去也会被遮蔽——这类名字一律按「已导入」跳过，不写没用的文件。
+ */
+const takenNames = computed(() => entries.value.map((entry) => entry.name))
 
 function sourceLabel(source: SubagentEntry['source']): string {
   if (source === 'project') return t('omp.capSourceProject')
@@ -161,7 +170,18 @@ async function remove(entry: SubagentEntry) {
         </el-input>
         <MyButton variant="secondary" size="small" :loading="loading" @click="refresh">{{ t('omp.capRefresh') }}</MyButton>
         <MyButton size="small" @click="openCreate">{{ t('omp.subagentNew') }}</MyButton>
+        <MyButton v-if="settings.expertLibraryEnabled" variant="secondary" size="small" @click="libraryOpen = true">
+          <template #prefix><MyIcon name="Download" /></template>
+          {{ t('omp.subagentImportLibrary') }}
+        </MyButton>
       </div>
+    </div>
+
+    <!-- 专家库功能门（默认关闭）：关掉只藏入口，服务与弹窗代码保留 -->
+    <div class="cap-feature-row">
+      <span class="cap-feature-label">{{ t('omp.expertLibraryFeatureToggle') }}</span>
+      <MyToggle v-model="settings.expertLibraryEnabled" :aria-label="t('omp.expertLibraryFeatureToggle')" />
+      <span class="cap-feature-hint">{{ t('omp.expertLibraryFeatureHint') }}</span>
     </div>
 
     <div v-if="sourceOptions.length > 1" class="cap-filters">
@@ -229,6 +249,9 @@ async function remove(entry: SubagentEntry) {
         <el-button type="primary" @click="confirmSave">{{ t('common.confirm') }}</el-button>
       </template>
     </el-dialog>
+
+    <!-- 专家角色库：装完刷新本列表，新条目就地可见（受功能开关控制，默认关闭） -->
+    <ExpertLibraryDialog v-if="settings.expertLibraryEnabled" v-model="libraryOpen" :installed-names="takenNames" @imported="refresh" />
   </div>
 </template>
 
@@ -245,6 +268,24 @@ async function remove(entry: SubagentEntry) {
   justify-content: space-between;
   gap: $space-3;
   flex-wrap: wrap;
+}
+
+/* 功能门行：标签 + 开关 + 说明，与列表区分开 */
+.cap-feature-row {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  flex-wrap: wrap;
+}
+
+.cap-feature-label {
+  font-size: $fs-sm;
+  color: var(--text-primary);
+}
+
+.cap-feature-hint {
+  font-size: $fs-xs;
+  color: var(--text-secondary);
 }
 
 .cap-head-main {

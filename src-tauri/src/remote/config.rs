@@ -13,7 +13,7 @@ use rand::{Rng, RngCore};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime};
 
-use crate::file_storage::atomic_write;
+use crate::file_storage::atomic_write_credential;
 
 fn settings_path<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
     app.path()
@@ -315,7 +315,10 @@ pub fn save<R: Runtime>(app: &AppHandle<R>, config: &RemoteConfig) -> Result<(),
             .map_err(|error| format!("创建配置目录失败：{error}"))?;
     }
     let bytes = serde_json::to_vec_pretty(config).map_err(|error| format!("序列化失败：{error}"))?;
-    atomic_write(&path, &bytes)
+    // 含注册码与设备密钥：落盘后收紧权限（Unix 0600）。
+    // 与 network-proxy.json / quota-sources.json 同一口径——这三个文件里存的都是
+    // 能直接当凭据用的东西，不能因为「顺手用了普通 atomic_write」就少一道。
+    atomic_write_credential(&path, &bytes)
 }
 
 #[cfg(test)]

@@ -67,13 +67,6 @@ impl SessionProcess {
         }))
     }
 
-    pub fn wait(&mut self) -> io::Result<SessionExit> {
-        let status = self.child.wait()?;
-        Ok(SessionExit {
-            code: status.code(),
-        })
-    }
-
     /// Windows 侧不提供：终止整棵会话树走 `SessionJob::terminate`（KILL_ON_JOB_CLOSE），
     /// 单杀根进程会留下仍在写盘的工具子进程。
     #[cfg(not(windows))]
@@ -92,7 +85,7 @@ pub struct SessionJob;
 
 #[cfg(windows)]
 impl SessionJob {
-    fn new() -> Result<Self, String> {
+    pub(crate) fn new() -> Result<Self, String> {
         let raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
         if raw.is_null() {
             return Err(format!("创建会话 Job 失败：{}", io::Error::last_os_error()));
@@ -127,10 +120,20 @@ impl SessionJob {
     /// 创建时就原子归组，只能 spawn 后补挂；omp 启动到补挂之间极短，且工具子进程
     /// 都在其后代链上，仍会被一并回收。
     fn attach(&self, child: &Child) -> io::Result<()> {
+        self.attach_handle(child.as_raw_handle())
+    }
+
+    /// 同 `attach`，但接受裸句柄：终端的 Child 来自 portable-pty，不是
+    /// `std::process::Child`，只暴露 `as_raw_handle()`。
+    #[cfg(windows)]
+    pub(crate) fn attach_handle(
+        &self,
+        handle: std::os::windows::io::RawHandle,
+    ) -> io::Result<()> {
         let ok = unsafe {
             AssignProcessToJobObject(
                 self.handle.as_raw_handle() as HANDLE,
-                child.as_raw_handle() as HANDLE,
+                handle as HANDLE,
             )
         };
         if ok == 0 {
@@ -140,7 +143,7 @@ impl SessionJob {
     }
 
     #[cfg(test)]
-    fn active_processes(&self) -> io::Result<u32> {
+    pub(crate) fn active_processes(&self) -> io::Result<u32> {
         let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
         let ok = unsafe {
             QueryInformationJobObject(
@@ -160,7 +163,7 @@ impl SessionJob {
 
 #[cfg(not(windows))]
 impl SessionJob {
-    fn new() -> Result<Self, String> {
+    pub(crate) fn new() -> Result<Self, String> {
         Ok(Self)
     }
 
@@ -398,6 +401,7 @@ fn validate_arg(arg: &str) -> Result<(), String> {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+    use crate::lock_util::lock;
     use std::env;
     use std::fs;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -467,7 +471,7 @@ mod tests {
     /// 共享同一份全局状态，并行跑会互相看到对方的值。取锁把它们串起来。
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|error| error.into_inner())
+        lock(&LOCK)
     }
 
     #[test]

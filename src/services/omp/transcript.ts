@@ -1562,10 +1562,25 @@ function assignPendingAsyncWork(
   status.hasPendingAsyncWork = invert ? !raw : raw
 }
 
-export function applyFrame(state: TranscriptState, frame: RawFrame): void {
-  const type = str(frame, 'type')
-  // 回合结束：无论有没有产出，都不再等待回应（没产出的失败原因由系统行给出）
-  if (type === 'agent_end') state.status.awaitingResponse = false
+/** agent 帧族的成员清单（applyFrame 按它分派） */
+const AGENT_FRAMES = new Set(['agent_start', 'agent_end'])
+/** message 帧族的成员清单（applyFrame 按它分派） */
+const MESSAGE_FRAMES = new Set(['message_start', 'message_update', 'message_end'])
+/** tool 帧族的成员清单（applyFrame 按它分派） */
+const TOOL_FRAMES = new Set(['tool_execution_start', 'tool_execution_update', 'tool_execution_end'])
+/** session 帧族的成员清单（applyFrame 按它分派） */
+const SESSION_FRAMES = new Set(['session_info_update', 'model_changed', 'thinking_level_changed', 'fast_mode_changed', 'available_commands_update'])
+/** engine 帧族的成员清单（applyFrame 按它分派） */
+const ENGINE_FRAMES = new Set(['auto_compaction_start', 'auto_compaction_end', 'auto_retry_start', 'auto_retry_end', 'retry_fallback_applied', 'retry_fallback_succeeded', 'command_output', 'prompt_result', 'session_settled', 'todo_auto_clear', 'notice', 'extension_error', 'ttsr_triggered', 'config_warnings_changed', 'advisor_yielded'])
+/** subagent 帧族的成员清单（applyFrame 按它分派） */
+const SUBAGENT_FRAMES = new Set(['subagent_lifecycle', 'subagent_progress', 'btw_record', 'btw_delta', 'goal_updated'])
+/** extension 帧族的成员清单（applyFrame 按它分派） */
+const EXTENSION_FRAMES = new Set(['extension_ui_request'])
+
+/**
+ * agent 帧族的处理分支：从 `applyFrame` 逐字搬来的若干 case。
+ */
+function applyAgentEventGroup(state: TranscriptState, frame: RawFrame, type: string): void {
   switch (type) {
     case 'agent_start': {
       state.status.streaming = true
@@ -1583,12 +1598,28 @@ export function applyFrame(state: TranscriptState, frame: RawFrame): void {
       if (bool(frame, 'isTerminal') !== false) state.status.streaming = false
       break
     }
+  }
+}
+
+/**
+ * message 帧族的处理分支：从 `applyFrame` 逐字搬来的若干 case。
+ */
+function applyMessageEventGroup(state: TranscriptState, frame: RawFrame, type: string): void {
+  switch (type) {
     case 'message_start':
     case 'message_update':
     case 'message_end': {
       applyMessageEvent(state, type, frame)
       break
     }
+  }
+}
+
+/**
+ * tool 帧族的处理分支：从 `applyFrame` 逐字搬来的若干 case。
+ */
+function applyToolEventGroup(state: TranscriptState, frame: RawFrame, type: string): void {
+  switch (type) {
     case 'tool_execution_start': {
       // RPC 契约键名是 toolCallId/toolName（id/name 是 SDK 事件流老键），两套都认
       const callId = str(frame, 'toolCallId', 'id')
@@ -1644,6 +1675,14 @@ export function applyFrame(state: TranscriptState, frame: RawFrame): void {
       }
       break
     }
+  }
+}
+
+/**
+ * session 帧族的处理分支：从 `applyFrame` 逐字搬来的若干 case。
+ */
+function applySessionEventGroup(state: TranscriptState, frame: RawFrame, type: string): void {
+  switch (type) {
     case 'session_info_update': {
       state.status.sessionId = str(frame, 'sessionId') || state.status.sessionId
       state.status.sessionName = str(frame, 'sessionName', 'title') || state.status.sessionName
@@ -1662,6 +1701,18 @@ export function applyFrame(state: TranscriptState, frame: RawFrame): void {
       state.status.fastMode = bool(frame, 'enabled', 'fastMode') ?? state.status.fastMode
       break
     }
+    case 'available_commands_update': {
+      applyCommands(state, list(frame, 'commands'))
+      break
+    }
+  }
+}
+
+/**
+ * engine 帧族的处理分支：从 `applyFrame` 逐字搬来的若干 case。
+ */
+function applyEngineEventGroup(state: TranscriptState, frame: RawFrame, type: string): void {
+  switch (type) {
     case 'auto_compaction_start': {
       pushSystem(state, i18n.global.t('omp.engineCompactRunning'))
       break
@@ -1757,10 +1808,6 @@ export function applyFrame(state: TranscriptState, frame: RawFrame): void {
       if (model) pushSystem(state, i18n.global.t('omp.retryFallbackSucceeded', { model }))
       break
     }
-    case 'available_commands_update': {
-      applyCommands(state, list(frame, 'commands'))
-      break
-    }
     case 'command_output': {
       // 内置斜杠命令的本地输出：不起 agent 回合，也没有 message_* 帧，只有这一路文本
       const text = str(frame, 'text', 'content', 'output', 'message')
@@ -1823,31 +1870,6 @@ export function applyFrame(state: TranscriptState, frame: RawFrame): void {
       pushSystem(state, `扩展错误：${state.lastError}`)
       break
     }
-    case 'subagent_lifecycle':
-    case 'subagent_progress': {
-      applySubagentFrame(state, frame)
-      break
-    }
-    case 'btw_record': {
-      // 每次生命周期变化推全量记录（末帧胜出），所以直接覆盖即可
-      const record = parseBtwRecord(field(frame, 'record'))
-      if (record) upsertBtwRecord(state, record)
-      break
-    }
-    case 'btw_delta': {
-      applyBtwDelta(state, str(frame, 'recordId'), str(frame, 'delta'))
-      break
-    }
-    case 'goal_updated': {
-      // 目标变更（宿主 goal 命令或 agent 自己的 goal 工具）。
-      // 帧同时带 goal 与 state（实测），但 state 在契约里是**可选**字段：缺它时退回
-      // 用顶层 goal 自己拼，否则一次「只有 goal」的帧会把活动目标静默清空。
-      state.goal = parseGoalState(field(frame, 'state')) ?? parseGoalState(frame)
-      break
-    }
-    // 行为可观测：四类低频「刚才为什么这样」事件，此前全部被白名单挡在引擎侧。
-    // 每类都渲染成一行系统提示——让用户能把「内容凭空重来」「配置没生效」
-    // 「多花了钱」这三件事与界面上真实发生的行为对上号。
     case 'ttsr_triggered': {
       // 时间旅行流规则命中：引擎中断当前流、按规则重发。没有这行，用户只看到
       // 同一段内容重来一遍，完全无从解释。
@@ -1885,6 +1907,44 @@ export function applyFrame(state: TranscriptState, frame: RawFrame): void {
       pushSystem(state, i18n.global.t('omp.advisorYielded'))
       break
     }
+  }
+}
+
+/**
+ * subagent 帧族的处理分支：从 `applyFrame` 逐字搬来的若干 case。
+ */
+function applySubagentEventGroup(state: TranscriptState, frame: RawFrame, type: string): void {
+  switch (type) {
+    case 'subagent_lifecycle':
+    case 'subagent_progress': {
+      applySubagentFrame(state, frame)
+      break
+    }
+    case 'btw_record': {
+      // 每次生命周期变化推全量记录（末帧胜出），所以直接覆盖即可
+      const record = parseBtwRecord(field(frame, 'record'))
+      if (record) upsertBtwRecord(state, record)
+      break
+    }
+    case 'btw_delta': {
+      applyBtwDelta(state, str(frame, 'recordId'), str(frame, 'delta'))
+      break
+    }
+    case 'goal_updated': {
+      // 目标变更（宿主 goal 命令或 agent 自己的 goal 工具）。
+      // 帧同时带 goal 与 state（实测），但 state 在契约里是**可选**字段：缺它时退回
+      // 用顶层 goal 自己拼，否则一次「只有 goal」的帧会把活动目标静默清空。
+      state.goal = parseGoalState(field(frame, 'state')) ?? parseGoalState(frame)
+      break
+    }
+  }
+}
+
+/**
+ * extension 帧族的处理分支：从 `applyFrame` 逐字搬来的若干 case。
+ */
+function applyExtensionEventGroup(state: TranscriptState, frame: RawFrame, type: string): void {
+  switch (type) {
     case 'extension_ui_request': {
       const method = str(frame, 'method')
       // setStatus / setWidget 是免交互的（omp 不等回复），但内容要留一份给界面渲染：
@@ -1902,9 +1962,29 @@ export function applyFrame(state: TranscriptState, frame: RawFrame): void {
       state.uiRequests.push(parseUiRequest(frame))
       break
     }
-    default:
-      break
   }
+}
+
+/**
+ * 应用一帧 omp RPC 事件到转录状态。
+ *
+ * 原来 34 个 case 挤在一个 340 行的 switch 里：新增帧类型时容易改错分支，
+ * 测试也难以穷举。这里按帧族分派到各自的 GROUP 函数，各族互不重叠。
+ * 分派表（*_FRAMES）与各函数体内的 case 必须一致——漏一边就是静默丢帧，
+ * 而静默丢帧在本文件里有前科（曾因缺 serde alias 丢过 session_open 帧）。
+ */
+export function applyFrame(state: TranscriptState, frame: RawFrame): void {
+  const type = str(frame, 'type')
+  // 回合结束：无论有没有产出，都不再等待回应（没产出的失败原因由系统行给出）
+  if (type === 'agent_end') state.status.awaitingResponse = false
+  if (AGENT_FRAMES.has(type)) return applyAgentEventGroup(state, frame, type)
+  if (MESSAGE_FRAMES.has(type)) return applyMessageEventGroup(state, frame, type)
+  if (TOOL_FRAMES.has(type)) return applyToolEventGroup(state, frame, type)
+  if (SESSION_FRAMES.has(type)) return applySessionEventGroup(state, frame, type)
+  if (SUBAGENT_FRAMES.has(type)) return applySubagentEventGroup(state, frame, type)
+  if (EXTENSION_FRAMES.has(type)) return applyExtensionEventGroup(state, frame, type)
+  if (ENGINE_FRAMES.has(type)) return applyEngineEventGroup(state, frame, type)
+  // 未识别的 type：保持原 default 分支的 no-op
 }
 
 /** 系统行监听（自动切换引擎等消费方注册）：pushSystem 时回调 */

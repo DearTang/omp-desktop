@@ -355,7 +355,11 @@ fn probe_script(profile: &LoginCaptureProfile) -> String {
         for (var s = 0; s < localStorage.length; s++) {{
           var sk = localStorage.key(s);
           var sv = localStorage.getItem(sk) || '';
-          diag.storage.push([sk, sv.length, sv.slice(0, 8)]);
+          // 只报键名与长度，**不报值片段**：
+          // 值的头 8 个字符对 API Key 来说可能就是有效凭据的一部分
+          // （如 `sk-proj-`、`AIzaSy`），而这份诊断会落进应用日志、
+          // 用户还会把它贴到 Issue 里。定位「凭据放在哪个键」不需要值。
+          diag.storage.push([sk, sv.length]);
         }}
         var craw = document.cookie.split(';');
         for (var q = 0; q < craw.length; q++) {{
@@ -378,27 +382,88 @@ fn probe_script(profile: &LoginCaptureProfile) -> String {
     )
 }
 
+/// 派生一条同模板的捕获档案：只换供应商标识，登录页与取回字段沿用模板。
+///
+/// 用途：同一家的第二个供应商（典型是第二个 MiniMax 账号）要用**自己的账号**
+/// 登录，但登录页地址与取回字段跟模板一模一样——复制一份即可，不必让用户
+/// 再手填一遍 JSON。凭据因此落在独立的 provider 键下，两个账号互不串味。
+///
+/// 纯函数：派生规则要能离线验证，「派生出来的档案字段对不对」不该靠跑一次看看。
+pub fn derive_profile(template: &LoginCaptureProfile, provider_id: &str) -> LoginCaptureProfile {
+    let id = provider_id.trim().to_string();
+    // 标题带上供应商标识：同一家第二个账号的档案若沿用模板标题，
+    // 登录抓取配置列表里两行长得一模一样，用户分不清自己在登哪个号。
+    let label = if template.label.trim().is_empty() {
+        id.clone()
+    } else {
+        format!("{}（{id}）", template.label.trim())
+    };
+    let window_title = if template.window_title.trim().is_empty() {
+        format!("登录 {id}")
+    } else {
+        format!("{} · {id}", template.window_title.trim())
+    };
+    LoginCaptureProfile {
+        provider_id: id,
+        label,
+        login_url: template.login_url.clone(),
+        token_keys: template.token_keys.clone(),
+        detect_jwt: template.detect_jwt,
+        min_length: template.min_length,
+        window_title,
+    }
+}
+
 /// 打开登录窗口并开始轮询（按档案渲染扫描脚本）。抓到候选后：取第一个落盘、
 /// 广播 `auth://token-captured`（只带元信息）、关窗。
+///
+/// `template_provider_id`：目标供应商还没有档案时，以它的档案为模板派生一条
+/// （同一家第二个账号走这条路）。留空则只认已存在的档案。
 #[tauri::command]
 pub async fn open_login_capture(
     app: tauri::AppHandle,
     provider_id: String,
+    template_provider_id: Option<String>,
 ) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || open_and_watch(app, provider_id))
-        .await
-        .map_err(|error| format!("登录窗口任务异常：{error}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        open_and_watch(app, provider_id, template_provider_id)
+    })
+    .await
+    .map_err(|error| format!("登录窗口任务异常：{error}"))?
 }
 
-fn open_and_watch(app: tauri::AppHandle, provider_id: String) -> Result<(), String> {
+fn open_and_watch(
+    app: tauri::AppHandle,
+    provider_id: String,
+    template_provider_id: Option<String>,
+) -> Result<(), String> {
     use tauri::{WebviewUrl, WebviewWindowBuilder};
 
-    let profiles = load_profiles(&app)?;
-    let profile = profiles
+    let mut profiles = load_profiles(&app)?;
+    let profile = match profiles
         .iter()
         .find(|item| item.provider_id.trim() == provider_id.trim())
         .cloned()
-        .ok_or_else(|| format!("没有该供应商的捕获档案：{provider_id}"))?;
+    {
+        Some(profile) => profile,
+        None => {
+            // 没有档案：按模板派生一条并落盘（凭据要写进独立 provider 键）
+            let template_id = template_provider_id.unwrap_or_default();
+            let template = profiles
+                .iter()
+                .find(|item| item.provider_id.trim() == template_id.trim())
+                .cloned()
+                .ok_or_else(|| format!("没有该供应商的捕获档案：{provider_id}"))?;
+            let derived = derive_profile(&template, &provider_id);
+            profiles.push(derived.clone());
+            save_profiles(&app, &profiles)?;
+            log::info!(
+                "已按模板 {template_id} 派生捕获档案：{}",
+                derived.provider_id
+            );
+            derived
+        }
+    };
     let login_url: tauri::Url = profile
         .login_url
         .trim()
@@ -479,8 +544,15 @@ fn open_and_watch(app: tauri::AppHandle, provider_id: String) -> Result<(), Stri
             // 顺序即优先级：MiniMax 的请求全打网关域，网关那把会话才是有效的，
             // 放最前——免得档案域名（.com，登录前就被重定向走）里的旧 Cookie
             // 抢先命中，抓到一把对网关无效的会话。
+            // 判据是**档案要抓的字段名**（含 `_token`）而不是供应商标识：
+            // 同一家第二个账号的档案是派生出来的，provider id 与模板不同，
+            // 按 id 判会漏掉网关域，抓不到 host-only 的会话 Cookie。
             let mut urls = Vec::new();
-            if watcher_profile.provider_id == MINIMAX_PROFILE_ID {
+            if watcher_profile
+                .token_keys
+                .iter()
+                .any(|key| key.trim() == KEY_MINIMAX_SESSION_COOKIE)
+            {
                 if let Ok(gateway) = tauri::Url::parse(crate::quota::minimax_reset::GATEWAY_ORIGIN) {
                     urls.push(gateway);
                 }
@@ -973,6 +1045,31 @@ mod tests {
         let (again, changed) = merge_missing_builtin_profiles(merged.clone());
         assert!(!changed, "补齐后不该反复要求回写");
         assert_eq!(merged.len(), again.len());
+    }
+
+    /// 同一家第二个账号：以内置档案为模板派生一条，只换 provider 标识。
+    /// 字段（登录页、要抓的 Cookie 名、探测设置）必须原样继承——少一个就抓不到
+    /// 那把会话 Cookie，界面表现为「登录成功了但一直说未登录」。
+    #[test]
+    fn derive_profile_keeps_template_fields_and_swaps_id() {
+        let template = builtin_profiles()
+            .into_iter()
+            .find(|profile| profile.provider_id == MINIMAX_PROFILE_ID)
+            .expect("内置档案应含 minimax");
+        let derived = derive_profile(&template, " minimax-wu ");
+        assert_eq!(derived.provider_id, "minimax-wu", "id 要去空白");
+        assert_eq!(derived.login_url, template.login_url);
+        assert_eq!(derived.token_keys, template.token_keys);
+        assert_eq!(derived.detect_jwt, template.detect_jwt);
+        assert_eq!(derived.min_length, template.min_length);
+        // 派生档案仍要能命中网关域（判据是字段名含 _token，不是 provider id）
+        assert!(derived
+            .token_keys
+            .iter()
+            .any(|key| key == KEY_MINIMAX_SESSION_COOKIE));
+        // 标题要能区分两个账号：同一家两个档案长得一样时用户不知道在登哪个
+        assert!(derived.label.contains("minimax-wu"), "标签：{}", derived.label);
+        assert!(derived.window_title.contains("minimax-wu"), "标题：{}", derived.window_title);
     }
 
     #[test]

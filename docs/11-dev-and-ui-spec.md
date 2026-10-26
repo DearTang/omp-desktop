@@ -218,6 +218,7 @@ ToolsPanel / MarketplaceSourcesDialog / PluginDetailDialog / PluginsPanel）
 | `rpc-client.ts` | `OmpSession`：回合 / 审批 / 模式 / 模型 | 会话能力都从这里发 |
 | `session-registry.ts` | 会话注册表（存活 / 忙碌 / 等待输入 / 计划未读） | 侧栏、面板、HUD 共用同一份状态 |
 | `markdown.ts` | Markdown 渲染（markdown-it + DOMPurify） | 正文渲染唯一入口 |
+| `plan-annotations.ts` | 计划批注：块序号注入 + 回发反馈拼装 | 纯函数；注入只在组件侧做，不进 `markdown.ts` 的渲染缓存 |
 | `model-catalog.ts` / `model-caps.ts` | 模型目录 / 能力位 | 模型相关先查这里 |
 | `thinking-levels.ts` | 思考等级（按模型可用档位） | 等级下拉数据源 |
 | `auto-switch.ts` / `auto-retry.ts` | 自动切模型 / 自动重试 | 规则执行在服务层，UI 只读状态 |

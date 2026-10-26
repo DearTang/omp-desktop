@@ -14,6 +14,7 @@ import { MyButton, MyDialog, MyEmpty, MyIcon, confirmDialog, toast } from '@/com
 import { listOmpModels } from '@/api/omp/commands'
 import type { OmpCatalogModel } from '@/api/omp/types'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
+import { filterDisabledSelectors } from '@/config/ompProviders'
 import { useOmpAutoswitchStore, type AutoSwitchRule, type AutoSwitchRuleKind, type AutoSwitchTrigger } from '@/stores/modules/omp-autoswitch'
 import { runRuleNow } from '@/services/omp/auto-switch'
 import { formatDateTime } from '@/utils/format'
@@ -56,7 +57,11 @@ const weekdayLabels = computed(() => [
   { value: 7, label: t('omp.autoSwitchDay7') },
 ])
 
-/** 模型选择器选项：自定义供应商 + omp 目录（provider/id 选择器，与默认模型口径一致） */
+/**
+ * 模型选择器选项：自定义供应商 + omp 目录（provider/id 选择器，与默认模型口径一致）。
+ * 被禁用的供应商剔除（模型管理里的启用开关）：禁用后不再出现在候选里，
+ * 但已保存的规则照常按原值执行，不动用户既有配置。
+ */
 const modelOptions = computed(() => {
   const options: Array<{ value: string; label: string }> = []
   for (const provider of settings.providers) {
@@ -68,7 +73,9 @@ const modelOptions = computed(() => {
     options.push({ value: model.selector, label: `${model.selector}${model.name && model.name !== model.id ? ` · ${model.name}` : ''}` })
   }
   const seen = new Set<string>()
-  return options.filter((option) => (seen.has(option.value) ? false : (seen.add(option.value), true)))
+  const unique = options.filter((option) => (seen.has(option.value) ? false : (seen.add(option.value), true)))
+  const allowed = new Set(filterDisabledSelectors(unique.map((option) => option.value), settings.disabledProviders))
+  return unique.filter((option) => allowed.has(option.value))
 })
 
 function describeRule(rule: AutoSwitchRule): string {

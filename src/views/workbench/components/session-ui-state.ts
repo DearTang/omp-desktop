@@ -10,6 +10,7 @@
  * 与草稿快照同一理由。显示状态刻意不落盘：进程回收后重开，默认收起才是合理起点。
  */
 import { computed, reactive, type ComputedRef } from 'vue'
+import type { PlanAnnotationDraft } from '@/services/omp/plan-annotations'
 
 /**
  * 详情副窗口的 tab：子智能体目录 / 终端输出。
@@ -55,6 +56,14 @@ export interface SessionUiState {
   forceExpanded: boolean | null
   /** 「只看对话」净屏：工具卡整段不渲染，只留思考与正文（对齐 omp Ctrl+O） */
   proseOnly: boolean
+  /**
+   * 计划批注草稿：计划消息 id → 逐块批注 + 全局意见。
+   *
+   * 放在这里而不是组件内 ref：工作台是单实例 + 切 activeSession，组件内 ref 会
+   * 跨会话串稿；这里顺带白拿 closeTask → discardSessionUi 的回收（与草稿、队列同点）。
+   * 不落盘：批注是「这一版计划还没确认」的临时态，重启后计划本身也在消息流里等着。
+   */
+  planNotes: Record<string, PlanAnnotationDraft>
 }
 
 const MAX_SESSION_UI = 20
@@ -79,6 +88,7 @@ function defaults(): SessionUiState {
     historyViewMode: 'list',
     forceExpanded: null,
     proseOnly: false,
+    planNotes: {},
   }
 }
 

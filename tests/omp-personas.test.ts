@@ -2,18 +2,24 @@
  * 人格库：
  * - 条目 CRUD、启停、选中态的边界（停用/不存在/删除 → 取消选中）；
  * - 注入文本合成：无选中不注入、选中带头注入、正文压成单行（Windows 参数禁换行）；
+ * - **按会话归属**：各会话各记各的，删/停人格时引用一并清掉；
+ * - 悬空选中 id 的自愈（不落盘、读回即失效）；
  * - 市场宽解析：坏字段跳过、缺 promptFile 跳过、双语名回落。
  */
 import { beforeEach, describe, expect, it } from 'vitest'
 import {
   activePersona,
   composePersonaPrompt,
+  composePersonaPromptFor,
   createPersona,
   listPersonas,
   removePersona,
   resetPersonasForTest,
+  resolveSessionPersona,
   selectPersona,
+  sessionPersona,
   setPersonaEnabled,
+  setSessionPersona,
   updatePersona,
 } from '@/stores/modules/omp-personas'
 import { parsePersonaMarket, stripFrontmatter } from '@/services/omp/persona-market'
@@ -97,6 +103,115 @@ describe('注入文本合成', () => {
     expect(composePersonaPrompt('en').startsWith('The following is your role definition')).toBe(true)
     // 异常语言值回落中文
     expect(composePersonaPrompt(undefined).startsWith('以下是你在这个会话中的角色定义')).toBe(true)
+  })
+
+  it('按条合成：无人格传 null 得空串（会话态没人格时不该注入）', () => {
+    expect(composePersonaPromptFor(null, 'zh')).toBe('')
+    const item = createPersona('甲', '正文')!
+    expect(composePersonaPromptFor(item, 'zh')).toContain('正文')
+  })
+})
+
+describe('人格按会话归属', () => {
+  it('各会话各记各的：A 会话选的不会出现在 B 会话', () => {
+    const a = createPersona('甲', '正文甲')!
+    const b = createPersona('乙', '正文乙')!
+    setSessionPersona('s-1', a.id)
+    expect(sessionPersona('s-1')?.id).toBe(a.id)
+    expect(sessionPersona('s-2')).toBeNull()
+
+    setSessionPersona('s-2', b.id)
+    expect(sessionPersona('s-1')?.id).toBe(a.id)
+    expect(sessionPersona('s-2')?.id).toBe(b.id)
+  })
+
+  it('作用域入口：有会话 id 改该会话，没给改全局默认', () => {
+    const a = createPersona('甲', '正文甲')!
+    const b = createPersona('乙', '正文乙')!
+
+    // 会话作用域
+    setSessionPersona('s-1', a.id)
+    expect(sessionPersona('s-1')?.id).toBe(a.id)
+    expect(activePersona()).toBeNull()
+
+    // 全局作用域（欢迎态 chip）
+    selectPersona(b.id)
+    expect(activePersona()?.id).toBe(b.id)
+    // 全局默认不写进任何会话：各会话各记各的
+    expect(sessionPersona('s-1')?.id).toBe(a.id)
+  })
+
+  it('会话记录不回落到全局默认（记录缺失就是没人格）', () => {
+    const b = createPersona('乙', '正文乙')!
+    selectPersona(b.id)
+    // 没有记录的会话：显示无人格，不是全局默认
+    expect(sessionPersona('s-unknown')).toBeNull()
+  })
+
+  it('建会话时取全局默认并冻结进该会话的记录', () => {
+    const b = createPersona('乙', '正文乙')!
+    selectPersona(b.id)
+    // 建会话那一刻取全局默认
+    expect(resolveSessionPersona('s-1')?.id).toBe(b.id)
+    // 之后改全局默认，这个会话不动（各记各的）
+    const c = createPersona('丙', '正文丙')!
+    selectPersona(c.id)
+    expect(sessionPersona('s-1')?.id).toBe(b.id)
+    expect(resolveSessionPersona('s-1')?.id).toBe(b.id)
+    // 新会话才吃到新的全局默认
+    expect(resolveSessionPersona('s-2')?.id).toBe(c.id)
+  })
+
+  it('删除人格会清掉所有会话对它的引用（不留下悬空 id）', () => {
+    const a = createPersona('甲', '正文甲')!
+    setSessionPersona('s-1', a.id)
+    setSessionPersona('s-2', a.id)
+    removePersona(a.id)
+    expect(sessionPersona('s-1')).toBeNull()
+    expect(sessionPersona('s-2')).toBeNull()
+  })
+
+  it('停用人格同样清掉会话引用（停用 = 不可用）', () => {
+    const a = createPersona('甲', '正文甲')!
+    setSessionPersona('s-1', a.id)
+    setPersonaEnabled(a.id, false)
+    expect(sessionPersona('s-1')).toBeNull()
+  })
+
+  it('引用不存在的 id 视为取消（不留悬空记录）', () => {
+    const a = createPersona('甲', '正文甲')!
+    setSessionPersona('s-1', a.id)
+    setSessionPersona('s-1', 'p-not-exist')
+    expect(sessionPersona('s-1')).toBeNull()
+  })
+})
+
+describe('悬空选中 id 的自愈', () => {
+  it('落盘前清掉指向不存在条目的选中 id（存量脏数据不复活）', () => {
+    const a = createPersona('甲', '正文')!
+    selectPersona(a.id)
+    // 模拟另一处改动让选中项消失：直接改存储形状再触发一次写入
+    localStorage.setItem(
+      'ompdesktop-personas',
+      JSON.stringify({ personas: [], activeId: a.id, personaBySession: {} }),
+    )
+    // 任何一次写入都会先自愈
+    selectPersona('')
+    const stored = JSON.parse(localStorage.getItem('ompdesktop-personas') ?? '{}')
+    expect(stored.activeId).toBe('')
+  })
+
+  it('存储里指向不存在条目的 activeId 读回即失效', () => {
+    localStorage.setItem(
+      'ompdesktop-personas',
+      JSON.stringify({ personas: [], activeId: 'p-gone', personaBySession: {} }),
+    )
+    // 模块已初始化过，这里验证的是「写路径不复活它」：再写一次后存储里的值必须合法
+    const a = createPersona('甲', '正文')!
+    selectPersona(a.id)
+    const stored = JSON.parse(localStorage.getItem('ompdesktop-personas') ?? '{}')
+    expect(stored.activeId).toBe(a.id)
+    expect(stored.personas).toHaveLength(1)
   })
 })
 

@@ -6,26 +6,39 @@
  * 人格是「选一次然后忘掉」——多数会话根本不该碰它，一个收起的 chip 比常驻下拉安静。
  * popover 里给搜索 + 全量列表 + 管理入口，够用即止。
  *
+ * **按作用域**：`sessionId` 给了就只改这个会话的人格（各会话各记各的，
+ * 不会因为在 A 会话选了人格就让 B 会话也显示它）；没给（欢迎态）改全局默认
+ * ——全局默认是「下一个新会话按它起步」的设置，与任何已建会话无关。
+ *
  * 只对新会话生效：omp 的 system prompt 进程内不可变，切换后必须新开/恢复会话。
- * 所以 chip 上带「下个会话生效」的提示，不让用户以为点了就换人。
+ * 所以 chip 上带「只对新会话生效」的提示，不让用户以为点了就换人。
  */
 import { computed, ref } from 'vue'
 import { useLocale } from '@/composables/useLocale'
 import { MyButton, MyIcon, MyInput, MyPopover } from '@/components/MyUI'
-import { activePersona, listPersonas, selectPersona, type Persona } from '@/stores/modules/omp-personas'
+import {
+  activePersona,
+  listPersonas,
+  selectPersona,
+  sessionPersona,
+  setSessionPersona,
+  type Persona,
+} from '@/stores/modules/omp-personas'
 
 const { t } = useLocale()
 
 const props = defineProps<{
   /** 管理模式入口：跳设置页人格库（由宿主给，组件不认路由） */
   onManage?: () => void
+  /** 本会话 id（空 = 欢迎态，改全局默认） */
+  sessionId?: string
 }>()
 
 const open = ref(false)
 const keyword = ref('')
 
 const personas = computed(() => listPersonas().filter((item) => item.enabled))
-const active = computed(() => activePersona())
+const active = computed(() => (props.sessionId ? sessionPersona(props.sessionId) : activePersona()))
 
 const filtered = computed(() => {
   const query = keyword.value.trim().toLowerCase()
@@ -39,12 +52,14 @@ const filtered = computed(() => {
 const chipLabel = computed(() => active.value?.name ?? t('omp.personaNone'))
 
 function pick(item: Persona): void {
-  selectPersona(item.id)
+  if (props.sessionId) setSessionPersona(props.sessionId, item.id)
+  else selectPersona(item.id)
   open.value = false
 }
 
 function clear(): void {
-  selectPersona('')
+  if (props.sessionId) setSessionPersona(props.sessionId, '')
+  else selectPersona('')
   open.value = false
 }
 

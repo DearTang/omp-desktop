@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::file_storage::{atomic_write, backup_before_write};
+use crate::lock_util::lock;
 
 /// 单条原始记录正文上限（字符）
 const MAX_TEXT_CHARS: usize = 300;
@@ -55,9 +56,7 @@ static STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn lock_store() -> std::sync::MutexGuard<'static, ()> {
     // 中毒的锁照样放行：前一个写者 panic 不该让演化功能永久不可用
-    STORE_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    lock(&STORE_LOCK)
 }
 
 /* ------------------------------------------------------------------ *

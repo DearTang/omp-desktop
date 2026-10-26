@@ -175,22 +175,3 @@ export function startVersionCheck(): void {
   window.addEventListener('online', checkAfterResume)
   scheduleChecks(true)
 }
-
-export function stopVersionCheck(): void {
-  if (!started) return
-  started = false
-  clearScheduledChecks()
-  if (requestTimeout) clearTimeout(requestTimeout)
-  requestTimeout = null
-  activeRequest?.abort()
-  activeRequest = null
-  checkInFlight = false
-  document.removeEventListener('visibilitychange', checkAfterResume)
-  window.removeEventListener('online', checkAfterResume)
-  if (notificationInstance) {
-    notificationCloseMode = 'reload'
-    notificationInstance.close()
-  }
-  notificationOpen = false
-  notificationInstance = null
-}

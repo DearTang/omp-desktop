@@ -6,7 +6,10 @@
  * 输入框是 6 位纯数字，超过长度自动提交，避免多敲一次回车。
  */
 import { computed, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { remote } from '../store'
+
+const { t } = useI18n()
 
 const code = ref('')
 const submitting = ref(false)
@@ -43,14 +46,14 @@ function submit(): void {
 <template>
   <div class="code-view">
     <div v-if="locked" class="panel">
-      <p class="panel-title">远程已停止</p>
-      <p class="panel-body">{{ remote.auth.message || '验证码错误次数过多，桌面端已关闭远程控制。' }}</p>
-      <p class="panel-hint">如需继续，请回到电脑端重新开启并生成新的二维码。</p>
+      <p class="panel-title">{{ t('mobile.code.remoteStopped') }}</p>
+      <p class="panel-body">{{ remote.auth.message || t('mobile.code.lockedDetail') }}</p>
+      <p class="panel-hint">{{ t('mobile.code.lockedHint') }}</p>
     </div>
 
     <div v-else class="panel">
-      <p class="panel-title">输入验证码</p>
-      <p class="panel-body">为确认是本人操作，请在电脑上查看 6 位数字验证码。</p>
+      <p class="panel-title">{{ t('mobile.code.enterCode') }}</p>
+      <p class="panel-body">{{ t('mobile.code.enterCodeHint') }}</p>
 
       <input
         class="code-input"
@@ -60,13 +63,13 @@ function submit(): void {
         autocomplete="one-time-code"
         maxlength="6"
         placeholder="······"
-        :aria-label="'6 位数字验证码'"
+        :aria-label="t('mobile.code.inputLabel')"
         @input="onInput"
         @keyup.enter="submit"
       />
 
       <p v-if="errorText" class="panel-error">
-        {{ errorText }}<template v-if="remote.auth.attemptsLeft > 0">，还可尝试 {{ remote.auth.attemptsLeft }} 次</template>
+        {{ errorText }}<template v-if="remote.auth.attemptsLeft > 0">{{ t('mobile.code.attemptsLeft', { n: remote.auth.attemptsLeft }) }}</template>
       </p>
 
       <button
@@ -75,12 +78,10 @@ function submit(): void {
         :disabled="code.length !== 6 || submitting"
         @click="submit"
       >
-        {{ submitting ? '验证中…' : '确认' }}
+        {{ submitting ? t('mobile.code.verifying') : t('mobile.code.confirm') }}
       </button>
 
-      <p class="panel-hint">
-        连续输错 3 次将自动停止远程控制，并在电脑上弹出提醒。
-      </p>
+      <p class="panel-hint">{{ t('mobile.code.lockoutHint') }}</p>
     </div>
   </div>
 </template>

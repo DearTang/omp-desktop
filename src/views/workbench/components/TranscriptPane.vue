@@ -10,6 +10,7 @@ import { MyButton, MyIcon, MyPopover, MyResultState, MyTag, MyTooltip, confirmDi
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { openHtmlExport, openInApp } from '@/api/omp/commands'
 import type { OmpSession } from '@/services/omp/rpc-client'
+import type { PlanAnnotationDraft } from '@/services/omp/plan-annotations'
 import { hasLiveWork } from '@/services/omp/session-registry'
 import { computeContextFill, CONTEXT_ALERT_PERCENT } from '@/services/omp/context-fill'
 import { formatRelativeTime, formatTokenCount } from '@/utils/format'
@@ -47,6 +48,10 @@ const emit = defineEmits<{
   close: []
   'plan-run': []
   'plan-adjust': []
+  /** 计划批注草稿变更（null = 清空）；宿主写回会话显示状态 */
+  'plan-notes-change': [planId: string, draft: PlanAnnotationDraft | null]
+  /** 「按批注修订」：宿主拼反馈正文并下发 */
+  'plan-annotate-send': [planId: string]
   'open-subagents': []
   /** 历史问题面板创建了新分支：文本回填输入栏（由 index.vue 处理） */
   branched: [text: string]
@@ -159,15 +164,36 @@ const messageRows = computed(() => {
 
 /* ---------- 渲染窗口化：只渲染 N 条 ----------
  * 长会话（历史一次最多 1600 条）全量渲染代价随条数线性走：打开瞬间上千次
- * markdown 解析、数万 DOM 节点。默认只渲染最近 WINDOW_SIZE 条，向上翻时
+ * markdown 解析、数万 DOM 节点。默认只渲染最近若干条，向上翻时
  * 「加载更早」按页补（保持滚动位置）。
  *
  * 窗口是**带偏移的切片**而不是「末尾 N 条」：跳到靠前的问题时要把目标挪进
  * 窗口，而不是把「目标到末尾」整段渲染出来——长会话里那是上千行，markdown
  * 解析与代码高亮会把主线程堵死，而 scrollIntoView 排在渲染之后的 nextTick 里，
- * 表现就是「点了问题没反应」。 */
-const WINDOW_SIZE = 80
-const renderCount = ref(WINDOW_SIZE)
+ * 表现就是「点了问题没反应」。
+ *
+ * 窗口大小按**容器高度**自适应：一条消息的高度随内容变化很大（工具卡几十行、
+ * 纯文本一两行），固定 80 条在窄窗口下溢出一屏、在宽窗口下又填不满。
+ * 估算是「按最小行高算能放几行 + 余量」——宁可多渲染几条（多渲染只是浪费，
+ * 少渲染会让用户看到空白），也不能少到装不满视口。 */
+const WINDOW_MIN = 40
+const WINDOW_MAX = 400
+/** 估算一条消息的最小高度（px）：纯文本行 + 内边距 */
+const ROW_MIN_HEIGHT = 48
+/** 一屏的行数余量：多渲染这些行，避免容器高度变化时立刻露出空白 */
+const WINDOW_ROWS_SLACK = 1.5
+
+/** 容器高度（px）；未挂载时为 0，由 WINDOW_MIN 兜底 */
+const viewportHeight = ref(0)
+
+/** 窗口条数：按容器高度估算，并夹在 [WINDOW_MIN, WINDOW_MAX] */
+const windowSize = computed(() => {
+  if (viewportHeight.value <= 0) return WINDOW_MIN
+  const rows = Math.ceil((viewportHeight.value * WINDOW_ROWS_SLACK) / ROW_MIN_HEIGHT)
+  return Math.min(WINDOW_MAX, Math.max(WINDOW_MIN, rows))
+})
+
+const renderCount = ref(WINDOW_MIN)
 /** 窗口起点：null = 贴着末尾（跟随新消息）；定位到历史位置时为具体下标 */
 const windowStart = ref<number | null>(null)
 
@@ -189,9 +215,10 @@ function loadEarlier(): void {
   const el = containerRef.value
   // 前插内容会撑高 scrollHeight：记下「距底距离」，渲染后还原，视口不跳
   const bottomDistance = el ? el.scrollHeight - el.scrollTop : 0
-  renderCount.value += WINDOW_SIZE
+  const step = windowSize.value
+  renderCount.value += step
   // 已定位到历史位置时窗口要同步上移，否则新补出来的更早消息落在窗口外
-  if (windowStart.value !== null) windowStart.value = Math.max(0, windowStart.value - WINDOW_SIZE)
+  if (windowStart.value !== null) windowStart.value = Math.max(0, windowStart.value - step)
   void nextTick(() => {
     if (el) el.scrollTop = el.scrollHeight - bottomDistance
   })
@@ -201,7 +228,7 @@ function loadEarlier(): void {
 // 切会话不是「用户往上翻」，新会话应当直接停在最新行。
 // 主动滚一次而不是等 ResizeObserver：新旧会话渲染窗口高度恰好相同时 RO 不会触发。
 watch(() => props.session, () => {
-  renderCount.value = WINDOW_SIZE
+  renderCount.value = windowSize.value
   windowStart.value = null
   pinned.value = true
   lastScrollTop = 0
@@ -419,6 +446,8 @@ let statusBarObserver: ResizeObserver | null = null
  */
 const contentRef = ref<HTMLElement>()
 let resizeObserver: ResizeObserver | null = null
+/** 容器（视口）高度观察者：渲染窗口按它自适应 */
+let viewportObserver: ResizeObserver | null = null
 
 /** 距底小于此像素仍算贴底（滚轮一格约 100px，48 足够宽容） */
 const PIN_GAP = 48
@@ -451,6 +480,17 @@ onMounted(() => {
     if (pinned.value) scrollToBottom()
   })
   if (contentRef.value) resizeObserver.observe(contentRef.value)
+  // 容器高度变了，渲染窗口要跟着调（否则窄窗口溢出、宽窗口填不满）。
+  // 与 contentObserver 分开：content 的高度是内容撑出来的，容器高度才是视口。
+  viewportObserver = new ResizeObserver(() => {
+    const el = containerRef.value
+    if (!el) return
+    viewportHeight.value = el.clientHeight
+  })
+  if (containerRef.value) {
+    viewportObserver.observe(containerRef.value)
+    viewportHeight.value = containerRef.value.clientHeight
+  }
   statusBarObserver = new ResizeObserver(() => {
     void adjustStatusHide()
   })
@@ -458,9 +498,17 @@ onMounted(() => {
   void adjustStatusHide()
 })
 
+// 视口变高时把窗口补到新的估算值：否则拉高窗口后下半屏是空白。
+// 视口变矮**不**缩窗口——已渲染的内容留着，缩窗口会让滚动位置跳。
+watch(windowSize, (size) => {
+  if (size > renderCount.value) renderCount.value = size
+})
+
 onBeforeUnmount(() => {
   resizeObserver?.disconnect()
   resizeObserver = null
+  viewportObserver?.disconnect()
+  viewportObserver = null
   statusBarObserver?.disconnect()
   statusBarObserver = null
 })
@@ -537,7 +585,7 @@ function jumpToMessage(messageId: string): void {
   if (index >= 0) {
     const start = windowStartIndex.value
     if (index < start || index >= start + renderCount.value) {
-      windowStart.value = Math.max(0, index - Math.floor(WINDOW_SIZE / 3))
+      windowStart.value = Math.max(0, index - Math.floor(windowSize.value / 3))
     }
   }
   // 同步置位：smooth 动画途中会有几十个 scroll 事件，落点若贴着底部会被
@@ -1214,7 +1262,7 @@ watch(
         </div>
       <!-- 窗口化：窗口外还有更早的消息时，顶部给「加载更早」入口 -->
       <button v-if="hiddenCount > 0" type="button" class="load-earlier" @click="loadEarlier">
-        {{ t('omp.loadEarlier', { n: Math.min(hiddenCount, WINDOW_SIZE) }) }}
+        {{ t('omp.loadEarlier', { n: Math.min(hiddenCount, windowSize) }) }}
       </button>
       <!-- 行渲染在 MessageRow 内完成：流式分片只重渲染所在行，不再全列表 diff。
            key 必须带会话身份：历史消息 id 由 mergeHistoryPage 合成 `hist-<序号>`，
@@ -1231,9 +1279,13 @@ watch(
         :force-expanded="forceExpanded"
         :collapsed-by-default="row.collapsedByDefault"
         :hide-tools="sessionUi.proseOnly"
+        :plan-notes="sessionUi.planNotes[row.message.id] ?? null"
+        plan-annotatable
 
         @plan-run="emit('plan-run')"
         @plan-adjust="emit('plan-adjust')"
+        @plan-notes-change="(draft: PlanAnnotationDraft | null) => emit('plan-notes-change', row.message.id, draft)"
+        @plan-annotate-send="emit('plan-annotate-send', row.message.id)"
         @open-file="(path: string) => emit('open-file', path)"
 
       />

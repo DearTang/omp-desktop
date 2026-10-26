@@ -26,6 +26,11 @@ const props = defineProps<{
   /** 后台进程存活（左侧小点绿/灰） */
   alive: boolean
   /**
+   * 保活中（用户显式标记「别自动回收我」）。存活 + 保活时左侧小点转黄——
+   * 语义是「进程在，而且不会被空闲超时 / 存活上限收走」。
+   */
+  keepAlive?: boolean
+  /**
    * 会话卡在等用户应答（路径护栏授权、OAuth 登录等 UI 请求）。
    * 与 alive / runState 都不同：那两个描述「进程 / 上次执行」，这一个描述
    * 「**现在轮到你**」——行会加底色与指针图标把它顶出来。
@@ -66,7 +71,12 @@ const emit = defineEmits<{
 const showProject = computed(() => Boolean(props.projectName))
 const runSemantics = computed(() => taskRunStateSemantics(props.runState))
 const aliveStatusStyle = computed(() => ({
-  '--status-color': props.alive ? 'var(--success)' : 'var(--text-tertiary)',
+  // 保活只在进程存活时有意义（未运行时仍走灰点：标了保活也没进程可保护）
+  '--status-color': !props.alive
+    ? 'var(--text-tertiary)'
+    : props.keepAlive
+      ? 'var(--warning)'
+      : 'var(--success)',
 }))
 </script>
 
@@ -92,8 +102,12 @@ const aliveStatusStyle = computed(() => ({
         :aria-pressed="selectable ? selected : undefined"
         @click="selectable ? emit('select') : emit('open')"
       >
-        <!-- 左侧：进程是否在后台存活（绿点=运行中，灰点=未运行），悬停确认 -->
-        <MyTooltip v-if="!selectable" :content="alive ? t('omp.sessionRunning') : t('omp.sessionStopped')" placement="right">
+        <!-- 左侧：进程是否在后台存活（绿点=运行中，黄点=运行中且保活，灰点=未运行），悬停确认 -->
+        <MyTooltip
+          v-if="!selectable"
+          :content="keepAlive && alive ? t('omp.sessionKeepAliveTip') : alive ? t('omp.sessionRunning') : t('omp.sessionStopped')"
+          placement="right"
+        >
           <span class="wb-status-hit">
             <span class="wb-status" :class="{ 'is-pulse': alive }" :style="aliveStatusStyle" />
           </span>
@@ -341,9 +355,11 @@ const aliveStatusStyle = computed(() => ({
   align-self: stretch;
 }
 
-/* 左侧状态点：success = 后台进程存活，neutral = 未运行。
+/* 左侧状态点：success = 后台进程存活，warning = 存活且保活，neutral = 未运行。
    空心环而非实心：右侧结果点也是 6px 实心圆，而运行态改用 --success(绿) 后
    两侧会同为绿色。靠「空心 / 实心」区分进程在不在，比颜色更不易误读。
+   保活用 --warning 黄：与右侧「跑完待看」的实心黄点靠空心/实心 + 左右位置区分，
+   悬停文案同时改成保活说明（颜色之外的第二条线索）。
    存活时挂 .is-pulse 呼吸（v1.8.0 曾移除，见 styles/utilities.scss 的动效词汇表）：
    6px 的点缩放幅度只能到 0.82，再小环就糊成一团；主信号其实是那 0.35 的不透明度。 */
 .wb-status {

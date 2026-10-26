@@ -210,13 +210,18 @@ async function refreshMarket(): Promise<void> {
   await loadMarket(marketChannel.value)
 }
 
-/** 导入入口：团队走团队导入（人格 + 成员子智能体），单人走原路径 */
+/**
+ * 导入入口：团队走团队导入（人格 + 成员子智能体），单人走原路径。
+ *
+ * 导入**不自动选中**：选中即生效到全局默认（下一个新会话、定时任务、工作流），
+ * 而用户此刻只是在「往人格库里加一条」。自动选中会让刚导入的人格立刻出现在
+ * 所有界面——正是「明明我没选却到处显示」的来源。要用在哪就在哪选。
+ */
 async function importExpert(expert: MarketExpert): Promise<void> {
   importingId.value = expert.id
   try {
     if (expert.expertType === 'team') {
       const result = await importTeamFromMarket(marketChannel.value, expert)
-      selectPersona(result.personaId)
       const failed = result.failedMembers.length
       toast(
         failed
@@ -226,8 +231,7 @@ async function importExpert(expert: MarketExpert): Promise<void> {
       )
       return
     }
-    const { id } = await importPersonaFromMarket(marketChannel.value, expert)
-    selectPersona(id)
+    await importPersonaFromMarket(marketChannel.value, expert)
     toast(t('omp.personaImported', { name: expert.name }), { type: 'success' })
   } catch (error) {
     toast(t('common.actionFailed', { reason: error instanceof Error ? error.message : String(error) }), { type: 'error' })
