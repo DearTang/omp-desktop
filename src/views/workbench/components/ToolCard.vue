@@ -203,10 +203,12 @@ const askPairs = computed<AskPair[] | null>(() => {
       ? entry.selectedOptions.filter((item): item is string => typeof item === 'string')
       : []
     const custom = typeof entry.customInput === 'string' ? entry.customInput : undefined
-    const id = typeof entry.id === 'string' ? entry.id : typeof entry.question === 'string' ? entry.question : ''
+    const idFromQuestion = typeof entry.question === 'string' ? entry.question : ''
+    const id = typeof entry.id === 'string' ? entry.id : idFromQuestion
     if (id) answers.set(id, { selected, custom })
   }
-  const answerList = Array.isArray(result?.answers) ? result?.answers : Array.isArray(result?.results) ? result?.results : []
+  const answersField = Array.isArray(result?.answers) ? result.answers : null
+  const answerList = answersField ?? (Array.isArray(result?.results) ? result.results : [])
   for (const entry of answerList) {
     if (entry && typeof entry === 'object' && !Array.isArray(entry)) collect(entry as Record<string, unknown>)
   }

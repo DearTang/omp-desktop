@@ -72,8 +72,13 @@ const usedW = computed(() => metricPercent(rings.value[1] ?? null))
  * store 只做载荷尚未到达前的初值。
  */
 const displayMode = computed<QuotaDisplayMode>(() => broadcast.value?.displayMode ?? settings.quotaDisplayMode)
-const ring5 = computed(() => (used5.value == null ? null : displayMode.value === 'remaining' ? 100 - used5.value : used5.value))
-const ringW = computed(() => (usedW.value == null ? null : displayMode.value === 'remaining' ? 100 - usedW.value : usedW.value))
+/** 展示口径换算：无数据为 null；remaining 口径下取补数（越满 = 剩得越多） */
+const ringOf = (used: number | null): number | null => {
+  if (used == null) return null
+  return displayMode.value === 'remaining' ? 100 - used : used
+}
+const ring5 = computed(() => ringOf(used5.value))
+const ringW = computed(() => ringOf(usedW.value))
 
 const unlisten: Array<() => void> = []
 let disposed = false

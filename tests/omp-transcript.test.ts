@@ -107,6 +107,23 @@ describe('omp transcript 归并', () => {
     expect(tool.endedAt).toBeGreaterThan(0)
   })
 
+  // toolTerminalStatus 的优先级契约：success（老键）> isError（RPC 契约）> status 文本
+  it('工具终态按 success > isError > status 优先级判定', () => {
+    const state = createTranscriptState()
+    applyFrame(state, frame('message_start', { message: { id: 'a1', role: 'assistant' } }))
+    applyFrame(state, frame('tool_execution_start', { id: 't1', name: 'read', args: {}, messageId: 'a1' }))
+    applyFrame(state, frame('tool_execution_end', { id: 't1', success: false, isError: false, status: 'success' }))
+    expect(state.messages[0].tools[0].status).toBe('error')
+
+    applyFrame(state, frame('tool_execution_start', { id: 't2', name: 'read', args: {}, messageId: 'a1' }))
+    applyFrame(state, frame('tool_execution_end', { id: 't2', isError: true, status: 'success' }))
+    expect(state.messages[0].tools[1].status).toBe('error')
+
+    applyFrame(state, frame('tool_execution_start', { id: 't3', name: 'read', args: {}, messageId: 'a1' }))
+    applyFrame(state, frame('tool_execution_end', { id: 't3' }))
+    expect(state.messages[0].tools[2].status).toBe('unknown')
+  })
+
   // 实测 v18 会话文件（2026-10-16T15-07-51…jsonl）：工具结果是独立 message 帧，
   // role=toolResult + toolCallId + content=[{type:'text'}]（单条实测 11253 字符）。
   // 此前 role 归一化把它并进 assistant → 工具输出整段摊进会话正文（与工具卡重复）。

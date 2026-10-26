@@ -1616,6 +1616,21 @@ function applyMessageEventGroup(state: TranscriptState, frame: RawFrame, type: s
 }
 
 /**
+ * 工具终态：成功标志两套（success 老协议 / isError RPC 契约取反），
+ * 都缺失时按 status 文本判，兜底 unknown。
+ */
+function toolTerminalStatus(
+  successFlag: boolean | undefined,
+  errorFlag: boolean | undefined,
+  statusText: string | undefined,
+): 'success' | 'error' | 'unknown' {
+  if (successFlag !== undefined) return successFlag ? 'success' : 'error'
+  if (errorFlag !== undefined) return errorFlag ? 'error' : 'success'
+  if (statusText === 'error' || statusText === 'success') return statusText
+  return 'unknown'
+}
+
+/**
  * tool 帧族的处理分支：从 `applyFrame` 逐字搬来的若干 case。
  */
 function applyToolEventGroup(state: TranscriptState, frame: RawFrame, type: string): void {
@@ -1662,12 +1677,11 @@ function applyToolEventGroup(state: TranscriptState, frame: RawFrame, type: stri
   // 图片部分单独收（read/inspect_image 读图、bash 提取终端图形、generate_image 生成图）
   const images = toolResultImages(result)
         if (images.length) tool.images = images
-        // 成功标志两套：success（老）/ isError（RPC 契约，取反）
-        const successFlag = bool(frame, 'success')
-        const errorFlag = bool(frame, 'isError')
-        const success = successFlag !== undefined ? successFlag : errorFlag !== undefined ? !errorFlag : undefined
-        const statusText = str(frame, 'status')
-        tool.status = success !== undefined ? (success ? 'success' : 'error') : statusText === 'error' ? 'error' : statusText === 'success' ? 'success' : 'unknown'
+        tool.status = toolTerminalStatus(
+          bool(frame, 'success'),
+          bool(frame, 'isError'),
+          str(frame, 'status'),
+        )
         tool.durationMs = num(frame, 'durationMs', 'duration_ms', 'duration')
         // 结束时刻（客户端时钟）：轮计时证据之一（被打断的轮里它常晚于最后一条消息的 completedAt）
         tool.endedAt = Date.now()

@@ -767,10 +767,7 @@ pub(crate) fn stop_agent_process(registry: &AgentRegistry, tab_id: &str) -> bool
 /// runtime 控制记录丢失时，仍按保留前缀清理某次 run 遗留的 actor。
 pub(crate) fn stop_workflow_actors_for_run(registry: &AgentRegistry, run_id: &str) -> Vec<String> {
     let prefix = format!("{WORKFLOW_ACTOR_PREFIX}{run_id}:");
-    let actor_ids: Vec<String> = registry
-        .0
-        .lock()
-        .unwrap()
+    let actor_ids: Vec<String> = lock(&registry.0)
         .keys()
         .filter(|tab_id| tab_id.starts_with(&prefix))
         .cloned()
