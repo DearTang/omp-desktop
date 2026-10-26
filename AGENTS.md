@@ -27,7 +27,9 @@
 - 自进化链路（会话扫描 → 候选 → 人工确认 → 写 `AGENTS.evolved.md`）：`docs/agent-evolution.md`。
 - **开发前设计质疑闸门 / 设计红线单一权威**：`docs/12-design-review.md`
   （命中触发清单必须先停下问，不得直接实现）。
-- **发布 / 打包**：见 `docs/packing.md`（触发词、确认门、令牌位置、完整步骤）。
+- **发布 / 打包**：见 `docs/packing.md`（触发词、令牌位置、完整步骤）。执行体在 skill
+  `myTools-packageTauri`（`~/.omp/agent/skills/`）：机械步骤由脚本跑、可续跑、构建失败
+  自动重试；agent 只负责写暂存区条目与判断失败原因。`/omp-pack` 走完整流程。
 
 
 <!-- omp-pack:staging-rule -->

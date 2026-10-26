@@ -16,6 +16,14 @@ import type { Ref } from 'vue'
 const GAP = 8
 /** 「更多」按钮自身占宽：28px 按钮 + 一个 gap */
 const MORE_WIDTH = 36
+/** 展开判定额外余量：收纳态下 cached 组宽与重挂后的实测宽存在测量差（el-select
+ *  初挂宽度、图标字体等），无余量时两条判定可交替成立，collapsed 每拍翻转一次 */
+const EXPAND_MARGIN = 8
+/** 翻转熔断：窗口期内超过该次数即锁定当前态，直到行宽实质变化（用户改窗口）才解锁。
+ *  正常使用一辈子碰不到；碰到了就是测量口径又出了岔子——锁定比振荡重挂便宜得多
+ *  （每次翻转都是一整组 tooltip/下拉的卸载与重挂，实测可达每秒上千次挂载） */
+const FLIP_STORM_WINDOW_MS = 1000
+const FLIP_STORM_LIMIT = 4
 
 /** 子项自然宽度求和：弹性占位（grow>0）吸收剩余空间，不计入需求 */
 function naturalWidth(row: HTMLElement): number {
@@ -41,6 +49,9 @@ export function useCollapsibleRow(options: {
   const collapsed = ref(false)
   let groupWidth = 0
   let observer: ResizeObserver | null = null
+  let flipTimes: number[] = []
+  let stormLocked = false
+  let lastFree = 0
 
   function measure(): void {
     const row = rowRef()
@@ -49,13 +60,41 @@ export function useCollapsibleRow(options: {
     if (widths.length) groupWidth = widths.reduce((sum, width) => sum + width, 0) + GAP * (widths.length - 1)
     const free = row.clientWidth
     if (free <= 0) return
+    // 行宽真实变化（用户调整窗口/面板）才解除熔断：签名每秒都在变（运行计时），
+    // 拿它解锁会让熔断变成「每秒放行 N 次翻转」的慢性振荡。
+    if (stormLocked && lastFree > 0 && Math.abs(free - lastFree) >= 4) {
+      stormLocked = false
+      flipTimes = []
+    }
+    lastFree = free
     const needed = naturalWidth(row)
     if (!collapsed.value) {
-      if (needed > free + 1) collapsed.value = true
+      if (needed > free + 1) {
+        if (!tryFlip(true)) return
+      }
       return
     }
-    // 行内已含「更多」按钮：放回次要组时要把它换掉
-    if (needed - MORE_WIDTH + groupWidth <= free) collapsed.value = false
+    // 行内已含「更多」按钮：放回次要组时要把它换掉。额外要求一段余量——
+    // cached 组宽是收纳前测的，重挂回来后实测宽常有几像素出入，不留余量
+    // 会出现「展开即又判定收纳」的翻转振荡。
+    if (needed - MORE_WIDTH + groupWidth + EXPAND_MARGIN <= free) {
+      void tryFlip(false)
+    }
+  }
+
+  /** 带熔断的翻转：窗口期内翻转过频则锁定当前态，直到行宽实质变化才解锁 */
+  function tryFlip(next: boolean): boolean {
+    if (stormLocked) return false
+    if (next === collapsed.value) return false
+    const now = Date.now()
+    flipTimes = flipTimes.filter((t) => now - t < FLIP_STORM_WINDOW_MS)
+    if (flipTimes.length >= FLIP_STORM_LIMIT) {
+      stormLocked = true
+      return false
+    }
+    flipTimes.push(now)
+    collapsed.value = next
+    return true
   }
 
   onMounted(() => {
@@ -71,9 +110,9 @@ export function useCollapsibleRow(options: {
     observer = null
   })
   watch(signature, () => void nextTick(measure))
-
-  // 收纳切换后重测一次：收起时行内需求变小，展开条件用最新读数判定（不会来回抖）
-  watch(collapsed, () => void nextTick(measure))
+  // 不再 watch(collapsed) 回测：翻转本身会改行内 DOM，测出的数值与展开态口径
+  // 不一致，历史上曾借这条边沿把翻转级联成每秒上千次的整组重挂（v1.65.0 冻结）。
+  // 展开的再评估交给下一拍签名变化（运行指示每秒重测）或行宽变化（RO）。
 
   return { collapsed, measure }
 }
