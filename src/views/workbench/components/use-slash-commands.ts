@@ -155,9 +155,10 @@ export function useSlashCommands(
   )
 
   /**
-   * 最近一次接受补全后的光标位置。宿主在 accept / handleKeydown 之后读它并写回
-   * textarea（v-model 回写是异步的，必须等 nextTick，所以位置由本 composable 记账，
-   * 而不是让宿主从 DOM 反推）。null = 没有待处理的位置。
+   * 程序改写草稿后应写回的光标位置（接受补全、顿号自动纠正都会重写整段草稿）。
+   * 宿主在 accept / handleKeydown 之后读它并写回 textarea（v-model 回写是异步的，
+   * 必须等 nextTick，所以位置由本 composable 记账，而不是让宿主从 DOM 反推）。
+   * null = 没有待处理的位置。
    */
   const caretAfterAccept = ref<number | null>(null)
 
@@ -173,11 +174,23 @@ export function useSlashCommands(
     },
   )
 
-  /** 中文输入法下首字符「、」是「/」的高频误触：立即纠正，让补全照常唤起（仅首字符，不影响正文里的顿号） */
+  /**
+   * 中文输入法下首字符「、」是「/」的高频误触：立即纠正，让补全照常唤起（仅首字符，不影响正文里的顿号）。
+   *
+   * 纠正是**程序改写**整段草稿：ElInput 换掉 textarea 的原生值时光标必然落到末尾
+   * （它的 useCursor 只绑 input 元素，textarea 走不到恢复分支）。不记账光标位置的话，
+   * 「先写内容、再回到开头补 /」会变成光标跳到末尾 + token 变成「/内容」查无命中、
+   * 菜单当场收起——先写好正文再补命令，这条路径必须留住光标。
+   *
+   * 只认「行首刚敲下一个字符」（previous 就是插入前的草稿，长度只差 1）：粘贴、
+   * 快照恢复、优化回填都是程序写稿，它们的首字符可能本来就是顿号，光标不能挪。
+   */
   watch(
     draft,
-    (text) => {
-      if (text.startsWith('、')) draft.value = `/${text.slice(1)}`
+    (text, previous) => {
+      if (!text.startsWith('、')) return
+      draft.value = `/${text.slice(1)}`
+      if (text.slice(1) === previous) caretAfterAccept.value = 1
     },
     { flush: 'sync', immediate: true },
   )

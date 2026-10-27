@@ -190,4 +190,33 @@ describe('斜杠补全以光标为锚点', () => {
     state.accept(0)
     expect(draft.value).toBe('/compact ')
   })
+
+  /**
+   * 回归：中文输入法在行首把「/」打成「、」，纠正是**程序改写整段草稿**，
+   * 换掉 textarea 原生值时光标必然落到末尾。此前不记账光标位置，于是
+   * 「先写内容、再回开头补 /」变成光标跳末尾 + token 变成「/内容」查无命中、菜单收起。
+   */
+  it('顿号误触纠正后把光标留在命令之后，补全语境不丢', () => {
+    const draft = ref('内容')
+    const cursor = ref<number | null>(0)
+    const state = useSlashCommands(draft, commands, cursor)
+
+    // 模拟行首插入一个字符：草稿从「内容」变成「、内容」
+    draft.value = '、内容'
+    expect(draft.value).toBe('/内容')
+    expect(state.caretAfterAccept.value).toBe(1)
+
+    // 宿主写回光标后，token 就是「/」，菜单照常列出全部命令
+    cursor.value = 1
+    expect(state.visible.value).toBe(true)
+    expect(state.matches.value.map((item) => item.name)).toEqual(['compact', 'skill:alpha'])
+  })
+
+  it('程序写稿（粘贴整段以顿号开头）只纠正字符，不抢光标', () => {
+    const draft = ref('')
+    const state = useSlashCommands(draft, commands, ref<number | null>(0))
+    draft.value = '、整段粘贴的内容'
+    expect(draft.value).toBe('/整段粘贴的内容')
+    expect(state.caretAfterAccept.value).toBeNull()
+  })
 })
