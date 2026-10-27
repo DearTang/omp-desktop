@@ -1472,6 +1472,7 @@ export default {
     providerConvert: '转为自定义',
     providerConverted: '已带出「{name}」的 {n} 个模型：补全接口地址与 API Key 后保存即可增删改',
     providerRemoveLocal: '移除（本地隐藏，可恢复）',
+    providerRemoveLocalConfirm: '确定从列表移除「{name}」吗？它由 omp 内置目录提供，配置不会被删除；移除后可在列表底部「恢复全部」找回。',
     providerHidden: '已移除「{name}」（可恢复）',
     providerHiddenCount: '已移除 {n} 个',
     providerRestoreAll: '恢复全部',

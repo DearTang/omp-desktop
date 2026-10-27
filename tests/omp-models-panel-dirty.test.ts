@@ -67,12 +67,17 @@ vi.mock('@/views/settings/components/ProviderLoginDialog.vue', async () => {
 })
 
 /** 确认框由用例决定用户动作（真实 MessageBox 在 happy-dom 里点不动） */
-const { confirmActionMock } = vi.hoisted(() => ({
+const { confirmActionMock, confirmMock } = vi.hoisted(() => ({
   confirmActionMock: vi.fn<(options: unknown) => Promise<'confirm' | 'cancel' | 'close'>>(),
+  confirmMock: vi.fn<(options: unknown) => Promise<boolean>>(),
 }))
 vi.mock('@/components/MyUI', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/components/MyUI')>()
-  return { ...actual, confirmDialogAction: (options: unknown) => confirmActionMock(options) }
+  return {
+    ...actual,
+    confirmDialogAction: (options: unknown) => confirmActionMock(options),
+    confirmDialog: (options: unknown) => confirmMock(options),
+  }
 })
 
 setupMyUII18n(i18n)
@@ -161,6 +166,7 @@ beforeEach(() => {
   vi.mocked(commands.openrouterCatalogStatus).mockReset()
   vi.mocked(refreshAllSessionModels).mockReset()
   confirmActionMock.mockReset()
+  confirmMock.mockReset()
 
   vi.mocked(commands.readModelsConfig).mockResolvedValue({
     path: 'C:\\Users\\you\\.omp\\agent\\models.yml',
@@ -301,42 +307,42 @@ describe('模型管理面板 · 未保存改动判定', () => {
 })
 
 /**
+ * 给某个供应商开一条启用的配额源。
+ * 必须传组件实际用的那个 pinia：面板挂载时自带一份，另起一份的话
+ * 组件读到的 sources 永远是空的，星星与量杯会一直置灰。
+ */
+function enableQuotaFor(pinia: ReturnType<typeof createPinia>, providerIds: string[]): void {
+  useQuotaStore(pinia).sources = providerIds.map((providerId) => ({
+    providerId,
+    providerName: providerId,
+    enabled: true,
+    preset: 'generic-http',
+    international: false,
+    credential: 'providerKey',
+    customCredential: '',
+    baseUrl: '',
+    request: {
+      method: 'GET',
+      url: '',
+      headers: {},
+      authHeader: 'bearer',
+      body: '',
+      timeoutSec: 10,
+      planName: [],
+      accountLabel: [],
+      metrics: [],
+    },
+    extraVars: {},
+  }))
+}
+
+/**
  * 默认配额供应商：模型管理左栏每张供应商卡片上的星标。
  * 只有已开启配额查询的供应商可点亮——没开配额的设了也不会出现在球/面板里。
  */
 describe('模型管理面板 · 默认供应商星标', () => {
   /** 卡片上的星标按钮（按卡片顺序） */
   const stars = (wrapper: VueWrapper) => wrapper.findAll('.provider-card .pc-action.primary')
-
-  /**
-   * 给某个供应商开一条启用的配额源。
-   * 必须传组件实际用的那个 pinia：面板挂载时自带一份，另起一份的话
-   * 组件读到的 sources 永远是空的，星星会一直置灰。
-   */
-  function enableQuotaFor(pinia: ReturnType<typeof createPinia>, providerIds: string[]): void {
-    useQuotaStore(pinia).sources = providerIds.map((providerId) => ({
-      providerId,
-      providerName: providerId,
-      enabled: true,
-      preset: 'generic-http',
-      international: false,
-      credential: 'providerKey',
-      customCredential: '',
-      baseUrl: '',
-      request: {
-        method: 'GET',
-        url: '',
-        headers: {},
-        authHeader: 'bearer',
-        body: '',
-        timeoutSec: 10,
-        planName: [],
-        accountLabel: [],
-        metrics: [],
-      },
-      extraVars: {},
-    }))
-  }
 
   it('未开启配额的供应商星标置灰且点击只提示，不写入默认值', async () => {
     const { wrapper, pinia } = await mountPanel()
@@ -401,5 +407,115 @@ describe('模型管理面板 · 默认供应商星标', () => {
     expect(stars(wrapper)[0]!.attributes('aria-current')).toBe('true')
     expect(stars(wrapper)[1]!.attributes('aria-current')).toBeUndefined()
     expect(stars(wrapper)[1]!.attributes('aria-disabled')).toBe('true')
+  })
+})
+
+/**
+ * 供应商卡片右侧图标区：
+ * 上排只有默认供应商星标，下排是量杯（用量查询）+ 启用开关 + 删除，全靠右。
+ */
+describe('模型管理面板 · 卡片图标区', () => {
+  /** 量杯按钮（按卡片顺序） */
+  const cups = (wrapper: VueWrapper) => wrapper.findAll('.provider-card .pc-action.quota')
+
+  it('上排只有星标，下排是量杯 + 开关 + 删除', async () => {
+    const { wrapper } = await mountPanel()
+
+    // 上排容器里只有星标一枚（按卡片取第一张：三张卡片各有一个上排容器）
+    const tops = wrapper.findAll('.provider-card .pc-actions-top')
+    expect(tops).toHaveLength(3)
+    expect(tops[0]!.findAll('.pc-action')).toHaveLength(1)
+    expect(tops[0]!.find('.pc-action.primary').exists()).toBe(true)
+
+    // 下排三枚，顺序固定：量杯 → 开关 → 删除
+    const actions = tops[0]!.element.parentElement!.querySelectorAll('.pc-actions .pc-action')
+    expect(actions).toHaveLength(3)
+    expect(actions[0]!.classList.contains('quota')).toBe(true)
+    expect(actions[1]!.classList.contains('power')).toBe(true)
+    expect(actions[2]!.classList.contains('danger')).toBe(true)
+  })
+
+  it('量杯分两态：开启高亮、未开启置灰', async () => {
+    const { wrapper, pinia } = await mountPanel()
+    expect(cups(wrapper)[0]!.classes()).not.toContain('is-on')
+
+    enableQuotaFor(pinia, ['wu-gateway'])
+    await flushAsync()
+
+    expect(cups(wrapper)[0]!.classes()).toContain('is-on')
+    expect(cups(wrapper)[1]!.classes()).not.toContain('is-on')
+  })
+
+  it('点量杯打开的是这家供应商的配额管理对话框', async () => {
+    const { wrapper } = await mountPanel()
+
+    await cups(wrapper)[1]!.trigger('click')
+    await flushAsync()
+
+    // 对话框 Teleport 到 body，从 document 取标题；
+    // 第二张卡片的供应商是「智谱」——打开的必须是它，不是当前选中的第一家
+    const dialogs = [...document.body.querySelectorAll<HTMLElement>('.el-dialog')]
+    const dialog = dialogs[dialogs.length - 1]!
+    expect(dialog.textContent).toContain(i18n.global.t('omp.quotaDialogTitle', { name: '智谱' }))
+  })
+
+  it('「配额」文字徽标不再出现（改由量杯两态表达）', async () => {
+    const { wrapper, pinia } = await mountPanel()
+    enableQuotaFor(pinia, ['wu-gateway'])
+    await flushAsync()
+
+    expect(wrapper.find('.provider-card .quota-badge').exists()).toBe(false)
+    expect(
+      wrapper.findAll('.provider-card .pc-badge').some((badge) => badge.text().trim() === '配额'),
+    ).toBe(false)
+  })
+})
+
+/**
+ * 删除是常显的破坏性按钮：两条路（自定义真删 / 内置本地隐藏）都必须先弹确认，
+ * 否则「点一下就没了」。
+ */
+describe('模型管理面板 · 删除二次确认', () => {
+  it('内置供应商移除前先确认；取消则卡片仍在列表里', async () => {
+    const { wrapper, pinia } = await mountPanel()
+    const settings = useOmpSettingsStore(pinia)
+
+    // 末张是内置目录 openai
+    const del = cards(wrapper)[2]!.find('.pc-action.danger')
+    confirmMock.mockResolvedValue(false)
+    await del.trigger('click')
+    await flushAsync()
+
+    expect(confirmMock).toHaveBeenCalledTimes(1)
+    const options = confirmMock.mock.calls[0]![0] as { message: string }
+    expect(options.message).toBe(
+      i18n.global.t('omp.providerRemoveLocalConfirm', { name: 'openai' }),
+    )
+    // 取消：没有被本地隐藏，卡片还在
+    expect(settings.hiddenProviders).toHaveLength(0)
+    expect(cards(wrapper)).toHaveLength(3)
+  })
+
+  it('内置供应商移除：确认后才本地隐藏', async () => {
+    const { wrapper, pinia } = await mountPanel()
+    const settings = useOmpSettingsStore(pinia)
+
+    const del = cards(wrapper)[2]!.find('.pc-action.danger')
+    confirmMock.mockResolvedValue(true)
+    await del.trigger('click')
+    await flushAsync()
+
+    expect(settings.hiddenProviders).toHaveLength(1)
+    expect(cards(wrapper)).toHaveLength(2)
+  })
+
+  it('删除按钮常显（不靠悬停才出现）', async () => {
+    const { wrapper } = await mountPanel()
+    const del = cards(wrapper)[0]!.find('.pc-action.danger')
+
+    // 未悬停时可聚焦、可点：opacity 由样式表给出，这里只锁住模板上的类与语义
+    expect(del.exists()).toBe(true)
+    expect(del.attributes('aria-label')).toContain('wu 网关')
+    expect(del.classes()).toContain('danger')
   })
 })

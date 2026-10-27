@@ -1469,6 +1469,7 @@ export default {
     providerConvert: 'Convert to custom',
     providerConverted: 'Carried over {n} models from "{name}": fill in the endpoint and API key, then save to edit them freely',
     providerRemoveLocal: 'Remove (hide locally, restorable)',
+    providerRemoveLocalConfirm: 'Remove "{name}" from the list? It comes from omp built-in catalog, so its configuration is kept; you can bring it back with "Restore all" at the bottom of the list.',
     providerHidden: 'Removed "{name}" (restorable)',
     providerHiddenCount: '{n} removed',
     providerRestoreAll: 'Restore all',

@@ -223,6 +223,23 @@ function primaryActionLabel(entry: ProviderEntry): string {
 }
 
 /**
+ * 量杯按钮的可访问名称：说「这家开了没开配额查询」。
+ *
+ * 名称说状态、提示说动作，与电源按钮同一口径（名称随状态变会让读屏用户失去参照）。
+ */
+function quotaActionLabel(entry: ProviderEntry): string {
+  // 名称只报「这家是谁」+「是否已接入配额查询」；未接入时不说「未开启」，
+  // 因为按钮点开就是配置入口，说成否定状态会让读屏用户以为是禁用项。
+  const state = quotaEnabled(entry.id) ? t('omp.quotaOnBadge') : t('omp.quotaQuery')
+  return `${entry.alias || entry.id}：${state}`
+}
+
+/** 量杯按钮的悬停提示：下一步动作（打开这家供应商的配额管理对话框） */
+function quotaActionHint(entry: ProviderEntry): string {
+  return `${t('omp.quotaQuery')}: ${entry.alias || entry.id}`
+}
+
+/**
  * 点亮默认供应商。
  *
  * - 未开启配额查询的供应商不可设（星星置灰）——它根本不会出现在球和面板里，
@@ -725,7 +742,13 @@ function hasCaps(model: CapSource): boolean {
   return Boolean(model.reasoning || model.input?.includes('image') || model.supportsTools)
 }
 
-/** 移除：自定义真删 models.yml；内置目录删不掉，退化为本地隐藏 */
+/**
+ * 移除：自定义真删 models.yml；内置目录删不掉，退化为本地隐藏。
+ *
+ * 两条路都要二次确认：删除按钮是常显的（不再靠悬停才出现），点一下就直接生效
+ * 太容易误触——真删不可逆，本地隐藏虽可从列表底部「恢复全部」找回，但卡片已经
+ * 从眼前消失，用户第一反应是「我删掉了什么」。
+ */
 async function removeEntry(entry: ProviderEntry): Promise<void> {
   if (entry.kind === 'custom') {
     // 删除当前正在编辑的自定义供应商前若还有未保存改动，先确认
@@ -736,6 +759,12 @@ async function removeEntry(entry: ProviderEntry): Promise<void> {
     await removeProvider(entry.id)
     return
   }
+  const confirmed = await confirmDialog({
+    title: t('omp.providerRemoveLocal'),
+    message: t('omp.providerRemoveLocalConfirm', { name: entry.id }),
+    type: 'warning',
+  })
+  if (!confirmed) return
   settings.hideProvider(entry.key)
   if (selection.value.kind === 'omp' && selection.value.id === entry.id) {
     selection.value = { kind: 'custom', id: '' }
@@ -1700,7 +1729,6 @@ onBeforeRouteLeave(async () => {
                   <MyIcon v-if="entry.kind === 'omp'" name="Cpu" class="pc-icon" />
                   <span class="pc-name" :title="entry.alias">{{ entry.alias }}</span>
                   <span v-if="isDefaultProvider(entry.id)" class="pc-badge">{{ t('omp.modelDefaultProvider') }}</span>
-                  <span v-if="quotaEnabled(entry.id)" class="pc-badge quota-badge">{{ t('omp.quotaOnBadge') }}</span>
                   <span class="pc-flex" />
                   <!-- 计数 = omp 实际供出来的总数（同 id 的目录模型也算），悬停说明构成 -->
                   <span
@@ -1722,21 +1750,8 @@ onBeforeRouteLeave(async () => {
                   <span v-if="entry.disabled" class="pc-badge off-badge">{{ t('omp.providerDisabledBadge') }}</span>
                 </span>
               </button>
-              <!-- 配额入口已移到顶部工具栏（作用于当前选中供应商）；与删除、启用开关同级 -->
-              <div class="pc-actions">
-                <!-- 启用/禁用：常显（禁用态一眼可辨，且要能点回来）；不靠悬停 -->
-                <button
-                  type="button"
-                  class="pc-action power"
-                  :class="{ 'is-off': entry.disabled }"
-                  :aria-pressed="entry.disabled ? 'false' : 'true'"
-                  :aria-label="providerToggleLabel(entry)"
-                  :title="providerToggleHint(entry)"
-                  @click.stop="toggleProvider(entry)"
-                >
-                  <MyIcon name="Power" />
-                </button>
-                <!-- 默认供应商：点亮后球 / 面板 / 托盘优先展示这家；未开配额的置灰不可点 -->
+              <!-- 上排右侧：只放默认供应商星标（常显，它是「谁是默认」的唯一指示） -->
+              <div class="pc-actions-top">
                 <button
                   type="button"
                   class="pc-action primary"
@@ -1752,6 +1767,34 @@ onBeforeRouteLeave(async () => {
                     <path fill="currentColor" :d="starPath(entry.id)" />
                   </svg>
                 </button>
+              </div>
+              <!-- 下排右侧：用量查询（量杯）+ 启用开关 + 删除，全靠右 -->
+              <div class="pc-actions">
+                <!-- 用量查询：量杯（MeasureCup 是 myui v1.6.0 起的库内图标） -->
+                <button
+                  type="button"
+                  class="pc-action quota"
+                  :class="{ 'is-on': quotaEnabled(entry.id) }"
+                  :aria-label="quotaActionLabel(entry)"
+                  :title="quotaActionHint(entry)"
+                  @click.stop="openQuotaDialog(entry.id, entry.alias || entry.id)"
+                >
+                  <MyIcon name="MeasureCup" :size="16" decorative />
+                </button>
+                <!-- 启用/禁用：常显（禁用态一眼可辨，且要能点回来）；不靠悬停 -->
+                <button
+                  type="button"
+                  class="pc-action power"
+                  :class="{ 'is-off': entry.disabled }"
+                  :aria-pressed="entry.disabled ? 'false' : 'true'"
+                  :aria-label="providerToggleLabel(entry)"
+                  :title="providerToggleHint(entry)"
+                  @click.stop="toggleProvider(entry)"
+                >
+                  <MyIcon name="Power" />
+                </button>
+                <!-- 删除：常显（破坏性操作，但它有二次确认弹窗兜底，藏起来反而让人
+                     不知道它在哪；自定义=真删，内置=本地隐藏可恢复） -->
                 <button
                   type="button"
                   class="pc-action danger"
@@ -2523,12 +2566,6 @@ onBeforeRouteLeave(async () => {
   scrollbar-gutter: stable;
 }
 
-/* 供应商卡片上的「配额已开启」角标 */
-.quota-badge {
-  color: var(--accent);
-  border-color: var(--accent);
-}
-
 .list-group-title {
   display: flex;
   align-items: center;
@@ -2608,8 +2645,6 @@ onBeforeRouteLeave(async () => {
   gap: $space-1;
   width: 100%;
   padding: $space-3;
-  /* 右上角并排三个 24px 图标按钮（启用开关 + 星标 + 删除）+ 2px 间距 + 2px 贴边 */
-  padding-right: 84px;
   border: none;
   border-radius: inherit;
   background: transparent;
@@ -2628,6 +2663,8 @@ onBeforeRouteLeave(async () => {
   display: flex;
   align-items: center;
   gap: $space-2;
+  /* 上排右侧让出星标位（24px 按钮 + 2px 贴边） */
+  padding-right: 26px;
 }
 
 .pc-icon {
@@ -2853,11 +2890,25 @@ onBeforeRouteLeave(async () => {
   margin-left: 0;
 }
 
-/* 行内删除：绝对定位不改变卡片高度；仅用 opacity 隐藏，键盘焦点仍可进入。 */
+/* 上排右侧：默认供应商星标（绝对定位，不改变卡片高度）；
+   6px 偏移让星标与第一行文字视觉同高 */
+.pc-actions-top {
+  position: absolute;
+  top: 6px;
+  right: 2px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+/* 下排右侧：用量查询 + 启用开关 + 删除（绝对定位，不改变卡片高度）；
+   8px 偏移让图标与第二行地址文字视觉同高。
+   删除按钮仅用 opacity 隐藏，键盘焦点仍可进入。 */
 .pc-actions {
   position: absolute;
-  top: 2px;
   right: 2px;
+  bottom: 8px;
   display: inline-flex;
   align-items: center;
   gap: 2px;
@@ -2918,6 +2969,28 @@ onBeforeRouteLeave(async () => {
     color: var(--warning);
   }
 
+  /* 用量查询（量杯）：常显——它是「这家开没开配额查询」的唯一指示兼入口。
+     已开启走 accent 高亮，未开启置灰但仍可点（点开即配置入口）。 */
+  &.quota {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  /* 删除：常显。它是破坏性操作，藏起来反而让人找不着；误触风险由二次确认弹窗
+     兜住（自定义真删、内置本地隐藏都先 confirmDialog）。 */
+  &.danger {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  &.quota.is-on {
+    color: var(--accent);
+  }
+
+  &.quota:hover {
+    color: var(--accent-hover);
+  }
+
   &:focus-visible {
     opacity: 1;
     pointer-events: auto;
@@ -2944,6 +3017,8 @@ onBeforeRouteLeave(async () => {
   align-items: center;
   gap: $space-2;
   margin: $space-1 0 0;
+  /* 下排右侧让出三个 24px 图标按钮（量杯 + 开关 + 删除）+ 2px 间距 + 2px 贴边 */
+  padding-right: 78px;
   font-family: $font-mono;
   font-size: $fs-xs;
   color: var(--text-tertiary);
