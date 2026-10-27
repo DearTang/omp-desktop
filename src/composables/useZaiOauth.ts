@@ -57,7 +57,12 @@ export interface ZaiOauthSession {
  * @param onDone   拿到 key 后的回调（回填草稿在这里做）
  * @param onFailed 流程失败（含超时）的中文原因回调
  */
-export function useZaiOauth(onDone: (outcome: ZaiOauthOutcome) => void, onFailed: (reason: string) => void): ZaiOauthSession {
+export function useZaiOauth(
+  onDone: (outcome: ZaiOauthOutcome) => void,
+  onFailed: (reason: string) => void,
+  /** 当前编辑的供应商 id：会话按它的账号档案落库（切换供应商后不会串味） */
+  providerId: () => string,
+): ZaiOauthSession {
   const busy = ref(false)
   const key = ref('')
   const plans = ref<ZaiPlan[]>([])
@@ -106,7 +111,7 @@ export function useZaiOauth(onDone: (outcome: ZaiOauthOutcome) => void, onFailed
     plans.value = []
     account.value = ''
     try {
-      const started = await zaiOauthStart(site)
+      const started = await zaiOauthStart(site, providerId())
       await openExternalUrl(started.authorizeUrl)
     } catch (error) {
       stop()

@@ -7,6 +7,8 @@
  * - 顶部搜索框：想不起模型在哪家时直接跨供应商平铺搜；
  * - 不搜索时用 MyCascadeMenu：鼠标滑到供应商，右侧直接展开该家模型，
  *   跟随鼠标即可点选，不必「点进供应商 → 选模型 → 返回」；
+ * - 只有**一个模型**的供应商（含唯一供应商场景）：点一级行即直接选中该模型，
+ *   不必再点二级——展开一个只有一行的面板没有信息增益，只是多一次点击；
  * - 底部固定「管理模型」入口，直接去设置页增删供应商 / 模型。
  *
  * 宽度按内容收敛（参考智谱的同类弹层）：弹层 300、模型面板 200，供应商与模型名一律
@@ -252,6 +254,30 @@ function capsOfItem(item: MyCascadeMenuItem): ModelCap[] {
   return capsBySelector.value.get(item.key) ?? []
 }
 
+/** 一级行 key → 该家唯一模型的选择器（仅单模型供应商；多模型的点行仍是展开） */
+const singleModelByProvider = computed(() => {
+  const map = new Map<string, string>()
+  for (const group of groups.value) {
+    if (group.models.length === 1) map.set(`provider:${group.provider}`, group.models[0].selector)
+  }
+  return map
+})
+
+/**
+ * 单模型供应商的一级行：点一下即选中它唯一的模型。
+ *
+ * MyCascadeMenu 只对叶子发 select，带 children 的一级行点击只切换展开。这里在**捕获阶段**
+ * 把「点的是单模型供应商行」翻译成选中：晚于库里 onClick 就要先炸出一个只有一行的二级面板，
+ * 而那一屏没有任何新信息，只是多一次点击。多模型行不拦，照旧展开。
+ */
+function onCascadeClick(event: MouseEvent): void {
+  const row = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-key]') : null
+  const selector = row?.dataset.key ? singleModelByProvider.value.get(row.dataset.key) : undefined
+  if (!selector) return
+  event.stopPropagation()
+  pick(selector)
+}
+
 /** 打开：重置搜索，并把焦点交给搜索框（键盘用户可直接输） */
 async function onVisibleChange(visible: boolean): Promise<void> {
   open.value = visible
@@ -349,7 +375,8 @@ function manage(): void {
             />
           </template>
 
-          <!-- 默认态：供应商悬停展开该家模型（MyCascadeMenu，叶子点击即选） -->
+          <!-- 默认态：供应商悬停展开该家模型（MyCascadeMenu，叶子点击即选）；
+               单模型供应商点一级行直接选中（@click.capture 经 attrs 落到根元素） -->
           <MyCascadeMenu
             v-else
             :items="cascadeItems"
@@ -358,6 +385,7 @@ function manage(): void {
             :max-visible="8"
             :panel-width="PANEL_WIDTH"
             :aria-label="t('omp.modelPlaceholder')"
+            @click.capture="onCascadeClick"
             @select="onCascadeSelect"
           >
             <!--

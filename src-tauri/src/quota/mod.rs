@@ -28,6 +28,7 @@ use serde_json::Value;
 use tauri::{Emitter, Manager};
 
 use extract::{normalize, number_at, text_at, timestamp_to_rfc3339};
+use crate::lock_util::lock;
 
 /// 声明式 HTTP 超时夹取范围（秒）：下限免得立刻超时，上限免得一个源把轮询挂住
 const TIMEOUT_BOUNDS: (u64, u64) = (1, 60);
@@ -217,17 +218,26 @@ pub fn capture_template_profile(preset: &str) -> Option<&'static str> {
 /// 设置页保存一条源会把它挪到列表末尾（`filter` + `push`），若按顺序重算，
 /// 存量用户已登录的那把会话会在改一次配置后易主，两个供应商又串味。
 fn assign_account_profiles(sources: &mut [QuotaSource]) -> bool {
+    // 存量判定：**整份配置一条档案都没有**才允许把内置档案分给第一个同线源。
+    // 一旦有源绑了档案（现代配置），新加的源一律用自己的 provider id——
+    // 否则「后加的那个供应商」会把存量账号的会话认成自己的，
+    // 模型页与悬浮窗就会显示别人的登录态。
+    let legacy = sources
+        .iter()
+        .all(|source| source.account_profile.trim().is_empty());
     let mut taken: Vec<String> = Vec::new();
     let mut changed = false;
     for source in sources.iter_mut() {
         let explicit = source.account_profile.trim().to_string();
         let profile = if !explicit.is_empty() {
             explicit
-        } else {
+        } else if legacy {
             match builtin_account_profile(&source.preset) {
                 Some(builtin) if !taken.iter().any(|item| item == builtin) => builtin.to_string(),
                 _ => source.provider_id.trim().to_string(),
             }
+        } else {
+            source.provider_id.trim().to_string()
         };
         if !taken.iter().any(|item| item == &profile) {
             taken.push(profile.clone());
@@ -251,6 +261,86 @@ pub fn account_profile_of(source: &QuotaSource) -> String {
     builtin_account_profile(&source.preset)
         .map(|profile| profile.to_string())
         .unwrap_or_else(|| source.provider_id.trim().to_string())
+}
+
+/* ---------- 供应商 → 账号档案（转发器热路径与设置页共用） ---------- */
+
+/// 启动时安装的配额配置路径：转发器（`zcode_proxy`）的 plan / MiniMax Code 路由
+/// 与设置页的登录态探针都要按供应商解析档案，但热路径不持 AppHandle。
+static INSTALLED_SOURCES_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// 解析结果缓存（路径 + mtime + 已分配档案的源表），见 [`resolve_profile_at`]。
+type ProfileCache = (std::path::PathBuf, std::time::SystemTime, Vec<QuotaSource>);
+static PROFILE_CACHE: std::sync::Mutex<Option<ProfileCache>> = std::sync::Mutex::new(None);
+
+/// 应用启动时调用（spawn 侧）：固定配额配置路径。重复调用不覆盖。
+pub fn install_sources_path(path: std::path::PathBuf) {
+    let _ = INSTALLED_SOURCES_PATH.set(path);
+}
+
+/// 按供应商解析它绑定的账号档案；不认识这个供应商时退回 provider id 本身。
+///
+/// **只解析、不落盘**：档案的持久化仍由 [`load_sources`] 在启动时完成。
+/// 这里再跑一遍分配只是为了让「还没落盘的新配置」也能算对（分配是幂等的）。
+///
+/// 走缓存：这是转发器的**每请求**路径（每条 plan / MiniMax Code 调用一次），
+/// 每次读盘 + 解析整份配额配置毫无必要。键取文件 mtime（保存配置必然改写它），
+/// 所以设置页改完立刻生效，不需要额外的失效通知。
+fn resolve_profile_at(path: &std::path::Path, provider_id: &str) -> String {
+    let id = provider_id.trim();
+    if id.is_empty() {
+        return String::new();
+    }
+    let Ok(mtime) = std::fs::metadata(path).and_then(|meta| meta.modified()) else {
+        return id.to_string();
+    };
+    let mut cache = lock(&PROFILE_CACHE);
+    let fresh = matches!(
+        cache.as_ref(),
+        Some((cached_path, cached_mtime, _)) if cached_path == path && *cached_mtime == mtime
+    );
+    if !fresh {
+        let parsed = std::fs::read_to_string(path)
+            .ok()
+            .filter(|text| !text.trim().is_empty())
+            .and_then(|text| serde_json::from_str::<Vec<QuotaSource>>(&text).ok());
+        match parsed {
+            Some(mut sources) => {
+                assign_account_profiles(&mut sources);
+                *cache = Some((path.to_path_buf(), mtime, sources));
+            }
+            // 读不出 / 解析失败：不留旧缓存（配置文件已被改坏，旧结论不再成立）
+            None => {
+                *cache = None;
+                return id.to_string();
+            }
+        }
+    }
+    let Some((_, _, sources)) = cache.as_ref() else {
+        return id.to_string();
+    };
+    sources
+        .iter()
+        .find(|source| source.provider_id.trim() == id)
+        .map(|source| source.account_profile.trim().to_string())
+        .filter(|profile| !profile.is_empty())
+        .unwrap_or_else(|| id.to_string())
+}
+
+/// 设置页 / 登录流程用：按供应商解析账号档案。
+pub fn account_profile_for_provider(app: &tauri::AppHandle, provider_id: &str) -> String {
+    match sources_path(app) {
+        Ok(path) => resolve_profile_at(&path, provider_id),
+        Err(_) => provider_id.trim().to_string(),
+    }
+}
+
+/// 同上，但用启动时安装的路径（转发器热路径用，不需要 AppHandle）。
+pub fn account_profile_for_provider_installed(provider_id: &str) -> String {
+    match INSTALLED_SOURCES_PATH.get() {
+        Some(path) => resolve_profile_at(path, provider_id),
+        None => provider_id.trim().to_string(),
+    }
 }
 
 
@@ -1019,5 +1109,78 @@ mod tests {
         // 再分配一次不该有任何变化（读配置每次都会调它）
         let mut again = round_trip;
         assert!(!assign_account_profiles(&mut again), "第二次读取不该改动已有档案");
+    }
+
+    /// 现代配置（已有源绑了档案）里新加的源**一律用自己的 provider id**：
+    /// 内置档案只属于存量那把会话，后加的第二家不会认领它。
+    ///
+    /// 回归现场：`zhipu-wu` 被分到 `zcode` 档案，模型页因此显示
+    /// `zhipu-coding-plan` 的登录态（用户明明没登录这个账号）。
+    #[test]
+    fn new_source_in_a_modern_config_never_inherits_the_builtin_profile() {
+        let mut sources = vec![
+            QuotaSource {
+                provider_id: "zhipu-coding-plan".into(),
+                preset: adapters::PRESET_ZHIPU.into(),
+                account_profile: "zcode".into(),
+                ..Default::default()
+            },
+            // 新加的源：档案未分配
+            QuotaSource {
+                provider_id: "zhipu-wu".into(),
+                preset: adapters::PRESET_ZHIPU.into(),
+                ..Default::default()
+            },
+        ];
+        assign_account_profiles(&mut sources);
+        assert_eq!(sources[0].account_profile, "zcode", "已绑定的档案不许易主");
+        assert_eq!(sources[1].account_profile, "zhipu-wu", "新源该用自己的 id");
+    }
+
+    /// 供应商 → 档案的解析：命中配额源则用它的绑定，未登记则回退 provider id。
+    /// 这是模型页徽标与转发器取 JWT 的共同入口，两头必须一致。
+    #[test]
+    fn provider_profile_resolution_maps_registry_and_falls_back() {
+        let dir = std::env::temp_dir().join(format!(
+            "ompdesktop-profile-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("quota-sources.json");
+        let json = r#"[
+          { "providerId": "zhipu-coding-plan", "preset": "zhipu-coding-plan",
+            "accountProfile": "zcode" },
+          { "providerId": "zhipu-wu", "preset": "zhipu-coding-plan",
+            "accountProfile": "zhipu-wu" },
+          { "providerId": "minimax", "preset": "minimax-coding-plan",
+            "accountProfile": "minimax-wu" }
+        ]"#;
+        std::fs::write(&path, json).unwrap();
+
+        assert_eq!(resolve_profile_at(&path, "zhipu-coding-plan"), "zcode");
+        assert_eq!(resolve_profile_at(&path, "zhipu-wu"), "zhipu-wu");
+        // 显式绑到别的名字：解析结果必须听配置的，不按 id 猜
+        assert_eq!(resolve_profile_at(&path, "minimax"), "minimax-wu");
+        // 未登记 / 空 id：回退 id 本身，不误读任何存量会话
+        assert_eq!(resolve_profile_at(&path, "openrouter"), "openrouter");
+        assert_eq!(resolve_profile_at(&path, ""), "");
+        // 文件不存在也不 panic：同样回退 id
+        assert_eq!(resolve_profile_at(&dir.join("nope.json"), "x"), "x");
+
+        // 缓存必须跟着文件走：改配置后立刻生效（转发器热路径每条请求都查一次）
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(
+            &path,
+            r#"[{ "providerId": "minimax", "preset": "minimax-coding-plan",
+                  "accountProfile": "minimax-relogin" }]"#,
+        )
+        .unwrap();
+        assert_eq!(resolve_profile_at(&path, "minimax"), "minimax-relogin");
+        // 配置被改坏：不能拿旧缓存顶着，回退 id
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&path, "{ not json").unwrap();
+        assert_eq!(resolve_profile_at(&path, "minimax"), "minimax");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

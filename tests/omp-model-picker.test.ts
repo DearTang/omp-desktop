@@ -225,6 +225,60 @@ describe('ModelPicker：级联菜单结构', () => {
   })
 })
 
+describe('ModelPicker：单模型供应商点一级行即选中', () => {
+  /** zhipu 只有一个模型，openai 有两个：正好覆盖「一键选中 / 照旧展开」两态 */
+  const mixed = [
+    { id: 'glm-5.2', provider: 'zhipu' },
+    { id: 'gpt-5.2', provider: 'openai' },
+    { id: 'gpt-5.2-mini', provider: 'openai' },
+  ]
+
+  function providerRow(provider: string): HTMLElement {
+    const row = document.body.querySelector<HTMLElement>(`[data-key="provider:${provider}"]`)
+    expect(row).not.toBeNull()
+    return row!
+  }
+
+  it('点单模型供应商行 → 直接 emit 该模型（不再需要点二级）', async () => {
+    const wrapper = await openPicker(mountPicker({ models: mixed }))
+    providerRow('zhipu').click()
+    await wrapper.vm.$nextTick()
+
+    expect(wrapper.emitted('update:modelValue')).toEqual([['zhipu/glm-5.2']])
+
+    cleanup()
+  })
+
+  it('点单模型供应商行不会顺手把它展开（拦截发生在库的点击处理之前）', async () => {
+    const wrapper = await openPicker(mountPicker({ models: mixed }))
+    providerRow('zhipu').click()
+    await wrapper.vm.$nextTick()
+
+    // 库暴露的展开链；拦截失效时这里会是 ['provider:zhipu']
+    const menu = wrapper.findComponent({ name: 'MyCascadeMenu' }).vm as unknown as {
+      activeKeys: () => string[]
+    }
+    expect(menu.activeKeys()).toEqual([])
+
+    cleanup()
+  })
+
+  it('多模型供应商行照旧只展开，不写回选择器', async () => {
+    const wrapper = await openPicker(mountPicker({ models: mixed }))
+    providerRow('openai').click()
+    await wrapper.vm.$nextTick()
+
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    // 展开链要真的动起来——否则「点单模型行没展开」的断言空转（点根本没被处理）
+    const menu = wrapper.findComponent({ name: 'MyCascadeMenu' }).vm as unknown as {
+      activeKeys: () => string[]
+    }
+    expect(menu.activeKeys()).toEqual(['provider:openai'])
+
+    cleanup()
+  })
+})
+
 describe('ModelPicker：选择与事件', () => {
   it('叶子激活 → 用 data 里的选择器 emit update:modelValue', async () => {
     const wrapper = await openPicker(mountPicker())

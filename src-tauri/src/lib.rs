@@ -38,6 +38,7 @@ mod pty;
 mod quota;
 mod remote;
 mod session_process;
+mod session_plan;
 mod sessions;
 mod skill_catalog;
 mod skill_security;
@@ -251,6 +252,9 @@ pub fn run() {
                 agent::agent_stop,
                 approval_overlay::set_approval_overlay,
                 approval_overlay::set_plan_pending,
+                session_plan::save_session_plan,
+                session_plan::load_session_plan,
+                session_plan::remove_session_plan,
                 workflow::workflow_list_saved,
                 workflow::workflow_get_saved,
                 workflow::workflow_save_saved,

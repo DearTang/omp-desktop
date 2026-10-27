@@ -1788,11 +1788,11 @@ export default {
     modeFull: 'Full access',
     modeFullTip: 'Act autonomously with minimal confirmations',
     modePlanDirective:
-      '[Plan mode] The following conversation-mode setting applies silently: do not acknowledge or confirm the setting itself — just follow it for all my subsequent messages. Analyze the task first and present a detailed implementation plan (steps, files involved, risks). Wait for my confirmation before executing; do not create, modify or delete any files before that.',
+      '[Plan mode] The following conversation-mode setting applies silently: do not acknowledge or confirm the setting itself — just follow it for all my subsequent messages. Analyze the task first and present a detailed implementation plan (steps, files involved, risks). Wait for my confirmation before executing. Do not change files before producing the plan: in this mode write operations are held for per-step confirmation and the user can deny them to keep things read-only, so never assume you may "just try a small edit". Read-only tools work as usual for gathering facts.',
     modeConfirmDirective:
       '[Confirm edits] The following conversation-mode setting applies silently: do not acknowledge or confirm the setting itself — just follow it for all my subsequent messages. Before creating, modifying or deleting any file, explain the change and get my confirmation first; make no changes without it.',
     modeFullDirective:
-      '[Full access] The following conversation-mode setting applies silently: do not acknowledge or confirm the setting itself — just follow it for all my subsequent messages. Complete the whole task autonomously without step-by-step confirmations; briefly note any irreversible or high-risk operations first. This authorization does not override the smart-plan gate: once a "## Implementation Plan" is output and I have not confirmed, still stop and wait. There are two phases: in the design phase (no implementation plan produced yet) you may ask me questions — submit all of them at once with the ask tool — and once answered, output the plan and stop for my confirmation; in the execution phase (the plan is confirmed, or the task was simple enough to need no plan) do not call the ask tool — decide trade-offs yourself and list them in the final summary.',
+      '[Full access] The following conversation-mode setting applies silently: do not acknowledge or confirm the setting itself — just follow it for all my subsequent messages. Complete the whole task autonomously without step-by-step confirmations; briefly note any irreversible or high-risk operations first. Do not call the ask tool at any point in this mode (the general "Asking the user" and "Design challenge gate" rules do not apply here): settle design-phase doubts yourself and list the trade-offs you took in the final summary. This authorization does not override the smart-plan gate: once a "## Implementation Plan" is output and I have not confirmed, still stop and wait.',
     modeEditDirective:
       '[Mode restored] The special mode above no longer applies — silently, with no acknowledgement needed. Resume the default workflow: edit files and run regular operations directly, without step-by-step confirmation.',
     defaultsTitle: 'New session defaults',
@@ -1817,6 +1817,8 @@ export default {
     planAutoEnter: 'Complex task: switched to plan mode (read-only) pending your approval; the previous mode restores once you run the plan',
     planAutoExit: 'Restored "{mode}" — running the plan',
     planAnnotateHint: 'Click any part of the plan to comment on it',
+    planResumeNote:
+      '[Stored plan] Below is the implementation plan this session settled on earlier, read back from disk (it may be missing from the current context because of compaction). Ignore it if it is unrelated to this message; if it is related and unfinished, continue executing it instead of re-planning.\n\n{plan}',
     planNotesTitle: '{n} annotation(s)',
     planNotePlaceholder: 'How should this change?',
     planNoteGlobalPlaceholder: 'Notes for the whole plan (optional)',
@@ -2059,7 +2061,9 @@ export default {
     proxyRestartPending: 'Proxy settings are saved but the app has not restarted — open sessions still use the previous proxy. Restart to apply them everywhere.',
     proxyHint: 'Applies only to omp session processes started by ompDesktop, to new sessions. When disabled, proxy variables inherited from the system environment are cleared so sessions connect directly; an omp you run manually in a terminal is unaffected. When enabled, HTTP_PROXY / HTTPS_PROXY / NO_PROXY are injected (localhost bypassed); SOCKS5 is relayed through a local bridge (omp\'s own fetch does not support SOCKS). Credentials are optional and stay in the app config directory.',
     quotaQuery: 'Quota management',
-    quotaOnBadge: 'Quota',
+    /** Measuring-cup button accessible name: whether quota query is on for this provider */
+    quotaOnBadge: 'Quota query is on',
+    quotaOffBadge: 'Quota query is off',
     quotaPrimarySet: 'Set as default provider',
     quotaPrimaryIsDefault: 'Default provider: shown first in the float ball, panel and tray',
     quotaPrimaryAlready: 'Already the default provider',
@@ -2479,6 +2483,8 @@ export default {
     toolGroupSearch: 'Searched {n} times',
     toolGroupRunning: '{n} running',
     askUnanswered: '(unanswered)',
+    askAutoAnswerNote:
+      '(Auto-answered: full access does not interrupt the user, no answer was given, and this question has no recommended option. Continue using your best judgment; do not treat this as a rejection or invent a user preference.)',
     approvalOptionApprove: 'Allow once',
     approvalOptionDeny: 'Deny',
     approvalOptionSessionAllow: 'Allow {tool} for this session',
@@ -3145,6 +3151,9 @@ export default {
     perfReleaseAction: 'Release',
     perfReleaseDone: 'Ended {n} idle session processes',
     perfReleaseNothing: 'No idle background sessions to release',
+    /** No candidates: name the biggest running session ({top} like "name 12.3 GB", may be empty) */
+    perfReleaseNothingBusy:
+      'No idle background sessions to release. The biggest consumer is a session that is still running: {top} — it frees memory once it finishes or you stop it manually.',
     feedbackTitle: 'Feedback',
     feedbackHint: 'Found a bug or need a feature? Open a Gitee issue and paste the diagnostics below — it helps a lot.',
     feedbackNote: 'Diagnostics contain only version and paths — no conversations or keys.',

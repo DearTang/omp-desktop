@@ -17,9 +17,16 @@ import { i18n } from '@/languages'
 import UsagePanel from '@/views/settings/components/UsagePanel.vue'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import * as commands from '@/api/omp/commands'
+import { toDayKey } from '@/utils/usage'
 import type { UsageBucket } from '@/api/omp/types'
 
 enableAutoUnmount(afterEach)
+
+/**
+ * 数据必须落在默认区间（近 7 天）内：此前写死 `2026-10-20`，跨过那天之后
+ * 桶全被区间过滤掉，图例恒为空、用例就永久红了（与实现无关）。
+ */
+const TODAY = toDayKey(new Date())
 
 vi.mock('@/api/omp/commands', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/omp/commands')>()
@@ -30,7 +37,7 @@ setupMyUII18n(i18n)
 
 function bucket(provider: string, total: number): UsageBucket {
   return {
-    date: '2026-10-20',
+    date: TODAY,
     model: 'm',
     provider,
     project: 'F:\\proj',
@@ -63,8 +70,8 @@ async function mountPanel() {
       ...PROVIDERS.map((provider, index) => bucket(provider, 1000 - index * 100)),
     ],
     sessions: [],
-    firstDate: '2026-10-20',
-    lastDate: '2026-10-20',
+    firstDate: TODAY,
+    lastDate: TODAY,
   } as never)
   const wrapper = mount(UsagePanel, {
     global: {

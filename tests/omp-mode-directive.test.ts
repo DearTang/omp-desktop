@@ -10,7 +10,7 @@ import { createPinia } from 'pinia'
 import ElementPlus from 'element-plus'
 import { i18n } from '@/languages'
 import { setupMyUII18n } from 'myui'
-import { directiveMarkerOf, isPlanApprovalText, MODE_DIRECTIVE_MARKERS as markers, pendingModeDirectiveKeys, stripModeDirective, type OmpChatMode } from '@/config/ompPrompts'
+import { autoAskAnswers, directiveMarkerOf, isPlanApprovalText, MODE_DIRECTIVE_MARKERS as markers, pendingModeDirectiveKeys, shouldAutoAnswerAsk, stripModeDirective, type OmpChatMode } from '@/config/ompPrompts'
 import { useComposerExtras } from '@/views/workbench/components/composer-extras'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import zh from '@/languages/modules/zh'
@@ -191,10 +191,9 @@ describe('智能计划闸门：优先级与确认来源写死在词条里', () =
       expect(smart).toContain(locale === 'zh' ? '禁止调用 ask' : 'do not call the ask tool')
     })
 
-    it(`${locale}：完全访问词条把提问限在设计阶段，执行阶段禁止调用 ask`, () => {
-      expect(full).toContain(locale === 'zh' ? '设计阶段' : 'design phase')
-      expect(full).toContain(locale === 'zh' ? '执行阶段' : 'execution phase')
-      expect(full).toContain(locale === 'zh' ? '禁止调用 ask' : 'do not call the ask tool')
+    it(`${locale}：完全访问词条全档禁止调用 ask，设计疑点自行拍板`, () => {
+      expect(full).toContain(locale === 'zh' ? '全程禁止调用 ask' : 'Do not call the ask tool at any point')
+      expect(full).toContain(locale === 'zh' ? '自行拍板' : 'settle design-phase doubts yourself')
     })
   }
 })
@@ -381,5 +380,78 @@ describe('isPlanApprovalText（打字批准计划的识别）', () => {
     expect(isPlanApprovalText('暂时不执行计划')).toBe(false)
     expect(isPlanApprovalText('等等，先取消')).toBe(false)
     expect(isPlanApprovalText('暂缓批准')).toBe(false)
+  })
+})
+
+// 2026-10-27 用户反馈：完全访问档仍被 ask 提问打断，与自动编辑档没有区别。
+// ask 工具的 approval="read"，不走审批档位（read 级任何档位都放行），
+// 只把工具审批映射成 yolo 消不掉提问卡片。修复分两层：宿主直接作答（本节
+// 判定 + rpc-client 的 autoAnswerAsk），档位指令同时禁止调用 ask。
+describe('shouldAutoAnswerAsk（完全访问档由宿主自动应答 ask）', () => {
+  it('只有 full 档自动应答，其余三档保留人工选择', () => {
+    expect(shouldAutoAnswerAsk('full')).toBe(true)
+    expect(shouldAutoAnswerAsk('plan')).toBe(false)
+    expect(shouldAutoAnswerAsk('confirm')).toBe(false)
+    expect(shouldAutoAnswerAsk('edit')).toBe(false)
+  })
+
+  it('档位未知（历史会话未初始化）时不自动应答', () => {
+    expect(shouldAutoAnswerAsk(null)).toBe(false)
+    expect(shouldAutoAnswerAsk(undefined)).toBe(false)
+  })
+})
+
+describe('autoAskAnswers（完全访问档的自动答案）', () => {
+  const note = '（系统自动应答：请按最佳判断继续）'
+
+  it('有推荐项按推荐项作答，不带 customInput（单选契约禁止双答案）', () => {
+    const answers = autoAskAnswers(
+      [
+        {
+          id: 'q1',
+          question: '用哪个数据库？',
+          options: [{ label: 'SQLite' }, { label: 'Postgres' }],
+          multi: false,
+          recommended: 1,
+        },
+      ],
+      note,
+    )
+    expect(answers).toEqual([{ id: 'q1', selectedOptions: ['Postgres'] }])
+    expect(answers[0].customInput).toBeUndefined()
+  })
+
+  it('无推荐项时回空选项 + 说明，避免引擎渲染成「用户取消」', () => {
+    const answers = autoAskAnswers(
+      [{ id: 'q2', question: '命名？', options: [{ label: 'A' }], multi: false }],
+      note,
+    )
+    expect(answers).toEqual([{ id: 'q2', selectedOptions: [], customInput: note }])
+  })
+
+  it('推荐下标越界按无推荐处理（不猜一个不存在的选项）', () => {
+    const answers = autoAskAnswers(
+      [{ id: 'q3', question: '选？', options: [{ label: 'A' }], multi: false, recommended: 5 }],
+      note,
+    )
+    expect(answers).toEqual([{ id: 'q3', selectedOptions: [], customInput: note }])
+  })
+
+  it('多题混合：逐题独立判定，id 与顺序和问题清单严格对齐', () => {
+    const answers = autoAskAnswers(
+      [
+        { id: 'a', question: '有推荐', options: [{ label: 'X' }, { label: 'Y' }], multi: false, recommended: 0 },
+        { id: 'b', question: '无推荐', options: [{ label: 'Z' }], multi: false },
+      ],
+      note,
+    )
+    expect(answers.map((answer) => answer.id)).toEqual(['a', 'b'])
+    expect(answers[0]).toEqual({ id: 'a', selectedOptions: ['X'] })
+    expect(answers[1]).toEqual({ id: 'b', selectedOptions: [], customInput: note })
+  })
+
+  it('问题清单缺失时返回空数组（不造答案）', () => {
+    expect(autoAskAnswers(undefined, note)).toEqual([])
+    expect(autoAskAnswers([], note)).toEqual([])
   })
 })

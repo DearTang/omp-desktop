@@ -119,13 +119,23 @@ beforeEach(() => {
 })
 
 describe('页脚一键释放内存', () => {
-  it('没有空闲会话时不弹确认框', async () => {
+  it('没有空闲会话时不弹确认框，并如实说明是「正在跑的会话」占着内存', async () => {
+    // 只有忙碌会话：整条会话不能结束（会腰斩回合），所以不弹确认框。
+    // 但也不能只说「没有可释放的」——用户点它就是因为内存高，
+    // 必须指认是那条正在跑的会话占着。
+    const busy = fakeSession('tab-busy', true)
+    registerSession(busy)
     const wrapper = await mountSidebar()
 
     await releaseButton(wrapper).trigger('click')
     await flushPromises()
 
     expect(confirmDialogMock).not.toHaveBeenCalled()
+    expect(busy.dispose).not.toHaveBeenCalled()
+    expect(toastMock).toHaveBeenCalledWith(
+      expect.stringContaining('正在跑的会话'),
+      { type: 'info' },
+    )
     wrapper.unmount()
   })
 
@@ -221,7 +231,10 @@ describe('页脚一键释放内存', () => {
     expect(idle.dispose).not.toHaveBeenCalled()
     // 文案必须说「没有可释放的」，不能报成功说「已结束 0 个」——
     // 确认框里承诺了「将结束 1 个」，结果 0 个还报成功是自相矛盾。
-    expect(toastMock).toHaveBeenCalledWith('没有空闲的后台会话可释放', { type: 'info' })
+    expect(toastMock).toHaveBeenCalledWith(
+      expect.stringContaining('没有空闲的后台会话可释放'),
+      { type: 'info' },
+    )
     expect(toastMock).not.toHaveBeenCalledWith(
       expect.stringContaining('已结束'),
       expect.anything(),

@@ -231,7 +231,8 @@ describe('MiniMax Code 通道的登录态行', () => {
     await loginButton(wrapper).trigger('click')
     await flushAsync()
 
-    expect(commands.minimaxCodeLoginStart).toHaveBeenCalledWith('cn')
+    // 供应商 id 一并传给 Rust：登录态按它的账号档案落库
+    expect(commands.minimaxCodeLoginStart).toHaveBeenCalledWith('cn', 'minimax')
     expect(wrapper.get('.zai-auth-account').text()).toBe(
       t('omp.minimaxLoginUserCode', { code: 'WXYZ-1234' }),
     )
@@ -285,5 +286,44 @@ describe('MiniMax Code 通道的登录态行', () => {
 
     expect(wrapper.get('.zai-auth-badge').text()).toBe(t('omp.minimaxLoginNone'))
     expect(wrapper.find('.zai-auth-account').exists()).toBe(false)
+  })
+
+  /**
+   * 回归：登录态是**按供应商**的，切到另一家必须重查。
+   *
+   * 现场是模型页把全局 zcode 会话当成每个供应商的登录态——「明明没登录却
+   * 显示登录态可用」。这条同时守住两件事：切换后立刻清掉旧结论，且查询
+   * 带的是新供应商 id（Rust 侧按它解析账号档案）。
+   *
+   * 顺序有意为之：先切供应商（草稿还干净，不会撞上未保存确认），再切通道
+   * 渲染徽标——若切换时没清空，这里会读到上一家的「已登录」。
+   */
+  it('切换供应商后按新供应商重查登录态，旧的结论不留在徽标上', async () => {
+    // 两个 MiniMax 供应商：登录态各绑各的账号档案
+    vi.mocked(commands.readModelsConfig).mockResolvedValue({
+      path: 'C:\\Users\\you\\.omp\\agent\\models.yml',
+      providers: [minimaxProvider(), { ...minimaxProvider(), id: 'minimax-wu', alias: 'MiniMax 二号' }],
+    })
+    // 第一家（挂载即自动选中）是「已登录」
+    vi.mocked(commands.minimaxCodeAuthStatus).mockResolvedValue({
+      state: 'valid',
+      expiresAtMs: Date.UTC(2027, 0, 2, 3, 4, 5),
+    })
+    const wrapper = await mountPanel()
+
+    // 切到第二家：Rust 侧那边没有登录态
+    vi.mocked(commands.minimaxCodeAuthStatus).mockResolvedValue({ state: 'none', expiresAtMs: 0 })
+    await wrapper.findAll('.provider-card-main')[1]!.trigger('click')
+    await flushAsync()
+
+    // 防抖还没到点，此时渲染出的徽标只能是「未被清掉的旧结论」——必须是未登录
+    await selectCodeChannel(wrapper)
+    expect(wrapper.get('.zai-auth-badge').text()).toBe(t('omp.minimaxLoginNone'))
+
+    await vi.advanceTimersByTimeAsync(500)
+    await flushAsync()
+    // 查询带的是新供应商 id（Rust 侧按它解析账号档案）
+    expect(commands.minimaxCodeAuthStatus).toHaveBeenCalledWith('minimax-wu')
+    expect(wrapper.get('.zai-auth-badge').text()).toBe(t('omp.minimaxLoginNone'))
   })
 })

@@ -35,11 +35,15 @@ vi.mock('@/api/omp/commands', async (importOriginal) => {
 setupMyUII18n(i18n)
 
 /** 把 composable 装进一个最小宿主：需要 setup 上下文（onBeforeUnmount） */
-function mountSession(onDone: (outcome: ZaiOauthOutcome) => void, onFailed: (r: string) => void) {
+function mountSession(
+  onDone: (outcome: ZaiOauthOutcome) => void,
+  onFailed: (r: string) => void,
+  providerId = 'zhipu-coding-plan',
+) {
   let session: ReturnType<typeof useZaiOauth> | null = null
   const Host = defineComponent({
     setup() {
-      session = useZaiOauth(onDone, onFailed)
+      session = useZaiOauth(onDone, onFailed, () => providerId)
       return () => h('div')
     },
   })
@@ -69,7 +73,8 @@ describe('useZaiOauth', () => {
 
     expect(zaiOauthStart).toHaveBeenCalledOnce()
     // 默认走国内站：选错 provider 会让授权成功后仍拿不到可用凭据
-    expect(zaiOauthStart).toHaveBeenCalledWith('bigmodel')
+    // 第二个参数是供应商 id：会话按它的账号档案落库（不传就写进别家的桶）
+    expect(zaiOauthStart).toHaveBeenCalledWith('bigmodel', 'zhipu-coding-plan')
     expect(openExternalUrl).toHaveBeenCalledWith(AUTHORIZE)
     expect(session.busy.value).toBe(true)
     expect(onFailed).not.toHaveBeenCalled()
@@ -79,7 +84,7 @@ describe('useZaiOauth', () => {
   it('国际站账号显式传 zai', async () => {
     const { session, wrapper } = mountSession(vi.fn(), vi.fn())
     await session.start('zai')
-    expect(zaiOauthStart).toHaveBeenCalledWith('zai')
+    expect(zaiOauthStart).toHaveBeenCalledWith('zai', 'zhipu-coding-plan')
     wrapper.unmount()
   })
 

@@ -17,7 +17,11 @@ import { useZaiOauth, type ZaiSite } from '@/composables/useZaiOauth'
 
 defineOptions({ name: 'ZaiLoginPanel' })
 
-const props = defineProps<{ open: boolean }>()
+const props = defineProps<{
+  open: boolean
+  /** 当前编辑的供应商 id：登录拿到的会话写进它的账号档案 */
+  providerId?: string
+}>()
 const emit = defineEmits<{
   /** 拿到 key（含站点信息），由调用方写进草稿 */
   granted: [apiKey: string, site: ZaiSite]
@@ -42,6 +46,7 @@ const oauth = useZaiOauth(
     const message = reason === 'timeout' ? t('omp.zaiOauthTimeout') : t('omp.zaiOauthFailed', { reason })
     toast(message, { type: 'warning' })
   },
+  () => props.providerId ?? '',
 )
 
 /** 每次打开都回到初始态：不残留上一次的站点选择与套餐信息 */

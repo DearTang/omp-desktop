@@ -32,6 +32,11 @@ export default defineConfig({
     // 挂载整棵组件树的用例（工作台 / 侧栏）在 53 个测试文件并行时单机 CPU 争抢明显，
     // 默认 5000ms 会在负载高峰误判超时（实测同一提交时过时不过）。放宽到 15s。
     testTimeout: 15000,
+    // 默认并发 = 逻辑核数 - 1：20 核机器上一次 `vitest run` 会拉起 19 个 fork，
+    // 每个约 150MB，单次跑测试就占 3GB 物理内存（实测两个会话同时跑 = 6GB）。
+    // 这些 worker 还挂在各自会话的进程子树里，直接推高整应用的占用读数。
+    // 4 个足够喂满 IO 等待，内存降到约 0.8GB；代价是耗时上升约 1.5–2 倍。
+    maxWorkers: 4,
     server: {
       deps: {
         // element-plus 样式入口（style/css）内部 import .css；inline 进 Vite 由 css 管线接管，

@@ -47,8 +47,9 @@ describe('配额展示口径 · 跨窗生效', () => {
   })
 
   it('环的填充随口径翻转，但颜色阈值恒按已用占比', () => {
-    // 球：remaining 时取 100 - 已用
-    expect(ball).toMatch(/displayMode\.value === 'remaining' \? 100 - used5\.value : used5\.value/)
+    // 球：remaining 时取 100 - 已用（经 ringOf 换算，两个环共用）
+    expect(ball).toMatch(/return displayMode\.value === 'remaining' \? 100 - used : used/)
+    expect(ball).toContain('const ring5 = computed(() => ringOf(used5.value))')
     // 面板此前恒用 metricPercent（已用），与球打架；现在也走翻转后的 ringPercent
     expect(panel).toContain('function ringPercent(metric: QuotaMetric)')
     expect(panel).toMatch(/displayMode\.value === 'remaining' \? 100 - used : used/)

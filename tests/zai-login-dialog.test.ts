@@ -37,9 +37,9 @@ vi.mock('@/components/MyUI', async (importOriginal) => {
 setupMyUII18n(i18n)
 const t = (key: string) => String(i18n.global.t(key))
 
-function mountPanel(): VueWrapper {
+function mountPanel(providerId = 'zhipu-coding-plan'): VueWrapper {
   return mount(ZaiLoginPanel, {
-    props: { open: true },
+    props: { open: true, providerId },
     global: { plugins: [i18n] },
   })
 }
@@ -78,7 +78,7 @@ describe('ZaiLoginPanel', () => {
 
     await loginButton(wrapper)!.trigger('click')
     await flushPromises()
-    expect(zaiOauthStart).toHaveBeenCalledWith('zai')
+    expect(zaiOauthStart).toHaveBeenCalledWith('zai', 'zhipu-coding-plan')
     expect(openExternalUrl).toHaveBeenCalledWith('https://bigmodel.cn/login?appId=zcode')
   })
 
@@ -86,7 +86,7 @@ describe('ZaiLoginPanel', () => {
     const wrapper = mountPanel()
     await loginButton(wrapper)!.trigger('click')
     await flushPromises()
-    expect(zaiOauthStart).toHaveBeenCalledWith('bigmodel')
+    expect(zaiOauthStart).toHaveBeenCalledWith('bigmodel', 'zhipu-coding-plan')
   })
 
   it('start 失败时 toast 提示且不打开浏览器', async () => {

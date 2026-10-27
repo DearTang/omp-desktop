@@ -12,6 +12,7 @@
 // 否则会在语言模块与本文件之间形成循环依赖。语言模块自身零 import，方向是单向的。
 import zh from '@/languages/modules/zh'
 import en from '@/languages/modules/en'
+import type { OmpAskAnswer, OmpAskQuestion } from '@/api/omp/types'
 import type { OmpApprovalMode } from '@/config/ompSettings'
 
 export type OmpChatMode = 'plan' | 'confirm' | 'edit' | 'full'
@@ -47,6 +48,42 @@ export const CHAT_MODE_APPROVAL_TIER: Record<OmpChatMode, OmpApprovalMode> = {
   confirm: 'always-ask',
   edit: 'write',
   full: 'yolo',
+}
+
+/**
+ * 该对话模式是否要把 ask 提问改成宿主自动应答。
+ *
+ * 为什么需要：ask 工具的 `approval="read"`，走的**不是**审批档位那条链路
+ * （read 级在任何档位都直接放行），而是宿主的 extension_ui_request(method:'ask')。
+ * 于是「完全访问 = yolo」只消灭了工具审批弹窗，提问卡片照样弹——用户看到的
+ * 就是「完全访问跟自动编辑没区别」。语义上完全访问承诺的是不打扰，因此这一档
+ * 由宿主直接作答，其余三档保留人工选择。
+ */
+export function shouldAutoAnswerAsk(mode: OmpChatMode | null | undefined): boolean {
+  return mode === 'full'
+}
+
+/**
+ * 完全访问档的自动答案：有推荐项按推荐项，没有则回「未作答、按最佳判断继续」。
+ *
+ * 契约细节（omp `w5d` 校验，逐条都是硬要求）：
+ * - answers 必须与 questions 等长且 id 逐项对齐，缺一项整份被拒；
+ * - 单选不得同时带选项与 customInput（`is single-select but carries more than one answer`）；
+ * - selectedOptions 必须是选项 label 原文。
+ *
+ * 无推荐项时不能只回空数组：引擎把它渲染成 `(cancelled)`，模型会误读成用户拒绝，
+ * 与「没打扰你，自己判断」正好相反。改用 customInput 承载说明，模型拿到的是明确指令。
+ */
+export function autoAskAnswers(
+  questions: OmpAskQuestion[] | undefined,
+  fallbackNote: string,
+): OmpAskAnswer[] {
+  return (questions ?? []).map((question) => {
+    const recommended = question.recommended
+    const option = recommended === undefined ? undefined : question.options[recommended]
+    if (option) return { id: question.id, selectedOptions: [option.label] }
+    return { id: question.id, selectedOptions: [], customInput: fallbackNote }
+  })
 }
 
 /** 模式 → i18n 键（标签/说明/正文指令前缀） */

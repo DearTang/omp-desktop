@@ -34,7 +34,8 @@ import type { BtwRecordView, ChatMessage, SessionTreeView, TodoPhaseView, Transc
 import { notifyPetTool } from './pet-bridge'
 import { MESSAGE_UPDATES_MODE, SESSION_EVENT_ALLOWLIST } from './session-events'
 import { stashSessionTodos } from './session-registry'
-import type { OmpChatMode } from '@/config/ompPrompts'
+import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
+import { autoAskAnswers, shouldAutoAnswerAsk, type OmpChatMode } from '@/config/ompPrompts'
 import type { OmpApprovalMode } from '@/config/ompSettings'
 
 // transcript 只负责解析，通知出口由宿主（本层，已知 UI 组件库）注入：
@@ -804,6 +805,7 @@ export class OmpSession {
       logWarn('session', '归并帧失败', { type: frame.type, message: String(error) })
       return
     }
+    this.safeVoid('autoAnswerAsk', () => this.autoAnswerAsk(frame))
     // 从空闲进入的新回合（排队消息 / 定时触发等未经 prompt() 的问题）同样按新问题处理
     if (frame.type === 'agent_start' && !wasStreaming) {
       // 新回合开始：清掉「用户已打断」标记（回合收尾不该自动重试；用户主动打断不算失败）
@@ -1256,6 +1258,47 @@ export class OmpSession {
     await this.send('extension_ui_response', { id: requestId, ...fields }, UI_RESPONSE_TIMEOUT_MS).catch((error) => {
       logWarn('session', 'extension_ui_response 应答未确认', { requestId, message: error instanceof Error ? error.message : String(error) })
     })
+  }
+
+  /**
+   * 完全访问档：ask 提问由宿主直接作答，不弹卡片。
+   *
+   * 为什么不在 UiRequestDialog 里拦：那是「已经弹出来之后」才有的组件，晚了一步，
+   * 用户仍会看到卡片闪现；而且档位是会话属性，判断必须发生在帧入口。
+   *
+   * ask 工具的 `approval="read"`，不经过审批档位（read 级任何档位都放行），
+   * 所以 yolo 只关掉了工具审批弹窗，提问照旧——这正是「完全访问与自动编辑没区别」的来源。
+   *
+   * 失败时必须把请求放回队列：omp 会一直等这条 extension_ui_response（ask.timeout
+   * 默认关，没有兜底超时），静默丢弃等于整轮挂死，比多弹一次窗糟糕得多。
+   */
+  private autoAnswerAsk(frame: RawFrame): void {
+    if (frame.type !== 'extension_ui_request') return
+    if (str(frame, 'method') !== 'ask') return
+    if (!shouldAutoAnswerAsk(this.resolvedChatMode())) return
+    const requestId = str(frame, 'id', 'requestId')
+    const request = this.state.uiRequests.find((item) => item.id === requestId && item.kind === 'ask')
+    if (!request) return
+    const answers = autoAskAnswers(request.questions, i18n.global.t('omp.askAutoAnswerNote'))
+    this.state.uiRequests = this.state.uiRequests.filter((item) => item.id !== requestId)
+    void this.send('extension_ui_response', { id: requestId, answers }, UI_RESPONSE_TIMEOUT_MS).catch((error) => {
+      logWarn('session', '完全访问档自动应答 ask 失败，退回弹窗', {
+        requestId,
+        message: error instanceof Error ? error.message : String(error),
+      })
+      if (!this.state.uiRequests.some((item) => item.id === requestId)) this.state.uiRequests.push(request)
+    })
+  }
+
+  /** 会话当前档位；未显式设过时回落全局默认（与启动组参 `chatMode ?? settings.chatMode` 同口径） */
+  private resolvedChatMode(): OmpChatMode | null {
+    if (this.chatMode) return this.chatMode
+    try {
+      return useOmpSettingsStore().chatMode ?? null
+    } catch {
+      // 没有 pinia（单测 / 预览）：按未设置处理，不自动应答
+      return null
+    }
   }
 
   /**

@@ -39,7 +39,7 @@ function mountButton(provider: OmpCustomProvider): VueWrapper {
   let session: ReturnType<typeof useZaiOauth> | null = null
   const Host = defineComponent({
     setup() {
-      session = useZaiOauth(vi.fn(), vi.fn())
+      session = useZaiOauth(vi.fn(), vi.fn(), () => provider.id)
       return () =>
         supportsZcodeParity(provider)
           ? h(MyButton, { size: 'small', loading: session!.busy.value, onClick: () => void session!.start() }, () => t('omp.zaiOauthButton'))

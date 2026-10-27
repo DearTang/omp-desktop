@@ -191,6 +191,30 @@ export function setPlanPending(tabId: string, pending: boolean): Promise<void> {
   return invokeCommand('set_plan_pending', { tabId, pending })
 }
 
+/**
+ * 计划正文落盘/回读（`<app_data>/plans/<sessionId>.md`）。
+ *
+ * 为什么需要：智能计划把计划当普通助手消息渲染，而 omp 的上下文压缩会改写消息流
+ * ——长会话压缩后计划正文消失，待确认卡片与「恢复后接着做」的依据一起丢。
+ * 引擎自带的 plan mode 用 `local://<slug>-plan.md` 解决同一问题，但它没接到
+ * RPC 命令表上，所以桌面端自己存一份。
+ *
+ * 传空正文字节视作删除（Rust 侧判定），调用方不必区分。
+ */
+export function saveSessionPlan(sessionId: string, content: string): Promise<void> {
+  return invokeCommand('save_session_plan', { sessionId, content })
+}
+
+/** 读回计划正文；会话没有计划时返回空串（不是错误） */
+export function loadSessionPlan(sessionId: string): Promise<string> {
+  return invokeCommand<string>('load_session_plan', { sessionId })
+}
+
+/** 删除某会话的计划文件；不存在视作成功 */
+export function removeSessionPlan(sessionId: string): Promise<void> {
+  return invokeCommand('remove_session_plan', { sessionId })
+}
+
 export function startPty(options: PtyStartOptions): Promise<void> {
   return invokeCommand('pty_start', { ...options })
 }
@@ -1452,9 +1476,12 @@ export function minimaxCreditSetFallback(
  * 与 `openLoginCapture` 的分工：后者抓的是「登录态 token」（给重置额度用），
  * 这里换的是「该账号名下的 zcode-api-key」——系数类活动投放在 billing 平面，
  * 只有 bigmodel 站的 key 时 billing 平面恒空。
+ *
+ * `providerId` 是当前编辑的供应商：Rust 侧按它解析账号档案，会话写进自己的桶，
+ * 同一家的第二个账号各登各的（解析规则只在 Rust 侧有一份实现）。
  */
-export function zaiOauthStart(site?: 'bigmodel' | 'zai'): Promise<ZaiOauthStart> {
-  return invokeCommand<ZaiOauthStart>('zai_oauth_start', { provider: site ?? null })
+export function zaiOauthStart(site: 'bigmodel' | 'zai' | undefined, providerId: string): Promise<ZaiOauthStart> {
+  return invokeCommand<ZaiOauthStart>('zai_oauth_start', { provider: site ?? null, providerId })
 }
 
 /**
@@ -1466,13 +1493,14 @@ export function zaiOauthPoll(): Promise<ZaiOauthPollResult> {
 }
 
 /**
- * 查当前 z.ai 登录态是否可用（探活 `agent/configs`）。
+ * 查某个供应商的 z.ai 登录态是否可用（探活 `agent/configs`）。
  *
  * ZCode 的 JWT 不带 exp，单看载荷判不出是否失效，所以以「服务端还认不认」为准。
- * 用于设置页常驻展示认证状态，以及每次启动应用时的检查提醒。
+ * `providerId` 决定读哪个账号档案：不传供应商就读不到正确的那把会话
+ * （曾经因为这个参数缺失，界面上显示的是别家账号的登录态）。
  */
-export function zaiAuthStatus(): Promise<ZaiAuthStatus> {
-  return invokeCommand<ZaiAuthStatus>('zai_auth_status')
+export function zaiAuthStatus(providerId: string): Promise<ZaiAuthStatus> {
+  return invokeCommand<ZaiAuthStatus>('zai_auth_status', { providerId })
 }
 
 /** 本地 ZCode 套餐通道转发器（127.0.0.1）的端口与令牌；未启动时 reject */
@@ -1483,8 +1511,11 @@ export function zcodeProxyInfo(): Promise<ZcodeProxyInfo> {
 /* ---------- MiniMax Code 通道的自建 OAuth 登录（设备码流程） ---------- */
 
 /** 发起设备码授权：返回授权页地址与用户码（浏览器里完成授权） */
-export function minimaxCodeLoginStart(region: 'cn' | 'en' = 'cn'): Promise<MinimaxCodeLoginStart> {
-  return invokeCommand<MinimaxCodeLoginStart>('minimax_code_login_start', { region })
+export function minimaxCodeLoginStart(
+  region: 'cn' | 'en',
+  providerId: string,
+): Promise<MinimaxCodeLoginStart> {
+  return invokeCommand<MinimaxCodeLoginStart>('minimax_code_login_start', { region, providerId })
 }
 
 /** 轮询一次授权结果：pending / done（凭据已在 Rust 侧落盘）/ failed */
@@ -1492,9 +1523,9 @@ export function minimaxCodeLoginPoll(): Promise<MinimaxCodeLoginPoll> {
   return invokeCommand<MinimaxCodeLoginPoll>('minimax_code_login_poll')
 }
 
-/** 登录态只读状态（形态，不含 token 明文） */
-export function minimaxCodeAuthStatus(): Promise<MinimaxCodeAuthStatus> {
-  return invokeCommand<MinimaxCodeAuthStatus>('minimax_code_auth_status')
+/** 登录态只读状态（形态，不含 token 明文）；按供应商读各自账号档案的凭据 */
+export function minimaxCodeAuthStatus(providerId: string): Promise<MinimaxCodeAuthStatus> {
+  return invokeCommand<MinimaxCodeAuthStatus>('minimax_code_auth_status', { providerId })
 }
 
 /**

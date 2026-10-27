@@ -47,6 +47,7 @@ import { sessionSpawnModelArgs, usableRecordedModel } from '@/services/omp/sessi
 import { guardInjectionFor, ruleCountFor } from './components/guard-injection'
 import { loadWelcomeDraft, saveWelcomeDraft } from './components/welcome-draft'
 import { findPendingPlanId } from '@/services/omp/turn-stats'
+import { persistPlan, planResumeNote, readStoredPlan } from '@/services/omp/plan-store'
 import {
   AUTO_TITLE_LENGTH,
   nameSessionTitle,
@@ -1481,6 +1482,24 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
           })
         })
       }
+      // 计划回读：上下文压缩会改写消息流，长会话恢复后计划正文可能已不在历史里。
+      // 落盘副本是唯一凭据，以提示形态注入（不进消息流，避免伪造助手消息污染
+      // 转录与「待确认」判定）。消息流里计划还完整时不注入，否则模型看到两份。
+      if (!session.isDisposed && !session.state.status.exited) {
+        void readStoredPlan(session.state.status.sessionId)
+          .then((stored) => {
+            const note = planResumeNote(stored, session.state.messages)
+            if (!note || session.isDisposed || session.state.status.exited) return
+            return session.prompt(note, 'followUp')
+          })
+          .catch((error: unknown) => {
+            // 注入失败不打断 resume：计划是增强信息，不是会话可用性的前提
+            logWarn('plan', '恢复时注入计划失败', {
+              tabId: session.tabId,
+              message: error instanceof Error ? error.message : String(error),
+            })
+          })
+      }
     })
     // 闸门必须在任何 await 用户动作之前就位：initialLoad 自身也要 settle（不是 reject），
     // 所以这里包一层 catch——加载失败不该把会话锁死（进程退出仍由 exited 负责拦截）。
@@ -1613,6 +1632,7 @@ async function restartSession(reasonKey: string): Promise<void> {
   planLinkPrevMode.delete(task.tabId)
   planLinkSwitching.delete(task.tabId)
   planGateOpen.delete(task.tabId)
+  planSaved.delete(task.tabId)
   openTasks.value = openTasks.value.filter((item) => item.tabId !== task.tabId)
   try {
     await createSession({ taskId: sessionId, title: task.title, resumeId: sessionId, workspace: task.workspace })
@@ -1990,6 +2010,22 @@ const pendingPlanAwaiting = computed(() => {
  */
 const planGateOpen = new Map<string, boolean>()
 
+/**
+ * 各会话「最近一次已落盘的计划正文」（tabId → 正文）。
+ *
+ * 按会话记账而不是单个模块级变量：切会话时不会把 A 的计划当成 B 的已存副本，
+ * 否则 B 的计划永远判定为「没变化」而落不了盘。
+ */
+const planSaved = new Map<string, { text: string }>()
+function planSavedFor(tabId: string): { text: string } {
+  let entry = planSaved.get(tabId)
+  if (!entry) {
+    entry = { text: '' }
+    planSaved.set(tabId, entry)
+  }
+  return entry
+}
+
 watch(pendingPlanAwaiting, (planId) => {
   const session = activeSession.value
   if (!session) return
@@ -2000,6 +2036,9 @@ watch(pendingPlanAwaiting, (planId) => {
     void setPlanPending(session.tabId, true).catch((error) => {
       logWarn('plan', '关闭 todo 续跑提醒失败', { tab: session.tabId, error: String(error) })
     })
+    // 计划刚停下等确认：正文此刻完整地躺在消息流里，落一份到磁盘，供上下文压缩
+    // 之后、或换台设备恢复会话时取回。与上面的闸门同一时刻，不另起判定。
+    void persistPlan(session.state.status.sessionId, session.state.messages, planSavedFor(session.tabId))
     return
   }
   if (!planId && planGateOpen.get(session.tabId) === true) {
@@ -2352,6 +2391,7 @@ function closeTask(taskId: string) {
     // 闸门记账同批回收：会话已关（overlay 随进程消失），留着会让下次同 tabId
     // 复用时误判「闸门已关」而跳过下发
     planGateOpen.delete(task.tabId)
+    planSaved.delete(task.tabId)
     openTasks.value = openTasks.value.filter((item) => item.taskId !== taskId)
     if (activeTaskId.value === taskId) {
       // 显式跳到欢迎态（task=new），否则 onActivated 的「恢复最近会话」会把刚关的任务又拉回来

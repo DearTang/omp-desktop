@@ -48,7 +48,7 @@ export interface AgentBadgeItem {
 
 /* ---------- 智能计划识别（待确认判定与消息行渲染共用） ---------- */
 
-const PLAN_HEADINGS = ['## 实施计划', '## Implementation Plan']
+export const PLAN_HEADINGS = ['## 实施计划', '## Implementation Plan']
 
 /** 助手消息正文带「## 实施计划」标题 → 挂计划卡片 */
 export function isPlanMessage(message: { role: string; text: string }): boolean {

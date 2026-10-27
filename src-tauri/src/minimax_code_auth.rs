@@ -116,6 +116,15 @@ fn store_path() -> Option<&'static std::path::Path> {
     STORE_PATH.get().map(|path| path.as_path())
 }
 
+/// 存量单账号凭据的迁移目标档案：内置 MiniMax 档案 id（也是默认供应商 id）。
+const LEGACY_PROFILE: &str = "minimax";
+
+/// 凭据文件形状：**账号档案 → 登录态**。
+///
+/// 早期版本只存一份扁平对象（全局一把会话），第二个 MiniMax 供应商会顶掉
+/// 第一个的登录态。读老文件时按 [`LEGACY_PROFILE`] 收编，无感迁移。
+type Store = std::collections::BTreeMap<String, StoredAuth>;
+
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 struct StoredAuth {
@@ -140,22 +149,68 @@ impl std::fmt::Debug for StoredAuth {
     }
 }
 
-fn load_store() -> Option<StoredAuth> {
-    let text = std::fs::read_to_string(store_path()?).ok()?;
-    serde_json::from_str(&text).ok()
+/// 读整份档案表。老形状（扁平 `StoredAuth`）会被就地收编成 `{ minimax: … }`。
+fn load_store() -> Store {
+    match store_path() {
+        Some(path) => load_store_from(path),
+        None => Store::new(),
+    }
 }
 
-fn save_store(auth: &StoredAuth) {
-    let Some(path) = store_path() else {
-        // 路径没装上（启动时 app_config_dir 失败）：凭据只活在内存缓存里，
-        // 重启即「未登录」。不报日志的话，用户只会看到「登录成功但下次要重登」。
-        log::warn!("MiniMax 登录态未落盘：凭据路径未初始化");
-        return;
+/// 同 [`load_store`]，但显式给路径（单测用临时目录）。
+fn load_store_from(path: &std::path::Path) -> Store {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Store::new();
     };
+    if text.trim().is_empty() {
+        return Store::new();
+    }
+    if let Ok(store) = serde_json::from_str::<Store>(&text) {
+        return store;
+    }
+    // 扁平对象 = 全局一把会话（升级前的形状）：归到内置档案下，用户不用重登。
+    match serde_json::from_str::<StoredAuth>(&text) {
+        Ok(auth) => Store::from([(LEGACY_PROFILE.to_string(), auth)]),
+        Err(error) => {
+            log::warn!("MiniMax 登录态文件无法解析，按未登录处理：{error}");
+            Store::new()
+        }
+    }
+}
+
+fn load_profile(profile: &str) -> Option<StoredAuth> {
+    load_store().remove(profile.trim())
+}
+
+/// 只改一条档案，其余原样保留（两个供应商各登各的）。
+fn save_profile(profile: &str, auth: &StoredAuth) {
+    match store_path() {
+        Some(path) => save_profile_at(path, profile, auth),
+        None => {
+            // 路径没装上（启动时 app_config_dir 失败）：凭据只活在内存缓存里，
+            // 重启即「未登录」。不报日志的话，用户只会看到「登录成功但下次要重登」。
+            log::warn!("MiniMax 登录态未落盘：凭据路径未初始化");
+        }
+    }
+}
+
+/// 同 [`save_profile`]，但显式给路径（单测用临时目录）。
+///
+/// 整份档案表是「读-改-写」：并发两次保存（两家供应商同时登录 / 刷新）
+/// 各自读到旧表、各自写回，后写的那次会把先写的那条静默抹掉。写入串行化。
+fn save_profile_at(path: &std::path::Path, profile: &str, auth: &StoredAuth) {
+    let profile = profile.trim();
+    if profile.is_empty() {
+        log::warn!("MiniMax 登录态未落盘：账号档案为空");
+        return;
+    }
+    let _guard = lock(&WRITE_LOCK);
+    let mut store = load_store_from(path);
+    store.insert(profile.to_string(), auth.clone());
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    match serde_json::to_vec_pretty(auth) {
+    match serde_json::to_vec_pretty(&store) {
         Ok(bytes) => {
             if let Err(error) = crate::file_storage::atomic_write_credential(path, &bytes) {
                 log::warn!("MiniMax 登录态落盘失败：{error}");
@@ -167,7 +222,11 @@ fn save_store(auth: &StoredAuth) {
 
 /* ---------- 取登录态（转发器热路径） ---------- */
 
-static CACHE: Mutex<Option<(CodeAuth, SystemTime)>> = Mutex::new(None);
+static CACHE: Mutex<std::collections::BTreeMap<String, (CodeAuth, SystemTime)>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// 档案表写入串行化：读-改-写跨了两次文件访问，见 [`save_profile_at`]。
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// 刷新单飞锁：refresh token 一次性，并发刷新会互相顶掉登录态。
 static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -207,9 +266,16 @@ impl AuthError {
     }
 }
 
-/// 取可用的 access token：未过期直接用，过期就用自管 refresh token 换新。
-pub(crate) async fn resolve() -> Result<CodeAuth, AuthError> {
-    if let Some(hit) = cached() {
+/// 取某账号档案可用的 access token：未过期直接用，过期就用自管 refresh token 换新。
+///
+/// `profile` 由调用方按供应商解析（转发器走 [`crate::quota::account_profile_for_provider_installed`]），
+/// 同一家的第二个账号各用各的凭据与缓存条目。
+pub(crate) async fn resolve(profile: &str) -> Result<CodeAuth, AuthError> {
+    let profile = profile.trim();
+    if profile.is_empty() {
+        return Err(AuthError::invalid(LOGIN_HINT));
+    }
+    if let Some(hit) = cached(profile) {
         return Ok(hit);
     }
     // 刷新必须单飞：refresh token 是一次性的（谁刷新谁把对方的登录态顶掉）。
@@ -217,10 +283,10 @@ pub(crate) async fn resolve() -> Result<CodeAuth, AuthError> {
     // 被误报成「登录态已失效」——凭据其实有效。
     // 锁内重查缓存（双检）：等锁期间前一个刷新已经把新 token 写进缓存。
     let _guard = REFRESH_LOCK.lock().await;
-    if let Some(hit) = cached() {
+    if let Some(hit) = cached(profile) {
         return Ok(hit);
     }
-    let stored = load_store().ok_or_else(|| AuthError::invalid(LOGIN_HINT))?;
+    let stored = load_profile(profile).ok_or_else(|| AuthError::invalid(LOGIN_HINT))?;
     let region = Region::from_str(&stored.region).unwrap_or(Region::Cn);
     if stored.access_token.is_empty() {
         return Err(AuthError::invalid(LOGIN_HINT));
@@ -230,29 +296,36 @@ pub(crate) async fn resolve() -> Result<CodeAuth, AuthError> {
     } else if stored.refresh_token.is_empty() {
         Err(AuthError::invalid(LOGIN_HINT))
     } else {
-        refresh(stored, region).await
+        refresh(profile, stored, region).await
     }?;
     if let Ok(mut cache) = CACHE.lock() {
-        *cache = Some((resolved.clone(), SystemTime::now()));
+        cache.insert(profile.to_string(), (resolved.clone(), SystemTime::now()));
     }
     Ok(resolved)
 }
 
 /// 登录态变化（重新登录 / 401 被拒）后清缓存，下个请求重新取。
-pub(crate) fn invalidate() {
+///
+/// 传档案时只清那一条：A 账号被拒不该让 B 账号也跟着重读盘。
+pub(crate) fn invalidate(profile: Option<&str>) {
     if let Ok(mut cache) = CACHE.lock() {
-        *cache = None;
+        match profile.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(profile) => {
+                cache.remove(profile);
+            }
+            None => cache.clear(),
+        }
     }
 }
 
-fn cached() -> Option<CodeAuth> {
+fn cached(profile: &str) -> Option<CodeAuth> {
     let cache = CACHE.lock().ok()?;
-    let (auth, at) = cache.as_ref()?;
+    let (auth, at) = cache.get(profile)?;
     (at.elapsed().ok()? < CACHE_TTL).then(|| auth.clone())
 }
 
 /// 用自管 refresh token 换新（自己的 token，轮换无副作用）。
-async fn refresh(stored: StoredAuth, region: Region) -> Result<CodeAuth, AuthError> {
+async fn refresh(profile: &str, stored: StoredAuth, region: Region) -> Result<CodeAuth, AuthError> {
     let form = [
         ("grant_type", "refresh_token"),
         ("refresh_token", stored.refresh_token.as_str()),
@@ -276,7 +349,7 @@ async fn refresh(stored: StoredAuth, region: Region) -> Result<CodeAuth, AuthErr
         refresh_token: grant.refresh_token,
         expires_at_ms: grant.expires_at_ms,
     };
-    save_store(&next);
+    save_profile(profile, &next);
     Ok(CodeAuth { token: next.access_token, region })
 }
 
@@ -366,6 +439,8 @@ async fn post_form(
 #[derive(Clone)]
 struct LoginFlow {
     region: Region,
+    /// 这次登录写入哪个账号档案（start 时定下，poll 收尾沿用）
+    profile: String,
     /// 轮询用的字段名 + 码值：标准形态是 `device_code=<device_code>`，
     /// 账号式网关只发 user_code，要求按 `user_code=<user_code>` 轮询
     polling_field: &'static str,
@@ -418,7 +493,11 @@ pub struct AuthStatus {
 }
 
 /// 发起设备码授权：请求授权码并把流程态存内存（每次 start 覆盖上一次）。
-async fn start_login(region: Region) -> Result<LoginStart, String> {
+async fn start_login(region: Region, profile: &str) -> Result<LoginStart, String> {
+    let profile = profile.trim();
+    if profile.is_empty() {
+        return Err("请先填写供应商 ID 再登录".into());
+    }
     let (verifier, challenge) = pkce_pair();
     let form = [
         ("client_id", CLIENT_ID),
@@ -438,6 +517,7 @@ async fn start_login(region: Region) -> Result<LoginStart, String> {
 
     *lock_flow() = Some(LoginFlow {
         region,
+        profile: profile.to_string(),
         polling_field: parsed.polling_field,
         polling_code: parsed.polling_code,
         code_verifier: verifier,
@@ -485,13 +565,16 @@ async fn poll_login() -> LoginPoll {
     match classify_token_response(&body, now_ms()) {
         TokenOutcome::Grant(grant) => {
             clear_flow();
-            save_store(&StoredAuth {
-                region: flow.region.as_str().to_string(),
-                access_token: grant.access_token,
-                refresh_token: grant.refresh_token,
-                expires_at_ms: grant.expires_at_ms,
-            });
-            invalidate();
+            save_profile(
+                &flow.profile,
+                &StoredAuth {
+                    region: flow.region.as_str().to_string(),
+                    access_token: grant.access_token,
+                    refresh_token: grant.refresh_token,
+                    expires_at_ms: grant.expires_at_ms,
+                },
+            );
+            invalidate(Some(&flow.profile));
             LoginPoll { status: "done".into(), error: None }
         }
         TokenOutcome::Pending => LoginPoll { status: "pending".into(), error: None },
@@ -512,8 +595,8 @@ async fn poll_login() -> LoginPoll {
 
 /// 登录态只读状态（形态，不含明文）。有 refresh token 时按可用展示：
 /// 第一次调用会自动换新，不该让用户看到一个马上要过期的红点。
-fn auth_status() -> AuthStatus {
-    let Some(stored) = load_store() else {
+fn auth_status(profile: &str) -> AuthStatus {
+    let Some(stored) = load_profile(profile) else {
         return AuthStatus { state: "none".into(), expires_at_ms: 0 };
     };
     let state = if stored.access_token.is_empty() {
@@ -660,9 +743,14 @@ fn classify_token_response(body: &Value, now_ms: u64) -> TokenOutcome {
 /* ---------- Tauri 命令 ---------- */
 
 #[tauri::command]
-pub async fn minimax_code_login_start(region: String) -> Result<LoginStart, String> {
+pub async fn minimax_code_login_start(
+    app: tauri::AppHandle,
+    region: String,
+    provider_id: String,
+) -> Result<LoginStart, String> {
     let region = Region::from_str(&region).unwrap_or(Region::Cn);
-    start_login(region).await
+    let profile = crate::quota::account_profile_for_provider(&app, &provider_id);
+    start_login(region, &profile).await
 }
 
 #[tauri::command]
@@ -671,8 +759,12 @@ pub async fn minimax_code_login_poll() -> Result<LoginPoll, String> {
 }
 
 #[tauri::command]
-pub async fn minimax_code_auth_status() -> Result<AuthStatus, String> {
-    Ok(auth_status())
+pub async fn minimax_code_auth_status(
+    app: tauri::AppHandle,
+    provider_id: String,
+) -> Result<AuthStatus, String> {
+    let profile = crate::quota::account_profile_for_provider(&app, &provider_id);
+    Ok(auth_status(&profile))
 }
 
 #[cfg(test)]
@@ -988,5 +1080,68 @@ mod tests {
         assert_eq!(body.get("error").and_then(|v| v.as_str()), Some("invalid_grant"));
 
         server.abort();
+    }
+
+    /// 两把账号各登各的：写 A 不许动 B，读 A 不许读到 B。
+    #[test]
+    fn store_keeps_profiles_isolated() {
+        let dir = std::env::temp_dir().join(format!("ompdesktop-mcode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("minimax-code-auth.json");
+
+        let auth = |token: &str| StoredAuth {
+            region: "cn".into(),
+            access_token: token.into(),
+            refresh_token: format!("{token}-refresh"),
+            expires_at_ms: 42,
+        };
+        save_profile_at(&path, "minimax", &auth("token-a"));
+        save_profile_at(&path, "minimax-wu", &auth("token-b"));
+
+        let store = load_store_from(&path);
+        assert_eq!(store.get("minimax").unwrap().access_token, "token-a");
+        assert_eq!(store.get("minimax-wu").unwrap().access_token, "token-b");
+
+        // 覆盖写 A：B 必须原样还在
+        save_profile_at(&path, "minimax", &auth("token-a2"));
+        let store = load_store_from(&path);
+        assert_eq!(store.get("minimax").unwrap().access_token, "token-a2");
+        assert_eq!(store.get("minimax-wu").unwrap().access_token, "token-b");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 升级前的扁平文件（全局一把会话）按内置档案收编：老用户不用重登。
+    #[test]
+    fn legacy_flat_store_is_adopted_by_the_builtin_profile() {
+        let dir = std::env::temp_dir().join(format!("ompdesktop-mcode-legacy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("minimax-code-auth.json");
+        std::fs::write(
+            &path,
+            r#"{"region":"cn","accessToken":"old-token","refreshToken":"old-refresh","expiresAtMs":99}"#,
+        )
+        .unwrap();
+
+        let store = load_store_from(&path);
+        let adopted = store.get(LEGACY_PROFILE).expect("老文件该归到内置档案");
+        assert_eq!(adopted.access_token, "old-token");
+        assert_eq!(store.len(), 1, "不该凭空多出别的档案");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 读不到 / 坏文件一律按「未登录」处理，不 panic（凭据是可缺失资源）。
+    #[test]
+    fn missing_or_broken_store_reads_as_logged_out() {
+        let dir = std::env::temp_dir().join(format!("ompdesktop-mcode-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(load_store_from(&dir.join("absent.json")).is_empty());
+
+        let broken = dir.join("broken.json");
+        std::fs::write(&broken, "{not json").unwrap();
+        assert!(load_store_from(&broken).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -137,6 +137,10 @@ struct FlowState {
     poll_token: String,
     /// 授权走的站点：换 key 四跳要用同一个业务面域名
     provider: Option<OauthProvider>,
+    /// 这次登录写入哪个账号档案（start 时按供应商解析一次，poll 收尾沿用）。
+    ///
+    /// 不能等到 poll 再解析：用户可能中途切了供应商，那会把 A 的会话写进 B 的桶。
+    profile: String,
     /// 换 key 四跳进行中：挡住重叠的第二次 poll（前端 2s 一拍、四跳可能更慢）
     inflight: bool,
     /// 兑换结果。`Some` 之后重复 poll 直接回它，不再跑换 key 四跳。
@@ -239,7 +243,14 @@ impl OauthProvider {
 }
 
 /// 发起 OAuth 流程，返回要在浏览器里打开的授权页地址。
-pub async fn start(provider: OauthProvider) -> Result<ZaiOauthStart, String> {
+///
+/// `profile` 是这次登录要写入的账号档案（调用方按供应商解析好），
+/// 会话桶键由它决定——同一家的第二个账号各写各的。
+pub async fn start(provider: OauthProvider, profile: &str) -> Result<ZaiOauthStart, String> {
+    let profile = profile.trim();
+    if profile.is_empty() {
+        return Err("请先填写供应商 ID 再登录".into());
+    }
     // 每次 start 都开新流程：覆盖上一次的中间态，避免旧 flow 的 poll 结果串味
     let poll_token = random_hex(32);
 
@@ -269,6 +280,7 @@ pub async fn start(provider: OauthProvider) -> Result<ZaiOauthStart, String> {
         flow_id,
         poll_token,
         provider: Some(provider),
+        profile: profile.to_string(),
         inflight: false,
         settled: None,
     });
@@ -307,7 +319,7 @@ fn random_hex(len: usize) -> String {
 
 /// 查一次授权状态。未完成返回 `pending`；完成后兑换 key 并做套餐检测。
 pub async fn poll(app: tauri::AppHandle) -> ZaiOauthPoll {
-    let (flow_id, poll_token, settled, provider) = {
+    let (flow_id, poll_token, settled, provider, profile) = {
         let flow = lock_flow();
         match flow.as_ref() {
             None => return ZaiOauthPoll::failed("尚未发起授权，请先点击登录"),
@@ -316,6 +328,7 @@ pub async fn poll(app: tauri::AppHandle) -> ZaiOauthPoll {
                 state.poll_token.clone(),
                 state.settled.clone(),
                 state.provider.unwrap_or(OauthProvider::Bigmodel),
+                state.profile.clone(),
             ),
         }
     };
@@ -412,7 +425,7 @@ pub async fn poll(app: tauri::AppHandle) -> ZaiOauthPoll {
         .unwrap_or("")
         .to_string();
 
-    match finish(app, provider, &jwt, &access_token, &data).await {
+    match finish(app, provider, &profile, &jwt, &access_token, &data).await {
         Ok(settled) => {
             // 换 key 成功即视为流程终点：闸与结果一起落，后续 poll 直接回缓存
             if let Some(flow) = lock_flow().as_mut() {
@@ -444,15 +457,16 @@ fn done_poll(settled: Settled) -> ZaiOauthPoll {
 async fn finish(
     app: tauri::AppHandle,
     provider: OauthProvider,
+    profile: &str,
     jwt: &str,
     access_token: &str,
     poll_data: &Value,
 ) -> Result<Settled, String> {
     let api_key = exchange_api_key(provider, access_token).await?;
 
-    // 凭据落盘：与 auth_capture 的 zcode 档案同位置，让 zcode_reset 双凭据与
-    // 下次 billing 查询直接可用。key 明文不落盘（前端草稿持有即可）。
-    persist_session(app, jwt, access_token, poll_data);
+    // 凭据落盘：写进该供应商绑定的账号档案桶（与 zcode_reset 双凭据读取同一把键），
+    // 下次 billing 查询与重置次数直接可用。key 明文不落盘（前端草稿持有即可）。
+    persist_session(app, profile, jwt, access_token, poll_data);
 
     let plans = preview_plans(jwt).await.unwrap_or_else(|error| {
         // 只读增强失败不该把登录判死，但要说清发生了什么
@@ -818,10 +832,17 @@ fn account_label(poll_data: &Value, jwt: &str) -> String {
 /// 明文 key **不落盘**：它只作为 command 返回值进主窗口草稿，落盘会多留一份副本。
 /// 写入复用 `auth_capture` 的凭据文件形状（`token` + `extras`），让
 /// `zcode_reset` 的双凭据读取与之后的 billing 查询直接复用现有链路。
-fn persist_session(app: tauri::AppHandle, jwt: &str, access_token: &str, poll_data: &Value) {
+fn persist_session(
+    app: tauri::AppHandle,
+    profile: &str,
+    jwt: &str,
+    access_token: &str,
+    poll_data: &Value,
+) {
     use std::collections::BTreeMap;
 
-    if jwt.trim().is_empty() {
+    let profile = profile.trim();
+    if jwt.trim().is_empty() || profile.is_empty() {
         return;
     }
     let jwt = jwt.trim();
@@ -851,7 +872,7 @@ fn persist_session(app: tauri::AppHandle, jwt: &str, access_token: &str, poll_da
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
             Err(error) => return Err(format!("读取凭据文件失败：{error}")),
         };
-        all.insert("zcode".to_string(), serde_json::to_value(&credential).unwrap_or_default());
+        all.insert(profile.to_string(), serde_json::to_value(&credential).unwrap_or_default());
         let text =
             serde_json::to_string_pretty(&all).map_err(|error| format!("序列化凭据失败：{error}"))?;
         crate::file_storage::atomic_write_credential(&path, text.as_bytes())
@@ -880,9 +901,15 @@ fn parse_provider(raw: Option<&str>) -> Result<OauthProvider, String> {
 }
 
 #[tauri::command]
-pub async fn zai_oauth_start(provider: Option<String>) -> Result<ZaiOauthStart, String> {
+pub async fn zai_oauth_start(
+    app: tauri::AppHandle,
+    provider: Option<String>,
+    provider_id: String,
+) -> Result<ZaiOauthStart, String> {
     let provider = parse_provider(provider.as_deref())?;
-    start(provider).await
+    // 档案在这里解析一次并随流程固定：poll 收尾时用户可能已经切了供应商。
+    let profile = super::account_profile_for_provider(&app, &provider_id);
+    start(provider, &profile).await
 }
 
 #[tauri::command]
@@ -910,9 +937,17 @@ pub struct ZaiAuthStatus {
     pub plans: usize,
 }
 
-/// 查当前 z.ai 登录态是否可用。
-pub async fn auth_status(app: tauri::AppHandle) -> ZaiAuthStatus {
-    let jwt = crate::auth_capture::read_captured_credential(&app, "zcode", "zcodejwttoken")
+/// 查某个供应商绑定的 z.ai 登录态是否可用。
+///
+/// 桶键由 [`super::account_profile_for_provider`] 按「供应商 → 账号档案」解析：
+/// 同一家的第二个账号有自己的档案，不会读到别家的会话（这正是
+/// 「明明没登录却显示登录态可用」的根因）。
+pub async fn auth_status(app: tauri::AppHandle, provider_id: &str) -> ZaiAuthStatus {
+    let profile = super::account_profile_for_provider(&app, provider_id);
+    if profile.is_empty() {
+        return ZaiAuthStatus { state: "none".into(), ..Default::default() };
+    }
+    let jwt = crate::auth_capture::read_captured_credential(&app, &profile, "zcodejwttoken")
         .unwrap_or_default();
     if jwt.trim().is_empty() {
         return ZaiAuthStatus { state: "none".into(), ..Default::default() };
@@ -920,7 +955,7 @@ pub async fn auth_status(app: tauri::AppHandle) -> ZaiAuthStatus {
 
     let captured_at = crate::auth_capture::account_token_status(app.clone())
         .ok()
-        .and_then(|status| status.get("zcode").and_then(|item| item.get("capturedAt")).cloned())
+        .and_then(|status| status.get(&profile).and_then(|item| item.get("capturedAt")).cloned())
         .and_then(|value| value.as_str().map(str::to_string))
         .unwrap_or_default();
 
@@ -966,8 +1001,8 @@ pub async fn auth_status(app: tauri::AppHandle) -> ZaiAuthStatus {
 }
 
 #[tauri::command]
-pub async fn zai_auth_status(app: tauri::AppHandle) -> ZaiAuthStatus {
-    auth_status(app).await
+pub async fn zai_auth_status(app: tauri::AppHandle, provider_id: String) -> ZaiAuthStatus {
+    auth_status(app, &provider_id).await
 }
 
 #[cfg(test)]
@@ -1173,6 +1208,7 @@ mod tests {
                 flow_id: "f".into(),
                 poll_token: "p".into(),
                 provider: Some(OauthProvider::Bigmodel),
+                profile: "zcode".into(),
                 inflight: true,
                 settled: None,
             });

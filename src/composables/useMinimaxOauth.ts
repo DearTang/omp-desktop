@@ -63,6 +63,8 @@ export interface MinimaxOauthSession {
 export function useMinimaxOauth(
   onDone: () => void,
   onFailed: (reason: string) => void,
+  /** 当前编辑的供应商 id：登录态与凭据按它的账号档案存取 */
+  providerId: () => string,
 ): MinimaxOauthSession {
   const busy = ref(false)
   const verificationUri = ref('')
@@ -89,8 +91,14 @@ export function useMinimaxOauth(
   }
 
   async function refresh(): Promise<void> {
+    // 供应商 id 还没填：没有账号档案可读，直接按未登录展示（不发 IPC）
+    if (!providerId().trim()) {
+      state.value = 'none'
+      expiresAtMs.value = 0
+      return
+    }
     try {
-      const status = await minimaxCodeAuthStatus()
+      const status = await minimaxCodeAuthStatus(providerId())
       state.value = status.state
       expiresAtMs.value = status.expiresAtMs
     } catch {
@@ -131,7 +139,7 @@ export function useMinimaxOauth(
     busy.value = true
     clearPrompt()
     try {
-      const started = await minimaxCodeLoginStart(site)
+      const started = await minimaxCodeLoginStart(site, providerId())
       verificationUri.value = started.verificationUri
       userCode.value = started.userCode
       intervalMs = Math.min(

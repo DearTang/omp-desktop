@@ -14,7 +14,7 @@
  * - 目录快照落 localStorage：进面板立刻有清单，只有超过 TTL 或订阅登录刷新等场景才
  *   spawn omp（冷启动秒级，不该每次都等）。
  */
-import { computed, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import { useLocale } from '@/composables/useLocale'
 import { MyButton, MyDialog, MyDraggableList, MyEmpty, MyIcon, confirmDialog, confirmDialogAction, toast } from '@/components/MyUI'
@@ -362,6 +362,7 @@ const minimaxOauth = useMinimaxOauth(
   (reason) => {
     toast(reason === 'timeout' ? t('omp.minimaxLoginTimeout') : reason, { type: 'warning' })
   },
+  () => draft.value.id.trim(),
 )
 
 const minimaxLogin = computed(() => ({
@@ -427,12 +428,26 @@ const zaiAuthTimeText = computed(() => {
  *
  * `silent` = 启动时的静默检查（不弹错误）；用户在设置页手动点「重新检查」时
  * 要把结果说明白，所以后者会 toast。
+ *
+ * 结果按供应商归属：切换供应商的瞬间，上一家还在飞的探活可能后到，
+ * 用序号把它丢掉，否则徽标会显示成上一家的结论（这正是本次缺陷的形态）。
  */
+let zaiAuthProbeSeq = 0
+
 async function recheckZaiAuth(manual = false): Promise<boolean> {
   if (!isTauriRuntime()) return false
+  const providerId = draft.value.id.trim()
+  // 供应商 id 还没填：没有档案可读，直接按未登录展示（不打扰、不发网络请求）
+  if (!providerId) {
+    zaiAuth.value = { state: 'none', account: '', capturedAt: '', plans: 0 }
+    return false
+  }
+  const seq = ++zaiAuthProbeSeq
   zaiAuthChecking.value = true
   try {
-    const status = await zaiAuthStatus()
+    const status = await zaiAuthStatus(providerId)
+    // 已经切到别的供应商：这次结果不属于当前界面，整个丢掉（含 toast）
+    if (seq !== zaiAuthProbeSeq) return status.state === 'valid'
     zaiAuth.value = status
     if (manual) {
       const message =
@@ -445,6 +460,7 @@ async function recheckZaiAuth(manual = false): Promise<boolean> {
     }
     return status.state === 'valid'
   } catch (error) {
+    if (seq !== zaiAuthProbeSeq) return zaiAuth.value.state === 'valid'
     // 探活本身失败（网络断等）：不当成「未登录」，保持上一次的状态显示
     if (manual) {
       toast(t('omp.zaiAuthCheckFailed', { reason: error instanceof Error ? error.message : String(error) }), {
@@ -453,7 +469,7 @@ async function recheckZaiAuth(manual = false): Promise<boolean> {
     }
     return zaiAuth.value.state === 'valid'
   } finally {
-    zaiAuthChecking.value = false
+    if (seq === zaiAuthProbeSeq) zaiAuthChecking.value = false
   }
 }
 
@@ -465,6 +481,40 @@ function handleZaiLoginGranted(apiKey: string, site: ZaiSite): void {
   // 登录后顺手刷新状态行：用户立刻看到「已认证」而不是还挂着旧状态
   void recheckZaiAuth()
 }
+
+/**
+ * 换供应商就重探两条通道的登录态。
+ *
+ * 登录态是**按供应商**的（各自绑一个账号档案），切过去不重查就会把上一家的
+ * 结论留在徽标上——「没登录却显示登录态可用」就是这么来的。
+ *
+ * 两种情况分开处理：
+ * - 首次拿到 id（配置加载/新建供应商后填了 id）：直接探活，不必先清空；
+ * - 真正的切换（id 从 A 变 B）：**立刻**清掉旧结论，再防抖去查——id 输入框
+ *   逐字触发时不必每敲一个字符打一次网络。
+ */
+let authProbeTimer: ReturnType<typeof setTimeout> | null = null
+watch(
+  () => draft.value.id.trim(),
+  (nextId, previousId) => {
+    if (!nextId) return
+    if (!previousId) {
+      void recheckZaiAuth()
+      void minimaxOauth.refresh()
+      return
+    }
+    // 立刻失效旧结论：等网络返回的这段时间也不能显示别家的状态
+    zaiAuth.value = { state: 'none', account: '', capturedAt: '', plans: 0 }
+    minimaxOauth.state.value = 'none'
+    minimaxOauth.expiresAtMs.value = 0
+    if (authProbeTimer) clearTimeout(authProbeTimer)
+    authProbeTimer = setTimeout(() => {
+      authProbeTimer = null
+      void recheckZaiAuth()
+      void minimaxOauth.refresh()
+    }, 400)
+  },
+)
 
 /**
  * 未保存修改检测：保存成功后写入 `originalSnapshot`，`selectProvider` /
@@ -1635,6 +1685,7 @@ onDeactivated(() => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('beforeunload', beforeUnloadHandler)
+  if (authProbeTimer) clearTimeout(authProbeTimer)
 })
 
 /**
@@ -2266,7 +2317,7 @@ onBeforeRouteLeave(async () => {
     <ProviderLoginDialog v-model="loginOpen" @authenticated="handleProviderAuthenticated" />
 
     <!-- 切到 Coding Plan 通道时的强制登录向导：拿不到 key 就不算切完 -->
-    <ZaiLoginDialog v-model="zaiLoginOpen" @granted="handleZaiLoginGranted" />
+    <ZaiLoginDialog v-model="zaiLoginOpen" :provider-id="draft.id.trim()" @granted="handleZaiLoginGranted" />
 
     <!-- 单个供应商的配额查询配置：凭据落应用私有配置目录（不在 localStorage） -->
     <QuotaQueryDialog

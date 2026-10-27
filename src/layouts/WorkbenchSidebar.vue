@@ -58,6 +58,7 @@ import { rekeyProjectMemories } from '@/services/omp/session-memories'
 import { logInfo } from '@/services/logger'
 import { useBusinessTypeLabel } from '@/composables/useBusinessTypeLabel'
 import { useAppPerf } from '@/composables/useAppPerf'
+import { formatFileSize } from '@/utils/format'
 import AppPerfPanel from './components/AppPerfPanel.vue'
 import { useOmpPromptsStore } from '@/stores/modules/omp-prompts'
 import { appUpdateAvailable, appUpdateTag } from '@/services/omp/app-update-flag'
@@ -557,8 +558,9 @@ function killSession(taskId: string) {
  * 而不释放任何真实内存（实测整树截断 2.9GB，提交量 4131MB→4131MB，代价是换页风暴，
  * 正在跑的会话直接卡顿）。
  *
- * 树里「用户项目工具」（tsserver / 索引 / 编译器）不计入主读数：它们随会话结束
- * 而退出，不是应用的常驻开销（实测这类占树内 47%）。
+ * 主读数是**整棵树**、不做排除：树里每个进程都是本应用拉起来的，其中
+ * 「用户项目工具」（tsserver / 测试 worker / 编译器）也照算——它们此刻确实占着
+ * 物理内存，剔掉只会让分类明细加起来对不上主读数。
  */
 const perf = useAppPerf()
 const perfAvailable = perf.available
@@ -584,14 +586,17 @@ const releasing = ref(false)
  * 正在流式输出、有工具在跑、有子代理在跑的会话一律不碰——结束它们会腰斩当前回合。
  * 会话记录保留，再点即 resume 重建。
  *
- * 这是唯一真能降低内存占用的手段：截断工作集只是把页踢回页面文件。
+ * 没有候选时不能只说「没有可释放的」：用户点这个按钮的场景恰恰是「内存已经很高了」，
+ * 而占满内存的往往是**正在跑**的会话（一次 `vitest run` 拉起 19 个 worker 约 3GB，
+ * tsserver 两套约 2.6GB，每会话一套 MCP 约 170MB）。此时如实指认占用最大的那条
+ * 会话与它的用量，用户才知道该等它跑完、还是自己去结束它——否则按钮看起来就是坏的。
  */
 async function releaseIdleSessions(): Promise<void> {
   if (releasing.value) return
   // 确认框打开期间会话可能起跑，候选必须在确认之后再取一次。
   const candidates = idleLiveSessions()
   if (!candidates.length) {
-    toast(t('omp.perfReleaseNothing'), { type: 'info' })
+    toastReleaseNothing()
     return
   }
   const confirmed = await confirmDialog({
@@ -611,7 +616,7 @@ async function releaseIdleSessions(): Promise<void> {
     // 不能报成功说「已结束 0 个」——确认框里承诺的是「将结束 N 个」，
     // 0 个还报成功是自相矛盾。
     if (!targets.length) {
-      toast(t('omp.perfReleaseNothing'), { type: 'info' })
+      toastReleaseNothing()
       return
     }
     for (const session of targets) killSessionByTabId(session.tabId)
@@ -621,6 +626,23 @@ async function releaseIdleSessions(): Promise<void> {
   }
 }
 
+/**
+ * 「没有可释放的」提示：能认出占用最大的会话就指认它，否则退回泛化说法。
+ *
+ * 占用取采样里已算好的各会话子树合计（引擎 / MCP / 浏览器 / 工具全算它的账），
+ * 名字取侧栏标题。没有采样（首拍未到 / 平台不支持）时不编数据，说泛化那句。
+ */
+function toastReleaseNothing(): void {
+  const top = [...perf.sessions.value].sort((a, b) => b.workingSetBytes - a.workingSetBytes)[0]
+  if (!top) {
+    toast(t('omp.perfReleaseNothing'), { type: 'info' })
+    return
+  }
+  const name = perfSessionTitles.value[top.tabId]?.trim() || top.tabId
+  toast(t('omp.perfReleaseNothingBusy', { top: `${name} ${formatFileSize(top.workingSetBytes, 1)}` }), {
+    type: 'info',
+  })
+}
 
 /**
  * 会话 tabId → 会话标题（占用面板「各会话占用」分区用）。

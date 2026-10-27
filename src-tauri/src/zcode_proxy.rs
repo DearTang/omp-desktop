@@ -316,6 +316,9 @@ pub fn spawn(app: tauri::AppHandle) {
     if let Ok(dir) = app.path().app_config_dir() {
         crate::account_tokens::install_tokens_path(dir.join("account-tokens.json"));
         crate::minimax_code_auth::install_store_path(dir.join("minimax-code-auth.json"));
+        // 账号档案映射：两条通道的凭据桶键都按「供应商 → 档案」解析，
+        // 与设置页的登录态探针、悬浮窗的重置查询共用同一份配额配置。
+        crate::quota::install_sources_path(dir.join("quota-sources.json"));
     }
     let persist = load_persist(&app);
     let persisted_token = persist.token.clone();
@@ -1026,7 +1029,8 @@ async fn forward_minimax_code(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
-    let auth = match crate::minimax_code_auth::resolve().await {
+    let profile = crate::quota::account_profile_for_provider_installed(provider_id);
+    let auth = match crate::minimax_code_auth::resolve(&profile).await {
         Ok(auth) => auth,
         Err(error) => {
             // 凭据失效 → 401（引导重新登录）；账号服务连不上 → 502（可重试）。
@@ -1085,7 +1089,7 @@ async fn forward_minimax_code(
     // 401 通常是客户端登录态过期/被轮换：清缓存让下个请求重新取，并换成人能
     // 照着做的提示（上游原文 `{"error":"invalid access token"}` 不知道要做什么）。
     if status == StatusCode::UNAUTHORIZED {
-        crate::minimax_code_auth::invalidate();
+        crate::minimax_code_auth::invalidate(Some(&profile));
         let detail = upstream.text().await.unwrap_or_default();
         log::warn!("zcode-proxy {provider_id}: MiniMax Code 登录态被拒（{detail}）");
         return (
@@ -1209,12 +1213,17 @@ async fn forward(
     let auth = if let Some(api_key) = api_key {
         UpstreamAuth::ApiKey(api_key)
     } else {
-        match crate::account_tokens::read_captured_credential_installed("zcode", "zcodejwttoken")
+        // 桶键按「供应商 → 账号档案」解析：同一家的第二个账号各读各的会话，
+        // 不会拿别家账号的 JWT 去烧套餐。
+        let profile = crate::quota::account_profile_for_provider_installed(provider_id);
+        match crate::account_tokens::read_captured_credential_installed(&profile, "zcodejwttoken")
             .filter(|jwt| !jwt.is_empty())
         {
             Some(jwt) => UpstreamAuth::Jwt(jwt),
             None => {
-                log::warn!("zcode-proxy {provider_id}: plan 通道请求被拒——本机没有 ZCode 登录态");
+                log::warn!(
+                    "zcode-proxy {provider_id}: plan 通道请求被拒——账号档案 {profile} 没有 ZCode 登录态"
+                );
                 return (
                     StatusCode::UNAUTHORIZED,
                     "套餐通道（zcode-plan）需要 ZCode 账号登录态：请先在 ompDesktop 的账号登录里完成 ZCode 账号登录，再重试",

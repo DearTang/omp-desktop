@@ -13,6 +13,10 @@ import ZaiLoginPanel from './ZaiLoginPanel.vue'
 defineOptions({ name: 'ZaiLoginDialog' })
 
 const open = defineModel<boolean>({ default: false })
+const props = defineProps<{
+  /** 当前编辑的供应商 id：登录会话按它的账号档案落库 */
+  providerId?: string
+}>()
 const emit = defineEmits<{
   granted: [apiKey: string, site: ZaiSite]
 }>()
@@ -28,6 +32,11 @@ const { t } = useLocale()
     :dismissable="false"
     @update:model-value="open = $event"
   >
-    <ZaiLoginPanel v-if="open" :open="open" @granted="(apiKey, site) => emit('granted', apiKey, site)" />
+    <ZaiLoginPanel
+      v-if="open"
+      :open="open"
+      :provider-id="props.providerId"
+      @granted="(apiKey, site) => emit('granted', apiKey, site)"
+    />
   </MyDialog>
 </template>
