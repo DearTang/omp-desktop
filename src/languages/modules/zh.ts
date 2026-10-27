@@ -478,7 +478,15 @@ export default {
     sidebarViewTime: '按时间',
     sidebarViewProjectTip: '按项目分组，可按住手柄拖动调整项目顺序',
     sidebarViewTimeTip: '不分组，全部会话按最近执行时间从新到旧排列',
-    sessionInterruptedCount: '{n} 个会话上次未正常结束，已标记为失败',
+    /* ---------- 启动时的异常会话提示（侧栏红点同源，替代原 toast） ---------- */
+    abnormalTitle: '检测到 {n} 个异常会话，是否继续运行？',
+    abnormalHint: '这些会话上次未正常结束。勾选的会话会逐个恢复，并各发送一条「继续」接着跑。',
+    abnormalSelectAll: '全选',
+    abnormalSelectNone: '全部取消',
+    abnormalSelectedCount: '已选 {n} 个',
+    abnormalContinue: '继续',
+    /** 恢复后发给会话的首条消息（用户要求的「输入继续然后回车」） */
+    abnormalContinuePrompt: '继续',
     tasks: '任务',
     paletteActions: '操作',
     paletteAll: '全部',
@@ -1445,6 +1453,8 @@ export default {
     fetchOmpModels: '从 OMP 读取',
     noOmpModels: '尚未读取，等待 omp 目录同步',
     modelProviders: '模型供应商',
+    /** 供应商栏右缘拖宽手柄的无障碍名称（双击回到默认宽度） */
+    providerListResize: '拖动调整供应商栏宽度',
     // 卡片角标：这家是「当前默认模型」所在的供应商（与星星的「默认配额供应商」是两回事）
     modelDefaultProvider: '默认模型',
     modelProviderUnknown: '其他',

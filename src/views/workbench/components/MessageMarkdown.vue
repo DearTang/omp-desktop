@@ -212,7 +212,9 @@ onBeforeUnmount(() => {
  * v-html 段内的链接与路径点击委托：
  * - `<a href>`：webview 里 target=_blank 不会唤起系统浏览器，统一改走 Rust
  *   open_url（http/https 白名单 → 默认浏览器）；
- * - `<a data-open-path>`：markdown.ts 识别出的明确路径 → 资源管理器打开/定位。
+ * - `<a data-open-path>`：markdown.ts 识别出的明确路径 → **Ctrl/Cmd + 左键**才用
+ *   资源管理器打开/定位。正文里路径密度远高于链接，单击即开会把选字、滚动时
+ *   的误触变成弹窗（用户 2026-10-27 要求改为组合键）。
  * - `[data-plan-block]`（可批注的计划正文）：点块 → 通知宿主加一条批注。
  */
 function onContentClick(event: MouseEvent) {
@@ -224,6 +226,12 @@ function onContentClick(event: MouseEvent) {
   const href = anchor.getAttribute('href')
   const path = anchor.getAttribute('data-open-path')
   if (!href && !path) return
+  // 普通单击路径不做事也不拦截：没有默认行为可拦。计划正文里则交回块点击，
+  // 否则落在路径上的那一下既不开文件也加不了批注（等于点空了）。
+  if (path && !href && !event.ctrlKey && !event.metaKey) {
+    if (props.annotatable) onPlanBlockClick(event)
+    return
+  }
   event.preventDefault()
   if (href) {
     void openExternalUrl(href).catch(() => {

@@ -293,11 +293,10 @@ function onGlobalKeydown(event: KeyboardEvent): void {
 
 onMounted(() => {
   window.addEventListener('keydown', onGlobalKeydown)
-  // 上次停在「进行中」的会话 = 没能跑完（应用被关 / 崩溃）：改判为失败，让它在侧栏可见
-  const interrupted = reconcileOnStart()
-  if (interrupted.length) {
-    toast(t('omp.sessionInterruptedCount', { n: interrupted.length }), { type: 'warning', duration: 6000 })
-  }
+  // 上次停在「进行中」的会话 = 没能跑完（应用被关 / 崩溃）：改判为失败，让它在侧栏可见。
+  // 提示不在这里：启动时的「异常会话」弹窗在工作台统一出（侧栏只是把记录收成最终态），
+  // 同一信息不能有两处呈现。
+  reconcileOnStart()
   void tasksStore.loadTasks()
   void projectsStore.purgeExpired()
   // 自动归档闲置会话（设置→基础→回收站可配置周期）：归档后 visibleGroups 响应式收敛

@@ -102,6 +102,83 @@ const errorText = ref('')
 const configPath = ref('')
 const loginOpen = ref(false)
 
+/* ---------- 供应商栏宽度（可拖拽，偏好存 localStorage） ---------- */
+
+const PROVIDER_LIST_DEFAULT_WIDTH = 246
+const PROVIDER_LIST_MIN_WIDTH = 200
+const PROVIDER_LIST_MAX_WIDTH = 420
+const PROVIDER_LIST_WIDTH_KEY = 'ompdesktop-models-provider-width'
+
+function loadProviderListWidth(): number {
+  try {
+    const raw = Number(localStorage.getItem(PROVIDER_LIST_WIDTH_KEY))
+    if (!Number.isFinite(raw) || raw <= 0) return PROVIDER_LIST_DEFAULT_WIDTH
+    return Math.min(PROVIDER_LIST_MAX_WIDTH, Math.max(PROVIDER_LIST_MIN_WIDTH, Math.round(raw)))
+  } catch {
+    return PROVIDER_LIST_DEFAULT_WIDTH
+  }
+}
+
+const providerListWidth = ref(loadProviderListWidth())
+
+function setProviderListWidth(next: number): void {
+  const clamped = Math.min(PROVIDER_LIST_MAX_WIDTH, Math.max(PROVIDER_LIST_MIN_WIDTH, Math.round(next)))
+  providerListWidth.value = clamped
+  try {
+    localStorage.setItem(PROVIDER_LIST_WIDTH_KEY, String(clamped))
+  } catch {
+    // 隐私模式：宽度只在本次会话生效
+  }
+}
+
+/** 拖拽中的解绑函数：重入前先解掉上一次，避免两套监听同时改宽度 */
+let stopProviderResize: (() => void) | null = null
+
+function startProviderResize(event: MouseEvent): void {
+  stopProviderResize?.()
+  const startX = event.clientX
+  const startWidth = providerListWidth.value
+  // 拖拽期间压掉全局光标与选中：指针移出热区后光标会变回箭头，快速拖动还会选中卡片文字
+  const body = document.body
+  const prevCursor = body.style.cursor
+  const prevSelect = body.style.userSelect
+  body.style.cursor = 'col-resize'
+  body.style.userSelect = 'none'
+
+  const onMove = (moveEvent: MouseEvent) => setProviderListWidth(startWidth + (moveEvent.clientX - startX))
+  const onUp = () => {
+    body.style.cursor = prevCursor
+    body.style.userSelect = prevSelect
+    window.removeEventListener('mousemove', onMove)
+    window.removeEventListener('mouseup', onUp)
+    window.removeEventListener('blur', onUp)
+    stopProviderResize = null
+  }
+
+  stopProviderResize = onUp
+  window.addEventListener('mousemove', onMove)
+  window.addEventListener('mouseup', onUp)
+  // 指针在窗口外松开时 mouseup 会丢，blur 兜底解绑
+  window.addEventListener('blur', onUp, { once: true })
+}
+
+/** 键盘调整：← 收窄、→ 放宽；Home/End 直达两界（与 AppShell 侧栏同一套 ARIA 惯例） */
+function onProviderResizerKeydown(event: KeyboardEvent): void {
+  const step = event.shiftKey ? 20 : 8
+  let next: number | null = null
+  if (event.key === 'ArrowLeft') next = providerListWidth.value - step
+  else if (event.key === 'ArrowRight') next = providerListWidth.value + step
+  else if (event.key === 'Home') next = PROVIDER_LIST_MIN_WIDTH
+  else if (event.key === 'End') next = PROVIDER_LIST_MAX_WIDTH
+  if (next === null) return
+  event.preventDefault()
+  setProviderListWidth(next)
+}
+
+function resetProviderWidth(): void {
+  setProviderListWidth(PROVIDER_LIST_DEFAULT_WIDTH)
+}
+
 /* ---------- 压缩阈值管理（写 omp compaction.modelThresholds） ---------- */
 
 const compactOpen = ref(false)
@@ -1686,6 +1763,8 @@ onDeactivated(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('beforeunload', beforeUnloadHandler)
   if (authProbeTimer) clearTimeout(authProbeTimer)
+  stopProviderResize?.()
+  stopProviderResize = null
 })
 
 /**
@@ -1743,11 +1822,24 @@ onBeforeRouteLeave(async () => {
 
     <div class="panel-body">
       <!-- 统一供应商列表：自定义（models.yml）与内置（omp 目录）同列，可排序 / 移除 -->
-      <aside class="provider-list" :aria-busy="loading" v-loading="loading">
+      <aside class="provider-list" :aria-busy="loading" v-loading="loading" :style="{ '--pl-width': `${providerListWidth}px` }">
         <div class="list-group-title">
           {{ t('omp.modelProviders') }}
           <span class="list-count">{{ visibleEntries.length }}</span>
         </div>
+        <!-- 两个入口钉在顶部（不随列表滚动）：原先在底部，会话一多就得先滚到底才能新建 -->
+        <div class="provider-add-row">
+          <!-- 原快捷导入（13 家预设）并入自定义区：快捷引入 + 新建自定义供应商 -->
+          <button type="button" class="provider-add" @click="openPresetDialog">
+            <MyIcon name="Download" />
+            {{ t('omp.quickImportPresets') }}
+          </button>
+          <button type="button" class="provider-add" @click="startNewProvider">
+            <MyIcon name="Plus" />
+            {{ t('omp.providerAdd') }}
+          </button>
+        </div>
+        <!-- 只有卡片列表滚动（.provider-cards 自带 overflow）：标题与两个入口固定在上方 -->
         <!-- 拖动重排：MyUI v0.20.0 通用原语；handleOnly 让整卡仍可点击选中 -->
         <MyDraggableList
           :model-value="visibleEntries"
@@ -1860,23 +1952,26 @@ onBeforeRouteLeave(async () => {
           </template>
         </MyDraggableList>
         <MyEmpty v-if="!loading && !errorText && visibleEntries.length === 0" compact :description="t('omp.noProviders')" :image-size="40" />
-        <div class="provider-add-row">
-          <!-- 原快捷导入（13 家预设）并入自定义区：快捷引入 + 新建自定义供应商 -->
-          <button type="button" class="provider-add" @click="openPresetDialog">
-            <MyIcon name="Download" />
-            {{ t('omp.quickImportPresets') }}
-          </button>
-          <button type="button" class="provider-add" @click="startNewProvider">
-            <MyIcon name="Plus" />
-            {{ t('omp.providerAdd') }}
-          </button>
-        </div>
         <!-- 配额查询的入口在每个供应商卡片上（📊），不再有账户级全局卡片 -->
         <!-- 被本地移除的内置供应商可恢复（omp 目录本身删不掉，只能隐藏） -->
         <button v-if="hiddenCount > 0" type="button" class="list-hidden" @click="restoreHidden">
           {{ t('omp.providerHiddenCount', { n: hiddenCount }) }} · {{ t('omp.providerRestoreAll') }}
         </button>
       </aside>
+      <!-- 供应商栏可拖宽：右侧竖条热区，双击回到默认宽度 -->
+      <div
+        class="provider-resizer"
+        role="separator"
+        aria-orientation="vertical"
+        :aria-label="t('omp.providerListResize')"
+        :aria-valuenow="providerListWidth"
+        :aria-valuemin="PROVIDER_LIST_MIN_WIDTH"
+        :aria-valuemax="PROVIDER_LIST_MAX_WIDTH"
+        tabindex="0"
+        @mousedown.prevent="startProviderResize"
+        @keydown="onProviderResizerKeydown"
+        @dblclick="resetProviderWidth"
+      />
 
       <!-- 供应商详情（新建供应商时 draft.id 为空是正常态：直接渲染表单，不能用空态挡住） -->
       <section class="provider-detail">
@@ -2603,18 +2698,50 @@ onBeforeRouteLeave(async () => {
 .provider-list {
   flex-shrink: 0;
   min-height: 0;
-  width: 236px;
+  width: var(--pl-width, 246px);
   display: flex;
   flex-direction: column;
   gap: $space-2;
+  box-sizing: border-box;
   padding: $space-3;
   border: 1px solid var(--border-subtle);
   border-radius: $radius-lg;
   background: var(--glass-bg);
   box-shadow: var(--shadow-sm);
-  overflow-y: auto;
-  overflow-x: hidden;
-  scrollbar-gutter: stable;
+  /* 自身不滚：只有内部列表滚（见 .provider-cards），标题与两个入口常驻顶部 */
+  overflow: hidden;
+}
+
+/* 供应商栏右缘拖拽手柄：与 AppShell / 工作台侧栏同一套交互。
+   热区比可见线宽（10px 命中、2px 线），视觉上不压两栏之间的留白。 */
+.provider-resizer {
+  position: relative;
+  flex: 0 0 10px;
+  align-self: stretch;
+  margin-inline: -5px;
+  cursor: col-resize;
+
+  &::after {
+    position: absolute;
+    inset-block: 0;
+    left: 50%;
+    width: 2px;
+    border-radius: $radius-full;
+    background: transparent;
+    content: '';
+    transform: translateX(-50%);
+    transition: background $duration-fast $ease-out;
+  }
+
+  &:hover::after,
+  &:focus-visible::after {
+    background: var(--accent);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
 }
 
 .list-group-title {
@@ -2658,8 +2785,14 @@ onBeforeRouteLeave(async () => {
   }
 }
 
-/* 卡片式供应商（对齐 zcode-assistant 模型管理） */
+/* 卡片式供应商（对齐 zcode-assistant 模型管理）。
+   滚动只发生在这里：标题与两个入口在 aside 里固定，列表再长也不用先滚到底才能新建。 */
 .provider-cards {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: $space-2;
@@ -3829,7 +3962,8 @@ onBeforeRouteLeave(async () => {
   }
 
   .provider-list {
-    width: 220px;
+    /* 窄窗口封顶：拖宽的偏好值不该把详情区挤没（230 = 220 默认 + 用户要求的 10px） */
+    width: min(var(--pl-width, 246px), 230px);
   }
 
   .provider-detail {

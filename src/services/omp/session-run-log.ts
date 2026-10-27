@@ -210,6 +210,20 @@ export function isFailureHandled(taskId: string, failedAt: number): boolean {
 }
 
 /**
+ * 启动提示用：当前仍「需要用户处理」的失败会话（新→旧）。
+ *
+ * 口径与侧栏红点完全一致（失败 + 未过期 + 未被查看）：查看过的失败不再打扰，
+ * 否则每次开机都被同一批旧失败弹一次。响应式：读的是 records / handledFailures
+ * 两个 ref，调用方放进 computed 里会随处理动作自动收敛。
+ */
+export function failedRunRecords(now = Date.now()): Array<{ taskId: string; record: SessionRunRecord }> {
+  return Object.entries(records.value)
+    .filter(([taskId, record]) => record.status === 'failed' && !isExpired(record, now) && !isFailureHandled(taskId, record.at))
+    .map(([taskId, record]) => ({ taskId, record }))
+    .sort((a, b) => b.record.at - a.record.at)
+}
+
+/**
  * 启动清理：把上次会话遗留的记录收成最终态。
  *
  * - `running` 残留 = 上次没能跑完（应用被关 / 崩了）：改判为失败并标注异常关闭；

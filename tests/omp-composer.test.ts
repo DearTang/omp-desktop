@@ -20,6 +20,19 @@ vi.mock('@/services/omp/prompt-optimizer', () => ({
   optimizePrompt: vi.fn(async (text: string) => `优化:${text}`),
 }))
 
+// 技能命令兜底：ComposerBar 挂载时会异步拉一次技能清单，拉回来后 `/` 菜单会多出
+// 技能条目（mock 桥接给的是 demo-skill）。拉回与否取决于调度时机，全量并行跑时
+// 偶发多出一条，让「兜底清单应全部列出」这条断言时绿时红。
+// 这里把技能清单钉成空：被测的是内置命令的补全交互，技能兜底另有归属。
+vi.mock('@/services/omp/skill-commands', async () => {
+  // vi.mock 的工厂会提升到 import 之前，这里只能动态取内置清单
+  const { BUILTIN_SLASH_COMMANDS: builtin } = await import('@/config/ompCommands')
+  return {
+    fallbackSlashCommands: () => builtin,
+    loadSkillCommands: vi.fn(async () => undefined),
+  }
+})
+
 setupMyUII18n(i18n)
 
 const ElInputStub = defineComponent({

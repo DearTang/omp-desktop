@@ -171,12 +171,29 @@ describe('消息组件点击委托', () => {
     })
   }
 
-  it('点击路径链接 → openInApp(explorer) 打开/定位', async () => {
+  // 路径链接改用 Ctrl/Cmd + 左键（用户 2026-10-27 要求）：正文里路径密度远高于
+  // 普通链接，单击即开会把选字、滚动误触变成弹窗。
+  it('Ctrl + 左键点击路径链接 → openInApp(explorer) 打开/定位', async () => {
     const wrapper = mountMessage('打开 F:\\proj\\ompDesktop 看看')
     await flushPromises()
+    openInAppMock.mockClear()
 
-    await wrapper.find('a[data-open-path]').trigger('click')
+    await wrapper.find('a[data-open-path]').trigger('click', { ctrlKey: true })
     expect(openInAppMock).toHaveBeenCalledWith('explorer', 'F:\\proj\\ompDesktop')
+  })
+
+  it('普通左键点击路径链接不打开（也不拦截默认行为）', async () => {
+    const wrapper = mountMessage('打开 F:\\proj\\ompDesktop 看看')
+    await flushPromises()
+    openInAppMock.mockClear()
+
+    const anchor = wrapper.find('a[data-open-path]')
+    const event = new MouseEvent('click', { bubbles: true, cancelable: true })
+    anchor.element.dispatchEvent(event)
+    await flushPromises()
+
+    expect(openInAppMock).not.toHaveBeenCalled()
+    expect(event.defaultPrevented).toBe(false)
   })
 
   it('点击 URL 链接 → openExternalUrl 唤起系统浏览器（而非 webview 导航）', async () => {

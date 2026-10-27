@@ -472,7 +472,15 @@ export default {
     sidebarViewTime: 'By time',
     sidebarViewProjectTip: 'Group by project; drag the handle to reorder projects',
     sidebarViewTimeTip: 'Ungrouped: all sessions sorted by most recent activity',
-    sessionInterruptedCount: '{n} session(s) did not finish last time and are now marked as failed',
+    /* ---------- Abnormal sessions prompt on startup (same source as the sidebar red dot) ---------- */
+    abnormalTitle: '{n} session(s) ended abnormally — continue running them?',
+    abnormalHint: 'These sessions did not finish last time. Each checked session is restored and sent a “continue” message.',
+    abnormalSelectAll: 'Select all',
+    abnormalSelectNone: 'Clear all',
+    abnormalSelectedCount: '{n} selected',
+    abnormalContinue: 'Continue',
+    /** First message sent to a restored session */
+    abnormalContinuePrompt: 'continue',
     tasks: 'Tasks',
     paletteActions: 'Actions',
     paletteAll: 'All',
@@ -1442,6 +1450,8 @@ export default {
     fetchOmpModels: 'Fetch from OMP',
     noOmpModels: 'Not fetched yet — waiting for the omp catalog',
     modelProviders: 'Model providers',
+    /** Accessible name for the provider-list resize handle (double-click resets width) */
+    providerListResize: 'Drag to resize the provider list',
     // Card badge: this provider hosts the current default model (distinct from the starred default quota provider)
     modelDefaultProvider: 'Default model',
     modelProviderUnknown: 'Other',

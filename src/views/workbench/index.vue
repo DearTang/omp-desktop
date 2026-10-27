@@ -21,7 +21,7 @@ import {
   SIDE_WINDOW_SPLIT_MIN,
   useOmpSettingsStore,
 } from '@/stores/modules/omp-settings'
-import { useOmpTasksStore } from '@/stores/modules/omp-tasks'
+import { projectNameOf, useOmpTasksStore } from '@/stores/modules/omp-tasks'
 import { useOmpAutoswitchStore } from '@/stores/modules/omp-autoswitch'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { useOmpTerminalStore } from '@/stores/modules/omp-terminal'
@@ -93,6 +93,7 @@ import TaskSidePanel from './components/TaskSidePanel.vue'
 import { currentTurnTools, summarizeTools, AGENT_STATE_LABEL_KEYS } from './components/task-hud'
 import TranscriptPane from './components/TranscriptPane.vue'
 import SessionStatsDialog from './components/SessionStatsDialog.vue'
+import AbnormalSessionsDialog, { type AbnormalSessionItem } from './components/AbnormalSessionsDialog.vue'
 import SessionMemoriesPanel from './components/SessionMemoriesPanel.vue'
 import SubagentPanel from './components/SubagentPanel.vue'
 import BtwPanel from './components/BtwPanel.vue'
@@ -107,7 +108,7 @@ import { slashCommandListboxId, slashCommandOptionId, useSlashCommands } from '.
 import { startAutoCompact, stopAutoCompact } from '@/composables/useAutoCompact'
 import { attachAutoRetry } from '@/services/omp/auto-retry'
 import { attachDoneNotice } from '@/services/omp/done-notice'
-import { attachRunLog, rekeyRunLog } from '@/services/omp/session-run-log'
+import { attachRunLog, failedRunRecords, INTERRUPTED_REASON, reconcileOnStart, rekeyRunLog } from '@/services/omp/session-run-log'
 import {
   PENDING_SESSION_ID,
   claimPendingSessionMemories,
@@ -2353,6 +2354,94 @@ watch(
 )
 
 /**
+ * 启动时的异常会话清单：侧栏红点同源（失败 + 未过期 + 未看过），一次弹窗问要不要接着跑。
+ *
+ * 依据持久化的运行记录，不是会话文件内容——「异常」指上一次回合没跑完，
+ * 与会话是否还能打开无关。会话文件已消失 / 已归档的条目不列：点「继续」必然失败的动作
+ * 不该出现在选择列表里（侧栏也看不到它们）。
+ */
+const abnormalItems = ref<AbnormalSessionItem[]>([])
+const abnormalOpen = ref(false)
+
+async function promptAbnormalSessions(): Promise<void> {
+  // 记录收成最终态（幂等；侧栏也调，谁先挂载谁生效）
+  reconcileOnStart()
+  const failures = failedRunRecords()
+  if (!failures.length) return
+  // 标题 / cwd 来自会话列表：冷启动时扫描可能还没回来，等它 settle 再列。
+  // 拿不到列表就不弹——没有 cwd 的「继续」必然起不来，弹了只会让人点出一个错误。
+  await tasksStore.loadTasks(true).catch(() => undefined)
+  const deadline = Date.now() + 5000
+  while (!tasksStore.tasks.length && (tasksStore.loading || tasksStore.refreshing) && Date.now() < deadline) {
+    await new Promise((resolve) => window.setTimeout(resolve, 120))
+  }
+  const known = new Map(tasksStore.tasks.map((task) => [task.id, task]))
+  const items: AbnormalSessionItem[] = []
+  for (const { taskId, record } of failures) {
+    const task = known.get(taskId)
+    if (!task || projectsStore.isSessionArchived(taskId)) continue
+    items.push({
+      id: taskId,
+      title: projectsStore.sessionTitleOf(taskId, task.title || t('omp.unnamedSession')),
+      project: projectNameOf(task.cwd),
+      reason: record.reason === INTERRUPTED_REASON ? t('omp.sessionRunInterrupted') : record.reason,
+      code: record.code,
+    })
+  }
+  if (!items.length) return
+  abnormalItems.value = items
+  abnormalOpen.value = true
+}
+
+/**
+ * 逐个恢复选中的异常会话，各发一条「继续」接着跑。
+ *
+ * 串行而不是并发：每个会话都要起一个 omp 进程，并发拉起会在存活上限上互相挤
+ * （回到 LRU 回收），而这里恰恰是「刚起来就要干活」，不能被回收。
+ * 单条失败只提示、不中断：用户选的是一批，一条起不来不该把其余也废掉。
+ */
+async function continueAbnormalSessions(ids: string[]): Promise<void> {
+  abnormalOpen.value = false
+  const targets = abnormalItems.value.filter((item) => ids.includes(item.id))
+  let firstOpened = ''
+  for (const item of targets) {
+    const task = tasksStore.tasks.find((entry) => entry.id === item.id)
+    if (!task) continue
+    try {
+      // 已经打开的会话直接复用进程（不能 resume 出第二个 omp 进程互踩）
+      const existing = openTasks.value.find((entry) => entry.taskId === item.id)
+      const live = existing ? getSession(existing.tabId) : undefined
+      let session: OmpSession | null =
+        live && !live.isDisposed && !live.state.status.exited && live.state.status.exitCode === null
+          ? live
+          : null
+      if (!session) {
+        const created = await createSession({
+          taskId: item.id,
+          title: item.title,
+          resumeId: item.id,
+          workspace: task.cwd || settings.activeWorkspace,
+        })
+        await created.ready
+        session = created.session
+      }
+      if (session.isDisposed || session.state.status.exited) throw new Error(t('omp.startFailed'))
+      await session.prompt(t('omp.abnormalContinuePrompt'))
+      // 回合一开始 markRunStarted 就覆盖了失败记录，侧栏红点随之消失，无需额外记账
+      firstOpened ||= item.id
+    } catch (error) {
+      const detail = error instanceof Error ? error.message.trim() : ''
+      toast(`${item.title}：${detail || t('omp.startFailed')}`, { type: 'error', duration: 8_000 })
+    }
+  }
+  // 跳到第一条跑起来的会话，让用户看到实际在干活；一条都没成时留在原地
+  if (firstOpened) {
+    const cwd = tasksStore.tasks.find((entry) => entry.id === firstOpened)?.cwd ?? ''
+    void router.push({ path: '/workbench', query: { task: firstOpened, cwd, t: String(Date.now()) } })
+  }
+}
+
+/**
  * 用户主动关闭当前标签。
  *
  * 关闭即视为「看过这个会话的失败」：红点是「你还没处理」的提醒，用户点开看过
@@ -2443,6 +2532,9 @@ onMounted(async () => {
   // 欢迎页模型候选按声明清单过滤，models.yml 需要先读进来
   void settings.ensureProviders()
   void tasksStore.loadTasks()
+  // 启动提示：上次没跑完的会话，问要不要接着跑（不落 keep-alive 失活再激活，
+  // 只在首次挂载问一次；用户关掉后本进程内不再打扰）
+  void promptAbnormalSessions()
   // 欢迎态 `/` 补全的技能兜底：拉一次能力清单（幂等，失败静默，会话建立后以上报为准）
   void loadSkillCommands(settings.activeWorkspace || undefined)
   // 空闲自动压缩评估循环（设置里默认关闭，开启后对本页全部在册会话生效）
@@ -3025,6 +3117,9 @@ onBeforeUnmount(() => {
 
     <!-- 会话统计：当前项目的上下文 token 汇总（顶部项目名旁按钮） -->
     <SessionStatsDialog v-model="statsOpen" :project-path="currentProjectPath" :project-name="currentProjectName" />
+
+    <!-- 启动时的异常会话提示：勾选要接着跑的会话，确认后逐个恢复并发送「继续」 -->
+    <AbnormalSessionsDialog v-model="abnormalOpen" :items="abnormalItems" @continue="continueAbnormalSessions" />
 
     <!-- 业务类型选择：新建项目时补选，或原类型被删除后要求重选 -->
     <MyDialog
