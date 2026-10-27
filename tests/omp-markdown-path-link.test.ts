@@ -3,7 +3,7 @@ import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import ElementPlus from 'element-plus'
 import { i18n } from '@/languages'
 import { setupMyUII18n } from 'myui'
-import { linkifyPaths, renderMarkdown } from '@/services/omp/markdown'
+import { linkifyInlineCode, linkifyPaths, renderMarkdown } from '@/services/omp/markdown'
 import MessageMarkdown from '@/views/workbench/components/MessageMarkdown.vue'
 
 const openExternalUrlMock = vi.hoisted(() => vi.fn().mockResolvedValue(undefined))
@@ -55,6 +55,43 @@ describe('正文明确路径链接化（linkifyPaths）', () => {
 
   it('URL 里的 s:// 不被吞成盘符路径', () => {
     expect(anchorOf(linkifyPaths('https://example.com'))).toBeNull()
+  })
+})
+
+describe('行内代码整段成链（linkifyInlineCode）', () => {
+  it('名字带空格的路径整条进 data-open-path（正文正则只吃到空格前）', async () => {
+    const segments = await renderMarkdown(
+      '安装包 `G:\\Rust\\cargo_target\\release\\bundle\\nsis\\OMP Desktop_1.66.0_x64-setup.exe` （8.85 MB）',
+    )
+    const html = segments.filter((s) => s.kind === 'html').map((s) => s.html).join('')
+    const paths = [...hostOf(html).querySelectorAll('a[data-open-path]')].map((a) =>
+      a.getAttribute('data-open-path'),
+    )
+    expect(paths).toEqual(['G:\\Rust\\cargo_target\\release\\bundle\\nsis\\OMP Desktop_1.66.0_x64-setup.exe'])
+  })
+
+  it('命令行（命令 + 路径）不整段成链，仍只链接其中的路径', () => {
+    // 反引号里出现「命令 + 路径」时整段不是一条路径，逐段识别（与正文同规则）
+    const html = linkifyInlineCode('cd F:\\a b')
+    const paths = [...hostOf(html).querySelectorAll('a[data-open-path]')].map((a) =>
+      a.getAttribute('data-open-path'),
+    )
+    expect(paths).toEqual(['F:\\a'])
+  })
+
+  it('不是路径的行内代码原样转义，不产链接', () => {
+    expect(linkifyInlineCode('cargo build --release')).toBe('cargo build --release')
+    expect(linkifyInlineCode('a < b')).toBe('a &lt; b')
+  })
+
+  it('整段路径里的引号与尖括号被全量转义（属性上下文安全）', () => {
+    const html = linkifyInlineCode('F:\\a"b\\<c>.txt')
+    // 属性值里的引号必须转义，否则会提前闭合 data-open-path
+    expect(html).toContain('data-open-path="F:\\a&quot;b\\&lt;c&gt;.txt"')
+    const anchor = hostOf(html).querySelector('a[data-open-path]')
+    expect(anchor?.getAttribute('data-open-path')).toBe('F:\\a"b\\<c>.txt')
+    // 文本里不许冒出真的元素
+    expect(anchor?.querySelector('*')).toBeNull()
   })
 })
 

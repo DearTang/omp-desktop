@@ -82,6 +82,12 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_Threading",
     # notify_sound.rs：MessageBeep（MB_OK，系统声音方案的默认响声）
     "Win32_System_Diagnostics_Debug",
+    # apps.rs：SHOpenFolderAndSelectItems / ILCreateFromPathW（在文件夹中显示）。
+    # 用系统接口而非 explorer.exe /select：前者复用已打开的目标目录窗口（实测
+    # 同路径连调三次窗口数不变），后者每次新开一个。COM 只为 CoInitializeEx。
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_System_Com",
     # perf.rs：进程命令行（NtQueryInformationProcess / ProcessCommandLineInformation），
     # 用来区分「应用自己」与「引擎替用户项目拉起的工具」
     "Wdk_System_Threading",

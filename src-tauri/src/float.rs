@@ -31,6 +31,8 @@ pub(crate) fn build_window(
     use tauri::{WebviewUrl, WebviewWindowBuilder};
     let window = WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into()))
         .title(label)
+        // 与主窗口同一串（含 HideCursorWhileTyping 开关），见 WEBVIEW_BROWSER_ARGS
+        .additional_browser_args(crate::WEBVIEW_BROWSER_ARGS)
         .inner_size(width, height)
         .decorations(false)
         .transparent(true)

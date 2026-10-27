@@ -50,10 +50,39 @@ fn spawn_detached(cmd: &mut Command, what: &str) -> Result<(), String> {
         .map_err(|err| format!("{what}失败：{err}"))
 }
 
-/// 系统文件管理器：目录直接打开；文件在父目录中选中定位。
+/// 同一目录被重复请求的合并窗口。实测 `explorer.exe <dir>` 每次都新开一个窗口
+/// （连点两次就有两个），而系统「在文件夹中显示」接口对文件天然复用窗口。
+/// 1.5s 足够吞掉双击与连点，又不至于让人「点了没反应」。
+#[cfg(any(windows, test))]
+const DIR_DEDUPE_WINDOW: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// 去重状态：上一次打开的目录 + 时间。只用于目录（文件走系统接口，窗口复用由系统负责，
+/// 且重复调用还能把已有窗口提到前台——不该被这里吞掉）。
+#[cfg(any(windows, test))]
+static LAST_DIR_OPEN: std::sync::Mutex<Option<(String, std::time::Instant)>> =
+    std::sync::Mutex::new(None);
+
+/// 同一目录在 DIR_DEDUPE_WINDOW 内的第二次请求返回 true（调用方应直接返回成功）。
+#[cfg(any(windows, test))]
+fn is_duplicate_dir_open(
+    state: &std::sync::Mutex<Option<(String, std::time::Instant)>>,
+    key: &str,
+    now: std::time::Instant,
+) -> bool {
+    let mut guard = crate::lock_util::lock(state);
+    if let Some((last_key, last_at)) = guard.as_ref() {
+        if last_key == key && now.saturating_duration_since(*last_at) < DIR_DEDUPE_WINDOW {
+            return true;
+        }
+    }
+    *guard = Some((key.to_string(), now));
+    false
+}
+
+/// 系统文件管理器：目录直接打开（同目录连点合并）；文件在父目录中选中定位。
 ///
 /// `pub(crate)`：托盘「导出日志」打完包要在资源管理器里定位那个 zip，
-/// 复用这里的 `/select` 归一化与坏路径校验，不再写第二份。
+/// 复用这里的坏路径校验与定位实现，不再写第二份。
 pub(crate) fn open_in_file_manager(path: &str) -> Result<(), String> {
     let target = std::path::Path::new(path);
     // 对话里提到的路径可能并不存在，explorer 对坏路径是静默失败——
@@ -64,8 +93,21 @@ pub(crate) fn open_in_file_manager(path: &str) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
+        if target.is_file() {
+            return reveal_in_explorer(path);
+        }
+        // explorer.exe 只吃反斜杠路径
+        let normalized = path.replace('/', "\\");
+        let key = target
+            .canonicalize()
+            .unwrap_or_else(|_| target.to_path_buf())
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        if is_duplicate_dir_open(&LAST_DIR_OPEN, &key, std::time::Instant::now()) {
+            return Ok(());
+        }
         let mut cmd = Command::new("explorer");
-        cmd.arg(explorer_arg(path, target.is_file()));
+        cmd.arg(normalized);
         spawn_detached(&mut cmd, "打开资源管理器")
     }
 
@@ -97,18 +139,65 @@ pub(crate) fn open_in_file_manager(path: &str) -> Result<(), String> {
     }
 }
 
-/// explorer 定位参数：文件用 `/select,<path>`（父目录中选中）；目录原样打开。
-/// 含空格路径作为单参数交给 Command（自动加引号），explorer 接受 `"/select,C:\a b"` 形式。
-/// 路径统一归一成反斜杠：explorer 的 /select 参数解析器不吃正斜杠——
-/// `explorer /select,F:/a/b.md` 会静默失败并回退打开默认位置（实测落在桌面）。
+/// 「在文件夹中显示」：`SHOpenFolderAndSelectItems` 打开父目录并选中该文件。
+///
+/// 不用 `explorer.exe /select,<path>`：后者每次调用都新开一个资源管理器窗口
+/// （实测同路径连点三次 = 三个窗口），而系统接口会复用已打开的目标目录窗口。
+/// 代价是首次调用同步阻塞到 shell 就绪（实测冷启动 ~2.6s、热调用 <100ms），
+/// 所以命令入口是 async + spawn_blocking，不占主线程。
+///
+/// 路径先归一成反斜杠：`ILCreateFromPathW` 只接受 Win32 路径
+/// （`F:/a/b.md` 直接返回 NULL → E_FAIL）。
 #[cfg(target_os = "windows")]
-fn explorer_arg(path: &str, is_file: bool) -> String {
-    let normalized = path.replace('/', "\\");
-    if is_file {
-        format!("/select,{normalized}")
-    } else {
-        normalized
+fn reveal_in_explorer(path: &str) -> Result<(), String> {
+    use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows_sys::Win32::UI::Shell::{
+        ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems,
+    };
+
+    // Explorer 的「在文件夹中显示」要 STA；已被本线程初始化成 MTA 时
+    // （RPC_E_CHANGED_MODE）照样能调，只是不需要配对 CoUninitialize。
+    let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+    let owned = hr >= 0;
+    if hr < 0 && hr != windows_sys::Win32::Foundation::RPC_E_CHANGED_MODE {
+        return Err(format!("打开资源管理器失败：COM 初始化错误 0x{hr:08X}"));
     }
+
+    let result = (|| {
+        let wide: Vec<u16> = path
+            .replace('/', "\\")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: wide 以 NUL 结尾且在本作用域内存活；返回的 pidl 由我们释放。
+        let pidl = unsafe { ILCreateFromPathW(wide.as_ptr()) };
+        if pidl.is_null() {
+            return Err(format!("打开资源管理器失败：路径无法解析（{path}）"));
+        }
+        // 冷启动期间 shell 尚未就绪时 SHOpenFolderAndSelectItems 会返回 E_FAIL
+        // （实测连点第二次偶发失败）。重试有界：成功即走，最坏多等 ~300ms。
+        let mut hr;
+        let mut attempt = 0;
+        loop {
+            // SAFETY: cidl=0 表示「整条 pidl 就是目标」；apidl 为 null 与 cidl=0 一致。
+            hr = unsafe { SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0) };
+            if hr >= 0 || attempt == 2 {
+                break;
+            }
+            attempt += 1;
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        unsafe { ILFree(pidl) };
+        if hr < 0 {
+            return Err(format!("打开资源管理器失败：0x{hr:08X}"));
+        }
+        Ok(())
+    })();
+
+    if owned {
+        unsafe { CoUninitialize() };
+    }
+    result
 }
 
 /// VS Code：以该目录作为工作区打开（`code <dir>`）。
@@ -205,40 +294,55 @@ pub fn open_html_export(path: String) -> Result<(), String> {
     open_external_url(&target)
 }
 
+/// 打开资源管理器 / VS Code。
+///
+/// async + spawn_blocking：explorer 的「在文件夹中显示」是同步 Shell 调用
+/// （冷启动实测 2.6s），放在同步命令里会卡住 webview 的主线程回调。
 #[tauri::command]
-pub fn open_in_app(target: String, path: String) -> Result<(), String> {
+pub async fn open_in_app(target: String, path: String) -> Result<(), String> {
     let dir = path.trim().to_string();
     if dir.is_empty() {
         return Err("项目路径为空，请先在顶部选择一个项目".to_string());
     }
-    // explorer 也承接对话里的文件路径（/select 定位），存在性由
+    // explorer 也承接对话里的文件路径（在文件夹中显示），存在性由
     // open_in_file_manager 校验报错；vscode 只吃目录（工作区语义）
     if target != "explorer" && !std::path::Path::new(&dir).is_dir() {
         return Err(format!("目录不存在：{dir}"));
     }
 
-    match target.as_str() {
+    tauri::async_runtime::spawn_blocking(move || match target.as_str() {
         "explorer" => open_in_file_manager(&dir),
         "vscode" => open_in_vscode(&dir),
         other => Err(format!("未支持的打开方式：{other}")),
-    }
+    })
+    .await
+    .map_err(|error| format!("打开任务失败：{error}"))?
 }
 
-#[cfg(all(test, target_os = "windows"))]
+#[cfg(test)]
 mod tests {
-    use super::explorer_arg;
+    use super::{is_duplicate_dir_open, DIR_DEDUPE_WINDOW};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
 
     #[test]
-    fn explorer_arg_selects_files_and_opens_dirs_as_is() {
-        assert_eq!(explorer_arg(r"C:\a b\c.txt", true), r"/select,C:\a b\c.txt");
-        assert_eq!(explorer_arg(r"C:\a b", false), r"C:\a b");
+    fn same_dir_within_window_is_duplicate() {
+        // explorer.exe 每调一次新开一个窗口：双击会留下两个。窗口内合并成一个。
+        let state = Mutex::new(None);
+        let t0 = Instant::now();
+        assert!(!is_duplicate_dir_open(&state, r"f:\a\b", t0));
+        assert!(is_duplicate_dir_open(&state, r"f:\a\b", t0 + Duration::from_millis(80)));
+        assert!(is_duplicate_dir_open(&state, r"f:\a\b", t0 + DIR_DEDUPE_WINDOW - Duration::from_millis(1)));
     }
 
     #[test]
-    fn explorer_arg_normalizes_forward_slashes() {
-        // 对话里给出的路径常是正斜杠写法：/select 参数不吃它，会静默回退到桌面
-        assert_eq!(explorer_arg("F:/tmp/项目开发日志规范.md", true), r"/select,F:\tmp\项目开发日志规范.md");
-        assert_eq!(explorer_arg("F:/tmp", false), r"F:\tmp");
-        assert_eq!(explorer_arg(r"C:\a/mixed\path", true), r"/select,C:\a\mixed\path");
+    fn other_dir_or_expired_window_opens_again() {
+        let state = Mutex::new(None);
+        let t0 = Instant::now();
+        assert!(!is_duplicate_dir_open(&state, r"f:\a", t0));
+        // 换目录：必须真的打开
+        assert!(!is_duplicate_dir_open(&state, r"f:\b", t0 + Duration::from_millis(50)));
+        // 回到刚才那个目录但已过窗：也重新打开（窗口从 t0+50ms 那次计算）
+        assert!(!is_duplicate_dir_open(&state, r"f:\b", t0 + DIR_DEDUPE_WINDOW + Duration::from_millis(100)));
     }
 }

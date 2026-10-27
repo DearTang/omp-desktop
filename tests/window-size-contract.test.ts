@@ -19,6 +19,29 @@ function read(file: string): string {
   return readFileSync(resolve(ROOT, file), 'utf8')
 }
 
+const WRAP_DEFAULTS = ['msWebOOUI', 'msPdfOOUI', 'msSmartScreenProtection']
+
+describe('webview 启动参数', () => {
+  it('配置里的参数与 Rust 常量完全一致（参数不同会让同目录 webview 冲突）', () => {
+    const conf = JSON.parse(read('src-tauri/tauri.conf.json')) as {
+      app: { windows: Array<{ additionalBrowserArgs?: string }> }
+    }
+    const configured = conf.app.windows[0].additionalBrowserArgs
+    const lib = read('src-tauri/src/lib.rs')
+    const constant = /const WEBVIEW_BROWSER_ARGS:\s*&str\s*=\s*"([^"]*)"/.exec(lib)?.[1]
+    expect(constant, 'lib.rs 里应定义 WEBVIEW_BROWSER_ARGS').toBeTruthy()
+    expect(configured).toBe(constant)
+  })
+
+  it('wry 的三个默认屏蔽项与 HideCursorWhileTyping 开关都在其中', () => {
+    const lib = read('src-tauri/src/lib.rs')
+    const constant = /const WEBVIEW_BROWSER_ARGS:\s*&str\s*=\s*"([^"]*)"/.exec(lib)?.[1] ?? ''
+    for (const feature of [...WRAP_DEFAULTS, 'HideCursorWhileTyping']) {
+      expect(constant).toContain(feature)
+    }
+  })
+})
+
 const EXPECTED = { width: 1300, height: 800 }
 
 describe('主窗口初始尺寸', () => {

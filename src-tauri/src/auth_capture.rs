@@ -496,6 +496,8 @@ fn open_and_watch(
     let window = WebviewWindowBuilder::new(&app, &window_label, WebviewUrl::External(login_url))
         .title(&profile.window_title)
         .inner_size(WINDOW_SIZE.0, WINDOW_SIZE.1)
+        // 与主窗口同一串（含 HideCursorWhileTyping 开关），见 WEBVIEW_BROWSER_ARGS
+        .additional_browser_args(crate::WEBVIEW_BROWSER_ARGS)
         .initialization_script(&probe)
         .on_navigation(move |url| {
             if !url.path().contains(CAPTURE_MARKER) {

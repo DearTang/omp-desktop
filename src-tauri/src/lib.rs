@@ -61,6 +61,22 @@ mod zcode_signing;
 const MAIN_WINDOW_WIDTH: f64 = 1300.0;
 const MAIN_WINDOW_HEIGHT: f64 = 800.0;
 
+/// 所有 webview 共用的 Chromium 启动参数（主窗口的同一串写在 `tauri.conf.json`）。
+///
+/// `HideCursorWhileTyping` 必须关掉：WebView2 152 起跟随系统的「键入时隐藏指针」，
+/// 但指针一旦被隐藏，只会在鼠标移回 **webview 内容区**时恢复；停在原生文件夹
+/// 选择框上时持续不可见（WebView2Feedback#5687、Chromium#567626032），表现为
+/// 「能点但看不见箭头」。
+///
+/// 前半段是 wry 的三个默认项、末尾是它的 autoplay 默认项：`additionalBrowserArgs`
+/// 是整体覆盖而非追加，漏掉它们会连带丢迷你菜单/PDF 外壳/SmartScreen 的屏蔽与
+/// 免手势自动播放（旧构建的 WebView2 命令行里就有这一项）。
+///
+/// 四个 webview（主窗 / 悬浮球面板桌宠 / 登录抓取窗）必须传**完全相同**的串：
+/// 同一 data directory 下参数不一致的 webview 会冲突。
+pub(crate) const WEBVIEW_BROWSER_ARGS: &str =
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,HideCursorWhileTyping --autoplay-policy=no-user-gesture-required";
+
 /// 把已有实例的主窗口拉到前台：取消最小化 → 显示 → 聚焦（置顶）
 pub fn focus_main_window(app: &tauri::AppHandle) {
     let Some(window) = app.get_webview_window("main") else {

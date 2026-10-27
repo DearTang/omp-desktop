@@ -3,6 +3,7 @@
  * 全部依赖动态加载，落在懒加载 chunk，不占入口 gzip 预算。
  */
 import type MarkdownIt from 'markdown-it'
+import { escapeHtml } from '@/utils/html'
 
 /**
  * 正文里的「明确路径」识别（点击后在系统文件管理器中打开/定位）。
@@ -73,6 +74,29 @@ export function linkifyPaths(text: string): string {
     last = start + candidate.length
   }
   return out + escapeHtmlText(text.slice(last))
+}
+
+/**
+ * 行内代码里的一整段内容是否**整体**当路径：`F:\a b\c.txt` 这种名字带空格的路径，
+ * 正文正则（PATH_ANCHOR_RE 用空白作边界）只会链接前一半，点击打开的是不存在的目录。
+ * 行内代码的边界由反引号给出，没有歧义，所以这里整段成链。
+ *
+ * 但「命令 + 路径」的写法（`cd F:\a\b`）不能整段成链：只要有任意一个空格分词
+ * 自己就像路径起点（盘符 / `/` / `~/`），说明整段是命令行，回落逐段识别。
+ * 整段成链后路径是否真的存在由 Rust 侧校验（不存在就 toast「路径不存在」），
+ * 所以反引号里多带了字（`…file.exe and also`）不会误开目录，只是点不出东西。
+ */
+const SEGMENT_PATH_START_RE = /^(?:[A-Za-z]:[\\/]|~?\/)/
+
+export function linkifyInlineCode(code: string): string {
+  const candidate = code.trim()
+  const wholeIsPath =
+    VALID_PATH_RE.test(candidate) &&
+    !candidate.includes('\n') &&
+    !candidate.split(/\s+/).slice(1).some((segment) => SEGMENT_PATH_START_RE.test(segment))
+  if (!wholeIsPath) return linkifyPaths(code)
+  // 属性值必须全量转义（含引号）：行内代码的内容不受 PATH_ANCHOR_RE 字符集保护
+  return `<a data-open-path="${escapeHtml(candidate)}">${escapeHtmlText(candidate)}</a>`
 }
 
 let renderer: ((text: string) => string) | null = null
@@ -206,7 +230,8 @@ async function loadRenderer(): Promise<(text: string) => string> {
   // 只作用于正文文本与行内代码 token：URL 已被 linkify 切成链接 token、
   // 围栏代码块走 fence 规则，都不会经过这里，正则也就不会碰高亮 HTML。
   md.renderer.rules.text = (tokens, idx) => linkifyPaths(tokens[idx].content)
-  md.renderer.rules.code_inline = (tokens, idx) => `<code>${linkifyPaths(tokens[idx].content)}</code>`
+  // 行内代码整段是路径时整体成链（名字带空格的路径才点得准，见 linkifyInlineCode）
+  md.renderer.rules.code_inline = (tokens, idx) => `<code>${linkifyInlineCode(tokens[idx].content)}</code>`
 
   const purify = domPurifyModule.default
   // AI 输出中的链接统一新窗口打开：webview 内同窗导航会把整个应用替换掉
