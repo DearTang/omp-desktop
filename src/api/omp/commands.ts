@@ -44,6 +44,7 @@ import type {
   OmpInstallStatus,
   OmpModelsConfig,
   OmpUpdateResult,
+  OmpInstallResult,
   EvolutionCandidate,
   EvolutionScanResult,
   EvolutionStatus,
@@ -267,6 +268,16 @@ export function deleteSessions(files: string[]): Promise<number> {
 }
 
 /**
+ * 复制会话：整段历史落成一份**独立**的新会话文件（新 id、无父会话），返回副本元信息。
+ *
+ * 与 omp `fork` 的区别：fork 把当前进程搬去新文件并写 `parentSession`，侧栏按
+ * 家族折叠后只剩一条；这里的副本是独立根，两条会话各自往下处理、侧栏都能看见。
+ */
+export function copySession(file: string): Promise<SessionMeta> {
+  return invokeCommand<SessionMeta>('copy_session', { file })
+}
+
+/**
  * 被侧栏折叠掉的会话副本（同一会话的第 2..n 个文件，omp `--resume` 每次 fork 一个）。
  *
  * 侧栏按家族去重后不展示它们，但文件仍在磁盘上；这个列表让用户在回收站
@@ -310,6 +321,11 @@ export function checkOmpInstall(): Promise<OmpInstallStatus> {
  */
 export function updateOmp(channel: OmpInstallChannel, targetVersion?: string): Promise<OmpUpdateResult> {
   return invokeCommand<OmpUpdateResult>('update_omp', { channel, targetVersion })
+}
+
+/** 一键安装 / 修复 omp CLI：install 未安装；repair 已装但无法启动（如 bun 过旧） */
+export function installOmp(mode: 'install' | 'repair'): Promise<OmpInstallResult> {
+  return invokeCommand<OmpInstallResult>('install_omp', { mode })
 }
 
 /* ---------- omp gc：存储垃圾回收 ---------- */

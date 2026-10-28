@@ -798,10 +798,10 @@ fn list_omp_config_entries_impl(cwd: Option<String>) -> Result<Vec<OmpConfigEntr
     let child = command.spawn().map_err(|e| format!("启动 omp 失败：{e}"))?;
     let output = wait_with_timeout(child)?;
     if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
+        let err = crate::omp_bin::decode_child_output(&output.stderr);
         return Err(format!("omp config list 执行失败：{}", err.trim()));
     }
-    let entries = parse_config_list(&String::from_utf8_lossy(&output.stdout));
+    let entries = parse_config_list(&crate::omp_bin::decode_child_output(&output.stdout));
     if entries.is_empty() {
         return Err("未能从 omp config list 输出中解析出设置项".to_string());
     }

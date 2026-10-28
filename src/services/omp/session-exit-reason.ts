@@ -23,6 +23,10 @@ export type OmpExitReasonKind =
   | 'session-model-missing'
   /** --resume 指向的会话已被删除或移动 */
   | 'session-not-found'
+  /** PATH 上没有 omp（cmd 报「不是内部或外部命令 / not recognized」），需要安装引导 */
+  | 'omp-not-installed'
+  /** omp 已装但运行时自检失败（Bun 低于 omp 的 engines 要求），需要修复引导 */
+  | 'runtime-outdated'
 
 /**
  * 识别退出原因。返回 null 表示 stderr 里没有已知模式，调用方应回落到首行摘要。
@@ -36,6 +40,19 @@ export function classifyOmpExit(stderr: string): OmpExitReasonKind | null {
   // "Reading prompt from piped stdin" 是无 debug 环境下用户可见的那行诊断。
   if (/ENOTCONN|socket is not connected|readPipedInput|piped stdin/.test(stderr)) {
     return 'stdin-disconnected'
+  }
+  // 环境故障（未装 / bun 过旧）压过模型与会话类：进程根本没跑到参数解析，
+  // 解法是安装/修复引导，不是换模型重试。
+  // 中文文案依赖 Rust 侧 decode_child_output 的 GBK 解码（cmd 报错是本地代码页字节）。
+  if (/Bun runtime must be >=/.test(stderr)) return 'runtime-outdated'
+  // 只认 cmd 的「命令找不到」原话：`not found` 与 `command` 之间不允许跨文本
+  // （用 `.*` 会把「模型 not found … command」这类无关报错也匹配进来）。
+  if (
+    /not recognized as an internal or external command/i.test(stderr) ||
+    /不是内部或外部命令/.test(stderr) ||
+    /不是可运行的程序/.test(stderr)
+  ) {
+    return 'omp-not-installed'
   }
   if (/Model ".+" not found/.test(stderr)) return 'model-not-found'
   // 实测（omp 18.10.3）：`error: Could not restore model <provider>/<id>` 后进程退出。

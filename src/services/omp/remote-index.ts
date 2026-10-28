@@ -77,7 +77,7 @@ function createdAtOf(session: OmpSession): number {
  * `id` 必须是渲染层 tabId：Rust 把 omp 的每一行 NDJSON 打上 tabId 再转发，
  * 手机按这个字段归档消息。`sessionId` 单独给出，供手机请求恢复/对号入座。
  */
-function liveTab(session: OmpSession): RemoteTab {
+function liveTab(session: OmpSession, tags: string[] = []): RemoteTab {
   return {
     id: session.tabId,
     sessionId: session.state.status.sessionId || session.tabId,
@@ -89,11 +89,13 @@ function liveTab(session: OmpSession): RemoteTab {
     mode: session.chatMode ?? '',
     createdAt: createdAtOf(session),
     updatedAt: updatedAtOf(session),
+    // 空数组不占线上字节（Rust/TS 两侧都按「缺省 = 无标签」处理）
+    tags: tags.length ? tags : undefined,
   }
 }
 
 /** 历史会话（只有会话文件、没在跑）→ 手机端条目。点击后由桌面端 resume。 */
-function historyTab(meta: SessionMeta): RemoteTab {
+function historyTab(meta: SessionMeta, tags: string[] = []): RemoteTab {
   return {
     id: meta.id,
     sessionId: meta.id,
@@ -106,6 +108,7 @@ function historyTab(meta: SessionMeta): RemoteTab {
     mode: '',
     createdAt: Math.round(meta.modified * 1000),
     updatedAt: Math.round(meta.modified * 1000),
+    tags: tags.length ? tags : undefined,
   }
 }
 
@@ -121,11 +124,12 @@ export function buildRemoteIndex(
   live: readonly OmpSession[],
   history: readonly SessionMeta[],
   isHidden: (sessionId: string, cwd: string) => boolean = () => false,
+  tagsOf: (cwd: string) => string[] = () => [],
 ): RemoteTab[] {
   const tabs: RemoteTab[] = []
   const liveIds = new Set<string>()
   for (const session of live) {
-    const tab = liveTab(session)
+    const tab = liveTab(session, tagsOf(session.cwd))
     if (isHidden(tab.sessionId, tab.cwd)) continue
     liveIds.add(tab.sessionId)
     tabs.push(tab)
@@ -133,7 +137,7 @@ export function buildRemoteIndex(
   for (const meta of history) {
     if (!meta.id || !meta.cwd || liveIds.has(meta.id)) continue
     if (isHidden(meta.id, meta.cwd)) continue
-    tabs.push(historyTab(meta))
+    tabs.push(historyTab(meta, tagsOf(meta.cwd)))
   }
   return tabs
 }
@@ -151,7 +155,8 @@ function sameIndex(a: RemoteTab[], b: RemoteTab[]): boolean {
       item.cwd === other.cwd &&
       item.status === other.status &&
       item.mode === other.mode &&
-      item.updatedAt === other.updatedAt
+      item.updatedAt === other.updatedAt &&
+      (item.tags ?? []).join('\u0000') === (other.tags ?? []).join('\u0000')
     )
   })
 }
@@ -170,6 +175,17 @@ function hiddenFilter(): (sessionId: string, cwd: string) => boolean {
   } catch {
     // 预览模式 / pinia 未安装：没有归档账本可查，全量下发
     return () => false
+  }
+}
+
+/** 项目标签查询：手机端「按标签」分组与项目标签展示的数据源。 */
+function tagsOfProject(): (cwd: string) => string[] {
+  try {
+    const projects = useOmpProjectsStore()
+    return (cwd) => projects.projectTagsOf(cwd)
+  } catch {
+    // 预览模式 / pinia 未安装：没有标签账本，按无标签下发
+    return () => []
   }
 }
 
@@ -210,7 +226,7 @@ export function startRemoteIndexPublisher(): () => void {
           history = await listSessions(HISTORY_LIMIT, historyAt === 0)
           historyAt = now
         }
-        const next = buildRemoteIndex(allSessions(), history, hiddenFilter())
+        const next = buildRemoteIndex(allSessions(), history, hiddenFilter(), tagsOfProject())
         if (sameIndex(last, next)) return
         last = next
         await remotePublishIndex(next)

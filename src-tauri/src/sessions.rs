@@ -886,6 +886,165 @@ pub async fn delete_sessions(files: Vec<String>) -> Result<usize, String> {
         .map_err(|e| format!("会话删除任务失败：{e}"))?
 }
 
+/* ---------- 会话复制 ---------- */
+
+/// 会话 id：UUID v7（48 位毫秒时间戳 + 随机），与 omp 的 `mintSessionId()`
+/// （`Bun.randomUUIDv7()`）同形。id 会被 omp 当作**租约文件名**与前缀匹配键，
+/// 形态不同就会落到另一套租约上，所以这里照抄它的位布局。
+fn new_session_id() -> String {
+    use rand::RngCore;
+    let millis = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_millis() as u64)
+        .unwrap_or(0);
+    let mut bytes = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    bytes[..6].copy_from_slice(&millis.to_be_bytes()[2..]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x70;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+/// 会话头时间戳：与 omp 的 `new Date().toISOString()` 同形（毫秒 + `Z`）。
+/// 文件名前缀由它派生（`:` 与 `.` 换成 `-`），两边必须是同一条时间。
+fn now_iso_millis() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// 会话文件对应的产物目录：文件名去掉 `.jsonl` 的兄弟目录（omp `artifactsDirectoryFor`）。
+fn artifacts_dir_for(path: &Path) -> PathBuf {
+    path.with_extension("")
+}
+
+/// 递归复制目录。产物目录里可能有子目录（工具输出按类型分目录）。
+fn copy_dir_all(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_all(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// 复制会话文件（实现体，同步阻塞 IO）。`root` 是会话根目录，由调用方校验来源合法。
+///
+/// 复制出来的是**独立副本**而不是 fork：
+/// - 不写 `parentSession`：写了就会被侧栏的家族折叠收成一条，两条会话只剩一条可见；
+/// - 不写 `providerPromptCacheKey` / `taskPromptCacheKey`：两条会话随后各自分叉，
+///   共用同一份 provider 缓存身份有串味风险（omp 自己的 fork 才做这种继承）；
+/// - 标题槽（第 1 行，定宽 256 字节）逐字节保留：omp 就地改标题依赖这个定宽，
+///   重排标题槽长度会让它后续改写时切坏正文；
+/// - 产物目录一并复制：副本里的 `artifact://` 引用按自己的兄弟目录解析。
+fn copy_session_at(root: &Path, file: &str) -> Result<SessionMeta, String> {
+    let path = PathBuf::from(file);
+    if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+        return Err("只能复制 .jsonl 会话文件".into());
+    }
+    let source = path
+        .canonicalize()
+        .map_err(|e| format!("会话文件不可读：{e}"))?;
+    if !source.starts_with(root) {
+        return Err("会话文件不在会话目录内".into());
+    }
+
+    let bytes = fs::read(&source).map_err(|e| format!("读取会话文件失败：{e}"))?;
+    // 正在跑的会话末尾可能是半行（omp 正在 append）：只复制到最后一个完整行
+    let end = bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map(|index| index + 1)
+        .ok_or("会话文件为空")?;
+    let text = std::str::from_utf8(&bytes[..end]).map_err(|_| "会话文件不是 UTF-8 文本")?;
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+
+    let header_index = lines
+        .iter()
+        .position(|line| {
+            serde_json::from_str::<serde_json::Value>(line.trim_end_matches(['\r', '\n']))
+                .ok()
+                .is_some_and(|value| value.get("type").and_then(|kind| kind.as_str()) == Some("session"))
+        })
+        .ok_or("会话文件缺少会话头")?;
+
+    let mut header: serde_json::Value =
+        serde_json::from_str(lines[header_index].trim_end_matches(['\r', '\n']))
+            .map_err(|e| format!("会话头解析失败：{e}"))?;
+    let new_id = new_session_id();
+    let timestamp = now_iso_millis();
+    let object = header.as_object_mut().ok_or("会话头不是 JSON 对象")?;
+    object.insert("id".into(), serde_json::Value::String(new_id.clone()));
+    object.insert("timestamp".into(), serde_json::Value::String(timestamp.clone()));
+    for key in [
+        "parentSession",
+        "previousSessionFiles",
+        "providerPromptCacheKey",
+        "taskPromptCacheKey",
+    ] {
+        object.remove(key);
+    }
+    let header_line = serde_json::to_string(&header).map_err(|e| format!("会话头序列化失败：{e}"))?;
+
+    let mut body = String::with_capacity(text.len() + header_line.len());
+    for (index, line) in lines.iter().enumerate() {
+        if index == header_index {
+            body.push_str(&header_line);
+            body.push('\n');
+        } else {
+            body.push_str(line);
+        }
+    }
+
+    let dir = source.parent().ok_or("会话文件缺少上级目录")?;
+    let target = dir.join(format!("{}_{}.jsonl", timestamp.replace([':', '.'], "-"), new_id));
+    if target.exists() {
+        return Err("目标会话文件已存在".into());
+    }
+    fs::write(&target, body).map_err(|e| format!("写入副本失败：{e}"))?;
+
+    // 产物目录复制失败只降级：副本本身可用，只是 artifact:// 引用会失效
+    let (from_artifacts, to_artifacts) = (artifacts_dir_for(&source), artifacts_dir_for(&target));
+    if from_artifacts.is_dir() {
+        if let Err(error) = copy_dir_all(&from_artifacts, &to_artifacts) {
+            log::warn!(
+                "会话产物目录复制失败：{} -> {}：{error}",
+                from_artifacts.display(),
+                to_artifacts.display()
+            );
+        }
+    }
+
+    let modified = file_mtime_secs(&target).unwrap_or_else(now_secs);
+    let size = file_size(&target);
+    read_session_meta(&target, modified, size).ok_or_else(|| "复制后的会话无法解析".to_string())
+}
+
+/// 复制会话文件：把会话历史落成一份独立的新会话（新 id、无父会话、无缓存身份）。
+#[tauri::command]
+pub async fn copy_session(file: String) -> Result<SessionMeta, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = agent_sessions_dir()
+            .ok_or("无法定位用户主目录")?
+            .canonicalize()
+            .map_err(|e| format!("定位会话目录失败：{e}"))?;
+        copy_session_at(&root, &file)
+    })
+    .await
+    .map_err(|e| format!("会话复制任务失败：{e}"))?
+}
+
 /* ---------- 子智能体会话巡检 ---------- */
 
 /// 单轮巡检结果（日志与测试共用）
@@ -2855,6 +3014,196 @@ mod tests {
             "带 \\?\\ 前缀与不带必须同键"
         );
         assert!(!ledger_key(&verbatim).starts_with(r"\\?\"));
+    }
+
+    /* ---------- 会话复制 ---------- */
+
+    /// 构造 omp 形态的标题槽行（定宽 256 字节，含换行）。
+    fn title_slot_line(title: &str) -> String {
+        let base = format!(
+            "{{\"type\":\"title\",\"v\":1,\"title\":\"{title}\",\"source\":\"user\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"pad\":\"\"}}"
+        );
+        let pad = 255usize.saturating_sub(base.len());
+        let line = base.replacen(
+            "\"pad\":\"\"",
+            &format!("\"pad\":\"{}\"", " ".repeat(pad)),
+            1,
+        );
+        assert_eq!(line.len(), 255, "标题槽必须定宽 255 字节 + 换行");
+        format!("{line}\n")
+    }
+
+    #[test]
+    fn copy_session_creates_independent_copy_with_same_history() {
+        let dir = std::env::temp_dir().join(format!(
+            "ompdesktop-session-copy-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bucket = dir.join("--demo--");
+        std::fs::create_dir_all(&bucket).unwrap();
+        let source = bucket.join("2026-01-01T00-00-00-000Z_01a11111-1111-7000-8000-111111111111.jsonl");
+        let title = title_slot_line("原会话");
+        let header = "{\"type\":\"session\",\"version\":3,\"id\":\"01a11111-1111-7000-8000-111111111111\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":\"F:/demo\",\"parentSession\":\"01a00000-0000-7000-8000-000000000000\",\"previousSessionFiles\":[\"a.jsonl\"],\"providerPromptCacheKey\":\"cache-1\",\"taskPromptCacheKey\":\"task-1\",\"title\":\"原会话\"}\n";
+        let entry = "{\"type\":\"message\",\"timestamp\":\"2026-01-01T00:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"第一问\"}]}}\n";
+        std::fs::write(&source, format!("{title}{header}{entry}")).unwrap();
+        // 产物目录（兄弟目录）也要跟着复制
+        let artifacts = bucket.join("2026-01-01T00-00-00-000Z_01a11111-1111-7000-8000-111111111111");
+        std::fs::create_dir_all(artifacts.join("out")).unwrap();
+        std::fs::write(artifacts.join("out").join("a.txt"), "payload").unwrap();
+
+        let root = dir.canonicalize().unwrap();
+        let meta = copy_session_at(&root, source.to_str().unwrap()).expect("复制应成功");
+
+        assert_ne!(meta.id, "01a11111-1111-7000-8000-111111111111", "副本必须是新 id");
+        assert_eq!(meta.title, "原会话", "标题沿用来源");
+        assert_eq!(meta.cwd, "F:/demo");
+
+        let copy_path = PathBuf::from(&meta.file);
+        assert!(copy_path.exists(), "副本文件必须落盘");
+        assert_eq!(
+            copy_path.parent(),
+            source.canonicalize().unwrap().parent(),
+            "副本与原会话同目录"
+        );
+        assert!(copy_path
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains(&meta.id), "文件名带新 id");
+
+        let copied = std::fs::read_to_string(&copy_path).unwrap();
+        let lines: Vec<&str> = copied.split_inclusive('\n').collect();
+        assert_eq!(lines[0], title.as_str(), "标题槽逐字节保留（定宽不能重排）");
+        assert_eq!(lines[2], entry, "历史行原样复制");
+
+        let head: serde_json::Value =
+            serde_json::from_str(lines[1].trim_end_matches('\n')).unwrap();
+        assert_eq!(head["id"], meta.id.as_str());
+        assert_ne!(head["timestamp"], "2026-01-01T00:00:00.000Z", "时间戳必须是复制时刻");
+        for key in [
+            "parentSession",
+            "previousSessionFiles",
+            "providerPromptCacheKey",
+            "taskPromptCacheKey",
+        ] {
+            assert!(head.get(key).is_none(), "{key} 不能带进副本");
+        }
+        assert_eq!(head["cwd"], "F:/demo", "其余头字段保留");
+
+        // 副本的产物目录按新文件名解析
+        let copied_artifacts = copy_path.with_extension("");
+        assert_eq!(
+            std::fs::read_to_string(copied_artifacts.join("out").join("a.txt")).unwrap(),
+            "payload"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 正在写入的会话末尾可能是半行；半行不能带进副本（否则副本一打开就是残行）。
+    #[test]
+    fn copy_session_drops_torn_tail() {
+        let dir = std::env::temp_dir().join(format!(
+            "ompdesktop-session-copy-tail-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("2026-01-01T00-00-00-000Z_01a22222-2222-7000-8000-222222222222.jsonl");
+        std::fs::write(
+            &source,
+            format!(
+                "{}{}{}",
+                title_slot_line("半行"),
+                "{\"type\":\"session\",\"version\":3,\"id\":\"01a22222-2222-7000-8000-222222222222\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":\"F:/demo\"}\n",
+                "{\"type\":\"message\",\"message\":{\"role\":\"use"
+            ),
+        )
+        .unwrap();
+
+        let root = dir.canonicalize().unwrap();
+        let meta = copy_session_at(&root, source.to_str().unwrap()).expect("复制应成功");
+        let copied = std::fs::read_to_string(&meta.file).unwrap();
+        assert!(!copied.ends_with('e'), "半行必须被丢弃");
+        assert!(copied.ends_with('\n'), "副本以完整行结束");
+        assert_eq!(copied.lines().count(), 2);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 会话目录之外的文件一律拒绝（命令参数来自前端，不能当任意文件读入口）。
+    #[test]
+    fn copy_session_rejects_paths_outside_root() {
+        let root = std::env::temp_dir().join(format!(
+            "ompdesktop-session-copy-root-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = std::env::temp_dir().join(format!(
+            "ompdesktop-session-copy-outside-{}.jsonl",
+            std::process::id()
+        ));
+        std::fs::write(&outside, "{}\n").unwrap();
+
+        let error = match copy_session_at(&root.canonicalize().unwrap(), outside.to_str().unwrap()) {
+            Ok(_) => panic!("越界路径必须拒绝"),
+            Err(error) => error,
+        };
+        assert_eq!(error, "会话文件不在会话目录内");
+
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_file(&outside).ok();
+    }
+
+    /// 命令级验证：真实 `copy_session` 入口（含目录边界校验与 spawn_blocking）跑通，
+    /// 且产出的副本在 `list_sessions_impl` 里是**独立一条**（不被家族折叠藏掉）。
+    ///
+    /// 会改 USERPROFILE（进程级环境变量），默认忽略；单独跑：
+    /// `cargo test --lib copy_session_command -- --ignored --test-threads=1`
+    #[test]
+    #[ignore = "修改进程级 USERPROFILE，需单线程手动运行"]
+    fn copy_session_command_creates_visible_independent_session() {
+        let home = std::env::temp_dir().join(format!("ompdesktop-copy-home-{}", std::process::id()));
+        let bucket = home.join(".omp").join("agent").join("sessions").join("--demo--");
+        fs::create_dir_all(&bucket).unwrap();
+        let original_id = "01a33333-3333-7000-8000-333333333333";
+        let source = bucket.join(format!("2026-02-02T00-00-00-000Z_{original_id}.jsonl"));
+        fs::write(
+            &source,
+            format!(
+                "{}{}{}",
+                title_slot_line("命令级"),
+                format!("{{\"type\":\"session\",\"version\":3,\"id\":\"{original_id}\",\"timestamp\":\"2026-02-02T00:00:00.000Z\",\"cwd\":\"F:/demo\"}}\n"),
+                "{\"type\":\"message\",\"timestamp\":\"2026-02-02T00:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"命令级提问\"}]}}\n",
+            ),
+        )
+        .unwrap();
+
+        let previous = std::env::var_os("USERPROFILE");
+        std::env::set_var("USERPROFILE", &home);
+
+        let copied = tauri::async_runtime::block_on(copy_session(source.to_string_lossy().into_owned()))
+            .expect("命令应成功");
+        assert_ne!(copied.id, original_id);
+        assert!(copied.parent_session.is_empty(), "副本不能带父会话（会被侧栏折叠）");
+
+        // 列表里两条都在：原会话与副本各自出现在同一 bucket
+        let listed = list_sessions_impl(50, true).expect("列表应成功");
+        let ids: Vec<&str> = listed.iter().map(|session| session.id.as_str()).collect();
+        assert!(ids.contains(&original_id), "原会话必须仍在：{ids:?}");
+        assert!(ids.contains(&copied.id.as_str()), "副本必须可见：{ids:?}");
+
+        match previous {
+            Some(value) => std::env::set_var("USERPROFILE", value),
+            None => std::env::remove_var("USERPROFILE"),
+        }
+        fs::remove_dir_all(home).ok();
     }
 }
 

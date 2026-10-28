@@ -28,7 +28,6 @@ describe('会话显示状态隔离', () => {
     expect(ui.value.hudAgentsOpen).toBe(true)
     expect(ui.value.hudTerminalOpen).toBe(false)
     expect(ui.value.hudCollapsed).toBe(false)
-    expect(ui.value.historyViewMode).toBe('list')
   })
 
   it('空 tabId（欢迎态）走占位对象，不与任何真实会话共享', () => {

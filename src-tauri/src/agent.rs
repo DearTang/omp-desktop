@@ -347,7 +347,7 @@ where
                 buf.pop();
             }
             if !buf.is_empty() {
-                let line = String::from_utf8_lossy(&buf).to_string();
+                let line = crate::omp_bin::decode_child_output(&buf);
                 on_line(&app, &tab_id, &line);
             }
             // EOF / 读错误（缓冲里剩的当最后一行发完）才收工；正常换行继续下一行

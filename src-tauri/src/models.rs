@@ -688,10 +688,10 @@ fn list_omp_models_impl(cwd: Option<String>) -> Result<Vec<OmpCatalogModel>, Str
         .spawn()        .map_err(|e| format!("启动 omp 失败：{e}"))?;
     let output = wait_with_timeout(child)?;
     if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
+        let err = crate::omp_bin::decode_child_output(&output.stderr);
         return Err(format!("omp models 执行失败：{}", err.trim()));
     }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = crate::omp_bin::decode_child_output(&output.stdout);
     let json: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("解析 omp models 输出失败：{e}"))?;
     let list = json

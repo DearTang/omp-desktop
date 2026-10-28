@@ -1,7 +1,7 @@
 /**
- * 历史问题 × 会话树 的合并视图模型。
+ * 历史问题 × 会话树 的视图模型（树只提供数据，不再有树形渲染）。
  *
- * 两个功能的数据源本来是割裂的：
+ * 两个数据源：
  * - 历史问题取自消息流（`state.messages`），即时、只能看当前路径、点行跳转；
  * - 会话树取自 RPC `get_tree`，跨分支、有分支元信息、点按钮 `branch`。
  *
@@ -9,6 +9,10 @@
  * 消息流用 `hist-N` / 实时合成的 id（实测 v18 分页消息根本没有 id）。
  * 所以要把「当前路径上的树节点」与「消息流里的用户消息」按顺序配对，
  * 配上的行才能跳转；配不上的行宁可不跳转，也不误跳到别的问题上。
+ *
+ * 树在这里的角色是**数据源**而不是视图：非当前分支上的问题只有树能给出
+ * （消息流里根本没有那些条目），它们的「从这里创建分支 / 另存为新会话」
+ * 也依赖树节点 id。
  */
 import type { ChatMessage, SessionTreeNodeView, SessionTreeView } from './transcript'
 
@@ -46,10 +50,8 @@ function defaultNormalize(text: string): string {
 /**
  * 当前路径的树节点 → 消息 id。两侧都是时间正序，顺序推进配对。
  * 配不上的节点不进 Map：那一行就只是「不可跳转」，不会错跳。
- *
- * 导出供树形视图复用（同一个配对结果服务两种视图，避免两份实现漂移）。
  */
-export function matchActiveNodes(
+function matchActiveNodes(
   activeNodes: SessionTreeNodeView[],
   userMessages: ChatMessage[],
   normalize: (raw: string) => string,
@@ -133,28 +135,4 @@ export function buildQuestionRows(
       label: node.label,
     }))
     .reverse()
-}
-
-/**
- * 树形视图的「可跳转节点 id」集合。
- *
- * 复用与清单视图同一套配对（`matchActiveNodes`）：树节点 id → 消息流 id 配上的
- * 才进集合，其余节点不显示跳转按钮——宁可不跳，也不误跳到别的问题上。
- * assistant 节点不在配对范围内（`buildQuestionRows` 只配对 user 节点，配对算法
- * 依赖「问题文本」这一身份），所以它们天然没有跳转按钮。
- */
-export function jumpableTreeNodeIds(
-  tree: SessionTreeView | null,
-  messages: ChatMessage[],
-  normalize: (raw: string) => string = defaultNormalize,
-): Set<string> {
-  if (!tree) return new Set()
-  const userMessages = messages.filter((message) => message.role === 'user' && normalize(message.text))
-  if (!userMessages.length) return new Set()
-  const matched = matchActiveNodes(
-    tree.allNodes.filter((node) => node.role === 'user' && node.active),
-    userMessages,
-    normalize,
-  )
-  return new Set(matched.keys())
 }

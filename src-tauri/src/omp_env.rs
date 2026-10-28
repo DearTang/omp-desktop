@@ -51,6 +51,14 @@ pub struct OmpInstallStatus {
     pub npm_registry: String,
     /// 未安装或执行失败时的原因
     pub error: String,
+    /// 已定位到可执行文件但 `--version` 启动失败的原因（典型：npm 渠道 + 系统
+    /// bun 低于 omp 的 engines 要求）。非空表示「已安装但无法启动」，前端据此
+    /// 走修复引导而不是重新安装。
+    pub runtime_error: String,
+    /// omp 实际使用的那份 bun 的来源：npm_global / bun_global / standalone /
+    /// unknown。前端据此给出与一键修复一致的手动命令（npm 全局渠道的 bun 只能
+    /// 用 npm 升，bun.sh 官方脚本装到 ~/.bun/bin 对它无效）。
+    pub bun_source: String,
 }
 
 /// 检测不到用户配置时的回退 registry
@@ -102,20 +110,47 @@ fn hide_window(cmd: &mut Command) {
 #[cfg(not(target_os = "windows"))]
 fn hide_window(_cmd: &mut Command) {}
 
+/// `where <program>` 的全部命中（按 PATH 顺序）。
+#[cfg(target_os = "windows")]
+fn where_hits(program: &str) -> Vec<String> {
+    let mut cmd = Command::new("cmd");
+    cmd.arg("/C").arg("where").arg(program);
+    hide_window(&mut cmd);
+    // 安装后刷新过的 PATH 覆盖要一并给 where，否则新装的 omp 定位不到
+    crate::omp_bin::apply_path_override(&mut cmd);
+    let out = match cmd.stdout(Stdio::piped()).stderr(Stdio::null()).output() {
+        Ok(out) => out,
+        Err(_) => return Vec::new(),
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    crate::omp_bin::decode_child_output(&out.stdout)
+        .lines()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+/// 从 where 命中里挑出 Windows 上真正可执行的那一项。
+///
+/// where 按 PATHEXT 顺序列出全部命中，首行常是 npm 生成的 POSIX 壳（无扩展名，
+/// Windows 上双击不了），展示给用户会让他对着一个「打不开的路径」排障。实际执行
+/// 的是同目录的 omp.cmd / omp.exe，所以展示也取同一项。
+#[cfg(target_os = "windows")]
+fn pick_executable_hit(hits: &[String]) -> Option<String> {
+    hits.iter()
+        .find(|path| path.to_ascii_lowercase().ends_with(".cmd"))
+        .or_else(|| hits.iter().find(|path| path.to_ascii_lowercase().ends_with(".exe")))
+        .or_else(|| hits.iter().find(|path| !path.to_ascii_lowercase().ends_with(".bat")))
+        .cloned()
+        .or_else(|| hits.first().cloned())
+}
+
 /// 定位 omp 可执行文件：Windows 用 `where`，类 Unix 用 `which`（缺失时回落 `command -v`）。
 #[cfg(target_os = "windows")]
 fn locate_omp() -> Option<String> {
-    let mut cmd = Command::new("cmd");
-    cmd.arg("/C").arg("where").arg("omp");
-    hide_window(&mut cmd);
-    let out = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(|line| line.trim().to_string())
-        .find(|line| !line.is_empty())
+    pick_executable_hit(&where_hits("omp"))
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -159,6 +194,18 @@ fn extract_version(text: &str) -> String {
 
 /// npm / bun 全局安装的包目录名（相对 prefix）。
 const OMP_PACKAGE_DIR: &str = "node_modules/@oh-my-pi/pi-coding-agent";
+
+/// npm 全局安装的 bun 的包目录名（相对 prefix）。npm 生成的 `bun.cmd` shim 里
+/// 硬编码的就是这个路径下的 bun.exe——判定「bun 是不是 npm 装的」看它，
+/// 不看 omp 的包目录（bun 装不装与 omp 在不在是两回事）。
+const BUN_PACKAGE_DIR: &str = "node_modules/bun";
+
+/// 官方安装脚本地址。界面上给用户手动复制的是同一条命令（前端
+/// `@/config/ompInstall` 的 OMP_OFFICIAL_INSTALL_COMMAND），两边必须一致：
+/// 不一致时用户照抄的命令与实际执行的不同。
+const OMP_INSTALL_SCRIPT_URL: &str = "https://omp.sh/install.ps1";
+/// bun 官方安装/升级脚本地址（同上，与前端 OMP_BUN_UPGRADE_SCRIPT_COMMAND 对应）。
+const BUN_INSTALL_SCRIPT_URL: &str = "https://bun.sh/install.ps1";
 
 /// 按安装路径推断渠道，用于给出匹配的更新命令。
 fn infer_channel(path: &str) -> &'static str {
@@ -250,6 +297,8 @@ fn wait_with_timeout(child: std::process::Child) -> std::io::Result<std::process
 }
 
 fn not_installed(path: String, arch: &str, npm_registry: String, error: String) -> OmpInstallStatus {
+    // bun 来源要在 path 被 move 之前算：它要读 omp 同目录下那份 bun.exe
+    let bun_source = bun_source_key(&detect_bun_source(&path));
     OmpInstallStatus {
         installed: false,
         version: String::new(),
@@ -260,7 +309,19 @@ fn not_installed(path: String, arch: &str, npm_registry: String, error: String) 
         arch: arch.to_string(),
         npm_registry,
         error,
+        runtime_error: String::new(),
+        bun_source,
     }
+}
+
+/// BunSource → 下发给前端的标识。
+fn bun_source_key(source: &BunSource) -> String {
+    match source {
+        BunSource::NpmGlobal => "npm_global",
+        BunSource::Standalone => "standalone",
+        BunSource::Unknown => "unknown",
+    }
+    .to_string()
 }
 
 fn check_omp_install_impl() -> OmpInstallStatus {
@@ -283,19 +344,26 @@ fn check_omp_install_impl() -> OmpInstallStatus {
         Err(err) => return not_installed(path, arch, npm_registry, format!("{err}")),
     };
 
-    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let raw = crate::omp_bin::decode_child_output(&output.stdout).trim().to_string();
     if raw.is_empty() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stderr = crate::omp_bin::decode_child_output(&output.stderr).trim().to_string();
         let reason = if stderr.is_empty() {
             format!("omp --version 退出码 {:?}", output.status.code())
         } else {
             stderr
         };
-        return not_installed(path, arch, npm_registry, reason);
+        let mut status = not_installed(path.clone(), arch, npm_registry, reason);
+        // 定位到了可执行文件却起不来（bun 过旧 / 安装损坏）：是「装坏了」不是「没装」，
+        // 标记给前端走修复引导；误判成未安装会诱导重装、掩盖真实原因。
+        if !path.trim().is_empty() {
+            status.runtime_error = status.error.clone();
+        }
+        return status;
     }
 
     let version = extract_version(&raw);
     let unparsable = version.is_empty();
+    let bun_source = bun_source_key(&detect_bun_source(&path));
     OmpInstallStatus {
         installed: !unparsable,
         version,
@@ -310,6 +378,8 @@ fn check_omp_install_impl() -> OmpInstallStatus {
         } else {
             String::new()
         },
+        runtime_error: String::new(),
+        bun_source,
     }
 }
 
@@ -406,8 +476,8 @@ fn probe_version_with_timeout(timeout: Duration) -> (String, String, String) {
     };
     match wait_with_timeout_for(child, timeout) {
         Ok(output) => {
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let stdout = crate::omp_bin::decode_child_output(&output.stdout).trim().to_string();
+            let stderr = crate::omp_bin::decode_child_output(&output.stderr).trim().to_string();
             let mut raw = stdout.clone();
             if !stderr.is_empty() {
                 if !raw.is_empty() {
@@ -755,6 +825,306 @@ pub async fn update_omp(channel: String, target_version: Option<String>) -> Resu
         .unwrap_or_else(|err| Err(format!("更新任务异常：{err}")))
 }
 
+/* ---------- 一键安装 / 修复（未装引导与「装了起不来」修复共用） ---------- */
+
+/// 安装/修复链的等待上限：官方脚本最重会下载独立 omp.exe（约 190MB），bun 官方
+/// 升级脚本另下约 100MB；UPDATE_TIMEOUT 的 300 秒会把慢网络误判成超时并树杀。
+/// 与 COMMIT_TIMEOUT 同量级：宁可多等，也不把正常下载杀在半路。
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(1200);
+
+/// 模式 → 固定命令链。与 update_argv 同理：前端只传模式标识，命令行在 Rust 侧
+/// 白名单映射，WebView 拿不到任意命令执行能力。
+/// - install：跑 omp.sh 官方脚本。无 bun 的机器自动落独立 omp.exe（零前置依赖，
+///   不需要 Node）；已有达标 bun 时走 bun 安装。
+/// - repair：定位到 omp 但起不来（典型：npm 渠道 + 系统 bun 低于 omp 的 engines
+///   要求）。omp 官方脚本对旧 bun 只抛错不升级，所以先升 bun 再跑 omp 官方脚本。
+///
+/// bun 升级方式按 **omp 实际使用的那份 bun 的来源**分流，不是按 omp 的渠道猜：
+/// npm 生成的 omp.cmd shim 是「同目录有 bun.exe 就用它，否则才查 PATH」
+/// （实测 G:\npmRepo\omp.cmd），所以 npm 全局安装的 omp 用的往往就是 npm prefix
+/// 下那份 bun。给它跑 bun.sh 官方脚本只会把新 bun 装进 ~/.bun/bin，而 PATH 上
+/// 旧 bun 仍在前面 —— 官方脚本自己的 Assert-BunVersion 也会读旧 bun，报
+/// 「Bun 1.3.14 or newer is required」，修复无效。
+fn install_chain(mode: &str, bun_source: BunSource) -> Option<Vec<Vec<String>>> {
+    let run_script = |url: &str| {
+        vec![
+            "powershell".to_string(),
+            "-NoProfile".to_string(),
+            "-ExecutionPolicy".to_string(),
+            "Bypass".to_string(),
+            "-Command".to_string(),
+            format!("irm {url} | iex"),
+        ]
+    };
+    let omp_official = run_script(OMP_INSTALL_SCRIPT_URL);
+    // npm 全局安装的 bun：更新包本体（更新 prefix 下那份 bun.exe）
+    let bun_via_npm = vec![
+        "npm".to_string(),
+        "install".to_string(),
+        "-g".to_string(),
+        "bun@latest".to_string(),
+    ];
+    // 独立安装的 bun（官方脚本 / ~/.bun/bin）：走 bun 官方升级脚本
+    let bun_via_script = run_script(BUN_INSTALL_SCRIPT_URL);
+    let bun_upgrade = match bun_source {
+        // npm 全局安装的 bun：只能靠 npm 升（更新 npm prefix 下那份 bun.exe）。
+        // 反过来不成立——独立安装的 bun 不在 npm prefix 里，npm 装到 prefix
+        // 就打不中它了，所以 Standalone 走官方脚本。
+        BunSource::NpmGlobal => bun_via_npm,
+        BunSource::Standalone => bun_via_script,
+        BunSource::Unknown => {
+            // 说不清 bun 从哪来时先试官方脚本：它装到 ~/.bun/bin 并写 PATH，
+            // 覆盖面最广；失败后界面会给出手动命令让用户自己选渠道。
+            bun_via_script
+        }
+    };
+    // 归一放在白名单入口：调用方传 "INSTALL" / " install " 也只能映射到固定链，
+    // 而不会因为大小写不同落到 None（静默失败）或未来加分支时漏判
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "install" => Some(vec![omp_official]),
+        "repair" => Some(vec![bun_upgrade, omp_official]),
+        _ => None,
+    }
+}
+
+/// omp 实际使用的那份 bun 的来源，决定「一键修复」用哪种方式升 bun。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BunSource {
+    /// npm 全局安装的 bun（prefix 下那份 bun.exe，如 G:\npmRepo\bun.exe）
+    NpmGlobal,
+    /// 官方脚本 / bun 全局安装的 bun（~/.bun/bin/bun.exe）
+    Standalone,
+    /// 判断不出来（第三方目录里的独立 bun 二进制等）
+    Unknown,
+}
+
+/// 定位 omp 实际会用的那份 bun 及其来源。
+///
+/// 判定顺序与 npm shim 的解析顺序一致：omp.cmd 同目录的 bun.exe 优先
+/// （shim 里的 `IF EXIST "%dp0%\bun.exe"`），没有才查 PATH。取错这份 bun，
+/// 升级就打在无关的副本上——用户 PATH 上有多份 bun 时（实测 G:\npmRepo 与
+/// ~/.nvmd/bin 各一份）这直接决定修复是否有效。
+fn detect_bun_source(omp_path: &str) -> BunSource {
+    // 1) omp 同目录的 bun.exe：npm/bun 全局 shim 实际会用的那份
+    if let Some(dir) = Path::new(omp_path).parent() {
+        if dir.join("bun.exe").is_file() {
+            return classify_bun_dir(dir);
+        }
+    }
+    // 2) PATH 上的 bun：按 where 的真实顺序取第一份可执行项（PATH 上有多份 bun 时，
+    //    顺序即实际生效的那份——用「npm prefix 优先」近似会选错）
+    for hit in where_hits("bun") {
+        let path = Path::new(&hit);
+        if !path.to_string_lossy().to_ascii_lowercase().ends_with(".exe") {
+            continue;
+        }
+        if let Some(dir) = path.parent() {
+            return classify_bun_dir(dir);
+        }
+    }
+    BunSource::Unknown
+}
+
+/// 按 bun 所在目录判定它的来源。
+///
+/// 口径与「怎么升它才能升到这一份」严格对应：
+/// - 同级有 **bun 自己的包目录** → npm 全局安装的 bun（npm prefix 下那份，
+///   `npm install -g bun@latest` 才升得到它）。判定看的是 bun 的包目录，不是
+///   omp 的：两者同在 npm prefix 下，但 bun 装不装与 omp 在不在没关系。
+/// - 目录是 ~/.bun → 官方脚本 / bun 全局装的那份，官方脚本升得动；
+/// - 其余目录（第三方目录里的独立 bun 二进制，如 ~/.nvmd/bin）→ 来源不明，
+///   不能假定 npm 或官方脚本能升到它（升了也是升到别处），归 Unknown 走覆盖面
+///   最广的官方脚本，并在界面上给出手动命令让用户自己选渠道。
+fn classify_bun_dir(dir: &Path) -> BunSource {
+    if dir.join(BUN_PACKAGE_DIR).join("package.json").is_file() {
+        return BunSource::NpmGlobal;
+    }
+    let lower = dir.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    if lower.contains("/.bun/") {
+        return BunSource::Standalone;
+    }
+    BunSource::Unknown
+}
+
+/// 从 `reg query … /v Path` 的输出里取 PATH 值。值本身可含空格，不能按空白
+/// 切分，只能锚定类型标记（REG_SZ / REG_EXPAND_SZ）取其后整段。
+fn parse_reg_path_line(line: &str) -> Option<String> {
+    let pos = line.find("REG_EXPAND_SZ").or_else(|| line.find("REG_SZ"))?;
+    line[pos..]
+        .split_once(char::is_whitespace)
+        .map(|(_, value)| value.trim().to_string())
+}
+
+/// 展开 `%VAR%`（REG_EXPAND_SZ 里的未展开引用）；未知的变量保留原样。
+fn expand_percent_vars(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('%') {
+        result.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%') {
+            Some(end) => {
+                let name = &after[..end];
+                match std::env::var(name) {
+                    Ok(value) => result.push_str(&value),
+                    // 未知名按原样保留，宁可路径里多一段也不吞用户内容
+                    Err(_) => result.push_str(&rest[start..start + end + 2]),
+                }
+                rest = &after[end + 1..];
+            }
+            None => {
+                result.push_str(&rest[start..]);
+                return result;
+            }
+        }
+    }
+    result.push_str(rest);
+    result
+}
+
+#[cfg(target_os = "windows")]
+fn registry_query_path(key: &str) -> Option<String> {
+    let output = Command::new("reg")
+        .args(["query", key, "/v", "Path"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let text = crate::omp_bin::decode_child_output(&output.stdout);
+    text.lines()
+        .map(str::trim_start)
+        .filter(|line| line.starts_with("Path"))
+        .find_map(parse_reg_path_line)
+        .filter(|value| !value.is_empty())
+}
+
+/// 安装脚本把新目录写进注册表 PATH，而 GUI 进程的 PATH 还是启动时的快照——
+/// 不刷新的话装完立刻复检仍找不到 omp，只能提示重启。
+///
+/// 只更新「子进程 PATH 覆盖」，不改进程自身环境：Rust 的 `set_var` 在多线程下
+/// 与其它线程读环境变量存在竞态（edition 2024 起直接标为不安全），而本进程是
+/// Tauri 的多线程宿主；逐子进程注入与仓内既有的代理注入同一套路。
+///
+/// 读取失败返回 Err，调用方据此降级为「重启应用生效」，不阻塞安装结果本身。
+#[cfg(target_os = "windows")]
+fn refresh_path_from_registry() -> Result<(), String> {
+    let machine = registry_query_path(r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment")
+        .ok_or("读取系统 PATH 失败")?;
+    let user = registry_query_path(r"HKCU\Environment").ok_or("读取用户 PATH 失败")?;
+    // Machine 在前 User 在后，与 Windows 登录时的组合顺序一致
+    let merged = format!("{};{}", expand_percent_vars(&machine), expand_percent_vars(&user));
+    crate::omp_bin::set_path_override(Some(merged));
+    Ok(())
+}
+
+fn run_install(mode: &str) -> Result<OmpInstallResult, String> {
+    let mode = mode.trim().to_ascii_lowercase();
+    if !cfg!(target_os = "windows") {
+        return Err("一键安装目前仅支持 Windows；其他平台请按 omp.sh 文档手动安装".to_string());
+    }
+    // repair 必须知道 omp 实际用的那份 bun 从哪来：升级打在错的副本上等于没修
+    let omp_path = locate_omp().unwrap_or_default();
+    let bun_source = detect_bun_source(&omp_path);
+    log::info!("omp {mode} 开始：bun 来源={bun_source:?} omp={omp_path}");
+    let chain = install_chain(&mode, bun_source)
+        .ok_or_else(|| format!("未支持的安装模式：{mode}"))?;
+    log::info!(
+        "omp {mode} 命令：{}",
+        chain.iter().map(|argv| argv.join(" ")).collect::<Vec<_>>().join(" && ")
+    );
+    let (version_before, _, _) = probe_version_with_timeout(HEALTH_PROBE_TIMEOUT);
+
+    let mut combined = String::new();
+    let mut exit_code: Option<i32> = None;
+    for argv in &chain {
+        // 第一步是升 bun（repair 链），其余是装 omp；标签只进报错文案
+        let is_bun_step = argv.iter().any(|arg| arg.contains("bun.sh") || arg.contains("bun@latest"));
+        let label = if is_bun_step { "升级 bun" } else { "安装 omp" };
+        let argv_ref: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let (code, output) = run_quiet(&argv_ref, INSTALL_TIMEOUT, None, label)?;
+        exit_code = code;
+        if !combined.is_empty() {
+            combined.push_str("\n…\n");
+        }
+        combined.push_str(&output);
+        // 链式命令在失败点中断：repair 的第二步依赖第一步（bun 没升上去，omp 脚本必败）
+        if code != Some(0) {
+            break;
+        }
+    }
+
+    let path_refreshed = refresh_path_from_registry().is_ok();
+    let (version_after, raw_after, probe_failure) = probe_health();
+    let mut ok = exit_code == Some(0);
+    let mut note = String::new();
+    if ok && version_after.is_empty() {
+        if !path_refreshed {
+            // 命令成功但本进程环境看不到新目录：不能断言失败，提示重启后复检
+            note = "安装命令已完成；未能自动刷新环境变量，请重启应用后再检测".to_string();
+        } else {
+            ok = false;
+        }
+    }
+
+    if ok {
+        log::info!("omp {mode} 完成：{version_before} → {version_after}");
+    } else {
+        log::warn!("omp {mode} 失败：exit={exit_code:?} {note}");
+    }
+
+    Ok(OmpInstallResult {
+        ok,
+        mode: mode.clone(),
+        command: chain
+            .iter()
+            .map(|argv| argv.join(" "))
+            .collect::<Vec<_>>()
+            .join(" && "),
+        error: if ok {
+            note
+        } else {
+            let detail = summarize_output(&combined);
+            if detail.is_empty() {
+                health_failure_detail(&raw_after, &probe_failure)
+            } else {
+                format!("{detail}（退出码 {code}）", code = exit_code.map(|c| c.to_string()).unwrap_or_default())
+            }
+        },
+        output: combined,
+        exit_code,
+        version_before,
+        version_after,
+    })
+}
+
+/// 一键安装 / 修复的结果。与 OmpUpdateResult 分开：这里的 `mode` 是
+/// install / repair（动作），不是安装渠道（script / npm / bun …），
+/// 两者混用会让前端拿渠道白名单去解释一个动作标识。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OmpInstallResult {
+    pub ok: bool,
+    /// install（未安装）/ repair（已装但无法启动）
+    pub mode: String,
+    /// 实际执行的命令（展示 / 排障）
+    pub command: String,
+    /// 合并后的 stdout + stderr（已截断）
+    pub output: String,
+    pub exit_code: Option<i32>,
+    pub version_before: String,
+    pub version_after: String,
+    pub error: String,
+}
+
+/// 一键安装 / 修复 omp：阻塞命令放线程池（与 update_omp 同款），前端只传
+/// install / repair 模式标识，命令由白名单映射。
+#[tauri::command]
+pub async fn install_omp(mode: String) -> Result<OmpInstallResult, String> {
+    tauri::async_runtime::spawn_blocking(move || run_install(&mode))
+        .await
+        .unwrap_or_else(|err| Err(format!("安装任务异常：{err}")))
+}
+
 /* ---------- omp gc：存储垃圾回收（复用 run_quiet 的等待 / 树杀 / 截断） ---------- */
 
 /// 扫描/回收的超时预算：gc 会扫全部会话目录并（apply 时）压缩冷会话，
@@ -956,6 +1326,140 @@ mod tests {
         std::fs::create_dir_all(&pkg).expect("create package dir");
         std::fs::write(pkg.join("package.json"), "{}").expect("write package.json");
         std::fs::write(dir.join("omp"), "#!/bin/sh\n").expect("write shim");
+    }
+
+    #[test]
+    fn 安装链白名单只认固定模式与命令() {
+        let install = install_chain("install", BunSource::Unknown).expect("install 模式有链");
+        assert_eq!(install.len(), 1);
+        assert_eq!(install[0][0], "powershell");
+        assert_eq!(install[0].last().map(String::as_str), Some("irm https://omp.sh/install.ps1 | iex"));
+
+        // 未知模式一律 None：WebView 传什么都映射不出命令，无注入面
+        assert!(install_chain("rm -rf /", BunSource::Unknown).is_none());
+        assert!(install_chain("", BunSource::Unknown).is_none());
+        assert!(install_chain("install; whoami", BunSource::Unknown).is_none());
+    }
+
+    #[test]
+    fn 修复链的_bun_升级按_bun_来源分流() {
+        // npm 全局安装的 bun：必须更新 npm 包本体（更新 prefix 下那份 bun.exe）。
+        // 给它跑 bun.sh 官方脚本只会装到 ~/.bun/bin，PATH 上旧 bun 仍在前面，
+        // omp 官方脚本的 Assert-BunVersion 读到的还是旧版本 → 修复无效。
+        let npm_chain = install_chain("repair", BunSource::NpmGlobal).expect("repair 模式有链");
+        assert_eq!(npm_chain.len(), 2);
+        assert_eq!(npm_chain[0], vec!["npm", "install", "-g", "bun@latest"]);
+        assert_eq!(npm_chain[1].last().map(String::as_str), Some("irm https://omp.sh/install.ps1 | iex"));
+
+        // 独立安装的 bun（官方脚本 / ~/.bun/bin）：走 bun 官方升级脚本
+        let standalone = install_chain("repair", BunSource::Standalone).expect("repair 模式有链");
+        assert_eq!(standalone[0].last().map(String::as_str), Some("irm https://bun.sh/install.ps1 | iex"));
+
+        // 说不清来源时先试官方脚本（覆盖面最广）
+        let unknown = install_chain("repair", BunSource::Unknown).expect("repair 模式有链");
+        assert_eq!(unknown[0].last().map(String::as_str), Some("irm https://bun.sh/install.ps1 | iex"));
+    }
+
+    #[test]
+    fn bun_来源_按_omp_同目录优先判定() {
+        // 复现本机形态：npm prefix 下有 omp.cmd 与 bun.exe，bun 是 npm 全局装的
+        let dir = std::env::temp_dir().join("omp_env_test_bun_source");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create prefix");
+        make_npm_prefix(&dir);
+        std::fs::write(dir.join("bun.exe"), b"stub").expect("write bun.exe");
+        // npm 全局安装的 bun：prefix 下有 bun 自己的包目录（bun.cmd shim 转发到
+        // node_modules/bun/bin/bun.exe）
+        std::fs::create_dir_all(dir.join(BUN_PACKAGE_DIR)).expect("create bun package dir");
+        std::fs::write(dir.join(BUN_PACKAGE_DIR).join("package.json"), "{}").expect("write bun package.json");
+
+        assert_eq!(detect_bun_source(&dir.join("omp.cmd").to_string_lossy()), BunSource::NpmGlobal);
+
+        // 同目录有 bun.exe 但同级没有 bun 的包目录、也不在 ~/.bun 下 → 来源不明
+        let bun_dir = std::env::temp_dir().join("omp_env_test_bun_only");
+        let _ = std::fs::remove_dir_all(&bun_dir);
+        std::fs::create_dir_all(&bun_dir).expect("create bun dir");
+        std::fs::write(bun_dir.join("bun.exe"), b"stub").expect("write bun.exe");
+        assert_eq!(detect_bun_source(&bun_dir.join("omp.cmd").to_string_lossy()), BunSource::Unknown);
+
+        let _ = std::fs::remove_file(dir.join("bun.exe"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&bun_dir);
+    }
+
+    #[test]
+    fn bun_来源_判定看_bun_自己的包目录_而非_omp_的() {
+        // npm prefix 下装了 bun 但没装 omp：bun 仍是 npm 全局安装的
+        // （`npm install -g bun@latest` 升得到它），不能因为缺 omp 的包目录
+        // 就判成来源不明——那会让修复去打错的副本。
+        let dir = std::env::temp_dir().join("omp_env_test_bun_only_pkg");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(BUN_PACKAGE_DIR)).expect("create bun package dir");
+        std::fs::write(dir.join(BUN_PACKAGE_DIR).join("package.json"), "{}").expect("write package.json");
+        assert_eq!(classify_bun_dir(&dir), BunSource::NpmGlobal);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn where_命中里_优先取可执行项() {
+        // npm 生成的 POSIX 壳（无扩展名）在 where 输出里排第一，但它在 Windows 上
+        // 双击不了，展示给用户会让他对着一个打不开的路径排障
+        let hits = vec![
+            "G:\\npmRepo\\omp".to_string(),
+            "G:\\npmRepo\\omp.cmd".to_string(),
+            "C:\\Users\\x\\.nvmd\\bin\\omp.exe".to_string(),
+        ];
+        assert_eq!(pick_executable_hit(&hits), Some("G:\\npmRepo\\omp.cmd".to_string()));
+
+        // 只有 .exe 时取 .exe
+        let exe_only = vec!["C:\\Users\\x\\.nvmd\\bin\\omp.exe".to_string()];
+        assert_eq!(pick_executable_hit(&exe_only), Some("C:\\Users\\x\\.nvmd\\bin\\omp.exe".to_string()));
+
+        // 全是壳时回落到首行，总比没有强
+        let shells = vec!["G:\\npmRepo\\omp".to_string()];
+        assert_eq!(pick_executable_hit(&shells), Some("G:\\npmRepo\\omp".to_string()));
+
+        assert_eq!(pick_executable_hit(&[]), None);
+    }
+
+    #[test]
+    fn 安装模式_大小写与空白归一() {
+        // 前端传 "INSTALL" / " install " 都应映射到同一白名单链
+        assert_eq!(
+            install_chain("INSTALL", BunSource::NpmGlobal),
+            install_chain("install", BunSource::NpmGlobal)
+        );
+        assert!(install_chain(" install ", BunSource::NpmGlobal).is_some());
+    }
+
+    #[test]
+    fn reg_path_解析_值可含空格() {
+        // reg query 的值列本身可能带空格，只能锚定类型标记取其后整段
+        assert_eq!(
+            parse_reg_path_line("    Path    REG_EXPAND_SZ    C:\\Program Files\\x;%FOO%\\bin"),
+            Some("C:\\Program Files\\x;%FOO%\\bin".to_string())
+        );
+        assert_eq!(
+            parse_reg_path_line("    Path    REG_SZ    C:\\bin"),
+            Some("C:\\bin".to_string())
+        );
+        assert_eq!(
+            parse_reg_path_line("    ConsoleFont    REG_SZ    SimSun"),
+            // 纯函数只锚类型标记取值；key 是否为 Path 由调用方过滤（registry_query_path）
+            Some("SimSun".to_string())
+        );
+        // 没有 REG_ 类型标记的行解析不出值（如空行或截断输出）
+        assert_eq!(parse_reg_path_line("    Path"), None);
+    }
+
+    #[test]
+    fn 百分号变量_展开已知_保留未知() {
+        std::env::set_var("OMP_TEST_VAR", "C:\\somewhere");
+        assert_eq!(expand_percent_vars("%OMP_TEST_VAR%\\bin"), "C:\\somewhere\\bin");
+        // 未知名保留原样；孤立 % 也不吞内容
+        assert_eq!(expand_percent_vars("%NO_SUCH_VAR_XYZ%\\x"), "%NO_SUCH_VAR_XYZ%\\x");
+        assert_eq!(expand_percent_vars("100% 剩余"), "100% 剩余");
     }
 
     #[test]

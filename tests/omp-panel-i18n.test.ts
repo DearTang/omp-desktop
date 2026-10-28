@@ -60,8 +60,7 @@ const FILES = [
   'src/views/workbench/components/UsageBreakdownGrid.vue',
   'src/views/workbench/components/UsageSummaryRows.vue',
   'src/views/workbench/components/ModelBreakdownList.vue',
-  // 会话树视图（已并入历史问题面板）：节点操作与分叉提示的词条同样要守护
-  'src/views/workbench/components/SessionTreeView.vue',
+  // 会话记忆面板（按项目维护可复用记忆条目）
   'src/views/workbench/components/SessionMemoriesPanel.vue',
   'src/views/workbench/components/MarkdownCodeBlock.vue',
   'src/views/workbench/index.vue',

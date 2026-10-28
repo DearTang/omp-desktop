@@ -74,6 +74,35 @@ describe('classifyOmpExit', () => {
     expect(classifyOmpExit('')).toBeNull()
     expect(classifyOmpExit('some unrelated failure')).toBeNull()
   })
+
+  it('识别未安装 omp：cmd 的中英文报错（中文依赖 Rust 侧 GBK 解码）', () => {
+    expect(classifyOmpExit("'omp' 不是内部或外部命令，也不是可运行的程序\r\n")).toBe('omp-not-installed')
+    expect(classifyOmpExit("'omp' is not recognized as an internal or external command\r\n")).toBe(
+      'omp-not-installed',
+    )
+  })
+
+  it('「命令找不到」只认 cmd 原话：模型缺失等无关报错不能被误判成未安装', () => {
+    // 宽松正则（not found.*command）会把这条匹配成 omp-not-installed，
+    // 于是真因（模型不存在）被「去安装 omp」的引导盖掉。
+    expect(classifyOmpExit('Error: Model "deepseek-v4.1-flash" not found, run --help for command list')).toBe(
+      'model-not-found',
+    )
+    expect(classifyOmpExit('Error: Session "01a0d240" not found; check the command argument')).toBe(
+      'session-not-found',
+    )
+  })
+
+  it('识别 Bun 运行时过旧（npm 渠道 + 系统 bun 低于 engines 要求）', () => {
+    expect(classifyOmpExit('Bun runtime must be >= 1.3.14 (found v1.3.13). Please upgrade: bun upgrade')).toBe(
+      'runtime-outdated',
+    )
+  })
+
+  it('环境故障压过模型类原因：进程没跑到参数解析，解法是引导不是重试', () => {
+    const mixed = 'Model "x" not found\n' + 'Bun runtime must be >= 1.3.14 (found v1.3.13)'
+    expect(classifyOmpExit(mixed)).toBe('runtime-outdated')
+  })
 })
 
 describe('fallbackExitDetail', () => {

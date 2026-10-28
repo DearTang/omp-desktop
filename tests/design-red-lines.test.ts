@@ -72,7 +72,6 @@ const LEGACY: Record<string, number> = {
   'src/views/workbench/components/ProjectTypeBadge.vue': 1,
   'src/views/workbench/components/QuestionHistoryPanel.vue': 2,
   'src/views/workbench/components/ScheduleManagerDialog.vue': 2,
-  'src/views/workbench/components/SessionTreeView.vue': 3,
   'src/views/workbench/components/SlashCommandMenu.vue': 3,
   'src/views/workbench/components/TaskHudPanel.vue': 8,
   'src/views/workbench/components/TaskSidePanel.vue': 4,

@@ -26,6 +26,8 @@ export interface RemoteTab {
   createdAt?: number
   /** 最近活动时刻（ms；0 / 缺失 = 未知） */
   updatedAt?: number
+  /** 项目标签（桌面端 projects store；缺失 = 旧版桌面端或未打标签） */
+  tags?: string[]
 }
 
 export type PhoneOutbound =
@@ -49,6 +51,8 @@ export type PhoneOutbound =
   | { t: 'session_mode'; sessionId: string; mode: string }
   /** 请求切换某会话的模型（selector 形如 provider/id） */
   | { t: 'session_model'; sessionId: string; selector: string }
+  /** 请求更新某项目的标签（空数组 = 清空；索引下一拍把新标签推回来） */
+  | { t: 'tag_update'; cwd: string; tags: string[] }
   | { t: 'ping' }
 
 export type PhoneInbound =
@@ -412,6 +416,11 @@ export class RemoteTransport {
    */
   requestSessionModel(sessionId: string, selector: string): void {
     this.send({ t: 'session_model', sessionId, selector })
+  }
+
+  /** 请求更新项目标签。桌面端写 store 后由索引轮询推回，两端自然对齐。 */
+  requestTagUpdate(cwd: string, tags: string[]): void {
+    this.send({ t: 'tag_update', cwd, tags })
   }
 
   /**

@@ -822,6 +822,21 @@ export interface OmpUpdateResult {
   error: string
 }
 
+/** omp 一键安装 / 修复结果（Rust install_omp） */
+export interface OmpInstallResult {
+  ok: boolean
+  /** install = 未安装；repair = 已装但无法启动（如 bun 过旧） */
+  mode: 'install' | 'repair'
+  /** 实际执行的命令（展示 / 排障） */
+  command: string
+  /** 合并后的 stdout + stderr（已截断） */
+  output: string
+  exitCode: number | null
+  versionBefore: string
+  versionAfter: string
+  error: string
+}
+
 /** omp 全局配置快照（Rust read_omp_config / save_omp_config） */
 export interface OmpConfigSnapshot {
   /** 全局 config.yml 路径（不存在时是待创建的目标路径） */
@@ -928,7 +943,15 @@ export interface OmpInstallStatus {
   arch: string
   /** 用户 npm 实际使用的 registry（.npmrc 可指向镜像）：版本检查与安装必须同源 */
   npmRegistry: string
+  /** 未安装或执行失败时的原因 */
   error: string
+  /** 已定位到 omp 但 --version 启动失败的原因（如 bun 版本不足）：「装了但起不来」 */
+  runtimeError: string
+  /**
+   * omp 实际使用的那份 bun 的来源：npm_global / standalone / unknown。
+   * 决定「一键修复」升 bun 用哪条命令——npm 全局安装的 bun 只能靠 npm 升。
+   */
+  bunSource: string
 }
 
 /**
@@ -1608,6 +1631,8 @@ export interface RemoteTab {
   createdAt: number
   /** 最近活动时刻（ms；0 = 未知，手机端据此排序与显示「更新于」） */
   updatedAt: number
+  /** 项目标签（projects store 按 cwd 查得；空 = 未打标签，旧端互兼容） */
+  tags?: string[]
 }
 
 export interface RemoteSnapshot {

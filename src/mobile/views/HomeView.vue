@@ -12,7 +12,7 @@
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { remote } from '../store'
-import { groupTabs, relativeTime, type Organize, type SortBy } from '../utils/group'
+import { groupTabs, groupTabsByTag, relativeTime, UNTAGGED_TAG, type Organize, type SortBy } from '../utils/group'
 
 const { t } = useI18n()
 
@@ -32,7 +32,8 @@ function loadPref(): Pref {
   try {
     const raw = JSON.parse(sessionStorage.getItem(PREF_KEY) ?? 'null') as Partial<Pref> | null
     return {
-      organize: raw?.organize === 'timeline' ? 'timeline' : 'workspace',
+      organize:
+        raw?.organize === 'timeline' ? 'timeline' : raw?.organize === 'tag' ? 'tag' : 'workspace',
       sortBy: raw?.sortBy === 'created' ? 'created' : 'updated',
       collapsed: Array.isArray(raw?.collapsed) ? raw.collapsed.filter((key) => typeof key === 'string') : [],
     }
@@ -55,8 +56,15 @@ const tabs = computed(() => remote.tabs.value)
 
 const runningCount = computed(() => tabs.value.filter((tab) => tab.status === 'running').length)
 
-/** 分组结果。timeline 模式下只有一个无标题组。 */
-const groups = computed(() => groupTabs(tabs.value, pref.value.organize, pref.value.sortBy))
+/** 分组结果。timeline 模式下只有一个无标题组；tag 视图走两级分组。 */
+const groups = computed(() =>
+  pref.value.organize === 'tag' ? [] : groupTabs(tabs.value, pref.value.organize, pref.value.sortBy),
+)
+
+/** 按标签两级分组：标签 → 项目 → 会话（纯逻辑见 utils/group）。 */
+const tagGroups = computed(() =>
+  pref.value.organize === 'tag' ? groupTabsByTag(tabs.value, pref.value.sortBy) : [],
+)
 
 /** 每分钟重算一次「更新于」：不重算的话页面挂一夜还显示「刚刚」。 */
 const now = ref(Date.now())
@@ -96,6 +104,53 @@ function pickWorkspace(event: Event): void {
   remote.createSessionOnDesktop(cwd)
 }
 
+/* ---------- 项目标签：展示与编辑（编辑经 tag_update 上行帧落回桌面 store） ---------- */
+
+/** 标签编辑面板：目标项目 cwd（空 = 关闭）与草稿 */
+const editingTags = ref('')
+const editDraft = ref<string[]>([])
+const newTag = ref('')
+
+/** 手机端可用标签：当前索引里出现过的标签并集（手机不持有桌面全量项目库） */
+const availableTags = computed(() => {
+  const all = new Set<string>()
+  for (const tab of tabs.value) {
+    for (const tag of tab.tags) all.add(tag)
+  }
+  return [...all].sort((a, b) => a.localeCompare(b))
+})
+
+/** 某项目当前标签：同项目会话共享桌面下发的 tags，取任一条即可 */
+function tagsOfCwd(cwd: string): string[] {
+  return tabs.value.find((tab) => tab.cwd === cwd)?.tags ?? []
+}
+
+function startEditTags(cwd: string): void {
+  if (!cwd) return
+  editingTags.value = cwd
+  editDraft.value = [...tagsOfCwd(cwd)]
+  newTag.value = ''
+}
+
+function toggleDraft(tag: string): void {
+  editDraft.value = editDraft.value.includes(tag)
+    ? editDraft.value.filter((item) => item !== tag)
+    : [...editDraft.value, tag]
+}
+
+function addNewTag(): void {
+  const name = newTag.value.trim()
+  if (!name || editDraft.value.includes(name)) return
+  editDraft.value = [...editDraft.value, name]
+  newTag.value = ''
+}
+
+function saveTags(): void {
+  const cwd = editingTags.value
+  if (cwd) remote.updateProjectTagsOnDesktop(cwd, editDraft.value)
+  editingTags.value = ''
+}
+
 /**
  * 打开会话。
  *
@@ -125,7 +180,7 @@ const STATUS_TEXT = computed<Record<string, string>>(() => ({
     <header v-if="!props.compact" class="home-head">
       <h1 class="home-title">{{ t('mobile.app.placeholderTitle') }}</h1>
       <p class="home-sub">
-        {{ t('mobile.home.summary', { workspaces: groups.length, sessions: tabs.length }) }}<span
+        {{ t('mobile.home.summary', { workspaces: workspaces.length, sessions: tabs.length }) }}<span
           v-if="runningCount"
           > · {{ t('mobile.home.runningCount', { n: runningCount }) }}</span
         ><span v-if="remote.link.access === 'view'"> · {{ t('mobile.home.readOnly') }}</span>
@@ -169,6 +224,7 @@ const STATUS_TEXT = computed<Record<string, string>>(() => ({
         >
           <option value="workspace">{{ t('mobile.home.byWorkspace') }}</option>
           <option value="timeline">{{ t('mobile.home.byTimeline') }}</option>
+          <option value="tag">{{ t('mobile.home.byTag') }}</option>
         </select>
         <select
           class="tool-select"
@@ -190,6 +246,95 @@ const STATUS_TEXT = computed<Record<string, string>>(() => ({
       </div>
     </div>
 
+    <!-- 标签编辑面板：已选（点删）/ 可用（点加）/ 新建；保存发 tag_update，桌面 2 秒内推回 -->
+    <div v-if="editingTags" class="tag-editor">
+      <p class="tag-editor-title">{{ t('mobile.home.editTags') }}<span class="tag-editor-path">{{ editingTags }}</span></p>
+      <div v-if="editDraft.length" class="tag-editor-row">
+        <button v-for="tag in editDraft" :key="tag" type="button" class="tag-chip is-on" @click="toggleDraft(tag)">
+          {{ tag }} ×
+        </button>
+      </div>
+      <div v-if="availableTags.some((tag) => !editDraft.includes(tag))" class="tag-editor-row">
+        <button
+          v-for="tag in availableTags.filter((item) => !editDraft.includes(item))"
+          :key="tag"
+          type="button"
+          class="tag-chip"
+          @click="toggleDraft(tag)"
+        >
+          + {{ tag }}
+        </button>
+      </div>
+      <form class="tag-editor-form" @submit.prevent="addNewTag">
+        <input
+          v-model="newTag"
+          class="tag-editor-input"
+          maxlength="20"
+          :placeholder="t('mobile.home.newTagPlaceholder')"
+        />
+        <button type="submit" class="tool-button">{{ t('mobile.home.tagAdd') }}</button>
+      </form>
+      <div class="tag-editor-actions">
+        <button type="button" class="tool-button" @click="editingTags = ''">
+          {{ t('common.cancel') }}
+        </button>
+        <button type="button" class="tool-button is-primary" @click="saveTags">
+          {{ t('common.save') }}
+        </button>
+      </div>
+    </div>
+
+    <!-- 按标签：标签 → 项目 → 会话（与桌面端「按标签」视图对应，手机端不做拖拽排序） -->
+    <div v-if="tabs.length && pref.organize === 'tag'" class="group-list">
+      <section v-for="tagGroup in tagGroups" :key="tagGroup.key" class="group">
+        <button
+          type="button"
+          class="group-head"
+          :aria-expanded="!pref.collapsed.includes(tagGroup.key)"
+          @click="toggleGroup(tagGroup.key)"
+        >
+          <span class="group-arrow" :class="{ collapsed: pref.collapsed.includes(tagGroup.key) }">▾</span>
+          <span class="group-label">{{ tagGroup.key === UNTAGGED_TAG ? t('mobile.home.untagged') : tagGroup.label }}</span>
+          <span class="group-count">{{ tagGroup.projects.length }}</span>
+        </button>
+        <div v-if="!pref.collapsed.includes(tagGroup.key)" class="tag-projects">
+          <div v-for="project in tagGroup.projects" :key="project.key" class="tag-project">
+            <div class="tag-project-head">
+              <span class="tag-project-label">{{ project.label }}</span>
+              <span class="group-count">{{ project.tabs.length }}</span>
+              <button
+                type="button"
+                class="group-tag-edit"
+                :aria-label="t('mobile.home.editTags')"
+                @click="startEditTags(project.tabs[0]?.cwd ?? '')"
+              >
+                ✎
+              </button>
+            </div>
+            <ul class="tab-list">
+              <li v-for="tab in project.tabs" :key="tab.id">
+                <button
+                  type="button"
+                  class="tab-card"
+                  :class="{ active: tab.id === remote.activeTab.value }"
+                  @click="openTab(tab)"
+                >
+                  <span class="tab-row">
+                    <span class="tab-name">{{ tab.title }}</span>
+                    <span class="tab-badge" :class="tab.status">{{ STATUS_TEXT[tab.status] ?? tab.status }}</span>
+                  </span>
+                  <span class="tab-meta">
+                    <span v-if="tab.updatedAt">{{ t('mobile.home.updatedAt', { at: relativeTime(tab.updatedAt, now) }) }}</span>
+                    <span v-if="tab.unread" class="tab-unread">{{ t('mobile.home.unread') }}</span>
+                  </span>
+                </button>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </section>
+    </div>
+
     <div v-if="tabs.length" class="group-list">
       <section v-for="group in groups" :key="group.key || 'timeline'" class="group">
         <button
@@ -207,6 +352,22 @@ const STATUS_TEXT = computed<Record<string, string>>(() => ({
           <span class="group-label">{{ group.label }}</span>
           <span class="group-count">{{ group.tabs.length }}</span>
         </button>
+
+        <!-- 项目标签行：桌面端下发的标签 + 编辑入口（tag_update 上行帧写回桌面） -->
+        <div
+          v-if="group.key && pref.organize === 'workspace' && !pref.collapsed.includes(group.key)"
+          class="group-tags"
+        >
+          <span v-for="tag in group.tabs[0]?.tags ?? []" :key="tag" class="group-tag">{{ tag }}</span>
+          <button
+            type="button"
+            class="group-tag-edit"
+            :aria-label="t('mobile.home.editTags')"
+            @click="startEditTags(group.tabs[0]?.cwd ?? '')"
+          >
+            ✎
+          </button>
+        </div>
 
         <ul v-if="pref.organize !== 'workspace' || !pref.collapsed.includes(group.key)" class="tab-list">
           <li v-for="tab in group.tabs" :key="tab.id">
@@ -319,6 +480,12 @@ const STATUS_TEXT = computed<Record<string, string>>(() => ({
   background: var(--bg-elevated);
 }
 
+/* 编辑面板的主按钮：强调色边框把它与「取消」区分开 */
+.tool-button.is-primary {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
 .group {
   margin-bottom: $space-3;
 }
@@ -363,6 +530,144 @@ const STATUS_TEXT = computed<Record<string, string>>(() => ({
   background: var(--bg-overlay);
   color: var(--text-tertiary);
   font-size: $fs-xs;
+}
+
+/* 项目标签行（workspace 分组头下）：小 chip + 编辑铅笔 */
+.group-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: $space-1;
+  padding: 0 $space-1 $space-1;
+}
+
+.group-tag {
+  max-width: 96px;
+  padding: 0 $space-2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-radius: $radius-full;
+  background: var(--bg-overlay);
+  color: var(--text-tertiary);
+  font-size: $fs-xs;
+  line-height: 18px;
+}
+
+.group-tag-edit {
+  flex: none;
+  min-width: 24px;
+  min-height: 20px;
+  padding: 0 $space-1;
+  border: 0;
+  border-radius: $radius-sm;
+  background: none;
+  color: var(--text-tertiary);
+  font-size: $fs-sm;
+  cursor: pointer;
+}
+
+.group-tag-edit:active {
+  background: var(--bg-elevated);
+}
+
+/* 按标签视图：项目子头（第二层） */
+.tag-projects {
+  display: flex;
+  flex-direction: column;
+  gap: $space-2;
+}
+
+.tag-project-head {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  padding: $space-1;
+}
+
+.tag-project-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  font-size: $fs-sm;
+  font-weight: 600;
+}
+
+/* 标签编辑面板：内联块（首页顶部），保存即发上行帧 */
+.tag-editor {
+  margin: $space-1 0 $space-3;
+  padding: $space-3;
+  border: 1px solid var(--border-base);
+  border-radius: $radius-md;
+  background: var(--bg-surface);
+}
+
+.tag-editor-title {
+  margin: 0 0 $space-2;
+  color: var(--text-primary);
+  font-size: $fs-sm;
+  font-weight: 600;
+}
+
+.tag-editor-path {
+  margin-left: $space-2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-tertiary);
+  font-size: $fs-xs;
+  font-weight: 400;
+}
+
+.tag-editor-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: $space-1;
+  margin-bottom: $space-2;
+}
+
+.tag-chip {
+  min-height: 26px;
+  padding: 0 $space-2;
+  border: 1px solid var(--border-base);
+  border-radius: $radius-full;
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: $fs-sm;
+  cursor: pointer;
+}
+
+.tag-chip.is-on {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.tag-editor-form {
+  display: flex;
+  gap: $space-2;
+  margin-bottom: $space-2;
+}
+
+.tag-editor-input {
+  flex: 1;
+  min-width: 0;
+  min-height: 32px;
+  padding: 0 $space-2;
+  border: 1px solid var(--border-base);
+  border-radius: $radius-sm;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+}
+
+.tag-editor-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: $space-2;
 }
 
 .tab-list {

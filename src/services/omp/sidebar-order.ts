@@ -1,10 +1,11 @@
 /**
  * 侧栏排序的纯逻辑（组件与单测共用）。
  *
- * 两种视图：
+ * 三种视图：
  * - **按项目**：项目分组，组顺序 = 用户拖出来的顺序（持久化），没排过的项目
  *   保持原有相对顺序追加在后面——这样新增项目不会打乱用户排好的位置；
- * - **按时间**：打平所有项目的会话，按最近执行时间从新到旧（项目名跟在标题后展示）。
+ * - **按时间**：打平所有项目的会话，按最近执行时间从新到旧（项目名跟在标题后展示）；
+ * - **按标签**：标签做顶层、项目做第二层；两层各有独立持久化顺序（见 buildTagGroups）。
  */
 
 export interface OrderableGroup<T> {
@@ -66,4 +67,48 @@ export function flattenByTime<T extends { modified: number }>(
   return groups
     .flatMap((group) => group.tasks.map((task) => ({ cwd: group.cwd, task })))
     .sort((a, b) => b.task.modified - a.task.modified)
+}
+
+/** 未打标签项目的分组键（哨兵：持久化顺序表用它记账，真实标签名不会与之冲突） */
+export const UNTAGGED_KEY = '__untagged__'
+
+export interface TagGroup<T extends { cwd: string }> {
+  /** 标签名（未标签组为 UNTAGGED_KEY，展示层负责换文案） */
+  tag: string
+  /** 该标签下的项目分组（元素自带 tags 字段时参与归类） */
+  projects: T[]
+}
+
+/**
+ * 按标签归组：标签做顶层、项目做第二层；一个项目有多个标签会在多个组下重复出现。
+ *
+ * 顺序两级独立：
+ * - 顶层：tagOrder 有记录按记录排（未提及的标签按名称序追加末尾），否则整体按名称排
+ *   （localeCompare）；未标签组默认沉底，但拖动过就服从 tagOrder 里的位置；
+ * - 组内：默认保持传入顺序（调用方已按项目视图的顺序排好），tagProjectOrder[tag]
+ *   有记录则按记录重排（同一项目在不同标签下的顺序独立记忆）。
+ */
+export function buildTagGroups<T extends { cwd: string; tags?: string[] }>(
+  groups: T[],
+  tagOrder: string[],
+  tagProjectOrder: Record<string, string[]>,
+): TagGroup<T>[] {
+  const byTag = new Map<string, T[]>()
+  for (const group of groups) {
+    const tags = group.tags?.length ? group.tags : [UNTAGGED_KEY]
+    for (const tag of tags) {
+      const bucket = byTag.get(tag)
+      if (bucket) bucket.push(group)
+      else byTag.set(tag, [group])
+    }
+  }
+  // 默认序：名称排（未标签组不参与名称序，固定追加在末尾）
+  const named = [...byTag.keys()].filter((tag) => tag !== UNTAGGED_KEY).sort((a, b) => a.localeCompare(b))
+  if (byTag.has(UNTAGGED_KEY)) named.push(UNTAGGED_KEY)
+  const defaultGroups = named.map((tag) => ({ cwd: tag, projects: byTag.get(tag)! }))
+  const ordered = tagOrder.length ? orderProjects(defaultGroups, tagOrder) : defaultGroups
+  return ordered.map((entry) => ({
+    tag: entry.cwd,
+    projects: orderProjects(entry.projects, tagProjectOrder[entry.cwd] ?? []),
+  }))
 }

@@ -7,8 +7,17 @@
  *    必须归到同一组，否则电脑上同一个项目会裂成两张卡；
  * 2. 缺时间戳（旧版桌面端）不能排到最前面，也不能把已有时间戳的挤掉。
  */
-import { describe, expect, it } from 'vitest'
-import { groupTabs, normalizeCwd, relativeTime, selfCheck, shortPath, sortTabs, type TabLike } from '@/mobile/utils/group'
+import {
+  groupTabs,
+  groupTabsByTag,
+  normalizeCwd,
+  relativeTime,
+  selfCheck,
+  shortPath,
+  sortTabs,
+  UNTAGGED_TAG,
+  type TabLike,
+} from '@/mobile/utils/group'
 
 const tab = (over: Partial<TabLike>): TabLike => ({
   id: 't',
@@ -93,6 +102,32 @@ describe('分组', () => {
   it('空列表不产出空组（否则页面上会多一条孤零零的分组头）', () => {
     expect(groupTabs([], 'workspace', 'updated')).toEqual([])
     expect(groupTabs([], 'timeline', 'updated')).toEqual([])
+  })
+})
+
+describe('按标签分组（两级）', () => {
+  it('标签做顶层、项目做第二层；多标签项目在多个组下出现', () => {
+    const tabs = [
+      tab({ id: 'a', cwd: 'F:/work/omp', tags: ['工作', '紧急'], updatedAt: 3 }),
+      tab({ id: 'b', cwd: 'F:/work/site', tags: ['工作'], updatedAt: 2 }),
+      tab({ id: 'c', cwd: 'F:/other', updatedAt: 1 }),
+    ]
+    const groups = groupTabsByTag(tabs, 'updated')
+    expect(groups.map((group) => group.key)).toEqual(['工作', '紧急', UNTAGGED_TAG])
+    // 工作组下两个项目，组内最新活动降序（omp 更新）
+    expect(groups[0]!.projects.map((project) => project.label)).toEqual(['work / omp', 'work / site'])
+    // 紧急组只有 omp 一个项目；该项目在两个组下都有会话
+    expect(groups[1]!.projects[0]!.tabs.map((item) => item.id)).toEqual(['a'])
+  })
+
+  it('未标签组固定沉底，标签组按组内最新活动降序', () => {
+    const tabs = [
+      tab({ id: 'old', cwd: 'F:/a', tags: ['旧'], updatedAt: 1 }),
+      tab({ id: 'new', cwd: 'F:/b', tags: ['新'], updatedAt: 9 }),
+      tab({ id: 'mid', cwd: 'F:/c', updatedAt: 5 }),
+    ]
+    const groups = groupTabsByTag(tabs, 'updated')
+    expect(groups.map((group) => group.key)).toEqual(['新', '旧', UNTAGGED_TAG])
   })
 })
 

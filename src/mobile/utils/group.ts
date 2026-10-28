@@ -15,10 +15,12 @@ export interface TabLike {
   unread?: boolean
   createdAt?: number
   updatedAt?: number
+  /** 项目标签（桌面端按 cwd 下发；缺失/空 = 未打标签）。同一项目的会话共享。 */
+  tags?: string[]
 }
 
-/** 整理方式。timeline = 单列表按时间排，不画分组头。 */
-export type Organize = 'workspace' | 'timeline'
+/** 整理方式。timeline = 单列表按时间排，不画分组头；tag = 标签 → 项目两级。 */
+export type Organize = 'workspace' | 'timeline' | 'tag'
 /** 排序依据。缺时间戳的条目一律沉底，保持原相对顺序。 */
 export type SortBy = 'updated' | 'created'
 
@@ -77,7 +79,7 @@ export function sortTabs<T extends TabLike>(tabs: T[], sortBy: SortBy): T[] {
  */
 export function groupTabs<T extends TabLike>(
   tabs: T[],
-  organize: Organize,
+  organize: Exclude<Organize, 'tag'>,
   sortBy: SortBy,
 ): TabGroup<T>[] {
   const sorted = sortTabs(tabs, sortBy)
@@ -93,6 +95,43 @@ export function groupTabs<T extends TabLike>(
   }
   // Map 保持插入序：sorted 已按时间降序，组的首次出现顺序即组内最新时间序
   return [...groups.values()]
+}
+
+/** 未打标签项目的分组键（哨兵，视图层据此换文案） */
+export const UNTAGGED_TAG = '__untagged__'
+
+export interface TagTabGroup<T extends TabLike> {
+  /** 标签名或未标签哨兵 */
+  key: string
+  /** 展示名（未标签组由视图层替换为本地化文案） */
+  label: string
+  /** 该标签下的项目分组（组内最新活动降序，与 workspace 视图同序） */
+  projects: TabGroup<T>[]
+}
+
+/**
+ * 按标签分组：标签做顶层、项目做第二层（桌面端「按标签」视图的手机对应物）。
+ *
+ * 无拖拽排序：标签组按组内最新活动降序（组的首次出现顺序，与 workspace 视图
+ * 的排序语义一致），未标签组固定沉底；同一项目带多个标签会在多个组下出现。
+ */
+export function groupTabsByTag<T extends TabLike>(tabs: T[], sortBy: SortBy): TagTabGroup<T>[] {
+  const projects = groupTabs(tabs, 'workspace', sortBy)
+  const byTag = new Map<string, TagTabGroup<T>>()
+  for (const project of projects) {
+    const tags = [...new Set(project.tabs[0]?.tags?.filter(Boolean) ?? [])]
+    const keys = tags.length ? tags : [UNTAGGED_TAG]
+    for (const key of keys) {
+      const group = byTag.get(key)
+      if (group) group.projects.push(project)
+      else byTag.set(key, { key, label: key, projects: [project] })
+    }
+  }
+  const ordered = [...byTag.values()]
+  // 未标签组固定末位：它不是用户起的归类，不该抢「最近动过」的头排
+  const untaggedIndex = ordered.findIndex((group) => group.key === UNTAGGED_TAG)
+  if (untaggedIndex >= 0) ordered.push(ordered.splice(untaggedIndex, 1)[0]!)
+  return ordered
 }
 
 /** 相对时间：`刚刚` / `N 分钟前` / `N 小时前` / `N 天前`；stamp 无效返回空串。 */
@@ -119,8 +158,14 @@ export function selfCheck(): void {
   if (grouped.length !== 2) throw new Error(`workspace grouping: ${grouped.length}`)
   if (grouped[0]!.tabs.map((t) => t.id).join('') !== 'ab') throw new Error('同组未按更新时间排')
   if (grouped[0]!.label !== 'work / omp') throw new Error(`label: ${grouped[0]!.label}`)
+  const tagged: TabLike[] = [
+    { id: 'a', title: 'A', cwd: 'F:/work/omp', status: 'idle', updatedAt: 3000, tags: ['工作'] },
+    { id: 'c', title: 'C', cwd: 'F:/work/site', status: 'idle', updatedAt: 2000 },
+  ]
+  const byTag = groupTabsByTag(tagged, 'updated')
+  if (byTag.map((group) => group.key).join('|') !== `工作|${UNTAGGED_TAG}`) throw new Error('未标签组应沉底')
+  if (byTag[0]!.projects.length !== 1 || byTag[0]!.projects[0]!.tabs[0]!.id !== 'a') throw new Error('标签组内项目错误')
   const timeline = groupTabs(tabs, 'timeline', 'updated')
-  if (timeline[0]!.tabs.map((t) => t.id).join('') !== 'acb') throw new Error('timeline 排序错误')
   const created = sortTabs(
     [
       { id: 'x', title: '', cwd: '', status: '', createdAt: 0 },

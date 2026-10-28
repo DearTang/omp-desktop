@@ -5,15 +5,15 @@
  * 供设置页「OMP 环境」面板与启动提示共用同一份单例状态（避免重复起进程与重复联网）。
  */
 import { computed, ref } from 'vue'
-import { confirmDialog, toast } from '@/components/MyUI'
+import { toast } from '@/components/MyUI'
 import { i18n } from '@/languages'
-import { checkOmpInstall, getOmpInfo, openExternalUrl, updateOmp } from '@/api/omp/commands'
+import { checkOmpInstall, getOmpInfo, installOmp, updateOmp } from '@/api/omp/commands'
 import { isTauriRuntime } from '@/api/omp/bridge'
 import type { OmpInstallChannel, OmpPlatform } from '@/config/ompInstall'
-import { OMP_DOC_URL, guidesForPlatform, installCommandOf, resolveGuide } from '@/config/ompInstall'
+import { guidesForPlatform, installCommandOf, resolveGuide } from '@/config/ompInstall'
 import { fetchLatestOmpVersion, isVersionOutdated } from '@/services/omp/omp-version'
 
-export type OmpHealthStatus = 'unknown' | 'checking' | 'missing' | 'outdated' | 'latest' | 'error'
+export type OmpHealthStatus = 'unknown' | 'checking' | 'missing' | 'broken' | 'outdated' | 'latest' | 'error'
 
 /** 两次真实检测之间的最小间隔（毫秒），避免设置页与启动提示重复请求 */
 const CHECK_THROTTLE = 30 * 1000
@@ -29,6 +29,27 @@ const configDir = ref('')
 const channel = ref<OmpInstallChannel>('unknown')
 const platform = ref<OmpPlatform>('windows')
 const error = ref('')
+/** 已定位到 omp 但 --version 起不来（如 bun 过旧）：broken 状态的诊断原文 */
+const runtimeError = ref('')
+/** omp 实际使用的那份 bun 的来源：npm_global / standalone / unknown */
+const bunSource = ref('unknown')
+
+/**
+ * broken 状态的诊断文案：把 omp 的原始英文报错翻成可读的中文。
+ *
+ * 典型原文是 `Bun runtime must be >= 1.3.14 (found v1.3.13). Please upgrade: bun upgrade`
+ * ——npm 渠道的 omp 依赖系统 bun，而 bun 版本低于 engines 要求时 omp 自检退出。
+ * 「关于」面板与安装引导框共用这一份翻译：同一类信息只有一种呈现。
+ */
+const BUN_GATE = /Bun runtime must be >= ([\w.]+).*?found v?([\w.]+)/
+
+/** 诊断文案（已翻译）；无法识别时回落到原始报错 */
+const diagnosis = computed(() => {
+  const raw = runtimeError.value
+  const hit = raw.match(BUN_GATE)
+  if (hit) return translate('omp.installGuideBunLow', { required: hit[1], found: hit[2] })
+  return raw
+})
 /** 当前 error 是否可通过 check(true) 重试；确认未安装不算错误 */
 const retryable = ref(false)
 const checking = ref(false)
@@ -50,7 +71,7 @@ const status = computed<OmpHealthStatus>(() => {
   if (checking.value) return 'checking'
   if (!checkedAt.value) return 'unknown'
   if (error.value) return 'error'
-  if (!installed.value) return 'missing'
+  if (!installed.value) return runtimeError.value ? 'broken' : 'missing'
   if (!latest.value) return 'error'
   return isVersionOutdated(current.value, latest.value) ? 'outdated' : 'latest'
 })
@@ -112,6 +133,7 @@ async function check(force = false): Promise<void> {
     channel.value = installState.channel || 'unknown'
     platform.value = installState.platform || platform.value
     configDir.value = info?.configDir ?? ''
+    bunSource.value = installState.bunSource || 'unknown'
 
     if (installState.installed) {
       // 版本天花板按渠道取：npm / bun 装的那份只能升到 npm registry 上的版本，
@@ -134,7 +156,12 @@ async function check(force = false): Promise<void> {
       latest.value = ''
       latestSource.value = ''
       upstream.value = ''
-      if (isConfirmedMissing(installState.path, installState.error)) {
+      runtimeError.value = installState.runtimeError || ''
+      if (runtimeError.value) {
+        // 已定位到可执行文件却起不来（bun 过旧 / 安装损坏）：这是「装坏了」，
+        // 交给修复引导；不当成检测失败，也不能诱导用户重新安装掩盖原因。
+        error.value = ''
+      } else if (isConfirmedMissing(installState.path, installState.error)) {
         error.value = ''
       } else {
         error.value = installState.error || translate('omp.detectFail')
@@ -229,31 +256,67 @@ async function update(): Promise<void> {
 /** omp CLI 更新卡片的忽略状态（仅本会话：下次启动仍会提示） */
 const noticeDismissed = ref(false)
 
+/** 一键安装/修复的过程状态：与更新通道分开（两者的输出与错误文案不同） */
+const installing = ref(false)
+const installOutput = ref('')
+const installError = ref('')
+
 function dismissNotice(): void {
   noticeDismissed.value = true
 }
 
-/** 启动检测：未安装弹窗引导（打开 omp.sh）；有更新交给左下角更新卡片（AppUpdateNotice） */
+/** 安装 / 修复引导对话框的显隐：启动检测与会话失败兜底共用一个入口（一种信息一个位置） */
+const guideVisible = ref(false)
+
+function openGuide(): void {
+  guideVisible.value = true
+}
+
+function closeGuide(): void {
+  guideVisible.value = false
+}
+
+/** 启动检测：未安装 / 装了起不来弹安装引导对话框；有更新交给左下角更新卡片（AppUpdateNotice） */
 let noticed = false
 async function ensureNotified(): Promise<void> {
   if (noticed || preview) return
   await check()
   noticed = true
-  if (status.value === 'missing') {
-    const confirmed = await confirmDialog({
-      message: translate('omp.notInstalledMessage'),
-      title: translate('omp.notInstalledTitle'),
-      type: 'warning',
-      confirmButtonText: translate('omp.notInstalledOpenDoc'),
-      cancelButtonText: translate('omp.later'),
-    })
-    if (confirmed) {
-      try {
-        await openExternalUrl(OMP_DOC_URL)
-      } catch {
-        // 浏览器打不开时无兜底可做
-      }
+  if (status.value === 'missing' || status.value === 'broken') {
+    openGuide()
+  }
+}
+
+/**
+ * 一键安装 / 修复：交给 Rust 白名单执行官方脚本（install 走 omp.sh；repair 按
+ * bun 的来源先升 bun 再跑 omp.sh，治「npm 装了但系统 bun 过旧」）。返回结果供
+ * 引导框展示。
+ *
+ * 与 update 分开状态：两条通道的进度与错误文案不同（安装的失败原因在引导框里
+ * 展示，更新的在设置面板里），共用一个 updating 会互相覆盖对方的输出。
+ */
+async function install(mode: 'install' | 'repair') {
+  // 并发时明确拒绝并说明原因：静默返回 null 会让调用方以为「点了没反应」
+  if (installing.value) {
+    installError.value = translate('omp.installBusy')
+    return null
+  }
+  installing.value = true
+  installOutput.value = ''
+  installError.value = ''
+  try {
+    const result = await installOmp(mode)
+    installOutput.value = result.output
+    if (!result.ok) {
+      installError.value = result.error || firstLine(result.output) || translate('omp.installFailedShort')
     }
+    return result
+  } catch (cause) {
+    installError.value = cause instanceof Error ? cause.message : String(cause)
+    return null
+  } finally {
+    installing.value = false
+    await check(true)
   }
 }
 
@@ -272,20 +335,30 @@ export function useOmpHealth() {
     activeChannel,
     platform,
     error,
+    runtimeError,
+    diagnosis,
+    bunSource,
     retryable,
     checkedAt,
     preview,
     updating,
     updateOutput,
     updateError,
+    installing,
+    installOutput,
+    installError,
     availableGuides,
     activeGuide,
     installCommand,
     updateCommand,
     manualChannel,
     noticeDismissed,
+    guideVisible,
     check,
     update,
+    install,
+    openGuide,
+    closeGuide,
     dismissNotice,
     ensureNotified,
   }

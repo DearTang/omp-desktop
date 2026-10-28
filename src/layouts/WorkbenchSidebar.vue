@@ -1,11 +1,13 @@
 <script setup lang="ts">
 /**
  * ZCode 式侧栏：顶部操作（新建任务/搜索/Agent 管理 + 回收站/设置）+ 按项目分组的任务列表。
- * 项目（分组头）：类型徽标 + 右键菜单（修改类型/重命名/修改文件夹路径/归档全部会话/归档项目）；
+ * 项目（分组头）：类型徽标 + 右键菜单（修改类型/重命名/修改文件夹路径/添加标签/
+ *   归档全部会话/归档项目）；分组头下一排项目标签 + 铅笔编辑（ProjectTagsDialog）；
  * 会话：右键菜单（归档会话/修改会话名称）；
  * 归档项进回收站（保留时长与开关见 设置 → 基础），回收站关闭时归档 = 彻底删除。
  *
- * 排序：按项目（可按住手柄拖动项目，顺序持久化）/ 按时间（打平所有会话，最近执行在前）。
+ * 排序：按项目（可按住手柄拖动项目，顺序持久化）/ 按时间（打平所有会话，最近执行在前）/
+ * 按标签（标签做顶层、项目做第二层，两层各可拖动排序，顺序按标签独立持久化）。
  */
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -49,10 +51,11 @@ import {
   type TaskRunState,
 } from '@/services/omp/session-registry'
 import { getRunRecord, INTERRUPTED_REASON, pruneExpired, reconcileOnStart } from '@/services/omp/session-run-log'
-import { flattenByTime, mergeProjectOrder, orderProjects } from '@/services/omp/sidebar-order'
+import { buildTagGroups, flattenByTime, mergeProjectOrder, orderProjects, UNTAGGED_KEY } from '@/services/omp/sidebar-order'
+import { nextCopyName } from '@/services/omp/session-copy-names'
 import { isTauriRuntime } from '@/api/omp/bridge'
 import { requestUsageRefresh } from '@/services/omp/usage-refresh'
-import { pickFolder } from '@/api/omp/commands'
+import { copySession, pickFolder } from '@/api/omp/commands'
 import { forgetWorkspaceAliasSource, rekeyWorkspacePath } from '@/services/omp/workspace-aliases'
 import { rekeyProjectMemories } from '@/services/omp/session-memories'
 import { logInfo } from '@/services/logger'
@@ -66,6 +69,7 @@ import { remoteEnabled } from '@/services/omp/remote-flag'
 import ProjectTypeBadge from '@/views/workbench/components/ProjectTypeBadge.vue'
 import RecycleBinDrawer from '@/views/workbench/components/RecycleBinDrawer.vue'
 import SidebarSessionRow from './components/SidebarSessionRow.vue'
+import ProjectTagsDialog from './components/ProjectTagsDialog.vue'
 
 // 「关于」（含检查更新 / 更新历史）与「反馈」都按需加载：
 // 入口 chunk 只留触发按钮，弹窗本体（及 CHANGELOG?raw）进异步 chunk
@@ -101,7 +105,8 @@ const remoteAccessOpen = ref(false)
 const schedulesOpen = ref(false)
 /** 项目右键 → 会话统计弹窗（当前打开的项目路径） */
 const statsDialog = ref<{ open: boolean; path: string }>({ open: false, path: '' })
-
+/** 项目标签编辑弹窗（右键「添加标签」与分组头铅笔共用；path 为空 = 关闭） */
+const tagsDialog = ref<{ open: boolean; path: string }>({ open: false, path: '' })
 /** 归档过滤 + 名称覆盖后的可见分组；组内置顶优先（对齐 ZCode 任务列表） */
 const visibleGroups = computed(() => {
   const groups = groupedTasks.value
@@ -118,6 +123,7 @@ const visibleGroups = computed(() => {
         cwd: group.cwd,
         project: projectsStore.projectNameOf(group.cwd),
         type: projectsStore.projectTypeOf(group.cwd),
+        tags: projectsStore.projectTagsOf(group.cwd),
         tasks,
         /** 磁盘上还有会话、只是全部进了回收站：项目保留显示（归不归档项目由用户决定） */
         allArchived: tasks.length === 0 && group.tasks.length > 0,
@@ -202,10 +208,41 @@ const visibleTimeEntries = computed(() =>
 const viewOptions = computed(() => [
   { label: t('omp.sidebarViewProject'), value: 'project' },
   { label: t('omp.sidebarViewTime'), value: 'time' },
+  { label: t('omp.sidebarViewTag'), value: 'tag' },
 ])
 
 function onViewChange(value: string | number | boolean): void {
-  projectsStore.setSidebarView(String(value) === 'time' ? 'time' : 'project')
+  projectsStore.setSidebarView(value === 'time' ? 'time' : value === 'tag' ? 'tag' : 'project')
+}
+
+/**
+ * 按标签视图：标签做顶层、项目做第二层（纯逻辑见 sidebar-order.buildTagGroups）。
+ * 两级顺序各自持久化，与项目视图的 projectOrder 互不影响。
+ */
+const tagGroups = computed(() =>
+  buildTagGroups(visibleGroups.value, projectsStore.tagOrder, projectsStore.tagProjectOrder),
+)
+
+/** 标签组展示名：未标签组换文案，真实标签原样展示 */
+function tagLabel(tag: string): string {
+  return tag === UNTAGGED_KEY ? t('omp.untaggedLabel') : tag
+}
+
+/** 拖动标签组：只重排可见标签，未提及的留在原位（与项目拖动同语义） */
+function onTagReorder(items: Array<{ tag: string }>): void {
+  projectsStore.setTagOrder(mergeProjectOrder(projectsStore.tagOrder, items.map((item) => item.tag)))
+}
+
+/** 拖动标签下的项目：顺序按标签独立记忆（同一项目在不同标签下各排各的） */
+function onTagProjectReorder(tag: string, items: Array<{ cwd: string }>): void {
+  projectsStore.setTagProjectOrder(
+    tag,
+    mergeProjectOrder(projectsStore.tagProjectOrder[tag] ?? [], items.map((item) => item.cwd)),
+  )
+}
+
+function openTagsDialog(cwd: string): void {
+  tagsDialog.value = { open: true, path: cwd }
 }
 
 /**
@@ -351,6 +388,7 @@ const projectMenuItems = (group: { tasks: unknown[] }): MyDropdownItem[] => {
     { command: 'repath', label: t('omp.menuRepathProject') },
     { command: 'projectPrompts', label: t('omp.promptManageProject') },
     { command: 'stats', label: t('omp.menuSessionStats') },
+    { command: 'tags', label: t('omp.menuProjectTags') },
   ]
   // 有可见会话才有「归档会话」一族操作；全部归档的空分组仍可归档项目本身
   if (group.tasks.length > 0) {
@@ -386,6 +424,8 @@ const sessionMenuItems = (taskId: string): MyDropdownItem[] => {
   }
   items.push(
     { command: 'rename', label: t('omp.menuRenameSession') },
+    // 复制会话：整段历史落成独立新会话文件，两条会话各自往下处理（不受运行状态限制）
+    { command: 'copy', label: t('omp.menuCopySession') },
     { command: 'archive', label: t('omp.menuArchiveSession'), divided: true },
   )
   return items
@@ -507,6 +547,18 @@ function locateActiveSession(): void {
     // 时间视图的截断是一条总开关：目标行只要不在前 GROUP_PREVIEW 条就会被切掉
     const index = timeEntries.value.findIndex((entry) => entry.task.id === target)
     if (index >= GROUP_PREVIEW) timeExpanded.value = true
+  } else if (projectsStore.sidebarView === 'tag') {
+    // 标签视图：同一项目可能出现在多个标签组下，全部展开再展开项目的「显示更多」
+    for (const tagGroup of tagGroups.value) {
+      if (tagGroup.projects.some((item) => item.cwd === group.cwd)) {
+        if (projectsStore.isTagCollapsed(tagGroup.tag)) projectsStore.toggleTagCollapsed(tagGroup.tag)
+        if (group.tasks.length > GROUP_PREVIEW && !expandedGroups.value.has(group.cwd)) {
+          const next = new Set(expandedGroups.value)
+          next.add(group.cwd)
+          expandedGroups.value = next
+        }
+      }
+    }
   } else {
     if (projectsStore.isGroupCollapsed(group.cwd)) projectsStore.toggleGroupCollapsed(group.cwd)
     if (group.tasks.length > GROUP_PREVIEW && !expandedGroups.value.has(group.cwd)) {
@@ -803,6 +855,9 @@ async function onProjectCommand(item: MyDropdownItem, cwd: string) {
     case 'stats':
       statsDialog.value = { open: true, path: cwd }
       break
+    case 'tags':
+      openTagsDialog(cwd)
+      break
     case 'batchArchive':
       enterBatchMode(cwd)
       break
@@ -1041,6 +1096,9 @@ async function onTaskCommand(item: MyDropdownItem, task: { id: string; title: st
     case 'rename':
       await renameSession(task)
       break
+    case 'copy':
+      await copySessionTask(task)
+      break
     case 'archive':
       await archiveSession(task)
       break
@@ -1089,6 +1147,53 @@ async function renameSession(task: { id: string; title: string }) {
     }
   }
   toast(t('omp.sessionNameSaved'), { type: 'success' })
+}
+
+/**
+ * 本次运行内刚分出去、可能还没进侧栏列表的副本名（`cwd\0name`）。
+ * 连点两次「复制会话」时侧栏还在刷新，不记这个就会分出两个同名副本。
+ */
+const pendingCopyNames = new Set<string>()
+
+/** 同项目内已占用的名字（列表里的 + 本次运行内刚分出的） */
+function takenCopyNames(cwd: string): string[] {
+  const names = tasksStore.tasks
+    .filter((task) => task.cwd === cwd)
+    .map((task) => projectsStore.sessionTitleOf(task.id, task.title))
+  for (const key of pendingCopyNames) {
+    const [scope, name] = key.split('\u0000')
+    if (scope === cwd) names.push(name)
+  }
+  return names
+}
+
+/**
+ * 复制会话：整段历史落成一份独立的新会话文件，随后立即打开副本。
+ *
+ * 与「另存为新会话」（omp fork）的区别：
+ * - fork 把**当前进程**搬去新文件并写 `parentSession`，侧栏按家族折叠后只剩一条；
+ * - 这里副本是独立根，原会话照常运行，两条都在侧栏、各自往下处理依赖同一份上下文的问题。
+ *
+ * 副本是文件快照：正在跑的会话末行若是半行会被丢弃（omp 正在 append）。
+ */
+async function copySessionTask(task: { id: string; title: string; cwd: string; file: string }) {
+  if (!task.file) {
+    toast(`${t('omp.copySessionFailed')}${t('omp.copySessionNoFile')}`, { type: 'error' })
+    return
+  }
+  try {
+    const meta = await copySession(task.file)
+    // 副本文件名里的标题槽与原会话一致（定宽 256 字节不重排）：只能靠本地显示名区分两条
+    const base = projectsStore.sessionTitleOf(task.id, task.title)
+    const name = nextCopyName(base, takenCopyNames(task.cwd))
+    projectsStore.setSessionName(meta.id, name)
+    pendingCopyNames.add(`${task.cwd}\u0000${name}`)
+    await tasksStore.loadTasks(true).catch(() => undefined)
+    toast(t('omp.sessionCopied'), { type: 'success' })
+    openTask(meta.id, meta.cwd || task.cwd)
+  } catch (error) {
+    toast(`${t('omp.copySessionFailed')}${error instanceof Error ? error.message : String(error)}`, { type: 'error' })
+  }
 }
 
 async function archiveSession(task: { id: string; title: string; cwd: string; file: string }) {
@@ -1339,6 +1444,21 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
             </MyDropdown>
             <div :id="projectPanelId(group.cwd)" class="wb-group-panel">
               <template v-if="!projectsStore.isGroupCollapsed(group.cwd)">
+                <!-- 项目标签行：一排标签 + 铅笔编辑（右键「添加标签」同一弹窗）；
+                     无标签时只剩铅笔，入口常驻可发现 -->
+                <div v-if="batchCwd !== group.cwd" class="wb-group-tags">
+                  <span v-for="tag in group.tags" :key="tag" class="wb-group-tag">{{ tag }}</span>
+                  <MyTooltip :content="t('omp.projectTagsEdit')" placement="bottom">
+                    <button
+                      type="button"
+                      class="wb-group-tags-edit"
+                      :aria-label="`${t('omp.projectTagsEdit')}: ${group.project}`"
+                      @click="openTagsDialog(group.cwd)"
+                    >
+                      <MyIcon name="EditPen" />
+                    </button>
+                  </MyTooltip>
+                </div>
                 <!-- 批量归档操作条：全选开关 + 已选计数 + 取消 / 归档所选。
                      分母是「可选数」而非总数：运行中的会话不可选，拿总数当分母会
                      让全选永远差几个、勾不到满，用户以为漏了。 -->
@@ -1417,6 +1537,121 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
           </div>
         </template>
       </MyDraggableList>
+
+      <!-- 按标签：标签做顶层（同级可拖动排序、可折叠），项目做第二层（同一标签下可拖动排序）。
+           同一项目带多个标签会在多个标签组下重复出现；两层顺序各自持久化，互不影响。 -->
+      <div v-else-if="projectsStore.sidebarView === 'tag'" class="wb-tagview">
+        <!-- 批量归档选择态：置顶操作条（与时间视图同款），目标项目的行带选框 -->
+        <div v-if="batchActive" class="wb-batch wb-batch--timeline">
+          <span class="wb-batch-count">
+            {{ t('omp.batchSelectedCount', { n: batchSelected.size, total: batchSelectableTotal }) }}
+            <span v-if="batchRunningCount" class="wb-batch-running">
+              {{ t('omp.batchRunningExcluded', { n: batchRunningCount }) }}
+            </span>
+          </span>
+          <div class="wb-batch-actions">
+            <MyButton size="small" variant="ghost" @click="exitBatchMode">
+              {{ t('common.cancel') }}
+            </MyButton>
+            <MyButton size="small" :disabled="batchSelected.size === 0" @click="confirmBatchArchive">
+              {{ t('omp.batchArchiveSelected') }}
+            </MyButton>
+          </div>
+        </div>
+        <MyDraggableList
+          :model-value="tagGroups"
+          item-key="tag"
+          handle-only
+          class="wb-tag-groups"
+          @update:model-value="onTagReorder"
+        >
+          <template #default="{ item: tagGroup, dragging, handleProps }">
+            <div class="wb-tag-group" :class="{ 'is-dragging': dragging }">
+              <div class="wb-tag-head">
+                <span class="drag-grip wb-group-grip" :title="t('omp.dragToReorder')" v-bind="handleProps" />
+                <button
+                  type="button"
+                  class="wb-tag-title"
+                  :aria-expanded="!projectsStore.isTagCollapsed(tagGroup.tag)"
+                  @click="projectsStore.toggleTagCollapsed(tagGroup.tag)"
+                >
+                  <MyIcon
+                    :name="projectsStore.isTagCollapsed(tagGroup.tag) ? 'ArrowRight' : 'ArrowDown'"
+                    class="wb-group-caret"
+                  />
+                  <MyIcon v-if="tagGroup.tag !== UNTAGGED_KEY" name="CollectionTag" class="wb-tag-mark" />
+                  <span class="wb-tag-name">{{ tagLabel(tagGroup.tag) }}</span>
+                </button>
+                <span class="wb-group-count">{{ tagGroup.projects.length }}</span>
+              </div>
+              <div v-if="!projectsStore.isTagCollapsed(tagGroup.tag)" class="wb-tag-body">
+                <MyDraggableList
+                  :model-value="tagGroup.projects"
+                  item-key="cwd"
+                  handle-only
+                  class="wb-tag-projects"
+                  @update:model-value="(items: Array<{ cwd: string }>) => onTagProjectReorder(tagGroup.tag, items)"
+                >
+                  <template #default="{ item: group, dragging: projectDragging, handleProps: projectHandle }">
+                    <div class="wb-tag-project" :class="{ 'is-dragging': projectDragging }">
+                      <MyDropdown
+                        :ref="(el: unknown) => setMenuRef('tag:' + tagGroup.tag + ':' + group.cwd, el)"
+                        :items="projectMenuItems(group)"
+                        trigger="contextmenu"
+                        @visible-change="
+                          (visible: boolean) => onMenuVisibleChange(visible, 'tag:' + tagGroup.tag + ':' + group.cwd)
+                        "
+                        @command="(item: MyDropdownItem) => onProjectCommand(item, group.cwd)"
+                      >
+                        <div class="wb-tag-project-head" :title="group.cwd">
+                          <span class="drag-grip wb-group-grip" :title="t('omp.dragToReorder')" v-bind="projectHandle" />
+                          <ProjectTypeBadge :type="group.type" />
+                          <span class="wb-tag-project-name">{{ group.project }}</span>
+                          <span class="wb-group-count">{{ group.tasks.length }}</span>
+                        </div>
+                      </MyDropdown>
+                      <SidebarSessionRow
+                        v-for="task in visibleTasksOf(group)"
+                        :key="task.id"
+                        :task="task"
+                        :active="activeTaskId === task.id"
+                        :pinned="projectsStore.isSessionPinned(task.id)"
+                        :alive="isTaskAlive(task.id)"
+                        :awaiting-input="sessionAwaitingInput(task.id)"
+                        :keep-alive="isSessionKeepAlive(task.id)"
+                        :run-state="sessionRunState(task.id)"
+                        :run-title="sessionRunTitle(task.id)"
+                        :time-text="timeLabel(task.modified)"
+                        :persona="sessionPersonaLabel(task.id)"
+                        :selectable="batchCwd === group.cwd"
+                        :selected="batchSelected.has(task.id)"
+                        :menu-items="sessionMenuItems(task.id)"
+                        :register-menu="(el: unknown) => setMenuRef('session:' + task.id, el)"
+                        :on-menu-visible="(visible: boolean) => onMenuVisibleChange(visible, 'session:' + task.id)"
+                        @open="openTask(task.id, task.cwd)"
+                        @select="toggleBatchSelect(task.id)"
+                        @kill="killSession(task.id)"
+                        @command="(item: MyDropdownItem) => onTaskCommand(item, task)"
+                      />
+                      <button
+                        v-if="group.tasks.length > GROUP_PREVIEW && !expandedGroups.has(group.cwd)"
+                        type="button"
+                        class="wb-group-more"
+                        @click="toggleGroupExpand(group.cwd)"
+                      >
+                        {{ t('omp.showMoreTasks', { n: group.tasks.length }) }}
+                      </button>
+                      <button v-else-if="expandedGroups.has(group.cwd)" type="button" class="wb-group-more" @click="toggleGroupExpand(group.cwd)">
+                        {{ t('omp.showLessTasks') }}
+                      </button>
+                    </div>
+                  </template>
+                </MyDraggableList>
+              </div>
+            </div>
+          </template>
+        </MyDraggableList>
+      </div>
 
       <!-- 按时间：不分项目，全部会话按最近执行时间从新到旧（标题下标注所属项目） -->
       <div v-else class="wb-timeline">
@@ -1628,6 +1863,14 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
       :project-path="statsDialog.path"
       :project-name="projectsStore.projectNameOf(statsDialog.path)"
       @update:model-value="statsDialog.open = $event"
+    />
+
+    <!-- 项目标签编辑：右键「添加标签」与分组头铅笔共用 -->
+    <ProjectTagsDialog
+      v-if="tagsDialog.open"
+      :model-value="tagsDialog.open"
+      :project-path="tagsDialog.path"
+      @update:model-value="tagsDialog.open = $event"
     />
   </div>
 </template>
@@ -2071,6 +2314,154 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+/* 项目标签行：分组头下一排小标签 + 铅笔编辑。无标签时只剩铅笔，不占额外高度 */
+.wb-group-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  padding: 0 $space-1;
+}
+
+.wb-group-tag {
+  max-width: 90px;
+  padding: 0 $space-1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: $fs-xs;
+  line-height: 16px;
+  color: var(--text-tertiary);
+  background: var(--bg-elevated);
+  border-radius: $radius-sm;
+}
+
+.wb-group-tags-edit {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border: none;
+  background: transparent;
+  color: var(--text-disabled);
+  font-size: $fs-xs;
+  border-radius: $radius-sm;
+  cursor: pointer;
+  transition: color $duration-fast $ease-out, background $duration-fast $ease-out;
+
+  &:hover {
+    color: var(--accent);
+    background: var(--bg-elevated);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+}
+
+/* 按标签视图：标签组为顶层（可拖动/折叠），项目为第二层 */
+.wb-tag-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+
+  &.is-dragging {
+    opacity: 0.4;
+  }
+}
+
+.wb-tag-head {
+  display: flex;
+  align-items: center;
+  gap: $space-1;
+  width: 100%;
+  min-width: 0;
+}
+
+.wb-tag-title {
+  display: flex;
+  align-items: center;
+  gap: $space-1;
+  flex: 0 1 auto;
+  min-width: 0;
+  min-height: 26px;
+  padding: $space-1 $space-2;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: $fs-sm;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  border-radius: $radius-sm;
+  user-select: none;
+  transition: background $duration-fast $ease-out, color $duration-fast $ease-out;
+
+  &:hover {
+    background: var(--bg-elevated);
+    color: var(--accent);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+}
+
+/* 标签组小图标：强调色，与项目名拉开层级 */
+.wb-tag-mark {
+  flex-shrink: 0;
+  font-size: $fs-xs;
+  color: var(--accent);
+}
+
+.wb-tag-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wb-tag-projects {
+  display: flex;
+  flex-direction: column;
+}
+
+.wb-tag-project {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+
+  &.is-dragging {
+    opacity: 0.4;
+  }
+
+  > :deep(.el-dropdown) {
+    display: block;
+    width: 100%;
+    min-width: 0;
+  }
+}
+
+.wb-tag-project-head {
+  display: flex;
+  align-items: center;
+  gap: $space-1;
+  width: 100%;
+  min-width: 0;
+  padding: $space-1 $space-2 $space-1 0;
+  font-size: $fs-sm;
+  color: var(--text-secondary);
+  cursor: context-menu;
+}
+
+.wb-tag-project-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
 }
 
 /* 折叠箭头：展开 ArrowDown、折叠 ArrowRight（图标随状态切换，无需 transform） */

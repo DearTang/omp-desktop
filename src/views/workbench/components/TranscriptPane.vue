@@ -562,7 +562,7 @@ function setQuestionRef(id: string, el: unknown): void {
 }
 
 /**
- * 历史问题面板的开关。清单本身（含会话树）由 QuestionHistoryPanel 持有：
+ * 历史问题面板的开关。清单本身由 QuestionHistoryPanel 持有：
  * 行 id 是消息流 id，跳转落点与渲染窗口仍归这里。
  * 开关归会话显示状态（session-ui-state）：组件跨会话复用，ref 会串。
  */

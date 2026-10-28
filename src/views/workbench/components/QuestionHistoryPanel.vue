@@ -1,19 +1,16 @@
 <script setup lang="ts">
 /**
- * 历史问题面板（= 原「历史问题」+ 原「会话树」合并）：
- *
- * 一份数据、两种视图——
- * - **清单视图**（默认）：当前路径上的问题点跳转按钮回到消息流对应位置；
- * - **树形视图**：完整树形结构（user/assistant 都成行），看「试过几条路线、各自走到哪」。
- *
- * 两个视图共用同一份 `get_tree` 结果、同一套动作守卫（branch/fork/busy）与同一套
- * 配对结果（`buildQuestionRows` / `jumpableTreeNodeIds`）。v1.16.0 曾合并过一次
- * （当时树是扁平问题清单），v1.32.0 又长出第二个入口——这次让数据与状态机只存在一份，
- * 视图切换只是渲染分支。
+ * 历史问题面板：一列可跳转、可分支的历史提问。
  *
  * 数据源是「树优先、消息流兜底」：面板打开即用消息流渲染（跳转能力不等 RPC），
- * `get_tree` 回来后换成覆盖全分支的清单；树加载失败则保留降级清单并给出提示，
- * 只丢分支能力，不丢跳转。
+ * `get_tree` 回来后换成覆盖全分支的清单（非当前分支上的问题也在列）；树加载
+ * 失败则保留降级清单并给出提示，只丢分支能力，不丢跳转。
+ *
+ * 树形渲染（v1.32.0 的「树形」视图）已移除：抽样 12 个真实会话，4175 条 assistant
+ * 条目里 3721 条（89.1%）正文为空——omp 每次工具调用都单独写一个纯工具轮，树形里
+ * 九成行只能是「（空内容）」；而 20 个会话共约 15000 条目里分叉数为 0（最大扇出 1），
+ * 树形唯一独有的结构信息在真实数据里不存在。分支 / 另存为新会话 / 跳转 / 复制问题
+ * 四项能力清单已全部覆盖，故只保留一份渲染。
  *
  * 行不能整行做成 button：跳转与分支两个动作都要落在行内，button 不能嵌套 button。
  */
@@ -23,11 +20,9 @@ import { MyIcon, MyTag, MyTooltip, confirmDialog, toast } from '@/components/MyU
 import { relativeTimeKey, useOmpTasksStore } from '@/stores/modules/omp-tasks'
 import { stripModeDirective, stripSkillExpansion } from '@/config/ompPrompts'
 import type { OmpSession } from '@/services/omp/rpc-client'
-import type { HistoryTurnSummary, SessionTreeNodeView, SessionTreeView } from '@/services/omp/transcript'
+import type { HistoryTurnSummary, SessionTreeView } from '@/services/omp/transcript'
 import { formatDurationLong } from '@/services/omp/turn-stats'
-import { buildQuestionRows, jumpableTreeNodeIds, type QuestionRow } from '@/services/omp/question-tree'
-import { useSessionUi } from './session-ui-state'
-import SessionTreeViewPanel from './SessionTreeView.vue'
+import { buildQuestionRows, type QuestionRow } from '@/services/omp/question-tree'
 
 const props = defineProps<{ session: OmpSession | null; modelValue: boolean }>()
 const emit = defineEmits<{
@@ -49,47 +44,11 @@ const branchingId = ref('')
 let loadSeq = 0
 let branchSeq = 0
 
-/** 视图：清单（默认）/ 树形。归会话显示状态（session-ui-state）：不持久化，按会话各记一份 */
-const sessionUi = useSessionUi(() => props.session?.tabId)
-const viewMode = computed({
-  get: () => sessionUi.value.historyViewMode,
-  set: (mode: 'list' | 'tree') => {
-    sessionUi.value.historyViewMode = mode
-  },
-})
-
-/** 树形视图的折叠集合（按节点 id）；每次拉树重置为默认展开策略 */
-const collapsed = ref(new Set<string>())
-
-/**
- * 折叠状态跨重载保留（按节点 id）；默认展开活动路径。
- *
- * 规则精确表述：一个节点折叠，当且仅当「它的父节点不在活动路径上」且它有子节点。
- * 效果是活动路径全程展开、每个分叉点的备选分支各露出一层（足以看清「另有这条路、
- * 从哪条消息开始」，又不让长侧支挤掉主路径）。
- */
-function defaultCollapsed(view: SessionTreeView): Set<string> {
-  const next = new Set<string>()
-  const walk = (node: SessionTreeNodeView, onActivePath: boolean): void => {
-    if (!onActivePath && node.children.length > 0) next.add(node.id)
-    // 传给子节点的是「父链是否全程在活动路径上」：活动路径是一条链，
-    // 父节点在路径上时，子节点在路径上当且仅当它自己 active
-    for (const child of node.children) walk(child, onActivePath && node.active)
-  }
-  for (const root of view.nodes) walk(root, true)
-  return next
-}
-
 /** 展示与配对共用：剥离对话模式指令与误粘的技能展开后的问题正文 */
 const displayText = (raw: string): string => stripSkillExpansion(stripModeDirective(raw)).trim()
 
 const rows = computed<QuestionRow[]>(() =>
   buildQuestionRows(props.session?.state.messages ?? [], tree.value, displayText),
-)
-
-/** 树形视图的可跳转节点（复用清单视图同一套配对；assistant 节点天然不在内） */
-const jumpableIds = computed(() =>
-  jumpableTreeNodeIds(tree.value, props.session?.state.messages ?? [], displayText),
 )
 
 /**
@@ -120,14 +79,11 @@ async function loadTree(): Promise<void> {
     const nextTree = await session.getSessionTree()
     if (seq !== loadSeq || props.session !== session || !open.value) return
     tree.value = nextTree
-    // 折叠集合按新树重置（节点 id 可能已变；沿用旧集合会出现「该展开的折叠着」）
-    collapsed.value = defaultCollapsed(nextTree)
   } catch (error) {
     // 降级而非报错退出：清单退回「仅当前路径」，跳转照常
     if (seq !== loadSeq || props.session !== session || !open.value) return
     errorText.value = error instanceof Error ? error.message : String(error)
     tree.value = null
-    collapsed.value = new Set()
   } finally {
     if (seq === loadSeq && props.session === session) loading.value = false
   }
@@ -157,7 +113,6 @@ watch(
     branchSeq += 1
     jumpSeq += 1
     tree.value = null
-    collapsed.value = new Set()
     errorText.value = ''
     loading.value = false
     branchingId.value = ''
@@ -257,53 +212,28 @@ async function branchFrom(row: QuestionRow): Promise<void> {
   }
 }
 
-/* ---------- 树形视图的动作：与清单视图共用同一套守卫与计数器 ----------
- * 树形视图传进来的是节点（不是 QuestionRow），这里只做「节点 → 通用动作」的适配：
- * 折叠是纯视图状态，分支/分叉直接复用上面两个函数（把 node 包成最小的行形状），
- * 跳转用配对结果查表。这样两个视图的状态机是同一份。 */
-
-function toggleCollapse(node: SessionTreeNodeView): void {
-  const next = new Set(collapsed.value)
-  if (next.has(node.id)) next.delete(node.id)
-  else next.add(node.id)
-  collapsed.value = next
-}
-
-/** 节点 → 最小行形状（分支/分叉只读 nodeId 与文本） */
-function rowOf(node: SessionTreeNodeView): QuestionRow {
-  return {
-    key: node.id,
-    nodeId: node.id,
-    messageId: jumpableIds.value.has(node.id) ? node.id : null,
-    text: displayText(node.text),
-    timestamp: node.timestamp,
-    active: node.active,
-    branchCount: node.branchCount,
-    label: node.label,
-  }
-}
-
-/** 树节点的分支：直接走清单视图那条（守卫、代数、toast 全一致） */
-async function branchFromNode(node: SessionTreeNodeView): Promise<void> {
-  await branchFrom(rowOf(node))
-}
-
-async function forkFromNode(node: SessionTreeNodeView): Promise<void> {
-  await forkFrom(rowOf(node))
-}
-
-/** 树节点跳转：配对成功才给按钮，这里再判一次防误跳 */
-function jumpFromNode(node: SessionTreeNodeView): void {
-  if (!jumpableIds.value.has(node.id)) return
-  emit('update:modelValue', false)
-  emit('jump', node.id)
-}
-
 /** 相对时间标签（复用侧栏的 x小时前 口径），无时间戳时留空 */
 function questionTime(row: QuestionRow): string {
   if (!row.timestamp) return ''
   const { key, n } = relativeTimeKey(row.timestamp / 1000)
   return t(key, { n })
+}
+
+/**
+ * 复制一条问题正文到剪贴板。
+ *
+ * 口径与面板显示一致（displayText 之后）：剥离档位指令与技能展开的正文，
+ * 粘到别的会话里才是用户当时真正问的那句话。
+ */
+async function copyQuestion(text: string): Promise<void> {
+  const body = text.trim()
+  if (!body) return
+  try {
+    await navigator.clipboard.writeText(body)
+    toast(t('omp.copyQuestionDone'), { type: 'success' })
+  } catch (error) {
+    toast(`${t('omp.copyQuestionFailed')}${error instanceof Error ? error.message : ''}`, { type: 'error' })
+  }
 }
 
 /**
@@ -354,28 +284,6 @@ async function forkFrom(row: QuestionRow): Promise<void> {
     <div class="qh-head">
       <MyIcon name="Clock" class="qh-head-icon" />
       <span>{{ t('omp.historyQuestions') }}</span>
-      <!-- 视图切换：清单（可跳转的提问列表）/ 树形（完整分支结构）。
-           两个视图共用同一份 get_tree 结果与同一套动作守卫，切换只是换渲染。 -->
-      <span class="qh-views" role="group" :aria-label="t('omp.historyViewLabel')">
-        <button
-          type="button"
-          class="qh-view-btn"
-          :class="{ 'is-active': viewMode === 'list' }"
-          :aria-pressed="viewMode === 'list'"
-          @click="viewMode = 'list'"
-        >
-          {{ t('omp.historyViewList') }}
-        </button>
-        <button
-          type="button"
-          class="qh-view-btn"
-          :class="{ 'is-active': viewMode === 'tree' }"
-          :aria-pressed="viewMode === 'tree'"
-          @click="viewMode = 'tree'"
-        >
-          {{ t('omp.historyViewTree') }}
-        </button>
-      </span>
       <span class="qh-flex" />
       <button type="button" class="qh-close" :aria-label="t('common.close')" @click="emit('update:modelValue', false)">
         <MyIcon name="Close" />
@@ -387,27 +295,14 @@ async function forkFrom(row: QuestionRow): Promise<void> {
       <div v-else-if="rows.length === 0" class="qh-state">{{ t('omp.noQuestions') }}</div>
       <template v-else>
         <!-- 分支说明：只在树数据到位（有分支按钮）时给 -->
-        <p v-if="hasTree && viewMode === 'list'" class="qh-hint">{{ t('omp.sessionTreeHint') }}</p>
+        <p v-if="hasTree" class="qh-hint">{{ t('omp.sessionTreeHint') }}</p>
         <!-- 历史被保留窗口截断：早期提问点跳转会先加载完整会话 -->
-        <p v-if="historyTruncated && viewMode === 'list'" class="qh-hint">{{ t('omp.historyJumpLoadHint') }}</p>
+        <p v-if="historyTruncated" class="qh-hint">{{ t('omp.historyJumpLoadHint') }}</p>
         <!-- 树加载失败：降级提示（清单仍在，跳转不受影响），不遮住列表 -->
         <p v-if="errorText" class="qh-warn" role="status">
           {{ t('omp.sessionTreeLoadFailed') }}{{ errorText }}
         </p>
-        <!-- 树形视图：完整结构（user/assistant 都成行，缩进按分叉层级） -->
-        <SessionTreeViewPanel
-          v-if="viewMode === 'tree' && tree"
-          :nodes="tree.nodes"
-          :collapsed="collapsed"
-          :acting-id="branchingId"
-          :busy="busy"
-          :jumpable-ids="jumpableIds"
-          @toggle="toggleCollapse"
-          @branch="branchFromNode"
-          @fork="forkFromNode"
-          @jump="jumpFromNode"
-        />
-        <div v-else class="qh-list">
+        <div class="qh-list">
           <div
             v-for="row in rows"
             :key="row.key"
@@ -484,6 +379,17 @@ async function forkFrom(row: QuestionRow): Promise<void> {
                   <MyIcon :name="runningBranch(row) ? 'Loading' : 'CopyDocument'" />
                 </button>
               </MyTooltip>
+              <!-- 复制问题：把这一问的正文放进剪贴板（换个会话接着问同一件事时直接粘贴） -->
+              <MyTooltip :content="t('omp.copyQuestion')" placement="left">
+                <button
+                  type="button"
+                  class="qh-copy-btn"
+                  :aria-label="`${t('omp.copyQuestion')}: ${row.text}`"
+                  @click="copyQuestion(row.text)"
+                >
+                  <MyIcon name="Document" />
+                </button>
+              </MyTooltip>
             </div>
           </div>
         </div>
@@ -526,36 +432,6 @@ async function forkFrom(row: QuestionRow): Promise<void> {
 .qh-head-icon {
   display: inline-flex;
   color: var(--accent);
-}
-
-/* 视图切换：两枚小胶囊，选中态用强调色底 */
-.qh-views {
-  display: inline-flex;
-  gap: 2px;
-  margin-left: $space-1;
-  padding: 2px;
-  border-radius: $radius-sm;
-  background: var(--surface-translucent);
-}
-
-.qh-view-btn {
-  padding: 1px 8px;
-  border: none;
-  border-radius: $radius-sm;
-  background: transparent;
-  color: var(--text-tertiary);
-  font-size: $fs-xs;
-  cursor: pointer;
-
-  &:hover {
-    color: var(--text-primary);
-  }
-
-  &.is-active {
-    background: color-mix(in oklab, var(--accent) 18%, transparent);
-    color: var(--accent);
-    font-weight: 600;
-  }
 }
 
 .qh-flex {
@@ -679,7 +555,8 @@ async function forkFrom(row: QuestionRow): Promise<void> {
 }
 
 .qh-jump-btn,
-.qh-branch-btn {
+.qh-branch-btn,
+.qh-copy-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;

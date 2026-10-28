@@ -10,6 +10,7 @@ import { useOmpHealth } from '@/composables/useOmpHealth'
 import { usePluginUpdates } from '@/composables/usePluginUpdates'
 import { logError } from '@/services/logger'
 import UiRequestDialog from '@/views/workbench/components/UiRequestDialog.vue'
+import OmpInstallGuideDialog from '@/components/OmpInstallGuideDialog/index.vue'
 import { uiCarrierSession } from '@/services/omp/session-registry'
 
 defineOptions({ name: 'MainWindowRuntime' })
@@ -33,6 +34,14 @@ const updateNoticeVisible = computed(
     // 整个组件不挂载 —— 插件更新提示永远不出现（全仓唯一挂载点）。
     pluginUpdates.visible.value,
 )
+
+/** 引导框显隐走 useOmpHealth 单例：启动检测与会话失败兜底都会打开它 */
+const guideOpen = computed({
+  get: () => health.guideVisible.value,
+  set: (value: boolean) => {
+    if (!value) health.closeGuide()
+  },
+})
 
 const runtimeDisposers: Array<() => void> = []
 let disposed = false
@@ -252,4 +261,5 @@ onBeforeUnmount(() => {
     <component :is="AppUpdateNotice" v-if="updateNoticeVisible" />
   </Teleport>
   <UiRequestDialog :session="uiCarrierSession" />
+  <OmpInstallGuideDialog v-model="guideOpen" />
 </template>

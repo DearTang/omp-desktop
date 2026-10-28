@@ -73,6 +73,10 @@ pub struct RemoteTab {
     /// 手机首页显示「更新于 …」并按更新时间排序用。0 = 旧版桌面端未提供。
     #[serde(default)]
     pub updated_at: i64,
+    /// 项目标签（渲染层 projects store 里的项目标签；旧桌面端/未打标签 = 空）。
+    /// 可选字段，旧手机解析忽略、旧桌面不发，两端互兼容，无需升协议版本。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 // ---------------------------------------------------------------- 桌面端 → relay
@@ -177,6 +181,9 @@ pub enum RelayToDesktop {
         session_id: String,
         selector: String,
     },
+    /// 手机请求更新某项目的标签。与 session_open 同型：Rust 只转发，
+    /// 渲染层写 projects store 后由索引轮询把新标签推回手机。
+    TagUpdate { cwd: String, tags: Vec<String> },
     /// 协议/鉴权/参数错误，`code` 用于前端选文案。
     Error { code: String, message: String },
     /// 验证码连续输错达上限，relay 已销毁房间。桌面端据此停掉远程并提醒。
@@ -293,11 +300,13 @@ mod tests {
             unread: true,
             created_at: 1_700_000_000_000,
             updated_at: 1_700_000_100_000,
+            tags: vec!["工作".into()],
         };
         let json = serde_json::to_string(&tab).unwrap();
         assert!(json.contains(r#""unread":true"#), "{json}");
         // 手机首页按这两个时间排序/显示「更新于」，字段名对齐 camelCase
         assert!(json.contains(r#""updatedAt":1700000100000"#), "{json}");
+        assert!(json.contains(r#""tags":["工作"]"#), "{json}");
         // 会话键 / 会话文件 id / 管道标识三者分开：手机用它列历史会话，
         // 上行帧则由 runtime 决定写哪个 stdin
         assert!(json.contains(r#""sessionId":"s1""#), "{json}");
@@ -316,6 +325,22 @@ mod tests {
         assert_eq!(tab.session_id, "");
         assert_eq!(tab.runtime, "");
         assert_eq!(tab.mode, "");
+        assert!(tab.tags.is_empty());
+    }
+
+    /// 标签更新帧的线上形状：手机按 tag_update 发（camelCase 字段由手机端构造），
+    /// 桌面端按 cwd + tags 读；空标签数组 = 清空该项目的标签。
+    #[test]
+    fn tag_update_frame_shape() {
+        let frame: RelayToDesktop =
+            serde_json::from_str(r#"{"t":"tag_update","cwd":"C:/x","tags":["a","b"]}"#).unwrap();
+        match frame {
+            RelayToDesktop::TagUpdate { cwd, tags } => {
+                assert_eq!(cwd, "C:/x");
+                assert_eq!(tags, vec!["a", "b"]);
+            }
+            other => panic!("不应变成 {other:?}"),
+        }
     }
 
     /// 模式帧的线上形状固定：relay 只做白名单转发，手机端按 `session_mode` 发，

@@ -1,0 +1,231 @@
+<script setup lang="ts">
+/**
+ * omp 安装 / 修复引导对话框（missing 与 broken 两个状态共用）。
+ * - missing（未安装）：一键跑 omp.sh 官方脚本；无 bun 的机器官方脚本自动落
+ *   独立 omp.exe，零前置依赖（不需要 Node）。
+ * - broken（已定位到 omp 但起不来，典型：npm 渠道 + 系统 bun 低于 omp 的
+ *   engines 要求）：一键先 bun.sh 升 bun，再跑 omp.sh 官方脚本重装修复。
+ * 数据与动作全部来自 useOmpHealth 单例；本组件只负责展示与交互，
+ * 挂载点在 MainWindowRuntime（启动检测与会话失败兜底都会打开它）。
+ */
+import { computed, ref, watch } from 'vue'
+import { MyButton, MyDialog, toast } from '@/components/MyUI'
+import { useLocale } from '@/composables/useLocale'
+import { useOmpHealth } from '@/composables/useOmpHealth'
+import { openExternalUrl } from '@/api/omp/commands'
+import { OMP_DOC_URL, OMP_OFFICIAL_INSTALL_COMMAND, bunUpgradeCommandOf } from '@/config/ompInstall'
+import type { OmpInstallResult } from '@/api/omp/types'
+
+defineOptions({ name: 'OmpInstallGuideDialog' })
+
+const open = defineModel<boolean>({ default: false })
+
+const { t } = useLocale()
+const health = useOmpHealth()
+
+/** 打开时快照模式：安装过程会翻转 health.status，正文视图不能跟着跳 */
+const mode = ref<'install' | 'repair'>('install')
+const result = ref<OmpInstallResult | null>(null)
+
+watch(
+  open,
+  (value) => {
+    if (value) {
+      mode.value = health.status.value === 'broken' ? 'repair' : 'install'
+    }
+    result.value = null
+  },
+  // immediate：挂载时已经打开（如会话失败兜底先渲染再开）也要捕获模式
+  { immediate: true },
+)
+
+const broken = computed(() => mode.value === 'repair')
+// 失败 = 命令返回了失败结论，或 IPC 抛了异常（result 为 null 但有错误文案）
+const failed = computed(
+  () => (result.value !== null && !result.value.ok) || (result.value === null && !!health.installError.value),
+)
+const outputTail = computed(() => {
+  const lines = (result.value?.output ?? '').split('\n').map((line) => line.trimEnd()).filter(Boolean)
+  return lines.slice(-10).join('\n')
+})
+
+/** 诊断文案：与「关于」面板共用 useOmpHealth 的同一份翻译（一种信息一种呈现） */
+const diagnosis = computed(() => health.diagnosis.value || t('omp.installGuideUnknown'))
+
+/**
+ * 手动命令与 Rust 侧 install_chain 的分流必须逐字一致（改一边要改另一边）：
+ * 命令构造收敛在 @/config/ompInstall（单一来源），这里只按状态取用。
+ */
+const manualCommands = computed(() =>
+  mode.value === 'repair'
+    ? [bunUpgradeCommandOf(health.bunSource.value), OMP_OFFICIAL_INSTALL_COMMAND]
+    : [health.installCommand.value],
+)
+
+async function runAction(): Promise<void> {
+  // 并发保护在 useOmpHealth.install 内（它会给出明确原因），这里只防连点
+  if (health.installing.value) return
+  result.value = null
+  const outcome = await health.install(mode.value)
+  if (outcome?.ok) {
+    toast(t('omp.installGuideSuccess', { version: outcome.versionAfter || '' }), { type: 'success' })
+  }
+}
+
+async function copyCommand(text: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text)
+    toast(t('message.copyOk'), { type: 'success' })
+  } catch {
+    toast(t('message.copyFail'), { type: 'warning' })
+  }
+}
+
+async function openDoc(): Promise<void> {
+  try {
+    await openExternalUrl(OMP_DOC_URL)
+  } catch {
+    // 浏览器打不开时无兜底可做（引导框与手动命令仍在）
+  }
+}
+</script>
+
+<template>
+  <MyDialog
+    :model-value="open"
+    :title="t(broken ? 'omp.installGuideTitleRepair' : 'omp.installGuideTitleMissing')"
+    width="min(600px, calc(100vw - 48px))"
+    dismissable
+    @update:model-value="open = $event"
+  >
+    <div class="ig">
+      <!-- 完成（成功或失败）后只展示结果，引导内容收起 -->
+      <template v-if="result && result.ok">
+        <p class="ig-ok">{{ t('omp.installGuideSuccess', { version: result.versionAfter || '' }) }}</p>
+        <p class="ig-hint">{{ t('omp.installGuideRestartHint') }}</p>
+      </template>
+      <template v-else-if="failed">
+        <!-- 失败原因：命令返回的结论优先；IPC 抛异常时 result 为 null，用 installError 兜底 -->
+        <p class="ig-error">
+          {{ t('omp.installGuideFailed', { error: result?.error || health.installError.value || '' }) }}
+        </p>
+        <pre v-if="outputTail" class="ig-output">{{ outputTail }}</pre>
+      </template>
+      <template v-else>
+        <p class="ig-message">
+          <template v-if="broken">
+            {{ t('omp.installGuideBrokenMessage', { path: health.path.value }) }}
+          </template>
+          <template v-else>{{ t('omp.installGuideMissingMessage') }}</template>
+        </p>
+        <div v-if="broken" class="ig-block">
+          <span class="ig-label">{{ t('omp.installGuideDiagnosis') }}</span>
+          <code class="ig-diagnosis">{{ diagnosis }}</code>
+        </div>
+        <div class="ig-block">
+          <span class="ig-label">{{ t('omp.installGuideManual') }}</span>
+          <div v-for="cmd in manualCommands" :key="cmd" class="ig-cmd">
+            <code class="ig-command">{{ cmd }}</code>
+            <MyButton size="small" variant="secondary" @click="copyCommand(cmd)">
+              {{ t('omp.installGuideCopy') }}
+            </MyButton>
+          </div>
+        </div>
+        <p v-if="health.installing.value" class="ig-running">{{ t('omp.installGuideRunning') }}</p>
+      </template>
+    </div>
+    <template #footer>
+      <MyButton variant="secondary" :disabled="health.installing.value" @click="openDoc">
+        {{ t('omp.notInstalledOpenDoc') }}
+      </MyButton>
+      <MyButton
+        v-if="!result || failed"
+        variant="primary"
+        :loading="health.installing.value"
+        @click="runAction"
+      >
+        {{ t(broken ? 'omp.installGuideRepair' : 'omp.installGuideInstall') }}
+      </MyButton>
+      <MyButton v-else variant="primary" @click="open = false">{{ t('common.close') }}</MyButton>
+    </template>
+  </MyDialog>
+</template>
+
+<style scoped lang="scss">
+.ig {
+  display: flex;
+  flex-direction: column;
+  gap: $space-3;
+}
+
+.ig-message,
+.ig-ok,
+.ig-error,
+.ig-hint,
+.ig-running {
+  margin: 0;
+  font-size: $fs-md;
+  line-height: 1.6;
+  color: var(--text-primary);
+}
+
+.ig-ok {
+  color: var(--accent);
+}
+
+.ig-error {
+  color: var(--danger);
+}
+
+.ig-hint,
+.ig-running {
+  color: var(--text-secondary);
+}
+
+.ig-block {
+  display: flex;
+  flex-direction: column;
+  gap: $space-2;
+}
+
+.ig-label {
+  font-size: $fs-xs;
+  color: var(--text-secondary);
+}
+
+.ig-diagnosis {
+  padding: $space-2;
+  border-radius: $radius-sm;
+  background: var(--bg-secondary);
+  font-family: inherit;
+  word-break: break-all;
+}
+
+.ig-cmd {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+}
+
+.ig-command {
+  flex: 1;
+  min-width: 0;
+  padding: $space-2 $space-3;
+  border-radius: $radius-sm;
+  background: var(--bg-secondary);
+  font-size: $fs-sm;
+  word-break: break-all;
+}
+
+.ig-output {
+  max-height: 180px;
+  margin: 0;
+  padding: $space-2 $space-3;
+  border-radius: $radius-sm;
+  background: var(--bg-secondary);
+  font-size: $fs-sm;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+</style>

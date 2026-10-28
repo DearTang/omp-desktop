@@ -144,6 +144,16 @@ async function handleSessionModel(sessionId: string, selector: string): Promise<
   logInfo('remote', '手机请求切换模型', { sessionId, selector })
 }
 
+/**
+ * 手机端更新项目标签：直接写 projects store（与桌面弹窗同一动作），
+ * 远程索引的下一拍轮询会把新标签推回手机，两端自然对齐。
+ */
+function handleTagUpdate(cwd: string, tags: string[]): void {
+  const projects = useOmpProjectsStore()
+  projects.setProjectTags(cwd, tags.filter((tag) => typeof tag === 'string'))
+  logInfo('remote', '手机请求更新项目标签', { cwd, n: tags.length })
+}
+
 /** 订阅手机端的会话请求。返回取消订阅函数。 */
 export async function startRemoteSessionRequests(): Promise<() => void> {
   return listenChannel('remote://session-request', (payload) => {
@@ -156,6 +166,13 @@ export async function startRemoteSessionRequests(): Promise<() => void> {
       void handleSessionMode(payload.sessionId, payload.mode)
     } else if (kind === 'session_model' && typeof payload.sessionId === 'string' && typeof payload.selector === 'string') {
       void handleSessionModel(payload.sessionId, payload.selector)
+    } else if (
+      kind === 'tag_update' &&
+      typeof payload.cwd === 'string' &&
+      Array.isArray(payload.tags) &&
+      payload.tags.every((tag) => typeof tag === 'string')
+    ) {
+      handleTagUpdate(payload.cwd, payload.tags)
     } else {
       logError('remote', '手机端会话请求形状不认识', { payload: JSON.stringify(payload) })
     }

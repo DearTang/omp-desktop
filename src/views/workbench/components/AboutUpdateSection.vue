@@ -48,6 +48,11 @@ function updateOmpCli(): void {
   void health.update()
 }
 
+/** 点「修复」：打开安装引导对话框（会话失败兜底与启动检测共用的同一入口） */
+function openOmpGuide(): void {
+  health.openGuide()
+}
+
 /**
  * 一键检查：应用更新 + omp CLI（后者是真实联网检查，30s 节流由 useOmpHealth 处理）。
  * 与打开时的自动检查走同一条路径，不另起状态机。
@@ -131,6 +136,14 @@ defineExpose({ checkAll })
       >
         {{ t('omp.statusMissing') }}
       </MyTag>
+      <MyTag
+        v-else-if="health.status.value === 'broken'"
+        size="small"
+        type="danger"
+        effect="plain"
+      >
+        {{ t('omp.statusBroken') }}
+      </MyTag>
       <!--
         omp CLI 的更新入口与「应用版本」行对称：此前这里只有一个只读标签，
         用户必须关掉对话框、去左下角卡片才能更新（卡片 z-index 低于对话框，
@@ -153,9 +166,22 @@ defineExpose({ checkAll })
       >
         {{ t('omp.updateNow') }}
       </MyButton>
+      <MyButton
+        v-else-if="health.status.value === 'broken'"
+        size="small"
+        variant="primary"
+        @click="openOmpGuide"
+      >
+        {{ t('omp.installGuideRepair') }}
+      </MyButton>
     </div>
     <!-- 更新失败原因（exit 0 但版本没动的情况在 toast 里，这里只放真正的失败） -->
     <p v-if="health.updateError.value" class="about-cli-error">{{ health.updateError.value }}</p>
+    <!-- broken（装了起不来）的启动失败原因：版本行是「—」时，这里是用户唯一能看懂的线索。
+         文案用 useOmpHealth 的共用翻译（原始报错是英文的 Bun 版本提示）。 -->
+    <p v-else-if="health.status.value === 'broken' && health.diagnosis.value" class="about-cli-error">
+      {{ health.diagnosis.value }}
+    </p>
     <!--
       「上游已发布、本渠道尚未收录」：这是「点更新没反应」的真正原因，版本行上只显示
       「已是最新」会让人以为漏了更新。放在这里而不是做成提示，是因为它每次打开

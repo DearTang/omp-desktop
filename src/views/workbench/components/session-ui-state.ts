@@ -47,8 +47,6 @@ export interface SessionUiState {
   focusedRunId: string
   /** 子智能体控制台的选中项 */
   selectedSubagentId: string
-  /** 历史问题面板的视图 */
-  historyViewMode: 'list' | 'tree'
   /**
    * 消息流的「全部展开 / 全部折叠」下压值；null = 各块自己的状态说了算。
    * 存 null 而非 false：默认不该有任何强制，点过按钮才进入两态。
@@ -85,7 +83,6 @@ function defaults(): SessionUiState {
     sideTab: '',
     focusedRunId: '',
     selectedSubagentId: '',
-    historyViewMode: 'list',
     forceExpanded: null,
     proseOnly: false,
     planNotes: {},

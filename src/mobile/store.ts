@@ -80,6 +80,8 @@ export interface TabView {
   createdAt: number
   /** 最近活动时刻（ms；0 = 未知） */
   updatedAt: number
+  /** 项目标签（桌面端下发；空 = 未打标签） */
+  tags: string[]
 }
 
 interface Pending {
@@ -103,6 +105,7 @@ function toTabView(tab: RemoteTab): TabView {
     exitCode: null,
     createdAt: Number(tab.createdAt) || 0,
     updatedAt: Number(tab.updatedAt) || 0,
+    tags: Array.isArray(tab.tags) ? tab.tags.filter((tag) => typeof tag === 'string') : [],
   }
 }
 
@@ -650,6 +653,14 @@ class MobileRemote {
   /** 请求桌面端在指定项目目录下新建会话（进欢迎态，等用户发首条消息）。 */
   createSessionOnDesktop(cwd: string): void {
     this.transport?.requestSessionCreate(cwd)
+  }
+
+  /**
+   * 请求桌面端更新某项目的标签。桌面端写 projects store 后由索引轮询把
+   * 新标签推回来（2 秒内），手机端不需要本地乐观更新以外的状态。
+   */
+  updateProjectTagsOnDesktop(cwd: string, tags: string[]): void {
+    this.transport?.requestTagUpdate(cwd, tags)
   }
 
   /**

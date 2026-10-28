@@ -969,6 +969,9 @@ impl RemoteHub {
                         RelayToDesktop::SessionModel { session_id, selector } => self.emit_session_request(
                             serde_json::json!({ "t": "session_model", "sessionId": session_id, "selector": selector }),
                         ),
+                        RelayToDesktop::TagUpdate { cwd, tags } => self.emit_session_request(
+                            serde_json::json!({ "t": "tag_update", "cwd": cwd, "tags": tags }),
+                        ),
                         RelayToDesktop::SecurityLockout { reason, attempts } => {
                             self.on_lockout(&reason, attempts);
                         }

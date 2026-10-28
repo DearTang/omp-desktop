@@ -9,6 +9,36 @@ use std::path::Path;
 #[cfg(target_os = "windows")]
 const OMP_ENTRY_RELATIVE: &str = "node_modules\\@oh-my-pi\\pi-coding-agent\\dist\\cli.js";
 
+/// 安装脚本写进注册表的 PATH 覆盖（安装/修复完成后刷新一次）。
+///
+/// 不写进进程环境：Rust 的 `set_var` 在多线程下与其它线程读环境变量存在竞态
+/// （edition 2024 起直接标为不安全），而本进程是 Tauri 的多线程宿主。改成
+/// 逐子进程注入，与仓内既有的代理注入（`apply_proxy_env`）同一套路。
+static PATH_OVERRIDE: std::sync::LazyLock<std::sync::RwLock<Option<String>>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(None));
+
+/// 记住一份新的 PATH，供后续 omp 子进程使用（安装/修复后让新装的 omp 立刻可见）。
+pub fn set_path_override(path: Option<String>) {
+    match PATH_OVERRIDE.write() {
+        Ok(mut guard) => *guard = path,
+        // 锁中毒（某次写入时 panic）会让覆盖永久失效：记日志，否则用户看到的是
+        // 「装完了却还是找不到 omp」且毫无线索
+        Err(poisoned) => log::warn!("PATH 覆盖写入失败（锁中毒）：{poisoned}"),
+    }
+}
+
+/// 把记住的 PATH 覆盖注入子进程（没有覆盖时不动它）。
+pub fn apply_path_override(command: &mut Command) {
+    match PATH_OVERRIDE.read() {
+        Ok(guard) => {
+            if let Some(path) = guard.as_ref() {
+                command.env("PATH", path);
+            }
+        }
+        Err(poisoned) => log::warn!("PATH 覆盖读取失败（锁中毒）：{poisoned}"),
+    }
+}
+
 /// 绕开 `cmd /C` 与 npm shim 直启 omp 所需的两个真实路径
 #[cfg(target_os = "windows")]
 pub struct OmpLaunch {
@@ -18,10 +48,25 @@ pub struct OmpLaunch {
     pub entry: String,
 }
 
+/// 当前生效的 PATH（安装后刷新过的覆盖优先，否则用进程环境）。
+///
+/// 直启解析、where 查询都读它：安装完不刷新的话，新装的 omp 找不到。
+fn effective_path() -> Option<std::ffi::OsString> {
+    match PATH_OVERRIDE.read() {
+        Ok(guard) => {
+            if let Some(path) = guard.as_ref() {
+                return Some(std::ffi::OsString::from(path));
+            }
+        }
+        Err(poisoned) => log::warn!("PATH 覆盖读取失败（锁中毒）：{poisoned}"),
+    }
+    std::env::var_os("PATH")
+}
+
 /// PATH 各目录里 omp shim 所在目录，按 PATH 顺序去重
 #[cfg(target_os = "windows")]
 fn omp_install_dirs() -> Vec<String> {
-    let Some(path) = std::env::var_os("PATH") else {
+    let Some(path) = effective_path() else {
         return Vec::new();
     };
     let mut dirs: Vec<String> = Vec::new();
@@ -48,7 +93,7 @@ fn omp_install_dirs() -> Vec<String> {
 /// 在 PATH 上找可执行文件
 #[cfg(target_os = "windows")]
 fn find_on_path(exe: &str) -> Option<String> {
-    let path = std::env::var_os("PATH")?;
+    let path = effective_path()?;
     std::env::split_paths(&path)
         .map(|directory| directory.join(exe))
         .find(|candidate| candidate.is_file())
@@ -152,6 +197,7 @@ pub fn spawn_omp(args: &[&str], cwd: Option<&str>) -> Command {
             cmd.current_dir(dir);
         }
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        apply_path_override(&mut cmd);
         cmd
     }
     #[cfg(not(target_os = "windows"))]
@@ -161,15 +207,104 @@ pub fn spawn_omp(args: &[&str], cwd: Option<&str>) -> Command {
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
+        apply_path_override(&mut cmd);
         cmd
     }
 }
 
-#[cfg(all(test, target_os = "windows"))]
+/// 子进程输出解码：omp 自身与英文系统消息是 UTF-8/ASCII，但 cmd / where 等系统
+/// 工具在中文 Windows 上按 ANSI 代码页（GBK）输出，直接 lossy 会把
+/// 「'omp' 不是内部或外部命令」解成乱码——前端靠这些文案匹配「未安装」。
+/// 严格 UTF-8 优先，失败回落 GBK。
+/// shortcut: 繁中/日文系统（CP950/CP932）回落 GBK 仍可能错字，出现真实反馈再按 ACP 动态选表。
+#[cfg(target_os = "windows")]
+pub fn decode_child_output(bytes: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_string();
+    }
+    let (text, _, _) = encoding_rs::GBK.decode(bytes);
+    text.into_owned()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn decode_child_output(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(test)]
 mod tests {
-    use super::{omp_session_command_line, resolve_omp_direct_launch};
+    use super::{
+        apply_path_override, decode_child_output, effective_path, omp_session_command_line,
+        resolve_omp_direct_launch, set_path_override,
+    };
 
     #[test]
+    fn decodes_utf8_output_untouched() {
+        assert_eq!(decode_child_output("omp 18.1.20\n".as_bytes()), "omp 18.1.20\n");
+        // 合法 UTF-8 中文（omp 自身输出）不走 GBK 分支
+        assert_eq!(decode_child_output("错误：模型不存在".as_bytes()), "错误：模型不存在");
+    }
+
+    #[test]
+    fn decodes_gbk_cmd_message() {
+        // cmd 在中文 Windows 上的报错是 GBK 字节，lossy 会变乱码导致前端正则失配
+        let (gbk, _, _) = encoding_rs::GBK.encode("'omp' 不是内部或外部命令\r\n");
+        assert_eq!(
+            decode_child_output(gbk.as_ref()),
+            "'omp' 不是内部或外部命令\r\n"
+        );
+    }
+
+    #[test]
+    fn path_覆盖写入后_直启解析与子进程都用新_path() {
+        // 安装后 PATH 覆盖是「新装的 omp 立刻可见」的唯一通路：
+        // 覆盖必须被直启解析（effective_path）与子进程注入（apply_path_override）同时用到。
+        let before = effective_path();
+        let marker = "Z:\\omp-install-test\\bin";
+        set_path_override(Some(marker.to_string()));
+
+        assert_eq!(
+            effective_path().map(|p| p.to_string_lossy().to_string()),
+            Some(marker.to_string()),
+            "effective_path 应返回覆盖值"
+        );
+
+        let mut command = std::process::Command::new("cmd");
+        apply_path_override(&mut command);
+        let envs = command
+            .get_envs()
+            .filter_map(|(k, v)| {
+                let k = k.to_string_lossy().to_string();
+                let v = v.map(|v| v.to_string_lossy().to_string());
+                (k == "PATH").then_some(v)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            envs,
+            vec![Some(marker.to_string())],
+            "子进程应带上覆盖后的 PATH"
+        );
+
+        // 复原：这是进程级全局状态，不复原会污染后续用例
+        set_path_override(before.map(|p| p.to_string_lossy().to_string()));
+    }
+
+    #[test]
+    fn path_覆盖为_none时_子进程不注入_path() {
+        let before = effective_path();
+        set_path_override(None);
+        let mut command = std::process::Command::new("cmd");
+        apply_path_override(&mut command);
+        let has_path = command
+            .get_envs()
+            .any(|(k, _)| k.to_string_lossy() == "PATH");
+        assert!(!has_path, "没有覆盖时不该注入 PATH（让子进程继承进程环境）");
+
+        set_path_override(before.map(|p| p.to_string_lossy().to_string()));
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
     fn builds_quoted_session_command_line() {
         assert_eq!(
             omp_session_command_line(&["--mode", "rpc", "a b", "中文"]).unwrap(),
@@ -182,6 +317,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "windows")]
     fn rejects_command_line_control_chars() {
         assert!(omp_session_command_line(&["a\0b"]).is_err());
         assert!(omp_session_command_line(&["a\rb"]).is_err());
@@ -189,6 +325,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "windows")]
     fn resolves_direct_launch_on_this_machine() {
         // 本仓 CI/开发机都装了 omp；解析不出来只说明这台机器没装，不算失败。
         let Some(launch) = resolve_omp_direct_launch() else {

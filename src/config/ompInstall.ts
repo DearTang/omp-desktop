@@ -67,6 +67,26 @@ export const OMP_INSTALL_GUIDES: OmpChannelGuide[] = [
 
 export const OMP_DOC_URL = 'https://omp.sh'
 
+/**
+ * 一键安装 / 修复实际执行的命令（必须与 Rust 侧 omp_env::install_chain 逐字一致：
+ * 界面给用户手动复制的就是这些命令，两边不一致时用户照抄的会与实际执行的不同）。
+ */
+export const OMP_OFFICIAL_INSTALL_COMMAND = 'irm https://omp.sh/install.ps1 | iex'
+export const OMP_BUN_UPGRADE_SCRIPT_COMMAND = 'irm https://bun.sh/install.ps1 | iex'
+export const OMP_BUN_UPGRADE_NPM_COMMAND = 'npm install -g bun@latest'
+
+/**
+ * 「一键修复」升 bun 该用哪条命令。
+ *
+ * npm 全局安装的 bun 只能靠 npm 升（更新 npm prefix 下那份 bun.exe）；反过来
+ * 不成立——bun 全局安装的那份不在 npm prefix 里，npm 装到 prefix 打不中它。
+ * bun.sh 官方脚本会装到 ~/.bun/bin，而 PATH 上旧 bun 仍在前面（omp.cmd shim 是
+ * 「同目录有 bun.exe 就用它」），官方脚本的 Assert-BunVersion 读到的还是旧版本。
+ */
+export function bunUpgradeCommandOf(bunSource: string): string {
+  return bunSource === 'npm_global' ? OMP_BUN_UPGRADE_NPM_COMMAND : OMP_BUN_UPGRADE_SCRIPT_COMMAND
+}
+
 /** 平台展示顺序（设置页渠道下拉） */
 export const OMP_INSTALL_CHANNELS: OmpInstallChannel[] = ['script', 'brew', 'bun', 'npm', 'nix', 'mise']
 

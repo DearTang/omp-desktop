@@ -58,6 +58,11 @@ tokio-tungstenite = { version = "0.24", default-features = false, features = ["r
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 # 设备 id / 房间密钥等随机量
 rand = "0.8"
+# 子进程输出解码（omp_env / models / omp_config / agent）：中文 Windows 上
+# cmd / where 等系统工具按 ANSI 代码页（GBK）输出，直接 lossy 会把「'omp' 不是
+# 内部或外部命令」解成乱码，前端的未安装判定正则随之失配。纯 Rust（含
+# simdutf8 等三个小型传递依赖），无系统依赖。
+encoding_rs = "0.8"
 # ZCode Client Request Signing V4（zcode_signing.rs）：HKDF→HMAC 握手、AES-GCM
 # 解密签名私钥、Ed25519 业务签名、SHA-256 PoW。全部纯 Rust，与 rustls 栈兼容。
 sha2 = "0.10"

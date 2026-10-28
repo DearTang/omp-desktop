@@ -1236,6 +1236,17 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
     case 'delete_sessions':
       // 预览模式没有真实会话文件，模拟全部删除成功
       return Array.isArray(args.files) ? (args.files.length as T) : (0 as T)
+    case 'copy_session':
+      // 预览模式没有真实会话文件：返回一条与来源同形的副本元信息，侧栏据此多出一行
+      return {
+        id: 'mock-copy-0001',
+        title: '预览历史会话 A',
+        cwd: 'F:\\demo',
+        file: 'F:\\demo\\mock-copy-0001.jsonl',
+        timestamp: '2026-09-14T11:00:00Z',
+        modified: 1757903600,
+        size: 1024,
+      } as T
     case 'open_in_app':
       // 预览模式没有真实文件系统：调用方已做预览拦截，这里兜底静默成功
       return undefined as T
@@ -1411,6 +1422,19 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
         platform: 'windows',
         arch: 'x86_64',
         npmRegistry: 'https://registry.npmjs.org',
+        error: '',
+        runtimeError: '',
+        bunSource: 'standalone',
+      } as T
+    case 'install_omp':
+      return {
+        ok: true,
+        mode: 'install',
+        command: '（浏览器预览）irm https://omp.sh/install.ps1 | iex',
+        output: '（浏览器预览）已模拟一键安装',
+        exitCode: 0,
+        versionBefore: '',
+        versionAfter: '18.13.2',
         error: '',
       } as T
     case 'list_capabilities':

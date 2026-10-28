@@ -134,6 +134,8 @@ const memoryLabel = computed(() => t('omp.sessionMemoryInjectLabel'))
 const guardLabel = computed(() => t('omp.sessionGuardInjectLabel'))
 const settings = useOmpSettingsStore()
 const health = useOmpHealth()
+/** 会话失败的环境故障引导框只自动弹一次（每次应用生命周期），之后仅 toast 原因 */
+let envGuideShown = false
 const tasksStore = useOmpTasksStore()
 const projectsStore = useOmpProjectsStore()
 const terminalStore = useOmpTerminalStore()
@@ -1357,6 +1359,20 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
         }),
         { type: 'error' },
       )
+      return
+    }
+
+    // 环境故障（未装 / bun 过旧）：装好前重试必然继续失败，toast 原因并弹安装/
+    // 修复引导（与启动检测同一对话框）。每次应用生命周期只自动弹一次，之后只
+    // toast——连续开会话的用户不需要反复被打断（引导入口在「关于」常驻可再开）。
+    if (reason === 'omp-not-installed' || reason === 'runtime-outdated') {
+      toast(t(reason === 'omp-not-installed' ? 'omp.exitNotInstalled' : 'omp.exitRuntimeOutdated'), {
+        type: 'error',
+      })
+      if (!envGuideShown) {
+        envGuideShown = true
+        health.openGuide()
+      }
       return
     }
 

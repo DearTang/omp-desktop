@@ -31,6 +31,8 @@ export interface ProjectMeta {
   name?: string
   /** 有值 = 已归档（回收站中） */
   archivedAt?: number
+  /** 项目标签（无全局注册表：可用标签 = 各项目已用标签并集，全部移除即消失） */
+  tags?: string[]
 }
 
 export interface ArchivedSession {
@@ -44,8 +46,8 @@ export interface ArchivedSession {
 
 export const RECYCLE_RETENTION_OPTIONS = [7, 15, 30, 60] as const
 
-/** 侧栏视图：按项目分组（可拖动排序）/ 按时间线（全部会话按最近执行排序） */
-export type SidebarViewMode = 'project' | 'time'
+/** 侧栏视图：按项目分组（可拖动排序）/ 按时间线 / 按标签（标签 → 项目两级） */
+export type SidebarViewMode = 'project' | 'time' | 'tag'
 
 const DAY_MS = 86_400_000
 
@@ -115,6 +117,12 @@ export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
     projectOrder: [] as string[],
     /** 侧栏视图：按项目 / 按时间（持久化，默认按项目） */
     sidebarView: 'project' as SidebarViewMode,
+    /** 按标签视图：顶层标签顺序（含未标签哨兵键；拖拽重排后写入） */
+    tagOrder: [] as string[],
+    /** 按标签视图：每个标签下独立的项目顺序（key = 标签名或哨兵键） */
+    tagProjectOrder: {} as Record<string, string[]>,
+    /** 折叠的标签分组（标签名或哨兵键 → true） */
+    collapsedTags: {} as Record<string, true>,
     archivedSessions: [] as ArchivedSession[],
     recycleBinEnabled: true,
     recycleRetentionDays: 30,
@@ -132,6 +140,14 @@ export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
     /** 已归档会话列表（回收站展示，新→旧） */
     archivedSessionList(state): ArchivedSession[] {
       return [...state.archivedSessions].sort((a, b) => b.archivedAt - a.archivedAt)
+    },
+    /** 全部可用标签：各项目已用标签的并集，按名称排序（无全局注册表） */
+    allTags(state): string[] {
+      const tags = new Set<string>()
+      for (const meta of Object.values(state.projects)) {
+        for (const tag of meta.tags ?? []) tags.add(tag)
+      }
+      return [...tags].sort((a, b) => a.localeCompare(b))
     },
   },
   actions: {
@@ -185,6 +201,26 @@ export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
       else delete meta.name
     },
 
+    /** 项目标签（未设置 = 空数组） */
+    projectTagsOf(path: string): string[] {
+      return this.projects[path]?.tags ?? []
+    },
+
+    /** 写入项目标签：trim / 去重保序；空数组删键（最后一个项目移除后标签自然消失） */
+    setProjectTags(path: string, tags: string[]): void {
+      const meta = this.ensureMeta(path)
+      const seen = new Set<string>()
+      const cleaned = tags
+        .map((tag) => tag.trim())
+        .filter((tag) => {
+          if (!tag || seen.has(tag)) return false
+          seen.add(tag)
+          return true
+        })
+      if (cleaned.length) meta.tags = cleaned
+      else delete meta.tags
+    },
+
     /**
      * 项目路径过户（右键「修改文件夹路径」）：把按旧路径记账的全部状态改挂到新路径。
      * 会话记录本身不在这里改——扫描出口的别名表负责换算 cwd（见 workspace-aliases），
@@ -200,6 +236,12 @@ export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
         this.projects[to] = meta
       }
       this.projectOrder = this.projectOrder.map((path) => (path === from ? to : path))
+      this.tagProjectOrder = Object.fromEntries(
+        Object.entries(this.tagProjectOrder).map(([tag, order]) => [
+          tag,
+          order.map((path) => (path === from ? to : path)),
+        ]),
+      )
       if (this.collapsedGroups[from]) {
         const next = { ...this.collapsedGroups }
         delete next[from]
@@ -282,8 +324,28 @@ export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
       this.projectOrder = [...order]
     },
 
+    /** 按标签视图：顶层标签顺序写入（拖拽重排后调用；空数组 = 回到名称排序） */
+    setTagOrder(order: string[]): void {
+      this.tagOrder = [...order]
+    },
+
+    /** 按标签视图：某标签下项目顺序写入（同一项目在不同标签下顺序独立记忆） */
+    setTagProjectOrder(tag: string, order: string[]): void {
+      // 整份换新引用，动作里逐键改不会触发持久化与响应式
+      this.tagProjectOrder = { ...this.tagProjectOrder, [tag]: [...order] }
+    },
+
     setSidebarView(view: SidebarViewMode): void {
-      this.sidebarView = view === 'time' ? 'time' : 'project'
+      this.sidebarView = view
+    },
+
+    isTagCollapsed(tag: string): boolean {
+      return Boolean(this.collapsedTags[tag])
+    },
+
+    toggleTagCollapsed(tag: string): void {
+      if (this.collapsedTags[tag]) delete this.collapsedTags[tag]
+      else this.collapsedTags[tag] = true
     },
 
     /* ---------- 归档 / 恢复 ---------- */
@@ -321,6 +383,9 @@ export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
       this.ensureMeta(path).archivedAt = Date.now()
       // 归档后该项目不在侧栏出现，顺序表里留着只会是死键
       this.projectOrder = this.projectOrder.filter((cwd) => cwd !== path)
+      this.tagProjectOrder = Object.fromEntries(
+        Object.entries(this.tagProjectOrder).map(([tag, order]) => [tag, order.filter((cwd) => cwd !== path)]),
+      )
     },
 
     /**
