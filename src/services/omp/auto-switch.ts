@@ -27,6 +27,7 @@ import { useOmpTasksStore } from '@/stores/modules/omp-tasks'
 import { allSessions } from './session-registry'
 import { setSystemLineListener } from './transcript'
 import { snapshotDrained } from '@/utils/quota'
+import { selectorDisplayName } from '@/utils/provider-name'
 import type { QuotaSnapshot } from '@/api/omp/types'
 
 /** 限流/配额类错误特征（omp 会话流中以系统行形式出现） */
@@ -198,7 +199,13 @@ async function applyRule(
   }
   // 自动触发的提示在引擎里弹（用户不在看着设置页）；手动执行的结果由面板按统计细说
   if (trigger !== 'manual' && (touched > 0 || result.primaryChanged)) {
-    toast(i18n.global.t('omp.autoSwitched', { rule: rule.name, model: rule.toSelector }), { type: 'info' })
+    toast(
+      i18n.global.t('omp.autoSwitched', {
+        rule: rule.name,
+        model: selectorDisplayName(rule.toSelector, settings.providerAliasMap),
+      }),
+      { type: 'info' },
+    )
   }
   return result
 }

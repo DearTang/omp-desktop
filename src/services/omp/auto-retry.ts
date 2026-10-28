@@ -23,6 +23,9 @@ import { watch } from 'vue'
 import { i18n } from '@/languages'
 import { toast } from '@/components/MyUI'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
+import { selectorDisplayName } from '@/utils/provider-name'
+import { parseMaxTokensCeiling } from './error-explain'
+import { repairMaxTokens } from './max-tokens-repair'
 import { pushSystemLine } from './transcript'
 import type { OmpSession } from './rpc-client'
 
@@ -201,6 +204,36 @@ export function clampIntervalSeconds(value: number): number {
 }
 
 /**
+ * 失败报文是「max_tokens 超上限」时，按报文里的上界改写该模型的配置。
+ *
+ * 只做「改配置 + 告知」：**不重启会话、不自动重试**。理由（2026-10-28 实测）：
+ * 同一 omp 进程不会重读 models.yml，连 `set_model` 指向同一模型也不重读，
+ * 所以改完之后当前进程依然拿旧值、重试必然同样失败。要真正生效必须换进程，
+ * 而重启会打断用户当前对话，属于该由用户决定的事 —— 因此在系统行里说清
+ * 「新开 / 重开会话后生效」。
+ *
+ * 静默失败：这是失败处理路径上的增强，修不好不能影响原本的报错提示。
+ */
+async function maybeRepairMaxTokens(session: OmpSession, detail: string, selector: string): Promise<void> {
+  const ceiling = parseMaxTokensCeiling(detail)
+  if (ceiling === null) return
+  const outcome = await repairMaxTokens(selector, ceiling)
+  if (!outcome.repaired) return
+  // 供应商段换成展示名（alias 优先），与选择器、设置页卡片同一口径
+  const model = selectorDisplayName(outcome.selector, useOmpSettingsStore().providerAliasMap)
+  pushSystemLine(
+    session.state,
+    i18n.global.t('omp.maxTokensRepaired', {
+      model,
+      value: outcome.applied.toLocaleString('en-US'),
+    }),
+  )
+  toast(i18n.global.t('omp.maxTokensRepairedToast', { value: outcome.applied.toLocaleString('en-US') }), {
+    type: 'success',
+  })
+}
+
+/**
  * 回合结束事件入口（由 OmpSession.onTurnEnd 调用）。
  * 成功回合清空预算；失败回合按错误码与剩余次数安排一次重试。
  */
@@ -217,17 +250,26 @@ export function handleTurnEnd(session: OmpSession, failed: boolean): void {
 
   const settings = useOmpSettingsStore()
   ensureSettingsWatch()
-  if (!settings.autoRetryEnabled) {
-    clearTimer(state)
-    state.attempts = 0
-    state.handledFailureAt = 0
-    return
-  }
 
   const status = session.state.status
   // 同一失败只处理一次（omp 内部重试可能让同一次失败反复收尾）
   if (status.lastFailureAt > 0 && status.lastFailureAt === state.handledFailureAt) return
   state.handledFailureAt = status.lastFailureAt
+
+  // 「max_tokens 超上限」是可自动修的错误，与「自动重试」开关无关：它改的是
+  // 模型配置而不是重试行为，开关关着也必须修（开关默认关闭，挂在它后面等于
+  // 默认永不修复，而错误提示里已经写着「已尝试自动调低」）。
+  // 修复是异步的（要读写 models.yml），但这条路径不能变成 fire-and-forget ——
+  // 修完要告诉用户「新开/重开会话才生效」，否则他会以为已经自动恢复正常了。
+  void maybeRepairMaxTokens(session, status.lastErrorText, status.model).catch(() => undefined)
+
+  if (!settings.autoRetryEnabled) {
+    clearTimer(state)
+    state.attempts = 0
+    // 不清 handledFailureAt：它现在是「这条失败已处理过」的凭据，
+    // 清掉会让同一次失败的下一个 agent_end 再修一遍、再弹一次提示。
+    return
+  }
 
   const code = status.lastErrorStatus
   if (!shouldRetryCode(code, settings.retryErrorCodes)) return

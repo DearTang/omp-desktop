@@ -173,22 +173,116 @@ describe('侧栏：按标签视图与标签行', () => {
     wrapper.unmount()
   })
 
-  it('项目视图分组头下渲染标签行，铅笔打开标签弹窗', async () => {
+  it('项目子头点击折叠该项目下的会话，与按项目视图共用折叠状态', async () => {
+    seedTasks([
+      { id: 'a1', title: '会话 A1', cwd: 'F:\\projA', modified: 400 },
+      { id: 'a2', title: '会话 A2', cwd: 'F:\\projA', modified: 300 },
+      { id: 'b1', title: '会话 B1', cwd: 'F:\\projB', modified: 200 },
+    ])
+    const wrapper = await mountSidebar()
+    const projectsStore = useOmpProjectsStore()
+    projectsStore.setProjectTags('F:\\projA', ['工作'])
+    projectsStore.setProjectTags('F:\\projB', ['工作'])
+    projectsStore.setSidebarView('tag')
+    await flushPromises()
+
+    expect(wrapper.findAll('.wb-tag-project-body .wb-task')).toHaveLength(3)
+    await wrapper.findAll('.wb-tag-project-title')[0]!.trigger('click')
+    await flushPromises()
+    // 只有第一个项目（A）的行消失，B 不受影响
+    expect(wrapper.findAll('.wb-tag-project-body .wb-task')).toHaveLength(1)
+    expect(projectsStore.isGroupCollapsed('F:\\projA')).toBe(true)
+
+    await wrapper.findAll('.wb-tag-project-title')[0]!.trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('.wb-tag-project-body .wb-task')).toHaveLength(3)
+    wrapper.unmount()
+  })
+
+  it('按标签视图的工具行「全部收起」折叠所有标签组，再点恢复', async () => {
+    seedTasks([
+      { id: 'a1', title: '会话 A1', cwd: 'F:\\projA', modified: 400 },
+      { id: 'b1', title: '会话 B1', cwd: 'F:\\projB', modified: 200 },
+    ])
+    const wrapper = await mountSidebar()
+    const projectsStore = useOmpProjectsStore()
+    projectsStore.setProjectTags('F:\\projA', ['工作'])
+    projectsStore.setProjectTags('F:\\projB', ['紧急'])
+    projectsStore.setSidebarView('tag')
+    await flushPromises()
+
+    const foldAll = () =>
+      wrapper
+        .findAll('.wb-view .wb-tool-btn')
+        .find((node) => ['全部收起', '全部展开'].includes(node.attributes('aria-label') ?? ''))
+    expect(foldAll()?.attributes('aria-label')).toBe('全部收起')
+
+    await foldAll()!.trigger('click')
+    await flushPromises()
+    expect(projectsStore.isTagCollapsed('工作')).toBe(true)
+    expect(projectsStore.isTagCollapsed('紧急')).toBe(true)
+    expect(wrapper.findAll('.wb-tagview .wb-task')).toHaveLength(0)
+
+    await foldAll()!.trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('.wb-tagview .wb-task')).toHaveLength(2)
+    wrapper.unmount()
+  })
+
+  it('项目视图分组头下渲染标签行，组头铅笔打开标签弹窗', async () => {
     seedTasks([{ id: 'a', title: '会话 A', cwd: 'F:\\projA', modified: 300 }])
     const wrapper = await mountSidebar()
     const projectsStore = useOmpProjectsStore()
     projectsStore.setProjectTags('F:\\projA', ['工作'])
     await flushPromises()
 
+    // 无标签项目不渲染标签行（不留空行占高度）
+    projectsStore.setProjectTags('F:\\projA', [])
+    await flushPromises()
+    expect(wrapper.find('.wb-group-tags').exists()).toBe(false)
+
+    projectsStore.setProjectTags('F:\\projA', ['工作'])
+    await flushPromises()
     const row = wrapper.find('.wb-group-tags')
     expect(row.exists()).toBe(true)
     expect(row.text()).toContain('工作')
+    // 编辑入口在组头里，与 + 号同排，不在标签行内
+    expect(row.find('.wb-group-tags-edit').exists()).toBe(false)
+    expect(wrapper.find('.wb-group-head .wb-group-tags-edit').exists()).toBe(true)
 
     await wrapper.find('.wb-group-tags-edit').trigger('click')
     await flushPromises()
     // 弹窗按 v-if 挂载；标题走 i18n
     const dialog = document.querySelector('.el-dialog')
     expect(dialog?.textContent).toContain('项目标签')
+    wrapper.unmount()
+  })
+
+  it('标签弹窗载入项目已有标签，直接保存不丢标签', async () => {
+    seedTasks([{ id: 'a', title: '会话 A', cwd: 'F:\\projA', modified: 300 }])
+    const wrapper = await mountSidebar()
+    const projectsStore = useOmpProjectsStore()
+    projectsStore.setProjectTags('F:\\projA', ['个人项目', 'OMP'])
+    await flushPromises()
+
+    await wrapper.find('.wb-group-head .wb-group-tags-edit').trigger('click')
+    await flushPromises()
+
+    // 已选区必须带上项目原有标签：弹窗是 v-if 挂载，创建时 modelValue 已是 true，
+    // watcher 不加 immediate 就收不到那次变化，已选区恒为空、保存即覆盖原标签。
+    const selected = document.querySelector('.pt-section .pt-tags')
+    expect(selected?.textContent).toContain('个人项目')
+    expect(selected?.textContent).toContain('OMP')
+    // 已选的两个标签不应再出现在候选区
+    const candidates = [...document.querySelectorAll('.pt-candidate')].map((node) => node.textContent ?? '')
+    expect(candidates.join('|')).not.toContain('个人项目')
+
+    const saveButton = [...document.querySelectorAll('.el-dialog button')].find(
+      (node) => node.textContent?.trim() === '保存',
+    )
+    saveButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await flushPromises()
+    expect(projectsStore.projectTagsOf('F:\\projA')).toEqual(['个人项目', 'OMP'])
     wrapper.unmount()
   })
 })

@@ -25,6 +25,12 @@ const projectsStore = useOmpProjectsStore()
 const draft = ref<string[]>([])
 const query = ref('')
 
+/**
+ * 打开即载入该项目现有标签。
+ * 必须 immediate：侧栏用 v-if 挂载弹窗，组件创建时 modelValue 已经是 true，
+ * 非立即执行的 watcher 收不到「false → true」那一次变化，已选区会一直是空的，
+ * 保存时把项目原有标签整体覆盖掉。
+ */
 watch(
   () => props.modelValue,
   (open) => {
@@ -32,6 +38,7 @@ watch(
     draft.value = [...projectsStore.projectTagsOf(props.projectPath)]
     query.value = ''
   },
+  { immediate: true },
 )
 
 const trimmedQuery = computed(() => query.value.trim())

@@ -26,6 +26,7 @@ import { MyCascadeMenu, MyEmpty, MyIcon, MyInput, MyPopover } from '@/components
 import type { MyCascadeMenuItem, MyCascadeMenuSelectPayload } from '@/components/MyUI'
 import type { OmpModelInfo } from '@/api/omp/types'
 import { modelCaps, type ModelCap } from '@/services/omp/model-caps'
+import { providerDisplayName, selectorDisplayName } from '@/utils/provider-name'
 import { providerIdOrder } from '@/views/settings/components/models-order'
 import { useLocale } from '@/composables/useLocale'
 
@@ -75,9 +76,9 @@ const searchRef = ref<InstanceType<typeof MyInput> | null>(null)
 /** 内层 flyout 固定 200（够显示 model id + 能力标签），不再按最长供应商名硬撑 */
 const PANEL_WIDTH = 200
 
-/** provider id → 别名（缺省 = id） */
+/** provider id → 展示名（alias 优先，其次品牌名，最后 id；口径见 utils/provider-name.ts） */
 function providerLabelOf(provider: string): string {
-  return props.providerAliases?.[provider] || provider
+  return providerDisplayName(provider, props.providerAliases)
 }
 
 /** 选择器 → 模型（models 里 provider 可能缺失，两种写法都认） */
@@ -85,7 +86,12 @@ function selectorOf(model: OmpModelInfo): string {
   return model.provider ? `${model.provider}/${model.id}` : model.id
 }
 
-/** 触发按钮上的模型显示名：`供应商/模型名`（同名模型跨供应商时能看出是哪家） */
+/**
+ * 触发按钮上的模型显示名：`供应商/模型名`（同名模型跨供应商时能看出是哪家）。
+ *
+ * 供应商段用展示名（alias 优先），与下拉一级、设置页卡片一致——
+ * 之前这里用 provider id，级联一级用 alias，同一家两个名字。
+ */
 const displayLabel = computed(() => {
   const selector = props.modelValue
   if (!selector) return ''
@@ -94,9 +100,11 @@ const displayLabel = computed(() => {
   if (friendly) {
     // 友好名不含供应商前缀时补上（选择器是 `provider/id`）
     const provider = selector.includes('/') ? selector.slice(0, selector.indexOf('/')) : ''
-    return provider && !friendly.includes('/') ? `${provider}/${friendly}` : friendly
+    if (!provider || friendly.includes('/')) return friendly
+    const name = providerLabelOf(provider)
+    return name ? `${name}/${friendly}` : friendly
   }
-  return selector
+  return selectorDisplayName(selector, props.providerAliases)
 })
 
 const groups = computed(() => {
@@ -149,7 +157,7 @@ const POPOVER_WIDTH = computed(() => {
   const providers = groups.value
   if (providers.length === 0) return 200
   const maxName = Math.max(
-    ...providers.map((group) => (providerLabelOf(group.provider) ?? group.provider).length),
+    ...providers.map((group) => providerLabelOf(group.provider).length),
   )
   // 经验值：每字 ~8px + 32 padding + 32 徽标位 + 16 安全边
   return Math.max(180, Math.min(420, maxName * 8 + 112))
@@ -174,14 +182,14 @@ const capsBySelector = computed(() => {
   return map
 })
 
-/** 搜索命中：跨供应商平铺（命中 id / 名称 / 供应商名） */
+/** 搜索命中：跨供应商平铺（命中 id / 名称 / 供应商 id / 供应商展示名） */
 const matches = computed(() => {
   const key = keyword.value.trim().toLowerCase()
   if (!key) return []
   const hits: Array<OmpModelInfo & { selector: string }> = []
   for (const group of groups.value) {
     for (const model of group.models) {
-      const haystack = `${model.id} ${model.name ?? ''} ${group.provider}`.toLowerCase()
+      const haystack = `${model.id} ${model.name ?? ''} ${group.provider} ${providerLabelOf(group.provider)}`.toLowerCase()
       if (haystack.includes(key)) hits.push(model)
     }
   }
@@ -358,6 +366,8 @@ function manage(): void {
               @click="pick(model.selector)"
             >
               <span class="picker-row-label">
+                <!-- 平铺态跨供应商：行首标出是哪一家，否则同名模型分不清 -->
+                <span v-if="model.provider" class="picker-row-provider">{{ providerLabelOf(model.provider) }}</span>
                 {{ modelNameOf(model) }}
                 <span v-if="modelDescOf(model)" class="picker-row-desc">{{ modelDescOf(model) }}</span>
               </span>
@@ -527,6 +537,15 @@ function manage(): void {
   overflow: hidden;
   color: var(--text-tertiary);
   font-size: 10px;
+  text-overflow: ellipsis;
+}
+
+/* 平铺搜索态的供应商标记：淡色前缀，与级联一级的供应商名同一口径 */
+.picker-row-provider {
+  flex-shrink: 0;
+  max-width: 45%;
+  overflow: hidden;
+  color: var(--text-tertiary);
   text-overflow: ellipsis;
 }
 

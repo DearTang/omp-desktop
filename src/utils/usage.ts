@@ -8,7 +8,7 @@
  * - 本模块不依赖 i18n / Pinia，便于单测覆盖。
  */
 import type { UsageBucket } from '@/api/omp/types'
-import { OMP_PROVIDER_PRESETS } from '@/config/ompProviders'
+import { providerDisplayName } from '@/utils/provider-name'
 import { createChartPalette } from '@/styles/chart-palette'
 
 /** 一组 token 用量（`UsageBucket` 的可累加子集，含派生指标） */
@@ -141,34 +141,6 @@ function isUnknown(value: string): boolean {
   return trimmed === '' || trimmed.toLowerCase() === 'unknown'
 }
 
-/** 供应商 id → 展示名（品牌专有名词，不翻译；未知返回原始 id / 空串） */
-export function providerLabel(provider: string): string {
-  const id = provider.trim()
-  if (isUnknown(id)) return ''
-  const preset = OMP_PROVIDER_PRESETS.find((item) => item.id === id)
-  if (preset) return preset.name
-  // 常见 omp 内置 / 派生 provider（预设目录里没有的补一张表）
-  const derived: Record<string, string> = {
-    'zhipu-coding-plan': '智谱 GLM Coding Plan',
-    'zhipu-anthropic': '智谱 GLM',
-    'anthropic-oauth': 'Anthropic Claude',
-    'openai-codex': 'OpenAI Codex',
-    'openai-responses': 'OpenAI',
-    'google-vertex': 'Google Vertex AI',
-    'amazon-bedrock': 'Amazon Bedrock',
-    'github-copilot': 'GitHub Copilot',
-    'opencode-zen': 'OpenCode Zen',
-    'azure-openai': 'Azure OpenAI',
-    'kimi': 'Kimi（月之暗面）',
-    'qwen': '阿里云百炼（通义千问）',
-  }
-  if (derived[id]) return derived[id]
-  // 前缀归属：zhipu-coding-plan → zhipu，deepseek-v3 → deepseek
-  const prefixed = OMP_PROVIDER_PRESETS.find((item) => id.startsWith(item.id))
-  if (prefixed) return prefixed.name
-  return id
-}
-
 /** 项目路径 → 目录名（`F:\a\b` → `b`；根目录保留盘符） */
 export function projectLabel(project: string): string {
   const trimmed = project.trim()
@@ -188,8 +160,9 @@ export function cacheHitRate(tokens: UsageTokens): number {
  * 透视到指定维度，按总量降序。
  * 未知取值统一落到 `unknownLabel`；项目行附完整路径作为 hint。
  *
- * `labelOverrides`：外部给定的展示名（供应商场景用 models.yml 里的 alias）。
- * 命中的 id 用外部名字，其余照常走各自的命名规则——外部表只覆盖它知道的。
+ * `labelOverrides`：供应商 id → 展示名（models.yml 里的 alias）。
+ * 供应商维度统一走 `utils/provider-name.ts` 的口径：alias 优先，其次品牌名，
+ * 最后原始 id——与模型选择器、设置页卡片完全一致。
  */
 export function pivot(
   buckets: UsageBucket[],
@@ -214,12 +187,11 @@ export function pivot(
       key,
       label: key === ''
         ? unknownLabel
-        : labelOverrides?.[key]?.trim() ||
-          (dimension === 'provider'
-            ? (providerLabel(key) || key)
-            : dimension === 'project'
-              ? (projectLabel(key) || key)
-              : key),
+        : dimension === 'provider'
+          ? providerDisplayName(key, labelOverrides)
+          : dimension === 'project'
+            ? (projectLabel(key) || key)
+            : key,
       hint: dimension === 'project' ? key : '',
       tokens,
       percent: total > 0 ? (tokens.total / total) * 100 : 0,

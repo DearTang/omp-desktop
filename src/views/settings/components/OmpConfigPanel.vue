@@ -17,6 +17,7 @@ import { isTauriRuntime } from '@/api/omp/bridge'
 import type { OmpConfigPatch, OmpConfigSnapshot } from '@/api/omp/types'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { filterDisabledSelectors } from '@/config/ompProviders'
+import { selectorDisplayName } from '@/utils/provider-name'
 import { useOmpTerminalStore } from '@/stores/modules/omp-terminal'
 import OmpConfigBrowser from './OmpConfigBrowser.vue'
 import {
@@ -149,6 +150,20 @@ async function fetchModelSelectors() {
     modelSelectors.value = []
   }
 }
+
+/**
+ * 下拉里的展示文本：供应商段换成展示名（models.yml 的 alias 优先），
+ * 与模型选择器、用量统计一致。**写入配置的值仍是原样的选择器**——
+ * 改的只是界面上怎么念它。
+ */
+const modelSelectorLabels = computed<Record<string, string>>(() => {
+  const aliases = settings.providerAliasMap
+  const map: Record<string, string> = {}
+  for (const selector of modelSelectors.value) {
+    map[selector] = selectorDisplayName(selector, aliases)
+  }
+  return map
+})
 
 function addRole() {
   const unused = OMP_MODEL_ROLES.find((role) => !usedRoles.value.has(role))
@@ -328,7 +343,12 @@ function runConfigList() {
           default-first-option
           :placeholder="t('omp.configModelPlaceholder')"
         >
-          <el-option v-for="selector in modelSelectors" :key="selector" :label="selector" :value="selector" />
+          <el-option
+            v-for="selector in modelSelectors"
+            :key="selector"
+            :label="modelSelectorLabels[selector] || selector"
+            :value="selector"
+          />
         </el-select>
         <el-button size="small" text type="danger" @click="removeRole(index)">{{ t('omp.remove') }}</el-button>
       </div>

@@ -421,6 +421,21 @@ export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
       return map
     },
     /**
+     * provider id → 展示名（models.yml 里的 alias）。
+     *
+     * 全应用唯一的供应商命名来源：模型选择器、触发按钮、用量统计、设置页卡片
+     * 都用它，界面上的名字因此不会再一处别名一处 id。
+     * alias 缺省补 id（Rust 落盘时已补过），同名项也照收——
+     * 展示口径见 `utils/provider-name.ts`（alias 命中就不再走品牌名）。
+     */
+    providerAliasMap(state): Record<string, string> {
+      const map: Record<string, string> = {}
+      for (const provider of state.providers) {
+        if (provider.id) map[provider.id] = provider.alias?.trim() || provider.id
+      }
+      return map
+    },
+    /**
      * 禁用记忆时的工具排除清单。
      *
      * 语义是「关掉记忆子系统」：Rust 端据此给会话 overlay 写

@@ -276,7 +276,7 @@ ToolsPanel / MarketplaceSourcesDialog / PluginDetailDialog / PluginsPanel）
 - **Git 面板**（`GitPanel` / `GitDiffView` / `GitCommitGraph`）、
   **终端**（`TerminalDock` / `TerminalView` / `TerminalRunPanel`）。
 - **弹窗族**：`AboutDialog`、`SessionStatsDialog`、`ScheduleManagerDialog`、
-  `QueueEditDialog`、`RecycleBinDrawer`（抽屉）、`GoalChip`（目标设定）。
+  `QueueEditDialog`、`RecycleBinDialog`（回收站，类型筛选 + 名称搜索）、`GoalChip`（目标设定）。
 
 ### 4.3 设置中心（`src/views/settings/index.vue`，19 个 section）
 

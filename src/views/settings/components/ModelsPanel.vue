@@ -51,6 +51,7 @@ import type {
   } from '@/api/omp/types'
 import type { ZaiSite } from '@/composables/useZaiOauth'
 import { formatTokenCount } from '@/utils/format'
+import { providerDisplayName, selectorDisplayName } from '@/utils/provider-name'
 import {
   DEFAULT_CONTEXT_WINDOW,
   OMP_PROVIDER_PRESETS,
@@ -58,10 +59,12 @@ import {
   applyZcodeChannel,
   canonicalizeMinimaxForSave,
   canonicalizePlanForSave,
+  clampOutputTokens,
   filterDisabledModels,
   isProxyPlanBaseUrl,
   mergePresetModels,
   minimaxChannelOf,
+  outputTokensOutOfRange,
   presetModelToCustom,
   presetToProvider,
   supportsMinimaxChannel,
@@ -223,14 +226,8 @@ const compactTargets = computed(() => {
   return filterDisabledModels([...merged.values()], disabled)
 })
 
-/** 供应商展示名：列表用别名，弹窗里跟列表保持一致 */
-const compactProviderLabels = computed(() => {
-  const labels: Record<string, string> = {}
-  for (const provider of settings.providers) {
-    if (provider.id) labels[provider.id] = provider.alias?.trim() || provider.id
-  }
-  return labels
-})
+/** 供应商展示名：列表用别名，弹窗里跟列表保持一致（与模型选择器同一张表） */
+const compactProviderLabels = computed<Record<string, string>>(() => settings.providerAliasMap)
 
 function openCompactDialog(): void {
   compactOpen.value = true
@@ -296,7 +293,7 @@ function starPath(providerId: string): string {
 /** 星星的可访问名称：带上供应商名，多个按钮才区分得开 */
 function primaryActionLabel(entry: ProviderEntry): string {
   const action = isPrimaryQuotaProvider(entry.id) ? t('omp.quotaPrimaryIsDefault') : t('omp.quotaPrimarySet')
-  return `${action}: ${entry.alias || entry.id}`
+  return `${action}: ${entry.alias}`
 }
 
 /**
@@ -308,12 +305,12 @@ function quotaActionLabel(entry: ProviderEntry): string {
   // 名称只报「这家是谁」+「是否已接入配额查询」；未接入时不说「未开启」，
   // 因为按钮点开就是配置入口，说成否定状态会让读屏用户以为是禁用项。
   const state = quotaEnabled(entry.id) ? t('omp.quotaOnBadge') : t('omp.quotaQuery')
-  return `${entry.alias || entry.id}：${state}`
+  return `${entry.alias}：${state}`
 }
 
 /** 量杯按钮的悬停提示：下一步动作（打开这家供应商的配额管理对话框） */
 function quotaActionHint(entry: ProviderEntry): string {
-  return `${t('omp.quotaQuery')}: ${entry.alias || entry.id}`
+  return `${t('omp.quotaQuery')}: ${entry.alias}`
 }
 
 /**
@@ -334,7 +331,7 @@ function setPrimaryQuotaProvider(entry: ProviderEntry): void {
   if (settings.defaultQuotaProvider === entry.id) return
   settings.setDefaultQuotaProvider(entry.id)
   quotaStore.broadcast()
-  toast(t('omp.quotaPrimaryDone', { name: entry.alias || entry.id }), { type: 'success' })
+  toast(t('omp.quotaPrimaryDone', { name: entry.alias }), { type: 'success' })
 }
 
 /** 打开配置：已配过就带出已有配置，没配过给一条空壳（凭据默认沿用该供应商自己的 Key） */
@@ -715,7 +712,7 @@ interface ProviderEntry {
   key: string
   kind: 'custom' | 'omp'
   id: string
-  /** 别名（缺省 = id，老配置兼容由 Rust 加载端兜底，前端展示再二次兜底） */
+  /** 展示名（models.yml 的 alias 优先，其次品牌名，最后 id；口径见 utils/provider-name.ts） */
   alias: string
   baseUrl: string
   api: string
@@ -736,7 +733,7 @@ function providerActive(entry: ProviderEntry): boolean {
 /** 图标按钮只显示垃圾桶时，用供应商名称补足可访问名称，避免多个删除按钮同名。 */
 function providerActionLabel(entry: ProviderEntry): string {
   const action = entry.kind === 'custom' ? t('omp.providerDelete') : t('omp.providerRemoveLocal')
-  return `${action}: ${entry.alias || entry.id}`
+  return `${action}: ${entry.alias}`
 }
 
 /**
@@ -747,13 +744,13 @@ function providerActionLabel(entry: ProviderEntry): string {
  */
 function providerToggleLabel(entry: ProviderEntry): string {
   const state = entry.disabled ? t('omp.providerDisabledBadge') : t('omp.providerEnabledBadge')
-  return `${entry.alias || entry.id}：${state}`
+  return `${entry.alias}：${state}`
 }
 
 /** 悬停提示：下一步动作 */
 function providerToggleHint(entry: ProviderEntry): string {
   const action = entry.disabled ? t('omp.providerEnable') : t('omp.providerDisable')
-  return `${action}: ${entry.alias || entry.id}`
+  return `${action}: ${entry.alias}`
 }
 
 /**
@@ -767,7 +764,7 @@ function toggleProvider(entry: ProviderEntry): void {
   // 电源按钮是「切换」：当前是启用的（disabled=false），点一下就变成禁用。
   const enabled = entry.disabled
   settings.setProviderEnabled(entry.id, enabled)
-  const name = entry.alias || entry.id
+  const name = entry.alias
   toast(enabled ? t('omp.providerEnabled', { name }) : t('omp.providerDisabled', { name }), { type: 'info' })
 }
 
@@ -781,7 +778,7 @@ const allEntries = computed<ProviderEntry[]>(() => {
       key: providerKey('custom', provider.id),
       kind: 'custom',
       id: provider.id,
-      alias: provider.alias || provider.id,
+      alias: providerDisplayName(provider.id, settings.providerAliasMap),
       baseUrl: provider.baseUrl,
       api: provider.api,
       modelCount: provider.models.length + builtin.length,
@@ -795,7 +792,9 @@ const allEntries = computed<ProviderEntry[]>(() => {
     key: providerKey('omp', provider.id),
     kind: 'omp',
     id: provider.id,
-    alias: provider.id,                       // 内置供应商没有 alias 概念，直接用 id
+    // 内置供应商没有 models.yml 的 alias：用品牌名（`openRouter` → `OpenRouter`），
+    // 与模型选择器一级、用量统计同一口径
+    alias: providerDisplayName(provider.id, settings.providerAliasMap),
     baseUrl: '',
     api: '',
     modelCount: provider.models.length,
@@ -888,7 +887,7 @@ async function removeEntry(entry: ProviderEntry): Promise<void> {
   }
   const confirmed = await confirmDialog({
     title: t('omp.providerRemoveLocal'),
-    message: t('omp.providerRemoveLocalConfirm', { name: entry.id }),
+    message: t('omp.providerRemoveLocalConfirm', { name: entry.alias }),
     type: 'warning',
   })
   if (!confirmed) return
@@ -897,7 +896,7 @@ async function removeEntry(entry: ProviderEntry): Promise<void> {
     selection.value = { kind: 'custom', id: '' }
     resetDraft()
   }
-  toast(t('omp.providerHidden', { name: entry.id }), { type: 'info' })
+  toast(t('omp.providerHidden', { name: entry.alias }), { type: 'info' })
 }
 
 /** 恢复展示被本地移除的供应商 */
@@ -935,15 +934,22 @@ function convertToCustom(providerId: string): void {
   selection.value = { kind: 'custom', id: '' }
   // 转出的内容还没写进 models.yml：基准留空，脏标记如实反映「有待保存的改动」
   markBaseline(blankProvider())
-  toast(t('omp.providerConverted', { name: providerId, n: models.length }), { type: 'info' })
+  toast(t('omp.providerConverted', { name: providerDisplayName(providerId, settings.providerAliasMap), n: models.length }), { type: 'info' })
 }
 
 const selectedCustom = computed(() => settings.providers.find((item) => item.id === selection.value.id) ?? null)
 const selectedOmp = computed(() => ompProviders.value.find((item) => item.id === selection.value.id) ?? null)
-const activeProviderLabel = computed(() => {
+/** 当前选中供应商的 **id**（拼选择器、查模型档案用——不是展示名） */
+const activeProviderId = computed(() => {
   if (selection.value.kind === 'custom') return selectedCustom.value?.id ?? ''
   return selectedOmp.value?.id ?? ''
 })
+/** 当前选中供应商的**展示名**（详情标题、提示文案用） */
+const activeProviderName = computed(() =>
+  activeProviderId.value
+    ? providerDisplayName(activeProviderId.value, settings.providerAliasMap)
+    : '',
+)
 
 const selectorOf = (providerId: string, modelId: string) => `${providerId}/${modelId}`
 
@@ -981,7 +987,7 @@ function rowProfile(row: DraftModelRow): ModelProfile {
       tools: true,
     }
   }
-  return profileOf(activeProviderLabel.value, row.id)
+  return profileOf(activeProviderId.value, row.id)
 }
 
 function isActive(providerId: string, modelId: string): boolean {
@@ -991,7 +997,7 @@ function isActive(providerId: string, modelId: string): boolean {
 function setActive(providerId: string, modelId: string, profile?: Partial<ModelProfile>): void {
   if (profile) settings.setModelProfile(selectorOf(providerId, modelId), { modelId, ...profile })
   settings.setActiveSelector(selectorOf(providerId, modelId))
-  toast(t('omp.defaultModelSet', { model: selectorOf(providerId, modelId) }), { type: 'success' })
+  toast(t('omp.defaultModelSet', { model: selectorDisplayName(selectorOf(providerId, modelId), settings.providerAliasMap) }), { type: 'success' })
 }
 
 /* ---------- 模型编辑对话框（全字段：id / 名称 / 上下文 / 最大输出 / 能力 / 设为默认） ---------- */
@@ -1057,7 +1063,7 @@ function thinkingSpecForModelId(modelId: string): OmpThinkingSpec | undefined {
 
 /** 目录行对应的 selector（内置供应商的 provider id 就是它的 id） */
 function catalogSelector(row: OmpCatalogModel): string {
-  const provider = row.provider || activeProviderLabel.value
+  const provider = row.provider || activeProviderId.value
   return provider ? `${provider}/${row.id}` : row.id
 }
 
@@ -1098,7 +1104,7 @@ function openModelEdit(index: number): void {
     reasoning: profile.reasoning,
     images: profile.images,
     tools: profile.tools,
-    setDefault: isActive(activeProviderLabel.value, row.id),
+    setDefault: isActive(activeProviderId.value, row.id),
     thinkingLevel: profile.thinkingLevel ?? '',
   }
 }
@@ -1118,14 +1124,25 @@ function saveModelEdit(): void {
   row.alias = row.alias?.trim() || id
   row.name = form.name.trim()
   row.contextWindow = form.contextWindow > 0 ? form.contextWindow : DEFAULT_CONTEXT_WINDOW
+  // 越界值不拦（用户有权试），但要当场说清后果：omp 会原样发 max_tokens，
+  // 上游直接 400，且失败发生在每次请求上、与对话长短无关。
+  if (outputTokensOutOfRange(form.maxTokens, row.contextWindow)) {
+    toast(
+      t('omp.modelMaxOutputOutOfRange', {
+        value: formatTokenCount(form.maxTokens),
+        limit: formatTokenCount(clampOutputTokens(form.maxTokens, row.contextWindow)),
+      }),
+      { type: 'warning' },
+    )
+  }
   row.maxTokens = form.maxTokens
   row.reasoning = form.reasoning
   row.input = form.images ? ['text', 'image'] : ['text']
   row.supportsTools = form.tools
   // 归属供应商要取「即将落盘的那个 id」：新建供应商时 selection.id 还是空串，
-  // activeProviderLabel 会返回 ''，setActive('', id) 会把 selector 写成 `/<model>`，
+  // activeProviderId 会返回 ''，setActive('', id) 会把 selector 写成 `/<model>`，
   // 之后所有新会话都带着这个畸形 selector 启动。
-  const ownerId = draft.value.id.trim() || activeProviderLabel.value
+  const ownerId = draft.value.id.trim() || activeProviderId.value
   // 默认思考强度是桌面端偏好（存 modelProfiles，不写 models.yml）：
   // 编辑时模型 id 可能被改，档案按新 id 落，旧 id 的档案留给 removeProvider/清空逻辑。
   // 留空 / 取消勾选「推理」时写 undefined：JSON 序列化会丢掉该键，回到「跟随 omp 最高档」。
@@ -1377,7 +1394,7 @@ async function removeProvider(id: string) {
   }
   const confirmed = await confirmDialog({
     title: t('omp.providerDelete'),
-    message: t('omp.providerDeleteConfirm', { name: id }),
+    message: t('omp.providerDeleteConfirm', { name: providerDisplayName(id, settings.providerAliasMap) }),
     type: 'warning',
   })
   if (!confirmed) return
@@ -1454,10 +1471,16 @@ async function metadataFor(ids: string[]): Promise<Map<string, ModelMetadataEntr
 function modelFromMetadata(id: string, entry?: ModelMetadataEntry): OmpCustomModel {
   const base = presetModelToCustom({ id })
   if (!entry) return base
+  const contextWindow = entry.contextLength && entry.contextLength > 0 ? entry.contextLength : base.contextWindow
+  const outputLength = entry.outputLength && entry.outputLength > 0 ? entry.outputLength : base.maxTokens
   return {
     ...base,
-    contextWindow: entry.contextLength && entry.contextLength > 0 ? entry.contextLength : base.contextWindow,
-    maxTokens: entry.outputLength && entry.outputLength > 0 ? entry.outputLength : base.maxTokens,
+    contextWindow,
+    // OpenRouter 的 `top_provider.max_completion_tokens` 描述的是**它自己路由的上游**；
+    // 用户填的 baseUrl 可能是另一家网关，上限未必一致。照抄会把越界值写进
+    // models.yml，之后每次请求都吃上游 400（实测 `Invalid max_tokens value …
+    // [1, 393216]`），所以按上下文窗口与目录声明双向收敛。
+    maxTokens: clampOutputTokens(outputLength, contextWindow, entry.outputLength),
     reasoning: entry.reasoning ?? base.reasoning,
     input: entry.images ? ['text', 'image'] : base.input,
   }
@@ -1660,7 +1683,10 @@ async function enrichDraftModels(): Promise<void> {
       const needsContext = !model.maxTokens || model.contextWindow === DEFAULT_CONTEXT_WINDOW
       if (!needsContext) continue
       if (entry.contextLength && entry.contextLength > 0) model.contextWindow = entry.contextLength
-      if (entry.outputLength && entry.outputLength > 0) model.maxTokens = entry.outputLength
+      // 与 modelFromMetadata 同一条收敛：目录值只当参考上界，不能越过上下文窗口
+      if (entry.outputLength && entry.outputLength > 0) {
+        model.maxTokens = clampOutputTokens(entry.outputLength, model.contextWindow, entry.outputLength)
+      }
       model.reasoning = entry.reasoning ?? model.reasoning
       if (entry.images) model.input = ['text', 'image']
       filled += 1
@@ -1801,7 +1827,7 @@ onBeforeRouteLeave(async () => {
           size="small"
           :disabled="!selection.id"
           :title="t('omp.quotaQuery')"
-          @click="openQuotaDialog(selection.id, activeProviderLabel || selection.id)"
+          @click="openQuotaDialog(selection.id, activeProviderName || selection.id)"
         >
           <template #prefix><MyIcon name="Odometer" /></template>
           {{ t('omp.quotaQuery') }}
@@ -1862,7 +1888,7 @@ onBeforeRouteLeave(async () => {
                 type="button"
                 class="provider-card-main"
                 :aria-current="providerActive(entry) ? 'true' : undefined"
-                :aria-label="entry.alias || entry.id"
+                :aria-label="entry.alias"
                 @click.stop="selectProvider(entry.kind, entry.id)"
               >
                 <span class="pc-head">
@@ -1920,7 +1946,7 @@ onBeforeRouteLeave(async () => {
                   :class="{ 'is-on': quotaEnabled(entry.id) }"
                   :aria-label="quotaActionLabel(entry)"
                   :title="quotaActionHint(entry)"
-                  @click.stop="openQuotaDialog(entry.id, entry.alias || entry.id)"
+                  @click.stop="openQuotaDialog(entry.id, entry.alias)"
                 >
                   <MyIcon name="MeasureCup" :size="16" decorative />
                 </button>
@@ -1979,7 +2005,7 @@ onBeforeRouteLeave(async () => {
 
         <template v-else>
           <header class="detail-head">
-            <span class="detail-title">{{ activeProviderLabel || t('omp.providerAdd') }}</span>
+            <span class="detail-title">{{ activeProviderName || t('omp.providerAdd') }}</span>
             <el-tag size="small" effect="plain" type="info">
               {{ selection.kind === 'custom' ? t('omp.customProviders') : t('omp.ompModels') }}
             </el-tag>
@@ -2006,15 +2032,15 @@ onBeforeRouteLeave(async () => {
             </MyButton>
             <!-- 内置供应商：omp 目录只读 → 转为自定义后可自由增删改模型 -->
             <MyButton
-              v-if="selection.kind === 'omp' && activeProviderLabel"
+              v-if="selection.kind === 'omp' && activeProviderId"
               variant="secondary"
               size="small"
-              @click="convertToCustom(activeProviderLabel)"
+              @click="convertToCustom(activeProviderId)"
             >
               <template #prefix><MyIcon name="Swap" /></template>
               {{ t('omp.providerConvert') }}
             </MyButton>
-            <el-button v-if="selection.kind === 'custom' && activeProviderLabel" size="small" text type="danger" @click="removeProvider(activeProviderLabel)">
+            <el-button v-if="selection.kind === 'custom' && activeProviderId" size="small" text type="danger" @click="removeProvider(activeProviderId)">
               {{ t('omp.remove') }}
             </el-button>
           </header>
@@ -2350,7 +2376,12 @@ onBeforeRouteLeave(async () => {
 
             <el-table-column :label="t('omp.modelMaxOutput')" width="130">
               <template #default="{ row }">
-                <span>{{ row.maxTokens ? formatTokenCount(row.maxTokens) : '—' }}</span>
+                <span v-if="!row.maxTokens">—</span>
+                <!-- 越界值悬停说明后果：omp 原样发出，上游 400 -->
+                <el-tooltip v-else-if="outputTokensOutOfRange(row.maxTokens, row.contextWindow)" :content="t('omp.modelMaxOutputOversize')" placement="top">
+                  <span class="model-oversize">{{ formatTokenCount(row.maxTokens) }}</span>
+                </el-tooltip>
+                <span v-else>{{ formatTokenCount(row.maxTokens) }}</span>
               </template>
             </el-table-column>
 
@@ -3703,6 +3734,13 @@ onBeforeRouteLeave(async () => {
   font-family: $font-mono;
   font-size: $fs-xs;
   color: var(--text-secondary);
+}
+
+/* 越界输出上限：只做提示不拦截，颜色提示「这个值会被上游拒」 */
+.model-oversize {
+  color: var(--warning, #e6a23c);
+  text-decoration: underline dotted;
+  cursor: help;
 }
 
 .num-input {

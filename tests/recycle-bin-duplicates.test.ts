@@ -4,14 +4,17 @@
  *    用户既看不到副本存在，也无从清理；
  * 2. 批量删除走 Rust 的 delete_sessions，一次确认删全部，成功后本地列表同步收敛；
  * 3. 扫描失败不阻塞回收站主流程（分区空态 + toast 说明）。
+ *
+ * 副本属于会话，所以这些断言都在「会话」视图下进行（类型筛选默认项目）。
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { defineComponent, h } from 'vue'
 import { i18n } from '@/languages'
-import RecycleBinDrawer from '@/views/workbench/components/RecycleBinDrawer.vue'
+import RecycleBinDialog from '@/views/workbench/components/RecycleBinDialog.vue'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
+import type * as OmpCommands from '@/api/omp/commands'
 import type { SessionDuplicate } from '@/api/omp/commands'
 
 const { listDuplicatesMock, deleteSessionsMock } = vi.hoisted(() => ({
@@ -20,7 +23,7 @@ const { listDuplicatesMock, deleteSessionsMock } = vi.hoisted(() => ({
 }))
 
 vi.mock('@/api/omp/commands', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/api/omp/commands')>()
+  const actual = await importOriginal<typeof OmpCommands>()
   return {
     ...actual,
     listSessionDuplicates: listDuplicatesMock,
@@ -29,7 +32,7 @@ vi.mock('@/api/omp/commands', async (importOriginal) => {
   }
 })
 
-// 抽屉只在 Tauri 运行时扫副本；预览模式跳过（mock 数据不该被当成真副本）
+// 只在 Tauri 运行时扫副本；预览模式跳过（mock 数据不该被当成真副本）
 vi.mock('@/api/omp/bridge', () => ({ isTauriRuntime: () => true }))
 
 const { confirmDialogMock, toastMock } = vi.hoisted(() => ({
@@ -38,13 +41,13 @@ const { confirmDialogMock, toastMock } = vi.hoisted(() => ({
 }))
 
 /**
- * 整块 MyUI 用最小桩：真实现里 MyDrawer 走 teleport，happy-dom 下 worker 直接
- * abort（exit 134）；而本测试断言的是抽屉内容与交互，桩只要能渲染默认插槽、
- * 把按钮渲染成 <button> 就够了。
+ * 整块 MyUI 用最小桩：真实现里 MyDialog 走 teleport，happy-dom 下 worker 直接
+ * abort（exit 134）；而本测试断言的是弹窗内容与交互，桩只要能渲染默认插槽、
+ * 把按钮渲染成 <button>、下拉能切值就够了。
  */
 vi.mock('@/components/MyUI', () => ({
-  MyDrawer: defineComponent({
-    props: ['modelValue', 'title', 'size'],
+  MyDialog: defineComponent({
+    props: ['modelValue', 'title', 'size', 'bodyScroll', 'dismissable', 'hideFooter'],
     emits: ['update:modelValue'],
     setup(_props, { slots }) {
       return () => slots.default?.() ?? null
@@ -58,6 +61,38 @@ vi.mock('@/components/MyUI', () => ({
     },
   }),
   MyIcon: defineComponent({ props: ['name', 'class'], setup: () => () => h('i') }),
+  MyInput: defineComponent({
+    props: ['modelValue', 'placeholder', 'size', 'clearable'],
+    emits: ['update:modelValue'],
+    setup(props, { emit, attrs, expose }) {
+      // 组件打开时会 focus() 搜索框；桩必须提供同名方法，否则挂载即为未捕获拒绝
+      expose({ focus: () => undefined })
+      return () =>
+        h('input', {
+          class: attrs.class,
+          value: props.modelValue,
+          onInput: (event: Event) => emit('update:modelValue', (event.target as HTMLInputElement).value),
+        })
+    },
+  }),
+  MySelect: defineComponent({
+    props: ['modelValue', 'options'],
+    emits: ['update:modelValue'],
+    setup(props, { emit }) {
+      return () =>
+        h(
+          'select',
+          {
+            class: 'kind-select',
+            value: props.modelValue as string,
+            onChange: (event: Event) => emit('update:modelValue', (event.target as HTMLSelectElement).value),
+          },
+          (props.options as Array<{ label: string; value: string }>).map((option) =>
+            h('option', { value: option.value }, option.label),
+          ),
+        )
+    },
+  }),
   confirmDialog: (options: unknown) => confirmDialogMock(options),
   toast: (...args: unknown[]) => toastMock(...args),
 }))
@@ -80,16 +115,19 @@ function makeDuplicate(over: Partial<SessionDuplicate['session']> & { keptId?: s
   }
 }
 
+/** 打开弹窗并切到「会话」视图：副本分区只在这里出现 */
 async function mountDrawer() {
   // i18n 必须注册：组件 setup 里 useLocale() 直接 useI18n()，缺插件会抛编译错误。
   // 必须先挂载成关闭态再打开：watch(visible) 没有 immediate，挂载即 true 时不会触发扫描
-  const wrapper = mount(RecycleBinDrawer, {
+  const wrapper = mount(RecycleBinDialog, {
     props: { modelValue: false },
     global: { plugins: [i18n] },
     attachTo: document.body,
   })
   await flushPromises()
   await wrapper.setProps({ modelValue: true })
+  await flushPromises()
+  await wrapper.find('select.kind-select').setValue('session')
   await flushPromises()
   return wrapper
 }
@@ -183,13 +221,13 @@ describe('回收站重复副本分区', () => {
     wrapper.unmount()
   })
 
-  it('回归：快速开关抽屉时晚到的旧扫描结果不得覆盖新结果', async () => {
+  it('回归：快速开关弹窗时晚到的旧扫描结果不得覆盖新结果', async () => {
     // 第一轮慢（挂起），第二轮快：旧结果后到时必须被丢弃
     const first = Promise.withResolvers<SessionDuplicate[]>()
     listDuplicatesMock.mockImplementationOnce(() => first.promise)
     listDuplicatesMock.mockResolvedValue([])
 
-    const wrapper = mount(RecycleBinDrawer, { props: { modelValue: false }, global: { plugins: [i18n] } })
+    const wrapper = mount(RecycleBinDialog, { props: { modelValue: false }, global: { plugins: [i18n] } })
     await flushPromises()
     // 第一次打开：发出慢扫描
     await wrapper.setProps({ modelValue: true })
@@ -203,9 +241,11 @@ describe('回收站重复副本分区', () => {
     // 旧的慢结果此刻才回来：不得写进列表
     first.resolve([makeDuplicate()])
     await flushPromises()
+    await wrapper.find('select.kind-select').setValue('session')
+    await flushPromises()
 
     expect(wrapper.text()).toContain('没有重复副本')
-    expect(wrapper.text()).not.toContain('F:\\sessions\\kid-1.jsonl')
+    expect(wrapper.text()).not.toContain('kid-1.jsonl')
     wrapper.unmount()
   })
 })

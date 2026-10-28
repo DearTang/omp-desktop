@@ -67,15 +67,10 @@ const settingsStore = useOmpSettingsStore()
  *
  * 用量统计里的 provider 是 omp 写进会话的 provider **id**，不是别名：
  * 自建供应商（`minimax-wu`）没有内置预设名，原样显示 id 时用户根本认不出
- * 那是哪一家。models.yml 是 id 的真源，所以别名也从那里取。
+ * 那是哪一家。models.yml 是 id 的真源，所以别名也从那里取——与模型选择器
+ * 用的是同一张表（store 的 providerAliasMap）。
  */
-const providerAliases = computed<Record<string, string>>(() => {
-  const map: Record<string, string> = {}
-  for (const provider of settingsStore.providers) {
-    map[provider.id] = provider.alias || provider.id
-  }
-  return map
-})
+const providerAliases = computed<Record<string, string>>(() => settingsStore.providerAliasMap)
 
 const loading = ref(false)
 const stats = ref<UsageStats | null>(null)

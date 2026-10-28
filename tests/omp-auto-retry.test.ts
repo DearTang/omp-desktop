@@ -11,6 +11,10 @@ import { createPinia, setActivePinia } from 'pinia'
 
 vi.mock('@/components/MyUI', () => ({ toast: vi.fn() }))
 
+const { repairMock } = vi.hoisted(() => ({ repairMock: vi.fn(async () => ({ repaired: false, applied: 0, selector: '' })) }))
+
+vi.mock('@/services/omp/max-tokens-repair', () => ({ repairMaxTokens: repairMock }))
+
 import { toast } from '@/components/MyUI'
 import { createTranscriptState, extractErrorStatus } from '@/services/omp/transcript'
 import {
@@ -267,6 +271,32 @@ describe('自动重试调度', () => {
     handleTurnEnd(session, true)
     await vi.advanceTimersByTimeAsync(10_000)
     expect(session.retryTurn).not.toHaveBeenCalled()
+  })
+
+  it('开关关闭时仍会按报文上界修配置（修复不是重试，不受开关约束）', async () => {
+    const settings = useOmpSettingsStore()
+    expect(settings.autoRetryEnabled).toBe(false)
+    const session = fakeSession()
+    failTurn(session, 400, Date.now(), 'Invalid max_tokens value, the valid range of max_tokens is [1, 393216]')
+    session.state.status.model = 'wu-gateway/deepseek-v4.1-flash'
+
+    handleTurnEnd(session, true)
+    await vi.advanceTimersByTimeAsync(0)
+    // 开关默认关闭：修不了 models.yml 就等于「错误提示说已自动调低，实际什么都没做」
+    expect(repairMock).toHaveBeenCalledTimes(1)
+    expect(repairMock).toHaveBeenCalledWith('wu-gateway/deepseek-v4.1-flash', 393216)
+    expect(session.retryTurn).not.toHaveBeenCalled()
+  })
+
+  it('同一失败多次收尾只修一次（不清已处理凭据）', async () => {
+    const session = fakeSession()
+    failTurn(session, 400, 1000, 'Invalid max_tokens value, the valid range of max_tokens is [1, 131072]')
+
+    handleTurnEnd(session, true)
+    handleTurnEnd(session, true)
+    handleTurnEnd(session, true)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(repairMock).toHaveBeenCalledTimes(1)
   })
 
   it('排队后关闭自动重试会立即清掉 timer，到点也不会重试', async () => {

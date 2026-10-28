@@ -348,8 +348,8 @@ fn build_omp_command(
     } else {
         build_cmd_fallback(args, workspace)?
     };
-    // 安装/修复后刷新过的 PATH 覆盖（新建 omp 时才看得到新装的 omp）
-    crate::omp_bin::apply_path_override(&mut command);
+    // 安装/修复后刷新过的 PATH 覆盖 + 「装着 omp 但不在 PATH 上」的安装目录
+    crate::omp_bin::apply_omp_path(&mut command);
     Ok(command)
 }
 

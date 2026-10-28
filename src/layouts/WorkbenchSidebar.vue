@@ -67,7 +67,7 @@ import { useOmpPromptsStore } from '@/stores/modules/omp-prompts'
 import { appUpdateAvailable, appUpdateTag } from '@/services/omp/app-update-flag'
 import { remoteEnabled } from '@/services/omp/remote-flag'
 import ProjectTypeBadge from '@/views/workbench/components/ProjectTypeBadge.vue'
-import RecycleBinDrawer from '@/views/workbench/components/RecycleBinDrawer.vue'
+import RecycleBinDialog from '@/views/workbench/components/RecycleBinDialog.vue'
 import SidebarSessionRow from './components/SidebarSessionRow.vue'
 import ProjectTagsDialog from './components/ProjectTagsDialog.vue'
 
@@ -101,7 +101,7 @@ const aboutOpen = ref(false)
 const feedbackOpen = ref(false)
 /** 远程访问配置弹窗（页脚手机图标入口） */
 const remoteAccessOpen = ref(false)
-/** 定时任务管理抽屉（Agent 管理入口下方） */
+/** 定时任务管理弹窗（Agent 管理入口下方） */
 const schedulesOpen = ref(false)
 /** 项目右键 → 会话统计弹窗（当前打开的项目路径） */
 const statsDialog = ref<{ open: boolean; path: string }>({ open: false, path: '' })
@@ -246,7 +246,7 @@ function openTagsDialog(cwd: string): void {
 }
 
 /**
- * 全部收起 / 全部展开：只在「按项目」视图有意义（时间视图没有分组可折）。
+ * 全部收起 / 全部展开：按项目视图折项目分组，按标签视图折标签组（时间视图没有可折的层）。
  * 长度守卫不能省：空数组的 every() 恒为 true，会把空列表说成「已全部收起」。
  */
 const allGroupsCollapsed = computed(
@@ -255,9 +255,40 @@ const allGroupsCollapsed = computed(
     visibleGroups.value.every((group) => projectsStore.isGroupCollapsed(group.cwd)),
 )
 
-/** 作用于 visibleGroups：用户此刻真正看到的那一份，已按持久化顺序排好 */
-function toggleAllGroups(): void {
-  const collapse = !allGroupsCollapsed.value
+const allTagGroupsCollapsed = computed(
+  () =>
+    tagGroups.value.length > 0 &&
+    tagGroups.value.every((tagGroup) => projectsStore.isTagCollapsed(tagGroup.tag)),
+)
+
+/** 工具行折叠按钮是否出现：只在按项目 / 按标签两种有层级的视图里出现（时间视图没有可折的层） */
+const foldAllVisible = computed(() => {
+  if (projectsStore.sidebarView === 'tag') return tagGroups.value.length > 0
+  if (projectsStore.sidebarView === 'project') return visibleGroups.value.length > 0
+  return false
+})
+
+/** 当前视图下是否已全部收起（决定按钮的图标与名称） */
+const foldAllCollapsed = computed(() =>
+  projectsStore.sidebarView === 'tag' ? allTagGroupsCollapsed.value : allGroupsCollapsed.value,
+)
+
+/** 作用于当前视图真正看到的那一份分组 */
+function toggleFoldAll(): void {
+  const collapse = !foldAllCollapsed.value
+  if (projectsStore.sidebarView === 'tag') {
+    const cwds = tagGroups.value.flatMap((tagGroup) => tagGroup.projects.map((item) => item.cwd))
+    projectsStore.setTagsCollapsed(
+      tagGroups.value.map((tagGroup) => tagGroup.tag),
+      collapse,
+    )
+    // 两层一起收放：只折标签组的话，「全部展开」后组内项目仍各自折着，
+    // 按钮说「展开」却什么都看不到。项目折叠状态与按项目视图共用，语义一致。
+    projectsStore.setGroupsCollapsed(cwds, collapse)
+    // 收起即结束这些项目的「显示更多」临时视图（同项目视图收起语义）
+    if (collapse) clearGroupExpand(cwds)
+    return
+  }
   projectsStore.setGroupsCollapsed(
     visibleGroups.value.map((group) => group.cwd),
     collapse,
@@ -313,6 +344,11 @@ function toggleGroupCollapse(cwd: string): void {
 /** aria-controls 需要稳定且合法的 DOM id；路径先编码，避免盘符/空格进入 id 语义。 */
 function projectPanelId(cwd: string): string {
   return `project-group-${encodeURIComponent(cwd)}`
+}
+
+/** 标签视图的同一项目会挂在多个标签组下，id 必须带上标签，否则 aria-controls 撞车 */
+function tagProjectPanelId(tag: string, cwd: string): string {
+  return `tag-project-${encodeURIComponent(tag)}-${encodeURIComponent(cwd)}`
 }
 
 /** 失败红点的过期清理周期：保留期以天计，每小时查一次足够 */
@@ -559,6 +595,8 @@ function locateActiveSession(): void {
         }
       }
     }
+    // 项目子头可折叠（与项目视图共用 collapsedGroups）：折着就展开，否则定位过去看不到行
+    if (projectsStore.isGroupCollapsed(group.cwd)) projectsStore.toggleGroupCollapsed(group.cwd)
   } else {
     if (projectsStore.isGroupCollapsed(group.cwd)) projectsStore.toggleGroupCollapsed(group.cwd)
     if (group.tasks.length > GROUP_PREVIEW && !expandedGroups.value.has(group.cwd)) {
@@ -1327,20 +1365,21 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
           />
         </button>
       </MyTooltip>
-      <!-- 全部收起 / 全部展开：同一枚按钮按状态自切换；时间视图与空列表下不出现 -->
+      <!-- 全部收起 / 全部展开：同一枚按钮按状态自切换；按项目视图折项目、按标签视图折标签组，
+           时间视图与空列表下不出现 -->
       <MyTooltip
-        v-if="projectsStore.sidebarView === 'project' && visibleGroups.length"
-        :content="allGroupsCollapsed ? t('omp.expandAllProjects') : t('omp.collapseAllProjects')"
+        v-if="foldAllVisible"
+        :content="foldAllCollapsed ? t('omp.expandAllProjects') : t('omp.collapseAllProjects')"
         placement="bottom"
       >
         <button
           type="button"
           class="wb-tool-btn"
-          :aria-label="allGroupsCollapsed ? t('omp.expandAllProjects') : t('omp.collapseAllProjects')"
-          :aria-expanded="!allGroupsCollapsed"
-          @click="toggleAllGroups"
+          :aria-label="foldAllCollapsed ? t('omp.expandAllProjects') : t('omp.collapseAllProjects')"
+          :aria-expanded="!foldAllCollapsed"
+          @click="toggleFoldAll"
         >
-          <MyIcon :name="allGroupsCollapsed ? 'ArrowRight' : 'ArrowDown'" />
+          <MyIcon :name="foldAllCollapsed ? 'ArrowRight' : 'ArrowDown'" />
         </button>
       </MyTooltip>
     </div>
@@ -1430,6 +1469,18 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                   <!-- 会话数独立成框，钉在 + 号前：原来它挤在项目名尾巴上，量级与名字糊成一片 -->
                   <span class="wb-group-count">{{ group.tasks.length }}</span>
                 </span>
+                <!-- 标签管理入口钉在 + 号前：标签行本身只在有标签时出现，
+                     入口留在组头才始终可发现 -->
+                <MyTooltip :content="t('omp.projectTagsEdit')" placement="bottom">
+                  <button
+                    type="button"
+                    class="wb-group-tags-edit"
+                    :aria-label="`${t('omp.projectTagsEdit')}: ${group.project}`"
+                    @click="openTagsDialog(group.cwd)"
+                  >
+                    <MyIcon name="EditPen" />
+                  </button>
+                </MyTooltip>
                 <MyTooltip :content="t('omp.newSessionInProject')" placement="bottom">
                   <button
                     type="button"
@@ -1444,20 +1495,10 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
             </MyDropdown>
             <div :id="projectPanelId(group.cwd)" class="wb-group-panel">
               <template v-if="!projectsStore.isGroupCollapsed(group.cwd)">
-                <!-- 项目标签行：一排标签 + 铅笔编辑（右键「添加标签」同一弹窗）；
-                     无标签时只剩铅笔，入口常驻可发现 -->
-                <div v-if="batchCwd !== group.cwd" class="wb-group-tags">
+                <!-- 项目标签行：只渲染标签本身，无标签时整行不占高度；
+                     编辑入口在组头 + 号左侧，常驻可发现 -->
+                <div v-if="batchCwd !== group.cwd && group.tags.length" class="wb-group-tags">
                   <span v-for="tag in group.tags" :key="tag" class="wb-group-tag">{{ tag }}</span>
-                  <MyTooltip :content="t('omp.projectTagsEdit')" placement="bottom">
-                    <button
-                      type="button"
-                      class="wb-group-tags-edit"
-                      :aria-label="`${t('omp.projectTagsEdit')}: ${group.project}`"
-                      @click="openTagsDialog(group.cwd)"
-                    >
-                      <MyIcon name="EditPen" />
-                    </button>
-                  </MyTooltip>
                 </div>
                 <!-- 批量归档操作条：全选开关 + 已选计数 + 取消 / 归档所选。
                      分母是「可选数」而非总数：运行中的会话不可选，拿总数当分母会
@@ -1605,45 +1646,62 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                       >
                         <div class="wb-tag-project-head" :title="group.cwd">
                           <span class="drag-grip wb-group-grip" :title="t('omp.dragToReorder')" v-bind="projectHandle" />
-                          <ProjectTypeBadge :type="group.type" />
-                          <span class="wb-tag-project-name">{{ group.project }}</span>
+                          <!-- 项目子头与项目视图组头同语义：点击折叠/展开该项目下的会话 -->
+                          <button
+                            type="button"
+                            class="wb-tag-project-title"
+                            :aria-expanded="!projectsStore.isGroupCollapsed(group.cwd)"
+                            :aria-controls="tagProjectPanelId(tagGroup.tag, group.cwd)"
+                            @click="toggleGroupCollapse(group.cwd)"
+                          >
+                            <MyIcon
+                              :name="projectsStore.isGroupCollapsed(group.cwd) ? 'ArrowRight' : 'ArrowDown'"
+                              class="wb-group-caret"
+                            />
+                            <ProjectTypeBadge :type="group.type" />
+                            <span class="wb-tag-project-name">{{ group.project }}</span>
+                          </button>
                           <span class="wb-group-count">{{ group.tasks.length }}</span>
                         </div>
                       </MyDropdown>
-                      <SidebarSessionRow
-                        v-for="task in visibleTasksOf(group)"
-                        :key="task.id"
-                        :task="task"
-                        :active="activeTaskId === task.id"
-                        :pinned="projectsStore.isSessionPinned(task.id)"
-                        :alive="isTaskAlive(task.id)"
-                        :awaiting-input="sessionAwaitingInput(task.id)"
-                        :keep-alive="isSessionKeepAlive(task.id)"
-                        :run-state="sessionRunState(task.id)"
-                        :run-title="sessionRunTitle(task.id)"
-                        :time-text="timeLabel(task.modified)"
-                        :persona="sessionPersonaLabel(task.id)"
-                        :selectable="batchCwd === group.cwd"
-                        :selected="batchSelected.has(task.id)"
-                        :menu-items="sessionMenuItems(task.id)"
-                        :register-menu="(el: unknown) => setMenuRef('session:' + task.id, el)"
-                        :on-menu-visible="(visible: boolean) => onMenuVisibleChange(visible, 'session:' + task.id)"
-                        @open="openTask(task.id, task.cwd)"
-                        @select="toggleBatchSelect(task.id)"
-                        @kill="killSession(task.id)"
-                        @command="(item: MyDropdownItem) => onTaskCommand(item, task)"
-                      />
-                      <button
-                        v-if="group.tasks.length > GROUP_PREVIEW && !expandedGroups.has(group.cwd)"
-                        type="button"
-                        class="wb-group-more"
-                        @click="toggleGroupExpand(group.cwd)"
-                      >
-                        {{ t('omp.showMoreTasks', { n: group.tasks.length }) }}
-                      </button>
-                      <button v-else-if="expandedGroups.has(group.cwd)" type="button" class="wb-group-more" @click="toggleGroupExpand(group.cwd)">
-                        {{ t('omp.showLessTasks') }}
-                      </button>
+                      <div :id="tagProjectPanelId(tagGroup.tag, group.cwd)" class="wb-tag-project-body">
+                        <template v-if="!projectsStore.isGroupCollapsed(group.cwd)">
+                          <SidebarSessionRow
+                            v-for="task in visibleTasksOf(group)"
+                            :key="task.id"
+                            :task="task"
+                            :active="activeTaskId === task.id"
+                            :pinned="projectsStore.isSessionPinned(task.id)"
+                            :alive="isTaskAlive(task.id)"
+                            :awaiting-input="sessionAwaitingInput(task.id)"
+                            :keep-alive="isSessionKeepAlive(task.id)"
+                            :run-state="sessionRunState(task.id)"
+                            :run-title="sessionRunTitle(task.id)"
+                            :time-text="timeLabel(task.modified)"
+                            :persona="sessionPersonaLabel(task.id)"
+                            :selectable="batchCwd === group.cwd"
+                            :selected="batchSelected.has(task.id)"
+                            :menu-items="sessionMenuItems(task.id)"
+                            :register-menu="(el: unknown) => setMenuRef('session:' + task.id, el)"
+                            :on-menu-visible="(visible: boolean) => onMenuVisibleChange(visible, 'session:' + task.id)"
+                            @open="openTask(task.id, task.cwd)"
+                            @select="toggleBatchSelect(task.id)"
+                            @kill="killSession(task.id)"
+                            @command="(item: MyDropdownItem) => onTaskCommand(item, task)"
+                          />
+                          <button
+                            v-if="group.tasks.length > GROUP_PREVIEW && !expandedGroups.has(group.cwd)"
+                            type="button"
+                            class="wb-group-more"
+                            @click="toggleGroupExpand(group.cwd)"
+                          >
+                            {{ t('omp.showMoreTasks', { n: group.tasks.length }) }}
+                          </button>
+                          <button v-else-if="expandedGroups.has(group.cwd)" type="button" class="wb-group-more" @click="toggleGroupExpand(group.cwd)">
+                            {{ t('omp.showLessTasks') }}
+                          </button>
+                        </template>
+                      </div>
                     </div>
                   </template>
                 </MyDraggableList>
@@ -1851,7 +1909,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
       <p class="pd-hint" :title="projectDialog.path">{{ projectDialog.path }}</p>
     </MyDialog>
 
-    <RecycleBinDrawer v-model="recycleVisible" />
+    <RecycleBinDialog v-model="recycleVisible" />
 
     <!-- 定时任务管理：Agent 管理入口下方按钮打开 -->
     <ScheduleManagerDialog v-model="schedulesOpen" />
@@ -2184,10 +2242,33 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
 }
 
 /* flex-basis:0 让这一格吃掉剩余宽度，给右侧的折叠按钮腾出位置；
-   block 带来的 width:100% 落在里面的 el-segmented 上，并不参与 flex 行的分配 */
+   block 带来的 width:100% 落在里面的 el-segmented 上，并不参与 flex 行的分配。
+   三档视图（按项目/按时间/按标签）要塞进同一行剩余宽度：EP small 档默认
+   14px 字号 + 7px 内边距，三档中文要 172px，而 260px 侧栏扣掉三枚工具按钮
+   只剩 154px —— 文字会直接盖到按钮上。字号收到 $fs-sm、内边距收到 4px
+   后三档共 145px，与上一版两档（116px）同一量级。
+   min-width 归零是溢出防线：flex 项的默认 min-width:auto 会按 nowrap 文本
+   撑到 239px，把整行顶出侧栏；归零后放不下时走省略号，不撑破容器。 */
 .wb-view-seg {
   flex: 1 1 0;
   min-width: 0;
+  overflow: hidden;
+
+  :deep(.el-segmented) {
+    min-width: 0;
+  }
+
+  :deep(.el-segmented__group) {
+    min-width: 0;
+  }
+
+  :deep(.el-segmented--small) {
+    font-size: $fs-sm;
+  }
+
+  :deep(.el-segmented--small .el-segmented__item) {
+    padding: 0 $space-1;
+  }
 }
 
 .wb-list {
@@ -2316,7 +2397,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
   gap: 2px;
 }
 
-/* 项目标签行：分组头下一排小标签 + 铅笔编辑。无标签时只剩铅笔，不占额外高度 */
+/* 项目标签行：分组头下一排小标签。无标签时整行不渲染，不占高度 */
 .wb-group-tags {
   display: flex;
   flex-wrap: wrap;
@@ -2338,10 +2419,15 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
   border-radius: $radius-sm;
 }
 
+/* 标签编辑入口：与 + 号同尺同色，紧贴在它左侧 */
 .wb-group-tags-edit {
   display: inline-flex;
   align-items: center;
-  padding: 2px;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  padding: 0;
   border: none;
   background: transparent;
   color: var(--text-disabled);
@@ -2352,7 +2438,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
 
   &:hover {
     color: var(--accent);
-    background: var(--bg-elevated);
+    background: var(--accent-subtle);
   }
 
   &:focus-visible {
@@ -2455,6 +2541,48 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
   font-size: $fs-sm;
   color: var(--text-secondary);
   cursor: context-menu;
+}
+
+/* 项目子头折叠按钮：与项目视图组头同款交互，只是去掉了 600 字重
+   （标签视图里层级的重点是标签，项目名不该再压一层） */
+.wb-tag-project-title {
+  display: flex;
+  align-items: center;
+  gap: $space-1;
+  flex: 0 1 auto;
+  min-width: 0;
+  min-height: 24px;
+  padding: 0 $space-2 0 $space-1;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  border-radius: $radius-sm;
+  user-select: none;
+  transition: background $duration-fast $ease-out, color $duration-fast $ease-out;
+
+  &:hover {
+    background: var(--bg-elevated);
+    color: var(--accent);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  &:hover .wb-group-caret {
+    color: inherit;
+  }
+}
+
+/* 会话区：折叠时整块不渲染，与项目视图的 wb-group-panel 同语义 */
+.wb-tag-project-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
 .wb-tag-project-name {

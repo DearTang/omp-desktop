@@ -14,7 +14,6 @@ import {
   peakDayTotal,
   pivot,
   projectLabel,
-  providerLabel,
   quickRange,
   streaksOf,
   sumBuckets,
@@ -294,19 +293,6 @@ describe('用量统计：连续天数与派生指标', () => {
 })
 
 describe('用量统计：命名映射', () => {
-  it('providerLabel 覆盖预设、派生 provider 与未知值', () => {
-    expect(providerLabel('deepseek')).toBe('DeepSeek')
-    expect(providerLabel('zhipu-coding-plan')).toBe('智谱 GLM Coding Plan')
-    expect(providerLabel('zhipu-anthropic')).toBe('智谱 GLM')
-    expect(providerLabel('github-copilot')).toBe('GitHub Copilot')
-    // 前缀归属：deepseek-v3 → deepseek 预设
-    expect(providerLabel('deepseek-v3')).toBe('DeepSeek')
-    // 未收录时原样返回，便于排查
-    expect(providerLabel('my-private-gateway')).toBe('my-private-gateway')
-    expect(providerLabel('unknown')).toBe('')
-    expect(providerLabel('')).toBe('')
-  })
-
   it('projectLabel 取目录名，兼容两种分隔符与根路径', () => {
     expect(projectLabel('F:\\projects\\ompDesktop')).toBe('ompDesktop')
     expect(projectLabel('/home/dev/app/')).toBe('app')

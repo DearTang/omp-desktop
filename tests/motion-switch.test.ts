@@ -359,16 +359,17 @@ describe('运行态可读性', () => {
     expect(workbench).not.toMatch(/\.session-hud-rail \{[\s\S]{0,300}?top: 48px;/)
   })
 
-  it('任务面板右边框与状态条右边框同一条线（同一变量，不各写一个数）', () => {
+  it('任务面板右边框与消息流正文右边界同一条线，不压滚动条', () => {
     const workbench = read('src/views/workbench/index.vue')
-    // 状态条是 .session-stream 的 flex 子节点（右边界 = padding box 内缩 padding-right），
-    // .session-hud-rail 是 absolute（right 从同一 padding box 量）——同值即对齐。
-    // 各写一个数就会漂：曾出现 rail 12px / padding 4px（双栏态 8px），面板边框
-    // 始终不在状态条右边框的延长线上（用户 2026-10-18 报）。
+    // 状态条右边框只是内容框边；正文还要再缩一档 —— 消息流内边距 $space-4
+    // （.message-list 的 padding-right 扣掉滚动条槽、槽位又恒定占位，两者相加恒为 $space-4）。
+    // 任务面板若贴在状态条那条线上，就会盖住消息流的滚动条（用户 2026-10-28 报）。
     expect(workbench).toMatch(/\.session-stream \{[\s\S]{0,700}?--stream-pad-right: /)
     expect(workbench).toMatch(/\.session-stream \{[\s\S]{0,700}?padding-right: var\(--stream-pad-right\);/)
-    expect(workbench).toMatch(/\.session-hud-rail \{[\s\S]{0,700}?right: var\(--stream-pad-right/)
-    expect(workbench).not.toMatch(/\.session-hud-rail \{[\s\S]{0,700}?right: \$space-3;/)
+    expect(workbench).toMatch(
+      /\.session-hud-rail \{[\s\S]{0,900}?right: calc\(var\(--stream-pad-right[^)]*?\) \+ #\{\$space-4\}\);/,
+    )
+    expect(workbench).not.toMatch(/\.session-hud-rail \{[\s\S]{0,900}?right: \$space-3;/)
     // 双栏态切 padding 时必须同时切这个变量，否则卡片边框与面板右边框差 4px
     expect(workbench).toMatch(/\.workbench-content-frame\.side-open \.session-stream \{[\s\S]{0,400}?--stream-pad-right: /)
   })

@@ -234,6 +234,7 @@ watch(() => props.session, () => {
   lastScrollTop = 0
   userScrollAt = 0
   programJump = false
+  pointerHeld = false
   void nextTick(() => scrollToBottom())
 })
 
@@ -439,10 +440,14 @@ let statusBarObserver: ResizeObserver | null = null
  *
  * 两个信号合起来判，缺一不可：
  *   方向（scrollTop 变小）——补滚只会把视口往下推，所以变小必然不是我们干的；
- *   意图（滚轮/触摸/键盘翻页）——方向之外，焦点滚动、smooth 跳转、布局变化同样
- *   会让视口往上走，这些不该算用户的意图。
+ *   意图（滚轮/触摸/键盘翻页/按住指针）——方向之外，焦点滚动、smooth 跳转、
+ *   布局变化同样会让视口往上走，这些不该算用户的意图。
  * 只看方向时，触控板极慢上滚（每帧不足 1px）会被判成「没上翻」而立刻被压回
  * 底部，视图像粘住了一样。
+ *
+ * 「按住指针」这条必须单列：拖动**原生滚动条**时浏览器只派发 pointerdown +
+ * scroll，没有 wheel/touchmove/keydown。只认轮询意图的话，整个拖动窗口都被当成
+ * 程序化滚动，每次上去一点就被压回底部——正是「鼠标在拖但滚动条不跟手、乱跳」。
  */
 const contentRef = ref<HTMLElement>()
 let resizeObserver: ResizeObserver | null = null
@@ -464,9 +469,36 @@ let userScrollAt = 0
 /** 程序化跳转（历史问题）进行中：期间即便落点贴近底部也不重新跟随 */
 let programJump = false
 
+/**
+ * 指针是否按住在消息流上。
+ *
+ * 拖动原生滚动条期间浏览器**只**派发 pointerdown + scroll：既没有 wheel，
+ * 也没有 touchmove / keydown，scroll 事件之间还可能隔着几百毫秒（手停下不动）。
+ * 只靠 USER_SCROLL_TTL 那 600ms 判定，拖动窗口里绝大部分 scroll 都被当成
+ * 程序化滚动而拽回底部——用户看到的就是「鼠标在拖、滚动条不跟手、乱跳」。
+ */
+let pointerHeld = false
+
 function markUserScroll(): void {
   userScrollAt = Date.now()
   programJump = false
+}
+
+function onPointerDown(event: PointerEvent): void {
+  // 只认主键：右键菜单 / 中键粘贴不该打断跟随
+  if (event.button !== 0) return
+  pointerHeld = true
+  markUserScroll()
+}
+
+/**
+ * 松开位置可能在容器外（拖滚动条到窗口边缘、拖出窗口再松手），由 window 兜住。
+ *
+ * 只复位标志、不补滚：松手后是否回底部仍由 pinned 与后续 RO/scroll 决定，
+ * 免得「拖了 20px 松手」被当场弹回底部（那本身也是一种乱跳）。
+ */
+function releasePointer(): void {
+  pointerHeld = false
 }
 
 const SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '])
@@ -477,8 +509,14 @@ function onKeydown(event: KeyboardEvent): void {
 
 onMounted(() => {
   resizeObserver = new ResizeObserver(() => {
-    if (pinned.value) scrollToBottom()
+    // 按住指针（多半在拖滚动条）不补滚：RO 把视口压回底部就与拖动打架
+    if (pinned.value && !pointerHeld) scrollToBottom()
   })
+  // 松手位置常在容器外（拖到窗口边缘、拖出窗口），挂在 window 上
+  window.addEventListener('pointerup', releasePointer)
+  window.addEventListener('pointercancel', releasePointer)
+  // 拖出应用再松手收不到 pointerup，失焦一并复位
+  window.addEventListener('blur', releasePointer)
   if (contentRef.value) resizeObserver.observe(contentRef.value)
   // 容器高度变了，渲染窗口要跟着调（否则窄窗口溢出、宽窗口填不满）。
   // 与 contentObserver 分开：content 的高度是内容撑出来的，容器高度才是视口。
@@ -505,6 +543,9 @@ watch(windowSize, (size) => {
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('pointerup', releasePointer)
+  window.removeEventListener('pointercancel', releasePointer)
+  window.removeEventListener('blur', releasePointer)
   resizeObserver?.disconnect()
   resizeObserver = null
   viewportObserver?.disconnect()
@@ -534,7 +575,9 @@ function onScroll() {
   const gap = el.scrollHeight - top - el.clientHeight
   const movedUp = top < lastScrollTop - 1
   lastScrollTop = top
-  const userScrolling = now - userScrollAt <= USER_SCROLL_TTL
+  // 按住指针 = 正在拖滚动条/选文本：这段时间的 scroll 一律算用户意图，
+  // 不能按「程序化偏离」压回底部（否则拖动位移每次都被抹掉，表现为乱跳）
+  const userScrolling = pointerHeld || now - userScrollAt <= USER_SCROLL_TTL
 
   if (pinned.value) {
     if (userScrolling) {
@@ -1235,6 +1278,7 @@ watch(
       ref="containerRef"
       class="message-list"
       @scroll="onScroll"
+      @pointerdown="onPointerDown"
       @wheel.passive="markUserScroll"
       @touchmove.passive="markUserScroll"
       @keydown="onKeydown"

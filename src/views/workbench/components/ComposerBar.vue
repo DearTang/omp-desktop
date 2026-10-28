@@ -254,16 +254,11 @@ const nativeQueueRows = computed(() => {
 const goalOpen = ref(false)
 
 /**
- * 供应商 id → 别名（缺省 = id）：传给 ModelPicker 让级联一级 / 触发按钮用别名。
- * 取 settings.providers 里所有自定义供应商的 alias，自定义没覆盖的（内置 omp）继续用 id。
+ * 供应商 id → 展示名：传给 ModelPicker 让级联一级 / 触发按钮用同一个名字。
+ * 数据来自 store 的统一映射（models.yml 的 alias），自定义没覆盖的（内置 omp）
+ * 由 ModelPicker 按品牌名兜底——不再一处别名一处 id。
  */
-const providerAliases = computed<Record<string, string>>(() => {
-  const map: Record<string, string> = {}
-  for (const provider of settings.providers) {
-    map[provider.id] = provider.alias || provider.id
-  }
-  return map
-})
+const providerAliases = computed<Record<string, string>>(() => settings.providerAliasMap)
 
 /** 供应商展示顺序：模型管理页拖拽排好的清单原样传给选择器，分组序保持一致 */
 const providerOrderList = computed(() => settings.providerOrder)

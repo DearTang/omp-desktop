@@ -18,6 +18,7 @@ import { filterDisabledSelectors } from '@/config/ompProviders'
 import { useOmpAutoswitchStore, type AutoSwitchRule, type AutoSwitchRuleKind, type AutoSwitchTrigger } from '@/stores/modules/omp-autoswitch'
 import { runRuleNow } from '@/services/omp/auto-switch'
 import { formatDateTime } from '@/utils/format'
+import { selectorDisplayName } from '@/utils/provider-name'
 
 defineOptions({ name: 'AutoSwitchPanel' })
 
@@ -61,16 +62,24 @@ const weekdayLabels = computed(() => [
  * 模型选择器选项：自定义供应商 + omp 目录（provider/id 选择器，与默认模型口径一致）。
  * 被禁用的供应商剔除（模型管理里的启用开关）：禁用后不再出现在候选里，
  * 但已保存的规则照常按原值执行，不动用户既有配置。
+ *
+ * 标签用供应商**展示名**（models.yml 的 alias 优先）——与模型选择器一致，
+ * 同一家在别处叫什么这里就叫什么；`value` 仍是真实选择器，不动配置值。
  */
 const modelOptions = computed(() => {
+  const aliases = settings.providerAliasMap
   const options: Array<{ value: string; label: string }> = []
   for (const provider of settings.providers) {
     for (const model of provider.models) {
-      options.push({ value: `${provider.id}/${model.id}`, label: `${provider.id}/${model.id}${model.name ? ` · ${model.name}` : ''}` })
+      const value = `${provider.id}/${model.id}`
+      options.push({ value, label: `${selectorDisplayName(value, aliases)}${model.name ? ` · ${model.name}` : ''}` })
     }
   }
   for (const model of catalog.value) {
-    options.push({ value: model.selector, label: `${model.selector}${model.name && model.name !== model.id ? ` · ${model.name}` : ''}` })
+    options.push({
+      value: model.selector,
+      label: `${selectorDisplayName(model.selector, aliases)}${model.name && model.name !== model.id ? ` · ${model.name}` : ''}`,
+    })
   }
   const seen = new Set<string>()
   const unique = options.filter((option) => (seen.has(option.value) ? false : (seen.add(option.value), true)))
@@ -78,14 +87,19 @@ const modelOptions = computed(() => {
   return unique.filter((option) => allowed.has(option.value))
 })
 
+/** 规则摘要里的选择器 → 展示文本（供应商段用展示名） */
+function selectorText(selector: string): string {
+  return selector ? selectorDisplayName(selector, settings.providerAliasMap) : t('omp.autoSwitchFromAny')
+}
+
 function describeRule(rule: AutoSwitchRule): string {
-  const target = rule.toSelector || '—'
+  const target = rule.toSelector ? selectorText(rule.toSelector) : '—'
+  const from = rule.fromSelector ? selectorText(rule.fromSelector) : t('omp.autoSwitchFromAny')
   if (rule.kind === 'schedule') {
     const days = rule.weekdays.map((day) => t(`omp.autoSwitchDay${day}`)).join('/')
-    return `${rule.fromSelector || t('omp.autoSwitchFromAny')} → ${target} · ${days} ${rule.time}`
+    return `${from} → ${target} · ${days} ${rule.time}`
   }
-  if (rule.kind === 'quotaDrain') return `${rule.fromSelector || t('omp.autoSwitchFromAny')} → ${target}`
-  return `${rule.fromSelector || t('omp.autoSwitchFromAny')} → ${target}`
+  return `${from} → ${target}`
 }
 
 function blankRule(): AutoSwitchRule {
@@ -319,7 +333,7 @@ onMounted(loadCatalog)
                 {{ kindLabel(log.trigger) }}
               </el-tag>
               <span class="log-text" :title="`${log.rule}：${log.from} → ${log.to}`">
-                {{ log.rule }}：{{ log.from }} → {{ log.to }}
+                {{ log.rule }}：{{ selectorText(log.from) }} → {{ selectorText(log.to) }}
               </span>
               <span class="log-sessions" :class="{ 'log-sessions-none': log.sessions === 0 }">
                 {{ t('omp.autoSwitchSessions', { n: log.sessions }) }}

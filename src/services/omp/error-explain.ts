@@ -21,6 +21,28 @@ const QUOTA_RE = /quota|usage limit|billing|insufficient credit/i
 const CREDENTIAL_RE = /credential|unauthoriz|invalid api key|forbidden|\b401\b|\b403\b/i
 
 /**
+ * 上游拒绝 `max_tokens` 的报文，捕获合法区间的上界。
+ *
+ * 实测形态（智谱 Anthropic 端点 / 第三方中转同款）：
+ * `Invalid max_tokens value, the valid range of max_tokens is [1, 393216]`。
+ * 这个上界**由上游对该模型声明**，客户端配置里拿不到，只能从报文里读。
+ */
+const MAX_TOKENS_RANGE_RE = /invalid\s+max_?tokens?\s+value[^[]*\[\s*(\d+)\s*,\s*(\d+)\s*\]/i
+
+/**
+ * 解析「max_tokens 超出上游合法区间」的报错，返回其上界。
+ *
+ * 单独导出（而不是只塞进 {@link explainError}）：自动修复要用这个数字去改写
+ * 模型配置，只有拿到了才会动手 —— 猜不出来就不改，避免把用户的配置改坏。
+ */
+export function parseMaxTokensCeiling(detail: string): number | null {
+  const match = MAX_TOKENS_RANGE_RE.exec(detail)
+  if (!match) return null
+  const ceiling = Number(match[2])
+  return Number.isFinite(ceiling) && ceiling > 0 ? Math.trunc(ceiling) : null
+}
+
+/**
  * 失败报文 → 可读提示。
  *
  * 顺序有讲究：先判「能力不支持」（图片那条在 OpenRouter 上会同时命中 404，
@@ -31,6 +53,12 @@ export function explainError(detail: string, status: number): ErrorHint | null {
   const text = detail.trim()
   if (!text) return null
 
+  // max_tokens 越界要排在其它判定之前：它会同时命中「credential」这类宽泛规则
+  // （报文里带 invalid），但可行动的结论是「这个模型的输出上限配大了」。
+  const ceiling = parseMaxTokensCeiling(text)
+  if (ceiling !== null) {
+    return { key: 'omp.errMaxTokensOutOfRange', params: { limit: ceiling.toLocaleString('en-US') } }
+  }
   if (IMAGE_INPUT_RE.test(text)) {
     // 引擎把超长历史压成图片塞回上下文，纯文本模型读不了 —— 换模型才能解开，
     // 重试没有意义（同上下文 + 同模型 = 必然再失败）。

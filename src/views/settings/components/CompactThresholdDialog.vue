@@ -23,6 +23,7 @@ import {
   pickTierPercent,
   resolveModelThreshold,
   sortTiersDesc,
+  syncThresholdsWithTiers,
   thresholdKey,
   validateTiers,
   wildcardKeyFor,
@@ -37,6 +38,7 @@ import {
 } from '@/composables/useCompactThresholds'
 import { isTauriRuntime } from '@/api/omp/bridge'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
+import { providerDisplayName } from '@/utils/provider-name'
 
 defineOptions({ name: 'CompactThresholdDialog' })
 
@@ -72,6 +74,15 @@ function initialTiers(): CompactTier[] {
 }
 
 const tiers = ref<CompactTier[]>(initialTiers())
+/** 上次落库的分档：用来判断「有未保存改动」 */
+const savedTiers = ref<CompactTier[]>(initialTiers())
+/**
+ * 「当前这批阈值是按哪套分档算出来的」——同步的对比基线。
+ *
+ * 不能复用 savedTiers：先 60→55 同步、再 55→50 时，若仍以落库的 60 作旧值，
+ * 记录里已经是 55 就匹配不上，第二次同步静默失效。同步成功后基线推进到当前分档。
+ */
+const tierBaseline = ref<CompactTier[]>(initialTiers())
 const tierError = computed(() => validateTiers(tiers.value))
 
 function resetTiers(): void {
@@ -80,7 +91,37 @@ function resetTiers(): void {
 
 /** 把当前分档写进 store（保存时调用；失败不改本地编辑） */
 function persistTiers(): void {
-  settings.compactTiers = sortTiersDesc(tiers.value).map((tier) => ({ ...tier }))
+  const snapshot = sortTiersDesc(tiers.value).map((tier) => ({ ...tier }))
+  settings.compactTiers = snapshot
+  savedTiers.value = snapshot.map((tier) => ({ ...tier }))
+  tierBaseline.value = snapshot.map((tier) => ({ ...tier }))
+}
+
+/** 分档规则相对上次同步/落库是否改过：同步按钮只在改过之后可用 */
+const tiersSyncable = computed(
+  () => JSON.stringify(sortTiersDesc(tiers.value)) !== JSON.stringify(sortTiersDesc(tierBaseline.value)),
+)
+
+/** 分档规则相对上次落库是否改过（关闭确认与保存判据） */
+const tiersDirty = computed(
+  () => JSON.stringify(sortTiersDesc(tiers.value)) !== JSON.stringify(sortTiersDesc(savedTiers.value)),
+)
+
+/**
+ * 同步：把「当初按旧分档写进去的阈值」按新分档重算。
+ *
+ * 用户改的是规则（比如 60% → 55%），期望的是沿用这条规则的那批模型跟着走；
+ * 手调过具体数值的模型不该被规则冲掉——判定交给 syncThresholdsWithTiers。
+ */
+function syncTiers(): void {
+  const result = syncThresholdsWithTiers(props.targets, records.value, tierBaseline.value, tiers.value)
+  records.value = result.records
+  tierBaseline.value = sortTiersDesc(tiers.value).map((tier) => ({ ...tier }))
+  recomputeRows()
+  toast(
+    result.changed > 0 ? t('omp.compactTiersSyncDone', { n: result.changed }) : t('omp.compactTiersSyncNone'),
+    { type: result.changed > 0 ? 'success' : 'info' },
+  )
 }
 
 /* ---------- 引擎阈值表 ---------- */
@@ -116,7 +157,7 @@ const groups = computed(() => {
   }
   return [...map.entries()].map(([provider, items]) => ({
     provider,
-    label: props.providerLabels?.[provider] || provider,
+    label: providerDisplayName(provider, props.providerLabels),
     items,
   }))
 })
@@ -125,7 +166,7 @@ const groups = computed(() => {
 const uncovered = computed(() => rows.value.filter((row) => row.source === 'default'))
 
 function providerName(provider: string): string {
-  return props.providerLabels?.[provider] || provider
+  return providerDisplayName(provider, props.providerLabels)
 }
 
 /** 重新计算全部行的生效值（改规则 / 改记录后都要刷） */
@@ -169,7 +210,13 @@ async function load(): Promise<void> {
 watch(
   () => props.modelValue,
   (open) => {
-    if (open) void load()
+    if (!open) return
+    // 分档也回读 store：上次关窗口时若选择放弃修改，重开必须回到落库那份
+    const fresh = initialTiers()
+    tiers.value = fresh
+    savedTiers.value = fresh.map((tier) => ({ ...tier }))
+    tierBaseline.value = fresh.map((tier) => ({ ...tier }))
+    void load()
   },
   { immediate: true },
 )
@@ -196,6 +243,7 @@ const savedIdle = ref<CompactIdleState>({
  */
 const dirty = computed(() => {
   if (JSON.stringify(sortRecords(records.value)) !== JSON.stringify(sortRecords(savedRecords.value))) return true
+  if (tiersDirty.value) return true
   return Object.keys(idleDiff.value).length > 0
 })
 
@@ -450,6 +498,16 @@ onMounted(() => {
         <div class="ct-tier-actions">
           <MyButton variant="secondary" size="small" @click="resetTiers">
             {{ t('omp.compactTiersReset') }}
+          </MyButton>
+          <!-- 只有改过规则才可用：没改过时同步必然 0 命中，摆成可点是误导 -->
+          <MyButton
+            variant="secondary"
+            size="small"
+            :disabled="!tiersSyncable || !!tierError || loading || saving"
+            :title="t('omp.compactTiersSyncHint')"
+            @click="syncTiers"
+          >
+            {{ t('omp.compactTiersSync') }}
           </MyButton>
           <span v-if="tierError" class="ct-error">{{ t('omp.compactTierInvalid') }}</span>
         </div>

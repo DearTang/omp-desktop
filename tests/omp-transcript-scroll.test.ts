@@ -236,6 +236,52 @@ describe('消息流贴底跟随', () => {
     wrapper.unmount()
   })
 
+  /**
+   * 拖动原生滚动条时浏览器只派发 pointerdown + scroll（无 wheel / touchmove /
+   * keydown），且 scroll 之间可能隔着几百毫秒（手停住不动）。旧实现只认
+   * USER_SCROLL_TTL，把整个拖动窗口的位移当成程序化滚动压回底部——用户看到
+   * 「鼠标在拖、滚动条不跟手、乱跳」。这里按真实事件序列复现。
+   */
+  it('拖动滚动条（只有 pointerdown + scroll）时视口始终跟随鼠标，不被压回底部', async () => {
+    // 不装 fake timers（会打断组件里的轮询间隔）：只接管 Date.now 推进时钟。
+    // 关键在「按住超过 USER_SCROLL_TTL 后继续拖」——拖动全程不派发 wheel，
+    // 只靠 pointerdown 那一次 markUserScroll 的话，600ms 后的每一格位移都会被
+    // 当成程序化滚动压回底部，正是用户看到的「鼠标在拖、滚动条乱跳」。
+    let clock = Date.now()
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => clock)
+
+    const wrapper = mountPane(makeSession())
+    await nextTick()
+
+    const el = wrapper.find('.message-list').element as HTMLElement
+    const geo = fakeScroll(el, 500)
+    geo.grow(2000)
+    geo.scrollToBottom()
+    el.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    const bottom = geo.getTop()
+
+    el.dispatchEvent(new PointerEvent('pointerdown', { button: 0, bubbles: true }))
+    // 手指/鼠标按住不放，每 400ms 上移 20px：第 2 格起已超出意图存活期
+    for (let i = 1; i <= 6; i += 1) {
+      clock += 400
+      geo.setTop(bottom - 20 * i)
+      el.dispatchEvent(new Event('scroll'))
+      await nextTick()
+      expect(geo.getTop()).toBe(bottom - 20 * i)
+    }
+
+    // 上移超过 48px 后应脱离跟随（指针还在按着，不回底部）
+    expect(hasBackToBottom(wrapper)).toBe(true)
+
+    window.dispatchEvent(new PointerEvent('pointerup', { button: 0 }))
+    await nextTick()
+    expect(geo.getTop()).toBe(bottom - 120)
+
+    nowSpy.mockRestore()
+    wrapper.unmount()
+  })
+
   it('切换会话时复位跟随状态，新会话直接停在最新行', async () => {
     // 切会话走「宿主持有的响应式引用 → 传给同一个组件实例」，与 index.vue 里
     // activeSession 的下发方式一致。这里不用 wrapper.setProps()：实测它换不掉

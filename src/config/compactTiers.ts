@@ -108,6 +108,39 @@ export function buildThresholds(
 }
 
 /**
+ * 按分档规则的变化同步已有阈值。
+ *
+ * 判定条件是**两个都成立**：模型在当前记录里是百分比、且这个百分比正好等于
+ * 「按旧分档该模型应得的百分比」。只有同时满足，才能断定这条记录当初是自动分档
+ * 写进去的；用户手动设成别的值的模型一律不动。
+ *
+ * 只处理精确键：通配键 `provider/*` 没有单一窗口，无法判定它属于哪一档。
+ * 固定 token / `f` 前缀表达的是绝对值，不随分档漂移，同样跳过。
+ */
+export function syncThresholdsWithTiers(
+  targets: readonly CompactThresholdTarget[],
+  records: Record<string, string>,
+  oldTiers: readonly CompactTier[],
+  newTiers: readonly CompactTier[],
+): { records: Record<string, string>; changed: number } {
+  const next = { ...records }
+  let changed = 0
+  for (const target of targets) {
+    const key = thresholdKey(target)
+    if (!key || !Object.hasOwn(next, key)) continue
+    const raw = next[key].trim()
+    if (!raw.endsWith('%')) continue
+    const oldPercent = pickTierPercent(target.contextWindow, oldTiers)
+    const newPercent = pickTierPercent(target.contextWindow, newTiers)
+    if (oldPercent === newPercent) continue
+    if (Math.abs(parseThresholdPercent(raw) - oldPercent) > 1e-6) continue
+    next[key] = formatThresholdPercent(newPercent)
+    changed += 1
+  }
+  return { records: next, changed }
+}
+
+/**
  * 阈值记录的生效来源（弹窗里逐行展示，否则用户拖动滑块时不知道改的是哪一层）。
  *
  * - `exact`：命中 `provider/model` 精确键

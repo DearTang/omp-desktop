@@ -488,8 +488,9 @@ describe('模型管理面板 · 删除二次确认', () => {
 
     expect(confirmMock).toHaveBeenCalledTimes(1)
     const options = confirmMock.mock.calls[0]![0] as { message: string }
+    // 提示里说的是**展示名**（内置供应商走品牌名，与卡片、模型选择器一致）
     expect(options.message).toBe(
-      i18n.global.t('omp.providerRemoveLocalConfirm', { name: 'openai' }),
+      i18n.global.t('omp.providerRemoveLocalConfirm', { name: 'OpenAI' }),
     )
     // 取消：没有被本地隐藏，卡片还在
     expect(settings.hiddenProviders).toHaveLength(0)

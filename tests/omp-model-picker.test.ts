@@ -73,9 +73,10 @@ describe('ModelPicker：级联菜单结构', () => {
     const rows = root!.querySelectorAll('.my-cascade-menu__row')
     expect(rows).toHaveLength(3)
     const text = root!.textContent ?? ''
-    expect(text).toContain('openrouter')
-    expect(text).toContain('openai')
-    expect(text).toContain('zhipu')
+    // 一级显示**展示名**（内置供应商走品牌名，见 utils/provider-name.ts 的统一口径）
+    expect(text).toContain('OpenRouter')
+    expect(text).toContain('OpenAI')
+    expect(text).toContain('智谱 GLM')
 
     cleanup()
   })
@@ -385,6 +386,50 @@ describe('ModelPicker：能力标签渲染', () => {
   })
 })
 
+describe('ModelPicker：搜索平铺态标出供应商', () => {
+  /** 写搜索词切到平铺态（happy-dom 下级联面板要悬停才展开，拿不到） */
+  async function searchFor(wrapper: ReturnType<typeof mountPicker>, keyword: string) {
+    const popover = wrapper.findComponent({ name: 'MyPopover' })
+    popover.findComponent({ name: 'MyInput' }).vm.$emit('update:modelValue', keyword)
+    await wrapper.vm.$nextTick()
+  }
+
+  it('平铺行带供应商展示名（同名模型跨供应商分得清）', async () => {
+    const wrapper = await openPicker(
+      mountPicker({
+        models: [
+          { id: 'glm-5.2', name: 'GLM 5.2', provider: 'zhipu' },
+          { id: 'glm-5.2', name: 'GLM 5.2', provider: 'openrouter' },
+        ],
+        providerAliases: { 'minimax-wu': 'minimax-code-wu' },
+      }),
+    )
+    await searchFor(wrapper, 'glm')
+
+    const rows = document.body.querySelectorAll('.picker-row')
+    expect(rows).toHaveLength(2)
+    const marks = [...rows].map((row) => row.querySelector('.picker-row-provider')?.textContent)
+    expect(marks).toContain('智谱 GLM')
+    expect(marks).toContain('OpenRouter')
+
+    cleanup()
+  })
+
+  it('按供应商展示名也能搜到该家的模型', async () => {
+    const wrapper = await openPicker(
+      mountPicker({
+        models: [{ id: 'MiniMax-M3.1-Flash', name: 'MiniMax-M3.1-Flash', provider: 'minimax-wu' }],
+        providerAliases: { 'minimax-wu': 'minimax-code-wu' },
+      }),
+    )
+    await searchFor(wrapper, 'code-wu')
+
+    expect(document.body.querySelectorAll('.picker-row')).toHaveLength(1)
+
+    cleanup()
+  })
+})
+
 describe('ModelPicker：空清单的两种呈现', () => {
   it('清单为空且仍在加载 → 显示「正在加载模型…」（不是「没有匹配的模型」）', async () => {
     const wrapper = await openPicker(mountPicker({ models: [], loading: true }))
@@ -413,9 +458,9 @@ describe('ModelPicker：空清单的两种呈现', () => {
 })
 
 describe('ModelPicker：触发按钮显示名', () => {
-  it('有友好名时补上供应商前缀（同名模型跨供应商能看出是哪家）', () => {
+  it('有友好名时补上供应商**展示名**前缀（同名模型跨供应商能看出是哪家）', () => {
     const wrapper = mountPicker({ modelValue: 'zhipu/glm-5.2', label: 'GLM 5.2' })
-    expect(wrapper.find('.picker-trigger-label').text()).toBe('zhipu/GLM 5.2')
+    expect(wrapper.find('.picker-trigger-label').text()).toBe('智谱 GLM/GLM 5.2')
     cleanup()
   })
 
@@ -425,9 +470,18 @@ describe('ModelPicker：触发按钮显示名', () => {
     cleanup()
   })
 
-  it('无友好名时回落选择器原文', () => {
+  it('无友好名时用展示名拼选择器（内置走品牌名）', () => {
     const wrapper = mountPicker({ modelValue: 'zhipu/glm-5.2' })
-    expect(wrapper.find('.picker-trigger-label').text()).toBe('zhipu/glm-5.2')
+    expect(wrapper.find('.picker-trigger-label').text()).toBe('智谱 GLM/glm-5.2')
+    cleanup()
+  })
+
+  it('models.yml 里的别名优先于品牌名（同一家的名字各界面一致）', () => {
+    const wrapper = mountPicker({
+      modelValue: 'minimax-wu/MiniMax-M3.1-Flash',
+      providerAliases: { 'minimax-wu': 'minimax-code-wu' },
+    })
+    expect(wrapper.find('.picker-trigger-label').text()).toBe('minimax-code-wu/MiniMax-M3.1-Flash')
     cleanup()
   })
 })

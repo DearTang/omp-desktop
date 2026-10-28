@@ -101,6 +101,16 @@ fn parse_catalog(payload: &Value, saved_at: i64) -> Result<Catalog, String> {
         .filter_map(|item| {
             // 模型名：id 取「/」后段转小写（"z-ai/glm-5.3" → "glm-5.3"），与用户填的模型 id 对齐
             let raw_id = item.get("id").and_then(Value::as_str)?;
+            // `~` 前缀是 OpenRouter 的**动态别名**（`~deepseek/deepseek-flash-latest`），
+            // 会在多个真实模型之间漂移，能力字段取的是路由里最大的那个：实测
+            // `deepseek-flash-latest` 声明 max_completion_tokens=943718，而真实的
+            // `deepseek-v4.1-flash` 只有 131072。这类条目一旦被模糊匹配命中，就会把
+            // 虚高的输出上限写进 models.yml，之后每次请求都被上游 400
+            // （`Invalid max_tokens value, the valid range of max_tokens is [1, 393216]`）。
+            // 别名不是可配置的模型，直接不进目录。
+            if raw_id.starts_with('~') {
+                return None;
+            }
             let name = raw_id.rsplit('/').next()?.trim().to_lowercase();
             if name.is_empty() {
                 return None;
@@ -455,6 +465,35 @@ mod tests {
         // 未提供 max_completion_tokens → 兜底默认值
         assert_eq!(catalog.models[1].output_length, DEFAULT_OUTPUT_LENGTH);
         assert!(!catalog.models[1].reasoning);
+    }
+
+    /// 回归：OpenRouter 的 `~vendor/model-latest` 动态别名不入目录。
+    ///
+    /// 实测 `~deepseek/deepseek-flash-latest` 声明 max_completion_tokens=943718，
+    /// 而真实模型 `deepseek-v4.1-flash` 只有 131072；别名一旦被模糊匹配命中，
+    /// 就会把虚高上限写进 models.yml，导致每次请求都被上游 400。
+    #[test]
+    fn parse_drops_dynamic_tilde_aliases() {
+        let payload: Value = serde_json::json!({
+            "data": [
+                {
+                    "id": "~deepseek/deepseek-flash-latest",
+                    "context_length": 1_048_576,
+                    "top_provider": { "max_completion_tokens": 943_718 }
+                },
+                {
+                    "id": "deepseek/deepseek-v4.1-flash",
+                    "context_length": 1_048_576,
+                    "top_provider": { "max_completion_tokens": 131_072 }
+                }
+            ]
+        });
+        let catalog = parse_catalog(&payload, 1).unwrap();
+        assert_eq!(catalog.models.len(), 1, "动态别名不应进目录");
+        assert_eq!(catalog.models[0].name, "deepseek-v4.1-flash");
+        // 别名被丢掉后，`deepseek-flash` 这类模糊 id 不再命中虚高条目
+        assert_eq!(fuzzy_output(&catalog.models, "deepseek-flash"), None);
+        assert_eq!(fuzzy_output(&catalog.models, "deepseek-v4.1-flash"), Some(131_072));
     }
 
     #[test]

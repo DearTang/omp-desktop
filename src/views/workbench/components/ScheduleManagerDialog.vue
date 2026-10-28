@@ -206,14 +206,8 @@ watch(
   },
 )
 
-/** 供应商 id → 别名（缺省 = id）：与 ComposerBar 同款，级联一级 / 触发按钮用别名 */
-const providerAliases = computed<Record<string, string>>(() => {
-  const map: Record<string, string> = {}
-  for (const provider of settings.providers) {
-    map[provider.id] = provider.alias || provider.id
-  }
-  return map
-})
+/** 供应商 id → 展示名：与 ComposerBar 同款，级联一级 / 触发按钮用同一个名字 */
+const providerAliases = computed<Record<string, string>>(() => settings.providerAliasMap)
 
 /** 供应商展示顺序：模型管理页拖拽排好的清单原样传给选择器，分组序保持一致 */
 const providerOrderList = computed(() => settings.providerOrder)

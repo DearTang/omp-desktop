@@ -19,6 +19,7 @@ import {
   pickTierPercent,
   resolveModelThreshold,
   sortTiersDesc,
+  syncThresholdsWithTiers,
   thresholdKey,
   validateTiers,
 } from '@/config/compactTiers'
@@ -247,5 +248,66 @@ describe('匹配键构造', () => {
   it('缺段返回空串，由调用方过滤', () => {
     expect(thresholdKey({ provider: '', modelId: 'gpt-5.2' })).toBe('')
     expect(thresholdKey({ provider: 'openai', modelId: '' })).toBe('')
+  })
+})
+
+describe('分档变化后同步已有阈值', () => {
+  const oldTiers = sortTiersDesc(DEFAULT_COMPACT_TIERS)
+  // 用户把 512k 档从 60% 调到 55%
+  const newTiers = sortTiersDesc([{ minWindow: 512_000, percent: 55 }, ...DEFAULT_COMPACT_TIERS.slice(1)])
+  const targets = [
+    { provider: 'openai', modelId: 'gpt-5.2', contextWindow: 1_000_000 },
+    { provider: 'openai', modelId: 'gpt-5.2-mini', contextWindow: 1_000_000 },
+    { provider: 'zhipu-coding-plan', modelId: 'glm-5.3', contextWindow: 200_000 },
+  ]
+
+  it('残留旧档值的精确键按新档改写', () => {
+    const { records, changed } = syncThresholdsWithTiers(
+      targets,
+      { 'openai/gpt-5.2': '60%', 'openai/gpt-5.2-mini': '72%', 'zhipu-coding-plan/glm-5.3': '85%' },
+      oldTiers,
+      newTiers,
+    )
+    // 60% 正是旧档给 1M 窗口的值 → 改；72% 是手调的 → 留；85% 档没变 → 不动
+    expect(records).toEqual({
+      'openai/gpt-5.2': '55%',
+      'openai/gpt-5.2-mini': '72%',
+      'zhipu-coding-plan/glm-5.3': '85%',
+    })
+    expect(changed).toBe(1)
+  })
+
+  it('没有精确键的模型不会被凭空补上（只改已有记录）', () => {
+    const { records, changed } = syncThresholdsWithTiers(targets, {}, oldTiers, newTiers)
+    expect(records).toEqual({})
+    expect(changed).toBe(0)
+  })
+
+  it('固定 token / 通配键不参与同步：前者是绝对值，后者无单一窗口', () => {
+    const { records, changed } = syncThresholdsWithTiers(
+      targets,
+      { 'openai/gpt-5.2': '170k', 'openai/*': '60%' },
+      oldTiers,
+      newTiers,
+    )
+    expect(records).toEqual({ 'openai/gpt-5.2': '170k', 'openai/*': '60%' })
+    expect(changed).toBe(0)
+  })
+
+  it('档位边界本身变化时按新档重新判定', () => {
+    // 200k 这一档的下界被抬到 256k：200k 的模型从 85% 档落回兜底档 90%
+    const shifted = sortTiersDesc([
+      { minWindow: 512_000, percent: 60 },
+      { minWindow: 256_000, percent: 85 },
+      { minWindow: 0, percent: 90 },
+    ])
+    const { records, changed } = syncThresholdsWithTiers(
+      targets,
+      { 'zhipu-coding-plan/glm-5.3': '85%' },
+      oldTiers,
+      shifted,
+    )
+    expect(records['zhipu-coding-plan/glm-5.3']).toBe('90%')
+    expect(changed).toBe(1)
   })
 })

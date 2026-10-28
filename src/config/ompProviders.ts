@@ -261,6 +261,42 @@ export const OMP_PROVIDER_PRESETS: OmpProviderPreset[] = [
 /** 模型上下文窗口缺省值：拿不到真实窗口时按 200k 计（自动压缩判定/占比展示都要用） */
 export const DEFAULT_CONTEXT_WINDOW = 200_000
 
+/**
+ * 输出上限相对上下文窗口的收敛系数。
+ *
+ * 上游只接受「不超过自己的输出上限」的 `max_tokens`，超了直接 400（实测报错形如
+ * `Invalid max_tokens value, the valid range of max_tokens is [1, 393216]`）。
+ * 而 `max_tokens` 不可能超过模型的上下文窗口 —— 一个模型再怎么声明，单次输出
+ * 也塞不进比总窗口更多的 token。所以把「上下文窗口的 1/3」当参考上界：真实的
+ * 输出上限（64k / 128k / 131072）都在这个比例之内，而把上下文窗口本身误填进
+ * 输出上限的错误值（如 1048576）会被这条拦住。
+ */
+const OUTPUT_TO_CONTEXT_RATIO = 3
+
+/**
+ * 把输出上限收敛进「不会触发上游 400」的区间，返回收敛后的值。
+ *
+ * 三条规则，按顺序取最小值：
+ * 1. 不小于 0（负值无意义，0 = 交给 omp 用目录缺省）；
+ * 2. 不超过上下文窗口的 1/3（见 {@link OUTPUT_TO_CONTEXT_RATIO}）；
+ * 3. 不超过 `ceiling`（OpenRouter 目录声明的输出上限，拿不到就不限）。
+ *
+ * **不静默改用户已保存的值**：此函数只用于「元数据回填」与「编辑框校验」，
+ * 用户在 models.yml 里手写的值原样保留——他要真想试一个越界值，我们不该替他决定。
+ */
+export function clampOutputTokens(value: number, contextWindow: number, ceiling?: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0
+  const byContext = contextWindow > 0 ? Math.floor(contextWindow / OUTPUT_TO_CONTEXT_RATIO) : Number.POSITIVE_INFINITY
+  const limit = Math.min(byContext, ceiling && ceiling > 0 ? ceiling : Number.POSITIVE_INFINITY)
+  return Math.min(Math.floor(value), Number.isFinite(limit) ? limit : Math.floor(value))
+}
+
+/** 输出上限是否越界（供编辑框告警；0 = 未设置，不算越界） */
+export function outputTokensOutOfRange(value: number, contextWindow: number, ceiling?: number): boolean {
+  if (!Number.isFinite(value) || value <= 0) return false
+  return value > clampOutputTokens(value, contextWindow, ceiling)
+}
+
 /** 预设模型 → models.yml 的模型条目（缺省值：文本输入、支持工具调用、窗口缺省 200k） */
 export function presetModelToCustom(model: OmpPresetModel): OmpCustomModel {
   return {

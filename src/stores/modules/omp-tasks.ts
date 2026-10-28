@@ -172,7 +172,7 @@ export function projectNameOf(cwd: string): string {
  *
  * 时间戳取不到（老会话文件没有 header timestamp）时退化为纯文案。
  *
- * 导出：侧栏（setTasks）与回收站折叠副本分区（RecycleBinDrawer）必须同口径，
+ * 导出：侧栏（setTasks）与回收站折叠副本分区（RecycleBinDialog）必须同口径，
  * 否则同一个未命名会话在两处显示成不同名字。
  */
 export function unnamedTitle(timestamp: string): string {

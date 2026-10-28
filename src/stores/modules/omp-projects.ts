@@ -348,6 +348,16 @@ export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
       else this.collapsedTags[tag] = true
     },
 
+    /** 批量设置标签组折叠（工具行「全部收起/全部展开」用；语义同 setGroupsCollapsed） */
+    setTagsCollapsed(tags: string[], collapsed: boolean): void {
+      const next = { ...this.collapsedTags }
+      for (const tag of tags) {
+        if (collapsed) next[tag] = true
+        else delete next[tag]
+      }
+      this.collapsedTags = next
+    },
+
     /* ---------- 归档 / 恢复 ---------- */
 
     /**

@@ -116,8 +116,9 @@ fn where_hits(program: &str) -> Vec<String> {
     let mut cmd = Command::new("cmd");
     cmd.arg("/C").arg("where").arg(program);
     hide_window(&mut cmd);
-    // 安装后刷新过的 PATH 覆盖要一并给 where，否则新装的 omp 定位不到
-    crate::omp_bin::apply_path_override(&mut cmd);
+    // 安装后刷新过的 PATH 覆盖 + 「装着 omp 但不在 PATH 上」的安装目录要一并给 where，
+    // 否则新装的 omp 定位不到
+    crate::omp_bin::apply_omp_path(&mut cmd);
     let out = match cmd.stdout(Stdio::piped()).stderr(Stdio::null()).output() {
         Ok(out) => out,
         Err(_) => return Vec::new(),
@@ -148,9 +149,14 @@ fn pick_executable_hit(hits: &[String]) -> Option<String> {
 }
 
 /// 定位 omp 可执行文件：Windows 用 `where`，类 Unix 用 `which`（缺失时回落 `command -v`）。
+///
+/// `where` 的查询 PATH 里已经带上了「装着 omp 但不在用户 PATH 上」的安装目录
+/// （bun 全局布局 ~/.bun/bin 就是官方脚本在「bun 来自 npm」时的落点），
+/// 所以老口径（PATH 顺序里第一个可执行项）保持不变；真的一条都没有时，
+/// 再兜底扫一遍已知安装目录，避免把「装好了」误判成「没装」。
 #[cfg(target_os = "windows")]
 fn locate_omp() -> Option<String> {
-    pick_executable_hit(&where_hits("omp"))
+    pick_executable_hit(&where_hits("omp")).or_else(|| crate::omp_bin::ensure_omp_visible())
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -452,9 +458,9 @@ fn update_argv(channel: &str, pinned: Option<&str>) -> Option<Vec<String>> {
     }
 }
 
-fn truncate_output(text: String) -> String {
+fn truncate_output(text: &str) -> String {
     if text.chars().count() <= UPDATE_OUTPUT_LIMIT {
-        return text;
+        return text.to_string();
     }
     let head: String = text.chars().take(UPDATE_OUTPUT_LIMIT).collect();
     format!("{head}\n…（输出已截断）")
@@ -690,19 +696,63 @@ fn run_quiet(
         }
     }
 
-    Ok((status.code(), truncate_output(text.trim().to_string())))
+    Ok((status.code(), truncate_output(text.trim())))
 }
 
-/// 取输出的首个非空行作为摘要（命令报错通常第一行就是原因，如
-/// `error: Unknown option '--self'`）；仅剩退出码时也能给出一点可读信息。
-fn summarize_output(output: &str) -> String {
-    let line = output
+/// 一行输出像不像「失败原因」（中英文常见标记）。
+fn is_error_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.starts_with("error")
+        || lower.contains("error:")
+        || lower.contains("failed")
+        || lower.contains("failure")
+        || lower.contains("exception")
+        || line.contains("失败")
+        || line.contains("错误")
+}
+
+/// 输出里最后一个带错误标记的行（没有则空）。
+///
+/// 与 `pick_error_line` 的区别：不拿「最后一行」兜底 —— 成功输出末尾往往是
+/// 「Run 'omp' to get started!」这类客套话，当成失败原因会误导人。
+fn last_error_line(output: &str) -> String {
+    output
         .lines()
         .map(|item| item.trim())
-        .find(|item| !item.is_empty())
+        .filter(|item| !item.is_empty() && is_error_line(item))
+        .next_back()
+        .unwrap_or("")
+        .chars()
+        .take(200)
+        .collect()
+}
+
+/// 从命令输出里挑最有诊断价值的一行作为失败原因。
+///
+/// **不能取首行**：官方安装脚本的输出首行恒是进度文案（`Installing via bun...`），
+/// 真正的原因在末尾的 stderr（`Failed to install ... via bun` 及其原因）——
+/// 只看首行时界面只能给出「Installing via bun...（退出码 1）」这种没法排障的话
+/// （2026-10-28 实测，用户据此无法判断是网络断还是装坏了）。
+///
+/// 策略：优先带错误标记的行，取**最后**一条（末尾的 throw 消息比前面的告警更接近
+/// 根因）；没有错误标记时退到最后一个非空行。
+fn pick_error_line(output: &str) -> String {
+    let lines: Vec<&str> = output
+        .lines()
+        .map(|item| item.trim())
+        .filter(|item| !item.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let picked = lines
+        .iter()
+        .rev()
+        .find(|line| is_error_line(line))
+        .or_else(|| lines.last())
+        .copied()
         .unwrap_or("");
-    let trimmed: String = line.chars().take(200).collect();
-    trimmed
+    picked.chars().take(200).collect()
 }
 
 fn run_update(channel: &str, target_version: Option<&str>) -> Result<OmpUpdateResult, String> {
@@ -799,9 +849,9 @@ fn run_update(channel: &str, target_version: Option<&str>) -> Result<OmpUpdateRe
             // 健康检查失败（可能含回滚结果）：这是比更新命令输出更进一步的结论，优先展示
             rollback_note
         } else {
-            // 优先把命令自己的首行错误回给界面（「退出码 1」本身无法定位问题），
+            // 优先把命令自己的错误行回给界面（「退出码 1」本身无法定位问题），
             // 拿不到输出时退回退出码描述
-            let detail = summarize_output(&output);
+            let detail = pick_error_line(&output);
             match (exit_code, detail.is_empty()) {
                 (Some(code), false) => format!("{detail}（退出码 {code}）{hint}"),
                 (Some(code), true) => format!("更新命令退出码 {code}{hint}"),
@@ -1017,6 +1067,35 @@ fn refresh_path_from_registry() -> Result<(), String> {
     Ok(())
 }
 
+/// 安装命令的重试策略：失败后再试一次，中间等一小会儿。
+///
+/// 网络抖动是这类安装的主要失败原因（官方脚本要拉约 190MB 原生二进制包，
+/// 一次断流就前功尽弃）——2026-10-28 实测：同样的命令在应用里连挂两次、
+/// 在终端里却是成功的。原地重试一次的成功率明显高于让用户再点一次安装。
+const INSTALL_MAX_ATTEMPTS: u32 = 2;
+const INSTALL_RETRY_DELAY: Duration = Duration::from_secs(5);
+
+/// 执行一条安装命令，失败时按 `attempts` 重试（重试之间等 `delay`）。
+///
+/// 抽成闭包形式是为了能单测重试次数，不必真跑一条会失败的安装命令。
+fn run_with_retry<F>(mut step: F, attempts: u32, delay: Duration) -> Result<(Option<i32>, String), String>
+where
+    F: FnMut() -> Result<(Option<i32>, String), String>,
+{
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let (code, output) = step()?;
+        if code == Some(0) || attempt >= attempts {
+            return Ok((code, output));
+        }
+        log::warn!("安装命令第 {attempt} 次失败（退出码 {code:?}），{} 秒后重试", delay.as_secs());
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+    }
+}
+
 fn run_install(mode: &str) -> Result<OmpInstallResult, String> {
     let mode = mode.trim().to_ascii_lowercase();
     if !cfg!(target_os = "windows") {
@@ -1041,7 +1120,11 @@ fn run_install(mode: &str) -> Result<OmpInstallResult, String> {
         let is_bun_step = argv.iter().any(|arg| arg.contains("bun.sh") || arg.contains("bun@latest"));
         let label = if is_bun_step { "升级 bun" } else { "安装 omp" };
         let argv_ref: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let (code, output) = run_quiet(&argv_ref, INSTALL_TIMEOUT, None, label)?;
+        let (code, output) = run_with_retry(
+            || run_quiet(&argv_ref, INSTALL_TIMEOUT, None, label),
+            INSTALL_MAX_ATTEMPTS,
+            INSTALL_RETRY_DELAY,
+        )?;
         exit_code = code;
         if !combined.is_empty() {
             combined.push_str("\n…\n");
@@ -1055,21 +1138,50 @@ fn run_install(mode: &str) -> Result<OmpInstallResult, String> {
 
     let path_refreshed = refresh_path_from_registry().is_ok();
     let (version_after, raw_after, probe_failure) = probe_health();
-    let mut ok = exit_code == Some(0);
-    let mut note = String::new();
-    if ok && version_after.is_empty() {
-        if !path_refreshed {
-            // 命令成功但本进程环境看不到新目录：不能断言失败，提示重启后复检
-            note = "安装命令已完成；未能自动刷新环境变量，请重启应用后再检测".to_string();
+
+    // 结论分三层，别混成一句「失败」：
+    // 1) 安装脚本自己失败 → 报脚本的错误行 + 退出码（错误行不是首行，见 pick_error_line）
+    // 2) 脚本成功但仍认不出 omp → 报「装完了但没找到」，并说明 PATH 没刷新的那一层
+    // 3) 脚本成功且 omp 可用 → 成功
+    let script_ok = exit_code == Some(0);
+    let ok = script_ok && !version_after.is_empty();
+    let exit_text = exit_code.map(|code| code.to_string()).unwrap_or_default();
+    let error = if !script_ok {
+        let detail = pick_error_line(&combined);
+        if detail.is_empty() {
+            format!("安装命令失败（退出码 {exit_text}）")
         } else {
-            ok = false;
+            format!("{detail}（退出码 {exit_text}）")
         }
-    }
+    } else if version_after.is_empty() {
+        // 脚本「成功」了却认不出 omp：这里只取真正的错误行，别把脚本末尾的
+        // 客套话（Run 'omp' to get started!）当成失败原因
+        let detail = last_error_line(&combined);
+        let mut text = if detail.is_empty() {
+            "安装命令已完成，但仍未找到可用的 omp".to_string()
+        } else {
+            format!("安装命令已完成，但仍未找到可用的 omp：{detail}")
+        };
+        if !path_refreshed {
+            text.push_str("；未能自动刷新系统 PATH，请重启应用后再检测");
+        } else {
+            let detail = health_failure_detail(&raw_after, &probe_failure);
+            if !detail.is_empty() {
+                text.push_str(&format!("：{detail}"));
+            }
+        }
+        text
+    } else {
+        String::new()
+    };
 
     if ok {
         log::info!("omp {mode} 完成：{version_before} → {version_after}");
     } else {
-        log::warn!("omp {mode} 失败：exit={exit_code:?} {note}");
+        log::warn!("omp {mode} 失败：exit={exit_code:?} {error}");
+        // 完整输出也进日志：界面上只有一行摘要，排障时真正有用的是脚本自己的原文
+        // （2026-10-28：界面只显示「Installing via bun...（退出码 1）」，日志里也没有原文）
+        log::info!("omp {mode} 输出：{}", truncate_output(&combined));
     }
 
     Ok(OmpInstallResult {
@@ -1080,16 +1192,7 @@ fn run_install(mode: &str) -> Result<OmpInstallResult, String> {
             .map(|argv| argv.join(" "))
             .collect::<Vec<_>>()
             .join(" && "),
-        error: if ok {
-            note
-        } else {
-            let detail = summarize_output(&combined);
-            if detail.is_empty() {
-                health_failure_detail(&raw_after, &probe_failure)
-            } else {
-                format!("{detail}（退出码 {code}）", code = exit_code.map(|c| c.to_string()).unwrap_or_default())
-            }
-        },
+        error,
         output: combined,
         exit_code,
         version_before,
@@ -1183,7 +1286,7 @@ fn run_gc(apply: bool, flags: &[String]) -> Result<OmpGcResult, String> {
         log::warn!("omp gc 失败：apply={apply} exit={exit_code:?}");
     }
     // 先算 error 再移 output：光给「退出码 1」无法定位，优先回 omp 自己吐的那行。
-    // 用 probe_detail 而不是 summarize_output：Bun 的栈输出首行是**源码**（实测
+    // 用 probe_detail 而不是 pick_error_line：Bun 的栈输出首行是**源码**（实测
     // `omp gc --wal --stale` 撞到 gc.lock 时报的是 `58103 | SELECT 1`），
     // probe_detail 锚定行首的 `error:` 才捞得到真正的
     // `error: GC already running: …`。
@@ -1326,6 +1429,104 @@ mod tests {
         std::fs::create_dir_all(&pkg).expect("create package dir");
         std::fs::write(pkg.join("package.json"), "{}").expect("write package.json");
         std::fs::write(dir.join("omp"), "#!/bin/sh\n").expect("write shim");
+    }
+
+    #[test]
+    fn 安装命令失败会重试一次() {
+        // 网络抖动是这类安装的主要失败原因：同一命令原地重试比让用户再点一次靠谱
+        let mut calls = 0;
+        let (code, _output) = run_with_retry(
+            || {
+                calls += 1;
+                Ok((Some(1), "boom".to_string()))
+            },
+            INSTALL_MAX_ATTEMPTS,
+            Duration::ZERO,
+        )
+        .expect("重试后仍应返回结果");
+        assert_eq!(calls, 2, "失败应重试到 INSTALL_MAX_ATTEMPTS 次");
+        assert_eq!(code, Some(1));
+    }
+
+    #[test]
+    fn 安装命令成功不重试() {
+        let mut calls = 0;
+        let (code, _output) = run_with_retry(
+            || {
+                calls += 1;
+                Ok((Some(0), "ok".to_string()))
+            },
+            INSTALL_MAX_ATTEMPTS,
+            Duration::ZERO,
+        )
+        .expect("成功");
+        assert_eq!(code, Some(0));
+        assert_eq!(calls, 1, "成功不应重试");
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn bun_全局目录里的_omp_能被认出() {
+        // 官方脚本用 bun 安装时，omp 落在 ~/.bun/bin；该目录常常不在 PATH 上
+        let Some(dir) = crate::omp_bin::bun_global_bin_dir() else {
+            return;
+        };
+        // 这台机器没有这个布局就跳过
+        if !std::path::Path::new(&dir).join("omp.exe").is_file() {
+            return;
+        }
+        let hit = crate::omp_bin::omp_exe_in_dir(std::path::Path::new(&dir))
+            .expect("bun 全局目录里的 omp 应能被认出");
+        assert!(hit.ends_with("omp.exe"), "命中的应是 omp.exe：{hit}");
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn 检测能认出_不在_path_上的_omp() {
+        // 2026-10-28 的真实故障：omp 装在 ~/.bun/bin（不在 PATH 上），
+        // 桌面端只认 `where omp` 时永远判「未安装」。
+        // 这台机器没装 omp 时跳过。
+        if crate::omp_bin::ensure_omp_visible().is_none() {
+            return;
+        }
+        let status = check_omp_install_impl();
+        assert!(status.installed, "应检出 omp：{}", status.error);
+        assert!(!status.version.is_empty(), "应解析出版本号");
+    }
+
+    #[test]
+    fn 失败原因取末尾错误行而不是首行进度文案() {
+        // 官方安装脚本的输出形态：首行是进度文案，末尾才是真正的失败原因。
+        // 只取首行时界面只能给出「Installing via bun...（退出码 1）」这种没法排障的话。
+        let output = "Installing via bun...\nbun add v1.3.14\nerror: Failed to install @oh-my-pi/pi-coding-agent via bun\n";
+        assert_eq!(
+            pick_error_line(output),
+            "error: Failed to install @oh-my-pi/pi-coding-agent via bun"
+        );
+
+        // 多个错误行时取最后一个（末尾的 throw 更接近根因）
+        let multi = "error: 第一次失败\nwarn: 提示\nerror: 最后一次失败";
+        assert_eq!(pick_error_line(multi), "error: 最后一次失败");
+
+        // 没有错误标记时退到最后一个非空行
+        assert_eq!(pick_error_line("第一行\n最后一行\n"), "最后一行");
+
+        // 中文失败标记同样认
+        assert_eq!(pick_error_line("安装失败：网络超时"), "安装失败：网络超时");
+
+        // 空输出不给出内容（调用方回落到退出码描述）
+        assert_eq!(pick_error_line("   \n\n"), "");
+
+        // 「装完了但没找到」这条分支只取真正的错误行：
+        // 脚本成功输出的末尾客套话不能当成失败原因
+        assert_eq!(
+            last_error_line("Installing via bun...\n[OK] Installed omp via bun\nRun 'omp' to get started!"),
+            ""
+        );
+        assert_eq!(
+            last_error_line("Installing via bun...\nerror: something broke\nRun 'omp' to get started!"),
+            "error: something broke"
+        );
     }
 
     #[test]

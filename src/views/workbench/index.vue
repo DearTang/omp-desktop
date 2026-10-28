@@ -3071,6 +3071,7 @@ onBeforeUnmount(() => {
                 v-model="welcomeModelValue"
                 :models="welcomeModelChoices"
                 :label="welcomeModelLabel"
+                :provider-aliases="settings.providerAliasMap"
                 :provider-order="settings.providerOrder"
                 :model-order="settings.declaredModelOrder"
                 :loading="settings.modelCatalogLoading"
@@ -3315,11 +3316,8 @@ onBeforeUnmount(() => {
    副窗口开着时不会横跨到它下方——见模板里 ComposerBar 的位置）。
    左右内边距让输入框与分隔条/副窗之间有一条缝，两块面板不贴死。 */
 .session-stream {
-  /* 右侧留白 = 任务面板相对状态条的右偏移量。两者必须同源：
-     状态条是 .session-stream 的 flex 子节点（右边界被 padding-right 内缩），
-     而 .session-hud-rail 是 absolute（相对 .session-stream 的 padding box 定 right）。
-     两处各写一个数就会漂——此前 rail 写死 $space-3(12px)、padding-right 是
-     $space-1(4px) / 双栏态 $space-2(8px)，面板右边框始终不在状态条右边框的延长线上。 */
+  /* 消息流列相对本列边框的右留白。它只是「卡片边框的右边界」，
+     **不是**任务面板的右偏移量：面板对齐的是卡片内容右边界，见 .session-hud-rail。 */
   --stream-pad-right: #{$space-1};
   min-width: 0;
   min-height: 0;
@@ -3365,10 +3363,14 @@ onBeforeUnmount(() => {
      状态条改内边距或字号时这里自动跟上（此前是 48px 魔法数字，
      状态条一改高度面板就压住右侧读数）。--status-bar-h 由本文件的 .session-pane 定义。 */
   top: calc(var(--status-bar-h, 36px) + #{$space-2});
-  /* 与状态条右边框同一条线：状态条是 flex 子节点（右边界 = padding box 内缩
-     --stream-pad-right），absolute 的 right 同样从 padding box 量，故同值即对齐。
-     变量由 .session-stream 定义，双栏态切换 padding 时这里自动跟上。 */
-  right: var(--stream-pad-right, #{$space-1});
+  /* 与消息流正文（提问块 / 工具卡）的右边界对齐，不是与状态条卡片的**外边框**对齐：
+     正文还要再往里缩一档（消息流内边距 $space-4），滚动条槽就落在那一档里。
+     面板若贴到状态条外边框那条线，整条滚动条都被压在面板底下点不到
+     （用户 2026-10-28 报）。
+     这一档 = .message-list 的 padding-right（扣掉滚动条槽、槽位又恒定占位，
+     两者相加恒为 $space-4）。absolute 的 right 从 padding box 量，
+     所以还要加上本列自身的 padding。 */
+  right: calc(var(--stream-pad-right, #{$space-1}) + #{$space-4});
   bottom: $space-2;
   z-index: 6;
   display: flex;

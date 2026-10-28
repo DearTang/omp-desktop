@@ -9,6 +9,14 @@ use std::path::Path;
 #[cfg(target_os = "windows")]
 const OMP_ENTRY_RELATIVE: &str = "node_modules\\@oh-my-pi\\pi-coding-agent\\dist\\cli.js";
 
+/// bun 全局安装布局里 omp 入口脚本的相对路径（相对 ~/.bun 目录）。
+///
+/// bun 的全局安装把 shim 放在 ~/.bun/bin，包放在 ~/.bun/install/global/node_modules ——
+/// shim 与包**不在同一目录树下**，按 shim 目录拼 `node_modules/...` 永远找不到入口。
+#[cfg(target_os = "windows")]
+const BUN_GLOBAL_ENTRY_RELATIVE: &str =
+    "install\\global\\node_modules\\@oh-my-pi\\pi-coding-agent\\dist\\cli.js";
+
 /// 安装脚本写进注册表的 PATH 覆盖（安装/修复完成后刷新一次）。
 ///
 /// 不写进进程环境：Rust 的 `set_var` 在多线程下与其它线程读环境变量存在竞态
@@ -63,31 +71,191 @@ fn effective_path() -> Option<std::ffi::OsString> {
     std::env::var_os("PATH")
 }
 
-/// PATH 各目录里 omp shim 所在目录，按 PATH 顺序去重
+/// 某目录里 omp 可执行文件的命中。
+///
+/// 认 .cmd / .exe 在前，无扩展名的 POSIX 壳（bun 做的 `omp`）在后：Windows 上
+/// 只有带扩展名的能直接跑，POSIX 壳只是同目录的副产品。
 #[cfg(target_os = "windows")]
-fn omp_install_dirs() -> Vec<String> {
-    let Some(path) = effective_path() else {
-        return Vec::new();
-    };
-    let mut dirs: Vec<String> = Vec::new();
-    for directory in std::env::split_paths(&path) {
-        // npm/bun 装出来的是 omp.cmd（另有无扩展名的 POSIX 壳）；nvmd 之类会给 omp.exe。
-        // 每个目录只认第一个命中项，顺序即用户实际调用 omp 时的解析顺序。
-        for name in ["omp.cmd", "omp", "omp.exe"] {
-            let candidate = directory.join(name);
-            if !candidate.is_file() {
-                continue;
-            }
-            if let Some(parent) = candidate.parent() {
-                let dir = parent.to_string_lossy().to_string();
-                if !dirs.contains(&dir) {
-                    dirs.push(dir);
-                }
-            }
-            break;
+pub(crate) fn omp_exe_in_dir(dir: &Path) -> Option<String> {
+    for name in ["omp.cmd", "omp.exe", "omp"] {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().to_string());
+        }
+    }
+    None
+}
+
+/// bun 全局安装的 bin 目录（%USERPROFILE%\.bun\bin）。
+///
+/// 官方脚本只在**自己装 bun** 时才会把这个目录写进 PATH；bun 来自 npm 时它
+/// 跳过 bun.sh 安装，于是 omp 落在这个目录里、却不在 PATH 上（2026-10-28 实测）。
+/// 只靠 `where omp` 定位就会漏掉它 —— 安装明明成功，界面却报「未安装」。
+#[cfg(target_os = "windows")]
+pub(crate) fn bun_global_bin_dir() -> Option<String> {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+    let dir = Path::new(&home).join(".bun").join("bin");
+    dir.is_dir().then(|| dir.to_string_lossy().to_string())
+}
+
+/// npm 全局前缀（`npm config get prefix`）。
+///
+/// 要起一次子进程（几百毫秒），结果缓存住：定位 omp 是启动期的高频动作，
+/// 不能每次都问一遍 npm。
+#[cfg(target_os = "windows")]
+fn npm_prefix_dir() -> Option<String> {
+    static PREFIX: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "npm", "config", "get", "prefix"]);
+        // GUI 进程拉起控制台子进程会弹黑窗，与 where_hits / spawn_omp 同一处理
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let output = cmd.output().ok()?;
+        let text = decode_child_output(&output.stdout);
+        // npm 可能先打警告行，取最后一个非空行当前缀
+        let value = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .next_back()
+            .map(str::to_string)?;
+        if value.starts_with('-') {
+            return None;
+        }
+        Some(value)
+    });
+    PREFIX.clone()
+}
+
+/// 已知但常常不在 PATH 上的 omp 安装目录（bun 全局 bin）。
+#[cfg(target_os = "windows")]
+fn known_omp_dirs() -> Vec<String> {
+    bun_global_bin_dir().into_iter().collect()
+}
+
+/// 兜底安装目录：已知目录之外再问一次 npm 前缀 —— 自定义 prefix 不在 PATH 上时命中。
+#[cfg(target_os = "windows")]
+fn fallback_omp_dirs() -> Vec<String> {
+    let mut dirs = known_omp_dirs();
+    if let Some(dir) = npm_prefix_dir() {
+        if !dirs.iter().any(|item| item.eq_ignore_ascii_case(&dir)) {
+            dirs.push(dir);
         }
     }
     dirs
+}
+
+/// 所有 omp 安装目录：先 PATH（用户实际命中的顺序），再已知安装目录。
+#[cfg(target_os = "windows")]
+fn omp_install_dirs() -> Vec<String> {
+    let mut dirs: Vec<String> = Vec::new();
+    let push = |dir: String, dirs: &mut Vec<String>| {
+        if !dirs.iter().any(|item| item.eq_ignore_ascii_case(&dir)) {
+            dirs.push(dir);
+        }
+    };
+    if let Some(path) = effective_path() {
+        for directory in std::env::split_paths(&path) {
+            if omp_exe_in_dir(&directory).is_some() {
+                push(directory.to_string_lossy().to_string(), &mut dirs);
+            }
+        }
+    }
+    for dir in known_omp_dirs() {
+        if omp_exe_in_dir(Path::new(&dir)).is_some() {
+            push(dir, &mut dirs);
+        }
+    }
+    dirs
+}
+
+/// 把目录并进进程 PATH 覆盖（覆盖不存在时以进程 PATH 为基底）。
+///
+/// 只改应用内的覆盖值，不动用户注册表：桌面端要的是「自己能跑起来」，
+/// 往系统 PATH 里塞目录属于替用户改环境，超出应用该做的范围。
+#[cfg(target_os = "windows")]
+fn extend_path_override(dir: &str) {
+    // 一次写锁内完成「读 → 合并 → 写」：分两次加锁时两个调用会读到同一份旧值，
+    // 后写的覆盖掉先写的，其中一个目录静默丢失。
+    let mut guard = match PATH_OVERRIDE.write() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            log::warn!("PATH 覆盖写入失败（锁中毒）：{poisoned}");
+            return;
+        }
+    };
+    // 用 var_os 而不是 var：PATH 含非 UTF-8 目录时 var 返回 Err，
+    // 覆盖会以空串为基底重建成只剩新目录，等于把用户 PATH 清空。
+    let base = guard
+        .clone()
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    let mut parts: Vec<std::path::PathBuf> = std::env::split_paths(&base).collect();
+    let target = std::path::PathBuf::from(dir);
+    if parts
+        .iter()
+        .any(|part| part.as_os_str().eq_ignore_ascii_case(target.as_os_str()))
+    {
+        return;
+    }
+    parts.push(target);
+    // join_paths 失败（目录含引号）时保持原覆盖不动，不要先 take 再失败
+    if let Ok(merged) = std::env::join_paths(parts) {
+        *guard = Some(merged.to_string_lossy().to_string());
+    }
+}
+
+/// 定位 omp 可执行文件：PATH 优先，其次已知安装目录。
+///
+/// 命中「装着 omp 但不在 PATH 上」的目录时，把它并进进程 PATH 覆盖：后续
+/// `cmd /C omp` 与 `where omp` 才能看到它（桌面端所有 omp 子进程都走这条 PATH）。
+#[cfg(target_os = "windows")]
+pub fn ensure_omp_visible() -> Option<String> {
+    if let Some(path) = effective_path() {
+        for directory in std::env::split_paths(&path) {
+            if let Some(hit) = omp_exe_in_dir(&directory) {
+                return Some(hit);
+            }
+        }
+    }
+    // PATH 上没有：去已知目录找（bun 全局 bin → npm 前缀）
+    for dir in fallback_omp_dirs() {
+        if let Some(hit) = omp_exe_in_dir(Path::new(&dir)) {
+            extend_path_override(&dir);
+            log::info!("omp 不在 PATH 上，已把 {dir} 并入应用内 PATH");
+            return Some(hit);
+        }
+    }
+    None
+}
+
+/// omp 可见的 PATH：当前生效 PATH + omp 所在目录（去重、保持顺序）。
+#[cfg(target_os = "windows")]
+fn omp_visible_path() -> Option<std::ffi::OsString> {
+    let base = effective_path()?;
+    let mut parts: Vec<std::path::PathBuf> = std::env::split_paths(&base).collect();
+    for dir in omp_install_dirs() {
+        let candidate = std::path::PathBuf::from(&dir);
+        if !parts
+            .iter()
+            .any(|part| part.as_os_str().eq_ignore_ascii_case(candidate.as_os_str()))
+        {
+            parts.push(candidate);
+        }
+    }
+    std::env::join_paths(parts).ok()
+}
+
+/// 给子进程注入「omp 可见」的 PATH：既带安装后刷新过的覆盖，也补上
+/// 「装着 omp 但不在 PATH 上」的安装目录（bun 全局布局最常见）。
+#[cfg(target_os = "windows")]
+pub fn apply_omp_path(command: &mut Command) {
+    // 先带上「安装后刷新过的 PATH 覆盖」（有覆盖才注入）
+    apply_path_override(command);
+    // 再补上 omp 所在目录：覆盖本身来自注册表 PATH，未必含 bun 全局 bin 这类目录
+    if let Some(path) = omp_visible_path() {
+        command.env("PATH", path);
+    }
 }
 
 /// 在 PATH 上找可执行文件
@@ -100,6 +268,20 @@ fn find_on_path(exe: &str) -> Option<String> {
         .map(|found| found.to_string_lossy().to_string())
 }
 
+/// 某安装目录下 omp 入口脚本的候选位置。
+///
+/// - npm 全局装法：`<prefix>/node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js`
+/// - bun 全局装法：shim 在 `~/.bun/bin`，包在 `~/.bun/install/global/node_modules` 下
+///   （shim 与包不在同一目录树，按 shim 目录拼 node_modules 找不到）
+#[cfg(target_os = "windows")]
+fn omp_entry_candidates(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut candidates = vec![dir.join(OMP_ENTRY_RELATIVE)];
+    if let Some(parent) = dir.parent() {
+        candidates.push(parent.join(BUN_GLOBAL_ENTRY_RELATIVE));
+    }
+    candidates
+}
+
 /// 解析出可直启的 omp 入口；解析不出返回 None，调用方退回 `cmd /C omp`。
 ///
 /// 直启少了两层进程转发（cmd 与 npm 批处理 shim），argv 与工作目录都按原始值直达
@@ -107,23 +289,24 @@ fn find_on_path(exe: &str) -> Option<String> {
 #[cfg(target_os = "windows")]
 pub fn resolve_omp_direct_launch() -> Option<OmpLaunch> {
     for dir in omp_install_dirs() {
-        let entry = Path::new(&dir).join(OMP_ENTRY_RELATIVE);
-        if !entry.is_file() {
-            // 不是 npm/bun 布局的 omp（例如独立二进制），交给原路径处理。
-            continue;
-        }
-        // 与 shim 一致：优先用安装目录自带的 bun.exe，其次才用 PATH 上的 bun。
-        let local_bun = Path::new(&dir).join("bun.exe");
-        let program = if local_bun.is_file() {
-            Some(local_bun.to_string_lossy().to_string())
-        } else {
-            find_on_path("bun.exe")
-        };
-        if let Some(program) = program {
-            return Some(OmpLaunch {
-                program,
-                entry: entry.to_string_lossy().to_string(),
-            });
+        for entry in omp_entry_candidates(Path::new(&dir)) {
+            if !entry.is_file() {
+                // 不是 npm/bun 布局的 omp（例如独立二进制），交给原路径处理。
+                continue;
+            }
+            // 与 shim 一致：优先用安装目录自带的 bun.exe，其次才用 PATH 上的 bun。
+            let local_bun = Path::new(&dir).join("bun.exe");
+            let program = if local_bun.is_file() {
+                Some(local_bun.to_string_lossy().to_string())
+            } else {
+                find_on_path("bun.exe")
+            };
+            if let Some(program) = program {
+                return Some(OmpLaunch {
+                    program,
+                    entry: entry.to_string_lossy().to_string(),
+                });
+            }
         }
     }
     None
@@ -197,7 +380,7 @@ pub fn spawn_omp(args: &[&str], cwd: Option<&str>) -> Command {
             cmd.current_dir(dir);
         }
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        apply_path_override(&mut cmd);
+        apply_omp_path(&mut cmd);
         cmd
     }
     #[cfg(not(target_os = "windows"))]
@@ -233,10 +416,115 @@ pub fn decode_child_output(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::{apply_path_override, decode_child_output, effective_path, set_path_override};
+    #[cfg(target_os = "windows")]
     use super::{
-        apply_path_override, decode_child_output, effective_path, omp_session_command_line,
-        resolve_omp_direct_launch, set_path_override,
+        apply_omp_path, extend_path_override, omp_entry_candidates, omp_exe_in_dir,
+        omp_session_command_line, resolve_omp_direct_launch,
     };
+
+    use std::sync::{Mutex, MutexGuard};
+
+    /// PATH 覆盖是进程级全局状态：并行的测试会互相改写它，必须串行化。
+    ///
+    /// 不加锁时表现为随机失败 —— 一个用例刚 `set_path_override(Some(...))`，
+    /// 另一个用例的写入/复原就把它换掉，断言读到的是别人的值。
+    fn path_override_lock() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 建一个「bun 全局安装」布局：shim 在 <root>/.bun/bin，包在
+    /// <root>/.bun/install/global/node_modules 下（shim 与包不在同一目录树）。
+    #[cfg(target_os = "windows")]
+    fn make_bun_global_layout(root: &std::path::Path) -> std::path::PathBuf {
+        let bin = root.join(".bun").join("bin");
+        std::fs::create_dir_all(&bin).expect("create bin dir");
+        std::fs::write(bin.join("omp.exe"), b"stub").expect("write omp.exe");
+        let entry = root
+            .join(".bun")
+            .join("install")
+            .join("global")
+            .join("node_modules")
+            .join("@oh-my-pi")
+            .join("pi-coding-agent")
+            .join("dist")
+            .join("cli.js");
+        std::fs::create_dir_all(entry.parent().expect("entry parent")).expect("create entry dir");
+        std::fs::write(&entry, b"// stub").expect("write cli.js");
+        bin
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn bun_全局布局的入口在_install_global_下() {
+        // 官方脚本用 bun 安装时，omp 落在 ~/.bun/bin，包在 ~/.bun/install/global/node_modules：
+        // 按 shim 目录拼 node_modules 永远找不到入口，直启解析必须认这一布局。
+        let root = std::env::temp_dir().join("omp_bin_test_bun_global");
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = make_bun_global_layout(&root);
+
+        let candidates = omp_entry_candidates(&bin);
+        assert_eq!(candidates.len(), 2);
+        assert!(!candidates[0].is_file(), "shim 同目录下没有 node_modules");
+        assert!(candidates[1].is_file(), "入口在 install/global/node_modules 下");
+        assert!(candidates[1].to_string_lossy().contains("install"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn npm_前缀布局的入口仍在_shim_同目录() {
+        // npm 全局装法：shim 与包在同一棵目录树下，候选顺序不能被 bun 布局挤掉
+        let root = std::env::temp_dir().join("omp_bin_test_npm_prefix");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create prefix");
+        let entry = root
+            .join("node_modules")
+            .join("@oh-my-pi")
+            .join("pi-coding-agent")
+            .join("dist")
+            .join("cli.js");
+        std::fs::create_dir_all(entry.parent().expect("entry parent")).expect("create entry dir");
+        std::fs::write(&entry, b"// stub").expect("write cli.js");
+
+        let candidates = omp_entry_candidates(&root);
+        assert!(candidates[0].is_file(), "首个候选应是 shim 同目录的入口");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn 目录里优先认_cmd_与_exe() {
+        let dir = std::env::temp_dir().join("omp_bin_test_exe_pick");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        // 只有 bun 做的 POSIX 壳时也认（它是同目录的产物，展示路径用得上）
+        std::fs::write(dir.join("omp"), b"#!/bin/sh\n").expect("write shim");
+        assert!(omp_exe_in_dir(&dir).is_some());
+        // 有 Windows 能直接跑的可执行项时优先用它
+        std::fs::write(dir.join("omp.cmd"), b"@echo off\n").expect("write cmd");
+        assert!(omp_exe_in_dir(&dir).expect("应命中").ends_with("omp.cmd"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn 子进程一定会拿到_omp_可见的_path() {
+        // omp 常装在不在 PATH 上的目录里（bun 全局 bin）：子进程拿到的 PATH
+        // 必须被显式注入，不能指望继承进程环境里那份（那份可能没有 omp 目录）。
+        let _guard = path_override_lock();
+        let mut command = std::process::Command::new("cmd");
+        apply_omp_path(&mut command);
+        let injected = command
+            .get_envs()
+            .find(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case("PATH"))
+            .map(|(_, value)| value.map(|val| val.to_string_lossy().to_string()));
+        assert!(
+            injected.is_some(),
+            "apply_omp_path 应始终注入 PATH（覆盖 + omp 所在目录）"
+        );
+    }
 
     #[test]
     fn decodes_utf8_output_untouched() {
@@ -259,6 +547,7 @@ mod tests {
     fn path_覆盖写入后_直启解析与子进程都用新_path() {
         // 安装后 PATH 覆盖是「新装的 omp 立刻可见」的唯一通路：
         // 覆盖必须被直启解析（effective_path）与子进程注入（apply_path_override）同时用到。
+        let _guard = path_override_lock();
         let before = effective_path();
         let marker = "Z:\\omp-install-test\\bin";
         set_path_override(Some(marker.to_string()));
@@ -291,6 +580,7 @@ mod tests {
 
     #[test]
     fn path_覆盖为_none时_子进程不注入_path() {
+        let _guard = path_override_lock();
         let before = effective_path();
         set_path_override(None);
         let mut command = std::process::Command::new("cmd");
@@ -299,6 +589,43 @@ mod tests {
             .get_envs()
             .any(|(k, _)| k.to_string_lossy() == "PATH");
         assert!(!has_path, "没有覆盖时不该注入 PATH（让子进程继承进程环境）");
+
+        set_path_override(before.map(|p| p.to_string_lossy().to_string()));
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn path_覆盖追加目录时保留原有条目且不重复() {
+        // 回归：合并必须在一次写锁内完成。分两次加锁时并发调用会读到同一份旧值，
+        // 后写的覆盖先写的，其中一个目录静默丢失（bun 全局 bin 与 npm 前缀都可能命中）。
+        let _guard = path_override_lock();
+        let before = effective_path();
+        let first = "Z:\\omp-extend-a\\bin";
+        let second = "Z:\\omp-extend-b\\bin";
+        set_path_override(None);
+        extend_path_override(first);
+        let after_first = effective_path().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+        assert!(after_first.split(';').any(|part| part == first), "第一个目录应被并入");
+        // 进程 PATH 的既有条目不能被覆盖值冲掉（var -> var_os 的回归点）
+        let inherited = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).next().map(|d| d.to_string_lossy().to_string()))
+            .flatten()
+            .unwrap_or_default();
+        if !inherited.is_empty() {
+            assert!(
+                after_first.split(';').any(|part| part == inherited),
+                "并入目录时不该丢掉原有 PATH 条目：{after_first}"
+            );
+        }
+
+        extend_path_override(second);
+        let after_second = effective_path().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+        assert!(after_second.split(';').any(|part| part == first), "先前并入的目录应保留");
+        assert!(after_second.split(';').any(|part| part == second), "新目录应并入");
+        // 重复并入同一目录不应产生第二条
+        extend_path_override(first);
+        let deduped = effective_path().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+        assert_eq!(deduped.split(';').filter(|part| *part == first).count(), 1);
 
         set_path_override(before.map(|p| p.to_string_lossy().to_string()));
     }

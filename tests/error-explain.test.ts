@@ -10,7 +10,7 @@
  * 与「不猜未知错误」——未命中一律返回 null，调用方透传原文。
  */
 import { describe, expect, it } from 'vitest'
-import { explainError } from '@/services/omp/error-explain'
+import { explainError, parseMaxTokensCeiling } from '@/services/omp/error-explain'
 
 describe('explainError', () => {
   it('图片输入不支持：即使报文带 404 也优先归到能力问题（换模型才有用，重试无效）', () => {
@@ -46,5 +46,39 @@ describe('explainError', () => {
 
   it('配额优先于限流（同为 429，结论不同：等重置 vs 等片刻）', () => {
     expect(explainError('429 rate limit exceeded, quota will reset at 15:00', 429)?.key).toBe('omp.errQuotaExhausted')
+  })
+})
+
+/**
+ * `max_tokens` 超出上游合法区间（线上实测报文）。
+ *
+ * 来源：用户配的模型 `maxTokens` 大于上游对该模型声明的输出上限，omp 照配置原样
+ * 发 `max_tokens`，每次请求都 400 —— 与对话长短无关，只发一句「你好」也失败。
+ * 报文把合法区间写在括号里（`[1, 393216]`），那个上界是自动修复的唯一依据。
+ */
+describe('explainError / parseMaxTokensCeiling', () => {
+  const REAL =
+    '400 Invalid max_tokens value, the valid range of max_tokens is [1, 393216] (request_id: ab6c23aa-0410-412e-8043-d56cb3f3513d)'
+
+  it('解析出报文里的上界', () => {
+    expect(parseMaxTokensCeiling(REAL)).toBe(393216)
+  })
+
+  it('上界不同也能解析（不写死 393216）', () => {
+    expect(parseMaxTokensCeiling('Invalid max_tokens value, the valid range of max_tokens is [1, 131072]')).toBe(131072)
+    expect(parseMaxTokensCeiling('invalid max_tokens value: valid range [1, 64000]')).toBe(64000)
+  })
+
+  it('报文里没有区间就不返回数字 —— 不乱猜，避免改坏配置', () => {
+    expect(parseMaxTokensCeiling('Invalid max_tokens value')).toBeNull()
+    expect(parseMaxTokensCeiling('something else entirely')).toBeNull()
+    expect(parseMaxTokensCeiling('')).toBeNull()
+  })
+
+  it('归类成「输出上限越界」而不是被 credential 规则误吞', () => {
+    // 报文里带 invalid，若不排在其它规则之前就会被 CREDENTIAL_RE 抢走
+    const hint = explainError(REAL, 400)
+    expect(hint?.key).toBe('omp.errMaxTokensOutOfRange')
+    expect(hint?.params.limit).toBe('393,216')
   })
 })

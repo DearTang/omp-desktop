@@ -464,16 +464,28 @@ describe('核心 UI 可访问性源码契约', () => {
     expect(segAt).toBeGreaterThan(viewAt)
     expect(buttonAt).toBeGreaterThan(segAt)
 
-    // 只在按项目视图且列表非空时出现：时间视图没有分组可折，空列表的 every() 恒真
-    expect(template).toContain("v-if=\"projectsStore.sidebarView === 'project' && visibleGroups.length\"")
-    expect(source).toContain('visibleGroups.value.length > 0 &&')
+    // 按项目与按标签两种视图都出现（各自折自己那一层），时间视图与空列表下不出现：
+    // 空列表的 every() 恒真，会让按钮谎称「已全部收起」。
+    expect(template).toContain('v-if="foldAllVisible"')
+    expect(source).toContain('const foldAllVisible = computed')
+    expect(source).toContain('const foldAllCollapsed = computed')
+    expect(source).toContain('function toggleFoldAll()')
+    expect(source).toContain('visibleGroups.value.length > 0')
+    expect(source).toContain('tagGroups.value.length > 0')
+    expect(source).toContain("projectsStore.sidebarView === 'project'")
+    expect(source).toContain("projectsStore.sidebarView === 'tag'")
+    // 标签视图折的是标签组，落库动作必须是批量版（逐键 toggle 会发 N 轮响应式通知）
+    expect(source).toContain('projectsStore.setTagsCollapsed(')
+    expect(read('src/stores/modules/omp-projects.ts')).toContain(
+      'setTagsCollapsed(tags: string[], collapsed: boolean)',
+    )
 
     // 图标按钮的名称按状态自切换（不是固定 t() 直写，所以单独断言）
     expect(template).toContain(
-      ':aria-label="allGroupsCollapsed ? t(\'omp.expandAllProjects\') : t(\'omp.collapseAllProjects\')"',
+      ':aria-label="foldAllCollapsed ? t(\'omp.expandAllProjects\') : t(\'omp.collapseAllProjects\')"',
     )
-    expect(template).toContain(':aria-expanded="!allGroupsCollapsed"')
-    expect(template).toContain('<MyIcon :name="allGroupsCollapsed ? \'ArrowRight\' : \'ArrowDown\'" />')
+    expect(template).toContain(':aria-expanded="!foldAllCollapsed"')
+    expect(template).toContain('<MyIcon :name="foldAllCollapsed ? \'ArrowRight\' : \'ArrowDown\'" />')
     // 与项目行折叠箭头同一套图标语义：Fold/Expand 在本仓专指整面板开关
     const viewRow = template.slice(viewAt, template.indexOf('class="wb-list"'))
     expect(viewRow).toContain('class="wb-tool-btn"') // 防止切片为空导致下面两条空断言
@@ -561,7 +573,8 @@ describe('核心 UI 可访问性源码契约', () => {
 
     expect(providerButton).toBeDefined()
     expect(providerButton).toContain(':aria-current="providerActive(entry) ? \'true\' : undefined"')
-    expect(providerButton).toContain(':aria-label="entry.alias || entry.id"')
+    // 名称是展示名（entry.alias 已在 allEntries 里按统一口径算好）
+    expect(providerButton).toContain(':aria-label="entry.alias"')
     expect(source).toContain('function providerActionLabel(')
     expect(deleteButton).toContain(':aria-label="providerActionLabel(entry)"')
 
