@@ -244,10 +244,8 @@ async function importExpert(expert: MarketExpert): Promise<void> {
 <template>
   <div class="personas-panel">
     <div class="panel-head">
-      <div class="panel-head-main">
-        <h3 class="panel-title">{{ t('omp.personaPanelTitle') }}</h3>
-        <span class="panel-hint">{{ t('omp.personaPanelHint') }}</span>
-      </div>
+      <!-- 标题由设置页页头给（独立分区），这里只留一行说明与操作 -->
+      <p class="panel-hint">{{ t('omp.personaPanelHint') }}</p>
       <div class="panel-head-tools">
         <MyInput
           v-model="keyword"
@@ -419,26 +417,14 @@ async function importExpert(expert: MarketExpert): Promise<void> {
 
 .panel-head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: $space-3;
 }
 
-.panel-head-main {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.panel-title {
-  margin: 0;
-  font-size: $fs-sm;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
+/* 一行说明（标题在设置页页头）：与工具行同一基线，窄屏时换行到上方 */
 .panel-hint {
+  min-width: 0;
   color: var(--text-tertiary);
   font-size: $fs-xs;
   line-height: 1.5;
@@ -504,7 +490,7 @@ async function importExpert(expert: MarketExpert): Promise<void> {
   border-radius: 2px;
   background: var(--bg-elevated);
   color: var(--text-tertiary);
-  font-size: 10px;
+  font-size: $fs-xs;
 
   &--active {
     background: var(--accent-subtle);
@@ -660,7 +646,7 @@ async function importExpert(expert: MarketExpert): Promise<void> {
 
 .market-item-profession {
   color: var(--text-tertiary);
-  font-size: 10px;
+  font-size: $fs-xs;
 }
 
 /* 市场里的团队徽标：与人格行的团队徽标同色系，两处一眼能对应上 */
@@ -669,7 +655,7 @@ async function importExpert(expert: MarketExpert): Promise<void> {
   border-radius: 2px;
   background: color-mix(in srgb, var(--info) 18%, transparent);
   color: var(--info);
-  font-size: 10px;
+  font-size: $fs-xs;
 }
 
 .market-item-desc {

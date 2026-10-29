@@ -110,48 +110,112 @@ const scopeGroups = computed(() => [
   },
 ])
 
-interface BuiltinRow {
+/* ---------- 列表行：内置与自定义统一成一种行（折叠态一行，展开才出编辑器） ----------
+ *
+ * 2026-10-30 重设前这里是「每条一行 + 行内多行文本框」：13 条提示词要滚 3000+ px，
+ * 而绝大多数时候用户只是想看一眼有哪些、启停哪几条。改成默认单行摘要（名称 + 作用域
+ * 徽标 + 正文首行预览），点一下才展开编辑器。
+ *
+ * 自定义行的 `entry` 必须是 store 里的响应式条目本身（就地编辑绑它）：展开成副本
+ * 会让「全部」视图下的编辑写进副本、改动丢失——这与重设前的约束一致。
+ */
+interface PromptRow {
+  /** v-for 唯一键（同一条目在「全部」视图下跨作用域只出现一次） */
+  key: string
+  builtin: boolean
+  /** 内置 = builtin key；自定义 = entry.id */
   id: string
+  scope: PromptScope
   label: string
   prompt: string
   enabled: boolean
-  scope: PromptScope
+  entry?: PromptEntry
 }
 
-/** 内置行（按所选作用域取；编辑经 store.updateBuiltin 写入覆盖层） */
-const builtinRows = computed<BuiltinRow[]>(() => {
-  // 「全部」= 全局内置 + 各业务类型内置；项目作用域没有内置条目
+const rows = computed<PromptRow[]>(() => {
+  const list: PromptRow[] = []
+  // 内置：全部视图 = 全局 + 各业务类型；项目作用域没有内置条目
   const scopes: PromptScope[] = scope.value === '' ? ['global', ...store.businessTypes] : [scope.value]
-  return scopes.flatMap((rowScope) =>
-    orderedBuiltinsOf(store.$state, rowScope).map((item) => ({
-      id: item.key, label: item.label, prompt: item.prompt, enabled: item.enabled, scope: rowScope,
-    })),
-  )
-})
-
-/** 自定义行：**直接引用 store 条目**（v-model 就地编辑，改动即持久化） */
-interface CustomRow {
-  entry: PromptEntry
-  scope: PromptScope
-}
-
-const customRows = computed<CustomRow[]>(() => {
+  for (const rowScope of scopes) {
+    for (const item of orderedBuiltinsOf(store.$state, rowScope)) {
+      list.push({
+        key: `b-${rowScope}-${item.key}`,
+        builtin: true,
+        id: item.key,
+        scope: rowScope,
+        label: item.label,
+        prompt: item.prompt,
+        enabled: item.enabled,
+      })
+    }
+  }
+  const pushCustom = (entry: PromptEntry, rowScope: PromptScope) => {
+    list.push({
+      key: `c-${rowScope}-${entry.id}`,
+      builtin: false,
+      id: entry.id,
+      scope: rowScope,
+      label: entry.label,
+      prompt: entry.prompt,
+      enabled: entry.enabled,
+      entry,
+    })
+  }
   if (scope.value === '') {
-    const rows: CustomRow[] = store.global.map((entry) => ({ entry, scope: 'global' }))
+    for (const entry of store.global) pushCustom(entry, 'global')
     for (const type of store.businessTypes) {
-      for (const entry of store.byType[type] ?? []) rows.push({ entry, scope: type })
+      for (const entry of store.byType[type] ?? []) pushCustom(entry, type)
     }
     // 项目级条目排最后并带项目徽标：它们只对一个项目可见，是最小作用域
     for (const path of projectScopes.value) {
-      const projectScope = projectScopeOf(path)
-      for (const entry of store.byProject[projectScope] ?? []) rows.push({ entry, scope: projectScope })
+      for (const entry of store.byProject[projectScopeOf(path)] ?? []) pushCustom(entry, projectScopeOf(path))
     }
-    return rows
+  } else {
+    for (const entry of customEntriesOf(store.$state, scope.value)) pushCustom(entry, scope.value)
   }
-  return customEntriesOf(store.$state, scope.value).map((entry) => ({ entry, scope: scope.value }))
+  return list
 })
 
-const isEmpty = computed(() => builtinRows.value.length === 0 && customRows.value.length === 0)
+const isEmpty = computed(() => rows.value.length === 0)
+
+/** 摘要行用的正文首行：跳过空行与单独的 enter（那是自动发送标记，不是内容） */
+function previewOf(prompt: string): string {
+  return (
+    prompt
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line && line.toLowerCase() !== 'enter') ?? ''
+  )
+}
+
+/** 展开态按行键记账（可同时开多条：对照两条提示词是常见动作） */
+const expanded = ref<Set<string>>(new Set())
+
+function toggleRow(key: string): void {
+  const next = new Set(expanded.value)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  expanded.value = next
+}
+
+/** 行内三处写入：内置走 store 覆盖层，自定义直接改 store 条目 */
+function onRowToggle(row: PromptRow, value: unknown): void {
+  const enabled = Boolean(value)
+  if (row.entry) row.entry.enabled = enabled
+  else store.toggleBuiltin(row.id, enabled)
+}
+
+function onRowLabel(row: PromptRow, value: unknown): void {
+  const label = String(value)
+  if (row.entry) row.entry.label = label
+  else store.updateBuiltin(row.id, { label })
+}
+
+function onRowPrompt(row: PromptRow, value: unknown): void {
+  const prompt = String(value)
+  if (row.entry) row.entry.prompt = prompt
+  else store.updateBuiltin(row.id, { prompt })
+}
 
 /** 当前作用域是不是某个具体项目（项目级没有内置条目，空态文案要另给一句指路） */
 const isProjectScope = computed(() => projectPathOfScope(scope.value) !== null)
@@ -316,12 +380,10 @@ function saveSort(): void {
 
 <template>
   <div class="prompts-panel">
+    <!-- 工具栏：作用域 + 操作。页标题由设置页页头给，这里不再重复一遍 -->
     <div class="panel-toolbar">
-      <div class="toolbar-meta">
-        <span class="toolbar-title">{{ t('omp.settingsPrompts') }}</span>
-        <span class="toolbar-hint">{{ t('omp.promptScopeHint') }}</span>
-      </div>
-      <MySelect v-model="scope" :groups="scopeGroups" size="small" filterable class="scope-select" />
+      <MySelect v-model="scope" :groups="scopeGroups" size="small" filterable class="scope-select" :aria-label="t('omp.promptScopeLabel')" />
+      <span class="toolbar-flex" />
       <MyButton variant="secondary" size="small" @click="openTypeManage">
         <template #prefix><MyIcon name="Setting" /></template>
         {{ t('omp.promptManageTypes') }}
@@ -336,59 +398,58 @@ function saveSort(): void {
       </MyButton>
     </div>
 
-    <!-- 自动回车语法：单独一行 enter = 自动发送；多段按顺序排队 -->
-    <div class="prompt-syntax">
-      <MyIcon name="InfoFilled" class="syntax-icon" />
-      <div class="syntax-body">
-        <span class="syntax-hint">{{ t('omp.promptAutoSendHint') }}</span>
-        <code class="syntax-example">{{ t('omp.promptAutoSendExample') }}</code>
-      </div>
-    </div>
+    <!-- 一行说明：作用域口径 + 自动回车语法。长文在新增弹窗里（写正文时才用得上） -->
+    <p class="panel-note">
+      <span class="note-text">{{ t('omp.promptScopeHint') }}</span>
+      <span class="note-dot" aria-hidden="true">·</span>
+      <span class="note-text">{{ t('omp.promptAutoSendShort') }}</span>
+    </p>
 
-    <!-- 内置提示词：可编辑（覆盖层）+ 启停，不可删除 -->
+    <!-- 列表：默认每条一行，点开展开编辑器（消除长页面滚动） -->
     <section class="prompt-section">
-      <div v-for="row in builtinRows" :key="`b-${row.scope}-${row.id}`" class="prompt-row" :class="{ off: !row.enabled }">
+      <div v-for="row in rows" :key="row.key" class="prompt-row" :class="{ off: !row.enabled, open: expanded.has(row.key) }">
         <MyToggle
           :model-value="row.enabled"
           size="small"
-          @update:model-value="(value: boolean | string | number) => store.toggleBuiltin(row.id, Boolean(value))"
+          :aria-label="t('omp.promptToggleAria', { name: row.label })"
+          @update:model-value="(value: unknown) => onRowToggle(row, value)"
         />
-        <MyInput
-          :model-value="row.label"
-          size="small"
-          class="edit-label"
-          :placeholder="t('omp.promptLabelPlaceholder')"
-          @update:model-value="(value: string) => store.updateBuiltin(row.id, { label: value })"
-        />
-        <div class="row-badges">
+        <button
+          type="button"
+          class="row-line"
+          :aria-expanded="expanded.has(row.key) ? 'true' : 'false'"
+          @click="toggleRow(row.key)"
+        >
+          <span class="row-label">{{ row.label || t('omp.promptLabelPlaceholder') }}</span>
           <span class="row-badge" :title="scopeBadgeLabel(row.scope)">{{ scopeBadgeLabel(row.scope) }}</span>
-          <span class="row-badge">{{ t('omp.promptBuiltin') }}</span>
-        </div>
-        <MyTextArea
-          :model-value="row.prompt"
-          :autosize="{ minRows: 1, maxRows: 8 }"
-          class="edit-prompt"
-          :placeholder="t('omp.promptTextPlaceholder')"
-          @update:model-value="(value: string) => store.updateBuiltin(row.id, { prompt: value })"
-        />
-        <div class="row-actions" />
-      </div>
+          <span v-if="row.builtin" class="row-badge">{{ t('omp.promptBuiltin') }}</span>
+          <span v-if="previewOf(row.prompt)" class="row-preview">{{ previewOf(row.prompt) }}</span>
+          <span v-else class="row-preview is-empty">{{ t('omp.promptTextPlaceholder') }}</span>
+          <MyIcon name="ArrowRight" class="row-chevron" />
+        </button>
 
-      <!-- 自定义提示词：直接 v-model store 条目（就地编辑），可删除 -->
-      <div v-for="custom in customRows" :key="`c-${custom.scope}-${custom.entry.id}`" class="prompt-row" :class="{ off: !custom.entry.enabled }">
-        <MyToggle v-model="custom.entry.enabled" size="small" />
-        <MyInput v-model="custom.entry.label" size="small" class="edit-label" :placeholder="t('omp.promptLabelPlaceholder')" />
-        <div class="row-badges">
-          <span class="row-badge" :title="scopeBadgeLabel(custom.scope)">{{ scopeBadgeLabel(custom.scope) }}</span>
-        </div>
-        <MyTextArea
-          v-model="custom.entry.prompt"
-          :autosize="{ minRows: 1, maxRows: 8 }"
-          class="edit-prompt"
-          :placeholder="t('omp.promptTextPlaceholder')"
-        />
-        <div class="row-actions">
-          <button type="button" class="row-btn row-btn--danger" :title="t('omp.promptDelete')" @click="store.removeEntry(custom.scope, custom.entry.id)">
+        <div v-if="expanded.has(row.key)" class="row-detail">
+          <MyInput
+            :model-value="row.label"
+            size="small"
+            class="detail-label"
+            :placeholder="t('omp.promptLabelPlaceholder')"
+            @update:model-value="(value: unknown) => onRowLabel(row, value)"
+          />
+          <MyTextArea
+            :model-value="row.prompt"
+            :autosize="{ minRows: 2, maxRows: 12 }"
+            class="detail-prompt"
+            :placeholder="t('omp.promptTextPlaceholder')"
+            @update:model-value="(value: unknown) => onRowPrompt(row, value)"
+          />
+          <button
+            v-if="!row.builtin"
+            type="button"
+            class="row-btn row-btn--danger"
+            :title="t('omp.promptDelete')"
+            @click="store.removeEntry(row.scope, row.id)"
+          >
             <MyIcon name="Delete" />
           </button>
         </div>
@@ -413,7 +474,12 @@ function saveSort(): void {
         <span class="add-label">{{ t('omp.promptTextPlaceholder') }}</span>
         <MyTextArea v-model="addDraft.prompt" :autosize="{ minRows: 3, maxRows: 10 }" :placeholder="t('omp.promptTextPlaceholder')" />
       </div>
-      <p class="add-hint">{{ t('omp.promptAutoSendHint') }}</p>
+      <!-- 自动回车语法：完整说明与示例都在这里（只有写正文时才用得上）。
+           面板里只留一行短句，见 panel-note。 -->
+      <div class="add-hint">
+        <p class="add-hint-text">{{ t('omp.promptAutoSendHint') }}</p>
+        <code class="add-example">{{ t('omp.promptAutoSendExample') }}</code>
+      </div>
       <template #footer>
         <MyButton variant="secondary" size="small" @click="addOpen = false">{{ t('common.cancel') }}</MyButton>
         <MyButton variant="primary" size="small" @click="confirmAdd">{{ t('common.save') }}</MyButton>
@@ -475,81 +541,42 @@ function saveSort(): void {
 .prompts-panel {
   display: flex;
   flex-direction: column;
-  gap: $space-4;
+  gap: $space-3;
 }
 
 .panel-toolbar {
   display: flex;
   align-items: center;
-  gap: $space-3;
+  gap: $space-2;
   flex-wrap: wrap;
 }
 
-.toolbar-meta {
+.toolbar-flex {
   flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.toolbar-title {
-  font-size: $fs-md;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.toolbar-hint {
-  font-size: $fs-xs;
-  color: var(--text-tertiary);
 }
 
 .scope-select {
-  width: 120px;
+  width: 200px;
 }
 
-/* ---------- 自动回车语法说明 ---------- */
-
-.prompt-syntax {
+/* 一行说明：作用域口径 + 自动回车语法，长文在新增弹窗里 */
+.panel-note {
   display: flex;
-  align-items: flex-start;
-  gap: $space-2;
-  padding: $space-2 $space-3;
-  border: 1px solid var(--border-subtle);
-  border-radius: $radius-md;
-  background: var(--bg-surface);
-}
-
-.syntax-icon {
-  flex-shrink: 0;
-  margin-top: 2px;
-  color: var(--accent);
-}
-
-.syntax-body {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.syntax-hint {
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: $space-1;
+  margin: 0;
   font-size: $fs-xs;
   line-height: 1.6;
+  color: var(--text-tertiary);
+}
+
+.note-text {
   color: var(--text-secondary);
 }
 
-/* 示例保留原始换行：enter 分隔行必须「单独一行」才生效 */
-.syntax-example {
-  align-self: flex-start;
-  padding: 2px $space-2;
-  border-radius: $radius-sm;
-  background: var(--bg-elevated);
-  font-family: $font-mono;
-  font-size: 10px;
-  line-height: 1.5;
-  color: var(--text-tertiary);
-  white-space: pre;
+.note-dot {
+  color: var(--text-disabled);
 }
 
 .prompt-section {
@@ -558,12 +585,12 @@ function saveSort(): void {
   gap: $space-2;
 }
 
-/* 行内栅格：启停 | 名称 | 徽标 | 内容 | 操作
-   徽标与操作都占固定列宽，这样不论某行有没有徽标/删除按钮，
-   内容框与最右侧的操作列在各行之间都对得齐（操作永远在最右）。 */
+/* 行：启停 | 摘要行（点开展开）；展开时详情占满第二行
+   徽章固定跟在名称后，预览文本吃掉剩余宽度并截断——不论哪一行，
+   名称、徽章、预览的相对位置都一致。 */
 .prompt-row {
   display: grid;
-  grid-template-columns: auto 150px 88px minmax(0, 1fr) 24px;
+  grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
   gap: $space-2;
   padding: $space-1 $space-2;
@@ -574,14 +601,64 @@ function saveSort(): void {
   &.off {
     opacity: 0.65;
   }
+
+  &.open {
+    border-color: var(--border-strong);
+    background: var(--bg-elevated);
+  }
 }
 
-.row-badges {
+.row-line {
   display: flex;
-  justify-content: flex-end;
-  gap: 4px;
+  align-items: center;
+  gap: $space-2;
   min-width: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  color: inherit;
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    border-radius: $radius-sm;
+  }
+}
+
+.row-label {
+  flex-shrink: 0;
+  max-width: 40%;
+  font-size: $fs-sm;
+  color: var(--text-primary);
   overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.row-preview {
+  flex: 1;
+  min-width: 0;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+
+  &.is-empty {
+    color: var(--text-disabled);
+  }
+}
+
+.row-chevron {
+  flex-shrink: 0;
+  color: var(--text-disabled);
+  transition: transform $duration-fast $ease-out;
+}
+
+.prompt-row.open .row-chevron {
+  transform: rotate(90deg);
 }
 
 .row-badge {
@@ -590,7 +667,7 @@ function saveSort(): void {
   padding: 0 $space-1;
   border: 1px solid var(--border-base);
   border-radius: $radius-full;
-  font-size: 10px;
+  font-size: $fs-xs;
   line-height: 15px;
   overflow: hidden;
   white-space: nowrap;
@@ -598,9 +675,31 @@ function saveSort(): void {
   color: var(--text-tertiary);
 }
 
-.row-actions {
-  display: inline-flex;
-  justify-content: flex-end;
+/* 展开区：名称 + 正文 + （自定义才有）删除 */
+.row-detail {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: flex-start;
+  gap: $space-2;
+  padding-top: $space-1;
+}
+
+.detail-label {
+  flex-shrink: 0;
+  width: 160px;
+}
+
+.detail-prompt {
+  flex: 1;
+  min-width: 0;
+}
+
+/* 提示词内容是「单独一行 enter」的多行语法，必须能换行输入（内部 textarea 不带 scope id，须 :deep） */
+.detail-prompt :deep(textarea) {
+  padding: 4px 8px;
+  font-family: inherit;
+  font-size: $fs-sm;
+  line-height: 1.5;
 }
 
 .row-btn {
@@ -626,27 +725,11 @@ function saveSort(): void {
   }
 }
 
-/* el-input 默认 width:100%，栅格轨道已给定宽度，这里只保证不撑破轨道 */
-.prompt-row .edit-label,
-.prompt-row .edit-prompt {
-  min-width: 0;
-}
-
-/* 提示词内容是「单独一行 enter」的多行语法，必须能换行输入（内部 textarea 不带 scope id，须 :deep） */
-.prompt-row .edit-prompt :deep(textarea) {
-  padding: 4px 8px;
-  font-family: inherit;
-  font-size: $fs-sm;
-  line-height: 1.5;
-}
-
 .section-hint {
   margin: 0;
   font-size: $fs-xs;
   color: var(--text-disabled);
 }
-
-/* ---------- 业务类型管理 ---------- */
 
 /* ---------- 新增提示词弹窗 ---------- */
 
@@ -677,11 +760,29 @@ function saveSort(): void {
   line-height: 1.6;
 }
 
+/* 自动回车语法：完整说明 + 示例都放这里（写正文时才用得上） */
 .add-hint {
   margin: 0;
-  font-size: 10px;
+  font-size: $fs-xs;
   line-height: 1.6;
-  color: var(--text-disabled);
+  color: var(--text-tertiary);
+}
+
+.add-hint-text {
+  margin: 0;
+}
+
+.add-example {
+  display: inline-block;
+  margin-top: $space-1;
+  padding: 2px $space-2;
+  border-radius: $radius-sm;
+  background: var(--bg-elevated);
+  font-family: $font-mono;
+  font-size: $fs-xs;
+  line-height: 1.5;
+  color: var(--text-tertiary);
+  white-space: pre;
 }
 
 .type-hint {
@@ -714,7 +815,7 @@ function saveSort(): void {
   border-radius: $radius-sm;
   background: var(--bg-elevated);
   font-family: $font-mono;
-  font-size: 10px;
+  font-size: $fs-xs;
   line-height: 16px;
   color: var(--text-disabled);
   white-space: nowrap;
@@ -775,6 +876,27 @@ function saveSort(): void {
   &.off {
     color: var(--text-disabled);
     text-decoration: line-through;
+  }
+}
+
+/* 窄窗口：摘要行的预览文本让位，只留名称与徽章 */
+@media (max-width: 760px) {
+  .scope-select {
+    width: 100%;
+  }
+
+  .row-preview {
+    display: none;
+  }
+
+  .detail-label {
+    width: 120px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .row-chevron {
+    transition: none;
   }
 }
 </style>

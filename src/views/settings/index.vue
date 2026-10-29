@@ -388,7 +388,7 @@ onMounted(() => {
   void ensureModelCatalogFresh().catch(() => undefined)
 })
 
-const sectionKeys = ['basic', 'appearance', 'terminal', 'shortcuts', 'model', 'context', 'autoSwitch', 'autoRetry', 'prompts', 'ompConfig', 'subagents', 'mcp', 'skills', 'commands', 'hooks', 'tools', 'plugins', 'usage', 'remote', 'about'] as const
+const sectionKeys = ['basic', 'appearance', 'terminal', 'shortcuts', 'model', 'context', 'evolution', 'autoSwitch', 'autoRetry', 'prompts', 'personas', 'ompConfig', 'subagents', 'mcp', 'skills', 'commands', 'hooks', 'tools', 'plugins', 'usage', 'remote', 'about'] as const
 type SectionKey = (typeof sectionKeys)[number]
 
 const activeKey = ref<SectionKey>('basic')
@@ -491,9 +491,14 @@ const sections = computed<SettingsSection[]>(() => [
   { key: 'shortcuts', label: t('omp.settingsShortcuts'), icon: 'Menu' },
   { key: 'model', label: t('omp.settingsModel'), icon: 'Cpu' },
   { key: 'context', label: t('omp.settingsContextFiles'), icon: 'Files' },
+  // 自进化建议：原挂在上下文文件分区下方，两块内容混在一页（文件编辑 + 会话扫描提炼），
+  // 2026-10-30 拆成独立分区。标签复用面板内那个词条，不新造一份。
+  { key: 'evolution', label: t('omp.evolutionTitle'), icon: 'MagicStick' },
   { key: 'autoSwitch', label: t('omp.settingsAutoSwitch'), icon: 'Promotion' },
   { key: 'autoRetry', label: t('omp.autoRetryTitle'), icon: 'RefreshRight' },
   { key: 'prompts', label: t('omp.settingsPrompts'), icon: 'ChatLineSquare' },
+  // 人格库：与提示词管理同分区时两条列表混在一页（快捷指令 vs 角色覆盖），拆开各占一页
+  { key: 'personas', label: t('omp.personaPanelTitle'), icon: 'User' },
   { key: 'ompConfig', label: t('omp.settingsOmpConfig'), icon: 'Setting' },
   { key: 'subagents', label: t('omp.settingsSubagents'), icon: 'Ai' },
   { key: 'mcp', label: t('omp.settingsMcp'), icon: 'Connection' },
@@ -509,8 +514,8 @@ const sections = computed<SettingsSection[]>(() => [
 
 /** 左侧菜单分组（对齐 zcode-assistant 排版）：组标题不可点，仅做视觉分区 */
 const SECTION_GROUPS: Array<{ titleKey: 'omp.settingsGroupGeneral' | 'omp.settingsGroupAgent' | 'omp.settingsGroupData'; keys: SectionKey[] }> = [
-  { titleKey: 'omp.settingsGroupGeneral', keys: ['basic', 'appearance', 'terminal', 'shortcuts', 'model', 'context'] },
-  { titleKey: 'omp.settingsGroupAgent', keys: ['autoSwitch', 'autoRetry', 'prompts', 'ompConfig', 'subagents', 'mcp', 'skills', 'commands', 'hooks', 'tools', 'plugins'] },
+  { titleKey: 'omp.settingsGroupGeneral', keys: ['basic', 'appearance', 'terminal', 'shortcuts', 'model', 'context', 'evolution'] },
+  { titleKey: 'omp.settingsGroupAgent', keys: ['autoSwitch', 'autoRetry', 'prompts', 'personas', 'ompConfig', 'subagents', 'mcp', 'skills', 'commands', 'hooks', 'tools', 'plugins'] },
   { titleKey: 'omp.settingsGroupData', keys: ['usage', 'remote', 'about'] },
 ]
 
@@ -1400,8 +1405,9 @@ function backToWorkbench() {
         <ContextFilesPanel v-else-if="activeKey == 'context'" />
       </KeepAlive>
 
-      <!-- 自进化建议：独立面板（无编辑器草稿，不需要 KeepAlive），挂在上下文分区下方 -->
-      <EvolutionPanel v-if="activeKey == 'context'" />
+      <!-- 自进化建议：独立分区（无编辑器草稿，不需要 KeepAlive）。
+           2026-10-30 前它挂在上下文分区下方，一页里两块内容。 -->
+      <EvolutionPanel v-if="activeKey == 'evolution'" />
 
       <template v-if="activeKey == 'autoSwitch'">
         <AutoSwitchPanel />
@@ -1417,9 +1423,10 @@ function backToWorkbench() {
 
       <template v-if="activeKey == 'prompts'">
         <PromptsPanel />
-        <!-- 人格库：与提示词管理同一分区、两条列表（快捷指令 vs 角色覆盖） -->
-        <PersonasPanel />
       </template>
+
+      <!-- 人格库：与提示词管理拆分后各自占一个分区（2026-10-30 前两条列表同页） -->
+      <PersonasPanel v-if="activeKey == 'personas'" />
 
       <template v-if="activeKey == 'ompConfig'">
         <OmpConfigPanel />

@@ -456,88 +456,87 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="context-panel">
-    <section class="settings-block">
-      <p class="block-hint">{{ t('omp.contextFilesHint') }}</p>
+    <!-- 生效时机：一行说完（原先是「段落说明 + 提示框」两块，占掉半屏）。
+         有会话在跑时才补一句实况与「新建会话」入口。 -->
+    <p class="context-note">
+      <MyIcon name="InfoFilled" class="note-icon" />
+      <span class="note-text">{{ t('omp.contextFilesHint') }}</span>
+      <template v-if="runningSessionCount > 0">
+        <span class="note-dot" aria-hidden="true">·</span>
+        <span class="note-running">{{ t('omp.contextEffectRunning', { n: runningSessionCount }) }}</span>
+        <button type="button" class="note-action" @click="startFreshSession">
+          {{ t('omp.newSession') }}
+        </button>
+      </template>
+    </p>
 
-      <!-- 生效时机：不需要重启应用，但已打开的会话不会重读。有会话在跑时才给「新建会话」 -->
-      <div class="effect-note">
-        <MyIcon name="InfoFilled" class="effect-icon" />
-        <div class="effect-body">
-          <span class="effect-text">{{ t('omp.contextEffectHint') }}</span>
-          <span v-if="runningSessionCount > 0" class="effect-running">
-            {{ t('omp.contextEffectRunning', { n: runningSessionCount }) }}
-            <button type="button" class="effect-action" @click="startFreshSession">
-              {{ t('omp.newSession') }}
+    <!-- 浏览器预览：Tauri 命令不可用，给出与其它面板一致的提示而不是空编辑器 -->
+    <div v-if="!isTauriRuntime()" class="context-state">{{ t('omp.previewBanner') }}</div>
+
+    <div v-else-if="loading" class="context-state">{{ t('common.loading') }}</div>
+    <div v-else-if="loadError" class="context-state context-error">
+      {{ t('omp.contextLoadFailed') }}{{ loadError }}
+    </div>
+    <template v-else>
+      <div class="context-layout">
+        <!-- 左：8 个文件槽位（4 类 × 2 作用域）一屏全露，状态就地显示 -->
+        <nav class="context-rail" :aria-label="t('omp.settingsContextFiles')">
+          <section v-for="group in scopeGroups" :key="group.scope" class="rail-group">
+            <header class="rail-head">
+              <span class="rail-scope">{{ group.scope === 'project' ? t('omp.contextScopeProject') : t('omp.contextScopeUser') }}</span>
+              <span v-if="group.dir" class="rail-dir" :title="group.fullDir">{{ group.dir }}</span>
+            </header>
+            <button
+              v-for="slot in group.slots"
+              :key="`${slot.scope}-${slot.kind}`"
+              type="button"
+              class="rail-slot"
+              :class="{
+                active: selected.kind === slot.kind && selected.scope === slot.scope,
+                muted: slot.state === 'blocked' || slot.state === 'unreadable',
+              }"
+              :disabled="slot.disabled"
+              :aria-current="selected.kind === slot.kind && selected.scope === slot.scope ? 'true' : undefined"
+              @click="selectSlot(slot)"
+            >
+              <span class="rail-dot" :class="`is-${slot.state}`" aria-hidden="true" />
+              <span class="rail-name">{{ t(KIND_LABEL_KEYS[slot.kind]) }}</span>
+              <span v-if="slot.dirty" class="rail-dirty" :title="t('omp.contextFileDirty')" aria-hidden="true" />
             </button>
-          </span>
-        </div>
-      </div>
+            <p v-if="group.scope === 'project' && !hasWorkspace" class="rail-note">
+              {{ t('omp.contextNeedWorkspace') }}
+            </p>
+          </section>
+        </nav>
 
-      <!-- 浏览器预览：Tauri 命令不可用，给出与其它面板一致的提示而不是空编辑器 -->
-      <div v-if="!isTauriRuntime()" class="context-state">{{ t('omp.previewBanner') }}</div>
-
-      <div v-else-if="loading" class="context-state">{{ t('common.loading') }}</div>
-      <div v-else-if="loadError" class="context-state context-error">
-        {{ t('omp.contextLoadFailed') }}{{ loadError }}
-      </div>
-      <template v-else>
-        <div class="context-layout">
-          <!-- 左：8 个文件槽位（4 类 × 2 作用域）一屏全露，状态就地显示 -->
-          <nav class="context-rail" :aria-label="t('omp.settingsContextFiles')">
-            <section v-for="group in scopeGroups" :key="group.scope" class="rail-group">
-              <header class="rail-head">
-                <span class="rail-scope">{{ group.scope === 'project' ? t('omp.contextScopeProject') : t('omp.contextScopeUser') }}</span>
-                <span v-if="group.dir" class="rail-dir" :title="group.fullDir">{{ group.dir }}</span>
-              </header>
-              <!-- 项目级：就地选项目，路径与左侧 4 个槽位跟着切 -->
-              <div v-if="group.scope === 'project'" class="rail-project">
+        <!-- 右：当前文件 -->
+        <div class="context-main">
+          <div v-if="selected.scope === 'project' && !hasWorkspace" class="context-state">
+            {{ t('omp.contextNeedWorkspace') }}
+          </div>
+          <template v-else>
+            <header class="main-head">
+              <div class="main-title-row">
+                <span class="main-name">{{ t(KIND_LABEL_KEYS[selected.kind]) }}</span>
+                <span class="main-badge" :class="`is-${currentSlotState}`">{{ currentStateLabel }}</span>
+                <span class="main-flex" />
+                <!-- 项目选择：项目级槽位读哪个目录，全局控件（用户级槽位也照样显示，
+                     否则切到用户级就改不了项目） -->
                 <MySelect
                   :model-value="pickedProject"
                   :options="projectOptions"
                   size="small"
                   filterable
-                  class="rail-project-select"
+                  class="main-project-select"
                   :aria-label="t('omp.contextProjectLabel')"
                   @update:model-value="onPickProject"
                 />
-                <button type="button" class="rail-pick" :title="t('omp.contextProjectPick')" @click="pickProject">
+                <button type="button" class="main-pick" :title="t('omp.contextProjectPick')" @click="pickProject">
                   <MyIcon name="FolderOpened" />
                 </button>
               </div>
-              <button
-                v-for="slot in group.slots"
-                :key="`${slot.scope}-${slot.kind}`"
-                type="button"
-                class="rail-slot"
-                :class="{
-                  active: selected.kind === slot.kind && selected.scope === slot.scope,
-                  muted: slot.state === 'blocked' || slot.state === 'unreadable',
-                }"
-                :disabled="slot.disabled"
-                :aria-current="selected.kind === slot.kind && selected.scope === slot.scope ? 'true' : undefined"
-                @click="selectSlot(slot)"
-              >
-                <span class="rail-dot" :class="`is-${slot.state}`" aria-hidden="true" />
-                <span class="rail-name">{{ t(KIND_LABEL_KEYS[slot.kind]) }}</span>
-                <span v-if="slot.dirty" class="rail-dirty" :title="t('omp.contextFileDirty')" aria-hidden="true" />
-              </button>
-              <p v-if="group.scope === 'project' && !hasWorkspace" class="rail-note">
-                {{ t('omp.contextNeedWorkspace') }}
-              </p>
-            </section>
-          </nav>
-
-          <!-- 右：当前文件 -->
-          <div class="context-main">
-            <div v-if="selected.scope === 'project' && !hasWorkspace" class="context-state">
-              {{ t('omp.contextNeedWorkspace') }}
-            </div>
-            <template v-else>
-              <header class="main-head">
-                <div class="main-title-row">
-                  <span class="main-name">{{ t(KIND_LABEL_KEYS[selected.kind]) }}</span>
-                  <span class="main-badge" :class="`is-${currentSlotState}`">{{ currentStateLabel }}</span>
-                </div>
+              <div class="main-meta-row">
+                <span class="kind-desc">{{ t(KIND_DESC_KEYS[selected.kind]) }}</span>
                 <button
                   v-if="currentEntry?.path"
                   type="button"
@@ -548,48 +547,46 @@ onBeforeUnmount(() => {
                   <span class="main-path-text">{{ currentEntry.path }}</span>
                   <MyIcon name="CopyDocument" class="main-path-icon" />
                 </button>
-              </header>
+              </div>
+            </header>
 
-              <p class="kind-desc">{{ t(KIND_DESC_KEYS[selected.kind]) }}</p>
+            <MyTextArea v-model="currentDraft" :rows="14" class="context-editor" :disabled="!editable" />
 
-              <MyTextArea v-model="currentDraft" :rows="14" class="context-editor" :disabled="!editable" />
-
-              <footer class="entry-actions">
-                <span class="entry-stats">{{ t('omp.contextFileStats', draftStats) }}</span>
-                <span v-if="dirty && editable" class="dirty-hint">{{ t('omp.contextFileDirty') }}</span>
-                <span class="entry-flex" />
-                <MyButton
-                  size="small"
-                  :disabled="!editable || !currentEntry?.exists"
-                  @click="optimizeOpen = true"
-                >
-                  {{ t('omp.contextOptimizeOpen') }}
-                </MyButton>
-                <MyButton
-                  size="small"
-                  variant="primary"
-                  :disabled="!dirty || !editable || !!savingKey"
-                  :loading="!!savingKey"
-                  @click="save"
-                >
-                  {{ t('common.save') }}
-                </MyButton>
-              </footer>
-              <!-- 优化与回滚：整份重生成 + 逐条意见 + 秒级备份回滚 -->
-              <ContextOptimizeDialog
-                v-model="optimizeOpen"
-                :kind="selected.kind"
-                :scope="selected.scope"
-                :content="currentDraft"
-                :revision="revisions[currentKey] ?? ''"
-                :cwd="effectiveWorkspace || undefined"
-                @applied="onOptimized"
-              />
-            </template>
-          </div>
+            <footer class="entry-actions">
+              <span class="entry-stats">{{ t('omp.contextFileStats', draftStats) }}</span>
+              <span v-if="dirty && editable" class="dirty-hint">{{ t('omp.contextFileDirty') }}</span>
+              <span class="entry-flex" />
+              <MyButton
+                size="small"
+                :disabled="!editable || !currentEntry?.exists"
+                @click="optimizeOpen = true"
+              >
+                {{ t('omp.contextOptimizeOpen') }}
+              </MyButton>
+              <MyButton
+                size="small"
+                variant="primary"
+                :disabled="!dirty || !editable || !!savingKey"
+                :loading="!!savingKey"
+                @click="save"
+              >
+                {{ t('common.save') }}
+              </MyButton>
+            </footer>
+            <!-- 优化与回滚：整份重生成 + 逐条意见 + 秒级备份回滚 -->
+            <ContextOptimizeDialog
+              v-model="optimizeOpen"
+              :kind="selected.kind"
+              :scope="selected.scope"
+              :content="currentDraft"
+              :revision="revisions[currentKey] ?? ''"
+              :cwd="effectiveWorkspace || undefined"
+              @applied="onOptimized"
+            />
+          </template>
         </div>
-      </template>
-    </section>
+      </div>
+    </template>
   </div>
 </template>
 
@@ -612,48 +609,37 @@ onBeforeUnmount(() => {
   overflow-wrap: anywhere;
 }
 
-/* 生效时机提示：与 PromptsPanel 的 syntax 提示同款结构，低于主内容、高于状态位 */
-.effect-note {
+/* 生效时机：一行带过，图标 + 正文 + 可选的实况与动作同行 */
+.context-note {
   display: flex;
-  align-items: flex-start;
-  gap: $space-2;
-  margin-top: $space-3;
-  padding: $space-2 $space-3;
-  border: 1px solid var(--border-subtle);
-  border-radius: $radius-md;
-  background: var(--bg-surface);
-}
-
-.effect-icon {
-  flex-shrink: 0;
-  margin-top: 2px;
-  color: var(--accent);
-}
-
-.effect-body {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.effect-text {
-  font-size: $fs-xs;
-  line-height: 1.6;
-  color: var(--text-secondary);
-}
-
-.effect-running {
-  display: flex;
-  align-items: center;
-  gap: $space-2;
+  align-items: baseline;
   flex-wrap: wrap;
+  gap: $space-1;
+  margin: 0;
   font-size: $fs-xs;
   line-height: 1.6;
   color: var(--text-tertiary);
 }
 
-.effect-action {
+.note-icon {
+  align-self: center;
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
+.note-text {
+  color: var(--text-secondary);
+}
+
+.note-dot {
+  color: var(--text-disabled);
+}
+
+.note-running {
+  color: var(--text-tertiary);
+}
+
+.note-action {
   padding: 0;
   border: none;
   background: transparent;
@@ -676,7 +662,7 @@ onBeforeUnmount(() => {
 /* ---------- 左索引 + 右编辑器 ---------- */
 .context-layout {
   display: grid;
-  grid-template-columns: 216px minmax(0, 1fr);
+  grid-template-columns: 200px minmax(0, 1fr);
   gap: $space-4;
   align-items: start;
 }
@@ -715,54 +701,12 @@ onBeforeUnmount(() => {
   display: block;
   max-width: 100%;
   font-family: $font-mono;
-  font-size: 10px;
+  font-size: $fs-xs;
   line-height: 1.3;
-  color: var(--text-tertiary);
+  color: var(--text-disabled);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-/* 项目级的作用域下拉：占满栏宽，右侧是「选文件夹」按钮 */
-.rail-project {
-  display: flex;
-  align-items: center;
-  gap: $space-1;
-  padding: 0 $space-1 $space-1;
-}
-
-.rail-project-select {
-  flex: 1;
-  min-width: 0;
-
-  :deep(.el-select) {
-    width: 100%;
-  }
-}
-
-.rail-pick {
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  border: 1px solid var(--border-subtle);
-  border-radius: $radius-sm;
-  background: transparent;
-  color: var(--text-tertiary);
-  cursor: pointer;
-
-  &:hover {
-    color: var(--accent);
-    border-color: var(--accent);
-  }
-
-  &:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 1px;
-  }
 }
 
 .rail-slot {
@@ -854,7 +798,7 @@ onBeforeUnmount(() => {
 
 .rail-note {
   margin: $space-1 $space-2 0;
-  font-size: 11px;
+  font-size: $fs-xs;
   line-height: 1.4;
   color: var(--text-tertiary);
 }
@@ -863,13 +807,14 @@ onBeforeUnmount(() => {
 .context-main {
   display: flex;
   flex-direction: column;
+  gap: $space-2;
   min-width: 0;
 }
 
 .main-head {
   display: flex;
   flex-direction: column;
-  gap: $space-1;
+  gap: 2px;
 }
 
 .main-title-row {
@@ -887,7 +832,7 @@ onBeforeUnmount(() => {
 .main-badge {
   padding: 1px $space-2;
   border-radius: $radius-full;
-  font-size: 11px;
+  font-size: $fs-xs;
   color: var(--text-tertiary);
   background: var(--bg-elevated);
 
@@ -902,18 +847,75 @@ onBeforeUnmount(() => {
   }
 }
 
-/* 路径整行可点复制：长路径在窄屏会截断，悬停 title 给全文 */
+.main-flex {
+  flex: 1;
+}
+
+/* 项目选择：占满剩余宽度前先让路径有地方显示，上限 320px */
+.main-project-select {
+  width: 220px;
+
+  :deep(.el-select) {
+    width: 100%;
+  }
+}
+
+.main-pick {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-sm;
+  background: transparent;
+  color: var(--text-tertiary);
+  cursor: pointer;
+
+  &:hover {
+    color: var(--accent);
+    border-color: var(--accent);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+}
+
+/* 第二行：类型说明 + 文件路径（都可截断，路径整行可点复制） */
+.main-meta-row {
+  display: flex;
+  align-items: center;
+  gap: $space-3;
+  min-width: 0;
+}
+
+.kind-desc {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+  line-height: 1.5;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .main-path {
   display: flex;
   align-items: center;
   gap: $space-1;
-  max-width: 100%;
+  max-width: 45%;
   padding: 0;
   border: none;
   background: transparent;
   font-family: $font-mono;
-  font-size: 11px;
-  color: var(--text-tertiary);
+  font-size: $fs-xs;
+  color: var(--text-disabled);
   cursor: pointer;
   text-align: left;
 
@@ -946,16 +948,7 @@ onBeforeUnmount(() => {
   opacity: 1;
 }
 
-.kind-desc {
-  margin: $space-2 0 0;
-  font-size: $fs-xs;
-  color: var(--text-tertiary);
-  line-height: 1.5;
-}
-
 .context-editor {
-  margin-top: $space-2;
-
   :deep(textarea) {
     font-family: inherit;
     line-height: 1.65;
@@ -966,13 +959,12 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: $space-2;
-  margin-top: $space-2;
 }
 
 .entry-stats {
   font-family: $font-mono;
-  font-size: 11px;
-  color: var(--text-tertiary);
+  font-size: $fs-xs;
+  color: var(--text-disabled);
 }
 
 .entry-flex {
@@ -998,6 +990,10 @@ onBeforeUnmount(() => {
 
   .rail-group {
     min-width: 180px;
+  }
+
+  .main-project-select {
+    width: 160px;
   }
 }
 

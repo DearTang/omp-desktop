@@ -422,8 +422,9 @@ onBeforeUnmount(offContextChanged)
 <template>
   <section class="settings-block evolution-panel">
     <header class="evo-head">
+      <!-- 标题由设置页页头给（独立分区），这里只放开关与状态，不再重复一遍标题 -->
       <div class="evo-title-row">
-        <h3 class="block-title">{{ t('omp.evolutionTitle') }}</h3>
+        <span class="evo-state">{{ lastScanLabel() }}</span>
         <MyToggle
           v-model="enabled"
           :active-text="t('omp.evolutionToggle')"
@@ -432,7 +433,6 @@ onBeforeUnmount(offContextChanged)
         />
       </div>
       <p class="block-hint">{{ t('omp.evolutionHint') }}</p>
-      <p class="block-hint">{{ lastScanLabel() }}</p>
       <p v-if="status?.sessionsDir" class="block-hint evo-path">{{ status.sessionsDir }}</p>
       <div class="evo-actions">
         <MyButton size="small" :loading="busy === 'scan'" :disabled="!enabled" @click="scan">
@@ -664,6 +664,16 @@ onBeforeUnmount(offContextChanged)
   align-items: center;
   justify-content: space-between;
   gap: $space-3;
+}
+
+/* 状态行（上次扫描时间等）：替代原来的第二段说明，与开关同行 */
+.evo-state {
+  min-width: 0;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .evo-actions {
