@@ -328,7 +328,20 @@ fn run_mutation(args: Vec<String>) -> Result<PluginCommandResult, String> {
         Ok((exit_code, output)) => {
             let ok = exit_code == Some(0);
             if !ok {
-                log::warn!("omp 插件命令失败：{command} exit={exit_code:?}");
+                // 失败必须带输出尾部：退出码只说「失败了」，不说为什么。前端虽然
+                // 也展示 output，但用户报障时带来的是日志包，不是当时的界面——
+                // 2026-10-29 排查「omp plugin marketplace update 失败」时就只有
+                // 一行 exit=Some(1)，真实原因（代理/网络）完全看不到。
+                let tail: String = output
+                    .lines()
+                    .rev()
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join(" / ");
+                log::warn!("omp 插件命令失败：{command} exit={exit_code:?} 输出尾部={tail}");
             }
             Ok(PluginCommandResult {
                 ok,
@@ -345,13 +358,17 @@ fn run_mutation(args: Vec<String>) -> Result<PluginCommandResult, String> {
                 exit_code,
             })
         }
-        Err(err) => Ok(PluginCommandResult {
-            ok: false,
-            command,
-            output: String::new(),
-            exit_code: None,
-            error: err,
-        }),
+        Err(err) => {
+            // 启动失败 / 超时走这里：不进上面的 Ok 分支，日志里会整条命令悄无声息
+            log::warn!("omp 插件命令执行失败：{command} 原因={err}");
+            Ok(PluginCommandResult {
+                ok: false,
+                command,
+                output: String::new(),
+                exit_code: None,
+                error: err,
+            })
+        }
     }
 }
 

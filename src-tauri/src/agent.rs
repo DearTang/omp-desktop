@@ -33,6 +33,14 @@ pub const WORKFLOW_ACTOR_PREFIX: &str = "workflow-actor:";
 /// `learn` 不在此列：它由 `autolearn.enabled` 单独控制，与后端无关。
 const MEMORY_TOOL_NAMES: &[&str] = &["memory_edit", "recall", "reflect", "retain"];
 
+/// 秒退阈值（秒）：存活短于它的退出无论退出码都按「启动即败」记 warn + stderr。
+///
+/// 2026-10-29「命令行太长」事故的形态：有 pid、0.5s 退、code 1、stderr 只有
+/// cmd 的一句中文。退出码非 0 的分支本来能抓住它，但「code 0 却秒退」这类
+/// 静默失败（启动路径上的提前收尾）会漏掉——阈值把两种形态一并兜住。
+/// 正常收尾（主动停止、会话跑完）远远活过这个阈值，不会被误升级。
+const FAST_EXIT_SECS: f64 = 2.0;
+
 /// 排除清单里点名了记忆工具 → 用户要关记忆子系统。
 ///
 /// 大小写与首尾空白都不敏感（前端词条、配置手改都可能带来噪声）。
@@ -458,15 +466,14 @@ pub(crate) fn start_agent_process(
         args.push("--thinking".into());
         args.push(t.into());
     }
-    if let Some(append) = options
+    // 注入文本先只算值、不拼命令行：落盘要等拿到按 tab 的写入锁之后做
+    // （与 overlay 同一临界区，见下方），那时才会 push 路径参数。
+    let append_prompt = options
         .append_system_prompt
         .as_deref()
         .map(str::trim)
         .filter(|v| !v.is_empty())
-    {
-        args.push("--append-system-prompt".into());
-        args.push(append.into());
-    }
+        .map(str::to_string);
     for flag in options.cli_flags.unwrap_or_default() {
         let flag = flag.trim();
         if flag.starts_with("--") {
@@ -547,6 +554,7 @@ pub(crate) fn start_agent_process(
     let overlay_lock = crate::approval_overlay::lock_handle(&tab_id);
     let _overlay_guard = overlay_lock.lock_ignore_poison();
     let mut has_overlay = false;
+    let mut has_inject = false;
     if approval_mode.is_some() || memory_off {
         // overlay 必须先落盘：omp 对 --config 是严格加载，文件缺失直接拒绝启动。
         // 写失败就得让会话启动失败——静默回落会让界面宣称的档位与引擎实际不符。
@@ -557,6 +565,17 @@ pub(crate) fn start_agent_process(
         args.push("--config".into());
         args.push(path.to_string_lossy().to_string());
         has_overlay = true;
+    }
+    // 系统提示词注入落盘：命令行只传文件路径（omp 对 --append-system-prompt 是
+    // 「文本或文件」解析，路径不含换行时先读文件内容）。注入原文（人格、会话
+    // 记忆、护栏说明、固定文案）无长度限制，走命令行会被 Windows 的 8191 上限
+    // 拦死（2026-10-29 事故：cmd 回落路径报「命令行太长。」秒退）；落盘后上限
+    // 消失。写失败同样让启动失败——静默跳过等于界面挂着人格、引擎什么都没收到。
+    if let Some(text) = &append_prompt {
+        let path = crate::session_inject::write(app, &tab_id, text)?;
+        args.push("--append-system-prompt".into());
+        args.push(path.to_string_lossy().to_string());
+        has_inject = true;
     }
     // 代理解析收口到 proxy 模块：HTTP/HTTPS 直接透传（Bun 原生支持、按 userinfo 自动带
     // Proxy-Authorization），SOCKS 换成本地桥地址（Bun 的 fetch 不支持 socks5://）。
@@ -577,6 +596,10 @@ pub(crate) fn start_agent_process(
             // 进程没起来，写下去的 overlay 就是垃圾：不清会在数据目录里越积越多
             if has_overlay {
                 crate::approval_overlay::remove(app, &tab_id);
+            }
+            // 注入文件同理：omp 没起到读它，留着就是孤儿
+            if has_inject {
+                crate::session_inject::remove(app, &tab_id);
             }
             log::error!("omp 启动失败 tab={tab_id}: {error}");
             return Err(format!("启动 omp 失败：{error}"));
@@ -682,6 +705,8 @@ pub(crate) fn start_agent_process(
             // 会话进程没了，它那份审批 overlay 也就没用了：不清会在数据目录里越积越多
             if removed.is_some() {
                 crate::approval_overlay::remove(&watch_app, &watch_tab);
+                // 注入文件同上（omp 启动时已读完，此刻起再无读者）
+                crate::session_inject::remove(&watch_app, &watch_tab);
             }
             if !watch_notified.swap(true, Ordering::SeqCst) {
                 if let Some(observer) = &watch_exit_observer {
@@ -702,8 +727,12 @@ pub(crate) fn start_agent_process(
                 thread::sleep(Duration::from_millis(200));
                 let uptime = watch_started.elapsed().as_secs_f64();
                 let tail = watch_tail.joined();
-                // 退出码非 0 才升级为告警：正常收尾（主动停止/EOF）不该刷 warn
-                if status.code.is_some_and(|code| code != 0) {
+                // 秒退（启动即败）无论退出码都升级为告警并带 stderr：
+                // 2026-10-29「命令行太长」事故的形态是 code 1 + 0.5s 退，但
+                // 「code 0 却秒退」同样可疑（启动路径上的静默失败）。正常收尾
+                // （用户主动停止、会话跑完）活得够久，不会落进这个分支。
+                let fast_exit = uptime < FAST_EXIT_SECS;
+                if status.code.is_some_and(|code| code != 0) || fast_exit {
                     log::warn!(
                         "omp 异常退出 tab={watch_tab} pid={watch_pid} code={:?} uptime={uptime:.1}s stderr={}",
                         status.code,
@@ -891,9 +920,11 @@ pub async fn agent_stop(app: AppHandle, tab_id: String) -> Result<(), String> {
         // 主动停止直接把注册项摘走，不经过退出监视线程，于是 watcher 那条
         // remove_if_current 分支永远不会命中——overlay 就留在数据目录里了。
         // 流程 actor（workflow.rs）approval_mode 恒为 None，本就无文件可删，
-        // remove 的 NotFound 分支直接视作成功。
+        // remove 的 NotFound 分支直接视作成功。注入文件同理（actor 不带注入
+        // 时同样是 NotFound）。
         if found {
             crate::approval_overlay::remove(&app, &overlay_tab);
+            crate::session_inject::remove(&app, &overlay_tab);
         }
         Ok(())
     })

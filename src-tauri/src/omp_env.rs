@@ -410,6 +410,71 @@ pub async fn check_omp_install() -> OmpInstallStatus {
         })
 }
 
+/// 环境快照（一行，给启动日志用）：omp 版本 / 渠道 / 可执行路径 / 直启判定。
+///
+/// 2026-10-29 事故复盘补的采集：当时「用户机器为什么走 `cmd /C` 回落而不是直启」
+/// 花了整轮排查——PATH 上有没有 bun、omp 什么布局、版本多少，启动日志里一条都
+/// 没有，只能靠退出形态反推。启动时打一条，导出包的 about.txt 放同一份事实
+/// （见 `log_export` 的 omp 环境段）。
+pub async fn environment_report() -> String {
+    let status = check_omp_install().await;
+    #[cfg(windows)]
+    let launch = crate::omp_bin::direct_launch_diagnosis();
+    #[cfg(not(windows))]
+    let launch = "非 Windows：直接执行 omp".to_string();
+    let mut report = format!(
+        "omp {}｜渠道={}｜可执行={}｜{}",
+        if status.version.is_empty() {
+            format!("未知（{}）", status.error)
+        } else {
+            status.version.clone()
+        },
+        status.channel,
+        if status.path.is_empty() {
+            "不在 PATH"
+        } else {
+            status.path.as_str()
+        },
+        launch,
+    );
+    if !status.installed {
+        report.push_str("｜未安装/不可用");
+    }
+    if !status.runtime_error.is_empty() {
+        report.push_str(&format!("｜运行时报错：{}", status.runtime_error));
+    }
+    report
+}
+
+/// 同步探测 omp 版本（给日志导出的 about.txt 用；启动日志走异步的
+/// `environment_report`，不阻塞 UI）。失败也返回可读原因——「探测失败」
+/// 本身是排查线索，空串只会让读包的人以为没这项。
+pub fn version_probe_sync() -> String {
+    let child = match spawn_omp(&["--version"], None)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => return format!("探测失败：{error}"),
+    };
+    match wait_with_timeout(child) {
+        Ok(output) => {
+            let stdout = crate::omp_bin::decode_child_output(&output.stdout);
+            let stderr = crate::omp_bin::decode_child_output(&output.stderr);
+            let text = if stdout.trim().is_empty() {
+                stderr.trim()
+            } else {
+                stdout.trim()
+            };
+            let first = text.lines().next().unwrap_or("<空>");
+            format!("{first}（退出码 {:?}）", output.status.code())
+        }
+        Err(error) => format!("探测失败：{error}"),
+    }
+}
+
 /* ---------- 静默更新 ---------- */
 
 #[derive(Serialize)]

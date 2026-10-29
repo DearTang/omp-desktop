@@ -1714,6 +1714,8 @@ export default {
     startFailed: '会话启动失败',
     startFailedDetail: '会话启动失败：{detail}',
     exitWithReason: '会话进程已退出（code {code}）：{detail}',
+    sessionInjectTooLong:
+      '本会话注入的人格与记忆共 {total} 字符，超过建议上限 {limit}：每轮请求都会更慢，可精简人格或记忆条目',
     exitStdinDisconnectedKnownGood:
       '会话进程已退出（code {code}）：应用启动会话时切断了 omp {version} 的输入通道，与 omp 版本无关。',
     versionUnknown: '未知版本',

@@ -276,3 +276,25 @@ export const OMP_OUTPUT_LANGUAGE_LABEL_KEYS: Record<OmpOutputLanguage, OmpI18nKe
   zh: 'omp.outputLangZh',
   en: 'omp.outputLangEn',
 }
+
+/**
+ * 会话注入总长的软上限（字符）。
+ *
+ * 注入 = 输出语言 + ask 方式 + 设计质疑闸门 + 验收闭环 + 表达约定 + 会话记忆 +
+ * 护栏 + 人格整段。2026-10-29 起注入一律走文件通道（Rust `session_inject`），
+ * Windows 命令行的 8191 上限不再构成故障；但 system prompt 每轮请求都带全文，
+ * 人格/记忆无限增长会悄悄拖慢每一轮，所以保留一个软上限：超过只提示、不阻断
+ * （硬拦会把已有长内容的用户挡在会话外）。
+ */
+export const SESSION_INJECT_SOFT_LIMIT = 20000
+
+/**
+ * 注入总长超过软上限时返回告警参数，否则返回 null。
+ *
+ * 纯函数：呈现方式由调用方定——工作台（有用户在场）走 toast，
+ * 定时任务（无人值守）只记日志。两处共用同一套判定，避免阈值漂移。
+ */
+export function sessionInjectSoftLimit(totalChars: number): { total: number; limit: number } | null {
+  if (totalChars <= SESSION_INJECT_SOFT_LIMIT) return null
+  return { total: totalChars, limit: SESSION_INJECT_SOFT_LIMIT }
+}

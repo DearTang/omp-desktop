@@ -74,7 +74,10 @@ pub fn initialize(app: &tauri::AppHandle) {
 /// - **空 id**：会拼成 `.yml`（隐藏文件），同样加前缀。
 ///
 /// 大小写不做折叠：注册表键区分大小写，折叠会让两个不同会话映射到同一文件。
-fn safe_tab_id(tab_id: &str) -> String {
+///
+/// `pub(crate)`：会话注入文件（`session_inject`）按 tab 命名时用同一套规则，
+/// 两处漂移会让同一 tab 的 overlay 与注入文件对不上。
+pub(crate) fn safe_tab_id(tab_id: &str) -> String {
     // 保留设备名按原始串判（带扩展名的形态在这里才认得出）
     if is_windows_reserved_name(tab_id) {
         return format!("_{}", sanitize_chars(tab_id));

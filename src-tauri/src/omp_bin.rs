@@ -312,6 +312,40 @@ pub fn resolve_omp_direct_launch() -> Option<OmpLaunch> {
     None
 }
 
+/// 直启解析结论 + 原始事实（诊断用，给启动日志与导出包的 about.txt）。
+///
+/// 2026-10-29 事故复盘补的采集：当时「用户机器为什么走 `cmd /C` 回落而不是
+/// 直启」整轮排查答不上来——PATH 上有没有 bun.exe、omp 装在哪、入口脚本在不在，
+/// 启动日志里一条都没有，只能靠退出形态反推。这里把事实平铺出来，不猜原因。
+///
+/// 与 `resolve_omp_direct_launch` 同序复算（不共享中间结果）：诊断要的是
+/// 「逐项事实」，而 resolve 要的是「第一个可用入口」，两者目的不同。
+#[cfg(target_os = "windows")]
+pub fn direct_launch_diagnosis() -> String {
+    let verdict = if resolve_omp_direct_launch().is_some() {
+        "可用"
+    } else {
+        "不可用（走 cmd /C 回落，命令行上限 8191 而非 32767）"
+    };
+    let bun_on_path = find_on_path("bun.exe").is_some();
+    let dirs = omp_install_dirs();
+    let mut entries: Vec<String> = Vec::new();
+    for dir in &dirs {
+        for entry in omp_entry_candidates(Path::new(dir)) {
+            entries.push(format!(
+                "{}={}",
+                entry.display(),
+                if entry.is_file() { "有" } else { "无" }
+            ));
+        }
+    }
+    format!(
+        "直启解析={verdict} PATH有bun={bun_on_path} 安装目录=[{}] 入口候选=[{}]",
+        dirs.join("; "),
+        entries.join("; ")
+    )
+}
+
 /// Windows 下经 `cmd /C` 转发的外部参数必须整体加引号：
 /// `& | < > ^` 等 cmd 元字符在引号内失效，否则会被 cmd 二次解析成管道/重定向
 /// （恶意市场条目名等远程数据可借此拼接任意命令）。引号内的 `%VAR%` 展开

@@ -333,6 +333,87 @@ impl Drop for ChildGuard {
     }
 }
 
+/// 回落路径（`cmd /C`）的单条命令行上限：约 8191 字符。
+///
+/// 2026-10-29 事故的源头：超过它 cmd 只会打印一句没头没尾的「命令行太长。」
+/// 并 exit 1——用户看到的故障是「会话进程已退出 (code 1)」，无从知道是哪段
+/// 参数超的、该改什么。所以在 spawn 前拦下，点名最长的几段参数。
+#[cfg(windows)]
+const CMD_LINE_LIMIT: usize = 8191;
+
+/// 直启路径（CreateProcess 的 `lpCommandLine`）上限：32767 字符。
+/// 超限时 Rust 的 spawn 直接 `ENAMETOOLONG` 失败（连 pid 都不会有），
+/// 与回落路径的故障形态完全不同，所以两条路各自按各自的上限预检。
+#[cfg(windows)]
+const DIRECT_LINE_LIMIT: usize = 32767;
+
+/// 参数值在日志里的预览上限：超过只记长度。
+///
+/// 2026-10-29 事故复盘：故障定位最需要的三件事——走了哪条启动路径、命令行
+/// 总长、哪段参数把命令行撑爆的——当时一条都没有，只能靠退出形态反推。
+/// 这段摘要就是补这三样。注入文本 2026-10-29 起改走文件（`session_inject`），
+/// 命令行里不再有大段原文，但工作区路径、模型名等仍值得留痕。
+#[cfg(windows)]
+const ARG_PREVIEW_CHARS: usize = 48;
+
+/// 把平铺的参数列表格式化为可读摘要：`--flag=预览(长度)` 成对记录，
+/// 无值的 flag 单独记录。超过预览上限的值只记长度（不往日志里灌原文）。
+#[cfg(windows)]
+pub(crate) fn summarize_args(args: &[&str]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index];
+        let takes_value = arg.starts_with("--")
+            && args
+                .get(index + 1)
+                .is_some_and(|next| !next.starts_with("--"));
+        if takes_value {
+            let value = args[index + 1];
+            let count = value.chars().count();
+            let preview: String = value.chars().take(ARG_PREVIEW_CHARS).collect();
+            let shown = if count > ARG_PREVIEW_CHARS {
+                format!("…({count})")
+            } else {
+                preview
+            };
+            parts.push(format!("{arg}={shown}"));
+            index += 2;
+        } else {
+            let count = arg.chars().count();
+            let preview: String = arg.chars().take(ARG_PREVIEW_CHARS).collect();
+            let shown = if count > ARG_PREVIEW_CHARS {
+                format!("…({count})")
+            } else {
+                preview
+            };
+            parts.push(shown);
+            index += 1;
+        }
+    }
+    parts.join(" ")
+}
+
+/// 命令行超长的可操作报错：点名最长的几段参数（截断预览），
+/// 而不是让用户对着一句「命令行太长。」猜。
+#[cfg(windows)]
+fn line_too_long_error(args: &[&str], limit: usize) -> String {
+    let mut ranked: Vec<&str> = args.iter().copied().collect();
+    ranked.sort_by_key(|arg| std::cmp::Reverse(arg.chars().count()));
+    let longest: Vec<String> = ranked
+        .iter()
+        .take(3)
+        .map(|arg| {
+            let preview: String = arg.chars().take(48).collect();
+            format!("{count} 字符「{preview}…」", count = arg.chars().count())
+        })
+        .collect();
+    format!(
+        "omp 启动参数超过 Windows 命令行上限 {limit} 字符；最长的几段：{}。请缩短工作区路径，或检查配置/扩展指向的路径",
+        longest.join("、")
+    )
+}
+
 /// 组装 Windows 下启动 omp 的命令。
 ///
 /// 优先直启 `bun.exe cli.js`：绕开 `cmd /C` 与 npm 批处理 shim，两者都会多套一层
@@ -344,9 +425,23 @@ fn build_omp_command(
     workspace: Option<&str>,
 ) -> Result<std::process::Command, String> {
     let mut command = if let Some(launch) = resolve_omp_direct_launch() {
-        build_direct_command(&launch, args, workspace)?
+        let (command, line_len) = build_direct_command(&launch, args, workspace)?;
+        // 启动路径与参数形貌落日志：2026-10-29「命令行太长」事故定位时，
+        // 「走了直启还是回落、总长多少、哪段大」三条都缺，只能靠退出形态反推
+        log::info!(
+            "omp 启动命令：路径=直启 program={} entry={} 命令行约 {line_len} 字符 参数 {}",
+            launch.program,
+            launch.entry,
+            summarize_args(args)
+        );
+        command
     } else {
-        build_cmd_fallback(args, workspace)?
+        let command = build_cmd_fallback(args, workspace)?;
+        log::info!(
+            "omp 启动命令：路径=回落(cmd /C omp) 参数 {}",
+            summarize_args(args)
+        );
+        command
     };
     // 安装/修复后刷新过的 PATH 覆盖 + 「装着 omp 但不在 PATH 上」的安装目录
     crate::omp_bin::apply_omp_path(&mut command);
@@ -358,9 +453,16 @@ fn build_direct_command(
     launch: &OmpLaunch,
     args: &[&str],
     workspace: Option<&str>,
-) -> Result<std::process::Command, String> {
+) -> Result<(std::process::Command, usize), String> {
+    // 最坏情况的长度估计：std 只给含空格/制表符的参数加引号，这里一律按加引号算
+    // （+3 = 1 空格 + 2 引号）。最坏估计仍不超上限就绝不会超。
+    let mut line_len = launch.program.chars().count() + 1 + launch.entry.chars().count();
     for arg in std::iter::once(launch.entry.as_str()).chain(args.iter().copied()) {
         validate_arg(arg)?;
+        line_len += arg.chars().count() + 3;
+    }
+    if line_len > DIRECT_LINE_LIMIT {
+        return Err(line_too_long_error(args, DIRECT_LINE_LIMIT));
     }
     let mut command = std::process::Command::new(&launch.program);
     command.arg(&launch.entry);
@@ -368,7 +470,7 @@ fn build_direct_command(
     if let Some(dir) = workspace {
         command.current_dir(dir);
     }
-    Ok(command)
+    Ok((command, line_len))
 }
 
 #[cfg(windows)]
@@ -380,6 +482,9 @@ fn build_cmd_fallback(
     // 否则 `>` `&` 等元字符会在引号内被吃掉重定向语义。
     let line = omp_session_command_line(args)?;
     let rest = line.strip_prefix("cmd ").unwrap_or(&line);
+    if rest.chars().count() > CMD_LINE_LIMIT {
+        return Err(line_too_long_error(args, CMD_LINE_LIMIT));
+    }
     let mut command = std::process::Command::new("cmd");
     command.raw_arg(rest);
     if let Some(dir) = workspace {
@@ -417,6 +522,76 @@ mod tests {
     };
 
     const CRASH_MARKER_ENV: &str = "OMP_DESKTOP_JOB_CRASH_MARKER";
+
+    /// 回归 2026-10-29 事故：回落路径（cmd /C）的命令行超过 8191 字符时，
+    /// cmd 只打印一句「命令行太长。」并 exit 1——有 pid、秒退、stderr 没头没尾，
+    /// 用户完全看不出该改什么。预检必须在 spawn 前拦下，并点名最长的参数。
+    #[test]
+    fn cmd_fallback_rejects_overlong_command_line() {
+        // 真实形态：--append-system-prompt 的注入人格/记忆把总长推过上限
+        // （现在注入走文件、命令行只剩路径，这里用等长的假参数复现同一形态）。
+        let long = "x".repeat(9000);
+        let args = vec![
+            "--mode",
+            "rpc-ui",
+            "--cwd",
+            r"E:\a_conversation",
+            "--append-system-prompt",
+            long.as_str(),
+        ];
+        let error = build_cmd_fallback(&args, None).expect_err("超长命令行应被预检拦下");
+        assert!(
+            error.contains("8191") && error.contains("9000 字符"),
+            "错误应点名上限与最长参数：{error}"
+        );
+
+        // 未超限的普通参数照常通过（预检不该误伤）
+        let normal = vec!["--mode", "rpc-ui", "--cwd", r"E:\a_conversation"];
+        assert!(build_cmd_fallback(&normal, None).is_ok());
+    }
+
+    /// 直启路径的上限是 32767（CreateProcess），与回落路径各自按各自的上限拦。
+    #[test]
+    fn direct_launch_rejects_overlong_command_line() {
+        let launch = OmpLaunch {
+            program: r"C:\omp\bun.exe".to_string(),
+            entry: r"C:\omp\node_modules\@oh-my-pi\pi-coding-agent\dist\cli.js".to_string(),
+        };
+        let long = "y".repeat(40000);
+        let args = vec!["--mode", "rpc-ui", "--append-system-prompt", long.as_str()];
+        let error = build_direct_command(&launch, &args, None).expect_err("超长命令行应被预检拦下");
+        assert!(
+            error.contains("32767"),
+            "错误应点名直启路径上限：{error}"
+        );
+        assert!(build_direct_command(&launch, &["--mode", "rpc-ui"], None).is_ok());
+    }
+
+    /// 启动日志的参数摘要：成对的记 `--flag=值`，长值只记长度（不往日志灌原文），
+    /// 无值 flag 单独记。摘要用来回答「哪段把命令行撑爆了」。
+    #[test]
+    fn summarize_args_pairs_flags_and_truncates_long_values() {
+        let long = "x".repeat(100);
+        let summary = summarize_args(&[
+            "--mode",
+            "rpc-ui",
+            "--cwd",
+            r"E:\a_conversation",
+            "--append-system-prompt",
+            long.as_str(),
+            "--no-title",
+        ]);
+        assert!(summary.contains("--mode=rpc-ui"), "成对参数应记值：{summary}");
+        assert!(
+            summary.contains(r"--cwd=E:\a_conversation"),
+            "短值应全文预览：{summary}"
+        );
+        assert!(
+            summary.contains("--append-system-prompt=…(100)"),
+            "长值只记长度：{summary}"
+        );
+        assert!(summary.contains(" --no-title"), "无值 flag 单独记：{summary}");
+    }
 
     /// 起一个走 cmd 的受管进程树（cmd 是根，被测的子进程是它的后代）。
     fn spawn_managed(raw_args: &str) -> (SessionProcess, SessionJob) {

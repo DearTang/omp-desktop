@@ -27,7 +27,7 @@ import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { useOmpTerminalStore } from '@/stores/modules/omp-terminal'
 import { useOmpPromptsStore } from '@/stores/modules/omp-prompts'
 import { OMP_OPEN_TARGETS, OPEN_TARGET_LABEL_KEYS, type OmpOpenTarget } from '@/config/ompOpen'
-import { askToolAppendPrompt, challengeGateAppendPrompt, communicationAppendPrompt, outputLanguageAppendPrompt, verificationLoopAppendPrompt } from '@/config/ompSettings'
+import { askToolAppendPrompt, challengeGateAppendPrompt, communicationAppendPrompt, outputLanguageAppendPrompt, sessionInjectSoftLimit, verificationLoopAppendPrompt } from '@/config/ompSettings'
 import { composePersonaPromptFor, resolveSessionPersona, rekeySessionPersona, setSessionPersona } from '@/stores/modules/omp-personas'
 import { filterDeclaredModels, filterDisabledModels, mergeDeclaredMissing } from '@/config/ompProviders'
 import { catalogToModelInfos, MODEL_CATALOG_TTL_MS } from '@/services/omp/model-catalog'
@@ -72,7 +72,7 @@ import {
   setUiCarrierPreferred,
   takeStashedTodos,
 } from '@/services/omp/session-registry'
-import { formatDateTime } from '@/utils/format'
+import { formatDateTime, formatNumber } from '@/utils/format'
 import { parsePromptSequence } from '@/utils/prompt-sequence'
 import type { OmpProjectType } from '@/config/ompPrompts'
 import AppImageViewer from '@/components/AppImageViewer.vue'
@@ -119,7 +119,7 @@ import {
   rekeySessionMemories,
   sessionMemoryPromptFor,
 } from '@/services/omp/session-memories'
-import { logError, logWarn } from '@/services/logger'
+import { logError, logInfo, logWarn } from '@/services/logger'
 import { compactSession, handoffSession } from '@/services/omp/context-guard'
 
 defineOptions({ name: 'WorkbenchHome' })
@@ -1440,6 +1440,40 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
     // 名称快照（侧栏徽标/会话详情）由 store 一并写好，两处同源。
     const persona = resolveSessionPersona(options.taskId)
     if (persona) setSessionPersona(options.taskId, persona.id)
+    // 输出语言偏好 + 本会话挂载的记忆/护栏，都走 omp 的 system prompt 追加通道：
+    // 静默注入、每轮持续生效、用户消息零污染。全空时 start 会省掉该 flag。
+    // Rust 侧把这段落进文件、命令行只传路径（2026-10-29 起，修 cmd /C 回落
+    // 路径 8191 上限把注入长的会话拦死在启动上的事故），所以这里想多长都行。
+    //
+    // 分段带名字：总长与各段长度都落日志——事故复盘时「哪段把注入撑爆的」
+    // 完全看不出来（命令行里是原文、日志里什么都没有）。与 Rust 侧
+    // 「omp 启动命令」的参数摘要互为表里。
+    const injectSegments: Array<[string, string]> = [
+      ['outputLanguage', outputLanguageAppendPrompt(settings.outputLanguage)],
+      ['askTool', askToolAppendPrompt(settings.outputLanguage)],
+      ['challengeGate', challengeGateAppendPrompt(settings.outputLanguage)],
+      ['verificationLoop', verificationLoopAppendPrompt(settings.outputLanguage)],
+      ['communication', communicationAppendPrompt(settings.outputLanguage)],
+      ['sessionMemory', sessionMemoryPromptFor(options.taskId, options.workspace, memoryLabel.value)],
+      ['sessionGuard', sessionGuardPromptFor(options.taskId, options.workspace)],
+      // 人格（角色覆盖）：本会话的人格整段进系统提示词，只对新会话生效
+      ['persona', composePersonaPromptFor(persona, settings.outputLanguage)],
+    ]
+    const injectText = injectSegments.map(([, text]) => text).filter(Boolean).join(' ')
+    logInfo('session', '会话注入分段长度', {
+      taskId: options.taskId,
+      total: injectText.length,
+      segments: injectSegments
+        .filter(([, text]) => text)
+        .map(([name, text]) => `${name}:${text.length}`)
+        .join(' '),
+    })
+    // 软上限提示：超长不阻断（会话照样起），但 system prompt 每轮都带全文，
+    // 人格/记忆堆太多会悄悄拖慢每一轮——有用户在场，用 toast 说清。
+    const injectLimit = sessionInjectSoftLimit(injectText.length)
+    if (injectLimit) {
+      toast(t('omp.sessionInjectTooLong', { total: formatNumber(injectLimit.total), limit: formatNumber(injectLimit.limit) }), { type: 'warning' })
+    }
     await session.start({
       cwd: options.workspace,
       resume: options.resumeId,
@@ -1447,21 +1481,7 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
       model: spawnModel.model,
       thinking: spawnModel.thinking,
       excludedTools: settings.disabledTools,
-      // 输出语言偏好 + 本会话挂载的记忆/护栏，都走 omp 的 system prompt 追加通道：
-      // 静默注入、每轮持续生效、用户消息零污染。全空时 start 会省掉该 flag。
-      appendSystemPrompt: [
-        outputLanguageAppendPrompt(settings.outputLanguage),
-        askToolAppendPrompt(settings.outputLanguage),
-        challengeGateAppendPrompt(settings.outputLanguage),
-        verificationLoopAppendPrompt(settings.outputLanguage),
-        communicationAppendPrompt(settings.outputLanguage),
-        sessionMemoryPromptFor(options.taskId, options.workspace, memoryLabel.value),
-        sessionGuardPromptFor(options.taskId, options.workspace),
-        // 人格（角色覆盖）：本会话的人格整段进系统提示词，只对新会话生效
-        composePersonaPromptFor(persona, settings.outputLanguage),
-      ]
-        .filter(Boolean)
-        .join(' '),
+      appendSystemPrompt: injectText,
       // 护栏允许列表：非空时 Rust 把护栏扩展挂进这个进程，越界写入会被真拦下
       guardPaths: guardSpawnArg(options.taskId, options.workspace),
       // 引擎级审批档位：与上面按当前对话模式求的是同一个值（Rust 端写 overlay 并下发 --config）

@@ -11,7 +11,7 @@
 import { i18n } from '@/languages'
 import { notify } from '@/components/MyUI'
 import { CHAT_MODE_APPROVAL_TIER, CHAT_MODE_META, normalizeChatMode, pendingModeDirectiveKeys } from '@/config/ompPrompts'
-import { askToolAppendPrompt, challengeGateAppendPrompt, communicationAppendPrompt, outputLanguageAppendPrompt, verificationLoopAppendPrompt } from '@/config/ompSettings'
+import { askToolAppendPrompt, challengeGateAppendPrompt, communicationAppendPrompt, outputLanguageAppendPrompt, sessionInjectSoftLimit, verificationLoopAppendPrompt } from '@/config/ompSettings'
 import { composePersonaPrompt } from '@/stores/modules/omp-personas'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
@@ -101,20 +101,37 @@ async function executeSchedule(task: ScheduleTask, trigger: 'cron' | 'manual'): 
   }
 
   try {
+    // 注入合成与工作台新会话同源（工作台多两段：会话记忆与护栏，定时任务没有）。
+    // 分段带名：各段长度落日志，超软上限时一眼看出是哪段撑的（与工作台同格式）。
+    // 无人值守不进 toast，但超软上限要留痕：否则任务人格越堆越长没人知道。
+    const injectSegments: Array<[string, string]> = [
+      ['outputLanguage', outputLanguageAppendPrompt(settings.outputLanguage)],
+      ['askTool', askToolAppendPrompt(settings.outputLanguage)],
+      ['challengeGate', challengeGateAppendPrompt(settings.outputLanguage)],
+      ['verificationLoop', verificationLoopAppendPrompt(settings.outputLanguage)],
+      ['communication', communicationAppendPrompt(settings.outputLanguage)],
+      // 人格（角色覆盖）：与工作台新会话共用同一份合成逻辑
+      ['persona', composePersonaPrompt(settings.outputLanguage)],
+    ]
+    const injectText = injectSegments.map(([, text]) => text).filter(Boolean).join(' ')
+    logInfo('schedule', '定时任务注入分段长度', {
+      schedule: task.id,
+      total: injectText.length,
+      segments: injectSegments
+        .filter(([, text]) => text)
+        .map(([name, text]) => `${name}:${text.length}`)
+        .join(' '),
+    })
+    const injectLimit = sessionInjectSoftLimit(injectText.length)
+    if (injectLimit) {
+      logInfo('schedule', `定时任务注入超过建议上限 ${injectLimit.total} 字符（上限 ${injectLimit.limit}）`, { schedule: task.id })
+    }
     await session.start({
       cwd: task.cwd,
       model: task.model || settings.resolvedModel || undefined,
       thinking: task.thinking || settings.defaultThinking || undefined,
       approvalMode: CHAT_MODE_APPROVAL_TIER[normalizeChatMode(task.mode)],
-      appendSystemPrompt: [
-        outputLanguageAppendPrompt(settings.outputLanguage),
-        askToolAppendPrompt(settings.outputLanguage),
-        challengeGateAppendPrompt(settings.outputLanguage),
-        verificationLoopAppendPrompt(settings.outputLanguage),
-        communicationAppendPrompt(settings.outputLanguage),
-        // 人格（角色覆盖）：与工作台新会话共用同一份合成逻辑
-        composePersonaPrompt(settings.outputLanguage),
-      ].filter(Boolean).join(' '),
+      appendSystemPrompt: injectText,
     })
     registerSession(session)
     const sessionId = await waitSessionId(session)

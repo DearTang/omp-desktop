@@ -86,15 +86,34 @@ fn export_impl<R: Runtime>(app: &AppHandle<R>) -> Result<ExportResult, String> {
         .path()
         .app_log_dir()
         .map_err(|error| format!("获取日志目录失败：{error}"))?;
-    export_to(&app_dir, cli_log_dir().as_deref(), &export_dir(app)?, since)
+    // omp 环境事实（版本 + 直启判定）：2026-10-29 事故复盘补的采集。放在
+    // about.txt 里，接收方第一眼就能看到「走了哪条启动路径、为什么」，
+    // 不用等读日志反推。探测在阻塞线程里同步跑（导出本就是后台低频操作）。
+    #[cfg(windows)]
+    let omp_environment = format!(
+        "omp 版本：{}\n启动路径：{}",
+        crate::omp_env::version_probe_sync(),
+        crate::omp_bin::direct_launch_diagnosis()
+    );
+    #[cfg(not(windows))]
+    let omp_environment = format!("omp 版本：{}", crate::omp_env::version_probe_sync());
+    export_to(
+        &app_dir,
+        cli_log_dir().as_deref(),
+        &export_dir(app)?,
+        since,
+        &omp_environment,
+    )
 }
 
 /// 导出的可测核心：目录与时间窗都由调用方给，便于用临时目录跑完整链路。
+/// `omp_environment` 由调用方探测后传入（探测要起 omp 子进程，不进纯函数）。
 fn export_to(
     app_dir: &Path,
     cli_dir: Option<&Path>,
     target_dir: &Path,
     since: SystemTime,
+    omp_environment: &str,
 ) -> Result<ExportResult, String> {
     let (app_files, app_dropped) = within_budget(recent_files(app_dir, since), MAX_APP_BYTES);
     let (cli_files, cli_dropped) = within_budget(
@@ -115,6 +134,7 @@ fn export_to(
         cli_dir,
         app_files.len() + cli_files.len(),
         app_dropped + cli_dropped,
+        omp_environment,
     );
     let (files, bytes) = write_bundle(&zip_path, &app_files, &cli_files, &about)?;
     log::info!("日志导出完成：{}（{files} 个文件，{bytes} 字节）", zip_path.display());
@@ -253,7 +273,13 @@ fn write_bundle(
 }
 
 /// 包内说明：用户把 zip 发出去时，接收方不用再问「什么版本、哪个目录」。
-fn about_text(app_dir: &Path, cli_dir: Option<&Path>, included: usize, dropped: usize) -> String {
+fn about_text(
+    app_dir: &Path,
+    cli_dir: Option<&Path>,
+    included: usize,
+    dropped: usize,
+    omp_environment: &str,
+) -> String {
     let mut text = String::from("OMP Desktop 日志导出\n");
     text.push_str(&format!(
         "导出时间：{}\n",
@@ -269,6 +295,12 @@ fn about_text(app_dir: &Path, cli_dir: Option<&Path>, included: usize, dropped: 
     text.push_str(&format!("应用日志目录：{}\n", app_dir.display()));
     if let Some(dir) = cli_dir {
         text.push_str(&format!("omp CLI 日志目录：{}\n", dir.display()));
+    }
+    // omp 环境事实（版本 + 启动路径判定）：2026-10-29「命令行太长」事故定位时
+    // 最需要又最缺的一块——用户机器为什么走 cmd /C 回落、omp 什么版本，
+    // 当时都要来回问。现在导出即带。
+    if !omp_environment.is_empty() {
+        text.push_str(&format!("{omp_environment}\n"));
     }
     text.push_str(&format!("纳入文件：{included} 个\n"));
     if dropped > 0 {
@@ -389,7 +421,7 @@ mod tests {
         let cli_dir = cli_log_dir().expect("本机应有 ~/.omp/logs");
         let out = temp_dir("real-e2e");
         let since = SystemTime::now() - Duration::from_secs(LOOKBACK_DAYS * 86_400);
-        let result = export_to(&app_dir, Some(&cli_dir), &out, since).expect("导出应成功");
+        let result = export_to(&app_dir, Some(&cli_dir), &out, since, "omp 版本：test").expect("导出应成功");
         println!("导出 {} 个文件 → {}", result.files, result.path);
         assert!(result.files > 0);
         let mut archive = zip::ZipArchive::new(File::open(&result.path).unwrap()).unwrap();
@@ -419,7 +451,7 @@ mod tests {
         touch(&app_dir.join("ancient.log"), LOOKBACK_DAYS * 86_400 + 600, b"old\n");
 
         let since = SystemTime::now() - Duration::from_secs(LOOKBACK_DAYS * 86_400);
-        let result = export_to(&app_dir, Some(&cli_dir), &out_dir, since).expect("导出应成功");
+        let result = export_to(&app_dir, Some(&cli_dir), &out_dir, since, "omp 版本：test").expect("导出应成功");
         assert!(result.ok);
         assert_eq!(result.files, 2, "只应有 app.log 与 omp.log");
         assert!(result.path.ends_with(".zip"));
@@ -436,6 +468,10 @@ mod tests {
             .read_to_string(&mut about)
             .unwrap();
         assert!(about.contains("纳入文件：2 个"), "{about}");
+        assert!(
+            about.contains("omp 版本：test"),
+            "about.txt 应含 omp 环境段（2026-10-29 事故复盘补的采集）：{about}"
+        );
 
         fs::remove_dir_all(&root).ok();
     }
@@ -446,7 +482,7 @@ mod tests {
         let root = temp_dir("empty");
         let out_dir = root.join("out");
         let since = SystemTime::now() - Duration::from_secs(LOOKBACK_DAYS * 86_400);
-        let error = export_to(&root.join("missing"), None, &out_dir, since).expect_err("应报错");
+        let error = export_to(&root.join("missing"), None, &out_dir, since, "").expect_err("应报错");
         assert!(error.contains("没有可导出的日志"), "{error}");
         assert!(!out_dir.exists(), "失败时不应留下目录或半成品");
         fs::remove_dir_all(&root).ok();

@@ -1716,6 +1716,8 @@ export default {
     startFailed: 'Failed to start session',
     startFailedDetail: 'Failed to start session: {detail}',
     exitWithReason: 'Session process exited (code {code}): {detail}',
+    sessionInjectTooLong:
+      'This session injects {total} characters of persona and memory, above the suggested limit of {limit}: every turn will be slower — consider trimming the persona or memory entries',
     exitStdinDisconnectedKnownGood:
       'Session process exited (code {code}): this app severed omp {version}\'s input channel while launching the session — unrelated to the omp version.',
     versionUnknown: 'unknown version',

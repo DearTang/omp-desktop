@@ -67,4 +67,25 @@
 | `communicationAppendPrompt()` | 表达约定：首句给结论、禁箭头链、结论落最后一条文本消息 |
 
 调用点：`src/views/workbench/index.vue`（新会话）与 `src/services/omp/schedule-runner.ts`（定时任务）。
-注入文本必须保持单行——经 Windows `cmd /C` 转发，内嵌换行是 cmd 解析的边缘行为。
+
+## 7. 注入的承载方式（2026-10-29 起：文件通道）
+
+注入文本一律由 Rust 落盘到 `<app_data>/session-injects/<tab>.txt`，命令行只传文件
+路径（`src-tauri/src/session_inject.rs`）。omp 对 `--append-system-prompt` 是「文本或
+文件」解析：值不含换行时先当文件路径读内容，读不到才当文本（18.9.0–18.13.3 全系实测）。
+
+改这段历史（2026-10-29 事故）：注入原文曾直接走命令行，机器上没有 bun.exe 时启动走
+`cmd /C omp` 回落路径，cmd 的单条命令行上限约 8191 字符，人格/记忆注入无长度限制，
+超限时 cmd 报一句「命令行太长。」秒退——故障只盯上注入长的会话，重试也必败。
+
+配套约束：
+
+- **注入总长软上限 20000 字符**（`SESSION_INJECT_SOFT_LIMIT`）：超过只在有用户在场时
+  toast 提示、不阻断。文件通道下不再有启动故障，但 system prompt 每轮请求都带全文，
+  无限增长会悄悄拖慢每一轮。
+- **spawn 前预检命令行总长**：回落路径 8191 / 直启 32767，超限给出点名最长参数的
+  可操作报错（`session_process.rs` 的 `line_too_long_error`），不再让用户对着一句
+  黑盒报错猜。
+- 注入文本不再受「必须单行」约束（换行只影响 cmd 解析，而文本已不经 cmd）；历史
+  文案保持单行只是既有形态，新增段落不必勉强。
+

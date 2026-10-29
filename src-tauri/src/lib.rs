@@ -37,6 +37,7 @@ mod redact;
 mod pty;
 mod quota;
 mod remote;
+mod session_inject;
 mod session_process;
 mod session_plan;
 mod sessions;
@@ -190,6 +191,14 @@ pub fn run() {
             path_guard::initialize(app.handle());
             // 审批档位 overlay：清掉上次进程遗留的文件（会话进程随本进程退出而终止）
             approval_overlay::initialize(app.handle());
+            // 会话注入文件（--append-system-prompt 的落盘载体）：同样清遗留
+            session_inject::initialize(app.handle());
+            // omp 环境快照：版本 / 渠道 / 直启判定。2026-10-29 事故复盘补的
+            // 采集——当时「用户机器为什么走 cmd /C 回落」整轮排查无日志可查。
+            // 探测要起 omp 进程（秒级），放后台任务不阻塞启动。
+            tauri::async_runtime::spawn(async move {
+                log::info!("omp 环境：{}", omp_env::environment_report().await);
+            });
             // 远程控制中枢：要在 manage 之前建好——agent_start 的 observer 会
             // state::<Arc<RemoteHub>>() 取它，setup 阶段不装好首个会话就会 panic。
             // 配置里 enabled 为真时立刻起连接（应用重启后远程自动恢复）。
