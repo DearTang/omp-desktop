@@ -1250,13 +1250,15 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
     // 会话态模板直接消失、用户被弹回欢迎态。exit 后要回看 transcript 的路径是侧栏
     // 重新 resume（route watcher 会重建条目），不需要它继续占位。
     openTasks.value = openTasks.value.filter((item) => item.tabId !== tabId)
-    // 当前正停在这个会话上：显式跳欢迎态，别让 onActivated 的「恢复最近会话」
-    // 把一个刚退出的 taskId 又拉回来（closeTask 里同一处理）。
-    // 用 task.taskId 而非 options.taskId：新建会话的 new-<ts> 可能已迁成文件 id。
-    if (task && activeTaskId.value === task.taskId) {
-      void router.replace({ path: '/workbench', query: { task: 'new' } })
+    if (code === null || code === 0) {
+      // 当前正停在这个会话上：显式跳欢迎态，别让 onActivated 的「恢复最近会话」
+      // 把一个刚退出的 taskId 又拉回来（closeTask 里同一处理）。
+      // 用 task.taskId 而非 options.taskId：新建会话的 new-<ts> 可能已迁成文件 id。
+      if (task && activeTaskId.value === task.taskId) {
+        void router.replace({ path: '/workbench', query: { task: 'new' } })
+      }
+      return
     }
-    if (code === null || code === 0) return
 
     const stderr = session.stderrText
     const reason = classifyOmpExit(stderr)
@@ -1295,6 +1297,20 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
     const recorded = restoreFailedModel(stderr)
     const usableRecorded = recorded ? usableRecordedModel(recorded, knownSelectors) : ''
     const fallback = pickSessionFallback({ reason, tried, fallbackModel, usableRecorded })
+
+    // 要自动重开就不跳欢迎态：三个回退分支都会用**同一个 taskId** 重建条目
+    // （openTasks 同步 push，见 createSession），而路由还停在原 taskId 上——先跳
+    // task=new 的话重建后 activeTask 按新路由谁都匹配不上，用户被弹回新建任务页，
+    // 而 toast 说的却是「已重新打开」（实测：模型失效回退后点开会话落到欢迎态）。
+    // 判据与下面三个分支的进入条件逐字对应；都不命中（无可回退 / 已回退过仍失败）
+    // 才照旧跳欢迎态，把失败原因留给 toast。
+    const willRetry =
+      (fallback === 'model' && !!fallbackModel) ||
+      (fallback === 'session-model' && !!options.resumeId) ||
+      (fallback === 'resume' && !!options.resumeId)
+    if (!willRetry && task && activeTaskId.value === task.taskId) {
+      void router.replace({ path: '/workbench', query: { task: 'new' } })
+    }
 
     // 持久化的默认模型失效（omp 升级后模型名变化等）会让 omp 启动即退出：
     // 清掉它并去掉 --model 自动重试一次，会话不必跟着挂掉
