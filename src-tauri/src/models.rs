@@ -813,7 +813,7 @@ pub async fn test_provider_connection(
     if base.is_empty() {
         return Err("baseUrl 不能为空".into());
     }
-    let client = reqwest::Client::builder()
+    let client = crate::http::client_builder()
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| format!("构建 HTTP 客户端失败：{e}"))?;
@@ -906,7 +906,7 @@ pub async fn list_provider_models(
     if base.is_empty() {
         return Err("baseUrl 不能为空".into());
     }
-    let client = reqwest::Client::builder()
+    let client = crate::http::client_builder()
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| format!("构建 HTTP 客户端失败：{e}"))?;

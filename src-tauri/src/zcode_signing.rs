@@ -222,14 +222,12 @@ fn solve_proof_of_work(api_key_id: &str, session_id: &str, ts: &str) -> String {
 
 /* ---------- 握手与签名 ---------- */
 
-fn signing_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .build()
-            .expect("zcode-signing：reqwest 客户端构建失败")
-    })
+/// 签名握手客户端：走应用网络代理（与 zcode-proxy 转发同一理由：企业网里
+/// z.ai 也只有经代理才通）。复用 `http::client_connect_timeout` 的代理缓存，
+/// 设置页改代理后自动换新；不设总超时——PoW 求解与上游响应都可能拉长，
+/// 只兜连接建立。
+fn signing_client() -> reqwest::Client {
+    crate::http::client_connect_timeout(10)
 }
 
 async fn perform_handshake(origin: &str, api_key_id: &str, secret: &str, credential: &str) -> Result<SigningKey, String> {

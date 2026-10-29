@@ -72,6 +72,7 @@ import SubagentsPanel from './components/SubagentsPanel.vue'
 import PetBrowser from './components/PetBrowser.vue'
 import ToolsPanel from './components/ToolsPanel.vue'
 import TerminalPanel from './components/TerminalPanel.vue'
+import ShortcutsPanel from './components/ShortcutsPanel.vue'
 import UsagePanel from './components/UsagePanel.vue'
 import AboutUpdateSection from '@/views/workbench/components/AboutUpdateSection.vue'
 import OmpGcPanel from './components/OmpGcPanel.vue'
@@ -387,7 +388,7 @@ onMounted(() => {
   void ensureModelCatalogFresh().catch(() => undefined)
 })
 
-const sectionKeys = ['basic', 'appearance', 'terminal', 'model', 'context', 'autoSwitch', 'autoRetry', 'prompts', 'ompConfig', 'subagents', 'mcp', 'skills', 'commands', 'hooks', 'tools', 'plugins', 'usage', 'remote', 'about'] as const
+const sectionKeys = ['basic', 'appearance', 'terminal', 'shortcuts', 'model', 'context', 'autoSwitch', 'autoRetry', 'prompts', 'ompConfig', 'subagents', 'mcp', 'skills', 'commands', 'hooks', 'tools', 'plugins', 'usage', 'remote', 'about'] as const
 type SectionKey = (typeof sectionKeys)[number]
 
 const activeKey = ref<SectionKey>('basic')
@@ -487,6 +488,7 @@ const sections = computed<SettingsSection[]>(() => [
   { key: 'basic', label: t('omp.settingsBasic'), icon: 'FolderOpened' },
   { key: 'appearance', label: t('omp.settingsAppearance'), icon: 'Brush' },
   { key: 'terminal', label: t('omp.settingsTerminal'), icon: 'Terminal' },
+  { key: 'shortcuts', label: t('omp.settingsShortcuts'), icon: 'Menu' },
   { key: 'model', label: t('omp.settingsModel'), icon: 'Cpu' },
   { key: 'context', label: t('omp.settingsContextFiles'), icon: 'Files' },
   { key: 'autoSwitch', label: t('omp.settingsAutoSwitch'), icon: 'Promotion' },
@@ -507,7 +509,7 @@ const sections = computed<SettingsSection[]>(() => [
 
 /** 左侧菜单分组（对齐 zcode-assistant 排版）：组标题不可点，仅做视觉分区 */
 const SECTION_GROUPS: Array<{ titleKey: 'omp.settingsGroupGeneral' | 'omp.settingsGroupAgent' | 'omp.settingsGroupData'; keys: SectionKey[] }> = [
-  { titleKey: 'omp.settingsGroupGeneral', keys: ['basic', 'appearance', 'terminal', 'model', 'context'] },
+  { titleKey: 'omp.settingsGroupGeneral', keys: ['basic', 'appearance', 'terminal', 'shortcuts', 'model', 'context'] },
   { titleKey: 'omp.settingsGroupAgent', keys: ['autoSwitch', 'autoRetry', 'prompts', 'ompConfig', 'subagents', 'mcp', 'skills', 'commands', 'hooks', 'tools', 'plugins'] },
   { titleKey: 'omp.settingsGroupData', keys: ['usage', 'remote', 'about'] },
 ]
@@ -797,6 +799,15 @@ function backToWorkbench() {
             </div>
           </div>
           <p class="block-hint">{{ t('omp.smartPlanHint') }}</p>
+          <!-- 会话信息栏（消息流顶部状态条）默认展开态：会话内点顶部名称框可随时改，
+               单会话的临时态优先于这个默认值 -->
+          <div class="field-row">
+            <span class="field-label">{{ t('omp.sessionInfoBarLabel') }}</span>
+            <div class="field-control">
+              <MyToggle v-model="settings.sessionInfoBarExpanded" :aria-label="t('omp.sessionInfoBarLabel')" />
+            </div>
+          </div>
+          <p class="block-hint">{{ t('omp.sessionInfoBarHint') }}</p>
           <div class="field-row">
             <span class="field-label">{{ t('omp.outputLangLabel') }}</span>
             <div class="field-control">
@@ -1281,6 +1292,7 @@ function backToWorkbench() {
             </div>
           </div>
           <p class="block-hint">{{ t('settings.uiFontSizeHint') }}</p>
+          <p class="block-hint">{{ t('settings.uiFontSizeHotkeyHint') }}</p>
           <button type="button" class="block-link" @click="resetFontSize">
             {{ t('settings.uiFontSizeReset') }}
           </button>
@@ -1376,6 +1388,10 @@ function backToWorkbench() {
 
       <template v-if="activeKey == 'terminal'">
         <TerminalPanel />
+      </template>
+
+      <template v-else-if="activeKey == 'shortcuts'">
+        <ShortcutsPanel />
       </template>
 
       <!-- 模型管理 / 上下文文件：缓存面板实例，切换分组不丢未保存草稿（离开页面仍走保存确认守卫） -->

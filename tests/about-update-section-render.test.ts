@@ -8,16 +8,44 @@
  * - 无更新 → 不出现待更新按钮（只有「检查更新」这个常驻入口）；
  * - 另有一条：常驻「检查更新」入口在两处都可用，不必先打开对话框。
  */
-import { describe, expect, it, beforeEach } from 'vitest'
+import { describe, expect, it, beforeEach, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import ElementPlus from 'element-plus'
+import { ref } from 'vue'
 import { i18n } from '@/languages'
 import { setupMyUII18n } from 'myui'
 import AboutUpdateSection from '@/views/workbench/components/AboutUpdateSection.vue'
 import { useAppUpdateStore } from '@/stores/modules/app-update'
 
 setupMyUII18n(i18n)
+
+/** omp CLI 健康状态替身：About 面板只读 status/按钮回调，不真跑检查。
+ *  默认 latest（已装且最新）——「无新版本」旧用例据此断言不出现状态按钮 */
+const openGuideMock = vi.fn()
+let healthStatus = ref('latest')
+
+vi.mock('@/composables/useOmpHealth', () => ({
+  useOmpHealth: () => ({
+    status: healthStatus,
+    checking: ref(false),
+    installed: ref(false),
+    current: ref(''),
+    latest: ref(''),
+    upstream: ref(''),
+    diagnosis: ref(''),
+    installing: ref(false),
+    updating: ref(false),
+    installError: ref(''),
+    updateError: ref(''),
+    installCommand: ref(''),
+    bunSource: ref('unknown'),
+    openGuide: openGuideMock,
+    update: vi.fn(),
+    check: vi.fn(),
+    install: vi.fn(),
+  }),
+}))
 
 /** 常驻的「检查更新」入口自带「更新」二字，断言待更新按钮时要把它排除 */
 const CHECK_ALL_TEXT = '检查更新'
@@ -70,6 +98,36 @@ describe('AboutUpdateSection 实际渲染', () => {
   it('提供可点的「检查更新」入口（两处共用，不依赖对话框）', () => {
     const wrapper = mountSection()
     expect(wrapper.text()).toContain(CHECK_ALL_TEXT)
+    wrapper.unmount()
+  })
+
+  it('omp CLI 未安装时也给「一键安装」入口（不只是只读标签）', async () => {
+    // 用户报的：missing 状态只有「未安装」标签、没有任何可点动作，
+    // 必须关掉对话框才会弹引导。契约：按钮在、文案对、点了开的是同一个引导对话框。
+    healthStatus.value = 'missing'
+    openGuideMock.mockClear()
+    const wrapper = mountSection()
+    await wrapper.vm.$nextTick()
+    expect(wrapper.text()).toContain('未安装')
+    const install = actionButtons(wrapper).find((text) => text.includes('一键安装'))
+    expect(install, 'missing 状态应有「一键安装」按钮').toBeTruthy()
+    // 点那个具体按钮（不是检查更新入口）：直接调 openGuide 复用安装引导
+    const buttons = wrapper.findAll('button')
+    for (const b of buttons) {
+      if (b.text().includes('一键安装')) {
+        await b.trigger('click')
+        break
+      }
+    }
+    expect(openGuideMock).toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('omp CLI 未安装时不出现「更新」按钮（没有可更新的东西）', async () => {
+    healthStatus.value = 'missing'
+    const wrapper = mountSection()
+    await wrapper.vm.$nextTick()
+    expect(actionButtons(wrapper).some((text) => text.includes('一键修复'))).toBe(false)
     wrapper.unmount()
   })
 })

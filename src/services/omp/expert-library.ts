@@ -18,6 +18,7 @@
  * 3.3 MB，全量缓存会撑爆 localStorage 并拖慢启动；正文按需拉（导入那一刻才要）。
  */
 import { saveSubagent } from '@/api/omp/commands'
+import { httpGetJson, httpGetText } from '@/services/http-get'
 import { stripFrontmatter } from './persona-market'
 
 /** 拉取超时：库是可选功能，慢于 20s 就当失败，不占住导入弹窗 */
@@ -282,15 +283,11 @@ export function readExpertCache(channelId: string): LibraryCacheEntry | null {
 /* ---------- 拉取 ---------- */
 
 async function fetchText(url: string): Promise<string> {
-  const response = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) })
-  if (!response.ok) throw new Error(`HTTP ${response.status}`)
-  return response.text()
+  return httpGetText(url, { timeoutMs: FETCH_TIMEOUT_MS })
 }
 
 async function fetchJson(url: string): Promise<unknown> {
-  const response = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) })
-  if (!response.ok) throw new Error(`HTTP ${response.status}`)
-  return response.json()
+  return httpGetJson(url, { timeoutMs: FETCH_TIMEOUT_MS })
 }
 
 /**

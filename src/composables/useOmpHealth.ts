@@ -276,6 +276,25 @@ function closeGuide(): void {
   guideVisible.value = false
 }
 
+/**
+ * 安装结果卡片的「已处理」标记：成功后常驻到用户点「稍后再说」，之后不再自动弹出
+ * （成功也不自动收起——已开的会话仍跑旧 omp 进程，卡片要把状态与重启按钮留在眼前）
+ */
+const installNoticeHandled = ref(false)
+
+function dismissInstallNotice(): void {
+  installNoticeHandled.value = true
+}
+
+/**
+ * 本次会话是否刚跑完一次成功的安装 / 修复（一次性标志）。
+ *
+ * 不能拿 `installed` 代替：启动健康检测就会把它置 true，已装用户每次开应用都会
+ * 误弹「已安装、请重启」卡片。只有 install() 真跑完并成功才置位，开始下一次安装
+ * 时清零。
+ */
+const installSucceeded = ref(false)
+
 /** 启动检测：未安装 / 装了起不来弹安装引导对话框；有更新交给左下角更新卡片（AppUpdateNotice） */
 let noticed = false
 async function ensureNotified(): Promise<void> {
@@ -292,6 +311,9 @@ async function ensureNotified(): Promise<void> {
  * bun 的来源先升 bun 再跑 omp.sh，治「npm 装了但系统 bun 过旧」）。返回结果供
  * 引导框展示。
  *
+ * Rust 侧动手前先做网络连通性预检（按设置里的代理选路）：三个探测目标全不通时
+ * 直接以 errorKind=network 失败，不再空跑数分钟的重试链。
+ *
  * 与 update 分开状态：两条通道的进度与错误文案不同（安装的失败原因在引导框里
  * 展示，更新的在设置面板里），共用一个 updating 会互相覆盖对方的输出。
  */
@@ -304,11 +326,24 @@ async function install(mode: 'install' | 'repair') {
   installing.value = true
   installOutput.value = ''
   installError.value = ''
+  // 安装一开始就把引导对话框收起来：进度改由左下角常驻卡片（OmpInstallNotice）
+  // 展示。留着对话框的话，用户点一下其他位置它就消失（dismissable），
+  // 而安装要跑约 1 分钟，界面没了就完全不知道后台还在不在动。
+  installNoticeHandled.value = false
+  installSucceeded.value = false
+  closeGuide()
   try {
     const result = await installOmp(mode)
+    installSucceeded.value = result.ok
     installOutput.value = result.output
     if (!result.ok) {
-      installError.value = result.error || firstLine(result.output) || translate('omp.installFailedShort')
+      // 预检判定的网络不通：给「去设置里配代理」的明确指引，而不是把退出码
+      // 甩给用户——否则他只会反复重试同一个必败动作（2026-10-29 用户实测反馈）
+      if (result.errorKind === 'network') {
+        installError.value = translate('omp.installNetworkFailed')
+      } else {
+        installError.value = result.error || firstLine(result.output) || translate('omp.installFailedShort')
+      }
     }
     return result
   } catch (cause) {
@@ -347,6 +382,8 @@ export function useOmpHealth() {
     installing,
     installOutput,
     installError,
+    installNoticeHandled,
+    installSucceeded,
     availableGuides,
     activeGuide,
     installCommand,
@@ -359,6 +396,7 @@ export function useOmpHealth() {
     install,
     openGuide,
     closeGuide,
+    dismissInstallNotice,
     dismissNotice,
     ensureNotified,
   }

@@ -23,6 +23,8 @@ const health = useOmpHealth()
 const pluginUpdates = usePluginUpdates()
 
 const AppUpdateNotice = defineAsyncComponent(() => import('@/components/AppUpdateNotice/index.vue'))
+// omp 安装 / 修复的进度卡：安装一开始引导对话框就收起，进度由这张左下角常驻卡接管
+const OmpInstallNotice = defineAsyncComponent(() => import('@/components/OmpInstallNotice/index.vue'))
 type AppUpdateStore = ReturnType<(typeof import('@/stores/modules/app-update'))['useAppUpdateStore']>
 const updateStore = shallowRef<AppUpdateStore | null>(null)
 const updateNoticeVisible = computed(
@@ -259,6 +261,9 @@ onBeforeUnmount(() => {
 <template>
   <Teleport to="body">
     <component :is="AppUpdateNotice" v-if="updateNoticeVisible" />
+    <!-- installSucceeded 是一次性标志（install() 真跑完并成功才置位）；不能用
+         installed——启动健康检测就把它置 true，已装用户每次开应用都会误弹这张卡 -->
+    <OmpInstallNotice v-if="health.installing.value || (!health.installNoticeHandled.value && (health.installError.value || health.installSucceeded.value))" />
   </Teleport>
   <UiRequestDialog :session="uiCarrierSession" />
   <OmpInstallGuideDialog v-model="guideOpen" />

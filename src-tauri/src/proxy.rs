@@ -202,7 +202,8 @@ pub fn load_settings() -> ProxySettings {
     }
 }
 
-fn store(settings: &ProxySettings) {
+/// 进程内配置快照写入（保存设置 / 测试造境用）
+pub(crate) fn store(settings: &ProxySettings) {
     if let Ok(mut guard) = CONFIG.lock() {
         *guard = Some(settings.clone());
     }
@@ -616,24 +617,29 @@ fn find_head_end(buffer: &[u8]) -> Option<usize> {
 
 /// 头块里是否带本地桥令牌。
 ///
-/// 比对串是 `base64("<token>")`（**不带尾冒号**）：实测（Bun 1.3.14）密码为空时
-/// Bun 会把 userinfo 的尾冒号去掉再编码——`http://tok:@host` 发出的是
-/// `Basic base64("tok")` 而非 `base64("tok:")`。写错这一位会让桥把自己人挡在门外。
+/// 两种客户端、两种编码，都必须收：
+/// - **Bun**（omp）：密码为空时把 userinfo 的尾冒号去掉再编码——`http://tok:@host`
+///   发出的是 `Basic base64("tok")`（实测抓包确认）；
+/// - **reqwest**（应用内 HTTP 客户端）：`http://tok:@host` 解析出 user="tok"、
+///   password=Some("")，编码的是 `base64("tok:")`（hyper-util 的
+///   `encode_basic_auth` 恒写 `user:` 再拼密码）。
+///
+/// 只认一种就会把另一种自己人挡在门外——表现为 SOCKS 配了但应用内请求全部 403。
 ///
 /// 用常量时间比较没有意义：攻击者能发任意多次请求，而令牌是 128 位随机量，
 /// 时序侧信道不构成实际威胁；这里保持简单可读。
 fn request_has_bridge_token(head: &[u8]) -> bool {
     use base64::Engine;
     let text = String::from_utf8_lossy(head);
-    let expected = format!(
-        "Basic {}",
-        base64::engine::general_purpose::STANDARD.encode(bridge_token())
-    );
+    let expected: Vec<String> = [bridge_token().to_string(), format!("{}:", bridge_token())]
+        .into_iter()
+        .map(|value| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(value)))
+        .collect();
     text.split("\r\n").any(|line| {
         let Some((name, value)) = line.split_once(':') else {
             return false;
         };
-        name.trim().eq_ignore_ascii_case("proxy-authorization") && value.trim() == expected
+        name.trim().eq_ignore_ascii_case("proxy-authorization") && expected.iter().any(|candidate| value.trim() == candidate)
     })
 }
 
@@ -1191,6 +1197,37 @@ mod tests {
         assert!(text.contains("Connection: close\r\n"), "{text}");
     }
 
+    /// reqwest（应用内 HTTP 客户端）对 `http://<token>:@host` 发出的令牌头**带尾冒号**
+    /// （hyper-util 的 encode_basic_auth 恒写 `user:` 再拼空密码），与 Bun 的形态不同。
+    /// 桥必须两种都收：只认 Bun 那种时，SOCKS 配上后应用内请求会全部 403。
+    #[tokio::test]
+    async fn bridge_accepts_reqwest_style_colon_token() {
+        use base64::Engine;
+        let (upstream_addr, _creds_rx) = fake_socks5_server(false).await;
+        let settings = ProxySettings {
+            enabled: true,
+            scheme: "socks5".into(),
+            host: upstream_addr.ip().to_string(),
+            port: upstream_addr.port(),
+            ..Default::default()
+        };
+        let port = start_bridge(&settings).expect("桥应能启动");
+
+        let colon_header = format!(
+            "Proxy-Authorization: Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("{}:", bridge_token()))
+        );
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+        client
+            .write_all(
+                format!("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n{colon_header}\r\n\r\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+        let response = read_until_head_end(&mut client).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "带尾冒号的令牌头应畅通：{response}");
+    }
+
     /// 桥必须有令牌才能用：否则本机任意进程都能借用户的 SOCKS 凭据出去
     #[tokio::test]
     async fn bridge_rejects_connections_without_token() {
@@ -1236,8 +1273,9 @@ mod tests {
         assert!(!url.contains("//{token}@"), "不能省略冒号：{url}");
     }
 
-    /// 桥要求的令牌头格式必须与 Bun 实际发出的一致：**密码为空时尾冒号被去掉**。
-    /// 写错这一位会让桥把自己人（omp）挡在门外。
+    /// 桥要求的令牌头有两种合法编码：Bun 发不带尾冒号的（密码为空时冒号被去掉），
+    /// reqwest 发带尾冒号的（`encode_basic_auth` 恒写 `user:`）。两种都必须收，
+    /// 否则 SOCKS 配上后某一类客户端会被 403 挡死。
     #[test]
     fn bridge_token_header_matches_bun_encoding() {
         use base64::Engine;
@@ -1250,16 +1288,24 @@ mod tests {
         // 大小写不敏感的头名
         let lower = format!("GET / HTTP/1.1\r\nproxy-authorization: Basic {bun_sends}\r\n\r\n");
         assert!(request_has_bridge_token(lower.as_bytes()));
-        // 带尾冒号的编码是另一种串（Bun 不发这个），必须不被接受
-        let with_colon = base64::engine::general_purpose::STANDARD.encode(format!("{token}:"));
-        assert_ne!(bun_sends, with_colon, "有/无尾冒号是两种不同的编码");
-        assert!(!request_has_bridge_token(
-            format!("GET / HTTP/1.1\r\nProxy-Authorization: Basic {with_colon}\r\n\r\n").as_bytes()
+        // reqwest（应用内 HTTP 客户端）保留尾冒号：编码的是 "<token>:"
+        let reqwest_sends = base64::engine::general_purpose::STANDARD.encode(format!("{token}:"));
+        assert_ne!(bun_sends, reqwest_sends, "有/无尾冒号是两种不同的编码");
+        assert!(request_has_bridge_token(
+            format!("GET / HTTP/1.1\r\nProxy-Authorization: Basic {reqwest_sends}\r\n\r\n").as_bytes()
         ));
         // 无头 / 错误令牌
         assert!(!request_has_bridge_token(b"GET / HTTP/1.1\r\n\r\n"));
         assert!(!request_has_bridge_token(
             b"GET / HTTP/1.1\r\nProxy-Authorization: Basic d3Jvbmc=\r\n\r\n"
+        ));
+        // 带冒号但内容不是令牌（差一截）：同样拒
+        assert!(!request_has_bridge_token(
+            format!("GET / HTTP/1.1\r\nProxy-Authorization: Basic {}\r\n\r\n", {
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD.encode(format!("{token}x:"))
+            })
+            .as_bytes()
         ));
     }
 

@@ -166,6 +166,25 @@ describe('omp 安装 / 修复引导对话框', () => {
     wrapper.unmount()
   })
 
+  it('安装一开始对话框自动收起（进度交给左下角常驻卡）', async () => {
+    // 用户实测：点一键安装后点别处，对话框消失就不知道后台还在不在。
+    // 契约：installing 变 true 时 emit update:modelValue(false)，
+    // 让宿主把引导框收起，进度由左下角常驻卡接管。
+    healthMock = mockHealth({
+      status: ref('missing'),
+      path: ref(''),
+      installing: ref(false),
+    })
+    const wrapper = mountDialog()
+    await flushPromises()
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    healthMock.installing.value = true
+    await flushPromises()
+    const emitted = wrapper.emitted('update:modelValue') ?? []
+    expect(emitted.at(-1)).toEqual([false])
+    wrapper.unmount()
+  })
+
   it('broken：任何 bun 来源都给 npm 渠道两步命令（不再依赖 GitHub 直连脚本）', async () => {
     healthMock = mockHealth({
       status: ref('broken'),
@@ -185,6 +204,41 @@ describe('omp 安装 / 修复引导对话框', () => {
     expect(text).toContain('node_modules\\bun\\bin\\bun.exe')
     // 最后才是 omp 官方脚本
     expect(text).toContain('irm https://omp.sh/install.ps1 | iex')
+    wrapper.unmount()
+  })
+
+  it('预检判定网络不通：展示配代理指引，而不是退出码', async () => {
+    // Rust 预检拦下必败的安装（内网阻断外网），返回 errorKind=network；
+    // useOmpHealth 已把它收口成 installError，对话框必须优先展示这份指引
+    const networkMessage = '网络连接异常：无法连接到安装服务器，请在设置中配置网络代理后重试'
+    healthMock = mockHealth({
+      installError: ref(networkMessage),
+      install: vi.fn().mockResolvedValue({
+        ok: false,
+        mode: 'install',
+        command: '',
+        output: '',
+        exitCode: null,
+        versionBefore: '',
+        versionAfter: '',
+        error: networkMessage,
+        errorKind: 'network',
+      }),
+    })
+    const wrapper = mountDialog()
+    await flushPromises()
+    for (const button of wrapper.findAll('button')) {
+      if (button.text().includes('一键安装')) {
+        await button.trigger('click')
+        break
+      }
+    }
+    await flushPromises()
+    const text = document.body.innerText ?? ''
+    expect(text).toContain(networkMessage)
+    // 不能把机器可读的分类或退出码怼给用户
+    expect(text).not.toContain('errorKind')
+    expect(text).not.toContain('退出码')
     wrapper.unmount()
   })
 })

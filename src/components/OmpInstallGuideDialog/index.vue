@@ -45,6 +45,13 @@ watch(
   { immediate: true },
 )
 
+// 安装一开始就收起对话框：进度改由左下角常驻卡片（OmpInstallNotice）接管。
+// 不收起的话用户点一下其他位置对话框就消失（dismissable），而后台要跑约 1 分钟，
+// 界面没了就完全不知道还在不在动（2026-10-29 用户实测反馈）。
+watch(health.installing, (running) => {
+  if (running) open.value = false
+})
+
 const broken = computed(() => mode.value === 'repair')
 // 失败 = 命令返回了失败结论，或 IPC 抛了异常（result 为 null 但有错误文案）
 const failed = computed(
@@ -123,9 +130,10 @@ async function openDoc(): Promise<void> {
         <p class="ig-hint">{{ t('omp.installGuideRestartHint') }}</p>
       </template>
       <template v-else-if="failed">
-        <!-- 失败原因：命令返回的结论优先；IPC 抛异常时 result 为 null，用 installError 兜底 -->
+        <!-- 失败原因：installError 是 useOmpHealth 收口后的最终文案（网络不通
+          等分类错误已本地化），取不到时再用命令返回的原文兜底 -->
         <p class="ig-error">
-          {{ t('omp.installGuideFailed', { error: result?.error || health.installError.value || '' }) }}
+          {{ t('omp.installGuideFailed', { error: health.installError.value || result?.error || '' }) }}
         </p>
         <pre v-if="outputTail" class="ig-output">{{ outputTail }}</pre>
       </template>

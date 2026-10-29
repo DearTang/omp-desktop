@@ -7,6 +7,22 @@ import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { resolveTerminalTheme, type TerminalCursorStyle } from '@/config/terminalThemes'
 import type { Terminal } from '@xterm/xterm'
 
+/**
+ * 终端字号区间与默认值。
+ *
+ * 抽成常量是因为有两处消费：设置页滑杆与 Ctrl +/- 快捷键。两边各写一份字面量，
+ * 改了一处另一处就会静默漂移（快捷键能把字号推到滑杆上限之外）。
+ */
+export const TERMINAL_FONT_SIZE_MIN = 10
+export const TERMINAL_FONT_SIZE_MAX = 20
+export const TERMINAL_FONT_SIZE_DEFAULT = 13
+
+/** 夹取到合法区间（持久化数据可能被外部改写） */
+export function clampTerminalFontSize(value: number): number {
+  if (!Number.isFinite(value)) return TERMINAL_FONT_SIZE_DEFAULT
+  return Math.min(TERMINAL_FONT_SIZE_MAX, Math.max(TERMINAL_FONT_SIZE_MIN, Math.round(value)))
+}
+
 /** xterm 构造参数（美化相关子集）：allowTransparency 常开以支持运行期背景透明 */
 export function terminalAppearanceOptions(settings: ReturnType<typeof useOmpSettingsStore>, isDark: boolean) {
   const styles = getComputedStyle(document.documentElement)

@@ -408,6 +408,7 @@ pub fn run() {
                 proxy::proxy_settings_get,
                 proxy::proxy_settings_set,
                 proxy::proxy_test_connection,
+                http::http_fetch_text,
                 logging::app_log_dir,
                 logging::app_log_settings,
                 logging::app_log_tail,

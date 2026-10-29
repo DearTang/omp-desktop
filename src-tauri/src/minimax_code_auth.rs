@@ -333,8 +333,9 @@ async fn refresh(profile: &str, stored: StoredAuth, region: Region) -> Result<Co
         ("scope", SCOPE),
         ("audience", AUDIENCE),
     ];
+    let client = crate::http::client();
     let body = post_form(
-        crate::http::client(),
+        &client,
         &format!("{}/oauth2/token", region.account_origin()),
         &form,
     )
@@ -506,8 +507,9 @@ async fn start_login(region: Region, profile: &str) -> Result<LoginStart, String
         ("code_challenge", challenge.as_str()),
         ("code_challenge_method", "S256"),
     ];
+    let client = crate::http::client();
     let body = post_form(
-        crate::http::client(),
+        &client,
         &format!("{}/oauth2/device/code", region.account_origin()),
         &form,
     )
@@ -546,8 +548,9 @@ async fn poll_login() -> LoginPoll {
         ("client_id", CLIENT_ID),
         ("code_verifier", flow.code_verifier.as_str()),
     ];
+    let client = crate::http::client();
     let body = match post_form(
-        crate::http::client(),
+        &client,
         &format!("{}/oauth2/token", flow.region.account_origin()),
         &form,
     )

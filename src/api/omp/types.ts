@@ -835,6 +835,9 @@ export interface OmpInstallResult {
   versionBefore: string
   versionAfter: string
   error: string
+  /** 机器可读的失败分类，前端据此映射本地化文案；空 = 无分类。
+   *  `network` = 安装前预检发现服务器不可达（指引去设置里配代理） */
+  errorKind?: string | null
 }
 
 /** omp 全局配置快照（Rust read_omp_config / save_omp_config） */

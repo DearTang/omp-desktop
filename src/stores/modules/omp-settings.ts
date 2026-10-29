@@ -188,6 +188,17 @@ export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
      */
     smartPlanEnabled: true,
     /**
+     * 会话信息栏默认展开（设置 → 常规 → 新建会话默认）。
+     *
+     * 信息栏 = 消息流顶部的状态条（读数 / 上下文胶囊 / 能力入口）。新会话的起步态
+     * 取这里；会话内点顶部名称框可随时展开/收起，单会话的临时态按 tabId 记在
+     * session-ui-state 的 infoBarExpanded（null = 没手动切过，跟随这个默认值）。
+     *
+     * 默认 true：读数与入口是信息栏存在的理由，收起来只剩名称框是给「消息流
+     * 要大地方」的用户准备的自选形态，不该是所有人的第一屏。
+     */
+    sessionInfoBarExpanded: true,
+    /**
      * 会话输出语言（默认中文）：会话启动时经 --append-system-prompt 注入 omp
      * 系统提示词，全程按所选语言回复；切换只对新会话生效。
      */

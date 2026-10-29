@@ -19,6 +19,7 @@
  * 两个库的可见版本不一致，同样会造出必坏的更新。
  */
 import { isTauriRuntime } from '@/api/omp/bridge'
+import { httpGetJson } from '@/services/http-get'
 
 const NPM_OFFICIAL_REGISTRY = 'https://registry.npmjs.org'
 const GITHUB_LATEST_URL = 'https://api.github.com/repos/can1357/oh-my-pi/releases/latest'
@@ -47,20 +48,13 @@ export interface OmpLatestContext {
   arch?: string
 }
 
+/**
+ * 带超时的 JSON GET：桌面端经 Rust（应用网络代理对 webview fetch 不可见，
+ * 企业网里版本检查会静默失败），浏览器预览直连。
+ */
 async function fetchJson(url: string, timeoutMs: number, accept?: string): Promise<Record<string, unknown>> {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
-  try {
-    const response = await fetch(url, {
-      signal: controller.signal,
-      cache: 'no-store',
-      headers: accept ? { Accept: accept } : { Accept: 'application/json' },
-    })
-    if (!response.ok) throw new Error(`HTTP ${response.status}`)
-    return (await response.json()) as Record<string, unknown>
-  } finally {
-    clearTimeout(timer)
-  }
+  // 沿用旧有形态：未显式指定时按 JSON 场景给 Accept
+  return httpGetJson<Record<string, unknown>>(url, { timeoutMs, accept: accept ?? 'application/json' })
 }
 
 function normalize(value: string): string {

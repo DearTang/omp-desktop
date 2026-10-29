@@ -1,7 +1,12 @@
 <script setup lang="ts">
 /**
- * 会话消息流：状态条 + 消息列表（用户气泡 / 助手消息 / 工具卡片 / 系统提示），
- * 内容增长时贴底滚动（用户上翻即暂停跟随）。
+ * 会话消息流：状态条（信息栏）+ 消息列表（用户气泡 / 助手消息 / 工具卡片 /
+ * 系统提示），内容增长时贴底滚动（用户上翻即暂停跟随）。
+ *
+ * 会话名不在这里——它在工作台顶栏居中的名称框（SessionNameBar，见
+ * workbench/index.vue 的项目栏）。信息栏只放读数：位置有限，窄窗口下次级读数
+ * 会被逐级收纳（statusHideLevel），名称是最占宽度的一项，搬去顶栏后读数才有
+ * 地方站。顶栏名称框的单击在本组件里体现为状态条的展开/收起。
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useSessionUi } from './session-ui-state'
@@ -403,9 +408,9 @@ const averageSpeed = computed(() =>
  * ResizeObserver 直接量状态条自身：scrollWidth 超出就升档，回退要求留出
  * 迟滞余量，防止「藏了→不超→退档→又超」在临界宽度来回抖。
  * 档位（先藏价值最低的）：导出按钮 → 速度 → 用时 → 查看完整会话按钮
- * → 历史芯片 → 会话 tokens。会话名（flex 自然收缩）与上下文胶囊永不收纳；
- * 能力入口（Blocks 图标）同样永不收纳——它是扩展状态与 MCP 警示的唯一入口，
- * 藏了这些信息就没有第二处可看；
+ * → 历史芯片 → 会话 tokens。会话名不在这里——它已迁到顶部名称框
+ * （SessionNameBar），信息栏只放读数；上下文胶囊与能力入口（Blocks 图标）
+ * 永不收纳——后者是扩展状态与 MCP 警示的唯一入口，藏了没有第二处可看；
  * 导出按钮、用时、速度在上下文面板里有完整兜底。 */
 const statusBarRef = ref<HTMLElement>()
 const statusHideLevel = ref(0)
@@ -705,6 +710,13 @@ const sessionTokensText = computed(() =>
 const sessionTitle = computed(() => status.value.sessionName || t('omp.unnamed'))
 
 /**
+ * 会话信息栏（下方状态条）的展开态：单会话临时态优先，否则跟随设置默认值。
+ * 顶栏名称框的单击在两者间翻转（翻转在 workbench/index.vue 的 toggleInfoBar）——
+ * 信息栏位置有限，名称搬去顶栏后这里只放读数，用户想给消息流腾地方时整条收起。
+ */
+const infoBarExpanded = computed(() => sessionUi.value.infoBarExpanded ?? settings.sessionInfoBarExpanded)
+
+/**
  * 这个会话启动时用的人格名（空 = 未使用人格）。
  * 人格注入系统提示词后无从反推，靠 projects store 的溯源记录；
  * taskId 与 sessionId 都查一遍（新会话先按临时键落库，id 就位后补正式键）。
@@ -714,21 +726,10 @@ const sessionPersona = computed(() => {
   return projectsStore.sessionPersonaOf(id) || projectsStore.sessionPersonaOf(props.session.tabId)
 })
 
-/* ---------- 会话名称交互：单击显隐 ID / 双击打开详情 ---------- */
+/* ---------- 会话详情面板：双击顶栏名称框打开（开关在 sessionUi，按会话记） ---------- */
 
-const showId = ref(false)
-const infoOpen = ref(false)
 const renaming = ref(false)
 const nameDraft = ref('')
-
-function toggleShowId(): void {
-  showId.value = !showId.value
-}
-
-function openInfo(): void {
-  infoOpen.value = true
-  showId.value = false
-}
 
 async function copySessionId(): Promise<void> {
   const id = status.value.sessionId
@@ -991,14 +992,12 @@ watch(
 </script>
 
 <template>
-  <div class="transcript-pane">
-    <div ref="statusBarRef" class="status-bar">
-      <span
-        class="status-item status-title"
-        :title="t('omp.sessionInfoTip')"
-        @click="toggleShowId"
-        @dblclick="openInfo"
-      >{{ sessionTitle }}</span>
+  <div class="transcript-pane" :class="{ 'info-collapsed': !infoBarExpanded }">
+    <!-- 信息栏整体可经顶栏名称框收起：v-show 而非 v-if——状态条是 ResizeObserver 的
+         观察对象（收纳机制量它的 scrollWidth），销毁重建会让观察关系失效；
+         display:none 时宽高皆为 0，收纳循环自然空转，重新展开时 RO 补一次测量。
+         会话名不在这里（已去顶栏名称框），本条只放读数与入口。 -->
+    <div v-show="infoBarExpanded" ref="statusBarRef" class="status-bar">
       <!-- 批量折叠：长会话里上百张工具卡挨个点开 / 点收太慢。
            按钮只做「全展开 ⇄ 全折叠」两态，某一处被单独点过即脱离全局控制
            （子组件在切换时把自己的 force 置 null），不与手动操作打架。
@@ -1028,15 +1027,6 @@ watch(
         <MyIcon :name="sessionUi.proseOnly ? 'View' : 'Hide'" />
         <span>{{ t(sessionUi.proseOnly ? 'omp.proseOnlyOff' : 'omp.proseOnlyOn') }}</span>
       </button>
-      <span
-        v-if="showId && status.sessionId"
-        class="session-id-chip"
-        :title="t('omp.copyId')"
-        @click.stop="copySessionId"
-      >
-        <span class="session-id-text">{{ status.sessionId }}</span>
-        <MyIcon name="Document" class="session-id-copy" />
-      </span>
       <MyTag v-if="status.fastMode" size="small" type="warning">{{ t('omp.fastMode') }}</MyTag>
       <!-- 引擎正在等自动重试退避：期间既不流式也不结束，没有这个入口用户只能干等
            （退避可达数十秒）。点击调 abort_retry，omp 会回一条「已取消」。
@@ -1207,11 +1197,11 @@ watch(
     </div>
 
     <!-- 会话详情面板（双击会话名称打开）：ID 复制 / 名称改名 / 路径跳转 / 关闭会话 -->
-    <div v-if="infoOpen" class="session-info-panel">
+    <div v-if="sessionUi.infoOpen" class="session-info-panel">
       <div class="info-head">
         <span>{{ t('omp.sessionInfoTitle') }}</span>
         <span class="info-flex" />
-        <button type="button" class="info-close" :aria-label="t('common.close')" @click="infoOpen = false">
+        <button type="button" class="info-close" :aria-label="t('common.close')" @click="sessionUi.infoOpen = false">
           <MyIcon name="Close" />
         </button>
       </div>
@@ -1268,7 +1258,7 @@ watch(
       </div>
       <div class="info-row">
         <span class="info-flex" />
-        <MyButton size="small" variant="danger" outline @click="infoOpen = false; emit('close')">
+        <MyButton size="small" variant="danger" outline @click="sessionUi.infoOpen = false; emit('close')">
           {{ t('omp.closeTask') }}
         </MyButton>
       </div>
@@ -1448,45 +1438,13 @@ watch(
   }
 }
 
-/* ---------- 会话 ID 徽标与详情面板 ---------- */
-.session-id-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: $space-1;
-  max-width: 300px;
-  padding: 2px $space-2;
-  border: 1px solid var(--border-subtle);
-  border-radius: $radius-md;
-  background: var(--bg-elevated);
-  cursor: copy;
-
-  &:hover {
-    border-color: var(--accent);
-    color: var(--accent);
-  }
-}
-
-.session-id-text {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-family: $font-mono;
-  font-size: 10px;
-  color: var(--text-tertiary);
-}
-
-.session-id-copy {
-  flex-shrink: 0;
-  display: inline-flex;
-  font-size: 10px;
-  color: var(--text-disabled);
-}
+/* ---------- 会话详情面板 ---------- */
 
 .session-info-panel {
   position: absolute;
-  /* 挂在状态条下方：跟着 --status-bar-h 走（变量由宿主 .session-pane 定义），
-     状态条改内边距时这里自动跟上——此前写死 44px，状态条加高后被压住一条边。 */
+  /* 挂在信息栏下方：跟着 --status-bar-h 走（变量由宿主 .session-pane 定义），
+     状态条改内边距时这里自动跟上——此前写死 44px，状态条加高后被压住一条边。
+     信息栏收起时（顶栏名称框一点）改贴消息流顶部，见下方 .info-collapsed 规则。 */
   top: calc(var(--status-bar-h, 36px) + #{$space-2});
   right: $space-3;
   z-index: 30;
@@ -1502,6 +1460,11 @@ watch(
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   box-shadow: var(--glass-highlight), var(--shadow-lg);
+}
+
+/* 信息栏收起态：面板由顶栏名称框的双击唤起，贴消息流顶部而不是留 36px 悬空 */
+.transcript-pane.info-collapsed .session-info-panel {
+  top: $space-2;
 }
 
 .info-head {
@@ -1691,20 +1654,6 @@ watch(
     cursor: default;
     opacity: 0.6;
   }
-}
-
-/* 会话名是状态条里唯一该被压缩的东西：右侧读数（用时 / 两个速度 / token 总量）
-   都要保持完整可读，所以给它 min-width:0 让省略真正生效。
-   max-width 只封顶、不封底——不给 min-width:0 的话 flex 项不肯缩到内容宽以下，
-   省略号不会出现（这是 flex 收缩的默认 min-width:auto 行为）。 */
-.status-title {
-  min-width: 0;
-  max-width: 240px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-weight: 600;
-  color: var(--text-primary);
 }
 
 .status-flex {
@@ -1922,6 +1871,14 @@ watch(
     color: var(--accent);
     border-color: var(--accent);
   }
+}
+
+/* 信息栏收起时「加载更早」贴到消息区最顶上：负边距抵消 .message-list 的上
+   内边距，与右上角任务面板（.session-hud-rail 的 info-collapsed 档）同一条
+   顶线。只动这一枚入口，不动上内边距本身——没有「加载更早」的会话里第一条
+   消息仍该留出那段呼吸。 */
+.transcript-pane.info-collapsed .load-earlier {
+  margin-top: -$space-4;
 }
 
 /* 以下为「等待回应」占位行专用（行级样式已随模板迁至 MessageRow） */

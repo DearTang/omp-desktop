@@ -298,16 +298,22 @@ describe('运行态可读性', () => {
     )
   })
 
-  it('状态条单行不换行：读数不参与收缩，会话名可压缩到省略号', () => {
+  it('状态条单行不换行：读数不参与收缩；会话名迁去名称框、可压缩到省略号', () => {
     const pane = read('src/views/workbench/components/TranscriptPane.vue')
-    const bar = pane.slice(pane.indexOf('.status-bar {'), pane.indexOf('.status-title {'))
+    const bar = pane.slice(pane.indexOf('.status-bar {'), pane.indexOf('.status-item {'))
     expect(bar).toContain('flex-wrap: nowrap')
     expect(bar).toContain('overflow: hidden')
     // 读数保持完整可读：被压到两行的「平均 42 tok/s」比直接省略更糟
-    expect(bar).toMatch(/\.status-item \{[^}]*flex-shrink: 0/)
-    // 会话名要 min-width:0，否则 flex 的 min-width:auto 让省略号永远不出现
-    const title = pane.slice(pane.indexOf('.status-title {'), pane.indexOf('.status-flex {'))
-    expect(title).toContain('min-width: 0')
+    const item = pane.slice(pane.indexOf('.status-item {'), pane.indexOf('.status-flex {'))
+    expect(item).toMatch(/\.status-item \{[^}]*flex-shrink: 0/)
+    // 名称已不在信息栏里（最占宽度的一项搬去顶部名称框，读数才有地方站）：
+    // 信息栏模板里不允许再出现 status-title，样式块同样清掉
+    expect(pane).not.toContain('status-title')
+    // 名称框里的长名要 min-width:0，否则 flex 的 min-width:auto 让省略号永远不出现
+    const nameBar = read('src/views/workbench/components/SessionNameBar.vue')
+    const text = nameBar.slice(nameBar.indexOf('.session-name-text {'), nameBar.indexOf('.session-name-caret {'))
+    expect(text).toContain('min-width: 0')
+    expect(text).toContain('text-overflow: ellipsis')
   })
 
   it('两个速度都带 tok/s 单位（裸数字看不出是速度还是计数）', () => {
@@ -354,9 +360,12 @@ describe('运行态可读性', () => {
     const workbench = read('src/views/workbench/index.vue')
     // 变量必须定义在两者的共同祖先 .session-pane 上：
     // 状态条在 .transcript-pane 内、右侧栏是它的兄弟，挂在状态条上两边都取不到。
-    expect(workbench).toMatch(/\.session-pane \{[^}]*--status-bar-h:/)
+    // （[\s\S] 而非 [^}]：SCSS 插值 #{...} 自带右花括号，会截断字符类）
+    expect(workbench).toMatch(/\.session-pane \{[\s\S]{0,300}?--status-bar-h:/)
     expect(workbench).toMatch(/\.session-hud-rail \{[\s\S]{0,300}?top: calc\(var\(--status-bar-h/)
     expect(workbench).not.toMatch(/\.session-hud-rail \{[\s\S]{0,300}?top: 48px;/)
+    // 信息栏经顶栏名称框收起时右侧栏上移到消息区最顶上（类绑在 .session-pane 上）
+    expect(workbench).toMatch(/\.session-pane\.info-collapsed \.session-hud-rail \{[\s\S]{0,120}?top: 0;/)
   })
 
   it('任务面板右边框与消息流正文右边界同一条线，不压滚动条', () => {

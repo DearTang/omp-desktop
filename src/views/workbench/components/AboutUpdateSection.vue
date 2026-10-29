@@ -166,6 +166,19 @@ defineExpose({ checkAll })
       >
         {{ t('omp.updateNow') }}
       </MyButton>
+      <!--
+        missing（没装）也要有入口：此前这里只有「未安装」标签，用户看着状态却
+        没有可点的动作，必须关掉对话框回到工作台才会自动弹引导。与 outdated /
+        broken 两个状态共用同一个安装引导对话框（会话失败兜底与启动检测同一入口）。
+      -->
+      <MyButton
+        v-else-if="health.status.value === 'missing'"
+        size="small"
+        variant="primary"
+        @click="openOmpGuide"
+      >
+        {{ t('omp.installGuideInstall') }}
+      </MyButton>
       <MyButton
         v-else-if="health.status.value === 'broken'"
         size="small"

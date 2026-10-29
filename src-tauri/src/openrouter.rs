@@ -245,7 +245,7 @@ pub async fn fetch_catalog(
         }
     }
 
-    let client = reqwest::Client::builder()
+    let client = crate::http::client_builder()
         .timeout(FETCH_TIMEOUT)
         .build()
         .map_err(|e| format!("构建 HTTP 客户端失败：{e}"))?;

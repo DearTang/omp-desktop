@@ -3,6 +3,7 @@ import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, shallowRef,
 import { useRoute, useRouter } from 'vue-router'
 import { MyIcon, MyTooltip } from '@/components/MyUI'
 import { useLocale } from '@/composables/useLocale'
+import { registerShortcutHandler } from '@/composables/useShortcuts'
 import {
   useOmpSettingsStore,
   WORKBENCH_SIDEBAR_MAX_WIDTH,
@@ -67,26 +68,21 @@ watch(
   { immediate: true },
 )
 
-const isMac = computed(() => navigator.platform.toUpperCase().includes('MAC'))
-
-function isPlainShortcut(event: KeyboardEvent, key: 'k' | 'n'): boolean {
-  const meta = isMac.value ? event.metaKey : event.ctrlKey
-  return meta && !event.altKey && !event.shiftKey && event.key.toLowerCase() === key
+/**
+ * 命令面板 / 新建会话的快捷键执行体。
+ *
+ * 按键匹配与改键统一在 `@/composables/useShortcuts`（设置页「快捷键」分区可改），
+ * 壳层只提供执行体：这里持有 paletteOpen 与 router，动作天然该归这里。
+ */
+function openPalette(): void {
+  paletteOpen.value = true
 }
 
-function onKeydown(event: KeyboardEvent): void {
-  const target = event.target as HTMLElement | null
-  const inEditable = target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA' || target?.isContentEditable
-  if (isPlainShortcut(event, 'k')) {
-    event.preventDefault()
-    paletteOpen.value = true
-    return
-  }
-  if (isPlainShortcut(event, 'n') && !inEditable) {
-    event.preventDefault()
-    void router.push({ path: '/workbench', query: { task: 'new', t: String(Date.now()) } })
-  }
+function createSession(): void {
+  void router.push({ path: '/workbench', query: { task: 'new', t: String(Date.now()) } })
 }
+
+const unregisterShortcuts: Array<() => void> = []
 
 function updateNarrowViewport(matches: boolean): void {
   narrowViewport.value = matches
@@ -151,7 +147,8 @@ function onSidebarResizeKeydown(event: KeyboardEvent): void {
 }
 
 onMounted(() => {
-  window.addEventListener('keydown', onKeydown)
+  unregisterShortcuts.push(registerShortcutHandler('search', openPalette))
+  unregisterShortcuts.push(registerShortcutHandler('newSession', createSession))
   narrowQuery = window.matchMedia(NARROW_VIEWPORT_QUERY)
   updateNarrowViewport(narrowQuery.matches)
   narrowChangeHandler = (event) => updateNarrowViewport(event.matches)
@@ -159,7 +156,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
-  window.removeEventListener('keydown', onKeydown)
+  unregisterShortcuts.forEach((off) => off())
+  unregisterShortcuts.length = 0
   if (narrowQuery && narrowChangeHandler) narrowQuery.removeEventListener('change', narrowChangeHandler)
   stopResize?.()
 })

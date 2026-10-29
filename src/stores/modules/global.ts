@@ -5,7 +5,7 @@ import type { GlobalState } from '@/stores/interface'
 const PERSISTED_GLOBAL_KEYS = [
   'isDark', 'isCollapse', 'sidebarWidth', 'accordion', 'breadcrumb', 'tabs', 'footer', 'cnMarketColor',
   'backgroundMode', 'backgroundImage', 'backgroundOpacity', 'accentHue', 'uiSolidity', 'popupSolidity',
-  'uiFontScale', 'motionEnabled',
+  'uiFontScale', 'motionEnabled', 'shortcutBindings',
 ] as const
 
 /**
@@ -67,6 +67,11 @@ export const useGlobalStore = defineStore('myui-global', {
      * 关掉时由 html.motion-off 一次性掐断（见 styles/utilities.scss）。
      */
     motionEnabled: true,
+    /**
+     * 自定义快捷键绑定（id → 按键序列，定义见 config/shortcuts）。
+     * 空表 = 全部用默认键；设置页「快捷键」分区改键后写这里并持久化。
+     */
+    shortcutBindings: {} as GlobalState['shortcutBindings'],
   }),
   actions: {
     setGlobalState<K extends keyof GlobalState>(key: K, value: GlobalState[K]) {

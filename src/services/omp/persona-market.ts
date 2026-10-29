@@ -18,6 +18,7 @@
  */
 import { createPersona, listPersonas } from '@/stores/modules/omp-personas'
 import { saveSubagent } from '@/api/omp/commands'
+import { httpGetJson, httpGetText } from '@/services/http-get'
 
 /** 拉取超时：市场是可选功能，慢于 20s 就当失败，不占住导入面板 */
 const FETCH_TIMEOUT_MS = 20_000
@@ -270,9 +271,10 @@ export function readMarketCache(channelId: string): MarketCacheEntry | null {
 export async function fetchPersonaMarket(channelId: string, locale: string): Promise<PersonaMarket> {
   const channel = personaChannelOf(channelId)
   if (!channel) throw new Error(`未知渠道：${channelId}`)
-  const response = await fetch(channel.manifestUrl, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) })
-  if (!response.ok) throw new Error(`HTTP ${response.status}`)
-  const market = parsePersonaMarket(await response.json(), locale)
+  const market = parsePersonaMarket(
+    await httpGetJson(channel.manifestUrl, { timeoutMs: FETCH_TIMEOUT_MS }),
+    locale,
+  )
   // 空清单不当成功：上游改版或返回了错对象时，写进去会把好缓存换成空
   if (market.experts.length === 0) throw new Error('empty expert list')
   writeCache({ ...readCache(), [channelId]: { market, fetchedAt: Date.now() } })
@@ -312,9 +314,9 @@ export function stripFrontmatter(raw: string): string {
 export async function importPersonaFromMarket(channelId: string, expert: MarketExpert): Promise<{ id: string }> {
   const channel = personaChannelOf(channelId)
   if (!channel) throw new Error(`未知渠道：${channelId}`)
-  const response = await fetch(promptUrl(channel, expert.promptFile), { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) })
-  if (!response.ok) throw new Error(`HTTP ${response.status}`)
-  const body = stripFrontmatter(await response.text())
+  const body = stripFrontmatter(
+    await httpGetText(promptUrl(channel, expert.promptFile), { timeoutMs: FETCH_TIMEOUT_MS }),
+  )
   if (!body) throw new Error('empty prompt file')
   const created = createPersona(expert.name, body, { expertId: `${channelId}:${expert.id}`, profession: expert.profession })
   if (!created) throw new Error('invalid persona')
@@ -329,9 +331,9 @@ export function isExpertImported(channelId: string, expertId: string): boolean {
 
 /** 拉取一个市场正文文件并剥掉 frontmatter；失败原样抛（调用方决定兜底） */
 async function fetchPromptBody(channel: PersonaChannel, promptFile: string): Promise<string> {
-  const response = await fetch(promptUrl(channel, promptFile), { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) })
-  if (!response.ok) throw new Error(`HTTP ${response.status}`)
-  const body = stripFrontmatter(await response.text())
+  const body = stripFrontmatter(
+    await httpGetText(promptUrl(channel, promptFile), { timeoutMs: FETCH_TIMEOUT_MS }),
+  )
   if (!body) throw new Error('empty prompt file')
   return body
 }
@@ -382,9 +384,7 @@ export async function importTeamFromMarket(channelId: string, expert: MarketExpe
   const failedMembers: string[] = []
   for (const member of members) {
     try {
-      const response = await fetch(promptUrl(channel, member.promptFile), { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) })
-      if (!response.ok) throw new Error(`HTTP ${response.status}`)
-      const text = await response.text()
+      const text = await httpGetText(promptUrl(channel, member.promptFile), { timeoutMs: FETCH_TIMEOUT_MS })
       const body = stripFrontmatter(text)
       if (!body) throw new Error('empty prompt file')
       await saveSubagent({

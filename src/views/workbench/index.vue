@@ -92,6 +92,7 @@ import TaskHudPanel from './components/TaskHudPanel.vue'
 import TaskSidePanel from './components/TaskSidePanel.vue'
 import { currentTurnTools, summarizeTools, AGENT_STATE_LABEL_KEYS } from './components/task-hud'
 import TranscriptPane from './components/TranscriptPane.vue'
+import SessionNameBar from './components/SessionNameBar.vue'
 import SessionStatsDialog from './components/SessionStatsDialog.vue'
 import AbnormalSessionsDialog, { type AbnormalSessionItem } from './components/AbnormalSessionsDialog.vue'
 import SessionMemoriesPanel from './components/SessionMemoriesPanel.vue'
@@ -363,6 +364,25 @@ const hudRuns = computed(() => hudSummary.value.terminal.runs)
 /** 归属各会话自己的显示状态（session-ui-state）：组件级 ref 切会话会串 */
 /** 侧问是**居中对话框**（见下方 btw-dialog），开关走 btwOpen，与 sideTab 无关 */
 const sessionUi = useSessionUi(() => activeSession.value?.tabId)
+
+/**
+ * 会话信息栏（消息流顶部状态条）的展开态：单会话临时态优先，否则跟随设置默认值
+ * （与 TranscriptPane 里同名 computed 同一口径——它管状态条显隐，这里管顶栏
+ * 名称框的箭头方向与 .session-pane 的 info-collapsed 类）。
+ */
+const infoBarExpanded = computed(() => sessionUi.value.infoBarExpanded ?? settings.sessionInfoBarExpanded)
+
+function toggleInfoBar(): void {
+  sessionUi.value.infoBarExpanded = !infoBarExpanded.value
+}
+
+/** 顶栏名称框双击：打开会话详情面板（面板本体在 TranscriptPane，开关走 sessionUi） */
+function openSessionInfo(): void {
+  sessionUi.value.infoOpen = true
+}
+
+/** 顶栏名称框展示的会话名（未命名占位；真身是 omp 上报的会话名，改名后经 RPC 回写） */
+const sessionNameText = computed(() => activeSession.value?.state.status.sessionName || t('omp.unnamed'))
 
 /** 打开右侧窗口并切到对应 tab：任务面板点哪枚芯片/条目，右侧就展示谁的详情 */
 function openAgentTab(id: string): void {
@@ -2618,6 +2638,18 @@ onBeforeUnmount(() => {
         <MyIcon name="DataLine" />
         <span>{{ t('omp.sessionStatsTitle') }}</span>
       </button>
+      <!-- 会话名称框：顶栏居中（左项目 / 中会话）。放在这里而不是会话卡片里——
+           信息栏位置有限，窄窗口下次级读数会被逐级收纳，名称是最占宽度的一项；
+           顶栏本就为它留着一片空白（两个 project-flex 之间）。单击展开/收起
+           信息栏，双击打开会话详情。欢迎态无会话，不渲染。 -->
+      <span class="project-flex" />
+      <SessionNameBar
+        v-if="activeTask && activeSession"
+        :title="sessionNameText"
+        :expanded="infoBarExpanded"
+        @toggle="toggleInfoBar"
+        @open-details="openSessionInfo"
+      />
       <span class="project-flex" />
 
       <!-- 打开方式：系统文件管理器 / VS Code（VS Code 以当前项目为工作区打开） -->
@@ -2730,7 +2762,7 @@ onBeforeUnmount(() => {
 
     <!-- 会话态：头部已并入消息流状态条（会话名称交互 + 详情面板），不再单独占一行 -->
     <template v-if="activeTask && activeSession">
-      <div class="session-pane">
+      <div class="session-pane" :class="{ 'info-collapsed': !infoBarExpanded }">
         <!-- 主区：消息流列 + 分隔条 + 右侧详情窗口横向并排（grid，按设置里的占比分宽）。
              侧问不在这层——它是居中对话框（见下方 btw-dialog），
              因此 hud-rail 的 absolute right 只需避开右侧窗口。 -->
@@ -3383,6 +3415,13 @@ onBeforeUnmount(() => {
     pointer-events: auto;
     min-height: 0;
   }
+}
+
+/* 信息栏经顶栏名称框收起时：任务面板上移到消息区最顶上（不留 36px 悬空，
+   也不留缝——收起态要把纵向空间全部还给消息流）。
+   类由模板按 infoBarExpanded 绑在 .session-pane 上。 */
+.session-pane.info-collapsed .session-hud-rail {
+  top: 0;
 }
 
 /* 侧问对话框：BtwPanel 原本是右侧停靠面板，自带宽度与内部滚动。

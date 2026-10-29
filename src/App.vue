@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onMounted, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { storeToRefs } from 'pinia'
 import { useGlobalStore } from '@/stores/modules/global'
@@ -7,6 +7,8 @@ import { isAuxWindow } from '@/api/omp/bridge'
 import { clampFontScale, clampSolidity } from '@/utils/appearance'
 import { useLocale } from '@/composables/useLocale'
 import { installWindowVisibility } from '@/composables/useWindowVisible'
+import { installShortcuts, registerShortcutHandler } from '@/composables/useShortcuts'
+import { useFontSizeShortcuts } from '@/composables/useFontSizeShortcuts'
 import { getMenuI18nKey } from '@/languages/menu'
 import { setOverlayLabels } from '@/components/MyUI/overlay-labels'
 import WindowControls from '@/components/WindowControls/index.vue'
@@ -102,12 +104,27 @@ function applyMarketColorPreference(enabled: boolean): void {
   document.documentElement.setAttribute('data-cn-market-color', String(enabled))
 }
 
+const unregisterFontShortcuts: Array<() => void> = []
+
 onMounted(() => {
   applyTheme(isDark.value)
   applyBackground()
   applyAppearance()
   applyMarketColorPreference(cnMarketColor.value)
   applyMotionPreference(motionEnabled.value)
+  // 辅助窗口（悬浮球 / 桌宠）没有壳层与终端，不装全局快捷键
+  if (!auxWindow) {
+    const fontSize = useFontSizeShortcuts()
+    installShortcuts(globalStore.shortcutBindings)
+    unregisterFontShortcuts.push(registerShortcutHandler('fontIncrease', (event) => fontSize.step(1, event.target)))
+    unregisterFontShortcuts.push(registerShortcutHandler('fontDecrease', (event) => fontSize.step(-1, event.target)))
+    unregisterFontShortcuts.push(registerShortcutHandler('fontReset', (event) => fontSize.reset(event.target)))
+  }
+})
+
+onBeforeUnmount(() => {
+  unregisterFontShortcuts.forEach((off) => off())
+  unregisterFontShortcuts.length = 0
 })
 
 watch(isDark, applyTheme)

@@ -903,6 +903,102 @@ const BUN_NPM_SPEC: &str = "bun@latest";
 /// 也能拿到这个速度，否则修复照样要等半分钟以上。
 const NPM_MIRROR_REGISTRY: &str = "https://registry.npmmirror.com";
 
+/// 给安装子进程注入代理环境变量的 PowerShell 前置段（没有代理时为空串）。
+///
+/// 安装链路里真正出网的是 `System32\curl.exe`（bun 引导）与 `bun install`
+/// （官方脚本的 Install-ViaBun）——两者只读 `HTTP_PROXY`/`HTTPS_PROXY` 环境
+/// 变量，不读系统代理栈。设置页配了代理就必须显式注入：企业网直连被墙时
+/// 它们必挂，而 PowerShell 的 `Invoke-RestMethod` 走 .NET 代理栈却可能照常
+/// 成功——「同一条命令在终端里能跑、在应用里必败」的错觉就来自这种双栈差异
+/// （2026-10-29 本机实测：无代理 env 时 curl 连 npmmirror 21 秒超时，IRM 0.6 秒通）。
+///
+/// 没配代理时返回空串：子进程按继承自本进程的环境走，企业机器在 HKLM 预置的
+/// `HTTP_PROXY` 那条路继续有效，不覆盖用户既有设置。
+fn ps_proxy_env_prefix(proxy: Option<&str>) -> String {
+    let Some(url) = proxy.map(str::trim).filter(|value| !value.is_empty()) else {
+        return String::new();
+    };
+    // 单引号 PS 字符串：URL 里理论上可出现的单引号要翻倍转义
+    let escaped = url.replace('\'', "''");
+    format!(
+        "$env:HTTP_PROXY='{escaped}';$env:HTTPS_PROXY='{escaped}';$env:NO_PROXY='localhost,127.0.0.1';"
+    )
+}
+
+/* ---------- 安装前网络预检 ---------- */
+
+/// 预检探测的三个目标，对应安装链路真正会连的服务：
+/// - 镜像：bun 引导（curl 取 tarball）与官方脚本的 `bun install -g` 都走它；
+/// - omp.sh：官方安装脚本本体，两条安装路径的共同入口；
+/// - build.stencil.so：官方脚本 `-Binary` 兜底通道的 API 与下载源
+///   （脚本内 `$BuildUrl`，bun 缺失时才会走到）。
+const PREFLIGHT_MIRROR: &str = "https://registry.npmmirror.com/";
+const PREFLIGHT_SCRIPT: &str = "https://omp.sh/";
+const PREFLIGHT_BUILD: &str = "https://build.stencil.so/";
+
+/// 单个探测的超时。被墙的网络表现为「连接挂着不回」，8 秒足够区分慢与不通；
+/// 三个探测并行，总耗时上限约 8 秒，相对动辄几分钟的安装可忽略。
+const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// 预检结果：三个目标各自是否可达。
+#[derive(Clone, Copy, Default, Debug)]
+struct PreflightReport {
+    mirror: bool,
+    script: bool,
+    build: bool,
+}
+
+impl PreflightReport {
+    /// 判定「不必再试」。三条路全断才算，缺一条都可能有路径能走：
+    /// - 拿不到官方脚本（omp.sh 不通）：两条路都无从谈起；
+    /// - 镜像不通且本机已有 bun：脚本只会走 Install-ViaBun（镜像下载），
+    ///   不会退独立二进制；升 bun 同样只走镜像——同样必败；
+    /// - 镜像不通且没有 bun：还有独立二进制通道（build.stencil.so）。
+    fn hopeless(&self, bun_present: bool) -> bool {
+        !self.script || (!self.mirror && (bun_present || !self.build))
+    }
+}
+
+/// 用与安装子进程完全一致的方式探测一个 URL：`System32\curl.exe` + 同样的环境。
+///
+/// 特意不用 reqwest：安装时出网靠 curl 与 bun（都只读环境变量），预检必须
+/// 复现同一条路，否则「预检说通了、装的时候挂」比不预检更糟。有代理时显式
+/// 注入（与真正执行时注入的一致），没有时不碰环境——子进程继承什么，探测
+/// 就继承什么（企业机 HKLM 预置代理那条路因此同样被验证到）。
+fn probe_install_endpoint(url: &str, proxy: Option<&str>) -> bool {
+    let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+    let curl = Path::new(&system_root).join("System32").join("curl.exe");
+    let mut cmd = Command::new(&curl);
+    cmd.arg("-s")
+        .arg("-o")
+        .arg("NUL")
+        .arg("--max-time")
+        .arg(PREFLIGHT_TIMEOUT.as_secs().to_string())
+        .arg(url);
+    if let Some(proxy) = proxy.map(str::trim).filter(|value| !value.is_empty()) {
+        cmd.env("HTTP_PROXY", proxy)
+            .env("HTTPS_PROXY", proxy)
+            .env("NO_PROXY", "localhost,127.0.0.1");
+    }
+    hide_window(&mut cmd);
+    cmd.status().map(|status| status.success()).unwrap_or(false)
+}
+
+/// 并行探测三个目标：黑墙时每个都要等满超时，串行会到 24 秒。
+fn preflight_network(proxy: Option<&str>) -> PreflightReport {
+    let proxy = proxy.map(str::trim).filter(|value| !value.is_empty());
+    std::thread::scope(|scope| {
+        let mirror = scope.spawn(|| probe_install_endpoint(PREFLIGHT_MIRROR, proxy));
+        let script = scope.spawn(|| probe_install_endpoint(PREFLIGHT_SCRIPT, proxy));
+        let build = scope.spawn(|| probe_install_endpoint(PREFLIGHT_BUILD, proxy));
+        PreflightReport {
+            mirror: mirror.join().unwrap_or(false),
+            script: script.join().unwrap_or(false),
+            build: build.join().unwrap_or(false),
+        }
+    })
+}
+
 /// 模式 → 固定命令链。与 update_argv 同理：前端只传模式标识，命令行在 Rust 侧
 /// 白名单映射，WebView 拿不到任意命令执行能力。
 ///
@@ -924,7 +1020,15 @@ const NPM_MIRROR_REGISTRY: &str = "https://registry.npmmirror.com";
 /// `registry_env`：给脚本进程注入 `BUN_CONFIG_REGISTRY`。脚本内部跑
 /// `bun install -g omp` 读的是 bun 自己的 registry（默认官方源，实测 omp
 /// 全量要 2 分钟档）；注入镜像后同一动作 34 秒。bun 认这个环境变量（已实测）。
-fn install_chain(mode: &str, path_prefix: Option<&str>, registry_env: bool) -> Option<Vec<Vec<String>>> {
+///
+/// `proxy`：设置页配了代理时注入 `HTTP_PROXY`/`HTTPS_PROXY`（curl 与 bun 只认
+/// 这个，不认系统代理栈），没配则空——子进程按继承的环境走。
+fn install_chain(
+    mode: &str,
+    path_prefix: Option<&str>,
+    registry_env: bool,
+    proxy: Option<&str>,
+) -> Option<Vec<Vec<String>>> {
     let mut prelude = String::new();
     if let Some(dir) = path_prefix {
         // PS 单引号字符串里的单引号要写成两个；目录来自系统路径，正常不含，防呆
@@ -934,6 +1038,7 @@ fn install_chain(mode: &str, path_prefix: Option<&str>, registry_env: bool) -> O
     if registry_env {
         prelude.push_str(&format!("$env:BUN_CONFIG_REGISTRY='{NPM_MIRROR_REGISTRY}';"));
     }
+    prelude.push_str(&ps_proxy_env_prefix(proxy));
     let omp_official = vec![
         "powershell".to_string(),
         "-NoProfile".to_string(),
@@ -1134,15 +1239,19 @@ fn bun_bootstrap_script() -> String {
 ///
 /// best_effort 执行：System32 没有 tar.exe（Win10 1803 前）或镜像不可达时失败，
 /// 官方脚本下独立 omp.exe 的兜底通道不受影响。
-fn bun_bootstrap_argv(bun_missing: bool) -> Option<Vec<String>> {
+///
+/// `proxy`：设置页配了代理时前置注入 `HTTP_PROXY`/`HTTPS_PROXY`——引导里的
+/// `curl.exe` 只读环境变量，企业网不注入必挂。
+fn bun_bootstrap_argv(bun_missing: bool, proxy: Option<&str>) -> Option<Vec<String>> {
     bun_missing.then(|| {
+        let script = format!("{}{}", ps_proxy_env_prefix(proxy), bun_bootstrap_script());
         vec![
             "powershell".to_string(),
             "-NoProfile".to_string(),
             "-ExecutionPolicy".to_string(),
             "Bypass".to_string(),
             "-Command".to_string(),
-            bun_bootstrap_script(),
+            script,
         ]
     })
 }
@@ -1474,9 +1583,38 @@ fn run_install(mode: &str) -> Result<OmpInstallResult, String> {
     if !cfg!(target_os = "windows") {
         return Err("一键安装目前仅支持 Windows；其他平台请按 omp.sh 文档手动安装".to_string());
     }
+    // 代理选路：设置页配了就走它（curl / bun 只认环境变量），没配就按继承的
+    // 环境直连（企业机 HKLM 常预置 HTTP_PROXY，那条路继续有效）。
+    let proxy = crate::proxy::effective_url(None);
+    // 出网前的连通性预检。内网整体阻断外网时安装链路每一步都注定失败，而默认
+    // 路径要空跑两轮 bun 引导 + 两轮官方脚本（数分钟）才吐一个退出码 1——
+    // 用户看到的就是「点了没反应、再点还是失败」。先花至多 8 秒探明，全不通
+    // 就地失败并指引去设置里配代理（2026-10-29 用户实测反馈）。
+    let preflight = preflight_network(proxy.as_deref());
     // repair 必须知道 omp 实际用的那份 bun 在哪：升级打在错的副本上等于没修
     let omp_path = locate_omp().unwrap_or_default();
     let bun = detect_bun_exe(&omp_path);
+    if preflight.hopeless(bun.is_some()) {
+        log::warn!(
+            "omp {mode} 预检失败，未执行安装：镜像={} 脚本={} 构建API={} 已有bun={} 代理={}",
+            preflight.mirror,
+            preflight.script,
+            preflight.build,
+            bun.is_some(),
+            proxy.as_deref().unwrap_or("未配置（按继承环境）")
+        );
+        return Ok(OmpInstallResult {
+            ok: false,
+            mode,
+            command: String::new(),
+            error: "网络连接异常：无法连接到安装服务器，请在设置中配置网络代理后重试".to_string(),
+            error_kind: Some("network".to_string()),
+            output: String::new(),
+            exit_code: None,
+            version_before: String::new(),
+            version_after: String::new(),
+        });
+    }
     match &bun {
         Some((targets, source)) => {
             let list = targets.iter().map(|t| t.display().to_string()).collect::<Vec<_>>().join("、");
@@ -1494,7 +1632,11 @@ fn run_install(mode: &str) -> Result<OmpInstallResult, String> {
     let bun_plan = bun
         .as_ref()
         .map(|(targets, _)| BunUpgradePlan::new(targets.clone(), pick_fetcher(&targets[0])));
-    let bun_bootstrap = bun_bootstrap_argv(bun.is_none());
+    let bun_bootstrap = bun_bootstrap_argv(bun.is_none(), proxy.as_deref());
+    // 镜像不通时跳过 bun 引导：它只能从镜像取包，跑了也必然失败，而 curl 在
+    // 被墙网络上每个 Attempt 要挂满 20+ 秒（best_effort 也得干等）。预检已确认
+    // 此时没有 bun 且独立二进制通道可达，官方脚本会自己走兜底。
+    let bun_bootstrap = if preflight.mirror { bun_bootstrap } else { None };
     // 给 omp 脚本注入的 PATH 前置目录：引导装的 bun 在 ~/.bun/bin（尚不在 PATH）；
     // 已有 bun 时用它实际所在目录（可能只在 omp 同目录、不在 PATH 上）
     let bun_dir_for_path = if bun_bootstrap.is_some() {
@@ -1502,8 +1644,13 @@ fn run_install(mode: &str) -> Result<OmpInstallResult, String> {
     } else {
         bun.as_ref().and_then(|(targets, _)| targets[0].parent().map(Path::to_path_buf))
     };
-    let chain = install_chain(&mode, bun_dir_for_path.as_deref().map(|p| p.to_string_lossy().into_owned()).as_deref(), true)
-        .ok_or_else(|| format!("未支持的安装模式：{mode}"))?;
+    let chain = install_chain(
+        &mode,
+        bun_dir_for_path.as_deref().map(|p| p.to_string_lossy().into_owned()).as_deref(),
+        true,
+        proxy.as_deref(),
+    )
+    .ok_or_else(|| format!("未支持的安装模式：{mode}"))?;
     log::info!(
         "omp {mode} 命令：{}",
         [
@@ -1617,6 +1764,7 @@ fn run_install(mode: &str) -> Result<OmpInstallResult, String> {
         exit_code,
         version_before,
         version_after,
+        error_kind: None,
     })
 }
 
@@ -1637,6 +1785,9 @@ pub struct OmpInstallResult {
     pub version_before: String,
     pub version_after: String,
     pub error: String,
+    /// 机器可读的失败分类，供前端映射本地化文案（`error` 仍是给人看的兜底）。
+    /// 目前只有 `network`：预检发现安装服务器不可达，指引用户去设置里配代理。
+    pub error_kind: Option<String>,
 }
 
 /// 一键安装 / 修复 omp：阻塞命令放线程池（与 update_omp 同款），前端只传
@@ -1951,7 +2102,7 @@ mod tests {
 
     #[test]
     fn 安装链白名单只认固定模式与命令() {
-        let install = install_chain("install", None, false).expect("install 模式有链");
+        let install = install_chain("install", None, false, None).expect("install 模式有链");
         assert_eq!(install.len(), 1);
         assert_eq!(install[0][0], "powershell");
         assert_eq!(
@@ -1960,7 +2111,7 @@ mod tests {
         );
 
         // repair 也只跑 omp 官方脚本：升 bun 那步要覆盖文件，走 run_bun_upgrade
-        let repair = install_chain("repair", None, false).expect("repair 模式有链");
+        let repair = install_chain("repair", None, false, None).expect("repair 模式有链");
         assert_eq!(repair.len(), 1);
         assert_eq!(
             repair[0].last().map(String::as_str),
@@ -1968,16 +2119,16 @@ mod tests {
         );
 
         // 未知模式一律 None：WebView 传什么都映射不出命令，无注入面
-        assert!(install_chain("rm -rf /", None, false).is_none());
-        assert!(install_chain("", None, false).is_none());
-        assert!(install_chain("install; whoami", None, false).is_none());
+        assert!(install_chain("rm -rf /", None, false, None).is_none());
+        assert!(install_chain("", None, false, None).is_none());
+        assert!(install_chain("install; whoami", None, false, None).is_none());
     }
 
     #[test]
     fn 官方脚本注入_bun_目录与镜像环境变量() {
         // 引导装的 bun 在 ~/.bun/bin（尚不在 PATH）：不注入的话脚本
         // `Get-Command bun` 找不到它，只能退回下 244MB 独立 omp.exe
-        let chain = install_chain("install", Some(r"C:\Users\x\.bun\bin"), true).expect("有链");
+        let chain = install_chain("install", Some(r"C:\Users\x\.bun\bin"), true, None).expect("有链");
         let cmd = chain[0].last().unwrap();
         assert!(cmd.contains("$env:PATH='C:\\Users\\x\\.bun\\bin;'+$env:PATH;"), "注入 PATH 前置：{cmd}");
         // 脚本内部的 `bun install -g omp` 读 bun 自己的 registry（默认官方源，
@@ -1989,7 +2140,7 @@ mod tests {
         assert!(cmd.contains("irm https://omp.sh/install.ps1 | iex"));
 
         // 不需要时不注入：前缀为空，保持脚本原样（比对也更干净）
-        let plain = install_chain("install", None, false).expect("有链");
+        let plain = install_chain("install", None, false, None).expect("有链");
         assert_eq!(plain[0].last().map(String::as_str), Some("irm https://omp.sh/install.ps1 | iex"));
     }
 
@@ -2147,7 +2298,7 @@ mod tests {
     fn bun_缺失时从镜像引导安装_不依赖_npm() {
         // 「连 npm 都没有」的机器也要走快通道：从镜像直接取 tarball（5.9 秒），
         // 只依赖 Windows 自带的 curl.exe/tar.exe；旧的 npm 引导（6~14 秒）已删
-        let argv = bun_bootstrap_argv(true).expect("bun 缺失 => 引导");
+        let argv = bun_bootstrap_argv(true, None).expect("bun 缺失 => 引导");
         assert_eq!(argv[0], "powershell");
         let script = argv.last().unwrap();
         // 必须走镜像（官方源 30 秒档）且查 latest 元数据拿 tarball
@@ -2169,7 +2320,80 @@ mod tests {
         assert!(!script.contains('"'));
 
         // bun 已存在：不需要引导（走 BunUpgradePlan 升级路径）
-        assert!(bun_bootstrap_argv(false).is_none());
+        assert!(bun_bootstrap_argv(false, None).is_none());
+    }
+
+    #[test]
+    fn 代理环境变量前缀_没配为空_配了注入并转义单引号() {
+        // 没配代理 = 空串：子进程按继承的环境走（企业机 HKLM 预置那条路有效），
+        // 不能画蛇添足注入一个空代理把继承的变量顶掉
+        assert_eq!(ps_proxy_env_prefix(None), "");
+        assert_eq!(ps_proxy_env_prefix(Some("  ")), "");
+        // 配了：三个变量按序注入，curl / bun / node 都只认这套大小写
+        let prefix = ps_proxy_env_prefix(Some("http://172.19.109.247:3128"));
+        assert!(prefix.starts_with("$env:HTTP_PROXY='http://172.19.109.247:3128';"), "{prefix}");
+        assert!(prefix.contains("$env:HTTPS_PROXY='http://172.19.109.247:3128';"), "{prefix}");
+        assert!(prefix.contains("$env:NO_PROXY='localhost,127.0.0.1';"), "{prefix}");
+        // 单引号 PS 字符串：URL 里出现单引号必须翻倍，否则脚本语法断裂
+        assert_eq!(
+            ps_proxy_env_prefix(Some("http://a'b:3128")),
+            "$env:HTTP_PROXY='http://a''b:3128';$env:HTTPS_PROXY='http://a''b:3128';$env:NO_PROXY='localhost,127.0.0.1';"
+        );
+        // SOCKS 场景 effective_url 给的是本地桥地址，同样原样注入
+        assert!(ps_proxy_env_prefix(Some("http://token:@127.0.0.1:48770")).contains("127.0.0.1:48770"));
+    }
+
+    #[test]
+    fn 官方脚本与_bun_引导_配了代理就注入代理环境变量() {
+        let proxy = Some("http://172.19.109.247:3128");
+        // 官方脚本：代理段拼在 PATH / BUN_CONFIG_REGISTRY 之后、irm 之前，
+        // 且脚本内部起的 bun install 与下载都读得到
+        let chain = install_chain("install", None, true, proxy).expect("有链");
+        let cmd = chain[0].last().unwrap();
+        assert!(cmd.contains("$env:HTTP_PROXY='http://172.19.109.247:3128';"), "{cmd}");
+        assert!(cmd.contains("$env:HTTPS_PROXY='http://172.19.109.247:3128';"), "{cmd}");
+        // 不破坏既有注入：镜像与 PATH 前置照旧
+        assert!(cmd.contains("$env:BUN_CONFIG_REGISTRY='https://registry.npmmirror.com';"), "{cmd}");
+        assert!(cmd.contains("irm https://omp.sh/install.ps1 | iex"));
+        // 没配代理时脚本保持原样（不含任何代理注入）
+        let plain = install_chain("install", None, true, None).expect("有链");
+        assert!(!plain[0].last().unwrap().contains("HTTP_PROXY"));
+
+        // bun 引导：代理段前置，curl 取 tarball 才走得了代理
+        let argv = bun_bootstrap_argv(true, proxy).expect("bun 缺失 => 引导");
+        let script = argv.last().unwrap();
+        assert!(script.starts_with("$env:HTTP_PROXY='http://172.19.109.247:3128';"), "{script}");
+        // 引导本体不受影响：镜像元数据、System32 curl/tar、写用户 PATH 都在
+        assert!(script.contains("registry.npmmirror.com/@oven/bun-windows-x64/latest"));
+        assert!(script.contains("System32\\curl.exe"));
+        // 没配代理时不前置
+        let bare = bun_bootstrap_argv(true, None).expect("有链");
+        assert!(!bare.last().unwrap().starts_with("$env:HTTP_PROXY"));
+    }
+
+    #[test]
+    fn 预检判定_三条路全断才不必再试() {
+        // 全部可达：正常安装（bun 快通道）
+        let ok = PreflightReport { mirror: true, script: true, build: true };
+        assert!(!ok.hopeless(false));
+        assert!(!ok.hopeless(true));
+        // 用户实测的那晚：内网整体阻断，三个目标全挂 —— 必须判「不必再试」，
+        // 否则要空跑两轮 bun 引导 + 两轮官方脚本（数分钟）才给一个退出码 1
+        let all_dead = PreflightReport::default();
+        assert!(all_dead.hopeless(false));
+        assert!(all_dead.hopeless(true));
+        // 拿不到官方脚本 = 两条路都没有入口，镜像通不通都白搭
+        let no_script = PreflightReport { mirror: true, script: false, build: true };
+        assert!(no_script.hopeless(false));
+        // 镜像不通但没有 bun：还有独立二进制通道可走，放行
+        let no_mirror = PreflightReport { mirror: false, script: true, build: true };
+        assert!(!no_mirror.hopeless(false));
+        // 镜像不通且已有 bun：脚本只会走 Install-ViaBun（镜像下载），不会退
+        // 独立二进制；升 bun 同样只走镜像 —— 两条路都堵死，判不必再试
+        assert!(no_mirror.hopeless(true));
+        // 镜像与构建 API 双不通：没有 bun 也无载荷来源
+        let no_payload = PreflightReport { mirror: false, script: true, build: false };
+        assert!(no_payload.hopeless(false));
     }
 
     #[test]
@@ -2244,10 +2468,10 @@ mod tests {
     fn 安装模式_大小写与空白归一() {
         // 前端传 "INSTALL" / " install " 都应映射到同一白名单链
         assert_eq!(
-            install_chain("INSTALL", None, false),
-            install_chain("install", None, false)
+            install_chain("INSTALL", None, false, None),
+            install_chain("install", None, false, None)
         );
-        assert!(install_chain(" install ", None, false).is_some());
+        assert!(install_chain(" install ", None, false, None).is_some());
     }
 
     #[test]

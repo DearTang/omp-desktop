@@ -285,4 +285,46 @@ describe('omp 一键安装 / 修复', () => {
     expect(result).toBeNull()
     expect(health.installError.value).toBe('IPC permission denied')
   })
+
+  it('预检判定网络不通：给本地化的配代理指引，不甩退出码', async () => {
+    // 用户实测：内网阻断外网时安装连挂两次、每次数分钟。预检拦下后
+    // 界面必须给「去设置里配代理」的明确动作，而不是「退出码 1」。
+    const health = await createHealth()
+    mocks.installOmp.mockResolvedValueOnce({
+      ok: false,
+      mode: 'install',
+      command: '',
+      output: '',
+      exitCode: null,
+      versionBefore: '',
+      versionAfter: '',
+      error: '网络连接异常：无法连接到安装服务器，请在设置中配置网络代理后重试',
+      errorKind: 'network',
+    })
+
+    const result = await health.install('install')
+
+    expect(result?.ok).toBe(false)
+    expect(health.installError.value).toBe('omp.installNetworkFailed')
+    expect(health.installing.value).toBe(false)
+  })
+
+  it('没有 errorKind 的普通失败仍走原文/首行兜底（不被网络分支抢走）', async () => {
+    const health = await createHealth()
+    mocks.installOmp.mockResolvedValueOnce({
+      ok: false,
+      mode: 'install',
+      command: 'irm https://omp.sh/install.ps1 | iex',
+      output: 'Bun runtime must be >= 1.4.4 (found v1.3.14)',
+      exitCode: 1,
+      versionBefore: '',
+      versionAfter: '',
+      error: '',
+    })
+
+    const result = await health.install('install')
+
+    expect(result?.ok).toBe(false)
+    expect(health.installError.value).toContain('Bun runtime must be >= 1.4.4')
+  })
 })

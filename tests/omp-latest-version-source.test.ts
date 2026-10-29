@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { invoke } from '@tauri-apps/api/core'
 
 /**
  * 「最新版本」必须按安装渠道取天花板。
@@ -8,8 +9,25 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
  * 于是把 npm 装的那份（`G:\npmRepo`）判成「有更新」—— 而 npm 渠道的更新命令
  * 无论跑多少次都只能装到 18.3.2，`omp update` 自己也报 Already up to date。
  * 用户每次启动都被提示更新，点下去版本纹丝不动，且没有任何办法解决。
+ *
+ * 出网经 Rust（应用网络代理对 webview fetch 不可见，见 `services/http-get.ts`），
+ * 所以这里打桩的是 `http_fetch_text` 命令而不是全局 fetch。
  */
 vi.mock('@/api/omp/bridge', () => ({ isTauriRuntime: () => true }))
+
+/** URL → 响应 payload 的分发函数；每个用例经 stub* 替换。不可达 = 抛错（同真实 invoke 拒绝） */
+const state = vi.hoisted(() => ({
+  handler: async (_url: string): Promise<unknown> => {
+    throw new Error('network unreachable')
+  },
+}))
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: vi.fn(async (command: string, args: { url: string }) => {
+    if (command !== 'http_fetch_text') throw new Error(`unexpected command: ${command}`)
+    return JSON.stringify(await state.handler(args.url))
+  }),
+}))
 
 import { fetchLatestOmpVersion, latestSourceForChannel, pickAlignedLatest, resetNativesVersionsCacheForTests } from '@/services/omp/omp-version'
 
@@ -17,20 +35,19 @@ import { fetchLatestOmpVersion, latestSourceForChannel, pickAlignedLatest, reset
 const NPM_VERSION = '18.3.2'
 const GITHUB_VERSION = '18.3.4'
 
+/** 已发起的请求 URL（按调用顺序）；断言「没去拉某个源」用它 */
+function requestedUrls(): string[] {
+  return vi.mocked(invoke).mock.calls.map(([, args]) => String((args as { url: string }).url))
+}
+
 /** 按 URL 返回对应版本；传 null 表示该源不可达 */
 function stubSources(versions: { npm?: string | null; github?: string | null }) {
-  vi.stubGlobal(
-    'fetch',
-    vi.fn(async (url: string) => {
-      const isNpm = url.includes('registry.npmjs.org')
-      const value = isNpm ? versions.npm : versions.github
-      if (value === undefined || value === null) throw new Error('network unreachable')
-      return {
-        ok: true,
-        json: async () => (isNpm ? { version: value } : { tag_name: `v${value}` }),
-      }
-    }),
-  )
+  state.handler = async (url: string) => {
+    const isNpm = url.includes('registry.npmjs.org')
+    const value = isNpm ? versions.npm : versions.github
+    if (value === undefined || value === null) throw new Error('network unreachable')
+    return isNpm ? { version: value } : { tag_name: `v${value}` }
+  }
 }
 
 beforeEach(() => {
@@ -137,42 +154,41 @@ function stubNpmSources(options: {
   github?: string | null
 }) {
   const registry = options.registry ?? 'https://registry.npmjs.org'
-  const fetchMock = vi.fn(async (url: string) => {
+  state.handler = async (url: string) => {
     const target = String(url)
     if (target.startsWith('https://api.github.com')) {
       if (options.github == null) throw new Error('github unreachable')
-      return { ok: true, json: async () => ({ tag_name: `v${options.github}` }) }
+      return { tag_name: `v${options.github}` }
     }
     if (target === `${registry}/@oh-my-pi/pi-coding-agent/latest`) {
       if (options.main == null) throw new Error('registry unreachable')
-      return { ok: true, json: async () => ({ version: options.main }) }
+      return { version: options.main }
     }
     if (target === `${registry}/-/package/@oh-my-pi/pi-natives-win32-x64/dist-tags`) {
       if (options.nativesLatest == null) throw new Error('dist-tags unreachable')
-      return { ok: true, json: async () => ({ latest: options.nativesLatest }) }
+      return { latest: options.nativesLatest }
     }
     if (target === `${registry}/@oh-my-pi/pi-natives-win32-x64`) {
       if (options.nativesVersions == null) throw new Error('versions unreachable')
       const versions: Record<string, unknown> = {}
       for (const version of options.nativesVersions) versions[version] = {}
-      return { ok: true, json: async () => ({ versions }) }
+      return { versions }
     }
     throw new Error(`unexpected url: ${target}`)
-  })
-  vi.stubGlobal('fetch', fetchMock)
-  return fetchMock
+  }
+  return { mock: { calls: vi.mocked(invoke).mock.calls } }
 }
 
 describe('npm 天花板与原生二进制对齐', () => {
   it('主包与二进制 dist-tag 一致时直接对齐，不拉版本列表', async () => {
-    const fetchMock = stubNpmSources({ main: '18.4.6', nativesLatest: '18.4.6', github: '18.4.6' })
+    stubNpmSources({ main: '18.4.6', nativesLatest: '18.4.6', github: '18.4.6' })
 
     const result = await fetchLatestOmpVersion('npm', CTX)
 
     expect(result.latest).toBe('18.4.6')
     expect(result.source).toBe('npm')
     expect(
-      fetchMock.mock.calls.some(([url]) => String(url).endsWith('/@oh-my-pi/pi-natives-win32-x64')),
+      requestedUrls().some((url) => url.endsWith('/@oh-my-pi/pi-natives-win32-x64')),
     ).toBe(false)
   })
 
@@ -191,7 +207,7 @@ describe('npm 天花板与原生二进制对齐', () => {
   })
 
   it('版本检查用用户 npm 实际配置的镜像源，不再对官方源检查、经镜像安装', async () => {
-    const fetchMock = stubNpmSources({
+    stubNpmSources({
       registry: 'https://registry.npmmirror.com',
       main: '18.4.8',
       nativesLatest: '18.4.8',
@@ -201,19 +217,19 @@ describe('npm 天花板与原生二进制对齐', () => {
     const result = await fetchLatestOmpVersion('npm', { ...CTX, registry: 'https://registry.npmmirror.com' })
 
     expect(result.latest).toBe('18.4.8')
-    for (const [url] of fetchMock.mock.calls) {
-      if (String(url).startsWith('https://api.github.com')) continue
-      expect(String(url)).toContain('registry.npmmirror.com')
+    for (const url of requestedUrls()) {
+      if (url.startsWith('https://api.github.com')) continue
+      expect(url).toContain('registry.npmmirror.com')
     }
   })
 
   it('平台或架构未知时无从对齐，天花板照旧取主包版本（健康检查兜底）', async () => {
-    const fetchMock = stubNpmSources({ main: '18.4.8', github: '18.4.8' })
+    stubNpmSources({ main: '18.4.8', github: '18.4.8' })
 
     const result = await fetchLatestOmpVersion('npm')
 
     expect(result.latest).toBe('18.4.8')
-    expect(fetchMock.mock.calls.some(([url]) => String(url).includes('pi-natives'))).toBe(false)
+    expect(requestedUrls().some((url) => url.includes('pi-natives'))).toBe(false)
   })
 
   it('二进制侧探测全部失败时回退主包版本（fail-open）', async () => {

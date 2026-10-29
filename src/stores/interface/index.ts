@@ -1,4 +1,6 @@
 /** Global store 状态接口（web-next 精简版） */
+import type { ShortcutId } from '@/config/shortcuts'
+
 export interface GlobalState {
   isDark: boolean
   isCollapse: boolean
@@ -25,6 +27,11 @@ export interface GlobalState {
   uiFontScale: number
   /** 界面动效（呼吸点 / 转圈 / 明灭）：false 时由 html.motion-off 掐断全部动效与过渡 */
   motionEnabled: boolean
+  /**
+   * 自定义快捷键绑定（id → 按键序列，定义见 `@/config/shortcuts`）。
+   * 缺省的 id 用默认键；持久化在 localStorage，重启后仍是改过的键。
+   */
+  shortcutBindings: Partial<Record<ShortcutId, string>>
 }
 
 /** Auth store 状态接口 */

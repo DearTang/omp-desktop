@@ -7,6 +7,10 @@ import { computed } from 'vue'
 import { useLocale } from '@/composables/useLocale'
 import { MyInput, MyNumberField, MySegmented, MySelect, MySlider, MyToggle } from '@/components/MyUI'
 import { TERMINAL_FONT_OPTIONS, TERMINAL_THEME_PRESETS } from '@/config/terminalThemes'
+import {
+  TERMINAL_FONT_SIZE_MAX,
+  TERMINAL_FONT_SIZE_MIN,
+} from '@/composables/useTerminalAppearance'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import TerminalThemePreview from './TerminalThemePreview.vue'
 
@@ -135,8 +139,8 @@ const lineHeightPercent = computed({
           <span class="field-label">{{ t('omp.terminalFontSize') }}</span>
           <MySlider
             v-model="settings.terminalFontSize"
-            :min="10"
-            :max="20"
+            :min="TERMINAL_FONT_SIZE_MIN"
+            :max="TERMINAL_FONT_SIZE_MAX"
             :step="1"
             unit="px"
           />

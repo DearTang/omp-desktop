@@ -30,7 +30,7 @@
 //! 同步令牌**；端口上另有实例在跑就不动（那份配置对它有效）。omp 只在进程启动
 //! 时读配置，错一次的观感就是套餐通道全部「connection refused」。
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, State};
@@ -554,15 +554,14 @@ pub fn sync_models_yml_before_session(app: &tauri::AppHandle) {
 
 /* ---------- 转发 ---------- */
 
-fn forward_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            // LLM 响应可能跑几分钟，绝不设总超时；只兜连接建立
-            .connect_timeout(std::time::Duration::from_secs(15))
-            .build()
-            .expect("zcode-proxy：reqwest 客户端构建失败")
-    })
+/// 上游转发客户端：走应用网络代理（企业网里 z.ai 也只有经代理才通），
+/// LLM 响应可能跑几分钟故不设总超时，只兜连接建立。
+///
+/// 复用 `http::client_connect_timeout` 而非自建 OnceLock：那个缓存按
+/// 「生效代理」作键，设置页改代理后自动换新；自建静态客户端会把它冻在
+/// 启动那一刻的配置上。
+fn forward_client() -> reqwest::Client {
+    crate::http::client_connect_timeout(15)
 }
 
 /// 将被改写或逐跳丢弃的入站头；其余（content-type、anthropic-beta 等）原样透传。

@@ -126,7 +126,7 @@ pub async fn download_app_update(
     // 每一跳重定向都要重新过白名单。只校验首跳是不够的：reqwest 默认跟随
     // 最多 10 次跳转且不暴露中间 URL，一个 gitee.com 的链接可以 302 到
     // 任意主机，那里的 .exe 照样会被落盘并被后续步骤静默执行。
-    let client = reqwest::Client::builder()
+    let client = crate::http::client_builder()
         .timeout(DOWNLOAD_TIMEOUT)
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() > MAX_REDIRECTS {

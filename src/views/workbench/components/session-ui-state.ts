@@ -52,6 +52,20 @@ export interface SessionUiState {
    * 存 null 而非 false：默认不该有任何强制，点过按钮才进入两态。
    */
   forceExpanded: boolean | null
+  /**
+   * 会话信息栏（消息流顶部状态条）的展开态；null = 跟随设置里的默认值
+   * （`settings.sessionInfoBarExpanded`，设置 → 常规 → 新建会话默认）。
+   *
+   * 存 null 而非 true：默认不该有任何强制，点过顶栏名称框才进入两态
+   * （与 forceExpanded 同一思路）。不落盘：重启后回到设置里的默认值。
+   */
+  infoBarExpanded: boolean | null
+  /**
+   * 会话详情面板开关（改名 / 导出 / 分享 / 关闭会话那一浮层）。
+   * 打开入口在顶栏名称框的双击上——入口在 workbench/index.vue、面板本体在
+   * TranscriptPane，所以开关放这里而不是任一侧的 ref。
+   */
+  infoOpen: boolean
   /** 「只看对话」净屏：工具卡整段不渲染，只留思考与正文（对齐 omp Ctrl+O） */
   proseOnly: boolean
   /**
@@ -84,6 +98,8 @@ function defaults(): SessionUiState {
     focusedRunId: '',
     selectedSubagentId: '',
     forceExpanded: null,
+    infoBarExpanded: null,
+    infoOpen: false,
     proseOnly: false,
     planNotes: {},
   }
