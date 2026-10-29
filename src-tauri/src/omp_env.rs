@@ -1112,6 +1112,18 @@ fn bun_bootstrap_script() -> String {
         "Move-Item (Join-Path $t 'package\\bin\\bun.exe') $b -Force",
         "Remove-Item ($b+'.old') -Force -ErrorAction SilentlyContinue",
         "Remove-Item $t -Recurse -Force -ErrorAction SilentlyContinue",
+        // 把 ~/.bun/bin 写进用户 PATH（不存在时）：官方安装器会写，我们不写的话
+        // bun/omp 只在这个应用进程里可见——新终端找不到命令，应用的健康检查在
+        // PATH 覆盖未注入的窗口也会误判「未安装」，引导框反复弹出（2026-10-29
+        // 实测）。整段包 try/catch：PATH 写失败只退化为「装好但不进 PATH」，
+        // 不能炸掉整个引导（首跑实测曾因这里异常整体失败）。全新机器用户 Path
+        // 值可能不存在（GetValueKind 抛异常），那时直接新建。用注册表原类型
+        // 写回而不是 SetEnvironmentVariable：后者会把 REG_EXPAND_SZ 烘焙成
+        // REG_SZ，展开掉别的 %VAR% 条目。
+        "try{$k=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment',$true)",
+        "$r=$k.GetValue('Path',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)",
+        "if($null -eq $r){$k.SetValue('Path',$d,[Microsoft.Win32.RegistryValueKind]::String)}elseif($r -notlike ('*'+$d+'*')){$k.SetValue('Path',($d+';'+$r),$k.GetValueKind('Path'))}",
+        "$k.Close()}catch{}",
         // 装完自证：能出版本号才算成功，坏包不会静默过
         "& $b --version",
     ]
@@ -2145,6 +2157,12 @@ mod tests {
         assert!(script.contains("System32\\tar.exe"));
         // 落到 ~/.bun/bin（bun 官方安装器的标准位置，omp shim 同目录优先用它）
         assert!(script.contains("'.bun\\bin'"));
+        // 必须把该目录写进用户 PATH：不写的话 bun/omp 只在应用进程里可见，
+        // 新终端找不到命令；健康检查在 PATH 覆盖未注入的窗口误判「未安装」，
+        // 引导框反复弹出（2026-10-29 实测）。且要按注册表原类型写回，
+        // SetEnvironmentVariable 会把 REG_EXPAND_SZ 烘焙成 REG_SZ
+        assert!(script.contains("CurrentUser.OpenSubKey('Environment'"), "写用户 PATH：{script}");
+        assert!(script.contains("GetValueKind('Path')"), "按原类型写回：{script}");
         // 装完自证版本号，坏包不会静默过
         assert!(script.contains("--version"));
         // 全程单引号：-Command 经 cmd /C 转发，内嵌双引号会被吃掉
