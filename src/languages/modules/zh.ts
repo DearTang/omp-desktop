@@ -1818,7 +1818,7 @@ export default {
     smartPlanHint:
       '按任务复杂度自动决定：复杂任务先输出实施计划并等你确认后再执行，简单任务直接执行；执行档位仍是上方选定的对话模式，对所有会话生效（计划模式下恒为先出计划）。',
     outputLangLabel: 'AI 回复语言',
-    outputLangDesc: '仅约束 AI 生成的说明、分析、总结、计划与讨论',
+    outputLangDesc: '仅约束 AI 生成的说明、分析、总结、计划、讨论与思考过程',
     outputLangHint:
       '代码、命令、文件路径、专有名词及工具 / MCP / Eval 原始输出保持原文，也不改变应用界面语言。设置在会话启动时生效，修改后只影响之后新建或重新打开的会话，当前运行中的会话不会热更新。',
     outputLangZh: '中文',
@@ -3036,7 +3036,7 @@ export default {
     installGuideCopy: '复制',
     installGuideInstall: '一键安装',
     installGuideRepair: '一键修复',
-    installGuideRunning: '正在执行官方脚本，可能需要几分钟（下载约 190MB），请勿关闭应用…',
+    installGuideRunning: '正在安装，无需操作；网络较慢时可能需要几分钟，请勿关闭应用…',
     installGuideSuccess: '安装完成：omp {version}',
     installGuideRestartHint: '如会话仍无法启动，重启应用后即可生效。',
     installGuideFailed: '安装失败：{error}',

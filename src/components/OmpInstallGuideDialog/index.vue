@@ -13,7 +13,13 @@ import { MyButton, MyDialog, toast } from '@/components/MyUI'
 import { useLocale } from '@/composables/useLocale'
 import { useOmpHealth } from '@/composables/useOmpHealth'
 import { openExternalUrl } from '@/api/omp/commands'
-import { OMP_DOC_URL, OMP_OFFICIAL_INSTALL_COMMAND, bunUpgradeCommandOf } from '@/config/ompInstall'
+import {
+  OMP_BUN_UPGRADE_BUN_COMMAND,
+  OMP_BUN_UPGRADE_COPY_HINT,
+  OMP_DOC_URL,
+  OMP_OFFICIAL_INSTALL_COMMAND,
+  bunUpgradeCommandOf,
+} from '@/config/ompInstall'
 import type { OmpInstallResult } from '@/api/omp/types'
 
 defineOptions({ name: 'OmpInstallGuideDialog' })
@@ -53,12 +59,24 @@ const outputTail = computed(() => {
 const diagnosis = computed(() => health.diagnosis.value || t('omp.installGuideUnknown'))
 
 /**
- * 手动命令与 Rust 侧 install_chain 的分流必须逐字一致（改一边要改另一边）：
+ * 手动命令与 Rust 侧执行的分流必须逐字一致（改一边要改另一边）：
  * 命令构造收敛在 @/config/ompInstall（单一来源），这里只按状态取用。
+ *
+ * repair 是三步：先把新 bun 下到暂存目录（走镜像，秒级）→ 覆盖实际生效的那份
+ * → 再跑 omp 官方脚本。npm 在 Windows 的全局装法不覆盖目录根部的裸 bun.exe，
+ * 少了覆盖那步就是「升级成功、版本没变」。
+ *
+ * 下载给了两条（有 npm / 只有 bun），因为用户手动复制时未必装了 npm；
+ * 一键修复那条路 Rust 侧会自动挑。
  */
 const manualCommands = computed(() =>
   mode.value === 'repair'
-    ? [bunUpgradeCommandOf(health.bunSource.value), OMP_OFFICIAL_INSTALL_COMMAND]
+    ? [
+        bunUpgradeCommandOf(health.bunSource.value),
+        OMP_BUN_UPGRADE_BUN_COMMAND,
+        OMP_BUN_UPGRADE_COPY_HINT,
+        OMP_OFFICIAL_INSTALL_COMMAND,
+      ]
     : [health.installCommand.value],
 )
 

@@ -68,23 +68,54 @@ export const OMP_INSTALL_GUIDES: OmpChannelGuide[] = [
 export const OMP_DOC_URL = 'https://omp.sh'
 
 /**
- * 一键安装 / 修复实际执行的命令（必须与 Rust 侧 omp_env::install_chain 逐字一致：
+ * 一键安装 / 修复实际执行的命令（必须与 Rust 侧 omp_env 逐字一致：
  * 界面给用户手动复制的就是这些命令，两边不一致时用户照抄的会与实际执行的不同）。
  */
 export const OMP_OFFICIAL_INSTALL_COMMAND = 'irm https://omp.sh/install.ps1 | iex'
-export const OMP_BUN_UPGRADE_SCRIPT_COMMAND = 'irm https://bun.sh/install.ps1 | iex'
-export const OMP_BUN_UPGRADE_NPM_COMMAND = 'npm install -g bun@latest'
 
 /**
- * 「一键修复」升 bun 该用哪条命令。
+ * 一键修复里升 bun 的手动命令。
  *
- * npm 全局安装的 bun 只能靠 npm 升（更新 npm prefix 下那份 bun.exe）；反过来
- * 不成立——bun 全局安装的那份不在 npm prefix 里，npm 装到 prefix 打不中它。
- * bun.sh 官方脚本会装到 ~/.bun/bin，而 PATH 上旧 bun 仍在前面（omp.cmd shim 是
- * 「同目录有 bun.exe 就用它」），官方脚本的 Assert-BunVersion 读到的还是旧版本。
+ * 不用 `irm https://bun.sh/install.ps1 | iex`：那个脚本从 GitHub releases 直连拉
+ * 约 187MB 压缩包，本机实测 22KB/s（≈2.4 小时），等于「点了没反应」。
+ * npm 渠道走用户配置的镜像（npm config get registry），同一份二进制实测 6~10 秒。
+ *
+ * 分两步是因为 npm 在 Windows 的全局安装只产出 shim 与
+ * `node_modules/bun/bin/bun.exe`，**不覆盖目录根部那个裸 `bun.exe`**；PATH 查找
+ * 按 PATHEXT 走，裸 exe 仍会先命中，于是「升级成功、版本没变」。所以先把新二进制
+ * 装到临时目录，再拷过去覆盖。
+ *
+ * 用 PowerShell 语法（`$env:TEMP`）而非 cmd 的 `%TEMP%`：对话框标题写的
+ * 「（PowerShell）」，而 PowerShell 不展开 `%VAR%`，会建出一个叫 `%TEMP%` 的
+ * 字面目录，装进去等于白装。
+ *
+ * 显式带 `--registry` 指向国内镜像：实测同一份 bun 包 npmmirror 19.7MB/s、
+ * npmjs 官方 429KB/s（差 46 倍）；没配 `.npmrc` 的机器很常见，靠用户配置
+ * 会让一部分人退回到慢几十倍的路。
+ *
+ * 没有 npm 的机器（只装了 bun）用第二条命令：bun 自己就能解析 npm 包。
+ * Rust 侧按 `npm` 是否在 PATH 上自动挑，用户手动执行时按自己机器二选一。
+ *
+ * Rust 侧 `omp_env::run_bun_upgrade` 做的是同一件事（暂存目录同名、
+ * 镜像地址同一个常量），改一边必须改另一边。
  */
-export function bunUpgradeCommandOf(bunSource: string): string {
-  return bunSource === 'npm_global' ? OMP_BUN_UPGRADE_NPM_COMMAND : OMP_BUN_UPGRADE_SCRIPT_COMMAND
+const MIRROR = 'https://registry.npmmirror.com'
+export const OMP_BUN_UPGRADE_NPM_COMMAND = `npm install -g bun@latest --registry ${MIRROR} --prefix "$env:TEMP\\omp-bun-upgrade"`
+/** 没有 npm 时用已在手的 bun 下载（同样只连镜像，不碰 GitHub） */
+export const OMP_BUN_UPGRADE_BUN_COMMAND = `md "$env:TEMP\\omp-bun-upgrade" -Force; cd "$env:TEMP\\omp-bun-upgrade"; bun add bun@latest --registry ${MIRROR}`
+export const OMP_BUN_UPGRADE_COPY_HINT =
+  'Copy-Item "$env:TEMP\\omp-bun-upgrade\\node_modules\\bun\\bin\\bun.exe" "<bun 所在目录>\\bun.exe" -Force'
+
+/**
+ * 「一键修复」给用户手动复制的升 bun 命令。
+ *
+ * 不再按 bun 来源分流：npm 渠道对所有来源都成立——它把二进制放进暂存目录，
+ * 由用户/程序覆盖到实际生效的那份，与 bun 原本怎么装进来的无关。
+ * `bunSource` 参数保留是为了不改动调用方签名（来源仍用于诊断文案）。
+ */
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
+export function bunUpgradeCommandOf(_bunSource: string): string {
+  return OMP_BUN_UPGRADE_NPM_COMMAND
 }
 
 /** 平台展示顺序（设置页渠道下拉） */

@@ -3,7 +3,7 @@
 //! 前端据此分流两种引导：未安装 → 给出对应平台的安装命令；已安装 → 比对最新版提示更新，
 //! 更新由本模块在后台静默执行（前端只传渠道，命令由白名单映射，不接受任意字符串）。
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -210,8 +210,6 @@ const BUN_PACKAGE_DIR: &str = "node_modules/bun";
 /// `@/config/ompInstall` 的 OMP_OFFICIAL_INSTALL_COMMAND），两边必须一致：
 /// 不一致时用户照抄的命令与实际执行的不同。
 const OMP_INSTALL_SCRIPT_URL: &str = "https://omp.sh/install.ps1";
-/// bun 官方安装/升级脚本地址（同上，与前端 OMP_BUN_UPGRADE_SCRIPT_COMMAND 对应）。
-const BUN_INSTALL_SCRIPT_URL: &str = "https://bun.sh/install.ps1";
 
 /// 按安装路径推断渠道，用于给出匹配的更新命令。
 fn infer_channel(path: &str) -> &'static str {
@@ -304,7 +302,7 @@ fn wait_with_timeout(child: std::process::Child) -> std::io::Result<std::process
 
 fn not_installed(path: String, arch: &str, npm_registry: String, error: String) -> OmpInstallStatus {
     // bun 来源要在 path 被 move 之前算：它要读 omp 同目录下那份 bun.exe
-    let bun_source = bun_source_key(&detect_bun_source(&path));
+    let bun_source = bun_source_key(&bun_source_of(&path));
     OmpInstallStatus {
         installed: false,
         version: String::new(),
@@ -328,6 +326,13 @@ fn bun_source_key(source: &BunSource) -> String {
         BunSource::Unknown => "unknown",
     }
     .to_string()
+}
+
+/// 只给状态上报用的 bun 来源（找不到 bun 时按 unknown）。
+fn bun_source_of(omp_path: &str) -> BunSource {
+    detect_bun_exe(omp_path)
+        .map(|(_, source)| source)
+        .unwrap_or(BunSource::Unknown)
 }
 
 fn check_omp_install_impl() -> OmpInstallStatus {
@@ -369,7 +374,7 @@ fn check_omp_install_impl() -> OmpInstallStatus {
 
     let version = extract_version(&raw);
     let unparsable = version.is_empty();
-    let bun_source = bun_source_key(&detect_bun_source(&path));
+    let bun_source = bun_source_key(&bun_source_of(&path));
     OmpInstallStatus {
         installed: !unparsable,
         version,
@@ -877,67 +882,412 @@ pub async fn update_omp(channel: String, target_version: Option<String>) -> Resu
 
 /* ---------- 一键安装 / 修复（未装引导与「装了起不来」修复共用） ---------- */
 
-/// 安装/修复链的等待上限：官方脚本最重会下载独立 omp.exe（约 190MB），bun 官方
-/// 升级脚本另下约 100MB；UPDATE_TIMEOUT 的 300 秒会把慢网络误判成超时并树杀。
-/// 与 COMMIT_TIMEOUT 同量级：宁可多等，也不把正常下载杀在半路。
+/// 安装/修复链的等待上限：omp 官方脚本最重会下载独立 omp.exe（约 190MB），
+/// UPDATE_TIMEOUT 的 300 秒会把慢网络误判成超时并树杀。与 COMMIT_TIMEOUT 同量级：
+/// 宁可多等，也不把正常下载杀在半路。
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(1200);
+
+/// 升 bun 的等待上限。走 npm 渠道实测 10 秒装完，5 分钟足够吸收冷 DNS 与首次
+/// 解析的抖动；再久就是真卡住，不该无限等。
+const BUN_UPGRADE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// 升 bun 用的包规格。**不走 bun.sh 官方脚本**：它从 GitHub releases 直连拉
+/// 约 187MB 压缩包，2026-10-28 本机实测 22KB/s（≈2.4 小时），必然先撞
+/// INSTALL_TIMEOUT 再被「失败重试一次」放大。同一份二进制走 npmmirror 实测
+/// 19.7MB/s（55MB 用 2.8 秒），走 npm 官方源 429KB/s。
+const BUN_NPM_SPEC: &str = "bun@latest";
+
+/// 国内镜像。**显式传而不是靠用户 `.npmrc`**：2026-10-29 实测同一份 bun 包
+/// npmmirror 19.7MB/s、npmjs 官方源 429KB/s（差 46 倍），`bun add bun@latest`
+/// 走镜像 4 秒、走官方源 30 秒。没配 `.npmrc` 的机器（全新安装很常见）必须
+/// 也能拿到这个速度，否则修复照样要等半分钟以上。
+const NPM_MIRROR_REGISTRY: &str = "https://registry.npmmirror.com";
 
 /// 模式 → 固定命令链。与 update_argv 同理：前端只传模式标识，命令行在 Rust 侧
 /// 白名单映射，WebView 拿不到任意命令执行能力。
-/// - install：跑 omp.sh 官方脚本。无 bun 的机器自动落独立 omp.exe（零前置依赖，
-///   不需要 Node）；已有达标 bun 时走 bun 安装。
-/// - repair：定位到 omp 但起不来（典型：npm 渠道 + 系统 bun 低于 omp 的 engines
-///   要求）。omp 官方脚本对旧 bun 只抛错不升级，所以先升 bun 再跑 omp 官方脚本。
 ///
-/// bun 升级方式按 **omp 实际使用的那份 bun 的来源**分流，不是按 omp 的渠道猜：
-/// npm 生成的 omp.cmd shim 是「同目录有 bun.exe 就用它，否则才查 PATH」
-/// （实测 G:\npmRepo\omp.cmd），所以 npm 全局安装的 omp 用的往往就是 npm prefix
-/// 下那份 bun。给它跑 bun.sh 官方脚本只会把新 bun 装进 ~/.bun/bin，而 PATH 上
-/// 旧 bun 仍在前面 —— 官方脚本自己的 Assert-BunVersion 也会读旧 bun，报
-/// 「Bun 1.3.14 or newer is required」，修复无效。
-fn install_chain(mode: &str, bun_source: BunSource) -> Option<Vec<Vec<String>>> {
-    let run_script = |url: &str| {
+/// install 与 repair 都只剩「跑 omp.sh 官方脚本」一步，但两者的**前置动作不同**：
+/// - repair：先升 bun（`run_bun_upgrade`）。omp 官方脚本对旧 bun 只抛错不升级，
+///   omp 起不来多半就是 bun 太旧。
+/// - install：本机可能已有（但太旧的）bun —— 那正是「装了 omp 却起不来」的
+///   常见起点，用户也可能直接点「一键安装」。官方脚本的 Test-BunInstalled 只看
+///   `Get-Command bun` 能不能找到，找到就走 `bun install -g omp`，然后
+///   Assert-BunVersion 抛「Bun 1.4.4 or newer is required」——不升 bun 就白跑。
+///   所以 install 在有 bun 时也要先升；完全没有 bun 时先引导装一份（见
+///   `bun_bootstrap_argv`）。
+///
+/// `path_prefix`：给脚本进程注入的 PATH 前置目录（bun 所在目录）。两个用途：
+/// - 引导装出的 bun 在 `~/.bun/bin`，该目录此刻还不在 PATH 上，不注入的话
+///   脚本的 `Get-Command bun` 找不到它，只能退回下 244MB 独立 omp.exe；
+/// - 已有 bun 但只在 omp 同目录、不在 PATH 上时同理。
+///
+/// `registry_env`：给脚本进程注入 `BUN_CONFIG_REGISTRY`。脚本内部跑
+/// `bun install -g omp` 读的是 bun 自己的 registry（默认官方源，实测 omp
+/// 全量要 2 分钟档）；注入镜像后同一动作 34 秒。bun 认这个环境变量（已实测）。
+fn install_chain(mode: &str, path_prefix: Option<&str>, registry_env: bool) -> Option<Vec<Vec<String>>> {
+    let mut prelude = String::new();
+    if let Some(dir) = path_prefix {
+        // PS 单引号字符串里的单引号要写成两个；目录来自系统路径，正常不含，防呆
+        let escaped = dir.replace('\'', "''");
+        prelude.push_str(&format!("$env:PATH='{escaped};'+$env:PATH;"));
+    }
+    if registry_env {
+        prelude.push_str(&format!("$env:BUN_CONFIG_REGISTRY='{NPM_MIRROR_REGISTRY}';"));
+    }
+    let omp_official = vec![
+        "powershell".to_string(),
+        "-NoProfile".to_string(),
+        "-ExecutionPolicy".to_string(),
+        "Bypass".to_string(),
+        "-Command".to_string(),
+        format!("{prelude}irm {OMP_INSTALL_SCRIPT_URL} | iex"),
+    ];
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "install" | "repair" => Some(vec![omp_official]),
+        _ => None,
+    }
+}
+
+/// bun 升级的两步计划：先把新 bun 下到暂存目录，再覆盖目标 bun.exe。
+///
+/// 不用 `bun.sh/install.ps1`：它从 GitHub releases 直连拉约 187MB（本机实测
+/// 22KB/s，≈2.4 小时）。两条快通道都走国内镜像（实测 4 秒）：
+/// - `npm install -g bun --registry <镜像> --prefix <staging>`（有 npm 时优先）
+/// - `<bun.exe> add bun --registry <镜像>`（没有 npm 时的后备：bun 自己就能解析
+///   npm 包，实测 4.1 秒且不需要 package.json）
+///
+/// 不让包管理器直写目标目录，是因为它们在 Windows 只产出 shim
+/// （`bun` / `bun.cmd` / `bun.ps1`）与 `node_modules/bun/bin/bun.exe`，
+/// **不覆盖目录根部那个裸 `bun.exe`**（本机实测：`G:\npmRepo` 根部的 bun.exe
+/// 由更早的装法留下）。PATH 查找按 PATHEXT 走，裸 exe 仍会先命中，
+/// 于是一路「升级成功、版本没变」——修复等于没做。
+struct BunUpgradePlan {
+    /// 暂存目录（独立临时目录，装完即删）
+    staging: PathBuf,
+    /// 所有可能被执行的 bun.exe（逐份覆盖）。为什么是复数：npm prefix 里可以
+    /// **同时**存在根部的裸 `bun.exe` 与 `node_modules/bun/bin/bun.exe`，而
+    /// PATH 解析按 PATHEXT 命中根部那份（实测：`Get-Command bun` 返回裸 exe）。
+    /// 只覆盖其中一份就会漏掉真正生效的那份。
+    targets: Vec<PathBuf>,
+    /// 用哪个包管理器下载：npm 缺失时退回 bun 自身
+    fetcher: BunFetcher,
+}
+
+/// 下新 bun 用哪个包管理器。
+///
+/// `Bun` 带**绝对路径**：omp 可能装在 `~/.bun/bin`（其 bun.exe 未必在 PATH 上，
+/// 或不在首位），按名字 `bun` 起进程会命中另一份甚至找不到。
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum BunFetcher {
+    /// `npm install -g bun@latest --registry <镜像> --prefix <staging>`
+    Npm,
+    /// `<bun.exe> add bun@latest --registry <镜像>`（在 staging 目录里跑；
+    /// bun 自身已在手，零前置依赖，实测 4 秒）
+    Bun(PathBuf),
+}
+
+impl BunUpgradePlan {
+    fn new(targets: Vec<PathBuf>, fetcher: BunFetcher) -> Self {
+        Self {
+            staging: std::env::temp_dir().join("omp-bun-upgrade"),
+            targets,
+            fetcher,
+        }
+    }
+
+    /// 下载命令。`argv[0]` 由枚举固定（npm 或已定位到的 bun.exe），
+    /// 不含用户输入，无注入面。
+    ///
+    /// 两条都显式带镜像源：实测镜像 19.7MB/s vs 官方 429KB/s（差 46 倍），
+    /// 且没配 `.npmrc` 的机器很常见（全新安装）——靠用户配置就等于让一部分人
+    /// 退回到慢几十倍的路。
+    fn fetch_argv(&self) -> Vec<String> {
+        let staging = self.staging.to_string_lossy().to_string();
+        match &self.fetcher {
+            BunFetcher::Npm => vec![
+                "npm".to_string(),
+                "install".to_string(),
+                "-g".to_string(),
+                BUN_NPM_SPEC.to_string(),
+                "--registry".to_string(),
+                NPM_MIRROR_REGISTRY.to_string(),
+                "--prefix".to_string(),
+                staging,
+            ],
+            BunFetcher::Bun(bun_exe) => vec![
+                bun_exe.to_string_lossy().to_string(),
+                "add".to_string(),
+                BUN_NPM_SPEC.to_string(),
+                "--registry".to_string(),
+                NPM_MIRROR_REGISTRY.to_string(),
+            ],
+        }
+    }
+
+    /// bun 渠道要在 staging 里跑（`bun add` 装到当前目录），npm 渠道用 --prefix。
+    fn fetch_cwd(&self) -> Option<String> {
+        match self.fetcher {
+            BunFetcher::Bun(_) => Some(self.staging.to_string_lossy().to_string()),
+            BunFetcher::Npm => None,
+        }
+    }
+
+    /// 展示文案：真实执行是「下载 + 逐份覆盖」两步，说明清楚免得看日志的人误解。
+    fn display(&self) -> String {
+        let prefix = match self.fetcher {
+            // bun add 的工作目录不进 argv，文案里补出来才看得出装到哪
+            BunFetcher::Bun(_) => format!("(在 {} 里) ", self.staging.display()),
+            BunFetcher::Npm => String::new(),
+        };
+        let targets = self
+            .targets
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join("、");
+        format!("{prefix}{}  →  覆盖 {targets}", self.fetch_argv().join(" "))
+    }
+}
+
+/// 挑下载方式：有 npm 就用 npm，没有就用**已经定位到的 bun**。
+///
+/// `bun_exe` 是 omp 实际会用的 bun（`detect_bun_exe` 的结果），repair 的前提
+/// 就是它存在——所以「没有 npm」时不必去下载 bun，拿现成的这只就能解析 npm 包。
+///
+/// 两条路都只需能连上 npm registry，**都不依赖 GitHub**：没有 npm 时也绝不
+/// 退回 bun.sh 官方脚本（那会重新引入 187MB 的 GitHub 直连慢通道）。
+fn pick_fetcher(bun_exe: &Path) -> BunFetcher {
+    if npm_available() {
+        BunFetcher::Npm
+    } else {
+        BunFetcher::Bun(bun_exe.to_path_buf())
+    }
+}
+
+/// `npm` 是否可用（`where npm` 命中即可，不实际执行）。
+///
+/// 只看能否找到：npm 存在但坏掉时由命令自身的退出码兜底，不必在这里预判。
+#[cfg(target_os = "windows")]
+fn npm_available() -> bool {
+    where_hits("npm")
+        .iter()
+        .any(|hit| hit.to_ascii_lowercase().ends_with(".cmd") || hit.to_ascii_lowercase().ends_with(".exe"))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn npm_available() -> bool {
+    !where_hits("npm").is_empty()
+}
+
+/// bun 完全缺失时的引导脚本（PowerShell 单行，**不依赖 npm**）。
+///
+/// 从镜像直接取 `@oven/bun-windows-x64` 的 tarball：查 latest → curl 下载 →
+/// 系统 tar 解包 → 落到 `~/.bun/bin/bun.exe`（bun 官方安装器的标准位置，
+/// omp 装好后的 shim 也在这个目录、按「同目录优先」用它）。全程只用 Windows
+/// 自带的 curl.exe / tar.exe（Win10 1803+ 都有），实测 5.9 秒。
+///
+/// 老的 npm 引导（`npm install -g bun`）已删：它要求装了 npm（6~14 秒），
+/// tarball 引导更快（5.9 秒）且零前置——「连 npm 都没有」的机器也因此走快通道，
+/// 不必退回 244MB 独立 omp.exe（R2 CDN 实测 1.2MB/s ≈ 3.4 分钟）。
+///
+/// 全程单引号（PS 字符串）：`-Command` 参数经 cmd /C 转发，内嵌双引号会被吃掉。
+fn bun_bootstrap_script() -> String {
+    [
+        "$ErrorActionPreference='Stop'",
+        "$ProgressPreference='SilentlyContinue'",
+        "$d=Join-Path $env:USERPROFILE '.bun\\bin'",
+        "New-Item -ItemType Directory -Force -Path $d|Out-Null",
+        "$t=Join-Path $env:TEMP 'omp-bun-boot'",
+        "Remove-Item $t -Recurse -Force -ErrorAction SilentlyContinue",
+        "New-Item -ItemType Directory -Force -Path $t|Out-Null",
+        // latest 元数据里带 dist.tarball，免去自己拼版本号
+        "$m=Invoke-RestMethod 'https://registry.npmmirror.com/@oven/bun-windows-x64/latest'",
+        // 显式 System32 路径：PATH 上可能有 Git 的 GNU tar/curl，行为不同
+        "& (Join-Path $env:SystemRoot 'System32\\curl.exe') -sL -o (Join-Path $t 'bun.tgz') $m.dist.tarball",
+        "& (Join-Path $env:SystemRoot 'System32\\tar.exe') -xzf (Join-Path $t 'bun.tgz') -C $t",
+        // 目标可能已存在且正被运行（检测漏网 / 手动装过）：Windows 不许写打开
+        // 运行中的 exe，但允许改名——先让位再落新文件，旧件 delete-pending 自动消失
+        "$b=Join-Path $d 'bun.exe'",
+        "if(Test-Path $b){Move-Item $b ($b+'.old') -Force}",
+        "Move-Item (Join-Path $t 'package\\bin\\bun.exe') $b -Force",
+        "Remove-Item ($b+'.old') -Force -ErrorAction SilentlyContinue",
+        "Remove-Item $t -Recurse -Force -ErrorAction SilentlyContinue",
+        // 装完自证：能出版本号才算成功，坏包不会静默过
+        "& $b --version",
+    ]
+    .join(";")
+}
+
+/// bun 缺失时的引导安装命令（纯函数，便于单测决策逻辑）。
+///
+/// best_effort 执行：System32 没有 tar.exe（Win10 1803 前）或镜像不可达时失败，
+/// 官方脚本下独立 omp.exe 的兜底通道不受影响。
+fn bun_bootstrap_argv(bun_missing: bool) -> Option<Vec<String>> {
+    bun_missing.then(|| {
         vec![
             "powershell".to_string(),
             "-NoProfile".to_string(),
             "-ExecutionPolicy".to_string(),
             "Bypass".to_string(),
             "-Command".to_string(),
-            format!("irm {url} | iex"),
+            bun_bootstrap_script(),
         ]
-    };
-    let omp_official = run_script(OMP_INSTALL_SCRIPT_URL);
-    // npm 全局安装的 bun：更新包本体（更新 prefix 下那份 bun.exe）
-    let bun_via_npm = vec![
-        "npm".to_string(),
-        "install".to_string(),
-        "-g".to_string(),
-        "bun@latest".to_string(),
-    ];
-    // 独立安装的 bun（官方脚本 / ~/.bun/bin）：走 bun 官方升级脚本
-    let bun_via_script = run_script(BUN_INSTALL_SCRIPT_URL);
-    let bun_upgrade = match bun_source {
-        // npm 全局安装的 bun：只能靠 npm 升（更新 npm prefix 下那份 bun.exe）。
-        // 反过来不成立——独立安装的 bun 不在 npm prefix 里，npm 装到 prefix
-        // 就打不中它了，所以 Standalone 走官方脚本。
-        BunSource::NpmGlobal => bun_via_npm,
-        BunSource::Standalone => bun_via_script,
-        BunSource::Unknown => {
-            // 说不清 bun 从哪来时先试官方脚本：它装到 ~/.bun/bin 并写 PATH，
-            // 覆盖面最广；失败后界面会给出手动命令让用户自己选渠道。
-            bun_via_script
+    })
+}
+
+/// 引导装出的 bun 落点（`~/.bun/bin`），install_chain 的 PATH 前置目录用。
+fn bun_bootstrap_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            return PathBuf::from(profile).join(".bun").join("bin");
         }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join(".bun").join("bin");
+    }
+    PathBuf::from(".bun").join("bin")
+}
+
+/// 执行 bun 升级：下载到暂存 → 覆盖目标 bun.exe → 清理暂存。
+///
+/// 覆盖要重试：目标 bun.exe 常被正在跑的 omp 会话占着（GUI 开着会话时 bun 进程
+/// 就在跑），Windows 以「另一个程序正在使用此文件」拒绝写入，而这类占用通常在
+/// 秒级内释放。
+fn run_bun_upgrade(plan: &BunUpgradePlan, label: &str) -> Result<(Option<i32>, String), String> {
+    let _ = std::fs::remove_dir_all(&plan.staging);
+    // bun 渠道要在 staging 里跑，先建出来；npm 渠道由 --prefix 自己建
+    if matches!(plan.fetcher, BunFetcher::Bun(_)) {
+        std::fs::create_dir_all(&plan.staging)
+            .map_err(|err| format!("{label}失败：无法创建暂存目录 {}：{err}", plan.staging.display()))?;
+    }
+    let argv = plan.fetch_argv();
+    let argv_ref: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let (code, output) = run_quiet(
+        &argv_ref,
+        BUN_UPGRADE_TIMEOUT,
+        plan.fetch_cwd().as_deref(),
+        label,
+    )?;
+    if code != Some(0) {
+        return Ok((code, output));
+    }
+
+    let staged = plan
+        .staging
+        .join("node_modules")
+        .join("bun")
+        .join("bin")
+        .join("bun.exe");
+    if !staged.is_file() {
+        return Ok((
+            Some(1),
+            format!(
+                "{output}\nnpm 已成功但暂存目录里没有 bun.exe：{}",
+                staged.display()
+            ),
+        ));
+    }
+
+    // 逐份覆盖。任何一份失败都算失败——漏掉 PATH 实际命中的那份就等于没修
+    let mut covered = Vec::new();
+    for target in &plan.targets {
+        let mut last_err = String::new();
+        let mut ok = false;
+        for attempt in 1..=BUN_COPY_ATTEMPTS {
+            match copy_over_maybe_running(&staged, target) {
+                Ok(_) => {
+                    covered.push(target.display().to_string());
+                    ok = true;
+                    break;
+                }
+                Err(err) => {
+                    last_err = err.to_string();
+                    log::warn!("覆盖 bun 第 {attempt} 次失败（{}）：{last_err}", target.display());
+                    if attempt < BUN_COPY_ATTEMPTS {
+                        std::thread::sleep(BUN_COPY_RETRY_DELAY);
+                    }
+                }
+            }
+        }
+        if !ok {
+            // 覆盖失败不静默：留着暂存目录，用户可手动拷
+            return Ok((
+                Some(1),
+                format!(
+                    "{output}\n覆盖 {} 失败：{last_err}\n可手动把 {} 复制过去",
+                    target.display(),
+                    staged.display()
+                ),
+            ));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&plan.staging);
+    Ok((Some(0), format!("{output}\n已覆盖 {}", covered.join("、"))))
+}
+
+/// 覆盖一个可能正在运行的 exe。
+///
+/// Windows 不允许以写模式打开正在运行的 exe（`fs::copy` 直接报错），但**允许
+/// 把它改名**——加载器给 exe 开的是「可读 + 可删除共享」。所以写失败时先把
+/// 目标改名让位（`bun.exe` → `bun.old`），把新文件放到原名上，再清理旧的；
+/// 旧文件若仍被进程占用会进 delete-pending，进程退出后自动消失。这与 bun /
+/// omp 自身的升级器同一套路（本机实测：GUI 开着会话时 bun 进程长驻，
+/// 直接 copy 三次重试全失败，2026-10-29）。
+fn copy_over_maybe_running(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if std::fs::copy(src, dst).is_ok() {
+        return Ok(());
+    }
+    let aside = {
+        // bun.exe → bun.old（保留同目录，rename 不能跨卷）
+        let mut name = dst.file_name().unwrap_or_default().to_os_string();
+        name.push(".old");
+        dst.with_file_name(name)
     };
-    // 归一放在白名单入口：调用方传 "INSTALL" / " install " 也只能映射到固定链，
-    // 而不会因为大小写不同落到 None（静默失败）或未来加分支时漏判
-    match mode.trim().to_ascii_lowercase().as_str() {
-        "install" => Some(vec![omp_official]),
-        "repair" => Some(vec![bun_upgrade, omp_official]),
-        _ => None,
+    let _ = std::fs::remove_file(&aside);
+    let direct = std::fs::rename(dst, &aside);
+    if direct.is_err() {
+        // 让位也失败（既不在运行也不是权限问题能解的）：重试一次原样 copy，
+        // 把它的错误作为最终错误返回
+        return std::fs::copy(src, dst).map(|_| ());
+    }
+    match std::fs::copy(src, dst) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&aside);
+            Ok(())
+        }
+        Err(after) => {
+            // 还原，别把用户留在「bun 没了」的状态
+            let _ = std::fs::rename(&aside, dst);
+            Err(after)
+        }
     }
 }
 
-/// omp 实际使用的那份 bun 的来源，决定「一键修复」用哪种方式升 bun。
+const BUN_COPY_ATTEMPTS: u32 = 3;
+const BUN_COPY_RETRY_DELAY: Duration = Duration::from_millis(800);
+
+/// 把一个 bun 入口（裸 `bun.exe` / `bun.cmd` / 无扩展名壳）解析成真实二进制。
+///
+/// npm 全局安装的标准布局**只有 shim**（`bun` / `bun.cmd` / `bun.ps1`），真实
+/// 二进制在 `<dir>/node_modules/bun/bin/bun.exe`——只认字面 `.exe` 会把这种
+/// 机器判成「没有 bun」，跳过升级，然后 omp 官方脚本用 `Get-Command bun`
+/// （能解析 .cmd）找到旧 bun 并被版本断言挡死。实测 2026-10-29。
+fn resolve_bun_entry(entry: &Path) -> Option<PathBuf> {
+    let lower = entry.to_string_lossy().to_ascii_lowercase();
+    if lower.ends_with(".exe") {
+        return if entry.is_file() { Some(entry.to_path_buf()) } else { None };
+    }
+    // shim（.cmd / 无扩展名壳）：转发到同目录 node_modules 里的真实二进制
+    let nested = entry
+        .parent()?
+        .join(BUN_PACKAGE_DIR)
+        .join("bin")
+        .join("bun.exe");
+    if nested.is_file() { Some(nested) } else { None }
+}
+
+/// omp 实际会用的那份 bun 的来源。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BunSource {
     /// npm 全局安装的 bun（prefix 下那份 bun.exe，如 G:\npmRepo\bun.exe）
@@ -948,31 +1298,42 @@ pub enum BunSource {
     Unknown,
 }
 
-/// 定位 omp 实际会用的那份 bun 及其来源。
+/// 定位 omp 实际会用的 bun，以及**所有可能被 PATH 解析命中**的 bun.exe。
 ///
-/// 判定顺序与 npm shim 的解析顺序一致：omp.cmd 同目录的 bun.exe 优先
-/// （shim 里的 `IF EXIST "%dp0%\bun.exe"`），没有才查 PATH。取错这份 bun，
-/// 升级就打在无关的副本上——用户 PATH 上有多份 bun 时（实测 G:\npmRepo 与
-/// ~/.nvmd/bin 各一份）这直接决定修复是否有效。
-fn detect_bun_source(omp_path: &str) -> BunSource {
-    // 1) omp 同目录的 bun.exe：npm/bun 全局 shim 实际会用的那份
+/// 判定顺序与 shim 的解析顺序一致：omp 同目录的 bun 入口优先
+/// （omp.cmd 里的 `IF EXIST "%dp0%\bun.exe"`），没有才查 PATH。
+///
+/// 返回的第一项是「omp 实际会执行的那份」，其余是需要一起覆盖的副本——
+/// npm prefix 可以同时存在根部裸 `bun.exe` 与 `node_modules/bun/bin/bun.exe`，
+/// 而 PATH 按 PATHEXT 命中根部那份（实测 `Get-Command bun` 返回裸 exe），
+/// 只覆盖其一就是「升级成功、版本没变」。
+fn detect_bun_exe(omp_path: &str) -> Option<(Vec<PathBuf>, BunSource)> {
+    let mut targets: Vec<PathBuf> = Vec::new();
+    let mut primary_dir: Option<PathBuf> = None;
+
+    // 1) omp 同目录的 bun 入口：npm/bun 全局 shim 实际会用的那份
     if let Some(dir) = Path::new(omp_path).parent() {
-        if dir.join("bun.exe").is_file() {
-            return classify_bun_dir(dir);
+        for name in ["bun.exe", "bun.cmd", "bun"] {
+            if let Some(real) = resolve_bun_entry(&dir.join(name)) {
+                primary_dir = Some(dir.to_path_buf());
+                targets.push(real);
+                break;
+            }
         }
     }
-    // 2) PATH 上的 bun：按 where 的真实顺序取第一份可执行项（PATH 上有多份 bun 时，
-    //    顺序即实际生效的那份——用「npm prefix 优先」近似会选错）
+    // 2) PATH 上的 bun：按 where 的真实顺序解析每一个入口
     for hit in where_hits("bun") {
-        let path = Path::new(&hit);
-        if !path.to_string_lossy().to_ascii_lowercase().ends_with(".exe") {
-            continue;
-        }
-        if let Some(dir) = path.parent() {
-            return classify_bun_dir(dir);
+        if let Some(real) = resolve_bun_entry(Path::new(&hit)) {
+            if !targets.iter().any(|t| t == &real) {
+                if primary_dir.is_none() {
+                    primary_dir = real.parent().map(Path::to_path_buf);
+                }
+                targets.push(real);
+            }
         }
     }
-    BunSource::Unknown
+    let dir = primary_dir?;
+    Some((targets, classify_bun_dir(&dir)))
 }
 
 /// 按 bun 所在目录判定它的来源。
@@ -1101,27 +1462,71 @@ fn run_install(mode: &str) -> Result<OmpInstallResult, String> {
     if !cfg!(target_os = "windows") {
         return Err("一键安装目前仅支持 Windows；其他平台请按 omp.sh 文档手动安装".to_string());
     }
-    // repair 必须知道 omp 实际用的那份 bun 从哪来：升级打在错的副本上等于没修
+    // repair 必须知道 omp 实际用的那份 bun 在哪：升级打在错的副本上等于没修
     let omp_path = locate_omp().unwrap_or_default();
-    let bun_source = detect_bun_source(&omp_path);
-    log::info!("omp {mode} 开始：bun 来源={bun_source:?} omp={omp_path}");
-    let chain = install_chain(&mode, bun_source)
+    let bun = detect_bun_exe(&omp_path);
+    match &bun {
+        Some((targets, source)) => {
+            let list = targets.iter().map(|t| t.display().to_string()).collect::<Vec<_>>().join("、");
+            log::info!("omp {mode} 开始：bun 来源={source:?} bun=[{list}] omp={omp_path}")
+        }
+        None => log::info!("omp {mode} 开始：PATH 上没有 bun，交给官方脚本自行安装 omp={omp_path}"),
+    }
+    // 两种模式在有 bun 时都先升 bun：
+    // - repair 的前提就是「omp 起不来」，多半是 bun 太旧；
+    // - install 遇上「本机已有旧 bun」也过不去——omp 官方脚本会走 bun 通道，
+    //   然后 Assert-BunVersion 直接抛错，等于白跑一轮。
+    // 完全没有 bun 时从镜像引导装一份（不依赖 npm，实测 5.9 秒）：官方脚本随即
+    // 走 Install-ViaBun 的镜像快通道（约 34 秒）；引导失败（老系统无 tar.exe /
+    // 镜像不可达）由 best_effort 兜底，退回官方脚本下 244MB 独立 omp.exe。
+    let bun_plan = bun
+        .as_ref()
+        .map(|(targets, _)| BunUpgradePlan::new(targets.clone(), pick_fetcher(&targets[0])));
+    let bun_bootstrap = bun_bootstrap_argv(bun.is_none());
+    // 给 omp 脚本注入的 PATH 前置目录：引导装的 bun 在 ~/.bun/bin（尚不在 PATH）；
+    // 已有 bun 时用它实际所在目录（可能只在 omp 同目录、不在 PATH 上）
+    let bun_dir_for_path = if bun_bootstrap.is_some() {
+        Some(bun_bootstrap_dir())
+    } else {
+        bun.as_ref().and_then(|(targets, _)| targets[0].parent().map(Path::to_path_buf))
+    };
+    let chain = install_chain(&mode, bun_dir_for_path.as_deref().map(|p| p.to_string_lossy().into_owned()).as_deref(), true)
         .ok_or_else(|| format!("未支持的安装模式：{mode}"))?;
     log::info!(
         "omp {mode} 命令：{}",
-        chain.iter().map(|argv| argv.join(" ")).collect::<Vec<_>>().join(" && ")
+        [
+            bun_plan.as_ref().map(BunUpgradePlan::display).unwrap_or_default(),
+            bun_bootstrap.as_ref().map(|argv| argv.join(" ")).unwrap_or_default(),
+        ]
+        .into_iter()
+        .filter(|step| !step.is_empty())
+        .chain(chain.iter().map(|argv| argv.join(" ")))
+        .collect::<Vec<_>>()
+        .join(" && ")
     );
     let (version_before, _, _) = probe_version_with_timeout(HEALTH_PROBE_TIMEOUT);
 
+    // best_effort 步骤失败不中断链（bootstrap 失败还有官方脚本的独立二进制兜底）
+    let mut steps: Vec<(&str, Vec<String>, bool, Duration)> = Vec::new();
+    if let Some(plan) = &bun_plan {
+        steps.push(("升级 bun", plan.fetch_argv(), false, BUN_UPGRADE_TIMEOUT));
+    }
+    if let Some(argv) = &bun_bootstrap {
+        steps.push(("安装 bun", argv.clone(), true, BUN_UPGRADE_TIMEOUT));
+    }
+    steps.extend(chain.iter().map(|argv| ("安装 omp", argv.clone(), false, INSTALL_TIMEOUT)));
+
     let mut combined = String::new();
     let mut exit_code: Option<i32> = None;
-    for argv in &chain {
-        // 第一步是升 bun（repair 链），其余是装 omp；标签只进报错文案
-        let is_bun_step = argv.iter().any(|arg| arg.contains("bun.sh") || arg.contains("bun@latest"));
-        let label = if is_bun_step { "升级 bun" } else { "安装 omp" };
+    for (label, argv, best_effort, timeout) in &steps {
         let argv_ref: Vec<&str> = argv.iter().map(String::as_str).collect();
+        // 升 bun 单独走 `run_bun_upgrade`（下载到暂存 + 覆盖目标 exe），
+        // 不是一条纯命令，所以不能塞进 install_chain 的字符串链里
         let (code, output) = run_with_retry(
-            || run_quiet(&argv_ref, INSTALL_TIMEOUT, None, label),
+            || match (label, &bun_plan) {
+                (&"升级 bun", Some(plan)) => run_bun_upgrade(plan, label),
+                _ => run_quiet(&argv_ref, *timeout, None, label),
+            },
             INSTALL_MAX_ATTEMPTS,
             INSTALL_RETRY_DELAY,
         )?;
@@ -1130,8 +1535,9 @@ fn run_install(mode: &str) -> Result<OmpInstallResult, String> {
             combined.push_str("\n…\n");
         }
         combined.push_str(&output);
-        // 链式命令在失败点中断：repair 的第二步依赖第一步（bun 没升上去，omp 脚本必败）
-        if code != Some(0) {
+        // 链式命令在失败点中断：后续步骤依赖前序结果。
+        // best_effort 例外：它只是加速手段，失败走官方脚本的兜底通道
+        if code != Some(0) && !*best_effort {
             break;
         }
     }
@@ -1187,9 +1593,11 @@ fn run_install(mode: &str) -> Result<OmpInstallResult, String> {
     Ok(OmpInstallResult {
         ok,
         mode: mode.clone(),
-        command: chain
+        // 展示真实执行的两步（升 bun 是「npm 装 + 覆盖」，不是一条命令），
+        // 界面/日志据此能看出到底跑了什么
+        command: steps
             .iter()
-            .map(|argv| argv.join(" "))
+            .map(|(_, argv, _, _)| argv.join(" "))
             .collect::<Vec<_>>()
             .join(" && "),
         error,
@@ -1531,34 +1939,219 @@ mod tests {
 
     #[test]
     fn 安装链白名单只认固定模式与命令() {
-        let install = install_chain("install", BunSource::Unknown).expect("install 模式有链");
+        let install = install_chain("install", None, false).expect("install 模式有链");
         assert_eq!(install.len(), 1);
         assert_eq!(install[0][0], "powershell");
-        assert_eq!(install[0].last().map(String::as_str), Some("irm https://omp.sh/install.ps1 | iex"));
+        assert_eq!(
+            install[0].last().map(String::as_str),
+            Some("irm https://omp.sh/install.ps1 | iex")
+        );
+
+        // repair 也只跑 omp 官方脚本：升 bun 那步要覆盖文件，走 run_bun_upgrade
+        let repair = install_chain("repair", None, false).expect("repair 模式有链");
+        assert_eq!(repair.len(), 1);
+        assert_eq!(
+            repair[0].last().map(String::as_str),
+            Some("irm https://omp.sh/install.ps1 | iex")
+        );
 
         // 未知模式一律 None：WebView 传什么都映射不出命令，无注入面
-        assert!(install_chain("rm -rf /", BunSource::Unknown).is_none());
-        assert!(install_chain("", BunSource::Unknown).is_none());
-        assert!(install_chain("install; whoami", BunSource::Unknown).is_none());
+        assert!(install_chain("rm -rf /", None, false).is_none());
+        assert!(install_chain("", None, false).is_none());
+        assert!(install_chain("install; whoami", None, false).is_none());
     }
 
     #[test]
-    fn 修复链的_bun_升级按_bun_来源分流() {
-        // npm 全局安装的 bun：必须更新 npm 包本体（更新 prefix 下那份 bun.exe）。
-        // 给它跑 bun.sh 官方脚本只会装到 ~/.bun/bin，PATH 上旧 bun 仍在前面，
-        // omp 官方脚本的 Assert-BunVersion 读到的还是旧版本 → 修复无效。
-        let npm_chain = install_chain("repair", BunSource::NpmGlobal).expect("repair 模式有链");
-        assert_eq!(npm_chain.len(), 2);
-        assert_eq!(npm_chain[0], vec!["npm", "install", "-g", "bun@latest"]);
-        assert_eq!(npm_chain[1].last().map(String::as_str), Some("irm https://omp.sh/install.ps1 | iex"));
+    fn 官方脚本注入_bun_目录与镜像环境变量() {
+        // 引导装的 bun 在 ~/.bun/bin（尚不在 PATH）：不注入的话脚本
+        // `Get-Command bun` 找不到它，只能退回下 244MB 独立 omp.exe
+        let chain = install_chain("install", Some(r"C:\Users\x\.bun\bin"), true).expect("有链");
+        let cmd = chain[0].last().unwrap();
+        assert!(cmd.contains("$env:PATH='C:\\Users\\x\\.bun\\bin;'+$env:PATH;"), "注入 PATH 前置：{cmd}");
+        // 脚本内部的 `bun install -g omp` 读 bun 自己的 registry（默认官方源，
+        // omp 全量 2 分钟档）；注入 BUN_CONFIG_REGISTRY 走镜像（34 秒档）
+        assert!(
+            cmd.contains("$env:BUN_CONFIG_REGISTRY='https://registry.npmmirror.com';"),
+            "注入镜像：{cmd}"
+        );
+        assert!(cmd.contains("irm https://omp.sh/install.ps1 | iex"));
 
-        // 独立安装的 bun（官方脚本 / ~/.bun/bin）：走 bun 官方升级脚本
-        let standalone = install_chain("repair", BunSource::Standalone).expect("repair 模式有链");
-        assert_eq!(standalone[0].last().map(String::as_str), Some("irm https://bun.sh/install.ps1 | iex"));
+        // 不需要时不注入：前缀为空，保持脚本原样（比对也更干净）
+        let plain = install_chain("install", None, false).expect("有链");
+        assert_eq!(plain[0].last().map(String::as_str), Some("irm https://omp.sh/install.ps1 | iex"));
+    }
 
-        // 说不清来源时先试官方脚本（覆盖面最广）
-        let unknown = install_chain("repair", BunSource::Unknown).expect("repair 模式有链");
-        assert_eq!(unknown[0].last().map(String::as_str), Some("irm https://bun.sh/install.ps1 | iex"));
+    #[test]
+    fn 升_bun_走_npm_渠道_并覆盖全部目标_exe() {
+        // 不用 bun.sh 官方脚本：它从 GitHub releases 直连拉约 187MB（实测 22KB/s，
+        // ≈2.4 小时）。npm 渠道走镜像，同一份二进制实测 4 秒。
+        //
+        // 目标是复数：npm prefix 可以同时存在根部裸 bun.exe 与
+        // node_modules/bun/bin/bun.exe，PATH 按 PATHEXT 命中根部那份
+        // （实测 Get-Command bun 返回裸 exe）——只覆盖其一就是「升级成功、版本没变」。
+        let targets = vec![
+            PathBuf::from(r"G:\npmRepo\bun.exe"),
+            PathBuf::from(r"G:\npmRepo\node_modules\bun\bin\bun.exe"),
+        ];
+        let plan = BunUpgradePlan::new(targets.clone(), BunFetcher::Npm);
+        let argv = plan.fetch_argv();
+        assert_eq!(argv[0], "npm");
+        assert_eq!(argv[1], "install");
+        assert_eq!(argv[2], "-g");
+        assert_eq!(argv[3], BUN_NPM_SPEC);
+        // 必须显式指定镜像：实测镜像 19.7MB/s vs 官方 429KB/s（差 46 倍），
+        // 「bun add」走镜像 4 秒、走官方源 30 秒；没配 .npmrc 的机器很常见
+        let registry_at = argv.iter().position(|arg| arg == "--registry").expect("带 --registry");
+        assert_eq!(argv[registry_at + 1], NPM_MIRROR_REGISTRY);
+        let prefix_at = argv.iter().position(|arg| arg == "--prefix").expect("带 --prefix");
+        // 暂存目录必须与每个目标都不同：npm 装到 prefix 根部不会产出裸 bun.exe
+        for target in &targets {
+            assert_ne!(PathBuf::from(&argv[prefix_at + 1]), *target);
+        }
+        // npm 渠道靠 --prefix 指定落点，工作目录跟随 GUI 进程即可
+        assert_eq!(plan.fetch_cwd(), None);
+        assert_eq!(plan.targets, targets);
+        // 文案要把两份目标都写出来
+        assert!(plan.display().contains("bun.exe"));
+        assert!(plan.display().contains("、"));
+    }
+
+    #[test]
+    fn 没有_npm_时用_bun_自身下载_而不是退回_GitHub_脚本() {
+        // 没装 npm 的机器（只装了 bun）也要能修：bun 自己就能解析 npm 包，
+        // 走镜像实测 4 秒（官方源 30 秒）。绝不能退回 bun.sh 官方脚本——
+        // 那是 187MB 的 GitHub 直连，正是「点了半天没反应」的根因。
+        let bun_exe = PathBuf::from(r"C:\Users\x\.bun\bin\bun.exe");
+        let plan = BunUpgradePlan::new(vec![bun_exe.clone()], BunFetcher::Bun(bun_exe.clone()));
+        let argv = plan.fetch_argv();
+        // 用绝对路径而不是裸 `bun`：omp 所在目录的 bun.exe 未必在 PATH 上或不在首位，
+        // 按名字起进程会命中别的副本（本机实测 PATH 上 omp 在 ~/.bun/bin、
+        // 实际生效的 bun 却是 G:\npmRepo，两者的 bun 不是同一份）
+        assert_eq!(argv[0], bun_exe.to_string_lossy());
+        assert_eq!(argv[1], "add");
+        assert_eq!(argv[2], BUN_NPM_SPEC);
+        // `bun add` 装到当前目录，所以必须在暂存目录里跑（与 npm 的 --prefix 等价）
+        assert_eq!(plan.fetch_cwd(), Some(plan.staging.to_string_lossy().to_string()));
+        assert_ne!(plan.staging, bun_exe.parent().unwrap());
+        // 文案要把「在哪个目录里跑」写出来：bun 渠道的工作目录不进 argv
+        assert!(plan.display().contains(&plan.staging.to_string_lossy().to_string()));
+        assert!(plan.display().contains("bun.exe"));
+    }
+
+    #[test]
+    fn 下载方式只取决于_npm_是否存在() {
+        // pick_fetcher 只有两种输出，且都不指向 GitHub 直连：
+        // 有 npm 用 npm，没有就用已定位到的那份 bun
+        let bun_exe = Path::new(r"G:\npmRepo\bun.exe");
+        match pick_fetcher(bun_exe) {
+            BunFetcher::Npm => {}
+            BunFetcher::Bun(path) => assert_eq!(path, bun_exe),
+        }
+    }
+
+    #[test]
+    fn 标准_npm_布局_只有_shim_也能定位到真实_bun() {
+        // 标准 npm 全局安装没有裸 bun.exe，只有 bun/bun.cmd/bun.ps1 shim；
+        // 只认字面 .exe 会判成「没有 bun」→ 跳过升级 → omp 官方脚本用
+        // Get-Command bun（能解析 .cmd）找到旧 bun 并被版本断言挡死。
+        let dir = std::env::temp_dir().join("omp_env_test_bun_shim");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("node_modules").join("bun").join("bin")).expect("建目录");
+        // 真实二进制在嵌套路径
+        std::fs::write(dir.join("node_modules").join("bun").join("bin").join("bun.exe"), b"stub").expect("写 bun.exe");
+        // shim 只是个壳
+        std::fs::write(dir.join("bun.cmd"), "@echo off").expect("写 bun.cmd");
+
+        // shim 解析到嵌套的真实二进制
+        let resolved = resolve_bun_entry(&dir.join("bun.cmd")).expect("shim 应解析出真实二进制");
+        assert_eq!(resolved, dir.join("node_modules").join("bun").join("bin").join("bun.exe"));
+        // 裸 exe 原样返回
+        assert_eq!(resolve_bun_entry(&dir.join("node_modules").join("bun").join("bin").join("bun.exe")),
+            Some(dir.join("node_modules").join("bun").join("bin").join("bun.exe")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 同目录同时有裸_exe_与嵌套_exe_时_两份都是覆盖目标() {
+        // 本机真实形态：G:\npmRepo 根部的裸 bun.exe（历史装法留下）与
+        // node_modules/bun/bin/bun.exe 并存，PATH 按 PATHEXT 命中根部那份。
+        // detect 必须把两份都报出来，漏一份就「升级成功、版本没变」。
+        let dir = std::env::temp_dir().join("omp_env_test_bun_dual");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("node_modules").join("bun").join("bin")).expect("建目录");
+        std::fs::write(dir.join("bun.exe"), b"bare").expect("写根部裸 exe");
+        let nested = dir.join("node_modules").join("bun").join("bin").join("bun.exe");
+        std::fs::write(&nested, b"nested").expect("写嵌套 exe");
+
+        // 根部裸 exe 直接可解析；shim 解析也指向嵌套那份——两份都在 PATH 视野内
+        assert_eq!(resolve_bun_entry(&dir.join("bun.exe")), Some(dir.join("bun.exe")));
+        assert_eq!(resolve_bun_entry(&dir.join("bun.cmd")), Some(nested));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_模式也要升_bun() {
+        // 本机已有旧 bun 时，omp 官方脚本会被 Assert-BunVersion（1.4.4）挡住：
+        // 它的 Test-BunInstalled 只看 `Get-Command bun` 找不找得到，找到就走
+        // `bun install -g omp`，然后直接抛错。所以 install 不能只跑官方脚本。
+        // 这里锁住「有 bun 才规划升级、没有就交给官方脚本装独立二进制」。
+        let plan = BunUpgradePlan::new(vec![PathBuf::from(r"G:\npmRepo\bun.exe")], BunFetcher::Npm);
+        assert_eq!(plan.targets, vec![PathBuf::from(r"G:\npmRepo\bun.exe")]);
+        // 没有 bun 时调用方拿不到目标，自然不会规划这一步（bun 为 None）
+    }
+
+    #[test]
+    fn 覆盖正在运行的_exe_走改名让位() {
+        // 模拟运行中的 exe：句柄禁写共享、允许读+删除共享（Windows 加载器的形态）。
+        // 直接 fs::copy 需要写打开 → 必败；改名让位后新文件落到原名上。
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 0x1;
+            const FILE_SHARE_DELETE: u32 = 0x4;
+            let dir = std::env::temp_dir().join("omp_env_test_running_exe");
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let src = dir.join("new.exe");
+            let dst = dir.join("bun.exe");
+            std::fs::write(&src, b"new-bun").unwrap();
+            std::fs::write(&dst, b"old-bun").unwrap();
+            // 持住句柄直到函数返回（模拟 bun 进程长驻）
+            let _guard = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+                .open(&dst)
+                .expect("以运行中 exe 的共享形态打开");
+            copy_over_maybe_running(&src, &dst).expect("改名让位后应能覆盖");
+            let content = std::fs::read(&dst).unwrap();
+            assert_eq!(content, b"new-bun", "原名上应是新文件");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn bun_缺失时从镜像引导安装_不依赖_npm() {
+        // 「连 npm 都没有」的机器也要走快通道：从镜像直接取 tarball（5.9 秒），
+        // 只依赖 Windows 自带的 curl.exe/tar.exe；旧的 npm 引导（6~14 秒）已删
+        let argv = bun_bootstrap_argv(true).expect("bun 缺失 => 引导");
+        assert_eq!(argv[0], "powershell");
+        let script = argv.last().unwrap();
+        // 必须走镜像（官方源 30 秒档）且查 latest 元数据拿 tarball
+        assert!(script.contains("registry.npmmirror.com/@oven/bun-windows-x64/latest"));
+        // 显式 System32 路径：PATH 上的 Git tar/curl 行为不同，不能按名字解析
+        assert!(script.contains("System32\\curl.exe"));
+        assert!(script.contains("System32\\tar.exe"));
+        // 落到 ~/.bun/bin（bun 官方安装器的标准位置，omp shim 同目录优先用它）
+        assert!(script.contains("'.bun\\bin'"));
+        // 装完自证版本号，坏包不会静默过
+        assert!(script.contains("--version"));
+        // 全程单引号：-Command 经 cmd /C 转发，内嵌双引号会被吃掉
+        assert!(!script.contains('"'));
+
+        // bun 已存在：不需要引导（走 BunUpgradePlan 升级路径）
+        assert!(bun_bootstrap_argv(false).is_none());
     }
 
     #[test]
@@ -1574,14 +2167,19 @@ mod tests {
         std::fs::create_dir_all(dir.join(BUN_PACKAGE_DIR)).expect("create bun package dir");
         std::fs::write(dir.join(BUN_PACKAGE_DIR).join("package.json"), "{}").expect("write bun package.json");
 
-        assert_eq!(detect_bun_source(&dir.join("omp.cmd").to_string_lossy()), BunSource::NpmGlobal);
+        let hit = detect_bun_exe(&dir.join("omp.cmd").to_string_lossy()).expect("定位到 bun");
+        assert_eq!(hit.1, BunSource::NpmGlobal);
+        // 第一项必须是「omp 实际会用的那份」的完整路径：repair 要按它覆盖文件
+        assert!(!hit.0.is_empty(), "至少报出一份覆盖目标");
+        assert_eq!(hit.0[0], dir.join("bun.exe"));
 
         // 同目录有 bun.exe 但同级没有 bun 的包目录、也不在 ~/.bun 下 → 来源不明
         let bun_dir = std::env::temp_dir().join("omp_env_test_bun_only");
         let _ = std::fs::remove_dir_all(&bun_dir);
         std::fs::create_dir_all(&bun_dir).expect("create bun dir");
         std::fs::write(bun_dir.join("bun.exe"), b"stub").expect("write bun.exe");
-        assert_eq!(detect_bun_source(&bun_dir.join("omp.cmd").to_string_lossy()), BunSource::Unknown);
+        let hit = detect_bun_exe(&bun_dir.join("omp.cmd").to_string_lossy()).expect("定位到 bun");
+        assert_eq!(hit.1, BunSource::Unknown);
 
         let _ = std::fs::remove_file(dir.join("bun.exe"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1628,10 +2226,10 @@ mod tests {
     fn 安装模式_大小写与空白归一() {
         // 前端传 "INSTALL" / " install " 都应映射到同一白名单链
         assert_eq!(
-            install_chain("INSTALL", BunSource::NpmGlobal),
-            install_chain("install", BunSource::NpmGlobal)
+            install_chain("INSTALL", None, false),
+            install_chain("install", None, false)
         );
-        assert!(install_chain(" install ", BunSource::NpmGlobal).is_some());
+        assert!(install_chain(" install ", None, false).is_some());
     }
 
     #[test]

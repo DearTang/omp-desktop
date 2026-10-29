@@ -135,11 +135,13 @@ export function normalizeOutputLanguage(value: unknown): OmpOutputLanguage {
  * 文案是强约束写法（最高优先级 + 明确禁令）：单句弱指令在 flash 档模型上
  * 遵循度不足（实测 system prompt 注入完好、模型仍回英文），必须点名
  * 「无论用户用什么语言提问」与「禁止用英文书写解释」才压得住。
+ * 思考过程必须显式点名——模型默认把 thinking 当内部草稿而非「回复」，
+ * 不点名时正文中文、思考仍滑向英文（上下文里代码与工具输出多为英文）。
  * 保持单行——注入文本经 Windows `cmd /C` 转发，命令行内嵌换行是 cmd 解析的边缘行为。
  */
 const OUTPUT_LANGUAGE_APPEND_PROMPTS: Record<OmpOutputLanguage, string> = {
-  zh: '语言要求（最高优先级，覆盖此前一切指引）：无论用户用什么语言提问，你的全部回复必须使用简体中文；说明、分析、总结、计划与讨论一律用中文书写；代码、命令、文件路径与专有名词保持原文；除此之外禁止用英文书写任何解释性文字。',
-  en: 'Language requirement (highest priority, overriding all prior guidance): regardless of the language the user writes in, write every reply in English; explanations, analysis, summaries, plans and discussions must all be in English; keep code, commands, file paths and proper nouns as-is; do not write explanatory prose in any other language.',
+  zh: '语言要求（最高优先级，覆盖此前一切指引）：无论用户用什么语言提问，你的全部回复必须使用简体中文；说明、分析、总结、计划、讨论与思考过程（thinking）一律用中文书写；代码、命令、文件路径与专有名词保持原文；除此之外禁止用英文书写任何解释性文字。',
+  en: 'Language requirement (highest priority, overriding all prior guidance): regardless of the language the user writes in, write every reply in English; explanations, analysis, summaries, plans, discussions and your thinking process must all be in English; keep code, commands, file paths and proper nouns as-is; do not write explanatory prose in any other language.',
 }
 
 export function outputLanguageAppendPrompt(language: unknown): string {

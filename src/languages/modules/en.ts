@@ -1822,7 +1822,7 @@ export default {
     smartPlanHint:
       'Decides by task complexity: complex tasks get an implementation plan first and wait for your confirmation before executing; simple tasks execute directly. The execution mode stays the one selected above and applies to all sessions (plan mode always plans first).',
     outputLangLabel: 'AI response language',
-    outputLangDesc: 'Applies only to AI-generated explanations, analysis, summaries, plans and discussions',
+    outputLangDesc: 'Applies only to AI-generated explanations, analysis, summaries, plans, discussions and thinking',
     outputLangHint:
       'Code, commands, file paths, proper nouns, and raw tool / MCP / Eval output remain unchanged, as does the app interface language. The preference applies when a session starts; changes affect only sessions created or reopened afterward, not a running session.',
     outputLangZh: 'Chinese',
@@ -3048,7 +3048,7 @@ export default {
     installGuideCopy: 'Copy',
     installGuideInstall: 'Install now',
     installGuideRepair: 'Repair now',
-    installGuideRunning: 'Running the official installer; this may take a few minutes (~190MB download). Keep the app open…',
+    installGuideRunning: 'Installing; no action needed. On a slow network it may take a few minutes — keep the app open…',
     installGuideSuccess: 'Installed: omp {version}',
     installGuideRestartHint: 'If sessions still fail to start, restart the app.',
     installGuideFailed: 'Install failed: {error}',

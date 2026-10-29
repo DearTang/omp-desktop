@@ -32,8 +32,10 @@ describe('outputLanguageAppendPrompt（system prompt 注入文案）', () => {
     const en = outputLanguageAppendPrompt('en')
     expect(zh).toContain('中文')
     expect(zh).toContain('代码、命令')
+    expect(zh).toContain('思考过程')
     expect(en).toContain('English')
     expect(en.toLowerCase()).toContain('code, commands')
+    expect(en.toLowerCase()).toContain('thinking')
   })
 
   it('异常语言值归一后仍有文案（不产生空注入）', () => {
