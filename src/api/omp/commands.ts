@@ -26,6 +26,7 @@ import type {
   PluginDoctorCheck,
   PluginListSnapshot,
   PluginMarketplaceSource,
+  PluginUpdateCheck,
   MinimaxCodeAuthStatus,
   MinimaxCodeLoginPoll,
   MinimaxCodeLoginStart,
@@ -714,6 +715,16 @@ export function updatePluginMarketplace(name?: string): Promise<PluginCommandRes
 
 export function pluginDoctor(fix = false): Promise<PluginDoctorCheck[]> {
   return invokeCommand<PluginDoctorCheck[]>('plugin_doctor', { fix })
+}
+
+/**
+ * 检查已装插件是否有新版本（`omp plugin upgrade --dry-run` 的权威结论）。
+ *
+ * 不用「市场清单的 version 字段」自己比对：多数市场的清单里插件条目根本没
+ * 写 version，版本只存在各插件目录的 manifest 里，比对永远为空。
+ */
+export function checkPluginUpdates(): Promise<PluginUpdateCheck> {
+  return invokeCommand<PluginUpdateCheck>('plugin_check_updates')
 }
 
 // ============ 技能安全扫描（严格策略：新装/升级必扫，黑名单禁用） ============

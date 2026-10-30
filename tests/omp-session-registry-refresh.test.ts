@@ -8,6 +8,7 @@ import {
   disposeAllSessions,
   refreshAllSessionModels,
   registerSession,
+  runningSessionCount,
 } from '@/services/omp/session-registry'
 
 interface FakeSession {
@@ -104,5 +105,27 @@ describe('全会话模型刷新', () => {
     expect(maxActive).toBe(alive.length)
     expect(evicted.refreshModels).not.toHaveBeenCalled()
     for (const session of alive) expect(session.refreshModels).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('运行中会话计数（模型配置更新提醒的判定口径）', () => {
+  it('只统计 live 且未退出的会话：exited / 已 dispose / 仅进程退出的不计入', () => {
+    const live = fakeSession('live', async () => undefined)
+    const exited = fakeSession('exited', async () => undefined)
+    exited.session.state.status.exited = true
+    const dead = fakeSession('dead', async () => undefined)
+    dead.session.state.status.exitCode = 1
+    const disposed = fakeSession('disposed', async () => undefined)
+    disposed.raw.isDisposed = true
+    registerSession(live.session)
+    registerSession(exited.session)
+    registerSession(dead.session)
+    registerSession(disposed.session)
+
+    expect(runningSessionCount()).toBe(1)
+  })
+
+  it('空注册表返回 0（没有运行中会话就不弹「需重启」提醒）', () => {
+    expect(runningSessionCount()).toBe(0)
   })
 })

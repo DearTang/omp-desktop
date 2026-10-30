@@ -37,7 +37,11 @@ const SCANNER_SKILL_MD: &str = include_str!("skill_security_scan_skill.md");
 /// 扫描会话给 omp 的 --max-time；进程侧再留 30s 余量
 const SCAN_MODEL_TIMEOUT_SECS: u64 = 300;
 /// 单个扫描会话最多审几个技能目录（目录数上限，与体积上限同时生效）。
-const SCAN_BATCH_SKILLS: usize = 5;
+///
+/// 从 5 降到 3：每批技能数直接决定判定 JSON 的长度，而模型输出有长度上限
+/// （超了就是截断的 JSON，整批报废）。3 个技能的判定 JSON 稳定在几 KB，
+/// 留足余量。
+const SCAN_BATCH_SKILLS: usize = 3;
 /// 单个扫描会话可读的文本字节上限（约 1.2 MB）。
 ///
 /// 只按目录数分批不够：document-skills 的 `claude-api` 一个技能就占 2 MB，
@@ -791,7 +795,13 @@ fn run_scan_session(dirs: &[(String, PathBuf)], model: Option<&str>) -> Result<V
             return Err(format!("扫描会话失败（退出码 {:?}）：{detail}", output.code));
         }
 
-        parse_verdicts(&output.combined)
+        // 只从 stdout 取判定 JSON：stderr 混进来会毁掉解析。
+        // stderr 里固定有 `Warning: MCP server "…" failed to connect`（user 级
+        // mcp.json 总会加载，断连时刷一条），它落在 JSON 之外，会让
+        // `parse_verdicts` 的括号配对区间出错，报错是
+        // `EOF while parsing a list at line 1 column N`（实测
+        // 2026-10-30：document-skills 第 1/8 批就栽在这里，整插件 fail-closed）。
+        parse_verdicts(&output.stdout)
     })();
     let _ = fs::remove_dir_all(&sandbox);
     result
@@ -872,6 +882,8 @@ fn scan_batches(dirs: &[(String, PathBuf)]) -> Vec<Vec<(String, PathBuf)>> {
 ///
 /// 失败语义：任一批失败即整体返回 Err，由调用方 `record_failed_scan` 走
 /// fail-closed。不能「成功的批留下、失败的批跳过」——那等于给未审的技能放行。
+/// 但**先重试该批一次**：单批失败常是偶发（模型输出被截断、额度抖动），
+/// 重跑同一批就能过；直接判整插件 fail-closed 会把 20 个技能一次性隔离。
 fn run_scan_sessions(dirs: &[(String, PathBuf)], model: Option<&str>) -> Result<Vec<SkillVerdict>, String> {
     let batches = scan_batches(dirs);
     let total = batches.len();
@@ -879,11 +891,7 @@ fn run_scan_sessions(dirs: &[(String, PathBuf)], model: Option<&str>) -> Result<
     for (index, batch) in batches.into_iter().enumerate() {
         let names = batch.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(",");
         log::info!("安检批次 {}/{}（{} 个技能）开始：{}", index + 1, total, batch.len(), names);
-        let scanned = run_scan_session(&batch, model)
-            .and_then(|verdicts| {
-                // 对账只针对本批目录：reconcile 要求「模型输出与本批目录一一对应」
-                reconcile_verdicts(&batch, verdicts)
-            })
+        let scanned = scan_batch_with_retry(&batch, model)
             .map_err(|err| format!("第 {}/{} 批（{names}）：{err}", index + 1, total))?;
         // 规则层是纯本地静态检查，按批合并与整体合并等价（每批只碰自己的目录）
         let mut merged = merge_rule_layer(&batch, scanned)
@@ -891,6 +899,34 @@ fn run_scan_sessions(dirs: &[(String, PathBuf)], model: Option<&str>) -> Result<
         outcome.append(&mut merged);
     }
     Ok(outcome)
+}
+
+/// 跑一批的扫描会话，失败时重试一次。
+///
+/// 重试只针对**整批**，不拆批：拆批会让「模型输出与目录一一对应」的对账
+/// 语义变复杂，而实测失败原因（输出截断 / 额度抖动）重跑同批即可恢复。
+fn scan_batch_with_retry(
+    batch: &[(String, PathBuf)],
+    model: Option<&str>,
+) -> Result<Vec<SkillVerdict>, String> {
+    let attempt = || {
+        run_scan_session(batch, model).and_then(|verdicts| {
+            // 对账只针对本批目录：reconcile 要求「模型输出与本批目录一一对应」
+            reconcile_verdicts(batch, verdicts)
+        })
+    };
+    match attempt() {
+        Ok(verdicts) => Ok(verdicts),
+        Err(first) => {
+            log::warn!("安检批次失败，重试一次：{first}");
+            attempt().map_err(|second| {
+                // 两次都失败：把首次原因放前面（首次更可能是真因），重试原因殿后。
+                // 顺序很重要：这串会进 fail_closed_verdicts 的 600 字截断，
+                // 截断从尾部砍——真因放在末尾会在错误串越长时先被砍掉。
+                format!("{first}（重试亦失败：{second}）")
+            })
+        }
+    }
 }
 
 /// 在 ~/.omp/logs 最新若干日志里找含本次沙盒路径的文件，抽最后一条 error 级消息。
@@ -955,24 +991,95 @@ fn read_log_tail(path: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// stdout → 判定数组：剥代码围栏、截取首个 `{` 到末个 `}`、逐字段清洗。
+/// 从 `start`（首个 `{`）起按括号配对截出一个完整 JSON 对象。
+///
+/// 不能用「首个 `{` 到末个 `}`」：模型输出里 JSON 之后若还有任何含 `}` 的
+/// 文字（解释、后续段落），末个 `}` 就不属于 JSON，切出的子串不是合法 JSON。
+/// 括号配对只在**字符串字面量之外**计数，否则 `evidence` 里的 `"}"` 会把
+/// 配对数提前拉平。
+///
+/// 未闭合（模型输出被 maxTokens 截断）时返回可诊断的错误：说明输出多长、
+/// 在哪一列断掉，让用户能看出是「输出被截断」而不是「模型返回了坏 JSON」。
+fn extract_json_object(text: &str, start: usize) -> Result<&str, String> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, byte) in bytes.iter().enumerate().skip(start) {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if *byte == b'\\' {
+                escaped = true;
+            } else if *byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(&text[start..=offset]);
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(format!(
+        "扫描输出的判定 JSON 未闭合（输出共 {} 字符，JSON 从第 {} 字符开始）：多半是模型输出被长度上限截断",
+        text.chars().count(),
+        text[..start].chars().count() + 1
+    ))
+}
+
+/// stdout → 判定数组：剥代码围栏、按括号配对截出 JSON 对象、逐字段清洗。
 /// verdict 不信任模型字段，由 findings 最高严重级重算。
+///
+/// 候选起点是**每一个** `{`，不只是首个：模型常在 JSON 前加一句说明，那句话里
+/// 可能自带成对花括号（`注意：这种 "{x}" 写法……`）。只试首个会切出 `"{x}"`，
+/// 整批判 fail-closed。逐个试、先解析成功者胜。
 fn parse_verdicts(text: &str) -> Result<Vec<SkillVerdict>, String> {
     let cleaned = text.trim().replace("```json", "").replace("```", "");
     let trimmed = cleaned.trim();
-    let start = trimmed
-        .find('{')
-        .ok_or("扫描输出中未找到判定 JSON 对象")?;
-    let end = trimmed
-        .rfind('}')
-        .ok_or("扫描输出中的判定 JSON 对象未闭合")?
-        + 1;
-    let value: JsonValue = serde_json::from_str(&trimmed[start..end])
-        .map_err(|err| format!("扫描输出无法解析为判定 JSON：{err}"))?;
-    let items = value
-        .get("skills")
-        .and_then(JsonValue::as_array)
-        .ok_or("扫描判定 JSON 缺少 skills 数组")?;
+    let mut items: Option<Vec<JsonValue>> = None;
+    let mut parse_error: Option<String> = None;
+    let mut truncation_error: Option<String> = None;
+    for (offset, _) in trimmed.char_indices().filter(|(_, ch)| *ch == '{') {
+        let Ok(json) = extract_json_object(trimmed, offset) else {
+            if truncation_error.is_none() {
+                truncation_error = Some("扫描输出的判定 JSON 未闭合：多半是模型输出被长度上限截断".to_string());
+            }
+            continue;
+        };
+        match serde_json::from_str::<JsonValue>(json) {
+            Ok(parsed) => {
+                // 只认带 skills 数组的候选：内层的单个 verdict 对象也是合法 JSON，
+                // 但它不是判定文档（截断时从内层 `{` 起也能配出一个完整对象）。
+                if let Some(found) = parsed.get("skills").and_then(JsonValue::as_array) {
+                    items = Some(found.clone());
+                    break;
+                }
+            }
+            Err(err) => {
+                if parse_error.is_none() {
+                    parse_error = Some(format!("扫描输出无法解析为判定 JSON：{err}"));
+                }
+            }
+        }
+    }
+    let items = match items {
+        Some(items) => items,
+        None => {
+            // 截断优先：它说的是「模型输出被长度上限砍了」，比「给了坏 JSON」更常见，
+            // 也更可操作（换更小批次 / 提输出上限）。一个候选起点都没有则报未找到。
+            return Err(truncation_error
+                .or(parse_error)
+                .unwrap_or_else(|| "扫描输出中未找到判定 JSON 对象".to_string()));
+        }
+    };
     if items.len() > MAX_VERDICTS {
         return Err(format!("扫描判定条目过多（{} > {MAX_VERDICTS}）", items.len()));
     }
@@ -2280,6 +2387,59 @@ mod tests {
         assert!(parse_verdicts(invalid_name).is_err());
     }
 
+    #[test]
+    fn parse_verdicts_ignores_text_after_json() {
+        // JSON 之后还有含 `}` 的解释文字时，必须只取 JSON 本身
+        // （旧实现取「首个 { 到末个 }」，会把后面的文字一起切进来）
+        let text = "{\"skills\":[{\"name\":\"x\",\"verdict\":\"clean\",\"summary\":\"s\",\"findings\":[]}]}\n补充：见 {note}";
+        let verdicts = parse_verdicts(text).expect("JSON 之后的文字不应影响解析");
+        assert_eq!(verdicts.len(), 1);
+        assert_eq!(verdicts[0].name, "x");
+    }
+
+    #[test]
+    fn parse_verdicts_handles_brace_inside_string_value() {
+        // evidence 里带 `}`（JSON 片段、模板占位）时不能提前拉平配对
+        let text = "{\"skills\":[{\"name\":\"x\",\"verdict\":\"clean\",\"summary\":\"s\",\"findings\":[{\"severity\":\"low\",\"rule\":\"A\",\"file\":\"SKILL.md\",\"line\":1,\"evidence\":\"代码 {foo}\",\"reason\":\"r\"}]}]}";
+        let verdicts = parse_verdicts(text).expect("字符串里的花括号不应截断 JSON");
+        assert_eq!(verdicts.len(), 1);
+        assert_eq!(verdicts[0].findings[0].evidence, "代码 {foo}");
+    }
+
+    #[test]
+    fn parse_verdicts_reports_truncated_output() {
+        // 模型输出被长度上限截断：JSON 未闭合，报错要能看出是「截断」
+        let text = "{\"skills\":[{\"name\":\"x\",\"verdict\":\"clean\",\"summary\":\"s\",\"findings\":[]},{\"name\":\"y\"";
+        let err = match parse_verdicts(text) {
+            Ok(_) => panic!("未闭合的 JSON 必须报错"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("未闭合"),
+            "错误应说明 JSON 未闭合，实际：{err}"
+        );
+    }
+
+    #[test]
+    fn parse_verdicts_skips_braces_before_json() {
+        // 模型在 JSON 前加了一句说明，那句话里自带成对花括号：
+        // 只试首个 `{` 会切出 "{x}" 然后解析失败，整批 fail-closed
+        let text = "说明：这种 \"{x}\" 写法要避开。\n{\"skills\":[{\"name\":\"x\",\"verdict\":\"clean\",\"summary\":\"s\",\"findings\":[]}]}";
+        let verdicts = parse_verdicts(text).expect("JSON 前的成对花括号不应影响解析");
+        assert_eq!(verdicts.len(), 1);
+        assert_eq!(verdicts[0].name, "x");
+    }
+
+    #[test]
+    fn parse_verdicts_rejects_output_without_any_json() {
+        // 一个完整对象都截不出来：报「未找到」，不是 panic
+        let err = match parse_verdicts("模型只说了一句话，没有任何 JSON。") {
+            Ok(_) => panic!("没有 JSON 必须报错"),
+            Err(err) => err,
+        };
+        assert!(err.contains("未找到"), "错误应说明未找到 JSON，实际：{err}");
+    }
+
     fn verdict(name: &str) -> SkillVerdict {
         SkillVerdict {
             name: name.to_string(),
@@ -2313,13 +2473,19 @@ mod tests {
     /// （日志 stopReason=aborted，整整 300 秒），整批扫描失败。
     #[test]
     fn scan_batches_split_large_plugins() {
-        // 每个技能目录都很小 → 目录数上限（5）决定切批
+        // 每个技能目录都很小 → 目录数上限（SCAN_BATCH_SKILLS）决定切批
         let dirs: Vec<(String, PathBuf)> = (0..20)
             .map(|index| (format!("skill-{index}"), unique_test_dir(&format!("batch-{index}"))))
             .collect();
 
         let batches = scan_batches(&dirs);
-        assert_eq!(batches.len(), 4, "20 个技能按每批 5 个切成 4 批");
+        // 断言跟着常量走：调 SCAN_BATCH_SKILLS 时改这一处，不用心算批数
+        let expected = dirs.len().div_ceil(SCAN_BATCH_SKILLS);
+        assert_eq!(
+            batches.len(),
+            expected,
+            "20 个技能按每批 {SCAN_BATCH_SKILLS} 个切成 {expected} 批"
+        );
         for batch in &batches {
             assert!(batch.len() <= SCAN_BATCH_SKILLS, "单批不得超过目录数上限");
         }

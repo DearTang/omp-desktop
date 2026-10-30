@@ -10,6 +10,12 @@
  * 所以恢复历史会话时绝不能带上全局默认——那正是「每次打开旧会话都被换成默认模型」
  * 的成因。反过来，新会话没有会话记录可恢复，必须显式给默认值。
  *
+ * 恢复会话的模型处理分三档（详见 sessionSpawnModelArgs 内注释）：
+ * - forceModel（自动切换登记 / 失效回退）优先；
+ * - 记录模型在目录里存在 → 显式下发归一后的选择器（防 provider 撞名使引擎
+ *   restore 路径抛 `Could not restore model`，2026-10-30 实测）；
+ * - 其余情况不下发，交给 omp 自己还原。
+ *
  * 纯函数：调用方（工作台）负责把设置读出来传进去，逻辑本身可单测。
  */
 
@@ -102,15 +108,23 @@ export function sessionSpawnModelArgs(input: SessionSpawnModelInput): SessionSpa
   if (input.forceModel) return { model: input.forceModel }
   // 恢复会话：只覆盖「会话模型已失效」这一种已知失败，其余交给 omp 自己还原。
   //
-  // 记录值的大小写与目录不一致时，显式传给 --model 归一后的选择器：
-  // 这是上面 normalizeRecordedSelector 说的撞名场景——引擎的还原路径
-  // （resolveSessionModelSelector → modelRegistry.find）对两行撞键直接判歧义，
-  // 而 CLI 的 --model 路径（findExactCliModel）能挑到有鉴权的那行。显式传既避开
-  // 失败，又保证绑定的是**自定义** provider（实测撞名时若把旧选择器原样传给
-  // --model，会落到内置 provider 的端点上）。
+  // 记录值在目录里存在时，显式传给 --model（归一成目录的真实写法）：
+  // 这是 normalizeRecordedSelector 说的两类撞名场景——引擎 provider 索引
+  // 按 toLowerCase() 归键、models.yml 合并按原始大小写，自定义 provider id
+  // 与内置只差大小写时（`stepFun` vs 内置 `stepfun`）同一模型在索引里撞成两行，
+  // restore 路径（ica → registry.find → hasConfiguredAuth）直接判歧义并抛
+  // `Could not restore model`；而 CLI 的 --model 路径（findExactCliModel）能挑到
+  // 有鉴权的那行。实测：会话最后一条 model_change 记 `stepFun/step-5-preview`
+  // 时 `--resume` 必退，同命令加 `--model` 正常起（2026-10-30，omp 18.14.0）。
+  //
+  // 注意这不是「大小写不一致才归一」：撞名两行在目录里查得到、大小写也一致，
+  // 仍会撞墙——只要记录值命中目录就显式下发。
+  //
+  // 目录查不到（模型真被删/改名）时不下发：原样交给 omp，让调用方走既有的
+  // 「会话模型已失效」回退，那里有失败提示与重试。
   if (input.recordedModel && input.knownSelectors?.length) {
     const normalized = normalizeRecordedSelector(input.recordedModel, input.knownSelectors)
-    if (normalized && normalized !== input.recordedModel.trim()) return { model: normalized }
+    if (normalized && input.knownSelectors.includes(normalized)) return { model: normalized }
   }
   return {}
 }

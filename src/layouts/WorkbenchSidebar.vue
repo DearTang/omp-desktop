@@ -8,8 +8,12 @@
  *
  * 排序：按项目（可按住手柄拖动项目，顺序持久化）/ 按时间（打平所有会话，最近执行在前）/
  * 按标签（标签做顶层、项目做第二层，两层各可拖动排序，顺序按标签独立持久化）。
+ * 三种视图只是归并方式不同：项目这一层的可操作项（右键菜单 / 三档状态计数 /
+ * 标签编辑 / 新建会话）与会话行的能力在项目视图与标签视图完全一致；
+ * 「显示更多」的展开态是视图内临时状态（切视图即收起回预览条数），
+ * 且运行中的会话永不进「显示更多」——徽标数字与可见行永远对得上。
  */
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { storeToRefs } from 'pinia'
 import { useLocale } from '@/composables/useLocale'
@@ -201,9 +205,12 @@ const timeEntries = computed(() => flattenByTime(visibleGroups.value))
  */
 const timeExpanded = ref(false)
 
-const visibleTimeEntries = computed(() =>
-  timeExpanded.value ? timeEntries.value : timeEntries.value.slice(0, GROUP_PREVIEW),
-)
+const visibleTimeEntries = computed(() => {
+  if (timeExpanded.value) return timeEntries.value
+  // 与分组视图同一套预览规则（含「运行中的会话必须可见」），三个视图口径一致
+  const keep = previewKeepIdsOf(timeEntries.value.map((entry) => entry.task))
+  return timeEntries.value.filter((entry) => keep.has(entry.task.id))
+})
 
 const viewOptions = computed(() => [
   { label: t('omp.sidebarViewProject'), value: 'project' },
@@ -307,16 +314,42 @@ function onProjectReorder(items: Array<{ cwd: string }>): void {
 const expandedGroups = ref(new Set<string>())
 
 /**
- * 分组默认只显示最近 GROUP_PREVIEW 条，点「显示更多」看全部；
+ * 预览保留集：前 GROUP_PREVIEW 条 + **全部运行中的会话**。
+ *
+ * 运行中的会话不允许被「显示更多」藏起来：开 7 个在跑的会话时，
+ * 第 7 条也必须直接可见（哪怕组里已有 6 条更新的），否则用户会以为它没在跑。
+ * 「运行中」取 isTaskAlive + visibleRunState，与项目头 running 计数徽标同一口径——
+ * 徽标说「n 个在跑」时，列表里就一定能看到那 n 行，数字和可见行永远对得上。
+ * 顺序保持原序（组内新→旧），运行中的行出现在它本来的位置上。
+ */
+function previewKeepIdsOf<T extends { id: string }>(items: T[]): Set<string> {
+  const keep = new Set(items.slice(0, GROUP_PREVIEW).map((item) => item.id))
+  // 条目没超阈值时预览集就是全量，没必要再扫一遍补集
+  if (items.length <= GROUP_PREVIEW) return keep
+  for (const item of items) {
+    if (keep.has(item.id)) continue
+    if (isTaskAlive(item.id) && visibleRunState(item.id) === 'running') keep.add(item.id)
+  }
+  return keep
+}
+
+/**
+ * 分组默认只显示最近 GROUP_PREVIEW 条（外加运行中的会话），点「显示更多」看全部；
  * 批量归档选择态下不截断——不能让可选项藏在「显示更多」后面。
  *
  * 这份展开态是**临时视图**，不跨折叠记忆：项目收起时一并清掉，
- * 再展开回到 GROUP_PREVIEW 条。否则用户点过一次「显示更多」后，
+ * 再展开回到预览条数。否则用户点过一次「显示更多」后，
  * 收起 / 展开（甚至批量收起 / 展开）都会原样铺满全量，看起来像阈值失效。
  */
 function visibleTasksOf<T extends { id: string }>(group: { cwd: string; tasks: T[] }): T[] {
   if (expandedGroups.value.has(group.cwd) || batchCwd.value === group.cwd) return group.tasks
-  return group.tasks.slice(0, GROUP_PREVIEW)
+  const keep = previewKeepIdsOf(group.tasks)
+  return group.tasks.filter((task) => keep.has(task.id))
+}
+
+/** 收起态下该分组还有没有藏在「显示更多」后面的会话（分页入口是否出现的唯一判据） */
+function hasHiddenTasks(group: { cwd: string; tasks: Array<{ id: string }> }): boolean {
+  return visibleTasksOf(group).length < group.tasks.length
 }
 
 function toggleGroupExpand(cwd: string): void {
@@ -340,6 +373,21 @@ function toggleGroupCollapse(cwd: string): void {
   projectsStore.toggleGroupCollapsed(cwd)
   if (projectsStore.isGroupCollapsed(cwd)) clearGroupExpand([cwd])
 }
+
+/**
+ * 「显示更多」是**视图内**的临时状态：切视图即结束。三个视图对同一项目
+ * 各自从预览条数开始——在项目视图点开全量后切到标签视图，不该把全量铺开带过去。
+ *
+ * 时间视图的展开开关（timeExpanded）一并重置：它管的是打平后的整条列表，
+ * 不重置的话「时间视图展开 → 切走 → 切回」仍铺全量，与注释声明的不变式相反。
+ */
+watch(
+  () => projectsStore.sidebarView,
+  () => {
+    clearGroupExpand([...expandedGroups.value])
+    timeExpanded.value = false
+  },
+)
 
 /** aria-controls 需要稳定且合法的 DOM id；路径先编码，避免盘符/空格进入 id 语义。 */
 function projectPanelId(cwd: string): string {
@@ -460,6 +508,9 @@ const sessionMenuItems = (taskId: string): MyDropdownItem[] => {
   }
   items.push(
     { command: 'rename', label: t('omp.menuRenameSession') },
+    // 会话标识：ID 供 RPC / 日志 / 反馈定位，文件路径供排查会话记录本身
+    { command: 'copyId', label: t('omp.menuCopySessionId') },
+    { command: 'copyPath', label: t('omp.menuCopySessionPath') },
     // 复制会话：整段历史落成独立新会话文件，两条会话各自往下处理（不受运行状态限制）
     { command: 'copy', label: t('omp.menuCopySession') },
     { command: 'archive', label: t('omp.menuArchiveSession'), divided: true },
@@ -1134,6 +1185,12 @@ async function onTaskCommand(item: MyDropdownItem, task: { id: string; title: st
     case 'rename':
       await renameSession(task)
       break
+    case 'copyId':
+      await copySessionId(task)
+      break
+    case 'copyPath':
+      await copySessionFilePath(task)
+      break
     case 'copy':
       await copySessionTask(task)
       break
@@ -1185,6 +1242,45 @@ async function renameSession(task: { id: string; title: string }) {
     }
   }
   toast(t('omp.sessionNameSaved'), { type: 'success' })
+}
+
+/**
+ * 把文本写进剪贴板并给出结果反馈。
+ *
+ * 侧栏两个「复制」入口（会话 ID / 会话文件路径）共用：失败时必须让用户知道
+ * （权限被拒、剪贴板不可用），否则点了没反应的菜单项等于没有。
+ */
+async function copyToClipboard(text: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text)
+    toast(t('message.copyOk'), { type: 'success' })
+  } catch {
+    toast(t('message.copyFail'), { type: 'warning' })
+  }
+}
+
+/**
+ * 「复制会话 ID」：会话的 omp 侧标识。
+ *
+ * 与侧栏行里的 task id 同一个值——扫描阶段按会话文件头解析，两者同源，
+ * 复制哪一个结果都一样（反馈里只用一种说法，避免用户以为漏了一项）。
+ */
+async function copySessionId(task: { id: string }) {
+  await copyToClipboard(task.id)
+}
+
+/**
+ * 「复制会话文件路径」：这条会话记录在磁盘上的 .jsonl 绝对路径。
+ *
+ * 文件未落盘（新会话首轮之前、或扫描失败的记录）时明确告知，而不是复制
+ * 一个空串到剪贴板——空串粘贴出来什么也看不出来，用户只会再点一次。
+ */
+async function copySessionFilePath(task: { id: string; file: string }) {
+  if (!task.file) {
+    toast(t('omp.copySessionNoFile'), { type: 'warning' })
+    return
+  }
+  await copyToClipboard(task.file)
 }
 
 /**
@@ -1558,7 +1654,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                   @command="(item: MyDropdownItem) => onTaskCommand(item, task)"
                 />
                 <button
-                  v-if="group.tasks.length > GROUP_PREVIEW && !expandedGroups.has(group.cwd) && batchCwd !== group.cwd"
+                  v-if="hasHiddenTasks(group) && !expandedGroups.has(group.cwd) && batchCwd !== group.cwd"
                   type="button"
                   class="wb-group-more"
                   @click="toggleGroupExpand(group.cwd)"
@@ -1582,23 +1678,6 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
       <!-- 按标签：标签做顶层（同级可拖动排序、可折叠），项目做第二层（同一标签下可拖动排序）。
            同一项目带多个标签会在多个标签组下重复出现；两层顺序各自持久化，互不影响。 -->
       <div v-else-if="projectsStore.sidebarView === 'tag'" class="wb-tagview">
-        <!-- 批量归档选择态：置顶操作条（与时间视图同款），目标项目的行带选框 -->
-        <div v-if="batchActive" class="wb-batch wb-batch--timeline">
-          <span class="wb-batch-count">
-            {{ t('omp.batchSelectedCount', { n: batchSelected.size, total: batchSelectableTotal }) }}
-            <span v-if="batchRunningCount" class="wb-batch-running">
-              {{ t('omp.batchRunningExcluded', { n: batchRunningCount }) }}
-            </span>
-          </span>
-          <div class="wb-batch-actions">
-            <MyButton size="small" variant="ghost" @click="exitBatchMode">
-              {{ t('common.cancel') }}
-            </MyButton>
-            <MyButton size="small" :disabled="batchSelected.size === 0" @click="confirmBatchArchive">
-              {{ t('omp.batchArchiveSelected') }}
-            </MyButton>
-          </div>
-        </div>
         <MyDraggableList
           :model-value="tagGroups"
           item-key="tag"
@@ -1646,7 +1725,10 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                       >
                         <div class="wb-tag-project-head" :title="group.cwd">
                           <span class="drag-grip wb-group-grip" :title="t('omp.dragToReorder')" v-bind="projectHandle" />
-                          <!-- 项目子头与项目视图组头同语义：点击折叠/展开该项目下的会话 -->
+                          <!-- 项目子头与项目视图组头同语义：点击折叠/展开该项目下的会话。
+                               右侧读数与操作入口也一一对齐（三档状态计数 + 会话总数 +
+                               标签编辑铅笔 + 新建会话）——两个视图只是归并方式不同，
+                               项目这一层的可操作项必须一致。 -->
                           <button
                             type="button"
                             class="wb-tag-project-title"
@@ -1661,11 +1743,81 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                             <ProjectTypeBadge :type="group.type" />
                             <span class="wb-tag-project-name">{{ group.project }}</span>
                           </button>
-                          <span class="wb-group-count">{{ group.tasks.length }}</span>
+                          <span class="wb-group-metrics">
+                            <template v-for="state in PROJECT_STATE_ORDER" :key="state">
+                              <span
+                                v-if="stateCountsOf(group)[state]"
+                                class="wb-group-state"
+                                :class="`is-${state}`"
+                                role="img"
+                                :aria-label="t(PROJECT_STATE_LABEL_KEY[state], { n: stateCountsOf(group)[state] })"
+                                :title="t(PROJECT_STATE_LABEL_KEY[state], { n: stateCountsOf(group)[state] })"
+                              >
+                                <span
+                                  class="wb-group-state-dot"
+                                  :class="{ 'is-pulse': state === 'running' }"
+                                  aria-hidden="true"
+                                />
+                                {{ stateCountsOf(group)[state] }}
+                              </span>
+                            </template>
+                            <span class="wb-group-count">{{ group.tasks.length }}</span>
+                          </span>
+                          <MyTooltip :content="t('omp.projectTagsEdit')" placement="bottom">
+                            <button
+                              type="button"
+                              class="wb-group-tags-edit"
+                              :aria-label="`${t('omp.projectTagsEdit')}: ${group.project}`"
+                              @click="openTagsDialog(group.cwd)"
+                            >
+                              <MyIcon name="EditPen" />
+                            </button>
+                          </MyTooltip>
+                          <MyTooltip :content="t('omp.newSessionInProject')" placement="bottom">
+                            <button
+                              type="button"
+                              class="wb-group-add"
+                              :aria-label="`${t('omp.newSessionInProject')}: ${group.project}`"
+                              @click="newSessionInProject(group.cwd)"
+                            >
+                              <MyIcon name="Plus" />
+                            </button>
+                          </MyTooltip>
                         </div>
                       </MyDropdown>
                       <div :id="tagProjectPanelId(tagGroup.tag, group.cwd)" class="wb-tag-project-body">
                         <template v-if="!projectsStore.isGroupCollapsed(group.cwd)">
+                          <!-- 批量归档操作条与空态：与项目视图组内同款（此前挂在标签视图顶部，
+                               目标项目的操作条离勾选行隔了整个标签组，改回随项目子头就地出现） -->
+                          <div v-if="batchCwd === group.cwd" class="wb-batch">
+                            <MyCheckbox
+                              :model-value="selectableTotalOf(group) > 0 && batchSelected.size === selectableTotalOf(group)"
+                              :indeterminate="batchSelected.size > 0 && batchSelected.size < selectableTotalOf(group)"
+                              :aria-label="t('omp.batchSelectAll')"
+                              bare
+                              @update:model-value="(value: boolean | Array<string | number | boolean>) => setBatchSelectAll(group, value === true)"
+                            />
+                            <span class="wb-batch-count">
+                              {{ t('omp.batchSelectedCount', { n: batchSelected.size, total: selectableTotalOf(group) }) }}
+                              <span v-if="runningCountOf(group)" class="wb-batch-running">
+                                {{ t('omp.batchRunningExcluded', { n: runningCountOf(group) }) }}
+                              </span>
+                            </span>
+                            <div class="wb-batch-actions">
+                              <MyButton size="small" variant="ghost" @click="exitBatchMode">
+                                {{ t('common.cancel') }}
+                              </MyButton>
+                              <MyButton size="small" :disabled="batchSelected.size === 0" @click="confirmBatchArchive">
+                                {{ t('omp.batchArchiveSelected') }}
+                              </MyButton>
+                            </div>
+                          </div>
+                          <p v-else-if="group.tasks.length === 0" class="wb-group-empty">
+                            {{ t('omp.allSessionsArchived') }}
+                            <button type="button" class="wb-group-empty-link" @click="recycleVisible = true">
+                              {{ t('omp.recycleBin') }}
+                            </button>
+                          </p>
                           <SidebarSessionRow
                             v-for="task in visibleTasksOf(group)"
                             :key="task.id"
@@ -1690,14 +1842,19 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                             @command="(item: MyDropdownItem) => onTaskCommand(item, task)"
                           />
                           <button
-                            v-if="group.tasks.length > GROUP_PREVIEW && !expandedGroups.has(group.cwd)"
+                            v-if="hasHiddenTasks(group) && !expandedGroups.has(group.cwd) && batchCwd !== group.cwd"
                             type="button"
                             class="wb-group-more"
                             @click="toggleGroupExpand(group.cwd)"
                           >
                             {{ t('omp.showMoreTasks', { n: group.tasks.length }) }}
                           </button>
-                          <button v-else-if="expandedGroups.has(group.cwd)" type="button" class="wb-group-more" @click="toggleGroupExpand(group.cwd)">
+                          <button
+                            v-else-if="expandedGroups.has(group.cwd)"
+                            type="button"
+                            class="wb-group-more"
+                            @click="toggleGroupExpand(group.cwd)"
+                          >
                             {{ t('omp.showLessTasks') }}
                           </button>
                         </template>
@@ -1754,9 +1911,9 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
           @kill="killSession(entry.task.id)"
           @command="(item: MyDropdownItem) => onTaskCommand(item, entry.task)"
         />
-        <!-- 条数与分组视图同阈值：超出后按需展开，避免几百条会话一次铺开 -->
+        <!-- 预览条数与分组视图同阈值（外加运行中的会话）：还有藏着的行才给分页入口 -->
         <button
-          v-if="timeEntries.length > GROUP_PREVIEW && !timeExpanded"
+          v-if="visibleTimeEntries.length < timeEntries.length && !timeExpanded"
           type="button"
           class="wb-group-more"
           @click="timeExpanded = true"

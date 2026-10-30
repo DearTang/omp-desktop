@@ -336,6 +336,32 @@ describe('自动重试调度', () => {
     expect(session.retryTurn).toHaveBeenCalledTimes(1)
   })
 
+  it('排定等待时写入 retryDeadline 占位，到点下发与用户取消都会收掉', async () => {
+    const settings = useOmpSettingsStore()
+    settings.autoRetryEnabled = true
+    settings.retryErrorCodes = [429]
+    settings.retryIntervalSeconds = 2
+    const session = fakeSession()
+    failTurn(session, 429)
+
+    handleTurnEnd(session, true)
+    // 等待期消息流末尾要有「正在重试」倒计时占位：状态位 = 到期时刻
+    expect(session.state.status.retryDeadline).toBeGreaterThan(Date.now())
+
+    await vi.advanceTimersByTimeAsync(2000)
+    // 到点下发后占位转成 awaitingResponse 的「思考中」，重试态必须收掉
+    expect(session.retryTurn).toHaveBeenCalledTimes(1)
+    expect(session.state.status.retryDeadline).toBe(0)
+
+    // 用户接管：取消等待时占位同样要收，否则一直挂在消息流底部
+    const session2 = fakeSession('tab-2')
+    failTurn(session2, 429)
+    handleTurnEnd(session2, true)
+    expect(session2.state.status.retryDeadline).toBeGreaterThan(0)
+    cancelAutoRetry(session2.tabId)
+    expect(session2.state.status.retryDeadline).toBe(0)
+  })
+
   it('未命中错误码时不重试', async () => {
     const settings = useOmpSettingsStore()
     settings.autoRetryEnabled = true

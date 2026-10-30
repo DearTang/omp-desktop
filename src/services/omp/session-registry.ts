@@ -360,6 +360,24 @@ export function sessionRegistryCounts(): { live: number; snapshots: number } {
   return { live: liveSessions.size, snapshots: sessionSnapshots.size }
 }
 
+/**
+ * 正在运行的会话数（live 且未退出；与 getRenderSession 同口径）。
+ *
+ * 消费方：模型配置落盘后的「需重启会话生效」提醒——omp 子进程不重读
+ * models.yml，只有运行中会话会踩到旧目录，没有就直接不提醒。
+ */
+export function runningSessionCount(): number {
+  void registryTick.value
+  let count = 0
+  for (const session of liveSessions.values()) {
+    if (session.isDisposed) continue
+    if (session.state.status.exited) continue
+    if (session.state.status.exitCode !== null) continue
+    count += 1
+  }
+  return count
+}
+
 /** 模型刷新最多并发 4 路；single-flight 防止保存/登录事件叠成 RPC 风暴。 */
 let refreshAllModelsPromise: Promise<void> | null = null
 export const MODEL_REFRESH_CONCURRENCY = 4

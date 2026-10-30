@@ -109,6 +109,35 @@ const pendingPlanId = computed(() => findPendingPlanId(messages.value))
 const awaitingResponse = computed(() => status.value.awaitingResponse === true && !status.value.exited)
 
 /**
+ * 自动重试退避等待中（引擎 auto_retry_start 或桌面端错误码重试排定的等待）。
+ * 这段窗口 awaitingResponse 必为 false、桌面侧连 streaming 也是假——没有占位，
+ * 用户只看到一句静态系统行，误以为倒计时走完了却没重试（实测报障）。
+ */
+const retryWaiting = computed(() => status.value.retryDeadline > 0 && !status.value.exited)
+
+/** 退避剩余秒数：向上取整，归零后只报「正在重试」不再显示 0——「0 秒」正是本次修的病灶 */
+const retrySecondsLeft = computed(() => {
+  const left = Math.ceil((status.value.retryDeadline - now.value) / 1000)
+  return left > 0 ? left : 0
+})
+
+/**
+ * 消息流末尾占位的文案键与参数。
+ *
+ * 抽出来而不是在模板里写两层三元：重试等待 / 倒计时归零 / 普通思考中是三态，
+ * 嵌套三元在模板里读不出来，第二参还得再判一次。
+ */
+const pendingLabel = computed<{ key: string; params: Record<string, number> }>(() => {
+  // params 显式标注：`{}` 会被推断成 `{ seconds?: undefined }`，与 Record<string, number> 不兼容
+  const params: Record<string, number> = retryWaiting.value ? { seconds: retrySecondsLeft.value } : {}
+  if (!retryWaiting.value) return { key: 'omp.thinkingPending', params }
+  return {
+    key: retrySecondsLeft.value > 0 ? 'omp.retryPendingCountdown' : 'omp.retryPending',
+    params,
+  }
+})
+
+/**
  * 会话进程尚未发出 ready 握手（切进新会话/恢复会话的冷启动窗口，实测 3~8s）。
  * 期间消息数组必然是空的，但它不是空会话——只是内容还没到。
  *
@@ -143,7 +172,7 @@ const isLiveTurn = useSticky(() => hasLiveTurn.value, LIVE_TURN_HOLD_MS)
 // useNow 的 holdMs 传 0：宽限窗口已经由 isLiveTurn 提供了。两者串联会叠成两倍——
 // sticky 先撑 5s，enabled 才转假、useNow 再撑 5s，计时器多走 5 秒然后回跳那 5 秒。
 // 累计标记与刷新必须同步（一个停累计一个还在刷、或反过来都会穿帮），由 sticky 统一管。
-const now = useNow(1000, () => viewActive.value && isLiveTurn.value, 0)
+const now = useNow(1000, () => viewActive.value && (isLiveTurn.value || retryWaiting.value), 0)
 
 const turnSummaries = computed<TurnSummary[]>(() =>
   computeTurnSummaries(messages.value, now.value, { live: isLiveTurn.value }),
@@ -1326,10 +1355,10 @@ watch(
 
       <!-- 提问已发出、omp 还没有任何回应：先给出「思考中」占位并滚动到位，
            否则用户消息下面一片空白，看不出任务到底有没有在跑 -->
-      <div v-if="awaitingResponse" class="assistant-row pending-row">
+      <div v-if="awaitingResponse || retryWaiting" class="assistant-row pending-row">
         <span class="thinking-block is-pending">
           <MyIcon name="Loading" class="thinking-icon is-spin" />
-          <span class="thinking-label">{{ t('omp.thinkingPending') }}</span>
+          <span class="thinking-label">{{ t(pendingLabel.key, pendingLabel.params) }}</span>
         </span>
       </div>
       </div>

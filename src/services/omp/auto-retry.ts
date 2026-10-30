@@ -45,6 +45,11 @@ interface RetryState {
   runningGen: number | null
   /** 已处理过的失败时刻（同一失败不重复安排） */
   handledFailureAt: number
+  /**
+   * 会话引用：等待期要把「正在重试」占位写进会话 status（retryDeadline），
+   * 撤销定时器的各条路径也要借它把占位收掉 —— clearTimer 只有 state 没有 session。
+   */
+  session: OmpSession | null
 }
 
 /** tabId → 重试状态 */
@@ -56,15 +61,22 @@ let stopSettingsWatch: (() => void) | null = null
 function stateOf(tabId: string): RetryState {
   let state = states.get(tabId)
   if (!state) {
-    state = { attempts: 0, timer: null, gen: 0, runningGen: null, handledFailureAt: 0 }
+    state = { attempts: 0, timer: null, gen: 0, runningGen: null, handledFailureAt: 0, session: null }
     states.set(tabId, state)
   }
   return state
 }
 
 function clearTimer(state: RetryState): void {
-  if (state.timer !== null) clearTimeout(state.timer)
+  const hadOwnTimer = state.timer !== null
+  clearTimeout(state.timer ?? undefined)
   state.timer = null
+  // 只有**本模块自己排的定时器**被撤时才收占位（取消 / 成功 / 预算尽 / 关开关）。
+  // 引擎路径（auto_retry_start 已写 retryDeadline）的回合收尾也会走到这里——
+  // omp 退避期间先以 isTerminal:false 的 agent_end settle 上一回合，此时
+  // 无条件清零会把正在倒计时的引擎退避擦掉，界面退回「看起来卡死」。
+  // 引擎占位交给 auto_retry_end / agent_start 收。
+  if (hadOwnTimer && state.session) state.session.state.status.retryDeadline = 0
 }
 
 function clearQueuedRetries(): void {
@@ -239,6 +251,8 @@ async function maybeRepairMaxTokens(session: OmpSession, detail: string, selecto
  */
 export function handleTurnEnd(session: OmpSession, failed: boolean): void {
   const state = stateOf(session.tabId)
+  // 会话引用先落进链条状态：后面 scheduleRetry 写占位、clearTimer 撤占位都要用
+  state.session = session
 
   // 回合正常结束（或用户主动打断）：链条到此为止，预算清零
   if (!failed) {
@@ -314,6 +328,9 @@ function scheduleRetry(session: OmpSession, state: RetryState, maxAttempts: numb
     session.state,
     i18n.global.t('omp.autoRetryScheduled', { attempt, total: maxAttempts, seconds, code }),
   )
+  // 等待期在消息流末尾挂「正在重试」倒计时占位（与引擎 auto_retry_start 同一状态位）；
+  // 到点后由 fireRetry / clearTimer 的各出口收掉，不会残留
+  session.state.status.retryDeadline = Date.now() + seconds * 1000
 
   state.timer = setTimeout(() => {
     state.timer = null
@@ -333,12 +350,14 @@ async function fireRetry(session: OmpSession, state: RetryState, gen: number): P
   if (!useOmpSettingsStore().autoRetryEnabled) {
     state.attempts = 0
     state.handledFailureAt = 0
+    session.state.status.retryDeadline = 0
     return
   }
   const status = session.state.status
   if (session.isDisposed || status.exited || status.exitCode !== null || status.streaming) {
     // 等待期间会话已被关闭或用户已发起新回合：放弃本次，预算清零
     state.attempts = 0
+    session.state.status.retryDeadline = 0
     return
   }
   state.runningGen = gen
@@ -348,6 +367,8 @@ async function fireRetry(session: OmpSession, state: RetryState, gen: number): P
     if (gen !== state.gen) return
     // omp 认为没有可重试的失败回合（例如已被恢复）：停止链条
     if (!started) state.attempts = 0
+  // started=true 时 retryTurn 已把 awaitingResponse 置起（占位转「思考中」），这里收掉重试态
+  session.state.status.retryDeadline = 0
   } catch (error) {
     if (gen !== state.gen) return
     const detail = error instanceof Error ? error.message.trim() : String(error ?? '').trim()
@@ -356,6 +377,7 @@ async function fireRetry(session: OmpSession, state: RetryState, gen: number): P
       { type: 'error' },
     )
     state.attempts = 0
+    session.state.status.retryDeadline = 0
   } finally {
     // 只释放属于自己的锁：新一代的 fireRetry 可能已经把 runningGen 换成自己的代数
     if (state.runningGen === gen) state.runningGen = null
@@ -370,6 +392,15 @@ export function attachAutoRetry(session: OmpSession): void {
   session.onTurnEnd = (failed: boolean) => handleTurnEnd(session, failed)
   // 用户自己发了消息 / 打断 / 插话：撤销等待中的重试，把控制权让给用户
   session.onUserInput = () => cancelAutoRetry(session.tabId)
+  // 会话关闭时撤掉链条并**放下会话引用**：states Map 不按 tabId 删除，
+  // 不释放的话每个已关会话连同一整份 transcript state 都无法被 GC。
+  const prevRelease = session.onRuntimeRelease
+  session.onRuntimeRelease = (reason: string) => {
+    prevRelease?.(reason)
+    cancelAutoRetry(session.tabId)
+    const state = states.get(session.tabId)
+    if (state) state.session = null
+  }
 }
 
 /** 仅供测试：复位单例状态 */

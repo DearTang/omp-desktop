@@ -2256,3 +2256,100 @@ describe('会话树包含 skill 提问', () => {
     expect(view.nodes[0].text).toBe(state.messages[0].text)
   })
 })
+
+/**
+ * 手动压缩与回合终态（omp 18.13.3 / 18.13.0）。
+ *
+ * 两件事此前都不可见：
+ * - `compact` 会**先 abort 当前 live turn** 再压缩，没有 manual_compaction_* 帧时
+ *   用户看到的是「回合凭空停了 → 一个压缩完成的 toast」；
+ * - `prompt_result` 只被当作清占位的信号，`status` / `error` 整块丢弃，provider
+ *   失败与花费触顶都无从解释。
+ */
+describe('手动压缩与 prompt_result 终态', () => {
+  it('manual_compaction_start/end 成对落系统行，解释「回合为什么停了」', () => {
+    const state = createTranscriptState()
+    applyFrame(state, frame('manual_compaction_start'))
+    applyFrame(state, frame('manual_compaction_end'))
+
+    const system = state.messages.filter((message) => message.role === 'system')
+    expect(system).toHaveLength(2)
+    expect(system[0].text).toContain('压缩')
+    expect(system[1].text).toContain('压缩完成')
+  })
+
+  it('manual_compaction_start 带 mode 时说明用的哪种压缩', () => {
+    const state = createTranscriptState()
+    applyFrame(state, frame('manual_compaction_start', { mode: 'snapcompact' }))
+    expect(state.messages[0].text).toContain('snapcompact')
+  })
+
+  it('manual_compaction_end 的失败/中断/无事可做都不能报成成功', () => {
+    const failure = createTranscriptState()
+    applyFrame(failure, frame('manual_compaction_end', { errorMessage: 'model refused' }))
+    expect(failure.messages[0].text).toContain('model refused')
+    expect(failure.messages[0].text).toContain('失败')
+
+    const aborted = createTranscriptState()
+    applyFrame(aborted, frame('manual_compaction_end', { aborted: true }))
+    expect(aborted.messages[0].text).toContain('中断')
+
+    const skipped = createTranscriptState()
+    applyFrame(skipped, frame('manual_compaction_end', { skipped: true }))
+    expect(skipped.messages[0].text).toContain('无需压缩')
+  })
+
+  /**
+   * 实测形态（omp 18.14.0，RPC compact 打真实引擎取证）：
+   * `{"type":"manual_compaction_end","aborted":false,"skipped":true,
+   *   "errorMessage":"Nothing to compact (session too small)"}`
+   *
+   * skipped 时 errorMessage 说的是**为什么跳过**（引擎 schema 注释原话：
+   * "There was nothing to compact; errorMessage says why"），不是失败原因。
+   * 先判 errorMessage 会把「无需压缩」误报成「压缩失败」。
+   */
+  it('manual_compaction_end 的 skipped + errorMessage 报「无需压缩」并附原因', () => {
+    const state = createTranscriptState()
+    applyFrame(state, frame('manual_compaction_end', {
+      aborted: false,
+      skipped: true,
+      errorMessage: 'Nothing to compact (session too small)',
+    }))
+    const text = state.messages[0].text
+    expect(text).toContain('无需压缩')
+    expect(text).toContain('Nothing to compact')
+    expect(text).not.toContain('失败')
+  })
+
+  it('prompt_result.status=error 把失败原因写进会话流', () => {
+    const state = createTranscriptState()
+    applyFrame(state, frame('prompt_result', { status: 'error', error: { message: '429 Too Many Requests', httpStatus: 429, retryable: true } }))
+
+    const system = state.messages.filter((message) => message.role === 'system')
+    expect(system).toHaveLength(1)
+    expect(system[0].text).toContain('429 Too Many Requests')
+  })
+
+  it('prompt_result 的 cost_cap 单列口径（花费触顶后不再发请求，不是卡死）', () => {
+    const state = createTranscriptState()
+    applyFrame(state, frame('prompt_result', { status: 'error', error: { message: 'spend reached 5 USD', code: 'cost_cap' } }))
+    expect(state.messages[0].text).toContain('花费上限')
+    expect(state.messages[0].text).toContain('spend reached 5 USD')
+  })
+
+  it('prompt_result 无 error 原文时也给出可读的失败行', () => {
+    const state = createTranscriptState()
+    applyFrame(state, frame('prompt_result', { status: 'error' }))
+    expect(state.messages).toHaveLength(1)
+    expect(state.messages[0].text.trim().length).toBeGreaterThan(0)
+  })
+
+  it('prompt_result 的 completed / aborted 不补系统行（abort 是用户自己的意图）', () => {
+    for (const status of ['completed', 'aborted']) {
+      const state = createTranscriptState()
+      applyFrame(state, frame('prompt_result', { status, sessionSettled: true }))
+      expect(state.messages, status).toHaveLength(0)
+      expect(state.status.awaitingResponse).toBe(false)
+    }
+  })
+})

@@ -44,6 +44,29 @@ async function refreshUsage(session: OmpSession): Promise<void> {
   await Promise.allSettled([session.refreshSessionStats(), session.refreshState()])
 }
 
+/**
+ * 「无需压缩」不是失败。
+ *
+ * omp 把「没东西可压」当成一个**专有错误类型**抛出（`ManualCompactionNoOpError`），
+ * RPC 层的表现是 `success:false` + 文案 "Nothing to compact (session too small)"。
+ * 把它当失败处理，用户点一次「压缩上下文」就吃一个红色报错 toast，而会话流里
+ * （manual_compaction_end 的 skipped 终态）显示的却是「无需压缩」——两处自相矛盾。
+ *
+ * 判定只认 omp 的那三种文案（源码里就这三句），不猜前缀：把别的错误误判成
+ * no-op 会把真失败静默掉，那比多报一个错严重得多。
+ */
+const COMPACT_NOOP_MARKERS = [
+  'Nothing to compact (no messages yet)',
+  'Nothing to compact (session too small)',
+  'Nothing to compact (session too small or already rolled over)',
+]
+
+/** 该报错是不是「无需压缩」这种无害结果 */
+export function isCompactNoOpError(error: unknown): boolean {
+  const text = errorText(error)
+  return COMPACT_NOOP_MARKERS.some((marker) => text.includes(marker))
+}
+
 function errorText(error: unknown): string {
   if (error instanceof Error) return error.message.trim()
   return String(error ?? '').trim()
@@ -72,6 +95,13 @@ export async function compactSession(session: OmpSession, options: CompactOption
   try {
     await session.compact()
   } catch (error) {
+    // 「无需压缩」是 omp 的 no-op 结果，不是失败。
+    // 只在用户主动点「压缩上下文」时提示（announce）：越界兜底压缩在后台每 30 秒
+    // 重试一次，无操作时也弹 toast 会变成刷屏。
+    if (isCompactNoOpError(error)) {
+      if (options.announce) toast(i18n.global.t('omp.compactSkipped'), { type: 'info' })
+      return false
+    }
     const detail = errorText(error)
     toast(detail ? i18n.global.t('omp.compactFailedDetail', { detail }) : i18n.global.t('omp.compactFailed'), { type: 'error' })
     return false

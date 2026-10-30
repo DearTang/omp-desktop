@@ -50,6 +50,11 @@ export const SESSION_EVENT_ALLOWLIST: readonly string[] = [
   // 上下文压缩 / 自动重试（用户可见的系统行）
   'auto_compaction_start',
   'auto_compaction_end',
+  // 手动压缩（18.13.3+）：RPC `compact` / `/compact` 会先 abort 当前 live turn 再压缩，
+  // 没有这对帧时用户看到的是「回合凭空停了 → 一个压缩完成的 toast」，中间发生过什么
+  // 无从得知。老版本 omp 不发即无渲染，天然降级。
+  'manual_compaction_start',
+  'manual_compaction_end',
   'auto_retry_start',
   'auto_retry_end',
   // 模型降级链可见性（18.4.x 新增）：不加则用户只看到裸 model_changed，不知为何换模型

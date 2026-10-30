@@ -63,4 +63,55 @@ describe('sessionSpawnModelArgs', () => {
     })
     expect(args).toEqual({})
   })
+
+  // 2026-10-30 回归：自定义 provider `stepFun` 与内置 `stepfun` 撞名时，
+  // 会话记录的 `stepFun/step-5-preview` 在目录里大小写**一致**、也确实存在，
+  // 但 omp 的 restore 路径（provider 索引按 toLowerCase 归键 → 两行撞成歧义）
+  // 必抛 `Could not restore model` 并 exit 1。CLI 的 --model 路径能挑到有鉴权
+  // 那行，所以只要记录值命中目录就显式下发，不等启动失败后再回退。
+  it('撞名场景（记录值与目录大小写一致）：resume 也显式下发 --model', () => {
+    expect(
+      sessionSpawnModelArgs({
+        resumeId: '01a100cc',
+        defaultModel: 'zhipu-coding-plan/glm-5.3-flash',
+        defaultThinking: 'high',
+        recordedModel: 'stepFun/step-5-preview',
+        knownSelectors: ['stepFun/step-5-preview', 'zhipu-coding-plan/glm-5.3-flash'],
+      }),
+    ).toEqual({ model: 'stepFun/step-5-preview' })
+  })
+
+  it('记录值与目录大小写不一致：归一成目录真实写法后下发', () => {
+    expect(
+      sessionSpawnModelArgs({
+        resumeId: '01a100cc',
+        defaultModel: '',
+        defaultThinking: 'high',
+        recordedModel: 'stepFun/step-5-preview',
+        knownSelectors: ['stepfun/step-5-preview'],
+      }),
+    ).toEqual({ model: 'stepfun/step-5-preview' })
+  })
+
+  it('目录为空（尚未加载）时不下发 --model：冷启动语义不变，交给 omp 还原', () => {
+    const args = sessionSpawnModelArgs({
+      resumeId: '01a100cc',
+      defaultModel: 'zhipu-coding-plan/glm-5.3-flash',
+      defaultThinking: 'high',
+      recordedModel: 'stepFun/step-5-preview',
+      knownSelectors: [],
+    })
+    expect(args).toEqual({})
+  })
+
+  it('记录模型不在目录里（真被删/改名）：不下发，交给既有失效回退', () => {
+    const args = sessionSpawnModelArgs({
+      resumeId: '01a100cc',
+      defaultModel: 'zhipu-coding-plan/glm-5.3-flash',
+      defaultThinking: 'high',
+      recordedModel: 'gone-provider/gone-model',
+      knownSelectors: ['stepFun/step-5-preview', 'zhipu-coding-plan/glm-5.3-flash'],
+    })
+    expect(args).toEqual({})
+  })
 })

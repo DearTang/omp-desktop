@@ -382,6 +382,7 @@ pub fn run() {
                 plugins::plugin_marketplace_update,
                 plugins::plugin_features,
                 plugins::plugin_doctor,
+                plugins::plugin_check_updates,
                 skill_security::skill_security_state,
                 skill_security::skill_security_scan_plugin,
                 skill_security::skill_security_release,

@@ -534,7 +534,13 @@ const previewMode = !isTauriRuntime()
 /** 应用版本与 omp CLI 版本都在 AboutUpdateSection 里展示（与左下角「关于」共用实现） */
 const frameworkVersion = `MyUI v${__APP_SEMVER__}`
 
-/** 致谢清单：本应用参考/构建于其上的开源项目（名称 + 仓库地址，按依赖深度排序） */
+/**
+ * 致谢清单：本应用参考/构建于其上的开源项目（名称 + 仓库地址，按依赖深度排序）。
+ *
+ * 口径：**实际在用的**直接依赖 + 一条交互参考（ZCode）。逐条对过 package.json：
+ * 运行时用到的 @tauri-apps/* 插件与 Tauri 本体同生态，归在 Tauri 一条里，不单列；
+ * 构建期工具（Vite / Vitest / TypeScript 等）不进清单。
+ */
 const creditProjects = [
   { name: 'oh-my-pi (omp)', url: 'https://github.com/can1357/oh-my-pi' },
   // 交互与视觉参考（非依赖）：docs/10-zcode-agent-notes.md 的对齐来源
@@ -542,9 +548,24 @@ const creditProjects = [
   { name: 'Tauri', url: 'https://github.com/tauri-apps/tauri' },
   { name: 'MyUI', url: 'https://gitee.com/argustang/my-ui' },
   { name: 'Vue 3', url: 'https://github.com/vuejs/core' },
+  { name: 'Vue Router', url: 'https://github.com/vuejs/router' },
+  { name: 'Pinia', url: 'https://github.com/vuejs/pinia' },
   { name: 'Element Plus', url: 'https://github.com/element-plus/element-plus' },
   { name: 'xterm.js', url: 'https://github.com/xtermjs/xterm.js' },
   { name: 'ECharts', url: 'https://github.com/apache/echarts' },
+  // 会话正文渲染：markdown-it 解析 → highlight.js 高亮 → DOMPurify 净化
+  { name: 'markdown-it', url: 'https://github.com/markdown-it/markdown-it' },
+  { name: 'highlight.js', url: 'https://github.com/highlightjs/highlight.js' },
+  { name: 'DOMPurify', url: 'https://github.com/cure53/DOMPurify' },
+  // 工作流图编辑器（能力页的节点画布）
+  { name: 'Vue Flow', url: 'https://github.com/bcakmakoglu/vue-flow' },
+  // 远程控制页的接入二维码
+  { name: 'qrcode', url: 'https://github.com/soldair/node-qrcode' },
+  // 列表表头拖拽排序（模型 / 子智能体等列表）
+  { name: 'SortableJS', url: 'https://github.com/SortableJS/Sortable' },
+  // 路由切换进度条 + 全屏切换
+  { name: 'NProgress', url: 'https://github.com/rstacruz/nprogress' },
+  { name: 'screenfull.js', url: 'https://github.com/sindresorhus/screenfull.js' },
 ]
 
 /* 「关于」页的更新检查（单例：与左下角更新卡片、关于对话框共用同一份状态机） */
@@ -804,15 +825,6 @@ function backToWorkbench() {
             </div>
           </div>
           <p class="block-hint">{{ t('omp.smartPlanHint') }}</p>
-          <!-- 会话信息栏（消息流顶部状态条）默认展开态：会话内点顶部名称框可随时改，
-               单会话的临时态优先于这个默认值 -->
-          <div class="field-row">
-            <span class="field-label">{{ t('omp.sessionInfoBarLabel') }}</span>
-            <div class="field-control">
-              <MyToggle v-model="settings.sessionInfoBarExpanded" :aria-label="t('omp.sessionInfoBarLabel')" />
-            </div>
-          </div>
-          <p class="block-hint">{{ t('omp.sessionInfoBarHint') }}</p>
           <div class="field-row">
             <span class="field-label">{{ t('omp.outputLangLabel') }}</span>
             <div class="field-control">
@@ -853,35 +865,6 @@ function backToWorkbench() {
         </section>
 
         <section class="settings-block">
-          <h3 class="block-title">{{ t('omp.floatBallLabel') }}</h3>
-          <div class="field-row">
-            <span class="field-label">{{ t('omp.floatBallLabel') }}</span>
-            <div class="field-control">
-              <MyToggle
-                v-model="settings.floatBallEnabled"
-                :aria-label="t('omp.floatBallLabel')"
-                :disabled="!isTauriRuntime()"
-                @update:model-value="toggleFloatBall"
-              />
-            </div>
-          </div>
-          <p class="block-hint">{{ t('omp.floatBallHint') }}</p>
-          <!-- 展示口径：球 / 面板 / 托盘三处共用，所以放在悬浮球设置里而不是某一处面板内 -->
-          <div class="field-row">
-            <span class="field-label">{{ t('omp.quotaDisplayLabel') }}</span>
-            <div class="field-control">
-              <MySegmented
-                :model-value="settings.quotaDisplayMode"
-                :options="quotaDisplayOptions"
-                :aria-label="t('omp.quotaDisplayLabel')"
-                @update:model-value="onQuotaDisplayMode"
-              />
-            </div>
-          </div>
-          <p class="block-hint">{{ t('omp.quotaDisplayHint') }}</p>
-        </section>
-
-        <section class="settings-block">
           <h3 class="block-title">{{ t('omp.doneNoticeLabel') }}</h3>
           <div class="field-row">
             <span class="field-label">{{ t('omp.doneNoticeLabel') }}</span>
@@ -895,43 +878,6 @@ function backToWorkbench() {
           </div>
           <p class="block-hint">{{ t('omp.doneNoticeHint') }}</p>
         </section>
-
-        <section class="settings-block">
-          <h3 class="block-title">{{ t('omp.desktopPetLabel') }}</h3>
-          <div class="field-row">
-            <span class="field-label">{{ t('omp.desktopPetLabel') }}</span>
-            <div class="field-control">
-              <MyToggle
-                v-model="settings.desktopPetEnabled"
-                :aria-label="t('omp.desktopPetLabel')"
-                :disabled="!isTauriRuntime()"
-                @update:model-value="toggleDesktopPet"
-              />
-            </div>
-          </div>
-          <div class="field-row">
-            <span class="field-label">{{ t('omp.desktopPetPickLabel') }}</span>
-            <div class="field-control pet-pick">
-              <span class="pet-current-name">
-                {{ settings.desktopPetSlug ? settings.desktopPetName || settings.desktopPetSlug : t('omp.desktopPetRandom') }}
-              </span>
-              <MyButton
-                variant="secondary"
-                size="small"
-                :aria-label="t('omp.desktopPetPickLabel')"
-                @click="petBrowserOpen = true"
-              >
-                {{ t('omp.petBrowserOpen') }}
-              </MyButton>
-            </div>
-          </div>
-          <p class="block-hint">{{ t('omp.desktopPetHint') }}</p>
-          <p class="block-hint">{{ t('omp.desktopPetOfflineHint') }}</p>
-          <p class="block-hint">{{ t('omp.desktopPetLicenseHint') }}</p>
-        </section>
-
-        <!-- 宠物管理：当前宠物预览 + 官网代码导入 + 本地宠物库 -->
-        <PetBrowser v-model="petBrowserOpen" />
 
         <section class="settings-block">
           <h3 class="block-title">{{ t('omp.proxyTitle') }}</h3>
@@ -1066,6 +1012,16 @@ function backToWorkbench() {
             </div>
           </div>
           <p class="block-hint">{{ t('omp.recycleBinHint') }}</p>
+        </section>
+
+        <!--
+          omp 自身的存储回收（会话冷归档 / 无引用 blob / WAL）走 `omp gc`：
+          与本应用的回收站是两套东西，故紧挨着回收站放——gcHint 里的这句话
+          正好把两者的边界说清；放在「关于」那栏会让人以为清的是应用数据。
+        -->
+        <section class="settings-block">
+          <h3 class="block-title">{{ t('omp.gcTitle') }}</h3>
+          <OmpGcPanel />
         </section>
 
         <section class="settings-block">
@@ -1326,17 +1282,15 @@ function backToWorkbench() {
             </div>
           </div>
           <p class="block-hint">{{ t('settings.sideWindowSplitHint', { ratio: sideWindowRatio }) }}</p>
+          <!-- 会话信息栏（消息流顶部状态条）默认展开态：会话内点顶部名称框可随时改，
+               单会话的临时态优先于这个默认值 -->
           <div class="field-row">
-            <span class="field-label">{{ t('nav.language') }}</span>
+            <span class="field-label">{{ t('omp.sessionInfoBarLabel') }}</span>
             <div class="field-control">
-              <MySelect
-                :model-value="getStoredLocale()"
-                :options="localeOptions"
-                :aria-label="t('nav.language')"
-                @update:model-value="(value: unknown) => setLocale(value as ReturnType<typeof getStoredLocale>)"
-              />
+              <MyToggle v-model="settings.sessionInfoBarExpanded" :aria-label="t('omp.sessionInfoBarLabel')" />
             </div>
           </div>
+          <p class="block-hint">{{ t('omp.sessionInfoBarHint') }}</p>
         </section>
 
         <!-- 桌面背景：模式 / 图片 / 强度，独立分区（毛玻璃的能量来源） -->
@@ -1389,6 +1343,73 @@ function backToWorkbench() {
           <p v-if="globalStore.backgroundMode === 'image'" class="block-hint">{{ t('settings.backgroundIntensityHint') }}</p>
           <p class="block-hint">{{ t('settings.backgroundHint') }}</p>
         </section>
+
+        <!-- 桌面悬浮件：悬浮球（配额环）与桌宠（像素精灵），都是「外观」的一部分 -->
+        <section class="settings-block">
+          <h3 class="block-title">{{ t('omp.floatBallLabel') }}</h3>
+          <div class="field-row">
+            <span class="field-label">{{ t('omp.floatBallLabel') }}</span>
+            <div class="field-control">
+              <MyToggle
+                v-model="settings.floatBallEnabled"
+                :aria-label="t('omp.floatBallLabel')"
+                :disabled="!isTauriRuntime()"
+                @update:model-value="toggleFloatBall"
+              />
+            </div>
+          </div>
+          <p class="block-hint">{{ t('omp.floatBallHint') }}</p>
+          <!-- 展示口径：球 / 面板 / 托盘三处共用，所以放在悬浮球设置里而不是某一处面板内 -->
+          <div class="field-row">
+            <span class="field-label">{{ t('omp.quotaDisplayLabel') }}</span>
+            <div class="field-control">
+              <MySegmented
+                :model-value="settings.quotaDisplayMode"
+                :options="quotaDisplayOptions"
+                :aria-label="t('omp.quotaDisplayLabel')"
+                @update:model-value="onQuotaDisplayMode"
+              />
+            </div>
+          </div>
+          <p class="block-hint">{{ t('omp.quotaDisplayHint') }}</p>
+        </section>
+
+        <section class="settings-block">
+          <h3 class="block-title">{{ t('omp.desktopPetLabel') }}</h3>
+          <div class="field-row">
+            <span class="field-label">{{ t('omp.desktopPetLabel') }}</span>
+            <div class="field-control">
+              <MyToggle
+                v-model="settings.desktopPetEnabled"
+                :aria-label="t('omp.desktopPetLabel')"
+                :disabled="!isTauriRuntime()"
+                @update:model-value="toggleDesktopPet"
+              />
+            </div>
+          </div>
+          <div class="field-row">
+            <span class="field-label">{{ t('omp.desktopPetPickLabel') }}</span>
+            <div class="field-control pet-pick">
+              <span class="pet-current-name">
+                {{ settings.desktopPetSlug ? settings.desktopPetName || settings.desktopPetSlug : t('omp.desktopPetRandom') }}
+              </span>
+              <MyButton
+                variant="secondary"
+                size="small"
+                :aria-label="t('omp.desktopPetPickLabel')"
+                @click="petBrowserOpen = true"
+              >
+                {{ t('omp.petBrowserOpen') }}
+              </MyButton>
+            </div>
+          </div>
+          <p class="block-hint">{{ t('omp.desktopPetHint') }}</p>
+          <p class="block-hint">{{ t('omp.desktopPetOfflineHint') }}</p>
+          <p class="block-hint">{{ t('omp.desktopPetLicenseHint') }}</p>
+        </section>
+
+        <!-- 宠物管理：当前宠物预览 + 官网代码导入 + 本地宠物库 -->
+        <PetBrowser v-model="petBrowserOpen" />
       </template>
 
       <template v-if="activeKey == 'terminal'">
@@ -1465,38 +1486,36 @@ function backToWorkbench() {
       </template>
 
       <template v-if="activeKey == 'about'">
+        <!--
+          页头已经有一个 20px 的「关于」大标题，这里不再重复一个同名的 block-title：
+          其他分区的 block-title 是「语言 / 外观」这类真实分组标题，重复标题正是
+          「这一页看着和其它页不一样」的主因。
+        -->
         <section class="settings-block is-about">
-          <h3 class="block-title">{{ t('omp.settingsAbout') }}</h3>
           <!--
             版本信息与更新入口与左下角版本号点开的「关于」**共用同一实现**
             （AboutUpdateSection）：两处曾各画一套，设置页这边只有只读版本号，
             没有更新提示也没有更新按钮，用户在这个页面里根本看不到有新版本。
           -->
           <AboutUpdateSection />
-          <div class="field-row">
+          <div class="field-row about-field-row">
             <span class="field-label">{{ t('omp.frameworkLabel') }}</span>
-            <span class="field-control mono-text">{{ frameworkVersion }}</span>
+            <span class="field-control framework-value">{{ frameworkVersion }}</span>
           </div>
           <p class="block-hint">{{ t('omp.aboutDesc') }}</p>
-          <!--
-            omp 自身的存储回收（会话冷归档 / 无引用 blob / WAL）走 `omp gc`：
-            与本应用的回收站、缓存是两套东西，故挂在版本信息这一栏旁，
-            标题行显式说明它动的是「引擎侧」存储。
-          -->
-          <h4 class="credits-title">{{ t('omp.gcTitle') }}</h4>
-          <OmpGcPanel />
-          <!--
-            致谢：本应用参考/构建于其上的开源项目。链接统一走 openExternalUrl
-            （Tauri 里 window.open 到系统浏览器），列表数据在 creditProjects。
-          -->
-          <div class="about-credits">
-            <h4 class="credits-title">{{ t('omp.aboutCreditsTitle') }}</h4>
-            <ul class="credits-list">
-              <li v-for="project in creditProjects" :key="project.url">
-                <a :href="project.url" @click.prevent="openExternalUrl(project.url)">{{ project.name }}</a>
-              </li>
-            </ul>
-          </div>
+        </section>
+
+        <!--
+          致谢：本应用参考/构建于其上的开源项目。链接统一走 openExternalUrl
+          （Tauri 里 window.open 到系统浏览器），列表数据在 creditProjects。
+        -->
+        <section class="settings-block">
+          <h3 class="block-title">{{ t('omp.aboutCreditsTitle') }}</h3>
+          <ul class="credits-list">
+            <li v-for="project in creditProjects" :key="project.url">
+              <a :href="project.url" @click.prevent="openExternalUrl(project.url)">{{ project.name }}</a>
+            </li>
+          </ul>
         </section>
       </template>
         </div>
@@ -1713,18 +1732,24 @@ function backToWorkbench() {
   --about-label-width: 120px;
 }
 
-/* 致谢：参考的开源项目，横向流式排布，链接走主题色 */
-.about-credits {
-  margin-top: $space-3;
-}
-
-.credits-title {
-  margin: 0 0 $space-1;
+/* 「界面框架」的值：与共用组件里的 .version-value 同款（等宽 + 正文字号 + 主文字色），
+   否则它比上面四行版本号小一号还更淡，一眼看是两套排版 */
+.framework-value {
+  font-family: $font-mono;
   font-size: $fs-sm;
-  font-weight: 600;
-  color: var(--text-secondary);
+  color: var(--text-primary);
 }
 
+/*
+ * 「关于」页里的字段行：标签与上面的版本行（.version-label）对齐。
+ * 全局 .field-row > .field-label 有 6px 的 padding-top，是给 32px 高的控件做垂直居中的；
+ * 这一行的右边是纯文本（15px 行高），照搬会让标签比值低 6px，看着没对齐。
+ */
+.about-field-row > .field-label {
+  padding-top: 0;
+}
+
+/* 致谢：参考的开源项目，横向流式排布，链接走主题色 */
 .credits-list {
   margin: 0;
   padding: 0;
@@ -1797,12 +1822,5 @@ function backToWorkbench() {
 .bg-url-input {
   flex: 1;
   min-width: 200px;
-}
-
-.mono-text {
-  font-family: $font-mono;
-  font-size: $fs-xs;
-  color: var(--text-secondary);
-  overflow-wrap: anywhere;
 }
 </style>

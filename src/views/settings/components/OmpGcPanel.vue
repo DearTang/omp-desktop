@@ -2,9 +2,11 @@
 /**
  * omp 存储回收（`omp gc`）的入口。
  *
- * 为什么放在「关于」这一栏：它维护的是**引擎侧**的存储（会话冷归档、无引用 blob、
- * WAL、崩溃报告），和桌面端自己的缓存 / 回收站不是同一份东西；放在一起会让用户
- * 以为清的是应用数据。
+ * 为什么放在设置 → 基础分区、紧挨「回收站」：它维护的是**引擎侧**的存储
+ * （会话冷归档、无引用 blob、WAL、崩溃报告），和桌面端自己的缓存 / 回收站不是
+ * 同一份东西，所以标题行显式说明它动的是引擎侧；而挨着回收站放，gcHint 里
+ * 「与本应用的回收站是两套东西」这句话正好把两者的边界说清。
+ * （此前挂在「关于」分区，会被当成版本信息的一部分。）
  *
  * 两条不可让步的约定：
  * 1. **先预览、再执行**。omp 的 gc 默认 dry-run（不传 --apply 不动任何文件），
@@ -105,31 +107,45 @@ async function run(apply: boolean): Promise<void> {
 </script>
 
 <template>
-  <div class="gc-block">
-    <p class="gc-hint">{{ t('omp.gcHint') }}</p>
-    <div class="gc-flags">
-      <MyCheckbox
-        v-for="flag in OMP_GC_FLAGS"
-        :key="flag"
-        :model-value="selectedSet.has(flag)"
-        size="small"
-        @update:model-value="(value: unknown) => toggle(flag, value === true)"
-      >
-        {{ labelOf(flag) }}
-      </MyCheckbox>
+  <div>
+    <!--
+      用设置页的字段原语（.field-row / .field-label / .field-control）排版，
+      与同页其它区块同一套列宽与间距；此前面板自带一套左对齐的排版，
+      混在「基础」分区里看着像另一个页面。
+    -->
+    <div class="field-row">
+      <span class="field-label">{{ t('omp.gcScopeLabel') }}</span>
+      <div class="field-control">
+        <div class="gc-flags">
+          <MyCheckbox
+            v-for="flag in OMP_GC_FLAGS"
+            :key="flag"
+            :model-value="selectedSet.has(flag)"
+            size="small"
+            @update:model-value="(value: unknown) => toggle(flag, value === true)"
+          >
+            {{ labelOf(flag) }}
+          </MyCheckbox>
+        </div>
+      </div>
     </div>
-    <div class="gc-actions">
-      <MyButton size="small" variant="secondary" :loading="running" :disabled="!canRun" @click="run(false)">
-        {{ t('omp.gcPreview') }}
-      </MyButton>
-      <!--
-        执行按钮与预览按钮分开、且明确标注不可逆：用户可能跳过预览直接点执行，
-        所以二次确认不能省（预览与执行之间磁盘状态也可能已变）。
-      -->
-      <MyButton size="small" variant="danger" outline :loading="running" :disabled="!canRun" @click="run(true)">
-        {{ t('omp.gcApply') }}
-      </MyButton>
+    <!-- 操作行：标签位留空，按钮与上一行的控件列左缘对齐（同页代理区块同款写法） -->
+    <div class="field-row">
+      <span class="field-label" />
+      <div class="field-control">
+        <MyButton size="small" variant="secondary" :loading="running" :disabled="!canRun" @click="run(false)">
+          {{ t('omp.gcPreview') }}
+        </MyButton>
+        <!--
+          执行按钮与预览按钮分开、且明确标注不可逆：用户可能跳过预览直接点执行，
+          所以二次确认不能省（预览与执行之间磁盘状态也可能已变）。
+        -->
+        <MyButton size="small" variant="danger" outline :loading="running" :disabled="!canRun" @click="run(true)">
+          {{ t('omp.gcApply') }}
+        </MyButton>
+      </div>
     </div>
+    <p class="block-hint">{{ t('omp.gcHint') }}</p>
 
     <MyDialog
       :model-value="mode !== null"
@@ -154,26 +170,11 @@ async function run(apply: boolean): Promise<void> {
 </template>
 
 <style scoped lang="scss">
-.gc-block {
-  padding: $space-2 0 0;
-}
-
-.gc-hint {
-  font-size: $fs-sm;
-  color: var(--text-tertiary);
-  margin-bottom: $space-2;
-}
-
+/* 清理项一行排开：勾选项本身不换行时一行放得下，超出宽度再折行 */
 .gc-flags {
   display: flex;
   flex-wrap: wrap;
-  gap: $space-3;
-  margin-bottom: $space-2;
-}
-
-.gc-actions {
-  display: flex;
-  gap: $space-2;
+  gap: $space-2 $space-3;
 }
 
 .gc-running {

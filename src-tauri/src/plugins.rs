@@ -22,6 +22,11 @@ use crate::omp_bin::spawn_omp;
 
 /// 只读查询（list / doctor）等待上限
 const QUERY_TIMEOUT: Duration = Duration::from_secs(60);
+/// `plugin upgrade --dry-run` 等待上限：多数情况只读已落盘的市场缓存，但插件源
+/// 需要重新抓取时 omp 会真的走网络（dry-run 输出里就有 "the new version is known
+/// only after fetching its source"），不能按纯本地查询给 60s。给到与真升级同量级，
+/// 超时会让前端静默保留上一次结果，用户侧表现为「永远检测不到新版本」且无提示。
+const DRY_RUN_TIMEOUT: Duration = Duration::from_secs(180);
 /// 写操作（install / uninstall / upgrade / marketplace add）等待上限：涉及网络
 const MUTATE_TIMEOUT: Duration = Duration::from_secs(300);
 /// 返回给前端的输出上限（字符数），避免长日志塞爆 IPC
@@ -145,6 +150,30 @@ pub struct PluginDoctorCheck {
     pub fixed: bool,
 }
 
+/// 待更新的已装插件（`omp plugin upgrade --dry-run` 的权威结论）
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginUpdateEntry {
+    /// `name@marketplace`
+    pub id: String,
+    /// 插件名（id 去掉 `@marketplace` 后缀）；卡片只显示这个，前端不自己切字符串
+    pub name: String,
+    /// 已装版本
+    pub current: String,
+    /// 市场里的新版本
+    pub latest: String,
+}
+
+/// 插件更新检查结果
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginUpdateCheck {
+    /// 有新版本的插件
+    pub updates: Vec<PluginUpdateEntry>,
+    /// 检查失败的原因；空串表示检查成功（哪怕没有更新）
+    pub error: String,
+}
+
 // ============ 路径 ============
 
 fn home_dir() -> Option<PathBuf> {
@@ -221,11 +250,12 @@ fn display_command(args: &[String]) -> String {
     parts.join(" ")
 }
 
-/// 执行 omp 插件命令：无窗口、stdout/stderr 全量读取（防管道写满阻塞）、带超时。
+/// 执行 omp 插件命令，stdout 与 stderr **分开**返回。
 ///
-/// 代理环境按设置页收敛：市场源的 git clone 与插件安装的 npm 拉包都走网络，
-/// 继承 HKLM 预置的企业代理会让 clone 以 503 / close_notify 失败。
-fn run_omp(args: &[String], timeout: Duration) -> Result<(Option<i32>, String), String> {
+/// 调用方按语义选流：解析结构化输出（JSON / dry-run 清单）只认 stdout——
+/// stderr 里固定有 `Warning: MCP server … failed to connect` 之类的告警，
+/// 混进来会毁掉解析边界（skill_security 的 `EOF while parsing a list` 同类）。
+fn run_omp_split(args: &[String], timeout: Duration) -> Result<(Option<i32>, String, String), String> {
     if args.is_empty() {
         return Err("插件命令为空".to_string());
     }
@@ -273,18 +303,26 @@ fn run_omp(args: &[String], timeout: Duration) -> Result<(Option<i32>, String), 
         }
     };
 
-    let mut text = stdout_handle.and_then(|handle| handle.join().ok()).unwrap_or_default();
-    if let Some(stderr) = stderr_handle.and_then(|handle| handle.join().ok()) {
-        let trimmed = stderr.trim();
-        if !trimmed.is_empty() {
-            if !text.trim().is_empty() {
-                text.push('\n');
-            }
-            text.push_str(trimmed);
-        }
-    }
+    let stdout = stdout_handle.and_then(|handle| handle.join().ok()).unwrap_or_default();
+    let stderr = stderr_handle.and_then(|handle| handle.join().ok()).unwrap_or_default();
+    Ok((status.code(), stdout, stderr))
+}
 
-    Ok((status.code(), truncate(text.trim().to_string())))
+/// 执行 omp 插件命令：无窗口、stdout/stderr 全量读取（防管道写满阻塞）、带超时。
+///
+/// 返回**合并流**（stdout 在前，stderr 追加在后）。只用于「给人看」或「抠 JSON」的
+/// 旧路径；需要区分流的调用方用 `run_omp_split`。
+fn run_omp(args: &[String], timeout: Duration) -> Result<(Option<i32>, String), String> {
+    let (code, stdout, stderr) = run_omp_split(args, timeout)?;
+    let mut text = stdout;
+    let trimmed = stderr.trim();
+    if !trimmed.is_empty() {
+        if !text.trim().is_empty() {
+            text.push('\n');
+        }
+        text.push_str(trimmed);
+    }
+    Ok((code, truncate(text.trim().to_string())))
 }
 
 /// 从命令输出里抠出 JSON：整体解析失败时，取首个 `{`/`[` 到末个 `}`/`]` 的子串
@@ -926,6 +964,107 @@ pub async fn plugin_marketplace_update(name: Option<String>) -> Result<PluginCom
     .map_err(|err| format!("市场刷新任务异常：{err}"))?
 }
 
+/// 解析 `omp plugin upgrade --dry-run` 的输出，取出待更新项。
+///
+/// dry-run 输出形如（stdout）：
+/// `[dry-run] Would upgrade mattpocock-skills@mattpocock (user): 1.3.1 -> 1.3.2`
+///
+/// 为什么用 dry-run 而不是自己比对市场清单：市场清单里插件条目的 `version`
+/// 字段**经常是空的**（anthropic / ponytail / claude-plugins-official 全都空，
+/// 版本只写在各插件目录的 `.claude-plugin/plugin.json` 里），自己比对永远
+/// 判不出「有新版本」。dry-run 走的是 omp 自己的安装记录与市场源，结论权威。
+///
+/// 只认 `"): "` 这一个分隔符：`rsplit_once` 之外的切法都会在 id 自带冒号时
+/// 把 id 与版本一起切错——marketplace 允许 git URL 形态（`git@github.com:org/repo`），
+/// 那时 `name@marketplace` 里就带冒号。
+fn parse_dry_run_upgrades(output: &str) -> Vec<PluginUpdateEntry> {
+    let mut out = Vec::new();
+    for line in output.lines() {
+        let Some(rest) = line.trim().strip_prefix("[dry-run] Would upgrade ") else {
+            continue;
+        };
+        // `name@marketplace (scope): from -> to`
+        let Some((id, versions)) = rest.split_once("): ") else {
+            continue;
+        };
+        // 去掉 ` (scope)` 尾巴；无 scope 的形态整段保留
+        let id = id.split_once(" (").map(|(head, _)| head).unwrap_or(id).trim();
+        let Some((from, to)) = versions.split_once("->") else {
+            continue;
+        };
+        let current = from.trim();
+        let latest = to.trim();
+        if id.is_empty() || current.is_empty() || latest.is_empty() {
+            continue;
+        }
+        // name 取最后一个 `@` 之前的部分：插件名可能自带 `@`（npm scope 包），
+        // 分隔符是「插件名与 marketplace 之间」的那个 @
+        let name = id.rsplit_once('@').map(|(head, _)| head).filter(|head| !head.is_empty()).unwrap_or(id);
+        out.push(PluginUpdateEntry {
+            id: id.to_string(),
+            name: name.to_string(),
+            current: current.to_string(),
+            latest: latest.to_string(),
+        });
+    }
+    out
+}
+
+/// 检查已装插件是否有新版本。
+///
+/// 不做市场刷新：刷新是重活（git clone 全市场目录），且在目录被占用时会
+/// 整个失败（实测 EPERM rename）。更新判定交给 omp 自己的 dry-run，它读的是
+/// 已落盘的市场缓存，足以判断版本差距。
+fn check_plugin_updates_impl() -> PluginUpdateCheck {
+    let args = vec![arg("plugin"), arg("upgrade"), arg("--dry-run")];
+    match run_omp_split(&args, DRY_RUN_TIMEOUT) {
+        // 只解析 stdout：stderr 里是 MCP 断连告警 / git 进度回显，混进来会造出幽灵升级项
+        Ok((Some(0), stdout, _)) => PluginUpdateCheck {
+            updates: parse_dry_run_upgrades(&stdout),
+            error: String::new(),
+        },
+        Ok((code, stdout, stderr)) => {
+            // 人看的归人看：stdout 与 stderr 都可能是原因所在，各取尾部
+            let tail = [stdout.as_str(), stderr.as_str()]
+                .iter()
+                .flat_map(|text| text.lines().rev().take(2))
+                .collect::<Vec<_>>()
+                .join(" / ");
+            let exit = match code {
+                Some(code) => format!("退出码 {code}"),
+                None => "命令被信号中断".to_string(),
+            };
+            let error = if tail.is_empty() {
+                format!("检查插件更新失败（{exit}）")
+            } else {
+                format!("检查插件更新失败（{exit}）：{tail}")
+            };
+            log::warn!("omp plugin upgrade --dry-run 失败：{error}");
+            PluginUpdateCheck {
+                updates: Vec::new(),
+                error,
+            }
+        }
+        Err(err) => {
+            log::warn!("omp plugin upgrade --dry-run 执行失败：{err}");
+            PluginUpdateCheck {
+                updates: Vec::new(),
+                error: err,
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn plugin_check_updates() -> PluginUpdateCheck {
+    tauri::async_runtime::spawn_blocking(check_plugin_updates_impl)
+        .await
+        .unwrap_or_else(|err| PluginUpdateCheck {
+            updates: Vec::new(),
+            error: format!("插件更新检查任务异常：{err}"),
+        })
+}
+
 #[tauri::command]
 pub async fn plugin_doctor(fix: bool) -> Result<Vec<PluginDoctorCheck>, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -1037,5 +1176,55 @@ mod tests {
         assert!(entry.manifest_skills_declared);
         assert!(entry.skill_roots.is_empty());
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn parse_dry_run_upgrades_reads_pending_updates() {
+        // 实测 omp 的 dry-run 输出形态（2026-10-30，omp 18.14.0）
+        let output = "[dry-run] Would upgrade mattpocock-skills@mattpocock (user): 1.3.1 -> 1.3.2\n\
+[dry-run] Would upgrade ponytail@ponytail (user): 5.3.2 -> 5.3.3\n";
+        let updates = parse_dry_run_upgrades(output);
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0].id, "mattpocock-skills@mattpocock");
+        assert_eq!(updates[0].name, "mattpocock-skills");
+        assert_eq!(updates[0].current, "1.3.1");
+        assert_eq!(updates[0].latest, "1.3.2");
+        assert_eq!(updates[1].id, "ponytail@ponytail");
+        assert_eq!(updates[1].name, "ponytail");
+        assert_eq!(updates[1].current, "5.3.2");
+        assert_eq!(updates[1].latest, "5.3.3");
+    }
+
+    #[test]
+    fn parse_dry_run_upgrades_splits_name_at_last_at_sign() {
+        // 插件名自带 @（npm scope 包）：name 必须取完整 scope 名，
+        // 不能按首个 @ 切成 "@anthropic"
+        let output = "[dry-run] Would upgrade @anthropic/claude-plugins@anthropic (user): 1.0.0 -> 1.1.0\n";
+        let updates = parse_dry_run_upgrades(output);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].id, "@anthropic/claude-plugins@anthropic");
+        assert_eq!(updates[0].name, "@anthropic/claude-plugins");
+    }
+
+    #[test]
+    fn parse_dry_run_upgrades_handles_id_containing_colon() {
+        // marketplace 允许 git URL 形态，`name@marketplace` 自带冒号：
+        // 拿首个冒号切会把 id 与版本都切错
+        let output = "[dry-run] Would upgrade foo@git@github.com:org/repo (user): 1.0.0 -> 2.0.0\n";
+        let updates = parse_dry_run_upgrades(output);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].id, "foo@git@github.com:org/repo");
+        assert_eq!(updates[0].current, "1.0.0");
+        assert_eq!(updates[0].latest, "2.0.0");
+    }
+
+    #[test]
+    fn parse_dry_run_upgrades_ignores_non_upgrade_lines() {
+        // 已是最新时 omp 只打印一行总结，不含任何待升级项
+        let output = "[dry-run] All marketplace plugins are up to date\n";
+        assert!(parse_dry_run_upgrades(output).is_empty());
+        // 其它前缀（reinstall / validate）不算「有新版本」，不能混进更新列表
+        let output = "[dry-run] Would reinstall foo@bar (user); the new version is known only after fetching its source\n";
+        assert!(parse_dry_run_upgrades(output).is_empty());
     }
 }

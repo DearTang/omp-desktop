@@ -286,6 +286,45 @@ describe('插件安全门禁与扫描', () => {
     expect(wrapper.find('.plugin-scan-progress').classes()).not.toContain('running')
   })
 
+  /**
+   * 回归：单插件扫描不再占 busy（那是写操作的全局锁），连点同一行的「扫描」
+   * 按钮会绕过 busy / scanAllRunning 两道守卫，对同一插件并发发两条扫描会话。
+   * 判据是 IPC 调用次数：在飞期间按钮必须置灰，且 runScan 入口也要挡一次
+   * （ disabled 是 UI 层，程序触发的 click 不经过它）。
+   */
+  it('扫描进行中连点同一插件只发一次扫描会话', async () => {
+    const firstScan = deferred<SkillScanOutcome>()
+    commandMocks.skillSecurityState.mockResolvedValue({
+      ...EMPTY_SECURITY,
+      installed: [securityStatus({ pluginId: 'one', name: 'One' })],
+    })
+    commandMocks.scanPluginSkills.mockReturnValueOnce(firstScan.promise)
+    const wrapper = await mountPanel()
+    await flushPromises()
+
+    await wrapper.findAll('.plugin-seg-item')[2]!.trigger('click')
+    await flushPromises()
+    const scanButton = wrapper
+      .findAllComponents({ name: 'MyButton' })
+      .find((button) => button.text().includes('扫描') && !button.text().includes('全部'))!
+    scanButton.vm.$emit('click')
+    await flushPromises()
+    expect(commandMocks.scanPluginSkills).toHaveBeenCalledTimes(1)
+
+    // 在飞期间按钮置灰，且再次触发 click 不会穿透到第二条会话
+    expect(scanButton.props('disabled')).toBe(true)
+    scanButton.vm.$emit('click')
+    scanButton.vm.$emit('click')
+    await flushPromises()
+    expect(commandMocks.scanPluginSkills).toHaveBeenCalledTimes(1)
+
+    firstScan.resolve(scanOutcome({ pluginId: 'one' }))
+    await flushPromises()
+    expect(commandMocks.scanPluginSkills).toHaveBeenCalledTimes(1)
+    // 收尾后按钮恢复可点
+    expect(scanButton.props('disabled')).toBe(false)
+  })
+
   it('安装进行中弹出进度对话框；同名包冲突时询问是否覆盖，确认后带 --force 重试', async () => {
     const firstInstall = deferred<PluginCommandResult>()
     commandMocks.installPlugin

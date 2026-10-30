@@ -20,17 +20,24 @@ import { useAppUpdateStore } from '@/stores/modules/app-update'
 
 setupMyUII18n(i18n)
 
+/** 建议版本来源替身：面板挂载时向后台拉一次，测试里不联网 */
+let recommended = ref('18.14.0')
+vi.mock('@/services/omp/recommended-version', () => ({
+  fetchRecommendedOmpVersion: () => Promise.resolve(recommended.value),
+}))
+
 /** omp CLI 健康状态替身：About 面板只读 status/按钮回调，不真跑检查。
  *  默认 latest（已装且最新）——「无新版本」旧用例据此断言不出现状态按钮 */
 const openGuideMock = vi.fn()
 let healthStatus = ref('latest')
+let healthCurrent = ref('')
 
 vi.mock('@/composables/useOmpHealth', () => ({
   useOmpHealth: () => ({
     status: healthStatus,
     checking: ref(false),
     installed: ref(false),
-    current: ref(''),
+    current: healthCurrent,
     latest: ref(''),
     upstream: ref(''),
     diagnosis: ref(''),
@@ -69,12 +76,60 @@ function actionButtons(wrapper: ReturnType<typeof mountSection>): string[] {
 describe('AboutUpdateSection 实际渲染', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
+    healthCurrent.value = ''
+    recommended.value = '18.14.0'
   })
 
   it('没有新版本时不出现更新按钮（不误报）', () => {
     const wrapper = mountSection()
     expect(wrapper.text()).toContain('v')         // 应用版本行在
     expect(actionButtons(wrapper)).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('omp CLI 低于建议版本时在顶部给出黄底提示', async () => {
+    healthCurrent.value = '18.10.0'
+    const wrapper = mountSection()
+    await wrapper.vm.$nextTick()
+    await wrapper.vm.$nextTick()
+
+    const alert = wrapper.find('.my-alert')
+    expect(alert.exists(), '低于建议版本应有提示条').toBe(true)
+    expect(alert.classes()).toContain('my-alert--warning')
+    expect(alert.text()).toContain('18.10.0')
+    expect(alert.text()).toContain('18.14.0')
+    wrapper.unmount()
+  })
+
+  it('omp CLI 达到建议版本时不显示提示条', async () => {
+    healthCurrent.value = '18.14.0'
+    const wrapper = mountSection()
+    await wrapper.vm.$nextTick()
+    await wrapper.vm.$nextTick()
+
+    expect(wrapper.find('.my-alert').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('读不到当前 omp 版本时不比较（不造提示）', async () => {
+    healthCurrent.value = ''
+    const wrapper = mountSection()
+    await wrapper.vm.$nextTick()
+    await wrapper.vm.$nextTick()
+
+    expect(wrapper.find('.my-alert').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('建议版本只出现在提示条里，不再单列一行', async () => {
+    healthCurrent.value = '18.10.0'
+    const wrapper = mountSection()
+    await wrapper.vm.$nextTick()
+    await wrapper.vm.$nextTick()
+
+    // 版本表只有「应用版本 / 构建时间 / omp CLI」三行，不再有「建议 omp 版本」行
+    const labels = wrapper.findAll('.version-label').map((el) => el.text())
+    expect(labels).toEqual(['应用版本', '构建时间', 'omp CLI'])
     wrapper.unmount()
   })
 

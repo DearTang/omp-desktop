@@ -24,6 +24,12 @@
   漏引时 `.my-icon` / `.my-result-state` 全丢，SVG 图标被拉伸成巨大色块。
 - 版本号唯一来源 `src-tauri/Cargo.toml`；Cargo 缓存 `CARGO_HOME=G:/Rust/cargo_cache`，
   target-dir 由 `G:/Rust/cargo_cache/config.toml` 指向 `G:/Rust/cargo_target`。
+- **建议 omp 版本（桌面端适配的 omp 下限）**：后台值在仓库根目录
+  `omp-recommended.json`（`{"recommendedOmpVersion":"18.14.0"}`），改完 push 到 Gitee
+  `main` 即对全体已装机用户生效，不必发版；拉取与兜底在
+  `src/services/omp/recommended-version.ts`（取不到 / 格式非法 → 回落
+  `src/config/ompInstall.ts` 的 `OMP_RECOMMENDED_VERSION` 内置默认值）。
+  界面在 `AboutUpdateSection.vue`：当前 omp 低于建议版本时顶部显示黄底提示条。
 - 自进化链路（会话扫描 → 候选 → 人工确认 → 写 `AGENTS.evolved.md`）：`docs/agent-evolution.md`。
 - **开发前设计质疑闸门 / 设计红线单一权威**：`docs/12-design-review.md`
   （命中触发清单必须先停下问，不得直接实现）。

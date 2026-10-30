@@ -11,7 +11,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryHistory, createRouter } from 'vue-router'
-import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
+import { enableAutoUnmount, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import ElementPlus from 'element-plus'
 import { setupMyUII18n } from 'myui'
@@ -22,8 +22,10 @@ import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { resetRunLogForTest } from '@/services/omp/session-run-log'
 import { nextCopyName } from '@/services/omp/session-copy-names'
 
-const { copySessionMock } = vi.hoisted(() => ({
+const { copySessionMock, writeTextMock } = vi.hoisted(() => ({
   copySessionMock: vi.fn<(file: string) => Promise<unknown>>(),
+  // 侧栏「复制会话 ID / 复制会话文件路径」共用 navigator.clipboard
+  writeTextMock: vi.fn<(text: string) => Promise<void>>(),
 }))
 
 // 只替换 copySession：其余命令（列表/归档等）继续走 mock 桥接层，避免真实 IPC
@@ -54,7 +56,7 @@ setupMyUII18n(i18n)
 const emptyView = { render: () => null }
 let pinia: ReturnType<typeof createPinia>
 
-async function mountSidebar() {
+async function mountSidebar(): Promise<{ wrapper: VueWrapper; router: ReturnType<typeof createRouter> }> {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [
@@ -90,7 +92,7 @@ function seedTasks(tasks: Array<{ id: string; title: string; cwd: string; modifi
 }
 
 /** 会话行下拉里带「复制会话」的那一个（单会话场景下唯一） */
-function findSessionCopyDropdown(wrapper: ReturnType<typeof mount>) {
+function findSessionCopyDropdown(wrapper: VueWrapper) {
   return wrapper
     .findAllComponents({ name: 'MyDropdown' })
     .find((candidate) =>
@@ -105,6 +107,10 @@ beforeEach(() => {
   setActivePinia(pinia)
   resetRunLogForTest()
   copySessionMock.mockReset()
+  writeTextMock.mockReset()
+  writeTextMock.mockResolvedValue(undefined)
+  // jsdom 没有剪贴板实现，装一个可断言的替身
+  Object.defineProperty(navigator, 'clipboard', { value: { writeText: writeTextMock }, configurable: true })
   copySessionMock.mockImplementation(async (file: string) => ({
     id: 'copy-0001',
     title: '会话 A',
@@ -180,6 +186,76 @@ describe('侧栏「复制会话」', () => {
     await flushPromises()
 
     expect(copySessionMock).not.toHaveBeenCalled()
+  })
+})
+
+describe('侧栏「复制会话 ID」/「复制会话文件路径」', () => {
+  /** 找到带目标 command 的会话下拉（单会话场景下唯一） */
+  function findSessionDropdown(wrapper: VueWrapper, command: string) {
+    return wrapper
+      .findAllComponents({ name: 'MyDropdown' })
+      .find((candidate) =>
+        ((candidate.props('items') as Array<{ command?: string }>) ?? []).some((item) => item.command === command),
+      )
+  }
+
+  it('两个菜单项都在，文案与语言包一致', async () => {
+    seedTasks([{ id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 }])
+    const { wrapper } = await mountSidebar()
+
+    for (const [command, key] of [
+      ['copyId', 'omp.menuCopySessionId'],
+      ['copyPath', 'omp.menuCopySessionPath'],
+    ] as const) {
+      const dropdown = findSessionDropdown(wrapper, command)
+      expect(dropdown, command).toBeDefined()
+      const label = (dropdown!.props('items') as Array<{ command?: string; label?: string }>).find(
+        (item) => item.command === command,
+      )?.label
+      expect(label).toBe(i18n.global.t(key))
+    }
+  })
+
+  it('点「复制会话 ID」把会话 id 写进剪贴板', async () => {
+    seedTasks([{ id: 'session-abc', title: '会话 A', cwd: 'F:\\proj1', modified: 300 }])
+    const { wrapper } = await mountSidebar()
+
+    findSessionDropdown(wrapper, 'copyId')!.vm.$emit('command', { command: 'copyId', label: '' })
+    await flushPromises()
+
+    expect(writeTextMock).toHaveBeenCalledWith('session-abc')
+  })
+
+  it('点「复制会话文件路径」把会话文件绝对路径写进剪贴板', async () => {
+    seedTasks([{ id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 }])
+    const { wrapper } = await mountSidebar()
+
+    findSessionDropdown(wrapper, 'copyPath')!.vm.$emit('command', { command: 'copyPath', label: '' })
+    await flushPromises()
+
+    expect(writeTextMock).toHaveBeenCalledWith('F:\\proj1\\a.jsonl')
+  })
+
+  it('会话文件未落盘时不写空串，改为提示', async () => {
+    const tasksStore = useOmpTasksStore()
+    tasksStore.setTasks([
+      {
+        id: 'a',
+        title: '会话 A',
+        cwd: 'F:\\proj1',
+        file: '',
+        timestamp: '2026-09-21T10:00:00Z',
+        modified: 300,
+        size: 0,
+      },
+    ])
+    tasksStore.loadedAt = Date.now()
+    const { wrapper } = await mountSidebar()
+
+    findSessionDropdown(wrapper, 'copyPath')!.vm.$emit('command', { command: 'copyPath', label: '' })
+    await flushPromises()
+
+    expect(writeTextMock).not.toHaveBeenCalled()
   })
 })
 

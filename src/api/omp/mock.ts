@@ -357,6 +357,37 @@ function scriptedAnswer(tabId: string, promptId: unknown, message: string): void
     later(900, () => frame(tabId, { type: 'agent_end', isTerminal: true }))
     return
   }
+  // 引擎自动重试剧本：点名「引擎重试」→ 模拟 omp 退避重试的完整帧序（流中断报错 →
+  // auto_retry_start 退避 8 秒 → 重试回合成功）。预览必备——「正在重试」倒计时占位、
+  // 取消重试入口、退避结束的衔接都靠这条链路，否则浏览器预览无从验证。
+  if (message.includes('引擎重试')) {
+    const failId = `m-retry-fail-${Date.now()}`
+    const okId = `m-retry-ok-${Date.now()}`
+    frame(tabId, { type: 'agent_start' })
+    later(150, () => frame(tabId, { type: 'message_start', message: { id: failId, role: 'assistant' } }))
+    later(300, () =>
+      frame(tabId, { type: 'message_update', message: { id: failId, role: 'assistant' }, data: { type: 'text_delta', delta: '正在生成回答……' } }),
+    )
+    later(900, () =>
+      frame(tabId, {
+        type: 'message_end',
+        message: { id: failId, role: 'assistant', stopReason: 'error', errorMessage: 'OpenAI completions stream stalled while waiting for the next event' },
+      }),
+    )
+    // 退避给足 8 秒：倒计时占位要肉眼可验（真实首次退避仅 375~500ms，一闪而过）
+    later(1000, () => frame(tabId, { type: 'auto_retry_start', attempt: 1, maxAttempts: 10, delayMs: 8000 }))
+    // omp 的时序：退避睡完才 settle 上一回合（isTerminal:false，streaming 不断），再起重试回合
+    later(9100, () => frame(tabId, { type: 'agent_end', isTerminal: false }))
+    later(9200, () => frame(tabId, { type: 'agent_start', reason: 'automatic-retry' }))
+    later(9400, () => frame(tabId, { type: 'message_start', message: { id: okId, role: 'assistant' } }))
+    later(9600, () =>
+      frame(tabId, { type: 'message_update', message: { id: okId, role: 'assistant' }, data: { type: 'text_delta', delta: '（预览）重试成功，回答继续。' } }),
+    )
+    later(9900, () => frame(tabId, { type: 'message_end', message: { id: okId, role: 'assistant', stopReason: 'stop' } }))
+    later(10000, () => frame(tabId, { type: 'auto_retry_end', success: true, attempt: 1 }))
+    later(10100, () => frame(tabId, { type: 'agent_end', isTerminal: true }))
+    return
+  }
   // 思考块：验证折叠态的一行摘要（首个有内容行）
   // agent_start 必须先发：900ms 处的 agent_end 靠它把 streaming 拉起来，
   // 此前被误删成「只有批量段才 start」——于是普通剧本先终态、后 start 再终态，
@@ -1141,6 +1172,16 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
           later(40, () => frame(tabId, { type: 'auto_retry_end', success: false, attempt: 1, finalError: 'Retry cancelled' }))
           later(60, () => response(tabId, id, true))
           break
+        case 'abort_and_restore_queue':
+          // 与真实 omp 同形（18.13.2+）：把撤回的队列原文还回来，让「停止 → 回填
+          // 本地队列 → 可重发」这条链路在预览态可验证（ComposerBar.stopTurn 依赖它）
+          later(40, () =>
+            response(tabId, id, true, {
+              steering: ['（预览）撤回的插话'],
+              followUp: ['（预览）撤回的追问'],
+            }),
+          )
+          break
         default:
           later(30, () => response(tabId, id, true))
       }
@@ -1549,6 +1590,13 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
         command: `omp plugin install ${String(args.target ?? '')}`,
         output: '（预览模式）已模拟安装，未真的调用 omp',
         exitCode: 0,
+        error: '',
+      } as T
+    case 'plugin_check_updates':
+      // 与真实 omp 的 dry-run 结论同形：一条待升级项，让预览态的更新卡片 /
+      // 忽略按钮 / summaryLines 整条链路可验证（恒空等于预览态看不到该功能）
+      return {
+        updates: [{ id: 'mattpocock-skills@mattpocock', name: 'mattpocock-skills', current: '1.3.1', latest: '1.3.2' }],
         error: '',
       } as T
     case 'plugin_upgrade':

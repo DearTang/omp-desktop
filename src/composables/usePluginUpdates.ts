@@ -1,14 +1,17 @@
 /**
- * 市场插件更新检查：启动时刷新市场源并比对已装版本，落后的走左下角更新卡片
+ * 市场插件更新检查：查 omp 自己算出的待升级清单，落后的走左下角更新卡片
  * （通知位置全局规则：更新类一律左下角卡片，不出右上角通知）。
  *
  * 单例状态，与 useOmpHealth 同款形态：App 挂载时 ensureNotified() 跑一次，
  * 之后设置页 / 卡片共享同一份数据，不重复联网。
  */
 import { computed, ref } from 'vue'
-import { listMarketplacePlugins, listPluginMarketplaces, listPlugins, updatePluginMarketplace } from '@/api/omp/commands'
+import {
+  checkPluginUpdates as fetchPluginUpdates,
+  listPluginMarketplaces,
+  updatePluginMarketplace,
+} from '@/api/omp/commands'
 import { isTauriRuntime } from '@/api/omp/bridge'
-import { compareVersions, isVersionOutdated } from '@/services/omp/omp-version'
 import { addMissingRecommended } from '@/services/omp/plugin-markets'
 import { logWarn } from '@/services/logger'
 
@@ -43,39 +46,53 @@ const summaryLines = computed(() =>
   outdated.value.map((item) => `${item.name} ${item.current} → ${item.latest}`),
 )
 
+/**
+ * 查 omp 的待升级清单（`omp plugin upgrade --dry-run`）。
+ *
+ * 不用「市场清单的 version 字段」自己比对：多数市场的清单里插件条目根本没
+ * 写 version（版本只在各插件目录的 manifest 里），比对结果恒为空，插件更新
+ * 永远检测不出来。dry-run 是 omp 自己的结论，权威且快。
+ *
+ * 市场刷新（`omp plugin marketplace update`）单独做，且**失败不阻断检查**：
+ * 刷新是 git clone 全市场目录的重活，在目录被占用时会整体失败（实测 EPERM
+ * rename）。旧实现把刷新放在检查之前并直接 return，结果更新检查被彻底跳过。
+ */
 async function checkPluginUpdates(): Promise<void> {
   if (preview) return
-  // 刷新 + 两次读取整体兜住：检查类逻辑不该在启动路径上抛错（市场目录是 git
-  // 克隆缓存，断网或 marketplaces.json 损坏都会抛）。一次 try 覆盖三条异步调用，
-  // 任一步失败就保持上一次的 outdated，不弹错误也不清空。
   try {
-    // 先刷新市场源再比对：不刷新永远显示「已是最新」。
-    const refreshed = await updatePluginMarketplace()
-    if (!refreshed.ok) return
-    const snapshot = await listPlugins()
-    if (snapshot.error) return
-    const catalogById = new Map((await listMarketplacePlugins()).map((entry) => [entry.id, entry]))
-    // 同一 id 在 user / project 两个 scope 各装一份时 `omp plugin list` 会返回两行
-    // （Rust list_plugins_impl 不按 id 去重），直接 flatMap 会让同一个插件报两次升级。
-    // 按 id 归并：取版本最高的一份当「当前」，其余丢弃——与卡片「一个插件一行」相符。
-    const currentById = new Map<string, (typeof snapshot.marketplace)[number]>()
-    for (const installed of snapshot.marketplace) {
-      const known = currentById.get(installed.id)
-      if (!known || compareVersions(installed.version, known.version) > 0) {
-        currentById.set(installed.id, installed)
-      }
+    const result = await fetchPluginUpdates()
+    if (result.error) {
+      // 检查类逻辑不该在启动路径上抛错：保留上一次结果，不弹错误也不清空。
+      logWarn('plugin-updates', '插件更新检查失败，保留上一次结果', { message: result.error })
+      return
     }
-    const items: PluginUpdateItem[] = []
-    for (const installed of currentById.values()) {
-      const latest = catalogById.get(installed.id)?.version ?? ''
-      if (!latest || !isVersionOutdated(installed.version, latest)) continue
-      items.push({ id: installed.id, name: installed.name, current: installed.version, latest })
-    }
-    outdated.value = items
+    outdated.value = result.updates.map((item) => ({
+      id: item.id,
+      // name 由 Rust 侧从 id 切好（插件名可能自带 @，前端切会切错）
+      name: item.name,
+      current: item.current,
+      latest: item.latest,
+    }))
   } catch (error) {
-    // 静默放弃：保留上一次结果。启动路径不弹错，但要留痕——字段改名 / 命令参数错
     // 属于真实回归，完全无痕会让持续故障永远查不到（与 useOmpHealth 的失败语义一致）。
-    logWarn('plugin-updates', '市场插件更新检查失败，保留上一次结果', {
+    logWarn('plugin-updates', '插件更新检查失败，保留上一次结果', {
+      message: error instanceof Error ? error.message : String(error),
+    })
+  }
+}
+
+/** 刷新市场目录（拉最新清单）。失败只记日志，不影响更新检查。 */
+async function refreshMarketplaces(): Promise<void> {
+  if (preview) return
+  try {
+    const result = await updatePluginMarketplace()
+    if (!result.ok) {
+      logWarn('plugin-updates', '市场目录刷新失败，继续用现有目录检查更新', {
+        message: result.output.split('\n')[0]?.trim() || result.error,
+      })
+    }
+  } catch (error) {
+    logWarn('plugin-updates', '市场目录刷新失败，继续用现有目录检查更新', {
       message: error instanceof Error ? error.message : String(error),
     })
   }
@@ -97,11 +114,18 @@ async function seedDefaultMarketplaces(): Promise<void> {
   if (missing === 0 || added === missing) localStorage.setItem(SEED_FLAG, '1')
 }
 
-/** 启动路径入口：一次会话只查一次；先种默认市场再查更新（无源时更新检查无意义） */
+/**
+ * 启动路径入口：一次会话只查一次。
+ *
+ * 顺序：先种默认市场 → 再查更新（快，立即能提示）→ 最后刷新市场目录，
+ * 刷完再查一次（慢，但结论最新）。刷新不阻断前面的检查。
+ */
 async function ensureNotified(): Promise<void> {
   if (noticed || preview) return
   noticed = true
   await seedDefaultMarketplaces()
+  await checkPluginUpdates()
+  await refreshMarketplaces()
   await checkPluginUpdates()
 }
 
@@ -121,5 +145,6 @@ export function usePluginUpdates() {
     ensureNotified,
     ignoreCurrentVersions,
     recheck: checkPluginUpdates,
+    refreshMarketplaces,
   }
 }

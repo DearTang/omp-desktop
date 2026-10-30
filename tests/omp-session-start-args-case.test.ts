@@ -69,10 +69,12 @@ describe('sessionSpawnModelArgs — resume 撞名归一', () => {
     ).toEqual({ model: 'stepfun/step-5-preview' })
   })
 
-  it('记录值与目录一致：不传 model，仍交给 omp 自己还原（原行为）', () => {
+  it('记录值与目录一致：也显式下发（命中目录就下发，不等启动失败再回退）', () => {
+    // 撞名两行在目录里查得到、大小写也一致，但 omp 的 provider 索引大小写不敏感，
+    // restore 时仍会撞成歧义。只要记录值命中目录就显式下发，不赌 restore 成功。
     expect(
       sessionSpawnModelArgs({ ...base, recordedModel: 'wu-gateway/deepseek-v4.1-flash', knownSelectors: CATALOG }),
-    ).toEqual({})
+    ).toEqual({ model: 'wu-gateway/deepseek-v4.1-flash' })
   })
 
   it('没有目录（catalog 未加载）：不猜，原样交给 omp 还原', () => {

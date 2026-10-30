@@ -157,6 +157,8 @@ const historyItems = computed<CommandItem[]>(() =>
   })),
 )
 const sending = ref(false)
+/** 停止（撤回队列 + 打断）进行中：连点会重复回填同一批撤回文本 */
+const stopping = ref(false)
 const inputRef = ref<InstanceType<typeof ComposerTextarea> | null>(null)
 /**
  * 输入框光标位置（textarea.selectionStart）。斜杠补全以光标为锚点，
@@ -887,6 +889,49 @@ function enqueueCurrent(): boolean {
   extras.resetAfterSend()
   toast(t('omp.queueAdded'), { type: 'success' })
   return true
+}
+
+/**
+ * 停止按钮：先撤回 omp 队列里用户排的消息，再打断（omp 18.13.2+ 的 Esc 同款语义）。
+ *
+ * 为什么不是直接 abort：omp 侧 steering / followUp 队列里的消息（session.steer() 等
+ * 直发路径排上去的）没有桌面端本地副本，只发 abort 会随回合一起丢掉。撤回后按原顺序
+ * 回填本地队列，用户随时可以再发。
+ *
+ * 回填走 queue.enqueue 而不是 enqueueText：撤回的文本是 omp 队列 chip 原文，
+ * 已经含模式指令与附件清单，再过一遍 buildMessage 会二次拼接。
+ *
+ * shortcut: 撤回只回填文本（omp 会随撤回返回 images，这里丢弃）；桌面端没有「带图直发 omp 队列」的入口，实际触发面接近零
+ * 老版本 omp（无此命令）由 abortAndRestoreQueue 内部退回裸 abort，这里看不到差别。
+ */
+async function stopTurn(): Promise<void> {
+  const session = props.session
+  const binding = currentBinding()
+  if (!session || !binding) return
+  stopping.value = true
+  try {
+    const restored = await session.abortAndRestoreQueue()
+    if (!restored) return
+    // await 窗口里可能已经切到别的会话：撤回文本属于旧会话，不能写进新会话的队列
+    if (!isCurrentBinding(binding)) return
+    const texts = [...restored.steering, ...restored.followUp]
+    if (!texts.length) return
+    for (const text of texts) {
+      queue.enqueue({
+        text,
+        preview: text,
+        behavior: 'followUp',
+        images: [],
+        attachments: [],
+        summary: '',
+      })
+    }
+    toast(t('omp.stopRestoredQueue', { n: texts.length }), { type: 'success' })
+  } catch (error) {
+    toast(`${t('omp.stopFailed')}${error instanceof Error ? error.message : String(error)}`, { type: 'error' })
+  } finally {
+    stopping.value = false
+  }
 }
 
 /**
@@ -1782,7 +1827,8 @@ defineExpose({
         size="small"
         variant="danger"
         outline
-        @click="props.session?.abort()"
+        :disabled="stopping"
+        @click="stopTurn()"
       >
         {{ t('omp.stop') }}
       </MyButton>

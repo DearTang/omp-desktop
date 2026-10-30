@@ -54,7 +54,7 @@ export interface SessionUiState {
   forceExpanded: boolean | null
   /**
    * 会话信息栏（消息流顶部状态条）的展开态；null = 跟随设置里的默认值
-   * （`settings.sessionInfoBarExpanded`，设置 → 常规 → 新建会话默认）。
+   * （`settings.sessionInfoBarExpanded`，设置 → 外观）。
    *
    * 存 null 而非 true：默认不该有任何强制，点过顶栏名称框才进入两态
    * （与 forceExpanded 同一思路）。不落盘：重启后回到设置里的默认值。

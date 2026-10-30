@@ -76,6 +76,7 @@ export const showcaseManifest = [
     pages: [
       { path: '/showcase/table-advanced', name: 'ScTableAdvanced', title: '表格进阶', icon: 'Tickets', view: '/showcase/table-advanced' },
       { path: '/showcase/data-display', name: 'ScDataDisplay', title: '展示组件', icon: 'Postcard', view: '/showcase/data-display' },
+      { path: '/showcase/transcript-notes', name: 'ScTranscriptNotes', title: '转录引擎摘要', icon: 'Fold', view: '/showcase/transcript-notes' },
       { path: '/showcase/media', name: 'ScMedia', title: '媒体', icon: 'VideoCamera', view: '/showcase/media' },
       { path: '/showcase/charts', name: 'ScCharts', title: '图表', icon: 'TrendCharts', view: '/showcase/charts' },
       { path: '/showcase/kline', name: 'ScKline', title: 'K 线工作台', icon: 'Histogram', view: '/showcase/kline' },

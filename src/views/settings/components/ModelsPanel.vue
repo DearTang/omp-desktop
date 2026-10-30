@@ -17,7 +17,7 @@
 import { computed, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, MyDialog, MyDraggableList, MyEmpty, MyIcon, confirmDialog, confirmDialogAction, toast } from '@/components/MyUI'
+import { MyButton, MyDialog, MyDraggableList, MyEmpty, MyIcon, confirmDialog, confirmDialogAction, notify, toast } from '@/components/MyUI'
 import type { SelectOption } from '@/components/MyUI'
 import {
   deleteModelsProvider,
@@ -90,7 +90,7 @@ import QuotaQueryDialog from './QuotaQueryDialog.vue'
 import CompactThresholdDialog from './CompactThresholdDialog.vue'
 import ZaiLoginDialog from './ZaiLoginDialog.vue'
 import { ensureModelCatalogFresh, MODEL_CATALOG_TTL_MS } from '@/services/omp/model-catalog'
-import { refreshAllSessionModels } from '@/services/omp/session-registry'
+import { refreshAllSessionModels, runningSessionCount } from '@/services/omp/session-registry'
 import { blankQuotaSource, useQuotaStore } from '@/stores/modules/quota'
 import type { QuotaSource } from '@/api/omp/types'
 
@@ -256,6 +256,22 @@ async function ensureCompactThresholds(payload: OmpCustomProvider): Promise<void
   } catch {
     // 补阈值失败不阻断供应商保存：用户下次打开弹窗会看到未覆盖告警
   }
+}
+
+/**
+ * 落盘成功后的「需重启会话」提醒：omp 子进程启动后不重读 models.yml，
+ * 运行中的会话仍持旧目录（切新模型报 Model not found、改 Key 后继续用
+ * 旧鉴权请求）。没有运行中会话就不打扰——新会话本来就读新配置。
+ */
+function notifyConfigUpdatedIfRunning(): void {
+  const running = runningSessionCount()
+  if (running === 0) return
+  notify({
+    title: t('omp.modelsUpdatedNotifyTitle'),
+    message: t('omp.modelsUpdatedNotifyBody', { n: running }),
+    type: 'warning',
+    duration: 0,
+  })
 }
 
 /* ---------- 配额查询（每个供应商一条配置，托盘/悬浮球/面板都读它） ---------- */
@@ -1231,6 +1247,7 @@ async function importPreset(preset: OmpProviderPreset): Promise<void> {
     // 预设补进来的模型同样改了 models.yml，共享目录快照标脏
     settings.invalidateModelCatalog()
     void refreshAllSessionModels()
+    notifyConfigUpdatedIfRunning()
     // 预设带入的新模型也要有压缩阈值
     void ensureCompactThresholds(merged)
     toast(t('omp.presetMerged', { n: added }), { type: 'success' })
@@ -1374,6 +1391,7 @@ async function saveProvider(): Promise<boolean> {
     markClean()
     // 落盘后通知所有在册 omp 会话重拉目录，让对话窗口的 ModelPicker 立刻看到新模型
     void refreshAllSessionModels()
+    notifyConfigUpdatedIfRunning()
     // 共享目录快照（欢迎页 / 设置页默认模型）也标脏：否则回欢迎页仍是旧清单
     settings.invalidateModelCatalog()
     toast(t('omp.providerSaved'), { type: 'success' })
@@ -1405,6 +1423,7 @@ async function removeProvider(id: string) {
     selection.value = { kind: 'custom', id: '' }
     resetDraft()
     void refreshAllSessionModels()
+    notifyConfigUpdatedIfRunning()
     // 删掉的供应商可能还在共享目录快照里：标脏，回欢迎页/设置页时重拉
     settings.invalidateModelCatalog()
     // 孤儿阈值清理：把它在 compaction.modelThresholds 里的键一并删掉，

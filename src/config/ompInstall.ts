@@ -68,6 +68,18 @@ export const OMP_INSTALL_GUIDES: OmpChannelGuide[] = [
 export const OMP_DOC_URL = 'https://omp.sh'
 
 /**
+ * 内置的建议 omp 版本：**兜底默认值**。
+ *
+ * 真正的建议版本在后台（仓库根目录 `omp-recommended.json`），由
+ * `src/services/omp/recommended-version.ts` 拉取——改一次就让已装机的用户都知道，
+ * 不用等发版。这个常量只在远端取不到 / 内容非法时顶上，保证「关于」面板永远
+ * 有一个可比的版本，不会因为断网就空着或误报。
+ *
+ * 维护方式：调整它 = 已在新版 omp 上验证过桌面端兼容性。
+ */
+export const OMP_RECOMMENDED_VERSION = '18.14.0'
+
+/**
  * 一键安装 / 修复实际执行的命令（必须与 Rust 侧 omp_env 逐字一致：
  * 界面给用户手动复制的就是这些命令，两边不一致时用户照抄的会与实际执行的不同）。
  */

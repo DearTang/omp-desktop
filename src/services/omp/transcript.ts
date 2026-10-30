@@ -329,6 +329,16 @@ export interface AgentStatus {
    * 用户想停只能靠 abort_retry —— 没有这个标记，界面就无从提供取消入口。
    */
   retrying: boolean
+  /**
+   * 自动重试退避的到期时刻（客户端时钟 ms）：0 = 当前没有在等重试。
+   *
+   * 退避窗口里 awaitingResponse 必为 false、引擎路径下 streaming 也常年不动，
+   * 没有它界面就只剩一句静态系统行——首次退避只有 375~500ms，四舍五入成
+   * 「0 秒后自动重试」，看起来像倒计时走完了却什么都没发生（用户实测误报卡死）。
+   * 引擎路径（auto_retry_start 帧带 delayMs）与桌面端错误码重试（auto-retry.ts
+   * 排定时器时）都写它，界面据此在消息流末尾渲染「正在重试」实时倒计时。
+   */
+  retryDeadline: number
 }
 
 /** 用量限制阶段（omp UsageLimitState，按 stage 判别） */
@@ -461,6 +471,7 @@ export function createTranscriptState(): TranscriptState {
       slowModeScope: '',
       autoCompactionEnabled: true,
       retrying: false,
+      retryDeadline: 0,
     },
     uiRequests: [],
     silentRequests: [],
@@ -564,13 +575,13 @@ function bool(record: RawFrame, ...keys: string[]): boolean | undefined {
   return undefined
 }
 
-function list(record: RawFrame, key: string): unknown[] | null {
+export function list(record: RawFrame, key: string): unknown[] | null {
   const value = field(record, key)
   return Array.isArray(value) ? value : null
 }
 
 /** 帧内字符串数组 → `string[]`，全非字符串或空数组时返回 undefined */
-function stringsOf(raw: unknown[] | null): string[] | undefined {
+export function stringsOf(raw: unknown[] | null): string[] | undefined {
   const items = (raw ?? []).filter((item): item is string => typeof item === 'string' && item.length > 0)
   return items.length ? items : undefined
 }
@@ -1571,7 +1582,7 @@ const TOOL_FRAMES = new Set(['tool_execution_start', 'tool_execution_update', 't
 /** session 帧族的成员清单（applyFrame 按它分派） */
 const SESSION_FRAMES = new Set(['session_info_update', 'model_changed', 'thinking_level_changed', 'fast_mode_changed', 'available_commands_update'])
 /** engine 帧族的成员清单（applyFrame 按它分派） */
-const ENGINE_FRAMES = new Set(['auto_compaction_start', 'auto_compaction_end', 'auto_retry_start', 'auto_retry_end', 'retry_fallback_applied', 'retry_fallback_succeeded', 'command_output', 'prompt_result', 'session_settled', 'todo_auto_clear', 'notice', 'extension_error', 'ttsr_triggered', 'config_warnings_changed', 'advisor_yielded'])
+const ENGINE_FRAMES = new Set(['auto_compaction_start', 'auto_compaction_end', 'manual_compaction_start', 'manual_compaction_end', 'auto_retry_start', 'auto_retry_end', 'retry_fallback_applied', 'retry_fallback_succeeded', 'command_output', 'prompt_result', 'session_settled', 'todo_auto_clear', 'notice', 'extension_error', 'ttsr_triggered', 'config_warnings_changed', 'advisor_yielded'])
 /** subagent 帧族的成员清单（applyFrame 按它分派） */
 const SUBAGENT_FRAMES = new Set(['subagent_lifecycle', 'subagent_progress', 'btw_record', 'btw_delta', 'goal_updated'])
 /** extension 帧族的成员清单（applyFrame 按它分派） */
@@ -1587,6 +1598,7 @@ function applyAgentEventGroup(state: TranscriptState, frame: RawFrame, type: str
       // 新回合开始 = 退避已结束。auto_retry_end 是正常路径，但退避被新回合顶掉时
       // 它可能永不到达（此时 retrying 会挂到会话结束，而 exited 守卫只覆盖进程死亡）。
       state.status.retrying = false
+      state.status.retryDeadline = 0
       // 新回合开始：清掉上一回合的失败标记（侧栏红点 → 橙点）
       state.status.lastRunFailed = false
       // agent 已经自己动起来了，不再是「空等后台唤醒」——侧栏提示必须跟着撤，
@@ -1732,18 +1744,50 @@ function applyEngineEventGroup(state: TranscriptState, frame: RawFrame, type: st
       break
     }
     case 'auto_compaction_end': {
-      // 结束帧带终态：aborted（被中断）/ errorMessage（压缩失败）/ skipped（无事可做）
+      // 结束帧带终态：aborted（被中断）/ skipped（无事可做）/ errorMessage（失败）
       // 都可能出现。此前无条件写「压缩完成」，失败与中断也被报成成功——用户按提示
       // 以为上下文已经瘦身，实际没有。
+      //
+      // 判定顺序：**skipped 优先于 errorMessage**。实测 omp 18.14.0 的形态是
+      // `{skipped:true, errorMessage:"Nothing to compact (session too small)"}`——
+      // skipped 时 errorMessage 说的是「为什么跳过」，不是「失败原因」。先判
+      // errorMessage 会把「无需压缩」误报成「压缩失败」。
+      // （omp 自己的 schema 注释也是这个意思：skipped = "There was nothing to
+      // compact; errorMessage says why"。）
       const aborted = bool(frame, 'aborted') === true
       const skipped = bool(frame, 'skipped') === true
       const failure = str(frame, 'errorMessage')
       // 三种终态都要有回执：start 已经推过「正在压缩…」，若这里对 aborted/skipped
       // 一声不吭，转录里就留一条永远悬空的进行中提示，用户分不清是还在跑还是已结束。
       if (aborted) pushSystem(state, i18n.global.t('omp.engineCompactCancelled'))
-      else if (failure) pushSystem(state, i18n.global.t('omp.engineCompactFailed', { detail: failure }))
-      else if (skipped) pushSystem(state, i18n.global.t('omp.engineCompactSkipped'))
+      else if (skipped) {
+        // skipped 的 errorMessage 是「为什么跳过」的说明：有就带上，没有就不带
+        pushSystem(state, failure ? i18n.global.t('omp.engineCompactSkippedDetail', { detail: failure }) : i18n.global.t('omp.engineCompactSkipped'))
+      } else if (failure) pushSystem(state, i18n.global.t('omp.engineCompactFailed', { detail: failure }))
       else pushSystem(state, i18n.global.t('omp.engineCompactDone'))
+      break
+    }
+    case 'manual_compaction_start': {
+      // 手动压缩（18.13.3+）与自动压缩同构，唯一差别是它**先 abort 当前 live turn**。
+      // 没有这行，用户看到的是「回合凭空停了 → 一个压缩完成的 toast」，中间那步
+      // 无从解释。mode 是 `/compact <mode>` 的子命令名，带上让用户知道用的哪种压缩。
+      const mode = str(frame, 'mode')
+      pushSystem(state, mode ? i18n.global.t('omp.manualCompactRunningMode', { mode }) : i18n.global.t('omp.manualCompactRunning'))
+      break
+    }
+    case 'manual_compaction_end': {
+      // 判定顺序与 auto_compaction_end 完全一致（omp 的 payload 形状相同）：
+      // aborted → skipped → errorMessage → 成功。手动压缩的 skipped 同样带
+      // errorMessage（实测 "Nothing to compact (session too small)"），
+      // 那句话是「为什么跳过」的解释，不是失败原因。
+      const aborted = bool(frame, 'aborted') === true
+      const skipped = bool(frame, 'skipped') === true
+      const failure = str(frame, 'errorMessage')
+      if (aborted) pushSystem(state, i18n.global.t('omp.manualCompactCancelled'))
+      else if (skipped) {
+        pushSystem(state, failure ? i18n.global.t('omp.manualCompactSkippedDetail', { detail: failure }) : i18n.global.t('omp.manualCompactSkipped'))
+      } else if (failure) pushSystem(state, i18n.global.t('omp.manualCompactFailed', { detail: failure }))
+      else pushSystem(state, i18n.global.t('omp.manualCompactDone'))
       break
     }
     case 'auto_retry_start': {
@@ -1751,7 +1795,12 @@ function applyEngineEventGroup(state: TranscriptState, frame: RawFrame, type: st
       state.status.retrying = true
       const attempt = num(frame, 'attempt') ?? 0
       const maxAttempts = num(frame, 'maxAttempts') ?? 0
-      const delaySec = Math.max(0, Math.round((num(frame, 'delayMs') ?? 0) / 1000))
+      const delayMs = Math.max(0, num(frame, 'delayMs') ?? 0)
+      // 到期时刻交给界面做实时倒计时；文案里的秒数向上取整且下限 1 —— omp 首次
+      // 退避按 500ms×抖动算只有 375~500ms，Math.round 会落成 0，
+      // 「0 秒后自动重试」读起来就是倒计时走完了却没动静（本次修复的病灶）。
+      state.status.retryDeadline = Date.now() + delayMs
+      const delaySec = Math.max(1, Math.ceil(delayMs / 1000))
       pushSystem(
         state,
         i18n.global.t('omp.engineRetryWaiting', {
@@ -1764,6 +1813,7 @@ function applyEngineEventGroup(state: TranscriptState, frame: RawFrame, type: st
     }
     case 'auto_retry_end': {
       state.status.retrying = false
+      state.status.retryDeadline = 0
       // 三态判定：success=true 报成功；success=false 报取消/失败；**字段缺失报中性**。
       // 旧实现无条件中性「重试结束」；上一轮修复把缺失值落进了「成功」分支——
       // 一旦某版本在异常路径上省略 success，失败会被正面误报，方向与本次修复
@@ -1840,6 +1890,31 @@ function applyEngineEventGroup(state: TranscriptState, frame: RawFrame, type: st
       // 但后台任务还会注入后续回合把它唤醒」——正是「会话静默却仍在进行」的那一态。
       // 注意语义与 hasPendingAsyncWork 相反，这里要取反。
       assignPendingAsyncWork(state.status, frame, 'sessionSettled', true)
+      // 终态（18.13.0 起）：status = completed / aborted / error，error 时带结构化
+      // { message, provider?, model?, httpStatus?, retryable, code? }。此前整个 error
+      // 对象被丢弃，provider 侧失败只能看到 agent_end 的 stopReason=error 消息，
+      // 「为什么失败、该不该重试」全靠猜。
+      // cost_cap 单列：session.maxCost 触顶后 omp 不再发请求，用户看到的是
+      // 「回合没跑完就停了」，不给口径会被当成卡死。
+      //
+      // 只在**本回合还没有失败行**时补：message_end(stopReason=error) 已经为同一
+      // 失败推过一行（lastRunFailed 是它的置位证据），两帧描述的是同一次失败，
+      // 各推一行会让会话流里出现两条重复的失败说明。
+      const status = str(frame, 'status')
+      if (status === 'error' && !state.status.lastRunFailed) {
+        const error = field(frame, 'error')
+        const message = isRecord(error) ? str(error, 'message') : str(frame, 'error')
+        const code = isRecord(error) ? str(error, 'code') : ''
+        const detail = message || i18n.global.t('omp.promptResultErrorNoDetail')
+        pushSystem(
+          state,
+          code === 'cost_cap'
+            ? i18n.global.t('omp.promptResultCostCap', { detail })
+            : i18n.global.t('omp.promptResultError', { detail }),
+        )
+      }
+      // completed / aborted 不补系统行：abort 是用户自己按的，已经有明确意图；
+      // completed 的正常结束由 assistant 消息本身呈现。
       break
     }
     case 'session_settled': {

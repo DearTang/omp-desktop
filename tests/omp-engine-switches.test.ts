@@ -123,6 +123,28 @@ describe('auto_compaction_end 的终态区分（修「失败也报完成」）',
     expect(text).not.toContain('压缩完成')
   })
 
+  /**
+   * 实测形态（omp 18.14.0，RPC compact 打真实引擎取证）：
+   * `{skipped:true, errorMessage:"Nothing to compact (session too small)"}`。
+   *
+   * skipped 时 errorMessage 说的是**为什么跳过**，不是失败原因——先判 errorMessage
+   * 会把「无需压缩」误报成「压缩失败」（引擎自己那次 compact 的 RPC 响应也是
+   * success:false + 同一条文案，两处对不上更让人以为压失败了）。
+   */
+  it('skipped 与 errorMessage 同时在场时仍报「无需压缩」，并附上跳过原因', () => {
+    const state = createTranscriptState()
+    applyFrame(state, frame('auto_compaction_start', { reason: 'threshold', action: 'compact' }))
+    applyFrame(
+      state,
+      frame('auto_compaction_end', { action: 'compact', aborted: false, skipped: true, errorMessage: 'Nothing to compact (session too small)' }),
+    )
+    const text = lastSystemText(state)
+    expect(text).toContain('无需压缩')
+    expect(text).toContain('Nothing to compact')
+    expect(text).not.toContain('失败')
+    expect(text).not.toContain('压缩完成')
+  })
+
   it('起始帧报「正在压缩」', () => {
     const state = createTranscriptState()
     applyFrame(state, frame('auto_compaction_start', { reason: 'threshold', action: 'compact' }))
@@ -227,6 +249,30 @@ describe('自动重试退避：状态标记与终态文案', () => {
     const text = lastSystemText(state)
     expect(text.length).toBeGreaterThan(0)
     expect(text).not.toContain('undefined')
+  })
+
+  it('亚秒退避不再显示「0 秒」（首次退避 375~500ms 被 round 成 0 的回归）', () => {
+    const state = createTranscriptState()
+    applyFrame(state, frame('auto_retry_start', { attempt: 1, maxAttempts: 10, delayMs: 400 }))
+    const text = lastSystemText(state)
+    expect(text).toContain('1 秒')
+    expect(text).not.toContain('0 秒')
+  })
+
+  it('auto_retry_start 写入退避到期时刻，auto_retry_end / agent_start 都会清掉', () => {
+    const state = createTranscriptState()
+    const before = Date.now()
+    applyFrame(state, frame('auto_retry_start', { attempt: 1, maxAttempts: 3, delayMs: 8000 }))
+    // 到期时刻 = 当前 + 退避时长（界面据此渲染实时倒计时）
+    expect(state.status.retryDeadline).toBeGreaterThanOrEqual(before + 8000)
+    applyFrame(state, frame('auto_retry_end', { success: true, attempt: 1 }))
+    expect(state.status.retryDeadline).toBe(0)
+
+    // 退避被新回合顶掉（auto_retry_end 永不到达）时，agent_start 兜底清掉
+    applyFrame(state, frame('auto_retry_start', { attempt: 2, maxAttempts: 3, delayMs: 1000 }))
+    expect(state.status.retryDeadline).toBeGreaterThan(0)
+    applyFrame(state, frame('agent_start', { reason: 'automatic-retry' }))
+    expect(state.status.retryDeadline).toBe(0)
   })
 
   it('默认不处于重试态', () => {
@@ -346,6 +392,48 @@ describe('新 RPC 方法的命令名与载荷（对照 omp 命令表）', () => 
     const sentTypes = send.mock.calls.map((call) => (call as [string])[0])
     expect(sentTypes).toContain('abort')
     expect(sentTypes).toContain('abort_bash')
+  })
+
+  it('abort_and_restore_queue 撤回两个队列的原文并同时 abort_bash', async () => {
+    const session = new OmpSession('tab-restore')
+    const internals = session as unknown as { started: boolean; markReady: () => void }
+    internals.started = true
+    internals.markReady()
+    const calls: string[] = []
+    const send = vi.fn(async (type: string) => {
+      calls.push(type)
+      if (type === 'abort_and_restore_queue') {
+        return { steering: ['插话原文'], followUp: ['追问原文', '', '第二条追问'] }
+      }
+      return {}
+    })
+    ;(session as unknown as { send: unknown }).send = send
+
+    const restored = await session.abortAndRestoreQueue()
+
+    // stringsOf 会滤掉空串：回填的文本必须都是非空原文
+    expect(restored).toEqual({ steering: ['插话原文'], followUp: ['追问原文', '第二条追问'] })
+    // 撤回与 abort 在 omp 侧原子，不需要再补一条 abort；bash 仍要单独中止
+    expect(calls.sort()).toEqual(['abort_and_restore_queue', 'abort_bash'])
+  })
+
+  it('老版本 omp 无 abort_and_restore_queue：退回裸 abort + abort_bash', async () => {
+    const session = new OmpSession('tab-restore-legacy')
+    const internals = session as unknown as { started: boolean; markReady: () => void }
+    internals.started = true
+    internals.markReady()
+    const calls: string[] = []
+    const send = vi.fn(async (type: string) => {
+      calls.push(type)
+      if (type === 'abort_and_restore_queue') throw new Error('Unknown command')
+      return {}
+    })
+    ;(session as unknown as { send: unknown }).send = send
+
+    await expect(session.abortAndRestoreQueue()).resolves.toBeNull()
+    // 首轮 abort_bash 被 catch 吞掉（老版本没有它），回退分支会再发一次：
+    // 两次都不影响 abort 生效，属已知降级
+    expect(calls.sort()).toEqual(['abort', 'abort_and_restore_queue', 'abort_bash', 'abort_bash'])
   })
 
   it('set_todos 把待办写回引擎（resume 后不能只补界面态）', async () => {

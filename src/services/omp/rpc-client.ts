@@ -20,6 +20,7 @@ import {
   applySnapshot,
   applySubagents,
   createTranscriptState,
+  list,
   mergeHistoryPage,
   parseBtwRecord,
   parseGoalState,
@@ -27,6 +28,7 @@ import {
   responseOutcome,
   setTranscriptNoticeHandler,
   str,
+  stringsOf,
   subagentTranscriptToMessages,
   trimOldestTurns,
 } from './transcript'
@@ -1055,6 +1057,55 @@ export class OmpSession {
         logWarn('session', 'abort_bash 未生效', { detail: error instanceof Error ? error.message : String(error) })
       }),
     ])
+  }
+
+  /**
+   * 中止当前回合并**撤回**用户排队的消息（omp RPC `abort_and_restore_queue`，18.13.2+）。
+   *
+   * 与 `abort()` 的差别就是「撤回」：omp 会先把 steering / followUp 队列里**用户写的**
+   * 消息取回来（含尚未记录进转录的插话），再 abort。TUI 的 Esc 自 18.13.2 起走这条
+   * 路径——打断不再吞掉排队输入。此前只发 `abort`，omp 侧队列里的消息随之中断丢失
+   * （桌面端本地队列有自己的副本，omp 原生队列那条路径没有）。
+   *
+   * `abort_bash` 仍是必需的并发：omp 的 bash 工具**并发**于常规命令序列化运行，
+   * 只发 abort 时那条命令会跑到自然结束，用户看到的是「点了停止但命令还在跑」，
+   * 长编译 / 长测试尤其明显（与 `abort()` 同一理由）。
+   *
+   * 老版本 omp（< 18.13.2）无此命令：返回 null，调用方据此退回裸 `abort()`——
+   * 不能让停止按钮在新旧版本上行为不一致，更不能让它直接失效。
+   *
+   * 返回的文本是队列 chip 原文（omp 已做过斜杠命令/模板展开前的原文匹配，见 RPC 文档
+   * `remove_queued_message` 一节），可直接回填进本地队列重发。
+   */
+  async abortAndRestoreQueue(): Promise<{ steering: string[]; followUp: string[] } | null> {
+    await this.waitForInputReady()
+    this.userAborted = true
+    try {
+      const [payload] = await Promise.all([
+        this.send('abort_and_restore_queue'),
+        // 老版本 omp 没有 abort_bash；失败只记日志，另一条已生效
+        this.send('abort_bash').catch((error: unknown) => {
+          logWarn('session', 'abort_bash 未生效', { detail: error instanceof Error ? error.message : String(error) })
+        }),
+      ])
+      // 撤回与 abort 在 omp 侧是原子的：命令成功即代表 abort 已完成，不需要再补一条。
+      return {
+        steering: stringsOf(list(payload, 'steering')) ?? [],
+        followUp: stringsOf(list(payload, 'followUp')) ?? [],
+      }
+    } catch (error) {
+      // 老版本 omp：退回裸 abort + abort_bash，与 abort() 完全同路径
+      logWarn('session', 'abort_and_restore_queue 未生效，退回 abort', {
+        detail: error instanceof Error ? error.message : String(error),
+      })
+      await Promise.all([
+        this.send('abort'),
+        this.send('abort_bash').catch((bashError: unknown) => {
+          logWarn('session', 'abort_bash 未生效', { detail: bashError instanceof Error ? bashError.message : String(bashError) })
+        }),
+      ])
+      return null
+    }
   }
 
   /**

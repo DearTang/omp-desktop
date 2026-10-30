@@ -11,6 +11,8 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import ElementPlus from 'element-plus'
 import { createPinia, setActivePinia, type Pinia } from 'pinia'
+import { reactive } from 'vue'
+import type { Router } from 'vue-router'
 import { i18n } from '@/languages'
 import { setupMyUII18n } from 'myui'
 import WorkbenchSidebar from '@/layouts/WorkbenchSidebar.vue'
@@ -18,9 +20,15 @@ import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { useOmpTasksStore } from '@/stores/modules/omp-tasks'
 import { buildTagGroups, UNTAGGED_KEY } from '@/services/omp/sidebar-order'
 import { resetRunLogForTest } from '@/services/omp/session-run-log'
+import { bindTaskSession, disposeAllSessions, registerSession } from '@/services/omp/session-registry'
+import { createTranscriptState } from '@/services/omp/transcript'
+import type { OmpSession } from '@/services/omp/rpc-client'
 
 enableAutoUnmount(afterEach)
-afterEach(() => vi.restoreAllMocks())
+afterEach(() => {
+  disposeAllSessions()
+  vi.restoreAllMocks()
+})
 
 vi.mock('@/api/omp/bridge', async () => {
   const mock = await import('@/api/omp/mock')
@@ -78,6 +86,32 @@ function seedTasks(tasks: Array<{ id: string; title: string; cwd: string; modifi
     })),
   )
   tasksStore.loadedAt = Date.now()
+}
+
+/** 造一个「活着且在跑」的会话替身（streaming 置位 → taskRunState 为 running） */
+function fakeRunningSession(tabId: string): OmpSession {
+  const state = reactive(createTranscriptState())
+  state.status.streaming = true
+  let disposed = false
+  const session = {
+    tabId,
+    state,
+    get isDisposed() {
+      return disposed
+    },
+    onRuntimeRelease: undefined as ((reason: string) => void) | undefined,
+    dispose: () => {
+      disposed = true
+    },
+  } as unknown as OmpSession
+  return session
+}
+
+/** 把在跑的会话挂到任务上：isTaskAlive / visibleRunState 都按 taskId → tabId 绑定取会话 */
+function bindRunningTask(taskId: string): void {
+  const tabId = `tab-${taskId}`
+  registerSession(fakeRunningSession(tabId))
+  bindTaskSession(taskId, tabId)
 }
 
 beforeEach(() => {
@@ -283,6 +317,120 @@ describe('侧栏：按标签视图与标签行', () => {
     saveButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     await flushPromises()
     expect(projectsStore.projectTagsOf('F:\\projA')).toEqual(['个人项目', 'OMP'])
+    wrapper.unmount()
+  })
+})
+
+describe('侧栏：标签视图的项目层与项目视图一致', () => {
+  it('项目子头带三档状态计数、标签编辑与新建会话入口（与项目视图组头同款）', async () => {
+    seedTasks([
+      { id: 'a', title: '会话 A', cwd: 'F:\\projA', modified: 300 },
+      { id: 'b', title: '会话 B', cwd: 'F:\\projB', modified: 200 },
+    ])
+    // 一条在跑的会话：running 档才有数可显
+    bindRunningTask('a')
+    const wrapper = await mountSidebar()
+    const projectsStore = useOmpProjectsStore()
+    projectsStore.setProjectTags('F:\\projA', ['工作'])
+    projectsStore.setSidebarView('tag')
+    await flushPromises()
+
+    const head = wrapper.findAll('.wb-tag-project-head')[0]!
+    // 三档状态计数（与项目头徽标同源：running 档有数才渲染）
+    expect(head.find('.wb-group-state.is-running').text()).toContain('1')
+    // 会话总数仍在行尾
+    expect(head.find('.wb-group-count').text()).toBe('1')
+    // 标签编辑 + 新建会话入口都挂在子头上
+    expect(head.find('.wb-group-tags-edit').exists()).toBe(true)
+    expect(head.find('.wb-group-add').exists()).toBe(true)
+
+    // 铅笔打开的是同一个项目标签弹窗
+    await head.find('.wb-group-tags-edit').trigger('click')
+    await flushPromises()
+    expect(document.querySelector('.el-dialog')?.textContent).toContain('项目标签')
+    wrapper.unmount()
+  })
+
+  it('项目子头 + 号走「新建任务」同一条路（带 cwd 的欢迎态）', async () => {
+    seedTasks([{ id: 'a', title: '会话 A', cwd: 'F:\\projA', modified: 300 }])
+    const wrapper = await mountSidebar()
+    const projectsStore = useOmpProjectsStore()
+    projectsStore.setProjectTags('F:\\projA', ['工作'])
+    projectsStore.setSidebarView('tag')
+    await flushPromises()
+
+    const router = wrapper.vm.$router as Router
+    const pushSpy = vi.spyOn(router, 'push')
+    await wrapper.find('.wb-tag-project-head .wb-group-add').trigger('click')
+    await flushPromises()
+
+    expect(pushSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ query: expect.objectContaining({ task: 'new', cwd: 'F:\\projA' }) }),
+    )
+    wrapper.unmount()
+  })
+
+  it('会话默认收起为预览条数；「显示更多」是视图内临时态，切视图不带走', async () => {
+    seedTasks(
+      Array.from({ length: 12 }, (_, index) => ({
+        id: `s${index}`,
+        title: `会话 ${index}`,
+        cwd: 'F:\\projA',
+        modified: 1000 - index,
+      })),
+    )
+    const wrapper = await mountSidebar()
+    const projectsStore = useOmpProjectsStore()
+    projectsStore.setProjectTags('F:\\projA', ['工作'])
+    projectsStore.setSidebarView('tag')
+    await flushPromises()
+
+    // 切到标签视图：默认收起（前 6 条 + 显示更多），与项目视图同语义
+    const rows = () => wrapper.findAll('.wb-tag-project-body .wb-task')
+    expect(rows()).toHaveLength(6)
+    const more = wrapper.find('.wb-tag-project-body .wb-group-more')
+    expect(more.text()).toContain('12')
+
+    await more.trigger('click')
+    await flushPromises()
+    expect(rows()).toHaveLength(12)
+    expect(wrapper.find('.wb-tag-project-body .wb-group-more').text()).toContain('收起')
+
+    // 展开态不跨视图：切回项目视图，同项目从预览条数重新开始
+    projectsStore.setSidebarView('project')
+    await flushPromises()
+    expect(wrapper.findAll('.wb-group-panel .wb-task')).toHaveLength(6)
+    wrapper.unmount()
+  })
+
+  it('批量归档操作条出现在目标项目子头下，不再挂标签视图顶部', async () => {
+    seedTasks([
+      { id: 'a', title: '会话 A', cwd: 'F:\\projA', modified: 300 },
+      { id: 'b', title: '会话 B', cwd: 'F:\\projB', modified: 200 },
+    ])
+    const wrapper = await mountSidebar()
+    const projectsStore = useOmpProjectsStore()
+    projectsStore.setProjectTags('F:\\projA', ['工作'])
+    projectsStore.setProjectTags('F:\\projB', ['工作'])
+    projectsStore.setSidebarView('tag')
+    await flushPromises()
+
+    // 从标签视图的项目子头右键菜单进入批量归档（与项目视图同一命令）
+    const dropdown = wrapper
+      .findAllComponents({ name: 'MyDropdown' })
+      .find((item) =>
+        ((item.props('items') as Array<{ command?: string }>) ?? []).some(
+          (entry) => entry.command === 'batchArchive',
+        ),
+      )
+    expect(dropdown).toBeDefined()
+    dropdown!.vm.$emit('command', { command: 'batchArchive', label: '批量归档会话…' })
+    await flushPromises()
+
+    // 顶部条不复存在；操作条在目标项目子头下，且只有该项目的行带选框
+    expect(wrapper.find('.wb-tagview > .wb-batch').exists()).toBe(false)
+    expect(wrapper.find('.wb-tag-project-body .wb-batch').exists()).toBe(true)
+    expect(wrapper.findAll('.wb-task-check')).toHaveLength(1)
     wrapper.unmount()
   })
 })

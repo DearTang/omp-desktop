@@ -90,7 +90,6 @@ function close(): void {
     :model-value="modelValue"
     :title="t('omp.aboutTitle')"
     size="md"
-    body-scroll
     dismissable
     @update:model-value="emit('update:modelValue', $event)"
   >

@@ -11,6 +11,7 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import { enableAutoUnmount, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import ElementPlus from 'element-plus'
+import { reactive } from 'vue'
 import { i18n } from '@/languages'
 import { setupMyUII18n } from 'myui'
 import WorkbenchSidebar from '@/layouts/WorkbenchSidebar.vue'
@@ -18,6 +19,8 @@ import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { useOmpTasksStore } from '@/stores/modules/omp-tasks'
 import { markRunFailed, resetRunLogForTest } from '@/services/omp/session-run-log'
 import * as sessionRegistry from '@/services/omp/session-registry'
+import { createTranscriptState } from '@/services/omp/transcript'
+import type { OmpSession } from '@/services/omp/rpc-client'
 
 /**
  * 每个用例结束自动卸载组件：用例若因超时提前失败，末尾的手动 unmount 不会执行，
@@ -25,7 +28,10 @@ import * as sessionRegistry from '@/services/omp/session-registry'
  * 表现为后续用例读到演示会话 `F:\demo` 而非自己 seed 的数据。
  */
 enableAutoUnmount(afterEach)
-afterEach(() => vi.restoreAllMocks())
+afterEach(() => {
+  sessionRegistry.disposeAllSessions()
+  vi.restoreAllMocks()
+})
 
 // 侧栏会拉会话列表与做归档清理：桥接层统一给空实现，避免真实 IPC
 vi.mock('@/api/omp/bridge', async () => {
@@ -249,6 +255,105 @@ describe('分组「显示更多」是临时视图', () => {
     await flushPromises()
 
     expect(wrapper.findAll('.wb-group-panel .wb-task')).toHaveLength(6)
+    wrapper.unmount()
+  })
+})
+
+describe('运行中的会话不被「显示更多」藏起来', () => {
+  /**
+   * 用户现场：一个项目挂 12 条会话、预览只给 6 条，第 7 个在跑的会话
+   * 会被折进「显示更多」——用户以为它没在跑。预览集必须含全部运行中的会话。
+   * 会话替身走真实注册表（bindTaskSession + registerSession）：isTaskAlive /
+   * visibleRunState 都按 taskId → tabId 取会话，mock 导出绕不过去。
+   */
+  function bindRunningTask(taskId: string): void {
+    const tabId = `tab-${taskId}`
+    const state = reactive(createTranscriptState())
+    state.status.streaming = true
+    let disposed = false
+    sessionRegistry.registerSession({
+      tabId,
+      state,
+      get isDisposed() {
+        return disposed
+      },
+      onRuntimeRelease: undefined,
+      dispose: () => {
+        disposed = true
+      },
+    } as unknown as OmpSession)
+    sessionRegistry.bindTaskSession(taskId, tabId)
+  }
+
+  function seedProject(count: number) {
+    seedTasks(
+      Array.from({ length: count }, (_, index) => ({
+        id: `s${index}`,
+        title: `会话 ${index}`,
+        cwd: 'F:\\proj1',
+        modified: 1000 - index,
+      })),
+    )
+  }
+
+  it('预览集之外的运行中会话也直接可见（前 6 条 ∪ 运行中）', async () => {
+    seedProject(12)
+    // s10 排在第 11 位（前 6 条之外）但在跑：必须可见
+    bindRunningTask('s10')
+    const { wrapper } = await mountSidebar()
+
+    const rows = wrapper.findAll('.wb-group-panel .wb-task')
+    expect(rows).toHaveLength(7)
+    expect(rows.map((row) => row.text()).some((text) => text.includes('会话 10'))).toBe(true)
+    // 还有藏着的行：分页入口仍在，且文案仍是总数
+    expect(wrapper.find('.wb-group-more').text()).toContain('12')
+    wrapper.unmount()
+  })
+
+  it('全部会话都可见时分页入口消失（不留点了没反应的「显示更多」）', async () => {
+    seedProject(8)
+    // 8 条全在跑：预览集 = 全部，没有可展开的剩余
+    for (let index = 0; index < 8; index += 1) bindRunningTask(`s${index}`)
+    const { wrapper } = await mountSidebar()
+
+    expect(wrapper.findAll('.wb-group-panel .wb-task')).toHaveLength(8)
+    expect(wrapper.find('.wb-group-more').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('时间视图同一口径：运行中的会话不被截断', async () => {
+    seedProject(12)
+    bindRunningTask('s10')
+    const { wrapper } = await mountSidebar()
+    useOmpProjectsStore().setSidebarView('time')
+    await flushPromises()
+
+    const rows = wrapper.findAll('.wb-timeline .wb-task')
+    expect(rows).toHaveLength(7)
+    expect(rows.map((row) => row.text()).some((text) => text.includes('会话 10'))).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('时间视图的展开态也是视图内临时的：切走再切回应回到预览条数', async () => {
+    seedProject(12)
+    const { wrapper } = await mountSidebar()
+    const projectsStore = useOmpProjectsStore()
+    projectsStore.setSidebarView('time')
+    await flushPromises()
+    expect(wrapper.findAll('.wb-timeline .wb-task')).toHaveLength(6)
+
+    // 展开成全量，再切到项目视图、切回时间视图
+    await wrapper.find('.wb-timeline .wb-group-more').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('.wb-timeline .wb-task')).toHaveLength(12)
+
+    projectsStore.setSidebarView('project')
+    await flushPromises()
+    projectsStore.setSidebarView('time')
+    await flushPromises()
+    // 展开态不跨视图残留：回到 6 条预览，分页入口重新出现
+    expect(wrapper.findAll('.wb-timeline .wb-task')).toHaveLength(6)
+    expect(wrapper.find('.wb-timeline .wb-group-more').exists()).toBe(true)
     wrapper.unmount()
   })
 })

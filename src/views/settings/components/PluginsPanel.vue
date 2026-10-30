@@ -222,14 +222,21 @@ const scanProgress = ref<{ running: boolean; startedAt: number; rows: ScanProgre
   startedAt: 0,
   rows: [],
 })
-const scanProgressVisible = ref(false)
-/** 进度弹窗的秒表：只有弹窗打开且扫描进行中才走，避免无谓的重渲染 */
+/** 进度区块是否收起：收起 = 后台静默（tab 栏一行小结），展开看逐条明细 */
+const scanProgressCollapsed = ref(true)
+/** 进度的秒表：展开且扫描进行中才走，避免无谓的重渲染 */
 const scanElapsed = ref(0)
 let scanTicker: number | null = null
 
 const scanProgressDone = computed(
   () => scanProgress.value.rows.filter((row) => row.state !== 'pending' && row.state !== 'running').length,
 )
+/** 已失败的行数：后台静默扫描唯一的可回看痕迹（逐条 toast 会一闪而过） */
+const scanProgressFailed = computed(
+  () => scanProgress.value.rows.filter((row) => row.state === 'failed').length,
+)
+/** 正在扫描的插件 id：扫描不占 busy（全局写锁），按钮的禁用态改看这个 */
+const scanningIds = ref(new Set<string>())
 
 /** 进度行状态标记：静态映射表，模板里不写嵌套三元 */
 const SCAN_STATE_MARK: Record<ScanProgressRow['state'], string> = {
@@ -257,13 +264,23 @@ function stopScanTicker(): void {
 }
 
 function openScanProgress(): void {
-  scanProgressVisible.value = true
+  scanProgressCollapsed.value = false
   if (scanProgress.value.running) startScanTicker()
 }
 
-function beginScanProgress(rows: ScanProgressRow[]): void {
+/** 收起进度区块 = 回到后台静默形态（扫描不停，只是不占屏幕） */
+function collapseScanProgress(): void {
+  scanProgressCollapsed.value = true
+  stopScanTicker()
+}
+
+/**
+ * 开始一批扫描进度。`expand` = 用户主动触发的扫描（点「扫描」按钮）——展开
+ * 看明细；安装/升级后的自动扫描传 false，后台静默跑，tab 栏只挂一行小结。
+ */
+function beginScanProgress(rows: ScanProgressRow[], expand: boolean): void {
   scanProgress.value = { running: true, startedAt: Date.now(), rows }
-  openScanProgress()
+  if (expand) openScanProgress()
 }
 
 function updateScanRow(pluginId: string, patch: Partial<ScanProgressRow>): void {
@@ -697,6 +714,26 @@ async function refreshAll(): Promise<void> {
   if (generation === refreshSeq) await refreshSecurity()
 }
 
+/**
+ * 「刷新」按钮：重拉列表 + 重新查插件更新。
+ *
+ * 更新检查是自动的（启动时查过一次），但用户点刷新多半是「市场那边出新版了
+ * 吧」——顺手再查一次，有新版就由左下角卡片提示（更新类提示只走那一处）。
+ *
+ * rechecking 单独记账：loading 只覆盖 refreshAll，recheck 是真实联网，
+ * 不占 loading 的话按钮在检查期间回到可点，连点会并发打多次 dry-run。
+ */
+const rechecking = ref(false)
+async function refreshWithUpdates(): Promise<void> {
+  rechecking.value = true
+  try {
+    await refreshAll()
+    await updates.recheck()
+  } finally {
+    rechecking.value = false
+  }
+}
+
 async function refreshSecurity(): Promise<void> {
   const generation = ++securityLoadSeq
   try {
@@ -790,8 +827,11 @@ async function performInstall(
       installTarget.value = ''
       installForce.value = false
       await refreshAll()
-      // 严格策略：新装即扫（含此前未经安检的存量插件，一次 omp 扫描会话一个插件）
-      await scanAllPending()
+      // 严格策略：新装即扫（含此前未经安检的存量插件，一次 omp 扫描会话一个插件）。
+      // 扫描放后台静默跑：装完就放开界面，进度挂在 tab 栏，隔离/失败仍会通知。
+      void scanAllPending(true).catch((error: unknown) => {
+        toast(messageOf(error), { type: 'error' })
+      })
     } else {
       failCommand(t('omp.pluginInstall'), result)
     }
@@ -897,7 +937,10 @@ async function upgradePlugin(name?: string, scope?: PluginScope): Promise<void> 
     if (result.ok) {
       toast(t('omp.pluginUpgradeDone'), { type: 'success' })
       await refreshAll()
-      await scanAllPending()
+      // 扫描放后台静默跑：升级完就放开界面，进度挂在 tab 栏，隔离/失败仍会通知
+      void scanAllPending(true).catch((error: unknown) => {
+        toast(messageOf(error), { type: 'error' })
+      })
     } else {
       failCommand(t('omp.pluginUpgrade'), result)
     }
@@ -1040,14 +1083,26 @@ function blacklistBadgeOf(entry: SkillBlacklistEntry): { text: string; cls: stri
     : { text: t('omp.securityBadgeRisky'), cls: 'danger' }
 }
 
-/** 扫描单个插件；按结果分路反馈（隔离→右上角通知，其余→toast） */
-async function runScan(pluginId: string, name = pluginId): Promise<SkillScanOutcome | null> {
-  // 单独扫描（含启用前的重扫门禁）自带进度：没有已登记的批次就开一个单行弹窗
+/**
+ * 扫描单个插件；按结果分路反馈（隔离→右上角通知，其余→toast）。
+ *
+ * `background = true`（安装/升级后的自动扫描）：后台静默——不展开进度、
+ * 成功不 toast（失败/隔离仍要反馈，那是用户必须知道的事）。
+ */
+async function runScan(
+  pluginId: string,
+  name = pluginId,
+  background = false,
+): Promise<SkillScanOutcome | null> {
+  // 单独扫描（含启用前的重扫门禁）自带进度：没有已登记的批次就开一个单行区块
   const ownsProgress = !scanProgress.value.running
   if (ownsProgress) {
-    beginScanProgress([{ pluginId, name, state: 'pending', error: '' }])
+    beginScanProgress([{ pluginId, name, state: 'pending', error: '' }], !background)
   }
   updateScanRow(pluginId, { state: 'running', error: '' })
+  // 在飞标记放在 try 之外登记、finally 里摘：runScanAllPending 逐条串行调用，
+  // 同一插件不会重入；真正要防的是用户在 scanOne 连点同一行。
+  scanningIds.value = new Set([...scanningIds.value, pluginId])
   try {
     // 扫描会话用设置里的当前默认模型：omp 全局默认模型额度耗尽时，
     // 不传 --model 会让整批扫描全灭并 fail-closed 隔离全部技能。
@@ -1059,12 +1114,15 @@ async function runScan(pluginId: string, name = pluginId): Promise<SkillScanOutc
       return outcome
     }
     if (outcome.quarantined.length > 0) {
+      // 隔离是必须打扰用户的事：后台扫描也要右上角通知
       notify({
         title: t('omp.securityQuarantinedTitle'),
         message: t('omp.securityQuarantinedBody', { skills: outcome.quarantined.join('、') }),
         type: 'warning',
         duration: 0,
       })
+    } else if (background) {
+      // 后台静默：成功/低风险不打 toast，结果落在安全 tab 的徽标上
     } else if (outcome.status === 'warn') {
       const warned = outcome.skills.filter((item) => item.verdict === 'warn').length
       toast(t('omp.securityWarnDone', { n: warned }), { type: 'warning' })
@@ -1078,62 +1136,71 @@ async function runScan(pluginId: string, name = pluginId): Promise<SkillScanOutc
     toast(message, { type: 'error' })
     return null
   } finally {
+    const next = new Set(scanningIds.value)
+    next.delete(pluginId)
+    scanningIds.value = next
     if (ownsProgress) finishScanProgress()
   }
 }
 
 async function scanOne(item: PluginSecurityStatus): Promise<void> {
-  // 已有扫描在跑时不静默返回：把进度弹窗调出来，否则点击看起来毫无反应
+  // 已有扫描在跑时不静默返回：把进度区块展开，否则点击看起来毫无反应
   if (busy.value || scanAllRunning.value) {
     if (scanProgress.value.running) openScanProgress()
     return
   }
-  busy.value = t('omp.securityScanning', { name: item.name })
-  try {
-    await runScan(item.pluginId, item.name)
-  } finally {
-    busy.value = ''
+  // 同一插件的在飞扫描也要挡：扫描不再占 busy（全局写锁），按钮的 disabled 若仍
+  // 只看 busy，连点会对同一插件并发发两条 scanPluginSkills，两条还会互相覆盖
+  // 同一进度行（runScan 的 ownsProgress 在第二批到来时已是假）。
+  if (scanningIds.value.has(item.pluginId)) {
+    if (scanProgress.value.running) openScanProgress()
+    return
   }
+  // 扫描不占用 busy（那是写操作的全局锁）：后台静默跑，期间界面照常可用，
+  // 进度由安全 tab 的行状态与进度区块展示。
+  await runScan(item.pluginId, item.name)
 }
 
-async function runScanAllPending(): Promise<void> {
+/**
+ * 扫描全部未过检的插件。
+ *
+ * `background = true`（安装/升级后的自动扫描）：不占 busy、不弹进度、成功
+ * 不 toast——后台静默跑完，结果落在安全 tab 的徽标上。手动点「扫描全部」
+ * 时展开进度区块，结束给一条汇总 toast。
+ */
+async function runScanAllPending(background = false): Promise<void> {
   const pending = security.value.installed.filter(
     (item) => item.skillCount > 0 && (item.status === 'unscanned' || item.status === 'error' || item.stale),
   )
-  // 自动扫描调用方已经持有 busy；手动扫描才由这里临时占用，不能清掉外层状态。
-  const ownsBusy = !busy.value
   let completed = 0
   let failed = 0
   scanAllRunning.value = true
-  // 进度独立于 busy：安装/升级触发的自动扫描外层占着 busy 文案，原先完全看不到进度。
   const ownsProgress = pending.length > 0 && !scanProgress.value.running
   if (ownsProgress) {
     beginScanProgress(
       pending.map((item) => ({ pluginId: item.pluginId, name: item.name, state: 'pending', error: '' })),
+      !background,
     )
   }
   try {
     for (const item of pending) {
-      if (ownsBusy) busy.value = t('omp.securityScanning', { name: item.name })
-      const outcome = await runScan(item.pluginId, item.name)
+      const outcome = await runScan(item.pluginId, item.name, background)
       if (outcome && !outcome.error && outcome.status !== 'error') completed += 1
       else failed += 1
     }
   } finally {
     scanAllRunning.value = false
-    if (ownsBusy) busy.value = ''
     if (ownsProgress) finishScanProgress()
   }
   // runScan 已逐条反馈错误；有任一失败时不能再报“全部完成”。
-  if (pending.length > 0 && failed === 0) {
+  if (!background && pending.length > 0 && failed === 0) {
     toast(t('omp.securityScanAllDone', { n: completed }), { type: 'success' })
   }
 }
 
-/** 扫描全部未过检的插件：重复点击/自动收口共享同一个 Promise。 */
-async function scanAllPending(): Promise<void> {
+async function scanAllPending(background = false): Promise<void> {
   if (scanAllPromise) return await scanAllPromise
-  const promise = runScanAllPending()
+  const promise = runScanAllPending(background)
   scanAllPromise = promise
   try {
     await promise
@@ -1590,7 +1657,7 @@ function openInstall(): void {
           size="small"
           class="plugin-search"
         />
-        <MyButton variant="secondary" size="small" :loading="loading" @click="refreshAll">
+        <MyButton variant="secondary" size="small" :loading="loading || rechecking" @click="refreshWithUpdates">
           {{ t('omp.pluginRefresh') }}
         </MyButton>
         <MyButton variant="secondary" size="small" :disabled="Boolean(busy)" @click="runDoctor(false)">
@@ -1619,14 +1686,19 @@ function openInstall(): void {
         <span v-if="security.blacklist.length > 0" class="plugin-seg-dot"></span>
       </button>
       <span v-if="busy" class="plugin-busy">{{ busy }}</span>
+      <!-- 扫描进度的常驻入口：收起 = 后台静默（这一行小结），点开看逐条明细。
+           失败数必须出现在这一行：后台模式逐条 toast 会一闪而过，收起态下
+           唯一的可回看痕迹就是这里的计数（失败时给警告色）。 -->
       <button
         v-if="scanProgress.running || scanProgress.rows.length > 0"
         type="button"
         class="plugin-scan-progress"
-        :class="{ running: scanProgress.running }"
-        @click="openScanProgress"
+        :class="{ running: scanProgress.running, failed: scanProgressFailed > 0 }"
+        @click="scanProgressCollapsed ? openScanProgress() : collapseScanProgress()"
       >
         {{ t('omp.securityScanProgress', { done: scanProgressDone, total: scanProgress.rows.length }) }}
+        <span v-if="scanProgressFailed > 0"> · {{ t('omp.securityScanFailedCount', { n: scanProgressFailed }) }}</span>
+        {{ scanProgressCollapsed ? '▸' : '▾' }}
       </button>
     </div>
 
@@ -1823,7 +1895,7 @@ function openInstall(): void {
           variant="secondary"
           size="small"
           :disabled="Boolean(busy) || scanAllRunning"
-          @click="scanAllPending"
+          @click="scanAllPending(false)"
         >
           {{ t('omp.securityScanAll') }}
         </MyButton>
@@ -1851,7 +1923,11 @@ function openInstall(): void {
             </p>
           </div>
           <div class="plugin-row-actions">
-            <MyButton size="small" :disabled="Boolean(busy) || item.skillCount === 0" @click="scanOne(item)">
+            <MyButton
+              size="small"
+              :disabled="Boolean(busy) || scanAllRunning || scanningIds.has(item.pluginId) || item.skillCount === 0"
+              @click="scanOne(item)"
+            >
               {{ t('omp.securityScan') }}
             </MyButton>
             <MyButton
@@ -2255,14 +2331,9 @@ function openInstall(): void {
       </template>
     </el-dialog>
 
-    <!-- 扫描进度：一次 omp 会话最长 330 秒，必须能看到逐条推进与已耗时 -->
-    <el-dialog
-      v-model="scanProgressVisible"
-      :title="t('omp.securityScanProgressTitle')"
-      width="560px"
-      append-to-body
-      @closed="stopScanTicker"
-    >
+    <!-- 扫描进度：一次 omp 会话最长 330 秒。可收起的内联区块（不弹模态框、 -->
+    <!-- 不挡界面），收起时 tab 栏只剩一行小结 —— 后台静默跑的入口形态。    -->
+    <div v-if="!scanProgressCollapsed" class="scan-progress-panel">
       <div class="scan-progress-head">
         <span class="scan-progress-count">
           {{ t('omp.securityScanProgressCount', { done: scanProgressDone, total: scanProgress.rows.length }) }}
@@ -2270,6 +2341,9 @@ function openInstall(): void {
         <span class="scan-progress-elapsed">
           {{ t('omp.securityScanProgressElapsed', { time: formatElapsed(scanElapsed) }) }}
         </span>
+        <button type="button" class="scan-progress-toggle" @click="collapseScanProgress">
+          {{ t('omp.securityScanCollapse') }}
+        </button>
       </div>
       <el-progress
         :percentage="scanProgress.rows.length ? Math.round((scanProgressDone / scanProgress.rows.length) * 100) : 0"
@@ -2291,10 +2365,7 @@ function openInstall(): void {
           </div>
         </div>
       </div>
-      <template #footer>
-        <el-button @click="scanProgressVisible = false">{{ t('common.close') }}</el-button>
-      </template>
-    </el-dialog>
+    </div>
 
     <!-- 条目编辑 / 新增 -->
     <el-dialog
@@ -2406,6 +2477,28 @@ function openInstall(): void {
   color: var(--text-tertiary);
 }
 
+/* 扫描进度面板：内联区块（非弹窗），不遮挡其它操作 —— 后台静默扫描的展开态 */
+.scan-progress-panel {
+  margin-bottom: $space-3;
+  padding: $space-3;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-md;
+  background: var(--bg-elevated);
+}
+
+.scan-progress-toggle {
+  margin-left: $space-2;
+  border: none;
+  background: transparent;
+  color: var(--text-tertiary);
+  font-size: $fs-xs;
+  cursor: pointer;
+
+  &:hover {
+    color: var(--accent);
+  }
+}
+
 /* 扫描进度入口：扫描中给个可点的实底，结束后退成灰字，仍能回看结果 */
 .plugin-scan-progress {
   margin-left: $space-2;
@@ -2420,6 +2513,12 @@ function openInstall(): void {
   &.running {
     border-color: var(--accent);
     color: var(--accent);
+  }
+
+  /* 有失败行：这一行是后台静默扫描唯一的可回看痕迹，必须显眼 */
+  &.failed {
+    border-color: var(--danger);
+    color: var(--danger);
   }
 
   &:hover {
@@ -2438,6 +2537,8 @@ function openInstall(): void {
 }
 
 .scan-progress-elapsed {
+  /* 头行有三个元素（计数 / 用时 / 收起）：用时靠右，收起按钮跟在它后面 */
+  margin-left: auto;
   color: var(--text-tertiary);
   font-family: $font-mono;
 }

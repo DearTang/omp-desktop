@@ -84,12 +84,12 @@ export async function notifyPetSlugChanged(slug: string, name: string): Promise<
   }
 }
 
-/** 桌宠窗口请求打开主窗口的宠物管理（复用托盘导航通道，直达设置页桌宠小节） */
+/** 桌宠窗口请求打开主窗口的宠物管理（复用托盘导航通道，直达设置页外观分区的桌宠小节） */
 export async function notifyPetManageRequest(): Promise<void> {
   if (!isTauriRuntime()) return
   try {
     const { emitTo } = await import('@tauri-apps/api/event')
-    await emitTo('main', 'tray://navigate', '/settings?section=basic')
+    await emitTo('main', 'tray://navigate', '/settings?section=appearance')
   } catch {
     // 主窗口不在时无人接收，属正常
   }

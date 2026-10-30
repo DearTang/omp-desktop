@@ -4,11 +4,14 @@
  * 值得测的不是渲染，而是**不可逆动作的边界**：
  * 1. 预览绝不能带上 apply（omp 的 gc 默认 dry-run，多带一个 flag 就是真删数据）；
  * 2. 执行前必须有对话框确认，且用户取消时不发任何请求；
- * 3. 勾选清理项要真的传到 IPC（否则面板是个摆设按钮）。
+ * 3. 勾选清理项要真的传到 IPC（否则面板是个摆设按钮）；
+ * 4. 面板挂在「基础」分区（存储清理类设置），不再挂在「关于」分区。
  *
  * 白名单本身在 Rust 侧有单测（src-tauri/src/omp_env.rs 的 gc_* 用例），
  * 这里只覆盖前端这半程。
  */
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import ElementPlus from 'element-plus'
@@ -101,5 +104,61 @@ describe('omp gc 面板', () => {
     await flushPromises()
 
     expect(mocks.toast).toHaveBeenCalledWith(expect.stringContaining('omp_gc_preview not found'), { type: 'error' })
+  })
+})
+
+/**
+ * 面板的落位：它是**引擎侧**的存储清理，与本应用的回收站/缓存不是同一份东西，
+ * 挂在「基础」分区里挨着回收站（gcHint 正好把两者的边界说清）；
+ * 挂在「关于」分区会让人以为清的是应用数据。
+ */
+describe('omp gc 面板的落位', () => {
+  const settings = readFileSync(resolve(process.cwd(), 'src/views/settings/index.vue'), 'utf8')
+
+  /**
+   * 取某个分区模板块的内容。
+   *
+   * 两个坑：
+   * 1. 不能用「到下一个 </template> 为止」——分区内还有嵌套的 <template>（如代理开关），
+   *    会在嵌套处提前截断。按 <template / </template> 配对计数，取到配平为止。
+   * 2. 分区判定的写法不统一（`==` 与 `===` 都有），标记要同时匹配。
+   */
+  function blockOf(key: string): string {
+    const markers = [
+      `<template v-if="activeKey == '${key}'">`,
+      `<template v-if="activeKey === '${key}'">`,
+    ]
+    const at = markers.reduce((best, marker) => {
+      const pos = settings.indexOf(marker)
+      return pos === -1 ? best : best === -1 ? pos : Math.min(best, pos)
+    }, -1)
+    if (at === -1) return ''
+    let depth = 0
+    for (let pos = at; pos < settings.length; ) {
+      const open = settings.indexOf('<template', pos)
+      const close = settings.indexOf('</template>', pos)
+      if (close === -1) return ''
+      if (open !== -1 && open < close) {
+        depth += 1
+        pos = open + '<template'.length
+        continue
+      }
+      depth -= 1
+      pos = close + '</template>'.length
+      if (depth === 0) return settings.slice(at, pos)
+    }
+    return ''
+  }
+
+  it('面板挂在「基础」分区，且跟在回收站区块之后', () => {
+    const basic = blockOf('basic')
+    expect(basic).toContain('<OmpGcPanel />')
+    // 紧挨回收站：gcHint 里明说「与本应用的回收站是两套东西」，相邻才说得清
+    expect(basic.indexOf("t('omp.recycleBin')")).toBeGreaterThan(-1)
+    expect(basic.indexOf('<OmpGcPanel />')).toBeGreaterThan(basic.indexOf("t('omp.recycleBin')"))
+  })
+
+  it('「关于」分区不再出现该面板（同一功能只有一处入口）', () => {
+    expect(blockOf('about')).not.toContain('<OmpGcPanel />')
   })
 })

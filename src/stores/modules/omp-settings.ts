@@ -188,7 +188,7 @@ export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
      */
     smartPlanEnabled: true,
     /**
-     * 会话信息栏默认展开（设置 → 常规 → 新建会话默认）。
+     * 会话信息栏默认展开（设置 → 外观）。
      *
      * 信息栏 = 消息流顶部的状态条（读数 / 上下文胶囊 / 能力入口）。新会话的起步态
      * 取这里；会话内点顶部名称框可随时展开/收起，单会话的临时态按 tabId 记在

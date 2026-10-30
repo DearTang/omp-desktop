@@ -40,6 +40,7 @@ vi.mock('@/api/omp/commands', async (importOriginal) => {
 
 vi.mock('@/services/omp/session-registry', () => ({
   refreshAllSessionModels: vi.fn(),
+  runningSessionCount: vi.fn(() => 0),
 }))
 
 vi.mock('@/views/settings/components/ProviderLoginDialog.vue', async () => {

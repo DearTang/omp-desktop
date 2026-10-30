@@ -1219,6 +1219,26 @@ export interface PluginDoctorCheck {
   fixed: boolean
 }
 
+/** 待更新的已装插件（`omp plugin upgrade --dry-run` 的权威结论） */
+export interface PluginUpdateEntry {
+  /** `name@marketplace` */
+  id: string
+  /** 插件名（id 去掉 `@marketplace` 后缀）；Rust 侧切分，前端不自己解析 */
+  name: string
+  /** 已装版本 */
+  current: string
+  /** 市场里的新版本 */
+  latest: string
+}
+
+/** 插件更新检查结果 */
+export interface PluginUpdateCheck {
+  /** 有新版本的插件 */
+  updates: PluginUpdateEntry[]
+  /** 检查失败的原因；空串表示检查成功（哪怕没有更新） */
+  error: string
+}
+
 // ============ 技能安全扫描（Rust skill_security） ============
 
 /** 单条风险发现（扫描技能输出，Rust 侧已清洗截断） */

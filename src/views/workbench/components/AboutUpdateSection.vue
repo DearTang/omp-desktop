@@ -9,10 +9,13 @@
  * 状态机、按钮、文案、进度条都收在这里，调用方只负责摆放位置与触发时机。
  * store 与 useOmpHealth 都是单例，两处同时存在也不会各跑一次检查/下载。
  */
+import { computed, onMounted, ref } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, MyTag } from '@/components/MyUI'
+import { MyAlert, MyButton, MyTag } from '@/components/MyUI'
 import { useOmpHealth } from '@/composables/useOmpHealth'
 import { useAppUpdateStore } from '@/stores/modules/app-update'
+import { compareVersions } from '@/services/omp/omp-version'
+import { fetchRecommendedOmpVersion } from '@/services/omp/recommended-version'
 import { formatDateTime } from '@/utils/format'
 
 defineOptions({ name: 'AboutUpdateSection' })
@@ -48,6 +51,34 @@ function updateOmpCli(): void {
   void health.update()
 }
 
+/**
+ * 建议版本（后台可改，见 `services/omp/recommended-version.ts`）。
+ * 取不到时服务内部已回落到内置常量，这里拿到的永远是一个可比的版本号。
+ */
+const recommendedVersion = ref('')
+
+onMounted(() => {
+  // 服务层契约是「绝不抛」（三处兜底都在里面），但 void 不吞 rejection：
+  // 加一道 catch 保证任何意外都不变成 unhandled rejection
+  void fetchRecommendedOmpVersion()
+    .then((version) => {
+      recommendedVersion.value = version
+    })
+    .catch(() => undefined)
+})
+
+/**
+ * 当前 omp 低于「建议版本」：建议版本是桌面端做过适配的下限，低于它时部分功能
+ * 可能不完整。拿不到当前版本（missing / broken / 未检查）时不显示——没有事实
+ * 可比的版本不制造提示。
+ */
+const belowRecommended = computed(
+  () =>
+    !!health.current.value &&
+    !!recommendedVersion.value &&
+    compareVersions(health.current.value, recommendedVersion.value) < 0,
+)
+
 /** 点「修复」：打开安装引导对话框（会话失败兜底与启动检测共用的同一入口） */
 function openOmpGuide(): void {
   health.openGuide()
@@ -67,6 +98,14 @@ defineExpose({ checkAll })
 
 <template>
   <div class="about-version">
+    <!--
+      建议版本提示：放在最上面而不是版本行里——它是「你的 omp 太旧了」这件事的
+      结论，先看到结论再看到版本表；行内标签会把「应用版本 / omp CLI / 建议版本」
+      挤成三行密排，标签列还容易换行。
+    -->
+    <MyAlert v-if="belowRecommended" tone="warning" compact>
+      {{ t('omp.recommendedOmpBelow', { current: health.current.value, recommended: recommendedVersion }) }}
+    </MyAlert>
     <div class="version-row">
       <span class="version-label">{{ t('omp.aboutAppVersion') }}</span>
       <span class="version-value mono">v{{ appVersion }}</span>
@@ -226,10 +265,19 @@ defineExpose({ checkAll })
   gap: $space-2;
 }
 
+/* MyAlert 自带 margin-bottom，与 flex 容器的 gap 叠加会让提示条与下方版本行离得过远；
+   间距统一交给 gap 管。特异性写足，压过库里的 `.my-alert[data-v-*]` */
+.about-version :deep(.my-alert) {
+  margin-bottom: 0;
+}
+
 .version-row {
   display: flex;
   align-items: center;
-  gap: $space-2;
+  /* 标签与值之间的间距与设置页全局原语 .field-row 的 gap 一致（16px）：
+     不一致时设置页「关于」里的「界面框架」值比上面四行版本号靠左 8px，
+     同一列两个起始位置，看着像两套排版 */
+  gap: $space-4;
 }
 
 /* 下载进度条：与左下角更新卡片同源（app-update store 的 progress） */
@@ -253,6 +301,8 @@ defineExpose({ checkAll })
   width: var(--about-label-width, 76px);
   font-size: $fs-sm;
   color: var(--text-secondary);
+  /* 标签名不换行：窄容器里换行会把右侧版本号顶到第二行，读起来像两行内容 */
+  white-space: nowrap;
 }
 
 .version-value {
@@ -260,9 +310,10 @@ defineExpose({ checkAll })
   color: var(--text-primary);
 }
 
-/* omp CLI 更新失败原因：跟在 CLI 行下方，红色小字 */
+/* omp CLI 更新失败原因：跟在 CLI 行下方，红色小字。
+   缩进跟 .version-row 的标签列 + gap 对齐，否则文字起始位置比上面的值列靠左 */
 .about-cli-error {
-  margin: 0 0 0 calc(var(--about-label-width, 76px) + #{$space-2});
+  margin: 0 0 0 calc(var(--about-label-width, 76px) + #{$space-4});
   font-size: $fs-xs;
   line-height: 1.5;
   color: var(--danger);
@@ -270,7 +321,7 @@ defineExpose({ checkAll })
 }
 
 .about-cli-hint {
-  margin: 0 0 0 calc(var(--about-label-width, 76px) + #{$space-2});
+  margin: 0 0 0 calc(var(--about-label-width, 76px) + #{$space-4});
   font-size: $fs-xs;
   line-height: 1.5;
   color: var(--text-tertiary);
@@ -282,6 +333,10 @@ defineExpose({ checkAll })
   align-items: center;
   gap: $space-2;
   margin-top: $space-1;
+  /* 按钮与上面版本行的「值」列左缘对齐（标签列 + gap）：这个区块只在设置页渲染
+     （对话框把按钮挪进自己的操作栏），贴在标签列上会让同一页里两列起点不一致。
+     设置页里其它区块的按钮行也是这个位置（空标签 + field-control）。 */
+  margin-left: calc(var(--about-label-width, 76px) + #{$space-4});
 }
 
 .mono {
