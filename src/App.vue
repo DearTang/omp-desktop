@@ -11,6 +11,7 @@ import { installShortcuts, registerShortcutHandler } from '@/composables/useShor
 import { useFontSizeShortcuts } from '@/composables/useFontSizeShortcuts'
 import { getMenuI18nKey } from '@/languages/menu'
 import { setOverlayLabels } from '@/components/MyUI/overlay-labels'
+import { proseThemeById, proseThemeWithCustom, PROSE_THEME_SYSTEM } from '@/config/proseThemes'
 import WindowControls from '@/components/WindowControls/index.vue'
 
 const MainWindowRuntime = defineAsyncComponent(() => import('@/components/runtime/MainWindowRuntime.vue'))
@@ -37,6 +38,8 @@ const {
   uiFontScale,
   cnMarketColor,
   motionEnabled,
+  proseTheme,
+  customProseThemes,
 } = storeToRefs(globalStore)
 
 const routeTitle = computed(() => {
@@ -104,6 +107,82 @@ function applyMarketColorPreference(enabled: boolean): void {
   document.documentElement.setAttribute('data-cn-market-color', String(enabled))
 }
 
+/**
+ * 正文字体风格（内置 mweb-themes 一套，或用户自己写的一段 CSS）注入。
+ *
+ * 为什么走运行时 <style> 而不是构建期 @import：内置 31 套 CSS 合计约 225KB，
+ * 静态引入会全部进入口 chunk；用户自定义的更是运行时才有的文本。按选中项
+ * 动态取内容 + 写进常驻 <style>，只有真选中的那套才会被加载。
+ * `<style>` 首次用时创建、之后常驻不复用（与桌宠 keyframes 注入同一写法）：
+ * 切回 system 时把内容清空即可，比反复增删节点省事。
+ *
+ * 主题 CSS 由上游 postcss-prefix-selector 收敛到 `.markdown-body` 前缀下
+ * （用户自定义的也照此约定，编辑器里给了模板），而应用把该类挂在
+ * MessageMarkdown 的 `.message-prose` 上，所以注入的规则只作用于助手正文段，
+ * 不污染侧栏、输入栏与壳层。
+ *
+ * 异步竞态：连续切换时会同时有多于一个加载在飞，晚到的那次不得覆盖更新的
+ * 选择——用递增的代数把过期结果丢掉（与 MessageMarkdown 的 renderGeneration
+ * 同一套路）。
+ */
+let proseThemeGeneration = 0
+
+/**
+ * 注入宿主：常驻 <head> 末尾，晚于组件 scoped 样式，主题规则因此能覆盖基线 */
+function proseThemeHost(): HTMLStyleElement {
+  let host = document.getElementById('prose-theme-style') as HTMLStyleElement | null
+  if (!host) {
+    host = document.createElement('style')
+    host.id = 'prose-theme-style'
+    document.head.appendChild(host)
+  }
+  return host
+}
+
+/**
+ * 剥掉 `@charset "UTF-8";`——它出现在文件**开头注释之后**，已经不是合法的
+ * `@charset`（规范要求它必须是样式表的第一字节），于是解析器把它当普通 at-rule，
+ * 按「未知 at-rule 吃掉后面整块」处理，**紧跟其后的第一条规则被一并吞掉**。
+ *
+ * 实测 31 套内置主题里 27 套中招：被吞掉的正是根级 `.markdown-body { … }` 块
+ * （承载整套主题的调色板），mweb-v-green 更惨——它整份 CSS 只剩 42 条规则，
+ * 根块一丢主题就没有任何底色了。
+ *
+ * 资产是上游成品、标注「不要手改」，所以在注入前处理而不是改文件。
+ */
+function stripMisplacedCharset(css: string): string {
+  return css.replace(/@charset\s+"[^"]*"\s*;/i, '')
+}
+
+async function applyProseTheme(id: string): Promise<void> {
+  const generation = ++proseThemeGeneration
+  const host = proseThemeHost()
+  if (id === PROSE_THEME_SYSTEM) {
+    host.textContent = ''
+    return
+  }
+  // 自定义优先：用户可能新建了与内置同 id 的条目（写入时已禁止，但历史数据
+  // 不设防），此时以内置为准——所以先查内置表，查不到再查自定义。
+  const theme = proseThemeById(id) ?? proseThemeWithCustom(id, customProseThemes.value)
+  if (!theme) {
+    // 持久化里留着已删除的主题 id：清空即可，不留半截样式
+    host.textContent = ''
+    return
+  }
+  try {
+    const mod = await theme.load()
+    if (generation !== proseThemeGeneration) return
+    // 内置走 `?raw` 导入拿到 CSS 文本，自定义的 load 直接返回 { default: css }，
+    // 两条路在这里汇合。不走样式表副作用注入，也就不必从 document.styleSheets
+    // 反查（dev 模式下 Vite 把 CSS 注入 <style> 且 href 为 null，按 href 匹配
+    // 在开发环境静默失败）。
+    host.textContent = stripMisplacedCharset(mod.default)
+  } catch {
+    // 单个主题加载失败不该让界面卡住：退回不着色，用户仍可换别的
+    if (generation === proseThemeGeneration) host.textContent = ''
+  }
+}
+
 const unregisterFontShortcuts: Array<() => void> = []
 
 onMounted(() => {
@@ -112,6 +191,7 @@ onMounted(() => {
   applyAppearance()
   applyMarketColorPreference(cnMarketColor.value)
   applyMotionPreference(motionEnabled.value)
+  void applyProseTheme(proseTheme.value)
   // 辅助窗口（悬浮球 / 桌宠）没有壳层与终端，不装全局快捷键
   if (!auxWindow) {
     const fontSize = useFontSizeShortcuts()
@@ -132,6 +212,15 @@ watch([backgroundMode, backgroundImage, backgroundOpacity], applyBackground)
 watch([accentHue, uiSolidity, popupSolidity, uiFontScale], applyAppearance)
 watch(cnMarketColor, applyMarketColorPreference)
 watch(motionEnabled, applyMotionPreference)
+watch(proseTheme, (id) => void applyProseTheme(id))
+// 编辑当前正选中的那套自定义主题：立刻重注入，不用重新选一次
+watch(
+  customProseThemes,
+  (themes) => {
+    if (themes.some((theme) => theme.id === proseTheme.value)) void applyProseTheme(proseTheme.value)
+  },
+  { deep: true },
+)
 watch(
   [routeTitle, locale],
   () => {

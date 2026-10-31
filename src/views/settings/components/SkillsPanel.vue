@@ -1,8 +1,11 @@
 <script setup lang="ts">
 /**
  * 技能管理：真实清单（项目 .omp/skills、用户 ~/.omp/agent/skills、
- * 自动习得 managed-skills、.agent[s]/skills），SKILL.md frontmatter 驱动；
- * 禁用写入 omp config.yml 的 skills.ignoredSkills。
+ * 自动习得 managed-skills、.agent[s]/skills、已安装插件的 skills），
+ * SKILL.md frontmatter 驱动；禁用写入 omp config.yml 的 skills.ignoredSkills。
+ *
+ * 插件技能的中文描述取安检扫描生成的 summary（讲安全属性，不是功能说明），
+ * tooltip 里标明口径并附英文原文。
  */
 import { computed, ref } from 'vue'
 import { useLocale } from '@/composables/useLocale'
@@ -16,6 +19,8 @@ const { t } = useLocale()
 const settings = useOmpSettingsStore()
 
 const entries = ref<SkillEntry[]>([])
+/** 插件技能的中文摘要（安检扫描生成，键 = 技能名） */
+const pluginSummaries = ref<Record<string, string>>({})
 const loading = ref(false)
 const saving = ref(false)
 const loadError = ref('')
@@ -39,6 +44,14 @@ function sourceLabel(source: SkillEntry['source']): string {
   return t('omp.capSourceAgents')
 }
 
+/** 插件来源的标签：插件名 @ 版本。用户认的是插件名，不是内部 id。 */
+function pluginLabel(entry: SkillEntry): string {
+  const name = entry.pluginName?.trim()
+  if (!name) return t('omp.capSourcePlugin')
+  const version = entry.pluginVersion?.trim()
+  return version ? `${name} @ ${version}` : name
+}
+
 /** 用户/自动习得目录下的技能可删除；项目与 .agent 来源只读 */
 const removable = (entry: SkillEntry) => entry.source === 'user' || entry.source === 'managed'
 
@@ -52,6 +65,7 @@ async function refresh() {
     const snapshot = await listCapabilities(settings.activeWorkspace || undefined)
     if (current !== generation()) return // 已被工作区切换后的请求取代，丢弃迟到结果
     entries.value = snapshot.skills
+    pluginSummaries.value = snapshot.pluginSkillSummaries ?? {}
   } catch (error) {
     if (current !== generation()) return
     loadError.value = error instanceof Error ? error.message : t('omp.capLoadFailed')
@@ -60,6 +74,44 @@ async function refresh() {
     loading.value = false
   }
 }
+
+/** 遮蔽来源的展示名：`plugin` / `claude` 是 GUI 内部口径，要翻成人看的词 */
+function shadowSourceLabel(source: string): string {
+  if (source === 'plugin') return t('omp.capSourcePlugin')
+  if (source === 'claude') return t('omp.skillShadowSourceClaude')
+  return source
+}
+
+/** shadowedBy 原文 → 展示文本（`agents, plugin` → `.agent、插件） */
+function shadowSourcesText(shadowedBy: string): string {
+  return shadowedBy
+    .split(',')
+    .map((item) => shadowSourceLabel(item.trim()))
+    .filter(Boolean)
+    .join('、')
+}
+
+/**
+ * 插件技能的展示描述：安检中文摘要优先，否则英文原文。
+ *
+ * 摘要讲的是安全属性（有无外发 / 执行 / 注入），不是功能说明——tooltip 必须说清，
+ * 否则用户会把它当成「这个技能能干什么」读。英文原文始终留在 title 里可对照。
+ */
+function descOf(entry: SkillEntry): { text: string; tip: string } {
+  const summary = pluginSummaries.value[entry.name]
+  if (entry.source === 'plugin' && summary) {
+    return { text: summary, tip: `${t('omp.skillPluginDescTip')}\n\n${entry.description || ''}` }
+  }
+  return { text: entry.description || '—', tip: '' }
+}
+
+/** 描述按技能名预计算一次：模板里 `descOf` 会被调用两次（title + 正文），
+ *  每次都走一次 locale 查找。整表几十行 × 两次 = 每帧几十次多余查表。 */
+const descMap = computed(() => {
+  const map: Record<string, { text: string; tip: string }> = {}
+  for (const entry of entries.value) map[entry.name] = descOf(entry)
+  return map
+})
 
 function openCreate() {
   draft.value = { name: '', description: '', content: '' }
@@ -163,7 +215,7 @@ async function remove(entry: SkillEntry) {
           <div class="cap-row-title">
             <span class="cap-name">{{ entry.name }}</span>
             <el-tag size="small" effect="plain" :type="entry.source === 'project' ? 'warning' : entry.source === 'managed' ? 'info' : 'success'">
-              {{ sourceLabel(entry.source) }}
+              {{ entry.source === 'plugin' ? pluginLabel(entry) : sourceLabel(entry.source) }}
             </el-tag>
             <!-- hide / disable-model-invocation：不进自动匹配但可显式调用 -->
             <MyTooltip v-if="entry.hidden" :content="t('omp.skillHiddenTip')" placement="top">
@@ -172,13 +224,13 @@ async function remove(entry: SkillEntry) {
             <!-- 更低优先级目录存在同名副本：副本被 omp 静默遮蔽 -->
             <MyTooltip
               v-if="entry.shadowedBy"
-              :content="t('omp.skillShadowedTip', { sources: entry.shadowedBy })"
+              :content="t('omp.skillShadowedTip', { sources: shadowSourcesText(entry.shadowedBy) })"
               placement="top"
             >
               <el-tag size="small" effect="plain" type="warning">{{ t('omp.skillShadowedTag') }}</el-tag>
             </MyTooltip>
           </div>
-          <p class="cap-desc">{{ entry.description || '—' }}</p>
+          <p class="cap-desc" :title="descMap[entry.name]?.tip || undefined">{{ descMap[entry.name]?.text }}</p>
         </div>
         <div class="cap-row-actions">
           <el-switch

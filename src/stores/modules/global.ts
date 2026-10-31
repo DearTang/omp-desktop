@@ -1,11 +1,12 @@
 import { defineStore } from 'pinia'
 import piniaPersistConfig from '@/stores/helper/persist'
 import type { GlobalState } from '@/stores/interface'
+import { PROSE_THEME_SYSTEM } from '@/config/proseThemes'
 
 const PERSISTED_GLOBAL_KEYS = [
   'isDark', 'isCollapse', 'sidebarWidth', 'accordion', 'breadcrumb', 'tabs', 'footer', 'cnMarketColor',
   'backgroundMode', 'backgroundImage', 'backgroundOpacity', 'accentHue', 'uiSolidity', 'popupSolidity',
-  'uiFontScale', 'motionEnabled', 'shortcutBindings',
+  'uiFontScale', 'motionEnabled', 'shortcutBindings', 'proseTheme', 'customProseThemes',
 ] as const
 
 /**
@@ -72,6 +73,24 @@ export const useGlobalStore = defineStore('myui-global', {
      * 空表 = 全部用默认键；设置页「快捷键」分区改键后写这里并持久化。
      */
     shortcutBindings: {} as GlobalState['shortcutBindings'],
+    /**
+     * 助手正文字体风格（mweb-themes 资产库的一套，见 config/proseThemes.ts）。
+     * 'system' = 不着色，与引入本能力之前的观感完全一致。
+     *
+     * 只影响 `.message-prose`（助手正文段），不碰工具卡、输入栏与壳层。
+     * 主题色相不跟随它：那些主题自带配色（第三方资产的硬编码色值），
+     * 与「主题色」是两条独立的线，设置项文案里已说明。
+     */
+    proseTheme: PROSE_THEME_SYSTEM,
+    /**
+     * 用户自己写的正文字体风格（CSS + 名称 + 明暗归属）。
+     *
+     * 与内置 31 套合并展示，id 撞车时以内置为准（不能覆盖官方资产）。
+     * 上限见 config/proseThemes.ts 的 CUSTOM_PROSE_THEME_* 常量：
+     * 40 套、名称 40 字、单套 CSS 20KB——localStorage 总额通常 5MB，
+     * 这些上限保证它永远占不到一个零头。
+     */
+    customProseThemes: [] as GlobalState['customProseThemes'],
   }),
   actions: {
     setGlobalState<K extends keyof GlobalState>(key: K, value: GlobalState[K]) {

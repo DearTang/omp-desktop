@@ -75,4 +75,18 @@ describe('语言包完整性', () => {
     }
     expect([...new Set(missing)]).toEqual([])
   })
+
+  it('状态词用形容词形态（Enabled / Disabled），不是动词原形', () => {
+    // `common.enabled` / `common.disabled` 被复用成句子里的一段：
+    //   - AutoRetryPanel 的配置项值列（独立成词）
+    //   - pluginFeatureToggled 的 `{state}`：'Capability "{name}" {state}'
+    // 动词原形（Enable / Disable）填进那句话读作「能力 X 已 Enable」，句子不成立。
+    expect(EN['common.enabled']).toBe('Enabled')
+    expect(EN['common.disabled']).toBe('Disabled')
+    // 中文侧是形容词，模板用「已{state}」衔接
+    expect(ZH['common.enabled']).toBe('启用')
+    expect(ZH['common.disabled']).toBe('禁用')
+    expect(EN['omp.pluginFeatureToggled']).toContain('{state}')
+    expect(ZH['omp.pluginFeatureToggled']).toContain('{state}')
+  })
 })

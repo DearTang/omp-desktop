@@ -11,13 +11,23 @@ import { escapeHtml } from '@/utils/html'
  * 三种锚点：Windows 盘符（`F:\a\b` / `F:/a/b`）、POSIX 绝对路径（`/usr/local`，
  * 至少两段）、家目录（`~/x`）。各带负向后行断言：
  * - 盘符分支排除字母数字前缀，避免把 `https://` 里的 `s://` 吞成盘符路径；
- * - POSIX 分支额外排除 `:` 与 `/` 前缀，避免匹配 URL（`https://a.com/b`）内部。
+ * - POSIX 分支排除**一切 URL 合法字符**前缀（RFC3986 的 unreserved + reserved +
+ *   `%`），避免匹配 URL 内部。只排 `:` 与 `/` 不够：`http://h:5173/#/a/b` 的
+ *    fragment 前是 `#`、`http://h/?x=/a/b` 的查询值前是 `=`，都会把 URL 后半段
+ *   误判成路径——渲染出来一个链接劈成两种颜色（正文色 + accent），看着就是
+ *   「展示不完整」。反引号里的裸 URL 同理（code_inline 也走本函数）。
  *
  * 字符集只排空白与 Windows 非法字符，中文路径名可命中；行尾标点由
  * TRAILING_PUNCT 剥离（`F:\a\b。` → `F:\a\b`）。
  */
-const PATH_ANCHOR_RE =
-  /(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s<>"'|?*]+|(?<![A-Za-z0-9:~/])~?\/[A-Za-z0-9._+-]+(?:\/[A-Za-z0-9._+-]+)+/g
+// URL 合法字符（RFC3986 unreserved / reserved + %）：紧邻 `/` 的左边是这些字符
+// 时，这段斜杠属于某个 URL 而不是文件系统路径。负向后行必须覆盖全集，否则
+// `#/a/b`（fragment）、`=/a/b`（查询值）都会被当成 POSIX 路径。
+const URL_CHAR = "[A-Za-z0-9\\-._~:/?#\\[\\]@!$&'()*+,;=%]"
+const PATH_ANCHOR_RE = new RegExp(
+  `(?<![A-Za-z0-9])[A-Za-z]:[\\\\/][^\\s<>"'|?*]+|(?<!${URL_CHAR})~?\\/[A-Za-z0-9._+-]+(?:\\/[A-Za-z0-9._+-]+)+`,
+  'g',
+)
 
 /** 剥离后必须仍是完整路径（防止 `F:\.` 剥成裸盘符 `F` 之类的残根） */
 const VALID_PATH_RE = /^(?:[A-Za-z]:[\\/].+|~?\/.+)$/

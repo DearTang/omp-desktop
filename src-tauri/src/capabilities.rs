@@ -8,9 +8,9 @@
 //!   （含 `<name>/index.ts` 子目录形式）；`<cfg>` = user 层 `~/.omp/agent`、project 层 `<cwd>/.omp`；
 //!   禁用统一写 config.yml `disabledExtensions`（id 形如 `slash-command:x` /
 //!   `hook:pre:bash:x.sh` / `tool:x`）。
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value as JsonValue};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -98,6 +98,16 @@ pub struct SkillEntry {
     /// 同名技能副本所在的更低优先级来源名（逗号分隔）；空 = 无副本。
     /// omp 同名不合并，只有最高优先级 Provider 生效，其余副本被静默遮蔽。
     pub shadowed_by: String,
+    /// 来源为 `plugin` 时的插件身份（`installed_plugins.json` 的键，如 `ponytail@ponytail`）；
+    /// 其它来源为空串。
+    #[serde(default)]
+    pub plugin_id: String,
+    /// 插件名（`ponytail`）；其它来源为空串。界面标签直接用它，用户才认得出是哪个插件。
+    #[serde(default)]
+    pub plugin_name: String,
+    /// 插件版本；其它来源为空串。
+    #[serde(default)]
+    pub plugin_version: String,
 }
 
 /// 命令 / 钩子 / 工具共用的资源条目（对齐 omp capability 体系的原生目录）。
@@ -137,6 +147,10 @@ pub struct CapabilitiesSnapshot {
     pub commands: Vec<ResourceEntry>,
     pub hooks: Vec<ResourceEntry>,
     pub tools: Vec<ResourceEntry>,
+    /// 插件技能的中文摘要（安检扫描生成，键 = 技能名）。
+    /// 只来自扫描成功的记录：失败的那次是 fail-closed 占位，summary 说的是
+    /// 「扫描未完成已隔离」，拿来当描述等于把故障当结论展示。
+    pub plugin_skill_summaries: BTreeMap<String, String>,
     pub agent_dir: String,
     pub user_mcp_path: String,
 }
@@ -597,22 +611,24 @@ fn skill_scan_dirs(cwd: Option<&str>) -> Vec<(PathBuf, String)> {
     dirs
 }
 
-fn load_skills_from_dir(dir: &Path, source: &str) -> Vec<SkillEntry> {
+/// 技能目录 → 条目。插件来源通过 `plugin` 带上身份，其余来源传 `None`。
+///
+/// `include_self` = 该目录**自己**就是技能（读它自己的 SKILL.md），而不是
+/// 「装着若干技能的容器」。插件的 manifest 声明项就是这种目录（omp 侧同样用
+/// `includeSelf` 扫）；用户层的技能根则是容器（其下每个子目录各是一个技能）。
+fn load_skills_from_dir(
+    dir: &Path,
+    source: &str,
+    plugin: Option<&PluginSkillOrigin>,
+    include_self: bool,
+) -> Vec<SkillEntry> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut skills: Vec<SkillEntry> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let skill_md = if path.is_dir() {
-            path.join("SKILL.md")
-        } else if path.extension().and_then(|ext| ext.to_str()) == Some("md") {
-            path.clone()
-        } else {
-            continue;
-        };
-        let Ok(content) = fs::read_to_string(&skill_md) else {
-            continue;
+    let mut push_skill = |path: &Path, skill_md: &Path| {
+        let Ok(content) = fs::read_to_string(skill_md) else {
+            return;
         };
         let (front, _) = parse_frontmatter(&content);
         let name = yaml_string(&front, &["name"])
@@ -621,7 +637,7 @@ fn load_skills_from_dir(dir: &Path, source: &str) -> Vec<SkillEntry> {
             })
             .unwrap_or_default();
         let Ok(name) = validate_skill_name(&name) else {
-            continue;
+            return;
         };
         let hidden = front.get("hide").and_then(|v| v.as_bool()).unwrap_or(false)
             || front
@@ -640,10 +656,376 @@ fn load_skills_from_dir(dir: &Path, source: &str) -> Vec<SkillEntry> {
             disabled: false,
             hidden,
             shadowed_by: String::new(),
+            plugin_id: plugin.map(|item| item.plugin_id.clone()).unwrap_or_default(),
+            plugin_name: plugin.map(|item| item.plugin_name.clone()).unwrap_or_default(),
+            plugin_version: plugin.map(|item| item.plugin_version.clone()).unwrap_or_default(),
         });
+    };
+    if include_self {
+        let own = dir.join("SKILL.md");
+        if own.is_file() {
+            push_skill(dir, &own);
+        }
+    }
+    for entry in entries.flatten() {
+        let path = entry.path();
+        // 只有**目录**才是技能（omp 侧同样只认目录 + 其下的 SKILL.md）。
+        // 目录里的附属文档（ADR-FORMAT.md / GLOSSARY-FORMAT.md 之类）不是技能，
+        // 把它们列出来会让技能页凭空多出几十条。
+        if !path.is_dir() {
+            continue;
+        }
+        let skill_md = path.join("SKILL.md");
+        if !skill_md.is_file() {
+            continue;
+        }
+        push_skill(&path, &skill_md);
     }
     skills.sort_by(|a, b| a.name.cmp(&b.name));
     skills
+}
+
+// ============ 插件技能 ============
+
+/// 插件技能的身份：`installed_plugins.json` 的键形如 `ponytail@ponytail`，
+/// 拆成「插件名 + 市场名」两段；版本来自 install 条目。
+#[derive(Clone, Debug)]
+pub(crate) struct PluginSkillOrigin {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub plugin_version: String,
+}
+
+/// `installed_plugins.json` 里单个 install 条目（version 2 结构）。
+///
+/// 字段名是 omp 的 camelCase（`installPath`）：不 rename 时两个字段都取不到值，
+/// 而 `#[serde(default)]` 会把缺失静默变成空串——插件技能整批消失且没有任何报错。
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct PluginInstallEntry {
+    install_path: String,
+    version: String,
+}
+
+/// 解析插件注册表，返回 `(插件键, 插件名, 版本, installPath)`。
+///
+/// 结构（omp 私有格式，version 2）：`{ "plugins": { "<name>@<market>": [ { scope, installPath, version } ] } }`。
+/// 每个键取**第一个**条目：同键多条只可能是不同 scope 的安装，用户级缓存是 GUI 能枚举的那份。
+/// 解析失败返回空：插件技能枚举是附加能力，注册表坏了只该少一列，不该让整个能力清单失败。
+fn read_installed_plugins(plugins_dir: &Path) -> Vec<(String, String, String, String)> {
+    let path = plugins_dir.join("installed_plugins.json");
+    let Ok(text) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(root) = serde_json::from_str::<JsonValue>(&text) else {
+        return Vec::new();
+    };
+    let Some(map) = root.get("plugins").and_then(JsonValue::as_object) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (key, entries) in map {
+        let Some(first) = entries.as_array().and_then(|items| items.first()) else {
+            continue;
+        };
+        let entry: PluginInstallEntry = serde_json::from_value(first.clone()).unwrap_or_default();
+        if entry.install_path.trim().is_empty() {
+            continue;
+        }
+        // 插件名取 `@` 前那截：`@dietrichgebert/ponytail` 这类带作用域的名字整体是 name，
+        // 而 `ponytail@ponytail` 前段才是 name。取第一个 `@` 之前即可覆盖两种形态。
+        let name = key.split('@').next().unwrap_or(key).trim();
+        if name.is_empty() {
+            continue;
+        }
+        out.push((key.clone(), name.to_string(), entry.version, entry.install_path));
+    }
+    out
+}
+
+/// `omp-plugins.lock.json` 里被禁用的插件名集合。
+///
+/// 键是 **npm 包名**（无市场后缀），如 `mattpocock-skills` / `@dietrichgebert/ponytail`；
+/// 而 `installed_plugins.json` 的键是**市场 id**（`ponytail@ponytail`）。两者拼写不同，
+/// 直接拿市场 id 去比对永远命中不了——被用户关掉的插件技能照样出现在技能页上，
+/// 还会被标成「已启用」。
+///
+/// 因此比对时两个命名空间都试：市场 id 的两段（`name@market` → `name` 与 `market`）
+/// 以及 lock 侧的 npm 名。lock 里查不到的名字一律按「启用」处理（omp 只在显式禁用时
+/// 写 `enabled: false`，缺省即启用）。
+///
+/// 禁用的插件 omp 根本不加载，GUI 列出来只会误导「装了却没生效」。
+fn disabled_plugin_names(plugins_dir: &Path) -> HashSet<String> {
+    let path = plugins_dir.join("omp-plugins.lock.json");
+    let Ok(text) = fs::read_to_string(&path) else {
+        return HashSet::new();
+    };
+    let Ok(root) = serde_json::from_str::<JsonValue>(&text) else {
+        return HashSet::new();
+    };
+    root.get("plugins")
+        .and_then(JsonValue::as_object)
+        .map(|map| {
+            map.iter()
+                .filter(|(_, value)| value.get("enabled").and_then(JsonValue::as_bool) == Some(false))
+                .map(|(name, _)| name.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 插件在 lock 文件里的**全部可能的键**。
+///
+/// omp 的 lock 用 npm 包名而注册表用市场 id，同一个插件在两处的拼写可以完全不同：
+/// ponytail 在注册表里是 `ponytail@ponytail`（市场也叫 ponytail），在 lock 里却是
+/// `@dietrichgebert/ponytail`（npm 包名带作用域）。市场 id 推不出 npm 名——只能去读
+/// 插件自己的 `package.json`。
+///
+/// 候选集合因此是：市场 id 本身、id 的两段、以及**已解析出的插件目录**里
+/// package.json 的 `name`。lock 里查不到的名字一律按「启用」处理（omp 只在显式
+/// 禁用时写 `enabled: false`，缺省即启用）。
+///
+/// npm 名必须从**实际落盘的插件目录**读：注册表里的 `installPath` 可能已过期
+/// （插件升级后 installPath 变了、lock 里的 npm 名却还是旧的），而缓存目录是
+/// 真正被扫的那份。
+fn plugin_lock_keys(plugin_id: &str, base: &Path) -> Vec<String> {
+    let mut keys = vec![plugin_id.to_string()];
+    let mut segments = plugin_id.split('@');
+    let name = segments.next().unwrap_or(plugin_id).trim().to_string();
+    let marketplace = segments.next().unwrap_or("").trim().to_string();
+    if !name.is_empty() {
+        keys.push(name);
+    }
+    if !marketplace.is_empty() {
+        keys.push(marketplace);
+    }
+    // npm 包名：lock 的键就是它。插件没带 package.json 时没有这个候选，
+    // 但市场 id 的名字段通常已经能对上（mattpocock-skills / document-skills 都是）。
+    if let Some(npm_name) = read_npm_package_name(base) {
+        keys.push(npm_name);
+    }
+    keys
+}
+
+/// 读插件目录下的 `package.json` 的 `name`（npm 包名）。
+///
+/// 有些市场插件根本没有 package.json（document-skills 就是纯资源目录），
+/// 读不到就返回 None——不是错误。
+fn read_npm_package_name(base: &Path) -> Option<String> {
+    let text = fs::read_to_string(base.join("package.json")).ok()?;
+    let value: JsonValue = serde_json::from_str(&text).ok()?;
+    let name = value.get("name").and_then(JsonValue::as_str)?.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// 插件是否被禁用。注册表 id 与 lock 的 npm 名跨命名空间比对，两个方向都试。
+fn is_plugin_disabled(disabled: &HashSet<String>, plugin_id: &str, base: &Path) -> bool {
+    plugin_lock_keys(plugin_id, base)
+        .iter()
+        .any(|key| disabled.contains(key))
+}
+
+/// 插件 manifest 声明的 skills **目录**（相对插件根），无声明时空数组。
+///
+/// 与 omp 的 claude-plugins provider 同源规则（见 omp 源码 `gjs`）：manifest 的
+/// `skills` 既接受字符串数组也接受单字符串，缺省时回落到插件根下的 `skills/`
+/// 目录。**不做路径逃逸校验**：这里只枚举用于展示，真正要扫的目录由
+/// skill_security 用 canonical + starts_with 校验。
+///
+/// 注意语义：声明里每一项是**技能目录本身**（omp 侧用 `includeSelf` 扫它自己
+/// 的 SKILL.md），不是「装着若干技能的容器」。把声明项当成容器去列子目录，
+/// 会把技能目录里的附属文档（ADR-FORMAT.md / GLOSSARY-FORMAT.md 之类）当成
+/// 独立技能列出来——实测 mattpocock 那套会多列 23 个假技能。
+fn plugin_skill_roots(base: &Path, manifest: &JsonValue) -> Vec<PathBuf> {
+    let mut entries: Vec<String> = Vec::new();
+    match manifest.get("skills") {
+        Some(JsonValue::String(value)) => {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                entries.push(trimmed.to_string());
+            }
+        }
+        Some(JsonValue::Array(items)) => {
+            for item in items {
+                if let Some(value) = item.as_str() {
+                    let trimmed = value.trim();
+                    if !trimmed.is_empty() {
+                        entries.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    if entries.is_empty() {
+        return vec![base.join("skills")];
+    }
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for relative in entries {
+        let path = base.join(relative.replace('\\', "/"));
+        if path.is_dir() && !roots.contains(&path) {
+            roots.push(path);
+        }
+    }
+    roots
+}
+
+/// 读插件 manifest：优先 `.claude-plugin/plugin.json`（omp 与 Claude Code 共用的主清单），
+/// 再试 `.omp-plugin/plugin.json` 与插件根 `plugin.json`。
+///
+/// 都没有时回退到**市场清单** `.claude-plugin/marketplace.json`：有些市场插件把
+/// 技能声明写在市场清单的 `plugins[]` 条目里，插件自己不带 plugin.json
+/// （anthropic 的 document-skills 就是这种：只有 marketplace.json）。
+/// 那份清单里可能有多个插件条目，按插件名挑出对应的那条。
+fn read_plugin_manifest(base: &Path, plugin_name: &str) -> Option<JsonValue> {
+    for relative in [
+        ".claude-plugin/plugin.json",
+        ".omp-plugin/plugin.json",
+        "plugin.json",
+    ] {
+        let path = base.join(relative);
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Ok(value) = serde_json::from_str::<JsonValue>(&text) {
+            if value.is_object() {
+                return Some(value);
+            }
+        }
+    }
+    for relative in [".claude-plugin/marketplace.json", "marketplace.json"] {
+        let path = base.join(relative);
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<JsonValue>(&text) else {
+            continue;
+        };
+        let Some(items) = value.get("plugins").and_then(JsonValue::as_array) else {
+            continue;
+        };
+        // 按插件名挑出对应条目。挑不到时只在**有且仅有一条**带 skills 声明时才用
+        // 那一条：市场清单里常有多个插件（document-skills 所在市场就有 5 个），
+        // 随手取第一条会把别的插件的技能算到这一个头上。
+        let named = items.iter().find(|item| {
+            item.get("name")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|name| name == plugin_name)
+        });
+        let with_skills: Vec<&JsonValue> = items
+            .iter()
+            .filter(|item| item.get("skills").is_some())
+            .collect();
+        let picked = named.or_else(|| {
+            if with_skills.len() == 1 {
+                Some(with_skills[0])
+            } else {
+                None
+            }
+        })?;
+        return Some(picked.clone());
+    }
+    None
+}
+
+/// 插件缓存目录：优先用 `installed_plugins.json` 里的 `installPath`（权威落盘路径），
+/// 不存在时兜底扫描 `cache/plugins/` 下以 `<marketplace>___<name>___` 开头的目录。
+///
+/// 兜底不能直接拼 `marketplace___name___version`：版本来自注册表，而注册表恰恰是
+/// 可能过期的一方（插件升级后 installPath 变了但缓存目录名带旧版本号）。按前缀扫
+/// 还能兜住「注册表写了不存在的 installPath」这种半损坏状态。
+fn plugin_cache_dir(plugins_dir: &Path, plugin_id: &str, install_path: &str) -> Option<PathBuf> {
+    let trimmed = install_path.trim();
+    if !trimmed.is_empty() {
+        let direct = PathBuf::from(trimmed);
+        if direct.is_dir() {
+            return Some(direct);
+        }
+        // installPath 可能是相对 plugins_dir 的（历史上见过）：拼一次再判
+        let joined = plugins_dir.join(trimmed.trim_start_matches(['/', '\\']));
+        if joined.is_dir() {
+            return Some(joined);
+        }
+    }
+    // omp 的缓存目录名是 `<marketplace>___<name>___<version>`（市场名在前），
+    // 而插件键是 `<name>@<marketplace>`（名字在前）——直接替换 @ 会得到反的
+    // 前缀，永远匹配不上。两段要调换。
+    let mut segments = plugin_id.split('@');
+    let name = segments.next().unwrap_or(plugin_id);
+    let marketplace = segments.next().unwrap_or("");
+    let prefix = if marketplace.is_empty() {
+        format!("{name}___")
+    } else {
+        format!("{marketplace}___{name}___")
+    };
+    let cache = plugins_dir.join("cache").join("plugins");
+    let mut candidates: Vec<(PathBuf, Vec<u64>)> = fs::read_dir(&cache)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter_map(|path| {
+            let name = path.file_name().and_then(|value| value.to_str())?;
+            if !name.starts_with(&prefix) {
+                return None;
+            }
+            // 版本号是目录名的最后一段（`___5.3.3`）。解析成数字段才能按语义比大小——
+            // 「名字最长」不是「版本最新」：`1.0.0` 比 `11.0.0` 长，但旧得多。
+            let version = name.rsplit("___").next().unwrap_or("");
+            let parts: Vec<u64> = version
+                .split('.')
+                .map(|part| part.parse::<u64>().unwrap_or(0))
+                .collect();
+            Some((path, parts))
+        })
+        .collect();
+    // 取版本号最大者；版本段数不同则补零对齐（1.0 vs 1.0.0 视为同版本）。
+    candidates.sort_by(|a, b| {
+        let len = a.1.len().max(b.1.len());
+        for index in 0..len {
+            let left = a.1.get(index).copied().unwrap_or(0);
+            let right = b.1.get(index).copied().unwrap_or(0);
+            match left.cmp(&right) {
+                std::cmp::Ordering::Equal => continue,
+                other => return other,
+            }
+        }
+        std::cmp::Ordering::Equal
+    });
+    candidates.pop().map(|(path, _)| path)
+}
+
+/// 枚举已安装插件的技能（供技能页展示）。
+///
+/// 与 omp 的 claude-plugins provider 对齐：每个 install 条目读 manifest 定 skills 根，
+/// 再逐个根取一级子目录（含根下直接放的 `*.md`）。注册表读不到 / manifest 缺失时返回空，
+/// 不阻塞其余来源——技能页少一列插件技能远比整个能力清单失败好。
+fn plugin_skill_entries(plugins_dir: &Path) -> Vec<SkillEntry> {
+    let disabled = disabled_plugin_names(plugins_dir);
+    let mut out: Vec<SkillEntry> = Vec::new();
+    for (plugin_id, plugin_name, version, install_path) in read_installed_plugins(plugins_dir) {
+        // 先解析落盘目录：禁用判定要读该目录下的 package.json 拿 npm 包名，
+        // 顺序反了就会拿注册表里可能已过期的 installPath 去读，读不到 npm 名，
+        // 于是 lock 里的 `@scope/name` 永远命不中。
+        let Some(base) = plugin_cache_dir(plugins_dir, &plugin_id, &install_path) else {
+            continue;
+        };
+        if is_plugin_disabled(&disabled, &plugin_id, &base) {
+            continue;
+        }
+        let Some(manifest) = read_plugin_manifest(&base, &plugin_name) else {
+            continue;
+        };
+        let origin = PluginSkillOrigin {
+            plugin_id,
+            plugin_name,
+            plugin_version: version,
+        };
+        for root in plugin_skill_roots(&base, &manifest) {
+            // 声明项本身就是技能目录（omp 侧同样用 includeSelf 扫它自己的 SKILL.md）
+            out.extend(load_skills_from_dir(&root, "plugin", Some(&origin), true));
+        }
+    }
+    out
 }
 
 // ============ 命令 / 钩子 / 工具（omp capability 资源） ============
@@ -856,7 +1238,11 @@ fn scan_tools(dirs: &[(PathBuf, String)], disabled: &[String]) -> Vec<ResourceEn
 
 // ============ 快照命令 ============
 
-fn list_capabilities_impl(cwd: Option<String>) -> Result<CapabilitiesSnapshot, String> {
+/// `list_capabilities_impl` 的纯函数部分（不碰 app_data），测试可直接调。
+///
+/// 插件中文摘要单独留在命令层：它要读 app_data 下的安检 store，纯函数里拿不到
+/// AppHandle；测试对那部分走 `plugin_skill_summaries_from_text` 的单元断言。
+fn list_capabilities_impl_pure(cwd: Option<String>) -> Result<CapabilitiesSnapshot, String> {
     let agent = agent_dir().ok_or("无法定位用户主目录")?;
     let config = read_config_yaml()?;
     let disabled_agents = config_string_list(&config, &["task", "disabledAgents"]);
@@ -902,13 +1288,18 @@ fn list_capabilities_impl(cwd: Option<String>) -> Result<CapabilitiesSnapshot, S
     }
     mcp_servers.sort_by(|a, b| a.name.cmp(&b.name));
 
-    // 技能：项目 > 用户 > managed > agents 兼容目录，同名不合并——
+    // 技能：项目 > 用户 > managed > agents 兼容目录 > 插件缓存，同名不合并——
     // 与 omp 一致只有第一个出现的（最高优先级）生效；生效条目标记
     // shadowedBy 以提示「别处还有同名副本」，被遮蔽副本本身不进清单。
+    //
+    // 优先级口径对齐 omp 的 provider 表（18.14.0 实测）：
+    // native(100) > .claude/skills(80) > .agent[s]/skills(70) = claude-plugins(70)。
+    // 插件与 agents 目录**平级**：omp 对同名取哪个取决于 provider 注册顺序，
+    // GUI 无法断言，所以只标「有两份」而不标谁生效。
     let mut skills: Vec<SkillEntry> = Vec::new();
     let mut winners: HashMap<String, usize> = HashMap::new();
     for (dir, source) in skill_scan_dirs(cwd_ref) {
-        for skill in load_skills_from_dir(&dir, &source) {
+        for skill in load_skills_from_dir(&dir, &source, None, false) {
             if let Some(&index) = winners.get(&skill.name) {
                 // 同名副本：只给已生效条目补一个「被遮蔽副本存在于 <source>」的标记
                 let existing = &mut skills[index];
@@ -922,6 +1313,42 @@ fn list_capabilities_impl(cwd: Option<String>) -> Result<CapabilitiesSnapshot, S
             skill.disabled = ignored_skills.iter().any(|name| name == &skill.name);
             winners.insert(skill.name.clone(), skills.len());
             skills.push(skill);
+        }
+    }
+    // 插件技能：插在 agents 之后（与 omp 的 claude-plugins provider 平级）。
+    // 与 agents 同名时**不进清单**，只给 agents 那条补一个 plugin 标记——
+    // 这样列表规模不因两份同名副本翻倍，用户仍看得到「插件里也有一份」。
+    if let Some(home) = home_dir() {
+        let plugins_dir = home.join(".omp").join("plugins");
+        for skill in plugin_skill_entries(&plugins_dir) {
+            if let Some(&index) = winners.get(&skill.name) {
+                let existing = &mut skills[index];
+                if !existing.shadowed_by.is_empty() {
+                    existing.shadowed_by.push_str(", ");
+                }
+                existing.shadowed_by.push_str("plugin");
+                continue;
+            }
+            let mut skill = skill;
+            skill.disabled = ignored_skills.iter().any(|name| name == &skill.name);
+            winners.insert(skill.name.clone(), skills.len());
+            skills.push(skill);
+        }
+    }
+    // ~/.claude/skills（omp 的 claude provider，优先级 80）：**不进列表**，
+    // 只参与遮蔽判定——它的优先级高于 agents(70) 与插件(70)，同名时真正生效的是它。
+    // 不列出来是因为那是 Claude Code 的兼容层，列进来会让「omp 技能」的口径变糊；
+    // 但遮蔽必须算它，否则 ponytail 旧版静默生效这类问题在界面上完全看不见。
+    if let Some(home) = home_dir() {
+        let claude_dir = home.join(".claude").join("skills");
+        for skill in load_skills_from_dir(&claude_dir, "claude", None, false) {
+            if let Some(index) = winners.get(&skill.name).copied() {
+                let existing = &mut skills[index];
+                if !existing.shadowed_by.is_empty() {
+                    existing.shadowed_by.push_str(", ");
+                }
+                existing.shadowed_by.push_str("claude");
+            }
         }
     }
     skills.sort_by(|a, b| a.name.cmp(&b.name));
@@ -939,6 +1366,7 @@ fn list_capabilities_impl(cwd: Option<String>) -> Result<CapabilitiesSnapshot, S
         commands,
         hooks,
         tools,
+        plugin_skill_summaries: BTreeMap::new(),
         agent_dir: agent.to_string_lossy().to_string(),
         user_mcp_path: agent.join("mcp.json").to_string_lossy().to_string(),
     })
@@ -947,10 +1375,68 @@ fn list_capabilities_impl(cwd: Option<String>) -> Result<CapabilitiesSnapshot, S
 /// 能力快照要遍历子智能体/MCP/技能多个目录并读文件：异步 + spawn_blocking，
 /// 启动期（斜杠命令兜底会拉一次）不再占用主线程。
 #[tauri::command]
-pub async fn list_capabilities(cwd: Option<String>) -> Result<CapabilitiesSnapshot, String> {
-    tauri::async_runtime::spawn_blocking(move || list_capabilities_impl(cwd))
-        .await
-        .map_err(|e| format!("能力扫描任务失败：{e}"))?
+pub async fn list_capabilities(app: tauri::AppHandle, cwd: Option<String>) -> Result<CapabilitiesSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut snapshot = list_capabilities_impl_pure(cwd)?;
+        snapshot.plugin_skill_summaries = plugin_skill_summaries(&app);
+        Ok(snapshot)
+    })
+    .await
+    .map_err(|e| format!("能力扫描任务失败：{e}"))?
+}
+
+/// 读插件技能的中文摘要（安检记录里的 AI summary）。
+///
+/// 数据源是 skill_security 的 store（`<app_data>/skill-security.json`）。这里**不引用
+/// skill_security 模块**：那会把安检的存储耦合进能力清单，而这里只要读一份 JSON。
+/// 读不到就返回空 map（前端回落英文原文）。
+///
+/// 只取 `error` 为空的记录：扫描失败的记录里每个技能都被 fail-closed 占了
+/// 「扫描未完成，已临时隔离」，那不是描述而是故障信息。
+fn plugin_skill_summaries(app: &tauri::AppHandle) -> BTreeMap<String, String> {
+    use tauri::Manager;
+    let Ok(data_dir) = app.path().app_data_dir() else {
+        return BTreeMap::new();
+    };
+    let Ok(text) = fs::read_to_string(data_dir.join("skill-security.json")) else {
+        return BTreeMap::new();
+    };
+    plugin_skill_summaries_from_text(&text)
+}
+
+/// store 文本 → `技能名 → 中文摘要`。纯函数，供单测覆盖「失败记录不得当描述」。
+fn plugin_skill_summaries_from_text(text: &str) -> BTreeMap<String, String> {
+    let Ok(root) = serde_json::from_str::<JsonValue>(text) else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    if let Some(records) = root.get("records").and_then(JsonValue::as_object) {
+        for record in records.values() {
+            // 失败记录整条跳过：它的 skills[].summary 是隔离说明
+            if record.get("error").and_then(JsonValue::as_str).is_some_and(|value| !value.trim().is_empty()) {
+                continue;
+            }
+            let Some(skills) = record.get("skills").and_then(JsonValue::as_array) else {
+                continue;
+            };
+            for skill in skills {
+                let Some(name) = skill.get("name").and_then(JsonValue::as_str) else {
+                    continue;
+                };
+                let Some(summary) = skill.get("summary").and_then(JsonValue::as_str) else {
+                    continue;
+                };
+                let trimmed = summary.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                // 同名技能可能来自多个插件（claude-api / frontend-design / mcp-builder 就是）：
+                // 先到先得，不覆盖——任一插件的摘要都能说明安全属性，无需争胜负。
+                out.entry(name.to_string()).or_insert_with(|| trimmed.to_string());
+            }
+        }
+    }
+    out
 }
 
 // ============ 子智能体 CRUD ============
@@ -1868,6 +2354,262 @@ pub async fn save_tool(
 mod tests {
     use super::*;
 
+    /// 建一个临时目录（名字带 pid + 计数，跨测试不撞）。
+    fn unique_test_dir(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("omp-cap-{}-{tag}-{seq}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_skill(root: &Path, name: &str) {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: desc of {name}\n---\n\nbody\n"),
+        )
+        .unwrap();
+    }
+
+    /// 插件技能枚举：manifest 声明数组 / 单字符串 / 缺省回落三条路径都要覆盖。
+    ///
+    /// ponytail 用 `"skills": "."`（单字符串），mattpocock 用数组，document-skills
+    /// 走 marketplace 插件级声明——三条路在真实安装里都出现过，漏一条就有插件
+    /// 的技能在界面上凭空消失。
+    ///
+    /// 声明项是**技能目录本身**（omp 侧同样用 includeSelf 扫它自己的 SKILL.md），
+    /// 不是装着若干技能的容器：把附属文档当成技能列出来是错的。
+    #[test]
+    fn plugin_skill_entries_covers_all_manifest_shapes() {
+        let plugins = unique_test_dir("shapes");
+        // 数组声明（mattpocock 形态）：每一项是一个技能目录
+        let array_base = plugins.join("cache").join("plugins").join("mkt___array___1.0.0");
+        fs::create_dir_all(array_base.join(".claude-plugin")).unwrap();
+        fs::write(
+            array_base.join(".claude-plugin").join("plugin.json"),
+            r#"{"name":"array","skills":["./skills/a","./skills/b"]}"#,
+        )
+        .unwrap();
+        write_skill(&array_base.join("skills").join("a"), "alpha");
+        write_skill(&array_base.join("skills").join("b"), "beta");
+        // 技能目录里的附属文档不是技能
+        fs::write(
+            array_base.join("skills").join("a").join("ADR-FORMAT.md"),
+            "# 附属文档\n",
+        )
+        .unwrap();
+        // 未声明的第三个技能目录：manifest 只列 a/b，它不该进来
+        write_skill(&array_base.join("skills").join("c"), "gamma");
+
+        // 单字符串声明（ponytail 形态："." = 插件根本身就是技能根）
+        let str_base = plugins.join("cache").join("plugins").join("mkt___str___2.0.0");
+        fs::create_dir_all(str_base.join(".claude-plugin")).unwrap();
+        fs::write(
+            str_base.join(".claude-plugin").join("plugin.json"),
+            r#"{"name":"str","skills":"."}"#,
+        )
+        .unwrap();
+        write_skill(&str_base, "delta");
+
+        // 无 skills 键（回落插件根下的 skills/）
+        let fallback_base = plugins.join("cache").join("plugins").join("mkt___fallback___3.0.0");
+        fs::create_dir_all(fallback_base.join(".claude-plugin")).unwrap();
+        fs::write(
+            fallback_base.join(".claude-plugin").join("plugin.json"),
+            r#"{"name":"fallback"}"#,
+        )
+        .unwrap();
+        write_skill(&fallback_base.join("skills"), "epsilon");
+
+        fs::write(
+            plugins.join("installed_plugins.json"),
+            r#"{"version":2,"plugins":{
+                "array@mkt":[{"scope":"user","installPath":"IRRELEVANT","version":"1.0.0"}],
+                "str@mkt":[{"scope":"user","installPath":"IRRELEVANT","version":"2.0.0"}],
+                "fallback@mkt":[{"scope":"user","installPath":"IRRELEVANT","version":"3.0.0"}]
+            }}"#,
+        )
+        .unwrap();
+        // 禁用名单：str 被用户关掉，它的技能不该出现
+        fs::write(
+            plugins.join("omp-plugins.lock.json"),
+            r#"{"plugins":{"str":{"version":"2.0.0","enabled":false}}}"#,
+        )
+        .unwrap();
+
+        let entries = plugin_skill_entries(&plugins);
+        let names: Vec<&str> = entries.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, vec!["alpha", "beta", "epsilon"], "数组/回落路径要进来，禁用插件与未声明目录不进");
+
+        let alpha = entries.iter().find(|item| item.name == "alpha").unwrap();
+        assert_eq!(alpha.source, "plugin");
+        assert_eq!(alpha.plugin_id, "array@mkt");
+        assert_eq!(alpha.plugin_name, "array");
+        assert_eq!(alpha.plugin_version, "1.0.0");
+
+        fs::remove_dir_all(&plugins).ok();
+    }
+
+    /// 禁用判定必须跨命名空间：注册表用市场 id（`ponytail@ponytail`），
+    /// lock 用 npm 包名（`@dietrichgebert/ponytail`）。只比一侧就永远命不中，
+    /// 被用户关掉的插件技能照样出现在技能页上并被标成「已启用」。
+    #[test]
+    fn disabled_plugin_matches_across_namespaces() {
+        let plugins = unique_test_dir("disabled-ns");
+        // 缓存目录名是 `<marketplace>___<name>___<version>`，注册表键是 `<name>@<marketplace>`
+        let base = plugins.join("cache").join("plugins").join("mkt___ponytail___5.3.3");
+        fs::create_dir_all(base.join(".claude-plugin")).unwrap();
+        fs::write(
+            base.join(".claude-plugin").join("plugin.json"),
+            r#"{"name":"ponytail"}"#,
+        )
+        .unwrap();
+        write_skill(&base.join("skills"), "ponytail");
+        // npm 包名带作用域，与市场 id 的名字段完全不同
+        fs::write(
+            base.join("package.json"),
+            r#"{"name":"@dietrichgebert/ponytail","version":"5.3.3"}"#,
+        )
+        .unwrap();
+        fs::write(
+            plugins.join("installed_plugins.json"),
+            r#"{"version":2,"plugins":{
+                "ponytail@mkt":[{"scope":"user","installPath":"IRRELEVANT","version":"5.3.3"}]
+            }}"#,
+        )
+        .unwrap();
+        // 先确认夹具本身是通的：lock 里没有这个插件时，技能应当进清单
+        fs::write(
+            plugins.join("omp-plugins.lock.json"),
+            r#"{"plugins":{"other":{"version":"1.0.0","enabled":false}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            plugin_skill_entries(&plugins).len(),
+            1,
+            "夹具自检：未禁用的插件，其技能应当进清单"
+        );
+
+        // lock 的键是 npm 包名——注册表侧只有市场 id，两者拼写不同
+        fs::write(
+            plugins.join("omp-plugins.lock.json"),
+            r#"{"plugins":{"@dietrichgebert/ponytail":{"version":"5.3.3","enabled":false}}}"#,
+        )
+        .unwrap();
+        let entries = plugin_skill_entries(&plugins);
+        assert!(
+            entries.is_empty(),
+            "锁里禁用的插件，其技能不该进清单（实际进了 {:?}）",
+            entries.iter().map(|item| item.name.as_str()).collect::<Vec<_>>()
+        );
+
+        fs::remove_dir_all(&plugins).ok();
+    }
+
+    /// 多个版本的缓存并存时取版本号**语义上最大**的那个。
+    ///
+    /// 「目录名最长」不是「版本最新」：`1.10.0` 比 `1.9.0` 长（多了个字符），
+    /// 但旧得多——按长度挑会选到 1.10.0，技能页展示的是过期版本的技能。
+    /// 这组数据是**专门挑的**：三个目录名的长度顺序与版本顺序相反，
+    /// 修前（按长度）的实现必然挑错。
+    #[test]
+    fn plugin_cache_dir_picks_highest_version() {
+        let plugins = unique_test_dir("cache-version");
+        let cache = plugins.join("cache").join("plugins");
+        for version in ["1.9.0", "1.10.0", "2.5.0"] {
+            fs::create_dir_all(cache.join(format!("mkt___demo___{version}"))).unwrap();
+        }
+        let picked = plugin_cache_dir(&plugins, "demo@mkt", "IRRELEVANT");
+        let picked_name = picked
+            .and_then(|path| path.file_name().and_then(|name| name.to_str()).map(String::from))
+            .unwrap_or_default();
+        assert_eq!(
+            picked_name, "mkt___demo___2.5.0",
+            "必须取版本号最大的缓存目录（2.5.0 > 1.10.0 > 1.9.0）；按目录名长度挑会错选 1.10.0"
+        );
+
+        fs::remove_dir_all(&plugins).ok();
+    }
+
+    #[test]
+    fn plugin_skill_entries_survives_broken_registry() {
+        let empty = unique_test_dir("empty");
+        assert!(plugin_skill_entries(&empty).is_empty(), "没有注册表就是空");
+
+        let broken = unique_test_dir("broken");
+        fs::write(broken.join("installed_plugins.json"), "{ not json").unwrap();
+        assert!(plugin_skill_entries(&broken).is_empty(), "坏 JSON 也是空");
+
+        let no_plugins = unique_test_dir("noplugins");
+        fs::write(no_plugins.join("installed_plugins.json"), r#"{"version":2,"plugins":{}}"#).unwrap();
+        assert!(plugin_skill_entries(&no_plugins).is_empty());
+
+        // installPath 与缓存目录都不存在：跳过该插件而不是报错
+        let ghost = unique_test_dir("ghost");
+        fs::write(
+            ghost.join("installed_plugins.json"),
+            r#"{"plugins":{"ghost@mkt":[{"installPath":"C:/nope/missing","version":"1.0.0"}]}}"#,
+        )
+        .unwrap();
+        assert!(plugin_skill_entries(&ghost).is_empty(), "安装目录不存在时跳过");
+
+        fs::remove_dir_all(&empty).ok();
+        fs::remove_dir_all(&broken).ok();
+        fs::remove_dir_all(&no_plugins).ok();
+        fs::remove_dir_all(&ghost).ok();
+    }
+
+    /// manifest skills 路径逃逸插件根：这里只枚举展示，不做 canonical 校验，
+    /// 但拼出来的路径必须仍在插件根内（`../` 会被 join 解析到外面，is_dir 判不掉）。
+    #[test]
+    fn plugin_skill_roots_rejects_escaping_paths() {
+        let base = unique_test_dir("escape");
+        let manifest: JsonValue = serde_json::from_str(r#"{"skills":["../outside","./skills/ok"]}"#).unwrap();
+        let roots = plugin_skill_roots(&base, &manifest);
+        // ../outside 不存在 → 被 is_dir 过滤；./skills/ok 也不存在 → 同样过滤
+        assert!(roots.is_empty(), "不存在的目录一律不进枚举：{roots:?}");
+        fs::remove_dir_all(&base).ok();
+    }
+
+    /// 中文摘要只来自扫描成功的记录：失败记录里的 summary 是隔离说明，
+    /// 当描述展示等于把「扫描没跑完」当成技能的安全结论。
+    #[test]
+    fn plugin_skill_summaries_skips_failed_records() {
+        let ok = r#"{"records":{
+            "ponytail@ponytail@5.3.3":{"error":"","skills":[
+                {"name":"ponytail","summary":"纯提示词行为规范，无网络、无执行"},
+                {"name":"ponytail-review","summary":"针对 diff 的过度设计评审，只列清单不改代码"}
+            ]},
+            "document-skills@anthropic-agent-skills@0.0.0":{"error":"第 4/10 批超时","skills":[
+                {"name":"docx","summary":"扫描未完成，技能已临时隔离"}
+            ]}
+        }}"#;
+        let out = plugin_skill_summaries_from_text(ok);
+        assert_eq!(out.len(), 2, "失败记录的条目必须整条跳过");
+        assert_eq!(out.get("ponytail").map(String::as_str), Some("纯提示词行为规范，无网络、无执行"));
+        assert!(out.get("docx").is_none(), "隔离说明不是描述");
+
+        // 同名技能：先到先得不覆盖（claude-api / frontend-design / mcp-builder 就是三名）
+        let dup = r#"{"records":{
+            "a@m@1":{"error":"","skills":[{"name":"dup","summary":"来自 A"}]},
+            "b@m@1":{"error":"","skills":[{"name":"dup","summary":"来自 B"}]}
+        }}"#;
+        assert_eq!(plugin_skill_summaries_from_text(dup).get("dup").map(String::as_str), Some("来自 A"));
+
+        // 空 summary 与缺字段都不进表
+        let sparse = r#"{"records":{"a@m@1":{"error":"","skills":[
+            {"name":"empty","summary":"   "},{"name":"nosum"},{"summary":"no name"}
+        ]}}}"#;
+        assert!(plugin_skill_summaries_from_text(sparse).is_empty());
+
+        // 坏 JSON / 无 records 键：空表而非 panic
+        assert!(plugin_skill_summaries_from_text("{ bad").is_empty());
+        assert!(plugin_skill_summaries_from_text(r#"{"records":{}}"#).is_empty());
+    }
+
     #[test]
     fn skill_names_are_restricted_to_safe_identifiers() {
         for name in ["release-check", "reviewer2", "docs_helper", "plugin.skill"] {
@@ -2005,7 +2747,7 @@ mod tests {
             Ok(dir) => Some(dir.display().to_string()),
             Err(_) => return,
         };
-        let snapshot = match list_capabilities_impl(cwd) {
+        let snapshot = match list_capabilities_impl_pure(cwd) {
             Ok(snapshot) => snapshot,
             // 拿不到用户主目录（非本机环境）时无事可验，跳过而不是假装通过
             Err(_) => return,

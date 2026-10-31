@@ -255,6 +255,20 @@ function isArchivedProject(key: string): boolean {
   return projectsStore.isProjectArchived(key)
 }
 
+/**
+ * 该项目是否含「已删除会话」留下的用量（账本部分）。
+ *
+ * 统计是账本口径：会话文件被彻底删除后，它当时的用量仍计入总量（provider 那头
+ * 照常计费，本地统计缩水会对不上）。这里给个项目级标记，用户看到数字比印象里大
+ * 时知道差额来自哪里，而不是以为统计错了。
+ *
+ * 标记来自**同一个桶**：后端把账本那部分并进全局桶，并在桶上打 `archived`，
+ * 不再单独下发一份归档数字——两份数字各自维护迟早漂移。
+ */
+function hasArchivedUsage(key: string): boolean {
+  return allBuckets.value.some((bucket) => bucket.archived && bucket.project === key)
+}
+
 function modelLabel(key: string): string {
   return key === OTHER_KEY ? t('omp.usageOther') : key
 }
@@ -523,6 +537,9 @@ const trendOption = computed(() => {
                   <span class="project-name">
                     <span class="project-name-text">{{ row.label }}</span>
                     <span v-if="isArchivedProject(row.key)" class="project-archived">{{ t('omp.usageProjectArchived') }}</span>
+                    <span v-else-if="hasArchivedUsage(row.key)" class="project-archived" :title="t('omp.usageArchivedHint')">
+                      {{ t('omp.usageArchivedTag') }}
+                    </span>
                   </span>
                   <span class="project-path" :title="row.hint">{{ row.hint }}</span>
                 </td>

@@ -9,6 +9,8 @@ import App from './App.vue'
 // 不再需要这里全量引入 theme-chalk/index.css（保留会造成双重打包、撑爆入口预算）。
 // 脚本层直接使用的 ElMessage / ElMessageBox 等在各自文件里显式引入对应样式。
 import '@/styles/reset.scss'
+// 正文字体风格的配色基线：全局 + :where()，让选中的主题压得住它（见文件头注释）
+import '@/styles/prose-baseline.scss'
 import 'element-plus/theme-chalk/dark/css-vars.css'
 import 'myui/styles'
 // myui 的 EP 覆盖层（主按钮深青绿实底 + 同色系 disabled，按钮与 --accent 刻意分档；

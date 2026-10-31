@@ -1,0 +1,38 @@
+// 正文字体风格（prose theme）的**配色基线**。
+//
+// 放在全局而不是 MessageMarkdown.vue 的 scoped 样式里，是特异性决定的：
+// scoped 编译出来是 `.message-prose[data-v-xxx] h2`（0,2,1），而主题注入的是
+// `.markdown-body h2`（0,1,1）——同一属性上基线反而压过主题，选了主题也看不到
+// 任何变化（实测 dracula / lark / vue 的标题色全部被基线盖住）。
+//
+// `:where()` 把这层基线的特异性压到 0，于是：
+//   - 没选主题时：基线生效，正文观感与引入主题能力之前一致；
+//   - 选了主题时：主题的 `.markdown-body h2`（0,1,1）稳稳压过基线。
+// 基线里**不能**出现 !important——那会让主题永远翻不了身。
+//
+// 作用域是 `.message-prose`（正文段容器，MessageMarkdown 专用类名），
+// 主题用的是 `.markdown-body`（同一个元素上的另一个类），两者指向同一批节点。
+//
+// 基线只声明**容器**上的颜色，不逐个角色（h2 / strong / code）声明：
+// 逐个声明会把主题的调色板挡在门外——主题根块 `.markdown-body { color: … }`
+// 是靠**继承**把调色板带到这些角色上的，基线一旦显式写死，
+// 没单独声明颜色的角色（多数浅色主题的标题就是）就永远停在应用配色上。
+
+:where(.message-prose) {
+  color: var(--text-primary);
+
+  // 行内代码与表头的**底色**：主题没声明时用界面的层色，声明了就被主题盖住
+  code {
+    background: var(--bg-elevated);
+  }
+
+  th {
+    background: var(--bg-elevated);
+  }
+
+  // 加粗只管字重，不管颜色（颜色随容器继承，与主题的调色板一致）
+  strong,
+  b {
+    font-weight: 600;
+  }
+}

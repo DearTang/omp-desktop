@@ -1,8 +1,9 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { defaultColor, darkColor } from '@/components/ECharts/config'
 import { USAGE_PALETTE } from '@/utils/usage'
+import { PROSE_THEMES, PROSE_THEME_SYSTEM, proseThemeById, proseThemesFor } from '@/config/proseThemes'
 
 const ROOT = process.cwd()
 const read = (file: string) => readFileSync(resolve(ROOT, file), 'utf8')
@@ -312,5 +313,101 @@ describe('prefers-reduced-motion 防线', () => {
       expect(reducedMotion).toContain(selector)
     }
     expect(reducedMotion).toContain('animation-iteration-count: infinite !important')
+  })
+})
+
+/**
+ * 正文字体风格资产（mweb-themes）契约。
+ *
+ * 这套主题是第三方成品 CSS 资产，色值是它自带的十六进制——与本项目「一律走令牌」
+ * 的红线有意分歧（见 src/config/proseThemes.ts 头部注释与
+ * docs/02-design-tokens.md 的例外说明）。因此这里守的不是色值，另外四件会
+ * 静默坏事的东西：
+ *   1. 清单与文件一一对应（改了清单忘了挪文件 = 用户选中后注入空样式）；
+ *   2. 每条规则都带 .markdown-body 前缀（上游编译链收敛的作用域，掉了就会
+ *      把样式泄到侧栏/输入栏/壳层）；
+ *   3. 没有裸 html / body 选择器（同上，且这类泄漏在预览页看不出来）；
+ *   4. 明暗归属完整（深色壳下列出浅色主题 = 用户选完读不清）。
+ */
+describe('正文字体风格资产（mweb-themes）', () => {
+  const themeDir = resolve(ROOT, 'src/styles/prose-themes')
+
+  it('清单里的每套都有对应 CSS 文件，目录里没有多余文件', () => {
+    const expected = PROSE_THEMES.map((theme) => `mweb-${theme.id}.css`).sort()
+    const actual = readdirSync(themeDir).filter((name) => name.endsWith('.css')).sort()
+    expect(actual).toEqual(expected)
+  })
+
+  it('每套 CSS 都收敛在 .markdown-body 作用域内，没有裸 html/body 选择器', () => {
+    for (const theme of PROSE_THEMES) {
+      const css = readFileSync(resolve(themeDir, `mweb-${theme.id}.css`), 'utf8')
+      // 去掉文件头注释后再判：注释里为说明来源会提到 html/body 字样
+      const body = css.replace(/\/\*[\s\S]*?\*\//g, '')
+      expect(body, `${theme.id} 缺少 .markdown-body 前缀`).toContain('.markdown-body')
+      const leaks = [...body.matchAll(/(?:^|[,{}])\s*(?:html|body)\b[^{,}]*\{/g)].map((m) => m[0].trim())
+      expect(leaks, `${theme.id} 泄漏了全局选择器`).toEqual([])
+    }
+  })
+
+  it('深浅两套都有，且每套的主题 id 唯一', () => {
+    const ids = PROSE_THEMES.map((theme) => theme.id)
+    expect(new Set(ids).size).toBe(ids.length)
+    expect(PROSE_THEMES.filter((theme) => theme.mode === 'dark').length).toBeGreaterThan(0)
+    expect(PROSE_THEMES.filter((theme) => theme.mode === 'light').length).toBeGreaterThan(0)
+  })
+
+  it('按界面明暗过滤：深浅壳各只拿到自己那一半', () => {
+    const dark = proseThemesFor(true)
+    const light = proseThemesFor(false)
+    expect(dark.every((theme) => theme.mode === 'dark')).toBe(true)
+    expect(light.every((theme) => theme.mode === 'light')).toBe(true)
+    expect(dark.length + light.length).toBe(PROSE_THEMES.length)
+  })
+
+  it('默认是 system（不着色）：升级后观感与引入本能力之前一致', () => {
+    expect(PROSE_THEME_SYSTEM).toBe('system')
+    expect(proseThemeById(PROSE_THEME_SYSTEM)).toBeUndefined()
+    expect(proseThemeById('不存在的主题')).toBeUndefined()
+  })
+})
+
+/**
+ * 组件里 var(--x) 引用的令牌必须真的存在。
+ *
+ * CSS 不会因为令牌名写错而报错——var() 静默失效，样式回落成「没生效」。
+ * 插件详情曾经写成 `var(--text-warning, var(--text-secondary))`：
+ * `--text-warning` 从来没定义过，于是隔离提示整条回落成灰字，
+ * 警示信息看着像普通注释。这里守住「引用的令牌必须存在」这条底线。
+ */
+describe('组件引用的设计令牌都存在', () => {
+  const sources: Array<[string, string]> = [
+    ['src/views/settings/components/PluginDetailDialog.vue', 'src/views/settings/components/PluginDetailDialog.vue'],
+  ]
+
+  it.each(sources)('%s 里 var() 引用的令牌都在 tokens.scss 里定义过', (_label, file) => {
+    const source = read(file)
+    const referenced = [...source.matchAll(/var\((--[a-z0-9-]+)/g)].map((match) => match[1]!)
+    expect(referenced.length, '这个文件里应当有 var() 引用').toBeGreaterThan(0)
+    for (const name of new Set(referenced)) {
+      expect(
+        tokens.includes(`${name}:`) || tokens.includes(`${name} :`),
+        `${file} 引用了未定义的令牌 ${name}`,
+      ).toBe(true)
+    }
+  })
+
+  it('隔离提示用的是警示色令牌（不是不存在的 --text-warning）', () => {
+    const dialog = read('src/views/settings/components/PluginDetailDialog.vue')
+    expect(dialog).toContain('.pd-quarantine')
+    // 只查**声明**：文件里的说明注释本身会提到这个名字（说明它为什么不能用）。
+    // 先去掉所有注释，再看剩下的声明。
+    const declarations = dialog
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/^\s*\/\/.*$/gm, '')
+    expect(declarations).not.toContain('--text-warning')
+    expect(declarations).toContain('var(--warning)')
+    // --warning 必须真的在令牌表里（暗色 / 浅色各一份）
+    expect(token(darkTheme, '--warning')).toBeTruthy()
+    expect(token(lightTheme, '--warning')).toBeTruthy()
   })
 })

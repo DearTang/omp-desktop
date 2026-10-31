@@ -108,6 +108,9 @@ const securityBadge = computed(() => {
   }
 })
 
+/** 被隔离的技能数：这些技能在 omp 侧被 disabledExtensions 硬禁用，列出来也调不动 */
+const quarantinedCount = computed(() => props.securityStatus?.quarantinedSkills.length ?? 0)
+
 /** 能力开关：omp plugin features --enable/--disable（全量 set 语义） */
 async function toggleFeature(name: string, enabled: boolean): Promise<void> {
   if (!props.plugin || featuresBusy.value) return
@@ -175,6 +178,11 @@ async function toggleFeature(name: string, enabled: boolean): Promise<void> {
         <h4 class="pd-title">{{ t('omp.pluginDetailCapabilities') }}</h4>
         <p class="pd-meta">
           {{ t('omp.pluginCaps', { e: plugin.extensionCount, s: plugin.skillCount }) }}
+        </p>
+        <!-- 被隔离的技能在 omp 侧被 disabledExtensions 硬禁用，能力区列出来却不能用；
+             一行点明数量与去处，比让用户对着「列了 N 个但一个都调不动」猜要好。 -->
+        <p v-if="quarantinedCount > 0" class="pd-note pd-quarantine">
+          {{ t('omp.pluginQuarantinedHint', { n: quarantinedCount }) }}
         </p>
         <template v-if="plugin.kind === 'npm' && features.supported">
           <div v-for="name in features.available" :key="name" class="pd-feature">
@@ -305,6 +313,13 @@ async function toggleFeature(name: string, enabled: boolean): Promise<void> {
   margin: $space-1 0 0;
   font-size: $fs-xs;
   color: var(--text-tertiary);
+}
+
+/* 隔离提示用警示色：它是「列了却不能用的技能」这一类用户必须知道的事。
+   令牌是 `--warning`（tokens.scss），`--text-warning` 不存在——那会让整条回落成
+   灰字，警示信息看着像普通注释。 */
+.pd-quarantine {
+  color: var(--warning);
 }
 
 .pd-skills {

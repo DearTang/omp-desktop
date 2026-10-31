@@ -1,5 +1,6 @@
 /** Global store 状态接口（web-next 精简版） */
 import type { ShortcutId } from '@/config/shortcuts'
+import type { CustomProseTheme } from '@/config/proseThemes'
 
 export interface GlobalState {
   isDark: boolean
@@ -32,6 +33,16 @@ export interface GlobalState {
    * 缺省的 id 用默认键；持久化在 localStorage，重启后仍是改过的键。
    */
   shortcutBindings: Partial<Record<ShortcutId, string>>
+  /**
+   * 助手正文字体风格：mweb-themes 资产库的一套（见 `@/config/proseThemes.ts`），
+   * `'system'` = 不着色。只作用于 `.message-prose`，与主题色是两条独立的线。
+   */
+  proseTheme: string
+  /**
+   * 用户自己写的正文字体风格（CSS + 名称 + 明暗归属），与内置 31 套合并展示。
+   * id 撞车时以内置为准；上限见 config/proseThemes.ts。
+   */
+  customProseThemes: CustomProseTheme[]
 }
 
 /** Auth store 状态接口 */

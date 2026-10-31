@@ -290,7 +290,7 @@ function onPlanBlockClick(event: MouseEvent) {
            是这类消息的主要开销，不该在收起时照付。 -->
       <div
         v-if="item.segment.kind === 'html' && !(isLong && effectiveCollapsed)"
-        class="message-prose"
+        class="message-prose markdown-body"
         :class="{
           'is-first': index === 0,
           'is-last': index === segments.length - 1,
@@ -362,8 +362,48 @@ function onPlanBlockClick(event: MouseEvent) {
  * 父组件的 :deep() 会一路伸进**后代**的 DOM，挂在 .message-markdown 上的
  * :deep(pre) 会命中 MarkdownCodeBlock 内部的 <pre>/<code>。段与代码块是兄弟节点，
  * 隔着这一层包裹就够不着了。段内是 v-html 出来的节点、不带本组件作用域属性，
- * 所以每条规则仍要带 :deep()。 */
+ * 所以每条规则仍要带 :deep()。
+ *
+ * 与正文字体风格（mweb-themes）的分工：下面这些是**结构规则**（留白、字号、
+ * 行高、光标、代码块外壳），外部主题不该改；而标题/加粗/表头/行内代码的**配色**
+ * 归主题管（默认 system = 不着色，与引入主题能力之前一致）。因此配色规则集中
+ * 在文件末尾的「可被主题覆盖的配色」一节，且一律不写 !important——主题的
+ * `.markdown-body h2 {color:#xxx}` 与它们同级，后注入的 <style> 在文档流末尾
+ * 自然胜出，切换主题即刻生效，切回 system 又回到这里的基线。 */
 .message-prose {
+  /* 容器级结构复位：主题 CSS 的根级 `.markdown-body { … }` 块会带
+   * max-width / margin / padding / font-size / background 这些**页面级**属性，
+   * 直接落到正文段容器上——正文被压成 760px 窄列居中、四周多出一圈留白、
+   * 深浅底色与界面外壳打架（实测 29/31 套主题的根块都带这几项）。
+   *
+   * 这里逐项复位成「由正文段自己决定」：宽度与留白归外壳（消息列宽），
+   * 字号与行高归应用（$fs-* 阶梯 + --fs-scale 缩放），底色归界面。
+   * 主题要管的只有**配色**——那是下一节的事。
+   *
+   * 必须写在 .message-prose 自身（不是 :deep）：`:deep()` 只影响后代，
+   * 管不到容器自己被主题的根级规则改掉。
+   *
+   * 这些声明带 !important：主题的根块里确实有 !important（mweb-vue 的
+   * `margin:0 auto!important`），同优先级下靠特异性决胜——本规则是 scoped
+   * （0,2,0）压得住主题的（0,1,0），但双方都带 !important 时才比特异性，
+   * 少了它主题的 !important 会赢。这里是「应用的结构压过主题的结构」，
+   * 与配色基线（不许 !important，主题要能翻过身）是相反的方向。
+   */
+  max-width: none !important;
+  min-width: 0 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  font-size: inherit !important;
+  line-height: inherit !important;
+  letter-spacing: inherit !important;
+  font-weight: inherit !important;
+  text-align: inherit !important;
+  background: none !important;
+  background-color: transparent !important;
+  background-image: none !important;
+  word-break: normal !important;
+  overflow-x: visible !important;
+
   &.is-first :deep(> *:first-child) {
     margin-top: 0;
   }
@@ -385,7 +425,6 @@ function onPlanBlockClick(event: MouseEvent) {
     margin: $space-6 0 $space-4;
     font-weight: 600;
     line-height: 1.4;
-    color: var(--text-primary);
   }
 
   :deep(h1) {
@@ -413,14 +452,13 @@ function onPlanBlockClick(event: MouseEvent) {
     margin: $space-1 0;
   }
 
-  /* 行内代码：等宽 + 淡底小胶囊（ZCode 同款：只底色不描边） */
+  /* 行内代码：等宽 + 淡底小胶囊（ZCode 同款：只底色不描边）。
+     底色归主题管（见文件末尾「可被主题覆盖的配色」），这里只留等宽与字号。 */
   :deep(code) {
     padding: 2px 6px;
     border-radius: $radius-sm;
-    background: var(--bg-elevated);
     font-family: $font-mono;
     font-size: $fs-xs;
-    color: var(--text-primary);
   }
 
   /* 兜底：没被切段取走的 <pre>（引用 / 列表项里的缩进代码块）仍要有代码块观感。
@@ -473,7 +511,6 @@ function onPlanBlockClick(event: MouseEvent) {
     }
 
     th {
-      background: var(--bg-elevated);
       font-weight: 600;
       white-space: nowrap;
     }
@@ -486,10 +523,6 @@ function onPlanBlockClick(event: MouseEvent) {
     &:hover {
       text-decoration: underline;
     }
-  }
-
-  :deep(strong) {
-    font-weight: 600;
   }
 
   :deep(hr) {
@@ -574,4 +607,11 @@ function onPlanBlockClick(event: MouseEvent) {
     margin: $space-3 0 0;
   }
 }
+
+/* 配色基线不在这里：它在 src/styles/prose-baseline.scss（全局 + :where()）。
+ *
+ * 原因是特异性：scoped 编译出来是 `.message-prose[data-v-xxx] h2`（0,2,1），
+ * 压得住主题的 `.markdown-body h2`（0,1,1），选了主题也看不到标题变色——
+ * 实测 dracula / lark / vue 三套全部被基线盖住。改用全局 :where() 基线
+ * （0,0,0）后主题才真正翻得过身。 */
 </style>

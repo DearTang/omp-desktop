@@ -35,6 +35,11 @@ pnpm-debug.log*
 /deploy/remote-relay/enroll-keys.json.*.tmp
 # 迁移脚本的备份
 /deploy/remote-relay/*.json.bak-*
+# 上下文文件（AGENTS.md / AGENTS.evolved.md）的按天备份：应用写盘前自动生成，
+# 是给用户「回滚到上一版」用的还原点，不是源码。
+/AGENTS.md.bak-*
+/AGENTS.evolved.md.bak-*
+/.omp/AGENTS.evolved.md
 # relay 运行时产物：relay.log 是 peer/room/device 审计流；
 # admin-hash 是管理面板口令哈希（README 的部署步骤就写在仓库里）
 /deploy/remote-relay/*.log

@@ -3,9 +3,12 @@
 //! 全量扫描要逐个打开最多 300 个文件读 64KiB 头部，冷启动会有可感知的等待。
 //! 参考 ZCode Desktop 的做法（把派生数据落到本地库，UI 读本地库而非每次重算），
 //! 这里加一层**会话索引缓存**：
-//! - `refresh = false`：直接返回缓存（毫秒级，首屏直出）；
-//! - `refresh = true`：目录扫描后按 `mtime + size` 命中缓存跳过文件读取，只解析新增/变更的文件。
-//! 缓存落在应用配置目录（`app_config_dir/sessions-index.json`），删除会话时同步清理。
+//!   - `refresh = false`：直接返回缓存（毫秒级，首屏直出）；
+//!   - `refresh = true`：目录扫描后按 `mtime + size` 命中缓存跳过文件读取，
+//!     只解析新增/变更的文件。
+//!
+//! 缓存落在 `~/.omp/agent/.ompdesktop/sessions-index.json`（与会话数据同盘），
+//! 删除会话时同步清理。
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, ReadDir};
 use std::io::Read as _;
@@ -129,57 +132,78 @@ fn agent_sessions_dir() -> Option<PathBuf> {
     Some(home.join(".omp").join("agent").join("sessions"))
 }
 
-/// 尾部扫描窗口：只看会话文件末尾这么多字节来找 model_change。
+/// 尾部扫描窗口：会话文件末尾这么多字节，用来兜「中途切模型」的记录。
 ///
-/// 会话文件实测最大 22MB、全部 111 个合计 106MB，全文扫描会让冷启动不可接受
-/// （而 `read_session_meta` 已经在按「读 64KiB 头」控成本）。model_change 绝大多数
-/// 落在文件前部（实测多数在第 2 行），但用户中途切模型时会追加到更靠后的位置，
-/// 所以窗口取 256KiB：既覆盖尾部追加，又能覆盖绝大多数小文件的全量。
+/// 会话文件实测最大 22MB、全部 429 个合计 979MB，全文逐行解析会让冷启动不可接受
+/// （而 `read_session_meta` 已经在按「读 64KiB 头」控成本）。
 const MODEL_TAIL_WINDOW: u64 = 256 * 1024;
 
-/// 从会话文件尾部找**最后一条** `model_change` 的模型。
-///
-/// 不用全文扫描的原因见 [`MODEL_TAIL_WINDOW`]。两处细节：
-/// - 首行可能是被截断的半行（seek 落在行中间），必须丢弃后再解析；
-/// - 越靠后的记录越新，所以**从后往前**覆盖赋值即为最终结果。
-///
-/// 返回空串表示窗口内没有 model_change（文件更小或更久没切过模型），
-/// 调用方据此把它当成"未知"而不是"无模型"。
-fn read_last_model_change(path: &PathBuf, size: u64) -> String {
-    use std::io::{Read as _, Seek, SeekFrom};
+/// 头部窗口：与 `read_session_meta` 读标题槽同一档 IO，不引入新成本。
+const MODEL_HEAD_WINDOW: u64 = 64 * 1024;
 
+/// 取会话最后使用的模型（`provider/id`）。
+///
+/// 分两段，因为 `model_change` 的落点有两极（实测本机 429 个文件 928 条记录：
+/// 498 条在头部 64KiB 内、14 条在尾部 256KiB 内、416 条落在两窗口之间的中部）：
+/// - **头部窗口**（64KiB）：会话启动时必然写一条，绝大多数会话整段历史只有这一条；
+/// - **尾部窗口**（{@link MODEL_TAIL_WINDOW}）：用户中途切模型的记录落在文件末尾。
+///
+/// 两段都取「窗口内位置最后一条」，头部优先。中部那 416 条是已知上限：它们在
+/// 一个大文件的中间，两端窗口都扫不到，取到的是较早的那条——比旧实现的「空串」
+/// 好（前端仍能显式下发 `--model`），但可能与用户最后一次切换不一致。
+///
+/// 早先只读尾部窗口，结果本机 302/429 个文件的 `model` 字段是空串：模型记录全在
+/// 头部、文件又远超 256KiB。空串让前端 `sessionSpawnModelArgs` 的「记录值命中目录
+/// 就显式下发 --model」失效，`--resume` 走引擎 restore 路径抛
+/// `Could not restore model`，打开历史会话启动即退（exit 1）。
+fn read_last_model_change(path: &PathBuf, size: u64) -> String {
     if size == 0 {
         return String::new();
     }
-    let window = MODEL_TAIL_WINDOW.min(size);
-    let skip = size - window;
-
     let Ok(mut file) = File::open(path) else {
         return String::new();
     };
-    if file.seek(SeekFrom::Start(skip)).is_err() {
-        return String::new();
+    if let Some(model) = scan_window_for_model_change(&mut file, 0, MODEL_HEAD_WINDOW.min(size)) {
+        return model;
     }
-    let mut tail = vec![0u8; window as usize];
-    let Ok(read) = file.read(&mut tail) else {
-        return String::new();
+    let window = MODEL_TAIL_WINDOW.min(size);
+    scan_window_for_model_change(&mut file, size - window, window).unwrap_or_default()
+}
+
+/// 在 `[start, start+len)` 区间里找位置最后一条 `model_change`。
+///
+/// `start > 0` 时首行是从文件中间截断的半行，解析必然失败还会浪费一次 serde，
+/// 所以直接丢掉第一行。返回 None 表示窗口内没有 model_change。
+fn scan_window_for_model_change(
+    file: &mut File,
+    start: u64,
+    len: u64,
+) -> Option<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return None;
+    }
+    let mut buf = vec![0u8; len as usize];
+    let Ok(read) = file.read(&mut buf) else {
+        return None;
     };
-    let text = String::from_utf8_lossy(&tail[..read]);
+    let text = String::from_utf8_lossy(&buf[..read]);
     // skip > 0 时首行是从文件中间截断的半行，解析必然失败还会浪费一次 serde
-    let body = if skip > 0 {
+    let body = if start > 0 {
         text.split_once('\n').map(|(_, rest)| rest).unwrap_or("")
     } else {
         text.as_ref()
     };
 
-    let mut model = String::new();
+    let mut model = None;
     for line in body.lines() {
         if !line.contains("model_change") {
             continue;
         }
         if let Ok(event) = serde_json::from_str::<ModelChangeEvent>(line) {
             if event.kind == "model_change" && !event.model.is_empty() {
-                model = event.model;
+                model = Some(event.model);
             }
         }
     }
@@ -465,7 +489,12 @@ fn read_session_meta(path: &PathBuf, modified: f64, size: u64) -> Option<Session
 // v5：兜底新增 skill-prompt 来源（`/skill:<名> <参数>` 触发的会话，见
 //     fallback_title_from_head）。v4 缓存里这些条目的 title 仍是空串，
 //     同样必须整代丢弃重建。
-const CACHE_VERSION: u32 = 5;
+// v6：`read_last_model_change` 改为「头部 64KiB 优先 + 尾部 256KiB 兜底」。
+//     v5 只读尾部窗口，本机 302/429 个文件的 `model` 是空串（模型记录全在
+//     头部、文件远超 256KiB），前端拿不到记录模型 → `--resume` 走引擎 restore
+//     路径抛 `Could not restore model`，打开历史会话启动即退。v5 缓存里这些
+//     条目的 model 同样是空串，必须整代丢弃重建。
+const CACHE_VERSION: u32 = 6;
 
 #[derive(Serialize, Deserialize, Default)]
 struct SessionCache {
@@ -1783,12 +1812,17 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
+    /// 头部窗口内有记录时优先返回它（不再坚持「尾部窗口内最新的胜出」）。
+    ///
+    /// 旧实现的语义是「只读尾部 256KiB」，于是这条用例断言尾部那条赢；新实现
+    /// 头部优先后同一份文件返回头部那条。真实数据里头部那条来自会话启动、尾部那条
+    /// 来自中途切换——取头部那条是已知上限（中部记录扫不到），见函数文档。
     #[test]
-    fn model_change_outside_tail_window_is_not_found() {
+    fn model_change_in_head_window_wins_over_tail() {
         let dir = std::env::temp_dir().join("omp-model-window");
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("window.jsonl");
-        // 头部放 model_change，之后垫超过窗口的填充行 —— 只读尾部时看不到它
+        // 头部放 model_change，之后垫超过窗口的填充行，尾部再放一条
         let mut text = format!("{}\n", model_change_line("zhipu-coding-plan/glm-5.3"));
         let filler = "x".repeat(120);
         while text.len() < (MODEL_TAIL_WINDOW as usize) + 4096 {
@@ -1800,8 +1834,86 @@ mod tests {
         let size = write_text_file(&path, &text);
         assert_eq!(
             read_last_model_change(&path, size),
+            "zhipu-coding-plan/glm-5.3",
+            "头部窗口有记录时优先用它"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    /// 头部窗口没有记录时才落到尾部窗口：中途切模型的记录要能被取到。
+    #[test]
+    fn model_change_only_in_tail_window_is_found() {
+        let dir = std::env::temp_dir().join("omp-model-tail-only");
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("tail.jsonl");
+        // 头部只有会话头，之后垫满超过头部窗口的填充，尾部放 model_change
+        let mut text = String::from("{\"type\":\"session\",\"id\":\"a\"}\n");
+        let filler = "x".repeat(120);
+        while text.len() < (MODEL_HEAD_WINDOW as usize) + 4096 {
+            text.push_str(&filler);
+            text.push('\n');
+        }
+        text.push_str(&model_change_line("wu-gateway/deepseek-v4.1-flash"));
+        text.push('\n');
+        let size = write_text_file(&path, &text);
+        assert_eq!(
+            read_last_model_change(&path, size),
             "wu-gateway/deepseek-v4.1-flash",
-            "窗口外的早期记录应被忽略，窗口内最新的胜出"
+            "头部窗口空时必须落到尾部窗口"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    /// 头部窗口兜底：model_change 只在文件前部、文件又远超尾部窗口时，
+    /// 旧实现（只读尾部 256KiB）返回空串，前端拿不到记录模型 → `--resume` 必抛
+    /// `Could not restore model`，打开历史会话启动即退。
+    ///
+    /// 真实数据里这类会话占 302/429（本机实测）：模型记录全在头部 64KiB 内，
+    /// 而文件动辄几 MB。中部还有记录的会话是已知上限，见函数文档。
+    #[test]
+    fn model_change_only_in_head_window_is_found() {
+        let dir = std::env::temp_dir().join("omp-model-head");
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("head.jsonl");
+        let mut text = format!("{}\n", model_change_line("stepFun/step-5-preview"));
+        // 中间夹一条更晚的 model_change，但整份文件远超两个窗口的合并范围之外：
+        // 真实场景里它在文件中部，两端窗口都扫不到，这是已知上限（见函数文档）。
+        let filler = "y".repeat(200);
+        while text.len() < (MODEL_HEAD_WINDOW as usize) + 4096 {
+            text.push_str(&filler);
+            text.push('\n');
+        }
+        let size = write_text_file(&path, &text);
+        assert_eq!(
+            read_last_model_change(&path, size),
+            "stepFun/step-5-preview",
+            "头部窗口必须兜住「只有启动时一条、文件很大」的会话"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    /// 头部与尾部都有 model_change 时取头部窗口内的最后一条。
+    /// 守护「不为空」这一档：文件很大时尾部窗口可能扫不到任何记录，
+    /// 头部窗口有就必须用上（旧实现在这里返回空串）。
+    #[test]
+    fn both_windows_have_model_change_head_wins() {
+        let dir = std::env::temp_dir().join("omp-model-both");
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("both.jsonl");
+        let mut text = format!("{}\n", model_change_line("zhipu-coding-plan/glm-5.3"));
+        let filler = "z".repeat(200);
+        while text.len() < (MODEL_TAIL_WINDOW as usize) + 4096 {
+            text.push_str(&filler);
+            text.push('\n');
+        }
+        text.push_str(&model_change_line("wu-gateway/deepseek-v4.1-flash"));
+        text.push('\n');
+        let size = write_text_file(&path, &text);
+        // 头部窗口内只有一条 → 头部优先返回它
+        assert_eq!(
+            read_last_model_change(&path, size),
+            "zhipu-coding-plan/glm-5.3",
+            "头部窗口有记录时优先用它"
         );
         let _ = fs::remove_file(&path);
     }

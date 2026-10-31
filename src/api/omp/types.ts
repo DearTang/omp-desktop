@@ -981,6 +981,16 @@ export interface UsageBucket {
   total: number
   cost: number
   messages: number
+  /**
+   * true = 这个桶**含**已删除会话文件留下的用量（账本留存）。
+   *
+   * 账本口径：花掉的 token 不因为删了本地会话记录而消失，否则「费用」这一列
+   * 与 provider 实际计费对不上。删会话时把该文件当时的用量并进同一个桶，
+   * 用这个标记标出来——前端据此在项目明细里标注「含已删除会话」。
+   *
+   * 桶可能同时含存活会话与账本两部分的用量，那也标 true（含 = 「有一部分来自」）。
+   */
+  archived?: boolean
 }
 
 /** 会话级汇总（最长聊天时长 / 会话数用） */
@@ -1093,12 +1103,18 @@ export interface SkillEntry {
   name: string
   description: string
   dir: string
-  source: 'user' | 'project' | 'managed' | 'agents' | string
+  source: 'user' | 'project' | 'managed' | 'agents' | 'plugin' | string
   disabled: boolean
   /** frontmatter hide / disable-model-invocation：不进模型自动匹配（/skill: 仍可显式调用） */
   hidden?: boolean
   /** 同名技能副本所在的更低优先级来源名（逗号分隔）；非空 = 该技能有被遮蔽的副本 */
   shadowedBy?: string
+  /** 插件 id（`ponytail@ponytail`）；仅 source==='plugin' 有值 */
+  pluginId?: string
+  /** 插件名（`ponytail`）；仅 source==='plugin' 有值，界面标签用它 */
+  pluginName?: string
+  /** 插件版本；仅 source==='plugin' 有值 */
+  pluginVersion?: string
 }
 
 /**
@@ -1134,6 +1150,8 @@ export interface CapabilitiesSnapshot {
   commands: ResourceEntry[]
   hooks: ResourceEntry[]
   tools: ResourceEntry[]
+  /** 插件技能的中文摘要（安检扫描生成，键 = 技能名） */
+  pluginSkillSummaries: Record<string, string>
   agentDir: string
   userMcpPath: string
 }

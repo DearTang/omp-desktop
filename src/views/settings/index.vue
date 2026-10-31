@@ -39,6 +39,7 @@ import {
   type OmpOutputLanguage,
 } from '@/config/ompSettings'
 import { useAppUpdateStore } from '@/stores/modules/app-update'
+import { PROSE_THEME_SYSTEM, proseThemeById, proseThemeWithCustom, proseThemesFor } from '@/config/proseThemes'
 import { useOmpHealth } from '@/composables/useOmpHealth'
 import { useOmpProjectsStore, RECYCLE_RETENTION_OPTIONS } from '@/stores/modules/omp-projects'
 import { useGlobalStore } from '@/stores/modules/global'
@@ -55,6 +56,7 @@ import {
 import { ensureModelCatalogFresh } from '@/services/omp/model-catalog'
 import { requestUsageRefresh } from '@/services/omp/usage-refresh'
 import AutoRetryPanel from './components/AutoRetryPanel.vue'
+import ProseThemePanel from './components/ProseThemePanel.vue'
 import RemoteControlPanel from './components/RemoteControlPanel.vue'
 import AutoSwitchPanel from './components/AutoSwitchPanel.vue'
 import CommandsPanel from './components/CommandsPanel.vue'
@@ -595,6 +597,30 @@ const accentPresets = [
   { hue: 25, key: 'settings.accentRed' },
   { hue: 330, key: 'settings.accentPink' },
 ]
+
+/**
+ * 正文字体风格选项：内置 31 套（按当前界面明暗过滤）+ 用户自定义的若干套，
+ * 外加一项「跟随界面」= 不着色。
+ *
+ * 深浅过滤只作用于内置：自定义主题的明暗是用户自己标的，标错是他自己的选择，
+ * 替他藏起来反而找不到。当前持久化值若不属于本组（用户在深色壳选了 light 套、
+ * 又切到浅色壳）也要能显示，否则下拉框会空白。
+ */
+const proseThemeOptions = computed(() => {
+  const builtin = proseThemesFor(globalStore.isDark)
+  const custom = globalStore.customProseThemes.map((theme) => ({ label: theme.label, value: theme.id }))
+  const options = [
+    { label: t('omp.proseThemeSystem'), value: PROSE_THEME_SYSTEM },
+    ...builtin.map((theme) => ({ label: theme.label, value: theme.id })),
+    ...custom,
+  ]
+  const current = globalStore.proseTheme
+  if (current !== PROSE_THEME_SYSTEM && !options.some((option) => option.value === current)) {
+    const theme = proseThemeWithCustom(current, globalStore.customProseThemes)
+    if (theme) options.push({ label: theme.label, value: theme.id })
+  }
+  return options
+})
 
 /** 界面不透明度以百分数呈现（实心度 0-1 映射 40%-100%，100% = 完全不透明） */
 const uiOpacityPercent = computed({
@@ -1204,6 +1230,21 @@ function backToWorkbench() {
               </button>
             </div>
           </div>
+          <!-- 助手正文字体风格：mweb-themes 资产库，只作用于正文段。
+               按界面明暗过滤选项（深色壳只列深色主题），因此切主题时清单会变。 -->
+          <div class="field-row">
+            <span class="field-label">{{ t('omp.labelProseTheme') }}</span>
+            <div class="field-control">
+              <MySelect
+                v-model="globalStore.proseTheme"
+                :options="proseThemeOptions"
+                :aria-label="t('omp.labelProseTheme')"
+              />
+            </div>
+          </div>
+          <p class="block-hint">{{ t('omp.proseThemeHint') }}</p>
+          <!-- 自定义正文字体风格：用户自己写 CSS，与内置 31 套合并供选 -->
+          <ProseThemePanel />
           <div class="field-row">
             <span class="field-label">{{ t('settings.labelUiOpacity') }}</span>
             <div class="field-control">

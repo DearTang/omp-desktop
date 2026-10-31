@@ -56,6 +56,14 @@ describe('正文明确路径链接化（linkifyPaths）', () => {
   it('URL 里的 s:// 不被吞成盘符路径', () => {
     expect(anchorOf(linkifyPaths('https://example.com'))).toBeNull()
   })
+
+  // 回归：链接后半段被当成 POSIX 路径。正文色 + accent 两种颜色拼出一个链接，
+  // 视觉上就是「链接被截断了」。# 与 = 紧邻 / 的场景此前都漏了。
+  it('URL 的 hash fragment 与查询值里的斜杠不成路径', () => {
+    expect(anchorOf(linkifyPaths('http://127.0.0.1:5173/#/showcase/notes'))).toBeNull()
+    expect(anchorOf(linkifyPaths('https://a.com/p?next=/a/b'))).toBeNull()
+    expect(anchorOf(linkifyPaths('https://a.com/a;b/c'))).toBeNull()
+  })
 })
 
 describe('行内代码整段成链（linkifyInlineCode）', () => {
@@ -119,6 +127,24 @@ describe('渲染全链路：markdown-it → DOMPurify → 段落', () => {
     const joined = segments.map((s) => (s.kind === 'html' ? s.html : s.code)).join('')
     expect(joined).toContain('cd F:\\proj')
     expect(joined).not.toContain('data-open-path')
+  })
+
+  // 回归：URL 不再从 fragment/查询值处劈成两半。劈开时后半段是 data-open-path
+  // （accent 色），一个链接两种颜色，用户读作「展示不完整」。
+  it('正文 URL 保持单个链接，反引号 URL 保持纯文本（fragment 不成路径）', async () => {
+    const prose = await renderMarkdown('浏览器已经给你打开了，地址是 http://127.0.0.1:5173/#/showcase/transcript-notes 。')
+    const proseHost = hostOf(prose.filter((s) => s.kind === 'html').map((s) => s.html).join(''))
+    expect(proseHost.querySelectorAll('a[data-open-path]')).toHaveLength(0)
+    const url = proseHost.querySelector('a[href]')
+    expect(url?.getAttribute('href')).toBe('http://127.0.0.1:5173/#/showcase/transcript-notes')
+    expect(url?.textContent).toBe('http://127.0.0.1:5173/#/showcase/transcript-notes')
+
+    // 反引号版本：行内代码整段是 URL，不应有任何链接（此前 fragment 后半段会变成
+    // accent 色的 data-open-path，在深色代码胶囊里一眼看出被截断）
+    const code = await renderMarkdown('浏览器已经给你打开了，地址是 `http://127.0.0.1:5173/#/showcase/transcript-notes`。')
+    const codeHost = hostOf(code.filter((s) => s.kind === 'html').map((s) => s.html).join(''))
+    expect(codeHost.querySelectorAll('a')).toHaveLength(0)
+    expect(codeHost.querySelector('code')?.textContent).toBe('http://127.0.0.1:5173/#/showcase/transcript-notes')
   })
 })
 
