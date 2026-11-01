@@ -1,17 +1,24 @@
 #!/usr/bin/env node
 /**
- * 为 OMP Desktop 创建 Gitee release 并附上构建好的 NSIS 安装器。
+ * 为 OMP Desktop 创建 Gitee release 并附上构建好的发布产物。
+ *
+ * 两端渠道产物不同（同一个版本号、不同安装方式），按扩展名区分：
+ *   Windows → NSIS 安装器 *-setup.exe（pnpm tauri:build）
+ *   Linux   → deb 包 *.deb（pnpm tauri:build:linux）
+ * 不再硬钉 NSIS：Linux 上没有 makensis，构建不出 *-setup.exe，硬校验会让
+ * Linux 发版根本走不到上传那一步。
  *
  * 用法：
  *   node scripts/publish-gitee-release.mjs <version> <notes-file> [installer-path]
  *
  *   version         不带 "v" 前缀的版本号，如 "1.10.0"（tag 为 v1.10.0）
  *   notes-file      Markdown 文件，内容作为 release 正文
- *   installer-path  可选；推荐显式传入本次构建的 *-setup.exe。省略时仅在
- *                   NSIS 目录中找到唯一一个精确匹配版本的文件才兼容旧调用。
+ *   installer-path  可选；推荐显式传入本次构建的 *-setup.exe 或 *.deb。省略时在
+ *                   bundle/nsis 与 bundle/deb 两个目录里找唯一精确匹配版本的文件
+ *                   （兼容旧调用）。
  *
- * 发布前会同时校验安装器文件名、dist/version.json 的 semver/buildId/buildTime，
- * 以及安装器是否晚于该构建元数据。网络请求发生前完成全部本地校验。
+ * 发布前会同时校验产物文件名、dist/version.json 的 semver/buildId/buildTime，
+ * 以及产物是否晚于该构建元数据。网络请求发生前完成全部本地校验。
  *
  * Token 解析（取第一个非空者）：
  *   1. $GITEE_TOKEN 环境变量
@@ -47,18 +54,35 @@ function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
+/** 发布产物的两种渠道形态：Windows NSIS 安装器与 Linux deb 包。
+ *
+ * 两端产物本来就不一样（同一个版本号、不同安装方式），按扩展名区分渠道，
+ * 不再硬钉 NSIS——Linux 上没有 makensis，构建不出 *-setup.exe。 */
+const ASSET_CHANNELS = [
+  { suffix: '-setup.exe', label: 'Windows NSIS 安装器' },
+  { suffix: '.deb', label: 'Linux deb 包' },
+]
+
+/** 文件名命中的渠道；都不命中返回 null。 */
+function assetChannel(fileName) {
+  const lower = fileName.toLowerCase()
+  return ASSET_CHANNELS.find((channel) => lower.endsWith(channel.suffix)) ?? null
+}
+
 function hasExactInstallerVersion(fileName, version) {
-  if (!fileName.toLowerCase().endsWith('-setup.exe')) return false
+  if (!assetChannel(fileName)) return false
   const token = new RegExp(`(?<![0-9A-Za-z])v?${escapeRegExp(version)}(?![0-9A-Za-z])`, 'i')
   return token.test(fileName)
 }
 
 export function assertVersionedInstallerName(fileName, version) {
-  if (!fileName.toLowerCase().endsWith('-setup.exe')) {
-    throw new Error(`安装器 ${fileName} 不是 NSIS *-setup.exe`)
+  if (!assetChannel(fileName)) {
+    throw new Error(
+      `安装包 ${fileName} 不是受支持的发布产物：Windows 需 *-setup.exe，Linux 需 *.deb`,
+    )
   }
   if (!hasExactInstallerVersion(fileName, version)) {
-    throw new Error(`安装器 ${fileName} 不包含精确版本号 ${version}`)
+    throw new Error(`安装包 ${fileName} 不包含精确版本号 ${version}`)
   }
   return fileName
 }
@@ -113,37 +137,61 @@ function resolveCargoTargetDir() {
   return resolve(metadata.target_directory)
 }
 
-export async function resolveAsset({ version, assetPath, nsisDir }) {
+export async function resolveAsset({ version, assetPath, nsisDir, debDir }) {
   if (assetPath) {
     const installer = await validateInstaller(assetPath, version)
     return installer.path
   }
 
-  if (!nsisDir) throw new Error('省略安装器路径时必须提供 NSIS 目录')
-  const absoluteDir = resolve(nsisDir)
-  let dirStats
-  try {
-    dirStats = await stat(absoluteDir)
-  } catch (error) {
-    if (error?.code === 'ENOENT') {
-      throw new Error(`未找到安装包目录 ${absoluteDir}。请先运行 pnpm tauri:build。`)
-    }
-    throw new Error(`无法读取安装包目录 ${absoluteDir}：${error.message}`)
+  // 两个渠道目录都可以传：本机构建了哪端的产物就传哪端。目录不存在不是错误
+  // ——Windows 机器没有 bundle/deb、Linux 机器没有 bundle/nsis 都是正常的，
+  // 两侧都找不到候选才报错。
+  const searchDirs = [
+    ['nsis', nsisDir],
+    ['deb', debDir],
+  ].filter(([, dir]) => Boolean(dir))
+  if (!searchDirs.length) {
+    throw new Error('省略安装包路径时必须提供 NSIS 或 deb 目录')
   }
-  if (!dirStats.isDirectory()) throw new Error(`安装包路径不是目录：${absoluteDir}`)
 
-  const entries = await readdir(absoluteDir, { withFileTypes: true })
-  const candidates = entries
-    .filter((entry) => entry.isFile() && hasExactInstallerVersion(entry.name, version))
-    .map((entry) => join(absoluteDir, entry.name))
-    .sort()
+  const candidates = []
+  const missingDirs = []
+  for (const [, dir] of searchDirs) {
+    const absoluteDir = resolve(dir)
+    let dirStats
+    try {
+      dirStats = await stat(absoluteDir)
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        missingDirs.push(absoluteDir)
+        continue
+      }
+      throw new Error(`无法读取安装包目录 ${absoluteDir}：${error.message}`)
+    }
+    if (!dirStats.isDirectory()) throw new Error(`安装包路径不是目录：${absoluteDir}`)
+
+    const entries = await readdir(absoluteDir, { withFileTypes: true })
+    for (const entry of entries) {
+      if (entry.isFile() && hasExactInstallerVersion(entry.name, version)) {
+        candidates.push(join(absoluteDir, entry.name))
+      }
+    }
+  }
 
   if (!candidates.length) {
-    throw new Error(`${absoluteDir} 中没有文件名精确包含版本 ${version} 的 *-setup.exe`)
+    if (missingDirs.length === searchDirs.length) {
+      throw new Error(
+        `未找到安装包目录：${missingDirs.join('、')}。请先运行 pnpm tauri:build（Windows）或 pnpm tauri:build:linux（Linux）。`,
+      )
+    }
+    const searched = searchDirs.map(([, dir]) => resolve(dir)).join('、')
+    throw new Error(
+      `${searched} 中没有文件名精确包含版本 ${version} 的发布产物（*-setup.exe / *.deb）`,
+    )
   }
   if (candidates.length > 1) {
     throw new Error(
-      `找到多个版本 ${version} 的安装器：${candidates.map((path) => basename(path)).join(', ')}。请显式传入安装器路径。`,
+      `找到多个版本 ${version} 的安装包：${candidates.map((path) => basename(path)).join(', ')}。请显式传入安装包路径。`,
     )
   }
 
@@ -296,14 +344,18 @@ async function main(argv = process.argv.slice(2)) {
 
   const version = normalizeVersion(rawVersion)
   const notes = await readFile(resolve(notesFile), 'utf8')
-  const nsisDir = installerPath
-    ? undefined
-    : join(resolveCargoTargetDir(), 'release', 'bundle', 'nsis')
-  const asset = await resolveAsset({ version, assetPath: installerPath, nsisDir })
+  // 两端渠道目录都传：构建了哪端的产物就走哪端，另一侧目录不存在会自动跳过
+  const bundleDir = join(resolveCargoTargetDir(), 'release', 'bundle')
+  const asset = await resolveAsset({
+    version,
+    assetPath: installerPath,
+    nsisDir: join(bundleDir, 'nsis'),
+    debDir: join(bundleDir, 'deb'),
+  })
   const metadata = await validateBuildMetadata({ root: ROOT, version, installerPath: asset })
 
   console.log(`本地发布预检通过：${version}，buildId=${metadata.buildId}`)
-  console.log(`安装器：${asset}`)
+  console.log(`发布资产：${asset}`)
 
   const token = resolveToken()
   if (!token) {

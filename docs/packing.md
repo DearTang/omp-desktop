@@ -56,9 +56,12 @@ Gitee 发布。每步开始时先报幕（保持透明）。脚本的每一步�
    - 小节已存在时只补缺失条目，不插第二个同名小节（解析器取第一个匹配）。
    - 完整性检查：`git diff --stat <baseline>..HEAD`（baseline 取暂存文件的
      `baseline:` 行）——有变更文件未被条目覆盖就补。
-4. **构建安装包** — `pnpm tauri:build`（仅 NSIS；自带前端构建，`__APP_VERSION__`
-   随之烤进产物）。产物在 `G:/Rust/cargo_target/release/bundle/nsis/*-setup.exe`
-   （实际路径以 `cargo metadata` 为准）。
+4. **构建安装包** — 按所在平台构建：Windows 跑 `pnpm tauri:build`（NSIS；自带前端
+   构建，`__APP_VERSION__` 随之烤进产物），产物在
+   `G:/Rust/cargo_target/release/bundle/nsis/*-setup.exe`；Linux 跑
+   `pnpm tauri:build:linux`（deb，自带前端构建），产物在
+   `target/release/bundle/deb/*.deb`（实际路径以 `cargo metadata` 为准）。
+   Linux 上没有 makensis，构建不出 NSIS——两端产物按渠道区分，见第 6 步。
    - **失败自动重试**：判定为瞬时故障（文件被占用、杀软锁、网络抖动）重试至多 3 次；
      编译错误这类真失败一次就停。Windows 上「拒绝访问 (os error 5)」多为杀软锁住
      NSIS 工具链，删掉 `%LOCALAPPDATA%\tauri\nsis-3.13` 后重跑即可。
@@ -67,7 +70,12 @@ Gitee 发布。每步开始时先报幕（保持透明）。脚本的每一步�
    commit `release: vX.Y.Z`，push `origin main`，打 tag `vX.Y.Z` 一并推送。
    宿主分类器可能拦截默认分支推送 → 请用户授权或让用户自己 push。
 6. **发布 Release** — `node scripts/publish-gitee-release.mjs <version> <notes文件>`
-   （自动附上最新 NSIS 安装包，内置网络重试）。报告 release URL；失败如实报告。
+   （自动附上本机构建的发布产物，内置网络重试）。报告 release URL；失败如实报告。
+   - **渠道区分**：脚本按扩展名识别产物——`*-setup.exe`（Windows NSIS）或 `*.deb`
+     （Linux），省略路径时在 `bundle/nsis` 与 `bundle/deb` 两个目录里按版本号精确
+     匹配，本机构建了哪端就走哪端；两端都有候选时要求显式传入路径。
+   - 另一平台的产物可后续补传：给同一个 release 追加附件即可（Gitee 附件不支持
+     覆盖，「同名且体积一致」会被脚本判定为已上传而跳过）。
 7. **清空暂存区** — `RELEASE_NOTES_STAGING.md`：清空「待发布条目」（保留标题与
    baseline 结构），`baseline:` 更新为刚发布的版本。commit + push
    （`chore: clear release staging after vX.Y.Z`）。

@@ -27,12 +27,14 @@ async function loadPublishTools() {
 async function createReleaseFixture() {
   const root = await mkdtemp(join(tmpdir(), 'ompdesktop-release-'))
   const nsisDir = join(root, 'target', 'release', 'bundle', 'nsis')
+  const debDir = join(root, 'target', 'release', 'bundle', 'deb')
   const distDir = join(root, 'dist')
   await import('node:fs/promises').then(({ mkdir }) => Promise.all([
     mkdir(nsisDir, { recursive: true }),
+    mkdir(debDir, { recursive: true }),
     mkdir(distDir, { recursive: true }),
   ]))
-  return { root, nsisDir, distDir }
+  return { root, nsisDir, debDir, distDir }
 }
 
 /** 与发布脚本的 MIN_INSTALLER_BYTES 对齐：fixture 必须够大才能过体积下限 */
@@ -63,7 +65,20 @@ test('matches the exact installer version rather than a version substring', asyn
   )
   assert.throws(
     () => assertVersionedInstallerName('OMP Desktop_1.10.0.exe', '1.10.0'),
-    /NSIS/,
+    /受支持的发布产物/,
+  )
+  // Linux deb 渠道：同一套版本号边界规则
+  assert.doesNotThrow(() => {
+    assertVersionedInstallerName('OMP Desktop_1.10.0_amd64.deb', '1.10.0')
+  })
+  assert.throws(
+    () => assertVersionedInstallerName('OMP Desktop_1.1.0_amd64.deb', '1.10.0'),
+    /版本号 1\.10\.0/,
+  )
+  // 第三种打包格式（rpm 等）不在白名单里
+  assert.throws(
+    () => assertVersionedInstallerName('OMP Desktop_1.10.0_x86_64.rpm', '1.10.0'),
+    /受支持的发布产物/,
   )
 })
 
@@ -129,6 +144,45 @@ test('legacy invocation selects the sole exact-version installer without using m
   }
 })
 
+test('linux channel selects the deb when only the deb dir has a candidate', async () => {
+  const { resolveAsset } = await loadPublishTools()
+  const { root } = await createReleaseFixture()
+  const debDir = join(root, 'target', 'release', 'bundle', 'deb')
+  const deb = join(debDir, 'OMP Desktop_1.10.0_amd64.deb')
+  await writeInstaller(deb)
+
+  try {
+    // nsis 目录不存在（Linux 本机就没构建 Windows 产物）不是错误
+    assert.equal(
+      await resolveAsset({ version: '1.10.0', nsisDir: join(root, 'no', 'nsis'), debDir }),
+      deb,
+    )
+    // 旧版本 deb 与目标版本共存时仍按版本号精确过滤
+    await writeInstaller(join(debDir, 'OMP Desktop_1.9.0_amd64.deb'), 9_999_999_999)
+    assert.equal(await resolveAsset({ version: '1.10.0', debDir }), deb)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('both channels present with one candidate each fails closed', async () => {
+  const { resolveAsset } = await loadPublishTools()
+  const { root, nsisDir } = await createReleaseFixture()
+  const debDir = join(root, 'target', 'release', 'bundle', 'deb')
+  await writeInstaller(join(nsisDir, 'OMP Desktop_1.10.0_x64-setup.exe'))
+  await writeInstaller(join(debDir, 'OMP Desktop_1.10.0_amd64.deb'))
+
+  try {
+    // 两端都构建了（罕见）：无法替用户决定发哪端，要求显式传入
+    await assert.rejects(
+      resolveAsset({ version: '1.10.0', nsisDir, debDir }),
+      /找到多个.*请显式传入安装包路径/s,
+    )
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 test('ambiguous legacy candidates fail closed and require an explicit path', async () => {
   const { resolveAsset } = await loadPublishTools()
   const { root, nsisDir } = await createReleaseFixture()
@@ -138,7 +192,7 @@ test('ambiguous legacy candidates fail closed and require an explicit path', asy
   try {
     await assert.rejects(
       resolveAsset({ version: '1.10.0', nsisDir }),
-      /找到多个.*请显式传入安装器路径/s,
+      /找到多个.*请显式传入安装包路径/s,
     )
   } finally {
     await rm(root, { recursive: true, force: true })
