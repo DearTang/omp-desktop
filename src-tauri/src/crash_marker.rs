@@ -433,6 +433,8 @@ mod tests {
     }
 
     /// 活着的进程（这里就用测试进程自己）不算异常退出。
+    // Windows-only：靠 cmd /C ping 起探针子进程，并读进程创建时刻（ToolHelp）。
+    #[cfg(target_os = "windows")]
     #[test]
     fn marker_of_live_process_is_not_reported() {
         use std::os::windows::process::CommandExt;

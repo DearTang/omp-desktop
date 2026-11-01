@@ -685,7 +685,7 @@ fn list_omp_models_impl(cwd: Option<String>) -> Result<Vec<OmpCatalogModel>, Str
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()        .map_err(|e| format!("启动 omp 失败：{e}"))?;
+        .spawn()        .map_err(|e| format!("启动 omp 失败：{e}{}", crate::omp_env::spawn_enoent_hint(&e)))?;
     let output = wait_with_timeout(child)?;
     if !output.status.success() {
         let err = crate::omp_bin::decode_child_output(&output.stderr);

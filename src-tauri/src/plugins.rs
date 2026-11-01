@@ -269,7 +269,12 @@ fn run_omp_split(args: &[String], timeout: Duration) -> Result<(Option<i32>, Str
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|err| format!("启动 omp 失败（请确认已安装 omp）：{err}"))?;
+        .map_err(|err| {
+            format!(
+                "启动 omp 失败：{err}{}",
+                crate::omp_env::spawn_enoent_hint(&err)
+            )
+        })?;
 
     let stdout_handle = child.stdout.take().map(|mut pipe| {
         std::thread::spawn(move || {

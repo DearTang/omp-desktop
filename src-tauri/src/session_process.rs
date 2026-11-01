@@ -289,7 +289,12 @@ pub fn spawn_omp_session(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|error| format!("启动 omp 失败：{error}"))?,
+            .map_err(|error| {
+                format!(
+                    "启动 omp 失败：{error}{}",
+                    crate::omp_env::spawn_enoent_hint(&error)
+                )
+            })?,
     ));
 
     let job = SessionJob::new()?;

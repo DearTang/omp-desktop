@@ -2355,6 +2355,10 @@ mod tests {
 
         // 等长重写：所有字段位数相同，文件长度一模一样，只靠 size 检测不出来。
         // 必须靠 mtime 兜住，否则增量偏移会指到重写后内容的错误位置。
+        // 等长重写前让 mtime 真的往前走：Linux 内核时钟按 tick  granularity
+        // （1~10ms 量级）落 mtime，紧接着的两次写可能拿到同一时间戳，
+        // 1ms 阈值的重写检测就失效。Windows NTFS 是 100ns 量级，无此问题。
+        std::thread::sleep(std::time::Duration::from_millis(20));
         let second = vec![
             msg_line("user", 1_000, 0, None),
             msg_line("assistant", 3_000, 100, Some(3_000)),
@@ -3116,6 +3120,8 @@ mod tests {
 
     /// Windows 长路径形态必须归一到同一个键，否则同一会话分裂成两条账本条目，
     /// 每条都从头全量重扫 —— 等于把账本废掉。
+    // Windows-only：被测行为（GBK 回落 / \\?\ 前缀剥离）按平台编译
+    #[cfg(target_os = "windows")]
     #[test]
     fn ledger_key_drops_windows_verbatim_prefix() {
         let plain = PathBuf::from(r"C:\Users\t\.omp\agent\sessions\a.jsonl");

@@ -47,6 +47,17 @@ pub fn apply_path_override(command: &mut Command) {
     }
 }
 
+/// PATH 覆盖是进程级全局状态：并行的测试会互相改写它，必须串行化。
+///
+/// 不加锁时表现为随机失败 —— 一个用例刚 `set_path_override(Some(...))`，
+/// 另一个用例的写入/复原就把它换掉，断言读到的是别人的值。
+/// omp_bin 与 omp_env 的测试共用同一把锁。
+#[cfg(test)]
+pub(crate) fn path_override_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// 绕开 `cmd /C` 与 npm shim 直启 omp 所需的两个真实路径
 #[cfg(target_os = "windows")]
 pub struct OmpLaunch {
@@ -59,7 +70,8 @@ pub struct OmpLaunch {
 /// 当前生效的 PATH（安装后刷新过的覆盖优先，否则用进程环境）。
 ///
 /// 直启解析、where 查询都读它：安装完不刷新的话，新装的 omp 找不到。
-fn effective_path() -> Option<std::ffi::OsString> {
+/// omp_env 的类 Unix where_hits / PATH 兜底注入也读它，故对 crate 可见。
+pub(crate) fn effective_path() -> Option<std::ffi::OsString> {
     match PATH_OVERRIDE.read() {
         Ok(guard) => {
             if let Some(path) = guard.as_ref() {
@@ -450,23 +462,16 @@ pub fn decode_child_output(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_path_override, decode_child_output, effective_path, set_path_override};
+    use super::{
+        apply_path_override, decode_child_output, effective_path, path_override_lock,
+        set_path_override,
+    };
     #[cfg(target_os = "windows")]
     use super::{
         apply_omp_path, extend_path_override, omp_entry_candidates, omp_exe_in_dir,
         omp_session_command_line, resolve_omp_direct_launch,
     };
 
-    use std::sync::{Mutex, MutexGuard};
-
-    /// PATH 覆盖是进程级全局状态：并行的测试会互相改写它，必须串行化。
-    ///
-    /// 不加锁时表现为随机失败 —— 一个用例刚 `set_path_override(Some(...))`，
-    /// 另一个用例的写入/复原就把它换掉，断言读到的是别人的值。
-    fn path_override_lock() -> MutexGuard<'static, ()> {
-        static LOCK: Mutex<()> = Mutex::new(());
-        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
 
     /// 建一个「bun 全局安装」布局：shim 在 <root>/.bun/bin，包在
     /// <root>/.bun/install/global/node_modules 下（shim 与包不在同一目录树）。
@@ -567,6 +572,8 @@ mod tests {
         assert_eq!(decode_child_output("错误：模型不存在".as_bytes()), "错误：模型不存在");
     }
 
+    // Windows-only：被测行为（GBK 回落 / \\?\ 前缀剥离）按平台编译
+    #[cfg(target_os = "windows")]
     #[test]
     fn decodes_gbk_cmd_message() {
         // cmd 在中文 Windows 上的报错是 GBK 字节，lossy 会变乱码导致前端正则失配

@@ -1987,6 +1987,8 @@ mod tests {
     fn rejects_paths_escaping_the_repo() {
         assert!(repo_relative_paths(&["../outside.txt".to_string()]).is_err());
         assert!(repo_relative_paths(&["a/../../b.txt".to_string()]).is_err());
+        // 盘符路径只在 Windows 上算绝对/逃逸；Linux 上 "C:/..." 是合法相对路径
+        #[cfg(target_os = "windows")]
         assert!(repo_relative_paths(&["C:/Windows/x.txt".to_string()]).is_err());
         assert!(repo_relative_paths(&["-rf".to_string()]).is_err());
         assert!(repo_relative_paths(&[]).is_err());

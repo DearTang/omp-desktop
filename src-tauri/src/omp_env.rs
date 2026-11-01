@@ -76,12 +76,18 @@ fn detect_npm_registry() -> String {
     let mut cmd = {
         let mut cmd = Command::new("cmd");
         cmd.arg("/C").arg("npm").arg("config").arg("get").arg("registry");
+        // npm 与 omp 同在 nvm / bun 全局目录，GUI 会话 PATH 上没有：与 where_hits
+        // 同一处理，否则探测静默回落官方源，镜像同步滞后会让「检查认为可装」的
+        // 版本在安装侧解析不到配套原生二进制（optional 依赖 404 被静默跳过）。
+        crate::omp_bin::apply_omp_path(&mut cmd);
         cmd
     };
     #[cfg(not(target_os = "windows"))]
     let mut cmd = {
         let mut cmd = Command::new("npm");
         cmd.args(["config", "get", "registry"]);
+        // 同上：注入 locate_omp 兜底并进来的 PATH 覆盖，别让探测回落官方源
+        crate::omp_bin::apply_path_override(&mut cmd);
         cmd
     };
     hide_window(&mut cmd);
@@ -133,6 +139,38 @@ fn where_hits(program: &str) -> Vec<String> {
         .collect()
 }
 
+/// `where <program>` 的类 Unix 对应：按 PATH 顺序列出可执行命中。
+///
+/// 类 Unix 没有 PATHEXT：命中即目录下的同名可执行文件。`npm` / `bun` 在 PATH 上
+/// 即视为「可用」（能不能真跑由命令自身退出码兜底，与 Windows 侧口径一致）。
+/// 读**生效 PATH**（安装后注入的覆盖优先）而不是进程环境：locate_omp 的兜底
+/// 命中会把 omp 所在目录并进覆盖，bun 多半在同目录，查询要能看到它。
+/// 不需要 apply_omp_path：Linux 侧没有注册表 PATH 覆盖，安装脚本改的是
+/// shell 启动文件，GUI 进程的 PATH 直接继承登录会话。
+#[cfg(not(target_os = "windows"))]
+fn where_hits(program: &str) -> Vec<String> {
+    let Some(path) = crate::omp_bin::effective_path() else {
+        return Vec::new();
+    };
+    std::env::split_paths(&path)
+        .filter(|directory| !directory.as_os_str().is_empty())
+        .filter_map(|directory| {
+            let candidate = directory.join(program);
+            is_executable_file(&candidate).then(|| candidate.to_string_lossy().to_string())
+        })
+        .collect()
+}
+
+/// 类 Unix 可执行判定：常规文件且带任一执行位。
+#[cfg(not(target_os = "windows"))]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    path.metadata()
+        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
 /// 从 where 命中里挑出 Windows 上真正可执行的那一项。
 ///
 /// where 按 PATHEXT 顺序列出全部命中，首行常是 npm 生成的 POSIX 壳（无扩展名，
@@ -161,6 +199,11 @@ fn locate_omp() -> Option<String> {
 
 #[cfg(not(target_os = "windows"))]
 fn locate_omp() -> Option<String> {
+    // 1) 生效 PATH（含此前兜底注入的覆盖）上的可执行命中
+    if let Some(hit) = where_hits("omp").into_iter().next() {
+        return Some(hit);
+    }
+    // 2) 外部 which / command -v（进程环境 PATH，与上面基本重合，留作双保险）
     let direct = Command::new("which").arg("omp").output().ok();
     if let Some(out) = direct {
         if out.status.success() {
@@ -174,7 +217,166 @@ fn locate_omp() -> Option<String> {
     cmd.arg("-c").arg("command -v omp");
     let out = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).output().ok()?;
     let hit = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if hit.is_empty() { None } else { Some(hit) }
+    if !hit.is_empty() {
+        return Some(hit);
+    }
+    // 3) 已知安装目录兜底扫描（与 Windows 侧 ensure_omp_visible 的
+    //    fallback_omp_dirs 对应）。GUI 会话不加载 shell 启动文件，nvm / bun
+    //    全局安装的 omp 不在会话 PATH 上——「装好了却判未安装」就是这么来的。
+    //    命中后把所在目录并进 PATH 覆盖：spawn_omp 按名字起进程，看不到这个
+    //    目录照样 ENOENT（omp 的 cli.js shebang 还要同目录的 bun）。
+    for dir in fallback_omp_dirs_unix() {
+        let candidate = dir.join("omp");
+        if is_executable_file(&candidate) {
+            extend_path_override_unix(&dir);
+            log::info!(
+                "omp 不在 PATH 上，已把 {} 并入应用内 PATH",
+                dir.display()
+            );
+            return Some(candidate.to_string_lossy().to_string());
+        }
+    }
+    None
+}
+
+/// 类 Unix 上 omp 的已知安装目录（PATH 查询落空后的兜底扫描顺序）。
+///
+/// - nvm 全局（`npm i -g`）：`~/.nvm/versions/node/<ver>/bin`，多版本时装在哪
+///   个都算，取高版本优先
+/// - bun 全局：`~/.bun/bin`
+/// - npm 自定义 prefix：`~/.npm-global/bin`；用户级 prefix：`~/.local/bin`
+/// - 系统级：`/usr/local/bin`
+#[cfg(not(target_os = "windows"))]
+fn fallback_omp_dirs_unix() -> Vec<PathBuf> {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return vec![PathBuf::from("/usr/local/bin")];
+    };
+    let nvm_root = std::env::var_os("NVM_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".nvm"));
+    fallback_omp_dirs_unix_with(&home, &nvm_root)
+}
+
+/// 纯函数版：home / nvm_root 显式传入，不动进程环境，便于单测。
+#[cfg(not(target_os = "windows"))]
+fn fallback_omp_dirs_unix_with(home: &Path, nvm_root: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(nvm_root.join("versions").join("node")) {
+        let mut versions: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path().join("bin"))
+            .filter(|dir| dir.is_dir())
+            .collect();
+        // 目录名形如 v24.18.0：按点分数字段比大小。直接字符串比会把 v9
+        // 排到 v24 后面，多版本共存时优先扫到旧的那份。
+        versions.sort_by(|a, b| nvm_version_key(b).cmp(&nvm_version_key(a)));
+        dirs.extend(versions);
+    }
+    dirs.push(home.join(".bun").join("bin"));
+    dirs.push(home.join(".npm-global").join("bin"));
+    dirs.push(home.join(".local").join("bin"));
+    dirs.push(PathBuf::from("/usr/local/bin"));
+    dirs
+}
+
+/// nvm 版本目录名的可比较键：`v24.18.0` → `[24, 18, 0]`。
+#[cfg(not(target_os = "windows"))]
+fn nvm_version_key(dir: &Path) -> Vec<u64> {
+    dir.parent()
+        .and_then(|version_dir| version_dir.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+        .trim_start_matches('v')
+        .split('.')
+        .map(|part| part.parse::<u64>().unwrap_or(0))
+        .collect()
+}
+
+/// 「包在、但 bin 入口不在」的损坏检测（纯函数版）：返回损坏现场的包目录。
+///
+/// `omp update` 换包中途被打断的典型残局——2026-11-01 实测：包内容已是新版、
+/// bin 符号链接缺失（或只剩 `.omp-XXXX` 原子替换临时链），所有 spawn 报 ENOENT。
+/// 此时「重装」能修，与「从没装过」是两回事：报错文案必须分开，否则用户按
+/// 「未安装」引导重来一遍，装的还是坏的。
+///
+/// bin 目录 → 包目录的两种布局都认：
+/// - npm prefix / nvm：`<dir>/../lib/node_modules/<pkg>`
+/// - bun 全局：`<home>/.bun/install/global/node_modules/<pkg>`
+#[cfg(not(target_os = "windows"))]
+fn omp_install_corruption_in(bin_dirs: &[PathBuf], home: Option<&Path>) -> Option<PathBuf> {
+    // bin 入口在任何候选目录里都找不到，才谈得上「损坏」（在 = 没坏）
+    if bin_dirs.iter().any(|dir| is_executable_file(&dir.join("omp"))) {
+        return None;
+    }
+    let mut package_dirs: Vec<PathBuf> = bin_dirs
+        .iter()
+        .filter_map(|dir| dir.parent())
+        .map(|parent| parent.join("lib").join(OMP_PACKAGE_DIR))
+        .collect();
+    if let Some(home) = home {
+        package_dirs.push(
+            home.join(".bun")
+                .join("install")
+                .join("global")
+                .join("node_modules")
+                .join(OMP_PACKAGE_DIR),
+        );
+    }
+    package_dirs
+        .into_iter()
+        .find(|package| package.join("package.json").is_file())
+}
+
+/// 安装损坏的人话描述（含修复命令）；没损坏返回 None。只实现非 Windows。
+#[cfg(not(target_os = "windows"))]
+fn omp_install_corruption() -> Option<String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let package = omp_install_corruption_in(&fallback_omp_dirs_unix(), home.as_deref())?;
+    Some(format!(
+        "omp 安装损坏：包目录 {} 在，但找不到 omp 可执行文件（更新中断的典型残局）。修复：npm i -g @oh-my-pi/pi-coding-agent@latest",
+        package.display()
+    ))
+}
+
+/// spawn ENOENT 时的附加诊断文本（没有可补充的返回空串）。
+///
+/// 六个 spawn omp 的点（会话 / 插件 / 模型 / 配置 / 探测 / 会话进程）统一拼它，
+/// 把「没装」和「装坏了」区分开——后者的修复动作是重装，不是装。
+pub fn spawn_enoent_hint(err: &std::io::Error) -> String {
+    if err.kind() != std::io::ErrorKind::NotFound {
+        return String::new();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        omp_install_corruption()
+            .map(|detail| format!("（{detail}）"))
+            .unwrap_or_default()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = err;
+        String::new()
+    }
+}
+
+/// 把 omp 所在目录并进 PATH 覆盖（没有覆盖则基于生效 PATH 新建）。
+///
+/// 与 Windows 侧 extend_path_override 同思路：不改进程自身环境（Rust 的
+/// set_var 在多线程下有竞态），只让后续子进程带上——spawn_omp 每次都会
+/// apply_path_override。
+#[cfg(not(target_os = "windows"))]
+fn extend_path_override_unix(dir: &Path) {
+    let base = crate::omp_bin::effective_path().unwrap_or_default();
+    let mut parts: Vec<PathBuf> = std::env::split_paths(&base).collect();
+    if !parts.iter().any(|part| part == dir) {
+        parts.push(dir.to_path_buf());
+    }
+    match std::env::join_paths(parts) {
+        Ok(joined) => {
+            crate::omp_bin::set_path_override(Some(joined.to_string_lossy().into_owned()))
+        }
+        Err(_) => log::warn!("PATH 覆盖拼接失败（含非 UTF-8 路径段），omp 所在目录未注入"),
+    }
 }
 
 /// 从任意 `--version` 输出里抠出首个形如 `18.1.20` 的版本号。
@@ -303,6 +505,12 @@ fn wait_with_timeout(child: std::process::Child) -> std::io::Result<std::process
 fn not_installed(path: String, arch: &str, npm_registry: String, error: String) -> OmpInstallStatus {
     // bun 来源要在 path 被 move 之前算：它要读 omp 同目录下那份 bun.exe
     let bun_source = bun_source_key(&bun_source_of(&path));
+    // 装坏了（更新中断残局）要和「从没装过」分开说：修复动作是重装不是装
+    #[cfg(not(target_os = "windows"))]
+    let error = match omp_install_corruption() {
+        Some(detail) => format!("{error}；{detail}"),
+        None => error,
+    };
     OmpInstallStatus {
         installed: false,
         version: String::new(),
@@ -548,7 +756,13 @@ fn probe_version_with_timeout(timeout: Duration) -> (String, String, String) {
         .spawn()
     {
         Ok(child) => child,
-        Err(err) => return (String::new(), String::new(), format!("启动 omp 失败：{err}")),
+        Err(err) => {
+            return (
+                String::new(),
+                String::new(),
+                format!("启动 omp 失败：{err}{}", spawn_enoent_hint(&err)),
+            )
+        }
     };
     match wait_with_timeout_for(child, timeout) {
         Ok(output) => {
@@ -644,22 +858,63 @@ fn health_failure_label(raw: &str) -> &'static str {
 }
 
 /// 健康检查失败后的回滚命令。只有能钉住版本的渠道才敢自动回滚：
-/// npm 可以装指定版本；bun 的 `update -g` 不支持 pin，script 渠道的 `omp update`
-/// 只会再拉一次 latest（还是那个坏版本），回滚没有意义。
+/// npm 可以装指定版本；bun 用 `bun add -g <pkg>@<version>` 钉。
 /// 版本号会拼进命令行，除数字与点外的字符一律拒绝。
+///
+/// npm 系渠道（npm / unknown / script）再加一道「这份安装确实归 npm 管」的校验
+/// （`npm root -g` 下能找到本包）：script 渠道的独立二进制安装不归 npm 管，硬装
+/// 会在 npm prefix 里造出第二份 omp，PATH 命中哪份全看顺序——比不回滚更糟。
+/// nvm 布局（包在 `<ver>/lib/node_modules`）同样过这道校验：2026-11-01 的实测
+/// 事故里，被 script 渠道卡住无法回滚的正是这条路径。
 fn rollback_argv(channel: &str, version: &str) -> Option<Vec<String>> {
     if version.is_empty() || !version.chars().all(|c| c.is_ascii_digit() || c == '.') {
         return None;
     }
-    match channel {
-        "npm" => Some(vec![
+    if channel == "bun" {
+        return Some(vec![
+            "bun".to_string(),
+            "add".to_string(),
+            "-g".to_string(),
+            format!("@oh-my-pi/pi-coding-agent@{version}"),
+        ]);
+    }
+    if matches!(channel, "npm" | "unknown" | "script") && omp_is_npm_managed() {
+        return Some(vec![
             "npm".to_string(),
             "install".to_string(),
             "-g".to_string(),
             format!("@oh-my-pi/pi-coding-agent@{version}"),
-        ]),
-        _ => None,
+        ]);
     }
+    None
+}
+
+/// omp 这份安装是否归 npm 管：`npm root -g` 指向的目录下确实有本包。
+///
+/// 比路径字符串规则可靠（nvm / 自定义 prefix / 系统级布局都覆盖），也比解析
+/// `npm ls -g` 的输出简单。npm 不在 PATH 上或起不来时按「不管」处理——回滚不了
+/// 好过在错的地方装出第二份 omp。
+fn omp_is_npm_managed() -> bool {
+    let Ok((code, output)) = run_quiet(
+        &["npm", "root", "-g"],
+        Duration::from_secs(20),
+        None,
+        "探测 npm 全局目录",
+    ) else {
+        return false;
+    };
+    if code != Some(0) {
+        return false;
+    }
+    // `npm root -g` 输出的就是 node_modules 目录本身，包路径不能再拼 node_modules
+    // 前缀（拼了会变成 node_modules/node_modules/...，永远找不到）。
+    // 输出可能混有 npm 的告警行：逐行试，任一行指向的目录里有本包就算。
+    let package = OMP_PACKAGE_DIR.trim_start_matches("node_modules/");
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .any(|line| Path::new(line).join(package).join("package.json").is_file())
 }
 
 /// 静默执行命令：无窗口、无终端接管，stdout/stderr 在线程里全量读取（防管道写满阻塞）。
@@ -699,6 +954,10 @@ fn run_quiet(
         for arg in args {
             crate::omp_bin::push_cmd_arg(&mut cmd, arg);
         }
+        // omp / npm / bun 都可能装在 PATH 外（bun 全局 ~/.bun/bin、npm 前缀）：
+        // 与 where_hits 同一处理，把安装目录一并给到子进程，否则更新命令
+        // （omp update / npm i -g …）在「装好了但不在 PATH 上」的机器上必然 ENOENT。
+        crate::omp_bin::apply_omp_path(&mut cmd);
         cmd
     };
 
@@ -708,6 +967,11 @@ fn run_quiet(
         for arg in &argv[1..] {
             cmd.arg(arg);
         }
+        // GUI 会话不加载 shell 启动文件，nvm / bun 全局安装的 omp 不在进程 PATH 上：
+        // locate_omp 兜底命中时会把所在目录并进 PATH 覆盖（spawn_omp 每次都注入），
+        // 这里漏注入就会「启动更新命令失败：没有那个文件或目录 (os error 2)」——
+        // 检测走 spawn_omp 所以正常，唯独更新命令这条链没走覆盖。
+        crate::omp_bin::apply_path_override(&mut cmd);
         cmd
     };
 
@@ -845,6 +1109,16 @@ fn run_update(channel: &str, target_version: Option<&str>) -> Result<OmpUpdateRe
 
     let argv = update_argv(&channel, pinned).ok_or_else(|| format!("未支持的安装渠道：{channel}"))?;
     log::info!("omp 更新开始：channel={channel} command={}", argv.join(" "));
+    // 更新前把 bun 顶到 omp 要求的水平：更新命令都不动 bun，而 omp 新版的 engines
+    // 会抬高 bun 下限（18.14.2 起 1.4.4）——不升就是「换包成功、omp 起不来」。
+    // 失败不阻断：健康检查 + 回滚兜底（2026-11-01 实测事故的根因）。
+    #[cfg(not(target_os = "windows"))]
+    {
+        let omp_path = locate_omp().unwrap_or_default();
+        if let Err(err) = ensure_bun_minimum(&omp_path) {
+            log::warn!("bun 预升级失败，继续更新：{err}");
+        }
+    }
     // 更新前的版本号是回滚目标，不能因为一次冷启动超时就丢掉：用宽预算单次探测
     // （稳态下 ~1.2 秒返回，预算宽窄不影响正常路径；不重试是为了不把最坏等待翻倍）。
     let (version_before, _, _) = probe_version_with_timeout(HEALTH_PROBE_TIMEOUT);
@@ -1249,6 +1523,119 @@ fn npm_available() -> bool {
     !where_hits("npm").is_empty()
 }
 
+/// omp 要求的 bun 下限：18.14.2 起 engines 要求 1.4.4（启动时 Assert-BunVersion
+/// 直接抛错，换完包也起不来）。上游再抬高时同步改这里。
+#[cfg(not(target_os = "windows"))]
+const BUN_MINIMUM_VERSION: (u64, u64, u64) = (1, 4, 4);
+
+/// bun 版本号解析：`bun --version` 输出形如 `1.4.4`（可能带 `+build` 后缀）。
+/// 取不出按 None，调用方按「可能太旧」处理。
+#[cfg(not(target_os = "windows"))]
+fn parse_bun_version(text: &str) -> Option<(u64, u64, u64)> {
+    let token = text.split_whitespace().next()?;
+    let bare = token.split(['+', '-']).next()?;
+    let mut parts = bare.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    Some((major, minor, patch))
+}
+
+/// 取 bun 版本：起一次 `bun --version`（绝对路径，不依赖 PATH）。起不来或输出
+/// 解析不了都算 None——bun 装坏时（npm 12 拦了 postinstall）它的 --version
+/// 直接报错，也必须走到升级分支。
+#[cfg(not(target_os = "windows"))]
+fn bun_version_of(bun_exe: &Path) -> Option<(u64, u64, u64)> {
+    let argv = [bun_exe.to_string_lossy().to_string()];
+    let argv_ref: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let (code, output) = run_quiet(&argv_ref, Duration::from_secs(15), None, "探测 bun 版本").ok()?;
+    if code != Some(0) {
+        return None;
+    }
+    parse_bun_version(&output)
+}
+
+/// 更新前把 bun 顶到 omp 要求的水平。
+///
+/// 所有渠道的更新命令（`omp update` / `npm i -g` / `bun add -g`）都不动 bun，而
+/// omp 新版的 engines 会抬高 bun 下限——不升就是「换包成功、omp 起不来」，健康
+/// 检查必败，script/unknown 渠道又回滚不了，用户被留在坏状态（2026-11-01 实测）。
+/// 与 repair 路径同一思路：先升 bun 再更新。
+///
+/// 只实现非 Windows：Windows 的 bun 升级是「暂存下载 + 覆盖运行中的 exe」那套
+/// （run_bun_upgrade），属于安装/修复流程，接进更新链路需要 Windows 实测，
+/// 这里不做没验证过的改动。
+///
+/// 失败不阻断更新（调用方记日志继续）：健康检查 + 回滚是兜底。
+#[cfg(not(target_os = "windows"))]
+fn ensure_bun_minimum(omp_path: &str) -> Result<(), String> {
+    let Some((targets, source)) = detect_bun_exe(omp_path) else {
+        return Ok(()); // 没有 bun：更新命令自己会报错，不在这里猜
+    };
+    let bun_exe = targets[0].clone();
+    if let Some(version) = bun_version_of(&bun_exe) {
+        if version >= BUN_MINIMUM_VERSION {
+            return Ok(());
+        }
+    }
+    log::info!(
+        "bun 版本低于 omp 要求的 {}.{}.{}，更新前先升级（来源 {source:?}）",
+        BUN_MINIMUM_VERSION.0,
+        BUN_MINIMUM_VERSION.1,
+        BUN_MINIMUM_VERSION.2
+    );
+    // NpmGlobal → npm 顶（bun 是 npm 全局装的，npm i -g 才升得到 PATH 命中的那一份）；
+    // 其余（~/.bun/bin 独立装）→ bun 自身升级
+    let upgrade = match source {
+        BunSource::NpmGlobal => vec![
+            "npm".to_string(),
+            "i".to_string(),
+            "-g".to_string(),
+            BUN_NPM_SPEC.to_string(),
+            "--registry".to_string(),
+            NPM_MIRROR_REGISTRY.to_string(),
+        ],
+        _ => vec![bun_exe.to_string_lossy().to_string(), "upgrade".to_string()],
+    };
+    let upgrade_ref: Vec<&str> = upgrade.iter().map(String::as_str).collect();
+    let (code, output) = run_quiet(&upgrade_ref, BUN_UPGRADE_TIMEOUT, None, "升级 bun")?;
+    if code != Some(0) {
+        return Err(format!(
+            "升级 bun 失败（退出码 {code:?}）：{}",
+            truncate_output(&output)
+        ));
+    }
+    // npm 12 起默认拦 postinstall：包装上了但二进制没落位，bun --version 直接报错。
+    // 补一次 --allow-scripts 重装（npm < 11 不认这个旗标，所以只在校验不过时用）。
+    let still_broken = bun_version_of(&bun_exe)
+        .map(|version| version < BUN_MINIMUM_VERSION)
+        .unwrap_or(true);
+    if still_broken && matches!(source, BunSource::NpmGlobal) {
+        log::warn!("bun 升级后仍不可用（npm 可能拦了 postinstall），带 --allow-scripts 重试");
+        let retry = vec![
+            "npm".to_string(),
+            "i".to_string(),
+            "-g".to_string(),
+            "--allow-scripts=bun".to_string(),
+            BUN_NPM_SPEC.to_string(),
+            "--registry".to_string(),
+            NPM_MIRROR_REGISTRY.to_string(),
+        ];
+        let retry_ref: Vec<&str> = retry.iter().map(String::as_str).collect();
+        let (code, output) = run_quiet(&retry_ref, BUN_UPGRADE_TIMEOUT, None, "升级 bun")?;
+        if code != Some(0) {
+            return Err(format!(
+                "带 --allow-scripts 重装 bun 失败（退出码 {code:?}）：{}",
+                truncate_output(&output)
+            ));
+        }
+    }
+    match bun_version_of(&bun_exe) {
+        Some(version) if version >= BUN_MINIMUM_VERSION => Ok(()),
+        _ => Err("bun 升级后版本仍低于 omp 要求，更新大概率会失败".to_string()),
+    }
+}
+
 /// bun 完全缺失时的引导脚本（PowerShell 单行，**不依赖 npm**）。
 ///
 /// 从镜像直接取 `@oven/bun-windows-x64` 的 tarball：查 latest → curl 下载 →
@@ -1611,6 +1998,14 @@ fn refresh_path_from_registry() -> Result<(), String> {
     // Machine 在前 User 在后，与 Windows 登录时的组合顺序一致
     let merged = format!("{};{}", expand_percent_vars(&machine), expand_percent_vars(&user));
     crate::omp_bin::set_path_override(Some(merged));
+    Ok(())
+}
+
+/// 类 Unix 侧没有注册表：安装脚本改的是 shell 启动文件，GUI 进程的 PATH 直接
+/// 继承登录会话，装完立刻可见；这里无事可做（返回 Ok 让调用方按「已刷新」
+/// 报文案，不再追加「请重启应用」的提示）。
+#[cfg(not(target_os = "windows"))]
+fn refresh_path_from_registry() -> Result<(), String> {
     Ok(())
 }
 
@@ -2507,6 +2902,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // Windows-only：pick_executable_hit（PATHEXT 挑可执行项）只在 Windows 实现。
+    #[cfg(target_os = "windows")]
     #[test]
     fn where_命中里_优先取可执行项() {
         // npm 生成的 POSIX 壳（无扩展名）在 where 输出里排第一，但它在 Windows 上
@@ -2621,15 +3018,17 @@ mod tests {
     }
 
     #[test]
-    fn 回滚命令拒绝空版本_非法字符_与不可钉版本的渠道() {
-        // 版本号会被拼进命令行，数字与点之外一律拒绝
+    fn 回滚命令_非法版本号一律拒绝() {
+        // 版本号会被拼进命令行，数字与点之外一律拒绝（各渠道一视同仁）
         assert!(rollback_argv("npm", "").is_none());
         assert!(rollback_argv("npm", "18.4.6;calc").is_none());
         assert!(rollback_argv("npm", "18a4b6").is_none());
-        // bun 的 update 不支持 pin、omp update 只会再拉 latest，都无从回滚
-        assert!(rollback_argv("bun", "18.4.6").is_none());
-        assert!(rollback_argv("script", "18.4.6").is_none());
-        assert!(rollback_argv("unknown", "18.4.6").is_none());
+        assert!(rollback_argv("bun", "18.4.6;calc").is_none());
+        assert!(rollback_argv("unknown", "18.4.6;calc").is_none());
+        // 渠道覆盖度的断言在「回滚命令_bun_渠道用_bun_钉版本」与
+        // 「回滚命令_npm_托管时才允许_npm_钉版本」：2026-11-01 起 bun 可用
+        // `bun add -g` 钉版本、npm 系渠道按「这份安装归 npm 管」判定，都不再
+        // 是一律 None。
     }
 
     #[test]
@@ -2759,5 +3158,238 @@ mod tests {
             Some(0),
             "程序名被整体加引号时 cmd 找不到该命令（退出码 1）"
         );
+    }
+
+    /* ---------- 类 Unix：PATH 兜底定位（GUI 会话不加载 shell 启动文件） ---------- */
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn 兜底目录_nvm_多版本时高版本优先() {
+        let root = std::env::temp_dir().join("omp_env_test_fallback_dirs");
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let nvm = root.join("nvm");
+        for version in ["v18.20.4", "v24.18.0", "v9.9.9"] {
+            std::fs::create_dir_all(nvm.join("versions").join("node").join(version).join("bin"))
+                .expect("建 nvm 版本目录");
+        }
+        let dirs = fallback_omp_dirs_unix_with(&home, &nvm);
+        let nvm_bins: Vec<&PathBuf> = dirs.iter().filter(|d| d.starts_with(&nvm)).collect();
+        assert_eq!(nvm_bins.len(), 3, "三个 nvm 版本目录都应入选");
+        // 点分数字段比大小：字符串比会把 v9 排到 v18/v24 之后
+        assert_eq!(nvm_bins[0], &nvm.join("versions").join("node").join("v24.18.0").join("bin"));
+        assert_eq!(nvm_bins[1], &nvm.join("versions").join("node").join("v18.20.4").join("bin"));
+        assert_eq!(nvm_bins[2], &nvm.join("versions").join("node").join("v9.9.9").join("bin"));
+        // 其余已知目录按序兜底
+        assert!(dirs.contains(&home.join(".bun").join("bin")));
+        assert!(dirs.contains(&home.join(".npm-global").join("bin")));
+        assert!(dirs.contains(&home.join(".local").join("bin")));
+        assert!(dirs.contains(&PathBuf::from("/usr/local/bin")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn 兜底目录_nvm_不存在时只用其余已知目录() {
+        let root = std::env::temp_dir().join("omp_env_test_fallback_no_nvm");
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let dirs = fallback_omp_dirs_unix_with(&home, &root.join("没有这个 nvm"));
+        assert_eq!(
+            dirs,
+            vec![
+                home.join(".bun").join("bin"),
+                home.join(".npm-global").join("bin"),
+                home.join(".local").join("bin"),
+                PathBuf::from("/usr/local/bin"),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn 可执行判定_要常规文件加执行位() {
+        let dir = std::env::temp_dir().join("omp_env_test_exec_bit");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建目录");
+        let exe = dir.join("omp");
+        std::fs::write(&exe, "#!/bin/sh\n").expect("写文件");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o644))
+                .expect("去执行位");
+            assert!(!is_executable_file(&exe), "无执行位不算可执行");
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755))
+                .expect("加执行位");
+        }
+        assert!(is_executable_file(&exe));
+        assert!(!is_executable_file(&dir.join("不存在的文件")));
+        assert!(!is_executable_file(&dir), "目录不算可执行");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn run_quiet_经_path_覆盖找到_PATH_外的命令() {
+        // GUI 会话里 omp 不在进程 PATH 上：locate_omp 兜底命中后把所在目录并进
+        // PATH 覆盖，run_quiet 必须注入覆盖再 spawn。漏注入就是用户看到的
+        // 「启动更新命令失败：没有那个文件或目录 (os error 2)」——检测走 spawn_omp
+        // （有注入）所以正常，唯独 run_quiet 这条链没走覆盖。
+        // 探针名取进程 PATH 里肯定没有的，确保只有覆盖注入才能找到它。
+        let probe = "omp_env_path_probe";
+        let dir = std::env::temp_dir().join("omp_env_test_run_quiet_path");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建目录");
+        let script = dir.join(probe);
+        std::fs::write(&script, "#!/bin/sh\necho override-ok\n").expect("写探针脚本");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("加执行位");
+        }
+
+        let _guard = crate::omp_bin::path_override_lock();
+        crate::omp_bin::set_path_override(Some(dir.to_string_lossy().into_owned()));
+        let result = run_quiet(&[probe], Duration::from_secs(20), None, "测试");
+        crate::omp_bin::set_path_override(None);
+        drop(_guard);
+
+        let (code, output) = result.expect("覆盖内的命令应能启动");
+        assert_eq!(code, Some(0));
+        assert!(output.contains("override-ok"), "实际输出：{output}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /* ---------- bun 下限保障 / 回滚 / 安装损坏（2026-11-01 更新事故） ---------- */
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn bun_版本号解析() {
+        assert_eq!(parse_bun_version("1.4.4"), Some((1, 4, 4)));
+        assert_eq!(parse_bun_version("1.4.4+abcdef"), Some((1, 4, 4)));
+        assert_eq!(parse_bun_version("  2.0.1\n"), Some((2, 0, 1)));
+        assert_eq!(parse_bun_version("10.20.30"), Some((10, 20, 30)));
+        // 缺段 / 非数字 / 空串都按解析失败（调用方按「可能太旧」处理）
+        assert_eq!(parse_bun_version("1.4"), None);
+        assert_eq!(parse_bun_version("v1.4.4"), None);
+        assert_eq!(parse_bun_version(""), None);
+    }
+
+    #[test]
+    fn 回滚命令_版本号含非法字符时拒绝() {
+        // 版本号会拼进命令行：除数字与点外一律拒绝，宁可退回渠道默认
+        assert_eq!(rollback_argv("npm", "18.1.18; rm -rf /"), None);
+        assert_eq!(rollback_argv("npm", ""), None);
+        assert_eq!(rollback_argv("npm", "latest"), None);
+    }
+
+    #[test]
+    fn 回滚命令_bun_渠道用_bun_钉版本() {
+        assert_eq!(
+            rollback_argv("bun", "18.1.18"),
+            Some(vec![
+                "bun".to_string(),
+                "add".to_string(),
+                "-g".to_string(),
+                "@oh-my-pi/pi-coding-agent@18.1.18".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn 回滚命令_npm_托管时才允许_npm_钉版本() {
+        // npm 系渠道（npm / unknown / script）统一走「这份安装归 npm 管」校验：
+        // 独立二进制安装硬装会在 npm prefix 里造出第二份 omp，比不回滚更糟。
+        // 没装 npm 的机器（CI）跳过，不构成本能力的反例。
+        if !omp_is_npm_managed() {
+            return;
+        }
+        for channel in ["npm", "unknown", "script"] {
+            assert_eq!(
+                rollback_argv(channel, "18.1.18"),
+                Some(vec![
+                    "npm".to_string(),
+                    "install".to_string(),
+                    "-g".to_string(),
+                    "@oh-my-pi/pi-coding-agent@18.1.18".to_string(),
+                ]),
+                "渠道 {channel} 在 npm 托管下应能回滚"
+            );
+        }
+        // brew / nix / mise 不归 npm 管，仍不回滚
+        assert_eq!(rollback_argv("brew", "18.1.18"), None);
+        assert_eq!(rollback_argv("nix", "18.1.18"), None);
+        assert_eq!(rollback_argv("mise", "18.1.18"), None);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn 安装损坏检测_包在但_bin_不在() {
+        let root = std::env::temp_dir().join("omp_env_test_corruption_npm");
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        let package = root.join("lib").join(OMP_PACKAGE_DIR);
+        std::fs::create_dir_all(&package).expect("建包目录");
+        std::fs::write(package.join("package.json"), "{}").expect("写 package.json");
+        std::fs::create_dir_all(&bin).expect("建 bin 目录");
+
+        // bin 里没有 omp：包在 → 损坏，返回包目录
+        assert_eq!(omp_install_corruption_in(&[bin.clone()], None), Some(package.clone()));
+
+        // bin 里放上可执行 omp：不坏
+        let omp = bin.join("omp");
+        std::fs::write(&omp, "#!/bin/sh\n").expect("写 omp");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&omp, std::fs::Permissions::from_mode(0o755)).expect("加执行位");
+        }
+        assert_eq!(omp_install_corruption_in(&[bin.clone()], None), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn 安装损坏检测_没有包目录不算损坏() {
+        let root = std::env::temp_dir().join("omp_env_test_corruption_empty");
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).expect("建 bin 目录");
+        // 从来没装过：不是「损坏」，别把用户引去重装
+        assert_eq!(omp_install_corruption_in(&[bin.clone()], None), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn 安装损坏检测_认_bun_全局布局() {
+        let root = std::env::temp_dir().join("omp_env_test_corruption_bun");
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let bin = home.join(".bun").join("bin");
+        let package = home
+            .join(".bun")
+            .join("install")
+            .join("global")
+            .join("node_modules")
+            .join(OMP_PACKAGE_DIR);
+        std::fs::create_dir_all(&package).expect("建 bun 全局包目录");
+        std::fs::write(package.join("package.json"), "{}").expect("写 package.json");
+        std::fs::create_dir_all(&bin).expect("建 .bun/bin");
+
+        assert_eq!(
+            omp_install_corruption_in(&[bin.clone()], Some(&home)),
+            Some(package.clone())
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn spawn_enoent_提示_只对_NotFound_生效() {
+        // 其它错误（权限等）不猜「装坏了」；NotFound 也要真的损坏才给提示
+        assert!(spawn_enoent_hint(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)).is_empty());
+        // 本机 omp 装好的情况下NotFound也不该给提示（没有损坏现场）
+        assert!(spawn_enoent_hint(&std::io::Error::from(std::io::ErrorKind::NotFound)).is_empty());
     }
 }

@@ -795,7 +795,7 @@ fn list_omp_config_entries_impl(cwd: Option<String>) -> Result<Vec<OmpConfigEntr
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let child = command.spawn().map_err(|e| format!("启动 omp 失败：{e}"))?;
+    let child = command.spawn().map_err(|e| format!("启动 omp 失败：{e}{}", crate::omp_env::spawn_enoent_hint(&e)))?;
     let output = wait_with_timeout(child)?;
     if !output.status.success() {
         let err = crate::omp_bin::decode_child_output(&output.stderr);

@@ -2765,6 +2765,8 @@ mod tests {
 
     /// 公共会话壳的实跑冒烟：spawn + 管道收集 + 超时轮询 + 退出码都要真的通。
     /// 用 `omp --version`（不调模型、秒回），没装 omp 的机器跳过。
+    // Windows-only：直启解析 resolve_omp_direct_launch 只在 Windows 实现。
+    #[cfg(target_os = "windows")]
     #[test]
     fn run_omp_session_captures_real_process() {
         if crate::omp_bin::resolve_omp_direct_launch().is_none()
