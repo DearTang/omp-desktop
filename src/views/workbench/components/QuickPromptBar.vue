@@ -15,7 +15,7 @@
  */
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { MyButton, MyDialog, MyIcon, MyInput, MyPopover, MyTextArea, toast } from '@/components/MyUI'
+import { MyDialog, MyIcon, MyInput, MyPopover, MyTextArea, toast } from '@/components/MyUI'
 import { useLocale } from '@/composables/useLocale'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
@@ -324,20 +324,20 @@ function openAdd(): void {
     </div>
 
     <!-- 新增临时提示词：一次填完（名称 + 正文必填）。只在当前会话有效，不进设置页 -->
-    <MyDialog v-model="addOpen" :title="t('omp.tempPromptAddTitle')" size="sm" dismissable>
-      <div class="qp-add-field">
-        <span class="qp-add-label">{{ t('omp.promptLabelPlaceholder') }}</span>
-        <MyInput v-model="addDraft.label" size="small" :placeholder="t('omp.promptLabelPlaceholder')" maxlength="40" />
+    <MyDialog
+      v-model="addOpen"
+      :title="t('omp.tempPromptAddTitle')"
+      size="sm"
+      dismissable
+      manual-close
+      :confirm-text="t('common.save')"
+      @confirm="confirmAdd"
+    >
+      <div class="qp-add-body">
+        <MyInput v-model="addDraft.label" :label="t('omp.tempPromptName')" required maxlength="40" />
+        <MyTextArea v-model="addDraft.prompt" :label="t('omp.tempPromptContent')" required :autosize="{ minRows: 4, maxRows: 10 }" />
+        <p class="qp-add-hint">{{ t('omp.tempPromptHint') }}</p>
       </div>
-      <div class="qp-add-field">
-        <span class="qp-add-label">{{ t('omp.promptTextPlaceholder') }}</span>
-        <MyTextArea v-model="addDraft.prompt" :autosize="{ minRows: 3, maxRows: 10 }" :placeholder="t('omp.promptTextPlaceholder')" />
-      </div>
-      <p class="qp-add-hint">{{ t('omp.tempPromptHint') }}</p>
-      <template #footer>
-        <MyButton variant="secondary" size="small" @click="addOpen = false">{{ t('common.cancel') }}</MyButton>
-        <MyButton variant="primary" size="small" @click="confirmAdd">{{ t('common.save') }}</MyButton>
-      </template>
     </MyDialog>
   </div>
 </template>
@@ -550,25 +550,16 @@ function openAdd(): void {
 }
 
 /* ---------- 新增临时提示词弹窗 ---------- */
-/* 表单排布与设置页「新增提示词」同构（标签右对齐 + 控件占满），
-   同一类弹窗两处观感不一致会被读成两个功能。 */
-.qp-add-field {
+/* 标签走 MyUI 的 label（MyFieldShell 顶部标签），不再自绘左标签列：
+   左标签列是固定 64px，长文案会在窄弹窗里折成四行并挤压控件。
+   这里只留字段间距与说明文字。 */
+.qp-add-body {
   display: flex;
-  align-items: flex-start;
-  gap: $space-2;
-  margin-bottom: $space-3;
+  flex-direction: column;
+  gap: $space-3;
 }
 
-.qp-add-label {
-  flex-shrink: 0;
-  width: 64px;
-  padding-top: 5px;
-  font-size: $fs-xs;
-  color: var(--text-secondary);
-  text-align: right;
-}
-
-.qp-add-field :deep(.el-textarea__inner) {
+.qp-add-body :deep(.el-textarea__inner) {
   font-family: inherit;
   font-size: $fs-sm;
   line-height: 1.6;
@@ -578,6 +569,6 @@ function openAdd(): void {
   margin: 0;
   font-size: $fs-xs;
   line-height: 1.6;
-  color: var(--text-disabled);
+  color: var(--text-tertiary);
 }
 </style>

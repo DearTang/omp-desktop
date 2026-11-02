@@ -224,6 +224,52 @@ describe('占用轮询（useAppPerf）', () => {
     wrapper.unmount()
   })
 
+  it('采样成功后把整树工作集写入回收闸门读数；平台不支持时清空', async () => {
+    // 必须动态 import：本组用例靠 vi.resetModules() 重置模块级单例（静态导入会拿到旧实例）
+    const { useAppPerf } = await import('@/composables/useAppPerf')
+    const { recordAppWorkingSetBytes, appWorkingSetBytes, resetAppWorkingSetBytesForTest } = await import(
+      '@/services/omp/memory-pressure'
+    )
+    const { mount } = await import('@vue/test-utils')
+    const { defineComponent, h } = await import('vue')
+
+    resetAppWorkingSetBytesForTest()
+    snapshotMock.mockResolvedValue({
+      available: true,
+      cpuPercent: 3,
+      workingSetBytes: 6 * 1024 ** 3,
+      commitBytes: 8 * 1024 ** 3,
+      processCount: 2,
+      categories: [],
+      top: [],
+    })
+    const Host = defineComponent({
+      setup() {
+        useAppPerf()
+        return () => h('div')
+      },
+    })
+    const wrapper = mount(Host)
+    await flushPromises()
+    expect(appWorkingSetBytes()).toBe(6 * 1024 ** 3)
+
+    // 平台不支持 = 无证据：闸门必须看到 null，而不是 0 或上一拍的高值
+    snapshotMock.mockResolvedValue({
+      available: false,
+      cpuPercent: null,
+      workingSetBytes: 0,
+      commitBytes: 0,
+      processCount: 0,
+      categories: [],
+      top: [],
+    })
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(appWorkingSetBytes()).toBeNull()
+    wrapper.unmount()
+    recordAppWorkingSetBytes(1)
+    resetAppWorkingSetBytesForTest()
+  })
+
   it('平台支持时按 5 秒一拍继续轮询', async () => {
     const { useAppPerf } = await import('@/composables/useAppPerf')
     const { mount } = await import('@vue/test-utils')

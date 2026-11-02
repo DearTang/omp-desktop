@@ -1586,6 +1586,59 @@ fn resolve_push_remote(root: &Path, branch: &str) -> Option<String> {
     }
 }
 
+/// 跨平台项目身份：读仓库的 `remote.origin.url` 并规整成可比对的形态。
+///
+/// 两端拉的是同一个仓库，因此 URL 天然相同；绝对路径（`F:\x` 与
+/// `/home/x`）则一定不同。规整只做三件事：去尾部 `.git`、去尾部斜杠、
+/// 把 `git@host:path` 与 `https://host/path` 统一成 `host/path`。
+/// 拿不到远端（非 git 仓库 / 没配 origin）返回空串，由调用方退化为目录名。
+fn git_remote_url_impl(cwd: Option<String>) -> Result<String, String> {
+    let workspace = project_root(cwd.as_deref())?;
+    let root = match locate_repo(&workspace) {
+        Ok(repo) => repo.root,
+        // 不是 git 仓库不是错误：会话同步允许纯目录项目
+        Err(_) => return Ok(String::new()),
+    };
+    let raw = run_git_text(&args_of(&["config", "--get", "remote.origin.url"]), &root, READ_TIMEOUT)
+        .unwrap_or_default();
+    Ok(normalize_remote_url(&raw))
+}
+
+/// 远端 URL 规整。见 [`git_remote_url_impl`] 的说明。
+fn normalize_remote_url(raw: &str) -> String {
+    let mut text = raw.trim().trim_end_matches('/').to_string();
+    if text.is_empty() {
+        return text;
+    }
+    if let Some(stripped) = text.strip_suffix(".git") {
+        text = stripped.to_string();
+    }
+    // scp 形态 git@host:owner/repo → host/owner/repo
+    if let Some((user_host, path)) = text.split_once(':') {
+        if !text.contains("://") && path.contains('/') {
+            let host = user_host.rsplit('@').next().unwrap_or(user_host);
+            return format!("{}/{}", host.trim(), path.trim_matches('/'));
+        }
+    }
+    // https://host/owner/repo 与 ssh://git@host/owner/repo → host/owner/repo
+    if let Some((_, rest)) = text.split_once("://") {
+        let without_user = match rest.split_once('@') {
+            Some((_, tail)) => tail,
+            None => rest,
+        };
+        return without_user.trim_end_matches('/').to_string();
+    }
+    text
+}
+
+/// 会话同步用它做跨平台项目匹配：同一仓库的两台机器必须算出同一个值。
+#[tauri::command]
+pub async fn git_remote_url(cwd: Option<String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git_remote_url_impl(cwd))
+        .await
+        .map_err(|error| format!("读取 git 远端任务失败：{error}"))?
+}
+
 fn git_push_impl(cwd: Option<String>) -> Result<GitCommandOutput, String> {
     let workspace = project_root(cwd.as_deref())?;
     let repo = locate_repo(&workspace)?;

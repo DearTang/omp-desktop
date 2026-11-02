@@ -57,6 +57,7 @@ import {
 import { getRunRecord, INTERRUPTED_REASON, pruneExpired, reconcileOnStart } from '@/services/omp/session-run-log'
 import { buildTagGroups, flattenByTime, mergeProjectOrder, orderProjects, UNTAGGED_KEY } from '@/services/omp/sidebar-order'
 import { nextCopyName } from '@/services/omp/session-copy-names'
+import { pushOne, resolveProjectIdentity } from '@/services/omp/session-sync'
 import { isTauriRuntime } from '@/api/omp/bridge'
 import { requestUsageRefresh } from '@/services/omp/usage-refresh'
 import { copySession, pickFolder } from '@/api/omp/commands'
@@ -84,6 +85,7 @@ const RemoteAccessDialog = defineAsyncComponent(() => import('@/components/Remot
 // 定时任务管理同理：侧栏入口只有一个按钮，弹窗（含 cron 辅助与模型目录）按需加载
 const ScheduleManagerDialog = defineAsyncComponent(() => import('@/views/workbench/components/ScheduleManagerDialog.vue'))
 const SessionStatsDialog = defineAsyncComponent(() => import('@/views/workbench/components/SessionStatsDialog.vue'))
+const SessionSyncDialog = defineAsyncComponent(() => import('@/views/workbench/components/SessionSyncDialog.vue'))
 
 const route = useRoute()
 const router = useRouter()
@@ -111,6 +113,9 @@ const schedulesOpen = ref(false)
 const statsDialog = ref<{ open: boolean; path: string }>({ open: false, path: '' })
 /** 项目标签编辑弹窗（右键「添加标签」与分组头铅笔共用；path 为空 = 关闭） */
 const tagsDialog = ref<{ open: boolean; path: string }>({ open: false, path: '' })
+/** 会话同步弹窗：workspace 带上右键的项目，弹窗打开时预选它 */
+const sessionSyncOpen = ref(false)
+const sessionSyncTarget = ref('')
 /** 归档过滤 + 名称覆盖后的可见分组；组内置顶优先（对齐 ZCode 任务列表） */
 const visibleGroups = computed(() => {
   const groups = groupedTasks.value
@@ -473,6 +478,8 @@ const projectMenuItems = (group: { tasks: unknown[] }): MyDropdownItem[] => {
     { command: 'projectPrompts', label: t('omp.promptManageProject') },
     { command: 'stats', label: t('omp.menuSessionStats') },
     { command: 'tags', label: t('omp.menuProjectTags') },
+    // 会话同步：把本项目不在运行的会话推到远端（另一个项目入口在弹窗里）
+    { command: 'sync', label: t('omp.menuSyncProject') },
   ]
   // 有可见会话才有「归档会话」一族操作；全部归档的空分组仍可归档项目本身
   if (group.tasks.length > 0) {
@@ -513,6 +520,8 @@ const sessionMenuItems = (taskId: string): MyDropdownItem[] => {
     { command: 'copyPath', label: t('omp.menuCopySessionPath') },
     // 复制会话：整段历史落成独立新会话文件，两条会话各自往下处理（不受运行状态限制）
     { command: 'copy', label: t('omp.menuCopySession') },
+    // 单条会话同步：运行中的不给（文件在写，打包会拿到半截内容）
+    { command: 'sync', label: t('omp.menuSyncSession') },
     { command: 'archive', label: t('omp.menuArchiveSession'), divided: true },
   )
   return items
@@ -944,6 +953,10 @@ async function onProjectCommand(item: MyDropdownItem, cwd: string) {
     case 'stats':
       statsDialog.value = { open: true, path: cwd }
       break
+    case 'sync':
+      sessionSyncTarget.value = cwd
+      sessionSyncOpen.value = true
+      break
     case 'tags':
       openTagsDialog(cwd)
       break
@@ -1194,6 +1207,9 @@ async function onTaskCommand(item: MyDropdownItem, task: { id: string; title: st
     case 'copy':
       await copySessionTask(task)
       break
+    case 'sync':
+      await syncSingleSession(task)
+      break
     case 'archive':
       await archiveSession(task)
       break
@@ -1327,6 +1343,32 @@ async function copySessionTask(task: { id: string; title: string; cwd: string; f
     openTask(meta.id, meta.cwd || task.cwd)
   } catch (error) {
     toast(`${t('omp.copySessionFailed')}${error instanceof Error ? error.message : String(error)}`, { type: 'error' })
+  }
+}
+
+/**
+ * 单条会话同步：打包这一条并推到远端。
+ *
+ * 运行中的会话直接拒——文件正在被写，打包会拿到半截内容，落地后是残缺会话。
+ * 这与「项目级同步」跳过运行中会话是同一条规则，只是这里给用户一个明确的提示。
+ */
+async function syncSingleSession(task: { id: string; title: string; cwd: string; file: string }) {
+  if (!task.file) {
+    toast(t('omp.sessionSyncNoFile'), { type: 'warning' })
+    return
+  }
+  if (isTaskAlive(task.id)) {
+    toast(t('omp.sessionSyncRunning'), { type: 'warning' })
+    return
+  }
+  try {
+    const identity = await resolveProjectIdentity(task.cwd)
+    await pushOne({ id: task.id, title: task.title, cwd: task.cwd, file: task.file }, identity)
+    toast(t('omp.sessionSyncOneDone'), { type: 'success' })
+  } catch (error) {
+    toast(`${t('omp.sessionSyncPushFailed')}：${error instanceof Error ? error.message : String(error)}`, {
+      type: 'error',
+    })
   }
 }
 
@@ -2086,6 +2128,14 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
       :model-value="tagsDialog.open"
       :project-path="tagsDialog.path"
       @update:model-value="tagsDialog.open = $event"
+    />
+
+    <!-- 会话同步：项目/会话右键「同步到远程」，或页脚入口（不带预选项目） -->
+    <SessionSyncDialog
+      v-if="sessionSyncOpen"
+      :model-value="sessionSyncOpen"
+      :workspace="sessionSyncTarget"
+      @update:model-value="sessionSyncOpen = $event"
     />
   </div>
 </template>

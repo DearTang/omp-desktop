@@ -1641,6 +1641,50 @@ export interface RemoteConfigPublic {
   modelsSyncEnabled: boolean
   /** 同步密钥设了没有。**不回显密钥本身**，界面只拿「已设置」这个结论。 */
   modelsSyncKeySet: boolean
+  /** 是否启用会话同步（把会话归档推到远端，供另一台电脑拉取） */
+  sessionSyncEnabled: boolean
+  /** 会话同步密钥设了没有。同样不回显密钥本身。 */
+  sessionSyncKeySet: boolean
+}
+
+/** 远端已同步的会话包元数据。内容本身是密文，这里只有索引字段。 */
+export interface SessionPackMeta {
+  /** omp 会话 id */
+  sessionId: string
+  /**
+   * 跨平台项目身份：优先取 git remote 规整后的 `host/owner/repo`，
+   * 非 git 项目退化为项目目录名。两端据此认出「同一个项目」。
+   */
+  projectKey: string
+  /** 项目显示名 */
+  projectName: string
+  /** 推送方机器上的绝对路径，仅作展示 */
+  cwd: string
+  title: string
+  /** 明文归档字节数 */
+  bytes: number
+  /** 明文归档的 sha256 */
+  sha256: string
+  /** 同 id 每推一次自增；0 = 旧数据 */
+  revision: number
+  updatedAt: number
+  updatedBy: string
+}
+
+/** 推送一个会话包的结果。 */
+export interface SessionPushReport {
+  sessionId: string
+  projectKey: string
+  revision: number
+  bytes: number
+  sha256: string
+}
+
+/** 拉取并落地一个会话包的结果。 */
+export interface SessionPullReport {
+  sessionId: string
+  /** 落地后的会话文件绝对路径 */
+  sessionFile: string
 }
 
 /** 拉取共享模型配置的结果。 */

@@ -44,7 +44,7 @@ use crate::lock_util::lock;
 use crate::models_sync;
 use config::{CodeMode, RemoteConfig, RemoteConfigPublic};
 use protocol::{
-    DesktopToRelay, RelayToDesktop, RemoteLink, RemoteTab, MAX_PAYLOAD_BYTES, PROTOCOL_VERSION,
+    DesktopToRelay, RelayToDesktop, RemoteLink, RemoteTab, SessionPackMeta, MAX_PAYLOAD_BYTES, PROTOCOL_VERSION,
 };
 
 /// 验证码连续输错多少次即停远程。必须与 relay 的 `MAX_CODE_ATTEMPTS` 一致，
@@ -210,6 +210,12 @@ pub const MODELS_UPDATED_EVENT: &str = "remote://models-updated";
 /// 而用户正等着一个确认框，不能无限期挂着。
 const MODELS_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// 会话包下载超时。一个十几 MiB 的包分成十几片陆续到达，慢网下要留足余量。
+const SESSION_FETCH_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// 会话包推送确认超时。分片发完后等 relay 组装与落盘。
+const SESSION_PUSH_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// 自定义验证码被拒的原因 → 可直接展示的中文。
 fn reason_code_message(reason: &'static str) -> String {
     match reason {
@@ -262,6 +268,35 @@ pub struct RemoteHub {
     models_pull_pending: Mutex<Option<oneshot::Sender<Result<ModelsPullResult, String>>>>,
     /// `models_push` 的等待者。relay 回 `models_pushed` / `models_conflict` 时 complete。
     models_push_pending: Mutex<Option<oneshot::Sender<Result<ModelsPushResult, String>>>>,
+    /// `session_list` 的等待者。relay 回 `session_index` 时 complete。
+    session_list_pending: Mutex<Option<oneshot::Sender<Result<Vec<SessionPackMeta>, String>>>>,
+    /// 在途的分片上传：`(session_id, 等待确认的 oneshot)`。
+    ///
+    /// 分片是一条条发出去的，没有单独的「开始/结束」握手——最后一片到达时
+    /// relay 才组装、落盘并回 `session_pushed`。
+    session_push_pending: Mutex<Option<(String, oneshot::Sender<Result<i64, String>>)>>,
+    /// 在途的分片下载。
+    session_fetch_pending: Mutex<Option<SessionFetchState>>,
+}
+
+/// 一次下载的累积状态。relay 按 `index` 逐片推来，收齐后 complete 等待者。
+struct SessionFetchState {
+    session_id: String,
+    /// 收到的分片，下标 → 密文片段。用 BTreeMap 保证按序拼接。
+    chunks: std::collections::BTreeMap<usize, String>,
+    total: usize,
+    tx: oneshot::Sender<Result<SessionBlob, String>>,
+}
+
+/// 下载完成的一个会话包。
+#[derive(Debug, Clone)]
+pub struct SessionBlob {
+    pub session_id: String,
+    /// 明文归档的 sha256（relay 索引里记录的）。落地前拿它校验解密结果，
+    /// 挡住传输或存储损坏。
+    pub sha256: String,
+    /// 拼接后的完整密文（base64）。
+    pub payload: String,
 }
 
 /// `models_pull` 的应答内容（已从协议帧转成业务字段）。
@@ -313,6 +348,9 @@ impl RemoteHub {
             active: AtomicBool::new(false),
             models_pull_pending: Mutex::new(None),
             models_push_pending: Mutex::new(None),
+            session_list_pending: Mutex::new(None),
+            session_push_pending: Mutex::new(None),
+            session_fetch_pending: Mutex::new(None),
         }
     }
 
@@ -594,6 +632,212 @@ impl RemoteHub {
         if let Some(tx) = lock(&self.models_push_pending).take() {
             let _ = tx.send(Err(reason.to_string()));
         }
+        if let Some(tx) = lock(&self.session_list_pending).take() {
+            let _ = tx.send(Err(reason.to_string()));
+        }
+        if let Some(state) = lock(&self.session_fetch_pending).take() {
+            let _ = state.tx.send(Err(reason.to_string()));
+        }
+        if let Some((_, tx)) = lock(&self.session_push_pending).take() {
+            let _ = tx.send(Err(reason.to_string()));
+        }
+    }
+
+    /// relay 用 `error` 帧明确拒绝（限流 / 包过大 / id 非法）时叫醒会话同步
+    /// 的等待者。不做这一步的话，用户要白等 120 秒超时，期间槽位还占着，
+    /// 后续重试全部被「上一次还在进行中」拒绝。
+    fn fail_pending_session_sync(&self, reason: &str) {
+        if let Some(tx) = lock(&self.session_list_pending).take() {
+            let _ = tx.send(Err(reason.to_string()));
+        }
+        if let Some(state) = lock(&self.session_fetch_pending).take() {
+            let _ = state.tx.send(Err(reason.to_string()));
+        }
+        if let Some((_, tx)) = lock(&self.session_push_pending).take() {
+            let _ = tx.send(Err(reason.to_string()));
+        }
+    }
+
+    /* ---------- 会话包同步 ---------- */
+
+    /// 会话同步前置检查。与模型同步同源，但开关与密钥是独立的两项。
+    ///
+    /// 分开的原因是两者的敏感度不同：会话内容比供应商配置更私密，
+    /// 共用一个开关会让「开了模型同步」意外等于「允许上传全部对话」。
+    fn session_sync_prerequisite(&self) -> Result<(), String> {
+        if !lock(&self.config).enabled {
+            return Err("远程控制未开启".into());
+        }
+        if !lock(&self.config).session_sync_enabled {
+            return Err("会话同步未开启".into());
+        }
+        if lock(&self.config).session_sync_key.trim().is_empty() {
+            return Err("未设置会话同步密钥".into());
+        }
+        if !self.active.load(Ordering::Relaxed) {
+            return Err("尚未连接到中转服务".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn session_sync_key(&self) -> String {
+        lock(&self.config).session_sync_key.trim().to_string()
+    }
+
+    /// 列出本组已同步的会话包。
+    pub async fn list_sessions(&self) -> Result<Vec<SessionPackMeta>, String> {
+        self.session_sync_prerequisite()?;
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut slot = lock(&self.session_list_pending);
+            if slot.is_some() {
+                return Err("上一次会话列表请求还在进行中".into());
+            }
+            *slot = Some(tx);
+        }
+        self.send(&DesktopToRelay::SessionList);
+        match tokio::time::timeout(MODELS_SYNC_TIMEOUT, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("请求被中断（连接可能已断开）".into()),
+            Err(_) => {
+                lock(&self.session_list_pending).take();
+                Err("请求超时：中转服务未响应".into())
+            }
+        }
+    }
+
+    /// 分片推送一个会话包。最后一片到达时 relay 组装并落盘并回 `session_pushed`。
+    ///
+    /// 分片按顺序逐片 `send`（同一条出站队列 = 同一条有序 WS 连接），不做并发：
+    /// 乱序到达会让 relay 组装出错。
+    pub async fn push_session(&self, meta: SessionPackMeta, payload: String) -> Result<i64, String> {
+        self.session_sync_prerequisite()?;
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut slot = lock(&self.session_push_pending);
+            if slot.is_some() {
+                return Err("上一次会话推送还在进行中".into());
+            }
+            *slot = Some((meta.session_id.clone(), tx));
+        }
+        let total = payload.len().div_ceil(protocol::SESSION_CHUNK_BYTES).max(1);
+        for index in 0..total {
+            let start = index * protocol::SESSION_CHUNK_BYTES;
+            let end = (start + protocol::SESSION_CHUNK_BYTES).min(payload.len());
+            let chunk = payload.get(start..end).unwrap_or("").to_string();
+            self.send(&DesktopToRelay::SessionPush {
+                session_id: meta.session_id.clone(),
+                project_key: meta.project_key.clone(),
+                project_name: meta.project_name.clone(),
+                cwd: meta.cwd.clone(),
+                title: meta.title.clone(),
+                bytes: meta.bytes,
+                sha256: meta.sha256.clone(),
+                payload_bytes: payload.len(),
+                index,
+                total,
+                chunk,
+            });
+        }
+
+        match tokio::time::timeout(SESSION_PUSH_TIMEOUT, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("推送被中断（连接可能已断开）".into()),
+            Err(_) => {
+                lock(&self.session_push_pending).take();
+                Err("推送超时：中转服务未响应".into())
+            }
+        }
+    }
+
+    /// relay 回 `session_pushed`：交给等待中的 push。
+    fn on_session_pushed(&self, session_id: &str, revision: i64, at: i64) {
+        let mut slot = lock(&self.session_push_pending);
+        if slot.as_ref().map(|(id, _)| id.as_str()) != Some(session_id) {
+            log::warn!("收到无主的会话推送确认 {session_id}");
+            return;
+        }
+        if let Some((_, tx)) = slot.take() {
+            let _ = tx.send(Ok(revision));
+        }
+        log::info!("会话包已推送 {session_id} rev={revision} at={at}");
+    }
+
+    /// 拉取一个会话包的密文。relay 逐片推 `session_chunk`，`session_done` 收尾。
+    pub async fn fetch_session(&self, session_id: &str) -> Result<SessionBlob, String> {
+        self.session_sync_prerequisite()?;
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut slot = lock(&self.session_fetch_pending);
+            if slot.is_some() {
+                return Err("上一次会话下载还在进行中".into());
+            }
+            *slot = Some(SessionFetchState {
+                session_id: session_id.to_string(),
+                chunks: std::collections::BTreeMap::new(),
+                total: 0,
+                tx,
+            });
+        }
+        self.send(&DesktopToRelay::SessionFetch {
+            session_id: session_id.to_string(),
+        });
+        match tokio::time::timeout(SESSION_FETCH_TIMEOUT, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("下载被中断（连接可能已断开）".into()),
+            Err(_) => {
+                lock(&self.session_fetch_pending).take();
+                Err("下载超时：中转服务未响应".into())
+            }
+        }
+    }
+
+    /// relay 回 `session_index`：交给等待中的 list。
+    fn on_session_index(&self, items: Vec<SessionPackMeta>) {
+        if let Some(tx) = lock(&self.session_list_pending).take() {
+            let _ = tx.send(Ok(items));
+        }
+    }
+
+    /// relay 回一片 `session_chunk`：累积，收齐后 complete。
+    fn on_session_chunk(&self, session_id: &str, index: usize, total: usize, chunk: String) {
+        let mut slot = lock(&self.session_fetch_pending);
+        let Some(state) = slot.as_mut() else {
+            log::warn!("收到无主的会话分片 {session_id}#{index}");
+            return;
+        };
+        if state.session_id != session_id {
+            log::warn!("会话分片 id 不匹配 {session_id}，期望 {}", state.session_id);
+            return;
+        }
+        state.total = total;
+        state.chunks.insert(index, chunk);
+        // 收齐也不在这里 complete：`session_done` 紧跟着会带来 sha256 与明文
+        // 字节数，缺了它们无法校验落地。早一步放走等待者等于丢校验。
+    }
+
+    /// relay 回 `session_done`：校验字段到齐，拼装并放走等待者。
+    ///
+    /// 这是下载的**唯一**收尾点。分片先到、done 后到是固定顺序
+    /// （relay 在 `session_fetch` 分支里同步发完两批帧）。
+    fn on_session_done(&self, session_id: &str, sha256: &str) {
+        let mut slot = lock(&self.session_fetch_pending);
+        let Some(state) = slot.as_mut() else { return };
+        if state.session_id != session_id {
+            return;
+        }
+        if state.total > 0 && state.chunks.len() < state.total {
+            let Some(state) = slot.take() else { return };
+            let _ = state.tx.send(Err("会话分片不完整".into()));
+            return;
+        }
+        let Some(state) = slot.take() else { return };
+        let payload: String = state.chunks.into_values().collect();
+        let _ = state.tx.send(Ok(SessionBlob {
+            session_id: state.session_id,
+            sha256: sha256.to_string(),
+            payload,
+        }));
     }
 
     fn relay_url(&self) -> String {
@@ -884,6 +1128,37 @@ impl RemoteHub {
     /// 不经任何 IPC 出去——`to_public` 只回显「设没设」。
     pub(crate) fn models_sync_key(&self) -> String {
         lock(&self.config).models_sync_key.trim().to_string()
+    }
+
+    /// 开/关会话同步。与模型同步同款：不需要重连，关掉只让入口拒绝执行。
+    pub fn set_session_sync_enabled(self: &Arc<Self>, enabled: bool) -> Result<(), String> {
+        {
+            let mut config = self.config_mut();
+            if config.session_sync_enabled == enabled {
+                return Ok(());
+            }
+            config.session_sync_enabled = enabled;
+        }
+        let snapshot_config = lock(&self.config).clone();
+        config::save(&self.app, &snapshot_config)?;
+        self.emit_status();
+        Ok(())
+    }
+
+    /// 设置会话同步口令。空串 = 清除，清除后推送/拉取都会拒绝执行。
+    pub fn set_session_sync_key(self: &Arc<Self>, key: String) -> Result<(), String> {
+        {
+            let mut config = self.config_mut();
+            let next = key.trim().to_string();
+            if next == config.session_sync_key.trim() {
+                return Ok(());
+            }
+            config.session_sync_key = next;
+        }
+        let snapshot_config = lock(&self.config).clone();
+        config::save(&self.app, &snapshot_config)?;
+        self.emit_status();
+        Ok(())
     }
 
     /// 连接 + 重连主循环。整个生命周期只跑在一个任务里，
@@ -1197,6 +1472,16 @@ impl RemoteHub {
                                 .app
                                 .emit(MODELS_UPDATED_EVENT, serde_json::json!({ "at": at, "by": by }));
                         }
+                        RelayToDesktop::SessionIndex { items } => self.on_session_index(items),
+                        RelayToDesktop::SessionChunk { session_id, index, total, chunk } => {
+                            self.on_session_chunk(&session_id, index, total, chunk)
+                        }
+                        RelayToDesktop::SessionDone { session_id, sha256, .. } => {
+                            self.on_session_done(&session_id, &sha256)
+                        }
+                        RelayToDesktop::SessionPushed { session_id, revision, at, .. } => {
+                            self.on_session_pushed(&session_id, revision, at)
+                        }
                         RelayToDesktop::SecurityLockout { reason, attempts } => {
                             self.on_lockout(&reason, attempts);
                         }
@@ -1216,6 +1501,9 @@ impl RemoteHub {
                                 self.shutdown_with_error(&message);
                                 break Err(message);
                             }
+                            // 会话同步的等待者也要立刻失败：relay 已明确拒绝，
+                            // 挂着等 120 秒超时只会让用户以为卡死。
+                            self.fail_pending_session_sync(&message);
                             if !handshake_done {
                                 // 服务端明确拒绝的握手失败：先判要不要直接停用。
                                 // 只对「服务端给了 code 的」计数 —— 连接超时、
@@ -1455,6 +1743,161 @@ pub struct ModelsConflictInfo {
     pub revision: i64,
     pub updated_at: i64,
     pub updated_by: String,
+}
+
+/* ---------- 会话包同步 ---------- */
+
+/// 开/关会话同步。与模型同步同款：不需要重连。
+#[tauri::command]
+pub fn remote_set_session_sync_enabled(
+    hub: State<'_, std::sync::Arc<RemoteHub>>,
+    enabled: bool,
+) -> Result<RemoteSnapshot, String> {
+    hub.set_session_sync_enabled(enabled)?;
+    Ok(hub.snapshot())
+}
+
+/// 设置会话同步口令。空串 = 清除，清除后推送/拉取都会拒绝执行。
+#[tauri::command]
+pub fn remote_set_session_sync_key(
+    hub: State<'_, std::sync::Arc<RemoteHub>>,
+    key: String,
+) -> Result<RemoteSnapshot, String> {
+    hub.set_session_sync_key(key)?;
+    Ok(hub.snapshot())
+}
+
+/// 列出本组已同步的会话包。
+#[tauri::command]
+pub async fn remote_session_list(
+    hub: State<'_, std::sync::Arc<RemoteHub>>,
+) -> Result<Vec<SessionPackMeta>, String> {
+    hub.list_sessions().await
+}
+
+/// 打包一个本机会话并推送到远端。
+///
+/// 打包调 `omp session pack`：归档成员布局、artifacts、图片 blob 全由引擎
+/// 决定，这里只把它产出的 tar 加密后分片送出。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPushReport {
+    pub session_id: String,
+    pub project_key: String,
+    pub revision: i64,
+    pub bytes: usize,
+    pub sha256: String,
+}
+
+#[tauri::command]
+pub async fn remote_session_push(
+    app: AppHandle,
+    hub: State<'_, std::sync::Arc<RemoteHub>>,
+    session_file: String,
+    project_key: String,
+    project_name: String,
+    cwd: String,
+    title: String,
+) -> Result<SessionPushReport, String> {
+    let hub = hub.inner().clone();
+    let key = hub.session_sync_key();
+    if key.is_empty() {
+        return Err("未设置会话同步密钥".into());
+    }
+    let staging = crate::session_sync::ensure_staging(&app)?;
+    // pack 是阻塞的子进程等待，必须离开 tokio worker
+    let packed = tauri::async_runtime::spawn_blocking({
+        let file = session_file.clone();
+        let staging = staging.clone();
+        let key = key.clone();
+        move || crate::session_sync::pack_session(&file, &key, &staging)
+    })
+    .await
+    .map_err(|error| format!("打包任务失败：{error}"))??;
+
+    let session_id = session_id_of(&session_file);
+    if session_id.is_empty() {
+        return Err("无法从会话文件名解析出会话 id".into());
+    }
+    let meta = SessionPackMeta {
+        session_id: session_id.clone(),
+        project_key,
+        project_name,
+        cwd,
+        title,
+        bytes: packed.bytes,
+        sha256: packed.sha256.clone(),
+        revision: 0,
+        updated_at: 0,
+        updated_by: String::new(),
+    };
+    let revision = hub.push_session(meta.clone(), packed.payload).await?;
+    Ok(SessionPushReport {
+        session_id,
+        project_key: meta.project_key,
+        revision,
+        bytes: packed.bytes,
+        sha256: packed.sha256,
+    })
+}
+
+/// 从远端拉取一个会话包并落地到 `cwd`。
+///
+/// 落地走 `omp session unpack`：它负责重写会话头 cwd、搬运 artifacts 与
+/// blob、追加迁移说明——路径对应的核心语义在引擎里，这里不重复实现。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPullReport {
+    pub session_id: String,
+    pub session_file: String,
+}
+
+#[tauri::command]
+pub async fn remote_session_pull(
+    app: AppHandle,
+    hub: State<'_, std::sync::Arc<RemoteHub>>,
+    session_id: String,
+    cwd: String,
+) -> Result<SessionPullReport, String> {
+    let hub = hub.inner().clone();
+    let key = hub.session_sync_key();
+    if key.is_empty() {
+        return Err("未设置会话同步密钥".into());
+    }
+    let blob = hub.fetch_session(&session_id).await?;
+    let staging = crate::session_sync::ensure_staging(&app)?;
+    let unpacked = tauri::async_runtime::spawn_blocking({
+        let payload = blob.payload.clone();
+        let cwd = cwd.clone();
+        let key = key.clone();
+        let staging = staging.clone();
+        // 摘要来自 relay 索引，比对能挡住传输/存储损坏；空串 = 旧数据不校验
+        let expected = blob.sha256.clone();
+        move || crate::session_sync::unpack_session(&payload, &key, &cwd, &staging, &expected)
+    })
+    .await
+    .map_err(|error| format!("落地任务失败：{error}"))??;
+    Ok(SessionPullReport {
+        session_id: blob.session_id,
+        session_file: unpacked.session_file,
+    })
+}
+
+/// 查询哪些会话正被运行中的 omp 持有。自动同步据此跳过正在写的会话。
+#[tauri::command]
+pub async fn session_lease_probe(session_ids: Vec<String>) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::session_sync::leased_sessions(&session_ids))
+        .await
+        .map_err(|error| format!("租约查询任务失败：{error}"))?
+}
+
+/// 会话文件名形如 `<时间戳>_<会话id>.jsonl`。取不到返回空串。
+fn session_id_of(session_file: &str) -> String {
+    std::path::Path::new(session_file.trim())
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .and_then(|stem| stem.rsplit_once('_').map(|(_, id)| id.to_string()))
+        .unwrap_or_default()
 }
 
 /// 切换验证码方式。自定义码非法时后端直接拒绝并给出原因，

@@ -62,6 +62,8 @@ function snapshot(modelsSyncEnabled: boolean): RemoteSnapshot {
       enrollId: 'omp-1',
       modelsSyncEnabled,
       modelsSyncKeySet: true,
+      sessionSyncEnabled: false,
+      sessionSyncKeySet: false,
     },
     phase: 'active',
     link: null,

@@ -620,6 +620,61 @@ export default {
     remoteModelsSyncUnknownDevice: 'Unknown device',
     remoteModelsSyncNote:
       'Sync is grouped by enroll code: machines under the same code share config, different codes are invisible to each other. Deleting a provider on one machine does not propagate to the others.',
+    /* ---------- Session sync ---------- */
+    sessionSyncSettingsTitle: 'Session sync',
+    sessionSyncEnabled: 'Enable sync',
+    sessionSyncHint:
+      'When on, this machine\'s sessions (full conversation and tool output) are uploaded to the relay encrypted with the session sync key; other machines under the same enroll code can pull them.',
+    sessionSyncEnableTitle: 'Enable session sync',
+    sessionSyncEnableConfirm:
+      'This uploads your **conversation content** (every message, tool output, and run record, encrypted) to the relay.\n\nThat is more private than model config: anyone with the server and the key can read the whole conversation. The key stays on this machine; the relay only ever holds ciphertext. Continue?',
+    sessionSyncEnabledToast: 'Session sync enabled',
+    sessionSyncKey: 'Sync key',
+    sessionSyncKeyHint:
+      'The passphrase used to encrypt and decrypt session packs. Every machine under the same enroll code must use the same passphrase, or pulled packs will not decrypt. Separate from the model config sync key: each set of data gets its own.',
+    sessionSyncKeySet: 'Set (leave blank to keep)',
+    sessionSyncKeyPlaceholder: 'A passphrase only you know',
+    sessionSyncKeySaved: 'Sync key saved',
+    sessionSyncAuto: 'Auto sync',
+    sessionSyncAutoHint:
+      'Periodically scans projects with auto sync enabled and uploads sessions that are not running. Running sessions are skipped — the session file is being written, so packing it would capture a half-finished transcript.',
+    sessionSyncMinutes: 'minutes',
+    sessionSyncAction: 'Manual sync',
+    sessionSyncOpen: 'Open sync panel',
+    sessionSyncNote:
+      'Sync is grouped by enroll code: machines under the same code share session packs, different codes are invisible to each other. Session content is always stored as ciphertext; the relay never parses it.',
+    sessionSyncTitle: 'Session sync',
+    sessionSyncTabPush: 'Push to remote',
+    sessionSyncTabPull: 'Pull from remote',
+    sessionSyncLocalProject: 'Local project',
+    sessionSyncPushHint:
+      '{count} sessions in this project (not-running ones are uploaded; running and unchanged ones are skipped).',
+    sessionSyncPushNow: 'Sync now',
+    sessionSyncProjectAuto: 'Include this project in auto sync',
+    sessionSyncProjectAutoHint:
+      'When checked, the auto sync loop scans this project at the configured interval and uploads sessions that are not running.',
+    sessionSyncPushDone: 'Pushed {pushed} sessions, skipped {skipped}',
+    sessionSyncPushFailed: 'Sync failed',
+    sessionSyncWorking: 'Working…',
+    sessionSyncLoading: 'Reading the remote session list…',
+    sessionSyncEmpty: 'No sessions synced yet. Push one from another machine first.',
+    sessionSyncRemotePath: 'Source path',
+    sessionSyncTargetDir: 'Land in local folder',
+    sessionSyncPickDir: 'Pick local folder',
+    sessionSyncNoDir: 'Not set',
+    sessionSyncNeedDir: 'Pick a local folder first',
+    sessionSyncPathHint:
+      'Paths recorded in a session are not portable. omp rewrites the session header cwd and moves artifacts on landing; old paths inside earlier messages are kept as-is, and the engine appends a "working directory changed" note to the session.',
+    sessionSyncPullNow: 'Pull and land',
+    sessionSyncPullDone: 'Landed: {file}',
+    sessionSyncPullFailed: 'Pull failed',
+    sessionSyncOneDone: 'Session pushed to remote',
+    sessionSyncRunning: 'Session is running — its file is being written, cannot pack',
+    sessionSyncNoFile: 'This session has no file on disk yet',
+    sessionSyncNoProject: 'Pick a project first',
+    sessionSyncNever: 'Never',
+    menuSyncProject: 'Sync sessions to remote',
+    menuSyncSession: 'Sync this session',
     /* ---------- Switching enroll code ---------- */
     remoteEnrollSwitchTitle: 'Switch enroll code ID',
     remoteEnrollSwitchConfirm:
@@ -2317,6 +2372,8 @@ export default {
     tempPromptAdd: 'Add temporary prompt',
     tempPromptAddTitle: 'Add temporary prompt',
     tempPromptHint: 'Temporary prompts live in this session only: they disappear when you close it, restart, or quit — they are never written to prompt management.',
+    tempPromptName: 'Name',
+    tempPromptContent: 'Prompt content',
     tempPromptDeleted: 'Removed temporary prompt "{name}"',
     tempPromptUndo: 'Undo',
     tempPromptRemove: 'Remove temporary prompt',
@@ -3042,7 +3099,10 @@ export default {
     sessionIdleExitLabel: 'Idle timeout',
     sessionIdleExitHint: 'Sessions idle longer than this are released automatically (process ends, memory freed; history is kept and the sidebar updates — click the session to resume). Sessions kept alive (right-click the session in the sidebar) are exempt.',
     maxLiveSessionsLabel: 'Live session limit',
-    maxLiveSessionsHint: 'How many session processes are kept alive at once: beyond it, the oldest idle session ends its process and keeps its history (a few seconds to rebuild when you switch back). Each session process brings its own MCP set, so more sessions means more memory; running sessions are never reclaimed. Sessions kept alive (right-click the session in the sidebar) do not count towards this limit and are never reclaimed.',
+    maxLiveSessionsHint: 'How many session processes are kept alive at once: the limit only applies when total app memory exceeds the threshold below. Beyond it, the oldest idle session ends its process and keeps its history (a few seconds to rebuild when you switch back); below the threshold nothing is reclaimed just for the count. Each session process brings its own MCP set, so more sessions means more memory; running sessions are never reclaimed. Sessions kept alive (right-click the session in the sidebar) do not count towards this limit and are never reclaimed.',
+    maxLiveSessionsMemoryLabel: 'Memory threshold',
+    maxLiveSessionsMemoryHint: 'The live session limit above only applies when total app memory (whole process tree working set — the same reading as the footer resource panel) exceeds this value. Below it, sessions are never reclaimed just because of the count. Set it to the minimum 1 GB to approximate "always enforce"; when no reading is available the limit is treated as exceeded.',
+    unitGb: 'GB',
     sessionIdleReleased: 'Session "{name}" released after {minutes} min of inactivity',
     unitMinutes: 'min',
     // 英文留空：MySlider 是 `${value}${unit}` 直接拼接，'items' 会渲染成「50items」。

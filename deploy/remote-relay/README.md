@@ -5,9 +5,10 @@
 
 ## 它做什么 / 不做什么
 
-- **做**：托管手机端页面；校验设备密钥；按房间把 `data` 帧在桌面端与手机之间转发。
-- **不做**：**不解析任何会话内容**。`payload` 恒是 omp 的一行原始 NDJSON，
-  原样字符串转发，一个字节都不看。想读你的对话只能去读桌面端的内存。
+- **做**：托管手机端页面；校验设备密钥；按房间把 `data` 帧在桌面端与手机之间转发；
+  按注册码分组存放共享模型配置与会话包的**密文**。
+- **不做**：**不解析任何会话内容**。`payload` 恒是 omp 的一行原始 NDJSON（或
+  桌面端加密后的密文块），原样字符串转发与存储，一个字节都不看。想读你的对话只能去读桌面端的内存。
 
 房间密钥放在 URL 的 fragment 里（`/r/<roomId>#<key>`），浏览器不会把它发到服务器，
 因此不进本服务的日志，也不进反代的访问日志。
@@ -44,6 +45,9 @@ npm start
 | `ENROLL_KEYS_FILE` | `./enroll-keys.json` | 注册码表，需要 600 权限 |
 | `DEVICES_FILE` | `./devices.json` | 设备表，需要 600 权限 |
 | `MODELS_CONFIG_FILE` | `./models-config.json` | 共享模型配置桶表，需要 600 权限（里面是密文，见「共享模型配置」） |
+| `SESSION_STORE_DIR` | `./session-packs` | 会话包存储目录（每包一个密文文件 + 每桶一份索引 JSON，见「会话同步」） |
+| `SESSION_PACK_TTL_DAYS` | `90` | 会话包保留期（天）。`0` = 不清理，过期清理挂在既有清扫点上 |
+| `SESSION_PUSH_PER_MIN` | `600` | 每台设备每分钟可推送的会话分片数。一个 64 MiB 包约 86 片 |
 | `ADMIN_PASSWORD_FILE` | 无 | 管理面板口令哈希（scrypt 盐+派生）。留空 = 面板完全关闭。**用文件而不是 `ADMIN_PASSWORD_HASH` 环境变量**：哈希里的 `$` 会被 `sh` 当变量展开（`/bin/sh` 在多数发行版是 dash，双引号也挡不住），展开后哈希成残值，表现为「怎么输口令都是 bad_password」而日志里毫无异常 |
 | `ADMIN_ALLOW_CIDR` | `192.168.0.0/16` | 面板来源网段白名单，逗号分隔 CIDR。判定发生在**任何鉴权之前**：不在白名单的请求连 404 都拿不到 |
 | `TRUST_PROXY` | 关闭 | **前面挂了反代时才设 `1`**。开启后采信反代注入的 `X-Real-IP`/`X-Forwarded-For`（真实客户端 IP 只存在于这两个头里）。默认关闭：这两个头是客户端可控的，开着等于让访客自己填网段白名单 |
@@ -130,6 +134,43 @@ npm start
 
 **旧版兼容**：这些帧对未升级的桌面端与 relay 都是未知帧，两端都静默忽略，
 因此升级顺序随意，不会出现「一边发了另一边报错」。
+
+## 会话同步
+
+把一台机器上的会话交给另一台机器：桌面端用 `omp session pack` 打成自包含
+归档（含会话正文、artifacts、图片 blob），加密后分片推到这里；另一台机器
+拉取后用 `omp session unpack --cwd <本地目录>` 落地，直接可 resume。
+
+**路径怎么对上**：归档里的 `cwd` 是推送方的绝对路径（Windows `F:\x` /
+Linux `/home/x`），两端一定不同。落地时由 `omp session unpack` 重写会话头
+的 cwd、搬运附件、并往会话里追加一条「工作目录已变更」的说明——这是引擎
+自己的语义，本服务不参与。项目身份（用于列表分组）优先取 git remote 规整
+值（`host/owner/repo`），非 git 项目退化为目录名。
+
+**存储形态**：`SESSION_STORE_DIR` 下每包一个密文文件
+（`<bucket>__<sessionId>.bin`）+ 每桶一份索引 JSON（只有列表用的明文元数据：
+标题、项目名、字节数、sha256）。会话正文永远是密文，本服务不解析。
+
+**帧**：`session_list`（应答 `session_index`）、`session_push`（分片上传，
+最后一片到齐时组装落盘并回 `session_pushed`）、`session_fetch`（应答若干
+`session_chunk` + 一个 `session_done`）、`session_delete`（应答
+`session_deleted`）。
+
+**分片**：单帧上限 8 MiB，而实测单会话归档可达十几 MiB。桌面端按 1 MiB
+密文字节切片，`total` / `index` 都在帧里，两端不必协商片大小。同一个
+`session_id` 重复推送时，分片签名（`total|payload_bytes|sha256`）变了就丢弃
+上一轮在途分片——否则新旧片会被拼成一个既不是旧版也不是新版的损坏包。
+
+**上限**：单包 64 MiB、单桶 2048 个包 / 2 GiB、分片推送
+`SESSION_PUSH_PER_MIN`（默认 600/分钟，按设备 id）。超限直接拒绝，不截断：
+半截的包落地后是残缺会话。
+
+**加密**：会话包由桌面端加密（scrypt + AES-256-GCM，与共享模型配置同一套
+原语但**口令独立**）。拿到服务器硬盘也读不到对话内容；口令丢了桶里的包
+永久解不开，只能重推。
+
+**删除权在管理面板**（`GET /admin/api/session-packs`、
+`DELETE /admin/api/session-packs/<bucket>/<sessionId>`），与模型桶同一条口径。
 
 ## 管理面板
 

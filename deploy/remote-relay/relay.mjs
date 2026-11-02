@@ -32,6 +32,7 @@ import { EnrollKeyTable, hashKey, verifyKeyAsync } from './enroll-keys.mjs'
 import { FailureCounter, SlidingWindow } from './ratelimit.mjs'
 import { createLogger } from './log.mjs'
 import { ModelConfigStore, MODELS_PAYLOAD_MAX_BYTES } from './models-config.mjs'
+import { SessionPackStore, SESSION_PACK_LIMIT } from './session-store.mjs'
 
 const HERE = fileURLToPath(new URL('.', import.meta.url))
 
@@ -73,6 +74,20 @@ const DEVICES_FILE = resolve(env('DEVICES_FILE', join(HERE, 'devices.json')))
 const ENROLL_KEYS_FILE = resolve(env('ENROLL_KEYS_FILE', join(HERE, 'enroll-keys.json')))
 /** 共享模型配置桶表。与设备表同目录，需要 600（里面是密文）。 */
 const MODELS_CONFIG_FILE = resolve(env('MODELS_CONFIG_FILE', join(HERE, 'models-config.json')))
+/** 会话包存储目录。每个包一个文件，索引按桶分 JSON。 */
+const SESSION_STORE_DIR = resolve(env('SESSION_STORE_DIR', join(HERE, 'session-packs')))
+/** 会话包保留期（天）。0 = 不清理。 */
+const SESSION_PACK_TTL_DAYS = num('SESSION_PACK_TTL_DAYS', 90)
+/** 每台设备每分钟可推送多少片会话包。一个 64 MiB 包约 86 片，留足余量。 */
+const SESSION_PUSH_PER_MIN = num('SESSION_PUSH_PER_MIN', 600)
+/**
+ * 会话包分片大小（base64 字符数）。
+ *
+ * 与桌面端 `remote::protocol::SESSION_CHUNK_BYTES` 对齐：那边按 1 MiB
+ * **密文字节**切，base64 后约 1.4 MiB 字符。这里按同一字符数切，
+ * 两端不必协商片大小——`total` 与 `index` 都在帧里。
+ */
+const SESSION_CHUNK_CHARS = Math.ceil((1024 * 1024 * 4) / 3)
 
 /* ---------------- 管理面板 ---------------- */
 /**
@@ -198,6 +213,15 @@ if (modelConfig.list().length === 0) {
   log.info('models_config_empty', { reason: '尚无共享模型配置，等待桌面端首次推送' })
 }
 
+/**
+ * 会话包存储。每个包一个密文文件 + 每桶一份索引 JSON。
+ *
+ * 与模型配置桶同一套隔离单位（注册码分桶）与同一条「只存密文」边界：
+ * 会话正文、工具输出、文件名全在密文里，这里只有列表用的明文元数据
+ * （标题、项目名、字节数、摘要）。
+ */
+const sessionStore = new SessionPackStore(SESSION_STORE_DIR, (event, detail) => log.warn(event, detail))
+
 /** 限流器。拒绝时也记账，否则攻击者可以无限重试而不消耗任何配额。 */
 const connectLimiter = new SlidingWindow(CONNECT_PER_MIN, 60_000)
 const roomCreateLimiter = new SlidingWindow(ROOM_CREATE_PER_MIN, 60_000)
@@ -206,6 +230,8 @@ const codeLimiter = new SlidingWindow(CODE_ATTEMPT_PER_MIN, 60_000)
 const enrollLimiter = new SlidingWindow(ENROLL_ATTEMPT_PER_MIN, 60_000)
 /** 共享模型配置推送。按设备 id 记，见 MODELS_PUSH_PER_MIN 的说明。 */
 const modelsPushLimiter = new SlidingWindow(MODELS_PUSH_PER_MIN, 60_000)
+/** 会话包分片推送。按设备 id 记：一个 64 MiB 包会有几十片。 */
+const sessionPushLimiter = new SlidingWindow(SESSION_PUSH_PER_MIN, 60_000)
 /** 只统计不拦人：出现得多本身就是信号。 */
 const failureCounter = new FailureCounter(FAILURE_BURST_THRESHOLD, FAILURE_BURST_WINDOW_MS)
 
@@ -478,6 +504,11 @@ function scheduleExpiry() {
     failureCounter.sweep(at)
     // 管理会话挂在同一个清扫点上：另起一个定时器只会多一条永不退出的路径
     sweepAdminSessions(at)
+    // 会话包过期清理同理：挂在既有清扫点上，末了它自己会 reschedule
+    const removedPacks = sessionStore.prune(SESSION_PACK_TTL_DAYS * 24 * 60 * 60 * 1000)
+    if (removedPacks > 0) {
+      log.info('session_packs_expired', { count: removedPacks, days: SESSION_PACK_TTL_DAYS })
+    }
   }
   if (earliest === Infinity) {
     // 没有房间：睡到下一个清理周期就够了
@@ -914,6 +945,28 @@ async function handleAdmin(req, res) {
       // 全组配置，这个权力的破坏半径太大。桌面端只重置自己的本地记账。
       const ok = modelConfig.delete(bucket)
       audit(req, 'delete_model_bucket', bucket, ok)
+      json(res, ok ? 200 : 404, ok ? { ok } : { error: 'not_found' })
+      return true
+    }
+    json(res, 405, { error: 'method_not_allowed' })
+    return true
+  }
+
+  // 会话包：只读概览 + 删除。内容永远是密文，面板看不了也无法预览。
+  if (path === '/admin/api/session-packs' && req.method === 'GET') {
+    json(res, 200, { buckets: sessionStore.listBuckets() })
+    return true
+  }
+
+  const packMatch = /^\/admin\/api\/session-packs\/([^/]+)\/([^/]+)$/.exec(path)
+  if (packMatch) {
+    const bucket = decodeURIComponent(packMatch[1])
+    const sessionId = decodeURIComponent(packMatch[2])
+    if (req.method === 'DELETE') {
+      // 与模型桶同一条口径：删除权在部署者手上。同一把码下任何一台电脑
+      // 都能抹掉全组会话包，这个权力的破坏半径太大。
+      const ok = sessionStore.delete(bucket, sessionId)
+      audit(req, 'delete_session_pack', `${bucket}/${sessionId}`, ok)
       json(res, ok ? 200 : 404, ok ? { ok } : { error: 'not_found' })
       return true
     }
@@ -1426,6 +1479,97 @@ wss.on('connection', (socket, request) => {
           if (notified > 0) {
             log.info('models_broadcast', { device: deviceId, bucket, count: notified })
           }
+          break
+        }
+        case 'session_list': {
+          const bucket = bucketOf(deviceId)
+          const items = sessionStore.list(bucket)
+          log.info('session_listed', { device: deviceId, bucket, count: items.length })
+          send(socket, { t: 'session_index', items })
+          break
+        }
+        case 'session_push': {
+          const bucket = bucketOf(deviceId)
+          const gate = sessionPushLimiter.hit(deviceId)
+          if (!gate.allowed) {
+            log.warn('session_rate_limited', {
+              device: deviceId,
+              bucket,
+              gate: 'session_push',
+              count: gate.count,
+              limit: SESSION_PUSH_PER_MIN,
+            })
+            return send(socket, {
+              t: 'error',
+              code: 'rate_limited',
+              message: '推送过于频繁，请稍后再试',
+            })
+          }
+          const result = sessionStore.pushChunk(bucket, frame, deviceId)
+          if (!result.ok) {
+            log.warn('session_push_rejected', {
+              device: deviceId,
+              bucket,
+              reason: result.error,
+            })
+            return send(socket, { t: 'error', code: result.error, message: result.message })
+          }
+          if (result.meta) {
+            log.info('session_pushed', {
+              device: deviceId,
+              bucket,
+              count: result.meta.revision,
+              bytes: result.meta.bytes,
+            })
+            // 只回给推送方。**不广播给同桶其他设备**：`session_pushed` 是
+            // 请求-响应帧，别的桌面端并没有在等它，收到只会被当成无主确认
+            // （日志里刷一条「收到无主的会话推送确认」）。同组机器要拿新包
+            // 时自然会在自己的同步面板里 `session_list` 一次。
+            send(socket, {
+              t: 'session_pushed',
+              session_id: result.meta.sessionId,
+              revision: result.meta.revision,
+              at: result.meta.updatedAt,
+              bytes: result.meta.bytes,
+            })
+          }
+          break
+        }
+        case 'session_fetch': {
+          const bucket = bucketOf(deviceId)
+          const sessionId = String(frame.session_id ?? '')
+          const pack = sessionStore.readPack(bucket, sessionId)
+          if (!pack) {
+            return send(socket, {
+              t: 'error',
+              code: 'no_session_pack',
+              message: '该会话包不存在或已被删除',
+            })
+          }
+          const payload = pack.payload
+          // 分片按字符切：桌面端按同一字符数切，两端不必协商片大小
+          const chunks = SessionPackStore.splitPayload(payload, SESSION_CHUNK_CHARS)
+          chunks.forEach((chunk, index) => {
+            send(socket, {
+              t: 'session_chunk',
+              session_id: sessionId,
+              index,
+              total: chunks.length,
+              chunk,
+            })
+          })
+          send(socket, {
+            t: 'session_done',
+            session_id: sessionId,
+            sha256: pack.meta.sha256,
+            bytes: pack.meta.bytes,
+          })
+          log.info('session_fetched', {
+            device: deviceId,
+            bucket,
+            chunks: chunks.length,
+            bytes: payload.length,
+          })
           break
         }
         case 'ping': {

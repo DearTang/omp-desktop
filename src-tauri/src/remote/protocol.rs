@@ -21,10 +21,51 @@ use serde::{Deserialize, Serialize};
 /// 换过之后 `enroll` 永远不再上网线。
 pub const PROTOCOL_VERSION: u32 = 2;
 
-/// 单条 omp 帧的字节上限。omp RPC v2 的逻辑帧上限是 64 MiB（见 rpc-client.ts
+/// 单个 omp 帧的字节上限。omp RPC v2 的逻辑帧上限是 64 MiB（见 rpc-client.ts
 /// 的 RPC_MAX_CHUNK_BYTES），但真正走网络的单帧超过 8 MiB 就没有实用价值，
 /// 且会让弱网手机端内存爆掉。超限直接丢弃并告警，不做分片。
 pub const MAX_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
+
+/// 会话包单个分片的密文上限（base64 前）。
+///
+/// 取 1 MiB 而不是贴着 8 MiB：一个 `session_push` 帧除了 `chunk` 还要带
+/// 元数据，且 base64 会膨胀 4/3。1 MiB 分片下整帧约 1.4 MiB，离上限
+/// 有足够余量，也不至于让一个大包被切成上百帧。
+pub const SESSION_CHUNK_BYTES: usize = 1024 * 1024;
+
+/// 已同步的会话包元数据。relay 只存这些明文索引字段用于列表展示，
+/// 会话内容本身永远是密文。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPackMeta {
+    /// omp 会话 id（UUID v7）。
+    pub session_id: String,
+    /// 跨平台的项目身份：优先 git remote，退化时是项目目录名。
+    /// 两端据此把「同一个项目」认出来，而不是靠绝对路径。
+    pub project_key: String,
+    /// 项目显示名（给人看）。
+    pub project_name: String,
+    /// 推送方机器上的绝对路径。仅作展示与排查，不参与匹配。
+    #[serde(default)]
+    pub cwd: String,
+    /// 会话标题。
+    #[serde(default)]
+    pub title: String,
+    /// 明文归档字节数。
+    #[serde(default)]
+    pub bytes: usize,
+    /// 明文归档的 sha256。
+    pub sha256: String,
+    /// 版本号：同 id 每推一次自增。0 = 旧数据缺该字段。
+    #[serde(default)]
+    pub revision: i64,
+    /// 服务端记录时间（毫秒）。
+    #[serde(default)]
+    pub updated_at: i64,
+    /// 推送方设备 id。
+    #[serde(default)]
+    pub updated_by: String,
+}
 
 /// 房间密钥放 URL fragment（`#key`）而非 query：浏览器不会把 fragment 发给服务器，
 /// 密钥因此不进 relay 访问日志、不进 Referer。relay 只见到 roomId。
@@ -140,6 +181,37 @@ pub enum DesktopToRelay {
         force: bool,
         payload: String,
     },
+    /// 列出租户桶内已同步的会话包元数据。应答是 `session_index`。
+    ///
+    /// 桶与模型配置同源（relay 按注册码分组），客户端不指定也无法指定。
+    SessionList,
+    /// 开始推送一个会话包。分包是因为单帧上限 8 MiB，而实测单会话归档
+    /// 可以到十几 MiB。`payload` 是**密文**，relay 不解析。
+    ///
+    /// 同一 `session_id` 重复推送即覆盖（版本号自增）。`bytes` 是明文归档
+    /// 字节数，relay 据此做配额；`sha256` 是明文摘要，用于「内容没变」
+    /// 的判重与落地完整性核对。
+    SessionPush {
+        session_id: String,
+        project_key: String,
+        project_name: String,
+        #[serde(default)]
+        cwd: String,
+        #[serde(default)]
+        title: String,
+        bytes: usize,
+        sha256: String,
+        /// 密文总长（字节），relay 据此校验分片是否到齐。
+        payload_bytes: usize,
+        /// 当前分片下标（从 0 开始）。
+        index: usize,
+        /// 分片总数。
+        total: usize,
+        /// 本片密文（base64）。所有分片按 `index` 顺序拼接后才是完整密文。
+        chunk: String,
+    },
+    /// 拉取一个会话包的密文。应答是若干 `session_chunk` + 最后一个 `session_done`。
+    SessionFetch { session_id: String },
     Ping,
 }
 
@@ -223,6 +295,29 @@ pub enum RelayToDesktop {
     /// 同桶内其他设备刚推送了配置。只带「有更新」，不带内容——
     /// 收到帧的机器自己发 `models_pull` 去拉。
     ModelsUpdated { at: i64, by: String },
+    /// 本组已同步的会话包清单（`session_list` 的应答）。
+    SessionIndex { items: Vec<SessionPackMeta> },
+    /// 推送被接受。`revision` 是该会话包的新版本号，`at` 是服务端时间。
+    SessionPushed {
+        session_id: String,
+        revision: i64,
+        at: i64,
+        bytes: usize,
+    },
+    /// 下载一个会话包的密文分片。按收到的顺序拼接即可，
+    /// 最后一片由 `session_done` 收尾。
+    SessionChunk {
+        session_id: String,
+        index: usize,
+        total: usize,
+        chunk: String,
+    },
+    /// 会话包下载完毕。`sha256` 与推送时上报的一致才可信。
+    SessionDone {
+        session_id: String,
+        sha256: String,
+        bytes: usize,
+    },
     /// 协议/鉴权/参数错误，`code` 用于前端选文案。
     Error { code: String, message: String },
     /// 验证码连续输错达上限，relay 已销毁房间。桌面端据此停掉远程并提醒。
@@ -510,6 +605,70 @@ mod tests {
     #[test]
     fn protocol_version_is_two() {
         assert_eq!(PROTOCOL_VERSION, 2);
+    }
+
+    /// 会话同步帧的判别值必须与 relay 侧的字面量一致。
+    ///
+    /// 与 models 帧同一个坑：拼错的表现是「点了同步静默无响应」——
+    /// relay 的 default 分支静默忽略未知帧。
+    #[test]
+    fn session_frames_wire_tags() {
+        let list = serde_json::to_string(&DesktopToRelay::SessionList).unwrap();
+        assert!(list.contains(r#""t":"session_list""#), "{list}");
+
+        let push = serde_json::to_string(&DesktopToRelay::SessionPush {
+            session_id: "01a1".into(),
+            project_key: "github.com/x/y".into(),
+            project_name: "y".into(),
+            cwd: "F:/y".into(),
+            title: "标题".into(),
+            bytes: 10,
+            sha256: "ab".into(),
+            payload_bytes: 20,
+            index: 0,
+            total: 1,
+            chunk: "cipher".into(),
+        })
+        .unwrap();
+        assert!(push.contains(r#""t":"session_push""#), "{push}");
+        // 分片字段缺一不可：少了 total 就无法判断是否到齐
+        assert!(push.contains(r#""index":0"#), "{push}");
+        assert!(push.contains(r#""total":1"#), "{push}");
+
+        let fetch = serde_json::to_string(&DesktopToRelay::SessionFetch {
+            session_id: "01a1".into(),
+        })
+        .unwrap();
+        assert!(fetch.contains(r#""t":"session_fetch""#), "{fetch}");
+
+        let done = serde_json::to_string(&RelayToDesktop::SessionDone {
+            session_id: "01a1".into(),
+            sha256: "ab".into(),
+            bytes: 10,
+        })
+        .unwrap();
+        assert!(done.contains(r#""t":"session_done""#), "{done}");
+    }
+
+    /// 元数据是全 camelCase 的：渲染层直接读字段，不经中间转换。
+    #[test]
+    fn session_pack_meta_is_camel_case() {
+        let meta = SessionPackMeta {
+            session_id: "s".into(),
+            project_key: "p".into(),
+            project_name: "P".into(),
+            cwd: "/x".into(),
+            title: "t".into(),
+            bytes: 1,
+            sha256: "h".into(),
+            revision: 1,
+            updated_at: 2,
+            updated_by: "d".into(),
+        };
+        let json = serde_json::to_string(&meta).unwrap();
+        assert!(json.contains(r#""sessionId":"s""#), "{json}");
+        assert!(json.contains(r#""projectKey":"p""#), "{json}");
+        assert!(json.contains(r#""updatedAt":2"#), "{json}");
     }
 
     /// 四个新帧的判别值必须与 relay 侧的字面量一致。

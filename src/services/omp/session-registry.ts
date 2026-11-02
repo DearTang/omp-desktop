@@ -9,6 +9,7 @@ import { computed, ref, shallowRef } from 'vue'
 import type { OmpSession } from './rpc-client'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { getRunRecord, isExpired, clearRunningRecord, isFailureHandled, markFailureHandled } from './session-run-log'
+import { appWorkingSetBytes } from './memory-pressure'
 import { findPendingPlanId } from './turn-stats'
 import type { TodoPhaseView } from './transcript'
 
@@ -64,10 +65,19 @@ export function takeStashedTodos(sessionId: string): TodoPhaseView[] | undefined
  *
  * 界面可调（设置 → 会话管理「存活会话数上限」，默认 4），真值经 liveSessionLimit()
  * 读取；取不到 store（测试替身 / 早期启动）时回落本常量。
+ *
+ * 上限本身还有一道内存闸门（见 liveSessionLimitArmed）：应用整树工作集没超过
+ * 设置阈值（默认 5 GB）时完全不回收——实测「开七八个会话但都闲着」整树只有
+ * 2–3 GB，按会话数硬砍只是让用户白等 resume 重建。闸门只管这一条自动策略，
+ * 空闲超时与「一键释放内存」各自独立。
  */
 export const MAX_LIVE_SESSIONS = 4
 /** 存活会话上限的下界：1 等于禁用后台会话，与「多开会话」的产品形态矛盾 */
 export const MAX_LIVE_SESSIONS_MIN = 2
+/** 内存闸门阈值的下界（GB）：1 GB 近似「总是启用上限」 */
+export const LIVE_SESSION_MEMORY_THRESHOLD_MIN_GB = 1
+/** 内存闸门阈值的上界（GB）：再高也只会让上限长期不生效，不如直接调大上限 */
+export const LIVE_SESSION_MEMORY_THRESHOLD_MAX_GB = 32
 /** 最多保留的已退出 transcript snapshot；超过后按 LRU 回收最旧 snapshot。 */
 export const MAX_SESSION_SNAPSHOTS = 32
 /** 语义更明确的别名，供调用方/测试引用而不改变原有 API。 */
@@ -87,6 +97,33 @@ export function liveSessionLimit(): number {
   } catch {
     // 无活跃 Pinia（测试替身 / 早于 app.use(pinia) 的调用）：用默认值
     return MAX_LIVE_SESSIONS
+  }
+}
+
+/**
+ * 内存闸门：应用总占用（整棵进程树工作集，与页脚「资源占用」同源）**超过**
+ * 设置里的阈值（默认 5 GB）时，才启用存活会话数上限的回收。
+ *
+ * 低于阈值时不回收——多开的会话本身不贵，砍掉只是让用户等几秒 resume 重建。
+ * 无读数（首拍未到 / 平台不支持采样 / 采样失败）按「阈值已超」处理，维持旧
+ * 行为：豁免破坏性回收需要证据，拿不到证据就不豁免，避免上限在采样异常时
+ * 彻底失效。
+ */
+export function liveSessionLimitArmed(): boolean {
+  try {
+    const settings = useOmpSettingsStore()
+    const gb = Number(settings.liveSessionMemoryThresholdGb)
+    if (!Number.isFinite(gb)) return true
+    const clamped = Math.min(
+      LIVE_SESSION_MEMORY_THRESHOLD_MAX_GB,
+      Math.max(LIVE_SESSION_MEMORY_THRESHOLD_MIN_GB, gb),
+    )
+    const reading = appWorkingSetBytes()
+    if (reading === null) return true
+    return reading > clamped * 1024 ** 3
+  } catch {
+    // 无活跃 Pinia：与 liveSessionLimit 同一口径，维持旧行为
+    return true
   }
 }
 
@@ -237,8 +274,14 @@ function moveToSnapshot(session: OmpSession): void {
  * 标记由用户逐个点出，不是系统自行扩张。
  *
  * 导出：空闲回收扫描（useAutoCompact）在会话忙→闲时重新调用它收敛上限。
+ *
+ * 内存闸门（见 liveSessionLimitArmed）：应用总占用没超过设置阈值（默认 5 GB）
+ * 时本函数直接返回——会话数超限但不占内存是正常形态，不该为此杀进程。读不到
+ * 内存读数时按「已超阈值」处理，维持旧行为。
  */
 export function enforceLiveLimit(exclude?: OmpSession): void {
+  // 内存闸门：未超阈值时超限也不回收（多开的空闲会话不贵，砍掉只会让用户等重建）
+  if (!liveSessionLimitArmed()) return
   while (countedLiveSessions() > liveSessionLimit()) {
     let candidate: [string, OmpSession] | undefined
     for (const entry of liveSessions) {

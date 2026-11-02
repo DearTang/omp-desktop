@@ -6,7 +6,8 @@
  * 因为那类错编译期不报、只在真机上表现为「面板上什么都没有」。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
 import ElementPlus from 'element-plus'
 import { i18n } from '@/languages'
 import { setupMyUII18n } from '@/components/MyUI'
@@ -58,6 +59,8 @@ function snapshot(over: Partial<RemoteSnapshot['config']> = {}): RemoteSnapshot 
       enrollId: 'omp-1a2b3c4d',
       modelsSyncEnabled: false,
       modelsSyncKeySet: false,
+      sessionSyncEnabled: false,
+      sessionSyncKeySet: false,
       ...over,
     },
     phase: 'running',
@@ -77,8 +80,10 @@ function snapshot(over: Partial<RemoteSnapshot['config']> = {}): RemoteSnapshot 
  */
 async function mountReady(next: RemoteSnapshot) {
   vi.mocked(commands.remoteSnapshot).mockResolvedValue(next)
+  const pinia = createPinia()
+  setActivePinia(pinia)
   const wrapper = mount(RemoteControlPanel, {
-    global: { plugins: [i18n, ElementPlus] },
+    global: { plugins: [i18n, ElementPlus, pinia] },
   })
   await flushPromises()
   await flushPromises()
@@ -98,6 +103,21 @@ beforeEach(() => {
 afterEach(() => {
   vi.clearAllMocks()
 })
+
+
+/**
+ * 取得模型同步那个开关。
+ *
+ * 面板上有多个 MyToggle（只读 / 启用 / 模型同步 / 会话同步），
+ * 用 `at(-1)` 取会随新增开关静默取错——必须按类名定位。
+ */
+function modelsSyncToggle(wrapper: VueWrapper) {
+  const toggle = wrapper.findComponent({ name: 'MyToggle' }).exists()
+    ? wrapper.findAllComponents({ name: 'MyToggle' }).find((item) => item.classes('models-sync-toggle'))
+    : undefined
+  expect(toggle).toBeDefined()
+  return toggle!
+}
 
 describe('RemoteControlPanel 模型配置同步', () => {
   it('远程未开启时不渲染同步区块', async () => {
@@ -132,12 +152,7 @@ describe('RemoteControlPanel 模型配置同步', () => {
 
   it('开启同步走一次性确认框，确认后才落盘', async () => {
     const wrapper = await mountReady(snapshot())
-    const toggles = wrapper.findAllComponents({ name: 'MyToggle' })
-    const syncToggle = toggles.at(-1)
-    // at(-1) 的类型是「可能不存在」，先断言存在再取 vm：非空断言加在 .vm 上
-    // 挡不住「syncToggle 本身是 undefined」这一步
-    expect(syncToggle).toBeDefined()
-    await syncToggle!.vm.$emit('update:modelValue', true)
+    await modelsSyncToggle(wrapper).vm.$emit('update:modelValue', true)
     await flushPromises()
     expect(overlayMocks.confirmDialog).toHaveBeenCalledTimes(1)
     // 确认文案必须点明「含 API Key」与「密钥丢失不可恢复」两个代价
@@ -151,8 +166,7 @@ describe('RemoteControlPanel 模型配置同步', () => {
   it('取消开启确认时不落盘', async () => {
     overlayMocks.confirmDialog.mockResolvedValue(false)
     const wrapper = await mountReady(snapshot())
-    const toggles = wrapper.findAllComponents({ name: 'MyToggle' })
-    await toggles.at(-1)!.vm.$emit('update:modelValue', true)
+    await modelsSyncToggle(wrapper).vm.$emit('update:modelValue', true)
     await flushPromises()
     expect(overlayMocks.confirmDialog).toHaveBeenCalledTimes(1)
     expect(commands.remoteSetModelsSyncEnabled).not.toHaveBeenCalled()
@@ -161,8 +175,7 @@ describe('RemoteControlPanel 模型配置同步', () => {
 
   it('关闭同步不需要确认框（收紧权限不该设门槛）', async () => {
     const wrapper = await mountReady(snapshot({ modelsSyncEnabled: true }))
-    const toggles = wrapper.findAllComponents({ name: 'MyToggle' })
-    await toggles.at(-1)!.vm.$emit('update:modelValue', false)
+    await modelsSyncToggle(wrapper).vm.$emit('update:modelValue', false)
     await flushPromises()
     expect(overlayMocks.confirmDialog).not.toHaveBeenCalled()
     expect(commands.remoteSetModelsSyncEnabled).toHaveBeenCalledWith(false)

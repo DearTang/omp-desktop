@@ -64,6 +64,14 @@ pub struct RemoteConfig {
     /// 不回显它，只回显「设没设」。丢了它桶内密文永久解不开。
     #[serde(default)]
     pub models_sync_key: String,
+    /// 是否启用会话同步。与模型同步独立：会话内容更私密，
+    /// 不该因为「开了模型同步」被动地上传全部对话。
+    #[serde(default)]
+    pub session_sync_enabled: bool,
+    /// 会话同步的加密口令。与 `models_sync_key` 分开，
+    /// 两组数据各自一套密钥，泄露一组不影响另一组。
+    #[serde(default)]
+    pub session_sync_key: String,
 }
 
 /// room_ttl_days 的默认档。单独成函数是给 serde(default) 用。
@@ -112,6 +120,8 @@ impl Default for RemoteConfig {
             enroll_id: String::new(),
             models_sync_enabled: false,
             models_sync_key: String::new(),
+            session_sync_enabled: false,
+            session_sync_key: String::new(),
         }
     }
 }
@@ -207,6 +217,10 @@ pub struct RemoteConfigPublic {
     /// 同步密钥设了没有。**不回显密钥本身**——与 device_key 同理，
     /// 界面只需要「已设置 / 未设置」这个结论。
     pub models_sync_key_set: bool,
+    /// 是否启用会话同步。UI 开关的双向值。
+    pub session_sync_enabled: bool,
+    /// 会话同步密钥设了没有。与模型同步同款：不回显密钥本身。
+    pub session_sync_key_set: bool,
 }
 
 impl RemoteConfig {
@@ -243,6 +257,8 @@ impl RemoteConfig {
             enroll_id: self.enroll_id.clone(),
             models_sync_enabled: self.models_sync_enabled,
             models_sync_key_set: !self.models_sync_key.trim().is_empty(),
+            session_sync_enabled: self.session_sync_enabled,
+            session_sync_key_set: !self.session_sync_key.trim().is_empty(),
         }
     }
 

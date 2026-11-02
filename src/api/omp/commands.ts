@@ -79,6 +79,9 @@ import type {
   RemoteCodeMode,
   RemoteSnapshot,
   RemoteTab,
+  SessionPackMeta,
+  SessionPullReport,
+  SessionPushReport,
   UsageStats,
   WindowsTerminalFont,
   WorkflowActorRuntimeOptions,
@@ -1214,6 +1217,17 @@ export function gitDiscard(cwd: string | undefined, paths: string[], untracked: 
   return invokeCommand<GitCommandOutput>('git_discard', { cwd: cwd || null, paths, untracked })
 }
 
+/**
+ * 仓库远端地址（`remote.origin.url`），已规整成可跨平台比对的形态：
+ * 去 `.git`、去尾斜杠、`git@host:path` 与 `https://host/path` 统一成 `host/path`。
+ *
+ * 会话同步用它做项目身份：同一仓库在两台机器上必然算出同一个值，
+ * 而绝对路径（`F:\x` 与 `/home/x`）一定不同。非 git 仓库返回空串。
+ */
+export function gitRemoteUrl(cwd?: string): Promise<string> {
+  return invokeCommand<string>('git_remote_url', { cwd: cwd || null })
+}
+
 /** 单文件 unified diff。section 决定比哪一侧：staged / unstaged / untracked / branch */
 export function gitDiff(cwd: string | undefined, path: string, section: string): Promise<GitDiffResult> {
   return invokeCommand<GitDiffResult>('git_diff', { cwd: cwd || null, path, section })
@@ -1723,4 +1737,58 @@ export function remoteModelsPull(): Promise<ModelsPullReport> {
  */
 export function remoteModelsPush(baseRevision: number, force: boolean): Promise<ModelsPushReport> {
   return invokeCommand<ModelsPushReport>('remote_models_push', { baseRevision, force })
+}
+
+/* ---------- 会话包同步 ---------- */
+
+/** 开/关会话同步。默认关：打开后会话归档（加密）才会推到中转服务。 */
+export function remoteSetSessionSyncEnabled(enabled: boolean): Promise<RemoteSnapshot> {
+  return invokeCommand<RemoteSnapshot>('remote_set_session_sync_enabled', { enabled })
+}
+
+/** 设置会话同步口令。空串 = 清除，清除后推送/拉取都会拒绝执行。 */
+export function remoteSetSessionSyncKey(key: string): Promise<RemoteSnapshot> {
+  return invokeCommand<RemoteSnapshot>('remote_set_session_sync_key', { key })
+}
+
+/** 列出本组已同步的会话包（只有索引，不含内容）。 */
+export function remoteSessionList(): Promise<SessionPackMeta[]> {
+  return invokeCommand<SessionPackMeta[]>('remote_session_list')
+}
+
+/**
+ * 打包一个本机会话并推送到远端。
+ *
+ * `sessionFile` 是 `listSessions` 给出的绝对路径；`projectKey` 由调用方
+ * 用 `gitRemoteUrl` 算好后传入（非 git 项目退化为项目目录名）。
+ */
+export function remoteSessionPush(options: {
+  sessionFile: string
+  projectKey: string
+  projectName: string
+  cwd: string
+  title: string
+}): Promise<SessionPushReport> {
+  return invokeCommand<SessionPushReport>('remote_session_push', {
+    sessionFile: options.sessionFile,
+    projectKey: options.projectKey,
+    projectName: options.projectName,
+    cwd: options.cwd,
+    title: options.title,
+  })
+}
+
+/**
+ * 拉取一个会话包并落地到 `cwd`。
+ *
+ * 落地由 `omp session unpack` 完成：重写会话头 cwd、搬运 artifacts 与
+ * 图片 blob、追加迁移说明，因此历史里的旧绝对路径由引擎负责解释。
+ */
+export function remoteSessionPull(sessionId: string, cwd: string): Promise<SessionPullReport> {
+  return invokeCommand<SessionPullReport>('remote_session_pull', { sessionId, cwd })
+}
+
+/** 查询哪些会话正被运行中的 omp 持有（自动同步据此跳过正在写的会话）。 */
+export function sessionLeaseProbe(sessionIds: string[]): Promise<string[]> {
+  return invokeCommand<string[]>('session_lease_probe', { sessionIds })
 }

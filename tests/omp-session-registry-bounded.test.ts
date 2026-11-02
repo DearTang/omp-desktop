@@ -12,10 +12,16 @@ import {
   disposeAllSessions,
   getSession,
   liveSessionLimit,
+  liveSessionLimitArmed,
   registerSession,
   sessionRegistryCounts,
   setUiCarrierPreferred,
 } from '@/services/omp/session-registry'
+import {
+  appWorkingSetBytes,
+  recordAppWorkingSetBytes,
+  resetAppWorkingSetBytesForTest,
+} from '@/services/omp/memory-pressure'
 
 interface FakeSession {
   session: OmpSession
@@ -59,6 +65,7 @@ function fakeSession(tabId: string, text: string): FakeSession {
 
 afterEach(() => {
   disposeAllSessions()
+  resetAppWorkingSetBytesForTest()
   setActivePinia(createPinia())
 })
 
@@ -171,5 +178,66 @@ describe('存活会话上限可配（设置 → 会话管理，默认 4）', () 
   it('取不到设置 store 时回落默认值（早于 app.use(pinia) 的调用）', () => {
     setActivePinia(null as unknown as ReturnType<typeof createPinia>)
     expect(liveSessionLimit()).toBe(MAX_LIVE_SESSIONS)
+  })
+})
+
+describe('内存闸门：总占用超过阈值才启用存活上限（默认 5 GB）', () => {
+  it('默认阈值 5 GB；无读数时保守按「已超阈值」处理', () => {
+    setActivePinia(createPinia())
+    expect(useOmpSettingsStore().liveSessionMemoryThresholdGb).toBe(5)
+    expect(appWorkingSetBytes()).toBeNull()
+    expect(liveSessionLimitArmed()).toBe(true)
+  })
+
+  it('读数低于阈值：会话数超上限也不回收', () => {
+    setActivePinia(createPinia())
+    recordAppWorkingSetBytes(3 * 1024 ** 3)
+    const sessions = Array.from({ length: 9 }, (_, index) => fakeSession(`gate-off-${index}`, `会话 ${index}`))
+    for (const item of sessions) registerSession(item.session)
+
+    expect(sessionRegistryCounts().live).toBe(9)
+    for (const item of sessions) expect(item.dispose).not.toHaveBeenCalled()
+  })
+
+  it('读数超过阈值：按上限回收最旧的空闲会话', () => {
+    setActivePinia(createPinia())
+    recordAppWorkingSetBytes(6 * 1024 ** 3)
+    const sessions = Array.from({ length: 9 }, (_, index) => fakeSession(`gate-on-${index}`, `会话 ${index}`))
+    for (const item of sessions) registerSession(item.session)
+
+    expect(sessionRegistryCounts().live).toBe(MAX_LIVE_SESSIONS)
+    expect(sessions[0].dispose).toHaveBeenCalledTimes(1)
+    // 记录没丢：被回收的会话仍可回看
+    expect(getSession('gate-on-0')?.state.messages[0]?.text).toBe('会话 0')
+  })
+
+  it('阈值调整即时生效：调低到读数以下即恢复回收，调高则闭嘴', () => {
+    setActivePinia(createPinia())
+    const settings = useOmpSettingsStore()
+    recordAppWorkingSetBytes(3 * 1024 ** 3)
+    for (let index = 0; index < 6; index += 1) {
+      registerSession(fakeSession(`gate-tune-${index}`, `会话 ${index}`).session)
+    }
+    expect(sessionRegistryCounts().live).toBe(6)
+
+    settings.liveSessionMemoryThresholdGb = 1
+    registerSession(fakeSession('gate-tune-trigger', '触发收敛').session)
+    expect(sessionRegistryCounts().live).toBeLessThanOrEqual(MAX_LIVE_SESSIONS)
+  })
+
+  it('阈值越界按上下界钳制，非法值按「已超阈值」处理', () => {
+    setActivePinia(createPinia())
+    const settings = useOmpSettingsStore()
+    recordAppWorkingSetBytes(2 * 1024 ** 3)
+
+    // 下界 1 GB：2 GB 读数已超阈值 → 启用上限
+    settings.liveSessionMemoryThresholdGb = 0.1
+    expect(liveSessionLimitArmed()).toBe(true)
+    // 上界 32 GB：2 GB 读数未超 → 不启用
+    settings.liveSessionMemoryThresholdGb = 1000
+    expect(liveSessionLimitArmed()).toBe(false)
+    // 非法值回落保守行为
+    settings.liveSessionMemoryThresholdGb = Number.NaN
+    expect(liveSessionLimitArmed()).toBe(true)
   })
 })

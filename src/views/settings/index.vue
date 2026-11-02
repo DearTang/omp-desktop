@@ -30,7 +30,11 @@ import {
   LOG_RETENTION_CHOICES,
   type ThinkingLevel,
 } from '@/stores/modules/omp-settings'
-import { MAX_LIVE_SESSIONS_MIN } from '@/services/omp/session-registry'
+import {
+  LIVE_SESSION_MEMORY_THRESHOLD_MAX_GB,
+  LIVE_SESSION_MEMORY_THRESHOLD_MIN_GB,
+  MAX_LIVE_SESSIONS_MIN,
+} from '@/services/omp/session-registry'
 import { CHAT_MODE_META, CHAT_MODES, normalizeChatMode, type OmpChatMode } from '@/config/ompPrompts'
 import {
   OMP_OUTPUT_LANGUAGES,
@@ -1163,6 +1167,23 @@ function backToWorkbench() {
             </div>
           </div>
           <p class="block-hint">{{ t('omp.maxLiveSessionsHint') }}</p>
+
+          <!-- 内存闸门：整树占用超过该值才启用上面的存活上限，低于阈值不因会话数回收 -->
+          <div class="field-row">
+            <span class="field-label">{{ t('omp.maxLiveSessionsMemoryLabel') }}</span>
+            <div class="field-control">
+              <MySlider
+                v-model="settings.liveSessionMemoryThresholdGb"
+                :min="LIVE_SESSION_MEMORY_THRESHOLD_MIN_GB"
+                :max="LIVE_SESSION_MEMORY_THRESHOLD_MAX_GB"
+                :step="1"
+                :unit="t('omp.unitGb')"
+                :aria-label="t('omp.maxLiveSessionsMemoryLabel')"
+                class="slider-control"
+              />
+            </div>
+          </div>
+          <p class="block-hint">{{ t('omp.maxLiveSessionsMemoryHint') }}</p>
 
           <!-- 会话级 worktree：新建会话先建 wt 时间戳分支与独立工作树，原检出目录不动 -->
           <div class="field-row">

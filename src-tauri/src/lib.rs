@@ -41,9 +41,11 @@ mod remote;
 mod session_inject;
 mod session_process;
 mod session_plan;
+mod session_sync;
 mod sessions;
 mod skill_catalog;
 mod skill_security;
+mod sync_crypto;
 pub mod system;
 mod transcript_output;
 mod tray;
@@ -477,6 +479,13 @@ pub fn run() {
                 remote::remote_set_models_sync_key,
                 remote::remote_models_pull,
                 remote::remote_models_push,
+                remote::remote_set_session_sync_enabled,
+                remote::remote_set_session_sync_key,
+                remote::remote_session_list,
+                remote::remote_session_push,
+                remote::remote_session_pull,
+                remote::session_lease_probe,
+                git::git_remote_url,
                 show_main_window,
                 notify_sound::play_done_sound,
                 app_restart,

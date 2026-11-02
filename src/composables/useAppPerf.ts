@@ -32,6 +32,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { appPerfSnapshot } from '@/api/omp/commands'
 import type { AppPerfSnapshot } from '@/api/omp/types'
+import { recordAppWorkingSetBytes } from '@/services/omp/memory-pressure'
 import { formatFileSize } from '@/utils/format'
 
 /** 采样间隔（毫秒） */
@@ -61,6 +62,9 @@ async function poll(): Promise<void> {
   try {
     const next = await appPerfSnapshot()
     snapshot.value = next
+    // 会话回收的内存闸门读这份读数：平台不支持时写 null（「无证据」），
+    // 采样失败则保留上一拍——与页脚「失败不清空」的口径一致。
+    recordAppWorkingSetBytes(next.available ? next.workingSetBytes : null)
     failures = 0
     // 平台不支持是终态：继续每 5 秒打一次 IPC 永远不会有数据，纯空转。
     // 但单次 false 不足以定性——采样任务异常也会走到这里（后端已改回 Err，

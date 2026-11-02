@@ -98,4 +98,8 @@ if (!isAuxiliaryWindow) {
   void import('@/services/omp/remote-session')
     .then(({ startRemoteSessionRequests }) => startRemoteSessionRequests())
     .catch((error: unknown) => logWarn('remote', '远程会话请求订阅启动失败', { message: String(error) }))
+  // 会话同步的自动循环：默认关，用户开开关后由设置面板重启它
+  void import('@/services/omp/session-sync')
+    .then(({ startSessionSyncLoop }) => startSessionSyncLoop())
+    .catch((error: unknown) => logWarn('sync', '会话自动同步启动失败', { message: String(error) }))
 }

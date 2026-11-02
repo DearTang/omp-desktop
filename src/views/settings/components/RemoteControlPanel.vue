@@ -13,7 +13,7 @@
  *
  * 状态与词条对齐 ZCode「移动端远程控制」的六态，见 i18n 的 `omp.remote.*`。
  */
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref } from 'vue'
 import QRCode from 'qrcode'
 import { useLocale } from '@/composables/useLocale'
 import { MyButton, MyIcon, MyIconButton, MyToggle, confirmDialog, notify, toast } from '@/components/MyUI'
@@ -27,14 +27,23 @@ import {
   remoteSetModelsSyncKey,
   remoteModelsPull,
   remoteModelsPush,
+  remoteSetSessionSyncEnabled,
+  remoteSetSessionSyncKey,
   remoteSnapshot,
   remoteUpdateConfig,
 } from '@/api/omp/commands'
 import type { RemoteCodeMode, RemotePhase, RemoteSnapshot } from '@/api/omp/types'
 import { conflictOf, pullModels, pushModels } from '@/services/omp/model-sync'
+import { useOmpSessionSyncStore } from '@/stores/modules/omp-session-sync'
+import { startSessionSyncLoop, stopSessionSyncLoop } from '@/services/omp/session-sync'
 import { logError } from '@/services/logger'
 
 defineOptions({ name: 'RemoteControlPanel' })
+
+/** 会话同步弹窗按需加载：设置页本身就重，别把它的 chunk 再扩大。 */
+const SessionSyncDialog = defineAsyncComponent(
+  () => import('@/views/workbench/components/SessionSyncDialog.vue'),
+)
 
 const { t } = useLocale()
 
@@ -411,6 +420,77 @@ function formatSyncTime(at: number): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
+/* ---------- 会话同步 ---------- */
+
+const sessionSyncTool = useOmpSessionSyncStore()
+const sessionKeyDraft = ref('')
+const sessionKeyVisible = ref(false)
+/** 自动间隔的本地草稿。失焦即存，最小 5 分钟（服务层也钳了下限）。 */
+const autoIntervalDraft = ref(sessionSyncTool.autoIntervalMinutes)
+
+const sessionSyncEnabled = computed(() => snapshot.value?.config.sessionSyncEnabled ?? false)
+const sessionSyncKeySet = computed(() => snapshot.value?.config.sessionSyncKeySet ?? false)
+
+/**
+ * 开启会话同步的一次性确认。
+ *
+ * 必须弹：这个开关会把**会话内容**（含你的全部对话与工具输出，加密后）
+ * 推送到中转服务。它比模型配置更私密，静默开启等于替用户做了一个
+ * 他不知道的安全决策。
+ */
+async function confirmEnableSessionSync(): Promise<void> {
+  const confirmed = await confirmDialog({
+    title: t('omp.sessionSyncEnableTitle'),
+    message: t('omp.sessionSyncEnableConfirm'),
+    type: 'warning',
+  })
+  if (!confirmed) return
+  await run(() => remoteSetSessionSyncEnabled(true), 'omp.sessionSyncEnabledToast')
+}
+
+function toggleSessionSync(enabled: boolean): void {
+  if (enabled) {
+    void confirmEnableSessionSync()
+    return
+  }
+  void run(() => remoteSetSessionSyncEnabled(false))
+}
+
+/** 会话同步密钥失焦即存。留空 = 保持原值。 */
+function saveSessionKey(): void {
+  const key = sessionKeyDraft.value.trim()
+  if (!key) {
+    sessionKeyDraft.value = ''
+    return
+  }
+  void run(() => remoteSetSessionSyncKey(key), 'omp.sessionSyncKeySaved').then(() => {
+    sessionKeyDraft.value = ''
+  })
+}
+
+/** 自动同步开关：开启即拉起循环，关闭即停。 */
+function toggleSessionAuto(enabled: boolean | string | number): void {
+  const next = enabled === true
+  sessionSyncTool.autoEnabled = next
+  if (next) startSessionSyncLoop()
+  else stopSessionSyncLoop()
+}
+
+/** 间隔失焦保存。下限 5 分钟由服务层兜住，这里同步钳一次以便界面回显正确值。 */
+function saveAutoInterval(): void {
+  const raw = Number(autoIntervalDraft.value)
+  const next = Number.isFinite(raw) ? Math.max(5, Math.round(raw)) : 15
+  autoIntervalDraft.value = next
+  sessionSyncTool.autoIntervalMinutes = next
+  if (sessionSyncTool.autoEnabled) startSessionSyncLoop()
+}
+
+/** 打开同步弹窗（与侧栏右键同一个组件，这里不带预选项目）。 */
+const syncDialogOpen = ref(false)
+function openSyncDialog(): void {
+  syncDialogOpen.value = true
+}
+
 function copyLink(): void {
   const url = link.value?.url
   if (!url) return
@@ -622,6 +702,7 @@ onUnmounted(() => {
         </span>
         <div class="field-control">
           <MyToggle
+            class="models-sync-toggle"
             :model-value="modelsSyncEnabled"
             :disabled="busy"
             @update:model-value="(value) => toggleModelsSync(value === true)"
@@ -684,6 +765,100 @@ onUnmounted(() => {
       </template>
     </section>
 
+    <!-- 会话同步：把会话归档推到远端，供另一台电脑拉取。默认关 -->
+    <section v-if="snapshot?.config.enabled" class="settings-block">
+      <h3 class="block-title">{{ t('omp.sessionSyncSettingsTitle') }}</h3>
+
+      <div class="field-row">
+        <span class="field-label">
+          {{ t('omp.sessionSyncEnabled') }}
+          <el-tooltip :content="t('omp.sessionSyncHint')" placement="top">
+            <MyIconButton name="Guide" :label="t('omp.remoteHintLabel')" :box-size="20" :size="13" />
+          </el-tooltip>
+        </span>
+        <div class="field-control">
+          <MyToggle
+            :model-value="sessionSyncEnabled"
+            :disabled="busy"
+            @update:model-value="(value) => toggleSessionSync(value === true)"
+          />
+        </div>
+      </div>
+
+      <template v-if="sessionSyncEnabled">
+        <!-- 会话同步密钥：与模型同步分开，两组数据各自一套密钥 -->
+        <div class="field-row">
+          <span class="field-label">
+            {{ t('omp.sessionSyncKey') }}
+            <el-tooltip :content="t('omp.sessionSyncKeyHint')" placement="top">
+              <MyIconButton name="Guide" :label="t('omp.remoteHintLabel')" :box-size="20" :size="13" />
+            </el-tooltip>
+          </span>
+          <div class="field-control">
+            <el-input
+              v-model="sessionKeyDraft"
+              class="url-input sync-key-input"
+              :type="sessionKeyVisible ? 'text' : 'password'"
+              :placeholder="
+                sessionSyncKeySet ? t('omp.sessionSyncKeySet') : t('omp.sessionSyncKeyPlaceholder')
+              "
+              @blur="saveSessionKey"
+              @keyup.enter="saveSessionKey"
+            >
+              <template #suffix>
+                <MyIconButton
+                  :name="sessionKeyVisible ? 'Hide' : 'View'"
+                  :label="sessionKeyVisible ? t('omp.remoteSecretHide') : t('omp.remoteSecretShow')"
+                  :active="sessionKeyVisible"
+                  :box-size="22"
+                  :size="14"
+                  @click="sessionKeyVisible = !sessionKeyVisible"
+                />
+              </template>
+            </el-input>
+          </div>
+        </div>
+
+        <!-- 自动同步：按间隔扫描参与同步的项目，把不在运行的会话推上去 -->
+        <div class="field-row">
+          <span class="field-label">
+            {{ t('omp.sessionSyncAuto') }}
+            <el-tooltip :content="t('omp.sessionSyncAutoHint')" placement="top">
+              <MyIconButton name="Guide" :label="t('omp.remoteHintLabel')" :box-size="20" :size="13" />
+            </el-tooltip>
+          </span>
+          <div class="field-control">
+            <MyToggle
+              :model-value="sessionSyncTool.autoEnabled"
+              :disabled="busy"
+              @update:model-value="toggleSessionAuto"
+            />
+            <el-input
+              v-model.number="autoIntervalDraft"
+              class="interval-input"
+              type="number"
+              :min="5"
+              :disabled="!sessionSyncTool.autoEnabled"
+              @blur="saveAutoInterval"
+            />
+            <span class="enroll-state">{{ t('omp.sessionSyncMinutes') }}</span>
+          </div>
+        </div>
+
+        <div class="field-row">
+          <span class="field-label">{{ t('omp.sessionSyncAction') }}</span>
+          <div class="field-control">
+            <MyButton size="small" variant="secondary" outline :disabled="busy" @click="openSyncDialog">
+              <MyIcon name="Upload" />
+              <span>{{ t('omp.sessionSyncOpen') }}</span>
+            </MyButton>
+          </div>
+        </div>
+
+        <p class="block-hint">{{ t('omp.sessionSyncNote') }}</p>
+      </template>
+    </section>
+
     <section v-if="snapshot?.config.enabled" class="settings-block">
       <div class="status-row">
         <span class="status-dot" :class="phase" />
@@ -724,6 +899,9 @@ onUnmounted(() => {
         <p class="block-hint">{{ t('omp.remoteLinkPending') }}</p>
       </div>
     </section>
+
+    <!-- 会话同步面板：与侧栏右键「同步到远程」打开的是同一个组件 -->
+    <SessionSyncDialog v-if="syncDialogOpen" v-model="syncDialogOpen" />
   </div>
 </template>
 

@@ -2394,3 +2394,372 @@ describe('按注册码分桶', () => {
     }
   })
 })
+
+/* ---------------- 会话包同步 ---------------- */
+
+/**
+ * 会话包与模型配置共用「按注册码分桶」这套隔离，但内容形态完全不同：
+ * 模型配置是每桶一份小 JSON，会话包是每桶 N 份、每份可达几十 MiB 的二进制。
+ * 因此这组用例除了往返，还要钉住三点：分片顺序、路径穿越、跨桶越权。
+ */
+
+/** 造一个「看起来像密文」的载荷：base64 字符集内的可复现字符串。 */
+function fakeCipher(bytes) {
+  const base = 'QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ejAxMjM0NTY3ODk='
+  let out = ''
+  while (out.length < bytes) out += base
+  return out.slice(0, bytes)
+}
+
+/** 把一份密文按 relay 的口径切成分片帧。 */
+function packFrames({ sessionId, payload, projectKey = 'github.com/x/y', bytes = 10, sha256 = 'a'.repeat(64) }) {
+  const chunkChars = 300
+  const total = Math.max(1, Math.ceil(payload.length / chunkChars))
+  const frames = []
+  for (let index = 0; index < total; index += 1) {
+    frames.push({
+      t: 'session_push',
+      session_id: sessionId,
+      project_key: projectKey,
+      project_name: 'y',
+      cwd: 'F:/y',
+      title: '测试会话',
+      bytes,
+      sha256,
+      payload_bytes: payload.length,
+      index,
+      total,
+      chunk: payload.slice(index * chunkChars, (index + 1) * chunkChars),
+    })
+  }
+  return { frames, total }
+}
+
+test('会话包分片推送后能原样取回：顺序与内容都逐字节一致', async () => {
+  const dir = join(tmpdir(), `omp-relay-sess-roundtrip-${process.pid}`)
+  mkdirSync(dir, { recursive: true })
+  const port = PORT + 44
+  const instance = await startRelay(port, {
+    CONNECT_PER_MIN: '5000',
+    ENROLL_ATTEMPT_PER_MIN: '5000',
+    MAX_DEVICES: '500',
+    SESSION_PUSH_PER_MIN: '5000',
+    SESSION_STORE_DIR: join(dir, 'packs'),
+    DEVICES_FILE: join(dir, 'devices.json'),
+    ENROLL_KEYS_FILE: join(dir, 'keys.json'),
+  })
+  try {
+    const device = await connectDevice({ port })
+    const payload = fakeCipher(5000)
+    const { frames, total } = packFrames({ sessionId: 'sess-roundtrip', payload })
+    assert.ok(total > 1, '本用例需要多片才有意义')
+    for (const frame of frames) device.send(frame)
+    const pushed = await device.wait((f) => f.t === 'session_pushed' || f.t === 'error')
+    assert.equal(pushed.t, 'session_pushed', `推送应成功：${JSON.stringify(pushed)}`)
+    assert.equal(pushed.session_id, 'sess-roundtrip')
+    assert.equal(pushed.revision, 1)
+
+    // 清单里能看到它
+    device.send({ t: 'session_list' })
+    const index = await device.wait((f) => f.t === 'session_index')
+    const entry = index.items.find((item) => item.sessionId === 'sess-roundtrip')
+    assert.ok(entry, `清单里应有该会话：${JSON.stringify(index.items)}`)
+    assert.equal(entry.projectKey, 'github.com/x/y')
+    assert.equal(entry.title, '测试会话')
+
+    // 逐片取回：顺序必须按 index 递增，拼起来与推送的完全一致。
+    // 注意：下载侧的片大小由 relay 决定（1.4M 字符/片），与上传时的片数
+    // 无关——这里只钉「按序、无缺、拼回一致」。
+    device.send({ t: 'session_fetch', session_id: 'sess-roundtrip' })
+    const chunks = []
+    let done = null
+    for (let i = 0; i < total + 1; i += 1) {
+      const frame = await device.wait((f) => f.t === 'session_chunk' || f.t === 'session_done')
+      if (frame.t === 'session_done') {
+        done = frame
+        break
+      }
+      chunks.push(frame)
+    }
+    assert.ok(done, '必须收到 session_done')
+    assert.equal(done.sha256, 'a'.repeat(64))
+    assert.ok(chunks.length >= 1)
+    chunks.forEach((frame, i) => assert.equal(frame.index, i, '分片必须按序到达'))
+    assert.equal(chunks.map((frame) => frame.chunk).join(''), payload, '拼回的密文必须逐字节一致')
+  } finally {
+    instance.proc.killRelay()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('会话包按注册码分桶：另一把码下的设备看不到也取不到', async () => {
+  const dir = join(tmpdir(), `omp-relay-sess-bucket-${process.pid}`)
+  mkdirSync(dir, { recursive: true })
+  const port = PORT + 45
+  const keysFile = join(dir, 'keys.json')
+  // 预置两把码：同一 relay 上两组设备互不可见
+  const table = new EnrollKeyTable(keysFile, () => {})
+  const codeA = table.create({ label: 'a', maxDevices: 10 })
+  const codeB = table.create({ label: 'b', maxDevices: 10 })
+  const instance = await startRelay(port, {
+    CONNECT_PER_MIN: '5000',
+    ENROLL_ATTEMPT_PER_MIN: '5000',
+    MAX_DEVICES: '500',
+    SESSION_PUSH_PER_MIN: '5000',
+    SESSION_STORE_DIR: join(dir, 'packs'),
+    DEVICES_FILE: join(dir, 'devices.json'),
+    ENROLL_KEYS_FILE: keysFile,
+  })
+  try {
+    const a = await connect(port)
+    await a.open()
+    a.send({ t: 'hello', device_id: 'dev-code-a', protocol: 2, enroll: codeA.secret, enroll_id: codeA.id, meta: 'test' })
+    await a.wait((f) => f.t === 'hello_ok')
+
+    const b = await connect(port)
+    await b.open()
+    b.send({ t: 'hello', device_id: 'dev-code-b', protocol: 2, enroll: codeB.secret, enroll_id: codeB.id, meta: 'test' })
+    await b.wait((f) => f.t === 'hello_ok')
+
+    const payload = fakeCipher(600)
+    const { frames } = packFrames({ sessionId: 'sess-secret', payload })
+    for (const frame of frames) a.send(frame)
+    const pushed = await a.wait((f) => f.t === 'session_pushed' || f.t === 'error')
+    assert.equal(pushed.t, 'session_pushed', `推送应成功：${JSON.stringify(pushed)}`)
+
+    // B 组设备：清单为空，取也取不到
+    b.send({ t: 'session_list' })
+    const index = await b.wait((f) => f.t === 'session_index')
+    assert.equal(index.items.length, 0, '另一组不该看到这个会话包')
+
+    b.send({ t: 'session_fetch', session_id: 'sess-secret' })
+    const error = await b.wait((f) => f.t === 'error' || f.t === 'session_chunk')
+    assert.equal(error.t, 'error', `跨组取包必须被拒：${JSON.stringify(error)}`)
+    assert.equal(error.code, 'no_session_pack')
+  } finally {
+    instance.proc.killRelay()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('会话 id 带路径穿越字符时被拒，不会写出存储目录', async () => {
+  const dir = join(tmpdir(), `omp-relay-sess-traversal-${process.pid}`)
+  mkdirSync(dir, { recursive: true })
+  const port = PORT + 46
+  const instance = await startRelay(port, {
+    CONNECT_PER_MIN: '5000',
+    ENROLL_ATTEMPT_PER_MIN: '5000',
+    MAX_DEVICES: '500',
+    SESSION_PUSH_PER_MIN: '5000',
+    SESSION_STORE_DIR: join(dir, 'packs'),
+    DEVICES_FILE: join(dir, 'devices.json'),
+    ENROLL_KEYS_FILE: join(dir, 'keys.json'),
+  })
+  try {
+    const device = await connectDevice({ port })
+    for (const evil of ['../../etc/passwd', 'a/b', '..', '', 'x'.repeat(129)]) {
+      device.send({
+        t: 'session_push',
+        session_id: evil,
+        project_key: 'p',
+        project_name: 'P',
+        cwd: '',
+        title: '',
+        bytes: 1,
+        sha256: 'a',
+        payload_bytes: 4,
+        index: 0,
+        total: 1,
+        chunk: 'QUJD',
+      })
+      const reply = await device.wait((f) => f.t === 'error' || f.t === 'session_pushed')
+      assert.equal(reply.t, 'error', `非法 id 必须被拒：${JSON.stringify(evil)} → ${JSON.stringify(reply)}`)
+      assert.equal(reply.code, 'bad_session_id')
+    }
+  } finally {
+    instance.proc.killRelay()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('会话包超出单包上限时被拒，不落盘', async () => {
+  const dir = join(tmpdir(), `omp-relay-sess-oversize-${process.pid}`)
+  mkdirSync(dir, { recursive: true })
+  const port = PORT + 47
+  const instance = await startRelay(port, {
+    CONNECT_PER_MIN: '5000',
+    ENROLL_ATTEMPT_PER_MIN: '5000',
+    MAX_DEVICES: '500',
+    SESSION_PUSH_PER_MIN: '5000',
+    SESSION_STORE_DIR: join(dir, 'packs'),
+    DEVICES_FILE: join(dir, 'devices.json'),
+    ENROLL_KEYS_FILE: join(dir, 'keys.json'),
+  })
+  try {
+    const device = await connectDevice({ port })
+    device.send({
+      t: 'session_push',
+      session_id: 'sess-huge',
+      project_key: 'p',
+      project_name: 'P',
+      cwd: '',
+      title: '',
+      // 超过 64 MiB 上限
+      bytes: 64 * 1024 * 1024 + 1,
+      sha256: 'a',
+      payload_bytes: 4,
+      index: 0,
+      total: 1,
+      chunk: 'QUJD',
+    })
+    const reply = await device.wait((f) => f.t === 'error' || f.t === 'session_pushed')
+    assert.equal(reply.t, 'error')
+    assert.equal(reply.code, 'pack_too_large')
+
+    device.send({ t: 'session_list' })
+    const index = await device.wait((f) => f.t === 'session_index')
+    assert.equal(index.items.length, 0, '被拒的包不该出现在清单里')
+  } finally {
+    instance.proc.killRelay()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('relay 重启后存量会话包仍可见：索引桶名以 body 为准', async () => {
+  const dir = join(tmpdir(), `omp-relay-sess-restart-${process.pid}`)
+  mkdirSync(dir, { recursive: true })
+  const env = {
+    CONNECT_PER_MIN: '5000',
+    ENROLL_ATTEMPT_PER_MIN: '5000',
+    MAX_DEVICES: '500',
+    SESSION_PUSH_PER_MIN: '5000',
+    SESSION_STORE_DIR: join(dir, 'packs'),
+    DEVICES_FILE: join(dir, 'devices.json'),
+    ENROLL_KEYS_FILE: join(dir, 'keys.json'),
+  }
+  // 第一段：推一个包，正常落盘
+  const first = await startRelay(PORT + 48, env)
+  try {
+    const device = await connectDevice({ port: PORT + 48 })
+    const payload = fakeCipher(700)
+    const { frames } = packFrames({ sessionId: 'sess-restart', payload })
+    for (const frame of frames) device.send(frame)
+    const pushed = await device.wait((f) => f.t === 'session_pushed' || f.t === 'error')
+    assert.equal(pushed.t, 'session_pushed', `推送应成功：${JSON.stringify(pushed)}`)
+  } finally {
+    first.proc.killRelay()
+  }
+  // 第二段：同一存储目录重启。桶名是 `enroll:<id>`，含 Windows 文件名非法
+  // 字符 `:`，索引若按文件名（safeName 后 `enroll_<id>`）当桶名，运行时
+  // bucketOf 的 key 永远对不上——重启即全部存量包“消失”。
+  const second = await startRelay(PORT + 49, env)
+  try {
+    const device = await connectDevice({ port: PORT + 49 })
+    device.send({ t: 'session_list' })
+    const index = await device.wait((f) => f.t === 'session_index')
+    const entry = index.items.find((item) => item.sessionId === 'sess-restart')
+    assert.ok(entry, `重启后清单里应仍有该会话：${JSON.stringify(index.items)}`)
+
+    device.send({ t: 'session_fetch', session_id: 'sess-restart' })
+    const done = await device.wait((f) => f.t === 'session_done' || f.t === 'error')
+    assert.equal(done.t, 'session_done', `重启后应能取回：${JSON.stringify(done)}`)
+  } finally {
+    second.proc.killRelay()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('直调 SessionPackStore：密文声明超上限在第一片就拒，不攒内存', async () => {
+  const { SessionPackStore, SESSION_CIPHER_LIMIT } = await import('./session-store.mjs')
+  const dir = join(tmpdir(), `omp-relay-store-limit-${process.pid}`)
+  mkdirSync(dir, { recursive: true })
+  const store = new SessionPackStore(dir, () => {})
+  try {
+    // total=2 只发一片：没有上限校验时会 ok:true 并把分片留在内存等齐
+    const reply = store.pushChunk(
+      'enroll:x',
+      {
+        session_id: 's1',
+        project_key: 'p',
+        project_name: 'P',
+        cwd: '',
+        title: '',
+        bytes: 1,
+        sha256: 'a',
+        payload_bytes: SESSION_CIPHER_LIMIT + 1,
+        index: 0,
+        total: 2,
+        chunk: 'QUJD',
+      },
+      'dev',
+    )
+    assert.equal(reply.ok, false, `超限声明必须立即拒绝：${JSON.stringify(reply)}`)
+    assert.equal(reply.error, 'pack_too_large')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('直调 SessionPackStore：实收超过声明长度即作废这一轮', async () => {
+  const { SessionPackStore } = await import('./session-store.mjs')
+  const dir = join(tmpdir(), `omp-relay-store-overrun-${process.pid}`)
+  mkdirSync(dir, { recursive: true })
+  const store = new SessionPackStore(dir, () => {})
+  try {
+    const reply = store.pushChunk(
+      'enroll:x',
+      {
+        session_id: 's2',
+        project_key: 'p',
+        project_name: 'P',
+        cwd: '',
+        title: '',
+        bytes: 1,
+        sha256: 'a',
+        payload_bytes: 4,
+        index: 0,
+        total: 2,
+        chunk: 'QUJDREVGR0g=',
+      },
+      'dev',
+    )
+    assert.equal(reply.ok, false, `实收 12 字符超声明 4 必须作废：${JSON.stringify(reply)}`)
+    assert.equal(reply.error, 'payload_mismatch')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('直调 SessionPackStore：重启恢复后桶配额记账不丢', async () => {
+  const { SessionPackStore } = await import('./session-store.mjs')
+  const dir = join(tmpdir(), `omp-relay-store-quota-${process.pid}`)
+  mkdirSync(dir, { recursive: true })
+  const payload = fakeCipher(600)
+  const store = new SessionPackStore(dir, () => {})
+  try {
+    const reply = store.pushChunk(
+      'enroll:x',
+      {
+        session_id: 's3',
+        project_key: 'p',
+        project_name: 'P',
+        cwd: '',
+        title: '',
+        bytes: 1,
+        sha256: 'a',
+        payload_bytes: payload.length,
+        index: 0,
+        total: 1,
+        chunk: payload,
+      },
+      'dev',
+    )
+    assert.equal(reply.ok, true)
+    // 重启恢复：cipherBytes 若不还原，BUCKET_BYTES_LIMIT 只统计重启后的新包
+    const revived = new SessionPackStore(dir, () => {})
+    assert.equal(revived.list('enroll:x').length, 1, '重启后清单应可见')
+    assert.equal(revived.bucketBytes('enroll:x'), payload.length, '重启后配额记账应保留')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

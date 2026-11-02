@@ -13,15 +13,9 @@
 //!
 //! ## 算法
 //!
-//! - **KDF**：scrypt（N=2^15, r=8, p=1）把口令派生为 32 字节。
-//!   与 relay 侧 `enroll-keys.mjs` 的 `scryptSync` 同族同参数——两边对
-//!   「口令该用多慢的 KDF」有同一个答案，不会出现一侧能秒破、另一侧破不动。
-//! - **AEAD**：AES-256-GCM。自带认证 tag，密文被改一个字节就解不开，
-//!   因此「数据已损坏」与「密钥不对」都能被发现，不会把坏数据当合法配置写进
-//!   models.yml。
-//! - **格式**：`base64(salt(16) || nonce(12) || ciphertext+tag)`。
-//!   salt 与 nonce 每次随机，随密文一起存放——它们不需要保密，只需要唯一。
-//!   同一个口令推两次得到完全不同的密文，观察者无法判断「配置有没有变」。
+//! KDF / AEAD / 密文格式见 [`crate::sync_crypto`]：scrypt(N=2^15, r=8, p=1)
+//! 派生 32 字节 + AES-256-GCM，密文为 `base64(salt(16) || nonce(12) || 密文+tag)`。
+//! 会话同步（[`crate::session_sync`]）用同一套原语，两边口令互不相干。
 //!
 //! ## 为什么载荷走原始 YAML 子树而不是类型化结构
 //!
@@ -35,52 +29,11 @@
 //! 因此推送侧取 `read_root()` 的 `providers` 子树原样转 JSON，拉取侧解密后
 //! 转回 YAML 按 id 合并，全程不碰 `CustomProviderEntry`。
 
-use aes_gcm::aead::{generic_array::GenericArray, Aead, KeyInit};
-use aes_gcm::Aes256Gcm;
-use base64::Engine as _;
-use rand::RngCore;
 use serde_json::Value;
 use serde_yaml::Value as Yaml;
 
 use crate::models::{self, with_models_write};
-
-/// scrypt 参数。与 relay 的 `enroll-keys.mjs` 对齐（同族同参）。
-///
-/// N=2^15 是「一次派生约几十毫秒」的量级：同步不频繁，用户可以等；
-/// 再大一倍会让每次推送/拉取都被用户感知为卡顿。
-const SCRYPT_LOG_N: u8 = 15;
-const SCRYPT_R: u32 = 8;
-const SCRYPT_P: u32 = 1;
-
-const SALT_BYTES: usize = 16;
-const NONCE_BYTES: usize = 12;
-const KEY_BYTES: usize = 32;
-
-/// 密钥不匹配或数据损坏时给用户的统一文案。
-///
-/// 两种原因在界面上无法区分（GCM 认证失败同时覆盖「密钥错」与「被篡改」），
-/// 合成一句比拆成两句更诚实——拆开只会让用户猜该改哪一个。
-pub const DECRYPT_FAILED: &str = "同步密钥不匹配或数据已损坏";
-
-/// 口令 → 32 字节 AES 密钥。
-fn derive_key(passphrase: &str, salt: &[u8]) -> Result<[u8; KEY_BYTES], String> {
-    let params = scrypt::Params::new(SCRYPT_LOG_N, SCRYPT_R, SCRYPT_P, KEY_BYTES)
-        .map_err(|error| format!("scrypt 参数非法：{error}"))?;
-    let mut key = [0u8; KEY_BYTES];
-    scrypt::scrypt(passphrase.as_bytes(), salt, &params, &mut key)
-        .map_err(|error| format!("密钥派生失败：{error}"))?;
-    Ok(key)
-}
-
-fn b64_encode(bytes: &[u8]) -> String {
-    base64::engine::general_purpose::STANDARD.encode(bytes)
-}
-
-fn b64_decode(text: &str) -> Result<Vec<u8>, String> {
-    base64::engine::general_purpose::STANDARD
-        .decode(text.trim())
-        .map_err(|error| format!("配置内容不是合法 base64：{error}"))
-}
+use crate::sync_crypto::{decrypt_bytes, encrypt_bytes};
 
 /// YAML → JSON。跨格式只在这一个方向需要一个显式转换（推送时用）。
 fn to_json(node: &Yaml) -> Result<Value, String> {
@@ -105,39 +58,12 @@ pub fn encrypt_providers(root: &Yaml, passphrase: &str) -> Result<String, String
     // 那也是「共享配置的当前状态」，别的机器拉到空清单即可。
     let plain = serde_json::to_vec(&to_json(providers)?)
         .map_err(|error| format!("配置序列化失败：{error}"))?;
-
-    let mut salt = [0u8; SALT_BYTES];
-    rand::thread_rng().fill_bytes(&mut salt);
-    let mut nonce = [0u8; NONCE_BYTES];
-    rand::thread_rng().fill_bytes(&mut nonce);
-
-    let key = derive_key(passphrase, &salt)?;
-    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|error| format!("AES 密钥导入失败：{error}"))?;
-    let sealed = cipher
-        .encrypt(GenericArray::from_slice(&nonce), plain.as_ref())
-        .map_err(|_| "配置加密失败".to_string())?;
-
-    let mut out = Vec::with_capacity(SALT_BYTES + NONCE_BYTES + sealed.len());
-    out.extend_from_slice(&salt);
-    out.extend_from_slice(&nonce);
-    out.extend_from_slice(&sealed);
-    Ok(b64_encode(&out))
+    encrypt_bytes(&plain, passphrase)
 }
 
 /// 解密一段 base64 → `providers` 子树（YAML 值，可直接合并）。
 pub fn decrypt_providers(payload: &str, passphrase: &str) -> Result<Yaml, String> {
-    let raw = b64_decode(payload)?;
-    if raw.len() <= SALT_BYTES + NONCE_BYTES {
-        return Err(DECRYPT_FAILED.into());
-    }
-    let (salt, rest) = raw.split_at(SALT_BYTES);
-    let (nonce, sealed) = rest.split_at(NONCE_BYTES);
-
-    let key = derive_key(passphrase, salt)?;
-    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|error| format!("AES 密钥导入失败：{error}"))?;
-    let plain = cipher
-        .decrypt(GenericArray::from_slice(nonce), sealed)
-        .map_err(|_| DECRYPT_FAILED.to_string())?;
+    let plain = decrypt_bytes(payload, passphrase)?;
     let json: Value =
         serde_json::from_slice(&plain).map_err(|error| format!("解密后的配置不是合法 JSON：{error}"))?;
     to_yaml(&json)
@@ -235,6 +161,7 @@ pub fn build_push_payload(passphrase: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync_crypto::{b64_decode, b64_encode, DECRYPT_FAILED, NONCE_BYTES, SALT_BYTES};
     use serde_yaml::from_str as yaml;
 
     /// 一份带手写键的 providers：`cost` 与 `compat` 都不在托管键里。
