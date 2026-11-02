@@ -76,3 +76,4 @@ pnpm-debug.log*
 
 # xrepo 自动化产物（部署私钥/应用私钥/令牌），不可上传
 .xrepo/
+remote-web-*.tar.gz
