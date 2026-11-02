@@ -210,6 +210,15 @@ async function startRuntimeServices(): Promise<void> {
   // 每天首次启动刷一次专家市场清单（内部查日期戳，失败静默且保留旧缓存）
   startPersonaMarketEngine()
   runtimeDisposers.push(stopPersonaMarketEngine)
+  const { startModelSyncEngine, stopModelSyncEngine } = await import('@/services/omp/model-sync')
+  if (disposed) {
+    stopEvolutionEngine()
+    stopPersonaMarketEngine()
+    return
+  }
+  // 每天首次启动拉一次共享模型配置（内部查日期戳与同步开关，失败静默）
+  startModelSyncEngine()
+  runtimeDisposers.push(stopModelSyncEngine)
 }
 
 onMounted(() => {

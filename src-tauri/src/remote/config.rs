@@ -54,6 +54,16 @@ pub struct RemoteConfig {
     /// 注册码编号（哪一把码）。留空 = 老版本行为，relay 逐个比对启用码。
     #[serde(default)]
     pub enroll_id: String,
+    /// 是否启用共享模型配置同步。默认 false：
+    /// 它会把供应商配置（含 API Key）推送到中转服务，必须由用户显式开启。
+    #[serde(default)]
+    pub models_sync_enabled: bool,
+    /// 共享模型配置的**同步密钥**（用户设的口令，用来派生加密密钥）。
+    ///
+    /// 与 device_key 同级：不是人从界面上「读到」的值，因此 `to_public`
+    /// 不回显它，只回显「设没设」。丢了它桶内密文永久解不开。
+    #[serde(default)]
+    pub models_sync_key: String,
 }
 
 /// room_ttl_days 的默认档。单独成函数是给 serde(default) 用。
@@ -100,6 +110,8 @@ impl Default for RemoteConfig {
             room_ttl_days: default_room_ttl_days(),
             view_only: false,
             enroll_id: String::new(),
+            models_sync_enabled: false,
+            models_sync_key: String::new(),
         }
     }
 }
@@ -190,6 +202,11 @@ pub struct RemoteConfigPublic {
     pub view_only: bool,
     /// 注册码编号（哪一把码）。与注册码一样是用户填的，照常回显。
     pub enroll_id: String,
+    /// 是否启用共享模型配置同步。UI 开关的双向值。
+    pub models_sync_enabled: bool,
+    /// 同步密钥设了没有。**不回显密钥本身**——与 device_key 同理，
+    /// 界面只需要「已设置 / 未设置」这个结论。
+    pub models_sync_key_set: bool,
 }
 
 impl RemoteConfig {
@@ -224,6 +241,8 @@ impl RemoteConfig {
             room_ttl_days: self.room_ttl_days,
             view_only: self.view_only,
             enroll_id: self.enroll_id.clone(),
+            models_sync_enabled: self.models_sync_enabled,
+            models_sync_key_set: !self.models_sync_key.trim().is_empty(),
         }
     }
 

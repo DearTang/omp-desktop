@@ -124,6 +124,22 @@ pub enum DesktopToRelay {
     Data { tab: String, payload: String },
     /// 会话列表快照。
     Index { tabs: Vec<RemoteTab> },
+    /// 拉取共享模型配置。应答是 `models_state`。
+    ///
+    /// 桶由 relay 按本设备的注册码分组决定，客户端不指定、也无法指定——
+    /// 否则任何一台设备都能声称自己是另一把码，读写别人的配置。
+    ModelsPull,
+    /// 推送共享模型配置。
+    ///
+    /// `payload` 是桌面端加密后的密文，relay 原样存储与转发，不解析内容。
+    /// `base_revision` 是推送方上次看到（或初始的 0）的版本号，不匹配时
+    /// relay 回 `models_conflict` 且不覆盖；`force` 是用户在确认框里按过
+    /// 「仍要覆盖」后的重推。
+    ModelsPush {
+        base_revision: i64,
+        force: bool,
+        payload: String,
+    },
     Ping,
 }
 
@@ -184,6 +200,29 @@ pub enum RelayToDesktop {
     /// 手机请求更新某项目的标签。与 session_open 同型：Rust 只转发，
     /// 渲染层写 projects store 后由索引轮询把新标签推回手机。
     TagUpdate { cwd: String, tags: Vec<String> },
+    /// 共享模型配置的当前状态（`models_pull` 的应答）。
+    ///
+    /// `payload` 是**密文**：桌面端加密后的一段 base64，Rust 与 relay 都不解析。
+    /// `revision` 为 0 表示该桶还没有配置（新组首次拉取）。
+    ModelsState {
+        revision: i64,
+        payload: String,
+        updated_at: i64,
+        updated_by: String,
+    },
+    /// 推送成功。`revision` 是新版本号，桌面端据此更新本地记账
+    /// （下一次推送的 `base_revision` 就是它）。
+    ModelsPushed { revision: i64, at: i64 },
+    /// 乐观锁冲突：桶已被其他设备更新，**未覆盖**。桌面端弹确认框，
+    /// 用户确认后带 `force` 重推。
+    ModelsConflict {
+        revision: i64,
+        updated_at: i64,
+        updated_by: String,
+    },
+    /// 同桶内其他设备刚推送了配置。只带「有更新」，不带内容——
+    /// 收到帧的机器自己发 `models_pull` 去拉。
+    ModelsUpdated { at: i64, by: String },
     /// 协议/鉴权/参数错误，`code` 用于前端选文案。
     Error { code: String, message: String },
     /// 验证码连续输错达上限，relay 已销毁房间。桌面端据此停掉远程并提醒。
@@ -471,5 +510,122 @@ mod tests {
     #[test]
     fn protocol_version_is_two() {
         assert_eq!(PROTOCOL_VERSION, 2);
+    }
+
+    /// 四个新帧的判别值必须与 relay 侧的字面量一致。
+    ///
+    /// 拼错的表现是「拉取/推送静默无响应」——relay 的 default 分支静默忽略
+    /// 未知帧，桌面端那边连一条错误都收不到。
+    #[test]
+    fn models_frames_wire_tags() {
+        let pull = serde_json::to_string(&DesktopToRelay::ModelsPull).unwrap();
+        assert!(pull.contains(r#""t":"models_pull""#), "{pull}");
+
+        let push = serde_json::to_string(&DesktopToRelay::ModelsPush {
+            base_revision: 7,
+            force: true,
+            payload: "ciphertext".into(),
+        })
+        .unwrap();
+        assert!(push.contains(r#""t":"models_push""#), "{push}");
+        // 乐观锁的两个字段必须原样过网：少一个就变成 last-write-wins
+        assert!(push.contains(r#""base_revision":7"#), "{push}");
+        assert!(push.contains(r#""force":true"#), "{push}");
+
+        let state = serde_json::to_string(&RelayToDesktop::ModelsState {
+            revision: 3,
+            payload: "cipher".into(),
+            updated_at: 123,
+            updated_by: "d1".into(),
+        })
+        .unwrap();
+        assert!(state.contains(r#""t":"models_state""#), "{state}");
+        assert!(state.contains(r#""revision":3"#), "{state}");
+
+        let pushed = serde_json::to_string(&RelayToDesktop::ModelsPushed { revision: 4, at: 5 }).unwrap();
+        assert!(pushed.contains(r#""t":"models_pushed""#), "{pushed}");
+        assert!(pushed.contains(r#""revision":4"#), "{pushed}");
+
+        let conflict =
+            serde_json::to_string(&RelayToDesktop::ModelsConflict {
+                revision: 9,
+                updated_at: 10,
+                updated_by: "d2".into(),
+            })
+            .unwrap();
+        assert!(conflict.contains(r#""t":"models_conflict""#), "{conflict}");
+        assert!(conflict.contains(r#""revision":9"#), "{conflict}");
+
+        let updated = serde_json::to_string(&RelayToDesktop::ModelsUpdated {
+            at: 11,
+            by: "d3".into(),
+        })
+        .unwrap();
+        assert!(updated.contains(r#""t":"models_updated""#), "{updated}");
+        assert!(updated.contains(r#""by":"d3""#), "{updated}");
+    }
+
+    /// relay 发的是 snake_case，桌面端必须能解析回来。
+    ///
+    /// 两侧各写一份字面量时，字段名漂移只会让某一侧静默拿到空值——
+    /// 这里反向解析一遍实际产出的 JSON。
+    #[test]
+    fn models_frames_round_trip_from_relay() {
+        let state: RelayToDesktop = serde_json::from_str(
+            r#"{"t":"models_state","revision":2,"payload":"abc","updated_at":100,"updated_by":"d1"}"#,
+        )
+        .unwrap();
+        match state {
+            RelayToDesktop::ModelsState { revision, payload, updated_at, updated_by } => {
+                assert_eq!(revision, 2);
+                assert_eq!(payload, "abc");
+                assert_eq!(updated_at, 100);
+                assert_eq!(updated_by, "d1");
+            }
+            other => panic!("不应变成 {other:?}"),
+        }
+
+        let conflict: RelayToDesktop = serde_json::from_str(
+            r#"{"t":"models_conflict","revision":8,"updated_at":200,"updated_by":"d9"}"#,
+        )
+        .unwrap();
+        match conflict {
+            RelayToDesktop::ModelsConflict { revision, updated_at, updated_by } => {
+                assert_eq!(revision, 8);
+                assert_eq!(updated_at, 200);
+                assert_eq!(updated_by, "d9");
+            }
+            other => panic!("不应变成 {other:?}"),
+        }
+
+        let updated: RelayToDesktop =
+            serde_json::from_str(r#"{"t":"models_updated","at":300,"by":"d7"}"#).unwrap();
+        match updated {
+            RelayToDesktop::ModelsUpdated { at, by } => {
+                assert_eq!(at, 300);
+                assert_eq!(by, "d7");
+            }
+            other => panic!("不应变成 {other:?}"),
+        }
+    }
+
+    /// payload 对 Rust 是不透明的：加解密与合并都在 models_sync 模块，
+    /// 协议层不做任何解释。这条钉住「Rust 不解析配置内容」的边界。
+    #[test]
+    fn models_payload_is_opaque() {
+        // 任意字符串（包括不是 base64 的）都必须能构造帧
+        let frame = DesktopToRelay::ModelsPush {
+            base_revision: 0,
+            force: false,
+            payload: "完全不是 base64 的一段中文".into(),
+        };
+        let json = serde_json::to_string(&frame).unwrap();
+        let back: DesktopToRelay = serde_json::from_str(&json).unwrap();
+        match back {
+            DesktopToRelay::ModelsPush { payload, .. } => {
+                assert_eq!(payload, "完全不是 base64 的一段中文")
+            }
+            other => panic!("不应变成 {other:?}"),
+        }
     }
 }

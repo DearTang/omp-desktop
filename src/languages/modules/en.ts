@@ -584,6 +584,47 @@ export default {
     remoteCodePanelHint: 'Type it in on the phone. It is not part of the link or the QR code.',
     remoteLockoutTitle: 'Remote control stopped',
     remoteLockoutDefault: 'Three wrong code attempts — someone may have been trying to get in. Re-enable it if this was you.',
+    /* ---------- Shared model config sync ---------- */
+    remoteModelsSyncTitle: 'Model config sync',
+    remoteModelsSyncEnabled: 'Enable sync',
+    remoteModelsSyncHint:
+      'When on, this machine\'s providers and models (including API keys) are uploaded to the relay encrypted with a sync passphrase; other machines under the same enroll code can pull them. Auto-pulls once on the first launch each day, and whenever another machine pushes.',
+    remoteModelsSyncEnableTitle: 'Enable model config sync',
+    remoteModelsSyncEnableConfirm:
+      'Provider config (including API keys) will be uploaded and stored on your relay server: the content is encrypted and the relay itself cannot read it, but other machines under the same enroll code can decrypt and view it.\n\nKeep the sync passphrase safe — lose it and the shared config can no longer be decrypted; you would have to delete it and push again.',
+    remoteModelsSyncKey: 'Sync passphrase',
+    remoteModelsSyncKeyHint:
+      'Every machine under the same enroll code must use the same passphrase. It is only used locally to encrypt and decrypt; it is never uploaded. Lose it and the bucket can never be decrypted.',
+    remoteModelsSyncKeyPlaceholder: 'Set a passphrase',
+    remoteModelsSyncKeySet: 'Set (leave blank to keep)',
+    remoteModelsSyncKeySaved: 'Sync passphrase saved',
+    remoteModelsSyncLast: 'Last sync',
+    remoteModelsSyncNever: 'Not synced yet',
+    remoteModelsSyncPull: 'Pull shared config',
+    remoteModelsSyncPulling: 'Pulling…',
+    remoteModelsSyncPush: 'Push this machine',
+    remoteModelsSyncPushing: 'Pushing…',
+    remoteModelsSyncPullTitle: 'Pull shared model config',
+    remoteModelsSyncPullConfirm:
+      'The shared config on the relay will overwrite same-named providers on this machine, and new providers will be merged into models.yml.\n\nAny manual edits under those providers (such as compat patches) will be replaced by the pushed version. Running sessions refresh their model list automatically after a successful pull.',
+    remoteModelsSyncPullDone: 'Merged {n} providers',
+    remoteModelsSyncPushTitle: 'Push this machine\'s model config',
+    remoteModelsSyncPushConfirm:
+      'All providers and models on this machine (including API keys, encrypted) will be pushed to the relay, overwriting the shared config for this group.\n\nOther machines under the same enroll code will be notified. Make sure they have no unpushed changes first.',
+    remoteModelsSyncPushDone: 'Pushed (revision {revision})',
+    remoteModelsSyncConflictTitle: 'Shared config was updated by another machine',
+    remoteModelsSyncConflictConfirm:
+      'Another device ({device}) pushed at {at} (current revision {revision}). Overwrite anyway?\n\nTheir changes will be replaced by this machine\'s config and cannot be restored automatically.',
+    remoteModelsSyncConflictAgain: 'Still in conflict — pull again and retry',
+    remoteModelsSyncFailed: 'Sync failed: {error}',
+    remoteModelsSyncUnknownDevice: 'Unknown device',
+    remoteModelsSyncNote:
+      'Sync is grouped by enroll code: machines under the same code share config, different codes are invisible to each other. Deleting a provider on one machine does not propagate to the others.',
+    /* ---------- Switching enroll code ---------- */
+    remoteEnrollSwitchTitle: 'Switch enroll code ID',
+    remoteEnrollSwitchConfirm:
+      'The enroll code ID will change from "{from}" to "{to}".\n\nThe ID decides the sync group: after switching, this machine uses the new group\'s config, and the current group\'s providers stop syncing (the data stays on the relay and you can switch back anytime). This machine will re-enroll automatically.',
+    remoteEnrollUnset: 'Not set',
     backToWorkbench: 'Back to workbench',
     greetingNight: 'Late night — keep pushing',
     greetingMorning: 'Good morning, a new day begins',

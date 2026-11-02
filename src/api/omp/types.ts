@@ -1637,6 +1637,37 @@ export interface RemoteConfigPublic {
   viewOnly: boolean
   /** 注册码编号（哪一把码）。空串 = 未指定，走 relay 兼容路径。 */
   enrollId: string
+  /** 是否启用共享模型配置同步（多电脑共用一套供应商配置） */
+  modelsSyncEnabled: boolean
+  /** 同步密钥设了没有。**不回显密钥本身**，界面只拿「已设置」这个结论。 */
+  modelsSyncKeySet: boolean
+}
+
+/** 拉取共享模型配置的结果。 */
+export interface ModelsPullReport {
+  /** 实际合并进本机的供应商数（0 = 桶里还没有配置） */
+  imported: number
+  /** 桶的版本号，前端据此更新本地记账 */
+  revision: number
+  updatedAt: number
+  /** 上次推送这台机器的设备号（relay 侧记录） */
+  updatedBy: string
+}
+
+/** 推送本机配置的结果。 */
+export interface ModelsPushReport {
+  /** 推送后的版本号（冲突时是「当前桶」的版本号） */
+  revision: number
+  at: number
+  /** 非空 = 乐观锁冲突，未覆盖。用户确认后才带 force 重推。 */
+  conflict: ModelsConflictInfo | null
+}
+
+/** 乐观锁冲突详情：谁的推送挡在了前面。 */
+export interface ModelsConflictInfo {
+  revision: number
+  updatedAt: number
+  updatedBy: string
 }
 
 /** 手机扫码用的安全地址。`key` 在 URL fragment 里，不进服务器日志。 */

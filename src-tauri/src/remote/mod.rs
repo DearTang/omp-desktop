@@ -37,10 +37,11 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::agent::{self, AgentRegistry};
 use crate::lock_util::lock;
+use crate::models_sync;
 use config::{CodeMode, RemoteConfig, RemoteConfigPublic};
 use protocol::{
     DesktopToRelay, RelayToDesktop, RemoteLink, RemoteTab, MAX_PAYLOAD_BYTES, PROTOCOL_VERSION,
@@ -199,6 +200,16 @@ pub const LOCKOUT_EVENT: &str = "remote://lockout";
 /// `{"t":"session_open","sessionId":…}` / `{"t":"session_create","cwd":…}`。
 pub const SESSION_REQUEST_EVENT: &str = "remote://session-request";
 
+/// 同组其他设备推送了共享模型配置。渲染层收到即拉一次（带去抖）。
+///
+/// 只带「有更新」不带内容：让每台机器自己决定何时拉，避免在别人正编辑
+/// models.yml 时把一次全量写盘塞进去。
+pub const MODELS_UPDATED_EVENT: &str = "remote://models-updated";
+
+/// 同步帧的往返超时。正常是一次请求-响应；卡住说明链路有问题，
+/// 而用户正等着一个确认框，不能无限期挂着。
+const MODELS_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// 自定义验证码被拒的原因 → 可直接展示的中文。
 fn reason_code_message(reason: &'static str) -> String {
     match reason {
@@ -243,6 +254,39 @@ pub struct RemoteHub {
     /// 是否已连上 relay。omp 每一帧都会走 send()，这个原子量让
     /// 「远程没开」时的热路径只付一次 relaxed 读，不必每帧抢互斥锁。
     active: AtomicBool,
+    /// `models_pull` 的等待者。relay 回 `models_state` 时 complete。
+    ///
+    /// 同步帧没有 tab 归属、也不是流式的，用 oneshot 做请求-响应关联最直接。
+    /// Option 而不是裸 Sender：连接断开时 take 出来发一个错误，
+    /// 让 await 的那一端立刻失败而不是挂到超时。
+    models_pull_pending: Mutex<Option<oneshot::Sender<Result<ModelsPullResult, String>>>>,
+    /// `models_push` 的等待者。relay 回 `models_pushed` / `models_conflict` 时 complete。
+    models_push_pending: Mutex<Option<oneshot::Sender<Result<ModelsPushResult, String>>>>,
+}
+
+/// `models_pull` 的应答内容（已从协议帧转成业务字段）。
+#[derive(Debug, Clone)]
+pub struct ModelsPullResult {
+    /// 桶的版本号。0 = 该桶还没有配置（新组首次拉取）。
+    pub revision: i64,
+    /// 密文 payload。空串 = 没有配置。
+    pub payload: String,
+    pub updated_at: i64,
+    /// 上次推送这台机器的设备号（relay 侧记录的 deviceId）。
+    pub updated_by: String,
+}
+
+/// `models_push` 的应答内容。
+#[derive(Debug, Clone)]
+pub enum ModelsPushResult {
+    /// 推送成功，`revision` 是新版本号。
+    Pushed { revision: i64, at: i64 },
+    /// 乐观锁冲突，未覆盖。桌面端弹确认框后带 force 重推。
+    Conflict {
+        revision: i64,
+        updated_at: i64,
+        updated_by: String,
+    },
 }
 
 impl RemoteHub {
@@ -267,6 +311,8 @@ impl RemoteHub {
             dropped: AtomicU64::new(0),
             running: AtomicBool::new(false),
             active: AtomicBool::new(false),
+            models_pull_pending: Mutex::new(None),
+            models_push_pending: Mutex::new(None),
         }
     }
 
@@ -443,6 +489,111 @@ impl RemoteHub {
         *lock(&self.tabs) = tabs.clone();
         self.send(&DesktopToRelay::Index { tabs });
         self.emit_status();
+    }
+
+    /* ---------- 共享模型配置同步 ---------- */
+
+    /// 同步前置检查：远程开着、已连上 relay、同步开关打开、密钥已设。
+    ///
+    /// 四项分别报错而不是合成一句「同步不可用」——用户看到「同步开关未开启」
+    /// 知道该去哪，看到「未设置同步密钥」知道该填什么。
+    fn models_sync_prerequisite(&self) -> Result<(), String> {
+        if !lock(&self.config).enabled {
+            return Err("远程控制未开启".into());
+        }
+        if !lock(&self.config).models_sync_enabled {
+            return Err("模型配置同步未开启".into());
+        }
+        if lock(&self.config).models_sync_key.trim().is_empty() {
+            return Err("未设置同步密钥".into());
+        }
+        if !self.active.load(Ordering::Relaxed) {
+            return Err("尚未连接到中转服务".into());
+        }
+        Ok(())
+    }
+
+    /// 拉取共享模型配置，返回密文与版本信息。
+    ///
+    /// 解密与合并在调用方（models_sync）做：hub 只负责把帧发出去、把应答收回来，
+    /// 不认识配置内容。超时 30 秒——正常是一次往返，卡住说明链路有问题，
+    /// 而用户正等着一个确认框。
+    pub async fn pull_models(&self) -> Result<ModelsPullResult, String> {
+        self.models_sync_prerequisite()?;
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut slot = lock(&self.models_pull_pending);
+            if slot.is_some() {
+                return Err("上一次拉取还在进行中".into());
+            }
+            *slot = Some(tx);
+        }
+        self.send(&DesktopToRelay::ModelsPull);
+        match tokio::time::timeout(MODELS_SYNC_TIMEOUT, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("拉取被中断（连接可能已断开）".into()),
+            Err(_) => {
+                lock(&self.models_pull_pending).take();
+                Err("拉取超时：中转服务未响应".into())
+            }
+        }
+    }
+
+    /// 推送共享模型配置。
+    ///
+    /// `base_revision` 是乐观锁的基准（调用方从本地记账取，首次为 0）；
+    /// `force` 是用户在冲突确认框里按过「仍要覆盖」后的重推。
+    pub async fn push_models(&self, base_revision: i64, force: bool, payload: String) -> Result<ModelsPushResult, String> {
+        self.models_sync_prerequisite()?;
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut slot = lock(&self.models_push_pending);
+            if slot.is_some() {
+                return Err("上一次推送还在进行中".into());
+            }
+            *slot = Some(tx);
+        }
+        self.send(&DesktopToRelay::ModelsPush {
+            base_revision,
+            force,
+            payload,
+        });
+        match tokio::time::timeout(MODELS_SYNC_TIMEOUT, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("推送被中断（连接可能已断开）".into()),
+            Err(_) => {
+                lock(&self.models_push_pending).take();
+                Err("推送超时：中转服务未响应".into())
+            }
+        }
+    }
+
+    /// relay 回 `models_state`：交给等待中的 pull。
+    fn on_models_state(&self, result: ModelsPullResult) {
+        if let Some(tx) = lock(&self.models_pull_pending).take() {
+            let _ = tx.send(Ok(result));
+        }
+    }
+
+    /// relay 回 `models_pushed` / `models_conflict`：交给等待中的 push。
+    fn on_models_push_result(&self, result: ModelsPushResult) {
+        if let Some(tx) = lock(&self.models_push_pending).take() {
+            let _ = tx.send(Ok(result));
+        }
+    }
+
+    /// 连接断开时把所有等待者叫醒。
+    ///
+    /// 不做这一步的话，pending 的 oneshot 会一直挂着，而下一个 pull/push
+    /// 会因为「上一次还在进行中」被拒——表现为断线一次之后同步永久失灵，
+    /// 直到重启应用。
+    fn fail_pending_models_sync(&self, reason: &str) {
+        if let Some(tx) = lock(&self.models_pull_pending).take() {
+            let _ = tx.send(Err(reason.to_string()));
+        }
+        if let Some(tx) = lock(&self.models_push_pending).take() {
+            let _ = tx.send(Err(reason.to_string()));
+        }
     }
 
     fn relay_url(&self) -> String {
@@ -689,6 +840,50 @@ impl RemoteHub {
         }
         self.emit_status();
         Ok(())
+    }
+
+    /// 开/关共享模型配置同步。
+    ///
+    /// 不需要重连：同步走的是同一条已鉴权的 ws 连接，与房间无关。
+    /// 关掉只是让推送/拉取入口拒绝执行，本机已有的供应商配置不动。
+    pub fn set_models_sync_enabled(self: &Arc<Self>, enabled: bool) -> Result<(), String> {
+        {
+            let mut config = self.config_mut();
+            if config.models_sync_enabled == enabled {
+                return Ok(());
+            }
+            config.models_sync_enabled = enabled;
+        }
+        let snapshot_config = lock(&self.config).clone();
+        config::save(&self.app, &snapshot_config)?;
+        self.emit_status();
+        Ok(())
+    }
+
+    /// 设置同步密钥（口令）。空串 = 清除，清除后推送/拉取都会拒绝执行。
+    ///
+    /// 落盘的是口令本身而不是派生出的密钥：派生是确定性的（scrypt 参数固定），
+    /// 每次重新派生比多存一份材料更安全——`remote.json` 里因此只有一份
+    /// 需要保密的东西。
+    pub fn set_models_sync_key(self: &Arc<Self>, key: String) -> Result<(), String> {
+        {
+            let mut config = self.config_mut();
+            let next = key.trim().to_string();
+            if next == config.models_sync_key.trim() {
+                return Ok(());
+            }
+            config.models_sync_key = next;
+        }
+        let snapshot_config = lock(&self.config).clone();
+        config::save(&self.app, &snapshot_config)?;
+        self.emit_status();
+        Ok(())
+    }
+
+    /// 同步密钥明文。只在本模块内部转手（加解密在同一进程内完成），
+    /// 不经任何 IPC 出去——`to_public` 只回显「设没设」。
+    pub(crate) fn models_sync_key(&self) -> String {
+        lock(&self.config).models_sync_key.trim().to_string()
     }
 
     /// 连接 + 重连主循环。整个生命周期只跑在一个任务里，
@@ -972,6 +1167,36 @@ impl RemoteHub {
                         RelayToDesktop::TagUpdate { cwd, tags } => self.emit_session_request(
                             serde_json::json!({ "t": "tag_update", "cwd": cwd, "tags": tags }),
                         ),
+                        RelayToDesktop::ModelsState {
+                            revision,
+                            payload,
+                            updated_at,
+                            updated_by,
+                        } => self.on_models_state(ModelsPullResult {
+                            revision,
+                            payload,
+                            updated_at,
+                            updated_by,
+                        }),
+                        RelayToDesktop::ModelsPushed { revision, at } => self
+                            .on_models_push_result(ModelsPushResult::Pushed { revision, at }),
+                        RelayToDesktop::ModelsConflict {
+                            revision,
+                            updated_at,
+                            updated_by,
+                        } => self.on_models_push_result(ModelsPushResult::Conflict {
+                            revision,
+                            updated_at,
+                            updated_by,
+                        }),
+                        RelayToDesktop::ModelsUpdated { at, by } => {
+                            log::info!("共享模型配置已更新（{by}，{at}）");
+                            // 只通知，不自动拉：拉取要写 models.yml（凭据文件），
+                            // 必须由用户点确认后才做。渲染层收到事件后弹入口。
+                            let _ = self
+                                .app
+                                .emit(MODELS_UPDATED_EVENT, serde_json::json!({ "at": at, "by": by }));
+                        }
                         RelayToDesktop::SecurityLockout { reason, attempts } => {
                             self.on_lockout(&reason, attempts);
                         }
@@ -1034,6 +1259,10 @@ impl RemoteHub {
         if self.generation.load(Ordering::SeqCst) == my_generation {
             self.set_sink(None);
         }
+        // 在途的同步请求必须叫醒：oneshot 挂着不只会让这一次调用永远等待，
+        // 还会让后续所有 pull/push 撞上「上一次还在进行中」而直接被拒，
+        // 表现为断线一次之后同步永久失灵，直到重启应用。
+        self.fail_pending_models_sync("与中转服务的连接已断开");
         writer.abort();
         result
     }
@@ -1115,6 +1344,117 @@ pub fn remote_publish_index(
 ) -> Result<(), String> {
     hub.publish_index(tabs);
     Ok(())
+}
+
+/* ---------- 共享模型配置同步 ---------- */
+
+/// 开/关模型配置同步。不需要重连：同步走同一条已鉴权的 ws 连接。
+#[tauri::command]
+pub fn remote_set_models_sync_enabled(
+    hub: State<'_, std::sync::Arc<RemoteHub>>,
+    enabled: bool,
+) -> Result<RemoteSnapshot, String> {
+    hub.set_models_sync_enabled(enabled)?;
+    Ok(hub.snapshot())
+}
+
+/// 设置同步密钥（口令）。空串 = 清除，清除后推送/拉取都会拒绝执行。
+#[tauri::command]
+pub fn remote_set_models_sync_key(
+    hub: State<'_, std::sync::Arc<RemoteHub>>,
+    key: String,
+) -> Result<RemoteSnapshot, String> {
+    hub.set_models_sync_key(key)?;
+    Ok(hub.snapshot())
+}
+
+/// 拉取共享配置并写入本机 models.yml。
+///
+/// 返回实际合并的供应商数。解密失败（密钥不匹配 / 数据损坏）是硬错误，
+/// 原样抛给前端——绝不静默跳过，否则用户会以为同步成功而本机配置没变。
+#[tauri::command]
+pub async fn remote_models_pull(
+    hub: State<'_, std::sync::Arc<RemoteHub>>,
+) -> Result<ModelsPullReport, String> {
+    let key = hub.models_sync_key();
+    let result = hub.pull_models().await?;
+    if result.payload.trim().is_empty() {
+        // 桶里还没有配置（新组首次拉取）：不是错误，也不用写盘
+        return Ok(ModelsPullReport {
+            imported: 0,
+            revision: result.revision,
+            updated_at: result.updated_at,
+            updated_by: result.updated_by,
+        });
+    }
+    let imported = models_sync::apply_remote_models(&result.payload, &key)?;
+    Ok(ModelsPullReport {
+        imported,
+        revision: result.revision,
+        updated_at: result.updated_at,
+        updated_by: result.updated_by,
+    })
+}
+
+/// 推送本机配置到共享桶。
+///
+/// 推的是**磁盘真相**（`read_root()`），不是前端缓存。撞上乐观锁时返回
+/// `conflict` 字段，前端据此弹确认框，用户按过确认才带 force 重推。
+#[tauri::command]
+pub async fn remote_models_push(
+    hub: State<'_, std::sync::Arc<RemoteHub>>,
+    base_revision: i64,
+    force: bool,
+) -> Result<ModelsPushReport, String> {
+    let key = hub.models_sync_key();
+    let payload = models_sync::build_push_payload(&key)?;
+    match hub.push_models(base_revision, force, payload).await? {
+        ModelsPushResult::Pushed { revision, at } => Ok(ModelsPushReport {
+            revision,
+            at,
+            conflict: None,
+        }),
+        ModelsPushResult::Conflict {
+            revision,
+            updated_at,
+            updated_by,
+        } => Ok(ModelsPushReport {
+            revision,
+            at: updated_at,
+            conflict: Some(ModelsConflictInfo {
+                revision,
+                updated_at,
+                updated_by,
+            }),
+        }),
+    }
+}
+
+/// 拉取结果。`imported` 是实际合并进本机的供应商数。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelsPullReport {
+    pub imported: usize,
+    pub revision: i64,
+    pub updated_at: i64,
+    pub updated_by: String,
+}
+
+/// 推送结果。`conflict` 非空 = 未覆盖，需要用户确认后 force 重推。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelsPushReport {
+    pub revision: i64,
+    pub at: i64,
+    pub conflict: Option<ModelsConflictInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelsConflictInfo {
+    pub revision: i64,
+    pub updated_at: i64,
+    pub updated_by: String,
 }
 
 /// 切换验证码方式。自定义码非法时后端直接拒绝并给出原因，

@@ -91,6 +91,7 @@ import CompactThresholdDialog from './CompactThresholdDialog.vue'
 import ZaiLoginDialog from './ZaiLoginDialog.vue'
 import { ensureModelCatalogFresh, MODEL_CATALOG_TTL_MS } from '@/services/omp/model-catalog'
 import { refreshAllSessionModels, runningSessionCount } from '@/services/omp/session-registry'
+import { pushModelsQuietly } from '@/services/omp/model-sync'
 import { blankQuotaSource, useQuotaStore } from '@/stores/modules/quota'
 import type { QuotaSource } from '@/api/omp/types'
 
@@ -1394,6 +1395,9 @@ async function saveProvider(): Promise<boolean> {
     notifyConfigUpdatedIfRunning()
     // 共享目录快照（欢迎页 / 设置页默认模型）也标脏：否则回欢迎页仍是旧清单
     settings.invalidateModelCatalog()
+    // 模型配置同步开着就把这次的改动推给同组其他电脑。
+    // 失败只记日志不弹窗：同步是增强，不是保存的前置条件，用户不该被它打断。
+    void pushModelsQuietly()
     toast(t('omp.providerSaved'), { type: 'success' })
     return true
   } catch (error) {
@@ -1426,6 +1430,9 @@ async function removeProvider(id: string) {
     notifyConfigUpdatedIfRunning()
     // 删掉的供应商可能还在共享目录快照里：标脏，回欢迎页/设置页时重拉
     settings.invalidateModelCatalog()
+    // 同步开着就把删除也推出去（按 id 覆盖合并语义下，其他电脑上那份仍在，
+    // 但共享桶里的这份已不含它）
+    void pushModelsQuietly()
     // 孤儿阈值清理：把它在 compaction.modelThresholds 里的键一并删掉，
     // 否则以后重新导入同名供应商会凭空继承一条用户没设过的规则
     if (isTauriRuntime()) {

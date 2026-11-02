@@ -69,6 +69,10 @@ sha2 = "0.10"
 hmac = "0.12"
 hkdf = "0.12"
 aes-gcm = "0.10"
+# 共享模型配置的同步密钥派生（models_sync.rs）：把用户口令拉成 32 字节 AES 密钥。
+# 与 relay 侧 enroll-keys.mjs 的 scrypt 同族同参（N=2^15, r=8, p=1）。
+# 纯 Rust，无系统依赖。
+scrypt = "0.11"
 ed25519-dalek = { version = "2", features = ["pkcs8"] }
 
 [target.'cfg(windows)'.dependencies]

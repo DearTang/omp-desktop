@@ -33,6 +33,9 @@ pnpm-debug.log*
 # 注册码表：同样只有哈希，但它是「谁能进来」的权威，绝不提交
 /deploy/remote-relay/enroll-keys.json
 /deploy/remote-relay/enroll-keys.json.*.tmp
+# 共享模型配置桶表：里面是各组加密后的 providers 密文，属运行期数据
+/deploy/remote-relay/models-config.json
+/deploy/remote-relay/models-config.json.*.tmp
 # 迁移脚本的备份
 /deploy/remote-relay/*.json.bak-*
 # 上下文文件（AGENTS.md / AGENTS.evolved.md）的按天备份：应用写盘前自动生成，

@@ -214,7 +214,7 @@ pub(crate) fn key(name: &str) -> Value {
     Value::String(name.to_string())
 }
 
-fn as_str(value: Option<&Value>) -> String {
+pub(crate) fn as_str(value: Option<&Value>) -> String {
     match value {
         Some(Value::String(text)) => text.clone(),
         Some(Value::Number(number)) => number.to_string(),
@@ -267,7 +267,7 @@ fn parse_model(item: &Value) -> Option<CustomModelEntry> {
     })
 }
 
-fn parse_providers(root: &Value) -> Vec<CustomProviderEntry> {
+pub(crate) fn parse_providers(root: &Value) -> Vec<CustomProviderEntry> {
     let mut out = Vec::new();
     let Some(providers) = root.get(key("providers")).and_then(|value| value.as_mapping()) else {
         return out;
@@ -390,7 +390,7 @@ fn model_to_mapping(provider_id: &str, model: &CustomModelEntry, existing: Optio
 /// 写入时切到 "thinking" 基础修复器即可保留反引号代码跨度保护；用户显式写过的
 /// streamMarkupHealingPattern 不覆盖（想回 dsml 的场景照样成立）。裸写的 <think>
 /// 在任何模式下都会被切，属 omp 设计行为，不在本防护范围。
-fn ensure_dsml_think_guard(model_id: &str, map: &mut Mapping) {
+pub(crate) fn ensure_dsml_think_guard(model_id: &str, map: &mut Mapping) {
     if !model_id.to_ascii_lowercase().contains("deepseek") {
         return;
     }
@@ -423,7 +423,7 @@ fn ensure_dsml_think_guard(model_id: &str, map: &mut Mapping) {
 ///
 /// 只写 low/medium/high 三档：`minimal` 不在受影响规则的档位内，`xhigh`/`max`
 /// 的兜底本就是恒等，写进去只会平白覆盖其它规则。
-fn ensure_minimax_effort_guard(provider_id: &str, model_id: &str, map: &mut Mapping) {
+pub(crate) fn ensure_minimax_effort_guard(provider_id: &str, model_id: &str, map: &mut Mapping) {
     const AFFECTED_PROVIDERS: [&str; 5] = [
         "minimax",
         "minimax-cn",

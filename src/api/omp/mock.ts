@@ -63,6 +63,10 @@ const MOCK_REMOTE = {
     roomTtlDays: 30,
     viewOnly: false,
     enrollId: 'omp-1a2b3c4d',
+    /** 共享模型配置同步：预览默认关着（面板的开关要能从「关」切到「开」） */
+    modelsSyncEnabled: false,
+    /** 同步密钥是否已设（不回显密钥本身） */
+    modelsSyncKeySet: false,
   },
   phase: 'running',
   // 房间随开关生死（与 Rust 侧 start()/stop() 同口径），所以这里可空
@@ -1401,6 +1405,18 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
     case 'remote_reset_enrollment':
       MOCK_REMOTE.config.enrolled = false
       return emitRemoteStatus() as T
+    case 'remote_set_models_sync_enabled':
+      MOCK_REMOTE.config.modelsSyncEnabled = args.enabled === true
+      return emitRemoteStatus() as T
+    case 'remote_set_models_sync_key':
+      // 预览不落盘：只翻转「已设置」这个结论，让输入框的占位文案能切
+      MOCK_REMOTE.config.modelsSyncKeySet = String(args.key ?? '').trim().length > 0
+      return emitRemoteStatus() as T
+    case 'remote_models_pull':
+      // 预览没有真 relay：回一份空报告，界面走「已合并 0 个」的正常路径
+      return { imported: 0, revision: 0, updatedAt: 0, updatedBy: '' } as T
+    case 'remote_models_push':
+      return { revision: 1, at: Date.now(), conflict: null } as T
     case 'read_omp_config':
       return MOCK_OMP_CONFIG as T
     case 'save_omp_config': {

@@ -31,6 +31,7 @@ import { DeviceRegistry } from './devices.mjs'
 import { EnrollKeyTable, hashKey, verifyKeyAsync } from './enroll-keys.mjs'
 import { FailureCounter, SlidingWindow } from './ratelimit.mjs'
 import { createLogger } from './log.mjs'
+import { ModelConfigStore, MODELS_PAYLOAD_MAX_BYTES } from './models-config.mjs'
 
 const HERE = fileURLToPath(new URL('.', import.meta.url))
 
@@ -70,6 +71,8 @@ const PUBLIC_DIR = resolve(env('PUBLIC_DIR', join(HERE, 'public')))
 const DEVICES_FILE = resolve(env('DEVICES_FILE', join(HERE, 'devices.json')))
 /** 注册码表。与设备表同目录，需要 600（里面只有哈希，没有明文）。 */
 const ENROLL_KEYS_FILE = resolve(env('ENROLL_KEYS_FILE', join(HERE, 'enroll-keys.json')))
+/** 共享模型配置桶表。与设备表同目录，需要 600（里面是密文）。 */
+const MODELS_CONFIG_FILE = resolve(env('MODELS_CONFIG_FILE', join(HERE, 'models-config.json')))
 
 /* ---------------- 管理面板 ---------------- */
 /**
@@ -139,6 +142,14 @@ const FAILURE_BURST_WINDOW_MS = num('FAILURE_BURST_WINDOW_MS', 5 * 60 * 1000)
 const FAILURE_BURST_THRESHOLD = num('FAILURE_BURST_THRESHOLD', 30)
 /** 没有房间时多久清一次限流窗口。 */
 const SWEEP_INTERVAL_MS = num('SWEEP_INTERVAL_MS', 5 * 60 * 1000)
+/**
+ * 每台设备每分钟可推送多少次共享模型配置。
+ *
+ * 按设备而不是按 IP：多台桌面端可能在同一出口 NAT 后面，按 IP 会把正常
+ * 的「两台机器先后推送」误判成刷。推送本来只会发生在用户点按钮或保存
+ * 供应商时，20 次/分钟远超人类操作频率，踩到它只可能是脚本。
+ */
+const MODELS_PUSH_PER_MIN = num('MODELS_PUSH_PER_MIN', 20)
 
 const PROTOCOL_VERSION = 2
 
@@ -174,12 +185,27 @@ if (!ADMIN_PASSWORD_HASH) {
   log.info('admin_disabled', { reason: '未设置 ADMIN_PASSWORD_HASH，管理面板不可用' })
 }
 
+/**
+ * 共享模型配置桶表。payload 是桌面端加密后的密文，本服务不解析。
+ *
+ * 与设备表同目录、同权限：它损坏的后果同级（读不出来 = 所有组的共享配置
+ * 一次性失效），而里面存的是「拿到口令就能解出全部供应商 API Key」的材料。
+ */
+const modelConfig = new ModelConfigStore(MODELS_CONFIG_FILE, (event, detail) =>
+  log.warn(event, detail),
+)
+if (modelConfig.list().length === 0) {
+  log.info('models_config_empty', { reason: '尚无共享模型配置，等待桌面端首次推送' })
+}
+
 /** 限流器。拒绝时也记账，否则攻击者可以无限重试而不消耗任何配额。 */
 const connectLimiter = new SlidingWindow(CONNECT_PER_MIN, 60_000)
 const roomCreateLimiter = new SlidingWindow(ROOM_CREATE_PER_MIN, 60_000)
 const codeLimiter = new SlidingWindow(CODE_ATTEMPT_PER_MIN, 60_000)
 /** 注册码校验要跑一次 scrypt（同步，约 10ms），不限流就能拿它占住事件循环。 */
 const enrollLimiter = new SlidingWindow(ENROLL_ATTEMPT_PER_MIN, 60_000)
+/** 共享模型配置推送。按设备 id 记，见 MODELS_PUSH_PER_MIN 的说明。 */
+const modelsPushLimiter = new SlidingWindow(MODELS_PUSH_PER_MIN, 60_000)
 /** 只统计不拦人：出现得多本身就是信号。 */
 const failureCounter = new FailureCounter(FAILURE_BURST_THRESHOLD, FAILURE_BURST_WINDOW_MS)
 
@@ -228,6 +254,44 @@ function isValidRoomCode(raw) {
  * 两端同时往同一个会话发消息会打架。
  */
 const rooms = new Map()
+
+/**
+ * 在线桌面端：deviceId → socket。
+ *
+ * 与房间表分开维护，因为共享模型配置的生命周期不该跟着房间走：房间到点
+ * 销毁、刷新换钥、关闭远程开关都会让房间消失，而「这台机器还在线、还能
+ * 收配置更新」与它无关。断线时在 close 里删，见 wss.on('connection')。
+ */
+const deviceSockets = new Map()
+
+/**
+ * 设备 → 共享配置桶。
+ *
+ * 桶 key 取设备记录里的 `enrollId`（哪把注册码把它带进来的），**由服务端
+ * 从设备表取，不采信客户端上报**——否则任何一台设备都能声称自己是另一把码，
+ * 读写别人的桶。
+ *
+ * 老设备（迁移前注册，记录里没有 enrollId）拿不到组：给一个私有桶
+ * `device:<id>`，它推的东西只有自己看得到。这是有意的降级——让老设备
+ * 落进某个公共桶比让它完全不可用更危险。桌面端会据此提示重新登记。
+ */
+function bucketOf(deviceId) {
+  const record = registry.get(deviceId)
+  const enrollId = String(record?.enrollId ?? '').trim()
+  return enrollId ? `enroll:${enrollId}` : `device:${deviceId}`
+}
+
+/** 同桶内除发送者外的在线设备。广播「配置已更新」用。 */
+function peersInBucket(bucket, exceptDeviceId) {
+  const out = []
+  for (const [id, socket] of deviceSockets) {
+    if (id === exceptDeviceId) continue
+    if (bucketOf(id) !== bucket) continue
+    if (socket?.readyState !== 1) continue
+    out.push(socket)
+  }
+  return out
+}
 
 function createRoom(viewOnly, code, device, ttlDays) {
   const room = randomToken()
@@ -835,6 +899,28 @@ async function handleAdmin(req, res) {
     return true
   }
 
+  // 共享模型配置桶：列出 / 删除。**只列元数据，不回传 payload**——
+  // 密文虽然解不开，把它塞进 HTTP 响应等于给面板开一条下载全部组配置的路。
+  if (path === '/admin/api/model-buckets' && req.method === 'GET') {
+    json(res, 200, { buckets: modelConfig.list() })
+    return true
+  }
+
+  const bucketMatch = /^\/admin\/api\/model-buckets\/(.+)$/.exec(path)
+  if (bucketMatch) {
+    const bucket = decodeURIComponent(bucketMatch[1])
+    if (req.method === 'DELETE') {
+      // 删除权在部署者手上，不在桌面端：同一把码下任何一台电脑都能抹掉
+      // 全组配置，这个权力的破坏半径太大。桌面端只重置自己的本地记账。
+      const ok = modelConfig.delete(bucket)
+      audit(req, 'delete_model_bucket', bucket, ok)
+      json(res, ok ? 200 : 404, ok ? { ok } : { error: 'not_found' })
+      return true
+    }
+    json(res, 405, { error: 'method_not_allowed' })
+    return true
+  }
+
   // 日志：读的是 journald 里 relay 自己写的那份，与 `journalctl -u <unit>` 同一来源。
   // 过滤在本地做而不是用 journalctl 的 -g：那个参数要 systemd 237+，
   // 老版本上会直接报错而不是忽略。
@@ -1030,6 +1116,8 @@ wss.on('connection', (socket, request) => {
           if (verdict === 'ok') {
             const record = registry.get(deviceId)
             role = 'device'
+            // 登记在线表：共享模型配置的广播靠它找人（与房间无关）
+            deviceSockets.set(deviceId, socket)
             send(socket, {
               t: 'hello_ok',
               device_id: deviceId,
@@ -1098,6 +1186,8 @@ wss.on('connection', (socket, request) => {
         const issued = registry.enroll(deviceId, frame.meta || peer, Date.now(), verdict.id)
         enrollTable.markUsed(verdict.id)
         role = 'device'
+        // 登记在线表：共享模型配置的广播靠它找人（与房间无关）
+        deviceSockets.set(deviceId, socket)
         send(socket, {
           t: 'hello_ok',
           device_id: deviceId,
@@ -1257,6 +1347,87 @@ wss.on('connection', (socket, request) => {
           send(entry.phone, { t: 'data', tab: frame.tab, payload: frame.payload })
           break
         }
+        case 'models_pull': {
+          // 拉共享模型配置。payload 是密文，这里只原样转手，不理解内容。
+          const bucket = bucketOf(deviceId)
+          const record = modelConfig.get(bucket)
+          log.info('models_pulled', { device: deviceId, bucket })
+          send(socket, {
+            t: 'models_state',
+            revision: record?.revision ?? 0,
+            payload: record?.payload ?? '',
+            updatedAt: record?.updatedAt ?? 0,
+            updatedBy: record?.updatedBy ?? '',
+          })
+          break
+        }
+        case 'models_push': {
+          const bucket = bucketOf(deviceId)
+          const gate = modelsPushLimiter.hit(deviceId)
+          if (!gate.allowed) {
+            log.warn('models_rate_limited', {
+              device: deviceId,
+              bucket,
+              gate: 'models_push',
+              count: gate.count,
+              limit: MODELS_PUSH_PER_MIN,
+            })
+            return send(socket, {
+              t: 'error',
+              code: 'rate_limited',
+              message: '推送过于频繁，请稍后再试',
+            })
+          }
+          const result = modelConfig.push(
+            bucket,
+            frame.payload,
+            deviceId,
+            frame.base_revision,
+            frame.force === true,
+          )
+          if (result.conflict) {
+            // 不覆盖、不清桶：把当前状态原样带回，桌面端据此弹确认框，
+            // 用户按过确认才会带 force 重推。
+            log.warn('models_conflict', {
+              device: deviceId,
+              bucket,
+              count: result.revision,
+            })
+            return send(socket, {
+              t: 'models_conflict',
+              revision: result.revision,
+              updatedAt: result.updatedAt,
+              updatedBy: result.updatedBy,
+            })
+          }
+          if (!result.ok) {
+            return send(socket, {
+              t: 'error',
+              code: result.error,
+              message: result.message,
+            })
+          }
+          log.info('models_pushed', {
+            device: deviceId,
+            bucket,
+            count: result.revision,
+            bytes: Buffer.byteLength(String(frame.payload ?? ''), 'utf8'),
+          })
+          // 广播只带「有更新」，不带内容：收到帧的机器自己来拉。
+          // 带全文会让同桶 N 台机器同时各收一份完整配置，而它们大概率
+          // 本来就要再拉一次（本地 revision 未知）。
+          const notice = { t: 'models_updated', at: result.at, by: deviceId }
+          let notified = 0
+          for (const peerSocket of peersInBucket(bucket, deviceId)) {
+            send(peerSocket, notice)
+            notified += 1
+          }
+          send(socket, { t: 'models_pushed', revision: result.revision, at: result.at })
+          if (notified > 0) {
+            log.info('models_broadcast', { device: deviceId, bucket, count: notified })
+          }
+          break
+        }
         case 'ping': {
           send(socket, { t: 'pong' })
           break
@@ -1304,6 +1475,11 @@ wss.on('connection', (socket, request) => {
   }
 
   socket.on('close', () => {
+    // 摘在线表：只删自己这一条。同设备重连（新 socket 已登记）时不能删，
+    // 否则广播会漏掉正在用的那台机器——表现是「推送成功但别的电脑没反应」。
+    if (role === 'device' && deviceSockets.get(deviceId) === socket) {
+      deviceSockets.delete(deviceId)
+    }
     if (role === 'device' && entry?.device === socket) {
       // 桌面端断线：房间保留，只摘设备指针。断线即销毁会让桌面端重连
       // 后拿到全新房间（新 roomId + 新 key），手机上的链接当场作废。

@@ -583,6 +583,47 @@ export default {
     remoteCodePanelHint: '请在手机上手动输入。链接与二维码里都不含这串数字。',
     remoteLockoutTitle: '远程控制已被停止',
     remoteLockoutDefault: '验证码连续输错 3 次，可能是有人在尝试访问。如需继续请重新开启。',
+    /* ---------- 共享模型配置同步 ---------- */
+    remoteModelsSyncTitle: '模型配置同步',
+    remoteModelsSyncEnabled: '启用同步',
+    remoteModelsSyncHint:
+      '开启后，本机的供应商与模型配置（含 API Key）会用同步密钥加密后上传到中转服务，同一把注册码下的其他电脑可以拉取。每天首次启动自动拉一次，其他电脑推送后也会自动更新。',
+    remoteModelsSyncEnableTitle: '开启模型配置同步',
+    remoteModelsSyncEnableConfirm:
+      '开启后供应商配置（含 API Key）会上传并保存在你的中转服务器上：内容是加密的，中转服务本身读不到，但同一把注册码下的其他电脑可以解密查看。\n\n同步密钥请务必记住——丢失后共享配置无法解密，只能删掉重新推送一份。',
+    remoteModelsSyncKey: '同步密钥',
+    remoteModelsSyncKeyHint:
+      '同一把注册码下的所有电脑必须填同一个口令。它只用来在本地加解密，不会上传；丢了它桶内配置永久解不开。',
+    remoteModelsSyncKeyPlaceholder: '设一个口令',
+    remoteModelsSyncKeySet: '已设置（留空表示不变）',
+    remoteModelsSyncKeySaved: '同步密钥已保存',
+    remoteModelsSyncLast: '上次同步',
+    remoteModelsSyncNever: '尚未同步',
+    remoteModelsSyncPull: '拉取共享配置',
+    remoteModelsSyncPulling: '拉取中…',
+    remoteModelsSyncPush: '推送本机配置',
+    remoteModelsSyncPushing: '推送中…',
+    remoteModelsSyncPullTitle: '拉取共享模型配置',
+    remoteModelsSyncPullConfirm:
+      '将用中转服务上的共享配置覆盖本机同名供应商，并把新供应商合并进 models.yml。\n\n若本机在这些供应商下手工改过配置（如 compat 补丁），那些改动会被推送方那份替换掉。拉取成功后正在运行的会话会自动刷新模型清单。',
+    remoteModelsSyncPullDone: '已合并 {n} 个供应商',
+    remoteModelsSyncPushTitle: '推送本机模型配置',
+    remoteModelsSyncPushConfirm:
+      '将把本机全部供应商与模型配置（含 API Key，加密后）推送到中转服务，覆盖该组的共享配置。\n\n同一把注册码下的其他电脑会收到更新提示。建议先确认其他电脑没有未推送的改动。',
+    remoteModelsSyncPushDone: '已推送（版本 {revision}）',
+    remoteModelsSyncConflictTitle: '共享配置已被其他电脑更新',
+    remoteModelsSyncConflictConfirm:
+      '另一台设备（{device}）在 {at} 推送过配置（当前版本 {revision}）。仍要覆盖吗？\n\n覆盖后对方那份改动会被你的本机配置替换，且无法自动恢复。',
+    remoteModelsSyncConflictAgain: '仍处于冲突状态，请重新拉取后再试',
+    remoteModelsSyncFailed: '同步失败：{error}',
+    remoteModelsSyncUnknownDevice: '未知设备',
+    remoteModelsSyncNote:
+      '同步按注册码分组：同一把码下的电脑共享配置，不同码之间互不可见。删除某台电脑上的供应商不会同步到其他电脑。',
+    /* ---------- 切换注册码 ---------- */
+    remoteEnrollSwitchTitle: '切换注册码编号',
+    remoteEnrollSwitchConfirm:
+      '将把注册码编号从「{from}」改为「{to}」。\n\n编号决定模型配置同步的分组：切换后本机会改用新编号对应的配置组，当前组的供应商不再参与同步（数据仍保留在中转服务上，随时可以切回）。本机会自动重新登记。',
+    remoteEnrollUnset: '未指定',
     backToWorkbench: '返回工作区',
     greetingNight: '夜深了，继续攻克问题',
     greetingMorning: '早上好呀，新的一天开始啦',

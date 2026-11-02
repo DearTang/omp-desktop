@@ -23,10 +23,15 @@ import {
   remoteResetEnrollment,
   remoteSetCode,
   remoteSetEnabled,
+  remoteSetModelsSyncEnabled,
+  remoteSetModelsSyncKey,
+  remoteModelsPull,
+  remoteModelsPush,
   remoteSnapshot,
   remoteUpdateConfig,
 } from '@/api/omp/commands'
 import type { RemoteCodeMode, RemotePhase, RemoteSnapshot } from '@/api/omp/types'
+import { conflictOf, pullModels, pushModels } from '@/services/omp/model-sync'
 import { logError } from '@/services/logger'
 
 defineOptions({ name: 'RemoteControlPanel' })
@@ -173,9 +178,32 @@ async function run(action: () => Promise<RemoteSnapshot>, successKey?: string): 
   }
 }
 
-/** 失焦即存。地址 / 注册码 / 编号三项共用同一入口。 */
+/**
+ * 失焦即存。地址 / 注册码 / 编号三项共用同一入口。
+ *
+ * 编号变更额外弹一次确认：换编号等于换到另一把注册码对应的配置组，
+ * 之后拉到的、推上去的都是那一组的配置。注册码对用户是不可见的服务端概念，
+ * 静默换组会让「我的供应商怎么少了」这类问题无从排查。
+ */
 function saveAndReset(): Promise<void> {
   return run(async () => {
+    const nextEnrollId = enrollIdDraft.value.trim()
+    const prevEnrollId = (snapshot.value?.config.enrollId ?? '').trim()
+    if (nextEnrollId !== prevEnrollId) {
+      const confirmed = await confirmDialog({
+        title: t('omp.remoteEnrollSwitchTitle'),
+        message: t('omp.remoteEnrollSwitchConfirm', {
+          from: prevEnrollId || t('omp.remoteEnrollUnset'),
+          to: nextEnrollId || t('omp.remoteEnrollUnset'),
+        }),
+        type: 'warning',
+      })
+      if (!confirmed) {
+        // 放弃：把草稿拨回原值，否则界面显示的是没保存上去的新编号
+        enrollIdDraft.value = prevEnrollId
+        return snapshot.value as RemoteSnapshot
+      }
+    }
     const next = await saveConfig()
     onConfigSaved()
     return next
@@ -254,6 +282,133 @@ function saveTtl(days: number): void {
 
 function saveViewOnly(readOnly: boolean): void {
   void run(() => remoteUpdateConfig({ viewOnly: readOnly }))
+}
+
+/* ---------- 共享模型配置同步 ---------- */
+
+/** 同步密钥输入框的本地草稿。失焦即存；已设置时留空表示「不变」。 */
+const syncKeyDraft = ref('')
+const syncKeyVisible = ref(false)
+/** 同步进行中（拉取 / 推送各自置位，按钮据此禁用） */
+const syncing = ref<'pull' | 'push' | null>(null)
+/** 上次同步时间（毫秒；0 = 从未同步） */
+const lastSyncAt = ref(0)
+
+const modelsSyncEnabled = computed(() => snapshot.value?.config.modelsSyncEnabled ?? false)
+const modelsSyncKeySet = computed(() => snapshot.value?.config.modelsSyncKeySet ?? false)
+
+/**
+ * 开启同步的一次性确认。
+ *
+ * 必须弹：这个开关会把供应商配置（含 API Key，加密后）推送到中转服务，
+ * 凭据的存放位置从此多一处。静默开启等于替用户做了一个他不知道的安全决策。
+ */
+async function confirmEnableSync(): Promise<void> {
+  const confirmed = await confirmDialog({
+    title: t('omp.remoteModelsSyncEnableTitle'),
+    message: t('omp.remoteModelsSyncEnableConfirm'),
+    type: 'warning',
+  })
+  if (!confirmed) return
+  await run(() => remoteSetModelsSyncEnabled(true), 'omp.remoteModelsSyncEnabledToast')
+}
+
+function toggleModelsSync(enabled: boolean): void {
+  if (enabled) {
+    void confirmEnableSync()
+    return
+  }
+  void run(() => remoteSetModelsSyncEnabled(false))
+}
+
+/** 同步密钥失焦即存。留空 = 保持原值（与注册码同款语义）。 */
+function saveSyncKey(): void {
+  const key = syncKeyDraft.value.trim()
+  if (!key) {
+    syncKeyDraft.value = ''
+    return
+  }
+  void run(() => remoteSetModelsSyncKey(key), 'omp.remoteModelsSyncKeySaved').then(() => {
+    syncKeyDraft.value = ''
+  })
+}
+
+/**
+ * 拉取共享配置。先弹摘要确认——拉取会写本机 models.yml（凭据文件），
+ * 且按 provider 段整体替换，本机在该 provider 下的手写键会被推送方那份覆盖。
+ */
+async function confirmPull(): Promise<void> {
+  const confirmed = await confirmDialog({
+    title: t('omp.remoteModelsSyncPullTitle'),
+    message: t('omp.remoteModelsSyncPullConfirm'),
+  })
+  if (!confirmed) return
+  syncing.value = 'pull'
+  try {
+    const report = await pullModels()
+    lastSyncAt.value = report.updatedAt
+    toast(t('omp.remoteModelsSyncPullDone', { n: report.imported }), { type: 'success' })
+  } catch (error) {
+    toast(t('omp.remoteModelsSyncFailed', { error: error instanceof Error ? error.message : String(error) }), {
+      type: 'warning',
+    })
+  } finally {
+    syncing.value = null
+  }
+}
+
+/**
+ * 推送本机配置。先弹确认（含 API Key、将覆盖全组共享配置），
+ * 撞乐观锁时再弹一次覆盖确认——两次分别是「要不要推」和「要不要抹掉别人那份」。
+ */
+async function confirmPush(): Promise<void> {
+  const confirmed = await confirmDialog({
+    title: t('omp.remoteModelsSyncPushTitle'),
+    message: t('omp.remoteModelsSyncPushConfirm'),
+    type: 'warning',
+  })
+  if (!confirmed) return
+  syncing.value = 'push'
+  try {
+    const report = await pushModels(false)
+    const conflict = conflictOf(report)
+    if (conflict) {
+      const override = await confirmDialog({
+        title: t('omp.remoteModelsSyncConflictTitle'),
+        message: t('omp.remoteModelsSyncConflictConfirm', {
+          revision: conflict.revision,
+          device: conflict.updatedBy || t('omp.remoteModelsSyncUnknownDevice'),
+          at: formatSyncTime(conflict.updatedAt),
+        }),
+        type: 'warning',
+      })
+      if (!override) return
+      const forced = await pushModels(true)
+      if (conflictOf(forced)) {
+        toast(t('omp.remoteModelsSyncConflictAgain'), { type: 'warning' })
+        return
+      }
+      lastSyncAt.value = forced.at
+      toast(t('omp.remoteModelsSyncPushDone', { revision: forced.revision }), { type: 'success' })
+      return
+    }
+    lastSyncAt.value = report.at
+    toast(t('omp.remoteModelsSyncPushDone', { revision: report.revision }), { type: 'success' })
+  } catch (error) {
+    toast(t('omp.remoteModelsSyncFailed', { error: error instanceof Error ? error.message : String(error) }), {
+      type: 'warning',
+    })
+  } finally {
+    syncing.value = null
+  }
+}
+
+/** 同步时间 → 可读文本。0 = 从未同步。 */
+function formatSyncTime(at: number): string {
+  if (!at) return t('omp.remoteModelsSyncNever')
+  const date = new Date(at)
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
 function copyLink(): void {
@@ -452,6 +607,81 @@ onUnmounted(() => {
       </div>
 
       <p v-if="prerequisite" class="block-hint warn">{{ prerequisite }}</p>
+    </section>
+
+    <!-- 模型配置同步：多台电脑共用一套供应商配置。默认关，开启前有一次确认 -->
+    <section v-if="snapshot?.config.enabled" class="settings-block">
+      <h3 class="block-title">{{ t('omp.remoteModelsSyncTitle') }}</h3>
+
+      <div class="field-row">
+        <span class="field-label">
+          {{ t('omp.remoteModelsSyncEnabled') }}
+          <el-tooltip :content="t('omp.remoteModelsSyncHint')" placement="top">
+            <MyIconButton name="Guide" :label="t('omp.remoteHintLabel')" :box-size="20" :size="13" />
+          </el-tooltip>
+        </span>
+        <div class="field-control">
+          <MyToggle
+            :model-value="modelsSyncEnabled"
+            :disabled="busy"
+            @update:model-value="(value) => toggleModelsSync(value === true)"
+          />
+        </div>
+      </div>
+
+      <template v-if="modelsSyncEnabled">
+        <!-- 同步密钥：口令本身，Rust 侧不回显，留空即「保持原值」 -->
+        <div class="field-row">
+          <span class="field-label">
+            {{ t('omp.remoteModelsSyncKey') }}
+            <el-tooltip :content="t('omp.remoteModelsSyncKeyHint')" placement="top">
+              <MyIconButton name="Guide" :label="t('omp.remoteHintLabel')" :box-size="20" :size="13" />
+            </el-tooltip>
+          </span>
+          <div class="field-control">
+            <el-input
+              v-model="syncKeyDraft"
+              class="url-input sync-key-input"
+              :type="syncKeyVisible ? 'text' : 'password'"
+              :placeholder="
+                modelsSyncKeySet ? t('omp.remoteModelsSyncKeySet') : t('omp.remoteModelsSyncKeyPlaceholder')
+              "
+              @blur="saveSyncKey"
+              @keyup.enter="saveSyncKey"
+            >
+              <template #suffix>
+                <MyIconButton
+                  :name="syncKeyVisible ? 'Hide' : 'View'"
+                  :label="syncKeyVisible ? t('omp.remoteSecretHide') : t('omp.remoteSecretShow')"
+                  :active="syncKeyVisible"
+                  :box-size="22"
+                  :size="14"
+                  @click="syncKeyVisible = !syncKeyVisible"
+                />
+              </template>
+            </el-input>
+          </div>
+        </div>
+
+        <!-- 上次同步时间 + 两个按钮。分开而不是一个「同步」：
+             拉取写本机、推送覆盖全组，两者的确认内容不同 -->
+        <div class="field-row">
+          <span class="field-label">{{ t('omp.remoteModelsSyncLast') }}</span>
+          <div class="field-control">
+            <span class="enroll-state">{{ formatSyncTime(lastSyncAt) }}</span>
+            <MyButton size="small" variant="secondary" outline :disabled="syncing !== null" @click="confirmPull">
+              <MyIcon name="Download" />
+              <span>{{ syncing === 'pull' ? t('omp.remoteModelsSyncPulling') : t('omp.remoteModelsSyncPull') }}</span>
+            </MyButton>
+            <MyButton size="small" variant="secondary" outline :disabled="syncing !== null" @click="confirmPush">
+              <MyIcon name="Upload" />
+              <span>{{ syncing === 'push' ? t('omp.remoteModelsSyncPushing') : t('omp.remoteModelsSyncPush') }}</span>
+            </MyButton>
+          </div>
+        </div>
+
+        <p class="block-hint">{{ t('omp.remoteModelsSyncNote') }}</p>
+      </template>
     </section>
 
     <section v-if="snapshot?.config.enabled" class="settings-block">

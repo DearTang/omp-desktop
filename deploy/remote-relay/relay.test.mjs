@@ -2141,3 +2141,256 @@ test('stdin 是 /dev/null 时不会启动即退出', async () => {
     rmSync(devicesFile, { force: true })
   }
 })
+
+/* ---------------- 共享模型配置 ---------------- */
+
+/**
+ * 下面四个用例跑在**同一个 relay 实例、同一把注册码**上，因此共享同一个桶，
+ * revision 会跨用例累加。所以断言一律不写死版本号：先拉一次拿到当前值，
+ * 再以它为基准推。
+ */
+const PAYLOAD_A = 'ciphertext-from-machine-a'
+
+/** 拉一次拿到当前 revision，供后续推送作 baseRevision。 */
+async function currentRevision(device) {
+  device.send({ t: 'models_pull' })
+  const state = await device.wait((f) => f.t === 'models_state')
+  return state.revision
+}
+
+test('拉取空桶：revision 0 且 payload 为空，不当成错误', async () => {
+  // 单独起一个实例，避开其它用例推进去的 revision
+  const port = PORT + 43
+  const dir = join(tmpdir(), `omp-relay-models-empty-${process.pid}`)
+  mkdirSync(dir, { recursive: true })
+  const instance = await startRelay(port, {
+    CONNECT_PER_MIN: '5000',
+    ENROLL_ATTEMPT_PER_MIN: '5000',
+    MAX_DEVICES: '500',
+    MODELS_CONFIG_FILE: join(dir, 'models.json'),
+    DEVICES_FILE: join(dir, 'devices.json'),
+  })
+  try {
+    const device = await connectDevice({ port })
+    device.send({ t: 'models_pull' })
+    const state = await device.wait((f) => f.t === 'models_state')
+    assert.equal(state.revision, 0)
+    assert.equal(state.payload, '')
+  } finally {
+    instance.proc.killRelay()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('推送后拉回同一份密文：relay 原样存、原样取', async () => {
+  const device = await connectDevice()
+  const base = await currentRevision(device)
+  device.send({ t: 'models_push', base_revision: base, force: false, payload: PAYLOAD_A })
+  const pushed = await device.wait((f) => f.t === 'models_pushed' || f.t === 'models_conflict')
+  assert.equal(pushed.t, 'models_pushed', `首推不该冲突：${JSON.stringify(pushed)}`)
+  assert.equal(pushed.revision, base + 1)
+
+  device.send({ t: 'models_pull' })
+  const state = await device.wait((f) => f.t === 'models_state')
+  assert.equal(state.revision, base + 1)
+  assert.equal(state.payload, PAYLOAD_A, '密文必须逐字节原样返回')
+  // updatedBy 是推送方设备号（connectDevice 用 dev-t<N> 递增）
+  assert.ok(state.updatedBy.startsWith('dev-t'), `updatedBy 应是设备号，实际 ${state.updatedBy}`)
+})
+
+test('同桶其他设备收到 models_updated 广播，推送方自己不收', async () => {
+  const a = await connectDevice()
+  const b = await connectDevice()
+  const base = await currentRevision(a)
+  a.send({ t: 'models_push', base_revision: base, force: false, payload: PAYLOAD_A })
+  const first = await a.wait((f) => f.t === 'models_pushed' || f.t === 'models_conflict' || f.t === 'error')
+  assert.equal(first.t, 'models_pushed', `第一次推送应成功：${JSON.stringify(first)}`)
+  // 广播与推送应答是同一轮发出的，谁先到不确定：wait() 只扫调用之后的帧，
+  // 会漏掉已经到达的那一帧。这里从零开始等第 1 个，避开竞态。
+  const firstNotice = await b.waitNth((f) => f.t === 'models_updated', 1)
+  assert.ok(firstNotice.by.startsWith('dev-t'), '广播要带上推送方设备号')
+
+  // 第二次推送：B 应当再收到一次广播
+  a.send({ t: 'models_push', base_revision: base + 1, force: false, payload: 'ciphertext-2' })
+  const second = await a.wait((f) => f.t === 'models_pushed' || f.t === 'models_conflict' || f.t === 'error')
+  assert.equal(second.t, 'models_pushed', `第二次推送应成功：${JSON.stringify(second)}`)
+  const notice = await b.waitNth((f) => f.t === 'models_updated', 2)
+  assert.equal(notice.by, firstNotice.by, '两次广播的推送方应一致')
+  // A 自己那侧不该收到（广播排除了发送者）
+  await new Promise((r) => setTimeout(r, 200))
+  const ownNotices = a.frames.filter((f) => f.t === 'models_updated')
+  assert.equal(ownNotices.length, 0, '推送方自己不该收到自己的广播')
+})
+
+test('base_revision 不匹配返回 conflict 且不覆盖', async () => {
+  const a = await connectDevice()
+  const base = await currentRevision(a)
+  a.send({ t: 'models_push', base_revision: base, force: false, payload: 'first' })
+  const ok = await a.wait((f) => f.t === 'models_pushed')
+  assert.equal(ok.revision, base + 1)
+
+  // 带一个过期的 base_revision 推：必须冲突而不是静默覆盖
+  a.send({ t: 'models_push', base_revision: base, force: false, payload: 'stale' })
+  const conflict = await a.wait((f) => f.t === 'models_conflict')
+  assert.equal(conflict.revision, base + 1, '冲突要带回当前版本号')
+  assert.ok(conflict.updatedAt > 0, '冲突要带回当前更新时间')
+  assert.ok(conflict.updatedBy, '冲突要带回当前推送方')
+
+  // 桶里的内容没变
+  a.send({ t: 'models_pull' })
+  const state = await a.wait((f) => f.t === 'models_state')
+  assert.equal(state.payload, 'first', '冲突时不得覆盖')
+})
+
+test('force 覆盖成功并递增 revision', async () => {
+  const a = await connectDevice()
+  const base = await currentRevision(a)
+  a.send({ t: 'models_push', base_revision: base, force: false, payload: 'v1' })
+  await a.wait((f) => f.t === 'models_pushed')
+
+  // 用户在弹出的确认框里按过「仍要覆盖」后才带 force
+  a.send({ t: 'models_push', base_revision: base, force: true, payload: 'v2-forced' })
+  const pushed = await a.wait((f) => f.t === 'models_pushed')
+  assert.equal(pushed.revision, base + 2)
+
+  a.send({ t: 'models_pull' })
+  const state = await a.wait((f) => f.t === 'models_state')
+  assert.equal(state.payload, 'v2-forced')
+})
+
+test('空 payload 被拒：不把「什么都没推」当成一次推送', async () => {
+  const a = await connectDevice()
+  a.send({ t: 'models_push', base_revision: 0, force: false, payload: '' })
+  const error = await a.wait((f) => f.t === 'error')
+  assert.equal(error.code, 'empty_payload')
+})
+
+test('推送限流：连点得到明确的 rate_limited 而不是静默丢弃', async () => {
+  // 独立实例 + 阈值 2：主实例的阈值很宽，测不到限流
+  const port = PORT + 40
+  const instance = await startRelay(port, {
+    CONNECT_PER_MIN: '5000',
+    ENROLL_ATTEMPT_PER_MIN: '5000',
+    MAX_DEVICES: '500',
+    MODELS_PUSH_PER_MIN: '2',
+  })
+  try {
+    const device = await connectDevice({ port })
+    const payloads = ['p1', 'p2', 'p3']
+    const replies = []
+    for (const [index, payload] of payloads.entries()) {
+      device.send({ t: 'models_push', base_revision: index, force: false, payload })
+      // 前两次成功（revision 0→2），第三次踩限流
+      replies.push(
+        await device.wait((f) => f.t === 'models_pushed' || f.t === 'models_conflict' || f.t === 'error'),
+      )
+    }
+    const last = replies.at(-1)
+    assert.equal(last.t, 'error', `第三次推送应被限流，实际 ${JSON.stringify(last)}`)
+    assert.equal(last.code, 'rate_limited')
+    assert.match(last.message, /频繁/)
+  } finally {
+    instance.proc.killRelay()
+  }
+})
+
+describe('按注册码分桶', () => {
+  test('不同注册码之间互不可见', async () => {
+    // 独立实例 + 两把码
+    const port = PORT + 41
+    const dir = join(tmpdir(), `omp-relay-models-buckets-${process.pid}`)
+    mkdirSync(dir, { recursive: true })
+    const keysFile = join(dir, 'keys.json')
+    const table = new EnrollKeyTable(keysFile, () => {})
+    const codeA = table.create('A').secret
+    const codeB = table.create('B').secret
+
+    const instance = await startRelay(port, {
+      DEVICE_SECRET: '',
+      ENROLL_KEYS_FILE: keysFile,
+      DEVICES_FILE: join(dir, 'devices.json'),
+      MODELS_CONFIG_FILE: join(dir, 'models.json'),
+      CONNECT_PER_MIN: '5000',
+      ENROLL_ATTEMPT_PER_MIN: '5000',
+      MAX_DEVICES: '500',
+    })
+    try {
+      const a = await connect(port)
+      await a.open()
+      a.send({ t: 'hello', device_id: 'dev-a', protocol: 2, enroll: codeA, meta: 'test' })
+      await a.wait((f) => f.t === 'hello_ok')
+      const b = await connect(port)
+      await b.open()
+      b.send({ t: 'hello', device_id: 'dev-b', protocol: 2, enroll: codeB, meta: 'test' })
+      await b.wait((f) => f.t === 'hello_ok')
+
+      // A 推送：B 不该收到广播（不同桶）
+      a.send({ t: 'models_push', base_revision: 0, force: false, payload: 'a-only' })
+      await a.wait((f) => f.t === 'models_pushed')
+      await new Promise((r) => setTimeout(r, 200))
+      assert.equal(
+        b.frames.filter((f) => f.t === 'models_updated').length,
+        0,
+        '不同注册码之间不该收到广播',
+      )
+
+      // B 拉到的仍是空桶，不是 A 那份
+      b.send({ t: 'models_pull' })
+      const stateB = await b.wait((f) => f.t === 'models_state')
+      assert.equal(stateB.revision, 0, 'B 的桶应该是空的')
+      assert.equal(stateB.payload, '')
+
+      // A 拉回自己那份
+      a.send({ t: 'models_pull' })
+      const stateA = await a.wait((f) => f.t === 'models_state')
+      assert.equal(stateA.payload, 'a-only')
+    } finally {
+      instance.proc.killRelay()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('同一把码下的两台设备共享同一个桶', async () => {
+    const port = PORT + 42
+    const dir = join(tmpdir(), `omp-relay-models-same-${process.pid}`)
+    mkdirSync(dir, { recursive: true })
+    const keysFile = join(dir, 'keys.json')
+    const table = new EnrollKeyTable(keysFile, () => {})
+    const code = table.create('shared').secret
+
+    const instance = await startRelay(port, {
+      DEVICE_SECRET: '',
+      ENROLL_KEYS_FILE: keysFile,
+      DEVICES_FILE: join(dir, 'devices.json'),
+      MODELS_CONFIG_FILE: join(dir, 'models.json'),
+      CONNECT_PER_MIN: '5000',
+      ENROLL_ATTEMPT_PER_MIN: '5000',
+      MAX_DEVICES: '500',
+    })
+    try {
+      const a = await connect(port)
+      await a.open()
+      a.send({ t: 'hello', device_id: 'dev-a2', protocol: 2, enroll: code, meta: 'test' })
+      await a.wait((f) => f.t === 'hello_ok')
+      const b = await connect(port)
+      await b.open()
+      b.send({ t: 'hello', device_id: 'dev-b2', protocol: 2, enroll: code, meta: 'test' })
+      await b.wait((f) => f.t === 'hello_ok')
+
+      a.send({ t: 'models_push', base_revision: 0, force: false, payload: 'shared-config' })
+      const pushed = await a.wait((f) => f.t === 'models_pushed' || f.t === 'error')
+      assert.equal(pushed.t, 'models_pushed', `推送应成功：${JSON.stringify(pushed)}`)
+      // 广播与应答同轮发出，可能先于本调用到达：从零等第 1 个，避开竞态
+      const notice = await b.waitNth((f) => f.t === 'models_updated', 1)
+      assert.equal(notice.by, 'dev-a2', '广播要带上推送方设备号')
+
+      b.send({ t: 'models_pull' })
+      const state = await b.wait((f) => f.t === 'models_state')
+      assert.equal(state.payload, 'shared-config', '同一把码下的设备应共享配置')
+      assert.equal(state.updatedBy, 'dev-a2')
+    } finally {
+      instance.proc.killRelay()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})

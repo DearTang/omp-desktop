@@ -22,6 +22,8 @@ import type {
   GitStatus,
   McpProbeResult,
   MarketplacePluginEntry,
+  ModelsPullReport,
+  ModelsPushReport,
   PluginCommandResult,
   PluginDoctorCheck,
   PluginListSnapshot,
@@ -1685,4 +1687,40 @@ export function remoteSetCode(mode: RemoteCodeMode, customCode?: string): Promis
     mode,
     customCode: customCode ?? null,
   })
+}
+
+/* ---------- 共享模型配置同步 ---------- */
+
+/**
+ * 开/关模型配置同步。默认关：它会把供应商配置（含 API Key，加密后）推送到中转服务。
+ */
+export function remoteSetModelsSyncEnabled(enabled: boolean): Promise<RemoteSnapshot> {
+  return invokeCommand<RemoteSnapshot>('remote_set_models_sync_enabled', { enabled })
+}
+
+/**
+ * 设置同步密钥（口令）。空串 = 清除，清除后推送/拉取都会拒绝执行。
+ *
+ * 密钥不回显：界面上只需要「已设置」这个结论，与设备密钥同款处理。
+ */
+export function remoteSetModelsSyncKey(key: string): Promise<RemoteSnapshot> {
+  return invokeCommand<RemoteSnapshot>('remote_set_models_sync_key', { key })
+}
+
+/**
+ * 拉取共享配置并写入本机 models.yml。
+ *
+ * 解密失败（密钥不匹配 / 数据损坏）会 reject——绝不静默跳过，
+ * 否则用户会以为同步成功而本机配置没变。
+ */
+export function remoteModelsPull(): Promise<ModelsPullReport> {
+  return invokeCommand<ModelsPullReport>('remote_models_pull')
+}
+
+/**
+ * 推送本机配置。`baseRevision` 取本地记账（首次为 0），`force` 是用户在
+ * 冲突确认框里按过「仍要覆盖」后的重推。
+ */
+export function remoteModelsPush(baseRevision: number, force: boolean): Promise<ModelsPushReport> {
+  return invokeCommand<ModelsPushReport>('remote_models_push', { baseRevision, force })
 }

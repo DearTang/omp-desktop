@@ -52,6 +52,13 @@ export const EVENTS = {
   enroll_key_imported: { security: true },
   enroll_code_unmatched: { security: false },
   enroll_keys_corrupt: { security: true },
+  // 共享模型配置（按注册码分桶）
+  models_pushed: { security: true },
+  models_pulled: { security: false },
+  models_broadcast: { security: false },
+  models_conflict: { security: true },
+  models_rate_limited: { security: true },
+  models_config_corrupt: { security: true },
   // 管理面板
   admin_audit: { security: true },
   admin_login_failed: { security: true },
@@ -84,6 +91,11 @@ const FIELDS = [
   'ms',
   'version',
   'file',
+  // 共享模型配置：桶标识与 payload 字节数。**不含 payload 本身**——
+  // 那是桌面端加密后的密文，虽然服务端看不懂，但把它写进日志等于
+  // 在磁盘上给每个组各存一份副本，与「只存一份」的初衷相反。
+  'bucket',
+  'bytes',
   // 管理面板审计：action/target/ok 是「谁对谁做了什么」的最小三件套，
   // 少任何一件这条日志就没法回答「是不是我改的」
   'action',
