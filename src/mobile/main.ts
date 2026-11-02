@@ -15,6 +15,10 @@
  * 用本地程序打开路径 / 超长输出落盘）由 `installWebBridge` 换成浏览器替身，
  * 否则它们在 Web 里是**静默哑火**——不报错、不提示，只是点了没反应。
  */
+// 必须第一个导入:桌面 hash 路由在模块求值时会把链接 fragment(#<key>)当成
+// 路由路径归一化成 #/<key>,房间密钥必须在它接管前截下来。
+// 详见 ./link-fragment.ts 顶部说明。
+import './link-fragment'
 import { createApp } from 'vue'
 // 样式加载链与桌面 main.ts 同序（缺一层就是一层视觉差异），pet/float 除外：
 // 那两块是桌宠与悬浮球的窗口样式，Web 产物不渲染。

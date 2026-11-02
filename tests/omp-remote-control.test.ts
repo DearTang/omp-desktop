@@ -27,6 +27,11 @@ function withLocation(href: string): void {
   })
 }
 
+/** relay 签发的密钥形状：randomBytes(16).toString('base64url') → 22 字符 base64url */
+const KEY1 = 'key1aaaaaaaaaaaaaaaaaa'
+const KEY_A = 'keyAaaaaaaaaaaaaaaaaaa'
+const KEY_SCAN = 'kSecretKey_9abcdefghij'
+
 describe('远程链接解析', () => {
   afterEach(() => {
     sessionStorage.clear()
@@ -34,15 +39,15 @@ describe('远程链接解析', () => {
   })
 
   it('room 取自路径、key 取自 fragment', () => {
-    withLocation('https://remote.example.com/r/abc123XYZ_-#kSecretKey_9')
+    withLocation(`https://remote.example.com/r/abc123XYZ_-#${KEY_SCAN}`)
     const link = parseLink()
     expect(link).not.toBeNull()
     expect(link?.room).toBe('abc123XYZ_-')
-    expect(link?.key).toBe('kSecretKey_9')
+    expect(link?.key).toBe(KEY_SCAN)
   })
 
   it('默认是只读权限，实际权限由 relay 的 hello_ok 决定', () => {
-    withLocation('https://remote.example.com/r/room1#key1')
+    withLocation(`https://remote.example.com/r/room1#${KEY1}`)
     expect(parseLink()?.access).toBe('view')
   })
 
@@ -69,9 +74,9 @@ describe('远程链接解析', () => {
     // 把 window.location 换成了普通对象，真实 history 动不了它，
     // 直接读 location.hash 永远还是原值，测不到真正的行为。
     const spy = vi.spyOn(history, 'replaceState').mockImplementation(() => {})
-    withLocation('https://remote.example.com/r/room1#key1')
+    withLocation(`https://remote.example.com/r/room1#${KEY1}`)
     const link = parseLink()
-    expect(link?.key).toBe('key1')
+    expect(link?.key).toBe(KEY1)
     expect(spy).toHaveBeenCalledWith(null, '', '/r/room1')
     spy.mockRestore()
   })
@@ -79,23 +84,52 @@ describe('远程链接解析', () => {
   it('刷新页面（fragment 已被抹掉）后从 sessionStorage 取回密钥，不用重新扫码', () => {
     const spy = vi.spyOn(history, 'replaceState').mockImplementation(() => {})
     // 第一拍：扫码进入，密钥按 room 落进 sessionStorage
-    withLocation('https://remote.example.com/r/room1#key1')
-    expect(parseLink()?.key).toBe('key1')
+    withLocation(`https://remote.example.com/r/room1#${KEY1}`)
+    expect(parseLink()?.key).toBe(KEY1)
     // 第二拍：刷新后的地址栏——replaceState 已把 fragment 抹掉
     withLocation('https://remote.example.com/r/room1')
     const revived = parseLink()
     expect(revived?.room).toBe('room1')
-    expect(revived?.key).toBe('key1')
+    expect(revived?.key).toBe(KEY1)
     spy.mockRestore()
   })
 
   it('存过的密钥按 room 分键，不串房', () => {
     const spy = vi.spyOn(history, 'replaceState').mockImplementation(() => {})
-    withLocation('https://remote.example.com/r/roomA#keyA')
-    expect(parseLink()?.key).toBe('keyA')
+    withLocation(`https://remote.example.com/r/roomA#${KEY_A}`)
+    expect(parseLink()?.key).toBe(KEY_A)
     withLocation('https://remote.example.com/r/roomB')
     expect(parseLink()).toBeNull()
     spy.mockRestore()
+  })
+
+  it('hash 路由把 fragment 归一化成 #/<key>（前导 /）后照样能解析', () => {
+    // v1.77.0 起远程端复用桌面壳，桌面路由是 hash 模式，模块求值时把
+    // '#<key>' 当成路由路径归一化成 '#/<key>'（vue-router 路径必须以 / 开头）。
+    // 线上故障：parseLink 读到的密钥多出前导 '/'，relay 比对失败 bad_key。
+    withLocation(`https://remote.example.com/r/room1#/${KEY1}`)
+    expect(parseLink()?.key).toBe(KEY1)
+  })
+
+  it('sessionStorage 里的历史污染值（前导 /）读取时归一化', () => {
+    // 修复前 parseLink 曾把带斜杠的密钥写进 sessionStorage；读取时归一化，
+    // 老用户刷新页面即可自愈，不用清存储重扫
+    withLocation('https://remote.example.com/r/room1')
+    sessionStorage.setItem('omp-remote-link:room1', `/${KEY1}`)
+    expect(parseLink()?.key).toBe(KEY1)
+  })
+
+  it('fragment 是路由路径（#/workbench）时不算密钥，回退 sessionStorage', () => {
+    // 进入应用后桌面路由会把 fragment 换成自己的路由（#/workbench 等），
+    // 此时密钥只能来自 sessionStorage——不能把路由名当成密钥发给 relay
+    withLocation('https://remote.example.com/r/room1#/workbench')
+    sessionStorage.setItem('omp-remote-link:room1', KEY1)
+    expect(parseLink()?.key).toBe(KEY1)
+  })
+
+  it('fragment 是路由路径且无存储时判定为无效链接（不能拿路由名当密钥）', () => {
+    withLocation('https://remote.example.com/r/room1#/workbench')
+    expect(parseLink()).toBeNull()
   })
 })
 

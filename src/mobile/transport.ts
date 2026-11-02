@@ -8,6 +8,7 @@
  * 浏览器不会把 fragment 发给服务器，所以中转服务与它前面的反代都看不到密钥。
  * 页面刷新后从 `location` 重新解析即可，不需要另存一份。
  */
+import { extractLinkKey, initialLinkFragment } from './link-fragment'
 
 /** 与 Rust 侧 `remote::protocol::RemoteTab` 同形。 */
 export interface RemoteTab {
@@ -172,6 +173,15 @@ const LINK_STORE_PREFIX = 'omp-remote-link:'
 /**
  * 从当前地址解析房间与密钥。路径不匹配说明不是通过二维码进来的。
  *
+ * 密钥来源按可信度排序:
+ * 1) 启动瞬间捕获的原始 fragment(initialLinkFragment,扫码/打开链接那一刻
+ *    的密钥)。桌面端「刷新二维码」轮换密钥但房间号不变,重扫新码必须用
+ *    新的,所以它优先于 sessionStorage 里的旧密钥;
+ * 2) 当前 location.hash——桌面 hash 路由接管后已把它归一化成 #/<key>,
+ *    剥掉斜杠即可还原;
+ * 3) sessionStorage——进入应用后 fragment 已被路由占用,页面刷新时的兜底
+ *    (读取时同样归一化,顺带修复历史版本写入的带斜杠污染值)。
+ *
  * 解析成功就把密钥从地址栏抹掉：它已经进了浏览器历史、书签和截图，
  * 而整个设计的前提就是「只有拿到这串的人才能进房间」。密钥由调用方
  * （RemoteTransport）留在内存里，不需要留在 URL 上。
@@ -185,10 +195,10 @@ export function parseLink(): LinkInfo | null {
   const match = /^\/r\/([A-Za-z0-9_-]+)$/.exec(location.pathname)
   const room = match?.[1]
   if (!room) return null
-  let key = location.hash.replace(/^#/, '')
+  let key = extractLinkKey(initialLinkFragment) || extractLinkKey(location.hash)
   if (!key) {
     try {
-      key = sessionStorage.getItem(`${LINK_STORE_PREFIX}${room}`) ?? ''
+      key = extractLinkKey(sessionStorage.getItem(`${LINK_STORE_PREFIX}${room}`) ?? '')
     } catch {
       // 隐私模式 / 存储被禁用：退回原行为，判定为无效链接
     }
