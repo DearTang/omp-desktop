@@ -58,7 +58,7 @@ import { getRunRecord, INTERRUPTED_REASON, pruneExpired, reconcileOnStart } from
 import { buildTagGroups, flattenByTime, mergeProjectOrder, orderProjects, UNTAGGED_KEY } from '@/services/omp/sidebar-order'
 import { nextCopyName } from '@/services/omp/session-copy-names'
 import { pushOne, resolveProjectIdentity } from '@/services/omp/session-sync'
-import { isTauriRuntime } from '@/api/omp/bridge'
+import { isTauriRuntime , canInvokeCommands } from '@/api/omp/bridge'
 import { requestUsageRefresh } from '@/services/omp/usage-refresh'
 import { copySession, pickFolder } from '@/api/omp/commands'
 import { forgetWorkspaceAliasSource, rekeyWorkspacePath } from '@/services/omp/workspace-aliases'
@@ -1482,13 +1482,13 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
         />
       </div>
       <!-- 定位当前会话：展开所属项目并滚动到那一行（多项目/长列表时快速找到当前会话） -->
-      <MyTooltip v-if="isTauriRuntime()" :content="t('omp.locateSession')" placement="bottom">
+      <MyTooltip v-if="canInvokeCommands()" :content="t('omp.locateSession')" placement="bottom">
         <button type="button" class="wb-tool-btn" :aria-label="t('omp.locateSession')" @click="locateActiveSession">
           <MyIcon name="Aim" />
         </button>
       </MyTooltip>
       <!-- 手动刷新：与 60s 自动刷新同一条路径（强制重扫） -->
-      <MyTooltip v-if="isTauriRuntime()" :content="t('common.refresh')" placement="bottom">
+      <MyTooltip v-if="canInvokeCommands()" :content="t('common.refresh')" placement="bottom">
         <button
           type="button"
           class="wb-tool-btn"
@@ -2613,6 +2613,10 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
   padding: 0 $space-1;
 }
 
+/* 项目标签：一枚带描边的小药丸。
+   底色用 --surface-translucent（低色度跟随外观主题色，透明度跟随「界面不透明度」滑杆），
+   描边用 --glass-border：此前是固定实色 --bg-elevated，壁纸模式下与玻璃侧栏叠成一块死灰，
+   且不随外观设置变化。 */
 .wb-group-tag {
   max-width: 90px;
   padding: 0 $space-1;
@@ -2622,7 +2626,8 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
   font-size: $fs-xs;
   line-height: 16px;
   color: var(--text-tertiary);
-  background: var(--bg-elevated);
+  background: var(--surface-translucent);
+  border: 1px solid var(--glass-border);
   border-radius: $radius-sm;
 }
 
@@ -2673,6 +2678,8 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
   min-width: 0;
 }
 
+/* 标签视图的标签组标题：与项目视图的项目标签同一套令牌（描边 + 跟随外观的底色）。
+   此前是透明无描边，标签名直接贴在玻璃侧栏上，扫一眼分不出哪行是分组头。 */
 .wb-tag-title {
   display: flex;
   align-items: center;
@@ -2681,8 +2688,8 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
   min-width: 0;
   min-height: 26px;
   padding: $space-1 $space-2;
-  border: none;
-  background: transparent;
+  border: 1px solid var(--glass-border);
+  background: var(--surface-translucent);
   color: var(--text-secondary);
   font: inherit;
   font-size: $fs-sm;
@@ -2694,7 +2701,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
   transition: background $duration-fast $ease-out, color $duration-fast $ease-out;
 
   &:hover {
-    background: var(--bg-elevated);
+    background: var(--surface-translucent-hover);
     color: var(--accent);
   }
 

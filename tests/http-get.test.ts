@@ -10,7 +10,7 @@ import { invoke } from '@tauri-apps/api/core'
 
 const state = vi.hoisted(() => ({ tauri: false }))
 
-vi.mock('@/api/omp/bridge', () => ({ isTauriRuntime: () => state.tauri }))
+vi.mock('@/api/omp/bridge', () => ({ isTauriRuntime: () => state.tauri, canInvokeCommands: () => true }))
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(async (command: string, args: Record<string, unknown>) => {

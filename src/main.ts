@@ -98,6 +98,10 @@ if (!isAuxiliaryWindow) {
   void import('@/services/omp/remote-session')
     .then(({ startRemoteSessionRequests }) => startRemoteSessionRequests())
     .catch((error: unknown) => logWarn('remote', '远程会话请求订阅启动失败', { message: String(error) }))
+  // 全功能 Web 端的命令代理：手机端 __cmd__ 帧的执行在渲染层（同 remote-session 模式）
+  void import('@/services/omp/remote-host')
+    .then(({ startRemoteCmdHost }) => startRemoteCmdHost())
+    .catch((error: unknown) => logWarn('remote', '远程命令代理启动失败', { message: String(error) }))
   // 会话同步的自动循环：默认关，用户开开关后由设置面板重启它
   void import('@/services/omp/session-sync')
     .then(({ startSessionSyncLoop }) => startSessionSyncLoop())

@@ -30,6 +30,7 @@ vi.mock('@/api/omp/bridge', async () => {
   const mock = await import('@/api/omp/mock')
   return {
     isTauriRuntime: () => true,
+    canInvokeCommands: () => true,
     invokeCommand: <T,>(cmd: string, args?: Record<string, unknown>) => {
       if (cmd === 'agent_start') startCalls.push(args ?? {})
       return mock.invokeMock<T>(cmd, args)

@@ -6,7 +6,8 @@
 ## 它做什么 / 不做什么
 
 - **做**：托管手机端页面；校验设备密钥；按房间把 `data` 帧在桌面端与手机之间转发；
-  按注册码分组存放共享模型配置与会话包的**密文**。
+  按注册码分组存放共享模型配置与会话包的**密文**；管理面板里做网页版本的热切换
+  （暂存 → 上线 → 回滚，不重启、不断会话）。
 - **不做**：**不解析任何会话内容**。`payload` 恒是 omp 的一行原始 NDJSON（或
   桌面端加密后的密文块），原样字符串转发与存储，一个字节都不看。想读你的对话只能去读桌面端的内存。
 
@@ -19,12 +20,21 @@
 npm install
 ```
 
-把手机端页面放进来（仓库根目录执行）：
+### 网页版本管理（推荐）
+
+relay 用 `current/` + `staging/` + `previous/` 三段式目录托管网页，切换在管理
+面板完成，**不重启进程、不断开在线会话**。首次部署先建好 `current/`：
 
 ```bash
-pnpm build:mobile
-cp -r dist-mobile/* deploy/remote-relay/public/
+pnpm build:mobile                                    # 仓库根目录
+mkdir -p deploy/remote-relay/current
+cp -r dist-mobile/* deploy/remote-relay/current/
 ```
+
+之后升级只用在面板点「检查更新 → 暂存 → 上线」，旧版自动进 `previous/` 供回滚。
+
+> 旧布局（页面直接放 `public/`）仍然可用：没有 `current/` 时按原样托管，
+> 但版本管理接口不可用。迁移就是把 `public/*` 挪进 `public/current/`。
 
 生成设备密钥并启动：
 
@@ -56,7 +66,8 @@ npm start
 | `PUBLIC_URL` | 请求的 Host 头 | 二维码里链接的域名，手机必须能打开 |
 | `PORT` | `8787` | 监听端口 |
 | `HOST` | `0.0.0.0` | 监听地址 |
-| `PUBLIC_DIR` | `./public` | 手机端静态页面目录 |
+| `PUBLIC_DIR` | `./public` | 网页版本根目录。其下 `current/`（在线）、`staging/`（待上线）、`previous/`（回滚用）；没有 `current/` 时按旧布局直接托管该目录 |
+| `WEB_RELEASE_URL` | 无 | 网页包下载地址模板，须含 `{version}` 占位符，如 `https://gitee.com/argustang/omp-desktop/releases/download/v{version}/remote-web-{version}.tar.gz`。留空 = 面板的「检查更新」不可用。**只接受配置里的地址，不接受请求体里的 URL**（否则面板成了 SSRF 跳板） |
 | `ROOM_TTL_MS` | 8 小时 | 房间的**绝对**存活上限（到点一律销毁，手机挂着也一样） |
 | `MAX_ROOMS` | `16` | 最大并发房间数 |
 | `ROOM_CREATE_PER_MIN` | `10` | 每条连接每分钟建房次数 |

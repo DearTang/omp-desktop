@@ -8,8 +8,20 @@ import { setupMyUII18n } from 'myui'
 import { createTranscriptState, type TranscriptState } from '@/services/omp/transcript'
 import type { OmpSession } from '@/services/omp/rpc-client'
 import { useOmpQueueStore, type QueuedMessage } from '@/stores/modules/omp-queue'
+import type * as ompCommands from '@/api/omp/commands'
 import ComposerBar from '@/views/workbench/components/ComposerBar.vue'
 import QueueEditDialog from '@/views/workbench/components/QueueEditDialog.vue'
+
+/** 编辑对话框「添加附件」要读图：桌面端走 Rust 的 read_image_file，这里给桩 */
+const pickFilesMock = vi.hoisted(() => vi.fn(async (): Promise<string[]> => []))
+const readImageFileMock = vi.hoisted(() =>
+  vi.fn(async (path: string) => ({ data: `base64-of-${path}`, mimeType: 'image/png' })),
+)
+
+vi.mock('@/api/omp/commands', async (importOriginal) => {
+  const actual = await importOriginal<typeof ompCommands>()
+  return { ...actual, pickFiles: pickFilesMock, readImageFile: readImageFileMock }
+})
 
 setupMyUII18n(i18n)
 
@@ -328,6 +340,65 @@ describe('ComposerBar 待提交队列的编辑对话框', () => {
     // 断言组件状态而不是 DOM：MyDialog teleport 到 body，document 上可能残留
     // 上一个用例的对话框，querySelector 会撞上它
     expect(wrapper.findComponent(QueueEditDialog).props('open')).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('可添加附件与图片：按扩展名分流，保存后写回队列项', async () => {
+    pickFilesMock.mockResolvedValueOnce(['C:\\img\\shot.png', 'C:\\doc\\note.txt'])
+    const { wrapper, queue } = await mountWithQueued('待加附件的消息')
+
+    await editButton(wrapper).trigger('click')
+    await flushPromises()
+
+    const addButton = [...dialogBox()!.closest('.my-dialog')!.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('添加附件'),
+    ) as HTMLButtonElement
+    addButton.click()
+    await flushPromises()
+
+    // 图片走 images 通道（base64 进 RPC），普通文件走附件通道（omp 按路径读）
+    expect(readImageFileMock).toHaveBeenCalledWith('C:\\img\\shot.png')
+    expect(dialogBox()!.querySelectorAll('.qe-image')).toHaveLength(1)
+    expect(dialogBox()!.querySelectorAll('.qe-attach')).toHaveLength(1)
+
+    const save = [...dialogBox()!.closest('.my-dialog')!.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('保存'),
+    ) as HTMLButtonElement
+    save.click()
+    await flushPromises()
+
+    const item = queue.items[0]
+    expect(item?.attachments).toEqual(['C:\\doc\\note.txt'])
+    expect(item?.images).toHaveLength(1)
+    expect(item?.images[0]?.data).toBe('base64-of-C:\\img\\shot.png')
+    // 附件清单必须跟着新附件重建：只写 images/attachments 不重建 text 会发错文件
+    expect(item?.text).toContain('C:\\doc\\note.txt')
+    expect(item?.summary).toBe('1 个附件 · 1 张图片')
+    wrapper.unmount()
+  })
+
+  it('重复选同一个附件不叠加，图片可多次添加', async () => {
+    pickFilesMock.mockResolvedValueOnce(['C:\\doc\\note.txt', 'C:\\img\\a.png'])
+    const { wrapper, queue } = await mountWithQueued('待加附件的消息', {
+      attachments: ['C:\\doc\\note.txt'],
+    })
+
+    await editButton(wrapper).trigger('click')
+    await flushPromises()
+    ;([...dialogBox()!.closest('.my-dialog')!.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('添加附件'),
+    ) as HTMLButtonElement).click()
+    await flushPromises()
+
+    const save = [...dialogBox()!.closest('.my-dialog')!.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('保存'),
+    ) as HTMLButtonElement
+    save.click()
+    await flushPromises()
+
+    // 附件按路径去重（同输入栏 addAttachmentPaths），图片不设路径去重
+    expect(queue.items[0]?.attachments).toEqual(['C:\\doc\\note.txt'])
+    expect(queue.items[0]?.images).toHaveLength(1)
     wrapper.unmount()
   })
 })

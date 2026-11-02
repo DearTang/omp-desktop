@@ -38,6 +38,8 @@ vi.mock('@/api/omp/bridge', async () => {
   const mock = await import('@/api/omp/mock')
   return {
     isTauriRuntime: () => true,
+    // 定位/刷新按钮的可见性判据：mock 里给 true 才能渲染出来（与桌面端一致）
+    canInvokeCommands: () => true,
     invokeCommand: <T,>(cmd: string, args?: Record<string, unknown>) => mock.invokeMock<T>(cmd, args),
     listenChannel: (channel: string, handler: (payload: Record<string, unknown>) => void) =>
       mock.subscribeMock(channel, handler),

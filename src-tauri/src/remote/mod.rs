@@ -131,6 +131,11 @@ pub struct RemoteSnapshot {
     pub code: String,
     /// 当前手机接入数（正常上限为 1，relay 单页配对）
     pub phones: usize,
+    /// 已接入的远程端（网页/手机）应用版本。
+    ///
+    /// 握手时由远程端自报（旧版桌面端没有这条链路，恒为空串）。
+    /// 面板据此提示「桌面端与网页版本不匹配」。
+    pub client_version: String,
     /// 最近一次失败原因（中文，可直接展示）；无失败时为空串
     pub message: String,
     pub tabs: Vec<RemoteTab>,
@@ -199,6 +204,16 @@ pub const LOCKOUT_EVENT: &str = "remote://lockout";
 /// session-registry（Rust 侧只握裸管道），所以这里只做转发：
 /// `{"t":"session_open","sessionId":…}` / `{"t":"session_create","cwd":…}`。
 pub const SESSION_REQUEST_EVENT: &str = "remote://session-request";
+/// 泛化命令代理的保留 tab。全功能 Web 端的命令请求/应答/事件全部借用既有
+/// `data` 帧承载——relay 是纯管道，`data` 是它保证透传的唯一业务通道，复用
+/// 意味着 relay 零改动、PROTOCOL_VERSION 不动，旧桌面端/旧手机端互不干扰。
+/// 不会与真实会话 tabId 冲突：那是渲染层生成的 uuid 风格标识。
+pub const REMOTE_CMD_TAB: &str = "__cmd__";
+
+/// 远程命令代理事件。Rust 只转发不执行：执行在渲染层（与 session_open 同一
+/// 模式——那里是恢复会话，这里是调用白名单内的任意命令），于是 200+ 个
+/// tauri 命令一个都不用在 Rust 侧写路由。
+pub const CMD_REQUEST_EVENT: &str = "remote://cmd-request";
 
 /// 同组其他设备推送了共享模型配置。渲染层收到即拉一次（带去抖）。
 ///
@@ -236,6 +251,8 @@ pub struct RemoteHub {
     view_only: Mutex<bool>,
     /// 当前房间用的验证码。本地生成、中转只做校验，所以这里就是真相来源。
     current_code: Mutex<String>,
+    /// 已接入的远程端自报的应用版本（握手时写入；空串 = 未握手或旧版客户端）。
+    client_version: Mutex<String>,
     phones: AtomicUsize,
     tabs: Mutex<Vec<RemoteTab>>,
     message: Mutex<String>,
@@ -336,6 +353,7 @@ impl RemoteHub {
             link: Mutex::new(None),
             view_only: Mutex::new(true),
             current_code: Mutex::new(String::new()),
+            client_version: Mutex::new(String::new()),
             phones: AtomicUsize::new(0),
             tabs: Mutex::new(Vec::new()),
             message: Mutex::new(String::new()),
@@ -363,6 +381,7 @@ impl RemoteHub {
             view_only: *lock(&self.view_only),
             code: lock(&self.current_code).clone(),
             phones: self.phones.load(Ordering::Relaxed),
+            client_version: lock(&self.client_version).clone(),
             message: lock(&self.message).clone(),
             tabs: lock(&self.tabs).clone(),
         }
@@ -481,6 +500,12 @@ impl RemoteHub {
             log::warn!("远程上行帧超限 {tab_id}：{} 字节，拒绝", payload.len());
             return;
         }
+        // 命令代理帧不进会话 stdin，也不受只读房间拦截——view 档要放行只读
+        // 命令（如读取模型列表/会话索引），档位 + 白名单的校验在渲染层做。
+        if tab_id == REMOTE_CMD_TAB {
+            self.on_phone_cmd(payload);
+            return;
+        }
         // 桌面端这一侧的兜底。只读房间里 relay 也会拦，但真正的写入动作
         // 发生在本模块（写 omp 的 stdin），而这里是唯一能保证「只读就是只读」
         // 的地方——中转漏检、或房间密钥泄露后有人直连中转，都不能把
@@ -520,6 +545,41 @@ impl RemoteHub {
                 log::warn!("远程上行写入失败 {runtime}：{error}");
             }
         });
+    }
+
+    /// 手机发来一条命令代理帧（`cmd_handshake` / `cmd_request` / `event_subscribe`）。
+    ///
+    /// 与 session_open 系列同款：整帧 emit 给渲染层，由它校验白名单并调用
+    /// invokeCommand 执行。附上房间档位快照（viewOnly）——view 档放行只读
+    /// 命令、control 档才放行写与动作，判定的唯一真源是这里的 view_only。
+    ///
+    /// 握手帧额外记下远程端自报的版本号：设置面板要据此提示「两端版本不匹配」。
+    fn on_phone_cmd(&self, payload: &str) {
+        let Ok(mut frame) = serde_json::from_str::<serde_json::Value>(payload) else {
+            log::warn!("远程命令帧不是合法 JSON，丢弃");
+            return;
+        };
+        let Some(map) = frame.as_object_mut() else {
+            log::warn!("远程命令帧不是 JSON 对象，丢弃");
+            return;
+        };
+        map.insert(
+            "viewOnly".to_string(),
+            serde_json::json!(*lock(&self.view_only)),
+        );
+        if frame.get("t").and_then(|value| value.as_str()) == Some("cmd_handshake") {
+            let version = frame
+                .get("version")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            *lock(&self.client_version) = version;
+            // 状态变了要推：面板上的版本提示依赖它
+            self.emit_status();
+        }
+        log::info!("远程：手机命令代理 {payload}，转交渲染层处理");
+        let _ = self.app.emit(CMD_REQUEST_EVENT, frame);
     }
 
     /// 渲染层推送会话列表。手机据此渲染首页。
@@ -1417,6 +1477,9 @@ impl RemoteHub {
                         }
                         RelayToDesktop::Left { phone_id } => {
                             self.phones.store(0, Ordering::Relaxed);
+                            // 远程端已断开：版本号随之失效，否则面板会一直显示
+                            // 上一个客户端的版本（那是别人的，不是现在这个）
+                            *lock(&self.client_version) = String::new();
                             log::info!("远程手机断开 {phone_id}");
                             self.set_phase(RemotePhase::Running, "");
                         }
@@ -1910,6 +1973,25 @@ pub fn remote_set_code(
 ) -> Result<RemoteSnapshot, String> {
     hub.set_code_mode(mode, custom_code)?;
     Ok(hub.snapshot())
+}
+
+/// 渲染层 → 手机的命令代理帧（`cmd_response` / `event_push`）。
+///
+/// 与 `on_phone_cmd` 对称的另一半：Rust 只打包进保留 tab，不解释内容。
+/// 远程未连接时 send() 自行丢弃——手机端的请求-响应配对靠超时收尾。
+#[tauri::command]
+pub fn remote_cmd_send(
+    hub: State<'_, std::sync::Arc<RemoteHub>>,
+    payload: String,
+) -> Result<(), String> {
+    if payload.len() > MAX_PAYLOAD_BYTES {
+        return Err(format!("命令代理帧超限：{} 字节", payload.len()));
+    }
+    hub.send(&DesktopToRelay::Data {
+        tab: REMOTE_CMD_TAB.to_string(),
+        payload,
+    });
+    Ok(())
 }
 
 #[cfg(test)]

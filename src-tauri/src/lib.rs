@@ -311,6 +311,8 @@ pub fn run() {
                 omp_env::omp_gc_apply,
                 omp_env::omp_commit_generate,
                 apps::open_in_app,
+                apps::pick_directory,
+                apps::read_omp_blob,
                 apps::open_html_export,
                 // 拖入的图片在 Tauri 下只有路径（HTML5 drop 被拦截），读成 base64 才能走多模态
                 image_files::read_image_file,
@@ -485,6 +487,7 @@ pub fn run() {
                 remote::remote_session_push,
                 remote::remote_session_pull,
                 remote::session_lease_probe,
+                remote::remote_cmd_send,
                 git::git_remote_url,
                 show_main_window,
                 notify_sound::play_done_sound,

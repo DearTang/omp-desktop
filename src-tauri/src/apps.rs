@@ -319,11 +319,110 @@ pub async fn open_in_app(target: String, path: String) -> Result<(), String> {
     .map_err(|error| format!("打开任务失败：{error}"))?
 }
 
+/// 在桌面端弹出原生目录选择框，把选中的绝对路径回给调用方。
+///
+/// 远程 Web 端（浏览器）没有本机文件系统权限，`plugin-dialog` 的前端调用
+/// 只在 Tauri webview 里成立。工作区/项目目录这类路径语义又必须在桌面端
+/// 解析，所以把选择动作放回 Rust：远程端点「选择文件夹」时由桌面弹框。
+#[tauri::command]
+pub async fn pick_directory(app: tauri::AppHandle, title: Option<String>) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut builder = app.dialog().file().set_title(title.unwrap_or_default());
+    builder = builder.set_directory("");
+    builder.pick_folder(move |picked| {
+        let _ = tx.send(picked.map(|path| path.to_string()));
+    });
+    rx.await.map_err(|_| "目录选择被中断".to_string())
+}
+
+/// blob 标识是否合法：只认非空 hex。
+///
+/// 这是任意文件读取的入口——`../` 之类的路径片段必须在拼路径**之前**挡掉，
+/// 不能只依赖 join 后的 canonicalize 检查（symlink 仍可能越界）。
+fn is_valid_blob_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// 读取 omp 的会话图片 blob（`~/.omp/agent/blobs/<hash>`），返回 base64。
+///
+/// 远程 Web 端拿不到本机 asset 协议（`convertFileSrc` 只在 Tauri webview 成立），
+/// 会话里的图因此在远程端一片空白。这里把字节读出来交给远程端渲染。
+///
+/// 只认 hex 文件名且必须落在 blobs 目录内：这是**任意文件读取**的入口，
+/// 放宽就等于把用户磁盘开放给房间密钥。
+#[tauri::command]
+pub async fn read_omp_blob(hash: String) -> Result<String, String> {
+    let name = hash.trim().to_string();
+    if !is_valid_blob_name(&name) {
+        return Err("blob 标识非法".to_string());
+    }
+    let app = tauri::async_runtime::spawn_blocking(move || {
+        // 主目录定位沿用仓库约定（USERPROFILE，非 Windows 回退 HOME）
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| "无法确定用户主目录".to_string())?;
+        let dir = home.join(".omp").join("agent").join("blobs");
+        let path = dir.join(&name);
+        // 再确认一次落点：join 不接受分隔符，但 symlink 仍可能指向别处。
+        let real_dir = std::fs::canonicalize(&dir).map_err(|e| format!("blob 目录不可读：{e}"))?;
+        let real = std::fs::canonicalize(&path).map_err(|e| format!("blob 不存在：{e}"))?;
+        if !real.starts_with(&real_dir) {
+            return Err("blob 路径越界".to_string());
+        }
+        let bytes = std::fs::read(&real).map_err(|e| format!("blob 读取失败：{e}"))?;
+        Ok::<String, String>(base64_encode(&bytes))
+    })
+    .await
+    .map_err(|error| format!("blob 读取任务失败：{error}"))??;
+    Ok(app)
+}
+
+/// 字节 → base64（标准字母表 + padding）。
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[(triple >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(triple >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { ALPHABET[(triple >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { ALPHABET[triple as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{is_duplicate_dir_open, DIR_DEDUPE_WINDOW};
+    use super::{base64_encode, is_duplicate_dir_open, is_valid_blob_name, DIR_DEDUPE_WINDOW};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn blob_name_only_accepts_hex() {
+        assert!(is_valid_blob_name("a1b2c3"));
+        assert!(is_valid_blob_name("DEADBEEF"));
+        // 路径片段 / 分隔符 / 空串都要被拒：这是任意文件读取的入口
+        assert!(!is_valid_blob_name(""));
+        assert!(!is_valid_blob_name("../secrets"));
+        assert!(!is_valid_blob_name("a/b"));
+        assert!(!is_valid_blob_name("a.txt"));
+        assert!(!is_valid_blob_name("a b"));
+    }
+
+    #[test]
+    fn base64_matches_known_vectors() {
+        // RFC 4648 标准字母表 + padding
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
 
     #[test]
     fn same_dir_within_window_is_duplicate() {

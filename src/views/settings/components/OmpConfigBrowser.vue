@@ -23,7 +23,7 @@ import {
 } from '@/components/MyUI'
 import type { MyCollapseItem, SelectOption } from '@/components/MyUI'
 import { listOmpConfigEntries, saveOmpConfigEntries } from '@/api/omp/commands'
-import { isTauriRuntime } from '@/api/omp/bridge'
+import { canInvokeCommands, isTauriRuntime } from '@/api/omp/bridge'
 import type { OmpConfigEntry, OmpConfigEntryPatch } from '@/api/omp/types'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 
@@ -31,7 +31,7 @@ defineOptions({ name: 'OmpConfigBrowser' })
 
 const { t } = useLocale()
 const settings = useOmpSettingsStore()
-const preview = !isTauriRuntime()
+const preview = !canInvokeCommands()
 
 const loading = ref(false)
 const saving = ref(false)

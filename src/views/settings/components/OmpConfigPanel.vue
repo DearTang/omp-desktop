@@ -13,7 +13,7 @@ import { useRouter } from 'vue-router'
 import { useLocale } from '@/composables/useLocale'
 import { MyButton, MyNumberField, toast } from '@/components/MyUI'
 import { isConfigConflictError, listOmpModels, openInApp, readOmpConfig, saveOmpConfig, writeOmpConfigRaw } from '@/api/omp/commands'
-import { isTauriRuntime } from '@/api/omp/bridge'
+import { canInvokeCommands, isTauriRuntime } from '@/api/omp/bridge'
 import type { OmpConfigPatch, OmpConfigSnapshot } from '@/api/omp/types'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { filterDisabledSelectors } from '@/config/ompProviders'
@@ -49,7 +49,7 @@ const router = useRouter()
 const settings = useOmpSettingsStore()
 const terminalStore = useOmpTerminalStore()
 
-const preview = !isTauriRuntime()
+const preview = !canInvokeCommands()
 
 const loading = ref(false)
 const saving = ref(false)

@@ -22,6 +22,7 @@ const commands = vi.hoisted(() => ({
 }))
 
 vi.mock('@/api/omp/bridge', () => ({
+  canInvokeCommands: () => true,
   listenChannel: vi.fn(async (channel: string, handler: (payload: unknown) => void) => {
     bridge.handlers[channel] = handler
     return bridge.off

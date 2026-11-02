@@ -16,7 +16,7 @@
 import { computed, defineAsyncComponent, onMounted, onUnmounted, ref } from 'vue'
 import QRCode from 'qrcode'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, MyIcon, MyIconButton, MyToggle, confirmDialog, notify, toast } from '@/components/MyUI'
+import { MyAlert, MyButton, MyIcon, MyIconButton, MyToggle, confirmDialog, notify, toast } from '@/components/MyUI'
 import { listenChannel } from '@/api/omp/bridge'
 import {
   remoteRefresh,
@@ -34,6 +34,7 @@ import {
 } from '@/api/omp/commands'
 import type { RemoteCodeMode, RemotePhase, RemoteSnapshot } from '@/api/omp/types'
 import { conflictOf, pullModels, pushModels } from '@/services/omp/model-sync'
+import { compareVersions } from '@/services/omp/omp-version'
 import { useOmpSessionSyncStore } from '@/stores/modules/omp-session-sync'
 import { startSessionSyncLoop, stopSessionSyncLoop } from '@/services/omp/session-sync'
 import { logError } from '@/services/logger'
@@ -69,6 +70,24 @@ let unlistenLockout: (() => void) | null = null
 
 const phase = computed<RemotePhase>(() => snapshot.value?.phase ?? 'idle')
 const link = computed(() => snapshot.value?.link ?? null)
+/**
+ * 两端版本一致性。
+ *
+ * 桌面端版本来自构建期常量，远程端版本由它在握手时自报。两者不等意味着
+ * 网页与桌面端的协议能力可能不同——最典型的是「网页新版、桌面旧版」：
+ * 命令代理不存在，界面会挂上但每个按钮都超时。
+ *
+ * 只提示不阻断：桌面端这边能做的是告诉用户「该升级桌面端了」，
+ * 是否继续由用户决定（他可能只是想看一眼会话）。
+ */
+const clientVersion = computed(() => snapshot.value?.clientVersion ?? '')
+/** 桌面端自身版本（构建期常量）。放 script 里：模板中的全局常量会被 i18n 类型上下文吞掉 */
+const appVersion = __APP_VERSION__
+const versionMismatch = computed(() => {
+  const client = clientVersion.value.trim()
+  if (!client) return false
+  return compareVersions(client, __APP_VERSION__) !== 0
+})
 /** 注册码已填（非空即视为已配，与后端 `missing_prerequisite` 同口径）。 */
 const hasSecret = computed(() => (snapshot.value?.config.deviceSecret ?? '').trim().length > 0)
 /** 是否已在本中转服务注册过（有设备密钥）。false = 下次连接会自动走注册流程。 */
@@ -867,6 +886,15 @@ onUnmounted(() => {
       </div>
 
       <p v-if="snapshot?.message" class="block-hint warn">{{ snapshot.message }}</p>
+
+      <!--
+        版本一致性：远程端（网页）与桌面端版本不同时提示。
+        用 MyAlert 而不是普通提示文字——它与桌面端「关于」里的版本提示同一套
+        视觉语言，用户在两处看到的是同一种东西。
+      -->
+      <MyAlert v-if="versionMismatch" tone="warning" compact class="version-alert">
+        {{ t('omp.remoteVersionMismatch', { client: clientVersion, desktop: appVersion }) }}
+      </MyAlert>
 
       <div v-if="link" class="link-box">
         <div class="link-main">

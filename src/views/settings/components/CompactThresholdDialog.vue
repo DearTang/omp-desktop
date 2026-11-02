@@ -36,7 +36,7 @@ import {
   saveCompactThresholds,
   type CompactIdleState,
 } from '@/composables/useCompactThresholds'
-import { isTauriRuntime } from '@/api/omp/bridge'
+import { isTauriRuntime , canInvokeCommands } from '@/api/omp/bridge'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { providerDisplayName } from '@/utils/provider-name'
 
@@ -186,7 +186,7 @@ function recomputeRows(): void {
 }
 
 async function load(): Promise<void> {
-  if (!isTauriRuntime()) {
+  if (!canInvokeCommands()) {
     recomputeRows()
     return
   }

@@ -7,9 +7,17 @@
  * 提取到共享模块的原因：`MessageRow`（消息图片）与 `ToolCard`（工具结果图片，
  * 如 read/inspect_image 读图、bash 提取的终端图形、generate_image 生成图）都要用，
  * 两处各写一份必然漂移——尤其 hash 校验这类安全相关逻辑。
+ *
+ * ## 两端的不同取图路径
+ *
+ * - 桌面端：asset 协议（`convertFileSrc`），浏览器侧拿不到本机文件；
+ * - 远程端：没有本机文件系统，`convertFileSrc` 在浏览器里是 undefined，
+ *   改为经命令代理让桌面端把字节读出来（`read_omp_blob`），拿 base64 拼 data URL。
+ *
+ * 因此 blob 引用的解析在远程端是**异步**的：先用缓存表里的既有结果，没有就
+ * 留空并发起读取，读完由调用方刷新列表（见 `useImageSrcs`）。
  */
-import { convertFileSrc } from '@tauri-apps/api/core'
-import { isTauriRuntime } from '@/api/omp/bridge'
+import { invokeCommand, isTauriRuntime } from '@/api/omp/bridge'
 import type { ChatMessageImage } from '@/services/omp/transcript'
 
 /** omp 图片 blob 目录段：必须与 src-tauri/tauri.conf.json 的 assetProtocol scope
@@ -56,6 +64,44 @@ export async function ensureBlobsDir(): Promise<string> {
 }
 
 /**
+ * 远程端已解析的 blob：hash → data URL。
+ *
+ * 远程端拿不到本机文件，blob 图只能让桌面端读字节（`read_omp_blob`）再拼
+ * data URL。读一次缓存下来，避免同一张图在多行里反复走一趟代理。
+ */
+const remoteBlobCache = new Map<string, string>()
+/** 在途读取：同一 hash 的并发请求合并成一次 */
+const remoteBlobPending = new Map<string, Promise<string>>()
+
+/**
+ * 远程端取 blob 的 data URL（未就绪时返回空串）。
+ *
+ * 返回空串而不是抛错：图片解析失败不该让整条消息渲染不出来（调用方会把
+ * 空串过滤掉，等价于「这张图没加载出来」）。
+ */
+export async function ensureRemoteBlob(hash: string): Promise<string> {
+  const cached = remoteBlobCache.get(hash)
+  if (cached) return cached
+  const pending = remoteBlobPending.get(hash)
+  if (pending) return pending
+  const task = (async () => {
+    try {
+      const base64 = await invokeCommand<string>('read_omp_blob', { hash })
+      const url = `data:image/png;base64,${base64}`
+      remoteBlobCache.set(hash, url)
+      return url
+    } catch {
+      // 读不到（文件不存在 / 越界 / 桌面端未连）就当这张图没有
+      return ''
+    } finally {
+      remoteBlobPending.delete(hash)
+    }
+  })()
+  remoteBlobPending.set(hash, task)
+  return task
+}
+
+/**
  * 图片 → 可显示 URL：data:URL 与 http(s) 原样、blob:sha256 引用映射本地 blob 文件、
  * 纯 base64 拼成 data URL。
  *
@@ -73,9 +119,35 @@ export function imageSrcOf(image: ChatMessageImage, blobsDir: string, allowRemot
     // 而 asset scope 还授权了 Pictures/Documents 等——宁可显示为空也不能越界渲染本地文件
     const hash = image.data.slice('blob:sha256:'.length)
     if (!blobsDir || !/^[0-9a-f]+$/i.test(hash)) return ''
+    // 远程端没有 asset 协议（convertFileSrc 在浏览器里是 undefined）：
+    // blob 由命令代理取回后进缓存，这里直接命中；桌面端走 asset 协议同步可得。
+    const remote = remoteBlobCache.get(hash)
+    if (remote) return remote
+    if (!isTauriRuntime()) return ''
     return convertFileSrc(`${blobsDir}/${hash}`)
   }
   return `data:${image.mimeType};base64,${image.data}`
+}
+
+/**
+ * asset 协议 URL 转换。
+ *
+ * `@tauri-apps/api/core` 的 `convertFileSrc` 内部就是
+ * `window.__TAURI_INTERNALS__.convertFileSrc(path, 'asset')`。这里直接读内部
+ * 对象，而不是 import 那个模块：静态 import 会把 Tauri API 打进 Web 产物，
+ * 而它在浏览器里是 undefined——远程端一调就 TypeError（图片一片空白）。
+ */
+function convertFileSrc(filePath: string): string {
+  const internals = (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__
+  if (
+    typeof internals === 'object' &&
+    internals !== null &&
+    'convertFileSrc' in internals &&
+    typeof internals.convertFileSrc === 'function'
+  ) {
+    return internals.convertFileSrc(filePath, 'asset')
+  }
+  return ''
 }
 
 /** 一组图片 → 可显示 URL 列表（解析失败的被过滤，不留空占位） */
@@ -85,4 +157,21 @@ export function imageSrcsOf(
   allowRemote = true,
 ): string[] {
   return (images ?? []).map((image) => imageSrcOf(image, blobsDir, allowRemote)).filter(Boolean)
+}
+
+/**
+ * 图片组里的 blob 引用（远程端用）：hash 列表。
+ *
+ * 桌面端不需要（asset 协议同步可用），远程端据此发起读取。
+ */
+export function blobHashesOf(
+  images: readonly ChatMessageImage[] | undefined,
+): string[] {
+  const hashes: string[] = []
+  for (const image of images ?? []) {
+    if (!image.data.startsWith('blob:sha256:')) continue
+    const hash = image.data.slice('blob:sha256:'.length)
+    if (/^[0-9a-f]+$/i.test(hash)) hashes.push(hash)
+  }
+  return hashes
 }

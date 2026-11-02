@@ -31,7 +31,7 @@ import {
 } from '@/api/omp/commands'
 import { emitContextChanged, onContextChanged } from '@/services/omp/context-events'
 import { distillCandidates } from '@/services/omp/evolution'
-import { isTauriRuntime } from '@/api/omp/bridge'
+import { isTauriRuntime , canInvokeCommands } from '@/api/omp/bridge'
 import { formatDateTime } from '@/utils/format'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import type {
@@ -87,7 +87,7 @@ function messageOf(err: unknown): string {
 }
 
 async function refresh(): Promise<void> {
-  if (!isTauriRuntime()) return
+  if (!canInvokeCommands()) return
   try {
     status.value = await evolutionStatus()
     const file = await evolutionListSuggestions()
@@ -267,7 +267,7 @@ const autoEnabled = computed({
 })
 
 async function refreshAuto(): Promise<void> {
-  if (!isTauriRuntime()) return
+  if (!canInvokeCommands()) return
   try {
     autoState.value = await evolutionAutoState()
     blocked.value = await evolutionBlocklist()
@@ -429,7 +429,7 @@ onBeforeUnmount(offContextChanged)
           v-model="enabled"
           :active-text="t('omp.evolutionToggle')"
           size="small"
-          :disabled="!isTauriRuntime()"
+          :disabled="!canInvokeCommands()"
         />
       </div>
       <p class="block-hint">{{ t('omp.evolutionHint') }}</p>
@@ -452,7 +452,7 @@ onBeforeUnmount(offContextChanged)
     </header>
 
     <!-- 自动写入：每天开机后跑一次，人工只做巡检与清理 -->
-    <section v-if="isTauriRuntime()" class="evo-auto">
+    <section v-if="canInvokeCommands()" class="evo-auto">
       <div class="evo-title-row">
         <MyToggle
           v-model="autoEnabled"
@@ -479,7 +479,7 @@ onBeforeUnmount(offContextChanged)
       </p>
     </section>
 
-    <div v-if="!isTauriRuntime()" class="evo-state">{{ t('omp.previewBanner') }}</div>
+    <div v-if="!canInvokeCommands()" class="evo-state">{{ t('omp.previewBanner') }}</div>
 
     <template v-else>
       <!-- 候选证据：扫描结果的直接呈现，让「为什么提出这条规则」可见 -->

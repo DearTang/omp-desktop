@@ -71,7 +71,8 @@ function baseName(path: string): string {
   return parts[parts.length - 1] || path
 }
 
-function nextImageId(): string {
+/** 图片 id 生成（输入栏与队列编辑对话框共用一套，保证同一会话内不撞 id） */
+export function nextImageId(): string {
   imageSeq += 1
   return `img-${Date.now()}-${imageSeq}`
 }

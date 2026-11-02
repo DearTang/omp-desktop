@@ -23,6 +23,7 @@ vi.mock('@/services/http-get', () => ({
 /** 桌面运行时替身：预览态不联网是独立用例，这里默认按桌面跑 */
 const tauriRuntime = vi.hoisted(() => ({ value: true }))
 vi.mock('@/api/omp/bridge', () => ({
+  canInvokeCommands: () => true,
   isTauriRuntime: () => tauriRuntime.value,
 }))
 

@@ -50,6 +50,7 @@ vi.mock('@/api/omp/commands', () => ({
 
 vi.mock('@/api/omp/bridge', () => ({
   isTauriRuntime: () => false,
+  canInvokeCommands: () => true,
   listenChannel: vi.fn(async () => () => undefined),
 }))
 

@@ -69,6 +69,7 @@ function snapshot(over: Partial<RemoteSnapshot['config']> = {}): RemoteSnapshot 
     viewOnly: false,
     code: '',
     phones: 0,
+    clientVersion: '',
     message: '',
     tabs: [],
   }

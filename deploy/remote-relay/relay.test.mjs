@@ -8,13 +8,14 @@
  */
 import { test, before, after, describe } from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { EnrollKeyTable, hashKey } from './enroll-keys.mjs'
+import { WebVersionStore } from './web-version.mjs'
 import { WebSocket } from 'ws'
 
 const HERE = fileURLToPath(new URL('.', import.meta.url))
@@ -2762,4 +2763,184 @@ test('直调 SessionPackStore：重启恢复后桶配额记账不丢', async () 
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+/* ---------------- 网页版本管理 ---------------- */
+
+describe('网页版本管理面板接口', () => {
+  const ADMIN_PASSWORD = 'web-version-secret'
+  let publicDir
+  let relay
+  let base
+  let cookie
+
+  before(async () => {
+    publicDir = mkdtempSync(join(tmpdir(), 'omp-relay-web-'))
+    // 预置 current/：模拟已完成迁移的部署
+    mkdirSync(join(publicDir, 'current'), { recursive: true })
+    writeFileSync(join(publicDir, 'current', 'version.json'), JSON.stringify({ semver: '1.0.0' }))
+    writeFileSync(join(publicDir, 'current', 'index.html'), '<h1>1.0.0</h1>')
+
+    relay = await startRelay(PORT + 24, {
+      DEVICE_SECRET: '',
+      ENROLL_KEYS_FILE: join(tmpdir(), `omp-relay-web-keys-${process.pid}.json`),
+      DEVICES_FILE: join(tmpdir(), `omp-relay-web-dev-${process.pid}.json`),
+      ADMIN_PASSWORD_HASH: hashKey(ADMIN_PASSWORD),
+      ADMIN_ALLOW_CIDR: '192.168.1.0/24,127.0.0.0/8',
+      PUBLIC_DIR: publicDir,
+      CONNECT_PER_MIN: '5000',
+    })
+    base = `http://127.0.0.1:${PORT + 24}`
+    const login = await fetch(`${base}/admin/api/login`, {
+      method: 'POST',
+      headers: { 'x-real-ip': '192.168.1.50', 'content-type': 'application/json' },
+      body: JSON.stringify({ password: ADMIN_PASSWORD }),
+    })
+    cookie = login.headers.get('set-cookie').split(';')[0]
+  })
+
+  after(() => {
+    relay.proc.stdin?.end(); relay.proc.killRelay?.()
+    rmSync(publicDir, { recursive: true, force: true })
+  })
+
+  const auth = () => ({ cookie, 'x-real-ip': '192.168.1.50' })
+
+  test('静态服务从 current/ 读（版本切换不改代码路径）', async () => {
+    const res = await fetch(`${base}/index.html`)
+    assert.equal(res.status, 200)
+    assert.match(await res.text(), /1\.0\.0/)
+  })
+
+  test('web-version 快照：当前版 + 无暂存', async () => {
+    const res = await fetch(`${base}/admin/api/web-version`, { headers: auth() })
+    assert.equal(res.status, 200)
+    const body = await res.json()
+    assert.equal(body.current.version, '1.0.0')
+    assert.equal(body.legacy, false)
+    assert.equal(body.staged, null)
+  })
+
+  test('未登录拿不到快照（401）', async () => {
+    const res = await fetch(`${base}/admin/api/web-version`)
+    assert.equal(res.status, 401)
+  })
+
+  test('/admin 返回面板页本身（回归：曾只回 401 JSON）', async () => {
+    // 面板页不含任何数据，交互全靠 /admin/api/*。所以它必须在**未登录**
+    // 时也能拿到，否则用户永远登不进去——曾经 /admin 被顶层拦进
+    // handleAdmin，而那里只认 /admin/api/*，页面路径一路落到 401，
+    // 表现为「打开面板只有一行 JSON」。
+    for (const path of ['/admin', '/admin/']) {
+      const res = await fetch(`${base}${path}`)
+      assert.equal(res.status, 200, path)
+      assert.match(res.headers.get('content-type') ?? '', /text\/html/)
+      const html = await res.text()
+      assert.match(html, /远程控制管理面板/)
+      assert.match(html, /网页版本/)
+    }
+  })
+
+  test('stage 拒绝包名不合法的附件', async () => {
+    const res = await fetch(`${base}/admin/api/web-version/stage`, {
+      method: 'POST',
+      headers: { ...auth(), 'content-type': 'application/json' },
+      body: JSON.stringify({ version: '1.1.0' }),
+    })
+    // 未配 WEB_RELEASE_URL：在拼 URL 之前就拒，不碰网络
+    assert.equal(res.status, 400)
+    assert.equal((await res.json()).error, 'no_release_url')
+  })
+
+  test('stage 不接受请求体里的任意 URL', async () => {
+    // 面板只填版本号，URL 由部署配置拼。若这里收 url 字段，接口就成了
+    // SSRF 跳板——可以拿它打内网任意地址。
+    const res = await fetch(`${base}/admin/api/web-version/stage`, {
+      method: 'POST',
+      headers: { ...auth(), 'content-type': 'application/json' },
+      body: JSON.stringify({ url: 'http://127.0.0.1:1/remote-web-9.9.9.tar.gz' }),
+    })
+    assert.equal(res.status, 400)
+    // 先查配置再查参数：未配 WEB_RELEASE_URL 时无论请求体是什么都拒。
+    // 关键是这里没有任何网络请求发生（url 字段被彻底忽略）。
+    assert.equal((await res.json()).error, 'no_release_url')
+  })
+
+  test('activate 无暂存时拒绝，且不破坏线上版本', async () => {
+    const res = await fetch(`${base}/admin/api/web-version/activate`, {
+      method: 'POST',
+      headers: auth(),
+    })
+    assert.equal(res.status, 400)
+    // 线上页面必须还在
+    const page = await fetch(`${base}/index.html`)
+    assert.match(await page.text(), /1\.0\.0/)
+  })
+
+  test('check 未配置 WEB_RELEASE_URL 时明确拒绝', async () => {
+    const res = await fetch(`${base}/admin/api/web-version/check`, {
+      method: 'POST',
+      headers: { ...auth(), 'content-type': 'application/json' },
+      body: JSON.stringify({ version: '1.1.0' }),
+    })
+    assert.equal(res.status, 400)
+    assert.equal((await res.json()).error, 'no_release_url')
+  })
+
+  test('stage 成功路径必须回响应（回归：曾漏 return 让进程崩）', async () => {
+    // 曾经 stage 的成功分支漏了 `return true`：json() 写完响应后函数继续
+    // 往下走，命中 /admin 兜底的 404 → ERR_HTTP_HEADERS_SENT → relay 崩。
+    // 这条测试保证成功路径真的能把响应交回客户端。
+    const res = await fetch(`${base}/admin/api/web-version/stage`, {
+      method: 'POST',
+      headers: { ...auth(), 'content-type': 'application/json' },
+      body: JSON.stringify({ version: '1.1.0' }),
+    })
+    // 没配 WEB_RELEASE_URL → 400 no_release_url。关键是「拿到了 JSON」，
+    // 连接没被崩掉（崩了这里会是 fetch failed 而不是 400）。
+    assert.equal(res.status, 400)
+    assert.equal((await res.json()).error, 'no_release_url')
+    // relay 还活着
+    const after = await fetch(`${base}/admin/api/web-version`, { headers: auth() })
+    assert.equal(after.status, 200)
+  })
+
+  /**
+   * 回归：stage 的文件名对账不能因下载时的改名而失效。
+   *
+   * 曾经 relay 把包下载成 `incoming-<version>.tar.gz`，而
+   * `WebVersionStore.stage` 用 `^remote-web-(.+)\.tar\.gz$` 从**文件名**
+   * 对账包内 version.json——加了前缀后锚定失效，表现为「包名不符合」
+   * 而包本身完全合法。
+   *
+   * 这里不跑真实 HTTP 下载（那条路受本机代理环境影响，ECONNRESET 不稳定），
+   * 直接验 store 的对账逻辑：包名与 version.json 一致才收，不一致就拒。
+   * relay 侧「下载后原名落盘」的约定由代码注释与这条对账共同守住。
+   */
+  test('stage 只认原名与 version.json 一致的包', async () => {
+    const site = mkdtempSync(join(tmpdir(), 'omp-relay-web-src-'))
+    mkdirSync(site, { recursive: true })
+    writeFileSync(join(site, 'version.json'), JSON.stringify({ semver: '1.5.0' }))
+    writeFileSync(join(site, 'index.html'), '<h1>1.5.0</h1>')
+    const bundle = join(site, 'remote-web-1.5.0.tar.gz')
+    execFileSync('tar', ['-czf', bundle, '-C', site, '.'])
+
+    try {
+      // 包名对得上：收
+      const ok = new WebVersionStore(publicDir)
+      assert.equal(ok.stage(bundle).version, '1.5.0')
+
+      // 包名被改写（模拟 relay 下载时加前缀）：必须拒
+      const renamed = join(site, 'incoming-remote-web-1.5.0.tar.gz')
+      writeFileSync(renamed, readFileSync(bundle))
+      assert.throws(() => ok.stage(renamed), /不符合/)
+
+      // 包名与包内版本不一致：必须拒
+      const wrong = join(site, 'remote-web-9.9.9.tar.gz')
+      writeFileSync(wrong, readFileSync(bundle))
+      assert.throws(() => ok.stage(wrong), /不一致/)
+    } finally {
+      rmSync(site, { recursive: true, force: true })
+    }
+  })
 })

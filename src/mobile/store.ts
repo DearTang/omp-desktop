@@ -1,10 +1,13 @@
 /**
- * 手机端会话状态。
+ * 远程端的会话状态（瘦客户端那一层）。
  *
- * 核心是**复用桌面端的帧解析**：`@/services/omp/transcript` 是纯函数（唯一的
- * import 是类型），零 Tauri 依赖，桌面端与手机端因此共用同一份状态机实现。
- * 传输层换掉了，其余（message_start / message_update / tool_execution_* 的
- * 归并规则）一行都不用重写——这正是当初「Rust 侧不解析帧」的价值。
+ * 全功能形态下，远程端挂的是桌面的 App.vue 与工作台组件，**会话渲染**走桌面
+ * store；本模块仍承担两件事：给远程端补一份会话快照（供桌面组件之外的地方读：
+ * 侧栏历史、模式回填、统计），以及把 `__cmd__` 通道与 data 通道分流。
+ *
+ * 帧解析仍复用桌面端的 `@/services/omp/transcript`（纯函数，唯一的 import 是
+ * 类型），零 Tauri 依赖，两端共用同一份状态机实现。传输层换掉了，其余
+ * （message_start / message_update / tool_execution_* 的归并规则）一行都不用重写。
  */
 import { reactive, ref, shallowRef } from 'vue'
 import {
@@ -22,6 +25,17 @@ import type { OmpImageContent, RawFrame } from '@/api/omp/types'
 import { modeDirectiveKeysFor, pendingModeDirectiveKeys, type OmpChatMode } from '@/config/ompPrompts'
 import zh from '@/languages/modules/zh'
 import type { TranscriptHost } from '@/services/omp/session-contract'
+import {
+  REMOTE_CMD_TAB,
+  REMOTE_NOTICE_TAB,
+  bindCmdTransport,
+  failAllPendingCmd,
+  feedSessionFrameEvent,
+  handshakeWithDesktop,
+  ingestCmdFrame,
+  republishOnReady,
+  type CmdHello,
+} from './cmd-bridge'
 import { RemoteTransport, parseLink, type AuthState, type LinkState, type RemoteTab } from './transport'
 
 /**
@@ -205,6 +219,22 @@ class MobileRemote {
    *  部分加载（中途某页超时）不算拉完，切回来还要续拉。 */
   private hydrated = new Set<string>()
 
+  /**
+   * 桌面端版本信息（握手成功后有值）。
+   *
+   * null = 还没握手成功；握手失败（超时）= 桌面端太旧，不支持命令代理。
+   */
+  readonly desktop = shallowRef<CmdHello | null>(null)
+  /** 握手失败：桌面端不支持命令代理（版本过旧）。此时不挂载桌面界面。 */
+  readonly incompatible = shallowRef(false)
+  /**
+   * 服务端公告（relay 切换网页版本时下发）。
+   *
+   * 只在横幅上提示「有新版本，点此刷新」，**不自动刷新**：用户可能正在跑
+   * 一个几十分钟的 agent 回合，强制刷新会把那一轮全部打断。
+   */
+  readonly serverNotice = shallowRef('')
+
   start(): void {
     const link = parseLink()
     if (!link) {
@@ -216,6 +246,9 @@ class MobileRemote {
       onState: (state, detail) => {
         this.link.state = state
         this.link.detail = detail
+        // 断线即失败在途命令：胖客户端的 store 按错误路径收尾，
+        // 不挂着等到 60s 超时（重连后由调用方自行重发）
+        if (state !== 'ready') failAllPendingCmd('与桌面端的连接已断开')
       },
       onNeedCode: (attemptsLeft) => {
         this.auth.state = 'need'
@@ -236,7 +269,11 @@ class MobileRemote {
       onReady: (info, tabs) => {
         this.auth.state = 'none'
         this.link.access = info.access
-        this.applyIndex(tabs)
+        // 链路就绪：重发事件订阅表（断线期间桌面端的转发循环可能已重建）
+        republishOnReady()
+        // 版本握手：桌面端不支持命令代理时（版本过旧）不挂载桌面界面——
+        // 挂着只会让所有命令超时，用户看到的是「界面卡住」而不是「版本不对」
+        void this.handshake()
         // 页面刷新 / 断线重连后本地已无历史：如果正停在一个运行中的
         // 会话页，不会再有人点它一次，主动补拉。
         const active = this.activeTab.value
@@ -245,13 +282,61 @@ class MobileRemote {
         }
       },
       onIndex: (tabs) => this.applyIndex(tabs),
-      onData: (tab, payload) => this.ingest(tab, payload),
+      onData: (tab, payload) => {
+        // 命令代理帧走 __cmd__ 分流；服务端公告走 __notice__（relay 切换网页
+        // 版本时直发手机，不经桌面端）；会话帧既喂瘦客户端视图（ingest），
+        // 也反向适配成桌面事件喂胖客户端 store（feedSessionFrameEvent）
+        if (tab === REMOTE_CMD_TAB) {
+          ingestCmdFrame(payload)
+          return
+        }
+        if (tab === REMOTE_NOTICE_TAB) {
+          this.applyServerNotice(payload)
+          return
+        }
+        this.ingest(tab, payload)
+        feedSessionFrameEvent(tab, payload)
+      },
       onClosed: (reason) => {
         this.link.state = 'error'
         this.link.detail = reason || '桌面端已断开'
       },
     })
+    bindCmdTransport(this.transport)
     this.transport.connect()
+  }
+
+  /**
+   * 应用服务端公告（relay 的「网页已更新」）。
+   *
+   * 只记录版本号，界面据此显示刷新横幅。未知形状的公告忽略——
+   * 它是服务端广播的，不该让一条畸形帧把远程端搞崩。
+   */
+  private applyServerNotice(payload: string): void {
+    try {
+      const frame = JSON.parse(payload) as { t?: string; kind?: string; version?: string }
+      if (frame.t !== 'server_notice' || frame.kind !== 'web-updated') return
+      this.serverNotice.value = String(frame.version ?? '')
+    } catch {
+      // 非法帧静默丢弃：与 ingest 的口径一致
+    }
+  }
+
+  /**
+   * 与桌面端握手：确认它支持命令代理，并取回版本号。
+   *
+   * 握手超时 = 桌面端太旧（不认识 `cmd_handshake` 帧）。此时标记
+   * `incompatible`，界面给出「请升级桌面端」的明确提示，而不是让用户
+   * 对着一堆超时的按钮猜原因。
+   */
+  private async handshake(): Promise<void> {
+    const hello = await handshakeWithDesktop()
+    if (!hello) {
+      this.incompatible.value = true
+      return
+    }
+    this.desktop.value = hello
+    this.incompatible.value = false
   }
 
   /**

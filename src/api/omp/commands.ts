@@ -545,13 +545,17 @@ async function promptPathInPreview(title: string): Promise<string | null> {
   return trimmed ? trimmed : null
 }
 
-/** 选择文件夹：桌面走原生对话框，浏览器预览回落输入框 */
+/** 选择文件夹：桌面走原生对话框；远程 Web 端由桌面端弹框（命令桥）；预览回落输入框 */
 export async function pickFolder(title: string): Promise<string | null> {
-  const { isTauriRuntime } = await import('./bridge')
+  const { canInvokeCommands, isTauriRuntime } = await import('./bridge')
   if (isTauriRuntime()) {
     const { open } = await import('@tauri-apps/plugin-dialog')
     const picked = await open({ directory: true, title, multiple: false })
     return typeof picked === 'string' ? picked : null
+  }
+  if (canInvokeCommands()) {
+    const picked = await invokeCommand<string | null>('pick_directory', { title })
+    return picked || null
   }
   return promptPathInPreview(title)
 }

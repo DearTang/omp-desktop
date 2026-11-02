@@ -7,8 +7,13 @@
  * 清单 1.7MB+（4868 只）：桌面运行时走 Rust `pet_manifest`（磁盘缓存 + 24h TTL +
  * ETag 条件刷新，304 近乎零流量），浏览器预览退回直接 fetch。
  */
-import { invoke } from '@tauri-apps/api/core'
 import { isTauriRuntime } from '@/api/omp/bridge'
+
+/** 懒加载 Tauri invoke：静态 import 会把 Tauri API 打进 Web 产物（远程端） */
+async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const { invoke } = await import('@tauri-apps/api/core')
+  return invoke<T>(cmd, args)
+}
 
 export interface PetdexPet {
   slug: string
@@ -41,7 +46,7 @@ export async function fetchPetdexPets(): Promise<PetdexPet[]> {
 
 /** Rust 侧磁盘缓存清单（pets 字段由后端原样透传） */
 async function fetchViaRust(): Promise<PetdexPet[]> {
-  const payload = await invoke<{ pets?: PetdexPet[] }>('pet_manifest')
+  const payload = await tauriInvoke<{ pets?: PetdexPet[] }>('pet_manifest')
   const pets = payload?.pets ?? []
   if (pets.length === 0) throw new Error('清单为空')
   return pets

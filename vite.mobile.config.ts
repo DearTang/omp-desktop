@@ -1,9 +1,35 @@
-import { defineConfig } from 'vite'
+import { defineConfig, type Plugin } from 'vite'
 import { resolve } from 'node:path'
+import { readFileSync } from 'node:fs'
 import vue from '@vitejs/plugin-vue'
 import AutoImport from 'unplugin-auto-import/vite'
 import Components from 'unplugin-vue-components/vite'
 import { ElementPlusResolver } from 'unplugin-vue-components/resolvers'
+
+// 构建期常量与桌面 vite.config.ts 同源：桌面壳组件的版本芯片直接读它们
+const semver = JSON.parse(readFileSync(resolve(import.meta.dirname, 'package.json'), 'utf-8')).version as string
+const buildTime = new Date().toISOString()
+const buildId =
+  process.env.BUILD_ID?.trim() || process.env.GITHUB_SHA?.trim() || `${semver}-${buildTime}`
+
+/**
+ * 版本标识产物：与桌面 vite.config.ts 的 versionPlugin 同款。
+ *
+ * relay 的网页版本管理靠它识别「暂存的是哪一版、能不能激活」——
+ * 没有 version.json 的包一律拒绝上线（可能是半成品或来路不明的包）。
+ */
+function versionPlugin(): Plugin {
+  return {
+    name: 'version-plugin',
+    generateBundle() {
+      this.emitFile({
+        type: 'asset',
+        fileName: 'version.json',
+        source: JSON.stringify({ buildId, semver, buildTime }),
+      })
+    },
+  }
+}
 
 /**
  * 远程控制端（手机 + 电脑浏览器）的独立构建。
@@ -27,7 +53,19 @@ import { ElementPlusResolver } from 'unplugin-vue-components/resolvers'
  *
  * 解析逻辑（transcript.ts）、markdown 渲染、样式 token 与桌面端共用同一份源码。
  */
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
+  /**
+   * 桌面组件（侧栏版本芯片、设置页关于面板）在 setup 里直接读这些构建期常量。
+   * 缺 define 时不是空值而是 ReferenceError——整块桌面壳会挂不上（无链接时
+   * 看不出来，只有门开后才炸）。取值口径与桌面 vite.config.ts 完全一致。
+   */
+  define: {
+    __APP_BUILD_ID__: JSON.stringify(buildId),
+    __APP_SEMVER__: JSON.stringify(semver),
+    __APP_BUILD_TIME__: JSON.stringify(buildTime),
+    __APP_VERSION__: JSON.stringify(semver),
+    __APP_FLAVOR__: JSON.stringify(mode === 'test' ? 'test' : ''),
+  },
   /**
    * root 指向手机端自己的目录，这样入口 `index.html` 才会落在产物根。
    * 放在仓库根时 Vite 按「相对 root 的路径」输出，会得到 `src/mobile/index.html`
@@ -53,6 +91,7 @@ export default defineConfig({
       resolvers: [ElementPlusResolver({ importStyle: 'css' })],
       dts: false,
     }),
+    versionPlugin(),
   ],
   resolve: {
     // root 变了，别名仍要指向仓库的 src —— 共用的 transcript.ts / markdown.ts 都在那
@@ -81,4 +120,4 @@ export default defineConfig({
     host: '127.0.0.1',
     port: 5174,
   },
-})
+}))

@@ -5,7 +5,7 @@
  * - 浏览器开发预览（pnpm dev）：回落到 mock 调度器，界面可完整浏览。
  */
 import type { RawFrame } from './types'
-import { webBridgeDispatch } from './web-bridge'
+import { webBridgeDispatch, webEventSource } from './web-bridge'
 import { logError } from '@/services/logger'
 
 type EventPayload = Record<string, unknown>
@@ -14,6 +14,8 @@ type EventHandler = (payload: EventPayload) => void
 const handlers = new Map<string, Set<EventHandler>>()
 /** 进行中的原生注册也缓存为 Promise：先同步占位再 await，消除并发订阅同通道时的重复注册（TOCTOU） */
 const channelUnlistens = new Map<string, Promise<() => void>>()
+
+export { canInvokeCommands } from './web-bridge'
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
@@ -129,6 +131,8 @@ function ensureChannelListener(channel: string): Promise<() => void> {
  */
 export async function listenChannel(channel: string, handler: EventHandler): Promise<() => void> {
   if (!isTauriRuntime()) {
+    const viaWeb = webEventSource()?.(channel, handler)
+    if (viaWeb) return viaWeb
     const mock = await loadMock()
     return mock.subscribeMock(channel, handler)
   }

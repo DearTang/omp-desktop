@@ -25,7 +25,7 @@ import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { MyButton, MyDateRangeField, MyEmpty, MySegmented } from '@/components/MyUI'
 import { getUsageStats } from '@/api/omp/commands'
-import { isTauriRuntime } from '@/api/omp/bridge'
+import { isTauriRuntime , canInvokeCommands } from '@/api/omp/bridge'
 import type { UsageBucket, UsageStats } from '@/api/omp/types'
 import { formatTokenCount, formatNumber, formatDateTime } from '@/utils/format'
 import { formatIntlDate } from '@/utils/intl'
@@ -378,7 +378,7 @@ const trendOption = computed(() => {
 
 <template>
   <div class="usage-panel" v-loading="loading">
-    <p v-if="!isTauriRuntime()" class="preview-note">{{ t('omp.previewBanner') }}</p>
+    <p v-if="!canInvokeCommands()" class="preview-note">{{ t('omp.previewBanner') }}</p>
 
     <div class="panel-head">
       <div class="panel-head-meta">

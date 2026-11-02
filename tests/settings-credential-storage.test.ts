@@ -12,6 +12,7 @@ const commands = vi.hoisted(() => ({
 vi.mock('@/api/omp/commands', () => commands)
 vi.mock('@/api/omp/bridge', () => ({
   isTauriRuntime: () => true,
+  canInvokeCommands: () => true,
   // listenChannel 恒返回退订 Promise：store 的广播监听靠 .then 拿句柄，裸 vi.fn() 返回 undefined 会炸
   listenChannel: vi.fn(() => Promise.resolve(() => {})),
 }))

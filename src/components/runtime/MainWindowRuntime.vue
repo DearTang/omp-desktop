@@ -191,6 +191,10 @@ async function startRuntimeServices(): Promise<void> {
     return
   }
   useQuotaStore().startPolling()
+  // 以下后台引擎是「本机守护进程」语义：自进化、专家市场刷新、共享模型同步、
+  // 定时任务都必须由持有 omp 进程与本地配置的桌面端跑一份。远程胖客户端再跑
+  // 一遍会重复触发写盘与同步（两边各存一份日期戳，谁都以为是首次）。
+  if (!isTauriRuntime()) return
   const schedules = await import('@/services/omp/schedule-runner')
   if (disposed) {
     schedules.stopScheduleEngine()

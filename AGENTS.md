@@ -33,6 +33,24 @@
 - 自进化链路（会话扫描 → 候选 → 人工确认 → 写 `AGENTS.evolved.md`）：`docs/agent-evolution.md`。
 - **开发前设计质疑闸门 / 设计红线单一权威**：`docs/12-design-review.md`
   （命中触发清单必须先停下问，不得直接实现）。
+- **远程端（手机/浏览器）跑的是桌面的同一份 `src/`**——改桌面端等于同时改远程端，
+  但**平台能力不会自动跟着来**。三条硬约束（详见 `docs/remote-access.md`）：
+  1. 共享代码里 `@tauri-apps/*` **只能懒加载**（静态 import 会让远程端拿到
+     undefined 的 `invoke`/`convertFileSrc`，静默失效）——门禁
+     `tests/remote-web-compat.test.ts`；
+  2. 新增 tauri 命令必须在 `src/services/omp/remote-cmd-policy.ts` 显式定档
+     （read / write / deny），否则门禁 `tests/remote-cmd-coverage.test.ts` 失败；
+  3. 判定「命令层有没有去处」用 `canInvokeCommands()`，判定「是不是桌面 shell」
+     用 `isTauriRuntime()`——用错会让远程端整片面板降级成「预览模式」；
+  4. 改 `cmd-bridge.ts` 的 `__cmd__` 帧协议时同步改两端（Rust 侧
+     `remote::REMOTE_CMD_TAB` 拦截 + `remote-host.ts` 消费），并保持
+     **旧桌面端不认新帧 = 静默丢弃**的降级语义（版本握手靠它判定「对面太旧」）。
+- 改了共享代码（`src/views` / `src/layouts` / `src/stores` / `src/services` …）后
+  **两端都要构建**：`pnpm build` 与 `pnpm build:mobile`（远程端产物在
+  `dist-mobile/`，部署到 relay 托管的就是它）。发布时
+  `scripts/publish-gitee-release.mjs` 会自动把网页产物打成
+  `remote-web-<version>.tar.gz` 上传为 release 附件，relay 面板从同一个
+  release 拉取并热切换（见 `deploy/remote-relay/README.md` 的版本管理）。
 - **发布 / 打包**：见 `docs/packing.md`（触发词、令牌位置、完整步骤）。执行体在 skill
   `myTools-packageTauri`（`~/.omp/agent/skills/`）：机械步骤由脚本跑、可续跑、构建失败
   自动重试；agent 只负责写暂存区条目与判断失败原因。`/omp-pack` 走完整流程。

@@ -13,7 +13,7 @@ import { invoke } from '@tauri-apps/api/core'
  * 出网经 Rust（应用网络代理对 webview fetch 不可见，见 `services/http-get.ts`），
  * 所以这里打桩的是 `http_fetch_text` 命令而不是全局 fetch。
  */
-vi.mock('@/api/omp/bridge', () => ({ isTauriRuntime: () => true }))
+vi.mock('@/api/omp/bridge', () => ({ isTauriRuntime: () => true, canInvokeCommands: () => true }))
 
 /** URL → 响应 payload 的分发函数；每个用例经 stub* 替换。不可达 = 抛错（同真实 invoke 拒绝） */
 const state = vi.hoisted(() => ({

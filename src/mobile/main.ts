@@ -16,17 +16,24 @@
  * 否则它们在 Web 里是**静默哑火**——不报错、不提示，只是点了没反应。
  */
 import { createApp } from 'vue'
+// 样式加载链与桌面 main.ts 同序（缺一层就是一层视觉差异），pet/float 除外：
+// 那两块是桌宠与悬浮球的窗口样式，Web 产物不渲染。
+import '@/styles/reset.scss'
+import '@/styles/prose-baseline.scss'
 import 'element-plus/theme-chalk/dark/css-vars.css'
 import 'myui/styles'
 import 'myui/element-theme'
-import '@/styles/reset.scss'
 import '@/styles/myui-compat.scss'
 import '@/styles/tokens.scss'
 import '@/styles/element-theme.scss'
-
+import '@/styles/utilities.scss'
+import '@/styles/settings-layout.scss'
+import '@/styles/layout/grid.scss'
+import '@/styles/layout/dashboard.scss'
 import App from './App.vue'
 import { remote } from './store'
-import { installWebBridge } from '@/api/omp/web-bridge'
+import { installRemoteCmdBridge } from './cmd-bridge'
+import type { WebCommandDispatch } from '@/api/omp/web-bridge'
 import i18n, { getExplicitLocale, setLocale, type LocaleCode } from '@/languages/index'
 import { setupMyUII18n, setOverlayLabels } from '@/components/MyUI'
 
@@ -45,40 +52,27 @@ setOverlayLabels(() => ({
 }))
 
 /**
- * 主题类：tokens.scss 的变量定义在 `:root, html.dark` 与 `html.light` 上，
- * 桌面端由 App.vue 按用户设置切换。Web 端没有外观设置面板，跟随系统的
- * `prefers-color-scheme`——不装类的话浅色系统下会拿到暗色变量（可用但反直觉）。
+ * 主题不再本入口处理：全功能形态复用桌面 App.vue，由 globalStore 的
+ * isDark watch 统一切 html.dark / html.light。远程端读浏览器本地存储，
+ * 没有记录时用 store 默认值（深色，与桌面默认一致）。
  */
-const darkQuery = window.matchMedia('(prefers-color-scheme: dark)')
-function applyTheme(): void {
-  document.documentElement.classList.toggle('dark', darkQuery.matches)
-  document.documentElement.classList.toggle('light', !darkQuery.matches)
-}
-applyTheme()
-darkQuery.addEventListener('change', applyTheme)
 
 /**
- * Tauri 动作的浏览器替身。
+ * Tauri 动作的浏览器替身（命令桥的本地优先层）。
  *
  * - `open_url`：桌面走 Rust（有 http/https 白名单）。Web 端 Rust 不在，白名单
  *   只能在这里自己判——直接 `window.open` 任意串会把 `javascript:` 这类
  *   协议送进新标签；Rust 拦的这里必须同样拦。
- * - `open_in_app`：桌面用资源管理器/VS Code 打开电脑上的路径。浏览器没有
- *   本机文件系统权限，这条路在 Web 端**不存在**：明确拒绝（而不是静默成功），
- *   调用方会把原因 toast 出来。
  * - `save_transcript_output`：桌面把超长工具输出落盘到应用缓存目录。Web 端
- *   改成本地下载（Blob + a[download]），路径与体积照常回报，卡片文案不变；
- *   但「打开所在文件夹」对它没有意义，故 open_in_app 的拒绝也覆盖这个场景。
+ *   改成本地下载（Blob + a[download]），路径与体积照常回报，卡片文案不变。
+ * - `open_in_app` 等其余命令：不做替身，经命令桥代理到桌面端执行。
  */
-installWebBridge((cmd, args) => {
+const browserFallback: WebCommandDispatch = (cmd, args) => {
   if (cmd === 'open_url') {
     const url = String(args.url ?? '')
     if (!/^https?:\/\//i.test(url)) return Promise.reject(new Error(i18n.global.t('omp.openFailed')))
     window.open(url, '_blank', 'noopener,noreferrer')
     return Promise.resolve(undefined)
-  }
-  if (cmd === 'open_in_app') {
-    return Promise.reject(new Error(i18n.global.t('mobile.bridge.noLocalOpen')))
   }
   if (cmd === 'save_transcript_output') {
     const text = String(args.text ?? '')
@@ -98,12 +92,23 @@ installWebBridge((cmd, args) => {
     })
   }
   return undefined
-})
+}
+
+/**
+ * 命令桥：浏览器能自己做的（替身）优先，其余全部代理到桌面端执行
+ * （白名单在桌面渲染层校验）。open_in_app 不再本地拒绝——全功能形态下
+ * 「在资源管理器中显示」由桌面端代为打开。
+ */
+installRemoteCmdBridge(browserFallback)
 
 const app = createApp(App)
-app.use(i18n)
-// EP 自身文案（分页 / 空态 / 日期选择）由 App.vue 的 <el-config-provider> 跟随
-// 同一个 locale —— 与桌面端 App.vue 同一做法，不在这里另起一套注入路径。
+// 桌面同款挂载：鉴权门通过后 App.vue 渲染桌面的 router-view，
+// pinia / router / 指令缺一不可。顺序与桌面 main.ts 一致（pinia 先于
+// router——路由守卫首次导航要读 store）。
+import directives from '@/directives/index'
+import router from '@/routers'
+import pinia from '@/stores'
+app.use(pinia).use(directives).use(i18n).use(router)
 app.mount('#app')
 
 // 现场排障用：Web 端没有 devtools 快捷方式，出问题时在浏览器控制台里

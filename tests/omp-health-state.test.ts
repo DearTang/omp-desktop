@@ -37,6 +37,7 @@ vi.mock('@/api/omp/commands', () => ({
 }))
 
 vi.mock('@/api/omp/bridge', () => ({
+  canInvokeCommands: () => true,
   isTauriRuntime: () => true,
 }))
 

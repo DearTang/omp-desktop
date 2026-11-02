@@ -469,10 +469,6 @@ export class OmpSession {
 
   private statsTimer: ReturnType<typeof setTimeout> | null = null
   private stateTimer: ReturnType<typeof setTimeout> | null = null
-  /** 已弹过提醒的 todo_reminder attempt（只提醒首次与最后一次） */
-  private todoReminderAttempt = 0
-  /** 当前提醒 episode 是否仍在进行；attempt=1 可开启新 episode */
-  private todoReminderEpisodeActive = false
 
   /**
    * runtime 释放通知（自然退出或主动 dispose 共用）。
@@ -858,37 +854,6 @@ export class OmpSession {
     if (frame.type === 'config_update') {
       void this.refreshModels().catch(() => undefined)
       this.scheduleStateRefresh()
-    }
-    // todo 提醒帧：omp 发现 AI 迟迟不更新计划任务。异步关注事件 → 右上角通知；
-    // attempt 单调递增，只在首次与最后一次提醒，避免长回合反复刷屏。
-    // omp 的 attempt=1 也表示新 episode（提醒计数会从 1 重新开始），不能沿用上一轮的最大值。
-    if (frame.type === 'todo_reminder') {
-      const attempt =
-        typeof frame.attempt === 'number' && Number.isSafeInteger(frame.attempt) && frame.attempt > 0
-          ? frame.attempt
-          : 1
-      const maxAttempts =
-        typeof frame.maxAttempts === 'number' && Number.isSafeInteger(frame.maxAttempts) && frame.maxAttempts > 0
-          ? frame.maxAttempts
-          : 0
-      if (attempt === 1) {
-        // 同一 episode 的重复首帧不再弹一次；真正的新 episode 从 1 重新计。
-        if (this.todoReminderEpisodeActive) return
-        this.todoReminderEpisodeActive = true
-        this.todoReminderAttempt = 0
-      } else if (!this.todoReminderEpisodeActive) {
-        // 断线重连可能丢掉 attempt=1 首帧；仍以当前 attempt 开启新 episode。
-        this.todoReminderEpisodeActive = true
-        this.todoReminderAttempt = 0
-      }
-      if (attempt > this.todoReminderAttempt && (attempt === 1 || attempt === maxAttempts)) {
-        this.todoReminderAttempt = attempt
-        const count = Array.isArray(frame.todos) ? frame.todos.length : 0
-        toast(i18n.global.t('omp.todoReminder', { n: count, attempt, max: maxAttempts || attempt }), {
-          type: 'info',
-        })
-      }
-      if (maxAttempts > 0 && attempt >= maxAttempts) this.todoReminderEpisodeActive = false
     }
   }
 

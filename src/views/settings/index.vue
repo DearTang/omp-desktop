@@ -13,7 +13,7 @@ import { autostartEnabled, autostartSet, pickFolder } from '@/api/omp/commands'
 import { appLogDir, appLogSettings, setLogRetention } from '@/api/omp/commands'
 import { appRestart, proxySettingsGet, proxySettingsSet, proxyTestConnection } from '@/api/omp/commands'
 import type { ProxySettings } from '@/api/omp/types'
-import { isTauriRuntime } from '@/api/omp/bridge'
+import { canInvokeCommands, isTauriRuntime } from '@/api/omp/bridge'
 import { confirmDialog, toast } from '@/components/MyUI'
 import { openExternalUrl } from '@/utils/external-url'
 import { logError } from '@/services/logger'
@@ -535,7 +535,7 @@ const sectionGroups = computed(() => {
 
 const activeSection = computed(() => sections.value.find((section) => section.key === activeKey.value) ?? null)
 
-const previewMode = !isTauriRuntime()
+const previewMode = !canInvokeCommands()
 
 /** 应用版本与 omp CLI 版本都在 AboutUpdateSection 里展示（与左下角「关于」共用实现） */
 const frameworkVersion = `MyUI v${__APP_SEMVER__}`
@@ -1884,5 +1884,51 @@ function backToWorkbench() {
 .bg-url-input {
   flex: 1;
   min-width: 200px;
+}
+
+/**
+ * 窄屏（手机 / 窄窗口）：左菜单 + 右内容的两栏在小屏上会把内容压成一条缝
+ * （实测 390px 宽时右栏只剩约 150px）。改成**上下单栏**：菜单横排在顶部、
+ * 横向滚动，内容占满整宽。断点与工作台壳层的窄视口一致（820px）。
+ */
+@media (max-width: 820px) {
+  .settings-panel {
+    flex-direction: column;
+  }
+
+  .settings-nav {
+    flex-direction: row;
+    align-items: center;
+    gap: $space-1;
+    width: auto;
+    max-width: 100%;
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: $space-2;
+    border-right: none;
+    border-bottom: 1px solid var(--border-subtle);
+    scrollbar-width: none;
+
+    &::-webkit-scrollbar {
+      display: none;
+    }
+  }
+
+  .settings-nav-group {
+    flex-shrink: 0;
+    margin: 0;
+    padding: 0 $space-2;
+    white-space: nowrap;
+  }
+
+  .settings-nav-item {
+    flex-shrink: 0;
+    width: auto;
+    white-space: nowrap;
+  }
+
+  .settings-content:not(.is-model) {
+    margin: $space-2;
+  }
 }
 </style>

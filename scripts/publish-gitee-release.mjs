@@ -28,7 +28,7 @@
  * 任何路径都不得把 token 值打印或写进报错——包括 JSON.parse 自己的 message
  * （它会内嵌源文件出错位置前后约十个字符的窗口，正好落在 access_token 上）。
  */
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { readFile, readdir, stat } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
@@ -338,6 +338,125 @@ function usage() {
   return 'usage: node scripts/publish-gitee-release.mjs <version> <notes-file> [installer-path]'
 }
 
+/**
+ * 上传一个附件到 release。
+ *
+ * 抽成函数是因为现在有**两个**资产：安装包（-setup.exe / .deb）与网页包
+ * （remote-web-<version>.tar.gz）。两者的上传语义完全一致（同名同体积即
+ * 跳过、网络错误先查再判），复制一遍必然漂移。
+ */
+async function uploadAttachment(token, releaseId, filePath) {
+  const name = basename(filePath)
+  const fileBuffer = await readFile(filePath)
+  console.log(`=== 上传资产 ${name}（${fileBuffer.length} 字节）===`)
+
+  // 附件上传的响应也可能在网络层丢失（POST 实际已成功）。重复 POST 会在同
+  // 一个 release 下挂多份同名安装包，所以「同名且体积一致」判定为上一次
+  // 成功——体积不同说明是另一个构建，不能跳过（跳过了就把旧二进制留在
+  // release 里还报告"完成"；Gitee 附件不支持覆盖，那种情况只能人工处理）。
+  const existing = await findAttachment(token, releaseId, name)
+  if (existing && Number(existing.size) === fileBuffer.length) {
+    console.log(`附件 ${name} 已存在且体积一致（${existing.size} 字节），跳过上传`)
+    return
+  }
+  if (existing) {
+    console.error(
+      `  [upload] release 下已存在同名附件 ${name}（${existing.size} 字节，` +
+        `本地 ${fileBuffer.length} 字节），继续上传；若 Gitee 拒绝覆盖请手动处理`,
+    )
+  }
+
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+    const form = new FormData()
+    form.append('access_token', token)
+    form.append('file', new Blob([fileBuffer]), name)
+    try {
+      const response = await fetch(`${API}/releases/${releaseId}/attach_files`, {
+        method: 'POST',
+        body: form,
+      })
+      const result = await response.json().catch(() => ({}))
+      if (!response.ok) {
+        throw new Error(`上传资产失败：${JSON.stringify(result)}`)
+      }
+      console.log(`${name} 上传完成`)
+      return
+    } catch (error) {
+      // 网络错误 ≠ 上传失败：POST 可能已在服务端成功。直接重试会在同一
+      // release 下挂出第二份同名附件——先查附件，同名已存在即视为
+      // 上一发实际到达，收尾退出而不是再 POST。
+      const confirmed = await findAttachment(token, releaseId, name)
+      if (confirmed) {
+        console.log(`  [upload] 响应丢失但附件已到达服务器（${confirmed.size} 字节），视为上传成功`)
+        return
+      }
+      if (attempt === MAX_ATTEMPTS) throw error
+      const waitMs = 2000 * attempt
+      console.error(`  [upload] 网络错误(${attempt}/${MAX_ATTEMPTS})，${waitMs}ms 后重试: ${error.message || error}`)
+      await sleep(waitMs)
+    }
+  }
+}
+
+/**
+ * 打包远程端网页产物为 release 附件。
+ *
+ * relay 的「检查更新 / 下载 / 激活」拉的就是这个包，所以两件事必须在这里
+ * 做扎实：**版本标识要在包里**（`version.json`），且 semver 与本次发布版本
+ * 一致——否则 relay 无法判断「暂存的是哪一版」，激活时也没有校验依据。
+ *
+ * 用 tar.gz 而不是 zip：relay 跑在 Linux（systemd + journalctl），GNU tar
+ * 对 .tar.gz 是 100% 支持；而 Windows 自带的 bsdtar 写 zip 读 zip 都行，
+ * 但 GNU tar 解 zip 取决于编译选项，不可靠。
+ *
+ * 返回包路径；`dist-mobile` 不存在时返回 null（本次只发桌面端）。
+ */
+export async function buildWebBundle(version, { distDir = join(ROOT, 'dist-mobile'), exec = execFileSync } = {}) {
+  let dirStats
+  try {
+    dirStats = await stat(distDir)
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null
+    throw new Error(`无法读取网页产物目录 ${distDir}：${error.message}`)
+  }
+  if (!dirStats.isDirectory()) throw new Error(`网页产物路径不是目录：${distDir}`)
+
+  // 版本标识是 relay 识别与校验的唯一依据，缺它就是缺了激活的判据
+  const versionFile = join(distDir, 'version.json')
+  if (!existsSync(versionFile)) {
+    throw new Error(
+      `${distDir} 缺少 version.json——请先执行 pnpm build:mobile（该文件由 vite.mobile.config.ts 的 versionPlugin 生成）`,
+    )
+  }
+  const webMeta = JSON.parse(await readFile(versionFile, 'utf8'))
+  if (webMeta?.semver !== version) {
+    throw new Error(
+      `网页产物版本 ${webMeta?.semver ?? '未知'} 与发布版本 ${version} 不一致——请重新构建 dist-mobile`,
+    )
+  }
+
+  const bundleName = `remote-web-${version}.tar.gz`
+  const bundlePath = join(resolve(distDir, '..'), bundleName)
+  // -C 切到产物目录再打包：包内不带 dist-mobile/ 前缀，relay 解出来即站点根
+  exec('tar', ['-czf', bundlePath, '-C', distDir, '.'])
+  console.log(`网页包已生成：${bundlePath}（版本 ${version}）`)
+  return bundlePath
+}
+
+/**
+ * 跑一个外部命令，失败时把命令与 exit code 说清楚。
+ *
+ * 不拼 stderr：Windows 上 tar 的 stderr 是 GBK，原样进 Error 会乱码，
+ * 而真正有用的信息（哪条命令、退出码）已经够了——排查时用户能自己复跑。
+ */
+function exec(command, args) {
+  const run = spawnSync(command, args, { encoding: 'utf8' })
+  if (run.status !== 0) {
+    throw new Error(`${command} ${args.join(' ')} 失败（exit ${run.status}）`)
+  }
+  return run
+}
+
 async function main(argv = process.argv.slice(2)) {
   const [rawVersion, notesFile, installerPath] = argv
   if (!rawVersion || !notesFile) throw new Error(usage())
@@ -398,67 +517,19 @@ async function main(argv = process.argv.slice(2)) {
 
   const releaseId = release.id
   console.log(`release id = ${releaseId}`)
-  console.log(`=== 上传资产 ${basename(asset)} ===`)
-  const fileBuffer = await readFile(asset)
 
-  // 附件上传的响应也可能在网络层丢失（POST 实际已成功）。重复 POST 会在同
-  // 一个 release 下挂多份同名安装包，所以「同名且体积一致」判定为上一次
-  // 成功——体积不同说明是另一个构建，不能跳过（跳过了就把旧二进制留在
-  // release 里还报告"完成"；Gitee 附件不支持覆盖，那种情况只能人工处理）。
-  const existing = await findAttachment(token, releaseId, basename(asset))
-  if (existing && Number(existing.size) === fileBuffer.length) {
-    console.log(`附件 ${basename(asset)} 已存在且体积一致（${existing.size} 字节），跳过上传`)
-    console.log(`=== 完成: https://gitee.com/${OWNER}/${REPO}/releases/tag/${tag} ===`)
-    return
-  }
-  if (existing) {
-    console.error(
-      `  [upload] release 下已存在同名附件 ${basename(asset)}（${existing.size} 字节，` +
-        `本地 ${fileBuffer.length} 字节），继续上传；若 Gitee 拒绝覆盖请手动处理`,
-    )
+  await uploadAttachment(token, releaseId, asset)
+
+  // 网页包（远程控制端产物）：relay 的版本管理从 release 拉它。
+  // 缺 dist-mobile 不是错误——本次只发桌面端时（比如紧急修一个 Rust bug）
+  // 不该被挡住；但产物在而 version.json 不在，说明构建不完整，必须报错。
+  const webBundle = await buildWebBundle(version)
+  if (webBundle) {
+    await uploadAttachment(token, releaseId, webBundle)
+  } else {
+    console.log('未找到 dist-mobile 产物，跳过网页包上传（远程端版本不变）')
   }
 
-  let uploadResponse
-  let lastUploadError
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
-    const form = new FormData()
-    form.append('access_token', token)
-    form.append('file', new Blob([fileBuffer]), basename(asset))
-    try {
-      uploadResponse = await fetch(`${API}/releases/${releaseId}/attach_files`, {
-        method: 'POST',
-        body: form,
-      })
-      break
-    } catch (error) {
-      lastUploadError = error
-      // 网络错误 ≠ 上传失败：POST 可能已在服务端成功。直接重试会在同一
-      // release 下挂出第二份同名安装包——先查附件，同名已存在即视为
-      // 上一发实际到达，收尾退出而不是再 POST。
-      const confirmed = await findAttachment(token, releaseId, basename(asset))
-      if (confirmed) {
-        console.log(`  [upload] 响应丢失但附件已到达服务器（${confirmed.size} 字节），视为上传成功`)
-        console.log('上传完成')
-        console.log(`=== 完成: https://gitee.com/${OWNER}/${REPO}/releases/tag/${tag} ===`)
-        return
-      }
-      if (attempt < MAX_ATTEMPTS) {
-        const waitMs = 2000 * attempt
-        console.error(`  [upload] 网络错误(${attempt}/${MAX_ATTEMPTS})，${waitMs}ms 后重试: ${error.message || error}`)
-        await sleep(waitMs)
-      }
-    }
-  }
-  if (!uploadResponse) throw lastUploadError
-
-  const uploadResult = await uploadResponse.json().catch(() => ({}))
-  if (!uploadResponse.ok) {
-    throw new Error(
-      `上传资产失败：${JSON.stringify(uploadResult)}。release 已创建，可手动上传：https://gitee.com/${OWNER}/${REPO}/releases/edit/${releaseId}`,
-    )
-  }
-
-  console.log('上传完成')
   console.log(`=== 完成: https://gitee.com/${OWNER}/${REPO}/releases/tag/${tag} ===`)
 }
 

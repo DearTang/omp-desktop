@@ -1,0 +1,253 @@
+# 远程访问（手机 / 浏览器 → 桌面端）
+
+远程访问的形态：**桌面端是唯一的执行者**，浏览器只是它的另一个显示器。
+浏览器里点「保存模型配置」，真正写盘的是桌面端；浏览器里发消息，真正跑 omp
+进程的也是桌面端。
+
+## 拓扑
+
+```text
+ 浏览器 / 手机 ──wss──> relay（自建，纯管道）──wss──> 桌面端 Rust
+      ▲                                                  │
+      └──────────── 页面产物（dist-mobile/）◄── relay 托管 ┘
+```
+
+- 桌面端**只外拨**，不监听端口（本机在 NAT 后，inbound 不可用）；
+- relay 只按房间转发字节，**不解析帧**；
+- 链接形态：`https://<host>/r/<roomId>#<key>`，密钥在 fragment 里，
+  relay 与其前置反代都看不到它；
+- 二次确认：6 位验证码，输错 3 次锁死房间。
+
+## 两类帧
+
+| 通道 | 承载 | 说明 |
+|---|---|---|
+| `data` 帧（普通 tab） | omp 的原始 NDJSON | 逐行透传，Rust 与 relay 都不解释；解析只发生在两端前端 |
+| `data` 帧（保留 tab `__cmd__`） | 命令代理 | 同样借 `data` 通道，因此 **relay 零改动、协议版本不动** |
+
+保留 tab `__cmd__` 里的载荷是自己的一套小协议（`cmd_request` /
+`cmd_response` / `event_subscribe` / `event_push`）。
+
+## 命令代理（泛化）
+
+远程端的 `invokeCommand` 经命令桥发上 `__cmd__` 通道，桌面端 Rust 拦下后
+**整帧 emit 给渲染层**（`remote://cmd-request`），由渲染层：
+
+1. 按 `remote-cmd-policy.ts` 的三档白名单判定；
+2. 本地 `invokeCommand` 执行；
+3. 结果经 `remote_cmd_send` 打回手机。
+
+执行放渲染层而不是 Rust，与 `session_open` 系列同款：200+ 个 tauri 命令
+一个都不用在 Rust 侧写路由，且天然复用 webview 的既有权限面。
+
+### 三档白名单
+
+| 档 | 含义 | 例子 |
+|---|---|---|
+| `read` | 只读 | `list_sessions` / `git_status` / `get_usage_stats` |
+| `write` | 写与动作（需控制权限） | `agent_start` / `save_omp_config` / `git_commit` |
+| `deny` | 永不放行 | `read_image_file` / `export_models_config` / `update_omp` / `git_push` / `remote_*` / `app_restart` |
+
+规则在 `src/services/omp/remote-cmd-policy.ts`。**写类命令必须显式登记**
+（`WRITE_EXPLICIT` 表）：默认档是沉默的——新增命令不写任何东西就会自动变成
+「拿到控制权限即可远程触发」，而没人知道它存在。`tests/remote-cmd-coverage.test.ts`
+扫描 Rust 的 `generate_handler!` 注册表，未登记的命令当场失败。
+
+只读命令有前缀规则兜底（`get_` / `list_` / `read_` / `check_` / `lookup_` /
+`probe_` / `query_`），不需要逐个登记。`read_models_config` 显式归 write：
+它回显明文 apiKey，只读房间不该看到密钥。
+
+## 事件
+
+- `omp-frame` / `omp-exit`：Rust 已逐帧走 data 通道，远程端把 data 帧
+  **反向适配**成桌面事件形状（`{tabId, frame}` / `{tabId, code}`），
+  桌面组件的 store 因此完全无感。经事件再推一遍等于同一帧传两次，故不在
+  事件订阅白名单里；
+- 其余通道（`omp-log` / `remote://status` / `pty-output` …）走 `event_push`。
+
+## 前端形态
+
+远程端跑的是**桌面端同一份代码**：`src/mobile/main.ts` 挂桌面的 router、
+layouts、workbench 与设置中心，只多一层鉴权门（链接解析 / 验证码 / 连接横幅）。
+通过后桌面 `App.vue` 整体挂载。
+
+因此「远程端 = 桌面端」不是复制界面，而是同一份实现：
+
+- `canInvokeCommands()` 判定「命令层有没有去处」（Tauri 或已装命令桥），
+  设置面板的加载/保存/动作类入口用它，不再把远程端误判成浏览器预览；
+- `isTauriRuntime()` 保留给**物理绑定桌面**的能力：窗口控制、原生文件
+  对话框、浮球 / 桌宠 / 自动启动 / 拖放。
+
+小屏（≤820px）沿用桌面壳层自带的窄视口逻辑：侧栏收成抽屉 + 遮罩。
+
+## 构建与部署
+
+```bash
+pnpm build:mobile        # → dist-mobile/（含 version.json，relay 靠它识别版本）
+```
+
+部署到 relay 有两条路：
+
+1. **面板热切换**（推荐）：发布脚本把网页产物打成 `remote-web-<version>.tar.gz`
+   上传为 Gitee release 附件，relay 面板「检查更新 → 暂存 → 上线」拉取并切换；
+2. **手工**：`cp -r dist-mobile/* <PUBLIC_DIR>/current/` 后重启面板不生效——
+   静态服务读的是内存里的目录指针，手工替换文件后**刷新页面即可**（同 hash 的
+   chunk 有 `immutable` 缓存，换版本必须换构建）。
+
+relay 侧不需要改协议：命令代理与会话帧都走既有 `data` 通道，公告走保留 tab。
+
+## 网页版本管理
+
+远程端网页（`dist-mobile`）与桌面端是两份独立产物、独立发布节奏：桌面端随
+安装包升级，网页要单独部署到 relay。`deploy/remote-relay` 因此带了一套
+**三段式目录 + 面板热切换**：
+
+```text
+<PUBLIC_DIR>/
+  current/    在线目录，静态服务只读它
+  staging/    待上线（activate 后清空）
+  previous/   上一版（回滚用，也兜住「还在下载旧 chunk」的请求）
+  active.json 当前版本指针
+```
+
+### 面板接口
+
+| 接口 | 作用 |
+|---|---|
+| `GET /admin/api/web-version` | 当前 / 暂存 / 上一版快照 |
+| `POST /admin/api/web-version/check` | 按 `WEB_RELEASE_URL` 查新版（只回地址，不下载） |
+| `POST /admin/api/web-version/stage` | 下载并解包到 `staging/`，校验包名与 `version.json` |
+| `POST /admin/api/web-version/activate` | 上线，并向在线手机广播「已更新」 |
+| `POST /admin/api/web-version/rollback` | 回滚到上一版 |
+
+全部走既有网段白名单 + 口令 + 审计。**下载地址只来自配置**
+（`WEB_RELEASE_URL`，须含 `{version}`），不接受请求体里的 URL——否则面板
+成了 SSRF 跳板。
+
+### 为什么不用「覆盖 public/」的老办法
+
+1. 无版本记录，出问题不知道线上是哪一版；
+2. 不可回滚，覆盖即丢失旧版；
+3. 替换期间正在下载旧 chunk 的请求会 404（`assets/*.js` 是 `immutable` 一年，
+   旧页面刷新时还会请求旧 hash 的文件）。现在旧版留在 `previous/`，不 404。
+
+### 切换对在线用户的影响
+
+**不重启进程、不断开 WebSocket**，正在进行的会话继续跑。切换后 relay 向所有
+在线手机推一条 `__notice__` 帧（`{t:'server_notice', kind:'web-updated',
+version}`），远程端在顶部显示「服务端已更新到 x，刷新后生效」+ 刷新按钮，
+**不自动刷新**——用户可能正在跑一个几十分钟的 agent 回合。
+
+版本错配（新网页配旧桌面）由「版本一致性」一节的握手硬闸拒绝并明确提示。
+
+### 发布链路
+
+桌面端发版时 `scripts/publish-gitee-release.mjs` 会额外把网页产物打成
+`remote-web-<version>.tar.gz` 上传为 release 附件（包内必须带 `version.json`，
+且 semver 与发布版本一致，否则拒绝上传）。relay 面板从同一个 release 拉它。
+
+## 两端同步开发的约束
+
+远程端跑的是桌面的**同一份** `src/`。桌面端新增功能时，远程端默认就拿到了
+界面——但**平台能力不会自动跟着来**。三条约定：
+
+### 1. 命令类能力：走命令代理，不要直接调 Tauri
+
+远程端的 `invokeCommand` 已经代理到桌面端执行（白名单见
+`remote-cmd-policy.ts`）。桌面端新增一个命令后，要做两件事：
+
+1. 在白名单里给它定档（`read` / `write` / `deny`）。**未知命令默认 write**——
+   新命令先要控制权限，不会默认放行；
+2. 远程端要用的命令，得是**幂等且无副作用**的：代理是「远程端发起、桌面端执行」，
+   桌面端并不知道是谁发起的（渲染层执行时只看到一次本地调用）。
+
+### 2. 平台能力：静态 import 是禁区
+
+`@tauri-apps/*` 的**静态** import 会把 Tauri API 打进 Web 产物，而它在浏览器里
+没有后端——`invoke` / `convertFileSrc` 都是 undefined，一调就 TypeError，而且
+**不报错**（顶多图空白、面板空转）。
+
+规矩：共享代码里 `@tauri-apps/*` 只能出现在懒加载分支（`await import(...)`）
+或命令代理（`invokeCommand`）里。这条由 `tests/remote-web-compat.test.ts` 静态
+扫描守住，新增违规会当场失败。
+
+### 3. 能力判定：分清「平台」与「命令层」
+
+- `isTauriRuntime()`：**是不是桌面 shell**——窗口控制、原生文件对话框、
+  浮球 / 桌宠 / 自动启动 / 拖放这类物理绑定桌面的能力用它；
+- `canInvokeCommands()`：**命令层有没有去处**——设置面板的加载 / 保存 / 动作类
+  入口用它。用错的后果是远程端被误判成浏览器预览，整片面板降级成「预览模式」。
+
+### 什么时候该问一句
+
+桌面端新增功能时问自己：**这件事在远程端会怎样？**
+
+- 只读数据 → 代理读命令 + 白名单 read 档；
+- 写配置 → 代理写命令 + 白名单 write 档；
+- 碰本机窗口 / 文件系统 / 硬件 → 远程端给降级提示或隐藏入口（用
+  `isTauriRuntime` 门），并在最终说明里记一笔。
+
+## 已知边界
+
+远程端与桌面端共用代码，但有几处**物理上**到不了桌面端，只能降级：
+
+| 能力 | 远程端表现 | 原因 |
+|---|---|---|
+| 拖拽本地文件进输入框 | 浏览器版只支持图片（base64） | 浏览器拿不到本机文件路径 |
+| 会话图片（omp blob 引用） | 经 `read_omp_blob` 取字节渲染 | asset 协议只在 Tauri webview 成立 |
+| 悬浮球 / 桌宠 / 自动启动 / 托盘 | 入口禁用或隐藏 | 本机窗口与系统集成 |
+| 原生文件对话框（选图、导出到本机） | 隐藏或改为浏览器下载 | 浏览器无本机文件系统 |
+| 交互式 PTY 终端 | 可用（PTY 流走事件代理） | 但输入权限等同控制档 |
+| 会话同步 / 模型同步（relay 桶） | 禁用（`remote_*` 命令在 DENY） | 那是桌面端的同步开关，远程改它会互相打架 |
+| 后台守护引擎（自进化 / 定时任务 / 专家市场） | 只在桌面端跑一份 | 两边各跑一份会重复写盘 |
+
+## 版本一致性（两端握手）
+
+远程端与桌面端跑的是**同一份代码的两份产物**，但发布节奏不同：桌面端随
+安装包升级，网页端要单独部署到 relay。错配时的现象是「远程端界面卡住、
+每个按钮都超时」，而不是明确报错——所以两端在连接后先握手一次。
+
+### 握手流程
+
+```text
+远程端 ── {t:'cmd_handshake', client:'web', version:'1.76.0'} ──> 桌面端
+       <── {t:'cmd_hello', hello:{version, capabilities}} ────
+```
+
+- **旧桌面端不认识 `cmd_handshake`**（`__cmd__` tab 在它看来是未知会话，
+  直接丢弃）→ 远程端 8 秒超时 → 判定「对面太旧」；
+- 用**能力集**而不是版本号判定：版本号可能相同但协议已变（开发版、
+  灰度版），能力集才是实际可用性的依据；
+- 桌面端把远程端自报的版本写进 `RemoteSnapshot.clientVersion`，设置面板
+  据此提示「两端版本不一致」；远程端断开时清空（否则面板显示的是上一个
+  客户端的版本）。
+
+### 两端各自的处理
+
+| 方向 | 处理 | 理由 |
+|---|---|---|
+| 远程端 ← 桌面端太旧 | **拒绝连接**，显示「桌面端版本过旧，请升级」 | 挂着界面只会让每个按钮超时；明确报错比慢慢超时好 |
+| 桌面端 ← 远程端太旧 | **提示不阻断**（MyAlert warning） | 桌面端这边只能告诉用户该升级了，是否继续由他决定 |
+
+### 相关文件
+
+| 文件 | 作用 |
+|---|---|
+| `src-tauri/src/remote/protocol.rs` | 线上协议（房间、数据帧、模型/会话包同步） |
+| `src-tauri/src/remote/mod.rs` | relay 连接、房间状态、命令帧拦截与转发 |
+| `src/services/omp/remote-host.ts` | 桌面端命令执行器（白名单 + 执行 + 回传） |
+| `src/services/omp/remote-cmd-policy.ts` | 命令三档白名单 |
+| `src/mobile/cmd-bridge.ts` | 远程端命令/事件桥（含版本握手） |
+| `src/mobile/views/VersionMismatchView.vue` | 桌面端过旧时的拒绝界面 |
+| `src/mobile/main.ts` | 远程端入口（鉴权门 + 桌面应用） |
+| `src/api/omp/web-bridge.ts` | 浏览器运行时的命令替身与事件源插槽 |
+| `tests/remote-web-compat.test.ts` | 两端同步开发的静态门禁 |
+| `tests/remote-cmd-coverage.test.ts` | 白名单覆盖率门禁（新增命令必须定档） |
+| `tests/omp-remote-cmd-policy.test.ts` | 白名单三档的分级断言 |
+
+## 图片与会话资源
+
+远程端没有本机文件系统，会话里的图片（omp 的 blob 引用）需要桌面端把字节
+读出来：Rust 侧 `read_omp_blob` 只认 hex 文件名且必须落在
+`~/.omp/agent/blobs/` 内（canonicalize 后二次校验），远程端拿 base64 拼
+data URL。桌面端仍走 asset 协议（`convertFileSrc`）同步可得。

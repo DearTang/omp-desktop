@@ -13,6 +13,7 @@ import type { OmpContextFile } from '@/api/omp/types'
 
 vi.mock('@/api/omp/bridge', () => ({
   isTauriRuntime: () => true,
+  canInvokeCommands: () => true,
 }))
 
 vi.mock('@/api/omp/commands', async (importOriginal) => {

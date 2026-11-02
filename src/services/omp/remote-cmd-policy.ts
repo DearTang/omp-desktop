@@ -1,0 +1,322 @@
+/**
+ * 远程命令代理的白名单（全功能 Web 端 → 桌面端执行的三档分级）。
+ *
+ * 命令代理 = 远程浏览器可以驱动桌面端的大部分能力，等价于把 200+ 个
+ * tauri 命令暴露到房间密钥之后。分级因此是安全边界而不是功能开关：
+ *
+ * - `read`  —— 只读命令，view 档（只读房间）也放行；
+ * - `write` —— 写与动作，control 档（可控制房间）才放行；
+ * - `deny`  —— 永不放行：任意文件读取、凭据整包进出、软件安装、
+ *   不可逆仓库操作、桌面窗口操控、远程子系统自身（防递归代理）。
+ *
+ * 判定在桌面渲染层执行（`remote-host.ts`），Rust 转发的帧自带 `viewOnly`
+ * 档位快照；远程端不发也不该知道这张表——它只需要把拒绝文案显示出来。
+ */
+
+/** 命令分级。 */
+export type RemoteCmdLevel = 'read' | 'write' | 'deny'
+
+/** 校验结果：拒绝时带可直接展示的原因。 */
+export type RemoteCmdVerdict = { ok: true } | { ok: false; reason: string }
+
+/** 永不放行的命令。理由按组写在各行注释里，审查时按组过。 */
+const DENY: Record<string, true> = {
+  // 软件安装与自更新：远程触发会在桌面端落盘执行安装包
+  'update_omp': true,
+  'install_omp': true,
+  'download_app_update': true,
+  'install_app_update': true,
+  'autostart_set': true,
+  // 任意文件/剪贴板读取：base64 回传等于把桌面磁盘内容外泄的通道
+  'read_image_file': true,
+  'clipboard_file_paths': true,
+  // 通用 HTTP 抓取：借桌面端探内网的 SSRF 面
+  'http_fetch_text': true,
+  // 供应商配置整包进出（含全部 apiKey）
+  'export_models_config': true,
+  'import_models_config': true,
+  'import_provider_config': true,
+  // 不可逆仓库操作
+  'git_push': true,
+  'git_discard': true,
+  // 桌面窗口 / 小窗 / 桌宠 / 提示音：远程端没有这些界面，操控无意义
+  'open_html_export': true,
+  'show_main_window': true,
+  'play_done_sound': true,
+  // 重启桌面应用会杀掉正在服务远程的那台机器（含当前连接）
+  'app_restart': true,
+  'float_ball_set': true,
+  'show_float_panel': true,
+  'hide_float_panel': true,
+  'close_float_panel': true,
+  'float_panel_reposition': true,
+  'toggle_float_panel_pin': true,
+  'float_panel_pinned': true,
+  'last_quota': true,
+  'ball_leave': true,
+  'pet_set': true,
+  'pet_open_menu': true,
+  'pet_sheet_fetch': true,
+  'pet_cache_load': true,
+  'pet_manifest': true,
+  'pet_cache_list': true,
+  'pet_cache_remove': true,
+  'pet_cache_import': true,
+  // 远程子系统自身：改桌面端的远程配置、或经代理再发代理帧（回环）
+  'remote_snapshot': true,
+  'remote_update_config': true,
+  'remote_set_enabled': true,
+  'remote_refresh': true,
+  'remote_publish_index': true,
+  'remote_set_code': true,
+  'remote_reset_enrollment': true,
+  'remote_set_models_sync_enabled': true,
+  'remote_set_models_sync_key': true,
+  'remote_models_pull': true,
+  'remote_models_push': true,
+  'remote_set_session_sync_enabled': true,
+  'remote_set_session_sync_key': true,
+  'remote_session_list': true,
+  'remote_session_push': true,
+  'remote_session_pull': true,
+  'remote_cmd_send': true,
+  // 桌面内部流程：审批覆盖层 / 内部广播 / Web 端有自己的落盘替身
+  'set_approval_overlay': true,
+  'set_plan_pending': true,
+  'broadcast_quota': true,
+  'save_transcript_output': true,
+  // 登录捕获流：在桌面端弹出捕获窗口并落凭据，远程触发属凭据获取面
+  'open_login_capture': true,
+  'login_capture_profiles_set': true,
+}
+
+/** 命中了 read 前缀、但仍按 write 处理的例外。 */
+const READ_PREFIX_WRITE: Record<string, true> = {
+  // models.yml 回显含明文 apiKey：view 档（只读房间）也不该看到密钥，
+  // control 档才放行（与「能控制 = 全权」的房间语义一致）。
+  'read_models_config': true,
+}
+
+/**
+ * 显式 write：需要控制权限才放行的写与动作命令。
+ *
+ * 为什么要显式列出来而不是靠「默认就是 write」：默认档是**沉默**的——
+ * 新增一个命令不写任何东西，它就自动变成「拿到控制权限即可远程触发」。
+ * 显式列出后，新增命令会触发 `tests/remote-cmd-coverage.test.ts` 失败，
+ * 逼着人先想一遍「这个能不能远程用」。
+ */
+const WRITE_EXPLICIT: Record<string, true> = {
+  // 会话生命周期：远程端开/停会话、发消息（会话本身由桌面端跑）
+  'agent_start': true,
+  'agent_send': true,
+  'agent_stop': true,
+  // 计划与工作流：写盘 + 起后台任务
+  'save_session_plan': true,
+  'load_session_plan': true,
+  'remove_session_plan': true,
+  'workflow_save_saved': true,
+  'workflow_delete_saved': true,
+  'workflow_start': true,
+  'workflow_stop': true,
+  'workflow_resume': true,
+  // 交互式终端：远程端可开 PTY 并输入
+  'pty_start': true,
+  'pty_input': true,
+  'pty_resize': true,
+  'pty_stop': true,
+  // 会话文件操作
+  'delete_sessions': true,
+  'copy_session': true,
+  // GC 清理会真删磁盘文件
+  'omp_gc_apply': true,
+  // 打开本机程序 / 弹原生对话框：动作发生在桌面端
+  'open_in_app': true,
+  'pick_directory': true,
+  'open_url': true,
+  // 能力配置（子智能体 / MCP / 技能 / 资源 / 命令 / hook / 工具）
+  'save_subagent': true,
+  'delete_subagent': true,
+  'set_subagent_enabled': true,
+  'save_mcp_server': true,
+  'delete_mcp_server': true,
+  'set_mcp_enabled': true,
+  'save_skill': true,
+  'delete_skill': true,
+  'set_skill_enabled': true,
+  'set_resource_enabled': true,
+  'delete_resource': true,
+  'save_command': true,
+  'save_hook': true,
+  'save_tool': true,
+  // 上下文文件：写盘 + 覆盖 + 清理备份
+  'save_context_file': true,
+  'snapshot_context_file': true,
+  'restore_context_backup': true,
+  'prune_context_backups': true,
+  // 自进化：扫描与写回 AGENTS.evolved.md
+  'evolution_scan': true,
+  'evolution_set_enabled': true,
+  'evolution_set_auto_enabled': true,
+  'evolution_auto_scan': true,
+  'evolution_auto_apply': true,
+  'evolution_block': true,
+  'evolution_unblock': true,
+  'evolution_delete_suggestion': true,
+  'evolution_disable': true,
+  'evolution_enable': true,
+  'evolution_save_suggestions': true,
+  'evolution_apply': true,
+  'evolution_reject': true,
+  // git：可逆的本地动作（push / discard 已在 DENY）
+  'git_stage': true,
+  'git_commit': true,
+  'git_create_branch': true,
+  'git_switch_branch': true,
+  'git_pull': true,
+  'git_worktree_create': true,
+  'git_worktree_remove': true,
+  // 插件：安装 / 卸载会落盘并执行插件代码
+  'plugin_install': true,
+  'plugin_uninstall': true,
+  'plugin_set_enabled': true,
+  'plugin_upgrade': true,
+  'plugin_marketplace_add': true,
+  'plugin_marketplace_remove': true,
+  'plugin_marketplace_update': true,
+  // 技能安全：修复会改插件目录
+  'skill_security_scan_plugin': true,
+  'skill_security_release': true,
+  'skill_security_repair_prompt': true,
+  'skill_repair_run': true,
+  'skill_repair_rollback': true,
+  'skill_catalog_set_patch': true,
+  // 项目技术栈分析会写缓存
+  'project_stack_analyze': true,
+  // 供应商配置：写 models.yml（含凭据）
+  'save_models_provider': true,
+  'delete_models_provider': true,
+  // omp 配置
+  'save_omp_config': true,
+  'write_omp_config_raw': true,
+  'save_omp_config_entries': true,
+  // 代理设置：能改出网路径
+  'proxy_settings_set': true,
+  // 日志保留策略
+  'set_log_retention': true,
+  // 额度来源与刷新（刷新会走网络请求）
+  'quota_sources_set': true,
+  'quota_refresh_all': true,
+  // 兑换码使用：消耗性操作
+  'zcode_reset_use': true,
+  'minimax_reset_use': true,
+  'minimax_credit_set_fallback': true,
+  // OAuth 登录流：会在桌面端拉起浏览器并落凭据
+  'zai_oauth_start': true,
+  'zai_oauth_poll': true,
+  'minimax_code_login_start': true,
+  'minimax_code_login_poll': true,
+}
+
+/** 只读前缀。与 lib.rs 命令表的命名惯例对齐（get_/list_/read_/…）。 */
+const READ_PREFIXES: readonly RegExp[] = [
+  /^get_/,
+  /^list_/,
+  /^read_/,
+  /^check_/,
+  /^lookup_/,
+  /^probe_/,
+  /^query_/,
+]
+
+/** 不符合 read 前缀、但确实只读的命令（逐个确认过无落盘副作用）。 */
+const READ_EXPLICIT: Record<string, true> = {
+  'autostart_enabled': true,
+  'app_perf_snapshot': true,
+  'session_usage': true,
+  'session_lease_probe': true,
+  'app_log_dir': true,
+  'app_log_settings': true,
+  'app_log_tail': true,
+  'zcode_proxy_info': true,
+  'zcode_reset_status': true,
+  'zcode_reset_idempotency_key': true,
+  'minimax_reset_status': true,
+  'minimax_credit_status': true,
+  'minimax_code_auth_status': true,
+  'zai_auth_status': true,
+  'account_token_status': true,
+  'login_capture_profiles_get': true,
+  'openrouter_catalog_status': true,
+  'quota_login_profile': true,
+  'omp_gc_preview': true,
+  'omp_commit_generate': true,
+  'evolution_status': true,
+  'evolution_auto_state': true,
+  'evolution_blocklist': true,
+  'evolution_list_suggestions': true,
+  'workflow_list_saved': true,
+  'workflow_get_saved': true,
+  'workflow_list_runs': true,
+  'workflow_get_run': true,
+  'workflow_capabilities': true,
+  'plugin_features': true,
+  'plugin_doctor': true,
+  'plugin_check_updates': true,
+  'test_provider_connection': true,
+  'proxy_test_connection': true,
+  'quota_query_test': true,
+  // git 只读检视
+  'git_status': true,
+  'git_branches': true,
+  'git_log': true,
+  'git_commit_files': true,
+  'git_diff': true,
+  'git_branch_changes': true,
+  'git_remote_url': true,
+  'skill_security_state': true,
+  // 其余只读但命名不带 read/list 前缀的
+  'skill_catalog_get_patch': true,
+  'proxy_settings_get': true,
+  'quota_sources_get': true,
+  'fetch_releases_page': true,
+}
+
+/** 单命令分级。纯函数，供 remote-host 与测试共用。 */
+export function classifyRemoteCmd(cmd: string): RemoteCmdLevel {
+  if (DENY[cmd] === true) return 'deny'
+  if (READ_PREFIX_WRITE[cmd] === true) return 'write'
+  if (READ_EXPLICIT[cmd] === true) return 'read'
+  if (READ_PREFIXES.some((prefix) => prefix.test(cmd))) return 'read'
+  // 显式 write 表命中与否都是 write——写进表里是为了「新增命令必须被看见」
+  // （tests/remote-cmd-coverage.test.ts 盯着这张表），不是行为差异
+  return 'write'
+}
+
+/**
+ * 档位校验：view 房间只放行 read；control 房间放行 read + write；deny 恒拒。
+ * 未知命令（不在任何表里）按 write 处理——新命令默认需要控制权限，
+ * 宁可首版被拒再补表，也不默认放行。
+ */
+export function remoteCmdAllowed(cmd: string, viewOnly: boolean): RemoteCmdVerdict {
+  const level = classifyRemoteCmd(cmd)
+  if (level === 'deny') {
+    return { ok: false, reason: `命令 ${cmd} 不允许远程执行` }
+  }
+  if (level === 'write' && viewOnly) {
+    return { ok: false, reason: `命令 ${cmd} 需要可控制权限（当前链接是只读的）` }
+  }
+  return { ok: true }
+}
+
+/**
+ * 远程端可订阅的事件通道白名单（remote-host 的 event_subscribe 校验）。
+ *
+ * `omp-frame` 特意排除：Rust 已经把会话帧走 data 通道逐帧转发，远程端
+ * 的事件源直接从 data 流适配（见 mobile/cmd-bridge.ts），经事件再推一遍
+ * 等于同一帧传两次。其余通道（日志/退出/远程状态/PTY 流）低频，走事件转发。
+ */
+const EVENT_CHANNELS: readonly RegExp[] = [/^omp-(log|exit)$/, /^remote:\/\//, /^pty-(output|exit)$/]
+
+export function remoteEventChannelAllowed(channel: string): boolean {
+  return EVENT_CHANNELS.some((pattern) => pattern.test(channel))
+}

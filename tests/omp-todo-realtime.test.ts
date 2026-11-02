@@ -102,14 +102,9 @@ describe('任务面板实时刷新（RPC 契约键名）', () => {
     expect(session.state.todos[0]?.tasks[0]?.content).toBe('跑页面')
   })
 
-  it('todo_reminder 的 attempt=1 开启新 episode，不被上一轮最大值挡住', () => {
-    const { session, onFrame } = makeSession()
-    onFrame(frame('todo_reminder', { attempt: 1, maxAttempts: 3, todos: [{ content: 'a' }] }))
-    onFrame(frame('todo_reminder', { attempt: 3, maxAttempts: 3, todos: [{ content: 'a' }] }))
-    expect((session as unknown as { todoReminderAttempt: number }).todoReminderAttempt).toBe(3)
-
-    onFrame(frame('todo_reminder', { attempt: 1, maxAttempts: 3, todos: [{ content: 'a' }] }))
-    expect((session as unknown as { todoReminderAttempt: number }).todoReminderAttempt).toBe(1)
+  it('todo_reminder 不再弹提示（已隐藏，桌面端不消费该帧）', () => {
+    const { onFrame } = makeSession()
+    expect(() => onFrame(frame('todo_reminder', { attempt: 1, maxAttempts: 3, todos: [{ content: 'a' }] }))).not.toThrow()
   })
 })
 

@@ -11,7 +11,7 @@ import { MyButton, MyDialog, MyDropdown, MyIcon, MyPopover, MySelect, MyTooltip,
 import type { MyDropdownItem, SelectOption } from '@/components/MyUI'
 import ComposerTextarea from './components/ComposerTextarea.vue'
 import { openInApp, pickFolder, gitWorktreeCreate, setPlanPending } from '@/api/omp/commands'
-import { isTauriRuntime } from '@/api/omp/bridge'
+import { canInvokeCommands, isTauriRuntime } from '@/api/omp/bridge'
 import { requestUsageRefresh } from '@/services/omp/usage-refresh'
 import { fallbackSlashCommands, loadSkillCommands } from '@/services/omp/skill-commands'
 import type { OmpCatalogModel, OmpModelInfo, SessionMeta } from '@/api/omp/types'
@@ -193,7 +193,7 @@ function openWelcomeImagePreview(index: number): void {
 const pendingSequence = ref<string[]>([])
 /** 计划/上下文等绕过 ComposerBar 的用户动作共用一把发送锁 */
 const sessionCommandPending = ref(false)
-const previewMode = !isTauriRuntime()
+const previewMode = !canInvokeCommands()
 
 /** 欢迎态命令清单：优先已打开会话里 omp 上报的真实清单，其次内置命令 + 技能命令兜底 */
 const welcomeCommands = computed(() => {
@@ -1004,7 +1004,7 @@ async function openWith(target: OmpOpenTarget) {
     toast(t('omp.workspaceRequired'), { type: 'warning' })
     return
   }
-  if (!isTauriRuntime()) {
+  if (!canInvokeCommands()) {
     toast(t('omp.previewBanner'), { type: 'warning' })
     return
   }

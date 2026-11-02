@@ -169,11 +169,22 @@ const nameMap: Record<string, string> = Object.fromEntries([
 
 const notFoundView = () => import('@/components/ErrorMessage/404.vue')
 
-/** 按路径或组件路径动态加载 view 组件；未登记的回退到 404（显式暴露配置错误） */
+/**
+ * 按路径或组件路径动态加载 view 组件；未登记的回退到 404（显式暴露配置错误）。
+ *
+ * 键名不能写死 `/src/views/...`：`import.meta.glob` 的键是**相对构建 root** 的
+ * 路径（桌面 root 是仓库根 → `/src/views/x.vue`；远程端 root 是 `src/mobile`
+ * → `../views/x.vue`）。统一截到 `views/` 之后比较，两种构建共用一张表——
+ * 否则远程端整壳渲染成 404，而组件本身加载是好的（不报错，最难查）。
+ */
+const viewBySuffix = new Map<string, () => unknown>(
+  Object.entries(views).map(([key, loader]) => [key.slice(key.lastIndexOf('/views/') + '/views/'.length), loader]),
+)
+
 export function loadView(pathOrComponent: string) {
   const mapped = nameMap[pathOrComponent]
-  const key = mapped ? `/src/views${mapped}.vue` : `/src/views${pathOrComponent}.vue`
-  return views[key] ?? notFoundView
+  const rel = `${(mapped ?? pathOrComponent).replace(/^\//, '')}.vue`
+  return viewBySuffix.get(rel) ?? notFoundView
 }
 
 /** 从菜单列表构建 router children（展平所有叶子路由，挂到 layout 下） */

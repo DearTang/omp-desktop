@@ -15,7 +15,7 @@ import { MyButton, MyIcon, MySelect, MyTextArea, confirmDialog, toast } from '@/
 import { listContextFiles, pickFolder, saveContextFile } from '@/api/omp/commands'
 import { emitContextChanged, onContextChanged } from '@/services/omp/context-events'
 import ContextOptimizeDialog from './ContextOptimizeDialog.vue'
-import { isTauriRuntime } from '@/api/omp/bridge'
+import { isTauriRuntime , canInvokeCommands } from '@/api/omp/bridge'
 import { allSessions } from '@/services/omp/session-registry'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { useOmpTasksStore } from '@/stores/modules/omp-tasks'
@@ -189,7 +189,7 @@ function mergeLoadedDrafts(
 }
 
 async function load(syncRevisions = false): Promise<void> {
-  if (!isTauriRuntime()) return
+  if (!canInvokeCommands()) return
   const workspace = effectiveWorkspace.value || null
   const requestKey = workspaceKey(workspace)
   const generation = beginRequest(requestKey)
@@ -471,7 +471,7 @@ onBeforeUnmount(() => {
     </p>
 
     <!-- 浏览器预览：Tauri 命令不可用，给出与其它面板一致的提示而不是空编辑器 -->
-    <div v-if="!isTauriRuntime()" class="context-state">{{ t('omp.previewBanner') }}</div>
+    <div v-if="!canInvokeCommands()" class="context-state">{{ t('omp.previewBanner') }}</div>
 
     <div v-else-if="loading" class="context-state">{{ t('common.loading') }}</div>
     <div v-else-if="loadError" class="context-state context-error">

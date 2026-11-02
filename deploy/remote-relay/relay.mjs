@@ -14,7 +14,7 @@
  */
 import { createServer } from 'node:http'
 import { Socket as NetSocket } from 'node:net'
-import { readFileSync } from 'node:fs'
+import { readFileSync, writeFileSync, rmSync } from 'node:fs'
 // stat / readFile / open 都要 promises 版：node:fs 的这三个是回调式，
 // await 一个字符串会报 "cb argument must be of type function"。
 //
@@ -33,6 +33,7 @@ import { FailureCounter, SlidingWindow } from './ratelimit.mjs'
 import { createLogger } from './log.mjs'
 import { ModelConfigStore, MODELS_PAYLOAD_MAX_BYTES } from './models-config.mjs'
 import { SessionPackStore, SESSION_PACK_LIMIT } from './session-store.mjs'
+import { WebVersionStore, WEB_BUNDLE_LIMIT } from './web-version.mjs'
 
 const HERE = fileURLToPath(new URL('.', import.meta.url))
 
@@ -68,6 +69,14 @@ const INSTANCE_ID = env('INSTANCE_ID', '')
 const ENROLL_KEY = env('DEVICE_SECRET')
 /** 手机端页面的静态目录（放 pnpm build:mobile 的产物）。 */
 const PUBLIC_DIR = resolve(env('PUBLIC_DIR', join(HERE, 'public')))
+/**
+ * 网页版本更新的下载源（Gitee release 附件地址模板）。
+ *
+ * 只接受配置，**不接受请求体里的 URL**：面板是受鉴权的，但「下载任意地址」
+ * 会把 relay 变成 SSRF 跳板（打内网、探端口）。`{version}` 由部署者自己填
+ * 在配置里，本服务只做字符串替换。
+ */
+const WEB_RELEASE_URL = env('WEB_RELEASE_URL', '')
 /** 设备表。与 .env 同目录，需要 600。 */
 const DEVICES_FILE = resolve(env('DEVICES_FILE', join(HERE, 'devices.json')))
 /** 注册码表。与设备表同目录，需要 600（里面只有哈希，没有明文）。 */
@@ -222,6 +231,17 @@ if (modelConfig.list().length === 0) {
  */
 const sessionStore = new SessionPackStore(SESSION_STORE_DIR, (event, detail) => log.warn(event, detail))
 
+/**
+ * 网页版本管理。静态服务读它维护的 `current/` 目录，管理面板的
+ * 「检查 / 暂存 / 上线 / 回滚」接口操作它。
+ */
+const webVersions = new WebVersionStore(PUBLIC_DIR, (event, detail) => log.warn(event, detail))
+if (webVersions.legacy) {
+  log.info('web_version_legacy', {
+    reason: 'public/ 下没有 current/，按旧布局直接托管；版本管理接口不可用',
+  })
+}
+
 /** 限流器。拒绝时也记账，否则攻击者可以无限重试而不消耗任何配额。 */
 const connectLimiter = new SlidingWindow(CONNECT_PER_MIN, 60_000)
 const roomCreateLimiter = new SlidingWindow(ROOM_CREATE_PER_MIN, 60_000)
@@ -257,6 +277,73 @@ const randomToken = () => randomBytes(16).toString('base64url')
  * 否则房间内锁定总是先触发，压根轮不到限流器。
  */
 const MAX_CODE_ATTEMPTS = num('MAX_CODE_ATTEMPTS', 3)
+
+/**
+ * 网页包附件名的版本段。与发布脚本产出的 `remote-web-<version>.tar.gz` 对应。
+ *
+ * 版本段允许 `-` 与 `+`（semver 的预发布与构建元数据），因此用 `.+` 而不是
+ * 严格的 semver 正则——严格校验放在 `WebVersionStore.stage` 里（与包内
+ * version.json 对账），这里只负责从文件名里取出待校验的那一段。
+ */
+const BUNDLE_VERSION_RE = /^remote-web-(.+)\.tar\.gz$/
+
+/**
+ * 探一次「这个版本在 Gitee 上有没有附件」。只做 HEAD，不下载内容。
+ *
+ * 为什么要它：面板的「检查更新」要能告诉用户「有 / 没有 / 就是当前版」，
+ * 而 stage 是重操作（下载几十 MB 并落盘），不能拿它当探针使。
+ * 服务器不支持 HEAD 时退化为 GET + Range 0-0，仍然只取一个字节。
+ *
+ * 返回 true 只代表「资源在」，不代表能通过后续校验（包名、大小、
+ * version.json 对账都还没查）。真的下载在 stage 里做。
+ */
+async function probeReleaseAsset(url) {
+  for (const init of [{ method: 'HEAD' }, { method: 'GET', headers: { range: 'bytes=0-0' } }]) {
+    try {
+      const res = await fetch(url, { redirect: 'follow', ...init })
+      if (res.status === 405 || res.status === 501) continue
+      // 206 是 Range 生效；200 说明服务端忽略了 Range，也是「在」。
+      if (res.ok || res.status === 206) {
+        res.body?.cancel()
+        return true
+      }
+      return false
+    } catch {
+      return false
+    }
+  }
+  return false
+}
+
+/**
+ * 通知所有在线手机「网页已更新」。
+ *
+ * 借用既有的 `data` 帧通道 + 保留 tab `__notice__`：relay 不需要新帧类型，
+ * 桌面端 Rust 也不需要在协议层加变体（它只按 tab 分流）。
+ *
+ * **不断连接**：正在进行的会话继续跑，用户在界面顶部看到一条可忽略的
+ * 「有新版本，点此刷新」横幅，自己决定什么时候刷。强制刷新会打断正在跑的
+ * agent 回合——那可能是几十分钟的长任务。
+ *
+ * @returns 送达的手机数（面板显示用）
+ */
+function notifyWebUpdate(version) {
+  const payload = JSON.stringify({
+    t: 'server_notice',
+    kind: 'web-updated',
+    version: String(version ?? ''),
+  })
+  let notified = 0
+  for (const entry of rooms.values()) {
+    if (entry.phone?.readyState !== 1) continue
+    send(entry.phone, { t: 'data', tab: '__notice__', payload })
+    notified += 1
+  }
+  if (notified > 0) {
+    log.info('web_update_notified', { version, phones: notified })
+  }
+  return notified
+}
 
 /**
  * 房间验证码必须是 6 位数字。
@@ -587,6 +674,10 @@ const MIME = {
  * 解析静态文件路径。必须挡住 `..` 逃逸——否则 relay 会被当成任意文件读取器，
  * 而它跑在有公网地址的机器上。
  *
+ * 基目录取 `webVersions.currentDir`（而不是 `PUBLIC_DIR`）：版本切换后
+ * 它指向新的 `current/`，**下一个请求即刻生效**，不需要重启进程。
+ * 旧布局下它就是 `PUBLIC_DIR` 本身，行为与改动前一致。
+ *
  * `decodeURIComponent` 对畸形百分号编码（`/%`、`/%zz`）会抛 `URIError`。
  * 这个函数原先直接往外抛，调用点是 **async 的** http listener，Node 不消费
  * 它的 promise → unhandledRejection → 进程直接退出。也就是说一行
@@ -600,8 +691,9 @@ function resolveStatic(urlPath) {
     return BAD_REQUEST
   }
   const relative = normalize(decoded).replace(/^[/\\]+/, '')
-  const target = resolve(PUBLIC_DIR, relative)
-  if (target !== PUBLIC_DIR && !target.startsWith(PUBLIC_DIR + sep)) return FORBIDDEN
+  const base = webVersions.currentDir
+  const target = resolve(base, relative)
+  if (target !== base && !target.startsWith(base + sep)) return FORBIDDEN
   return target
 }
 
@@ -806,7 +898,26 @@ async function handleAdmin(req, res) {
     return true
   }
 
-  // 3) 登录接口：不需要已有会话，其余都需要
+  // 3) 面板页本身：网段与启用检查都过了才给。不含任何数据，交互全靠
+  //    下面的 /admin/api/*；所以这里不需要会话，登录前就得能打开。
+  if ((path === '/admin' || path === '/admin/' || path === '/admin.html') && req.method === 'GET') {
+    let html
+    try {
+      html = await readFile(join(HERE, 'public', 'admin.html'))
+    } catch {
+      json(res, 500, { error: 'admin_page_missing' })
+      return true
+    }
+    res.writeHead(200, {
+      'content-type': 'text/html; charset=utf-8',
+      // 面板是随服务一起升级的，必须每次回源，否则改完不生效
+      'cache-control': 'no-store',
+    })
+    res.end(html)
+    return true
+  }
+
+  // 4) 登录接口：不需要已有会话，其余都需要
   if (path === '/admin/api/login') {
     if (req.method !== 'POST') {
       json(res, 405, { error: 'method_not_allowed' })
@@ -974,6 +1085,158 @@ async function handleAdmin(req, res) {
     return true
   }
 
+  // 网页版本：查 / 暂存 / 上线 / 回滚。
+  //
+  // 这一组接口改的是**线上页面**，破坏半径比删一个会话包大得多，所以：
+  // - 下载地址只能来自部署配置（WEB_RELEASE_URL），不接受请求体里的 URL；
+  // - 激活前校验 version.json 与包名一致（WebVersionStore 内做）；
+  // - 全部走 audit，与其它面板操作同一口径。
+  if (path === '/admin/api/web-version' && req.method === 'GET') {
+    json(res, 200, {
+      ...webVersions.snapshot(),
+      legacy: webVersions.legacy,
+      releaseUrl: WEB_RELEASE_URL ? 'configured' : '',
+      bundleLimit: WEB_BUNDLE_LIMIT,
+    })
+    return true
+  }
+
+  if (path === '/admin/api/web-version/check' && req.method === 'POST') {
+    if (!WEB_RELEASE_URL) {
+      json(res, 400, { error: 'no_release_url', reason: '未配置 WEB_RELEASE_URL' })
+      return true
+    }
+    let body
+    try {
+      body = await readBody(req)
+    } catch (error) {
+      json(res, 400, { error: 'bad_request', reason: String(error?.message ?? error) })
+      return true
+    }
+    // {version} 占位符由部署者填在配置里；这里只替换，不拼接请求体内容。
+    // replaceAll：URL 里可能同时出现版本号目录和文件名两处占位符，
+    // 只 replace 一次会留下字面 {version}，表现为「明明有附件却 404」。
+    const requested = String(body.version ?? '').trim()
+    const url = WEB_RELEASE_URL.replaceAll('{version}', requested)
+    if (!/^https?:\/\//i.test(url) || !WEB_RELEASE_URL.includes('{version}')) {
+      json(res, 400, { error: 'bad_release_url' })
+      return true
+    }
+    const current = webVersions.current()
+    // 只判「在不在」：面板据此告诉用户有没有新版、能不能暂存。真正下载
+    // 前还要过一遍 bundle 名/大小/解包校验，所以这里不承诺可用。
+    const found = await probeReleaseAsset(url)
+    audit(req, 'check_web', requested, found)
+    json(res, 200, {
+      requested,
+      url,
+      currentVersion: current.version,
+      same: current.version === requested,
+      hasNewer: found && current.version !== requested,
+    })
+    return true
+  }
+
+  if (path === '/admin/api/web-version/stage' && req.method === 'POST') {
+    if (webVersions.legacy) {
+      json(res, 409, { error: 'legacy_layout', reason: '旧布局不支持版本管理，请先迁移到 current/' })
+      return true
+    }
+    let body
+    try {
+      body = await readBody(req)
+    } catch (error) {
+      json(res, 400, { error: 'bad_request', reason: String(error?.message ?? error) })
+      return true
+    }
+    // 面板只填版本号，URL 由部署配置拼——请求体里的任意 URL 一律不接受，
+    // 否则这个接口就是 SSRF 跳板。
+    if (!WEB_RELEASE_URL) {
+      json(res, 400, { error: 'no_release_url', reason: '未配置 WEB_RELEASE_URL' })
+      return true
+    }
+    const requested = String(body.version ?? '').trim()
+    if (!requested) {
+      json(res, 400, { error: 'bad_request', reason: '缺少版本号' })
+      return true
+    }
+    const url = WEB_RELEASE_URL.replaceAll('{version}', requested)
+    if (!/^https?:\/\//i.test(url) || !WEB_RELEASE_URL.includes('{version}')) {
+      json(res, 400, { error: 'bad_release_url' })
+      return true
+    }
+    const expected = BUNDLE_VERSION_RE.exec(url.replace(/\\/g, '/').split('/').pop() ?? '')
+    if (!expected) {
+      json(res, 400, { error: 'bad_bundle_name', reason: '附件名须为 remote-web-<version>.tar.gz' })
+      return true
+    }
+    // 下载到版本根下，**文件名与 URL 里的完全一致**：WebVersionStore.stage
+    // 用 `^remote-web-(.+)\.tar\.gz$` 从文件名对账包内 version.json，加任何
+    // 前缀都会让锚定失效（表现为「包名不符合」而包本身没问题）。
+    const bundlePath = join(PUBLIC_DIR, expected[0])
+    try {
+      const response = await fetch(url)
+      if (!response.ok) {
+        audit(req, 'stage_web', expected[1], false, `download_${response.status}`)
+        json(res, 502, { error: 'download_failed', status: response.status })
+        return true
+      }
+      const buffer = Buffer.from(await response.arrayBuffer())
+      if (buffer.length > WEB_BUNDLE_LIMIT) {
+        audit(req, 'stage_web', expected[1], false, 'too_large')
+        json(res, 413, { error: 'too_large', limit: WEB_BUNDLE_LIMIT })
+        return true
+      }
+      writeFileSync(bundlePath, buffer)
+      const staged = webVersions.stage(bundlePath)
+      audit(req, 'stage_web', staged.version, true)
+      json(res, 200, { staged })
+      return true
+    } catch (error) {
+      audit(req, 'stage_web', expected[1], false, String(error?.message ?? error))
+      json(res, 400, { error: 'stage_failed', reason: String(error?.message ?? error) })
+      return true
+    } finally {
+      rmSync(bundlePath, { force: true })
+    }
+  }
+
+  if (path === '/admin/api/web-version/activate' && req.method === 'POST') {
+    if (webVersions.legacy) {
+      json(res, 409, { error: 'legacy_layout' })
+      return true
+    }
+    try {
+      const activated = webVersions.activate()
+      audit(req, 'activate_web', activated.version, true)
+      // 通知所有在线手机：页面已更新，刷新后生效。不断连接——正在进行的
+      // 会话不受影响，用户自己决定什么时候刷新。
+      const notified = notifyWebUpdate(activated.version)
+      json(res, 200, { activated, notified })
+    } catch (error) {
+      audit(req, 'activate_web', '', false, String(error?.message ?? error))
+      json(res, 400, { error: 'activate_failed', reason: String(error?.message ?? error) })
+    }
+    return true
+  }
+
+  if (path === '/admin/api/web-version/rollback' && req.method === 'POST') {
+    if (webVersions.legacy) {
+      json(res, 409, { error: 'legacy_layout' })
+      return true
+    }
+    try {
+      const rolled = webVersions.rollback()
+      audit(req, 'rollback_web', rolled.version, true)
+      const notified = notifyWebUpdate(rolled.version)
+      json(res, 200, { rolledBack: rolled, notified })
+    } catch (error) {
+      audit(req, 'rollback_web', '', false, String(error?.message ?? error))
+      json(res, 400, { error: 'rollback_failed', reason: String(error?.message ?? error) })
+    }
+    return true
+  }
+
   // 日志：读的是 journald 里 relay 自己写的那份，与 `journalctl -u <unit>` 同一来源。
   // 过滤在本地做而不是用 journalctl 的 -g：那个参数要 systemd 237+，
   // 老版本上会直接报错而不是忽略。
@@ -1034,9 +1297,10 @@ const server = createServer(async (req, res) => {
   } catch {
     // SPA 兜底：手机从 /r/<room> 进来，静态目录里没有这个路径，交给前端解析。
     // index.html 是标准名；mobile.html 是旧构建的产物名，一并认。
+    // 基目录同样取 currentDir：版本切换后兜底也走新版。
     target = null
     for (const name of ['index.html', 'mobile.html']) {
-      const candidateIndex = join(PUBLIC_DIR, name)
+      const candidateIndex = join(webVersions.currentDir, name)
       try {
         await stat(candidateIndex)
         target = candidateIndex

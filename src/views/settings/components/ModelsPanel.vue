@@ -38,7 +38,7 @@ import {
 import { useZaiOauth } from '@/composables/useZaiOauth'
 import { useMinimaxOauth } from '@/composables/useMinimaxOauth'
 import { dropThresholdsForProvider, ensureThresholdsForModels, resolveCompactTiers } from '@/composables/useCompactThresholds'
-import { isTauriRuntime } from '@/api/omp/bridge'
+import { canInvokeCommands, isTauriRuntime } from '@/api/omp/bridge'
 import type {
   ImportedProviderInfo,
   ModelMetadataEntry,
@@ -242,7 +242,7 @@ function openCompactDialog(): void {
  * 弹窗打开时的对账会把它摆出来。
  */
 async function ensureCompactThresholds(payload: OmpCustomProvider): Promise<void> {
-  if (!isTauriRuntime()) return
+  if (!canInvokeCommands()) return
   const targets = (payload.models ?? [])
     .filter((model) => model.id?.trim())
     .map((model) => ({
@@ -526,7 +526,7 @@ const zaiAuthTimeText = computed(() => {
 let zaiAuthProbeSeq = 0
 
 async function recheckZaiAuth(manual = false): Promise<boolean> {
-  if (!isTauriRuntime()) return false
+  if (!canInvokeCommands()) return false
   const providerId = draft.value.id.trim()
   // 供应商 id 还没填：没有档案可读，直接按未登录展示（不打扰、不发网络请求）
   if (!providerId) {
@@ -1435,7 +1435,7 @@ async function removeProvider(id: string) {
     void pushModelsQuietly()
     // 孤儿阈值清理：把它在 compaction.modelThresholds 里的键一并删掉，
     // 否则以后重新导入同名供应商会凭空继承一条用户没设过的规则
-    if (isTauriRuntime()) {
+    if (canInvokeCommands()) {
       try {
         await dropThresholdsForProvider(id)
       } catch {

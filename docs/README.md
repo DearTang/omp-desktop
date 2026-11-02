@@ -23,6 +23,7 @@
 | [05-components.md](./05-components.md) | 组件与 composables 规范：复用什么、怎么写新组件 |
 | [06-conventions.md](./06-conventions.md) | 命名/TS 纪律/权限/keepAlive/菜单与后端适配约定 |
 | [12-design-review.md](./12-design-review.md) | 开发前设计质疑闸门：设计红线单一权威清单 + 触发条件（ompDesktop） |
+| [remote-access.md](./remote-access.md) | 远程访问（手机/浏览器 → 桌面端）：拓扑、命令代理、三档白名单、构建部署 |
 | [packing.md](./packing.md) | 打包发布流水线：触发词、确认门、令牌位置、步骤 |
 
 ## 框架分层总览

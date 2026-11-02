@@ -33,7 +33,7 @@ vi.mock('@/api/omp/commands', async (importOriginal) => {
 })
 
 // 只在 Tauri 运行时扫副本；预览模式跳过（mock 数据不该被当成真副本）
-vi.mock('@/api/omp/bridge', () => ({ isTauriRuntime: () => true }))
+vi.mock('@/api/omp/bridge', () => ({ isTauriRuntime: () => true, canInvokeCommands: () => true }))
 
 const { confirmDialogMock, toastMock } = vi.hoisted(() => ({
   confirmDialogMock: vi.fn<(options: unknown) => Promise<boolean>>(),

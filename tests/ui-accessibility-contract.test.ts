@@ -342,6 +342,36 @@ describe('核心 UI 可访问性源码契约', () => {
     expect(cssBlock(source, '.wb-group-head')).toMatch(/width:\s*100%/)
   })
 
+  it('项目标签是带描边的药丸，底色跟随外观主题色与界面实心度', () => {
+    const source = read('src/layouts/WorkbenchSidebar.vue')
+    // 选择器带 '{' 精确匹配到 chip 规则本身：'.wb-group-tag' 会先命中上一行的
+    // '.wb-group-tags'（标签行的容器），断言会打到错的块上。
+    const tagStyle = cssBlock(source, '.wb-group-tag {')
+
+    // 独立描边：标签贴在玻璃侧栏上，没描边就只剩一块糊掉的底色
+    expect(tagStyle).toMatch(/border:\s*1px solid var\(--glass-border\);/)
+    // 底色随外观走：主题色相（--accent-hue）与界面实心度（--ui-solidity）都由
+    // --surface-translucent 承载，换主题 / 拉不透明度时标签跟着变
+    expect(tagStyle).toContain('background: var(--surface-translucent)')
+    // 不再是固定实色：那样在壁纸模式下与玻璃侧栏叠成一块死灰，且不随设置变化
+    expect(tagStyle).not.toContain('background: var(--bg-elevated)')
+  })
+
+  it('按标签视图的标签组标题同样带描边且跟随外观底色', () => {
+    const source = read('src/layouts/WorkbenchSidebar.vue')
+    // 同样是 '{' 精确匹配：'.wb-tag-title' 不会与别的规则撞名，但模板里的
+    // class="wb-tag-title" 会抢在样式规则前命中，靠 cssBlock 只在 <style> 段里找避开。
+    const tagTitleStyle = cssBlock(source, '.wb-tag-title {')
+
+    // 此前 border: none + 透明底：标签名直接贴在玻璃侧栏上，分组头扫一眼看不出来
+    expect(tagTitleStyle).toMatch(/border:\s*1px solid var\(--glass-border\);/)
+    expect(tagTitleStyle).toContain('background: var(--surface-translucent)')
+    // hover 走同族半透明令牌，不回落固定实色
+    expect(tagTitleStyle).not.toContain('background: var(--bg-elevated)')
+    // 折叠语义仍是按钮：描边不能把可聚焦性弄丢
+    expect(tagTitleStyle).toContain('focus-visible')
+  })
+
   it('待提交队列行只保留 编辑 / 立即执行 / 删除，排序改走拖动手柄与行级键盘', () => {
     const source = read('src/views/workbench/components/ComposerBar.vue')
     const template = templateOf(source)
@@ -388,6 +418,12 @@ describe('核心 UI 可访问性源码契约', () => {
     // 图片与附件都要能逐个删除
     expect(dialog).toContain('removeImage')
     expect(dialog).toContain('removeAttachment')
+    // 也要能添加：原先只能删不能加，用户想补一个文件只能重发整条消息
+    expect(dialog).toContain('addAttachments')
+    expect(dialog).toContain('pickFiles(')
+    // 添加与删除共用同一条判定口径（isImagePath）：对话框选的图片也要走多模态，
+    // 而不是变成一行路径文本让模型自己再读一次文件
+    expect(dialog).toContain('isImagePath(')
     // 保存要连带重建载荷：正文里的附件清单从 attachments 生成，两者不同步会发错文件
     const bar = read('src/views/workbench/components/ComposerBar.vue')
     expect(bar).toContain('queue.replaceAttachments(')

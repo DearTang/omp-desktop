@@ -29,7 +29,7 @@ vi.mock('@/api/omp/commands', async (importOriginal) => {
 
 vi.mock('@/api/omp/bridge', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/omp/bridge')>()
-  return { ...actual, listenChannel: mocks.listenChannel }
+  return { ...actual, listenChannel: mocks.listenChannel, canInvokeCommands: () => true }
 })
 
 setupMyUII18n(i18n)

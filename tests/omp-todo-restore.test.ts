@@ -21,6 +21,7 @@ vi.mock('@/api/omp/bridge', async () => {
   const mock = await import('@/api/omp/mock')
   return {
     isTauriRuntime: () => true,
+    canInvokeCommands: () => true,
     invokeCommand: <T,>(cmd: string, args?: Record<string, unknown>) => mock.invokeMock<T>(cmd, args),
     listenChannel: (channel: string, handler: (payload: Record<string, unknown>) => void) => mock.subscribeMock(channel, handler),
     parseFrame: (line: string) => {

@@ -3,8 +3,18 @@
  * 前端拿到的是二进制 IPC 响应 → blob URL（同源，可供 canvas 帧质检读取）。
  * 离线时桌宠从缓存加载，不再依赖 petdex 可达。
  */
-import { invoke } from '@tauri-apps/api/core'
 import { isTauriRuntime } from '@/api/omp/bridge'
+
+/**
+ * 懒加载 Tauri invoke。
+ *
+ * 静态 import 会把 Tauri API 打进 Web 产物（远程端），而它在浏览器里是
+ * undefined——桌宠相关命令在远程端本就被白名单拒绝，但模块仍会被加载。
+ */
+async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const { invoke } = await import('@tauri-apps/api/core')
+  return invoke<T>(cmd, args)
+}
 
 /** invoke 的二进制返回可能是 ArrayBuffer / Uint8Array（JSON 回退时是数字数组） */
 function toBytes(res: unknown): Uint8Array<ArrayBuffer> {
@@ -28,7 +38,7 @@ function toSheetBlobUrl(bytes: Uint8Array<ArrayBuffer>): string {
 export async function loadCachedPetSheet(slug: string): Promise<string | null> {
   if (!isTauriRuntime() || !slug) return null
   try {
-    const bytes = toBytes(await invoke('pet_cache_load', { slug }))
+    const bytes = toBytes(await tauriInvoke('pet_cache_load', { slug }))
     if (bytes.length === 0) return null
     return toSheetBlobUrl(bytes)
   } catch {
@@ -50,7 +60,7 @@ export async function fetchAndCachePetSheet(
 ): Promise<string | null> {
   if (!isTauriRuntime() || !slug || !sheetUrl) return null
   try {
-    const bytes = toBytes(await invoke('pet_sheet_fetch', { url: sheetUrl, slug, displayName }))
+    const bytes = toBytes(await tauriInvoke('pet_sheet_fetch', { url: sheetUrl, slug, displayName }))
     if (bytes.length === 0) return null
     return toSheetBlobUrl(bytes)
   } catch {
@@ -73,7 +83,7 @@ export interface CachedPetInfo {
 export async function listCachedPets(): Promise<CachedPetInfo[]> {
   if (!isTauriRuntime()) return []
   try {
-    return await invoke<CachedPetInfo[]>('pet_cache_list')
+    return await tauriInvoke<CachedPetInfo[]>('pet_cache_list')
   } catch {
     return []
   }
@@ -82,7 +92,7 @@ export async function listCachedPets(): Promise<CachedPetInfo[]> {
 /** 删除一只宠物的本地缓存（非 Tauri 环境空操作） */
 export async function removeCachedPet(slug: string): Promise<void> {
   if (!isTauriRuntime() || !slug) return
-  await invoke('pet_cache_remove', { slug })
+  await tauriInvoke('pet_cache_remove', { slug })
 }
 
 /** 本地导入结果（Rust pet_cache_import：文件夹 → 缓存） */
@@ -97,5 +107,5 @@ export interface PetImportInfo {
  * 失败抛错并保留 Rust 侧的中文提示（没找到精灵图 / 非图片 / 超大小上限等）。
  */
 export async function importPetFromFolder(path: string): Promise<PetImportInfo> {
-  return await invoke<PetImportInfo>('pet_cache_import', { path })
+  return await tauriInvoke<PetImportInfo>('pet_cache_import', { path })
 }

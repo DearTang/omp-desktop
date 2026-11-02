@@ -12,7 +12,6 @@
  * 非 2xx 一律抛 `HTTP <状态码>`——与迁移前三处调用方自己的报错形态一致，
  * 调用方的 catch 分支不用改。
  */
-import { invoke } from '@tauri-apps/api/core'
 import { isTauriRuntime } from '@/api/omp/bridge'
 
 export interface HttpGetOptions {
@@ -39,6 +38,9 @@ export async function httpGetText(url: string, options: HttpGetOptions = {}): Pr
       clearTimeout(timer)
     }
   }
+  // 懒加载 @tauri-apps/api：Web 产物（远程端）不该打进 Tauri API，
+  // 且静态 import 的 convertFileSrc/invoke 在浏览器里是 undefined。
+  const { invoke } = await import('@tauri-apps/api/core')
   return invoke<string>('http_fetch_text', {
     url,
     accept: options.accept ?? null,

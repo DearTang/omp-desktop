@@ -59,7 +59,7 @@ const props = defineProps<{
    */
   planNotes?: PlanAnnotationDraft | null
   /**
-   * 是否支持计划批注。**手机端不传**：手机 ChatView 复用本组件但还没接批注链路，
+   * 是否支持计划批注。**远程端不传**：远程胖客户端复用本组件但还没接批注链路，
    * 默认 false 让两端的界面与现在完全一致，不会出现点了没反应的发按钮。
    */
   planAnnotatable?: boolean

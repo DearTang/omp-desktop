@@ -28,6 +28,7 @@ vi.mock('@/api/omp/commands', () => ({
 }))
 
 vi.mock('@/api/omp/bridge', () => ({
+  canInvokeCommands: () => true,
   listenChannel: vi.fn(async (_channel: string, handler: (payload: Record<string, unknown>) => void) => {
     holders.progressHandler = handler
     return () => {

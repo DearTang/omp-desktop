@@ -11,10 +11,16 @@
  * 与主输入框的关系：**不共用 extras**。extras 里挂的是「下一条消息」的附件，
  * 拿来改队列项会把两者的附件混在一起。这里只读队列项自己的快照，
  * 改动经 replaceAttachments 写回，正文载荷由调用方用 buildMessage 重建。
+ *
+ * 添加与删除走同一条判定口径（isImagePath）：按扩展名分流，图片进图片通道，
+ * 其余文件进附件通道 —— 与主输入栏拖入 / 选文件同一套规则，避免「从对话框选的
+ * 图片变成一行路径文本」而模型收不到图像。
  */
 import { ref, watch } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, MyDialog, MyIcon } from '@/components/MyUI'
+import { MyButton, MyDialog, MyIcon, toast } from '@/components/MyUI'
+import { pickFiles, readImageFile } from '@/api/omp/commands'
+import { isImagePath, nextImageId } from './composer-extras'
 import type { QueuedMessage } from '@/stores/modules/omp-queue'
 
 const props = defineProps<{
@@ -56,6 +62,48 @@ function removeAttachment(index: number): void {
   draftAttachments.value.splice(index, 1)
 }
 
+/** 选择文件进行中：防重复点击把同一个文件加两遍 */
+const adding = ref(false)
+
+/**
+ * 添加附件 / 图片。
+ *
+ * 与主输入栏 `addDroppedPathsSplit` 同一套分流：按扩展名判图片，图片读成 base64
+ * 进 images 通道（随 RPC 多模态下发），其余按路径进附件通道（omp 自行读取）。
+ * 附件按路径去重（同一文件选两次只留一份）。
+ */
+async function addAttachments(): Promise<void> {
+  if (adding.value) return
+  adding.value = true
+  try {
+    const picked = await pickFiles(t('omp.attachFiles'))
+    for (const raw of picked) {
+      const path = raw.trim()
+      if (!path) continue
+      if (isImagePath(path)) {
+        try {
+          const { data, mimeType } = await readImageFile(path)
+          draftImages.value.push({
+            id: nextImageId(),
+            name: baseName(path),
+            mimeType,
+            data,
+            preview: `data:${mimeType};base64,${data}`,
+          })
+        } catch (error) {
+          toast(t('common.actionFailed', { reason: error instanceof Error ? error.message : String(error) }), {
+            type: 'error',
+          })
+        }
+      } else if (!draftAttachments.value.includes(path)) {
+        draftAttachments.value.push(path)
+      }
+    }
+  } finally {
+    adding.value = false
+  }
+}
+
 function save(): void {
   const text = draftText.value.trim()
   // 空正文直接关闭：删消息有独立的 × 按钮，空条目留在队列里只会误导
@@ -94,6 +142,14 @@ function baseName(path: string): string {
         :placeholder="t('omp.queueEditPlaceholder')"
         :aria-label="t('omp.queueEditTitle')"
       />
+
+      <!-- 添加附件：图片按扩展名走多模态通道，其余按路径进附件通道（同输入栏） -->
+      <div class="qe-actions">
+        <MyButton variant="secondary" size="small" :loading="adding" @click="addAttachments">
+          <MyIcon name="Paperclip" :size="13" decorative />
+          <span>{{ t('omp.attachFiles') }}</span>
+        </MyButton>
+      </div>
 
       <!-- 图片：可逐张删除（原先只能看，删不掉） -->
       <section v-if="draftImages.length > 0" class="qe-section">
@@ -169,6 +225,11 @@ function baseName(path: string): string {
     outline: 2px solid var(--accent);
     outline-offset: -1px;
   }
+}
+
+.qe-actions {
+  display: flex;
+  gap: $space-2;
 }
 
 .qe-section {

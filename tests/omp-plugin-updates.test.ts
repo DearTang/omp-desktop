@@ -28,7 +28,7 @@ vi.mock('@/api/omp/commands', async (importOriginal) => {
 // 用 mock 把它钉成 true（vi.mock 提升到 import 之前，模块初始化时已生效）
 vi.mock('@/api/omp/bridge', async (importOriginal) => {
   const actual = await importOriginal<typeof OmpBridge>()
-  return { ...actual, isTauriRuntime: () => true }
+  return { ...actual, isTauriRuntime: () => true, canInvokeCommands: () => true }
 })
 
 vi.mock('@/services/omp/plugin-markets', async (importOriginal) => {

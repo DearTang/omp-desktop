@@ -34,6 +34,7 @@ vi.mock('@/api/omp/commands', () => ({
 // 不 mock 它就无法验证「排不排定时器」这件事本身。
 vi.mock('@/api/omp/bridge', () => ({
   isTauriRuntime: () => true,
+  canInvokeCommands: () => true,
   listenChannel: vi.fn().mockResolvedValue(() => {}),
 }))
 
@@ -71,6 +72,7 @@ function snapshot(modelsSyncEnabled: boolean): RemoteSnapshot {
     viewOnly: false,
     code: '',
     phones: 0,
+    clientVersion: '',
     message: '',
     tabs: [],
   }

@@ -34,7 +34,7 @@ vi.mock('@/api/omp/commands', () => ({
   updateOmp: mocks.updateOmp,
 }))
 
-vi.mock('@/api/omp/bridge', () => ({ isTauriRuntime: () => true }))
+vi.mock('@/api/omp/bridge', () => ({ isTauriRuntime: () => true, canInvokeCommands: () => true }))
 
 vi.mock('@/services/omp/omp-version', () => ({
   fetchLatestOmpVersion: mocks.fetchLatestOmpVersion,
