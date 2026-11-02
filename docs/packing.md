@@ -10,8 +10,9 @@
 skill 负责探测项目、续跑、构建重试；**agent 负责判断与决策**：写暂存区条目、
 读懂失败原因、决定重试还是改代码。
 
-`~/.omp/agent/hooks/pre/omp-pack.ts` 只是入口壳：把自然语言「打包」改写成命令，
-并把执行转交给 skill 脚本。壳里不再有流水线实现。
+`~/.omp/agent/hooks/pre/omp-pack.ts` 曾是入口壳：把自然语言「打包」改写成命令，
+再把执行转交给 skill 脚本。**该文件目前未安装在本机**，`/omp-pack` 因此不可用；
+直接跑下面的命令等价。壳里不再有流水线实现。
 
 ```bash
 node "$SKILL_DIR/scripts/package-tauri.mjs" status --json   # 看状态
@@ -37,15 +38,26 @@ Gitee 发布。每步开始时先报幕（保持透明）。脚本的每一步�
 - 远端：`origin` = `gitee.com/argustang/omp-desktop`（发布平台）；
   `github` = `github.com/DearTang/omp-desktop`（私有镜像）。
 
+镜像推送**不在**自动流水线内：脚本只推 `origin`（Gitee）。需要同步镜像时手动
+`git push github main --tags`，或先确认这一步是否还需要保留。
+
 令牌值**绝不**读取、打印、转述或写进 commit；脚本自己从环境变量/文件读。
 缺失时**停在该步**问用户如何创建并放置，不要虚构，也不要继续注定失败的推送。
 
 ## 流水线（按序）
 
+0. **同步远端** — 先 `git fetch origin --prune --tags`，再检查 `HEAD..origin/main`。
+   远端领先就停下：此时发版会产出一个缺别人提交的安装包。脚本**不自动** pull/rebase，
+   发布时工作区常有未提交改动，自动合并会直接毁掉它们，需人工
+   `git pull --rebase` 后再重跑。
 1. **决定版本号**（自动）。主信号 = `RELEASE_NOTES_STAGING.md`「待发布条目」类型：
    含 ✨新增 → **minor**；仅 🛠️/🐛/🔒 → **patch**。当前版本读 `src-tauri/Cargo.toml`。
-   - **续跑判定**：暂存区的 `baseline:` 记录上次发布到哪个版本。`baseline` 与当前版本
-     不一致 → 上次没做完，目标沿用当前版本，不再升号。
+   - **续跑判定**：暂存区的 `baseline:` 与当前版本号不一致 → 版本号已写过但没走完，
+     目标沿用当前版本，不再升号。
+   - **发布状态判定**：release 提交、本地 tag、**远端 tag** 三样齐备才算这一版真的
+     发出去了。发完的版本再来新条目就是新版本，按条目升号；只有 tag 在本地而远端
+     没有（半发布）时，才沿用当前版本把推送补完。只看本地 tag 会把每个新批次都误判
+     成续跑，版本号永远升不上去（v1.74.0 踩过）。
 2. **改版本号** — 只改 `src-tauri/Cargo.toml` 的 `version`（单一来源），
    然后 `pnpm version:sync`（同步 `package.json` 与 `src-tauri/tauri.conf.json`）。
 3. **生成更新日志** — `RELEASE_NOTES_STAGING.md` 是第一来源：汇总成 `CHANGELOG.md`
@@ -62,12 +74,18 @@ Gitee 发布。每步开始时先报幕（保持透明）。脚本的每一步�
    `pnpm tauri:build:linux`（deb，自带前端构建），产物在
    `target/release/bundle/deb/*.deb`（实际路径以 `cargo metadata` 为准）。
    Linux 上没有 makensis，构建不出 NSIS——两端产物按渠道区分，见第 6 步。
+   - **构建是否可跳过**：只有安装器比工作区里最新的一次源码改动还新，才复用已有产物。
+     不能拿 `dist/version.json` 比 mtime——它和安装器同一次构建写出，比了恒成立，
+     等于永远跳过构建。
    - **失败自动重试**：判定为瞬时故障（文件被占用、杀软锁、网络抖动）重试至多 3 次；
      编译错误这类真失败一次就停。Windows 上「拒绝访问 (os error 5)」多为杀软锁住
      NSIS 工具链，删掉 `%LOCALAPPDATA%\tauri\nsis-3.13` 后重跑即可。
-5. **提交 + 推送** — stage `src-tauri/Cargo.toml`、`package.json`、
-   `src-tauri/tauri.conf.json`、`CHANGELOG.md`、`RELEASE_NOTES_STAGING.md`（及功能代码），
-   commit `release: vX.Y.Z`，push `origin main`，打 tag `vX.Y.Z` 一并推送。
+5. **提交 + 推送** — release 提交只装 `src-tauri/Cargo.toml`、`package.json`、
+   `src-tauri/tauri.conf.json`、`src-tauri/Cargo.lock`、`CHANGELOG.md`、
+   `RELEASE_NOTES_STAGING.md`、`.release-notes-*.md`；**功能代码必须先行单独提交**，
+   否则脚本硬拦并列出未提交文件——构建读工作区、tag 只装清单，两者不一致会产出
+   「安装包有、仓库没有」的错位版本。commit `release: vX.Y.Z`，push `origin main`，
+   打 tag `vX.Y.Z` 一并推送。推送前脚本会再 fetch 一次，远端领先则停下。
    宿主分类器可能拦截默认分支推送 → 请用户授权或让用户自己 push。
 6. **发布 Release** — `node scripts/publish-gitee-release.mjs <version> <notes文件>`
    （自动附上本机构建的发布产物，内置网络重试）。报告 release URL；失败如实报告。
@@ -85,6 +103,8 @@ Gitee 发布。每步开始时先报幕（保持透明）。脚本的每一步�
 7. **清空暂存区** — `RELEASE_NOTES_STAGING.md`：清空「待发布条目」（保留标题与
    baseline 结构），`baseline:` 更新为刚发布的版本。commit + push
    （`chore: clear release staging after vX.Y.Z`）。
+   上一次清空若 commit 成功但 push 失败，重跑 `clear` 会补推那笔提交（暂存区已空
+   也照推），不会永久卡在本地。
 8. **文档同步** — README 没有更新日志节，不镜像 changelog；确认功能特性描述仍准确。
 
 ## 日常积累

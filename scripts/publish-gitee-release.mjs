@@ -474,7 +474,8 @@ function isDirectInvocation() {
  * 这里在真正发请求前自检：检测到代理已配置但未启用时，给出可执行的修复命令。
  */
 function assertProxyUsable() {
-  const proxy = process.env.HTTPS_PROXY || process.env.HTTPS_PROXY || process.env.https_proxy
+  const proxy =
+    process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy
   if (!proxy) return
   // --use-env-proxy 会把 enableEnvProxy 打开；node 24 起该选项生效后
   // fetch 内部即走代理，此时不再需要提示
