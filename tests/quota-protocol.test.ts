@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest'
 import {
   canResetWindow,
   metricDrained,
+  metricIsAbsolute,
   metricLabel,
   metricPercent,
   metricValueText,
@@ -74,11 +75,14 @@ describe('metricPercent', () => {
 })
 
 describe('档位排序与选取', () => {
+  // 真实供应商的档位组合：5h / 周 / 月三个占比档 + 一条余额（amount）。
+  // 智谱的月度工具调用是 count 档，真实数据里已进 supplements（补充指标），
+  // 不进这个主配额数组——见 `quota::adapters` 的路由。
   const mixed = [
     metric({ key: 'balance', kind: 'amount', window: 'none', remaining: 12.5, unit: 'USD' }),
     metric({ key: 'month', window: 'month', usedPercent: 60 }),
     metric({ key: 'week', window: 'week', usedPercent: 88 }),
-    metric({ key: 'fiveHour', window: 'fiveHour', kind: 'count', unit: '次', used: 37, total: 100 }),
+    metric({ key: 'fiveHour', window: 'fiveHour', usedPercent: 25 }),
   ]
 
   it('按 5小时 → 每周 → 每月 → 无周期 排序，占比档优先于余额档', () => {
@@ -91,7 +95,7 @@ describe('档位排序与选取', () => {
     expect(input.map((m) => m.key)).toEqual(['balance', 'month', 'week', 'fiveHour'])
   })
 
-  it('悬浮球双环只取有比值的前两档，余额档不参与', () => {
+  it('悬浮球双环只取占比档，余额与积分不参与', () => {
     const onlyBalance = [mixed[0]]
     expect(ringMetrics(snapshot(onlyBalance))).toEqual([])
     expect(ringMetrics(snapshot(mixed)).map((m) => m.key)).toEqual(['fiveHour', 'week'])
@@ -107,6 +111,25 @@ describe('档位排序与选取', () => {
     expect(primaryMetric(snapshot(mixed))?.key).toBe('fiveHour')
     // 纯余额快照没有「主档位」：绝对量画不成环，明确不参与
     expect(primaryMetric(snapshot([mixed[0]]))).toBeNull()
+  })
+
+  it('同为无周期时元排积分前（金额是主账户状态，积分是附加额度池）', () => {
+    const both = [
+      metric({ key: 'credits', kind: 'credits', window: 'none', remaining: 750, unit: '积分' }),
+      metric({ key: 'balance', kind: 'amount', window: 'none', remaining: 16, unit: 'CNY' }),
+    ]
+    expect(sortMetrics(both).map((m) => m.key)).toEqual(['balance', 'credits'])
+  })
+
+  it('积分档不画环：按 kind 判，不只看有没有百分比', () => {
+    // StepFun Token Plan 的 Credit 档是 month 窗 + 有百分比，但绝对量比百分比
+    // 更有信息量，画成环只会出现一个看不懂的半环
+    const creditPlan = snapshot([
+      metric({ key: 'credits', kind: 'credits', window: 'month', usedPercent: 55, remaining: 385_640_000, total: 400_000_000 }),
+      metric({ key: 'fiveHour', window: 'fiveHour', usedPercent: 25 }),
+    ])
+    expect(ringMetrics(creditPlan).map((m) => m.key)).toEqual(['fiveHour'])
+    expect(primaryMetric(creditPlan)?.key).toBe('fiveHour')
   })
 
   it('最紧张的一档按占比取最大；全无占比时退化为第一个有余额的', () => {
@@ -208,6 +231,19 @@ describe('值文案与配色', () => {
     expect(metricLabel(metric({ key: 'a', label: '', window: 'week' }))).toBe('每周')
     expect(metricLabel(metric({ key: 'a', label: '   ', window: 'month' }))).toBe('每月')
     expect(metricLabel(metric({ key: 'a', label: ' 余额 ', window: 'none' }))).toBe('余额')
+  })
+
+  it('积分档无 label 时叫「积分」而不是「额度」', () => {
+    // 「额度 剩余 750 积分」读起来像两个东西，积分有自己的专名
+    expect(metricLabel(metric({ key: 'a', kind: 'credits', window: 'none' }))).toBe('积分')
+    // 给了 label 仍以它为准
+    expect(metricLabel(metric({ key: 'a', kind: 'credits', label: 'Credit 池', window: 'none' }))).toBe('Credit 池')
+  })
+
+  it('绝对量档缺 remaining 时退化到剩余百分比', () => {
+    const money = metric({ key: 'a', kind: 'amount', used: 25, total: 100, usedPercent: 25, unit: 'USD' })
+    expect(metricValueText(money, 'used')).toBe('剩余 75%')
+    expect(metricValueText(money, 'remaining')).toBe('剩余 75%')
   })
 
   /**

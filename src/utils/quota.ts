@@ -15,6 +15,18 @@ const WINDOW_ORDER: Record<QuotaWindow, number> = {
   none: 3,
 }
 
+/**
+ * 档位类型排序权重：占比档最前（它们是"还能不能干活"的直接答案），
+ * 次数档次之，**元在积分前**（金额是主账户状态，积分是附加额度池——
+ * StepFun 控制台也是先「账户金额」后「Credit 账户」这个次序）。
+ */
+const KIND_ORDER: Record<QuotaMetric['kind'], number> = {
+  percent: 0,
+  count: 1,
+  amount: 2,
+  credits: 3,
+}
+
 /** 颜色阈值：与 cc-switch 托盘一致（<70 绿 / 70–89 橙 / ≥90 红） */
 export const QUOTA_WARN_PERCENT = 70
 export const QUOTA_DANGER_PERCENT = 90
@@ -97,7 +109,20 @@ export function metricPercent(metric: QuotaMetric | null | undefined): number | 
   return Math.max(0, Math.min(100, (used / total) * 100))
 }
 
-/** 档位名：优先供应商自带 label，否则按时间窗推导（中文硬编码只在这一处，界面其余走 i18n） */
+/**
+ * 是不是「绝对量档」：元（amount）与积分（credits）。
+ *
+ * 这两类是**账户状态量**，不是窗口消耗量——「已用 16 元」没有意义
+ * （余额花掉多少取决于你调了多少模型，讲已用量反而看不出还能用多久）。
+ * 所以它们**不受「已用/剩余」口径开关影响**，恒定讲剩余。
+ *
+ * 悬浮球的环也用它判：绝对量画不成有意义的环（「剩 16 元的环」没有参照系）。
+ */
+export function metricIsAbsolute(metric: QuotaMetric | null | undefined): boolean {
+  return metric?.kind === 'amount' || metric?.kind === 'credits'
+}
+
+/** 时间窗 → 档位名（中文硬编码只在这一处，界面其余走 i18n） */
 export function windowLabel(window: QuotaWindow): string {
   switch (window) {
     case 'fiveHour':
@@ -111,15 +136,33 @@ export function windowLabel(window: QuotaWindow): string {
   }
 }
 
+/**
+ * 档位名：优先供应商自带 label，否则按 kind → 时间窗推导。
+ *
+ * kind 优先于 window：`credits` + `window:'none'` 该叫「积分」而不是「额度」
+ * （「额度 剩余 750 积分」读起来像两个东西）；金额没有专名，仍走 window 的「额度」。
+ *
+ * 中文硬编码只在这一处，界面其余走 i18n——这里是纯函数层，引用不到 i18n 实例。
+ */
 export function metricLabel(metric: QuotaMetric): string {
-  return metric.label.trim() || windowLabel(metric.window)
+  const own = metric.label.trim()
+  if (own) return own
+  if (metric.kind === 'credits') return '积分'
+  return windowLabel(metric.window)
 }
 
-/** 按「时间窗 → 有无占比」排序：占比档永远排在余额档前面 */
+/**
+ * 按「时间窗 → 档位类型 → 有无占比」排序：占比档永远排在余额档前面。
+ *
+ * 二级键是 kind：同为 `window: 'none'` 时元排积分前（用户明确要的次序），
+ * 且 count 档（智谱月度工具调用）虽也是 month 窗，仍排在 percent 之后。
+ */
 export function sortMetrics(metrics: QuotaMetric[]): QuotaMetric[] {
   return [...metrics].sort((a, b) => {
     const window = WINDOW_ORDER[a.window] - WINDOW_ORDER[b.window]
     if (window !== 0) return window
+    const kind = (KIND_ORDER[a.kind] ?? 4) - (KIND_ORDER[b.kind] ?? 4)
+    if (kind !== 0) return kind
     const pa = metricPercent(a) == null ? 1 : 0
     const pb = metricPercent(b) == null ? 1 : 0
     return pa - pb
@@ -133,16 +176,22 @@ export function sortMetrics(metrics: QuotaMetric[]): QuotaMetric[] {
 export function primaryMetric(snapshot: QuotaSnapshot | null | undefined): QuotaMetric | null {
   if (!snapshot) return null
   const windowed = sortMetrics(snapshot.metrics).filter(
-    (metric) => metric.window !== 'none' && metricPercent(metric) != null,
+    (metric) => metric.kind === 'percent' && metricPercent(metric) != null,
   )
   return windowed[0] ?? null
 }
 
-/** 悬浮球双环：前两档有占比的窗口档（不足两档就少一档，不补位） */
+/**
+ * 悬浮球双环：前两档**占比档**（不足两档就少一档，不补位）。
+ *
+ * 判据是 `kind === 'percent'` 而不只是"有百分比"：StepFun Token Plan 的 Credit 档
+ * 也是 month 窗 + 有百分比，但它的绝对量（385M/400M）比百分比更有信息量，
+ * 而百分比画成环只会让球上出现一个看不懂的半环。元 / 积分 / 次数都不上球。
+ */
 export function ringMetrics(snapshot: QuotaSnapshot | null | undefined): QuotaMetric[] {
   if (!snapshot) return []
   return sortMetrics(snapshot.metrics)
-    .filter((metric) => metricPercent(metric) != null)
+    .filter((metric) => metric.kind === 'percent' && metricPercent(metric) != null)
     .slice(0, 2)
 }
 
@@ -184,6 +233,9 @@ export function formatQuotaNumber(value: number): string {
  * - remaining：占比档换算成剩余百分比 `剩余 63%`；有绝对量时优先给绝对量 `剩余 12.50 USD`
  * - 两者都取不到 → `—`
  *
+ * **绝对量档（元 / 积分）无视 mode，恒定讲剩余**：它们是账户状态量，
+ * 「已用 16 元」读不出还能调多少模型。见 `metricIsAbsolute`。
+ *
  * 缺省 used：面板/托盘/球三处必须同口径，调用方一律显式传当前设置值。
  */
 export function metricValueText(
@@ -195,6 +247,21 @@ export function metricValueText(
   const used = finite(metric.used)
   const total = finite(metric.total)
   const remaining = finite(metric.remaining)
+
+  // 元 / 积分：恒定剩余口径，不受 mode 影响
+  if (metricIsAbsolute(metric)) {
+    if (remaining != null) {
+      return metric.unit
+        ? `剩余 ${formatQuotaNumber(remaining)} ${metric.unit}`
+        : `剩余 ${formatQuotaNumber(remaining)}`
+    }
+    // 剩余量缺失时退化到占比（供应商只给 used/total 的形态）
+    if (percent != null) return `剩余 ${Math.round(100 - percent)}%`
+    if (used != null) {
+      return metric.unit ? `已用 ${formatQuotaNumber(used)} ${metric.unit}` : `已用 ${formatQuotaNumber(used)}`
+    }
+    return '—'
+  }
 
   if (mode === 'remaining') {
     // 有绝对剩余量就先讲它（余额/次数类这是最直观的口径）

@@ -1,14 +1,18 @@
 /**
- * 悬浮面板 · MiniMax 积分余额与「积分自动消耗」开关（2026-10-16）
+ * 悬浮面板 · MiniMax 积分与「积分自动消耗」开关（2026-10-16）
  *
  * 打的是**消费者看得见的行为**，不测实现细节：
- * 1. 只对 MiniMax 套餐站渲染积分区，其它供应商（智谱等）完全不出现；
- * 2. 余额主数字来自 `remaining_credits`；无数据（未拉到）显示「—」，
- *    拉到 0 显示「0」——两者含义不同，不能混成一个「0」；
- * 3. 开关点击发 `minimax_credit_set_fallback(enabled)`，参数取当前值的反面；
- * 4. 写失败时按服务端回读值回滚（不出现「开关显示开着、实际没开」的假象）；
- * 5. 切换供应商时迟到响应不得覆盖新一轮结果（序号保护）；
- * 6. 未登录（取数报错）时不显示余额与开关，只显示原因 + 「去登录」。
+ * 1. 积分余额并入主配额列表（一条 credits 档），不画环、恒定讲剩余；
+ * 2. 无数据（未拉到）时该档不出现，拉到 0 显示「0」——两者含义不同；
+ * 3. 开关区只对 MiniMax 套餐站渲染，其它供应商完全不出现；
+ * 4. 开关点击发 `minimax_credit_set_fallback(enabled)`，参数取当前值的反面；
+ * 5. 写失败时按服务端回读值回滚（不出现「开关显示开着、实际没开」的假象）；
+ * 6. 切换供应商时迟到响应不得覆盖新一轮结果（序号保护）；
+ * 7. 未登录（取数报错）时只显示原因 + 「去登录」。
+ *
+ * **余额来源已从独立接口改为主配额 metric**（2026-11：`minimax_credit` 的
+ * total/used/remaining 合成一条 credits 档），所以断言从 `.fp-credit-value`
+ * 改成在主列表里找那一行。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
@@ -58,7 +62,33 @@ function snapshot(providerId: string, providerName: string, baseUrl: string, acc
     planName: 'pro',
     baseUrl,
     accountLabel: 'test@example.com',
-    metrics: [],
+    // 积分档：Rust 侧由 minimax_credit 合成后进 metrics，这里按同一形状构造
+    metrics: [
+      {
+        key: 'fiveHour',
+        kind: 'percent',
+        window: 'fiveHour',
+        label: '',
+        unit: '%',
+        usedPercent: 10,
+        used: null,
+        total: 100,
+        remaining: null,
+        resetsAt: '',
+      },
+      {
+        key: 'credits',
+        kind: 'credits',
+        window: 'none',
+        label: '',
+        unit: '积分',
+        usedPercent: null,
+        used: 0,
+        total: 900,
+        remaining: 900,
+        resetsAt: '',
+      },
+    ],
     fetchedAt: '2026-10-16T00:00:00Z',
     accountProfile,
   }
@@ -66,6 +96,12 @@ function snapshot(providerId: string, providerName: string, baseUrl: string, acc
 
 const MINIMAX = snapshot('minimax', 'MiniMax', 'https://api.minimaxi.com/v1')
 const ZHIPU = snapshot('zhipu', '智谱', 'https://open.bigmodel.cn/api/paas/v4', 'zcode')
+
+/** 主配额列表里的积分档文本（`积分 剩余 900 积分`） */
+function creditsText(wrapper: VueWrapper): string {
+  const rows = wrapper.findAll('.fp-block-value')
+  return rows.map((row) => row.text()).join('\n')
+}
 
 /** 一次成功的余额读取 */
 function credit(remaining: number, fallbackEnabled = false) {
@@ -105,19 +141,17 @@ beforeEach(() => {
   vi.mocked(commands.minimaxCreditSetFallback).mockReset()
 })
 
-describe('悬浮面板 · MiniMax 积分余额', () => {
+describe('悬浮面板 · MiniMax 积分', () => {
   const broadcast: QuotaBroadcast = { primary: 'minimax', snapshots: [MINIMAX] }
 
-  it('MiniMax 套餐站渲染积分区，余额显示 remaining_credits', async () => {
+  it('积分并入主配额列表，显示「积分 剩余 900 积分」', async () => {
     const wrapper = await mountPanel(broadcast)
 
-    const value = wrapper.find('.fp-credit-value')
-    expect(value.exists()).toBe(true)
-    expect(value.text()).toBe('900')
-    expect(wrapper.find('.fp-credit-unit').text()).toBeTruthy()
+    // 余额是主配额的一档，不再有独立的积分区块大数字
+    expect(creditsText(wrapper)).toContain('剩余 900 积分')
   })
 
-  it('非 MiniMax 供应商完全不渲染积分区', async () => {
+  it('非 MiniMax 供应商不渲染开关区', async () => {
     const wrapper = await mountPanel({ primary: 'zhipu', snapshots: [ZHIPU] })
 
     expect(wrapper.find('.fp-credit').exists()).toBe(false)
@@ -125,18 +159,26 @@ describe('悬浮面板 · MiniMax 积分余额', () => {
   })
 
   it('0 积分显示「0」而不是「—」：拉到 0 与没拉到是两件事', async () => {
-    const wrapper = await mountPanel(broadcast, { value: credit(0, true) })
+    const zero = snapshot('minimax', 'MiniMax', 'https://api.minimaxi.com/v1')
+    zero.metrics[1]!.remaining = 0
+    zero.metrics[1]!.total = 900
+    const wrapper = await mountPanel({ primary: 'minimax', snapshots: [zero] })
 
-    const value = wrapper.find('.fp-credit-value')
-    expect(value.text()).toBe('0')
-    // 0 值降为弱化色（不发红：0 积分不是错误，是未充值）
-    expect(value.classes()).toContain('is-zero')
+    expect(creditsText(wrapper)).toContain('剩余 0 积分')
   })
 
-  it('未拉到余额时只显示原因与「去登录」，不摆一个假的 0', async () => {
-    const wrapper = await mountPanel(broadcast, { error: new Error('尚未获取 MiniMax 登录信息') })
+  it('未拉到积分时该档不出现，只显示原因与「去登录」', async () => {
+    // Rust 侧 fetch_status 失败时**不推** credits 档（不造一档假数据），
+    // 所以快照里就没有那一行；命令失败只影响开关区
+    const noCredits = snapshot('minimax', 'MiniMax', 'https://api.minimaxi.com/v1')
+    noCredits.metrics = noCredits.metrics.filter((m) => m.key !== 'credits')
+    const wrapper = await mountPanel(
+      { primary: 'minimax', snapshots: [noCredits] },
+      { error: new Error('尚未获取 MiniMax 登录信息') },
+    )
 
-    expect(wrapper.find('.fp-credit-value').exists()).toBe(false)
+    // 主列表里不该有积分那一行
+    expect(creditsText(wrapper)).not.toContain('积分')
     expect(wrapper.find('.fp-credit-error').text()).toContain('尚未获取 MiniMax 登录信息')
     expect(wrapper.find('.fp-credit-login').exists()).toBe(true)
   })
@@ -193,24 +235,33 @@ describe('悬浮面板 · 积分自动消耗开关', () => {
 })
 
 describe('悬浮面板 · 供应商切换与积分', () => {
-  it('从 MiniMax 切走再切回，积分状态随之重取且不串号', async () => {
-    vi.mocked(commands.lastQuota).mockResolvedValue({ primary: 'minimax', snapshots: [MINIMAX, ZHIPU] } as never)
+  it('从 MiniMax 切走再切回，积分余额随快照更新、开关随之重取', async () => {
+    // 余额来自快照 metrics（Rust 轮询产出），开关状态来自 minimaxCreditStatus
+    const withCredits = (remaining: number) => {
+      const snap = snapshot('minimax', 'MiniMax', 'https://api.minimaxi.com/v1')
+      snap.metrics[1]!.remaining = remaining
+      return snap
+    }
+    vi.mocked(commands.lastQuota).mockResolvedValue({
+      primary: 'minimax',
+      snapshots: [withCredits(900), ZHIPU],
+    } as never)
     vi.mocked(commands.floatPanelPinned).mockResolvedValue(false)
     vi.mocked(commands.minimaxResetStatus).mockResolvedValue({ accountLabel: '', cards: [], total: 0, fetchedAt: '' } as never)
     vi.mocked(commands.minimaxCreditStatus).mockResolvedValue(credit(900, true) as never)
 
     const wrapper = mount(FloatPanel, { global: { plugins: [createPinia(), i18n] } })
     await flushPromises()
-    expect(wrapper.find('.fp-credit-value').text()).toBe('900')
+    expect(creditsText(wrapper)).toContain('剩余 900 积分')
 
-    // 切到智谱：积分区应整体消失
+    // 切到智谱：开关区应整体消失
     await selectTab(wrapper, 1)
     expect(wrapper.find('.fp-credit').exists()).toBe(false)
 
-    // 切回 MiniMax：重新拉取，余额再现
+    // 切回 MiniMax：开关重新拉取（余额由快照带过来）
     vi.mocked(commands.minimaxCreditStatus).mockResolvedValue(credit(120, false) as never)
     await selectTab(wrapper, 0)
-    expect(wrapper.find('.fp-credit-value').text()).toBe('120')
+    expect(commands.minimaxCreditStatus).toHaveBeenLastCalledWith('minimax')
     expect(wrapper.find('.fp-switch').attributes('aria-checked')).toBe('false')
   })
 
@@ -220,7 +271,9 @@ describe('悬浮面板 · 供应商切换与积分', () => {
    * 切过去以为没生效。这里锁住「取数带的是当前那家的账号档案」。
    */
   it('同一家两个供应商：取券与积分都按当前查看的那家', async () => {
+    // 两家的余额各自不同：快照本来就是按 providerId 分开的
     const MINIMAX_WU = snapshot('minimax-wu', 'minimax-wu', 'https://api.minimaxi.com/v1')
+    MINIMAX_WU.metrics[1]!.remaining = 42
     vi.mocked(commands.lastQuota).mockResolvedValue({ primary: 'minimax', snapshots: [MINIMAX, MINIMAX_WU] } as never)
     vi.mocked(commands.floatPanelPinned).mockResolvedValue(false)
     vi.mocked(commands.minimaxResetStatus).mockImplementation(
@@ -232,21 +285,19 @@ describe('悬浮面板 · 供应商切换与积分', () => {
           fetchedAt: '',
         }) as never,
     )
-    vi.mocked(commands.minimaxCreditStatus).mockImplementation(
-      async (accountProfile: string) => credit(accountProfile === 'minimax-wu' ? 42 : 900, false) as never,
-    )
+    vi.mocked(commands.minimaxCreditStatus).mockResolvedValue(credit(900, false) as never)
 
     const wrapper = mount(FloatPanel, { global: { plugins: [createPinia(), i18n] } })
     await flushPromises()
 
     expect(commands.minimaxCreditStatus).toHaveBeenLastCalledWith('minimax')
-    expect(wrapper.find('.fp-credit-value').text()).toBe('900')
+    expect(creditsText(wrapper)).toContain('剩余 900 积分')
 
-    // 切到第二家：请求必须换成它自己的档案，数字跟着换
+    // 切到第二家：请求必须换成它自己的档案，余额也跟着换成它自己的
     await selectTab(wrapper, 1)
     expect(commands.minimaxResetStatus).toHaveBeenLastCalledWith('minimax-wu')
     expect(commands.minimaxCreditStatus).toHaveBeenLastCalledWith('minimax-wu')
-    expect(wrapper.find('.fp-credit-value').text()).toBe('42')
+    expect(creditsText(wrapper)).toContain('剩余 42 积分')
   })
 
   /**

@@ -78,23 +78,24 @@ fn newapi_request(source: &QuotaSource) -> HttpRequestSpec {
                 },
                 ..Default::default()
             },
-            // 不少中转站同接口也带周/月用量，取得到就多显示一档，取不到会被归一化丢掉
-            MetricSpec {
-                key: "week".into(),
-                kind: "percent".into(),
-                window: "week".into(),
-                unit: "%".into(),
-                used_percent: PathSpec {
-                    paths: vec!["data.week_usage_percent".into(), "data.week_percentage".into()],
-                    scale: None,
-                },
-                resets_at: PathSpec {
-                    paths: vec!["data.week_reset_at".into()],
-                    scale: None,
-                },
-                ..Default::default()
-            },
         ],
+        // 中转站的周用量是**参考档**：它不是这个站的主配额（主配额是余额），
+        // 打满也不构成「这家不能用了」。放补充指标，悬浮球与自动切换都不受影响。
+        supplements: vec![MetricSpec {
+            key: "week".into(),
+            kind: "percent".into(),
+            window: "week".into(),
+            unit: "%".into(),
+            used_percent: PathSpec {
+                paths: vec!["data.week_usage_percent".into(), "data.week_percentage".into()],
+                scale: None,
+            },
+            resets_at: PathSpec {
+                paths: vec!["data.week_reset_at".into()],
+                scale: None,
+            },
+            ..Default::default()
+        }],
         ..Default::default()
     }
 }
@@ -241,7 +242,13 @@ pub async fn query_zhipu(source: &QuotaSource, credential: &str) -> Result<Quota
                 resets_at,
             }
         };
-        snapshot.metrics.push(metric);
+        // 工具调用次数是**参考档**：它是 MCP 调用的月度配额，用完不影响主对话能力，
+        // 不该占悬浮球的环、也不该触发「这家打满了」的自动切换。
+        if metric.kind == "count" {
+            snapshot.supplements.push(metric);
+        } else {
+            snapshot.metrics.push(metric);
+        }
     }
 
     // 套餐名：订阅接口优先，失败回退 quota level（不阻塞主结果）
@@ -685,13 +692,45 @@ async fn query_minimax_by_session(
     if snapshot.metrics.is_empty() {
         return Err("响应里没有编程套餐（general）额度：该账号可能未订阅 Coding Plan".into());
     }
+    // 积分余额并进统一 metric（与 5 小时 / 周 同列表）：排序权重让 amount/credits
+    // 自然落到占比档之后，面板、托盘、球三处于是同源。取不到不阻塞主额度——
+    // 积分是账号级附加资源，查失败只当少一档。
+    if let Ok(credit) = super::minimax_credit::fetch_status(app, profile).await {
+        snapshot.metrics.push(credit_metric(&credit));
+    }
     Ok(snapshot)
+}
+
+/// `CreditStatus` → 一条 `credits` metric。
+///
+/// **三个绝对量全带上**：`usedPercent` 由 normalize 按 used/total 推出，
+/// 环与百分比文案直接可用；`remaining` 是面板主数字。
+/// `window = "none"`：积分没有重置周期（账户状态量，不是窗口用量），
+/// 让它排在任何时间窗之后。
+fn credit_metric(credit: &super::minimax_credit::CreditStatus) -> QuotaMetric {
+    QuotaMetric {
+        key: "credits".into(),
+        kind: "credits".into(),
+        window: "none".into(),
+        // 空 label = 前端按 kind 推导（"积分"），不把中文写死在 Rust
+        label: String::new(),
+        unit: "积分".into(),
+        used_percent: None,
+        used: Some(credit.used_credits as f64),
+        total: Some(credit.total_credits as f64),
+        remaining: Some(credit.remaining_credits as f64),
+        resets_at: String::new(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// 补充指标与主配额共用同一个解析函数（`run_declarative` 就是这么调的），
+    /// 测试直接引真身而不是在测试里复述一遍逻辑。
+    use crate::quota::extract_metric;
 
     #[test]
     fn limit_slot_maps_zhipu_windows_like_zcode() {
@@ -1044,5 +1083,61 @@ mod tests {
         });
         let metrics = minimax_metrics(&body);
         assert_eq!(metrics[0].used_percent, Some(105.0), "超额用量透传，与智谱口径一致不做裁剪");
+    }
+
+    /// 积分余额合成 metric：三个绝对量都要带上，usedPercent 留给 normalize 推。
+    /// `window = "none"` 让积分排在任何时间窗之后；label 留空让前端按 kind 推导。
+    #[test]
+    fn credit_metric_carries_absolute_values_and_no_window() {
+        let credit = super::super::minimax_credit::CreditStatus {
+            total_credits: 1000,
+            used_credits: 250,
+            remaining_credits: 750,
+            fallback_enabled: true,
+            account_label: "a@b.c".into(),
+        };
+        let metric = credit_metric(&credit);
+        assert_eq!(metric.kind, "credits");
+        assert_eq!(metric.window, "none", "积分是账户状态量，没有重置周期");
+        assert_eq!(metric.used, Some(250.0));
+        assert_eq!(metric.total, Some(1000.0));
+        assert_eq!(metric.remaining, Some(750.0));
+        assert!(metric.used_percent.is_none(), "占比由 normalize 统一推，不在这里算");
+        assert!(metric.label.is_empty(), "label 留空 = 前端按 kind 推导，中文不写死在 Rust");
+        assert_eq!(metric.unit, "积分");
+    }
+
+    /// 补充指标与主配额共用 `extract_metric`：同一份点路径映射，两处取值不漂移。
+    #[test]
+    fn supplements_reuse_the_same_extractor_as_metrics() {
+        let root = json!({
+            "balance": 12.5,
+            "tool_calls_used": 1,
+            "tool_calls_total": 100,
+        });
+        let metric = extract_metric(
+            &root,
+            &MetricSpec {
+                key: "toolCalls".into(),
+                kind: "count".into(),
+                window: "month".into(),
+                label: "工具调用".into(),
+                unit: "次".into(),
+                used: super::PathSpec {
+                    paths: vec!["tool_calls_used".into()],
+                    scale: None,
+                },
+                total: super::PathSpec {
+                    paths: vec!["tool_calls_total".into()],
+                    scale: None,
+                },
+                ..Default::default()
+            },
+            0,
+        );
+        assert_eq!(metric.used, Some(1.0));
+        assert_eq!(metric.total, Some(100.0));
+        assert_eq!(metric.label, "工具调用");
+        assert_eq!(metric.kind, "count");
     }
 }

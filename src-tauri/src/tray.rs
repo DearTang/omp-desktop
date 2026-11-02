@@ -36,6 +36,24 @@ fn window_label(window: &str) -> &'static str {
     }
 }
 
+/// 档位类型 → 排序权重（与前端 `utils/quota.ts` 的 KIND_ORDER 同口径）。
+/// 元在积分前：金额是主账户状态，积分是附加额度池。
+fn kind_order(kind: &str) -> u8 {
+    match kind {
+        "percent" => 0,
+        "count" => 1,
+        "amount" => 2,
+        "credits" => 3,
+        _ => 4,
+    }
+}
+
+/// 是不是「绝对量档」：元与积分恒定讲剩余，不受「已用/剩余」口径影响
+/// （与前端 `metricIsAbsolute` 同一判据，托盘文案必须与面板同源）。
+fn is_absolute(kind: &str) -> bool {
+    kind == "amount" || kind == "credits"
+}
+
 /// 时间窗排序权重：与前端 `utils/quota.ts` 的 WINDOW_ORDER 同口径，
 /// 从小窗口到大窗口（5 小时 → 周 → 月），「额度」类垫底。
 /// 托盘此前直接按协议数组顺序渲染，于是出现「月 → 5小时」这种倒序。
@@ -48,12 +66,14 @@ fn window_order(window: &str) -> u8 {
     }
 }
 
-/// 快照内档位按时间窗排序（5 小时 → 周 → 月 → 其他）。
+/// 快照内档位按「时间窗 → 档位类型」排序（5 小时 → 周 → 月 → 元 → 积分）。
 ///
 /// 两个理由：
 /// 1. 托盘 tooltip 只取前 N 档，按协议顺序截断时「每5小时」会被排在后面的档位挤掉
 ///    （实测智谱快照里 TIME_LIMIT/月 排在 TOKENS_LIMIT 之前，tooltip 就成了「月 + 周」）；
 /// 2. 用户在托盘上要的是从小到大的窗口顺序，与悬浮面板一致。
+///
+/// 二级键是 kind（与前端 `sortMetrics` 同口径）：同为 `none` 窗时元排积分前。
 ///
 /// **只排序不过滤**：面板展示全部档位，托盘不该比面板少显示东西——
 /// 取不到数值的档照旧渲染成「额度: —」，与面板口径一致。
@@ -61,7 +81,9 @@ fn sorted_metrics(snapshot: &serde_json::Value) -> Vec<serde_json::Value> {
     let mut metrics = metrics_of(snapshot);
     // 稳定排序：同一窗口内保持协议原序（前端 sortMetrics 同此行为）
     metrics.sort_by_key(|metric| {
-        window_order(metric.get("window").and_then(|v| v.as_str()).unwrap_or(""))
+        let window = window_order(metric.get("window").and_then(|v| v.as_str()).unwrap_or(""));
+        let kind = kind_order(metric.get("kind").and_then(|v| v.as_str()).unwrap_or(""));
+        (window, kind)
     });
     metrics
 }
@@ -142,6 +164,16 @@ fn metrics_of(snapshot: &serde_json::Value) -> Vec<serde_json::Value> {
         .unwrap_or_default()
 }
 
+/// 补充指标数组。**旧版本广播载荷没有这个字段**：`unwrap_or_default` 给空数组，
+/// 老桌面端配新后端（或反过来）时不会 panic，只是少一档参考数据。
+fn supplements_of(snapshot: &serde_json::Value) -> Vec<serde_json::Value> {
+    snapshot
+        .get("supplements")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+}
+
 /// 供应商显示名：优先快照自带的名字，其次 providerId。
 fn provider_name(snapshot: &serde_json::Value) -> String {
     snapshot
@@ -186,6 +218,9 @@ impl DisplayMode {
 /// 必须优先 label：智谱的月度工具调用档 `window` 是 `month` 但 `label` 是「工具调用」，
 /// 只认 window 会把它写成「每月已用 1%」——托盘上看起来像月度配额，实际是 MCP 调用次数，
 /// 两者根本不是一回事（用户实测指出过这一点）。
+///
+/// label 为空时按 kind 优先推导：`credits` 叫「积分」而不是「额度」
+/// （与前端 `metricLabel` 同口径）。
 fn metric_label(metric: &serde_json::Value) -> String {
     let label = metric
         .get("label")
@@ -194,12 +229,36 @@ fn metric_label(metric: &serde_json::Value) -> String {
         .filter(|value| !value.is_empty());
     match label {
         Some(label) => label.to_string(),
-        None => window_label(metric.get("window").and_then(|v| v.as_str()).unwrap_or("")).to_string(),
+        None => {
+            let kind = metric.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            if kind == "credits" {
+                "积分".to_string()
+            } else {
+                window_label(metric.get("window").and_then(|v| v.as_str()).unwrap_or("")).to_string()
+            }
+        }
     }
 }
 
 fn line_text(metric: &serde_json::Value, mode: DisplayMode) -> String {
     let label = metric_label(metric);
+    let kind = metric.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    // 元 / 积分：恒定剩余口径，不受 mode 影响（与前端 `metricValueText` 同一规则）。
+    // 余额是账户状态量，「已用 16 元」读不出还能调多少模型。
+    if is_absolute(kind) {
+        if let Some(remaining) = metric.get("remaining").and_then(|v| v.as_f64()) {
+            let unit = metric.get("unit").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            return if unit.is_empty() {
+                format!("{label}剩余: {remaining:.2}")
+            } else {
+                format!("{label}剩余: {remaining:.2} {unit}")
+            };
+        }
+        // 剩余量缺失时退化到占比（供应商只给 used/total 的形态）
+        if let Some(percent) = metric_percent(metric) {
+            return format!("{label}剩余: {:.0}%", 100.0 - percent);
+        }
+    }
     if let Some(percent) = metric_percent(metric) {
         return match mode {
             // 剩余量口径下环与数字都反过来讲（越满 = 剩得越多）
@@ -343,12 +402,13 @@ fn submenu_for<M: Manager<R>, R: tauri::Runtime>(
     mode: DisplayMode,
 ) -> tauri::Result<Option<Submenu<R>>> {
     let metrics = sorted_metrics(snapshot);
+    let supplements = supplements_of(snapshot);
     let error = snapshot
         .get("error")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .unwrap_or("");
-    if metrics.is_empty() && error.is_empty() {
+    if metrics.is_empty() && supplements.is_empty() && error.is_empty() {
         return Ok(None);
     }
     let mut title = provider_name(snapshot);
@@ -373,6 +433,25 @@ fn submenu_for<M: Manager<R>, R: tauri::Runtime>(
             app,
             id,
             line_text(metric, mode),
+            false,
+            None::<&str>,
+        )?));
+    }
+    // 补充指标跟在主配额之后：它们是参考档（工具调用次数、中转站周用量），
+    // 不占 tooltip 预算、不上悬浮球、不触发自动切换。
+    // 前缀「其他 · 」让用户一眼看出这不是主配额档。
+    for (index, metric) in supplements.iter().enumerate() {
+        let text = line_text(metric, mode);
+        let key = metric.get("key").and_then(|v| v.as_str()).unwrap_or("");
+        let id = if key.is_empty() {
+            format!("_s{index}")
+        } else {
+            format!("_s_{key}")
+        };
+        children.push(MenuItemKind::MenuItem(MenuItem::with_id(
+            app,
+            id,
+            format!("其他 · {text}"),
             false,
             None::<&str>,
         )?));
@@ -715,5 +794,78 @@ mod tests {
         let tip = tooltip_text(&[mixed], Some("p"), DisplayMode::Used);
         assert!(tip.contains("每周已用: 30%"), "数值行不能被错误提示挤掉：{tip}");
         assert!(tip.contains("查询失败: 部分档位缺失"), "{tip}");
+    }
+
+    /// 元 / 积分恒定讲剩余，**两种口径下同一句**：余额是账户状态量，
+    /// 「已用 16 元」读不出还能调多少模型（与前端 `metricValueText` 同规则）。
+    #[test]
+    fn absolute_metrics_ignore_display_mode_and_always_show_remaining() {
+        let money = json!({ "window": "none", "kind": "amount", "remaining": 16.0, "unit": "CNY" });
+        assert_eq!(line_text(&money, DisplayMode::Used), "额度剩余: 16.00 CNY");
+        assert_eq!(line_text(&money, DisplayMode::Remaining), "额度剩余: 16.00 CNY");
+
+        let credits = json!({ "window": "none", "kind": "credits", "remaining": 750.0, "unit": "积分" });
+        // credits 档位名叫「积分」而不是「额度」
+        assert_eq!(line_text(&credits, DisplayMode::Used), "积分剩余: 750.00 积分");
+        assert_eq!(line_text(&credits, DisplayMode::Remaining), "积分剩余: 750.00 积分");
+    }
+
+    /// 绝对量档缺 remaining（供应商只给 used/total）时退化到剩余百分比。
+    #[test]
+    fn absolute_metric_without_remaining_falls_back_to_percent() {
+        let money = json!({
+            "window": "none", "kind": "amount",
+            "used": 25.0, "total": 100.0, "usedPercent": 25.0, "unit": "USD",
+        });
+        assert_eq!(line_text(&money, DisplayMode::Used), "额度剩余: 75%");
+    }
+
+    /// 占比档仍受口径开关控制——这条规则只对绝对量档生效。
+    #[test]
+    fn percent_metrics_still_follow_display_mode() {
+        let five = json!({ "window": "fiveHour", "kind": "percent", "usedPercent": 37.0, "unit": "%" });
+        assert_eq!(line_text(&five, DisplayMode::Used), "每5小时已用: 37%");
+        assert_eq!(line_text(&five, DisplayMode::Remaining), "每5小时剩余: 63%");
+    }
+
+    /// 排序二级键：同为 `none` 窗时元排积分前（用户明确要的次序）。
+    #[test]
+    fn sort_puts_amount_before_credits_within_the_same_window() {
+        let snapshot = json!({
+            "providerId": "p", "providerName": "p",
+            "metrics": [
+                { "window": "none", "kind": "credits", "remaining": 750.0, "unit": "积分" },
+                { "window": "none", "kind": "amount", "remaining": 16.0, "unit": "CNY" },
+                { "window": "fiveHour", "kind": "percent", "usedPercent": 10.0 },
+            ],
+        });
+        let labels: Vec<String> = sorted_metrics(&snapshot)
+            .iter()
+            .map(|metric| metric_label(metric))
+            .collect();
+        assert_eq!(labels, vec!["每5小时", "额度", "积分"]);
+    }
+
+    /// 补充指标只在托盘子菜单里出现，**不进 tooltip**：tooltip 有 128 字符硬上限，
+    /// 参考档会把真正的主配额档挤出去。
+    #[test]
+    fn supplements_reach_the_submenu_but_not_the_tooltip() {
+        let snapshot = json!({
+            "providerId": "p", "providerName": "p",
+            "metrics": [{ "window": "fiveHour", "kind": "percent", "usedPercent": 10.0 }],
+            "supplements": [{ "key": "toolCalls", "window": "month", "kind": "count",
+                              "label": "工具调用", "unit": "次", "used": 1.0, "total": 100.0 }],
+        });
+        assert_eq!(supplements_of(&snapshot).len(), 1, "补充指标要能读出来");
+        // tooltip 只讲主配额
+        let tip = tooltip_text(&[snapshot.clone()], Some("p"), DisplayMode::Used);
+        assert!(!tip.contains("工具调用"), "补充指标不该占 tooltip 预算：{tip}");
+    }
+
+    /// 旧版本广播载荷没有 supplements 字段：读成空数组而不是崩。
+    #[test]
+    fn supplements_missing_from_old_payload_reads_as_empty() {
+        let old = json!({ "providerId": "p", "providerName": "p", "metrics": [] });
+        assert!(supplements_of(&old).is_empty());
     }
 }

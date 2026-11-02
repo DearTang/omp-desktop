@@ -23,7 +23,7 @@ import type { QuotaMetricSpec, QuotaPathSpec, QuotaSnapshot, QuotaSource } from 
 import { metricLabel, metricValueText, snapshotTitle } from '@/utils/quota'
 import { useQuotaStore, quotaDisplayMode } from '@/stores/modules/quota'
 import { accountTokenStatus, openLoginCapture, quotaLoginProfile } from '@/api/omp/commands'
-import { isTauriRuntime, listenChannel } from '@/api/omp/bridge'
+import { canInvokeCommands, isTauriRuntime, listenChannel } from '@/api/omp/bridge'
 
 defineOptions({ name: 'QuotaQueryDialog' })
 
@@ -45,9 +45,14 @@ const quotaStore = useQuotaStore()
  * 深拷贝草稿源。props.source 由父组件 `{ ...existing }` 浅拷贝 store 得来，
  * 嵌套属性仍是 reactive Proxy——structuredClone 碰到 Proxy 会抛 DataCloneError，
  * 对话框直接打不开；QuotaSource 是纯 JSON 数据，走 JSON 通道先脱壳再克隆。
+ *
+ * 顺手补齐 `request.supplements`：存量配置（该字段是后加的）读进来是 undefined，
+ * 而模板要 `v-for` 遍历它——不补的话老配置一打开编辑器就白屏。
  */
 function cloneSource(source: QuotaSource): QuotaSource {
-  return JSON.parse(JSON.stringify(source))
+  const copy = JSON.parse(JSON.stringify(source)) as QuotaSource
+  copy.request.supplements ??= []
+  return copy
 }
 
 /** 编辑中的草稿：改的是副本，取消不影响已有配置 */
@@ -71,7 +76,7 @@ const tokenCaptured = ref('')
 let captureUnlisten: (() => void) | null = null
 
 async function refreshTokenStatus(): Promise<void> {
-  if (!isTauriRuntime()) return
+  if (!canInvokeCommands()) return
   try {
     // 凭据落在**账号档案**键下（同一家第二个账号另起档案），不是 provider id：
     // 拿 provider id 去查，第二个账号永远显示「未捕获」
@@ -225,13 +230,44 @@ function addMetric(): void {
   })
 }
 
+/* ---------- 补充指标：同一套字段映射，独立分区 ---------- */
+
+function removeSupplement(index: number): void {
+  draft.value.request.supplements!.splice(index, 1)
+}
+
+/**
+ * 新增一条补充指标：默认「次数 / 每月」——最常见的补充形态是月度调用次数
+ * （智谱的工具调用、中转站的周/月用量都是这类）。
+ *
+ * `label` 预填而非留空：补充指标没有 kind → 中文名的兜底推导
+ * （`metricLabel` 只对 credits 有专名），留空会显示成「每月」这种读不出是什么的名字。
+ */
+function addSupplement(): void {
+  draft.value.request.supplements!.push({
+    key: '',
+    kind: 'count',
+    window: 'month',
+    label: '',
+    unit: '次',
+    usedPercent: { paths: [] },
+    used: { paths: [] },
+    total: { paths: [] },
+    remaining: { paths: [] },
+    resetsAt: { paths: [] },
+  })
+}
+
 /** 「试查询」：不落盘，拿到快照直接列出来给用户对眼 */
 async function runTest(): Promise<void> {
   testing.value = true
   testError.value = ''
   try {
     tested.value = await quotaStore.testSource(draft.value)
-    if (tested.value.metrics.length === 0) {
+    // 主配额与补充指标都空才算「什么都没查到」：只配了补充指标的源
+    // （典型是中转站只查周用量）不该被报成空结果
+    const supplements = tested.value.supplements ?? []
+    if (tested.value.metrics.length === 0 && supplements.length === 0) {
       testError.value = t('omp.quotaTestEmpty')
     }
   } catch (error) {
@@ -455,6 +491,61 @@ onBeforeUnmount(() => {
               {{ t('omp.quotaMetricAdd') }}
             </MyButton>
           </section>
+
+          <!-- 补充指标：与主配额同一套字段映射，独立分区存放。
+               参考档（工具调用次数、周用量等）不进悬浮球与自动切换，
+               所以不该混在主配额里让用户分不清哪个会影响切换。 -->
+          <section class="qd-metrics">
+            <header class="qd-metrics-head">
+              <span class="qd-section-title">{{ t('omp.quotaSupplementsTitle') }}</span>
+              <span class="qd-hint">{{ t('omp.quotaSupplementsHint') }}</span>
+            </header>
+            <div v-for="(metric, index) in draft.request.supplements" :key="index" class="qd-metric">
+              <div class="qd-metric-head">
+                <el-input v-model="metric.label" size="small" class="qd-metric-key" :placeholder="t('omp.quotaSupplementLabelPlaceholder')" />
+                <el-select v-model="metric.kind" size="small" class="qd-metric-kind">
+                  <el-option :label="t('omp.quotaKindAmount')" value="amount" />
+                  <el-option :label="t('omp.quotaKindCredits')" value="credits" />
+                  <el-option :label="t('omp.quotaKindCount')" value="count" />
+                  <el-option :label="t('omp.quotaKindPercent')" value="percent" />
+                </el-select>
+                <el-select v-model="metric.window" size="small" class="qd-metric-window">
+                  <el-option :label="t('omp.quotaWindowFiveHour')" value="fiveHour" />
+                  <el-option :label="t('omp.quotaWindowWeek')" value="week" />
+                  <el-option :label="t('omp.quotaWindowMonth')" value="month" />
+                  <el-option :label="t('omp.quotaWindowNone')" value="none" />
+                </el-select>
+                <el-input v-model="metric.unit" size="small" class="qd-metric-unit" placeholder="USD" />
+                <MyButton variant="ghost-danger" size="small" :aria-label="t('omp.quotaSupplementRemove')" @click="removeSupplement(index)">
+                  <template #prefix><MyIcon name="Trash" /></template>
+                </MyButton>
+              </div>
+              <div class="qd-paths">
+                <el-input
+                  :model-value="pathsOf(metric.remaining)"
+                  size="small"
+                  :placeholder="t('omp.quotaPathRemaining')"
+                  @update:model-value="pathSetter(metric, 'remaining')"
+                />
+                <el-input
+                  :model-value="pathsOf(metric.usedPercent)"
+                  size="small"
+                  :placeholder="t('omp.quotaPathPercent')"
+                  @update:model-value="pathSetter(metric, 'usedPercent')"
+                />
+                <el-input
+                  :model-value="pathsOf(metric.resetsAt)"
+                  size="small"
+                  :placeholder="t('omp.quotaPathReset')"
+                  @update:model-value="pathSetter(metric, 'resetsAt')"
+                />
+              </div>
+            </div>
+            <MyButton variant="secondary" size="small" @click="addSupplement">
+              <template #prefix><MyIcon name="Plus" /></template>
+              {{ t('omp.quotaSupplementAdd') }}
+            </MyButton>
+          </section>
         </section>
 
         <!-- 试查询结果：直接把解析出的档位列出来，比让用户猜路径对不对可靠得多 -->
@@ -466,6 +557,14 @@ onBeforeUnmount(() => {
               <span class="qd-test-label">{{ metricLabel(metric) }}</span>
               <span class="qd-test-value">{{ metricValueText(metric, quotaDisplayMode()) }}</span>
             </div>
+            <!-- 补充指标预览：与主配额同一套渲染，用户改完路径立刻能对眼 -->
+            <template v-if="(tested.supplements ?? []).length">
+              <p class="qd-test-title qd-test-sub">{{ t('omp.quotaSupplementsTitle') }}</p>
+              <div v-for="metric in tested.supplements" :key="metric.key" class="qd-test-row">
+                <span class="qd-test-label">{{ metricLabel(metric) }}</span>
+                <span class="qd-test-value">{{ metricValueText(metric, quotaDisplayMode()) }}</span>
+              </div>
+            </template>
           </template>
         </section>
       </template>
@@ -630,6 +729,13 @@ onBeforeUnmount(() => {
   font-size: $fs-sm;
   font-weight: 600;
   color: var(--text-primary);
+}
+
+/* 补充指标分区标题：比主标题弱一档，让「这是附加信息」一眼可辨 */
+.qd-test-sub {
+  margin-top: $space-2;
+  font-weight: 500;
+  color: var(--text-secondary);
 }
 
 .qd-test-row {

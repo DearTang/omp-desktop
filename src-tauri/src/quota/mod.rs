@@ -70,6 +70,16 @@ pub struct QuotaSnapshot {
     /// 脱敏账号标识（JWT email / userId），无则空
     pub account_label: String,
     pub metrics: Vec<QuotaMetric>,
+    /// **补充指标**：参考性的其他用量档（智谱的月度工具调用、中转站的周用量等）。
+    ///
+    /// 与 `metrics` 分开而不是混在一起，因为三处消费方的语义不同：
+    /// 悬浮球只画占比环、托盘 tooltip 只取前 3 档、自动切换按「主配额打满」触发——
+    /// 这些都不该被参考档影响。补充指标只进悬浮面板与托盘子菜单。
+    ///
+    /// 形状与 `QuotaMetric` 完全一致（复用 `extract_metric` 解析），
+    /// 不引入第二套字段映射逻辑。
+    #[serde(default)]
+    pub supplements: Vec<QuotaMetric>,
     /// 本次查询时刻（RFC3339 UTC）
     pub fetched_at: String,
     /// 查询失败原因（成功时为空串）。
@@ -100,6 +110,7 @@ impl QuotaSnapshot {
             base_url: String::new(),
             account_label: String::new(),
             metrics: Vec::new(),
+            supplements: Vec::new(),
             fetched_at: extract::now_rfc3339(),
             error: String::new(),
             account_profile: String::new(),
@@ -148,6 +159,12 @@ pub struct HttpRequestSpec {
     pub plan_name: Vec<String>,
     pub account_label: Vec<String>,
     pub metrics: Vec<MetricSpec>,
+    /// **补充指标**的字段映射，与 `metrics` 同一套 `MetricSpec` 形状。
+    ///
+    /// 分开存而不是让用户在 `metrics` 里自己标：补充指标不参与耗尽判定、
+    /// 不上悬浮球、不进托盘 tooltip，混在一起就得让每个消费方都多判一次。
+    #[serde(default)]
+    pub supplements: Vec<MetricSpec>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
@@ -447,11 +464,21 @@ async fn run_declarative(
     for (index, metric_spec) in spec.metrics.iter().enumerate() {
         snapshot.metrics.push(extract_metric(&root, metric_spec, index));
     }
+    // 补充指标走同一条解析链路（`extract_metric` 本就是纯函数），
+    // 不另写一套取值逻辑——两套必然漂移。
+    // key 命名空间与主配额分开：补充指标的 key 允许与主配额重名
+    // （如两家都有 "week"），快照内唯一性只在其所属数组内要求。
+    for (index, metric_spec) in spec.supplements.iter().enumerate() {
+        snapshot.supplements.push(extract_metric(&root, metric_spec, index));
+    }
     Ok(snapshot)
 }
 
 /// 一条 metric：缺省 kind/window 兜底，避免声明漏填让前端拿到空串进未知分支。
-fn extract_metric(root: &Value, spec: &MetricSpec, index: usize) -> QuotaMetric {
+///
+/// `pub(crate)`：补充指标与主配额共用它（`adapters` 与 `mod` 各有一处调用），
+/// 但不出 crate——对外只有 `query()` 一个入口。
+pub(crate) fn extract_metric(root: &Value, spec: &MetricSpec, index: usize) -> QuotaMetric {
     let key = match spec.key.trim() {
         "" => format!("m{index}"),
         key => key.to_string(),

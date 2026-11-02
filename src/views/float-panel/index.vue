@@ -188,6 +188,16 @@ function starLabel(providerId: string): string {
 /** 当前供应商的档位：时间窗排序在前，占比档优先于余额档 */
 const rows = computed(() => (current.value ? sortMetrics(current.value.metrics) : []))
 
+/**
+ * 当前供应商的补充指标：参考性用量档，同样按时间窗 + 类型排序。
+ *
+ * 与 `rows` 分开而不是合并后一次渲染：补充指标不画环（没有参照系）、
+ * 不参与主配色的告警语义，且要在视觉上与主配额分区。
+ */
+const supplementRows = computed(() =>
+  current.value?.supplements ? sortMetrics(current.value.supplements) : [],
+)
+
 /* ---------- 可重置额度（智谱 Coding Plan / MiniMax 编程套餐） ----------
  * 两家的重置模型**不一样**，所以是两条独立通道而不是共用一套 UI：
  * - 智谱 ZCode：按**时间窗**给次数（5 小时 / 每周各一栏），次数会过期；
@@ -493,14 +503,14 @@ const creditUpdating = ref(false)
 /** 序号：快速切换供应商时，迟到响应不得覆盖新一轮结果 */
 let creditLoadSeq = 0
 
-/** 积分区块只在 MiniMax 供应商下出现 */
+/** 积分区块只在 MiniMax 供应商下出现（余额本身在主配额列表里） */
 const showCredit = computed(() => resetVendor.value === 'minimax')
-
-/** 余额数字：无数据（未拉到）显示「—」，拉到 0 显示「0」——两者含义不同 */
-const creditRemainingText = computed(() => (credit.value ? credit.value.remainingCredits.toLocaleString() : '—'))
 
 /**
  * 积分取数：按**当前查看的供应商**取它自己的登录态。
+ *
+ * 取回来的余额给主配额列表用（Rust 侧合成 credits 档），这里只留开关状态；
+ * 取数失败时连开关也不给——没有登录态就谈不上升降。
  *
  * `providerId` 由调用方传入（切换供应商时由 loadResetStatus 传入当前那家），
  * 不在这里读 current —— await 期间供应商可能已切走，参数化才不会串号。
@@ -795,6 +805,26 @@ function toneOf(metric: QuotaMetric): string {
           </div>
         </div>
 
+        <!-- 补充指标：参考性用量档（工具调用次数、中转站周用量等）。
+             与主配额分开渲染，让用户一眼看出「这不影响主配额」——
+             它们不参与悬浮球、自动切换与托盘 tooltip。 -->
+        <div v-if="supplementRows.length" class="fp-quota fp-supplements">
+          <p class="fp-supplements-title">{{ t('omp.quotaSupplementsTitle') }}</p>
+          <div class="fp-quota-list">
+            <div v-for="metric in supplementRows" :key="metric.key" class="fp-block">
+              <div class="fp-block-copy">
+                <div class="fp-block-head">
+                  <span class="fp-block-label">{{ metricLabel(metric) }}</span>
+                  <span v-if="metric.resetsAt" class="fp-block-reset">重置 {{ fmtReset(metric.resetsAt) }}</span>
+                </div>
+                <span class="fp-block-value" :style="{ color: toneOf(metric) == 'idle' ? undefined : `var(--${toneOf(metric)})` }">
+                  {{ metricValueText(metric, displayMode) }}
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- 可重置额度：只有智谱 Coding Plan / MiniMax 编程套餐有；取不到就只说明原因，不摆按钮 -->
         <section v-if="showReset" class="fp-reset">
           <!-- 智谱：按时间窗给次数，各窗口各自重置 -->
@@ -856,47 +886,37 @@ function toneOf(metric: QuotaMetric): string {
           </template>
         </section>
 
-        <!-- 积分余额与「积分自动消耗」开关：仅 MiniMax 套餐站（同一控制台登录态） -->
+        <!-- 「积分自动消耗」开关：仅 MiniMax 套餐站。
+             积分余额本身已并入主配额列表（一条 credits 档），这里只留动作——
+             余额是数据、开关是操作，混在一个区块里会让人以为开关只管这块数字。 -->
         <section v-if="showCredit" class="fp-credit">
-          <div class="fp-credit-head">
-            <span class="fp-credit-label">{{ t('omp.creditBalance') }}</span>
-            <button
-              v-if="creditError && !credit"
-              type="button"
-              class="fp-credit-login"
-              @click="goMinimaxLogin"
-            >
-              {{ t('omp.quotaResetGoLogin') }}
-            </button>
-          </div>
-          <p v-if="creditError && !credit" class="fp-credit-error">
-            <span>{{ creditError }}</span>
-          </p>
-          <template v-else>
-            <div class="fp-credit-row">
-              <span class="fp-credit-value" :class="{ 'is-zero': credit?.remainingCredits === 0 }">
-                {{ creditRemainingText }}
-              </span>
-              <span class="fp-credit-unit">{{ t('omp.creditUnit') }}</span>
+          <template v-if="creditError && !credit">
+            <div class="fp-credit-head">
+              <span class="fp-credit-label">{{ t('omp.creditFallback') }}</span>
+              <button type="button" class="fp-credit-login" @click="goMinimaxLogin">
+                {{ t('omp.quotaResetGoLogin') }}
+              </button>
             </div>
-            <p class="fp-credit-desc">{{ t('omp.creditSources') }}</p>
-            <div class="fp-credit-toggle">
-              <span class="fp-credit-toggle-label">{{ t('omp.creditFallback') }}</span>
-              <MyTooltip :content="t('omp.creditFallbackHint')" placement="top">
-                <button
-                  type="button"
-                  class="fp-switch"
-                  role="switch"
-                  :aria-checked="credit?.fallbackEnabled ? 'true' : 'false'"
-                  :aria-label="t('omp.creditFallback')"
-                  :disabled="creditUpdating"
-                  @click="toggleCreditFallback(!(credit?.fallbackEnabled ?? false))"
-                >
-                  <span class="fp-switch-dot" />
-                </button>
-              </MyTooltip>
-            </div>
+            <p class="fp-credit-error">
+              <span>{{ creditError }}</span>
+            </p>
           </template>
+          <div v-else class="fp-credit-toggle">
+            <span class="fp-credit-toggle-label">{{ t('omp.creditFallback') }}</span>
+            <MyTooltip :content="t('omp.creditFallbackHint')" placement="top">
+              <button
+                type="button"
+                class="fp-switch"
+                role="switch"
+                :aria-checked="credit?.fallbackEnabled ? 'true' : 'false'"
+                :aria-label="t('omp.creditFallback')"
+                :disabled="creditUpdating"
+                @click="toggleCreditFallback(!(credit?.fallbackEnabled ?? false))"
+              >
+                <span class="fp-switch-dot" />
+              </button>
+            </MyTooltip>
+          </div>
         </section>
       </template>
 

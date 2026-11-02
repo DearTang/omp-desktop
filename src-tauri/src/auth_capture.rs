@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{Emitter, Manager};
@@ -75,6 +76,46 @@ pub struct CapturedCredential {
     /// 账号 JWT + 业务 token）从这里取，避免为它们再开一套捕获机制。
     #[serde(default)]
     pub extras: BTreeMap<String, String>,
+}
+
+/// 这个令牌是不是「匿名设备令牌」（登录前 `RegisterDevice` 颁发的那个）。
+///
+/// **为什么必须拦**：StepFun 控制台前端一初始化就调 `RegisterDevice`，Cookie 罐里
+/// 立刻出现一把 `Oasis-Token`（JWT payload 是 `activated:false / mode:1 / age:1`）。
+/// 抓取轮询每秒读一次罐，第一发就命中它并落盘——用户以为登录成功，实际存的是
+/// 设备令牌，`QueryStepPlanRateLimit` 恒定回 `not a logined oasis account`。
+///
+/// 令牌形态：单个 JWT，或 `access...refresh` 复合（StepFun 的 `combinedToken`）。
+/// 两个半段都可能是设备令牌，任一解出 `activated === false` 即判匿名。
+///
+/// **判据要松**：只在**能确定解出** `activated:false` 时才拒。解不出（非 JWT、
+/// 字段缺失、格式变化）一律放行——宁可偶尔抓错，也不能把正常凭据拦在门外。
+/// 无签名校验：这里只读 payload 做形态判断，不验证真伪，验证是服务端的事。
+pub fn is_anonymous_device_token(token: &str) -> bool {
+    for half in token.split("...") {
+        let parts: Vec<&str> = half.trim().split('.').collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let Some(decoded) = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(parts[1])
+            .ok()
+            .or_else(|| {
+                // 有的 JWT 用标准 base64（带 + / 与填充）
+                base64::engine::general_purpose::STANDARD.decode(parts[1]).ok()
+            })
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+        else {
+            continue;
+        };
+        let Ok(payload) = serde_json::from_str::<Value>(&decoded) else {
+            continue;
+        };
+        if payload.get("activated").and_then(Value::as_bool) == Some(false) {
+            return true;
+        }
+    }
+    false
 }
 
 fn profiles_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
@@ -146,10 +187,15 @@ fn builtin_profiles() -> Vec<LoginCaptureProfile> {
         // `Oasis-Webid` 与 token 所属设备不一致时服务端回 401
         // "oasis-token is embezzled"（CodexBar / Pulse 两个参考实现实证），
         // 所以一并抓；抓不到不阻塞——Cookie 罐里那把 Oasis-Token 才是必选项。
+        //
+        // **登录页用 `/account-overview`**：`/plan-usage` 已下线（实测 404），
+        // 打开就是一个 not-found 页，用户根本登不进去；账户金额 / Credit 用量
+        // 那张页面在 `/account-overview`（2026-11-02 实测，控制台路由表见
+        // 前端产物里的 `personal` 菜单组）。
         LoginCaptureProfile {
             provider_id: STEP_PROFILE_ID.into(),
             label: "StepFun 账号".into(),
-            login_url: "https://platform.stepfun.com/plan-usage".into(),
+            login_url: "https://platform.stepfun.com/account-overview".into(),
             token_keys: vec!["Oasis-Token".into(), "Oasis-Webid".into()],
             detect_jwt: false,
             min_length: 20,
@@ -188,21 +234,49 @@ fn load_profiles(app: &tauri::AppHandle) -> Result<Vec<LoginCaptureProfile>, Str
 /// 「代码里明明有 MiniMax，用户那边怎么点都抓不到凭据」。这里把缺失的补上，
 /// 只补不存在的 provider_id，绝不覆盖用户在设置里改过的内容。
 ///
+/// **唯一的例外是已知死链**：内置档案的登录页地址改了（StepFun 的
+/// `/plan-usage` 实测已 404），老用户文件里还留着旧地址，打开就是 not-found 页，
+/// 永远登不进去。这种地址按内置值纠正——它不是用户偏好，是失效的下游 URL。
+/// 只在校正值仍是那个已知死链时才动，用户自己改成别的地址不碰。
+///
 /// 纯函数：合并规则要能离线验证，老用户的档案文件长什么样不该靠「跑一次看看」。
 fn merge_missing_builtin_profiles(
     mut profiles: Vec<LoginCaptureProfile>,
 ) -> (Vec<LoginCaptureProfile>, bool) {
     let mut changed = false;
     for builtin in builtin_profiles() {
-        if !profiles
-            .iter()
-            .any(|item| item.provider_id.trim() == builtin.provider_id)
+        match profiles
+            .iter_mut()
+            .find(|item| item.provider_id.trim() == builtin.provider_id)
         {
-            profiles.push(builtin);
-            changed = true;
+            Some(existing) => {
+                if is_stale_builtin_url(existing.provider_id.trim(), &existing.login_url) {
+                    log::info!(
+                        "捕获档案 {} 的登录页 {} 已失效，纠正为 {}",
+                        existing.provider_id,
+                        existing.login_url,
+                        builtin.login_url
+                    );
+                    existing.login_url = builtin.login_url.clone();
+                    changed = true;
+                }
+            }
+            None => {
+                profiles.push(builtin);
+                changed = true;
+            }
         }
     }
     (profiles, changed)
+}
+
+/// 已落盘的内置档案登录页是不是**已知失效的下游地址**（该改但用户没主动改过）。
+///
+/// 与「用户自己填的地址」的区别：这里是内置档案曾经用过的地址，现已验证不可用。
+/// 换成按 provider 精确匹配而非模糊包含，免得把用户自己配的同类路径也改掉。
+fn is_stale_builtin_url(provider_id: &str, login_url: &str) -> bool {
+    const STALE_STEPFUN_URL: &str = "https://platform.stepfun.com/plan-usage";
+    provider_id == STEP_PROFILE_ID && login_url.trim() == STALE_STEPFUN_URL
 }
 
 fn save_profiles(app: &tauri::AppHandle, profiles: &[LoginCaptureProfile]) -> Result<(), String> {
@@ -612,9 +686,12 @@ fn open_and_watch(
                         .collect::<Vec<_>>()
                         .join("、")
                 );
-                finish_capture(&watcher, &watcher_profile.provider_id, &candidates);
-                let _ = window.close();
-                return;
+                // 落盘失败（匿名设备令牌）时不关窗：用户还没登录完，
+                // 下一轮再读一次罐，等真实会话落进 Cookie
+                if finish_capture(&watcher, &watcher_profile.provider_id, &candidates) {
+                    let _ = window.close();
+                    return;
+                }
             }
 
             if let Some(encoded) = title.strip_prefix(DIAG_PREFIX) {
@@ -642,9 +719,10 @@ fn open_and_watch(
                 );
                 match decode_candidates(encoded) {
                     Ok(candidates) if !candidates.is_empty() => {
-                        finish_capture(&watcher, &watcher_profile.provider_id, &candidates);
-                        let _ = window.close();
-                        return;
+                        if finish_capture(&watcher, &watcher_profile.provider_id, &candidates) {
+                            let _ = window.close();
+                            return;
+                        }
                     }
                     Ok(_) => continue,
                     Err(error) => {
@@ -666,12 +744,15 @@ fn handle_capture_payload(app: &tauri::AppHandle, provider_id: &str, kind: &str,
             // URL query_pairs 已做过百分号解码，decode_candidates 里的再解码无害
             match decode_candidates(encoded) {
                 Ok(candidates) if !candidates.is_empty() => {
-                    finish_capture(app, provider_id, &candidates);
+                    // 匿名设备令牌时不关窗（finish_capture 返回 false），
+                    // 轮询会继续读罐直到真实会话出现
+                    if finish_capture(app, provider_id, &candidates) {
+                        close_capture_window(app, provider_id);
+                    }
                 }
                 Ok(_) => log::warn!("[登录抓取·导航通道] token 载荷为空"),
                 Err(error) => log::warn!("[登录抓取·导航通道] token 载荷解析失败：{error}"),
             }
-            close_capture_window(app, provider_id);
         }
         "diag" => {
             let text = urlencoding_decode(encoded).unwrap_or_else(|| encoded.to_string());
@@ -753,8 +834,14 @@ fn read_cookie_jar(
     (hits, names)
 }
 
-/// 落盘 + 广播捕获成功（候选来源与数量全部留痕）
-fn finish_capture(app: &tauri::AppHandle, provider_id: &str, candidates: &[CapturedCredential]) {
+/// 落盘 + 广播捕获成功（候选来源与数量全部留痕）。
+///
+/// 返回**是否真的落盘**。匿名设备令牌会被拒（见 `is_anonymous_device_token`）：
+/// 那时返回 false，调用方必须继续轮询而不是关窗——用户还没登录完。
+///
+/// 判据覆盖 extras：StepFun 的主 token 是 `Oasis-Webid`（40 位 hex，本身不是
+/// JWT），真正参与鉴权的 `Oasis-Token` 挂在 extras 里，只查主 token 会漏放。
+fn finish_capture(app: &tauri::AppHandle, provider_id: &str, candidates: &[CapturedCredential]) -> bool {
     let mut chosen = candidates[0].clone();
     // 其余候选按来源字段名归档：首个候选之外的 token 在这里仍可取用，
     // 需要同时用多把凭据的下游（配额重置）不用再开一套捕获流程。
@@ -762,9 +849,22 @@ fn finish_capture(app: &tauri::AppHandle, provider_id: &str, candidates: &[Captu
         let Some(key) = credential_key(&item.source) else { continue };
         chosen.extras.entry(key).or_insert_with(|| item.token.clone());
     }
+    // 登录前 `RegisterDevice` 颁发的设备令牌：落盘只会让下游拿到一把
+    // 服务端必然拒绝的会话（StepFun 实测恒定 401 not a logined oasis account）。
+    let mut anonymous = is_anonymous_device_token(&chosen.token);
+    if !anonymous {
+        anonymous = chosen.extras.values().any(|value| is_anonymous_device_token(value));
+    }
+    if anonymous {
+        log::info!(
+            "[登录抓取] {} 抓到的是匿名设备令牌（尚未登录），继续等待真实会话",
+            provider_id
+        );
+        return false;
+    }
     if let Err(error) = save_credential(app, provider_id, &chosen) {
         log::warn!("登录凭据保存失败：{error}");
-        return;
+        return false;
     }
     log::info!(
         "已捕获登录 token（provider={}，source={}，共 {} 个候选，取第一个）",
@@ -784,6 +884,7 @@ fn finish_capture(app: &tauri::AppHandle, provider_id: &str, candidates: &[Captu
             "candidates": candidates.len(),
         }),
     );
+    true
 }
 
 /// `source` → 字段名的解析在读取层（account_tokens::credential_key）；
@@ -1109,5 +1210,99 @@ mod tests {
         // 空 key 不匹配任何东西（否则会把整个 Cookie 罐捞回来）
         assert!(!cookie_key_matches("_token", ""));
         assert!(!cookie_key_matches("_token", "   "));
+    }
+
+    /// 抓到的第一把 `Oasis-Token` 常常是登录前 `RegisterDevice` 颁发的**匿名设备
+    /// 令牌**（控制台前端一初始化就写 Cookie）。它的 JWT payload 带
+    /// `activated:false`，服务端对所有 Dashboard 方法一律回
+    /// `not a logined oasis account`。不拦的话用户「登录成功」却永远查不到额度。
+    #[test]
+    fn anonymous_device_token_is_detected_from_either_jwt_half() {
+        // 真实抓到的形态：access...refresh 复合，access 半段 activated:false
+        let combined = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJhY3RpdmF0ZWQiOmZhbHNlLCJtb2RlIjoxLCJhZ2UiOjF9.sig.sig2.eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJkZXZpY2VfaWQiOiJhYmMifQ.sig3";
+        assert!(is_anonymous_device_token(combined));
+
+        // 单个 JWT 也是同一判据
+        let single = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJhY3RpdmF0ZWQiOmZhbHNlfQ.sig";
+        assert!(is_anonymous_device_token(single));
+
+        // 已登录的会话：activated 为 true 或缺席（不同站点字段不一）都不拦
+        let signed_in = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJhY3RpdmF0ZWQiOnRydWV9.sig";
+        assert!(!is_anonymous_device_token(signed_in));
+        let no_field = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyIn0.sig";
+        assert!(!is_anonymous_device_token(no_field));
+
+        // 非 JWT（Oasis-Webid 是 40 位 hex）一律放行：判据必须松，
+        // 不能把正常凭据拦在门外
+        assert!(!is_anonymous_device_token("790ca8c4028a26a0d39082e076ffc81c48f0bf07"));
+        assert!(!is_anonymous_device_token(""));
+    }
+
+    /// 已知死链要纠正（老用户文件里留着 `/plan-usage`，实测 404，登不进去），
+    /// 但**用户自己填的地址不能动**——那是偏好，不是失效 URL。
+    ///
+    /// 后两个用例以「全部内置档案都在」为基线：否则 `merge` 会先去补缺失的
+    /// 内置档案，`changed` 恒为 true，测不出「URL 纠正」这一条独立的判据。
+    #[test]
+    fn merge_corrects_the_stale_stepfun_login_url_only() {
+        let stale = LoginCaptureProfile {
+            provider_id: STEP_PROFILE_ID.into(),
+            login_url: "https://platform.stepfun.com/plan-usage".into(),
+            ..LoginCaptureProfile::default()
+        };
+        let (merged, changed) = merge_missing_builtin_profiles(vec![stale]);
+        assert!(changed, "死链必须要求回写");
+        let step = merged
+            .iter()
+            .find(|item| item.provider_id == STEP_PROFILE_ID)
+            .expect("stepfun 档案应存在");
+        assert_eq!(step.login_url, "https://platform.stepfun.com/account-overview");
+
+        // 基线：全部内置档案齐备，此时任何 changed 都只能来自 URL 纠正
+        let (complete, _) = merge_missing_builtin_profiles(Vec::new());
+
+        // 用户改过的同线地址不碰
+        let custom = complete
+            .iter()
+            .map(|item| {
+                if item.provider_id == STEP_PROFILE_ID {
+                    LoginCaptureProfile {
+                        login_url: "https://my.corp.example/step".into(),
+                        ..item.clone()
+                    }
+                } else {
+                    item.clone()
+                }
+            })
+            .collect::<Vec<_>>();
+        let (merged, changed) = merge_missing_builtin_profiles(custom);
+        assert!(!changed, "用户自定义地址不该触发回写");
+        assert_eq!(
+            merged
+                .iter()
+                .find(|item| item.provider_id == STEP_PROFILE_ID)
+                .map(|item| item.login_url.as_str()),
+            Some("https://my.corp.example/step")
+        );
+
+        // 别家 provider 用同样的旧路径也不该被这条规则扫到
+        let other = complete
+            .iter()
+            .cloned()
+            .chain([LoginCaptureProfile {
+                provider_id: "someone-else".into(),
+                login_url: "https://platform.stepfun.com/plan-usage".into(),
+                ..LoginCaptureProfile::default()
+            }])
+            .collect::<Vec<_>>();
+        let (merged, changed) = merge_missing_builtin_profiles(other);
+        assert!(!changed);
+        assert_eq!(
+            merged
+                .iter()
+                .find(|item| item.provider_id == "someone-else")
+                .map(|item| item.login_url.as_str()),
+            Some("https://platform.stepfun.com/plan-usage")
+        );
     }
 }

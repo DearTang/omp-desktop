@@ -64,6 +64,7 @@ export function blankQuotaSource(providerId: string, providerName: string, baseU
       planName: [],
       accountLabel: [],
       metrics: [],
+      supplements: [],
     },
     extraVars: {},
     // 账号档案：空串 = 尚未分配（Rust 侧保存时算好并落盘）
@@ -291,6 +292,8 @@ export const useQuotaStore = defineStore('omp-quota', {
             baseUrl: previous?.baseUrl || source.baseUrl || defaultBaseUrlForPreset(source.preset, source.international),
             accountLabel: '',
             metrics: [],
+            // 失败快照不带补充指标：没有数据可展示，空数组即可
+            supplements: [],
             fetchedAt: new Date().toISOString(),
             error: message,
             // 失败态也要带档案与模板：面板的「去登录」靠它们定位该账号的捕获档案，

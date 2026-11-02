@@ -269,6 +269,18 @@ html.omp-float-panel body {
 .fp-quota {
   margin-top: 4px;
 }
+/* 补充指标分区：与主配额之间留更大间距，标题用弱一档的字号字色，
+   让「这是附加信息、不是主配额」一眼可辨 */
+.fp-supplements {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+.fp-supplements-title {
+  margin: 0 0 8px;
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
 .fp-quota-list {
   display: flex;
   flex-direction: column;

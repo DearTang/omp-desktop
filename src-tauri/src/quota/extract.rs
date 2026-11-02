@@ -197,6 +197,7 @@ mod tests {
             base_url: String::new(),
             account_label: String::new(),
             metrics,
+            supplements: Vec::new(),
             fetched_at: String::new(),
             error: String::new(),
             account_profile: String::new(),

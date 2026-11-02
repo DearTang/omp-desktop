@@ -66,10 +66,42 @@ fn endpoints(source: &QuotaSource) -> StepEndpoints {
         "" => api.to_string(),
         value => value.trim().trim_end_matches('/').to_string(),
     };
+    // 但**站点归属由 baseUrl 说话**：源里填了 `api.stepfun.com` 却开着「国际站」
+    // 开关时（两处各改一半的半错状态），控制台域名必须跟着 API 域名走——
+    // 拿国内 API 域名配国际控制台域名，登录态与余额必然一个都查不到。
+    // baseUrl 为空时沿用开关选择的站点（那是用户唯一的站点表态）。
+    let console = console_from_api_host(&api).unwrap_or_else(|| console.to_string());
     StepEndpoints {
         console: console.to_string(),
         api,
     }
+}
+
+/// API 主机 → 同站控制台域名。认不出（自建网关 / 中转）返回 None，
+/// 让调用方沿用开关选定的站点。
+///
+/// 不引 `url` crate：这里只需要从 `scheme://host[:port]/...` 里切出 host，
+/// 手写比为一个字段拖进整个 URL 解析器划算（reqwest 的依赖树里也没有它）。
+/// **容忍缺 scheme 的裸主机名**：Base URL 输入框不校验格式，用户可能只填
+/// `api.stepfun.com`，那时也该认出国内站。
+fn console_from_api_host(api_url: &str) -> Option<String> {
+    let rest = api_url.trim();
+    // 有 scheme 先剥掉；没有就当整个串就是 host 段
+    let rest = match rest.split_once("://") {
+        Some((_, after)) => after,
+        None => rest,
+    };
+    let host = rest.split(['/', '?', '#']).next()?;
+    // 去掉端口与用户信息段（`user@host:port`）
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+    if host == "api.stepfun.com" {
+        return Some(CN_CONSOLE.to_string());
+    }
+    if host == "api.stepfun.ai" {
+        return Some(INTL_CONSOLE.to_string());
+    }
+    None
 }
 
 /// 控制台会话凭据：`Oasis-Token` Cookie（必需）+ `Oasis-Webid`（可选）。
@@ -225,6 +257,13 @@ fn console_cookie(session: &ConsoleSession) -> Result<String, String> {
 }
 
 /// 控制台 POST：统一头 + 空 JSON body。`status != 1` 一律按失败读。
+///
+/// **两种失败必须分开说**（2026-11-02 实测）：
+/// - `not a logined oasis account` / `token is missing`：从来没拿到有效登录态
+///   （典型是抓取落盘了匿名设备令牌）。说「已失效」会把用户推向「重新登录」，
+///   而在坏登录页上重新登录一百次也不会好。
+/// - `embezzled` / `illegal` / `expired`：会话真的过期或被别的设备顶了，
+///   重新登录才是正确动作。
 async fn post_console(
     endpoints: &StepEndpoints,
     session: &ConsoleSession,
@@ -254,7 +293,7 @@ async fn post_console(
         .await
         .map_err(|error| format!("读取 StepFun 控制台响应失败：{error}"))?;
     if status.as_u16() == 401 || status.as_u16() == 403 {
-        return Err("StepFun 控制台登录态已失效，请重新登录阶跃星辰账号".into());
+        return Err(console_auth_error(&text));
     }
     let body: Value = serde_json::from_str(&text).map_err(|error| format!("StepFun 控制台响应不是合法 JSON：{error}"))?;
     // 服务端在 HTTP 200 里也会用 status/desc 表达拒绝（auth failed 即此形态）
@@ -265,11 +304,38 @@ async fn post_console(
             .and_then(Value::as_str)
             .unwrap_or("");
         if desc.to_ascii_lowercase().contains("auth") || desc.to_ascii_lowercase().contains("token") {
-            return Err("StepFun 控制台登录态已失效，请重新登录阶跃星辰账号".into());
+            return Err(console_auth_error(desc));
         }
         return Err(format!("StepFun 控制台返回错误：{desc}"));
     }
     Ok(body)
+}
+
+/// 服务端的鉴权拒绝措辞 → 用户该做的动作。
+///
+/// 整段原文一起匹配（不只是关键词）：`auth failed:` 后面跟的原因才决定动作，
+/// 只认 `auth` 会把「从未登录」「会话过期」「某种新拒绝」混成一句话。
+fn console_auth_error(server_message: &str) -> String {
+    let lower = server_message.to_ascii_lowercase();
+    // 没拿到有效会话：抓到的可能是登录前的设备令牌，重新登录才对
+    if lower.contains("not a logined oasis account") || lower.contains("token is missing") {
+        return "尚未获取有效的 StepFun 控制台登录态（抓到的是登录前的设备令牌），请在「凭据 → 登录抓取」里完成阶跃星辰账号登录".into();
+    }
+    // 会话过期 / 被别的设备顶掉 / 签名不对：重新登录是唯一出路。
+    // **不能只认 `auth`**：服务端所有鉴权拒绝都带 `auth failed:` 前缀，
+    // 认它等于把没见过的新措辞也翻译成「已失效」，用户被引向无效操作。
+    if lower.contains("embezzled")
+        || lower.contains("illegal")
+        || lower.contains("expired")
+        || lower.contains("signature")
+        || lower.contains("revoked")
+        || lower.contains("not a logined")
+        || lower.contains("not login")
+    {
+        return "StepFun 控制台登录态已失效，请重新登录阶跃星辰账号".into();
+    }
+    // 措辞认不出来时保留原文：服务端换了说法也好排查
+    format!("StepFun 控制台拒绝访问：{server_message}")
 }
 
 /// `QueryStepPlanRateLimit` → metrics。
@@ -639,5 +705,81 @@ mod tests {
 
         // 三个金额字段全缺才是错误（不能静默返回空档位）
         assert!(parse_balance(&json!({ "object": "account" })).is_err());
+    }
+
+    /// 「没拿到有效会话」与「会话过期」必须给不同文案：前者要做的是重新登录
+    /// （抓到的可能是登录前的设备令牌），后者才是刷新会话。混成一句话会把
+    /// 用户引向反复无效操作。
+    #[test]
+    fn console_auth_error_separates_never_logged_in_from_expired() {
+        let never = console_auth_error(r#"{"code":"unauthenticated","message":"auth failed: not a logined oasis account"}"#);
+        assert!(never.contains("尚未获取有效"), "{never}");
+        assert!(never.contains("设备令牌"), "{never}");
+
+        let missing = console_auth_error("auth failed: token is missing");
+        assert!(missing.contains("尚未获取有效"), "{missing}");
+
+        for expired in [
+            "auth failed: oasis-token is embezzled",
+            "auth failed: token is expired",
+            "auth failed: access token is illegal",
+        ] {
+            let text = console_auth_error(expired);
+            assert!(text.contains("已失效"), "{expired} → {text}");
+        }
+
+        // 认不出的措辞保留原文：服务端换了说法也好排查
+        let unknown = console_auth_error("auth failed: something new");
+        assert!(unknown.contains("something new"), "{unknown}");
+    }
+
+    /// 站点半错状态：源里 baseUrl 填了国内 API 域名却开着「国际站」开关时，
+    /// 控制台域名必须跟着 API 域名走，否则登录态与余额一个都查不到。
+    #[test]
+    fn console_domain_follows_the_api_host_when_they_disagree() {
+        // 国内 API + 国际开关（用户实测配置）：控制台回落国内站
+        let source = QuotaSource {
+            base_url: "https://api.stepfun.com/".into(),
+            international: true,
+            ..QuotaSource::default()
+        };
+        assert_eq!(endpoints(&source).console, CN_CONSOLE);
+        assert_eq!(endpoints(&source).api, "https://api.stepfun.com");
+
+        // 国际 API + 国内开关：同理反过来
+        let source = QuotaSource {
+            base_url: "https://api.stepfun.ai".into(),
+            international: false,
+            ..QuotaSource::default()
+        };
+        assert_eq!(endpoints(&source).console, INTL_CONSOLE);
+        assert_eq!(endpoints(&source).api, "https://api.stepfun.ai");
+
+        // baseUrl 为空：开关是唯一的站点表态，原样沿用
+        let source = QuotaSource {
+            international: true,
+            ..QuotaSource::default()
+        };
+        assert_eq!(endpoints(&source).console, INTL_CONSOLE);
+
+        // 自建网关 / 中转：认不出域名，沿用开关选定站点（不猜）
+        let source = QuotaSource {
+            base_url: "https://relay.example.com/v1".into(),
+            international: false,
+            ..QuotaSource::default()
+        };
+        assert_eq!(endpoints(&source).console, CN_CONSOLE);
+        assert_eq!(endpoints(&source).api, "https://relay.example.com/v1");
+    }
+
+    /// 域名判定要认端口 / 路径 / 用户信息段，大小写不敏感：
+    /// 配置里 `https://API.StepFun.com:8443/v1` 与规范域名是同一个站。
+    #[test]
+    fn console_from_api_host_tolerates_port_path_and_case() {
+        assert_eq!(console_from_api_host("https://API.StepFun.com:8443/v1").as_deref(), Some(CN_CONSOLE));
+        assert_eq!(console_from_api_host("https://api.stepfun.ai/v1").as_deref(), Some(INTL_CONSOLE));
+        assert_eq!(console_from_api_host("api.stepfun.com").as_deref(), Some(CN_CONSOLE), "缺 scheme 也要认");
+        assert_eq!(console_from_api_host("https://relay.example.com").as_deref(), None);
+        assert_eq!(console_from_api_host("").as_deref(), None);
     }
 }

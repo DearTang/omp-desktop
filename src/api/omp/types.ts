@@ -499,6 +499,13 @@ export interface QuotaSnapshot {
   /** 脱敏账号标识（JWT email / userId） */
   accountLabel: string
   metrics: QuotaMetric[]
+  /** **补充指标**：参考性的其他用量档（智谱的月度工具调用、中转站的周用量等）。
+   *
+   * 与 `metrics` 分开，因为三处消费方语义不同：悬浮球只画占比环、托盘 tooltip
+   * 只取前 3 档、自动切换按「主配额打满」触发——都不该被参考档影响。
+   * 补充指标只进悬浮面板与托盘子菜单。形状与 QuotaMetric 完全一致。
+   * 可选：旧版本广播出去的快照没有这个字段 */
+  supplements?: QuotaMetric[]
   /** 本次查询时刻（RFC3339 UTC） */
   fetchedAt: string
   /** 查询失败原因（成功时为空串）。查询失败的源也会出现在载荷里，
@@ -558,6 +565,12 @@ export interface QuotaRequestSpec {
   planName: string[]
   accountLabel: string[]
   metrics: QuotaMetricSpec[]
+  /** **补充指标**的字段映射，与 `metrics` 同一套 `QuotaMetricSpec` 形状。
+   *
+   * 分开存而不是让用户在 `metrics` 里自己标：补充指标不参与耗尽判定、
+   * 不上悬浮球、不进托盘 tooltip，混在一起就得让每个消费方都多判一次。
+   * 可选：旧版本配置文件没有这个字段 */
+  supplements?: QuotaMetricSpec[]
 }
 
 /** 单个供应商的配额查询配置（落应用私有配置目录，凭据不进 localStorage） */
@@ -1761,6 +1774,8 @@ export interface RemoteSnapshot {
   /** 当前房间的 6 位验证码（空串 = 未启用二次确认） */
   code: string
   phones: number
+  /** 已接入远程端自报的应用版本（握手时写入；空串 = 未握手或旧版客户端） */
+  clientVersion: string
   /** 最近一次失败原因（中文，可直接展示） */
   message: string
   tabs: RemoteTab[]
