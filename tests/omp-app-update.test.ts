@@ -60,7 +60,7 @@ describe('应用更新：远端版本判定与列表页解析', () => {
   })
 
   it('解析列表页首个 release：tag、发布页地址、时间', () => {
-    const release = parseReleasesPage(PAGE)
+    const release = parseReleasesPage(PAGE, 'windows')
     expect(release?.version).toBe('1.58.0')
     expect(release?.tag).toBe('v1.58.0')
     expect(release?.url).toBe('https://gitee.com/argustang/omp-desktop/releases/tag/v1.58.0')
@@ -68,7 +68,7 @@ describe('应用更新：远端版本判定与列表页解析', () => {
   })
 
   it('安装器直链还原成绝对地址并解码文件名', () => {
-    const release = parseReleasesPage(PAGE)
+    const release = parseReleasesPage(PAGE, 'windows')
     expect(release?.assetUrl).toBe(
       'https://gitee.com/argustang/omp-desktop/releases/download/v1.58.0/OMP%20Desktop_1.58.0_x64-setup.exe',
     )
@@ -79,7 +79,7 @@ describe('应用更新：远端版本判定与列表页解析', () => {
 
   it('取最新那条（首块），不取后面更旧的 release', () => {
     // 页面第二块挂的是 v1.57.0 的安装器；若实现取了「最后一个」就会拿到旧版
-    expect(parseReleasesPage(PAGE)?.tag).toBe('v1.58.0')
+    expect(parseReleasesPage(PAGE, 'windows')?.tag).toBe('v1.58.0')
   })
 
   it('页面异常（空串 / 无 release 块 / 非字符串）返回 null，交给调用方显示「检查失败」', () => {
@@ -95,7 +95,7 @@ describe('应用更新：远端版本判定与列表页解析', () => {
 <div class='release-tag-item' data-tag='v1.59.0' id='release-v1.59.0'>
 <a class="download-archive" href="/argustang/omp-desktop/archive/refs/tags/v1.59.0.zip">Source code (zip)</a>
 </div>`
-    const release = parseReleasesPage(noAsset)
+    const release = parseReleasesPage(noAsset, 'windows')
     expect(release?.tag).toBe('v1.59.0')
     expect(release?.assetUrl).toBe('')
     expect(release?.assetName).toBe('')
@@ -112,7 +112,7 @@ describe('应用更新：远端版本判定与列表页解析', () => {
 <div class='release-tag-item' data-tag='v1.57.0' id='release-v1.57.0'>
 <a href="/argustang/omp-desktop/releases/download/v1.57.0/OMP%20Desktop_1.57.0_x64-setup.exe">old</a>
 </div>`
-    const release = parseReleasesPage(mixed)
+    const release = parseReleasesPage(mixed, 'windows')
     expect(release?.tag).toBe('v1.58.0')
     // 首个块里没有 exe：必须为空，让前端退化为「打开下载页」
     expect(release?.assetUrl).toBe('')
@@ -127,5 +127,80 @@ describe('应用更新：远端版本判定与列表页解析', () => {
     expect(release?.url).toContain('/releases/tag/v0.99.0')
     // 预览也要有可点的安装包地址，整条更新链路才走得通（下载走 mock 层）
     expect(release?.assetUrl).not.toBe('')
+  })
+})
+
+/**
+ * 按平台挑发布产物。
+ *
+ * 背景：同一个 release tag 会同时挂多个平台的产物（Windows 的
+ * `*-setup.exe` 与 Linux 的 `*.deb`）。v1.74.0 只挂了 deb，Windows 端此前
+ * 在块内只找 `.exe`，于是「有更新 v1.74.0」却永远装不上。
+ */
+describe('应用更新：按平台挑发布产物', () => {
+  /** 两个平台产物都在首个 release 块里的真实形态 */
+  const BOTH = `
+<div class='release-tag-item' data-tag='v1.74.0' id='release-v1.74.0'>
+<span class='release-time' data-commit-date='2026-11-01 16:47:49 +0800'>2026-11-01</span>
+<div class='footer'>
+<a href="/argustang/omp-desktop/releases/download/v1.74.0/OMP%20Desktop_1.74.0_amd64.deb"><i class='file archive outline icon'></i>
+OMP Desktop_1.74.0_amd64.deb
+</a>
+<a href="/argustang/omp-desktop/releases/download/v1.74.0/OMP%20Desktop_1.74.0_x64-setup.exe"><i class='file archive outline icon'></i>
+OMP Desktop_1.74.0_x64-setup.exe
+</a>
+<a class="download-archive" href="/argustang/omp-desktop/archive/refs/tags/v1.74.0.zip">Source code (zip)</a>
+</div>
+</div>
+`
+
+  /** 只有 Linux deb 的形态（v1.74.0 的真实状况） */
+  const DEB_ONLY = `
+<div class='release-tag-item' data-tag='v1.74.0' id='release-v1.74.0'>
+<div class='footer'>
+<a href="/argustang/omp-desktop/releases/download/v1.74.0/OMP%20Desktop_1.74.0_amd64.deb"><i class='file archive outline icon'></i>
+OMP Desktop_1.74.0_amd64.deb
+</a>
+</div>
+</div>
+`
+
+  it('Windows 端挑 exe，不拿 deb 当自己的更新', () => {
+    const release = parseReleasesPage(BOTH, 'windows')
+    expect(release?.assetName).toBe('OMP Desktop_1.74.0_x64-setup.exe')
+    expect(release?.assetUrl).toContain('-setup.exe')
+  })
+
+  it('Linux 端挑 deb，不拿 exe 当自己的更新', () => {
+    const release = parseReleasesPage(BOTH, 'linux')
+    expect(release?.assetName).toBe('OMP Desktop_1.74.0_amd64.deb')
+    expect(release?.assetUrl).toContain('.deb')
+  })
+
+  it('本平台没有产物时留空（退化为打开下载页），不跨平台拿别人的包', () => {
+    // 只有 deb 时 Windows 端拿不到可安装的包：宁可空着也不要给出装不上的链接
+    const windows = parseReleasesPage(DEB_ONLY, 'windows')
+    expect(windows?.tag).toBe('v1.74.0')
+    expect(windows?.assetUrl).toBe('')
+    expect(windows?.assetName).toBe('')
+
+    // 反过来：只有 exe 时 Linux 端同样拿不到
+    const exeOnly = `
+<div class='release-tag-item' data-tag='v1.73.0' id='release-v1.73.0'>
+<a href="/argustang/omp-desktop/releases/download/v1.73.0/OMP%20Desktop_1.73.0_x64-setup.exe">win</a>
+</div>`
+    expect(parseReleasesPage(exeOnly, 'linux')?.assetUrl).toBe('')
+  })
+
+  it('macOS 本项目不发产物，永远取不到可安装的包', () => {
+    expect(parseReleasesPage(BOTH, 'macos')?.assetUrl).toBe('')
+  })
+
+  it('源码包（archive/refs/tags/*.zip）不算发布产物', () => {
+    const sourceOnly = `
+<div class='release-tag-item' data-tag='v1.72.0' id='release-v1.72.0'>
+<a class="download-archive" href="/argustang/omp-desktop/archive/refs/tags/v1.72.0.zip">Source code (zip)</a>
+</div>`
+    expect(parseReleasesPage(sourceOnly, 'windows')?.assetUrl).toBe('')
   })
 })

@@ -1,17 +1,19 @@
-//! 应用自更新：下载 Gitee Release 里的 NSIS 安装器，静默安装后自动重启。
+//! 应用自更新：下载 Gitee Release 里的安装包，静默安装后自动重启。
 //!
 //! 为什么不用 tauri-plugin-updater：那条链路要求签名密钥 + latest.json 清单产物，
-//! 而本项目的发布流程是「Gitee Release + NSIS 安装器作附件」（见 AGENTS.md 打包节）。
+//! 而本项目的发布流程是「Gitee Release + 安装包作附件」（见 AGENTS.md 打包节）。
 //! 所以走自研链路（与 myshell 同款）：前端查 release 拿到资产直链 → 后端 reqwest
 //! 下载 → 用户点「立即安装并重启」→ 静默安装 → 重新拉起应用。
 //!
-//! 安全边界：仅 https + **主机白名单（gitee.com 及其子域）** + `.exe` 后缀
+//! 安全边界：仅 https + **主机白名单（gitee.com 及其子域）** + **本平台的产物后缀**
 //! + 本地文件存在性 + 安装路径钉死在应用配置目录的固定文件名。
 //! **不做签名/哈希校验**——Gitee 附件没有官方摘要可对，信任来自 HTTPS 与用户在
 //! 弹窗里的显式点击（弹窗不给自动下载）。
 //!
-//! 平台：安装逻辑目前只实现 Windows（本项目只发 NSIS）；其它平台返回明确错误，
-//! 前端退化为「打开下载页」。
+//! 平台：同一个 tag 会同时挂多个平台的产物（Windows 的 `*-setup.exe` 与
+//! Linux 的 `*.deb`）。后缀校验必须**按运行平台**判，否则会出现两种坏结果：
+//! Windows 端把 deb 拒掉、或 Linux 端把 deb 存成 `.exe` 再拿它当可执行文件跑。
+//! macOS 本项目不发产物，下载即明确报错，前端退化为「打开下载页」。
 
 use std::io::Write as _;
 #[cfg(windows)]
@@ -57,6 +59,55 @@ const ALLOWED_DOWNLOAD_ROOTS: [&str; 2] = ["gitee.com", "giteeusercontent.com"];
 
 /// 跟随重定向的上限（Gitee 的下载跳一次到 attachments，其余一律可疑）
 const MAX_REDIRECTS: usize = 5;
+
+/// 本平台接受的发布产物后缀。
+///
+/// Windows：NSIS 安装器（`*_x64-setup.exe`）；Linux：deb 包（`*_amd64.deb`）。
+/// macOS 本项目不发产物 → 留空（下载直接报错，前端退化为「打开下载页」）。
+///
+/// 为什么按平台判而不是「.exe 或 .deb 都收」：Linux 端收到 exe 会把它存成
+/// `.exe` 再交给 dpkg 安装，必然失败；Windows 端收到 deb 更没法装。
+const fn platform_asset_suffix() -> &'static [&'static str] {
+    #[cfg(target_os = "windows")]
+    {
+        &[".exe"]
+    }
+    #[cfg(target_os = "linux")]
+    {
+        &[".deb"]
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        &[]
+    }
+}
+
+/// 下载产物在应用配置目录里的固定文件名（按平台区分后缀）。
+///
+/// 固定名是「只执行自己下载的文件」这条安全边界的一半：`install_app_update`
+/// 会把传入路径与这个文件 canonicalize 后逐字比对，别处的 exe 混不进来。
+fn platform_asset_file_name() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "omp-update-setup.exe"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "omp-update-setup.deb"
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        "omp-update-setup"
+    }
+}
+
+/// URL 的后缀是否属于本平台的发布产物。
+fn is_platform_asset_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    platform_asset_suffix()
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+}
 
 /// 只放行 https 且主机在白名单内。
 ///
@@ -119,8 +170,13 @@ pub async fn download_app_update(
     url: String,
 ) -> Result<String, String> {
     ensure_http_url(&url)?;
-    if !url.trim().to_ascii_lowercase().ends_with(".exe") {
-        return Err("更新包必须是 .exe 安装器".to_string());
+    if !is_platform_asset_url(&url) {
+        let expected = platform_asset_suffix()
+            .iter()
+            .map(|suffix| format!("*{suffix}"))
+            .collect::<Vec<_>>()
+            .join(" / ");
+        return Err(format!("更新包不是本平台的安装包（需要 {expected}）"));
     }
 
     // 每一跳重定向都要重新过白名单。只校验首跳是不够的：reqwest 默认跟随
@@ -153,7 +209,7 @@ pub async fn download_app_update(
         .path()
         .app_config_dir()
         .map_err(|e| format!("获取应用目录失败：{e}"))?
-        .join("omp-update-setup.exe");
+        .join(platform_asset_file_name());
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建下载目录失败：{e}"))?;
     }
@@ -210,6 +266,36 @@ powershell -NoProfile -Command \"Wait-Process -Id %TARGET_PID% -ErrorAction Sile
 start \"\" \"%APP%\"\r\n\
 del /f /q \"%~f0\" >nul 2>&1\r\n";
 
+/// Linux 侧的更新应用脚本（纯 ASCII，路径全部由命令行参数传入）。
+///
+/// deb 的安装要 root，故用 `sudo`。桌面环境下 sudo 可能要交互输密码——脚本
+/// 因此不能假定「一定装得上」，失败时把 dpkg 的报错写进同目录的
+/// `update-apply.log`，用户从那里能看到真实原因（而不是应用静默重启旧版）。
+///
+/// 两步：`apt-get install -y ./包` 让 apt 解依赖并安装，`dpkg -i` 兜一遍
+/// 确保包状态为 installed。
+#[cfg(target_os = "linux")]
+const LINUX_APPLY_SCRIPT: &str = r#"#!/bin/sh
+set -u
+TARGET_PID="$1"
+INSTALLER="$2"
+APP="$3"
+LOG="$(dirname "$0")/update-apply.log"
+exec >>"$LOG" 2>&1
+echo "=== update apply $(date) ==="
+# 等主进程退出：deb 安装会替换正在运行的二进制，文件锁必须先释放
+while kill -0 "$TARGET_PID" 2>/dev/null; do sleep 0.2; done
+if command -v apt-get >/dev/null 2>&1; then
+  sudo -n apt-get install -y "$INSTALLER" || sudo apt-get install -y "$INSTALLER" || echo "apt-get install failed, fallback to dpkg"
+fi
+sudo -n dpkg -i "$INSTALLER" || sudo dpkg -i "$INSTALLER" || echo "dpkg install failed"
+# 装完拉起新版本（路径没变时这一步等价于原地重启）
+if [ -x "$APP" ]; then
+  "$APP" &
+fi
+rm -f "$0"
+"#;
+
 /// 把 `std::fs::canonicalize` 产生的 `\\?\` 扩展路径转回普通路径。
 ///
 /// canonicalize 的返回值带 `\\?\` 前缀（UNC 形如 `\\?\UNC\server\share`），
@@ -235,16 +321,22 @@ fn display_path(path: &std::path::Path) -> String {
 ///
 /// 本项目安装器是 Tauri 默认的 `currentUser` 模式（无需 UAC 提权），所以直接
 /// `Command::spawn` 即可；`app.exit(0)` 之后 Rust 侧不再有收尾动作。
+///
+/// Linux 走 deb：先 `apt-get install -y ./包` 解决依赖，再 `dpkg -i` 装本体，
+/// 两步都在脚本里做，装完再拉起新版本。deb 的安装需要 root，故脚本用 `sudo`——
+/// 桌面环境下 sudo 可能需要交互输入密码，这与「静默」有冲突，所以 Linux 的
+/// 静默安装只在无 root 需求时可靠；失败时脚本会把 dpkg 的报错写进同目录的
+/// `update-apply.log`，用户可从那里看到原因。
 #[tauri::command]
 pub fn install_app_update(app: AppHandle, installer: String) -> Result<(), String> {
     // 只执行后端自己下载的固定安装器：路径参数经 canonicalize 后必须与
-    // `app_config_dir/omp-update-setup.exe` 完全一致，堵住 WebView 传入任意
-    // 现存 .exe（如系统命令）让更新脚本静默执行的攻击面
+    // `app_config_dir/<平台固定文件名>` 完全一致，堵住 WebView 传入任意
+    // 现存可执行文件（如系统命令）让更新脚本静默执行的攻击面
     let expected = app
         .path()
         .app_config_dir()
         .map_err(|e| format!("获取应用目录失败：{e}"))?
-        .join("omp-update-setup.exe");
+        .join(platform_asset_file_name());
     let installer = std::fs::canonicalize(&installer)
         .map_err(|_| "安装包不存在（请重新下载）".to_string())?;
     let expected = std::fs::canonicalize(&expected)
@@ -288,7 +380,34 @@ pub fn install_app_update(app: AppHandle, installer: String) -> Result<(), Strin
             .spawn()
             .map_err(|e| format!("启动更新脚本失败：{e}"))?;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let script = app
+            .path()
+            .app_config_dir()
+            .map_err(|e| format!("获取应用目录失败：{e}"))?
+            .join("update-apply.sh");
+        if let Some(parent) = script.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建脚本目录失败：{e}"))?;
+        }
+        std::fs::write(&script, LINUX_APPLY_SCRIPT)
+            .map_err(|e| format!("写入重启脚本失败：{e}"))?;
+
+        let exe = std::env::current_exe().map_err(|e| format!("获取应用路径失败：{e}"))?;
+        // setsid：脱离当前会话，父进程退出后脚本继续跑
+        std::process::Command::new("setsid")
+            .arg("sh")
+            .arg(&script)
+            .arg(std::process::id().to_string())
+            .arg(&expected)
+            .arg(&exe)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("启动更新脚本失败：{e}"))?;
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let _ = (app, installer);
         return Err("当前平台暂不支持应用内自动安装，请前往下载页".to_string());
@@ -297,6 +416,8 @@ pub fn install_app_update(app: AppHandle, installer: String) -> Result<(), Strin
     // 退出自身：文件锁释放后脚本才会继续安装，随后拉起新版本
     #[cfg(windows)]
     log::info!("更新安装脚本已拉起（安装器：{installer_cmd}），应用即将退出");
+    #[cfg(target_os = "linux")]
+    log::info!("更新安装脚本已拉起（安装包：{}），应用即将退出", expected.display());
     app.exit(0);
     Ok(())
 }
@@ -371,5 +492,46 @@ mod tests {
         assert!(ensure_allowed_url(&Url::parse("https://evil.example/setup.exe").unwrap()).is_err());
         // http 降级也必须被拒
         assert!(ensure_allowed_url(&Url::parse("http://gitee.com/setup.exe").unwrap()).is_err());
+    }
+
+    /// 更新包后缀必须按运行平台判。
+    ///
+    /// 背景：同一个 release tag 会同时挂 Windows 的 `*-setup.exe` 与 Linux 的
+    /// `*.deb`（v1.74.0 就只挂了 deb）。校验写死 `.exe` 时，Linux 端会把 deb
+    /// 拒掉；写成「exe 或 deb 都收」时，Linux 端会把 deb 存成 `.exe` 再交给
+    /// 安装脚本执行——那是个必然失败且难以排查的组合。
+    #[test]
+    fn asset_suffix_must_match_the_running_platform() {
+        use super::{is_platform_asset_url, platform_asset_file_name, platform_asset_suffix};
+
+        let suffixes = platform_asset_suffix();
+        assert!(
+            !suffixes.is_empty(),
+            "本平台必须声明产物后缀，否则下载恒被拒（Windows=.exe / Linux=.deb）"
+        );
+
+        for suffix in suffixes {
+            let url = format!("https://gitee.com/argustang/omp-desktop/releases/download/v1.2.3/pkg{suffix}");
+            assert!(
+                is_platform_asset_url(&url),
+                "本平台产物应被接受：{url}（后缀 {suffix}）"
+            );
+        }
+
+        // 另一平台的产物必须被拒
+        let foreign = if suffixes.contains(&".exe") { ".deb" } else { ".exe" };
+        let foreign_url =
+            format!("https://gitee.com/argustang/omp-desktop/releases/download/v1.2.3/pkg{foreign}");
+        assert!(
+            !is_platform_asset_url(&foreign_url),
+            "别的平台的产物必须被拒：{foreign_url}"
+        );
+
+        // 落盘文件名与后缀一致（安装命令按它做路径白名单比对）
+        let file_name = platform_asset_file_name().to_ascii_lowercase();
+        assert!(
+            suffixes.iter().any(|suffix| file_name.ends_with(suffix)),
+            "落盘文件名必须以本平台后缀结尾：{file_name}"
+        );
     }
 }

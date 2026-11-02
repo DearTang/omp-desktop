@@ -76,6 +76,12 @@ Gitee 发布。每步开始时先报幕（保持透明）。脚本的每一步�
      匹配，本机构建了哪端就走哪端；两端都有候选时要求显式传入路径。
    - 另一平台的产物可后续补传：给同一个 release 追加附件即可（Gitee 附件不支持
      覆盖，「同名且体积一致」会被脚本判定为已上传而跳过）。
+   - **两端产物必须挂到同一个 release**：应用更新检查读的是「最新 tag 的
+     release 块」，客户端只认**本平台**的附件（Windows 取 `*-setup.exe`、
+     Linux 取 `*.deb`）。只发了一端时，另一端会看到「有更新 vX.Y.Z」却找不到
+     可安装的包（提示「该版本没有提供安装包」）。补传另一端的产物即可修好：
+     `node scripts/publish-gitee-release.mjs <版本> <notes文件> <产物路径>`
+     （release 已存在时脚本会复用它并追加附件，不会重建 tag）。
 7. **清空暂存区** — `RELEASE_NOTES_STAGING.md`：清空「待发布条目」（保留标题与
    baseline 结构），`baseline:` 更新为刚发布的版本。commit + push
    （`chore: clear release staging after vX.Y.Z`）。

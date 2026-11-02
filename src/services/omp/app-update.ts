@@ -15,6 +15,7 @@
 import { fetchReleasesPage } from '@/api/omp/commands'
 import { isTauriRuntime } from '@/api/omp/bridge'
 import { compareVersions } from './omp-version'
+import { detectAppPlatform, type AppPlatform } from './app-platform'
 
 const SITE = 'https://gitee.com'
 const OWNER = 'argustang'
@@ -34,7 +35,14 @@ export interface AppRelease {
   url: string
   /** 发布时间（ISO 字符串，可能为空） */
   publishedAt: string
-  /** 安装器直链（release 附件；为空表示该 release 没挂 exe，只能走下载页） */
+  /**
+   * 安装器直链（release 附件；为空表示该 release 没挂**本平台**的安装包，
+   * 只能走下载页）。
+   *
+   * 同一个 tag 可以同时挂多个平台的产物（Windows 的 `*-setup.exe` 与
+   * Linux 的 `*.deb`），这里只给本平台可用的那一个——把别的平台的包
+   * 当成自己的更新，装上去必然失败。
+   */
   assetUrl: string
   /** 安装器文件名（展示与日志用） */
   assetName: string
@@ -71,8 +79,14 @@ const RELEASE_BLOCK = /<div class='release-tag-item' data-tag='([^']+)'/
 const BLOCK_START = "class='release-tag-item'"
 /** 时间戳：`<span class='release-time' data-commit-date='2026-10-21 20:16:34 +0800'>` */
 const RELEASE_TIME = /class='release-time' data-commit-date='([^']+)'/
-/** 安装器直链：release 下载区里以 .exe 结尾的相对链接 */
-const INSTALLER_LINK = /href="(\/[^"]*\/releases\/download\/[^"]+\.exe)"/g
+/**
+ * 发布产物直链：release 下载区里指向附件的相对链接。
+ *
+ * 不写死后缀——同一个 tag 会同时挂 Windows 的 `*-setup.exe` 与 Linux 的
+ * `*.deb`，按平台在匹配结果里挑。写死 `.exe` 时 Linux 发布会「有更新但
+ * 没有安装包」，Windows 端也会把 deb 认成不存在的资产。
+ */
+const ASSET_LINK = /href="(\/[^"]*\/releases\/download\/[^"]+)"/g
 
 /**
  * 切出**首个** release 块的内容（不含下一个块的起始标签）。
@@ -103,13 +117,44 @@ function decodeEntities(text: string): string {
 }
 
 /**
+ * 各平台的发布产物后缀（按文件名结尾匹配）。
+ *
+ * Windows 用 NSIS 安装器（`*_x64-setup.exe`），Linux 用 deb 包（`*_amd64.deb`）。
+ * macOS 本项目不发产物，故没有对应项——macOS 端永远退化为「打开下载页」。
+ */
+const PLATFORM_ASSET_SUFFIXES: Record<AppPlatform, string[]> = {
+  windows: ['-setup.exe', '.exe'],
+  linux: ['.deb'],
+  macos: [],
+}
+
+/**
+ * 在 release 块内挑出本平台可用的安装包。
+ *
+ * 规则：按 `PLATFORM_ASSET_SUFFIXES` 的顺序取第一个命中的后缀——Windows 先认
+ * 精确的 `-setup.exe`（NSIS 命名）再退到任意 `.exe`；Linux 只认 `.deb`。
+ * **本平台一个都没有时返回 null**：宁可让前端退化成「打开下载页」，
+ * 也不能把另一个平台的包当成自己的更新（下载了也装不上）。
+ */
+function pickPlatformAsset(
+  links: { name: string; url: string }[],
+  platform: AppPlatform,
+): { name: string; url: string } | null {
+  for (const suffix of PLATFORM_ASSET_SUFFIXES[platform]) {
+    const hit = links.find((item) => item.name.toLowerCase().endsWith(suffix))
+    if (hit) return hit
+  }
+  return null
+}
+
+/**
  * release 列表页 HTML → 视图模型；解析失败返回 null。
  *
- * 只取**第一个** release 块（列表按发布时间倒序，首块即最新）。安装器直链优先
- * `-setup.exe`（NSIS 命名），没有就取该页第一个 exe；一个都没有则 assetUrl 为空，
- * 前端退化为「打开下载页」。
+ * 只取**第一个** release 块（列表按发布时间倒序，首块即最新）。安装包直链按
+ * **当前平台**挑（Windows 取 exe、Linux 取 deb）；本平台没有对应产物时
+ * assetUrl 为空，前端退化为「打开下载页」。
  */
-export function parseReleasesPage(html: string): AppRelease | null {
+export function parseReleasesPage(html: string, platform: AppPlatform = detectAppPlatform()): AppRelease | null {
   if (typeof html !== 'string' || !html) return null
 
   const block = firstReleaseBlock(html)
@@ -117,17 +162,18 @@ export function parseReleasesPage(html: string): AppRelease | null {
   const tag = block.tag
   if (!tag) return null
 
-  // 时间与安装器都只在首个块内找：列表页里每块都有，跨块搜会串到旧版本
+  // 时间与安装包都只在首个块内找：列表页里每块都有，跨块搜会串到旧版本
   const publishedAt = RELEASE_TIME.exec(block.body)?.[1]?.trim() ?? ''
 
   const links: { name: string; url: string }[] = []
-  for (const match of block.body.matchAll(INSTALLER_LINK)) {
+  for (const match of block.body.matchAll(ASSET_LINK)) {
     const url = `${SITE}${decodeEntities(match[1])}`
     const name = decodeURIComponent(url.split('/').pop() ?? '')
+    // 源码包（archive/refs/tags/*.zip）不是发布产物，不参与挑选
+    if (!name.toLowerCase().endsWith('.exe') && !name.toLowerCase().endsWith('.deb')) continue
     links.push({ name, url })
   }
-  const asset =
-    links.find((item) => item.name.toLowerCase().endsWith('-setup.exe')) ?? links[0] ?? null
+  const asset = pickPlatformAsset(links, platform)
 
   return {
     version: tag.replace(/^v/i, ''),

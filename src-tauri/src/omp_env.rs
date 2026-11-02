@@ -3010,6 +3010,13 @@ mod tests {
 
     #[test]
     fn npm_回滚命令钉住更新前版本() {
+        // npm 渠道的回滚现在还要求「这份安装确实归 npm 管」（见 omp_is_npm_managed）：
+        // 独立二进制安装硬装会在 npm prefix 里造出第二份 omp，比不回滚更糟。
+        // 没装 npm / 这份安装不归 npm 管的机器（CI）回滚不了，跳过——不构成本
+        // 能力的反例。渠道覆盖度的断言在「回滚命令_npm_托管时才允许_npm_钉版本」。
+        if !omp_is_npm_managed() {
+            return;
+        }
         let argv = rollback_argv("npm", "18.4.6").expect("npm rollback supported");
         assert_eq!(
             argv,
