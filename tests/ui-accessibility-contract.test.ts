@@ -574,6 +574,7 @@ describe('核心 UI 可访问性源码契约', () => {
       'omp.recycleBinEnabledLabel',
       'omp.recycleRetentionLabel',
       'omp.autoArchiveToggle',
+      'omp.startupPickerToggle',
       'omp.autoArchiveIdleLabel',
       'omp.sessionIdleExitToggle',
       'omp.sessionIdleExitLabel',

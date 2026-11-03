@@ -211,6 +211,16 @@ export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
      * 两道门是并集：这里管「要不要提供这个能力」，那边管「这个模型用不用得上」。
      */
     fastModeFeatureEnabled: false,
+    /**
+     * 启动时询问打开哪个会话（全局，默认开启）。
+     *
+     * 开启时每次冷启动弹「打开哪个会话？」：异常会话（上次未正常结束）置顶并
+     * 默认全选，普通最近会话按最后活跃时间补 5 个；异常会话打开后各发一条
+     * 「继续」接着跑，普通会话只打开、不发消息。
+     *
+     * 关闭后启动直接进欢迎态，弹窗完全不出现。
+     */
+    startupSessionPickerEnabled: true,
     /** 极速模式默认状态：新会话起步值；会话内切换只改单会话 */
     fastMode: false,
     /**

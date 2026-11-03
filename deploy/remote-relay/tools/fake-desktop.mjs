@@ -133,14 +133,25 @@ socket.on('message', (raw) => {
     if (CODE) console.log('ROOM_CODE=' + CODE)
     // 三态各一条 + 一条历史会话（runtime 为空）：手机首页要能把「未运行」
     // 与「运行中」分开，点未运行的会先发 session_open 让桌面端恢复。
+    // sidebar 是侧栏账本（项目顺序 / 归档 / 置顶 / 改名 / 失败水位线）：
+    // 远程端没有桌面那份 localStorage，缺了它列表顺序与归档就与桌面不一致。
     send({
       t: 'index',
       tabs: [
-        { id: 't1', sessionId: 'sess-t1', runtime: 't1', title: '修复配额查询超时', cwd: 'F:/projects/ompDesktop', status: 'running', mode: 'edit', unread: false },
-        { id: 't2', sessionId: 'sess-t2', runtime: 't2', title: '调研 Tauri 权限模型', cwd: 'F:/projects/ompDesktop', status: 'idle', mode: 'plan', unread: true },
-        { id: 't3', sessionId: 'sess-t3', runtime: 't3', title: '桌宠动画掉帧排查', cwd: 'F:/work/pet', status: 'error', mode: 'full', unread: false },
-        { id: 'sess-old', sessionId: 'sess-old', runtime: '', title: '昨天那个会话（未运行）', cwd: 'F:/work/pet', status: 'stopped', mode: '', unread: false, updatedAt: Date.now() - 86_400_000 },
+        { id: 't1', sessionId: 'sess-t1', runtime: 't1', title: '修复配额查询超时', cwd: 'F:/projects/ompDesktop', status: 'running', mode: 'edit', unread: false, pinned: false, runState: 'running' },
+        { id: 't2', sessionId: 'sess-t2', runtime: 't2', title: '调研 Tauri 权限模型', cwd: 'F:/projects/ompDesktop', status: 'idle', mode: 'plan', unread: true, pinned: true, runState: 'done' },
+        { id: 't3', sessionId: 'sess-t3', runtime: 't3', title: '桌宠动画掉帧排查', cwd: 'F:/work/pet', status: 'error', mode: 'full', unread: false, pinned: false, runState: 'failed' },
+        { id: 'sess-old', sessionId: 'sess-old', runtime: '', title: '昨天那个会话（未运行）', cwd: 'F:/work/pet', status: 'stopped', mode: '', unread: false, updatedAt: Date.now() - 86_400_000, pinned: false, runState: 'stopped' },
       ],
+      sidebar: {
+        activeWorkspace: 'F:/projects/ompDesktop',
+        projectOrder: ['F:/work/pet', 'F:/projects/ompDesktop'],
+        pinnedSessionIds: ['sess-t2'],
+        archivedSessionIds: ['sess-archived'],
+        archivedProjectPaths: ['F:/work/gone'],
+        sessionNames: { 'sess-t1': 'StepFun 配额超时' },
+        handledFailures: { 'sess-t3': 1_700_000_000_000 },
+      },
     })
     return
   }

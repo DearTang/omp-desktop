@@ -118,6 +118,59 @@ pub struct RemoteTab {
     /// 可选字段，旧手机解析忽略、旧桌面不发，两端互兼容，无需升协议版本。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// 会话是否被置顶（渲染层 projects store 的组内置顶）。旧桌面端/未置顶 = false。
+    /// 与 `projectOrder` 同源：远程端没有桌面那份 localStorage，只能由桌面下发。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    /// 侧栏右侧小点的运行结果：running / failed / done / stopped。
+    ///
+    /// 与 `status`（idle/running/error/stopped）分开而不是复用：`status` 被
+    /// 手机聊天页的词条映射消费，语义是「这条会话此刻怎么样」；这里是侧栏
+    /// 小点的**上一次回合结果**，由桌面 `visibleRunState` 算出（含「看过的
+    /// 失败不再挂红」与持久化运行记录回落），远程端自己算不出来——它没有
+    /// 桌面那份注册表与运行记录账本。旧桌面端缺失时为空串，远程端按 stopped 处理。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub run_state: String,
+}
+
+/// 侧栏外观快照：桌面端 projects store 与 settings 里**决定列表顺序与可见性**的那部分。
+///
+/// 远程端（手机/浏览器）跑的是 relay 域名下的另一份页面，这些账本在它那儿是空的：
+/// `projectOrder`（项目拖拽序）为空 → 项目组按「各组最新会话 mtime」排，与桌面
+/// 用户拖出来的顺序不一致；`archivedSessionIds` 为空 → 回收站里的会话照常显示
+/// （桌面 43 条、远程 186 条的那种差距）；`pinnedSessions` 为空 → 组内置顶失效；
+/// `sessionNames` 为空 → 桌面改过的会话名远程看不到；`activeWorkspace` 为空 →
+/// 当前工作区置顶失效。
+///
+/// 运行态不在这里：它随每个 `RemoteTab.runState` 逐条下发（见该字段注释）。
+///
+/// 全量推而非增量：会话数百条量级，且只在变化时才发（桌面轮询里比较后推送）。
+/// shortcut: 若单机会话上千、快照本身开始占带宽，再改增量 diff。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SidebarSnapshot {
+    /// 当前工作区（侧栏第一个项目组置顶的依据）
+    #[serde(default)]
+    pub active_workspace: String,
+    /// 项目组顺序（桌面拖出来的；未提及的项目在桌面侧按原相对顺序追加，远程端同样处理）
+    #[serde(default)]
+    pub project_order: Vec<String>,
+    /// 置顶的会话 id 集合（组内置顶）
+    #[serde(default)]
+    pub pinned_session_ids: Vec<String>,
+    /// 已归档（回收站中）的会话 id 集合——远程侧栏要过滤掉它们
+    #[serde(default)]
+    pub archived_session_ids: Vec<String>,
+    /// 已归档项目的路径集合——远程侧栏要整组隐藏
+    #[serde(default)]
+    pub archived_project_paths: Vec<String>,
+    /// 会话显示名覆盖（sessionId → 桌面改过的名字）
+    #[serde(default)]
+    pub session_names: std::collections::HashMap<String, String>,
+    /// 「已看过该会话失败」的水位线（sessionId → 时刻）：远程端据此撤掉红点，
+    /// 与桌面「点进去看过就不提醒」同一口径
+    #[serde(default)]
+    pub handled_failures: std::collections::HashMap<String, i64>,
 }
 
 // ---------------------------------------------------------------- 桌面端 → relay
@@ -164,7 +217,15 @@ pub enum DesktopToRelay {
     /// 转发一行 omp 帧。relay 不解析内容。
     Data { tab: String, payload: String },
     /// 会话列表快照。
-    Index { tabs: Vec<RemoteTab> },
+    ///
+    /// `sidebar` 是侧栏外观账本（项目顺序 / 归档 / 置顶 / 改名 / 失败水位线），
+    /// 远程端没有桌面那份 localStorage，只能随帧下发。可选：旧桌面端不发，
+    /// relay 与旧手机按缺省处理（远程端退回本地默认，即不同步——不是崩溃）。
+    Index {
+        tabs: Vec<RemoteTab>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sidebar: Option<SidebarSnapshot>,
+    },
     /// 拉取共享模型配置。应答是 `models_state`。
     ///
     /// 桶由 relay 按本设备的注册码分组决定，客户端不指定、也无法指定——
@@ -435,6 +496,8 @@ mod tests {
             created_at: 1_700_000_000_000,
             updated_at: 1_700_000_100_000,
             tags: vec!["工作".into()],
+            pinned: true,
+            run_state: "running".into(),
         };
         let json = serde_json::to_string(&tab).unwrap();
         assert!(json.contains(r#""unread":true"#), "{json}");
@@ -446,10 +509,13 @@ mod tests {
         assert!(json.contains(r#""sessionId":"s1""#), "{json}");
         assert!(json.contains(r#""runtime":"t1""#), "{json}");
         assert!(json.contains(r#""mode":"edit""#), "{json}");
+        // 侧栏小点的运行结果与置顶：远程端没有桌面的注册表与账本，只能随条下发
+        assert!(json.contains(r#""runState":"running""#), "{json}");
+        assert!(json.contains(r#""pinned":true"#), "{json}");
     }
 
-    /// 旧版桌面端不下发 runtime / sessionId / mode：手机端必须还能解析，
-    /// 否则一次桌面端升级滞后就会让整张会话列表变成空表。
+    /// 旧版桌面端不下发 runtime / sessionId / mode / pinned / runState：
+    /// 手机端必须还能解析，否则一次桌面端升级滞后就会让整张会话列表变成空表。
     #[test]
     fn tab_without_new_fields_still_parses() {
         let tab: RemoteTab = serde_json::from_str(
@@ -460,6 +526,82 @@ mod tests {
         assert_eq!(tab.runtime, "");
         assert_eq!(tab.mode, "");
         assert!(tab.tags.is_empty());
+        assert!(!tab.pinned);
+        assert_eq!(tab.run_state, "");
+    }
+
+    /// 侧栏账本随 Index 帧下发，且**旧帧（无 sidebar）仍能解析**。
+    ///
+    /// 兼容是双向的：旧桌面端不发 sidebar，远程端退回本地默认（不同步）；
+    /// 新桌面端发了，旧远程端按 serde default 整个忽略——两条路都不许崩。
+    #[test]
+    fn index_carries_sidebar_snapshot() {
+        let mut names = std::collections::HashMap::new();
+        names.insert("s1".to_string(), "MySQL 连接频繁失效".to_string());
+        let mut handled = std::collections::HashMap::new();
+        handled.insert("s2".to_string(), 1_700_000_000_000);
+        let frame = DesktopToRelay::Index {
+            tabs: vec![RemoteTab {
+                id: "t1".into(),
+                ..Default::default()
+            }],
+            sidebar: Some(SidebarSnapshot {
+                active_workspace: "F:/work/omp".into(),
+                project_order: vec!["F:/work/omp".into(), "F:/work/pet".into()],
+                pinned_session_ids: vec!["s1".into()],
+                archived_session_ids: vec!["s9".into()],
+                archived_project_paths: vec!["F:/work/old".into()],
+                session_names: names,
+                handled_failures: handled,
+            }),
+        };
+        let json = serde_json::to_string(&frame).unwrap();
+        assert!(json.contains(r#""sidebar":{"activeWorkspace":"F:/work/omp""#), "{json}");
+        assert!(json.contains(r#""projectOrder":["F:/work/omp","F:/work/pet"]"#), "{json}");
+        assert!(json.contains(r#""pinnedSessionIds":["s1"]"#), "{json}");
+        assert!(json.contains(r#""archivedSessionIds":["s9"]"#), "{json}");
+        assert!(json.contains(r#""sessionNames":{"s1":"MySQL 连接频繁失效"}"#), "{json}");
+        assert!(json.contains(r#""handledFailures":{"s2":1700000000000}"#), "{json}");
+
+        let back: DesktopToRelay = serde_json::from_str(&json).unwrap();
+        match back {
+            DesktopToRelay::Index { tabs, sidebar } => {
+                assert_eq!(tabs.len(), 1);
+                let sidebar = sidebar.expect("sidebar 必须往返");
+                assert_eq!(sidebar.active_workspace, "F:/work/omp");
+                assert_eq!(sidebar.project_order.len(), 2);
+                assert_eq!(sidebar.pinned_session_ids, vec!["s1".to_string()]);
+                assert_eq!(sidebar.session_names["s1"], "MySQL 连接频繁失效");
+            }
+            other => panic!("不应变成 {other:?}"),
+        }
+    }
+
+    /// 没有 sidebar 的旧 Index 帧：tabs 照常，sidebar 为 None。
+    #[test]
+    fn index_without_sidebar_still_parses() {
+        let back: DesktopToRelay =
+            serde_json::from_str(r#"{"t":"index","tabs":[{"id":"t1","title":"T","cwd":"C:/x","status":"idle","unread":false}]}"#)
+                .unwrap();
+        match back {
+            DesktopToRelay::Index { tabs, sidebar } => {
+                assert_eq!(tabs.len(), 1);
+                assert!(sidebar.is_none());
+            }
+            other => panic!("不应变成 {other:?}"),
+        }
+    }
+
+    /// 空账本的 sidebar 要整个字段消失，而不是发一坨空容器：
+    /// 每 2 秒一次的轮询里这几十个字节没有意义，且会让「是否真的同步了」难以判断。
+    #[test]
+    fn index_omits_sidebar_when_unset() {
+        let frame = DesktopToRelay::Index {
+            tabs: vec![],
+            sidebar: None,
+        };
+        let json = serde_json::to_string(&frame).unwrap();
+        assert!(!json.contains("sidebar"), "{json}");
     }
 
     /// 标签更新帧的线上形状：手机按 tag_update 发（camelCase 字段由手机端构造），

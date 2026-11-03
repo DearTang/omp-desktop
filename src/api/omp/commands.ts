@@ -82,6 +82,7 @@ import type {
   SessionPackMeta,
   SessionPullReport,
   SessionPushReport,
+  SidebarSnapshot,
   UsageStats,
   WindowsTerminalFont,
   WorkflowActorRuntimeOptions,
@@ -432,6 +433,20 @@ export function readImageFile(path: string): Promise<{ data: string; mimeType: s
     data,
     mimeType,
   }))
+}
+
+/**
+ * 导入本地图片为壁纸：Rust 侧复制进 `app_local_data/wallpapers/`，返回副本绝对路径。
+ *
+ * 必须走这一步而不是直接 `convertFileSrc(用户路径)`：asset 协议 scope 只授权
+ * 图片/桌面/下载/文档等目录，图库放在别处（如 `D:\相册与图片`）时请求会被 403，
+ * 而 URL 看起来合法——toast 报成功、重启后却一片空白。副本落在自管目录内，
+ * scope 恒定放行，原图之后被移动也不影响。
+ *
+ * 幂等：传入路径已在壁纸目录内时原样返回，不重复复制（重启自愈走这条）。
+ */
+export function importWallpaper(path: string): Promise<string> {
+  return invokeCommand<string>('import_wallpaper', { path })
 }
 
 /**
@@ -1691,9 +1706,13 @@ export function remoteRefresh(): Promise<RemoteSnapshot> {
 /**
  * 推送会话列表。桌面端渲染层是唯一知道「有哪些会话、叫什么、在不在跑」的地方，
  * 中转与手机都靠这张表渲染首页 —— 它们都不认识本地会话。
+ *
+ * `sidebar` 是侧栏外观账本（项目顺序 / 归档 / 置顶 / 改名 / 失败水位线）。
+ * 远程端没有桌面那份 localStorage，缺了它列表顺序与可见性就与桌面不一致。
+ * 不传 = 旧行为（只发会话条目），供测试与降级路径使用。
  */
-export function remotePublishIndex(tabs: RemoteTab[]): Promise<void> {
-  return invokeCommand<void>('remote_publish_index', { tabs })
+export function remotePublishIndex(tabs: RemoteTab[], sidebar?: SidebarSnapshot): Promise<void> {
+  return invokeCommand<void>('remote_publish_index', { tabs, sidebar })
 }
 
 /**

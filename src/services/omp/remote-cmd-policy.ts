@@ -133,6 +133,8 @@ const WRITE_EXPLICIT: Record<string, true> = {
   'open_in_app': true,
   'pick_directory': true,
   'open_url': true,
+  // 壁纸导入：把本地图片复制进应用自管目录（写盘）
+  'import_wallpaper': true,
   // 能力配置（子智能体 / MCP / 技能 / 资源 / 命令 / hook / 工具）
   'save_subagent': true,
   'delete_subagent': true,

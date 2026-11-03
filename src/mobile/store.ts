@@ -36,7 +36,11 @@ import {
   republishOnReady,
   type CmdHello,
 } from './cmd-bridge'
-import { RemoteTransport, parseLink, type AuthState, type LinkState, type RemoteTab } from './transport'
+import { RemoteTransport, parseLink, type AuthState, type LinkState, type RemoteTab, type SidebarSnapshot } from './transport'
+import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
+import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
+import { injectHandledFailures } from '@/services/omp/session-run-log'
+import { injectRemoteRunStates } from '@/services/omp/session-registry'
 
 /**
  * selector → omp `set_model` 载荷（与 rpc-client 的同名纯函数逐字同构）。
@@ -96,6 +100,13 @@ export interface TabView {
   updatedAt: number
   /** 项目标签（桌面端下发；空 = 未打标签） */
   tags: string[]
+  /** 会话被置顶（桌面组内置顶；旧桌面端 = false） */
+  pinned: boolean
+  /**
+   * 侧栏右侧小点的运行结果（桌面 visibleRunState；空串 = 旧桌面端未提供）。
+   * 侧栏渲染时与本地注册表的状态合并：本地有真实状态用本地，否则用这个。
+   */
+  runState: string
 }
 
 interface Pending {
@@ -120,6 +131,8 @@ function toTabView(tab: RemoteTab): TabView {
     createdAt: Number(tab.createdAt) || 0,
     updatedAt: Number(tab.updatedAt) || 0,
     tags: Array.isArray(tab.tags) ? tab.tags.filter((tag) => typeof tag === 'string') : [],
+    pinned: Boolean(tab.pinned),
+    runState: typeof tab.runState === 'string' ? tab.runState : '',
   }
 }
 
@@ -281,7 +294,7 @@ class MobileRemote {
           void this.hydrate(active)
         }
       },
-      onIndex: (tabs) => this.applyIndex(tabs),
+      onIndex: (tabs, sidebar) => this.applyIndex(tabs, sidebar),
       onData: (tab, payload) => {
         // 命令代理帧走 __cmd__ 分流；服务端公告走 __notice__（relay 切换网页
         // 版本时直发手机，不经桌面端）；会话帧既喂瘦客户端视图（ingest），
@@ -346,11 +359,19 @@ class MobileRemote {
    * 运行中条目 id 是它内部的 tabId，两者不同。靠 sessionId 对上号之后
    * 把 activeTab 迁到新 id 并补拉历史——否则用户会停在一条永远不再更新的
    * 历史卡片上，明明会话已经在跑。
+   *
+   * `sidebar` 是桌面端下发的侧栏账本（项目顺序 / 归档 / 置顶 / 改名 / 失败水位线）。
+   * 远程端跑在 relay 域名下，`localStorage` 里那份桌面账本一样都没有——不收这个
+   * 的话侧栏会按「各组最新会话 mtime」排、归档会话照常显示、置顶失效，与桌面端
+   * 看到的两张不同的表。注入的是桌面侧栏组件**已经在读**的那几个 store，所以桌面
+   * 侧栏的排序/过滤逻辑一行都不用改，两边自然同源。
    */
-  private applyIndex(tabs: RemoteTab[]): void {
+  private applyIndex(tabs: RemoteTab[], sidebar?: SidebarSnapshot): void {
     const next = tabs.map(toTabView)
     const previous = this.tabs.value
     this.tabs.value = next
+
+    if (sidebar) this.applySidebar(sidebar, next)
 
     // 迁移：当前查看的历史会话现在有运行中条目了
     const active = this.activeTab.value
@@ -374,6 +395,46 @@ class MobileRemote {
       void this.loadStats(tab.id)
       void this.loadCommands(tab.id)
     }
+  }
+
+  /**
+   * 把桌面端账本写进远程端的 store 与注册表回落源。
+   *
+   * 只覆盖桌面说了算的字段（顺序 / 归档 / 置顶 / 改名 / 失败水位线 / 运行态），
+   * 不碰远程端自己的视图偏好（侧栏视图模式、折叠态、宽度）——那是本地选择，
+   * 被对面覆盖会让用户「自己的设置莫名变了」。
+   *
+   * 归档列表用 id 集合而不是整表：桌面端只推 id，完整条目（标题/文件路径）对
+   * 侧栏过滤没有意义，少推几百个对象。
+   */
+  private applySidebar(snapshot: SidebarSnapshot, tabs: TabView[]): void {
+    try {
+      const projects = useOmpProjectsStore()
+      const settings = useOmpSettingsStore()
+      // 当前工作区置顶：与桌面 groupedTasks 的 activeWorkspace 分支同源。
+      // 直接写字段而不走 setActiveWorkspace：那个动作会把路径追加进
+      // recentWorkspaces，而远程端没有「用户选过工作区」这个事实，只是同步。
+      settings.activeWorkspace = snapshot.activeWorkspace
+      projects.setProjectOrder(snapshot.projectOrder)
+      projects.setPinnedSessions(snapshot.pinnedSessionIds)
+      projects.setArchivedSessionsById(snapshot.archivedSessionIds)
+      projects.setArchivedProjects(snapshot.archivedProjectPaths)
+      projects.setSessionNames(snapshot.sessionNames)
+    } catch {
+      // 预览模式 / pinia 未安装：账本无处可写，侧栏退回本地默认
+    }
+    try {
+      injectHandledFailures(snapshot.handledFailures)
+    } catch {
+      // 运行记录模块不可用：红点不撤，只是不同步
+    }
+    // 运行态逐条下发（键 = 侧栏行 id = 会话文件 id）。本地注册表查不到时，
+    // 侧栏小点从这里读——远程端没有桌面那份注册表，这是唯一的口径来源。
+    const runStates: Record<string, string> = {}
+    for (const tab of tabs) {
+      if (tab.runState) runStates[tab.sessionId] = tab.runState
+    }
+    injectRemoteRunStates(runStates)
   }
 
   /** 会话键迁移：把解析出的状态搬到新键下（旧键彻底删除，避免两份继续吃帧） */

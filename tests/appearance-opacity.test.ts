@@ -211,4 +211,23 @@ describe('工作台内容框与底层壁纸', () => {
     expect(app).toContain('const wallpaperOpacity = computed(() => 1)')
     expect(reset).toMatch(/\.app-wallpaper\s*\{[\s\S]*?position:\s*fixed;[\s\S]*?z-index:\s*-1;/)
   })
+
+  // 回归现场（用户日志 2026-11-03）：图库放在 D:\相册与图片 这类 scope 外目录，
+  // convertFileSrc 拼出的 asset URL 每次启动都被 Rust 侧 403——前端看着「设置成功」，
+  // 壁纸一次都没渲染，用户描述为「重启后失效」。修复把图片收进应用自管目录，
+  // 所以 scope 必须覆盖它；少了这条就会静默退回原 bug。
+  it('本地壁纸收进应用自管目录，asset 协议 scope 覆盖它', () => {
+    const conf = JSON.parse(read('src-tauri/tauri.conf.json')) as {
+      app: { security: { assetProtocol: { enable: boolean; scope: string[] } } }
+    }
+    const { enable, scope } = conf.app.security.assetProtocol
+    expect(enable).toBe(true)
+    expect(scope).toContain('$APPLOCALDATA/wallpapers/**')
+
+    // 选图链路必须经过导入命令：直接用 convertFileSrc(用户路径) 会绕过自管目录
+    const settings = read('src/views/settings/index.vue')
+    expect(settings).toMatch(/const stored = await importWallpaper\(picked\)[\s\S]*?convertFileSrc\(stored\)/)
+    // 且不能再把用户原图直接转成 asset URL
+    expect(settings).not.toMatch(/convertFileSrc\(picked\)/)
+  })
 })

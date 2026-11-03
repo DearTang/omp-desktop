@@ -1216,6 +1216,103 @@ describe('UiRequestDialog ask 超时自动作答', () => {
     expect(document.querySelector('.el-dialog .ask-countdown')?.textContent ?? '').toContain('04:30')
     wrapper.unmount()
   })
+
+  it('点「我自己选」：倒计时行换成说明，此后不再自动提交', async () => {
+    const store = useOmpSettingsStore()
+    store.askTimeoutEnabled = true
+    store.askTimeoutMinutes = 1
+    const { session, calls } = makeSession({ goal: null, uiRequests: [recommendedAsk()] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await flush()
+    expect(document.querySelector('.el-dialog .ask-countdown')?.textContent ?? '').toContain('01:00')
+
+    // 点倒计时行里的「我自己选」
+    const stop = [...document.querySelectorAll('.el-dialog .ask-countdown-stop')] as HTMLElement[]
+    stop[0]?.click()
+    await flush()
+
+    // 倒计时行消失，换成一句「已停止自动作答，等你选择」
+    expect(document.querySelector('.el-dialog .ask-countdown-line')).toBeNull()
+    const stopped = document.querySelector('.el-dialog .ask-countdown')
+    expect(stopped?.className ?? '').toContain('ask-countdown--stopped')
+    expect(stopped?.textContent ?? '').toContain('已停止自动作答')
+
+    // 等满整个超时周期：不得发出任何应答
+    await tick(120)
+    expect(calls.find((c) => c.method === 'respondUi')).toBeFalsy()
+    wrapper.unmount()
+  })
+
+  it('停表后改选回推荐项不复活倒计时', async () => {
+    const store = useOmpSettingsStore()
+    store.askTimeoutEnabled = true
+    store.askTimeoutMinutes = 1
+    const { session, calls } = makeSession({ goal: null, uiRequests: [recommendedAsk()] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await flush()
+
+    const stop = [...document.querySelectorAll('.el-dialog .ask-countdown-stop')] as HTMLElement[]
+    stop[0]?.click()
+    await flush()
+
+    // 先改选到非推荐项（此时 canAutoAnswerAll 已为假，watch 会补一次起表），
+    // 再改选回推荐项（canAutoAnswerAll 回到真，watch 又补一次起表）——
+    // 两轮都要被「用户已停表」挡住，否则倒计时会复活。
+    const options = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    options.find((b) => (b.textContent ?? '').includes('SQLite'))?.click()
+    await flush()
+    options.find((b) => (b.textContent ?? '').includes('PostgreSQL'))?.click()
+    await flush()
+
+    expect(document.querySelector('.el-dialog .ask-countdown-line')).toBeNull()
+    await tick(120)
+    expect(calls.find((c) => c.method === 'respondUi')).toBeFalsy()
+    wrapper.unmount()
+  })
+
+  it('新 ask 请求重新起表（停表标记不跨请求）', async () => {
+    const store = useOmpSettingsStore()
+    store.askTimeoutEnabled = true
+    store.askTimeoutMinutes = 1
+    const state = reactive(createTranscriptState())
+    const calls: Array<{ method: string; args: unknown[] }> = []
+    const session = {
+      tabId: 'tab-audit-restart',
+      state,
+      respondUi: async (...args: unknown[]) => {
+        calls.push({ method: 'respondUi', args })
+      },
+    } as unknown as OmpSession
+    state.uiRequests = [recommendedAsk()]
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await flush()
+
+    // 第一张提问：停表
+    const stop = [...document.querySelectorAll('.el-dialog .ask-countdown-stop')] as HTMLElement[]
+    stop[0]?.click()
+    await flush()
+    expect(document.querySelector('.el-dialog .ask-countdown-line')).toBeNull()
+
+    // 换一张新的 ask：倒计时必须重新出现（否则用户之后每个提问都没法自动作答）
+    const next = recommendedAsk()
+    next.id = 'ui-ask-2'
+    state.uiRequests = [next]
+    await flush()
+    expect(document.querySelector('.el-dialog .ask-countdown-line')?.textContent ?? '').toContain('01:00')
+    wrapper.unmount()
+  })
 })
 
 /* ---------------- ocr 本地模式审计第二轮（2026-10-17，P1 修复回归） ---------------- */

@@ -29,6 +29,30 @@ export interface RemoteTab {
   updatedAt?: number
   /** 项目标签（桌面端 projects store；缺失 = 旧版桌面端或未打标签） */
   tags?: string[]
+  /** 会话被置顶（桌面组内置顶）；缺失 = 未置顶 / 旧版桌面端 */
+  pinned?: boolean
+  /**
+   * 侧栏右侧小点的运行结果：running / failed / done / stopped。
+   *
+   * 与 `status`（idle/running/error/stopped）是两套口径：`status` 描述「这条会话
+   * 此刻怎么样」，这个是侧栏小点的**上一次回合结果**，由桌面 `visibleRunState`
+   * 算出。远程端没有桌面那份注册表与运行记录账本，只能由桌面算好带下来。
+   */
+  runState?: string
+}
+
+/**
+ * 侧栏外观账本（桌面端 projects store 与 settings 里决定顺序与可见性的那部分）。
+ * 与 Rust 侧 `remote::protocol::SidebarSnapshot` 同形。
+ */
+export interface SidebarSnapshot {
+  activeWorkspace: string
+  projectOrder: string[]
+  pinnedSessionIds: string[]
+  archivedSessionIds: string[]
+  archivedProjectPaths: string[]
+  sessionNames: Record<string, string>
+  handledFailures: Record<string, number>
 }
 
 export type PhoneOutbound =
@@ -62,7 +86,11 @@ export type PhoneInbound =
   | { t: 'need_code'; attemptsLeft: number }
   /** 验证码错误，附带剩余次数 */
   | { t: 'bad_code'; attemptsLeft: number; message: string }
-  | { t: 'index'; tabs: RemoteTab[] }
+  /**
+   * 会话列表快照。`sidebar` 是侧栏外观账本（顺序 / 归档 / 置顶 / 改名 / 失败水位线）。
+   * 旧桌面端不带它，此时远程端退回本地默认（不同步）。
+   */
+  | { t: 'index'; tabs: RemoteTab[]; sidebar?: SidebarSnapshot }
   | { t: 'data'; tab: string; payload: string }
   | { t: 'error'; code: string; message: string }
   | { t: 'closed'; reason: string }
@@ -103,7 +131,11 @@ export interface TransportHandlers {
   /** 错误次数达上限，远程已被桌面端停掉 */
   onLocked: (message: string) => void
   onReady: (info: LinkInfo, tabs: RemoteTab[]) => void
-  onIndex: (tabs: RemoteTab[]) => void
+  /**
+   * 会话列表快照。`sidebar` 缺省 = 旧桌面端未下发账本，远程端按本地默认渲染。
+   * 第二个参数而不是塞进 tabs：账本是整表级的外观状态，与逐条会话条目不同生命周期。
+   */
+  onIndex: (tabs: RemoteTab[], sidebar?: SidebarSnapshot) => void
   /** 一行 omp 原始 NDJSON。解析交给 transcript 层，本文件不看内容。 */
   onData: (tab: string, payload: string) => void
   onClosed: (reason: string) => void
@@ -359,7 +391,7 @@ export class RemoteTransport {
         break
       }
       case 'index':
-        this.handlers.onIndex(frame.tabs ?? [])
+        this.handlers.onIndex(frame.tabs ?? [], frame.sidebar)
         break
       case 'data':
         this.handlers.onData(frame.tab, frame.payload)

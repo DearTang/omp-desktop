@@ -109,6 +109,7 @@ export default {
     pickLocalImage: 'Local image',
     backgroundPicked: 'Background image set',
     backgroundPickFailed: 'Failed to pick background image',
+    backgroundMigrateFailed: 'Could not restore the background image: the original file may have been moved or deleted. Please pick it again in Settings.',
     backgroundTitle: 'Desktop background',
     backgroundDesc_glow: 'Three slowly drifting color orbs behind the window create blurred glow layers through the translucent glass panels (default, recommended).',
     backgroundDesc_grid: 'Dark base with accent grid lines and a corner glow. Static, no animation, an engineering look.',
@@ -491,15 +492,19 @@ export default {
     projectTagsCreate: 'Create “{name}”',
     projectTagsEmpty: 'No tags yet — type a name to create one',
     projectTagsSaved: 'Saved',
-    /* ---------- Abnormal sessions prompt on startup (same source as the sidebar red dot) ---------- */
-    abnormalTitle: '{n} session(s) ended abnormally — continue running them?',
-    abnormalHint: 'These sessions did not finish last time. Each checked session is restored and sent a “continue” message.',
+    /* ---------- Startup "which session to open?" (abnormal continue + recent sessions, one dialog) ---------- */
+    abnormalTitle: 'Open which session?',
+    abnormalHint: 'Sessions that ended abnormally are listed first (all checked by default; each one gets a "continue" message when opened). The rest are your recent sessions — opening them sends nothing.',
     abnormalSelectAll: 'Select all',
     abnormalSelectNone: 'Clear all',
     abnormalSelectedCount: '{n} selected',
-    abnormalContinue: 'Continue',
+    abnormalContinue: 'Open',
     /** First message sent to a restored session */
     abnormalContinuePrompt: 'continue',
+    /** Settings > General: startup dialog master switch */
+    startupPickerLabel: 'On startup',
+    startupPickerToggle: 'Ask which session to open on startup',
+    startupPickerHint: 'When on, every launch lists your recent sessions and any that ended abnormally so you can pick which to open; when off, the app opens straight to the welcome page.',
     tasks: 'Tasks',
     paletteActions: 'Actions',
     paletteAll: 'All',
@@ -866,6 +871,9 @@ export default {
     askTimeoutCountdown: 'Auto-answering with the recommended option in {time}',
     askTimeoutCountdownUrgent: 'Auto-answering with the recommended option in {time}',
     askTimeoutNoRecommended: 'This question has no recommended option — waiting for your choice',
+    // "Answer myself" inside the countdown row: stops auto-answering for this ask
+    askTimeoutStopCountdown: 'Answer myself',
+    askTimeoutStopped: 'Auto-answer stopped — waiting for your choice',
     // Model fallback system lines (transcript)
     retryFallbackApplied: 'Model fallback: {from} → {to}',
     retryFallbackAppliedRole: 'Model fallback: {from} → {to} ({role})',

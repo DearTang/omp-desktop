@@ -2427,22 +2427,28 @@ watch(
 )
 
 /**
- * 启动时的异常会话清单：侧栏红点同源（失败 + 未过期 + 未看过），一次弹窗问要不要接着跑。
+ * 启动时的「打开哪个会话？」清单：异常会话 + 最近会话，一个弹窗。
  *
- * 依据持久化的运行记录，不是会话文件内容——「异常」指上一次回合没跑完，
- * 与会话是否还能打开无关。会话文件已消失 / 已归档的条目不列：点「继续」必然失败的动作
- * 不该出现在选择列表里（侧栏也看不到它们）。
+ * 异常段来自持久化的运行记录（侧栏红点同源：失败 + 未过期 + 未看过），置顶且
+ * 不受数量限制；普通段按最后活跃时间倒序补足 `RECENT_SESSION_PICK_LIMIT` 个
+ * （`list_sessions` 已按 mtime 倒序返回，取前 N 即最近 N 个）。
+ *
+ * 依据运行记录判定「异常」，不是会话文件内容——「异常」指上一次回合没跑完，
+ * 与会话是否还能打开无关。会话文件已消失 / 已归档 / 子代理的条目不列：
+ * 点「打开」必然失败的动作不该出现在选择列表里（侧栏也看不到它们）。
  */
+const RECENT_SESSION_PICK_LIMIT = 5
+
 const abnormalItems = ref<AbnormalSessionItem[]>([])
 const abnormalOpen = ref(false)
 
 async function promptAbnormalSessions(): Promise<void> {
+  if (!settings.startupSessionPickerEnabled) return
   // 记录收成最终态（幂等；侧栏也调，谁先挂载谁生效）
   reconcileOnStart()
   const failures = failedRunRecords()
-  if (!failures.length) return
   // 标题 / cwd 来自会话列表：冷启动时扫描可能还没回来，等它 settle 再列。
-  // 拿不到列表就不弹——没有 cwd 的「继续」必然起不来，弹了只会让人点出一个错误。
+  // 拿不到列表就不弹——没有 cwd 的会话起不来，弹了只会让人点出一个错误。
   await tasksStore.loadTasks(true).catch(() => undefined)
   const deadline = Date.now() + 5000
   while (!tasksStore.tasks.length && (tasksStore.loading || tasksStore.refreshing) && Date.now() < deadline) {
@@ -2450,6 +2456,7 @@ async function promptAbnormalSessions(): Promise<void> {
   }
   const known = new Map(tasksStore.tasks.map((task) => [task.id, task]))
   const items: AbnormalSessionItem[] = []
+  const seen = new Set<string>()
   for (const { taskId, record } of failures) {
     const task = known.get(taskId)
     if (!task || projectsStore.isSessionArchived(taskId)) continue
@@ -2459,6 +2466,25 @@ async function promptAbnormalSessions(): Promise<void> {
       project: projectNameOf(task.cwd),
       reason: record.reason === INTERRUPTED_REASON ? t('omp.sessionRunInterrupted') : record.reason,
       code: record.code,
+      abnormal: true,
+      modified: task.modified,
+    })
+    seen.add(taskId)
+  }
+  // 普通段：最近会话按时间倒序补足（已在异常段出现过的不重复列）
+  const recent = [...tasksStore.tasks]
+    .filter((task) => !seen.has(task.id) && !projectsStore.isSessionArchived(task.id))
+    .sort((a, b) => b.modified - a.modified)
+    .slice(0, RECENT_SESSION_PICK_LIMIT)
+  for (const task of recent) {
+    items.push({
+      id: task.id,
+      title: projectsStore.sessionTitleOf(task.id, task.title || t('omp.unnamedSession')),
+      project: projectNameOf(task.cwd),
+      reason: '',
+      code: 0,
+      abnormal: false,
+      modified: task.modified,
     })
   }
   if (!items.length) return
@@ -2467,7 +2493,7 @@ async function promptAbnormalSessions(): Promise<void> {
 }
 
 /**
- * 逐个恢复选中的异常会话，各发一条「继续」接着跑。
+ * 逐个打开勾选的会话：异常会话恢复后各发一条「继续」接着跑，普通会话只打开、不发消息。
  *
  * 串行而不是并发：每个会话都要起一个 omp 进程，并发拉起会在存活上限上互相挤
  * （回到 LRU 回收），而这里恰恰是「刚起来就要干活」，不能被回收。
@@ -2499,15 +2525,18 @@ async function continueAbnormalSessions(ids: string[]): Promise<void> {
         session = created.session
       }
       if (session.isDisposed || session.state.status.exited) throw new Error(t('omp.startFailed'))
-      await session.prompt(t('omp.abnormalContinuePrompt'))
-      // 回合一开始 markRunStarted 就覆盖了失败记录，侧栏红点随之消失，无需额外记账
+      // 只有异常会话发「继续」接着跑；普通会话只是打开，发消息会打断用户
+      if (item.abnormal) {
+        await session.prompt(t('omp.abnormalContinuePrompt'))
+        // 回合一开始 markRunStarted 就覆盖了失败记录，侧栏红点随之消失，无需额外记账
+      }
       firstOpened ||= item.id
     } catch (error) {
       const detail = error instanceof Error ? error.message.trim() : ''
       toast(`${item.title}：${detail || t('omp.startFailed')}`, { type: 'error', duration: 8_000 })
     }
   }
-  // 跳到第一条跑起来的会话，让用户看到实际在干活；一条都没成时留在原地
+  // 跳到第一条打开的会话，让用户直接看到；一条都没成时留在原地
   if (firstOpened) {
     const cwd = tasksStore.tasks.find((entry) => entry.id === firstOpened)?.cwd ?? ''
     void router.push({ path: '/workbench', query: { task: firstOpened, cwd, t: String(Date.now()) } })
@@ -2606,7 +2635,7 @@ onMounted(async () => {
   // 欢迎页模型候选按声明清单过滤，models.yml 需要先读进来
   void settings.ensureProviders()
   void tasksStore.loadTasks()
-  // 启动提示：上次没跑完的会话，问要不要接着跑（不落 keep-alive 失活再激活，
+  // 启动提示：挑这次要打开的会话（异常会话 + 最近会话；不落 keep-alive 失活再激活，
   // 只在首次挂载问一次；用户关掉后本进程内不再打扰）
   void promptAbnormalSessions()
   // 欢迎态 `/` 补全的技能兜底：拉一次能力清单（幂等，失败静默，会话建立后以上报为准）
@@ -3227,7 +3256,8 @@ onBeforeUnmount(() => {
     <!-- 会话统计：当前项目的上下文 token 汇总（顶部项目名旁按钮） -->
     <SessionStatsDialog v-model="statsOpen" :project-path="currentProjectPath" :project-name="currentProjectName" />
 
-    <!-- 启动时的异常会话提示：勾选要接着跑的会话，确认后逐个恢复并发送「继续」 -->
+    <!-- 启动时的「打开哪个会话？」：勾选要打开的会话，确认后逐个打开；
+         异常会话（上次未正常结束）恢复后各发一条「继续」接着跑，普通会话只打开 -->
     <AbnormalSessionsDialog v-model="abnormalOpen" :items="abnormalItems" @continue="continueAbnormalSessions" />
 
     <!-- 业务类型选择：新建项目时补选，或原类型被删除后要求重选 -->

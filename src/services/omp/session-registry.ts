@@ -142,6 +142,37 @@ let preferredTabId: string | null = null
 /** taskId → tabId（响应式：侧栏小点随之联动） */
 const taskSessions = ref<Record<string, string>>({})
 
+/**
+ * 桌面端下发的侧栏运行态（远程端专用回落源）：sessionId → TaskRunState。
+ *
+ * 远程端（手机/浏览器）跑的是 relay 域名下的另一份页面，它的注册表里只有
+ * 本窗口 `registerSession` 过的会话。桌面端开的会话、以及手机发起由桌面
+ * `mirrorRemoteSession` 建的镜像会话，在远程注册表里都不存在——于是侧栏
+ * 一律灰点、无红点。桌面端把每条会话的 `visibleRunState` 随 index 帧推下来，
+ * 本地注册表查不到时从这里读，让两端小点一致。
+ *
+ * 只影响**展示**（isTaskAlive / displayRunState / visibleRunState 的回落），
+ * 不参与 isSessionBusy 等「要不要动这个进程」的判定：那必须以本地真实状态为准，
+ * 拿桌面的一份快照当依据会在远程端误判可回收。
+ */
+const remoteRunStates = ref<Record<string, TaskRunState>>({})
+
+/** 合并桌面端下发的运行态。整表替换：桌面每轮推全量，本地没有更多信息可保留。 */
+export function injectRemoteRunStates(source: Record<string, string>): void {
+  const next: Record<string, TaskRunState> = {}
+  for (const [taskId, state] of Object.entries(source)) {
+    if (state === 'running' || state === 'failed' || state === 'done' || state === 'stopped') {
+      next[taskId] = state
+    }
+  }
+  remoteRunStates.value = next
+}
+
+/** 桌面下发的运行态（本地查不到时的回落）；无记录返回 undefined。 */
+function remoteRunStateOf(taskId: string): TaskRunState | undefined {
+  return remoteRunStates.value[taskId]
+}
+
 /** 注册表代数：register/remove 时递增，让依赖会话清单的 computed 失效重算 */
 const registryTick = ref(0)
 
@@ -531,10 +562,15 @@ export function dropTaskBinding(taskId: string): void {
   delete taskSessions.value[taskId]
 }
 
-/** 会话是否在后台存活（进程未退出且未被主动关闭）：侧栏绿点判定，模板内调用保持响应式 */
+/**
+ * 会话是否在后台存活（进程未退出且未被主动关闭）：侧栏绿点判定，模板内调用保持响应式。
+ *
+ * 本地注册表没有绑定时（远程端最常见：桌面开的会话、镜像会话在远程注册表里都不在册）
+ * 回落到桌面端下发的运行态——`running` 意味着桌面那边进程确实在跑。
+ */
 export function isTaskAlive(taskId: string): boolean {
   const tabId = taskSessions.value[taskId]
-  if (!tabId) return false
+  if (!tabId) return remoteRunStateOf(taskId) === 'running'
   const session = getSession(tabId)
   return !!session && !session.isDisposed && session.state.status.exitCode === null
 }
@@ -944,16 +980,25 @@ export const uiCarrierSession = computed<OmpSession | null>(() => {
 /**
  * 侧栏展示用的运行结果：实时状态有话说就用实时状态，否则回落到持久化记录。
  *
- * 「实时状态没话说」包括两种情形：进程根本不在册（重启后 / 已退出），
- * 以及进程在册但当前空闲且还没跑过任何回合。两种情形下，上次留下的失败
- * 才是更有信息量的那个——正是用户要回看的「上一次执行结果」。
+ * 「实时状态没话说」包括三种情形：进程根本不在册（重启后 / 已退出）、进程在册
+ * 但当前空闲且还没跑过任何回合、以及**本地注册表里没有这个会话**（远程端的主要
+ * 形态）。三种情形下，上次留下的失败才是更有信息量的那个——正是用户要回看的
+ * 「上一次执行结果」。最后一种回落的是桌面端下发的运行态：远程浏览器里没有
+ * 桌面那份注册表与运行记录，只有这条路能让手机侧栏的小点与桌面一致。
  */
 export function displayRunState(taskId: string): TaskRunState {
   const live = taskRunState(taskId)
   if (live !== 'stopped') return live
   const record = getRunRecord(taskId)
-  if (!record || isExpired(record)) return 'stopped'
+  if (!record || isExpired(record)) return remoteRunStateOf(taskId) ?? 'stopped'
   return record.status === 'failed' ? 'failed' : 'running'
+}
+
+/** 这个状态是从桌面端下发的（本地注册表与运行记录都没有话说）。 */
+function isRemoteFallback(taskId: string): boolean {
+  if (taskSessions.value[taskId]) return false
+  const record = getRunRecord(taskId)
+  return !record || isExpired(record)
 }
 
 /**
@@ -979,10 +1024,16 @@ function failureAt(taskId: string, session: OmpSession | undefined): number {
  *
  * 与 `displayRunState` 的差别只在失败这一态：展示层隐藏已处理的失败，
  * 右键菜单的「继续上次中断的工作」仍按原始记录判定（那条能力不能被红点消失顺带砍掉）。
+ *
+ * **桌面回落来的 failed 不再过这道门**：桌面推下来的 `runState` 已经是它自己
+ * `visibleRunState` 的结果（看过即撤算过了），远程端没有失败时刻可判
+ * （`failureAt` 拿不到，返回 0；而 0 按设计永远判「没看过」），二次判定只会把
+ * 桌面已经撤掉的红点又翻回来。
  */
 export function visibleRunState(taskId: string): TaskRunState {
   const state = displayRunState(taskId)
   if (state !== 'failed') return state
+  if (isRemoteFallback(taskId)) return 'failed'
   const tabId = taskSessions.value[taskId]
   const session = tabId ? getSession(tabId) : undefined
   return isFailureHandled(taskId, failureAt(taskId, session)) ? 'stopped' : 'failed'

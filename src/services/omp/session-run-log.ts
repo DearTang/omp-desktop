@@ -209,6 +209,31 @@ export function isFailureHandled(taskId: string, failedAt: number): boolean {
   return watermark !== undefined && failedAt <= watermark
 }
 
+/** 当前水位线全表（远程端同步用：桌面端看过一次，远程端的红点也要撤）。 */
+export function handledFailuresOf(): Record<string, number> {
+  return { ...handledFailures.value }
+}
+
+/**
+ * 合并桌面端下发的「已看过」水位线。
+ *
+ * 远程端没有桌面那份 localStorage，用户在电脑上点进会话看过失败之后，
+ * 手机侧的红点还挂着。取**更晚**的时刻合并而不是覆盖：两边都可能刚看过，
+ * 取晚的那个才不会把其中一次误判成「没看过」而让红点复活。
+ */
+export function injectHandledFailures(source: Record<string, number>): void {
+  let changed = false
+  for (const [taskId, at] of Object.entries(source)) {
+    if (typeof at !== 'number' || !Number.isFinite(at) || at <= 0) continue
+    const previous = handledFailures.value[taskId]
+    // 已有更晚的水位线：保留本地的（本地那次查看更近）
+    if (previous !== undefined && previous >= at) continue
+    handledFailures.value[taskId] = at
+    changed = true
+  }
+  if (changed) persistHandled()
+}
+
 /**
  * 启动提示用：当前仍「需要用户处理」的失败会话（新→旧）。
  *

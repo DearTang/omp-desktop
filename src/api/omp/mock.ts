@@ -361,6 +361,40 @@ function scriptedAnswer(tabId: string, promptId: unknown, message: string): void
     later(900, () => frame(tabId, { type: 'agent_end', isTerminal: true }))
     return
   }
+  // 提问（ask）剧本：点名「提问」→ 发一条引擎形态的 extension_ui_request ask
+  // （两题，各带 recommended）。ask 卡片 / 逐题翻页 / 超时倒计时与「我自己选」
+  // 都靠这条链路验证——设置 → 常规打开「提问超时自动按推荐项作答」后即见倒计时。
+  if (message.includes('提问')) {
+    frame(tabId, { type: 'agent_start' })
+    later(300, () =>
+      frame(tabId, {
+        type: 'extension_ui_request',
+        id: `ui-ask-${Date.now()}`,
+        kind: 'ask',
+        title: 'OMP',
+        message: '',
+        options: [],
+        questions: [
+          {
+            id: 'q1',
+            question: '用哪个数据库？',
+            options: [{ label: 'PostgreSQL' }, { label: 'SQLite' }],
+            multi: false,
+            recommended: 0,
+          },
+          {
+            id: 'q2',
+            question: '需要哪些能力？',
+            options: [{ label: '缓存' }, { label: '队列' }],
+            multi: true,
+            recommended: 1,
+          },
+        ],
+      }),
+    )
+    later(900, () => frame(tabId, { type: 'agent_end', isTerminal: true }))
+    return
+  }
   // 引擎自动重试剧本：点名「引擎重试」→ 模拟 omp 退避重试的完整帧序（流中断报错 →
   // auto_retry_start 退避 8 秒 → 重试回合成功）。预览必备——「正在重试」倒计时占位、
   // 取消重试入口、退避结束的衔接都靠这条链路，否则浏览器预览无从验证。

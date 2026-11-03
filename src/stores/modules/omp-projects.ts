@@ -324,6 +324,61 @@ export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
       this.projectOrder = [...order]
     },
 
+    /* ---------- 远程同步写入（桌面端账本下发，手机/浏览器侧调用） ---------- */
+
+    /**
+     * 置顶会话表整体写入。
+     *
+     * 远程端（手机/浏览器）没有桌面那份 localStorage，用户在电脑上置顶的会话
+     * 在手机上不置顶。桌面端把 `pinnedSessions` 的键集合随 index 帧推下来，
+     * 这里整表替换——**桌面是唯一真源**，本地那几条约等于空，没有可保留的信息。
+     */
+    setPinnedSessions(ids: string[]): void {
+      const next: Record<string, true> = {}
+      for (const id of ids) next[id] = true
+      this.pinnedSessions = next
+    },
+
+    /**
+     * 归档会话 id 集合写入（远程同步用）。
+     *
+     * 整表写入而不是「过滤现有条目」：远程端本地那份 `archivedSessions` 一开始
+     * 是空的，过滤空表永远是空——归档状态根本表达不出来（实测第一版就这么错的）。
+     * 桌面端只推 id：归档条目里的标题 / 文件路径对侧栏过滤没有意义，少推几百个对象；
+     * 缺的字段用空值补，回收站列表在远程端本来就不展示（它读的是桌面会话索引）。
+     */
+    setArchivedSessionsById(ids: string[]): void {
+      this.archivedSessions = ids.map((id) => ({
+        id,
+        title: '',
+        cwd: '',
+        file: '',
+        archivedAt: Date.now(),
+      }))
+    },
+
+    /** 归档项目路径集合写入（远程同步用）：未在表中的项目一律恢复显示。 */
+    setArchivedProjects(paths: string[]): void {
+      const wanted = new Set(paths)
+      for (const [path, meta] of Object.entries(this.projects)) {
+        if (wanted.has(path)) {
+          if (!meta.archivedAt) meta.archivedAt = Date.now()
+        } else if (meta.archivedAt) {
+          delete meta.archivedAt
+        }
+      }
+      // 表里没有的路径也要建条目：否则 isProjectArchived 查不到，整组照样显示
+      for (const path of wanted) {
+        const meta = this.ensureMeta(path)
+        if (!meta.archivedAt) meta.archivedAt = Date.now()
+      }
+    },
+
+    /** 会话显示名覆盖整表写入（远程同步用）：桌面改名后手机要跟着变。 */
+    setSessionNames(names: Record<string, string>): void {
+      this.sessionNames = { ...names }
+    },
+
     /** 按标签视图：顶层标签顺序写入（拖拽重排后调用；空数组 = 回到名称排序） */
     setTagOrder(order: string[]): void {
       this.tagOrder = [...order]

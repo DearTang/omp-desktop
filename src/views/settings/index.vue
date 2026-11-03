@@ -731,7 +731,7 @@ function clearBackgroundImage() {
   if (globalStore.backgroundMode === 'image') globalStore.backgroundMode = 'glow'
 }
 
-/** 选择本地图片作为背景：convertFileSrc 转 asset 协议 URL（需 tauri.conf assetProtocol） */
+/** 选择本地图片作为背景：导入应用自管目录后转 asset URL（scope 只认这份副本） */
 async function pickLocalBackground() {
   if (!isTauriRuntime()) {
     toast(t('omp.previewBanner'), { type: 'warning' })
@@ -745,7 +745,9 @@ async function pickLocalBackground() {
     })
     if (typeof picked !== 'string' || !picked) return
     const { convertFileSrc } = await import('@tauri-apps/api/core')
-    globalStore.backgroundImage = convertFileSrc(picked)
+    const { importWallpaper } = await import('@/api/omp/commands')
+    const stored = await importWallpaper(picked)
+    globalStore.backgroundImage = convertFileSrc(stored)
     globalStore.backgroundMode = 'image'
     toast(t('settings.backgroundPicked'), { type: 'success' })
   } catch (error) {
@@ -907,6 +909,20 @@ function backToWorkbench() {
             </div>
           </div>
           <p class="block-hint">{{ t('omp.doneNoticeHint') }}</p>
+        </section>
+
+        <section class="settings-block">
+          <h3 class="block-title">{{ t('omp.startupPickerLabel') }}</h3>
+          <div class="field-row">
+            <span class="field-label">{{ t('omp.startupPickerToggle') }}</span>
+            <div class="field-control">
+              <MyToggle
+                v-model="settings.startupSessionPickerEnabled"
+                :aria-label="t('omp.startupPickerToggle')"
+              />
+            </div>
+          </div>
+          <p class="block-hint">{{ t('omp.startupPickerHint') }}</p>
         </section>
 
         <section class="settings-block">

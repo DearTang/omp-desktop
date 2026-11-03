@@ -15,13 +15,15 @@
  * 这种事件容易漏的情况。
  */
 import { listSessions, remotePublishIndex, remoteSnapshot } from '@/api/omp/commands'
-import type { RemoteTab, SessionMeta } from '@/api/omp/types'
+import type { RemoteTab, SessionMeta, SidebarSnapshot } from '@/api/omp/types'
 import { i18n } from '@/languages'
 import { isTauriRuntime } from '@/api/omp/bridge'
-import { allSessions, isSessionBusy } from './session-registry'
+import { allSessions, isSessionBusy, visibleRunState } from './session-registry'
 import type { OmpSession } from './rpc-client'
 import { setRemoteEnabled } from './remote-flag'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
+import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
+import { handledFailuresOf } from './session-run-log'
 import { logWarn } from '@/services/logger'
 
 const POLL_INTERVAL = 2000
@@ -77,10 +79,12 @@ function createdAtOf(session: OmpSession): number {
  * `id` 必须是渲染层 tabId：Rust 把 omp 的每一行 NDJSON 打上 tabId 再转发，
  * 手机按这个字段归档消息。`sessionId` 单独给出，供手机请求恢复/对号入座。
  */
-function liveTab(session: OmpSession, tags: string[] = []): RemoteTab {
+function liveTab(session: OmpSession, tags: string[] = [], pinned = false): RemoteTab {
+  // 侧栏行 id = 会话文件 id（get_state 回来前退化为 tabId）。置顶账本与运行态都以它为键。
+  const rowId = session.state.status.sessionId || session.tabId
   return {
     id: session.tabId,
-    sessionId: session.state.status.sessionId || session.tabId,
+    sessionId: rowId,
     runtime: session.tabId,
     title: titleOf(session),
     cwd: session.cwd,
@@ -91,11 +95,16 @@ function liveTab(session: OmpSession, tags: string[] = []): RemoteTab {
     updatedAt: updatedAtOf(session),
     // 空数组不占线上字节（Rust/TS 两侧都按「缺省 = 无标签」处理）
     tags: tags.length ? tags : undefined,
+    // 置顶与运行态：远程端没有桌面那份账本与注册表，只能由这里算好带下去。
+    // pinned 缺省 false（Rust 侧 skip_serializing_if = Not::not，不占字节）。
+    pinned,
+    // 侧栏小点口径：含「看过的失败不再挂红」与持久化运行记录回落
+    runState: visibleRunState(rowId),
   }
 }
 
 /** 历史会话（只有会话文件、没在跑）→ 手机端条目。点击后由桌面端 resume。 */
-function historyTab(meta: SessionMeta, tags: string[] = []): RemoteTab {
+function historyTab(meta: SessionMeta, tags: string[] = [], pinned = false): RemoteTab {
   return {
     id: meta.id,
     sessionId: meta.id,
@@ -109,6 +118,10 @@ function historyTab(meta: SessionMeta, tags: string[] = []): RemoteTab {
     createdAt: Math.round(meta.modified * 1000),
     updatedAt: Math.round(meta.modified * 1000),
     tags: tags.length ? tags : undefined,
+    pinned,
+    // 进程不在册时 visibleRunState 仍会回落持久化记录：上次失败的红点
+    // 不该因为「会话没开」就在手机上消失——那正是用户要回看的东西。
+    runState: visibleRunState(meta.id),
   }
 }
 
@@ -125,11 +138,14 @@ export function buildRemoteIndex(
   history: readonly SessionMeta[],
   isHidden: (sessionId: string, cwd: string) => boolean = () => false,
   tagsOf: (cwd: string) => string[] = () => [],
+  isPinned: (sessionId: string) => boolean = () => false,
 ): RemoteTab[] {
   const tabs: RemoteTab[] = []
   const liveIds = new Set<string>()
   for (const session of live) {
-    const tab = liveTab(session, tagsOf(session.cwd))
+    // 侧栏行 id（= 会话文件 id）是置顶账本的键，与 liveTab 内部同一取值
+    const rowId = session.state.status.sessionId || session.tabId
+    const tab = liveTab(session, tagsOf(session.cwd), isPinned(rowId))
     if (isHidden(tab.sessionId, tab.cwd)) continue
     liveIds.add(tab.sessionId)
     tabs.push(tab)
@@ -137,9 +153,57 @@ export function buildRemoteIndex(
   for (const meta of history) {
     if (!meta.id || !meta.cwd || liveIds.has(meta.id)) continue
     if (isHidden(meta.id, meta.cwd)) continue
-    tabs.push(historyTab(meta, tagsOf(meta.cwd)))
+    tabs.push(historyTab(meta, tagsOf(meta.cwd), isPinned(meta.id)))
   }
   return tabs
+}
+
+/**
+ * 侧栏外观账本：桌面 projects store 与 settings 里决定列表顺序与可见性的那部分。
+ *
+ * 远程端（relay 域名下的另一份页面）这些全是空的，项目组会按「各组最新会话
+ * mtime」排、归档会话照常显示、置顶失效、桌面改过的名字看不到——也就是
+ * 桌面 43 条 / 远程 186 条、两个项目组上下颠倒的那种差距。所以整份推下去。
+ *
+ * 纯函数：不读 pinia，由调用方把 store 传进来（单测因此不必装 store）。
+ */
+export function buildSidebarSnapshot(source: {
+  activeWorkspace: string
+  projectOrder: string[]
+  pinnedSessionIds: string[]
+  archivedSessionIds: string[]
+  archivedProjectPaths: string[]
+  sessionNames: Record<string, string>
+  handledFailures: Record<string, number>
+}): SidebarSnapshot {
+  return {
+    activeWorkspace: source.activeWorkspace ?? '',
+    projectOrder: source.projectOrder ?? [],
+    pinnedSessionIds: source.pinnedSessionIds ?? [],
+    archivedSessionIds: source.archivedSessionIds ?? [],
+    archivedProjectPaths: source.archivedProjectPaths ?? [],
+    sessionNames: source.sessionNames ?? {},
+    handledFailures: source.handledFailures ?? {},
+  }
+}
+
+/** 两份账本是否一致：任一字段变化都要重推（顺序变了列表不动，用户会以为同步坏了）。 */
+function sameSidebar(a: SidebarSnapshot, b: SidebarSnapshot): boolean {
+  const vec = (x: string[], y: string[]) => x.length === y.length && x.every((v, i) => v === y[i])
+  const map = (x: Record<string, unknown>, y: Record<string, unknown>) => {
+    const kx = Object.keys(x)
+    const ky = Object.keys(y)
+    return kx.length === ky.length && kx.every((k) => x[k] === y[k])
+  }
+  return (
+    a.activeWorkspace === b.activeWorkspace &&
+    vec(a.projectOrder, b.projectOrder) &&
+    vec(a.pinnedSessionIds, b.pinnedSessionIds) &&
+    vec(a.archivedSessionIds, b.archivedSessionIds) &&
+    vec(a.archivedProjectPaths, b.archivedProjectPaths) &&
+    map(a.sessionNames, b.sessionNames) &&
+    map(a.handledFailures, b.handledFailures)
+  )
 }
 
 /** 整表是否与上一次一致：避免每 2 秒都过一次 IPC。 */
@@ -156,6 +220,8 @@ function sameIndex(a: RemoteTab[], b: RemoteTab[]): boolean {
       item.status === other.status &&
       item.mode === other.mode &&
       item.updatedAt === other.updatedAt &&
+      Boolean(item.pinned) === Boolean(other.pinned) &&
+      (item.runState ?? '') === (other.runState ?? '') &&
       (item.tags ?? []).join('\u0000') === (other.tags ?? []).join('\u0000')
     )
   })
@@ -189,8 +255,43 @@ function tagsOfProject(): (cwd: string) => string[] {
   }
 }
 
+/** 置顶查询：组内置顶账本在桌面 projects store 里，远程端只能问桌面要。 */
+function pinnedOfSession(): (sessionId: string) => boolean {
+  try {
+    const projects = useOmpProjectsStore()
+    return (sessionId) => projects.isSessionPinned(sessionId)
+  } catch {
+    // 预览模式 / pinia 未安装：没有置顶账本，按未置顶下发
+    return () => false
+  }
+}
+
+/** 侧栏账本：从桌面 store 读一份完整外观。失败（预览模式）时返回 undefined，不下发。 */
+function sidebarSnapshot(): SidebarSnapshot | undefined {
+  try {
+    const projects = useOmpProjectsStore()
+    const settings = useOmpSettingsStore()
+    return buildSidebarSnapshot({
+      activeWorkspace: settings.activeWorkspace ?? '',
+      projectOrder: projects.projectOrder ?? [],
+      pinnedSessionIds: Object.keys(projects.pinnedSessions ?? {}),
+      archivedSessionIds: projects.archivedSessions.map((entry) => entry.id),
+      archivedProjectPaths: Object.values(projects.projects)
+        .filter((meta) => meta.archivedAt)
+        .map((meta) => meta.path),
+      sessionNames: projects.sessionNames ?? {},
+      handledFailures: handledFailuresOf(),
+    })
+  } catch {
+    // 预览模式 / pinia 未安装：没有账本可推，远程端退回本地默认
+    return undefined
+  }
+}
+
 let timer: number | null = null
 let last: RemoteTab[] = []
+/** 上一轮推出的侧栏账本。与 `last` 一起判重：任一变化都要重推。 */
+let lastSidebar: SidebarSnapshot | undefined
 /** 会话文件索引缓存。`refresh:false` 时只读磁盘缓存，不必每轮都扫目录。 */
 let history: SessionMeta[] = []
 let historyAt = 0
@@ -226,10 +327,22 @@ export function startRemoteIndexPublisher(): () => void {
           history = await listSessions(HISTORY_LIMIT, historyAt === 0)
           historyAt = now
         }
-        const next = buildRemoteIndex(allSessions(), history, hiddenFilter(), tagsOfProject())
-        if (sameIndex(last, next)) return
+        const next = buildRemoteIndex(
+          allSessions(),
+          history,
+          hiddenFilter(),
+          tagsOfProject(),
+          pinnedOfSession(),
+        )
+        const sidebar = sidebarSnapshot()
+        // 账本单独判重：顺序/归档/置顶变了而条目没变时，仍要重推——
+        // 否则远程端列表不动，用户以为同步是坏的。
+        const tabsChanged = !sameIndex(last, next)
+        const sidebarChanged = !lastSidebar || !sidebar || !sameSidebar(lastSidebar, sidebar)
+        if (!tabsChanged && !sidebarChanged) return
         last = next
-        await remotePublishIndex(next)
+        lastSidebar = sidebar
+        await remotePublishIndex(next, sidebar)
         failures = 0
       } catch (error) {
         // 远程没开是常态，不该刷日志；只警告真正的异常，且要降频
@@ -252,6 +365,7 @@ export function stopRemoteIndexPublisher(): void {
     timer = null
   }
   last = []
+  lastSidebar = undefined
   history = []
   historyAt = 0
   failures = 0

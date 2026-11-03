@@ -104,6 +104,7 @@ export default {
     pickLocalImage: '本地图片',
     backgroundPicked: '背景图已设置',
     backgroundPickFailed: '背景图选择失败',
+    backgroundMigrateFailed: '背景图自愈失败：原图可能已移动或删除，请在设置中重新选择',
     backgroundTitle: '桌面背景',
     backgroundDesc_glow: '三个缓慢漂移的彩色光球铺在窗口底层，透过半透明玻璃面板产生模糊光晕层次（默认推荐）。',
     backgroundDesc_grid: '深色底 + 强调色细网格线与一束角落光，静态不动画，风格偏工程感。',
@@ -493,15 +494,19 @@ export default {
     projectTagsCreate: '新建「{name}」',
     projectTagsEmpty: '还没有可用标签，输入名称即可新建',
     projectTagsSaved: '已保存',
-    /* ---------- 启动时的异常会话提示（侧栏红点同源，替代原 toast） ---------- */
-    abnormalTitle: '检测到 {n} 个异常会话，是否继续运行？',
-    abnormalHint: '这些会话上次未正常结束。勾选的会话会逐个恢复，并各发送一条「继续」接着跑。',
+    /* ---------- 启动时的「打开哪个会话？」（异常会话继续 + 最近会话，同一弹窗） ---------- */
+    abnormalTitle: '打开哪个会话？',
+    abnormalHint: '上次未正常结束的会话置顶（默认全选，打开后会各发一条「继续」接着跑）；其余是最近的会话，打开即可、不会发送消息。',
     abnormalSelectAll: '全选',
     abnormalSelectNone: '全部取消',
     abnormalSelectedCount: '已选 {n} 个',
-    abnormalContinue: '继续',
+    abnormalContinue: '打开',
     /** 恢复后发给会话的首条消息（用户要求的「输入继续然后回车」） */
     abnormalContinuePrompt: '继续',
+    /** 设置 → 常规：启动弹窗总开关 */
+    startupPickerLabel: '启动时',
+    startupPickerToggle: '启动时询问打开哪个会话',
+    startupPickerHint: '开启后每次启动会列出最近会话与上次未正常结束的会话，让您挑要打开哪些；关闭则直接进入欢迎页。',
     tasks: '任务',
     paletteActions: '操作',
     paletteAll: '全部',
@@ -864,6 +869,9 @@ export default {
     askTimeoutCountdown: '将在 {time} 后按推荐项自动作答',
     askTimeoutCountdownUrgent: '即将按推荐项自动作答（{time}）',
     askTimeoutNoRecommended: '本题没有推荐项，已停下等你选择',
+    // 倒计时行内的「我自己选」：停掉本次提问的自动作答，并在原地换成一句说明
+    askTimeoutStopCountdown: '我自己选',
+    askTimeoutStopped: '已停止自动作答，等你选择',
     // 模型降级系统行（转录区）
     retryFallbackApplied: '模型降级：{from} → {to}',
     retryFallbackAppliedRole: '模型降级：{from} → {to}（{role}）',

@@ -47,9 +47,13 @@ function onCommand(item: MyDropdownItem): void {
 </script>
 
 <template>
+  <!-- 项目多时列表会高过窗口（实测 10+ 项目），底部项目与「新建项目」被窗口
+       裁掉。max-height 经 $attrs 透传到 ElDropdown 的内建 maxHeight，转成
+       el-scrollbar 的 wrap maxHeight，由 EP 滚动条承接（全局已样式化）。 -->
   <MyDropdown
     :items="menuItems"
     :placement="props.placement ?? 'bottom-start'"
+    max-height="min(60vh, 480px)"
     @command="onCommand"
   >
     <slot />

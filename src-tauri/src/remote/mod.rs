@@ -44,7 +44,8 @@ use crate::lock_util::lock;
 use crate::models_sync;
 use config::{CodeMode, RemoteConfig, RemoteConfigPublic};
 use protocol::{
-    DesktopToRelay, RelayToDesktop, RemoteLink, RemoteTab, SessionPackMeta, MAX_PAYLOAD_BYTES, PROTOCOL_VERSION,
+    DesktopToRelay, RelayToDesktop, RemoteLink, RemoteTab, SessionPackMeta, SidebarSnapshot,
+    MAX_PAYLOAD_BYTES, PROTOCOL_VERSION,
 };
 
 /// 验证码连续输错多少次即停远程。必须与 relay 的 `MAX_CODE_ATTEMPTS` 一致，
@@ -255,6 +256,9 @@ pub struct RemoteHub {
     client_version: Mutex<String>,
     phones: AtomicUsize,
     tabs: Mutex<Vec<RemoteTab>>,
+    /// 侧栏账本缓存。与 `tabs` 一起下发：重连时手机/浏览器拿到的是
+    /// 「最后一份完整外观」，而不是只有会话条目、顺序与归档全丢。
+    sidebar: Mutex<Option<SidebarSnapshot>>,
     message: Mutex<String>,
     /// 房间密钥到期时间（毫秒时间戳）。面板的倒计时读它。
     link_expires_at: Mutex<i64>,
@@ -356,6 +360,7 @@ impl RemoteHub {
             client_version: Mutex::new(String::new()),
             phones: AtomicUsize::new(0),
             tabs: Mutex::new(Vec::new()),
+            sidebar: Mutex::new(None),
             message: Mutex::new(String::new()),
             link_expires_at: Mutex::new(0),
             sink: Mutex::new(None),
@@ -583,9 +588,14 @@ impl RemoteHub {
     }
 
     /// 渲染层推送会话列表。手机据此渲染首页。
-    pub fn publish_index(&self, tabs: Vec<RemoteTab>) {
+    ///
+    /// `sidebar` 是侧栏外观账本（项目顺序 / 归档 / 置顶 / 改名 / 失败水位线）。
+    /// 远程端没有桌面那份 localStorage，缺了它列表顺序与可见性就与桌面不一致。
+    /// `None` = 桌面端还没推过（旧版本 / 远程刚开）：只发 tabs，远程端退回本地默认。
+    pub fn publish_index(&self, tabs: Vec<RemoteTab>, sidebar: Option<SidebarSnapshot>) {
         *lock(&self.tabs) = tabs.clone();
-        self.send(&DesktopToRelay::Index { tabs });
+        *lock(&self.sidebar) = sidebar.clone();
+        self.send(&DesktopToRelay::Index { tabs, sidebar });
         self.emit_status();
     }
 
@@ -1472,7 +1482,8 @@ impl RemoteHub {
                             self.emit_status();
                             // 补一份会话列表：手机刚连上时还没有
                             let tabs = lock(&self.tabs).clone();
-                            self.send(&DesktopToRelay::Index { tabs });
+                            let sidebar = lock(&self.sidebar).clone();
+                            self.send(&DesktopToRelay::Index { tabs, sidebar });
                             self.set_phase(RemotePhase::Active, "");
                         }
                         RelayToDesktop::Left { phone_id } => {
@@ -1692,8 +1703,10 @@ pub fn remote_refresh(hub: State<'_, std::sync::Arc<RemoteHub>>) -> RemoteSnapsh
 pub fn remote_publish_index(
     hub: State<'_, std::sync::Arc<RemoteHub>>,
     tabs: Vec<RemoteTab>,
+    // 侧栏账本。旧桌面端不带这个参数：Option 天然按缺失解析成 None。
+    sidebar: Option<SidebarSnapshot>,
 ) -> Result<(), String> {
-    hub.publish_index(tabs);
+    hub.publish_index(tabs, sidebar);
     Ok(())
 }
 
@@ -2091,7 +2104,10 @@ mod tests {
     #[test]
     fn only_content_frames_need_a_phone() {
         assert!(needs_phone(&DesktopToRelay::Data { tab: "t".into(), payload: "{}".into() }));
-        assert!(needs_phone(&DesktopToRelay::Index { tabs: Vec::new() }));
+        assert!(needs_phone(&DesktopToRelay::Index {
+            tabs: Vec::new(),
+            sidebar: None,
+        }));
 
         for frame in [
             DesktopToRelay::RoomDestroy,

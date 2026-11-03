@@ -1762,6 +1762,50 @@ export interface RemoteTab {
   updatedAt: number
   /** 项目标签（projects store 按 cwd 查得；空 = 未打标签，旧端互兼容） */
   tags?: string[]
+  /** 会话被置顶（projects store 的组内置顶）；缺省 = 未置顶 / 旧桌面端 */
+  pinned?: boolean
+  /**
+   * 侧栏右侧小点的运行结果：running / failed / done / stopped。
+   *
+   * 与 `status`（idle/running/error/stopped）分开而不是复用：`status` 被
+   * 手机聊天页的词条映射消费，语义是「这条会话此刻怎么样」；这里是侧栏
+   * 小点的**上一次回合结果**，由桌面 `visibleRunState` 算出（含「看过的
+   * 失败不再挂红」与持久化运行记录回落）。远程端自己算不出来——它没有
+   * 桌面那份注册表与运行记录账本。缺省空串 = 旧桌面端，远程端按 stopped 处理。
+   */
+  runState?: string
+}
+
+/**
+ * 侧栏外观账本：桌面 projects store 与 settings 里**决定列表顺序与可见性**的那部分。
+ *
+ * 远程端（手机/浏览器）跑的是 relay 域名下的另一份页面，这些账本在它那儿是空的：
+ * `projectOrder` 空 → 项目组按各组最新会话 mtime 排，与桌面拖出来的顺序不一致；
+ * `archivedSessionIds` 空 → 回收站里的会话照常显示；`pinnedSessionIds` 空 → 组内置顶
+ * 失效；`sessionNames` 空 → 桌面改过的会话名远程看不到；`activeWorkspace` 空 →
+ * 当前工作区置顶失效。所以桌面端把它随 index 帧一起推下来。
+ *
+ * 运行态不在这里：随每个 `RemoteTab.runState` 逐条下发。
+ * 折叠态、侧栏视图模式（项目/时间/标签）是本地瞬时偏好，刻意不同步。
+ */
+export interface SidebarSnapshot {
+  /** 当前工作区（侧栏第一个项目组置顶的依据） */
+  activeWorkspace: string
+  /** 项目组顺序（桌面拖出来的；未提及的项目在桌面侧按原相对顺序追加，远程端同样处理） */
+  projectOrder: string[]
+  /** 置顶的会话 id 集合（组内置顶） */
+  pinnedSessionIds: string[]
+  /** 已归档（回收站中）的会话 id 集合——远程侧栏要过滤掉 */
+  archivedSessionIds: string[]
+  /** 已归档项目的路径集合——远程侧栏要整组隐藏 */
+  archivedProjectPaths: string[]
+  /** 会话显示名覆盖（sessionId → 桌面改过的名字） */
+  sessionNames: Record<string, string>
+  /**
+   * 「已看过该会话失败」的水位线（sessionId → 时刻）：远程端据此撤掉红点，
+   * 与桌面「点进去看过就不提醒」同一口径。
+   */
+  handledFailures: Record<string, number>
 }
 
 export interface RemoteSnapshot {

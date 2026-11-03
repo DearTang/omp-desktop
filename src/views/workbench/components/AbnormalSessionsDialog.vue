@@ -1,13 +1,18 @@
 <script setup lang="ts">
 /**
- * 启动提示：上次未正常结束 / 失败的会话，让用户挑要接着跑的那几条。
+ * 启动提示：让用户挑这次要打开的会话。
+ *
+ * 两类条目合成一个列表：异常会话（上次未正常结束 / 失败，置顶并标注原因）与普通
+ * 最近会话（按最后活跃时间补足，`RECENT_SESSION_PICK_LIMIT` 个）。默认勾选规则：
+ * 有异常会话时只勾异常（全选）；没有异常会话时勾第一个（最新）。
  *
  * 纯展示 + 选择，**不负责**起会话——会话创建只有工作台一处（见 index.vue 的
- * createSession）。本组件只把选中的 id 抛给父级。
+ * createSession）。本组件只把选中的 id 抛给父级，由父级决定异常项要不要发「继续」。
  */
 import { computed, ref, watch } from 'vue'
 import { MyButton, MyCheckbox, MyDialog } from '@/components/MyUI'
 import { useLocale } from '@/composables/useLocale'
+import { relativeTimeKey } from '@/stores/modules/omp-tasks'
 
 export interface AbnormalSessionItem {
   id: string
@@ -18,6 +23,10 @@ export interface AbnormalSessionItem {
   reason: string
   /** HTTP 错误码，0 = 未识别 */
   code: number
+  /** true = 上次未正常结束的会话（打开后要发「继续」接着跑） */
+  abnormal: boolean
+  /** 最后活跃时间（秒级 epoch），普通条目行内展示相对时间 */
+  modified: number
 }
 
 const props = defineProps<{ items: AbnormalSessionItem[] }>()
@@ -26,13 +35,16 @@ const emit = defineEmits<{ continue: [ids: string[]] }>()
 
 const { t } = useLocale()
 
-/** 默认全选：用户点「继续」就是「都接着跑」，取消个别才需要动作 */
 const selected = ref(new Set<string>())
 
 watch(
   open,
   (value) => {
-    if (value) selected.value = new Set(props.items.map((item) => item.id))
+    if (!value) return
+    // 有异常会话时只默认勾选异常（全部）；没有异常会话时勾第一个（最新）。
+    // 用户点「打开」就是「都接着跑」，取消个别才需要动作。
+    const abnormal = props.items.filter((item) => item.abnormal)
+    selected.value = new Set(abnormal.length ? abnormal.map((item) => item.id) : props.items.slice(0, 1).map((item) => item.id))
   },
   { immediate: true },
 )
@@ -56,6 +68,13 @@ function reasonOf(item: AbnormalSessionItem): string {
   return item.code ? `${reason} · HTTP ${item.code}` : reason
 }
 
+/** 普通条目的第二行：相对时间（与侧栏同一口径，见 relativeTimeKey） */
+function timeOf(item: AbnormalSessionItem): string {
+  if (!item.modified) return ''
+  const { key, n } = relativeTimeKey(item.modified)
+  return t(key, { n })
+}
+
 function confirm(): void {
   emit('continue', props.items.filter((item) => selected.value.has(item.id)).map((item) => item.id))
 }
@@ -64,7 +83,7 @@ function confirm(): void {
 <template>
   <MyDialog
     :model-value="open"
-    :title="t('omp.abnormalTitle', { n: items.length })"
+    :title="t('omp.abnormalTitle')"
     width="min(600px, calc(100vw - 48px))"
     :dismissable="false"
     @update:model-value="open = $event"
@@ -101,7 +120,9 @@ function confirm(): void {
             <span class="abnormal-title" :title="item.title">{{ item.title }}</span>
             <span v-if="item.project" class="abnormal-project">{{ item.project }}</span>
           </div>
-          <p class="abnormal-reason" :title="reasonOf(item)">{{ reasonOf(item) }}</p>
+          <p class="abnormal-reason" :title="item.abnormal ? reasonOf(item) : timeOf(item)">
+            {{ item.abnormal ? reasonOf(item) : timeOf(item) }}
+          </p>
         </div>
       </li>
     </ul>

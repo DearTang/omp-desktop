@@ -27,12 +27,14 @@ use serde_json::Value;
 use super::extract::{as_number, timestamp_to_rfc3339};
 use super::{QuotaMetric, QuotaSnapshot, QuotaSource};
 
-/// 国内站（控制台 + API）
+/// 国内站（控制台 + API + 账号中心）
 const CN_CONSOLE: &str = "https://platform.stepfun.com";
 const CN_API: &str = "https://api.stepfun.com";
-/// 国际站（两处域名都换，控制台登录态与 API Key 在两个站不互通）
+const CN_PASSPORT: &str = "https://account.stepfun.com";
+/// 国际站（三处域名都换，控制台登录态与 API Key 在两个站不互通）
 const INTL_CONSOLE: &str = "https://platform.stepfun.ai";
 const INTL_API: &str = "https://api.stepfun.ai";
+const INTL_PASSPORT: &str = "https://account.stepfun.ai";
 
 /// 控制台请求超时（15s 与 MiniMax 网关同量级：失败也不该把面板挂住）
 const TIMEOUT_SEC: u64 = 15;
@@ -61,6 +63,8 @@ const OASIS_PLATFORM: &str = "web";
 struct StepEndpoints {
     console: String,
     api: String,
+    /// 账号中心（续期 `RefreshToken` 在这里，与控制台不同域）。
+    passport: String,
     /// 控制台客户端身份头 `oasis-appid`：国内 10300 / 国际 20700。
     /// 跟着站点走而不是全局常量——拿错值服务端回的是
     /// `oasis-token is embezzled`（说成"令牌被盗用"，实为 app 不匹配）。
@@ -68,10 +72,10 @@ struct StepEndpoints {
 }
 
 fn endpoints(source: &QuotaSource) -> StepEndpoints {
-    let (console, api, appid) = if source.international {
-        (INTL_CONSOLE, INTL_API, INTL_APPID)
+    let (console, api, passport, appid) = if source.international {
+        (INTL_CONSOLE, INTL_API, INTL_PASSPORT, INTL_APPID)
     } else {
-        (CN_CONSOLE, CN_API, CN_APPID)
+        (CN_CONSOLE, CN_API, CN_PASSPORT, CN_APPID)
     };
     // baseUrl 覆盖只对 API 域名生效（控制台域名不随供应商 baseUrl 漂移：
     // 登录抓取的 Cookie 只挂在控制站上，换了域名必然 401）
@@ -83,11 +87,17 @@ fn endpoints(source: &QuotaSource) -> StepEndpoints {
     // 开关时（两处各改一半的半错状态），控制台域名与 appid 必须跟着 API 域名走——
     // 拿国内 API 域名配国际控制台域名，登录态与余额必然一个都查不到。
     // baseUrl 为空时沿用开关选择的站点（那是用户唯一的站点表态）。
-    let (console, appid) = match console_from_api_host(&api) {
-        Some((host_console, host_appid)) => (host_console, host_appid),
-        None => (console.to_string(), appid),
+    let (console, appid, passport) = match console_from_api_host(&api) {
+        Some((host_console, host_appid)) => (
+            host_console,
+            host_appid,
+            // 账号中心与控制台同站：续期请求必须打在同一站的账号中心，
+            // 否则续出来的 token 不属于这个站的会话（两站不互通）。
+            if host_appid == INTL_APPID { INTL_PASSPORT } else { CN_PASSPORT }.to_string(),
+        ),
+        None => (console.to_string(), appid, passport.to_string()),
     };
-    StepEndpoints { console, api, appid }
+    StepEndpoints { console, api, passport, appid }
 }
 
 /// API 主机 → 同站（控制台域名, appid）。认不出（自建网关 / 中转）返回 None，
@@ -142,6 +152,140 @@ fn console_session(app: Option<&tauri::AppHandle>, profile: &str) -> Option<Cons
     Some(ConsoleSession { token, webid })
 }
 
+/* ---------- 会话续期 ---------- */
+
+/// 提前多久（秒）就续期。120 秒：小于一次查询的超时（15s）加上一次续期，
+/// 免得请求在途期间会话段正好到期；再大则每轮面板刷新都多打一次续期请求。
+const REFRESH_MARGIN_SEC: i64 = 120;
+
+/// 当前 unix 秒（服务端与 JWT `exp` 同一口径）。
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|span| span.as_secs() as i64)
+        .unwrap_or_default()
+}
+
+/// 这把会话要不要续期。
+///
+/// **判据是会话段的 `exp`，不是「上次查询失败过」**：服务端在会话段过期 21 秒
+/// 时就已拒绝（实测），等它报错再刷等于每次刷新周期都要先失败一次。
+/// 解不出 `exp`（非 JWT、字段缺失、形态变化）时返回 false——读不出来的东西不猜，
+/// 让下游按现有 401 文案提示重新登录。
+fn needs_refresh(token: &str, now_unix: i64) -> bool {
+    match crate::auth_capture::session_exp_unix(token) {
+        Some(exp) => exp <= now_unix + REFRESH_MARGIN_SEC,
+        None => false,
+    }
+}
+
+/// 续期响应 → 新的复合 token（`<access>...<refresh>`）。
+///
+/// 两半缺一即 None：只存一半的话，服务端会把整个串当单个 JWT 解析，
+/// 报 `token is malformed`（StepFun 的 `combinedToken` 用三个点分隔两段）。
+fn parse_refresh(body: &Value) -> Option<String> {
+    let access = body.get("accessToken")?.get("raw")?.as_str()?.trim();
+    let refresh = body.get("refreshToken")?.get("raw")?.as_str()?.trim();
+    if access.is_empty() || refresh.is_empty() {
+        return None;
+    }
+    Some(format!("{access}...{refresh}"))
+}
+
+/// 用当前会话换一把新的（**不需要密码**）。
+///
+/// StepFun 的 `Oasis-Token` 是 `access...refresh` 复合 token：会话段 30 分钟一换，
+/// 设备段 30 天。Web 端每 30 分钟主动续一次、收到 `TOKEN_EXPIRED` 再被动续一次，
+/// 所以浏览器里永远看着是登录态；我们只抓不续，于是每次登录只能用半小时
+/// （2026-11-03 实测：会话段已过期 3.5 小时的 token 调本接口仍返回 200 与新会话段）。
+///
+/// **设备段不续期**：刷新响应里的 refresh 段与请求时一致（`exp` 不滑动），
+/// 所以本接口消除的是「每 30 分钟重登」，消不掉「30 天」这个上限。
+async fn refresh_session(endpoints: &StepEndpoints, session: &ConsoleSession) -> Result<String, String> {
+    let url = format!("{}/passport/proto.api.passport.v1.PassportService/RefreshToken", endpoints.passport);
+    let request = with_console_headers(
+        crate::http::client()
+            .post(&url)
+            .timeout(Duration::from_secs(TIMEOUT_SEC)),
+        endpoints,
+        session,
+    )?
+    .body("{}");
+    let response = request
+        .send()
+        .await
+        .map_err(|error| format!("连接 StepFun 账号中心失败：{error}"))?;
+    let status = response.status();
+    let text = response
+        .text()
+        .await
+        .map_err(|error| format!("读取 StepFun 账号中心响应失败：{error}"))?;
+    if !status.is_success() {
+        return Err(format!("StepFun 会话续期失败：HTTP {status} {text}"));
+    }
+    let body: Value =
+        serde_json::from_str(&text).map_err(|error| format!("StepFun 续期响应不是合法 JSON：{error}"))?;
+    parse_refresh(&body).ok_or_else(|| "StepFun 续期响应里没有 accessToken / refreshToken".to_string())
+}
+
+/// 取出可直接用于查询的会话：过期则先续期，续期成果落盘。
+///
+/// **任何一步失败都退回原会话**，由下游按现有的 401 文案报「已失效，请重新登录」。
+/// 不静默吞掉失败：续期是让用户少登一次的手段，不是查询成功的前提；
+/// 把续期失败升级成查询失败会让「网络抖一下」变成「查不到额度」。
+///
+/// 新 token 过三道闸才落盘：
+/// 1. 非匿名（设备段满 30 天后服务端**不报错**，静默签发匿名 token）；
+/// 2. `oasis_id` 与旧的一致（同一道闸的账号维度：静默换号时 id 也变）；
+/// 3. 新会话段 `exp` 在未来（拿回来的就是过期会话，存了也白存）。
+async fn usable_console_session(
+    app: Option<&tauri::AppHandle>,
+    profile: &str,
+    endpoints: &StepEndpoints,
+) -> Option<ConsoleSession> {
+    let session = console_session(app, profile)?;
+    if !needs_refresh(&session.token, now_unix()) {
+        return Some(session);
+    }
+    let Some(app) = app else {
+        // 没有 AppHandle 就读不到凭据文件，也就无从落盘；能查仍查，别在这里失败
+        return Some(session);
+    };
+    let refreshed = match refresh_session(endpoints, &session).await {
+        Ok(token) => token,
+        Err(error) => {
+            log::warn!("[StepFun 续期] {profile} 续期失败，沿用原会话：{error}");
+            return Some(session);
+        }
+    };
+    if crate::auth_capture::is_anonymous_device_token(&refreshed) {
+        log::warn!("[StepFun 续期] {profile} 续期返回匿名令牌（设备段可能已过期），沿用原会话");
+        return Some(session);
+    }
+    match (
+        crate::auth_capture::token_oasis_id(&session.token),
+        crate::auth_capture::token_oasis_id(&refreshed),
+    ) {
+        (Some(old), Some(new)) if old != new => {
+            log::warn!("[StepFun 续期] {profile} 续期后账号发生变化（{old} → {new}），拒绝落盘");
+            return Some(session);
+        }
+        _ => {}
+    }
+    // 第三道闸：新会话段的 `exp` 明确在过去才拒（拿回来的就是过期会话，存了也白存）。
+    // 读不出 `exp` 时放行：此时账号与匿名两道闸已经过了（oasis_id 读得出说明
+    // payload 解开了），为一个缺字段的响应把好令牌丢掉更糟——下次查询若还不认
+    // 这把，`needs_refresh` 也只会当「读不出」而不刷，查询照旧能用。
+    if crate::auth_capture::session_exp_unix(&refreshed).is_some_and(|exp| exp <= now_unix()) {
+        log::warn!("[StepFun 续期] {profile} 续期返回的会话段已过期，沿用原会话");
+        return Some(session);
+    }
+    if let Err(error) = crate::auth_capture::save_captured_field(app, profile, "Oasis-Token", &refreshed) {
+        log::warn!("[StepFun 续期] {profile} 新会话落盘失败（本次查询仍用新会话）：{error}");
+    }
+    Some(ConsoleSession { token: refreshed, webid: session.webid })
+}
+
 /* ---------- 主入口 ---------- */
 
 /// 按配置分派查询通道。
@@ -168,7 +312,7 @@ pub async fn query_step(
     let mut console_error = String::new();
 
     if want_console {
-        match console_session(app, profile) {
+        match usable_console_session(app, profile, &endpoints).await {
             Some(session) => match query_plan(&endpoints, &session).await {
                 Ok((metrics, plan_name)) => {
                     snapshot.metrics.extend(metrics);
@@ -269,6 +413,30 @@ fn console_cookie(session: &ConsoleSession) -> Result<String, String> {
     })
 }
 
+/// 控制台 / 账号中心共用的那套身份头（Cookie + 三个 oasis 头）。
+///
+/// 抽出来是因为**续期与查询必须发同一套头**：两处各写一遍时，改了查询忘了改
+/// 续期，症状是「查询好好的、续期恒定 401」，而这种不一致在代码里看不出来。
+/// `connect-protocol-version` 参考实现带着，服务端不强制，但带着与 Web 端一致。
+fn with_console_headers(
+    builder: reqwest::RequestBuilder,
+    endpoints: &StepEndpoints,
+    session: &ConsoleSession,
+) -> Result<reqwest::RequestBuilder, String> {
+    let cookie = console_cookie(session)?;
+    let mut builder = builder
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .header("oasis-appid", endpoints.appid)
+        .header("oasis-platform", OASIS_PLATFORM)
+        .header("connect-protocol-version", "1")
+        .header("Cookie", cookie);
+    if !session.webid.trim().is_empty() {
+        builder = builder.header("oasis-webid", session.webid.trim());
+    }
+    Ok(builder)
+}
+
 /// 控制台 POST：统一头 + 空 JSON body。`status != 1` 一律按失败读。
 ///
 /// **两种失败必须分开说**（2026-11-02 实测）：
@@ -283,19 +451,14 @@ async fn post_console(
     method: &str,
 ) -> Result<Value, String> {
     let url = format!("{}/api/step.openapi.devcenter.Dashboard/{method}", endpoints.console);
-    let cookie = console_cookie(session)?;
-    let mut request = crate::http::client()
-        .post(&url)
-        .timeout(Duration::from_secs(TIMEOUT_SEC))
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json")
-        .header("oasis-appid", endpoints.appid)
-        .header("oasis-platform", OASIS_PLATFORM)
-        .header("Cookie", cookie)
-        .body("{}");
-    if !session.webid.trim().is_empty() {
-        request = request.header("oasis-webid", session.webid.trim());
-    }
+    let request = with_console_headers(
+        crate::http::client()
+            .post(&url)
+            .timeout(Duration::from_secs(TIMEOUT_SEC)),
+        endpoints,
+        session,
+    )?
+    .body("{}");
     let response = request
         .send()
         .await
@@ -553,6 +716,7 @@ fn parse_balance(body: &Value) -> Result<Vec<QuotaMetric>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
     use serde_json::json;
 
     fn coding_plan_body() -> Value {
@@ -822,5 +986,115 @@ mod tests {
             ..QuotaSource::default()
         };
         assert_eq!(endpoints(&intl).appid, "20700");
+    }
+
+    /// 续期请求打**同站**的账号中心：站点由 API 域名定夺（半错配置也要对齐），
+    /// 否则拿国内会话打国际账号中心，续出来的 token 不属于这个站的会话。
+    #[test]
+    fn passport_domain_follows_the_site() {
+        let cn = QuotaSource::default();
+        assert_eq!(endpoints(&cn).passport, CN_PASSPORT);
+
+        let intl = QuotaSource {
+            international: true,
+            ..QuotaSource::default()
+        };
+        assert_eq!(endpoints(&intl).passport, INTL_PASSPORT);
+
+        // 半错状态：国际开关 + 国内 API 域名 → 控制台、账号中心都跟国内走
+        let mixed = QuotaSource {
+            international: true,
+            base_url: "https://api.stepfun.com/".into(),
+            ..QuotaSource::default()
+        };
+        assert_eq!(endpoints(&mixed).passport, CN_PASSPORT);
+        assert_eq!(endpoints(&mixed).console, CN_CONSOLE);
+    }
+
+    /// 续期判据：会话段 `exp` 落在余量窗口内就该续。
+    /// **解不出 exp 时不能续**（返回 false）：非 JWT / 字段缺失意味着这不是
+    /// StepFun 会话，刷了也是白发一次请求，还会把别家供应商拖进这条链。
+    #[test]
+    fn needs_refresh_uses_the_access_exp_with_margin() {
+        let now = 1_793_700_000;
+        assert!(needs_refresh(&combined_token(now - 1), now), "已过期必须续");
+        assert!(needs_refresh(&combined_token(now + 60), now), "60 秒内到期也要续");
+        assert!(!needs_refresh(&combined_token(now + REFRESH_MARGIN_SEC + 1), now), "刚过余量不刷");
+        // 余量边界：等于余量即刷（请求在途期间正好到期）
+        assert!(needs_refresh(&combined_token(now + REFRESH_MARGIN_SEC), now));
+        // 读不出 exp 的形态一律不刷
+        assert!(!needs_refresh("not-a-jwt", now));
+        assert!(!needs_refresh("", now));
+        assert!(!needs_refresh("garbage...also-garbage", now));
+    }
+
+    /// 续期响应两半缺一即拒：只存一半的话服务端会把整串当单个 JWT 解析，
+    /// 报 `token is malformed`（StepFun 的复合 token 用三个点分隔两段）。
+    #[test]
+    fn parse_refresh_requires_both_halves() {
+        let access = "access-raw";
+        let refresh = "refresh-raw";
+        let body = json!({ "accessToken": { "raw": access }, "refreshToken": { "raw": refresh } });
+        assert_eq!(parse_refresh(&body).as_deref(), Some("access-raw...refresh-raw"));
+
+        // 空白值视作缺失
+        assert_eq!(parse_refresh(&json!({ "accessToken": { "raw": "  " }, "refreshToken": { "raw": refresh } })), None);
+        // 三种残缺
+        assert_eq!(parse_refresh(&json!({ "accessToken": { "raw": access } })), None);
+        assert_eq!(parse_refresh(&json!({ "refreshToken": { "raw": refresh } })), None);
+        assert_eq!(parse_refresh(&json!({})), None);
+        // 形状不对（raw 不是字符串）
+        assert_eq!(parse_refresh(&json!({ "accessToken": { "raw": 1 }, "refreshToken": { "raw": refresh } })), None);
+    }
+
+    /// 续期成果的换号闸门：设备段满 30 天后服务端**不报错**，静默签发匿名 token。
+    /// 只看 `activated` 拦不住「续期成功但换了人」，所以还要比 `oasis_id`。
+    #[test]
+    fn refreshed_token_must_stay_the_same_account() {
+        let same = combined_token_with_id(1_793_700_000, "414237658749448192");
+        let refreshed_same = combined_token_with_id(1_793_700_000, "414237658749448192");
+        assert_eq!(
+            crate::auth_capture::token_oasis_id(&same),
+            crate::auth_capture::token_oasis_id(&refreshed_same),
+            "同一账号续期后 id 不变，应放行"
+        );
+
+        let other = combined_token_with_id(1_793_700_000, "428823126932275200");
+        assert_ne!(
+            crate::auth_capture::token_oasis_id(&same),
+            crate::auth_capture::token_oasis_id(&other),
+            "静默换号必须被拒"
+        );
+    }
+
+    /// 第三道闸（新会话段必须活在未来）对「读不出 exp」放行：
+    /// 账号闸与匿名闸已经过了，为一个缺字段的响应把好令牌丢掉更糟。
+    /// 只有**明确在过去**才拒。
+    #[test]
+    fn refreshed_expiry_gate_rejects_only_what_it_can_read_as_expired() {
+        let now = 1_793_700_000;
+        // 明确在过去：拒
+        assert!(crate::auth_capture::session_exp_unix(&combined_token(now - 1)).is_some_and(|exp| exp <= now));
+        // 读不出 exp：这道闸不表态（交给账号闸与匿名闸）
+        assert!(
+            crate::auth_capture::session_exp_unix("garbage...also-garbage").is_none(),
+            "读不出 exp 时不得当成过期"
+        );
+    }
+
+    /// 复合 token 测试夹具：会话段 `exp` 可指定，设备段给一个远期值
+    /// （设备段不参与续期判据，见 `session_exp_unix` 的注释）。
+    fn combined_token(access_exp: i64) -> String {
+        combined_token_with_id(access_exp, "414237658749448192")
+    }
+
+    fn combined_token_with_id(access_exp: i64, oasis_id: &str) -> String {
+        let access = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!(
+            r#"{{"activated":true,"age":2,"exp":{access_exp},"oasis_id":{oasis_id}}}"#
+        ));
+        let refresh = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            r#"{"app_id":10300,"device_id":"790ca8c4","exp":1796270391,"oasis_id":414237658749448192,"platform":"web"}"#,
+        );
+        format!("h.{access}.s...h.{refresh}.s")
     }
 }

@@ -51,6 +51,7 @@ mod transcript_output;
 mod tray;
 mod usage;
 mod visibility;
+mod wallpaper;
 mod window_guard;
 mod windows_terminal;
 mod workflow;
@@ -314,6 +315,8 @@ pub fn run() {
                 apps::pick_directory,
                 apps::read_omp_blob,
                 apps::open_html_export,
+                // 本地图片设为背景：复制进应用自管目录，让 asset 协议 scope 覆盖它
+                wallpaper::import_wallpaper,
                 // 拖入的图片在 Tauri 下只有路径（HTML5 drop 被拦截），读成 base64 才能走多模态
                 image_files::read_image_file,
                 // 粘贴的文件只有剪贴板 CF_HDROP 里有路径（WebView2 的 File.path 恒为 null）

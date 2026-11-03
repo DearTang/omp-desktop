@@ -1,8 +1,9 @@
 /**
- * 启动异常会话弹窗：默认全选、全选/取消、确认时只回传勾选项。
+ * 启动「打开哪个会话？」弹窗：默认勾选规则、全选/取消、确认时只回传勾选项。
  *
- * 这几条是用户明确要求的交互契约（默认全选、支持全选与全部取消），
- * 只靠源码扫描证不了「勾选框真的跟着按钮变」。
+ * 这几条是用户明确要求的交互契约（有异常会话时只默认勾选异常、无异常时勾第一个、
+ * 支持全选与全部取消、异常会话打开后发「继续」而普通会话不发），只靠源码扫描
+ * 证不了「勾选框真的跟着按钮变」。
  *
  * MyDialog 默认 teleport 到 body，断言一律读 document.body，不能读 wrapper。
  */
@@ -13,19 +14,42 @@ import ElementPlus from 'element-plus'
 import { i18n } from '@/languages'
 import { setupMyUII18n } from 'myui'
 import AbnormalSessionsDialog from '@/views/workbench/components/AbnormalSessionsDialog.vue'
+import type { AbnormalSessionItem } from '@/views/workbench/components/AbnormalSessionsDialog.vue'
 
 setupMyUII18n(i18n)
 
-const ITEMS = [
-  { id: 's1', title: '会话一', project: 'proj', reason: 'HTTP 500', code: 500 },
-  { id: 's2', title: '会话二', project: 'proj', reason: '上次未正常结束', code: 0 },
+const NOW = Math.floor(Date.now() / 1000)
+
+function item(
+  id: string,
+  title: string,
+  abnormal: boolean,
+  extra: Partial<AbnormalSessionItem> = {},
+): AbnormalSessionItem {
+  return {
+    id,
+    title,
+    project: 'proj',
+    reason: abnormal ? 'HTTP 500' : '',
+    code: abnormal ? 500 : 0,
+    abnormal,
+    modified: NOW,
+    ...extra,
+  }
+}
+
+/** 异常 2 条 + 普通 1 条的混合列表（置顶序） */
+const MIXED_ITEMS = [
+  item('s1', '异常一', true),
+  item('s2', '异常二', true),
+  item('r1', '最近一', false, { modified: NOW - 60 }),
 ]
 
-function mountDialog() {
+function mountDialog(items: AbnormalSessionItem[]) {
   const pinia = createPinia()
   setActivePinia(pinia)
   return mount(AbnormalSessionsDialog, {
-    props: { modelValue: true, items: ITEMS },
+    props: { modelValue: true, items },
     global: { plugins: [i18n, ElementPlus, pinia] },
     attachTo: document.body,
   })
@@ -50,39 +74,59 @@ afterEach(() => {
   document.body.innerHTML = ''
 })
 
-describe('异常会话弹窗', () => {
-  it('打开时默认全选', async () => {
-    const wrapper = mountDialog()
+describe('启动「打开哪个会话？」弹窗', () => {
+  it('有异常会话时只默认勾选异常会话（普通会话不勾）', async () => {
+    const wrapper = mountDialog(MIXED_ITEMS)
     await flushPromises()
-    expect(itemCheckbox('会话一').checked).toBe(true)
-    expect(itemCheckbox('会话二').checked).toBe(true)
+    expect(itemCheckbox('异常一').checked).toBe(true)
+    expect(itemCheckbox('异常二').checked).toBe(true)
+    expect(itemCheckbox('最近一').checked).toBe(false)
     expect(document.body.textContent ?? '').toContain('已选 2 个')
     wrapper.unmount()
   })
 
+  it('没有异常会话时默认勾选第一个（最新）会话', async () => {
+    const wrapper = mountDialog([item('r2', '最近二', false), item('r1', '最近一', false)])
+    await flushPromises()
+    expect(itemCheckbox('最近二').checked).toBe(true)
+    expect(itemCheckbox('最近一').checked).toBe(false)
+    expect(document.body.textContent ?? '').toContain('已选 1 个')
+    wrapper.unmount()
+  })
+
   it('全部取消后确认按钮禁用', async () => {
-    const wrapper = mountDialog()
+    const wrapper = mountDialog(MIXED_ITEMS)
     await flushPromises()
     buttonOf('全部取消').click()
     await wrapper.vm.$nextTick()
-    expect(itemCheckbox('会话一').checked).toBe(false)
+    expect(itemCheckbox('异常一').checked).toBe(false)
     expect(document.body.textContent ?? '').toContain('已选 0 个')
-    expect(buttonOf('继续').disabled).toBe(true)
+    expect(buttonOf('打开').disabled).toBe(true)
     wrapper.unmount()
   })
 
   it('取消部分勾选后只回传剩下的会话', async () => {
-    const wrapper = mountDialog()
+    const wrapper = mountDialog(MIXED_ITEMS)
     await flushPromises()
-    itemCheckbox('会话二').click()
+    itemCheckbox('异常二').click()
     await wrapper.vm.$nextTick()
-    buttonOf('继续').click()
+    buttonOf('打开').click()
     expect(wrapper.emitted('continue')).toEqual([[['s1']]])
     wrapper.unmount()
   })
 
+  it('普通会话也能勾上并回传', async () => {
+    const wrapper = mountDialog(MIXED_ITEMS)
+    await flushPromises()
+    itemCheckbox('最近一').click()
+    await wrapper.vm.$nextTick()
+    buttonOf('打开').click()
+    expect(wrapper.emitted('continue')).toEqual([[['s1', 's2', 'r1']]])
+    wrapper.unmount()
+  })
+
   it('失败原因带 HTTP 码时一并展示', async () => {
-    const wrapper = mountDialog()
+    const wrapper = mountDialog(MIXED_ITEMS)
     await flushPromises()
     expect(document.body.textContent ?? '').toContain('HTTP 500')
     wrapper.unmount()

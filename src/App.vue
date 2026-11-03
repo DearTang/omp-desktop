@@ -11,6 +11,7 @@ import { installShortcuts, registerShortcutHandler } from '@/composables/useShor
 import { useFontSizeShortcuts } from '@/composables/useFontSizeShortcuts'
 import { getMenuI18nKey } from '@/languages/menu'
 import { setOverlayLabels } from '@/components/MyUI/overlay-labels'
+import { toast } from '@/components/MyUI'
 import { proseThemeById, proseThemeWithCustom, PROSE_THEME_SYSTEM } from '@/config/proseThemes'
 import WindowControls from '@/components/WindowControls/index.vue'
 
@@ -185,6 +186,33 @@ async function applyProseTheme(id: string): Promise<void> {
 
 const unregisterFontShortcuts: Array<() => void> = []
 
+/**
+ * 启动自愈：旧版本把用户原图的 asset URL 直接存进 store，而 scope 不覆盖那些路径，
+ * 每次启动都被 Rust 侧 403（用户看到「生效了、重启就失效」）。这里把 URL 解回
+ * 本机路径后重新导入自管目录，让壁纸无需手动重选就能回来。
+ *
+ * 只处理 asset 协议的本地路径：http(s) 与 data: 是用户自己填的外链/内联图，
+ * 与本 bug 无关，原样留着。失败（原图已删/被移）只提示，不清用户设置——
+ * 清了反而连「换一张」的入口都找不到。
+ */
+async function healWallpaperOnStartup(): Promise<void> {
+  // 只在主窗口跑：辅助窗口（悬浮球 / 桌宠 / 面板）被 window_guard 挡在
+  // import_wallpaper 之外，且它们没有设置 UI，重选入口不在那里
+  if (auxWindow) return
+  if (backgroundMode.value !== 'image') return
+  const raw = backgroundImage.value.trim()
+  if (!raw || !/^https?:\/\/asset\.localhost\//i.test(raw)) return
+  try {
+    const { importWallpaper } = await import('@/api/omp/commands')
+    const localPath = decodeURIComponent(new URL(raw).pathname.replace(/^\//, ''))
+    const stored = await importWallpaper(localPath)
+    const { convertFileSrc } = await import('@tauri-apps/api/core')
+    globalStore.backgroundImage = convertFileSrc(stored)
+  } catch {
+    toast(t('settings.backgroundMigrateFailed'), { type: 'warning' })
+  }
+}
+
 onMounted(() => {
   applyTheme(isDark.value)
   applyBackground()
@@ -192,6 +220,8 @@ onMounted(() => {
   applyMarketColorPreference(cnMarketColor.value)
   applyMotionPreference(motionEnabled.value)
   void applyProseTheme(proseTheme.value)
+  // 启动自愈：异步不阻塞首帧，导入完成后写回 store 即触发 applyBackground
+  void healWallpaperOnStartup()
   // 辅助窗口（悬浮球 / 桌宠）没有壳层与终端，不装全局快捷键
   if (!auxWindow) {
     const fontSize = useFontSizeShortcuts()

@@ -6,7 +6,7 @@
  * 所以把它抽成纯函数并在这里钉住。
  */
 import { describe, expect, it } from 'vitest'
-import { buildRemoteIndex } from '@/services/omp/remote-index'
+import { buildRemoteIndex, buildSidebarSnapshot } from '@/services/omp/remote-index'
 import type { SessionMeta } from '@/api/omp/types'
 import type { OmpSession } from '@/services/omp/rpc-client'
 
@@ -114,5 +114,54 @@ describe('会话列表合并', () => {
       expect(Number.isInteger(tab.updatedAt)).toBe(true)
     }
     expect(tabs[1]!.createdAt).toBe(1_792_305_308_896)
+  })
+})
+
+describe('置顶下发', () => {
+  it('置顶账本按侧栏行 id 命中：运行中与会话文件两条路都查得到', () => {
+    const tabs = buildRemoteIndex(
+      [live({ tabId: 'wb-1', sessionId: 'sess-1' })],
+      [meta({ id: 'sess-9' })],
+      () => false,
+      () => [],
+      (id) => id === 'sess-1' || id === 'sess-9',
+    )
+    expect(tabs.map((tab) => tab.pinned)).toEqual([true, true])
+  })
+
+  it('没置顶的会话 pinned = false（Rust 侧 skip_serializing_if，不占字节）', () => {
+    const tabs = buildRemoteIndex([live({ tabId: 'wb-1', sessionId: 'sess-1' })], [])
+    expect(tabs[0]!.pinned).toBe(false)
+  })
+})
+
+describe('侧栏账本快照', () => {
+  const full = {
+    activeWorkspace: 'F:/work/omp',
+    projectOrder: ['F:/work/omp', 'F:/work/pet'],
+    pinnedSessionIds: ['sess-1'],
+    archivedSessionIds: ['sess-3', 'sess-9'],
+    archivedProjectPaths: ['F:/work/old'],
+    sessionNames: { 'sess-1': 'MySQL 连接频繁失效' },
+    handledFailures: { 'sess-3': 1_700_000_000_000 },
+  }
+
+  it('整份透传：远程端侧栏的排序/归档/置顶/改名全靠它', () => {
+    expect(buildSidebarSnapshot(full)).toEqual(full)
+  })
+
+  it('缺字段不炸：逐项回落空值，远程端按「没有这条账本」处理', () => {
+    const snapshot = buildSidebarSnapshot({
+      activeWorkspace: '',
+      projectOrder: [],
+      pinnedSessionIds: [],
+      archivedSessionIds: [],
+      archivedProjectPaths: [],
+      sessionNames: {},
+      handledFailures: {},
+    })
+    expect(snapshot.projectOrder).toEqual([])
+    expect(snapshot.sessionNames).toEqual({})
+    expect(snapshot.handledFailures).toEqual({})
   })
 })

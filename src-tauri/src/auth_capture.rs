@@ -78,6 +78,20 @@ pub struct CapturedCredential {
     pub extras: BTreeMap<String, String>,
 }
 
+/// JWT 的第二段（payload）→ JSON。解不出返回 None。
+///
+/// **无签名校验**：调用方都只读 payload 做形态判断（是否匿名、是否过期、
+/// 是否同一账号），不验证真伪——验证是服务端的事。
+/// 同时吃 URL-safe 与标准 base64：有的 JWT 用带 `+` `/` 与填充的形式。
+fn jwt_payload(segment: &str) -> Option<Value> {
+    let payload_part = segment.trim().split('.').nth(1)?;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_part)
+        .ok()
+        .or_else(|| base64::engine::general_purpose::STANDARD.decode(payload_part).ok())?;
+    serde_json::from_str::<Value>(&String::from_utf8(decoded).ok()?).ok()
+}
+
 /// 这个令牌是不是「匿名设备令牌」（登录前 `RegisterDevice` 颁发的那个）。
 ///
 /// **为什么必须拦**：StepFun 控制台前端一初始化就调 `RegisterDevice`，Cookie 罐里
@@ -90,32 +104,54 @@ pub struct CapturedCredential {
 ///
 /// **判据要松**：只在**能确定解出** `activated:false` 时才拒。解不出（非 JWT、
 /// 字段缺失、格式变化）一律放行——宁可偶尔抓错，也不能把正常凭据拦在门外。
-/// 无签名校验：这里只读 payload 做形态判断，不验证真伪，验证是服务端的事。
 pub fn is_anonymous_device_token(token: &str) -> bool {
-    for half in token.split("...") {
-        let parts: Vec<&str> = half.trim().split('.').collect();
-        if parts.len() < 2 {
-            continue;
-        }
-        let Some(decoded) = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(parts[1])
-            .ok()
-            .or_else(|| {
-                // 有的 JWT 用标准 base64（带 + / 与填充）
-                base64::engine::general_purpose::STANDARD.decode(parts[1]).ok()
-            })
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-        else {
-            continue;
-        };
-        let Ok(payload) = serde_json::from_str::<Value>(&decoded) else {
-            continue;
-        };
-        if payload.get("activated").and_then(Value::as_bool) == Some(false) {
-            return true;
-        }
+    token
+        .split("...")
+        .filter_map(jwt_payload)
+        .any(|payload| payload.get("activated").and_then(Value::as_bool) == Some(false))
+}
+
+/// 会话段（第一个 `...` 半段）的 `exp`，unix 秒。解不出返回 None。
+///
+/// **只取第一段**：StepFun 的 `Oasis-Token` 是 `access...refresh` 复合 token，
+/// 服务端认的是会话段，设备段有 30 天寿命、永远新鲜，看它会把「早该续期的会话」
+/// 判成「还能用」。单段 JWT 只有一段，`nth(0)` 自然落在它身上。
+pub(crate) fn session_exp_unix(token: &str) -> Option<i64> {
+    let payload = jwt_payload(token.split("...").next()?)?;
+    payload
+        .get("exp")
+        .and_then(Value::as_i64)
+        .or_else(|| payload.get("exp").and_then(Value::as_str).and_then(|raw| raw.trim().parse().ok()))
+}
+
+/// 会话段的 `oasis_id`（账号标识）。JSON 里可能是数字或字符串，两种都认。
+///
+/// 用途是续期后比对「换出来的还是不是同一个账号」：设备段满 30 天失效后，
+/// 服务端不报错，而是**静默签发一把匿名 token**（`activated:false`、
+/// `oasis_id` 也变），只看 `activated` 拦不住这种「续期成功但换了人」。
+pub(crate) fn token_oasis_id(token: &str) -> Option<String> {
+    let payload = jwt_payload(token.split("...").next()?)?;
+    match payload.get("oasis_id")? {
+        Value::String(value) => Some(value.trim().to_string()).filter(|value| !value.is_empty()),
+        Value::Number(value) => Some(value.to_string()),
+        _ => None,
     }
-    false
+}
+
+/// 这把登录态是不是**会话段已过期**。
+///
+/// **只认 `...` 复合形态**：这是 StepFun `combinedToken`（`access...refresh`）的形状。
+/// 单段 JWT 与非 JWT 一律返回 false——判据从松：读不出 exp 的东西不该被当成过期，
+/// 否则将来换个供应商存了个别的形态就被误拦在门外。
+/// 同理设备段过期不算：`session_exp_unix` 只看会话段，会话段活着就能续。
+pub fn is_expired_session_token(token: &str, now_unix: i64) -> bool {
+    if !token.contains("...") {
+        return false;
+    }
+    match session_exp_unix(token) {
+        Some(exp) => exp <= now_unix,
+        None => false,
+    }
 }
 
 fn profiles_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
@@ -836,8 +872,16 @@ fn read_cookie_jar(
 
 /// 落盘 + 广播捕获成功（候选来源与数量全部留痕）。
 ///
-/// 返回**是否真的落盘**。匿名设备令牌会被拒（见 `is_anonymous_device_token`）：
-/// 那时返回 false，调用方必须继续轮询而不是关窗——用户还没登录完。
+/// 返回**是否真的落盘**。两类凭据会被拒，那时返回 false，调用方必须继续轮询
+/// 而不是关窗——用户还没登录完，或者罐里那份根本不是你刚完成的登录：
+/// - 匿名设备令牌（见 `is_anonymous_device_token`）；
+/// - 会话段已过期的旧登录态（见 `is_expired_session_token`）。
+///
+/// **过期闸门为什么必须有**（2026-11-03 实测）：WebView2 的 Cookie 罐跨窗口、
+/// 跨重启保留。用户点「登录抓取」想重新登录，轮询第一发就命中上次那把已过期的
+/// `Oasis-Token`（StepFun 会话段寿命 30 分钟），1 秒内落盘并自动关窗——
+/// 用户连登录按钮都没点到，存进去的还是死会话，于是「登录成功却始终查不到额度」。
+/// 窗口保持打开，等真实的新会话落进罐里。
 ///
 /// 判据覆盖 extras：StepFun 的主 token 是 `Oasis-Webid`（40 位 hex，本身不是
 /// JWT），真正参与鉴权的 `Oasis-Token` 挂在 extras 里，只查主 token 会漏放。
@@ -858,6 +902,24 @@ fn finish_capture(app: &tauri::AppHandle, provider_id: &str, candidates: &[Captu
     if anonymous {
         log::info!(
             "[登录抓取] {} 抓到的是匿名设备令牌（尚未登录），继续等待真实会话",
+            provider_id
+        );
+        return false;
+    }
+    // 罐里那份是上次登录留下的旧会话（会话段已过期）。落盘会覆盖掉用户可能
+    // 刚完成的登录，或者把一份死会话原样存回去——两种都让「重新登录」白做。
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|span| span.as_secs() as i64)
+        .unwrap_or_default();
+    let expired = is_expired_session_token(&chosen.token, now_unix)
+        || chosen
+            .extras
+            .values()
+            .any(|value| is_expired_session_token(value, now_unix));
+    if expired {
+        log::info!(
+            "[登录抓取] {} 罐里是会话段已过期的旧登录态，不落盘也不关窗，继续等待有效会话",
             provider_id
         );
         return false;
@@ -893,6 +955,84 @@ use crate::account_tokens::credential_key;
 
 /// 按字段名取已捕获的凭据明文（转发到读取层，旧调用点不变）
 pub use crate::account_tokens::read_captured_credential;
+
+/// 读取整份凭据文件（分 provider）。文件缺失 = 空表。
+///
+/// 写路径共用一个入口：两处各自 `read_to_string` + `from_str` 时，错误处理
+/// （缺文件算空还是算错）迟早各写一半，症状是「有时保存失败、有时正常」。
+fn load_all_credentials(path: &std::path::Path) -> Result<BTreeMap<String, Value>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) if text.trim().is_empty() => Ok(BTreeMap::new()),
+        Ok(text) => serde_json::from_str(&text).map_err(|error| format!("解析凭据文件失败：{error}")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) => Err(format!("读取凭据文件失败：{error}")),
+    }
+}
+
+/// 只更新某供应商档案下的**一个字段**，其余字段原样保留。
+///
+/// 用途：StepFun 会话段 30 分钟到期后的续期（`quota/step.rs` 的 `refresh_session`）。
+/// 整条重写会把 `Oasis-Webid` 之类同批抓到的字段抹掉，下次查询又缺一件凭据。
+pub fn save_captured_field(
+    app: &tauri::AppHandle,
+    provider_id: &str,
+    key: &str,
+    value: &str,
+) -> Result<(), String> {
+    let path = crate::account_tokens::tokens_path(app)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| format!("创建配置目录失败：{error}"))?;
+    }
+    write_credential_field(&path, provider_id, key, value)
+}
+
+/// `save_captured_field` 的纯实现（吃路径，不碰 `AppHandle`）。
+///
+/// 拆开是为了能离线单测：凭据文件的字段合并规则（改哪一把、保哪几把）
+/// 是这次修复的核心逻辑，不该靠「跑一次看看」验证。
+///
+/// 字段定位：先在 `extras` 里按名改；若 entry 自身 `source` 的字段名正是该 key
+/// （主 token 就是它，如 `cookiejar:Oasis-Token`），`token` 也要跟着改——
+/// 读取层（`account_tokens::read_captured_credential`）是「先查 extras、再退回主
+/// token」，只改一边会让新旧两份同时可读，读哪份取决于字段顺序。
+///
+/// **不动 `capturedAt`**：那是真实登录时刻，续期只是同一会话的延续。界面上
+/// 看到的「登录于 …」应当继续指向用户真正登录的那一刻。
+fn write_credential_field(
+    path: &std::path::Path,
+    provider_id: &str,
+    key: &str,
+    value: &str,
+) -> Result<(), String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(format!("拒绝写入空的凭据字段 {key}"));
+    }
+    let mut all = load_all_credentials(path)?;
+    let entry = all
+        .entry(provider_id.to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    let Some(entry) = entry.as_object_mut() else {
+        return Err(format!("凭据档案 {provider_id} 不是对象，无法更新字段 {key}"));
+    };
+    let source_is_key = entry
+        .get("source")
+        .and_then(Value::as_str)
+        .and_then(credential_key)
+        .is_some_and(|field| field == key);
+    let extras = entry
+        .entry("extras".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if let Some(extras) = extras.as_object_mut() {
+        extras.insert(key.to_string(), Value::String(value.to_string()));
+    }
+    if source_is_key {
+        entry.insert("token".to_string(), Value::String(value.to_string()));
+    }
+    let text = serde_json::to_string_pretty(&all).map_err(|error| format!("序列化凭据失败：{error}"))?;
+    // 凭据文件：落盘后收紧权限（见 atomic_write_credential 的说明）
+    crate::file_storage::atomic_write_credential(path, text.as_bytes())
+}
 
 /// 窗口标签净化：只保留字母数字与 - _，避免 provider id 里的非法字符
 fn sanitize_label(provider_id: &str) -> String {
@@ -935,11 +1075,7 @@ fn save_credential(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| format!("创建配置目录失败：{error}"))?;
     }
-    let mut all: BTreeMap<String, Value> = match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).map_err(|error| format!("解析凭据文件失败：{error}"))?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-        Err(error) => return Err(format!("读取凭据文件失败：{error}")),
-    };
+    let mut all = load_all_credentials(&path)?;
     all.insert(provider_id.to_string(), serde_json::to_value(credential).unwrap_or_default());
     let text =
         serde_json::to_string_pretty(&all).map_err(|error| format!("序列化凭据失败：{error}"))?;
@@ -1304,5 +1440,128 @@ mod tests {
                 .map(|item| item.login_url.as_str()),
             Some("https://platform.stepfun.com/plan-usage")
         );
+    }
+
+    /// StepFun `combinedToken` 的两个半段（真实形态，来自 2026-11-03 抓包）：
+    /// 会话段 30 分钟、设备段 30 天。两个判定函数都要看**会话段**——
+    /// 看设备段的话，「早该续期的会话」会被判成「还能用」。
+    fn stepfun_combined_token(access_exp: i64, refresh_exp: i64) -> String {
+        let access = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            format!(r#"{{"activated":true,"age":2,"exp":{access_exp},"oasis_id":414237658749448192}}"#),
+        );
+        let refresh = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            format!(
+                r#"{{"app_id":10300,"device_id":"790ca8c4","exp":{refresh_exp},"oasis_id":414237658749448192,"platform":"web"}}"#
+            ),
+        );
+        format!("h.{access}.s...h.{refresh}.s")
+    }
+
+    #[test]
+    fn session_exp_and_oasis_id_read_the_access_half_only() {
+        let token = stepfun_combined_token(1_793_680_191, 1_796_270_391);
+        assert_eq!(session_exp_unix(&token), Some(1_793_680_191));
+        assert_eq!(token_oasis_id(&token).as_deref(), Some("414237658749448192"));
+
+        // 设备段换个 exp 不该影响会话段读数（两个半段都带 exp，容易读错）
+        let other = stepfun_combined_token(1_793_680_191, 1);
+        assert_eq!(session_exp_unix(&other), Some(1_793_680_191));
+    }
+
+    /// 判据要松：读不出 exp 的形态一律「未过期」，不猜。
+    /// 单段 JWT 没有 `...` 复合形态，也不算（那是别的供应商的形状）。
+    #[test]
+    fn expired_judgement_only_trusts_the_compound_shape() {
+        let now = 1_793_700_000;
+        assert!(is_expired_session_token(&stepfun_combined_token(now - 1, now + 86_400), now));
+        assert!(!is_expired_session_token(&stepfun_combined_token(now + 60, now + 86_400), now));
+        // 设备段已过期但会话段有效：会话段说了算（设备段失效靠 oasis_id 换号那道闸）
+        assert!(!is_expired_session_token(&stepfun_combined_token(now + 60, now - 1), now));
+
+        let single = "h.eyJleHAiOjE3OTM2ODAxOTF9.s";
+        assert!(!is_expired_session_token(single, now), "单段 JWT 不按复合形态判");
+        assert!(!is_expired_session_token("not-a-jwt", now));
+        assert!(!is_expired_session_token("", now));
+        // 复合形态但第一段不是 JWT：解不出 exp，放行
+        assert!(!is_expired_session_token("garbage...also-garbage", now));
+    }
+
+    /// 会话段 `exp` 解不出时不能当成「需要续期」：续期接口对非 StepFun 档案
+    /// 没有意义，而查询侧拿它当闸门会把别家供应商也拖去刷新。
+    #[test]
+    fn oasis_id_accepts_string_and_number_forms() {
+        let numeric = "h.eyJvYXNpc19pZCI6NDE0MjM3NjU4NzQ5NDQ4MTkyfQ.s";
+        assert_eq!(token_oasis_id(numeric).as_deref(), Some("414237658749448192"));
+        let stringy = "h.eyJvYXNpc19pZCI6ImFiYy0xMjMifQ.s";
+        assert_eq!(token_oasis_id(stringy).as_deref(), Some("abc-123"));
+        assert_eq!(token_oasis_id("h.eyJ9.s"), None);
+        assert_eq!(token_oasis_id("not-a-jwt"), None);
+    }
+
+    /// `write_credential_field` 只改指定字段：StepFun 续期只换 `Oasis-Token`，
+    /// 同批抓到的 `Oasis-Webid`、登录时刻、别家档案必须原样留下
+    /// （整条重写会把它们抹掉，下次查询又缺一件凭据）。
+    #[test]
+    fn credential_field_update_keeps_everything_else() {
+        let dir = std::env::temp_dir().join(format!("ompdesktop-capture-test-{}", uuid_like()));
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let path = dir.join("account-tokens.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "stepfun": {
+                    "token": "old-webid",
+                    "source": "cookiejar:Oasis-Webid",
+                    "capturedAt": "2026-11-03T07:39:25.841Z",
+                    "extras": { "Oasis-Token": "old-access...old-refresh", "Oasis-Webid": "old-webid" }
+                },
+                "minimax": { "token": "keep-me", "source": "cookiejar:_token", "extras": {} }
+            }))
+            .expect("序列化初始凭据"),
+        )
+        .expect("写初始凭据");
+
+        write_credential_field(&path, "stepfun", "Oasis-Token", " new-access...new-refresh ")
+            .expect("更新 Oasis-Token 应成功");
+
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("读回")).expect("解析凭据");
+        let step = saved.get("stepfun").expect("stepfun 档案应在");
+        // 目标字段更新（顺带去掉了首尾空白）
+        assert_eq!(step["extras"]["Oasis-Token"], "new-access...new-refresh");
+        // 其余字段原样
+        assert_eq!(step["extras"]["Oasis-Webid"], "old-webid", "同批抓到的字段不被抹掉");
+        assert_eq!(step["token"], "old-webid", "主 token 不是目标字段时不改");
+        assert_eq!(step["capturedAt"], "2026-11-03T07:39:25.841Z", "登录时刻不随续期改写");
+        assert_eq!(saved["minimax"]["token"], "keep-me", "别家档案不被碰");
+
+        // 目标字段正是主 token 自身（source 的字段名命中）时，token 跟着改：
+        // 读取层先查 extras 再退回主 token，只改一边会让新旧两份都可读
+        write_credential_field(&path, "stepfun", "Oasis-Webid", "new-webid").expect("更新主 token 字段应成功");
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("读回")).expect("解析凭据");
+        assert_eq!(saved["stepfun"]["token"], "new-webid");
+        assert_eq!(saved["stepfun"]["extras"]["Oasis-Webid"], "new-webid");
+        assert_eq!(
+            saved["stepfun"]["extras"]["Oasis-Token"], "new-access...new-refresh",
+            "改另一把时上一把的续期成果不能丢"
+        );
+
+        // 空值拒绝写入：续期失败时不能把字段清成空串，读取层会拿到空凭据
+        assert!(write_credential_field(&path, "stepfun", "Oasis-Token", "   ").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 临时文件名唯一（同一进程内多次调用不互相覆盖）
+    fn uuid_like() -> String {
+        format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|span| span.as_nanos())
+                .unwrap_or_default()
+        )
     }
 }

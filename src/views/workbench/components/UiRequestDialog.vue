@@ -278,6 +278,8 @@ function resetAskDrafts(): void {
   askDrafts.value = drafts
   askPage.value = 0
   askHighlight.value = 0
+  // 新 ask = 新的一轮：上一张提问的「我自己选」意图不延续
+  askTimerStopped.value = false
   startAskTimer()
 }
 
@@ -411,6 +413,16 @@ const askRemainingMs = ref<number | null>(null)
 let askTimer: number | null = null
 
 /**
+ * 用户已主动终止本次倒计时（点了倒计时行里的「我自己选」）。
+ *
+ * 必须挡住 startAskTimer 的每一条入口：停表后用户若改选回推荐项，
+ * `[askDrafts, askPage]` 的 watch 会补一次起表，倒计时又回来了——那等于把
+ * 用户「不用推荐项替我提交」的明确意图撤销掉。新 ask 请求进来时由
+ * resetAskDrafts 清零（新提问是新的一轮）。
+ */
+const askTimerStopped = ref(false)
+
+/**
  * 本次 ask 是否已经因为超时提交过。
  *
  * 用来把「从没起过表」和「起过又停了」区分开：归零后 askRemainingMs 回到 null，
@@ -447,12 +459,26 @@ const askCountdownUrgent = computed(() => (askRemainingMs.value ?? 0) <= 30_000)
  */
 const askTimeoutBlocked = computed(() => {
   if (askAutoAnswered.value) return false
+  // 用户主动点了「我自己选」：换成另一句说明，不能复用「没有推荐项」那句——
+  // 本题明明有推荐项，那句话会给出错误原因。
+  if (askTimerStopped.value) return false
   if (request.value?.kind !== 'ask' || askRemainingMs.value !== null) return false
   if (!askTimeoutSettings().enabled) return false
   const questions = request.value?.questions ?? []
   return questions.some(
     (question) => question.recommended === undefined || question.options[question.recommended] === undefined,
   )
+})
+
+/**
+ * 用户主动停表后的说明行（「已停，等你选」）。与上面的「没有推荐项」互斥，
+ * 一次只显示一种「为什么没有倒计时」。
+ */
+const askTimeoutStoppedText = computed(() => {
+  if (!askTimerStopped.value) return false
+  if (request.value?.kind !== 'ask') return false
+  // 已自动提交过就不再显示：答案都发出去了，还叫用户选是错的
+  return !askAutoAnswered.value
 })
 
 /** 键盘高亮的选项下标（与「已选中」是两件事，见 onAskKeydown） */
@@ -505,6 +531,19 @@ function stopAskTimer(): void {
 }
 
 /**
+ * 用户点了倒计时行里的「我自己选」：本次 ask 停表，之后不再自动提交。
+ *
+ * 与 stopAskTimer 的区别只有一个 `askTimerStopped` 标记：它让「改选回推荐项」
+ * （watch 会补起表）与「设置页改了开关/时长」（watch 会重起表）都不再把倒计时
+ * 召回来，同时让倒计时行就地换成一句「已停，等你选」。新 ask 请求进来时
+ * resetAskDrafts 会清掉它。
+ */
+function stopAskTimerByUser(): void {
+  stopAskTimer()
+  askTimerStopped.value = true
+}
+
+/**
  * 起表。功能关闭、当前不是 ask、或存在无推荐项的题时都不起——
  * 后两者让倒计时根本不显示，用户不会看到一个「到点了却不执行」的计时器。
  *
@@ -514,6 +553,9 @@ function stopAskTimer(): void {
  */
 function startAskTimer(): void {
   if (askRemainingMs.value !== null) return
+  // 用户已主动停表（「我自己选」）：本次 ask 不再起表，否则改选回推荐项或
+  // 去设置页改开关都会把倒计时召回来，等于撤销用户的明确意图。
+  if (askTimerStopped.value) return
   const current = request.value
   if (current?.kind !== 'ask') return
   const { enabled, minutes: rawMinutes } = askTimeoutSettings()
@@ -973,15 +1015,24 @@ function confirmEditor() {
 
         <!-- 超时倒计时：功能开启且本题可自动作答时才显示。
              「某题没有推荐项」时改成一句说明——用户该知道为什么没有计时器。 -->
-        <p
+        <div
           v-if="askCountdownText"
           class="ask-countdown"
           :class="{ 'ask-countdown--urgent': askCountdownUrgent }"
-          role="timer"
-          aria-live="off"
         >
-          <MyIcon name="Clock" class="ask-countdown-icon" />
-          <span>{{ t('omp.askTimeoutCountdown', { time: askCountdownText }) }}</span>
+          <p class="ask-countdown-line" role="timer" aria-live="off">
+            <MyIcon name="Clock" class="ask-countdown-icon" />
+            <span>{{ t('omp.askTimeoutCountdown', { time: askCountdownText }) }}</span>
+          </p>
+          <!-- 「我自己选」：倒计时不是只能等它走完。点了立刻停表并换成一句说明，
+               本次提问不再自动提交——用户要的是能明确退出倒计时，而不是把开关
+               关掉重启（那对本张提问无效，且整段时长是设置项、不该随手改）。 -->
+          <MyButton variant="ghost-primary" size="small" class="ask-countdown-stop" @click="stopAskTimerByUser">
+            {{ t('omp.askTimeoutStopCountdown') }}
+          </MyButton>
+        </div>
+        <p v-else-if="askTimeoutStoppedText" class="ask-countdown ask-countdown--stopped">
+          {{ t('omp.askTimeoutStopped') }}
         </p>
         <p v-else-if="askTimeoutBlocked" class="ask-countdown ask-countdown--blocked">
           {{ t('omp.askTimeoutNoRecommended') }}
@@ -1428,10 +1479,32 @@ function confirmEditor() {
     font-weight: 600;
   }
 
+  /* 用户点了「我自己选」：计时已停，不再催。中性色，无紧迫感 */
+  &--stopped {
+    color: var(--text-tertiary);
+  }
+
   /* 有题没有推荐项：说明为什么不自动提交。中性色，不是错误 */
   &--blocked {
     color: var(--text-tertiary);
   }
+}
+
+/* 倒计时文字行：容器换成 div 后，原来 p 的行盒与字号由这里保留 */
+.ask-countdown-line {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  margin: 0;
+}
+
+/* 「我自己选」：紧跟在倒计时右侧的文字按钮。字号对齐倒计时行，
+   不撑高这一行（MyButton 的 link 变体自带 hover 下划线即可）。 */
+.ask-countdown-stop {
+  flex: none;
+  padding: 0;
+  font-size: $fs-xs;
+  line-height: 1;
 }
 
 .ask-countdown-icon {

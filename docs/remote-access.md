@@ -306,6 +306,54 @@ data URL。桌面端仍走 asset 协议（`convertFileSrc`）同步可得。
   `OmpSession.attach()` / `mirrored`（rpc-client）、`remote-host.ts` 的
   `agent_start` 拦截、`workbench/index.vue` 的 `remote://session-started` 监听。
 
+## 侧栏状态同步（两端看到同一张表）
+
+远程端跑的是 relay 域名下的**另一份页面**：它有自己的 `localStorage`，而桌面侧栏
+的顺序、归档、置顶、改名、运行态全部读桌面那份账本。不同步的后果不是报错，是
+**两边看到两张不同的表**（2026-11-03 线上故障：桌面 43 条 / 远程 186 条，两个
+项目组上下颠倒，运行中的会话在手机上全是灰点）。
+
+### 同步什么
+
+桌面端每轮（2 秒）把两样东西随 `index` 帧推下来：
+
+1. **每条会话的 `pinned` 与 `runState`**：`runState` 是桌面 `visibleRunState` 的
+   结果（running / failed / done / stopped），含「看过的失败不再挂红」与持久化
+   运行记录回落。远程端没有桌面那份注册表与运行记录，只有桌面算得好。
+2. **`SidebarSnapshot`（侧栏账本）**：`activeWorkspace`（当前工作区置顶）、
+   `projectOrder`（项目拖拽序）、`pinnedSessionIds`、`archivedSessionIds`、
+   `archivedProjectPaths`、`sessionNames`、`handledFailures`（失败水位线）。
+
+远程端 `applyIndex` 收到后写进**桌面侧栏组件已经在读的那几个 store**
+（`omp-projects` / `omp-settings`）与注册表回落源，所以侧栏的排序、归档过滤、
+置顶、改名逻辑一行都没改，两边自然同源。
+
+### 不同步什么
+
+- **侧栏视图模式**（按项目 / 时间 / 标签）、**分组折叠态**、侧栏宽度：
+  本地瞬时偏好，被对面覆盖会让用户「自己的设置莫名变了」。
+- **标签视图顺序**（`tagOrder` / `tagProjectOrder`）：与项目视图同一套机制，
+  需要时按 `projectOrder` 的先例扩字段即可。
+
+### 兼容
+
+`RemoteTab.pinned` / `runState` 与 `Index.sidebar` 都是**可选字段**
+（Rust 侧 `#[serde(default)]` + `skip_serializing_if`）：旧桌面端不发，远程端
+按本地默认渲染（即不同步，不是崩溃）；旧远程端收到新帧按缺省忽略。relay 是纯
+管道，只认 `tabs`，零改动。协议版本不需要升。
+
+### 相关文件
+
+| 文件 | 作用 |
+|---|---|
+| `src-tauri/src/remote/protocol.rs` | `RemoteTab.pinned/run_state`、`SidebarSnapshot`、`Index.sidebar` |
+| `src/services/omp/remote-index.ts` | `buildSidebarSnapshot` + 轮询里 tabs / 账本一并判重推送 |
+| `src/services/omp/session-registry.ts` | `injectRemoteRunStates` + `isTaskAlive` / `displayRunState` 回落 |
+| `src/services/omp/session-run-log.ts` | `handledFailuresOf` / `injectHandledFailures` |
+| `src/mobile/store.ts` | `applySidebar`：把桌面账本写进远程端 store |
+| `src/stores/modules/omp-projects.ts` | `setPinnedSessions` / `setArchivedSessionsById` / `setArchivedProjects` / `setSessionNames` |
+| `tests/remote-sidebar-sync.test.ts` | 钉住注入后的顺序 / 归档 / 置顶 / 运行态与桌面一致 |
+
 ## 链接 fragment 的处理（为什么扫码后直接进工作台）
 
 远程端复用桌面壳后，路由是 hash 模式（`createWebHashHistory`）。而链接里的
