@@ -3496,7 +3496,9 @@ onBeforeUnmount(() => {
 
 /* 项目选择行：左上角项目切换 + 最右新建会话
    通栏钉在主区顶端（不在内容框里），高度对齐 --chrome-top-height，
-   右侧留出 --window-controls-width：分隔线 + 三枚窗口键由 WindowControls 画在这里 */
+   右侧留出 --window-controls-width：分隔线 + 三枚窗口键由 WindowControls 画在这里。
+   左侧 $space-3 是设计基线；侧栏收起时为「展开侧栏」钮让位的那条覆盖写在
+   壳层（layouts/index.vue 的 .sidebar-collapsed .workbench-main）。 */
 .project-bar {
   display: flex;
   align-items: center;
@@ -3936,6 +3938,8 @@ onBeforeUnmount(() => {
   flex-wrap: nowrap;
   padding-top: $space-2;
   border-top: 1px solid var(--border-subtle);
+  container-type: inline-size;
+  container-name: welcome-footer;
 
   /* 与会话输入栏同构：子项默认不收缩（收缩会把「完全访问」挤成竖排），
      只有收起次要项之后的参数区允许截断模型名 */
@@ -4137,5 +4141,69 @@ onBeforeUnmount(() => {
   font-size: $fs-xs;
   line-height: 1.6;
   color: var(--text-secondary);
+}
+
+/*
+ * 欢迎卡极窄（手机竖屏）下的底栏降级：思考档位让位给发送。
+ *
+ * 与会话态同一条理由：收纳只收「可收起的次要簇」，剩下的
+ * 「附件 + 模式 + 人格 + 更多 + 模型 + 思考 + 发送」在 375px 下自然宽合计
+ * 约 390px，而欢迎卡内容列只有 283px —— 发送按钮被推到 x=376 之外。
+ * 思考档位在这里整块退场：欢迎页只是「发起第一轮」的入口，档位可以在
+ * 会话里随时改（会话输入栏的收纳判定同样会先保它），而发送按钮没有第二处。
+ *
+ * 必须排在 .welcome-level-select / .welcome-params 的**基础规则之后**：
+ * 容器查询的规则与基础规则特异度相同（都是 0-2-0 加 scope），同特异度靠
+ * 源码序决胜。写在前面时基础规则的 display:inline-flex 会反过来压过
+ * 容器里的 display:none（实测：规则明明在样式表里却不生效）。
+ * 容器定义在 .welcome-composer-footer 上（容器查询要按这条自己的宽度判，
+ * 不能用视口断点——欢迎卡宽度随壳层侧栏与详情窗变化）。
+ */
+@container welcome-footer (max-width: 420px) {
+  .welcome-level-select {
+    display: none;
+  }
+
+  /* 模型触发器：留图标不留名（完整名与下拉面板照常可用） */
+  .welcome-params :deep(.picker-trigger) {
+    max-width: 56px;
+  }
+
+  /* 人格 chip：名可省，切换能力留着。
+     :deep() 必需——chip 在 PersonaChip 内部，带的是它自己的 scope id，
+     普通 scoped 选择器永远匹配不到（与 .picker-trigger 同因）。 */
+  :deep(.persona-chip-label) {
+    display: none;
+  }
+
+  /*
+   * 模式档位只留状态点：四档（计划 / 确认 / 编辑 / 完全访问）由点的颜色区分
+   * （--accent 之外各自有语义色，见 CHAT_MODE_DOT_COLORS），档位名称在
+   * tooltip 与下拉菜单里都完整保留。它本来就是「放手程度」的一枚指示灯，
+   * 不是读数——窄列下省掉文字不损失信息。
+   *
+   * 放在最后一条：这一条省出 62px，是让发送按钮回到视口内的关键一档
+   * （实测收起后底栏总宽 283px 内可容纳全部剩余控件）。
+   */
+  .mode-btn-label {
+    display: none;
+  }
+
+  /* 档位点与下拉箭头之间不再需要 gap：文字没了，两个图标紧挨着更像一枚按钮 */
+  .mode-btn {
+    gap: 0;
+    padding: 0 $space-1;
+  }
+
+  /*
+   * 发送按钮收紧内边距：图标按钮的默认横内边距（15px）是按「有文字时图文间距」
+   * 设计的，图标-only 形态下那 30px 全是白占。收到 8px 后宽度从 46 降到 32px，
+   * 是最后 1px 溢出的来源（实测 330 vs 283）。
+   *
+   * 高度不动（32px）：MyButton 的高度由 size 定，压内边距不碰它。
+   */
+  .welcome-send-btn {
+    padding: 0 $space-2;
+  }
 }
 </style>

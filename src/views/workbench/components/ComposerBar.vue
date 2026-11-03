@@ -2473,4 +2473,49 @@ defineExpose({
   display: inline-flex;
 }
 
+/*
+ * 极窄列（手机竖屏）下的输入栏降级：运行读数让位给发送。
+ *
+ * 收纳判定（use-collapsible-row）只把**可收起的**次要组算进需求，收纳之后
+ * 行内仍留着「附件 + 模式 + 人格 + 更多 + 运行指示 + 模型 + 发送」这一串
+ * 不可再收的项。实测 375px 下列宽 319px，这些项自然宽合计 515px——
+ * 发送按钮被推到 x=452（视口外），手机用户根本点不到「发送」，而输入框是
+ * 这个页面唯一的核心动作。宁可让「已运行多久」这个读数消失，也不能让发送不可达。
+ *
+ * 用容器查询而不是视口断点：列宽取决于侧栏是否展开、详情副窗是否打开，
+ * 同一个视口可以对应不同的列宽（与欢迎页 .welcome-composer-footer 同因）。
+ * 容器定义在 .composer-bar 上（inline-size 即可，只需要宽度）。
+ *
+ * 必须排在本文件所有 .turn-running / .live-count / .composer-params /
+ * .persona-chip 基础规则之后：容器规则与基础规则特异度相同，靠源码序决胜
+ * （写在前面会被基础的 display 反过来压住，实测规则在样式表里却不生效）。
+ */
+.composer-bar {
+  container-type: inline-size;
+  container-name: composer;
+}
+
+@container composer (max-width: 420px) {
+  /* 运行时长 / 子智能体与终端计数：都是「这一轮跑到哪了」的读数，
+     手机上没有剩余宽度时就整组消失，改由消息流里的每问小结行承担。
+     它们的作用本来就是「正在跑时给个现场」，会话空闲时本来也不渲染。 */
+  .turn-running,
+  .live-count {
+    display: none;
+  }
+
+  /* 模型选择：留图标不留名（完整名与列表由下拉面板承担）。
+     它与模式、人格同属「这轮怎么发」的开关族，是除发送外最该保留的一个。 */
+  .composer-params :deep(.picker-trigger) {
+    max-width: 56px;
+  }
+
+  /* 人格 chip：名可省，切换能力留着（无人格时它只有 86px 宽，
+     是这一行里仅次于模式按钮的占用项）。
+     :deep() 必需——chip 在 PersonaChip 内部，带的是它自己的 scope id，
+     普通 scoped 选择器永远匹配不到（与 .picker-trigger 同因）。 */
+  :deep(.persona-chip-label) {
+    display: none;
+  }
+}
 </style>

@@ -1077,7 +1077,7 @@ watch(
       <MyTooltip v-if="usageLimitChip" :content="usageLimitChip.tip" placement="top">
         <span class="status-item usage-limit-chip" :class="`is-${usageLimitChip.kind}`">
           <MyIcon name="Warning" />
-          {{ usageLimitChip.text }}
+          <span class="usage-limit-chip-text">{{ usageLimitChip.text }}</span>
         </span>
       </MyTooltip>
       <!-- 历史加载状态并入标题栏（原是单独占一行的提示条）：截断/失败挂一枚小芯片，
@@ -1649,6 +1649,22 @@ watch(
   padding: 1px 8px;
   border-radius: $radius-full;
   font-weight: 600;
+  /* 唯一不进 statusHideLevel 收纳的芯片（配额触顶可持续数小时，而收纳档位
+     是为「窄窗口」准备的临时态）——所以它自己必须能被截断：窄列下
+     「额度收液中」这种文案会把上下文胶囊挤出状态条外沿（实测 375px 下
+     状态条 351px，芯片 92px + 上下文胶囊 179px + 能力入口 22px 已超出）。
+     完整说明一直在 tooltip 里，省略的只是冗余后缀。 */
+  min-width: 0;
+  /* .status-item 默认 flex-shrink:0（读数被压成两行比省略更糟），芯片是唯一
+     例外：它不参与收纳档位，只能靠收缩让自己从状态条上让出一点，
+     否则它会把永不收纳的上下文胶囊顶出可视区。 */
+  flex-shrink: 1;
+
+  .usage-limit-chip-text {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
 }
 
 .usage-limit-chip.is-wrap_up {

@@ -143,6 +143,14 @@ html.dark {
   // 三枚键 + 两根分隔线（每根 1px 线 + 两侧各 6px，两根共 26px）
   --window-controls-width: calc(var(--window-control-width) * 3 + 26px);
 
+  // 浏览器运行时（远程控制端 / 手机）：三枚窗口键整组不渲染（没有窗口可控制），
+  // 158px 让位变成纯空白挤在顶排最右。类由 App.vue 按 isTauriRuntime() 打在
+  // <html> 上，这里把让位收回 0——项目栏 / 设置顶栏 / 兜底标题栏条共用这个 token，
+  // 一处收回三处同时受益，不必各自写一遍覆盖。
+  &.web-runtime {
+    --window-controls-width: 0px;
+  }
+
   // 输入框底高：会话态（ComposerBar）与新建任务欢迎态（welcome-composer）共用，
   // 由 ComposerTextarea 一处落地，超出后仍按 autosize 继续长高。
   // 曾在 v1.29.0 一度压到 36px 与顶栏同高，用户实测觉得「太窄」 veto——恢复 110px。

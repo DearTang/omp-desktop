@@ -41,6 +41,23 @@ import type { WebCommandDispatch } from '@/api/omp/web-bridge'
 import i18n, { getExplicitLocale, setLocale, type LocaleCode } from '@/languages/index'
 import { setupMyUII18n, setOverlayLabels } from '@/components/MyUI'
 
+/**
+ * 浏览器运行时在 <html> 上打标，**必须在 createApp 之前**。
+ *
+ * 顶排为三枚自绘窗口键预留的 `--window-controls-width`（158px）是桌面专属：
+ * 浏览器里 `WindowControls` 因 `isTauriRuntime()` 为假整组不渲染，那份让位
+ * 变成纯空白挤在顶排最右——实测 375px 视口下项目栏可用宽度只剩 205px，
+ * 项目名被压成一个图标。`html.web-runtime` 让顶排收回这份让位（tokens.scss）。
+ *
+ * 为什么在入口而不是 App.vue：本产物**先渲染鉴权门**（链接解析 / 验证码 /
+ * 版本不符），桌面 App.vue 要等门通过才挂载。类写在 App.vue 里，门还没开时
+ * 整棵壳层都不带它——而顶排让位恰恰在门内外的每个界面都成立。
+ *
+ * 打在 html 上而不是壳层组件：让位发生在多个互不相干的顶排（工作台项目栏 /
+ * 设置顶栏 / 兜底标题栏条），只有根元素是三者共同够得着的祖先。
+ */
+document.documentElement.classList.add('web-runtime')
+
 // Web 端没有桌面的语言设置面板：用户显式选过就用记录，否则跟随浏览器语言。
 // 桌面端保持「无记录 = 默认中文」不变。
 const initialLocale: LocaleCode =

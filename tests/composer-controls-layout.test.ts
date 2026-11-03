@@ -67,10 +67,43 @@ describe('输入栏底栏：一行放不下时收进「更多」', () => {
 
   it('欢迎态提示词条宽度跟随输入卡，「更多」不再被裁掉', () => {
     // 宽度不给死的话，欢迎页是 column flex + align-items:center，
-    // 条子按内容收缩，而「放得下几个 chip」又按这条自己的宽度算 ——
+    // 条子按内容收缩，而「放不下几个 chip」又按这条自己的宽度算 ——
     // 自我收缩成一个 chip 的宽度，行尾「更多」被 overflow:hidden 裁掉，点不到。
     expect(workbench).toMatch(/\.welcome-quick-prompts\s*\{[^}]*width:\s*min\(680px,\s*100%\)/)
     // 测量行是绝对定位的，不能参与布局收缩
     expect(quickBar).toMatch(/\.qp-measure\s*\{[^}]*position:\s*absolute/)
+  })
+
+  it('极窄列下降级保发送：容器查询排在基础规则之后', () => {
+    // 收纳判定只把「可收起的次要组」算进需求，收纳之后行内仍留着一串不可再收的项。
+    // 实测 375px 下列宽 319px、这些项自然宽合计 515px —— 发送按钮被推到
+    // x=452（视口外），手机用户根本点不到「发送」，而它是这个页面唯一的核心动作。
+    // 降级顺序：运行读数 → 模型名 → 人格名 → 模式名 → 发送按钮内边距。
+    for (const [file, container] of [
+      [composer, 'composer'],
+      [workbench, 'welcome-footer'],
+    ] as const) {
+      expect(file, file).toContain(`@container ${container} (max-width: 420px)`)
+      expect(file, file).toMatch(new RegExp(`@container ${container}[\\s\\S]*display:\\s*none`))
+      // 容器查询的规则与基础规则特异度相同（同 scope），靠源码序决胜：
+      // 写在前面时基础的 display:inline-flex 会反过来压过容器里的 none
+      // （实测规则明明在样式表里却不生效）。
+      const containerAt = file.indexOf(`@container ${container}`)
+      expect(containerAt, `${container} 查询必须排在基础规则之后`).toBeGreaterThan(
+        file.lastIndexOf('</template>'),
+      )
+    }
+    // 发送按钮自身也要收紧：图标-only 形态下默认 15px 横内边距全是白占
+    expect(workbench).toMatch(/\.welcome-send-btn\s*\{[\s\S]*?padding:\s*0 \$space-2/)
+  })
+
+  it('运行读数在窄列退场，但会话态收纳判定不因此改变', () => {
+    // .turn-running / .live-count 由容器查询隐藏，不经过 useCollapsible-row 的
+    // 收纳：它们是读数而非控件，收起它们没有「更多」入口可找回，所以只能是
+    // 「窄到放不下就整组消失，消息流里的每问小结行仍然承担同一份信息」。
+    expect(composer).toMatch(/@container composer[\s\S]*?\.turn-running,\s*\.live-count\s*\{[\s\S]*?display:\s*none/)
+    // 判定文件自身仍不写死断点（容器查询是 CSS 层的事，与收纳判定无关）
+    const composable = read('src/views/workbench/components/use-collapsible-row.ts')
+    expect(composable).not.toMatch(/breakpoint|matchMedia/)
   })
 })

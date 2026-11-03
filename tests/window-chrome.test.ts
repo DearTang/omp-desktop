@@ -126,4 +126,34 @@ describe('自绘标题栏契约（窗口键并入顶排）', () => {
       expect(en, key).toContain(`${key}:`)
     }
   })
+
+  it('浏览器运行时收回窗口键让位，类在 Web 入口打上', () => {
+    // 浏览器里 WindowControls 因 isTauriRuntime() 为假整组不渲染，那 158px 让位
+    // 变成纯空白挤在顶排最右：实测 375px 下项目栏可用宽度只剩 205px，
+    // 项目名被压成一个图标，看着就是「样式错位」。
+    const tokens = read('src/styles/tokens.scss')
+    const entry = read('src/mobile/main.ts')
+
+    expect(tokens).toMatch(/&\.web-runtime\s*\{[\s\S]*?--window-controls-width:\s*0px/)
+    // 类必须在 Web 入口打，不能写在桌面 App.vue：Web 产物先渲染鉴权门，
+    // App.vue 要等门通过才挂载——写在门外的类对门内每个界面都不生效
+    expect(entry).toContain("document.documentElement.classList.add('web-runtime')")
+    expect(read('src/App.vue')).not.toContain('web-runtime')
+
+    // 桌面产物只带 CSS 规则、永不挂类（桌面有真窗口键，不能收回让位）
+    expect(tokens).toContain('--window-controls-width: calc(var(--window-control-width) * 3 + 26px)')
+  })
+
+  it('侧栏收起的项目栏为「展开侧栏」钮让位，且不与钮重叠', () => {
+    const shell = read('src/layouts/index.vue')
+    const workbench = read('src/views/workbench/index.vue')
+
+    // 那枚钮 absolute left:6px 宽 28px（右缘 34px）：项目栏若仍按设计基线的
+    // 12px 排内容，项目选择器 x=12..30 正好压在钮上，点不到（实测 375px）
+    expect(shell).toMatch(
+      /\.sidebar-collapsed \.workbench-main :deep\(\.project-bar\)\s*\{[\s\S]*?padding-left:\s*calc\(var\(--chrome-top-height\)/,
+    )
+    // 基础态仍是设计基线（收起态那条覆盖只在壳层类上生效，宽屏侧栏展开时不该留 54px 空白）
+    expect(workbench).toMatch(/\.project-bar\s*\{[\s\S]*?padding:\s*0 var\(--window-controls-width\) 0 \$space-3/)
+  })
 })

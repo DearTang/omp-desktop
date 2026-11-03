@@ -337,8 +337,20 @@ onBeforeUnmount(() => {
   background: var(--accent);
 }
 
+/*
+ * 侧栏收起着时为「展开侧栏」钮让位。
+ *
+ * 那枚钮（.sidebar-toggle）是 absolute 定位、left:6px、宽 28px——项目栏若仍按
+ * 设计基线的 $space-3 排内容，两者会叠在一起（实测 375px 下项目选择器
+ * x=12..30，正好压在钮的 6..34 里，项目名点不到）。这里把项目栏左内边距推到
+ * 54px，与钮的右缘留一条缝。
+ *
+ * 与 .project-bar 自己的 padding-left 是同一件事的两种状态：那边定「展开态
+ * 基线」，这边定「收起态让位」，同特异度（0-3-0 对 0-2-0 实际更高，且壳层
+ * 在路由页之后编译）下由本规则胜出。改任一处都要同步想另一处。
+ */
 .sidebar-collapsed .workbench-main :deep(.project-bar) {
-  padding-left: 36px;
+  padding-left: calc(var(--chrome-top-height) + #{$space-2});
 }
 
 .workbench-main {
