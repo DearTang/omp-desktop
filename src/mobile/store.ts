@@ -548,11 +548,12 @@ class MobileRemote {
   }
 
   /**
-   * 打开会话：补拉一次历史，再拉一次状态。流式内容由后续 data 帧驱动。
+   * 打开会话。
    *
-   * 历史会话（runtime 为空）此时还没有 stdin，任何 RPC 都只会等到超时；
-   * 桌面端恢复请求已由 HomeView 发出，这里只记下选中项，等 index 把它带成
-   * 运行中后再由 applyIndex 补拉。
+   * 运行中会话：补拉历史 + 状态，流式内容由后续 data 帧驱动。
+   * 历史会话（runtime 为空）：此时还没有 stdin，任何 RPC 都只会等到超时，
+   * 改为请求桌面端 resume；桌面起好后 index 帧会把它带成运行中条目，
+   * applyIndex 再把 activeTab 从文件 id 迁到 tabId 并补拉历史。
    */
   async openTab(tab: string): Promise<void> {
     this.activeTab.value = tab
@@ -561,7 +562,17 @@ class MobileRemote {
       view.unread = false
       this.tabs.value = [...this.tabs.value]
     }
-    if (!view?.runtime) return
+    if (!view?.runtime) {
+      // 历史会话（只有会话文件、没在跑）：让桌面端按正常路径 resume。
+      // 桌面起好后 index 帧会把它带成运行中条目，applyIndex 再把 activeTab
+      // 从文件 id 迁到 tabId 并补拉历史（见本类上面的迁移逻辑）。
+      // v1.77.0 全功能改造后这条路被漏掉：点历史会话本地直接 return，
+      // 既不发 RPC 也不请求桌面恢复，表现为「点了没反应」。
+      // view 缺失（列表刚被 index 帧换掉）时按 tab 本身请求：桌面端按会话
+      // 文件 id 校验，对不上只会被它记一条日志，不会起错进程。
+      this.openSessionOnDesktop(view?.sessionId || tab)
+      return
+    }
     await this.hydrate(tab)
   }
 

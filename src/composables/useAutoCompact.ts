@@ -66,6 +66,10 @@ export function evaluateAutoCompactOnce(): void {
     }
   }
   for (const session of allSessions()) {
+    // 远程镜像会话的一切自动行为归发起端（手机/浏览器端挂着同一套引擎）：
+    // 越界兜底压缩由它做，桌面再压一次是双发 compact。空闲退出已由保活标记
+    // 豁免，这里显式跳过更直白（双保险）。
+    if (session.mirrored) continue
     if (session.isDisposed) continue
     const status = session.state.status
     if (status.exited || status.exitCode !== null) continue

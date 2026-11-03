@@ -14,6 +14,8 @@
  */
 import { invokeCommand, listenChannel } from '@/api/omp/bridge'
 import { remoteCmdAllowed, remoteEventChannelAllowed } from './remote-cmd-policy'
+import { mirrorRemoteSession } from './remote-mirror'
+import { logWarn } from '@/services/logger'
 
 /** Rust 侧 CMD_REQUEST_EVENT。 */
 const CMD_REQUEST_EVENT = 'remote://cmd-request'
@@ -94,6 +96,20 @@ async function handleCmdRequest(frame: CmdRequestFrame): Promise<void> {
   try {
     const result = await invokeCommand(cmd, frame.args ?? {})
     void pushToPhone({ t: 'cmd_response', reqId, ok: true, result: result ?? null })
+    // 手机/浏览器端起的会话：桌面补一个镜像（同 tabId 旁观，不 spawn）。
+    // 放在成功之后：失败时手机端自己会走重试/提示，桌面不该挂一个没有进程的壳。
+    // view 档（只读房间）本就在上面的白名单被拒，走不到这里。
+    if (cmd === 'agent_start') {
+      const args = frame.args ?? {}
+      const tabId = typeof args.tabId === 'string' ? args.tabId.trim() : ''
+      const cwd = typeof args.cwd === 'string' ? args.cwd : ''
+      const resume = typeof args.resume === 'string' ? args.resume : ''
+      if (tabId) {
+        void mirrorRemoteSession({ tabId, cwd, ...(resume ? { resume } : {}) }).catch((error: unknown) => {
+          logWarn('remote', '镜像会话建立失败', { tabId, message: String(error) })
+        })
+      }
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     void pushToPhone({ t: 'cmd_response', reqId, ok: false, error: message })

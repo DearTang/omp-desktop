@@ -172,6 +172,32 @@ socket.on('message', (raw) => {
     return
   }
 
+  // 命令代理握手：远程端据此判定桌面端版本并挂载全功能界面。
+  // 真桌面端由 remote-host 应答；这里回一个与当前版本一致的 hello，
+  // 否则远程端 8 秒后停在「桌面端版本过旧」页，看不到工作台。
+  if (frame.t === 'data' && frame.tab === '__cmd__') {
+    let payload
+    try {
+      payload = JSON.parse(frame.payload)
+    } catch {
+      return
+    }
+    if (payload?.t !== 'cmd_handshake') return
+    send({
+      t: 'data',
+      tab: '__cmd__',
+      payload: JSON.stringify({
+        t: 'cmd_hello',
+        hello: {
+          version: '1.77.1',
+          capabilities: ['cmd_proxy', 'event_proxy', 'session_mirror'],
+        },
+      }),
+    })
+    console.log('CMD_HANDSHAKE answered')
+    return
+  }
+
   // 验证码连续错误 3 次：relay 会通知桌面端并销毁房间。真应用收到后
   // 要关掉总开关（否则重连循环会立刻开新房间），这里只在日志里标注，
   // 便于人工验证时确认消息确实到达了桌面端。

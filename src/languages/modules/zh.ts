@@ -2241,6 +2241,7 @@ export default {
     quotaCredentialBoth: '两者都要（登录态 + API Key）',
     quotaCredentialBothHint: '同时查两条：Step Plan 订阅额度走控制台登录态，按量计费余额走该供应商的 API Key。任一侧查到数据即展示。',
     quotaCredentialStepSingleHint: '只查余额：Step Plan 订阅额度（5 小时 / 每周窗口、Token Plan 月度 Credit）只在控制台登录态下可见，选「两者都要」并在「凭据 → 登录抓取」里完整登录阶跃星辰账号才会一起查出来（登录页打开后要等账号真正登入，抓到登录前的设备令牌查不出订阅额度）。',
+    quotaCredentialStepLoginHint: 'StepFun 控制台没有独立登录页：打开的是「账户金额 / 用量」页面，未登录时点页面右上角的登录按钮即可，登入后本工具会自动抓到会话（窗口不要关）。',
     quotaCredentialMinimaxHint: 'API Key 与登录 token 是两条独立通道，都只查这个供应商自己的账号：同一家配了两个供应商（两个账号）时各自取各自的数，不共用凭据。重置券与积分只在「登录 token」下可见。',
     quotaAccount: '账号',
     quotaCredentialCustom: '单独填写',

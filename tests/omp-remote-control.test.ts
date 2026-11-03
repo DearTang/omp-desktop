@@ -10,6 +10,7 @@
  */
 import { describe, expect, it, afterEach, vi } from 'vitest'
 import { parseLink, PROTOCOL_VERSION, RemoteTransport, type RemoteTab, type LinkInfo, type LinkState } from '@/mobile/transport'
+import { stripLinkFragment } from '@/mobile/link-fragment'
 
 /** happy-dom 里没有真实的 location 变化能力，直接替换 */
 function withLocation(href: string): void {
@@ -22,6 +23,7 @@ function withLocation(href: string): void {
       protocol: url.protocol,
       host: url.host,
       pathname: url.pathname,
+      search: url.search,
       hash: url.hash,
     },
   })
@@ -130,6 +132,54 @@ describe('远程链接解析', () => {
   it('fragment 是路由路径且无存储时判定为无效链接（不能拿路由名当密钥）', () => {
     withLocation('https://remote.example.com/r/room1#/workbench')
     expect(parseLink()).toBeNull()
+  })
+})
+
+describe('密钥 fragment 抹除（修复远程端 404）', () => {
+  afterEach(() => {
+    sessionStorage.clear()
+    withLocation('http://localhost/')
+  })
+
+  /**
+   * 线上故障（2026-11-03）：扫码打开 `/r/<room>#<key>`，验证通过后界面停在
+   * 桌面壳的 404 页（catch-all `/:pathMatch(.*)*`），点「返回首页」才恢复。
+   *
+   * 成因不是 relay 也不是密钥：远程端复用桌面壳后路由是 hash 模式，
+   * createCurrentLocation（vue-router）把 `#<key>` 当成路由路径并补前导
+   * '/'，初始路由落在 `/<key>`，静态表里没有这一条 → catch-all。
+   * 修法是模块加载时（路由求值前）把密钥 fragment 抹掉。
+   */
+  it('密钥 fragment 在模块求值时被抹掉，路由从 / 起步', () => {
+    const spy = vi.spyOn(history, 'replaceState').mockImplementation(() => {})
+    withLocation(`https://remote.example.com/r/room1#${KEY1}`)
+    expect(stripLinkFragment()).toBe(true)
+    expect(spy).toHaveBeenCalledWith(null, '', '/r/room1')
+    spy.mockRestore()
+  })
+
+  it('hash 路由补过前导斜杠的密钥同样抹得掉', () => {
+    const spy = vi.spyOn(history, 'replaceState').mockImplementation(() => {})
+    withLocation(`https://remote.example.com/r/room1#/${KEY1}`)
+    expect(stripLinkFragment()).toBe(true)
+    expect(spy).toHaveBeenCalledWith(null, '', '/r/room1')
+    spy.mockRestore()
+  })
+
+  it('路由自己的 fragment（#/workbench）原样保留，不误伤深链', () => {
+    const spy = vi.spyOn(history, 'replaceState').mockImplementation(() => {})
+    withLocation('https://remote.example.com/workbench#/workbench')
+    expect(stripLinkFragment()).toBe(false)
+    expect(spy).not.toHaveBeenCalled()
+    spy.mockRestore()
+  })
+
+  it('没有 fragment 时不碰地址栏', () => {
+    const spy = vi.spyOn(history, 'replaceState').mockImplementation(() => {})
+    withLocation('https://remote.example.com/r/room1')
+    expect(stripLinkFragment()).toBe(false)
+    expect(spy).not.toHaveBeenCalled()
+    spy.mockRestore()
   })
 })
 

@@ -384,6 +384,20 @@ export class OmpSession {
   readonly state: TranscriptState = reactive(createTranscriptState())
 
   /**
+   * 远程镜像会话（桌面端旁观手机/浏览器端经命令代理起的会话）。
+   *
+   * 镜像会话**不主动下发任何 RPC 之外的动作**：所有自动行为（回合结束补拉
+   * 状态/用量、todo 变化补拉、config_update 补拉模型、ask 自动应答、静默 UI
+   * 应答）一律跳过，由发起端负责——两端各挂一份就是双发（自动重试各发一次
+   * prompt、越界压缩各压一次）。桌面用户显式发起的动作（发消息/切模式/停止）
+   * 照常，与发起端共享同一个 omp 进程的 stdin。
+   *
+   * 判据用显式字段而不是 tabId 前缀：前缀是字符串约定，新增一类客户端会话
+   * （`ctx-opt-` / `evo-` / `sched-` …）时必然漏判，而漏判的表现是静默双发。
+   */
+  readonly mirrored: boolean
+
+  /**
    * 本会话当前对话模式（会话级覆盖）：由创建方按全局默认（settings.chatMode）赋初值，
    * 会话内模式下拉只改这里，不回写全局默认。null = 尚未初始化（发送时回落全局默认）。
    *
@@ -487,8 +501,9 @@ export class OmpSession {
   /** state/stats 都会写 context 字段，单独记录其跨请求的 latest-wins 代数。 */
   private contextSnapshotGeneration = 0
 
-  constructor(tabId: string) {
+  constructor(tabId: string, options?: { mirrored?: boolean }) {
     this.tabId = tabId
+    this.mirrored = options?.mirrored === true
     this.readyPromise = new Promise<void>((resolve, reject) => {
       this.resolveReady = resolve
       this.rejectReady = reject
@@ -546,8 +561,64 @@ export class OmpSession {
     if (this.started) return
     this.started = true
 
-    // 逐个注册并在失败时回滚：this.unlisteners 要三个都成功才赋值，
-    // 中途失败时已注册的监听会变成无人回收的泄漏
+    await this.bindChannels()
+    this.cwd = options.cwd
+
+    this.readyTimer = setTimeout(() => this.failReady('会话启动超时'), READY_TIMEOUT_MS)
+    try {
+      await startAgent({
+        tabId: this.tabId,
+        cwd: options.cwd,
+        model: options.model || undefined,
+        resume: options.resume || undefined,
+        thinking: options.thinking || undefined,
+        cliFlags: options.cliFlags?.length ? options.cliFlags : undefined,
+        excludedTools: options.excludedTools?.length ? options.excludedTools : undefined,
+        appendSystemPrompt: options.appendSystemPrompt?.trim() || undefined,
+        proxy: options.proxy || undefined,
+        guardPaths: options.guardPaths?.trim() || undefined,
+        approvalMode: options.approvalMode || undefined,
+      })
+    } catch (error) {
+      this.failReady(error instanceof Error ? error.message : String(error))
+      throw error
+    }
+    // 会话（含 resume 恢复的历史会话）以启动时刻作为空闲计时起点
+    this.state.lastFrameAt = Date.now()
+    // 协商 RPC 协议 v2：让 omp 对超过 1MiB 的大响应（长会话的 get_tree / 命令清单）
+    // 走 rpc_chunk 分帧而不是直接报 "exceeded the transport limit"。旧版 omp 无此命令，
+    // 失败静默留在 v1（此时大响应会被 omp 侧判失败，对应面板给出加载错误，不影响会话本身）。
+    void this.send('negotiate_protocol', { protocolVersion: 2 }).catch(() => undefined)
+    // 事件白名单：只让 omp 下发我们真正消费的会话事件（未列出的 cache_warming_* 等
+    // 一律挡在 omp 侧，省 IPC 与渲染开销）。清单见 services/omp/session-events.ts。
+    // 控制帧（extension_ui_request 等）天然绕过该过滤，登录与确认弹窗不受影响——见
+    // services/omp/session-events.ts 的文件头取证说明。
+    // messageUpdates 显式传 'full'：与 Rust 侧 MessageUpdateCoalescer 的「取最新一帧」
+    // 实现绑定；改 'delta' 必须同步改合流器，否则静默丢字。
+    void this.send('set_event_filter', { events: [...SESSION_EVENT_ALLOWLIST], messageUpdates: MESSAGE_UPDATES_MODE }).catch(
+      () => undefined,
+    )
+    // 订阅子智能体事件帧（subagent_lifecycle/progress → state.subagents）。
+    // 档位取 'progress'：'events' 档还会推原始会话事件（subagent_event），而
+    // transcript.ts 明确忽略它（避免噪音），多推纯属浪费。
+    // 旧版 omp 无此命令：失败静默（子智能体控制台退化为打开时手动刷新）。
+    void this.send('set_subagent_subscription', { level: 'progress' })
+      .then(() => this.refreshSubagents())
+      .catch(() => undefined)
+    // 开启 ask 批量问答：开启后 omp 把一次 ask 工具调用的全部问题打包成一个
+    // extension_ui_request（method:'ask'）下发，宿主一次答完，替代逐条串行弹窗。
+    // 旧版 omp 无此命令 → 失败静默，继续走原有的逐条 select/input 路径（功能自然降级）。
+    void this.setAskDialog(true).catch(() => undefined)
+  }
+
+  /**
+   * 绑定三个事件通道（omp-frame / omp-log / omp-exit）。
+   *
+   * 从 `start()` 里抽出来给两条路共用：本地起进程的 `start()`，与远程镜像的
+   * `attach()`（进程由手机侧经命令代理起好，桌面只当观众）。抽的时候保持
+   * 原样：逐个注册、失败回滚，`this.unlisteners` 要三个都成功才赋值。
+   */
+  private async bindChannels(): Promise<void> {
     const offs: Array<() => void> = []
     try {
       offs.push(
@@ -605,53 +676,31 @@ export class OmpSession {
       throw error
     }
     this.unlisteners = offs
-    this.cwd = options.cwd
+  }
 
-    this.readyTimer = setTimeout(() => this.failReady('会话启动超时'), READY_TIMEOUT_MS)
-    try {
-      await startAgent({
-        tabId: this.tabId,
-        cwd: options.cwd,
-        model: options.model || undefined,
-        resume: options.resume || undefined,
-        thinking: options.thinking || undefined,
-        cliFlags: options.cliFlags?.length ? options.cliFlags : undefined,
-        excludedTools: options.excludedTools?.length ? options.excludedTools : undefined,
-        appendSystemPrompt: options.appendSystemPrompt?.trim() || undefined,
-        proxy: options.proxy || undefined,
-        guardPaths: options.guardPaths?.trim() || undefined,
-        approvalMode: options.approvalMode || undefined,
-      })
-    } catch (error) {
-      this.failReady(error instanceof Error ? error.message : String(error))
-      throw error
-    }
-    // 会话（含 resume 恢复的历史会话）以启动时刻作为空闲计时起点
+  /**
+   * 镜像模式：挂到一个**已经在跑**的 omp 进程上（不 spawn、不发 negotiate 等启动命令）。
+   *
+   * 用途是远程控制：手机/浏览器端经 `__cmd__` 命令代理起会话（`agent_start`），
+   * 桌面端事后建一个同 tabId 的 `OmpSession` 当观众。Rust 本来就把 omp 每帧
+   * `emit_to("main", "omp-frame", …)`，桌面缺的只是「谁来听」——本方法补上监听，
+   * 因此零新增流量、零协议改动。
+   *
+   * **ready 帧在绑定前就 emit 过了**（进程由手机侧启动），等不到，必须手动置位：
+   * 否则本会话的任何 RPC（补拉 get_state / 历史）都会挂到 30s 超时。
+   *
+   * 镜像会话的一切自动行为都由发起端负责（自动重试、越界兜底压缩、状态补拉、
+   * 静默 UI 应答），`onFrame` 按 `mirrored` 逐个跳过；桌面用户显式发起的动作
+   * （发消息、切模式、停止）照常走，与发起端共享同一个 stdin。
+   */
+  async attach(cwd: string): Promise<void> {
+    if (this.started) return
+    this.started = true
+    await this.bindChannels()
+    this.cwd = cwd
     this.state.lastFrameAt = Date.now()
-    // 协商 RPC 协议 v2：让 omp 对超过 1MiB 的大响应（长会话的 get_tree / 命令清单）
-    // 走 rpc_chunk 分帧而不是直接报 "exceeded the transport limit"。旧版 omp 无此命令，
-    // 失败静默留在 v1（此时大响应会被 omp 侧判失败，对应面板给出加载错误，不影响会话本身）。
-    void this.send('negotiate_protocol', { protocolVersion: 2 }).catch(() => undefined)
-    // 事件白名单：只让 omp 下发我们真正消费的会话事件（未列出的 cache_warming_* 等
-    // 一律挡在 omp 侧，省 IPC 与渲染开销）。清单见 services/omp/session-events.ts。
-    // 控制帧（extension_ui_request 等）天然绕过该过滤，登录与确认弹窗不受影响——见
-    // services/omp/session-events.ts 的文件头取证说明。
-    // messageUpdates 显式传 'full'：与 Rust 侧 MessageUpdateCoalescer 的「取最新一帧」
-    // 实现绑定；改 'delta' 必须同步改合流器，否则静默丢字。
-    void this.send('set_event_filter', { events: [...SESSION_EVENT_ALLOWLIST], messageUpdates: MESSAGE_UPDATES_MODE }).catch(
-      () => undefined,
-    )
-    // 订阅子智能体事件帧（subagent_lifecycle/progress → state.subagents）。
-    // 档位取 'progress'：'events' 档还会推原始会话事件（subagent_event），而
-    // transcript.ts 明确忽略它（避免噪音），多推纯属浪费。
-    // 旧版 omp 无此命令：失败静默（子智能体控制台退化为打开时手动刷新）。
-    void this.send('set_subagent_subscription', { level: 'progress' })
-      .then(() => this.refreshSubagents())
-      .catch(() => undefined)
-    // 开启 ask 批量问答：开启后 omp 把一次 ask 工具调用的全部问题打包成一个
-    // extension_ui_request（method:'ask'）下发，宿主一次答完，替代逐条串行弹窗。
-    // 旧版 omp 无此命令 → 失败静默，继续走原有的逐条 select/input 路径（功能自然降级）。
-    void this.setAskDialog(true).catch(() => undefined)
+    // 进程已在跑：握手早已完成，直接置位（见方法头说明）
+    this.markReady()
   }
 
   /**
@@ -803,6 +852,11 @@ export class OmpSession {
       logWarn('session', '归并帧失败', { type: frame.type, message: String(error) })
       return
     }
+    // 以下补拉/自动应答全是为「本端是会话所有者」准备的：镜像会话（手机/浏览器
+    // 端经命令代理起的会话）一概跳过，由发起端做。两端各挂一份就是双发——
+    // 回合结束各补拉一次 get_state、越界各压一次 compact、ask 各答一次。
+    // 帧归并（applyFrame）不跳过：那才是「桌面实时看到消息」的本体。
+    if (this.mirrored) return
     this.safeVoid('autoAnswerAsk', () => this.autoAnswerAsk(frame))
     // 从空闲进入的新回合（排队消息 / 定时触发等未经 prompt() 的问题）同样按新问题处理
     if (frame.type === 'agent_start' && !wasStreaming) {

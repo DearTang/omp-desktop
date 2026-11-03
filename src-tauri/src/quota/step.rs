@@ -37,8 +37,17 @@ const INTL_API: &str = "https://api.stepfun.ai";
 /// 控制台请求超时（15s 与 MiniMax 网关同量级：失败也不该把面板挂住）
 const TIMEOUT_SEC: u64 = 15;
 
-/// 控制台自己的客户端身份头。缺了会被判未授权（参考实现实证）。
-const OASIS_APPID: &str = "20700";
+/// 控制台自己的客户端身份头 `oasis-appid`。缺了会被判未授权（参考实现实证）。
+///
+/// **国内 10300 / 国际 20700，两者不可互换**（2026-11-03 用有效登录态实测）：
+/// - 国内站 `platform.stepfun.com` + `20700` → `401 oasis-token is embezzled`
+///   （服务端把"令牌不是发给这个 app 的"说成"令牌被盗用"）
+/// - 国内站 + `10300` → `200`，正常返回 Step Plan 额度
+///
+/// 两个值来自控制台前端产物（`appId: _.g ? 20700 : 10300`，`_.g` 是
+/// `NEXT_PUBLIC_USE_OVERSEA`），不是猜的。
+const CN_APPID: &str = "10300";
+const INTL_APPID: &str = "20700";
 const OASIS_PLATFORM: &str = "web";
 
 /// 登录抓取档案 id（`auth_capture` 内置档案的键）。
@@ -52,13 +61,17 @@ const OASIS_PLATFORM: &str = "web";
 struct StepEndpoints {
     console: String,
     api: String,
+    /// 控制台客户端身份头 `oasis-appid`：国内 10300 / 国际 20700。
+    /// 跟着站点走而不是全局常量——拿错值服务端回的是
+    /// `oasis-token is embezzled`（说成"令牌被盗用"，实为 app 不匹配）。
+    appid: &'static str,
 }
 
 fn endpoints(source: &QuotaSource) -> StepEndpoints {
-    let (console, api) = if source.international {
-        (INTL_CONSOLE, INTL_API)
+    let (console, api, appid) = if source.international {
+        (INTL_CONSOLE, INTL_API, INTL_APPID)
     } else {
-        (CN_CONSOLE, CN_API)
+        (CN_CONSOLE, CN_API, CN_APPID)
     };
     // baseUrl 覆盖只对 API 域名生效（控制台域名不随供应商 baseUrl 漂移：
     // 登录抓取的 Cookie 只挂在控制站上，换了域名必然 401）
@@ -67,24 +80,24 @@ fn endpoints(source: &QuotaSource) -> StepEndpoints {
         value => value.trim().trim_end_matches('/').to_string(),
     };
     // 但**站点归属由 baseUrl 说话**：源里填了 `api.stepfun.com` 却开着「国际站」
-    // 开关时（两处各改一半的半错状态），控制台域名必须跟着 API 域名走——
+    // 开关时（两处各改一半的半错状态），控制台域名与 appid 必须跟着 API 域名走——
     // 拿国内 API 域名配国际控制台域名，登录态与余额必然一个都查不到。
     // baseUrl 为空时沿用开关选择的站点（那是用户唯一的站点表态）。
-    let console = console_from_api_host(&api).unwrap_or_else(|| console.to_string());
-    StepEndpoints {
-        console: console.to_string(),
-        api,
-    }
+    let (console, appid) = match console_from_api_host(&api) {
+        Some((host_console, host_appid)) => (host_console, host_appid),
+        None => (console.to_string(), appid),
+    };
+    StepEndpoints { console, api, appid }
 }
 
-/// API 主机 → 同站控制台域名。认不出（自建网关 / 中转）返回 None，
+/// API 主机 → 同站（控制台域名, appid）。认不出（自建网关 / 中转）返回 None，
 /// 让调用方沿用开关选定的站点。
 ///
 /// 不引 `url` crate：这里只需要从 `scheme://host[:port]/...` 里切出 host，
 /// 手写比为一个字段拖进整个 URL 解析器划算（reqwest 的依赖树里也没有它）。
 /// **容忍缺 scheme 的裸主机名**：Base URL 输入框不校验格式，用户可能只填
 /// `api.stepfun.com`，那时也该认出国内站。
-fn console_from_api_host(api_url: &str) -> Option<String> {
+fn console_from_api_host(api_url: &str) -> Option<(String, &'static str)> {
     let rest = api_url.trim();
     // 有 scheme 先剥掉；没有就当整个串就是 host 段
     let rest = match rest.split_once("://") {
@@ -96,10 +109,10 @@ fn console_from_api_host(api_url: &str) -> Option<String> {
     let host = host.rsplit('@').next().unwrap_or(host);
     let host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
     if host == "api.stepfun.com" {
-        return Some(CN_CONSOLE.to_string());
+        return Some((CN_CONSOLE.to_string(), CN_APPID));
     }
     if host == "api.stepfun.ai" {
-        return Some(INTL_CONSOLE.to_string());
+        return Some((INTL_CONSOLE.to_string(), INTL_APPID));
     }
     None
 }
@@ -276,7 +289,7 @@ async fn post_console(
         .timeout(Duration::from_secs(TIMEOUT_SEC))
         .header("Content-Type", "application/json")
         .header("Accept", "application/json")
-        .header("oasis-appid", OASIS_APPID)
+        .header("oasis-appid", endpoints.appid)
         .header("oasis-platform", OASIS_PLATFORM)
         .header("Cookie", cookie)
         .body("{}");
@@ -776,10 +789,38 @@ mod tests {
     /// 配置里 `https://API.StepFun.com:8443/v1` 与规范域名是同一个站。
     #[test]
     fn console_from_api_host_tolerates_port_path_and_case() {
-        assert_eq!(console_from_api_host("https://API.StepFun.com:8443/v1").as_deref(), Some(CN_CONSOLE));
-        assert_eq!(console_from_api_host("https://api.stepfun.ai/v1").as_deref(), Some(INTL_CONSOLE));
-        assert_eq!(console_from_api_host("api.stepfun.com").as_deref(), Some(CN_CONSOLE), "缺 scheme 也要认");
-        assert_eq!(console_from_api_host("https://relay.example.com").as_deref(), None);
-        assert_eq!(console_from_api_host("").as_deref(), None);
+        assert_eq!(
+            console_from_api_host("https://API.StepFun.com:8443/v1"),
+            Some((CN_CONSOLE.to_string(), CN_APPID))
+        );
+        assert_eq!(
+            console_from_api_host("https://api.stepfun.ai/v1"),
+            Some((INTL_CONSOLE.to_string(), INTL_APPID))
+        );
+        assert_eq!(
+            console_from_api_host("api.stepfun.com"),
+            Some((CN_CONSOLE.to_string(), CN_APPID)),
+            "缺 scheme 也要认"
+        );
+        assert_eq!(console_from_api_host("https://relay.example.com"), None);
+        assert_eq!(console_from_api_host(""), None);
+    }
+
+    /// **appid 必须跟着站点走**：国内站发 20700，服务端回的是
+    /// `oasis-token is embezzled`（说成"令牌被盗用"，实为 app 不匹配），
+    /// 用户看到「登录态已失效」却怎么重新登录都好不了
+    /// （2026-11-03 用有效登录态实测：国内站 10300 → 200，20700 → 401）。
+    #[test]
+    fn appid_is_bound_to_the_site_not_a_global_constant() {
+        assert_ne!(CN_APPID, INTL_APPID, "两个站的 appid 必须不同");
+        // 国内默认（开关关 + baseUrl 空）走 10300
+        let cn = QuotaSource::default();
+        assert_eq!(endpoints(&cn).appid, "10300");
+        // 国际默认走 20700
+        let intl = QuotaSource {
+            international: true,
+            ..QuotaSource::default()
+        };
+        assert_eq!(endpoints(&intl).appid, "20700");
     }
 }

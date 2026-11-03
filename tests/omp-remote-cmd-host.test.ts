@@ -13,6 +13,7 @@ const state = vi.hoisted(() => ({
   unlistens: [] as Array<() => void>,
   invoked: [] as Array<{ cmd: string; args?: Record<string, unknown> }>,
   subscribed: [] as string[],
+  mirrored: [] as Array<Record<string, unknown>>,
 }))
 
 vi.mock('@/api/omp/bridge', () => ({
@@ -32,6 +33,15 @@ vi.mock('@/api/omp/bridge', () => ({
     if (cmd === 'remote_cmd_send') return undefined
     return { done: true }
   },
+}))
+// 镜像工厂单独 mock：本文件钉的是「拦截与传参」，不重复镜像会话自身的契约
+// （那在 tests/remote-mirror.test.ts）
+vi.mock('@/services/omp/remote-mirror', () => ({
+  mirrorRemoteSession: async (request: Record<string, unknown>) => {
+    state.mirrored.push(request)
+    return null
+  },
+  REMOTE_SESSION_STARTED_EVENT: 'remote://session-started',
 }))
 
 const { startRemoteCmdHost } = await import('@/services/omp/remote-host')
@@ -110,5 +120,63 @@ describe('远程命令执行器', () => {
       channel: 'remote://status',
       payload: { phase: 'active' },
     })
+  })
+
+  it('agent_start 成功后按 args 建镜像（control 档）', async () => {
+    state.invoked.length = 0
+    state.mirrored.length = 0
+    request({
+      t: 'cmd_request',
+      reqId: 'r4',
+      cmd: 'agent_start',
+      args: { tabId: 'wb-1', cwd: 'F:/work/demo', resume: 'sess-1' },
+      viewOnly: false,
+    })
+    await settle()
+
+    expect(state.mirrored).toEqual([{ tabId: 'wb-1', cwd: 'F:/work/demo', resume: 'sess-1' }])
+    // 应答照常先回手机：镜像失败不该让手机端以为会话没起来
+    expect(sentFrames()[0]).toMatchObject({ reqId: 'r4', ok: true })
+  })
+
+  it('agent_start 被 view 档拒绝时不建镜像', async () => {
+    state.invoked.length = 0
+    state.mirrored.length = 0
+    request({
+      t: 'cmd_request',
+      reqId: 'r5',
+      cmd: 'agent_start',
+      args: { tabId: 'wb-2', cwd: 'F:/work/demo' },
+      viewOnly: true,
+    })
+    await settle()
+
+    expect(state.mirrored).toHaveLength(0)
+    expect(sentFrames()[0]).toMatchObject({ reqId: 'r5', ok: false })
+  })
+
+  it('agent_start 执行失败时不建镜像（没有进程可挂）', async () => {
+    state.invoked.length = 0
+    state.mirrored.length = 0
+    request({
+      t: 'cmd_request',
+      reqId: 'r6',
+      cmd: 'agent_send',
+      args: { tabId: 'wb-3', data: '{}' },
+      viewOnly: false,
+    })
+    await settle()
+
+    // 非 agent_start 命令不触发镜像
+    expect(state.mirrored).toHaveLength(0)
+  })
+
+  it('缺 tabId 的 agent_start 不建镜像', async () => {
+    state.invoked.length = 0
+    state.mirrored.length = 0
+    request({ t: 'cmd_request', reqId: 'r7', cmd: 'agent_start', args: { cwd: 'F:/work/demo' }, viewOnly: false })
+    await settle()
+
+    expect(state.mirrored).toHaveLength(0)
   })
 })

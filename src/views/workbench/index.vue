@@ -11,8 +11,9 @@ import { MyButton, MyDialog, MyDropdown, MyIcon, MyPopover, MySelect, MyTooltip,
 import type { MyDropdownItem, SelectOption } from '@/components/MyUI'
 import ComposerTextarea from './components/ComposerTextarea.vue'
 import { openInApp, pickFolder, gitWorktreeCreate, setPlanPending } from '@/api/omp/commands'
-import { canInvokeCommands, isTauriRuntime } from '@/api/omp/bridge'
+import { canInvokeCommands, isTauriRuntime, listenChannel } from '@/api/omp/bridge'
 import { requestUsageRefresh } from '@/services/omp/usage-refresh'
+import { REMOTE_SESSION_STARTED_EVENT } from '@/services/omp/remote-mirror'
 import { fallbackSlashCommands, loadSkillCommands } from '@/services/omp/skill-commands'
 import type { OmpCatalogModel, OmpModelInfo, SessionMeta } from '@/api/omp/types'
 import {
@@ -2566,6 +2567,7 @@ function closeTask(taskId: string) {
 /** 拖拽悬停提示：Tauri 原生 drag-drop 事件驱动；浏览器预览走 HTML5 事件回退 */
 const dragOver = ref(false)
 let unlistenDragDrop: (() => void) | null = null
+let unlistenMirror: (() => void) | null = null
 
 /**
  * 拖入路径分流：图片进图片通道（走 `prompt.images` 的真多模态），其余进附件清单。
@@ -2614,6 +2616,26 @@ onMounted(async () => {
   // 停/起必须挂 onDeactivated / onActivated，挂在 onBeforeUnmount 上等于不起作用。
   startAutoCompact()
 
+  // 远程镜像会话（手机/浏览器端经命令代理起的会话）：桌面只补一条侧栏可见的
+  // 条目，不切路由、不抢焦点——桌面用户可能正在别的会话干活。条目点开即同步
+  // （注册表里已是 live 会话，路由 watcher 走 openTasks 命中复用，不会 resume）。
+  unlistenMirror = await listenChannel(REMOTE_SESSION_STARTED_EVENT, (payload) => {
+    const tabId = String(payload.tabId ?? '')
+    const taskId = String(payload.taskId ?? '') || tabId
+    if (!tabId) return
+    if (openTasks.value.some((task) => task.tabId === tabId)) return
+    openTasks.value.push({
+      taskId,
+      tabId,
+      title: String(payload.title ?? '') || t('omp.unnamedSession'),
+      workspace: String(payload.workspace ?? ''),
+      ready: true,
+      pendingTitle: false,
+      // 标题槽为空（omp 在 rpc 模式下不写标题）：等用户在本会话发第一条消息补命名
+      pendingUnnamedTitle: true,
+    })
+  })
+
   // Tauri 原生文件拖入：整个工作台作为投放区
   if (isTauriRuntime()) {
     try {
@@ -2638,6 +2660,8 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   unlistenDragDrop?.()
   unlistenDragDrop = null
+  unlistenMirror?.()
+  unlistenMirror = null
   // 卸载兜底（正常路径是下面的 onDeactivated）
   stopAutoCompact()
 })

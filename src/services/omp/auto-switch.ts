@@ -139,6 +139,9 @@ async function applyRule(
   // 运行中会话：即时生效
   const liveIds = new Set<string>()
   for (const session of allSessions()) {
+    // 远程镜像会话的模型由发起端（手机/浏览器）管：这里再切一次就是两端抢写
+    // set_model，界面显示与引擎实际用的模型会错配
+    if (session.mirrored) continue
     const current = session.state.status.model || ''
     const meta = tasks.tasks.find((task) => task.id === session.tabId)
     if (meta) liveIds.add(meta.id)

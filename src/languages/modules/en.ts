@@ -2261,6 +2261,7 @@ export default {
     quotaCredentialBoth: 'Both (session + API key)',
     quotaCredentialBothHint: 'Queries both channels: the Step Plan subscription via the console session, and the pay-as-you-go balance via this provider\'s API key. Shows whichever has data.',
     quotaCredentialStepSingleHint: 'Balance only: the Step Plan allowance (5-hour / weekly windows, the Token Plan monthly Credit pool) is only visible through the console session. Pick "Both" and sign in to StepFun completely under "Credentials → Login capture" — a token captured before sign-in is a device token and shows no subscription.',
+    quotaCredentialStepLoginHint: 'StepFun has no separate login page: the window opens the "Account amount / usage" page — click the sign-in button in its top-right corner, and the session is captured automatically once you are signed in (keep the window open).',
     quotaCredentialMinimaxHint: 'The API key and the login token are two independent channels, and both only query this provider\'s own account: two providers of the same vendor (two accounts) each read their own numbers and never share credentials. Reset cards and credits are only visible with "Login token".',
     quotaAccount: 'Account',
     quotaCredentialCustom: 'Enter separately',

@@ -251,3 +251,87 @@ version}`），远程端在顶部显示「服务端已更新到 x，刷新后生
 读出来：Rust 侧 `read_omp_blob` 只认 hex 文件名且必须落在
 `~/.omp/agent/blobs/` 内（canonicalize 后二次校验），远程端拿 base64 拼
 data URL。桌面端仍走 asset 协议（`convertFileSrc`）同步可得。
+
+## 会话同步（镜像）
+
+远程端开的会话，桌面端**实时可见**：侧栏多一条绿点会话，点开即看到与手机端
+相同的消息流、状态与模型，也能直接操作（发消息 / 切模式 / 停止）。
+
+### 机制
+
+```text
+手机 invokeCommand('agent_start', {tabId, cwd, resume})
+  → __cmd__ 命令代理 → 桌面 remote-host 执行
+  → mirrorRemoteSession()：同 tabId 建 OmpSession(mirrored:true)
+     只绑帧监听，不 spawn、不发 negotiate
+  → emit remote://session-started → 桌面工作台 push openTasks
+```
+
+- **零新增流量、零协议改动**：Rust 本来就把 omp 每帧 `emit_to("main",
+  "omp-frame", …)`，桌面此前缺的只是「谁来听」。帧按 tabId 路由，两端天然一致。
+- **防双 spawn**：镜像会话进了注册表，桌面侧栏点它走 `openTasks` 命中复用，
+  不会再 `--resume` 同一会话文件起第二个 omp 进程（两个进程写同一文件会互踩）。
+  手机点桌面已开的会话同样直接挂载（`openTab` 判 `runtime` 非空即 hydrate）。
+- **条目不抢焦点**：桌面用户可能正在别的会话干活，只补侧栏条目，不切路由。
+
+### 自动行为归发起端
+
+镜像会话跳过一切**主动下发**的自动动作，由手机/浏览器端负责——两端各挂一份
+同一套引擎就是双发：
+
+| 行为 | 桌面镜像 | 发起端（手机/浏览器） |
+|---|---|---|
+| 自动重试（回合失败） | 不挂 | 生效 |
+| 越界兜底压缩 / 切模型压缩 | 跳过 | 生效 |
+| 回合结束补拉 get_state / get_session_stats | 跳过 | 生效 |
+| todo 变化补拉、config_update 补拉模型 | 跳过 | 生效 |
+| ask 自动应答、静默 UI 应答 | 跳过 | 生效 |
+| 自动模型切换（配额/定时规则） | 跳过 | 生效 |
+| 空闲退出、存活上限回收 | 保活豁免 | 生效 |
+| 完成提醒（声音 + 任务栏闪烁） | **生效** | 生效 |
+| 运行记录（侧栏红点 / 异常恢复） | **生效** | 生效 |
+
+后两项保留在桌面：那是桌面用户「知道手机那边跑完了 / 跑失败了」的唯一来源。
+桌面用户显式发起的动作照常——两端共享同一个 omp 进程的 stdin（omp 逐行排队，
+不会乱；切模式/切模型以后写者赢，这是「可操作」的预期代价）。
+
+### 边界
+
+- **配额**：镜像数与本地会话同额度（`liveSessionLimit`，默认 4）。超限时手机
+  照常可用（进程是它的），桌面不同步，仅记 warn。
+- **历史会话恢复**：手机点未运行的会话走 `session_open` → 桌面路由 resume，
+  与镜像正交；resume 会 fork 出新文件 id，桌面的 taskId 随之迁移（与
+  `adoptSessionFileId` 同一批 rekey 动作）。
+- **相关文件**：`src/services/omp/remote-mirror.ts`（工厂）、
+  `OmpSession.attach()` / `mirrored`（rpc-client）、`remote-host.ts` 的
+  `agent_start` 拦截、`workbench/index.vue` 的 `remote://session-started` 监听。
+
+## 链接 fragment 的处理（为什么扫码后直接进工作台）
+
+远程端复用桌面壳后，路由是 hash 模式（`createWebHashHistory`）。而链接里的
+房间密钥恰恰放在 fragment 里（`/r/<room>#<key>`）——vue-router 的
+`createCurrentLocation` 会把它当成自己的路由路径，并补一个前导 `/`（路由路径
+必须以 `/` 开头）。于是初始路由落在 `/<key>`，静态路由表里没有这一条，直接
+落到 `errorRouter` 的 catch-all `/:pathMatch(.*)*`：用户看到桌面壳的 404 页，
+而连接其实是通的（2026-11-03 线上故障）。
+
+修法在 `src/mobile/link-fragment.ts`：模块求值时（它必须是 `main.ts` 的第一个
+import，抢在路由模块之前）判断 fragment 形状是否是房间密钥（22 位 base64url，
+`randomBytes(16).toString('base64url')` 的形状），是就 `replaceState` 抹掉。
+
+- **只认密钥形状**：路由自己的 fragment（`#/workbench`）形状不符，一律不动，
+  深链不受影响；
+- **密钥不丢**：`initialLinkFragment` 已截下原始值，`parseLink()` 也把它写进
+  sessionStorage（刷新免重扫），抹的只是地址栏；
+- **附带收益**：密钥不再留在浏览器历史、书签与截图里——这本来就是「密钥只该
+  在拿到链接的人手上」的一环。
+
+## 网页产物里的 favicon
+
+手机端构建 `publicDir: false`（仓库根的 public/ 有 1MB 级演示视频与地图 JSON，
+不能整份进公网产物），品牌资产由 `vite.mobile.config.ts` 的 `appMarkPlugin`
+单独发出：它读仓库唯一的 `public/favicon.svg`，原样 emit 到产物根。
+
+不发的后果不是「没图标」：relay 的 SPA 兜底会把 index.html 当图片返回
+（`Content-Type: text/html`），侧栏顶排的应用标识与浏览器标签图标同时裂开。
+新增引用 `/` 绝对路径资源时，要么确认它在产物里，要么同样走插件发出。

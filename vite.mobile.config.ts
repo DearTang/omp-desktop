@@ -32,6 +32,31 @@ function versionPlugin(): Plugin {
 }
 
 /**
+ * 把桌面壳的品牌资产（public/favicon.svg）原样发进产物根。
+ *
+ * 为什么不能用 publicDir：本构建把 publicDir 关掉了——仓库根的 public/ 里
+ * 还有 1MB 级的演示视频与地图 JSON，整份复制进公网产物纯属浪费。而侧栏顶排
+ * 的应用标识（WorkbenchSidebar 的 `src="/favicon.svg"`）与 index.html 的
+ * 标签图标都要它：缺了这个文件，relay 的 SPA 兜底会把 index.html 当图片返回，
+ * 表现为左上角图标裂开、标签页图标 404。
+ *
+ * 发文件而不是在 src/mobile/public/ 复制一份：品牌资产只有一份真源
+ * （仓库根 public/favicon.svg），复制出来必然漂移。
+ */
+function appMarkPlugin(): Plugin {
+  return {
+    name: 'app-mark-plugin',
+    generateBundle() {
+      this.emitFile({
+        type: 'asset',
+        fileName: 'favicon.svg',
+        source: readFileSync(resolve(import.meta.dirname, 'public/favicon.svg')),
+      })
+    },
+  }
+}
+
+/**
  * 远程控制端（手机 + 电脑浏览器）的独立构建。
  *
  * 与桌面端 `vite.config.ts` 分开是刻意的，但「依赖隔离」那条已让位给功能一致：
@@ -92,6 +117,7 @@ export default defineConfig(({ mode }) => ({
       dts: false,
     }),
     versionPlugin(),
+    appMarkPlugin(),
   ],
   resolve: {
     // root 变了，别名仍要指向仓库的 src —— 共用的 transcript.ts / markdown.ts 都在那
@@ -108,6 +134,7 @@ export default defineConfig(({ mode }) => ({
   },
   // 仓库根的 public/ 是桌面端的演示资源（demo-assets / geo / favicon）。
   // 手机端一个都用不上，却会被整份复制进部署产物——那是要放到公网机器上的目录。
+  // 唯一需要的是 favicon.svg，由上面的 appMarkPlugin 单独发出。
   publicDir: false,
   build: {
     outDir: resolve(import.meta.dirname, 'dist-mobile'),

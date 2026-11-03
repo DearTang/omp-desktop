@@ -386,6 +386,10 @@ onBeforeUnmount(() => {
           </div>
           <p v-if="isStep && draft.credential === 'both'" class="qd-hint">{{ t('omp.quotaCredentialBothHint') }}</p>
           <p v-else-if="isStep" class="qd-hint">{{ t('omp.quotaCredentialStepSingleHint') }}</p>
+          <!-- StepFun 没有独立登录页：打开的是用量页，未登录要自己点页面上的登录按钮 -->
+          <p v-if="isStep && (draft.credential === 'both' || draft.credential === 'accountToken')" class="qd-hint">
+            {{ t('omp.quotaCredentialStepLoginHint') }}
+          </p>
           <p v-else-if="isMinimax" class="qd-hint">{{ t('omp.quotaCredentialMinimaxHint') }}</p>
           <el-input
             v-if="draft.credential === 'custom'"
