@@ -739,6 +739,54 @@ describe('管理面板', () => {
     }
   })
 
+  /**
+   * 回归：反代后面的公网访客不得因为「出口 IP 落在白名单里」进到面板。
+   *
+   * 实际发生过的事故：lucky 把公网流量转发到内网 relay，relay 不开
+   * `TRUST_PROXY`（反代不透传真实 IP），于是公网访客的来源恒为 lucky
+   * 那台机器的内网 IP。该 IP 又恰好在 `ADMIN_ALLOW_CIDR=192.168.3.0/24`
+   * 里——面板登录页直接对外可开，白名单形同虚设。
+   *
+   * 修法：新增 `ADMIN_DENY_CIDR`，判定优先于白名单。本用例用一个开着
+   * TRUST_PROXY 的实例：socket 是 127.0.0.1（不在白名单），访客来源只看
+   * `x-real-ip` 头——命中黑名单 404，命中白名单 401，其余 404。
+   */
+  test('ADMIN_DENY_CIDR 优先于白名单：反代出口一律 404', async () => {
+    const file = join(tmpdir(), `omp-relay-deny-keys-${process.pid}.json`)
+    const devFile = join(tmpdir(), `omp-relay-deny-dev-${process.pid}.json`)
+    const instance = await startRelay(PORT + 30, {
+      DEVICE_SECRET: '',
+      ENROLL_KEYS_FILE: file,
+      DEVICES_FILE: devFile,
+      ADMIN_PASSWORD_HASH: hashKey(ADMIN_PASSWORD),
+      ADMIN_ALLOW_CIDR: '192.168.1.0/24,127.0.0.0/8',
+      // 反代出口命中黑名单 → 404
+      ADMIN_DENY_CIDR: '192.168.3.0/24',
+      TRUST_PROXY: '1',
+      CONNECT_PER_MIN: '5000',
+    })
+    try {
+      const denied = await fetch(`http://127.0.0.1:${PORT + 30}/admin/api/codes`, {
+        headers: { 'x-real-ip': '192.168.3.232' },
+      })
+      assert.equal(denied.status, 404, '命中黑名单时连 401 都不该给')
+
+      // 同一实例：白名单内的来源照旧 401（黑名单没把白名单一起废掉）
+      const allowed = await fetch(`http://127.0.0.1:${PORT + 30}/admin/api/codes`, {
+        headers: { 'x-real-ip': '192.168.1.50' },
+      })
+      assert.equal(allowed.status, 401, '白名单内来源仍应进到登录流程')
+
+      const other = await fetch(`http://127.0.0.1:${PORT + 30}/admin/api/codes`, {
+        headers: { 'x-real-ip': '10.0.0.9' },
+      })
+      assert.equal(other.status, 404, '既不在白名单也不在黑名单的来源仍是 404')
+    } finally {
+      instance.proc.stdin?.end(); instance.proc.killRelay?.()
+      rmSync(file, { force: true }); rmSync(devFile, { force: true })
+    }
+  })
+
   test('没设口令时面板完全不可用（404）', async () => {
     const file = join(tmpdir(), `omp-relay-noadmin-${process.pid}.json`)
     const instance = await startRelay(PORT + 20, {

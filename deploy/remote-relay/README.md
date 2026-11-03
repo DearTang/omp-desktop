@@ -60,6 +60,7 @@ npm start
 | `SESSION_PUSH_PER_MIN` | `600` | 每台设备每分钟可推送的会话分片数。一个 64 MiB 包约 86 片 |
 | `ADMIN_PASSWORD_FILE` | 无 | 管理面板口令哈希（scrypt 盐+派生）。留空 = 面板完全关闭。**用文件而不是 `ADMIN_PASSWORD_HASH` 环境变量**：哈希里的 `$` 会被 `sh` 当变量展开（`/bin/sh` 在多数发行版是 dash，双引号也挡不住），展开后哈希成残值，表现为「怎么输口令都是 bad_password」而日志里毫无异常 |
 | `ADMIN_ALLOW_CIDR` | `192.168.0.0/16` | 面板来源网段白名单，逗号分隔 CIDR。判定发生在**任何鉴权之前**：不在白名单的请求连 404 都拿不到 |
+| `ADMIN_DENY_CIDR` | 空 | 面板来源**黑名单**，逗号分隔 CIDR，**判定优先于白名单**。给反代出口用的：反代（lucky / frp）后面的公网访客在 relay 看来来源恒为反代那台机器的内网 IP，若它落在白名单里，面板等于对外敞开。把该 IP 填进来即可让公网侧一律 404，内网直连不受影响 |
 | `TRUST_PROXY` | 关闭 | **前面挂了反代时才设 `1`**。开启后采信反代注入的 `X-Real-IP`/`X-Forwarded-For`（真实客户端 IP 只存在于这两个头里）。默认关闭：这两个头是客户端可控的，开着等于让访客自己填网段白名单 |
 | `LOG_FILE` | `./relay.log` | 管理面板日志页读的就是这个文件。`run.sh` 已把 stdout 重定向过去；用 systemd 时改成 journald 的路径即可 |
 | `DEVICE_KEY_TTL_DAYS` | `30` | 设备密钥有效期，到期后桌面端自动重新注册 |
@@ -202,10 +203,13 @@ echo 'ADMIN_ALLOW_CIDR=192.168.0.0/16' >> .env
 
 安全边界，按判定顺序：
 
-1. **来源网段**（`ADMIN_ALLOW_CIDR`）—— 不在白名单的连 404 都拿不到，
+1. **来源黑名单**（`ADMIN_DENY_CIDR`）—— 反代出口地址。反代后面的公网访客
+   在 relay 看来来源恒为反代那台机器的内网 IP，若它恰好在白名单里，网段
+   白名单对公网流量就形同虚设；命中黑名单直接 404，优先级高于白名单
+2. **来源网段**（`ADMIN_ALLOW_CIDR`）—— 不在白名单的连 404 都拿不到，
    探测者看不出这里有个面板
-2. **面板是否启用** —— 没配口令哈希就当不存在
-3. **会话** —— 登录后发 HttpOnly + SameSite=Strict 的 cookie，24 小时过期；
+3. **面板是否启用** —— 没配口令哈希就当不存在
+4. **会话** —— 登录后发 HttpOnly + SameSite=Strict 的 cookie，24 小时过期；
    每 IP 每 15 分钟 5 次登录尝试，超了 429
 
 所有动作（登录成功与否、生成、停用、吊销、限流）都进审计日志，
@@ -269,6 +273,13 @@ TLS 建议交给 nginx / Caddy，本服务只管 WS。
 就等于让访客自己填网段白名单——加一个 `X-Real-IP: 192.168.0.1` 就能从外网
 进到面板的登录流程，登录限流也能靠轮换该头绕过去。
 
+**反代不注入真实 IP 时（lucky / frp 默认不透传），必须配 `ADMIN_DENY_CIDR`**。
+这种情况下 relay 看到的来源恒为反代那台机器的内网 IP：若该 IP 恰好在
+`ADMIN_ALLOW_CIDR` 里，公网访客就能打开面板登录页。判断方法很简单——
+在 relay 日志里看 `admin_audit` 的 `peer`：外网访客记为哪个 IP，就把哪个 IP
+填进黑名单。本机实测过一次：lucky 装在 `192.168.3.232`，白名单写着
+`192.168.3.0/24`，公网 `/admin` 直接 200。
+
 ```nginx
 location /ws {
     proxy_pass http://127.0.0.1:8787;
@@ -287,6 +298,12 @@ location / {
     proxy_set_header X-Real-IP         $remote_addr;
     proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
 }
+```
+
+反代不透传真实 IP 时，`.env` 里补一行（写反代那台机器的内网地址）：
+
+```bash
+echo 'ADMIN_DENY_CIDR=192.168.3.232/32' >> .env
 ```
 
 ## systemd

@@ -110,6 +110,18 @@ const ADMIN_ALLOW_CIDR = env('ADMIN_ALLOW_CIDR', '192.168.0.0/16')
   .map((item) => item.trim())
   .filter(Boolean)
 /**
+ * 面板来源**黑名单**，逗号分隔 CIDR，默认空。判定优先于白名单。
+ *
+ * 存在的理由：反代（lucky / frp / nginx 反代到本服务）后面的公网访客，
+ * 在 relay 看来来源恒为反代那台机器的内网 IP。若该 IP 恰好落在
+ * `ADMIN_ALLOW_CIDR` 里，网段白名单对公网流量就形同虚设——面板登录页
+ * 直接对外可开。把反代出口地址填到这里，公网侧一律 404，内网直连不受影响。
+ */
+const ADMIN_DENY_CIDR = env('ADMIN_DENY_CIDR', '')
+  .split(',')
+  .map((item) => item.trim())
+  .filter(Boolean)
+/**
  * 管理口令哈希（scrypt$盐$派生）。留空 = 面板完全关闭。
  *
  * **优先读 ADMIN_PASSWORD_FILE**。这不是偏好而是必需：scrypt 哈希里的 `$`
@@ -760,9 +772,24 @@ const ADMIN_CIDRS = ADMIN_ALLOW_CIDR.map((item) => {
   return { base: (base & mask) >>> 0, mask }
 }).filter(Boolean)
 
+/** 黑名单同一套解析；写错的一条忽略，不影响其余条目。 */
+const ADMIN_DENY_CIDRS = ADMIN_DENY_CIDR.map((item) => {
+  const [address, bits] = item.split('/')
+  const base = ipToNumber(address)
+  const prefix = Number(bits ?? 32)
+  if (!base || !Number.isFinite(prefix) || prefix < 0 || prefix > 32) {
+    log.warn('admin_deny_cidr_invalid', { cidr: item })
+    return null
+  }
+  const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0
+  return { base: (base & mask) >>> 0, mask }
+}).filter(Boolean)
+
 function ipAllowed(ip) {
   const value = ipToNumber(ip)
   if (!value) return false
+  // 黑名单优先：反代出口 IP 命中即拒，不看白名单
+  if (ADMIN_DENY_CIDRS.some((cidr) => (value & cidr.mask) >>> 0 === cidr.base)) return false
   return ADMIN_CIDRS.some((cidr) => (value & cidr.mask) >>> 0 === cidr.base)
 }
 
@@ -878,14 +905,14 @@ function audit(req, action, target, ok, reason = '') {
 /**
  * 管理面板的请求分发。返回 false 表示「不是本函数该管的」。
  *
- * 顺序：网段 → 面板是否启用 → 会话 → 具体路由。**网段在最前**是安全要求，
- * 其余的顺序只影响提示是否友好。
+ * 顺序：网段（黑名单 → 白名单）→ 面板是否启用 → 会话 → 具体路由。
+ * **网段在最前**是安全要求，其余的顺序只影响提示是否友好。
  */
 async function handleAdmin(req, res) {
   const path = (req.url ?? '').split('?')[0]
   if (!path.startsWith('/admin')) return false
 
-  // 1) 网段白名单。早于一切：探测者拿到的应当是 404 而不是 401。
+  // 1) 网段（黑名单优先于白名单）。早于一切：探测者拿到的应当是 404 而不是 401。
   if (!ipAllowed(clientIp(req))) {
     res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
     res.end('not found')
