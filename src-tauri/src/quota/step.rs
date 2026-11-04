@@ -293,12 +293,15 @@ async fn usable_console_session(
 /// - `credential = accountToken`：控制台登录态 → 订阅额度（Coding/Token Plan）；
 /// - `credential = providerKey | custom`：API Key → 账户余额；
 /// - `credential = both`：两条都查，合并进同一快照（余额附在订阅额度后面）。
+/// 返回 `(快照, 原始响应)`：第二项是 `{ rate, balance, planName }` 合成对象
+/// （控制台与 API 两侧的原始响应都在里面），供自定义提取脚本重解析用
+/// （见 [`super::super::query`]）。
 pub async fn query_step(
     source: &QuotaSource,
     credential: &str,
     profile: &str,
     app: Option<&tauri::AppHandle>,
-) -> Result<QuotaSnapshot, String> {
+) -> Result<(QuotaSnapshot, Value), String> {
     let mut snapshot = QuotaSnapshot::new(&source.provider_id, &source.provider_name);
     let endpoints = endpoints(source);
     snapshot.base_url = endpoints.api.clone();
@@ -310,15 +313,18 @@ pub async fn query_step(
     // 反过来（一边失败就把 error 写进快照）会让「只想要余额」的用户在
     // 正常余额旁边看到一条「尚未获取控制台登录态」——纯误导。
     let mut console_error = String::new();
+    // 给脚本的原始响应：控制台侧塞 `rate`，API 侧塞 `balance`
+    let mut raw = serde_json::Map::new();
 
     if want_console {
         match usable_console_session(app, profile, &endpoints).await {
             Some(session) => match query_plan(&endpoints, &session).await {
-                Ok((metrics, plan_name)) => {
+                Ok((metrics, plan_name, rate_body)) => {
                     snapshot.metrics.extend(metrics);
                     if !plan_name.is_empty() {
                         snapshot.plan_name = plan_name;
                     }
+                    raw.insert("rate".into(), rate_body);
                 }
                 // 登录态拿不到订阅数据时报明确原因：只说「查询失败」会让
                 // 用户以为配置错了，实际是没登录控制台
@@ -335,7 +341,10 @@ pub async fn query_step(
             balance_error = "请先填写 API Key".into();
         } else {
             match query_account_balance(&endpoints, key).await {
-                Ok(metrics) => snapshot.metrics.extend(metrics),
+                Ok((metrics, balance_body)) => {
+                    snapshot.metrics.extend(metrics);
+                    raw.insert("balance".into(), balance_body);
+                }
                 Err(error) => balance_error = error,
             }
         }
@@ -346,7 +355,10 @@ pub async fn query_step(
     }
     // 有数据但另一条通道失败了：把失败原因带上，用户能看到「为什么只有一栏」
     snapshot.error = side_error(want_console, want_balance, &console_error, &balance_error);
-    Ok(snapshot)
+    if !snapshot.plan_name.is_empty() {
+        raw.insert("planName".into(), Value::String(snapshot.plan_name.clone()));
+    }
+    Ok((snapshot, Value::Object(raw)))
 }
 
 /// 两条通道都没数据时报哪条错。登录态优先——订阅额度只在它下面可见，
@@ -379,10 +391,12 @@ fn side_error(want_console: bool, want_balance: bool, console_error: &str, balan
 /* ---------- Step Plan 订阅额度 ---------- */
 
 /// 查订阅额度 + 套餐名。套餐名失败不阻塞用量（与智谱同策略）。
+/// 返回 `(metrics, 套餐名, 原始响应)`：第三项供自定义提取脚本重解析用
+/// （见 [`super::super::query`]）。
 async fn query_plan(
     endpoints: &StepEndpoints,
     session: &ConsoleSession,
-) -> Result<(Vec<QuotaMetric>, String), String> {
+) -> Result<(Vec<QuotaMetric>, String, Value), String> {
     let payload = post_console(endpoints, session, "QueryStepPlanRateLimit").await?;
     let metrics = parse_plan_metrics(&payload)?;
     let plan_name = post_console(endpoints, session, "GetStepPlanStatus")
@@ -390,7 +404,7 @@ async fn query_plan(
         .ok()
         .and_then(|status| parse_plan_name(&status))
         .unwrap_or_default();
-    Ok((metrics, plan_name))
+    Ok((metrics, plan_name, payload))
 }
 
 /// 控制台 Cookie 头：只带抓到的两把，token 先过非法字符校验。
@@ -662,7 +676,10 @@ fn parse_plan_name(body: &Value) -> Option<String> {
 /* ---------- 账户余额（按量计费） ---------- */
 
 /// `GET {api}/v1/accounts` → 余额 + 充值 + 赠送三档金额。
-async fn query_account_balance(endpoints: &StepEndpoints, api_key: &str) -> Result<Vec<QuotaMetric>, String> {
+///
+/// 返回 `(metrics, 原始响应)`：第二项供自定义提取脚本重解析用
+/// （见 [`super::super::query`]）。
+async fn query_account_balance(endpoints: &StepEndpoints, api_key: &str) -> Result<(Vec<QuotaMetric>, Value), String> {
     let response = crate::http::client()
         .get(format!("{}/v1/accounts", endpoints.api))
         .timeout(Duration::from_secs(TIMEOUT_SEC))
@@ -681,7 +698,8 @@ async fn query_account_balance(endpoints: &StepEndpoints, api_key: &str) -> Resu
     }
     let body: Value =
         serde_json::from_str(&text).map_err(|error| format!("StepFun 账户响应不是合法 JSON：{error}"))?;
-    parse_balance(&body)
+    let metrics = parse_balance(&body)?;
+    Ok((metrics, body))
 }
 
 /// 账户响应 → 金额档位。`data` 包裹与平铺两种形状都认（网关有时会包一层）。

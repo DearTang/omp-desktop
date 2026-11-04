@@ -1,0 +1,117 @@
+# 配额提取脚本（安全模型与 API）
+
+配额查询的「响应 → 档位」这一步由**用户可编辑的 JS 脚本**完成。本文记三件事：
+安全模型（为什么可以跑用户代码）、脚本 API、四家内置默认脚本的形状。
+
+代码位置：
+
+| 层 | 文件 |
+|----|------|
+| 执行器（boa 沙箱、上限、错误分类、形状校验） | `src-tauri/src/quota/script.rs` |
+| 四家默认脚本生成器 + 老配置迁移 | `src-tauri/src/quota/scripts.rs` |
+| 协议字段（`extractor`）与查询分发 | `src-tauri/src/quota/mod.rs` |
+| 编辑器与保存确认 | `src/views/settings/components/QuotaSpecEditor.vue`、`QuotaQueryDialog.vue` |
+
+## 安全模型（这是有意的反转）
+
+项目此前的规定是「配额查询不执行用户脚本」：提取走声明式点路径映射
+（`MetricSpec` + `paths` 候选表），Rust 零执行面。2026-11 起改为用户脚本，
+**属于安全模型的 intentional 变更**，理由与边界如下。
+
+**为什么改**：点路径表达不了三家的真实判别逻辑——智谱要按
+`type + unit + number` 三元组判定窗口、MiniMax 要按 `model_name` 挑
+`general` 并做状态门控、StepFun 要按 `plan_family` 分辨两套套餐形状并
+汇总 credit 桶。结果是这三家的解析逻辑被整体藏在 Rust 里，用户看不见也
+改不动；控制台一改字段名（StepFun 实际发生过），只能等发版。
+
+**边界**（脚本碰不到的东西）：
+
+- HTTP 层全在 Rust 侧：URL、鉴权头、Cookie、超时、重试都由适配器管，
+  脚本只收到**已经取到的响应 JSON**；
+- boa 引擎默认没有 `fetch` / `XMLHttpRequest` / `fs` / `process` / `require`，
+  脚本没有 IO 入口，碰不到文件、网络与已保存的凭据；
+- 死循环与深递归有原生上限：循环 200 万次、递归 512 层，实测异常时
+  1 秒内报错退出，不卡死轮询；
+- 脚本产物经过形状校验（`kind` / `window` 白名单、`key` 非空）才会进快照。
+
+**知情同意**：保存**自定义**脚本（与默认脚本不同）时弹一次执行确认，
+界面上常驻提示；默认脚本（我们生成的）不需要确认。见
+`QuotaQueryDialog.vue` 的 `confirmSave()`。
+
+## 脚本 API
+
+```js
+// response：供应商返回的 JSON（Rust 侧已解析）。
+//   全局变量 response 与函数参数两种方式都能拿到它。
+// 返回：统一协议对象。planName / accountLabel 可选，缺则沿用适配器填的值。
+function extract(response) {
+  return {
+    planName: 'Plus',              // 可选：套餐名
+    accountLabel: 'a@b.c',         // 可选：账号标识
+    metrics: [                     // 主配额（必填，可为空数组）
+      {
+        key: 'fiveHour',           // 必填，快照内唯一
+        kind: 'percent',           // percent | credits | amount | count
+        window: 'fiveHour',        // fiveHour | week | month | none
+        unit: '%',                 // 展示单位，可空串
+        label: '',                 // 展示名，空 = 前端按 kind 推导
+        usedPercent: 37,           // 已用占比（0-100）
+        used: 1000,                // 已用量（绝对量）
+        total: 4000,               // 总量
+        remaining: 3000,           // 剩余量
+        resetsAt: 1777528800,      // 重置时刻：秒/毫秒时间戳或 ISO 串
+      },
+    ],
+    supplements: [],               // 补充指标，与 metrics 同形状
+  }
+}
+```
+
+数值字段允许 `number` 或数字串（`"400000000"`），时间戳允许秒 / 毫秒 /
+ISO 三种，都由 Rust 复用既有 `as_number` / `timestamp_to_rfc3339` 归一化。
+每项只需填与 `kind` 匹配的字段：`percent` 给 `usedPercent`，
+`amount` / `credits` / `count` 给 `used` / `total` / `remaining`。
+
+错误分三类，都带可行动文案（试查询时原样展示）：
+
+| 类别 | 触发 | 文案要点 |
+|------|------|----------|
+| 语法错误 | boa `SyntaxError` | 含位置 |
+| `extract` 缺失或不是函数 | 脚本没定义入口 | 「脚本需定义 function extract(response)」 |
+| 运行时异常 | 抛错 / 超出资源上限 | 原样带上；`RuntimeLimitError` 额外说明循环上限与递归层数 |
+
+## 四家默认脚本
+
+`default_script(preset, source)` 生成，与 Rust 适配器逻辑**逐 fixture 等价**
+（`scripts.rs` 的单测用 `adapters.rs` 同一批真实响应样本对照）。要点：
+
+- **New API / one-api**：路径读取 + `quota` 字段按 500000 折算美元；
+  周用量落 `supplements`。
+- **智谱 GLM Coding Plan**：遍历 `data.limits[]`，按
+  `type + unit + number` 三元组判别窗口；`TIME_LIMIT` 类型落
+  `supplements`；未知组合兜底落周档。
+- **MiniMax Coding Plan**：`model_remains[]` 里挑 `model_name === 'general'`；
+  `current_*_status` 门控（`3` 不限量不展示、`2` 耗尽按 100% 展示、
+  百分比缺失也不丢档）；积分余额并进 `raw.credit`。
+- **StepFun Step Plan**：双通道合成 `{ rate, balance, planName }`；
+  Coding Plan 走 `five_hour / weekly` 剩余比例（重置时刻为 0 视为
+  「本套餐没有这个窗口」，Token Plan 靠这个区分），Token Plan
+  汇总 `credit_buckets` 的 total/residual（桶不完整回落剩余比例）；
+  余额三档（可用余额 / 累计充值 / 赠送金额）。
+
+**恢复默认**：编辑器里一键拿新生成的默认脚本盖掉草稿。切换查询模板时，
+若用户没改过脚本会跟着换，改过则保留。
+
+## 存量配置迁移
+
+老配置的 `request`（声明式字段映射）在**读入时**一次性迁成等价脚本并落盘
+（`migrate_request_to_script`）：路径表译成 JS 的点路径读取，
+`pathSpec.scale`（New API 的 500000 折算）译成乘法。迁完 `request` 只是
+遗留字段，不再参与查询；智谱 / MiniMax / StepFun 的 `request` 从来是空的
+（逻辑在 Rust 适配器里），这三家实际走默认脚本。
+
+## 轮询与托盘
+
+`quota_refresh_all` 每 30 秒查全部启用的源，产出同一份快照给
+`refresh_tray` 与 `quota://updated` 广播——悬浮面板、悬浮球、托盘三处同源。
+脚本执行在 Rust 侧，所以托盘与悬浮窗拿到的就是脚本算出的档位。

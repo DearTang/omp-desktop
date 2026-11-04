@@ -1,6 +1,7 @@
 /** Global store 状态接口（web-next 精简版） */
 import type { ShortcutId } from '@/config/shortcuts'
 import type { CustomProseTheme } from '@/config/proseThemes'
+import type { AppearanceTheme } from '@/config/appearanceThemes'
 
 export interface GlobalState {
   isDark: boolean
@@ -43,6 +44,14 @@ export interface GlobalState {
    * id 撞车时以内置为准；上限见 config/proseThemes.ts。
    */
   customProseThemes: CustomProseTheme[]
+  /**
+   * 外观主题（外观设置的命名快照）：把当前全部外观调整固化成一套，
+   * 点击一键整套切换（读取 / 应用 / 上限见 config/appearanceThemes.ts）。
+   *
+   * 与 customProseThemes 的分工：那是我方资产（用户自己写的 CSS 库），
+   * 这是用户偏好（每次调整后的存档）。删主题不碰 CSS 库。
+   */
+  appearanceThemes: AppearanceTheme[]
 }
 
 /** Auth store 状态接口 */

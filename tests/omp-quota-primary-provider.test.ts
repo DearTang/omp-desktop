@@ -21,6 +21,7 @@ function source(providerId: string, enabled = true): QuotaSource {
     credential: 'providerKey',
     customCredential: '',
     baseUrl: '',
+    extractor: '',
     request: {
       method: 'GET',
       url: '',

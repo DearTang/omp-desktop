@@ -24,10 +24,24 @@ vi.mock('@/stores/modules/quota', async (importOriginal) => {
   return { ...actual, useQuotaStore: () => ({ testSource: vi.fn() }) }
 })
 
+// confirmDialog 一律 reject（= 用户点取消）：保存确认那两道闸问完就 return，
+// 不会真的弹窗。partial mock 保住 MyUI 其余导出（MyButton/MyDialog/MyIcon/toast）
+// vi.hoisted：vi.mock 的工厂被提升到文件顶部，拿不到后面才初始化的 const
+const { confirmDialogMock } = vi.hoisted(() => ({ confirmDialogMock: vi.fn().mockRejectedValue(new Error('cancel')) }))
+vi.mock('@/components/MyUI', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/MyUI')>()
+  return { ...actual, confirmDialog: confirmDialogMock }
+})
+
 setupMyUII18n(i18n)
 
-function withMetric(source: QuotaSource): QuotaSource {
-  source.request.metrics.push({
+/** 复刻 ModelsPanel 传参形态：顶层浅拷贝普通对象，嵌套仍是 store 的 reactive Proxy。
+ * enabled=true：开关关闭时配置区整体收起，开着才能覆盖渲染路径。
+ * request.metrics 放一条：深拷贝断言要有个嵌套数组可改 */
+function shallowCopiedFromStore(): { source: QuotaSource; stored: QuotaSource } {
+  const stored = blankQuotaSource('wu-gateway', '吴网关')
+  stored.enabled = true
+  stored.request.metrics.push({
     key: 'quota',
     kind: 'amount',
     window: 'none',
@@ -39,14 +53,6 @@ function withMetric(source: QuotaSource): QuotaSource {
     remaining: { paths: [] },
     resetsAt: { paths: [] },
   })
-  return source
-}
-
-/** 复刻 ModelsPanel 传参形态：顶层浅拷贝普通对象，嵌套仍是 store 的 reactive Proxy。
- * enabled=true：开关关闭时配置区整体收起，开着才能覆盖渲染路径 */
-function shallowCopiedFromStore(): { source: QuotaSource; stored: QuotaSource } {
-  const stored = withMetric(blankQuotaSource('wu-gateway', '吴网关'))
-  stored.enabled = true
   const state = reactive({ list: [stored] })
   return { source: { ...state.list[0] }, stored }
 }
@@ -83,17 +89,29 @@ describe('配额查询对话框草稿拷贝', () => {
   it('模板占位符文案按字面量渲染（裸 {{xxx}} 是 vue-i18n 非法嵌套插值，会让对话框渲染失败）', async () => {
     const { source } = shallowCopiedFromStore()
     await mountDialog(source)
-    // MyDialog/ElDialog teleport 到 body，从 body 取文本
+    // MyDialog/ElDialog teleport 到 body，从 body 取文本。
+    // generic-http 的模板说明里带三个占位符字面量，是这条路径上唯一
+    // 会出现 {{xxx}} 的地方（凭据 / 脚本区都不再渲染占位符）。
     const text = document.body.textContent ?? ''
 
     expect(text).toContain('{{baseUrl}}')
     expect(text).toContain('{{apiKey}}')
-    expect(text).toContain('Bearer {{apiKey}}')
+    expect(text).toContain('{{providerId}}')
+  })
+
+  it('提取脚本编辑器在场：适配器模板也能看到脚本（解析逻辑不再藏在 Rust 里）', async () => {
+    const { source } = shallowCopiedFromStore()
+    await mountDialog(source)
+    const text = document.body.textContent ?? ''
+
+    expect(text).toContain('提取脚本')
+    // 旧的「字段映射」编辑器整套退场
+    expect(text).not.toContain('请求与字段映射')
   })
 })
 
 describe('StepFun 查询模板（step-plan）', () => {
-  it('双通道凭据项与站点开关可见；请求编辑器收起（形状由 Rust 适配器固定）', async () => {
+  it('双通道凭据项与站点开关可见；脚本编辑器在场（形状由 Rust 适配器固定，但脚本可见可改）', async () => {
     const source = blankQuotaSource('stepfun', 'StepFun')
     source.enabled = true
     source.preset = 'step-plan'
@@ -104,8 +122,8 @@ describe('StepFun 查询模板（step-plan）', () => {
     expect(text).toContain('两者都要（登录态 + API Key）')
     // 国际站开关走 StepFun 自己的域名文案
     expect(text).toContain('国际站（api.stepfun.ai）')
-    // 声明式请求编辑器不该出现（step-plan 是适配器模板）
-    expect(text).not.toContain('请求与字段映射')
+    // 提取脚本编辑器对适配器模板也显示
+    expect(text).toContain('提取脚本')
   })
 
   it('切到 step-plan 时预选双通道凭据（省得用户自己发现要切）', async () => {
@@ -124,5 +142,39 @@ describe('StepFun 查询模板（step-plan）', () => {
 
     expect(vm.draft.preset).toBe('step-plan')
     expect(vm.draft.credential).toBe('both')
+  })
+})
+
+describe('自定义脚本的保存确认（安全模型变更的知情同意）', () => {
+  it('脚本被改过且没试查询过时，保存要先过执行确认，取消则不发 save', async () => {
+    // 对话框是静态 import confirmDialog 的，所以 mock 必须在模块加载前就位：
+    // 放在文件顶部，见 vi.mock('@/components/MyUI') 处的 partial mock
+    const source = blankQuotaSource('stepfun', 'StepFun')
+    source.enabled = true
+    // 草稿脚本非空、且与还没拉回的默认脚本不同 → extractorDirty 为真
+    source.extractor =
+      'function extract(r) { return { metrics: [{ key: "a", kind: "amount", window: "none", unit: "CNY", remaining: 1 }] } }'
+    const wrapper = await mountDialog(source)
+    const vm = wrapper.vm as unknown as { save: () => void }
+
+    vm.save()
+    await vi.waitFor(() => expect(confirmDialogMock).toHaveBeenCalled())
+
+    // mock 一律 reject（= 用户点取消）→ 不向上发 save，对话框保持打开
+    expect(wrapper.emitted('save')).toBeUndefined()
+  })
+
+  it('没改过脚本（等于默认脚本）时不弹执行确认，直接保存', async () => {
+    const source = blankQuotaSource('stepfun', 'StepFun')
+    source.enabled = true
+    // extractor 留空：刷新默认脚本之后草稿仍等于默认值 → 不算自定义
+    const wrapper = await mountDialog(source)
+    const vm = wrapper.vm as unknown as { save: () => void }
+
+    vm.save()
+    await vi.waitFor(() => expect(confirmDialogMock).toHaveBeenCalled())
+    // 没数据那道闸仍会问（一次），但问的不是「执行确认」那条
+    const messages = confirmDialogMock.mock.calls.map((call) => String(call[0]?.message ?? ''))
+    expect(messages.some((text) => text.includes('任意 JavaScript'))).toBe(false)
   })
 })

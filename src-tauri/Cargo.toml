@@ -1,6 +1,6 @@
 [package]
 name = "ompdesktop"
-version = "1.78.2"
+version = "1.79.0"
 description = "OMP Desktop — oh-my-pi 编码代理桌面客户端（MyUI + Tauri v2）"
 edition = "2021"
 
@@ -40,6 +40,12 @@ serde_json = "1"
 # 托盘配额重置时间本地化显示（tray.rs）
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 serde_yaml = "0.9"
+# 配额提取脚本引擎（quota/script.rs）：用户可编辑的 JS 脚本把供应商响应
+# 提取成统一 metric。选 boa 而不是 QuickJS 系（rquickjs/quick-js）的理由：
+# 纯 Rust 无 C 依赖，Windows 上不用踩 cc 编译坑；本身无 IO 能力
+# （碰不到文件/网络/凭据），天然沙箱。死循环与深递归靠 RuntimeLimits 兜住
+# （实测 100 万次循环 522ms 内报错退出，不会卡死轮询）。
+boa_engine = "0.22"
 base64 = "0.22"
 # 托盘「导出日志」打 zip（log_export.rs）。
 # 只开 deflate + flate2 后端：默认特性会拖进 zstd/lzma/bzip2 一堆压缩器，

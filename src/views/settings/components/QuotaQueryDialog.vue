@@ -4,25 +4,26 @@
  *
  * 布局对齐 cc-switch 的用量查询配置面板：顶部启用开关卡片（关闭时收起全部
  * 配置、试查询按钮禁用）→ 查询模板 chip 按钮组 + 模板专属参数 → 凭据 →
- * 通用配置 → 声明式请求与字段映射（仅声明式模板显示）→ 试查询结果。
+ * 通用配置 → 提取脚本 → 试查询结果。
  *
  * 与 cc-switch 的差异（我们的功能多出的部分，都保留）：
- * - 不跑用户 JS：提取器脚本换成「声明式请求 + 点路径候选表」，Rust 零执行面；
+ * - 提取逻辑对用户可见：每个模板一份默认脚本（Rust 生成），改脚本即改解析；
  * - 凭据三模式：沿用供应商 Key / 登录抓取的官网 token / 单独填写；
- * - 适配器模板（智谱 / MiniMax）带国内、国际双站点开关；
+ * - 适配器模板（智谱 / MiniMax / StepFun）带国内、国际双站点开关；
  * - 试查询结果就地列出全部档位，而不是只弹一条 toast 摘要。
  *
  * 职责边界：这里**只配置**，不写 store；保存时把草稿交回 ModelsPanel 统一落盘。
- * 「试查询」直接调 Rust 的 quota_query_test，不落盘——用户要先确认路径填对，
- * 再决定要不要为这个供应商开启常驻轮询。
+ * 「试查询」直接调 Rust 的 quota_query_test，不落盘——用户要先确认脚本能跑出
+ * 想要的档位，再决定要不要为这个供应商开启常驻轮询。
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, MyDialog, MyIcon } from '@/components/MyUI'
-import type { QuotaMetricSpec, QuotaPathSpec, QuotaSnapshot, QuotaSource } from '@/api/omp/types'
+import { MyButton, MyDialog, MyIcon, confirmDialog } from '@/components/MyUI'
+import QuotaSpecEditor from './QuotaSpecEditor.vue'
+import type { QuotaSnapshot, QuotaSource } from '@/api/omp/types'
 import { metricLabel, metricValueText, snapshotTitle } from '@/utils/quota'
 import { useQuotaStore, quotaDisplayMode } from '@/stores/modules/quota'
-import { accountTokenStatus, openLoginCapture, quotaLoginProfile } from '@/api/omp/commands'
+import { accountTokenStatus, openLoginCapture, quotaDefaultScript, quotaLoginProfile } from '@/api/omp/commands'
 import { canInvokeCommands, isTauriRuntime, listenChannel } from '@/api/omp/bridge'
 
 defineOptions({ name: 'QuotaQueryDialog' })
@@ -46,12 +47,12 @@ const quotaStore = useQuotaStore()
  * 嵌套属性仍是 reactive Proxy——structuredClone 碰到 Proxy 会抛 DataCloneError，
  * 对话框直接打不开；QuotaSource 是纯 JSON 数据，走 JSON 通道先脱壳再克隆。
  *
- * 顺手补齐 `request.supplements`：存量配置（该字段是后加的）读进来是 undefined，
- * 而模板要 `v-for` 遍历它——不补的话老配置一打开编辑器就白屏。
+ * 顺手把 `extractor` 补齐成空串：存量配置没有这个字段，读进来是 undefined，
+ * 而编辑器要 `v-model` 一个 string（可选字段会被 vue-tsc 判成 string|undefined）。
  */
 function cloneSource(source: QuotaSource): QuotaSource {
   const copy = JSON.parse(JSON.stringify(source)) as QuotaSource
-  copy.request.supplements ??= []
+  copy.extractor ??= ''
   return copy
 }
 
@@ -68,6 +69,8 @@ watch(
 const testing = ref(false)
 const tested = ref<QuotaSnapshot | null>(null)
 const testError = ref('')
+/** 提取脚本自身的问题（语法错 / 返回形状不对），展示在编辑器里 */
+const scriptError = ref('')
 
 /* ---------- 登录 token 模式：抓取入口 + 已捕获状态 ---------- */
 
@@ -132,7 +135,11 @@ async function openLoginCaptureForProvider(): Promise<void> {
 watch(
   () => [props.modelValue, props.source.providerId] as const,
   ([open]) => {
-    if (open) void refreshTokenStatus()
+    if (open) {
+      void refreshTokenStatus()
+      // 默认脚本要等 preset 就绪：草稿还没换上新 preset 就拉，拿到的是旧模板的
+      void refreshDefaultScript(false)
+    }
   },
   { immediate: true },
 )
@@ -165,8 +172,9 @@ const isMinimax = computed(() => draft.value.preset === 'minimax-coding-plan')
 const isStep = computed(() => draft.value.preset === 'step-plan')
 const isNewApi = computed(() => draft.value.preset === 'newapi-balance')
 const isGeneric = computed(() => draft.value.preset === 'generic-http')
-/** 适配器类模板：请求形状由 Rust 侧适配器固定，无需展示声明式编辑器 */
-const showRequestEditor = computed(() => !isZhipu.value && !isMinimax.value && !isStep.value)
+/** 声明式模板（generic-http / newapi-balance）：请求在 Rust 侧按 request 拼，
+ *  用户可调的是超时；URL 走 baseUrl + 模板占位符，不需要单独填 */
+const isDeclarative = computed(() => isGeneric.value || isNewApi.value)
 /** 适配器模板的国内 / 国际双站点切换：域名与鉴权都不同，文案跟模板走 */
 const showInternational = computed(() => isZhipu.value || isMinimax.value || isStep.value)
 const internationalLabelKey = computed(() => {
@@ -192,76 +200,56 @@ function applyPreset(value: string): void {
   if (value === 'step-plan' && draft.value.credential === 'providerKey') {
     draft.value.credential = 'both'
   }
+  // 换模板就换默认脚本：用户没改过（草稿还等于上一个模板的默认脚本或为空）时
+  // 直接换成新模板的，省一次手动「恢复默认」。已经手改过就留着，由用户决定。
+  if (!extractorDirty.value) void refreshDefaultScript(true)
   tested.value = null
   testError.value = ''
+  scriptError.value = ''
 }
 
-function pathSpec(value: string): QuotaPathSpec {
-  return { paths: value.split(/[,\n]/).map((item) => item.trim()).filter(Boolean) }
-}
+/* ---------- 提取脚本 ---------- */
 
-function pathsOf(spec: QuotaPathSpec | undefined): string {
-  return (spec?.paths ?? []).join(', ')
-}
+/** 该 preset 的默认脚本（Rust 生成；取不到时为空串，编辑器不显示「恢复默认」） */
+const presetDefaultScript = ref('')
 
-function pathSetter(metric: QuotaMetricSpec, field: keyof QuotaMetricSpec): (value: unknown) => void {
-  return (value: unknown) => {
-    ;(metric[field] as QuotaPathSpec) = pathSpec(String(value))
+/**
+ * 草稿里的脚本是否被用户改过（相对默认脚本）。
+ *
+ * 用于「切换模板时要不要自动换脚本」：没改过就换，改过就留着——
+ * 否则用户在手改过的脚本旁边切一下模板，改动就没了。
+ */
+const extractorDirty = computed(() => {
+  const current = draft.value.extractor ?? ''
+  if (!presetDefaultScript.value) return current.trim().length > 0
+  return current !== presetDefaultScript.value
+})
+
+/** 拉默认脚本；`applyToDraft` 为真时顺手写回草稿（换模板 / 恢复默认） */
+async function refreshDefaultScript(applyToDraft: boolean): Promise<void> {
+  if (!draft.value.preset) return
+  try {
+    const script = await quotaDefaultScript(draft.value.preset, draft.value)
+    presetDefaultScript.value = script
+    if (applyToDraft && !extractorDirty.value) draft.value.extractor = script
+  } catch {
+    presetDefaultScript.value = ''
   }
 }
 
-function removeMetric(index: number): void {
-  draft.value.request.metrics.splice(index, 1)
-}
-
-/** 新增一档：先给「金额 / 无周期 / 取 data 下的剩余量」这套最常见形态，用户再改路径 */
-function addMetric(): void {
-  draft.value.request.metrics.push({
-    key: '',
-    kind: 'amount',
-    window: 'none',
-    label: '',
-    unit: '',
-    usedPercent: { paths: [] },
-    used: { paths: [] },
-    total: { paths: [] },
-    remaining: { paths: [] },
-    resetsAt: { paths: [] },
-  })
-}
-
-/* ---------- 补充指标：同一套字段映射，独立分区 ---------- */
-
-function removeSupplement(index: number): void {
-  draft.value.request.supplements!.splice(index, 1)
-}
-
-/**
- * 新增一条补充指标：默认「次数 / 每月」——最常见的补充形态是月度调用次数
- * （智谱的工具调用、中转站的周/月用量都是这类）。
- *
- * `label` 预填而非留空：补充指标没有 kind → 中文名的兜底推导
- * （`metricLabel` 只对 credits 有专名），留空会显示成「每月」这种读不出是什么的名字。
- */
-function addSupplement(): void {
-  draft.value.request.supplements!.push({
-    key: '',
-    kind: 'count',
-    window: 'month',
-    label: '',
-    unit: '次',
-    usedPercent: { paths: [] },
-    used: { paths: [] },
-    total: { paths: [] },
-    remaining: { paths: [] },
-    resetsAt: { paths: [] },
-  })
+/** 「恢复默认」：拿一份新生成的默认脚本盖掉草稿 */
+async function resetExtractor(): Promise<void> {
+  await refreshDefaultScript(true)
+  tested.value = null
+  testError.value = ''
+  scriptError.value = ''
 }
 
 /** 「试查询」：不落盘，拿到快照直接列出来给用户对眼 */
 async function runTest(): Promise<void> {
   testing.value = true
   testError.value = ''
+  scriptError.value = ''
   try {
     tested.value = await quotaStore.testSource(draft.value)
     // 主配额与补充指标都空才算「什么都没查到」：只配了补充指标的源
@@ -270,6 +258,8 @@ async function runTest(): Promise<void> {
     if (tested.value.metrics.length === 0 && supplements.length === 0) {
       testError.value = t('omp.quotaTestEmpty')
     }
+    // 脚本出错时 Rust 把原因写进 snapshot.error（查询本身成功了）
+    if (tested.value.error) scriptError.value = tested.value.error
   } catch (error) {
     tested.value = null
     testError.value = error instanceof Error ? error.message : String(error)
@@ -278,9 +268,61 @@ async function runTest(): Promise<void> {
   }
 }
 
-function save(): void {
+/**
+ * 保存前两道闸（都**不硬拦**）：
+ *
+ * 1. **首次保存自定义脚本弹执行确认**：提取脚本是任意 JS，跑在 Rust 侧
+ *    boa 沙箱里（无 IO、无网络，只读响应并返回档位）。这是项目从「声明式
+ *    零执行面」到「用户脚本」的 intentional 安全模型变更，知情同意要落在
+ *    用户自己点上那一下。默认脚本不需要确认——那是我们生成的代码。
+ * 2. **试查询没通过时给确认提示**：解析不出任何档位多半是脚本写错了，
+ *    但用户可能就是想先存下来回去对着文档改，所以只提示、不拦。
+ *
+ * 两道闸都只问一次：会话内确认过就记住，不再每次都弹。
+ */
+const scriptRiskAcknowledged = ref(false)
+
+async function confirmSave(): Promise<void> {
+  const isCustom = extractorDirty.value
+  const needsRiskAck = isCustom && !scriptRiskAcknowledged.value
+  const noData =
+    !tested.value || (tested.value.metrics.length === 0 && (tested.value.supplements ?? []).length === 0)
+
+  if (needsRiskAck) {
+    try {
+      await confirmDialog({
+        title: t('omp.quotaScriptConfirmTitle'),
+        message: t('omp.quotaScriptConfirm'),
+        confirmButtonText: t('omp.quotaScriptConfirmOk'),
+        cancelButtonText: t('omp.quotaSaveCancel'),
+        type: 'warning',
+      })
+      scriptRiskAcknowledged.value = true
+    } catch {
+      return
+    }
+  }
+
+  if (noData) {
+    try {
+      await confirmDialog({
+        title: t('omp.quotaTestEmptyTitle'),
+        message: t('omp.quotaTestEmptySave'),
+        confirmButtonText: t('omp.quotaScriptConfirmOk'),
+        cancelButtonText: t('omp.quotaSaveCancel'),
+        type: 'warning',
+      })
+    } catch {
+      return
+    }
+  }
+
   emit('save', { ...draft.value, providerId: props.source.providerId })
   emit('update:modelValue', false)
+}
+
+function save(): void {
+  void confirmSave()
 }
 
 onBeforeUnmount(() => {
@@ -408,148 +450,23 @@ onBeforeUnmount(() => {
             <span class="qm-card-title">{{ t('omp.quotaCommonSection') }}</span>
           </header>
           <div class="qm-grid">
-            <label v-if="showRequestEditor" class="qd-field">
+            <label v-if="isDeclarative" class="qd-field">
               <span class="qd-label">{{ t('omp.quotaTimeout') }}</span>
               <el-input-number v-model="draft.request.timeoutSec" :min="1" :max="60" size="small" />
             </label>
           </div>
         </section>
 
-        <!-- 声明式请求与字段映射（适配器模板没有这段） -->
-        <section v-if="showRequestEditor" class="qm-card">
-          <header class="qm-card-head">
-            <span class="qm-card-title">{{ t('omp.quotaRequestSection') }}</span>
-          </header>
-          <div class="qm-grid">
-            <label class="qd-field">
-              <span class="qd-label">{{ t('omp.quotaMethod') }}</span>
-              <el-select v-model="draft.request.method" size="small">
-                <el-option label="GET" value="GET" />
-                <el-option label="POST" value="POST" />
-              </el-select>
-            </label>
-            <label class="qd-field">
-              <span class="qd-label">{{ t('omp.quotaAuth') }}</span>
-              <el-select v-model="draft.request.authHeader" size="small">
-                <el-option :label="t('omp.quotaAuthBearer')" value="bearer" />
-                <el-option :label="t('omp.quotaAuthRaw')" value="raw" />
-                <el-option :label="t('omp.quotaAuthNone')" value="none" />
-              </el-select>
-            </label>
-          </div>
-
-          <label class="qd-field">
-            <span class="qd-label">{{ t('omp.quotaUrl') }}</span>
-            <el-input v-model="draft.request.url" size="small" placeholder="{{baseUrl}}/api/user/self" />
-          </label>
-
-          <!-- 路径映射：逐档声明从响应里取哪个字段；Rust 只做点路径取值，不执行任何脚本 -->
-          <section class="qd-metrics">
-            <header class="qd-metrics-head">
-              <span class="qd-section-title">{{ t('omp.quotaMetricsTitle') }}</span>
-              <span class="qd-hint">{{ t('omp.quotaMetricsHint') }}</span>
-            </header>
-            <div v-for="(metric, index) in draft.request.metrics" :key="index" class="qd-metric">
-              <div class="qd-metric-head">
-                <el-input v-model="metric.key" size="small" class="qd-metric-key" placeholder="balance" />
-                <el-select v-model="metric.kind" size="small" class="qd-metric-kind">
-                  <el-option :label="t('omp.quotaKindAmount')" value="amount" />
-                  <el-option :label="t('omp.quotaKindCredits')" value="credits" />
-                  <el-option :label="t('omp.quotaKindCount')" value="count" />
-                  <el-option :label="t('omp.quotaKindPercent')" value="percent" />
-                </el-select>
-                <el-select v-model="metric.window" size="small" class="qd-metric-window">
-                  <el-option :label="t('omp.quotaWindowFiveHour')" value="fiveHour" />
-                  <el-option :label="t('omp.quotaWindowWeek')" value="week" />
-                  <el-option :label="t('omp.quotaWindowMonth')" value="month" />
-                  <el-option :label="t('omp.quotaWindowNone')" value="none" />
-                </el-select>
-                <el-input v-model="metric.unit" size="small" class="qd-metric-unit" placeholder="USD" />
-                <MyButton variant="ghost-danger" size="small" :aria-label="t('omp.quotaMetricRemove')" @click="removeMetric(index)">
-                  <template #prefix><MyIcon name="Trash" /></template>
-                </MyButton>
-              </div>
-              <div class="qd-paths">
-                <el-input
-                  :model-value="pathsOf(metric.remaining)"
-                  size="small"
-                  :placeholder="t('omp.quotaPathRemaining')"
-                  @update:model-value="pathSetter(metric, 'remaining')"
-                />
-                <el-input
-                  :model-value="pathsOf(metric.usedPercent)"
-                  size="small"
-                  :placeholder="t('omp.quotaPathPercent')"
-                  @update:model-value="pathSetter(metric, 'usedPercent')"
-                />
-                <el-input
-                  :model-value="pathsOf(metric.resetsAt)"
-                  size="small"
-                  :placeholder="t('omp.quotaPathReset')"
-                  @update:model-value="pathSetter(metric, 'resetsAt')"
-                />
-              </div>
-            </div>
-            <MyButton variant="secondary" size="small" @click="addMetric">
-              <template #prefix><MyIcon name="Plus" /></template>
-              {{ t('omp.quotaMetricAdd') }}
-            </MyButton>
-          </section>
-
-          <!-- 补充指标：与主配额同一套字段映射，独立分区存放。
-               参考档（工具调用次数、周用量等）不进悬浮球与自动切换，
-               所以不该混在主配额里让用户分不清哪个会影响切换。 -->
-          <section class="qd-metrics">
-            <header class="qd-metrics-head">
-              <span class="qd-section-title">{{ t('omp.quotaSupplementsTitle') }}</span>
-              <span class="qd-hint">{{ t('omp.quotaSupplementsHint') }}</span>
-            </header>
-            <div v-for="(metric, index) in draft.request.supplements" :key="index" class="qd-metric">
-              <div class="qd-metric-head">
-                <el-input v-model="metric.label" size="small" class="qd-metric-key" :placeholder="t('omp.quotaSupplementLabelPlaceholder')" />
-                <el-select v-model="metric.kind" size="small" class="qd-metric-kind">
-                  <el-option :label="t('omp.quotaKindAmount')" value="amount" />
-                  <el-option :label="t('omp.quotaKindCredits')" value="credits" />
-                  <el-option :label="t('omp.quotaKindCount')" value="count" />
-                  <el-option :label="t('omp.quotaKindPercent')" value="percent" />
-                </el-select>
-                <el-select v-model="metric.window" size="small" class="qd-metric-window">
-                  <el-option :label="t('omp.quotaWindowFiveHour')" value="fiveHour" />
-                  <el-option :label="t('omp.quotaWindowWeek')" value="week" />
-                  <el-option :label="t('omp.quotaWindowMonth')" value="month" />
-                  <el-option :label="t('omp.quotaWindowNone')" value="none" />
-                </el-select>
-                <el-input v-model="metric.unit" size="small" class="qd-metric-unit" placeholder="USD" />
-                <MyButton variant="ghost-danger" size="small" :aria-label="t('omp.quotaSupplementRemove')" @click="removeSupplement(index)">
-                  <template #prefix><MyIcon name="Trash" /></template>
-                </MyButton>
-              </div>
-              <div class="qd-paths">
-                <el-input
-                  :model-value="pathsOf(metric.remaining)"
-                  size="small"
-                  :placeholder="t('omp.quotaPathRemaining')"
-                  @update:model-value="pathSetter(metric, 'remaining')"
-                />
-                <el-input
-                  :model-value="pathsOf(metric.usedPercent)"
-                  size="small"
-                  :placeholder="t('omp.quotaPathPercent')"
-                  @update:model-value="pathSetter(metric, 'usedPercent')"
-                />
-                <el-input
-                  :model-value="pathsOf(metric.resetsAt)"
-                  size="small"
-                  :placeholder="t('omp.quotaPathReset')"
-                  @update:model-value="pathSetter(metric, 'resetsAt')"
-                />
-              </div>
-            </div>
-            <MyButton variant="secondary" size="small" @click="addSupplement">
-              <template #prefix><MyIcon name="Plus" /></template>
-              {{ t('omp.quotaSupplementAdd') }}
-            </MyButton>
-          </section>
+        <!-- 提取脚本：一个 preset 一份默认脚本，用户可改。
+             适配器模板也显示——脚本就是适配器逻辑本身，用户能看见并微调
+             （比如 StepFun 想把「累计充值」藏掉），不存在看不到的黑盒。 -->
+        <section class="qm-card">
+          <QuotaSpecEditor
+            v-model="draft.extractor"
+            :default-script="presetDefaultScript"
+            :error="scriptError"
+            @reset="resetExtractor"
+          />
         </section>
 
         <!-- 试查询结果：直接把解析出的档位列出来，比让用户猜路径对不对可靠得多 -->
@@ -683,49 +600,6 @@ onBeforeUnmount(() => {
   font-size: $fs-xs;
   line-height: 1.5;
   color: var(--text-tertiary);
-}
-
-.qd-metrics {
-  display: flex;
-  flex-direction: column;
-  gap: $space-2;
-  padding: $space-2;
-  border: 1px solid var(--border-subtle);
-  border-radius: $radius-md;
-}
-
-.qd-metrics-head {
-  display: flex;
-  flex-direction: column;
-  gap: $space-1;
-}
-
-.qd-section-title {
-  font-size: $fs-sm;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.qd-metric {
-  display: flex;
-  flex-direction: column;
-  gap: $space-1;
-  padding: $space-2;
-  border-radius: $radius-sm;
-  background: var(--bg-surface);
-}
-
-.qd-metric-head {
-  display: grid;
-  grid-template-columns: 1.2fr 1fr 1fr 0.8fr auto;
-  gap: $space-1;
-  align-items: center;
-}
-
-.qd-paths {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: $space-1;
 }
 
 .qd-test-title {

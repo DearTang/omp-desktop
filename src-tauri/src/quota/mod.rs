@@ -14,6 +14,8 @@
 
 mod adapters;
 mod extract;
+mod script;
+mod scripts;
 pub mod minimax_credit;
 pub mod minimax_reset;
 pub mod step;
@@ -182,6 +184,26 @@ pub struct QuotaSource {
     pub credential: String,
     pub custom_credential: String,
     pub base_url: String,
+    /// **提取脚本**（JS 源码）：把供应商响应提取成统一 metric。
+    ///
+    /// 空串 = 用 preset 的默认脚本（Rust 侧生成，见 [`scripts::default_script`]）。
+    /// 非空 = 用户自定义，优先于默认脚本。脚本需定义
+    /// `function extract(response)` 并返回
+    /// `{ planName?, accountLabel?, metrics: [...], supplements?: [...] }`。
+    /// 数值字段允许 number 或数字串；时间戳允许秒/毫秒/ISO，由 Rust 归一化。
+    ///
+    /// 可选：旧版配置文件没有这个字段，`#[serde(default)]` 让老配置读得进来，
+    /// 读入即补齐为空串（= 用默认脚本）。
+    ///
+    /// 前端 `types.ts` 把它标成必填：对话框要 v-model 一个 string，
+    /// 可选字段会被 vue-tsc 判成 `string | undefined`。
+    ///
+    /// 安全模型见 `docs/quota-extractor.md`。
+    #[serde(default)]
+    pub extractor: String,
+    /// **遗留字段**：声明式请求（点路径映射）。保留只为读老配置文件，
+    /// 首次读入时迁移成等价的 extractor 脚本（见 [`migrate_legacy_scripts`]）。
+    /// 新配置不写它。
     pub request: HttpRequestSpec,
     /// 自定义模板变量：额外支持 `{{name}}` 渲染（如 New API 的 `{{userId}}`）
     pub extra_vars: BTreeMap<String, String>,
@@ -394,11 +416,12 @@ fn render_url_template(text: &str, source: &QuotaSource) -> String {
 
 /* ---------- 声明式查询器 ---------- */
 
+/// 返回 `(快照, 原始响应)`：第二项供自定义提取脚本重解析用（见 [`query`]）。
 async fn run_declarative(
     source: &QuotaSource,
     spec: &HttpRequestSpec,
     credential: &str,
-) -> Result<QuotaSnapshot, String> {
+) -> Result<(QuotaSnapshot, Value), String> {
     // 凭据不许进 URL：模板里写了就报错，不静默渲染
     if spec.url.contains("{{apiKey}}") {
         return Err("查询地址里不能放 {{apiKey}}：凭据会随 URL 出现在错误信息与日志中，请改用请求头".into());
@@ -471,7 +494,7 @@ async fn run_declarative(
     for (index, metric_spec) in spec.supplements.iter().enumerate() {
         snapshot.supplements.push(extract_metric(&root, metric_spec, index));
     }
-    Ok(snapshot)
+    Ok((snapshot, root))
 }
 
 /// 一条 metric：缺省 kind/window 兜底，避免声明漏填让前端拿到空串进未知分支。
@@ -514,13 +537,40 @@ pub(crate) fn extract_metric(root: &Value, spec: &MetricSpec, index: usize) -> Q
 
 /* ---------- 统一入口 ---------- */
 
+/// 脚本产物覆写到快照上。
+///
+/// **套餐名与账号标识只在非空时覆写**：脚本可能只关心 metrics（极简写法），
+/// 此时应保留适配器已经填好的套餐名（如 MiniMax 的 "MiniMax Coding Plan"），
+/// 而不是被空串擦掉。
+fn apply_script_output(snapshot: &mut QuotaSnapshot, out: script::ScriptOutput) {
+    if !out.plan_name.is_empty() {
+        snapshot.plan_name = out.plan_name;
+    }
+    if !out.account_label.is_empty() {
+        snapshot.account_label = out.account_label;
+    }
+    snapshot.metrics = out.metrics;
+    snapshot.supplements = out.supplements;
+    normalize(snapshot);
+}
+
 /// 按 preset 分派。**所有查询器都从这里出，所以快照形状永远一致。**
+///
+/// # 提取脚本
+///
+/// 每条通道先拿原始响应（查询器返回 `(快照, 原始响应)`），再交给
+/// [`script::run_extractor`] 解析成 metric：
+/// - `source.extractor` 非空 → 用用户的（自定义优先）
+/// - 否则 → 用 [`scripts::default_script`] 生成的默认脚本
+///
+/// 这样四家内置适配器与用户自定义源走**同一条提取路径**，用户看到的就是
+/// 系统在跑的逻辑；HTTP 层（URL、鉴权、Cookie、超时）仍在 Rust 侧，脚本碰不到。
 pub async fn query(source: &QuotaSource, app: Option<&tauri::AppHandle>) -> Result<QuotaSnapshot, String> {
     let credential = resolve_credential(source, app);
     // 账号级资源（券 / 积分 / 订阅额度）按**账号档案**取登录态：
     // 同一家第二个账号有自己的档案，两个供应商不再共用一把会话。
     let profile = account_profile_of(source);
-    let mut snapshot = match source.preset.as_str() {
+    let (mut snapshot, raw) = match source.preset.as_str() {
         adapters::PRESET_ZHIPU => adapters::query_zhipu(source, &credential).await?,
         adapters::PRESET_MINIMAX => adapters::query_minimax(source, &credential, &profile, app).await?,
         adapters::PRESET_STEP => step::query_step(source, &credential, &profile, app).await?,
@@ -529,6 +579,30 @@ pub async fn query(source: &QuotaSource, app: Option<&tauri::AppHandle>) -> Resu
             run_declarative(source, &spec, &credential).await?
         }
     };
+    // 提取脚本：用户改过就用用户的，否则用 preset 默认脚本。
+    // 两条路都跑同一条引擎入口，所以「试查询」看到的就是线上在跑的。
+    //
+    // 默认脚本与 Rust 适配器逻辑逐 fixture 等价（见 scripts.rs 的单测），
+    // 代价是每轮 30 秒轮询多起一次 boa 引擎（约 1ms 启动 + 一次解析），
+    // 换来的是：用户在弹窗里改脚本能直接改到生效路径，不存在
+    // 「默认走 Rust、改过才走脚本」两套行为。
+    let script = if source.extractor.trim().is_empty() {
+        scripts::default_script(&source.preset, source).unwrap_or_default()
+    } else {
+        source.extractor.clone()
+    };
+    if !script.trim().is_empty() {
+        match script::run_extractor(&script, &raw) {
+            Ok(out) => apply_script_output(&mut snapshot, out),
+            // 脚本挂了不能拖垮整条查询：保留 Rust 适配器的结果，把原因报出来。
+            // 静默回退会让用户以为自己的脚本生效了。
+            Err(error) => {
+                if snapshot.error.trim().is_empty() {
+                    snapshot.error = error;
+                }
+            }
+        }
+    }
     snapshot.provider_id = source.provider_id.trim().to_string();
     if snapshot.provider_name.trim().is_empty() {
         snapshot.provider_name = source.provider_name.trim().to_string();
@@ -642,7 +716,30 @@ fn load_sources(app: &tauri::AppHandle) -> Result<Vec<QuotaSource>, String> {
     if assign_account_profiles(&mut sources) {
         save_sources(app, &sources)?;
     }
+    // 老「字段映射」配置迁成提取脚本：迁完**立刻落盘**，之后 `request`
+    // 只是遗留字段（保留是为了用户能看到自己原来配的是什么）。
+    //
+    // 只在 extractor 为空时迁：用户已经改过脚本就不动他的。
+    if migrate_legacy_scripts(&mut sources) {
+        save_sources(app, &sources)?;
+    }
     Ok(sources)
+}
+
+/// 老 `request`（字段映射）→ `extractor`（提取脚本）。
+/// 返回是否有源被改写（调用方据此决定要不要落盘）。
+fn migrate_legacy_scripts(sources: &mut [QuotaSource]) -> bool {
+    let mut changed = false;
+    for source in sources.iter_mut() {
+        if !source.extractor.trim().is_empty() {
+            continue;
+        }
+        if let Some(script) = scripts::migrate_request_to_script(&source.request) {
+            source.extractor = script;
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// 旧版 `zhipu-quota-key.json` 还在就搬进新配置，搬完删原文件。
@@ -673,6 +770,7 @@ fn legacy_zhipu_source() -> QuotaSource {
         custom_credential: String::new(),
         account_profile: "zcode".into(),
         base_url: String::new(),
+        extractor: String::new(),
         request: HttpRequestSpec::default(),
         extra_vars: BTreeMap::new(),
     }
@@ -736,6 +834,16 @@ pub async fn quota_query_test(app: tauri::AppHandle, source: QuotaSource) -> Res
         return Err("缺少供应商".into());
     }
     query(&source, Some(&app)).await
+}
+
+/// 设置页提取脚本编辑器：拿该 preset 的默认脚本。
+///
+/// 前端不存副本（见 `commands.ts` 里 `quotaDefaultScript` 的说明），
+/// 所以每次打开对话框都要问一次；`source` 只用来决定脚本内容里的
+/// 站点差异（国内 / 国际），不影响 HTTP 层。
+#[tauri::command]
+pub async fn quota_default_script(preset: String, source: QuotaSource) -> Result<String, String> {
+    Ok(scripts::default_script(&preset, &source).unwrap_or_default())
 }
 
 /// 一条线该用哪个登录档案（前端「去登录」据此派生捕获档案）。

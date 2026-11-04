@@ -149,7 +149,9 @@ fn limit_slot(ltype: &str, unit: Option<i64>, number: Option<i64>) -> (&'static 
 /// 查询智谱 Coding Plan 配额。
 /// `international = false`：国内 bigmodel.cn（Bearer）；`true`：国际 api.z.ai（裸 Authorization）。
 /// `baseUrl` 留空时按站点取默认值，填了就用它（自建网关 / 联调用）。
-pub async fn query_zhipu(source: &QuotaSource, credential: &str) -> Result<QuotaSnapshot, String> {
+///
+/// 返回 `(快照, 原始响应)`：第二项供自定义提取脚本重解析用（见 [`super::query`]）。
+pub async fn query_zhipu(source: &QuotaSource, credential: &str) -> Result<(QuotaSnapshot, Value), String> {
     let api_key = credential.trim();
     if api_key.is_empty() {
         return Err("请先填写 API Key".into());
@@ -280,7 +282,8 @@ pub async fn query_zhipu(source: &QuotaSource, credential: &str) -> Result<Quota
         }
     };
     snapshot.account_label = jwt_account_label(api_key);
-    Ok(snapshot)
+    // 原始响应整个带上：自定义脚本能看到 `data.limits` 也能看到订阅列表之外的一切
+    Ok((snapshot, quota_resp))
 }
 
 /// 订阅列表 → 套餐名（首个有效订阅的 packageName/planName/name）
@@ -535,12 +538,13 @@ fn minimax_api_root(base_url: &str, international: bool) -> String {
 ///   凭据按**账号档案**取（**不再写死单一档案**），三处数字同源。
 ///
 /// 两条通道都不借用别家凭据：取不到就说取不到，不拿别人的数字顶上。
+/// 返回 `(快照, 原始响应)`：第二项供自定义提取脚本重解析用（见 [`super::query`]）。
 pub async fn query_minimax(
     source: &QuotaSource,
     credential: &str,
     profile: &str,
     app: Option<&tauri::AppHandle>,
-) -> Result<QuotaSnapshot, String> {
+) -> Result<(QuotaSnapshot, Value), String> {
     let root = minimax_api_root(source.base_url.trim(), source.international);
 
     match minimax_channel(source) {
@@ -584,7 +588,7 @@ fn minimax_key_error(code: i64, msg: &str) -> String {
 /// `1004 cookie is missing, log in again` —— 文案是服务端误导性的通用话术），
 /// 不能照抄会话通道的判据说「请去登录控制台」：用户会去查一个根本没问题的
 /// 登录态。
-async fn query_minimax_by_key(source: &QuotaSource, root: &str, api_key: &str) -> Result<QuotaSnapshot, String> {
+async fn query_minimax_by_key(source: &QuotaSource, root: &str, api_key: &str) -> Result<(QuotaSnapshot, Value), String> {
     if api_key.is_empty() {
         return Err("请先填写 API Key".into());
     }
@@ -629,7 +633,7 @@ async fn query_minimax_by_key(source: &QuotaSource, root: &str, api_key: &str) -
     if snapshot.metrics.is_empty() {
         return Err("响应里没有编程套餐（general）额度：该 Key 可能未订阅 Coding Plan".into());
     }
-    Ok(snapshot)
+    Ok((snapshot, response))
 }
 
 /// 会话通道：控制台端点 + **该账号自己**的控制台 Cookie（与重置券、积分同一套登录态）。
@@ -640,7 +644,7 @@ async fn query_minimax_by_session(
     source: &QuotaSource,
     profile: &str,
     app: &tauri::AppHandle,
-) -> Result<QuotaSnapshot, String> {
+) -> Result<(QuotaSnapshot, Value), String> {
     let creds = super::minimax_reset::load_credentials(app, profile)?;
     let root = minimax_gateway_origin(source.international).to_string();
     let headers = super::minimax_reset::gateway_headers(&creds, false)?;
@@ -695,10 +699,18 @@ async fn query_minimax_by_session(
     // 积分余额并进统一 metric（与 5 小时 / 周 同列表）：排序权重让 amount/credits
     // 自然落到占比档之后，面板、托盘、球三处于是同源。取不到不阻塞主额度——
     // 积分是账号级附加资源，查失败只当少一档。
+    //
+    // 同时把积分响应并进 `raw`：自定义脚本要能自己决定怎么呈现它
+    // （比如拆成「订阅 / 充值 / 赠送」三档），所以给的是原始字段而不是
+    // 我们合成好的那个数。
+    let mut raw = response.clone();
     if let Ok(credit) = super::minimax_credit::fetch_status(app, profile).await {
         snapshot.metrics.push(credit_metric(&credit));
+        if let Some(object) = raw.as_object_mut() {
+            object.insert("credit".into(), serde_json::to_value(&credit).unwrap_or(Value::Null));
+        }
     }
-    Ok(snapshot)
+    Ok((snapshot, raw))
 }
 
 /// `CreditStatus` → 一条 `credits` metric。

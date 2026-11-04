@@ -589,6 +589,18 @@ export interface QuotaSource {
   credential: string
   customCredential: string
   baseUrl: string
+  /** **提取脚本**（JS 源码）：把供应商响应提取成统一 metric。
+   *
+   * 空串 = 用 preset 的默认脚本（Rust 侧生成）。非空 = 用户自定义，优先于默认脚本。
+   * 脚本需定义 `function extract(response)` 并返回
+   * `{ planName?, accountLabel?, metrics: [...], supplements? [...] }`。
+   * 数值字段允许 number 或数字串；时间戳允许秒/毫秒/ISO，由 Rust 归一化。
+   *
+   * 标必填而非可选：对话框要 v-model 一个 string（可选字段会被判成 string|undefined），
+   * Rust 侧 `#[serde(default)]` 保证老配置文件读得进来，读入即补齐为空串 */
+  extractor: string
+  /** **遗留字段**：声明式请求（点路径映射）。保留只为读老配置文件，
+   *  首次读入时迁移成等价的 extractor 脚本。新配置不写它 */
   request: QuotaRequestSpec
   /** 自定义模板变量：额外支持 {{name}} 渲染（如 New API 的 {{userId}}） */
   extraVars: Record<string, string>

@@ -54,6 +54,8 @@ export function blankQuotaSource(providerId: string, providerName: string, baseU
     credential: 'providerKey',
     customCredential: '',
     baseUrl: '',
+    // 提取脚本：空串 = 用 preset 默认脚本（Rust 生成）
+    extractor: '',
     request: {
       method: 'GET',
       url: '',

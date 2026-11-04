@@ -2,11 +2,12 @@ import { defineStore } from 'pinia'
 import piniaPersistConfig from '@/stores/helper/persist'
 import type { GlobalState } from '@/stores/interface'
 import { PROSE_THEME_SYSTEM } from '@/config/proseThemes'
+import type { AppearanceTheme } from '@/config/appearanceThemes'
 
 const PERSISTED_GLOBAL_KEYS = [
   'isDark', 'isCollapse', 'sidebarWidth', 'accordion', 'breadcrumb', 'tabs', 'footer', 'cnMarketColor',
   'backgroundMode', 'backgroundImage', 'backgroundOpacity', 'accentHue', 'uiSolidity', 'popupSolidity',
-  'uiFontScale', 'motionEnabled', 'shortcutBindings', 'proseTheme', 'customProseThemes',
+  'uiFontScale', 'motionEnabled', 'shortcutBindings', 'proseTheme', 'customProseThemes', 'appearanceThemes',
 ] as const
 
 /**
@@ -91,6 +92,12 @@ export const useGlobalStore = defineStore('myui-global', {
      * 这些上限保证它永远占不到一个零头。
      */
     customProseThemes: [] as GlobalState['customProseThemes'],
+    /**
+     * 外观主题：外观设置的命名快照，点击一键整套切换。
+     *
+     * 快照字段与归一 / 上限都在 config/appearanceThemes.ts，那里有完整口径。
+     */
+    appearanceThemes: [] as GlobalState['appearanceThemes'],
   }),
   actions: {
     setGlobalState<K extends keyof GlobalState>(key: K, value: GlobalState[K]) {

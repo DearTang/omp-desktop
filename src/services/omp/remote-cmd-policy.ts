@@ -267,6 +267,7 @@ const READ_EXPLICIT: Record<string, true> = {
   'test_provider_connection': true,
   'proxy_test_connection': true,
   'quota_query_test': true,
+  'quota_default_script': true,
   // git 只读检视
   'git_status': true,
   'git_branches': true,

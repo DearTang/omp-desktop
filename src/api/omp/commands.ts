@@ -1375,6 +1375,17 @@ export function quotaQueryTest(source: QuotaSource): Promise<QuotaSnapshot> {
   return invokeCommand('quota_query_test', { source })
 }
 
+/**
+ * 该 preset 的默认提取脚本（Rust 生成）。
+ *
+ * 前端不存一份脚本副本：四家适配器的解析逻辑只有 Rust 一份实现，
+ * 两边各抄一份必然漂移（用户改 Rust 修了 bug，前端默认脚本还是老的）。
+ * 用户没改过脚本时编辑器显示的就是这份，保存时也不必把它写进配置。
+ */
+export function quotaDefaultScript(preset: string, source: QuotaSource): Promise<string> {
+  return invokeCommand('quota_default_script', { preset, source })
+}
+
 /** 悬浮球窗口：懒创建，之后仅 show/hide */
 export function floatBallSet(visible: boolean): Promise<void> {
   return invokeCommand('float_ball_set', { visible })

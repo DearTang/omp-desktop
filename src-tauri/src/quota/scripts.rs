@@ -1,0 +1,665 @@
+//! 四家内置适配器的**默认提取脚本**生成器。
+//!
+//! 适配器的 HTTP 层（URL、鉴权头、Cookie、超时）仍在 Rust 侧不变——
+//! 这里只把「响应 → metrics」的提取逻辑翻译成 JS，让用户能打开看、能改、
+//! 改坏了能一键恢复默认。凭据与网络因此始终不暴露给脚本。
+//!
+//! 翻译是**逐条等价**的：每条 `if` / 每个兜底分支都对照 Rust 原实现写，
+//! 并用 `adapters.rs` 里同一批 fixture 做单测兜底（见本文件 tests）。
+
+use super::QuotaSource;
+
+/// 生成某 preset 在该源配置下的默认脚本。
+///
+/// `preset` 不认识时返回 `None`（调用方回落通用脚本或报错）。
+/// `source.international` / `base_url` 影响端点，但**端点归 Rust 管**，
+/// 脚本只关心响应形状，所以这两个字段不影响脚本内容。
+pub fn default_script(preset: &str, _source: &QuotaSource) -> Option<String> {
+    match preset {
+        super::adapters::PRESET_NEWAPI => Some(newapi_script()),
+        super::adapters::PRESET_GENERIC => Some(generic_script()),
+        super::adapters::PRESET_ZHIPU => Some(zhipu_script()),
+        super::adapters::PRESET_MINIMAX => Some(minimax_script()),
+        super::adapters::PRESET_STEP => Some(step_script()),
+        _ => None,
+    }
+}
+
+/* ---------- 通用（空白模板） ---------- */
+
+/// 通用 HTTP：一份带完整字段说明的空白模板。
+/// 用户自己填路径，所以这里给出所有可选字段的写法示例。
+fn generic_script() -> String {
+    r#"// 提取脚本：把供应商响应转换成统一配额档位。
+// response 是接口返回的 JSON（已解析）。
+// 返回值：
+//   planName      套餐名（可选，字符串）
+//   accountLabel  账号标识（可选，字符串）
+//   metrics       主配额档位数组（必填）
+//   supplements   补充指标数组（可选，同形状）
+// 每个档位的字段：
+//   key           快照内唯一标识，如 'fiveHour' / 'balance'
+//   kind          percent | credits | amount | count
+//   window        fiveHour | week | month | none
+//   label         档位名（可选，留空按 kind+window 自动推导）
+//   unit          单位，如 '%' / 'CNY' / '积分' / '次'
+//   usedPercent   已用占比 0-100（可选）
+//   used/total/remaining  绝对量（可选，usedPercent 缺失时按 used/total 推算）
+//   resetsAt      重置时刻（可选，秒/毫秒时间戳或 ISO 字符串）
+function extract(response) {
+  return {
+    planName: '',
+    accountLabel: '',
+    metrics: [
+      // 例：{ key: 'balance', kind: 'amount', window: 'none', unit: 'USD',
+      //       remaining: response.data?.quota }
+    ],
+    supplements: [],
+  }
+}
+"#
+    .to_string()
+}
+
+/* ---------- New API / one-api 中转站 ---------- */
+
+fn newapi_script() -> String {
+    r#"// New API / one-api 中转站：/api/user/self
+// - 余额 quota 以 500000 为 1 美元，要乘 0.000002
+// - 周用量是参考档，进 supplements（不占悬浮球、不触发自动切换）
+function extract(response) {
+  const data = response.data ?? {}
+  const scale = 0.000002
+  const num = (value) => {
+    const n = Number(value)
+    return Number.isFinite(n) ? n : undefined
+  }
+  const metrics = []
+  const remaining = num(data.quota ?? data.balance)
+  if (remaining !== undefined) {
+    metrics.push({
+      key: 'balance', kind: 'amount', window: 'none', unit: 'USD',
+      remaining: remaining * scale,
+      used: num(data.used_quota) === undefined ? undefined : num(data.used_quota) * scale,
+    })
+  }
+  const supplements = []
+  const weekPercent = num(data.week_usage_percent ?? data.week_percentage)
+  if (weekPercent !== undefined) {
+    supplements.push({
+      key: 'week', kind: 'percent', window: 'week', unit: '%',
+      usedPercent: weekPercent,
+      resetsAt: num(data.week_reset_at),
+    })
+  }
+  return {
+    planName: data.group ?? data.plan_name ?? '',
+    accountLabel: data.username ?? data.email ?? '',
+    metrics,
+    supplements,
+  }
+}
+"#
+    .to_string()
+}
+
+/* ---------- 智谱 GLM Coding Plan ---------- */
+
+fn zhipu_script() -> String {
+    r#"// 智谱 GLM Coding Plan：/api/monitor/usage/quota/limit
+// limits[] 按 type+unit+number 三元组判别取档：
+//   TIME_LIMIT                      → 月度工具调用（参考档，进 supplements）
+//   TOKENS_LIMIT + unit 3 + number 5 → 5 小时 token 窗
+//   TOKENS_LIMIT + unit 6            → 每周 token 窗
+//   其余未知组合                     → 兜底落周档（宁可标签含糊也不丢数据）
+function extract(response) {
+  const data = response.data ?? {}
+  const limits = data.limits ?? []
+  const metrics = []
+  const supplements = []
+  const num = (value) => {
+    const n = Number(value)
+    return Number.isFinite(n) ? n : undefined
+  }
+  for (const item of limits) {
+    const reset = num(item.nextResetTime)
+    if (item.type === 'TIME_LIMIT') {
+      const total = num(item.usage)
+      if (total !== undefined && total > 0) {
+        supplements.push({
+          key: 'month', kind: 'count', window: 'month',
+          label: '工具调用', unit: '次',
+          used: num(item.currentValue), total, resetsAt: reset,
+        })
+      }
+      continue
+    }
+    if (item.type !== 'TOKENS_LIMIT') continue
+    const isFiveHour = item.unit === 3 && (item.number === 5 || item.number === undefined)
+    const key = isFiveHour ? 'fiveHour' : 'week'
+    metrics.push({
+      key, kind: 'percent', window: key, unit: '%',
+      usedPercent: num(item.percentage), resetsAt: reset,
+    })
+  }
+  return {
+    planName: data.level ?? '',
+    accountLabel: '',
+    metrics,
+    supplements,
+  }
+}
+"#
+    .to_string()
+}
+
+/* ---------- MiniMax Coding Plan ---------- */
+
+fn minimax_script() -> String {
+    r#"// MiniMax 编程套餐：/v1/api/openplatform/coding_plan/remains
+// model_remains[] 只取 model_name == 'general'（video 等非编程额度跳过）
+// 窗口按 current_*_status 门控：1 正常 / 2 已耗尽 / 3 不限量
+//   3 = 不限量 → 不展示（无周限额的套餐 remaining 恒 100，是假数据）
+//   2 = 已耗尽 → 保留并按 100% 展示（打满的瞬间不能让整档消失）
+// 百分比是 current_*_remaining_percent（剩余），要反转为已用。
+function extract(response) {
+  const items = response.model_remains ?? []
+  const item = items.find((entry) => entry.model_name === 'general')
+  if (!item) return { planName: '', accountLabel: '', metrics: [], supplements: [] }
+  const num = (value) => {
+    const n = Number(value)
+    return Number.isFinite(n) ? n : undefined
+  }
+  const metrics = []
+  const windows = [
+    { key: 'fiveHour', remaining: 'current_interval_remaining_percent', status: 'current_interval_status', reset: 'end_time' },
+    { key: 'week', remaining: 'current_weekly_remaining_percent', status: 'current_weekly_status', reset: 'weekly_end_time' },
+  ]
+  for (const win of windows) {
+    const status = num(item[win.status])
+    // 只有 3（不限量）表示套餐没有这个窗口
+    if (status === 3) continue
+    let usedPercent
+    if (status === 2) {
+      // 已耗尽：服务端可能省略或滞后百分比，按 100% 展示
+      usedPercent = 100
+    } else {
+      const remaining = num(item[win.remaining])
+      if (remaining === undefined) continue
+      usedPercent = 100 - remaining
+    }
+    metrics.push({
+      key: win.key, kind: 'percent', window: win.key, unit: '%',
+      usedPercent, resetsAt: num(item[win.reset]),
+    })
+  }
+  return {
+    planName: 'MiniMax Coding Plan',
+    accountLabel: '',
+    metrics,
+    supplements: [],
+  }
+}
+"#
+    .to_string()
+}
+
+/* ---------- StepFun Step Plan ---------- */
+
+fn step_script() -> String {
+    r#"// StepFun（阶跃星辰）Step Plan：控制台 QueryStepPlanRateLimit + /v1/accounts
+// 两套套餐形状，按响应里哪个字段有效就走哪套（不猜 plan_family）：
+//   Coding Plan：five_hour_usage_left_rate / weekly_usage_left_rate 是剩余比例
+//   Token Plan：速率字段全 0（= 没有窗口），改看 plan_credit_rate_limit
+// credit_buckets 按 total/residual 汇总——各桶量级不同，不能把剩余比例相加。
+function extract(response) {
+  const num = (value) => {
+    const n = Number(value)
+    return Number.isFinite(n) ? n : undefined
+  }
+  const body = response.rate ?? {}
+  const metrics = []
+
+  // ---- Step Plan 订阅额度 ----
+  const fiveHourReset = num(body.five_hour_usage_reset_time)
+  const weeklyReset = num(body.weekly_usage_reset_time)
+  const fiveHourLeft = num(body.five_hour_usage_left_rate)
+  const weeklyLeft = num(body.weekly_usage_left_rate)
+  // 有重置时刻才算真有这个窗口（Token Plan 把两个字段与时刻全置 0）
+  if (fiveHourReset !== undefined && fiveHourReset > 0 && fiveHourLeft !== undefined) {
+    metrics.push({
+      key: 'fiveHour', kind: 'percent', window: 'fiveHour', unit: '%',
+      usedPercent: (1 - fiveHourLeft) * 100, resetsAt: fiveHourReset,
+    })
+  }
+  if (weeklyReset !== undefined && weeklyReset > 0 && weeklyLeft !== undefined) {
+    metrics.push({
+      key: 'week', kind: 'percent', window: 'week', unit: '%',
+      usedPercent: (1 - weeklyLeft) * 100, resetsAt: weeklyReset,
+    })
+  }
+  if (metrics.length === 0) {
+    const limit = body.plan_credit_rate_limit ?? {}
+    const buckets = limit.credit_buckets ?? []
+    let total = 0, residual = 0, valid = buckets.length > 0
+    for (const bucket of buckets) {
+      const t = num(bucket.credit_total), r = num(bucket.credit_residual)
+      // 任一笔不完整就整体退回比例口径：半套桶算出来的总数比没有更糟
+      if (t === undefined || r === undefined || t <= 0 || r < 0 || r > t) { valid = false; break }
+      total += t
+      residual += r
+    }
+    if (valid) {
+      metrics.push({
+        key: 'credits', kind: 'credits', window: 'month', unit: 'Credit',
+        used: total - residual, total, remaining: residual,
+        resetsAt: num(limit.subscription_credit_reset_time),
+      })
+    } else {
+      // 桶不可用：退回复苏/加油包剩余比例（取第一个在 (0,1] 内的）
+      const rate = num(limit.subscription_credit_left_rate) ?? num(limit.topup_credit_left_rate)
+      if (rate !== undefined && rate > 0 && rate <= 1) {
+        metrics.push({
+          key: 'credits', kind: 'credits', window: 'month', unit: 'Credit',
+          usedPercent: (1 - rate) * 100,
+          resetsAt: num(limit.subscription_credit_reset_time),
+        })
+      }
+    }
+  }
+
+  // ---- 账户余额（按量计费，双通道的第二半） ----
+  const balance = response.balance ?? {}
+  for (const [key, field] of [['balance', 'balance'], ['cash', 'total_cash_balance'], ['voucher', 'total_voucher_balance']]) {
+    const value = num(balance[field])
+    if (value !== undefined) {
+      metrics.push({ key, kind: 'amount', window: 'none', unit: 'CNY', remaining: value })
+    }
+  }
+  return {
+    planName: response.planName ?? '',
+    accountLabel: '',
+    metrics,
+    supplements: [],
+  }
+}
+"#
+    .to_string()
+}
+
+/* ---------- 老声明式配置 → 等价脚本 ---------- */
+
+/// 把早期声明式请求（点路径映射）迁移成等价的提取脚本。
+///
+/// 只在读入老配置时跑一次；产物写入 `source.extractor`，之后 `request`
+/// 就是遗留字段。`pathSpec.scale`（New API 的 500000 折算）翻译成脚本里的乘法。
+///
+/// 迁移是**尽力而为**：智谱 / MiniMax / StepFun 的 `request` 从来是空的
+/// （它们的逻辑在 Rust 适配器里，不进声明式），所以这三家实际走
+/// [`default_script`]；只有 generic-http / newapi-balance 的老配置真有内容。
+///
+/// `preset` 不收：迁移产物与 preset 无关（路径表怎么写的就怎么译），
+/// 调用方自己知道该给哪个源迁。
+pub fn migrate_request_to_script(request: &super::HttpRequestSpec) -> Option<String> {
+    if request.metrics.is_empty() && request.supplements.is_empty() {
+        return None;
+    }
+    let mut out = String::from(
+        r#"// 由早期「字段映射」配置迁移生成（保留原路径与单位换算）
+// firstNumber：按候选路径顺序取第一个能解析成数字的值，与旧版字段映射同语义
+function firstNumber(root, paths) {
+  for (const path of paths) {
+    const segments = path.split('.')
+    let node = root
+    let ok = true
+    for (const segment of segments) {
+      if (node === null || node === undefined) { ok = false; break }
+      if (Array.isArray(node)) { node = node[Number(segment)] }
+      else if (typeof node === 'object') { node = node[segment] }
+      else { ok = false; break }
+    }
+    if (!ok || node === null || node === undefined) continue
+    const n = Number(node)
+    if (Number.isFinite(n)) return n
+  }
+  return undefined
+}
+function extract(response) {
+  const metrics = []
+  const supplements = []
+"#,
+    );
+    for spec in &request.metrics {
+        out.push_str(&metric_block(spec, "metrics"));
+    }
+    for spec in &request.supplements {
+        out.push_str(&metric_block(spec, "supplements"));
+    }
+    out.push_str("  return { planName: '', accountLabel: '', metrics, supplements }\n}\n");
+    Some(out)
+}
+
+/// 一个 `MetricSpec` → JS 里往目标数组 push 一项的代码。
+///
+/// 每个路径候选译成一个 IIFE 块：`firstNumber` 按顺序取第一个能解析的数字，
+/// 与 Rust 侧 `number_at` 的语义一致（候选顺序即优先级）。
+fn metric_block(spec: &super::MetricSpec, target: &str) -> String {
+    let key = js_string(&spec.key);
+    let kind = js_string(&spec.kind);
+    let window = js_string(&spec.window);
+    let label = js_string(&spec.label);
+    let unit = js_string(&spec.unit);
+    // scale 取三个数值字段里第一个非空的：同一档的单位换算只有一个
+    let scale = spec
+        .used_percent
+        .scale
+        .or(spec.used.scale)
+        .or(spec.remaining.scale)
+        .unwrap_or(1.0);
+    let scale_expr = if scale == 1.0 {
+        String::new()
+    } else {
+        format!(" * {scale}")
+    };
+
+    let mut block = format!(
+        "  {{\n    const item = {{ key: '{key}', kind: '{kind}', window: '{window}', label: '{label}', unit: '{unit}' }}\n"
+    );
+    // (字段名, 路径候选, 是否乘 scale)
+    for (field, paths) in [
+        ("usedPercent", &spec.used_percent.paths),
+        ("used", &spec.used.paths),
+        ("total", &spec.total.paths),
+        ("remaining", &spec.remaining.paths),
+    ] {
+        if paths.is_empty() {
+            continue;
+        }
+        let candidates = paths
+            .iter()
+            .map(|path| format!("'{}'", js_string(path)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        block.push_str(&format!(
+            "    item.{field} = firstNumber(response, [{candidates}]){scale_expr}\n"
+        ));
+    }
+    if !spec.resets_at.paths.is_empty() {
+        let candidates = spec
+            .resets_at
+            .paths
+            .iter()
+            .map(|path| format!("'{}'", js_string(path)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        block.push_str(&format!(
+            "    item.resetsAt = firstNumber(response, [{candidates}])\n"
+        ));
+    }
+    block.push_str(&format!("    {target}.push(item)\n  }}\n"));
+    block
+}
+
+/// JS 字符串字面量转义：路径里可能有单引号或反斜杠。
+fn js_string(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quota::script::run_extractor;
+    use serde_json::json;
+
+    fn source() -> QuotaSource {
+        QuotaSource::default()
+    }
+
+    /// 四家 preset 都要能生成脚本，且生成的脚本必须真能跑通、产出预期的档位。
+    /// 这一步是「Rust 逻辑 → JS 等价翻译」的兜底：翻译错了这里就红。
+    #[test]
+    fn every_builtin_preset_generates_a_runnable_script() {
+        for preset in [
+            super::super::adapters::PRESET_NEWAPI,
+            super::super::adapters::PRESET_GENERIC,
+            super::super::adapters::PRESET_ZHIPU,
+            super::super::adapters::PRESET_MINIMAX,
+            super::super::adapters::PRESET_STEP,
+        ] {
+            let script = default_script(preset, &source())
+                .unwrap_or_else(|| panic!("preset {preset} 应能生成脚本"));
+            assert!(
+                script.contains("function extract(response)"),
+                "{preset} 的脚本缺 extract 入口"
+            );
+            // 空响应也要能跑（不抛）——用户保存前的试查询可能拿不到数据
+            run_extractor(&script, &json!({})).unwrap_or_else(|error| {
+                panic!("{preset} 的默认脚本在空响应下应能跑通：{error}")
+            });
+        }
+    }
+
+    /// 智谱默认脚本：三元组判别 + count 落 supplements + 未知组合兜底。
+    #[test]
+    fn zhipu_default_script_matches_the_rust_adapter() {
+        let script = default_script(super::super::adapters::PRESET_ZHIPU, &source()).unwrap();
+        // 与 adapters.rs 的 fixture 同源
+        let response = json!({
+            "data": {
+                "level": "pro",
+                "limits": [
+                    { "type": "TOKENS_LIMIT", "unit": 3, "number": 5, "percentage": 1.0, "nextResetTime": 1777528800 },
+                    { "type": "TOKENS_LIMIT", "unit": 6, "percentage": 48.0, "nextResetTime": 1778133600 },
+                    { "type": "TIME_LIMIT", "usage": 100.0, "currentValue": 1.0, "nextResetTime": 1780000000 },
+                    { "type": "SOMETHING_NEW", "percentage": 10.0, "nextResetTime": 1780000000 },
+                ],
+            },
+        });
+        let out = run_extractor(&script, &response).expect("智谱默认脚本应提取成功");
+        assert_eq!(out.plan_name, "pro");
+        assert_eq!(out.metrics.len(), 2, "5 小时 + 周（未知组合落周档）");
+        assert_eq!(out.metrics[0].key, "fiveHour");
+        assert_eq!(out.metrics[0].used_percent, Some(1.0));
+        assert_eq!(out.metrics[1].key, "week");
+        assert_eq!(out.supplements.len(), 1);
+        assert_eq!(out.supplements[0].kind, "count");
+        assert_eq!(out.supplements[0].label, "工具调用");
+    }
+
+    /// MiniMax 默认脚本：状态门控（3 不展示 / 2 按 100%）+ 剩余百分比反转。
+    #[test]
+    fn minimax_default_script_matches_the_rust_adapter() {
+        let script = default_script(super::super::adapters::PRESET_MINIMAX, &source()).unwrap();
+
+        // 正常两窗
+        let response = json!({
+            "model_remains": [
+                { "model_name": "video", "current_interval_remaining_percent": 50.0 },
+                { "model_name": "general",
+                  "current_interval_remaining_percent": 60.0, "current_interval_status": 1, "end_time": 1777528800000i64,
+                  "current_weekly_remaining_percent": 40.0, "current_weekly_status": 1, "weekly_end_time": 1778133600000i64 },
+            ],
+        });
+        let out = run_extractor(&script, &response).expect("MiniMax 默认脚本应提取成功");
+        assert_eq!(out.metrics.len(), 2, "只取 general，video 跳过");
+        assert_eq!(out.metrics[0].key, "fiveHour");
+        assert_eq!(out.metrics[0].used_percent, Some(40.0), "剩余 60 → 已用 40");
+        assert_eq!(out.metrics[1].key, "week");
+        assert_eq!(out.metrics[1].used_percent, Some(60.0), "剩余 40 → 已用 60");
+
+        // 周窗不限量（status 3）→ 只剩 5 小时档
+        let gated = json!({
+            "model_remains": [{
+                "model_name": "general",
+                "current_interval_remaining_percent": 60.0, "current_interval_status": 1, "end_time": 1777528800000i64,
+                "current_weekly_remaining_percent": 100.0, "current_weekly_status": 3,
+            }],
+        });
+        let out = run_extractor(&script, &gated).expect("门控响应应能提取");
+        assert_eq!(out.metrics.len(), 1, "不限量的周窗不展示");
+
+        // 周窗耗尽（status 2）+ 百分比缺失 → 按 100% 展示，不丢档
+        let exhausted = json!({
+            "model_remains": [{
+                "model_name": "general",
+                "current_interval_remaining_percent": 60.0, "current_interval_status": 1, "end_time": 1777528800000i64,
+                "current_weekly_status": 2,
+            }],
+        });
+        let out = run_extractor(&script, &exhausted).expect("耗尽响应应能提取");
+        assert_eq!(out.metrics.len(), 2, "耗尽的窗口必须保留");
+        assert_eq!(out.metrics[1].used_percent, Some(100.0));
+    }
+
+    /// StepFun 默认脚本：两套套餐形状 + credit 桶汇总 + 比例回落 + 余额三档。
+    #[test]
+    fn step_default_script_matches_the_rust_adapter() {
+        let script = default_script(super::super::adapters::PRESET_STEP, &source()).unwrap();
+
+        // Token Plan：桶完整 → 绝对量
+        let token_plan = json!({
+            "rate": {
+                "status": 1, "plan_family": 2,
+                "five_hour_usage_left_rate": 0, "weekly_usage_left_rate": 0,
+                "five_hour_usage_reset_time": 0, "weekly_usage_reset_time": 0,
+                "plan_credit_rate_limit": {
+                    "subscription_credit_left_rate": 0.9641,
+                    "subscription_credit_reset_time": 1791000000,
+                    "credit_buckets": [
+                        { "credit_total": "400000000", "credit_residual": "385640000" },
+                        { "credit_total": 400000000, "credit_residual": 400000000 },
+                    ],
+                },
+            },
+            "balance": { "balance": 16.00, "total_cash_balance": 50.00, "total_voucher_balance": 15.00 },
+            "planName": "Plus",
+        });
+        let out = run_extractor(&script, &token_plan).expect("Token Plan 应提取成功");
+        assert_eq!(out.plan_name, "Plus");
+        // 速率字段全 0 → 不产出 fiveHour / week 两档；订阅侧只剩 credits 一档
+        assert_eq!(
+            out.metrics.iter().filter(|m| m.window == "month" || m.window == "fiveHour" || m.window == "week").count(),
+            1,
+            "速率字段全 0 不构成窗口"
+        );
+        assert_eq!(out.metrics[0].key, "credits");
+        assert_eq!(out.metrics[0].total, Some(800_000_000.0), "两桶量级相同可汇总");
+        assert_eq!(out.metrics[0].remaining, Some(785_640_000.0));
+        // 余额三档
+        assert_eq!(out.metrics.iter().filter(|m| m.kind == "amount").count(), 3);
+
+        // Coding Plan：有重置时刻 → 窗口档，剩余比例反转
+        let coding = json!({
+            "rate": {
+                "status": 1, "plan_family": 1,
+                "five_hour_usage_left_rate": 0.75, "five_hour_usage_reset_time": "1777528800",
+                "weekly_usage_left_rate": 0.5, "weekly_usage_reset_time": 1778133600,
+            },
+        });
+        let out = run_extractor(&script, &coding).expect("Coding Plan 应提取成功");
+        assert_eq!(out.metrics.len(), 2);
+        assert_eq!(out.metrics[0].key, "fiveHour");
+        assert_eq!(out.metrics[0].used_percent, Some(25.0), "剩余 0.75 → 已用 25%");
+        assert_eq!(out.metrics[1].key, "week");
+        assert_eq!(out.metrics[1].used_percent, Some(50.0));
+
+        // 桶不完整 → 回落比例口径
+        let partial = json!({
+            "rate": {
+                "status": 1, "plan_family": 2,
+                "plan_credit_rate_limit": {
+                    "subscription_credit_left_rate": 0.5,
+                    "credit_buckets": [{ "credit_total": "400000000", "credit_residual": "999999999" }],
+                },
+            },
+        });
+        let out = run_extractor(&script, &partial).expect("桶不完整应回落比例");
+        assert_eq!(out.metrics.len(), 1);
+        assert_eq!(out.metrics[0].key, "credits");
+        assert_eq!(out.metrics[0].used_percent, Some(50.0), "剩余 0.5 → 已用 50%");
+        assert!(out.metrics[0].total.is_none(), "桶不可信时不给绝对量");
+    }
+
+    /// New API 默认脚本：500000 折算 + 周用量进 supplements。
+    #[test]
+    fn newapi_default_script_scales_quota_and_routes_week() {
+        let script = default_script(super::super::adapters::PRESET_NEWAPI, &source()).unwrap();
+        let response = json!({
+            "data": {
+                "group": "vip",
+                "username": "alice",
+                "quota": 6250000,
+                "used_quota": 1250000,
+                "week_usage_percent": 30,
+                "week_reset_at": 1777528800,
+            },
+        });
+        let out = run_extractor(&script, &response).expect("New API 应提取成功");
+        assert_eq!(out.plan_name, "vip");
+        assert_eq!(out.account_label, "alice");
+        assert_eq!(out.metrics.len(), 1);
+        assert_eq!(out.metrics[0].kind, "amount");
+        assert_eq!(out.metrics[0].remaining, Some(12.5), "6250000 × 0.000002 = 12.5");
+        assert_eq!(out.metrics[0].used, Some(2.5));
+        assert_eq!(out.supplements.len(), 1, "周用量是参考档");
+        assert_eq!(out.supplements[0].used_percent, Some(30.0));
+    }
+
+    /// 老声明式配置迁移：路径与 scale 都要译进脚本。
+    #[test]
+    fn migrates_legacy_request_into_an_equivalent_script() {
+        use super::super::{MetricSpec, PathSpec};
+        let request = super::super::HttpRequestSpec {
+            metrics: vec![MetricSpec {
+                key: "balance".into(),
+                kind: "amount".into(),
+                window: "none".into(),
+                unit: "USD".into(),
+                remaining: PathSpec {
+                    paths: vec!["data.quota".into()],
+                    scale: Some(0.000002),
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let script = migrate_request_to_script(&request)
+            .expect("有 metrics 就应迁移");
+        assert!(script.contains("function extract(response)"));
+        assert!(script.contains("data.quota"), "原路径要保留：{script}");
+        assert!(script.contains("0.000002"), "scale 要译成乘法：{script}");
+
+        let out = run_extractor(&script, &json!({ "data": { "quota": 6250000 } }))
+            .expect("迁移出的脚本要能跑");
+        assert_eq!(out.metrics.len(), 1);
+        assert_eq!(out.metrics[0].remaining, Some(12.5), "折算要生效");
+    }
+
+    /// 空声明式配置不迁移（回落 preset 默认脚本）。
+    #[test]
+    fn empty_legacy_request_is_not_migrated() {
+        let request = super::super::HttpRequestSpec::default();
+        assert!(migrate_request_to_script(&request).is_none());
+    }
+
+    /// 路径里带单引号时要正确转义，否则生成的脚本是语法错的。
+    #[test]
+    fn migration_escapes_quotes_in_paths() {
+        use super::super::{MetricSpec, PathSpec};
+        let request = super::super::HttpRequestSpec {
+            metrics: vec![MetricSpec {
+                key: "a".into(),
+                kind: "percent".into(),
+                window: "none".into(),
+                used_percent: PathSpec {
+                    paths: vec!["data['x'].pct".into()],
+                    scale: None,
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let script = migrate_request_to_script(&request).unwrap();
+        run_extractor(&script, &json!({})).expect("转义后的脚本必须能编译");
+    }
+}

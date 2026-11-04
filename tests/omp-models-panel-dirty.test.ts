@@ -322,6 +322,7 @@ function enableQuotaFor(pinia: ReturnType<typeof createPinia>, providerIds: stri
     credential: 'providerKey',
     customCredential: '',
     baseUrl: '',
+    extractor: '',
     request: {
       method: 'GET',
       url: '',
