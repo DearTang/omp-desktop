@@ -438,7 +438,14 @@ export async function buildWebBundle(version, { distDir = join(ROOT, 'dist-mobil
   const bundleName = `remote-web-${version}.tar.gz`
   const bundlePath = join(resolve(distDir, '..'), bundleName)
   // -C 切到产物目录再打包：包内不带 dist-mobile/ 前缀，relay 解出来即站点根
-  exec('tar', ['-czf', bundlePath, '-C', distDir, '.'])
+  //
+  // 两个路径都要转成正斜杠，并且必须加 --force-local：
+  // Windows 上 msys tar 把 `F:...` 当成 rsh 语法的「远程主机 F」，
+  // 报 "Cannot connect to F: resolve failed"——只转斜杠不够，盘符照样被吃。
+  // --force-local 明确告诉 tar 这就是本地路径，别解析主机段。
+  // （2026-11-04 v1.79.1 实测：两种路径形状都试过，只有加这个开关才成。）
+  const posix = (value) => value.replace(/\\/g, '/')
+  exec('tar', ['--force-local', '-czf', posix(bundlePath), '-C', posix(distDir), '.'])
   console.log(`网页包已生成：${bundlePath}（版本 ${version}）`)
   return bundlePath
 }
