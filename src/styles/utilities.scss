@@ -82,7 +82,6 @@
 // 内容面板 · 半透明（让背景光晕透出，是毛玻璃层次感的一部分）
 .panel {
   background: var(--surface-translucent);
-  backdrop-filter: blur(12px) saturate(150%);
   border: 1px solid var(--glass-border);
   border-radius: $radius-lg;
   padding: $space-5;
@@ -149,7 +148,6 @@
 // 毛玻璃面板：更强玻璃感，用于需要"悬浮"质感的卡片
 .glass-panel {
   background: var(--glass-bg);
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   border: 1px solid var(--glass-border);
   border-radius: $radius-lg;
   box-shadow: var(--glass-highlight), var(--shadow-md);

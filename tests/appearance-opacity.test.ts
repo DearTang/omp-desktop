@@ -193,8 +193,10 @@ describe('工作台内容框与底层壁纸', () => {
     // 窄窗口下外框跟着容器收缩（min-width 直接写 960px 会溢出主区、
     // 被 body 的 overflow-x:hidden 裁掉右侧）
     expect(workbench).toContain('min-width: min(960px, 100%)')
-    // 并排态「先铺开、再封顶」：这条替代了旧的 @container 1371px 兜底
-    expect(workbench).toContain('width: min(100%, var(--session-shell-max))')
+    // 并排态「先铺开、再封顶」，且下限不低于单栏 70%：超宽屏下单栏 70%
+    // 可能超过封顶值（2560 屏单栏 1792 > 1680），不带 max 时打开副窗
+    // 外框反而变窄（v1.78.2 实测）。这条替代了旧的 @container 1371px 兜底
+    expect(workbench).toContain('width: min(100%, max(70%, var(--session-shell-max)))')
     // 旧兜底必须消失：95% 会让并排态在窄窗口反而缩回去，与铺开的目的相反
     expect(workbench).not.toMatch(/@container workbench \(max-width: 1371px\)/)
     expect(workbench).toContain('background: var(--surface-translucent)')

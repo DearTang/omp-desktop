@@ -472,7 +472,10 @@ const visible = computed(() => {
   flex: 0 1 auto;
   width: 320px;
   max-width: 100%;
-  max-height: 60%;
+  /* 高度上限双保险：60% 相对右侧栏（rail），rail 已抬到输入卡上方，
+     但矮窗口下 60% 仍可能很长；再封 480px（约 18 条任务行）绝对上限，
+     条目更多时内部滚动（.todo-body overflow-y: auto）。 */
+  max-height: min(60%, 480px);
   min-height: 0;
   display: flex;
   flex-direction: column;

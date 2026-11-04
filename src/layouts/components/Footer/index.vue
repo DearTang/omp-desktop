@@ -23,7 +23,6 @@ const { t } = useLocale()
   gap: $space-2;
   height: 100%;
   background: var(--glass-bg);
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   border-top: 1px solid var(--glass-border);
   box-shadow: var(--glass-highlight);
   font-size: $fs-xs;

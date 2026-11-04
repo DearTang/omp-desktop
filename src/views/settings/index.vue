@@ -60,6 +60,7 @@ import {
 import { ensureModelCatalogFresh } from '@/services/omp/model-catalog'
 import { requestUsageRefresh } from '@/services/omp/usage-refresh'
 import AutoRetryPanel from './components/AutoRetryPanel.vue'
+import AppearanceThemePanel from './components/AppearanceThemePanel.vue'
 import ProseThemePanel from './components/ProseThemePanel.vue'
 import RemoteControlPanel from './components/RemoteControlPanel.vue'
 import AutoSwitchPanel from './components/AutoSwitchPanel.vue'
@@ -1241,6 +1242,13 @@ function backToWorkbench() {
       </template>
 
       <template v-if="activeKey == 'appearance'">
+        <!-- 外观主题：整套外观的命名快照，放分区最顶——用户先挑一套再微调，
+             比拖完 13 个控件才发现「刚才那套更好」再回头找要省事 -->
+        <section class="settings-block">
+          <h3 class="block-title">{{ t('settings.themeTitle') }}</h3>
+          <AppearanceThemePanel />
+        </section>
+
         <section class="settings-block">
           <h3 class="block-title">{{ t('omp.settingsAppearance') }}</h3>
           <div class="field-row">
@@ -1621,7 +1629,6 @@ function backToWorkbench() {
   padding: $space-2 var(--window-controls-width) $space-2 $space-4;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--glass-bg);
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
 }
 
 .topbar-title {
@@ -1646,7 +1653,6 @@ function backToWorkbench() {
   padding: $space-3 $space-2;
   border-right: 1px solid var(--border-subtle);
   background: var(--glass-bg);
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -1717,7 +1723,6 @@ function backToWorkbench() {
   border: 1px solid var(--glass-border);
   border-radius: $radius-lg;
   background: var(--surface-translucent);
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   box-shadow: var(--glass-highlight), var(--shadow-sm);
 }
 
@@ -1726,7 +1731,6 @@ function backToWorkbench() {
   padding: $space-3 $space-5;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--glass-bg);
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
 }
 
 .settings-content-title {

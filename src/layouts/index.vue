@@ -375,6 +375,5 @@ onBeforeUnmount(() => {
   height: var(--chrome-top-height);
   border-bottom: 1px solid var(--border-subtle);
   background: var(--glass-bg);
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
 }
 </style>

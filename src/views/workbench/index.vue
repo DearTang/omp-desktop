@@ -3324,7 +3324,9 @@ onBeforeUnmount(() => {
   border: 1px solid var(--glass-border);
   border-radius: $radius-lg;
   background: var(--surface-translucent);
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  /* 只留半透明底、不加 backdrop-filter：消息看板按用户要求还原透明态
+     （v1.78.2 起 blur 从静默失效变为生效，观感从「透出壁纸」变成「磨砂」）。
+     模糊只保留在顶部状态栏与底部输入栏两条浮卡上。 */
   box-shadow: var(--glass-highlight), var(--shadow-sm);
   transition: background $duration-base $ease-out, border-color $duration-base $ease-out;
 }
@@ -3356,7 +3358,11 @@ onBeforeUnmount(() => {
 }
 
 .workbench-content-frame.is-session.side-open {
-  width: min(100%, var(--session-shell-max));
+  /* 双栏宽度下限 = 单栏宽度（70%）：封顶 1680 只在超宽屏生效，而单栏的
+     70% 在 2400+ 宽屏下会超过它（实测 2560 屏单栏 1792 > 双栏 1680），
+     打开副窗外框反而变窄。取 max 保证「双栏不窄于单栏」，再按
+     --session-shell-max 封顶、100% 兜窄窗。 */
+  width: min(100%, max(70%, var(--session-shell-max)));
   min-width: 0;
 }
 
@@ -3373,17 +3379,22 @@ onBeforeUnmount(() => {
 }
 
 /* 主窗口卡片：双栏态下主列自成一块，样式与外框/副窗口同源
-   （同一族玻璃 + 边框 + 圆角），两栏看起来才是两张并排的等权面板。
-   四边等距：基础规则那条 padding-right 是给分隔条留缝的，这里换成卡片内边距。 */
+   （同一族边框 + 圆角），两栏看起来才是两张并排的等权面板。
+   四边等距：基础规则那条 padding-right 是给分隔条留缝的，这里换成卡片内边距。
+   底边例外：让出悬浮输入卡的高度（同基础规则的 padding-bottom 语义），
+   简写 padding 会把它覆盖掉，所以写四值。
+   底色只留半透明（--surface-translucent），不加 backdrop-filter：
+   消息看板按用户要求还原透明态（v1.78.2 起 blur 从静默失效变为生效，
+   观感从「透出壁纸」变成「磨砂」，这里回到透出）。模糊只保留在
+   顶部状态栏与底部输入栏两条浮卡上。 */
 .workbench-content-frame.side-open .session-stream {
   /* 双栏态改四边等距，右侧同样走变量：否则任务面板的 right 仍按单栏的
      4px 量，卡片边框与面板右边框会错开这 4px。 */
   --stream-pad-right: #{$space-2};
-  padding: $space-2;
+  padding: $space-2 $space-2 var(--composer-h, var(--composer-min-height, 110px)) $space-2;
   border: 1px solid var(--glass-border);
   border-radius: $radius-lg;
   background: var(--surface-translucent);
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   box-shadow: var(--glass-highlight), var(--shadow-sm);
 }
 
@@ -3458,6 +3469,13 @@ onBeforeUnmount(() => {
   flex-direction: column;
   position: relative;
   padding-right: var(--stream-pad-right);
+  /* 底部让出悬浮输入卡的高度：输入卡是 absolute 不占布局位，没有这条时
+     消息流（含滚动条）会一直延伸到卡片后方——滚动条被盖住点不到，
+     「历史问题 / 回到底部」悬浮按钮也被压在卡下。
+     --composer-h 由 ComposerBar 的 ResizeObserver 实测（见本文件
+     composerHeightPx 的转发），队列 / 图片 / 附件 / autosize 撑高卡时
+     这里自动跟上。absolute 的输入卡贴的是 padding box 底边，不受此影响。 */
+  padding-bottom: var(--composer-h, var(--composer-min-height, 110px));
 }
 
 /*
@@ -3504,7 +3522,10 @@ onBeforeUnmount(() => {
      两者相加恒为 $space-4）。absolute 的 right 从 padding box 量，
      所以还要加上本列自身的 padding。 */
   right: calc(var(--stream-pad-right, #{$space-1}) + #{$space-4});
-  bottom: $space-2;
+  /* 底边抬到悬浮输入卡上方：absolute 定位不受容器 padding 影响，
+     不抬的话任务面板会落到输入卡后面（点不到也看不清）。
+     --composer-h 语义同 .session-stream 的 padding-bottom。 */
+  bottom: calc(var(--composer-h, var(--composer-min-height, 110px)) + #{$space-2});
   z-index: 6;
   display: flex;
   flex-direction: column;
@@ -3549,7 +3570,6 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
   min-height: var(--chrome-top-height);
   background: var(--glass-bg);
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
 
   /* el-dropdown 为 inline-flex：不放开收缩约束，长项目名会把「+」挤出可视区 */
   > :deep(.el-dropdown) {
@@ -4157,7 +4177,6 @@ onBeforeUnmount(() => {
   border: 1px solid var(--glass-border);
   border-radius: $radius-md;
   background: var(--glass-bg);
-  backdrop-filter: blur(12px) saturate(150%);
   color: var(--text-secondary);
   font-size: $fs-xs;
   cursor: pointer;

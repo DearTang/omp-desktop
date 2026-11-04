@@ -228,7 +228,6 @@ if (typeof document !== 'undefined') {
   align-items: center;
   height: $tabsbar-height;
   background: var(--glass-bg);
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   border-bottom: 1px solid var(--glass-border);
   box-shadow: var(--glass-highlight);
   padding: 0 $space-3;

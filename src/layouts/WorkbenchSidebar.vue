@@ -2150,7 +2150,6 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
   container-name: sidebar;
   /* 玻璃底：背景光晕/桌面背景图透出，毛玻璃层次的前提 */
   background: var(--glass-bg-strong);
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   border-right: 1px solid var(--border-subtle);
 }
 
