@@ -9,7 +9,7 @@
  *   菜单按来源分组（内置 / 技能 / MCP 提示词 / 扩展 / 自定义 / 项目文件）。
  * - 模型与思考等级的修改即时下发到 omp（set_model / set_thinking_level）。
  */
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useLocale } from '@/composables/useLocale'
 import {
@@ -1008,7 +1008,40 @@ watch(
   },
 )
 
+/* ---------- 悬浮态：把本卡实际高度写给消息流 ----------
+ *
+ * 输入栏悬浮在消息流之上（见 .composer-bar 的 position: sticky），消息流必须
+ * 在底部留出等高的内边距，否则最后一条消息被压在卡下、滚不到底。
+ *
+ * 高度不能用静态 CSS 表达：待提交队列展开、图片缩略图、附件、快捷提示词条
+ * 都会把这张卡撑高，且 textarea 的 autosize 随输入行数持续变化。所以用
+ * ResizeObserver 实测本卡高度，写进 CSS 变量 --composer-h，消息流的
+ * padding-bottom 直接引用它。
+ *
+ * 变量写在本卡自身上（而不是 :root 或 .session-stream）：会话态与欢迎态各有一张
+ * 输入卡，写在卡上天然按实例隔离，切会话 / 回欢迎态不会互相污染。消息流是
+ * 这张卡的兄弟节点，取不到卡上的变量——所以由 workbench/index.vue 的
+ * .session-stream 读到本卡高度后再转发（见该文件的 useComposerHeight）。 */
+const rootRef = useTemplateRef<HTMLElement>('root')
+const composerHeight = ref(0)
+let heightObserver: ResizeObserver | null = null
+
+function syncComposerHeight(): void {
+  const el = rootRef.value
+  if (!el) return
+  // offsetHeight 取整：小数高度会让 padding-bottom 与卡片实际高度差出亚像素，
+  // 滚动到底时最后一条消息仍会露出一线被压住的边
+  const h = el.offsetHeight
+  if (h > 0 && h !== composerHeight.value) composerHeight.value = h
+}
+
 onMounted(() => {
+  // 悬浮态：先量一次卡片高度，再接 ResizeObserver 持续跟踪（队列展开/autosize 都会改高）
+  syncComposerHeight()
+  if (typeof ResizeObserver !== 'undefined' && rootRef.value) {
+    heightObserver = new ResizeObserver(() => syncComposerHeight())
+    heightObserver.observe(rootRef.value)
+  }
   // 过滤模型候选需要 models.yml 的声明清单（工作台此前只在打开模型管理时才读）
   void settings.ensureProviders()
   // 会话清单未就位时的兜底（见 models 的说明）：应用启动已预热，这里只兜
@@ -1025,6 +1058,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  heightObserver?.disconnect()
+  heightObserver = null
   // 切到欢迎态等卸载场景也要留住未发送内容（再进会话时恢复）；
   // 会话已被主动关闭（dispose 同步先于卸载）则不留，closeTask 侧也会显式清理
   if (!props.session?.isDisposed) {
@@ -1486,6 +1521,9 @@ defineExpose({
   submit,
   fillDraft,
   applyPrompt,
+  /** 悬浮态下消息流要靠它留底部内边距：本卡实测高度（px，ResizeObserver 持续更新）。
+   *  取 0 表示尚未量到（挂载前/已卸载），宿主此时应回落静态兜底值。 */
+  height: computed(() => composerHeight.value),
   focus: () => inputRef.value?.focus(),
   /** 宿主把拖入的文件路径转交进来（Tauri drag-drop 事件在页面层统一接管）。
    *  内部按扩展名分流：图片进图片通道（真多模态），其余进附件清单。 */
@@ -1494,7 +1532,7 @@ defineExpose({
 </script>
 
 <template>
-  <div class="composer-bar" :aria-busy="!sessionReady">
+  <div ref="root" class="composer-bar" :aria-busy="!sessionReady">
     <!-- 快捷提示词条：宿主以 prompts 插槽传入，收进输入卡顶部（embed 形态去自带内边距） -->
     <slot name="prompts" />
 
@@ -1620,25 +1658,30 @@ defineExpose({
       @hover="slashIndex = $event"
     />
 
-    <ComposerTextarea
-      ref="inputRef"
-      v-model="draft"
-      role="combobox"
-      aria-autocomplete="list"
-      :aria-expanded="slashVisible"
-      :aria-controls="slashListboxId"
-      :aria-activedescendant="slashActiveOptionId"
-      :aria-label="t('omp.inputPlaceholder')"
-      :autosize="{ minRows: 3, maxRows: 14 }"
-      :placeholder="t('omp.inputPlaceholder')"
-      :disabled="!props.session || props.session.state.status.exited || optimizing"
-      @keydown="onKeydown"
-      @keyup="syncCursor"
-      @input="syncCursor"
-      @click="syncCursor"
-      @select="syncCursor"
-      @paste="onPaste"
-    />
+    <!-- 输入面：iOS 浮层语言的内嵌玻璃槽（见 .composer-input）。
+         槽是 div 而不是给 textarea 加背景——autosize 会把行内 min-height 写在
+         textarea 上，直接改它会在长高时把背景一起撑出圆角外。 -->
+    <div class="composer-input">
+      <ComposerTextarea
+        ref="inputRef"
+        v-model="draft"
+        role="combobox"
+        aria-autocomplete="list"
+        :aria-expanded="slashVisible"
+        :aria-controls="slashListboxId"
+        :aria-activedescendant="slashActiveOptionId"
+        :aria-label="t('omp.inputPlaceholder')"
+        :autosize="{ minRows: 3, maxRows: 14 }"
+        :placeholder="t('omp.inputPlaceholder')"
+        :disabled="!props.session || props.session.state.status.exited || optimizing"
+        @keydown="onKeydown"
+        @keyup="syncCursor"
+        @input="syncCursor"
+        @click="syncCursor"
+        @select="syncCursor"
+        @paste="onPaste"
+      />
+    </div>
 
     <div ref="controlsRef" class="composer-controls" :class="{ 'is-collapsed': controlsCollapsed }">
       <MyTooltip :content="t('omp.attachFiles')" placement="top">
@@ -1873,8 +1916,19 @@ defineExpose({
 
 <style scoped lang="scss">
 .composer-bar {
-  position: relative;
-  flex-shrink: 0;
+  /* 悬浮：贴在消息流列底。absolute 而非 sticky——
+     sticky 仍占布局高度，而消息流又叠加了 --composer-h 的 padding-bottom，
+     两边重复抵消，滚到底时底部会空出两倍卡高（实测 444px）；同时
+     ResizeObserver 改高度 → padding 变 → 卡片尺寸变 → 再触发 RO，互相喂。
+     absolute 让本卡完全脱离文档流，消息流 flex:1 撑满整列（不再被它挤短），
+     滚动时消息从卡下方滑过、玻璃模糊糊的是正在滚动的正文；静置贴底时
+     由消息流的 padding-bottom 保证最后一条停在卡上方。
+     定位基准是 .session-stream（它已有 position: relative）。 */
+  position: absolute;
+  left: 0;
+  right: var(--stream-pad-right, 0px);
+  bottom: 0;
+  z-index: 8;
   display: flex;
   flex-direction: column;
   /* 层间距统一 3px（用户拍板：提示词条 / 输入面 / 操作条每一层等距；
@@ -1884,16 +1938,60 @@ defineExpose({
      2026-10-05 按用户反馈一起从 $space-3 收薄到 $space-2 */
   padding: $space-2 $space-4;
   /* 四角全圆的浮卡（与欢迎页输入卡同语言）：外层内容框自带 $space-2 内边距，
-     四角圆得开、底角露出的是框面而不是窗口边 */
+     四角圆得开、底角露出的是框面而不是窗口边。
+     与顶部状态条同构（契约见 tests/motion-switch.test.ts）：同圆角、同描边、
+     同投影、同内边距——两张卡是同一屏的一对，圆角必须一致。 */
   border: 1px solid var(--border-subtle);
   border-radius: $radius-lg;
-  /* 玻璃底：跟随「界面不透明度」滑杆（与顶栏状态条、欢迎页输入卡同族）。
-     曾用 --bg-surface 实底，理由是毛玻璃会透出滚动消息干扰阅读——改用 strong
-     档玻璃并给内容框留 row-gap 分离带后，正文不再贴着卡片背景滚动，两头兼顾。 */
-  background: var(--glass-bg-strong);
+  /* 悬浮卡族玻璃底：与顶部状态条共用 --glass-bg-float（见 tokens.scss）。
+     它比 strong 档（基线 0.7）更透——本卡此刻压在滚动的消息流之上，
+     背后就是正文，模糊要能透出内容才有「悬浮」的层次感（对齐参考图的输入栏观感）。
+     仍跟随「界面不透明度」滑杆，滑到最实时与其它壳层一样变实底。 */
+  background: var(--glass-bg-float);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   box-shadow: var(--glass-highlight), 0 10px 28px oklch(0.03 0 0 / 0.5);
+}
+
+/* ---------- 输入面（iOS 胶囊玻璃槽） ----------
+ * 输入框不再是一整块无底色区域，而是收进一层内嵌圆角玻璃槽：与卡片的
+ * 「外松内紧」两级圆角，视觉上把「写字的地方」从工具条里独立出来。
+ * 玻璃取自 --glass-bg-popup（浮层族）：它是压在消息流之上的浮层，
+ * 与 SlashCommandMenu / AgentDetailPanel / QuestionHistoryPanel 同族，
+ * 跟随「弹窗不透明度」滑杆，比输入卡自己的 strong 档更实，文字不会糊。
+ *
+ * 不用 backdrop-filter：textarea 在槽内，EP 的 autosize 会把行内 min-height
+ * 写在 textarea 上，槽与 textarea 是父子两层，模糊背后 = 模糊自己，
+ * 出一圈脏边。玻璃质感靠「半透明底 + 1px 玻璃边」表达，与 no-glass 降级同形。 */
+.composer-input {
+  border: 1px solid var(--glass-border);
+  border-radius: 12px;
+  background: var(--glass-bg-popup);
+  transition: border-color $duration-fast $ease-out;
+
+  /* 输入文字与槽边的呼吸。放 wrapper 而不是 textarea：textarea 的 padding 由
+      ComposerTextarea 的共享规则管（欢迎态共用，那边是 0），改它等于改欢迎态。 */
+  padding: $space-2 $space-3;
+
+/* 聚焦：边框转强调色。不加 glow——卡片本身已有 focus-within 的强调光晕，
+     再叠一层会把「槽在卡片里」的层次糊掉。 */
+  &:focus-within {
+    border-color: var(--accent);
+  }
+
+  /* 清掉 EP textarea 自带的外观：否则它自己的 6px 圆角 + 实底会从半透明
+     玻璃槽里透出来（槽是半透明的，实底子层把「玻璃感」整个吃掉）。
+     背景留 transparent 让槽的玻璃色透上来。 */
+  :deep(.el-textarea__inner) {
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+    border-radius: $radius-sm;
+  }
+
+  /* EP 的 focus 态是 box-shadow 内描边，同样会画出第二道框 */
+  :deep(.el-textarea__inner:focus) {
+    box-shadow: none;
+  }
 }
 
 /* ---------- 目标模式（goal） ---------- */
@@ -2200,6 +2298,16 @@ defineExpose({
     color: var(--text-disabled);
     cursor: not-allowed;
   }
+}
+
+/* 行首附件钮走圆形（iOS 浮层语言）：控件行左侧第一个动作，
+   与方形的模式/人格/思考档位一眼分开。圆形按钮与槽内左侧加号同源，
+   指向「往输入里添东西」这一族入口。
+   28px 是控件行的统一高度基准，圆角取它的一半即正圆；图标 16px 不变。 */
+.composer-controls > .tool-btn:first-child {
+  border-radius: 50%;
+  border-color: var(--glass-border);
+  background: var(--glass-bg-popup);
 }
 
 .restore-btn {

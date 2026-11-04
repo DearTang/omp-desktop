@@ -231,7 +231,6 @@ html.aux-window .app-wallpaper {
 // 方形模糊块；玻璃底色同步改实底，保证内容可读。（reset.scss 是全局样式，无需 :deep）
 html.aux-window * {
   backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
 }
 
 html.aux-window {

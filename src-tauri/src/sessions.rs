@@ -132,30 +132,104 @@ fn agent_sessions_dir() -> Option<PathBuf> {
     Some(home.join(".omp").join("agent").join("sessions"))
 }
 
-/// 尾部扫描窗口：会话文件末尾这么多字节，用来兜「中途切模型」的记录。
+/// 单次向前扫描的字节数（分段扫描的步长）。
+///
+/// 从尾部往头部逐段扫，命中即停。
+const MODEL_BAND: u64 = 256 * 1024;
+
+/// 从尾部向前扫描的上限（累计字节）。
 ///
 /// 会话文件实测最大 22MB、全部 429 个合计 979MB，全文逐行解析会让冷启动不可接受
 /// （而 `read_session_meta` 已经在按「读 64KiB 头」控成本）。
-const MODEL_TAIL_WINDOW: u64 = 256 * 1024;
+///
+/// 本机 283 个会话实测：最后一条 `model_change` 距文件尾的中位数约 833KiB、p99 约 6MiB、
+/// 最大 7.5MiB。8MiB 上限覆盖全部样本（283/283）。
+///
+/// 代价：一次全量重建缓存要读约 410MB（280 个文件），之后每次刷新只重扫**变了**的
+/// 文件（`merge_with_cache` 按 mtime+size 复用其余条目），活跃会话每次刷新约读
+/// 几十万字节。
+const MODEL_TAIL_LIMIT: u64 = 8 * 1024 * 1024;
 
 /// 头部窗口：与 `read_session_meta` 读标题槽同一档 IO，不引入新成本。
 const MODEL_HEAD_WINDOW: u64 = 64 * 1024;
 
+/// 从文件里读一段文本。
+fn read_text_at(file: &mut File, start: u64, len: u64) -> Option<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    if len == 0 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = vec![0u8; len as usize];
+    let read = file.read(&mut buf).ok()?;
+    buf.truncate(read);
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// 逐行解析一行，把模型证据记进累加器。
+///
+/// - `change`：位置最后一条 `model_change` 的模型（事件，权威）
+/// - `message`：位置最后一条 assistant 消息的 `provider/model`（兜底）
+fn collect_model_evidence(
+    line: &str,
+    change: &mut Option<String>,
+    message: &mut Option<String>,
+) {
+    if line.contains("model_change") {
+        if let Ok(event) = serde_json::from_str::<ModelChangeEvent>(line) {
+            if event.kind == "model_change" && !event.model.is_empty() {
+                *change = Some(event.model);
+            }
+        }
+        return;
+    }
+    if let Some(model) = assistant_message_model(line) {
+        *message = Some(model);
+    }
+}
+
+/// 从一行 JSONL 里取 assistant 消息的 `provider/model`；不是该类行时返回 None。
+///
+/// 只认带 `provider` 的消息行：`model` 单独出现时无法确定归属（omp 目录里
+/// provider 与 id 同名时会拼出 `wu-gateway/wu-gateway` 这种错值）。
+fn assistant_message_model(line: &str) -> Option<String> {
+    if !line.contains("\"role\":\"assistant\"") {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    let message = value.get("message")?;
+    let provider = message.get("provider").and_then(serde_json::Value::as_str)?;
+    let model = message.get("model").and_then(serde_json::Value::as_str)?;
+    if provider.is_empty() || model.is_empty() {
+        return None;
+    }
+    Some(format!("{provider}/{model}"))
+}
+
 /// 取会话最后使用的模型（`provider/id`）。
 ///
-/// 分两段，因为 `model_change` 的落点有两极（实测本机 429 个文件 928 条记录：
-/// 498 条在头部 64KiB 内、14 条在尾部 256KiB 内、416 条落在两窗口之间的中部）：
-/// - **头部窗口**（64KiB）：会话启动时必然写一条，绝大多数会话整段历史只有这一条；
-/// - **尾部窗口**（{@link MODEL_TAIL_WINDOW}）：用户中途切模型的记录落在文件末尾。
+/// **从尾部按 {@link MODEL_BAND} 分段向前扫，见到 `model_change` 才停**：
 ///
-/// 两段都取「窗口内位置最后一条」，头部优先。中部那 416 条是已知上限：它们在
-/// 一个大文件的中间，两端窗口都扫不到，取到的是较早的那条——比旧实现的「空串」
-/// 好（前端仍能显式下发 `--model`），但可能与用户最后一次切换不一致。
+/// 旧实现头部优先后，本机 84/283（29.7%）个会话的 `model` 是启动时那条旧值——
+/// 用户中途切了模型，`model_change` 落在文件中段（实测中位数距尾 833KiB），
+/// 两端固定窗口都扫不到，头部那条就被当成「最后使用」。前端据此显式下发
+/// `--model`，把 omp 自己会从会话文件还原的真值覆盖掉，表现为「上次用 step，
+/// 重开却变成 wu-gateway」。
 ///
-/// 早先只读尾部窗口，结果本机 302/429 个文件的 `model` 字段是空串：模型记录全在
-/// 头部、文件又远超 256KiB。空串让前端 `sessionSpawnModelArgs` 的「记录值命中目录
-/// 就显式下发 --model」失效，`--resume` 走引擎 restore 路径抛
-/// `Could not restore model`，打开历史会话启动即退（exit 1）。
+/// 停止条件**只认事件、不认消息行**：消息行是历史回放，一段尾部正文里往往还留着
+/// 更早那次误开时用错误模型跑出来的对话（本机 01a18c4b 正是如此）。若见到消息行
+/// 就停，取到的会是那个把 bug 喂大的旧值。事件才是用户意图的直接记录，与 omp
+/// 自己的 restore 语义一致（取最后一条 model_change）。
+///
+/// **跨段边界的行必须拼回来**：JSONL 的一行可能横跨两段（本机实测最长的一行
+/// 500KB），单独解析必然失败——按固定字节切段时跨界行在两段里各有一半，两边都
+/// 丢，整条 `model_change` 就消失了（本机 01a16cb7 的事件正好跨在边界上）。
+/// 这里把「更靠后一段的首行」留着，与「更靠前一段的末行」拼成完整行再解析。
+///
+/// 触顶仍扫不到事件时（`--model` 启动、从不切模型的会话）才用消息行兜底；
+/// 连消息行也没有的小会话回落头部窗口——启动时引擎会写一条 model_change，
+/// 与 `read_session_meta` 同一档 IO。
 fn read_last_model_change(path: &PathBuf, size: u64) -> String {
     if size == 0 {
         return String::new();
@@ -163,51 +237,92 @@ fn read_last_model_change(path: &PathBuf, size: u64) -> String {
     let Ok(mut file) = File::open(path) else {
         return String::new();
     };
-    if let Some(model) = scan_window_for_model_change(&mut file, 0, MODEL_HEAD_WINDOW.min(size)) {
-        return model;
-    }
-    let window = MODEL_TAIL_WINDOW.min(size);
-    scan_window_for_model_change(&mut file, size - window, window).unwrap_or_default()
-}
 
-/// 在 `[start, start+len)` 区间里找位置最后一条 `model_change`。
-///
-/// `start > 0` 时首行是从文件中间截断的半行，解析必然失败还会浪费一次 serde，
-/// 所以直接丢掉第一行。返回 None 表示窗口内没有 model_change。
-fn scan_window_for_model_change(
-    file: &mut File,
-    start: u64,
-    len: u64,
-) -> Option<String> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut remaining = MODEL_TAIL_LIMIT.min(size);
+    let mut end = size;
+    // 更靠后一段的首行：可能是跨段边界那行的后半截，留着与更靠前一段的末行拼接
+    let mut pending: Option<String> = None;
+    // 位置最后一条 assistant 消息的模型（全文没有 model_change 时的兜底）
+    let mut message: Option<String> = None;
 
-    if file.seek(SeekFrom::Start(start)).is_err() {
-        return None;
-    }
-    let mut buf = vec![0u8; len as usize];
-    let Ok(read) = file.read(&mut buf) else {
-        return None;
-    };
-    let text = String::from_utf8_lossy(&buf[..read]);
-    // skip > 0 时首行是从文件中间截断的半行，解析必然失败还会浪费一次 serde
-    let body = if start > 0 {
-        text.split_once('\n').map(|(_, rest)| rest).unwrap_or("")
-    } else {
-        text.as_ref()
-    };
+    while remaining > 0 {
+        let len = MODEL_BAND.min(remaining).min(end);
+        let start = end - len;
+        remaining -= len;
+        end = start;
 
-    let mut model = None;
-    for line in body.lines() {
-        if !line.contains("model_change") {
+        let Some(text) = read_text_at(&mut file, start, len) else {
+            break;
+        };
+        if text.is_empty() {
             continue;
         }
-        if let Ok(event) = serde_json::from_str::<ModelChangeEvent>(line) {
-            if event.kind == "model_change" && !event.model.is_empty() {
-                model = Some(event.model);
+        let segments: Vec<&str> = text.split('\n').collect();
+        let count = segments.len();
+        let first = segments[0];
+        let last = segments[count - 1];
+
+        // 段内完整行（首行与末行另算：它们可能横跨段边界）
+        let mut change: Option<String> = None;
+        let mut segment_message: Option<String> = None;
+        if count > 2 {
+            for line in &segments[1..count - 1] {
+                collect_model_evidence(line, &mut change, &mut segment_message);
             }
         }
+
+        // 边界行：本段末行 + 更靠后一段的首行。
+        // 本段以 '\n' 结尾时末行为空，此时更靠后一段的首行自成一行（不跨界）。
+        let boundary = if last.is_empty() {
+            pending.clone().unwrap_or_default()
+        } else {
+            match &pending {
+                Some(tail) => format!("{last}{tail}"),
+                None => last.to_string(),
+            }
+        };
+        let mut boundary_change: Option<String> = None;
+        let mut boundary_message: Option<String> = None;
+        if !boundary.is_empty() {
+            collect_model_evidence(&boundary, &mut boundary_change, &mut boundary_message);
+        }
+
+        // 位置顺序：边界行比段内完整行更靠后 → 事件优先取边界行的
+        if let Some(model) = boundary_change.or(change) {
+            return model;
+        }
+        if message.is_none() {
+            message = boundary_message.or(segment_message);
+        }
+
+        // 段首行：文件开头时是完整行（最早，最后看）；否则留给更靠前的一段补齐
+        if start == 0 {
+            let mut head_change: Option<String> = None;
+            let mut head_message: Option<String> = None;
+            collect_model_evidence(first, &mut head_change, &mut head_message);
+            if let Some(model) = head_change {
+                return model;
+            }
+            if message.is_none() {
+                message = head_message;
+            }
+            pending = None;
+        } else {
+            pending = Some(first.to_string());
+        }
     }
-    model
+
+    // 尾部扫描范围内没有 model_change：回落头部窗口。会话启动时引擎会写一条
+    // model_change，本机 283 个会话里 184 个的最后一条事件就在头部 64KiB 内。
+    // 事件优先于消息行：与 omp 的 restore 语义一致（先找 model_change，再兜底）。
+    let mut head_change: Option<String> = None;
+    let mut head_message: Option<String> = None;
+    if let Some(text) = read_text_at(&mut file, 0, MODEL_HEAD_WINDOW.min(size)) {
+        for line in text.lines() {
+            collect_model_evidence(line, &mut head_change, &mut head_message);
+        }
+    }
+    head_change.or(message).or(head_message).unwrap_or_default()
 }
 
 /// 标题槽为空时的兜底标题：取会话正文前 [`FALLBACK_TITLE_CHARS`] 个字。
@@ -337,7 +452,7 @@ const META_HEAD_BYTES: u64 = 64 * 1024;
 
 /// 兜底重试的放大窗口：skill-prompt 行把整段 SKILL.md 写进 `content`，
 /// `details.prompt`（标题来源）排在其后，实测最长一行 81KB（用户把整张建表
-/// SQL 贴进参数）。取 256KiB 与 [`MODEL_TAIL_WINDOW`] 同量级，不引入新 IO 档位。
+/// SQL 贴进参数）。取 256KiB 与 [`MODEL_BAND`] 同量级，不引入新 IO 档位。
 const FALLBACK_HEAD_BYTES: u64 = 256 * 1024;
 
 /// 正文 → 单行短标题：剥掉注入前缀、折叠空白、按字符截断。
@@ -494,7 +609,12 @@ fn read_session_meta(path: &PathBuf, modified: f64, size: u64) -> Option<Session
 //     头部、文件远超 256KiB），前端拿不到记录模型 → `--resume` 走引擎 restore
 //     路径抛 `Could not restore model`，打开历史会话启动即退。v5 缓存里这些
 //     条目的 model 同样是空串，必须整代丢弃重建。
-const CACHE_VERSION: u32 = 6;
+// v7：`read_last_model_change` 改为「尾部 256KiB 分段向前扫、命中即停，触顶才
+//     回落头部」。v6 的头部优先把启动时那条旧值当成最后使用（本机 84/283 不符，
+//     29.7%），前端据此显式下发 `--model`，覆盖 omp 自己还原的真值——表现为
+//     「上次用 step，重开却变成 wu-gateway」。v6 缓存里这些条目的 model 同样
+//     是旧值，必须整代丢弃重建，否则修复对已装机用户不生效。
+const CACHE_VERSION: u32 = 7;
 
 #[derive(Serialize, Deserialize, Default)]
 struct SessionCache {
@@ -1784,11 +1904,26 @@ mod tests {
         )
     }
 
+    /// 一行带 provider/model 的 assistant 消息（真实 jsonl 里的形态）
+    fn assistant_msg_line(provider: &str, model: &str) -> String {
+        format!(
+            "{{\"type\":\"message\",\"id\":\"m1\",\"timestamp\":\"2026-10-03T05:00:01.000Z\",\"message\":{{\"role\":\"assistant\",\"content\":[],\"api\":\"openai-completions\",\"provider\":\"{provider}\",\"model\":\"{model}\",\"usage\":{{\"input\":1,\"output\":2,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":3,\"cost\":{{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}}}}}}}}"
+        )
+    }
+
     fn write_text_file(path: &std::path::Path, text: &str) -> u64 {
         let mut file = File::create(path).expect("创建测试会话文件");
         file.write_all(text.as_bytes()).expect("写入");
         file.flush().expect("flush");
         path.metadata().expect("stat").len()
+    }
+
+    /// 把文本垫到至少 `target` 字节（用不可解析的填充行，模拟正文）
+    fn pad_to(text: &mut String, target: usize, filler: &str) {
+        while text.len() < target {
+            text.push_str(filler);
+            text.push('\n');
+        }
     }
 
     #[test]
@@ -1812,30 +1947,160 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
-    /// 头部窗口内有记录时优先返回它（不再坚持「尾部窗口内最新的胜出」）。
+    /// 回归「打开历史会话被换成启动时的旧模型」：模型记录在文件中段、文件又很大时，
+    /// 旧实现读头部 64KiB 就返回启动那条，把用户后来的切换整个丢掉。
     ///
-    /// 旧实现的语义是「只读尾部 256KiB」，于是这条用例断言尾部那条赢；新实现
-    /// 头部优先后同一份文件返回头部那条。真实数据里头部那条来自会话启动、尾部那条
-    /// 来自中途切换——取头部那条是已知上限（中部记录扫不到），见函数文档。
+    /// 真实样本：本机 283 个会话里 84 个的 model 与全量扫描真值不符（29.7%），
+    /// 距尾中位数 833KiB。前端把缓存值当 `--model` 显式下发，覆盖 omp 自己的还原。
     #[test]
-    fn model_change_in_head_window_wins_over_tail() {
-        let dir = std::env::temp_dir().join("omp-model-window");
+    fn model_change_in_file_middle_is_found() {
+        let dir = std::env::temp_dir().join("omp-model-mid");
         let _ = fs::create_dir_all(&dir);
-        let path = dir.join("window.jsonl");
-        // 头部放 model_change，之后垫超过窗口的填充行，尾部再放一条
-        let mut text = format!("{}\n", model_change_line("zhipu-coding-plan/glm-5.3"));
-        let filler = "x".repeat(120);
-        while text.len() < (MODEL_TAIL_WINDOW as usize) + 4096 {
-            text.push_str(&filler);
+        let path = dir.join("mid.jsonl");
+        // 头部一条（启动时），中段一条（用户后来切的），尾部再垫满无事件的正文
+        let mut text = format!("{}\n", model_change_line("wu-gateway/deepseek-v4.1-flash"));
+        pad_to(&mut text, (MODEL_HEAD_WINDOW as usize) + 4096, "x".repeat(120).as_str());
+        text.push_str(&model_change_line("stepFun/step-5-preview"));
+        text.push('\n');
+        pad_to(&mut text, (MODEL_TAIL_LIMIT as usize) - MODEL_BAND as usize, "y".repeat(200).as_str());
+        let size = write_text_file(&path, &text);
+        assert_eq!(
+            read_last_model_change(&path, size),
+            "stepFun/step-5-preview",
+            "中段的切换记录必须被取到，不能退回头部那条启动时的旧值"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    /// 中段切换之后，尾部又出现过一批别的模型的消息（本机 01a18c4b 的真实形态：
+    /// 上一次被误开时用错误模型跑出来的对话）。此时仍要信 model_change——
+    /// 见到消息行就停会再次选中 wu-gateway，让这个 bug 自我延续下去。
+    #[test]
+    fn model_change_beats_later_message_rows() {
+        let dir = std::env::temp_dir().join("omp-model-event-first");
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("event-first.jsonl");
+        let mut text = format!("{}\n", model_change_line("wu-gateway/deepseek-v4.1-flash"));
+        pad_to(&mut text, (MODEL_HEAD_WINDOW as usize) + 4096, "x".repeat(120).as_str());
+        text.push_str(&model_change_line("stepFun/step-5-preview"));
+        text.push('\n');
+        for _ in 0..3 {
+            text.push_str(&assistant_msg_line("wu-gateway", "deepseek-v4.1-flash"));
             text.push('\n');
         }
-        text.push_str(&model_change_line("wu-gateway/deepseek-v4.1-flash"));
+        let size = write_text_file(&path, &text);
+        assert_eq!(
+            read_last_model_change(&path, size),
+            "stepFun/step-5-preview",
+            "model_change 是用户意图的直接记录，消息行只是历史回放"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    /// 跨段边界的 model_change 行不能被丢掉（本机 01a16cb7 的真实故障形态：
+    /// 事件行起于 191285、止于 191503，正好跨在 256KiB 段边界 191457 上）。
+    ///
+    /// 坐标从**文件尾**量：第一段是 `[size-BAND, size)`，边界在 `size-BAND`。
+    /// 事件必须骑在这个边界上，且落在 64KiB 头部窗口之外——否则头部兜底会掩盖
+    /// 跨段丢行的问题。
+    #[test]
+    fn model_change_across_band_boundary_is_found() {
+        let dir = std::env::temp_dir().join("omp-model-band-edge");
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("edge.jsonl");
+
+        let event = model_change_line("stepFun/step-5-preview");
+        let event_start = 437_800usize;
+        // 尾部长度取 262100：让边界 `size-BAND` 恰好落在事件行内部
+        let tail_len = 262_100usize;
+
+        let mut text = format!("{}\n", model_change_line("wu-gateway/deepseek-v4.1-flash"));
+        // 用一条长填充行把位置推到 event_start（末尾补 '\n'，事件才独立成行）
+        let pad = event_start - text.len();
+        text.push_str(&"x".repeat(pad - 1));
+        text.push('\n');
+        assert_eq!(text.len(), event_start);
+        text.push_str(&event);
+        text.push('\n');
+        text.push_str(&"y".repeat(tail_len));
+
+        let size = write_text_file(&path, &text);
+        let boundary = (size - MODEL_BAND) as usize;
+        assert!(
+            event_start < boundary && event_start + event.len() > boundary,
+            "事件行必须横跨段边界（start={event_start}, end={}, boundary={boundary}）",
+            event_start + event.len()
+        );
+        assert!(event_start as u64 > MODEL_HEAD_WINDOW, "事件必须落在头部窗口之外");
+        assert_eq!(
+            read_last_model_change(&path, size),
+            "stepFun/step-5-preview",
+            "横跨段边界的事件行必须拼回来，不能两段各丢一半"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    /// 超长行（比一整段还长）同样不能丢：段内找不到换行点时继续向前读。
+    #[test]
+    fn event_inside_line_longer_than_band_is_found() {
+        let dir = std::env::temp_dir().join("omp-model-longline");
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("longline.jsonl");
+        let mut text = format!("{}\n", model_change_line("wu-gateway/deepseek-v4.1-flash"));
+        // 一行 600KB 的正文（模拟大工具结果），事件落在它后面
+        text.push_str(&format!("{}\n", "y".repeat(600 * 1024)));
+        text.push_str(&model_change_line("stepFun/step-5-preview"));
         text.push('\n');
         let size = write_text_file(&path, &text);
         assert_eq!(
             read_last_model_change(&path, size),
+            "stepFun/step-5-preview",
+            "比一段还长的行不得让扫描迷失"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    /// 整个文件都没有 model_change 时用消息行兜底：`--model` 启动的会话
+    /// 不写 model_change 事件，本机 283 个会话里 93 个属于这类。
+    ///
+    /// 头部也不能放事件——否则扫描触顶后回落头部会先取到它，测不到兜底分支。
+    #[test]
+    fn message_row_is_used_when_no_event_at_all() {
+        let dir = std::env::temp_dir().join("omp-model-msg-fallback");
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("msg.jsonl");
+        // 头部只有会话头，全文无事件；文件超过一个 BAND，确认不是「小文件捷径」
+        let mut text = String::from("{\"type\":\"session\",\"id\":\"a\"}\n");
+        pad_to(&mut text, (MODEL_BAND as usize) + 4096, "x".repeat(120).as_str());
+        text.push_str(&assistant_msg_line("wu-gateway", "deepseek-v4.1-flash"));
+        text.push('\n');
+        let size = write_text_file(&path, &text);
+        assert_eq!(
+            read_last_model_change(&path, size),
+            "wu-gateway/deepseek-v4.1-flash",
+            "全文无事件时用消息行兜底"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    /// 消息行没有 provider 时不能猜归属：拼出来的 `id/id` 会让前端 --model 落到
+    /// 错误的 provider 上（omp 目录里 provider 与 id 同名时尤其如此）。
+    /// 这种行不构成证据，扫描继续向前，最终取到头部的 model_change。
+    #[test]
+    fn message_row_without_provider_is_ignored() {
+        let dir = std::env::temp_dir().join("omp-model-msg-noprov");
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("noprov.jsonl");
+        let mut text = format!("{}\n", model_change_line("zhipu-coding-plan/glm-5.3"));
+        pad_to(&mut text, (MODEL_BAND as usize) + 4096, "x".repeat(120).as_str());
+        text.push_str(
+            "{\"type\":\"message\",\"id\":\"m1\",\"message\":{\"role\":\"assistant\",\"content\":[],\"model\":\"deepseek-v4.1-flash\"}}\n",
+        );
+        let size = write_text_file(&path, &text);
+        assert_eq!(
+            read_last_model_change(&path, size),
             "zhipu-coding-plan/glm-5.3",
-            "头部窗口有记录时优先用它"
+            "无 provider 的消息行不构成证据，应继续向前取到 model_change"
         );
         let _ = fs::remove_file(&path);
     }
@@ -1848,11 +2113,7 @@ mod tests {
         let path = dir.join("tail.jsonl");
         // 头部只有会话头，之后垫满超过头部窗口的填充，尾部放 model_change
         let mut text = String::from("{\"type\":\"session\",\"id\":\"a\"}\n");
-        let filler = "x".repeat(120);
-        while text.len() < (MODEL_HEAD_WINDOW as usize) + 4096 {
-            text.push_str(&filler);
-            text.push('\n');
-        }
+        pad_to(&mut text, (MODEL_HEAD_WINDOW as usize) + 4096, "x".repeat(120).as_str());
         text.push_str(&model_change_line("wu-gateway/deepseek-v4.1-flash"));
         text.push('\n');
         let size = write_text_file(&path, &text);
@@ -1864,25 +2125,20 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
-    /// 头部窗口兜底：model_change 只在文件前部、文件又远超尾部窗口时，
+    /// 头部窗口兜底：model_change 只在文件前部、文件又远超扫描上限时，
     /// 旧实现（只读尾部 256KiB）返回空串，前端拿不到记录模型 → `--resume` 必抛
     /// `Could not restore model`，打开历史会话启动即退。
     ///
     /// 真实数据里这类会话占 302/429（本机实测）：模型记录全在头部 64KiB 内，
-    /// 而文件动辄几 MB。中部还有记录的会话是已知上限，见函数文档。
+    /// 而文件动辄几 MB。
     #[test]
     fn model_change_only_in_head_window_is_found() {
         let dir = std::env::temp_dir().join("omp-model-head");
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("head.jsonl");
         let mut text = format!("{}\n", model_change_line("stepFun/step-5-preview"));
-        // 中间夹一条更晚的 model_change，但整份文件远超两个窗口的合并范围之外：
-        // 真实场景里它在文件中部，两端窗口都扫不到，这是已知上限（见函数文档）。
-        let filler = "y".repeat(200);
-        while text.len() < (MODEL_HEAD_WINDOW as usize) + 4096 {
-            text.push_str(&filler);
-            text.push('\n');
-        }
+        // 之后全是无事件的正文，且远超扫描上限：只有头部那条可用
+        pad_to(&mut text, (MODEL_TAIL_LIMIT as usize) + 4096, "y".repeat(200).as_str());
         let size = write_text_file(&path, &text);
         assert_eq!(
             read_last_model_change(&path, size),
@@ -1892,28 +2148,47 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
-    /// 头部与尾部都有 model_change 时取头部窗口内的最后一条。
-    /// 守护「不为空」这一档：文件很大时尾部窗口可能扫不到任何记录，
-    /// 头部窗口有就必须用上（旧实现在这里返回空串）。
+    /// 扫描上限内的最后一条事件赢：同一份文件里靠后的那条才是用户最后用的。
+    /// 守护分段扫描「从尾向前、命中即停」的方向没有写反。
     #[test]
-    fn both_windows_have_model_change_head_wins() {
-        let dir = std::env::temp_dir().join("omp-model-both");
+    fn scan_from_tail_backwards_finds_nearest_event() {
+        let dir = std::env::temp_dir().join("omp-model-direction");
         let _ = fs::create_dir_all(&dir);
-        let path = dir.join("both.jsonl");
+        let path = dir.join("dir.jsonl");
+        // 头部一条、距尾一个 BAND 处一条：应取后者（更靠近用户最后的使用）
         let mut text = format!("{}\n", model_change_line("zhipu-coding-plan/glm-5.3"));
-        let filler = "z".repeat(200);
-        while text.len() < (MODEL_TAIL_WINDOW as usize) + 4096 {
-            text.push_str(&filler);
-            text.push('\n');
-        }
+        pad_to(&mut text, (MODEL_BAND as usize) + 4096, "z".repeat(200).as_str());
         text.push_str(&model_change_line("wu-gateway/deepseek-v4.1-flash"));
         text.push('\n');
         let size = write_text_file(&path, &text);
-        // 头部窗口内只有一条 → 头部优先返回它
         assert_eq!(
             read_last_model_change(&path, size),
-            "zhipu-coding-plan/glm-5.3",
-            "头部窗口有记录时优先用它"
+            "wu-gateway/deepseek-v4.1-flash",
+            "靠近尾部的那条才是最后使用的"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    /// 事件落在两个 BAND 交界处：分段扫描必须靠窗口内比较选中正确那条，
+    /// 不能因为「第一段就命中」而漏掉同一段里更晚的事件。
+    #[test]
+    fn event_spanning_band_boundary_is_resolved() {
+        let dir = std::env::temp_dir().join("omp-model-boundary");
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("boundary.jsonl");
+        // 一个 BAND 的整数倍附近放一条，之后再放一条更晚的
+        let mut text = format!("{}\n", model_change_line("zhipu-coding-plan/glm-5.3"));
+        pad_to(&mut text, MODEL_BAND as usize, "q".repeat(200).as_str());
+        text.push_str(&model_change_line("wu-gateway/hy4-preview-f"));
+        text.push('\n');
+        pad_to(&mut text, (MODEL_BAND as usize) * 2, "w".repeat(200).as_str());
+        text.push_str(&model_change_line("stepFun/step-5-preview"));
+        text.push('\n');
+        let size = write_text_file(&path, &text);
+        assert_eq!(
+            read_last_model_change(&path, size),
+            "stepFun/step-5-preview",
+            "分段边界处仍要取到位置最晚的那条"
         );
         let _ = fs::remove_file(&path);
     }
@@ -1925,10 +2200,7 @@ mod tests {
         let path = dir.join("halfline.jsonl");
         // 让 seek 落在一行中间，窗口首行必然是半行 JSON
         let mut text = String::new();
-        while text.len() < (MODEL_TAIL_WINDOW as usize) + 1024 {
-            text.push_str("0123456789abcdef");
-            text.push('\n');
-        }
+        pad_to(&mut text, (MODEL_BAND as usize) + 1024, "0123456789abcdef");
         text.push_str(&model_change_line("zcode-plan/glm-5.3-flash"));
         text.push('\n');
         let size = write_text_file(&path, &text);

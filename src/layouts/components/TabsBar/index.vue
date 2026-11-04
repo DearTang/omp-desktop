@@ -229,7 +229,6 @@ if (typeof document !== 'undefined') {
   height: $tabsbar-height;
   background: var(--glass-bg);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   border-bottom: 1px solid var(--glass-border);
   box-shadow: var(--glass-highlight);
   padding: 0 $space-3;
@@ -251,7 +250,6 @@ if (typeof document !== 'undefined') {
   /* 浮层：跟随「弹窗不透明度」；scoped 选择器特异性高于 .glass-panel，可覆盖其底色 */
   background: var(--glass-bg-popup);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
 
   .ctx-item {
     border: none;

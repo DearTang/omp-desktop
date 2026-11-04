@@ -1487,7 +1487,6 @@ watch(
   /* 浮层面板：跟随「弹窗不透明度」 */
   background: var(--glass-bg-popup);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   box-shadow: var(--glass-highlight), var(--shadow-lg);
 }
 
@@ -1618,13 +1617,22 @@ watch(
   border: 1px solid var(--border-subtle);
   border-radius: $radius-lg;
   box-shadow: var(--glass-highlight), 0 10px 28px oklch(0.03 0 0 / 0.5);
-  /* 玻璃底：跟随「界面不透明度」滑杆（与底部输入卡同族）。背后是滚动的消息流，
-     载体是半透明玻璃时正文不会贴着它滚——内容框有 row-gap 分离带（见 index.vue）。 */
-  background: var(--glass-bg-strong);
+  /* 玻璃底：悬浮卡族令牌，与底部输入卡共用（见 tokens.scss 的 --glass-bg-float）。
+     状态条现在也压在滚动的消息流之上（sticky），需要透出背后正文让模糊有意义。
+     契约见 tests/motion-switch.test.ts：两张卡同圆角/同描边/同底色。 */
+  background: var(--glass-bg-float);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  flex-shrink: 0;
   min-height: var(--status-bar-h, 36px);
+  /* 悬浮：贴在消息流顶部。absolute 而非 sticky——
+     与底部输入卡同一套做法（见 ComposerBar 的 .composer-bar）：sticky 占布局
+     高度会把消息流挤短，滚动时文字到不了玻璃后方，出不了「文字滑过玻璃」的
+     效果。absolute 脱离文档流后消息流 flex:1 撑满整列，滚动时正文从状态栏
+     下方滑过；静置贴顶时由消息流的 padding-top 保证第一条不被压住。 */
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  z-index: 8;
   /* 状态条是单行：窄窗口下宁可让左侧标题先收缩，也不能让右侧读数换行。
      换行会把顶栏撑成两行高度，还会把消息流整体顶下去一截。
      窄窗口的次级读数收纳不用 CSS 断点（容器查询会误判宽度），由组件里的
@@ -1880,7 +1888,18 @@ watch(
      「上下文框 / 输出展示框 / 输入框三者左右对不齐」（实测 1247 / 1225 / 1230）。
      两行合起来：占位恒定 + 净内边距不变 → 三者右边界始终同一条线。 */
   scrollbar-gutter: stable;
-  padding: $space-4 calc(#{$space-4} - var(--scrollbar-gutter-w, 6px)) $space-6 $space-4;
+  /* 上下内边距分别抵消两张悬浮卡的高度（两者都是 absolute，不占布局位）。
+     顶部：状态条高度恒定（--status-bar-h），加 $space-4 呼吸距；
+     拉到顶时第一条消息停在状态栏下沿 16px 处，不被压住。
+     底部：输入卡高度可变（队列 / 图片 / 附件 / autosize），用 --composer-h
+     （ComposerBar 的 ResizeObserver 实测、经 .session-stream 转发，
+     见 workbench/index.vue）；$space-4 是呼吸距，滚到底时最后一条
+     停在卡上方 16px 处。
+     兜底：--composer-h 尚未量到时为 0px，再退一步落回静置底高。
+     右侧保留「滚动条槽恒定占位 + 内边距抵消」的配对（三处右边界对齐契约）。 */
+  padding: calc(var(--status-bar-h, 36px) + #{$space-4})
+    calc(#{$space-4} - var(--scrollbar-gutter-w, 6px))
+    calc(#{$space-4} + var(--composer-h, var(--composer-min-height, 110px))) $space-4;
 }
 
 /* 贴底滚动的观察对象：内容实际高度（含异步渲染的 markdown/图片） */

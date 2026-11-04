@@ -235,7 +235,6 @@ const panelStyle = computed(() => (maxHeight.value === null ? undefined : { maxH
   /* 浮层（对话底部弹出）：跟随「弹窗不透明度」滑杆，与其余弹层同族 */
   background: var(--glass-bg-popup);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   box-shadow: var(--glass-highlight), var(--shadow-lg);
   z-index: 20;
 }

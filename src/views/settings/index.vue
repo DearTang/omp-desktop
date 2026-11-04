@@ -1622,7 +1622,6 @@ function backToWorkbench() {
   border-bottom: 1px solid var(--border-subtle);
   background: var(--glass-bg);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
 }
 
 .topbar-title {
@@ -1648,7 +1647,6 @@ function backToWorkbench() {
   border-right: 1px solid var(--border-subtle);
   background: var(--glass-bg);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -1720,7 +1718,6 @@ function backToWorkbench() {
   border-radius: $radius-lg;
   background: var(--surface-translucent);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   box-shadow: var(--glass-highlight), var(--shadow-sm);
 }
 
@@ -1730,7 +1727,6 @@ function backToWorkbench() {
   border-bottom: 1px solid var(--border-subtle);
   background: var(--glass-bg);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
 }
 
 .settings-content-title {

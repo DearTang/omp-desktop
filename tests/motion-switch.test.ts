@@ -174,7 +174,10 @@ describe('动效只挂在「真的在跑」的状态上', () => {
     // 只加 scrollbar-gutter 会让槽位压在内容右边、正文反而更窄（实测 765 vs 771）。
     const pane = read('src/views/workbench/components/TranscriptPane.vue')
     expect(pane).toContain('scrollbar-gutter: stable')
-    expect(pane).toMatch(/padding:\s*\$space-4 calc\(#\{\$space-4\}\s*-\s*var\(--scrollbar-gutter-w/)
+    // 只锁右侧那一档（滚动条槽抵消）的写法：顶部/底部内边距会随悬浮卡抵消
+    // 变化（状态条高度、输入卡实测高度），首末值不写死，故这里匹配
+    // `padding: <任意> calc(#{$space-4} - var(--scrollbar-gutter-w, ...))` 的后半段。
+    expect(pane).toMatch(/padding:\s*[^;]*calc\(#\{\$space-4\}\s*-\s*var\(--scrollbar-gutter-w/)
 
     // 槽宽是常量：与 reset.scss 的 ::-webkit-scrollbar 必须是同一个值，
     // 否则抵消量与实际槽宽对不上，边界又会错开。
@@ -332,9 +335,11 @@ describe('运行态可读性', () => {
     expect(bar).toMatch(/border-radius:\s*\$radius-lg;/)
     expect(bar).toMatch(/border:\s*1px solid var\(--border-subtle\);/)
     expect(bar).not.toContain('border-bottom')
-    // 两张卡都是 strong 档玻璃底：跟随「界面不透明度」滑杆（2026-10-15 起，
-    // 实底 --bg-surface 让滑杆在顶栏/输入卡完全失效，用户反馈要求跟随）
-    expect(bar).toMatch(/background:\s*var\(--glass-bg-strong\);/)
+    // 两张卡都是浮卡族玻璃底：跟随「界面不透明度」滑杆。
+    // 2026-11-04 起从 strong 档换成 --glass-bg-float：两张卡都改成 sticky 悬浮，
+    // 压在滚动的消息流之上，alpha 需要更低才能透出背后正文、让模糊有意义
+    // （strong 档 0.7 透不出内容，blur 等于糊在窗口底色上）。
+    expect(bar).toMatch(/background:\s*var\(--glass-bg-float\);/)
     expect(bar).toContain('backdrop-filter')
     expect(bar).toContain('box-shadow:')
 
@@ -352,7 +357,7 @@ describe('运行态可读性', () => {
       expect(card).toContain(decl)
     }
     // 同构含底色：输入卡与状态条同一块玻璃 token
-    expect(card).toMatch(/background:\s*var\(--glass-bg-strong\);/)
+    expect(card).toMatch(/background:\s*var\(--glass-bg-float\);/)
     expect(card).toContain('backdrop-filter')
   })
 

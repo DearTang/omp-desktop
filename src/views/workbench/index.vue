@@ -147,6 +147,20 @@ const composerRef = ref<InstanceType<typeof ComposerBar> | null>(null)
 /** 顶部项目行：斜杠命令面板的高度天花板，避免顶部一截被它压住 */
 const projectBarEl = ref<HTMLElement | null>(null)
 
+/**
+ * 会话态输入卡实测高度（px），转发给消息流做底部内边距。
+ *
+ * 输入卡悬浮在消息流之上（ComposerBar 的 position: sticky），消息流必须在
+ * 底部留出等高的空白，否则最后一条消息被压在卡下、滚不到底。卡高不能用
+ * 静态 CSS 表达：队列展开、图片缩略图、附件、快捷提示词条都会撑高它，
+ * textarea 的 autosize 又随输入行数持续变——所以由卡自己用 ResizeObserver
+ * 实测并经 height 暴露出来，这里读成响应式值。
+ *
+ * 兜底用 --composer-min-height（静置底高）：卡尚未挂载 / 已卸载时取 0，
+ * 此时回落令牌值，避免 padding-bottom 归零导致消息被压。
+ */
+const composerHeightPx = computed(() => Number(composerRef.value?.height) || 0)
+
 interface OpenTask {
   taskId: string
   tabId: string
@@ -2862,7 +2876,7 @@ onBeforeUnmount(() => {
           :style="sideGridStyle"
         >
           <!-- 消息流列：副窗口关闭时不渲染分隔条与右侧窗口，本列铺满整宽 -->
-          <div class="session-stream">
+          <div class="session-stream" :style="{ '--composer-h': `${composerHeightPx}px` }">
             <TranscriptPane
             :session="activeSession"
             @run-slash="runSlashCommand"
@@ -3311,7 +3325,6 @@ onBeforeUnmount(() => {
   border-radius: $radius-lg;
   background: var(--surface-translucent);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   box-shadow: var(--glass-highlight), var(--shadow-sm);
   transition: background $duration-base $ease-out, border-color $duration-base $ease-out;
 }
@@ -3356,7 +3369,6 @@ onBeforeUnmount(() => {
   border-color: transparent;
   background: transparent;
   backdrop-filter: none;
-  -webkit-backdrop-filter: none;
   box-shadow: none;
 }
 
@@ -3372,7 +3384,6 @@ onBeforeUnmount(() => {
   border-radius: $radius-lg;
   background: var(--surface-translucent);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   box-shadow: var(--glass-highlight), var(--shadow-sm);
 }
 
@@ -3539,7 +3550,6 @@ onBeforeUnmount(() => {
   min-height: var(--chrome-top-height);
   background: var(--glass-bg);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
 
   /* el-dropdown 为 inline-flex：不放开收缩约束，长项目名会把「+」挤出可视区 */
   > :deep(.el-dropdown) {
@@ -3770,7 +3780,6 @@ onBeforeUnmount(() => {
      壁纸上仍有足够辨识度，滑杆从最透到实底全程有效。 */
   background: var(--glass-bg-strong);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   box-shadow: var(--glass-highlight), 0 10px 28px oklch(0.03 0 0 / 0.5);
 
   &:focus-within {
@@ -4149,7 +4158,6 @@ onBeforeUnmount(() => {
   border-radius: $radius-md;
   background: var(--glass-bg);
   backdrop-filter: blur(12px) saturate(150%);
-  -webkit-backdrop-filter: blur(12px) saturate(150%);
   color: var(--text-secondary);
   font-size: $fs-xs;
   cursor: pointer;

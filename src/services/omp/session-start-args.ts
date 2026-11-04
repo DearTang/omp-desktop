@@ -120,6 +120,12 @@ export function sessionSpawnModelArgs(input: SessionSpawnModelInput): SessionSpa
   // 注意这不是「大小写不一致才归一」：撞名两行在目录里查得到、大小写也一致，
   // 仍会撞墙——只要记录值命中目录就显式下发。
   //
+  // 记录值的可信度由 Rust 侧保证：`read_last_model_change` 从尾部 256KiB 分段
+  // 向前扫、命中即停（`model_change` 优先，assistant 消息行兜底），取到的是
+  // 用户最后一次切换，而不是会话启动时那条。它若退化成启动值，这里就会把
+  // omp 自己会还原的真值覆盖掉——「上次用 step，重开却变成默认模型」正是
+  // 这个链条（2026-11-04 修复，见 sessions.rs 的 CACHE_VERSION v7 注释）。
+  //
   // 目录查不到（模型真被删/改名）时不下发：原样交给 omp，让调用方走既有的
   // 「会话模型已失效」回退，那里有失败提示与重试。
   if (input.recordedModel && input.knownSelectors?.length) {

@@ -67,6 +67,21 @@ export default defineConfig(({ mode }) => ({
       },
     },
   },
+  build: {
+    // CSS 压缩的浏览器目标：按 WebView2 的实际内核（Chromium 156）取。
+    //
+    // 起因是一次真实事故：项目里 `backdrop-filter` 与 `-webkit-backdrop-filter`
+    // 成对书写时，默认目标下的压缩器认为「保留 -webkit- 版就够」，把标准版
+    // 整条裁掉（实测 rolldown 把 `.a{backdrop-filter:…;-webkit-backdrop-filter:…}`
+    // 压成 `.a{-webkit-backdrop-filter:…}`）。而 Chromium 早已移除该别名——
+    // release 包里所有玻璃层（输入卡、状态栏、弹窗、侧栏）全部没有模糊，
+    // 而 dev 模式不压缩，开发期完全看不见。
+    //
+    // 根治是把全仓的 `-webkit-backdrop-filter` 声明删掉（已做，39 处）。
+    // 这里再显式设目标，是防止将来有人重新加回别名时又被压缩器裁掉标准版：
+    // 该目标下压缩器会正确输出标准属性、并去掉多余别名。
+    cssTarget: 'chrome120',
+  },
   server: {
     // 默认仅本机访问；真机/LAN 联调时显式运行 pnpm dev --host 0.0.0.0。
     host: '127.0.0.1',

@@ -230,4 +230,20 @@ describe('工作台内容框与底层壁纸', () => {
     // 且不能再把用户原图直接转成 asset URL
     expect(settings).not.toMatch(/convertFileSrc\(picked\)/)
   })
+
+  // 回归现场（用户反馈 2026-11-04）：「无法修改背景图片了」——选新图后壁纸不变。
+  // 壁纸副本当时固定命名 wallpaper.<ext>，换同格式图片时路径不变 → asset URL 不变；
+  // 浏览器对同一 background-image URL 不重新取图（实测 Chromium：重复设置同一 URL
+  // 请求计数不增加），前端 watch 也不触发，界面继续显示旧图。
+  // 契约：导入目标文件名必须带唯一后缀，保证每次换图都得到新 URL。
+  it('壁纸副本文件名逐次唯一（换图才会产生新 asset URL）', () => {
+    const rs = read('src-tauri/src/wallpaper.rs')
+    // 目标路径由名字生成函数给出，而不是固定 stem + ext
+    expect(rs).toContain('wallpaper_file_name')
+    expect(rs).toMatch(/let target = wallpaper_file_name\(dir, &ext\);/)
+    // 名字含时间戳后缀 → 同格式换图也换路径
+    expect(rs).toMatch(/format!\("\{WALLPAPER_STEM\}-\{millis\}\.\{ext\}"\)/)
+    // 旧的固定命名写法不得回归
+    expect(rs).not.toMatch(/dir\.join\(format!\("\{WALLPAPER_STEM\}\.\{ext\}"\)\)/)
+  })
 })

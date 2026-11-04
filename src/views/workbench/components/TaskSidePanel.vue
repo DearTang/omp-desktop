@@ -288,7 +288,6 @@ function focusRun(id: string): void {
   border-radius: $radius-lg;
   background: var(--surface-translucent);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   box-shadow: var(--glass-highlight), var(--shadow-sm);
   font-size: $fs-xs;
   transition: background $duration-base $ease-out, border-color $duration-base $ease-out;

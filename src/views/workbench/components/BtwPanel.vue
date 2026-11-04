@@ -276,7 +276,6 @@ onBeforeUnmount(() => {
   border-left: 1px solid var(--border-base);
   background: var(--glass-bg-popup);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
 }
 
 /* 嵌入对话框：宽度由对话框决定，铺满即可；高度由外层容器给。
@@ -290,7 +289,6 @@ onBeforeUnmount(() => {
   border: none;
   background: transparent;
   backdrop-filter: none;
-  -webkit-backdrop-filter: none;
 }
 
 /* 拖拽条：贴在面板左沿，命中区比视觉宽（视觉 1px 细线，命中 6px） */

@@ -253,7 +253,6 @@ html .el-dialog.el-dialog {
   border: 1px solid var(--glass-border);
   box-shadow: var(--glass-highlight), var(--shadow-lg);
   backdrop-filter: blur(calc(var(--glass-blur) + 8px)) saturate(var(--glass-saturation));
-  -webkit-backdrop-filter: blur(calc(var(--glass-blur) + 8px)) saturate(var(--glass-saturation));
 }
 
 // 输入框
@@ -286,7 +285,6 @@ html .el-card {
   --el-card-border-color: var(--glass-border);
   border-radius: $radius-lg;
   backdrop-filter: blur(12px) saturate(150%);
-  -webkit-backdrop-filter: blur(12px) saturate(150%);
 }
 
 // 滚动条（暗色细滚动条）
@@ -319,7 +317,6 @@ html .el-picker__popper {
   border: 1px solid var(--glass-border) !important;
   box-shadow: var(--glass-highlight), var(--shadow-lg) !important;
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation)) !important;
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation)) !important;
 
   // 下拉项 hover
   .el-select-dropdown__item.hover,
@@ -430,7 +427,6 @@ html .el-drawer {
   border-left: 1px solid var(--glass-border);
   box-shadow: var(--glass-highlight), var(--shadow-lg);
   backdrop-filter: blur(calc(var(--glass-blur) + 8px)) saturate(var(--glass-saturation));
-  -webkit-backdrop-filter: blur(calc(var(--glass-blur) + 8px)) saturate(var(--glass-saturation));
 
   .el-drawer__header {
     color: var(--text-primary);
@@ -449,7 +445,6 @@ html .el-message {
   border: 1px solid var(--glass-border);
   box-shadow: var(--glass-highlight), var(--shadow-md);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
 }
 
 // 动作 toast（toast(message, { action }) 的单动作薄封装）
@@ -495,7 +490,6 @@ html .el-notification {
   border: 1px solid var(--glass-border);
   box-shadow: var(--glass-highlight), var(--shadow-lg);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
 
   .el-notification__title { color: var(--text-primary); }
   .el-notification__content { color: var(--text-secondary); }
@@ -510,7 +504,6 @@ html .el-message-box {
   border-radius: $radius-lg;
   box-shadow: var(--glass-highlight), var(--shadow-lg);
   backdrop-filter: blur(calc(var(--glass-blur) + 8px)) saturate(var(--glass-saturation));
-  -webkit-backdrop-filter: blur(calc(var(--glass-blur) + 8px)) saturate(var(--glass-saturation));
 
   .el-message-box__title { color: var(--text-primary); }
   .el-message-box__message { color: var(--text-secondary); }
@@ -624,7 +617,6 @@ html .el-backtop {
   border: 1px solid var(--glass-border);
   box-shadow: var(--glass-highlight), var(--shadow-md);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   &:hover { background-color: var(--accent); color: var(--accent-fg); }
 }
 
@@ -653,7 +645,6 @@ html.no-glass {
   .el-date-editor.el-popper,
   .el-picker__popper {
     backdrop-filter: none !important;
-    -webkit-backdrop-filter: none !important;
   }
 
   // 降级走实底。dialog/drawer/message 的底色在 EP 里确实走
@@ -687,4 +678,21 @@ html.no-glass {
 // 辅助小窗没有窗口键，不加这个偏移。
 html:not(.aux-window) .el-notification {
   top: calc(var(--chrome-top-height) + 12px);
+}
+
+// ── 悬浮卡降级：关玻璃 / 辅助小窗一律回落实底 ──────────────────────────
+// 会话态输入卡与状态条改成悬浮（sticky + 半透明玻璃底）后，这两个降级态
+// 必须补实底：backdrop-filter 被禁用时半透明底会直接透出背后的滚动正文，
+// 输入卡上的文字糊成一片、状态条读数不可读。透明 WebView2 上还会出现
+// 方形模糊块（reset.scss 的同款约束）。
+//
+// 写在 element-theme 而不是各自的 scoped 块：no-glass 挂在 <html> 上，
+// scoped 选择器到不了；aux-window 已在 reset.scss 用 `html.aux-window *`
+// 全局禁掉 backdrop-filter，这里补的是底色。
+html.no-glass,
+html.aux-window {
+  .composer-bar,
+  .status-bar {
+    background: var(--bg-surface);
+  }
 }

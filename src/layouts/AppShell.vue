@@ -232,7 +232,6 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKeydown))
   height: 100%;
   background: var(--glass-bg);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   border-right: 1px solid var(--glass-border);
   box-shadow: var(--glass-highlight);
   transition: width $duration-base $ease-out;
@@ -278,7 +277,6 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKeydown))
   inset: 0;
   background: var(--scrim);
   backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
   z-index: 999;
 }
 
@@ -306,7 +304,6 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKeydown))
   height: $topbar-height;
   background: var(--glass-bg);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   border-bottom: 1px solid var(--glass-border);
   box-shadow: var(--glass-highlight);
   z-index: 20;
@@ -354,7 +351,6 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKeydown))
   border-radius: $radius-md;
   background: var(--glass-bg-strong);
   backdrop-filter: blur(var(--glass-blur));
-  -webkit-backdrop-filter: blur(var(--glass-blur));
   box-shadow: var(--shadow-md);
   color: var(--text-primary);
   cursor: pointer;

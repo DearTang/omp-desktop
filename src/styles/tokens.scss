@@ -96,6 +96,11 @@ html.dark {
   // 弹窗族：下拉/对话框/通知/任务面板等浮层，独立滑杆（默认比常驻界面更实，
   // 否则弹层文字与背后内容糊在一起）
   --glass-bg-popup: oklch(0.17 0.014 var(--accent-hue) / calc(0.7 + 0.3 * var(--ui-popup-solidity, 0.5)));
+  // 悬浮卡族：会话区顶部状态条与底部输入卡。它们压在滚动的消息流之上
+  // （position: sticky），必须比 strong 档更透才能透出背后正文、让模糊有意义；
+  // 但又不能低到正文可读性受损——0.55 是实测取值。
+  // 仍跟随「界面不透明度」滑杆：滑到最实（1）时与其它壳层一样变实底。
+  --glass-bg-float: oklch(0.17 0.014 var(--accent-hue) / calc(0.55 + 0.45 * var(--ui-solidity, 0)));
   // 玻璃边框：白色光感边缘
   --glass-border: oklch(1 0 0 / 0.1);
   --glass-border-strong: oklch(1 0 0 / 0.18);
@@ -252,6 +257,9 @@ html.light {
   --glass-bg: oklch(0.985 0.012 var(--accent-hue) / calc(0.72 + 0.28 * var(--ui-solidity, 0)));
   --glass-bg-strong: oklch(1 0.006 var(--accent-hue) / calc(0.88 + 0.12 * var(--ui-solidity, 0)));
   --glass-bg-popup: oklch(1 0.006 var(--accent-hue) / calc(0.88 + 0.12 * var(--ui-popup-solidity, 0.5)));
+  /* 悬浮卡族（浅色）：浅色依赖白底维持对比度，alpha 比暗色高一档；
+     0.78 是实测下限（再低正文会从卡面透出影响可读） */
+  --glass-bg-float: oklch(1 0.006 var(--accent-hue) / calc(0.78 + 0.22 * var(--ui-solidity, 0)));
   --glass-border: oklch(0.2 0.01 250 / 0.06);
   --glass-border-strong: oklch(0.2 0.01 250 / 0.12);
   --glass-highlight: inset 0 1px 0 oklch(1 0 0 / 0.5);
@@ -272,6 +280,9 @@ html[data-translucent='1'] {
   --glass-bg: oklch(0.16 0.012 var(--accent-hue) / calc(0.3 + 0.7 * var(--ui-solidity, 0)));
   --glass-bg-strong: oklch(0.17 0.014 var(--accent-hue) / calc(0.42 + 0.58 * var(--ui-solidity, 0)));
   --glass-bg-popup: oklch(0.16 0.012 var(--accent-hue) / calc(0.52 + 0.48 * var(--ui-popup-solidity, 0.5)));
+  /* 悬浮卡族：透出模式下壁纸已经在背后，卡面再降会与壁纸糊成一片，
+     取比 strong 档（0.42）略高一档的 0.46，保证读数与输入文字可读 */
+  --glass-bg-float: oklch(0.17 0.014 var(--accent-hue) / calc(0.46 + 0.54 * var(--ui-solidity, 0)));
   /* 直接叠在壁纸上的裸文字（问候语等）的局部光晕底色 */
   --welcome-text-halo: oklch(0.1 0.01 250 / 0.55);
 }
@@ -282,6 +293,8 @@ html[data-translucent='1'].light {
   --glass-bg: oklch(1 0.012 var(--accent-hue) / calc(0.5 + 0.5 * var(--ui-solidity, 0)));
   --glass-bg-strong: oklch(1 0.006 var(--accent-hue) / calc(0.66 + 0.34 * var(--ui-solidity, 0)));
   --glass-bg-popup: oklch(1 0.006 var(--accent-hue) / calc(0.68 + 0.32 * var(--ui-popup-solidity, 0.5)));
+  /* 悬浮卡族（透出 + 浅色）：壁纸亮部会吃掉深色文字对比度，比暗色更实 */
+  --glass-bg-float: oklch(1 0.006 var(--accent-hue) / calc(0.72 + 0.28 * var(--ui-solidity, 0)));
   --welcome-text-halo: oklch(1 0 0 / 0.75);
 }
 

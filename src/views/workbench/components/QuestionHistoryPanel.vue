@@ -413,7 +413,6 @@ async function forkFrom(row: QuestionRow): Promise<void> {
   /* 浮层面板：跟随「弹窗不透明度」 */
   background: var(--glass-bg-popup);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   box-shadow: var(--glass-highlight), var(--shadow-lg);
   overflow: hidden;
 }
