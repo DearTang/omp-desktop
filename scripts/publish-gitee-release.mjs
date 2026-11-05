@@ -399,6 +399,17 @@ async function uploadAttachment(token, releaseId, filePath) {
 }
 
 /**
+ * `--force-local` 只在 msys/GNU tar 上存在：它用来阻止把 `F:...` 解析成 rsh 主机。
+ * Windows 自带的 bsdtar 不认这个开关（直接报 "Option --force-local is not
+ * supported"），而它本来也不解析主机段，不需要。按版本串判断品种。
+ */
+function tarForceLocalArgs() {
+  const probe = spawnSync('tar', ['--version'], { encoding: 'utf8' })
+  const banner = `${probe.stdout ?? ''}${probe.stderr ?? ''}`
+  return /bsdtar|libarchive/i.test(banner) ? [] : ['--force-local']
+}
+
+/**
  * 打包远程端网页产物为 release 附件。
  *
  * relay 的「检查更新 / 下载 / 激活」拉的就是这个包，所以两件事必须在这里
@@ -439,13 +450,13 @@ export async function buildWebBundle(version, { distDir = join(ROOT, 'dist-mobil
   const bundlePath = join(resolve(distDir, '..'), bundleName)
   // -C 切到产物目录再打包：包内不带 dist-mobile/ 前缀，relay 解出来即站点根
   //
-  // 两个路径都要转成正斜杠，并且必须加 --force-local：
-  // Windows 上 msys tar 把 `F:...` 当成 rsh 语法的「远程主机 F」，
-  // 报 "Cannot connect to F: resolve failed"——只转斜杠不够，盘符照样被吃。
-  // --force-local 明确告诉 tar 这就是本地路径，别解析主机段。
-  // （2026-11-04 v1.79.1 实测：两种路径形状都试过，只有加这个开关才成。）
+  // 两个路径都要转成正斜杠。msys 的 GNU tar 还会把 `F:...` 当成 rsh 语法的
+  // 「远程主机 F」，报 "Cannot connect to F: resolve failed"，那才需要
+  // `--force-local`；Windows 自带的 bsdtar 不认这个开关（"Option --force-local
+  // is not supported"），而它本来也不解析主机段。所以开关按 tar 品种决定。
+  // （2026-11-05 v1.80.0 实测：PATH 上的 tar 是 system32 的 bsdtar。）
   const posix = (value) => value.replace(/\\/g, '/')
-  exec('tar', ['--force-local', '-czf', posix(bundlePath), '-C', posix(distDir), '.'])
+  exec('tar', [...tarForceLocalArgs(), '-czf', posix(bundlePath), '-C', posix(distDir), '.'])
   console.log(`网页包已生成：${bundlePath}（版本 ${version}）`)
   return bundlePath
 }
