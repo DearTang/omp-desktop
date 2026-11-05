@@ -36,6 +36,11 @@ const saving = ref(false)
 
 const themes = computed(() => globalStore.customProseThemes)
 
+/** 当前明暗下选中的风格 id（明暗各记一份，取对应的那个） */
+const currentSelectedId = computed(() =>
+  globalStore.isDark ? globalStore.proseThemeDark : globalStore.proseThemeLight,
+)
+
 const atLimit = computed(() => themes.value.length >= CUSTOM_PROSE_THEMES_MAX)
 
 function startCreate(): void {
@@ -96,8 +101,10 @@ async function remove(theme: CustomProseTheme): Promise<void> {
   })
   if (!confirmed) return
   globalStore.customProseThemes = themes.value.filter((item) => item.id !== theme.id)
-  // 删的正是当前选中项：退回不着色，否则界面留着一套已不存在的样式
-  if (globalStore.proseTheme === theme.id) globalStore.proseTheme = PROSE_THEME_SYSTEM
+  // 删的正是当前选中项：退回不着色，否则界面留着一套已不存在的样式。
+  // 明暗各记一份，两侧都要查（自定义主题可能只在另一侧被选中）
+  if (globalStore.proseThemeDark === theme.id) globalStore.proseThemeDark = PROSE_THEME_SYSTEM
+  if (globalStore.proseThemeLight === theme.id) globalStore.proseThemeLight = PROSE_THEME_SYSTEM
   toast(t('omp.proseThemeCustomDeleted'), { type: 'success' })
 }
 
@@ -122,7 +129,7 @@ function modeLabel(mode: ProseThemeMode): string {
         <li v-for="theme in themes" :key="theme.id" class="pt-row">
           <span class="pt-name" :title="theme.label">{{ theme.label }}</span>
           <span class="pt-mode">{{ modeLabel(theme.mode) }}</span>
-          <span v-if="globalStore.proseTheme === theme.id" class="pt-active">{{ t('omp.proseThemeCustomInUse') }}</span>
+          <span v-if="currentSelectedId === theme.id" class="pt-active">{{ t('omp.proseThemeCustomInUse') }}</span>
           <span class="pt-flex" />
           <MyButton size="small" variant="ghost" @click="startEdit(theme)">
             {{ t('common.edit') }}

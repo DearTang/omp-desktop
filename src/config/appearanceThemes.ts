@@ -31,7 +31,9 @@ export interface AppearanceValues {
   /** 字号缩放倍数（12-18px 正文 → 0.857-1.286） */
   uiFontScale: number
   motionEnabled: boolean
-  /** 正文字体风格 id；'system' = 不着色 */
+  /** 正文字体风格 id；'system' = 不着色。
+   *  存的是**存盘那一刻当前明暗**选的那一份（store 里明暗各记一份，
+   *  见 GlobalState 的 proseThemeDark / proseThemeLight） */
   proseTheme: string
   backgroundMode: 'glow' | 'grid' | 'image' | 'none'
   /** 背景图 URL（http/https/data:image/asset 协议）；非 image 模式下存空串 */
@@ -60,7 +62,9 @@ export interface AppearanceSources {
     popupSolidity: number
     uiFontScale: number
     motionEnabled: boolean
-    proseTheme: string
+    /** 明暗各记一份的正文字体风格（见 GlobalState 的同名字段） */
+    proseThemeDark: string
+    proseThemeLight: string
     backgroundMode: string
     backgroundImage: string
     backgroundOpacity: number
@@ -130,7 +134,9 @@ export function normalizeAppearanceValues(raw: unknown): AppearanceValues {
   }
 }
 
-/** 从两个 store 读当前外观值 */
+/** 从两个 store 读当前外观值。
+ *  `proseTheme` 取**当前明暗对应的那一份**（store 里明暗各记一份，
+ *  见 GlobalState 的 proseThemeDark / proseThemeLight）。 */
 export function readAppearanceValues(sources: AppearanceSources): AppearanceValues {
   return normalizeAppearanceValues({
     isDark: sources.global.isDark,
@@ -139,7 +145,7 @@ export function readAppearanceValues(sources: AppearanceSources): AppearanceValu
     popupSolidity: sources.global.popupSolidity,
     uiFontScale: sources.global.uiFontScale,
     motionEnabled: sources.global.motionEnabled,
-    proseTheme: sources.global.proseTheme,
+    proseTheme: sources.global.isDark ? sources.global.proseThemeDark : sources.global.proseThemeLight,
     backgroundMode: sources.global.backgroundMode,
     backgroundImage: sources.global.backgroundImage,
     backgroundOpacity: sources.global.backgroundOpacity,
@@ -148,7 +154,9 @@ export function readAppearanceValues(sources: AppearanceSources): AppearanceValu
   })
 }
 
-/** 写回两个 store。逐字段赋值（而非 $patch 整块）：App.vue 的 watch 按字段监听，逐字段写才能逐个触发 */
+/** 写回两个 store。逐字段赋值（而非 $patch 整块）：App.vue 的 watch 按字段监听，逐字段写才能逐个触发。
+ *  `proseTheme` 写回**快照自己记的那个明暗**对应的字段：暗色下存的主题应用到
+ *  亮色界面时只改亮色侧，不会把暗色侧也冲掉（2026-11-05 拆分后各归其位）。 */
 export function applyAppearanceValues(sources: AppearanceSources, values: AppearanceValues): void {
   const next = normalizeAppearanceValues(values)
   sources.global.isDark = next.isDark
@@ -157,7 +165,11 @@ export function applyAppearanceValues(sources: AppearanceSources, values: Appear
   sources.global.popupSolidity = next.popupSolidity
   sources.global.uiFontScale = next.uiFontScale
   sources.global.motionEnabled = next.motionEnabled
-  sources.global.proseTheme = next.proseTheme
+  if (next.isDark) {
+    sources.global.proseThemeDark = next.proseTheme
+  } else {
+    sources.global.proseThemeLight = next.proseTheme
+  }
   sources.global.backgroundMode = next.backgroundMode
   sources.global.backgroundImage = next.backgroundImage
   sources.global.backgroundOpacity = next.backgroundOpacity

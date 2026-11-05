@@ -91,6 +91,36 @@ export function proseThemesFor(dark: boolean): readonly ProseTheme[] {
   return PROSE_THEMES.filter((theme) => theme.mode === want)
 }
 
+/**
+ * 旧版单值 `proseTheme` → 明暗双字段的归位结果。
+ *
+ * 2026-11-05 之前只有一个 `proseTheme`，暗色下选的深色套切到亮色界面会继续
+ * 生效（助手输出白字）。改成 `proseThemeDark` / `proseThemeLight` 后，读入旧
+ * 配置时按主题自己的 `mode` 归位——用户此前的选择不丢，只是各归其位。
+ */
+export interface LegacyProseThemeSplit {
+  /** 归位到暗色侧的值；'system' = 不着色 */
+  dark: string
+  /** 归位到亮色侧的值 */
+  light: string
+}
+
+/**
+ * 把旧的单值按 mode 拆成明暗两份。
+ *
+ * - 内置主题 → 按它自己的 `mode` 进对应侧，另一侧 'system'
+ *   （那一侧用户从没选过，不着色最安全）
+ * - 'system' / 未知 id / 空串 → 两侧都 'system'
+ *   （未知 id 可能是已删除的自定义主题，硬塞到某一侧只会让它在错明暗下生效）
+ */
+export function splitLegacyProseTheme(legacy: string): LegacyProseThemeSplit {
+  const theme = proseThemeById(legacy)
+  if (!theme) return { dark: PROSE_THEME_SYSTEM, light: PROSE_THEME_SYSTEM }
+  return theme.mode === 'dark'
+    ? { dark: theme.id, light: PROSE_THEME_SYSTEM }
+    : { dark: PROSE_THEME_SYSTEM, light: theme.id }
+}
+
 /* ---------- 用户自定义主题 ---------- */
 
 /**

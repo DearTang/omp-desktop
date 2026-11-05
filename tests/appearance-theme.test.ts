@@ -92,7 +92,7 @@ describe('外观值快照往返', () => {
       popupSolidity: global.popupSolidity,
       uiFontScale: global.uiFontScale,
       motionEnabled: global.motionEnabled,
-      proseTheme: global.proseTheme,
+      proseTheme: global.isDark ? global.proseThemeDark : global.proseThemeLight,
       backgroundMode: global.backgroundMode,
       backgroundImage: global.backgroundImage,
       backgroundOpacity: global.backgroundOpacity,
@@ -113,7 +113,9 @@ describe('外观值快照往返', () => {
     expect(global.popupSolidity).toBe(0.4)
     expect(global.uiFontScale).toBeCloseTo(18 / 14, 5)
     expect(global.motionEnabled).toBe(false)
-    expect(global.proseTheme).toBe('dracula')
+    // tweaked 是亮色（isDark: false）→ 写亮色侧那一份
+    expect(global.proseThemeLight).toBe('dracula')
+    expect(global.proseThemeDark).toBe('system')
     expect(global.backgroundMode).toBe('image')
     expect(global.backgroundImage).toBe('http://asset.localhost/wall.png')
     expect(global.backgroundOpacity).toBeCloseTo(0.55, 5)

@@ -12,7 +12,7 @@ import { useFontSizeShortcuts } from '@/composables/useFontSizeShortcuts'
 import { getMenuI18nKey } from '@/languages/menu'
 import { setOverlayLabels } from '@/components/MyUI/overlay-labels'
 import { toast } from '@/components/MyUI'
-import { proseThemeById, proseThemeWithCustom, PROSE_THEME_SYSTEM } from '@/config/proseThemes'
+import { proseThemeById, proseThemeWithCustom, PROSE_THEME_SYSTEM, splitLegacyProseTheme } from '@/config/proseThemes'
 import WindowControls from '@/components/WindowControls/index.vue'
 
 const MainWindowRuntime = defineAsyncComponent(() => import('@/components/runtime/MainWindowRuntime.vue'))
@@ -39,7 +39,8 @@ const {
   uiFontScale,
   cnMarketColor,
   motionEnabled,
-  proseTheme,
+  proseThemeDark,
+  proseThemeLight,
   customProseThemes,
 } = storeToRefs(globalStore)
 
@@ -155,6 +156,17 @@ function stripMisplacedCharset(css: string): string {
   return css.replace(/@charset\s+"[^"]*"\s*;/i, '')
 }
 
+/**
+ * 按当前明暗应用正文字体风格。
+ *
+ * **主题与明暗不匹配时不着色**：内置 31 套各归属 light / dark（配置里的
+ * `mode` 字段），深色套假定背景是深色、把正文设成浅色。此前不门控，
+ * 用户在深色壳选了 Ayu Mirage、切到浅色壳后继续注入——浅色界面上
+ * 助手输出全是白字，正是 2026-11-05 用户报的现象。
+ *
+ * 自定义主题不门控：它的明暗是用户自己标的，标错是他自己的选择
+ * （设置里那行「清单按当前明暗主题过滤」只作用于内置，理由相同）。
+ */
 async function applyProseTheme(id: string): Promise<void> {
   const generation = ++proseThemeGeneration
   const host = proseThemeHost()
@@ -170,6 +182,12 @@ async function applyProseTheme(id: string): Promise<void> {
     host.textContent = ''
     return
   }
+  // 明暗不匹配 → 不着色（内置主题才查；自定义的 mode 由用户自负）
+  const builtin = proseThemeById(id)
+  if (builtin && builtin.mode !== (isDark.value ? 'dark' : 'light')) {
+    host.textContent = ''
+    return
+  }
   try {
     const mod = await theme.load()
     if (generation !== proseThemeGeneration) return
@@ -181,6 +199,53 @@ async function applyProseTheme(id: string): Promise<void> {
   } catch {
     // 单个主题加载失败不该让界面卡住：退回不着色，用户仍可换别的
     if (generation === proseThemeGeneration) host.textContent = ''
+  }
+}
+
+/**
+ * 当前明暗下生效的正文字体风格 id。
+ *
+ * 明暗各记一份（见 store 的 proseThemeDark / proseThemeLight），切换时
+ * 自动用「那个模式下选过的」——暗色下选的深色套不会跟到亮色界面去。
+ */
+const currentProseTheme = computed(() => (isDark.value ? proseThemeDark.value : proseThemeLight.value))
+
+/**
+ * 旧版单值 `proseTheme` 的启动迁移。
+ *
+ * pinia 恢复持久化后 store 里已是新字段（默认 'system'），旧键还留在
+ * localStorage。这里按主题自己的 mode 把它归位到 dark / light 两侧，
+ * 然后删掉旧键——不删的话下次读配置还会看到一份没人用的值，
+ * 且用户改回单值语义时（回退版本）会读到过期数据。
+ *
+ * 只在旧键存在时动：新配置没有这个键，直接跳过。
+ */
+function migrateLegacyProseTheme(): void {
+  const KEY = 'myui-global'
+  let raw: string | null = null
+  try {
+    raw = localStorage.getItem(KEY)
+  } catch {
+    return // 隐私模式 / 存储被禁：读不了就不迁，新字段用默认值
+  }
+  if (!raw) return
+  let stored: Record<string, unknown>
+  try {
+    stored = JSON.parse(raw) as Record<string, unknown>
+  } catch {
+    return
+  }
+  const legacy = stored.proseTheme
+  if (typeof legacy !== 'string') return
+
+  const split = splitLegacyProseTheme(legacy)
+  globalStore.proseThemeDark = split.dark
+  globalStore.proseThemeLight = split.light
+  delete stored.proseTheme
+  try {
+    localStorage.setItem(KEY, JSON.stringify(stored))
+  } catch {
+    // 写不回就不删旧键：下次启动再迁一次，结果一样
   }
 }
 
@@ -219,7 +284,9 @@ onMounted(() => {
   applyAppearance()
   applyMarketColorPreference(cnMarketColor.value)
   applyMotionPreference(motionEnabled.value)
-  void applyProseTheme(proseTheme.value)
+  // 旧单值配置归位到明暗两侧，然后才按当前明暗应用
+  migrateLegacyProseTheme()
+  void applyProseTheme(currentProseTheme.value)
   // 启动自愈：异步不阻塞首帧，导入完成后写回 store 即触发 applyBackground
   void healWallpaperOnStartup()
   // 辅助窗口（悬浮球 / 桌宠）没有壳层与终端，不装全局快捷键
@@ -242,12 +309,17 @@ watch([backgroundMode, backgroundImage, backgroundOpacity], applyBackground)
 watch([accentHue, uiSolidity, popupSolidity, uiFontScale], applyAppearance)
 watch(cnMarketColor, applyMarketColorPreference)
 watch(motionEnabled, applyMotionPreference)
-watch(proseTheme, (id) => void applyProseTheme(id))
+watch(currentProseTheme, (id) => void applyProseTheme(id))
+// 切明暗时重跑：选中的主题可能只属于另一组（亮色下选了浅色套，切到暗色
+// 要换成暗色套才生效——不重跑就还留着浅色的配色）
+watch(isDark, () => void applyProseTheme(currentProseTheme.value))
 // 编辑当前正选中的那套自定义主题：立刻重注入，不用重新选一次
 watch(
   customProseThemes,
   (themes) => {
-    if (themes.some((theme) => theme.id === proseTheme.value)) void applyProseTheme(proseTheme.value)
+    if (themes.some((theme) => theme.id === currentProseTheme.value)) {
+      void applyProseTheme(currentProseTheme.value)
+    }
   },
   { deep: true },
 )

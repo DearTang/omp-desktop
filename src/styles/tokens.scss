@@ -257,9 +257,13 @@ html.light {
   --glass-bg: oklch(0.985 0.012 var(--accent-hue) / calc(0.72 + 0.28 * var(--ui-solidity, 0)));
   --glass-bg-strong: oklch(1 0.006 var(--accent-hue) / calc(0.88 + 0.12 * var(--ui-solidity, 0)));
   --glass-bg-popup: oklch(1 0.006 var(--accent-hue) / calc(0.88 + 0.12 * var(--ui-popup-solidity, 0.5)));
-  /* 悬浮卡族（浅色）：浅色依赖白底维持对比度，alpha 比暗色高一档；
-     0.78 是实测下限（再低正文会从卡面透出影响可读） */
-  --glass-bg-float: oklch(1 0.006 var(--accent-hue) / calc(0.78 + 0.22 * var(--ui-solidity, 0)));
+  /* 悬浮卡族（浅色）：0.68 = 2026-11-05 实测回调值。
+     先试过对齐暗色的 0.55：玻璃感上去了，但卡面透出的壁纸亮部会吃掉
+     深色文字（--text-primary 是 oklch(0.2)）的对比度——截图里输入卡
+     背后那片天空/建筑就是，模糊只糊细节不糊亮度，24px blur 救不了。
+     0.68 比原来的 0.78 透一档（玻璃感可见），又不让壁纸亮度主导卡面。
+     还要更透就同步提 blur 或加深卡面文字，别再单降 alpha。 */
+  --glass-bg-float: oklch(1 0.006 var(--accent-hue) / calc(0.68 + 0.32 * var(--ui-solidity, 0)));
   --glass-border: oklch(0.2 0.01 250 / 0.06);
   --glass-border-strong: oklch(0.2 0.01 250 / 0.12);
   --glass-highlight: inset 0 1px 0 oklch(1 0 0 / 0.5);
@@ -293,8 +297,11 @@ html[data-translucent='1'].light {
   --glass-bg: oklch(1 0.012 var(--accent-hue) / calc(0.5 + 0.5 * var(--ui-solidity, 0)));
   --glass-bg-strong: oklch(1 0.006 var(--accent-hue) / calc(0.66 + 0.34 * var(--ui-solidity, 0)));
   --glass-bg-popup: oklch(1 0.006 var(--accent-hue) / calc(0.68 + 0.32 * var(--ui-popup-solidity, 0.5)));
-  /* 悬浮卡族（透出 + 浅色）：壁纸亮部会吃掉深色文字对比度，比暗色更实 */
-  --glass-bg-float: oklch(1 0.006 var(--accent-hue) / calc(0.72 + 0.28 * var(--ui-solidity, 0)));
+  /* 悬浮卡族（透出 + 浅色）：0.60 = 实测回调值。
+     同样试过对齐暗色的 0.46：透出模式背后就是壁纸本体，亮部面积比
+     普通模式更大，0.46 时深字直接糊在壁纸上。0.60 留住「看得见壁纸」
+     又压住亮度。 */
+  --glass-bg-float: oklch(1 0.006 var(--accent-hue) / calc(0.60 + 0.40 * var(--ui-solidity, 0)));
   --welcome-text-halo: oklch(1 0 0 / 0.75);
 }
 

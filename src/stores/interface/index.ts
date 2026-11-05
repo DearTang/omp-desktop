@@ -35,10 +35,15 @@ export interface GlobalState {
    */
   shortcutBindings: Partial<Record<ShortcutId, string>>
   /**
-   * 助手正文字体风格：mweb-themes 资产库的一套（见 `@/config/proseThemes.ts`），
+   * 助手正文字体风格（mweb-themes 资产库的一套，见 `@/config/proseThemes.ts`），
    * `'system'` = 不着色。只作用于 `.message-prose`，与主题色是两条独立的线。
+   *
+   * **明暗各记一份**：31 套内置主题各带 mode（light / dark），深色套把正文设成
+   * 浅色、假定背景是深的。单字段时暗色下选的深色套切到亮色界面会继续生效
+   * （助手输出白字）；拆成两个字段后切明暗自动用「那个模式下选过的」。
    */
-  proseTheme: string
+  proseThemeDark: string
+  proseThemeLight: string
   /**
    * 用户自己写的正文字体风格（CSS + 名称 + 明暗归属），与内置 31 套合并展示。
    * id 撞车时以内置为准；上限见 config/proseThemes.ts。

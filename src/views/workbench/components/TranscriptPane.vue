@@ -1891,12 +1891,14 @@ watch(
   /* 顶部内边距抵消悬浮状态条（absolute，不占布局位）：状态条高度恒定
      （--status-bar-h），加 $space-4 呼吸距；拉到顶时第一条消息停在
      状态栏下沿 16px 处，不被压住。
-     底部不需要抵消输入卡：.session-stream 已用 padding-bottom 让出
-     卡片高度（见 workbench/index.vue），消息流容器本身就止于卡上沿、
-     滚动条不再伸进卡后方；这里只留呼吸距。
+     底部同理抵消悬浮输入卡：卡高动态（autosize / 队列 / 附件），
+     用 --composer-h 实时跟上（.session-stream 不再截断容器，见那边注释）。
+     滚到底时最后一条消息停在卡上沿 $space-4 处；继续上滑时内容从卡片
+     玻璃后方穿过——「文字滑过输入卡」的效果由此而来。
      右侧保留「滚动条槽恒定占位 + 内边距抵消」的配对（三处右边界对齐契约）。 */
   padding: calc(var(--status-bar-h, 36px) + #{$space-4})
-    calc(#{$space-4} - var(--scrollbar-gutter-w, 6px)) $space-4 $space-4;
+    calc(#{$space-4} - var(--scrollbar-gutter-w, 6px))
+    calc(var(--composer-h, var(--composer-min-height, 110px)) + #{$space-4}) $space-4;
 }
 
 /* 贴底滚动的观察对象：内容实际高度（含异步渲染的 markdown/图片） */

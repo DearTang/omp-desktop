@@ -3469,13 +3469,12 @@ onBeforeUnmount(() => {
   flex-direction: column;
   position: relative;
   padding-right: var(--stream-pad-right);
-  /* 底部让出悬浮输入卡的高度：输入卡是 absolute 不占布局位，没有这条时
-     消息流（含滚动条）会一直延伸到卡片后方——滚动条被盖住点不到，
-     「历史问题 / 回到底部」悬浮按钮也被压在卡下。
-     --composer-h 由 ComposerBar 的 ResizeObserver 实测（见本文件
-     composerHeightPx 的转发），队列 / 图片 / 附件 / autosize 撑高卡时
-     这里自动跟上。absolute 的输入卡贴的是 padding box 底边，不受此影响。 */
-  padding-bottom: var(--composer-h, var(--composer-min-height, 110px));
+  /* 底部不再让出输入卡高度：输入卡是 absolute（见 .composer-bar），
+     让它压在消息流**内部**而不是把本容器截断——截断的话滚动内容
+     永远止于卡上沿，出不了「文字滑过输入卡玻璃」的效果（顶栏状态条
+     是同构做法：absolute 贴消息流顶 + padding-top 只保证第一条不被压）。
+     最后一条消息不被压住由 .message-list 的 padding-bottom 负责。 */
+  padding-bottom: 0;
 }
 
 /*

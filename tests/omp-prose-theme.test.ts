@@ -29,6 +29,7 @@ import {
   newCustomProseThemeId,
   proseThemeById,
   proseThemeWithCustom,
+  splitLegacyProseTheme,
   type CustomProseTheme,
 } from '@/config/proseThemes'
 import { renderMarkdown } from '@/services/omp/markdown'
@@ -212,5 +213,33 @@ describe('用户自定义正文字体风格', () => {
   it('新建的 id 不重复', () => {
     const ids = new Set(Array.from({ length: 50 }, () => newCustomProseThemeId()))
     expect(ids.size).toBe(50)
+  })
+})
+
+describe('旧单值 proseTheme 按 mode 归位到明暗两侧', () => {
+  const darkTheme = PROSE_THEMES.find((theme) => theme.mode === 'dark')
+  const lightTheme = PROSE_THEMES.find((theme) => theme.mode === 'light')
+
+  it('深色套进 dark 侧，light 侧回落 system', () => {
+    expect(splitLegacyProseTheme(darkTheme!.id)).toEqual({ dark: darkTheme!.id, light: PROSE_THEME_SYSTEM })
+  })
+
+  it('浅色套进 light 侧，dark 侧回落 system', () => {
+    expect(splitLegacyProseTheme(lightTheme!.id)).toEqual({ dark: PROSE_THEME_SYSTEM, light: lightTheme!.id })
+  })
+
+  it('system 两侧都 system', () => {
+    expect(splitLegacyProseTheme(PROSE_THEME_SYSTEM)).toEqual({
+      dark: PROSE_THEME_SYSTEM,
+      light: PROSE_THEME_SYSTEM,
+    })
+  })
+
+  it('未知 id（已删除的自定义主题）两侧都 system，不硬塞到某一侧', () => {
+    expect(splitLegacyProseTheme('custom-已删除')).toEqual({
+      dark: PROSE_THEME_SYSTEM,
+      light: PROSE_THEME_SYSTEM,
+    })
+    expect(splitLegacyProseTheme('')).toEqual({ dark: PROSE_THEME_SYSTEM, light: PROSE_THEME_SYSTEM })
   })
 })

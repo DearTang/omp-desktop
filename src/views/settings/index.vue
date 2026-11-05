@@ -43,7 +43,7 @@ import {
   type OmpOutputLanguage,
 } from '@/config/ompSettings'
 import { useAppUpdateStore } from '@/stores/modules/app-update'
-import { PROSE_THEME_SYSTEM, proseThemeById, proseThemeWithCustom, proseThemesFor } from '@/config/proseThemes'
+import { PROSE_THEME_SYSTEM, proseThemesFor } from '@/config/proseThemes'
 import { useOmpHealth } from '@/composables/useOmpHealth'
 import { useOmpProjectsStore, RECYCLE_RETENTION_OPTIONS } from '@/stores/modules/omp-projects'
 import { useGlobalStore } from '@/stores/modules/global'
@@ -604,27 +604,46 @@ const accentPresets = [
 ]
 
 /**
- * 正文字体风格选项：内置 31 套（按当前界面明暗过滤）+ 用户自定义的若干套，
+ * 正文字体风格选项：**只列当前明暗的内置 31 套** + 用户自定义的若干套，
  * 外加一项「跟随界面」= 不着色。
  *
- * 深浅过滤只作用于内置：自定义主题的明暗是用户自己标的，标错是他自己的选择，
- * 替他藏起来反而找不到。当前持久化值若不属于本组（用户在深色壳选了 light 套、
- * 又切到浅色壳）也要能显示，否则下拉框会空白。
+ * 深色壳只列 dark 套、浅色壳只列 light 套——硬分开，不做「跨明暗值也追加
+ * 显示」：那会让用户在浅色界面上选到（并生效）一套深色风格，助手输出一片
+ * 白字（2026-11-05 用户报）。持久化里若留着不属于本组的值，下拉按
+ * 「跟随界面」呈现，实际注入也由 App.vue 的明暗门控拦着，两边一致。
+ *
+ * 自定义主题不按明暗过滤：它的明暗是用户自己标的，标错是他自己的选择，
+ * 替他藏起来反而找不到。
  */
 const proseThemeOptions = computed(() => {
   const builtin = proseThemesFor(globalStore.isDark)
   const custom = globalStore.customProseThemes.map((theme) => ({ label: theme.label, value: theme.id }))
-  const options = [
+  return [
     { label: t('omp.proseThemeSystem'), value: PROSE_THEME_SYSTEM },
     ...builtin.map((theme) => ({ label: theme.label, value: theme.id })),
     ...custom,
   ]
-  const current = globalStore.proseTheme
-  if (current !== PROSE_THEME_SYSTEM && !options.some((option) => option.value === current)) {
-    const theme = proseThemeWithCustom(current, globalStore.customProseThemes)
-    if (theme) options.push({ label: theme.label, value: theme.id })
-  }
-  return options
+})
+
+/** 当前选中的值是否属于本组（不属于 → 下拉显示「跟随界面」）。
+ *  读写**当前明暗对应的那个字段**：暗色下选只改 proseThemeDark，亮色下选只改
+ *  proseThemeLight——切明暗时各用各的，不互相抢占（2026-11-05 拆分的缘由：
+ *  单字段时暗色套会跟到亮色界面，助手输出一片白字）。
+ *  存了个跨明暗的值时 getter 显示「跟随界面」，与 App.vue 的明暗门控一致，
+ *  不会出现「下拉显示 X、界面却用着 Y」。 */
+const proseThemeSelection = computed({
+  get: () => {
+    const current = globalStore.isDark ? globalStore.proseThemeDark : globalStore.proseThemeLight
+    if (current === PROSE_THEME_SYSTEM) return current
+    return proseThemeOptions.value.some((option) => option.value === current) ? current : PROSE_THEME_SYSTEM
+  },
+  set: (value: string) => {
+    if (globalStore.isDark) {
+      globalStore.proseThemeDark = value
+    } else {
+      globalStore.proseThemeLight = value
+    }
+  },
 })
 
 /** 界面不透明度以百分数呈现（实心度 0-1 映射 40%-100%，100% = 完全不透明） */
@@ -1276,12 +1295,15 @@ function backToWorkbench() {
             </div>
           </div>
           <!-- 助手正文字体风格：mweb-themes 资产库，只作用于正文段。
-               按界面明暗过滤选项（深色壳只列深色主题），因此切主题时清单会变。 -->
+               按界面明暗**硬分**选项（深色壳只列深色主题、浅色壳只列浅色主题），
+               切明暗时清单跟着变；持久化里不属于本组的值按「跟随界面」呈现，
+               实际注入由 App.vue 的明暗门控拦着（两边一致，不会出现
+               「浅色界面上生效一套深色风格 → 助手输出白字」）。 -->
           <div class="field-row">
             <span class="field-label">{{ t('omp.labelProseTheme') }}</span>
             <div class="field-control">
               <MySelect
-                v-model="globalStore.proseTheme"
+                v-model="proseThemeSelection"
                 :options="proseThemeOptions"
                 :aria-label="t('omp.labelProseTheme')"
               />

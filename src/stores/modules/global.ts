@@ -7,7 +7,8 @@ import type { AppearanceTheme } from '@/config/appearanceThemes'
 const PERSISTED_GLOBAL_KEYS = [
   'isDark', 'isCollapse', 'sidebarWidth', 'accordion', 'breadcrumb', 'tabs', 'footer', 'cnMarketColor',
   'backgroundMode', 'backgroundImage', 'backgroundOpacity', 'accentHue', 'uiSolidity', 'popupSolidity',
-  'uiFontScale', 'motionEnabled', 'shortcutBindings', 'proseTheme', 'customProseThemes', 'appearanceThemes',
+  'uiFontScale', 'motionEnabled', 'shortcutBindings', 'proseThemeDark', 'proseThemeLight',
+  'customProseThemes', 'appearanceThemes',
 ] as const
 
 /**
@@ -78,11 +79,17 @@ export const useGlobalStore = defineStore('myui-global', {
      * 助手正文字体风格（mweb-themes 资产库的一套，见 config/proseThemes.ts）。
      * 'system' = 不着色，与引入本能力之前的观感完全一致。
      *
+     * **明暗各记一份**：31 套内置主题各带 mode（light / dark），深色套把正文
+     * 设成浅色、假定背景是深的。只有一个字段时，暗色下选的深色套切到亮色
+     * 界面会继续生效——助手输出一片白字（2026-11-05 用户报）。分成两个字段
+     * 后，切明暗自动用「那个模式下选过的」，互不抢占。
+     *
      * 只影响 `.message-prose`（助手正文段），不碰工具卡、输入栏与壳层。
      * 主题色相不跟随它：那些主题自带配色（第三方资产的硬编码色值），
      * 与「主题色」是两条独立的线，设置项文案里已说明。
      */
-    proseTheme: PROSE_THEME_SYSTEM,
+    proseThemeDark: PROSE_THEME_SYSTEM,
+    proseThemeLight: PROSE_THEME_SYSTEM,
     /**
      * 用户自己写的正文字体风格（CSS + 名称 + 明暗归属）。
      *

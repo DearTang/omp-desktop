@@ -22,6 +22,23 @@ node "$SKILL_DIR/scripts/package-tauri.mjs" all              # 完整流水线
 
 `/omp-pack`（等价 `/omp-pack --force`）走完整流程；`/omp-pack --dry-run` 只预演。
 
+## 测试包（只构建，不发布）
+
+要一个带 `-test` 版本号的安装包、但不动仓库、也不发到 Gitee 时：
+
+```bash
+node "$SKILL_DIR/scripts/package-tauri.mjs" all --test
+```
+
+版本号 = 当前版本号 + `-test`（如 `1.79.0` → `1.79.0-test`），经 `tauri --config`
+覆盖注入构建进程，**不写回** `Cargo.toml` / `package.json` / `tauri.conf.json` /
+`CHANGELOG.md` / 暂存区。不提交、不推送、不打 tag、不发 Release。
+
+构建脚本用 `tauri:build:test`（`src-tauri/tauri.test.conf.json`：产品名
+`OMP Desktop Test`、identifier `com.argustang.ompdesktop.test`、安装目录独立，
+测试包能与正式版并存）。产物在 `G:/Rust/cargo_target/release/bundle/nsis/`，
+文件名带 `-test`。
+
 ## 授权范围
 
 用户通过该指令**持久预授权**整条流水线：版本号自动升降、构建、git commit/push、
