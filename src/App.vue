@@ -55,10 +55,20 @@ const safeWallpaperUrl = computed(() =>
 /** 壁纸固定铺在最底层；可见度交给内容框的界面实心度，避免两套透明度互相竞争。 */
 const wallpaperOpacity = computed(() => 1)
 
+/**
+ * 辅助小窗（悬浮球 / 悬浮面板 / 桌宠）固定暗色，不受主界面明暗影响。
+ *
+ * 它们是贴在桌面上的独立小窗，配色不可能靠「让桌面配合变亮」来保证可读性：
+ * 亮色档的浅色卡片会在浅色壁纸上失去边界（`--glass-bg-strong` 亮色只有 0.88
+ * 不透明），更直接的是悬浮球的球面是写死的深色渐变（见 float.css），而中心
+ * 数字取 `--text-primary`——亮色档把它变成近黑，深字压深球基本不可见。
+ * 透明窗口上又禁了 backdrop-filter，透出档只会让桌面内容糊上来。
+ */
 function applyTheme(dark: boolean): void {
   const html = document.documentElement
-  html.classList.toggle('dark', dark)
-  html.classList.toggle('light', !dark)
+  const resolved = auxWindow ? true : dark
+  html.classList.toggle('dark', resolved)
+  html.classList.toggle('light', !resolved)
 }
 
 function sanitizeBackgroundImage(value: string): string {
@@ -81,14 +91,19 @@ function applyBackground(): void {
   html.style.setProperty('--app-background-opacity', String(Math.min(0.8, Math.max(0.05, backgroundOpacity.value))))
   const clarity = Math.min(0.8, Math.max(0.05, backgroundOpacity.value))
   html.style.setProperty('--wallpaper-blur', `${(0.8 - clarity) * 4}px`)
-  html.dataset.translucent = safeUrl ? '1' : '0'
+  // 辅助小窗没有壁纸层，但这个属性会把 --glass-bg-strong 换成透出档
+  // （亮色 0.66 起、暗色 0.42 起）。透明 webview 上又禁了 backdrop-filter，
+  // 结果只是让桌面内容原样透上来把卡片压薄——固定不透出。
+  html.dataset.translucent = !auxWindow && safeUrl ? '1' : '0'
 }
 
 function applyAppearance(): void {
   const html = document.documentElement
   html.style.setProperty('--accent-hue', String(Math.min(360, Math.max(0, accentHue.value))))
-  html.style.setProperty('--ui-solidity', String(clampSolidity(uiSolidity.value)))
-  html.style.setProperty('--ui-popup-solidity', String(clampSolidity(popupSolidity.value)))
+  // 实心度对辅助小窗固定拉满：那两块滑杆是给「背后有应用壁纸/光晕」的主界面调的，
+  // 小窗后面是任意桌面，越透越读不清。主题色相与字号仍跟随（不影响可读性）。
+  html.style.setProperty('--ui-solidity', auxWindow ? '1' : String(clampSolidity(uiSolidity.value)))
+  html.style.setProperty('--ui-popup-solidity', auxWindow ? '1' : String(clampSolidity(popupSolidity.value)))
   // 字号缩放：旋钮是 myui 的 --fs-scale（v1.2.0 起七级阶梯都乘它，见 tokens.scss）。
   // 写在 html 内联样式上：内联优先级高于任何选择器，能压过 myui 在
   // `:root, html.dark` 的声明——若只写在 tokens.scss 的 :root 里，深色模式下会被

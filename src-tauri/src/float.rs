@@ -309,3 +309,229 @@ pub fn float_panel_reposition(app: tauri::AppHandle) -> Result<(), String> {
     }
     Ok(())
 }
+
+/* ---------- 右键菜单：球窗口只有 64×64，HTML 浮层会被窗口边界裁掉 → 原生菜单 ----------
+ * 与桌宠 pet_open_menu 同款机制：文案由前端按当前语言传入。
+ * 动作不走前端回传：隐藏 / 固定 / 唤起主窗口都是窗口操作，Rust 侧直接执行；
+ * 「切默认供应商」需要改主窗口的设置 store，走既有 quota://set-primary-requested 通道。 */
+
+/// 菜单文案（前端传，按当前语言渲染）。
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FloatMenuLabels {
+    pub hide: String,
+    pub pin: String,
+    pub show_main: String,
+    pub switch_provider: String,
+}
+
+/// 二级菜单里的一项：一个「有配额」的供应商。
+///
+/// 判据是快照的 `metrics` 非空——查询失败的家只有 error、没有任何档位，
+/// 切过去球上也是空的，不该出现在切换列表里。
+pub(crate) struct ProviderEntry {
+    pub id: String,
+    pub name: String,
+    pub is_primary: bool,
+}
+
+/// 从最近一次广播载荷里挑出可切换的供应商（主供应商排最前，其余保持载荷顺序）。
+pub(crate) fn providers_with_quota(payload: &serde_json::Value) -> Vec<ProviderEntry> {
+    let primary = payload
+        .get("primary")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let mut out: Vec<ProviderEntry> = Vec::new();
+    let Some(snapshots) = payload.get("snapshots").and_then(|v| v.as_array()) else {
+        return out;
+    };
+    for snapshot in snapshots {
+        let id = snapshot
+            .get("providerId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if id.is_empty() {
+            continue;
+        }
+        // 没有档位 = 没配额可展示（查询失败的家也落在这里）
+        let has_metrics = snapshot
+            .get("metrics")
+            .and_then(|v| v.as_array())
+            .map(|items| !items.is_empty())
+            .unwrap_or(false);
+        if !has_metrics {
+            continue;
+        }
+        out.push(ProviderEntry {
+            is_primary: id == primary,
+            name: crate::tray::provider_name(snapshot),
+            id,
+        });
+    }
+    // 主供应商排最前：与托盘 / 面板的「默认那家优先」同一顺序
+    if let Some(index) = out.iter().position(|entry| entry.is_primary) {
+        let entry = out.remove(index);
+        out.insert(0, entry);
+    }
+    out
+}
+
+/// 在鼠标处弹出悬浮球右键菜单（隐藏 / 固定 / 显示主窗口 / 切换展示供应商）。
+#[tauri::command]
+pub fn float_open_menu(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+    labels: FloatMenuLabels,
+) -> Result<(), String> {
+    use tauri::menu::{
+        CheckMenuItem, ContextMenu, IsMenuItem, Menu, MenuItem, MenuItemKind, PredefinedMenuItem,
+        Submenu,
+    };
+
+    // 菜单构建全程 tauri::Result，出口统一转 String：逐处 map_err 只会把代码摊开
+    let build = || -> tauri::Result<()> {
+        let mut kinds: Vec<MenuItemKind<tauri::Wry>> = Vec::new();
+        kinds.push(MenuItemKind::MenuItem(MenuItem::with_id(
+            &app,
+            "float-menu-hide",
+            labels.hide,
+            true,
+            None::<&str>,
+        )?));
+        kinds.push(MenuItemKind::MenuItem(MenuItem::with_id(
+            &app,
+            "float-menu-pin",
+            labels.pin,
+            true,
+            None::<&str>,
+        )?));
+        kinds.push(MenuItemKind::MenuItem(MenuItem::with_id(
+            &app,
+            "float-menu-show-main",
+            labels.show_main,
+            true,
+            None::<&str>,
+        )?));
+
+        // 一家有配额的都没有时不建这个分组：点开是空的子菜单比没有更糟
+        let providers = crate::tray::last_quota()
+            .map(|payload| providers_with_quota(&payload))
+            .unwrap_or_default();
+        if !providers.is_empty() {
+            let mut children: Vec<MenuItemKind<tauri::Wry>> = Vec::new();
+            for provider in &providers {
+                children.push(MenuItemKind::Check(CheckMenuItem::with_id(
+                    &app,
+                    format!("float-menu-provider-{}", provider.id),
+                    provider.name.clone(),
+                    true,
+                    provider.is_primary,
+                    None::<&str>,
+                )?));
+            }
+            let child_items: Vec<&dyn IsMenuItem<tauri::Wry>> = children
+                .iter()
+                .map(|kind| kind as &dyn IsMenuItem<tauri::Wry>)
+                .collect();
+            kinds.push(MenuItemKind::Predefined(PredefinedMenuItem::separator(
+                &app,
+            )?));
+            kinds.push(MenuItemKind::Submenu(Submenu::with_items(
+                &app,
+                &labels.switch_provider,
+                true,
+                &child_items,
+            )?));
+        }
+
+        let items: Vec<&dyn IsMenuItem<tauri::Wry>> = kinds
+            .iter()
+            .map(|kind| kind as &dyn IsMenuItem<tauri::Wry>)
+            .collect();
+        let menu = Menu::with_items(&app, &items)?;
+        menu.popup(window)
+    };
+
+    build().map_err(|e| e.to_string())
+}
+
+/// 悬浮球菜单的选择结果（lib.rs 的 on_menu_event 剥掉 `float-menu-` 前缀后转进来）。
+///
+/// 动作全在 Rust 侧执行：球的「隐藏 / 固定 / 唤起主窗口」都是窗口操作，
+/// 只有「切默认供应商」需要改主窗口的设置 store，走既有
+/// `quota://set-primary-requested` 通道（与面板星标同一条链路）。
+pub fn handle_menu_action(app: &tauri::AppHandle, action: &str) {
+    match action {
+        "hide" => {
+            let _ = float_ball_set_impl(app.clone(), false);
+            // 主窗口的设置开关跟着关：否则下次启动球又冒出来
+            let _ = app.emit_to("main", "float://hidden", ());
+        }
+        "pin" => {
+            let _ = toggle_float_panel_pin(app.clone());
+        }
+        "show-main" => crate::focus_main_window(app),
+        rest => {
+            if let Some(provider_id) = rest.strip_prefix("provider-") {
+                if !provider_id.trim().is_empty() {
+                    let _ = app.emit(
+                        "quota://set-primary-requested",
+                        serde_json::json!({ "providerId": provider_id }),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::providers_with_quota;
+
+    fn snapshot(id: &str, name: &str, metrics: usize) -> serde_json::Value {
+        let items: Vec<serde_json::Value> = (0..metrics)
+            .map(|index| serde_json::json!({ "key": format!("m{index}"), "usedPercent": 10.0 }))
+            .collect();
+        serde_json::json!({ "providerId": id, "providerName": name, "metrics": items })
+    }
+
+    #[test]
+    fn lists_only_providers_with_metrics_primary_first() {
+        let payload = serde_json::json!({
+            "primary": "minimax",
+            "snapshots": [
+                snapshot("zhipu", "智谱", 2),
+                // 查询失败：只有 error、没有档位 → 不进切换列表
+                { "providerId": "broken", "providerName": "挂了的源", "metrics": [], "error": "401" },
+                snapshot("minimax", "MiniMax", 1),
+            ],
+        });
+        let entries = providers_with_quota(&payload);
+        let ids: Vec<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
+        // 主供应商排最前，其余保持载荷顺序
+        assert_eq!(ids, vec!["minimax", "zhipu"]);
+        assert!(entries[0].is_primary);
+        assert!(!entries[1].is_primary);
+        assert_eq!(entries[1].name, "智谱");
+    }
+
+    #[test]
+    fn name_falls_back_to_provider_id() {
+        let payload = serde_json::json!({
+            "primary": "",
+            "snapshots": [{ "providerId": "plain-id", "providerName": "", "metrics": [{}] }],
+        });
+        let entries = providers_with_quota(&payload);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "plain-id");
+        assert!(!entries[0].is_primary);
+    }
+
+    #[test]
+    fn empty_payload_yields_no_entries() {
+        assert!(providers_with_quota(&serde_json::json!({})).is_empty());
+        assert!(providers_with_quota(&serde_json::json!({ "snapshots": [] })).is_empty());
+    }
+}

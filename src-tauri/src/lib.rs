@@ -267,11 +267,14 @@ pub fn run() {
         .manage(workflow::WorkflowRuntime::default())
         .manage(pty::PtyRegistry::default())
         // 桌宠右键原生菜单（pet::pet_open_menu 弹出）：选择结果转给桌宠前端处理。
+        // 悬浮球菜单同款机制：动作直接在 Rust 侧执行（见 float::handle_menu_action）。
         // 托盘菜单事件也会流到这里，按 id 前缀过滤即可互不干扰。
         .on_menu_event(|app, event| {
             use tauri::Emitter;
             if let Some(action) = event.id.as_ref().strip_prefix("pet-menu-") {
                 let _ = app.emit_to(crate::pet::PET_LABEL, "pet://menu", action);
+            } else if let Some(action) = event.id.as_ref().strip_prefix("float-menu-") {
+                crate::float::handle_menu_action(app, action);
             }
         })
         .invoke_handler(window_guard::guarded_handler::<tauri::Wry>(
@@ -469,6 +472,7 @@ pub fn run() {
                 float::hide_float_panel,
                 float::close_float_panel,
                 float::float_panel_reposition,
+                float::float_open_menu,
                 float::toggle_float_panel_pin,
                 float::float_panel_pinned,
                 float::last_quota,

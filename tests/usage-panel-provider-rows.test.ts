@@ -108,4 +108,17 @@ describe('使用统计 · 分供应商', () => {
     expect(labels).toContain('hotel')
     wrapper.unmount()
   })
+
+  it('图例超过 6 行改为内滚动：不再把并排的模型卡片顶高错位', async () => {
+    const wrapper = await mountPanel()
+    const cells = wrapper.findAll('.donut-cell')
+    const modelLegend = cells[0]!.find('.donut-legend')
+    const providerLegend = cells[cells.length - 1]!.find('.donut-legend')
+    // 9 行 > 6：内滚动 + 可键盘聚焦；4 行模型图例保持原样
+    expect(providerLegend.classes()).toContain('is-scrollable')
+    expect(providerLegend.attributes('tabindex')).toBe('0')
+    expect(modelLegend.classes()).not.toContain('is-scrollable')
+    expect(modelLegend.attributes('tabindex')).toBeUndefined()
+    wrapper.unmount()
+  })
 })

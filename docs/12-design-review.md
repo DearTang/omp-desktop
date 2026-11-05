@@ -62,12 +62,18 @@
 
 | 函数 | 作用 |
 |------|------|
-| `outputLanguageAppendPrompt()` | 输出语言强约束 |
+| `outputLanguageAppendPrompt()` | 输出语言强约束：点名最终回复 + 工具调用前后的进度旁白 + thinking，声明上下文里的英文代码/日志不构成切换理由，并要求发送前自检 |
 | `askToolAppendPrompt()` | 可枚举决策走 ask 工具，禁正文列编号问题 |
 | `verificationLoopAppendPrompt()` | 交付验收闭环：视觉产物渲染后亲眼确认；无视觉能力时改程序化探针并如实说明；同一指标 3 次无变化即停测 |
 | `communicationAppendPrompt()` | 表达约定：首句给结论、禁箭头链、结论落最后一条文本消息 |
 
 调用点：`src/views/workbench/index.vue`（新会话）与 `src/services/omp/schedule-runner.ts`（定时任务）。
+
+> 注入只覆盖主会话：omp 的 subagent 构造 `CreateAgentSessionOptions` 时不带
+> `appendSystemPrompt`（`src/task/executor.ts` 的 `SubagentSessionSpec.options`），
+> 压缩摘要则固定用 `SUMMARIZATION_SYSTEM_PROMPT`（`pi-agent-core/src/compaction/`）。
+> 这两处拿不到本表任何一段，症状是「子智能体用英文回、压缩后的长会话语言漂移」；
+> 它们属于 omp 引擎侧缺口，桌面端改文案改不到，只能随 omp 升级跟进。
 
 ## 7. 注入的承载方式（2026-10-29 起：文件通道）
 

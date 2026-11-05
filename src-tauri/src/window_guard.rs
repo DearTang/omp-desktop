@@ -7,6 +7,8 @@ const FLOAT_BALL_COMMANDS: &[&str] = &[
     "toggle_float_panel_pin",
     "ball_leave",
     "show_main_window",
+    // 右键菜单：球窗口只有 64×64，HTML 浮层放不下 → 弹原生菜单
+    "float_open_menu",
 ];
 
 const FLOAT_PANEL_COMMANDS: &[&str] = &[
@@ -153,6 +155,10 @@ mod tests {
         // 桌宠右键原生菜单：仅桌宠窗口可弹
         assert!(authorize_command("pet_open_menu", "desktop-pet").is_ok());
         assert!(authorize_command("pet_open_menu", "float-ball").is_err());
+        // 悬浮球右键原生菜单：只给球窗口，面板与桌宠不放行
+        assert!(authorize_command("float_open_menu", "float-ball").is_ok());
+        assert!(authorize_command("float_open_menu", "float-panel").is_err());
+        assert!(authorize_command("float_open_menu", "desktop-pet").is_err());
 
         // 可重置额度（智谱 Coding Plan）只在悬浮面板里展示与操作，三个命令必须放行
         assert!(authorize_command("zcode_reset_status", "float-panel").is_ok());

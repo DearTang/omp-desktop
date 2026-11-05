@@ -175,7 +175,8 @@ fn supplements_of(snapshot: &serde_json::Value) -> Vec<serde_json::Value> {
 }
 
 /// 供应商显示名：优先快照自带的名字，其次 providerId。
-fn provider_name(snapshot: &serde_json::Value) -> String {
+/// 托盘子菜单与悬浮球右键菜单共用：两处各写一份必然漂移（一边叫「智谱」一边叫 id）。
+pub(crate) fn provider_name(snapshot: &serde_json::Value) -> String {
     snapshot
         .get("providerName")
         .and_then(|v| v.as_str())

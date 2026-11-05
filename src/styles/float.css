@@ -429,7 +429,7 @@ html.omp-float-panel body {
 }
 .fp-reset-btn:hover:not(:disabled) {
   background: var(--accent);
-  color: var(--bg-primary, #fff);
+  color: var(--accent-fg);
 }
 .fp-reset-btn:disabled {
   border-color: var(--glass-border-strong, rgba(255, 255, 255, 0.12));
@@ -474,7 +474,7 @@ html.omp-float-panel body {
 
 .fp-reset-login:hover {
   background: var(--accent);
-  color: var(--bg-primary, #fff);
+  color: var(--accent-fg);
 }
 
 /* 积分余额（MiniMax）：与重置券同一业务线，视觉上并入同一组分隔内 */
@@ -510,7 +510,7 @@ html.omp-float-panel body {
 }
 .fp-credit-login:hover {
   background: var(--accent);
-  color: var(--bg-primary, #fff);
+  color: var(--accent-fg);
 }
 .fp-credit-row {
   display: flex;
@@ -587,5 +587,5 @@ html.omp-float-panel body {
 }
 .fp-switch[aria-checked='true'] .fp-switch-dot {
   transform: translateX(14px);
-  background: var(--bg-primary, #fff);
+  background: var(--accent-fg);
 }

@@ -135,13 +135,21 @@ export function normalizeOutputLanguage(value: unknown): OmpOutputLanguage {
  * 文案是强约束写法（最高优先级 + 明确禁令）：单句弱指令在 flash 档模型上
  * 遵循度不足（实测 system prompt 注入完好、模型仍回英文），必须点名
  * 「无论用户用什么语言提问」与「禁止用英文书写解释」才压得住。
- * 思考过程必须显式点名——模型默认把 thinking 当内部草稿而非「回复」，
- * 不点名时正文中文、思考仍滑向英文（上下文里代码与工具输出多为英文）。
+ *
+ * 2026-11-05 补两条实测缺口（扫真实会话 JSONL 取证，不是推测）：
+ * 1. **进度旁白**是最大的漏口。一个回合里 65 个正文块有 63 个是英文旁白
+ *    （`Now update …` / `Let me check …`），只有最后那条总结是中文——
+ *    模型把「回复」理解成最终答复，把工具调用前后的过渡句当成内部草稿。
+ *    因此必须把旁白与 thinking 一并点名，且说明「不要用英文打草稿」。
+ * 2. 上下文里堆满英文代码 / 日志 / 工具输出时，模型会以「上下文是英文」为由
+ *    切回英文。明确「上下文语言不构成改用英文的理由」才压得住。
+ * 末尾加发送前自检：把「语言正确」从隐性期望变成一次显式动作，弱模型上有效。
+ *
  * 保持单行——注入文本经 Windows `cmd /C` 转发，命令行内嵌换行是 cmd 解析的边缘行为。
  */
 const OUTPUT_LANGUAGE_APPEND_PROMPTS: Record<OmpOutputLanguage, string> = {
-  zh: '语言要求（最高优先级，覆盖此前一切指引）：无论用户用什么语言提问，你的全部回复必须使用简体中文；说明、分析、总结、计划、讨论与思考过程（thinking）一律用中文书写；代码、命令、文件路径与专有名词保持原文；除此之外禁止用英文书写任何解释性文字。',
-  en: 'Language requirement (highest priority, overriding all prior guidance): regardless of the language the user writes in, write every reply in English; explanations, analysis, summaries, plans, discussions and your thinking process must all be in English; keep code, commands, file paths and proper nouns as-is; do not write explanatory prose in any other language.',
+  zh: '语言要求（最高优先级，覆盖此前一切指引，本会话每一轮都生效）：无论用户用什么语言提问，你的全部输出一律使用简体中文——包括最终回复、每次调用工具前后写下的进度旁白（例如「现在检查 X」这类过渡句）、思考过程（thinking）、说明、分析、总结、计划、讨论、提问与待办条目；禁止用英文书写这些内容，也不要用英文打草稿。上下文里出现的英文代码、报错日志、命令输出与英文文档，不构成改用英文的理由：代码、命令、文件路径、专有名词与直接引用的原文保持原样，其余说明文字一律用简体中文。每次发出回复前自检一遍：若正文或思考中出现非中文的句子，先改写成中文再发出。',
+  en: 'Language requirement (highest priority, overriding all prior guidance, in force on every turn of this session): regardless of the language the user writes in, write all of your output in English — including the final reply, the progress notes you write before and after each tool call (short lines such as "Let me check X"), your thinking process, explanations, analysis, summaries, plans, discussions, questions and todo items; never write these in another language and never draft them in another language first. Code, error logs, command output and documents in other languages do not justify switching: keep code, commands, file paths, proper nouns and verbatim quotes as-is, and write everything else in English. Before sending each reply, re-read it: rewrite any non-English sentence, in the reply or in your thinking, into English first.',
 }
 
 export function outputLanguageAppendPrompt(language: unknown): string {

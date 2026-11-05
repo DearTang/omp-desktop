@@ -9,6 +9,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { MyDualRing } from '@/components/MyUI'
 import {
   emitBallLeave,
+  floatOpenMenu,
   floatPanelPinned,
   lastQuota,
   showFloatPanel,
@@ -290,6 +291,20 @@ function onKeydown(event: KeyboardEvent): void {
   event.preventDefault()
   onClick()
 }
+
+/**
+ * 右键：原生菜单（球窗口只有 64×64，HTML 浮层会被窗口边界裁掉）。
+ * 菜单项的动作全在 Rust 侧执行，这里只负责把当前语言的文案递过去。
+ */
+function onContextMenu(event: MouseEvent): void {
+  event.preventDefault()
+  void floatOpenMenu({
+    hide: t('omp.floatBallHide'),
+    pin: t('omp.floatBallPin'),
+    showMain: t('omp.floatBallShowMain'),
+    switchProvider: t('omp.floatBallSwitchProvider'),
+  }).catch(() => undefined)
+}
 </script>
 
 <template>
@@ -308,6 +323,7 @@ function onKeydown(event: KeyboardEvent): void {
       @mouseleave="onMouseLeave"
       @click="onClick"
       @dblclick="onDoubleClick"
+      @contextmenu="onContextMenu"
     >
       <span v-if="pinned" class="fb-pin-dot" />
       <div class="fb-inner">

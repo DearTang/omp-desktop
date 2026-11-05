@@ -23,6 +23,12 @@ const props = defineProps<{
   emptyText: string
 }>()
 
+/**
+ * 图例最多可见行数，超出内滚动（阈值同时决定键盘可达性：只有真的能滚动时
+ * 才是一个 tab 停靠点）。与样式里的 max-height 同源，改这里也要改那里。
+ */
+const LEGEND_MAX_ROWS = 6
+
 const option = computed(() => ({
   backgroundColor: 'transparent',
   tooltip: {
@@ -63,7 +69,11 @@ const option = computed(() => ({
         <span class="donut-center-label">{{ centerLabel }}</span>
       </div>
     </div>
-    <ul class="donut-legend">
+    <ul
+      class="donut-legend"
+      :class="{ 'is-scrollable': rows.length > LEGEND_MAX_ROWS }"
+      :tabindex="rows.length > LEGEND_MAX_ROWS ? 0 : undefined"
+    >
       <li v-for="row in rows" :key="row.key" class="donut-legend-item">
         <span class="donut-dot" :style="{ background: row.color }" />
         <span class="donut-legend-main">
@@ -130,6 +140,20 @@ const option = computed(() => ({
   display: flex;
   flex-direction: column;
   gap: $space-2;
+
+  /* 上限与环形图同高：两侧卡片由最长图例决定高度，超过 6 行时把右侧供应商
+     卡片撑高、与左侧模型卡片错位。超过就内滚动，不折叠条目（折叠会吃掉小供应商）。 */
+  &.is-scrollable {
+    max-height: 220px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+
+    &:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+      border-radius: $radius-sm;
+    }
+  }
 }
 
 .donut-legend-item {
@@ -137,6 +161,9 @@ const option = computed(() => ({
   align-items: center;
   gap: $space-2;
   min-width: 0;
+  /* 滚动容器是 flex column：不设为 none 时子项会被压扁以适配 max-height，
+     结果是没有溢出、也没有滚动条 */
+  flex: none;
 }
 
 .donut-dot {

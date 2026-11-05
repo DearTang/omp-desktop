@@ -1409,6 +1409,20 @@ export function toggleFloatPanelPin(): Promise<boolean> {
   return invokeCommand<boolean>('toggle_float_panel_pin')
 }
 
+/**
+ * 悬浮球右键菜单：在鼠标处弹出原生菜单（球窗口只有 64×64，HTML 浮层会被裁掉）。
+ * 文案按当前语言传入；选择结果由 Rust 侧直接执行（隐藏 / 固定 / 唤起主窗口 /
+ * 切默认供应商），前端不需要再处理一次。
+ */
+export function floatOpenMenu(labels: {
+  hide: string
+  pin: string
+  showMain: string
+  switchProvider: string
+}): Promise<void> {
+  return invokeCommand('float_open_menu', { labels })
+}
+
 export function floatPanelPinned(): Promise<boolean> {
   return invokeCommand<boolean>('float_panel_pinned')
 }

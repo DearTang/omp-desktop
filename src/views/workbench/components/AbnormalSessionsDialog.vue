@@ -117,6 +117,9 @@ function confirm(): void {
         />
         <div class="abnormal-main">
           <div class="abnormal-title-row">
+            <span class="abnormal-tag" :class="item.abnormal ? 'is-abnormal' : 'is-normal'">
+              {{ item.abnormal ? t('omp.abnormalTagAbnormal') : t('omp.abnormalTagNormal') }}
+            </span>
             <span class="abnormal-title" :title="item.title">{{ item.title }}</span>
             <span v-if="item.project" class="abnormal-project">{{ item.project }}</span>
           </div>
@@ -217,6 +220,26 @@ function confirm(): void {
   align-items: baseline;
   gap: $space-2;
   min-width: 0;
+}
+
+.abnormal-tag {
+  flex-shrink: 0;
+  padding: 0 5px;
+  border-radius: $radius-sm;
+  font-size: $fs-xs;
+  line-height: 16px;
+  font-weight: 600;
+  white-space: nowrap;
+
+  &.is-abnormal {
+    color: var(--danger);
+    background: color-mix(in srgb, var(--danger) 14%, transparent);
+  }
+
+  &.is-normal {
+    color: var(--text-tertiary);
+    background: color-mix(in srgb, var(--text-tertiary) 14%, transparent);
+  }
 }
 
 .abnormal-title {

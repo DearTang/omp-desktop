@@ -292,6 +292,11 @@ omp 配置 / 子智能体 / MCP / 技能 / 命令 / 钩子 / 工具 / 插件 / �
 - 样式见 `src/styles/float.css` 顶部四条硬约束（不用 `backdrop-filter`、
   不用外阴影、body 底色 alpha≠0、html/body 锁死尺寸）。
 - 全局降级在 `reset.scss`：`html.aux-window` 关玻璃改实底。
+- **外观与主界面解耦**（`App.vue` 的 `applyTheme` / `applyBackground` /
+  `applyAppearance` 里按 `auxWindow` 分叉）：小窗固定暗色、固定实心度 1、
+  不进入壁纸透出档。理由是小窗贴在任意桌面背景上，亮色档的浅色卡片会失去
+  边界，而悬浮球的球面是写死的深色渐变、中心数字取 `--text-primary`，
+  亮色档下就是深字压深球。主题色相与字号仍跟随（不影响可读性）。
 
 ---
 

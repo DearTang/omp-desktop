@@ -95,6 +95,12 @@ async function installTauriListeners(): Promise<void> {
         .catch((error) => reportFailure('pet-hidden', error))
     }),
   )
+  // 悬浮球右键菜单「隐藏」：开关跟着关，否则下次启动球又冒出来（与桌宠同一条路径）
+  addRuntimeDisposer(
+    await listen('float://hidden', () => {
+      settingsStore.floatBallEnabled = false
+    }),
+  )
   addRuntimeDisposer(
     await listen<{ ok?: unknown; path?: unknown; files?: unknown; error?: unknown }>(
       'log-export://result',

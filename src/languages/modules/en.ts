@@ -519,6 +519,9 @@ export default {
     abnormalSelectAll: 'Select all',
     abnormalSelectNone: 'Clear all',
     abnormalSelectedCount: '{n} selected',
+    /** Status tag shown before the session title */
+    abnormalTagAbnormal: 'Failed',
+    abnormalTagNormal: 'Normal',
     abnormalContinue: 'Open',
     /** First message sent to a restored session */
     abnormalContinuePrompt: 'continue',
@@ -2233,6 +2236,8 @@ export default {
     floatBallNoQuota: 'No quota source enabled — no data',
     floatBallPin: 'Pin / unpin',
     floatBallHide: 'Hide floating ball',
+    floatBallShowMain: 'Show main window',
+    floatBallSwitchProvider: 'Switch provider',
     // Floating ball / panel tooltips and status badge
     floatBallPinnedHint: 'Panel is pinned: click the ball to collapse, double-click to open the main window',
     floatBallUnpinnedHint: 'Click to pin the panel, double-click to open the main window',

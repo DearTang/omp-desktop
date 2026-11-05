@@ -38,6 +38,30 @@ describe('outputLanguageAppendPrompt（system prompt 注入文案）', () => {
     expect(en.toLowerCase()).toContain('thinking')
   })
 
+  // 2026-11-05 用户反馈「AI 回复语言偶尔还是不是设置的那一种」。
+  // 扫真实会话 JSONL 定位到主因：一个回合 65 个正文块里有 63 个是英文旁白
+  // （`Now update …` / `Let me check …`），只有末次总结是中文——旧文案只点名
+  // 「回复/说明/思考」，模型把工具调用前后的过渡句当成不受约束的内部草稿。
+  it('点名工具调用前后的进度旁白与「不要用英文打草稿」，并显式声明上下文语言不构成理由', () => {
+    const zh = outputLanguageAppendPrompt('zh')
+    const en = outputLanguageAppendPrompt('en')
+    expect(zh).toContain('进度旁白')
+    expect(zh).toContain('不要用英文打草稿')
+    expect(zh).toContain('不构成改用英文的理由')
+    expect(en).toContain('progress notes')
+    expect(en).toContain('never draft them in another language first')
+    expect(en).toContain('do not justify switching')
+  })
+
+  it('带发送前自检指令：把语言正确变成一次显式动作，而不是隐性期望', () => {
+    const zh = outputLanguageAppendPrompt('zh')
+    const en = outputLanguageAppendPrompt('en')
+    expect(zh).toContain('自检')
+    expect(zh).toContain('先改写成中文再发出')
+    expect(en).toContain('re-read it')
+    expect(en).toContain('rewrite any non-English sentence')
+  })
+
   it('异常语言值归一后仍有文案（不产生空注入）', () => {
     expect(outputLanguageAppendPrompt(normalizeOutputLanguage('jp'))).toBe(outputLanguageAppendPrompt('zh'))
   })

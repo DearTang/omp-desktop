@@ -46,6 +46,7 @@ const DENY: Record<string, true> = {
   // 重启桌面应用会杀掉正在服务远程的那台机器（含当前连接）
   'app_restart': true,
   'float_ball_set': true,
+  'float_open_menu': true,
   'show_float_panel': true,
   'hide_float_panel': true,
   'close_float_panel': true,

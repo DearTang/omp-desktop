@@ -131,4 +131,21 @@ describe('启动「打开哪个会话？」弹窗', () => {
     expect(document.body.textContent ?? '').toContain('HTTP 500')
     wrapper.unmount()
   })
+
+  it('每条会话名前带正常/异常标签，且标签在标题之前', async () => {
+    const wrapper = mountDialog(MIXED_ITEMS)
+    await flushPromises()
+    for (const [title, abnormal] of [
+      ['异常一', true],
+      ['异常二', true],
+      ['最近一', false],
+    ] as const) {
+      const titleEl = [...document.body.querySelectorAll('.abnormal-title')].find((node) => node.textContent === title)
+      expect(titleEl, `未找到标题「${title}」`).toBeDefined()
+      const tag = titleEl!.previousElementSibling as HTMLElement
+      expect(tag.classList.contains('abnormal-tag')).toBe(true)
+      expect(tag.textContent?.trim()).toBe(abnormal ? '异常' : '正常')
+    }
+    wrapper.unmount()
+  })
 })

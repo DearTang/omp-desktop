@@ -521,6 +521,9 @@ export default {
     abnormalSelectAll: '全选',
     abnormalSelectNone: '全部取消',
     abnormalSelectedCount: '已选 {n} 个',
+    /** 会话名前的状态标签 */
+    abnormalTagAbnormal: '异常',
+    abnormalTagNormal: '正常',
     abnormalContinue: '打开',
     /** 恢复后发给会话的首条消息（用户要求的「输入继续然后回车」） */
     abnormalContinuePrompt: '继续',
@@ -2213,6 +2216,8 @@ export default {
     floatBallNoQuota: '未开启任何配额查询，暂无数据',
     floatBallPin: '固定/取消固定',
     floatBallHide: '隐藏悬浮球',
+    floatBallShowMain: '显示主窗口',
+    floatBallSwitchProvider: '切换展示供应商',
     // 悬浮球 / 悬浮面板的悬停提示与状态徽标
     floatBallPinnedHint: '面板已固定：单击球收起，双击打开主界面',
     floatBallUnpinnedHint: '单击固定面板，双击打开主界面',
