@@ -27,10 +27,21 @@ vi.mock('@/stores/modules/quota', async (importOriginal) => {
 // confirmDialog 一律 reject（= 用户点取消）：保存确认那两道闸问完就 return，
 // 不会真的弹窗。partial mock 保住 MyUI 其余导出（MyButton/MyDialog/MyIcon/toast）
 // vi.hoisted：vi.mock 的工厂被提升到文件顶部，拿不到后面才初始化的 const
-const { confirmDialogMock } = vi.hoisted(() => ({ confirmDialogMock: vi.fn().mockRejectedValue(new Error('cancel')) }))
+const { confirmDialogMock, fakeScript } = vi.hoisted(() => ({
+  confirmDialogMock: vi.fn().mockRejectedValue(new Error('cancel')),
+  fakeScript: 'function extract(response) { return { metrics: [] } } // FAKE-DEFAULT',
+}))
 vi.mock('@/components/MyUI', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/components/MyUI')>()
   return { ...actual, confirmDialog: confirmDialogMock }
+})
+
+// quotaDefaultScript 在测试环境没有 Rust 可调，返回一段固定脚本。
+// 返回**同一段**：切换模板的断言靠「preset 变了但脚本内容仍可比对」，
+// 各模板不同内容由 Rust 单测覆盖（scripts.rs 的 fixture 等价测试）。
+vi.mock('@/api/omp/commands', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/api/omp/commands')>()
+  return { ...actual, quotaDefaultScript: () => Promise.resolve(fakeScript) }
 })
 
 setupMyUII18n(i18n)
@@ -176,5 +187,65 @@ describe('自定义脚本的保存确认（安全模型变更的知情同意）'
     // 没数据那道闸仍会问（一次），但问的不是「执行确认」那条
     const messages = confirmDialogMock.mock.calls.map((call) => String(call[0]?.message ?? ''))
     expect(messages.some((text) => text.includes('任意 JavaScript'))).toBe(false)
+  })
+})
+
+describe('选中模板后脚本框自动填充默认脚本（用户 2026-11-04 报：选了模板脚本框还空着）', () => {
+  /** quotaDefaultScript 的返回值由本文件顶部的 mock 决定，这里只断言草稿被写满 */
+  it('打开对话框就填上当前模板的默认脚本（不必再点一次模板）', async () => {
+    const source = blankQuotaSource('stepfun', 'StepFun')
+    source.enabled = true
+    source.preset = 'step-plan'
+    source.extractor = ''
+    const wrapper = await mountDialog(source)
+    const vm = wrapper.vm as unknown as { draft: QuotaSource; presetDefaultScript: string }
+
+    await vi.waitFor(() => expect(vm.presetDefaultScript.length).toBeGreaterThan(0))
+    // 草稿是空串（用户从没配过脚本）→ 打开即写入默认脚本
+    expect(vm.draft.extractor).toBe(vm.presetDefaultScript)
+    expect(vm.draft.extractor.length).toBeGreaterThan(0)
+  })
+
+  it('换模板时草稿跟着换成（当时的）默认脚本', async () => {
+    const source = blankQuotaSource('stepfun', 'StepFun')
+    source.enabled = true
+    source.extractor = ''
+    const wrapper = await mountDialog(source)
+    const vm = wrapper.vm as unknown as { draft: QuotaSource; presetDefaultScript: string }
+
+    await vi.waitFor(() => expect(vm.presetDefaultScript.length).toBeGreaterThan(0))
+
+    // 切到另一个模板：preset 换掉，草稿仍等于当时的默认脚本
+    const chip = [...document.body.querySelectorAll<HTMLElement>('button')].find((button) =>
+      button.textContent?.includes('智谱 GLM Coding Plan'),
+    )
+    expect(chip).toBeTruthy()
+    chip!.click()
+    await wrapper.vm.$nextTick()
+
+    await vi.waitFor(() => expect(vm.draft.preset).toBe('zhipu-coding-plan'))
+    expect(vm.draft.extractor).toBe(vm.presetDefaultScript)
+    expect(vm.draft.extractor.length).toBeGreaterThan(0)
+  })
+
+  it('用户改过脚本时换模板不覆盖他的改动', async () => {
+    const source = blankQuotaSource('stepfun', 'StepFun')
+    source.enabled = true
+    source.extractor = 'function extract(r) { return { metrics: [] } } // 我改过的'
+    const wrapper = await mountDialog(source)
+    const vm = wrapper.vm as unknown as { draft: QuotaSource; presetDefaultScript: string }
+
+    await vi.waitFor(() => expect(vm.presetDefaultScript.length).toBeGreaterThan(0))
+    const mine = vm.draft.extractor
+
+    const chip = [...document.body.querySelectorAll<HTMLElement>('button')].find((button) =>
+      button.textContent?.includes('智谱 GLM Coding Plan'),
+    )
+    chip!.click()
+    await wrapper.vm.$nextTick()
+
+    // 预设换了，但脚本还是用户自己那段
+    expect(vm.draft.preset).toBe('zhipu-coding-plan')
+    expect(vm.draft.extractor).toBe(mine)
   })
 })

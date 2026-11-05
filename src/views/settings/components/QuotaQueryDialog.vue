@@ -137,8 +137,10 @@ watch(
   ([open]) => {
     if (open) {
       void refreshTokenStatus()
-      // 默认脚本要等 preset 就绪：草稿还没换上新 preset 就拉，拿到的是旧模板的
-      void refreshDefaultScript(false)
+      // 默认脚本拉回来就写进草稿（空草稿才算没改过，见 extractorDirty）：
+      // 「打开就看到脚本」比「还得再点一次模板」少一步，也是用户看到
+      // 「选了模板脚本框还是空」时预期的行为。
+      void refreshDefaultScript(true)
     }
   },
   { immediate: true },
@@ -218,11 +220,16 @@ const presetDefaultScript = ref('')
  *
  * 用于「切换模板时要不要自动换脚本」：没改过就换，改过就留着——
  * 否则用户在手改过的脚本旁边切一下模板，改动就没了。
+ *
+ * **空草稿算没改过**：刚打开的对话框（或从没配过脚本的源）草稿是空串，
+ * 此时默认脚本已经拉回来了，若按 `current !== presetDefaultScript` 判就会
+ * 恒为 true，点任何模板都不填脚本——用户看到的就是「选了模板，脚本框还空着」。
  */
 const extractorDirty = computed(() => {
-  const current = draft.value.extractor ?? ''
-  if (!presetDefaultScript.value) return current.trim().length > 0
-  return current !== presetDefaultScript.value
+  const current = (draft.value.extractor ?? '').trim()
+  if (current.length === 0) return false
+  if (!presetDefaultScript.value) return true
+  return current !== presetDefaultScript.value.trim()
 })
 
 /** 拉默认脚本；`applyToDraft` 为真时顺手写回草稿（换模板 / 恢复默认） */
