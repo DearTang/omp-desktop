@@ -233,7 +233,11 @@ impl QuotaSource {
 fn builtin_account_profile(preset: &str) -> Option<&'static str> {
     match preset {
         adapters::PRESET_ZHIPU => Some("zcode"),
-        adapters::PRESET_STEP => Some(crate::auth_capture::STEP_PROFILE_ID),
+        // StepFun 两站**各自是独立的一条线**：国内站与国际站的登录态不互通
+        // （官网要分别登录），共用一把会话会让其中一站读到另一站的账号。
+        // 分配规则与智谱两个账号同源：第一个源拿内置档案，后续源退回自己的
+        // provider id（见 assign_account_profiles）。
+        p if adapters::is_step_preset(p) => Some(crate::auth_capture::STEP_PROFILE_ID),
         _ => None,
     }
 }
@@ -246,12 +250,22 @@ pub fn capture_template_profile(preset: &str) -> Option<&'static str> {
     match preset {
         adapters::PRESET_ZHIPU => Some("zcode"),
         adapters::PRESET_MINIMAX => Some(crate::auth_capture::MINIMAX_PROFILE_ID),
-        adapters::PRESET_STEP => Some(crate::auth_capture::STEP_PROFILE_ID),
+        // 两站登录页与取回字段一样，只有站点不同；共用同一个内置模板档案
+        p if adapters::is_step_preset(p) => Some(crate::auth_capture::STEP_PROFILE_ID),
         _ => None,
     }
 }
 
-/// 给所有源算好账号档案：**同一条线的内置档案只给第一个源**。
+/// 给所有源算好账号档案。
+///
+/// **同一家供应商的内置档案只给第一个源**——防止「后加的那个供应商」把存量
+/// 账号的会话认成自己的（模型页与悬浮窗会显示别人的登录态）。
+///
+/// **例外：同一条线的多个站点可以共用内置档案。** StepFun 拆成国内 / 国际两个
+/// preset 后，两站是同一家、同一把登录会话（捕获档案按账号管理，不按站点），
+/// 若按源去重，第二个站点会退化用自己的 providerId 而读不到登录态。
+/// 判据是「这条源的内置档案是否已被**别的线**占用」：同线（智谱 / StepFun 两站）
+/// 不互斥，跨线才占。
 ///
 /// 「第一个」= 首次分配时的配置顺序。此后档案绑定**落盘**、不再重算——
 /// 设置页保存一条源会把它挪到列表末尾（`filter` + `push`），若按顺序重算，
@@ -387,9 +401,16 @@ pub fn account_profile_for_provider_installed(provider_id: &str) -> String {
 
 /// `{{apiKey}} / {{baseUrl}} / {{providerId}}` + `extraVars` 里任意 `{{name}}` 的替换。
 /// baseUrl 去掉尾斜杠：url 模板里通常直接拼 `/api/...`，留着尾斜杠会出 `//api`。
+///
+/// `{{token}}` 与 `{{apiKey}}` 同值（凭据在 `resolve_credential` 里已按
+/// providerKey / custom / accountToken 三种模式取好），单独给一个名字是让
+/// 「登录态接口」与「Key 接口」在脚本声明块里能写出差别：前者写
+/// `Authorization: Bearer {{token}}`，后者写 `X-Api-Key: {{apiKey}}`，
+/// 两处读同一份凭据但语义自分。
 fn render_template(text: &str, source: &QuotaSource, credential: &str) -> String {
     let mut out = text
         .replace("{{apiKey}}", credential)
+        .replace("{{token}}", credential)
         .replace("{{baseUrl}}", source.base_url.trim().trim_end_matches('/'))
         .replace("{{providerId}}", source.provider_id.trim());
     for (name, value) in &source.extra_vars {
@@ -404,6 +425,8 @@ fn render_template(text: &str, source: &QuotaSource, credential: &str) -> String
 /// 完整 URL），而错误串一路走到悬浮面板的 `<span>{{ current.error }}</span>`
 /// ——把 `{{apiKey}}` 渲染进 URL 等于把明文 Key 显示在屏幕上、也写进日志。
 /// 凭据该走的地方是请求头（`auth_header`）与请求体。
+///
+/// `{{token}}` 一并拦截：它与 `{{apiKey}}` 同值，放进 URL 是同一个泄露面。
 fn render_url_template(text: &str, source: &QuotaSource) -> String {
     let mut out = text
         .replace("{{baseUrl}}", source.base_url.trim().trim_end_matches('/'))
@@ -416,65 +439,173 @@ fn render_url_template(text: &str, source: &QuotaSource) -> String {
 
 /* ---------- 声明式查询器 ---------- */
 
+/// 脚本顶部 `@quota-requests` 声明块解析出来的一个请求。
+///
+/// 字段与 `HttpRequestSpec` 的请求部分一一对应（同一种东西在两个地方出现，
+/// 但这里只从脚本里读，不写回配置：脚本是唯一真源，配置里的 `request`
+/// 只在「脚本没有声明块」时兜底）。
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DeclaredRequest {
+    /// 响应在合并对象里的键，也是失败信息在 `$errors` 里的键。必填且非 `$errors`。
+    pub name: String,
+    pub method: String,
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+    /// bearer | raw | none（headers 没显式写 Authorization 时生效）
+    pub auth_header: String,
+    pub body: String,
+    pub timeout_sec: u64,
+}
+
+/// 保留键：失败原因挂在这里（`{ $errors: { usage: "..." } }`）。
+///
+/// 之所以不用「失败键直接不出现」：脚本里 `response.usage ?? {}` 两种情况都走
+/// 空对象，分不清「接口挂了」与「接口返回空」，用户就没法写「接口 2 失败时
+/// 至少把接口 1 的余额展示出来」这种分流。
+const ERRORS_KEY: &str = "$errors";
+
+/// 从脚本里解析 `@quota-requests` 声明块。
+///
+/// 形态（每行一个 JSON 对象，必须是行注释，块头注释会被跳过）：
+///
+/// ```text
+/// // @quota-requests
+/// // {"name":"balance","method":"GET","url":"{{baseUrl}}/api/user/self",...}
+/// // {"name":"usage","method":"GET","url":"{{baseUrl}}/api/usage"}
+/// ```
+///
+/// 解析规则与失败都是**可行动**的：坏 JSON 报第几行、缺 name / 重名 /
+/// 撞上 `$errors` 都说清是哪个名字——声明块写在脚本最顶部，报错不带行号
+/// 时用户得逐行对。
+fn parse_declared_requests(script: &str) -> Result<Vec<DeclaredRequest>, String> {
+    let mut requests: Vec<DeclaredRequest> = Vec::new();
+    let mut in_block = false;
+    for (index, raw_line) in script.lines().enumerate() {
+        let line = raw_line.trim();
+        if !in_block {
+            // 块头：只认行注释形态，`/* @quota-requests */` 不认（一行一个请求的
+            // 语法靠换行分隔，块注释里塞多行 JSON 反而更难读）
+            if line == "// @quota-requests" {
+                in_block = true;
+            }
+            continue;
+        }
+        // 块在第一个非 `// ` 前缀的行结束：JSON 之后的代码就是提取逻辑
+        let Some(payload) = line.strip_prefix("//") else { break };
+        let payload = payload.trim();
+        if payload.is_empty() {
+            continue;
+        }
+        let line_no = index + 1;
+        let request: DeclaredRequest = serde_json::from_str(payload)
+            .map_err(|error| format!("脚本第 {line_no} 行的接口声明不是合法 JSON：{error}"))?;
+        let name = request.name.trim();
+        if name.is_empty() {
+            return Err(format!("脚本第 {line_no} 行的接口声明缺少 name（响应合并对象用它做键）"));
+        }
+        if name == ERRORS_KEY {
+            return Err(format!(
+                "脚本第 {line_no} 行的接口名不能是 {ERRORS_KEY}：这是保留键，失败原因挂在它下面"
+            ));
+        }
+        if requests.iter().any(|item| item.name.trim() == name) {
+            return Err(format!("脚本第 {line_no} 行的接口名「{name}」重复：每个接口的名字要唯一"));
+        }
+        if request.url.trim().is_empty() {
+            return Err(format!("脚本第 {line_no} 行的接口「{name}」没有 url"));
+        }
+        requests.push(request);
+    }
+    Ok(requests)
+}
+
 /// 返回 `(快照, 原始响应)`：第二项供自定义提取脚本重解析用（见 [`query`]）。
+///
+/// 多接口来自脚本顶部的 `@quota-requests` 声明块（见 [`parse_declared_requests`]）：
+/// 并发发完把响应按 `name` 合并成一个对象交给脚本，失败的那路进 `$errors`。
+/// **脚本没有声明块时**回落老行为——用 `source.request` 发单个请求，响应原样
+/// 交给脚本（存量自定义脚本与迁移产物零改动）。
 async fn run_declarative(
+    source: &QuotaSource,
+    spec: &HttpRequestSpec,
+    credential: &str,
+    script: &str,
+) -> Result<(QuotaSnapshot, Value), String> {
+    let declared = parse_declared_requests(script)?;
+    if declared.is_empty() {
+        return run_single_declarative(source, spec, credential).await;
+    }
+    // 并发发全部请求。逐个 await 会让第二个接口的耗时叠在第一个上，
+    // 而这两个请求之间没有依赖（这正是要拆成多接口的原因）。
+    let mut handles = Vec::with_capacity(declared.len());
+    for request in &declared {
+        handles.push(fetch_one(source, request, credential));
+    }
+    let results = futures_util::future::join_all(handles).await;
+
+    let mut merged = serde_json::Map::new();
+    let mut errors = serde_json::Map::new();
+    let mut failures = Vec::new();
+    for (request, result) in declared.iter().zip(results) {
+        match result {
+            Ok(value) => {
+                merged.insert(request.name.trim().to_string(), value);
+            }
+            Err(error) => {
+                failures.push(format!("{}：{}", request.name.trim(), error));
+                errors.insert(request.name.trim().to_string(), Value::String(error));
+            }
+        }
+    }
+    // 全挂才算这条查询失败：一个都没拿到时喂给脚本的只有 `$errors`，
+    // 脚本再怎么写都产不出档位，不如直接把原因报出来（与老行为一致）。
+    if merged.is_empty() {
+        return Err(format!("全部接口查询失败：{}", failures.join("；")));
+    }
+    if !errors.is_empty() {
+        merged.insert(ERRORS_KEY.to_string(), Value::Object(errors));
+    }
+
+    let mut snapshot = QuotaSnapshot::new(&source.provider_id, &source.provider_name);
+    snapshot.base_url = source.base_url.trim().trim_end_matches('/').to_string();
+    // 套餐名 / 账号标识 / 档位全交给脚本：声明式字段映射（spec.metrics 等）
+    // 是「老配置迁移期」的产物，多接口下脚本自己能取，不再从这里解析。
+    Ok((snapshot, Value::Object(merged)))
+}
+
+/// 单请求路径（脚本没有 `@quota-requests` 块时走这里）。
+async fn run_single_declarative(
     source: &QuotaSource,
     spec: &HttpRequestSpec,
     credential: &str,
 ) -> Result<(QuotaSnapshot, Value), String> {
     // 凭据不许进 URL：模板里写了就报错，不静默渲染
-    if spec.url.contains("{{apiKey}}") {
-        return Err("查询地址里不能放 {{apiKey}}：凭据会随 URL 出现在错误信息与日志中，请改用请求头".into());
+    for placeholder in ["{{apiKey}}", "{{token}}"] {
+        if spec.url.contains(placeholder) {
+            return Err(format!(
+                "查询地址里不能放 {placeholder}：凭据会随 URL 出现在错误信息与日志中，请改用请求头"
+            ));
+        }
     }
     let url = render_url_template(&spec.url, source);
     if url.trim().is_empty() {
         return Err("未配置查询地址".into());
     }
-    let method = match spec.method.trim().to_ascii_uppercase().as_str() {
-        "" | "GET" => reqwest::Method::GET,
-        "POST" => reqwest::Method::POST,
-        other => return Err(format!("不支持的请求方法：{other}")),
-    };
-    let timeout = spec.timeout_sec.clamp(TIMEOUT_BOUNDS.0, TIMEOUT_BOUNDS.1);
-    let mut request = crate::http::client()
-        .request(method, &url)
-        .timeout(Duration::from_secs(timeout));
-    // headers 里显式写了 Authorization 就不注入：用户自己写的 `Bearer {{apiKey}}` 优先，
-    // 免得「模板里带了占位符」和「authHeader 模式」两处打架。
-    let explicit_auth = spec
-        .headers
-        .keys()
-        .any(|name| name.eq_ignore_ascii_case("authorization"));
-    if !explicit_auth && !credential.is_empty() {
-        match spec.auth_header.as_str() {
-            "bearer" => request = request.header("Authorization", format!("Bearer {credential}")),
-            "raw" => request = request.header("Authorization", credential),
-            _ => {}
-        }
-    }
-    for (name, value) in &spec.headers {
-        request = request.header(name, render_template(value, source, credential));
-    }
-    if !spec.body.trim().is_empty() {
-        request = request.body(render_template(&spec.body, source, credential));
-    }
-
-    let response = request
-        .send()
-        .await
-        // reqwest 的错误串带完整 URL（含用户自己拼进去的查询参数），
-        // 而这个错误会一路显示到悬浮面板。统一过一遍脱敏再出去。
-        .map_err(|error| format!("配额请求失败：{}", crate::redact::scrub(&error.to_string())))?;
-    let status = response.status();
-    let text = response
-        .text()
-        .await
-        .map_err(|error| format!("配额响应读取失败：{error}"))?;
-    if !status.is_success() {
-        return Err(format!("配额接口返回 HTTP {status}"));
-    }
-    let root: Value =
-        serde_json::from_str(&text).map_err(|error| format!("配额响应不是合法 JSON：{error}"))?;
+    let root = fetch_one(
+        source,
+        &DeclaredRequest {
+            name: String::new(),
+            method: spec.method.clone(),
+            url: spec.url.clone(),
+            headers: spec.headers.clone(),
+            auth_header: spec.auth_header.clone(),
+            body: spec.body.clone(),
+            timeout_sec: spec.timeout_sec,
+        },
+        credential,
+    )
+    .await?;
 
     let mut snapshot = QuotaSnapshot::new(&source.provider_id, &source.provider_name);
     snapshot.base_url = source.base_url.trim().trim_end_matches('/').to_string();
@@ -495,6 +626,76 @@ async fn run_declarative(
         snapshot.supplements.push(extract_metric(&root, metric_spec, index));
     }
     Ok((snapshot, root))
+}
+
+/// 发一个请求并解析成 JSON。URL / 头 / 体都过模板渲染（`{{baseUrl}}` 等）。
+///
+/// 拆成独立函数是多接口的前提：`run_declarative` 里的每个 declared request
+/// 都要走同一条拼装链路，写两遍必然漂移（老代码就是这样，单请求版与
+/// `fetch_one` 现在是同一份）。
+async fn fetch_one(source: &QuotaSource, request: &DeclaredRequest, credential: &str) -> Result<Value, String> {
+    // 凭据不许进 URL：模板里写了就报错，不静默渲染。
+    // 报错带上接口名：多接口时只说「查询地址里不能放」不知道是在配哪一个。
+    let where_ = if request.name.trim().is_empty() {
+        String::new()
+    } else {
+        format!("接口「{}」的", request.name.trim())
+    };
+    for placeholder in ["{{apiKey}}", "{{token}}"] {
+        if request.url.contains(placeholder) {
+            return Err(format!(
+                "{where_}查询地址里不能放 {placeholder}：凭据会随 URL 出现在错误信息与日志中，请改用请求头"
+            ));
+        }
+    }
+    let url = render_url_template(&request.url, source);
+    if url.trim().is_empty() {
+        return Err(format!("{where_}未配置查询地址"));
+    }
+    let method = match request.method.trim().to_ascii_uppercase().as_str() {
+        "" | "GET" => reqwest::Method::GET,
+        "POST" => reqwest::Method::POST,
+        other => return Err(format!("{where_}不支持的请求方法：{other}")),
+    };
+    let timeout = request.timeout_sec.clamp(TIMEOUT_BOUNDS.0, TIMEOUT_BOUNDS.1);
+    let mut builder = crate::http::client()
+        .request(method, &url)
+        .timeout(Duration::from_secs(timeout));
+    // headers 里显式写了 Authorization 就不注入：用户自己写的 `Bearer {{apiKey}}` 优先，
+    // 免得「模板里带了占位符」和「authHeader 模式」两处打架。
+    let explicit_auth = request
+        .headers
+        .keys()
+        .any(|name| name.eq_ignore_ascii_case("authorization"));
+    if !explicit_auth && !credential.is_empty() {
+        match request.auth_header.as_str() {
+            "bearer" => builder = builder.header("Authorization", format!("Bearer {credential}")),
+            "raw" => builder = builder.header("Authorization", credential),
+            _ => {}
+        }
+    }
+    for (name, value) in &request.headers {
+        builder = builder.header(name, render_template(value, source, credential));
+    }
+    if !request.body.trim().is_empty() {
+        builder = builder.body(render_template(&request.body, source, credential));
+    }
+
+    let response = builder
+        .send()
+        .await
+        // reqwest 的错误串带完整 URL（含用户自己拼进去的查询参数），
+        // 而这个错误会一路显示到悬浮面板。统一过一遍脱敏再出去。
+        .map_err(|error| format!("配额请求失败：{}", crate::redact::scrub(&error.to_string())))?;
+    let status = response.status();
+    let text = response
+        .text()
+        .await
+        .map_err(|error| format!("配额响应读取失败：{error}"))?;
+    if !status.is_success() {
+        return Err(format!("配额接口返回 HTTP {status}"));
+    }
+    serde_json::from_str(&text).map_err(|error| format!("配额响应不是合法 JSON：{error}"))
 }
 
 /// 一条 metric：缺省 kind/window 兜底，避免声明漏填让前端拿到空串进未知分支。
@@ -570,15 +771,6 @@ pub async fn query(source: &QuotaSource, app: Option<&tauri::AppHandle>) -> Resu
     // 账号级资源（券 / 积分 / 订阅额度）按**账号档案**取登录态：
     // 同一家第二个账号有自己的档案，两个供应商不再共用一把会话。
     let profile = account_profile_of(source);
-    let (mut snapshot, raw) = match source.preset.as_str() {
-        adapters::PRESET_ZHIPU => adapters::query_zhipu(source, &credential).await?,
-        adapters::PRESET_MINIMAX => adapters::query_minimax(source, &credential, &profile, app).await?,
-        adapters::PRESET_STEP => step::query_step(source, &credential, &profile, app).await?,
-        _ => {
-            let spec = adapters::resolve_request(source);
-            run_declarative(source, &spec, &credential).await?
-        }
-    };
     // 提取脚本：用户改过就用用户的，否则用 preset 默认脚本。
     // 两条路都跑同一条引擎入口，所以「试查询」看到的就是线上在跑的。
     //
@@ -586,10 +778,30 @@ pub async fn query(source: &QuotaSource, app: Option<&tauri::AppHandle>) -> Resu
     // 代价是每轮 30 秒轮询多起一次 boa 引擎（约 1ms 启动 + 一次解析），
     // 换来的是：用户在弹窗里改脚本能直接改到生效路径，不存在
     // 「默认走 Rust、改过才走脚本」两套行为。
+    //
+    // **选脚本必须在分发之前**：generic-http 的多接口声明写在脚本顶部，
+    // `run_declarative` 要拿到脚本才知道该发几个请求。
     let script = if source.extractor.trim().is_empty() {
         scripts::default_script(&source.preset, source).unwrap_or_default()
     } else {
         source.extractor.clone()
+    };
+    // 站点已由 preset 决定（StepFun 拆成国内 / 国际两个 preset）。
+    // 这里**只读**、不写回 `source.international`：`query` 拿的是不可变引用，
+    // 且那个字段现在只是 preset 的派生缓存（设置页 `applyPreset` 已同步），
+    // 唯一真相源是 preset。适配器内部按需反推即可。
+    let step_site = adapters::is_step_preset(&source.preset).then(|| adapters::step_international(&source.preset));
+    let (mut snapshot, raw) = match source.preset.as_str() {
+        adapters::PRESET_ZHIPU => adapters::query_zhipu(source, &credential).await?,
+        adapters::PRESET_MINIMAX => adapters::query_minimax(source, &credential, &profile, app).await?,
+        // 国内 / 国际两站走同一个适配器，站点由 preset 反推（见上）
+        p if adapters::is_step_preset(p) => {
+            step::query_step(source, &credential, &profile, app, step_site.unwrap_or(false)).await?
+        }
+        _ => {
+            let spec = adapters::resolve_request(source);
+            run_declarative(source, &spec, &credential, &script).await?
+        }
     };
     if !script.trim().is_empty() {
         match script::run_extractor(&script, &raw) {
@@ -660,13 +872,8 @@ fn default_base_url(source: &QuotaSource) -> &'static str {
                 "https://api.minimaxi.com"
             }
         }
-        adapters::PRESET_STEP => {
-            if source.international {
-                "https://api.stepfun.ai"
-            } else {
-                "https://api.stepfun.com"
-            }
-        }
+        adapters::PRESET_STEP => "https://api.stepfun.com",
+        adapters::PRESET_STEP_INTL => "https://api.stepfun.ai",
         _ => "",
     }
 }
@@ -710,6 +917,12 @@ fn load_sources(app: &tauri::AppHandle) -> Result<Vec<QuotaSource>, String> {
     if sources.is_empty() && migrate_legacy_zhipu_key(app) {
         sources.push(legacy_zhipu_source());
     }
+    // StepFun 国内 / 国际拆成两个 preset：老配置用 `international` 开关表达站点，
+    // 读入时改写成对应 preset（幂等，落盘一次后不再触发）。
+    // 漏了这一步，存量国际站用户升级后会掉回国内模板、查不到数据。
+    if migrate_step_presets(&mut sources) {
+        save_sources(app, &sources)?;
+    }
     // 分配账号档案（存量配置没有这个字段）：算完**立刻落盘**，
     // 让「哪个供应商用哪把会话」成为稳定事实——否则用户改一次配置
     // （设置页保存会把源挪到列表末尾）就可能让存量登录态易主。
@@ -724,6 +937,25 @@ fn load_sources(app: &tauri::AppHandle) -> Result<Vec<QuotaSource>, String> {
         save_sources(app, &sources)?;
     }
     Ok(sources)
+}
+
+/// StepFun 老配置（`preset: "step-plan"` + `international` 开关）→ 新 preset。
+///
+/// 返回是否有源被改写（调用方据此决定要不要落盘）。
+///
+/// 幂等：`step-plan-intl` 不在匹配条件里，迁过一次再读不会再次改写。
+/// `international` 字段**保留原值**：它现在是 preset 的派生缓存（`query` 会按
+/// preset 覆写），但删字段会让老配置文件读不进来（serde 默认忽略未知字段，
+/// 删的是 Rust 侧定义，读老文件仍安全；留着则是为了设置页旧代码不断）。
+fn migrate_step_presets(sources: &mut [QuotaSource]) -> bool {
+    let mut changed = false;
+    for source in sources.iter_mut() {
+        if source.preset == adapters::PRESET_STEP && source.international {
+            source.preset = adapters::PRESET_STEP_INTL.to_string();
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// 老 `request`（字段映射）→ `extractor`（提取脚本）。
@@ -951,6 +1183,7 @@ pub async fn quota_refresh_all(app: tauri::AppHandle) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn metric_spec(key: &str, remaining_paths: &[&str], used_percent_paths: &[&str]) -> MetricSpec {
         let to_spec = |paths: &[&str]| PathSpec {
@@ -1317,5 +1550,402 @@ mod tests {
         assert_eq!(resolve_profile_at(&path, "minimax"), "minimax");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /* ---------- 脚本顶部 @quota-requests 声明块 ---------- */
+
+    /// 声明块解析：两行 JSON → 两个请求；块在第一个非 `//` 行结束。
+    #[test]
+    fn declared_requests_parse_two_lines_and_stop_at_code() {
+        let script = r#"// 说明
+// @quota-requests
+// {"name":"balance","method":"GET","url":"{{baseUrl}}/a","timeoutSec":10}
+// {"name":"usage","method":"POST","url":"{{baseUrl}}/b","timeoutSec":10}
+
+function extract(response) { return { metrics: [] } }
+"#;
+        let requests = parse_declared_requests(script).expect("两块应能解析");
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].name, "balance");
+        assert_eq!(requests[1].method, "POST");
+        assert_eq!(requests[1].timeout_sec, 10);
+    }
+
+    /// 没有声明块 = 空清单（调用方据此回落单请求老路径）。
+    #[test]
+    fn declared_requests_absent_yields_empty() {
+        assert!(parse_declared_requests("function extract(r) { return { metrics: [] } }")
+            .unwrap()
+            .is_empty());
+    }
+
+    /// 坏 JSON 报第几行：声明块在脚本最顶部，不带行号用户得逐行对。
+    #[test]
+    fn declared_requests_bad_json_reports_line() {
+        let script = "// @quota-requests\n// {not json}\n";
+        let error = parse_declared_requests(script).expect_err("坏 JSON 必须报错");
+        assert!(error.contains('2'), "要带行号：{error}");
+        assert!(error.contains("JSON"), "{error}");
+    }
+
+    /// name 缺失 / 重复 / 撞保留键都要说清是哪个名字。
+    #[test]
+    fn declared_requests_reject_bad_names() {
+        let missing = parse_declared_requests("// @quota-requests\n// {\"url\":\"/a\"}\n").expect_err("缺 name");
+        assert!(missing.contains("name"), "{missing}");
+
+        let dup = parse_declared_requests(
+            "// @quota-requests\n// {\"name\":\"a\",\"url\":\"/a\"}\n// {\"name\":\"a\",\"url\":\"/b\"}\n",
+        )
+        .expect_err("重名");
+        assert!(dup.contains('3') && dup.contains("重复"), "{dup}");
+
+        let reserved = parse_declared_requests(
+            "// @quota-requests\n// {\"name\":\"$errors\",\"url\":\"/a\"}\n",
+        )
+        .expect_err("保留键");
+        assert!(reserved.contains("$errors") && reserved.contains("保留"), "{reserved}");
+
+        let no_url = parse_declared_requests("// @quota-requests\n// {\"name\":\"a\"}\n").expect_err("缺 url");
+        assert!(no_url.contains("url"), "{no_url}");
+    }
+
+    /// `{{token}}` 与 `{{apiKey}}` 同值：登录态接口与 Key 接口写不同占位符，
+    /// 但读的是同一份凭据（resolve_credential 已按模式取好）。
+    #[test]
+    fn token_placeholder_renders_same_credential() {
+        let source = QuotaSource::default();
+        let header = render_template("Authorization: Bearer {{token}}", &source, "sk-secret");
+        assert_eq!(header, "Authorization: Bearer sk-secret");
+        let key = render_template("X-Api-Key: {{apiKey}}", &source, "sk-secret");
+        assert_eq!(key, "X-Api-Key: sk-secret");
+    }
+
+    /// 凭据（含 {{token}}）不许进 URL：错误信息与日志都会带完整 URL。
+    #[tokio::test]
+    async fn url_template_refuses_credentials() {
+        let source = QuotaSource::default();
+        for placeholder in ["{{apiKey}}", "{{token}}"] {
+            let request = DeclaredRequest {
+                name: "balance".into(),
+                url: format!("https://x.test/api?key={placeholder}"),
+                ..Default::default()
+            };
+            let error = fetch_one(&source, &request, "sk-secret")
+                .await
+                .expect_err("凭据进 URL 必须被拒");
+            assert!(error.contains("接口「balance」"), "要带上是哪个接口：{error}");
+            assert!(error.contains(placeholder), "{error}");
+        }
+    }
+
+    /// 空 URL / 坏方法都在发请求前被拒（省一次必然失败的连接）。
+    #[tokio::test]
+    async fn fetch_one_rejects_empty_url_and_bad_method() {
+        let source = QuotaSource::default();
+        let empty = DeclaredRequest {
+            name: "balance".into(),
+            url: "  ".into(),
+            ..Default::default()
+        };
+        let error = fetch_one(&source, &empty, "k").await.expect_err("空 URL");
+        assert!(error.contains("未配置查询地址"), "{error}");
+
+        let bad = DeclaredRequest {
+            name: "usage".into(),
+            url: "https://x.test/api".into(),
+            method: "DELETE".into(),
+            ..Default::default()
+        };
+        let error = fetch_one(&source, &bad, "k").await.expect_err("坏方法");
+        assert!(error.contains("DELETE"), "{error}");
+    }
+
+    /// `{{baseUrl}}` 尾斜杠要去掉：拼 `/api` 时留尾斜杠会出 `//api`。
+    #[test]
+    fn url_template_strips_trailing_slash_of_base_url() {
+        let mut source = QuotaSource::default();
+        source.base_url = "https://relay.example.com/".into();
+        let rendered = render_url_template("{{baseUrl}}/api/user/self", &source);
+        assert_eq!(rendered, "https://relay.example.com/api/user/self");
+    }
+
+    /* ---------- 多接口合并（真实 HTTP） ---------- */
+
+    /// 按路径回不同 JSON 的最小服务：`/a` 与 `//b` 各回一份，别的路径 404。
+    /// 只服务单个连接（Connection: close），两个请求各起一次。
+    async fn spawn_router() -> String {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 2048];
+                    let read = stream.read(&mut buffer).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                    let path = request
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    let (status, body) = match path.as_str() {
+                        "/a" => ("200 OK", r#"{"quota":500000}"#),
+                        "/b" => ("200 OK", r#"{"used_rate":42}"#),
+                        _ => ("404 Not Found", r#"{"error":"nope"}"#),
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://127.0.0.1:{}", addr.port())
+    }
+
+    fn declared_two(source_url: &str, second_url: &str) -> Vec<DeclaredRequest> {
+        serde_json::from_str::<Vec<DeclaredRequest>>(&format!(
+            r#"[{{"name":"balance","url":"{source_url}","timeoutSec":5}},
+                {{"name":"usage","url":"{second_url}","timeoutSec":5}}]"#
+        ))
+        .unwrap()
+    }
+
+    /// 两个接口都成功：响应按 name 合并，没有 `$errors` 键。
+    #[tokio::test]
+    async fn multi_request_merges_by_name_without_errors_key() {
+        let base = spawn_router().await;
+        let source = QuotaSource::default();
+        let requests = declared_two(&format!("{base}/a"), &format!("{base}/b"));
+        let mut handles = Vec::new();
+        for request in &requests {
+            handles.push(fetch_one(&source, request, ""));
+        }
+        let results = futures_util::future::join_all(handles).await;
+
+        let mut merged = serde_json::Map::new();
+        for (request, result) in requests.iter().zip(results) {
+            merged.insert(request.name.clone(), result.expect("两个接口都应成功"));
+        }
+        let value = Value::Object(merged);
+        assert_eq!(value["balance"]["quota"], 500000);
+        assert_eq!(value["usage"]["used_rate"], 42);
+        assert!(value.get(ERRORS_KEY).is_none(), "全成功时不该有 $errors");
+    }
+
+    /// 一个失败：成功的照常进合并对象，失败的进 `$errors`（脚本可分流）。
+    #[tokio::test]
+    async fn multi_request_partial_failure_lands_in_errors_key() {
+        let base = spawn_router().await;
+        let source = QuotaSource::default();
+        let requests = declared_two(&format!("{base}/a"), &format!("{base}/missing"));
+        let mut handles = Vec::new();
+        for request in &requests {
+            handles.push(fetch_one(&source, request, ""));
+        }
+        let results = futures_util::future::join_all(handles).await;
+
+        let mut merged = serde_json::Map::new();
+        let mut errors = serde_json::Map::new();
+        for (request, result) in requests.iter().zip(results) {
+            match result {
+                Ok(value) => {
+                    merged.insert(request.name.clone(), value);
+                }
+                Err(error) => {
+                    errors.insert(request.name.clone(), Value::String(error));
+                }
+            }
+        }
+        merged.insert(ERRORS_KEY.to_string(), Value::Object(errors));
+        let value = Value::Object(merged);
+        assert_eq!(value["balance"]["quota"], 500000, "成功的接口要保留");
+        assert_eq!(value[ERRORS_KEY]["usage"], "配额接口返回 HTTP 404 Not Found");
+    }
+
+    /// 凭据只进请求头：`Authorization` 显式写了就不再自动注入，
+    /// 且 {{token}} 在头里被渲染成真值。
+    #[tokio::test]
+    async fn credential_renders_only_into_headers() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buffer = [0u8; 2048];
+                let read = stream.read(&mut buffer).await.unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buffer[..read]).to_string());
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .await;
+            }
+        });
+        let source = QuotaSource::default();
+        let request = DeclaredRequest {
+            name: "balance".into(),
+            url: format!("http://127.0.0.1:{}/a", addr.port()),
+            headers: [("Authorization".to_string(), "Bearer {{token}}".to_string())]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        fetch_one(&source, &request, "sk-secret").await.expect("应成功");
+        let seen = rx.await.expect("服务端应收到请求");
+        // 头名由 reqwest 归一成小写，凭据值必须原样出现在头里
+        assert!(
+            seen.to_ascii_lowercase().contains("authorization: bearer sk-secret"),
+            "{seen}"
+        );
+        assert!(!seen.contains("sk-secret/"), "凭据不能出现在请求行：{seen}");
+    }
+
+    /* ---------- StepFun 国内 / 国际拆 preset ---------- */
+
+    /// 站点只由 preset 决定：两个 preset 各自反推，且互不串。
+    #[test]
+    fn step_preset_drives_the_site() {
+        assert!(!adapters::step_international(adapters::PRESET_STEP));
+        assert!(adapters::step_international(adapters::PRESET_STEP_INTL));
+        assert!(adapters::is_step_preset(adapters::PRESET_STEP));
+        assert!(adapters::is_step_preset(adapters::PRESET_STEP_INTL));
+        assert!(!adapters::is_step_preset(adapters::PRESET_ZHIPU));
+        assert!(!adapters::is_step_preset("generic-http"));
+    }
+
+    /// 两站默认域名按 preset 给：迁错了 preset 就会打错站、查不到数据。
+    #[test]
+    fn default_base_url_follows_step_preset() {
+        let cn = QuotaSource {
+            preset: adapters::PRESET_STEP.into(),
+            ..Default::default()
+        };
+        let intl = QuotaSource {
+            preset: adapters::PRESET_STEP_INTL.into(),
+            ..Default::default()
+        };
+        assert_eq!(default_base_url(&cn), "https://api.stepfun.com");
+        assert_eq!(default_base_url(&intl), "https://api.stepfun.ai");
+    }
+
+    /// 两站是**两条独立的线**（登录态不互通）：内置档案映射两个 preset 都认，
+    /// 但分配时按「第一个源拿内置档案，后续源退回自己的 id」——与智谱两个账号
+    /// 同规则。共用一把会让其中一站读到另一站的账号。
+    #[test]
+    fn step_sites_keep_independent_profiles() {
+        assert_eq!(
+            builtin_account_profile(adapters::PRESET_STEP),
+            Some(crate::auth_capture::STEP_PROFILE_ID)
+        );
+        assert_eq!(
+            builtin_account_profile(adapters::PRESET_STEP_INTL),
+            Some(crate::auth_capture::STEP_PROFILE_ID),
+            "两站都用内置档案 id，但分配时各自独立"
+        );
+        assert_eq!(
+            capture_template_profile(adapters::PRESET_STEP),
+            capture_template_profile(adapters::PRESET_STEP_INTL),
+            "登录页模板也共用"
+        );
+
+        let mut sources = vec![
+            QuotaSource {
+                provider_id: "step-cn".into(),
+                preset: adapters::PRESET_STEP.into(),
+                ..Default::default()
+            },
+            QuotaSource {
+                provider_id: "step-intl".into(),
+                preset: adapters::PRESET_STEP_INTL.into(),
+                ..Default::default()
+            },
+        ];
+        assert!(assign_account_profiles(&mut sources), "两条都应被分配");
+        assert_eq!(
+            sources[0].account_profile,
+            crate::auth_capture::STEP_PROFILE_ID,
+            "第一个源拿内置档案"
+        );
+        assert_eq!(
+            sources[1].account_profile, "step-intl",
+            "第二个源退回自己的 id：两站登录态不互通，不能共用"
+        );
+    }
+
+    /// 跨线仍互斥：智谱之后再加 StepFun，StepFun 不能蹭 zcode 那把会话。
+    #[test]
+    fn cross_line_profiles_stay_exclusive() {
+        let mut sources = vec![
+            QuotaSource {
+                provider_id: "zhipu".into(),
+                preset: adapters::PRESET_ZHIPU.into(),
+                ..Default::default()
+            },
+            QuotaSource {
+                provider_id: "step".into(),
+                preset: adapters::PRESET_STEP.into(),
+                ..Default::default()
+            },
+        ];
+        assign_account_profiles(&mut sources);
+        assert_eq!(sources[0].account_profile, "zcode");
+        assert_eq!(
+            sources[1].account_profile,
+            crate::auth_capture::STEP_PROFILE_ID,
+            "跨线不能共用：StepFun 拿自己的内置档案，不蹭 zcode 那把"
+        );
+    }
+
+    /// 存量国际站配置迁成 `step-plan-intl`；迁过再读不变（幂等）。
+    #[test]
+    fn legacy_step_international_migrates_to_its_own_preset() {
+        let mut sources = vec![QuotaSource {
+            provider_id: "step".into(),
+            preset: adapters::PRESET_STEP.into(),
+            international: true,
+            ..Default::default()
+        }];
+        assert!(migrate_step_presets(&mut sources), "国际站老配置应被改写");
+        assert_eq!(sources[0].preset, adapters::PRESET_STEP_INTL);
+
+        // 幂等：再跑一次不改写
+        assert!(!migrate_step_presets(&mut sources));
+        assert_eq!(sources[0].preset, adapters::PRESET_STEP_INTL);
+
+        // 国内站老配置不动
+        let mut cn = vec![QuotaSource {
+            provider_id: "step".into(),
+            preset: adapters::PRESET_STEP.into(),
+            international: false,
+            ..Default::default()
+        }];
+        assert!(!migrate_step_presets(&mut cn));
+        assert_eq!(cn[0].preset, adapters::PRESET_STEP);
+    }
+
+    /// 两份默认脚本：地址各写各自站点，提取逻辑完全一致。
+    #[test]
+    fn step_default_scripts_differ_only_by_site_address() {
+        let cn = crate::quota::scripts::default_script(adapters::PRESET_STEP, &QuotaSource::default())
+            .expect("国内站应能生成");
+        let intl = crate::quota::scripts::default_script(adapters::PRESET_STEP_INTL, &QuotaSource::default())
+            .expect("国际站应能生成");
+        assert!(cn.contains("api.stepfun.com"), "国内站脚本要写国内域名：{cn}");
+        assert!(!cn.contains("api.stepfun.ai"), "国内站脚本不该出现国际域名");
+        assert!(intl.contains("api.stepfun.ai"), "国际站脚本要写国际域名");
+        assert!(!intl.contains("api.stepfun.com"), "国际站脚本不该出现国内域名");
+        assert!(cn.contains("国内站") && intl.contains("国际站"), "头部要说明站点");
+        // 提取逻辑一致：去掉头部注释后两份脚本应完全相同
+        let body = |script: &str| script.split("function extract").nth(1).unwrap_or("").to_string();
+        assert_eq!(body(&cn), body(&intl), "两站提取逻辑必须一致");
+        // 两份都要真能跑
+        crate::quota::script::run_extractor(&cn, &serde_json::json!({})).expect("国内站脚本应能跑");
+        crate::quota::script::run_extractor(&intl, &serde_json::json!({})).expect("国际站脚本应能跑");
     }
 }

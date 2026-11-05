@@ -21,10 +21,32 @@ pub const PRESET_ZHIPU: &str = "zhipu-coding-plan";
 pub const PRESET_MINIMAX: &str = "minimax-coding-plan";
 /// 阶跃星辰 StepFun（控制台登录态查 Step Plan 订阅额度 + API Key 查账户余额）
 pub const PRESET_STEP: &str = "step-plan";
+/// StepFun 国际站（api.stepfun.ai）：与 [`PRESET_STEP`] 是同一套适配器，
+/// 只有站点域名与 appid 不同。
+///
+/// **为什么拆成两个 preset 而不是留一个 `international` 开关**：一个源只能有
+/// 一条配置（`sources` 按 providerId 索引），而国内站与国际站要的域名、appid、
+/// 控制台域名全都不同；更关键的是默认提取脚本要按站点写死真实接口地址
+/// （用户看得见也能改），脚本是**单字段**，一个开关切不出两份脚本。
+/// 两站仍共用同一把登录会话（见 `builtin_account_profile`）。
+pub const PRESET_STEP_INTL: &str = "step-plan-intl";
 /// New API / one-api 中转站：预填的声明式请求
 pub const PRESET_NEWAPI: &str = "newapi-balance";
 /// 完全自定义的声明式请求
 pub const PRESET_GENERIC: &str = "generic-http";
+
+/// 是不是 StepFun 两个站点 preset 之一（国内 / 国际）。
+///
+/// 分发、档案映射、站点反推都要同时认这两个值，各写一遍 `==` 判断必然漏。
+pub fn is_step_preset(preset: &str) -> bool {
+    preset == PRESET_STEP || preset == PRESET_STEP_INTL
+}
+
+/// StepFun preset → 是否国际站。站点**只由 preset 决定**，不再读
+/// `source.international`——那个字段现在是 preset 的派生缓存（见 `query`）。
+pub fn step_international(preset: &str) -> bool {
+    preset == PRESET_STEP_INTL
+}
 
 /// 解析查询请求：预置模板填好一份，自定义原样透传。
 pub fn resolve_request(source: &QuotaSource) -> HttpRequestSpec {

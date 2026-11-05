@@ -7,7 +7,7 @@
  * 而异常被全局 errorHandler 吞掉只落 app.log——界面上就是「点了配额按钮没反应」。
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { enableAutoUnmount, mount, type VueWrapper } from '@vue/test-utils'
+import { enableAutoUnmount, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { reactive } from 'vue'
 import ElementPlus from 'element-plus'
 import { setupMyUII18n } from 'myui'
@@ -39,9 +39,20 @@ vi.mock('@/components/MyUI', async (importOriginal) => {
 // quotaDefaultScript 在测试环境没有 Rust 可调，返回一段固定脚本。
 // 返回**同一段**：切换模板的断言靠「preset 变了但脚本内容仍可比对」，
 // 各模板不同内容由 Rust 单测覆盖（scripts.rs 的 fixture 等价测试）。
+//
+// 例外：StepFun 国内 / 国际是**两个模板**、两份默认脚本（各写自己站点的接口
+// 地址），这里按 preset 返回不同内容，才能断言「点国际站就出国际站脚本」。
 vi.mock('@/api/omp/commands', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/omp/commands')>()
-  return { ...actual, quotaDefaultScript: () => Promise.resolve(fakeScript) }
+  return {
+    ...actual,
+    quotaDefaultScript: (preset: string) =>
+      Promise.resolve(
+        preset === 'step-plan-intl'
+          ? 'function extract(response) { return { metrics: [] } } // FAKE-INTL'
+          : fakeScript,
+      ),
+  }
 })
 
 setupMyUII18n(i18n)
@@ -121,8 +132,8 @@ describe('配额查询对话框草稿拷贝', () => {
   })
 })
 
-describe('StepFun 查询模板（step-plan）', () => {
-  it('双通道凭据项与站点开关可见；脚本编辑器在场（形状由 Rust 适配器固定，但脚本可见可改）', async () => {
+describe('StepFun 查询模板（step-plan / step-plan-intl）', () => {
+  it('双通道凭据项可见；站点由模板决定（不再有「国际站」开关）；脚本编辑器在场', async () => {
     const source = blankQuotaSource('stepfun', 'StepFun')
     source.enabled = true
     source.preset = 'step-plan'
@@ -131,8 +142,11 @@ describe('StepFun 查询模板（step-plan）', () => {
 
     // 「两者都要」是 StepFun 独有的第三通道选项，别家不显示
     expect(text).toContain('两者都要（登录态 + API Key）')
-    // 国际站开关走 StepFun 自己的域名文案
-    expect(text).toContain('国际站（api.stepfun.ai）')
+    // 国内 / 国际是**两个模板**，各占一个 chip
+    expect(text).toContain('StepFun 阶跃星辰（国内站）')
+    expect(text).toContain('StepFun 阶跃星辰（国际站）')
+    // 站点不再用开关表达：StepFun 模板下不应出现国际站复选框文案
+    expect(text).not.toContain('国际站（api.stepfun.ai）')
     // 提取脚本编辑器对适配器模板也显示
     expect(text).toContain('提取脚本')
   })
@@ -145,7 +159,7 @@ describe('StepFun 查询模板（step-plan）', () => {
 
     // 对话框 teleport 到 body，按钮不在 wrapper 子树里，从 document 取
     const chip = [...document.body.querySelectorAll<HTMLElement>('button')].find((button) =>
-      button.textContent?.includes('StepFun Step Plan'),
+      button.textContent?.includes('StepFun 阶跃星辰（国内站）'),
     )
     expect(chip).toBeTruthy()
     chip!.click()
@@ -153,6 +167,56 @@ describe('StepFun 查询模板（step-plan）', () => {
 
     expect(vm.draft.preset).toBe('step-plan')
     expect(vm.draft.credential).toBe('both')
+    // 站点由模板决定：international 只是它的派生缓存
+    expect(vm.draft.international).toBe(false)
+  })
+
+  it('切到国际站模板时 international 跟着翻转', async () => {
+    const source = blankQuotaSource('stepfun', 'StepFun')
+    source.enabled = true
+    const wrapper = await mountDialog(source)
+    const vm = wrapper.vm as unknown as { draft: QuotaSource }
+
+    const chip = [...document.body.querySelectorAll<HTMLElement>('button')].find((button) =>
+      button.textContent?.includes('StepFun 阶跃星辰（国际站）'),
+    )
+    expect(chip).toBeTruthy()
+    chip!.click()
+    await wrapper.vm.$nextTick()
+
+    expect(vm.draft.preset).toBe('step-plan-intl')
+    expect(vm.draft.international).toBe(true)
+    expect(vm.draft.credential).toBe('both')
+  })
+
+  it('点国际站模板就出国际站那份脚本（各站一份，互不覆盖）', async () => {
+    const source = blankQuotaSource('stepfun', 'StepFun')
+    source.enabled = true
+    source.preset = 'step-plan'
+    const wrapper = await mountDialog(source)
+    const vm = wrapper.vm as unknown as { draft: QuotaSource }
+
+    // 国内站脚本先落进草稿
+    await flushPromises()
+    expect(vm.draft.extractor).toContain('FAKE-DEFAULT')
+    expect(vm.draft.extractor).not.toContain('FAKE-INTL')
+
+    const intlChip = [...document.body.querySelectorAll<HTMLElement>('button')].find((button) =>
+      button.textContent?.includes('StepFun 阶跃星辰（国际站）'),
+    )
+    intlChip!.click()
+    await flushPromises()
+
+    // 切到国际站 → 草稿换成国际站那份脚本
+    expect(vm.draft.extractor).toContain('FAKE-INTL')
+
+    // 切回国内站 → 又换回国内站那份（两份各自独立，不残留）
+    const cnChip = [...document.body.querySelectorAll<HTMLElement>('button')].find((button) =>
+      button.textContent?.includes('StepFun 阶跃星辰（国内站）'),
+    )
+    cnChip!.click()
+    await flushPromises()
+    expect(vm.draft.extractor).toContain('FAKE-DEFAULT')
   })
 })
 

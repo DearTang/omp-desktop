@@ -256,24 +256,35 @@ onBeforeUnmount(() => {
   color: var(--text-tertiary);
 }
 
-/* 正文与行号槽共用一个滚动条高度的容器：textarea 自己滚，
-   高亮层与行号槽跟走，三层字号行高 padding 必须完全一致 */
+/* 高度落在外壳上而不是正文叠层：行号槽的内容是「全部行号」，让它按内容
+   撑高时编辑器会跟着脚本行数一起长（51 行的脚本实测 996px），行号还会
+   伸出代码视口、与滚动的正文彻底对不上。固定外壳高度后，行号槽与正文
+   同高，槽内只靠 scrollTop 跟随（见 onScroll）。 */
 .qe-body {
   display: flex;
+  height: 220px;
+  max-height: 46vh;
   overflow: hidden;
   border: 1px solid var(--border-subtle);
   border-radius: $radius-sm;
-  background: var(--bg-inset);
+  /* 代码区比卡片底再沉一档：--bg-inset 这个 token 全仓未定义，
+     声明出来是透明的，深色主题下 github-dark 的浅色 token 直接压在
+     卡片底色上，代码发灰（实测 background 为 rgba(0,0,0,0)）。
+     改取已存在的层级 token：暗色 base 比 surface 深、浅色比纯白卡片暗。 */
+  background: var(--bg-base);
 }
 
 .qe-gutter {
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
+  /* 与外壳等高：超出部分被 overflow:hidden 裁掉，只靠 scrollTop 跟正文滚 */
+  height: 100%;
   padding: $space-2 $space-1 $space-2 $space-2;
   overflow: hidden;
   border-right: 1px solid var(--border-subtle);
-  background: var(--bg-subtle);
+  /* --bg-subtle 同样是全仓未定义的 token（此前为透明） */
+  background: var(--bg-elevated);
   font-family: var(--font-mono, monospace);
   font-size: $fs-xs;
   line-height: 1.6;
@@ -298,8 +309,7 @@ onBeforeUnmount(() => {
   position: relative;
   flex: 1;
   min-width: 0;
-  height: 220px;
-  max-height: 46vh;
+  height: 100%;
 }
 
 /* 两层共用的度量：任何一处改了这三项，两层就会错行 */
@@ -323,6 +333,13 @@ onBeforeUnmount(() => {
   background: transparent;
   color: var(--text-primary);
   pointer-events: none;
+
+  /* 底层不画滚动条：两层盒子完全重合，`overflow: auto` 会让 pre 与 textarea
+     各画一条滚动条、叠在同一处（用户看到的是一条更粗的灰条），而 pre 那条
+     永远滚不动（pointer-events: none）——它只能靠 JS 同步 scrollTop/Left。
+     改 hidden 后 JS 仍可设置 scrollTop/Left（内容溢出即可），滚动条只留
+     textarea 那一条，用户滚的正是它。 */
+  overflow: hidden;
 
   /* hljs github-dark 主题给 .hljs 设了自己的背景与 padding，
      这里压回透明，让编辑器底色统一走 --bg-inset */

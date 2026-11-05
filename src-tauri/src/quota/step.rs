@@ -71,8 +71,8 @@ struct StepEndpoints {
     appid: &'static str,
 }
 
-fn endpoints(source: &QuotaSource) -> StepEndpoints {
-    let (console, api, passport, appid) = if source.international {
+fn endpoints(source: &QuotaSource, international: bool) -> StepEndpoints {
+    let (console, api, passport, appid) = if international {
         (INTL_CONSOLE, INTL_API, INTL_PASSPORT, INTL_APPID)
     } else {
         (CN_CONSOLE, CN_API, CN_PASSPORT, CN_APPID)
@@ -301,9 +301,10 @@ pub async fn query_step(
     credential: &str,
     profile: &str,
     app: Option<&tauri::AppHandle>,
+    international: bool,
 ) -> Result<(QuotaSnapshot, Value), String> {
     let mut snapshot = QuotaSnapshot::new(&source.provider_id, &source.provider_name);
-    let endpoints = endpoints(source);
+    let endpoints = endpoints(source, international);
     snapshot.base_url = endpoints.api.clone();
 
     let want_console = matches!(source.credential.as_str(), "accountToken" | "both");
@@ -928,43 +929,38 @@ mod tests {
         assert!(unknown.contains("something new"), "{unknown}");
     }
 
-    /// 站点半错状态：源里 baseUrl 填了国内 API 域名却开着「国际站」开关时，
+    /// 站点由 preset 决定，`base_url` 只覆盖 API 域名（控制台域名跟着它走）。
+    ///
+    /// 覆盖「半错状态」：源里 baseUrl 填了国内 API 域名却选国际 preset 时，
     /// 控制台域名必须跟着 API 域名走，否则登录态与余额一个都查不到。
     #[test]
     fn console_domain_follows_the_api_host_when_they_disagree() {
-        // 国内 API + 国际开关（用户实测配置）：控制台回落国内站
+        // 国内 preset + 国际 baseUrl（用户实测配置）：控制台回落国内站
         let source = QuotaSource {
             base_url: "https://api.stepfun.com/".into(),
-            international: true,
             ..QuotaSource::default()
         };
-        assert_eq!(endpoints(&source).console, CN_CONSOLE);
-        assert_eq!(endpoints(&source).api, "https://api.stepfun.com");
+        assert_eq!(endpoints(&source, false).console, CN_CONSOLE);
+        assert_eq!(endpoints(&source, false).api, "https://api.stepfun.com");
 
-        // 国际 API + 国内开关：同理反过来
+        // 国际 preset + 国内 baseUrl：同理反过来
         let source = QuotaSource {
             base_url: "https://api.stepfun.ai".into(),
-            international: false,
             ..QuotaSource::default()
         };
-        assert_eq!(endpoints(&source).console, INTL_CONSOLE);
-        assert_eq!(endpoints(&source).api, "https://api.stepfun.ai");
+        assert_eq!(endpoints(&source, true).console, INTL_CONSOLE);
+        assert_eq!(endpoints(&source, true).api, "https://api.stepfun.ai");
 
-        // baseUrl 为空：开关是唯一的站点表态，原样沿用
-        let source = QuotaSource {
-            international: true,
-            ..QuotaSource::default()
-        };
-        assert_eq!(endpoints(&source).console, INTL_CONSOLE);
+        // baseUrl 为空：preset 是唯一的站点表态，原样沿用
+        assert_eq!(endpoints(&QuotaSource::default(), true).console, INTL_CONSOLE);
 
-        // 自建网关 / 中转：认不出域名，沿用开关选定站点（不猜）
+        // 自建网关 / 中转：认不出域名，沿用 preset 选定站点（不猜）
         let source = QuotaSource {
             base_url: "https://relay.example.com/v1".into(),
-            international: false,
             ..QuotaSource::default()
         };
-        assert_eq!(endpoints(&source).console, CN_CONSOLE);
-        assert_eq!(endpoints(&source).api, "https://relay.example.com/v1");
+        assert_eq!(endpoints(&source, false).console, CN_CONSOLE);
+        assert_eq!(endpoints(&source, false).api, "https://relay.example.com/v1");
     }
 
     /// 域名判定要认端口 / 路径 / 用户信息段，大小写不敏感：
@@ -995,38 +991,28 @@ mod tests {
     #[test]
     fn appid_is_bound_to_the_site_not_a_global_constant() {
         assert_ne!(CN_APPID, INTL_APPID, "两个站的 appid 必须不同");
-        // 国内默认（开关关 + baseUrl 空）走 10300
-        let cn = QuotaSource::default();
-        assert_eq!(endpoints(&cn).appid, "10300");
-        // 国际默认走 20700
-        let intl = QuotaSource {
-            international: true,
-            ..QuotaSource::default()
-        };
-        assert_eq!(endpoints(&intl).appid, "20700");
+        // 国内 preset（默认）走 10300
+        assert_eq!(endpoints(&QuotaSource::default(), false).appid, "10300");
+        // 国际 preset 走 20700
+        assert_eq!(endpoints(&QuotaSource::default(), true).appid, "20700");
     }
 
     /// 续期请求打**同站**的账号中心：站点由 API 域名定夺（半错配置也要对齐），
     /// 否则拿国内会话打国际账号中心，续出来的 token 不属于这个站的会话。
     #[test]
     fn passport_domain_follows_the_site() {
-        let cn = QuotaSource::default();
-        assert_eq!(endpoints(&cn).passport, CN_PASSPORT);
+        // 国内 preset：账号中心走国内站
+        assert_eq!(endpoints(&QuotaSource::default(), false).passport, CN_PASSPORT);
+        // 国际 preset：账号中心走国际站
+        assert_eq!(endpoints(&QuotaSource::default(), true).passport, INTL_PASSPORT);
 
-        let intl = QuotaSource {
-            international: true,
-            ..QuotaSource::default()
-        };
-        assert_eq!(endpoints(&intl).passport, INTL_PASSPORT);
-
-        // 半错状态：国际开关 + 国内 API 域名 → 控制台、账号中心都跟国内走
+        // 半错状态：国际 preset + 国内 API 域名 → 控制台、账号中心都跟国内走
         let mixed = QuotaSource {
-            international: true,
             base_url: "https://api.stepfun.com/".into(),
             ..QuotaSource::default()
         };
-        assert_eq!(endpoints(&mixed).passport, CN_PASSPORT);
-        assert_eq!(endpoints(&mixed).console, CN_CONSOLE);
+        assert_eq!(endpoints(&mixed, true).passport, CN_PASSPORT);
+        assert_eq!(endpoints(&mixed, true).console, CN_CONSOLE);
     }
 
     /// 续期判据：会话段 `exp` 落在余量窗口内就该续。

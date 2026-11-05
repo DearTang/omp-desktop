@@ -278,6 +278,56 @@ describe('自动重试退避：状态标记与终态文案', () => {
   it('默认不处于重试态', () => {
     expect(createTranscriptState().status.retrying).toBe(false)
   })
+
+  /**
+   * 重试 saga 的三元组：退避结束后界面还要靠它显示「正在重试（第 a/b 次），
+   * 已等待 N 秒」。此前 agent_start 把 retrying/retryDeadline 一并清掉，
+   * 于是「说好 1 秒后重试」之后整个等待期界面空白（用户报障）。
+   */
+  it('auto_retry_start 记录 saga 三元组，agent_start 只清退避不清 saga', () => {
+    const state = createTranscriptState()
+    applyFrame(state, frame('auto_retry_start', { attempt: 2, maxAttempts: 10, delayMs: 1000 }))
+    expect(state.status.retryAttempt).toBe(2)
+    expect(state.status.retryMaxAttempts).toBe(10)
+    expect(state.status.retryStartedAt).toBeGreaterThan(0)
+    expect(state.status.retryProduced).toBe(false)
+
+    // 退避到点 → 重试回合开跑：退避窗口收掉，saga 仍在
+    applyFrame(state, frame('agent_start', { reason: 'automatic-retry' }))
+    expect(state.status.retrying).toBe(false)
+    expect(state.status.retryDeadline).toBe(0)
+    expect(state.status.retryStartedAt).toBeGreaterThan(0)
+
+    // 同一 saga 的下一轮退避不重置起始时刻（否则「已等待 N 秒」每轮归零）
+    const startedAt = state.status.retryStartedAt
+    applyFrame(state, frame('auto_retry_start', { attempt: 3, maxAttempts: 10, delayMs: 1000 }))
+    expect(state.status.retryStartedAt).toBe(startedAt)
+    expect(state.status.retryAttempt).toBe(3)
+  })
+
+  it('auto_retry_end 与终结 agent_end 都收掉整套 saga', () => {
+    const state = createTranscriptState()
+    applyFrame(state, frame('auto_retry_start', { attempt: 1, maxAttempts: 3, delayMs: 1000 }))
+    applyFrame(state, frame('auto_retry_end', { success: true, attempt: 1 }))
+    expect(state.status.retryStartedAt).toBe(0)
+    expect(state.status.retryMaxAttempts).toBe(0)
+
+    // 不发 auto_retry_end 的终止路径：终结 agent_end 兜底，避免旧起点污染下一次失败
+    applyFrame(state, frame('auto_retry_start', { attempt: 1, maxAttempts: 3, delayMs: 1000 }))
+    applyFrame(state, frame('agent_start', { reason: 'automatic-retry' }))
+    applyFrame(state, frame('agent_end', { isTerminal: true }))
+    expect(state.status.retryStartedAt).toBe(0)
+  })
+
+  it('重试回合吐出可见内容时置 retryProduced', () => {
+    const state = createTranscriptState()
+    applyFrame(state, frame('auto_retry_start', { attempt: 1, maxAttempts: 3, delayMs: 500 }))
+    applyFrame(state, frame('agent_start', { reason: 'automatic-retry' }))
+    expect(state.status.retryProduced).toBe(false)
+    applyFrame(state, frame('message_start', { message: { id: 'm1', role: 'assistant' } }))
+    applyFrame(state, frame('message_update', { message: { id: 'm1', role: 'assistant' }, data: { type: 'text_delta', delta: '重试成功' } }))
+    expect(state.status.retryProduced).toBe(true)
+  })
 })
 
 describe('纯图片终态清掉流式残留（二次审计 L3）', () => {

@@ -62,8 +62,10 @@ export function suggestQuotaPreset(baseUrl: string): string {
   // MiniMax 双区（api.minimaxi.com / api.minimax.cn / api.minimax.io）：
   // 整段主机名匹配，api.minimax.cn.example.com 这类伪造后缀不认
   if (/^api\.minimax[a-z]*\.(com|cn|io)$/.test(host)) return 'minimax-coding-plan'
-  // StepFun（阶跃星辰）：国内 api.stepfun.com / 国际 api.stepfun.ai
-  if (host === 'api.stepfun.com' || host === 'api.stepfun.ai') return 'step-plan'
+  // StepFun（阶跃星辰）：国内 / 国际是**两个 preset**（站点由模板决定，
+  // 不再有「国际站」复选框）。按域名选对站点，选错会查不到数据。
+  if (host === 'api.stepfun.com') return 'step-plan'
+  if (host === 'api.stepfun.ai') return 'step-plan-intl'
   // 智谱国内（bigmodel.cn 及子域）与国际站（api.z.ai）
   if (host === 'api.z.ai' || host.endsWith('bigmodel.cn')) return 'zhipu-coding-plan'
   return 'generic-http'
@@ -79,7 +81,8 @@ export function suggestQuotaPreset(baseUrl: string): string {
 export function defaultBaseUrlForPreset(preset: string, international = false): string {
   if (preset === 'zhipu-coding-plan') return international ? 'https://api.z.ai' : 'https://bigmodel.cn'
   if (preset === 'minimax-coding-plan') return international ? 'https://api.minimax.io' : 'https://api.minimaxi.com'
-  if (preset === 'step-plan') return international ? 'https://api.stepfun.ai' : 'https://api.stepfun.com'
+  if (preset === 'step-plan') return 'https://api.stepfun.com'
+  if (preset === 'step-plan-intl') return 'https://api.stepfun.ai'
   return ''
 }
 

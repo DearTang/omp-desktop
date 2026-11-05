@@ -289,11 +289,13 @@ describe('suggestQuotaPreset 按域名预选查询模板', () => {
     expect(suggestQuotaPreset('https://api.z.ai/api/paas/v4')).toBe('zhipu-coding-plan')
   })
 
-  it('StepFun 国内 / 国际站识别为 step-plan', () => {
+  it('StepFun 国内 / 国际站识别为各自的模板', () => {
     expect(suggestQuotaPreset('https://api.stepfun.com/v1')).toBe('step-plan')
-    expect(suggestQuotaPreset('https://api.stepfun.ai/v1')).toBe('step-plan')
+    // 国际站是**另一个模板**（站点由模板决定，不再有「国际站」复选框）
+    expect(suggestQuotaPreset('https://api.stepfun.ai/v1')).toBe('step-plan-intl')
     // Step Plan 通道（/step_plan 前缀）同属 StepFun
     expect(suggestQuotaPreset('https://api.stepfun.com/step_plan')).toBe('step-plan')
+    expect(suggestQuotaPreset('https://api.stepfun.ai/step_plan')).toBe('step-plan-intl')
     // 主机名后挂了别的域不算
     expect(suggestQuotaPreset('https://api.stepfun.com.example.com/v1')).toBe('generic-http')
   })

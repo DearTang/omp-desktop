@@ -158,40 +158,64 @@ void listenChannel('auth://token-captured', async (payload) => {
 
 /* ---------- 查询模板（chip 按钮组，选中高亮） ---------- */
 
-/** 预置模板：排序对齐 cc-switch——声明式（自定义类）在前、内置适配器在后 */
+/** 预置模板：排序对齐 cc-switch——声明式（自定义类）在前、内置适配器在后。
+ *  StepFun 国内 / 国际是**两个模板**（站点由模板决定，没有「国际站」复选框）：
+ *  一个源只能有一条配置，而默认脚本按站点生成（脚本里写死各自站点的接口
+ *  地址），所以站点必须进 preset 才能「点哪个模板出哪份脚本」。 */
 const PRESET_OPTIONS = [
   { value: 'generic-http', label: 'omp.quotaPresetGeneric', hint: 'omp.quotaPresetHintGenericHttp' },
   { value: 'newapi-balance', label: 'omp.quotaPresetNewApi', hint: 'omp.quotaPresetHintNewapiBalance' },
   { value: 'zhipu-coding-plan', label: 'omp.quotaPresetZhipu', hint: 'omp.quotaPresetHintZhipuCodingPlan' },
   { value: 'minimax-coding-plan', label: 'omp.quotaPresetMinimax', hint: 'omp.quotaPresetHintMinimaxCodingPlan' },
   { value: 'step-plan', label: 'omp.quotaPresetStep', hint: 'omp.quotaPresetHintStepPlan' },
+  { value: 'step-plan-intl', label: 'omp.quotaPresetStepIntl', hint: 'omp.quotaPresetHintStepPlanIntl' },
 ] as const
 
 const presetHint = computed(() => PRESET_OPTIONS.find((item) => item.value === draft.value.preset)?.hint ?? 'omp.quotaPresetHintGenericHttp')
 
 const isZhipu = computed(() => draft.value.preset === 'zhipu-coding-plan')
 const isMinimax = computed(() => draft.value.preset === 'minimax-coding-plan')
-const isStep = computed(() => draft.value.preset === 'step-plan')
+/** StepFun 两个站点 preset（国内 / 国际）：共用同一套适配器逻辑 */
+const isStep = computed(() => draft.value.preset === 'step-plan' || draft.value.preset === 'step-plan-intl')
 const isNewApi = computed(() => draft.value.preset === 'newapi-balance')
 const isGeneric = computed(() => draft.value.preset === 'generic-http')
 /** 声明式模板（generic-http / newapi-balance）：请求在 Rust 侧按 request 拼，
  *  用户可调的是超时；URL 走 baseUrl + 模板占位符，不需要单独填 */
 const isDeclarative = computed(() => isGeneric.value || isNewApi.value)
-/** 适配器模板的国内 / 国际双站点切换：域名与鉴权都不同，文案跟模板走 */
-const showInternational = computed(() => isZhipu.value || isMinimax.value || isStep.value)
+/**
+ * 脚本顶部是否声明了 `@quota-requests` 多接口块。
+ *
+ * 只做「有没有这个块」的判断，不解析内容——真正的解析在 Rust 侧
+ * （`parse_declared_requests`），这里重复一份解析逻辑必然漂移。
+ * 用途只有一个：声明了多接口就把「通用配置」里的全局超时藏掉
+ * （超时改在各请求自己的声明行里写）。
+ */
+const hasDeclaredRequests = computed(() => (draft.value.extractor ?? '').includes('// @quota-requests'))
+/** 适配器模板的双站点切换：**StepFun 不在其列**——它的国内 / 国际是两个
+ *  preset（站点由模板决定），只剩 Base URL 覆盖一项。 */
+const showInternational = computed(() => isZhipu.value || isMinimax.value)
 const internationalLabelKey = computed(() => {
   if (isMinimax.value) return 'omp.quotaInternationalMinimax'
-  if (isStep.value) return 'omp.quotaInternationalStep'
   return 'omp.quotaInternational'
 })
 const internationalHintKey = computed(() => {
   if (isMinimax.value) return 'omp.quotaInternationalHintMinimax'
-  if (isStep.value) return 'omp.quotaInternationalHintStep'
   return 'omp.quotaInternationalHint'
 })
 
 function applyPreset(value: string): void {
+  // 换模板就换默认脚本：用户没改过（草稿还等于**上一个模板**的默认脚本或为空）
+  // 时直接换成新模板的，省一次手动「恢复默认」。已经手改过就留着，由用户决定。
+  //
+  // 判据必须在改 preset **之前**算：改了之后 `presetDefaultScript` 还是旧
+  // 模板那份（要到下一次 refresh 才更新），拿新模板的默认脚本比会误判成
+  // 「用户改过」→ 切了模板脚本却不换。
+  const wasUntouched = !extractorDirty.value
   draft.value.preset = value
+  // StepFun 站点由 preset 决定，`international` 只是它的派生缓存（Rust 侧
+  // `query` 也会按 preset 覆写）：这里同步是为了设置页旧读法不断。
+  if (value === 'step-plan') draft.value.international = false
+  if (value === 'step-plan-intl') draft.value.international = true
   // New API 预置需要 userId 才带 New-Api-User 头；其余模板的凭据走「沿用供应商 Key」
   if (value === 'newapi-balance') {
     if (!('userId' in draft.value.extraVars)) draft.value.extraVars.userId = ''
@@ -199,12 +223,13 @@ function applyPreset(value: string): void {
   }
   // StepFun 双通道：订阅额度走控制台登录态、账户余额走 API Key，
   // 预选 both 省得用户自己发现要切（只在新配置的默认值上生效，不改已有配置）
-  if (value === 'step-plan' && draft.value.credential === 'providerKey') {
+  if ((value === 'step-plan' || value === 'step-plan-intl') && draft.value.credential === 'providerKey') {
     draft.value.credential = 'both'
   }
-  // 换模板就换默认脚本：用户没改过（草稿还等于上一个模板的默认脚本或为空）时
-  // 直接换成新模板的，省一次手动「恢复默认」。已经手改过就留着，由用户决定。
-  if (!extractorDirty.value) void refreshDefaultScript(true)
+  // 换模板 → 重新拉该模板的默认脚本；草稿没被用户改过就一并换上去。
+  // `refreshDefaultScript` 会把新脚本写进 `presetDefaultScript`（当前模板那份），
+  // 所以切回来时仍能按「草稿 == 当前模板默认脚本」判定是否被改过。
+  void refreshDefaultScript(wasUntouched)
   tested.value = null
   testError.value = ''
   scriptError.value = ''
@@ -232,13 +257,18 @@ const extractorDirty = computed(() => {
   return current !== presetDefaultScript.value.trim()
 })
 
-/** 拉默认脚本；`applyToDraft` 为真时顺手写回草稿（换模板 / 恢复默认） */
+/**
+ * 拉默认脚本；`applyToDraft` 为真时顺手写回草稿（换模板 / 恢复默认）。
+ *
+ * 拉的永远是**当前** preset 的那份，`presetDefaultScript` 缓存它，
+ * `extractorDirty` 拿它当「用户改过没有」的基准。
+ */
 async function refreshDefaultScript(applyToDraft: boolean): Promise<void> {
   if (!draft.value.preset) return
   try {
     const script = await quotaDefaultScript(draft.value.preset, draft.value)
     presetDefaultScript.value = script
-    if (applyToDraft && !extractorDirty.value) draft.value.extractor = script
+    if (applyToDraft) draft.value.extractor = script
   } catch {
     presetDefaultScript.value = ''
   }
@@ -377,7 +407,7 @@ onBeforeUnmount(() => {
           </div>
           <p class="qd-hint">{{ t(presetHint) }}</p>
 
-          <!-- 适配器模板：双站点开关 + 可选的接口地址覆盖 -->
+          <!-- 智谱 / MiniMax：双站点开关 + 可选的接口地址覆盖 -->
           <div v-if="showInternational" class="qm-sub">
             <label class="qd-field">
               <span class="qd-label">{{ t(internationalLabelKey) }}</span>
@@ -386,6 +416,14 @@ onBeforeUnmount(() => {
             <label class="qd-field">
               <span class="qd-label">{{ t('omp.quotaBaseUrl') }}</span>
               <el-input v-model="draft.baseUrl" size="small" :placeholder="t('omp.quotaBaseUrlAuto')" />
+            </label>
+          </div>
+          <!-- StepFun（国内 / 国际两个模板）：站点已由模板决定，只留地址覆盖。
+               占位符按 preset 给默认站点，用户可改（中转 / 自建网关）。 -->
+          <div v-else-if="isStep" class="qm-sub">
+            <label class="qd-field">
+              <span class="qd-label">{{ t('omp.quotaBaseUrl') }}</span>
+              <el-input v-model="draft.baseUrl" size="small" :placeholder="t('omp.quotaBaseUrlPlaceholder')" />
             </label>
           </div>
           <!-- New API：中转站地址 + 用户 ID（才有 New-Api-User 头） -->
@@ -451,13 +489,15 @@ onBeforeUnmount(() => {
         </section>
 
         <!-- 通用配置：请求超时（声明式模板另有超时，适配器超时固定在 Rust 侧）。
-             查询间隔已全局统一 30 秒，不再逐源配置，故本区只剩超时一项。 -->
-        <section class="qm-card">
+             查询间隔已全局统一 30 秒，不再逐源配置。
+             generic-http 的脚本一旦声明了多接口，超时就按请求各自写在声明块里，
+             这里再放一个全局值会让人以为它管所有接口——直接不显示。 -->
+        <section v-if="isDeclarative && !hasDeclaredRequests" class="qm-card">
           <header class="qm-card-head">
             <span class="qm-card-title">{{ t('omp.quotaCommonSection') }}</span>
           </header>
           <div class="qm-grid">
-            <label v-if="isDeclarative" class="qd-field">
+            <label class="qd-field">
               <span class="qd-label">{{ t('omp.quotaTimeout') }}</span>
               <el-input-number v-model="draft.request.timeoutSec" :min="1" :max="60" size="small" />
             </label>

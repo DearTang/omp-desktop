@@ -12,15 +12,20 @@ use super::QuotaSource;
 /// 生成某 preset 在该源配置下的默认脚本。
 ///
 /// `preset` 不认识时返回 `None`（调用方回落通用脚本或报错）。
-/// `source.international` / `base_url` 影响端点，但**端点归 Rust 管**，
-/// 脚本只关心响应形状，所以这两个字段不影响脚本内容。
+///
+/// `source` 现在**参与脚本生成**：StepFun 按 preset 区分国内 / 国际两站，
+/// 两站脚本里的接口地址写死成各自站点的真实域名（用户看得见也能改，
+/// 这正是「点国际站就显示国际站脚本」的来源）。其余 preset 的响应形状
+/// 与站点无关（端点仍归 Rust 管），当前不读 `source`——保留参数是为了
+/// 将来按站点出脚本时有地方取，不每加一个条件就改签名。
 pub fn default_script(preset: &str, _source: &QuotaSource) -> Option<String> {
     match preset {
         super::adapters::PRESET_NEWAPI => Some(newapi_script()),
         super::adapters::PRESET_GENERIC => Some(generic_script()),
         super::adapters::PRESET_ZHIPU => Some(zhipu_script()),
         super::adapters::PRESET_MINIMAX => Some(minimax_script()),
-        super::adapters::PRESET_STEP => Some(step_script()),
+        super::adapters::PRESET_STEP => Some(step_script(false)),
+        super::adapters::PRESET_STEP_INTL => Some(step_script(true)),
         _ => None,
     }
 }
@@ -31,8 +36,22 @@ pub fn default_script(preset: &str, _source: &QuotaSource) -> Option<String> {
 /// 用户自己填路径，所以这里给出所有可选字段的写法示例。
 fn generic_script() -> String {
     r#"// 提取脚本：把供应商响应转换成统一配额档位。
-// response 是接口返回的 JSON（已解析）。
-// 返回值：
+//
+// ===== 多接口声明（本模板的核心）=====
+// 顶部这个块声明要查几个接口：每行一个 JSON，字段与「通用配置」里的请求一致。
+// Rust 会并发发完全部请求，再把响应按 name 合并成一个对象交给 extract：
+//   response.<name>  该接口的响应 JSON
+//   response.$errors 失败的接口 → 原因字符串（成功时没有这个键）
+// 删除整个块 = 回到单接口模式（用「通用配置」里填的那一个地址）。
+//
+// 可用占位符（渲染发生在 Rust 侧，脚本里照抄即可）：
+//   {{baseUrl}}    「通用配置」里填的 Base URL
+//   {{apiKey}}     当前凭据（API Key / 自定义 / 登录 token，按「凭据」区选择）
+//   {{token}}      与 {{apiKey}} 同值；登录态接口写 Bearer {{token}} 语义更清楚
+//   {{providerId}} 供应商 id
+// 凭据只能进请求头或请求体，放进 url 会被直接拒绝（会泄漏到错误信息与日志）。
+//
+// ===== 返回值协议 =====
 //   planName      套餐名（可选，字符串）
 //   accountLabel  账号标识（可选，字符串）
 //   metrics       主配额档位数组（必填）
@@ -46,15 +65,51 @@ fn generic_script() -> String {
 //   usedPercent   已用占比 0-100（可选）
 //   used/total/remaining  绝对量（可选，usedPercent 缺失时按 used/total 推算）
 //   resetsAt      重置时刻（可选，秒/毫秒时间戳或 ISO 字符串）
+//
+// ===== 多接口的两类写法 =====
+// 严格：某个接口失败就让整条查询报错（错误里带是哪个接口挂的）
+//   if (response.$errors) throw new Error('接口失败：' + JSON.stringify(response.$errors))
+// 宽松：失败的接口跳过，能展示多少展示多少（推荐——单个接口抖动不该让整栏变空）
+//   const balance = response.$errors?.balance ? null : (response.balance ?? {})
+//   if (balance) metrics.push({ ... })
+//
+// @quota-requests
+// {"name":"balance","method":"GET","url":"{{baseUrl}}/api/user/self","headers":{"Authorization":"Bearer {{token}}"},"timeoutSec":10}
+// {"name":"usage","method":"GET","url":"{{baseUrl}}/api/usage","timeoutSec":10}
+
 function extract(response) {
+  const metrics = []
+  const supplements = []
+
+  // ---- 接口 1：账户余额 ----
+  // 写 `?? {}` 是因为接口可能失败（原因在 response.$errors.balance），
+  // 也可能成功但没带这个字段；两种情况都当「没有余额」处理，不抛错。
+  const account = response.balance ?? {}
+  const quota = Number(account.quota ?? account.balance)
+  if (Number.isFinite(quota)) {
+    // New API 系站点 quota 以 500000 为 1 美元；按自己站点口径改这个系数
+    metrics.push({
+      key: 'balance', kind: 'amount', window: 'none', unit: 'USD',
+      remaining: quota * 0.000002,
+    })
+  }
+
+  // ---- 接口 2：用量占比 ----
+  // 剩余比例 → 已用占比；重置时刻秒/毫秒时间戳或 ISO 串都能识别
+  const usage = response.usage ?? {}
+  const usedRate = Number(usage.used_rate ?? usage.used_percent)
+  if (Number.isFinite(usedRate)) {
+    metrics.push({
+      key: 'fiveHour', kind: 'percent', window: 'fiveHour', unit: '%',
+      usedPercent: usedRate, resetsAt: usage.reset_at,
+    })
+  }
+
   return {
-    planName: '',
-    accountLabel: '',
-    metrics: [
-      // 例：{ key: 'balance', kind: 'amount', window: 'none', unit: 'USD',
-      //       remaining: response.data?.quota }
-    ],
-    supplements: [],
+    planName: response.balance?.plan_name ?? '',
+    accountLabel: response.balance?.email ?? '',
+    metrics,
+    supplements,
   }
 }
 "#
@@ -206,18 +261,33 @@ function extract(response) {
 
 /* ---------- StepFun Step Plan ---------- */
 
-fn step_script() -> String {
-    r#"// StepFun（阶跃星辰）Step Plan：控制台 QueryStepPlanRateLimit + /v1/accounts
+/// StepFun 默认脚本：国内站（`international = false`）与国际站各一份。
+///
+/// 两份的**提取逻辑完全相同**，差别只在头部注释里写死的接口地址——用户
+/// 看得见自己这一份打的是哪个站，也能照着改（改坏了点「恢复默认」）。
+/// 真正发请求的地址仍由 Rust 的 `endpoints()` 决定（控制台域名、appid、
+/// Cookie 头都归它管），这里的地址块是**说明性**的：让脚本自解释。
+fn step_script(international: bool) -> String {
+    let (site, api, console) = if international {
+        ("国际站", "https://api.stepfun.ai", "https://platform.stepfun.ai")
+    } else {
+        ("国内站", "https://api.stepfun.com", "https://platform.stepfun.com")
+    };
+    format!(
+        r#"// StepFun（阶跃星辰）Step Plan · {site}
+// 接口地址（本脚本对应的站点；实际请求由应用按此站点发出）：
+//   控制台（订阅额度，登录态）  {console}/api/step.openapi.devcenter.Dashboard/QueryStepPlanRateLimit
+//   账户中心（按量余额，Key）   {api}/v1/accounts
 // 两套套餐形状，按响应里哪个字段有效就走哪套（不猜 plan_family）：
 //   Coding Plan：five_hour_usage_left_rate / weekly_usage_left_rate 是剩余比例
 //   Token Plan：速率字段全 0（= 没有窗口），改看 plan_credit_rate_limit
 // credit_buckets 按 total/residual 汇总——各桶量级不同，不能把剩余比例相加。
-function extract(response) {
-  const num = (value) => {
+function extract(response) {{
+  const num = (value) => {{
     const n = Number(value)
     return Number.isFinite(n) ? n : undefined
-  }
-  const body = response.rate ?? {}
+  }}
+  const body = response.rate ?? {{}}
   const metrics = []
 
   // ---- Step Plan 订阅额度 ----
@@ -226,65 +296,65 @@ function extract(response) {
   const fiveHourLeft = num(body.five_hour_usage_left_rate)
   const weeklyLeft = num(body.weekly_usage_left_rate)
   // 有重置时刻才算真有这个窗口（Token Plan 把两个字段与时刻全置 0）
-  if (fiveHourReset !== undefined && fiveHourReset > 0 && fiveHourLeft !== undefined) {
-    metrics.push({
+  if (fiveHourReset !== undefined && fiveHourReset > 0 && fiveHourLeft !== undefined) {{
+    metrics.push({{
       key: 'fiveHour', kind: 'percent', window: 'fiveHour', unit: '%',
       usedPercent: (1 - fiveHourLeft) * 100, resetsAt: fiveHourReset,
-    })
-  }
-  if (weeklyReset !== undefined && weeklyReset > 0 && weeklyLeft !== undefined) {
-    metrics.push({
+    }})
+  }}
+  if (weeklyReset !== undefined && weeklyReset > 0 && weeklyLeft !== undefined) {{
+    metrics.push({{
       key: 'week', kind: 'percent', window: 'week', unit: '%',
       usedPercent: (1 - weeklyLeft) * 100, resetsAt: weeklyReset,
-    })
-  }
-  if (metrics.length === 0) {
-    const limit = body.plan_credit_rate_limit ?? {}
+    }})
+  }}
+  if (metrics.length === 0) {{
+    const limit = body.plan_credit_rate_limit ?? {{}}
     const buckets = limit.credit_buckets ?? []
     let total = 0, residual = 0, valid = buckets.length > 0
-    for (const bucket of buckets) {
+    for (const bucket of buckets) {{
       const t = num(bucket.credit_total), r = num(bucket.credit_residual)
       // 任一笔不完整就整体退回比例口径：半套桶算出来的总数比没有更糟
-      if (t === undefined || r === undefined || t <= 0 || r < 0 || r > t) { valid = false; break }
+      if (t === undefined || r === undefined || t <= 0 || r < 0 || r > t) {{ valid = false; break }}
       total += t
       residual += r
-    }
-    if (valid) {
-      metrics.push({
+    }}
+    if (valid) {{
+      metrics.push({{
         key: 'credits', kind: 'credits', window: 'month', unit: 'Credit',
         used: total - residual, total, remaining: residual,
         resetsAt: num(limit.subscription_credit_reset_time),
-      })
-    } else {
+      }})
+    }} else {{
       // 桶不可用：退回复苏/加油包剩余比例（取第一个在 (0,1] 内的）
       const rate = num(limit.subscription_credit_left_rate) ?? num(limit.topup_credit_left_rate)
-      if (rate !== undefined && rate > 0 && rate <= 1) {
-        metrics.push({
+      if (rate !== undefined && rate > 0 && rate <= 1) {{
+        metrics.push({{
           key: 'credits', kind: 'credits', window: 'month', unit: 'Credit',
           usedPercent: (1 - rate) * 100,
           resetsAt: num(limit.subscription_credit_reset_time),
-        })
-      }
-    }
-  }
+        }})
+      }}
+    }}
+  }}
 
   // ---- 账户余额（按量计费，双通道的第二半） ----
-  const balance = response.balance ?? {}
-  for (const [key, field] of [['balance', 'balance'], ['cash', 'total_cash_balance'], ['voucher', 'total_voucher_balance']]) {
+  const balance = response.balance ?? {{}}
+  for (const [key, field] of [['balance', 'balance'], ['cash', 'total_cash_balance'], ['voucher', 'total_voucher_balance']]) {{
     const value = num(balance[field])
-    if (value !== undefined) {
-      metrics.push({ key, kind: 'amount', window: 'none', unit: 'CNY', remaining: value })
-    }
-  }
-  return {
+    if (value !== undefined) {{
+      metrics.push({{ key, kind: 'amount', window: 'none', unit: 'CNY', remaining: value }})
+    }}
+  }}
+  return {{
     planName: response.planName ?? '',
     accountLabel: '',
     metrics,
     supplements: [],
-  }
-}
+  }}
+}}
 "#
-    .to_string()
+    )
 }
 
 /* ---------- 老声明式配置 → 等价脚本 ---------- */
@@ -578,6 +648,34 @@ mod tests {
         assert_eq!(out.metrics[0].key, "credits");
         assert_eq!(out.metrics[0].used_percent, Some(50.0), "剩余 0.5 → 已用 50%");
         assert!(out.metrics[0].total.is_none(), "桶不可信时不给绝对量");
+    }
+
+    /// 国际站脚本：头部写**自己站点的**真实地址（此前地址全在 Rust 里，
+    /// 脚本里看不到，用户没法确认自己查的是哪一站），解析口径与国内站一致。
+    #[test]
+    fn intl_step_script_carries_its_own_site_and_parses_the_same() {
+        let cn = default_script(super::super::adapters::PRESET_STEP, &source()).unwrap();
+        let intl = default_script(super::super::adapters::PRESET_STEP_INTL, &source()).unwrap();
+
+        assert!(cn.contains("api.stepfun.com"), "国内站脚本写国内站地址");
+        assert!(!cn.contains("api.stepfun.ai"), "国内站脚本不带国际站地址");
+        assert!(intl.contains("api.stepfun.ai"), "国际站脚本写国际站地址");
+        assert!(!intl.contains("api.stepfun.com"), "国际站脚本不带国内站地址");
+
+        // 同一份响应，两份脚本解出同样的档位（站点只影响地址，不影响口径）
+        let coding = json!({
+            "rate": {
+                "status": 1, "plan_family": 1,
+                "five_hour_usage_left_rate": 0.75, "five_hour_usage_reset_time": "1777528800",
+                "weekly_usage_left_rate": 0.5, "weekly_usage_reset_time": 1778133600,
+            },
+        });
+        let from_cn = run_extractor(&cn, &coding).expect("国内站应提取成功");
+        let from_intl = run_extractor(&intl, &coding).expect("国际站应提取成功");
+        assert_eq!(from_cn.metrics.len(), from_intl.metrics.len());
+        assert_eq!(from_cn.metrics[0].key, from_intl.metrics[0].key);
+        assert_eq!(from_cn.metrics[0].used_percent, from_intl.metrics[0].used_percent);
+        assert_eq!(from_cn.metrics[1].used_percent, from_intl.metrics[1].used_percent);
     }
 
     /// New API 默认脚本：500000 折算 + 周用量进 supplements。
