@@ -920,6 +920,20 @@ function onSessionBranched(text: string): void {
   composerRef.value?.focus()
 }
 
+/**
+ * 历史问题面板换了会话文件（老版本 omp 回退到 `branch`，或 `fork`）：omp 铸了新
+ * sessionId，而它只会在标题变化时发 `session_info_update`——分支不会触发，所以
+ * 这里主动采纳，否则运行记录 / 保活 / 会话记忆全留在旧 id 上、新会话文件也不进侧栏。
+ *
+ * 复用 `adoptSessionFileId`：它负责改 tab 键、迁移路由与四类按 id 记账，并补刷侧栏。
+ */
+function onSessionSwitched(): void {
+  const task = activeTask.value
+  const session = activeSession.value
+  if (!task || !session) return
+  void adoptSessionFileId(session, task, task.taskId).catch(() => undefined)
+}
+
 /** 业务类型标签：统一走 useBusinessTypeLabel（名称优先、内置走 i18n、自建回退编码） */
 const { typeLabel: typeLabelOf } = useBusinessTypeLabel()
 
@@ -2886,6 +2900,7 @@ onBeforeUnmount(() => {
             @plan-annotate-send="runPlanAnnotate"
             @close="closeActiveTask"
             @branched="onSessionBranched"
+            @session-switched="onSessionSwitched"
             :btw-open="sessionUi.btwOpen"
             @toggle-btw="openBtwTab(!sessionUi.btwOpen)"
             @open-file="openGitAtFile"

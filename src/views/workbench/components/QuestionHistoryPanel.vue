@@ -17,9 +17,10 @@
 import { computed, ref, watch } from 'vue'
 import { useLocale } from '@/composables/useLocale'
 import { MyIcon, MyTag, MyTooltip, confirmDialog, toast } from '@/components/MyUI'
-import { relativeTimeKey, useOmpTasksStore } from '@/stores/modules/omp-tasks'
+import { relativeTimeKey } from '@/stores/modules/omp-tasks'
 import { stripModeDirective, stripSkillExpansion } from '@/config/ompPrompts'
 import type { OmpSession } from '@/services/omp/rpc-client'
+import { isUnknownCommandError } from '@/services/omp/rpc-client'
 import type { HistoryTurnSummary, SessionTreeView } from '@/services/omp/transcript'
 import { formatDurationLong } from '@/services/omp/turn-stats'
 import { buildQuestionRows, type QuestionRow } from '@/services/omp/question-tree'
@@ -31,6 +32,11 @@ const emit = defineEmits<{
   jump: [messageId: string]
   /** 分支完成：把该问题文本回填输入栏 */
   branched: [text: string]
+  /**
+   * 老版本回退到 `branch` 时换了会话文件（sessionId 变了）：宿主需迁移 tab 键
+   * 并刷新侧栏。navigate_tree 路径不触发它。
+   */
+  'session-switched': []
 }>()
 const { t } = useLocale()
 
@@ -185,23 +191,49 @@ async function jumpToUnloaded(row: QuestionRow): Promise<void> {
   }
 }
 
+/**
+ * 从事后换方向：优先 `navigate_tree`（同一会话文件内移动叶子，原路径留在树里，
+ * 侧栏不新增会话），老版本 omp（<18.13.2）没有该命令时回退 `branch`。
+ *
+ * 回退路径的代价是换新会话文件：sessionId 变了，必须通知宿主把 tab 键迁过去，
+ * 否则运行记录 / 保活 / 会话记忆留在旧 id 上，且新文件要等下次刷列表才进侧栏。
+ */
 async function branchFrom(row: QuestionRow): Promise<void> {
   const session = props.session
   if (!open.value || !session || !row.nodeId || busy.value || branchingId.value) return
   const seq = ++branchSeq
   branchingId.value = row.nodeId
   try {
-    const result = await session.branchAt(row.nodeId)
-    if (seq !== branchSeq || props.session !== session || !open.value) return
-    if (result.cancelled) {
-      // omp 拒绝了分支（已在当前端点等）：路径未变，不做任何状态切换
-      toast(t('omp.sessionTreeNoop'), { type: 'info' })
-      return
+    let text = ''
+    let switchedFile = false
+    try {
+      const result = await session.navigateTree(row.nodeId)
+      if (result.cancelled) {
+        // omp 拒绝了导航（已在当前端点）：路径未变，不做任何状态切换
+        toast(t('omp.sessionTreeNoop'), { type: 'info' })
+        return
+      }
+      text = result.text
+    } catch (error) {
+      if (!isUnknownCommandError(error)) throw error
+      const legacy = await session.branchAt(row.nodeId)
+      if (legacy.cancelled) {
+        toast(t('omp.sessionTreeNoop'), { type: 'info' })
+        return
+      }
+      text = legacy.text
+      switchedFile = true
     }
+    if (seq !== branchSeq || props.session !== session || !open.value) return
     // 当前路径已变：重载消息流（失败不阻断——面板关闭后仍可手动重进会话恢复）
     await session.reloadTranscript().catch(() => undefined)
+    if (switchedFile) {
+      await session.refreshState().catch(() => undefined)
+      if (seq !== branchSeq || props.session !== session) return
+      emit('session-switched')
+    }
     if (seq !== branchSeq || props.session !== session || !open.value) return
-    emit('branched', result.text)
+    emit('branched', text)
     emit('update:modelValue', false)
     toast(t('omp.sessionTreeBranched'), { type: 'success' })
   } catch (error) {
@@ -264,10 +296,8 @@ async function forkFrom(row: QuestionRow): Promise<void> {
     await session.reloadTranscript().catch(() => undefined)
     await session.refreshState().catch(() => undefined)
     if (seq !== branchSeq || props.session !== session || !open.value) return
-    // 新会话文件要进侧栏：否则用户得等下次刷列表才看得见
-    await useOmpTasksStore()
-      .loadTasks(true)
-      .catch(() => undefined)
+    // 新会话文件要进侧栏、tab 键要跟着迁：否则用户得等下次刷列表才看得见
+    emit('session-switched')
     emit('update:modelValue', false)
     toast(t('omp.sessionTreeForked'), { type: 'success' })
   } catch (error) {

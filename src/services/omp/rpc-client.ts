@@ -140,6 +140,17 @@ function isHistoryBusyError(error: unknown): boolean {
   return text.includes('session_busy') || text.includes('Cannot page messages while the session is changing')
 }
 
+/**
+ * 老版本 omp 不认识某条命令。
+ *
+ * omp 的兜底分支回 `{command: <type>, error: "Unknown command: <type>"}`（不带 code），
+ * 所以要靠文本判定——用于「新命令优先、旧版回退老命令」的降级路径。
+ */
+export function isUnknownCommandError(error: unknown): boolean {
+  const text = error instanceof Error ? error.message : String(error)
+  return text.includes('Unknown command:')
+}
+
 /** RPC v2 传输分片的单片上限（omp RpcFrameDecoder：256 KiB） */
 const RPC_CHUNK_SIZE = 256 * 1024
 /** RPC v2 逻辑帧总量上限（omp RpcFrameDecoder：64 MiB） */
@@ -1566,9 +1577,34 @@ export class OmpSession {
   }
 
   /**
-   * 从指定条目创建新分支（omp RPC branch）：所选消息恢复为可编辑草稿文本返回，
-   * 会话活动端点移到新分支。返回后应调 reloadTranscript() 重载消息流；
-   * 草稿文本（选 user 消息时非空）由调用方回填输入栏，用户改完再发出。
+   * 同一会话文件内移动活动叶子（omp RPC navigate_tree，18.13.2+）。
+   *
+   * 这是「从这里换个方向继续、原路径保留可随时切回」的正确命令：
+   * - 文件不变、sessionId 不变（实测 18.16.0：前后 `get_state.sessionFile` 相同），
+   *   侧栏不会多出一条会话；
+   * - 目标若是 user 消息，叶子落到它的**父位置**并把原文作为 `editorText` 返回
+   *   （回填输入栏供修改重发），与 TUI `/tree` 的行为一致；
+   * - omp 侧要求空闲：忙碌 / 维护中直接拒绝，故调用方要自己先拦。
+   *
+   * shortcut: 只传 entryId 不带 summarize——分支摘要选项当前没有 UI 入口，
+   * 做「离开路径摘要」时再加回 summarize/customInstructions 与 abortBranchSummary。
+   */
+  async navigateTree(entryId: string): Promise<{ cancelled: boolean; text: string }> {
+    const payload = await this.send('navigate_tree', { entryId })
+    return {
+      cancelled: payload.cancelled === true,
+      text: typeof payload.editorText === 'string' ? payload.editorText : '',
+    }
+  }
+
+  /**
+   * 从指定条目分支到**新的会话文件**（omp RPC branch）。
+   *
+   * 实测 18.16.0：branch 与 fork 都新建会话文件，sessionId 随之改变
+   * （`createBranchedSession`，`session-manager.ts`），差别只在落点与产物——
+   * branch 落所选 user 消息的父位置并把原文回填，fork 落所选条目并复制产物。
+   * 「原路径仍在树里、可随时切回」的是 navigateTree，不是这里。调用方切完必须
+   * 采纳新 id（refreshState + 侧栏补刷），否则运行记录 / 保活 / 会话记忆会留在旧会话上。
    */
   async branchAt(entryId: string): Promise<{ text: string; cancelled: boolean }> {
     const payload = await this.send('branch', { entryId })
@@ -1577,11 +1613,8 @@ export class OmpSession {
 
   /**
    * 分叉到**新的会话文件**（omp RPC fork）：把历史（到 entryId 为止，省略则整会话）
-   * 连同产物写进一个新会话文件，当前会话随即切到那里。
-   *
-   * 与 branch 的区别（实测确认）：branch 在同一文件内移动活动端点，原路径仍在树里；
-   * fork 是把会话搬到新文件，原文件保持完整——侧栏因此会多出一条会话。适用
-   * 「从这点另开一个方向，且不想让原会话被改动」。
+   * 连同产物写进一个新会话文件，当前会话随即切到那里，原文件保持完整——侧栏因此
+   * 会多出一条会话。与 branch 的差别只在落点与是否复制产物（两者都换文件，见 branchAt）。
    *
    * 返回值与 branch 同形：cancelled=true 表示 omp 未执行（无历史可分叉等）；
    * 实测成功的返回是 `{cancelled:false}` 且不带 text。

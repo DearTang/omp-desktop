@@ -229,6 +229,14 @@ defineExpose({ checkAll })
     </div>
     <!-- 更新失败原因（exit 0 但版本没动的情况在 toast 里，这里只放真正的失败） -->
     <p v-if="health.updateError.value" class="about-cli-error">{{ health.updateError.value }}</p>
+    <!--
+      omp 自身的后台自动更新（18.16 的 update.auto）：omp 只通过 setup wizard 提供
+      这个开关，没有对应的 config 键，桌面壳无从代开。放在这里是常驻事实说明——
+      用户每次打开「关于」都能看到「原来 omp 能自己更新」，而不是每次手动点。
+    -->
+    <p v-else-if="health.status.value === 'latest' || health.status.value === 'outdated'" class="about-cli-hint">
+      {{ t('omp.ompAutoUpdateHint') }}
+    </p>
     <!-- broken（装了起不来）的启动失败原因：版本行是「—」时，这里是用户唯一能看懂的线索。
          文案用 useOmpHealth 的共用翻译（原始报错是英文的 Bun 版本提示）。 -->
     <p v-else-if="health.status.value === 'broken' && health.diagnosis.value" class="about-cli-error">

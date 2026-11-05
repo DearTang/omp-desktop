@@ -7,7 +7,7 @@ import { computed, ref } from 'vue'
 import { useLocale } from '@/composables/useLocale'
 import { useNow } from '@/composables/useNow'
 import { useViewActive } from '@/composables/useViewActive'
-import { MyIcon } from '@/components/MyUI'
+import { MyIcon, MyTooltip } from '@/components/MyUI'
 import AppImageViewer from '@/components/AppImageViewer.vue'
 import type { ToolCallView } from '@/services/omp/transcript'
 import { useImageSrcs } from '@/composables/useImageSrcs'
@@ -358,6 +358,68 @@ function formatMs(ms: number): string {
 
 const statusSemantics = computed(() => toolStatusSemantics(props.tool.status))
 
+/** 字节数的人读形态（1024 进制，与文件大小一致） */
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+/**
+ * 裁剪徽标的两态文案：收起时只给数量（「已省略 7709 行」），悬停给完整口径。
+ *
+ * 中部省略与列宽超限是两件独立的事，都要说——只报一个会让用户以为另一种没发生。
+ * 都没有时返回空串，模板据此不渲染（老版本 omp 不发这些字段）。
+ */
+const truncationText = computed(() => {
+  const tr = props.tool.truncation
+  if (!tr) return ''
+  const parts: string[] = []
+  if (tr.elidedLines && tr.elidedLines > 0) parts.push(t('omp.toolTruncatedLines', { n: tr.elidedLines }))
+  if (tr.columnTruncatedLines && tr.columnTruncatedLines > 0) {
+    parts.push(t('omp.toolTruncatedColumns', { n: tr.columnTruncatedLines }))
+  }
+  if (tr.minimized && tr.minimized.inputBytes && tr.minimized.outputBytes !== undefined) {
+    parts.push(t('omp.toolTruncatedMinimized'))
+  }
+  return parts.join(' · ')
+})
+
+const truncationTip = computed(() => {
+  const tr = props.tool.truncation
+  if (!tr) return ''
+  const lines: string[] = []
+  if (tr.elidedLines && tr.elidedLines > 0) {
+    lines.push(
+      t('omp.toolTruncationElided', {
+        lines: tr.elidedLines,
+        bytes: tr.elidedBytes ? formatBytes(tr.elidedBytes) : '',
+      }),
+    )
+  }
+  if (tr.totalLines && tr.outputLines !== undefined) {
+    lines.push(t('omp.toolTruncationShown', { shown: tr.outputLines, total: tr.totalLines }))
+  }
+  if (tr.columnTruncatedLines && tr.columnTruncatedLines > 0) {
+    lines.push(
+      t('omp.toolTruncationColumns', {
+        n: tr.columnTruncatedLines,
+        max: tr.columnMax ?? 0,
+      }),
+    )
+  }
+  if (tr.minimized && tr.minimized.inputBytes && tr.minimized.outputBytes !== undefined) {
+    lines.push(
+      t('omp.toolTruncationMinimized', {
+        filter: tr.minimized.filter || '',
+        from: formatBytes(tr.minimized.inputBytes),
+        to: formatBytes(tr.minimized.outputBytes),
+      }),
+    )
+  }
+  return lines.join('\n')
+})
+
 /** 动词文案随状态变化（对齐 ZCode：正在执行 → 已执行，失败 → 执行失败） */
 const stateLabel = computed(() => {
   if (props.tool.status === 'error') return t('omp.toolError')
@@ -396,6 +458,11 @@ const stateLabel = computed(() => {
       <span class="tool-headline" :title="headline">{{ headline }}</span>
       <span class="tool-meta">
         <span v-if="props.tool.status !== 'error' && addedLines" class="tool-lines">+{{ addedLines }}</span>
+        <!-- 输出被 omp 裁剪：必须让人看见「这段不完整」，否则 8709 行只显示 1001 行
+             会被当成命令的全部输出 -->
+        <MyTooltip v-if="truncationText" :content="truncationTip" placement="top">
+          <span class="tool-truncated" :aria-label="truncationTip">{{ truncationText }}</span>
+        </MyTooltip>
       </span>
     </button>
     <!-- 打开按钮与头部平级而非嵌在 button 里：<button> 不可嵌套，
@@ -602,6 +669,17 @@ const stateLabel = computed(() => {
   font-size: $fs-xs;
   font-weight: 600;
   color: var(--success);
+}
+
+/* 输出被裁剪的标记：与 +N 同级的行内徽标。用 text-tertiary 而非 warning 色——
+   裁剪是正常行为（omp 的默认输出上限），不是错误；但必须可见，否则用户会把
+   不完整的输出当成全部。等宽字体与 +N 对齐，两者常同时出现。 */
+.tool-truncated {
+  font-family: $font-mono;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+  cursor: help;
+  border-bottom: 1px dashed currentcolor;
 }
 
 /* 执行时间：紧跟动词标签。执行中黄色（实时计时），完成绿色（最终用时），失败红色 */

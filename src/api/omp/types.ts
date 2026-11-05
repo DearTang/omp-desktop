@@ -182,6 +182,13 @@ export interface OmpUiRequest {
   options: Array<{ label: string; value: string; description?: string }>
   url?: string
   /**
+   * 输入类请求要求掩码（omp 18.13.2+ 的 `ctx.ui.input({ secret: true })`）。
+   *
+   * 只对 kind === 'input' 有意义：扩展让用户输入令牌 / 密码时，omp 在帧上带
+   * `secret: true`，宿主应按密码框渲染，避免明文回显与截屏泄露。
+   */
+  secret?: boolean
+  /**
    * ask 请求携带的问题清单（仅 kind === 'ask' 时非空）。
    *
    * 与 options 的区别：options 是「一个问题的一组选项」，questions 是「一次 ask 工具
@@ -578,7 +585,8 @@ export interface QuotaSource {
   providerId: string
   providerName: string
   enabled: boolean
-  /** zhipu-coding-plan | minimax-coding-plan | step-plan | newapi-balance | generic-http */
+  /** zhipu-coding-plan | minimax-coding-plan | step-plan（StepFun 国内站）
+   *  | step-plan-intl（StepFun 国际站）| newapi-balance | generic-http */
   preset: string
   /** 国际站：智谱 api.z.ai（裸 Authorization）、MiniMax api.minimax.io、
    *  StepFun api.stepfun.ai；国内站走默认域名 */
@@ -899,6 +907,20 @@ export interface OmpConfigSnapshot {
    * 每个会话各算一份——多开会话的总并发是该值的倍数。
    */
   taskMaxConcurrency: number | null
+  /** `task.perCallModel`（18.14.2+）：off | eval | on（空串 = 未设置） */
+  taskPerCallModel: string
+  /** `task.maxEffort`：子智能体思考档位上限（空串 = 未设置） */
+  taskMaxEffort: string
+  /**
+   * `hindsight.globalScope`（18.16.0+）：记忆全局作用域。
+   * `undefined` = 未设置（回退 omp 默认 false）——与「显式 false」是两回事，
+   * 保存时必须能区分，否则用户没动过开关也会把已有的 true 抹掉。
+   */
+  hindsightGlobalScope?: boolean
+  /** `btw.inject`（18.16.0+）：侧问草稿可注入主会话 */
+  btwInject?: boolean
+  /** `composer.predictionAlternatives`（18.16.0+）：一次预测多个候选 */
+  composerPredictionAlternatives?: boolean
   /** 当前工作区项目级配置路径（只读展示） */
   projectPath: string
   projectExists: boolean
@@ -954,6 +976,16 @@ export interface OmpConfigPatch {
    * `task.maxConcurrency`：省略 = 不修改；null = 删除该键（回退 omp 内置默认 32）。
    */
   taskMaxConcurrency?: number | null
+  /** `task.perCallModel`：off | eval | on；空串 = 删键 */
+  taskPerCallModel?: string
+  /** `task.maxEffort`：空串 = 删键 */
+  taskMaxEffort?: string
+  /** `hindsight.globalScope`：省略 = 不修改；null = 删键 */
+  hindsightGlobalScope?: boolean | null
+  /** `btw.inject`：省略 = 不修改；null = 删键 */
+  btwInject?: boolean | null
+  /** `composer.predictionAlternatives`：省略 = 不修改；null = 删键 */
+  composerPredictionAlternatives?: boolean | null
 }
 
 /** omp 安装状态（Rust check_omp_install）：用于「未安装 → 引导安装 / 已安装 → 提示更新」 */

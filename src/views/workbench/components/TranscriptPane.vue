@@ -60,6 +60,8 @@ const emit = defineEmits<{
   'open-subagents': []
   /** 历史问题面板创建了新分支：文本回填输入栏（由 index.vue 处理） */
   branched: [text: string]
+  /** 历史问题面板换了会话文件（老版本 branch 回退 / fork）：宿主迁移 tab 键并刷侧栏 */
+  'session-switched': []
   /** 侧问面板开关切换：面板本体停靠在 index.vue 的会话区右侧（与消息流并排） */
   'toggle-btw': []
   /** 工具卡上的文件路径：父组件打开 Git 面板并定位到该文件 */
@@ -109,32 +111,59 @@ const pendingPlanId = computed(() => findPendingPlanId(messages.value))
 const awaitingResponse = computed(() => status.value.awaitingResponse === true && !status.value.exited)
 
 /**
- * 自动重试退避等待中（引擎 auto_retry_start 或桌面端错误码重试排定的等待）。
- * 这段窗口 awaitingResponse 必为 false、桌面侧连 streaming 也是假——没有占位，
- * 用户只看到一句静态系统行，误以为倒计时走完了却没重试（实测报障）。
+ * 自动重试进行中且用户还看不到产出。
+ *
+ * 两段窗口此前的表现都是「界面卡死」：
+ * - 退避期（auto_retry_start → 到点）：awaitingResponse 为假、streaming 也常为假，
+ *   系统行写完就定了，秒数不会再变；
+ * - 在途期（重试回合 agent_start 之后）：streaming 为真却可能长时间没有任何帧，
+ *   占位早被清掉，只剩「1 秒后自动重试」那行历史记录 —— 用户等半小时也看不出
+ *   在跑（实测报障）。
+ * 判据只有一条：重试回合还没吐出可见内容。saga 的收尾交给 auto_retry_end /
+ * 终结 agent_end / 用户接管三处，这里不猜「会话是不是空闲了」——重试请求在途时
+ * streaming 为真却可能几分钟没有一帧，用空闲与否判定会在最需要提示的窗口熄灯。
  */
-const retryWaiting = computed(() => status.value.retryDeadline > 0 && !status.value.exited)
+const retryActive = computed(() => {
+  const s = status.value
+  if (s.retryStartedAt <= 0 || s.exited) return false
+  // 退避期与在途期都成立：saga 由 auto_retry_end / 回合终态 / 用户接管收掉。
+  // 不拿 streaming 当条件——重试请求发出到首个 token 之间没有任何帧，
+  // 那段空窗正是用户以为卡死的地方，而 streaming 是否已翻转不足以判定。
+  return s.retryProduced !== true
+})
 
-/** 退避剩余秒数：向上取整，归零后只报「正在重试」不再显示 0——「0 秒」正是本次修的病灶 */
+/** 退避结束、重试请求已发出但尚无可见产出：这段时间由「已等待 N 秒」接管 */
+const retryInFlight = computed(() => retryActive.value && status.value.retryDeadline === 0)
+
+/** 退避剩余秒数：向上取整，归零后只报「正在重试」不再显示 0——「0 秒」正是病灶 */
 const retrySecondsLeft = computed(() => {
   const left = Math.ceil((status.value.retryDeadline - now.value) / 1000)
   return left > 0 ? left : 0
 })
 
+/** 在途已等秒数：从重试请求发出算，让「说好 N 秒」之后的长等待有可见的走秒 */
+const retryElapsedSeconds = computed(() => {
+  if (!retryInFlight.value) return 0
+  const started = status.value.retryStartedAt
+  // 下限 1：接力瞬间显示「已等待 0 秒」读起来像没在等
+  return Math.max(1, Math.floor((now.value - started) / 1000))
+})
+
 /**
  * 消息流末尾占位的文案键与参数。
  *
- * 抽出来而不是在模板里写两层三元：重试等待 / 倒计时归零 / 普通思考中是三态，
- * 嵌套三元在模板里读不出来，第二参还得再判一次。
+ * 抽出来而不是在模板里写三层三元：退避倒计时 / 在途计时 / 普通思考中是三态，
+ * 嵌套三元在模板里读不出来，参数还得逐态拼。
  */
-const pendingLabel = computed<{ key: string; params: Record<string, number> }>(() => {
-  // params 显式标注：`{}` 会被推断成 `{ seconds?: undefined }`，与 Record<string, number> 不兼容
-  const params: Record<string, number> = retryWaiting.value ? { seconds: retrySecondsLeft.value } : {}
-  if (!retryWaiting.value) return { key: 'omp.thinkingPending', params }
-  return {
-    key: retrySecondsLeft.value > 0 ? 'omp.retryPendingCountdown' : 'omp.retryPending',
-    params,
+const pendingLabel = computed<{ key: string; params: Record<string, number | string> }>(() => {
+  if (retryActive.value) {
+    const attempt = status.value.retryAttempt || '?'
+    const total = status.value.retryMaxAttempts || '?'
+    return retryInFlight.value
+      ? { key: 'omp.retryInFlight', params: { attempt, total, seconds: retryElapsedSeconds.value } }
+      : { key: 'omp.retryPendingCountdown', params: { attempt, total, seconds: Math.max(1, retrySecondsLeft.value) } }
   }
+  return { key: 'omp.thinkingPending', params: {} as Record<string, string | number> }
 })
 
 /**
@@ -172,7 +201,7 @@ const isLiveTurn = useSticky(() => hasLiveTurn.value, LIVE_TURN_HOLD_MS)
 // useNow 的 holdMs 传 0：宽限窗口已经由 isLiveTurn 提供了。两者串联会叠成两倍——
 // sticky 先撑 5s，enabled 才转假、useNow 再撑 5s，计时器多走 5 秒然后回跳那 5 秒。
 // 累计标记与刷新必须同步（一个停累计一个还在刷、或反过来都会穿帮），由 sticky 统一管。
-const now = useNow(1000, () => viewActive.value && (isLiveTurn.value || retryWaiting.value), 0)
+const now = useNow(1000, () => viewActive.value && (isLiveTurn.value || retryActive.value), 0)
 
 const turnSummaries = computed<TurnSummary[]>(() =>
   computeTurnSummaries(messages.value, now.value, { live: isLiveTurn.value }),
@@ -946,16 +975,24 @@ async function shareSession(): Promise<void> {
   }
 }
 
-/** 取消引擎正在等待的自动重试退避（abort_retry）；结果以系统行形式落进消息流 */
+/** 取消自动重试；结果以系统行形式落进消息流 */
 const cancellingRetry = ref(false)
 
+/**
+ * 停止自动重试。
+ *
+ * 两段窗口用不同的 RPC：退避期只有 `abort_retry` 能唤醒 omp（它中止退避的 sleep）；
+ * 重试请求已发出后 abort_retry 已无效（retryAbortController 已释放），必须走
+ * 普通 `abort` 打断在途回合。入口合成一个，用户不必知道自己在哪一段。
+ */
 async function cancelEngineRetry(): Promise<void> {
   const session = props.session
-  // cancellingRetry：退避中按钮在 auto_retry_end 到达前一直可点，连点会重复下发
-  if (!session || !status.value.retrying || cancellingRetry.value) return
+  // cancellingRetry：按钮在对应帧到达前一直可点，连点会重复下发
+  if (!session || !retryActive.value || cancellingRetry.value) return
   cancellingRetry.value = true
   try {
-    await session.abortRetry()
+    if (status.value.retrying) await session.abortRetry()
+    else await session.abort()
   } catch (error) {
     toast(`${t('common.actionFailed', { reason: error instanceof Error ? error.message : String(error) })}`, {
       type: 'error',
@@ -996,7 +1033,7 @@ async function toggleEngineCompaction(enabled: boolean): Promise<void> {
  *  这类变化单独挂一针，防止内容悄悄变宽把胶囊顶出去。放在这里是因为依赖的
  *  computed（sessionTokensText / historyChipText）此时都已初始化（watch 注册
  *  时会立即跑一次 getter，放早了会踩 TDZ）。
- *  retrying / usageLimitChip 也必须进来：这两枚芯片的出现/消失同样只改 scrollWidth，
+ *  retryActive / usageLimitChip 也必须进来：这两枚芯片的出现/消失同样只改 scrollWidth，
  *  而它们没有 statusHideLevel 门控（用量限制可持续数小时），漏掉就会把末尾的
  *  上下文胶囊挤出可视区。 */
 watch(
@@ -1006,7 +1043,7 @@ watch(
     currentSpeed.value,
     sessionTokensText.value,
     historyChipText.value,
-    status.value.retrying,
+    retryActive.value,
     usageLimitChip.value,
   ],
   () => {
@@ -1057,12 +1094,12 @@ watch(
         <span>{{ t(sessionUi.proseOnly ? 'omp.proseOnlyOff' : 'omp.proseOnlyOn') }}</span>
       </button>
       <MyTag v-if="status.fastMode" size="small" type="warning">{{ t('omp.fastMode') }}</MyTag>
-      <!-- 引擎正在等自动重试退避：期间既不流式也不结束，没有这个入口用户只能干等
-           （退避可达数十秒）。点击调 abort_retry，omp 会回一条「已取消」。
-           exited 一并拦：进程若在退避中途断掉，auto_retry_end 永远不来，
-           标记会僵在 true 上，留一个点了没反应的按钮。 -->
+      <!-- 自动重试进行中（退避或请求在途）：两段窗口会话都不产帧，没有这个入口
+           用户只能干等。点击按阶段选 RPC（见 cancelEngineRetry）。
+           exited 一并拦：进程若在重试中途断掉，auto_retry_end 永远不来，
+           标记会僵住，留一个点了没反应的按钮。 -->
       <button
-        v-if="status.retrying && !status.exited"
+        v-if="retryActive && !status.exited"
         type="button"
         class="status-item retry-chip"
         :class="{ 'is-busy': cancellingRetry }"
@@ -1354,8 +1391,9 @@ watch(
       />
 
       <!-- 提问已发出、omp 还没有任何回应：先给出「思考中」占位并滚动到位，
-           否则用户消息下面一片空白，看不出任务到底有没有在跑 -->
-      <div v-if="awaitingResponse || retryWaiting" class="assistant-row pending-row">
+           否则用户消息下面一片空白，看不出任务到底有没有在跑。
+           自动重试期同样走这里（退避倒计时 / 在途已等秒数），两段都只靠占位表达。 -->
+      <div v-if="awaitingResponse || retryActive" class="assistant-row pending-row">
         <span class="thinking-block is-pending">
           <MyIcon name="Loading" class="thinking-icon is-spin" />
           <span class="thinking-label">{{ t(pendingLabel.key, pendingLabel.params) }}</span>
@@ -1407,6 +1445,7 @@ watch(
       :session="session"
       @jump="jumpToMessage"
       @branched="(text) => emit('branched', text)"
+      @session-switched="emit('session-switched')"
     />
 
     <!-- 侧问面板已迁到会话区右侧停靠（见 index.vue），不再是浮层 -->
@@ -1574,7 +1613,13 @@ watch(
 .float-tools {
   position: absolute;
   right: $space-4;
-  bottom: $space-3;
+  /* 底部让出悬浮输入卡的高度：输入卡是 absolute 贴在 .session-stream 底，
+     与本容器同底边，且 z-index 同为 8——同层后渲染者赢，按钮会被输入卡
+     压住（2026-11-05 用户报「历史问题和侧问看不见了」，正是
+     .session-stream 的 padding-bottom 改成 0 之后 buttons 落进了卡区）。
+     --composer-h 与 .message-list 的 padding-bottom 同一个变量，
+     卡高随 autosize / 队列 / 附件变化时这里自动跟上。 */
+  bottom: calc(var(--composer-h, var(--composer-min-height, 110px)) + #{$space-3});
   z-index: 8;
   display: flex;
   flex-direction: column;

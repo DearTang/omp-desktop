@@ -42,6 +42,7 @@ export const OMP_WEB_SEARCH_PROVIDERS = [
   'searxng',
   'startpage',
   'duckduckgo',
+  'keenable',
   'ecosia',
   'google',
   'mojeek',

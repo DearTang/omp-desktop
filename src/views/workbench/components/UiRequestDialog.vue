@@ -966,7 +966,16 @@ function confirmEditor() {
       </div>
 
       <template v-else-if="request.kind === 'input'">
-        <MyInput v-model="inputValue" autofocus @keydown.enter="confirmInput" />
+        <!-- secret：扩展要求掩码（ctx.ui.input({ secret: true })），按密码框渲染。
+             MyInput 用 inheritAttrs:false + v-bind="$attrs" 把 type 透传给 ElInput，
+             这里直接给 type="password" 即可（不走 show-password，避免一键回显）。 -->
+        <MyInput
+          v-model="inputValue"
+          :type="request.secret ? 'password' : 'text'"
+          :autocomplete="request.secret ? 'off' : undefined"
+          autofocus
+          @keydown.enter="confirmInput"
+        />
       </template>
 
       <template v-else-if="request.kind === 'editor'">

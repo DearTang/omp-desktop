@@ -66,6 +66,20 @@ pub struct OmpConfigSnapshot {
     /// `task.maxConcurrency`：单会话内可并发的子智能体数上限（omp 默认 32，未设置为 None）。
     /// 引擎侧是 session 级信号量——「每个会话各算一份」，多开会话的总并发是该值的倍数。
     pub task_max_concurrency: Option<u64>,
+    /// `task.perCallModel`（18.14.2+）：off | eval | on。
+    /// 任务项或 eval `agent()`/`workpool()` 能否指定单个模型。
+    pub task_per_call_model: String,
+    /// `task.maxEffort`：子智能体思考档位上限（minimal..max）。
+    pub task_max_effort: String,
+    /// `hindsight.globalScope`（18.16.0+）：记忆能否存成 global 作用域供所有项目召回。
+    /// 需要 hindsight.scoping 为 global 或 per-project-tagged 才真正生效。
+    /// `None` = 未设置（回退 omp 默认 false）——**不能合并成 false**：前端要据此
+    /// 判断「用户改过没」，合并后一次保存就会把已有的 true 抹掉。
+    pub hindsight_global_scope: Option<bool>,
+    /// `btw.inject`（18.16.0+）：侧问草稿的 `<inject>` 块可注入主会话。
+    pub btw_inject: Option<bool>,
+    /// `composer.predictionAlternatives`（18.16.0+）：一次预测请求返回多个候选。
+    pub composer_prediction_alternatives: Option<bool>,
     /// 当前工作区项目级配置（只读展示）：`<cwd>/.omp/config.yml`
     pub project_path: String,
     pub project_exists: bool,
@@ -96,6 +110,19 @@ pub struct OmpConfigPatch {
     /// 「显式 null」分开：缺失 → `None`，null → `Some(None)`，数值 → `Some(Some(n))`。
     #[serde(default, deserialize_with = "double_option")]
     pub task_max_concurrency: Option<Option<u64>>,
+    /// `task.perCallModel`：off | eval | on（空串 = 删键）。
+    pub task_per_call_model: Option<String>,
+    /// `task.maxEffort`：minimal | low | medium | high | xhigh | max（空串 = 删键）。
+    pub task_max_effort: Option<String>,
+    /// `hindsight.globalScope`：外层 None = 不修改；内层 None = 删键（回退 omp 默认 false）。
+    #[serde(default, deserialize_with = "double_option")]
+    pub hindsight_global_scope: Option<Option<bool>>,
+    /// `btw.inject`：外层 None = 不修改；内层 None = 删键（回退 omp 默认 false）。
+    #[serde(default, deserialize_with = "double_option")]
+    pub btw_inject: Option<Option<bool>>,
+    /// `composer.predictionAlternatives`：外层 None = 不修改；内层 None = 删键（回退 omp 默认 false）。
+    #[serde(default, deserialize_with = "double_option")]
+    pub composer_prediction_alternatives: Option<Option<bool>>,
 }
 
 /// 「缺字段 / null / 有值」三态反序列化：缺失 → None，null → Some(None)，值 → Some(Some(v))。
@@ -368,6 +395,33 @@ fn set_string(root: &mut Value, path: &[&str], value: &str) -> Result<(), String
     set_at(root, path, Some(Value::String(trimmed.to_string())))
 }
 
+/// `task.perCallModel` 的合法值（omp 18.14.2+）。
+const TASK_PER_CALL_MODES: [&str; 3] = ["off", "eval", "on"];
+
+/// `task.maxEffort` 的合法值（omp 的思考档位阶梯，不含 off——那是独立开关）。
+const TASK_MAX_EFFORTS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// 写入一个受值域约束的字符串键（enum）。
+///
+/// **与 `set_task_max_concurrency` 同一条理由**：UI 传来的值必须在这里过一遍值域
+/// 再落盘。这两个键都是 omp 的 enum，写进清单外的值会让 omp 启动即退
+///（config.yml 是严格加载），而用户看到的是「一开会话就退出」这种没法自证的故障。
+/// 空串 = 删键（回退引擎默认），与 `set_string` 一致。
+fn set_enum_string(root: &mut Value, path: &[&str], value: &str, allowed: &[&str]) -> Result<(), String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return remove_at(root, path);
+    }
+    if !allowed.contains(&trimmed) {
+        return Err(format!(
+            "{} 必须是 {}（收到 {trimmed}）",
+            path.join("."),
+            allowed.join(" | ")
+        ));
+    }
+    set_string(root, path, trimmed)
+}
+
 fn set_string_list(root: &mut Value, path: &[&str], list: &[String]) -> Result<(), String> {
     let mut items: Vec<String> = Vec::new();
     for item in list {
@@ -430,6 +484,11 @@ fn snapshot(cwd: Option<&str>) -> Result<OmpConfigSnapshot, String> {
         web_search_exclude: string_list_at(&root, &["providers", "webSearchExclude"]),
         enabled_models: string_list_at(&root, &["enabledModels"]),
         task_max_concurrency: number_at(&root, &["task", "maxConcurrency"]),
+        task_per_call_model: string_at(&root, &["task", "perCallModel"]),
+        task_max_effort: string_at(&root, &["task", "maxEffort"]),
+        hindsight_global_scope: bool_at(&root, &["hindsight", "globalScope"]),
+        btw_inject: bool_at(&root, &["btw", "inject"]),
+        composer_prediction_alternatives: bool_at(&root, &["composer", "predictionAlternatives"]),
         project_path,
         project_exists,
     })
@@ -507,6 +566,26 @@ fn save_omp_config_impl(patch: OmpConfigPatch, cwd: Option<String>) -> Result<Om
             // 清空 = 删键，回退 omp 内置默认 32
             None => remove_at(&mut root, &["task", "maxConcurrency"])?,
         }
+    }
+    if let Some(value) = patch.task_per_call_model.as_deref() {
+        set_enum_string(&mut root, &["task", "perCallModel"], value, &TASK_PER_CALL_MODES)?;
+    }
+    if let Some(value) = patch.task_max_effort.as_deref() {
+        set_enum_string(&mut root, &["task", "maxEffort"], value, &TASK_MAX_EFFORTS)?;
+    }
+    // 三态：None = 不修改；Some(None) = 删键（回退 omp 默认 false）；Some(Some(v)) = 写入
+    if let Some(flag) = patch.hindsight_global_scope {
+        set_at(&mut root, &["hindsight", "globalScope"], flag.map(Value::Bool))?;
+    }
+    if let Some(flag) = patch.btw_inject {
+        set_at(&mut root, &["btw", "inject"], flag.map(Value::Bool))?;
+    }
+    if let Some(flag) = patch.composer_prediction_alternatives {
+        set_at(
+            &mut root,
+            &["composer", "predictionAlternatives"],
+            flag.map(Value::Bool),
+        )?;
     }
 
     write_root(&root)?;
@@ -1106,6 +1185,125 @@ mod tests {
 
         let value: OmpConfigPatch = serde_json::from_str(r#"{"taskMaxConcurrency": 8}"#).unwrap();
         assert_eq!(value.task_max_concurrency, Some(Some(8)));
+    }
+
+    /// 18.14.2 / 18.16.0 新增的五个键：必须能整存整取，且空值走删键。
+    ///
+    /// 这三个布尔键与 taskMaxConcurrency 同属三态（缺字段 / null / 有值）：
+    /// 少一层 Option 就会把「删键回退默认」折成「不修改」，用户一旦关过开关
+    /// 就再也回不到引擎默认。
+    #[test]
+    fn new_task_and_interaction_keys_round_trip_and_clear() {
+        let mut root = parse(
+            "task:\n  maxConcurrency: 8\nhindsight:\n  globalScope: true\nbtw:\n  inject: true\ncomposer:\n  predictionAlternatives: true\n",
+        );
+        assert_eq!(string_at(&root, &["task", "perCallModel"]), "");
+        assert_eq!(string_at(&root, &["task", "maxEffort"]), "");
+        assert_eq!(bool_at(&root, &["hindsight", "globalScope"]), Some(true));
+        assert_eq!(bool_at(&root, &["btw", "inject"]), Some(true));
+        assert_eq!(
+            bool_at(&root, &["composer", "predictionAlternatives"]),
+            Some(true)
+        );
+
+        // 三态反序列化
+        let absent: OmpConfigPatch = serde_json::from_str("{}").unwrap();
+        assert!(absent.hindsight_global_scope.is_none(), "字段缺失 = 不修改");
+        let explicit_null: OmpConfigPatch =
+            serde_json::from_str(r#"{"hindsightGlobalScope": null}"#).unwrap();
+        assert_eq!(
+            explicit_null.hindsight_global_scope,
+            Some(None),
+            "显式 null = 删键回退默认"
+        );
+        let value: OmpConfigPatch =
+            serde_json::from_str(r#"{"btwInject": true, "composerPredictionAlternatives": false}"#).unwrap();
+        assert_eq!(value.btw_inject, Some(Some(true)));
+        assert_eq!(value.composer_prediction_alternatives, Some(Some(false)));
+
+        // 写入两个字符串键 + 翻一个布尔键
+        set_string(&mut root, &["task", "perCallModel"], "eval").unwrap();
+        set_string(&mut root, &["task", "maxEffort"], "high").unwrap();
+        set_at(&mut root, &["btw", "inject"], Some(Value::Bool(false))).unwrap();
+        assert_eq!(string_at(&root, &["task", "perCallModel"]), "eval");
+        assert_eq!(string_at(&root, &["task", "maxEffort"]), "high");
+        assert_eq!(bool_at(&root, &["btw", "inject"]), Some(false));
+
+        // 删键：布尔键与空父映射一并清掉
+        remove_at(&mut root, &["btw", "inject"]).unwrap();
+        assert_eq!(bool_at(&root, &["btw", "inject"]), None);
+        assert!(!render(&root).contains("btw"), "应连带清掉空的 btw 段");
+        // 未涉及的键不受影响
+        assert_eq!(number_at(&root, &["task", "maxConcurrency"]), Some(8));
+        assert_eq!(bool_at(&root, &["hindsight", "globalScope"]), Some(true));
+    }
+
+    /// 回归：snapshot 的三个布尔键必须区分「未设置」与「显式 false」。
+    ///
+    /// 曾经的实现是 `.unwrap_or(false)`：两者被合并，前端拿到 false 后无从判断
+    /// 「用户改过没」，于是保存时一律提交 false——用户在表单里改了**别的**项，
+    /// 一次保存就把 omp 里已有的 true 抹成默认值，且没有任何提示。
+    #[test]
+    fn boolean_snapshot_keys_keep_unset_distinct_from_false() {
+        // 未设置：必须是 None，不能是 Some(false)
+        let root = parse("task:\n  maxConcurrency: 8\n");
+        assert_eq!(bool_at(&root, &["hindsight", "globalScope"]), None);
+        assert_eq!(bool_at(&root, &["btw", "inject"]), None);
+        assert_eq!(bool_at(&root, &["composer", "predictionAlternatives"]), None);
+
+        // 显式 false：必须是 Some(false)
+        let root = parse("hindsight:\n  globalScope: false\nbtw:\n  inject: false\ncomposer:\n  predictionAlternatives: false\n");
+        assert_eq!(bool_at(&root, &["hindsight", "globalScope"]), Some(false));
+        assert_eq!(bool_at(&root, &["btw", "inject"]), Some(false));
+        assert_eq!(
+            bool_at(&root, &["composer", "predictionAlternatives"]),
+            Some(false)
+        );
+
+        // 显式 true：必须是 Some(true)
+        let root = parse("btw:\n  inject: true\n");
+        assert_eq!(bool_at(&root, &["btw", "inject"]), Some(true));
+    }
+
+    /// 回归：两个 enum 键必须拒收清单外的值。
+    ///
+    /// 曾经的实现直接用 `set_string`：调用方传 `"always"` / `"ultra"` 也照写，
+    /// 而 omp 对 config.yml 是**严格**加载——启动即退，用户看到的是
+    /// 「一开会话就退出」，既无法自证也没法自己修。
+    #[test]
+    fn enum_keys_reject_values_outside_omp_domain() {
+        let mut root = parse("task:\n  maxConcurrency: 8\n");
+
+        // 合法值：照写
+        set_enum_string(&mut root, &["task", "perCallModel"], "eval", &TASK_PER_CALL_MODES).unwrap();
+        assert_eq!(string_at(&root, &["task", "perCallModel"]), "eval");
+        set_enum_string(&mut root, &["task", "maxEffort"], "xhigh", &TASK_MAX_EFFORTS).unwrap();
+        assert_eq!(string_at(&root, &["task", "maxEffort"]), "xhigh");
+
+        // 清单外的值：拒绝且不留下半写状态
+        for bad in ["always", "ultra", "OFF", "on;rm", "eval on"] {
+            let error = set_enum_string(&mut root, &["task", "perCallModel"], bad, &TASK_PER_CALL_MODES)
+                .expect_err(&format!("{bad} 必须被拒"));
+            assert!(
+                error.contains("task.perCallModel") && error.contains(bad.trim()),
+                "错误信息要点名键与收到的值：{error}"
+            );
+            assert_eq!(
+                string_at(&root, &["task", "perCallModel"]),
+                "eval",
+                "被拒后配置必须保持原值"
+            );
+        }
+
+        // 带空白的合法值：trim 后照写（与 set_string 一致）
+        set_enum_string(&mut root, &["task", "perCallModel"], "  on  ", &TASK_PER_CALL_MODES).unwrap();
+        assert_eq!(string_at(&root, &["task", "perCallModel"]), "on");
+
+        // 空串 = 删键（回退引擎默认），与 set_string 一致
+        set_enum_string(&mut root, &["task", "perCallModel"], "  ", &TASK_PER_CALL_MODES).unwrap();
+        assert_eq!(string_at(&root, &["task", "perCallModel"]), "");
+        // 未涉及的键不受影响
+        assert_eq!(string_at(&root, &["task", "maxEffort"]), "xhigh");
     }
 
     #[test]

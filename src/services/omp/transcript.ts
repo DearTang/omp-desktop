@@ -61,6 +61,40 @@ export interface ToolCallView {
    * 成一段 JSON 塞进 output，用户在工具卡片里看到的是一坨 base64/引用而不是图片。
    */
   images?: ChatMessageImage[]
+  /**
+   * 工具输出被 omp 裁剪的元数据（18.16 Unreleased 起出现在
+   * `tool_execution_end.result.details.meta.truncation`）。
+   *
+   * 没有它，用户看到一段不完整的输出却没有任何提示—— bash 跑了 8709 行只显示
+   * 1001 行，中间 7709 行去哪了无从得知。判据是「键在」（omp 的摘要对象本身
+   * 不带 `truncated` 字段，加那道门禁会把真实形态全滤掉），老版本 omp 不发即
+   * undefined，工具卡不渲染这行。
+   */
+  truncation?: ToolOutputTruncation
+}
+
+/** 工具输出的裁剪说明（omp truncation 摘要） */
+export interface ToolOutputTruncation {
+  /** 裁剪方向：middle = 中间省略（保留首尾），head/tail = 单侧截断 */
+  direction?: string
+  /** 按什么裁的：middle / lines / bytes / chars */
+  truncatedBy?: string
+  /** 原始总行数 */
+  totalLines?: number
+  /** 实际输出的行数 */
+  outputLines?: number
+  /** 被省略掉的行数 */
+  elidedLines?: number
+  /** 被省略掉的字节数 */
+  elidedBytes?: number
+  /** 行宽超上限被按列裁掉的行数 */
+  columnTruncatedLines?: number
+  /** 列宽上限（字符数） */
+  columnMax?: number
+  /** 列裁涉及的行范围（omp columnTruncatedRange：{first,last}） */
+  columnTruncatedRange?: { first?: number; last?: number }
+  /** 输出最小化过滤器改写前后的大小（`Minimized: git 120.4KB → 3.2KB`） */
+  minimized?: { filter?: string; inputBytes?: number; outputBytes?: number }
 }
 
 export interface ChatMessageImage {
@@ -323,12 +357,36 @@ export interface AgentStatus {
    */
   autoCompactionEnabled: boolean
   /**
-   * 引擎正在等自动重试的退避间隔（auto_retry_start → auto_retry_end）。
+   * 引擎正在等自动重试的**退避**（auto_retry_start → 退避到点）。
    *
    * 退避可达数十秒（受 retry.maxDelayMs 约束），期间会话既不在流式也不结束，
    * 用户想停只能靠 abort_retry —— 没有这个标记，界面就无从提供取消入口。
+   * 退避结束（重试回合 agent_start）即转假：这段时间 abort_retry 已无效，
+   * 取消入口必须跟着收起，否则留一个点了没反应的按钮。
    */
   retrying: boolean
+  /**
+   * 重试 saga 仍在进行（auto_retry_start → auto_retry_end / 回合终态）。
+   *
+   * 与 `retrying` 的分工：retrying 只覆盖退避那一段，而退避结束后重试请求
+   * 真正在途的等待往往长得多（限流时上游几十秒到几分钟才回首个 token）。
+   * 这段时间 `streaming` 虽为真，却可能长时间没有任何 message/tool 帧——界面
+   * 此前既无占位也无计时，用户看到的就是「说好 1 秒后重试，然后卡死」
+   * （实测报障）。> 0 即 saga 未结束，界面据此持续给出「正在重试（第 a/b 次）」。
+   */
+  retryAttempt: number
+  /** 本次重试 saga 的次数上限（omp maxAttempts），0 = 未上报 */
+  retryMaxAttempts: number
+  /** 本次重试开始的客户端时刻（ms）：在途期显示「已等待 N 秒」，0 = 无重试 */
+  retryStartedAt: number
+  /**
+   * 本轮重试回合是否已吐出可见产出（正文 / 思考 / 工具卡）。
+   *
+   * 占位只在「重试已发出、用户还什么都没看到」时有用；一旦有真实内容，
+   * 消息本身就在走，再挂一个「正在重试」反而盖住产出。每轮 auto_retry_start
+   * 复位，auto_retry_end 一并清掉。
+   */
+  retryProduced: boolean
   /**
    * 自动重试退避的到期时刻（客户端时钟 ms）：0 = 当前没有在等重试。
    *
@@ -471,6 +529,10 @@ export function createTranscriptState(): TranscriptState {
       slowModeScope: '',
       autoCompactionEnabled: true,
       retrying: false,
+      retryAttempt: 0,
+      retryMaxAttempts: 0,
+      retryStartedAt: 0,
+      retryProduced: false,
       retryDeadline: 0,
     },
     uiRequests: [],
@@ -766,6 +828,63 @@ function upsertTool(tools: ToolCallView[], id: string, name: string): ToolCallVi
   return created
 }
 
+/**
+ * `tool_execution_end.result.details` → 裁剪说明；没有裁剪信息返回 null。
+ *
+ * omp 的两处落点（18.16 实测）：
+ * - `meta.truncation`：中间省略（保留首尾）与单侧截断，带
+ *   `{direction, truncatedBy, totalLines, outputLines, elidedLines, elidedBytes}`；
+ * - `meta.limits.columnTruncated`：行宽超过 `maxColumn` 被按列裁掉，带
+ *   `{maxColumn, unit, lines?: {first, last}}`。**行数不在这个子对象里**——omp 的
+ *   summary 把 `columnTruncatedLines` 与 `columnMax` 并列在顶层，而
+ *   `truncationFromSummary` 只把后两组键搬进 limits，行数留在 summary 顶层，
+ *   因此这里两处都试（`details.columnTruncatedLines` 优先）。
+ *
+ * **判据是「键在」而非 `truncated: true`**：omp 这个摘要对象本身就不带 `truncated`
+ * 字段（cli.js `truncationFromSummary` 只写 direction/truncatedBy/totalLines/…），
+ * 加那道门禁会把真实形态全滤掉。老版本 omp 两者都不发，返回 null 即不渲染提示。
+ *
+ * 两处同时存在时都保留——「省略了 7709 行」与「另有 3 行超宽被裁」是两件独立的事，
+ * 合成一条会让用户漏掉其中一半。
+ */
+export function parseToolTruncation(details: unknown): ToolOutputTruncation | null {
+  if (!isRecord(details)) return null
+  const meta = details.meta
+  if (!isRecord(meta)) return null
+  const truncation: ToolOutputTruncation = {}
+  const t = meta.truncation
+  if (isRecord(t)) {
+    truncation.direction = str(t, 'direction') || undefined
+    truncation.truncatedBy = str(t, 'truncatedBy') || undefined
+    truncation.totalLines = num(t, 'totalLines')
+    truncation.outputLines = num(t, 'outputLines')
+    truncation.elidedLines = num(t, 'elidedLines')
+    truncation.elidedBytes = num(t, 'elidedBytes')
+  }
+  const limits = meta.limits
+  const column = isRecord(limits) ? limits.columnTruncated : undefined
+  if (isRecord(column)) {
+    truncation.columnMax = num(column, 'maxColumn')
+    truncation.columnTruncatedLines = num(details, 'columnTruncatedLines') ?? num(column, 'columnTruncatedLines')
+    const range = column.lines
+    if (isRecord(range)) {
+      truncation.columnTruncatedRange = {
+        first: num(range, 'first'),
+        last: num(range, 'last'),
+      }
+    }
+  }
+  const minimized = meta.minimized
+  if (isRecord(minimized)) {
+    truncation.minimized = {
+      filter: str(minimized, 'filter') || undefined,
+      inputBytes: num(minimized, 'inputBytes'),
+      outputBytes: num(minimized, 'outputBytes'),
+    }
+  }
+  return Object.keys(truncation).length ? truncation : null
+}
+
 
 /* ---------- extension 的 setStatus / setWidget ----------
  *
@@ -974,6 +1093,8 @@ function parseUiRequest(record: RawFrame): OmpUiRequest {
     message: str(record, 'message', 'text', 'content', 'body'),
     options,
     url: str(record, 'url', 'link') || undefined,
+    // 掩码请求（ctx.ui.input({ secret: true })）：只在 input 上有意义，其它类型忽略
+    secret: kind === 'input' && bool(record, 'secret') === true ? true : undefined,
     // ask 的问题清单：仅 ask 请求携带；其它类型保持 undefined（UI 据此分支）
     questions: kind === 'ask' ? parseAskQuestions(field(record, 'questions')) : undefined,
     requestedAt: Date.now(),
@@ -1597,6 +1718,13 @@ function applyAgentEventGroup(state: TranscriptState, frame: RawFrame, type: str
       state.status.streaming = true
       // 新回合开始 = 退避已结束。auto_retry_end 是正常路径，但退避被新回合顶掉时
       // 它可能永不到达（此时 retrying 会挂到会话结束，而 exited 守卫只覆盖进程死亡）。
+      //
+      // 只清退避窗口，**不清重试 saga**：重试回合的 agent_start 之后，请求真正在途，
+      // 而限流下首个 token 可能要几十秒到几分钟——那正是用户报「说好 1 秒后重试却
+      // 卡死」的那一段。saga 由 auto_retry_end / 失败终态 / 用户接管收尾。
+      // 起点改记在此刻：占位文案接力（「N 秒后发出请求」 → 「已等待 M 秒」），
+      // 两段的计数各自从自己的窗口起算，读起来不会先跳一大截。
+      if (state.status.retryStartedAt > 0) state.status.retryStartedAt = Date.now()
       state.status.retrying = false
       state.status.retryDeadline = 0
       // 新回合开始：清掉上一回合的失败标记（侧栏红点 → 橙点）
@@ -1607,7 +1735,18 @@ function applyAgentEventGroup(state: TranscriptState, frame: RawFrame, type: str
       break
     }
     case 'agent_end': {
-      if (bool(frame, 'isTerminal') !== false) state.status.streaming = false
+      if (bool(frame, 'isTerminal') !== false) {
+        state.status.streaming = false
+        // 兜底收 saga：某些终止路径（上游直接结束、扩展报错）不发 auto_retry_end，
+        // 不清的话 retryStartedAt 会留到下一次失败，把「已等待 N 秒」从旧起点算起。
+        // 只清非退避期（retrying=true 说明退避还在，settle 只是上一回合的收尾）。
+        if (!state.status.retrying) {
+          state.status.retryAttempt = 0
+          state.status.retryMaxAttempts = 0
+          state.status.retryStartedAt = 0
+          state.status.retryProduced = false
+        }
+      }
       break
     }
   }
@@ -1665,6 +1804,8 @@ function applyToolEventGroup(state: TranscriptState, frame: RawFrame, type: stri
       tool.lastActivityAt = Date.now()
       // 工具卡片已经可见 = 有产出了，撤掉「等待回应」占位
       state.status.awaitingResponse = false
+      // 重试回合里出现工具卡同样算产出：卡片在走，占位不该再压在上面
+      if (state.status.retryStartedAt > 0) state.status.retryProduced = true
       break
     }
     case 'tool_execution_update': {
@@ -1695,6 +1836,11 @@ function applyToolEventGroup(state: TranscriptState, frame: RawFrame, type: stri
           str(frame, 'status'),
         )
         tool.durationMs = num(frame, 'durationMs', 'duration_ms', 'duration')
+        // 裁剪说明：omp 裁过的输出必须在卡片上说明裁了什么，否则用户看到的
+        // 是「不完整但没有任何提示」的一段文本（实测 8709 行只显示 1001 行）
+        const truncation = parseToolTruncation(isRecord(result) ? result.details : undefined)
+        if (truncation) tool.truncation = truncation
+        else delete tool.truncation
         // 结束时刻（客户端时钟）：轮计时证据之一（被打断的轮里它常晚于最后一条消息的 completedAt）
         tool.endedAt = Date.now()
         tool.lastActivityAt = tool.endedAt
@@ -1796,6 +1942,14 @@ function applyEngineEventGroup(state: TranscriptState, frame: RawFrame, type: st
       const attempt = num(frame, 'attempt') ?? 0
       const maxAttempts = num(frame, 'maxAttempts') ?? 0
       const delayMs = Math.max(0, num(frame, 'delayMs') ?? 0)
+      // saga 信息：退避结束后界面还要靠它继续显示「正在重试（第 a/b 次）」。
+      // 重试次数与起始时刻按**首次**一帧记：同一 saga 里 omp 每轮都发
+      // auto_retry_start，逐帧覆盖会让「已等待 N 秒」每轮归零。
+      if (state.status.retryStartedAt === 0) state.status.retryStartedAt = Date.now()
+      state.status.retryAttempt = attempt
+      state.status.retryMaxAttempts = maxAttempts
+      // 新一轮退避 = 上一轮的产出已作废（omp 会剥掉失败的助手回合重发）
+      state.status.retryProduced = false
       // 到期时刻交给界面做实时倒计时；文案里的秒数向上取整且下限 1 —— omp 首次
       // 退避按 500ms×抖动算只有 375~500ms，Math.round 会落成 0，
       // 「0 秒后自动重试」读起来就是倒计时走完了却没动静（本次修复的病灶）。
@@ -1812,8 +1966,7 @@ function applyEngineEventGroup(state: TranscriptState, frame: RawFrame, type: st
       break
     }
     case 'auto_retry_end': {
-      state.status.retrying = false
-      state.status.retryDeadline = 0
+      clearRetryState(state)
       // 三态判定：success=true 报成功；success=false 报取消/失败；**字段缺失报中性**。
       // 旧实现无条件中性「重试结束」；上一轮修复把缺失值落进了「成功」分支——
       // 一旦某版本在异常路径上省略 success，失败会被正面误报，方向与本次修复
@@ -2086,6 +2239,20 @@ export function setSystemLineListener(listener: ((text: string) => void) | null)
 /** 供宿主侧（自动重试等引擎）在会话流里插一条系统行：与 omp 自身提示同构 */
 export function pushSystemLine(state: TranscriptState, text: string): void {
   pushSystem(state, text)
+}
+
+/**
+ * 收掉整套重试状态（退避 + saga）。引擎侧由 auto_retry_end 帧驱动，
+ * 桌面端错误码重试在自己的取消 / 失败 / 成功出口调用。
+ */
+export function clearRetryState(state: TranscriptState): void {
+  const status = state.status
+  status.retrying = false
+  status.retryDeadline = 0
+  status.retryAttempt = 0
+  status.retryMaxAttempts = 0
+  status.retryStartedAt = 0
+  status.retryProduced = false
 }
 
 /**
@@ -2497,7 +2664,11 @@ function applyMessageEvent(state: TranscriptState, phase: string, frame: RawFram
   }
 
   // 助手开始产出可见内容（思考/正文/工具卡片）→ 「等待回应」占位交给真实内容接管
-  if (target.thinking || target.text || target.tools.length) state.status.awaitingResponse = false
+  if (target.thinking || target.text || target.tools.length) {
+    state.status.awaitingResponse = false
+    // 重试回合真的开始出内容了：消息流末尾的「重试中」占位让位给正文
+    if (state.status.retryStartedAt > 0) state.status.retryProduced = true
+  }
 
   const partial = sub(event ?? {}, 'partial')
   const usage = sub(partial ?? {}, 'usage')

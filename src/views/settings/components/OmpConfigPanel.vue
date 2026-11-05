@@ -36,8 +36,18 @@ import {
   OMP_WEB_SEARCH_PROVIDERS,
   type OmpModelRole,
 } from '@/config/ompSettings'
+import { OMP_EFFORT_ORDER } from '@/services/omp/thinking-levels'
 
 defineOptions({ name: 'OmpConfigPanel' })
+
+/**
+ * `task.perCallModel` 三档（omp 18.14.2+；off = 关掉单模型指定）。
+ *
+ * 只作下拉候选：**值域校验在 Rust 侧**（`omp_config.rs` 的 `TASK_PER_CALL_MODES`），
+ * 那里是最后防线——前端下拉只是让用户不必手打。omp 若新增档位，改 Rust 常量即可，
+ * 这里漏改只会让新档位暂不出现在下拉里，不会写坏配置。
+ */
+const OMP_TASK_PER_CALL_MODES = ['off', 'eval', 'on'] as const
 
 interface RoleRow {
   role: string
@@ -77,6 +87,17 @@ const webSearchExclude = ref<string[]>([])
  * null = 未设置 → 保存时删键 → 回退 omp 内置默认 32。
  */
 const taskMaxConcurrency = ref<number | null>(null)
+/** 子智能体能否被指定单个模型（omp `task.perCallModel`，18.14.2+） */
+const taskPerCallModel = ref('')
+/** 子智能体思考档位上限（omp `task.maxEffort`） */
+const taskMaxEffort = ref('')
+/** 记忆全局作用域（omp `hindsight.globalScope`，18.16.0+）。
+ *  null = 未设置：保存时**不提交这个键**，避免把用户已有的 true 抹成默认 false */
+const hindsightGlobalScope = ref<boolean | null>(null)
+/** 侧问草稿注入主会话（omp `btw.inject`，18.16.0+） */
+const btwInject = ref<boolean | null>(null)
+/** 一次预测返回多个候选（omp `composer.predictionAlternatives`，18.16.0+） */
+const composerPredictionAlternatives = ref<boolean | null>(null)
 
 /** 高级：整份 YAML */
 const rawDraft = ref('')
@@ -120,6 +141,11 @@ function apply(snapshot: OmpConfigSnapshot) {
   webSearchOrder.value = [...snapshot.webSearchOrder]
   webSearchExclude.value = [...snapshot.webSearchExclude]
   taskMaxConcurrency.value = snapshot.taskMaxConcurrency ?? null
+  taskPerCallModel.value = snapshot.taskPerCallModel ?? ''
+  taskMaxEffort.value = snapshot.taskMaxEffort ?? ''
+  hindsightGlobalScope.value = snapshot.hindsightGlobalScope ?? null
+  btwInject.value = snapshot.btwInject ?? null
+  composerPredictionAlternatives.value = snapshot.composerPredictionAlternatives ?? null
 }
 
 async function load() {
@@ -207,6 +233,14 @@ async function save() {
         taskMaxConcurrency.value === null
           ? null
           : Math.min(64, Math.max(1, Math.round(taskMaxConcurrency.value))),
+      taskPerCallModel: taskPerCallModel.value,
+      taskMaxEffort: taskMaxEffort.value,
+      // 三个布尔开关：未设置（null）时**不提交这个键**。此前无条件传 false，
+      // 用户从没点过这个开关、只是在表单里改了别的项，一次保存就把 omp 里
+      // 已有的 true 抹成默认 false——配置被静默改写且无从察觉。
+      hindsightGlobalScope: hindsightGlobalScope.value ?? undefined,
+      btwInject: btwInject.value ?? undefined,
+      composerPredictionAlternatives: composerPredictionAlternatives.value ?? undefined,
     }
 
     apply(await saveOmpConfig(patch, settings.activeWorkspace || undefined))
@@ -426,6 +460,55 @@ function runConfigList() {
             :aria-label="t('omp.configTaskConcurrency')"
           />
           <span class="field-hint">{{ t('omp.configTaskConcurrencyHint') }}</span>
+        </div>
+      </div>
+      <!-- 子智能体模型指定（18.14.2+）：默认 off。开了之后任务项与 eval 的
+           agent()/workpool() 才能把某个确切模型塞给子智能体，否则模型由角色决定。 -->
+      <div class="field-row">
+        <span class="field-label">{{ t('omp.configTaskPerCallModel') }}</span>
+        <div class="field-control">
+          <el-select v-model="taskPerCallModel" class="wide-control" clearable>
+            <el-option v-for="item in OMP_TASK_PER_CALL_MODES" :key="item" :label="item" :value="item" />
+          </el-select>
+          <span class="field-hint">{{ t('omp.configTaskPerCallModelHint') }}</span>
+        </div>
+      </div>
+      <!-- 子智能体思考档位上限：压住「派出去的子智能体偷偷用最高档」这类成本意外 -->
+      <div class="field-row">
+        <span class="field-label">{{ t('omp.configTaskMaxEffort') }}</span>
+        <div class="field-control">
+          <el-select v-model="taskMaxEffort" class="wide-control" clearable>
+            <el-option v-for="item in OMP_EFFORT_ORDER" :key="item" :label="item" :value="item" />
+          </el-select>
+          <span class="field-hint">{{ t('omp.configTaskMaxEffortHint') }}</span>
+        </div>
+      </div>
+      <!-- 记忆全局作用域（18.16.0+）：hindsight 后端下的跨项目记忆，默认关。
+           null = 未设置，开关显示关；点一下即显式设为 true（保存时提交）。 -->
+      <div class="field-row">
+        <span class="field-label">{{ t('omp.configHindsightGlobalScope') }}</span>
+        <div class="field-control">
+          <el-switch :model-value="hindsightGlobalScope === true" @update:model-value="hindsightGlobalScope = $event" />
+          <span class="field-hint">{{ t('omp.configHindsightGlobalScopeHint') }}</span>
+        </div>
+      </div>
+      <!-- 侧问注入主会话（18.16.0+）：侧问草稿可推送给正在跑的主回合 -->
+      <div class="field-row">
+        <span class="field-label">{{ t('omp.configBtwInject') }}</span>
+        <div class="field-control">
+          <el-switch :model-value="btwInject === true" @update:model-value="btwInject = $event" />
+          <span class="field-hint">{{ t('omp.configBtwInjectHint') }}</span>
+        </div>
+      </div>
+      <!-- 输入预测多候选（18.16.0+）：一次请求返回最多四个候选，取第一个匹配的 -->
+      <div class="field-row">
+        <span class="field-label">{{ t('omp.configPredictionAlternatives') }}</span>
+        <div class="field-control">
+          <el-switch
+            :model-value="composerPredictionAlternatives === true"
+            @update:model-value="composerPredictionAlternatives = $event"
+          />
+          <span class="field-hint">{{ t('omp.configPredictionAlternativesHint') }}</span>
         </div>
       </div>
     </section>

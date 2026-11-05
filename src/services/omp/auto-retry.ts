@@ -26,7 +26,7 @@ import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { selectorDisplayName } from '@/utils/provider-name'
 import { parseMaxTokensCeiling } from './error-explain'
 import { repairMaxTokens } from './max-tokens-repair'
-import { pushSystemLine } from './transcript'
+import { clearRetryState, pushSystemLine } from './transcript'
 import type { OmpSession } from './rpc-client'
 
 interface RetryState {
@@ -75,8 +75,11 @@ function clearTimer(state: RetryState): void {
   // 引擎路径（auto_retry_start 已写 retryDeadline）的回合收尾也会走到这里——
   // omp 退避期间先以 isTerminal:false 的 agent_end settle 上一回合，此时
   // 无条件清零会把正在倒计时的引擎退避擦掉，界面退回「看起来卡死」。
-  // 引擎占位交给 auto_retry_end / agent_start 收。
-  if (hadOwnTimer && state.session) state.session.state.status.retryDeadline = 0
+  // retrying 为真说明 omp 正在退避，那套状态归它的 auto_retry_end 收，
+  // 这里只收本模块排下的部分。
+  if (hadOwnTimer && state.session && !state.session.state.status.retrying) {
+    clearRetryState(state.session.state)
+  }
 }
 
 function clearQueuedRetries(): void {
@@ -112,6 +115,9 @@ export function cancelAutoRetry(tabId: string): void {
   state.runningGen = null
   state.attempts = 0
   state.handledFailureAt = 0
+  // 用户发了新消息 / 打断：界面上该由这一轮自己的「思考中」接管，不能还挂着
+  // 「正在重试（第 a/b 次）」。退避期不清——omp 的退避还在跑，清掉会回到无提示状态。
+  if (state.session && !state.session.state.status.retrying) clearRetryState(state.session.state)
 }
 
 /** 设置里的错误码清单口径：只留合法三位码、去重、升序（面板展示与匹配共用） */
@@ -329,8 +335,15 @@ function scheduleRetry(session: OmpSession, state: RetryState, maxAttempts: numb
     i18n.global.t('omp.autoRetryScheduled', { attempt, total: maxAttempts, seconds, code }),
   )
   // 等待期在消息流末尾挂「正在重试」倒计时占位（与引擎 auto_retry_start 同一状态位）；
-  // 到点后由 fireRetry / clearTimer 的各出口收掉，不会残留
-  session.state.status.retryDeadline = Date.now() + seconds * 1000
+  // 到点后由 fireRetry 的各出口收掉，不会残留。
+  // saga 三元组一并写：退避结束后界面靠它继续显示「已等待 N 秒」，
+  // 桌面端 /retry 在途同样可能长时间没有帧（同一份报障）。
+  const status = session.state.status
+  if (status.retryStartedAt <= 0) status.retryStartedAt = Date.now()
+  status.retryAttempt = attempt
+  status.retryMaxAttempts = maxAttempts
+  status.retryProduced = false
+  status.retryDeadline = Date.now() + seconds * 1000
 
   state.timer = setTimeout(() => {
     state.timer = null
@@ -350,14 +363,14 @@ async function fireRetry(session: OmpSession, state: RetryState, gen: number): P
   if (!useOmpSettingsStore().autoRetryEnabled) {
     state.attempts = 0
     state.handledFailureAt = 0
-    session.state.status.retryDeadline = 0
+    clearRetryState(session.state)
     return
   }
   const status = session.state.status
   if (session.isDisposed || status.exited || status.exitCode !== null || status.streaming) {
     // 等待期间会话已被关闭或用户已发起新回合：放弃本次，预算清零
     state.attempts = 0
-    session.state.status.retryDeadline = 0
+    clearRetryState(session.state)
     return
   }
   state.runningGen = gen
@@ -366,9 +379,16 @@ async function fireRetry(session: OmpSession, state: RetryState, gen: number): P
     // 已被取消：不动新链条的任何状态
     if (gen !== state.gen) return
     // omp 认为没有可重试的失败回合（例如已被恢复）：停止链条
-    if (!started) state.attempts = 0
-  // started=true 时 retryTurn 已把 awaitingResponse 置起（占位转「思考中」），这里收掉重试态
-  session.state.status.retryDeadline = 0
+    if (!started) {
+      state.attempts = 0
+      clearRetryState(session.state)
+      return
+    }
+    // 重试请求已下发：退避窗口到此结束，但 saga 继续 —— 在途期界面接着显示
+    // 「正在重试（第 a/b 次），已等待 N 秒」，由回合终态 / 下一帧 auto_retry_end 收。
+    // 起点记在此刻：文案从「N 秒后」接力到「已等待 M 秒」时不会先跳一大截。
+    status.retryStartedAt = Date.now()
+    status.retryDeadline = 0
   } catch (error) {
     if (gen !== state.gen) return
     const detail = error instanceof Error ? error.message.trim() : String(error ?? '').trim()
@@ -377,7 +397,7 @@ async function fireRetry(session: OmpSession, state: RetryState, gen: number): P
       { type: 'error' },
     )
     state.attempts = 0
-    session.state.status.retryDeadline = 0
+    clearRetryState(session.state)
   } finally {
     // 只释放属于自己的锁：新一代的 fireRetry 可能已经把 runningGen 换成自己的代数
     if (state.runningGen === gen) state.runningGen = null

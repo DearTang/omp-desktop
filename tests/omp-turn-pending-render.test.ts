@@ -89,6 +89,94 @@ describe('等待回应占位（渲染）', () => {
   })
 })
 
+/**
+ * 自动重试期间的两段窗口：退避倒计时与「重试请求在途但还没产出」。
+ *
+ * 这两段的旧表现都是界面卡死——退避期那一行静态系统行写完不再变化，
+ * 在途期占位被 agent_start 清掉、只剩一句「1 秒后自动重试」的历史记录，
+ * 用户等半小时也看不出在跑（实测报障）。
+ */
+describe('自动重试占位（渲染）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    localStorage.clear()
+    document.body.innerHTML = ''
+  })
+
+  it('退避窗口显示实时倒计时，并按秒递减', async () => {
+    vi.useFakeTimers()
+    try {
+      const session = makeSession()
+      const status = session.state.status
+      status.retrying = true
+      status.retryAttempt = 2
+      status.retryMaxAttempts = 10
+      status.retryStartedAt = Date.now()
+      status.retryDeadline = Date.now() + 8000
+
+      const wrapper = mountPane(session)
+      await wrapper.vm.$nextTick()
+      const pending = wrapper.find('.pending-row')
+      expect(pending.exists()).toBe(true)
+      expect(pending.text()).toContain('8 秒')
+      expect(pending.text()).toContain('2/10')
+
+      // 走三秒，数字必须跟着变——「1s 不变」正是报障现象
+      await vi.advanceTimersByTimeAsync(3000)
+      await wrapper.vm.$nextTick()
+      expect(wrapper.find('.pending-row').text()).toContain('5 秒')
+
+      // 退避到点（重试请求已发出）：改为「已等待 N 秒」，占位不消失
+      status.retrying = false
+      status.retryDeadline = 0
+      await vi.advanceTimersByTimeAsync(1000)
+      await wrapper.vm.$nextTick()
+      const inFlight = wrapper.find('.pending-row').text()
+      expect(inFlight).toContain('已等待')
+      expect(inFlight).toContain('2/10')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('重试回合吐出正文后占位让位给真实内容', async () => {
+    const session = makeSession()
+    const status = session.state.status
+    status.streaming = true
+    status.retryAttempt = 1
+    status.retryMaxAttempts = 10
+    status.retryStartedAt = Date.now() - 5000
+    const wrapper = mountPane(session)
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('.pending-row').exists()).toBe(true)
+
+    status.retryProduced = true
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('.pending-row').exists()).toBe(false)
+  })
+
+  it('重试结束后占位与取消入口一起收起', async () => {
+    const session = makeSession()
+    const status = session.state.status
+    status.retrying = true
+    status.retryAttempt = 1
+    status.retryMaxAttempts = 3
+    status.retryStartedAt = Date.now()
+    status.retryDeadline = Date.now() + 5000
+    const wrapper = mountPane(session)
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('.pending-row').exists()).toBe(true)
+    expect(wrapper.find('.retry-chip').exists()).toBe(true)
+
+    status.retrying = false
+    status.retryDeadline = 0
+    status.retryStartedAt = 0
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('.pending-row').exists()).toBe(false)
+    expect(wrapper.find('.retry-chip').exists()).toBe(false)
+  })
+})
+
 describe('历史加载提示缺席时的降级', () => {
   beforeEach(() => {
     setActivePinia(createPinia())

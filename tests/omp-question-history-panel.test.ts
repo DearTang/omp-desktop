@@ -76,6 +76,8 @@ function fakeSession(tree: SessionTreeView | null, userTexts: string[], override
     tabId: `qh-test-${sessionSeq}`,
     state: { status: { streaming: false, awaitingResponse: false, exited: false }, messages },
     getSessionTree: vi.fn(async () => tree),
+    // 默认走 navigate_tree（同文件内移动叶子）；老版本回退用例单独覆盖 branchAt
+    navigateTree: vi.fn(async () => ({ cancelled: false, text: '草稿' })),
     branchAt: vi.fn(async () => ({ text: '草稿', cancelled: false })),
     forkAt: vi.fn(async () => ({ text: '', cancelled: false })),
     reloadTranscript: vi.fn(async () => undefined),
@@ -169,14 +171,9 @@ describe('复制问题（清单）', () => {
 
 describe('分支动作状态机（H1 回归）', () => {
   it('动作飞行中重新拉树，动作完成后按钮仍可用（branchingId 复位）', async () => {
-    let resolveBranch: ((value: { text: string; cancelled: boolean }) => void) | undefined
+    const pending = Promise.withResolvers<{ cancelled: boolean; text: string }>()
     const session = fakeSession(viewOf(forked()), ['根提问', '分支 b1'], {
-      branchAt: vi.fn(
-        () =>
-          new Promise<{ text: string; cancelled: boolean }>((resolve) => {
-            resolveBranch = resolve
-          }),
-      ),
+      navigateTree: vi.fn(() => pending.promise),
     })
     const wrapper = await mountPanel(session)
 
@@ -189,11 +186,55 @@ describe('分支动作状态机（H1 回归）', () => {
     await wrapper.setProps({ modelValue: true })
     await nextTick()
 
-    resolveBranch?.({ text: '草稿', cancelled: false })
+    pending.resolve({ cancelled: false, text: '草稿' })
     await vi.waitFor(() => {
       const buttons = wrapper.findAll('.qh-branch-btn')
       expect(buttons.length).toBeGreaterThan(0)
       for (const button of buttons) expect(button.attributes('disabled')).toBeUndefined()
     })
+  })
+
+  it('分支走 navigate_tree：不换会话文件，因此不要求宿主迁移 tab 键', async () => {
+    const session = fakeSession(viewOf(forked()), ['根提问', '分支 b1'])
+    const wrapper = await mountPanel(session)
+
+    await wrapper.findAll('.qh-branch-btn')[0].trigger('click')
+
+    await vi.waitFor(() => expect(session.navigateTree).toHaveBeenCalledTimes(1))
+    expect(session.branchAt).not.toHaveBeenCalled()
+    expect(wrapper.emitted('session-switched')).toBeUndefined()
+    expect(wrapper.emitted('branched')?.[0]).toEqual(['草稿'])
+  })
+
+  it('老版本 omp 不认识 navigate_tree 时回退 branch，并通知宿主迁移会话 id', async () => {
+    const session = fakeSession(viewOf(forked()), ['根提问', '分支 b1'], {
+      navigateTree: vi.fn(async () => {
+        throw new Error('Unknown command: navigate_tree')
+      }),
+    })
+    const wrapper = await mountPanel(session)
+
+    await wrapper.findAll('.qh-branch-btn')[0].trigger('click')
+
+    // waitFor 直接等事件：branchAt 被调后还有 reload/refresh 两个 await 才 emit，
+    // 等中途调用会在 emit 前抢跑断言
+    await vi.waitFor(() => expect(wrapper.emitted('session-switched')).toHaveLength(1))
+    expect(session.branchAt).toHaveBeenCalledTimes(1)
+    expect(session.refreshState).toHaveBeenCalled()
+    expect(wrapper.emitted('branched')?.[0]).toEqual(['草稿'])
+  })
+
+  it('回退路径下 navigate_tree 的其它错误照常报错，不静默改走 branch', async () => {
+    const session = fakeSession(viewOf(forked()), ['根提问', '分支 b1'], {
+      navigateTree: vi.fn(async () => {
+        throw new Error('Cannot navigate the session tree while session maintenance is running')
+      }),
+    })
+    const wrapper = await mountPanel(session)
+
+    await wrapper.findAll('.qh-branch-btn')[0].trigger('click')
+
+    await vi.waitFor(() => expect(wrapper.emitted('branched')).toBeUndefined())
+    expect(session.branchAt).not.toHaveBeenCalled()
   })
 })

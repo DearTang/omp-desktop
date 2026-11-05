@@ -20,6 +20,7 @@ import {
   trimOldestTurns,
 } from '@/services/omp/transcript'
 import type { ChatMessage } from '@/services/omp/transcript'
+import type { ToolCallView } from '@/services/omp/transcript'
 import { OmpSession, RpcChunkReassembler, parseLoginProviders } from '@/services/omp/rpc-client'
 import type { RawFrame } from '@/api/omp/types'
 import type { RawSessionTreeNode } from '@/services/omp/transcript'
@@ -288,6 +289,18 @@ describe('omp transcript 归并', () => {
       { label: '直接改', value: 'direct', description: '立即写入' },
       { label: '先看diff', value: '先看diff' },
     ])
+  })
+
+  it('input 请求的 secret 掩码标记被透传（其余类型忽略）', () => {
+    const state = createTranscriptState()
+    applyFrame(state, frame('extension_ui_request', { id: 'u-secret', method: 'input', title: '令牌', secret: true }))
+    applyFrame(state, frame('extension_ui_request', { id: 'u-plain', method: 'input', title: '名字' }))
+    // secret 只对 input 有意义：editor 上即便误带也不该点亮掩码
+    applyFrame(state, frame('extension_ui_request', { id: 'u-editor', method: 'editor', title: '正文', secret: true }))
+
+    expect(state.uiRequests.find((item) => item.id === 'u-secret')?.secret).toBe(true)
+    expect(state.uiRequests.find((item) => item.id === 'u-plain')?.secret).toBeUndefined()
+    expect(state.uiRequests.find((item) => item.id === 'u-editor')?.secret).toBeUndefined()
   })
 
   it('get_state 快照写入上下文占用', () => {
@@ -1306,6 +1319,83 @@ describe('工具帧跨消息定位（end/update 无 messageId 时不能丢终态
     expect(keep?.status, '无关 end 帧不能误伤别的工具卡').toBe('running')
     const ghost = state.messages.flatMap((message) => message.tools).find((item) => item.id === 'no-such-call')
     expect(ghost).toBeUndefined()
+  })
+})
+
+/**
+ * 工具输出裁剪说明（omp 18.16 Unreleased 起在 `result.details.meta` 下给出）。
+ *
+ * 实测形态（omp 18.16.0，RPC bash 打真实引擎取证）：
+ * - 中间省略：`details.meta.truncation = {direction:"middle", truncatedBy:"middle",
+ *   totalLines:8709, outputLines:1001, elidedLines:7709, elidedBytes:45841}`
+ * - 列宽超限：`details.meta.limits.columnTruncated = {maxColumn:768, unit:"bytes"}`
+ *   （涉及行数在同级 `details.columnTruncatedLines`）
+ *
+ * 没有这些字段时（老版本 omp）必须不渲染提示，否则每张工具卡都挂一个假徽标。
+ */
+describe('工具输出裁剪说明（details.meta.truncation）', () => {
+  function runBash(details: unknown): ToolCallView | undefined {
+    const state = createTranscriptState()
+    applyFrame(state, frame('message_start', { messageId: 'm1', message: { role: 'assistant', content: [] } }))
+    applyFrame(state, frame('tool_execution_start', { toolCallId: 'tc-1', toolName: 'bash', args: {}, messageId: 'm1' }))
+    applyFrame(state, frame('tool_execution_end', {
+      toolCallId: 'tc-1',
+      toolName: 'bash',
+      result: { content: [{ type: 'text', text: 'x' }], details },
+      isError: false,
+    }))
+    return state.messages.flatMap((message) => message.tools).find((item) => item.id === 'tc-1')
+  }
+
+  it('中间省略：行数与字节都落到卡上', () => {
+    const tool = runBash({
+      wallTimeMs: 1,
+      meta: {
+        truncation: {
+          direction: 'middle',
+          truncatedBy: 'middle',
+          totalLines: 8709,
+          outputLines: 1001,
+          elidedLines: 7709,
+          elidedBytes: 45841,
+        },
+      },
+    })
+    expect(tool?.truncation?.elidedLines).toBe(7709)
+    expect(tool?.truncation?.elidedBytes).toBe(45841)
+    expect(tool?.truncation?.totalLines).toBe(8709)
+    expect(tool?.truncation?.outputLines).toBe(1001)
+  })
+
+  it('列宽超限：maxColumn 与涉及行数分别取 limits 与 details', () => {
+    const tool = runBash({
+      meta: { limits: { columnTruncated: { maxColumn: 768, unit: 'bytes', lines: { first: 3, last: 5 } } } },
+      columnTruncatedLines: 2,
+    })
+    expect(tool?.truncation?.columnMax).toBe(768)
+    expect(tool?.truncation?.columnTruncatedLines).toBe(2)
+    expect(tool?.truncation?.columnTruncatedRange).toEqual({ first: 3, last: 5 })
+  })
+
+  it('meta 里没有 truncation 也没有 limits 时不当成裁剪', () => {
+    // 老版本 omp 只发 wallTimeMs 之类，没有任何裁剪摘要
+    const tool = runBash({ wallTimeMs: 1, timeoutSeconds: 300 })
+    expect(tool?.truncation).toBeUndefined()
+  })
+
+  it('上一条的裁剪标记不能残留到下一条（delete 语义）', () => {
+    const state = createTranscriptState()
+    applyFrame(state, frame('message_start', { messageId: 'm1', message: { role: 'assistant', content: [] } }))
+    applyFrame(state, frame('tool_execution_start', { toolCallId: 'tc-1', toolName: 'bash', args: {}, messageId: 'm1' }))
+    applyFrame(state, frame('tool_execution_end', {
+      toolCallId: 'tc-1',
+      toolName: 'bash',
+      result: { content: [{ type: 'text', text: 'x' }], details: { meta: { truncation: { truncated: true, elidedLines: 5 } } } },
+    }))
+    expect(state.messages[0].tools[0].truncation?.elidedLines).toBe(5)
+    // 同一张卡再次终态且无裁剪信息：标记必须消失
+    applyFrame(state, frame('tool_execution_end', { toolCallId: 'tc-1', toolName: 'bash', result: { content: [{ type: 'text', text: 'y' }] } }))
+    expect(state.messages[0].tools[0].truncation).toBeUndefined()
   })
 })
 

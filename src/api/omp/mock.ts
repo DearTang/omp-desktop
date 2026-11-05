@@ -802,6 +802,11 @@ const MOCK_OMP_CONFIG: EventPayload = {
   webSearchExclude: [],
   enabledModels: [],
   taskMaxConcurrency: 32,
+  taskPerCallModel: 'off',
+  taskMaxEffort: '',
+  hindsightGlobalScope: false,
+  btwInject: false,
+  composerPredictionAlternatives: false,
   projectPath: 'F:\\demo\\.omp\\config.yml',
   projectExists: false,
 }
