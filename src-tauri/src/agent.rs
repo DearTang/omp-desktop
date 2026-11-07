@@ -81,6 +81,19 @@ pub struct AgentStartOptions {
     /// overlay 文件并随该路径下发；None 时不挂 overlay，由 omp 自己的 config.yml
     /// `tools.approvalMode` 决定。
     pub approval_mode: Option<String>,
+    /// 本会话允许加载的 MCP 服务器名（白名单）。
+    ///
+    /// Rust 端反算成 `--config` overlay 的 `disabledExtensions`：写入
+    /// `mcp:<全部已登记服务器 − 这份名单>`，omp 在发现阶段就把名单外的服务器剔掉
+    /// ——进程不 spawn、工具不挂、token 不占。默认（空名单）一个 MCP 都不加载。
+    ///
+    /// `None` = 不做 MCP 白名单控制（工作流 actor 等内部进程，MCP 条目一条不写）。
+    /// 名单只在当前进程的 overlay 里生效，全局 `mcp.json` 一个字节都不动，
+    /// 重开会话即回到启动时算出的允许集。
+    ///
+    /// 与 `mcp.json` 的 `enabled: false` 的区别：那个是持久化的全局登记开关（发现
+    /// 阶段直接 suppress，本会话无法开回来）；这里只在当前进程内生效。
+    pub mcp_allowed: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Clone)]
@@ -535,6 +548,18 @@ pub(crate) fn start_agent_process(
     // overlay 层优先级高于项目层与全局层，写 `off` 一定盖住用户的全局配置。
     // 它是启动期设置（会话建好后换后端要重开会话），与界面上的开关语义一致。
     let memory_off = wants_memory_off(options.excluded_tools.as_deref());
+    // 会话级 MCP 白名单：`disabledExtensions` 里的 `mcp:<name>` 让 omp 在**发现阶段**
+    // 就跳过该服务器（`loadImpl` 的 disabled 分支，capability/index.ts:196）——
+    // 进程不 spawn、工具不挂、token 不占。写入的名单是「全部已登记 − 本会话允许集」，
+    // 因此默认（允许集为空）一个 MCP 都不加载；与 `mcp.json` 的 `enabled: false`
+    // 不同，它只活在当前进程的 settings 里，不落全局配置。
+    //
+    // 并集（全局 ∪ 项目 ∪ 反算出的 mcp 条目）在 overlay 里一次算清：omp 对数组是
+    // 整体替换，只写本会话那几条会把用户关掉的 skill 在这个会话里放出来。
+    let disabled_extensions = crate::approval_overlay::disabled_extensions_for_session(
+        options.mcp_allowed.as_deref(),
+        workspace,
+    );
     if let Some(allowed) = options.allowed_tools {
         if allowed.is_empty() {
             return Err("OMP 工具白名单不能为空".into());
@@ -555,13 +580,19 @@ pub(crate) fn start_agent_process(
     let _overlay_guard = overlay_lock.lock_ignore_poison();
     let mut has_overlay = false;
     let mut has_inject = false;
-    if approval_mode.is_some() || memory_off {
+    if approval_mode.is_some() || memory_off || !disabled_extensions.is_empty() {
         // overlay 必须先落盘：omp 对 --config 是严格加载，文件缺失直接拒绝启动。
         // 写失败就得让会话启动失败——静默回落会让界面宣称的档位与引擎实际不符。
         // 用 write：本函数已持该 tab 的锁，write 按前置条件不再取锁
         // （它若内部取同一把锁就是自死锁，见函数文档）。
-        let path =
-            crate::approval_overlay::write(app, &tab_id, approval_mode.as_deref(), memory_off, false)?;
+        let path = crate::approval_overlay::write(
+            app,
+            &tab_id,
+            approval_mode.as_deref(),
+            memory_off,
+            false,
+            &disabled_extensions,
+        )?;
         args.push("--config".into());
         args.push(path.to_string_lossy().to_string());
         has_overlay = true;
@@ -827,6 +858,7 @@ pub async fn agent_start(
     proxy: Option<String>,
     guard_paths: Option<String>,
     approval_mode: Option<String>,
+    mcp_allowed: Option<Vec<String>>,
 ) -> Result<(), String> {
     // tab_id 会被 move 进 AgentStartOptions，observer 闭包需要自己那份
     let remote_tab = tab_id.clone();
@@ -866,6 +898,7 @@ pub async fn agent_start(
                 proxy,
                 guard_paths,
                 approval_mode,
+                mcp_allowed,
             },
             observers,
         )

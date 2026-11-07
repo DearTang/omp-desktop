@@ -119,12 +119,14 @@ describe('凭据不落 localStorage', () => {
     const source = blankQuotaSource('relay', '中转站')
     source.enabled = true
     commands.quotaQueryTest.mockResolvedValue({
-      providerId: 'relay',
-      providerName: '中转站',
-      planName: '',
-      accountLabel: '',
-      metrics: [],
-      fetchedAt: '2026-01-02T03:04:05.000Z',
+      snapshot: {
+        providerId: 'relay',
+        providerName: '中转站',
+        planName: '',
+        accountLabel: '',
+        metrics: [],
+        fetchedAt: '2026-01-02T03:04:05.000Z',
+      },
     })
     const store = useQuotaStore()
     await store.testSource(source)
@@ -140,12 +142,14 @@ describe('凭据不落 localStorage', () => {
     commands.quotaQueryTest.mockImplementation((source: { providerId: string }) => {
       if (source.providerId === 'a') return Promise.reject(new Error('Key 无效'))
       return Promise.resolve({
-        providerId: 'b',
-        providerName: 'B',
-        planName: '',
-        accountLabel: '',
-        metrics: [],
-        fetchedAt: '2026-01-02T03:04:05.000Z',
+        snapshot: {
+          providerId: 'b',
+          providerName: 'B',
+          planName: '',
+          accountLabel: '',
+          metrics: [],
+          fetchedAt: '2026-01-02T03:04:05.000Z',
+        },
       })
     })
     const store = useQuotaStore()
@@ -169,12 +173,14 @@ describe('凭据不落 localStorage', () => {
     // 回归：曾用单个全局 latestSeq，批量刷新时先发的源永远追不上 latestSeq，
     // 结果与错误一起被当 stale 丢掉 —— 表现为「配了多家却只显示一家」。
     const make = (id: string) => ({
-      providerId: id,
-      providerName: id,
-      planName: '',
-      accountLabel: '',
-      metrics: [],
-      fetchedAt: '2026-01-02T03:04:05.000Z',
+      snapshot: {
+        providerId: id,
+        providerName: id,
+        planName: '',
+        accountLabel: '',
+        metrics: [] as unknown[],
+        fetchedAt: '2026-01-02T03:04:05.000Z',
+      },
     })
     commands.quotaSourcesGet.mockResolvedValue([
       { ...blankQuotaSource('a', 'A'), enabled: true },

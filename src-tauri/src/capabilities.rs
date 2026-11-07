@@ -582,6 +582,35 @@ fn find_mcp_definition(cwd: Option<&str>, name: &str) -> Option<(PathBuf, JsonVa
     None
 }
 
+/**
+ * 全部已登记的 MCP 服务器名（项目级与用户级 mcp.json，含 `enabled: false` 的）。
+ *
+ * 会话 overlay 的 `disabledExtensions` 白名单反算用：禁谁 = 这份名单 − 本会话允许集。
+ * 只覆盖 mcp.json 定义的服务器——插件 / Claude 配置等第三方来源不在此列
+ * （它们不受桌面端白名单控制，照 omp 自己的发现规则加载）。
+ */
+pub(crate) fn registered_mcp_server_names(cwd: Option<&str>) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for (path, _) in mcp_json_paths(cwd) {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(root) = serde_json::from_str::<JsonValue>(&text) else {
+            continue;
+        };
+        let Some(servers) = root.get("mcpServers").and_then(|value| value.as_object()) else {
+            continue;
+        };
+        for name in servers.keys() {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() && !names.iter().any(|item| item == trimmed) {
+                names.push(trimmed.to_string());
+            }
+        }
+    }
+    names
+}
+
 fn write_mcp_file(path: &Path, root: &JsonValue) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建 MCP 配置目录失败：{e}"))?;

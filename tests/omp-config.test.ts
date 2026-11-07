@@ -11,6 +11,8 @@ import {
 import {
   OMP_APPROVAL_LABEL_KEYS,
   OMP_APPROVAL_MODES,
+  OMP_MARKETPLACE_AUTO_UPDATE,
+  OMP_MARKETPLACE_AUTO_UPDATE_LABEL_KEYS,
   OMP_MEMORY_BACKENDS,
   OMP_MEMORY_LABEL_KEYS,
   OMP_MODEL_ROLES,
@@ -33,6 +35,7 @@ describe('omp 配置可选值', () => {
     expect(Object.keys(OMP_SYMBOL_LABEL_KEYS)).toHaveLength(OMP_SYMBOL_PRESETS.length)
     expect(Object.keys(OMP_MEMORY_LABEL_KEYS)).toHaveLength(OMP_MEMORY_BACKENDS.length)
     expect(Object.keys(OMP_APPROVAL_LABEL_KEYS)).toHaveLength(OMP_APPROVAL_MODES.length)
+    expect(Object.keys(OMP_MARKETPLACE_AUTO_UPDATE_LABEL_KEYS)).toHaveLength(OMP_MARKETPLACE_AUTO_UPDATE.length)
     expect(Object.keys(OMP_ROLE_STORAGE_LABEL_KEYS)).toHaveLength(OMP_ROLE_STORAGE.length)
 
     for (const key of [
@@ -40,6 +43,7 @@ describe('omp 配置可选值', () => {
       ...Object.values(OMP_SYMBOL_LABEL_KEYS),
       ...Object.values(OMP_MEMORY_LABEL_KEYS),
       ...Object.values(OMP_APPROVAL_LABEL_KEYS),
+      ...Object.values(OMP_MARKETPLACE_AUTO_UPDATE_LABEL_KEYS),
       ...Object.values(OMP_ROLE_STORAGE_LABEL_KEYS),
     ]) {
       expectBilingual(key)
@@ -86,6 +90,18 @@ describe('omp 配置读写（浏览器预览走 mock）', () => {
     // null = 删除该键（回退 omp 内置默认 32）
     const cleared = await saveOmpConfig({ taskMaxConcurrency: null })
     expect(cleared.taskMaxConcurrency).toBeNull()
+  })
+
+  it('插件自动更新可写入、可回显，清空即删键', async () => {
+    const auto = await saveOmpConfig({ marketplaceAutoUpdate: 'auto' })
+    expect(auto.marketplaceAutoUpdate).toBe('auto')
+
+    const off = await saveOmpConfig({ marketplaceAutoUpdate: 'off' })
+    expect(off.marketplaceAutoUpdate).toBe('off')
+
+    // 空串 = 删键：回显空（omp 默认 notify），不是把空串当值存住
+    const cleared = await saveOmpConfig({ marketplaceAutoUpdate: '' })
+    expect(cleared.marketplaceAutoUpdate).toBe('')
   })
 })
 

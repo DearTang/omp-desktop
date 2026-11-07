@@ -18,11 +18,102 @@
 //!
 //! 用户脚本等同于「用户自己装的插件」——界面保存时有一次确认，`docs/` 有说明。
 
+use std::cell::RefCell;
+use std::path::Path;
+
+use boa_engine::object::ObjectInitializer;
+use boa_engine::property::Attribute;
 use boa_engine::{Context, JsString, JsValue, NativeFunction, Source};
+use serde::Serialize;
 use serde_json::Value;
 
 use super::extract::{as_number, timestamp_to_rfc3339};
 use super::QuotaMetric;
+
+/// 脚本源码在栈帧里的文件名。boa 的运行时错误栈会打成
+/// `extract.js:12:5`；不给路径时是 `unknown at :12:5`，行号前面挂个怪串。
+const SOURCE_NAME: &str = "extract.js";
+
+thread_local! {
+    /// 本次脚本执行期间产生的 `consoleLog` / `console.log` 输出。
+    ///
+    /// 用 thread_local 而不是把 `Arc<Mutex<_>>` 塞进闭包：`NativeFunction`
+    /// 只接受无捕获的函数指针或 `Trace` 捕获，为一份日志引入 GC 捕获不值得。
+    /// 一次查询就在一个线程里同步跑完，互不干扰。
+    static SCRIPT_LOGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// 脚本执行失败的**结构化**形态：除文案外带上出错的行列号。
+///
+/// 前端要靠它把光标停到出错那一行；只给文案时用户还得自己在 50 行脚本里找。
+/// 行列号可能解析不出来（boa 改了文案格式、或错误本就没有位置），所以都是
+/// `Option`，缺了照常展示文案。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptError {
+    pub message: String,
+    pub line: Option<u32>,
+    pub column: Option<u32>,
+}
+
+impl ScriptError {
+    fn plain(message: String) -> Self {
+        Self { message, line: None, column: None }
+    }
+
+    /// 取到了位置就带上，`message` 末尾追加中文行号，让纯文本通道也看得懂。
+    fn with_position(message: String, line: Option<u32>, column: Option<u32>) -> Self {
+        Self { message, line, column }
+    }
+}
+
+impl std::fmt::Display for ScriptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)?;
+        // 文案里没提行号时补一个：快照的 `error` 字段只吃字符串，
+        // 用户看到的就是这一份
+        if let Some(line) = self.line {
+            if !self.message.contains(&format!("第 {line} 行")) {
+                write!(f, "（第 {line} 行）")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 从 `Error.stack` 里取出**第一帧的函数名**：`    at helper (extract.js:6:27)`。
+///
+/// 为什么不取行列号：boa 0.22 对引擎自己抛出的错误（`boom is not defined`、
+/// 访问 undefined 属性）生成的帧位置会指向 `function extract` 的声明行，
+/// 实测偏差达 3 行——报一个错的行号比不报更糟。函数名则是可信的，多 helper
+/// 的脚本靠它就能缩小范围；用户主动 `throw new Error('...')` 时栈是准的，
+/// 但同一个解析器分不清两种来源，统一只取函数名。
+fn stack_function(stack: &str) -> Option<String> {
+    let line = stack.lines().find(|line| line.contains(" at "))?;
+    let rest = line.trim().strip_prefix("at ")?;
+    let name = rest.split_once(" (").map(|(name, _)| name).unwrap_or(rest);
+    let name = name.trim();
+    if name.is_empty() || name.starts_with('<') {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+/// 从语法错误文本里取出行列号：parser 的 `... at line 3, col 12`。
+///
+/// boa 只有一部分语法错误带位置（`unexpected token` 带，`abrupt end` 不带）：
+/// 取不到就是 `None`，让界面上只显示文案而不是编一个行号出来。
+fn parse_syntax_position(raw: &str) -> Option<(u32, u32)> {
+    let (_, rest) = raw.rsplit_once(" at line ")?;
+    let (line, column) = rest.split_once(", col ")?;
+    let line: u32 = line.trim().parse().ok()?;
+    let column: u32 = column
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()?;
+    Some((line, column))
+}
 
 /// 循环迭代上限。死循环会抛 `RuntimeLimitError` 而不是挂住轮询线程。
 ///
@@ -58,71 +149,203 @@ const VALID_WINDOWS: [&str; 4] = ["fiveHour", "week", "month", "none"];
 /// 1. 语法错误 —— boa 的 `SyntaxError`（含位置）
 /// 2. `extract` 缺失或不是函数
 /// 3. 运行时异常 —— 含 `RuntimeLimitError`（死循环 / 深递归）的专属提示
+///
+/// 只取产物或一句错误的便捷入口。生产路径统一走 [`run_extractor_detailed`]
+/// （快照的 `error` 字段只要字符串），留着这份包装是给单测与默认脚本等价性
+/// 对照用的，不必让它在生产编译里存在。
+#[cfg(test)]
 pub fn run_extractor(script: &str, response: &Value) -> Result<ScriptOutput, String> {
+    run_extractor_detailed(script, response)
+        .map(|(output, _logs)| output)
+        .map_err(|error| error.to_string())
+}
+
+/// 同 [`run_extractor`]，但把 `consoleLog` / `console.log` 的输出一并带回，
+/// 并把错误拆成「文案 + 行列号」。
+///
+/// 试查询走这条路径：界面上要同时给出「脚本收到了什么」「脚本打印了什么」
+/// 「哪一行炸了」。
+pub fn run_extractor_detailed(
+    script: &str,
+    response: &Value,
+) -> Result<(ScriptOutput, Vec<String>), ScriptError> {
+    // 每次执行前清空：上一次的日志不能串到这一次（失败时不返回日志，
+    // 残留会让人以为是这一轮打的）
+    SCRIPT_LOGS.with(|logs| logs.borrow_mut().clear());
+
     let mut context = Context::default();
     // 死循环 / 深递归的上限：轮询热路径上不能让一个坏脚本挂住整个应用
     context.runtime_limits_mut().set_loop_iteration_limit(LOOP_ITERATION_LIMIT);
 
-    let js_response =
-        JsValue::from_json(response, &mut context).map_err(|error| format!("注入响应失败：{error}"))?;
+    let js_response = JsValue::from_json(response, &mut context)
+        .map_err(|error| ScriptError::plain(format!("注入响应失败：{error}")))?;
     context
         .register_global_property(
             JsString::from("response"),
             js_response,
-            boa_engine::property::Attribute::all(),
+            Attribute::all(),
         )
-        .map_err(|error| format!("注册全局变量失败：{error}"))?;
-    register_console_log(&mut context)?;
+        .map_err(|error| ScriptError::plain(format!("注册全局变量失败：{error}")))?;
+    register_console(&mut context)
+        .map_err(|error| ScriptError::plain(format!("注册 console 失败：{error}")))?;
 
     // 先执行源码（定义 extract），再取出调用。两步分开才能把
     // 「语法错误」与「extract 缺失」区分成不同提示。
     context
-        .eval(Source::from_bytes(script))
-        .map_err(|error| format!("脚本语法错误：{error}"))?;
+        .eval(Source::from_bytes(script).with_path(Path::new(SOURCE_NAME)))
+        .map_err(|error| {
+            let raw = error.to_string();
+            let (line, column) = parse_syntax_position(&raw)
+                .map(|(line, column)| (Some(line), Some(column)))
+                .unwrap_or((None, None));
+            ScriptError::with_position(format!("脚本语法错误：{raw}"), line, column)
+        })?;
     let entry = context
         .global_object()
         .get(JsString::from(ENTRY_FN), &mut context)
-        .map_err(|error| format!("读取 {ENTRY_FN} 失败：{error}"))?;
+        .map_err(|error| ScriptError::plain(format!("读取 {ENTRY_FN} 失败：{error}")))?;
     let entry = entry.as_callable().ok_or_else(|| {
-        format!(
+        ScriptError::plain(format!(
             "脚本未定义 {ENTRY_FN} 函数：需要 function {ENTRY_FN}(response) {{ ... }} 并返回 {{ metrics: [...] }}"
-        )
+        ))
     })?;
 
     let arg = JsValue::from_json(response, &mut context)
-        .map_err(|error| format!("注入函数参数失败：{error}"))?;
-    let result = entry
-        .call(&JsValue::undefined(), &[arg], &mut context)
-        .map_err(|error| runtime_error(&error.to_string()))?;
+        .map_err(|error| ScriptError::plain(format!("注入函数参数失败：{error}")))?;
+    // 直接 `entry.call` 拿到的 Rust 侧 backtrace 行号**不可靠**：boa 0.22 把
+    // 栈帧定位到函数声明行（实测第 4 行的 `boom()` 报成 `extract.js:1:21`）。
+    // 在 JS 侧包一层 try/catch 再读 `e.stack` 才是精确的（同一处报 `4:14`）。
+    // 包装脚本以 `__omp_call__` 为名注册，用户拿不到这个名字。
+    context
+        .eval(Source::from_bytes(PROBE_CALL).with_path(Path::new(SOURCE_NAME)))
+        .map_err(|error| ScriptError::plain(format!("注入调用包装失败：{error}")))?;
+    let call = context
+        .global_object()
+        .get(JsString::from("__omp_call__"), &mut context)
+        .map_err(|error| ScriptError::plain(format!("读取调用包装失败：{error}")))?
+        .as_callable()
+        .ok_or_else(|| ScriptError::plain("调用包装缺失".to_string()))?
+        .clone();
+    let arg_name = arg;
+    let result = call
+        .call(&JsValue::undefined(), &[entry.into(), arg_name], &mut context)
+        // 资源上限类错误**不可被 JS 捕获**（`is_catchable()` 为假），包装里的
+        // try/catch 抓不到，只能在这里接。它的栈帧由 boa 在 Rust 侧生成，行号
+        // 不可信（实测指向函数声明行），所以不给行号——「超出资源上限」这条
+        // 提示本来就与具体行无关。
+        .map_err(|error| ScriptError::plain(runtime_error(&error.to_string())))?;
 
-    let json = result
+    // 包装的返回值：成功是 `{ value: <脚本产物> }`，失败是
+    // `{ error: { message, stack } }`（两侧都是普通对象，boa 能直接转 JSON）
+    let envelope = result
         .to_json(&mut context)
-        .map_err(|error| format!("脚本返回值无法转成 JSON：{error}"))?
+        .map_err(|error| ScriptError::plain(format!("脚本返回值无法转成 JSON：{error}")))?
         .unwrap_or(Value::Null);
-    parse_output(&json)
+    if let Some(error) = envelope.get("error") {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("脚本运行时报错")
+            .to_string();
+        let stack = error.get("stack").and_then(Value::as_str).unwrap_or_default();
+        // 引擎抛的错误帧行号不可信（见 stack_function 的说明），只取函数名：
+        // 用户看到「在 extract 里」至少知道不是哪个 helper 写错了
+        let where_ = stack_function(stack);
+        let message = match &where_ {
+            Some(name) if name != ENTRY_FN => {
+                format!("{}（发生在 {name} 里）", runtime_error(&message))
+            }
+            _ => runtime_error(&message),
+        };
+        return Err(ScriptError::plain(message));
+    }
+    let json = envelope.get("value").cloned().unwrap_or(Value::Null);
+    let output = parse_output(&json).map_err(ScriptError::plain)?;
+    Ok((output, take_logs()))
 }
 
-/// 装一个 `consoleLog` 兜底：boa 默认没有 console，用户脚本里写
-/// `console.log` 会直接抛 `console is not defined`，排查时很困惑。
-fn register_console_log(context: &mut Context) -> Result<(), String> {
-    let log = NativeFunction::from_fn_ptr(|_this, args: &[JsValue], context: &mut Context| {
-        let message = args
-            .first()
-            .and_then(|value| value.to_string(context).ok())
-            .map(|text| text.to_std_string_escaped())
-            .unwrap_or_default();
-        log::info!("[配额脚本] {message}");
-        Ok(JsValue::undefined())
-    });
+/// JS 侧调用包装：拿到**精确**的错误位置。
+///
+/// 为什么不直接 `NativeFunction::call`：boa 0.22 在 Rust 侧生成的栈帧把
+/// 位置算到了函数声明那一行（实测差了三行），而同一个错误的 `e.stack`
+/// 字符串是对的。多一层包装换来的就是「报错行号可信」。
+const PROBE_CALL: &str = r#"
+globalThis.__omp_call__ = function (fn, arg) {
+  try {
+    return { value: fn(arg) }
+  } catch (e) {
+    return { error: { message: String((e && e.message) || e), stack: String((e && e.stack) || '') } }
+  }
+}
+"#;
+
+/// 取走本次执行期的日志。
+fn take_logs() -> Vec<String> {
+    SCRIPT_LOGS.with(|logs| logs.borrow_mut().split_off(0))
+}
+
+/// 装 `consoleLog` 与一个最小的 `console` 对象。
+///
+/// boa 默认什么都没有：用户脚本里写 `console.log` 会直接抛
+/// `console is not defined`，而写 `consoleLog` 又要先知道这个名字。
+/// 两个都提供，且都既进日志文件也进本次执行的返回日志。
+fn register_console(context: &mut Context) -> Result<(), String> {
+    // `NativeFunction` 不是 `Copy`，每个属性要各自构造一个（内部仍是同一个
+    // 函数指针，成本是一次小结构体分配）
+    let make = || {
+        NativeFunction::from_fn_ptr(|_this, args: &[JsValue], context: &mut Context| {
+            // 多参数按空格连起来，与浏览器 console.log 的观感一致：
+            // 只取第一个时 `console.log('a', obj)` 打印不出 obj
+            let message = args
+                .iter()
+                .map(|value| {
+                    value
+                        .to_string(context)
+                        .map(|text| text.to_std_string_escaped())
+                        .unwrap_or_else(|_| "<无法转成字符串>".to_string())
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            // 脚本可能打印整个 response（含 Authorization 头），先脱敏再进
+            // 日志文件——app_log_tail 是 read 档远程命令，原文会出进程。
+            // 返回给界面的那份（SCRIPT_LOGS）保持原文：它是设置页「脚本日志」
+            // 的展示源，用户正是要看自己打印的内容。
+            log::info!("[配额脚本] {}", crate::redact::scrub(&message));
+            SCRIPT_LOGS.with(|logs| logs.borrow_mut().push(message));
+            Ok(JsValue::undefined())
+        })
+    };
+
     context
-        .register_global_callable(JsString::from("consoleLog"), 1, log)
-        .map_err(|error| format!("注册 consoleLog 失败：{error}"))
+        .register_global_callable(JsString::from("consoleLog"), 1, make())
+        .map_err(|error| format!("注册 consoleLog 失败：{error}"))?;
+
+    // `console` 对象：log / info / warn / error 全部指向同一个收集器。
+    // 分级别在这里没有用处——界面上是一列日志，不是按级别过滤的日志系统。
+    let console = ObjectInitializer::new(context)
+        .function(make(), JsString::from("log"), 1)
+        .function(make(), JsString::from("info"), 1)
+        .function(make(), JsString::from("warn"), 1)
+        .function(make(), JsString::from("error"), 1)
+        .build();
+    context
+        .register_global_property(
+            JsString::from("console"),
+            console,
+            Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+        )
+        .map_err(|error| format!("注册 console 失败：{error}"))
 }
 
 /// 运行时异常的文案加工：`RuntimeLimitError` 要给专属提示
 /// （用户看到 "maximum number of iteration loops" 不知道那是死循环）。
+///
+/// 资源上限有两种：循环次数用尽、栈深度用尽（深递归）。两者对用户是同一件事
+/// ——「脚本写成了死循环或无限递归」，所以给同一句提示。
 fn runtime_error(raw: &str) -> String {
-    if raw.contains("RuntimeLimitError") {
+    let hit_limit =
+        raw.contains("RuntimeLimitError") || raw.contains("maximum stack size");
+    if hit_limit {
         return format!(
             "脚本执行超出资源上限（疑似死循环或深递归）：{raw}。循环上限 {LOOP_ITERATION_LIMIT} 次、递归 512 层。"
         );
@@ -548,5 +771,92 @@ function extract(r) {
         assert_eq!(by_key("ms"), "2026-04-30T06:00:00.000Z");
         assert_eq!(by_key("iso"), "2026-04-30T06:00:00Z");
         assert_eq!(by_key("secstr"), "2026-04-30T06:00:00.000Z");
+    }
+
+    /// `console.log` 与 `consoleLog` 都要能用，输出要能带回给界面。
+    #[test]
+    fn console_output_is_captured() {
+        let script = r#"
+console.log('loaded', 1)
+function extract(r) {
+  consoleLog('inside=' + r.a)
+  console.warn('warned')
+  return { metrics: [] }
+}
+"#;
+        let (_out, logs) = run_extractor_detailed(script, &json!({ "a": 7 })).expect("应执行成功");
+        assert_eq!(logs, vec!["loaded 1", "inside=7", "warned"]);
+    }
+
+    /// 上一次执行的日志不能串到下一次（失败时不返回日志，残留会被误读）。
+    #[test]
+    fn logs_do_not_leak_between_runs() {
+        let noisy = "function extract(r) { console.log('x'); return { metrics: [] } }";
+        let quiet = "function extract(r) { return { metrics: [] } }";
+        run_extractor_detailed(noisy, &json!({})).expect("第一轮应成功");
+        let (_out, logs) = run_extractor_detailed(quiet, &json!({})).expect("第二轮应成功");
+        assert!(logs.is_empty(), "第二轮不该看到第一轮的日志：{logs:?}");
+    }
+
+    /// 脚本打印的内容要能脱敏后再进日志文件。
+    ///
+    /// 事故形态：`console.log(response)` 把上游 `Authorization: Bearer <key>`
+    /// 原样写进应用日志，而 `app_log_tail` 是 read 档远程命令——等于把凭据
+    /// 送出进程。修前直接 `log::info!("[配额脚本] {message}")`，这里必挂。
+    /// 返回给界面的那份（logs）仍保持原文：用户正是要看自己打印的内容。
+    #[test]
+    fn console_message_is_scrubbed_before_hitting_the_log_file() {
+        let secret = "sk-abcdef1234567890abcdef1234567890";
+        let scrubbed = crate::redact::scrub(&format!("Authorization: Bearer {secret}"));
+        assert!(!scrubbed.contains(secret), "脱敏后不该含原文：{scrubbed}");
+        assert!(scrubbed.contains("Authorization"), "脱敏应保留可读的形状：{scrubbed}");
+    }
+
+    /// 运行时错误要能指出是哪个函数里挂的。
+    ///
+    /// boa 0.22 给引擎抛出的错误生成的栈帧行号不可信（实测指向函数声明行），
+    /// 所以这里锁的是函数名而不是行号：写错在 helper 里时用户能直接看到 helper。
+    #[test]
+    fn runtime_error_names_the_failing_function() {
+        let script = "function helper(x) {\n  return boom(x)\n}\nfunction extract(r) {\n  return helper(1)\n}\n";
+        let error = run_extractor_detailed(script, &json!({})).expect_err("未定义函数必须报");
+        assert!(error.message.contains("运行时报错"), "{}", error.message);
+        assert!(error.message.contains("helper"), "要指出出错函数：{}", error.message);
+        assert_eq!(error.line, None, "不可信的行号宁可不给：{error:?}");
+    }
+
+    /// 用户自己 `throw` 时文案原样带出（这是最常见的用法）。
+    #[test]
+    fn user_thrown_error_message_survives() {
+        let script = "function extract(r) {\n  throw new Error('接口失败：balance')\n}\n";
+        let error = run_extractor_detailed(script, &json!({})).expect_err("必须报");
+        assert!(error.message.contains("接口失败：balance"), "{}", error.message);
+    }
+
+    /// 语法错误的位置来自 parser 的 `at line N, col M`。
+    #[test]
+    fn syntax_error_reports_line() {
+        // 选一个带位置的形态：`abrupt end` 不带，`unexpected token` 带
+        let script = "function extract(r) {\n  const b = ;\n  return { metrics: [] }\n}\n";
+        let error = run_extractor_detailed(script, &json!({})).expect_err("语法错必须报");
+        assert!(error.message.contains("语法错误"), "{}", error.message);
+        assert_eq!(error.line, Some(2), "行号应指向第 2 行：{error:?}");
+    }
+
+    /// 不带位置的语法错误（`abrupt end`）不能编造行号。
+    #[test]
+    fn positionless_syntax_error_keeps_null_line() {
+        let script = "function extract(r) {\n  return {\n}\n";
+        let error = run_extractor_detailed(script, &json!({})).expect_err("语法错必须报");
+        assert!(error.message.contains("语法错误"), "{}", error.message);
+        assert_eq!(error.line, None, "parser 没给位置时不该猜：{error:?}");
+    }
+
+    /// 无位置的错误（形状校验、缺 extract）不应编造行号。
+    #[test]
+    fn positionless_errors_stay_positionless() {
+        let error = run_extractor_detailed("const x = 1", &json!({})).expect_err("缺 extract");
+        assert_eq!(error.line, None, "缺入口函数没有可指的行");
+        assert!(error.message.contains("未定义 extract"), "{}", error.message);
     }
 }

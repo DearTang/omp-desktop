@@ -441,6 +441,7 @@ pub fn run() {
                 quota::quota_sources_set,
                 quota::quota_query_test,
                 quota::quota_default_script,
+                quota::quota_script_vars,
                 quota::quota_refresh_all,
                 quota::quota_login_profile,
                 quota::zcode_reset::zcode_reset_status,

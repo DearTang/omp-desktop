@@ -40,6 +40,8 @@ function mountPanel(patch: {
   sessionId?: string
   statuses?: AgentStatus extends never ? never : { key: string; text: string }[]
   widgets?: { key: string; lines: string[]; more: number }[]
+  /** 本会话允许集：对账警示只看允许集里的服务器（默认全禁下空集不触发警示） */
+  sessionMcpAllowed?: string[]
 }) {
   const state = createTranscriptState()
   state.status.mcpMounted = patch.mcpMounted ?? []
@@ -53,6 +55,7 @@ function mountPanel(patch: {
       // messages 是必填 prop（CapabilityPanel 的「已用」视图扫它）：
       // 漏传时组件内 for...of 直接抛 "props.messages is not iterable"，整份文件全挂。
       messages: [],
+      sessionMcpAllowed: patch.sessionMcpAllowed,
     },
     global: { plugins: [ElementPlus, i18n] },
   })
@@ -121,10 +124,10 @@ describe('能力面板', () => {
     expect(w.text()).toContain('8.1K')
   })
 
-  it('配置了启用服务器但一条工具都没挂上 → 报静默失败', async () => {
+  it('允许集里的服务器一条工具都没挂上 → 报静默失败', async () => {
     const mocked = vi.mocked(listCapabilities)
     mocked.mockResolvedValueOnce({ mcpServers: [{ name: 'obsidian', enabled: true }] } as never)
-    const w = mountPanel({ sessionId: 'session-1' })
+    const w = mountPanel({ sessionId: 'session-1', sessionMcpAllowed: ['obsidian'] })
     await Promise.resolve()
     await Promise.resolve()
     expect(w.find('p[role="alert"]').text()).toContain('一个工具都没挂上')
@@ -194,6 +197,116 @@ describe('能力面板', () => {
     expect(w.find('.ext-card--status').exists()).toBe(true)
     expect(w.text()).toContain('ponytail: ⚡ FULL')
   })
+
+  it('本会话启停段列出全部登记服务器，未加载的给出「默认 / 本会话已关」两种口径', async () => {
+    const mocked = vi.mocked(listCapabilities)
+    mocked.mockResolvedValueOnce({
+      mcpServers: [
+        { name: 'obsidian', enabled: true },
+        { name: 'dbx', enabled: true },
+        { name: 'mem0', enabled: true },
+      ],
+    } as never)
+    const state = createTranscriptState()
+    const w = mount(CapabilityPanel, {
+      props: {
+        status: state.status,
+        commands: [],
+        statuses: [],
+        widgets: [],
+        messages: [],
+        // 宿主下发的 sessionMcpAllowed 是最终解析结果（白名单 ∪ 打开 − 关闭），
+        // 面板不再自己合并——两处推导必然漂移。
+        // mem0 在白名单但不在允许集 = 本会话临时关的；dbx 两边都不在 = 默认不加载。
+        sessionMcpAllowed: ['obsidian'],
+        mcpDefaultEnabled: ['obsidian', 'mem0'],
+      },
+      global: { plugins: [ElementPlus, i18n] },
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    await switchToAll(w)
+
+    const rows = w.findAll('.session-row')
+    expect(rows.length, '全部登记的服务器都应有本会话开关').toBe(3)
+    const text = rows.map((row) => row.text()).join(' | ')
+    expect(text).toContain('obsidian')
+    // dbx 是默认不加载（不在白名单），mem0 是白名单常开但本会话关了：两种原因要能区分
+    expect(text).toContain('默认不加载')
+    expect(text).toContain('本会话已关')
+  })
+
+  it('翻转本会话开关把「目标加载状态」抛给宿主（不在面板内取反两次）', async () => {
+    const mocked = vi.mocked(listCapabilities)
+    mocked.mockResolvedValueOnce({ mcpServers: [{ name: 'dbx', enabled: true }] } as never)
+    const w = mount(CapabilityPanel, {
+      ...{},
+      props: {
+        status: createTranscriptState().status,
+        commands: [],
+        statuses: [],
+        widgets: [],
+        messages: [],
+        // 默认关（不在允许集）→ 点开 = allowed true
+        sessionMcpAllowed: [],
+      },
+      global: { plugins: [ElementPlus, i18n] },
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    await switchToAll(w)
+
+    const switchInput = w.find('.session-row .el-switch')
+    expect(switchInput.exists()).toBe(true)
+    // 关闭态 → 打开 = allowed true
+    await switchInput.trigger('click')
+    const events = w.emitted('toggle-session-mcp')
+    expect(events?.[0]).toEqual(['dbx', true])
+  })
+
+  it('没进本会话允许集的服务器不参与「配置了却没挂上」对账（假警报）', async () => {
+    const mocked = vi.mocked(listCapabilities)
+    mocked.mockResolvedValueOnce({
+      mcpServers: [
+        { name: 'obsidian', enabled: true },
+        { name: 'dbx', enabled: true },
+      ],
+    } as never)
+    const state = createTranscriptState()
+    // 只允许 obsidian：dbx 没进允许集当然不挂载，不该被算成握手失败
+    state.status.sessionId = 'sess-1'
+    state.status.mcpMounted = [{ name: 'mcp__obsidian_read', tokens: 10 }]
+    const w = mount(CapabilityPanel, {
+      props: {
+        status: state.status,
+        commands: [],
+        statuses: [],
+        widgets: [],
+        messages: [],
+        sessionMcpAllowed: ['obsidian'],
+        mcpDefaultEnabled: ['obsidian'],
+      },
+      global: { plugins: [ElementPlus, i18n] },
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    await switchToAll(w)
+    expect(w.findAll('.panel-warning')).toHaveLength(0)
+  })
+
+  it('全局未登记的服务器仍列出但开关禁用，并指路设置页', async () => {
+    const mocked = vi.mocked(listCapabilities)
+    mocked.mockResolvedValueOnce({ mcpServers: [{ name: 'dbx', enabled: false }] } as never)
+    const w = mountPanel({})
+    await Promise.resolve()
+    await Promise.resolve()
+    await switchToAll(w)
+
+    const row = w.find('.session-row')
+    expect(row.exists()).toBe(true)
+    expect(row.text()).toContain('未登记')
+    expect(row.find('.el-switch').classes()).toContain('is-disabled')
+  })
 })
 
 describe('能力面板 · 状态条接线（源码契约）', () => {
@@ -225,5 +338,32 @@ describe('能力面板 · 状态条接线（源码契约）', () => {
   it('开关归会话显示状态，打开时补拉一次引擎状态', () => {
     expect(PANE).toContain('sessionUi.value.capabilityPanelOpen')
     expect(PANE).toMatch(/watch\(capabilityPanelVisible[\s\S]{0,200}refreshState/)
+  })
+})
+
+describe('本会话 MCP 开关 · 宿主接线（源码契约）', () => {
+  const WORKBENCH = readFileSync('src/views/workbench/index.vue', 'utf8')
+
+  /**
+   * 覆盖表决定「这个会话加载哪些服务器」，它写下去而会话没重启，界面开关就与
+   * 引擎实际挂载的服务器长期不一致（开关说关了，进程还在跑）。
+   *
+   * restartSession 对「正在跑回合 / 会话未就绪」是静默提前返回的，所以这两道闸
+   * 必须排在写覆盖表**之前**——顺序错了不会报错，只会让开关变成纯装饰。
+   */
+  it('先判「能否重启」再写覆盖表，顺序不能反', () => {
+    const fn = WORKBENCH.match(/async function onToggleSessionMcp[\s\S]*?\n}/)?.[0] ?? ''
+    expect(fn, '应存在 onToggleSessionMcp').not.toBe('')
+    const guardAt = fn.indexOf('isSessionBusy(session)')
+    const writeAt = fn.indexOf('setSessionMcpAllowed(sessionId')
+    expect(guardAt).toBeGreaterThan(-1)
+    expect(writeAt).toBeGreaterThan(-1)
+    expect(guardAt, '忙碌闸必须在写覆盖表之前').toBeLessThan(writeAt)
+    // 写入之后必须真的重启：overlay 的 disabledExtensions 不会被热重载
+    expect(fn.indexOf('await restartSession(')).toBeGreaterThan(writeAt)
+  })
+
+  it('启动路径把解析后的允许集交给 startAgent', () => {
+    expect(WORKBENCH).toMatch(/mcpAllowed:\s*resolveSessionMcpAllowed\(/)
   })
 })

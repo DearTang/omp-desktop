@@ -234,6 +234,20 @@ export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
     /** 禁用记忆工具（会话启动映射为 --tools 白名单） */
     memoryToolsDisabled: false,
     /**
+     * 「新会话默认加载」的 MCP 服务器名（白名单，默认空 = 一个都不加载）。
+     *
+     * 会话启动时 Rust 反算成 overlay `disabledExtensions`：写入「全部已登记服务器
+     * − 本会话允许集」的 `mcp:<name>` 条目，omp 在发现阶段直接跳过——不 spawn
+     * 进程、不挂工具、不占 token，且**不改**全局 `mcp.json`。
+     *
+     * 与 MCP 面板里那个 enabled 开关的分工：
+     * - enabled（写 `mcp.json`）= 服务器**已登记**（可用），不代表任何会话会加载它；
+     * - 这个列表 = 桌面端会话的**默认加载白名单**，其余的在能力面板里按会话临时打开。
+     *
+     * 默认空 = 新会话一个 MCP 都不启动（临时打开的会话关闭后即回此默认）。
+     */
+    mcpDefaultEnabled: [] as string[],
+    /**
      * 会话超时自动退出：空闲超过设定时长自动释放会话进程（记录保留）。
      *
      * 压缩阈值不在桌面端——已全部移交 omp 引擎的 `compaction.modelThresholds`

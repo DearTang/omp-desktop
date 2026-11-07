@@ -796,6 +796,7 @@ const MOCK_OMP_CONFIG: EventPayload = {
   symbolPreset: 'nerd',
   memoryBackend: 'off',
   approvalMode: 'yolo',
+  marketplaceAutoUpdate: 'notify',
   startupQuiet: null,
   startupShowSplash: null,
   webSearchOrder: [],
@@ -1017,6 +1018,172 @@ let mockProxySettings = {
   port: 8080,
   username: '',
   password: '',
+}
+
+/**
+ * 预览模式下的默认提取脚本。
+ *
+ * 与 Rust 的 generic-http 默认脚本同形（含 `@quota-requests` 声明块），
+ * 这样「变量」弹窗能显示出多请求预览，编辑器也有内容可改。
+ */
+const MOCK_QUOTA_DEFAULT_SCRIPT = `// 提取脚本：把供应商响应转换成统一配额档位。
+// 多接口在下面这个块里声明，Rust 并发取数后按 name 合并交给 extract：
+//   response.<name>   该接口的响应 JSON
+//   response.$errors  失败接口的原因（全部成功时不存在这个键）
+//
+// @quota-requests
+// {"name":"balance","method":"GET","url":"{{baseUrl}}/api/user/self","headers":{"Authorization":"Bearer {{token}}"},"timeoutSec":10}
+// {"name":"usage","method":"GET","url":"{{baseUrl}}/api/usage","timeoutSec":10}
+
+function extract(response) {
+  const metrics = []
+  console.log('开始解析…')
+
+  const account = response.balance ?? {}
+  const quota = Number(account.quota ?? account.balance)
+  if (Number.isFinite(quota)) {
+    metrics.push({ key: 'balance', kind: 'amount', window: 'none', unit: 'USD', remaining: quota * 0.000002 })
+  }
+
+  const usage = response.usage ?? {}
+  const usedRate = Number(usage.used_rate ?? usage.used_percent)
+  if (Number.isFinite(usedRate)) {
+    metrics.push({ key: 'fiveHour', kind: 'percent', window: 'fiveHour', unit: '%', usedPercent: usedRate, resetsAt: usage.reset_at })
+  }
+
+  // 想看报错定位：把下面这行注释掉
+  // return boom(1)
+
+  return { planName: response.balance?.plan_name ?? '', accountLabel: '', metrics, supplements: [] }
+}
+`
+
+/**
+ * 「变量」弹窗的预览数据。
+ *
+ * 预览模式没有 models.yml 与登录抓取目录，所以凭据是占位值——但**形状与长度
+ * 都照真实的来**（前缀 sk-、后四位可辨），这样打码、换行、复制这条链路能验到；
+ * `accountToken` 故意留空并带 note，验证「没配好」那一支的展示。
+ */
+function mockQuotaScriptVars(args: EventPayload): EventPayload {
+  const source = (args.source ?? {}) as EventPayload
+  const baseUrl = String(source.baseUrl ?? '') || 'https://api.example.com'
+  const isToken = source.credential === 'accountToken'
+  const credential = isToken ? '' : 'sk-preview-0123456789abcdef-preview'
+  const extraVars = (source.extraVars ?? {}) as Record<string, string>
+  const vars: EventPayload[] = [
+    { name: 'baseUrl', value: baseUrl, origin: 'builtin', secret: false, note: '' },
+    { name: 'providerId', value: String(source.providerId ?? 'preview'), origin: 'builtin', secret: false, note: '' },
+    {
+      name: 'apiKey',
+      value: credential,
+      origin: 'credential',
+      secret: true,
+      note: isToken ? '尚未捕获登录 token：点「登录 token」旁的抓取按钮登录一次' : '',
+    },
+    { name: 'token', value: credential, origin: 'credential', secret: true, note: isToken ? '尚未捕获登录 token' : '' },
+  ]
+  for (const [name, value] of Object.entries(extraVars)) {
+    vars.push({ name, value: String(value ?? ''), origin: 'extra', secret: false, note: value ? '' : '值为空' })
+  }
+  const hasDeclared = String(source.extractor ?? '').includes('@quota-requests')
+  const requests: EventPayload[] = hasDeclared
+    ? [
+        {
+          name: 'balance',
+          method: 'GET',
+          url: `${baseUrl}/api/user/self`,
+          headers: { Authorization: `Bearer ${credential}` },
+          body: '',
+          error: '',
+        },
+        {
+          name: 'usage',
+          method: 'GET',
+          url: `${baseUrl}/api/usage`,
+          headers: credential ? { Authorization: `Bearer ${credential}` } : {},
+          body: '',
+          error: '',
+        },
+      ]
+    : [
+        {
+          name: '',
+          method: 'GET',
+          url: `${baseUrl}/api/user/self`,
+          headers: credential ? { Authorization: `Bearer ${credential}` } : {},
+          body: '',
+          error: '',
+        },
+      ]
+  return {
+    vars,
+    requests,
+    customScript: Boolean(String(source.extractor ?? '').trim()),
+  }
+}
+
+/**
+ * 「试查询」的预览数据。
+ *
+ * 三种结果各给一条固定样本，覆盖界面上的三条分支：
+ * - 脚本正常：有档位、有日志、有响应；
+ * - 脚本运行时报错：`scriptError.message` 带函数名；
+ * - 脚本语法错误：`scriptError.line` 有值（编辑器据此标红那一行）。
+ * 判据是草稿脚本里的固定标记，用户能在编辑器里改出来验证。
+ */
+function mockQuotaQueryTest(args: EventPayload): EventPayload {
+  const source = (args.source ?? {}) as EventPayload
+  const extractor = String(source.extractor ?? '')
+  const includeTrace = args.includeTrace === true
+  const snapshot: EventPayload = {
+    providerId: String(source.providerId ?? 'preview'),
+    providerName: String(source.providerName ?? '预览供应商'),
+    planName: 'Coding Plan Pro',
+    baseUrl: String(source.baseUrl ?? '') || 'https://api.example.com',
+    accountLabel: 'preview@example.com',
+    metrics: [
+      { key: 'fiveHour', kind: 'percent', window: 'fiveHour', label: '', unit: '%', usedPercent: 37, used: null, total: null, remaining: null, resetsAt: '' },
+      { key: 'week', kind: 'percent', window: 'week', label: '', unit: '%', usedPercent: 88, used: null, total: null, remaining: null, resetsAt: '' },
+    ],
+    supplements: [],
+    fetchedAt: new Date().toISOString(),
+    error: '',
+  }
+  let scriptError: EventPayload | null = null
+  // 判据与默认脚本里教的操作严格一致（见 MOCK_QUOTA_DEFAULT_SCRIPT 的注释：
+  // 「想看报错定位：把下面这行注释掉 // return boom(1)」）——两处对不上，
+  // 用户照注释改完会发现毫无反应。
+  if (extractor.includes('return boom(1)') && !/^\s*\/\/\s*return boom\(1\)/m.test(extractor)) {
+    scriptError = { message: '脚本运行时报错：boom is not defined（发生在 helper 里）', line: null, column: null }
+    snapshot.error = scriptError.message
+    snapshot.metrics = []
+  } else if (extractor.includes('// preview:syntax-error')) {
+    scriptError = { message: "脚本语法错误：SyntaxError: unexpected token ';' at line 3, col 11 (native)", line: 3, column: 11 }
+    snapshot.error = String(scriptError.message)
+    snapshot.metrics = []
+  }
+  if (!includeTrace) {
+    return { snapshot, response: null, logs: [], scriptError, requests: [] }
+  }
+  return {
+    snapshot,
+    response: {
+      data: {
+        level: 'Coding Plan Pro',
+        limits: [
+          { type: 'TOKENS_LIMIT', unit: 3, number: 5, percentage: 37, nextResetTime: 1777528800000 },
+          { type: 'TOKENS_LIMIT', unit: 6, percentage: 88, nextResetTime: 1777615200000 },
+          { type: 'TIME_LIMIT', usage: 100, currentValue: 12, nextResetTime: 1777615200000 },
+        ],
+      },
+    },
+    logs: scriptError
+      ? ['开始解析…', '接口返回 3 个 limits']
+      : ['开始解析…', '接口返回 3 个 limits', '已产出 2 个档位'],
+    scriptError,
+    requests: (mockQuotaScriptVars(args).requests ?? []) as EventPayload[],
+  }
 }
 
 export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promise<T> {
@@ -1861,6 +2028,14 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
       return { ...mockProxySettings } as T
     case 'app_restart':
       return undefined as T
+    /* ---------- 配额调试：预览模式没有真实凭据与网络，但界面要能完整走一遍 ---------- */
+    case 'quota_default_script':
+      // 预览模式给一份带声明块的脚本：变量弹窗能显示出两条请求预览
+      return MOCK_QUOTA_DEFAULT_SCRIPT as T
+    case 'quota_script_vars':
+      return mockQuotaScriptVars(args as EventPayload) as T
+    case 'quota_query_test':
+      return mockQuotaQueryTest(args as EventPayload) as T
     default:
       return undefined as T
   }

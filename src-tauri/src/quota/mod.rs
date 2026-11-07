@@ -35,6 +35,57 @@ use crate::lock_util::lock;
 /// 声明式 HTTP 超时夹取范围（秒）：下限免得立刻超时，上限免得一个源把轮询挂住
 const TIMEOUT_BOUNDS: (u64, u64) = (1, 60);
 
+/* ---------- 调试协议（脚本编辑器「变量」弹窗与试查询 trace） ---------- */
+
+/// 一个可放进请求模板的变量：名字（模板里写 `{{name}}`）、实际渲染值、来源。
+///
+/// 存在的理由：`{{apiKey}}` / `{{token}}` 与 `extraVars` 的取值散落在
+/// models.yml、应用私有配置与登录抓取目录里，用户在编辑器里看不到任何一个
+/// 字面值，只能靠「查询失败了」猜自己配没配对。
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptVar {
+    /// 不含花括号：`baseUrl` / `apiKey` / `token` / `providerId` / extraVars 名
+    pub name: String,
+    /// 渲染进请求时的真实值（凭据是明文，见 [`QuotaScriptVars`] 的说明）
+    pub value: String,
+    /// builtin | credential | extra
+    pub origin: String,
+    /// 是否凭据类：前端默认打码，点眼睛才显示
+    pub secret: bool,
+    /// 空 = 可用；非空 = 这个变量用不了的原因（如登录 token 尚未捕获）
+    pub note: String,
+}
+
+/// 渲染后的一个请求：声明块里的每一行各一份，单请求模式只有一条。
+///
+/// 用户在弹窗里能看到「到底发了什么」——URL 是否拼错、请求头带没带凭据、
+/// 还是凭据写进了 URL 被拒。
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestPreview {
+    /// 声明块里的 name；单请求模式为空串
+    pub name: String,
+    pub method: String,
+    /// 渲染后的完整 URL（凭据一旦出现在这里说明配错了，见 `error`）
+    pub url: String,
+    /// 渲染后的请求头。值是明文，`Authorization` 由前端默认打码
+    pub headers: BTreeMap<String, String>,
+    pub body: String,
+    /// 预览不合法时的原因（凭据进了 URL / 没填地址 / 声明块解析失败）
+    pub error: String,
+}
+
+/// 「变量」弹窗的全部内容。
+#[derive(Serialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaScriptVars {
+    pub vars: Vec<ScriptVar>,
+    pub requests: Vec<RequestPreview>,
+    /// 当前生效的脚本是默认脚本还是用户自定义（弹窗里说明「你现在跑的是哪一份」）
+    pub custom_script: bool,
+}
+
 /* ---------- 协议（与前端 src/api/omp/types.ts 一一对应） ---------- */
 
 /// 一档配额。`used_percent` 是唯一真源：环 / 百分比文案 / 颜色阈值只读它。
@@ -119,6 +170,27 @@ impl QuotaSnapshot {
             capture_template: String::new(),
         }
     }
+}
+
+/* ---------- 查询结果与调试 trace ---------- */
+
+/// 试查询的完整结果：快照 + 脚本调试信息。
+///
+/// 轮询路径（`quota_refresh_all`）只要快照，`query` 把 trace 丢掉；设置页的
+/// 「试查询」按 `includeTrace` 决定要不要这一份——原始响应可能几十 KB，
+/// 30 秒一轮的轮询不该为调试付传输代价。
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaQueryTrace {
+    pub snapshot: QuotaSnapshot,
+    /// 传给脚本的 `response` 原文（多接口时是合并后的对象）。空 = 没取到
+    pub response: Value,
+    /// 脚本里 `console.log` / `consoleLog` 的输出
+    pub logs: Vec<String>,
+    /// 脚本失败时的结构化原因（成功为 null）
+    pub script_error: Option<script::ScriptError>,
+    /// 渲染后的请求预览（含 URL 与请求头，凭据由前端打码）
+    pub requests: Vec<RequestPreview>,
 }
 
 /* ---------- 查询配置（前端维护，落应用私有配置目录） ---------- */
@@ -757,16 +829,37 @@ fn apply_script_output(snapshot: &mut QuotaSnapshot, out: script::ScriptOutput) 
 
 /// 按 preset 分派。**所有查询器都从这里出，所以快照形状永远一致。**
 ///
+/// 只要快照、不要调试信息的调用方（轮询 / 托盘）用这个；设置页「试查询」走
+/// [`query_traced`]，多拿一份原始响应与脚本日志。
+pub async fn query(source: &QuotaSource, app: Option<&tauri::AppHandle>) -> Result<QuotaSnapshot, String> {
+    // 轮询 / 托盘不要请求预览：preview_requests 要 clone 整份脚本、解析声明块、
+    // 渲染模板再 collect，一轮全做完了又被这里丢掉——30 秒一轮 × 每个启用源。
+    query_traced_inner(source, app, false).await.map(|trace| trace.snapshot)
+}
+
+/// 同 [`query`]，另带脚本调试信息（原始响应、日志、结构化错误、请求预览）。
+///
 /// # 提取脚本
 ///
 /// 每条通道先拿原始响应（查询器返回 `(快照, 原始响应)`），再交给
-/// [`script::run_extractor`] 解析成 metric：
+/// [`script::run_extractor_detailed`] 解析成 metric：
 /// - `source.extractor` 非空 → 用用户的（自定义优先）
 /// - 否则 → 用 [`scripts::default_script`] 生成的默认脚本
 ///
 /// 这样四家内置适配器与用户自定义源走**同一条提取路径**，用户看到的就是
 /// 系统在跑的逻辑；HTTP 层（URL、鉴权、Cookie、超时）仍在 Rust 侧，脚本碰不到。
-pub async fn query(source: &QuotaSource, app: Option<&tauri::AppHandle>) -> Result<QuotaSnapshot, String> {
+pub async fn query_traced(
+    source: &QuotaSource,
+    app: Option<&tauri::AppHandle>,
+) -> Result<QuotaQueryTrace, String> {
+    query_traced_inner(source, app, true).await
+}
+
+async fn query_traced_inner(
+    source: &QuotaSource,
+    app: Option<&tauri::AppHandle>,
+    with_preview: bool,
+) -> Result<QuotaQueryTrace, String> {
     let credential = resolve_credential(source, app);
     // 账号级资源（券 / 积分 / 订阅额度）按**账号档案**取登录态：
     // 同一家第二个账号有自己的档案，两个供应商不再共用一把会话。
@@ -787,7 +880,7 @@ pub async fn query(source: &QuotaSource, app: Option<&tauri::AppHandle>) -> Resu
         source.extractor.clone()
     };
     // 站点已由 preset 决定（StepFun 拆成国内 / 国际两个 preset）。
-    // 这里**只读**、不写回 `source.international`：`query` 拿的是不可变引用，
+    // 这里**只读**、不写回 `source.international`：`query_traced_inner` 拿的是不可变引用，
     // 且那个字段现在只是 preset 的派生缓存（设置页 `applyPreset` 已同步），
     // 唯一真相源是 preset。适配器内部按需反推即可。
     let step_site = adapters::is_step_preset(&source.preset).then(|| adapters::step_international(&source.preset));
@@ -803,15 +896,21 @@ pub async fn query(source: &QuotaSource, app: Option<&tauri::AppHandle>) -> Resu
             run_declarative(source, &spec, &credential, &script).await?
         }
     };
+    let mut logs = Vec::new();
+    let mut script_error = None;
     if !script.trim().is_empty() {
-        match script::run_extractor(&script, &raw) {
-            Ok(out) => apply_script_output(&mut snapshot, out),
+        match script::run_extractor_detailed(&script, &raw) {
+            Ok((out, captured)) => {
+                apply_script_output(&mut snapshot, out);
+                logs = captured;
+            }
             // 脚本挂了不能拖垮整条查询：保留 Rust 适配器的结果，把原因报出来。
             // 静默回退会让用户以为自己的脚本生效了。
             Err(error) => {
                 if snapshot.error.trim().is_empty() {
-                    snapshot.error = error;
+                    snapshot.error = error.to_string();
                 }
+                script_error = Some(error);
             }
         }
     }
@@ -826,7 +925,103 @@ pub async fn query(source: &QuotaSource, app: Option<&tauri::AppHandle>) -> Resu
     snapshot.account_profile = profile.clone();
     snapshot.capture_template = capture_template_profile(&source.preset).unwrap_or_default().to_string();
     normalize(&mut snapshot);
-    Ok(snapshot)
+    Ok(QuotaQueryTrace {
+        snapshot,
+        response: raw,
+        logs,
+        script_error,
+        requests: if with_preview {
+            preview_requests(source, &credential)
+        } else {
+            Vec::new()
+        },
+    })
+}
+
+/// 渲染出这条源实际会发的请求（不发送）。
+///
+/// 只对声明式模板有意义：内置适配器（智谱 / MiniMax / StepFun）的请求在各自
+/// 适配器里按站点拼，与脚本无关，给一条空列表而不是编一个「大概是这样」的
+/// 地址——猜出来的预览比没有更误导。
+fn preview_requests(source: &QuotaSource, credential: &str) -> Vec<RequestPreview> {
+    let script = if source.extractor.trim().is_empty() {
+        scripts::default_script(&source.preset, source).unwrap_or_default()
+    } else {
+        source.extractor.clone()
+    };
+    let declared = match parse_declared_requests(&script) {
+        Ok(declared) => declared,
+        Err(error) => {
+            return vec![RequestPreview {
+                name: String::new(),
+                method: String::new(),
+                url: String::new(),
+                headers: BTreeMap::new(),
+                body: String::new(),
+                error,
+            }]
+        }
+    };
+    let requests: Vec<DeclaredRequest> = if declared.is_empty() {
+        let spec = adapters::resolve_request(source);
+        if spec.url.trim().is_empty() {
+            return Vec::new();
+        }
+        vec![DeclaredRequest {
+            name: String::new(),
+            method: spec.method,
+            url: spec.url,
+            headers: spec.headers,
+            auth_header: spec.auth_header,
+            body: spec.body,
+            timeout_sec: spec.timeout_sec,
+        }]
+    } else {
+        declared
+    };
+    requests
+        .into_iter()
+        .map(|request| {
+            // 与 fetch_one 同一套校验：预览要能提前暴露「凭据写进了 URL」这种错
+            let mut error = String::new();
+            for placeholder in ["{{apiKey}}", "{{token}}"] {
+                if request.url.contains(placeholder) {
+                    error = format!("查询地址里不能放 {placeholder}：凭据会随 URL 出现在错误信息与日志中，请改用请求头");
+                }
+            }
+            let mut headers = BTreeMap::new();
+            for (name, value) in &request.headers {
+                headers.insert(name.clone(), render_template(value, source, credential));
+            }
+            // 与 fetch_one 一致：显式写了 Authorization 就不另注入
+            let explicit_auth = headers
+                .keys()
+                .any(|name| name.eq_ignore_ascii_case("authorization"));
+            if !explicit_auth && !credential.is_empty() {
+                match request.auth_header.as_str() {
+                    "bearer" => {
+                        headers.insert("Authorization".into(), format!("Bearer {credential}"));
+                    }
+                    "raw" => {
+                        headers.insert("Authorization".into(), credential.to_string());
+                    }
+                    _ => {}
+                }
+            }
+            RequestPreview {
+                name: request.name.trim().to_string(),
+                method: if request.method.trim().is_empty() {
+                    "GET".to_string()
+                } else {
+                    request.method.trim().to_ascii_uppercase()
+                },
+                url: render_url_template(&request.url, source),
+                headers,
+                body: render_template(&request.body, source, credential),
+                error,
+            }
+        })
+        .collect()
 }
 
 fn resolve_credential(source: &QuotaSource, app: Option<&tauri::AppHandle>) -> String {
@@ -1060,12 +1255,101 @@ pub async fn quota_sources_set(
 }
 
 /// 设置页「试查询」：拿草稿直接查一次，不落盘。
+///
+/// `include_trace` 为真时连原始响应与脚本日志一起返回（设置页要展示它们）；
+/// 其它调用方传假，省掉那份可能几十 KB 的载荷。
 #[tauri::command]
-pub async fn quota_query_test(app: tauri::AppHandle, source: QuotaSource) -> Result<QuotaSnapshot, String> {
+pub async fn quota_query_test(
+    app: tauri::AppHandle,
+    source: QuotaSource,
+    include_trace: Option<bool>,
+) -> Result<QuotaQueryTrace, String> {
     if source.provider_id.trim().is_empty() {
         return Err("缺少供应商".into());
     }
-    query(&source, Some(&app)).await
+    let mut trace = query_traced(&source, Some(&app)).await?;
+    if include_trace != Some(true) {
+        // 原始响应与请求头里有凭据与账号标识：不需要时一律不送出进程
+        trace.response = Value::Null;
+        trace.requests.clear();
+    }
+    Ok(trace)
+}
+
+/// 设置页「变量」弹窗：这条源全部可用占位符的**实际取值**，以及渲染后的请求。
+///
+/// 返回的是明文凭据（API Key / 登录 token / 自定义凭据）：这是「变量」弹窗
+/// 的整个目的——让用户能核对配没配对。因此这条命令在远程端分级里是 deny，
+/// 只能在桌面端本地调用。
+#[tauri::command]
+pub async fn quota_script_vars(
+    app: tauri::AppHandle,
+    preset: String,
+    source: QuotaSource,
+) -> Result<QuotaScriptVars, String> {
+    let credential = resolve_credential(&source, Some(&app));
+    let mut vars = vec![
+        ScriptVar {
+            name: "baseUrl".into(),
+            value: effective_base_url(&source),
+            origin: "builtin".into(),
+            secret: false,
+            note: String::new(),
+        },
+        ScriptVar {
+            name: "providerId".into(),
+            value: source.provider_id.trim().to_string(),
+            origin: "builtin".into(),
+            secret: false,
+            note: String::new(),
+        },
+    ];
+    // 凭据没取到时要说明原因，否则用户只看到一个空值，不知道是没配还是没登录
+    let credential_note = if credential.trim().is_empty() {
+        match source.credential.as_str() {
+            "accountToken" => "尚未捕获登录 token：点「登录 token」旁的抓取按钮登录一次",
+            "custom" => "自定义凭据还是空的",
+            _ => "该供应商在模型配置里没有 API Key",
+        }
+        .to_string()
+    } else {
+        String::new()
+    };
+    for name in ["apiKey", "token"] {
+        vars.push(ScriptVar {
+            name: name.into(),
+            value: credential.clone(),
+            origin: "credential".into(),
+            secret: true,
+            note: credential_note.clone(),
+        });
+    }
+    for (name, value) in &source.extra_vars {
+        vars.push(ScriptVar {
+            name: name.clone(),
+            value: value.clone(),
+            origin: "extra".into(),
+            secret: false,
+            note: if value.trim().is_empty() { "值为空" } else { "" }.to_string(),
+        });
+    }
+    // `preset` 参数只用于让前端能按模板提示：脚本与请求预览都从 `source` 推导，
+    // 与真正查询走同一条路径，避免「弹窗说一套、查询发另一套」
+    let _ = preset;
+    Ok(QuotaScriptVars {
+        vars,
+        requests: preview_requests(&source, &credential),
+        custom_script: !source.extractor.trim().is_empty(),
+    })
+}
+
+/// 该源的生效 Base URL：配置里填了就认它，否则按 preset 取默认站点。
+fn effective_base_url(source: &QuotaSource) -> String {
+    let configured = source.base_url.trim().trim_end_matches('/');
+    if !configured.is_empty() {
+        return configured.to_string();
+    }
+    default_base_url(source).to_string()
 }
 
 /// 设置页提取脚本编辑器：拿该 preset 的默认脚本。
@@ -1714,6 +1998,95 @@ function extract(response) { return { metrics: [] } }
                 {{"name":"usage","url":"{second_url}","timeoutSec":5}}]"#
         ))
         .unwrap()
+    }
+
+    /* ---------- 请求预览（变量弹窗的「实际会发什么」） ---------- */
+
+    /// 声明块里的每一行各出一条预览，URL / 头 / 体都渲染过。
+    #[test]
+    fn preview_renders_declared_requests() {
+        let mut source = QuotaSource {
+            preset: "generic-http".into(),
+            base_url: "https://relay.example.com/".into(),
+            ..Default::default()
+        };
+        source.extra_vars.insert("userId".into(), "42".into());
+        source.extractor = r#"// @quota-requests
+// {"name":"balance","url":"{{baseUrl}}/api/self","headers":{"X-User":"{{userId}}"},"timeoutSec":5}
+// {"name":"usage","method":"POST","url":"{{baseUrl}}/api/usage","body":"{\"k\":\"{{userId}}\"}"}
+"#
+        .to_string();
+        let previews = preview_requests(&source, "sk-secret");
+        assert_eq!(previews.len(), 2);
+        // baseUrl 尾斜杠要去掉：留着会出现 //api
+        assert_eq!(previews[0].url, "https://relay.example.com/api/self");
+        assert_eq!(previews[0].headers.get("X-User").map(String::as_str), Some("42"));
+        assert_eq!(previews[0].method, "GET", "没写 method 兜底成 GET");
+        assert_eq!(previews[1].method, "POST");
+        assert_eq!(previews[1].body, r#"{"k":"42"}"#);
+        assert!(previews[0].error.is_empty());
+    }
+
+    /// 凭据写进 URL：预览要直接标错（与 fetch_one 同一条规则）。
+    #[test]
+    fn preview_flags_credential_in_url() {
+        let mut source = QuotaSource {
+            preset: "generic-http".into(),
+            ..Default::default()
+        };
+        source.extractor = r#"// @quota-requests
+// {"name":"bad","url":"https://x/api?key={{apiKey}}"}
+"#
+        .to_string();
+        let previews = preview_requests(&source, "sk-secret");
+        assert_eq!(previews.len(), 1);
+        assert!(previews[0].error.contains("不能放"), "{}", previews[0].error);
+    }
+
+    /// 单请求模式（脚本里删掉了声明块）也有一条预览，取「通用配置」那个地址。
+    #[test]
+    fn preview_falls_back_to_single_request() {
+        let source = QuotaSource {
+            preset: "generic-http".into(),
+            base_url: "https://relay.example.com".into(),
+            extractor: "function extract(r) { return { metrics: [] } }".into(),
+            request: HttpRequestSpec {
+                method: "GET".into(),
+                url: "{{baseUrl}}/api/self".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let previews = preview_requests(&source, "sk-secret");
+        assert_eq!(previews.len(), 1);
+        assert!(previews[0].name.is_empty(), "单请求没有声明名");
+        assert_eq!(previews[0].url, "https://relay.example.com/api/self");
+    }
+
+    /// 默认的 generic-http 脚本自带声明块：不给自定义脚本时预览也该是两条。
+    #[test]
+    fn preview_uses_default_script_declarations() {
+        let source = QuotaSource {
+            preset: "generic-http".into(),
+            base_url: "https://relay.example.com".into(),
+            ..Default::default()
+        };
+        let previews = preview_requests(&source, "sk-secret");
+        assert_eq!(previews.len(), 2, "默认脚本声明了 balance 与 usage");
+        assert_eq!(previews[0].name, "balance");
+    }
+
+    /// 声明块写坏了：预览要报出来（而不是给一条空列表让用户以为没问题）。
+    #[test]
+    fn preview_reports_broken_declaration() {
+        let mut source = QuotaSource {
+            preset: "generic-http".into(),
+            ..Default::default()
+        };
+        source.extractor = "// @quota-requests\n// {not json}\n".to_string();
+        let previews = preview_requests(&source, "");
+        assert_eq!(previews.len(), 1);
+        assert!(previews[0].error.contains("JSON"), "{}", previews[0].error);
     }
 
     /// 两个接口都成功：响应按 name 合并，没有 `$errors` 键。

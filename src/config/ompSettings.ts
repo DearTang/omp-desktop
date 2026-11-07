@@ -17,6 +17,16 @@ export type OmpMemoryBackend = (typeof OMP_MEMORY_BACKENDS)[number]
 export const OMP_APPROVAL_MODES = ['always-ask', 'write', 'yolo'] as const
 export type OmpApprovalMode = (typeof OMP_APPROVAL_MODES)[number]
 
+/**
+ * `marketplace.autoUpdate`：插件自动更新策略。
+ *
+ * `notify` 是 omp 默认值，但**只写 debug log、TUI 不显示**（omp 官方
+ * marketplace 文档明示），所以「不设置」与「设置成 notify」在用户视角无差别；
+ * `off` 关掉启动时的市场刷新与版本检查，`auto` 在启动时直接升级。
+ */
+export const OMP_MARKETPLACE_AUTO_UPDATE = ['off', 'notify', 'auto'] as const
+export type OmpMarketplaceAutoUpdate = (typeof OMP_MARKETPLACE_AUTO_UPDATE)[number]
+
 export const OMP_ROLE_STORAGE = ['global', 'project'] as const
 export type OmpRoleStorage = (typeof OMP_ROLE_STORAGE)[number]
 
@@ -73,6 +83,9 @@ type OmpI18nKey =
   | 'omp.approvalAlwaysAsk'
   | 'omp.approvalWrite'
   | 'omp.approvalYolo'
+  | 'omp.marketAutoUpdateOff'
+  | 'omp.marketAutoUpdateNotify'
+  | 'omp.marketAutoUpdateAuto'
   | 'omp.roleStorageGlobal'
   | 'omp.roleStorageProject'
   | 'omp.outputLangZh'
@@ -108,6 +121,12 @@ export const OMP_APPROVAL_LABEL_KEYS: Record<OmpApprovalMode, OmpI18nKey> = {
   'always-ask': 'omp.approvalAlwaysAsk',
   write: 'omp.approvalWrite',
   yolo: 'omp.approvalYolo',
+}
+
+export const OMP_MARKETPLACE_AUTO_UPDATE_LABEL_KEYS: Record<OmpMarketplaceAutoUpdate, OmpI18nKey> = {
+  off: 'omp.marketAutoUpdateOff',
+  notify: 'omp.marketAutoUpdateNotify',
+  auto: 'omp.marketAutoUpdateAuto',
 }
 
 export const OMP_ROLE_STORAGE_LABEL_KEYS: Record<OmpRoleStorage, OmpI18nKey> = {

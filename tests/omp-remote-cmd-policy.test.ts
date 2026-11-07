@@ -34,6 +34,10 @@ describe('远程命令分级', () => {
       'remote_cmd_send',
       'show_main_window',
       'pet_set',
+      // 配额凭据面：includeTrace 为真时返回原始响应与请求头（含明文
+      // Authorization）；渲染层恒传 false，但远程端可自行构造参数
+      'quota_script_vars',
+      'quota_query_test',
       // 重启桌面应用会杀掉正在服务远程的那台机器
       'app_restart',
     ]) {

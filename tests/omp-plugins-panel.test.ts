@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { defineComponent, h } from 'vue'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import ElementPlus from 'element-plus'
@@ -39,6 +40,25 @@ vi.mock('@/components/MyUI', async (importOriginal) => {
     confirmDialog: commandMocks.confirmDialog,
     toast: commandMocks.toast,
     notify: commandMocks.notify,
+    // MySelect 的官方实现对 el-select 做了封装，测试里改值要走它的内部状态。
+    // 用原生 select 替身：渲染 options、change 即 emit，测试可直接改 DOM 触发。
+    MySelect: defineComponent({
+      props: ['modelValue', 'options'],
+      emits: ['update:modelValue'],
+      setup(props, { emit }) {
+        return () =>
+          h(
+            'select',
+            {
+              value: String(props.modelValue ?? ''),
+              onChange: (event: Event) => emit('update:modelValue', (event.target as HTMLSelectElement).value),
+            },
+            (props.options ?? []).map((option: { label: string; value: unknown }) =>
+              h('option', { value: String(option.value) }, option.label),
+            ),
+          )
+      },
+    }),
   }
 })
 
@@ -607,5 +627,202 @@ describe('推荐清单持久化', () => {
     expect(commandMocks.setSkillCatalogPatch.mock.calls[1]?.[0]).toMatchObject({ hidden: ['custom/two'] })
     expect(row('custom/one').classList.contains('hidden')).toBe(false)
     expect(row('custom/two').classList.contains('hidden')).toBe(true)
+  })
+})
+
+describe('市场条目安装作用域与来源类型', () => {
+  it('默认按 project 作用域安装（omp 官方推荐的先评估路径）', async () => {
+    commandMocks.listPluginMarketplaces.mockResolvedValue([
+      { name: 'mkt', sourceType: 'github', sourceUri: 'acme/mkt', catalogPath: 'C:/mkt/marketplace.json', updatedAt: '' },
+    ])
+    commandMocks.listMarketplacePlugins.mockResolvedValue([
+      {
+        id: 'linter@mkt',
+        name: 'linter',
+        marketplace: 'mkt',
+        description: 'Lint',
+        version: '1.0.0',
+        category: '',
+        author: '',
+        homepage: '',
+        sourceKind: 'github',
+        installed: false,
+      },
+    ])
+    const wrapper = await mountPanel()
+    await flushPromises()
+
+    await wrapper.findAll('.plugin-seg-item')[1]!.trigger('click')
+    await flushPromises()
+
+    // 市场列表容器内才可能是条目自己的安装按钮（.plugin-list 之外的「安装」
+    // 属于自定义安装 / 推荐插件，会误命中）
+    const install = wrapper
+      .findAll('.plugin-list .plugin-row')[0]!
+      .findAll('button')
+      .find((button) => button.text().trim() === '安装')!
+    await install.trigger('click')
+    await flushPromises()
+
+    expect(commandMocks.installPlugin).toHaveBeenCalledWith('linter@mkt', 'project', false)
+  })
+
+  it('作用域改成 user 后按 user 安装', async () => {
+    commandMocks.listPluginMarketplaces.mockResolvedValue([
+      { name: 'mkt', sourceType: 'github', sourceUri: 'acme/mkt', catalogPath: 'C:/mkt/marketplace.json', updatedAt: '' },
+    ])
+    commandMocks.listMarketplacePlugins.mockResolvedValue([
+      {
+        id: 'linter@mkt',
+        name: 'linter',
+        marketplace: 'mkt',
+        description: 'Lint',
+        version: '1.0.0',
+        category: '',
+        author: '',
+        homepage: '',
+        sourceKind: 'github',
+        installed: false,
+      },
+    ])
+    const wrapper = await mountPanel()
+    await flushPromises()
+
+    await wrapper.findAll('.plugin-seg-item')[1]!.trigger('click')
+    await flushPromises()
+
+    // 原生 select 替身：改值即 emit，等价于用户在界面上切换作用域
+    const select = wrapper.find('.market-scope')
+    ;(select.element as HTMLSelectElement).value = 'user'
+    await select.trigger('change')
+    await flushPromises()
+
+    const install = wrapper
+      .findAll('.plugin-list .plugin-row')[0]!
+      .findAll('button')
+      .find((button) => button.text().trim() === '安装')!
+    await install.trigger('click')
+    await flushPromises()
+
+    expect(commandMocks.installPlugin).toHaveBeenCalledWith('linter@mkt', 'user', false)
+  })
+
+  it('来源类型徽标只展示 omp 文档点名的几类，未识别的不显示', async () => {
+    commandMocks.listPluginMarketplaces.mockResolvedValue([
+      { name: 'mkt', sourceType: 'github', sourceUri: 'acme/mkt', catalogPath: 'C:/mkt/marketplace.json', updatedAt: '' },
+    ])
+    commandMocks.listMarketplacePlugins.mockResolvedValue([
+      {
+        id: 'a@mkt',
+        name: 'alpha',
+        marketplace: 'mkt',
+        description: 'A',
+        version: '',
+        category: '',
+        author: '',
+        homepage: '',
+        sourceKind: 'url',
+        installed: false,
+      },
+      {
+        id: 'b@mkt',
+        name: 'beta',
+        marketplace: 'mkt',
+        description: 'B',
+        version: '',
+        category: '',
+        author: '',
+        homepage: '',
+        sourceKind: 'weird-kind',
+        installed: false,
+      },
+    ])
+    const wrapper = await mountPanel()
+    await flushPromises()
+
+    await wrapper.findAll('.plugin-seg-item')[1]!.trigger('click')
+    await flushPromises()
+
+    const rows = wrapper.findAll('.plugin-list .plugin-row')
+    const rowA = rows.find((row) => row.text().includes('alpha'))!
+    expect(rowA.text()).toContain('URL')
+    // 未识别来源：不渲染徽标（Rust 的兜底空串同样不渲染）
+    const rowB = rows.find((row) => row.text().includes('beta'))!
+    expect(rowB.text()).not.toContain('weird-kind')
+  })
+})
+
+describe('推荐插件（不进市场也能装）', () => {
+  it('列出未安装的推荐插件，点安装走 user 作用域', async () => {
+    const wrapper = await mountPanel()
+    await flushPromises()
+
+    await wrapper.findAll('.plugin-seg-item')[1]!.trigger('click')
+    await flushPromises()
+
+    const section = wrapper.find('.recommended-plugins')
+    expect(section.text()).toContain('cc-safety-net')
+    expect(section.text()).toContain('npm:cc-safety-net')
+
+    const install = [...section.findAll('button')].find((button) => button.text().includes('安装'))!
+    await install.trigger('click')
+    await flushPromises()
+
+    expect(commandMocks.installPlugin).toHaveBeenCalledWith('npm:cc-safety-net', 'user', false)
+  })
+
+  it('推荐插件已安装后从推荐区消失（认裸包名与 npm: 前缀两种形态）', async () => {
+    commandMocks.listPlugins.mockResolvedValue({
+      npm: [
+        {
+          name: 'cc-safety-net',
+          version: '2.7.4',
+          description: '',
+          enabled: true,
+          extensionCount: 0,
+          skillCount: 0,
+          enabledFeatures: [],
+          availableFeatures: [],
+        },
+      ],
+      marketplace: [],
+      error: '',
+    })
+    const wrapper = await mountPanel()
+    // refreshAll 是四层串行 await 链，一次 flushPromises 刷不完：多等几轮，
+    // 否则断言跑在 snapshot 落地之前（表现为「已装却还挂在推荐区」）
+    for (let i = 0; i < 6; i++) await flushPromises()
+
+    await wrapper.findAll('.plugin-seg-item')[1]!.trigger('click')
+    await flushPromises()
+
+    // 已装的那条（npm 段 name 是不带前缀的裸名）必须消失；
+    // 未装的仍要留在推荐区
+    const section = wrapper.find('.recommended-plugins')
+    expect(section.exists()).toBe(true)
+    expect(section.text()).not.toContain('npm:cc-safety-net')
+  })
+
+  it('推荐插件安装失败时展示真实原因', async () => {
+    commandMocks.installPlugin.mockResolvedValue({
+      ok: false,
+      command: 'omp plugin install npm:cc-safety-net',
+      error: '命令退出码 1',
+      output: 'npm error code E404\nnpm error 404 Not Found - GET https://registry.npmjs.org/cc-safety-net',
+      exitCode: 1,
+    })
+    const wrapper = await mountPanel()
+    await flushPromises()
+
+    await wrapper.findAll('.plugin-seg-item')[1]!.trigger('click')
+    await flushPromises()
+
+    const install = [...wrapper.findAll('.recommended-plugins button')].find((button) => button.text().includes('安装'))!
+    await install.trigger('click')
+    await flushPromises()
+
+    const messages = commandMocks.toast.mock.calls.map(([message]) => String(message))
+    expect(messages.some((message) => message.includes('E404'))).toBe(true)
+    expect(messages.some((message) => message === '命令退出码 1')).toBe(false)
   })
 })

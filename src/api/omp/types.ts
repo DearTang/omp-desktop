@@ -529,6 +529,68 @@ export interface QuotaSnapshot {
 }
 
 /**
+ * 一个可放进请求模板的变量（「变量」弹窗一行）。
+ *
+ * 目的是让用户能核对「我写的 `{{apiKey}}` 到底渲染成了什么」：凭据散落在
+ * models.yml / 应用私有配置 / 登录抓取目录里，界面上原本看不到任何字面值。
+ */
+export interface QuotaScriptVar {
+  /** 不含花括号：`baseUrl` / `apiKey` / `token` / `providerId` / extraVars 名 */
+  name: string
+  /** 渲染进请求时的真实值（凭据为明文，前端默认打码） */
+  value: string
+  /** builtin | credential | extra */
+  origin: string
+  /** 是否凭据类：默认掩码，点眼睛才显示 */
+  secret: boolean
+  /** 空 = 可用；非空 = 用不了的原因（如登录 token 尚未捕获） */
+  note: string
+}
+
+/** 渲染后的一个请求：声明块里每行一份，单请求模式只有一条。 */
+export interface QuotaRequestPreview {
+  /** 声明块里的 name；单请求模式为空串 */
+  name: string
+  method: string
+  /** 渲染后的完整 URL */
+  url: string
+  /** 渲染后的请求头（值含凭据，前端默认打码 Authorization） */
+  headers: Record<string, string>
+  body: string
+  /** 预览不合法时的原因（凭据进了 URL / 没填地址 / 声明块解析失败） */
+  error: string
+}
+
+/** 「变量」弹窗的全部内容（Rust 命令 `quota_script_vars`）。 */
+export interface QuotaScriptVars {
+  vars: QuotaScriptVar[]
+  requests: QuotaRequestPreview[]
+  /** 当前生效的脚本是默认脚本（false）还是用户自定义（true） */
+  customScript: boolean
+}
+
+/** 脚本执行失败的结构化原因：除文案外带上出错行列，供编辑器定位。 */
+export interface QuotaScriptError {
+  message: string
+  /** 1 起算；null = 该错误没有可指的行（如缺 extract、返回形状不对） */
+  line: number | null
+  column: number | null
+}
+
+/** 试查询的完整结果：快照 + 脚本调试信息（Rust 命令 `quota_query_test`）。 */
+export interface QuotaQueryTrace {
+  snapshot: QuotaSnapshot
+  /** 传给脚本的 `response` 原文（多接口时是合并后的对象）；null = 未请求 */
+  response: unknown
+  /** 脚本里 `console.log` / `consoleLog` 的输出 */
+  logs: string[]
+  /** 脚本失败时的结构化原因（成功为 null） */
+  scriptError: QuotaScriptError | null
+  /** 渲染后的请求预览；未请求 trace 时为空数组 */
+  requests: QuotaRequestPreview[]
+}
+
+/**
  * 一条线该用哪个登录档案（Rust 侧 `quota_login_profile` 算出）。
  *
  * 规则只有 Rust 侧一份实现：前端自己算必然与它漂移（按 A 登录、按 B 取数，
@@ -895,6 +957,12 @@ export interface OmpConfigSnapshot {
   symbolPreset: string
   memoryBackend: string
   approvalMode: string
+  /**
+   * `marketplace.autoUpdate`：插件自动更新策略（off | notify | auto）。
+   * 空串 = 未设置（走 omp 默认 notify）。注意 notify 只在 omp debug log
+   * 报告、TUI 不显示，因此「未设置」与 notify 在用户视角无差别。
+   */
+  marketplaceAutoUpdate: string
   startupQuiet: boolean | null
   startupShowSplash: boolean | null
   webSearchOrder: string[]
@@ -967,6 +1035,8 @@ export interface OmpConfigPatch {
   symbolPreset?: string
   memoryBackend?: string
   approvalMode?: string
+  /** `marketplace.autoUpdate`：off | notify | auto；空串 = 删键（回退 omp 默认 notify） */
+  marketplaceAutoUpdate?: string
   startupQuiet?: boolean
   startupShowSplash?: boolean
   webSearchOrder?: string[]

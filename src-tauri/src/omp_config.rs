@@ -56,6 +56,9 @@ pub struct OmpConfigSnapshot {
     pub memory_backend: String,
     /// always-ask | write | yolo
     pub approval_mode: String,
+    /// `marketplace.autoUpdate`：off | notify | auto（空 = 未设置，走 omp 默认 notify）。
+    /// 默认值 notify 只写 omp debug log、TUI 不显示，桌面端提供显式设置入口。
+    pub marketplace_auto_update: String,
     pub startup_quiet: Option<bool>,
     pub startup_show_splash: Option<bool>,
     pub web_search_order: Vec<String>,
@@ -97,6 +100,8 @@ pub struct OmpConfigPatch {
     pub symbol_preset: Option<String>,
     pub memory_backend: Option<String>,
     pub approval_mode: Option<String>,
+    /// `marketplace.autoUpdate`：off | notify | auto（空串 = 删键，回退 omp 默认 notify）。
+    pub marketplace_auto_update: Option<String>,
     pub startup_quiet: Option<bool>,
     pub startup_show_splash: Option<bool>,
     pub web_search_order: Option<Vec<String>>,
@@ -401,6 +406,10 @@ const TASK_PER_CALL_MODES: [&str; 3] = ["off", "eval", "on"];
 /// `task.maxEffort` 的合法值（omp 的思考档位阶梯，不含 off——那是独立开关）。
 const TASK_MAX_EFFORTS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
 
+/// `marketplace.autoUpdate` 的合法值（omp 官方 marketplace 文档）。
+/// notify 是 omp 默认值，但只写 debug log、TUI 不显示。
+const MARKETPLACE_AUTO_UPDATES: [&str; 3] = ["off", "notify", "auto"];
+
 /// 写入一个受值域约束的字符串键（enum）。
 ///
 /// **与 `set_task_max_concurrency` 同一条理由**：UI 传来的值必须在这里过一遍值域
@@ -478,6 +487,7 @@ fn snapshot(cwd: Option<&str>) -> Result<OmpConfigSnapshot, String> {
         symbol_preset: string_at(&root, &["symbolPreset"]),
         memory_backend: string_at(&root, &["memory", "backend"]),
         approval_mode: string_at(&root, &["tools", "approvalMode"]),
+        marketplace_auto_update: string_at(&root, &["marketplace", "autoUpdate"]),
         startup_quiet: bool_at(&root, &["startup", "quiet"]),
         startup_show_splash: bool_at(&root, &["startup", "showSplash"]),
         web_search_order: string_list_at(&root, &["providers", "webSearchOrder"]),
@@ -540,6 +550,9 @@ fn save_omp_config_impl(patch: OmpConfigPatch, cwd: Option<String>) -> Result<Om
     }
     if let Some(value) = patch.approval_mode.as_deref() {
         set_string(&mut root, &["tools", "approvalMode"], value)?;
+    }
+    if let Some(value) = patch.marketplace_auto_update.as_deref() {
+        set_enum_string(&mut root, &["marketplace", "autoUpdate"], value, &MARKETPLACE_AUTO_UPDATES)?;
     }
     if let Some(value) = patch.startup_quiet {
         set_at(&mut root, &["startup", "quiet"], Some(Value::Bool(value)))?;
@@ -1265,7 +1278,7 @@ mod tests {
         assert_eq!(bool_at(&root, &["btw", "inject"]), Some(true));
     }
 
-    /// 回归：两个 enum 键必须拒收清单外的值。
+    /// 回归：enum 键必须拒收清单外的值。
     ///
     /// 曾经的实现直接用 `set_string`：调用方传 `"always"` / `"ultra"` 也照写，
     /// 而 omp 对 config.yml 是**严格**加载——启动即退，用户看到的是
@@ -1279,6 +1292,26 @@ mod tests {
         assert_eq!(string_at(&root, &["task", "perCallModel"]), "eval");
         set_enum_string(&mut root, &["task", "maxEffort"], "xhigh", &TASK_MAX_EFFORTS).unwrap();
         assert_eq!(string_at(&root, &["task", "maxEffort"]), "xhigh");
+
+        // marketplace.autoUpdate 同样受值域约束：写进 notify/off/auto 之外的值
+        // 会让 omp 启动即退（config.yml 严格加载）
+        for good in MARKETPLACE_AUTO_UPDATES {
+            set_enum_string(&mut root, &["marketplace", "autoUpdate"], good, &MARKETPLACE_AUTO_UPDATES).unwrap();
+            assert_eq!(string_at(&root, &["marketplace", "autoUpdate"]), good);
+        }
+        for bad in ["never", "NOTIFY", "auto;rm", "off auto"] {
+            let error = set_enum_string(&mut root, &["marketplace", "autoUpdate"], bad, &MARKETPLACE_AUTO_UPDATES)
+                .expect_err(&format!("{bad} 必须被拒"));
+            assert!(
+                error.contains("marketplace.autoUpdate") && error.contains(bad.trim()),
+                "错误信息要点名键与收到的值：{error}"
+            );
+            assert_eq!(
+                string_at(&root, &["marketplace", "autoUpdate"]),
+                "auto",
+                "被拒后配置必须保持原值"
+            );
+        }
 
         // 清单外的值：拒绝且不留下半写状态
         for bad in ["always", "ultra", "OFF", "on;rm", "eval on"] {
@@ -1302,6 +1335,8 @@ mod tests {
         // 空串 = 删键（回退引擎默认），与 set_string 一致
         set_enum_string(&mut root, &["task", "perCallModel"], "  ", &TASK_PER_CALL_MODES).unwrap();
         assert_eq!(string_at(&root, &["task", "perCallModel"]), "");
+        set_enum_string(&mut root, &["marketplace", "autoUpdate"], "  ", &MARKETPLACE_AUTO_UPDATES).unwrap();
+        assert_eq!(string_at(&root, &["marketplace", "autoUpdate"]), "");
         // 未涉及的键不受影响
         assert_eq!(string_at(&root, &["task", "maxEffort"]), "xhigh");
     }

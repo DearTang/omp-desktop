@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { broadcastQuota, quotaLoginProfile, quotaQueryTest, quotaSourcesGet, quotaSourcesSet } from '@/api/omp/commands'
 import { isTauriRuntime, listenChannel } from '@/api/omp/bridge'
-import type { QuotaBroadcast, QuotaSnapshot, QuotaSource } from '@/api/omp/types'
+import type { QuotaBroadcast, QuotaQueryTrace, QuotaSnapshot, QuotaSource } from '@/api/omp/types'
 import { defaultBaseUrlForPreset, snapshotDrained, suggestQuotaPreset } from '@/utils/quota'
 import { evaluateQuotaDrain } from '@/services/omp/auto-switch'
 import { useOmpSettingsStore } from './omp-settings'
@@ -241,9 +241,9 @@ export const useQuotaStore = defineStore('omp-quota', {
       this.scheduleNext()
     },
 
-    /** 设置页「试查询」：用草稿查一次，不写 store、不广播 */
-    async testSource(source: QuotaSource): Promise<QuotaSnapshot> {
-      return quotaQueryTest(source)
+    /** 设置页「试查询」：用草稿查一次，不写 store、不广播。带脚本调试信息 */
+    async testSource(source: QuotaSource): Promise<QuotaQueryTrace> {
+      return quotaQueryTest(source, true)
     },
 
     /**
@@ -260,7 +260,8 @@ export const useQuotaStore = defineStore('omp-quota', {
       sourceSeq.set(id, seq)
       const isCurrent = (): boolean => sourceSeq.get(id) === seq
       try {
-        const snapshot = await quotaQueryTest(source)
+        // 轮询不要 trace：原始响应几十 KB，30 秒一轮不值得
+        const { snapshot } = await quotaQueryTest(source)
         if (!isCurrent()) return 'stale'
         this.snapshots = { ...this.snapshots, [id]: snapshot }
         const { [id]: _dropped, ...rest } = this.errors

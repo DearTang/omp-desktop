@@ -64,6 +64,15 @@ export interface OmpSessionStartOptions {
   /** 引擎级工具审批档位（always-ask | write | yolo）：Rust 端写进本会话的 --config overlay
    *  并随进程下发；omp 的配置 watcher 会热重载该文件，运行中切档不需要重启 */
   approvalMode?: string
+  /**
+   * 本会话允许加载的 MCP 服务器名（白名单，如 `['dbx']`；默认空 = 一个都不加载）。
+   *
+   * Rust 端反算成本会话 overlay 的 `disabledExtensions`：写入「全部已登记服务器 −
+   * 这份名单」的 `mcp:<name>`，omp 建工具集时直接跳过——不 spawn 进程、不挂工具。
+   * **不是**热设置：omp 只在启动时读一次名单，改完必须重启会话才生效，
+   * 所以切换入口一律走「重启本会话」。
+   */
+  mcpAllowed?: string[]
 }
 
 interface PendingRequest {
@@ -589,6 +598,8 @@ export class OmpSession {
         proxy: options.proxy || undefined,
         guardPaths: options.guardPaths?.trim() || undefined,
         approvalMode: options.approvalMode || undefined,
+        // 空数组是有效值（全禁），不能折成 undefined：undefined = 不做白名单控制
+        mcpAllowed: options.mcpAllowed,
       })
     } catch (error) {
       this.failReady(error instanceof Error ? error.message : String(error))

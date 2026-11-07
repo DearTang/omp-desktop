@@ -11,6 +11,7 @@
 | 四家默认脚本生成器 + 老配置迁移 | `src-tauri/src/quota/scripts.rs` |
 | 协议字段（`extractor`）与查询分发 | `src-tauri/src/quota/mod.rs` |
 | 编辑器与保存确认 | `src/views/settings/components/QuotaSpecEditor.vue`、`QuotaQueryDialog.vue` |
+| 「变量」弹窗（占位符实际取值 / 请求预览） | `src/views/settings/components/QuotaVarsDialog.vue` + 命令 `quota_script_vars` |
 
 ## 安全模型（这是有意的反转）
 
@@ -48,7 +49,11 @@
 | 名字 | 类型 | 说明 |
 |------|------|------|
 | `response` | 对象 | 供应商返回的 JSON（Rust 侧已解析）。**全局变量与函数参数都能拿到** |
-| `consoleLog(msg)` | 函数 | 写日志。**没有 `console`**——写 `console.log` 会直接抛 `console is not defined` |
+| `console.log / info / warn / error(...)` | 函数 | 打印日志：既写 app.log，也出现在「试查询」结果的「脚本日志」里。多参数按空格连接 |
+| `consoleLog(...)` | 函数 | `console.log` 的别名（老脚本沿用，行为一致） |
+
+标准 JS 内建（`JSON` / `Math` / `Date` / `Array` / `Object` / 模板字符串等）可用；
+**没有** `window` / `document` / `fetch` / `require` / `setTimeout`。
 
 `response` 里有什么取决于走哪条路：
 
@@ -173,6 +178,60 @@ const account = response.$errors?.balance ? null : (response.balance ?? {})
 
 **恢复默认**：编辑器里一键拿新生成的默认脚本盖掉草稿。切换查询模板时，
 若用户没改过脚本会跟着换，改过则保留。
+
+## 调试
+
+设置页「配额管理」对话框里有三件东西专供排错，都不需要猜：
+
+### 1. 「变量」弹窗（脚本编辑器工具栏）
+
+列出这条源**全部可用占位符及其此刻的实际取值**，数据来自 Rust 命令
+`quota_script_vars`（前端不拼占位符、不读配置文件）：
+
+| 变量 | 来源 | 说明 |
+|------|------|------|
+| `{{baseUrl}}` | 内置 | 配置里填的地址；留空则按 preset 的默认站点 |
+| `{{providerId}}` | 内置 | 供应商 id |
+| `{{apiKey}}` | 凭据 | 与「凭据」区选中的通道一致（models.yml 的 Key / 自定义 / 登录 token） |
+| `{{token}}` | 凭据 | 与 `{{apiKey}}` 同值，登录态接口写 `Bearer {{token}}` 语义更清楚 |
+| `{{<extraVars 名>}}` | 自定义 | 「通用配置」里填的自定义变量（如 New API 的 `userId`） |
+
+凭据默认打码，点「显示」逐条展开、「复制」取原文。凭据没取到时会写明原因
+（如「尚未捕获登录 token」），不会只显示一个空值。
+
+同屏还给**渲染后的请求**（URL / 请求头 / 请求体），可一键复制成 `curl`：
+地址拼错、鉴权头没带、凭据被写进 URL（这条在预览里直接标红）这类脚本之外的
+故障，拿出去在终端重放就能确认。
+
+该命令返回明文凭据，所以在远程端分级表（`remote-cmd-policy.ts`）里是 **deny**。
+
+### 2. 「试查询」的响应与日志
+
+试查询走 `quota_query_test(includeTrace=true)`，返回体里除快照外还有：
+
+- `response`：**传给脚本的原始 JSON**（多接口时是合并后的对象）。折叠块里
+  格式化展示，超过 64 KB 截断显示，完整内容可复制；
+- `logs`：「脚本日志」，脚本里 `console.log(...)` 的输出；
+- `scriptError`：`{ message, line, column }`，脚本失败时的结构化原因；
+- `requests`：渲染后的请求预览。
+
+轮询（`quota_refresh_all`）与托盘只要快照，`includeTrace` 传假——原始响应可能
+几十 KB，30 秒一轮不该为调试付传输代价。
+
+### 3. 错误定位
+
+| 错误类别 | 位置来源 | 界面上怎么呈现 |
+|----------|----------|----------------|
+| 语法错误 | parser 的 `at line N, col M` | 「第 N 行」徽标 + 行号槽标红 + 该行底色带，并自动滚到可见位置 |
+| 运行时异常 | `Error.stack` 的**函数名** | 文案里写明「发生在 helper 里」 |
+| 引擎抛错（未定义变量、访问 undefined 属性） | 同上；行号**不给** | 见下 |
+
+**为什么运行时错误不给行号**：boa 0.22 对引擎自己抛出的错误生成的栈帧会把
+位置算到 `function extract` 的声明行，实测偏差达 3 行。报一个错的行号比不报
+更糟，所以只取可信的函数名。用户主动 `throw new Error('...')` 时栈是准的，
+但同一个解析器分不清两种来源，统一按函数名处理。
+
+`abrupt end` 这类语法错误不带位置，此时只显示文案，不编造行号。
 
 ## 存量配置迁移
 

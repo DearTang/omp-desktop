@@ -47,6 +47,15 @@ const props = defineProps<{
   workspace?: string
   /** 会话消息流：「已用」视图从这里扫实际调用过的技能与 MCP */
   messages: ChatMessage[]
+  /** 本会话允许加载的 MCP 服务器名（白名单 ∪ 本会话打开 − 本会话关闭，见 session-mcp-overrides） */
+  sessionMcpAllowed?: string[]
+  /** 桌面端设置的「新会话默认加载」白名单：用来区分「白名单常开」与「本会话临时打开」 */
+  mcpDefaultEnabled?: string[]
+}>()
+
+const emit = defineEmits<{
+  /** 翻转某服务器的本会话开关；宿主负责写覆盖表并重启会话 */
+  'toggle-session-mcp': [name: string, allowed: boolean]
 }>()
 
 const { t } = useLocale()
@@ -160,12 +169,26 @@ function usedSkillDesc(name: string): string {
  */
 const configuredMcpNames = ref<string[] | null>(null)
 
+/**
+ * 配置里的全部服务器（含 `enabled: false`）。
+ *
+ * 会话级开关要看到它们：用户的典型场景正是「dbx 在 mcp.json 里是 enabled:false，
+ * 测试时想在本会话临时打开」——只列 enabled 的话这条根本不出现。
+ *
+ * 但 `disabledExtensions` 只能**减**（把服务器从发现结果里剔掉），不能把
+ * `enabled: false` 变成启用（那个判定读用户级 mcp.json 的 `enabledServers`
+ * 白名单，overlay 碰不到）。所以全局停用的行要置灰并指路设置页。
+ */
+const mcpEntries = ref<{ name: string; enabled: boolean }[] | null>(null)
+
 void listCapabilities(props.workspace || undefined)
   .then((snapshot) => {
     configuredMcpNames.value = snapshot.mcpServers.filter((entry) => entry.enabled).map((entry) => entry.name)
+    mcpEntries.value = snapshot.mcpServers.map((entry) => ({ name: entry.name, enabled: entry.enabled }))
   })
   .catch(() => {
     configuredMcpNames.value = null
+    mcpEntries.value = null
   })
 
 /** 已用 MCP：按服务器聚合调用次数（顶层 mcp__ 工具与 xd:// 设备调用同列） */
@@ -189,17 +212,26 @@ const mcpServerCount = computed(() => mcpServers.value.length)
 
 const mcpToolCount = computed(() => props.status.mcpMounted.length)
 
-/** 已挂载的服务器里有多少个是配置里启用的（不在配置里的条目——插件/内置——不计入对账） */
+/**
+ * 本会话「本该加载」的配置服务器：本会话允许集 ∩ 配置里已登记的。
+ *
+ * 对账（警示 / 部分加载提示）必须用这份，不能用 `configuredMcpNames`：默认全禁
+ * 语义下没进允许集的服务器当然不挂载，算进去就成了「配置了却一个都没起来」的假警报。
+ */
+const expectedMcpNames = computed(() => {
+  const allowed = new Set(props.sessionMcpAllowed ?? [])
+  return (configuredMcpNames.value ?? []).filter((name) => allowed.has(name))
+})
+
+/** 已挂载的服务器里有多少个是本会话期望加载的（不在配置里的条目——插件/内置——不计入对账） */
 const loadedConfiguredCount = computed(() => {
-  const configured = configuredMcpNames.value
-  if (!configured) return 0
   const loaded = new Set(mcpServers.value.map((entry) => entry.server))
-  return configured.filter((name) => loaded.has(name)).length
+  return expectedMcpNames.value.filter((name) => loaded.has(name)).length
 })
 
 /**
- * MCP 加载警示：有启用的配置但一个工具都没挂上 = 全部静默失败（握手失败只进
- * omp 日志，界面上原本毫无痕迹）；部分挂上时也提示，方便发现个别服务器挂了。
+ * MCP 加载警示：本会话期望加载的服务器一个工具都没挂上 = 全部静默失败（握手失败
+ * 只进 omp 日志，界面上原本毫无痕迹）；部分挂上时也提示，方便发现个别服务器挂了。
  *
  * 运行态来自 get_state，会话首帧未到 / refreshState 在途时还是空数组——此时判
  * 'none' 会对着一个还在加载的会话喊「N 个配置全挂了」。因此「会话已经产出过状态帧」
@@ -209,13 +241,38 @@ const loadedConfiguredCount = computed(() => {
  * 「已挂载」，不宣称「已连通」。
  */
 const mcpWarning = computed<'none' | 'partial' | null>(() => {
-  const configured = configuredMcpNames.value?.length ?? 0
-  if (configured <= 0) return null
+  const expected = expectedMcpNames.value.length
+  if (expected <= 0) return null
   if (!props.status.sessionId) return null
   if (mcpToolCount.value === 0) return 'none'
-  if (loadedConfiguredCount.value < configured) return 'partial'
+  if (loadedConfiguredCount.value < expected) return 'partial'
   return null
 })
+
+/* ---------- 会话级启停 ---------- */
+
+/**
+ * 本会话启停段要列的服务器 = 配置里的全部条目（含全局停用的，置灰并指路设置页）。
+ *
+ * `disabledExtensions` 只能把服务器从发现结果里剔掉，不能反过来启用全局已停用项；
+ * 把那些行隐藏起来反而让人以为「这台服务器不存在」，所以列出来但禁用开关。
+ */
+const sessionToggleable = computed(() =>
+  [...(mcpEntries.value ?? [])].sort((a, b) => a.name.localeCompare(b.name)),
+)
+
+/** 该服务器本会话是否加载（默认不加载，白名单或本会话临时打开才加载） */
+function isSessionAllowed(name: string): boolean {
+  return (props.sessionMcpAllowed ?? []).includes(name)
+}
+
+/** 未加载时的口径：白名单常开 / 本会话临时关的 / 全局未登记无法按会话开 */
+function sessionOffHint(name: string, globallyEnabled: boolean): string {
+  if (!globallyEnabled) return t('omp.capMcpGlobalOffHint')
+  return (props.mcpDefaultEnabled ?? []).includes(name)
+    ? t('omp.capMcpSessionBlockedHint')
+    : t('omp.capMcpDefaultBlockedHint')
+}
 
 /* ---------- 扩展状态 ---------- */
 
@@ -287,7 +344,7 @@ const hasExt = computed(() => props.statuses.length > 0 || props.widgets.length 
     </section>
 
     <!-- MCP：已挂载的服务器与工具数（配置态启用数用于对账） -->
-    <section v-if="mcpServerCount > 0 || (configuredMcpNames?.length ?? 0) > 0" class="panel-section">
+    <section v-if="mcpServerCount > 0 || (mcpEntries?.length ?? 0) > 0" class="panel-section">
       <div class="section-head">
         <MyIcon name="Connection" class="section-icon" />
         <span class="section-title">{{ t('omp.capPanelMcp') }}</span>
@@ -305,6 +362,31 @@ const hasExt = computed(() => props.statuses.length > 0 || props.widgets.length 
         </li>
       </ul>
       <p v-else class="panel-hint">{{ t('omp.capPanelMcpNone') }}</p>
+
+      <!-- 本会话启停：omp 没有运行期增删 MCP 的通道，改的是本会话 --config overlay 的
+           disabledExtensions（全部已登记服务器 − 本会话允许集）—— 只影响这一个进程，
+           全局 mcp.json 不动。代价是必须重启会话才加载，开关点了由宿主重启（历史保留）。
+           默认一个都不加载：白名单或本会话临时打开才加载。
+           全局未登记的服务器这里置灰：overlay 只能减不能加（登记由 mcp.json 的
+           enabled 决定），指路设置页。 -->
+      <div v-if="sessionToggleable.length" class="mcp-session-block">
+        <p class="panel-hint">{{ t('omp.capMcpSessionHint') }}</p>
+        <ul class="entry-list">
+          <li v-for="entry in sessionToggleable" :key="`session-${entry.name}`" class="entry-item session-row">
+            <span class="entry-name" :title="entry.name">{{ entry.name }}</span>
+            <span v-if="!isSessionAllowed(entry.name) || !entry.enabled" class="entry-meta session-hint">
+              {{ sessionOffHint(entry.name, entry.enabled) }}
+            </span>
+            <el-switch
+              :model-value="isSessionAllowed(entry.name)"
+              size="small"
+              :disabled="!entry.enabled"
+              :aria-label="t('omp.capMcpSessionToggle', { name: entry.name })"
+              @change="(value: string | number | boolean) => emit('toggle-session-mcp', entry.name, Boolean(value))"
+            />
+          </li>
+        </ul>
+      </div>
     </section>
     </template>
 
@@ -312,10 +394,10 @@ const hasExt = computed(() => props.statuses.length > 0 || props.widgets.length 
          面板级渲染——「已用」是默认视图，藏进「全部」分支等于握手失败的用户打开看不到
          role="alert"（旧 ContextPanel 打开即见，ocr 第三轮审计） -->
     <p v-if="mcpWarning === 'none'" class="panel-warning" role="alert">
-      {{ t('omp.contextMcpNoneWarning', { configured: configuredMcpNames?.length ?? 0 }) }}
+      {{ t('omp.contextMcpNoneWarning', { configured: expectedMcpNames.length }) }}
     </p>
     <p v-else-if="mcpWarning === 'partial'" class="panel-warning" role="alert">
-      {{ t('omp.contextMcpPartialWarning', { configured: configuredMcpNames?.length ?? 0, loaded: loadedConfiguredCount }) }}
+      {{ t('omp.contextMcpPartialWarning', { configured: expectedMcpNames.length, loaded: loadedConfiguredCount }) }}
     </p>
 
     <!-- 扩展状态：渲染（清洗 / 封顶 / 纯文本）都在 ExtensionWidgetCards，这里只管排位 -->
@@ -421,6 +503,29 @@ const hasExt = computed(() => props.statuses.length > 0 || props.widgets.length 
   font-family: $font-mono;
   font-size: var(--font-size-metadata);
   color: var(--text-tertiary);
+}
+
+/* 本会话启停段：与上方「已挂载」清单拉开一档，避免看成同一份数据的两列 */
+.mcp-session-block {
+  display: flex;
+  flex-direction: column;
+  gap: $space-1;
+  padding-top: $space-2;
+  border-top: 1px dashed var(--border-subtle);
+}
+
+.session-row {
+  align-items: center;
+  justify-content: space-between;
+}
+
+.session-hint {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
 }
 
 /* 配置态与运行态不符的警示：比 hint 更醒目一档 */

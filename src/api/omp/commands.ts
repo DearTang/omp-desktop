@@ -67,7 +67,8 @@ import type {
   MinimaxResetResult,
   ModelMetadataResult,
   OpenRouterCatalogStatus,
-  QuotaSnapshot,
+  QuotaQueryTrace,
+  QuotaScriptVars,
   QuotaSource,
   ResetResult,
   ResetStatus,
@@ -114,6 +115,14 @@ export interface AgentStartOptions {
   guardPaths?: string
   /** 引擎级工具审批档位（Rust 端写进本会话的 --config overlay）；留空 = 交给 omp 自己的 config.yml */
   approvalMode?: string
+  /**
+   * 本会话允许加载的 MCP 服务器名（白名单；`undefined` = 不做 MCP 白名单控制）。
+   *
+   * Rust 端反算成 overlay `disabledExtensions`：写入「全部已登记服务器 − 这份名单」
+   * 的 `mcp:<name>` 条目，omp 在发现阶段就跳过（不 spawn、不挂工具、不占 token）。
+   * 只对当前进程生效：不改 `mcp.json`，重开会话即回到默认集（白名单默认空）。
+   */
+  mcpAllowed?: string[]
 }
 
 export interface SavedTranscriptOutput {
@@ -1370,9 +1379,24 @@ export function quotaSourcesSet(sources: QuotaSource[]): Promise<void> {
   return invokeCommand('quota_sources_set', { sources })
 }
 
-/** 「试查询」：拿草稿直接查一次，不落盘（设置页即时验证配置对不对） */
-export function quotaQueryTest(source: QuotaSource): Promise<QuotaSnapshot> {
-  return invokeCommand('quota_query_test', { source })
+/**
+ * 「试查询」：拿草稿直接查一次，不落盘（设置页即时验证配置对不对）。
+ *
+ * `includeTrace` 为真时连原始响应与脚本日志一起返回（设置页要展示它们）；
+ * 轮询与其它调用方传假，省掉那份可能几十 KB 的载荷。
+ */
+export function quotaQueryTest(source: QuotaSource, includeTrace = false): Promise<QuotaQueryTrace> {
+  return invokeCommand('quota_query_test', { source, includeTrace })
+}
+
+/**
+ * 「变量」弹窗：这条源全部可用占位符的实际取值 + 渲染后的请求。
+ *
+ * 返回明文凭据（API Key / 登录 token），是这条命令的整个目的；它在远程端
+ * 分级表里是 deny，只能在桌面端本地调用。
+ */
+export function quotaScriptVars(preset: string, source: QuotaSource): Promise<QuotaScriptVars> {
+  return invokeCommand('quota_script_vars', { preset, source })
 }
 
 /**

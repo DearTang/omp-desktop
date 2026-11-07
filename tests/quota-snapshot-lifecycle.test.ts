@@ -24,27 +24,29 @@ vi.mock('@/api/omp/commands', () => ({
     if (!plan) throw new Error(`${source.providerId}: 未注册的查询`)
     if (!plan.ok) throw new Error(plan.error ?? '查询失败')
     return {
-      providerId: source.providerId,
-      providerName: source.providerName,
-      planName: '',
-      baseUrl: source.baseUrl,
-      accountLabel: '',
-      metrics: plan.metrics
-        ? [{
-            key: 'fiveHour',
-            kind: 'percent',
-            window: 'fiveHour',
-            label: '',
-            unit: '%',
-            usedPercent: plan.metrics,
-            used: null,
-            total: null,
-            remaining: null,
-            resetsAt: '',
-          }]
-        : [],
-      fetchedAt: '2026-10-17T00:00:00Z',
-    } satisfies QuotaSnapshot
+      snapshot: {
+        providerId: source.providerId,
+        providerName: source.providerName,
+        planName: '',
+        baseUrl: source.baseUrl,
+        accountLabel: '',
+        metrics: plan.metrics
+          ? [{
+              key: 'fiveHour',
+              kind: 'percent',
+              window: 'fiveHour',
+              label: '',
+              unit: '%',
+              usedPercent: plan.metrics,
+              used: null,
+              total: null,
+              remaining: null,
+              resetsAt: '',
+            }]
+          : [],
+        fetchedAt: '2026-10-17T00:00:00Z',
+      } satisfies QuotaSnapshot,
+    }
   }),
 }))
 

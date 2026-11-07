@@ -17,6 +17,7 @@ import { openHtmlExport, openInApp } from '@/api/omp/commands'
 import type { OmpSession } from '@/services/omp/rpc-client'
 import type { PlanAnnotationDraft } from '@/services/omp/plan-annotations'
 import { hasLiveWork } from '@/services/omp/session-registry'
+import { resolveSessionMcpAllowed } from '@/services/omp/session-mcp-overrides'
 import { computeContextFill, CONTEXT_ALERT_PERCENT } from '@/services/omp/context-fill'
 import { formatRelativeTime, formatTokenCount } from '@/utils/format'
 import { useNow } from '@/composables/useNow'
@@ -66,12 +67,23 @@ const emit = defineEmits<{
   'toggle-btw': []
   /** 工具卡上的文件路径：父组件打开 Git 面板并定位到该文件 */
   'open-file': [path: string]
+  /** 能力面板里翻转某 MCP 服务器的「本会话」开关；宿主写覆盖表并重启会话 */
+  'toggle-session-mcp': [name: string, allowed: boolean]
 }>()
 const { t } = useLocale()
 const projectsStore = useOmpProjectsStore()
 const settings = useOmpSettingsStore()
 
 const extStatuses = computed(() => props.session.state.extStatuses)
+
+/**
+ * 本会话允许加载的 MCP 服务器（白名单 ∪ 本会话打开 − 本会话关闭）。
+ *
+ * 键是 sessionId：重启铸新 tabId 但延用同一个会话文件 id，覆盖表才能跨重启存活。
+ */
+const sessionMcpAllowed = computed(() =>
+  resolveSessionMcpAllowed(props.session.state.status.sessionId, settings.mcpDefaultEnabled),
+)
 /**
  * 「全部展开 / 全部折叠」的下压值：null = 各块自己说了算（默认）。
  * 按会话记在 sessionUi 里——切回旧会话时不该还挂着上一次的全局强制态。
@@ -1257,6 +1269,9 @@ watch(
             :widgets="extWidgets"
             :workspace="props.session.cwd"
             :messages="messages"
+            :session-mcp-allowed="sessionMcpAllowed"
+            :mcp-default-enabled="settings.mcpDefaultEnabled"
+            @toggle-session-mcp="(name: string, allowed: boolean) => emit('toggle-session-mcp', name, allowed)"
           />
         </template>
       </MyPopover>

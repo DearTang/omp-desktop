@@ -1599,6 +1599,9 @@ fn run_actor(
             guard_paths: None,
             // workflow actor 用工具白名单收紧权限，审批档位交给 omp 自己（不下发 flag）
             approval_mode: None,
+            // 工作流 actor 不是用户会话：不套用桌面端的 MCP 白名单
+            // （也不挂审批 overlay，见上一行）
+            mcp_allowed: None,
         },
         AgentObservers {
             on_stdout: Some(stdout_observer),

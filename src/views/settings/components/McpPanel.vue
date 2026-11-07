@@ -204,6 +204,19 @@ async function toggle(entry: McpServerEntry, enabled: boolean) {
   }
 }
 
+/**
+ * 「新会话默认加载」白名单开关。
+ *
+ * 与上面的 enabled 开关分工明确：enabled 写 `mcp.json`，只是**登记**这台服务器
+ * （CLI 与所有来源共用，且不代表任何会话会加载它）；这个白名单决定桌面端新会话
+ * 默认加载谁——默认空 = 一个 MCP 都不启动，其余的在能力面板里按会话临时打开。
+ * 它**不动磁盘**，改完只影响下一次启动的会话。
+ */
+function setDefaultEnabled(entry: McpServerEntry, enabled: boolean) {
+  const rest = settings.mcpDefaultEnabled.filter((name) => name !== entry.name)
+  settings.mcpDefaultEnabled = enabled ? [...rest, entry.name] : rest
+}
+
 async function remove(entry: McpServerEntry) {
   const confirmed = await confirmDialog({
     title: t('omp.mcpRemoveTitle'),
@@ -213,6 +226,11 @@ async function remove(entry: McpServerEntry) {
   if (!confirmed) return
   try {
     await deleteMcpServer(entry.name, settings.activeWorkspace || undefined)
+    // 默认加载白名单也要清：它落在 localStorage，服务器删了名字仍留着，
+    // 日后重建同名服务器会静默变成「新会话默认加载」，用户看不出原因。
+    if (settings.mcpDefaultEnabled.includes(entry.name)) {
+      settings.mcpDefaultEnabled = settings.mcpDefaultEnabled.filter((name) => name !== entry.name)
+    }
     toast(t('omp.mcpRemoved'), { type: 'info' })
     await refresh()
   } catch (error) {
@@ -275,6 +293,21 @@ async function probe(entry: McpServerEntry) {
           </div>
           <p class="cap-desc mono">{{ endpointLabel(entry) }}</p>
           <p v-if="isBrowserOverlap(entry)" class="cap-desc mcp-overlap-hint">{{ t('omp.mcpBrowserOverlapHint') }}</p>
+          <!-- 桌面端会话默认加载白名单：与上面的 enabled 开关不是一回事（那个写 mcp.json，
+               只是登记这台服务器，不代表会加载）。默认一个都不加载；勾选后新会话
+               自动加载它，未勾选的可在能力面板按会话临时打开。 -->
+          <label class="mcp-default-row" :class="{ muted: !entry.enabled }">
+            <el-switch
+              :model-value="settings.mcpDefaultEnabled.includes(entry.name)"
+              size="small"
+              :disabled="!entry.enabled"
+              :aria-label="t('omp.mcpDefaultLoadToggle', { name: entry.name })"
+              :title="entry.enabled ? '' : t('omp.mcpDefaultLoadDisabledHint')"
+              @change="(value: string | number | boolean) => setDefaultEnabled(entry, Boolean(value))"
+            />
+            <span class="mcp-default-label">{{ t('omp.mcpDefaultLoad') }}</span>
+            <span class="mcp-default-hint">{{ t('omp.mcpDefaultLoadHint') }}</span>
+          </label>
           <p v-if="probeOf(entry).detail" class="cap-probe-detail" :class="{ ok: probeOf(entry).ok === true, fail: probeOf(entry).ok === false }">
             {{ probeOf(entry).detail }}
           </p>
@@ -478,6 +511,35 @@ async function probe(entry: McpServerEntry) {
 .mcp-overlap-hint {
   white-space: normal;
   color: var(--text-tertiary);
+}
+
+/* 默认加载策略一行：开关 + 名称 + 一句口径，不抢主行（enabled 与探活）的注意力 */
+.mcp-default-row {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  margin: $space-1 0 0;
+  font-size: var(--font-size-metadata);
+  color: var(--text-tertiary);
+  cursor: pointer;
+}
+
+.mcp-default-label {
+  color: var(--text-secondary);
+}
+
+/* 全局已停用时不提供「默认不加载」的意义：那个开关只决定桌面端会话加载不加载，
+   全局关闭时服务器压根不存在于任何会话，设了也看不出效果 */
+.mcp-default-row.muted {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.mcp-default-hint {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .mono {

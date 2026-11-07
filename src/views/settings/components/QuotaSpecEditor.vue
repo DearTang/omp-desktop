@@ -25,12 +25,16 @@ const props = defineProps<{
   defaultScript?: string
   /** 试查询失败时 Rust 返回的错误文本，展示在编辑器下方 */
   error?: string
+  /** 出错行号（1 起算）：有值时该行标红并自动滚到可见位置 */
+  errorLine?: number | null
 }>()
 
 const emit = defineEmits<{
   'update:modelValue': [string]
   /** 用户点「恢复默认」：父组件把默认脚本写回草稿 */
   reset: []
+  /** 用户点「变量」：父组件打开变量弹窗（数据在 Rust 侧，编辑器不持有） */
+  vars: []
 }>()
 
 const { t } = useLocale()
@@ -154,6 +158,9 @@ function onCursorMove(): void {
 function onScroll(): void {
   const top = textarea.value?.scrollTop ?? 0
   const left = textarea.value?.scrollLeft ?? 0
+  // 红带在 .qe-stack 里（自身不滚）：不记 scrollTop 就会停在「未滚动」的位置，
+  // 与真正标红的行差一整个滚动量
+  scrollTopPx.value = top
   if (pre.value) {
     pre.value.scrollTop = top
     pre.value.scrollLeft = left
@@ -166,6 +173,54 @@ function resetScript(): void {
   emit('reset')
 }
 
+/** 行高（em）与正文层顶部 padding：与 `.qe-layer` / `.qe-gutter` 的度量必须一致 */
+const LINE_HEIGHT_EM = 1.6
+/** 正文层顶部 padding，等于 `$space-2`。写成常量是因为这段在 JS 里算样式，
+ *  SCSS 的 `#{$space-2}` 在这里不会被插值，会原样进 `calc()` 并整条失效 */
+const BODY_PADDING_TOP_PX = 8
+/** 正文层滚动量：红带定位要减掉它（见 errorLineStyle） */
+const scrollTopPx = ref(0)
+
+/**
+ * 出错行的底色带位置。
+ *
+ * 用 `calc(行号 × 行高 + 顶部 padding − 滚动量)` 定位：`.qe-layer` 是
+ * `white-space: pre` 不折行，所以行号与像素位置严格线性对应，不需要测量 DOM。
+ * 减去 scrollTop 是因为红带挂在 `.qe-stack`（position: relative、自身不滚动）
+ * 上，与两个 `overflow: auto` 的内容层平级——不减就与正文错开一整个滚动量。
+ */
+const errorLineStyle = computed(() => {
+  const line = props.errorLine
+  if (!line || line < 1) return null
+  // em 按元素自身的字号算：`.qe-error-band` 的 font-size 必须与正文层一致
+  // （样式里已声明 $fs-xs），否则行数一多就累积偏移
+  return {
+    top: `calc(${BODY_PADDING_TOP_PX}px + ${(line - 1) * LINE_HEIGHT_EM}em - ${scrollTopPx.value}px)`,
+    height: `${LINE_HEIGHT_EM}em`,
+  }
+})
+
+/** 错误行出现时滚到视口中央偏上，避免贴边看不见上下文 */
+watch(
+  () => props.errorLine,
+  (line) => {
+    const node = textarea.value
+    if (!node || !line || line < 1) return
+    // 字号的像素值从计算样式取：字号随「界面字号」缩放而变，写死会算偏
+    const style = getComputedStyle(node)
+    const fontSize = Number.parseFloat(style.fontSize) || 12
+    const paddingTop = Number.parseFloat(style.paddingTop) || 0
+    const lineTop = paddingTop + (line - 1) * fontSize * LINE_HEIGHT_EM
+    // 落在视口 1/3 处比居中更好读：下方能看到接下来几行
+    node.scrollTop = Math.max(0, lineTop - node.clientHeight / 3)
+    scrollTopPx.value = node.scrollTop
+    if (pre.value) pre.value.scrollTop = node.scrollTop
+    if (gutter.value) gutter.value.scrollTop = node.scrollTop
+    activeLine.value = line - 1
+  },
+  { flush: 'post' },
+)
+
 /** 草稿被外部重置（切 preset / 重新打开对话框）时把滚动位置归零 */
 watch(
   () => props.modelValue,
@@ -173,6 +228,7 @@ watch(
     if (textarea.value) textarea.value.scrollTop = 0
     if (gutter.value) gutter.value.scrollTop = 0
     if (pre.value) pre.value.scrollTop = 0
+    scrollTopPx.value = 0
     onCursorMove()
   },
 )
@@ -188,6 +244,10 @@ onBeforeUnmount(() => {
     <div class="qe-toolbar">
       <span class="qe-title">{{ t('omp.quotaScriptTitle') }}</span>
       <span class="qe-hint">{{ t('omp.quotaScriptHint') }}</span>
+      <MyButton variant="secondary" size="small" @click="emit('vars')">
+        <template #prefix><MyIcon name="InfoFilled" /></template>
+        {{ t('omp.quotaScriptVars') }}
+      </MyButton>
       <MyButton v-if="defaultScript" variant="secondary" size="small" @click="resetScript">
         <template #prefix><MyIcon name="Refresh" /></template>
         {{ t('omp.quotaScriptReset') }}
@@ -200,11 +260,14 @@ onBeforeUnmount(() => {
           v-for="(line, index) in gutterLines"
           :key="line"
           class="qe-line-no"
-          :class="{ 'qe-line-no-active': index === activeLine }"
+          :class="{ 'qe-line-no-active': index === activeLine, 'qe-line-no-error': line === errorLine }"
           >{{ line }}</span
         >
       </div>
       <div class="qe-stack">
+        <!-- 出错行底色：绝对定位一条横带，位置按行高算。
+             不往 hljs 的 token 流里插 span——那会切碎高亮，代价不成比例。 -->
+        <div v-if="errorLineStyle" class="qe-error-band" :style="errorLineStyle" aria-hidden="true" />
         <!-- 高亮层在底：v-html 是 hljs 自己的转义输出（不引入 DOMPurify，
              这里的输入是用户自己在编辑器里敲的脚本，渲染环境就是本地应用，
              且 hljs 对所有文本做了实体转义） -->
@@ -227,7 +290,10 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <p v-if="error" class="qe-error">{{ error }}</p>
+    <p v-if="error" class="qe-error">
+      <span v-if="errorLine" class="qe-error-line">{{ t('omp.quotaScriptErrorLine', { line: errorLine }) }}</span>
+      {{ error }}
+    </p>
   </div>
 </template>
 
@@ -304,6 +370,28 @@ onBeforeUnmount(() => {
   font-weight: 600;
 }
 
+/* 出错行：行号与正文层同时标红，颜色比「当前行」更醒目 */
+.qe-line-no-error {
+  color: var(--danger);
+  font-weight: 700;
+}
+
+/* 出错行底色带：盖在高亮层之上、输入层之下（输入层文字透明，红色底会透出来）。
+   不接收事件，不影响选中与点击。 */
+.qe-error-band {
+  position: absolute;
+  left: 0;
+  right: 0;
+  /* 与正文层同字号：`top` 里的 em 按自身字号换算，不同字号会累积偏移 */
+  font-size: $fs-xs;
+  /* 用相对颜色语法而不是 color-mix：`--danger` 是 oklch 色值，混透明度时
+     某些浏览器会把分量算成负数（实测得到 srgb 下的 -0.11 红分量） */
+  background: oklch(from var(--danger) l c h / 0.16);
+  border-left: 2px solid var(--danger);
+  pointer-events: none;
+  z-index: 1;
+}
+
 /* 叠层容器：两层绝对定位完全重合，滚动由各自的 scrollTop/Left 同步 */
 .qe-stack {
   position: relative;
@@ -357,10 +445,11 @@ onBeforeUnmount(() => {
   resize: none;
   outline: none;
 
-  /* 选区要能看见：文字透明会让 ::selection 也透明 */
+  /* 选区背景必须带透明度：输入层在上、文字又全透明，不透明的底色会整块
+     盖住底下高亮层的文字，选中后一个字都看不见。opacity 对 ::selection
+     不生效，透明度只能写进颜色本身。 */
   &::selection {
-    background: var(--accent);
-    opacity: 0.3;
+    background: color-mix(in srgb, var(--accent) 35%, transparent);
   }
 }
 
@@ -374,5 +463,15 @@ onBeforeUnmount(() => {
   font-size: $fs-xs;
   color: var(--danger);
   white-space: pre-wrap;
+}
+
+/* 错误文案前的「第 N 行」徽标：比正文更醒目，扫一眼就知道去哪找 */
+.qe-error-line {
+  display: inline-block;
+  margin-right: $space-1;
+  padding: 0 $space-1;
+  border-radius: $radius-sm;
+  background: oklch(from var(--danger) l c h / 0.18);
+  font-weight: 600;
 }
 </style>

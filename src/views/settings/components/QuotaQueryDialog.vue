@@ -18,12 +18,13 @@
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, MyDialog, MyIcon, confirmDialog } from '@/components/MyUI'
+import { MyButton, MyDialog, MyIcon, confirmDialog, toast } from '@/components/MyUI'
 import QuotaSpecEditor from './QuotaSpecEditor.vue'
-import type { QuotaSnapshot, QuotaSource } from '@/api/omp/types'
+import QuotaVarsDialog from './QuotaVarsDialog.vue'
+import type { QuotaQueryTrace, QuotaScriptVars, QuotaSnapshot, QuotaSource } from '@/api/omp/types'
 import { metricLabel, metricValueText, snapshotTitle } from '@/utils/quota'
 import { useQuotaStore, quotaDisplayMode } from '@/stores/modules/quota'
-import { accountTokenStatus, openLoginCapture, quotaDefaultScript, quotaLoginProfile } from '@/api/omp/commands'
+import { accountTokenStatus, openLoginCapture, quotaDefaultScript, quotaLoginProfile, quotaScriptVars } from '@/api/omp/commands'
 import { canInvokeCommands, isTauriRuntime, listenChannel } from '@/api/omp/bridge'
 
 defineOptions({ name: 'QuotaQueryDialog' })
@@ -67,10 +68,94 @@ watch(
 )
 
 const testing = ref(false)
+/** 最近一次试查询的快照（不含调试信息） */
 const tested = ref<QuotaSnapshot | null>(null)
+/** 最近一次试查询的调试信息：脚本收到的响应、日志、结构化的错误 */
+const trace = ref<QuotaQueryTrace | null>(null)
 const testError = ref('')
 /** 提取脚本自身的问题（语法错 / 返回形状不对），展示在编辑器里 */
 const scriptError = ref('')
+/** 脚本出错的**行号**（1 起算）：编辑器据此标红并滚到该行；没有位置时为 null */
+const scriptErrorLine = ref<number | null>(null)
+
+/* ---------- 变量弹窗 ---------- */
+
+const varsOpen = ref(false)
+const varsData = ref<QuotaScriptVars | null>(null)
+const varsError = ref('')
+const varsLoading = ref(false)
+
+/**
+ * 取变量的实际取值。走 Rust（`quota_script_vars`）而不是前端拼：
+ * 凭据在 models.yml / 登录抓取目录里，前端拿不到也不该自己读配置文件。
+ */
+async function loadVars(): Promise<void> {
+  // 远程端走 canInvokeCommands 的分发；`pnpm dev` 的浏览器预览没有那条通道，
+  // 但 mock 调度器能给出形状完整的假数据——DEV 下放行，好让界面本身可验。
+  if (!canInvokeCommands() && !import.meta.env.DEV) {
+    varsError.value = t('omp.quotaVarsNoRuntime')
+    return
+  }
+  varsLoading.value = true
+  varsError.value = ''
+  try {
+    varsData.value = await quotaScriptVars(draft.value.preset, draft.value)
+  } catch (error) {
+    varsData.value = null
+    varsError.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    varsLoading.value = false
+  }
+}
+
+function openVars(): void {
+  varsOpen.value = true
+  void loadVars()
+}
+
+/* ---------- 脚本调试（响应 / 日志折叠块） ---------- */
+
+const showResponse = ref(false)
+const showLogs = ref(false)
+/** 响应预览的字符上限（KB）：几 MB 的响应塞进 DOM 会让对话框卡住 */
+const RESPONSE_PREVIEW_LIMIT_KB = 64
+const RESPONSE_PREVIEW_LIMIT = RESPONSE_PREVIEW_LIMIT_KB * 1024
+
+/** 格式化后的响应预览（超限截断，完整内容走「复制」） */
+const responsePreview = computed(() => {
+  const value = trace.value?.response
+  if (value === null || value === undefined) return ''
+  let text: string
+  try {
+    text = JSON.stringify(value, null, 2)
+  } catch {
+    text = String(value)
+  }
+  return text.length > RESPONSE_PREVIEW_LIMIT ? `${text.slice(0, RESPONSE_PREVIEW_LIMIT)}\n…` : text
+})
+
+const responseTruncated = computed(() => {
+  const value = trace.value?.response
+  if (value === null || value === undefined) return false
+  try {
+    return JSON.stringify(value, null, 2).length > RESPONSE_PREVIEW_LIMIT
+  } catch {
+    return false
+  }
+})
+
+/** 复制完整响应（不截断）：拿去编辑器里对着字段写脚本 */
+async function copyResponse(): Promise<void> {
+  const value = trace.value?.response
+  if (value === null || value === undefined) return
+  const text = JSON.stringify(value, null, 2)
+  try {
+    await navigator.clipboard.writeText(text)
+    toast(t('omp.quotaVarsCopied'), { type: 'success' })
+  } catch {
+    toast(t('omp.quotaCopyFailed'), { type: 'error' })
+  }
+}
 
 /* ---------- 登录 token 模式：抓取入口 + 已捕获状态 ---------- */
 
@@ -231,8 +316,10 @@ function applyPreset(value: string): void {
   // 所以切回来时仍能按「草稿 == 当前模板默认脚本」判定是否被改过。
   void refreshDefaultScript(wasUntouched)
   tested.value = null
+  trace.value = null
   testError.value = ''
   scriptError.value = ''
+  scriptErrorLine.value = null
 }
 
 /* ---------- 提取脚本 ---------- */
@@ -278,8 +365,10 @@ async function refreshDefaultScript(applyToDraft: boolean): Promise<void> {
 async function resetExtractor(): Promise<void> {
   await refreshDefaultScript(true)
   tested.value = null
+  trace.value = null
   testError.value = ''
   scriptError.value = ''
+  scriptErrorLine.value = null
 }
 
 /** 「试查询」：不落盘，拿到快照直接列出来给用户对眼 */
@@ -287,18 +376,29 @@ async function runTest(): Promise<void> {
   testing.value = true
   testError.value = ''
   scriptError.value = ''
+  scriptErrorLine.value = null
+  trace.value = null
   try {
-    tested.value = await quotaStore.testSource(draft.value)
+    const result = await quotaStore.testSource(draft.value)
+    trace.value = result
+    tested.value = result.snapshot
     // 主配额与补充指标都空才算「什么都没查到」：只配了补充指标的源
     // （典型是中转站只查周用量）不该被报成空结果
     const supplements = tested.value.supplements ?? []
-    if (tested.value.metrics.length === 0 && supplements.length === 0) {
+    if (tested.value.metrics.length === 0 && supplements.length === 0 && !tested.value.error) {
       testError.value = t('omp.quotaTestEmpty')
     }
-    // 脚本出错时 Rust 把原因写进 snapshot.error（查询本身成功了）
-    if (tested.value.error) scriptError.value = tested.value.error
+    // 脚本出错时 Rust 把原因写进 snapshot.error（查询本身成功了）；
+    // 行号来自结构化的 scriptError，编辑器据此定位
+    if (result.scriptError) {
+      scriptError.value = result.scriptError.message
+      scriptErrorLine.value = result.scriptError.line
+    } else if (tested.value.error) {
+      scriptError.value = tested.value.error
+    }
   } catch (error) {
     tested.value = null
+    trace.value = null
     testError.value = error instanceof Error ? error.message : String(error)
   } finally {
     testing.value = false
@@ -512,8 +612,39 @@ onBeforeUnmount(() => {
             v-model="draft.extractor"
             :default-script="presetDefaultScript"
             :error="scriptError"
+            :error-line="scriptErrorLine"
             @reset="resetExtractor"
+            @vars="openVars"
           />
+        </section>
+
+        <!-- 脚本调试：它收到了什么、打印了什么。两块默认折叠——正常路径用不上，
+             出问题时才有价值，常驻展开会把档位结果推出视野 -->
+        <section v-if="trace" class="qm-card">
+          <div class="qd-trace">
+            <button type="button" class="qd-trace-toggle" @click="showResponse = !showResponse">
+              {{ showResponse ? '▾' : '▸' }} {{ t('omp.quotaTraceSection') }}
+            </button>
+            <template v-if="showResponse">
+              <div class="qd-trace-actions">
+                <MyButton variant="secondary" size="small" @click="copyResponse">
+                  {{ t('omp.quotaTraceCopyResponse') }}
+                </MyButton>
+                <span v-if="responseTruncated" class="qd-hint">
+                  {{ t('omp.quotaTraceTruncated', { size: RESPONSE_PREVIEW_LIMIT_KB }) }}
+                </span>
+              </div>
+              <pre class="qd-trace-pre">{{ responsePreview }}</pre>
+            </template>
+
+            <button type="button" class="qd-trace-toggle" @click="showLogs = !showLogs">
+              {{ showLogs ? '▾' : '▸' }} {{ t('omp.quotaTraceLogs') }}
+            </button>
+            <template v-if="showLogs">
+              <p v-if="!trace.logs.length" class="qd-hint">{{ t('omp.quotaTraceNoLogs') }}</p>
+              <pre v-else class="qd-trace-pre">{{ trace.logs.join('\n') }}</pre>
+            </template>
+          </div>
         </section>
 
         <!-- 试查询结果：直接把解析出的档位列出来，比让用户猜路径对不对可靠得多 -->
@@ -543,6 +674,15 @@ onBeforeUnmount(() => {
       <MyButton @click="save">{{ t('omp.quotaSave') }}</MyButton>
     </template>
   </MyDialog>
+
+  <!-- 变量弹窗：占位符取值与渲染后的请求。独立组件，因为它可能要比对话框更宽的表格 -->
+  <QuotaVarsDialog
+    v-model="varsOpen"
+    :data="varsData"
+    :error="varsError"
+    :loading="varsLoading"
+    @refresh="loadVars"
+  />
 </template>
 
 <style scoped lang="scss">
@@ -681,5 +821,48 @@ onBeforeUnmount(() => {
   margin: 0;
   font-size: $fs-sm;
   color: var(--danger);
+}
+
+/* 脚本调试折叠块：两块共用一套排版，默认都收着 */
+.qd-trace {
+  display: flex;
+  flex-direction: column;
+  gap: $space-2;
+}
+
+.qd-trace-toggle {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  font-size: $fs-sm;
+  font-weight: 600;
+  color: var(--text-primary);
+  cursor: pointer;
+
+  &:hover {
+    color: var(--accent);
+  }
+}
+
+.qd-trace-actions {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+}
+
+/* 响应与日志的原文块：等宽 + 可滚动，长行不折（JSON 折行后更难对字段） */
+.qd-trace-pre {
+  max-height: 240px;
+  margin: 0;
+  padding: $space-2;
+  overflow: auto;
+  border-radius: $radius-sm;
+  background: var(--bg-base);
+  font-family: var(--font-mono, monospace);
+  font-size: $fs-xs;
+  line-height: 1.6;
+  color: var(--text-secondary);
+  white-space: pre;
 }
 </style>

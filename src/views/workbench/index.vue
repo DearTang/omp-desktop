@@ -45,6 +45,7 @@ import {
   type SessionFallbackKind,
 } from '@/services/omp/session-exit-reason'
 import { sessionSpawnModelArgs, usableRecordedModel } from '@/services/omp/session-start-args'
+import { discardSessionMcpOverrides, resolveSessionMcpAllowed, setSessionMcpAllowed } from '@/services/omp/session-mcp-overrides'
 import { guardInjectionFor, ruleCountFor } from './components/guard-injection'
 import { loadWelcomeDraft, saveWelcomeDraft } from './components/welcome-draft'
 import { findPendingPlanId } from '@/services/omp/turn-stats'
@@ -1526,6 +1527,9 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
       model: spawnModel.model,
       thinking: spawnModel.thinking,
       excludedTools: settings.disabledTools,
+      // 本会话允许加载的 MCP 集：白名单 ∪ 本会话打开 − 本会话关闭（键是待恢复的
+      // sessionId）。全新会话还没有 id，此时只带白名单——默认一个都不加载。
+      mcpAllowed: resolveSessionMcpAllowed(options.resumeId ?? '', settings.mcpDefaultEnabled),
       appendSystemPrompt: injectText,
       // 护栏允许列表：非空时 Rust 把护栏扩展挂进这个进程，越界写入会被真拦下
       guardPaths: guardSpawnArg(options.taskId, options.workspace),
@@ -1711,7 +1715,7 @@ async function adoptSessionFileId(session: OmpSession, task: OpenTask, currentId
  * 选择器，这里是第二道闸；omp 还没铸出正式会话 id 时拿 new-<ts> 去 --resume
  * 会开出一个空会话。
  */
-async function restartSession(reasonKey: string): Promise<void> {
+async function restartSession(reasonKey: string, params?: Record<string, unknown>): Promise<void> {
   const task = activeTask.value
   const session = activeSession.value
   if (!task || !session) return
@@ -1738,13 +1742,44 @@ async function restartSession(reasonKey: string): Promise<void> {
   openTasks.value = openTasks.value.filter((item) => item.tabId !== task.tabId)
   try {
     await createSession({ taskId: sessionId, title: task.title, resumeId: sessionId, workspace: task.workspace })
-    toast(t(reasonKey), { type: 'success' })
+    toast(params ? t(reasonKey, params) : t(reasonKey), { type: 'success' })
   } catch (error) {
     startFailedToast(error)
   }
 }
 
 const restartSessionForMemories = (): Promise<void> => restartSession('omp.sessionMemoryRestartDone')
+
+/**
+ * 能力面板里翻转某 MCP 服务器的「本会话」开关。
+ *
+ * 写覆盖表后**必须重启会话**：`disabledExtensions` 只在 omp 启动建工具集时读一次
+ * （没有配置 watcher，与 `browser.enabled` / `mcp.enableProjectConfig` 不同），
+ * 热改文件不会让已加载的服务器消失或出现。重启走 --resume，历史不丢。
+ *
+ * 覆盖表的键是 sessionId：重启铸新 tabId，但 resume 延用同一个会话 id，
+ * 所以「本会话临时打开」能跨重启存活，而关掉会话重开即回默认集。
+ *
+ * 顺序很关键：`restartSession` 会因「正在跑回合 / 会话未就绪」**提前返回**，
+ * 此时若已经写了覆盖表，开关翻了、进程还在跑旧集合，界面与引擎就长期不一致。
+ * 所以那两个前置条件先在这里判一遍，判过再写表——判过之后重启必然真的执行。
+ */
+async function onToggleSessionMcp(name: string, allowed: boolean): Promise<void> {
+  const session = activeSession.value
+  if (!session) return
+  const sessionId = session.state.status.sessionId
+  if (!sessionId) {
+    toast(t('omp.capMcpSessionTooEarly'), { type: 'warning' })
+    return
+  }
+  if (isSessionBusy(session)) {
+    toast(t('omp.sessionMemoryRestartBusy'), { type: 'warning' })
+    return
+  }
+  setSessionMcpAllowed(sessionId, name, allowed)
+  const key = allowed ? 'omp.capMcpSessionEnabled' : 'omp.capMcpSessionBlocked'
+  await restartSession(key, { mcp: name })
+}
 
 /**
  * 工具卡上的文件路径 → 打开 Git 面板并定位到该文件。
@@ -2607,6 +2642,9 @@ function closeTask(taskId: string) {
     // 计划联动的档位记录同批回收：会话已关，防 tabId 复用串档
     planLinkPrevMode.delete(task.tabId)
     planLinkSwitching.delete(task.tabId)
+    // MCP 会话级覆盖同批回收：会话已关，下次重开该会话应按默认集加载
+    // （键是 sessionId，与 taskId 同值：resume 时 createSession 传的就是它）
+    discardSessionMcpOverrides(task.taskId)
     // 闸门记账同批回收：会话已关（overlay 随进程消失），留着会让下次同 tabId
     // 复用时误判「闸门已关」而跳过下发
     planGateOpen.delete(task.tabId)
@@ -2904,6 +2942,7 @@ onBeforeUnmount(() => {
             :btw-open="sessionUi.btwOpen"
             @toggle-btw="openBtwTab(!sessionUi.btwOpen)"
             @open-file="openGitAtFile"
+            @toggle-session-mcp="onToggleSessionMcp"
           />
             <!-- 任务面板概览仍在右上角浮着（原位不动）：只收计数与清单，详情进右侧窗口 -->
             <div class="session-hud-rail">

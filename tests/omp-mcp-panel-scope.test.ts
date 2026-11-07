@@ -155,3 +155,64 @@ describe('MCP 面板：生效范围', () => {
     wrapper.unmount()
   })
 })
+
+describe('MCP 面板：删除服务器', () => {
+  beforeEach(() => {
+    // 删除成功后会 refresh() 重新拉清单：不补默认值，这一轮拿到的是 undefined，
+    // 渲染时读 .length 直接抛，还会以 unhandled rejection 的形式冒出来。
+    mockList.mockReset()
+    mockList.mockResolvedValue({ mcpServers: [] } as never)
+  })
+
+  it('删除后同时清掉默认加载白名单里的同名条目', async () => {
+    mockList.mockReset()
+    mockList.mockResolvedValue({
+      mcpServers: [
+        {
+          name: 'obsidian',
+          transport: 'stdio',
+          command: 'npx',
+          args: ['-y', 'obsidian-mcp'],
+          envKeys: [],
+          enabled: true,
+          source: 'user',
+          filePath: 'C:/Users/x/.omp/agent/mcp.json',
+        },
+        {
+          name: 'keepme',
+          transport: 'stdio',
+          command: 'npx',
+          args: ['-y', 'keepme'],
+          envKeys: [],
+          enabled: true,
+          source: 'user',
+          filePath: 'C:/Users/x/.omp/agent/mcp.json',
+        },
+      ],
+    } as never)
+    const wrapper = await mountPanel()
+    const store = useOmpSettingsStore()
+    store.mcpDefaultEnabled = ['obsidian', 'keepme']
+
+    // 行容器是 .cap-row，删除按钮文案是 omp.remove（「移除」）
+    const removeButton = wrapper
+      .findAll('button')
+      .find(
+        (node) =>
+          node.text().trim() === '移除' && node.element.closest('.cap-row')?.textContent?.includes('obsidian'),
+      )
+    expect(removeButton).toBeDefined()
+    await removeButton!.trigger('click')
+    await flushPromises()
+    // MyUI 的 confirmDialog 透传 ElMessageBox，容器是 .myui-messagebox
+    const confirm = document.body.querySelector<HTMLButtonElement>(
+      '.myui-messagebox .el-message-box__btns button:last-child',
+    )
+    expect(confirm).toBeTruthy()
+    confirm!.click()
+    await flushPromises()
+
+    expect(store.mcpDefaultEnabled).toEqual(['keepme'])
+    wrapper.unmount()
+  })
+})

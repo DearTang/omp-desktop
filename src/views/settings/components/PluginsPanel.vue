@@ -55,6 +55,7 @@ import {
 import MarketplaceSourcesDialog from './MarketplaceSourcesDialog.vue'
 import PluginDetailDialog from './PluginDetailDialog.vue'
 import { OMP_RECOMMENDED_MARKETPLACES } from '@/config/ompMarketplaces'
+import { OMP_RECOMMENDED_PLUGINS } from '@/config/ompPlugins'
 import { addMissingRecommended, disabledMarketNames, setMarketDisabled } from '@/services/omp/plugin-markets'
 import {
   EMPTY_SKILL_CATALOG_PATCH,
@@ -82,6 +83,21 @@ const updates = usePluginUpdates()
 
 /** 推荐市场源（omp 无热度榜，见 src/config/ompMarketplaces.ts 说明） */
 const recommendedMarketplaces = OMP_RECOMMENDED_MARKETPLACES
+
+/**
+ * 推荐插件区：过滤掉已安装的（含 npm 段与市场段）。
+ *
+ * 安装目标带 `npm:` 前缀，比对时也要认裸包名：已装 npm 插件的 `name` 是不带
+ * 前缀的（`cc-safety-net`），而推荐条目写的是 `npm:cc-safety-net`——直接比
+ * 字符串会把装好的插件一直挂在「未安装」里。
+ */
+const visibleRecommendedPlugins = computed(() => {
+  const installed = new Set<string>([
+    ...snapshot.value.npm.map((entry) => entry.name),
+    ...snapshot.value.marketplace.map((entry) => entry.id),
+  ])
+  return OMP_RECOMMENDED_PLUGINS.filter((item) => !installed.has(item.target) && !installed.has(item.target.replace(/^npm:/, '')))
+})
 
 type ViewKey = 'installed' | 'market' | 'security'
 
@@ -161,6 +177,14 @@ const installVisible = ref(false)
 const installTarget = ref('')
 const installScope = ref<PluginScope>('user')
 const installForce = ref(false)
+/**
+ * 市场条目行的安装作用域（默认 project）。
+ *
+ * omp 官方 marketplace 文档把「先按 project 作用域装来评估」写成推荐路径：
+ * project 只对当前项目可见，试完不合适就卸，不会污染其他项目。默认 user 会让
+ * 每个试用的插件都变成全局常驻，与文档立场相反。
+ */
+const marketInstallScope = ref<PluginScope>('project')
 
 const marketAddVisible = ref(false)
 const marketSourceInput = ref('')
@@ -850,7 +874,33 @@ function installConflictText(result: PluginCommandResult): string {
 }
 
 function installFromMarket(entry: MarketplacePluginEntry): void {
-  void performInstall(entry.id, 'user')
+  void performInstall(entry.id, marketInstallScope.value)
+}
+
+/** 推荐插件安装：与市场安装同一条链路（进度 / 冲突 / 装后自动安检）。
+ *  固定 user 作用域：推荐的是跨项目能力（安全防护），project 装了换项目就没了 */
+function installRecommendedPlugin(target: string): void {
+  void performInstall(target, 'user')
+}
+
+/**
+ * 市场条目的来源类型徽标（omp 目录清单的 `source` 字段）。
+ * 只展示omp 官方文档点名的几类；空值/未识别的一律不显示，避免把 Rust 的
+ * 兜底空串渲染成一个莫名其妙的徽标。
+ */
+function marketSourceLabel(entry: MarketplacePluginEntry): string {
+  switch (entry.sourceKind) {
+    case 'path':
+      return t('omp.pluginMarketSourceKindPath')
+    case 'github':
+      return t('omp.pluginMarketSourceKindGithub')
+    case 'url':
+      return t('omp.pluginMarketSourceKindUrl')
+    case 'git-subdir':
+      return t('omp.pluginMarketSourceKindGitSubdir')
+    default:
+      return ''
+  }
 }
 
 /** 相似插件提醒：不中断已装插件强行安装 */
@@ -1868,6 +1918,11 @@ function openInstall(): void {
               <span v-if="entry.version" class="plugin-badge">{{ entry.version }}</span>
               <span v-if="entry.category" class="plugin-badge ghost">{{ entry.category }}</span>
               <span class="plugin-badge ghost">{{ entry.marketplace }}</span>
+              <!-- 来源类型：目录 URL 型来源不支持相对路径插件源（omp 官方约束），
+                   装失败时这一行就是第一线索，别让用户对着泛泛的报错猜 -->
+              <span v-if="marketSourceLabel(entry)" class="plugin-badge ghost" :title="t('omp.pluginMarketEntrySourceHint')">
+                {{ marketSourceLabel(entry) }}
+              </span>
             </div>
             <p v-if="entry.description" class="plugin-desc">{{ entry.description }}</p>
             <p class="plugin-meta">
@@ -1880,7 +1935,41 @@ function openInstall(): void {
           </div>
           <div class="plugin-row-actions">
             <span v-if="entry.installed" class="plugin-installed-tag">{{ t('omp.pluginInstalled') }}</span>
-            <MyButton v-else size="small" :disabled="Boolean(busy)" @click="installFromMarket(entry)">
+            <template v-else>
+              <!-- 安装作用域：project 只对当前项目可见，是官方推荐的「先评估」路径；
+                   选择记住，连着装多个插件不必每次重选 -->
+              <MySelect
+                :model-value="marketInstallScope"
+                :options="scopeOptions"
+                class="market-scope"
+                @update:model-value="(value: unknown) => (marketInstallScope = value === 'project' ? 'project' : 'user')"
+              />
+              <MyButton size="small" :disabled="Boolean(busy)" @click="installFromMarket(entry)">
+                {{ t('omp.pluginInstall') }}
+              </MyButton>
+            </template>
+          </div>
+        </div>
+      </div>
+
+      <!-- 推荐插件：不进市场目录也能装，市场列表空 / 没找到目标时它是唯一的入口 -->
+      <div v-if="visibleRecommendedPlugins.length > 0" class="recommended-plugins">
+        <div class="recommended-plugins-head">
+          <span class="recommended-plugins-title">{{ t('omp.recommendPluginsTitle') }}</span>
+          <span class="plugin-count">{{ visibleRecommendedPlugins.length }}</span>
+        </div>
+        <p class="recommended-plugins-hint">{{ t('omp.recommendPluginsHint') }}</p>
+        <div v-for="item in visibleRecommendedPlugins" :key="item.target" class="plugin-row">
+          <div class="plugin-row-main">
+            <div class="plugin-row-title">
+              <span class="plugin-name">{{ item.label }}</span>
+              <span v-if="item.kind === 'security'" class="plugin-badge warn">{{ t('omp.recommendPluginsKindSecurity') }}</span>
+              <span class="plugin-badge ghost mono">{{ item.target }}</span>
+            </div>
+            <p class="plugin-desc">{{ t(item.noteKey) }}</p>
+          </div>
+          <div class="plugin-row-actions">
+            <MyButton size="small" :disabled="Boolean(busy)" @click="installRecommendedPlugin(item.target)">
               {{ t('omp.pluginInstall') }}
             </MyButton>
           </div>
@@ -3015,6 +3104,31 @@ function openInstall(): void {
   color: var(--success, #67c23a);
 }
 
+.recommended-plugins {
+  display: flex;
+  flex-direction: column;
+  gap: $space-2;
+  margin-top: $space-4;
+}
+
+.recommended-plugins-head {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+}
+
+.recommended-plugins-title {
+  font-size: $fs-sm;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.recommended-plugins-hint {
+  margin: 0;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+}
+
 .plugin-foot {
   display: flex;
   align-items: center;
@@ -3041,6 +3155,11 @@ function openInstall(): void {
 
 .market-category {
   width: 150px;
+}
+
+/* 条目行的安装作用域下拉：比按钮略窄，与「安装」并排一行放得下 */
+.market-scope {
+  width: 96px;
 }
 
 .dialog-select {

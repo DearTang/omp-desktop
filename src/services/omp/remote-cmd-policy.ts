@@ -36,6 +36,11 @@ const DENY: Record<string, true> = {
   'export_models_config': true,
   'import_models_config': true,
   'import_provider_config': true,
+  // 配额「变量」弹窗：返回值是明文 API Key / 登录 token / 完整请求头
+  'quota_script_vars': true,
+  // 试查询：Rust 侧 includeTrace 为真时同样返回原始响应与请求头（含明文
+  // Authorization）。渲染层恒传 false，但远程端可自行构造参数——必须 deny。
+  'quota_query_test': true,
   // 不可逆仓库操作
   'git_push': true,
   'git_discard': true,
@@ -267,7 +272,6 @@ const READ_EXPLICIT: Record<string, true> = {
   'plugin_check_updates': true,
   'test_provider_connection': true,
   'proxy_test_connection': true,
-  'quota_query_test': true,
   'quota_default_script': true,
   // git 只读检视
   'git_status': true,

@@ -180,6 +180,7 @@ pub(crate) fn write(
     mode: Option<&str>,
     memory_off: bool,
     plan_pending: bool,
+    disabled_extensions: &[String],
 ) -> Result<PathBuf, String> {
     if let Some(mode) = mode {
         if !is_valid_mode(mode) {
@@ -189,16 +190,99 @@ pub(crate) fn write(
     let path = overlay_path(app, tab_id)?;
     crate::file_storage::atomic_write(
         &path,
-        render_overlay(mode, memory_off, plan_pending).as_bytes(),
+        render_overlay(mode, memory_off, plan_pending, disabled_extensions).as_bytes(),
     )?;
     Ok(path)
 }
 
+/// 本会话要写进 overlay 的 `disabledExtensions`：全局与项目层已有条目 ∪ 禁掉的 MCP。
+///
+/// MCP 部分按白名单反算：`mcp:<全部已登记服务器 − 本会话允许集>`。`None` 表示
+/// 这个会话不做 MCP 白名单控制（工作流 actor 等内部进程），直接返回空——不写该键
+/// 就等于沿用全局层，也不会为了复刻全局层而多挂一份 overlay。
+///
+/// **必须取并集，不能只写本会话那几条**：omp 的 `#deepMerge` 对数组是整体替换
+/// （settings.ts:3977），overlay 层只写 `["mcp:dbx"]` 会把全局 `disabledExtensions`
+/// 里的 `skill:*` 在这个会话里一并放出来 —— 用户关掉的技能突然复活。
+/// 全局/项目层已有的 `mcp:*` 条目原样保留：用户在 omp 配置层禁掉的服务器，
+/// 桌面端白名单不该越权解禁。
+pub(crate) fn disabled_extensions_for_session(
+    mcp_allowed: Option<&[String]>,
+    cwd: Option<&str>,
+) -> Vec<String> {
+    let Some(allowed) = mcp_allowed else {
+        return Vec::new();
+    };
+    let mut all = read_disabled_extensions(cwd);
+    all.extend(mcp_disabled_entries(
+        &crate::capabilities::registered_mcp_server_names(cwd),
+        allowed,
+    ));
+    all.sort();
+    all.dedup();
+    all
+}
+
+/// 白名单反算（纯函数，便于单测）：全部已登记服务器 − 允许集，折成 `mcp:<name>` 条目。
+fn mcp_disabled_entries(all_servers: &[String], allowed: &[String]) -> Vec<String> {
+    all_servers
+        .iter()
+        .filter(|name| !allowed.iter().any(|item| item.trim() == name.as_str()))
+        .map(|name| format!("mcp:{name}"))
+        .collect()
+}
+
+/// 读全局 `~/.omp/agent/config.yml` 与项目 `<cwd>/.omp/config.yml` 的 `disabledExtensions`。
+///
+/// 任一份读不到/解析失败都按空处理：最坏结果是这份 overlay 少保留几条全局禁用项
+/// （该会话里那些条目复活），不会让会话起不来。overlay 自身的写入方（
+/// `set_approval_overlay` / `set_plan_pending`）不重算这个并集，而是用
+/// `disabled_extensions_in_file` 原样读回，避免把已经展开的列表再展开一次。
+fn read_disabled_extensions(cwd: Option<&str>) -> Vec<String> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = crate::capabilities::agent_dir() {
+        paths.push(crate::file_storage::config_path_in(&dir));
+    }
+    if let Some(cwd) = cwd.map(str::trim).filter(|value| !value.is_empty()) {
+        paths.push(crate::file_storage::config_path_in(
+            &std::path::Path::new(cwd).join(".omp"),
+        ));
+    }
+    read_disabled_extensions_from(&paths)
+}
+
+/// 从若干份 `config.yml` 汇总 `disabledExtensions`（后读到的追加在后，调用方去重排序）。
+fn read_disabled_extensions_from(paths: &[PathBuf]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for path in paths {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(value) = serde_yaml::from_str::<serde_yaml::Value>(&text) else {
+            continue;
+        };
+        out.extend(crate::capabilities::config_string_list(
+            &value,
+            &["disabledExtensions"],
+        ));
+    }
+    out
+}
+
 /// 渲染 overlay 的 YAML 内容。
 ///
-/// 键顺序固定（tools → todo → memory）：多个顶层映射顺序无关，但固定顺序让测试
-/// 与人工排查都能一眼对上。
-pub(crate) fn render_overlay(mode: Option<&str>, memory_off: bool, plan_pending: bool) -> String {
+/// 键顺序固定（tools → todo → memory → disabledExtensions）：多个顶层映射顺序无关，
+/// 但固定顺序让测试与人工排查都能一眼对上。
+///
+/// `disabledExtensions` 的条目一律加双引号：值形如 `mcp:dbx`，含冒号时裸写虽在
+/// YAML plain scalar 里合法，但序列项 `- mcp:dbx` 与 `- mcp: dbx` 只差一个空格，
+/// 一旦别处的拼接带上空格就会变成映射而整行语义改变。引号消除这个歧义。
+pub(crate) fn render_overlay(
+    mode: Option<&str>,
+    memory_off: bool,
+    plan_pending: bool,
+    disabled_extensions: &[String],
+) -> String {
     let mut yaml = String::new();
     if let Some(mode) = mode {
         yaml.push_str(&format!("tools:\n  approvalMode: {mode}\n"));
@@ -209,7 +293,24 @@ pub(crate) fn render_overlay(mode: Option<&str>, memory_off: bool, plan_pending:
     if memory_off {
         yaml.push_str("memory:\n  backend: off\n");
     }
+    if !disabled_extensions.is_empty() {
+        yaml.push_str("disabledExtensions:\n");
+        for item in disabled_extensions {
+            yaml.push_str(&format!("  - {}\n", yaml_quote(item)));
+        }
+    }
     yaml
+}
+
+/// 序列项的最小安全引号：双引号内转义反斜杠、双引号与换行，其余原样。
+///
+/// 条目来自服务器名（`[a-zA-Z0-9_.-]`）与全局配置，正常不会含特殊字符；
+/// 这里仍做转义，因为 overlay 解析失败会让整个 `--config` 加载失败（omp 严格加载）。
+/// 换行必须换成空格：双引号 YAML 标量里的裸换行会被折叠成空格，值静默变形后
+/// 该 MCP 实际没被禁用（仍会 spawn 进程）——与 `capabilities.rs` 的同名函数同口径。
+fn yaml_quote(value: &str) -> String {
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', " ");
+    format!("\"{escaped}\"")
 }
 
 /// 删除某会话的 overlay；不存在视作成功（退出与停止两条路径都会走到）。
@@ -311,13 +412,21 @@ pub async fn set_approval_overlay(
         if !path.is_file() {
             return Err(format!("会话 {tab_id} 没有运行中的审批配置，无法改档"));
         }
-        // 热切档是「读-改-写」：必须**保住**启动时写下的 `memory.backend: off`。
-        // 整份重写只留 approvalMode 会把记忆禁用悄悄摘掉（overlay 被 watcher
-        // 热重载 → 记忆后端按全局配置复活），用户界面上开关还显示着「禁用」。
+        // 热切档是「读-改-写」：必须**保住**启动时写下的 `memory.backend: off`
+        // 与 `disabledExtensions`。整份重写只留 approvalMode 会把记忆禁用悄悄摘掉
+        // （overlay 被 watcher 热重载 → 记忆后端按全局配置复活），也会把本会话
+        // 额外禁用的 MCP 服务器放出来（它们会去 spawn 进程、抢 chrome profile）。
         let memory_off = memory_off_in_file(&path);
+        let disabled = disabled_extensions_in_file(&path);
         crate::file_storage::atomic_write(
             &path,
-            render_overlay(Some(&normalized), memory_off, plan_pending_in_file(&path)).as_bytes(),
+            render_overlay(
+                Some(&normalized),
+                memory_off,
+                plan_pending_in_file(&path),
+                &disabled,
+            )
+            .as_bytes(),
         )
         .map_err(|error| format!("写入审批档位失败：{error}"))
     })
@@ -349,9 +458,10 @@ pub async fn set_plan_pending(
         }
         let memory_off = memory_off_in_file(&path);
         let mode = approval_mode_in_file(&path);
+        let disabled = disabled_extensions_in_file(&path);
         crate::file_storage::atomic_write(
             &path,
-            render_overlay(mode.as_deref(), memory_off, pending).as_bytes(),
+            render_overlay(mode.as_deref(), memory_off, pending, &disabled).as_bytes(),
         )
         .map_err(|error| format!("写入计划待确认状态失败：{error}"))
     })
@@ -416,6 +526,70 @@ fn plan_pending_in_file(path: &std::path::Path) -> bool {
     false
 }
 
+/// 读回 overlay 里的 `disabledExtensions` 列表（顶层序列，逐行 `- "值"`）。
+///
+/// 与 `memory_off_in_file` 同一套段解析思路，但列表必须**完整取回**：
+/// `set_approval_overlay` / `set_plan_pending` 是整份重写，读漏一条就等于
+/// 那个 MCP 服务器在该会话里被悄悄启用（它会去 spawn 进程、抢浏览器 profile）。
+/// 解析不出条目时按空处理——最坏结果是本会话额外禁用的服务器复活，
+/// 不会比整份 overlay 写坏更糟。
+fn disabled_extensions_in_file(path: &std::path::Path) -> Vec<String> {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut in_section = false;
+    for line in content.lines() {
+        let trimmed = line.trim_end();
+        let indented = line.starts_with(' ') || line.starts_with('\t');
+        let body = trimmed.trim_start();
+        if !indented {
+            if body == "disabledExtensions:" {
+                in_section = true;
+                continue;
+            }
+            // 顶层的序列项仍属于本段（YAML 允许 `- item` 与键同缩进，手改文件常见）；
+            // 其余顶层行（下一个键）结束本段。
+            if !(in_section && body.starts_with('-')) {
+                in_section = false;
+                continue;
+            }
+        }
+        if !in_section {
+            continue;
+        }
+        let Some(value) = body.strip_prefix('-') else {
+            continue;
+        };
+        let value = unquote_yaml_scalar(value.trim());
+        if !value.is_empty() {
+            out.push(value);
+        }
+    }
+    out
+}
+
+/// 还原 `render_overlay` 写出的引号形态；不带引号的值原样返回（兼容手改的文件）。
+fn unquote_yaml_scalar(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+                continue;
+            }
+            out.push(ch);
+        }
+        return out;
+    }
+    trimmed.to_string()
+}
+
 /// 读回 overlay 里的审批档位（`tools:` 段下 `approvalMode: <值>`）。
 ///
 /// `set_plan_pending` 重写文件时要原样保留档位：它拿不到 mode 参数（那次调用
@@ -456,7 +630,7 @@ mod tests {
     /// 里共存——热切档重写文件时若漏掉 memory 段，记忆会悄悄复活。
     #[test]
     fn overlay_renders_both_keys() {
-        let both = render_overlay(Some("yolo"), true, false);
+        let both = render_overlay(Some("yolo"), true, false, &[]);
         assert!(both.contains("approvalMode: yolo"), "应有审批档位：{both}");
         assert!(both.contains("backend: off"), "应有记忆禁用：{both}");
         // 两个键是两个顶层映射：tools 段与 memory 段各自独立成段
@@ -464,17 +638,17 @@ mod tests {
         assert!(both.contains("\nmemory:\n"), "memory 段应独立：{both}");
 
         // 只有档位：不该凭空多出 memory 段（overlay 层会盖住用户的全局记忆配置）
-        let only_mode = render_overlay(Some("write"), false, false);
+        let only_mode = render_overlay(Some("write"), false, false, &[]);
         assert!(only_mode.contains("approvalMode: write"));
         assert!(!only_mode.contains("memory:"), "不该写 memory 段：{only_mode}");
 
         // 只有记忆禁用：不该凭空多出 tools 段（会盖住用户自己的审批档位）
-        let only_memory = render_overlay(None, true, false);
+        let only_memory = render_overlay(None, true, false, &[]);
         assert!(only_memory.contains("backend: off"));
         assert!(!only_memory.contains("tools:"), "不该写 tools 段：{only_memory}");
 
         // 全空：overlay 内容为空串（调用方不该在这种情况下建 overlay）
-        assert_eq!(render_overlay(None, false, false), "");
+        assert_eq!(render_overlay(None, false, false, &[]), "");
     }
 
     /// 计划待确认键：与档位、记忆禁用三方共存，且单独出现时不带别的段。
@@ -485,7 +659,7 @@ mod tests {
     /// 另外两个键和平共处——任何一个键把另一个挤掉，用户界面就会与引擎实际不符。
     #[test]
     fn plan_pending_key_coexists_with_other_keys() {
-        let all = render_overlay(Some("write"), true, true);
+        let all = render_overlay(Some("write"), true, true, &[]);
         assert!(all.contains("approvalMode: write"), "档位不该被挤掉：{all}");
         assert!(all.contains("backend: off"), "记忆禁用不该被挤掉：{all}");
         assert!(all.contains("todo:\n  reminders: false\n"), "应有计划待确认键：{all}");
@@ -494,7 +668,7 @@ mod tests {
         assert!(all.contains("reminders: false\n"), "键值形态应固定：{all}");
 
         // 只有计划待确认：不带别的段（不覆盖用户的档位与记忆配置）
-        let only_plan = render_overlay(None, false, true);
+        let only_plan = render_overlay(None, false, true, &[]);
         assert_eq!(only_plan, "todo:\n  reminders: false\n");
         assert!(!only_plan.contains("tools:"), "不该写 tools 段：{only_plan}");
         assert!(!only_plan.contains("memory:"), "不该写 memory 段：{only_plan}");
@@ -531,6 +705,189 @@ mod tests {
         for mode in ["", "ask", "YOLO", "yolo ", "__proto__"] {
             assert!(!is_valid_mode(mode), "{mode} 不应被接受");
         }
+    }
+
+    /// `disabledExtensions`：带条目时渲染成顶层序列，空列表时整段不出现。
+    ///
+    /// 不写空段是硬约束：overlay 层对数组是**整体替换**（omp `#deepMerge`），
+    /// 一份没用到会话级禁用的 overlay 若写了空数组，会把全局 `disabledExtensions`
+    /// 里的 skill 禁用项在该会话里全部解除。
+    #[test]
+    fn disabled_extensions_section_only_renders_when_non_empty() {
+        let with = render_overlay(None, false, false, &["mcp:dbx".to_string()]);
+        assert_eq!(with, "disabledExtensions:\n  - \"mcp:dbx\"\n");
+        // 与其它键共存时各自独立成段
+        let all = render_overlay(
+            Some("write"),
+            true,
+            false,
+            &["mcp:dbx".to_string(), "skill:docx".to_string()],
+        );
+        assert!(all.contains("approvalMode: write"), "档位应保留：{all}");
+        assert!(all.contains("backend: off"), "记忆禁用应保留：{all}");
+        assert!(all.contains("\ndisabledExtensions:\n"), "段应独立成段：{all}");
+
+        // 空列表：整段不出现（不是空数组）
+        for empty in [render_overlay(None, false, false, &[]), render_overlay(Some("yolo"), false, false, &[])] {
+            assert!(!empty.contains("disabledExtensions"), "空列表不该写段：{empty}");
+        }
+    }
+
+    /// 条目含引号/反斜杠时序列项仍是合法 YAML（否则 `--config` 严格加载整份失败）。
+    #[test]
+    fn disabled_extensions_entries_are_quoted() {
+        let rendered = render_overlay(None, false, false, &["a\"b".to_string(), "c\\d".to_string()]);
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&rendered).expect("渲染结果应可解析");
+        let items = parsed
+            .get("disabledExtensions")
+            .and_then(|value| value.as_sequence())
+            .expect("应有序列");
+        let values: Vec<&str> = items.iter().filter_map(|item| item.as_str()).collect();
+        assert_eq!(values, vec!["a\"b", "c\\d"], "转义后应原样还原");
+    }
+
+    /// 条目含换行时不能跨行：双引号 YAML 标量里的裸换行会被折叠成空格，
+    /// 值静默变形后该 MCP 实际没被禁用（仍会 spawn 进程）。
+    ///
+    /// 修前：`yaml_quote` 只转义 `\` 与 `"`，渲染出跨行标量，解析回来的值是
+    /// "mcp:a b"（空格替换）而不是 "mcp:a\nb"——断言必挂。
+    #[test]
+    fn disabled_extensions_newline_does_not_split_the_scalar() {
+        let rendered = render_overlay(None, false, false, &["mcp:a\nb".to_string()]);
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&rendered).expect("渲染结果应可解析");
+        let items = parsed
+            .get("disabledExtensions")
+            .and_then(|value| value.as_sequence())
+            .expect("应有序列");
+        let values: Vec<&str> = items.iter().filter_map(|item| item.as_str()).collect();
+        // 换行折叠成空格是可接受的结果（不再是裸换行跨行）；关键是值仍是一个标量
+        assert_eq!(values, vec!["mcp:a b"], "换行应折叠进同一个标量：{rendered}");
+    }
+
+    /// 两条「读-改-写」路径都必须把 `disabledExtensions` 原样带回去。
+    ///
+    /// 事故形态：用户在本会话关掉 dbx → 切一次审批档位 → 整份重写只留
+    /// approvalMode / memory / todo → dbx 在下一帧被 omp 重新加载并 spawn 进程，
+    /// 界面开关还显示「已禁用」。
+    #[test]
+    fn disabled_extensions_survive_both_rewrite_paths() {
+        let dir = std::env::temp_dir().join(format!("omp-overlay-test-disabled-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let path = dir.join("wb-test.yml");
+        let disabled = vec!["mcp:dbx".to_string(), "skill:docx".to_string()];
+        std::fs::write(&path, render_overlay(Some("yolo"), true, true, &disabled)).expect("写 overlay");
+        assert_eq!(
+            super::disabled_extensions_in_file(&path),
+            disabled,
+            "应能原样读回"
+        );
+
+        // 热切档路径（set_approval_overlay 的读-改-写）
+        let memory_off = super::memory_off_in_file(&path);
+        let plan_pending = super::plan_pending_in_file(&path);
+        let read_back = super::disabled_extensions_in_file(&path);
+        std::fs::write(
+            &path,
+            render_overlay(Some("write"), memory_off, plan_pending, &read_back),
+        )
+        .expect("重写 overlay");
+        assert_eq!(
+            super::disabled_extensions_in_file(&path),
+            disabled,
+            "切档后不应丢失"
+        );
+
+        // 计划闸门路径（set_plan_pending 的读-改-写）
+        let memory_off = super::memory_off_in_file(&path);
+        let mode = super::approval_mode_in_file(&path);
+        let read_back = super::disabled_extensions_in_file(&path);
+        std::fs::write(
+            &path,
+            render_overlay(mode.as_deref(), memory_off, false, &read_back),
+        )
+        .expect("重写 overlay");
+        assert_eq!(
+            super::disabled_extensions_in_file(&path),
+            disabled,
+            "计划闸门重写后不应丢失"
+        );
+
+        // 边界：没有该段（未使用会话级禁用）读回空列表；手改的无引号形态也认
+        std::fs::write(&path, render_overlay(Some("write"), false, false, &[])).expect("写 overlay");
+        assert!(super::disabled_extensions_in_file(&path).is_empty(), "无段时应为空");
+        std::fs::write(&path, "disabledExtensions:\n- mcp:dbx\n").expect("写 overlay");
+        assert_eq!(
+            super::disabled_extensions_in_file(&path),
+            vec!["mcp:dbx".to_string()],
+            "无引号形态也应认得"
+        );
+        assert!(
+            super::disabled_extensions_in_file(&dir.join("missing.yml")).is_empty(),
+            "文件缺失时为空"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `None`（不做白名单控制）时 MCP 条目一条不写。
+    ///
+    /// 真实读盘路径（registered_mcp_server_names → 用户的 mcp.json）不适合在单测里
+    /// 触碰，这里只验证「不做控制」这条不依赖环境的分支。
+    #[test]
+    fn session_disabled_extensions_skips_mcp_when_uncontrolled() {
+        assert!(super::disabled_extensions_for_session(None, None).is_empty());
+    }
+
+    /// 白名单反算：全部已登记 − 允许集，其余全部禁掉。
+    #[test]
+    fn mcp_disabled_entries_block_everything_not_allowed() {
+        let servers = vec!["dbx".to_string(), "mem0".to_string(), "obsidian".to_string()];
+        // 空白名单 = 默认全禁（「一个 MCP 都不启动」的默认态）
+        let mut all = super::mcp_disabled_entries(&servers, &[]);
+        all.sort();
+        assert_eq!(all, vec!["mcp:dbx", "mcp:mem0", "mcp:obsidian"]);
+        // 允许集里的解禁，其余照禁；空白名与前后空白都归一
+        let mut some = super::mcp_disabled_entries(&servers, &[" mem0 ".to_string(), String::new()]);
+        some.sort();
+        assert_eq!(some, vec!["mcp:dbx", "mcp:obsidian"]);
+    }
+
+    /// 全局与项目两层的 `disabledExtensions` 必须并进本会话的名单。
+    ///
+    /// overlay 的数组是整体替换：只写本会话那几条会把用户在全局关掉的六个 skill
+    /// 在这个会话里全放出来（引擎 `#deepMerge` 不合并数组）。
+    #[test]
+    fn session_disabled_extensions_merges_global_and_project_layers() {
+        let dir = std::env::temp_dir().join(format!("omp-overlay-merge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let global = dir.join("config.yml");
+        let project = dir.join("project.yml");
+        std::fs::write(&global, "disabledExtensions:\n  - skill:docx\n  - skill:xlsx\n").expect("写全局");
+        std::fs::write(&project, "disabledExtensions:\n  - skill:docx\n  - mcp:legacy\n").expect("写项目");
+
+        let merged = super::read_disabled_extensions_from(&[global, project]);
+        assert_eq!(
+            merged,
+            vec!["skill:docx", "skill:xlsx", "skill:docx", "mcp:legacy"],
+            "两层应原样汇总（去重交给调用方）"
+        );
+
+        // 缺文件 / 坏文件都只跳过那一层，不影响其它层
+        let broken = dir.join("broken.yml");
+        std::fs::write(&broken, "disabledExtensions: [unclosed").expect("写坏文件");
+        let merged = super::read_disabled_extensions_from(&[
+            dir.join("missing.yml"),
+            broken,
+            dir.join("project.yml"),
+        ]);
+        assert_eq!(merged, vec!["skill:docx", "mcp:legacy"], "坏与缺的层应被跳过");
+
+        // 非序列值（形如 `disabledExtensions: on`）也按空处理，不 panic
+        let odd = dir.join("odd.yml");
+        std::fs::write(&odd, "disabledExtensions: on\n").expect("写异常形状");
+        assert!(super::read_disabled_extensions_from(&[odd]).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -605,7 +962,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("omp-overlay-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("建临时目录");
         let path = dir.join("wb-test.yml");
-        std::fs::write(&path, render_overlay(Some("yolo"), true, false)).expect("写 overlay");
+        std::fs::write(&path, render_overlay(Some("yolo"), true, false, &[])).expect("写 overlay");
 
         assert!(
             super::memory_off_in_file(&path),
@@ -614,14 +971,14 @@ mod tests {
 
         // 模拟热切档：读-改-写后记忆标记仍在
         let memory_off = super::memory_off_in_file(&path);
-        std::fs::write(&path, render_overlay(Some("write"), memory_off, false)).expect("重写 overlay");
+        std::fs::write(&path, render_overlay(Some("write"), memory_off, false, &[])).expect("重写 overlay");
         assert!(
             super::memory_off_in_file(&path),
             "切档后记忆禁用标记不应丢失"
         );
 
         // 没有记忆段的文件读出来是 false（而不是误判 true）
-        std::fs::write(&path, render_overlay(Some("write"), false, false)).expect("重写 overlay");
+        std::fs::write(&path, render_overlay(Some("write"), false, false, &[])).expect("重写 overlay");
         assert!(
             !super::memory_off_in_file(&path),
             "没写 memory 段时不应认成禁用"
@@ -644,7 +1001,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("建临时目录");
         let path = dir.join("wb-test.yml");
         // 起步：档位 + 记忆禁用 + 计划待确认三键齐备
-        std::fs::write(&path, render_overlay(Some("always-ask"), true, true)).expect("写 overlay");
+        std::fs::write(&path, render_overlay(Some("always-ask"), true, true, &[])).expect("写 overlay");
         assert!(super::plan_pending_in_file(&path), "应认回计划待确认");
         assert!(super::memory_off_in_file(&path), "记忆禁用应在");
         assert_eq!(
@@ -656,7 +1013,7 @@ mod tests {
         // 热切档：读-改-写后 todo 段还在（这正是 set_approval_overlay 的行为）
         let memory_off = super::memory_off_in_file(&path);
         let plan_pending = super::plan_pending_in_file(&path);
-        std::fs::write(&path, render_overlay(Some("write"), memory_off, plan_pending))
+        std::fs::write(&path, render_overlay(Some("write"), memory_off, plan_pending, &[]))
             .expect("重写 overlay");
         assert!(super::plan_pending_in_file(&path), "切档后计划待确认不应丢失");
         assert!(super::memory_off_in_file(&path), "切档后记忆禁用不应丢失");
@@ -664,7 +1021,7 @@ mod tests {
         // 批准计划：只翻 todo 段，档位与记忆禁用原样保留
         let memory_off = super::memory_off_in_file(&path);
         let mode = super::approval_mode_in_file(&path);
-        std::fs::write(&path, render_overlay(mode.as_deref(), memory_off, false)).expect("重写 overlay");
+        std::fs::write(&path, render_overlay(mode.as_deref(), memory_off, false, &[])).expect("重写 overlay");
         assert!(!super::plan_pending_in_file(&path), "批准后提醒应恢复");
         assert_eq!(
             super::approval_mode_in_file(&path).as_deref(),

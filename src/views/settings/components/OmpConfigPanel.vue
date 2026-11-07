@@ -28,6 +28,8 @@ import {
   OMP_MEMORY_BACKENDS,
   OMP_MEMORY_LABEL_KEYS,
   OMP_MODEL_ROLES,
+  OMP_MARKETPLACE_AUTO_UPDATE,
+  OMP_MARKETPLACE_AUTO_UPDATE_LABEL_KEYS,
   OMP_ROLE_LABEL_KEYS,
   OMP_ROLE_STORAGE,
   OMP_ROLE_STORAGE_LABEL_KEYS,
@@ -78,6 +80,7 @@ const themeLight = ref('')
 const symbolPreset = ref('')
 const memoryBackend = ref('')
 const approvalMode = ref('')
+const marketplaceAutoUpdate = ref('')
 const startupQuiet = ref(false)
 const startupShowSplash = ref(false)
 const webSearchOrder = ref<string[]>([])
@@ -136,6 +139,7 @@ function apply(snapshot: OmpConfigSnapshot) {
   symbolPreset.value = snapshot.symbolPreset
   memoryBackend.value = snapshot.memoryBackend
   approvalMode.value = snapshot.approvalMode
+  marketplaceAutoUpdate.value = snapshot.marketplaceAutoUpdate
   startupQuiet.value = snapshot.startupQuiet ?? false
   startupShowSplash.value = snapshot.startupShowSplash ?? false
   webSearchOrder.value = [...snapshot.webSearchOrder]
@@ -224,6 +228,7 @@ async function save() {
       symbolPreset: symbolPreset.value,
       memoryBackend: memoryBackend.value,
       approvalMode: approvalMode.value,
+      marketplaceAutoUpdate: marketplaceAutoUpdate.value,
       startupQuiet: startupQuiet.value,
       startupShowSplash: startupShowSplash.value,
       webSearchOrder: webSearchOrder.value,
@@ -432,6 +437,22 @@ function runConfigList() {
             <el-option v-for="item in OMP_APPROVAL_MODES" :key="item" :label="t(OMP_APPROVAL_LABEL_KEYS[item])" :value="item" />
           </el-select>
           <span class="field-hint">{{ t('omp.configApprovalHint') }}</span>
+        </div>
+      </div>
+      <!-- 插件自动更新：omp 默认 notify 只写 debug log、TUI 不显示，等于没有反馈。
+           这里给显式入口；off 才会真的关掉启动时的市场刷新与版本检查。 -->
+      <div class="field-row">
+        <span class="field-label">{{ t('omp.configMarketAutoUpdate') }}</span>
+        <div class="field-control">
+          <el-select v-model="marketplaceAutoUpdate" clearable>
+            <el-option
+              v-for="item in OMP_MARKETPLACE_AUTO_UPDATE"
+              :key="item"
+              :label="t(OMP_MARKETPLACE_AUTO_UPDATE_LABEL_KEYS[item])"
+              :value="item"
+            />
+          </el-select>
+          <span class="field-hint">{{ t('omp.configMarketAutoUpdateHint') }}</span>
         </div>
       </div>
       <div class="field-row">
