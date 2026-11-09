@@ -657,27 +657,30 @@ fn error_preview(text: &str) -> String {
 }
 
 /// 一次性 `omp -p` 会话的公共执行壳：扫描与修复共用（收 stdout/stderr、超时杀进程树）。
-struct OmpSessionRun<'a> {
+///
+/// `pub(crate)`：npm 描述翻译（`crate::npm_i18n`）复用同一个壳，不另起一套
+/// 进程管理——那会让「收输出 / 杀进程树 / 代理注入」三件事有两份实现。
+pub(crate) struct OmpSessionRun<'a> {
     /// 已包含 --tools / --max-time / --model / prompt 的完整参数
-    args: Vec<&'a str>,
-    cwd: &'a str,
-    timeout: Duration,
-    output_limit: usize,
+    pub(crate) args: Vec<&'a str>,
+    pub(crate) cwd: &'a str,
+    pub(crate) timeout: Duration,
+    pub(crate) output_limit: usize,
     /// 错误文案前缀（「扫描」/「修复」）
-    label: &'a str,
+    pub(crate) label: &'a str,
     /// 超时提示的补充说明（如修复会话的备份可用）
-    timeout_hint: Option<&'a str>,
+    pub(crate) timeout_hint: Option<&'a str>,
 }
 
-struct OmpSessionOutput {
-    stdout: String,
+pub(crate) struct OmpSessionOutput {
+    pub(crate) stdout: String,
     /// stdout + stderr：错误预览与日志兜底都看这份
-    combined: String,
-    success: bool,
-    code: Option<i32>,
+    pub(crate) combined: String,
+    pub(crate) success: bool,
+    pub(crate) code: Option<i32>,
 }
 
-fn run_omp_session(run: OmpSessionRun<'_>) -> Result<OmpSessionOutput, String> {
+pub(crate) fn run_omp_session(run: OmpSessionRun<'_>) -> Result<OmpSessionOutput, String> {
     let label = run.label;
     let mut command = spawn_omp(&run.args, Some(run.cwd));
     // 代理环境收敛到设置页：继承 HKLM 预置的企业代理时与「设置里关掉代理」各说各话

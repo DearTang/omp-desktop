@@ -45,6 +45,7 @@ mod session_sync;
 mod sessions;
 mod skill_catalog;
 mod skill_security;
+mod npm_i18n;
 mod sync_crypto;
 pub mod system;
 mod transcript_output;
@@ -402,6 +403,8 @@ pub fn run() {
                 skill_security::plugin_source_verify,
                 skill_security::skill_repair_run,
                 skill_security::skill_repair_rollback,
+                npm_i18n::npm_descriptions_translate,
+                npm_i18n::npm_translations_get,
                 skill_catalog::skill_catalog_get_patch,
                 skill_catalog::skill_catalog_set_patch,
                 skill_catalog::project_stack_analyze,
