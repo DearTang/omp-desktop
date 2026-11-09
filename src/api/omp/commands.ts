@@ -28,6 +28,8 @@ import type {
   PluginDoctorCheck,
   PluginListSnapshot,
   PluginMarketplaceSource,
+  PluginSourceAuditOutcome,
+  PluginSourceVerifyOutcome,
   PluginUpdateCheck,
   MinimaxCodeAuthStatus,
   MinimaxCodeLoginPoll,
@@ -796,6 +798,20 @@ export function runSkillRepair(skill: string, model?: string): Promise<SkillRepa
 /** 回退最近一次 AI 修复（备份拷回技能目录） */
 export function rollbackSkillRepair(backupPath: string): Promise<void> {
   return invokeCommand<void>('skill_repair_rollback', { backupPath })
+}
+
+/**
+ * 审查一个本地源码目录（扩展插件安装前的人工把关）。
+ * 纯本地规则层 + 探针，零 token；语义级风险不在覆盖范围内。
+ * 目录必须在用户主目录或临时目录之下。
+ */
+export function auditPluginSource(pluginId: string, dir: string): Promise<PluginSourceAuditOutcome> {
+  return invokeCommand<PluginSourceAuditOutcome>('plugin_source_audit', { pluginId, dir })
+}
+
+/** 校验已装插件当前内容与源码审查记录是否一致（防安装后内容漂移） */
+export function verifyPluginSource(pluginId: string): Promise<PluginSourceVerifyOutcome> {
+  return invokeCommand<PluginSourceVerifyOutcome>('plugin_source_verify', { pluginId })
 }
 
 export interface PluginFeaturesResult {

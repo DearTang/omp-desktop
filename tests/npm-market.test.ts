@@ -1,0 +1,151 @@
+/**
+ * npm 市场纯函数：registry 响应映射与类型判定。
+ *
+ * 这些函数是 registry 数据进 UI 的唯一入口——registry 返回的字段不可信
+ * （旧包没有 pi manifest、license 可能是对象、downloads 可能缺席），
+ * 全部在这里夹成固定形状，模板层不再做任何防御。
+ */
+import { describe, expect, it } from 'vitest'
+import {
+  inferNpmPackageTypes,
+  mapNpmLatestDoc,
+  mapNpmSearchObject,
+  markInstalledNpmPackages,
+  normalizeAuthor,
+  normalizeDependencies,
+  normalizeHomepage,
+  normalizeLicense,
+} from '@/services/omp/npm-market'
+
+describe('inferNpmPackageTypes', () => {
+  it('只认非空数组字段', () => {
+    expect(inferNpmPackageTypes({ extensions: ['./index.ts'], skills: [], prompts: ['a.md'], themes: ['t.json'] })).toEqual([
+      'extension',
+      'prompt',
+      'theme',
+    ])
+  })
+
+  it('非对象 manifest 判空类型', () => {
+    expect(inferNpmPackageTypes(undefined)).toEqual([])
+    expect(inferNpmPackageTypes(null)).toEqual([])
+    expect(inferNpmPackageTypes('nope')).toEqual([])
+  })
+})
+
+describe('mapNpmSearchObject', () => {
+  it('完整命中映射为面板行', () => {
+    const entry = mapNpmSearchObject({
+      package: {
+        name: 'pi-mcp-adapter',
+        version: '1.2.3',
+        description: 'MCP adapter',
+        keywords: ['pi-package', 'mcp'],
+        publisher: { username: 'someone' },
+        date: '2026-01-02T00:00:00.000Z',
+        links: { npm: 'https://npm', homepage: 'https://home', repository: 'https://repo' },
+      },
+      downloads: { monthly: 4200, weekly: 900 },
+    })
+    expect(entry).toEqual({
+      name: 'pi-mcp-adapter',
+      version: '1.2.3',
+      description: 'MCP adapter',
+      keywords: ['pi-package', 'mcp'],
+      author: 'someone',
+      homepage: 'https://home',
+      monthlyDownloads: 4200,
+      publishedAt: '2026-01-02T00:00:00.000Z',
+      installed: false,
+      types: [],
+    })
+  })
+
+  it('缺字段不抛：空串 / 0 兜底', () => {
+    const entry = mapNpmSearchObject({})
+    expect(entry.name).toBe('')
+    expect(entry.monthlyDownloads).toBe(0)
+    expect(entry.types).toEqual([])
+  })
+
+  it('homepage 缺失时回落 repository', () => {
+    const entry = mapNpmSearchObject({
+      package: { name: 'p', links: { repository: 'https://github.com/a/b' } },
+    })
+    expect(entry.homepage).toBe('https://github.com/a/b')
+  })
+})
+
+describe('mapNpmLatestDoc', () => {
+  it('映射 manifest / 依赖 / 体积 / 许可证', () => {
+    const detail = mapNpmLatestDoc(
+      {
+        name: 'pi-marketplace',
+        version: '0.1.3',
+        description: 'desc',
+        keywords: ['pi-package'],
+        license: 'MIT',
+        author: { name: 'ssdiwu', email: 'a@b.c' },
+        dependencies: { '@earendil-works/pi-ai': '^1.0.0', bad: 42 },
+        pi: { extensions: ['./index.ts'] },
+        dist: { tarball: 'https://t/1.tgz', fileCount: 16, unpackedSize: 40960 },
+      },
+      'fallback',
+    )
+    expect(detail.name).toBe('pi-marketplace')
+    expect(detail.types).toEqual(['extension'])
+    expect(detail.license).toBe('MIT')
+    expect(detail.author).toBe('ssdiwu')
+    expect(detail.dependencies).toEqual({ '@earendil-works/pi-ai': '^1.0.0' })
+    expect(detail.unpackedSize).toBe(40960)
+    expect(detail.fileCount).toBe(16)
+  })
+
+  it('name 缺失时用调用方给的包名', () => {
+    expect(mapNpmLatestDoc({ version: '1.0.0' }, 'fallback').name).toBe('fallback')
+  })
+
+  it('旧式对象 license 与仓库对象 URL 都归一', () => {
+    expect(mapNpmLatestDoc({ license: { type: 'MIT' }, repository: { url: 'git+https://github.com/a/b.git' } }, 'p')).toMatchObject({
+      license: 'MIT',
+      homepage: 'https://github.com/a/b',
+    })
+  })
+})
+
+describe('normalize 系列', () => {
+  it('author 依次退到 maintainer 首项', () => {
+    expect(normalizeAuthor({ name: 'A' }, [{ name: 'B' }])).toBe('A')
+    expect(normalizeAuthor({}, [{ name: 'B' }])).toBe('B')
+    expect(normalizeAuthor('C', [])).toBe('C')
+    expect(normalizeAuthor(undefined, [])).toBe('')
+  })
+
+  it('依赖表丢掉非字符串值', () => {
+    expect(normalizeDependencies({ a: '1', b: 2, c: null })).toEqual({ a: '1' })
+    expect(normalizeDependencies('nope')).toEqual({})
+  })
+
+  it('homepage 优先 homepage，其次 repository 字符串，再其次 repository.url', () => {
+    expect(normalizeHomepage({ homepage: 'https://h', repository: 'https://r' })).toBe('https://h')
+    expect(normalizeHomepage({ repository: 'https://r' })).toBe('https://r')
+    expect(normalizeHomepage({ repository: { url: 'git+https://r.git' } })).toBe('https://r')
+    expect(normalizeHomepage({})).toBe('')
+  })
+
+  it('license 支持 SPDX 字符串与旧式对象', () => {
+    expect(normalizeLicense('MIT')).toBe('MIT')
+    expect(normalizeLicense({ type: ' Apache-2.0 ' })).toBe('Apache-2.0')
+    expect(normalizeLicense(undefined)).toBe('')
+  })
+})
+
+describe('markInstalledNpmPackages', () => {
+  it('按裸包名标记已安装（不认 npm: 前缀）', () => {
+    const rows = markInstalledNpmPackages(
+      [mapNpmSearchObject({ package: { name: 'a' } }), mapNpmSearchObject({ package: { name: 'b' } })],
+      ['a'],
+    )
+    expect(rows.map((row) => row.installed)).toEqual([true, false])
+  })
+})

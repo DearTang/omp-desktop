@@ -1347,6 +1347,45 @@ export interface MarketplacePluginEntry {
   installed: boolean
 }
 
+/** npm（pi 包生态）市场里的可安装条目 */
+export interface NpmPackageEntry {
+  name: string
+  version: string
+  description: string
+  keywords: string[]
+  author: string
+  homepage: string
+  /** 最近一月下载量 */
+  monthlyDownloads: number
+  /** 最新版本发布时间（ISO） */
+  publishedAt: string
+  /** 已安装标记（前端按已装 npm 插件名比对） */
+  installed: boolean
+  /** pi manifest 声明的资源类型；仅按类型筛选时才填充 */
+  types: NpmPackageType[]
+}
+
+/** npm 包详情（安装前的评估材料） */
+export interface NpmPackageDetail {
+  name: string
+  version: string
+  description: string
+  keywords: string[]
+  author: string
+  homepage: string
+  license: string
+  dependencies: Record<string, string>
+  peerDependencies: Record<string, string>
+  devDependencies: Record<string, string>
+  tarball: string
+  fileCount: number
+  unpackedSize: number
+  types: NpmPackageType[]
+}
+
+/** pi manifest 的资源类型 */
+export type NpmPackageType = 'extension' | 'skill' | 'prompt' | 'theme'
+
 /** 插件写操作统一结果 */
 export interface PluginCommandResult {
   ok: boolean
@@ -1467,6 +1506,39 @@ export interface SkillRepairRunResult {
   backupPath: string
   /** findings 指明的风险文件：前端标出「改动超出风险范围」 */
   findingFiles: string[]
+}
+
+// ============ 扩展源码审查（本地目录，安装前人工把关） ============
+
+/** 源码审查结论：clean | warn | risky */
+export interface PluginSourceAuditOutcome {
+  pluginId: string
+  /** 审查的目录（已规范化的绝对路径） */
+  dir: string
+  status: 'clean' | 'warn' | 'risky' | string
+  findings: SkillSecurityFinding[]
+  /** 扩展探针命中（P1 出站 / P2 动态执行 / P3 会话改写 / P4 环境读取） */
+  probeHits: string[]
+  contentHash: number
+  fileCount: number
+  byteCount: number
+  auditedAt: string
+}
+
+/** 内容漂移校验结果 */
+export interface PluginSourceVerifyOutcome {
+  pluginId: string
+  /** 是否做过源码审查 */
+  audited: boolean
+  auditedAt: string
+  /** 审查时的目录 */
+  auditedDir: string
+  /** 磁盘上当前的安装目录 */
+  installedDir: string
+  contentHash: number
+  /** 与审查记录是否一致；audited 为 false 时 false */
+  matches: boolean
+  error: string
 }
 
 // ============ Dynamic Workflow（Rust workflow service） ============

@@ -198,6 +198,10 @@ const WRITE_EXPLICIT: Record<string, true> = {
   'skill_repair_run': true,
   'skill_repair_rollback': true,
   'skill_catalog_set_patch': true,
+  // 源码审查：audit 会把审查记录写进安检存储
+  'plugin_source_audit': true,
+  // 源码校验：只读
+  'plugin_source_verify': true,
   // 项目技术栈分析会写缓存
   'project_stack_analyze': true,
   // 供应商配置：写 models.yml（含凭据）

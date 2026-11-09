@@ -398,6 +398,8 @@ pub fn run() {
                 skill_security::skill_security_scan_plugin,
                 skill_security::skill_security_release,
                 skill_security::skill_security_repair_prompt,
+                skill_security::plugin_source_audit,
+                skill_security::plugin_source_verify,
                 skill_security::skill_repair_run,
                 skill_security::skill_repair_rollback,
                 skill_catalog::skill_catalog_get_patch,

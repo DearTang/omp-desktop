@@ -1868,6 +1868,29 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
         quarantined: [],
         error: '',
       } as T
+    case 'plugin_source_audit':
+      return {
+        pluginId: String(args.pluginId ?? ''),
+        dir: String(args.dir ?? 'F:/tmp/pi-harnessmm'),
+        status: 'clean',
+        findings: [],
+        probeHits: [],
+        contentHash: 0,
+        fileCount: 0,
+        byteCount: 0,
+        auditedAt: '',
+      } as T
+    case 'plugin_source_verify':
+      return {
+        pluginId: String(args.pluginId ?? ''),
+        audited: false,
+        auditedAt: '',
+        auditedDir: '',
+        installedDir: '',
+        contentHash: 0,
+        matches: false,
+        error: '',
+      } as T
     case 'skill_security_release':
       return undefined as T
     case 'skill_security_repair_prompt':

@@ -14,6 +14,9 @@ import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { usePluginUpdates } from '@/composables/usePluginUpdates'
 import type {
+  NpmPackageDetail,
+  NpmPackageEntry,
+  NpmPackageType,
   PluginCommandResult,
   MarketplacePluginEntry,
   PluginDoctorCheck,
@@ -27,12 +30,15 @@ import type {
   SkillSecurityRecord,
   SkillSecurityState,
   SkillSecurityVerdict,
+  PluginSourceAuditOutcome,
+  PluginSourceVerifyOutcome,
 } from '@/api/omp/types'
 import type { PluginScope } from '@/api/omp/commands'
 import { openExternalUrl } from '@/api/omp/commands'
 import {
   addPluginMarketplace,
   analyzeProjectStack,
+  auditPluginSource,
   getSkillCatalogPatch,
   installPlugin,
   listMarketplacePlugins,
@@ -51,12 +57,14 @@ import {
   uninstallPlugin,
   updatePluginMarketplace,
   upgradePlugins,
+  verifyPluginSource,
 } from '@/api/omp/commands'
 import MarketplaceSourcesDialog from './MarketplaceSourcesDialog.vue'
 import PluginDetailDialog from './PluginDetailDialog.vue'
 import { OMP_RECOMMENDED_MARKETPLACES } from '@/config/ompMarketplaces'
 import { OMP_RECOMMENDED_PLUGINS } from '@/config/ompPlugins'
 import { addMissingRecommended, disabledMarketNames, setMarketDisabled } from '@/services/omp/plugin-markets'
+import { formatFileSize } from '@/utils/format'
 import {
   EMPTY_SKILL_CATALOG_PATCH,
   SKILL_CATALOG_BUILTIN,
@@ -71,6 +79,7 @@ import {
   type SkillCatalogUserPatch,
 } from '@/config/skillCatalog'
 import { collectMarketplaceCategories, filterMarketplacePlugins } from '@/utils/plugin-filter'
+import { markInstalledNpmPackages, npmPackageDetail, searchNpmPackages } from '@/services/omp/npm-market'
 
 const { t } = useLocale()
 
@@ -261,6 +270,88 @@ const scanProgressFailed = computed(
 )
 /** 正在扫描的插件 id：扫描不占 busy（全局写锁），按钮的禁用态改看这个 */
 const scanningIds = ref(new Set<string>())
+
+// ---------- 扩展源码审查（本地目录，安装前人工把关） ----------
+/**
+ * 纯扩展插件（pi.extensions 入口、无 SKILL.md）走不了技能扫描：技能链路只能
+ * 枚举含 SKILL.md 的目录，对它们是 skills 空数组。这里给一条本地源码审查路：
+ * 填目录 → Rust 规则层 K1–K6 + 扩展探针 P1–P4 → 结论与内容哈希落安检存储，
+ * 启用门禁与安全页徽标都读它。
+ */
+const sourceAuditVisible = ref(false)
+const sourceAuditPluginId = ref('')
+const sourceAuditDir = ref('')
+const sourceAuditing = ref(false)
+const sourceAuditResult = ref<PluginSourceAuditOutcome | null>(null)
+const sourceAuditError = ref('')
+/** 已装插件的源码校验结果（按插件 id 索引） */
+const sourceVerify = ref(new Map<string, PluginSourceVerifyOutcome>())
+const verifyingIds = ref(new Set<string>())
+
+async function runSourceAudit(): Promise<void> {
+  const pluginId = sourceAuditPluginId.value.trim()
+  const dir = sourceAuditDir.value.trim()
+  if (!pluginId || !dir || sourceAuditing.value) return
+  sourceAuditing.value = true
+  sourceAuditError.value = ''
+  try {
+    const outcome = await auditPluginSource(pluginId, dir)
+    sourceAuditResult.value = outcome
+    await refreshSecurity()
+    if (outcome.status === 'risky') {
+      toast(t('omp.sourceAuditRisky'), { type: 'warning' })
+    } else {
+      toast(t('omp.sourceAuditDone', { n: outcome.findings.length }), { type: 'success' })
+    }
+  } catch (error) {
+    sourceAuditError.value = messageOf(error)
+    toast(t('omp.sourceAuditFailed', { error: sourceAuditError.value }), { type: 'error' })
+  } finally {
+    sourceAuditing.value = false
+  }
+}
+
+async function runSourceVerify(item: PluginSecurityStatus): Promise<void> {
+  if (verifyingIds.value.has(item.pluginId)) return
+  verifyingIds.value = new Set([...verifyingIds.value, item.pluginId])
+  try {
+    const outcome = await verifyPluginSource(item.pluginId)
+    sourceVerify.value = new Map(sourceVerify.value).set(item.pluginId, outcome)
+    if (outcome.error) {
+      toast(t('omp.sourceVerifyFailed', { error: outcome.error }), { type: 'error' })
+    } else if (!outcome.audited) {
+      toast(t('omp.sourceVerifyNotAudited'), { type: 'warning' })
+    } else if (outcome.matches) {
+      toast(t('omp.sourceVerifyMatch'), { type: 'success' })
+    } else {
+      toast(t('omp.sourceVerifyDrift'), { type: 'warning' })
+    }
+  } catch (error) {
+    toast(t('omp.sourceVerifyFailed', { error: messageOf(error) }), { type: 'error' })
+  } finally {
+    const next = new Set(verifyingIds.value)
+    next.delete(item.pluginId)
+    verifyingIds.value = next
+  }
+}
+
+/** 源码审查徽标（纯扩展插件专用）：无技能且状态非 clean/unscanned 时展示 */
+function sourceAuditBadgeOf(pluginId: string): { text: string; cls: string } | null {
+  const status = securityStatusOf(pluginId)
+  if (!status || status.skillCount > 0) return null
+  switch (status.status) {
+    case 'clean':
+      return { text: t('omp.sourceBadgeClean'), cls: 'ok' }
+    case 'warn':
+      return { text: t('omp.sourceBadgeWarn'), cls: 'warn' }
+    case 'risky':
+      return { text: t('omp.sourceBadgeRisky'), cls: 'danger' }
+    case 'error':
+      return { text: t('omp.securityBadgeError'), cls: 'warn' }
+    default:
+      return { text: t('omp.sourceBadgeUnscanned'), cls: 'ghost' }
+  }
+}
 
 /** 进度行状态标记：静态映射表，模板里不写嵌套三元 */
 const SCAN_STATE_MARK: Record<ScanProgressRow['state'], string> = {
@@ -698,6 +789,7 @@ onMounted(() => {
 onUnmounted(() => {
   stopScanTicker()
   stopOpTicker()
+  stopNpmSearchTimer()
 })
 
 async function refreshAll(): Promise<void> {
@@ -736,6 +828,8 @@ async function refreshAll(): Promise<void> {
     if (generation === refreshSeq) loading.value = false
   }
   if (generation === refreshSeq) await refreshSecurity()
+  // npm 视图的「已安装」标记跟着刷新走：装完 / 卸完回来，标记要跟着变
+  if (generation === refreshSeq && npmSource.value === 'npm') await loadNpmPackages()
 }
 
 /**
@@ -901,6 +995,143 @@ function marketSourceLabel(entry: MarketplacePluginEntry): string {
     default:
       return ''
   }
+}
+
+/**
+ * npm 市场（pi 包生态）状态。
+ *
+ * 与目录市场（omp marketplace）共用 tab 内二级切换：两者数据源不同、安装目标
+ * 形态不同（`name@marketplace` vs `npm:name`），但都是「浏览 → 装」。
+ */
+type NpmSourceKey = 'omp' | 'npm'
+const npmSource = ref<NpmSourceKey>('omp')
+const npmPackages = ref<NpmPackageEntry[]>([])
+const npmType = ref<NpmPackageType | ''>('')
+const npmLoading = ref(false)
+const npmError = ref('')
+/** npm 搜索防抖 timer：搜索框每敲一个字就打一次 registry 会把连接打满 */
+let npmSearchTimer: number | null = null
+const NPM_SEARCH_DEBOUNCE_MS = 300
+
+const npmTypeOptions = computed(() => [
+  { label: t('omp.pluginNpmTypeAll'), value: '' },
+  { label: t('omp.pluginNpmTypeExtension'), value: 'extension' },
+  { label: t('omp.pluginNpmTypeSkill'), value: 'skill' },
+  { label: t('omp.pluginNpmTypePrompt'), value: 'prompt' },
+  { label: t('omp.pluginNpmTypeTheme'), value: 'theme' },
+])
+
+/** npm 视图的可见条目：类型筛选在拉取时已判好，这里只做关键字过滤 */
+const visibleNpmPackages = computed(() => {
+  const query = marketKeyword.value.trim().toLowerCase()
+  if (!query) return npmPackages.value
+  return npmPackages.value.filter(
+    (entry) =>
+      entry.name.toLowerCase().includes(query) ||
+      entry.description.toLowerCase().includes(query) ||
+      entry.author.toLowerCase().includes(query),
+  )
+})
+
+/** npm 详情弹窗的选中包名 */
+const npmDetailTarget = ref('')
+const npmDetailVisible = ref(false)
+const npmDetail = ref<NpmPackageDetail | null>(null)
+const npmDetailLoading = ref(false)
+const npmDetailError = ref('')
+
+/** 月下载量的人性化形态（12.3K / 3.1M）；0 显示空，别把「没有数据」画成 0 */
+function formatNpmDownloads(monthly: number): string {
+  if (monthly >= 1_000_000) return `${(monthly / 1_000_000).toFixed(1)}M`
+  if (monthly >= 1_000) return `${(monthly / 1_000).toFixed(1)}K`
+  return monthly > 0 ? String(monthly) : ''
+}
+
+/** 资源类型徽标；无 manifest 的包不显示，避免一个空徽标让人以为筛选坏了 */
+function npmTypeLabels(types: NpmPackageType[]): string[] {
+  return types.map((type) => {
+    switch (type) {
+      case 'extension':
+        return t('omp.pluginNpmTypeExtension')
+      case 'skill':
+        return t('omp.pluginNpmTypeSkill')
+      case 'prompt':
+        return t('omp.pluginNpmTypePrompt')
+      default:
+        return t('omp.pluginNpmTypeTheme')
+    }
+  })
+}
+
+function stopNpmSearchTimer(): void {
+  if (npmSearchTimer !== null) {
+    window.clearTimeout(npmSearchTimer)
+    npmSearchTimer = null
+  }
+}
+
+/** 切换市场来源：omp ↔ npm。切回 omp 时把防抖 timer 停掉，别在后台打 registry */
+function switchNpmSource(next: NpmSourceKey): void {
+  if (npmSource.value === next) return
+  npmSource.value = next
+  stopNpmSearchTimer()
+  if (next === 'npm') void loadNpmPackages()
+}
+
+/**
+ * 拉 npm 市场清单。
+ *
+ * 关键字走 registry 搜索（本地过滤registry 的 250 条上限内结果没有意义——
+ * npm 侧没有「已配置市场」这种预先收窄的集合，关键字必须送到服务端）；
+ * 类型筛选传下去，由服务层逐包补 manifest。
+ */
+async function loadNpmPackages(): Promise<void> {
+  npmLoading.value = true
+  npmError.value = ''
+  try {
+    const next = await searchNpmPackages(marketKeyword.value.trim(), { type: npmType.value })
+    npmPackages.value = markInstalledNpmPackages(next, snapshot.value.npm.map((entry) => entry.name))
+  } catch (error) {
+    npmPackages.value = []
+    npmError.value = messageOf(error)
+  } finally {
+    npmLoading.value = false
+  }
+}
+
+/** 搜索框输入：防抖后重拉（含已安装标记刷新） */
+function scheduleNpmSearch(): void {
+  stopNpmSearchTimer()
+  npmSearchTimer = window.setTimeout(() => {
+    npmSearchTimer = null
+    void loadNpmPackages()
+  }, NPM_SEARCH_DEBOUNCE_MS)
+}
+
+/** 打开 npm 包详情：manifest、依赖、体积、许可证一次给全 */
+async function openNpmDetail(name: string): Promise<void> {
+  npmDetailTarget.value = name
+  npmDetailVisible.value = true
+  npmDetailLoading.value = true
+  npmDetailError.value = ''
+  npmDetail.value = null
+  try {
+    npmDetail.value = await npmPackageDetail(name)
+  } catch (error) {
+    npmDetailError.value = messageOf(error)
+  } finally {
+    npmDetailLoading.value = false
+  }
+}
+
+/**
+ * npm 包安装：固定 `npm:<name>` 目标。
+ *
+ * 不显示作用域选择——`omp plugin install` 对 npm 目标忽略 scope（实测会打
+ * 警告并忽略），给了就是假控件。
+ */
+function installNpmPackage(entry: NpmPackageEntry): void {
+  void performInstall(`npm:${entry.name}`, 'user')
 }
 
 /** 相似插件提醒：不中断已装插件强行安装 */
@@ -1706,6 +1937,7 @@ function openInstall(): void {
           clearable
           size="small"
           class="plugin-search"
+          @input="npmSource === 'npm' && scheduleNpmSearch()"
         />
         <MyButton variant="secondary" size="small" :loading="loading || rechecking" @click="refreshWithUpdates">
           {{ t('omp.pluginRefresh') }}
@@ -1882,6 +2114,32 @@ function openInstall(): void {
     <!-- 插件市场 -->
     <template v-else-if="view === 'market'">
       <div class="market-bar">
+        <!-- 来源切换：omp 目录市场（git 仓库源）与 npm 市场（pi 包生态）共用这个 tab。
+             两类数据源与安装目标形态都不同，但都是「浏览 → 装」。 -->
+        <div class="plugin-seg market-source-seg">
+          <button
+            type="button"
+            class="plugin-seg-item"
+            :class="{ active: npmSource === 'omp' }"
+            @click="switchNpmSource('omp')"
+          >
+            {{ t('omp.pluginMarketSourceOmp') }}
+          </button>
+          <button
+            type="button"
+            class="plugin-seg-item"
+            :class="{ active: npmSource === 'npm' }"
+            @click="switchNpmSource('npm')"
+          >
+            {{ t('omp.pluginMarketSourceNpm') }}
+          </button>
+        </div>
+        <span v-if="busy" class="plugin-busy">{{ busy }}</span>
+      </div>
+
+      <!-- omp 目录市场（原有） -->
+      <template v-if="npmSource === 'omp'">
+      <div class="market-bar">
         <MySelect v-model="activeMarket" :options="marketOptions" class="market-select" @update:model-value="loadMarketPlugins" />
         <MySelect v-model="marketCategory" :options="categoryOptions" class="market-category" />
         <MyButton variant="secondary" size="small" :disabled="Boolean(busy)" @click="sourcesVisible = true">
@@ -1951,6 +2209,116 @@ function openInstall(): void {
           </div>
         </div>
       </div>
+      </template>
+
+      <!-- npm 市场（pi 包生态）：registry 搜索 + 逐包 manifest -->
+      <template v-else>
+        <div class="market-bar">
+          <MySelect v-model="npmType" :options="npmTypeOptions" class="market-category" @update:model-value="loadNpmPackages" />
+          <MyButton variant="secondary" size="small" :loading="npmLoading" @click="loadNpmPackages">
+            {{ t('omp.pluginRefresh') }}
+          </MyButton>
+          <span class="plugin-hint">{{ t('omp.pluginNpmHint') }}</span>
+        </div>
+        <!-- 常驻风险提示：第三方 npm 包装 extension 等于在本地执行其代码，而
+             安检链路只扫插件内技能、不扫 extension 源码。这一行必须一直在，
+             不能让用户以为「装完扫过就安全」。 -->
+        <p class="plugin-npm-warn">{{ t('omp.pluginNpmRisk') }}</p>
+
+        <div v-if="npmError" class="plugin-empty">
+          <p class="plugin-empty-text">{{ t('omp.pluginNpmError') }}</p>
+          <p class="plugin-desc mono">{{ npmError }}</p>
+          <MyButton size="small" @click="loadNpmPackages">{{ t('omp.pluginRefresh') }}</MyButton>
+        </div>
+
+        <div v-else-if="visibleNpmPackages.length === 0 && !npmLoading" class="plugin-empty">
+          <p class="plugin-empty-text">{{ t('omp.pluginEmptySearch') }}</p>
+        </div>
+
+        <div v-else class="plugin-list" v-loading="npmLoading">
+          <div v-for="entry in visibleNpmPackages" :key="entry.name" class="plugin-row">
+            <div class="plugin-row-main">
+              <div class="plugin-row-title">
+                <span class="plugin-name">{{ entry.name }}</span>
+                <span v-if="entry.version" class="plugin-badge">{{ entry.version }}</span>
+                <span class="plugin-badge ghost">{{ t('omp.pluginSourceNpm') }}</span>
+                <span v-for="label in npmTypeLabels(entry.types)" :key="label" class="plugin-badge ghost">
+                  {{ label }}
+                </span>
+                <span v-if="entry.monthlyDownloads > 0" class="plugin-badge ghost" :title="t('omp.pluginNpmDownloadsHint')">
+                  {{ formatNpmDownloads(entry.monthlyDownloads) }}/mo
+                </span>
+              </div>
+              <p v-if="entry.description" class="plugin-desc">{{ entry.description }}</p>
+              <p class="plugin-meta">
+                <span v-if="entry.author">{{ entry.author }}</span>
+                <!-- homepage 来自 npm registry 元数据：点击时先校验 http(s) 再交系统浏览器打开 -->
+                <a v-if="entry.homepage" href="#" class="plugin-link" @click.prevent="openHomepage(entry.homepage)">
+                  {{ t('omp.pluginHomepage') }}
+                </a>
+              </p>
+            </div>
+            <div class="plugin-row-actions">
+              <MyButton size="small" variant="secondary" :disabled="Boolean(busy)" @click="openNpmDetail(entry.name)">
+                {{ t('omp.pluginDetail') }}
+              </MyButton>
+              <span v-if="entry.installed" class="plugin-installed-tag">{{ t('omp.pluginInstalled') }}</span>
+              <MyButton v-else size="small" :disabled="Boolean(busy)" @click="installNpmPackage(entry)">
+                {{ t('omp.pluginInstall') }}
+              </MyButton>
+            </div>
+          </div>
+        </div>
+
+        <!-- npm 包详情：manifest、依赖、体积、许可证（安装前的评估材料） -->
+        <el-dialog
+          v-model="npmDetailVisible"
+          :title="npmDetailTarget"
+          width="640px"
+          append-to-body
+        >
+          <div v-if="npmDetailLoading" class="plugin-empty">
+            <p class="plugin-empty-text">{{ t('common.loading') }}</p>
+          </div>
+          <div v-else-if="npmDetailError" class="plugin-empty">
+            <p class="plugin-empty-text">{{ t('omp.pluginNpmError') }}</p>
+            <p class="plugin-desc mono">{{ npmDetailError }}</p>
+          </div>
+          <div v-else-if="npmDetail" class="npm-detail">
+            <p v-if="npmDetail.description" class="plugin-desc">{{ npmDetail.description }}</p>
+            <div class="npm-detail-grid">
+              <span class="npm-detail-key">{{ t('omp.pluginNpmVersion') }}</span>
+              <span>{{ npmDetail.version || '—' }}</span>
+              <span class="npm-detail-key">{{ t('omp.pluginNpmLicense') }}</span>
+              <span>{{ npmDetail.license || t('omp.pluginNpmUnknown') }}</span>
+              <span class="npm-detail-key">{{ t('omp.pluginNpmAuthor') }}</span>
+              <span>{{ npmDetail.author || t('omp.pluginNpmUnknown') }}</span>
+              <span class="npm-detail-key">{{ t('omp.pluginNpmSize') }}</span>
+              <span>{{ formatFileSize(npmDetail.unpackedSize) }}</span>
+              <span class="npm-detail-key">{{ t('omp.pluginNpmFiles') }}</span>
+              <span>{{ npmDetail.fileCount }}</span>
+            </div>
+            <h4 class="pd-title">{{ t('omp.pluginNpmManifest') }}</h4>
+            <p v-if="npmDetail.types.length === 0" class="plugin-desc">{{ t('omp.pluginNpmManifestNone') }}</p>
+            <p v-else class="plugin-desc">{{ npmTypeLabels(npmDetail.types).join(' · ') }}</p>
+            <h4 class="pd-title">{{ t('omp.pluginNpmDependencies') }}</h4>
+            <p v-if="Object.keys(npmDetail.dependencies).length === 0" class="plugin-desc">
+              {{ t('omp.pluginNpmDependenciesNone') }}
+            </p>
+            <ul v-else class="npm-deps mono">
+              <li v-for="[dep, range] in Object.entries(npmDetail.dependencies)" :key="dep">
+                {{ dep }}@{{ range }}
+              </li>
+            </ul>
+            <a v-if="npmDetail.homepage" href="#" class="plugin-link" @click.prevent="openHomepage(npmDetail.homepage)">
+              {{ t('omp.pluginHomepage') }}
+            </a>
+          </div>
+          <template #footer>
+            <el-button @click="npmDetailVisible = false">{{ t('common.close') }}</el-button>
+          </template>
+        </el-dialog>
+      </template>
 
       <!-- 推荐插件：不进市场目录也能装，市场列表空 / 没找到目标时它是唯一的入口 -->
       <div v-if="visibleRecommendedPlugins.length > 0" class="recommended-plugins">
@@ -2005,10 +2373,16 @@ function openInstall(): void {
               <span class="plugin-badge" :class="securityBadgeOf(item.pluginId)?.cls ?? 'ghost'">
                 {{ securityBadgeOf(item.pluginId)?.text ?? t('omp.securityBadgeNoSkills') }}
               </span>
+              <span v-if="sourceAuditBadgeOf(item.pluginId)" class="plugin-badge" :class="sourceAuditBadgeOf(item.pluginId)!.cls">
+                {{ sourceAuditBadgeOf(item.pluginId)!.text }}
+              </span>
             </div>
             <p class="plugin-meta">
               <span>{{ t('omp.securitySkillCount', { n: item.skillCount }) }}</span>
               <span v-if="item.scannedAt">{{ t('omp.securityScannedAt', { time: item.scannedAt }) }}</span>
+              <span v-if="sourceVerify.get(item.pluginId)?.matches === false" class="source-drift">
+                {{ t('omp.sourceVerifyDriftShort') }}
+              </span>
             </p>
           </div>
           <div class="plugin-row-actions">
@@ -2018,6 +2392,14 @@ function openInstall(): void {
               @click="scanOne(item)"
             >
               {{ t('omp.securityScan') }}
+            </MyButton>
+            <MyButton
+              variant="secondary"
+              size="small"
+              :disabled="Boolean(busy) || verifyingIds.has(item.pluginId)"
+              @click="runSourceVerify(item)"
+            >
+              {{ t('omp.sourceVerify') }}
             </MyButton>
             <MyButton
               variant="secondary"
@@ -2071,6 +2453,60 @@ function openInstall(): void {
           </div>
         </div>
       </div>
+
+      <!-- 扩展源码审查：纯扩展插件（无技能）走这条路，见 script 段注释 -->
+      <div class="security-blacklist-head">
+        <span class="security-blacklist-title">{{ t('omp.sourceAuditTitle') }}</span>
+        <span class="security-blacklist-spacer" />
+        <MyButton variant="secondary" size="small" @click="sourceAuditVisible = !sourceAuditVisible">
+          {{ sourceAuditVisible ? t('omp.securityScanCollapse') : t('omp.sourceAuditExpand') }}
+        </MyButton>
+      </div>
+      <p class="plugin-hint">{{ t('omp.sourceAuditHint') }}</p>
+      <template v-if="sourceAuditVisible">
+        <div class="market-bar">
+          <el-input
+            v-model="sourceAuditPluginId"
+            :placeholder="t('omp.sourceAuditPluginIdPlaceholder')"
+            class="source-audit-input"
+          />
+          <el-input
+            v-model="sourceAuditDir"
+            :placeholder="t('omp.sourceAuditDirPlaceholder')"
+            class="source-audit-input"
+          />
+          <MyButton size="small" :disabled="sourceAuditing || !sourceAuditPluginId.trim() || !sourceAuditDir.trim()" @click="runSourceAudit">
+            {{ sourceAuditing ? t('omp.sourceAuditing') : t('omp.sourceAuditRun') }}
+          </MyButton>
+        </div>
+        <p v-if="sourceAuditError" class="source-audit-error">{{ sourceAuditError }}</p>
+        <div v-if="sourceAuditResult" class="plugin-list">
+          <div class="plugin-row">
+            <div class="plugin-row-main">
+              <div class="plugin-row-title">
+                <span class="plugin-name">{{ sourceAuditResult.pluginId }}</span>
+                <span class="plugin-badge" :class="sourceAuditResult.status === 'risky' ? 'danger' : sourceAuditResult.status === 'warn' ? 'warn' : 'ok'">
+                  {{ t(`omp.sourceStatus_${sourceAuditResult.status}`) }}
+                </span>
+                <span class="plugin-badge ghost mono">{{ t('omp.sourceAuditFiles', { n: sourceAuditResult.fileCount }) }}</span>
+              </div>
+              <p class="plugin-meta">
+                <span class="mono">{{ sourceAuditResult.dir }}</span>
+                <span>{{ t('omp.sourceAuditAt', { time: sourceAuditResult.auditedAt }) }}</span>
+              </p>
+              <p v-if="sourceAuditResult.probeHits.length > 0" class="plugin-meta">
+                <span>{{ t('omp.sourceProbeHits') }}：{{ sourceAuditResult.probeHits.join('、') }}</span>
+              </p>
+              <p v-if="sourceAuditResult.findings.length > 0" class="source-finding-list">
+                <span v-for="(finding, index) in sourceAuditResult.findings" :key="index" class="source-finding">
+                  [{{ finding.rule }}] {{ finding.file }}:{{ finding.line }} — {{ finding.reason }}
+                </span>
+              </p>
+              <p v-else class="plugin-desc">{{ t('omp.sourceAuditNoFindings') }}</p>
+            </div>
+          </div>
+        </div>
+      </template>
     </template>
 
     <!-- 自定义安装 -->
@@ -2564,6 +3000,43 @@ function openInstall(): void {
   margin-left: $space-2;
   font-size: $fs-xs;
   color: var(--text-tertiary);
+}
+
+/* 市场来源二级切换：与主 segment 同形，嵌在 market-bar 里不换行 */
+.market-source-seg {
+  margin-right: $space-1;
+}
+
+/* 第三方 npm 包执行风险：常驻警示，不用 toast（ toast 会消失，这个提示必须一直在） */
+.plugin-npm-warn {
+  margin: 0 0 $space-3;
+  padding: $space-2 $space-3;
+  border: 1px solid var(--border-subtle);
+  border-left: 3px solid var(--accent);
+  border-radius: $radius-sm;
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: $fs-xs;
+  line-height: 1.5;
+}
+
+/* npm 包详情：定义列表式网格，键列固定宽度 */
+.npm-detail-grid {
+  display: grid;
+  grid-template-columns: 72px 1fr;
+  gap: $space-1 $space-3;
+  font-size: $fs-sm;
+}
+
+.npm-detail-key {
+  color: var(--text-tertiary);
+}
+
+.npm-deps {
+  margin: 0;
+  padding-left: $space-4;
+  font-size: $fs-xs;
+  color: var(--text-secondary);
 }
 
 /* 扫描进度面板：内联区块（非弹窗），不遮挡其它操作 —— 后台静默扫描的展开态 */
@@ -3140,6 +3613,33 @@ function openInstall(): void {
 .plugin-hint {
   font-size: $fs-xs;
   color: var(--text-tertiary);
+}
+
+.source-audit-input {
+  flex: 1;
+  min-width: 200px;
+}
+
+.source-audit-error {
+  font-size: $fs-xs;
+  color: var(--danger);
+}
+
+.source-drift {
+  color: var(--warning);
+}
+
+.source-finding-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: $space-1 0 0;
+}
+
+.source-finding {
+  font-size: $fs-xs;
+  color: var(--text-secondary);
+  word-break: break-all;
 }
 
 .market-bar {

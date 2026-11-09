@@ -1,0 +1,230 @@
+/**
+ * npm 侧插件市场（pi 包生态）：搜索 / 详情。
+ *
+ * 为什么与 omp 自己的插件市场分开：omp 的市场源只能是 git 仓库（根带
+ * `marketplace.json`），而 pi 生态的分发在 npm（`pi install npm:xxx`），
+ * 两边目录互不相通。`pi-marketplace` 插件内部也是直连 registry
+ * （`/-/v1/search` 与 `/<name>/latest`），这里保持同一数据口径。
+ *
+ * 出网一律走 `httpGetJson`：桌面端的应用代理只注入 Rust 侧 reqwest，
+ * webview 的 fetch 读不到（见 `src/services/http-get.ts` 模块文档）。
+ *
+ * 安装不在这里做：npm 包名交给 `installPlugin('npm:<name>')` 走
+ * `omp plugin install`，安装链路（进度 / 冲突 / 装后自动安检）与市场条目共用。
+ */
+import { httpGetJson } from '@/services/http-get'
+import type { NpmPackageDetail, NpmPackageEntry, NpmPackageType } from '@/api/omp/types'
+
+const REGISTRY = 'https://registry.npmjs.org'
+const SEARCH_ENDPOINT = `${REGISTRY}/-/v1/search`
+/** npm 对单次 search 的 size 上限 */
+const MAX_SEARCH_SIZE = 250
+/** 单包 manifest 拉取的并发上限（与 pi-marketplace 插件同档） */
+const MANIFEST_CONCURRENCY = 8
+/** pi manifest 字段 → 面板资源类型 */
+const MANIFEST_TYPE_KEYS: Array<[string, NpmPackageType]> = [
+  ['extensions', 'extension'],
+  ['skills', 'skill'],
+  ['prompts', 'prompt'],
+  ['themes', 'theme'],
+]
+
+/** `/<name>/latest` 精简文档里我们消费的字段（registry 返回的远不止这些） */
+interface NpmLatestDoc {
+  name?: unknown
+  version?: unknown
+  description?: unknown
+  license?: unknown
+  author?: unknown
+  homepage?: unknown
+  repository?: unknown
+  keywords?: unknown
+  dependencies?: unknown
+  peerDependencies?: unknown
+  devDependencies?: unknown
+  maintainers?: unknown
+  pi?: unknown
+  dist?: { tarball?: unknown; fileCount?: unknown; unpackedSize?: unknown }
+}
+
+/** 搜索响应里单个命中的形状（registry 的 `objects[]` 元素） */
+interface NpmSearchObject {
+  package?: {
+    name?: unknown
+    version?: unknown
+    description?: unknown
+    keywords?: unknown
+    publisher?: unknown
+    date?: unknown
+    links?: { npm?: unknown; homepage?: unknown; repository?: unknown }
+  }
+  downloads?: { monthly?: unknown; weekly?: unknown }
+  score?: { final?: unknown }
+}
+
+function str(value: unknown): string {
+  return typeof value === 'string' ? value : ''
+}
+
+function strArray(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []
+}
+
+/** 从对象里取一个字符串字段；不是对象或缺字段时给空串（registry 数据不保证齐全） */
+function objStr(value: unknown, key: string): string {
+  if (!value || typeof value !== 'object' || !(key in value)) return ''
+  return str((value as Record<string, unknown>)[key])
+}
+
+/** license 可能是 SPDX 字符串，也可能是 `{ type }` 旧式对象；统一成可展示文本 */
+export function normalizeLicense(value: unknown): string {
+  if (typeof value === 'string') return value.trim()
+  return objStr(value, 'type').trim()
+}
+
+/** 依赖表：非对象或值非字符串的项一律丢弃，避免模板里渲染出 undefined */
+export function normalizeDependencies(value: unknown): Record<string, string> {
+  const out: Record<string, string> = {}
+  if (!value || typeof value !== 'object') return out
+  for (const [key, item] of Object.entries(value)) {
+    if (typeof item === 'string') out[key] = item
+  }
+  return out
+}
+
+/** 主页优先 homepage，其次 repository（字符串或 `{ url }`） */
+export function normalizeHomepage(doc: { homepage?: unknown; repository?: unknown }): string {
+  const homepage = str(doc.homepage).trim()
+  if (homepage) return homepage
+  if (typeof doc.repository === 'string' && doc.repository.trim()) return doc.repository.trim()
+  const url = objStr(doc.repository, 'url').trim().replace(/^git\+/, '').replace(/\.git$/, '')
+  return url
+}
+
+/** author 可能是字符串或 `{ name, email }`；没有则退到第一个 maintainer。
+ *  字符串分支原样返回（registry 的 author 由发布者自填，什么形态都有，
+ *  例如 pi-marketplace 自己填的就是数字串 "507"）——展示层不替上游美化。 */
+export function normalizeAuthor(author: unknown, maintainers: unknown): string {
+  if (typeof author === 'string' && author.trim()) return author.trim()
+  const name = objStr(author, 'name').trim()
+  if (name) return name
+  const first = Array.isArray(maintainers) ? maintainers[0] : undefined
+  return objStr(first, 'name').trim()
+}
+
+/** 从包的 `pi` manifest 判定资源类型：只认非空数组字段 */
+export function inferNpmPackageTypes(manifest: unknown): NpmPackageType[] {
+  if (!manifest || typeof manifest !== 'object') return []
+  const types: NpmPackageType[] = []
+  for (const [key, type] of MANIFEST_TYPE_KEYS) {
+    const field = (manifest as Record<string, unknown>)[key]
+    if (Array.isArray(field) && field.length > 0) types.push(type)
+  }
+  return types
+}
+
+/** 搜索结果单条 → 面板行（纯函数） */
+export function mapNpmSearchObject(object: NpmSearchObject): NpmPackageEntry {
+  const pkg = object.package ?? {}
+  return {
+    name: str(pkg.name),
+    version: str(pkg.version),
+    description: str(pkg.description),
+    keywords: strArray(pkg.keywords),
+    author: objStr(pkg.publisher, 'username'),
+    homepage: str(pkg.links?.homepage).trim() || str(pkg.links?.repository).trim(),
+    monthlyDownloads: typeof object.downloads?.monthly === 'number' ? object.downloads.monthly : 0,
+    publishedAt: str(pkg.date),
+    installed: false,
+    types: [],
+  }
+}
+
+/** `/<name>/latest` 文档 → 详情（纯函数） */
+export function mapNpmLatestDoc(doc: NpmLatestDoc, fallbackName: string): NpmPackageDetail {
+  const dist = doc.dist ?? {}
+  return {
+    name: str(doc.name) || fallbackName,
+    version: str(doc.version),
+    description: str(doc.description),
+    keywords: strArray(doc.keywords),
+    author: normalizeAuthor(doc.author, doc.maintainers),
+    homepage: normalizeHomepage(doc),
+    license: normalizeLicense(doc.license),
+    dependencies: normalizeDependencies(doc.dependencies),
+    peerDependencies: normalizeDependencies(doc.peerDependencies),
+    devDependencies: normalizeDependencies(doc.devDependencies),
+    tarball: str(dist.tarball),
+    fileCount: typeof dist.fileCount === 'number' ? dist.fileCount : 0,
+    unpackedSize: typeof dist.unpackedSize === 'number' ? dist.unpackedSize : 0,
+    types: inferNpmPackageTypes(doc.pi),
+  }
+}
+
+/** 并发受限的 map：类型筛选要逐包补 manifest，几百个同时打会瞬间把连接打满 */
+async function mapWithConcurrency<T, R>(items: T[], limit: number, mapper: (item: T) => Promise<R>): Promise<R[]> {
+  const results: R[] = new Array(items.length)
+  let cursor = 0
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (cursor < items.length) {
+      const index = cursor++
+      results[index] = await mapper(items[index])
+    }
+  })
+  await Promise.all(workers)
+  return results
+}
+
+/**
+ * 搜索 pi 包。`type` 传了才逐包拉 manifest 判类型（多一倍请求，只在用户真的
+ * 按类型筛时发生）；空查询时列出全部，与 pi-marketplace 插件同口径。
+ */
+export async function searchNpmPackages(
+  query: string,
+  options: { type?: NpmPackageType | ''; limit?: number } = {},
+): Promise<NpmPackageEntry[]> {
+  const text = ['keywords:pi-package', query.trim()].filter(Boolean).join(' ')
+  const size = Math.min(Math.max(options.limit ?? 30, 1), MAX_SEARCH_SIZE)
+  const data = await httpGetJson<{ objects?: NpmSearchObject[] }>(`${SEARCH_ENDPOINT}?text=${encodeURIComponent(text)}&size=${size}`, {
+    accept: 'application/json',
+    timeoutMs: 20_000,
+  })
+  const entries = (data.objects ?? []).map(mapNpmSearchObject).filter((entry) => entry.name)
+  if (!options.type) return entries
+  return mapWithConcurrency(entries, MANIFEST_CONCURRENCY, async (entry) => ({
+    ...entry,
+    types: await npmPackageTypesOf(entry.name),
+  }))
+}
+
+/** 单包的 pi manifest 类型；manifest 拉不到（404 / 网络）时返回空数组 */
+async function npmPackageTypesOf(name: string): Promise<NpmPackageType[]> {
+  try {
+    const doc = await httpGetJson<NpmLatestDoc>(`${REGISTRY}/${encodeURIComponent(name)}/latest`, {
+      accept: 'application/vnd.npm.install-v1+json',
+      timeoutMs: 15_000,
+    })
+    return inferNpmPackageTypes(doc.pi)
+  } catch {
+    return []
+  }
+}
+
+/** 包详情：manifest、依赖、体积、许可证一次给全（安装前的评估材料）。
+ *
+ * shortcut: 走 `/<name>/latest` 精简视图（约 2 KB），拿不到完整文档里的
+ * homepage / repository / downloads；详情页的「主页」链接因此对多数包为空，
+ * 要补需拉整份文档（大包可达数十 MB），不值。 */
+export async function npmPackageDetail(name: string): Promise<NpmPackageDetail> {
+  const doc = await httpGetJson<NpmLatestDoc>(`${REGISTRY}/${encodeURIComponent(name)}/latest`, {
+    accept: 'application/vnd.npm.install-v1+json',
+    timeoutMs: 15_000,
+  })
+  return mapNpmLatestDoc(doc, name)
+}
+
+/** 标记已安装：npm 插件名不带 `npm:` 前缀，两侧按裸名比对 */
+export function markInstalledNpmPackages(entries: NpmPackageEntry[], installedNames: Iterable<string>): NpmPackageEntry[] {
+  const installed = new Set(installedNames)
+  return entries.map((entry) => ({ ...entry, installed: installed.has(entry.name) }))
+}
