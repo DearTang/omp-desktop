@@ -6,6 +6,7 @@
  * 全部在这里夹成固定形状，模板层不再做任何防御。
  */
 import { describe, expect, it } from 'vitest'
+import type { NpmPackageEntry } from '@/api/omp/types'
 import {
   inferNpmPackageTypes,
   mapNpmLatestDoc,
@@ -15,6 +16,7 @@ import {
   normalizeDependencies,
   normalizeHomepage,
   normalizeLicense,
+  sortNpmPackages,
 } from '@/services/omp/npm-market'
 
 describe('inferNpmPackageTypes', () => {
@@ -137,6 +139,34 @@ describe('normalize 系列', () => {
     expect(normalizeLicense('MIT')).toBe('MIT')
     expect(normalizeLicense({ type: ' Apache-2.0 ' })).toBe('Apache-2.0')
     expect(normalizeLicense(undefined)).toBe('')
+  })
+})
+
+describe('sortNpmPackages', () => {
+  const rows: NpmPackageEntry[] = [
+    { name: 'a', version: '1', description: '', keywords: [], author: '', homepage: '', monthlyDownloads: 10, publishedAt: '2026-01-01T00:00:00.000Z', installed: false, types: [] },
+    { name: 'b', version: '1', description: '', keywords: [], author: '', homepage: '', monthlyDownloads: 5000, publishedAt: '2025-06-01T00:00:00.000Z', installed: false, types: [] },
+    { name: 'c', version: '1', description: '', keywords: [], author: '', homepage: '', monthlyDownloads: 100, publishedAt: '2026-09-01T00:00:00.000Z', installed: false, types: [] },
+  ]
+
+  it('relevance 原样返回（npm 给的相关度序）', () => {
+    expect(sortNpmPackages(rows, 'relevance').map((r) => r.name)).toEqual(['a', 'b', 'c'])
+  })
+
+  it('downloads 按月度下载降序', () => {
+    expect(sortNpmPackages(rows, 'downloads').map((r) => r.name)).toEqual(['b', 'c', 'a'])
+  })
+
+  it('recent 按发布时间降序，空时间垫底', () => {
+    expect(sortNpmPackages(rows, 'recent').map((r) => r.name)).toEqual(['c', 'a', 'b'])
+    const withGap = [...rows, { ...rows[0], name: 'd', publishedAt: '' }]
+    expect(sortNpmPackages(withGap, 'recent').map((r) => r.name)).toEqual(['c', 'a', 'b', 'd'])
+  })
+
+  it('不改入参', () => {
+    const before = rows.map((r) => r.name)
+    sortNpmPackages(rows, 'downloads')
+    expect(rows.map((r) => r.name)).toEqual(before)
   })
 })
 

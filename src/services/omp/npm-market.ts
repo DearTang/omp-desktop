@@ -123,6 +123,31 @@ export function inferNpmPackageTypes(manifest: unknown): NpmPackageType[] {
   return types
 }
 
+/** npm 市场排序口径 */
+export type NpmSortKey = 'relevance' | 'downloads' | 'recent'
+
+/**
+ * 按口径重排当前已加载的条目（纯函数，不打网络）。
+ *
+ * 为什么本地排序而不是换 registry 参数：npm search 只按相关度排，没有
+ * 「按下载量 / 按时间」的开关。下载量与发布时间在搜索响应里本来就有，
+ * 拿到手重排一次即可，零额外请求。
+ *
+ * 局限：排序只作用于已加载页（默认 250 条）。pi-simple 这类相关度低、
+ * 不在前 250 的包，换排序也不会出现——要找到它得用搜索框输名字。
+ */
+export function sortNpmPackages(entries: NpmPackageEntry[], key: NpmSortKey): NpmPackageEntry[] {
+  if (key === 'relevance') return entries
+  const sorted = [...entries]
+  if (key === 'downloads') {
+    sorted.sort((a, b) => b.monthlyDownloads - a.monthlyDownloads)
+  } else {
+    // publishedAt 是 ISO 串，字典序即时间序；空值（registry 未给 date）垫底
+    sorted.sort((a, b) => (b.publishedAt || '').localeCompare(a.publishedAt || ''))
+  }
+  return sorted
+}
+
 /** 搜索结果单条 → 面板行（纯函数） */
 export function mapNpmSearchObject(object: NpmSearchObject): NpmPackageEntry {
   const pkg = object.package ?? {}
@@ -176,19 +201,28 @@ async function mapWithConcurrency<T, R>(items: T[], limit: number, mapper: (item
 }
 
 /**
- * 搜索 pi 包。`type` 传了才逐包拉 manifest 判类型（多一倍请求，只在用户真的
- * 按类型筛时发生）；空查询时列出全部，与 pi-marketplace 插件同口径。
+ * 搜索 pi 包。
+ *
+ * 默认一页拉满 250（npm 单次 search 的上限）：`keywords:pi-package` 在 npm 上有
+ * 上万条，只给 30 条等于让用户以为生态只有这么点东西。
+ *
+ * `type` 传了才逐包拉 manifest 判类型（多一倍请求，只在用户真的按类型筛时
+ * 发生）。`from` 是 npm search 的分页偏移，供「加载更多」续拉。
  */
 export async function searchNpmPackages(
   query: string,
-  options: { type?: NpmPackageType | ''; limit?: number } = {},
+  options: { type?: NpmPackageType | ''; limit?: number; from?: number } = {},
 ): Promise<NpmPackageEntry[]> {
   const text = ['keywords:pi-package', query.trim()].filter(Boolean).join(' ')
-  const size = Math.min(Math.max(options.limit ?? 30, 1), MAX_SEARCH_SIZE)
-  const data = await httpGetJson<{ objects?: NpmSearchObject[] }>(`${SEARCH_ENDPOINT}?text=${encodeURIComponent(text)}&size=${size}`, {
-    accept: 'application/json',
-    timeoutMs: 20_000,
-  })
+  const size = Math.min(Math.max(options.limit ?? MAX_SEARCH_SIZE, 1), MAX_SEARCH_SIZE)
+  const from = Math.max(options.from ?? 0, 0)
+  const data = await httpGetJson<{ objects?: NpmSearchObject[] }>(
+    `${SEARCH_ENDPOINT}?text=${encodeURIComponent(text)}&size=${size}${from > 0 ? `&from=${from}` : ''}`,
+    {
+      accept: 'application/json',
+      timeoutMs: 20_000,
+    },
+  )
   const entries = (data.objects ?? []).map(mapNpmSearchObject).filter((entry) => entry.name)
   if (!options.type) return entries
   return mapWithConcurrency(entries, MANIFEST_CONCURRENCY, async (entry) => ({

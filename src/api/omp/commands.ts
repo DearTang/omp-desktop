@@ -833,6 +833,42 @@ export function pluginFeatures(
   })
 }
 
+/** 一条待翻译的 npm 包描述（键 = `name@version`，版本变了会重翻） */
+export interface NpmDescriptionRequest {
+  name: string
+  version: string
+  description: string
+}
+
+/** 一条译文（命令只回本次真正翻出来的，不是整份缓存） */
+export interface NpmTranslationEntry {
+  key: string
+  name: string
+  version: string
+  description: string
+}
+
+/**
+ * 把 npm 包的英文描述翻成中文（一次性 omp 会话，用调用方给的模型）。
+ *
+ * 已缓存的条目自动跳过；`model` 留空走 omp 全局默认模型。
+ * 结果按 `name@version` 落在 Rust 侧缓存，重复打开面板不重复烧额度。
+ */
+export function translateNpmDescriptions(
+  requests: NpmDescriptionRequest[],
+  model?: string,
+): Promise<NpmTranslationEntry[]> {
+  return invokeCommand<NpmTranslationEntry[]>('npm_descriptions_translate', {
+    requests,
+    model: model || null,
+  })
+}
+
+/** 按缓存键批量取译文（`name@version`）；未命中的键不出现在结果里 */
+export function getNpmTranslations(keys: string[]): Promise<Record<string, string>> {
+  return invokeCommand<Record<string, string>>('npm_translations_get', { keys })
+}
+
 // ============ 技能推荐清单（catalog 用户层 + 项目指纹） ============
 
 /** 读用户层 patch（隐藏 / 覆盖 / 自定义）；无文件时返回空对象 */

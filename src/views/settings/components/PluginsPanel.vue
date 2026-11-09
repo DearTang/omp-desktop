@@ -40,6 +40,7 @@ import {
   analyzeProjectStack,
   auditPluginSource,
   getSkillCatalogPatch,
+  getNpmTranslations,
   installPlugin,
   listMarketplacePlugins,
   listPluginMarketplaces,
@@ -57,6 +58,7 @@ import {
   uninstallPlugin,
   updatePluginMarketplace,
   upgradePlugins,
+  translateNpmDescriptions,
   verifyPluginSource,
 } from '@/api/omp/commands'
 import MarketplaceSourcesDialog from './MarketplaceSourcesDialog.vue'
@@ -79,7 +81,8 @@ import {
   type SkillCatalogUserPatch,
 } from '@/config/skillCatalog'
 import { collectMarketplaceCategories, filterMarketplacePlugins } from '@/utils/plugin-filter'
-import { markInstalledNpmPackages, npmPackageDetail, searchNpmPackages } from '@/services/omp/npm-market'
+import { markInstalledNpmPackages, npmPackageDetail, searchNpmPackages, sortNpmPackages } from '@/services/omp/npm-market'
+import type { NpmSortKey } from '@/services/omp/npm-market'
 
 const { t } = useLocale()
 
@@ -1008,10 +1011,16 @@ const npmSource = ref<NpmSourceKey>('omp')
 const npmPackages = ref<NpmPackageEntry[]>([])
 const npmType = ref<NpmPackageType | ''>('')
 const npmLoading = ref(false)
+/** 「加载更多」进行中：与首屏 loading 分开，避免整块列表进入骨架态 */
+const npmLoadingMore = ref(false)
+/** 还有没有下一页：拿满一页（250）才算可能有，空页 / 不满一页即到底 */
+const npmHasMore = ref(false)
 const npmError = ref('')
 /** npm 搜索防抖 timer：搜索框每敲一个字就打一次 registry 会把连接打满 */
 let npmSearchTimer: number | null = null
 const NPM_SEARCH_DEBOUNCE_MS = 300
+/** 单页条数：npm search 的 size 上限 */
+const NPM_PAGE_SIZE = 250
 
 const npmTypeOptions = computed(() => [
   { label: t('omp.pluginNpmTypeAll'), value: '' },
@@ -1021,17 +1030,134 @@ const npmTypeOptions = computed(() => [
   { label: t('omp.pluginNpmTypeTheme'), value: 'theme' },
 ])
 
-/** npm 视图的可见条目：类型筛选在拉取时已判好，这里只做关键字过滤 */
+const npmSortOptions = computed(() => [
+  { label: t('omp.pluginNpmSortRelevance'), value: 'relevance' },
+  { label: t('omp.pluginNpmSortDownloads'), value: 'downloads' },
+  { label: t('omp.pluginNpmSortRecent'), value: 'recent' },
+])
+
+/** npm 视图的可见条目：registry 已按关键字返回（npm 总量上万条，本地过滤
+ *  会漏掉后面的命中，所以关键字必须送到服务端）；这里只对当前已加载页做
+ *  即时收窄 + 重排，输入中途少一次网络往返 */
+const npmSort = ref<NpmSortKey>('relevance')
+
 const visibleNpmPackages = computed(() => {
   const query = marketKeyword.value.trim().toLowerCase()
-  if (!query) return npmPackages.value
-  return npmPackages.value.filter(
-    (entry) =>
-      entry.name.toLowerCase().includes(query) ||
-      entry.description.toLowerCase().includes(query) ||
-      entry.author.toLowerCase().includes(query),
-  )
+  const matched = query
+    ? npmPackages.value.filter(
+        (entry) =>
+          entry.name.toLowerCase().includes(query) ||
+          entry.description.toLowerCase().includes(query) ||
+          entry.author.toLowerCase().includes(query),
+      )
+    : npmPackages.value
+  return sortNpmPackages(matched, npmSort.value)
 })
+
+/* ---------- 虚拟滚动窗口 ---------- */
+
+/** 单行高度（px）：标题行 + 两行描述 + meta 行的实测高度。
+ *  描述只有一行（或无描述）时行高不变——固定行高是滚动条稳定的前提，
+ *  少的那一行用空白补，不引入动态测量（那会让滚动位置随内容跳动）。 */
+const NPM_ROW_HEIGHT = 92
+/** 视口外多渲染的行数：滚动快速时挡住「刚渲染出来还是空白」的一帧 */
+const NPM_OVERSCAN = 6
+const npmScrollTop = ref(0)
+const npmViewportHeight = ref(600)
+
+/** 当前应渲染的行区间：[start, end) */
+const npmWindow = computed(() => {
+  const first = Math.max(0, Math.floor(npmScrollTop.value / NPM_ROW_HEIGHT) - NPM_OVERSCAN)
+  const count = Math.ceil(npmViewportHeight.value / NPM_ROW_HEIGHT) + NPM_OVERSCAN * 2
+  const end = Math.min(visibleNpmPackages.value.length, first + count)
+  return { start: first, end }
+})
+
+/** 窗口内条目 + 它们的绝对偏移（模板用 translateY 定位） */
+const npmVisibleWindow = computed(() => {
+  const { start, end } = npmWindow.value
+  return visibleNpmPackages.value.slice(start, end).map((entry, index) => ({
+    entry,
+    offset: (start + index) * NPM_ROW_HEIGHT,
+  }))
+})
+
+/** 列表总高度（滚动容器的占位内容高度，让滚动条反映真实条数） */
+const npmTotalHeight = computed(() => visibleNpmPackages.value.length * NPM_ROW_HEIGHT)
+
+/** 滚动位置：只记 scrollTop，窗口由 computed 推。用 rAF 合并连续滚动事件，
+ *  避免每帧多次重算窗口。 */
+let npmScrollRaf = 0
+function onNpmScroll(event: Event): void {
+  const top = (event.target as HTMLElement).scrollTop
+  if (npmScrollRaf) return
+  npmScrollRaf = requestAnimationFrame(() => {
+    npmScrollRaf = 0
+    npmScrollTop.value = top
+  })
+}
+
+/** 列表挂载后量一次视口高度：容器高度由 flex 布局决定，拿不到固定值 */
+const npmScrollerRef = ref<HTMLElement | null>(null)
+function measureNpmViewport(): void {
+  npmViewportHeight.value = npmScrollerRef.value?.clientHeight || 600
+}
+
+/* ---------- 描述翻译（中文优先，英文原文进 title） ---------- */
+
+/** 译文缓存：`name@version` → 中文描述 */
+const npmTranslations = ref<Record<string, string>>({})
+const npmTranslating = ref(false)
+/** 翻译按钮的失败原因；空串 = 正常 */
+const npmTranslateError = ref('')
+
+/** 展示描述：有译文用中文（英文原文进 title 可对照），否则英文原文 */
+function npmDescriptionOf(entry: NpmPackageEntry): { text: string; tip: string } {
+  const zh = npmTranslations.value[npmTranslationKey(entry.name, entry.version)]
+  if (zh) return { text: zh, tip: entry.description }
+  return { text: entry.description, tip: '' }
+}
+
+function npmTranslationKey(name: string, version: string): string {
+  return `${name}@${version}`
+}
+
+/** 打开 npm 市场时把已有译文捞回来（缓存命中不烧额度） */
+async function loadNpmTranslations(): Promise<void> {
+  if (npmPackages.value.length === 0) return
+  const keys = npmPackages.value.map((entry) => npmTranslationKey(entry.name, entry.version))
+  try {
+    npmTranslations.value = { ...npmTranslations.value, ...(await getNpmTranslations(keys)) }
+  } catch {
+    // 缓存读不到不阻塞浏览：描述退回英文原文
+  }
+}
+
+/** 「翻译全部」：把当前可见条目里没有译文的送进去翻译 */
+async function translateVisibleNpm(): Promise<void> {
+  if (npmTranslating.value) return
+  const pending = visibleNpmPackages.value
+    .filter((entry) => entry.description && !npmTranslations.value[npmTranslationKey(entry.name, entry.version)])
+    .map((entry) => ({ name: entry.name, version: entry.version, description: entry.description }))
+  if (pending.length === 0) {
+    toast(t('omp.pluginNpmTranslateNone'), { type: 'success' })
+    return
+  }
+  npmTranslating.value = true
+  npmTranslateError.value = ''
+  try {
+    const entries = await translateNpmDescriptions(pending)
+    const merged = { ...npmTranslations.value }
+    for (const item of entries) merged[item.key] = item.description
+    npmTranslations.value = merged
+    toast(t('omp.pluginNpmTranslateDone', { n: entries.length }), { type: 'success' })
+  } catch (error) {
+    npmTranslateError.value = messageOf(error)
+    toast(t('omp.pluginNpmTranslateFailed', { reason: messageOf(error) }), { type: 'error' })
+  } finally {
+    npmTranslating.value = false
+  }
+}
 
 /** npm 详情弹窗的选中包名 */
 const npmDetailTarget = ref('')
@@ -1075,27 +1201,57 @@ function switchNpmSource(next: NpmSourceKey): void {
   if (npmSource.value === next) return
   npmSource.value = next
   stopNpmSearchTimer()
-  if (next === 'npm') void loadNpmPackages()
+  if (next === 'npm') {
+    // 视口高度要在 DOM 更新后量：切过来的那一刻容器还没渲染
+    void loadNpmPackages().then(measureNpmViewport)
+  }
 }
 
 /**
- * 拉 npm 市场清单。
+ * 拉 npm 市场清单（首页）。
  *
- * 关键字走 registry 搜索（本地过滤registry 的 250 条上限内结果没有意义——
- * npm 侧没有「已配置市场」这种预先收窄的集合，关键字必须送到服务端）；
+ * 关键字走 registry 搜索（本地过滤没有意义——npm 侧没有「已配置市场」这种
+ * 预先收窄的集合，上万条结果里本地过滤只会漏掉后面的命中）；
  * 类型筛选传下去，由服务层逐包补 manifest。
  */
 async function loadNpmPackages(): Promise<void> {
   npmLoading.value = true
   npmError.value = ''
   try {
-    const next = await searchNpmPackages(marketKeyword.value.trim(), { type: npmType.value })
-    npmPackages.value = markInstalledNpmPackages(next, snapshot.value.npm.map((entry) => entry.name))
+    const next = await searchNpmPackages(marketKeyword.value.trim(), { type: npmType.value, limit: NPM_PAGE_SIZE })
+    const installed = snapshot.value.npm.map((entry) => entry.name)
+    npmPackages.value = markInstalledNpmPackages(next, installed)
+    // 拿满一页才可能有下一页；npm 的总数是上万条，永远轮不到「不满一页即到底」
+    npmHasMore.value = next.length >= NPM_PAGE_SIZE
+    await loadNpmTranslations()
   } catch (error) {
     npmPackages.value = []
+    npmHasMore.value = false
     npmError.value = messageOf(error)
   } finally {
     npmLoading.value = false
+  }
+}
+
+/** 「加载更多」：按 npm search 的 from 偏移续拉一页，追加到现有列表尾部 */
+async function loadMoreNpmPackages(): Promise<void> {
+  if (npmLoadingMore.value || !npmHasMore.value) return
+  npmLoadingMore.value = true
+  try {
+    const next = await searchNpmPackages(marketKeyword.value.trim(), {
+      type: npmType.value,
+      limit: NPM_PAGE_SIZE,
+      from: npmPackages.value.length,
+    })
+    const installed = snapshot.value.npm.map((entry) => entry.name)
+    npmPackages.value = [...npmPackages.value, ...markInstalledNpmPackages(next, installed)]
+    npmHasMore.value = next.length >= NPM_PAGE_SIZE
+    await loadNpmTranslations()
+  } catch (error) {
+    // 续拉失败不清空已有列表：用户手里那 250 条还能用，错误挂在加载按钮上
+    toast(messageOf(error), { type: 'error' })
+  } finally {
+    npmLoadingMore.value = false
   }
 }
 
@@ -2215,8 +2371,23 @@ function openInstall(): void {
       <template v-else>
         <div class="market-bar">
           <MySelect v-model="npmType" :options="npmTypeOptions" class="market-category" @update:model-value="loadNpmPackages" />
+          <!-- 排序：npm search 只按相关度排（前几名是百万下载的大包，往后迅速
+               衰减成一堆低分包），下载量与时间口径只能拿到数据后本地重排 -->
+          <MySelect v-model="npmSort" :options="npmSortOptions" class="market-category" />
           <MyButton variant="secondary" size="small" :loading="npmLoading" @click="loadNpmPackages">
             {{ t('omp.pluginRefresh') }}
+          </MyButton>
+          <!-- 翻译：把当前可见条目里没有译文的描述送进模型，结果按 name@version 缓存。
+               手动触发而非自动——每次翻译都烧用户自己的模型额度。 -->
+          <MyButton
+            variant="secondary"
+            size="small"
+            :loading="npmTranslating"
+            :disabled="Boolean(busy) || npmLoading"
+            :title="t('omp.pluginNpmTranslateHint')"
+            @click="translateVisibleNpm"
+          >
+            {{ t('omp.pluginNpmTranslate') }}
           </MyButton>
           <span class="plugin-hint">{{ t('omp.pluginNpmHint') }}</span>
         </div>
@@ -2235,39 +2406,59 @@ function openInstall(): void {
           <p class="plugin-empty-text">{{ t('omp.pluginEmptySearch') }}</p>
         </div>
 
-        <div v-else class="plugin-list" v-loading="npmLoading">
-          <div v-for="entry in visibleNpmPackages" :key="entry.name" class="plugin-row">
-            <div class="plugin-row-main">
-              <div class="plugin-row-title">
-                <span class="plugin-name">{{ entry.name }}</span>
-                <span v-if="entry.version" class="plugin-badge">{{ entry.version }}</span>
-                <span class="plugin-badge ghost">{{ t('omp.pluginSourceNpm') }}</span>
-                <span v-for="label in npmTypeLabels(entry.types)" :key="label" class="plugin-badge ghost">
-                  {{ label }}
-                </span>
-                <span v-if="entry.monthlyDownloads > 0" class="plugin-badge ghost" :title="t('omp.pluginNpmDownloadsHint')">
-                  {{ formatNpmDownloads(entry.monthlyDownloads) }}/mo
-                </span>
+        <!-- 虚拟滚动：一页 250 条，全量 DOM 会让列表滚动明显掉帧。
+             固定行高 + translateY 定位，只渲染视口附近的十几行。 -->
+        <div v-else ref="npmScrollerRef" class="plugin-list plugin-list--virtual" @scroll.passive="onNpmScroll">
+          <div class="plugin-virtual-spacer" :style="{ height: npmTotalHeight + 'px' }">
+            <div
+              v-for="row in npmVisibleWindow"
+              :key="row.entry.name"
+              class="plugin-row plugin-row--virtual"
+              :style="{ transform: `translateY(${row.offset}px)` }"
+            >
+              <div class="plugin-row-main">
+                <div class="plugin-row-title">
+                  <span class="plugin-name">{{ row.entry.name }}</span>
+                  <span v-if="row.entry.version" class="plugin-badge">{{ row.entry.version }}</span>
+                  <span class="plugin-badge ghost">{{ t('omp.pluginSourceNpm') }}</span>
+                  <span v-for="label in npmTypeLabels(row.entry.types)" :key="label" class="plugin-badge ghost">
+                    {{ label }}
+                  </span>
+                  <span v-if="row.entry.monthlyDownloads > 0" class="plugin-badge ghost" :title="t('omp.pluginNpmDownloadsHint')">
+                    {{ formatNpmDownloads(row.entry.monthlyDownloads) }}/mo
+                  </span>
+                </div>
+                <!-- 中文译文优先，英文原文进 title 可对照（与技能面板的摘要同一形态） -->
+                <p v-if="npmDescriptionOf(row.entry).text" class="plugin-desc" :title="npmDescriptionOf(row.entry).tip">
+                  {{ npmDescriptionOf(row.entry).text }}
+                </p>
+                <p class="plugin-meta">
+                  <span v-if="row.entry.author">{{ row.entry.author }}</span>
+                  <!-- homepage 来自 npm registry 元数据：点击时先校验 http(s) 再交系统浏览器打开 -->
+                  <a v-if="row.entry.homepage" href="#" class="plugin-link" @click.prevent="openHomepage(row.entry.homepage)">
+                    {{ t('omp.pluginHomepage') }}
+                  </a>
+                </p>
               </div>
-              <p v-if="entry.description" class="plugin-desc">{{ entry.description }}</p>
-              <p class="plugin-meta">
-                <span v-if="entry.author">{{ entry.author }}</span>
-                <!-- homepage 来自 npm registry 元数据：点击时先校验 http(s) 再交系统浏览器打开 -->
-                <a v-if="entry.homepage" href="#" class="plugin-link" @click.prevent="openHomepage(entry.homepage)">
-                  {{ t('omp.pluginHomepage') }}
-                </a>
-              </p>
-            </div>
-            <div class="plugin-row-actions">
-              <MyButton size="small" variant="secondary" :disabled="Boolean(busy)" @click="openNpmDetail(entry.name)">
-                {{ t('omp.pluginDetail') }}
-              </MyButton>
-              <span v-if="entry.installed" class="plugin-installed-tag">{{ t('omp.pluginInstalled') }}</span>
-              <MyButton v-else size="small" :disabled="Boolean(busy)" @click="installNpmPackage(entry)">
-                {{ t('omp.pluginInstall') }}
-              </MyButton>
+              <div class="plugin-row-actions">
+                <MyButton size="small" variant="secondary" :disabled="Boolean(busy)" @click="openNpmDetail(row.entry.name)">
+                  {{ t('omp.pluginDetail') }}
+                </MyButton>
+                <span v-if="row.entry.installed" class="plugin-installed-tag">{{ t('omp.pluginInstalled') }}</span>
+                <MyButton v-else size="small" :disabled="Boolean(busy)" @click="installNpmPackage(row.entry)">
+                  {{ t('omp.pluginInstall') }}
+                </MyButton>
+              </div>
             </div>
           </div>
+        </div>
+
+        <!-- 加载更多：npm 的 pi 包总量上万条，一页 250 只是首屏 -->
+        <div v-if="npmHasMore && !npmLoading" class="plugin-foot">
+          <MyButton variant="secondary" size="small" :loading="npmLoadingMore" @click="loadMoreNpmPackages">
+            {{ t('omp.pluginNpmLoadMore') }}
+          </MyButton>
+          <span class="plugin-hint">{{ t('omp.pluginNpmCount', { n: npmPackages.length }) }}</span>
         </div>
 
         <!-- npm 包详情：manifest、依赖、体积、许可证（安装前的评估材料） -->
@@ -2285,7 +2476,9 @@ function openInstall(): void {
             <p class="plugin-desc mono">{{ npmDetailError }}</p>
           </div>
           <div v-else-if="npmDetail" class="npm-detail">
-            <p v-if="npmDetail.description" class="plugin-desc">{{ npmDetail.description }}</p>
+            <p v-if="npmDetail.description" class="plugin-desc" :title="npmDetail.description">
+              {{ npmTranslations[npmDetail.name + '@' + npmDetail.version] || npmDetail.description }}
+            </p>
             <div class="npm-detail-grid">
               <span class="npm-detail-key">{{ t('omp.pluginNpmVersion') }}</span>
               <span>{{ npmDetail.version || '—' }}</span>
@@ -3018,6 +3211,31 @@ function openInstall(): void {
   color: var(--text-secondary);
   font-size: $fs-xs;
   line-height: 1.5;
+}
+
+/* 虚拟滚动容器：固定高度 + 内部绝对定位行 */
+.plugin-list--virtual {
+  position: relative;
+  overflow-y: auto;
+  max-height: calc(100vh - 320px);
+  min-height: 320px;
+}
+
+/* 占位总高度：撑出与真实条数相符的滚动条 */
+.plugin-virtual-spacer {
+  position: relative;
+  width: 100%;
+}
+
+/* 行绝对定位在占位层里，靠 translateY 落到自己的位置 */
+.plugin-row--virtual {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  /* 行高与 NPM_ROW_HEIGHT 对应：描述 clamp 两行，不引入动态测量 */
+  height: 92px;
+  box-sizing: border-box;
 }
 
 /* npm 包详情：定义列表式网格，键列固定宽度 */

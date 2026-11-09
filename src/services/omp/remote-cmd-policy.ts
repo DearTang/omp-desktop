@@ -198,6 +198,8 @@ const WRITE_EXPLICIT: Record<string, true> = {
   'skill_repair_run': true,
   'skill_repair_rollback': true,
   'skill_catalog_set_patch': true,
+  // npm 描述翻译：会起 omp 会话烧模型额度，并写翻译缓存
+  'npm_descriptions_translate': true,
   // 源码审查：audit 会把审查记录写进安检存储
   'plugin_source_audit': true,
   // 源码校验：只读
@@ -288,6 +290,8 @@ const READ_EXPLICIT: Record<string, true> = {
   'skill_security_state': true,
   // 其余只读但命名不带 read/list 前缀的
   'skill_catalog_get_patch': true,
+  // npm 描述译文缓存：只读本地缓存文件
+  'npm_translations_get': true,
   'proxy_settings_get': true,
   'quota_sources_get': true,
   'fetch_releases_page': true,
