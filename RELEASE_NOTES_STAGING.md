@@ -10,6 +10,4 @@
 
 ## 待发布条目
 
-- ✨新增 会话能力面板可临时启用全局停用的 MCP 服务器（打开即写入 enabledServers 解禁，关闭会话自动清理）
-
-baseline: v1.84.1
+baseline: v1.85.0
