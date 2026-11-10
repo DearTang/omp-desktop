@@ -72,7 +72,16 @@ fn create_temp_file(dir: &Path, target_name: &str) -> Result<(PathBuf, File), St
 }
 
 /// 同目录临时文件 + fsync + 原子替换；失败时尽力清理临时文件。
+///
+/// Windows 上目标被其他进程持有（杀毒实时扫描、用户拿编辑器打开）时
+/// `MoveFileExW` 返回 `ERROR_ACCESS_DENIED`（os error 5）。这类占用通常几十毫秒
+/// 内就放开，直接失败会把一次本可成功的档位切换 / 配置保存判成错误
+/// （实测审批档位热切偶发「替换目标文件失败：拒绝访问」）。这里短重试几次，
+/// 只认 AccessDenied——其他错误（磁盘满、路径非法）重试没有意义。
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    const REPLACE_RETRIES: u32 = 3;
+    const REPLACE_BACKOFF_MS: u64 = 50;
+
     let dir = path.parent().ok_or("目标路径缺少父目录")?;
     let target_name = path
         .file_name()
@@ -89,11 +98,31 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         return Err(format!("写入临时文件失败：{err}"));
     }
 
-    if let Err(err) = replace_file(&temp_path, path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(format!("替换目标文件失败：{err}"));
+    for attempt in 0..=REPLACE_RETRIES {
+        match replace_file(&temp_path, path) {
+            Ok(()) => return Ok(()),
+            // 目标被占用：等一会再试（临时文件已写好，重试零成本）。
+            // Windows 上占用有两种错误码：ERROR_ACCESS_DENIED(5) 映射 PermissionDenied，
+            // ERROR_SHARING_VIOLATION(32) 落在 Uncategorized（raw_os_error = Some(32)）。
+            Err(err) if is_transient_replace_error(&err) && attempt < REPLACE_RETRIES => {
+                std::thread::sleep(std::time::Duration::from_millis(REPLACE_BACKOFF_MS));
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&temp_path);
+                return Err(format!("替换目标文件失败：{err}"));
+            }
+        }
     }
-    Ok(())
+    unreachable!("最后一次 attempt 必然落进 Err 分支返回")
+}
+
+/// 原子替换的**瞬时占用**判定：目标被其他进程持有（杀毒实时扫描、编辑器打开）。
+/// 只在这两种错误码上重试；磁盘满 / 路径非法重试没有意义。
+fn is_transient_replace_error(err: &std::io::Error) -> bool {
+    if err.kind() == ErrorKind::PermissionDenied {
+        return true;
+    }
+    matches!(err.raw_os_error(), Some(5) | Some(32))
 }
 
 /// 写**含凭据**的配置文件：在 `atomic_write` 之上收紧文件权限。
@@ -535,6 +564,60 @@ mod tests {
             .count();
         assert_eq!(leftovers, 0, "成功后不应残留临时文件");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 瞬时占用判定：杀毒扫描 / 编辑器持有目标时的两种 Windows 错误码都要重试，
+    /// 而磁盘满、路径非法这类重试无意义的错误必须放行。
+    #[test]
+    fn transient_replace_errors_are_only_sharing_violations() {
+        use std::io::ErrorKind;
+        let sharing = std::io::Error::from_raw_os_error(32);
+        let access = std::io::Error::from_raw_os_error(5);
+        let denied = std::io::Error::from(ErrorKind::PermissionDenied);
+        let full = std::io::Error::from(ErrorKind::WriteZero);
+        let not_found = std::io::Error::from(ErrorKind::NotFound);
+
+        assert!(is_transient_replace_error(&sharing), "共享冲突(32)要重试");
+        assert!(is_transient_replace_error(&access), "拒绝访问(5)要重试");
+        assert!(is_transient_replace_error(&denied), "PermissionDenied 要重试");
+        assert!(!is_transient_replace_error(&full), "磁盘满不该重试");
+        assert!(!is_transient_replace_error(&not_found), "路径缺失不该重试");
+    }
+
+    /// 目标被独占持有时写入最终成功（重试路径），且不残留临时文件。
+    /// Windows 专属：靠共享冲突真实复现；其他平台跳过。
+    #[test]
+    #[cfg(windows)]
+    fn atomic_write_survives_transient_target_lock() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = test_dir("atomic-lock");
+        let target_path = dir.join("approval.yml");
+        fs::write(&target_path, "old").unwrap();
+        // FILE_SHARE_NONE：其他进程连读都不许，MoveFileExW 必然吃 sharing violation
+        let holder = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&target_path)
+            .expect("以独占方式持有目标");
+        let outcome = std::thread::spawn(move || {
+            let _keep = holder;
+            // 持有 120ms 后释放：长于单次退避(50ms)，短于全部重试预算
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        });
+        // 等持有生效再写，确保第一次替换真的撞上占用
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        atomic_write(&target_path, b"after-lock").expect("占用释放后应写入成功");
+        outcome.join().unwrap();
+        assert_eq!(fs::read_to_string(&target_path).unwrap(), "after-lock");
+        let leftovers = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0, "重试成功后不应残留临时文件");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// 凭据写入与普通写入的内容语义一致（只是多一道权限收紧）

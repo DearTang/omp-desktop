@@ -981,24 +981,27 @@ pub async fn list_session_duplicates(limit: Option<usize>) -> Result<Vec<Session
 }
 
 /// 回收站「彻底删除」：只允许删除 agent sessions 目录内的 .jsonl 文件。
-/// 返回实际删除的条数；路径非法（目录外 / 不存在 / 非 jsonl）跳过。
+/// 返回「已确保不存在」的条数；路径非法（目录外 / 非 jsonl）跳过。
 /// 逐文件 canonicalize/remove_file 加索引缓存全量读写都是磁盘 IO：
 /// 与 list_sessions 同口径走 spawn_blocking。
-fn delete_sessions_impl(files: Vec<String>) -> Result<usize, String> {
-    let root = agent_sessions_dir()
-        .ok_or("无法定位用户主目录")?
-        .canonicalize()
-        .map_err(|e| format!("定位会话目录失败：{e}"))?;
+///
+/// 语义是**幂等**：目标文件本就不在（omp 自己 gc 过 / 用户手动删过 / 索引重建后
+/// 条目被淘汰）同样计入返回数。调用方（回收站到期清理、彻底删除）拿它与「请求数」
+/// 比对来判断有没有真失败——把「已经没了」算成失败会让每次启动都重放同一批
+/// 失效路径、归档记录永不收敛（实测连续 5 天 0/14 → 0/18）。
+fn delete_sessions_at(root: &Path, files: &[String]) -> usize {
     let mut deleted = 0usize;
-    for file in &files {
+    for file in files {
         let path = PathBuf::from(file);
         if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
             continue;
         }
         let Ok(canonical) = path.canonicalize() else {
+            // 文件已不存在：目标状态已达成，不是失败
+            deleted += 1;
             continue;
         };
-        if !canonical.starts_with(&root) {
+        if !canonical.starts_with(root) {
             continue;
         }
         if fs::remove_file(&canonical).is_ok() {
@@ -1025,7 +1028,15 @@ fn delete_sessions_impl(files: Vec<String>) -> Result<usize, String> {
         }
     }
 
-    Ok(deleted)
+    deleted
+}
+
+fn delete_sessions_impl(files: Vec<String>) -> Result<usize, String> {
+    let root = agent_sessions_dir()
+        .ok_or("无法定位用户主目录")?
+        .canonicalize()
+        .map_err(|e| format!("定位会话目录失败：{e}"))?;
+    Ok(delete_sessions_at(&root, &files))
 }
 
 #[tauri::command]
@@ -3594,6 +3605,73 @@ mod tests {
             None => std::env::remove_var("USERPROFILE"),
         }
         fs::remove_dir_all(home).ok();
+    }
+
+    /// 回收站到期清理的回归：归档时记下的 file 路径，30 天后文件可能早已不在
+    /// （omp gc / 用户手动删 / 索引重建淘汰）。这种「已经没了」必须计入成功，
+    /// 否则前端 `deleted !== requested` 每次启动都抛「删除不完整」，
+    /// 归档记录还永远不收敛（实测连续 5 天 0/14 → 0/18）。
+    #[test]
+    fn delete_sessions_counts_missing_files_as_done() {
+        let root = std::env::temp_dir().join(format!(
+            "ompdesktop-session-delete-idem-{}",
+            std::process::id()
+        ));
+        let bucket = root.join("--demo--");
+        fs::create_dir_all(&bucket).unwrap();
+        let alive = bucket.join("2026-02-02T00-00-00-000Z_01a44444-4444-7000-8000-444444444444.jsonl");
+        fs::write(&alive, "{}\n").unwrap();
+        let gone = bucket.join("2026-01-01T00-00-00-000Z_01a55555-5555-7000-8000-555555555555.jsonl");
+        let outside = std::env::temp_dir().join(format!(
+            "ompdesktop-session-delete-out-{}.jsonl",
+            std::process::id()
+        ));
+        fs::write(&outside, "{}\n").unwrap();
+
+        let root = root.canonicalize().unwrap();
+        let files = vec![
+            alive.to_string_lossy().into_owned(),
+            gone.to_string_lossy().into_owned(),
+            outside.to_string_lossy().into_owned(),
+        ];
+        let deleted = delete_sessions_at(&root, &files);
+
+        // 活文件删掉 + 已消失的算达成 = 2；目录外的不算（不计入失败也不计入成功）
+        assert_eq!(deleted, 2, "不存在文件必须计入成功：{deleted}");
+        assert!(!alive.exists(), "活文件必须真删掉");
+        assert!(outside.exists(), "目录外文件绝不能被动");
+
+        fs::remove_file(&outside).ok();
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// 目录外路径永远不计入返回数：命令层靠 `deleted === requested` 判定成败，
+    /// 放它过关就等于给前端一个「删干净了」的假信号。
+    #[test]
+    fn delete_sessions_never_counts_paths_outside_root() {
+        let root = std::env::temp_dir().join(format!(
+            "ompdesktop-session-delete-outside-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let outside = std::env::temp_dir().join(format!(
+            "ompdesktop-session-delete-outside-{}.jsonl",
+            std::process::id()
+        ));
+        fs::write(&outside, "{}\n").unwrap();
+        let non_jsonl = root.join("notes.txt");
+        fs::write(&non_jsonl, "x").unwrap();
+
+        let root = root.canonicalize().unwrap();
+        let files = vec![
+            outside.to_string_lossy().into_owned(),
+            non_jsonl.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(delete_sessions_at(&root, &files), 0, "越界与非 jsonl 都不算数");
+        assert!(outside.exists() && non_jsonl.exists(), "两个文件都必须原样留在原地");
+
+        fs::remove_file(&outside).ok();
+        fs::remove_dir_all(&root).ok();
     }
 }
 
