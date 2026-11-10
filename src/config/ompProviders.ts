@@ -550,8 +550,33 @@ export function supportsZcodeParity(provider: Pick<OmpCustomProvider, 'baseUrl' 
 /** 套餐通道的固定端点（zcode.z.ai 网关；与 zcode-plan 预设的 baseUrl 同源，漂移由测试钉住） */
 const ZCODE_PLAN_BASE_URL = `https://zcode.z.ai${ZCODE_ULTRA_ENDPOINT_PATH}`
 
-/** 智谱 Coding Plan 官方域：从本地转发器切回标准/兼容端点时用它换 host */
+/** 智谱 Coding Plan 官方域（国内站）：标准/兼容端点只在官方站点存在，判不出时回落这里 */
 const ZHIPU_CODING_ORIGIN = 'https://open.bigmodel.cn'
+/** 智谱 Coding Plan 官方域（国际站）：账号与 API Key 不跨站通用，必须单独保留 */
+const ZHIPU_ZAI_ORIGIN = 'https://api.z.ai'
+
+/**
+ * 该 URL 是否落在智谱 Coding Plan 官方站点，是则返回其 origin。
+ *
+ * 两站同构（`/api/coding/paas/v4`、`/api/anthropic` 路径一致）但账号与 API Key
+ * **不跨站通用**，所以「当前在哪一站」必须保留，不能一律归一成一个域名。
+ *
+ * `zcode.z.ai` 是 ZCode 自家网关，不提供标准/兼容端点（实测 2026-11-10：
+ * `/api/coding/paas/v4` 与 `/api/anthropic` 均返回 `404 page not found`，
+ * 而 `open.bigmodel.cn` 与 `api.z.ai` 的同样路径返回 401 = 路径存在），
+ * 本地转发器是 loopback——两者都不能当官方 host 沿用，返回 null 由调用方回落。
+ */
+function zhipuOfficialOrigin(url: string): string | null {
+  let host: string
+  try {
+    host = new URL(url.trim()).hostname.toLowerCase()
+  } catch {
+    return null
+  }
+  if (host === 'api.z.ai') return ZHIPU_ZAI_ORIGIN
+  if (host === 'open.bigmodel.cn' || host.endsWith('.bigmodel.cn')) return ZHIPU_CODING_ORIGIN
+  return null
+}
 
 /**
  * 本地转发器令牌头（Rust `zcode_proxy::TOKEN_HEADER` 必须同值）。
@@ -726,7 +751,7 @@ export function canonicalizePlanForSave(provider: OmpCustomProvider, proxy: Zcod
   provider.headers = { ...ZCODE_PARITY_HEADERS }
 }
 
-/** 目标通道的 baseUrl：标准/兼容端点沿用当前 host，套餐通道换到 ZCode 网关 */
+/** 目标通道的 baseUrl：套餐通道换到 ZCode 网关，另两条落在传入的官方站点 origin 上 */
 function channelBaseUrl(channel: ZhipuChannel, origin: string): string {
   if (channel === 'plan') return ZCODE_PLAN_BASE_URL
   if (channel === 'anthropic') return `${origin}${ANTHROPIC_ENDPOINT_PATH}`
@@ -761,24 +786,23 @@ function applyChannelFields(provider: OmpCustomProvider, channel: ZhipuChannel):
  * - `anthropic` / `plan`：写入 Anthropic 协议、ZCode 标识头与 anthropic-adaptive
  *   思考参数，并把超上限的 maxTokens 压到 131072。
  *
- * `plan` 是 ZCode 网关的绝对地址（换 host），另两条沿用当前 host。
+ * `plan` 是 ZCode 网关的绝对地址（换 host），另两条**必须落在智谱官方站点**：
+ * 标准/兼容端点只存在于 open.bigmodel.cn（国内）与 api.z.ai（国际），从套餐网关
+ * （zcode.z.ai 实测 404）或本地转发器（loopback）切回时按国内站回落；当前已在官方
+ * 站点的沿用该站，国际站用户切来切去不会被搬回国内。
  * 返回是否发生了变化（状态未变或端点不适用时不动任何字段）。
  */
 export function applyZcodeChannel(provider: OmpCustomProvider, channel: ZhipuChannel): boolean {
   if (!supportsZcodeParity(provider)) return false
   if (zhipuChannelOf(provider) === channel) return false
 
-  let origin: string
-  try {
-    origin = new URL(provider.baseUrl.trim()).origin
-  } catch {
-    return false
+  const current = zhipuOfficialOrigin(provider.baseUrl)
+  // 官方站点（国内/国际）沿用；套餐网关、本地转发器与判不出的地址按国内站回落，
+  // 但套餐的国际路径（ultra-zai）是唯一的站点线索，落 api.z.ai 而不是国内站
+  let origin = current ?? ZHIPU_CODING_ORIGIN
+  if (current === null && normalizedPath(provider.baseUrl) === ZCODE_ULTRA_ZAI_ENDPOINT_PATH) {
+    origin = ZHIPU_ZAI_ORIGIN
   }
-  // 从本地转发器切走时不能把 127.0.0.1 当智谱 host：标准/兼容端点回官方域
-  if (isProxyPlanBaseUrl(provider.baseUrl)) {
-    origin = ZHIPU_CODING_ORIGIN
-  }
-
   provider.baseUrl = channelBaseUrl(channel, origin)
   applyChannelFields(provider, channel)
   return true

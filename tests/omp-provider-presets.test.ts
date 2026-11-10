@@ -252,7 +252,9 @@ describe('ZCode 套餐通道预设', () => {
 /**
  * 三态「调用通道」：标准端点 ↔ 同 host 的 Anthropic 兼容端点 ↔ ZCode 套餐通道。
  *
- * 套餐通道是绝对地址（换 host 到 zcode.z.ai 网关），另两条沿用当前 host。
+ * 套餐通道是绝对地址（换 host 到 zcode.z.ai 网关），另两条落在智谱官方站点
+ * （国内 open.bigmodel.cn / 国际 api.z.ai）——「同 host」仅指官方站点内部不变站，
+ * 套餐网关与本地转发器都不是官方站点，切回时按国内站回落。
  * 这条链路让界面上的下拉能双向切换，而不是只能单向「开启同款通道」。
  */
 describe('智谱调用通道三态切换', () => {
@@ -299,13 +301,13 @@ describe('智谱调用通道三态切换', () => {
     expect(p.models[1].maxTokens).toBe(ZHIPU_ANTHROPIC_MAX_TOKENS_CAP)
   })
 
-  it('套餐 → 标准：回到当前 host 的 Coding Plan 端点并清掉头与思考参数', () => {
+  it('套餐 → 标准：落到智谱官方国内站并清掉头与思考参数', () => {
     const p = codingPlanProvider()
     applyZcodeChannel(p, 'plan')
-    // 套餐通道的 host 是 zcode.z.ai；切回标准应回到该 host（不再猜 bigmodel）。
-    // 显式决策：该域是否提供标准端点未实测，hint 已提示用户必要时改回 open.bigmodel.cn。
+    // 套餐网关 zcode.z.ai 不提供标准端点（实测 404 page not found），
+    // 切回必须落在官方站点；国内站是默认回落。
     expect(applyZcodeChannel(p, 'standard')).toBe(true)
-    expect(p.baseUrl).toBe('https://zcode.z.ai/api/coding/paas/v4')
+    expect(p.baseUrl).toBe('https://open.bigmodel.cn/api/coding/paas/v4')
     expect(p.api).toBe('openai-completions')
     expect(p.authHeader).toBe(true)
     expect(p.headers).toBeUndefined()
@@ -313,18 +315,54 @@ describe('智谱调用通道三态切换', () => {
     for (const m of p.models) expect(m.thinking).toBeUndefined()
   })
 
-  it('套餐 → 兼容端点：同样沿用 zcode.z.ai host（落点显式钉死）', () => {
+  it('套餐 → 兼容端点：同样落到官方国内站的 /api/anthropic', () => {
     const p = codingPlanProvider()
     applyZcodeChannel(p, 'plan')
     expect(applyZcodeChannel(p, 'anthropic')).toBe(true)
-    expect(p.baseUrl).toBe('https://zcode.z.ai/api/anthropic')
+    expect(p.baseUrl).toBe('https://open.bigmodel.cn/api/anthropic')
+    expect(p.api).toBe('anthropic-messages')
   })
 
-  it('从国际站 ultra 路径切回标准：同样沿用当前 host', () => {
+  it('官方站点之间切通道不变站：国内站留在 bigmodel，国际站留在 api.z.ai', () => {
+    const cn = codingPlanProvider()
+    applyZcodeChannel(cn, 'anthropic')
+    applyZcodeChannel(cn, 'standard')
+    expect(cn.baseUrl).toBe('https://open.bigmodel.cn/api/coding/paas/v4')
+
+    // 国际站的标准端点 ↔ 兼容端点之间切，不搬去国内站
+    const intl = codingPlanProvider()
+    intl.baseUrl = 'https://api.z.ai/api/coding/paas/v4'
+    expect(applyZcodeChannel(intl, 'anthropic')).toBe(true)
+    expect(intl.baseUrl).toBe('https://api.z.ai/api/anthropic')
+    expect(applyZcodeChannel(intl, 'standard')).toBe(true)
+    expect(intl.baseUrl).toBe('https://api.z.ai/api/coding/paas/v4')
+  })
+
+  it('套餐的国际路径（ultra-zai）切回时落 api.z.ai，国内 ultra 落 bigmodel', () => {
+    const zai = codingPlanProvider()
+    zai.baseUrl = 'https://zcode.z.ai/api/v1/ultra-zai/anthropic'
+    expect(applyZcodeChannel(zai, 'anthropic')).toBe(true)
+    expect(zai.baseUrl).toBe('https://api.z.ai/api/anthropic')
+
+    const cn = codingPlanProvider()
+    applyZcodeChannel(cn, 'plan')
+    expect(applyZcodeChannel(cn, 'anthropic')).toBe(true)
+    expect(cn.baseUrl).toBe('https://open.bigmodel.cn/api/anthropic')
+  })
+
+  it('从国际站 ultra 路径切回标准：沿用 api.z.ai，不搬回国内站', () => {
     const p = codingPlanProvider()
     p.baseUrl = 'https://zcode.z.ai/api/v1/ultra-zai/anthropic'
     expect(applyZcodeChannel(p, 'standard')).toBe(true)
-    expect(p.baseUrl).toBe('https://zcode.z.ai/api/coding/paas/v4')
+    expect(p.baseUrl).toBe('https://api.z.ai/api/coding/paas/v4')
+  })
+
+  it('从本地转发器切回标准：loopback 不是官方站点，回落国内站', () => {
+    const p = codingPlanProvider()
+    p.baseUrl = 'http://127.0.0.1:48770/zhipu-coding-plan/anthropic'
+    p.api = 'anthropic-messages'
+    expect(applyZcodeChannel(p, 'standard')).toBe(true)
+    expect(p.baseUrl).toBe('https://open.bigmodel.cn/api/coding/paas/v4')
   })
 
   it('兼容端点与套餐通道都写 ZCode 标识头（思考档位一致）', () => {
