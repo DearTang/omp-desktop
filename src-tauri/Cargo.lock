@@ -3221,7 +3221,7 @@ dependencies = [
 
 [[package]]
 name = "ompdesktop"
-version = "1.84.1"
+version = "1.85.0"
 dependencies = [
  "aes-gcm",
  "axum",
