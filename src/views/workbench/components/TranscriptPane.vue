@@ -75,8 +75,18 @@ const emit = defineEmits<{
 const { t } = useLocale()
 const projectsStore = useOmpProjectsStore()
 const settings = useOmpSettingsStore()
-/** 新会话的 MCP 默认加载集（全局启用 − 设置页排除）；与启动路径同源 */
-const mcpDefaultSet = useMcpDefaultSet()
+/** 新会话的 MCP 默认加载集（全局启用 − 设置页排除）；与启动路径同源，按本会话 cwd 取 */
+const mcpDefaultSet = useMcpDefaultSet(() => props.session.cwd)
+// cwd 在 session.start() 里才赋值（本组件先挂载），且缓存按工作区记：
+// 拿不到这份清单时「默认加载 / 设置页排除」的判断全错（全局启用的会被标成已排除）。
+// load 幂等——启动路径已拉过的直接命中；镜像会话等未走 createSession 的路径靠这里兜住。
+watch(
+  () => props.session.cwd,
+  (cwd) => {
+    if (cwd) void mcpDefaultSet.load(cwd)
+  },
+  { immediate: true },
+)
 
 const extStatuses = computed(() => props.session.state.extStatuses)
 
@@ -748,10 +758,13 @@ const capabilityPanelVisible = computed({
   },
 })
 
-// 打开时补拉一次状态：MCP 运行态工具清单来自 get_state，命令清单可能还没上报
+// 打开时补拉一次状态：MCP 运行态工具清单来自 get_state，命令清单可能还没上报。
+// 默认集也补一次：设置页改 mcp.json 会失效缓存，此时面板的「默认加载 / 已排除」
+// 判断需要一个新快照（load 幂等，已缓存时不打 IPC）。
 watch(capabilityPanelVisible, (visible) => {
   if (!visible) return
   void props.session.refreshState().catch(() => undefined)
+  if (props.session.cwd) void mcpDefaultSet.load(props.session.cwd)
 })
 
 /** 上下文窗口：直接用 omp 上报的真实值 */

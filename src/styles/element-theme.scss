@@ -384,6 +384,29 @@ html .el-popper.model-picker-popper {
   max-width: calc(100vw - 32px);
 }
 
+// 模型选择器的二级模型面板（MyCascadeMenu 的 flyout，myui v1.6.0 渲染在
+// 宿主弹层内容体内，scope id 拿不到 → 规则必须留在全局）。
+//
+// 为什么需要覆盖：myui 自带样式给 flyout 用的是 --bg-surface 实底 +
+// --border-base + 8px 圆角，而父弹层走的是 --glass-bg-popup 玻璃底
+// （见上方 .el-popper.is-light 段）。叠在一起时，二级面板在玻璃层上
+// 显出一块实色矩形，透出模式下尤其明显——用户反馈「二级菜单界面样式
+// 跟主菜单不一致」。
+//
+// 这里只把观感对齐到父弹层，不改布局（宽度由 ModelPicker 的 PANEL_WIDTH
+// 内联给，定位/高度仍走 myui 的几何计算）：
+// - 底色、描边、阴影取同一批玻璃 token，与主弹层同源；
+// - 圆角对齐 .el-popper.is-light 的 $radius-md（myui 侧是 8px 硬编码）；
+// - **不叠第二层 backdrop-filter**：父层已经模糊过背后内容，双层半透明
+//   叠加只会偏色（次级面板几乎与父层同色），一层描边 + 阴影足够拉开层次。
+// 双类选择器提权到 (0,2,1)，稳压 myui 库侧 (0,1,1)。
+html .my-cascade-menu__list--flyout {
+  background: var(--glass-bg-popup) !important;
+  border-color: var(--glass-border) !important;
+  box-shadow: var(--shadow-lg) !important;
+  border-radius: $radius-md;
+}
+
 // 工作台状态条的 popover 家族（上下文容量 / 能力面板）：内容比触发器高很多，
 // 顶部放不下时翻转也会越出窗口（截图：面板上沿被切在窗口外）。
 // 兜底限高 + 内部滚动：无论怎么定位都不会跑出视口。
@@ -643,7 +666,8 @@ html.no-glass {
   .el-dropdown-menu,
   .el-popper.el-dropdown__popper,
   .el-date-editor.el-popper,
-  .el-picker__popper {
+  .el-picker__popper,
+  .my-cascade-menu__list--flyout {
     backdrop-filter: none !important;
   }
 
@@ -671,6 +695,9 @@ html.no-glass {
 
     .el-popper__arrow::before { background: var(--bg-surface) !important; }
   }
+
+  // 模型选择器二级面板：玻璃关掉后与父弹层同为实底，描边即层次
+  .my-cascade-menu__list--flyout { background: var(--bg-surface) !important; }
 }
 
 // 主窗口自绘了标题栏（原生装饰已关），webview 顶边就是窗口顶边：

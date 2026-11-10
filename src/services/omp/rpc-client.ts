@@ -453,8 +453,21 @@ export class OmpSession {
   /**
    * 启动时的工作区目录。远程控制的会话列表要显示它（手机端列表按工作区组织），
    * 而 transcript 状态里没有这个字段——Rust 侧只透传帧，不带启动参数。
+   *
+   * **必须经 ref 暴露**：MCP 默认集按 cwd 取（useMcpDefaultSet 的缓存键），而
+   * cwd 在 `start()` 里才赋值（TranscriptPane 先挂载、后启动）——普通属性赋值
+   * 不产生 Vue 依赖，能力面板会一直用挂载时的空 cwd 算默认集，把全局启用的
+   * 服务器全标成「设置页已排除」。与 chatMode 同一理由。
    */
-  cwd = ''
+  private readonly cwdState = ref('')
+
+  get cwd(): string {
+    return this.cwdState.value
+  }
+
+  set cwd(value: string) {
+    this.cwdState.value = value
+  }
 
   /** 协议 v2 rpc_chunk 分片重组器（会话内单例：分片序列跨多帧有状态） */
   private readonly chunkReassembler = new RpcChunkReassembler()

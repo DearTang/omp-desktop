@@ -41,16 +41,30 @@ const inFlight = new Map<string, Promise<string[] | null>>()
 const lastError = ref('')
 /** 缓存变更计数器：让各实例的 computed 重新求值 */
 const revision = ref(0)
+/**
+ * 缓存代数：每次失效自增。在飞请求回来时代数已变 = 结果基于旧配置，丢弃。
+ * 不做这一步的话「设置页刚改完、上一个 load 晚到」会把旧名单写回缓存，
+ * 新会话继续按旧配置加载（且此后 cache.has 命中，再也不会重拉）。
+ */
+let cacheGeneration = 0
 
-/** 测试用：清空模块级缓存与在飞请求（生产环境一个应用生命周期内只需一份） */
-export function resetMcpDefaultSetCache(): void {
+/**
+ * 让默认集缓存失效（mcp.json 增删改 / 逐项启停后调用）：下次 load 重新读盘。
+ *
+ * 生产调用点在设置页（McpPanel）；测试用来在用例间清空模块级缓存。
+ */
+export function invalidateMcpDefaultSetCache(): void {
+  cacheGeneration += 1
   cache.clear()
   inFlight.clear()
   lastError.value = ''
   revision.value += 1
 }
 
-export function useMcpDefaultSet() {
+/** 旧名（测试在用）：语义与 invalidateMcpDefaultSetCache 相同 */
+export const resetMcpDefaultSetCache = invalidateMcpDefaultSetCache
+
+export function useMcpDefaultSet(workspace?: () => string) {
   const settings = useOmpSettingsStore()
 
   /**
@@ -63,8 +77,11 @@ export function useMcpDefaultSet() {
     if (cache.has(key)) return Promise.resolve()
     const existing = inFlight.get(key)
     if (existing) return existing.then(() => undefined)
+    // 发起时记下代数：回来时对不上说明这期间缓存被失效过（设置页改了 mcp.json）
+    const generation = cacheGeneration
     const request = listCapabilities(workspace)
       .then((snapshot) => {
+        if (generation !== cacheGeneration) return null
         const names = snapshot.mcpServers
           .filter((entry: McpServerEntry) => entry.enabled)
           .map((entry: McpServerEntry) => entry.name)
@@ -73,6 +90,7 @@ export function useMcpDefaultSet() {
         return names
       })
       .catch((cause: unknown) => {
+        if (generation !== cacheGeneration) return null
         cache.set(key, null)
         lastError.value = cause instanceof Error ? cause.message : String(cause)
         return null
@@ -104,10 +122,16 @@ export function useMcpDefaultSet() {
   }
 
   return {
-    /** 默认集（不传 workspace = 用户级；调用方按需传 cwd） */
+    /**
+     * 默认集：按实例创建时给的 workspace getter 取（不传 = 用户级）。
+     *
+     * **必须传当前会话自己的 cwd**。缓存按 workspace 记（项目级 mcp.json 参与
+     * 发现，同名以项目级为准），读 `''` 键永远拿不到带工作区加载的那份 —— 默认集
+     * 变空，Rust 反算成「全部已登记服务器都禁」，一个 MCP 都起不来。
+     */
     defaultSet: computed(() => {
       void revision.value
-      return defaultSetFor()
+      return defaultSetFor(workspace?.())
     }),
     /** 是否已就绪（false = 还在飞、或拉取失败） */
     ready: computed(() => {

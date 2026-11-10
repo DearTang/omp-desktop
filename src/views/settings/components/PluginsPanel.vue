@@ -1365,6 +1365,19 @@ async function togglePlugin(name: string, enabled: boolean, scope?: PluginScope)
   }
 }
 
+/** npm 插件的待更新结论（没有则为 undefined）：只有真有新版本才显示升级入口 */
+function npmUpdateOf(name: string) {
+  return updates.outdated.value.find((item) => item.source === 'npm' && item.id === name)
+}
+
+/** 市场插件的待更新结论（没有则为 undefined） */
+function marketUpdateOf(id: string) {
+  return updates.outdated.value.find((item) => item.source === 'market' && item.id === id)
+}
+
+/** 是否还有待更新的插件：「升级全部」按钮在没有可升项时不该可点 */
+const hasAnyUpdate = computed(() => updates.outdated.value.length > 0)
+
 async function upgradePlugin(name?: string, scope?: PluginScope): Promise<void> {
   busy.value = t('omp.pluginUpgrading')
   try {
@@ -1381,6 +1394,69 @@ async function upgradePlugin(name?: string, scope?: PluginScope): Promise<void> 
     } else {
       failCommand(t('omp.pluginUpgrade'), result)
     }
+  } catch (error) {
+    toast(messageOf(error), { type: 'error' })
+  } finally {
+    busy.value = ''
+  }
+}
+
+/**
+ * 升级全部待更新插件。
+ *
+ * 两类插件的升级方式不同，不能合成一条命令：
+ * - 市场插件：`omp plugin upgrade`（不带名字）一条搞定，实测覆盖全部市场插件；
+ * - npm 插件：omp 的批量升级**不覆盖 npm**（实测 npm 插件原地不动），
+ *   必须逐个 `omp plugin upgrade <包名>`。
+ *
+ * npm 部分逐个跑，但**整批只包一层进度弹窗**：逐项各包一层会让 `runOpStep`
+ * 反复重建 `opProgress`、重置 ticker 与 `startedAt`，进度条每换一个包就归零，
+ * 用户看到的是连续闪断而不是「正在升级」。target 显示 `共 N 项`，单项失败
+ * 由结尾的一条 toast 汇总报出。
+ */
+async function upgradeAllPlugins(): Promise<void> {
+  const marketItems = updates.outdated.value.filter((item) => item.source === 'market')
+  const npmItems = updates.outdated.value.filter((item) => item.source === 'npm')
+  if (marketItems.length === 0 && npmItems.length === 0) return
+
+  busy.value = t('omp.pluginUpgrading')
+  try {
+    let marketFailed = false
+    if (marketItems.length > 0) {
+      const result = await runOpStep(t('omp.pluginUpgradeProgressTitle'), t('common.all'), () =>
+        upgradePlugins(),
+      )
+      if (!result.ok) {
+        marketFailed = true
+        failCommand(t('omp.pluginUpgrade'), result)
+      }
+    }
+
+    const failed: string[] = []
+    if (npmItems.length > 0) {
+      await runOpStep(
+        t('omp.pluginUpgradeProgressTitle'),
+        t('omp.pluginUpgradeBatchCount', { count: npmItems.length }),
+        async () => {
+          for (const item of npmItems) {
+            const result = await upgradePlugins(item.id)
+            if (!result.ok) failed.push(item.name)
+          }
+        },
+      )
+    }
+    if (failed.length > 0) {
+      toast(t('omp.pluginUpgradeFailedSome', { names: failed.join('、') }), { type: 'error' })
+    } else if (!marketFailed) {
+      // 市场侧失败已经由 failCommand 报过原因，这里只报「全部成功」
+      toast(t('omp.pluginUpgradeDone'), { type: 'success' })
+    }
+
+    await refreshAll()
+    // 扫描放后台静默跑：升级完就放开界面，进度挂在 tab 栏，隔离/失败仍会通知
+    void scanAllPending(true).catch((error: unknown) => {
+      toast(messageOf(error), { type: 'error' })
+    })
   } catch (error) {
     toast(messageOf(error), { type: 'error' })
   } finally {
@@ -2164,6 +2240,10 @@ function openInstall(): void {
               <span class="plugin-name">{{ entry.name }}</span>
               <span class="plugin-badge">{{ entry.version || '—' }}</span>
               <span class="plugin-badge ghost">{{ t('omp.pluginSourceNpm') }}</span>
+              <!-- 有新版本才亮徽标并给升级按钮：没有更新的插件显示按钮是空操作 -->
+              <span v-if="npmUpdateOf(entry.name)" class="plugin-badge ok">
+                {{ t('omp.pluginBadgeLatest', { version: npmUpdateOf(entry.name)?.latest }) }}
+              </span>
               <span
                 v-if="securityBadgeOf(entry.name)"
                 class="plugin-badge"
@@ -2190,6 +2270,14 @@ function openInstall(): void {
               :disabled="Boolean(busy)"
               @change="(value: string | number | boolean) => togglePlugin(entry.name, Boolean(value))"
             />
+            <MyButton
+              v-if="npmUpdateOf(entry.name)"
+              size="small"
+              :disabled="Boolean(busy)"
+              @click="upgradePlugin(entry.name)"
+            >
+              {{ t('omp.pluginUpgrade') }}
+            </MyButton>
             <MyButton size="small" variant="secondary" :disabled="Boolean(busy)" @click="openPluginDetail(npmDetailOf(entry))">
               {{ t('omp.pluginDetail') }}
             </MyButton>
@@ -2218,11 +2306,9 @@ function openInstall(): void {
               <span class="plugin-badge ghost">{{ entry.marketplace }}</span>
               <span class="plugin-badge ghost">{{ entry.scope }}</span>
               <span v-if="entry.shadowed" class="plugin-badge warn">{{ t('omp.pluginShadowed') }}</span>
-              <span
-                v-if="updates.outdated.value.some((item) => item.id === entry.id)"
-                class="plugin-badge ok"
-              >
-                {{ t('omp.pluginBadgeUpdate') }}
+              <!-- 有新版本才亮徽标并给升级按钮：没有更新的插件显示按钮是空操作 -->
+              <span v-if="marketUpdateOf(entry.id)" class="plugin-badge ok">
+                {{ t('omp.pluginBadgeLatest', { version: marketUpdateOf(entry.id)?.latest }) }}
               </span>
               <span
                 v-if="securityBadgeOf(entry.id)"
@@ -2241,7 +2327,12 @@ function openInstall(): void {
               :disabled="Boolean(busy)"
               @change="(value: string | number | boolean) => togglePlugin(entry.id, Boolean(value), scopeOf(entry))"
             />
-            <MyButton size="small" :disabled="Boolean(busy)" @click="upgradePlugin(entry.id, scopeOf(entry))">
+            <MyButton
+              v-if="marketUpdateOf(entry.id)"
+              size="small"
+              :disabled="Boolean(busy)"
+              @click="upgradePlugin(entry.id, scopeOf(entry))"
+            >
               {{ t('omp.pluginUpgrade') }}
             </MyButton>
             <MyButton size="small" variant="secondary" :disabled="Boolean(busy)" @click="openPluginDetail(marketDetailOf(entry))">
@@ -2260,7 +2351,12 @@ function openInstall(): void {
       </div>
 
       <div class="plugin-foot">
-        <MyButton variant="secondary" size="small" :disabled="Boolean(busy)" @click="upgradePlugin()">
+        <MyButton
+          variant="secondary"
+          size="small"
+          :disabled="Boolean(busy) || !hasAnyUpdate"
+          @click="upgradeAllPlugins"
+        >
           {{ t('omp.pluginUpgradeAll') }}
         </MyButton>
         <span class="plugin-hint">{{ t('omp.pluginHint') }}</span>

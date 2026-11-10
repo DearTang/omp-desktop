@@ -11,8 +11,9 @@
  *   不必再点二级——展开一个只有一行的面板没有信息增益，只是多一次点击；
  * - 底部固定「管理模型」入口，直接去设置页增删供应商 / 模型。
  *
- * 宽度按内容收敛（参考智谱的同类弹层）：弹层 300、模型面板 200，供应商与模型名一律
- * 单行省略号——`zhipu-coding-plan` 这类长供应商名不再把整块撑开。
+ * 宽度按内容自适应（参考智谱的同类弹层）：弹层宽度随最长供应商名收敛，
+ * 模型面板宽度随最长模型名收敛，供应商名与模型名一律单行省略号兜底——
+ * `zhipu-coding-plan` 这类长供应商名不再把整块撑开，长模型名也尽量完整显示。
  *
  * 能力标签（视觉 / 视频 / 语音 / 文件）取自 omp 的 `Model.input`，图标用 myui v0.23.0
  * 的内容类型四件套（Text / Picture / VideoCamera / VoiceWave）。**纯文本模型不挂标签**：
@@ -73,8 +74,18 @@ const open = ref(false)
 const keyword = ref('')
 const searchRef = ref<InstanceType<typeof MyInput> | null>(null)
 
-/** 内层 flyout 固定 200（够显示 model id + 能力标签），不再按最长供应商名硬撑 */
-const PANEL_WIDTH = 200
+/** 二级面板的宽度上下限（自适应区间，见下方 PANEL_WIDTH） */
+const PANEL_MIN_WIDTH = 220
+const PANEL_MAX_WIDTH = 340
+
+/**
+ * 二级面板一屏可见的模型行数。
+ *
+ * 12 而不是 myui 默认的 8：默认值下供应商模型多于 8 个就必须滚动才能看完，
+ * 与「一屏看全这家模型」的悬停级联设计相抵。上限不放到更大——flyout 按一级行
+ * 右侧锚定，面板越高越容易越过弹层与视口下沿（myui 内部另有 overscroll 兜底）。
+ */
+const MAX_VISIBLE_MODELS = 12
 
 /** provider id → 展示名（alias 优先，其次品牌名，最后 id；口径见 utils/provider-name.ts） */
 function providerLabelOf(provider: string): string {
@@ -148,20 +159,67 @@ const groups = computed(() => {
 })
 
 /**
- * 弹层宽度按内容收敛：
- * - 最长供应商展示名（别名优先）+ 模型数量徽标 + padding
- * - 内层 flyout 用 PANEL_WIDTH，弹层主宽度 = max(供应商名估宽 + 112, 180) 上限 420
- * 少供应商时面板会显著缩窄（之前固定 300，2 个供应商时空 70%+）
+ * 估算一段文本在当前字号下的像素宽（不做真实测量，避免每次重排都跑一次 DOM 量宽）。
+ *
+ * 为什么区分中西文：`--fs-sm` 的 13px 下中日韩字符是等宽方块，西文字符平均
+ * 只有一半。此前统一按 8px/字算，中文供应商名（如「智谱 GLM Coding Plan」）
+ * 被系统性低估，弹层宽度不够、一级行被压成省略号；反过来西文 id
+ * （`zhipu-coding-plan`）按 14px 算又会高估一倍。
+ *
+ * 两个权重是 canvas measureText 在 13px 下的实测均值（`MiniMax-M3.1-Flash`
+ * 119.5px / 18 字 ≈ 6.6，`阿里云百炼（通义千问）` 143px / 10 字 ≈ 13.9）。
  */
-const POPOVER_WIDTH = computed(() => {
+function estimateTextWidth(text: string, cjk = 13.9, latin = 6.6): number {
+  let width = 0
+  for (const char of text) {
+    width += /[\u2E80-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF\u3000-\u303F]/.test(char) ? cjk : latin
+  }
+  return Math.round(width)
+}
+
+/**
+ * 一级弹层与二级面板的宽度按内容自适应（一次遍历算两者）：
+ * - 一级：逐家算「供应商展示名 + 数量徽标 + 展开箭头」的行内容需求，取最大值；
+ *   徽标位按**位数**算而不是固定预留（1 位 8px、3 位 100+ 模型约 22px，
+ *   固定给 32px 会让短名场景空一大截、多模型场景又偏紧）；
+ *   下限 180（单家短名也要放得下搜索框与管理入口），上限 420
+ *   （myui v1.5.0 给 .el-popper 加了 360px 上限，超出部分在 element-theme.scss 提权放开）
+ * - 二级：全量模型里最长的展示名（name 优先、缺省回落 id）+ 能力标签位 + 内边距，
+ *   夹在 [PANEL_MIN_WIDTH, PANEL_MAX_WIDTH]：再窄长名必被省略号截断，
+ *   再宽会在悬停时横向越过视口（flyout 按一级行右侧锚定）。
+ *   之前写死 200：`MiniMax-M3.1-Flash` 这类长模型名直接变成 `…`，
+ *   用户看不到完整模型信息（原反馈「看不到全部的模型信息」）。
+ *
+ * 合成一个 computed：两个宽度都遍历全量模型，分开写等于每次 keyword 输入
+ * 都把整棵模型树扫两遍（数百供应商 × 数百模型时是两次全量嵌套循环）。
+ */
+const panelWidths = computed(() => {
   const providers = groups.value
-  if (providers.length === 0) return 200
-  const maxName = Math.max(
-    ...providers.map((group) => providerLabelOf(group.provider).length),
-  )
-  // 经验值：每字 ~8px + 32 padding + 32 徽标位 + 16 安全边
-  return Math.max(180, Math.min(420, maxName * 8 + 112))
+  let popoverDemand = 0
+  let maxName = 0
+  let maxCaps = 0
+  for (const group of providers) {
+    // myui 行结构：12 左 padding + label + 8 gap + 徽标 + 8 gap + 13 箭头 + 12 右 padding
+    popoverDemand = Math.max(
+      popoverDemand,
+      estimateTextWidth(providerLabelOf(group.provider)) + 53 + String(group.models.length).length * 8,
+    )
+    for (const model of group.models) {
+      maxName = Math.max(maxName, estimateTextWidth(modelNameOf(model)))
+      maxCaps = Math.max(maxCaps, modelCaps(model, capLabels.value).length)
+    }
+  }
+  const popover = providers.length === 0 ? 200 : Math.max(180, Math.min(420, popoverDemand))
+  // 24 左右内边距 + 8 行内间距 + 每标签 46 + 13 勾选
+  const panel =
+    maxName === 0
+      ? PANEL_MIN_WIDTH
+      : Math.max(PANEL_MIN_WIDTH, Math.min(PANEL_MAX_WIDTH, Math.ceil((maxName + 32 + maxCaps * 46) / 4) * 4))
+  return { popover, panel }
 })
+
+const POPOVER_WIDTH = computed(() => panelWidths.value.popover)
+const PANEL_WIDTH = computed(() => panelWidths.value.panel)
 
 /** 能力名（按 omp 的模态名索引，双语同步） */
 const capLabels = computed<Record<string, string>>(() => ({
@@ -392,7 +450,7 @@ function manage(): void {
             :items="cascadeItems"
             :active-key="current"
             :item-height="34"
-            :max-visible="8"
+            :max-visible="MAX_VISIBLE_MODELS"
             :panel-width="PANEL_WIDTH"
             :aria-label="t('omp.modelPlaceholder')"
             @click.capture="onCascadeClick"
@@ -481,7 +539,9 @@ function manage(): void {
 .model-picker {
   display: flex;
   flex-direction: column;
-  max-height: 380px;
+  /* 与二级面板的一屏行数对齐（12 × 34 + 上下 4 padding），
+     一级列表滚到这儿就够看完同一家的模型 */
+  max-height: 440px;
 }
 
 .picker-search {
@@ -590,13 +650,15 @@ function manage(): void {
   font-variant-numeric: tabular-nums;
 }
 
-/* 能力标签：图标 + 短名，尺寸压到与副标题同级，避免把行撑高 */
+/* 能力标签：图标 + 短名，尺寸压到与副标题同级，避免把行撑高。
+   宽度上限与 PANEL_WIDTH 里每标签的预留位（46px）一致：按「视觉」这类
+   两字标签够用，再宽只会挤掉模型名的可用空间。 */
 .cap-tag {
   display: inline-flex;
   flex-shrink: 0;
   align-items: center;
   gap: 2px;
-  max-width: 62px;
+  max-width: 46px;
   padding: 0 4px;
   border-radius: $radius-sm;
   background: var(--bg-elevated);

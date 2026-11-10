@@ -1544,7 +1544,7 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
       model: spawnModel.model,
       thinking: spawnModel.thinking,
       excludedTools: settings.disabledTools,
-      mcpAllowed: resolveSessionMcpAllowed(options.resumeId ?? '', mcpDefaultSet.defaultSet.value),
+      mcpAllowed: resolveSessionMcpAllowed(options.resumeId ?? '', mcpDefaultSet.defaultSetFor(options.workspace)),
       appendSystemPrompt: injectText,
       // 护栏允许列表：非空时 Rust 把护栏扩展挂进这个进程，越界写入会被真拦下
       guardPaths: guardSpawnArg(options.taskId, options.workspace),

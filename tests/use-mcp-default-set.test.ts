@@ -14,7 +14,11 @@
  */
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
-import { useMcpDefaultSet, resetMcpDefaultSetCache } from '@/composables/useMcpDefaultSet'
+import {
+  invalidateMcpDefaultSetCache,
+  useMcpDefaultSet,
+  resetMcpDefaultSetCache,
+} from '@/composables/useMcpDefaultSet'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 
 const listCapabilities = vi.fn()
@@ -142,5 +146,39 @@ describe('MCP 默认加载集', () => {
     expect(listCapabilities).toHaveBeenCalledTimes(1)
     // 两实例读到的默认集一致
     expect(a.defaultSet.value).toEqual(b.defaultSet.value)
+  })
+
+  /**
+   * 回归：默认集曾读空键（load 按工作区缓存、读取却不带工作区）→ 默认集恒空 →
+   * 启动时下发空允许集，Rust 反算成「全部已登记服务器都禁用」，一个 MCP 都起不来，
+   * 面板还把全局启用的服务器全标成「设置页已排除」。
+   */
+  it('按实例的工作区读默认集（不是永远空集）', async () => {
+    listCapabilities.mockResolvedValue({
+      mcpServers: [
+        { name: 'obsidian', enabled: true },
+        { name: 'dbx', enabled: false },
+      ],
+    })
+    const scoped = useMcpDefaultSet(() => 'F:/work/proj')
+    await scoped.load('F:/work/proj')
+    expect(scoped.defaultSet.value).toEqual(['obsidian'])
+  })
+
+  it('缓存失效后按新配置重拉（设置页改了 mcp.json）', async () => {
+    listCapabilities.mockResolvedValueOnce({ mcpServers: [{ name: 'obsidian', enabled: true }] })
+    const { defaultSetFor, load } = useMcpDefaultSet()
+    await load('F:/work/proj')
+    expect(defaultSetFor('F:/work/proj')).toEqual(['obsidian'])
+
+    invalidateMcpDefaultSetCache()
+    listCapabilities.mockResolvedValueOnce({
+      mcpServers: [
+        { name: 'obsidian', enabled: true },
+        { name: 'chrome-devtools', enabled: true },
+      ],
+    })
+    await load('F:/work/proj')
+    expect(defaultSetFor('F:/work/proj')).toEqual(['obsidian', 'chrome-devtools'])
   })
 })

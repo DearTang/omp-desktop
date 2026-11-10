@@ -11,6 +11,7 @@ import type { McpServerEntry } from '@/api/omp/types'
 import { deleteMcpServer, listCapabilities, probeMcpServer, saveMcpServer, setMcpEnabled } from '@/api/omp/commands'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { useWorkspaceScopedRefresh } from '@/composables/useWorkspaceScopedRefresh'
+import { invalidateMcpDefaultSetCache } from '@/composables/useMcpDefaultSet'
 import { overlapsBuiltinBrowser } from '@/services/omp/browser-mcp-overlap'
 
 type ProbeState = { probing: boolean; ok: boolean | null; detail: string }
@@ -189,6 +190,8 @@ async function confirmSave() {
     )
     dialogVisible.value = false
     toast(t('omp.mcpSaved'), { type: 'success' })
+    // 新登记的服务器同样改变默认集：不失效的话新会话还是旧名单
+    invalidateMcpDefaultSetCache()
     await refresh()
   } catch (error) {
     toast(error instanceof Error ? error.message : t('omp.capLoadFailed'), { type: 'error' })
@@ -199,6 +202,8 @@ async function toggle(entry: McpServerEntry, enabled: boolean) {
   try {
     await setMcpEnabled(entry.name, enabled, settings.activeWorkspace || undefined)
     entry.enabled = enabled
+    // 默认集是「全局启用的服务器」的快照：启停不进这一刀，新会话仍按旧名单加载
+    invalidateMcpDefaultSetCache()
   } catch (error) {
     toast(error instanceof Error ? error.message : t('omp.capLoadFailed'), { type: 'error' })
   }
@@ -235,6 +240,7 @@ async function remove(entry: McpServerEntry) {
       settings.mcpExcludedFromDefault = settings.mcpExcludedFromDefault.filter((name) => name !== entry.name)
     }
     toast(t('omp.mcpRemoved'), { type: 'info' })
+    invalidateMcpDefaultSetCache()
     await refresh()
   } catch (error) {
     toast(error instanceof Error ? error.message : t('omp.capLoadFailed'), { type: 'error' })

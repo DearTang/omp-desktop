@@ -235,7 +235,6 @@ export async function searchNpmPackages(
 async function npmPackageTypesOf(name: string): Promise<NpmPackageType[]> {
   try {
     const doc = await httpGetJson<NpmLatestDoc>(`${REGISTRY}/${encodeURIComponent(name)}/latest`, {
-      accept: 'application/vnd.npm.install-v1+json',
       timeoutMs: 15_000,
     })
     return inferNpmPackageTypes(doc.pi)
@@ -246,12 +245,12 @@ async function npmPackageTypesOf(name: string): Promise<NpmPackageType[]> {
 
 /** 包详情：manifest、依赖、体积、许可证一次给全（安装前的评估材料）。
  *
- * shortcut: 走 `/<name>/latest` 精简视图（约 2 KB），拿不到完整文档里的
- * homepage / repository / downloads；详情页的「主页」链接因此对多数包为空，
- * 要补需拉整份文档（大包可达数十 MB），不值。 */
+ * 走 `/<name>/latest` 完整文档（实测 2~5 KB，与精简视图体积相当）：
+ * 精简视图（`Accept: application/vnd.npm.install-v1+json`）registry 的支持
+ * 逐包不一致，实测 pi-purge / pi-marketplace / @types/node 都返回 406，
+ * 那些包的详情与类型判定会整片落空。 */
 export async function npmPackageDetail(name: string): Promise<NpmPackageDetail> {
   const doc = await httpGetJson<NpmLatestDoc>(`${REGISTRY}/${encodeURIComponent(name)}/latest`, {
-    accept: 'application/vnd.npm.install-v1+json',
     timeoutMs: 15_000,
   })
   return mapNpmLatestDoc(doc, name)
@@ -261,4 +260,49 @@ export async function npmPackageDetail(name: string): Promise<NpmPackageDetail> 
 export function markInstalledNpmPackages(entries: NpmPackageEntry[], installedNames: Iterable<string>): NpmPackageEntry[] {
   const installed = new Set(installedNames)
   return entries.map((entry) => ({ ...entry, installed: installed.has(entry.name) }))
+}
+
+/**
+ * 查 npm registry 上某个包的最新版本号。
+ *
+ * 为什么需要它：omp 的 `plugin upgrade --dry-run` **只覆盖市场插件**，
+ * npm 插件不在其中（实测输出恒为「All marketplace plugins are up to date」）。
+ * npm 插件的更新判定只能自己查 registry。
+ *
+ * **不请求精简视图**（`Accept: application/vnd.npm.install-v1+json`）：
+ * registry 对它的支持逐包不一致——实测 cc-safety-net 返回 200，pi-purge /
+ * pi-marketplace / @types/node 返回 **406**。精简视图省不了多少字节
+ * （`/<name>/latest` 完整文档实测只有 2~5 KB），却会让大半包查不到版本。
+ *
+ * 取不到（404 / 网络失败）时返回空串：包没发布到 npm（如本地装的三方包）
+ * 或网络不通，两者都不该当成「有更新」——宁可漏报也不误报。
+ */
+export async function npmLatestVersion(name: string): Promise<string> {
+  const trimmed = name.trim()
+  if (!trimmed) return ''
+  try {
+    const doc = await httpGetJson<NpmLatestDoc>(`${REGISTRY}/${encodeURIComponent(trimmed)}/latest`, {
+      timeoutMs: 15_000,
+    })
+    return str(doc.version).trim()
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * 批量查最新版本（并发受限）：包名 → 最新版本号，查不到的包不在结果里。
+ *
+ * 启动路径上跑，每个已装 npm 插件一个请求；并发必须夹住，否则插件一多就会
+ * 同时打满连接。
+ */
+export async function npmLatestVersions(names: string[]): Promise<Map<string, string>> {
+  const latest = new Map<string, string>()
+  const wanted = [...new Set(names.map((name) => name.trim()).filter(Boolean))]
+  if (wanted.length === 0) return latest
+  await mapWithConcurrency(wanted, MANIFEST_CONCURRENCY, async (name) => {
+    const version = await npmLatestVersion(name)
+    if (version) latest.set(name, version)
+  })
+  return latest
 }

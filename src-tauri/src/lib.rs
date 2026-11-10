@@ -44,6 +44,7 @@ mod session_plan;
 mod session_sync;
 mod sessions;
 mod skill_catalog;
+mod skill_rules;
 mod skill_security;
 mod npm_i18n;
 mod sync_crypto;

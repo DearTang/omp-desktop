@@ -6,6 +6,8 @@
  * 全部在这里夹成固定形状，模板层不再做任何防御。
  */
 import { describe, expect, it } from 'vitest'
+import { readFile } from 'node:fs/promises'
+import { resolve } from 'node:path'
 import type { NpmPackageEntry } from '@/api/omp/types'
 import {
   inferNpmPackageTypes,
@@ -177,5 +179,27 @@ describe('markInstalledNpmPackages', () => {
       ['a'],
     )
     expect(rows.map((row) => row.installed)).toEqual([true, false])
+  })
+})
+
+describe('registry 请求头', () => {
+  /**
+   * 回归：registry 对精简视图（`Accept: application/vnd.npm.install-v1+json`）
+   * 的支持逐包不一致——实测 cc-safety-net 返回 200，pi-purge / pi-marketplace /
+   * @types/node 返回 **406**。带上这个头，大半已装插件会查不到版本，
+   * 于是「有更新」永远检测不出来；详情页与类型判定也会整片落空。
+   *
+   * 断言方式：读源码里有没有这个 Accept 值（请求头写死在 httpGetJson 的参数里，
+   * 运行时探针需要真联网，不适合做单测）。
+   */
+  it('不得请求 npm 精简视图（逐包返回 406）', async () => {
+    const source = await readFile(
+      resolve(process.cwd(), 'src/services/omp/npm-market.ts'),
+      'utf8',
+    )
+    // 只看 accept 参数的取值（注释里提到这个字符串是允许的，
+    // 那是解释「为什么不用它」的说明）
+    const accepts = [...source.matchAll(/accept:\s*'([^']+)'/g)].map((match) => match[1])
+    expect(accepts).not.toContain('application/vnd.npm.install-v1+json')
   })
 })

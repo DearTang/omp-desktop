@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { defineComponent, h } from 'vue'
+import { defineComponent, h, ref } from 'vue'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import ElementPlus from 'element-plus'
@@ -8,6 +8,7 @@ import PluginsPanel from '@/views/settings/components/PluginsPanel.vue'
 import { i18n } from '@/languages'
 import type { PluginCommandResult, PluginSecurityStatus, SkillSecurityState, SkillScanOutcome } from '@/api/omp/types'
 import type { SkillCatalogUserPatch } from '@/config/skillCatalog'
+import type { PluginUpdateItem } from '@/composables/usePluginUpdates'
 
 const commandMocks = vi.hoisted(() => ({
   listPlugins: vi.fn(),
@@ -23,9 +24,32 @@ const commandMocks = vi.hoisted(() => ({
   removePluginMarketplace: vi.fn(),
   scanPluginSkills: vi.fn(),
   setPluginEnabled: vi.fn(),
+  upgradePlugins: vi.fn(),
   confirmDialog: vi.fn(),
   toast: vi.fn(),
   notify: vi.fn(),
+}))
+
+/**
+ * 更新检查结论由 composable 单例持有，面板按它决定是否显示升级按钮。
+ * 这里把它 mock 成可控的 ref，用例直接塞入待更新项。
+ */
+const updateMocks = vi.hoisted(() => ({
+  outdated: { value: [] as PluginUpdateItem[] },
+  recheck: vi.fn(),
+}))
+
+vi.mock('@/composables/usePluginUpdates', () => ({
+  usePluginUpdates: () => ({
+    outdated: updateMocks.outdated,
+    visible: ref(false),
+    summaryLines: ref([]),
+    dismissed: ref(false),
+    ensureNotified: vi.fn(),
+    ignoreCurrentVersions: vi.fn(),
+    recheck: updateMocks.recheck,
+    refreshMarketplaces: vi.fn(),
+  }),
 }))
 
 vi.mock('@/api/omp/commands', async (importOriginal) => {
@@ -116,6 +140,8 @@ beforeEach(() => {
   setActivePinia(createPinia())
   localStorage.clear()
   for (const mock of Object.values(commandMocks)) mock.mockReset()
+  updateMocks.outdated.value = []
+  updateMocks.recheck.mockReset()
   commandMocks.listPlugins.mockResolvedValue({ npm: [], marketplace: [], error: '' })
   commandMocks.listPluginMarketplaces.mockResolvedValue([])
   commandMocks.listMarketplacePlugins.mockResolvedValue([])
@@ -133,6 +159,7 @@ beforeEach(() => {
   commandMocks.rollbackSkillRepair.mockResolvedValue(undefined)
   commandMocks.setPluginEnabled.mockResolvedValue({ ok: true })
   commandMocks.installPlugin.mockResolvedValue({ ok: true, command: '', output: '', exitCode: 0, error: '' })
+  commandMocks.upgradePlugins.mockResolvedValue({ ok: true, command: '', output: '', exitCode: 0, error: '' })
 })
 
 afterEach(() => {
@@ -824,5 +851,145 @@ describe('推荐插件（不进市场也能装）', () => {
     const messages = commandMocks.toast.mock.calls.map(([message]) => String(message))
     expect(messages.some((message) => message.includes('E404'))).toBe(true)
     expect(messages.some((message) => message === '命令退出码 1')).toBe(false)
+  })
+})
+
+describe('插件升级入口按需显示', () => {
+  function npmEntry(name: string, version: string) {
+    return {
+      name,
+      version,
+      path: `C:/plugins/node_modules/${name}`,
+      description: '',
+      enabled: true,
+      enabledFeatures: [],
+      availableFeatures: [],
+      extensionCount: 0,
+      skillCount: 0,
+      skillRoots: [],
+    }
+  }
+
+  function marketEntry(id: string, version: string) {
+    return {
+      id,
+      name: id.split('@')[0]!,
+      marketplace: id.split('@')[1]!,
+      scope: 'user',
+      version,
+      enabled: true,
+      shadowed: false,
+      installPath: `C:/plugins/cache/${id}`,
+    }
+  }
+
+  /** 该行里有没有「升级」按钮（按钮文案是「升级」，与「升级全部」区分） */
+  function hasUpgradeButton(row: Element): boolean {
+    return [...row.querySelectorAll('button')].some((button) => button.textContent?.trim() === '升级')
+  }
+
+  it('没有更新的插件不显示升级按钮', async () => {
+    commandMocks.listPlugins.mockResolvedValue({
+      npm: [npmEntry('pkg-a', '1.0.0')],
+      marketplace: [marketEntry('mkt-a@market', '2.0.0')],
+      error: '',
+    })
+    updateMocks.outdated.value = []
+
+    const wrapper = await mountPanel()
+    for (let i = 0; i < 6; i++) await flushPromises()
+
+    const rows = wrapper.findAll('.plugin-row')
+    expect(rows).toHaveLength(2)
+    for (const row of rows) {
+      expect(hasUpgradeButton(row.element)).toBe(false)
+    }
+    // 底部「升级全部」同样没有可升项，不该可点
+    const upgradeAll = wrapper
+      .findAllComponents({ name: 'MyButton' })
+      .find((button) => button.text().includes('升级全部'))!
+    expect(upgradeAll.props('disabled')).toBe(true)
+  })
+
+  it('有更新的插件显示升级按钮与最新版本号', async () => {
+    commandMocks.listPlugins.mockResolvedValue({
+      npm: [npmEntry('pkg-a', '1.0.0')],
+      marketplace: [marketEntry('mkt-a@market', '2.0.0')],
+      error: '',
+    })
+    updateMocks.outdated.value = [
+      { id: 'pkg-a', name: 'pkg-a', current: '1.0.0', latest: '1.3.0', source: 'npm' },
+      { id: 'mkt-a@market', name: 'mkt-a', current: '2.0.0', latest: '2.4.0', source: 'market' },
+    ]
+
+    const wrapper = await mountPanel()
+    for (let i = 0; i < 6; i++) await flushPromises()
+
+    const rows = wrapper.findAll('.plugin-row')
+    expect(rows).toHaveLength(2)
+    for (const row of rows) {
+      expect(hasUpgradeButton(row.element)).toBe(true)
+    }
+    // 最新版本号与当前版本号同时可见
+    expect(rows[0]!.text()).toContain('1.3.0')
+    expect(rows[1]!.text()).toContain('2.4.0')
+
+    const upgradeAll = wrapper
+      .findAllComponents({ name: 'MyButton' })
+      .find((button) => button.text().includes('升级全部'))!
+    expect(upgradeAll.props('disabled')).toBe(false)
+  })
+
+  it('npm 插件点升级按包名走 omp plugin upgrade', async () => {
+    commandMocks.listPlugins.mockResolvedValue({
+      npm: [npmEntry('pkg-a', '1.0.0')],
+      marketplace: [],
+      error: '',
+    })
+    updateMocks.outdated.value = [
+      { id: 'pkg-a', name: 'pkg-a', current: '1.0.0', latest: '1.3.0', source: 'npm' },
+    ]
+
+    const wrapper = await mountPanel()
+    for (let i = 0; i < 6; i++) await flushPromises()
+
+    const upgrade = wrapper
+      .findAllComponents({ name: 'MyButton' })
+      .find((button) => button.text().trim() === '升级')!
+    upgrade.vm.$emit('click')
+    await flushPromises()
+
+    expect(commandMocks.upgradePlugins).toHaveBeenCalledWith('pkg-a', undefined)
+  })
+
+  /**
+   * 升级全部的调用口径：omp 的批量 upgrade **只覆盖市场插件**，npm 插件
+   * 必须逐个指定包名（实测不带名字时 npm 插件原地不动）。
+   */
+  it('升级全部：市场走无参命令，npm 逐个指定包名', async () => {
+    commandMocks.listPlugins.mockResolvedValue({
+      npm: [npmEntry('pkg-a', '1.0.0'), npmEntry('pkg-b', '2.0.0')],
+      marketplace: [marketEntry('mkt-a@market', '3.0.0')],
+      error: '',
+    })
+    updateMocks.outdated.value = [
+      { id: 'mkt-a@market', name: 'mkt-a', current: '3.0.0', latest: '3.1.0', source: 'market' },
+      { id: 'pkg-a', name: 'pkg-a', current: '1.0.0', latest: '1.3.0', source: 'npm' },
+      { id: 'pkg-b', name: 'pkg-b', current: '2.0.0', latest: '2.5.0', source: 'npm' },
+    ]
+
+    const wrapper = await mountPanel()
+    for (let i = 0; i < 6; i++) await flushPromises()
+
+    const upgradeAll = wrapper
+      .findAllComponents({ name: 'MyButton' })
+      .find((button) => button.text().includes('升级全部'))!
+    upgradeAll.vm.$emit('click')
+    for (let i = 0; i < 10; i++) await flushPromises()
+
+    const calls = commandMocks.upgradePlugins.mock.calls.map((args) => args[0])
+    expect(calls).toContain(undefined)
+    expect(calls).toContain('pkg-a')
+    expect(calls).toContain('pkg-b')
   })
 })

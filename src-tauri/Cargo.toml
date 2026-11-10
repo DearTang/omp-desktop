@@ -1,6 +1,6 @@
 [package]
 name = "ompdesktop"
-version = "1.85.1"
+version = "1.86.0"
 description = "OMP Desktop — oh-my-pi 编码代理桌面客户端（MyUI + Tauri v2）"
 edition = "2021"
 
@@ -37,6 +37,11 @@ tauri-plugin-log = "2"
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# 插件安检规则层（skill_security.rs）的词边界匹配：K1 的凭证取用、K2 的管道
+# 进 shell 都需要真正则，子串 contains 会把英文单词 confirm 误当 PowerShell
+# cmdlet、把 Markdown 表格竖线当管道符。regex 此前只是传递依赖（lock 里
+# 已有 1.13.1），这里提为直接依赖，不引入新的编译产物。
+regex = "1"
 # 托盘配额重置时间本地化显示（tray.rs）
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 serde_yaml = "0.9"
