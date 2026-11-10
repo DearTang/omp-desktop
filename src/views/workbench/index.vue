@@ -10,7 +10,7 @@ import { useLocale } from '@/composables/useLocale'
 import { MyButton, MyDialog, MyDropdown, MyIcon, MyPopover, MySelect, MyTooltip, confirmDialog, notify, toast } from '@/components/MyUI'
 import type { MyDropdownItem, SelectOption } from '@/components/MyUI'
 import ComposerTextarea from './components/ComposerTextarea.vue'
-import { openInApp, pickFolder, gitWorktreeCreate, setPlanPending } from '@/api/omp/commands'
+import { openInApp, pickFolder, gitWorktreeCreate, setPlanPending, setMcpSessionOverride } from '@/api/omp/commands'
 import { canInvokeCommands, isTauriRuntime, listenChannel } from '@/api/omp/bridge'
 import { requestUsageRefresh } from '@/services/omp/usage-refresh'
 import { REMOTE_SESSION_STARTED_EVENT } from '@/services/omp/remote-mirror'
@@ -45,7 +45,12 @@ import {
   type SessionFallbackKind,
 } from '@/services/omp/session-exit-reason'
 import { sessionSpawnModelArgs, usableRecordedModel } from '@/services/omp/session-start-args'
-import { discardSessionMcpOverrides, resolveSessionMcpAllowed, setSessionMcpAllowed } from '@/services/omp/session-mcp-overrides'
+import {
+  discardSessionMcpOverrides,
+  resolveSessionMcpAllowed,
+  sessionUnlistedMcpServers,
+  setSessionMcpAllowed,
+} from '@/services/omp/session-mcp-overrides'
 import { guardInjectionFor, ruleCountFor } from './components/guard-injection'
 import { loadWelcomeDraft, saveWelcomeDraft } from './components/welcome-draft'
 import { findPendingPlanId } from '@/services/omp/turn-stats'
@@ -1763,8 +1768,15 @@ const restartSessionForMemories = (): Promise<void> => restartSession('omp.sessi
  * 顺序很关键：`restartSession` 会因「正在跑回合 / 会话未就绪」**提前返回**，
  * 此时若已经写了覆盖表，开关翻了、进程还在跑旧集合，界面与引擎就长期不一致。
  * 所以那两个前置条件先在这里判一遍，判过再写表——判过之后重启必然真的执行。
+ *
+ * ## 全局停用（`enabled: false`）的服务器
+ *
+ * overlay 剔不掉它，也加不回来：`disabledExtensions` 只能减。要加载它必须先写
+ * 用户级 mcp.json 的 `enabledServers` 名单（实测 omp 18.18.6 认这个覆盖）。
+ * 这份名单**跨客户端可见**（CLI 也会看到），所以只在真的重启前才写，
+ * 写失败就整体回滚——不能出现「界面显示已开、引擎仍是停用」的静默不一致。
  */
-async function onToggleSessionMcp(name: string, allowed: boolean): Promise<void> {
+async function onToggleSessionMcp(name: string, allowed: boolean, unlisted = false): Promise<void> {
   const session = activeSession.value
   if (!session) return
   const sessionId = session.state.status.sessionId
@@ -1776,7 +1788,17 @@ async function onToggleSessionMcp(name: string, allowed: boolean): Promise<void>
     toast(t('omp.sessionMemoryRestartBusy'), { type: 'warning' })
     return
   }
-  setSessionMcpAllowed(sessionId, name, allowed)
+  // 这台服务器在 mcp.json 里是否 enabled:false：决定走「写名单解禁」还是纯 overlay 白名单
+  if (unlisted) {
+    try {
+      // 先落盘再写覆盖表：名单写失败时覆盖表还是干净的，回滚代价为零
+      await setMcpSessionOverride(name, allowed)
+    } catch (error) {
+      toast(error instanceof Error ? error.message : t('omp.capLoadFailed'), { type: 'error' })
+      return
+    }
+  }
+  setSessionMcpAllowed(sessionId, name, allowed, unlisted)
   const key = allowed ? 'omp.capMcpSessionEnabled' : 'omp.capMcpSessionBlocked'
   await restartSession(key, { mcp: name })
 }
@@ -2644,6 +2666,17 @@ function closeTask(taskId: string) {
     planLinkSwitching.delete(task.tabId)
     // MCP 会话级覆盖同批回收：会话已关，下次重开该会话应按默认集加载
     // （键是 sessionId，与 taskId 同值：resume 时 createSession 传的就是它）
+    //
+    // 临时解禁的服务器要连磁盘上的 enabledServers 名单一起清：那是用户级共享字段，
+    // 留着会让 CLI 等其他客户端也看到这些服务器被解禁（本方案的固有代价，
+    // 清理是唯一的补救）。本函数是同步的（UI 关闭流程），清理走 void + catch：
+    // 失败只提示，不阻断关闭——卡住会让覆盖表都回收不掉，那比残留名单更糟。
+    const unlisted = sessionUnlistedMcpServers(task.taskId)
+    for (const name of unlisted) {
+      void setMcpSessionOverride(name, false).catch((error) => {
+        toast(error instanceof Error ? error.message : t('omp.capLoadFailed'), { type: 'error' })
+      })
+    }
     discardSessionMcpOverrides(task.taskId)
     // 闸门记账同批回收：会话已关（overlay 随进程消失），留着会让下次同 tabId
     // 复用时误判「闸门已关」而跳过下发

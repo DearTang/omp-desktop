@@ -987,6 +987,20 @@ export function setMcpEnabled(name: string, enabled: boolean, cwd?: string): Pro
   return invokeCommand('set_mcp_enabled', { name, enabled, cwd: cwd || null })
 }
 
+/**
+ * 会话级 MCP 临时解禁：把全局停用（`enabled: false`）的服务器写进用户级
+ * `mcp.json` 的 `enabledServers` 名单，让本会话能加载它。
+ *
+ * 会话 overlay 的 `disabledExtensions` 只能把服务器从发现结果里剔掉，不能反过来
+ * 解禁 `enabled: false`；`enabledServers` 是引擎唯一认的覆盖通道（实测 omp 18.18.6）。
+ *
+ * 只对当前 `enabled: false` 的服务器有效，后端会校验并拒绝其他状态——已启用的
+ * 服务器本来就加载，写名单反而会在用户停用它之后变成"幽灵解禁"。
+ */
+export function setMcpSessionOverride(name: string, enabled: boolean): Promise<void> {
+  return invokeCommand('set_mcp_session_override', { name, enabled })
+}
+
 export function probeMcpServer(name: string, cwd?: string, timeoutMs = 6000): Promise<McpProbeResult> {
   return invokeCommand<McpProbeResult>('probe_mcp_server', { name, cwd: cwd || null, timeoutMs })
 }

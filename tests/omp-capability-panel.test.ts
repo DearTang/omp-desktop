@@ -258,10 +258,27 @@ describe('能力面板', () => {
 
     const switchInput = w.find('.session-row .el-switch')
     expect(switchInput.exists()).toBe(true)
-    // 关闭态 → 打开 = allowed true
+    // 关闭态 → 打开 = allowed true；第三参 unlisted=false（这台服务器全局是启用的）
     await switchInput.trigger('click')
     const events = w.emitted('toggle-session-mcp')
-    expect(events?.[0]).toEqual(['dbx', true])
+    expect(events?.[0]).toEqual(['dbx', true, false])
+  })
+
+  it('全局停用的服务器可开：开关不禁用，且抛 unlisted=true 让宿主办禁', async () => {
+    const mocked = vi.mocked(listCapabilities)
+    mocked.mockResolvedValueOnce({ mcpServers: [{ name: 'dbx', enabled: false }] } as never)
+    const w = mountPanel({})
+    await Promise.resolve()
+    await Promise.resolve()
+    await switchToAll(w)
+
+    const row = w.find('.session-row')
+    expect(row.exists()).toBe(true)
+    expect(row.text()).toContain('全局已停用')
+    // 开关必须可点：宿主能写 enabledServers 解禁它（overlay 只能减不能加）
+    expect(row.find('.el-switch').classes()).not.toContain('is-disabled')
+    await row.find('.el-switch').trigger('click')
+    expect(w.emitted('toggle-session-mcp')?.[0]).toEqual(['dbx', true, true])
   })
 
   it('没进本会话允许集的服务器不参与「配置了却没挂上」对账（假警报）', async () => {
@@ -292,20 +309,6 @@ describe('能力面板', () => {
     await Promise.resolve()
     await switchToAll(w)
     expect(w.findAll('.panel-warning')).toHaveLength(0)
-  })
-
-  it('全局未登记的服务器仍列出但开关禁用，并指路设置页', async () => {
-    const mocked = vi.mocked(listCapabilities)
-    mocked.mockResolvedValueOnce({ mcpServers: [{ name: 'dbx', enabled: false }] } as never)
-    const w = mountPanel({})
-    await Promise.resolve()
-    await Promise.resolve()
-    await switchToAll(w)
-
-    const row = w.find('.session-row')
-    expect(row.exists()).toBe(true)
-    expect(row.text()).toContain('未登记')
-    expect(row.find('.el-switch').classes()).toContain('is-disabled')
   })
 })
 

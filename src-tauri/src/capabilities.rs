@@ -1727,6 +1727,94 @@ pub async fn set_mcp_enabled(name: String, enabled: bool, cwd: Option<String>) -
         .map_err(|e| format!("MCP 操作任务失败：{e}"))?
 }
 
+/**
+ * 会话级 MCP 临时解禁：把服务器名写进/移出用户级 `mcp.json` 顶层 `enabledServers`。
+ *
+ * ## 为什么需要它
+ *
+ * 会话 overlay 的 `disabledExtensions` 只能**减**（把服务器从发现结果里剔掉），
+ * 不能把 `enabled: false` 变成启用——那个判定读用户级 mcp.json 的服务器节点，
+ * overlay 碰不到。实测 omp 18.18.6：顶层 `enabledServers` 名单可以覆盖同文件内
+ * 的 `enabled: false`（`loadAllMCPConfigs` 的 suppress 判定
+ * `h.enabled === false && !enabledServers.has(h.name)`）。
+ *
+ * ## 边界（写不进去的情况）
+ *
+ * 只对 `enabled: false` 的服务器生效：已正常启用的服务器本来就加载，写名单是
+ * 多余且会在用户手动停用它之后变成"幽灵解禁"（重启会话后名单仍让它复活）。
+ * 因此先校验服务器存在且当前 `enabled === false`，否则拒绝。
+ *
+ * ## 为什么只动用户级
+ *
+ * 项目级 mcp.json 定义同名服务器也能覆盖用户级 `enabled: false`，但那是用户的
+ * 工作区资产，往里插条目会污染仓库，还会引入"两份定义谁优先"的隐患。
+ *
+ * ## 残留风险
+ *
+ * `enabledServers` 是用户级共享字段：桌面端会话开着时，CLI 等客户端也会看到
+ * 这些服务器被解禁。清理由前端在会话 dispose 时调用 `enabled=false` 完成；
+ * 桌面端异常退出会残留，最坏情况是 CLI 多一个已解禁服务器，不会损坏配置。
+ * 名单按名增删而非整表替换，多个会话可同时持有不同解禁集。
+ */
+fn set_mcp_session_override_impl(name: String, enabled: bool) -> Result<(), String> {
+    let user_path = agent_dir()
+        .map(|dir| dir.join("mcp.json"))
+        .ok_or("找不到 omp 用户配置目录")?;
+    let mut root: JsonValue = fs::read_to_string(&user_path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_else(|| json!({ "mcpServers": {} }));
+    let servers = root
+        .get_mut("mcpServers")
+        .and_then(|value| value.as_object_mut())
+        .ok_or("mcp.json 结构异常")?;
+    let node = servers.get(&name).ok_or("未找到该 MCP 服务器")?;
+    // 只有全局停用的服务器才需要解禁；已启用的写名单会在用户停用它后变成幽灵解禁。
+    if node.get("enabled").and_then(|value| value.as_bool()) != Some(false) {
+        return Err("该服务器未处于全局停用状态，无需解禁".to_string());
+    }
+    let mut list: Vec<String> = root
+        .get("enabledServers")
+        .and_then(|value| value.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    list = apply_mcp_session_override(list, &name, enabled);
+    if list.is_empty() {
+        root.as_object_mut().map(|obj| obj.remove("enabledServers"));
+    } else {
+        root["enabledServers"] = JsonValue::Array(list.into_iter().map(JsonValue::String).collect());
+    }
+    write_mcp_file(&user_path, &root)
+}
+
+/**
+ * 在既有 `enabledServers` 名单上增删一个名字（纯函数，便于单测）。
+ *
+ * 按名增删而非整表替换：多个会话可同时持有不同解禁集，覆盖写会让前一个会话的
+ * 解禁项静默丢失。结果排序去重，文件内容稳定，diff 可读。
+ */
+fn apply_mcp_session_override(mut list: Vec<String>, name: &str, enabled: bool) -> Vec<String> {
+    list.retain(|item| item != name);
+    if enabled {
+        list.push(name.to_string());
+    }
+    list.sort();
+    list.dedup();
+    list
+}
+
+#[tauri::command]
+pub async fn set_mcp_session_override(name: String, enabled: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || set_mcp_session_override_impl(name, enabled))
+        .await
+        .map_err(|e| format!("MCP 操作任务失败：{e}"))?
+}
+
 /** MCP 传输方式：优先 `type`，否则按有无 url 推断 */
 fn mcp_transport(node: &JsonValue) -> String {
     node.get("type")
@@ -2873,6 +2961,99 @@ mod tests {
         assert_eq!(mcp_transport(&json!({ "url": "https://example.com/mcp" })), "http");
         // 显式 type 覆盖推断：带 url 但声明 sse 的服务器不该走 http 分支的默认假设
         assert_eq!(mcp_transport(&json!({ "type": "sse", "url": "https://example.com/sse" })), "sse");
+    }
+
+    /// 会话级解禁名单必须按名增删：覆盖写会让另一个会话的解禁项静默丢失。
+    ///
+    /// 现实场景：两个标签页各开一个临时解禁的服务器，A 关掉时若整表替换，
+    /// B 的解禁项随之消失，而界面毫无提示。
+    #[test]
+    fn mcp_session_override_list_adds_and_removes_by_name() {
+        let start = apply_mcp_session_override(Vec::new(), "dbx", true);
+        assert_eq!(start, vec!["dbx".to_string()]);
+
+        // 并集语义：加入第二个不影响第一个
+        let both = apply_mcp_session_override(start.clone(), "mem0", true);
+        assert_eq!(both, vec!["dbx".to_string(), "mem0".to_string()]);
+
+        // 按名移除：其余保留（这是覆盖写会踩坑的地方）
+        let after = apply_mcp_session_override(both.clone(), "dbx", false);
+        assert_eq!(after, vec!["mem0".to_string()]);
+
+        // 移除不存在的名字是无害空操作，不是错误
+        assert_eq!(apply_mcp_session_override(after.clone(), "ghost", false), after);
+
+        // 名单空 = 上层删除整个键；重复加入不产生重复项
+        let dup = apply_mcp_session_override(after.clone(), "mem0", true);
+        assert_eq!(dup, after, "重复加入不得产生重复项");
+        assert!(apply_mcp_session_override(dup, "mem0", false).is_empty());
+    }
+
+    /// 既有名单里可能混有重复或未排序条目（用户手改过）：归一化后再增删，
+    /// 否则写回的文件会把手改的形态原样保留，diff 噪声掩盖真实变更。
+    #[test]
+    fn mcp_session_override_list_normalizes_existing_entries() {
+        let messy = vec!["zeta".to_string(), "alpha".to_string(), "zeta".to_string()];
+        assert_eq!(
+            apply_mcp_session_override(messy, "beta", true),
+            vec!["alpha".to_string(), "beta".to_string(), "zeta".to_string()]
+        );
+    }
+
+    /// 完整写入路径：校验「只解禁 enabled:false」这条硬边界，且不动其他服务器定义。
+    ///
+    /// 纯函数测不到文件层：漏掉校验会让用户手动停用的服务器被名单悄悄复活，
+    /// 而用户根本没在桌面端点过它。
+    ///
+    /// 会改 USERPROFILE（进程级环境变量），默认忽略；单独跑：
+    /// `cargo test --lib mcp_session_override_writes_user_config -- --ignored --test-threads=1`
+    #[test]
+    #[ignore = "修改进程级 USERPROFILE，需单线程手动运行"]
+    fn mcp_session_override_writes_user_config() {
+        let home = std::env::temp_dir().join(format!("omp-mcp-unlist-{}", std::process::id()));
+        let agent = home.join(".omp").join("agent");
+        fs::create_dir_all(&agent).unwrap();
+        fs::write(
+            agent.join("mcp.json"),
+            serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "dbx": { "command": "dbx-mcp-server", "enabled": false },
+                    "mem0": { "command": "mem0.exe", "env": { "MEM0_API_KEY": "sk-secret" } },
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let previous = std::env::var_os("USERPROFILE");
+        std::env::set_var("USERPROFILE", &home);
+
+        // 解禁一个全局停用的服务器：名单里出现它，其他定义原样保留
+        set_mcp_session_override_impl("dbx".to_string(), true).unwrap();
+        let root: JsonValue =
+            serde_json::from_str(&fs::read_to_string(agent.join("mcp.json")).unwrap()).unwrap();
+        assert_eq!(root["enabledServers"], json!(["dbx"]));
+        // enabled:false 不被改写：用户的登记状态是持久事实，解禁只走名单
+        assert_eq!(root["mcpServers"]["dbx"]["enabled"], json!(false));
+        // 别的服务器（含密钥）一个字节都不能动
+        assert_eq!(root["mcpServers"]["mem0"]["env"]["MEM0_API_KEY"], json!("sk-secret"));
+
+        // 关掉时名单整键移除（空名单不落一个空数组）
+        set_mcp_session_override_impl("dbx".to_string(), false).unwrap();
+        let root: JsonValue =
+            serde_json::from_str(&fs::read_to_string(agent.join("mcp.json")).unwrap()).unwrap();
+        assert!(root.get("enabledServers").is_none(), "空名单应整键删除");
+
+        // 已启用的服务器拒绝写入：否则用户停用它后会被名单悄悄复活
+        let err = set_mcp_session_override_impl("mem0".to_string(), true).unwrap_err();
+        assert!(err.contains("无需解禁"), "应拒绝解禁已启用项：{err}");
+        // 服务器不存在同样拒绝，不能凭一个名字就往名单里塞
+        assert!(set_mcp_session_override_impl("ghost".to_string(), true).is_err());
+
+        match previous {
+            Some(value) => std::env::set_var("USERPROFILE", value),
+            None => std::env::remove_var("USERPROFILE"),
+        }
+        fs::remove_dir_all(home).ok();
     }
 
     /// 命令名被整体加引号会让 `cmd /C "node" "x.mjs"` 直接语法错误——这是探活

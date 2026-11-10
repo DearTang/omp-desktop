@@ -148,6 +148,8 @@ const WRITE_EXPLICIT: Record<string, true> = {
   'save_mcp_server': true,
   'delete_mcp_server': true,
   'set_mcp_enabled': true,
+  // 会话级 MCP 临时解禁：写用户级 mcp.json 的 enabledServers 名单（写盘）
+  'set_mcp_session_override': true,
   'save_skill': true,
   'delete_skill': true,
   'set_skill_enabled': true,

@@ -67,8 +67,9 @@ const emit = defineEmits<{
   'toggle-btw': []
   /** 工具卡上的文件路径：父组件打开 Git 面板并定位到该文件 */
   'open-file': [path: string]
-  /** 能力面板里翻转某 MCP 服务器的「本会话」开关；宿主写覆盖表并重启会话 */
-  'toggle-session-mcp': [name: string, allowed: boolean]
+  /** 能力面板里翻转某 MCP 服务器的「本会话」开关；宿主写覆盖表并重启会话。
+   *  第三参 `unlisted`：该服务器全局停用，宿主要先写 enabledServers 名单解禁 */
+  'toggle-session-mcp': [name: string, allowed: boolean, unlisted: boolean]
 }>()
 const { t } = useLocale()
 const projectsStore = useOmpProjectsStore()
@@ -1271,7 +1272,7 @@ watch(
             :messages="messages"
             :session-mcp-allowed="sessionMcpAllowed"
             :mcp-default-enabled="settings.mcpDefaultEnabled"
-            @toggle-session-mcp="(name: string, allowed: boolean) => emit('toggle-session-mcp', name, allowed)"
+            @toggle-session-mcp="(name: string, allowed: boolean, unlisted: boolean) => emit('toggle-session-mcp', name, allowed, unlisted)"
           />
         </template>
       </MyPopover>

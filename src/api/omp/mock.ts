@@ -1911,6 +1911,7 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
     case 'save_mcp_server':
     case 'delete_mcp_server':
     case 'set_mcp_enabled':
+    case 'set_mcp_session_override':
     case 'save_skill':
     case 'delete_skill':
     case 'set_skill_enabled':

@@ -17,6 +17,7 @@ import {
   resolveSessionMcpAllowed,
   resetSessionMcpOverrides,
   sessionMcpOverrides,
+  sessionUnlistedMcpServers,
   setSessionMcpAllowed,
 } from '@/services/omp/session-mcp-overrides'
 
@@ -73,5 +74,55 @@ describe('会话级 MCP 覆盖（白名单）', () => {
     // 回收不存在的键是幂等的
     discardSessionMcpOverrides('s1')
     expect(sessionMcpOverrides.value).toEqual({})
+  })
+})
+
+/**
+ * 临时解禁（`unlisted`）与「本会话临时打开」（`enabled`）必须分开记。
+ *
+ * 混在一个列表里的后果：会话关闭时无法判断哪些条目要清理磁盘上的
+ * `enabledServers` 名单——那是用户级共享字段，残留会让 CLI 也看到解禁。
+ */
+describe('会话级 MCP 临时解禁', () => {
+  it('解禁的服务器计入允许集（否则 overlay 会把它剔掉）', () => {
+    setSessionMcpAllowed('s1', 'codegraph', true, true)
+    expect(resolveSessionMcpAllowed('s1', [])).toEqual(['codegraph'])
+    expect(sessionUnlistedMcpServers('s1')).toEqual(['codegraph'])
+  })
+
+  it('解禁与临时打开分开记账：关闭时的清理范围只含前者', () => {
+    setSessionMcpAllowed('s1', 'dbx', true)
+    setSessionMcpAllowed('s1', 'codegraph', true, true)
+    const entry = sessionMcpOverrides.value['s1']
+    expect(entry.enabled).toEqual(['dbx'])
+    expect(entry.unlisted).toEqual(['codegraph'])
+    // 只清理解禁项；纯 overlay 打开的不碰磁盘
+    expect(sessionUnlistedMcpServers('s1')).toEqual(['codegraph'])
+  })
+
+  it('关闭解禁项后从 unlisted 消失，不进 disabled（它本就没被全局加载）', () => {
+    setSessionMcpAllowed('s1', 'codegraph', true, true)
+    setSessionMcpAllowed('s1', 'codegraph', false, true)
+    expect(sessionUnlistedMcpServers('s1')).toEqual([])
+    expect(resolveSessionMcpAllowed('s1', [])).toEqual([])
+  })
+
+  it('同一个名字在解禁与打开之间切换不会同时留在两个列表', () => {
+    setSessionMcpAllowed('s1', 'codegraph', true, true)
+    setSessionMcpAllowed('s1', 'codegraph', true, false)
+    const entry = sessionMcpOverrides.value['s1']
+    expect(entry.unlisted).toEqual([])
+    expect(entry.enabled).toEqual(['codegraph'])
+  })
+
+  it('临时关闭优先于解禁（减法仍然生效）', () => {
+    setSessionMcpAllowed('s1', 'codegraph', true, true)
+    setSessionMcpAllowed('s1', 'codegraph', false)
+    expect(resolveSessionMcpAllowed('s1', [])).toEqual([])
+    expect(sessionUnlistedMcpServers('s1')).toEqual([])
+  })
+
+  it('不存在的会话返回空解禁清单', () => {
+    expect(sessionUnlistedMcpServers('ghost')).toEqual([])
   })
 })

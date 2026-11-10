@@ -334,6 +334,7 @@ pub fn run() {
                 capabilities::save_mcp_server,
                 capabilities::delete_mcp_server,
                 capabilities::set_mcp_enabled,
+                capabilities::set_mcp_session_override,
                 capabilities::probe_mcp_server,
                 capabilities::save_skill,
                 capabilities::delete_skill,

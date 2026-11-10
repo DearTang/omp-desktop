@@ -54,8 +54,13 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  /** 翻转某服务器的本会话开关；宿主负责写覆盖表并重启会话 */
-  'toggle-session-mcp': [name: string, allowed: boolean]
+  /**
+   * 翻转某服务器的本会话开关；宿主负责写覆盖表并重启会话。
+   *
+   * `unlisted=true` 表示这台服务器在 mcp.json 里是 `enabled: false`，宿主要先写
+   * 用户级 `enabledServers` 名单解禁它，否则 overlay 剔不掉也加不回来。
+   */
+  'toggle-session-mcp': [name: string, allowed: boolean, unlisted: boolean]
 }>()
 
 const { t } = useLocale()
@@ -175,9 +180,9 @@ const configuredMcpNames = ref<string[] | null>(null)
  * 会话级开关要看到它们：用户的典型场景正是「dbx 在 mcp.json 里是 enabled:false，
  * 测试时想在本会话临时打开」——只列 enabled 的话这条根本不出现。
  *
- * 但 `disabledExtensions` 只能**减**（把服务器从发现结果里剔掉），不能把
- * `enabled: false` 变成启用（那个判定读用户级 mcp.json 的 `enabledServers`
- * 白名单，overlay 碰不到）。所以全局停用的行要置灰并指路设置页。
+ * 这些行**可开**（不再是置灰指路）：宿主会先写用户级 mcp.json 的 `enabledServers`
+ * 名单解禁它，再重启会话。`disabledExtensions` 只能把服务器从发现结果里剔掉，
+ * 不能反过来启用全局停用项；`enabledServers` 是引擎唯一认的覆盖通道。
  */
 const mcpEntries = ref<{ name: string; enabled: boolean }[] | null>(null)
 
@@ -252,10 +257,11 @@ const mcpWarning = computed<'none' | 'partial' | null>(() => {
 /* ---------- 会话级启停 ---------- */
 
 /**
- * 本会话启停段要列的服务器 = 配置里的全部条目（含全局停用的，置灰并指路设置页）。
+ * 本会话启停段要列的服务器 = 配置里的全部条目（含全局停用的）。
  *
- * `disabledExtensions` 只能把服务器从发现结果里剔掉，不能反过来启用全局已停用项；
- * 把那些行隐藏起来反而让人以为「这台服务器不存在」，所以列出来但禁用开关。
+ * 全局停用的行**可开**：宿主会先写用户级 `enabledServers` 名单解禁它，再重启会话
+ * （实测 omp 18.18.6 认这个覆盖，`disabledExtensions` 只能减不能加）。
+ * 代价是这份名单跨客户端可见，所以只在用户显式打开时才写，关闭时移除。
  */
 const sessionToggleable = computed(() =>
   [...(mcpEntries.value ?? [])].sort((a, b) => a.name.localeCompare(b.name)),
@@ -266,9 +272,14 @@ function isSessionAllowed(name: string): boolean {
   return (props.sessionMcpAllowed ?? []).includes(name)
 }
 
-/** 未加载时的口径：白名单常开 / 本会话临时关的 / 全局未登记无法按会话开 */
+/**
+ * 未加载时的口径：白名单常开 / 本会话临时关的 / 全局停用（打开=临时解禁）。
+ *
+ * 「全局停用」不再是「做不到」：提示文案从「需在设置页启用」改成说明打开的效果，
+ * 否则用户看到置灰开关会以为这台服务器在这里永远用不了。
+ */
 function sessionOffHint(name: string, globallyEnabled: boolean): string {
-  if (!globallyEnabled) return t('omp.capMcpGlobalOffHint')
+  if (!globallyEnabled) return t('omp.capMcpGlobalOffSessionHint')
   return (props.mcpDefaultEnabled ?? []).includes(name)
     ? t('omp.capMcpSessionBlockedHint')
     : t('omp.capMcpDefaultBlockedHint')
@@ -364,25 +375,25 @@ const hasExt = computed(() => props.statuses.length > 0 || props.widgets.length 
       <p v-else class="panel-hint">{{ t('omp.capPanelMcpNone') }}</p>
 
       <!-- 本会话启停：omp 没有运行期增删 MCP 的通道，改的是本会话 --config overlay 的
-           disabledExtensions（全部已登记服务器 − 本会话允许集）—— 只影响这一个进程，
-           全局 mcp.json 不动。代价是必须重启会话才加载，开关点了由宿主重启（历史保留）。
+           disabledExtensions（全部已登记服务器 − 本会话允许集）—— 只影响这一个进程。
+           代价是必须重启会话才加载，开关点了由宿主重启（历史保留）。
            默认一个都不加载：白名单或本会话临时打开才加载。
-           全局未登记的服务器这里置灰：overlay 只能减不能加（登记由 mcp.json 的
-           enabled 决定），指路设置页。 -->
+           全局停用（enabled: false）的行同样可开：宿主会先写用户级 mcp.json 的
+           enabledServers 名单解禁它（overlay 只能减不能加，这是引擎唯一认的通道），
+           关闭时移除。那份名单跨客户端可见，是这条路线的固有代价。 -->
       <div v-if="sessionToggleable.length" class="mcp-session-block">
         <p class="panel-hint">{{ t('omp.capMcpSessionHint') }}</p>
         <ul class="entry-list">
           <li v-for="entry in sessionToggleable" :key="`session-${entry.name}`" class="entry-item session-row">
             <span class="entry-name" :title="entry.name">{{ entry.name }}</span>
-            <span v-if="!isSessionAllowed(entry.name) || !entry.enabled" class="entry-meta session-hint">
+            <span v-if="!isSessionAllowed(entry.name)" class="entry-meta session-hint">
               {{ sessionOffHint(entry.name, entry.enabled) }}
             </span>
             <el-switch
               :model-value="isSessionAllowed(entry.name)"
               size="small"
-              :disabled="!entry.enabled"
               :aria-label="t('omp.capMcpSessionToggle', { name: entry.name })"
-              @change="(value: string | number | boolean) => emit('toggle-session-mcp', entry.name, Boolean(value))"
+              @change="(value: string | number | boolean) => emit('toggle-session-mcp', entry.name, Boolean(value), !entry.enabled)"
             />
           </li>
         </ul>
