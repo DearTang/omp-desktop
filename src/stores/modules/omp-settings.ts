@@ -28,6 +28,15 @@ export const DEFAULT_LOG_RETENTION_DAYS = 7
 export const LOG_RETENTION_CHOICES = [1, 3, 7, 14, 30, 90] as const
 
 /**
+ * `mcpDefaultEnabled` → `mcpExcludedFromDefault` 迁移是否已做过的标记。
+ *
+ * 两个字段名不同、语义相反（见 store state 里的说明），旧数据不能沿用。标记放在
+ * 独立键而不是复用 settings 主键：迁移本身要改主键的内容，用主键当标记会把自己
+ * 的写入当成「已迁移」。
+ */
+export const MCP_LEGACY_MIGRATED_KEY = 'ompdesktop-mcp-legacy-migrated'
+
+/**
  * 全量思考等级表（兜底用）。顺序对齐 omp 的等级表：
  * `["minimal","low","medium","high","xhigh","max"]` + `off`（关闭思考，在 omp 侧走
  * 独立的 disableReasoning 开关而不是 effort 取值）。`auto` 也在此列（交给 omp 决定）。
@@ -156,6 +165,11 @@ export function serializeSettingsForPersist(state: unknown): string {
     // 只在**顶层**（this === state）剥：replacer 会走每一层对象的每个键，
     // 嵌套数据里恰好叫这两个名字的键会被连带误删。
     if (this === state && (key === 'approvalMode' || key === 'approvalModeByProject')) return undefined
+    // 同理：`mcpDefaultEnabled` 已改名 `mcpExcludedFromDefault` 且语义反转
+    // （旧 = 要加载的白名单，新 = 从默认集排除）。旧键被 pinia 合并回 state 后
+    // 不会有人读，但会随每次序列化回写，永久留在盘上。真正的清理在
+    // dropLegacyMcpDefaultEnabled（启动时删盘），这里只保证不再回写。
+    if (this === state && key === 'mcpDefaultEnabled') return undefined
     return value
   })
 }
@@ -234,19 +248,27 @@ export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
     /** 禁用记忆工具（会话启动映射为 --tools 白名单） */
     memoryToolsDisabled: false,
     /**
-     * 「新会话默认加载」的 MCP 服务器名（白名单，默认空 = 一个都不加载）。
+     * 新会话**不**默认加载的 MCP 服务器名（排除清单，默认空 = 跟随全局全部加载）。
      *
-     * 会话启动时 Rust 反算成 overlay `disabledExtensions`：写入「全部已登记服务器
-     * − 本会话允许集」的 `mcp:<name>` 条目，omp 在发现阶段直接跳过——不 spawn
-     * 进程、不挂工具、不占 token，且**不改**全局 `mcp.json`。
+     * 默认加载集 = mcp.json 里全局已启用的服务器（`enabled` 不为 false）减去这份
+     * 名单，与 omp CLI 自身行为对齐。会话启动时 Rust 反算成 overlay 的
+     * `disabledExtensions`：写入「默认集 − 本会话允许集」的 `mcp:<name>` 条目，
+     * omp 在发现阶段直接跳过——不 spawn 进程、不挂工具、不占 token，且**不改**
+     * 全局 `mcp.json`。
      *
      * 与 MCP 面板里那个 enabled 开关的分工：
-     * - enabled（写 `mcp.json`）= 服务器**已登记**（可用），不代表任何会话会加载它；
-     * - 这个列表 = 桌面端会话的**默认加载白名单**，其余的在能力面板里按会话临时打开。
+     * - enabled（写 `mcp.json`）= 这台服务器**参与**默认集（全局登记且启用）；
+     * - 这份名单 = 从默认集里剔除谁（桌面端偏好，不动磁盘）；
+     * - 全局停用（`enabled: false`）的服务器不在默认集里，但可在会话能力面板
+     *   临时打开（那条路径会写 mcp.json 的 `enabledServers`，见 session-mcp-overrides）。
      *
-     * 默认空 = 新会话一个 MCP 都不启动（临时打开的会话关闭后即回此默认）。
+     * 默认空 = 新会话加载全部全局已启用的服务器。
+     *
+     * 迁移：此字段原名 `mcpDefaultEnabled`，语义是反的（旧名单 = 要加载的白名单，
+     * 默认空 = 一个都不加载）。旧数据直接清空——它表达的「要加载」在新语义下已由
+     * 默认集覆盖，留着会让老用户勾过的服务器反过来被排除。见下方 migrate 注释。
      */
-    mcpDefaultEnabled: [] as string[],
+    mcpExcludedFromDefault: [] as string[],
     /**
      * 会话超时自动退出：空闲超过设定时长自动释放会话进程（记录保留）。
      *
@@ -492,6 +514,32 @@ export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
     },
   },
   actions: {
+    /**
+     * 清理 `mcpDefaultEnabled` 旧键（一次性，幂等）。
+     *
+     * 该字段已改名为 `mcpExcludedFromDefault` 且**语义反转**：旧名单 = 要加载的
+     * 白名单（默认空 = 一个都不加载），新名单 = 从默认集里排除（默认空 = 全部加载）。
+     * 直接沿用旧数据会让老用户勾过的服务器反过来被排除——那些名字正是他们想加载的。
+     *
+     * 只删这一个键：localStorage 里还有一大堆无关设置，整条 removeItem 会把它们
+     * 一并丢掉。删完置标记，避免每次启动都读一遍盘。
+     */
+    dropLegacyMcpDefaultEnabled() {
+      try {
+        if (localStorage.getItem(MCP_LEGACY_MIGRATED_KEY)) return
+        const raw = localStorage.getItem('ompdesktop-settings')
+        if (raw) {
+          const parsed = JSON.parse(raw) as Record<string, unknown>
+          if (parsed && 'mcpDefaultEnabled' in parsed) {
+            delete parsed.mcpDefaultEnabled
+            localStorage.setItem('ompdesktop-settings', JSON.stringify(parsed))
+          }
+        }
+        localStorage.setItem(MCP_LEGACY_MIGRATED_KEY, '1')
+      } catch {
+        // 无存储环境或 JSON 损坏：不影响使用，下次启动再试
+      }
+    },
     setActiveWorkspace(path: string) {
       const trimmed = path.trim()
       if (!trimmed) return

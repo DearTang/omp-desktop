@@ -1,5 +1,6 @@
 import { createApp } from 'vue'
 import App from './App.vue'
+import { useOmpSettingsStore } from './stores/modules/omp-settings'
 
 // Element Plus 组件/样式由 Vite resolver 按需注入；MyUI 覆盖层保持在其后。
 // myui/styles：组件库自身样式（.my-icon / .my-result-state 等）——npm 化后必须显式引入，
@@ -71,6 +72,11 @@ app.config.errorHandler = (err, _instance, info) => {
 
 // Pinia 必须先于 Router 安装：路由守卫首次导航时会读取 auth/keepAlive store。
 app.use(pinia).use(directives).use(I18n).use(router).mount('#app')
+
+// 旧 `mcpDefaultEnabled` 键一次性清理（字段已改名且语义反转，见 store 里的说明）。
+// 放在 mount 之后：此刻 store 已注水，旧键即使被读进 state 也已无害（新代码只读新键），
+// 删盘只是避免它永久留在 localStorage 里。
+useOmpSettingsStore().dropLegacyMcpDefaultEnabled()
 
 logInfo('app', '前端已挂载', { href: window.location.href })
 

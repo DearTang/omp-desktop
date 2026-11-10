@@ -21,6 +21,7 @@ import { resolveSessionMcpAllowed } from '@/services/omp/session-mcp-overrides'
 import { computeContextFill, CONTEXT_ALERT_PERCENT } from '@/services/omp/context-fill'
 import { formatRelativeTime, formatTokenCount } from '@/utils/format'
 import { useNow } from '@/composables/useNow'
+import { useMcpDefaultSet } from '@/composables/useMcpDefaultSet'
 import { useSticky } from '@/composables/useSticky'
 import { useViewActive } from '@/composables/useViewActive'
 import { averageTokensPerSecond, computeTurnSummaries, findPendingPlanId, formatDurationLong, sumTurnDuration, type TurnSummary } from '@/services/omp/turn-stats'
@@ -74,16 +75,19 @@ const emit = defineEmits<{
 const { t } = useLocale()
 const projectsStore = useOmpProjectsStore()
 const settings = useOmpSettingsStore()
+/** 新会话的 MCP 默认加载集（全局启用 − 设置页排除）；与启动路径同源 */
+const mcpDefaultSet = useMcpDefaultSet()
 
 const extStatuses = computed(() => props.session.state.extStatuses)
 
 /**
- * 本会话允许加载的 MCP 服务器（白名单 ∪ 本会话打开 − 本会话关闭）。
+ * 本会话允许加载的 MCP 服务器（默认集 ∪ 本会话打开 − 本会话关闭）。
  *
  * 键是 sessionId：重启铸新 tabId 但延用同一个会话文件 id，覆盖表才能跨重启存活。
+ * 默认集 = 全局启用 − 设置页排除，与 createSession 启动时算的是同一份（同源 composable）。
  */
 const sessionMcpAllowed = computed(() =>
-  resolveSessionMcpAllowed(props.session.state.status.sessionId, settings.mcpDefaultEnabled),
+  resolveSessionMcpAllowed(props.session.state.status.sessionId, mcpDefaultSet.defaultSet.value),
 )
 /**
  * 「全部展开 / 全部折叠」的下压值：null = 各块自己说了算（默认）。
@@ -1271,7 +1275,7 @@ watch(
             :workspace="props.session.cwd"
             :messages="messages"
             :session-mcp-allowed="sessionMcpAllowed"
-            :mcp-default-enabled="settings.mcpDefaultEnabled"
+            :mcp-default-set="mcpDefaultSet.defaultSet.value"
             @toggle-session-mcp="(name: string, allowed: boolean, unlisted: boolean) => emit('toggle-session-mcp', name, allowed, unlisted)"
           />
         </template>

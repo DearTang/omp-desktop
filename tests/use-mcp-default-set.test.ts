@@ -1,0 +1,146 @@
+/**
+ * MCP 默认加载集（useMcpDefaultSet）的契约。
+ *
+ * 它决定「新会话加载哪些 MCP 服务器」，算错的后果有两个方向：
+ * - 该加载的没加载——用户全局启用了 obsidian，每个新会话都要去能力面板手动打开；
+ * - 不该加载的加载了——chrome-devtools 单份实测 1.2 GB / 21 进程，还会和引擎内建
+ *   浏览器抢 profile。
+ *
+ * 最容易漂移的行为：
+ * - 排除名单是「减法」而非「加法」：字段语义在 v1.85.0 反转过（旧名单 = 要加载的
+ *   白名单），写成加法会让老用户排除的服务器反过来全被加载；
+ * - 拉取失败必须回落空集：静默加载一堆服务器比不加载危险；
+ * - 默认集按 workspace 算：项目级 mcp.json 的同名服务器以项目级为准。
+ */
+import { describe, expect, it, vi, beforeEach } from 'vitest'
+import { setActivePinia, createPinia } from 'pinia'
+import { useMcpDefaultSet, resetMcpDefaultSetCache } from '@/composables/useMcpDefaultSet'
+import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
+
+const listCapabilities = vi.fn()
+vi.mock('@/api/omp/commands', () => ({
+  listCapabilities: (...args: unknown[]) => listCapabilities(...args),
+}))
+
+beforeEach(() => {
+  setActivePinia(createPinia())
+  listCapabilities.mockReset()
+  // 缓存是模块级的（启动路径与能力面板共用一份），测试间必须清空，
+  // 否则上一个用例的 workspace 名单会漏到下一个用例里。
+  resetMcpDefaultSetCache()
+})
+
+describe('MCP 默认加载集', () => {
+  it('默认集 = 全局启用的服务器（一个都不排除时）', async () => {
+    listCapabilities.mockResolvedValue({
+      mcpServers: [
+        { name: 'obsidian', enabled: true },
+        { name: 'myshell', enabled: true },
+      ],
+    })
+    const { defaultSet, load, ready } = useMcpDefaultSet()
+    expect(ready.value).toBe(false)
+    await load()
+    expect(defaultSet.value).toEqual(['obsidian', 'myshell'])
+    expect(ready.value).toBe(true)
+  })
+
+  it('排除名单做减法：排掉的不进默认集，未排的保留', async () => {
+    listCapabilities.mockResolvedValue({
+      mcpServers: [
+        { name: 'obsidian', enabled: true },
+        { name: 'myshell', enabled: true },
+        { name: 'dbx', enabled: true },
+      ],
+    })
+    const settings = useOmpSettingsStore()
+    settings.mcpExcludedFromDefault = ['myshell']
+    const { defaultSet, load } = useMcpDefaultSet()
+    await load()
+    expect(defaultSet.value).toEqual(['obsidian', 'dbx'])
+  })
+
+  it('全局停用的服务器不进默认集（那是 enabled:false，不是排除）', async () => {
+    listCapabilities.mockResolvedValue({
+      mcpServers: [
+        { name: 'obsidian', enabled: true },
+        { name: 'codegraph', enabled: false },
+      ],
+    })
+    const { defaultSet, load } = useMcpDefaultSet()
+    await load()
+    expect(defaultSet.value).toEqual(['obsidian'])
+  })
+
+  it('排除名单对停用的服务器无效（它本来就不在集里，不应报错）', async () => {
+    listCapabilities.mockResolvedValue({
+      mcpServers: [{ name: 'codegraph', enabled: false }],
+    })
+    const settings = useOmpSettingsStore()
+    settings.mcpExcludedFromDefault = ['codegraph']
+    const { defaultSet, load } = useMcpDefaultSet()
+    await load()
+    expect(defaultSet.value).toEqual([])
+  })
+
+  it('拉取失败回落空集并记下原因（不静默加载一堆服务器）', async () => {
+    listCapabilities.mockRejectedValue(new Error('读盘失败'))
+    const { defaultSet, error, load, ready } = useMcpDefaultSet()
+    await load()
+    expect(defaultSet.value).toEqual([])
+    expect(error.value).toContain('读盘失败')
+    expect(ready.value).toBe(false)
+  })
+
+  it('重复 load 不重复打 IPC（启动路径与能力面板会各调一次）', async () => {
+    listCapabilities.mockResolvedValue({ mcpServers: [{ name: 'obsidian', enabled: true }] })
+    const { load } = useMcpDefaultSet()
+    await Promise.all([load(), load(), load()])
+    expect(listCapabilities).toHaveBeenCalledTimes(1)
+  })
+
+  it('load 带上工作区：项目级 mcp.json 的同名服务器要能纳入', async () => {
+    listCapabilities.mockResolvedValue({ mcpServers: [] })
+    const { load } = useMcpDefaultSet()
+    await load('F:/work/proj')
+    expect(listCapabilities).toHaveBeenCalledWith('F:/work/proj')
+  })
+
+  it('排除名单改动后默认集即时跟随（响应式）', async () => {
+    listCapabilities.mockResolvedValue({
+      mcpServers: [
+        { name: 'obsidian', enabled: true },
+        { name: 'myshell', enabled: true },
+      ],
+    })
+    const settings = useOmpSettingsStore()
+    const { defaultSet, load } = useMcpDefaultSet()
+    await load()
+    expect(defaultSet.value).toHaveLength(2)
+    settings.mcpExcludedFromDefault = ['obsidian']
+    expect(defaultSet.value).toEqual(['myshell'])
+  })
+
+  it('同一 workspace 只拉一次；换 workspace 才重拉（项目级配置不同）', async () => {
+    listCapabilities.mockResolvedValue({ mcpServers: [{ name: 'obsidian', enabled: true }] })
+    const { load } = useMcpDefaultSet()
+    await load('F:/a')
+    await load('F:/a')
+    expect(listCapabilities).toHaveBeenCalledTimes(1)
+    // 换工作区必须重拉：项目级 mcp.json 的同名服务器以项目级为准，
+    // 复用旧工作区的名单会把项目级专用服务器漏掉。
+    await load('F:/b')
+    expect(listCapabilities).toHaveBeenCalledTimes(2)
+    expect(listCapabilities).toHaveBeenLastCalledWith('F:/b')
+  })
+
+  it('模块级缓存跨实例共享：两个调用点不打两次 IPC', async () => {
+    listCapabilities.mockResolvedValue({ mcpServers: [{ name: 'obsidian', enabled: true }] })
+    const a = useMcpDefaultSet()
+    const b = useMcpDefaultSet()
+    await Promise.all([a.load(), b.load()])
+    expect(listCapabilities).toHaveBeenCalledTimes(1)
+    // 两实例读到的默认集一致
+    expect(a.defaultSet.value).toEqual(b.defaultSet.value)
+  })
+})

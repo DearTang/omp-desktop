@@ -205,16 +205,19 @@ async function toggle(entry: McpServerEntry, enabled: boolean) {
 }
 
 /**
- * 「新会话默认加载」白名单开关。
+ * 「新会话默认加载」开关（默认勾选 = 跟随全局，取消 = 从默认集排除）。
  *
- * 与上面的 enabled 开关分工明确：enabled 写 `mcp.json`，只是**登记**这台服务器
- * （CLI 与所有来源共用，且不代表任何会话会加载它）；这个白名单决定桌面端新会话
- * 默认加载谁——默认空 = 一个 MCP 都不启动，其余的在能力面板里按会话临时打开。
- * 它**不动磁盘**，改完只影响下一次启动的会话。
+ * 与上面的 enabled 开关分工明确：enabled 写 `mcp.json`，决定这台服务器是否**参与**
+ * 默认集（CLI 与所有来源共用）；这个开关只决定桌面端新会话要不要把它从默认集里剔掉。
+ *
+ * 默认集 = 全局已启用的服务器 − 这份排除名单，与 omp CLI 行为对齐。它**不动磁盘**，
+ * 改完只影响下一次启动的会话；被排除的服务器仍可在会话能力面板里临时打开。
+ *
+ * 全局停用（`enabled: false`）的行禁用此开关：它本来就不在默认集里，没有可排除的。
  */
 function setDefaultEnabled(entry: McpServerEntry, enabled: boolean) {
-  const rest = settings.mcpDefaultEnabled.filter((name) => name !== entry.name)
-  settings.mcpDefaultEnabled = enabled ? [...rest, entry.name] : rest
+  const rest = settings.mcpExcludedFromDefault.filter((name) => name !== entry.name)
+  settings.mcpExcludedFromDefault = enabled ? rest : [...rest, entry.name]
 }
 
 async function remove(entry: McpServerEntry) {
@@ -226,10 +229,10 @@ async function remove(entry: McpServerEntry) {
   if (!confirmed) return
   try {
     await deleteMcpServer(entry.name, settings.activeWorkspace || undefined)
-    // 默认加载白名单也要清：它落在 localStorage，服务器删了名字仍留着，
-    // 日后重建同名服务器会静默变成「新会话默认加载」，用户看不出原因。
-    if (settings.mcpDefaultEnabled.includes(entry.name)) {
-      settings.mcpDefaultEnabled = settings.mcpDefaultEnabled.filter((name) => name !== entry.name)
+    // 排除名单也要清：它落在 localStorage，服务器删了名字仍留着，
+    // 日后重建同名服务器会静默变成「新会话不默认加载」，用户看不出原因。
+    if (settings.mcpExcludedFromDefault.includes(entry.name)) {
+      settings.mcpExcludedFromDefault = settings.mcpExcludedFromDefault.filter((name) => name !== entry.name)
     }
     toast(t('omp.mcpRemoved'), { type: 'info' })
     await refresh()
@@ -293,12 +296,13 @@ async function probe(entry: McpServerEntry) {
           </div>
           <p class="cap-desc mono">{{ endpointLabel(entry) }}</p>
           <p v-if="isBrowserOverlap(entry)" class="cap-desc mcp-overlap-hint">{{ t('omp.mcpBrowserOverlapHint') }}</p>
-          <!-- 桌面端会话默认加载白名单：与上面的 enabled 开关不是一回事（那个写 mcp.json，
-               只是登记这台服务器，不代表会加载）。默认一个都不加载；勾选后新会话
-               自动加载它，未勾选的可在能力面板按会话临时打开。 -->
+          <!-- 桌面端「新会话默认加载」开关：默认勾选（跟随全局启用状态），取消勾选 =
+               从默认集里排除这台服务器（不动 mcp.json，被排除的仍可在会话能力面板
+               临时打开）。与上面的 enabled 开关不是一回事——那个写 mcp.json，决定
+               它是否参与默认集。 -->
           <label class="mcp-default-row" :class="{ muted: !entry.enabled }">
             <el-switch
-              :model-value="settings.mcpDefaultEnabled.includes(entry.name)"
+              :model-value="!settings.mcpExcludedFromDefault.includes(entry.name)"
               size="small"
               :disabled="!entry.enabled"
               :aria-label="t('omp.mcpDefaultLoadToggle', { name: entry.name })"

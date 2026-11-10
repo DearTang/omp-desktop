@@ -164,7 +164,7 @@ describe('MCP 面板：删除服务器', () => {
     mockList.mockResolvedValue({ mcpServers: [] } as never)
   })
 
-  it('删除后同时清掉默认加载白名单里的同名条目', async () => {
+  it('删除后同时清掉默认加载排除名单里的同名条目', async () => {
     mockList.mockReset()
     mockList.mockResolvedValue({
       mcpServers: [
@@ -192,7 +192,7 @@ describe('MCP 面板：删除服务器', () => {
     } as never)
     const wrapper = await mountPanel()
     const store = useOmpSettingsStore()
-    store.mcpDefaultEnabled = ['obsidian', 'keepme']
+    store.mcpExcludedFromDefault = ['obsidian', 'keepme']
 
     // 行容器是 .cap-row，删除按钮文案是 omp.remove（「移除」）
     const removeButton = wrapper
@@ -212,7 +212,7 @@ describe('MCP 面板：删除服务器', () => {
     confirm!.click()
     await flushPromises()
 
-    expect(store.mcpDefaultEnabled).toEqual(['keepme'])
+    expect(store.mcpExcludedFromDefault).toEqual(['keepme'])
     wrapper.unmount()
   })
 })

@@ -47,10 +47,10 @@ const props = defineProps<{
   workspace?: string
   /** 会话消息流：「已用」视图从这里扫实际调用过的技能与 MCP */
   messages: ChatMessage[]
-  /** 本会话允许加载的 MCP 服务器名（白名单 ∪ 本会话打开 − 本会话关闭，见 session-mcp-overrides） */
+  /** 本会话允许加载的 MCP 服务器名（默认集 ∪ 本会话打开 − 本会话关闭，见 session-mcp-overrides） */
   sessionMcpAllowed?: string[]
-  /** 桌面端设置的「新会话默认加载」白名单：用来区分「白名单常开」与「本会话临时打开」 */
-  mcpDefaultEnabled?: string[]
+  /** 新会话的 MCP 默认加载集（全局启用 − 设置页排除）：用来区分「默认加载」与「本会话临时打开」 */
+  mcpDefaultSet?: string[]
 }>()
 
 const emit = defineEmits<{
@@ -273,16 +273,18 @@ function isSessionAllowed(name: string): boolean {
 }
 
 /**
- * 未加载时的口径：白名单常开 / 本会话临时关的 / 全局停用（打开=临时解禁）。
+ * 未加载时的口径，三种：
+ * - 全局停用（`enabled: false`）：打开 = 本会话临时解禁；
+ * - 在默认集里却被本会话关掉：用户主动关的；
+ * - 不在默认集里（设置页排除了）：默认不加载。
  *
- * 「全局停用」不再是「做不到」：提示文案从「需在设置页启用」改成说明打开的效果，
- * 否则用户看到置灰开关会以为这台服务器在这里永远用不了。
+ * 「在默认集里」不再等同于「全局启用」——设置页可以把某个全局启用的服务器排除出
+ * 默认集，那种行要显示「已排除」，让用户知道去哪恢复。
  */
 function sessionOffHint(name: string, globallyEnabled: boolean): string {
   if (!globallyEnabled) return t('omp.capMcpGlobalOffSessionHint')
-  return (props.mcpDefaultEnabled ?? []).includes(name)
-    ? t('omp.capMcpSessionBlockedHint')
-    : t('omp.capMcpDefaultBlockedHint')
+  if ((props.mcpDefaultSet ?? []).includes(name)) return t('omp.capMcpSessionBlockedHint')
+  return t('omp.capMcpExcludedHint')
 }
 
 /* ---------- 扩展状态 ---------- */
@@ -375,12 +377,11 @@ const hasExt = computed(() => props.statuses.length > 0 || props.widgets.length 
       <p v-else class="panel-hint">{{ t('omp.capPanelMcpNone') }}</p>
 
       <!-- 本会话启停：omp 没有运行期增删 MCP 的通道，改的是本会话 --config overlay 的
-           disabledExtensions（全部已登记服务器 − 本会话允许集）—— 只影响这一个进程。
+           disabledExtensions（默认集 − 本会话允许集）—— 只影响这一个进程。
            代价是必须重启会话才加载，开关点了由宿主重启（历史保留）。
-           默认一个都不加载：白名单或本会话临时打开才加载。
-           全局停用（enabled: false）的行同样可开：宿主会先写用户级 mcp.json 的
-           enabledServers 名单解禁它（overlay 只能减不能加，这是引擎唯一认的通道），
-           关闭时移除。那份名单跨客户端可见，是这条路线的固有代价。 -->
+           默认集 = 全局已启用的服务器 − 设置页里排除的，与 omp CLI 对齐；
+           全局停用（enabled: false）的服务器不进默认集，但可在这里临时打开
+           （宿主先写用户级 mcp.json 的 enabledServers 名单解禁它，关闭时移除）。 -->
       <div v-if="sessionToggleable.length" class="mcp-session-block">
         <p class="panel-hint">{{ t('omp.capMcpSessionHint') }}</p>
         <ul class="entry-list">

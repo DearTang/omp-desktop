@@ -198,7 +198,7 @@ describe('能力面板', () => {
     expect(w.text()).toContain('ponytail: ⚡ FULL')
   })
 
-  it('本会话启停段列出全部登记服务器，未加载的给出「默认 / 本会话已关」两种口径', async () => {
+  it('本会话启停段列出全部登记服务器，未加载的给出「排除 / 本会话已关」两种口径', async () => {
     const mocked = vi.mocked(listCapabilities)
     mocked.mockResolvedValueOnce({
       mcpServers: [
@@ -215,11 +215,11 @@ describe('能力面板', () => {
         statuses: [],
         widgets: [],
         messages: [],
-        // 宿主下发的 sessionMcpAllowed 是最终解析结果（白名单 ∪ 打开 − 关闭），
+        // 宿主下发的 sessionMcpAllowed 是最终解析结果（默认集 ∪ 打开 − 关闭），
         // 面板不再自己合并——两处推导必然漂移。
-        // mem0 在白名单但不在允许集 = 本会话临时关的；dbx 两边都不在 = 默认不加载。
+        // mem0 在默认集但不在允许集 = 本会话临时关的；dbx 两边都不在 = 设置页排除了。
         sessionMcpAllowed: ['obsidian'],
-        mcpDefaultEnabled: ['obsidian', 'mem0'],
+        mcpDefaultSet: ['obsidian', 'mem0'],
       },
       global: { plugins: [ElementPlus, i18n] },
     })
@@ -231,8 +231,8 @@ describe('能力面板', () => {
     expect(rows.length, '全部登记的服务器都应有本会话开关').toBe(3)
     const text = rows.map((row) => row.text()).join(' | ')
     expect(text).toContain('obsidian')
-    // dbx 是默认不加载（不在白名单），mem0 是白名单常开但本会话关了：两种原因要能区分
-    expect(text).toContain('默认不加载')
+    // dbx 是设置页排除的，mem0 在默认集但本会话关了：两种原因要能区分
+    expect(text).toContain('设置页已排除')
     expect(text).toContain('本会话已关')
   })
 
@@ -301,7 +301,7 @@ describe('能力面板', () => {
         widgets: [],
         messages: [],
         sessionMcpAllowed: ['obsidian'],
-        mcpDefaultEnabled: ['obsidian'],
+        mcpDefaultSet: ['obsidian'],
       },
       global: { plugins: [ElementPlus, i18n] },
     })

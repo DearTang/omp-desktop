@@ -45,6 +45,7 @@ import {
   type SessionFallbackKind,
 } from '@/services/omp/session-exit-reason'
 import { sessionSpawnModelArgs, usableRecordedModel } from '@/services/omp/session-start-args'
+import { useMcpDefaultSet } from '@/composables/useMcpDefaultSet'
 import {
   discardSessionMcpOverrides,
   resolveSessionMcpAllowed,
@@ -142,6 +143,8 @@ const memoryLabel = computed(() => t('omp.sessionMemoryInjectLabel'))
 const guardLabel = computed(() => t('omp.sessionGuardInjectLabel'))
 const settings = useOmpSettingsStore()
 const health = useOmpHealth()
+/** 新会话的 MCP 默认加载集（全局启用 − 设置页排除）；createSession 与能力面板共用 */
+const mcpDefaultSet = useMcpDefaultSet()
 /** 会话失败的环境故障引导框只自动弹一次（每次应用生命周期），之后仅 toast 原因 */
 let envGuideShown = false
 const tasksStore = useOmpTasksStore()
@@ -1525,6 +1528,15 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
     if (injectLimit) {
       toast(t('omp.sessionInjectTooLong', { total: formatNumber(injectLimit.total), limit: formatNumber(injectLimit.limit) }), { type: 'warning' })
     }
+    // 本会话允许加载的 MCP 集：默认集（全局启用 − 设置页排除）∪ 本会话打开
+    // − 本会话关闭。键是待恢复的 sessionId；全新会话还没有 id，只带默认集。
+    //
+    // 默认集要 await：它读一次 mcp.json（含项目级），拿不到时回落空集
+    // （一个都不加载）——静默拉起一堆服务器比不加载危险，见 useMcpDefaultSet。
+    await mcpDefaultSet.load(options.workspace)
+    if (mcpDefaultSet.error.value) {
+      toast(t('omp.mcpDefaultSetFailed'), { type: 'warning' })
+    }
     await session.start({
       cwd: options.workspace,
       resume: options.resumeId,
@@ -1532,9 +1544,7 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
       model: spawnModel.model,
       thinking: spawnModel.thinking,
       excludedTools: settings.disabledTools,
-      // 本会话允许加载的 MCP 集：白名单 ∪ 本会话打开 − 本会话关闭（键是待恢复的
-      // sessionId）。全新会话还没有 id，此时只带白名单——默认一个都不加载。
-      mcpAllowed: resolveSessionMcpAllowed(options.resumeId ?? '', settings.mcpDefaultEnabled),
+      mcpAllowed: resolveSessionMcpAllowed(options.resumeId ?? '', mcpDefaultSet.defaultSet.value),
       appendSystemPrompt: injectText,
       // 护栏允许列表：非空时 Rust 把护栏扩展挂进这个进程，越界写入会被真拦下
       guardPaths: guardSpawnArg(options.taskId, options.workspace),
