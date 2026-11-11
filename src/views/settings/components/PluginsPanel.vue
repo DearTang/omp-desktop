@@ -1402,61 +1402,25 @@ async function upgradePlugin(name?: string, scope?: PluginScope): Promise<void> 
 }
 
 /**
- * 升级全部待更新插件。
- *
- * 两类插件的升级方式不同，不能合成一条命令：
- * - 市场插件：`omp plugin upgrade`（不带名字）一条搞定，实测覆盖全部市场插件；
- * - npm 插件：omp 的批量升级**不覆盖 npm**（实测 npm 插件原地不动），
- *   必须逐个 `omp plugin upgrade <包名>`。
- *
- * npm 部分逐个跑，但**整批只包一层进度弹窗**：逐项各包一层会让 `runOpStep`
- * 反复重建 `opProgress`、重置 ticker 与 `startedAt`，进度条每换一个包就归零，
- * 用户看到的是连续闪断而不是「正在升级」。target 显示 `共 N 项`，单项失败
- * 由结尾的一条 toast 汇总报出。
+ * 升级全部待更新插件：与左下角卡片的「更新」共用 `usePluginUpdates.upgradeAll()`
+ * 同一条路径（命令分派、升级后重查、后台重扫都在那里），这里只负责进度弹窗
+ * 与结果反馈——两处各写一遍升级循环会让口径漂移。
  */
 async function upgradeAllPlugins(): Promise<void> {
-  const marketItems = updates.outdated.value.filter((item) => item.source === 'market')
-  const npmItems = updates.outdated.value.filter((item) => item.source === 'npm')
-  if (marketItems.length === 0 && npmItems.length === 0) return
-
+  if (!hasAnyUpdate.value) return
   busy.value = t('omp.pluginUpgrading')
   try {
-    let marketFailed = false
-    if (marketItems.length > 0) {
-      const result = await runOpStep(t('omp.pluginUpgradeProgressTitle'), t('common.all'), () =>
-        upgradePlugins(),
-      )
-      if (!result.ok) {
-        marketFailed = true
-        failCommand(t('omp.pluginUpgrade'), result)
-      }
-    }
-
-    const failed: string[] = []
-    if (npmItems.length > 0) {
-      await runOpStep(
-        t('omp.pluginUpgradeProgressTitle'),
-        t('omp.pluginUpgradeBatchCount', { count: npmItems.length }),
-        async () => {
-          for (const item of npmItems) {
-            const result = await upgradePlugins(item.id)
-            if (!result.ok) failed.push(item.name)
-          }
-        },
-      )
-    }
+    const { failed, reason } = await runOpStep(
+      t('omp.pluginUpgradeProgressTitle'),
+      t('omp.pluginUpgradeBatchCount', { count: updates.outdated.value.length }),
+      () => updates.upgradeAll(settings.resolvedModel),
+    )
     if (failed.length > 0) {
-      toast(t('omp.pluginUpgradeFailedSome', { names: failed.join('、') }), { type: 'error' })
-    } else if (!marketFailed) {
-      // 市场侧失败已经由 failCommand 报过原因，这里只报「全部成功」
+      toast(t('omp.pluginUpgradeFailedSome', { names: failed.join('、'), reason: reason ? `（原因：${reason}）` : '' }), { type: 'error' })
+    } else {
       toast(t('omp.pluginUpgradeDone'), { type: 'success' })
     }
-
     await refreshAll()
-    // 扫描放后台静默跑：升级完就放开界面，进度挂在 tab 栏，隔离/失败仍会通知
-    void scanAllPending(true).catch((error: unknown) => {
-      toast(messageOf(error), { type: 'error' })
-    })
   } catch (error) {
     toast(messageOf(error), { type: 'error' })
   } finally {

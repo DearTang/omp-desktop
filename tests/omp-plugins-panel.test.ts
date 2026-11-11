@@ -37,6 +37,7 @@ const commandMocks = vi.hoisted(() => ({
 const updateMocks = vi.hoisted(() => ({
   outdated: { value: [] as PluginUpdateItem[] },
   recheck: vi.fn(),
+  upgradeAll: vi.fn(),
 }))
 
 vi.mock('@/composables/usePluginUpdates', () => ({
@@ -45,10 +46,12 @@ vi.mock('@/composables/usePluginUpdates', () => ({
     visible: ref(false),
     summaryLines: ref([]),
     dismissed: ref(false),
+    upgrading: ref(false),
     ensureNotified: vi.fn(),
     ignoreCurrentVersions: vi.fn(),
     recheck: updateMocks.recheck,
     refreshMarketplaces: vi.fn(),
+    upgradeAll: updateMocks.upgradeAll,
   }),
 }))
 
@@ -963,10 +966,10 @@ describe('插件升级入口按需显示', () => {
   })
 
   /**
-   * 升级全部的调用口径：omp 的批量 upgrade **只覆盖市场插件**，npm 插件
-   * 必须逐个指定包名（实测不带名字时 npm 插件原地不动）。
+   * 升级全部委托给共享单例：命令分派（市场一条 / npm 逐个）在
+   * `usePluginUpdates.upgradeAll()` 里，面板只负责进度弹窗与结果反馈。
    */
-  it('升级全部：市场走无参命令，npm 逐个指定包名', async () => {
+  it('升级全部委托给共享单例，不再自己拼升级命令', async () => {
     commandMocks.listPlugins.mockResolvedValue({
       npm: [npmEntry('pkg-a', '1.0.0'), npmEntry('pkg-b', '2.0.0')],
       marketplace: [marketEntry('mkt-a@market', '3.0.0')],
@@ -977,6 +980,7 @@ describe('插件升级入口按需显示', () => {
       { id: 'pkg-a', name: 'pkg-a', current: '1.0.0', latest: '1.3.0', source: 'npm' },
       { id: 'pkg-b', name: 'pkg-b', current: '2.0.0', latest: '2.5.0', source: 'npm' },
     ]
+    updateMocks.upgradeAll.mockResolvedValue({ failed: [], reason: '' })
 
     const wrapper = await mountPanel()
     for (let i = 0; i < 6; i++) await flushPromises()
@@ -987,9 +991,6 @@ describe('插件升级入口按需显示', () => {
     upgradeAll.vm.$emit('click')
     for (let i = 0; i < 10; i++) await flushPromises()
 
-    const calls = commandMocks.upgradePlugins.mock.calls.map((args) => args[0])
-    expect(calls).toContain(undefined)
-    expect(calls).toContain('pkg-a')
-    expect(calls).toContain('pkg-b')
+    expect(updateMocks.upgradeAll).toHaveBeenCalledTimes(1)
   })
 })

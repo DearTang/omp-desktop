@@ -155,3 +155,39 @@ describe('更新按钮文案统一', () => {
     expect(health).toContain('omp.updateVersionUnknown')
   })
 })
+
+describe('插件更新卡片：点「更新」直接升级', () => {
+  const card = stripComments(read('src/components/AppUpdateNotice/index.vue'))
+  const composable = stripComments(read('src/composables/usePluginUpdates.ts'))
+  const panel = stripComments(read('src/views/settings/components/PluginsPanel.vue'))
+
+  it('卡片不再跳设置页，直接调共享 upgradeAll', () => {
+    expect(card).not.toContain('router.push')
+    expect(card).not.toContain('goPluginSettings')
+    expect(card).toContain('pluginUpdates.upgradeAll(')
+    expect(card).toContain("t('omp.updateNow')")
+  })
+
+  it('卡片与面板「升级全部」共用同一条执行路径', () => {
+    expect(composable).toContain('async function upgradeAll(')
+    expect(panel).toContain('updates.upgradeAll(')
+    // 面板不再自己拼市场 / npm 两套升级命令
+    expect(panel).not.toContain('const npmItems = updates.outdated.value.filter')
+  })
+
+  it('升级中有 loading 态并防连点', () => {
+    expect(card).toContain(':loading="pluginUpdates.upgrading.value"')
+    expect(composable).toContain('if (upgrading.value')
+  })
+
+  /**
+   * 远程只读房间：命令桥会在桌面渲染层拒绝并抛回原因，远程端不该预先知道
+   * viewOnly 档位（见 remote-cmd-policy.ts），所以不能预先禁用按钮；
+   * 只能保证失败时把真实原因带进 toast，而不是只报一串插件名。
+   */
+  it('升级失败原因透传到提示，不被吞掉', () => {
+    expect(composable).toContain('reason: string')
+    expect(card).toContain('reason }')
+    expect(card).toContain('pluginUpgradeFailedSome')
+  })
+})

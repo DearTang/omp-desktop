@@ -21,10 +21,18 @@ const commandMocks = vi.hoisted(() => ({
   updatePluginMarketplace: vi.fn(),
   listPluginMarketplaces: vi.fn(),
   listPlugins: vi.fn(),
+  upgradePlugins: vi.fn(),
+  skillSecurityState: vi.fn(),
+  scanPluginSkills: vi.fn(),
 }))
 
 const npmMarketMocks = vi.hoisted(() => ({
   npmLatestVersions: vi.fn(),
+}))
+
+const uiMocks = vi.hoisted(() => ({
+  toast: vi.fn(),
+  notify: vi.fn(),
 }))
 
 vi.mock('@/api/omp/commands', async (importOriginal) => {
@@ -47,6 +55,11 @@ vi.mock('@/api/omp/web-bridge', async (importOriginal) => {
 vi.mock('@/services/omp/plugin-markets', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/services/omp/plugin-markets')>()
   return { ...actual, addMissingRecommended: vi.fn(async () => ({ missing: 0, added: 0 })) }
+})
+
+vi.mock('@/components/MyUI', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/MyUI')>()
+  return { ...actual, toast: uiMocks.toast, notify: uiMocks.notify }
 })
 
 const marketplaceOk = { ok: true, command: '', output: '', exitCode: 0, error: '' }
@@ -73,11 +86,19 @@ beforeEach(() => {
   commandMocks.listPluginMarketplaces.mockReset()
   commandMocks.listPlugins.mockReset()
   npmMarketMocks.npmLatestVersions.mockReset()
+  commandMocks.upgradePlugins.mockReset()
+  commandMocks.skillSecurityState.mockReset()
+  commandMocks.scanPluginSkills.mockReset()
+  uiMocks.toast.mockReset()
+  uiMocks.notify.mockReset()
   commandMocks.updatePluginMarketplace.mockResolvedValue(marketplaceOk)
   // 默认：没有 npm 插件、市场检查无更新
   commandMocks.checkPluginUpdates.mockResolvedValue({ updates: [], error: '' })
   commandMocks.listPlugins.mockResolvedValue({ npm: [], marketplace: [], error: '' })
   npmMarketMocks.npmLatestVersions.mockResolvedValue(new Map())
+  commandMocks.upgradePlugins.mockResolvedValue({ ok: true, command: '', output: '', exitCode: 0, error: '' })
+  commandMocks.skillSecurityState.mockResolvedValue({ records: [], blacklist: [], installed: [] })
+  commandMocks.scanPluginSkills.mockResolvedValue({ status: 'clean', quarantined: [] })
 })
 
 describe('市场插件更新检查', () => {
@@ -249,5 +270,105 @@ describe('npm 插件更新检查', () => {
     expect(after.filter((item) => item.source === 'npm')).toEqual(
       before.filter((item) => item.source === 'npm'),
     )
+  })
+})
+
+/** 卡片「更新」与面板「升级全部」共用的执行路径 */
+describe('升级全部待更新插件', () => {
+  /** 塞入两类待更新项（composable 是单例，直接经一次 recheck 构造） */
+  async function seedOutdated(): Promise<void> {
+    commandMocks.checkPluginUpdates.mockResolvedValue({
+      updates: [{ id: 'mkt@market', name: 'mkt', current: '1.0.0', latest: '1.1.0' }],
+      error: '',
+    })
+    commandMocks.listPlugins.mockResolvedValue({
+      npm: [npmEntry('pkg-a', '1.0.0'), npmEntry('pkg-b', '2.0.0')],
+      marketplace: [],
+      error: '',
+    })
+    npmMarketMocks.npmLatestVersions.mockResolvedValue(
+      new Map([
+        ['pkg-a', '1.3.0'],
+        ['pkg-b', '2.5.0'],
+      ]),
+    )
+    await usePluginUpdates().recheck()
+  }
+
+  it('市场插件走一条无参命令，npm 插件逐个指定包名', async () => {
+    await seedOutdated()
+    // 升级后重查：清单收敛为空，卡片据此消失
+    commandMocks.checkPluginUpdates.mockResolvedValue({ updates: [], error: '' })
+    commandMocks.listPlugins.mockResolvedValue({ npm: [], marketplace: [], error: '' })
+    npmMarketMocks.npmLatestVersions.mockResolvedValue(new Map())
+
+    const result = await usePluginUpdates().upgradeAll('test/model')
+
+    const calls = commandMocks.upgradePlugins.mock.calls.map((args) => args[0])
+    expect(calls).toContain(undefined)
+    expect(calls).toContain('pkg-a')
+    expect(calls).toContain('pkg-b')
+    expect(result.failed).toEqual([])
+    expect(usePluginUpdates().outdated.value).toEqual([])
+    expect(usePluginUpdates().upgrading.value).toBe(false)
+  })
+
+  it('部分命令失败时列出失败项，不中断后续插件', async () => {
+    await seedOutdated()
+    commandMocks.upgradePlugins.mockImplementation((name?: string) =>
+      Promise.resolve(
+        name === 'pkg-a'
+          ? { ok: false, command: '', output: '', exitCode: 1, error: 'boom' }
+          : { ok: true, command: '', output: '', exitCode: 0, error: '' },
+      ),
+    )
+
+    const result = await usePluginUpdates().upgradeAll('test/model')
+
+    expect(result.failed).toContain('pkg-a')
+    expect(result.failed).not.toContain('pkg-b')
+    // 权限不足 / 命令报错的真实原因要带给 UI，不能被吞成一串插件名
+    expect(result.reason).toBe('boom')
+    expect(commandMocks.upgradePlugins).toHaveBeenCalledTimes(3)
+  })
+
+  it('命令抛异常时把异常文案作为失败原因（远程只读房间会抛权限错误）', async () => {
+    await seedOutdated()
+    commandMocks.upgradePlugins.mockRejectedValue(new Error('需要可控制权限'))
+
+    const result = await usePluginUpdates().upgradeAll('test/model')
+
+    expect(result.failed.length).toBeGreaterThan(0)
+    expect(result.reason).toBe('需要可控制权限')
+  })
+
+  it('没有待更新项时不发任何升级命令', async () => {
+    commandMocks.checkPluginUpdates.mockResolvedValue({ updates: [], error: '' })
+    commandMocks.listPlugins.mockResolvedValue({ npm: [], marketplace: [], error: '' })
+    await usePluginUpdates().recheck()
+
+    const result = await usePluginUpdates().upgradeAll('test/model')
+
+    expect(result.failed).toEqual([])
+    expect(commandMocks.upgradePlugins).not.toHaveBeenCalled()
+  })
+
+  it('升级后对内容已变的技能做后台重扫', async () => {
+    await seedOutdated()
+    commandMocks.skillSecurityState.mockResolvedValue({
+      records: [],
+      blacklist: [],
+      installed: [
+        { pluginId: 'mkt@market', name: 'mkt', version: '1.1.0', source: 'market', status: 'unscanned', stale: true, skillCount: 2, quarantinedSkills: [], scannedAt: '' },
+        { pluginId: 'pkg-a', name: 'pkg-a', version: '1.3.0', source: 'npm', status: 'clean', stale: false, skillCount: 0, quarantinedSkills: [], scannedAt: '' },
+      ],
+    })
+
+    await usePluginUpdates().upgradeAll('test/model')
+    // rescanUpgraded 是 fire-and-forget：等一轮微任务让它跑完
+    await vi.waitFor(() => expect(commandMocks.scanPluginSkills).toHaveBeenCalled())
+
+    expect(commandMocks.scanPluginSkills).toHaveBeenCalledWith('mkt@market', 'test/model')
+    expect(commandMocks.scanPluginSkills).not.toHaveBeenCalledWith('pkg-a', expect.anything())
   })
 })

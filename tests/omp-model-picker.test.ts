@@ -430,6 +430,57 @@ describe('ModelPicker：搜索平铺态标出供应商', () => {
   })
 })
 
+describe('ModelPicker：搜索态弹层宽度自适应', () => {
+  /** MyPopover 把 width 当 $attrs 透传给内部 el-popover，props() 里读不到 */
+  function widthOf(wrapper: ReturnType<typeof mountPicker>): number {
+    const vm = wrapper.findComponent({ name: 'MyPopover' }).vm as unknown
+    const attrs = vm && typeof vm === 'object' && '$attrs' in vm ? vm.$attrs : {}
+    return Number((attrs as Record<string, unknown>)['width'])
+  }
+
+  it('命中的模型名很长时弹层比默认态宽，且不超过 420', async () => {
+    const wrapper = await openPicker(
+      mountPicker({
+        models: [
+          { id: 'a', name: 'a', provider: 'p' },
+          { id: 'workbuddy-ai/hy-image-generation-long-model-name', name: 'workbuddy-ai/hy-image-generation-long-model-name', provider: 'maggie' },
+        ],
+      }),
+    )
+    const base = widthOf(wrapper)
+
+    const popover = wrapper.findComponent({ name: 'MyPopover' })
+    popover.findComponent({ name: 'MyInput' }).vm.$emit('update:modelValue', 'hy-image')
+    await wrapper.vm.$nextTick()
+
+    const searched = widthOf(wrapper)
+    expect(searched).toBeGreaterThan(base)
+    expect(searched).toBeLessThanOrEqual(420)
+
+    cleanup()
+  })
+
+  it('清空搜索词后宽度回到默认态', async () => {
+    const wrapper = await openPicker(
+      mountPicker({
+        models: [{ id: 'workbuddy-ai/hy-image-generation-long-model-name', name: 'workbuddy-ai/hy-image-generation-long-model-name', provider: 'maggie' }],
+      }),
+    )
+    const base = widthOf(wrapper)
+    const popover = wrapper.findComponent({ name: 'MyPopover' })
+    const input = popover.findComponent({ name: 'MyInput' })
+    input.vm.$emit('update:modelValue', 'hy-image')
+    await wrapper.vm.$nextTick()
+    expect(widthOf(wrapper)).toBeGreaterThan(base)
+
+    input.vm.$emit('update:modelValue', '')
+    await wrapper.vm.$nextTick()
+    expect(widthOf(wrapper)).toBe(base)
+
+    cleanup()
+  })
+})
+
 describe('ModelPicker：空清单的两种呈现', () => {
   it('清单为空且仍在加载 → 显示「正在加载模型…」（不是「没有匹配的模型」）', async () => {
     const wrapper = await openPicker(mountPicker({ models: [], loading: true }))

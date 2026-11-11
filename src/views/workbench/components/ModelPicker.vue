@@ -218,7 +218,6 @@ const panelWidths = computed(() => {
   return { popover, panel }
 })
 
-const POPOVER_WIDTH = computed(() => panelWidths.value.popover)
 const PANEL_WIDTH = computed(() => panelWidths.value.panel)
 
 /** 能力名（按 omp 的模态名索引，双语同步） */
@@ -279,6 +278,29 @@ function modelDescOf(model: OmpModelInfo & { selector: string }): string | undef
   if (!name) return undefined
   return name !== model.id ? model.id : undefined
 }
+
+/**
+ * 搜索态平铺行比一级供应商行宽得多：行首供应商别名 + 模型名 + id 副标题 +
+ * 能力标签 + 勾选。只按供应商名算弹层宽度时，长模型名（如
+ * `workbuddy-ai/hy-image`）会被压成省略号，用户搜到了也认不出是哪一条。
+ * 这里按当前命中行重新估算需求宽度，与默认态取较大值，仍夹在 [180, 420]。
+ */
+function searchRowDemand(model: OmpModelInfo & { selector: string }): number {
+  const provider = estimateTextWidth(providerLabelOf(model.provider ?? ''))
+  const name = estimateTextWidth(modelNameOf(model))
+  // 副标题是 10px、正文 13px，按字号比缩放估算
+  const desc = Math.ceil(estimateTextWidth(modelDescOf(model) ?? '') * 0.77)
+  const caps = modelCaps(model, capLabels.value).length * 46
+  // 左右 padding（$space-3 × 2）+ 元素间 gap + 勾选位
+  return provider + name + desc + caps + 24 + 16 + 13
+}
+
+const POPOVER_WIDTH = computed(() => {
+  const base = panelWidths.value.popover
+  if (!searching.value || matches.value.length === 0) return base
+  const demand = matches.value.reduce((max, model) => Math.max(max, searchRowDemand(model)), 0)
+  return Math.max(base, Math.min(420, demand))
+})
 
 /** 级联叶子取名：与 modelNameOf 同源，去掉「name==id」分支的退化 */
 function cascadeLabelOf(model: OmpModelInfo & { selector: string }): string {

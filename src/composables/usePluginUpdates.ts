@@ -5,18 +5,27 @@
  * 单例状态，与 useOmpHealth 同款形态：App 挂载时 ensureNotified() 跑一次，
  * 之后设置页 / 卡片共享同一份数据，不重复联网。
  */
+import type { PluginCommandResult } from '@/api/omp/types'
 import { computed, ref } from 'vue'
 import {
   checkPluginUpdates as fetchPluginUpdates,
   listPluginMarketplaces,
   listPlugins,
+  scanPluginSkills,
+  skillSecurityState,
   updatePluginMarketplace,
+  upgradePlugins,
 } from '@/api/omp/commands'
 import { canInvokeCommands } from '@/api/omp/web-bridge'
+import { notify, toast } from '@/components/MyUI'
+import { i18n } from '@/languages'
 import { addMissingRecommended } from '@/services/omp/plugin-markets'
 import { npmLatestVersions } from '@/services/omp/npm-market'
 import { compareVersions } from '@/services/omp/omp-version'
 import { logWarn } from '@/services/logger'
+
+const translate = (key: string, params?: Record<string, unknown>): string =>
+  i18n.global.t(key, params ?? {}) as string
 
 export interface PluginUpdateItem {
   /** `name@marketplace`（市场插件）或裸包名（npm 插件） */
@@ -155,6 +164,114 @@ async function checkPluginUpdates(): Promise<void> {
   await checkNpmUpdates()
 }
 
+/** 升级进行中：卡片按钮 loading + 面板按钮禁用，防连点重复发命令 */
+const upgrading = ref(false)
+
+export interface PluginUpgradeResult {
+  /** 升级失败的插件名（市场插件按整批算一个失败项） */
+  failed: string[]
+  /** 首个失败原因（命令返回的错误或抛出的异常），权限不足时据此说明 */
+  reason: string
+}
+
+/** 命令结果 → 失败原因；只有 error / output 首行可用，都空时给兜底文案 */
+function reasonOf(result: PluginCommandResult, fallback: string): string {
+  return result.error?.trim() || result.output?.split('\n')[0]?.trim() || fallback
+}
+
+/**
+ * 升级全部待更新插件（卡片「更新」与插件面板「升级全部」共用同一条路径）。
+ *
+ * 两类来源的升级命令不同，实测结论：
+ * - 市场插件：`omp plugin upgrade`（不带名字）一条覆盖全部有更新的市场插件；
+ * - npm 插件：批量升级**不覆盖 npm**，必须逐个 `omp plugin upgrade <包名>`。
+ *
+ * 升级后重新检查一次让清单收敛（卡片据此自动消失）；再对内容已变的技能做
+ * 后台重扫——插件目录在升级时被换掉，Rust 侧按内容哈希判 stale，启用门禁
+ * 会拦下未过检状态，不补扫会留下「升级完却没过检」的缺口。
+ */
+async function upgradeAll(model: string): Promise<PluginUpgradeResult> {
+  const marketItems = outdated.value.filter((item) => item.source === 'market')
+  const npmItems = outdated.value.filter((item) => item.source === 'npm')
+  if (upgrading.value || (marketItems.length === 0 && npmItems.length === 0)) return { failed: [], reason: '' }
+
+  upgrading.value = true
+  const failed: string[] = []
+  let reason = ''
+  const note = (text: string) => {
+    if (!reason && text) reason = text
+  }
+  try {
+    if (marketItems.length > 0) {
+      try {
+        const result = await upgradePlugins()
+        if (!result.ok) {
+          failed.push(...marketItems.map((item) => item.name))
+          note(reasonOf(result, '升级命令失败'))
+        }
+      } catch (error) {
+        failed.push(...marketItems.map((item) => item.name))
+        note(error instanceof Error ? error.message : String(error))
+      }
+    }
+    for (const item of npmItems) {
+      try {
+        const result = await upgradePlugins(item.id)
+        if (!result.ok) {
+          failed.push(item.name)
+          note(reasonOf(result, '升级命令失败'))
+        }
+      } catch (error) {
+        failed.push(item.name)
+        note(error instanceof Error ? error.message : String(error))
+      }
+    }
+
+    await checkPluginUpdates()
+    void rescanUpgraded(model)
+    return { failed, reason }
+  } finally {
+    upgrading.value = false
+  }
+}
+
+/**
+ * 升级后后台重扫：只扫「内容已变 / 未过检」且有技能的插件。
+ *
+ * 不复制插件面板的进度条与逐条 toast：卡片入口没有那些 UI 容器，结果落在
+ * 安全 tab 的徽标上即可；隔离是必须打扰用户的事，走右上角通知。
+ * 整段静默，任一失败只记日志——升级已经成功，不该因为补扫失败把它说成失败。
+ */
+async function rescanUpgraded(model: string): Promise<void> {
+  try {
+    const state = await skillSecurityState()
+    const pending = state.installed.filter(
+      (item) => item.skillCount > 0 && (item.status === 'unscanned' || item.status === 'error' || item.stale),
+    )
+    for (const item of pending) {
+      try {
+        const outcome = await scanPluginSkills(item.pluginId, model)
+        if (outcome.quarantined.length > 0) {
+          notify({
+            title: translate('omp.securityQuarantinedTitle'),
+            message: translate('omp.securityQuarantinedBody', { skills: outcome.quarantined.join('、') }),
+            type: 'warning',
+            duration: 0,
+          })
+        }
+      } catch (error) {
+        logWarn('plugin-updates', '升级后重扫失败', {
+          message: error instanceof Error ? error.message : String(error),
+        })
+      }
+    }
+  } catch (error) {
+    logWarn('plugin-updates', '升级后读取安检状态失败', {
+      message: error instanceof Error ? error.message : String(error),
+    })
+  }
+}
+
 /** 刷新市场目录（拉最新清单）。失败只记日志，不影响更新检查。 */
 async function refreshMarketplaces(): Promise<void> {
   if (!canCheckUpdates()) return
@@ -216,9 +333,11 @@ export function usePluginUpdates() {
     visible,
     summaryLines,
     dismissed,
+    upgrading,
     ensureNotified,
     ignoreCurrentVersions,
     recheck: checkPluginUpdates,
     refreshMarketplaces,
+    upgradeAll,
   }
 }

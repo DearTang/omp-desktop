@@ -7,16 +7,17 @@
  *   → downloading（进度条）→ ready（立即安装并重启）→ installing / failed（重试）。
  * - omp CLI 更新卡片：health 检测到 outdated 且未被忽略时出现，提供「立即更新」
  *   （按自动识别的渠道静默执行）与「忽略」（仅本次会话）。
+ * - 插件更新卡片：有插件落后时出现，点「更新」直接发起升级（不再跳设置页）。
  *
  * 组件本身不发起任何网络请求：应用更新只在用户点「更新」后由 store 触发。
  */
 import { computed } from 'vue'
-import { useRouter } from 'vue-router'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, MyIcon } from '@/components/MyUI'
+import { MyButton, MyIcon, toast } from '@/components/MyUI'
 import { useAppUpdateStore } from '@/stores/modules/app-update'
 import { useOmpHealth } from '@/composables/useOmpHealth'
 import { usePluginUpdates } from '@/composables/usePluginUpdates'
+import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 
 defineOptions({ name: 'AppUpdateNotice' })
 
@@ -24,6 +25,7 @@ const { t } = useLocale()
 const update = useAppUpdateStore()
 const health = useOmpHealth()
 const pluginUpdates = usePluginUpdates()
+const settings = useOmpSettingsStore()
 
 const releaseTag = computed(() => update.release?.tag ?? '')
 /** 进度条宽度（百分比数字与条同源，免得两处口径不一致） */
@@ -34,25 +36,29 @@ const ompVisible = computed(
   () => health.status.value === 'outdated' && !health.noticeDismissed.value && Boolean(health.latest.value),
 )
 const appVisible = computed(() => update.noticeVisible)
-const router = useRouter()
 
-/** 直达设置→插件（已安装页有「升级全部」） */
-function goPluginSettings(): void {
-  pluginUpdates.dismissed.value = true
-  void router.push({ path: '/settings', query: { section: 'plugins' } })
+/** 点「更新」直接升级全部待更新插件；升级完重新检查，卡片自行收敛 */
+async function upgradePluginsNow(): Promise<void> {
+  const { failed, reason } = await pluginUpdates.upgradeAll(settings.resolvedModel)
+  if (failed.length > 0) {
+    // 权限不足等真实原因必须带出来，否则远程只读房间点了只看到一串插件名
+    toast(t('omp.pluginUpgradeFailedSome', { names: failed.join('、'), reason: reason ? `（原因：${reason}）` : '' }), { type: 'error' })
+  } else {
+    toast(t('omp.pluginUpgradeDone'), { type: 'success' })
+  }
 }
 </script>
 
 <template>
   <div class="update-stack" role="status" aria-live="polite">
 
-    <!-- 市场插件更新卡片：启动时刷新市场源并比对版本，点「去升级」直达插件页 -->
+    <!-- 插件更新卡片：有插件落后时出现，点「更新」直接发起升级 -->
     <aside v-if="pluginUpdates.visible.value" class="update-card">
       <header class="un-head">
         <MyIcon name="Download" class="un-icon" />
         <span class="un-title">{{ t('omp.pluginUpdateCardTitle') }}</span>
         <span class="un-flex" />
-        <button type="button" class="un-close" :title="t('omp.appUpdateLater')" @click="pluginUpdates.dismissed.value = true">
+        <button type="button" class="un-close" :title="t('omp.appUpdateLater')" :disabled="pluginUpdates.upgrading.value" @click="pluginUpdates.dismissed.value = true">
           <MyIcon name="Close" />
         </button>
       </header>
@@ -63,14 +69,14 @@ function goPluginSettings(): void {
         </template>
       </p>
       <footer class="un-actions">
-        <MyButton variant="secondary" size="small" @click="pluginUpdates.ignoreCurrentVersions()">
+        <MyButton variant="secondary" size="small" :disabled="pluginUpdates.upgrading.value" @click="pluginUpdates.ignoreCurrentVersions()">
           {{ t('omp.pluginUpdateIgnoreVersion') }}
         </MyButton>
-        <MyButton variant="ghost" size="small" @click="pluginUpdates.dismissed.value = true">
+        <MyButton variant="ghost" size="small" :disabled="pluginUpdates.upgrading.value" @click="pluginUpdates.dismissed.value = true">
           {{ t('omp.appUpdateLater') }}
         </MyButton>
-        <MyButton variant="primary" size="small" @click="goPluginSettings()">
-          {{ t('omp.pluginUpdateCardGo') }}
+        <MyButton variant="primary" size="small" :disabled="pluginUpdates.upgrading.value" :loading="pluginUpdates.upgrading.value" @click="upgradePluginsNow()">
+          {{ pluginUpdates.upgrading.value ? t('omp.pluginUpgrading') : t('omp.updateNow') }}
         </MyButton>
       </footer>
     </aside>

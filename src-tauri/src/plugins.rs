@@ -346,9 +346,35 @@ fn extract_json(text: &str) -> Option<JsonValue> {
     serde_json::from_str::<JsonValue>(&tail[..end]).ok()
 }
 
+/// bun shim / cli.js 自身的启动期错误（omp 自更新正在替换 `dist/cli.js` 时必然出现）。
+///
+/// 这类输出**不是** JSON，也不是人读文本，而是 shim 打的 `error: Module not found …` /
+/// `error: Script not found …`。若不识别，回退的「首 { 到末 }」会把压缩后的
+/// cli.js 源码抠出来当前提，错误文案变成几百个字符的乱码，真实原因被埋掉。
+fn shim_error_line(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("error: "))
+        .map(|line| {
+            let line = line.to_string();
+            // 单行上限：bun 的诊断块很长，取首行 + 缩略即可定位
+            if line.chars().count() > 200 {
+                let head: String = line.chars().take(200).collect();
+                format!("{head}…")
+            } else {
+                line
+            }
+        })
+}
+
 fn run_omp_json(args: &[String], timeout: Duration) -> Result<JsonValue, String> {
     let command = display_command(args);
     let (code, output) = run_omp(args, timeout)?;
+    if let Some(shim_error) = shim_error_line(&output) {
+        return Err(format!(
+            "`{command}` 没跑起来（退出码 {code:?}）：{shim_error}。omp 正在自更新或安装损坏，稍后重试；持续失败就重装 omp"
+        ));
+    }
     extract_json(&output).ok_or_else(|| {
         if output.trim().is_empty() {
             format!("`{command}` 没有输出（退出码 {code:?}）")
@@ -1181,6 +1207,28 @@ mod tests {
         assert!(entry.manifest_skills_declared);
         assert!(entry.skill_roots.is_empty());
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn shim_error_line_catches_bun_module_errors() {
+        // omp 自更新替换 dist/cli.js 的瞬间，bun shim 吐的是这行（实测 2026-11-11）
+        let text = "error: Module not found \"C:\\Users\\x\\.bun\\install\\global\\node_modules\\@oh-my-pi\\pi-coding-agent\\dist\\cli.js\"\n";
+        let line = shim_error_line(text).expect("应识别");
+        assert!(line.contains("Module not found"), "{line}");
+        // 单行上限：bun 的诊断块很长，必须截断
+        let long = format!("error: {}\n", "a".repeat(400));
+        let line = shim_error_line(&long).expect("应识别");
+        assert!(line.chars().count() <= 203, "长度 {}", line.chars().count());
+    }
+
+    #[test]
+    fn shim_error_line_ignores_normal_output() {
+        // 人读文本与 JSON 里也可能出现 "error:" 字样，但不是行首 error: 形态
+        assert!(shim_error_line("npm warn error: deprecated\n").is_none());
+        assert!(shim_error_line("{\"npm\": []}\n").is_none());
+        assert!(shim_error_line("").is_none());
+        // 仅行首匹配，避免把 MCP 告警里嵌的 error: 误判
+        assert!(shim_error_line("Warning: error: connecting to mcp\n").is_none());
     }
 
     #[test]
