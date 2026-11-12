@@ -198,6 +198,81 @@ describe('能力面板', () => {
     expect(w.text()).toContain('ponytail: ⚡ FULL')
   })
 
+  it('已用视图同段显示 MCP 清单与启停开关（不必切到「全部」）', async () => {
+    const mocked = vi.mocked(listCapabilities)
+    mocked.mockResolvedValueOnce({
+      mcpServers: [
+        { name: 'obsidian', enabled: true },
+        { name: 'dbx', enabled: true },
+      ],
+    } as never)
+    const state = createTranscriptState()
+    state.status.mcpMounted = [
+      { name: 'mcp__obsidian_read', tokens: 4_050 },
+      { name: 'mcp__obsidian_search', tokens: 4_050 },
+    ]
+    const w = mount(CapabilityPanel, {
+      props: {
+        status: state.status,
+        commands: [],
+        statuses: [],
+        widgets: [],
+        messages: [],
+        sessionMcpAllowed: ['obsidian', 'dbx'],
+      },
+      global: { plugins: [ElementPlus, i18n] },
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    // 默认视图（不切 tab）：运行态清单里同时有工具数与调用次数
+    const listText = w.find('.entry-list').text()
+    expect(listText).toContain('obsidian')
+    expect(listText).toContain('2 个工具')
+    expect(listText).toContain('8.1K')
+    expect(listText).toContain('调用 0 次')
+    // 开关与清单同段：关掉 dbx 后不必切视图即可确认它从清单里消失
+    expect(w.findAll('.session-row')).toHaveLength(2)
+  })
+
+  it('运行态为空时 MCP 段回落到调用记录，开关仍在同段', async () => {
+    const mocked = vi.mocked(listCapabilities)
+    mocked.mockResolvedValueOnce({ mcpServers: [{ name: 'obsidian', enabled: true }] } as never)
+    const state = createTranscriptState()
+    const w = mount(CapabilityPanel, {
+      props: {
+        status: state.status,
+        commands: [],
+        statuses: [],
+        widgets: [],
+        messages: [
+          {
+            id: 'm1',
+            role: 'assistant',
+            text: '',
+            thinking: '',
+            streaming: false,
+            tools: [
+              {
+                id: 't1',
+                name: 'mcp__obsidian_search_vault',
+                argsText: '{}',
+                output: '',
+                status: 'success',
+              },
+            ],
+          },
+        ],
+        sessionMcpAllowed: ['obsidian'],
+      },
+      global: { plugins: [ElementPlus, i18n] },
+    })
+    await Promise.resolve()
+    // 运行态还没到：只剩「用过哪些服务器」可显示，好过整段消失
+    expect(w.text()).toContain('obsidian')
+    expect(w.text()).toContain('调用 1 次')
+    expect(w.find('.session-row').exists()).toBe(true)
+  })
+
   it('本会话启停段列出全部登记服务器，未加载的给出「排除 / 本会话已关」两种口径', async () => {
     const mocked = vi.mocked(listCapabilities)
     mocked.mockResolvedValueOnce({
@@ -225,8 +300,8 @@ describe('能力面板', () => {
     })
     await Promise.resolve()
     await Promise.resolve()
-    await switchToAll(w)
 
+    // 开关已在默认的「已用」视图：不再切 tab
     const rows = w.findAll('.session-row')
     expect(rows.length, '全部登记的服务器都应有本会话开关').toBe(3)
     const text = rows.map((row) => row.text()).join(' | ')
@@ -254,8 +329,8 @@ describe('能力面板', () => {
     })
     await Promise.resolve()
     await Promise.resolve()
-    await switchToAll(w)
 
+    // 「已用」视图即可见：不必切到「全部」
     const switchInput = w.find('.session-row .el-switch')
     expect(switchInput.exists()).toBe(true)
     // 关闭态 → 打开 = allowed true；第三参 unlisted=false（这台服务器全局是启用的）
@@ -270,7 +345,6 @@ describe('能力面板', () => {
     const w = mountPanel({})
     await Promise.resolve()
     await Promise.resolve()
-    await switchToAll(w)
 
     const row = w.find('.session-row')
     expect(row.exists()).toBe(true)
@@ -368,5 +442,30 @@ describe('本会话 MCP 开关 · 宿主接线（源码契约）', () => {
 
   it('启动路径把解析后的允许集交给 startAgent', () => {
     expect(WORKBENCH).toMatch(/mcpAllowed:\s*resolveSessionMcpAllowed\(/)
+  })
+})
+
+/**
+ * MCP 段的高度约束（源码契约）。
+ *
+ * 开关从「全部」视图并到默认的「已用」视图后，同一段里是上下两份清单：都吃满
+ * 260px 会把弹层撑到视口外（实测两份叠加 392px + 标题提示 ≈ 500px，而工作台
+ * 窗口高约 700px、弹层还要给状态条留位）。分工不同所以限额不同：
+ * - 「已挂载」清单行短信息密（工具数 + token + 调用次数），给足 260px；
+ * - 「会话启停」清单行高且带开关，132px 约 6 行——够扫一眼+操作，
+ *   再多靠内部滚动，极端量（十几台全停用逐个解禁）由外层弹层滚动兜底。
+ */
+describe('MCP 段高度约束（源码契约）', () => {
+  const PANEL = readFileSync('src/views/workbench/components/CapabilityPanel.vue', 'utf8')
+
+  it('会话启停清单有自己的封顶，不与已挂载清单叠加撑满', () => {
+    expect(PANEL).toMatch(/\.mcp-session-block\s*>\s*\.entry-list\s*\{[^}]*max-height:\s*132px/)
+    // 全局那份（技能 / 已挂载）保持 260px：回退值改小会让长清单更早开始滚
+    expect(PANEL).toMatch(/\.entry-list\s*\{[^}]*max-height:\s*260px/)
+  })
+
+  it('弹层仍有视口兜底（popper teleport 到 body，全局类）', () => {
+    const theme = readFileSync('src/styles/element-theme.scss', 'utf8')
+    expect(theme).toMatch(/\.capability-panel-popper\s*\{[^}]*max-height:\s*calc\(100vh/)
   })
 })

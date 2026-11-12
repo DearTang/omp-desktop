@@ -17,7 +17,8 @@
  *   listCapabilities 的技能清单兜底）。
  * - MCP：运行态取 get_state 的 mcpMounted（dumpTools 的 mcp__ 工具 + 提示词
  *   `xd://mcp__…` 设备路由合并，按配置里的服务器名分组），配置态取 listCapabilities
- *   （读盘，轻量），两者对不上即静默失败警示。
+ *   （读盘，轻量），两者对不上即静默失败警示。**本会话启停开关与清单同在「已用」
+ *   视图**（默认视图）：关一台服务器后不必切 tab 就能看它从清单里消失。
  * - 扩展状态：session.state.extStatuses / extWidgets，渲染交给 ExtensionWidgetCards
  *   （ANSI 清洗、上界裁剪、纯文本渲染都在那边，这里只管排位）。
  */
@@ -210,6 +211,31 @@ const usedMcp = computed<UsedEntry[]>(() => {
   }))
 })
 
+/** 服务器名 → 调用次数（给「已挂载」清单的同一行叠加「本会话用过几次」） */
+const usedMcpCounts = computed(() => new Map(usedMcp.value.map((entry) => [entry.name, entry.count])))
+
+/**
+ * MCP 段行数据：**运行态为主，调用记录兜底**。
+ *
+ * 运行态（get_state 的 mcpMounted）带工具数与 token 估算，是用户要看的量；本会话
+ * 调用次数叠加在同行——此前「调用 N 次」与「N 个工具」分列两个视图，同一台服务器
+ * 在两处各显示一半信息，用户得来回切 tab 才能拼出全貌。
+ *
+ * 运行态为空（会话首帧未到 / 读盘失败）时回落调用记录：那种情况下只剩
+ * 「用过哪些服务器」可显示，好过整段消失。
+ */
+const mcpRows = computed(() => {
+  if (mcpServers.value.length > 0) {
+    return mcpServers.value.map((entry) => ({
+      server: entry.server,
+      tools: entry.tools.length,
+      tokens: entry.tokens,
+      used: usedMcpCounts.value.get(entry.server) ?? 0,
+    }))
+  }
+  return usedMcp.value.map((entry) => ({ server: entry.name, tools: 0, tokens: 0, used: entry.count }))
+})
+
 /** 运行态：本会话已挂载的 MCP 工具，按服务器分组（含提示词路由推导的条目） */
 const mcpServers = computed(() => groupMcpTools(props.status.mcpMounted, configuredMcpNames.value ?? []))
 
@@ -302,7 +328,7 @@ const hasExt = computed(() => props.statuses.length > 0 || props.widgets.length 
     </el-radio-group>
 
     <template v-if="scope === 'used'">
-      <p v-if="usedSkills.length === 0 && usedMcp.length === 0" class="panel-hint">
+      <p v-if="usedSkills.length === 0 && usedMcp.length === 0 && !sessionToggleable.length" class="panel-hint">
         {{ t('omp.capPanelUsedEmpty') }}
       </p>
 
@@ -320,18 +346,45 @@ const hasExt = computed(() => props.statuses.length > 0 || props.widgets.length 
         </ul>
       </section>
 
-      <section v-if="usedMcp.length" class="panel-section">
+      <section v-if="mcpRows.length || sessionToggleable.length" class="panel-section">
         <div class="section-head">
           <MyIcon name="Connection" class="section-icon" />
           <span class="section-title">{{ t('omp.capPanelMcp') }}</span>
-          <span class="section-count">{{ usedMcp.length }}</span>
+          <span v-if="mcpRows.length" class="section-count">{{ mcpRows.length }}</span>
         </div>
-        <ul class="entry-list">
-          <li v-for="entry in usedMcp" :key="entry.name" class="entry-item">
-            <span class="entry-name" :title="entry.name">{{ entry.name }}</span>
-            <span class="entry-meta">{{ t('omp.capPanelUsedTimes', { n: entry.count }) }}</span>
+        <ul v-if="mcpRows.length" class="entry-list">
+          <li v-for="row in mcpRows" :key="row.server" class="entry-item">
+            <span class="entry-name" :title="row.server">{{ row.server }}</span>
+            <span class="entry-meta">
+              <template v-if="row.tools > 0">
+                {{ t('omp.contextMcpServerTools', { n: row.tools }) }}
+                <template v-if="row.tokens > 0"> · {{ formatTokenCount(row.tokens) }}</template>
+                · {{ t('omp.capPanelUsedTimes', { n: row.used }) }}
+              </template>
+              <template v-else>{{ t('omp.capPanelUsedTimes', { n: row.used }) }}</template>
+            </span>
           </li>
         </ul>
+        <p v-else class="panel-hint">{{ t('omp.capPanelMcpNone') }}</p>
+        <!-- 管控开关：与清单同段。原来是「全部」视图里的独立一节，而「已用」是默认
+             视图——用户打开面板想临时关台服务器得先切 tab，关完还要切回去看有没有生效。 -->
+        <div v-if="sessionToggleable.length" class="mcp-session-block">
+          <p class="panel-hint">{{ t('omp.capMcpSessionHint') }}</p>
+          <ul class="entry-list">
+            <li v-for="entry in sessionToggleable" :key="`session-${entry.name}`" class="entry-item session-row">
+              <span class="entry-name" :title="entry.name">{{ entry.name }}</span>
+              <span v-if="!isSessionAllowed(entry.name)" class="entry-meta session-hint">
+                {{ sessionOffHint(entry.name, entry.enabled) }}
+              </span>
+              <el-switch
+                :model-value="isSessionAllowed(entry.name)"
+                size="small"
+                :aria-label="t('omp.capMcpSessionToggle', { name: entry.name })"
+                @change="(value: string | number | boolean) => emit('toggle-session-mcp', entry.name, Boolean(value), !entry.enabled)"
+              />
+            </li>
+          </ul>
+        </div>
       </section>
     </template>
 
@@ -376,29 +429,8 @@ const hasExt = computed(() => props.statuses.length > 0 || props.widgets.length 
       </ul>
       <p v-else class="panel-hint">{{ t('omp.capPanelMcpNone') }}</p>
 
-      <!-- 本会话启停：omp 没有运行期增删 MCP 的通道，改的是本会话 --config overlay 的
-           disabledExtensions（默认集 − 本会话允许集）—— 只影响这一个进程。
-           代价是必须重启会话才加载，开关点了由宿主重启（历史保留）。
-           默认集 = 全局已启用的服务器 − 设置页里排除的，与 omp CLI 对齐；
-           全局停用（enabled: false）的服务器不进默认集，但可在这里临时打开
-           （宿主先写用户级 mcp.json 的 enabledServers 名单解禁它，关闭时移除）。 -->
-      <div v-if="sessionToggleable.length" class="mcp-session-block">
-        <p class="panel-hint">{{ t('omp.capMcpSessionHint') }}</p>
-        <ul class="entry-list">
-          <li v-for="entry in sessionToggleable" :key="`session-${entry.name}`" class="entry-item session-row">
-            <span class="entry-name" :title="entry.name">{{ entry.name }}</span>
-            <span v-if="!isSessionAllowed(entry.name)" class="entry-meta session-hint">
-              {{ sessionOffHint(entry.name, entry.enabled) }}
-            </span>
-            <el-switch
-              :model-value="isSessionAllowed(entry.name)"
-              size="small"
-              :aria-label="t('omp.capMcpSessionToggle', { name: entry.name })"
-              @change="(value: string | number | boolean) => emit('toggle-session-mcp', entry.name, Boolean(value), !entry.enabled)"
-            />
-          </li>
-        </ul>
-      </div>
+      <!-- 本会话启停已挪到「已用」视图（默认视图）：那里同时显示清单与开关，
+           关掉一台服务器后不必切 tab 就能确认它从清单里消失。 -->
     </section>
     </template>
 
@@ -482,6 +514,14 @@ const hasExt = computed(() => props.statuses.length > 0 || props.widgets.length 
   max-height: 260px;
   overflow-y: auto;
   overscroll-behavior: contain;
+}
+
+/* MCP 段里「已挂载清单」与「会话启停」是上下两份清单（开关已从「全部」视图并到
+   默认的「已用」视图）：两份都吃满 260px 会把弹层撑到视口外，而两者分工不同——
+   前者是「挂了什么」，行短信息密，给足；后者是「要开哪台」，行高且带开关，
+   给一半就够。开关量远大于清单量的场景（全停用下逐个解禁）靠外层弹层滚动兜底。 */
+.mcp-session-block > .entry-list {
+  max-height: 132px;
 }
 
 .entry-item {

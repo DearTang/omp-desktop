@@ -105,6 +105,13 @@ const CLIENT_APP_VERSION: &str = "3.14.5";
 /// anthropic 协议版本；请求里带了就用请求的。
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
+/// `/health` 的响应体：端口探活靠它认「这是不是本应用的转发器」。
+const HEALTH_BODY: &str = "zcode-proxy ok";
+
+/// 探活超时。同步在起会话前调用，宁可判死（改写配置）也不卡启动；
+/// 被系统服务接管的端口 TCP 能连、HTTP 不回话，正是这个超时要兜的形态。
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
+
 /// Coding Plan 主通道上游：智谱官方客户端同款 Anthropic 端点
 /// （client/configs 的 `builtin:bigmodel-coding-plan` 直连地址）。
 /// 官方客户端默认直连这里（agent/configs 的 proxyEndpoint 映射表为空时），
@@ -385,7 +392,7 @@ pub fn spawn(app: tauri::AppHandle) {
 }
 
 async fn health() -> impl IntoResponse {
-    (StatusCode::OK, "zcode-proxy ok")
+    (StatusCode::OK, HEALTH_BODY)
 }
 
 /// 路由 + 请求体上限。启动与测试共用同一份，避免两边配置漂移
@@ -434,33 +441,68 @@ fn rewrite_proxy_port(base_url: &str, new_port: u16) -> Option<String> {
     Some(format!("http://127.0.0.1:{new_port}/{provider_id}/{channel}"))
 }
 
-/// 本机回环端口上是否还有进程在服务。超时只兜「被防火墙吞包」这类非拒绝，
-/// 正常关闭的端口在 Windows 上立即 RST，代价可忽略。
-fn loopback_port_alive(port: u16) -> bool {
-    std::net::TcpStream::connect_timeout(
-        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-        std::time::Duration::from_millis(300),
-    )
-    .is_ok()
+/// 本机回环端口上是否**有一个本应用的转发器**在服务。
+///
+/// 不能只测 TCP 可连：Windows 的系统服务会占用动态端口（2026-11-12 实测
+/// EventLog 的 svchost 占了转发器曾用过的 49669），握手成功却不应答 HTTP；
+/// 只测 connect 会把它永远判活 → models.yml 一直指向被抢走的端口 → omp 每个
+/// 回合都是 `Connection error.`（errorId 135168），且任何一次重启都自愈不了。
+fn forwarder_healthy(port: u16) -> bool {
+    use std::io::{Read, Write};
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, PROBE_TIMEOUT) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(PROBE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(PROBE_TIMEOUT));
+    if stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .is_err()
+    {
+        return false;
+    }
+    let mut response = String::new();
+    let mut chunk = [0u8; 256];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                response.push_str(&String::from_utf8_lossy(&chunk[..read]));
+                // 上限防对端只发头不发尾；body 命中即可提前收工
+                if response.len() >= 1024 || response.contains(HEALTH_BODY) {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    // 状态行与 body 都要对：别的本机 HTTP 服务回个 200 不算转发器
+    response.starts_with("HTTP/1.1 200") && response.contains(HEALTH_BODY)
 }
 
-/// 把 providers 里走本机转发器的供应商对齐到本次实例的端点（纯函数，探活结论由
+/// 把 providers 里走本机转发器的供应商对齐到本次实例的端点（纯函数，健康结论由
 /// 调用方注入）。返回改动的供应商条数。
 ///
-/// 判据是**探活而不是「端口与本进程持久化端口是否相同」**：models.yml 是共享文件
-/// （dev/verify 构建与裸 omp 读同一份），任何实例换过端口、用户手改成 48770 这类
-/// 默认值、或从旧备份导入，都会留下一份「端口上没人服务」的配置；而本实例的端口
-/// 未必漂移过，只看漂移永远修不回来（2026-10-26 实测：转发器在 25496，配置写
-/// 48770，套餐通道全部 connection refused，omp 还按 10 次退避重试）。
+/// 判据是**「那个端口上是否真有本应用的转发器在服务」而不是「端口与本进程持久化
+/// 端口是否相同」**：models.yml 是共享文件（dev/verify 构建与裸 omp 读同一份），
+/// 任何实例换过端口、用户手改成 48770 这类默认值、或从旧备份导入，都会留下一份
+/// 「端口上没人服务」的配置；而本实例的端口未必漂移过，只看漂移永远修不回来
+/// （2026-10-26 实测：转发器在 25496，配置写 48770，套餐通道全部 connection
+/// refused，omp 还按 10 次退避重试）。
 ///
-/// 端口上另有实例在服务时不动：那份配置对它是有效的，抢过来只会把对方打断。
-/// 令牌与端口是同一个端点的两半，必须一起写——只改端口会让请求打到新端口却被
-/// 旧令牌挡成 403，症状同样是「转发器不可用」。
+/// **探活必须是 health 检查**：2026-11-12 实测配置里的 49669 已被 EventLog 的
+/// svchost 占用，TCP 可连、HTTP 不回话；按 connect 判活会把它当成「还有实例在
+/// 服务」，配置永远停在死端口上，每回合 Connection error。
+///
+/// 端口上另有**本应用转发器**在服务时不动：那份配置对它是有效的，抢过来只会把
+/// 对方打断。被别的程序（含系统服务）占用不算。令牌与端口是同一个端点的两半，
+/// 必须一起写——只改端口会让请求打到新端口却被旧令牌挡成 403，症状同样是
+/// 「转发器不可用」。
 fn sync_providers(
     providers: &mut serde_yaml::Mapping,
     port: u16,
     token: &str,
-    alive: impl Fn(u16) -> bool,
+    healthy: impl Fn(u16) -> bool,
 ) -> usize {
     let base_key = crate::models::key("baseUrl");
     let headers_key = crate::models::key("headers");
@@ -483,7 +525,7 @@ fn sync_providers(
         else {
             continue;
         };
-        if configured_port != port && alive(configured_port) {
+        if configured_port != port && healthy(configured_port) {
             continue;
         }
         let base_url = base_url.to_string();
@@ -524,7 +566,7 @@ fn sync_models_yml_endpoint(port: u16, token: &str) -> Result<usize, String> {
         else {
             return Ok(0);
         };
-        let changed = sync_providers(providers, port, token, loopback_port_alive);
+        let changed = sync_providers(providers, port, token, forwarder_healthy);
         if changed > 0 {
             crate::models::write_root(&root)?;
         }
@@ -1864,7 +1906,7 @@ no-token:
         let again = sync_providers(&mut providers, 25496, "live-token", |_| false);
         assert_eq!(again, 0, "已对齐的配置不应再次写盘");
 
-        // 48770 上另有实例在服务：保留它的配置与令牌
+        // 48770 上另有本应用转发器在服务：保留它的配置与令牌
         let mut siblings = providers_yaml();
         let changed = sync_providers(&mut siblings, 25496, "live-token", |port| port == 48770);
         assert_eq!(changed, 0, "端口上另有实例在服务时不得抢占");
@@ -1895,20 +1937,46 @@ zhipu-coding-plan:
         );
     }
 
-    /// 探活必须真的问一句「这个端口上有人吗」：空端口（本次故障的状态）判死，
-    /// 有监听判活。判反了要么永远不修（现状），要么把别的实例抢过来。
+    /// 探活必须问出「端口上是不是本应用的转发器」：
+    /// - TCP 可连但不应答 HTTP 的端口（Windows 系统服务占用动态端口时的形态）
+    ///   必须判死——2026-11-12 事故现场，判活就等于配置永不修复；
+    /// - 真正的转发器必须判活，否则每次起会话都会踩掉一份有效配置；
+    /// - 已关闭的端口必须判死。
     #[test]
-    fn loopback_probe_distinguishes_live_and_dead_ports() {
-        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("bind");
-        let port = listener.local_addr().expect("local_addr").port();
-        assert!(loopback_port_alive(port), "有监听器的端口必须判活");
-        drop(listener);
-        // 关闭后 Windows 立即 RST；给一小段时间兜住内核回收
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while loopback_port_alive(port) && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(!loopback_port_alive(port), "已关闭的端口必须判死");
+    fn forwarder_probe_requires_health_endpoint() {
+        // 裸监听器：内核完成握手，无人应答 HTTP（等价于被 svchost 抢走的端口）
+        let bare = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let bare_port = bare.local_addr().expect("local_addr").port();
+        assert!(
+            !forwarder_healthy(bare_port),
+            "TCP 可连但无 /health 响应的端口必须判死"
+        );
+        drop(bare);
+
+        // 真转发器的 /health：与启动路径共用同一个 handler
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("构建测试运行时失败");
+        runtime.block_on(async {
+            let listener = bind_listener(0);
+            let port = listener.local_addr().expect("local_addr").port();
+            let listener = tokio::net::TcpListener::from_std(listener).expect("from_std");
+            let state = ProxyState(Arc::new(Mutex::new(ProxyRuntime {
+                port,
+                token: "test-token".into(),
+                device_mid: "11111111-2222-4333-8444-555555555555".into(),
+            })));
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, build_router(state)).await;
+            });
+            // 探活是阻塞调用：放阻塞线程池，别占住 runtime 的工作线程
+            let healthy = tokio::task::spawn_blocking(move || forwarder_healthy(port))
+                .await
+                .expect("探活任务结束");
+            assert!(healthy, "真转发器的端口必须判活");
+        });
     }
 
     /// 真实文件端到端：`~/.omp/agent/models.yml` 里配着一个没人服务的端口

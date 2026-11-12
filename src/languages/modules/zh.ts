@@ -881,11 +881,12 @@ export default {
     askMultiHint: '可选多项，请在下方第 4 项输入框里一并说明',
     askRecommended: '推荐',
     askCustomPlaceholder: '也可以直接输入自定义回答（多项请在此一并说明）',
+    askCustomDisabled: '已选择选项，如需自定义请先取消选择',
     askPreviousQuestion: '上一题',
     askNextQuestion: '下一题',
     askNext: '继续',
     askDialogTitle: '待用户确认问题',
-    askKeyboardHint: '↑ ↓ 移动并选中，Enter 继续；第 4 项可直接输入，Enter 聚焦它，Esc 退回选项',
+    askKeyboardHint: '↑ ↓ 移动并选中，Enter 继续；自定义回答请用鼠标点输入框',
     // ask 提问弹窗超时（设置项 + 弹窗倒计时同一组文案）
     askTimeoutToggle: '提问超时自动按推荐项作答',
     askTimeoutLabel: '超时时长',

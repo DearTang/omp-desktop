@@ -221,12 +221,13 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
   })
 
   /**
-   * 方向键必须能移到第 4 项（自由输入框）。
+   * 方向键只在选项之间循环。
    *
-   * 回归：askHighlight 的循环此前只按 options.length 取模，第 4 项永远高亮不了
-   * ——键盘用户只能靠 Tab 或鼠标才能进输入框，「↑↓ 走完所有选项」的约定不成立。
+   * 自由输入框**不是**高亮序列成员（v1.62.0 曾把它算成第 4 项，随后因「填了文本
+   * 后点选项不生效」回退）：它在单选已选时是禁用态，参与导航只会把用户带到一格
+   * 不能用的行上。想填自定义回答：取消选择后用鼠标点输入框。
    */
-  it('方向键可移到第 4 项（自由输入框）', async () => {
+  it('方向键只在选项间循环，不进入自定义输入框', async () => {
     const request = askRequest()
     const { session } = makeSession({ goal: null, uiRequests: [request] })
     const wrapper = mount(UiRequestDialog, {
@@ -237,26 +238,38 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     await flush()
 
     const card = document.querySelector('.el-dialog .ui-request-ask') as HTMLElement
-    // 第 1 题有 2 个选项 + 第 4 项 = 3 个可高亮项；按两次 ↓ 落在第 4 项上
-    card.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
-    await flush()
-    card.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
-    await flush()
+    // 第 1 题有 2 个选项：按三次 ↓ 应绕回第 1 项，输入框始终不高亮。
+    // 每次派发后轮询到高亮落位：focusAskOption 自己挂了一个 nextTick，
+    // 连续派发会读到上一轮的旧 DOM。
+    for (let i = 0; i < 3; i += 1) {
+      card.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+      await flush()
+      await waitFor(() =>
+        [...document.querySelectorAll('.el-dialog .ask-option')].some(
+          (node) => (node.tagName === 'BUTTON' && (node.className ?? '').includes('is-highlight')),
+        ),
+      )
+    }
 
-    // 第 4 项那一行带高亮类，焦点也落到它的输入框里
-    expect(document.querySelector('.ask-option--custom')?.className ?? '').toContain('is-highlight')
-    expect(document.activeElement).toBe(
-      document.querySelector('.ask-option--custom input'),
+    // 关键断言：高亮始终落在选项按钮上，从未进入自定义输入框那一行。
+    // 不钉具体是哪一项——focusAskOption 走 nextTick，之后的响应式更新会再重渲染。
+    const highlighted = [...document.querySelectorAll('.el-dialog .ask-option')].filter((node) =>
+      (node.className ?? '').includes('is-highlight'),
     )
+    expect(highlighted, '应恰有一个高亮项').toHaveLength(1)
+    expect(highlighted[0]?.tagName, '高亮项必须是选项按钮，不是自定义输入框').toBe('BUTTON')
+    expect(document.querySelector('.ask-option--custom')?.className ?? '').not.toContain('is-highlight')
     wrapper.unmount()
   })
 
   /**
-   * 第 4 项上按空格 = 光标进输入框（不写草稿）。
+   * Enter = 推进（下一题 / 提交），不替输入框聚焦。
    *
-   * 与「空格 = 选中选项」分开：输入框不是选项，选中它没有意义，用户要的是开始打字。
+   * 自由输入框不是高亮序列成员（见上一个用例），Enter 因此只有一种语义：与页脚
+   * 「继续」按钮同一条出口。第 2 题填完文本要推进，用输入框内的 @keydown.enter
+   * （confirmAskCustom 复用 askAdvance，不会跳过剩余题目）。
    */
-  it('第 4 项上按空格把焦点送进输入框', async () => {
+  it('Enter 推进到下一题，不进输入框', async () => {
     const request = askRequest()
     const { session, calls } = makeSession({ goal: null, uiRequests: [request] })
     const wrapper = mount(UiRequestDialog, {
@@ -267,52 +280,12 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     await flush()
 
     const card = document.querySelector('.el-dialog .ui-request-ask') as HTMLElement
-    card.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
-    await flush()
-    card.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
-    await flush()
-    card.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }))
-    await flush()
-
-    expect(document.activeElement).toBe(document.querySelector('.ask-option--custom input'))
-    // 空格不进草稿：没有选项被选中，也没有提交
-    const chosen = [...document.querySelectorAll('.el-dialog .ask-option.is-chosen')]
-    expect(chosen).toHaveLength(0)
-    expect(calls.find((c) => c.method === 'respondUi')).toBeFalsy()
-    wrapper.unmount()
-  })
-
-  /**
-   * 第 4 项上按 Enter = 聚焦输入框，**不翻页**。
-   *
-   * 回归：焦点落在 `.el-dialog` 容器上时，方向键已能把高亮移到第 4 项，但那时的
-   * Enter 走的是 askAdvance——第 2 题填完文本按 Enter 会直接跳到第 3 题，
-   * omp 收齐 N 份答案的契约被绕过（少答一题整份被拒）。
-   * 提交语义只由输入框内的 @keydown.enter 承担（见上一用例）。
-   */
-  it('第 4 项上按 Enter 只聚焦输入框，不翻页也不提交', async () => {
-    const request = askRequest()
-    const { session, calls } = makeSession({ goal: null, uiRequests: [request] })
-    const wrapper = mount(UiRequestDialog, {
-      props: { session },
-      global: { plugins: [ElementPlus, i18n] },
-      attachTo: document.body,
-    })
-    await flush()
-
-    const card = document.querySelector('.el-dialog .ui-request-ask') as HTMLElement
-    // 第 1 题：2 个选项 + 第 4 项，按两次 ↓ 落在第 4 项
-    card.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
-    await flush()
-    card.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
-    await flush()
-
     card.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
     await flush()
 
-    // 焦点进输入框，仍停在第 1 题，没有发出应答
-    expect(document.activeElement).toBe(document.querySelector('.ask-option--custom input'))
-    expect(document.querySelector('.el-dialog .ask-pager-count')?.textContent?.trim()).toBe('1 / 2')
+    // 焦点没有进输入框，翻到了第 2 题，也没有直接提交（第 2 题还没答）
+    expect(document.activeElement).not.toBe(document.querySelector('.ask-option--custom input'))
+    expect(document.querySelector('.el-dialog .ask-pager-count')?.textContent?.trim()).toBe('2 / 2')
     expect(calls.find((c) => c.method === 'respondUi')).toBeFalsy()
     wrapper.unmount()
   })
@@ -537,12 +510,13 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
   })
 
   /**
-   * 自由输入框 = 第 4 个选项：选中别的选项后直接打字，自动让位。
+   * 已选选项后输入框禁用：想填自定义回答必须先取消选择。
    *
-   * 旧行为是输入框被 disabled + 「如需自定义请先取消选择」——用户得先手动取消
-   * 已选项才能打字。现在按「第 4 项」处理：一打字就清掉其他已选项，无需取消。
+   * 这是 v1.62.0 之前的口径（那一版把输入框做成「第 4 项」、打字自动取消已选项，
+   * 但反向漏了——点选项不清文本，导致「填了文本后点选项不生效」）。互斥的两个
+   * 答案由 UI 层二选一，omp 的单选校验不会收到双答案。
    */
-  it('已选选项后再打字，自动切到第 4 项（无需先取消选择）', async () => {
+  it('已选选项后输入框禁用，取消选择后才可打字', async () => {
     const request = askRequest()
     const { session, calls } = makeSession({ goal: null, uiRequests: [request] })
     const wrapper = mount(UiRequestDialog, {
@@ -552,22 +526,27 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     })
     await flush()
 
-    // 第 1 题先点一个选项
+    // 第 1 题先点一个选项（默认已预选推荐项，这里点另一个以切换）
     const optionButtons = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
-    optionButtons.find((b) => (b.textContent ?? '').includes('PostgreSQL'))?.click()
+    optionButtons.find((b) => (b.textContent ?? '').includes('SQLite'))?.click()
     await flush()
 
-    // 直接打字：输入框必须仍可写，且其他选项被自动取消
     const input = [...document.querySelectorAll('.el-dialog input')].find(
       (el) => (el.getAttribute('placeholder') ?? '').includes('自定义'),
     ) as HTMLInputElement | undefined
-    expect(input?.disabled).toBeFalsy()
+    // 选了选项 → 输入框禁用（文案也换成「先取消选择」）
+    expect(input?.disabled).toBe(true)
+    expect(input?.placeholder ?? '').toContain('取消选择')
+
+    // 取消选择（点已选项）→ 输入框解锁，可以打字
+    optionButtons.find((b) => (b.textContent ?? '').includes('SQLite'))?.click()
+    await flush()
+    expect(input?.disabled).toBe(false)
     input!.value = '用 MySQL'
     input!.dispatchEvent(new Event('input', { bubbles: true }))
     await flush()
-    expect(
-      (optionButtons.find((b) => (b.textContent ?? '').includes('PostgreSQL'))?.className ?? ''),
-    ).not.toContain('is-chosen')
+    // 反向互斥：点了选项会清掉文本（见 toggleAskOption），这里只验证解锁后可写
+    expect(input?.value).toBe('用 MySQL')
 
     // 翻到第 2 题（多选）并提交：第 1 题只发文本，不与选项并存（omp 单选契约）
     const next = [...document.querySelectorAll('.el-dialog button')].find((b) =>
@@ -863,12 +842,13 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
   })
 
   /**
-   * 第 4 项输入框里按 Esc = 退出输入态，把键盘导航交还给选项序列。
+   * 输入框里的键盘一律放行，Esc 也不例外。
    *
-   * 焦点必须离开输入框：否则 ↑↓ 归光标、空格归输入，键盘用户就没法用方向键
-   * 回到选项 1-3。Esc 也不得忽略整张卡片——忽略走焦点在容器上的 Esc。
+   * 自由输入框不再是高亮序列成员，没有「退出输入态把键盘交还选项」这一步；
+   * 输入控件内的按键（↑↓ 移动光标、Esc 归输入法/浏览器）不该被卡片劫持。
+   * 要放弃整张提问：焦点移出输入框后按 Esc，或点页脚「取消」。
    */
-  it('第 4 项输入框里按 Esc 把焦点交还给选项，不取消卡片', async () => {
+  it('输入框里按 Esc 不取消卡片（输入控件放行）', async () => {
     const request = askRequest()
     const { session, calls } = makeSession({ goal: null, uiRequests: [request] })
     const wrapper = mount(UiRequestDialog, {
@@ -878,26 +858,17 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     })
     await flush()
 
-    // 落到第 4 项（第 1 题：2 个选项 + 输入框）
-    const card = document.querySelector('.el-dialog .ui-request-ask') as HTMLElement
-    card.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
-    await flush()
-    card.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
-    await flush()
-    await waitFor(() => document.activeElement === document.querySelector('.ask-option--custom input'))
-
-    // 输入框里按 Esc：焦点回到选项按钮（不是输入框），卡片也没有被取消。
-    // focusAskOption 自己挂了一个 nextTick，所以这里等「焦点确实搬走了」再断言。
     const input = document.querySelector('.ask-option--custom input') as HTMLInputElement
     input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
-    await waitFor(() => document.activeElement !== null && document.activeElement !== input)
-    expect(document.activeElement).toBe(document.querySelectorAll('.el-dialog .ask-option')[1])
+    await flush()
+
     expect(calls.find((c) => c.method === 'respondUi')).toBeFalsy()
 
-    // Esc 之后方向键重新可用：↓ 把高亮（与焦点）搬到第 4 项
-    card.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
-    await waitFor(() => document.activeElement === document.querySelector('.ask-option--custom input'))
-    expect(document.querySelector('.ask-option--custom')?.className ?? '').toContain('is-highlight')
+    // 焦点在卡片容器上时 Esc 才是「放弃作答」
+    const card = document.querySelector('.el-dialog .ui-request-ask') as HTMLElement
+    card.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await flush()
+    expect(calls.find((c) => c.method === 'respondUi')).toBeTruthy()
     wrapper.unmount()
   })
 

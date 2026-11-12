@@ -302,10 +302,17 @@ function askDraft(id: string): AskDraft {
  * 点选：单选语义——点已选项取消（用户想要空答案），点别的项替换。
  *
  * 多选问题也走这里：桌面端不提供勾选多个（要答多项请在自由输入框里用文字说明）。
+ *
+ * **点选项即清空自由文本**：互斥的两个答案只能留一个。不清的话用户先打了字、
+ * 再点选项，`buildAnswer` 看到 custom 非空仍发旧文本——点的选项像没生效
+ * （2026-11-12 用户报「无法修改选项」的根因）。反向由 `customDisabled` 保证：
+ * 选了选项后输入框禁用，用户想改回文本须先取消选择，届时文本已被清掉、
+ * 本来也要重打，没有损失。
  */
 function toggleAskOption(questionId: string, label: string): void {
   const draft = askDraft(questionId)
   draft.selected = draft.selected.includes(label) && draft.selected.length === 1 ? [] : [label]
+  draft.custom = ''
   // 触发响应式（draft 是嵌套对象，替换整体引用最稳）
   askDrafts.value = { ...askDrafts.value, [questionId]: draft }
 }
@@ -315,20 +322,38 @@ function isAskChosen(questionId: string, label: string): boolean {
 }
 
 /**
- * 键盘选中（空格）：设为该项。
+ * 单选问题已选中选项时，不再接受自由文本。
+ *
+ * omp 侧校验 `!multi && (selected.length>1 || selected.length>0 && custom)` 直接抛
+ * `is single-select but carries more than one answer`（实测 omp 18.8.4），两个都发
+ * 会让整份响应被拒、用户答案全丢。
+ *
+ * 用「禁用输入框」而不是「点选项时清空文本」：后者会把用户已经打好的半段字抹掉，
+ * 而前者只是让用户在两个答案之间明确二选一。多选问题不禁用——omp 允许多选带文本。
+ */
+function customDisabled(questionId: string): boolean {
+  return !askCurrent.value?.multi && askDraft(questionId).selected.length > 0
+}
+
+/**
+ * 键盘选中（空格 / 方向键落点）：设为该项。
  *
  * 与点击的 `toggleAskOption` 的差别只在「重复落同项」：点击已选中项是「取消选择」
  * （用户想要空答案），而键盘按空格重复落在同一项上应当保持选中——否则键盘用户
  * 连按两次空格就把答案清空了，没有任何提示。
+ *
+ * 同样清空自由文本（与 toggleAskOption 同一条互斥规则，见那边的说明）——
+ * 键盘路径漏掉的话，鼠标与键盘会给出不同结果。
  */
 function selectAskOption(questionId: string, label: string): void {
   const draft = askDraft(questionId)
   draft.selected = [label]
+  draft.custom = ''
   askDrafts.value = { ...askDrafts.value, [questionId]: draft }
 }
 
 /**
- * 自由输入框里按 Enter = 确认第 4 项。
+ * 自由输入框里按 Enter = 确认本答案。
  *
  * 与点「继续 / 确认」同一条出口：非末题先翻页（本框的答案已写进草稿），
  * 末题走 confirmAsk。复用 askAdvance 而不是直接 confirmAsk——否则在第 2 题
@@ -339,38 +364,12 @@ function confirmAskCustom(): void {
 }
 
 /**
- * 第 4 项输入框里按 Esc = 退出输入态，把键盘导航交还给选项序列。
- *
- * 焦点从输入框上移开后，卡片上的方向键与空格才能选中选项（输入控件内这些键归
- * 光标）。落点取最后一个选项：Esc 的语义是「往回退一步」，退到刚过来的那一格；
- * 若仍落在第 4 项上，等于没退出输入态。ESC 也不忽略整张卡片——忽略走焦点在
- * 容器上时的 Esc，两者不冲突。
- */
-function onAskCustomEsc(): void {
-  const options = askCurrent.value?.options ?? []
-  askHighlight.value = Math.max(options.length - 1, 0)
-  focusAskOption(askHighlight.value)
-}
-
-/**
- * 自由输入框 = 第 4 个选项。
- *
- * 用户一旦在里面打字，就当作选中第 4 项：**自动清掉其他已选项**，不需要用户
- * 先手动取消。反过来仍成立——点别的选项会清掉文本（toggleAskOption）。
- * 与 omp 的单选契约一致：文本与选项只发一个，谁在后谁生效。
- */
-function onAskCustomInput(questionId: string, value: string): void {
-  const draft = askDraft(questionId)
-  if (value) draft.selected = []
-  askDrafts.value = { ...askDrafts.value, [questionId]: draft }
-}
-
-/**
  * 组装一条答案。
  *
  * **单选必须二选一**：omp 服务端校验会抛 `is single-select but carries more than one
- * answer`（实测 omp 18.8.4：`if(!multi && (selected.length>1 || selected.length>0 && custom))`），
- * 两个都发会导致整份响应被拒、用户答案全丢。
+ * answer`（实测 omp 18.8.4：`if(!multi && (selected.length>1 || selected.length>0 && custom))`，
+ * 两个都发会导致整份响应被拒、用户答案全丢。互斥由 `customDisabled` 在 UI 层保证
+ * （单选选了选项 → 输入框禁用），这里仍按「custom 非空则只发文本」防御一次。
  *
  * **多选一律按单选发**：桌面端不支持勾选多个选项（复选框形态会让「到底选了几个」
  * 在窄卡片上看不出来，且模型问多选时通常给的是短标签，组合选择很少见）。界面只让
@@ -646,10 +645,10 @@ onBeforeUnmount(() => {
 })
 
 /**
- * 把焦点落到第 index 个可选项上，下标覆盖第 4 项（自由输入框）。
+ * 把焦点落到第 index 个选项上。
  *
- * 选项本身是 button（直接 focus 它）；第 4 项是包着 MyInput 的 div，
- * 要 focus 里面的 input。方向键的循环靠这个函数在选项与输入框之间搬焦点。
+ * 选项本身是 button（直接 focus 它）。自由输入框不是高亮序列成员（见
+ * onAskKeydown 的说明），这里只搬选项焦点。
  */
 function focusAskOption(index: number): void {
   void nextTick(() => {
@@ -658,13 +657,6 @@ function focusAskOption(index: number): void {
     if (!node) return
     const focusable = node.tagName === 'BUTTON' ? node : node.querySelector<HTMLElement>('input')
     focusable?.focus()
-  })
-}
-
-/** 第 4 项（自由输入框）：光标进去，让用户直接打字 */
-function focusAskCustom(): void {
-  void nextTick(() => {
-    askOptionGroup.value?.querySelector<HTMLInputElement>('.ask-option--custom input')?.focus()
   })
 }
 
@@ -713,11 +705,10 @@ function askGoPage(delta: number): void {
  * - **Enter = 推进**，与页脚「继续」按钮同一语义。若 Enter 也用来选中，
  *   焦点停在某个选项上时按两下就会把刚选的那项又切掉（双击陷阱）。
  *
- * 高亮项下标覆盖第 4 项（自由输入框）：它也是选项序列的一员，方向键要在
- * 选项与输入框之间循环。**移到第 4 项 = 清掉已选项**：那一格的答案是用户自己
- * 敲的文本，草稿里留着选项会让 omp 的双答案校验拒掉整份应答（单选契约）。
- * 末项按空格同样只聚焦输入框；末项按 Enter 也只聚焦输入框
- * （提交由输入框内的 @keydown.enter 负责）。
+ * **高亮序列只含选项**：自由输入框不是序列成员（v1.62.0 曾把它算成第 4 项，
+ * 方向键要循环到它、Enter/空格要替它聚焦，键盘路径随之多出两条分支；而它在
+ * 单选已选时是禁用态，根本不该参与导航）。想填自定义回答：先用鼠标点它，
+ * 或在单选未选时直接打字。
  *
  * **焦点在输入框里时一律放行**：自由回答框是输入控件，↑↓ 是移动光标、
  * Enter 是确认输入。卡片若抢走这些键，用户就没法正常打字。
@@ -752,47 +743,26 @@ function onAskKeydown(event: KeyboardEvent): void {
   // **Esc 例外**：这些按钮没有 Esc 语义，焦点停在它们上面时 Esc 仍是「放弃作答」，
   // 早先把按钮整类豁免掉，Esc 跟着一起失灵（翻页后焦点落在页脚按钮上时尤其明显）。
   if (target.closest('button') && !(target.closest('.ask-option') || event.key === 'Escape')) return
-  // 可高亮项总数 = 选项 + 第 4 项（自由输入框）
-  const total = options.length + 1
-  const customIndex = options.length
   if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    if (!options.length) return
     event.preventDefault()
     const delta = event.key === 'ArrowDown' ? 1 : -1
-    const next = (askHighlight.value + delta + total) % total
+    const next = (askHighlight.value + delta + options.length) % options.length
     askHighlight.value = next
     focusAskOption(next)
     // 移动即选中：绿色跟着光标走，不留在默认项上（用户报「光标在 3、绿底还在 1」）。
-    // 第 4 项例外——那一格清空选中，答案以用户敲的文本为准（单选二选一契约）。
-    if (next === customIndex) {
-      const draft = askDraft(question.id)
-      draft.selected = []
-      askDrafts.value = { ...askDrafts.value, [question.id]: draft }
-      return
-    }
     const label = options[next]?.label
     if (label) selectAskOption(question.id, label)
     return
   }
   if (event.key === ' ') {
+    if (!options.length) return
     event.preventDefault()
-    if (askHighlight.value === customIndex) {
-      // 末项（自由输入框）：空格 = 光标进去，让用户直接打字
-      focusAskCustom()
-      return
-    }
     const label = options[askHighlight.value]?.label
     if (label) selectAskOption(question.id, label)
     return
   }
   if (event.key === 'Enter') {
-    // 末项（自由输入框）按 Enter = 光标进去，与页脚「继续/确认」按钮分开：
-    // 焦点在容器上按 Enter 若直接 askAdvance，第 2 题填完文本就会跳过第 3 题
-    // （omp 收齐 N 份答案的契约被破坏）。进去之后由 @keydown.enter 走 confirmAskCustom。
-    if (askHighlight.value === customIndex) {
-      event.preventDefault()
-      focusAskCustom()
-      return
-    }
     event.preventDefault()
     askAdvance()
     return
@@ -1076,20 +1046,22 @@ function confirmEditor() {
             </span>
           </button>
 
-          <!-- 第 4 项：自由输入。多选问题也走这里说明（桌面端不勾选多个）。
-               输入框与上面选项等高（32px，走 EP 默认尺寸，不再 size="small"），
-               宽度撑满编号右侧的剩余空间，视觉上与选项 1-3 是同一行。 -->
-          <div
-            class="ask-option ask-option--custom"
-            :class="{ 'is-highlight': askHighlight === askCurrent.options.length }"
-          >
+          <!-- 自由输入：不在键盘高亮序列里（v1.62.0 曾把它算成第 4 项，方向键要
+               循环到它、Enter/空格要替它聚焦，键盘路径随之多出两条分支；而它在
+               单选已选时是禁用态，根本不该参与导航）。
+               单选已选 → 整框禁用（customDisabled）：omp 拒绝「选项 + 文本」并存的
+               答案，禁用比「点选项时抹掉已打好的字」更符合用户预期。 -->
+          <div class="ask-option ask-option--custom">
             <span class="ask-index" aria-hidden="true">{{ (askCurrent.options?.length ?? 0) + 1 }}.</span>
             <MyInput
               v-model="askDraft(askCurrent.id).custom"
-              :placeholder="t('omp.askCustomPlaceholder')"
-              @update:model-value="(value: string) => onAskCustomInput(askCurrent.id, value)"
+              :disabled="customDisabled(askCurrent.id)"
+              :placeholder="
+                customDisabled(askCurrent.id)
+                  ? t('omp.askCustomDisabled')
+                  : t('omp.askCustomPlaceholder')
+              "
               @keydown.enter="confirmAskCustom"
-              @keydown.esc="onAskCustomEsc"
             />
           </div>
         </div>

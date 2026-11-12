@@ -883,11 +883,12 @@ export default {
     askMultiHint: 'Multiple answers allowed — list them all in option 4 below',
     askRecommended: 'Recommended',
     askCustomPlaceholder: 'Or type a custom answer (list multiple here if needed)',
+    askCustomDisabled: 'An option is selected — deselect it to type a custom answer',
     askPreviousQuestion: 'Previous question',
     askNextQuestion: 'Next question',
     askNext: 'Continue',
     askDialogTitle: 'Question awaiting your confirmation',
-    askKeyboardHint: '↑ ↓ to move and select, Enter to continue; option 4 is free text — Enter focuses it, Esc returns to the options',
+    askKeyboardHint: '↑ ↓ to move and select, Enter to continue; click the input box for a custom answer',
     // ask dialog auto-answer timeout (settings + countdown share these strings)
     askTimeoutToggle: 'Auto-answer with the recommended option on timeout',
     askTimeoutLabel: 'Timeout',

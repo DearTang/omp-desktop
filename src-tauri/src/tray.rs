@@ -1,4 +1,4 @@
-//! 系统托盘：左键点击弹菜单。
+//! 系统托盘：左键双击打开主窗口，右键弹配额菜单。
 //!
 //! 配额区按**供应商**分组，每组下列各档 metric（`每5小时 已用 37%`）。
 //! 数据由主窗口轮询后经 `broadcast_quota` 广播 `quota://updated`，本模块只解析
@@ -11,7 +11,7 @@ use std::sync::Mutex;
 
 use tauri::{
     menu::{IsMenuItem, Menu, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu},
-    tray::TrayIconBuilder,
+    tray::{MouseButton, TrayIconBuilder},
     App, AppHandle, Emitter, Listener, Manager,
 };
 
@@ -98,7 +98,9 @@ pub fn setup(app: &App) -> tauri::Result<()> {
         )
         .tooltip("OMP Desktop")
         .menu(&menu)
-        .show_menu_on_left_click(true)
+        // 菜单只归右键：左键单击弹菜单会把「点一下看窗口」的常规预期变成弹列表，
+        // 且左键那一下也会顺带触发双击的前半段，观感是「菜单闪一下就消失」。
+        .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show_main" => crate::focus_main_window(app),
             "toggle_ball" => crate::float::toggle_ball(app),
@@ -109,6 +111,13 @@ pub fn setup(app: &App) -> tauri::Result<()> {
             "restart" => crate::restart_app(app),
             "quit" => app.exit(0),
             _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            // 左键双击打开主窗口。单击留给「取消最小化」之外的默认行为（无），
+            // 不在单击时也打开窗口：左键单击弹菜单关掉后，用户多点一下会误开窗口。
+            if let tauri::tray::TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } = event {
+                crate::focus_main_window(tray.app_handle());
+            }
         })
         .build(app)?;
 
