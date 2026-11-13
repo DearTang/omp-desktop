@@ -468,17 +468,27 @@ fn optional_number(
 
 /// 时间戳：秒 / 毫秒 epoch（数字或数字串）或 ISO 串 → RFC3339(UTC)。
 /// 与声明式时代同一套归一化，脚本作者不必自己换算。
+///
+/// 0 / 负数 / 空串是上游「这一档没有重置时刻」的占位值（StepFun Token Plan
+/// 把速率字段与重置时刻一起置 0），按「没给」处理：当错误会让整条源失效，
+/// 而它本来只说明该档没有重置时间。写错的字段值（`"abc"`）仍报错，便于定位。
 fn optional_timestamp(
     object: &serde_json::Map<String, Value>,
     field: &str,
 ) -> Result<String, String> {
-    match object.get(field) {
-        None | Some(Value::Null) => Ok(String::new()),
-        Some(value) => timestamp_to_rfc3339(value)
-            .map(Some)
-            .ok_or_else(|| format!("字段 {field} 不是有效时间戳：{value}"))
-            .map(Option::unwrap_or_default),
+    let Some(value) = object.get(field) else {
+        return Ok(String::new());
+    };
+    if let Some(converted) = timestamp_to_rfc3339(value) {
+        return Ok(converted);
     }
+    let absent = matches!(value, Value::Null)
+        || as_number(value).map_or(false, |number| number <= 0.0)
+        || value.as_str().map_or(false, |text| text.trim().is_empty());
+    if absent {
+        return Ok(String::new());
+    }
+    Err(format!("字段 {field} 不是有效时间戳：{value}"))
 }
 
 fn type_name(value: &Value) -> &'static str {
@@ -637,6 +647,32 @@ function extract(response) {
         let script = "function extract(r) { return { metrics: [{ key: 'a', kind: 'count', used: true }] } }";
         let error = run_extractor(script, &json!({})).expect_err("布尔必须被拒");
         assert!(error.contains("不是有效数字"), "{error}");
+        assert!(error.contains("metrics[0]"), "要带定位：{error}");
+    }
+
+    /// 0 / 空串是「这一档没有重置时刻」的占位值（StepFun Token Plan 实测），
+    /// 按「没给」处理；写错的串仍报错并带定位。
+    #[test]
+    fn zero_timestamp_means_absent_not_invalid() {
+        let script = r#"
+function extract(r) {
+  return { metrics: [
+    { key: 'a', kind: 'count', used: 1, resetsAt: 0 },
+    { key: 'b', kind: 'count', used: 1, resetsAt: '0' },
+    { key: 'c', kind: 'count', used: 1, resetsAt: '' },
+  ] }
+}
+"#;
+        let out = run_extractor(script, &json!({})).expect("0 应视为没给");
+        assert_eq!(out.metrics.len(), 3);
+        assert!(
+            out.metrics.iter().all(|metric| metric.resets_at.is_empty()),
+            "0 是「无重置时刻」，不是 epoch 起点"
+        );
+
+        let script = "function extract(r) { return { metrics: [{ key: 'a', kind: 'count', used: 1, resetsAt: 'abc' }] } }";
+        let error = run_extractor(script, &json!({})).expect_err("垃圾时间戳必须报");
+        assert!(error.contains("不是有效时间戳"), "{error}");
         assert!(error.contains("metrics[0]"), "要带定位：{error}");
     }
 

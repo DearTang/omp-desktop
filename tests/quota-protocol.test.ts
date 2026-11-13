@@ -121,15 +121,25 @@ describe('档位排序与选取', () => {
     expect(sortMetrics(both).map((m) => m.key)).toEqual(['balance', 'credits'])
   })
 
-  it('积分档不画环：按 kind 判，不只看有没有百分比', () => {
-    // StepFun Token Plan 的 Credit 档是 month 窗 + 有百分比，但绝对量比百分比
-    // 更有信息量，画成环只会出现一个看不懂的半环
+  it('积分档画环：有 total 就有参照系；余额档仍不参与', () => {
+    // Token Plan 主档现在直接是 month 窗的 percent 档；credits 档留给
+    // 旧自定义脚本（它们仍可能产出 kind=credits + usedPercent），不因升级丢环。
+    // 余额没有总量，画出来是看不懂的半环，仍排除。
     const creditPlan = snapshot([
       metric({ key: 'credits', kind: 'credits', window: 'month', usedPercent: 55, remaining: 385_640_000, total: 400_000_000 }),
       metric({ key: 'fiveHour', window: 'fiveHour', usedPercent: 25 }),
+      metric({ key: 'balance', kind: 'amount', window: 'none', remaining: 16 }),
     ])
-    expect(ringMetrics(creditPlan).map((m) => m.key)).toEqual(['fiveHour'])
+    expect(ringMetrics(creditPlan).map((m) => m.key)).toEqual(['fiveHour', 'credits'])
+    // primaryMetric 仍只认窗口占比档：面板高亮 / 主档语义不跟着变
     expect(primaryMetric(creditPlan)?.key).toBe('fiveHour')
+
+    // 只有积分档时球上也要出环（StepFun Pro 的真实形状：无五小时/周窗口）
+    const creditOnly = snapshot([
+      metric({ key: 'credits', kind: 'credits', window: 'month', usedPercent: 14.45, total: 100, remaining: 85.55 }),
+      metric({ key: 'balance', kind: 'amount', window: 'none', remaining: 16 }),
+    ])
+    expect(ringMetrics(creditOnly).map((m) => m.key)).toEqual(['credits'])
   })
 
   it('最紧张的一档按占比取最大；全无占比时退化为第一个有余额的', () => {
@@ -176,6 +186,27 @@ describe('值文案与配色', () => {
     expect(metricValueText(metric({ key: 'a', kind: 'amount', remaining: 12.5, unit: 'USD' }))).toBe('剩余 12.50 USD')
     expect(metricValueText(metric({ key: 'a', kind: 'credits', remaining: 3000, unit: '积分' }))).toBe('剩余 3,000 积分')
     expect(metricValueText(metric({ key: 'a', kind: 'amount', remaining: 3 }))).toBe('剩余 3')
+  })
+
+  it('脚本显式 label 的绝对量档：标签说明口径，值只给数字', () => {
+    const used = metric({
+      key: 'creditsUsed',
+      kind: 'amount',
+      window: 'month',
+      label: '已用积分',
+      unit: 'Credit',
+      remaining: 1_155_781_433,
+    })
+    const avail = metric({
+      key: 'creditsAvail',
+      kind: 'amount',
+      window: 'month',
+      label: '可用积分',
+      unit: 'Credit',
+      remaining: 6_844_218_567,
+    })
+    expect(metricValueText(used)).toBe('1,155,781,433 Credit')
+    expect(metricValueText(avail, 'remaining')).toBe('6,844,218,567 Credit')
   })
 
   it('只给 used 时退回已用文案；全空给占位符', () => {

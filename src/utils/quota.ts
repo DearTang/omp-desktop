@@ -185,16 +185,16 @@ export function primaryMetric(snapshot: QuotaSnapshot | null | undefined): Quota
 }
 
 /**
- * 悬浮球双环：前两档**占比档**（不足两档就少一档，不补位）。
+ * 悬浮球双环：前两档（不足两档就少一档，不补位）。
  *
- * 判据是 `kind === 'percent'` 而不只是"有百分比"：StepFun Token Plan 的 Credit 档
- * 也是 month 窗 + 有百分比，但它的绝对量（385M/400M）比百分比更有信息量，
- * 而百分比画成环只会让球上出现一个看不懂的半环。元 / 积分 / 次数都不上球。
+ * 判据是 `percent` 或 `credits` 且有占比：credits 带 total（StepFun Token Plan
+ * 的月度 Credit 池），占比有参照系，能画成有意义的环；`amount`（余额）没有总量，
+ * 画出来是看不懂的半环，明确排除。`count` 档（月调用次数）同样不上球。
  */
 export function ringMetrics(snapshot: QuotaSnapshot | null | undefined): QuotaMetric[] {
   if (!snapshot) return []
   return sortMetrics(snapshot.metrics)
-    .filter((metric) => metric.kind === 'percent' && metricPercent(metric) != null)
+    .filter((metric) => (metric.kind === 'percent' || metric.kind === 'credits') && metricPercent(metric) != null)
     .slice(0, 2)
 }
 
@@ -253,6 +253,14 @@ export function metricValueText(
 
   // 元 / 积分：恒定剩余口径，不受 mode 影响
   if (metricIsAbsolute(metric)) {
+    // 显式 label 的绝对量档（脚本给的「已用积分 / 可用积分」）：标签已说明口径，
+    // 值只给数字，不再叠「剩余 / 已用」前缀
+    if (metric.label.trim()) {
+      const value = remaining ?? used
+      if (value != null) {
+        return metric.unit ? `${formatQuotaNumber(value)} ${metric.unit}` : formatQuotaNumber(value)
+      }
+    }
     if (remaining != null) {
       return metric.unit
         ? `剩余 ${formatQuotaNumber(remaining)} ${metric.unit}`

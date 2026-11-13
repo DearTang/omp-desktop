@@ -344,7 +344,7 @@ function onContextMenu(event: MouseEvent): void {
               <span class="fb-pct">{{ ring5 != null ? Math.round(ring5) : '—' }}</span>
               <span class="fb-unit">%</span>
             </div>
-            <div class="fb-line fb-line-sub">
+            <div v-if="usedW != null" class="fb-line fb-line-sub">
               <span class="fb-pct-sm">{{ ringW != null ? Math.round(ringW) : '—' }}</span>
               <span class="fb-unit-sm">%</span>
             </div>

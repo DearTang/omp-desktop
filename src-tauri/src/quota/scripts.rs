@@ -282,13 +282,21 @@ fn step_script(international: bool) -> String {
 //   Coding Plan：five_hour_usage_left_rate / weekly_usage_left_rate 是剩余比例
 //   Token Plan：速率字段全 0（= 没有窗口），改看 plan_credit_rate_limit
 // credit_buckets 按 total/residual 汇总——各桶量级不同，不能把剩余比例相加。
+// Token Plan 主档只给月度占比（面板「每月 · 已用 x%」，悬浮球画环）；
+// 已用 / 可用积分作为补充指标跟在后面，标签说明口径，值只显示数字。
 function extract(response) {{
   const num = (value) => {{
     const n = Number(value)
     return Number.isFinite(n) ? n : undefined
   }}
+  // 0 / 负数 = 上游「没有重置时刻」的占位值，不能当时间戳传给应用
+  const ts = (value) => {{
+    const n = num(value)
+    return n !== undefined && n > 0 ? n : undefined
+  }}
   const body = response.rate ?? {{}}
   const metrics = []
+  const supplements = []
 
   // ---- Step Plan 订阅额度 ----
   const fiveHourReset = num(body.five_hour_usage_reset_time)
@@ -311,6 +319,17 @@ function extract(response) {{
   if (metrics.length === 0) {{
     const limit = body.plan_credit_rate_limit ?? {{}}
     const buckets = limit.credit_buckets ?? []
+    // 桶里最小的正时间戳：Pro 档 subscription_credit_reset_time 恒 0，
+    // 真正有值的是 expire_at（额度到期时刻），主档按时间窗显示「重置」
+    const earliest = (field) => {{
+      let best
+      for (const bucket of buckets) {{
+        const at = ts(bucket[field])
+        if (at !== undefined && (best === undefined || at < best)) best = at
+      }}
+      return best
+    }}
+    const creditReset = ts(limit.subscription_credit_reset_time) ?? earliest('next_reset_at') ?? earliest('expire_at')
     let total = 0, residual = 0, valid = buckets.length > 0
     for (const bucket of buckets) {{
       const t = num(bucket.credit_total), r = num(bucket.credit_residual)
@@ -320,19 +339,26 @@ function extract(response) {{
       residual += r
     }}
     if (valid) {{
+      const used = total - residual
+      // 主档只讲占比：面板「每月 · 已用 14%」，悬浮球直接画环。
+      // 绝对值进补充指标，标签已说明口径（已用/可用），值只显示数字。
       metrics.push({{
-        key: 'credits', kind: 'credits', window: 'month', unit: 'Credit',
-        used: total - residual, total, remaining: residual,
-        resetsAt: num(limit.subscription_credit_reset_time),
+        key: 'credits', kind: 'percent', window: 'month', unit: '%',
+        usedPercent: total > 0 ? (used / total) * 100 : 0,
+        resetsAt: creditReset,
       }})
+      supplements.push(
+        {{ key: 'creditsUsed', kind: 'amount', window: 'month', label: '已用积分', unit: 'Credit', remaining: used }},
+        {{ key: 'creditsAvail', kind: 'amount', window: 'month', label: '可用积分', unit: 'Credit', remaining: residual }},
+      )
     }} else {{
       // 桶不可用：退回复苏/加油包剩余比例（取第一个在 (0,1] 内的）
       const rate = num(limit.subscription_credit_left_rate) ?? num(limit.topup_credit_left_rate)
       if (rate !== undefined && rate > 0 && rate <= 1) {{
         metrics.push({{
-          key: 'credits', kind: 'credits', window: 'month', unit: 'Credit',
+          key: 'credits', kind: 'percent', window: 'month', unit: '%',
           usedPercent: (1 - rate) * 100,
-          resetsAt: num(limit.subscription_credit_reset_time),
+          resetsAt: creditReset,
         }})
       }}
     }}
@@ -350,7 +376,7 @@ function extract(response) {{
     planName: response.planName ?? '',
     accountLabel: '',
     metrics,
-    supplements: [],
+    supplements,
   }}
 }}
 "#
@@ -613,9 +639,17 @@ mod tests {
             "速率字段全 0 不构成窗口"
         );
         assert_eq!(out.metrics[0].key, "credits");
-        assert_eq!(out.metrics[0].total, Some(800_000_000.0), "两桶量级相同可汇总");
-        assert_eq!(out.metrics[0].remaining, Some(785_640_000.0));
-        // 余额三档
+        assert_eq!(out.metrics[0].kind, "percent", "主档只讲占比");
+        assert_eq!(out.metrics[0].used_percent, Some(1.7950000000000002), "两桶汇总后的已用占比");
+        // 绝对量进补充指标：已用 / 可用两档，标签说明口径
+        assert_eq!(out.supplements.len(), 2, "已用积分 + 可用积分");
+        assert_eq!(out.supplements[0].key, "creditsUsed");
+        assert_eq!(out.supplements[0].label, "已用积分");
+        assert_eq!(out.supplements[0].remaining, Some(14_360_000.0));
+        assert_eq!(out.supplements[1].key, "creditsAvail");
+        assert_eq!(out.supplements[1].label, "可用积分");
+        assert_eq!(out.supplements[1].remaining, Some(785_640_000.0));
+        // 余额三档（仍留在主配额里）
         assert_eq!(out.metrics.iter().filter(|m| m.kind == "amount").count(), 3);
 
         // Coding Plan：有重置时刻 → 窗口档，剩余比例反转
@@ -646,8 +680,36 @@ mod tests {
         let out = run_extractor(&script, &partial).expect("桶不完整应回落比例");
         assert_eq!(out.metrics.len(), 1);
         assert_eq!(out.metrics[0].key, "credits");
+        assert_eq!(out.metrics[0].kind, "percent");
         assert_eq!(out.metrics[0].used_percent, Some(50.0), "剩余 0.5 → 已用 50%");
-        assert!(out.metrics[0].total.is_none(), "桶不可信时不给绝对量");
+        assert!(out.supplements.is_empty(), "桶不可信时不给绝对量");
+
+        // Pro 档实测形状：订阅重置时刻给 0，真正有值的是桶上的 expire_at。
+        // 0 不能当时间戳传下去（曾让整条源报「不是有效时间戳：0.0」），
+        // 时间要回退到额度到期时刻。
+        let no_reset = json!({
+            "rate": {
+                "status": 1, "plan_family": 2,
+                "plan_credit_rate_limit": {
+                    "subscription_credit_reset_time": "0",
+                    "credit_buckets": [{
+                        "type": 1,
+                        "credit_total": "8000000000",
+                        "credit_residual": "6844218567",
+                        "expire_at": "1796459196",
+                        "next_reset_at": "0",
+                    }],
+                },
+            },
+        });
+        let out = run_extractor(&script, &no_reset).expect("resetsAt=0 不该让整条查询失败");
+        assert_eq!(out.metrics[0].key, "credits");
+        assert_eq!(out.metrics[0].kind, "percent");
+        assert_eq!(out.metrics[0].used_percent, Some(14.447267912500001));
+        let expected = super::super::extract::timestamp_to_rfc3339(&json!(1796459196));
+        assert_eq!(out.metrics[0].resets_at, expected.unwrap(), "回退到桶的 expire_at");
+        assert_eq!(out.supplements[0].remaining, Some(1_155_781_433.0), "已用积分");
+        assert_eq!(out.supplements[1].remaining, Some(6_844_218_567.0), "可用积分");
     }
 
     /// 国际站脚本：头部写**自己站点的**真实地址（此前地址全在 Rust 里，

@@ -256,6 +256,29 @@ fn line_text(metric: &serde_json::Value, mode: DisplayMode) -> String {
     // 元 / 积分：恒定剩余口径，不受 mode 影响（与前端 `metricValueText` 同一规则）。
     // 余额是账户状态量，「已用 16 元」读不出还能调多少模型。
     if is_absolute(kind) {
+        // 显式 label 的绝对量档（已用积分 / 可用积分）：标签已说明口径，
+        // 值只给数字，不叠「剩余」前缀
+        let own_label = metric
+            .get("label")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .is_some();
+        if own_label {
+            if let Some(value) = metric.get("remaining").and_then(|v| v.as_f64()) {
+                let unit = metric.get("unit").and_then(|v| v.as_str()).unwrap_or("");
+                let quantity = if value.fract() == 0.0 {
+                    format!("{value:.0}")
+                } else {
+                    format!("{value:.2}")
+                };
+                return if unit.is_empty() {
+                    format!("{label}: {quantity}")
+                } else {
+                    format!("{label}: {quantity} {unit}")
+                };
+            }
+        }
         if let Some(remaining) = metric.get("remaining").and_then(|v| v.as_f64()) {
             let unit = metric.get("unit").and_then(|v| v.as_str()).unwrap_or("").to_string();
             return if unit.is_empty() {
@@ -519,7 +542,8 @@ fn tooltip_text(snapshots: &[serde_json::Value], primary: Option<&str>, mode: Di
         .into_iter()
         .take(MAX_TOOLTIP_METRICS)
         .collect();
-    // 每档的数值行与（可选的）重置行分开准备：先保证数值行全部进得去
+    // 每档的数值行与（可选的）时间行分开准备：先保证数值行全部进得去。
+    // credits 档的时间戳是额度**到期**时刻（上游只给 expire_at），不是重置时刻。
     let value_lines: Vec<String> = metrics.iter().map(|metric| line_text(metric, mode)).collect();
     let reset_lines: Vec<Option<String>> = metrics
         .iter()
@@ -529,7 +553,12 @@ fn tooltip_text(snapshots: &[serde_json::Value], primary: Option<&str>, mode: Di
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
-            (!resets_at.is_empty()).then(|| format!("重置: {}", fmt_reset(Some(resets_at))))
+            let label = if metric.get("kind").and_then(|v| v.as_str()) == Some("credits") {
+                "到期"
+            } else {
+                "重置"
+            };
+            (!resets_at.is_empty()).then(|| format!("{label}: {}", fmt_reset(Some(resets_at))))
         })
         .collect();
 
@@ -650,6 +679,25 @@ mod tests {
         assert_eq!(line_text(&metric, DisplayMode::Used), "额度剩余: 12.50 USD");
         let metric = json!({ "window": "none", "remaining": 3.0, "unit": "" });
         assert_eq!(line_text(&metric, DisplayMode::Used), "额度剩余: 3.00");
+    }
+
+    /// 脚本显式 label 的绝对量档（已用积分 / 可用积分）：标签已说明口径，
+    /// 值只给数字，不再叠「剩余」前缀；整数不带小数尾巴。
+    #[test]
+    fn labeled_absolute_metric_prints_bare_quantity() {
+        let used = json!({
+            "key": "creditsUsed", "kind": "amount", "window": "month",
+            "label": "已用积分", "unit": "Credit", "remaining": 1155781433.0
+        });
+        assert_eq!(line_text(&used, DisplayMode::Used), "已用积分: 1155781433 Credit");
+        let avail = json!({
+            "key": "creditsAvail", "kind": "amount", "window": "month",
+            "label": "可用积分", "unit": "Credit", "remaining": 6844218567.0
+        });
+        assert_eq!(line_text(&avail, DisplayMode::Remaining), "可用积分: 6844218567 Credit");
+        // 无 label 的余额档仍带「剩余」前缀
+        let balance = json!({ "kind": "amount", "window": "none", "unit": "CNY", "remaining": 16.0 });
+        assert_eq!(line_text(&balance, DisplayMode::Used), "额度剩余: 16.00 CNY");
     }
 
     /// 协议自带的 label 优先于时间窗推导：智谱的月度工具调用档 window=month

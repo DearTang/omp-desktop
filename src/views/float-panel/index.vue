@@ -795,7 +795,7 @@ function toneOf(metric: QuotaMetric): string {
               <div class="fp-block-copy">
                 <div class="fp-block-head">
                   <span class="fp-block-label">{{ metricLabel(metric) }}</span>
-                  <span v-if="metric.resetsAt" class="fp-block-reset">重置 {{ fmtReset(metric.resetsAt) }}</span>
+                  <span v-if="metric.resetsAt" class="fp-block-reset">{{ metric.kind === 'credits' ? '到期' : '重置' }} {{ fmtReset(metric.resetsAt) }}</span>
                 </div>
                 <span class="fp-block-value" :style="{ color: toneOf(metric) == 'idle' ? undefined : `var(--${toneOf(metric)})` }">
                   {{ metricValueText(metric, displayMode) }}
@@ -815,7 +815,7 @@ function toneOf(metric: QuotaMetric): string {
               <div class="fp-block-copy">
                 <div class="fp-block-head">
                   <span class="fp-block-label">{{ metricLabel(metric) }}</span>
-                  <span v-if="metric.resetsAt" class="fp-block-reset">重置 {{ fmtReset(metric.resetsAt) }}</span>
+                  <span v-if="metric.resetsAt" class="fp-block-reset">{{ metric.kind === 'credits' ? '到期' : '重置' }} {{ fmtReset(metric.resetsAt) }}</span>
                 </div>
                 <span class="fp-block-value" :style="{ color: toneOf(metric) == 'idle' ? undefined : `var(--${toneOf(metric)})` }">
                   {{ metricValueText(metric, displayMode) }}

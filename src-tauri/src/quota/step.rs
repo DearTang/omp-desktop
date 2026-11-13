@@ -320,8 +320,9 @@ pub async fn query_step(
     if want_console {
         match usable_console_session(app, profile, &endpoints).await {
             Some(session) => match query_plan(&endpoints, &session).await {
-                Ok((metrics, plan_name, rate_body)) => {
+                Ok((metrics, supplements, plan_name, rate_body)) => {
                     snapshot.metrics.extend(metrics);
+                    snapshot.supplements.extend(supplements);
                     if !plan_name.is_empty() {
                         snapshot.plan_name = plan_name;
                     }
@@ -397,15 +398,15 @@ fn side_error(want_console: bool, want_balance: bool, console_error: &str, balan
 async fn query_plan(
     endpoints: &StepEndpoints,
     session: &ConsoleSession,
-) -> Result<(Vec<QuotaMetric>, String, Value), String> {
+) -> Result<(Vec<QuotaMetric>, Vec<QuotaMetric>, String, Value), String> {
     let payload = post_console(endpoints, session, "QueryStepPlanRateLimit").await?;
-    let metrics = parse_plan_metrics(&payload)?;
+    let (metrics, supplements) = parse_plan_metrics(&payload)?;
     let plan_name = post_console(endpoints, session, "GetStepPlanStatus")
         .await
         .ok()
         .and_then(|status| parse_plan_name(&status))
         .unwrap_or_default();
-    Ok((metrics, plan_name, payload))
+    Ok((metrics, supplements, plan_name, payload))
 }
 
 /// 控制台 Cookie 头：只带抓到的两把，token 先过非法字符校验。
@@ -536,8 +537,12 @@ fn console_auth_error(server_message: &str) -> String {
 ///   是**剩余**比例 + reset 时间戳，反转为已用占比；
 /// - Token Plan：速率字段全 0（= 没有窗口），改看
 ///   `plan_credit_rate_limit.credit_buckets` 的 total/residual。
-fn parse_plan_metrics(body: &Value) -> Result<Vec<QuotaMetric>, String> {
+///
+/// 返回 `(主配额档, 补充指标)`：Token Plan 的已用/可用积分是参考性绝对量，
+/// 与主档分开才不会影响悬浮球、自动切换与托盘 tooltip 的口径。
+fn parse_plan_metrics(body: &Value) -> Result<(Vec<QuotaMetric>, Vec<QuotaMetric>), String> {
     let mut metrics = Vec::new();
+    let mut supplements = Vec::new();
     if let Some(metric) = coding_window(body, "fiveHour", "fiveHour", "five_hour_usage_left_rate", "five_hour_usage_reset_time") {
         metrics.push(metric);
     }
@@ -545,12 +550,14 @@ fn parse_plan_metrics(body: &Value) -> Result<Vec<QuotaMetric>, String> {
         metrics.push(metric);
     }
     if metrics.is_empty() {
-        metrics.extend(token_plan_metrics(body));
+        let (plan_metrics, plan_supplements) = token_plan_metrics(body);
+        metrics = plan_metrics;
+        supplements = plan_supplements;
     }
     if metrics.is_empty() {
         return Err("StepFun 账号下没有可显示的订阅额度（未订阅 Step Plan，或响应里没有额度字段）".into());
     }
-    Ok(metrics)
+    Ok((metrics, supplements))
 }
 
 /// Coding Plan 的一个窗口：剩余比例 → 已用占比，reset 秒/毫秒戳归一。
@@ -596,34 +603,25 @@ fn coding_window(body: &Value, key: &str, window: &str, left_field: &str, reset_
 /// 两个 50% 相加得 100%，把半耗的套餐显示成已用尽）。
 /// 桶不完整（缺 total/residual、residual 越界）时退回
 /// `subscription_credit_left_rate`，再退回 `topup_credit_left_rate`。
-fn token_plan_metrics(body: &Value) -> Vec<QuotaMetric> {
+fn token_plan_metrics(body: &Value) -> (Vec<QuotaMetric>, Vec<QuotaMetric>) {
     let Some(limit) = body.get("plan_credit_rate_limit") else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
-    let mut metric = QuotaMetric {
-        key: "credits".into(),
-        kind: "credits".into(),
-        window: "month".into(),
-        label: String::new(),
-        unit: "Credit".into(),
-        used_percent: None,
-        used: None,
-        total: None,
-        remaining: None,
-        resets_at: String::new(),
-    };
+    let mut used_percent: Option<f64> = None;
+    let mut total: Option<f64> = None;
+    let mut residual: Option<f64> = None;
     let buckets = limit.get("credit_buckets").and_then(Value::as_array);
     if let Some(buckets) = buckets {
-        let mut total = 0.0;
-        let mut residual = 0.0;
+        let mut sum_total = 0.0;
+        let mut sum_residual = 0.0;
         let mut valid = true;
         for bucket in buckets {
             let bucket_total = bucket.get("credit_total").and_then(as_number);
             let bucket_residual = bucket.get("credit_residual").and_then(as_number);
             match (bucket_total, bucket_residual) {
                 (Some(value), Some(left)) if value > 0.0 && left >= 0.0 && left <= value => {
-                    total += value;
-                    residual += left;
+                    sum_total += value;
+                    sum_residual += left;
                 }
                 // 任一笔不完整就整体退回比例口径：半套桶算出来的总数比没有更糟
                 _ => {
@@ -632,37 +630,95 @@ fn token_plan_metrics(body: &Value) -> Vec<QuotaMetric> {
                 }
             }
         }
-        if valid && total > 0.0 {
-            metric.total = Some(total);
-            metric.remaining = Some(residual);
-            metric.used = Some((total - residual).max(0.0));
-            metric.used_percent = Some(((total - residual) / total * 100.0).clamp(0.0, 100.0));
+        if valid && sum_total > 0.0 {
+            used_percent = Some(((sum_total - sum_residual) / sum_total * 100.0).clamp(0.0, 100.0));
+            total = Some(sum_total);
+            residual = Some(sum_residual);
         }
     }
     // 桶不可用：退回复苏/加油包剩余比例（取第一个在 (0,1] 内的）。
     // **0 不算有效比例**：Token Plan 对没有的字段一律填 0，按 0 解析会得到
     // 「已用 100%」的假档位（与速率窗口同一口径）。
-    if metric.used_percent.is_none() {
+    if used_percent.is_none() {
         for field in ["subscription_credit_left_rate", "topup_credit_left_rate"] {
             if let Some(rate) = limit.get(field).and_then(as_number) {
                 if rate > 0.0 && rate <= 1.0 {
-                    metric.used_percent = Some(((1.0 - rate) * 100.0).clamp(0.0, 100.0));
+                    used_percent = Some(((1.0 - rate) * 100.0).clamp(0.0, 100.0));
                     break;
                 }
             }
         }
     }
-    let resets_at = limit
-        .get("subscription_credit_reset_time")
-        .filter(|value| as_number(value).is_some_and(|stamp| stamp > 0.0))
-        .and_then(timestamp_to_rfc3339)
-        .unwrap_or_default();
-    metric.resets_at = resets_at;
     // 数值全空 = 这个账号没有 Credit 数据（比例字段缺失且无桶），不造一档空数据
-    if metric.used_percent.is_none() && metric.remaining.is_none() {
-        return Vec::new();
+    let Some(percent) = used_percent else {
+        return (Vec::new(), Vec::new());
+    };
+    let metric = QuotaMetric {
+        key: "credits".into(),
+        kind: "percent".into(),
+        window: "month".into(),
+        label: String::new(),
+        unit: "%".into(),
+        used_percent: Some(percent),
+        used: None,
+        total: None,
+        remaining: None,
+        resets_at: credit_reset_at(limit),
+    };
+    // 绝对值进补充指标：标签说明口径，值只显示数字。
+    // 桶不完整时只有比例，没有可信的绝对量，就不造这两档。
+    let mut supplements = Vec::new();
+    if let (Some(sum_total), Some(sum_residual)) = (total, residual) {
+        let used = (sum_total - sum_residual).max(0.0);
+        for (key, label, remaining) in [
+            ("creditsUsed", "已用积分", used),
+            ("creditsAvail", "可用积分", sum_residual),
+        ] {
+            supplements.push(QuotaMetric {
+                key: key.into(),
+                kind: "amount".into(),
+                window: "month".into(),
+                label: label.into(),
+                unit: "Credit".into(),
+                used_percent: None,
+                used: None,
+                total: None,
+                remaining: Some(remaining),
+                resets_at: String::new(),
+            });
+        }
     }
-    vec![metric]
+    (vec![metric], supplements)
+}
+
+/// credits 档的时间戳候选，优先级从「真重置」到「额度到期」。
+///
+/// - `subscription_credit_reset_time`：订阅额度周期重置时刻；Pro 档实测恒 0
+/// - 桶级 `next_reset_at`：单桶下一次重置；当前实测恒 0，字段留着
+/// - 桶级 `expire_at`：**当前唯一有值的时间**（Pro 档实测有值）——额度到期
+///   时刻，不是重置时刻；面板/托盘按 `kind == "credits"` 显示「到期」
+fn credit_reset_at(limit: &Value) -> String {
+    let direct = limit
+        .get("subscription_credit_reset_time")
+        .and_then(as_number)
+        .filter(|stamp| *stamp > 0.0);
+    let stamp = direct
+        .or_else(|| earliest_stamp(limit, "next_reset_at"))
+        .or_else(|| earliest_stamp(limit, "expire_at"));
+    stamp
+        .and_then(|stamp| timestamp_to_rfc3339(&Value::from(stamp)))
+        .unwrap_or_default()
+}
+
+/// `credit_buckets[].<field>` 里最小的正时间戳（桶可能多个，取最近的一个）。
+fn earliest_stamp(limit: &Value, field: &str) -> Option<f64> {
+    limit
+        .get("credit_buckets")?
+        .as_array()?
+        .iter()
+        .filter_map(|bucket| bucket.get(field).and_then(as_number))
+        .filter(|stamp| *stamp > 0.0)
+        .min_by(f64::total_cmp)
 }
 
 /// `GetStepPlanStatus` → 套餐名（`subscription.name`）。
@@ -770,8 +826,9 @@ mod tests {
 
     #[test]
     fn coding_plan_inverts_left_rate_and_keeps_reset() {
-        let metrics = parse_plan_metrics(&coding_plan_body()).expect("Coding Plan 应解析出两档");
+        let (metrics, supplements) = parse_plan_metrics(&coding_plan_body()).expect("Coding Plan 应解析出两档");
         assert_eq!(metrics.len(), 2);
+        assert!(supplements.is_empty(), "Coding Plan 没有积分补充档");
         assert_eq!(metrics[0].key, "fiveHour");
         assert_eq!(metrics[0].used_percent, Some(25.0));
         assert_eq!(metrics[0].window, "fiveHour");
@@ -784,15 +841,45 @@ mod tests {
 
     #[test]
     fn token_plan_sums_buckets_and_ignores_zero_rate_windows() {
-        let metrics = parse_plan_metrics(&token_plan_body()).expect("Token Plan 应解析出一档");
+        let (metrics, supplements) = parse_plan_metrics(&token_plan_body()).expect("Token Plan 应解析出一档");
         assert_eq!(metrics.len(), 1, "速率字段为 0 不构成窗口");
         let metric = &metrics[0];
         assert_eq!(metric.key, "credits");
-        assert_eq!(metric.kind, "credits");
-        assert_eq!(metric.total, Some(800_000_000.0));
-        assert_eq!(metric.remaining, Some(785_640_000.0));
+        assert_eq!(metric.kind, "percent", "主档只讲月度占比");
         assert_eq!(metric.used_percent, Some(1.7950000000000002));
         assert_eq!(metric.resets_at, "2026-10-03T04:00:00.000Z");
+        assert_eq!(supplements.len(), 2, "已用 / 可用积分进补充指标");
+        assert_eq!(supplements[0].label, "已用积分");
+        assert_eq!(supplements[0].remaining, Some(14_360_000.0));
+        assert_eq!(supplements[1].label, "可用积分");
+        assert_eq!(supplements[1].remaining, Some(785_640_000.0));
+    }
+
+    #[test]
+    fn token_plan_takes_bucket_expiry_when_reset_time_is_zero() {
+        // Pro 档实测：subscription_credit_reset_time 与 next_reset_at 都是 "0"，
+        // 唯一有值的是桶的 expire_at——不能因此让 credits 档没有时间
+        let body = json!({
+            "status": 1,
+            "plan_family": 2,
+            "plan_credit_rate_limit": {
+                "subscription_credit_reset_time": "0",
+                "credit_buckets": [{
+                    "type": 1,
+                    "credit_total": "8000000000",
+                    "credit_residual": "6844218567",
+                    "expire_at": "1796459196",
+                    "next_reset_at": "0",
+                }]
+            }
+        });
+        let (metrics, supplements) = parse_plan_metrics(&body).expect("Pro 档应解析出一档");
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].kind, "percent");
+        assert_eq!(supplements[1].remaining, Some(6_844_218_567.0), "可用积分");
+        let expected =
+            super::super::extract::timestamp_to_rfc3339(&json!(1796459196)).expect("应能归一");
+        assert_eq!(metrics[0].resets_at, expected, "回退到桶的 expire_at");
     }
 
     #[test]
@@ -806,9 +893,9 @@ mod tests {
                 "credit_buckets": [{ "credit_total": "400000000", "credit_residual": "999999999" }]
             }
         });
-        let metrics = parse_plan_metrics(&body).expect("比例口径应可用");
+        let (metrics, supplements) = parse_plan_metrics(&body).expect("比例口径应可用");
         assert_eq!(metrics[0].used_percent, Some(50.0));
-        assert_eq!(metrics[0].total, None, "桶不可信时不给绝对量");
+        assert!(supplements.is_empty(), "桶不可信时不给绝对量");
     }
 
     #[test]
