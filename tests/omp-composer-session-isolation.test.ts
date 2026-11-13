@@ -11,7 +11,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import { defineComponent, h } from 'vue'
-import { mount, type VueWrapper } from '@vue/test-utils'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import ElementPlus from 'element-plus'
 import { i18n } from '@/languages'
@@ -175,6 +175,32 @@ describe('会话隔离：人格按会话归属', () => {
     expect(wrapper.find('.persona-chip-label').text()).toBe('文档写手')
     // 切换显示不写全局默认
     expect(activePersona()).toBeNull()
+    wrapper.unmount()
+  })
+})
+
+describe('会话隔离：已发出消息的草稿清理', () => {
+  it('发送在途时切走、回包发生在别的会话：切回来不会把已发出的正文铺回输入框', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const gate = Promise.withResolvers<void>()
+    const sessionA = makeSession('tab-a', 'edit')
+    sessionA.prompt = () => gate.promise
+    const sessionB = makeSession('tab-b', 'edit')
+    const wrapper = mountComposer(sessionA, 'sess-a', pinia)
+
+    await wrapper.find('textarea').setValue('已经发出的问题')
+    await wrapper.find('textarea').trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+
+    // 回包之前切到 B：此刻 A 的草稿（等回包中，还没清）随快照存下
+    await wrapper.setProps({ session: sessionB as never, taskId: 'sess-b' })
+    // 回包落在 B 前台期间：清理必须写到 A 自己的快照上，而不是当前输入框
+    gate.resolve()
+    await flushPromises()
+
+    await wrapper.setProps({ session: sessionA as never, taskId: 'sess-a' })
+    expect((wrapper.find('textarea').element as HTMLTextAreaElement).value).toBe('')
     wrapper.unmount()
   })
 })

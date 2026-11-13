@@ -177,6 +177,28 @@ export function discardComposerState(key: string): void {
   composerSnapshots.delete(key)
 }
 
+/**
+ * 发送成功后，把「本次已提交」的草稿/附件从该会话快照里摘掉。
+ *
+ * 成功清理发生在 await 之后：这段窗口里用户切走，输入栏已经绑到别的会话（或已卸载），
+ * 改当前 draft/extras 擦不到旧会话留在快照里的那一份，切回来就被原样铺回输入框
+ * （看起来没发出去，再按一次回车就是重发）。draft 与提交文本不一致说明用户在等待
+ * 期间又写了新内容——保留新稿，只摘已提交的附件/图片。
+ */
+export function clearSubmittedComposerState(
+  key: string,
+  submitted: { draft: string; attachmentPaths: string[]; imageIds: string[] },
+): void {
+  const snapshot = composerSnapshots.get(key)
+  if (!snapshot) return
+  if (snapshot.draft === submitted.draft) {
+    snapshot.draft = ''
+    snapshot.originalPrompt = ''
+  }
+  snapshot.attachments = snapshot.attachments.filter((item) => !submitted.attachmentPaths.includes(item.path))
+  snapshot.images = snapshot.images.filter((image) => !submitted.imageIds.includes(image.id))
+}
+
 export function useComposerExtras() {
   const { t } = useLocale()
   const settings = useOmpSettingsStore()

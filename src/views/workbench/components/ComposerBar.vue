@@ -61,6 +61,7 @@ import { useCollapsibleRow } from './use-collapsible-row'
 import GoalChip from './GoalChip.vue'
 import PersonaChip from './PersonaChip.vue'
 import {
+  clearSubmittedComposerState,
   composerStateKey,
   saveComposerState,
   takeComposerState,
@@ -157,6 +158,8 @@ const historyItems = computed<CommandItem[]>(() =>
   })),
 )
 const sending = ref(false)
+/** 组件是否还挂着：发送成功时要靠它区分「清理当前输入框」还是「回写会话快照」 */
+let alive = true
 /** 停止（撤回队列 + 打断）进行中：连点会重复回填同一批撤回文本 */
 const stopping = ref(false)
 const inputRef = ref<InstanceType<typeof ComposerTextarea> | null>(null)
@@ -1058,6 +1061,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  alive = false
   heightObserver?.disconnect()
   heightObserver = null
   // 切到欢迎态等卸载场景也要留住未发送内容（再进会话时恢复）；
@@ -1287,6 +1291,26 @@ function clearSubmittedExtras(attachmentPaths: string[], imageIds: string[]): vo
   }
 }
 
+/**
+ * 已发出内容的清理按**会话键**定位，而不是「视图还停在哪个会话」。
+ *
+ * 成功清理在 await 之后，用户在等回包期间切走（或切到欢迎态导致本组件卸载）时，
+ * props.session 已经是别的会话；只改当前 draft/extras 等于哪儿都没擦，
+ * 旧会话快照里的草稿/附件会在切回时被原样铺回输入框——看起来没发出去，
+ * 再按一次回车就是重复发送。前台情形仍走原路径（清理当前 ref）。
+ */
+function clearSubmittedState(sessionId: string, submittedDraft: string, attachmentPaths: string[], imageIds: string[]): void {
+  if (alive && (props.session?.tabId ?? '') === sessionId) {
+    clearSubmittedExtras(attachmentPaths, imageIds)
+    if (draft.value === submittedDraft) {
+      draft.value = ''
+      extras.originalPrompt.value = ''
+    }
+    return
+  }
+  clearSubmittedComposerState(composerStateKey(sessionId), { draft: submittedDraft, attachmentPaths, imageIds })
+}
+
 /** 发送草稿；流式输出中自动转为入队，避免消息被吞掉 */
 async function submit() {
   const text = draft.value.trim()
@@ -1312,18 +1336,14 @@ async function submit() {
     // 记账发送成功后提交：失败不提交（草稿保留，重发时按旧签名重拼指令）
     const modeCommit = extras.takeModeDirectiveCommit()
     await session.prompt(message, 'followUp', extras.buildImages())
-    // 成功后的清理按稳定会话身份判定：taskId 迁移（new-<ts> → 文件 id）是同一会话，
-    // 不能因为 taskId 变了就把已发出的消息的记账/草稿清理全部跳过（草稿残留 → 重发风险）
+    // 草稿/附件按会话键清理（切走也要落到它自己的快照上），记账仍按稳定会话身份：
+    // taskId 迁移（new-<ts> → 文件 id）是同一会话，不能因为 taskId 变了就跳过
+    clearSubmittedState(binding.sessionId, draftAtSubmit, attachmentPaths, imageIds)
     if (isCurrentConversation(binding)) {
       modeCommit?.()
       emit('sent', text, binding)
       // 已发送的正文进 prompt 历史（失败不入栈：重发时草稿还在，不该记两次）
       pushPromptHistory(props.session?.tabId, text)
-      clearSubmittedExtras(attachmentPaths, imageIds)
-      if (draft.value === draftAtSubmit) {
-        draft.value = ''
-        extras.originalPrompt.value = ''
-      }
     }
   } catch (error) {
     if (isCurrentBinding(binding)) toast(error instanceof Error ? error.message : t('omp.sendFailed'), { type: 'error' })
@@ -1353,6 +1373,8 @@ async function submitInterrupt() {
   ) return
   const text = draft.value.trim()
   const draftAtSubmit = draft.value
+  // 单独取键：await 之后 binding 会被 isCurrentBinding 的否定分支窄化成 never
+  const boundSessionId = binding.sessionId
   const attachmentPaths = extras.attachments.value.map((item) => item.path)
   const imageIds = extras.images.value.map((item) => item.id)
   const head = queue.head
@@ -1380,16 +1402,17 @@ async function submitInterrupt() {
     } else {
       await session.prompt(payload.text, payload.behavior, wireImages)
     }
-    if (!isCurrentBinding(binding)) return
+    // 切走/卸载时仍要把已发出的正文从它自己的会话快照里摘掉（否则切回来就是重发源），
+    // 记账/出队只对「仍绑着该会话」的实例做
+    if (!isCurrentBinding(binding)) {
+      if (text) clearSubmittedState(boundSessionId, draftAtSubmit, attachmentPaths, imageIds)
+      return
+    }
     modeCommit?.()
     // 成功后才清草稿/出队：失败时内容原样保留，且 sending 防护避免 Ctrl+Enter 重复触发并发下发
     if (text) {
       emit('sent', text, binding)
-      clearSubmittedExtras(attachmentPaths, imageIds)
-      if (draft.value === draftAtSubmit) {
-        draft.value = ''
-        extras.originalPrompt.value = ''
-      }
+      clearSubmittedState(boundSessionId, draftAtSubmit, attachmentPaths, imageIds)
     } else if (head) {
       head.modeCommit?.()
       queue.remove(head.id)
