@@ -182,7 +182,7 @@ pnpm tauri:build          # 发布构建：仅生成 NSIS，自带前端构建�
 node scripts/publish-gitee-release.mjs "<version>" "<notes-file>" "<path-to-installer>"
 ```
 
-旧调用可省略安装器路径，但目录中必须只有一个文件名精确包含目标版本的 `*-setup.exe`；脚本不再按 mtime 猜测。联网前还会校验 `dist/version.json` 的 `semver`、`buildId`、`buildTime`，并要求安装器生成时间不早于该构建元数据。
+旧调用可省略安装器路径，但目录中必须只有一个文件名精确包含目标版本的发布产物（`*-setup.exe` 或 `*.deb`，按扩展名识别渠道）；脚本不再按 mtime 猜测。联网前还会校验 `dist/version.json` 的 `semver`、`buildId`、`buildTime`，并要求安装器生成时间不早于该构建元数据。
 
 ```bash
 pnpm dev                # 浏览器开发预览（mock 层：模拟 RPC/PTY/能力清单）
@@ -228,7 +228,7 @@ git config --global url."file:///mnt/c/<user>/my-ui.git".insteadOf \
 
 - 包名 `omp-desktop`，依赖 `libwebkit2gtk-4.1-0`、`libgtk-3-0`、`libayatana-appindicator3-1`。
 - 编译期 glibc 需求不超过 2.29，实际以构建机的 webkit2gtk 版本为准；Ubuntu 22.04 及以上可安装。
-- **应用内自动安装更新在 Linux 上不可用**（更新链路只实现了 NSIS），会提示前往下载页。
+- **应用内自动更新在 Linux 上可用**（v1.86.4 起）：检查 release 页 → 按平台挑 `.deb` 下载 → 「立即安装并重启」→ 提权安装并拉起新版本。提权走 `pkexec`（polkit 图形密码框，v1.86.5 起），`sudo` 免密/终端兜底；无可用提权手段时报错写进配置目录的 `update-apply.log`。早于 v1.86.4 的安装看不到此能力（提示前往下载页），升级一次即接入后续的应用内更新。
 - Linux 包不内置 `omp` CLI，需用户自行安装（与 Windows 版一致）。
 - WSL 无图形环境，只能验证安装包结构与动态库完整性，无法验证窗口渲染。
 
