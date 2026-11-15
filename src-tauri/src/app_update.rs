@@ -16,7 +16,7 @@
 //! macOS 本项目不发产物，下载即明确报错，前端退化为「打开下载页」。
 
 use std::io::Write as _;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use std::process::Stdio;
 use std::time::Duration;
 
