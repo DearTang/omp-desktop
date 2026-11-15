@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.86.5 - 2026-11-15
+
+### Changed
+
+- Linux 应用内更新提权改走 pkexec 优先（polkit 图形密码框），sudo 免密/终端兜底
+- display_path 加 Windows 门控，消除 Linux 构建死代码警告
+
+### Fixed
+
+- 修复 PATH 覆盖测试整体替换子进程 PATH 导致并行测试偶发失败（npm 回滚用例随机 panic，全量套件约五成概率挂）
+
 ## 1.86.4 - 2026-11-13
 
 ### Changed
