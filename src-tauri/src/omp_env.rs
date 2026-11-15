@@ -3257,7 +3257,24 @@ mod tests {
         }
 
         let _guard = crate::omp_bin::path_override_lock();
-        crate::omp_bin::set_path_override(Some(dir.to_string_lossy().into_owned()));
+        // 覆盖值必须是「进程 PATH + 探针目录」的**超集**，不能是裸目录：
+        // apply_path_override 对子进程是整体替换 PATH，并行测试里别的用例
+        // 正经 run_quiet 跑 npm/bun 探盘时会被裸目录闪瞎（ENOENT）——
+        // npm_回滚命令钉住更新前版本 随机 panic 就是这个 race（2026-11-15
+        // 实测：全量套件约五成概率挂、单线程必过；该用例守卫与
+        // rollback_argv 内部各跑一次 `npm root -g`，两次之间覆盖被换掉）。
+        // 超集语义下探针依然只有覆盖注入才找得到（进程 PATH 里没有它），
+        // 断言强度不变。
+        let override_path = match std::env::var_os("PATH") {
+            Some(base) if !base.is_empty() => {
+                let mut merged = std::ffi::OsString::from(base);
+                merged.push(":");
+                merged.push(dir.as_os_str());
+                merged
+            }
+            _ => dir.as_os_str().to_os_string(),
+        };
+        crate::omp_bin::set_path_override(Some(override_path.to_string_lossy().into_owned()));
         let result = run_quiet(&[probe], Duration::from_secs(20), None, "测试");
         crate::omp_bin::set_path_override(None);
         drop(_guard);
