@@ -268,11 +268,13 @@ del /f /q \"%~f0\" >nul 2>&1\r\n";
 
 /// Linux 侧的更新应用脚本（纯 ASCII，路径全部由命令行参数传入）。
 ///
-/// deb 的安装要 root，故用 `sudo`。桌面环境下 sudo 可能要交互输密码——脚本
-/// 因此不能假定「一定装得上」，失败时把 dpkg 的报错写进同目录的
+/// 提权链：`pkexec`（弹 polkit 图形密码框，桌面原生体验）→ `sudo -n`
+/// （免密 sudo 环境）→ `sudo`（终端兜底；脚本 stdin 已重定向，交互输不了
+/// 密码，基本只会记进日志）。pkexec 要求程序用**绝对路径**，故先
+/// `command -v` 解析 apt-get / dpkg 再传。全链都不可用时，把失败写进同目录的
 /// `update-apply.log`，用户从那里能看到真实原因（而不是应用静默重启旧版）。
 ///
-/// 两步：`apt-get install -y ./包` 让 apt 解依赖并安装，`dpkg -i` 兜一遍
+/// 两步：`apt-get install -y <包>` 让 apt 解依赖并安装，`dpkg -i` 兜一遍
 /// 确保包状态为 installed。
 #[cfg(target_os = "linux")]
 const LINUX_APPLY_SCRIPT: &str = r#"#!/bin/sh
@@ -285,10 +287,16 @@ exec >>"$LOG" 2>&1
 echo "=== update apply $(date) ==="
 # 等主进程退出：deb 安装会替换正在运行的二进制，文件锁必须先释放
 while kill -0 "$TARGET_PID" 2>/dev/null; do sleep 0.2; done
-if command -v apt-get >/dev/null 2>&1; then
-  sudo -n apt-get install -y "$INSTALLER" || sudo apt-get install -y "$INSTALLER" || echo "apt-get install failed, fallback to dpkg"
+# 提权链：pkexec（polkit 图形密码框）→ sudo -n（免密）→ sudo（终端兜底）。
+# pkexec 只接受绝对路径，故先 command -v 解析；命令缺失则跳过对应步骤。
+APT_GET="$(command -v apt-get 2>/dev/null || true)"
+DPKG="$(command -v dpkg 2>/dev/null || true)"
+if [ -n "$APT_GET" ]; then
+  pkexec "$APT_GET" install -y "$INSTALLER" || sudo -n "$APT_GET" install -y "$INSTALLER" || sudo "$APT_GET" install -y "$INSTALLER" || echo "apt-get install failed, fallback to dpkg"
 fi
-sudo -n dpkg -i "$INSTALLER" || sudo dpkg -i "$INSTALLER" || echo "dpkg install failed"
+if [ -n "$DPKG" ]; then
+  pkexec "$DPKG" -i "$INSTALLER" || sudo -n "$DPKG" -i "$INSTALLER" || sudo "$DPKG" -i "$INSTALLER" || echo "dpkg install failed"
+fi
 # 装完拉起新版本（路径没变时这一步等价于原地重启）
 if [ -x "$APP" ]; then
   "$APP" &
@@ -302,6 +310,9 @@ rm -f "$0"
 /// 这种路径安全比对没问题，但 cmd 无法直接执行——实测 `cmd /c "\\?\C:\...\x.exe"`
 /// 报「系统找不到指定的路径」（普通路径正常）。曾因此导致更新脚本里
 /// `"%INSTALLER%" /S` 根本没拉起安装器，应用原地重启了旧版本。
+///
+/// 仅 Windows 分支用到；加门控消除 Linux 构建的死代码警告。
+#[cfg(windows)]
 fn display_path(path: &std::path::Path) -> String {
     let text = path.to_string_lossy();
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
@@ -322,10 +333,9 @@ fn display_path(path: &std::path::Path) -> String {
 /// 本项目安装器是 Tauri 默认的 `currentUser` 模式（无需 UAC 提权），所以直接
 /// `Command::spawn` 即可；`app.exit(0)` 之后 Rust 侧不再有收尾动作。
 ///
-/// Linux 走 deb：先 `apt-get install -y ./包` 解决依赖，再 `dpkg -i` 装本体，
-/// 两步都在脚本里做，装完再拉起新版本。deb 的安装需要 root，故脚本用 `sudo`——
-/// 桌面环境下 sudo 可能需要交互输入密码，这与「静默」有冲突，所以 Linux 的
-/// 静默安装只在无 root 需求时可靠；失败时脚本会把 dpkg 的报错写进同目录的
+/// Linux 走 deb：先 `apt-get install -y <包>` 解决依赖，再 `dpkg -i` 装本体，
+/// 两步都在脚本里做，装完再拉起新版本。提权走 `pkexec`（polkit 图形密码框），
+/// 失败退 `sudo -n` / `sudo`；没有可用提权手段时脚本把报错写进同目录的
 /// `update-apply.log`，用户可从那里看到原因。
 #[tauri::command]
 pub fn install_app_update(app: AppHandle, installer: String) -> Result<(), String> {
@@ -532,6 +542,34 @@ mod tests {
         assert!(
             suffixes.iter().any(|suffix| file_name.ends_with(suffix)),
             "落盘文件名必须以本平台后缀结尾：{file_name}"
+        );
+    }
+
+    /// Linux 安装脚本的提权顺序：pkexec 必须排在 sudo 之前。
+    ///
+    /// 背景：脚本从「sudo 优先」改成「pkexec 优先」——桌面场景下 polkit 的
+    /// 图形密码框才是原生体验，sudo -n / sudo 退化为兜底。顺序写反时，有
+    /// polkit 的桌面也会走终端 sudo，而脚本 stdin 已重定向，用户看到的是
+    /// 「静默重启旧版」。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_apply_script_prefers_pkexec_over_sudo() {
+        // 只看可执行行：注释里也提到两个命令名，不滤掉会误判顺序
+        let code = super::LINUX_APPLY_SCRIPT
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let pkexec = code.find("pkexec").expect("脚本应使用 pkexec 提权");
+        let sudo = code.find("sudo").expect("脚本应保留 sudo 兜底");
+        assert!(
+            pkexec < sudo,
+            "pkexec 必须排在 sudo 之前（桌面优先图形提权，sudo 兜底）"
+        );
+        // pkexec 只接受绝对路径：apt-get / dpkg 必须先经 command -v 解析
+        assert!(
+            code.contains("command -v apt-get") && code.contains("command -v dpkg"),
+            "传给 pkexec 的程序必须经 command -v 解析为绝对路径"
         );
     }
 }
