@@ -223,9 +223,8 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
   /**
    * 方向键只在选项之间循环。
    *
-   * 自由输入框**不是**高亮序列成员（v1.62.0 曾把它算成第 4 项，随后因「填了文本
-   * 后点选项不生效」回退）：它在单选已选时是禁用态，参与导航只会把用户带到一格
-   * 不能用的行上。想填自定义回答：取消选择后用鼠标点输入框。
+   * 自由输入框**不是**高亮序列成员：它不作为「第 N+1 项」参与 ↑↓ 导航，
+   * 但始终可编辑——鼠标点或 Tab 进去即改选「自定义回答」（见 focusAskCustom）。
    */
   it('方向键只在选项间循环，不进入自定义输入框', async () => {
     const request = askRequest()
@@ -341,12 +340,9 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     await new Promise((resolve) => setTimeout(resolve, 50))
 
     // 第一个问题只填文本；翻到第二个问题点一个选项
-    const inputs = [...document.querySelectorAll('.el-dialog input[type="text"], .el-dialog input:not([type])')] as HTMLInputElement[]
-    const customInput = inputs.find((el) => (el.placeholder ?? '').includes('自定义')) as HTMLInputElement | undefined
-    if (customInput) {
-      customInput.value = '用 MySQL'
-      customInput.dispatchEvent(new Event('input', { bubbles: true }))
-    }
+    const customInput = document.querySelector('.ask-option--custom input') as HTMLInputElement
+    customInput.value = '用 MySQL'
+    customInput.dispatchEvent(new Event('input', { bubbles: true }))
     await new Promise((resolve) => setTimeout(resolve, 30))
     const next = [...document.querySelectorAll('.el-dialog button')].find((b) =>
       (b.getAttribute('aria-label') ?? '').includes('下一题'),
@@ -364,13 +360,12 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     await new Promise((resolve) => setTimeout(resolve, 30))
 
     const respond = calls.find((c) => c.method === 'respondUi')
-    if (respond) {
-      const answers = (respond.args[1] as { answers: Array<Record<string, unknown>> }).answers
-      const first = answers.find((a) => a.id === 'q1')
-      // 单选二选一：只填文本时 selectedOptions 必须是空数组
-      expect(first?.selectedOptions).toEqual([])
-      expect(first?.customInput).toBe('用 MySQL')
-    }
+    expect(respond).toBeTruthy()
+    const answers = (respond!.args[1] as { answers: Array<Record<string, unknown>> }).answers
+    const first = answers.find((a) => a.id === 'q1')
+    // 单选二选一：只填文本时 selectedOptions 必须是空数组
+    expect(first?.selectedOptions).toEqual([])
+    expect(first?.customInput).toBe('用 MySQL')
     wrapper.unmount()
   })
 
@@ -510,13 +505,13 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
   })
 
   /**
-   * 已选选项后输入框禁用：想填自定义回答必须先取消选择。
+   * 已选选项后输入框仍可编辑：聚焦输入框即改选「自定义回答」，已选项让位。
    *
-   * 这是 v1.62.0 之前的口径（那一版把输入框做成「第 4 项」、打字自动取消已选项，
-   * 但反向漏了——点选项不清文本，导致「填了文本后点选项不生效」）。互斥的两个
-   * 答案由 UI 层二选一，omp 的单选校验不会收到双答案。
+   * 旧口径是「选了选项就禁用输入框，先取消选择才能打字」，用户点不动输入框，
+   * 表现为「没法直接填自定义回答」（2026-11-16 用户报）。现在互斥改由聚焦与
+   * 点选项两个动作完成：聚焦清选项、点选项清文本，omp 的单选校验不会收到双答案。
    */
-  it('已选选项后输入框禁用，取消选择后才可打字', async () => {
+  it('已选选项后输入框仍可编辑，聚焦即改选自定义回答', async () => {
     const request = askRequest()
     const { session, calls } = makeSession({ goal: null, uiRequests: [request] })
     const wrapper = mount(UiRequestDialog, {
@@ -531,22 +526,23 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     optionButtons.find((b) => (b.textContent ?? '').includes('SQLite'))?.click()
     await flush()
 
-    const input = [...document.querySelectorAll('.el-dialog input')].find(
-      (el) => (el.getAttribute('placeholder') ?? '').includes('自定义'),
-    ) as HTMLInputElement | undefined
-    // 选了选项 → 输入框禁用（文案也换成「先取消选择」）
-    expect(input?.disabled).toBe(true)
-    expect(input?.placeholder ?? '').toContain('取消选择')
+    const input = document.querySelector('.ask-option--custom input') as HTMLInputElement
+    // 选了选项 → 输入框保持可编辑，不需要先取消选择
+    expect(input.disabled).toBe(false)
 
-    // 取消选择（点已选项）→ 输入框解锁，可以打字
-    optionButtons.find((b) => (b.textContent ?? '').includes('SQLite'))?.click()
+    // 聚焦输入框 = 改选「自定义回答」：已选项让位
+    input.focus()
     await flush()
-    expect(input?.disabled).toBe(false)
-    input!.value = '用 MySQL'
-    input!.dispatchEvent(new Event('input', { bubbles: true }))
+    expect(document.querySelector('.ask-option--custom')?.classList.contains('is-chosen')).toBe(true)
+    expect(
+      optionButtons.find((b) => (b.textContent ?? '').includes('SQLite'))?.className ?? '',
+    ).not.toContain('is-chosen')
+
+    input.value = '用 MySQL'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
     await flush()
-    // 反向互斥：点了选项会清掉文本（见 toggleAskOption），这里只验证解锁后可写
-    expect(input?.value).toBe('用 MySQL')
+    // 反向互斥：点选项会清掉文本（见 toggleAskOption），这里只验证聚焦后可写
+    expect(input.value).toBe('用 MySQL')
 
     // 翻到第 2 题（多选）并提交：第 1 题只发文本，不与选项并存（omp 单选契约）
     const next = [...document.querySelectorAll('.el-dialog button')].find((b) =>
@@ -590,24 +586,20 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     })
     await flush()
 
-    const input = [...document.querySelectorAll('.el-dialog input')].find(
-      (el) => (el.getAttribute('placeholder') ?? '').includes('自定义'),
-    ) as HTMLInputElement | undefined
-    input!.value = '用 MySQL'
-    input!.dispatchEvent(new Event('input', { bubbles: true }))
+    const input = document.querySelector('.ask-option--custom input') as HTMLInputElement
+    input.value = '用 MySQL'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
     // Enter：非末题先翻页，不发应答
-    input!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
     await flush()
     expect(document.querySelector('.el-dialog .ask-pager-count')?.textContent?.trim()).toBe('2 / 2')
     expect(calls.find((c) => c.method === 'respondUi')).toBeFalsy()
 
     // 末题填内容再按 Enter：整份提交
-    const second = [...document.querySelectorAll('.el-dialog input')].find(
-      (el) => (el.getAttribute('placeholder') ?? '').includes('自定义'),
-    ) as HTMLInputElement | undefined
-    second!.value = '缓存与队列都要'
-    second!.dispatchEvent(new Event('input', { bubbles: true }))
-    second!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    const second = document.querySelector('.ask-option--custom input') as HTMLInputElement
+    second.value = '缓存与队列都要'
+    second.dispatchEvent(new Event('input', { bubbles: true }))
+    second.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
     await flush()
 
     const respond = calls.find((c) => c.method === 'respondUi')
@@ -708,9 +700,7 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     })
     await new Promise((resolve) => setTimeout(resolve, 50))
 
-    const input = [...document.querySelectorAll('.el-dialog input')].find(
-      (el) => (el.getAttribute('placeholder') ?? '').includes('自定义'),
-    ) as HTMLInputElement | undefined
+    const input = document.querySelector('.ask-option--custom input') as HTMLInputElement
     expect(input).toBeTruthy()
 
     const arrow = new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })
