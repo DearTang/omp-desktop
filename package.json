@@ -42,7 +42,7 @@
     "dompurify": "^3.4.17",
     "highlight.js": "^11.12.0",
     "markdown-it": "^14.3.3",
-    "myui": "git+https://gitee.com/argustang/my-ui.git#v1.6.0",
+    "myui": "git+https://gitee.com/argustang/my-ui.git#v1.9.1",
     "qrcode": "1.5.4"
   },
   "devDependencies": {

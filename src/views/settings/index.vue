@@ -1934,6 +1934,17 @@ function backToWorkbench() {
     flex-direction: column;
   }
 
+  /* 刘海 / 灵动岛：顶排下移，返回按钮与标题不被遮。桌面 env() 为 0，高度不变。 */
+  .settings-topbar {
+    gap: $space-2;
+    min-height: calc(var(--chrome-top-height) + env(safe-area-inset-top, 0px));
+    padding-top: env(safe-area-inset-top, 0px);
+  }
+
+  .topbar-title {
+    padding-left: $space-2;
+  }
+
   .settings-nav {
     flex-direction: row;
     align-items: center;

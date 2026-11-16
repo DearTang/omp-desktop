@@ -2832,7 +2832,12 @@ onBeforeUnmount(() => {
         </button>
       </ProjectMenu>
       <!-- 会话统计：当前项目的上下文 token 汇总（图标 + 文字，明确是按钮） -->
-      <button type="button" class="project-tool-btn" @click="statsOpen = true">
+      <button
+        type="button"
+        class="project-tool-btn"
+        :aria-label="t('omp.sessionStatsTitle')"
+        @click="statsOpen = true"
+      >
         <MyIcon name="DataLine" />
         <span>{{ t('omp.sessionStatsTitle') }}</span>
       </button>
@@ -3865,6 +3870,9 @@ onBeforeUnmount(() => {
   justify-content: center;
   gap: $space-5;
   padding: $space-6;
+  /* 手势条机型：欢迎卡贴着屏幕底，不给让位时底部快捷按钮落在手势区里。
+     桌面 env() 为 0，取值回落到 $space-6 不变。 */
+  padding-bottom: max($space-6, env(safe-area-inset-bottom, 0px));
   overflow-y: auto;
 }
 
@@ -4357,6 +4365,51 @@ onBeforeUnmount(() => {
    */
   .welcome-send-btn {
     padding: 0 $space-2;
+  }
+}
+
+/*
+ * 窄视口（手机 / 远程端）顶排降级。
+ *
+ * 实测 390px 下这一排放不下：项目选择器 77 + 八枚按钮 + 9 个 gap 合计 401px，
+ * 而 .project-tool-btn 的 span 允许收缩——「项目会话统计」被压成 13×102 的竖排
+ * 单字，整排还把「新建任务」挤到可视区边缘。两件事一起处理：
+ *   1. 文字标签整组退场，只留图标（title / aria-label 已完整表达含义）；
+ *   2. gap 与按钮尺寸按触控目标重排（24px 高在手机上点不准）。
+ * 桌面窗口最小 960px，永远命中不到这里；触屏笔记本也不受影响。
+ */
+@media (max-width: 820px) {
+  .project-bar {
+    gap: $space-1;
+    /* 刘海 / 灵动岛：顶排整体下移，按钮不被遮。桌面 env() 为 0，高度不变。 */
+    min-height: calc(var(--chrome-top-height) + env(safe-area-inset-top, 0px));
+    padding-top: env(safe-area-inset-top, 0px);
+    /* 让位给壳层的「展开侧栏」钮：窄视口下侧栏收起时它固定在 left:4 宽 36，
+       而让位规则（layouts/index.vue 的 .sidebar-collapsed）只认持久化的
+       sidebarCollapsed，不认「窄视口 + 抽屉关闭」这条路径——实测钮占 4..36、
+       项目选择器占 12..30，整块压在项目名上点不到。
+       抽屉打开时主区被遮罩盖住，这条留白看不见，所以无条件加。 */
+    padding-left: calc(var(--chrome-top-height) + #{$space-2});
+  }
+
+  /* 只隐藏文字标签：MyIcon 也渲染成 span.my-icon，用 :not 排除，
+     否则手机顶排会连图标一起消失，只剩一片空白按钮。 */
+  .project-tool-btn > span:not(.my-icon) {
+    display: none;
+  }
+
+  .project-tool-btn {
+    justify-content: center;
+    min-width: 36px;
+    height: 36px;
+  }
+
+  /* flex-shrink: 0 必需：顶排八个控件合计已接近可用宽度，默认的收缩会把
+     「新建任务」从 36px 压到 27px（实测），比它本该有的触控目标还小。 */
+  .project-action {
+    flex-shrink: 0;
+    width: 36px;
+    height: 36px;
   }
 }
 </style>

@@ -1960,6 +1960,9 @@ defineExpose({
   /* 与顶栏状态条同构（见 motion-switch 契约测试）：两张卡内边距必须一致，
      2026-10-05 按用户反馈一起从 $space-3 收薄到 $space-2 */
   padding: $space-2 $space-4;
+  /* 底边单独让出安全区：手势条机型 env() 约 34px，不给让位时输入面与发送键
+     落在系统手势区里点不到。桌面 env() 为 0，取值回落到 $space-2 不变。 */
+  padding-bottom: max($space-2, env(safe-area-inset-bottom, 0px));
   /* 四角全圆的浮卡（与欢迎页输入卡同语言）：外层内容框自带 $space-2 内边距，
      四角圆得开、底角露出的是框面而不是窗口边。
      与顶部状态条同构（契约见 tests/motion-switch.test.ts）：同圆角、同描边、

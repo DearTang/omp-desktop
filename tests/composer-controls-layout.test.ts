@@ -107,3 +107,84 @@ describe('输入栏底栏：一行放不下时收进「更多」', () => {
     expect(composable).not.toMatch(/breakpoint|matchMedia/)
   })
 })
+
+describe('窄视口（手机 / 远程端）顶排与安全区', () => {
+  const layouts = read('src/layouts/index.vue')
+  const settings = read('src/views/settings/index.vue')
+
+  /** 取某选择器的规则块（首次出现） */
+  const block = (source: string, selector: string) => {
+    const at = source.indexOf(`${selector} {`)
+    expect(at, `${selector} 必须存在`).toBeGreaterThan(-1)
+    return source.slice(at, source.indexOf('}', at))
+  }
+
+  it('顶排文字标签在窄视口退场，只留图标', () => {
+    // 实测 390px：项目选择器 77 + 八枚按钮 + 9 个 gap 合计 401px 放不下，
+    // 而按钮内的 span 允许收缩——「项目会话统计」被压成 13×102 的竖排单字。
+    // 降级必须用 :not(.my-icon) 排除图标：MyIcon 也渲染成 span.my-icon，
+    // 一刀切会把图标一起隐藏，只剩空白按钮。
+    const media = workbench.slice(workbench.indexOf('@media (max-width: 820px)'))
+    expect(media).toContain('.project-tool-btn > span:not(.my-icon)')
+    expect(media).toMatch(/display:\s*none/)
+    // 窄视口规则必须排在基础规则之后（同特异度靠源码序决胜）
+    expect(workbench.indexOf('@media (max-width: 820px)')).toBeGreaterThan(
+      workbench.indexOf('.project-tool-btn {'),
+    )
+  })
+
+  it('顶排按钮在窄视口抬到 36px，桌面保持 24px', () => {
+    // 24px 在手机上点不准；桌面窗口最小 960px，永远命中不到窄视口规则。
+    const base = block(workbench, '.project-tool-btn')
+    expect(base).toMatch(/height:\s*24px/)
+    const media = workbench.slice(workbench.indexOf('@media (max-width: 820px)'))
+    expect(media).toMatch(/\.project-tool-btn\s*\{[^}]*height:\s*36px/)
+    expect(media).toMatch(/\.project-action\s*\{[^}]*width:\s*36px/)
+  })
+
+  it('顶排让位给侧栏展开钮，且控件不许被压小', () => {
+    // 实测 390px 远程端：展开钮占 4..36，项目选择器占 12..30 —— 整块压在项目名上，
+    // 项目名点不到。壳层的 .sidebar-collapsed 让位只认持久化的 sidebarCollapsed，
+    // 不认「窄视口 + 抽屉关闭」这条路径，所以顶排自己也得让。
+    const media = workbench.slice(workbench.indexOf('@media (max-width: 820px)'))
+    expect(media).toMatch(/padding-left:\s*calc\(var\(--chrome-top-height\) \+ #\{\$space-2\}\)/)
+
+    // 「新建任务」实测被从 36 压到 27（八个控件合计已接近可用宽度）：
+    // 没有 flex-shrink: 0 时它比自己的触控目标还小。
+    expect(media).toMatch(/\.project-action\s*\{[^}]*flex-shrink:\s*0/)
+  })
+
+  it('顶排、设置顶栏、输入卡、欢迎页都给安全区让位', () => {
+    // 刘海屏与手势条机型：不给让位时按钮落在系统手势区里点不到。
+    // 一律 max(<设计基线>, env(...))：桌面 env() 为 0，取值回落到基线不变。
+    const barMedia = workbench.slice(workbench.indexOf('@media (max-width: 820px)'))
+    expect(barMedia).toContain('padding-top: env(safe-area-inset-top, 0px)')
+    const settingsMedia = settings.slice(settings.indexOf('@media (max-width: 820px)'))
+    expect(settingsMedia).toContain('padding-top: env(safe-area-inset-top, 0px)')
+    expect(block(composer, '.composer-bar')).toMatch(
+      /padding-bottom:\s*max\(\$space-2, env\(safe-area-inset-bottom, 0px\)\)/,
+    )
+    expect(block(workbench, '.welcome')).toMatch(
+      /padding-bottom:\s*max\(\$space-6, env\(safe-area-inset-bottom, 0px\)\)/,
+    )
+  })
+
+  it('侧栏顶排也给安全区让位（抽屉贴左缘）', () => {
+    // 窄视口下侧栏变成贴左缘的抽屉，顶排首当其冲被刘海压住。
+    // 让位必须在 padding 简写之后，否则 padding-top 被重置回 0（实测踩到）。
+    const sidebar = read('src/layouts/WorkbenchSidebar.vue')
+    const logoAt = sidebar.indexOf('.wb-logo {')
+    const logo = sidebar.slice(logoAt, sidebar.indexOf('\n}', logoAt))
+    const padShorthand = logo.indexOf('padding: 0 $space-3 0 $space-4;')
+    const mediaAt = logo.indexOf('@media (max-width: 820px)')
+    expect(padShorthand).toBeGreaterThan(-1)
+    expect(mediaAt, '让位规则必须排在 padding 简写之后').toBeGreaterThan(padShorthand)
+    expect(logo).toContain('padding-top: env(safe-area-inset-top, 0px)')
+  })
+
+  it('侧栏展开钮在窄视口抬到 32px', () => {
+    expect(block(layouts, '.sidebar-toggle')).toMatch(/width:\s*var\(--control-height-sm\)/)
+    const media = layouts.slice(layouts.indexOf('@media (max-width: 820px)'))
+    expect(media).toMatch(/\.sidebar-toggle\s*\{[^}]*width:\s*32px/)
+  })
+})

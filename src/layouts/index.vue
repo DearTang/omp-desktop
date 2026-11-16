@@ -304,6 +304,17 @@ onBeforeUnmount(() => {
   color: var(--accent);
 }
 
+/* 窄视口：28px 在手机上点不准，抬到 32px（与顶排按钮同档）。
+   同时把 left 收 1px，避免放大后压住项目选择器左缘。 */
+@media (max-width: 820px) {
+  .sidebar-toggle {
+    width: 32px;
+    height: 32px;
+    top: 6px;
+    left: 4px;
+  }
+}
+
 .sidebar-toggle:focus-visible,
 .sidebar-resizer:focus-visible {
   outline: 2px solid var(--accent);

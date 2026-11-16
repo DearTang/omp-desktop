@@ -2161,6 +2161,14 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
   gap: $space-2;
   height: var(--chrome-top-height);
   padding: 0 $space-3 0 $space-4;
+  /* 窄视口下侧栏变成抽屉、贴到窗口最左边，顶排首当其冲被刘海/灵动岛压住。
+     让位只加在窄视口：桌面侧栏不贴顶（外层壳层有自己的一排），
+     无条件加会让桌面顶排与项目栏错位。必须写在 padding 简写之后，
+     否则 padding-top 被简写重置回 0。 */
+  @media (max-width: 820px) {
+    height: calc(var(--chrome-top-height) + env(safe-area-inset-top, 0px));
+    padding-top: env(safe-area-inset-top, 0px);
+  }
   font-size: $fs-md;
   font-weight: 700;
   color: var(--text-primary);
