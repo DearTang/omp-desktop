@@ -14,9 +14,20 @@ function group(cwd: string, tasks: Array<{ id: string; modified: number }> = [])
 }
 
 describe('项目顺序', () => {
-  it('按持久化顺序重排，未提及的项目追加在末尾（保持原相对顺序）', () => {
+  it('按持久化顺序重排，未提及的项目默认追加在末尾（保持原相对顺序）', () => {
     const groups = [group('a'), group('b'), group('c'), group('d')]
     expect(orderProjects(groups, ['c', 'a']).map((item) => item.cwd)).toEqual(['c', 'a', 'b', 'd'])
+  })
+
+  it('项目列表传 first：顺序表里没有的新项目置顶，且保持各自相对顺序', () => {
+    const groups = [group('new2'), group('a'), group('new1'), group('c')]
+    // new2 / new1 是新建项目（顺序表建立之后才出现），按传入顺序排在最前
+    expect(orderProjects(groups, ['c', 'a'], 'first').map((item) => item.cwd)).toEqual([
+      'new2',
+      'new1',
+      'c',
+      'a',
+    ])
   })
 
   it('顺序表里的失效键（已归档 / 已删除）直接跳过', () => {
@@ -27,6 +38,7 @@ describe('项目顺序', () => {
   it('顺序为空时原样返回（不复制、不重排）', () => {
     const groups = [group('a'), group('b')]
     expect(orderProjects(groups, [])).toBe(groups)
+    expect(orderProjects(groups, [], 'first')).toBe(groups)
   })
 })
 

@@ -898,6 +898,8 @@ export interface SubagentDraft {
   tools?: string[]
   model?: string
   thinkingLevel?: string
+  /** 再派发白名单（"" = 不许、"*" = 任意、否则 CSV 名单）；缺省不写该行 */
+  spawns?: string
   systemPrompt: string
 }
 
@@ -927,8 +929,12 @@ export function getSavedWorkflow(cwd: string, id: string): Promise<WorkflowSaved
   return invokeCommand('workflow_get_saved', { cwd, id })
 }
 
-export function saveWorkflow(cwd: string, definition: WorkflowDefinition): Promise<WorkflowSavedEntry> {
-  return invokeCommand('workflow_save_saved', { cwd, definition })
+export function saveWorkflow(
+  cwd: string,
+  definition: WorkflowDefinition,
+  scope?: 'user' | 'project',
+): Promise<WorkflowSavedEntry> {
+  return invokeCommand('workflow_save_saved', { cwd, definition, scope: scope ?? null })
 }
 
 export function deleteWorkflow(cwd: string, id: string, scope?: 'user' | 'project'): Promise<void> {

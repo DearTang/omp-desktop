@@ -141,8 +141,8 @@ const visibleGroups = computed(() => {
     // 项目不因「会话全部归档」从侧栏消失——那是隐性的项目归档，越过了用户的决定；
     // 只有显式归档项目（上面的 isProjectArchived）或会话文件全部消失后才不出现
     .filter((group) => group.tasks.length > 0 || group.allArchived)
-  // 项目顺序 = 用户拖出来的顺序（未排过的项目按原相对顺序追加在末尾）
-  return orderProjects(groups, projectsStore.projectOrder)
+  // 项目顺序 = 用户拖出来的顺序；新出现的项目（顺序表里没有）置顶，见 orderProjects
+  return orderProjects(groups, projectsStore.projectOrder, 'first')
 })
 
 /** 项目头三档计数的固定展示顺序：绿（运行中）→ 黄（运行完成）→ 红（失败） */

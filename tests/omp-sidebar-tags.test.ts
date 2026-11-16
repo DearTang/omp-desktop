@@ -162,6 +162,16 @@ describe('buildTagGroups：标签 → 项目两级分组', () => {
     expect(result[0]!.projects.map((item) => item.cwd)).toEqual(['a', 'b'])
     expect(result[1]!.projects.map((item) => item.cwd)).toEqual(['b', 'a'])
   })
+
+  it('记录之后才加入该标签的项目置顶，既有记忆顺序不变', () => {
+    const groups: Group[] = [
+      { cwd: 'new', tags: ['t'] },
+      { cwd: 'a', tags: ['t'] },
+      { cwd: 'b', tags: ['t'] },
+    ]
+    const result = buildTagGroups(groups, [], { t: ['b', 'a'] })
+    expect(result[0]!.projects.map((item) => item.cwd)).toEqual(['new', 'b', 'a'])
+  })
 })
 
 describe('store：项目标签读写', () => {

@@ -17,7 +17,15 @@
  * 合计数 MB，全量缓存会撑爆 localStorage 并拖慢启动；正文按需拉取（导入那一刻才要）。
  */
 import { createPersona, listPersonas } from '@/stores/modules/omp-personas'
-import { saveSubagent } from '@/api/omp/commands'
+import { saveSubagent, saveWorkflow } from '@/api/omp/commands'
+import {
+  buildLeadSystemPrompt,
+  buildMemberSystemPrompt,
+  buildTeamWorkflow,
+  teamAgentName,
+  teamSlug,
+} from '@/services/omp/expert-team'
+import { analyzeWorkflowDefinition } from '@/services/omp/workflow-definition'
 import { httpGetJson, httpGetText } from '@/services/http-get'
 
 /** 拉取超时：市场是可选功能，慢于 20s 就当失败，不占住导入面板 */
@@ -352,14 +360,27 @@ function frontmatterDescription(raw: string, fallback: string): string {
 /** 一次团队导入的结果：人格装没装上、成员装了几个、哪几个失败了 */
 export interface TeamImportResult {
   personaId: string
-  /** 成功落为子智能体的成员名 */
+  /** 成功落为子智能体的成员名（显示名） */
   installedMembers: string[]
   /** 失败的成员名（正文拉取失败 / saveSubagent 报错） */
   failedMembers: string[]
+  /** 主理人子智能体名（能一句话开团的自建团入口）；失败为空串 */
+  leadAgentName: string
+  /** 已保存的工作流 id；未生成为空串 */
+  workflowId: string
+  /** 工作流未生成的结构性原因（文案由 UI 按 code 取 i18n） */
+  workflowSkipReason?: 'no-members' | 'lead-missing' | 'no-workspace'
+  /** 工作流校验失败/写盘失败的动态原因文本（原样展示） */
+  workflowError?: string
 }
 
 /**
- * 导入一个团队型专家：主理人正文 → 人格，成员正文 → 子智能体。
+ * 导入一个团队型专家，落成三件套：
+ * 主理人正文 → 人格 + 主理人子智能体（spawns 限本团成员），成员正文 → 前缀名子智能体，
+ * 再生成「成员并行 → 主理人收口」的工作流（有工作区时保存为用户级，所有项目可用）。
+ *
+ * 成员名带 `team-<slug>-` 前缀：市场里有 7 个成员 id 被两个团队共用（如
+ * valuation-analyst），裸名落盘会在导入第二个团队时静默覆盖第一个的。
  *
  * 为什么不回滚：一次写多个文件，中途失败时已装好的部分是有价值的（人格与
  * 部分成员），回滚会让「重试」更复杂。改为把失败的成员名带回界面，让用户
@@ -367,7 +388,11 @@ export interface TeamImportResult {
  *
  * 成员逐个独立处理：一个成员拉取失败不影响其他成员。
  */
-export async function importTeamFromMarket(channelId: string, expert: MarketExpert): Promise<TeamImportResult> {
+export async function importTeamFromMarket(
+  channelId: string,
+  expert: MarketExpert,
+  options?: { cwd?: string },
+): Promise<TeamImportResult> {
   const channel = personaChannelOf(channelId)
   if (!channel) throw new Error(`未知渠道：${channelId}`)
   // 主理人用专家自己的 promptFile（manifest 的团队级字段），members 里的 lead 与之相同
@@ -380,22 +405,102 @@ export async function importTeamFromMarket(channelId: string, expert: MarketExpe
   })
   if (!created) throw new Error('invalid persona')
 
+  const slug = teamSlug(expert.id)
+  const roster = members.map((member) => ({
+    memberId: member.id,
+    displayName: member.name,
+    profession: member.profession || member.name,
+    agentName: teamAgentName(slug, member.id),
+    promptFile: member.promptFile,
+  }))
+
   const installedMembers: string[] = []
   const failedMembers: string[] = []
-  for (const member of members) {
+  const installedRoster: typeof roster = []
+  // 正文并行拉取（成员互不依赖；串行时 20s 超时 × 22 人大团最坏 7 分钟），
+  // 落盘按名册顺序逐个做：保持安装清单的稳定顺序，单个失败隔离在自身条目
+  const bodies = await Promise.allSettled(
+    roster.map((member) => httpGetText(promptUrl(channel, member.promptFile), { timeoutMs: FETCH_TIMEOUT_MS })),
+  )
+  for (const [index, member] of roster.entries()) {
+    const settled = bodies[index]
+    if (settled.status !== 'fulfilled') {
+      failedMembers.push(member.displayName)
+      continue
+    }
     try {
-      const text = await httpGetText(promptUrl(channel, member.promptFile), { timeoutMs: FETCH_TIMEOUT_MS })
-      const body = stripFrontmatter(text)
+      const body = buildMemberSystemPrompt(stripFrontmatter(settled.value))
       if (!body) throw new Error('empty prompt file')
       await saveSubagent({
-        name: member.id,
-        description: frontmatterDescription(text, member.profession || member.name),
+        name: member.agentName,
+        description: `【${expert.name}】${member.profession}；由主理人或专家团工作流调度，也可单独委派`,
         systemPrompt: body,
       })
-      installedMembers.push(member.name)
+      installedMembers.push(member.displayName)
+      installedRoster.push(member)
     } catch {
-      failedMembers.push(member.name)
+      failedMembers.push(member.displayName)
     }
   }
-  return { personaId: created.id, installedMembers, failedMembers }
+
+  // 主理人子智能体：spawns 只放装上的成员，一句话委派即可自建团并行研判；
+  // 没有任何成员装上时连主理人也不装（空名册的主理人派不了任何人，只会污染 agents 目录）
+  const leadAgentName = teamAgentName(slug, 'lead')
+  let leadInstalled = false
+  if (installedRoster.length > 0) {
+    try {
+      await saveSubagent({
+        name: leadAgentName,
+        description: `${expert.name}主理人：需要该领域多专家圆桌研判/专家团分析时派发；并行调度本团成员并收口综合报告。`,
+        spawns: installedRoster.map((member) => member.agentName).join(','),
+        systemPrompt: buildLeadSystemPrompt(leadBody, installedRoster),
+      })
+      leadInstalled = true
+    } catch {
+      // 主理人失败不回滚成员；工作流依赖主理人，缺它就不生成
+    }
+  }
+
+  let workflowId = ''
+  let workflowSkipReason: TeamImportResult['workflowSkipReason']
+  let workflowError: string | undefined
+  if (installedRoster.length === 0) {
+    workflowSkipReason = 'no-members'
+  } else if (!leadInstalled) {
+    workflowSkipReason = 'lead-missing'
+  } else if (!options?.cwd) {
+    workflowSkipReason = 'no-workspace'
+  } else {
+    const definition = buildTeamWorkflow({
+      teamId: expert.id,
+      teamName: expert.name,
+      leadAgentName,
+      members: installedRoster.map((member) => ({
+        id: member.memberId,
+        name: member.displayName,
+        profession: member.profession,
+      })),
+    })
+    const analysis = analyzeWorkflowDefinition(definition)
+    if (!analysis.valid) {
+      workflowError = analysis.diagnostics[0]?.message || '工作流定义校验失败'
+    } else {
+      try {
+        await saveWorkflow(options.cwd, definition, 'user')
+        workflowId = definition.id || ''
+      } catch (error) {
+        workflowError = error instanceof Error ? error.message : String(error)
+      }
+    }
+  }
+
+  return {
+    personaId: created.id,
+    installedMembers,
+    failedMembers,
+    leadAgentName: leadInstalled ? leadAgentName : '',
+    workflowId,
+    workflowSkipReason,
+    workflowError,
+  }
 }

@@ -14,12 +14,21 @@ export interface OrderableGroup<T> {
 }
 
 /**
- * 按持久化顺序重排项目分组；顺序表里没提到的项目按原相对顺序追加到末尾，
- * 顺序表里已失效的项目（已归档 / 被删）直接跳过。
+ * 按持久化顺序重排项目分组；顺序表里已失效的项目（已归档 / 被删）直接跳过。
+ *
+ * 顺序表里没提到的项目 = 顺序表建立之后新出现的项目（新建项目、外部同步来的项目）：
+ * - `unlisted: 'first'`（项目列表用）：保持传入的相对顺序排在**最前面**，
+ *   新项目第一眼就在顶部，不会被塞到长列表末尾；
+ * - `unlisted: 'last'`（标签顶层等非项目列表）：按原相对顺序追加到末尾，
+ *   避免新标签打乱既有名称序。
  *
  * 分组对象原样返回（保留 project / type 等调用方附加的字段），只调整顺序。
  */
-export function orderProjects<T extends { cwd: string }>(groups: T[], order: string[]): T[] {
+export function orderProjects<T extends { cwd: string }>(
+  groups: T[],
+  order: string[],
+  unlisted: 'first' | 'last' = 'last',
+): T[] {
   if (!order.length) return groups
   const byPath = new Map(groups.map((group) => [group.cwd, group]))
   const ordered: T[] = []
@@ -29,7 +38,8 @@ export function orderProjects<T extends { cwd: string }>(groups: T[], order: str
     ordered.push(group)
     byPath.delete(cwd)
   }
-  return [...ordered, ...byPath.values()]
+  const rest = [...byPath.values()]
+  return unlisted === 'first' ? [...rest, ...ordered] : [...ordered, ...rest]
 }
 
 /**
@@ -86,7 +96,8 @@ export interface TagGroup<T extends { cwd: string }> {
  * - 顶层：tagOrder 有记录按记录排（未提及的标签按名称序追加末尾），否则整体按名称排
  *   （localeCompare）；未标签组默认沉底，但拖动过就服从 tagOrder 里的位置；
  * - 组内：默认保持传入顺序（调用方已按项目视图的顺序排好），tagProjectOrder[tag]
- *   有记录则按记录重排（同一项目在不同标签下的顺序独立记忆）。
+ *   有记录则按记录重排（同一项目在不同标签下的顺序独立记忆），记录之后新加入该标签的
+ *   项目置顶（与项目视图「新建项目排第一」一致）。
  */
 export function buildTagGroups<T extends { cwd: string; tags?: string[] }>(
   groups: T[],
@@ -109,6 +120,6 @@ export function buildTagGroups<T extends { cwd: string; tags?: string[] }>(
   const ordered = tagOrder.length ? orderProjects(defaultGroups, tagOrder) : defaultGroups
   return ordered.map((entry) => ({
     tag: entry.cwd,
-    projects: orderProjects(entry.projects, tagProjectOrder[entry.cwd] ?? []),
+    projects: orderProjects(entry.projects, tagProjectOrder[entry.cwd] ?? [], 'first'),
   }))
 }

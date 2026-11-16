@@ -1485,14 +1485,15 @@ fn save_subagent_impl(
     tools: Option<Vec<String>>,
     model: Option<String>,
     thinking_level: Option<String>,
+    spawns: Option<String>,
     system_prompt: String,
 ) -> Result<(), String> {
     let name = name.trim().to_string();
     if name.is_empty() {
-        return Err("子智能体名称不能为空".to_string());
+        return Err("子智能体名称不能为空".into());
     }
     if ['/', '\\', ':', '*', '?', '"', '<', '>', '|'].iter().any(|ch| name.contains(*ch)) {
-        return Err("名称包含非法字符".to_string());
+        return Err("名称包含非法字符".into());
     }
     let target_dir = agent_dir().ok_or("无法定位用户主目录")?.join("agents");
     fs::create_dir_all(&target_dir).map_err(|e| format!("创建 agents 目录失败：{e}"))?;
@@ -1512,6 +1513,11 @@ fn save_subagent_impl(
     if let Some(thinking) = thinking_level.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
         front.push_str(&format!("thinkingLevel: {}\n", yaml_quote(thinking)));
     }
+    // spawns 决定该子智能体能再派发哪些子智能体（"" = 不许、"*" = 任意、否则 CSV 名单），
+    // 专家团主理人靠它「只派发本团成员」
+    if let Some(spawns) = spawns.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+        front.push_str(&format!("spawns: {}\n", yaml_quote(spawns)));
+    }
     front.push_str("---\n\n");
 
     let content = format!("{front}{}\n", system_prompt.trim());
@@ -1528,10 +1534,11 @@ pub async fn save_subagent(
     tools: Option<Vec<String>>,
     model: Option<String>,
     thinking_level: Option<String>,
+    spawns: Option<String>,
     system_prompt: String,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        save_subagent_impl(name, description, tools, model, thinking_level, system_prompt)
+        save_subagent_impl(name, description, tools, model, thinking_level, spawns, system_prompt)
     })
     .await
     .map_err(|e| format!("子智能体操作任务失败：{e}"))?

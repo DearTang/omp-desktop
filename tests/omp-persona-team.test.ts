@@ -8,6 +8,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { SubagentDraft } from '@/api/omp/commands'
+import type { WorkflowDefinition } from '@/api/omp/types'
 import {
   importTeamFromMarket,
   isExpertImported,
@@ -15,6 +16,7 @@ import {
   stripFrontmatter,
   type MarketExpert,
 } from '@/services/omp/persona-market'
+import { analyzeWorkflowDefinition } from '@/services/omp/workflow-definition'
 import {
   activePersona,
   composePersonaPrompt,
@@ -25,10 +27,11 @@ import {
 } from '@/stores/modules/omp-personas'
 
 const saveSubagentMock = vi.hoisted(() => vi.fn<(draft: SubagentDraft) => Promise<unknown>>(async () => undefined))
+const saveWorkflowMock = vi.hoisted(() => vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => undefined))
 
 vi.mock('@/api/omp/commands', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/omp/commands')>()
-  return { ...actual, saveSubagent: saveSubagentMock }
+  return { ...actual, saveSubagent: saveSubagentMock, saveWorkflow: saveWorkflowMock }
 })
 
 /** 一个团队 manifest（3 成员：主理人 + 2 位成员） */
@@ -62,16 +65,45 @@ function teamManifest(): unknown {
   }
 }
 
-/** 按 URL 分派：主理人 / 成员各给一份带 frontmatter 的正文 */
-function stubTeamFetch(failMember?: string): void {
+/** 最近一次 stubTeamFetch：第 2 个请求是否在第 1 个请求 resolve 前发起（并行判定，无真实定时器） */
+let lastFetchOverlapped = false
+
+/**
+ * 按 URL 分派：主理人 / 成员各给一份带 frontmatter 的正文。
+ * 并发判定不靠延迟：每个请求链 resolve 后用 microtask 标记 settled；串行拉取时
+ * 第 2 个 fetch 必然始于第 1 个整链结束之后（settled 已置位），并行拉取时
+ * Promise.all 的同步 map 会在第 1 个链 resolve 前发起第 2 个（断言锚点）。
+ */
+function stubTeamFetch(failMember?: string, failAll?: boolean): void {
+  let started = 0
+  const settled: boolean[] = []
+  lastFetchOverlapped = false
   vi.stubGlobal(
     'fetch',
     vi.fn(async (input: string | URL) => {
+      const index = started++
+      // 发起本请求时若还有未 settle 的前序请求（主理人正文已被完整 await、必然
+      // settled，不参与判定），说明成员正文是并行发起的。按下标显式遍历：
+      // settled 是稀疏数组，slice 会把未置位的尾巴整段丢掉
+      for (let prior = 0; prior < index; prior++) {
+        if (!settled[prior]) lastFetchOverlapped = true
+      }
       const url = typeof input === 'string' ? input : input.toString()
-      if (url.includes('expert_center.json')) throw new Error('manifest not expected here')
-      if (url.endsWith('cloud-q.md') && failMember === 'cloud-q') throw new Error('member down')
+      if (url.includes('expert_center.json')) {
+        Promise.resolve().then(() => (settled[index] = true))
+        throw new Error('manifest not expected here')
+      }
+      const memberFiles = ['cloud-q.md', 'andon-q.md']
+      if (
+        (failAll && memberFiles.some((file) => url.endsWith(file))) ||
+        (url.endsWith('cloud-q.md') && failMember === 'cloud-q')
+      ) {
+        Promise.resolve().then(() => (settled[index] = true))
+        throw new Error('member down')
+      }
       const name = url.split('/').pop() ?? 'x'
       const text = `---\nname: ${name.replace('.md', '')}\ndescription: 成员描述 ${name}\n---\n\n# ${name}\n\n正文`
+      Promise.resolve().then(() => (settled[index] = true))
       return {
         ok: true,
         status: 200,
@@ -91,6 +123,8 @@ beforeEach(() => {
   resetPersonasForTest()
   saveSubagentMock.mockReset()
   saveSubagentMock.mockResolvedValue(undefined)
+  saveWorkflowMock.mockReset()
+  saveWorkflowMock.mockResolvedValue(undefined)
   vi.unstubAllGlobals()
 })
 
@@ -155,28 +189,81 @@ describe('团队导入', () => {
     // 成员名清单不含主理人（主理人就是人格本身）
     expect(persona?.origin?.team).toEqual(['CloudQ', 'AndonQ'])
 
-    // 子智能体：两个成员各一次，主理人不落（它就是人格）
-    expect(saveSubagentMock).toHaveBeenCalledTimes(2)
+    // 子智能体：两位成员（team- 前缀隔离跨团队重名）+ 主理人（spawns 只放本团）
+    expect(saveSubagentMock).toHaveBeenCalledTimes(3)
     const drafts = saveSubagentMock.mock.calls.map((call) => call[0] as SubagentDraft)
-    expect(drafts.map((draft) => draft.name)).toEqual(['cloud-q', 'andon-q'])
-    // 正文剥掉 frontmatter；描述取 frontmatter 的 description
-    expect(drafts[0].description).toContain('cloud-q.md')
+    expect(drafts.map((draft) => draft.name)).toEqual([
+      'team-cloud-ops-team-cloud-q',
+      'team-cloud-ops-team-andon-q',
+      'team-cloud-ops-team-lead',
+    ])
+    // 正文剥掉 frontmatter 再追加 omp 运行时覆盖段
+    expect(drafts[0].description).toContain('【腾讯云技术支持】')
     expect(drafts[0].systemPrompt.startsWith('# cloud-q.md')).toBe(true)
+    expect(drafts[0].systemPrompt).toContain('## omp 运行时适配')
     expect(drafts[0].systemPrompt).not.toContain('description:')
+    // 主理人：spawns 白名单 = 本团成员 CSV，正文带名册与编排纪律
+    const lead = drafts[2]
+    expect(lead.spawns).toBe('team-cloud-ops-team-cloud-q,team-cloud-ops-team-andon-q')
+    expect(lead.systemPrompt).toContain('team-cloud-ops-team-cloud-q')
+    expect(lead.systemPrompt).toContain('编排纪律')
 
     expect(result.installedMembers).toEqual(['CloudQ', 'AndonQ'])
     expect(result.failedMembers).toEqual([])
+    expect(result.leadAgentName).toBe('team-cloud-ops-team-lead')
+    // 没传工作区：工作流不生成，skip code 带回界面（文案由 UI 映射 i18n）
+    expect(result.workflowId).toBe('')
+    expect(result.workflowSkipReason).toBe('no-workspace')
+    expect(result.workflowError).toBeUndefined()
+    // 成员正文并行拉取（串行退化会让这条立刻失败：修前必挂锚点）
+    expect(lastFetchOverlapped).toBe(true)
   })
 
-  it('一个成员失败不阻塞其他成员，失败名单带回界面', async () => {
+  it('全团成员都失败时不装名册为空的主理人，也不生成工作流', async () => {
+    stubTeamFetch('cloud-q', true)
+    const result = await importTeamFromMarket('workbuddy', teamExpert(), { cwd: 'F:/work/demo' })
+    expect(result.failedMembers).toEqual(['CloudQ', 'AndonQ'])
+    expect(result.installedMembers).toEqual([])
+    // 空名册的主理人派不了任何人：一个子智能体都不该落盘（修前会多装一个废主理人）
+    expect(saveSubagentMock).not.toHaveBeenCalled()
+    expect(result.leadAgentName).toBe('')
+    expect(result.workflowSkipReason).toBe('no-members')
+    expect(saveWorkflowMock).not.toHaveBeenCalled()
+  })
+
+  it('一个成员失败不阻塞其他成员，失败名单带回界面且不进工作流', async () => {
     stubTeamFetch('cloud-q')
     const result = await importTeamFromMarket('workbuddy', teamExpert())
     // 人格照样装上（主理人正文没失败）
     expect(result.personaId).toBeTruthy()
     expect(result.installedMembers).toEqual(['AndonQ'])
     expect(result.failedMembers).toEqual(['CloudQ'])
-    // 失败的成员根本没走到 saveSubagent（正文就拉不到），只成功那个落了一次
-    expect(saveSubagentMock).toHaveBeenCalledTimes(1)
+    // 失败的成员没落盘；主理人 spawns 只放装上的成员
+    const lead = saveSubagentMock.mock.calls
+      .map((call) => call[0] as SubagentDraft)
+      .find((draft) => draft.name.endsWith('-lead'))
+    expect(lead?.spawns).toBe('team-cloud-ops-team-andon-q')
+    expect(lead?.systemPrompt).not.toContain('team-cloud-ops-team-cloud-q')
+  })
+
+  it('传工作区时生成并保存合法的专家团工作流', async () => {
+    stubTeamFetch()
+    const result = await importTeamFromMarket('workbuddy', teamExpert(), { cwd: 'F:/work/demo' })
+    expect(result.workflowError).toBeUndefined()
+    expect(result.workflowId).toBe('team-cloud-ops-team')
+    expect(saveWorkflowMock).toHaveBeenCalledTimes(1)
+    const [cwd, definition, scope] = saveWorkflowMock.mock.calls[0] as [string, WorkflowDefinition, string]
+    expect(cwd).toBe('F:/work/demo')
+    expect(scope).toBe('user')
+    // 生成的定义必须过真校验器，不靠生成器自说自话
+    expect(analyzeWorkflowDefinition(definition).valid).toBe(true)
+    const ids = definition.steps.map((step) => step.id)
+    expect(ids).toEqual(['context', 'm0', 'm1', 'lead', 'report'])
+    const leadStep = definition.steps.find((step) => step.id === 'lead')
+    expect(leadStep?.agent).toBe('team-cloud-ops-team-lead')
+    expect(leadStep?.dependsOn).toEqual(['m0', 'm1'])
+    const memberAgents = definition.steps.filter((step) => step.id.startsWith('m')).map((step) => step.agent)
+    expect(memberAgents).toEqual(['team-cloud-ops-team-cloud-q', 'team-cloud-ops-team-andon-q'])
   })
 
   it('主理人正文拉取失败时整体拒绝（不留半套）', async () => {

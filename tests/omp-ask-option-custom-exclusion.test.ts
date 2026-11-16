@@ -1,13 +1,15 @@
 /**
  * ask 弹窗「选项 / 自定义回答互斥」契约。
  *
- * 回归现场（v1.62.0 → 当前）：自由输入框曾被做成「第 4 个选项」——方向键循环到它、
- * Enter/空格替它聚焦，且打字时自动清掉已选项、点选项时**不清**文本。后者让
- * 「先打了自定义回答、再想改选选项」的用户答案被静默丢弃（点的选项进了草稿，
- * 但 buildAnswer 只看 custom，发出去的还是旧文本），表现为「无法修改选项」。
+ * 回归现场（v1.62.0）：自由输入框曾被做成「第 4 个选项」——打字时自动清掉已选项、
+ * 点选项时**不清**文本。后者让「先打了自定义回答、再想改选选项」的用户答案被静默
+ * 丢弃（点的选项进了草稿，但 buildAnswer 只看 custom，发出去的还是旧文本），表现为
+ * 「无法修改选项」。
  *
- * 本文件钉住回退后的口径：单选已选 → 输入框禁用（omp 拒绝两者并存的答案），
- * 用户在两个答案之间明确二选一，不会走到双答案。
+ * 当时回退成「单选已选 → 输入框禁用」，但用户点不动输入框、必须先取消选项，表现为
+ * 「没法直接填自定义回答」（2026-11-16 用户报）。现在的口径：输入框始终可编辑、
+ * 默认展示在「自定义回答」项下，聚焦即放弃已选项；点选项则清空文本。两个方向都
+ * 只留一个答案，omp 的单选校验不会被双答案拒掉。
  */
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -66,39 +68,58 @@ function typeInto(selector: string, value: string): void {
   input.dispatchEvent(new Event('input', { bubbles: true }))
 }
 
+/** 点页脚最后一个按钮（ask 末题的「确认」） */
+function clickConfirm(): void {
+  const buttons = document.querySelectorAll('.ui-request-actions button')
+  ;(buttons[buttons.length - 1] as HTMLElement).click()
+}
+
 describe('ask 选项与自定义回答互斥', () => {
   afterEach(() => {
     document.querySelectorAll('.el-dialog').forEach((node) => node.remove())
   })
 
-  it('单选预选 recommended 时输入框禁用，不会与选项构成双答案', async () => {
+  it('自定义输入框默认可用，预选推荐项也不禁用', async () => {
     const { wrapper, host } = mountSingleSelect()
     await flushPromises()
     await flushPromises()
 
     const input = document.querySelector('.ask-option--custom input') as HTMLInputElement
     expect(input, '应有自由输入框').toBeTruthy()
-    // 预选了推荐项 → 输入框必须禁用：omp 的单选校验拒绝「选项 + 文本」并存
-    expect(input.disabled, '预选推荐项后输入框应禁用').toBe(true)
+    expect(input.disabled, '输入框应默认可用（点进来就能填）').toBe(false)
+    expect(
+      document.querySelector('.ask-option--custom')?.textContent,
+      '自定义回答项应有明确标签',
+    ).toContain(i18n.global.t('omp.askCustomLabel'))
 
     wrapper.unmount()
     host.remove()
   })
 
-  it('取消已选项后输入框解锁，可以改填自定义回答', async () => {
-    const { wrapper, host } = mountSingleSelect()
+  it('聚焦输入框即改选「自定义回答」：选项让位，提交只发文本', async () => {
+    const { respondUi, wrapper, host } = mountSingleSelect()
     await flushPromises()
-    await flushPromises()
-
-    // 点已选项 = 取消选择（用户想要空答案）
-    const first = document.querySelectorAll('.ask-option')[0] as HTMLElement
-    first.click()
     await flushPromises()
 
     const input = document.querySelector('.ask-option--custom input') as HTMLInputElement
-    expect(input.disabled, '取消选择后输入框应解锁').toBe(false)
+    input.focus()
+    await flushPromises()
+
+    // 预选的 PostgreSQL 让位：草稿里只剩自定义回答一条
+    const options = document.querySelectorAll<HTMLElement>('.ask-option--custom')
+    expect(options.length).toBe(1)
+    expect(document.querySelectorAll('.ask-option')[0]?.getAttribute('aria-pressed')).toBe('false')
+    expect(document.querySelector('.ask-option--custom')?.classList.contains('is-chosen')).toBe(true)
+
     typeInto('.ask-option--custom input', '用 MySQL')
     await flushPromises()
+    clickConfirm()
+    await flushPromises()
+    await flushPromises()
+
+    expect(respondUi).toHaveBeenCalledTimes(1)
+    const answers = respondUi.mock.calls[0]?.[1] as { answers: { selectedOptions: string[]; customInput?: string }[] }
+    expect(answers.answers[0]).toEqual({ id: 'q1', selectedOptions: [], customInput: '用 MySQL' })
 
     wrapper.unmount()
     host.remove()
@@ -109,8 +130,8 @@ describe('ask 选项与自定义回答互斥', () => {
     await flushPromises()
     await flushPromises()
 
-    // 先取消预选 → 填自定义回答
-    ;(document.querySelectorAll('.ask-option')[0] as HTMLElement).click()
+    const input = document.querySelector('.ask-option--custom input') as HTMLInputElement
+    input.focus()
     await flushPromises()
     typeInto('.ask-option--custom input', '用 MySQL')
     await flushPromises()
@@ -120,12 +141,10 @@ describe('ask 选项与自定义回答互斥', () => {
     second.click()
     await flushPromises()
 
-    const input = document.querySelector('.ask-option--custom input') as HTMLInputElement
-    expect(input.disabled, '选了选项后输入框应禁用').toBe(true)
-    expect(input.value, '点选项应清掉已填文本').toBe('')
+    expect((document.querySelector('.ask-option--custom input') as HTMLInputElement).value, '点选项应清掉已填文本').toBe('')
+    expect(document.querySelector('.ask-option--custom')?.classList.contains('is-chosen')).toBe(false)
 
-    const buttons = document.querySelectorAll('.ui-request-actions button')
-    ;(buttons[buttons.length - 1] as HTMLElement).click()
+    clickConfirm()
     await flushPromises()
     await flushPromises()
 

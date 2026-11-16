@@ -31,11 +31,14 @@ import {
   readMarketCache,
   type MarketExpert,
 } from '@/services/omp/persona-market'
+import { LARGE_TEAM_HINT_THRESHOLD } from '@/services/omp/expert-team'
+import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { formatDateTime } from '@/utils/format'
 
 defineOptions({ name: 'PersonasPanel' })
 
 const { t, locale } = useLocale()
+const settings = useOmpSettingsStore()
 
 /** 列表直接读模块级响应式数组（就地启停 / 删除即持久化，与提示词面板同一套路） */
 const personas = computed(() => listPersonas())
@@ -211,7 +214,7 @@ async function refreshMarket(): Promise<void> {
 }
 
 /**
- * 导入入口：团队走团队导入（人格 + 成员子智能体），单人走原路径。
+ * 导入入口：团队走团队导入（人格 + 主理人/成员子智能体 + 专家团工作流），单人走原路径。
  *
  * 导入**不自动选中**：选中即生效到全局默认（下一个新会话、定时任务、工作流），
  * 而用户此刻只是在「往人格库里加一条」。自动选中会让刚导入的人格立刻出现在
@@ -221,7 +224,9 @@ async function importExpert(expert: MarketExpert): Promise<void> {
   importingId.value = expert.id
   try {
     if (expert.expertType === 'team') {
-      const result = await importTeamFromMarket(marketChannel.value, expert)
+      const result = await importTeamFromMarket(marketChannel.value, expert, {
+        cwd: settings.activeWorkspace || undefined,
+      })
       const failed = result.failedMembers.length
       toast(
         failed
@@ -229,6 +234,21 @@ async function importExpert(expert: MarketExpert): Promise<void> {
           : t('omp.personaTeamImported', { name: expert.name, members: result.installedMembers.length }),
         { type: failed ? 'warning' : 'success' },
       )
+      if (result.workflowId) {
+        toast(t('omp.personaTeamWorkflowReady', { name: expert.name }), { type: 'success' })
+      } else if (result.workflowSkipReason) {
+        const key = {
+          'no-members': 'personaTeamWorkflowSkipNoMembers',
+          'lead-missing': 'personaTeamWorkflowSkipLead',
+          'no-workspace': 'personaTeamWorkflowSkipNoWorkspace',
+        }[result.workflowSkipReason]
+        toast(t(`omp.${key}`), { type: 'info' })
+      } else if (result.workflowError) {
+        toast(t('omp.personaTeamWorkflowSkipped', { reason: result.workflowError }), { type: 'info' })
+      }
+      if (expert.members.length > LARGE_TEAM_HINT_THRESHOLD) {
+        toast(t('omp.personaTeamLargeHint', { n: expert.members.length }), { type: 'info' })
+      }
       return
     }
     await importPersonaFromMarket(marketChannel.value, expert)

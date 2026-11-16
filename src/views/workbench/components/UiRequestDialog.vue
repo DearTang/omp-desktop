@@ -252,6 +252,8 @@ const editorValue = ref('')
 interface AskDraft {
   selected: string[]
   custom: string
+  /** 已进入「自定义回答」态（输入框获得过焦点）。只用于高亮与超时判定 */
+  customMode: boolean
 }
 
 const askDrafts = ref<Record<string, AskDraft>>({})
@@ -271,7 +273,7 @@ function resetAskDrafts(): void {
       !question.multi && recommended !== undefined && question.options[recommended]
         ? [question.options[recommended].label]
         : []
-    drafts[question.id] = { selected: preselected, custom: '' }
+    drafts[question.id] = { selected: preselected, custom: '', customMode: false }
   }
   // 起表（幂等：表已在跑就不重启，见 startAskTimer）。resetAskDrafts 之后
   // [askDrafts, askPage] 的 watch 还会补触发一次，被那条幂等挡掉。
@@ -293,7 +295,7 @@ function resetAskDrafts(): void {
 function askDraft(id: string): AskDraft {
   const existing = askDrafts.value[id]
   if (existing) return existing
-  const created: AskDraft = { selected: [], custom: '' }
+  const created: AskDraft = { selected: [], custom: '', customMode: false }
   askDrafts.value = { ...askDrafts.value, [id]: created }
   return created
 }
@@ -305,14 +307,14 @@ function askDraft(id: string): AskDraft {
  *
  * **点选项即清空自由文本**：互斥的两个答案只能留一个。不清的话用户先打了字、
  * 再点选项，`buildAnswer` 看到 custom 非空仍发旧文本——点的选项像没生效
- * （2026-11-12 用户报「无法修改选项」的根因）。反向由 `customDisabled` 保证：
- * 选了选项后输入框禁用，用户想改回文本须先取消选择，届时文本已被清掉、
- * 本来也要重打，没有损失。
+ * （2026-11-12 用户报「无法修改选项」的根因）。反向由 `focusAskCustom` 保证：
+ * 输入框获得焦点即放弃已选项，两个方向都不会走到双答案。
  */
 function toggleAskOption(questionId: string, label: string): void {
   const draft = askDraft(questionId)
   draft.selected = draft.selected.includes(label) && draft.selected.length === 1 ? [] : [label]
   draft.custom = ''
+  draft.customMode = false
   // 触发响应式（draft 是嵌套对象，替换整体引用最稳）
   askDrafts.value = { ...askDrafts.value, [questionId]: draft }
 }
@@ -322,17 +324,23 @@ function isAskChosen(questionId: string, label: string): boolean {
 }
 
 /**
- * 单选问题已选中选项时，不再接受自由文本。
+ * 自由输入框获得焦点 = 选中「自定义回答」这一项：已选选项让位。
  *
  * omp 侧校验 `!multi && (selected.length>1 || selected.length>0 && custom)` 直接抛
  * `is single-select but carries more than one answer`（实测 omp 18.8.4），两个都发
  * 会让整份响应被拒、用户答案全丢。
  *
- * 用「禁用输入框」而不是「点选项时清空文本」：后者会把用户已经打好的半段字抹掉，
- * 而前者只是让用户在两个答案之间明确二选一。多选问题不禁用——omp 允许多选带文本。
+ * 早先的做法是「选了选项就禁用输入框」，用户点不动输入框、要先取消选项，
+ * 表现为「没法直接填自定义回答」（2026-11-16 用户报）。现在输入框始终可编辑，
+ * 点进来（或 Tab 进来）就视为改选「自定义回答」，草稿里只留文本一条。
  */
-function customDisabled(questionId: string): boolean {
-  return !askCurrent.value?.multi && askDraft(questionId).selected.length > 0
+function focusAskCustom(questionId: string): void {
+  const draft = askDraft(questionId)
+  if (draft.customMode && !draft.selected.length) return
+  draft.selected = []
+  draft.customMode = true
+  // 触发响应式（draft 是嵌套对象，替换整体引用最稳）
+  askDrafts.value = { ...askDrafts.value, [questionId]: draft }
 }
 
 /**
@@ -349,6 +357,7 @@ function selectAskOption(questionId: string, label: string): void {
   const draft = askDraft(questionId)
   draft.selected = [label]
   draft.custom = ''
+  draft.customMode = false
   askDrafts.value = { ...askDrafts.value, [questionId]: draft }
 }
 
@@ -368,8 +377,9 @@ function confirmAskCustom(): void {
  *
  * **单选必须二选一**：omp 服务端校验会抛 `is single-select but carries more than one
  * answer`（实测 omp 18.8.4：`if(!multi && (selected.length>1 || selected.length>0 && custom))`，
- * 两个都发会导致整份响应被拒、用户答案全丢。互斥由 `customDisabled` 在 UI 层保证
- * （单选选了选项 → 输入框禁用），这里仍按「custom 非空则只发文本」防御一次。
+ * 两个都发会导致整份响应被拒、用户答案全丢。互斥由 `focusAskCustom`（聚焦输入框
+ * 即放弃选项）与 `toggleAskOption`（点选项即清文本）在 UI 层保证，这里仍按
+ * 「custom 非空则只发文本」防御一次。
  *
  * **多选一律按单选发**：桌面端不支持勾选多个选项（复选框形态会让「到底选了几个」
  * 在窄卡片上看不出来，且模型问多选时通常给的是短标签，组合选择很少见）。界面只让
@@ -513,6 +523,8 @@ function canAutoAnswerAll(): boolean {
     const recommended = question.recommended
     if (recommended === undefined || question.options[recommended] === undefined) return false
     const draft = askDraft(question.id)
+    // 已改选「自定义回答」→ 推荐项不再是他的答案，哪怕还没敲字
+    if (draft.customMode) return false
     // 用户自己敲了文本 → 不用推荐项
     if (draft.custom.trim().length > 0) return false
     // 选了别的选项（或取消了预选）→ 不用推荐项
@@ -706,9 +718,9 @@ function askGoPage(delta: number): void {
  *   焦点停在某个选项上时按两下就会把刚选的那项又切掉（双击陷阱）。
  *
  * **高亮序列只含选项**：自由输入框不是序列成员（v1.62.0 曾把它算成第 4 项，
- * 方向键要循环到它、Enter/空格要替它聚焦，键盘路径随之多出两条分支；而它在
- * 单选已选时是禁用态，根本不该参与导航）。想填自定义回答：先用鼠标点它，
- * 或在单选未选时直接打字。
+ * 方向键要循环到它、Enter/空格要替它聚焦，键盘路径随之多出两条分支）。它现在
+ * 始终可编辑、Tab 可达，直接打字即切到「自定义回答」——但方向键仍只在选项间走，
+ * 想写字就 Tab 进输入框，不靠方向键把焦点搬进文本框。
  *
  * **焦点在输入框里时一律放行**：自由回答框是输入控件，↑↓ 是移动光标、
  * Enter 是确认输入。卡片若抢走这些键，用户就没法正常打字。
@@ -1046,21 +1058,22 @@ function confirmEditor() {
             </span>
           </button>
 
-          <!-- 自由输入：不在键盘高亮序列里（v1.62.0 曾把它算成第 4 项，方向键要
-               循环到它、Enter/空格要替它聚焦，键盘路径随之多出两条分支；而它在
-               单选已选时是禁用态，根本不该参与导航）。
-               单选已选 → 整框禁用（customDisabled）：omp 拒绝「选项 + 文本」并存的
-               答案，禁用比「点选项时抹掉已打好的字」更符合用户预期。 -->
-          <div class="ask-option ask-option--custom">
-            <span class="ask-index" aria-hidden="true">{{ (askCurrent.options?.length ?? 0) + 1 }}.</span>
+          <!-- 第 N+1 项「自定义回答」：标签一行、输入框一行，输入框默认就在
+               （不做「点开再弹一层」的二级窗口，那会挡住改选其他选项）。
+               聚焦即视为选中本项，已选选项让位（见 focusAskCustom）；点选项
+               时反向清空文本（见 toggleAskOption）。 -->
+          <div
+            class="ask-option ask-option--custom"
+            :class="{ 'is-chosen': askDraft(askCurrent.id).customMode }"
+          >
+            <div class="ask-custom-head">
+              <span class="ask-index" aria-hidden="true">{{ (askCurrent.options?.length ?? 0) + 1 }}.</span>
+              <span class="option-label">{{ t('omp.askCustomLabel') }}</span>
+            </div>
             <MyInput
               v-model="askDraft(askCurrent.id).custom"
-              :disabled="customDisabled(askCurrent.id)"
-              :placeholder="
-                customDisabled(askCurrent.id)
-                  ? t('omp.askCustomDisabled')
-                  : t('omp.askCustomPlaceholder')
-              "
+              :placeholder="t('omp.askCustomPlaceholder')"
+              @focus="focusAskCustom(askCurrent.id)"
               @keydown.enter="confirmAskCustom"
             />
           </div>
@@ -1550,21 +1563,21 @@ function confirmEditor() {
     border-color: var(--border-strong);
   }
 
-  /* 第 4 项（自由输入）：布局与上面选项同一行式，但光标落在输入框里，
-     不是「点整行提交」——所以没有 hover 变色与 pointer。 */
+  /* 第 4 项（自定义回答）：标签占一行、输入框占下一行，输入框默认可见可编辑。
+     光标落进输入框（不是点整行提交），所以没有 hover 变色与 pointer。 */
   &--custom {
+    flex-direction: column;
+    align-items: stretch;
+    gap: $space-2;
     cursor: default;
 
     &:hover {
       background: var(--bg-base);
     }
 
-    /* 输入框撑满编号右侧的剩余宽度，与选项文案左缘对齐。
-       直接子元素是 MyFieldShell（div.my-field，flex column），EP 的 .el-input 在
-       它内部——只给内层 .el-input 设 flex 无处可伸（父级不是行），实测外层
-       my-field 会按内容收缩到约 220px。故宽度钉在直接子层，内层随之满宽。 */
+    /* 输入框占满整行；宽度钉在直接子层（MyFieldShell），内层 .el-input 随之满宽
+       ——只给内层设 flex 时父级是 flex column，按内容收缩到约 220px（实测）。 */
     > .my-field {
-      flex: 1 1 0%;
       width: 100%;
       min-width: 0;
     }
@@ -1582,6 +1595,17 @@ function confirmEditor() {
   font-size: $fs-xs;
   color: var(--text-tertiary);
   font-variant-numeric: tabular-nums;
+}
+
+/* 「自定义回答」标签行：编号与上面选项同一列，文案沿用 .option-label 的字号 */
+.ask-custom-head {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+
+  .ask-index {
+    margin-top: 0;
+  }
 }
 
 .ask-recommended {
