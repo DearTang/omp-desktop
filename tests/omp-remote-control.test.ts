@@ -597,3 +597,95 @@ describe('会话请求帧', () => {
     ])
   })
 })
+
+/**
+ * 房间搬走（`room_moved`）：relay 回收到期房间后桌面端重建了新房。
+ *
+ * 这条修的是「本地连接还在、远程却失效、必须重新生成连接」：手机手里的
+ * 房间号指向已销毁的房间，判成终态错误就永久停止重连。换号重连是自愈。
+ *
+ * 三个必须钉住的点：
+ * 1. 换的是房间号，密钥原样带走（relay 已校验过密钥匹配才发这一帧）；
+ * 2. **存储跟着搬家**——密钥与手机身份按 room 分键存在 sessionStorage，
+ *    只改内存不迁存储的话，刷新页面会按旧 room 查到旧记录、连回已销毁的
+ *    房间，重新跌进 room_not_found；
+ * 3. 立即重连不等退避：这是自愈不是故障重试。
+ */
+describe('房间搬走：room_moved 后换号重连', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+    FakeSocket.made = []
+    Reflect.deleteProperty(globalThis, 'WebSocket')
+    sessionStorage.clear()
+  })
+
+  it('换新房号立即重连，密钥与手机身份迁到新键', () => {
+    vi.useFakeTimers()
+    const replaceSpy = vi.spyOn(history, 'replaceState').mockImplementation(() => {})
+    withFakeSocket()
+    // 密钥必须走 22 位 base64url 的形状：parseLink() 的 extractLinkKey 只认
+    // 这个形状（与 hash 路由路径区分），形状不符会被判成「不是密钥」而
+    // 整条链接作废——harness() 能直接用 'k1' 是因为它不经过 parseLink。
+    const KEY = 'keyOld00000000000000aa'
+    withLocation(`https://remote.example.com/r/r1#${KEY}`)
+    parseLink()
+    const h = harness()
+
+    // 先让连接就绪，把手机身份按旧 room 落盘
+    h.socket().onopen?.()
+    h.socket().emit({ t: 'hello_ok', room: 'r1', access: 'control', tabs: [], phone_id: 'phone-7' })
+    expect(sessionStorage.getItem('omp-remote-link:r1')).toBe(KEY)
+    expect(sessionStorage.getItem('omp-remote-phone:r1')).toBe('phone-7')
+
+    // relay 说房间搬走了
+    h.socket().emit({ t: 'room_moved', room: 'r2' })
+
+    // 新连接的第一帧必须用新房间号 + 原密钥 + 原手机身份
+    const reopened = FakeSocket.made[FakeSocket.made.length - 1]!
+    reopened.onopen?.()
+    const hello = JSON.parse(reopened.sent[0]!) as { room: string; key: string; phone_id?: string }
+    expect(hello.room).toBe('r2')
+    // harness 内部的 link.key 是 'k1'（它不经过 parseLink），movedTo 原样带走
+    expect(hello.key).toBe('k1')
+    expect(hello.phone_id).toBe('phone-7')
+
+    // 存储已迁移：刷新页面按新 room 查得到同一条密钥与身份。
+    // 这条才是「刷新后能连上新房间」的真正依据——新连接会重新 parseLink()，
+    // 读到的就是迁移过去的那一份。
+    expect(sessionStorage.getItem('omp-remote-link:r2')).toBe(KEY)
+    expect(sessionStorage.getItem('omp-remote-phone:r2')).toBe('phone-7')
+    // 地址栏也换，否则 parseLink() 读到的还是旧房间号
+    expect(replaceSpy).toHaveBeenCalledWith(null, '', '/r/r2')
+    replaceSpy.mockRestore()
+  })
+
+  it('验证码不跟着搬：新房间的码由桌面端面板重新显示', () => {
+    vi.useFakeTimers()
+    vi.spyOn(history, 'replaceState').mockImplementation(() => {})
+    withFakeSocket()
+    withLocation('https://remote.example.com/r/r1#k1')
+    const h = harness()
+
+    h.socket().emit({ t: 'need_code', attemptsLeft: 3 })
+    h.transport.submitCode('246813')
+    h.socket().emit({ t: 'hello_ok', room: 'r1', access: 'control', tabs: [] })
+    expect(localStorage.getItem('omp-remote-code:r1')).toBe('246813')
+
+    h.socket().emit({ t: 'room_moved', room: 'r2' })
+    // 旧码带着去试新房间只会白耗一次容错（bad_code），所以不迁移
+    expect(localStorage.getItem('omp-remote-code:r2')).toBeNull()
+  })
+
+  it('房间号相同或为空时不重连（防重放入口）', () => {
+    vi.useFakeTimers()
+    withFakeSocket()
+    withLocation('https://remote.example.com/r/r1#k1')
+    const h = harness()
+    const before = FakeSocket.made.length
+
+    h.socket().emit({ t: 'room_moved', room: 'r1' })
+    h.socket().emit({ t: 'room_moved', room: '' })
+
+    expect(FakeSocket.made.length).toBe(before)
+  })
+})

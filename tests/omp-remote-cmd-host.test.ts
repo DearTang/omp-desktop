@@ -14,6 +14,8 @@ const state = vi.hoisted(() => ({
   invoked: [] as Array<{ cmd: string; args?: Record<string, unknown> }>,
   subscribed: [] as string[],
   mirrored: [] as Array<Record<string, unknown>>,
+  /** 置上某个命令名后，该命令的 invokeCommand 抛错（测失败路径的收据） */
+  throwOn: '',
 }))
 
 vi.mock('@/api/omp/bridge', () => ({
@@ -31,6 +33,7 @@ vi.mock('@/api/omp/bridge', () => ({
   invokeCommand: async (cmd: string, args?: Record<string, unknown>) => {
     state.invoked.push({ cmd, args })
     if (cmd === 'remote_cmd_send') return undefined
+    if (state.throwOn && cmd === state.throwOn) throw new Error('mock failure')
     return { done: true }
   },
 }))
@@ -178,5 +181,132 @@ describe('远程命令执行器', () => {
     await settle()
 
     expect(state.mirrored).toHaveLength(0)
+  })
+})
+
+/**
+ * 幂等收据。
+ *
+ * 钉的是真实数据风险：手机断线重连后调用方会重发同一操作，桌面端若当成
+ * 新请求执行，`git_commit` 就是两次提交、`agent_start` 就是两个进程。
+ * 键由手机端生成（`idemKey`），桌面端按「手机身份 + 键」建桶。
+ */
+describe('远程命令幂等收据', () => {
+  it('同一幂等键重发只执行一次，第二次回放首次结果', async () => {
+    state.invoked.length = 0
+    const common = { cmd: 'git_commit', args: { message: 'x' }, viewOnly: false, phoneId: 'p1', idemKey: 'k1' }
+    request({ t: 'cmd_request', reqId: 'a1', ...common })
+    await settle()
+    request({ t: 'cmd_request', reqId: 'a2', ...common })
+    await settle()
+
+    const commits = state.invoked.filter((item) => item.cmd === 'git_commit')
+    expect(commits).toHaveLength(1)
+    // 两次都回了应答，且第二次的内容与首次一致（回放，不是新执行）
+    const frames = sentFrames().filter((frame) => frame.t === 'cmd_response')
+    expect(frames).toHaveLength(2)
+    expect(frames[1]).toMatchObject({ reqId: 'a2', ok: true })
+  })
+
+  it('失败也记收据：重发拿到同一个错误，不重跑', async () => {
+    state.invoked.length = 0
+    state.throwOn = 'omp_gc_apply'
+    const common = { cmd: 'omp_gc_apply', args: { confirm: true }, viewOnly: false, phoneId: 'p1', idemKey: 'k2' }
+    request({ t: 'cmd_request', reqId: 'b1', ...common })
+    await settle()
+    request({ t: 'cmd_request', reqId: 'b2', ...common })
+    await settle()
+
+    expect(state.invoked.filter((item) => item.cmd === 'omp_gc_apply')).toHaveLength(1)
+    const frames = sentFrames().filter((frame) => frame.t === 'cmd_response')
+    expect(frames[1]).toMatchObject({ reqId: 'b2', ok: false })
+    state.throwOn = ''
+  })
+
+  it('不同手机身份的同名参数互不命中（各执行一次）', async () => {
+    state.invoked.length = 0
+    request({ t: 'cmd_request', reqId: 'c1', cmd: 'git_commit', args: { message: 'same' }, viewOnly: false, phoneId: 'p1', idemKey: 'shared' })
+    await settle()
+    request({ t: 'cmd_request', reqId: 'c2', cmd: 'git_commit', args: { message: 'same' }, viewOnly: false, phoneId: 'p2', idemKey: 'shared' })
+    await settle()
+
+    expect(state.invoked.filter((item) => item.cmd === 'git_commit')).toHaveLength(2)
+  })
+
+  it('read 档命令不记收据：重复查询照常重新执行', async () => {
+    state.invoked.length = 0
+    request({ t: 'cmd_request', reqId: 'd1', cmd: 'list_sessions', args: {}, viewOnly: true, phoneId: 'p1', idemKey: 'r1' })
+    await settle()
+    request({ t: 'cmd_request', reqId: 'd2', cmd: 'list_sessions', args: {}, viewOnly: true, phoneId: 'p1', idemKey: 'r1' })
+    await settle()
+
+    expect(state.invoked.filter((item) => item.cmd === 'list_sessions')).toHaveLength(2)
+  })
+})
+
+/**
+ * 长命令异步化。
+ *
+ * 同步等待的两个后果在手机上是实打实的：切后台被系统杀 socket 后界面报
+ * 失败，而桌面端还在跑（重试 = 第二次真实执行）；以及 60s 超时先报一个
+ * 假超时。修法：先回执，结果经 `remote://cmd:<reqId>` 事件推送。
+ */
+describe('远程长命令异步化', () => {
+  it('先回 pending 执，结果经事件通道推送', async () => {
+    state.invoked.length = 0
+    request({
+      t: 'cmd_request',
+      reqId: 'e1',
+      cmd: 'omp_commit_generate',
+      args: { cwd: 'F:/work/demo' },
+      viewOnly: true,
+      phoneId: 'p1',
+      idemKey: 'gen1',
+    })
+    await settle()
+
+    // 第一步：立即回执，内容是「意图已受理」而不是结果
+    const ack = sentFrames().find((frame) => frame.t === 'cmd_response')
+    expect(ack).toMatchObject({ reqId: 'e1', ok: true, result: { pending: true } })
+    // 命令确实已经发起
+    expect(state.invoked.some((item) => item.cmd === 'omp_commit_generate')).toBe(true)
+  })
+
+  it('同幂等键的重复长命令挂到在途执行上，不发起第二次', async () => {
+    state.invoked.length = 0
+    const common = { cmd: 'omp_commit_generate', args: { cwd: 'F:/work/demo' }, viewOnly: true, phoneId: 'p1', idemKey: 'gen2' }
+    request({ t: 'cmd_request', reqId: 'f1', ...common })
+    await settle()
+    request({ t: 'cmd_request', reqId: 'f2', ...common })
+    await settle()
+
+    expect(state.invoked.filter((item) => item.cmd === 'omp_commit_generate')).toHaveLength(1)
+  })
+
+  it('长命令失败不留下未处理的 Promise 拒绝', async () => {
+    // 摘 in-flight 的 `finally` 会派生出一条新 Promise：它不因 `await running`
+    // 被接管而有主，失败时自己成为 unhandledRejection。浏览器里那会进全局
+    // 错误上报（logger 接管 console.error → 一条莫名的人工错误），
+    // Node 里至少是一条警告。这里用 fake timers 之外的直接方式钉住：
+    // 让 vitest 的未处理拒绝检测开着，失败即测试失败。
+    state.invoked.length = 0
+    state.throwOn = 'omp_commit_generate'
+    request({
+      t: 'cmd_request',
+      reqId: 'g1',
+      cmd: 'omp_commit_generate',
+      args: { cwd: 'F:/work/demo' },
+      viewOnly: true,
+      phoneId: 'p1',
+      idemKey: 'gen3',
+    })
+    await settle()
+    await settle()
+    state.throwOn = ''
+
+    // 结果经事件通道推回去，且是失败态
+    const pushed = sentFrames().find((frame) => frame.t === 'event_push' && String(frame.channel).startsWith('remote://cmd:'))
+    expect(pushed).toBeTruthy()
+    expect((pushed?.payload as { ok?: boolean }).ok).toBe(false)
   })
 })

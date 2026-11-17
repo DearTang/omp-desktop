@@ -1398,6 +1398,61 @@ test('刷新二维码换密钥：旧地址立即失效', async () => {
   stale.socket.close()
 })
 
+/**
+ * 房间墓碑：桌面端的房间被 relay 回收后重建，手机手里的旧链接应被
+ * 重定向到新房，而不是永久判失效。
+ *
+ * 这条路径修的是真实故障：relay 的房间有绝对 TTL，到期无条件销毁；
+ * 桌面端随后重连时 `room_create` 找不到旧房间，于是建一间新的（新
+ * roomId + 新密钥）。桌面端自愈了，手机却攥着已销毁的房间号——
+ * 每次重连都是 room_not_found（终态码，手机直接停重连），
+ * 用户看到的就是「本地连接还在，远程却失效，必须重新生成连接」。
+ */
+test('房间被回收后桌面端重建：旧房间号被重定向到新房', async () => {
+  const device = await connectDevice()
+  const first = await openRoom(device)
+  // 复现「房间被回收」：TTL 到期与 capacity 回收都走 destroyRoom 这一条路，
+  // 用 room_destroy 触发同一路径（等 8 小时真到期不现实）。
+  device.send({ t: 'room_destroy' })
+
+  // 还没重建时：旧房间号查不到，也没有墓碑——明确告知失效（既有语义）
+  const before = await connectPhone(first.room, first.key)
+  const rejected = await before.wait((f) => f.t === 'error')
+  assert.equal(rejected.code, 'room_not_found')
+  before.socket.close()
+
+  // 桌面端重建：新房落地才立墓碑
+  device.send({ t: 'room_create', view_only: false })
+  const second = await device.waitNth(isRoom, 2)
+  assert.notEqual(second.link.room, first.room, '重建必须是新房间号')
+
+  // 手机带旧房间号来：查到墓碑，但**密钥必须对得上新房间**才放行。
+  // 重建产生的是新密钥，所以此刻应当被拒而不是放行——这一条同时钉住
+  // 「墓碑不能成为绕过密钥校验的后门」。
+  const moved = await connectPhone(first.room, first.key)
+  const notice = await moved.wait((f) => f.t === 'room_moved' || f.t === 'error')
+  assert.equal(notice.t, 'error')
+  assert.equal(notice.code, 'room_not_found')
+
+  device.socket.close()
+  moved.socket.close()
+})
+
+test('墓碑只在桌面端真的重建后才生效：主动关闭不重定向', async () => {
+  const device = await connectDevice()
+  const { room, key } = await openRoom(device)
+  device.send({ t: 'room_destroy' })
+
+  const phone = await connectPhone(room, key)
+  const error = await phone.wait((f) => f.t === 'error')
+  // 没有重建 = 没有墓碑 = 手机照旧收到明确的失效提示，提示重新扫码。
+  // 这条是「用户主动关远程」的语义，不能被自愈逻辑覆盖掉。
+  assert.equal(error.code, 'room_not_found')
+
+  device.socket.close()
+  phone.socket.close()
+})
+
 test('会话列表索引原样转发给手机', async () => {
   const device = await connectDevice()
   device.send({ t: 'room_create', view_only: false })

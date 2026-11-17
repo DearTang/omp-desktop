@@ -16,8 +16,16 @@
 /** 命令分级。 */
 export type RemoteCmdLevel = 'read' | 'write' | 'deny'
 
-/** 校验结果：拒绝时带可直接展示的原因。 */
-export type RemoteCmdVerdict = { ok: true } | { ok: false; reason: string }
+/**
+ * 校验结果：拒绝时带可直接展示的原因。
+ *
+ * `level` 是分类结果，随成功与失败一起返回——调用方（remote-host）要靠它
+ * 决定「要不要记幂等收据」「审计行记什么档」，让它自己再 classify 一次
+ * 等于把同一件事算两遍，还容易两边走岔。
+ */
+export type RemoteCmdVerdict =
+  | { ok: true; level: 'read' | 'write' }
+  | { ok: false; reason: string; level: 'read' | 'write' | 'deny' }
 
 /** 永不放行的命令。理由按组写在各行注释里，审查时按组过。 */
 const DENY: Record<string, true> = {
@@ -318,12 +326,12 @@ export function classifyRemoteCmd(cmd: string): RemoteCmdLevel {
 export function remoteCmdAllowed(cmd: string, viewOnly: boolean): RemoteCmdVerdict {
   const level = classifyRemoteCmd(cmd)
   if (level === 'deny') {
-    return { ok: false, reason: `命令 ${cmd} 不允许远程执行` }
+    return { ok: false, reason: `命令 ${cmd} 不允许远程执行`, level }
   }
   if (level === 'write' && viewOnly) {
-    return { ok: false, reason: `命令 ${cmd} 需要可控制权限（当前链接是只读的）` }
+    return { ok: false, reason: `命令 ${cmd} 需要可控制权限（当前链接是只读的）`, level }
   }
-  return { ok: true }
+  return { ok: true, level }
 }
 
 /**

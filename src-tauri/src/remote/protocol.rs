@@ -305,7 +305,17 @@ pub enum RelayToDesktop {
     /// 手机断开。
     Left { phone_id: String },
     /// 手机发来的一行 NDJSON，转进对应 tab 的 stdin。
-    Data { tab: String, payload: String },
+    ///
+    /// `phone_id` 是 relay 给这台手机分配的稳定身份（`hello_ok` 里同一个值）。
+    /// 只用于命令代理帧的幂等命名空间：桌面端按「哪台手机 + 哪个 reqId」
+    /// 建收据键，否则两台手机同时重连时 reqId 可能撞。
+    /// 旧 relay 不带这个字段，`None` 时桌面端退化成单命名空间（原行为）。
+    Data {
+        tab: String,
+        payload: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phone_id: Option<String>,
+    },
     /// 手机请求打开一个历史/未运行会话：Rust 侧不自己恢复进程，
     /// 只把请求转给渲染层，由它用既有 resume 能力恢复。
     SessionOpen {
@@ -478,6 +488,32 @@ mod tests {
     #[test]
     fn unknown_relay_frame_is_rejected() {
         assert!(serde_json::from_str::<RelayToDesktop>(r#"{"t":"from_the_future"}"#).is_err());
+    }
+
+    /// 上行 Data 帧的 `phone_id` 是**可选**字段。
+    ///
+    /// 旧 relay 不带它（那时还没有命令幂等），桌面端必须照常解析——
+    /// 少一个字段就整帧报错，等于旧 relay 配新桌面端完全不能用。
+    /// 带上时也要能原样取出，渲染层的幂等收据按它分桶。
+    #[test]
+    fn uplink_data_phone_id_is_optional() {
+        let bare: RelayToDesktop =
+            serde_json::from_str(r#"{"t":"data","tab":"__cmd__","payload":"{}"}"#).unwrap();
+        match bare {
+            RelayToDesktop::Data { phone_id, .. } => assert!(phone_id.is_none()),
+            other => panic!("不应变成 {other:?}"),
+        }
+
+        let tagged: RelayToDesktop = serde_json::from_str(
+            r#"{"t":"data","tab":"__cmd__","payload":"{}","phone_id":"phone-1"}"#,
+        )
+        .unwrap();
+        match tagged {
+            RelayToDesktop::Data { phone_id, .. } => {
+                assert_eq!(phone_id.as_deref(), Some("phone-1"))
+            }
+            other => panic!("不应变成 {other:?}"),
+        }
     }
 
     /// 帧里的 tabId 用 camelCase：这是渲染层 `FrameEvent` 的既有形状，

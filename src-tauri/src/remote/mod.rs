@@ -500,7 +500,7 @@ impl RemoteHub {
     ///
     /// 未知 tab 直接拒绝：房间密钥泄露后，攻击者能对任意 tabId 灌帧，
     /// 这里必须挡在写入之前（写进去就等于在别人的会话里发消息）。
-    fn on_phone_payload(&self, tab_id: &str, payload: &str) {
+    fn on_phone_payload(&self, tab_id: &str, payload: &str, phone_id: Option<&str>) {
         if payload.len() > MAX_PAYLOAD_BYTES {
             log::warn!("远程上行帧超限 {tab_id}：{} 字节，拒绝", payload.len());
             return;
@@ -508,7 +508,7 @@ impl RemoteHub {
         // 命令代理帧不进会话 stdin，也不受只读房间拦截——view 档要放行只读
         // 命令（如读取模型列表/会话索引），档位 + 白名单的校验在渲染层做。
         if tab_id == REMOTE_CMD_TAB {
-            self.on_phone_cmd(payload);
+            self.on_phone_cmd(payload, phone_id);
             return;
         }
         // 桌面端这一侧的兜底。只读房间里 relay 也会拦，但真正的写入动作
@@ -558,8 +558,8 @@ impl RemoteHub {
     /// invokeCommand 执行。附上房间档位快照（viewOnly）——view 档放行只读
     /// 命令、control 档才放行写与动作，判定的唯一真源是这里的 view_only。
     ///
-    /// 握手帧额外记下远程端自报的版本号：设置面板要据此提示「两端版本不匹配」。
-    fn on_phone_cmd(&self, payload: &str) {
+    /// `phone_id` 一并附上：渲染层的幂等收据按「手机 + reqId」建键。
+    fn on_phone_cmd(&self, payload: &str, phone_id: Option<&str>) {
         let Ok(mut frame) = serde_json::from_str::<serde_json::Value>(payload) else {
             log::warn!("远程命令帧不是合法 JSON，丢弃");
             return;
@@ -572,6 +572,11 @@ impl RemoteHub {
             "viewOnly".to_string(),
             serde_json::json!(*lock(&self.view_only)),
         );
+        // 缺省时不插这个键（而不是插空串）：渲染层据此区分「旧 relay 不带身份」
+        // 与「带了但为空」——前者退化成单命名空间，后者按空命名空间处理。
+        if let Some(phone) = phone_id.filter(|value| !value.is_empty()) {
+            map.insert("phoneId".to_string(), serde_json::json!(phone));
+        }
         if frame.get("t").and_then(|value| value.as_str()) == Some("cmd_handshake") {
             let version = frame
                 .get("version")
@@ -1500,7 +1505,9 @@ impl RemoteHub {
                             self.phones.store(0, Ordering::Relaxed);
                             self.set_phase(RemotePhase::Running, &reason);
                         }
-                        RelayToDesktop::Data { tab, payload } => self.on_phone_payload(&tab, &payload),
+                        RelayToDesktop::Data { tab, payload, phone_id } => {
+                            self.on_phone_payload(&tab, &payload, phone_id.as_deref())
+                        }
                         RelayToDesktop::SessionOpen { session_id } => self.emit_session_request(
                             serde_json::json!({ "t": "session_open", "sessionId": session_id }),
                         ),

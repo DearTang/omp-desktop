@@ -418,6 +418,57 @@ function peersInBucket(bucket, exceptDeviceId) {
   return out
 }
 
+/**
+ * 房间墓碑：被销毁的旧 roomId → 同设备后来重建的新 roomId。
+ *
+ * 修的是一个真实故障：relay 的房间有绝对 TTL，到期**无条件**销毁
+ * （「手机挂着就永不过期」那不叫有效期）。桌面端随后重连，`room_create`
+ * 走 `findRoomByDevice` 找不到已销毁的房间，于是建一间**新的**——新 roomId、
+ * 新密钥。桌面端自愈了，而手机手里的链接指向那间已销毁的房间，从此每次
+ * 重连都是 `room_not_found`（终态码，手机直接停重连）。
+ *
+ * 用户看到的就是「本地连接还在，远程却失效，必须重新生成连接」。
+ *
+ * 墓碑只由 `room_create` 的**新建分支**写入（不是由 destroyRoom 写）：
+ * 桌面端真的关掉远程时不会重建房间，墓碑为空，手机照旧收到
+ * `room_not_found` 并提示重新扫码——「用户主动关闭」的语义完整保留。
+ * 修掉的只是「桌面端还活着、房间因到期被回收」这一种误伤。
+ *
+ * 条目带过期时间：桌面端彻底不再重建时，墓碑最多存活一个 TTL 后自然消失。
+ */
+const TOMBSTONE_TTL_MS = 8 * 60 * 60 * 1000
+const tombstones = new Map()
+/**
+ * 设备 → 最近被销毁的房间。
+ *
+ * 只作为「等下重建时该给哪个旧房间号立墓碑」的提示，本身不构成重定向：
+ * 墓碑要等 `room_create` 真正建出新房才成立——那才证明桌面端还活着。
+ */
+const lastDestroyedRoom = new Map()
+
+/** 记一条墓碑：旧房间 → 新房间。 */
+function tombstoneRoom(oldRoom, newRoom) {
+  if (!oldRoom || !newRoom || oldRoom === newRoom) return
+  // 顺手清过期条目：这张表只由「设备重建房间」写入，正常一台设备一条；
+  // 但攻击者可以反复建房堆条目，不清就是无界增长。
+  const now = Date.now()
+  for (const [room, hit] of tombstones) {
+    if (hit.expiresAt <= now) tombstones.delete(room)
+  }
+  tombstones.set(oldRoom, { room: newRoom, expiresAt: now + TOMBSTONE_TTL_MS })
+}
+
+/** 查墓碑；顺手清掉过期条目。返回新房号或 null。 */
+function resolveTombstone(oldRoom) {
+  const hit = tombstones.get(oldRoom)
+  if (!hit) return null
+  if (hit.expiresAt <= Date.now()) {
+    tombstones.delete(oldRoom)
+    return null
+  }
+  return hit.room
+}
+
 function createRoom(viewOnly, code, device, ttlDays) {
   const room = randomToken()
   const key = randomToken()
@@ -469,6 +520,9 @@ function destroyRoom(room, reason, event = 'room_destroyed') {
   const entry = rooms.get(room)
   if (!entry) return
   rooms.delete(room)
+  // 记住这个房间属于哪台设备：它随后重建房间时，把「旧房间号 → 新房间号」
+  // 的墓碑补上，手机手里的链接才能被重定向而不是永久失效。
+  if (entry.deviceId) lastDestroyedRoom.set(entry.deviceId, { room, at: Date.now() })
   if (entry.device?.readyState === 1) send(entry.device, { t: 'room_closed', reason })
   if (entry.phone?.readyState === 1) send(entry.phone, { t: 'closed', reason })
   entry.device = null
@@ -500,8 +554,32 @@ function send(socket, payload) {
   socket.send(JSON.stringify(payload))
 }
 
+/**
+ * 连接 → 手机身份。
+ *
+ * 键的权威在**手机端**：它把上次拿到的 id 放在 hello 帧里回传，relay 照存。
+ * 不按连接重新生成，是为了让「断线重连」在桌面端眼里仍是同一台设备——
+ * 命令幂等桶按身份分，换身份等于断线重发的命令再次真实执行。
+ * 手机端没带（首次接入 / 旧版本）才现分配一个。
+ *
+ * hello 一到就写（两步握手的 `auth` 帧没有 phone_id 字段，晚写就丢了），
+ * 所以 `data` 转发与 `admitPhone` 读的是同一张表，不存在两个映射对不齐。
+ */
+const phoneIds = new WeakMap()
+
+/** 登记手机身份；缺省时新分配一个。返回本连接最终生效的身份。 */
+function phoneIdFor(socket, frame) {
+  const given = String(frame?.phone_id ?? '').trim()
+  if (given && given.length <= 64) {
+    phoneIds.set(socket, given)
+    return given
+  }
+  if (!phoneIds.has(socket)) phoneIds.set(socket, randomUUID())
+  return phoneIds.get(socket)
+}
+
 /** 校验通过，正式授予该连接「这个房间的手机端」身份。 */
-function admitPhone(target, socket, peer) {
+function admitPhone(target, socket, peer, phoneId) {
   if (target.phone && target.phone !== socket) {
     // 顶掉旧页面：手机上「刷新二维码」后旧页面还开着是常态，
     // 直接拒绝会让用户对着死页面反复扫码
@@ -517,9 +595,10 @@ function admitPhone(target, socket, peer) {
     room: target.room,
     access: target.viewOnly ? 'view' : 'control',
     tabs: target.tabs,
+    phone_id: phoneId,
   })
-  if (target.device) send(target.device, { t: 'joined', phone_id: randomUUID() })
-  log.info('phone_joined', { room: target.room, peer, access: target.viewOnly ? 'view' : 'control' })
+  if (target.device) send(target.device, { t: 'joined', phone_id: phoneId })
+  log.info('phone_joined', { room: target.room, peer, phone: phoneId, access: target.viewOnly ? 'view' : 'control' })
 }
 
 /**
@@ -1068,6 +1147,74 @@ async function handleAdmin(req, res) {
     return true
   }
 
+  // 吊销一台设备：删表 + 当场关闭它的连接与房间。
+  //
+  // 「删表」与「断连接」必须一起做：只删表的话，已建立的 WebSocket 与房间
+  // 都还活着，那台机器能继续用到 socket 自己断——吊销就成了「下次生效」，
+  // 而手机丢失场景要的是**立刻**失效。
+  const deviceMatch = /^\/admin\/api\/devices\/([A-Za-z0-9._-]+)$/.exec(path)
+  if (deviceMatch) {
+    const id = decodeURIComponent(deviceMatch[1])
+    if (req.method !== 'DELETE') {
+      json(res, 405, { error: 'method_not_allowed' })
+      return true
+    }
+    const ok = registry.revoke(id)
+    // 关连接：设备 socket 与它名下的房间。房间销毁会顺带把手机踢下线
+    // （destroyRoom 给 phone 发 closed）。
+    const socket = deviceSockets.get(id)
+    if (socket) {
+      try {
+        socket.close(4001, '设备已吊销')
+      } catch {
+        /* 已在关闭流程里，忽略 */
+      }
+      deviceSockets.delete(id)
+    }
+    for (const entry of [...rooms.values()]) {
+      if (entry.deviceId === id) destroyRoom(entry.room, '设备已吊销', 'device_revoked')
+    }
+    audit(req, 'revoke_device', id, ok)
+    log.warn('device_revoked', { device: id, ok })
+    json(res, ok ? 200 : 404, ok ? { ok } : { error: 'not_found' })
+    return true
+  }
+
+  // 房间表：列出 / 关闭。
+  //
+  // 「踢手机」的精确形态：只断这一间房的手机，桌面端连接与其它房间不受
+  // 影响。比刷新二维码（换 roomId + 换密钥，桌面端那侧也要重来）精确得多。
+  if (path === '/admin/api/rooms' && req.method === 'GET') {
+    json(res, 200, {
+      rooms: [...rooms.values()].map((entry) => ({
+        room: entry.room,
+        deviceId: entry.deviceId,
+        viewOnly: entry.viewOnly,
+        hasPhone: Boolean(entry.phone),
+        createdAt: entry.createdAt,
+        expiresAt: entry.expiresAt,
+      })),
+    })
+    return true
+  }
+
+  const roomMatch = /^\/admin\/api\/rooms\/([A-Za-z0-9_-]+)$/.exec(path)
+  if (roomMatch) {
+    const room = decodeURIComponent(roomMatch[1])
+    if (req.method !== 'DELETE') {
+      json(res, 405, { error: 'method_not_allowed' })
+      return true
+    }
+    if (!rooms.has(room)) {
+      json(res, 404, { error: 'not_found' })
+      return true
+    }
+    destroyRoom(room, '房间已被管理员关闭', 'room_closed')
+    audit(req, 'close_room', room, true)
+    json(res, 200, { ok: true })
+    return true
+  }
+
   // 共享模型配置桶：列出 / 删除。**只列元数据，不回传 payload**——
   // 密文虽然解不开，把它塞进 HTTP 响应等于给面板开一条下载全部组配置的路。
   if (path === '/admin/api/model-buckets' && req.method === 'GET') {
@@ -1544,8 +1691,30 @@ wss.on('connection', (socket, request) => {
       }
 
       if (frame.role === 'phone') {
-        const target = rooms.get(String(frame.room || ''))
-        if (!target) return fail('room_not_found', '链接已失效，请回到桌面端重新生成')
+        // 身份在 hello 就登记：两步握手的 auth 帧没有 phone_id 字段，
+        // 晚一步登记会让「带码直连」与「先 need_code 再 auth」两条路
+        // 拿到不同身份，断线重发的命令就接不上同一个幂等桶。
+        const phoneId = phoneIdFor(socket, frame)
+        const askedRoom = String(frame.room || '')
+        const target = rooms.get(askedRoom)
+        // 房间不在表里：先查墓碑再判失效。桌面端因房间到期被回收后重建了
+        // 房间（新 roomId + 新密钥），手机手里的链接指向旧房间——此刻它
+        // 不是「链接失效」，是「房间搬走了」。回一个 room_moved 带新房号，
+        // 手机换号用**原密钥**重连（密钥由墓碑目标房间校验，见下方）。
+        if (!target) {
+          const moved = resolveTombstone(askedRoom)
+          if (moved) {
+            const next = rooms.get(moved)
+            // 墓碑目标也必须还活着，且密钥对得上：否则是攻击者伪造的房间号。
+            if (next && secretEquals(frame.key, next.key)) {
+              log.info('room_moved', { from: askedRoom, to: moved })
+              send(socket, { t: 'room_moved', room: moved })
+              socket.close(4001, 'room_moved')
+              return
+            }
+          }
+          return fail('room_not_found', '链接已失效，请回到桌面端重新生成')
+        }
         if (!secretEquals(frame.key, target.key)) {
           return fail('bad_key', '链接密钥不匹配', { room: target.room })
         }
@@ -1572,7 +1741,7 @@ wss.on('connection', (socket, request) => {
         }
         role = 'phone'
         entry = target
-        admitPhone(target, socket, peer)
+        admitPhone(target, socket, peer, phoneId)
         return
       }
 
@@ -1642,6 +1811,16 @@ wss.on('connection', (socket, request) => {
           const target = createRoom(frame.view_only, frame.code, deviceId, frame.ttl_days)
           entry = target
           target.device = socket
+          // 新房落地 = 桌面端确实还活着。此刻给被回收的旧房间立墓碑：
+          // 手机带着旧 roomId 来 hello 时，relay 回一个 room_moved 带新房号，
+          // 它换号重连即可，不必重新扫码。
+          // 过期的不立：那台设备隔了半个多月才回来，中间的链接早该失效了。
+          const previous = lastDestroyedRoom.get(deviceId)
+          lastDestroyedRoom.delete(deviceId)
+          if (previous && previous.at >= Date.now() - TOMBSTONE_TTL_MS) {
+            tombstoneRoom(previous.room, target.room)
+            log.info('room_tombstoned', { from: previous.room, to: target.room, device: deviceId })
+          }
           send(socket, {
             t: 'room',
             link: linkOf(target, requestHost),
@@ -1882,7 +2061,8 @@ wss.on('connection', (socket, request) => {
       if (!checkCode(entry, socket, frame.code, peer)) return
       entry.codeAttempts = 0
       role = 'phone'
-      admitPhone(entry, socket, peer)
+      // 身份在 hello 阶段已登记（auth 帧不带 phone_id），这里直接取
+      admitPhone(entry, socket, peer, phoneIds.get(socket) ?? phoneIdFor(socket, {}))
       return
     }
 
@@ -1905,7 +2085,11 @@ wss.on('connection', (socket, request) => {
         return fail('read_only', '当前链接是只读的')
       }
       if (!entry.device) return fail('no_device', '桌面端已离线')
-      send(entry.device, { t: 'data', tab: frame.tab, payload: frame.payload })
+      // 附上手机身份：桌面端的命令幂等收据按「哪台手机 + 哪个 reqId」建键，
+      // 否则两台手机同时重连时 reqId 可能撞（reqId 只在本端连接内唯一）。
+      // relay 仍不解析 payload——身份是连接属性，不是帧内容。
+      const phoneId = phoneIds.get(socket) ?? ''
+      send(entry.device, { t: 'data', tab: frame.tab, payload: frame.payload, ...(phoneId ? { phone_id: phoneId } : {}) })
     }
   }
 

@@ -15,7 +15,7 @@
 import { invokeCommand, listenChannel } from '@/api/omp/bridge'
 import { remoteCmdAllowed, remoteEventChannelAllowed } from './remote-cmd-policy'
 import { mirrorRemoteSession } from './remote-mirror'
-import { logWarn } from '@/services/logger'
+import { logInfo, logWarn } from '@/services/logger'
 
 /** Rust 侧 CMD_REQUEST_EVENT。 */
 const CMD_REQUEST_EVENT = 'remote://cmd-request'
@@ -28,6 +28,10 @@ interface CmdRequestFrame {
   channels?: string[]
   /** Rust 转发时附的房间档位快照。 */
   viewOnly?: boolean
+  /** Rust 转发时附的手机身份（relay 在 hello_ok 里分配，同值复用）。 */
+  phoneId?: string
+  /** 手机端的幂等键：同一次操作的重发之间稳定。 */
+  idemKey?: string
 }
 
 /**
@@ -36,10 +40,163 @@ interface CmdRequestFrame {
  * 远程端据此决定启用哪些界面——比比对应用版本号更准：版本号可能相同
  * 但协议已变（开发版、灰度版），能力集才是实际可用性的依据。
  */
-const DESKTOP_CAPABILITIES = ['cmd-proxy', 'settings-panel', 'pick-directory', 'omp-blob']
+const DESKTOP_CAPABILITIES = ['cmd-proxy', 'settings-panel', 'pick-directory', 'omp-blob', 'cmd-async']
+
+/**
+ * 长命令表：立即回执 + 完成后经事件推送。
+ *
+ * 这些命令要跑几十秒到几分钟（走 LLM / 走网络探测）。同步等待有两个后果：
+ * 1. 手机切后台被系统杀掉 socket，`failAllPendingCmd` 让界面按失败收尾，
+ *    而桌面端还在跑——用户重试就是第二次真实执行（烧额度 / 重复动作）；
+ * 2. `REQUEST_TIMEOUT`（60s）到了先报个假超时，结果其实很快就到。
+ *
+ * 做法：先回 `{pending:true}` 让手机知道「意图已受理」，跑完后把结果经
+ * `event_push` 推到 `remote://cmd:<reqId>` 通道。
+ */
+const LONG_CMDS: Record<string, true> = {
+  'omp_commit_generate': true,
+  'test_provider_connection': true,
+  'proxy_test_connection': true,
+  'evolution_scan': true,
+  'evolution_auto_scan': true,
+  'plugin_check_updates': true,
+  'quota_refresh_all': true,
+  'npm_descriptions_translate': true,
+}
+
+/** 幂等键 → 在途执行。同键并发请求挂到这里，避免双执行。 */
+const inFlight = new Map<string, Promise<unknown>>()
+
+/** 结果推送通道名。手机端按 reqId 订阅这一个通道。 */
+function resultChannel(reqId: string): string {
+  return `remote://cmd:${reqId}`
+}
+
+/**
+ * 长命令：先回执，跑完推送结果。
+ *
+ * 三个关键点：
+ * 1. **立即回 `{pending:true}`**：手机端据此把界面切成「等待中」而不是
+ *    转圈等一个可能永不到来的响应（socket 被杀时同步等待只会超时报错）；
+ * 2. **同幂等键复用 in-flight Promise**：断线重发挂到同一个执行上，
+ *    结果同时推给两个 reqId——不第二次烧额度；
+ * 3. **收据照记**：TTL 内的第三次请求直接回放缓存结果。
+ *
+ * 推送走 `event_push`：那套通道已通（remote-host 本来就在用它转发事件），
+ * 不需要新帧类型。通道名带 reqId，手机端只为「我正在等的这一次」订阅，
+ * 不会收到别人的结果。
+ */
+async function handleLongCmd(
+  frame: CmdRequestFrame,
+  reqId: string,
+  cmd: string,
+  key: string,
+): Promise<void> {
+  void pushToPhone({ t: 'cmd_response', reqId, ok: true, result: { pending: true } })
+
+  let running = inFlight.get(key)
+  if (!running) {
+    // 收据先于 in-flight 摘除落盘：两者之间哪怕只隔一个微任务，
+    // 「刚跑完的那一刻」也会同时满足 in-flight 为空、收据未写——
+    // 此刻到达的重复请求会重新真实执行一次（烧额度 / 重复副作用）。
+    // 所以收据写在这个 then 里，in-flight 的摘除挂在它之后的 finally 上。
+    running = invokeCommand(cmd, frame.args ?? {}).then(
+      (result) => {
+        if (key) rememberReceipt(key, { ok: true, result: result ?? null })
+        return result
+      },
+      (error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error)
+        if (key) rememberReceipt(key, { ok: false, error: message })
+        throw error
+      },
+    )
+    inFlight.set(key, running)
+    // 无论成败都要摘：否则失败的 key 会永久占位，后续重试全部挂到一个
+    // 已 reject 的 Promise 上（虽然能拿到错误，但永远起不了新执行）。
+    //
+    // 这里必须显式吞掉派生链的 rejection：`running.finally()` 产生的是**一条
+    // 新 Promise**，它不因 `await running` 被接管而有主——失败时它自己成为
+    // unhandledRejection（Node 里会打警告，浏览器里进全局错误上报）。
+    // 摘表本身不关心成败，所以 catch 后什么都不做即可。
+    void running
+      .finally(() => {
+        if (inFlight.get(key) === running) inFlight.delete(key)
+      })
+      .catch(() => {})
+  }
+
+  try {
+    const result = await running
+    logInfo('remote', '远程长命令已完成', { reqId, cmd })
+    await pushToPhone({
+      t: 'event_push',
+      channel: resultChannel(reqId),
+      payload: { ok: true, result: result ?? null },
+    })
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    logInfo('remote', '远程长命令执行失败', { reqId, cmd, error: message })
+    await pushToPhone({
+      t: 'event_push',
+      channel: resultChannel(reqId),
+      payload: { ok: false, error: message },
+    })
+  }
+}
 
 /** channel → 退订函数。订阅集合由手机的 event_subscribe 全量对齐。 */
 const subscriptions = new Map<string, () => void>()
+
+/**
+ * 幂等收据：reqId → 已执行结果。
+ *
+ * 为什么需要：`reqId` 只在本轮连接内唯一，而断线重连后调用方会**重发同一条
+ * 命令**（store.ts 的 onState 里 `failAllPendingCmd` 之后，界面按失败收尾、
+ * 用户或自动逻辑再点一次）。桌面端收到的是两次无关联的 `cmd_request`，
+ * `git_commit` 就会提交两次、`agent_start` 就会起两个 omp 进程。
+ *
+ * t3 的做法是「调用者命名空间 + 幂等键」（docs/internals/remote.md）：同一侧
+ * 所有调用者共享对端单会话，键离开前先用命名空间哈希。这里取轻量版——
+ * reqId 本身已是调用方生成的唯一串，加命名空间只是防止多台设备撞键。
+ * 命中收据直接回放，不再执行。
+ *
+ * TTL 取 5 分钟：比最长的重试窗口（60s 超时 + 用户手动重试）富余，
+ * 又不至于让表无限增长。条目在写入时定时自清。
+ */
+const RECEIPT_TTL_MS = 5 * 60 * 1000
+const receipts = new Map<string, { ok: boolean; result?: unknown; error?: string; timer: number }>()
+
+/**
+ * 收据键 = 手机身份 + 幂等键。
+ *
+ * `reqId` 不能当键：它由手机端每次调用现生成，断线重发后是**新的**
+ * reqId——桌面端看来就是两条无关请求。真正标识「同一次用户操作」的是
+ * 手机端随帧发来的 `idemKey`（见 cmd-bridge 的 requestRemote）。
+ *
+ * 手机身份分桶：两台手机的参数可能完全相同（同一个按钮、同一份配置），
+ * 退化键会撞车。有 phoneId 时按设备隔离；旧 relay 不带时退化成单桶。
+ */
+function receiptKey(phoneId: string | undefined, idemKey: string): string {
+  return `${phoneId ?? ''}\u0000${idemKey}`
+}
+
+/** 记一条收据。重复键覆盖（后到者胜：可能是重试拿到了新结果）。 */
+function rememberReceipt(key: string, outcome: { ok: boolean; result?: unknown; error?: string }): void {
+  const previous = receipts.get(key)
+  if (previous) window.clearTimeout(previous.timer)
+  const timer = window.setTimeout(() => {
+    receipts.delete(key)
+  }, RECEIPT_TTL_MS)
+  receipts.set(key, { ...outcome, timer })
+}
+
+/** 取收据；命中即回放，未命中返回 null。 */
+function recallReceipt(key: string): { ok: boolean; result?: unknown; error?: string } | null {
+  const hit = receipts.get(key)
+  if (!hit) return null
+  return { ok: hit.ok, result: hit.result, error: hit.error }
+}
 
 async function pushToPhone(payload: Record<string, unknown>): Promise<void> {
   try {
@@ -88,14 +245,38 @@ async function handleCmdRequest(frame: CmdRequestFrame): Promise<void> {
   const reqId = frame.reqId ?? ''
   const cmd = frame.cmd ?? ''
   if (!reqId || !cmd) return
+
   const verdict = remoteCmdAllowed(cmd, frame.viewOnly === true)
   if (!verdict.ok) {
     void pushToPhone({ t: 'cmd_response', reqId, ok: false, error: verdict.reason })
     return
   }
+  // 幂等：同一次操作已执行过就直接回放，不再跑第二次。
+  // read 档默认不建键——纯查询重放会读到旧值。但**长命令是例外**：
+  // 它跑几十秒且不可逆地消耗额度，重复发起就是重复付费，宁可回放缓存。
+  // 于是长命令的键与档位解耦，只要在 LONG_CMDS 里就建。
+  const long = LONG_CMDS[cmd] === true
+  const key = verdict.level === 'read' && !long ? '' : receiptKey(frame.phoneId, frame.idemKey ?? reqId)
+  if (key) {
+    const replayed = recallReceipt(key)
+    if (replayed) {
+      logInfo('remote', '远程命令幂等回放', { reqId, cmd, idemKey: frame.idemKey })
+      void pushToPhone({ t: 'cmd_response', reqId, ...replayed })
+      return
+    }
+  }
   try {
+    if (long) {
+      await handleLongCmd(frame, reqId, cmd, key)
+      return
+    }
     const result = await invokeCommand(cmd, frame.args ?? {})
+    if (key) rememberReceipt(key, { ok: true, result: result ?? null })
     void pushToPhone({ t: 'cmd_response', reqId, ok: true, result: result ?? null })
+    // 审计：远程 write 命令必须可回溯——「手机点了什么、桌面端执行了什么」
+    // 是手机丢失场景下唯一的追查依据。落 logInfo 而非 logWarn：这是正常
+    // 操作的记录，不是异常。
+    logInfo('remote', '远程命令已执行', { reqId, cmd, level: verdict.level })
     // 手机/浏览器端起的会话：桌面补一个镜像（同 tabId 旁观，不 spawn）。
     // 放在成功之后：失败时手机端自己会走重试/提示，桌面不该挂一个没有进程的壳。
     // view 档（只读房间）本就在上面的白名单被拒，走不到这里。
@@ -112,7 +293,11 @@ async function handleCmdRequest(frame: CmdRequestFrame): Promise<void> {
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
+    if (key) rememberReceipt(key, { ok: false, error: message })
     void pushToPhone({ t: 'cmd_response', reqId, ok: false, error: message })
+    // 失败的也要记：重试拿到同一个错误时直接回放，不再跑一遍。
+    // 副作用不可知的命令（git_commit）尤其需要——失败可能已部分生效。
+    logInfo('remote', '远程命令执行失败', { reqId, cmd, level: verdict.level, error: message })
   }
 }
 

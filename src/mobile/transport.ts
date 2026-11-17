@@ -81,7 +81,18 @@ export type PhoneOutbound =
   | { t: 'ping' }
 
 export type PhoneInbound =
-  | { t: 'hello_ok'; room: string; access: 'view' | 'control'; tabs: RemoteTab[] }
+  | {
+      t: 'hello_ok'
+      room: string
+      access: 'view' | 'control'
+      tabs: RemoteTab[]
+      /**
+       * relay 给这台手机分配的身份。桌面端的命令幂等收据按它分桶，
+       * 所以重连后必须继续用**同一个值**发帧——换值会让断线重发
+       * 落进另一个桶，双执行又回来了。存 sessionStorage（按 room 分键）。
+       */
+      phone_id?: string
+    }
   /** 房间设了二次确认：先要验证码，此刻还没拿到任何权限 */
   | { t: 'need_code'; attemptsLeft: number }
   /** 验证码错误，附带剩余次数 */
@@ -92,6 +103,14 @@ export type PhoneInbound =
    */
   | { t: 'index'; tabs: RemoteTab[]; sidebar?: SidebarSnapshot }
   | { t: 'data'; tab: string; payload: string }
+  /**
+   * 房间搬走了：桌面端的旧房间被 relay 回收（TTL 到期）后重建了新房，
+   * 手机手里的链接指向已销毁的旧房间。带新房号，手机换号用原密钥重连。
+   *
+   * 这不是错误：桌面端还活着，只是房间号变了。判成终态会让远程永久失效，
+   * 用户必须回电脑重新扫码——而那台电脑其实一直在线上。
+   */
+  | { t: 'room_moved'; room: string }
   | { t: 'error'; code: string; message: string }
   | { t: 'closed'; reason: string }
   | { t: 'pong' }
@@ -199,6 +218,13 @@ const TERMINAL_CODES = new Set([
 
 /** localStorage 键前缀：验证码按 room 分键存，换房间自动失效。 */
 const CODE_STORE_PREFIX = 'omp-remote-code:'
+/**
+ * sessionStorage 键前缀：手机身份按 room 分键存。
+ *
+ * 与密钥同级（标签页级、不落磁盘）：它的用途就是「断线重连后继续用同一个
+ * 身份发命令」，活不过标签页正合适——关掉重开就是新的一次接入。
+ */
+const PHONE_ID_PREFIX = 'omp-remote-phone:'
 /** sessionStorage 键前缀：房间密钥按 room 分键存，供页面刷新后回取。 */
 const LINK_STORE_PREFIX = 'omp-remote-link:'
 
@@ -301,6 +327,33 @@ export class RemoteTransport {
     }
   }
 
+  /**
+   * 本房间上次拿到的手机身份。
+   *
+   * 重连时回传给 relay：桌面端的命令幂等收据按「身份 + 幂等键」建桶，
+   * 换个身份就等于换台设备，断线重发会落进空桶而再次真实执行。
+   */
+  private rememberedPhoneId(): string {
+    const link = this.link
+    if (!link) return ''
+    try {
+      return sessionStorage.getItem(`${PHONE_ID_PREFIX}${link.room}`) ?? ''
+    } catch {
+      return ''
+    }
+  }
+
+  /** 存下 relay 刚分配的身份。空值不写：避免把一次异常响应固化成身份。 */
+  private savePhoneId(phoneId: string | undefined): void {
+    const link = this.link
+    if (!link || !phoneId) return
+    try {
+      sessionStorage.setItem(`${PHONE_ID_PREFIX}${link.room}`, phoneId)
+    } catch {
+      /* 存不了就每次都用 relay 新给的：幂等桶会退化，但不影响功能 */
+    }
+  }
+
   private open(): void {
     const link = this.link
     if (!link) return
@@ -318,6 +371,10 @@ export class RemoteTransport {
       // 码换过了会得到 bad_code，界面回到输入页，只消耗一次容错。
       const remembered = this.rememberedCode()
       this.pendingCode = remembered || null
+      // 手机身份同样回带：桌面端按「身份 + 幂等键」给命令建幂等桶，
+      // 换身份会让断线重发的命令落进空桶而再次真实执行（双提交/双进程）。
+      // 旧 relay 不认识这个字段会直接忽略，不影响握手。
+      const phoneId = this.rememberedPhoneId()
       socket.send(
         JSON.stringify({
           t: 'hello',
@@ -328,6 +385,7 @@ export class RemoteTransport {
           key: link.key,
           protocol: PROTOCOL_VERSION,
           ...(remembered ? { code: remembered } : {}),
+          ...(phoneId ? { phone_id: phoneId } : {}),
         }),
       )
     }
@@ -384,6 +442,9 @@ export class RemoteTransport {
       case 'hello_ok': {
         // 带对的码（记住的或刚手输的）在此刻才算验证通过，落盘供下次重连
         this.saveCode(this.pendingCode ?? '')
+        // 身份落盘：下次重连回带同一个值，命令的幂等桶才接得上。
+        // relay 不给（旧版本）时保留旧值——那是唯一还能对上的桶。
+        this.savePhoneId(frame.phone_id ?? this.rememberedPhoneId())
         this.link = { ...this.link!, access: frame.access }
         this.handlers.onState('ready', '')
         this.handlers.onReady({ ...this.link!, access: frame.access }, frame.tabs ?? [])
@@ -395,6 +456,12 @@ export class RemoteTransport {
         break
       case 'data':
         this.handlers.onData(frame.tab, frame.payload)
+        break
+      case 'room_moved':
+        // 房间搬走了：换新房号、用原密钥重连。relay 已校验过密钥匹配
+        // （墓碑目标房间的 key 与手机手里的一致）才发这一帧，所以这里
+        // 不需要重新校验，直接换号重开。
+        this.movedTo(frame.room)
         break
       case 'error':
         // locked 是安全事件的终态：远程已被桌面端停掉，重连没有意义
@@ -511,6 +578,51 @@ export class RemoteTransport {
       this.retry = null
     }
     this.attempt = 0
+    this.open()
+  }
+
+  /**
+   * 房间搬走了：relay 说桌面端的旧房间已回收、新房已建好。
+   *
+   * 只改 `link.room`，密钥与验证码都不动——relay 已经校验过「手里的密钥
+   * 等于新房子的密钥」才发这一帧（否则它回的是 room_not_found）。
+   *
+   * **存储要跟着搬家**：房间密钥与手机身份都按 room 分键存在
+   * sessionStorage 里。只改内存中的 link.room 就刷新页面的话，
+   * `parseLink()` 会按 URL 里的旧 room 去查密钥——查到的确实是旧 room 那条
+   * （没迁移），于是连回已销毁的旧房间，重新跌进 room_not_found。
+   * 所以这里把两条记录一并迁到新键，刷新后按新 room 查得到。
+   *
+   * 验证码**不迁**：它是按 room 存的一次性二次确认，新房间的码由桌面端
+   * 面板重新显示，迁移过去反而会让手机拿着旧码去试新房间（bad_code，
+   * 白耗一次容错）。
+   *
+   * 立即重连（不等退避）：这是链路自愈，不是故障重试，等 30 秒没有意义。
+   */
+  private movedTo(room: string): void {
+    const next = room.trim()
+    if (!next || !this.link || next === this.link.room) return
+    const from = this.link.room
+    this.link = { ...this.link, room: next }
+    try {
+      const key = sessionStorage.getItem(`${LINK_STORE_PREFIX}${from}`)
+      if (key) sessionStorage.setItem(`${LINK_STORE_PREFIX}${next}`, key)
+      const phone = sessionStorage.getItem(`${PHONE_ID_PREFIX}${from}`)
+      if (phone) sessionStorage.setItem(`${PHONE_ID_PREFIX}${next}`, phone)
+      // 地址栏也换：刷新时 parseLink() 读的是 location.pathname
+      history.replaceState(null, '', `${location.pathname.replace(/\/r\/[A-Za-z0-9_-]+$/, '')}/r/${next}`)
+    } catch {
+      // 隐私模式 / replaceState 被拦：内存里的 link 已改，本次会话照常自愈；
+      // 刷新会退回旧 room，由墓碑再兜一次。
+    }
+    if (this.retry !== null) {
+      window.clearTimeout(this.retry)
+      this.retry = null
+    }
+    this.attempt = 0
+    this.clearHeartbeat()
+    this.socket?.close()
+    this.socket = null
     this.open()
   }
 }

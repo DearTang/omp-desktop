@@ -76,8 +76,38 @@ let helloWaiters: Array<(hello: CmdHello | null) => void> = []
  */
 const REQUEST_TIMEOUT = 60_000
 
+/**
+ * 在途命令等待者。
+ *
+ * 长命令的回执只表示「意图已受理」，真实结果随后经 `remote://cmd:<reqId>`
+ * 通道推送——所以它不能按普通应答 resolve。区分这件事靠的是**回执内容**
+ * （`isPendingAck` 判 `{pending:true}`）而不是等待者上的标记：桌面端说
+ * 「这是长命令」才算，等待者自己不需要记住。
+ */
+interface CmdWaiter {
+  resolve: (value: unknown) => void
+  reject: (error: Error) => void
+  timer: number
+}
+
+/**
+ * `Promise.withResolvers` 的替身。
+ *
+ * 本仓 `lib` 是 ES2022（对齐 Vite 的 build target），没有那个 API。
+ * 抽成这一个函数而不是各处写 `new Promise`：将来升 lib 时只改这里。
+ */
+function newPromise<T>(): { promise: Promise<T>; resolve: (value: T) => void; reject: (error: Error) => void } {
+  let resolve!: (value: T) => void
+  let reject!: (error: Error) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
 let seq = 0
-const pendingCmd = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: number }>()
+const pendingCmd = new Map<string, CmdWaiter>()
 
 /** channel → handler 集合。空集合的通道整个删除，保证订阅表=真实需求。 */
 const channelHandlers = new Map<string, Set<(p: Record<string, unknown>) => void>>()
@@ -93,16 +123,112 @@ function sendFrame(payload: Record<string, unknown>): void {
   transport?.sendToTab(REMOTE_CMD_TAB, JSON.stringify(payload))
 }
 
-function requestRemote(cmd: string, args: Record<string, unknown>): Promise<unknown> {
+/**
+ * 幂等键：同一次用户操作在重试之间必须稳定。
+ *
+ * `reqId` 每次调用都新生成，断线重发后对桌面端就是一条全新请求——
+ * `git_commit` 会提交两次、`agent_start` 会起两个 omp 进程。
+ * 所以键不由 reqId 承担，改按「命令 + 参数」算稳定值：用户重复点同一个
+ * 按钮（参数相同）时命中同一条收据，正是想要的效果。调用方有更精确的
+ * 业务键时可以显式传入。
+ */
+function requestRemote(cmd: string, args: Record<string, unknown>, idemKey?: string): Promise<unknown> {
   const reqId = `c-${Date.now().toString(36)}-${seq++}`
-  return new Promise((resolve, reject) => {
-    const timer = window.setTimeout(() => {
+  // 业务键优先，退化键按「命令 + 参数」算：用户重复点同一个按钮
+  // （参数相同）时命中同一条收据，正是想要的效果。
+  const stableKey = idemKey ?? `${cmd}:${stableStringify(args)}`
+  // 长命令的等待者单独放：桌面端先回 `{pending:true}`，真实结果随后经
+  // `event_push` 推到 `remote://cmd:<reqId>`。混在 pendingCmd 里会被
+  // 提前 resolve 成一个半截应答，界面以为成了。
+  const { promise, resolve, reject } = newPromise<unknown>()
+  const timer = window.setTimeout(() => {
+    pendingCmd.delete(reqId)
+    // 结果订阅一并拆：长命令超时后桌面端可能永不再推（进程被杀、
+    // 用户切走），不拆的话这个 handler 会一直挂在 channelHandlers 里，
+    // 桌面端也一直为它转发——一个没人认领的常驻订阅。
+    resultUnsubs.get(reqId)?.()
+    resultUnsubs.delete(reqId)
+    reject(new Error(`远程命令 ${cmd} 超时`))
+  }, REQUEST_TIMEOUT)
+  const waiter: CmdWaiter = { resolve, reject, timer }
+  pendingCmd.set(reqId, waiter)
+  sendFrame({ t: 'cmd_request', reqId, cmd, args, idemKey: stableKey })
+  return promise
+}
+
+/** 参数 → 稳定字符串。键序无关（两次调用的对象字面量键序可能不同）。 */
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null'
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, item]) => item !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b))
+  return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${stableStringify(item)}`).join(',')}}`
+}
+
+/** 桌面端的长命令回执形状：`{pending:true}`。 */
+function isPendingAck(result: unknown): boolean {
+  if (!result || typeof result !== 'object') return false
+  if (!('pending' in result)) return false
+  return result.pending === true
+}
+
+/** 结果通道名。与桌面端 `resultChannel` 同值。 */
+function resultChannelOf(reqId: string): string {
+  return `remote://cmd:${reqId}`
+}
+
+/**
+ * reqId → 结果通道退订。
+ *
+ * 长命令的等待者要挂在事件源上（桌面端经 event_push 推结果），所以得走
+ * `channelHandlers` 那套订阅机制——它与命令订阅共用一张表，桌面端按
+ * 全量表对齐，天然一致。
+ */
+const resultUnsubs = new Map<string, () => void>()
+
+function subscribeResultChannel(reqId: string, waiter: CmdWaiter): void {
+  const channel = resultChannelOf(reqId)
+  let set = channelHandlers.get(channel)
+  if (!set) {
+    set = new Set()
+    channelHandlers.set(channel, set)
+    publishSubscriptions()
+  }
+  const onResult = (payload: Record<string, unknown>) => {
+    resultUnsubs.get(reqId)?.()
+    resultUnsubs.delete(reqId)
+    const current = pendingCmd.get(reqId)
+    if (!current) return
+    if (payload?.ok === true) {
       pendingCmd.delete(reqId)
-      reject(new Error(`远程命令 ${cmd} 超时`))
-    }, REQUEST_TIMEOUT)
-    pendingCmd.set(reqId, { resolve, reject, timer })
-    sendFrame({ t: 'cmd_request', reqId, cmd, args })
-  })
+      window.clearTimeout(current.timer)
+      current.resolve(payload.result ?? null)
+    } else {
+      pendingCmd.delete(reqId)
+      window.clearTimeout(current.timer)
+      current.reject(new Error(String(payload?.error ?? '远程命令失败')))
+    }
+  }
+  set.add(onResult)
+  const unsub = () => {
+    set?.delete(onResult)
+    if (set && set.size === 0) {
+      channelHandlers.delete(channel)
+      publishSubscriptions()
+    }
+  }
+  resultUnsubs.set(reqId, unsub)
+}
+
+/** 普通应答收尾：清定时器、清在途、resolve/reject。 */
+function settleWaiter(waiter: CmdWaiter, reqId: string, frame: { ok: boolean; result?: unknown; error?: string }): void {
+  pendingCmd.delete(reqId)
+  window.clearTimeout(waiter.timer)
+  resultUnsubs.get(reqId)?.()
+  resultUnsubs.delete(reqId)
+  if (frame.ok) waiter.resolve(frame.result ?? null)
+  else waiter.reject(new Error(frame.error || '远程命令失败'))
 }
 
 /** `__cmd__` data 帧入口（store.onData 分流到这里）。非法帧静默丢弃。 */
@@ -116,10 +242,16 @@ export function ingestCmdFrame(payload: string): void {
   if (frame.t === 'cmd_response') {
     const waiter = pendingCmd.get(frame.reqId)
     if (!waiter) return
-    pendingCmd.delete(frame.reqId)
-    window.clearTimeout(waiter.timer)
-    if (frame.ok) waiter.resolve(frame.result ?? null)
-    else waiter.reject(new Error(frame.error || '远程命令失败'))
+    // 长命令的回执只表示「意图已受理」，真实结果随后经 event_push 推到
+    // `remote://cmd:<reqId>`。此刻不能 resolve——否则调用方拿到
+    // `{pending:true}` 会当成成功结果用下去。
+    if (isPendingAck(frame.result)) {
+      // 订阅结果通道：桌面端跑完后经 event_push 推到这里。退订在
+      // settle / 超时 / 断线清理时做，不占着桌面端的转发循环。
+      subscribeResultChannel(frame.reqId, waiter)
+      return
+    }
+    settleWaiter(waiter, frame.reqId, frame)
     return
   }
   if (frame.t === 'cmd_hello') {
@@ -273,6 +405,10 @@ export function failAllPendingCmd(reason: string): void {
     waiter.reject(new Error(reason))
   }
   pendingCmd.clear()
+  // 长命令的结果订阅一并拆掉：桌面端的结果要经 event_push 推过来，
+  // 链路已断，留着只会让下一次连接收到一条没人认领的推送。
+  for (const unsub of resultUnsubs.values()) unsub()
+  resultUnsubs.clear()
   // 握手等待者同样要清：链路都断了，桌面端不可能再应答。
   // 不清的话它们会挂到 8 秒超时——期间界面既不开门也不提示，像卡死。
   helloWaiters = []
