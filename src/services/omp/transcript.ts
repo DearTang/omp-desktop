@@ -33,6 +33,41 @@ export function setTranscriptNoticeHandler(handler: TranscriptNoticeHandler | nu
   noticeHandler = handler
 }
 
+/**
+ * 工具参数 / 输出文本的硬上限（字符）。
+ *
+ * 2026-11-17 OOM 定案（转储 `EBWebView/Crashpad/reports/67669b0b-…dmp`，
+ * 20:50 的 msedgewebview2 renderer）：V8 堆在 2480 MB 反复 GC 不降，
+ * 最终 `v8_oom.cc:49 V8 javascript OOM` abort。根因是 `ToolCallView.output` /
+ * `argsText` 无上限：`tool_execution_update` 每帧 `+=` 增量、终态整段赋值、
+ * 历史合并同样累积，全部常驻 `state.messages`。落盘防线
+ * （TranscriptRawOutput 的 4000 字节 / 24 行）只挡 DOM 展开，不释放源字符串。
+ *
+ * 取 256KB：远大于落盘阈值（4KB）与单条正常工具输出，只有异常巨大的输出
+ * （整仓 git diff、把二进制 stringify 进 output）才会被裁。裁掉的是**中间的
+ * 展示文本**，头部（命令 / 参数意图）与尾部（结论 / 退出码）保留。
+ */
+const TOOL_TEXT_MAX_CHARS = 256 * 1024
+
+/** 超出上限时保留的头部字符数（参数意图 / 输出开头） */
+const TOOL_TEXT_HEAD_CHARS = 192 * 1024
+
+/** 超出上限时保留的尾部字符数（结论 / 退出码在输出末尾） */
+const TOOL_TEXT_TAIL_CHARS = 32 * 1024
+
+/**
+ * 把工具文本收进上限：未超限原样返回，超限裁成「头 + 标记 + 尾」。
+ *
+ * 纯函数：判据是**入参长度**而非当前值，所以流式增量路径可以每帧调用
+ * （未超限时零成本返回原串，超限后每次追加都重新裁一次，字符串长度有界）。
+ */
+export function clampToolText(text: string): string {
+  if (text.length <= TOOL_TEXT_MAX_CHARS) return text
+  const head = text.slice(0, TOOL_TEXT_HEAD_CHARS)
+  const tail = text.slice(-TOOL_TEXT_TAIL_CHARS)
+  return `${head}\n… [已截断：原文 ${text.length} 字符，仅保留首尾] …\n${tail}`
+}
+
 export interface ToolCallView {
   id: string
   name: string
@@ -739,7 +774,7 @@ function applyContentParts(message: ChatMessage, parts: unknown[]): void {
     } else if (type === 'toolResult' || type === 'tool_result') {
       const tool = message.tools.find((item) => item.id === str(part, 'id')) ?? message.tools.find((item) => item.id === str(part, 'toolCallId'))
       if (tool) {
-        tool.output += toolResultText(field(part, 'content')) || toolResultText(field(part, 'output'))
+        tool.output = clampToolText(tool.output + (toolResultText(field(part, 'content')) || toolResultText(field(part, 'output'))))
         tool.status = str(part, 'status') === 'error' ? 'error' : 'success'
       }
     } else if (type === 'image') {
@@ -767,12 +802,12 @@ function imagesOfParts(parts: unknown[]): ChatMessageImage[] {
 }
 
 function stringifyArgs(value: unknown): string {
-  if (typeof value === 'string') return value
+  if (typeof value === 'string') return clampToolText(value)
   if (value === undefined || value === null) return ''
   try {
-    return JSON.stringify(value, null, 2)
+    return clampToolText(JSON.stringify(value, null, 2))
   } catch {
-    return String(value)
+    return clampToolText(String(value))
   }
 }
 
@@ -1458,7 +1493,7 @@ export function mergeHistoryPage(
       if (tool) {
         const content = field(raw, 'content')
         const output = toolResultText(content) || toolResultText(field(raw, 'output'))
-        if (output) tool.output = output
+        if (output) tool.output = clampToolText(output)
         // 图片部分同样要收：历史恢复后工具卡片的图片不能丢
         const images = toolResultImages(content)
         if (images.length) tool.images = images
@@ -1811,7 +1846,11 @@ function applyToolEventGroup(state: TranscriptState, frame: RawFrame, type: stri
     case 'tool_execution_update': {
       const tool = toolOfFrame(state, frame)
       if (tool) {
-        tool.output += toolResultText(field(frame, 'partialResult')) || toolResultText(str(frame, 'partialOutput', 'delta', 'chunk', 'output'))
+        // 累加后立即收口：omp 对同一工具会发大量 update 帧，每帧一段 partialResult。
+        // 不裁就会一路涨到 renderer 的 V8 堆上限（2026-11-17 OOM 定案，见 clampToolText）。
+        tool.output = clampToolText(
+          tool.output + (toolResultText(field(frame, 'partialResult')) || toolResultText(str(frame, 'partialOutput', 'delta', 'chunk', 'output'))),
+        )
         // 刷新自身活动时刻：存活上界按它判（见 ToolCallView.lastActivityAt）
         tool.lastActivityAt = Date.now()
       }
@@ -1825,7 +1864,7 @@ function applyToolEventGroup(state: TranscriptState, frame: RawFrame, type: stri
   const output = toolResultText(result) || str(frame, 'output') || toolResultText(field(frame, 'output'))
   // 终态是纯图片时（toolResultText 返回空串）要**清掉**流式期间累积的 partial 文本：
   // 上一轮修复后终态不再整体覆盖，若只在有文本时赋值，残留的半截 base64 会与缩略图并存
-  if (output) tool.output = output
+  if (output) tool.output = clampToolText(output)
   else if (toolResultImages(result).length > 0) tool.output = ''
   // 图片部分单独收（read/inspect_image 读图、bash 提取终端图形、generate_image 生成图）
   const images = toolResultImages(result)
@@ -2572,7 +2611,7 @@ function applyMessageEvent(state: TranscriptState, phase: string, frame: RawFram
     if (tool) {
       const content = field(message, 'content')
       const output = toolResultText(content) || toolResultText(field(message, 'output'))
-      if (output) tool.output = output
+      if (output) tool.output = clampToolText(output)
       const images = toolResultImages(content)
       if (images.length) tool.images = images
       // isError **缺键不等于成功**：`bool()` 缺键返回 undefined，直判会把失败
@@ -2791,7 +2830,7 @@ function applyAssistantEventDelta(target: ChatMessage, event: Record<string, unk
   }
   if (deltaType === 'toolcall_delta' || deltaType === 'tool_call_delta') {
     const tool = target.tools.find((item) => item.id === str(event, 'id'))
-    if (tool) tool.argsText += str(event, 'argumentsDelta', 'delta', 'partialArguments')
+    if (tool) tool.argsText = clampToolText(tool.argsText + str(event, 'argumentsDelta', 'delta', 'partialArguments'))
   }
 }
 
@@ -3228,7 +3267,7 @@ export function subagentTranscriptToMessages(
       if (tool) {
         const content = field(item, 'content')
         const output = toolResultText(content) || toolResultText(field(item, 'output'))
-        if (output) tool.output = output
+        if (output) tool.output = clampToolText(output)
         // 子智能体转录里的工具图片同样要收（read 读图等）
         const images = toolResultImages(content)
         if (images.length) tool.images = images

@@ -7,6 +7,7 @@ import {
   applySessionStats,
   applySnapshot,
   applySubagents,
+  clampToolText,
   createTranscriptState,
   estimateTokens,
   groupMcpTools,
@@ -2441,5 +2442,103 @@ describe('手动压缩与 prompt_result 终态', () => {
       expect(state.messages, status).toHaveLength(0)
       expect(state.status.awaitingResponse).toBe(false)
     }
+  })
+})
+
+/**
+ * 工具参数 / 输出的硬上限。
+ *
+ * 回归 2026-11-17 20:50 的 WebView2 renderer V8 OOM（转储
+ * `EBWebView/Crashpad/reports/67669b0b-…dmp`：`v8_oom.cc:49 V8 javascript OOM`，
+ * 堆 2480 MB 反复 GC 不降）。根因是 `ToolCallView.output` / `argsText` 无上限，
+ * 流式增量 + 终态 + 历史合并三条路径都往里写，全部常驻 `state.messages`。
+ * 判据：**字符串长度有界**（内容首尾保留），不是「裁过」这个动作本身。
+ */
+describe('工具文本上限（renderer V8 OOM 回归）', () => {
+  /** 超上限的巨型文本 */
+  function huge(chars: number): string {
+    return 'x'.repeat(chars)
+  }
+
+  it('clampToolText：未超限原样返回，超限裁成头 + 尾且有界', () => {
+    const small = 'ok'
+    expect(clampToolText(small)).toBe(small)
+
+    const big = huge(600 * 1024)
+    const clamped = clampToolText(big)
+    expect(clamped.length).toBeLessThan(big.length)
+    expect(clamped.length).toBeLessThanOrEqual(256 * 1024)
+    // 首尾都在：头部与尾部是「参数意图 / 结论」所在
+    expect(clamped.startsWith('xxxx')).toBe(true)
+    expect(clamped.endsWith('xxxx')).toBe(true)
+    expect(clamped).toContain('已截断')
+  })
+
+  it('流式增量：tool_execution_update 反复累加后 output 仍有界', () => {
+    const state = createTranscriptState()
+    applyFrame(state, frame('agent_start'))
+    applyFrame(state, frame('tool_execution_start', { toolCallId: 't1', toolName: 'bash', args: { command: 'cat huge' } }))
+
+    // 200 帧 × 4KB 增量 = 800KB，远超 256KB 上限
+    const chunk = huge(4 * 1024)
+    for (let i = 0; i < 200; i += 1) {
+      applyFrame(state, frame('tool_execution_update', { toolCallId: 't1', partialResult: chunk }))
+    }
+
+    const tool = state.messages.at(-1)?.tools.find((item) => item.id === 't1')
+    expect(tool).toBeDefined()
+    expect(tool!.output.length).toBeLessThanOrEqual(256 * 1024)
+    expect(tool!.output).toContain('已截断')
+  })
+
+  it('终态巨型输出同样有界（整仓 git diff 塞进 output 的场景）', () => {
+    const state = createTranscriptState()
+    applyFrame(state, frame('agent_start'))
+    applyFrame(state, frame('tool_execution_start', { toolCallId: 't2', toolName: 'bash', args: { command: 'git diff' } }))
+    applyFrame(state, frame('tool_execution_end', { toolCallId: 't2', result: { content: huge(2 * 1024 * 1024) }, success: true }))
+
+    const tool = state.messages.at(-1)?.tools.find((item) => item.id === 't2')
+    expect(tool!.output.length).toBeLessThanOrEqual(256 * 1024)
+    expect(tool!.output).toContain('已截断')
+  })
+
+  it('历史合并：mergeHistoryPage 的超大工具输出也有界', () => {
+    const state = createTranscriptState()
+    mergeHistoryPage(state, [
+      {
+        role: 'assistant',
+        content: [
+          { type: 'toolCall', id: 'h1', name: 'read', arguments: { path: 'big.bin' } },
+          { type: 'toolResult', id: 'h1', content: [{ type: 'text', text: huge(1024 * 1024) }] },
+        ],
+      },
+    ])
+
+    const tool = state.messages.at(-1)?.tools.find((item) => item.id === 'h1')
+    expect(tool).toBeDefined()
+    expect(tool!.output.length).toBeLessThanOrEqual(256 * 1024)
+    expect(tool!.output).toContain('已截断')
+  })
+
+  it('巨型工具参数同样有界（stringify 整个对象那种）', () => {
+    const state = createTranscriptState()
+    applyFrame(state, frame('agent_start'))
+    applyFrame(state, frame('tool_execution_start', { toolCallId: 't3', toolName: 'write', args: { content: huge(1024 * 1024) } }))
+
+    const tool = state.messages.at(-1)?.tools.find((item) => item.id === 't3')
+    expect(tool!.argsText.length).toBeLessThanOrEqual(256 * 1024)
+    expect(tool!.argsText).toContain('已截断')
+  })
+
+  it('正常工具输出不被裁（无回归噪声）', () => {
+    const state = createTranscriptState()
+    applyFrame(state, frame('agent_start'))
+    const normal = 'line1\nline2\nline3'
+    applyFrame(state, frame('tool_execution_start', { toolCallId: 't4', toolName: 'bash', args: { command: 'echo hi' } }))
+    applyFrame(state, frame('tool_execution_end', { toolCallId: 't4', result: { content: normal }, success: true }))
+
+    const tool = state.messages.at(-1)?.tools.find((item) => item.id === 't4')
+    expect(tool!.output).toBe(normal)
+    expect(tool!.output).not.toContain('已截断')
   })
 })
