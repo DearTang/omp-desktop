@@ -8,7 +8,7 @@
  */
 import { computed, ref, watch } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, MyDialog, MyIcon, MyInput, MyResultState, MyTooltip, confirmDialog, toast } from '@/components/MyUI'
+import { MyButton, MyDialog, MyIcon, MyInput, MyResultState, MyTooltip, confirmDialog, toast, isImeKeyEvent } from '@/components/MyUI'
 import { relativeTimeKey } from '@/stores/modules/omp-tasks'
 import { formatTokenCount } from '@/utils/format'
 import type { OmpSession } from '@/services/omp/rpc-client'
@@ -142,7 +142,7 @@ async function steerSubagent(): Promise<void> {
  * 中文/日文输入法用回车选词，此时误发会把半成品指示发给正在跑的子智能体。
  */
 function onSteerKeydown(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) return
+  if (isImeKeyEvent(event)) return
   event.preventDefault()
   void steerSubagent()
 }

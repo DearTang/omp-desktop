@@ -951,7 +951,7 @@ onDeactivated(teardown)
     <MyDialog
       :model-value="branchDialogOpen"
       :title="t('omp.gitCreateBranch')"
-      width="440px"
+      size="sm"
       :confirm-text="t('omp.gitCreateBranch')"
       :cancel-text="t('omp.workflowCancel')"
       :confirm-loading="branchCreating"

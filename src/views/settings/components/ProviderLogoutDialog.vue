@@ -112,7 +112,7 @@ async function remove(account: OmpLogoutAccount): Promise<void> {
   <MyDialog
     v-model="open"
     :title="t('omp.logoutTitle', { name: provider?.name ?? '' })"
-    width="520px"
+    size="md"
     hide-footer
     dismissable
   >

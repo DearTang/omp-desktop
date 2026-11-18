@@ -22,6 +22,7 @@ import {
   MyToggle,
   MyTooltip,
   toast,
+  isImeKeyEvent,
 } from '@/components/MyUI'
 import type { CommandItem, MyDropdownItem, SelectOption } from '@/components/MyUI'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
@@ -1262,7 +1263,7 @@ function applyHistoryPick(text: string): void {
 
 
 function onKeydown(event: KeyboardEvent) {
-  if (event.isComposing || event.keyCode === 229) return
+  if (isImeKeyEvent(event)) return
   // 补全菜单打开时，方向键/Tab/Enter/Esc 归菜单，避免直接发送未补全的命令
   if (handleSlashKeydown(event)) return
 

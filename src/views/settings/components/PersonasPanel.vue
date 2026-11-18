@@ -359,7 +359,7 @@ async function importExpert(expert: MarketExpert): Promise<void> {
     </MyDialog>
 
     <!-- 市场导入 -->
-    <MyDialog v-model="marketOpen" :title="t('omp.personaMarketTitle')" width="min(720px, calc(100vw - 48px))" dismissable>
+    <MyDialog v-model="marketOpen" :title="t('omp.personaMarketTitle')" size="lg" dismissable>
       <div class="market-tools">
         <MyInput
           v-model="marketKeyword"

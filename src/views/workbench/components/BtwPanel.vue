@@ -13,11 +13,11 @@
  */
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, MyIcon, MyResultState, MyTextArea, toast } from '@/components/MyUI'
+import { MyButton, MyIcon, MyResultState, MyTextArea, toast, isImeKeyEvent } from '@/components/MyUI'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
-import MessageMarkdown from './MessageMarkdown.vue'
+import MessageRow from './MessageRow.vue'
 import type { OmpSession } from '@/services/omp/rpc-client'
-import type { BtwRecordView } from '@/services/omp/transcript'
+import type { BtwRecordView, ChatMessage } from '@/services/omp/transcript'
 
 const props = withDefaults(
   defineProps<{ session: OmpSession | null; modelValue: boolean; embedded?: boolean }>(),
@@ -56,6 +56,59 @@ watch(
 
 /** 有任一话题仍在运行时禁用新提问（omp 一次只跑一个侧问，避免请求被拒） */
 const busy = computed(() => records.value.some((record) => record.status === 'running'))
+
+/**
+ * 侧问记录 → 与主转录同构的消息序列（问题 user / 回答 assistant）。
+ *
+ * 复用 MessageRow 渲染而不是自绘问答块：侧问与主会话是同一批问答，观感分裂
+ * 会让「哪句是问、哪句是答」要重新学一遍；主转录里养成的位置直觉
+ * （问在左上有竖线、答在下方纯文本流）在这里直接成立。
+ *
+ * 追问轮次按序展开成独立的消息对：MessageRow 只认单条消息，把多轮塞进一条
+ * assistant 会丢掉「哪一问答哪一问」的对应关系。
+ */
+const btwMessages = computed<ChatMessage[]>(() => {
+  const out: ChatMessage[] = []
+  for (const record of records.value) {
+    const q = (id: string, text: string): ChatMessage => ({
+      id,
+      role: 'user',
+      text,
+      thinking: '',
+      tools: [],
+      streaming: false,
+      timestamp: record.createdAt,
+    })
+    out.push(q(`${record.id}:q`, record.question))
+    // 首轮回答：status=running 且 answer 为空时不出这条消息（否则回答区挂一个空壳）
+    if (record.answer || record.status !== 'running') {
+      out.push({
+        id: `${record.id}:a`,
+        role: 'assistant',
+        text: record.answer,
+        thinking: '',
+        tools: [],
+        streaming: record.status === 'running',
+        timestamp: record.updatedAt,
+      })
+    }
+    for (const [index, turn] of record.followUps.entries()) {
+      out.push(q(`${record.id}:f${index}:q`, turn.question))
+      if (turn.answer) {
+        out.push({
+          id: `${record.id}:f${index}:a`,
+          role: 'assistant',
+          text: turn.answer,
+          thinking: '',
+          tools: [],
+          streaming: turn.status === 'running',
+          timestamp: record.updatedAt,
+        })
+      }
+    }
+  }
+  return out
+})
 
 /** 新内容到达时保持贴底：侧问答案通常较长，用户想跟到最后一行 */
 watch(
@@ -97,10 +150,11 @@ async function send(): Promise<void> {
 /**
  * 回车发送、Shift+Enter 换行；必须放过输入法组字中的回车。
  * 中日韩输入法用回车**选词**，此时 keydown 也会冒泡到组件；不加这道守卫会在候选
- * 阶段就把半成品问题发出去（仓库其他输入框同此处理，见 ComposerBar 的注释）。
+ * 阶段就把半成品问题发出去（判据统一走 myui 的 isImeKeyEvent：isComposing 与
+ * keyCode 229 两个信号互补，仓库其他输入框同此处理）。
  */
 function onDraftKeydown(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) return
+  if (isImeKeyEvent(event)) return
   if (event.shiftKey) return
   event.preventDefault()
   void send()
@@ -197,20 +251,20 @@ onBeforeUnmount(() => {
 
       <div ref="listRef" class="btw-list">
         <MyResultState v-if="records.length === 0" type="empty" :title="t('omp.btwEmpty')" description="" compact />
+        <!-- 问答本体走 MessageRow：与主转录同一套观感（问 = 左竖线引导块，答 = 纯文本流），
+             不必在两处各维护一份问答排版。plan-annotatable 不传：侧问没有待确认语义，
+             计划徽标与批注区都不该出现。 -->
         <div v-for="record in records" :key="record.id" class="btw-record">
-          <div class="btw-question">{{ record.question }}</div>
-          <!-- 首轮回答必须紧跟在首问之后：record.answer 是第 1 轮，followUps 是后续轮次。
-               放在 followUps 之后会让首答显示在追问答之后，读起来像是答错了位。 -->
-          <div v-if="record.answer || record.status !== 'running'" class="btw-answer">
-            <MessageMarkdown v-if="record.answer" :text="record.answer" :debounce-ms="0" />
-          </div>
-          <!-- 追问轮次（首轮之后的） -->
-          <div v-for="(turn, index) in record.followUps" :key="index" class="btw-followup">
-            <div class="btw-question btw-question--follow">{{ turn.question }}</div>
-            <div v-if="turn.answer" class="btw-answer">
-              <MessageMarkdown :text="turn.answer" :debounce-ms="0" />
-            </div>
-            <span v-if="turn.status !== 'complete'" class="btw-status">{{ statusLabel(turn.status) }}</span>
+          <div class="btw-thread">
+            <MessageRow
+              v-for="message in btwMessages.filter((item) => item.id.startsWith(`${record.id}:`))"
+              :key="message.id"
+              :message="message"
+              :summary="null"
+              :busy="record.status === 'running'"
+              :pending-plan-id="null"
+              hide-plan-card
+            />
           </div>
           <div class="btw-meta">
             <span class="btw-status">{{ statusLabel(record.status) }}</span>
@@ -385,30 +439,12 @@ onBeforeUnmount(() => {
   gap: $space-1;
 }
 
-.btw-question {
-  font-size: $fs-sm;
-  font-weight: 600;
-  color: var(--text-primary);
-  overflow-wrap: anywhere;
-}
-
-.btw-question--follow {
-  font-weight: 500;
-  color: var(--text-secondary);
-}
-
-.btw-followup {
+/* 问答本体容器：与主转录同构（gap 同 $space-4），但侧问面板本身行距更紧，
+   这里收到 $space-2——同一批消息在窄一截的面板里，$space-4 会显得散。 */
+.btw-thread {
   display: flex;
   flex-direction: column;
-  gap: $space-1;
-  padding-left: $space-2;
-  border-left: 2px solid var(--border-subtle);
-}
-
-.btw-answer {
-  font-size: $fs-sm;
-  color: var(--text-secondary);
-  overflow-wrap: anywhere;
+  gap: $space-2;
 }
 
 .btw-meta {

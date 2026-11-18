@@ -249,7 +249,7 @@ async function prune(): Promise<void> {
 </script>
 
 <template>
-  <MyDialog v-model="open" :title="t('omp.contextOptimizeTitle')" width="720px">
+  <MyDialog v-model="open" :title="t('omp.contextOptimizeTitle')" size="lg">
     <div class="ctx-opt">
       <p class="ctx-opt-hint">{{ t('omp.contextOptimizeHint') }}</p>
 

@@ -7,7 +7,7 @@
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, MyDialog, MyDropdown, MyIcon, MyPopover, MySelect, MyTooltip, confirmDialog, notify, toast } from '@/components/MyUI'
+import { MyButton, MyDialog, MyDropdown, MyIcon, MyPopover, MySelect, MyTooltip, confirmDialog, notify, toast, isImeKeyEvent } from '@/components/MyUI'
 import type { MyDropdownItem, SelectOption } from '@/components/MyUI'
 import ComposerTextarea from './components/ComposerTextarea.vue'
 import { openInApp, pickFolder, gitWorktreeCreate, setPlanPending, setMcpSessionOverride } from '@/api/omp/commands'
@@ -1944,7 +1944,7 @@ async function openHistoryTask(meta: SessionMeta) {
 
 /** 欢迎态输入框键盘：补全菜单优先，其次 Enter 发送 */
 function onWelcomeKeydown(event: KeyboardEvent) {
-  if (event.isComposing || event.keyCode === 229) return
+  if (isImeKeyEvent(event)) return
   if (handleSlashKeydown(event)) return
   if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return
   event.preventDefault()

@@ -63,6 +63,13 @@ const props = defineProps<{
    * 默认 false 让两端的界面与现在完全一致，不会出现点了没反应的发按钮。
    */
   planAnnotatable?: boolean
+  /**
+   * 不渲染计划卡片（徽标 + 待确认按钮）。
+   *
+   * 侧问面板复用本组件渲染问答：回答同样可能带「## 实施计划」，但侧问没有
+   * 待确认语义（pendingPlanId 恒为空），徽标点不动反而像漏了一步。
+   */
+  hidePlanCard?: boolean
 
 }>()
 
@@ -160,6 +167,7 @@ const {
 const planPending = computed(
   () =>
     props.planAnnotatable === true &&
+    !props.hidePlanCard &&
     !props.busy &&
     isPlanMessage(props.message) &&
     props.pendingPlanId === props.message.id,
@@ -331,7 +339,7 @@ async function clearNotes(): Promise<void> {
     <!-- 智能计划：模型主动出的实施计划 → 待确认卡片（确认/回复后按钮消失、徽标保留）。
          挂在正文**末尾**：计划动辄上百行，按钮顶在开头时正文要滚到底才看得见，
          确认与否都得先把计划读完才顺手。 -->
-    <div v-if="isPlanMessage(props.message)" class="plan-card" :class="{ 'is-pending': props.pendingPlanId === props.message.id }">
+    <div v-if="!props.hidePlanCard && isPlanMessage(props.message)" class="plan-card" :class="{ 'is-pending': props.pendingPlanId === props.message.id }">
       <span class="plan-badge">
         <MyIcon name="Tickets" class="plan-badge-icon" />
         {{ t('omp.planBadge') }}

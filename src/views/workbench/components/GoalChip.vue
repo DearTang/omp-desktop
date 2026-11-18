@@ -188,7 +188,7 @@ async function dropGoal(): Promise<void> {
 
   <!-- 不能带 hide-footer：MyDialog 在 hideFooter 时整个 footer 插槽对象都不注册，
        自定义 #footer 会跟着一起消失（对话框只剩右上角 X，功能完全不可用）。 -->
-  <MyDialog v-model="open" :title="t('omp.goalTitle')" width="520px" dismissable>
+  <MyDialog v-model="open" :title="t('omp.goalTitle')" size="md" dismissable>
     <div class="goal-body" :aria-busy="busy">
       <template v-if="goal">
         <div class="goal-head">
