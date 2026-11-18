@@ -15,6 +15,8 @@
  *    `parseBinding` 直接拒绝这种绑定。
  */
 
+import { isImeKeyEvent } from '@/components/MyUI'
+
 export const SHORTCUT_IDS = ['search', 'newSession', 'fontIncrease', 'fontDecrease', 'fontReset'] as const
 export type ShortcutId = (typeof SHORTCUT_IDS)[number]
 
@@ -78,6 +80,8 @@ export interface KeyEventLike {
   shiftKey: boolean
   key: string
   isComposing?: boolean
+  /** IME 组字哨兵（部分环境 isComposing 尚未置 true 时它已是 229）；可选以兼容合成事件 */
+  keyCode?: number
 }
 
 /** 自定义绑定表：id → 按键序列。缺省的 id 用 SHORTCUT_DEFS 的默认值 */
@@ -178,7 +182,7 @@ export function bindingSignature(binding: string): string | null {
  * 用户显式录了 `mod+shift+=` 时，不带 Shift 的 = 按不响它。
  */
 export function matchBinding(event: KeyEventLike, binding: string, isMac: boolean): boolean {
-  if (event.isComposing) return false // 中文输入法组字期间不抢键
+  if (isImeKeyEvent(event)) return false // 中文输入法组字期间不抢键
   const parsed = parseBinding(binding)
   if (!parsed) return false
   const wantMeta = parsed.mod === 'mod' ? isMac : parsed.mod === 'meta'
@@ -198,7 +202,7 @@ export function matchBinding(event: KeyEventLike, binding: string, isMac: boolea
  * 只按修饰键、或没按主修饰键，都返回 null。
  */
 export function bindingFromEvent(event: KeyEventLike): string | null {
-  if (event.isComposing) return null
+  if (isImeKeyEvent(event)) return null
   if (MODIFIER_KEY_NAMES.has(event.key)) return null
   const key = normalizeKey(event.key)
   if (!key) return null

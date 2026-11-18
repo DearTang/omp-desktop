@@ -13,7 +13,7 @@
  */
 import { computed, onBeforeUnmount, ref } from 'vue'
 import { useGlobalStore } from '@/stores/modules/global'
-import { toast } from '@/components/MyUI'
+import { toast, isImeKeyEvent } from '@/components/MyUI'
 import { useLocale } from '@/composables/useLocale'
 import {
   SHORTCUT_DEFS,
@@ -48,7 +48,7 @@ export function registerShortcutHandler(id: ShortcutId, handler: ShortcutHandler
 
 function onKeydown(event: KeyboardEvent): void {
   if (capturing) return
-  if (event.isComposing) return
+  if (isImeKeyEvent(event)) return
   const isMac = isMacPlatform()
   for (const def of SHORTCUT_DEFS) {
     if (!matchBinding(event, effectiveBinding(def, currentBindings), isMac)) continue

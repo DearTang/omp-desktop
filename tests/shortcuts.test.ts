@@ -377,3 +377,42 @@ describe('落点契约', () => {
     expect(typeof isMacPlatform()).toBe('boolean')
   })
 })
+
+describe('输入法组字期守卫', () => {
+  /**
+   * 2026-11-18 收敛到 myui isImeKeyEvent 时补的回归。
+   *
+   * 此前 matchBinding / bindingFromEvent / onKeydown 三处只查 isComposing，
+   * 漏 keyCode 229 兜底：部分输入法与旧版 Safari 在组字开始派发的 keydown
+   * 上 isComposing 尚未置 true，按下的 Ctrl+K / 方向键会被当成快捷键执行。
+   * 两个信号互补，都要认。
+   */
+  it('isComposing 与 keyCode 229 任一成立即不匹配、不录制', () => {
+    const base = { ctrlKey: true, metaKey: false, altKey: false, shiftKey: false }
+    expect(matchBinding({ ...base, key: 'k', isComposing: true }, 'mod+k', false)).toBe(false)
+    expect(matchBinding({ ...base, key: 'k', keyCode: 229 }, 'mod+k', false)).toBe(false)
+    expect(bindingFromEvent({ ...base, key: 'k', isComposing: true })).toBeNull()
+    expect(bindingFromEvent({ ...base, key: 'k', keyCode: 229 })).toBeNull()
+  })
+
+  it('合成事件对象（只有 isComposing、无 keyCode）仍被放过', () => {
+    const base = { ctrlKey: true, metaKey: false, altKey: false, shiftKey: false }
+    expect(matchBinding({ ...base, key: 'k', isComposing: false }, 'mod+k', false)).toBe(true)
+    expect(bindingFromEvent({ ...base, key: 'k', isComposing: false })).toBe('mod+k')
+  })
+
+  it('组字期派发的 Ctrl+K 不会触发已注册的处理器', () => {
+    let hits = 0
+    const off = registerShortcutHandler('search', () => { hits += 1 })
+    installShortcuts()
+    // keyCode 229 + isComposing 未置：真实输入法在部分环境下就是这个形态
+    keyEvent({ key: 'k', ctrlKey: true, keyCode: 229 })
+    keyEvent({ key: 'k', ctrlKey: true, isComposing: true })
+    expect(hits).toBe(0)
+    // 对照组：同样按键不带组字信号，必须触发
+    keyEvent({ key: 'k', ctrlKey: true })
+    expect(hits).toBe(1)
+    off()
+    uninstallShortcuts()
+  })
+})
