@@ -405,8 +405,27 @@ const askComplete = computed(() => {
   })
 })
 
-/** 当前页的那道题（界面上一次只呈现一题） */
-const askCurrent = computed(() => (request.value?.questions ?? [])[askPage.value] ?? null)
+/**
+ * omp 在 ask 工具侧追加的「自由回答」哨兵选项。
+ *
+ * 实测 cli.js 里 `Fci()` 用 `bM(display, [iJs, ...S$d])` 把 `Other (type your own)`
+ * 追加进 options 展示列表，而 UI 模型里它是独立条目（`{kind:"other", optionIndex: void 0}`）
+ * —— 即 omp 自己就不把它当普通选项。桌面端此前按 options 原样渲染，用户会看到一个
+ * 英文选项按钮，点它只是「选中」，仍要去下方点自定义输入卡才能填内容，表现为
+ * 「点一下还要二次操作」（2026-11-18 用户报）。
+ *
+ * 现在自定义回答就是一张常驻输入卡（见模板），这个哨兵项必须从选项序列里剔除，
+ * 否则它既占一个编号、又提供不了任何选项语义。
+ */
+const ASK_OTHER_LABEL = 'Other (type your own)'
+
+/** 当前页的那道题（界面上一次只呈现一题）；options 已剔除 omp 追加的 Other 哨兵项 */
+const askCurrent = computed(() => {
+  const question = (request.value?.questions ?? [])[askPage.value]
+  if (!question) return null
+  const options = question.options.filter((option) => option.label !== ASK_OTHER_LABEL)
+  return options.length === question.options.length ? question : { ...question, options }
+})
 
 /** 还有下一题吗 */
 const askHasNext = computed(() => askPage.value < (request.value?.questions?.length ?? 0) - 1)
@@ -660,11 +679,12 @@ onBeforeUnmount(() => {
  * 把焦点落到第 index 个选项上。
  *
  * 选项本身是 button（直接 focus 它）。自由输入框不是高亮序列成员（见
- * onAskKeydown 的说明），这里只搬选项焦点。
+ * onAskKeydown 的说明），这里只搬选项焦点——选择器因此要排除 `.ask-option--custom`
+ * （它同样带 `.ask-option` 类，但排在最后且不参与 ↑↓ 序列）。
  */
 function focusAskOption(index: number): void {
   void nextTick(() => {
-    const nodes = askOptionGroup.value?.querySelectorAll<HTMLElement>('.ask-option')
+    const nodes = askOptionGroup.value?.querySelectorAll<HTMLElement>('.ask-option:not(.ask-option--custom)')
     const node = nodes?.[index]
     if (!node) return
     const focusable = node.tagName === 'BUTTON' ? node : node.querySelector<HTMLElement>('input')
@@ -1029,9 +1049,10 @@ function confirmEditor() {
           {{ t('omp.askTimeoutNoRecommended') }}
         </p>
 
-        <!-- 选项 + 第 4 项（自由输入）在同一个容器里：方向键的循环、焦点搬运
-             都按这个容器的子元素顺序走，编号也就自然续在选项数之后。
-             第 4 项行为等同选中它：一打字就自动清掉其他已选项，Enter = 确认。 -->
+        <!-- 选项与「自定义回答」在同一个容器里：方向键的循环、焦点搬运都按这个
+             容器的子元素顺序走，编号自然续在选项数之后。
+              选项序列已剔除 omp 追加的 Other 哨兵项（见 ASK_OTHER_LABEL），所以
+              这里的编号就是「真实选项数 + 1」，不会再出现空占位。 -->
         <div ref="askOptionGroup" class="ui-request-options">
           <button
             v-for="(option, index) in askCurrent.options"
@@ -1058,8 +1079,8 @@ function confirmEditor() {
             </span>
           </button>
 
-          <!-- 第 N+1 项「自定义回答」：标签一行、输入框一行，输入框默认就在
-               （不做「点开再弹一层」的二级窗口，那会挡住改选其他选项）。
+          <!-- 「自定义回答」：标签一行、输入框一行，输入框默认就在，光标落进去
+               即可打字（不做「点开再弹一层」的二级窗口，那会挡住改选其他选项）。
                聚焦即视为选中本项，已选选项让位（见 focusAskCustom）；点选项
                时反向清空文本（见 toggleAskOption）。 -->
           <div
@@ -1563,8 +1584,9 @@ function confirmEditor() {
     border-color: var(--border-strong);
   }
 
-  /* 第 4 项（自定义回答）：标签占一行、输入框占下一行，输入框默认可见可编辑。
-     光标落进输入框（不是点整行提交），所以没有 hover 变色与 pointer。 */
+  /* 「自定义回答」：它不是选项按钮，是一张常驻输入卡——标签占一行、输入框占
+     下一行，输入框默认可见可编辑（光标落进去即可打字，不需要先点任何按钮）。
+     没有 hover 变色与 pointer：整张卡不是可点击的提交目标。 */
   &--custom {
     flex-direction: column;
     align-items: stretch;
@@ -1573,6 +1595,13 @@ function confirmEditor() {
 
     &:hover {
       background: var(--bg-base);
+    }
+
+    /* 选中态用边框而不是底色：卡片里已经有一个带边框的输入框，再铺一层淡青底
+       会让「卡片的边」和「输入框的边」视觉打架。 */
+    &.is-chosen {
+      background: var(--bg-base);
+      border-color: var(--accent);
     }
 
     /* 输入框占满整行；宽度钉在直接子层（MyFieldShell），内层 .el-input 随之满宽

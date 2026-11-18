@@ -160,3 +160,94 @@ describe('ask 选项与自定义回答互斥', () => {
     host.remove()
   })
 })
+
+/**
+ * omp 的 ask 工具会把 `Other (type your own)` 当成一个选项写进 arguments
+ * （cli.js 里它是 TUI 的独立行 `{kind:"other"}`，RPC 路径原样透传给宿主）。
+ *
+ * 桌面端此前按 options 原样渲染，用户看到一个英文选项按钮：点它只是「选中」，
+ * 仍要去下方点自定义输入卡才能填内容，表现为「点一下还要二次操作」
+ * （2026-11-18 用户报）。现在自定义回答本身就是常驻输入卡，这个哨兵项
+ * 必须从选项序列里剔除——它既不提供选项语义，又白占一个编号。
+ */
+describe('ask 的 Other 哨兵项不渲染为选项', () => {
+  /** 挂一题，options 里混入 omp 追加的 Other 项 */
+  function mountWithOther() {
+    const respondUi = vi.fn().mockResolvedValue(undefined)
+    const session = {
+      state: {
+        uiRequests: [
+          {
+            id: 'ui-ask-other',
+            kind: 'ask',
+            title: 'OMP',
+            message: '',
+            options: [],
+            questions: [
+              {
+                id: 'q1',
+                question: '用哪个数据库？',
+                options: [{ label: 'PostgreSQL' }, { label: 'SQLite' }, { label: 'Other (type your own)' }],
+                multi: false,
+                recommended: 0,
+              },
+            ],
+          },
+        ],
+      },
+      respondUi,
+    } as unknown as OmpSession
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      attachTo: host,
+      global: { plugins: [ElementPlus, i18n] },
+    })
+    return { respondUi, wrapper, host }
+  }
+
+  afterEach(() => {
+    document.querySelectorAll('.el-dialog').forEach((node) => node.remove())
+  })
+
+  it('Other 项不进选项序列，编号续在真实选项之后', async () => {
+    const { wrapper, host } = mountWithOther()
+    await flushPromises()
+    await flushPromises()
+
+    const labels = [...document.querySelectorAll('.ask-option:not(.ask-option--custom) .option-label')].map(
+      (node) => (node.textContent ?? '').replace('推荐', '').trim(),
+    )
+    expect(labels).toEqual(['PostgreSQL', 'SQLite'])
+
+    // 自定义回答的编号 = 真实选项数 + 1（不是 4）：Other 不再占位
+    const customIndex = document.querySelector('.ask-custom-head .ask-index')?.textContent ?? ''
+    expect(customIndex.trim()).toBe('3.')
+
+    wrapper.unmount()
+    host.remove()
+  })
+
+  it('Other 被剔除不影响提交：仍只发选项或文本', async () => {
+    const { respondUi, wrapper, host } = mountWithOther()
+    await flushPromises()
+    await flushPromises()
+
+    const input = document.querySelector('.ask-option--custom input') as HTMLInputElement
+    input.focus()
+    await flushPromises()
+    typeInto('.ask-option--custom input', '用 MySQL')
+    await flushPromises()
+    clickConfirm()
+    await flushPromises()
+    await flushPromises()
+
+    expect(respondUi).toHaveBeenCalledTimes(1)
+    const answers = respondUi.mock.calls[0]?.[1] as { answers: { selectedOptions: string[]; customInput?: string }[] }
+    expect(answers.answers[0]).toEqual({ id: 'q1', selectedOptions: [], customInput: '用 MySQL' })
+
+    wrapper.unmount()
+    host.remove()
+  })
+})
