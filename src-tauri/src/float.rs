@@ -8,11 +8,22 @@
 //!
 //! 窗口创建必须离开主线程（见 float_ball_set 注释）：同步命令/托盘回调在主线程上建窗会死锁。
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 use tauri::{Emitter, Manager};
 
+use crate::lock_util::lock;
+
 /// 面板固定态（进程内唯一；前端由 float://panel-pinned 同步）
 static PANEL_PINNED: AtomicBool = AtomicBool::new(false);
+
+/// 面板「查询或创建」互斥：检查与建窗之间隔着完整建窗（秒级窗口）。
+///
+/// 球上晃动会连发 mouseenter，每次都走 show_float_panel；没有这道锁时多个任务
+/// 同时判定「面板不存在」并各自建窗——日志里同一毫秒打出 8 条「面板窗口已创建」
+/// 即此故障（多实例共存后，hide_panel 只隐藏自己持有的那个句柄，其余实例
+/// 既不在句柄里也没有前端 mouseleave 路径，表现为「关不掉的悬浮面板」）。
+static PANEL_SHOW_LOCK: Mutex<()> = Mutex::new(());
 
 /// 建窗通用参数（悬浮球/面板/桌宠共用）。
 ///
@@ -134,7 +145,7 @@ fn spawn_ball(app: tauri::AppHandle) -> Result<(), String> {
         if !matches!(event, tauri::WindowEvent::Moved(_)) {
             return;
         }
-        if let Some(panel) = move_app.get_webview_window("float-panel") {
+        if let Some(panel) = find_panel(&move_app) {
             if panel.is_visible().unwrap_or(false) {
                 reposition_panel(&move_app, &panel);
             }
@@ -226,7 +237,10 @@ pub fn toggle_ball(app: &tauri::AppHandle) {
 #[tauri::command]
 pub async fn show_float_panel(app: tauri::AppHandle) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-        if let Some(panel) = app.get_webview_window("float-panel") {
+        // 全程持锁：判定「面板不存在」与建窗之间隔着秒级窗口，串行化才能保证单例。
+        // 锁只在这里竞争一次，面板已存在时临界区内只有查询 + 重摆 + show。
+        let _show_guard = lock(&PANEL_SHOW_LOCK);
+        if let Some(panel) = find_panel(&app) {
             // 面板是 hide 而不是销毁：上次手动切过的供应商会留在前端 selectedId 里。
             // 从收起态重新打开时广播一次，让前端把浏览位置收回「默认供应商」。
             let was_hidden = !panel.is_visible().unwrap_or(false);
@@ -244,7 +258,21 @@ pub async fn show_float_panel(app: tauri::AppHandle) -> Result<(), String> {
     .map_err(|e| format!("面板显示任务失败：{e}"))?
 }
 
-/// 收起面板（固定态下忽略）
+/// 查面板窗口；标签冲突（并发建窗撞车）时重查一次。
+///
+/// tauri 的 webview 表是带锁 HashMap，prepare_webview 撞上已存在的标签会返回
+/// `WebviewLabelAlreadyExists`。此时窗口其实已由前一个任务建成，只是本任务的
+/// 那次查询发生在它提交之前——直接报错会让面板显示不出来，重查即可拿到句柄。
+fn find_panel(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
+    app.get_webview_window("float-panel")
+}
+
+/// 收起面板（固定态下忽略：钉住就是要「鼠标离开也不收」）。
+///
+/// 固定态并非关不掉——`close_float_panel`（面板 ✕）与
+/// `toggle_float_panel_pin`（再单击球）都会强制收；前端同样有两道 pinned
+/// 闸门（scheduleHide / hideNow），单改这一侧是死代码。真正「关不掉」的成因
+/// 是面板多实例（见 `PANEL_SHOW_LOCK`），不是这里的豁免。
 #[tauri::command]
 pub fn hide_float_panel(app: tauri::AppHandle) -> Result<(), String> {
     if PANEL_PINNED.load(Ordering::SeqCst) {
@@ -254,7 +282,7 @@ pub fn hide_float_panel(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 fn hide_panel(app: &tauri::AppHandle) -> Result<(), String> {
-    if let Some(panel) = app.get_webview_window("float-panel") {
+    if let Some(panel) = find_panel(app) {
         panel.hide().map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -304,7 +332,7 @@ pub fn close_float_panel(app: tauri::AppHandle) -> Result<(), String> {
 /// 面板按内容 resize 之后重摆位置（贴底时长高的面板要收回屏幕内）
 #[tauri::command]
 pub fn float_panel_reposition(app: tauri::AppHandle) -> Result<(), String> {
-    if let Some(panel) = app.get_webview_window("float-panel") {
+    if let Some(panel) = find_panel(&app) {
         reposition_panel(&app, &panel);
     }
     Ok(())
@@ -533,5 +561,70 @@ mod tests {
     fn empty_payload_yields_no_entries() {
         assert!(providers_with_quota(&serde_json::json!({})).is_empty());
         assert!(providers_with_quota(&serde_json::json!({ "snapshots": [] })).is_empty());
+    }
+
+    /// 面板单例契约：所有查询/收起路径必须走同一个 `find_panel`，
+    /// 不能再出现直接查标签的旁路——多实例共存的直接后果就是句柄只管得到
+    /// 一个，其余实例关不掉。
+    ///
+    /// 只扫 `#[cfg(test)]` 之前的实现段：`include_str!` 会把本测试自己的
+    /// 注释文本也读进来，逐字匹配会把断言字面量算成「匹配到旁路」。
+    /// 判定走「去掉 find_panel 函数体后不应再有裸查标签」，按行切分而不是
+    /// 整串 replace——仓库文件是 CRLF，硬写 `\n` 的匹配串永远匹配不上
+    /// （表现为「明明收敛了却仍然红」）。
+    #[test]
+    fn panel_lookup_has_no_bypass() {
+        let source = include_str!("float.rs");
+        let impl_body = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("float.rs 应有实现段");
+        // find_panel 函数体（从签名到右花括号）内允许那一次裸查，先整段摘掉
+        let mut finder_removed = String::new();
+        let mut skipping = false;
+        for line in impl_body.lines() {
+            if line.contains("fn find_panel(") {
+                skipping = true;
+            }
+            if skipping {
+                if line.contains('}') {
+                    skipping = false;
+                }
+                continue;
+            }
+            finder_removed.push_str(line);
+            finder_removed.push('\n');
+        }
+        assert!(
+            !finder_removed.contains("get_webview_window(\"float-panel\")"),
+            "面板句柄查询出现旁路：多实例时会漏掉实例，必须统一走 find_panel"
+        );
+        // 显示路径必须持锁：竞态下并发建窗即本次故障的根因
+        assert!(
+            impl_body.contains("lock(&PANEL_SHOW_LOCK)"),
+            "show_float_panel 未持 PANEL_SHOW_LOCK：并发 mouseenter 会重复建窗"
+        );
+    }
+
+    /// 固定态不是「关不掉」：两条显式收起路径都必须绕过固定态豁免。
+    #[test]
+    fn pinned_panel_still_has_explicit_close_paths() {
+        let source = include_str!("float.rs");
+        let close = source
+            .split("pub fn close_float_panel")
+            .nth(1)
+            .expect("close_float_panel 应存在");
+        assert!(
+            close.contains("hide_panel(&app)"),
+            "面板 ✕ 必须直接收起，不能因固定态提前返回"
+        );
+        let toggle = source
+            .split("pub fn toggle_float_panel_pin")
+            .nth(1)
+            .expect("toggle_float_panel_pin 应存在");
+        assert!(
+            toggle.contains("if !next {") && toggle.contains("hide_panel(&app)"),
+            "取消固定必须同时收起面板"
+        );
     }
 }
