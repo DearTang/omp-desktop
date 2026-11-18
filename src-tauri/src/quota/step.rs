@@ -1,21 +1,24 @@
 //! StepFun（阶跃星辰）配额查询适配器。
 //!
-//! 三条查询通道，一条源配置即可覆盖：
+//! 四条查询通道，一条源配置即可覆盖：
 //!
-//! 1. **Step Plan 订阅额度**（控制台登录态，`platform.stepfun.com` 的
-//!    `QueryStepPlanRateLimit` / `GetStepPlanStatus`）。这是 Step Plan 用户
-//!    唯一能看到自己订阅余量的通道——官方文档只公开了 `GET /v1/accounts`
-//!    （按量计费的账户余额），订阅额度没有公开端点，接口形状与
-//!    `oasis-appid` / `oasis-webid` 头的约定来自 CodexBar / Pulse 两个
-//!    参考实现（均从控制台前端产物逆出并实测）。
+//! 1. **Step Plan 订阅额度**（官方公开端点，2026-11-18 上线：
+//!    `GET /step_plan/v1/usage`，Bearer API Key）。返回 `credit_buckets`
+//!    的总额度与剩余额度（Credit 为单位），不含调用明细。这是订阅额度
+//!    第一条不需要登录态的通道——配置成本比控制台 Cookie 低一个量级。
+//! 2. **Step Plan 订阅额度（控制台）**（`platform.stepfun.com` 的
+//!    `QueryStepPlanRateLimit` / `GetStepPlanStatus`，登录态）。
+//!    与第 1 条互补：Coding Plan 的 5 小时 + 每周两个窗口只有它有，
+//!    公开端点只给 Credit 桶。接口形状与 `oasis-appid` / `oasis-webid`
+//!    头的约定来自 CodexBar / Pulse 两个参考实现（均从控制台前端产物逆出并实测）。
 //!    - Coding Plan（老套餐，`plan_family` 非 2）：5 小时 + 每周两个窗口，
 //!      字段是**剩余比例**，要反转为已用占比；
 //!    - Token Plan（`plan_family == 2`，Mini/Plus/Pro/Max）：没有速率窗口，
 //!      用 `credit_buckets` 的 total/residual 算总占用；桶不完整时退回
 //!      `subscription_credit_left_rate`。
-//! 2. **账户余额**（`GET https://api.stepfun.com/v1/accounts`，Bearer API Key）。
+//! 3. **账户余额**（`GET https://api.stepfun.com/v1/accounts`，Bearer API Key）。
 //!    按量计费用户的可用余额、总充值、总赠送。
-//! 3. **双通道**：上面两条一起查，谁有数据显示谁。
+//! 4. **多通道**：按 `credential` 配置组合，谁有数据显示谁。
 //!
 //! 站点：国内 `stepfun.com`，国际 `stepfun.ai`（凭据与域名都不同，
 //! `international = true` 时整套切换，与智谱 / MiniMax 的开关同语义）。
@@ -342,12 +345,30 @@ pub async fn query_step(
         if key.is_empty() {
             balance_error = "请先填写 API Key".into();
         } else {
-            match query_account_balance(&endpoints, key).await {
-                Ok((metrics, balance_body)) => {
+            // Step Plan 用量（官方公开端点，2026-11-18 上线）优先于账户余额：
+            // 同一个 Bearer Key 就能查，而订阅余量才是套餐用户真正关心的数。
+            // 余额作为它的兜底——按量计费用户没有订阅池，本端点会报错。
+            match query_plan_usage(&endpoints, key).await {
+                Ok((metrics, supplements, usage_body)) => {
                     snapshot.metrics.extend(metrics);
-                    raw.insert("balance".into(), balance_body);
+                    snapshot.supplements.extend(supplements);
+                    raw.insert("planUsage".into(), usage_body);
                 }
-                Err(error) => balance_error = error,
+                Err(usage_error) => match query_account_balance(&endpoints, key).await {
+                    Ok((metrics, balance_body)) => {
+                        snapshot.metrics.extend(metrics);
+                        raw.insert("balance".into(), balance_body);
+                    }
+                    // 两条都失败时报余额的错：usage 端点对未订阅用户必然失败
+                    // （没有订阅池），此时「账户接口也失败了」才是用户要修的事。
+                    Err(balance_error_inner) => {
+                        balance_error = if balance_error_inner.is_empty() {
+                            usage_error
+                        } else {
+                            balance_error_inner
+                        }
+                    }
+                },
             }
         }
     }
@@ -788,6 +809,139 @@ fn parse_balance(body: &Value) -> Result<Vec<QuotaMetric>, String> {
     Ok(metrics)
 }
 
+/* ---------- Step Plan 用量（官方公开端点） ---------- */
+
+/// `GET {api}/step_plan/v1/usage` → 套餐 Credit 用量快照。
+///
+/// 2026-11-18 官方文档公开的端点（`platform.stepfun.com/docs/zh/step-plan/usage`）：
+/// Bearer API Key 鉴权，返回总额度与剩余额度（Credit 为单位），**不含调用明细**。
+/// 这是订阅额度第一次有公开端点——此前只有控制台私有接口
+/// （`QueryStepPlanRateLimit`，要靠登录态 Cookie + `oasis-appid` 头，见本模块
+/// 顶部说明）。两条通道互为补充：
+/// - 本通道：只要 API Key，不需要登录抓取，配置成本低一个量级；
+/// - 控制台通道：Coding Plan 的 5 小时 / 每周窗口只有它有，本端点只给 Credit 桶。
+///
+/// 返回 `(主配额档, 补充档, 原始响应)`：第三项供自定义提取脚本重解析用。
+async fn query_plan_usage(
+    endpoints: &StepEndpoints,
+    api_key: &str,
+) -> Result<(Vec<QuotaMetric>, Vec<QuotaMetric>, Value), String> {
+    let response = crate::http::client()
+        .get(format!("{}/step_plan/v1/usage", endpoints.api))
+        .timeout(Duration::from_secs(TIMEOUT_SEC))
+        .header("Authorization", format!("Bearer {api_key}"))
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|error| format!("连接 StepFun 套餐用量接口失败：{error}"))?;
+    let status = response.status();
+    let text = response
+        .text()
+        .await
+        .map_err(|error| format!("读取 StepFun 套餐用量响应失败：{error}"))?;
+    // 401 是文档明说的「Key 缺失或无效」：原文透出，别笼统说「查询失败」
+    if status.as_u16() == 401 {
+        return Err("StepFun 套餐用量接口鉴权失败：API Key 缺失或无效".into());
+    }
+    if !status.is_success() {
+        return Err(format!("StepFun 套餐用量接口返回 HTTP {status}"));
+    }
+    let body: Value =
+        serde_json::from_str(&text).map_err(|error| format!("StepFun 套餐用量响应不是合法 JSON：{error}"))?;
+    // 补充档（加油包等附加池）一并返回：`QuotaSnapshot` 的 `metrics` 与
+    // `supplements` 是两个独立数组，前端据此区分主档与参考档——与
+    // `query_plan`（控制台通道）同口径。
+    let (metrics, supplements) = parse_plan_usage(&body)?;
+    Ok((metrics, supplements, body))
+}
+
+/// `step_plan/v1/usage` 响应 → 主配额档 + 补充档。
+///
+/// **按 `credit_buckets` 逐桶出档，不做汇总**：官方字段表里
+/// `credit_buckets[].type` 标明额度来源（套餐订阅 `subscription`、加油包等），
+/// 各桶量级与到期时间都不同。汇总会让「订阅池还剩多少、加油包还剩多少」
+/// 混成一个数，而这两个池的到期时刻通常不一样（订阅跟随套餐周期，加油包
+/// 可能永久有效）——用户想看的是分开的两笔。
+///
+/// 数值是**整数字符串**（`"total": "1600000000"`），`as_number` 已兼容。
+/// `used_percent` 服务端直接给（`38.5625`），不自己算——它算的是
+/// `(total - remaining) / total`，自己算在浮点尾差上会与服务端显示不一致。
+///
+/// 没有桶（未订阅 / `quota.state` 非 known）时报错，与另外两条通道同口径：
+/// 空快照会让面板显示「0% 已用」，把没订阅显示成「用量为零」。
+fn parse_plan_usage(body: &Value) -> Result<(Vec<QuotaMetric>, Vec<QuotaMetric>), String> {
+    let buckets = body
+        .get("quota")
+        .and_then(|quota| quota.get("credit_buckets"))
+        .and_then(Value::as_array);
+    let Some(buckets) = buckets else {
+        return Err("StepFun 账号下没有套餐额度（未订阅 Step Plan，或响应里没有 credit_buckets）".into());
+    };
+    let mut metrics = Vec::new();
+    let mut supplements = Vec::new();
+    for (index, bucket) in buckets.iter().enumerate() {
+        let bucket_type = bucket.get("type").and_then(Value::as_str).unwrap_or("bucket");
+        let total = bucket.get("total").and_then(as_number);
+        let remaining = bucket.get("remaining").and_then(as_number);
+        // 两数缺一就不是可用档：半截数据画出来的环比没有更误导
+        let (Some(total), Some(remaining)) = (total, remaining) else { continue };
+        if total <= 0.0 {
+            continue;
+        }
+        // 桶类型做键：同一响应里 subscription 与 topup 各一档，同名会撞键
+        // （快照内 key 必须唯一，前端按它索引）
+        let key = if metrics.iter().any(|metric: &QuotaMetric| metric.key == bucket_type) {
+            format!("{bucket_type}-{index}")
+        } else {
+            bucket_type.to_string()
+        };
+        let resets_at = bucket
+            .get("resets_at_ms")
+            .filter(|value| as_number(value).is_some_and(|stamp| stamp > 0.0))
+            .and_then(timestamp_to_rfc3339)
+            .unwrap_or_default();
+        let metric = QuotaMetric {
+            key,
+            kind: "credits".into(),
+            // Credit 池按套餐周期走，没有比月更细的窗口语义
+            window: "month".into(),
+            label: String::new(),
+            unit: "Credit".into(),
+            used_percent: bucket
+                .get("used_percent")
+                .and_then(as_number)
+                .or_else(|| Some(((total - remaining) / total * 100.0).clamp(0.0, 100.0))),
+            used: Some((total - remaining).max(0.0)),
+            total: Some(total),
+            remaining: Some(remaining.clamp(0.0, total)),
+            resets_at,
+        };
+        // 订阅池是主档（悬浮球 / 自动切换 / 托盘 tooltip 都读它），
+        // 加油包等附加池进补充档——与 Token Plan 的控制台解析同口径
+        if bucket_type == "subscription" {
+            metrics.push(metric);
+        } else {
+            supplements.push(metric);
+        }
+    }
+    if metrics.is_empty() && supplements.is_empty() {
+        // 空数组 = 账号没订阅池（文档示例里未订阅时 `credit_buckets` 为 `[]`）；
+        // 非空但全不完整 = 服务端换了字段形状。两者该给的动作不同：
+        // 前者去订阅，后者是我们该适配。
+        if buckets.is_empty() {
+            return Err("StepFun 账号下没有套餐额度（未订阅 Step Plan）".into());
+        }
+        return Err("StepFun 套餐用量响应里的额度桶缺少 total/remaining 字段".into());
+    }
+    // 只有附加池（没有订阅池）时把它提上来：不能因为缺主档就整份报错，
+    // 那样用户连「我还有多少加油包」都看不到
+    if metrics.is_empty() {
+        metrics = supplements;
+        supplements = Vec::new();
+    }
+    Ok((metrics, supplements))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1187,5 +1341,121 @@ mod tests {
             r#"{"app_id":10300,"device_id":"790ca8c4","exp":1796270391,"oasis_id":414237658749448192,"platform":"web"}"#,
         );
         format!("h.{access}.s...h.{refresh}.s")
+    }
+
+    /// 官方 `step_plan/v1/usage` 文档示例（Token-Plus 月付）。
+    fn plan_usage_body() -> Value {
+        json!({
+            "schema_version": 1,
+            "observed_at_ms": "1767196800000",
+            "scope": "personal_account",
+            "account": { "id": "123456789012345678" },
+            "plan": {
+                "state": "known",
+                "family": "token",
+                "name": "Token-Plus-月付-官方原价",
+                "subscription": { "id": "123456", "expires_at_ms": "1769875200000" }
+            },
+            "quota": {
+                "state": "known",
+                "allowed": true,
+                "reason": null,
+                "windows": [],
+                "credit_buckets": [
+                    {
+                        "type": "subscription",
+                        "total": "1600000000",
+                        "remaining": "983000000",
+                        "used_percent": 38.5625,
+                        "resets_at_ms": null,
+                        "expires_at_ms": "1769875200000"
+                    }
+                ]
+            }
+        })
+    }
+
+    /// 订阅池进主档，`used_percent` 用服务端给的值（不自己算，浮点尾差会与
+    /// 平台显示不一致），Credit 单位与三个绝对量都如实带出。
+    #[test]
+    fn plan_usage_parses_subscription_bucket() {
+        let (metrics, supplements) = parse_plan_usage(&plan_usage_body()).expect("应有订阅额度档");
+        assert_eq!(metrics.len(), 1);
+        assert!(supplements.is_empty(), "只有一个桶时没有补充档");
+        let metric = &metrics[0];
+        assert_eq!(metric.key, "subscription");
+        assert_eq!(metric.kind, "credits");
+        assert_eq!(metric.window, "month");
+        assert_eq!(metric.unit, "Credit");
+        assert_eq!(metric.used_percent, Some(38.5625));
+        assert_eq!(metric.total, Some(1_600_000_000.0));
+        assert_eq!(metric.remaining, Some(983_000_000.0));
+        assert_eq!(metric.used, Some(617_000_000.0));
+        assert!(metric.resets_at.is_empty(), "resets_at_ms 为 null 时不该有重置时刻");
+    }
+
+    /// 服务端没给 `used_percent` 时自己算：老版本端点可能只给 total/remaining。
+    #[test]
+    fn plan_usage_computes_percent_when_server_omits_it() {
+        let mut body = plan_usage_body();
+        body["quota"]["credit_buckets"][0]["used_percent"] = Value::Null;
+        let (metrics, _) = parse_plan_usage(&body).expect("缺 used_percent 也应能解析");
+        assert_eq!(metrics[0].used_percent, Some(38.5625), "应算出 (1600M-983M)/1600M");
+    }
+
+    /// 加油包等附加池进补充档：它与订阅池的到期时刻通常不同，混成一个数
+    /// 用户就分不清「哪一笔快用完」。
+    #[test]
+    fn plan_usage_splits_extra_buckets_into_supplements() {
+        let mut body = plan_usage_body();
+        body["quota"]["credit_buckets"]
+            .as_array_mut()
+            .expect("credit_buckets 应是数组")
+            .push(json!({
+                "type": "topup",
+                "total": "400000000",
+                "remaining": "400000000",
+                "used_percent": 0.0,
+                "resets_at_ms": null,
+                "expires_at_ms": null
+            }));
+        let (metrics, supplements) = parse_plan_usage(&body).expect("两桶都应解析");
+        assert_eq!(metrics.len(), 1, "主档只放订阅池");
+        assert_eq!(metrics[0].key, "subscription");
+        assert_eq!(supplements.len(), 1);
+        assert_eq!(supplements[0].key, "topup");
+        assert_eq!(supplements[0].remaining, Some(400_000_000.0));
+    }
+
+    /// 只有附加池（没订阅池）时把它提上来：不能因为缺主档就整份报错，
+    /// 那样用户连「我还有多少加油包」都看不到。
+    #[test]
+    fn plan_usage_promotes_extra_bucket_when_subscription_missing() {
+        let mut body = plan_usage_body();
+        body["quota"]["credit_buckets"][0]["type"] = json!("topup");
+        let (metrics, supplements) = parse_plan_usage(&body).expect("只有附加池也应出档");
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].key, "topup");
+        assert!(supplements.is_empty());
+    }
+
+    /// 未订阅（`credit_buckets` 为空数组）报错而非给空快照：空快照会显示成
+    /// 「0% 已用」，把没订阅显示成「用量为零」。
+    #[test]
+    fn plan_usage_without_buckets_is_an_error() {
+        let mut body = plan_usage_body();
+        body["quota"]["credit_buckets"] = json!([]);
+        let error = parse_plan_usage(&body).expect_err("空桶列表应报错");
+        assert!(error.contains("未订阅"), "错误应说明未订阅：{error}");
+    }
+
+    /// 桶里缺 total/remaining 的半截数据跳过：半截数据画出来的环比更误导。
+    /// 与「未订阅」分开报——前者是我们该适配的字段变化，后者是用户该订阅。
+    #[test]
+    fn plan_usage_skips_incomplete_buckets() {
+        let mut body = plan_usage_body();
+        body["quota"]["credit_buckets"][0]["remaining"] = Value::Null;
+        let error = parse_plan_usage(&body).expect_err("唯一的桶不完整应报错");
+        assert!(error.contains("缺少 total/remaining"), "错误应指向字段缺失：{error}");
     }
 }
