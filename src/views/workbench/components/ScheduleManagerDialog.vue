@@ -668,11 +668,14 @@ watch(visible, (open) => {
     color: var(--text-tertiary);
   }
 
+  // 四个操作按钮横向排成一行：纵向堆叠会让单个任务项占四行，列表里一眼
+  // 看不到几个任务。弹窗宽度 min(560px, 100vw - 48px) 容得下四个 small 按钮
+  // （中文文案 2–4 字，最长英文 "Run history" 也放得下）。
   .sched-actions {
     display: flex;
-    flex-direction: column;
-    align-items: flex-end;
-    gap: 4px;
+    flex-direction: row;
+    align-items: center;
+    gap: $space-1;
     flex-shrink: 0;
   }
 }
