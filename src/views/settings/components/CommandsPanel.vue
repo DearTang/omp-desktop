@@ -7,7 +7,16 @@
  */
 import { computed, ref } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { confirmDialog, toast } from '@/components/MyUI'
+import {
+  MyDialog,
+  MyForm,
+  MyFormItem,
+  MyInput,
+  MyTextArea,
+  MyButton,
+  confirmDialog,
+  toast,
+} from '@/components/MyUI'
 import type { ResourceEntry } from '@/api/omp/types'
 import { deleteResource, listCapabilities, saveCommand, setResourceEnabled } from '@/api/omp/commands'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
@@ -131,25 +140,25 @@ async function remove(entry: ResourceEntry): Promise<void> {
       @remove="remove"
     />
 
-    <el-dialog v-model="dialogVisible" :title="t('omp.cmdNew')" width="560px" append-to-body>
-      <el-form label-width="104px">
-        <el-form-item :label="t('omp.cmdName')" required>
-          <el-input v-model="draft.name" :placeholder="t('omp.cmdNamePlaceholder')" />
-        </el-form-item>
-        <el-form-item :label="t('omp.cmdDesc')" required>
-          <el-input v-model="draft.description" :placeholder="t('omp.cmdDescPlaceholder')" />
-        </el-form-item>
-        <el-form-item :label="t('omp.cmdArgHint')">
-          <el-input v-model="draft.argumentHint" :placeholder="t('omp.cmdArgHintPlaceholder')" />
-        </el-form-item>
-        <el-form-item :label="t('omp.cmdContent')">
-          <el-input v-model="draft.content" type="textarea" :rows="7" :placeholder="t('omp.cmdContentPlaceholder')" />
-        </el-form-item>
-      </el-form>
+    <MyDialog v-model="dialogVisible" :title="t('omp.cmdNew')" size="sm" body-scroll>
+      <MyForm label-position="top">
+        <MyFormItem :label="t('omp.cmdName')" required>
+          <MyInput v-model="draft.name" :placeholder="t('omp.cmdNamePlaceholder')" />
+        </MyFormItem>
+        <MyFormItem :label="t('omp.cmdDesc')" required>
+          <MyInput v-model="draft.description" :placeholder="t('omp.cmdDescPlaceholder')" />
+        </MyFormItem>
+        <MyFormItem :label="t('omp.cmdArgHint')">
+          <MyInput v-model="draft.argumentHint" :placeholder="t('omp.cmdArgHintPlaceholder')" />
+        </MyFormItem>
+        <MyFormItem :label="t('omp.cmdContent')">
+          <MyTextArea v-model="draft.content" :rows="7" :placeholder="t('omp.cmdContentPlaceholder')" />
+        </MyFormItem>
+      </MyForm>
       <template #footer>
-        <el-button @click="dialogVisible = false">{{ t('common.cancel') }}</el-button>
-        <el-button type="primary" @click="confirmSave">{{ t('common.confirm') }}</el-button>
+        <MyButton variant="secondary" @click="dialogVisible = false">{{ t('common.cancel') }}</MyButton>
+        <MyButton variant="primary" @click="confirmSave">{{ t('common.confirm') }}</MyButton>
       </template>
-    </el-dialog>
+    </MyDialog>
   </div>
 </template>

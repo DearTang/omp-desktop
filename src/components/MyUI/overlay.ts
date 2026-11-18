@@ -12,7 +12,7 @@ import type { MessageHandler } from 'element-plus'
 import 'element-plus/es/components/message-box/style/css'
 import 'element-plus/es/components/message/style/css'
 import 'element-plus/es/components/notification/style/css'
-import { resolveOverlayLabels } from './overlay-labels'
+import { resolveOverlayLabels } from 'myui'
 
 export interface ConfirmDialogOptions {
   /** 正文内容 */

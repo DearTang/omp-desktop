@@ -2,9 +2,8 @@ import { describe, expect, it } from 'vitest'
 import { h } from 'vue'
 import { mount, flushPromises } from '@vue/test-utils'
 import ElementPlus from 'element-plus'
-import { MyDialog, MyDrawer, setupMyUII18n } from 'myui'
+import { MyDialog, MyDrawer, setOverlayLabels, setupMyUII18n } from 'myui'
 import { confirmDialog, notify, toast } from '@/components/MyUI/overlay'
-import { setOverlayLabels } from '@/components/MyUI/overlay-labels'
 import { i18n } from '@/languages'
 
 setupMyUII18n(i18n)

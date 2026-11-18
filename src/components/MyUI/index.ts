@@ -2,13 +2,13 @@
  * MyUI 消费入口（v0.16.0 起切换为消费 npm/Gitee 包）。
  *
  * 组件、类型、图标注册表、lib i18n 一律来自 'myui' 包；
- * 本目录仅保留应用本地增强：overlay.ts / overlay-labels.ts（按钮词条由
- * 应用 i18n 注入，包内 overlay 不含该能力），并在此统一再导出，
- * 应用代码继续从 '@/components/MyUI' 导入。
+ * 本目录仅保留应用本地增强：overlay.ts（三态确认 confirmDialogAction 是
+ * 包内 overlay 没有的动作维度），并在此统一再导出，应用代码继续从
+ * '@/components/MyUI' 导入。
  */
 export { confirmDialog, confirmDialogAction, promptDialog, toast, notify } from './overlay'
-export { setOverlayLabels } from './overlay-labels'
-export type { OverlayLabelResolver } from './overlay-labels'
+export { setOverlayLabels, resolveOverlayLabels } from 'myui'
+export type { OverlayLabelResolver } from 'myui'
 export type {
   ConfirmDialogOptions,
   PromptDialogOptions,
@@ -118,6 +118,12 @@ export {
   myuiLibMessages,
   setupMyUII18n,
   useDateShortcuts,
+  // 键盘交互的输入法组合态判据（myui v1.9.5）：Enter/Escape/方向键等命令键
+  // 执行前必须过这道谓词，否则中文候选期按键会被当成命令。
+  isImeKeyEvent,
+  // 分页档位单一真源（myui v1.9.12）：usePagination / useTableQuery / MyDataTable /
+  // MyPagination 四处共用。消费方改档位只覆盖这一处，不再各自硬编码。
+  DEFAULT_PAGE_SIZES,
 } from 'myui'
 
 export type {

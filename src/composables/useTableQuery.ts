@@ -1,5 +1,6 @@
 import { getCurrentScope, onScopeDispose, ref, reactive } from 'vue'
 import type { PagedResponse } from '@/types/http'
+import { DEFAULT_PAGE_SIZES } from '@/components/MyUI'
 
 export interface UseTableQueryOptions {
   filter?: Record<string, unknown>
@@ -30,7 +31,7 @@ export function useTableQuery<T, F extends Record<string, unknown> = Record<stri
   const error = ref<Error | null>(null)
   const page = ref(1)
   const pageSize = ref(initialPageSize)
-  const pageSizes = [20, 50, 100]
+  const pageSizes = DEFAULT_PAGE_SIZES
   const filter = reactive({ ...initialFilter }) as F
   let seq = 0
   let controller: AbortController | null = null
