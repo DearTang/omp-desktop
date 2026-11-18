@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.88.0 - 2026-11-18
+
+### Added
+
+- StepFun 配额新增官方套餐用量接口（`GET /step_plan/v1/usage`）：只要 API Key 就能查订阅 Credit 余量，不再依赖控制台登录抓取；加油包等附加池单独成档
+
+### Changed
+
+- 定时任务管理列表的操作按钮改为横向一行，单个任务项不再占四行
+- 升级 MyUI 到 v1.9.4：移动端壳层顶部安全区适配与 MyNavBar fixed 让位修正
+- ask 弹窗不再把 omp 追加的 `Other (type your own)` 渲染成选项按钮，自定义回答直接是常驻输入框，编号续在真实选项之后
+
 ## 1.87.2 - 2026-11-17
 
 ### Changed
