@@ -1,6 +1,6 @@
 [package]
 name = "ompdesktop"
-version = "1.88.0"
+version = "1.88.1"
 description = "OMP Desktop — oh-my-pi 编码代理桌面客户端（MyUI + Tauri v2）"
 edition = "2021"
 
