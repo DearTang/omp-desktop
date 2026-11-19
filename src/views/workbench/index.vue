@@ -3267,7 +3267,7 @@ onBeforeUnmount(() => {
               >
                 <button
                   type="button"
-                  class="footer-tool-btn optimize-btn accent"
+                  class="footer-tool-btn optimize-btn"
                   :disabled="!welcomeDraft.trim() || creating || extras.optimizing.value || welcomeDraft.trimStart().startsWith('/')"
                   @click="optimizeWelcomeDraft"
                 >
@@ -3287,7 +3287,7 @@ onBeforeUnmount(() => {
 
               <!-- 会话记忆（欢迎页入口）：预选给接下来新建的会话，首个进程就带着它起来 -->
               <MyTooltip :content="t('omp.sessionRulePanelTitle')" placement="top">
-                <button type="button" class="footer-tool-btn welcome-memory-btn" @click="sessionUi.memoriesOpen = true">
+                <button type="button" class="footer-tool-btn welcome-memory-btn" :class="{ accent: pendingRuleCount > 0 }" @click="sessionUi.memoriesOpen = true">
                   <MyIcon name="Collection" />
                   <span v-if="pendingRuleCount > 0" class="welcome-memory-count">{{ pendingRuleCount }}</span>
                 </button>

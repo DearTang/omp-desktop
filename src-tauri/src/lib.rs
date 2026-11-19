@@ -12,6 +12,7 @@ mod context_files;
 mod crash_marker;
 mod evolution;
 mod engine_caps;
+mod file_search;
 mod file_storage;
 mod float;
 mod git;
@@ -35,6 +36,7 @@ mod pet;
 mod plugins;
 mod proxy;
 mod redact;
+mod secret_store;
 mod pty;
 mod quota;
 mod remote;
@@ -350,6 +352,7 @@ pub fn run() {
                 context_files::read_context_backup,
                 context_files::restore_context_backup,
                 context_files::prune_context_backups,
+                file_search::search_project_files,
                 evolution::evolution_status,
                 evolution::evolution_scan,
                 evolution::evolution_set_enabled,
@@ -451,6 +454,9 @@ pub fn run() {
                 quota::quota_script_vars,
                 quota::quota_refresh_all,
                 quota::quota_login_profile,
+                quota::auth_flow::quota_auth_flows,
+                quota::auth_flow::quota_auth_session_status,
+                quota::auth_flow::quota_auth_session_clear,
                 quota::zcode_reset::zcode_reset_status,
                 quota::zcode_reset::zcode_reset_use,
                 quota::zcode_reset::zcode_reset_idempotency_key,

@@ -220,6 +220,35 @@ describe('StepFun 查询模板（step-plan / step-plan-intl）', () => {
   })
 })
 
+describe('登录器预设（newapi-account）的模板切换', () => {
+  it('切走账号密码版必须清掉 authFlow：残留会让 Rust 侧继续走登录器通道', async () => {
+    const source = blankQuotaSource('relay', '中转站')
+    source.enabled = true
+    const wrapper = await mountDialog(source)
+    const vm = wrapper.vm as unknown as { draft: QuotaSource }
+
+    const chip = (label: string): HTMLElement => {
+      const found = [...document.body.querySelectorAll<HTMLElement>('button')].find((button) =>
+        button.textContent?.includes(label),
+      )
+      if (!found) throw new Error(`找不到模板 chip：${label}`)
+      return found
+    }
+
+    chip('账号密码登录').click()
+    await wrapper.vm.$nextTick()
+    expect(vm.draft.preset).toBe('newapi-account')
+    expect(vm.draft.authFlow).toBe('newapi-encrypted')
+
+    // 切回 token 版：authFlow 必须清空，否则 Rust resolve_credential 见
+    // 非空 authFlow 就走账号密码登录，用户手填的 token 被完全绕过
+    chip('New API / one-api 中转站').click()
+    await wrapper.vm.$nextTick()
+    expect(vm.draft.preset).toBe('newapi-balance')
+    expect(vm.draft.authFlow).toBe('')
+  })
+})
+
 describe('自定义脚本的保存确认（安全模型变更的知情同意）', () => {
   it('脚本被改过且没试查询过时，保存要先过执行确认，取消则不发 save', async () => {
     // 对话框是静态 import confirmDialog 的，所以 mock 必须在模块加载前就位：

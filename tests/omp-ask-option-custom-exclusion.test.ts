@@ -8,7 +8,7 @@
  *
  * 当时回退成「单选已选 → 输入框禁用」，但用户点不动输入框、必须先取消选项，表现为
  * 「没法直接填自定义回答」（2026-11-16 用户报）。现在的口径：输入框始终可编辑、
- * 默认展示在「自定义回答」项下，聚焦即放弃已选项；点选项则清空文本。两个方向都
+ * 默认展示在「自定义回答」项下，聚焦即放弃已选项；点选项先确认再清空文本。两个方向都
  * 只留一个答案，omp 的单选校验不会被双答案拒掉。
  */
 import { flushPromises, mount } from '@vue/test-utils'
@@ -68,6 +68,18 @@ function typeInto(selector: string, value: string): void {
   input.dispatchEvent(new Event('input', { bubbles: true }))
 }
 
+/**
+ * ElMessageBox 的开关由 Vue transition 驱动（jsdom 里事件不由定时器推进），
+ * 假时钟无法让它走完——真实延时是仅剩的确定性手段（与 overlay-components
+ * 测试同一模式）。
+ */
+async function settle(ms = 100): Promise<void> {
+  await flushPromises()
+  const { promise, resolve } = Promise.withResolvers<void>()
+  setTimeout(resolve, ms)
+  await promise
+}
+
 /** 点页脚最后一个按钮（ask 末题的「确认」） */
 function clickConfirm(): void {
   const buttons = document.querySelectorAll('.ui-request-actions button')
@@ -76,7 +88,7 @@ function clickConfirm(): void {
 
 describe('ask 选项与自定义回答互斥', () => {
   afterEach(() => {
-    document.querySelectorAll('.el-dialog').forEach((node) => node.remove())
+    document.querySelectorAll('.el-dialog,.el-overlay').forEach((node) => node.remove())
   })
 
   it('自定义输入框默认可用，预选推荐项也不禁用', async () => {
@@ -109,9 +121,11 @@ describe('ask 选项与自定义回答互斥', () => {
     const options = document.querySelectorAll<HTMLElement>('.ask-option--custom')
     expect(options.length).toBe(1)
     expect(document.querySelectorAll('.ask-option')[0]?.getAttribute('aria-pressed')).toBe('false')
-    expect(document.querySelector('.ask-option--custom')?.classList.contains('is-chosen')).toBe(true)
+    expect(document.querySelector('.ask-option--custom')?.classList.contains('is-chosen')).toBe(false)
 
     typeInto('.ask-option--custom input', '用 MySQL')
+    await flushPromises()
+    expect(document.querySelector('.ask-option--custom')?.classList.contains('is-chosen'), '有内容才算选中').toBe(true)
     await flushPromises()
     clickConfirm()
     await flushPromises()
@@ -136,10 +150,14 @@ describe('ask 选项与自定义回答互斥', () => {
     typeInto('.ask-option--custom input', '用 MySQL')
     await flushPromises()
 
-    // 再点 SQLite：互斥规则要求只留一个——选项生效，文本清掉
+    // 再点 SQLite：互斥规则要求只留一个——先确认再清文本，选项生效
     const second = document.querySelectorAll('.ask-option')[1] as HTMLElement
     second.click()
-    await flushPromises()
+    await settle()
+    const box = document.querySelector('.myui-messagebox')
+    expect(box, '已填文本时换选项应弹确认').toBeTruthy()
+    ;[...box!.querySelectorAll<HTMLButtonElement>('.el-message-box__btns button')].at(-1)!.click()
+    await settle()
 
     expect((document.querySelector('.ask-option--custom input') as HTMLInputElement).value, '点选项应清掉已填文本').toBe('')
     expect(document.querySelector('.ask-option--custom')?.classList.contains('is-chosen')).toBe(false)

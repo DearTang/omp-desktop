@@ -86,6 +86,9 @@ function confirm(): void {
     :title="t('omp.abnormalTitle')"
     width="min(600px, calc(100vw - 48px))"
     :dismissable="false"
+    body-scroll
+    body-max-height="46vh"
+    body-class="abnormal-body"
     @update:model-value="open = $event"
   >
     <p class="abnormal-hint">{{ t('omp.abnormalHint') }}</p>
@@ -141,7 +144,22 @@ function confirm(): void {
 </template>
 
 <style scoped lang="scss">
+/* body 由 MyDialog 的 body-class 落上这个类（EP 原生 header/body/footer-class，
+   消费方不必 :deep() 打穿内部类名）。该元素由 MyDialog 渲染并 teleport 到
+   body，祖先链上没有本组件的 scoped 属性，:deep() 也匹配不到，只能 :global。
+   flex column 是列表 flex:1 吃掉剩余高度的前提：block 布局下 flex-grow
+   不生效，列表仍按内容高度排。 */
+:global(.abnormal-body) {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+/* hint 与 toolbar 是定高等宽的说明/操作条，不参与剩余高度分配：
+   body 变成 flex column 后它们默认 flex-shrink:1，极端矮窗口下会被列表
+   挤压变形（文字被压扁、工具条高度塌掉）。显式关掉收缩。 */
 .abnormal-hint {
+  flex-shrink: 0;
   margin: 0 0 $space-2;
   color: var(--text-tertiary);
   font-size: $fs-xs;
@@ -152,6 +170,7 @@ function confirm(): void {
   display: flex;
   align-items: center;
   gap: $space-2;
+  flex-shrink: 0;
   padding-bottom: $space-2;
   border-bottom: 1px solid var(--border-subtle);
 }
@@ -185,11 +204,24 @@ function confirm(): void {
   }
 }
 
-/* 会话可能几十条：列表自身滚动，底部按钮始终可见 */
+/* 会话可能几十条：列表自身滚动，底部按钮始终可见。
+
+   `flex: 1 1 auto` + `min-height: 0` 让列表吃掉 body 里除 hint / toolbar 外的
+   全部剩余高度：条目少时列表不缩成一条，选项区与底部按钮之间不会留空白
+   （用户报「内容和前面的选项中间有很大空白」，根因是 body 被
+   `max-height: calc(100vh - 220px)` 撑到高于内容，而列表只按内容高度排，
+   多出的高度全落在列表与 footer 之间）。`min-height: 0` 是 flex 子项滚动的
+   前提，缺了它列表会被内容顶高、撑破 body 的 max-height。
+
+   行**也**要 flex-grow：剩余高度由各行均分，条目少时不会在最后一行之后
+   留一条空白带（用户报「内容和前面的选项中间有很大空白」）。行内仍是
+   `align-items: flex-start`，文字贴顶不拉稀——变高的只是行的外框。 */
 .abnormal-list {
   display: flex;
   flex-direction: column;
   gap: $space-1;
+  flex: 1 1 auto;
+  min-height: 0;
   max-height: 46vh;
   margin: $space-2 0 0;
   padding: 0;
@@ -202,6 +234,7 @@ function confirm(): void {
   display: flex;
   align-items: flex-start;
   gap: $space-2;
+  flex: 1 1 auto;
   padding: $space-2;
   border: 1px solid var(--border-subtle);
   border-radius: $radius-md;

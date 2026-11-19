@@ -1105,9 +1105,18 @@ function parseAskQuestions(raw: unknown): OmpAskQuestion[] {
 
 function parseUiRequest(record: RawFrame): OmpUiRequest {
   const rawKind = str(record, 'kind', 'method', 'uiKind')
-  const kind = (UI_KINDS as readonly string[]).includes(rawKind)
+  let kind = (UI_KINDS as readonly string[]).includes(rawKind)
     ? (rawKind as OmpUiRequest['kind'])
     : 'unknown'
+  // 带 questions 的帧一律按 ask 归一：omp 的 ask 语义由 questions 数组承载
+  // （协议注释明言 "hosts always offer free text besides options"）。若上游
+  // 以 method:'select' + questions 的组合发来（harness 层转换的形态），
+  // 走 select 分支会用顶层 options 渲染——那里没有 Other 过滤、也没有
+  // 自定义回答卡，正是用户报的「Other 选项仍在、无输入框」的形态
+  // （2026-11-19 定案实验：圆点选项 + 仅取消按钮 = select 分支 footer）。
+  if (kind !== 'ask' && (list(record, 'questions') ?? []).length > 0) {
+    kind = 'ask'
+  }
   const options: OmpUiRequest['options'] = []
   const rawOptions = list(record, 'options') ?? list(record, 'choices')
   for (const raw of rawOptions ?? []) {
@@ -1127,6 +1136,15 @@ function parseUiRequest(record: RawFrame): OmpUiRequest {
     title: str(record, 'title', 'heading') || 'OMP',
     message: str(record, 'message', 'text', 'content', 'body'),
     options,
+    // harness ask 的多选形态（omp 逐题转 select 携带）：不解析这些字段的
+    // 宿主会把多选渲染成「点一项即交卷」——勾选状态与收卷动作全丢。
+    selectionMarker: str(record, 'selectionMarker', 'selection_marker') || undefined,
+    checkedIndices: (list(record, 'checkedIndices') ?? list(record, 'checked_indices'))
+      ?.filter((item): item is number => typeof item === 'number'),
+    markableCount:
+      typeof field(record, 'markableCount') === 'number'
+        ? (field(record, 'markableCount') as number)
+        : undefined,
     url: str(record, 'url', 'link') || undefined,
     // 掩码请求（ctx.ui.input({ secret: true })）：只在 input 上有意义，其它类型忽略
     secret: kind === 'input' && bool(record, 'secret') === true ? true : undefined,
@@ -2240,6 +2258,16 @@ function applyExtensionEventGroup(state: TranscriptState, frame: RawFrame, type:
         state.silentRequests.push({ id: str(frame, 'id', 'requestId'), method })
         break
       }
+      // 调试取证（2026-11-19）：用户报 ask 弹窗仍显示 Other 选项且无自定义回答卡，
+      // 但源码里的过滤与模板确认无误。帧的原始形状（method 与 questions/options
+      // 的有无）是唯一能定案的证据——桌面日志此前完全不记 UI 请求原文。
+      // 只打形状不打内容（题干可能含敏感文本），长度足够定位分支走向。
+      logWarn('session', 'extension_ui_request 帧形状', {
+        method,
+        kindKey: str(frame, 'kind'),
+        questions: (list(frame, 'questions') ?? []).length,
+        options: (list(frame, 'options') ?? list(frame, 'choices') ?? []).length,
+      })
       state.uiRequests.push(parseUiRequest(frame))
       break
     }

@@ -53,6 +53,10 @@ export function blankQuotaSource(providerId: string, providerName: string, baseU
     international: false,
     credential: 'providerKey',
     customCredential: '',
+    // 登录器：空串 = 不用（账号密码换会话那套不启用）
+    authFlow: '',
+    accountUsername: '',
+    accountPassword: '',
     baseUrl: '',
     // 提取脚本：空串 = 用 preset 默认脚本（Rust 生成）
     extractor: '',

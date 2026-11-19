@@ -24,7 +24,7 @@ import QuotaVarsDialog from './QuotaVarsDialog.vue'
 import type { QuotaQueryTrace, QuotaScriptVars, QuotaSnapshot, QuotaSource } from '@/api/omp/types'
 import { metricLabel, metricValueText, snapshotTitle } from '@/utils/quota'
 import { useQuotaStore, quotaDisplayMode } from '@/stores/modules/quota'
-import { accountTokenStatus, openLoginCapture, quotaDefaultScript, quotaLoginProfile, quotaScriptVars } from '@/api/omp/commands'
+import { accountTokenStatus, openLoginCapture, quotaAuthSessionClear, quotaAuthSessionStatus, quotaDefaultScript, quotaLoginProfile, quotaScriptVars } from '@/api/omp/commands'
 import { canInvokeCommands, isTauriRuntime, listenChannel } from '@/api/omp/bridge'
 
 defineOptions({ name: 'QuotaQueryDialog' })
@@ -222,6 +222,7 @@ watch(
   ([open]) => {
     if (open) {
       void refreshTokenStatus()
+      void refreshAuthSession()
       // 默认脚本拉回来就写进草稿（空草稿才算没改过，见 extractorDirty）：
       // 「打开就看到脚本」比「还得再点一次模板」少一步，也是用户看到
       // 「选了模板脚本框还是空」时预期的行为。
@@ -241,6 +242,61 @@ void listenChannel('auth://token-captured', async (payload) => {
   captureUnlisten = off
 })
 
+/* ---------- 登录器（账号密码换会话）：登录态状态 ---------- */
+
+/**
+ * 登录器会话状态。值是 Rust `quota_auth_session_status` 的原始返回：
+ * `unused` / `none` / `expired` / `unknown:<id>` / `valid:<剩余秒数>`。
+ * 空串 = 还没问到（或查询失败）。
+ */
+const authSession = ref('')
+
+/** 登录态的人话（空串 = 不问，交给具体分支渲染） */
+const authSessionText = computed(() => {
+  const raw = authSession.value
+  if (!raw) return ''
+  if (raw === 'unused') return t('omp.quotaAuthUnused')
+  if (raw === 'none') return t('omp.quotaAuthNotLoggedIn')
+  if (raw === 'expired') return t('omp.quotaAuthExpired')
+  if (raw.startsWith('unknown:')) return t('omp.quotaAuthUnknown', { id: raw.slice('unknown:'.length) })
+  if (raw.startsWith('valid:')) {
+    const secs = Number(raw.slice('valid:'.length))
+    if (!Number.isFinite(secs)) return ''
+    const hours = Math.max(1, Math.round(secs / 3600))
+    return t('omp.quotaAuthValid', { hours })
+  }
+  return ''
+})
+
+/** 已登录（含即将过期的 valid）：给「重新登录」按钮用 */
+const authSessionActive = computed(
+  () => authSession.value === 'expired' || authSession.value.startsWith('valid:'),
+)
+
+async function refreshAuthSession(): Promise<void> {
+  if (!isNewApiAccount.value || !canInvokeCommands()) {
+    authSession.value = ''
+    return
+  }
+  try {
+    authSession.value = await quotaAuthSessionStatus(draft.value)
+  } catch {
+    authSession.value = ''
+  }
+}
+
+/** 「重新登录」：清掉缓存会话，下次查询（或立刻点试查询）会重新走一遍登录 */
+async function clearAuthSession(): Promise<void> {
+  if (!canInvokeCommands()) return
+  try {
+    await quotaAuthSessionClear(draft.value)
+    authSession.value = 'none'
+    toast(t('omp.quotaAuthCleared'), { type: 'success' })
+  } catch {
+    toast(t('omp.quotaAuthClearFailed'), { type: 'error' })
+  }
+}
+
 /* ---------- 查询模板（chip 按钮组，选中高亮） ---------- */
 
 /** 预置模板：排序对齐 cc-switch——声明式（自定义类）在前、内置适配器在后。
@@ -250,6 +306,7 @@ void listenChannel('auth://token-captured', async (payload) => {
 const PRESET_OPTIONS = [
   { value: 'generic-http', label: 'omp.quotaPresetGeneric', hint: 'omp.quotaPresetHintGenericHttp' },
   { value: 'newapi-balance', label: 'omp.quotaPresetNewApi', hint: 'omp.quotaPresetHintNewapiBalance' },
+  { value: 'newapi-account', label: 'omp.quotaPresetNewApiAccount', hint: 'omp.quotaPresetHintNewapiAccount' },
   { value: 'zhipu-coding-plan', label: 'omp.quotaPresetZhipu', hint: 'omp.quotaPresetHintZhipuCodingPlan' },
   { value: 'minimax-coding-plan', label: 'omp.quotaPresetMinimax', hint: 'omp.quotaPresetHintMinimaxCodingPlan' },
   { value: 'step-plan', label: 'omp.quotaPresetStep', hint: 'omp.quotaPresetHintStepPlan' },
@@ -263,10 +320,11 @@ const isMinimax = computed(() => draft.value.preset === 'minimax-coding-plan')
 /** StepFun 两个站点 preset（国内 / 国际）：共用同一套适配器逻辑 */
 const isStep = computed(() => draft.value.preset === 'step-plan' || draft.value.preset === 'step-plan-intl')
 const isNewApi = computed(() => draft.value.preset === 'newapi-balance')
+const isNewApiAccount = computed(() => draft.value.preset === 'newapi-account')
 const isGeneric = computed(() => draft.value.preset === 'generic-http')
 /** 声明式模板（generic-http / newapi-balance）：请求在 Rust 侧按 request 拼，
  *  用户可调的是超时；URL 走 baseUrl + 模板占位符，不需要单独填 */
-const isDeclarative = computed(() => isGeneric.value || isNewApi.value)
+const isDeclarative = computed(() => isGeneric.value || isNewApi.value || isNewApiAccount.value)
 /**
  * 脚本顶部是否声明了 `@quota-requests` 多接口块。
  *
@@ -305,6 +363,17 @@ function applyPreset(value: string): void {
   if (value === 'newapi-balance') {
     if (!('userId' in draft.value.extraVars)) draft.value.extraVars.userId = ''
     if (!draft.value.credential) draft.value.credential = 'custom'
+  }
+  // 账号密码版：绑定 RSA 加密登录器，凭据走登录器通道。
+  // credential 置 custom 只是让「沿用 Key」那条 radio 不亮——真正取数走 authFlow。
+  // 切到其它模板时必须清 authFlow：Rust resolve_credential 见非空 authFlow
+  // 就走账号密码登录，残留会让手填 token 的模板被登录器整个绕过。
+  if (value === 'newapi-account') {
+    draft.value.authFlow = 'newapi-encrypted'
+    if (!('userId' in draft.value.extraVars)) draft.value.extraVars.userId = ''
+    draft.value.credential = 'custom'
+  } else {
+    draft.value.authFlow = ''
   }
   // StepFun 双通道：订阅额度走控制台登录态、账户余额走 API Key，
   // 预选 both 省得用户自己发现要切（只在新配置的默认值上生效，不改已有配置）
@@ -527,12 +596,13 @@ onBeforeUnmount(() => {
             </label>
           </div>
           <!-- New API：中转站地址 + 用户 ID（才有 New-Api-User 头） -->
-          <div v-else-if="isNewApi" class="qm-sub">
+          <div v-else-if="isNewApi || isNewApiAccount" class="qm-sub">
             <label class="qd-field">
               <span class="qd-label">{{ t('omp.quotaBaseUrlNewApi') }}</span>
               <el-input v-model="draft.baseUrl" size="small" :placeholder="t('omp.quotaBaseUrlPlaceholder')" />
             </label>
-            <label class="qd-field">
+            <!-- 账号密码版不显示 userId：它由登录器从登录响应自动提取 -->
+            <label v-if="!isNewApiAccount" class="qd-field">
               <span class="qd-label">{{ t('omp.quotaUserId') }}</span>
               <el-input v-model="draft.extraVars.userId" size="small" />
             </label>
@@ -586,6 +656,39 @@ onBeforeUnmount(() => {
             show-password
             :placeholder="t('omp.quotaCredentialPlaceholder')"
           />
+        </section>
+
+        <!-- 账号密码登录：登录器预设固定为 newapi-encrypted，界面上不暴露
+             「选哪个登录器」——它由模板决定，用户只需填账号密码。
+             显示登录态与「重新登录」，是因为自动续期是后台行为，
+             没有状态显示时用户无从判断「到底登上没有」。 -->
+        <section v-if="isNewApiAccount" class="qm-card">
+          <header class="qm-card-head">
+            <span class="qm-card-title">{{ t('omp.quotaAccount') }}</span>
+          </header>
+          <div class="qm-grid">
+            <label class="qd-field">
+              <span class="qd-label">{{ t('omp.quotaAccountUsername') }}</span>
+              <el-input v-model="draft.accountUsername" size="small" :placeholder="t('omp.quotaAccountUsernamePlaceholder')" />
+            </label>
+            <label class="qd-field">
+              <span class="qd-label">{{ t('omp.quotaAccountPassword') }}</span>
+              <el-input
+                v-model="draft.accountPassword"
+                size="small"
+                type="password"
+                show-password
+                :placeholder="t('omp.quotaAccountPasswordPlaceholder')"
+              />
+            </label>
+          </div>
+          <p class="qd-hint">{{ t('omp.quotaAccountHint') }}</p>
+          <div v-if="authSessionText" class="qd-account-token">
+            <span class="qd-token-badge">{{ authSessionText }}</span>
+            <MyButton v-if="authSessionActive" variant="secondary" size="small" @click="clearAuthSession">
+              {{ t('omp.quotaAuthClear') }}
+            </MyButton>
+          </div>
         </section>
 
         <!-- 通用配置：请求超时（声明式模板另有超时，适配器超时固定在 Rust 侧）。

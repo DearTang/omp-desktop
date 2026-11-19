@@ -323,6 +323,8 @@ pub fn spawn(app: tauri::AppHandle) {
     if let Ok(dir) = app.path().app_config_dir() {
         crate::account_tokens::install_tokens_path(dir.join("account-tokens.json"));
         crate::minimax_code_auth::install_store_path(dir.join("minimax-code-auth.json"));
+        // 配额登录器的会话缓存（账号密码换来的 Cookie / token）
+        crate::quota::auth_flow::install_sessions_path(dir.join(crate::quota::auth_flow::SESSIONS_FILE));
         // 账号档案映射：两条通道的凭据桶键都按「供应商 → 档案」解析，
         // 与设置页的登录态探针、悬浮窗的重置查询共用同一份配额配置。
         crate::quota::install_sources_path(dir.join("quota-sources.json"));

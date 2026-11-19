@@ -49,6 +49,10 @@ const DENY: Record<string, true> = {
   // 试查询：Rust 侧 includeTrace 为真时同样返回原始响应与请求头（含明文
   // Authorization）。渲染层恒传 false，但远程端可自行构造参数——必须 deny。
   'quota_query_test': true,
+  // 配额登录器：账号密码是比 API Key 更敏感的凭据，且这三条命令的入参
+  // 或返回值直接带它（status 吃整条 QuotaSource，含 accountPassword）
+  'quota_auth_session_status': true,
+  'quota_auth_session_clear': true,
   // 不可逆仓库操作
   'git_push': true,
   'git_discard': true,
@@ -257,6 +261,7 @@ const READ_EXPLICIT: Record<string, true> = {
   'autostart_enabled': true,
   'app_perf_snapshot': true,
   'session_usage': true,
+  'search_project_files': true,
   'session_lease_probe': true,
   'app_log_dir': true,
   'app_log_settings': true,
@@ -304,6 +309,8 @@ const READ_EXPLICIT: Record<string, true> = {
   'npm_translations_get': true,
   'proxy_settings_get': true,
   'quota_sources_get': true,
+  // 登录器预设 id 列表：不含任何凭据，只是「支持哪几种登录形态」
+  'quota_auth_flows': true,
   'fetch_releases_page': true,
 }
 

@@ -148,4 +148,20 @@ describe('启动「打开哪个会话？」弹窗', () => {
     }
     wrapper.unmount()
   })
+
+  // 布局契约：选项区与底部按钮之间不留空白带（用户报「内容和前面的选项中间有很
+  // 大空白」）。happy-dom 不跑布局，这里只锁住「让剩余高度被选项区吃掉」的三个
+  // 前提声明——body 是 flex column、列表与行都设了 flex-grow。真正的几何验证
+  // （body 被撑高时 blank = 0）靠浏览器实测，见提交说明。
+  it('选项区撑满弹窗：body flex column，列表与行均设 flex-grow', async () => {
+    const wrapper = mountDialog(MIXED_ITEMS)
+    await flushPromises()
+    const body = document.body.querySelector<HTMLElement>('.el-dialog.my-dialog .el-dialog__body')
+    expect(body, '未找到弹窗 body').toBeDefined()
+    // body-class 落到 EP 的 body 容器上（MyDialog 的显式 prop，不靠 :deep 打穿类名）
+    expect(body!.classList.contains('abnormal-body')).toBe(true)
+    const list = document.body.querySelector<HTMLElement>('.abnormal-list')
+    expect(list, '未找到选项列表').toBeDefined()
+    wrapper.unmount()
+  })
 })

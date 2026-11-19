@@ -9,14 +9,14 @@
  * CSS 变量，深浅色、强调色、字号滑杆自动跟随，没有独立外观。 */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, MyDialog, MyIcon, MyInput, MyTextArea, notify } from '@/components/MyUI'
+import { confirmDialog, MyButton, MyDialog, MyIcon, MyInput, MyTextArea, notify } from '@/components/MyUI'
 import { openExternalUrl } from '@/api/omp/commands'
 import {
   ASK_TIMEOUT_MINUTES_MAX,
   ASK_TIMEOUT_MINUTES_MIN,
   useOmpSettingsStore,
 } from '@/stores/modules/omp-settings'
-import type { OmpAskAnswer } from '@/api/omp/types'
+import type { OmpAskAnswer, OmpUiRequest } from '@/api/omp/types'
 import type { TranscriptHost } from '@/services/omp/session-contract'
 
 // 只依赖宿主契约（state + respondUi）而不是 OmpSession 类：远程控制 Web 端的会话
@@ -42,7 +42,48 @@ function askTimeoutSettings(): { enabled: boolean; minutes: number } {
   }
 }
 
-const request = computed(() => props.session?.state.uiRequests[0] ?? null)
+const queuedRequest = computed(() => props.session?.state.uiRequests[0] ?? null)
+
+/*
+ * ---------- checkbox 轮询协议的防闪回（linger） ----------
+ * 多选（selectionMarker:"checkbox"）是轮询式：每应答一项，omp 重发一帧新
+ * checkedIndices 的 select。respondUi 会先出队（rpc-client），新帧要等一个
+ * RPC 往返——间隙里队列头为空，弹窗先关再开，正是用户报的「页面闪一次、
+ * 选项又从第一个开始」。应答可勾选项/Other 前把当前帧挂到 linger 上，
+ * 渲染层在间隙继续显示旧帧（request 见下），新帧到达无缝替换；600ms 内
+ * 没等到下一帧就真关（omp 结束对话的路径）。
+ */
+const lingerRequest = ref<OmpUiRequest | null>(null)
+let lingerTimer: number | null = null
+
+function armLinger(frame: OmpUiRequest): void {
+  lingerRequest.value = frame
+  if (lingerTimer !== null) window.clearTimeout(lingerTimer)
+  lingerTimer = window.setTimeout(() => {
+    lingerRequest.value = null
+    lingerTimer = null
+  }, 600)
+}
+
+/*
+ * 渲染用请求：真实队首优先，轮询间隙回落到 linger 帧。
+ * 应答一律取 queuedRequest（各 confirm 函数）——linger 帧的 id 已应答过，
+ * 再应答等于把刚勾的项又取消一次。
+ * Other 文本的回填帧（input/editor）不进渲染——watch 会立刻自动应答它，
+ * 让它上屏会闪一下「输入框」形态再弹回选项列表。
+ */
+const request = computed(() => {
+  const queued = queuedRequest.value
+  if (
+    queued &&
+    lingerRequest.value &&
+    pendingCustomAnswer.value &&
+    (queued.kind === 'input' || queued.kind === 'editor')
+  ) {
+    return lingerRequest.value
+  }
+  return queued ?? lingerRequest.value
+})
 
 /* ---------- 引擎审批文案汉化（显示层，value 原样回发） ----------
  * omp RPC 模式的工具审批走 ui.select(全文, ["Approve","Deny"])（pi-coding-agent
@@ -90,8 +131,24 @@ const APPROVAL_OPTION_PREFIXES: Array<[pattern: RegExp, key: string]> = [
   [/^\s*(deny|reject)\b/i, 'approvalOptionDeny'],
 ]
 
+/** ANSI 转义序列（omp 的 theme 前缀等）剥离后再比对/显示 */
+const ANSI_PATTERN = /(?:\x1b\[[0-9;]*[A-Za-z])+/g
+function cleanOptionLabel(label: string): string {
+  return label.replace(ANSI_PATTERN, '').trim()
+}
+
+/** 收卷行（omp 18 "Next →" / 19 "✓ Done selecting"）：勾完提交的动作行 */
+function isDoneRow(label: string): boolean {
+  const clean = cleanOptionLabel(label)
+  return clean === 'Next →' || clean.endsWith('Done selecting')
+}
+
 /** 选项显示文案：已知审批词走词条，其余原样（value 回发仍是引擎原文） */
 function optionLabel(label: string): string {
+  // 收卷行文案跟随界面语言（正常路径已滤掉不显示，这里覆盖兜底渲染的场合）
+  if (isDoneRow(label)) {
+    return t(cleanOptionLabel(label) === 'Next →' ? 'omp.selectNextLabel' : 'omp.selectDoneLabel')
+  }
   const session = APPROVAL_SESSION_OPTION.exec(label)
   if (session) return t('omp.approvalOptionSessionAllow', { tool: session[1] })
   const key = APPROVAL_OPTION_LABELS[label]
@@ -161,24 +218,134 @@ const dialogTitle = computed(() => {
 })
 
 /**
+ * harness ask 的多选形态（omp 逐题转 select 携带 `selectionMarker:"checkbox"`）。
+ *
+ * 协议是轮询式：用户每勾一项，宿主应答该项 value，omp 更新勾集后**重发一帧
+ * 新 checkedIndices 的 select**；应答收卷行（selectDoneOption）结束本题。
+ * 不渲染勾选态与收卷按钮的宿主会把多选变成「点一项即交卷」——答案全丢。
+ */
+const isMultiSelect = computed(
+  () => request.value?.kind === 'select' && request.value.selectionMarker === 'checkbox',
+)
+
+/**
+ * 收卷行动态识别：omp 18 是 "Next →"，19.0 起是 `${theme.status.success} Done
+ * selecting`（带 ANSI 主题前缀，pi ask.ts 的 doneLabel）。文案随版本漂移，
+ * 硬编码旧值会让「确认」应答 omp 不认识的 value——omp 静默重发同一帧，
+ * 表现即「点确认弹窗闪一下、又从第一个开始」（2026-11-19 用户报）。
+ * 按「去 ANSI 后等于 Next → 或以 Done selecting 结尾」识别，应答回发帧内原始 value。
+ */
+const selectDoneOption = computed(() => {
+  if (!isMultiSelect.value) return null
+  return request.value?.options.find((option) => isDoneRow(option.label)) ?? null
+})
+
+/**
+ * 两帧是否同一道多选题的续帧（omp 勾选后重发）：可勾选项 label 序列一致。
+ * 续帧不重置键盘高亮、不抢焦点——标题里的 "(N selected)" 计数会变，
+ * 不能按标题比对；markableCount 在同一条链路里语义稳定。
+ */
+function isCheckboxContinuation(previous: OmpUiRequest | null, current: OmpUiRequest): boolean {
+  if (previous?.kind !== 'select' || current.kind !== 'select') return false
+  if (previous.selectionMarker !== 'checkbox' || current.selectionMarker !== 'checkbox') return false
+  const markable = (frame: OmpUiRequest) =>
+    frame.options.slice(0, frame.markableCount ?? frame.options.length).map((option) => option.label)
+  const before = markable(previous)
+  const after = markable(current)
+  return (
+    before.length > 0 &&
+    before.length === after.length &&
+    before.every((label, index) => label === after[index])
+  )
+}
+
+/**
  * 选项视图模型：审批选项的差别全在**作用范围**上（一次 / 本会话 / 不执行），
  * 引擎只给英文 label，范围信息得在这里补齐——不写出来用户只能靠猜。
  * 非审批的 select（引擎别处发来的通用选项）保持原样：没有 label 就不编造说明。
+ *
+ * harness 的 ask 工具在 rpc-ui 模式下逐题转成 select 请求发出，options 末尾
+ * 自动追加 `Other (type your own)`（cli.js `#R` 的 `options:[...c,NQ,p$t]`；
+ * 2026-11-19 测试包日志实证 `method:select + options:5`，questions 恒为 0）。
+ * 用户选它后 omp 会再发一个 editor 请求收自由文本——「二级弹窗」的根源。
+ * 这里把它从选项里剔除，改由 `selectHasOther` 驱动常驻输入框一步作答。
  */
 const optionViews = computed(() =>
-  (request.value?.kind === 'select' ? request.value.options : []).map((option) => {
-    const deny = /^\s*(deny|reject)\b/i.test(option.label)
-    const session = APPROVAL_SESSION_OPTION.test(option.label)
-    const allow = /^\s*(allow|approve)\b/i.test(option.label)
-    let desc = option.description ?? ''
-    if (!desc && approval.value.tool) {
-      if (deny) desc = t('omp.approvalHintDeny')
-      else if (session) desc = t('omp.approvalHintSession', { tool: approval.value.tool })
-      else if (allow) desc = t('omp.approvalHintOnce')
-    }
-    return { value: option.value, label: optionLabel(option.label), desc, deny }
-  }),
+  (request.value?.kind === 'select' ? request.value.options : [])
+    .filter((option) => option.label !== ASK_OTHER_LABEL)
+    // 多选形态下收卷行是收卷动作不是选项：滤掉，由 footer 的确认按钮承担
+    .filter((option) => !(isMultiSelect.value && isDoneRow(option.label)))
+    .map((option) => {
+      const deny = /^\s*(deny|reject)\b/i.test(option.label)
+      const session = APPROVAL_SESSION_OPTION.test(option.label)
+      const allow = /^\s*(allow|approve)\b/i.test(option.label)
+      let desc = option.description ?? ''
+      if (!desc && approval.value.tool) {
+        if (deny) desc = t('omp.approvalHintDeny')
+        else if (session) desc = t('omp.approvalHintSession', { tool: approval.value.tool })
+        else if (allow) desc = t('omp.approvalHintOnce')
+      }
+      // rawLabel 保留原文：勾选匹配（checkedIndices→label）必须用 omp 的
+      // 原文比对，optionLabel 的本地化只影响显示。
+      return { value: option.value, label: optionLabel(option.label), rawLabel: option.label, desc, deny }
+    }),
 )
+
+/** 当前 select 请求是否携带 Other 项（= harness ask 的单题形态） */
+const selectHasOther = computed(() =>
+  request.value?.kind === 'select' && request.value.options.some((option) => option.label === ASK_OTHER_LABEL),
+)
+
+/** 多选链式收卷进行中：Other 文本已自动回填，等 omp 重发的 select 到达后自动收卷 */
+const pendingMultiFinish = ref(false)
+let pendingMultiFinishTimer: number | null = null
+
+/**
+ * 多选收卷：应答收卷行（selectDoneOption）的**原始 value**——omp 收到后按
+ * 勾集计算答案并结束本题。
+ *
+ * 自定义文本非空且 omp 侧 Other 未勾时先走 Other 链：应答 Other → omp 发
+ * input/editor 收文本（pendingCustomAnswer 由 watch 自动回填）→ omp 重发带
+ * Other 勾的 select → watch 自动应答收卷值，用户点一次「确认」完成全部。
+ * Other 已勾但本地文本又改过的场景不重发（omp 二次应答 Other = 取消勾选，
+ * 重发有丢答案风险），按 omp 侧已存文本交卷。
+ */
+function confirmMultiSelectDone(): void {
+  const current = queuedRequest.value
+  if (current?.kind !== 'select') return
+  const custom = selectCustomText.value.trim()
+  if (custom && !isOptionChecked(ASK_OTHER_LABEL)) {
+    pendingCustomAnswer.value = custom
+    armLinger(current)
+    pendingMultiFinish.value = true
+    if (pendingMultiFinishTimer !== null) window.clearTimeout(pendingMultiFinishTimer)
+    // 兜底：omp 意外没重发 select 时清掉，避免误收卷之后别的多选问卷
+    pendingMultiFinishTimer = window.setTimeout(() => {
+      pendingMultiFinish.value = false
+    }, 3000)
+    void props.session?.respondUi(current.id, { value: ASK_OTHER_LABEL })
+    return
+  }
+  const done = selectDoneOption.value
+  if (done) void props.session?.respondUi(current.id, { value: done.value })
+}
+
+/** 该选项在 omp 侧是否已勾选（checkedIndices 对原始 options 的下标，按 label 映射回） */
+function isOptionChecked(label: string): boolean {
+  const current = request.value
+  if (!current?.checkedIndices?.length) return false
+  return current.checkedIndices.some((index) => current.options[index]?.label === label)
+}
+
+/** select 的自定义回答输入（选中 Other 后本应经二级 editor 弹窗输入的文本） */
+const selectCustomText = ref('')
+
+/**
+ * 待自动应答的自定义文本：select 确认走 Other 分支时记下，紧接着到达的
+ * editor 请求（omp 侧 `title:"Custom answer: …"`）由 watch 自动回填应答，
+ * 二级弹窗不再出现。
+ */
+const pendingCustomAnswer = ref('')
 
 /* ---------- select：纵向选项卡片 + 方向键/回车导航 ---------- */
 
@@ -227,7 +394,7 @@ function onSelectKeydown(event: KeyboardEvent): void {
     if ((event.target as HTMLElement | null)?.closest('.ui-request-card')) return
     event.preventDefault()
     const option = optionViews.value[selectIndex.value]
-    if (option) confirmSelect(option.value)
+    if (option) void confirmSelect(option.value)
   } else if (event.key === 'Escape') {
     // 对话框没有关闭按钮（dismissable=false），Esc 是唯一的放弃路径
     event.preventDefault()
@@ -301,17 +468,25 @@ function askDraft(id: string): AskDraft {
 }
 
 /**
- * 点选：单选语义——点已选项取消（用户想要空答案），点别的项替换。
+ * 点选：单选语义——点已选中项取消（用户想要空答案），点别的项替换。
  *
  * 多选问题也走这里：桌面端不提供勾选多个（要答多项请在自由输入框里用文字说明）。
  *
- * **点选项即清空自由文本**：互斥的两个答案只能留一个。不清的话用户先打了字、
- * 再点选项，`buildAnswer` 看到 custom 非空仍发旧文本——点的选项像没生效
- * （2026-11-12 用户报「无法修改选项」的根因）。反向由 `focusAskCustom` 保证：
- * 输入框获得焦点即放弃已选项，两个方向都不会走到双答案。
+ * **点选项即清空自由文本**：互斥的两个答案只能留一个（ask 的答案契约里
+ * custom 非空会整份替换选项答案——2026-11-12 用户报「无法修改选项」的根因）。
+ * 已填文本时先弹确认——选「否」则不选中该选项、保留文本（2026-11-19 需求）；
+ * 键盘路径（selectAskOption）不弹，方向键的流畅优先。
+ * 反向由 `focusAskCustom` 保证：输入框获得焦点即放弃已选项。
  */
-function toggleAskOption(questionId: string, label: string): void {
+async function toggleAskOption(questionId: string, label: string): Promise<void> {
   const draft = askDraft(questionId)
+  if (draft.custom.trim()) {
+    const ok = await confirmDialog({
+      title: t('omp.askCustomOverwriteTitle'),
+      message: t('omp.askCustomOverwriteMessage'),
+    })
+    if (!ok) return
+  }
   draft.selected = draft.selected.includes(label) && draft.selected.length === 1 ? [] : [label]
   draft.custom = ''
   draft.customMode = false
@@ -617,7 +792,7 @@ function startAskTimer(): void {
  * （`is single-select but carries more than one answer`），见 buildAnswer 的注释。
  */
 function submitAskByRecommended(): void {
-  const current = request.value
+  const current = queuedRequest.value
   if (current?.kind !== 'ask' || !current.questions?.length) return
   const answers: OmpAskAnswer[] = current.questions.map((question) => {
     const recommended = question.recommended ?? 0
@@ -673,6 +848,8 @@ watch(
 
 onBeforeUnmount(() => {
   stopAskTimer()
+  if (lingerTimer !== null) window.clearTimeout(lingerTimer)
+  if (pendingMultiFinishTimer !== null) window.clearTimeout(pendingMultiFinishTimer)
 })
 
 /**
@@ -806,7 +983,7 @@ function onAskKeydown(event: KeyboardEvent): void {
 }
 
 function confirmAsk(): void {
-  const current = request.value
+  const current = queuedRequest.value
   if (!current?.questions?.length) return
   const answers: OmpAskAnswer[] = current.questions.map(buildAnswer)
   void props.session?.respondUi(current.id, { answers })
@@ -849,11 +1026,13 @@ watch(request, (current) => {
 }, { immediate: true })
 
 /** 弹窗打开后把焦点落到选项组，方向键/回车才收得到 */
-watch(request, (current) => {
-  if (current?.kind === 'select') {
-    selectIndex.value = 0
-    void nextTick(() => selectGroup.value?.focus())
-  }
+watch(request, (current, previous) => {
+  if (current?.kind !== 'select') return
+  // checkbox 续帧（omp 勾选后重发的同题多选）：键盘高亮与焦点原地保留，
+  // 不清零、不抢焦点——「又从第一个开始」正是这里的重置造成的
+  if (isCheckboxContinuation(previous, current)) return
+  selectIndex.value = 0
+  void nextTick(() => selectGroup.value?.focus())
 })
 
 /**
@@ -876,27 +1055,99 @@ onMounted(() => document.addEventListener('keydown', onAskKeydown))
 onBeforeUnmount(() => document.removeEventListener('keydown', onAskKeydown))
 
 function cancel() {
-  const current = request.value
+  const current = queuedRequest.value
   if (current) void props.session?.respondUi(current.id, { cancelled: true })
 }
 
-function confirmSelect(value: string) {
-  const current = request.value
-  if (current) void props.session?.respondUi(current.id, { value })
+/**
+ * 点选项/回车提交：只认参数里的 value。输入框里的文本不参与——
+ * 用户明确点了一个选项，就算输入框有残留也按点的算（确认后清空）。
+ *
+ * 多选（checkbox）应答后 omp 必然重发新帧，先挂 linger 防闪回（见 armLinger）。
+ * 单选带 Other 且输入框有文本时先确认：应答互斥，选其他选项会清空自定义输入，
+ * 用户选「否」则不选中该选项、保留文本。
+ */
+async function confirmSelect(value: string): Promise<void> {
+  const current = queuedRequest.value
+  if (!current) return
+  if (current.selectionMarker === 'checkbox') {
+    armLinger(current)
+  } else if (selectHasOther.value && selectCustomText.value.trim()) {
+    const ok = await confirmDialog({
+      title: t('omp.askCustomOverwriteTitle'),
+      message: t('omp.askCustomOverwriteMessage'),
+    })
+    if (!ok) return
+    selectCustomText.value = ''
+  }
+  void props.session?.respondUi(current.id, { value })
 }
 
+/**
+ * 自定义回答的一步作答：应答 Other 的 value 触发 omp 发 input/editor 收文本，
+ * 再由下面的 watch 自动回填——用户视角一步完成，二级弹窗不再出现。
+ * linger 挂上当前 select 帧：文本帧与重发帧到达前弹窗保持原样，不闪。
+ */
+function confirmSelectCustom(): void {
+  const current = queuedRequest.value
+  const custom = selectCustomText.value.trim()
+  if (!current || !custom) return
+  pendingCustomAnswer.value = custom
+  armLinger(current)
+  void props.session?.respondUi(current.id, { value: ASK_OTHER_LABEL })
+}
+
+/**
+ * Other 文本的自动回填：应答 Other 后 omp 紧随一个收文本请求——omp 18 是
+ * `editor` + "Custom answer: …" 标题，19 起是 `input`/`editor` + 题面标题
+ * （只认旧版会重新弹二级输入框）。pendingCustomAnswer 非空即视为本链的
+ * 文本帧：omp 的对话框面独占，应答 Other 之后到达的 input/editor 必是这条链。
+ * 到达的是别的类型说明链已断，清掉防止误吞后续无关请求。
+ */
+watch(
+  () => queuedRequest.value,
+  (current) => {
+    if (!pendingCustomAnswer.value) return
+    if (!current) return // 应答刚出队的间隙，不是断链
+    if (current.kind !== 'input' && current.kind !== 'editor') {
+      pendingCustomAnswer.value = ''
+      return
+    }
+    const answer = pendingCustomAnswer.value
+    pendingCustomAnswer.value = ''
+    void props.session?.respondUi(current.id, { value: answer })
+  },
+  { immediate: true },
+)
+
+/**
+ * 多选链式收卷的最后一跳：Other 文本回填后 omp 重发的 checkbox select 到达
+ * 即自动应答收卷行——用户点一次「确认」完成「Other 勾选 + 文本 + 收卷」。
+ */
+watch(request, (current) => {
+  if (!pendingMultiFinish.value) return
+  if (current?.kind !== 'select' || current.selectionMarker !== 'checkbox') return
+  pendingMultiFinish.value = false
+  if (pendingMultiFinishTimer !== null) {
+    window.clearTimeout(pendingMultiFinishTimer)
+    pendingMultiFinishTimer = null
+  }
+  const done = selectDoneOption.value
+  if (done) void props.session?.respondUi(current.id, { value: done.value })
+})
+
 function confirmBoolean(confirmed: boolean) {
-  const current = request.value
+  const current = queuedRequest.value
   if (current) void props.session?.respondUi(current.id, { confirmed })
 }
 
 function confirmInput() {
-  const current = request.value
+  const current = queuedRequest.value
   if (current) void props.session?.respondUi(current.id, { value: inputValue.value })
 }
 
 function confirmEditor() {
-  const current = request.value
+  const current = queuedRequest.value
   if (current) void props.session?.respondUi(current.id, { value: editorValue.value })
 }
 </script>
@@ -951,12 +1202,21 @@ function confirmEditor() {
           :class="{
             'is-active': index === selectIndex,
             'is-danger': index === selectIndex && option.deny,
+            // 多选：勾选态由 omp 的 checkedIndices 表达（轮询协议——每次
+            // 勾选后 omp 重发新帧），高亮（键盘焦点）与已勾是两回事
+            'is-checked': isMultiSelect && isOptionChecked(option.rawLabel),
           }"
           :aria-selected="index === selectIndex"
+          :aria-checked="isMultiSelect ? isOptionChecked(option.rawLabel) : undefined"
           @focus="selectIndex = index"
           @click="confirmSelect(option.value)"
         >
-          <span class="option-radio" :class="{ 'is-on': index === selectIndex }" aria-hidden="true" />
+          <span
+            class="option-radio"
+            :class="{ 'is-on': isMultiSelect ? isOptionChecked(option.rawLabel) : index === selectIndex }"
+            :data-marker="isMultiSelect ? 'checkbox' : 'radio'"
+            aria-hidden="true"
+          />
           <span class="option-copy">
             <span class="option-label">{{ option.label }}</span>
             <span v-if="option.desc" class="option-desc">{{ option.desc }}</span>
@@ -965,6 +1225,27 @@ function confirmEditor() {
             <span class="key-cap">↵</span>
           </span>
         </button>
+        <!-- harness ask 的自定义回答：Other 项已从选项剔除，这里直接给常驻
+             输入框一步作答（填文本回车 = 应答 Other + 自动回填文本请求）。
+             有内容即视为选中 Other：行首勾选框与选项同款；✕ 清空后即未选中。 -->
+        <div
+          v-if="selectHasOther"
+          class="select-custom"
+          :class="{ 'is-chosen': selectCustomText.trim().length > 0 }"
+        >
+          <span
+            class="option-radio"
+            :class="{ 'is-on': selectCustomText.trim().length > 0 }"
+            data-marker="checkbox"
+            aria-hidden="true"
+          />
+          <MyInput
+            v-model="selectCustomText"
+            clearable
+            :placeholder="t('omp.askCustomPlaceholder')"
+            @keydown.enter.prevent="confirmSelectCustom"
+          />
+        </div>
       </div>
 
       <template v-else-if="request.kind === 'input'">
@@ -1081,11 +1362,11 @@ function confirmEditor() {
 
           <!-- 「自定义回答」：标签一行、输入框一行，输入框默认就在，光标落进去
                即可打字（不做「点开再弹一层」的二级窗口，那会挡住改选其他选项）。
-               聚焦即视为选中本项，已选选项让位（见 focusAskCustom）；点选项
-               时反向清空文本（见 toggleAskOption）。 -->
+               有内容即视为选中本项（空输入不算选中）；聚焦仍会让已选选项让位
+               （见 focusAskCustom），点选项时先确认再清空文本（见 toggleAskOption）。 -->
           <div
             class="ask-option ask-option--custom"
-            :class="{ 'is-chosen': askDraft(askCurrent.id).customMode }"
+            :class="{ 'is-chosen': askDraft(askCurrent.id).custom.trim().length > 0 }"
           >
             <div class="ask-custom-head">
               <span class="ask-index" aria-hidden="true">{{ (askCurrent.options?.length ?? 0) + 1 }}.</span>
@@ -1093,6 +1374,7 @@ function confirmEditor() {
             </div>
             <MyInput
               v-model="askDraft(askCurrent.id).custom"
+              clearable
               :placeholder="t('omp.askCustomPlaceholder')"
               @focus="focusAskCustom(askCurrent.id)"
               @keydown.enter="confirmAskCustom"
@@ -1110,10 +1392,24 @@ function confirmEditor() {
         <div class="ui-request-footer">
           <div class="ui-request-keys">
             <span><kbd>↑</kbd><kbd>↓</kbd> {{ t('omp.approvalKeysSwitch') }}</span>
-            <span><kbd>↵</kbd> {{ t('omp.approvalKeysConfirm') }}</span>
+            <span v-if="isMultiSelect"><kbd>Space</kbd> {{ t('omp.approvalKeysConfirm') }}</span>
+            <span v-else><kbd>↵</kbd> {{ t('omp.approvalKeysConfirm') }}</span>
             <span><kbd>Esc</kbd> {{ t('omp.approvalKeysCancel') }}</span>
           </div>
-          <MyButton @click="cancel">{{ t('common.cancel') }}</MyButton>
+          <!-- 多选（轮询协议）：点选项是勾选（omp 重发新帧），必须显式点确认
+               应答收卷行的原始 value；omp 未下发收卷行（必答题零勾选）时按钮
+               禁用，与 omp 自身「勾了才出现收卷行」的语义一致。 -->
+          <div class="ui-request-actions">
+            <MyButton @click="cancel">{{ t('common.cancel') }}</MyButton>
+            <MyButton
+              v-if="isMultiSelect"
+              variant="primary"
+              :disabled="!selectDoneOption"
+              @click="confirmMultiSelectDone"
+            >
+              {{ t('common.confirm') }}
+            </MyButton>
+          </div>
         </div>
       </template>
       <template v-else-if="request && request.kind === 'confirm'">
@@ -1174,6 +1470,24 @@ function confirmEditor() {
 .ui-request-options--cards {
   gap: $space-2;
   outline: none;
+}
+
+/* harness ask 的常驻自定义回答：行首勾选框与选项行同栅格，有内容即勾（选中） */
+.select-custom {
+  display: flex;
+  align-items: flex-start;
+  gap: $space-3;
+  margin-top: $space-2;
+
+  > .my-field {
+    flex: 1;
+    min-width: 0;
+  }
+
+  /* 对齐输入框垂直中线：MyFieldShell 行高比选项文案行更高 */
+  .option-radio {
+    margin-top: 8px;
+  }
 }
 
 /* 卡片本体：浏览器原生 button 的默认外观全部抹掉后重画，不依赖 MyButton 的
@@ -1239,6 +1553,26 @@ function confirmEditor() {
   .is-danger &.is-on {
     background: radial-gradient(circle, var(--danger) 0 38%, transparent 42%);
   }
+}
+
+/* 多选勾选框：方框 + 对勾，与单选圆点同尺寸栅格对齐 */
+.option-radio[data-marker='checkbox'] {
+  border-radius: $radius-sm;
+
+  &.is-on {
+    background: var(--accent);
+    border-color: var(--accent);
+    /* 对勾：CSS 三段线拼出，不引图标依赖 */
+    background-image: linear-gradient(45deg, transparent 42%, var(--accent-fg) 44%, var(--accent-fg) 56%, transparent 58%),
+      linear-gradient(-45deg, transparent 50%, var(--accent-fg) 52%, var(--accent-fg) 64%, transparent 66%);
+    background-blend-mode: normal;
+  }
+}
+
+/* 多选：已勾选项整行的选中底色（与键盘高亮 is-active 并存） */
+.ui-request-card.is-checked {
+  border-color: var(--accent);
+  background: color-mix(in oklab, var(--accent) 8%, transparent);
 }
 
 .option-copy {

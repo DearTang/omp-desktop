@@ -54,6 +54,8 @@ import { hasLiveWork } from '@/services/omp/session-registry'
 import AppImageViewer from '@/components/AppImageViewer.vue'
 import SlashCommandMenu from './SlashCommandMenu.vue'
 import ComposerTextarea from './ComposerTextarea.vue'
+import FileMentionMenu from './FileMentionMenu.vue'
+import { fileMentionListboxId, fileMentionOptionId, useFileMentions } from './use-file-mentions'
 import QueueEditDialog from './QueueEditDialog.vue'
 import ModelPicker from './ModelPicker.vue'
 import ComposerMore from './ComposerMore.vue'
@@ -740,6 +742,32 @@ watch(caretAfterAccept, (position) => {
   void nextTick(() => inputRef.value?.setCaret(position))
 })
 
+/* ---------- @ 文件引用补全（use-file-mentions；行为对齐 slash 补全） ---------- */
+
+const sessionCwd = computed(() => props.session?.cwd ?? '')
+const {
+  matches: fileMentionMatches,
+  index: fileMentionIndex,
+  visible: fileMentionVisible,
+  accept: acceptFileMention,
+  handleKeydown: handleFileMentionKeydown,
+  caretAfterAccept: fileMentionCaret,
+} = useFileMentions(draft, sessionCwd, cursorPos)
+
+// 「/@命令」这类输入两个 token 都能命中：slash 优先，@ 菜单让位（keydown 亦按此顺序）
+const fileMentionActive = computed(() => fileMentionVisible.value && !slashVisible.value)
+
+watch(fileMentionCaret, (position) => {
+  if (position === null) return
+  fileMentionCaret.value = null
+  void nextTick(() => inputRef.value?.setCaret(position))
+})
+
+const fileMentionListbox = fileMentionListboxId('composer-file-mentions')
+const fileMentionActiveOptionId = computed(() =>
+  fileMentionActive.value ? fileMentionOptionId(fileMentionListbox, fileMentionIndex.value) : undefined,
+)
+
 /** 同步 textarea 光标：keyup/click/select 都会改变它，input 按键不足以覆盖鼠标移动 */
 function syncCursor(event: Event): void {
   const target = event.target as HTMLTextAreaElement | null
@@ -1266,6 +1294,8 @@ function onKeydown(event: KeyboardEvent) {
   if (isImeKeyEvent(event)) return
   // 补全菜单打开时，方向键/Tab/Enter/Esc 归菜单，避免直接发送未补全的命令
   if (handleSlashKeydown(event)) return
+  // @ 文件引用菜单同权消费键盘；两个菜单经 fileMentionActive 互斥，不会双开
+  if (handleFileMentionKeydown(event)) return
 
   // prompt 历史：Ctrl+↑ 开选择器，↑/↓ 逐条召回。
   // 必须在斜杠菜单判断之后——菜单打开时方向键归菜单，否则在补全途中会被历史抢走。
@@ -1682,6 +1712,16 @@ defineExpose({
       @hover="slashIndex = $event"
     />
 
+    <FileMentionMenu
+      v-if="fileMentionActive"
+      :hits="fileMentionMatches"
+      :active-index="fileMentionIndex"
+      :id="fileMentionListbox"
+      :ceiling="menuCeiling"
+      @accept="acceptFileMention"
+      @hover="fileMentionIndex = $event"
+    />
+
     <!-- 输入面：iOS 浮层语言的内嵌玻璃槽（见 .composer-input）。
          槽是 div 而不是给 textarea 加背景——autosize 会把行内 min-height 写在
          textarea 上，直接改它会在长高时把背景一起撑出圆角外。 -->
@@ -1691,9 +1731,9 @@ defineExpose({
         v-model="draft"
         role="combobox"
         aria-autocomplete="list"
-        :aria-expanded="slashVisible"
-        :aria-controls="slashListboxId"
-        :aria-activedescendant="slashActiveOptionId"
+        :aria-expanded="slashVisible || fileMentionActive"
+        :aria-controls="fileMentionActive ? fileMentionListbox : slashListboxId"
+        :aria-activedescendant="fileMentionActiveOptionId ?? slashActiveOptionId"
         :aria-label="t('omp.inputPlaceholder')"
         :autosize="{ minRows: 3, maxRows: 14 }"
         :placeholder="t('omp.inputPlaceholder')"
@@ -1768,7 +1808,7 @@ defineExpose({
 
         <!-- 会话规则：紧挨优化提示词。挂载条数角标（0 条不显示） -->
         <MyTooltip :content="t('omp.sessionRulePanelTitle')" placement="top">
-          <button type="button" class="tool-btn rule-btn" @click="emit('open-memories')">
+          <button type="button" class="tool-btn rule-btn" :class="{ 'is-active': attachedRuleCount > 0 }" @click="emit('open-memories')">
             <MyIcon name="Collection" />
             <span v-if="attachedRuleCount > 0" class="rule-btn-count">{{ attachedRuleCount }}</span>
           </button>
@@ -2350,6 +2390,11 @@ defineExpose({
 .rule-btn {
   flex-shrink: 0;
   gap: 2px;
+}
+
+/* 挂载了规则时点亮（同 goal-btn.is-active）：灰 → 主题色，跟随外观设置 */
+.tool-btn.rule-btn.is-active {
+  color: var(--accent);
 }
 
 .rule-btn-count {

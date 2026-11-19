@@ -13,6 +13,8 @@
 //!   需要独立 Key 时填自定义凭据，只落应用私有配置目录，不进 localStorage。
 
 mod adapters;
+pub mod auth_flow;
+mod auth_presets;
 mod extract;
 mod script;
 mod scripts;
@@ -255,6 +257,22 @@ pub struct QuotaSource {
     /// providerKey（沿用 models.yml 的 apiKey） | custom
     pub credential: String,
     pub custom_credential: String,
+    /// **登录器预设 id**（`auth_presets::all()` 之一）：账号密码怎么换成可用会话。
+    ///
+    /// 空串 = 不用登录器（沿用 `providerKey` / `custom` / `accountToken` 三条老通道）。
+    /// 非空时 `account_username` / `account_password` 必填，会话由
+    /// `auth_flow::ensure_session` 自动登录、缓存、临近过期自动重登，
+    /// 查询返 401 也会强制重登重试一次。
+    ///
+    /// 可选：旧版配置文件没有这个字段，`#[serde(default)]` 让老配置读得进来。
+    #[serde(default)]
+    pub auth_flow: String,
+    /// 登录器用的账号（明文，与应用私有目录里的其它凭据同权限）
+    #[serde(default)]
+    pub account_username: String,
+    /// 登录器用的密码（明文，同上）
+    #[serde(default)]
+    pub account_password: String,
     pub base_url: String,
     /// **提取脚本**（JS 源码）：把供应商响应提取成统一 metric。
     ///
@@ -471,20 +489,33 @@ pub fn account_profile_for_provider_installed(provider_id: &str) -> String {
 
 /* ---------- 模板变量 ---------- */
 
-/// `{{apiKey}} / {{baseUrl}} / {{providerId}}` + `extraVars` 里任意 `{{name}}` 的替换。
+/// `{{apiKey}} / {{baseUrl}} / {{providerId}}` + `extraVars` 与登录器变量的替换。
 /// baseUrl 去掉尾斜杠：url 模板里通常直接拼 `/api/...`，留着尾斜杠会出 `//api`。
 ///
 /// `{{token}}` 与 `{{apiKey}}` 同值（凭据在 `resolve_credential` 里已按
-/// providerKey / custom / accountToken 三种模式取好），单独给一个名字是让
+/// providerKey / custom / accountToken / 登录器四种模式取好），单独给一个名字是让
 /// 「登录态接口」与「Key 接口」在脚本声明块里能写出差别：前者写
 /// `Authorization: Bearer {{token}}`，后者写 `X-Api-Key: {{apiKey}}`，
 /// 两处读同一份凭据但语义自分。
-fn render_template(text: &str, source: &QuotaSource, credential: &str) -> String {
+///
+/// `login_vars`（登录器算出的 `{{userId}}` 等）由调用方**一次算好**传进来：
+/// 它要读会话缓存文件，而本函数在轮询里每个请求都要跑几遍（声明块里每个
+/// 头一次），每次都读盘会把 30 秒一轮的轮询拖成几十次文件 IO。
+/// 优先级低于 extraVars：用户显式填的同名变量应该赢过自动值。
+fn render_template(
+    text: &str,
+    source: &QuotaSource,
+    credential: &str,
+    login_vars: &BTreeMap<String, String>,
+) -> String {
     let mut out = text
         .replace("{{apiKey}}", credential)
         .replace("{{token}}", credential)
         .replace("{{baseUrl}}", source.base_url.trim().trim_end_matches('/'))
         .replace("{{providerId}}", source.provider_id.trim());
+    for (name, value) in login_vars {
+        out = out.replace(&format!("{{{{{name}}}}}"), value);
+    }
     for (name, value) in &source.extra_vars {
         out = out.replace(&format!("{{{{{name}}}}}"), value);
     }
@@ -603,16 +634,17 @@ async fn run_declarative(
     spec: &HttpRequestSpec,
     credential: &str,
     script: &str,
+    login_vars: &BTreeMap<String, String>,
 ) -> Result<(QuotaSnapshot, Value), String> {
     let declared = parse_declared_requests(script)?;
     if declared.is_empty() {
-        return run_single_declarative(source, spec, credential).await;
+        return run_single_declarative(source, spec, credential, login_vars).await;
     }
     // 并发发全部请求。逐个 await 会让第二个接口的耗时叠在第一个上，
     // 而这两个请求之间没有依赖（这正是要拆成多接口的原因）。
     let mut handles = Vec::with_capacity(declared.len());
     for request in &declared {
-        handles.push(fetch_one(source, request, credential));
+        handles.push(fetch_one(source, request, credential, login_vars));
     }
     let results = futures_util::future::join_all(handles).await;
 
@@ -651,6 +683,7 @@ async fn run_single_declarative(
     source: &QuotaSource,
     spec: &HttpRequestSpec,
     credential: &str,
+    login_vars: &BTreeMap<String, String>,
 ) -> Result<(QuotaSnapshot, Value), String> {
     // 凭据不许进 URL：模板里写了就报错，不静默渲染
     for placeholder in ["{{apiKey}}", "{{token}}"] {
@@ -676,6 +709,7 @@ async fn run_single_declarative(
             timeout_sec: spec.timeout_sec,
         },
         credential,
+        login_vars,
     )
     .await?;
 
@@ -700,14 +734,18 @@ async fn run_single_declarative(
     Ok((snapshot, root))
 }
 
-/// 发一个请求并解析成 JSON。URL / 头 / 体都过模板渲染（`{{baseUrl}}` 等）。
+/// 请求拼装前的静态校验（URL + header）。**纯函数，不碰网络**——单测直接测它。
 ///
-/// 拆成独立函数是多接口的前提：`run_declarative` 里的每个 declared request
-/// 都要走同一条拼装链路，写两遍必然漂移（老代码就是这样，单请求版与
-/// `fetch_one` 现在是同一份）。
-async fn fetch_one(source: &QuotaSource, request: &DeclaredRequest, credential: &str) -> Result<Value, String> {
-    // 凭据不许进 URL：模板里写了就报错，不静默渲染。
-    // 报错带上接口名：多接口时只说「查询地址里不能放」不知道是在配哪一个。
+/// 存在的原因：reqwest 在 `client.request()` / `.header()` 失败时只报一句
+/// "builder error"（`Kind::Builder` 的 Display 不含 source），既不说哪非法也
+/// 不给原串。最常见的成因是 Base URL 没填——渲染出来是 `/api/user/self`
+/// 这种相对路径，而 `url.trim().is_empty()` 抓不到它，用户看到的就是
+/// 「配额请求失败：builder error」，无从下手。
+fn validate_request(
+    source: &QuotaSource,
+    request: &DeclaredRequest,
+    login_vars: &BTreeMap<String, String>,
+) -> Result<(), String> {
     let where_ = if request.name.trim().is_empty() {
         String::new()
     } else {
@@ -724,6 +762,52 @@ async fn fetch_one(source: &QuotaSource, request: &DeclaredRequest, credential: 
     if url.trim().is_empty() {
         return Err(format!("{where_}未配置查询地址"));
     }
+    let parsed = reqwest::Url::parse(&url).map_err(|error| {
+        format!(
+            "{where_}查询地址不是合法的 URL：{url}（{error}）。Base URL 需填完整地址，如 https://relay.example.com"
+        )
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "{where_}查询地址只支持 http/https，当前是 {}：{url}",
+            parsed.scheme()
+        ));
+    }
+    for (name, value) in &request.headers {
+        if reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err() {
+            return Err(format!("{where_}请求头名不合法：{name}"));
+        }
+        // header 值渲染后才校验：模板变量（如 {{token}}）可能带进非法字符。
+        // 脱敏后再进文案：值里可能是凭据。
+        let rendered = render_template(value, source, "", login_vars);
+        if reqwest::header::HeaderValue::from_str(&rendered).is_err() {
+            return Err(format!(
+                "{where_}请求头 {name} 的值含非法字符（控制字符或非 ASCII）：{}",
+                crate::redact::scrub(&rendered)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 发一个请求并解析成 JSON。URL / 头 / 体都过模板渲染（`{{baseUrl}}` 等）。
+///
+/// 拆成独立函数是多接口的前提：`run_declarative` 里的每个 declared request
+/// 都要走同一条拼装链路，写两遍必然漂移（老代码就是这样，单请求版与
+/// `fetch_one` 现在是同一份）。
+async fn fetch_one(
+    source: &QuotaSource,
+    request: &DeclaredRequest,
+    credential: &str,
+    login_vars: &BTreeMap<String, String>,
+) -> Result<Value, String> {
+    validate_request(source, request, login_vars)?;
+    let where_ = if request.name.trim().is_empty() {
+        String::new()
+    } else {
+        format!("接口「{}」的", request.name.trim())
+    };
+    let url = render_url_template(&request.url, source);
     let method = match request.method.trim().to_ascii_uppercase().as_str() {
         "" | "GET" => reqwest::Method::GET,
         "POST" => reqwest::Method::POST,
@@ -746,11 +830,12 @@ async fn fetch_one(source: &QuotaSource, request: &DeclaredRequest, credential: 
             _ => {}
         }
     }
+    // 校验已在 validate_request 做过，这里只管拼装
     for (name, value) in &request.headers {
-        builder = builder.header(name, render_template(value, source, credential));
+        builder = builder.header(name.as_str(), render_template(value, source, credential, login_vars));
     }
     if !request.body.trim().is_empty() {
-        builder = builder.body(render_template(&request.body, source, credential));
+        builder = builder.body(render_template(&request.body, source, credential, login_vars));
     }
 
     let response = builder
@@ -765,6 +850,14 @@ async fn fetch_one(source: &QuotaSource, request: &DeclaredRequest, credential: 
         .await
         .map_err(|error| format!("配额响应读取失败：{error}"))?;
     if !status.is_success() {
+        // 401/403 带上响应体：中转站把「会话失效」写在 body 的 message 里
+        // （如 "Unauthorized, not logged in"），只有状态码时上层分不清
+        // 「该重登」与「这个接口就是不给访问」，自动重登也就无从触发。
+        // 截断到 200 字符：错误串一路显示到悬浮面板，整页 HTML 会刷屏。
+        if matches!(status.as_u16(), 401 | 403) {
+            let snippet: String = text.chars().take(200).collect();
+            return Err(format!("配额接口返回 HTTP {status}：{}", crate::redact::scrub(&snippet)));
+        }
         return Err(format!("配额接口返回 HTTP {status}"));
     }
     serde_json::from_str(&text).map_err(|error| format!("配额响应不是合法 JSON：{error}"))
@@ -860,7 +953,10 @@ async fn query_traced_inner(
     app: Option<&tauri::AppHandle>,
     with_preview: bool,
 ) -> Result<QuotaQueryTrace, String> {
-    let credential = resolve_credential(source, app);
+    let credential = resolve_credential(source, app).await;
+    // 登录器算出的变量（如 New API 的 userId）一次算好，整条查询链路复用——
+    // 它读会话缓存文件，每个请求头都算一遍会把轮询拖成几十次 IO
+    let login_vars = auth_flow_extra_vars(source);
     // 账号级资源（券 / 积分 / 订阅额度）按**账号档案**取登录态：
     // 同一家第二个账号有自己的档案，两个供应商不再共用一把会话。
     let profile = account_profile_of(source);
@@ -884,18 +980,7 @@ async fn query_traced_inner(
     // 且那个字段现在只是 preset 的派生缓存（设置页 `applyPreset` 已同步），
     // 唯一真相源是 preset。适配器内部按需反推即可。
     let step_site = adapters::is_step_preset(&source.preset).then(|| adapters::step_international(&source.preset));
-    let (mut snapshot, raw) = match source.preset.as_str() {
-        adapters::PRESET_ZHIPU => adapters::query_zhipu(source, &credential).await?,
-        adapters::PRESET_MINIMAX => adapters::query_minimax(source, &credential, &profile, app).await?,
-        // 国内 / 国际两站走同一个适配器，站点由 preset 反推（见上）
-        p if adapters::is_step_preset(p) => {
-            step::query_step(source, &credential, &profile, app, step_site.unwrap_or(false)).await?
-        }
-        _ => {
-            let spec = adapters::resolve_request(source);
-            run_declarative(source, &spec, &credential, &script).await?
-        }
-    };
+    let (mut snapshot, raw) = run_query_with_reauth(source, app, &credential, &script, &login_vars, &profile, step_site).await?;
     let mut logs = Vec::new();
     let mut script_error = None;
     if !script.trim().is_empty() {
@@ -931,11 +1016,92 @@ async fn query_traced_inner(
         logs,
         script_error,
         requests: if with_preview {
-            preview_requests(source, &credential)
+            preview_requests(source, &credential, &login_vars)
         } else {
             Vec::new()
         },
     })
+}
+
+/// 按 preset 分派执行一次查询（无重试）。
+async fn run_query_once(
+    source: &QuotaSource,
+    app: Option<&tauri::AppHandle>,
+    credential: &str,
+    script: &str,
+    login_vars: &BTreeMap<String, String>,
+    profile: &str,
+    step_site: Option<bool>,
+) -> Result<(QuotaSnapshot, Value), String> {
+    match source.preset.as_str() {
+        adapters::PRESET_ZHIPU => adapters::query_zhipu(source, credential).await,
+        adapters::PRESET_MINIMAX => adapters::query_minimax(source, credential, profile, app).await,
+        // 国内 / 国际两站走同一个适配器，站点由 preset 反推
+        p if adapters::is_step_preset(p) => {
+            step::query_step(source, credential, profile, app, step_site.unwrap_or(false)).await
+        }
+        _ => {
+            let spec = adapters::resolve_request(source);
+            run_declarative(source, &spec, credential, script, login_vars).await
+        }
+    }
+}
+
+/// 登录态失效（401）时强制重登并重试一次。
+///
+/// **只对登录器源生效**：`providerKey` / `custom` / `accountToken` 三条老通道
+/// 没有「重新登录」的能力（静态凭据过期只能用户自己换），重试只会白打一次接口。
+///
+/// 重试前清掉会话缓存：不清理的话 `ensure_session(force=true)` 仍会重登，
+/// 但缓存里那把失效会话会让「查询前检查」这一步误判成还能用。
+async fn run_query_with_reauth(
+    source: &QuotaSource,
+    app: Option<&tauri::AppHandle>,
+    credential: &str,
+    script: &str,
+    login_vars: &BTreeMap<String, String>,
+    profile: &str,
+    step_site: Option<bool>,
+) -> Result<(QuotaSnapshot, Value), String> {
+    let result = run_query_once(source, app, credential, script, login_vars, profile, step_site).await;
+    let uses_auth_flow = !source.auth_flow.trim().is_empty();
+    let unauthorized = matches!(&result, Err(error) if is_unauthorized(error));
+    if !uses_auth_flow || !unauthorized {
+        return result;
+    }
+    log::info!("[配额登录器] {} 会话失效，强制重登后重试", source.provider_id);
+    auth_flow::clear_session(profile);
+    let renewed = match auth_flow_session(source, app, true).await {
+        Ok(value) => value,
+        Err(error) => {
+            // 重登也失败：报重登的原因，别把「密码错了」说成「查询失败」
+            return Err(format!("登录态已失效且重新登录失败：{error}"));
+        }
+    };
+    // 重登后 extra vars 可能变（换了账号），一并刷新
+    let renewed_vars = auth_flow_extra_vars(source);
+    match run_query_once(source, app, &renewed, script, &renewed_vars, profile, step_site).await {
+        Ok(value) => Ok(value),
+        Err(error) => Err(format!("登录态已失效，重新登录后仍查询失败：{error}")),
+    }
+}
+
+/// 这条错误是不是「登录态失效」。
+///
+/// 判据是 HTTP 401 / 403 + 响应体里带 unauthorized / not logged in 一类字样。
+/// 只看状态码不够：部分中转站把会话失效写成 400 + `{"success":false,
+/// "message":"未登录"}`，而 401 也可能是「这个接口就是要登录但你没配凭据」——
+/// 后者重登也没用（没有账号密码可登），所以必须两条同时满足。
+fn is_unauthorized(error: &str) -> bool {
+    let lower = error.to_lowercase();
+    let status_hit = lower.contains("http 401") || lower.contains("http 403");
+    let body_hit = lower.contains("unauthorized")
+        || lower.contains("not logged in")
+        || lower.contains("未登录")
+        || lower.contains("登录态")
+        || lower.contains("token is expired")
+        || lower.contains("session");
+    status_hit && body_hit
 }
 
 /// 渲染出这条源实际会发的请求（不发送）。
@@ -943,7 +1109,11 @@ async fn query_traced_inner(
 /// 只对声明式模板有意义：内置适配器（智谱 / MiniMax / StepFun）的请求在各自
 /// 适配器里按站点拼，与脚本无关，给一条空列表而不是编一个「大概是这样」的
 /// 地址——猜出来的预览比没有更误导。
-fn preview_requests(source: &QuotaSource, credential: &str) -> Vec<RequestPreview> {
+fn preview_requests(
+    source: &QuotaSource,
+    credential: &str,
+    login_vars: &BTreeMap<String, String>,
+) -> Vec<RequestPreview> {
     let script = if source.extractor.trim().is_empty() {
         scripts::default_script(&source.preset, source).unwrap_or_default()
     } else {
@@ -991,7 +1161,7 @@ fn preview_requests(source: &QuotaSource, credential: &str) -> Vec<RequestPrevie
             }
             let mut headers = BTreeMap::new();
             for (name, value) in &request.headers {
-                headers.insert(name.clone(), render_template(value, source, credential));
+                headers.insert(name.clone(), render_template(value, source, credential, login_vars));
             }
             // 与 fetch_one 一致：显式写了 Authorization 就不另注入
             let explicit_auth = headers
@@ -1017,14 +1187,24 @@ fn preview_requests(source: &QuotaSource, credential: &str) -> Vec<RequestPrevie
                 },
                 url: render_url_template(&request.url, source),
                 headers,
-                body: render_template(&request.body, source, credential),
+                body: render_template(&request.body, source, credential, login_vars),
                 error,
             }
         })
         .collect()
 }
 
-fn resolve_credential(source: &QuotaSource, app: Option<&tauri::AppHandle>) -> String {
+/// 凭据取值：登录器会话优先，其次三条老通道（登录抓取 token / provider Key / 自定义）。
+///
+/// 登录器会话由 [`auth_flow::ensure_session`] 异步取得，所以本函数是 async 的——
+/// 调用方在 `query_traced_inner` 里 await 一次，之后整条查询链路都用这一个值。
+async fn resolve_credential(source: &QuotaSource, app: Option<&tauri::AppHandle>) -> String {
+    // 登录器：账号密码换会话。失败时给空串，由下游报「登录态失效」类错误
+    // （不在这里 escalate：凭据取不到与查询失败是两件事，混在一起会让
+    //  「密码错了」与「网络不通」共用一句文案）
+    if !source.auth_flow.trim().is_empty() {
+        return auth_flow_session(source, app, false).await.unwrap_or_default();
+    }
     if source.credential == "accountToken" {
         // 登录抓取的官网 token：按**账号档案**从应用私有目录取
         // （同一家第二个账号各有各的档案，不能都读同一个键）
@@ -1043,6 +1223,60 @@ fn resolve_credential(source: &QuotaSource, app: Option<&tauri::AppHandle>) -> S
     } else {
         source.custom_credential.trim().to_string()
     }
+}
+
+/// 取登录器会话，并把它注入用的**完整形态**返回（`Cookie` 值或 Bearer token）。
+///
+/// 查询脚本里写 `{{token}}` 时拿到的是这个值，所以 `session_inject` 决定它的形状：
+/// `Cookie` → `session=xxx`，`Bearer` → 裸 token，`Header` → 裸值（头名由脚本写）。
+///
+/// `force` = 无视过期强制重登（查询返 401 后的兜底路径）。
+async fn auth_flow_session(
+    source: &QuotaSource,
+    _app: Option<&tauri::AppHandle>,
+    force: bool,
+) -> Result<String, String> {
+    use auth_flow::{SessionInject, SessionSource};
+    let preset = source.auth_flow.trim();
+    let flow = auth_presets::flow(preset)
+        .ok_or_else(|| format!("未知登录器预设：{preset}"))?;
+    if source.account_username.trim().is_empty() || source.account_password.trim().is_empty() {
+        return Err("未填写账号或密码".into());
+    }
+    let profile = account_profile_of(source);
+    let session = auth_flow::ensure_session(
+        &flow,
+        &profile,
+        source.account_username.trim(),
+        source.account_password.trim(),
+        &source.base_url,
+        force,
+    )
+    .await?;
+    // 注入形态由预设决定，与登录器强绑定（New API 要 Cookie、Bearer 站点要 token）
+    let value = match (flow.session_source, flow.session_inject) {
+        (SessionSource::SetCookie, SessionInject::Cookie) => {
+            format!("{}={}", flow.inject_name.trim(), session.value)
+        }
+        (SessionSource::SetCookie, SessionInject::Header) => session.value.clone(),
+        (SessionSource::BodyPath, SessionInject::Bearer) => session.value.clone(),
+        (SessionSource::BodyPath, SessionInject::Header) => session.value.clone(),
+        _ => session.value.clone(),
+    };
+    Ok(value)
+}
+
+/// 登录器带出来的额外变量（如 `userId`）并入模板变量表。
+///
+/// 与 `extra_vars` 分开：这里是**登录时算出来**的，用户改不了也不该改
+/// （New API 的 `New-Api-User` 填错就是 401）。
+fn auth_flow_extra_vars(source: &QuotaSource) -> BTreeMap<String, String> {
+    if source.auth_flow.trim().is_empty() {
+        return BTreeMap::new();
+    }
+    auth_flow::load_session(&account_profile_of(source))
+        .map(|session| session.extra_vars)
+        .unwrap_or_default()
 }
 
 
@@ -1131,6 +1365,12 @@ fn load_sources(app: &tauri::AppHandle) -> Result<Vec<QuotaSource>, String> {
     if migrate_legacy_scripts(&mut sources) {
         save_sources(app, &sources)?;
     }
+    // 敏感字段（DPAPI）：解密读入 + 明文密码转密文迁移。
+    // 解密失败的（换机器/重装后 master key 不在）置空待重填——留着密文
+    // 会让每次启动都报一遍同样的警告，且用户无从下手。
+    if decrypt_source_passwords(&mut sources) {
+        save_sources(app, &sources)?;
+    }
     Ok(sources)
 }
 
@@ -1151,6 +1391,43 @@ fn migrate_step_presets(sources: &mut [QuotaSource]) -> bool {
         }
     }
     changed
+}
+
+/// 敏感字段（DPAPI）读入迁移：解密 `accountPassword`，失败的置空。
+///
+/// 返回 true = 需要落盘，两种情况：
+/// 1. 解密失败置空了密码（磁盘上留旧密文只会让下次启动再报一遍警告）；
+/// 2. 磁盘上还是**明文**密码（加密功能上线前的旧配置）——本函数只标记，
+///    加密由 `save_sources` 落盘时统一做，这里不改值，避免「明文改明文」
+///    的假迁移。
+///
+/// 用户名不加密：它不是秘密（登录页上明文显示），加密只增加排障成本。
+fn decrypt_source_passwords(sources: &mut [QuotaSource]) -> bool {
+    let mut needs_save = false;
+    for source in sources.iter_mut() {
+        if source.account_password.is_empty() {
+            continue;
+        }
+        if crate::secret_store::is_protected(&source.account_password) {
+            match crate::secret_store::unprotect(&source.account_password) {
+                Ok(plain) => source.account_password = plain,
+                Err(error) => {
+                    log::warn!(
+                        "配额源 {} 的密码解密失败，已置空待重填：{error}",
+                        source.provider_id
+                    );
+                    source.account_password = String::new();
+                    needs_save = true;
+                }
+            }
+        } else if crate::secret_store::supports_encryption() {
+            // 明文（旧配置）：读入直通，标记落盘——save 侧会把它转成密文形态。
+            // 不支持加密的平台（非 Windows）不标记：明文转明文，
+            // 每次启动都白写一遍盘还会刷新 mtime。
+            needs_save = true;
+        }
+    }
+    needs_save
 }
 
 /// 老 `request`（字段映射）→ `extractor`（提取脚本）。
@@ -1195,6 +1472,9 @@ fn legacy_zhipu_source() -> QuotaSource {
         international: false,
         credential: "custom".into(),
         custom_credential: String::new(),
+        auth_flow: String::new(),
+        account_username: String::new(),
+        account_password: String::new(),
         account_profile: "zcode".into(),
         base_url: String::new(),
         extractor: String::new(),
@@ -1232,6 +1512,12 @@ fn save_sources(app: &tauri::AppHandle, sources: &[QuotaSource]) -> Result<(), S
     // 落盘前补齐账号档案：新加的源还没有档案绑定，
     // 而档案决定它读哪把会话（不补就是 provider id 与内置档案两种语义混用）。
     let mut sources = sources.to_vec();
+    // 敏感字段（DPAPI）加密落盘：内存态是明文（load 侧已解密），写盘前
+    // 统一转密文。protect 幂等（已是密文形态的原样通过），读-改-写路径
+    // 反复调用不会二次加密。
+    for source in &mut sources {
+        source.account_password = crate::secret_store::protect(&source.account_password);
+    }
     assign_account_profiles(&mut sources);
     let path = sources_path(app)?;
     if let Some(parent) = path.parent() {
@@ -1287,7 +1573,7 @@ pub async fn quota_script_vars(
     preset: String,
     source: QuotaSource,
 ) -> Result<QuotaScriptVars, String> {
-    let credential = resolve_credential(&source, Some(&app));
+    let credential = resolve_credential(&source, Some(&app)).await;
     let mut vars = vec![
         ScriptVar {
             name: "baseUrl".into(),
@@ -1306,12 +1592,16 @@ pub async fn quota_script_vars(
     ];
     // 凭据没取到时要说明原因，否则用户只看到一个空值，不知道是没配还是没登录
     let credential_note = if credential.trim().is_empty() {
-        match source.credential.as_str() {
-            "accountToken" => "尚未捕获登录 token：点「登录 token」旁的抓取按钮登录一次",
-            "custom" => "自定义凭据还是空的",
-            _ => "该供应商在模型配置里没有 API Key",
+        if !source.auth_flow.trim().is_empty() {
+            "登录器未能取得会话：检查账号密码是否填写正确、Base URL 是否可达".to_string()
+        } else {
+            match source.credential.as_str() {
+                "accountToken" => "尚未捕获登录 token：点「登录 token」旁的抓取按钮登录一次",
+                "custom" => "自定义凭据还是空的",
+                _ => "该供应商在模型配置里没有 API Key",
+            }
+            .to_string()
         }
-        .to_string()
     } else {
         String::new()
     };
@@ -1322,6 +1612,17 @@ pub async fn quota_script_vars(
             origin: "credential".into(),
             secret: true,
             note: credential_note.clone(),
+        });
+    }
+    // 登录器算出来的变量（如 New API 的 userId）单独一组：用户改不了也不该改，
+    // 与 extraVars 分开才能在弹窗里说明「这是登录时自动提取的」
+    for (name, value) in auth_flow_extra_vars(&source) {
+        vars.push(ScriptVar {
+            name,
+            value,
+            origin: "login".into(),
+            secret: false,
+            note: "登录时自动提取".into(),
         });
     }
     for (name, value) in &source.extra_vars {
@@ -1338,7 +1639,7 @@ pub async fn quota_script_vars(
     let _ = preset;
     Ok(QuotaScriptVars {
         vars,
-        requests: preview_requests(&source, &credential),
+        requests: preview_requests(&source, &credential, &auth_flow_extra_vars(&source)),
         custom_script: !source.extractor.trim().is_empty(),
     })
 }
@@ -1482,6 +1783,48 @@ mod tests {
         }
     }
 
+    /* ---------- 敏感字段（DPAPI）读入迁移 ---------- */
+
+    /// 明文密码（旧配置）读入：值不动，但要标记落盘（save 侧转密文）。
+    /// Windows 上才标记——不支持加密的平台明文转明文是白写盘。
+    #[test]
+    fn plain_password_flags_a_save_to_migrate() {
+        let mut sources = vec![QuotaSource {
+            account_password: "plain-secret".into(),
+            ..Default::default()
+        }];
+        let needs_save = decrypt_source_passwords(&mut sources);
+        assert_eq!(
+            needs_save,
+            crate::secret_store::supports_encryption(),
+            "明文密码在支持加密的平台上必须触发落盘迁移"
+        );
+        assert_eq!(sources[0].account_password, "plain-secret", "读入不改变值");
+    }
+
+    /// 密文密码读入：解密回明文，不再标记落盘（磁盘形态已正确）。
+    #[test]
+    fn protected_password_decrypts_without_extra_save() {
+        let stored = crate::secret_store::protect("plain-secret");
+        if crate::secret_store::supports_encryption() {
+            let mut sources = vec![QuotaSource {
+                account_password: stored,
+                ..Default::default()
+            }];
+            assert!(!decrypt_source_passwords(&mut sources), "密文不该再触发落盘");
+            assert_eq!(sources[0].account_password, "plain-secret");
+        }
+    }
+
+    /// 空 / 无密码的源零开销：不标记、不动值。
+    #[test]
+    fn absent_password_is_a_no_op() {
+        let mut sources = vec![QuotaSource::default()];
+        assert!(!decrypt_source_passwords(&mut sources));
+        assert_eq!(sources[0].account_password, "");
+    }
+
+
     #[test]
     fn source_defaults_disable_itself() {
         // serde default 出来的空配置必须是「关的」：读取侧拿不到字段时不能默认开查询
@@ -1573,12 +1916,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            render_template("{{baseUrl}}/api/x?id={{providerId}}", &source, "K"),
+            render_template("{{baseUrl}}/api/x?id={{providerId}}", &source, "K", &Default::default()),
             "https://example.com/api/x?id=my-provider"
         );
-        assert_eq!(render_template("Bearer {{apiKey}}", &source, "K"), "Bearer K");
+        assert_eq!(render_template("Bearer {{apiKey}}", &source, "K", &Default::default()), "Bearer K");
         source.extra_vars.insert("userId".into(), "42".into());
-        assert_eq!(render_template("u={{userId}}", &source, "K"), "u=42");
+        assert_eq!(render_template("u={{userId}}", &source, "K", &Default::default()), "u=42");
     }
 
     #[test]
@@ -1899,9 +2242,9 @@ function extract(response) { return { metrics: [] } }
     #[test]
     fn token_placeholder_renders_same_credential() {
         let source = QuotaSource::default();
-        let header = render_template("Authorization: Bearer {{token}}", &source, "sk-secret");
+        let header = render_template("Authorization: Bearer {{token}}", &source, "sk-secret", &Default::default());
         assert_eq!(header, "Authorization: Bearer sk-secret");
-        let key = render_template("X-Api-Key: {{apiKey}}", &source, "sk-secret");
+        let key = render_template("X-Api-Key: {{apiKey}}", &source, "sk-secret", &Default::default());
         assert_eq!(key, "X-Api-Key: sk-secret");
     }
 
@@ -1915,7 +2258,7 @@ function extract(response) { return { metrics: [] } }
                 url: format!("https://x.test/api?key={placeholder}"),
                 ..Default::default()
             };
-            let error = fetch_one(&source, &request, "sk-secret")
+            let error = fetch_one(&source, &request, "sk-secret", &Default::default())
                 .await
                 .expect_err("凭据进 URL 必须被拒");
             assert!(error.contains("接口「balance」"), "要带上是哪个接口：{error}");
@@ -1932,7 +2275,7 @@ function extract(response) { return { metrics: [] } }
             url: "  ".into(),
             ..Default::default()
         };
-        let error = fetch_one(&source, &empty, "k").await.expect_err("空 URL");
+        let error = fetch_one(&source, &empty, "k", &Default::default()).await.expect_err("空 URL");
         assert!(error.contains("未配置查询地址"), "{error}");
 
         let bad = DeclaredRequest {
@@ -1941,7 +2284,7 @@ function extract(response) { return { metrics: [] } }
             method: "DELETE".into(),
             ..Default::default()
         };
-        let error = fetch_one(&source, &bad, "k").await.expect_err("坏方法");
+        let error = fetch_one(&source, &bad, "k", &Default::default()).await.expect_err("坏方法");
         assert!(error.contains("DELETE"), "{error}");
     }
 
@@ -2016,7 +2359,7 @@ function extract(response) { return { metrics: [] } }
 // {"name":"usage","method":"POST","url":"{{baseUrl}}/api/usage","body":"{\"k\":\"{{userId}}\"}"}
 "#
         .to_string();
-        let previews = preview_requests(&source, "sk-secret");
+        let previews = preview_requests(&source, "sk-secret", &Default::default());
         assert_eq!(previews.len(), 2);
         // baseUrl 尾斜杠要去掉：留着会出现 //api
         assert_eq!(previews[0].url, "https://relay.example.com/api/self");
@@ -2038,7 +2381,7 @@ function extract(response) { return { metrics: [] } }
 // {"name":"bad","url":"https://x/api?key={{apiKey}}"}
 "#
         .to_string();
-        let previews = preview_requests(&source, "sk-secret");
+        let previews = preview_requests(&source, "sk-secret", &Default::default());
         assert_eq!(previews.len(), 1);
         assert!(previews[0].error.contains("不能放"), "{}", previews[0].error);
     }
@@ -2057,7 +2400,7 @@ function extract(response) { return { metrics: [] } }
             },
             ..Default::default()
         };
-        let previews = preview_requests(&source, "sk-secret");
+        let previews = preview_requests(&source, "sk-secret", &Default::default());
         assert_eq!(previews.len(), 1);
         assert!(previews[0].name.is_empty(), "单请求没有声明名");
         assert_eq!(previews[0].url, "https://relay.example.com/api/self");
@@ -2071,7 +2414,7 @@ function extract(response) { return { metrics: [] } }
             base_url: "https://relay.example.com".into(),
             ..Default::default()
         };
-        let previews = preview_requests(&source, "sk-secret");
+        let previews = preview_requests(&source, "sk-secret", &Default::default());
         assert_eq!(previews.len(), 2, "默认脚本声明了 balance 与 usage");
         assert_eq!(previews[0].name, "balance");
     }
@@ -2084,7 +2427,7 @@ function extract(response) { return { metrics: [] } }
             ..Default::default()
         };
         source.extractor = "// @quota-requests\n// {not json}\n".to_string();
-        let previews = preview_requests(&source, "");
+        let previews = preview_requests(&source, "", &Default::default());
         assert_eq!(previews.len(), 1);
         assert!(previews[0].error.contains("JSON"), "{}", previews[0].error);
     }
@@ -2095,9 +2438,10 @@ function extract(response) { return { metrics: [] } }
         let base = spawn_router().await;
         let source = QuotaSource::default();
         let requests = declared_two(&format!("{base}/a"), &format!("{base}/b"));
+        let vars = BTreeMap::new();
         let mut handles = Vec::new();
         for request in &requests {
-            handles.push(fetch_one(&source, request, ""));
+            handles.push(fetch_one(&source, request, "", &vars));
         }
         let results = futures_util::future::join_all(handles).await;
 
@@ -2117,9 +2461,10 @@ function extract(response) { return { metrics: [] } }
         let base = spawn_router().await;
         let source = QuotaSource::default();
         let requests = declared_two(&format!("{base}/a"), &format!("{base}/missing"));
+        let vars = BTreeMap::new();
         let mut handles = Vec::new();
         for request in &requests {
-            handles.push(fetch_one(&source, request, ""));
+            handles.push(fetch_one(&source, request, "", &vars));
         }
         let results = futures_util::future::join_all(handles).await;
 
@@ -2169,7 +2514,7 @@ function extract(response) { return { metrics: [] } }
                 .collect(),
             ..Default::default()
         };
-        fetch_one(&source, &request, "sk-secret").await.expect("应成功");
+        fetch_one(&source, &request, "sk-secret", &Default::default()).await.expect("应成功");
         let seen = rx.await.expect("服务端应收到请求");
         // 头名由 reqwest 归一成小写，凭据值必须原样出现在头里
         assert!(
@@ -2320,5 +2665,94 @@ function extract(response) { return { metrics: [] } }
         // 两份都要真能跑
         crate::quota::script::run_extractor(&cn, &serde_json::json!({})).expect("国内站脚本应能跑");
         crate::quota::script::run_extractor(&intl, &serde_json::json!({})).expect("国际站脚本应能跑");
+    }
+
+    /// **本次修复的回归**：Base URL 没填时，渲染出的 `/api/user/self` 是相对路径，
+    /// reqwest 只会报一句 "builder error"（根因被 Display 吞掉），用户无从下手。
+    /// 这里锁住「提前校验、报错带原串与 Base URL 提示」。
+    #[test]
+    fn validate_request_explains_a_missing_base_url_instead_of_builder_error() {
+        let source = QuotaSource {
+            base_url: String::new(),
+            ..Default::default()
+        };
+        let request = DeclaredRequest {
+            name: "self".into(),
+            url: "{{baseUrl}}/api/user/self".into(),
+            ..Default::default()
+        };
+        let error = validate_request(&source, &request, &Default::default()).expect_err("相对 URL 必须被拒");
+        assert!(error.contains("不是合法的 URL"), "要说清是 URL 不合法：{error}");
+        assert!(error.contains("/api/user/self"), "要带上渲染出的原串：{error}");
+        assert!(error.contains("Base URL"), "要提示去填 Base URL：{error}");
+        assert!(error.contains("接口「self」"), "多接口时要点名是哪个：{error}");
+    }
+
+    /// 协议不是 http/https 时同样提前拒：reqwest 那条路径也只有 "builder error"。
+    #[test]
+    fn validate_request_rejects_non_http_schemes() {
+        let source = QuotaSource {
+            base_url: "ftp://relay.example.com".into(),
+            ..Default::default()
+        };
+        let request = DeclaredRequest {
+            url: "{{baseUrl}}/api/user/self".into(),
+            ..Default::default()
+        };
+        let error = validate_request(&source, &request, &Default::default()).expect_err("ftp 必须被拒");
+        assert!(error.contains("只支持 http/https"), "要说明协议不支持：{error}");
+    }
+
+    /// 合法配置必须放行：中转站的 `New-Api-User` 连字符头名与 Cookie 值都要能过。
+    #[test]
+    fn validate_request_accepts_the_newapi_cookie_shape() {
+        let source = QuotaSource {
+            base_url: "http://192.168.58.251:30000".into(),
+            ..Default::default()
+        };
+        let request = DeclaredRequest {
+            name: "self".into(),
+            url: "{{baseUrl}}/api/user/self".into(),
+            headers: [
+                ("Cookie".to_string(), "session=MTc5NTA1MjkwMHxE==".to_string()),
+                ("New-Api-User".to_string(), "267".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        validate_request(&source, &request, &Default::default()).expect("中转站的 Cookie + New-Api-User 组合必须放行");
+    }
+
+    /// header 值含控制字符时提前拒：reqwest 同样只给 "builder error"。
+    #[test]
+    fn validate_request_rejects_control_characters_in_header_values() {
+        let source = QuotaSource {
+            base_url: "http://relay.example.com".into(),
+            ..Default::default()
+        };
+        let request = DeclaredRequest {
+            url: "{{baseUrl}}/api/user/self".into(),
+            headers: [("X-Bad".to_string(), "abc\u{1}def".to_string())].into_iter().collect(),
+            ..Default::default()
+        };
+        let error = validate_request(&source, &request, &Default::default()).expect_err("控制字符必须被拒");
+        assert!(error.contains("X-Bad"), "要点名是哪个头：{error}");
+        assert!(error.contains("非法字符"), "要说明原因：{error}");
+    }
+
+    /// 凭据占位符写进 URL 仍要被拒（原有规则，抽函数后不能丢）。
+    #[test]
+    fn validate_request_still_rejects_credentials_in_the_url() {
+        let source = QuotaSource {
+            base_url: "http://relay.example.com".into(),
+            ..Default::default()
+        };
+        let request = DeclaredRequest {
+            url: "{{baseUrl}}/api/user/self?token={{token}}".into(),
+            ..Default::default()
+        };
+        let error = validate_request(&source, &request, &Default::default()).expect_err("凭据进 URL 必须被拒");
+        assert!(error.contains("不能放 {{token}}"), "要沿用原话术：{error}");
     }
 }

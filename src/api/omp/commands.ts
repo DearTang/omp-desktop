@@ -1598,6 +1598,29 @@ export function zcodeResetIdempotencyKey(): Promise<string> {
   return invokeCommand<string>('zcode_reset_idempotency_key')
 }
 
+/**
+ * 全部内置登录器预设 id（Rust 侧 `auth_presets::all`）。
+ *
+ * 前端不写死这份列表：新加一种登录形态时只改 Rust，前端下拉自动多一项。
+ */
+export function quotaAuthFlows(): Promise<string[]> {
+  return invokeCommand<string[]>('quota_auth_flows')
+}
+
+/**
+ * 这条源的登录态状态。返回值是 `unused` / `none` / `expired` / `unknown:<id>` /
+ * `valid:<剩余秒数>` 五种之一——用字符串而不是枚举，是为了 Rust 侧加状态时
+ * 前端不会因为不认识的变体整个报错（未知值按「查不到」处理即可）。
+ */
+export function quotaAuthSessionStatus(source: QuotaSource): Promise<string> {
+  return invokeCommand<string>('quota_auth_session_status', { source })
+}
+
+/** 清掉这条源的会话缓存（「重新登录」按钮：下次查询会重新走一遍登录） */
+export function quotaAuthSessionClear(source: QuotaSource): Promise<void> {
+  return invokeCommand('quota_auth_session_clear', { source })
+}
+
 
 /* ---------- MiniMax 编程套餐：额度重置券 ---------- */
 

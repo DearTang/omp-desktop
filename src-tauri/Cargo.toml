@@ -1,6 +1,6 @@
 [package]
 name = "ompdesktop"
-version = "1.88.1"
+version = "1.88.2"
 description = "OMP Desktop — oh-my-pi 编码代理桌面客户端（MyUI + Tauri v2）"
 edition = "2021"
 
@@ -85,10 +85,21 @@ aes-gcm = "0.10"
 # 纯 Rust，无系统依赖。
 scrypt = "0.11"
 ed25519-dalek = { version = "2", features = ["pkcs8"] }
+# 配额登录器（quota/auth_flow.rs）：部分中转站登录时要求密码 RSA-OAEP/SHA-256
+# 加密后再提交（先 GET 公钥、再 POST 加密串），不引库就得自己拼 PKCS#1 v1.5 /
+# OAEP 填充——那 150 行极难写对且无从验证。选纯 Rust crate 与现有 rustls 栈一致，
+# 不引入 OpenSSL 系统依赖。
+rsa = { version = "0.9", features = ["pem"] }
+# rsa 的 PEM 解析入口在 pkcs1 / pkcs8 的 trait 上（`DecodeRsaPublicKey` /
+# `DecodePublicKey`），不显式列出来就调不到；pem 特性已由 rsa 带上
+pkcs1 = { version = "0.7", features = ["pem"] }
+pkcs8 = { version = "0.10", features = ["pem"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
+    # secret_store.rs：凭据落盘加密（DPAPI CryptProtectData/UnprotectData）
+    "Win32_Security_Cryptography",
     "Win32_Security",
     # float.rs compact_style：窗口样式手术（GWL_STYLE/SetWindowPos），绕开带
     # 标题栏样式窗口的 SM_CXMINTRACK 最小宽钳制

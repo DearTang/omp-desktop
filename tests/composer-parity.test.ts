@@ -26,9 +26,10 @@ describe('Composer 同构与斜杠命令语义', () => {
   it('会话输入框公开 combobox/listbox 关系和当前活动项', () => {
     expect(composer).toContain('role="combobox"')
     expect(composer).toContain('aria-autocomplete="list"')
-    expect(composer).toContain(':aria-expanded="slashVisible"')
-    expect(composer).toContain(':aria-controls="slashListboxId"')
-    expect(composer).toContain(':aria-activedescendant="slashActiveOptionId"')
+    // 任一补全菜单（/ 命令、@ 文件引用）打开都算展开；活动 listbox 随活动菜单切换
+    expect(composer).toContain(':aria-expanded="slashVisible || fileMentionActive"')
+    expect(composer).toContain(':aria-controls="fileMentionActive ? fileMentionListbox : slashListboxId"')
+    expect(composer).toContain(':aria-activedescendant="fileMentionActiveOptionId ?? slashActiveOptionId"')
     expect(composer).toContain(':id="slashListboxId"')
     expect(composer).toContain(':aria-label="t(\'omp.inputPlaceholder\')"')
     expect(workbench).toContain('role="combobox"')

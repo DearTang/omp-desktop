@@ -32,6 +32,15 @@ pub const PRESET_STEP: &str = "step-plan";
 pub const PRESET_STEP_INTL: &str = "step-plan-intl";
 /// New API / one-api 中转站：预填的声明式请求
 pub const PRESET_NEWAPI: &str = "newapi-balance";
+/// New API / one-api 中转站，**账号密码自管登录**版。
+///
+/// 与 [`PRESET_NEWAPI`] 的区别只在凭据来源：老版要用户自己抓 token 填进来
+/// （24 小时一过期，过期就得重抓），这版让用户在对话框里填账号密码，
+/// 由登录器（`auth_flow`）自动登录、缓存会话、临近过期自动重登。
+///
+/// 查询链路完全一致（都是 `/api/user/self` + 提取脚本），所以两个 preset
+/// 共用同一份默认脚本，只差 `newapi_request` 里带不带 `New-Api-User` 头。
+pub const PRESET_NEWAPI_ACCOUNT: &str = "newapi-account";
 /// 完全自定义的声明式请求
 pub const PRESET_GENERIC: &str = "generic-http";
 
@@ -62,13 +71,18 @@ fn newapi_request(source: &QuotaSource) -> HttpRequestSpec {
     let scale = Some(0.000002);
     // New-Api-User 只在用户填了 userId 时才带上：填了空值会发出 `New-Api-User: `
     // 这种半截请求头，部分网关会直接判非法。
+    //
+    // **账号密码版（`newapi-account`）总是带上**：这个头的值由登录器从登录
+    // 响应里提取（`data.id`），不依赖用户手填。老版仍是「填了才带」——
+    // 存量配置里 `userId` 是用户自己抓 token 时一并抄的，不能替他决定。
     let mut headers = BTreeMap::new();
-    if source
-        .extra_vars
-        .get("userId")
-        .map(|value| !value.trim().is_empty())
-        .unwrap_or(false)
-    {
+    let wants_user_id = source.preset == PRESET_NEWAPI_ACCOUNT
+        || source
+            .extra_vars
+            .get("userId")
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false);
+    if wants_user_id {
         headers.insert("New-Api-User".to_string(), "{{userId}}".to_string());
     }
     let base_url = source.base_url.trim();

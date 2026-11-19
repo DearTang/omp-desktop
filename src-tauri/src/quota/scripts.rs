@@ -21,6 +21,10 @@ use super::QuotaSource;
 pub fn default_script(preset: &str, _source: &QuotaSource) -> Option<String> {
     match preset {
         super::adapters::PRESET_NEWAPI => Some(newapi_script()),
+        // 账号密码版与 token 版共用同一份提取脚本：查询接口、字段口径、单位
+        // 换算完全一致，差异只在凭据怎么来（登录器 vs 手填 token），
+        // 而那不在脚本层——HTTP 层由 newapi_request 决定带不带 New-Api-User 头。
+        super::adapters::PRESET_NEWAPI_ACCOUNT => Some(newapi_script()),
         super::adapters::PRESET_GENERIC => Some(generic_script()),
         super::adapters::PRESET_ZHIPU => Some(zhipu_script()),
         super::adapters::PRESET_MINIMAX => Some(minimax_script()),

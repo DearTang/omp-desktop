@@ -196,6 +196,21 @@ export interface OmpUiRequest {
    */
   questions?: OmpAskQuestion[]
   /**
+   * harness ask 的多选形态标记（omp 18.22+ 逐题转 select 时携带）。
+   *
+   * `selectionMarker === 'checkbox'` 表示这是多选：options 里的项是勾选目标，
+   * 勾选状态由 `checkedIndices` 表达（omp 每收一次勾选应答就重发一帧新
+   * checkedIndices 的 select），options 末尾的收卷行是收卷动作（omp 18 是
+   * "Next →"、19.0 起是带 ANSI 主题前缀的 "Done selecting"，识别见
+   * UiRequestDialog 的 isDoneRow），"Chat about this" 是转闲聊。不解析这些
+   * 字段的宿主会把多选渲染成「点一项即交卷」的单选——多选答案全丢。
+   */
+  selectionMarker?: string
+  /** 多选形态下已勾选项的下标（对 options 数组） */
+  checkedIndices?: number[]
+  /** 可勾选项数（不含 Other / Next / Chat 等协议项） */
+  markableCount?: number
+  /**
    * 收到该请求的时刻（epoch ms）。
    *
    * 存在的唯一理由是给「待应答」加存活上界：请求只有被用户作答（respondUi）才会移出
@@ -648,7 +663,8 @@ export interface QuotaSource {
   providerName: string
   enabled: boolean
   /** zhipu-coding-plan | minimax-coding-plan | step-plan（StepFun 国内站）
-   *  | step-plan-intl（StepFun 国际站）| newapi-balance | generic-http */
+   *  | step-plan-intl（StepFun 国际站）| newapi-balance（中转站，手填 token）
+   *  | newapi-account（中转站，账号密码自管登录）| generic-http */
   preset: string
   /** 国际站：智谱 api.z.ai（裸 Authorization）、MiniMax api.minimax.io、
    *  StepFun api.stepfun.ai；国内站走默认域名 */
@@ -658,6 +674,18 @@ export interface QuotaSource {
    *  （按量计费账户余额），任一侧有数据即展示 */
   credential: string
   customCredential: string
+  /** **登录器预设 id**（`quotaAuthFlows()` 返回的值之一）：账号密码怎么换成可用会话。
+   *
+   * 空串 = 不用登录器（沿用 credential 三条老通道）。非空时 accountUsername /
+   * accountPassword 必填；会话由 Rust 侧自动登录、缓存、临近过期自动重登，
+   * 查询返 401 也会强制重登重试一次。
+   *
+   * 可选：旧版配置文件没有这个字段 */
+  authFlow?: string
+  /** 登录器用的账号（与应用私有目录里的其它凭据同权限存放） */
+  accountUsername?: string
+  /** 登录器用的密码（同上） */
+  accountPassword?: string
   baseUrl: string
   /** **提取脚本**（JS 源码）：把供应商响应提取成统一 metric。
    *
