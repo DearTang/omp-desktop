@@ -106,28 +106,44 @@ export function relativeToCwd(p, cwd) {
  * - `a/**`  前缀匹配 a 下整棵子树（结尾的 `/**` 不参与 glob 编译）
  * - `a`     视作目录，匹配 a 本身与其下所有文件
  * - 其它     走 glob：`*` 不跨 `/`，`**` 跨层级
+ *
+ * `relPath` 是相对 cwd 的形式；绝对路径模式（`C:/x/**`，项目的附加工作区目录）
+ * 由调用方在 `matchesAllowList` 里改用绝对路径比对，不走这条相对通道。
+ *
+ * `ignoreCase` 默认 false（大小写敏感）：调用方只对绝对模式放宽——Windows
+ * 路径大小写不区分，而相对模式的目标路径本来就是 cwd 之内的同一形态。
  */
-export function patternMatches(pattern, relPath) {
+export function patternMatches(pattern, relPath, ignoreCase = false) {
   const p = toPosix(pattern).replace(/\/+$/, '')
   if (!p || !relPath) return false
   if (p.endsWith('/**')) {
     const dir = p.slice(0, -3).replace(/\/+$/, '')
     // 光一个 `**` 就是全放行
     if (!dir) return true
-    return relPath === dir || relPath.startsWith(`${dir}/`)
+    // ignoreCase 由调用方给（matchesAllowList 只对绝对模式传 true）：
+    // Windows 路径大小写不区分，而 toPosix 只把**模式**的盘符小写化，
+    // 目标路径里的盘符可能还是大写——直接 === 会让绝对模式（附加工作区
+    // 目录）整条匹配不上。相对模式的目标路径本来就是 cwd 之内的同一形态，
+    // 与 globToRegExp 分支的默认（敏感）保持一致。
+    const left = ignoreCase ? relPath.toLowerCase() : relPath
+    const right = ignoreCase ? dir.toLowerCase() : dir
+    return left === right || left.startsWith(`${right}/`)
   }
-  return globToRegExp(p).test(relPath)
+  return globToRegExp(p, ignoreCase).test(relPath)
 }
 
 /**
  * glob → 正则。结尾挂 `(?:/.*)?`，让裸目录名覆盖整棵子树，
  * 同时避免 `packages/ab` 被 `packages/a` 误匹配。
+ *
+ * `ignoreCase` 只给绝对路径模式用（盘符大小写不敏感，见 matchesAllowList）；
+ * 相对模式的目标路径本来就是 cwd 之内的同一形态，保持大小写敏感。
  */
-export function patternToRegExp(pattern) {
-  return globToRegExp(toPosix(pattern).replace(/\/+$/, ''))
+export function patternToRegExp(pattern, ignoreCase = false) {
+  return globToRegExp(toPosix(pattern).replace(/\/+$/, ''), ignoreCase)
 }
 
-function globToRegExp(p) {
+function globToRegExp(p, ignoreCase = false) {
   let re = ''
   for (let i = 0; i < p.length; i += 1) {
     const ch = p[i]
@@ -145,26 +161,45 @@ function globToRegExp(p) {
       re += ch
     }
   }
-  return new RegExp(`^${re}(?:/.*)?$`)
+  return new RegExp(`^${re}(?:/.*)?$`, ignoreCase ? 'i' : undefined)
 }
 
 const matcherCache = new Map()
 
-export function matchesAllowList(relPath, allow) {
-  if (!relPath) return false
+/** 模式是否是绝对路径（`C:/x`、`/x`、`//server/share`）——决定它比对哪种形式的路径 */
+function isAbsolutePattern(pattern) {
+  return /^[A-Za-z]:\//.test(pattern) || pattern.startsWith('/')
+}
+
+/**
+ * 允许列表判定。
+ *
+ * `relPath` 仍是相对 cwd 的形式；`absPath`（可省）是归一后的绝对形式。
+ * 两类模式各走各的通道：相对模式只与 `relPath` 比，绝对模式只与 `absPath` 比。
+ * 混在一起比会让 `packages/a` 意外匹配到 `c:/.../packages/a` 之外的路径，
+ * 也会让 `C:/x/**` 永远匹配不上（相对形式里没有盘符）。
+ */
+export function matchesAllowList(relPath, allow, absPath) {
+  if (!relPath && !absPath) return false
   if (!Array.isArray(allow) || allow.length === 0) return false
   for (const pattern of allow) {
     if (typeof pattern !== 'string' || !pattern.trim()) continue
-    if (pattern.endsWith('/**')) {
-      if (patternMatches(pattern, relPath)) return true
+    const p = toPosix(pattern).replace(/\/+$/, '')
+    const target = isAbsolutePattern(p) ? absPath : relPath
+    if (!target) continue
+    if (p.endsWith('/**')) {
+      // 大小写口径与下面 glob 分支同源：只对绝对模式放宽
+      if (patternMatches(p, target, isAbsolutePattern(p))) return true
       continue
     }
     let re = matcherCache.get(pattern)
     if (!re) {
-      re = patternToRegExp(pattern)
+      // 绝对模式加 `i` 标志：Windows 路径大小写不区分，而 glob 编译自
+      // toPosix 之后的模式（盘符已小写），目标路径的盘符可能还是大写。
+      re = patternToRegExp(p, isAbsolutePattern(p))
       matcherCache.set(pattern, re)
     }
-    if (re.test(relPath)) return true
+    if (re.test(target)) return true
   }
   return false
 }
@@ -310,11 +345,14 @@ export default function pathGuardExtension(pi) {
     }
 
     const cwd = ctx && ctx.cwd ? ctx.cwd : ''
+    // 两套形式都算：相对给 cwd 内的模式用，绝对给项目的附加工作区目录
+    // （omp `--add-dir` 的根）用——那些目录在 cwd 之外，相对形式到不了。
     const rels = paths.map((p) => relativeToCwd(p, cwd))
-    const violated = rels.filter((rel) => !matchesAllowList(rel, allow))
+    const abses = paths.map((p) => foldSegments(toPosix(p)))
+    const violated = paths.filter((_, i) => !matchesAllowList(rels[i], allow, abses[i]))
     if (violated.length === 0) return undefined
 
-    const blockedPath = violated[0]
+    const blockedPath = rels[paths.indexOf(violated[0])] || violated[0]
     return deny(ctx, blockedPath, blockReason(blockedPath, allow))
   })
 }

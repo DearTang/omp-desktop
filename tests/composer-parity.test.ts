@@ -33,9 +33,26 @@ describe('Composer 同构与斜杠命令语义', () => {
     expect(composer).toContain(':id="slashListboxId"')
     expect(composer).toContain(':aria-label="t(\'omp.inputPlaceholder\')"')
     expect(workbench).toContain('role="combobox"')
-    expect(workbench).toContain(':aria-controls="welcomeSlashListboxId"')
-    expect(workbench).toContain(':aria-activedescendant="welcomeSlashActiveOptionId"')
+    // 欢迎态与 / 菜单同构：@ 菜单打开时 aria 指向 @ listbox，否则仍是 slash listbox
+    expect(workbench).toContain(':aria-expanded="slashVisible || welcomeFileMentionActive"')
+    expect(workbench).toContain(':aria-controls="welcomeFileMentionActive ? welcomeFileListboxId : welcomeSlashListboxId"')
+    expect(workbench).toContain(':aria-activedescendant="welcomeFileActiveOptionId ?? welcomeSlashActiveOptionId"')
     expect(workbench).toContain(':id="welcomeSlashListboxId"')
+    expect(workbench).toContain(':id="welcomeFileListboxId"')
+  })
+
+  it('欢迎态接入 @ 文件引用补全，与 / 补全套同一只 composable 与菜单', () => {
+    // 会话态与欢迎态必须共用 use-file-mentions / FileMentionMenu，不允许为欢迎页另写一套
+    expect(composer).toContain("import { fileMentionListboxId, fileMentionOptionId, useFileMentions } from './use-file-mentions'")
+    expect(composer).toContain("import FileMentionMenu from './FileMentionMenu.vue'")
+    expect(workbench).toContain("import { fileMentionListboxId, fileMentionOptionId, useFileMentions } from './components/use-file-mentions'")
+    expect(workbench).toContain("import FileMentionMenu from './components/FileMentionMenu.vue'")
+    expect(workbench).toContain('useFileMentions(welcomeDraft, currentProjectPath, welcomeCursor)')
+    expect(workbench).toContain('const welcomeFileMentionActive = computed(() => welcomeFileVisible.value && !slashVisible.value)')
+    expect(workbench).toContain('<FileMentionMenu')
+    // 键盘优先级：slash 先消费，@ 菜单其次，都未命中才走发送（Enter 不会绕过菜单直接发送）
+    expect(composer).toMatch(/if \(handleSlashKeydown\(event\)\) return[\s\S]*if \(handleFileMentionKeydown\(event\)\) return/)
+    expect(workbench).toMatch(/if \(handleSlashKeydown\(event\)\) return[\s\S]*if \(handleWelcomeFileKeydown\(event\)\) return/)
   })
 
   it('输入框底高只有一个来源：共享控件里的 --composer-min-height', () => {

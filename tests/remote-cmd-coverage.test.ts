@@ -82,4 +82,24 @@ describe('远程命令白名单覆盖率', () => {
       `白名单里登记了不存在的命令（Rust 侧已改名或删除）：${missing.join(', ')}`,
     ).toEqual([])
   })
+
+  /**
+   * 「能读任意路径文件内容」的命令必须 deny。
+   *
+   * 判据是**能力**不是命令名：`read_image_file` 与 `read_project_file` 的
+   * cwd/path 都由远程端给，等于把「读桌面磁盘任意文件」的通道挂在房间密钥后面。
+   * 这类命令远程侧一旦没有对应界面，就只有越权读取面——必须 deny。
+   */
+  it('读任意路径文件内容的命令必须 deny', () => {
+    const arbitraryFileReaders = ['read_image_file', 'read_project_file']
+    for (const cmd of arbitraryFileReaders) {
+      expect(
+        classifyRemoteCmd(cmd),
+        `${cmd} 能读任意路径的文件内容，必须定档 deny（改档前先想清楚远程侧有没有用它）`,
+      ).toBe('deny')
+    }
+    // 只列文件名的那条（search_project_files）不读内容，仍是 read 档
+    expect(classifyRemoteCmd('search_project_files')).toBe('read')
+    expect(classifyRemoteCmd('list_project_dir')).toBe('read')
+  })
 })

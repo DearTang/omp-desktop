@@ -31,6 +31,8 @@ vi.mock('@/services/omp/recommended-version', () => ({
 const openGuideMock = vi.fn()
 let healthStatus = ref('latest')
 let healthCurrent = ref('')
+let healthUpdateError = ref('')
+let healthDiagnosis = ref('')
 
 vi.mock('@/composables/useOmpHealth', () => ({
   useOmpHealth: () => ({
@@ -40,17 +42,40 @@ vi.mock('@/composables/useOmpHealth', () => ({
     current: healthCurrent,
     latest: ref(''),
     upstream: ref(''),
-    diagnosis: ref(''),
+    diagnosis: healthDiagnosis,
     installing: ref(false),
     updating: ref(false),
     installError: ref(''),
-    updateError: ref(''),
+    updateError: healthUpdateError,
     installCommand: ref(''),
     bunSource: ref('unknown'),
     openGuide: openGuideMock,
     update: vi.fn(),
     check: vi.fn(),
     install: vi.fn(),
+  }),
+}))
+
+/**
+ * omp 后台自动更新开关的替身：组件挂载时向 omp 全局配置读一次开关值。
+ * 默认 false + 已就绪（= 读到了配置，开关可点）。
+ */
+let autoUpdateEnabled = ref(false)
+let autoUpdateReady = ref(true)
+let autoUpdateErrorText = ref('')
+const autoUpdateSet = vi.fn(async (next: boolean) => {
+  autoUpdateEnabled.value = next
+  return true
+})
+vi.mock('@/composables/useOmpAutoUpdate', () => ({
+  useOmpAutoUpdate: () => ({
+    enabled: autoUpdateEnabled,
+    ready: autoUpdateReady,
+    loading: ref(false),
+    saving: ref(false),
+    errorText: autoUpdateErrorText,
+    load: vi.fn(async () => undefined),
+    set: autoUpdateSet,
   }),
 }))
 
@@ -78,6 +103,12 @@ describe('AboutUpdateSection 实际渲染', () => {
     setActivePinia(createPinia())
     healthCurrent.value = ''
     recommended.value = '18.14.0'
+    autoUpdateEnabled.value = false
+    autoUpdateReady.value = true
+    healthUpdateError.value = ''
+    healthDiagnosis.value = ''
+    autoUpdateErrorText.value = ''
+    autoUpdateSet.mockClear()
   })
 
   it('没有新版本时不出现更新按钮（不误报）', () => {
@@ -127,8 +158,11 @@ describe('AboutUpdateSection 实际渲染', () => {
     await wrapper.vm.$nextTick()
     await wrapper.vm.$nextTick()
 
-    // 版本表只有「应用版本 / 构建时间 / omp CLI」三行，不再有「建议 omp 版本」行
-    const labels = wrapper.findAll('.version-label').map((el) => el.text())
+    // 版本表只有「应用版本 / 构建时间 / omp CLI」三行，不再有「建议 omp 版本」行。
+    // 自动更新开关行（.about-auto-update）也用 version-label 做标签列对齐，
+    // 但它不是版本行——按版本表容器取，别把它算进来。
+    const versionRows = wrapper.findAll('.about-version > .version-row:not(.about-auto-update)')
+    const labels = versionRows.map((row) => row.find('.version-label').text())
     expect(labels).toEqual(['应用版本', '构建时间', 'omp CLI'])
     wrapper.unmount()
   })
@@ -153,6 +187,38 @@ describe('AboutUpdateSection 实际渲染', () => {
   it('提供可点的「检查更新」入口（两处共用，不依赖对话框）', () => {
     const wrapper = mountSection()
     expect(wrapper.text()).toContain(CHECK_ALL_TEXT)
+    wrapper.unmount()
+  })
+
+  it('omp 后台自动更新开关随 CLI 行渲染，点一下写 omp 配置', async () => {
+    healthStatus.value = 'latest'
+    const wrapper = mountSection()
+    await wrapper.vm.$nextTick()
+    await wrapper.vm.$nextTick()
+
+    // 开关本身在：不再是一句「去终端 omp setup 开」的只读说明
+    const row = wrapper.find('.about-auto-update')
+    expect(row.exists(), '应有自动更新开关行').toBe(true)
+    expect(row.find('.version-label').text()).toBe('omp 自动更新')
+    const toggle = row.find('.my-switch, .el-switch')
+    expect(toggle.exists(), '应渲染成开关控件').toBe(true)
+
+    // 点它：写的是 omp 的 update.auto（替身 set 收到 true）
+    autoUpdateSet.mockClear()
+    await toggle.trigger('click')
+    expect(autoUpdateSet).toHaveBeenCalledWith(true)
+    wrapper.unmount()
+  })
+
+  it('读不到 omp 配置时开关禁用（不拿默认值假装已读到）', async () => {
+    autoUpdateReady.value = false
+    const wrapper = mountSection()
+    await wrapper.vm.$nextTick()
+    await wrapper.vm.$nextTick()
+
+    const row = wrapper.find('.about-auto-update')
+    expect(row.exists()).toBe(true)
+    expect(row.find('.my-switch, .el-switch').classes()).toContain('is-disabled')
     wrapper.unmount()
   })
 
@@ -183,6 +249,21 @@ describe('AboutUpdateSection 实际渲染', () => {
     const wrapper = mountSection()
     await wrapper.vm.$nextTick()
     expect(actionButtons(wrapper).some((text) => text.includes('一键修复'))).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('自动更新开关的读写失败与 broken 诊断同时显示（互不吞）', async () => {
+    // 审查发现：开关失败提示曾插进 v-else-if 链中间，status=broken 且
+    // errorText 非空时「装了起不来」的诊断被吞
+    healthStatus.value = 'broken'
+    healthDiagnosis.value = '需要 Bun 1.3.14'
+    autoUpdateErrorText.value = '保存失败'
+    const wrapper = mountSection()
+    await wrapper.vm.$nextTick()
+    await wrapper.vm.$nextTick()
+
+    expect(wrapper.text()).toContain('需要 Bun 1.3.14')
+    expect(wrapper.text()).toContain('保存失败')
     wrapper.unmount()
   })
 })

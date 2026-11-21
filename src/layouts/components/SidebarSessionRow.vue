@@ -13,6 +13,7 @@ import { computed } from 'vue'
 import { MyCheckbox, MyDropdown, MyIcon, MyTooltip } from '@/components/MyUI'
 import type { MyDropdownItem } from '@/components/MyUI'
 import { useLocale } from '@/composables/useLocale'
+import { labelColorVar, type LabelColor } from '@/services/omp/sidebar-labels'
 import type { TaskRunState } from '@/services/omp/session-registry'
 import { statusCssStyle, taskRunStateSemantics } from '@/services/omp/status-semantics'
 
@@ -23,6 +24,8 @@ const props = defineProps<{
   /** 当前打开的任务 */
   active: boolean
   pinned: boolean
+  /** 颜色标注（调色板 id；无标注 = 不渲染底色与左侧描边） */
+  label?: LabelColor
   /** 后台进程存活（左侧小点绿/灰） */
   alive: boolean
   /**
@@ -70,6 +73,8 @@ const emit = defineEmits<{
 /** 时间视图里项目名放在标题下方，避免与标题挤在一行被截断 */
 const showProject = computed(() => Boolean(props.projectName))
 const runSemantics = computed(() => taskRunStateSemantics(props.runState))
+/** 标注色 → 组件局部 CSS 变量（样式只读 --label-color，不直接写色值） */
+const labelStyle = computed(() => (props.label ? { '--label-color': labelColorVar(props.label) } : undefined))
 const aliveStatusStyle = computed(() => ({
   // 保活只在进程存活时有意义（未运行时仍走灰点：标了保活也没进程可保护）
   '--status-color': !props.alive
@@ -88,6 +93,11 @@ const aliveStatusStyle = computed(() => ({
     @visible-change="onMenuVisible"
     @command="(item: MyDropdownItem) => emit('command', item)"
   >
+    <!-- 「颜色标注」一级项的内容由父级给（二级色板组件），其余菜单行仍走
+         MyDropdown 的默认渲染（默认插槽只放行本体）。 -->
+    <template #item="{ item }">
+      <slot name="menu-item" :item="item" />
+    </template>
     <div class="wb-task-shell">
       <!-- 批量归档选择态：选框独立于主按钮，避免按钮内再嵌按钮的无效 HTML。 -->
       <span v-if="selectable" class="wb-task-check" @click.stop>
@@ -97,7 +107,8 @@ const aliveStatusStyle = computed(() => ({
         :id="`wb-task-${task.id}`"
         type="button"
         class="wb-task"
-        :class="{ active, pinned, selectable, selected, 'is-selectable': selectable, 'is-awaiting': awaitingInput }"
+        :class="{ active, pinned, selectable, selected, 'is-selectable': selectable, 'is-awaiting': awaitingInput, 'has-label': Boolean(label) }"
+        :style="labelStyle"
         :aria-current="!selectable && active ? 'page' : undefined"
         :aria-pressed="selectable ? selected : undefined"
         @click="selectable ? emit('select') : emit('open')"
@@ -112,7 +123,7 @@ const aliveStatusStyle = computed(() => ({
             <span class="wb-status" :class="{ 'is-pulse': alive }" :style="aliveStatusStyle" />
           </span>
         </MyTooltip>
-        <MyIcon v-if="pinned" name="ArrowUp" class="wb-task-pin" :title="t('omp.taskPin')" />
+        <MyIcon v-if="pinned" name="Top" class="wb-task-top" :title="t('omp.taskPin')" />
         <!-- 待确认：指针图标 + 文字胶囊 + 整行底色。底色负责「扫一眼就看见」，
              图标负责「色弱/暗色下也能分辨」，文字负责「不点开也知道要做什么」——
              三层各自补一个短板，单靠颜色不构成可访问的线索。 -->
@@ -187,6 +198,17 @@ const aliveStatusStyle = computed(() => ({
   cursor: pointer;
   text-align: left;
   transition: background $duration-fast $ease-out, color $duration-fast $ease-out;
+
+  /* 颜色标注：整行铺底 + 左侧 2px 描边。文字色刻意不跟着变（保持 text-primary）——
+     8 个标注色里没有哪个能保证 4.5:1 文本对比，让颜色只做「底色 / 描边」的
+     非文本线索，语义由中文色名在菜单里承载。
+     放在 hover / active / selected / is-awaiting 之前（同权重按源码顺序覆盖）：
+     那几种是「用户当下操作」或「等你确认」，比视觉标记更强，冲突时它们赢，
+     标注退为只剩左侧描边——两种语义色不会在同一行糊成一团。 */
+  &.has-label {
+    background: color-mix(in srgb, var(--label-color) 18%, transparent);
+    box-shadow: inset 2px 0 0 var(--label-color);
+  }
 
   &.is-selectable {
     padding-left: $space-2;
@@ -384,8 +406,8 @@ const aliveStatusStyle = computed(() => ({
   background: var(--status-color);
 }
 
-/* 置顶标记：行内小图钉 */
-.wb-task-pin {
+/* 置顶标记：行内小图钉（与项目组头置顶同款 Top 图标） */
+.wb-task-top {
   flex-shrink: 0;
   font-size: var(--font-size-metadata);
   color: var(--accent);

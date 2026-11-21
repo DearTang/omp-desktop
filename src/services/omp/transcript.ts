@@ -366,6 +366,8 @@ export interface AgentStatus {
    *
    * 取自 omp 的 `get_state.hasPendingAsyncWork` / `session_settled.hasPendingAsyncWork` /
    * `prompt_result.sessionSettled` 三处，任一到达即以该值为准。
+   * 第四处是 `agent_end.awaitingAsyncWork`（18.21.0+）：非终态结束时「只有外部工作
+   * 能唤醒」的权威标记，同源同义但到得更早（回合一结束就有，不用等 session_settled）。
    */
   hasPendingAsyncWork: boolean
   /**
@@ -1119,23 +1121,38 @@ function parseUiRequest(record: RawFrame): OmpUiRequest {
   }
   const options: OmpUiRequest['options'] = []
   const rawOptions = list(record, 'options') ?? list(record, 'choices')
-  for (const raw of rawOptions ?? []) {
+  // optionDetails：与 options **位置对齐**的描述数组（omp 只在「至少一项有描述」时才发，
+  // 见 rpc.md：hosts that do not render descriptions can continue using options alone）。
+  // 它是补齐通道而非唯一来源——options 里的对象形态本来就可能自带 description，
+  // 两条路都走，谁有值用谁（对象自带优先，它与 label 同源、不会错位）。
+  const rawDetails = list(record, 'optionDetails')
+  for (let index = 0; index < (rawOptions ?? []).length; index += 1) {
+    const raw = (rawOptions ?? [])[index]
+    const detail = rawDetails?.[index]
+    const detailDescription = isRecord(detail) ? str(detail, 'description') || undefined : undefined
     if (typeof raw === 'string') {
-      options.push({ label: raw, value: raw })
+      options.push({ label: raw, value: raw, description: detailDescription })
     } else if (isRecord(raw)) {
       options.push({
         label: str(raw, 'label', 'name', 'title', 'value'),
         value: str(raw, 'value', 'id', 'name'),
-        description: str(raw, 'description', 'hint') || undefined,
+        description: str(raw, 'description', 'hint') || detailDescription,
       })
     }
   }
+  // initialIndex：调用方建议的初始焦点。只做形态校验（非负整数）——越界由消费端
+  // （UiRequestDialog 的 watch）按选项数收敛，解析层拿不到选项数；负数/小数直接丢。
+  const initialIndexValue = num(record, 'initialIndex')
   return {
     id: str(record, 'id', 'requestId'),
     kind,
     title: str(record, 'title', 'heading') || 'OMP',
     message: str(record, 'message', 'text', 'content', 'body'),
     options,
+    initialIndex:
+      initialIndexValue !== undefined && Number.isSafeInteger(initialIndexValue) && initialIndexValue >= 0
+        ? initialIndexValue
+        : undefined,
     // harness ask 的多选形态（omp 逐题转 select 携带）：不解析这些字段的
     // 宿主会把多选渲染成「点一项即交卷」——勾选状态与收卷动作全丢。
     selectionMarker: str(record, 'selectionMarker', 'selection_marker') || undefined,
@@ -1788,6 +1805,14 @@ function applyAgentEventGroup(state: TranscriptState, frame: RawFrame, type: str
       break
     }
     case 'agent_end': {
+      // awaitingAsyncWork（18.21.0 起的 agent_end 新字段，与 isTerminal 同帧）：
+      // 非终态结束里「只有外部工作能唤醒本次 run」的权威标记——后台任务、
+      // 还在跑的子代理或排队的同侪消息。它与 hasPendingAsyncWork 同源同义，
+      // 但发在回合结束的那一刻，比等下一帧 session_settled 更早到位。
+      // 只在字段存在时写入：老版本 omp 不带它，缺失即保持现值（同 assignPendingAsyncWork）。
+      if (bool(frame, 'awaitingAsyncWork') !== undefined) {
+        state.status.hasPendingAsyncWork = bool(frame, 'awaitingAsyncWork') === true
+      }
       if (bool(frame, 'isTerminal') !== false) {
         state.status.streaming = false
         // 兜底收 saga：某些终止路径（上游直接结束、扩展报错）不发 auto_retry_end，

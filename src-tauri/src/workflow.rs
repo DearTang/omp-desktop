@@ -1590,6 +1590,9 @@ fn run_actor(
             resume: None,
             thinking: policy.thinking.clone(),
             cli_flags: None,
+            // 工作流 actor 不继承项目的附加工作区目录：它的权限模型是
+            // 「cwd + 工具白名单」收紧过的，多根会让边界说不清
+            extra_dirs: None,
             allowed_tools: Some(policy.allowed_tools.clone()),
             excluded_tools: None,
             append_system_prompt: (!policy.system_prompt.is_empty())

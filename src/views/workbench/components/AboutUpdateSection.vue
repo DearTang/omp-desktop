@@ -11,9 +11,10 @@
  */
 import { computed, onMounted, ref } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyAlert, MyButton, MyTag } from '@/components/MyUI'
+import { MyAlert, MyButton, MyTag, MyToggle } from '@/components/MyUI'
 import { useOmpHealth } from '@/composables/useOmpHealth'
 import { useAppUpdateStore } from '@/stores/modules/app-update'
+import { useOmpAutoUpdate } from '@/composables/useOmpAutoUpdate'
 import { compareVersions } from '@/services/omp/omp-version'
 import { fetchRecommendedOmpVersion } from '@/services/omp/recommended-version'
 import { formatDateTime } from '@/utils/format'
@@ -30,6 +31,7 @@ const props = defineProps<{ hideCheck?: boolean }>()
 const { t } = useLocale()
 const health = useOmpHealth()
 const update = useAppUpdateStore()
+const autoUpdate = useOmpAutoUpdate()
 
 const appVersion = __APP_VERSION__
 const buildTime = __APP_BUILD_TIME__
@@ -82,6 +84,20 @@ const belowRecommended = computed(
 /** 点「修复」：打开安装引导对话框（会话失败兜底与启动检测共用的同一入口） */
 function openOmpGuide(): void {
   health.openGuide()
+}
+
+onMounted(() => {
+  // 自动更新开关读一次 omp 全局配置：这里读不到就渲染成禁用态，
+  // 不猜默认值去显示（「未设置」与「显式 false」不是一回事）
+  void autoUpdate.load()
+})
+
+/**
+ * 点「omp 后台自动更新」开关：写 omp 的 `update.auto`（config.yml 定点写，其余键不动）。
+ * 失败时 composable 内部回滚开关值，这里只负责把原因显示在 CLI 行下方。
+ */
+async function toggleAutoUpdate(next: boolean | string | number): Promise<void> {
+  await autoUpdate.set(Boolean(next))
 }
 
 /**
@@ -231,12 +247,25 @@ defineExpose({ checkAll })
     <p v-if="health.updateError.value" class="about-cli-error">{{ health.updateError.value }}</p>
     <!--
       omp 自身的后台自动更新（18.16 的 update.auto）：omp 只通过 setup wizard 提供
-      这个开关，没有对应的 config 键，桌面壳无从代开。放在这里是常驻事实说明——
-      用户每次打开「关于」都能看到「原来 omp 能自己更新」，而不是每次手动点。
+      这个开关，桌面壳此前只能给一句「去终端 omp setup 开」。它落在 omp 的
+      config.yml 里，读写在桌面端本来就有通道，因此这里直接做成可点的开关——
+      与 CLI 版本行同一区块（它就是「omp 怎么更新自己」这件事）。
+      未设置时渲染成关（omp 默认关），读不到配置时禁用并说明原因。
     -->
-    <p v-else-if="health.status.value === 'latest' || health.status.value === 'outdated'" class="about-cli-hint">
-      {{ t('omp.ompAutoUpdateHint') }}
-    </p>
+    <div v-else-if="health.status.value === 'latest' || health.status.value === 'outdated'" class="version-row about-auto-update">
+      <span class="version-label">{{ t('omp.ompAutoUpdate') }}</span>
+      <MyToggle
+        :model-value="autoUpdate.enabled.value"
+        size="small"
+        :disabled="!autoUpdate.ready.value"
+        :loading="autoUpdate.saving.value"
+        :aria-label="t('omp.ompAutoUpdate')"
+        @update:model-value="toggleAutoUpdate"
+      />
+      <span v-if="autoUpdate.ready.value" class="about-cli-hint about-cli-hint--inline">
+        {{ t('omp.ompAutoUpdateHint') }}
+      </span>
+    </div>
     <!-- broken（装了起不来）的启动失败原因：版本行是「—」时，这里是用户唯一能看懂的线索。
          文案用 useOmpHealth 的共用翻译（原始报错是英文的 Bun 版本提示）。 -->
     <p v-else-if="health.status.value === 'broken' && health.diagnosis.value" class="about-cli-error">
@@ -249,6 +278,11 @@ defineExpose({ checkAll })
     -->
     <p v-else-if="health.upstream.value" class="about-cli-hint">
       {{ t('omp.upstreamAhead', { upstream: health.upstream.value, latest: health.latest.value }) }}
+    </p>
+    <!-- 自动更新开关的读写失败：独立于上面的 v-else-if 链——此前插在链中间
+         会截断 broken → diagnosis 的兜底（错误非空时诊断被吞）。 -->
+    <p v-if="autoUpdate.errorText.value && !health.updateError.value" class="about-cli-error">
+      {{ t('omp.ompAutoUpdateFailed', { error: autoUpdate.errorText.value }) }}
     </p>
     <!-- 手动检查：与打开「关于」时的自动检查同一条路径（不另起状态机）；
          hide-check 时不渲染——调用方把按钮挪进自己的操作栏，经 expose 复用 checkAll -->
@@ -334,6 +368,13 @@ defineExpose({ checkAll })
   line-height: 1.5;
   color: var(--text-tertiary);
   overflow-wrap: anywhere;
+}
+
+/* 自动更新行内的说明文字：跟在开关右侧，不缩进（开关本身就是这一行的控件） */
+.about-cli-hint--inline {
+  margin: 0;
+  flex: 1;
+  min-width: 0;
 }
 
 .about-actions {

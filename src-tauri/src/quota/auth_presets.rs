@@ -34,7 +34,9 @@ pub fn all() -> &'static [&'static str] {
 /// 登录流程（2026-11 实测）：
 /// 1. `GET /api/user/login/encryption-key` → `{ data: { kid, public_key } }`
 /// 2. 密码 RSA-OAEP/SHA-256 加密成 base64
-/// 3. `POST /api/user/login` → `{ username, passwordEncrypted, encryptionKeyId }`
+/// 3. `POST /api/user/login` → `{ username, password_encrypted, encryption_key_id }`
+///    （字段名是 snake_case——该分支前端 `Bii()` 的形态；写成驼峰会被服务端
+///    判为参数无效，只回一句 "Invalid parameters"）
 /// 4. 服务端下发 `session` Cookie（`Max-Age=86400`，24 小时）
 /// 5. 查询 `/api/user/self` 时必须同时带 `Cookie: session=…` 与
 ///    `New-Api-User: <userId>`，只带 Cookie 会返 401
@@ -60,7 +62,10 @@ fn newapi_encrypted() -> AuthFlow {
         key_id_path: "data.kid".into(),
         password_encoding: PasswordEncoding::RsaOaepSha256,
         login_endpoint: "/api/user/login".into(),
-        login_body: r#"{"username":"{{username}}","passwordEncrypted":"{{passwordEncrypted}}","encryptionKeyId":"{{encryptionKeyId}}"}"#.into(),
+        // 字段名用 snake_case（`password_encrypted` / `encryption_key_id`）——
+        // 这是站点前端 `Bii()` 实际发的形态。写成驼峰会让服务端参数绑定失败，
+        // 登录被拒且只回一句 "Invalid parameters"。
+        login_body: r#"{"username":"{{username}}","password_encrypted":"{{passwordEncrypted}}","encryption_key_id":"{{encryptionKeyId}}"}"#.into(),
         session_source: SessionSource::SetCookie,
         session_path: String::new(),
         session_cookie_name: "session".into(),

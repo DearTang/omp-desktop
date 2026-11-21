@@ -56,6 +56,7 @@ import {
 } from '@/services/omp/session-registry'
 import { getRunRecord, INTERRUPTED_REASON, pruneExpired, reconcileOnStart } from '@/services/omp/session-run-log'
 import { buildTagGroups, flattenByTime, mergeProjectOrder, orderProjects, UNTAGGED_KEY } from '@/services/omp/sidebar-order'
+import { isLabelColor, labelColorVar, type LabelColor } from '@/services/omp/sidebar-labels'
 import { nextCopyName } from '@/services/omp/session-copy-names'
 import { pushOne, resolveProjectIdentity } from '@/services/omp/session-sync'
 import { isTauriRuntime , canInvokeCommands } from '@/api/omp/bridge'
@@ -66,8 +67,10 @@ import { rekeyProjectMemories } from '@/services/omp/session-memories'
 import { logInfo } from '@/services/logger'
 import { useBusinessTypeLabel } from '@/composables/useBusinessTypeLabel'
 import { useAppPerf } from '@/composables/useAppPerf'
+import { FILE_TREE_OPEN_EVENT } from '@/services/omp/file-tree'
 import { formatFileSize } from '@/utils/format'
 import AppPerfPanel from './components/AppPerfPanel.vue'
+import SidebarLabelSubmenu from './components/SidebarLabelSubmenu.vue'
 import { useOmpPromptsStore } from '@/stores/modules/omp-prompts'
 import { appUpdateAvailable, appUpdateTag } from '@/services/omp/app-update-flag'
 import { remoteEnabled } from '@/services/omp/remote-flag'
@@ -89,7 +92,7 @@ const SessionSyncDialog = defineAsyncComponent(() => import('@/views/workbench/c
 
 const route = useRoute()
 const router = useRouter()
-const { t } = useLocale()
+const { t, locale } = useLocale()
 const settings = useOmpSettingsStore()
 const globalStore = useGlobalStore()
 const tasksStore = useOmpTasksStore()
@@ -141,8 +144,21 @@ const visibleGroups = computed(() => {
     // 项目不因「会话全部归档」从侧栏消失——那是隐性的项目归档，越过了用户的决定；
     // 只有显式归档项目（上面的 isProjectArchived）或会话文件全部消失后才不出现
     .filter((group) => group.tasks.length > 0 || group.allArchived)
-  // 项目顺序 = 用户拖出来的顺序；新出现的项目（顺序表里没有）置顶，见 orderProjects
-  return orderProjects(groups, projectsStore.projectOrder, 'first')
+  // 项目顺序 = 用户拖出来的顺序；新出现的项目（顺序表里没有）置顶，见 orderProjects。
+  // 置顶项目再分一段排在最前：段内仍按 projectOrder 排（不是按置顶的先后），
+  // 用户拖出来的相对顺序不会被「谁先置顶」打乱。
+  return [
+    ...orderProjects(
+      groups.filter((group) => projectsStore.isProjectPinned(group.cwd)),
+      projectsStore.projectOrder,
+      'first',
+    ),
+    ...orderProjects(
+      groups.filter((group) => !projectsStore.isProjectPinned(group.cwd)),
+      projectsStore.projectOrder,
+      'first',
+    ),
+  ]
 })
 
 /** 项目头三档计数的固定展示顺序：绿（运行中）→ 黄（运行完成）→ 红（失败） */
@@ -458,19 +474,34 @@ interface DropdownExposed {
 
 const menuRefs = new Map<string, DropdownExposed>()
 
+/**
+ * 当前展开的右键菜单 key（'session:<id>' / 'project:<cwd>' / 'tag:<tag>:<cwd>'）。
+ *
+ * 只为「颜色标注」的二级色板服务：SidebarLabelSubmenu 内部又是一个完整的
+ * MyDropdown（EP tooltip + scrollbar + roving focus group），30 行会话各挂一份
+ * 会把侧栏渲染预算顶穿（实测 41 用例 182s → 480s 且 11 个超时）。
+ * 只有展开中的那一行才渲染它——右键展开是低频动作，届时多一份子菜单无感。
+ */
+const openMenuKey = ref<string | null>(null)
+
 function setMenuRef(key: string, instance: unknown): void {
   if (instance) menuRefs.set(key, instance as DropdownExposed)
   else menuRefs.delete(key)
 }
 
 function onMenuVisibleChange(visible: boolean, key: string): void {
-  if (!visible) return
+  // 收起：清掉展开标记，二级色板随之卸载（它只在菜单展开时存在）
+  if (!visible) {
+    if (openMenuKey.value === key) openMenuKey.value = null
+    return
+  }
+  openMenuKey.value = key
   for (const [otherKey, instance] of menuRefs) {
     if (otherKey !== key) instance.close?.()
   }
 }
 
-const projectMenuItems = (group: { tasks: unknown[] }): MyDropdownItem[] => {
+const projectMenuItems = (group: { tasks: unknown[]; cwd: string }): MyDropdownItem[] => {
   const items: MyDropdownItem[] = [
     { command: 'setType', label: t('omp.menuSetType') },
     { command: 'rename', label: t('omp.menuRenameProject') },
@@ -481,6 +512,12 @@ const projectMenuItems = (group: { tasks: unknown[] }): MyDropdownItem[] => {
     // 会话同步：把本项目不在运行的会话推到远端（另一个项目入口在弹窗里）
     { command: 'sync', label: t('omp.menuSyncProject') },
   ]
+  // 置顶与标注是「这一行本身」的属性，紧跟项目操作组之后
+  items.push({
+    command: 'pin',
+    label: projectsStore.isProjectPinned(group.cwd) ? t('omp.taskUnpin') : t('omp.taskPin'),
+  })
+  items.push(...labelMenuItems(projectsStore.projectLabelOf(group.cwd)))
   // 有可见会话才有「归档会话」一族操作；全部归档的空分组仍可归档项目本身
   if (group.tasks.length > 0) {
     items.push(
@@ -489,6 +526,53 @@ const projectMenuItems = (group: { tasks: unknown[] }): MyDropdownItem[] => {
     )
   }
   items.push({ command: 'archiveProject', label: t('omp.menuArchiveProject'), divided: group.tasks.length === 0 })
+  return items
+}
+
+/**
+ * 「颜色标注」一级项的哨兵 command（二级色板自己派发真正的 command）。
+ *
+ * 声明在 labelMenuItems 之前：它要在构造菜单时用。虽是渲染期才求值，
+ * 但 const 提升不到函数体之前，顺序错了会在首帧抛 ReferenceError。
+ */
+const LABEL_SUBMENU_COMMAND = 'labelGroup'
+
+/**
+ * 「颜色标注」一级菜单项：色板收到二级面板里（SidebarLabelSubmenu）。
+ *
+ * 改成子菜单的理由是硬性的：8 个色名平铺时，会话菜单涨到 19 项，
+ * 矮窗口下整体溢出视口、底部几项点不到（用户 2026-11-20 反馈）。
+ *
+ * 返回的是「占位项」：command 是哨兵字符串，点它不会触发任何 store 写入；
+ * 真正的选择发生在二级色板的 @command（SidebarLabelSubmenu 自己派发）。
+ * 已标注时再追加一项「取消颜色标注」：二级色板里只放色点（无文字、无清除行），
+ * 取消是低频动作，放主菜单一级层级、hover 一下就能点到。
+ *
+ * 按当前色缓存整组（key = 当前色或 'none'）：侧栏每行渲染都要调一次，
+ * 30 行时现构造对象会把「定位当前会话」的渲染预算顶穿
+ * （实测无缓存 95s → 有缓存回到 40s 内，见 tests/omp-sidebar.test.ts）。
+ * 数组内容是只读的（消费方只读 items），共享引用安全。
+ */
+const labelMenuCache = new Map<string, MyDropdownItem[]>()
+
+function labelMenuItems(current: LabelColor | undefined): MyDropdownItem[] {
+  // 键带语言码：label 是文案，切语言后必须重建（否则菜单停在旧语言）
+  const key = `${locale.value}:${current ?? 'none'}`
+  const cached = labelMenuCache.get(key)
+  if (cached) return cached
+
+  const items: MyDropdownItem[] = [
+    {
+      // 哨兵 command：进 onTaskCommand / onProjectCommand 的 switch 后没有任何
+      // case 命中它（两个 switch 都不认 'labelGroup'），天然不写 store。
+      command: LABEL_SUBMENU_COMMAND,
+      label: t('omp.menuLabelColor'),
+    },
+  ]
+  if (current) {
+    items.push({ command: 'clearLabel', label: t('omp.labelClear'), divided: true })
+  }
+  labelMenuCache.set(key, items)
   return items
 }
 
@@ -506,6 +590,7 @@ const sessionMenuItems = (taskId: string): MyDropdownItem[] => {
     command: 'pin',
     label: projectsStore.isSessionPinned(taskId) ? t('omp.taskUnpin') : t('omp.taskPin'),
   })
+  items.push(...labelMenuItems(projectsStore.sessionLabelOf(taskId)))
   // 「继续上次中断的工作」只在**没在跑**且有失败/中断记录时给：
   // 它会重新跑那一回合（产生费用），对正在跑的会话点它没有意义。
   // `displayRunState` 可能返回 done（进程在册+空闲+有历史），此时 `isTaskAlive`
@@ -618,6 +703,19 @@ async function revealTaskRow(taskId: string): Promise<void> {
     await new Promise<void>((resolve) => window.setTimeout(resolve, 16))
   }
   toast(t('omp.locateNotFound'), { type: 'info' })
+}
+
+/**
+ * 项目文件树入口：请工作台展开副窗口的「项目文件」tab。
+ *
+ * 为什么不在这里直接改状态：副窗口的显隐与 tab 存在 `session-ui-state`
+ * （按 tabId 隔离，键在会话上），侧栏拿不到那个 tabId；且副窗口只在会话态
+ * 渲染（欢迎态没有那块 grid），该由工作台判定并提示。用一个 window 事件
+ * 把「用户想打开哪个项目的文件树」送到工作台——与 `omp:context-changed`
+ * 同款的轻量跨面板通道。
+ */
+function openFileTree(cwd: string): void {
+  window.dispatchEvent(new CustomEvent<string>(FILE_TREE_OPEN_EVENT, { detail: cwd }))
 }
 
 /**
@@ -837,6 +935,15 @@ const projectDialog = ref<{ visible: boolean; path: string; name: string; type: 
   type: 'dev',
 })
 
+/**
+ * 编辑项目弹窗里的副目录草稿（omp `--add-dir` 的根）。
+ *
+ * 与主弹窗字段同一份 draft：打开时从 store 拷一份，保存时一次性写入，
+ * 取消不落库——与 ProjectTagsDialog 同一套模式。
+ * 主目录不在草稿里：它走 repathProject 的确认流程，不在本弹窗内直接改。
+ */
+const projectDirsDraft = ref<string[]>([])
+
 /** 业务类型选项：来自提示词 store 的动态类型（展示业务类型名称，而非内部编码） */
 const promptsStore = useOmpPromptsStore()
 const { typeLabel } = useBusinessTypeLabel()
@@ -849,14 +956,78 @@ function openProjectDialog(path: string) {
     name: projectsStore.projects[path]?.name ?? '',
     type: projectsStore.projectTypeOf(path),
   }
+  projectDirsDraft.value = [...projectsStore.projectExtraDirsOf(path)]
 }
 
 function saveProjectDialog() {
   const dialog = projectDialog.value
   projectsStore.setProjectType(dialog.path, dialog.type)
   projectsStore.renameProject(dialog.path, dialog.name)
+  projectsStore.setProjectExtraDirs(dialog.path, projectDirsDraft.value)
   dialog.visible = false
   toast(t('omp.projectSaved'), { type: 'success' })
+}
+
+/* ---------- 副目录草稿操作（编辑项目弹窗内） ---------- */
+
+/** 行显示名：目录 basename（两种分隔符都认，Windows 路径来自原生对话框） */
+function projectDirName(path: string): string {
+  const parts = path.split(/[\\/]/).filter(Boolean)
+  return parts.length ? parts[parts.length - 1] : path
+}
+
+function removeProjectDir(path: string): void {
+  projectDirsDraft.value = projectDirsDraft.value.filter((item) => item !== path)
+}
+
+/** 选择文件进行中：防重复点击把同一个文件加两遍 */
+const addingProjectDir = ref(false)
+
+/** 主目录搬家中：禁用弹窗内的修改按钮，避免连点开出两个选择框 */
+const repathing = ref(false)
+
+/**
+ * 添加副目录。
+ *
+ * 与主路径重复的由 store 的 setProjectExtraDirs 剔除（那一条判据只有一份）；
+ * 草稿内部重复在这里就挡掉，省得用户看到两行一样的目录。
+ */
+async function addProjectDir(): Promise<void> {
+  if (addingProjectDir.value) return
+  addingProjectDir.value = true
+  try {
+    const picked = await pickFolder(t('omp.projectDirsPick'))
+    if (!picked) return
+    if (projectDirsDraft.value.includes(picked)) {
+      toast(t('omp.projectDirsDuplicate'), { type: 'warning' })
+      return
+    }
+    projectDirsDraft.value = [...projectDirsDraft.value, picked]
+  } finally {
+    addingProjectDir.value = false
+  }
+}
+
+/**
+ * 编辑项目弹窗内的「修改主目录地址」。
+ *
+ * 复用 repathProject 全流程（存活会话检查 / 冲突检查 / 确认框 / 过户 + 别名表），
+ * 不在弹窗里直接改写路径——那套流程带确认与历史会话跟随，是「项目搬家」的既有契约。
+ * 成功后路径已变，弹窗继续开着会让下面的副目录草稿指向旧项目，所以关掉重开。
+ */
+async function repathFromProjectDialog(): Promise<void> {
+  if (repathing.value) return
+  const path = projectDialog.value.path
+  const group = visibleGroups.value.find((entry) => entry.cwd === path)
+  if (!group) return
+  repathing.value = true
+  try {
+    await repathProject(group)
+    // repathProject 内部失败会 toast 并停在原路径；成功则路径已过户，弹窗该关
+    if (projectsStore.projects[path] === undefined) projectDialog.value.visible = false
+  } finally {
+    repathing.value = false
+  }
 }
 
 /**
@@ -960,6 +1131,9 @@ async function onProjectCommand(item: MyDropdownItem, cwd: string) {
     case 'tags':
       openTagsDialog(cwd)
       break
+    case 'pin':
+      projectsStore.toggleProjectPin(cwd)
+      break
     case 'batchArchive':
       enterBatchMode(cwd)
       break
@@ -968,6 +1142,10 @@ async function onProjectCommand(item: MyDropdownItem, cwd: string) {
       break
     case 'archiveProject':
       await archiveProject(group)
+      break
+    // 取消标注：与二级色板选色同一条写入路径（null = 删键）
+    case 'clearLabel':
+      projectsStore.setProjectLabel(cwd, null)
       break
   }
 }
@@ -1213,7 +1391,40 @@ async function onTaskCommand(item: MyDropdownItem, task: { id: string; title: st
     case 'archive':
       await archiveSession(task)
       break
+    // 取消标注：与二级色板选色同一条写入路径（null = 删键）
+    case 'clearLabel':
+      projectsStore.setSessionLabel(task.id, null)
+      break
   }
+}
+
+/**
+ * 应用颜色标注（会话 / 项目共用一套 payload）。
+ *
+ * 由二级色板 SidebarLabelSubmenu 直接派发，不经主菜单 switch：主菜单的
+ * 「颜色标注」是哨兵项（command = 'labelGroup'），选中任何 case 都轮不到它。
+ *
+ * payload 非法时按清除处理：持久化可能被外部改写，渲染侧不能因此崩。
+ * 这是此前「点了颜色不生效」的根因——旧代码在主菜单 switch 里写
+ * `case 'label'`，而 command 是对象 `{ kind:'label', color }`，永远不相等，
+ * 于是所有色项点了都没反应（测试只覆盖菜单构造与 store 读写，没覆盖派发链路）。
+ */
+function applyLabel(taskId: string, item: MyDropdownItem): void {
+  const color = labelColorOfCommand(item.command)
+  projectsStore.setSessionLabel(taskId, color)
+}
+
+/** 项目标注：payload 同上 */
+function applyProjectLabel(cwd: string, item: MyDropdownItem): void {
+  const color = labelColorOfCommand(item.command)
+  projectsStore.setProjectLabel(cwd, color)
+}
+
+/** 从菜单 command 载荷里取出标注色（非法值 → null = 清除） */
+function labelColorOfCommand(command: MyDropdownItem['command']): LabelColor | null {
+  if (typeof command !== 'object' || command === null) return null
+  const color = (command as { kind?: unknown; color?: unknown }).color
+  return isLabelColor(color) ? color : null
 }
 
 /**
@@ -1562,6 +1773,20 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
               @visible-change="(visible: boolean) => onMenuVisibleChange(visible, 'project:' + group.cwd)"
               @command="(item: MyDropdownItem) => onProjectCommand(item, group.cwd)"
             >
+              <!-- 「颜色标注」一级项展开二级色板：8 个色名塞进主菜单会把整份菜单
+                   顶出矮窗口（用户 2026-11-20 反馈），这里换成 hover 展开的二级面板。
+                   挂在默认插槽下的 #item 作用域插槽里：MyDropdown 的 #item 每个菜单行
+                   都会走一遍，只对哨兵项替换内容，其余行仍走 MyDropdown 的默认渲染。 -->
+              <template #item="{ item }">
+                <SidebarLabelSubmenu
+                  v-if="item.command === LABEL_SUBMENU_COMMAND && openMenuKey === 'project:' + group.cwd"
+                  :current="projectsStore.projectLabelOf(group.cwd)"
+                  scope="project"
+                  :label="item.label ?? ''"
+                  @command="(sub: MyDropdownItem) => applyProjectLabel(group.cwd, sub)"
+                />
+                <template v-else>{{ item.label }}</template>
+              </template>
               <div class="wb-group-head">
                 <!-- 拖动手柄与折叠按钮同级，避免 button 内再嵌交互控件。 -->
                 <span class="drag-grip wb-group-grip" :title="t('omp.dragToReorder')" v-bind="handleProps" />
@@ -1579,7 +1804,17 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                     class="wb-group-caret"
                   />
                   <ProjectTypeBadge :type="group.type" />
+                  <!-- 颜色标注：项目名左侧 2px 竖条（会话的标注色同样来自 --label-* 令牌） -->
+                  <span
+                    v-if="projectsStore.projectLabelOf(group.cwd)"
+                    class="wb-group-label-bar"
+                    :style="{ '--label-color': labelColorVar(projectsStore.projectLabelOf(group.cwd)!) }"
+                    :title="t('omp.menuLabelColor')"
+                    aria-hidden="true"
+                  />
                   <span class="wb-group-name">{{ group.project }}</span>
+                  <!-- 置顶标记：与折叠箭头同级的组头图标（会话置顶同款 Top） -->
+                  <MyIcon v-if="projectsStore.isProjectPinned(group.cwd)" name="Top" class="wb-group-top" :title="t('omp.taskPin')" />
                 </button>
                 <!-- 右侧读数区：三档状态计数（绿运行中 / 黄已完成 / 红失败）+ 会话总数，
                      整组顶到行尾。auto 外边距挂在这层：计数框自身的 auto 只能有一段
@@ -1617,6 +1852,18 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                     @click="openTagsDialog(group.cwd)"
                   >
                     <MyIcon name="EditPen" />
+                  </button>
+                </MyTooltip>
+                <!-- 项目文件树：展开副窗口的「项目文件」tab。入口与编辑标签并排，
+                     同属「这个项目里有什么」的一组操作（标签是元数据，文件是内容）。 -->
+                <MyTooltip :content="t('omp.openFileTree')" placement="bottom">
+                  <button
+                    type="button"
+                    class="wb-group-tags-edit"
+                    :aria-label="`${t('omp.openFileTree')}: ${group.project}`"
+                    @click="openFileTree(group.cwd)"
+                  >
+                    <MyIcon name="FileTree" />
                   </button>
                 </MyTooltip>
                 <MyTooltip :content="t('omp.newSessionInProject')" placement="bottom">
@@ -1678,6 +1925,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                   :task="task"
                   :active="activeTaskId === task.id"
                   :pinned="projectsStore.isSessionPinned(task.id)"
+                  :label="projectsStore.sessionLabelOf(task.id)"
                   :alive="isTaskAlive(task.id)"
                   :awaiting-input="sessionAwaitingInput(task.id)"
                   :keep-alive="isSessionKeepAlive(task.id)"
@@ -1694,7 +1942,18 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                   @select="toggleBatchSelect(task.id)"
                   @kill="killSession(task.id)"
                   @command="(item: MyDropdownItem) => onTaskCommand(item, task)"
-                />
+                >
+                  <template #menu-item="{ item }">
+                    <SidebarLabelSubmenu
+                      v-if="item.command === LABEL_SUBMENU_COMMAND && openMenuKey === 'session:' + task.id"
+                      :current="projectsStore.sessionLabelOf(task.id)"
+                      scope="session"
+                      :label="item.label ?? ''"
+                      @command="(sub: MyDropdownItem) => applyLabel(task.id, sub)"
+                    />
+                    <template v-else>{{ item.label }}</template>
+                  </template>
+                </SidebarSessionRow>
                 <button
                   v-if="hasHiddenTasks(group) && !expandedGroups.has(group.cwd) && batchCwd !== group.cwd"
                   type="button"
@@ -1765,6 +2024,19 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                         "
                         @command="(item: MyDropdownItem) => onProjectCommand(item, group.cwd)"
                       >
+                        <template #item="{ item }">
+                          <SidebarLabelSubmenu
+                            v-if="
+                              item.command === LABEL_SUBMENU_COMMAND &&
+                              openMenuKey === 'tag:' + tagGroup.tag + ':' + group.cwd
+                            "
+                            :current="projectsStore.projectLabelOf(group.cwd)"
+                            scope="project"
+                            :label="item.label ?? ''"
+                            @command="(sub: MyDropdownItem) => applyProjectLabel(group.cwd, sub)"
+                          />
+                          <template v-else>{{ item.label }}</template>
+                        </template>
                         <div class="wb-tag-project-head" :title="group.cwd">
                           <span class="drag-grip wb-group-grip" :title="t('omp.dragToReorder')" v-bind="projectHandle" />
                           <!-- 项目子头与项目视图组头同语义：点击折叠/展开该项目下的会话。
@@ -1783,7 +2055,21 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                               class="wb-group-caret"
                             />
                             <ProjectTypeBadge :type="group.type" />
+                            <!-- 与项目视图组头同款：标注竖条 + 置顶图标（两个视图只是归并方式不同） -->
+                            <span
+                              v-if="projectsStore.projectLabelOf(group.cwd)"
+                              class="wb-group-label-bar"
+                              :style="{ '--label-color': labelColorVar(projectsStore.projectLabelOf(group.cwd)!) }"
+                              :title="t('omp.menuLabelColor')"
+                              aria-hidden="true"
+                            />
                             <span class="wb-tag-project-name">{{ group.project }}</span>
+                            <MyIcon
+                              v-if="projectsStore.isProjectPinned(group.cwd)"
+                              name="Top"
+                              class="wb-group-top"
+                              :title="t('omp.taskPin')"
+                            />
                           </button>
                           <span class="wb-group-metrics">
                             <template v-for="state in PROJECT_STATE_ORDER" :key="state">
@@ -1813,6 +2099,18 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                               @click="openTagsDialog(group.cwd)"
                             >
                               <MyIcon name="EditPen" />
+                            </button>
+                          </MyTooltip>
+                          <!-- 与项目视图同款：两个视图只是归并方式不同，项目这一层的
+                               可操作项必须一致（见文件头注释）。 -->
+                          <MyTooltip :content="t('omp.openFileTree')" placement="bottom">
+                            <button
+                              type="button"
+                              class="wb-group-tags-edit"
+                              :aria-label="`${t('omp.openFileTree')}: ${group.project}`"
+                              @click="openFileTree(group.cwd)"
+                            >
+                              <MyIcon name="FileTree" />
                             </button>
                           </MyTooltip>
                           <MyTooltip :content="t('omp.newSessionInProject')" placement="bottom">
@@ -1866,6 +2164,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                             :task="task"
                             :active="activeTaskId === task.id"
                             :pinned="projectsStore.isSessionPinned(task.id)"
+                            :label="projectsStore.sessionLabelOf(task.id)"
                             :alive="isTaskAlive(task.id)"
                             :awaiting-input="sessionAwaitingInput(task.id)"
                             :keep-alive="isSessionKeepAlive(task.id)"
@@ -1882,7 +2181,18 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                             @select="toggleBatchSelect(task.id)"
                             @kill="killSession(task.id)"
                             @command="(item: MyDropdownItem) => onTaskCommand(item, task)"
-                          />
+                          >
+                            <template #menu-item="{ item }">
+                              <SidebarLabelSubmenu
+                                v-if="item.command === LABEL_SUBMENU_COMMAND && openMenuKey === 'session:' + task.id"
+                                :current="projectsStore.sessionLabelOf(task.id)"
+                                scope="session"
+                                :label="item.label ?? ''"
+                                @command="(sub: MyDropdownItem) => applyLabel(task.id, sub)"
+                              />
+                              <template v-else>{{ item.label }}</template>
+                            </template>
+                          </SidebarSessionRow>
                           <button
                             v-if="hasHiddenTasks(group) && !expandedGroups.has(group.cwd) && batchCwd !== group.cwd"
                             type="button"
@@ -1935,6 +2245,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
           :task="entry.task"
           :active="activeTaskId === entry.task.id"
           :pinned="projectsStore.isSessionPinned(entry.task.id)"
+          :label="projectsStore.sessionLabelOf(entry.task.id)"
           :alive="isTaskAlive(entry.task.id)"
           :awaiting-input="sessionAwaitingInput(entry.task.id)"
           :keep-alive="isSessionKeepAlive(entry.task.id)"
@@ -1952,7 +2263,18 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
           @select="toggleBatchSelect(entry.task.id)"
           @kill="killSession(entry.task.id)"
           @command="(item: MyDropdownItem) => onTaskCommand(item, entry.task)"
-        />
+        >
+          <template #menu-item="{ item }">
+            <SidebarLabelSubmenu
+              v-if="item.command === LABEL_SUBMENU_COMMAND && openMenuKey === 'session:' + entry.task.id"
+              :current="projectsStore.sessionLabelOf(entry.task.id)"
+              scope="session"
+              :label="item.label ?? ''"
+              @command="(sub: MyDropdownItem) => applyLabel(entry.task.id, sub)"
+            />
+            <template v-else>{{ item.label }}</template>
+          </template>
+        </SidebarSessionRow>
         <!-- 预览条数与分组视图同阈值（外加运行中的会话）：还有藏着的行才给分页入口 -->
         <button
           v-if="visibleTimeEntries.length < timeEntries.length && !timeExpanded"
@@ -2077,7 +2399,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
     <MyDialog
       v-model="projectDialog.visible"
       :title="t('omp.menuProjectSettings')"
-      size="sm"
+      width="min(620px, calc(100vw - 48px))"
       :confirm-text="t('common.save')"
       :cancel-text="t('common.cancel')"
       @confirm="saveProjectDialog"
@@ -2105,7 +2427,41 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
           maxlength="40"
         />
       </div>
-      <p class="pd-hint" :title="projectDialog.path">{{ projectDialog.path }}</p>
+      <div class="pd-field">
+        <span class="pd-label">{{ t('omp.projectMainDirLabel') }}</span>
+        <div class="pd-main">
+          <p class="pd-hint" :title="projectDialog.path">{{ projectDialog.path }}</p>
+          <!-- 主目录只改地址不删除：它是项目的身份，删了项目就不存在。
+               走 repathProject 的完整搬家流程（确认 + 历史会话跟随）。 -->
+          <MyButton size="small" variant="secondary" outline :disabled="repathing" @click="repathFromProjectDialog">
+            {{ t('omp.menuRepathProject') }}
+          </MyButton>
+        </div>
+      </div>
+      <div class="pd-field">
+        <span class="pd-label">{{ t('omp.projectDirsTitle') }}</span>
+        <div class="pd-dirs">
+          <p class="pd-dirs-hint">{{ t('omp.projectDirsHint') }}</p>
+          <div v-if="projectDirsDraft.length" class="pd-dirs-list">
+            <div v-for="dir in projectDirsDraft" :key="dir" class="pd-dir-row" :title="dir">
+              <span class="pd-dir-name">{{ projectDirName(dir) }}</span>
+              <span class="pd-dir-path">{{ dir }}</span>
+              <MyButton
+                size="small"
+                variant="ghost-danger"
+                :aria-label="t('omp.projectDirsRemove')"
+                @click="removeProjectDir(dir)"
+              >
+                {{ t('omp.projectDirsRemove') }}
+              </MyButton>
+            </div>
+          </div>
+          <p v-else class="pd-dirs-empty">{{ t('omp.projectDirsEmpty') }}</p>
+          <MyButton size="small" variant="secondary" outline :loading="addingProjectDir" @click="addProjectDir">
+            {{ t('omp.projectDirsAdd') }}
+          </MyButton>
+        </div>
+      </div>
     </MyDialog>
 
     <RecycleBinDialog v-model="recycleVisible" />
@@ -2909,6 +3265,23 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
   white-space: nowrap;
 }
 
+/* 项目颜色标注：项目名左侧 2px 竖条。与会话标注同源（--label-* 令牌），
+   只是项目这一层不放整行底色——分组头已经有玻璃底与读数区，再铺一层会糊。 */
+.wb-group-label-bar {
+  flex-shrink: 0;
+  width: 2px;
+  height: 12px;
+  border-radius: $radius-full;
+  background: var(--label-color);
+}
+
+/* 项目置顶标记：与折叠箭头同级的小图钉（会话置顶同款 Top） */
+.wb-group-top {
+  flex-shrink: 0;
+  font-size: var(--font-size-metadata);
+  color: var(--accent);
+}
+
 /* 项目行最右：在该项目下新建会话（靠左的读数区已用 margin-left:auto 占住 auto 外边距） */
 .wb-group-add {
   display: inline-flex;
@@ -3078,5 +3451,68 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 主目录行：路径 + 「修改地址」按钮并排 */
+.pd-main {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: $space-2;
+  min-width: 0;
+}
+
+/* 副目录区：说明 + 列表 + 添加按钮 */
+.pd-dirs {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: $space-2;
+  min-width: 0;
+}
+
+.pd-dirs-hint {
+  margin: 0;
+  font-size: $fs-sm;
+  color: var(--text-tertiary);
+  line-height: 1.5;
+}
+
+.pd-dirs-list {
+  display: flex;
+  flex-direction: column;
+  gap: $space-1;
+  width: 100%;
+}
+
+.pd-dir-row {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  padding: $space-1 $space-2;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-sm;
+}
+
+.pd-dir-name {
+  flex: none;
+  font-size: $fs-sm;
+  color: var(--text-primary);
+}
+
+.pd-dir-path {
+  flex: 1;
+  min-width: 0;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pd-dirs-empty {
+  margin: 0;
+  font-size: $fs-sm;
+  color: var(--text-tertiary);
 }
 </style>

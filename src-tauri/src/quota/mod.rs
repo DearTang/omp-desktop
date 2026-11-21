@@ -1352,6 +1352,12 @@ fn load_sources(app: &tauri::AppHandle) -> Result<Vec<QuotaSource>, String> {
     if migrate_step_presets(&mut sources) {
         save_sources(app, &sources)?;
     }
+    // 「账号密码登录」曾拆成独立预设（newapi-account），后合并回
+    // newapi-balance + 凭据区 authFlow：读入时改写（幂等，落盘一次后不再触发）。
+    // 不迁的话用户那条源会显示成已下架的模板，且 UI 上没有入口改回去。
+    if migrate_newapi_account_preset(&mut sources) {
+        save_sources(app, &sources)?;
+    }
     // 分配账号档案（存量配置没有这个字段）：算完**立刻落盘**，
     // 让「哪个供应商用哪把会话」成为稳定事实——否则用户改一次配置
     // （设置页保存会把源挪到列表末尾）就可能让存量登录态易主。
@@ -1428,6 +1434,33 @@ fn decrypt_source_passwords(sources: &mut [QuotaSource]) -> bool {
         }
     }
     needs_save
+}
+
+/// `newapi-account`（已废弃的独立预设）→ `newapi-balance` + `authFlow`。
+/// 返回是否有源被改写（调用方据此决定要不要落盘）。
+///
+/// 幂等：`newapi-balance` 不在匹配条件里，迁过一次再读不会再次改写。
+/// `authFlow` 只在为空时补 `newapi-encrypted`——用户若手改过别的登录器预设，尊重原值。
+/// `extractor` 与已发布版本的默认脚本逐字相同时一并清空：那是我们生成的
+/// 写死 USD 系数版，不清的话迁移后余额继续按美元显示，新默认（自适应
+/// quota_per_unit）永远接管不了；用户手改过的脚本不动。
+fn migrate_newapi_account_preset(sources: &mut [QuotaSource]) -> bool {
+    let legacy_default = scripts::legacy_newapi_default_script();
+    let mut changed = false;
+    for source in sources.iter_mut() {
+        if source.preset != adapters::PRESET_NEWAPI_ACCOUNT {
+            continue;
+        }
+        source.preset = adapters::PRESET_NEWAPI.into();
+        if source.auth_flow.trim().is_empty() {
+            source.auth_flow = crate::quota::auth_presets::NEWAPI_ENCRYPTED.into();
+        }
+        if source.extractor.trim() == legacy_default.trim() {
+            source.extractor = String::new();
+        }
+        changed = true;
+    }
+    changed
 }
 
 /// 老 `request`（字段映射）→ `extractor`（提取脚本）。
@@ -1800,6 +1833,48 @@ mod tests {
             "明文密码在支持加密的平台上必须触发落盘迁移"
         );
         assert_eq!(sources[0].account_password, "plain-secret", "读入不改变值");
+    }
+
+    /// 废弃预设迁移：newapi-account → newapi-balance + authFlow；幂等；尊重已填的 authFlow。
+    #[test]
+    fn deprecated_newapi_account_preset_merges_into_balance() {
+        let mut sources = vec![QuotaSource {
+            preset: adapters::PRESET_NEWAPI_ACCOUNT.into(),
+            ..Default::default()
+        }];
+        assert!(migrate_newapi_account_preset(&mut sources), "废弃预设应被改写");
+        assert_eq!(sources[0].preset, adapters::PRESET_NEWAPI);
+        assert_eq!(sources[0].auth_flow, crate::quota::auth_presets::NEWAPI_ENCRYPTED);
+        assert!(!migrate_newapi_account_preset(&mut sources), "迁过一次不再改写");
+        // 用户手填过别的登录器预设时不覆盖
+        let mut manual = vec![QuotaSource {
+            preset: adapters::PRESET_NEWAPI_ACCOUNT.into(),
+            auth_flow: "account-password-bearer".into(),
+            ..Default::default()
+        }];
+        assert!(migrate_newapi_account_preset(&mut manual));
+        assert_eq!(manual[0].auth_flow, "account-password-bearer");
+        // 普通配置不动
+        let mut plain = vec![QuotaSource {
+            preset: adapters::PRESET_NEWAPI.into(),
+            ..Default::default()
+        }];
+        assert!(!migrate_newapi_account_preset(&mut plain));
+        // 存量默认脚本（写死 USD）要被清掉让新默认接管；手改过的保留
+        let mut with_default = vec![QuotaSource {
+            preset: adapters::PRESET_NEWAPI_ACCOUNT.into(),
+            extractor: scripts::legacy_newapi_default_script(),
+            ..Default::default()
+        }];
+        assert!(migrate_newapi_account_preset(&mut with_default));
+        assert_eq!(with_default[0].extractor, "", "旧默认脚本应被清空，让自适应版接管");
+        let mut hand_edited = vec![QuotaSource {
+            preset: adapters::PRESET_NEWAPI_ACCOUNT.into(),
+            extractor: "// 手改\nfunction extract(r){return{metrics:[]}}".into(),
+            ..Default::default()
+        }];
+        assert!(migrate_newapi_account_preset(&mut hand_edited));
+        assert!(hand_edited[0].extractor.contains("手改"), "用户脚本不动");
     }
 
     /// 密文密码读入：解密回明文，不再标记落盘（磁盘形态已正确）。

@@ -41,19 +41,11 @@ use crate::omp_bin::spawn_omp;
 /// shim 卡在交互提示上，不能让它拖住会话启动。
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// 进程级缓存：探测一次，之后复用。
-static RPC_UI_SUPPORTED: LazyLock<bool> = LazyLock::new(probe_rpc_ui_support);
+/// `omp --help` 全文：两项能力探测共用一次子进程（各跑一遍是白等两倍时间）。
+static HELP_TEXT: LazyLock<Option<String>> = LazyLock::new(probe_help_text);
 
-/// 当前 omp 是否支持 `--mode rpc-ui`（即能否开 ask 提问能力）。
-///
-/// 探测失败一律当"不支持"——退回 `--mode rpc` 仍能起会话，
-/// 而误判成"支持"会让会话秒退。
-pub(crate) fn supports_rpc_ui() -> bool {
-    *RPC_UI_SUPPORTED
-}
-
-/// 真正跑一次 `omp --help` 并在文本里找 `rpc-ui`。
-fn probe_rpc_ui_support() -> bool {
+/// 真正跑一次 `omp --help` 拿全文；失败（没装 / PATH 变了 / 超时）返回 None。
+fn probe_help_text() -> Option<String> {
     let mut child = match spawn_omp(&["--help"], None)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -61,7 +53,7 @@ fn probe_rpc_ui_support() -> bool {
         .spawn()
     {
         Ok(child) => child,
-        Err(_) => return false,
+        Err(_) => return None,
     };
 
     // 不逐行读 stdout：帮助文本有几十 KB，等进程退出一次性取更简单。
@@ -73,11 +65,11 @@ fn probe_rpc_ui_support() -> bool {
             Ok(None) => {
                 if Instant::now() >= deadline {
                     crate::omp_bin::kill_process_tree(&mut child);
-                    return false;
+                    return None;
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            Err(_) => return false,
+            Err(_) => return None,
         }
     }
 
@@ -94,7 +86,28 @@ fn probe_rpc_ui_support() -> bool {
         let _ = stderr.read_to_string(&mut buffer);
         output.push_str(&buffer);
     }
-    output.contains("rpc-ui")
+    Some(output)
+}
+
+/// 当前 omp 是否支持 `--mode rpc-ui`（即能否开 ask 提问能力）。
+///
+/// 探测失败一律当"不支持"——退回 `--mode rpc` 仍能起会话，
+/// 而误判成"支持"会让会话秒退。
+pub(crate) fn supports_rpc_ui() -> bool {
+    help_text().contains("rpc-ui")
+}
+
+/// 当前 omp 是否支持 `--add-dir`（多根工作区）。
+///
+/// 老 omp 收 `--add-dir` 会启动即退，所以项目配了附加目录也必须先探测；
+/// 不支持时那些目录被静默丢掉（退化成单工作区，功能缺失但不炸会话）。
+pub(crate) fn supports_add_dir() -> bool {
+    help_text().contains("--add-dir")
+}
+
+/// `omp --help` 全文（None = 探测失败；此时两项能力都按不支持处理）。
+fn help_text() -> &'static str {
+    HELP_TEXT.as_deref().unwrap_or("")
 }
 
 #[cfg(test)]

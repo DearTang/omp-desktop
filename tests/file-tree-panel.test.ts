@@ -1,0 +1,252 @@
+/**
+ * 文件树（FileTreePanel）的行为守护。
+ *
+ * 用户报的问题：项目文件 tab 的布局「一半树一半预览」不合理，选中颜色对比度
+ * 不协调。改为：树铺满整个 tab，双击目录展开下级、双击文件打开右侧预览浮层，
+ * 单击只选中。这里锁住四件事：
+ * 1. 目录节点不是叶子（展开箭头在）；
+ * 2. 点箭头会拉该层子项，且只拉一次（不重复请求）；
+ * 3. 过滤框能按节点名过滤已加载的层（EP 的 filter 在 lazy 下无效，
+ *    过滤由前端在 :data 上做）；
+ * 4. 单击只选中不打开、双击才打开（布局重设计的交互契约）。
+ */
+import { describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { flushPromises, mount } from '@vue/test-utils'
+import ElementPlus from 'element-plus'
+import { setupMyUII18n } from 'myui'
+import { i18n } from '@/languages'
+import FileTreePanel from '@/views/workbench/components/FileTreePanel.vue'
+import { listProjectDir, type ProjectDirEntry } from '@/services/omp/file-tree'
+
+const REPO_ROOT = process.cwd()
+
+setupMyUII18n(i18n)
+
+/** 已请求过的目录（按请求顺序）：用来断言「根层一次、点开才拉子层」 */
+const requested: string[] = []
+
+const ROOT: ProjectDirEntry[] = [
+  { name: 'src', path: 'src', isDir: true },
+  { name: 'docs', path: 'docs', isDir: true },
+  { name: 'a.ts', path: 'a.ts', isDir: false },
+]
+
+const SRC: ProjectDirEntry[] = [
+  { name: 'views', path: 'src/views', isDir: true },
+  { name: 'main.ts', path: 'src/main.ts', isDir: false },
+]
+
+vi.mock('@/services/omp/file-tree', () => ({
+  listProjectDir: vi.fn(async (_cwd: string, dir: string) => {
+    requested.push(dir)
+    if (dir === '') return ROOT
+    if (dir === 'src') return SRC
+    return []
+  }),
+}))
+
+function mountTree() {
+  return mount(FileTreePanel, {
+    props: { cwd: 'F:/demo' },
+    global: { plugins: [i18n, ElementPlus] },
+  })
+}
+
+/** 可见节点名：过滤走 EP filter（v-show 隐藏，DOM 仍保留），只数看得见的 */
+const labels = (wrapper: ReturnType<typeof mountTree>) =>
+  wrapper
+    .findAll('.file-tree-node-name')
+    .filter((node) => {
+      // jsdom 没有布局，按祖先链上有没有 display:none 判可见
+      let el: Element | null = node.element
+      while (el) {
+        if ((el as HTMLElement).style?.display === 'none') return false
+        el = el.parentElement
+      }
+      return true
+    })
+    .map((node) => node.text())
+
+describe('项目文件树', () => {
+  it('根层只请求一次，目录节点不是叶子（有展开箭头）', async () => {
+    requested.length = 0
+    const wrapper = mountTree()
+    await vi.waitFor(() => expect(labels(wrapper)).toEqual(['src', 'docs', 'a.ts']))
+
+    expect(requested).toEqual([''])
+    // 目录不带 is-leaf，文件带——前者才点得开
+    const classes = wrapper.findAll('.el-tree-node__expand-icon').map((node) => node.classes().join(','))
+    expect(classes[0]).not.toContain('is-leaf')
+    expect(classes[1]).not.toContain('is-leaf')
+    expect(classes[2]).toContain('is-leaf')
+    wrapper.unmount()
+  })
+
+  it('点目录箭头才拉子层，且该层只拉一次', async () => {
+    requested.length = 0
+    const wrapper = mountTree()
+    await vi.waitFor(() => expect(labels(wrapper)).toHaveLength(3))
+
+    await wrapper.findAll('.el-tree-node__expand-icon')[0]!.trigger('click')
+    await vi.waitFor(() => expect(labels(wrapper)).toEqual(['src', 'views', 'main.ts', 'docs', 'a.ts']))
+
+    // 再点一次（收起后重开）：children 已在手，不得再发请求
+    await wrapper.findAll('.el-tree-node__expand-icon')[0]!.trigger('click')
+    await wrapper.findAll('.el-tree-node__expand-icon')[0]!.trigger('click')
+    expect(requested).toEqual(['', 'src'])
+    wrapper.unmount()
+  })
+
+  it('过滤框按节点名过滤已加载层，清空恢复', async () => {
+    requested.length = 0
+    const wrapper = mountTree()
+    await vi.waitFor(() => expect(labels(wrapper)).toHaveLength(3))
+    await wrapper.findAll('.el-tree-node__expand-icon')[0]!.trigger('click')
+    await vi.waitFor(() => expect(labels(wrapper)).toHaveLength(5))
+
+    await wrapper.find('.file-tree-filter-input').setValue('main')
+    // EP 的 filter 遍历是异步的（每个子节点一拍微任务），等它收敛
+    await vi.waitFor(() => expect(labels(wrapper)).toEqual(['src', 'main.ts']))
+
+    await wrapper.find('.file-tree-filter-input').setValue('')
+    await vi.waitFor(() => expect(labels(wrapper)).toEqual(['src', 'views', 'main.ts', 'docs', 'a.ts']))
+    wrapper.unmount()
+  })
+
+  it('过滤不重建树：已展开目录保持展开、全程零重复请求', async () => {
+    requested.length = 0
+    const wrapper = mountTree()
+    await vi.waitFor(() => expect(labels(wrapper)).toHaveLength(3))
+    await wrapper.findAll('.el-tree-node__expand-icon')[0]!.trigger('click')
+    await vi.waitFor(() => expect(labels(wrapper)).toHaveLength(5))
+
+    await wrapper.find('.file-tree-filter-input').setValue('main')
+    await vi.waitFor(() => expect(labels(wrapper)).toEqual(['src', 'main.ts']))
+    // :data 引用未变 → EP 节点未重建，src 仍是展开态（修前：塌回去）
+    expect(wrapper.findAll('.el-tree-node')[0]!.classes()).toContain('is-expanded')
+
+    await wrapper.find('.file-tree-filter-input').setValue('')
+    await vi.waitFor(() => expect(labels(wrapper)).toEqual(['src', 'views', 'main.ts', 'docs', 'a.ts']))
+    // 过滤前中后不重复请求任何目录
+    expect(requested).toEqual(['', 'src'])
+    wrapper.unmount()
+  })
+
+  it('列目录失败后同一目录可重试（失败走 reject 而不是 resolve）', async () => {
+    requested.length = 0
+    const wrapper = mountTree()
+    await vi.waitFor(() => expect(labels(wrapper)).toHaveLength(3))
+
+    // src 第一次失败（null）：修前 resolve([]) 会置 loaded=true，节点永久拉不出。
+    // mockImplementationOnce 而非 mockResolvedValueOnce：后者绕过基线实现，
+    // requested 里不会记这次调用
+    vi.mocked(listProjectDir).mockImplementationOnce(async (_cwd: string, dir: string) => {
+      requested.push(dir)
+      return null
+    })
+    await wrapper.findAll('.el-tree-node__expand-icon')[0]!.trigger('click')
+    await flushPromises()
+    expect(requested).toEqual(['', 'src'])
+
+    // 再点箭头必须重新请求并成功
+    await wrapper.findAll('.el-tree-node__expand-icon')[0]!.trigger('click')
+    await vi.waitFor(() => expect(labels(wrapper)).toEqual(['src', 'views', 'main.ts', 'docs', 'a.ts']))
+    expect(requested.filter((dir) => dir === 'src')).toHaveLength(2)
+    wrapper.unmount()
+  })
+
+  it('并发展开两个目录：慢响应的目录不得卡死在加载态', async () => {
+    requested.length = 0
+    const { promise: srcPromise, resolve: releaseSrc } = Promise.withResolvers<ProjectDirEntry[]>()
+    vi.mocked(listProjectDir).mockImplementation(async (_cwd: string, dir: string) => {
+      requested.push(dir)
+      if (dir === 'src') return srcPromise
+      if (dir === 'docs') return [{ name: 'guide.md', path: 'docs/guide.md', isDir: false }]
+      if (dir === '') return ROOT
+      return []
+    })
+    const wrapper = mountTree()
+    await vi.waitFor(() => expect(labels(wrapper)).toHaveLength(3))
+
+    await wrapper.findAll('.el-tree-node__expand-icon')[0]!.trigger('click') // src：挂起
+    await wrapper.findAll('.el-tree-node__expand-icon')[1]!.trigger('click') // docs：先回
+    await vi.waitFor(() => expect(labels(wrapper)).toContain('guide.md'))
+
+    // src 的响应最后才到：修前直接 return 不 resolve，src 永久卡 loading
+    releaseSrc(SRC)
+    await vi.waitFor(() => expect(labels(wrapper)).toContain('main.ts'))
+    expect(requested).toEqual(['', 'src', 'docs'])
+    wrapper.unmount()
+    // 本用例整体换掉了 mock 实现，还原成工厂里的基线实现
+    vi.mocked(listProjectDir).mockRestore()
+  })
+
+  it('列目录失败（命令层不可用）时显示失败文案而不是空目录', async () => {
+    requested.length = 0
+    vi.mocked(listProjectDir).mockResolvedValueOnce(null)
+    const wrapper = mountTree()
+    await vi.waitFor(() => expect(wrapper.text()).toContain('读取目录失败'))
+    wrapper.unmount()
+  })
+
+  // ── 布局重设计后的交互契约（2026-11-19）──
+  it('单击文件只选中不打开，双击才打开预览', async () => {
+    const wrapper = mountTree()
+    await vi.waitFor(() => expect(labels(wrapper)).toHaveLength(3))
+    const file = wrapper.findAll('.file-tree-node')[2]!
+    await file.trigger('click')
+    // 单击：行内高亮，不向上抛 open-file
+    expect(file.classes()).toContain('is-selected')
+    expect(wrapper.emitted('open-file')).toBeUndefined()
+
+    await file.trigger('dblclick')
+    expect(wrapper.emitted('open-file')).toEqual([['a.ts']])
+    wrapper.unmount()
+  })
+
+  it('双击目录展开下级（不依赖箭头），收起需再点箭头', async () => {
+    requested.length = 0
+    const wrapper = mountTree()
+    await vi.waitFor(() => expect(labels(wrapper)).toHaveLength(3))
+    await wrapper.findAll('.file-tree-node')[0]!.trigger('dblclick')
+    await vi.waitFor(() => expect(labels(wrapper)).toHaveLength(5))
+    expect(requested).toEqual(['', 'src'])
+    wrapper.unmount()
+  })
+
+  it('底部常驻交互提示：告知双击打开与回车等价', async () => {
+    const wrapper = mountTree()
+    await vi.waitFor(() => expect(labels(wrapper)).toHaveLength(3))
+    expect(wrapper.find('.file-tree-hint').text()).toContain('双击')
+    wrapper.unmount()
+  })
+
+  // ── 铺满副窗的布局契约（2026-11-21）──
+  it('树体铺满副窗：max-height 覆盖必须走 :global 双类名（三条静默失效路径已实测）', async () => {
+    const wrapper = mountTree()
+    await vi.waitFor(() => expect(labels(wrapper)).toHaveLength(3))
+
+    // 前提事实：class 由 MyTree 合进 ElTree 根元素，而该元素上**只有 myui 的
+    // scope 属性**（data-v-086ccf4a），没有父组件的。这决定了下面三条路径全废：
+    //   :deep(.my-tree__body) → 后代关系，不命中
+    //   .file-tree-body     → 带父 scope id，不命中
+    //   :global(.my-tree__body) → (0,1,0)，输给 myui 的 (0,2,0)
+    const body = wrapper.find('.my-tree__body')
+    expect(body.exists()).toBe(true)
+    expect(body.classes()).toContain('file-tree-body')
+    expect(body.classes()).toContain('el-tree')
+
+    const source = readFileSync(resolve(REPO_ROOT, 'src/views/workbench/components/FileTreePanel.vue'), 'utf8')
+    const css = source.slice(source.indexOf('<style'))
+    // 唯一生效的写法：:global 双类名（.el-tree + .my-tree__body）+ html 前缀
+    expect(css).toMatch(/:global\(html \.el-tree\.my-tree__body\)/)
+    expect(css).toMatch(/max-height:\s*none/)
+    // flex:1 同样必需：max-height:none 只解除 420px 截断，flex 项默认
+    // flex:0 1 auto 取内容高度，空目录时树体仍停在空态块那一百来 px
+    expect(css).toMatch(/:global\(html \.el-tree\.my-tree__body\)\s*\{[^}]*flex:\s*1 1 auto/s)
+    expect(css).toMatch(/:global\(html \.my-tree\)\s*\{[^}]*flex:\s*1 1 auto/s)
+    wrapper.unmount()
+  })
+})

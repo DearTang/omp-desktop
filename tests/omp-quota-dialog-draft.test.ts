@@ -220,7 +220,7 @@ describe('StepFun 查询模板（step-plan / step-plan-intl）', () => {
   })
 })
 
-describe('登录器预设（newapi-account）的模板切换', () => {
+describe('登录器（账号密码登录）的模板切换', () => {
   it('切走账号密码版必须清掉 authFlow：残留会让 Rust 侧继续走登录器通道', async () => {
     const source = blankQuotaSource('relay', '中转站')
     source.enabled = true
@@ -235,17 +235,30 @@ describe('登录器预设（newapi-account）的模板切换', () => {
       return found
     }
 
-    chip('账号密码登录').click()
-    await wrapper.vm.$nextTick()
-    expect(vm.draft.preset).toBe('newapi-account')
-    expect(vm.draft.authFlow).toBe('newapi-encrypted')
-
-    // 切回 token 版：authFlow 必须清空，否则 Rust resolve_credential 见
-    // 非空 authFlow 就走账号密码登录，用户手填的 token 被完全绕过
+    // 登录器没有独立 preset（14cbb88 起合并进 newapi-balance）：先切到中转站
+    // 模板，「账号密码登录」才作为凭据单选出现
     chip('New API / one-api 中转站').click()
     await wrapper.vm.$nextTick()
+    // el-radio 渲染成 label，按钮查询找不到它——按 label 文本直接点
+    const loginRadio = [...document.body.querySelectorAll<HTMLElement>('label')].find((label) =>
+      label.textContent?.includes('账号密码登录'),
+    )
+    expect(loginRadio, 'newapi-balance 下应出现「账号密码登录」凭据单选').toBeTruthy()
+    loginRadio!.click()
+    await wrapper.vm.$nextTick()
     expect(vm.draft.preset).toBe('newapi-balance')
+    expect(vm.draft.credential).toBe('login')
+    // credential 的 watch 单向写 authFlow（见 normalizeDraft 的注释）
+    expect(vm.draft.authFlow).toBe('newapi-encrypted')
+
+    // 切到别的模板：authFlow 必须清空，否则 Rust resolve_credential 见
+    // 非空 authFlow 就走账号密码登录，用户手填的 token 被完全绕过
+    chip('通用 HTTP 接口').click()
+    await wrapper.vm.$nextTick()
+    expect(vm.draft.preset).toBe('generic-http')
     expect(vm.draft.authFlow).toBe('')
+    // credential 也要归位：'login' 只在 newapi-balance 下有意义
+    expect(vm.draft.credential).toBe('providerKey')
   })
 })
 

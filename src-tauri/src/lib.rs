@@ -353,6 +353,8 @@ pub fn run() {
                 context_files::restore_context_backup,
                 context_files::prune_context_backups,
                 file_search::search_project_files,
+                file_search::list_project_dir,
+                file_search::read_project_file,
                 evolution::evolution_status,
                 evolution::evolution_scan,
                 evolution::evolution_set_enabled,

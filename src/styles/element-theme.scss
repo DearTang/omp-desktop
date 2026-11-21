@@ -436,6 +436,88 @@ html .el-popper.perf-panel-popper {
   font-size: $fs-xs;
 }
 
+// 侧栏「颜色标注」的二级色板（SidebarLabelSubmenu）：
+// 每行是「色点 + 色名」，却被 myui 的
+// `.my-dropdown .el-dropdown-menu__item { min-width:140px }` 撑到 143px——
+// 和主菜单同宽，右侧一大片空白（用户 2026-11-20 反馈「内容与宽度差异较大」）。
+//
+// 这里把宽度还给内容：min-width 归零、行高 16px（比菜单项的 22px 紧一档，
+// 八行色板总高控制在视口内）。
+// 勾选若不占位就会把整行内容挤得左移（实测占位时选中行色点 left 155、
+// 未选中 166，整列参差），故用绝对定位贴在行尾。
+// 必须写在全局：二级色板 teleport 到 body（否则会被主菜单的滚动层裁掉），
+// 组件 scoped 样式够不到。双类选择器提权到 (0,2,1)，稳压库侧 (0,1,1)。
+// 钩子是行内的 `.label-swatch`（popper 类名被 myui 写死，加不上去）；
+// `.my-dropdown__item-body` 由 myui 渲染，应用侧只追加 label-swatch。
+// 注意是后代选择器：myui 在 #item 插槽外面还包了一层自己的
+// span.my-dropdown__item-body，label-swatch 是它的子节点，不是行的直接子元素。
+html .my-dropdown .el-dropdown-menu__item:has(.label-swatch) {
+  position: relative;
+  min-width: 0;
+  /* 右侧给勾选留位：选中勾绝对定位在行尾，文字不能顶到那里被压。
+     12px 内边距 + 勾选 14px + 4px 间隙 = 右内边距收到 30px。 */
+  padding: 3px 30px 3px 12px;
+  line-height: 16px;
+}
+
+/* 色点：直径 10px，与侧栏会话行标注描边同源（--label-* 令牌，
+   由组件内联 --label-color 传入，样式不落地 hex）。 */
+html .my-dropdown .my-dropdown__item-body .label-swatch-dot {
+  flex-shrink: 0;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--label-color, var(--text-disabled));
+}
+
+/* 色名：跟随菜单项字号，不另设字重——色点已是主线索，文字是确认用的兜底。
+   同时压掉 myui 给选中行加的 600 字重与 accent 文字色：色板里八行文字要
+   一样重、同色，选中与否由色点右侧那枚勾表示（实测选中行文字会变粗变蓝）。
+   两条规则分别命中选中/未选中行，优先级都高于 myui 的 `.my-dropdown
+   .el-dropdown-menu__item.is-selected{color:var(--accent);font-weight:600}`。 */
+html .my-dropdown .el-dropdown-menu__item:has(.label-swatch) .label-swatch-name,
+html .my-dropdown .el-dropdown-menu__item.is-selected:has(.label-swatch) .label-swatch-name {
+  font-size: var(--fs-sm, 13px);
+  font-weight: 400;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+/* 一级「颜色标注」行：EP 把 hover 事件绑在 button.wb-label-submenu-trigger 上，
+   而 button 被中间两层 inline-flex（myui 的 .my-dropdown__item-body 与 EP 的
+   .el-dropdown）收成文字宽，鼠标必须精确指到「颜色标注」四个字才展开二级
+   色板（用户 2026-11-21 反馈「应该鼠标放到对应选项行上就展开」）。
+   这里把 li 的 padding 移进 button，并让中间两层横向铺满，hover 区因此
+   等于整行，与其它菜单行逐像素重合（行高仍是 5+22+5=32）。
+   :has() 的钩子是 .wb-label-submenu——popper 类名被 myui 写死，加不上去。 */
+html .my-dropdown .el-dropdown-menu__item:has(.wb-label-submenu) {
+  padding: 0;
+}
+
+/* myui 那层包装是 inline-flex + gap:8px，与应用侧的色点/色名间距一致。 */
+html .my-dropdown .el-dropdown-menu__item:has(.label-swatch) > .my-dropdown__item-body {
+  gap: 8px;
+}
+
+/* 同上：一级项里两层包装都要铺满，button 才拿得到整行宽度。
+   min-width:0 必须有：myui 给 .my-dropdown__item-body 设了 min-width:0，
+   但 EP 的 .el-dropdown 没有，文字过长时会撑破菜单。 */
+html .my-dropdown .el-dropdown-menu__item:has(.wb-label-submenu) > .my-dropdown__item-body {
+  flex: 1;
+  min-width: 0;
+}
+
+/* 选中勾（myui 对 selected 项自动追加）：绝对定位贴在行尾，
+   不占 flex 位，色点与色名因此保持一条直线、选中行也不移位。 */
+html .my-dropdown .el-dropdown-menu__item:has(.label-swatch) .my-dropdown__check {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  margin-left: 0;
+  pointer-events: none;
+}
+
 
 // 卡片 hover 微光（用于 .panel 和 .glass-panel 的交互态可按需叠加）
 html .el-card:hover {
@@ -552,8 +634,13 @@ html .el-upload-list__item {
 }
 
 // 树 / 树选择
+// 配色走中性表面层级而不是 accent-subtle：半透明主题色当 hover 底时，
+// 行与行之间只剩「色相深浅」可辨，密集列表里糊成一片（文件树 2026-11-19
+// 重设计时用户报「选中颜色对比度不协调」）。现在 hover 是极淡白、选中交给
+// 组件自己画（--bg-elevated 底 + 左侧 accent 标），accent 只出现在
+// 「当前选中」这一处，与全应用「单一强调色用于选中态」的基线一致。
 html .el-tree {
-  --el-tree-node-hover-bg-color: var(--accent-subtle);
+  --el-tree-node-hover-bg-color: oklch(1 0 0 / 4%);
   --el-tree-text-color: var(--text-secondary);
   --el-tree-expand-icon-color: var(--text-tertiary);
   background: transparent;
@@ -561,6 +648,12 @@ html .el-tree {
 }
 html .el-tree-select__popper .el-tree-node.is-current > .el-tree-node__content {
   color: var(--accent);
+}
+
+// 浅色主题的 hover：暗色那块用「极淡白」，浅底下同值等于没有，
+// 换成极淡的主题色相（同一族、可辨但不抢选中态）。
+html.light .el-tree {
+  --el-tree-node-hover-bg-color: oklch(0.51 0.13 var(--accent-hue) / 6%);
 }
 
 // 穿梭框

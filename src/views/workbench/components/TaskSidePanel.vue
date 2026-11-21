@@ -15,6 +15,8 @@ import { useLocale } from '@/composables/useLocale'
 import { MyIcon } from '@/components/MyUI'
 import AgentDetailPanel from './AgentDetailPanel.vue'
 import TerminalRunPanel from './TerminalRunPanel.vue'
+import FileTreePanel from './FileTreePanel.vue'
+import FileViewPane from './FileViewPane.vue'
 import { useSessionUi, type SideTab } from './session-ui-state'
 import { AGENT_STATE_LABEL_KEYS, subagentStateOf, type AgentRun, type TerminalRun } from './task-hud'
 import { agentRunStateSemantics, statusCssStyle } from '@/services/omp/status-semantics'
@@ -30,6 +32,12 @@ const props = defineProps<{
   detached: SubagentView[]
   /** 归属会话：子智能体详情要靠它拉子会话转录 */
   session?: OmpSession | null
+  /**
+   * 当前会话的工作区：项目文件 tab 的文件树根。
+   * 有默认值而非必填：会话态之外的挂载（测试 / 预览）没有工作区，
+   * 此时 tab 显示「没有工作区」提示而不是树。
+   */
+  workspace?: string
 }>()
 const emit = defineEmits<{ 'open-subagents': [] }>()
 
@@ -105,11 +113,15 @@ const agentCount = computed(
 const TABS: Array<{ key: Exclude<SideTab, ''>; labelKey: string; icon: string }> = [
   { key: 'agents', labelKey: 'omp.sideTabAgents', icon: 'Robot' },
   { key: 'terminal', labelKey: 'omp.sideTabTerminal', icon: 'Terminal' },
+  { key: 'files', labelKey: 'omp.sideTabFiles', icon: 'FileTree' },
 ]
 
 function tabCount(key: Exclude<SideTab, ''>): number {
   if (key === 'agents') return agentCount.value
-  return props.runs.length
+  // 只有终端 tab 显示调用条数：新增 tab（如项目文件）若落进默认分支，
+  // 角标会把终端条数挂到无关 tab 上
+  if (key === 'terminal') return props.runs.length
+  return 0
 }
 
 function selectTab(tab: Exclude<SideTab, ''>): void {
@@ -255,6 +267,27 @@ function focusRun(id: string): void {
         </template>
         <TerminalRunPanel v-else :run="focusedRun" @close="sessionUi.focusedRunId = ''" />
       </div>
+
+      <!-- 项目文件：**树与预览二选一**，同一块 tab 位置轮换。
+           2026-11-20 前是并置（树铺满 + 右侧 68% 浮层），副窗只有 320-520px，
+           各分一半后树点不动、代码要横向滚，且 myui 的 max-height 420px 让树
+           下方一片空白。现在双击文件时预览整块接管 tab，左上角「返回」回到树。 -->
+      <div v-else-if="sessionUi.sideTab === 'files'" class="side-pane side-files" role="tabpanel">
+        <FileTreePanel
+          v-if="props.workspace && !sessionUi.focusedFilePath"
+          class="side-files-tree"
+          :cwd="props.workspace"
+          @open-file="sessionUi.focusedFilePath = $event"
+        />
+        <FileViewPane
+          v-else-if="props.workspace"
+          class="side-files-view"
+          :cwd="props.workspace"
+          :path="sessionUi.focusedFilePath"
+          @close="sessionUi.focusedFilePath = ''"
+        />
+        <p v-else class="side-empty">{{ t('omp.fileTreeNeedWorkspace') }}</p>
+      </div>
     </div>
   </aside>
 </template>
@@ -371,6 +404,30 @@ function focusRun(id: string): void {
   flex-direction: column;
   min-height: 0;
   flex: 1 1 auto;
+}
+
+/* 项目文件 tab：树与预览二选一，都铺满这块 tab。
+   2026-11-20 前这里还兼作浮层的定位上下文（position: relative）与
+   容器查询上下文（container-type: inline-size，给预览的 @container
+   断点用）——预览改成整块接管后两者都不再需要。 */
+.side-files {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1 1 auto;
+}
+
+.side-files-tree {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+}
+
+.side-files-view {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
 }
 
 .side-pane {

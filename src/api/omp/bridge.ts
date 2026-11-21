@@ -6,7 +6,7 @@
  */
 import type { RawFrame } from './types'
 import { webBridgeDispatch, webEventSource } from './web-bridge'
-import { logError } from '@/services/logger'
+import { logError, logWarn } from '@/services/logger'
 
 type EventPayload = Record<string, unknown>
 type EventHandler = (payload: EventPayload) => void
@@ -81,12 +81,88 @@ export async function invokeCommand<T>(cmd: string, args?: EventPayload): Promis
   }
   const { invoke } = await import('@tauri-apps/api/core')
   try {
-    return await invoke<T>(cmd, args)
+    return await invoke<T>(cmd, args ?? {})
   } catch (cause) {
     const err = toError(cause)
-    // 命令失败统一落日志（Rust 侧 Err 文案 + 命令名），排查后端问题时可全文检索
-    logError('invoke', `命令 ${cmd} 失败`, { message: err.message })
+    // 命令失败统一落日志（Rust 侧 Err 文案 + 命令名），排查后端问题时可全文检索。
+    //
+    // 但**级别按失败性质分流**，否则预期性失败会把 app-error.log 刷爆：
+    // 配额/登录态类命令每 30s 一轮全源查询，「未登录该账号」「未配置查询地址」
+    // 是用户尚未完成配置的正常状态，不是故障。实测 2026-11-19 一天
+    // quota_query_test 刷了 1782 条 ERROR、minimax_reset_status 538 条，
+    // 真正的故障被埋在里面看不见。这类降为 WARN；其余仍按 ERROR。
+    //
+    // 同一命令短时间内重复同一文案时只落第一条：降级后仍是每 30s 一条，
+    // 限流让日志反映"发生过"而不淹没有用信息。
+    if (isExpectedFailure(cmd, err.message)) {
+      logExpectedFailure(cmd, err.message)
+    } else {
+      logError('invoke', `命令 ${cmd} 失败`, { message: err.message })
+    }
     throw err
+  }
+}
+
+/**
+ * 预期性失败：用户尚未完成配置 / 尚未登录某账号时的正常返回。
+ *
+ * 这些文案由 Rust 侧在 quota / *_reset_status 系列命令里给出，判据是文案模式
+ * 而不是命令名——同一命令也能返回真故障（网络错误、HTTP 5xx），那些仍要走 ERROR。
+ * 导出供单测直接覆盖判定表（改错一个词就会把真故障降级成 WARN，无人发现）。
+ */
+export function isExpectedFailure(cmd: string, message: string): boolean {
+  if (EXPECTED_FAILURE_COMMANDS[cmd] !== true) return false
+  return EXPECTED_FAILURE_PATTERNS.some((pattern) => pattern.test(message))
+}
+
+/** 会返回「未配置/未登录」这类预期性失败的命令（轮询或状态查询，失败不影响其它功能） */
+export const EXPECTED_FAILURE_COMMANDS: Record<string, true> = {
+  quota_query_test: true,
+  quota_refresh_all: true,
+  minimax_reset_status: true,
+  zcode_reset_status: true,
+}
+
+/** 预期性失败的文案特征（Rust 侧同源文案，见 quota/mod.rs、minimax_reset.rs、zcode_reset.rs）。
+ *  只匹配"用户还没配好"这一族——网络失败、HTTP 状态码、超时都不在其中，
+ *  那些是真故障，必须留在 ERROR 档。 */
+export const EXPECTED_FAILURE_PATTERNS = [
+  /尚未获取/,
+  /尚未捕获/,
+  /尚未登录/,
+  /未配置/,
+  /请先登录/,
+  /请先在/,
+  /还是空的/,
+  // Base URL 填成相对路径（最常见：只写了 /api/user/self）：
+  // Rust 侧文案是「查询地址不是合法的 URL：…（relative URL without a base）」
+  /不是合法的 URL/,
+  /只支持 http\/https/,
+]
+
+/** 预期性失败的限流窗：同一命令 + 同一文案在此窗口内只落一条 */
+const EXPECTED_FAILURE_DEDUPE_MS = 10 * 60_000
+const expectedFailureLastLogged = new Map<string, number>()
+
+/**
+ * 限流判定：这条要不要落日志。`now` 由调用方给（毫秒时间戳）——纯函数才能被单测
+ * 驱动，否则只能等真实 10 分钟。
+ */
+export function shouldLogExpectedFailure(cmd: string, message: string, now: number): boolean {
+  const key = `${cmd}\u0000${message}`
+  if ((expectedFailureLastLogged.get(key) ?? 0) + EXPECTED_FAILURE_DEDUPE_MS > now) return false
+  expectedFailureLastLogged.set(key, now)
+  return true
+}
+
+/** 清空限流表。只给测试用：用例之间要干净的起点，生产无调用方。 */
+export function resetExpectedFailureThrottleForTests(): void {
+  expectedFailureLastLogged.clear()
+}
+
+function logExpectedFailure(cmd: string, message: string): void {
+  if (shouldLogExpectedFailure(cmd, message, Date.now())) {
+    logWarn('invoke', `命令 ${cmd} 返回预期性失败（未配置/未登录）`, { message })
   }
 }
 

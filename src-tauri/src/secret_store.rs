@@ -160,7 +160,7 @@ mod tests {
     /// （非 Windows 上 protect 是恒等，测试同样成立——锁的是契约不是算法。）
     #[test]
     fn round_trip_preserves_the_plain_value() {
-        let plain = "tangli45678200";
+        let plain = "e2e-plain-password";
         let stored = protect(plain);
         assert_ne!(stored, plain, "落盘形态不能等于明文");
         assert!(is_protected(&stored), "要带算法前缀");

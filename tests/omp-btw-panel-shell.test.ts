@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi, beforeEach } from 'vitest'
+import { defineComponent, h } from 'vue'
 import { mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import ElementPlus from 'element-plus'
@@ -7,7 +8,39 @@ import { i18n } from '@/languages'
 import { renderMarkdown } from '@/services/omp/markdown'
 import BtwPanel from '@/views/workbench/components/BtwPanel.vue'
 
+/** 剪贴板文件路径的桩：真实实现读 Windows CF_HDROP，见 src-tauri/src/clipboard_files.rs */
+const clipboardFilePaths = vi.fn(async (): Promise<string[]> => [])
+/** 选文件对话框的桩 */
+const pickFiles = vi.fn(async (): Promise<string[]> => [])
+
+vi.mock('@/api/omp/commands', () => ({
+  clipboardFilePaths: () => clipboardFilePaths(),
+  pickFiles: () => pickFiles(),
+}))
+
 setupMyUII18n(i18n)
+
+/**
+ * el-input 轻量替身：BtwPanel 的输入面走 MyTextArea（底层是 ElInput），
+ * 真实组件在测试环境里的 autosize 会因量不到 offsetHeight 抛未处理拒绝。
+ * 与 omp-composer / omp-composer-session-isolation 同一口径。
+ */
+const ElInputStub = defineComponent({
+  name: 'ElInput',
+  inheritAttrs: true,
+  props: {
+    modelValue: { type: String, default: '' },
+    autosize: { type: Object, default: undefined },
+  },
+  emits: ['update:modelValue'],
+  setup(props, { emit }) {
+    return () =>
+      h('textarea', {
+        value: props.modelValue,
+        onInput: (event: Event) => emit('update:modelValue', (event.target as HTMLTextAreaElement).value),
+      })
+  },
+})
 
 /**
  * 侧问面板的两种宿主形态。
@@ -140,6 +173,128 @@ describe('侧问问答渲染', () => {
     // 标题文本而非标签；浏览器里标题正常渲染（见截图核对）
     expect(wrapper.text()).toContain('实施计划')
     expect(wrapper.find('.plan-card').exists()).toBe(false)
+    wrapper.unmount()
+  })
+})
+
+describe('侧问附件（粘贴 / 选择）', () => {
+  /**
+   * 造一个带 file item 的 paste 事件（与 composer-image-split 同口径）。
+   * jsdom 的 ClipboardEvent 拿不到 CF_HDROP，文件路径由 clipboardFilePaths 桩给出。
+   */
+  function pasteEvent(options: { text?: string; files?: Array<{ type: string; name?: string }> } = {}): {
+    event: ClipboardEvent
+    prevented: () => boolean
+  } {
+    let prevented = false
+    const files = (options.files ?? []).map((spec) => new File(['x'], spec.name ?? 'notes.txt', { type: spec.type }))
+    const clipboardData = {
+      items: files.map((file) => ({ kind: 'file', type: file.type, getAsFile: () => file })),
+      getData: (type: string) => (type === 'text/plain' ? (options.text ?? '') : ''),
+    }
+    const event = {
+      clipboardData,
+      preventDefault: () => {
+        prevented = true
+      },
+    } as unknown as ClipboardEvent
+    return { event, prevented: () => prevented }
+  }
+
+  beforeEach(() => {
+    clipboardFilePaths.mockReset()
+    clipboardFilePaths.mockResolvedValue([])
+    pickFiles.mockReset()
+    pickFiles.mockResolvedValue([])
+  })
+
+  /** 记下 btw 调用的参数 */
+  function mountWithSpy() {
+    setActivePinia(createPinia())
+    const calls: Array<{ question: string; recordId?: string }> = []
+    const wrapper = mount(BtwPanel, {
+      props: {
+        session: {
+          state: { btw: [] },
+          btw: async (question: string, recordId?: string) => {
+            calls.push({ question, ...(recordId ? { recordId } : {}) })
+          },
+          btwHistory: async () => {},
+        } as never,
+        modelValue: true,
+        embedded: true,
+      },
+      global: { plugins: [i18n, ElementPlus], stubs: { ElInput: ElInputStub } },
+    })
+    return { wrapper, calls }
+  }
+
+  /**
+   * 侧问输入面必须与主输入栏同权：能粘贴附件、能手选附件。
+   *
+   * 用户报的问题：往会话追加内容（侧问）时想像会话窗口那样粘贴附件，此前做不到。
+   */
+  it('输入面挂了 paste 监听，且有添加附件按钮', () => {
+    const { wrapper } = mountWithSpy()
+    expect(wrapper.find('.btw-attach-btn').exists()).toBe(true)
+    // MyTextArea 透传的 @paste 落在内层 textarea 上
+    const textarea = wrapper.find('textarea').element as HTMLTextAreaElement
+    expect(textarea).toBeTruthy()
+    wrapper.unmount()
+  })
+
+  it('粘贴文件进附件列表并渲染成可删的芯片', async () => {
+    clipboardFilePaths.mockResolvedValue(['C:/docs/readme.md'])
+    const { wrapper } = mountWithSpy()
+    const { event, prevented } = pasteEvent({ files: [{ type: 'text/plain', name: 'notes.txt' }] })
+    await wrapper.find('textarea').trigger('paste', event)
+
+    expect(prevented()).toBe(true)
+    const chips = wrapper.findAll('.btw-attach-chip')
+    expect(chips).toHaveLength(1)
+    expect(chips[0]!.text()).toContain('readme.md')
+
+    // 误粘的文件要能撤掉
+    await wrapper.find('.btw-attach-remove').trigger('click')
+    expect(wrapper.find('.btw-attach-chip').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('发送时把附件清单拼进问题正文（omp RPC btw 只收文本，附件按路径给）', async () => {
+    clipboardFilePaths.mockResolvedValue(['C:/docs/a.md', 'C:/docs/b.md'])
+    const { wrapper, calls } = mountWithSpy()
+    await wrapper.find('textarea').trigger('paste', pasteEvent({ files: [{ type: 'text/plain', name: 'x' }] }).event)
+    await wrapper.find('textarea').setValue('看看这个')
+    await wrapper.find('.btw-compose-bar .my-button').trigger('click')
+
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.question).toContain('看看这个')
+    expect(calls[0]!.question).toContain('C:/docs/a.md')
+    expect(calls[0]!.question).toContain('C:/docs/b.md')
+    // 发送后清空：附件不残留到下一条提问
+    expect(wrapper.find('.btw-attach-chip').exists()).toBe(false)
+    expect(wrapper.find('textarea').element.value).toBe('')
+    wrapper.unmount()
+  })
+
+  it('无附件时问题正文原样下发（不出现空清单段）', async () => {
+    const { wrapper, calls } = mountWithSpy()
+    await wrapper.find('textarea').setValue('普通问题')
+    await wrapper.find('.btw-compose-bar .my-button').trigger('click')
+
+    expect(calls[0]!.question).toBe('普通问题')
+    wrapper.unmount()
+  })
+
+  it('切换会话时清掉附件（上个会话准备的文件不能随新会话的提问发出去）', async () => {
+    clipboardFilePaths.mockResolvedValue(['C:/docs/a.md'])
+    const { wrapper } = mountWithSpy()
+    await wrapper.find('textarea').trigger('paste', pasteEvent({ files: [{ type: 'text/plain', name: 'x' }] }).event)
+    expect(wrapper.findAll('.btw-attach-chip')).toHaveLength(1)
+
+    // 换成另一个会话：草稿与附件都归零
+    await wrapper.setProps({ session: { state: { btw: [] }, btw: async () => {}, btwHistory: async () => {} } as never })
+    expect(wrapper.find('.btw-attach-chip').exists()).toBe(false)
     wrapper.unmount()
   })
 })

@@ -72,6 +72,9 @@ import {
   type ComposerStateSnapshot,
 } from './composer-extras'
 import { slashCommandListboxId, slashCommandOptionId, useSlashCommands } from './use-slash-commands'
+import { INSERT_DRAFT_EVENT, type DraftDropPayload } from './use-text-drag'
+import { buildFileMention, buildSelectionMention } from '@/services/omp/file-reference'
+import { highlightLanguageOf } from '@/services/omp/file-highlight'
 import {
   exitPromptHistory,
   pushPromptHistory,
@@ -1512,8 +1515,41 @@ async function fillDraft(text: string, options: { overwrite?: boolean } = {}): P
   return true
 }
 
-/* ---------- 扩展预填输入框（omp UI 子协议 set_editor_text） ---------- */
+/* ---------- 从文件树 / 文件预览拖进来的引用 ---------- */
 
+/**
+ * 落点插入：把拖进来的文件引用拼到光标处。
+ *
+ * 光标位置取 `cursorPos`（textarea 的 keyup/click/select 都在同步它），
+ * 取不到时落到末尾——与 `use-file-mentions` 的 accept 同一套「替换区间 +
+ * nextTick 写回光标」写法，只是这里没有 token 区间可替换，只做插入。
+ *
+ * 三种 payload（见 services/omp/file-reference.ts）：
+ * - 只带 path → `@路径 `（整份引用，omp 自己去读）；
+ * - 带行区间与文本 → `@路径#L起-L止` + 选中原文的引用块。
+ */
+function onInsertDraft(event: Event): void {
+  const payload = (event as CustomEvent<DraftDropPayload>).detail
+  if (!payload?.path) return
+  const text = payload.startLine && payload.endLine
+    ? buildSelectionMention(payload.path, payload.startLine, payload.endLine, payload.text ?? '', highlightLanguageOf(payload.path))
+    : buildFileMention(payload.path)
+  const at = Math.min(Math.max(0, cursorPos.value ?? draft.value.length), draft.value.length)
+  draft.value = `${draft.value.slice(0, at)}${text}${draft.value.slice(at)}`
+  void nextTick(() => {
+    inputRef.value?.focus()
+    inputRef.value?.setCaret(at + text.length)
+  })
+}
+
+onMounted(() => {
+  window.addEventListener(INSERT_DRAFT_EVENT, onInsertDraft)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener(INSERT_DRAFT_EVENT, onInsertDraft)
+})
+
+/* ---------- 扩展预填输入框（omp UI 子协议 set_editor_text） ---------- */
 /**
  * 采纳扩展请求的输入框预填。
  *
@@ -1724,8 +1760,10 @@ defineExpose({
 
     <!-- 输入面：iOS 浮层语言的内嵌玻璃槽（见 .composer-input）。
          槽是 div 而不是给 textarea 加背景——autosize 会把行内 min-height 写在
-         textarea 上，直接改它会在长高时把背景一起撑出圆角外。 -->
-    <div class="composer-input">
+         textarea 上，直接改它会在长高时把背景一起撑出圆角外。
+         data-text-drop：文件树/预览拖拽的合法落点（use-text-drag 的 elementFromPoint
+         向上找带这个属性的祖先，命中即高亮；松手在 ComposerBar 里插入引用）。 -->
+    <div class="composer-input" data-text-drop>
       <ComposerTextarea
         ref="inputRef"
         v-model="draft"

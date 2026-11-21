@@ -70,6 +70,9 @@ pub struct AgentStartOptions {
     pub resume: Option<String>,
     pub thinking: Option<String>,
     pub cli_flags: Option<Vec<String>>,
+    /// 附加工作区目录（绝对路径）。逐条映射为 omp 的 `--add-dir`（可重复）。
+    /// 目录不存在时整次启动失败——与 `cwd` 同一判据，早失败好过静默丢根。
+    pub extra_dirs: Option<Vec<String>>,
     /// OMP --tools 白名单；None 时沿用默认工具集，再应用 excluded_tools。
     pub allowed_tools: Option<Vec<String>>,
     pub excluded_tools: Option<Vec<String>>,
@@ -435,6 +438,25 @@ pub(crate) fn start_agent_process(
         }
     }
 
+    // 附加工作区目录（omp `--add-dir`，18.x 之后的 launch flag，可重复）。
+    //
+    // 老 omp 收 `--add-dir` 会启动即退，所以先探测再拼：不支持时这些目录被
+    // 整体丢掉（退化成单工作区，功能缺失但不炸会话）。探测放在校验之前，
+    // 免得为了一个注定被丢掉的目录让整次启动失败。
+    let mut extra_dirs: Vec<&str> = Vec::new();
+    if crate::engine_caps::supports_add_dir() {
+        for dir in options.extra_dirs.iter().flatten() {
+            let dir = dir.trim();
+            if dir.is_empty() || dir == workspace.unwrap_or("") {
+                continue;
+            }
+            if !std::path::Path::new(dir).is_dir() {
+                return Err(format!("附加工作区目录不存在或不可访问：{dir}"));
+            }
+            extra_dirs.push(dir);
+        }
+    }
+
     // 启动模式：**优先 `rpc-ui`**，它比 `rpc` 多注册一个 `ask` 工具
     // （模型向用户提问）。实测同一 omp 18.12.3：rpc 的 dumpTools 11 个没有 ask，
     // rpc-ui 12 个有 ask ——`--mode rpc` 下 hasUI=false，`AskTool.createIf` 的门槛
@@ -451,6 +473,10 @@ pub(crate) fn start_agent_process(
     if let Some(dir) = workspace {
         args.push("--cwd".into());
         args.push(dir.to_string());
+    }
+    for dir in &extra_dirs {
+        args.push("--add-dir".into());
+        args.push((*dir).to_string());
     }
     if let Some(m) = options
         .model
@@ -853,6 +879,7 @@ pub async fn agent_start(
     resume: Option<String>,
     thinking: Option<String>,
     cli_flags: Option<Vec<String>>,
+    extra_dirs: Option<Vec<String>>,
     excluded_tools: Option<Vec<String>>,
     append_system_prompt: Option<String>,
     proxy: Option<String>,
@@ -892,6 +919,7 @@ pub async fn agent_start(
                 resume,
                 thinking,
                 cli_flags,
+                extra_dirs,
                 allowed_tools: None,
                 excluded_tools,
                 append_system_prompt,

@@ -32,14 +32,13 @@ pub const PRESET_STEP: &str = "step-plan";
 pub const PRESET_STEP_INTL: &str = "step-plan-intl";
 /// New API / one-api 中转站：预填的声明式请求
 pub const PRESET_NEWAPI: &str = "newapi-balance";
-/// New API / one-api 中转站，**账号密码自管登录**版。
+/// **已废弃**：New API 的「账号密码登录」曾拆成独立预设，后按「预设 ×
+/// 凭据正交」原则合并回 [`PRESET_NEWAPI`]——凭据区选「账号密码登录」
+/// （`authFlow` 字段）即等价形态。
 ///
-/// 与 [`PRESET_NEWAPI`] 的区别只在凭据来源：老版要用户自己抓 token 填进来
-/// （24 小时一过期，过期就得重抓），这版让用户在对话框里填账号密码，
-/// 由登录器（`auth_flow`）自动登录、缓存会话、临近过期自动重登。
-///
-/// 查询链路完全一致（都是 `/api/user/self` + 提取脚本），所以两个 preset
-/// 共用同一份默认脚本，只差 `newapi_request` 里带不带 `New-Api-User` 头。
+/// 常量保留只为**读入存量配置**：`load_sources` 会把它迁移成
+/// `newapi-balance` + `authFlow`（幂等，落盘一次），迁移后磁盘上不再出现。
+/// 解析（`resolve_request`）与默认脚本仍认识它，防止用户在迁移落盘前重启。
 pub const PRESET_NEWAPI_ACCOUNT: &str = "newapi-account";
 /// 完全自定义的声明式请求
 pub const PRESET_GENERIC: &str = "generic-http";
@@ -59,10 +58,12 @@ pub fn step_international(preset: &str) -> bool {
 
 /// 解析查询请求：预置模板填好一份，自定义原样透传。
 pub fn resolve_request(source: &QuotaSource) -> HttpRequestSpec {
-    if source.preset == PRESET_NEWAPI {
-        newapi_request(source)
-    } else {
-        source.request.clone()
+    match source.preset.as_str() {
+        // 账号密码版预设（PRESET_NEWAPI_ACCOUNT）已合并进 newapi-balance
+        // （凭据区「账号密码登录」选项），迁移期两边必须同走 newapi_request——
+        // 漏一边就是「未配置查询地址」
+        PRESET_NEWAPI | PRESET_NEWAPI_ACCOUNT => newapi_request(source),
+        _ => source.request.clone(),
     }
 }
 
@@ -72,11 +73,22 @@ fn newapi_request(source: &QuotaSource) -> HttpRequestSpec {
     // New-Api-User 只在用户填了 userId 时才带上：填了空值会发出 `New-Api-User: `
     // 这种半截请求头，部分网关会直接判非法。
     //
-    // **账号密码版（`newapi-account`）总是带上**：这个头的值由登录器从登录
-    // 响应里提取（`data.id`），不依赖用户手填。老版仍是「填了才带」——
-    // 存量配置里 `userId` 是用户自己抓 token 时一并抄的，不能替他决定。
+    // **登录器（authFlow）启用时总是带上**：值由登录器从登录响应提取
+    // （`data.id`），不依赖用户手填。手填 token 仍是「填了才带」——存量配置
+    // 里 `userId` 是用户抓 token 时一并抄的，不能替他决定。
+    // 判定看 authFlow 而不是 preset：预设只管查哪个接口，凭据形态归凭据区。
+    let uses_auth_flow = !source.auth_flow.trim().is_empty();
+    // 会话进 Cookie 头还是 Authorization，由登录器预设的**注入形态**决定——
+    // 不能见 authFlow 非空就改 Cookie：`account-password-bearer` 产的是裸
+    // token，塞进 `Cookie: <token>` 不是合法 cookie 对且 Authorization 被关，
+    // 请求无凭据 401。只有 Cookie 型（newapi-encrypted / newapi-plain）才改。
+    // （Header 型注入目前没有内置预设用到，遇到时再加第三分支。）
+    let cookie_session = uses_auth_flow
+        && super::auth_presets::flow(source.auth_flow.trim())
+            .map(|flow| flow.session_inject == super::auth_flow::SessionInject::Cookie)
+            .unwrap_or(false);
     let mut headers = BTreeMap::new();
-    let wants_user_id = source.preset == PRESET_NEWAPI_ACCOUNT
+    let wants_user_id = uses_auth_flow
         || source
             .extra_vars
             .get("userId")
@@ -84,6 +96,13 @@ fn newapi_request(source: &QuotaSource) -> HttpRequestSpec {
             .unwrap_or(false);
     if wants_user_id {
         headers.insert("New-Api-User".to_string(), "{{userId}}".to_string());
+    }
+    // Cookie 型会话以完整 Cookie 对形态注入（{{token}} 渲染成 `session=xxx`），
+    // 必须走 Cookie 头且关掉 Authorization 注入——该站不认 Bearer，session
+    // 塞进 Authorization 只会被当成无凭据 401。手填 token 与 Bearer 型登录器
+    // 仍走 Authorization: Bearer。
+    if cookie_session {
+        headers.insert("Cookie".to_string(), "{{token}}".to_string());
     }
     let base_url = source.base_url.trim();
     HttpRequestSpec {
@@ -94,7 +113,7 @@ fn newapi_request(source: &QuotaSource) -> HttpRequestSpec {
             format!("{}/api/user/self", base_url.trim_end_matches('/'))
         },
         headers,
-        auth_header: "bearer".into(),
+        auth_header: if cookie_session { "none".into() } else { "bearer".into() },
         timeout_sec: 10,
         plan_name: vec!["data.group".into(), "data.plan_name".into()],
         account_label: vec!["data.username".into(), "data.email".into()],
@@ -837,6 +856,68 @@ mod tests {
             newapi_request(&source).headers.get("New-Api-User").map(String::as_str),
             Some("{{userId}}")
         );
+    }
+
+    /// Cookie 型登录器启用时的请求形态：会话进 Cookie 头、关掉 Authorization 注入。
+    /// 该站不认 Bearer——session 塞进 Authorization 会被当成无凭据 401
+    /// （这就是用户实测遇到的查询失败根因之一）。判定看预设的注入形态。
+    #[test]
+    fn auth_flow_session_carries_in_a_cookie_header() {
+        let source = QuotaSource {
+            preset: PRESET_NEWAPI.into(),
+            auth_flow: "newapi-encrypted".into(),
+            ..Default::default()
+        };
+        let spec = newapi_request(&source);
+        assert_eq!(spec.headers.get("Cookie").map(String::as_str), Some("{{token}}"));
+        assert_eq!(spec.auth_header, "none", "登录器会话不许再注入 Authorization");
+        assert_eq!(
+            spec.headers.get("New-Api-User").map(String::as_str),
+            Some("{{userId}}"),
+            "登录器必带（从登录响应自动提取）"
+        );
+
+        // token 版不受影响：仍是 Bearer、没有 Cookie 头
+        let token_source = QuotaSource {
+            preset: PRESET_NEWAPI.into(),
+            extra_vars: [("userId".to_string(), "42".to_string())].into_iter().collect(),
+            ..Default::default()
+        };
+        let token_spec = newapi_request(&token_source);
+        assert_eq!(token_spec.auth_header, "bearer");
+        assert!(!token_spec.headers.contains_key("Cookie"));
+    }
+
+    /// Bearer 型登录器（account-password-bearer）产的是裸 token：判定必须看
+    /// 预设的注入形态而不是「authFlow 非空」——塞进 `Cookie: <token>` 不是
+    /// 合法 cookie 对且 Authorization 被关，请求等于无凭据 401。
+    #[test]
+    fn bearer_auth_flow_keeps_authorization_and_never_gains_a_cookie() {
+        let source = QuotaSource {
+            preset: PRESET_NEWAPI.into(),
+            auth_flow: "account-password-bearer".into(),
+            ..Default::default()
+        };
+        let spec = newapi_request(&source);
+        assert_eq!(spec.auth_header, "bearer", "Bearer 型登录器仍走 Authorization");
+        assert!(!spec.headers.contains_key("Cookie"), "裸 token 不进 Cookie 头");
+        assert_eq!(
+            spec.headers.get("New-Api-User").map(String::as_str),
+            Some("{{userId}}"),
+            "登录器启用即带（与注入形态无关）"
+        );
+    }
+
+    /// 路由必须两边都认：漏掉废弃预设就是「未配置查询地址」——
+    /// 用户已配的 newapi-account 源在读入迁移落盘前重启，走的还是这条路由。
+    #[test]
+    fn resolve_request_routes_the_deprecated_account_preset_too() {
+        let source = QuotaSource {
+            preset: PRESET_NEWAPI_ACCOUNT.into(),
+            base_url: "https://relay.example.com".into(),
+            ..Default::default()
+        };
+        assert_eq!(resolve_request(&source).url, "https://relay.example.com/api/user/self");
     }
 
     #[test]

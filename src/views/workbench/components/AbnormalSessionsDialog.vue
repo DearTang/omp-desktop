@@ -147,8 +147,8 @@ function confirm(): void {
 /* body 由 MyDialog 的 body-class 落上这个类（EP 原生 header/body/footer-class，
    消费方不必 :deep() 打穿内部类名）。该元素由 MyDialog 渲染并 teleport 到
    body，祖先链上没有本组件的 scoped 属性，:deep() 也匹配不到，只能 :global。
-   flex column 是列表 flex:1 吃掉剩余高度的前提：block 布局下 flex-grow
-   不生效，列表仍按内容高度排。 */
+   flex column：hint / toolbar / list 三段各自按内容高度排，列表超 46vh 时在自身内部
+   滚动（flex 子项滚动要 min-height: 0，见下）。 */
 :global(.abnormal-body) {
   display: flex;
   flex-direction: column;
@@ -171,6 +171,8 @@ function confirm(): void {
   align-items: center;
   gap: $space-2;
   flex-shrink: 0;
+  /* 分隔线到卡片的间距只在这里留一次：原先这里 8px + 列表 margin-top 8px
+     叠成 16px，是「选项与内容中间大段空白」的主要来源。 */
   padding-bottom: $space-2;
   border-bottom: 1px solid var(--border-subtle);
 }
@@ -180,11 +182,30 @@ function confirm(): void {
   align-items: center;
   gap: $space-2;
   cursor: pointer;
+
+  /* EP 复选框默认 32px 高，把整条工具条撑高后底部空出一截，与「全部取消」
+     按钮和下面的卡片之间形成视觉大段空白。压到 20px（小号 24 再收一档，
+     与本行 12px 文字的 16px 行高匹配，勾选框仍好点）。
+     FieldShell 是 display:block，同样要钉住宽度，否则会占掉「全部取消」前的空隙。 */
+  :deep(.el-checkbox) {
+    --el-checkbox-height: 20px;
+    margin-right: 0;
+  }
+
+  :deep(.my-field) {
+    flex: 0 0 auto;
+    width: auto;
+  }
 }
 
 .abnormal-select-text {
+  /* nowrap：label 是 flex 行，这两个汉字是 flex 子项，默认会被压到一字宽折成
+     「全 / 选」两行（实测 span 宽 14px、两行各 12px）。flex-shrink: 0 一并关掉收缩。 */
+  flex-shrink: 0;
+  white-space: nowrap;
   font-size: $fs-xs;
   color: var(--text-secondary);
+  line-height: 16px;
 }
 
 .abnormal-flex {
@@ -192,11 +213,14 @@ function confirm(): void {
 }
 
 .abnormal-none {
+  flex-shrink: 0;
+  white-space: nowrap;
   padding: 0 $space-1;
   border: none;
   background: transparent;
   color: var(--text-disabled);
   font-size: $fs-xs;
+  line-height: 16px;
   cursor: pointer;
 
   &:hover {
@@ -206,16 +230,13 @@ function confirm(): void {
 
 /* 会话可能几十条：列表自身滚动，底部按钮始终可见。
 
-   `flex: 1 1 auto` + `min-height: 0` 让列表吃掉 body 里除 hint / toolbar 外的
-   全部剩余高度：条目少时列表不缩成一条，选项区与底部按钮之间不会留空白
-   （用户报「内容和前面的选项中间有很大空白」，根因是 body 被
-   `max-height: calc(100vh - 220px)` 撑到高于内容，而列表只按内容高度排，
-   多出的高度全落在列表与 footer 之间）。`min-height: 0` 是 flex 子项滚动的
-   前提，缺了它列表会被内容顶高、撑破 body 的 max-height。
+   `flex: 1 1 auto` + `min-height: 0`：列表只吃 body 里除 hint / toolbar 外的剩余高度，
+   超出的部分在自身内部滚动（body 不再被撑出第二层滚动条）。剩余高度为负时列表收缩到 0，
+   条目少时列表按内容高度排，选项区与底部按钮之间不留空白带（用户报「选项和内容中间
+   有大段空白、应顶满」）。
 
-   行**也**要 flex-grow：剩余高度由各行均分，条目少时不会在最后一行之后
-   留一条空白带（用户报「内容和前面的选项中间有很大空白」）。行内仍是
-   `align-items: flex-start`，文字贴顶不拉稀——变高的只是行的外框。 */
+   行**不**参与高度分配（`flex: 0 0 auto`）：拉伸行只会把文字贴顶、卡片下半留空白。
+   行高恒为内容高度，行内 `align-items: center` 让文字垂直居中，不留空尾巴。 */
 .abnormal-list {
   display: flex;
   flex-direction: column;
@@ -223,7 +244,8 @@ function confirm(): void {
   flex: 1 1 auto;
   min-height: 0;
   max-height: 46vh;
-  margin: $space-2 0 0;
+  /* 顶到工具栏分隔线：间距已由 .abnormal-toolbar 的 padding-bottom 给足 */
+  margin: 0;
   padding: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -232,13 +254,28 @@ function confirm(): void {
 
 .abnormal-row {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: $space-2;
-  flex: 1 1 auto;
+  flex: 0 0 auto;
   padding: $space-2;
   border: 1px solid var(--border-subtle);
   border-radius: $radius-md;
   background: var(--surface-translucent);
+
+  /* 同工具栏：EP 复选框默认 32px 高，与卡片里的文字列（37px）不成比例。
+     压到 20px 让勾选框与文字基线对齐，行高仍是文字列的内容高度。 */
+  :deep(.el-checkbox) {
+    --el-checkbox-height: 20px;
+    margin-right: 0;
+  }
+
+  /* MyCheckbox 的 FieldShell 是 display:block，在 flex 行里会被拉到剩余宽度
+     （实测 412px，而真复选框只 22px），把勾选框与文字隔成一大段空白。
+     钉成复选框自身宽度，剩下的空间全给文字列。 */
+  :deep(.my-field) {
+    flex: 0 0 auto;
+    width: auto;
+  }
 }
 
 .abnormal-main {

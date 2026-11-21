@@ -103,6 +103,9 @@ pub struct AuthFlow {
     pub login_endpoint: String,
     /// 登录请求体模板。占位符：`{{username}}` / `{{password}}` /
     /// `{{passwordEncrypted}}` / `{{encryptionKeyId}}`
+    ///
+    /// 占位符名是引擎内部的，与站点实际的 JSON 字段名无关——字段名写在
+    /// `login_body` 模板里（不同 New API 分支用驼峰或下划线两种）。
     pub login_body: String,
     /// 会话从哪取
     #[serde(default)]
@@ -256,14 +259,14 @@ async fn login(
                 .ok_or_else(|| "加密公钥响应里没有 public_key 字段".to_string())?;
             let kid = text_at(&key_body, &path_or(&flow.key_id_path, "data.kid")).unwrap_or_default();
             let encrypted = rsa_encrypt_password(&pem, password)?;
-            // 站点要的是 `passwordEncrypted` + `encryptionKeyId` 两个字段，
-            // 但具体字段名由 login_body 决定（占位符在这里替换）
+            // 站点要的字段名由 login_body 模板决定（这个分支用
+            // `password_encrypted` + `encryption_key_id`）；占位符名是引擎内部的
             body = body
                 .replace("{{username}}", username)
                 .replace("{{password}}", password)
                 .replace("{{passwordEncrypted}}", &encrypted)
                 .replace("{{encryptionKeyId}}", &kid);
-            password_field = "passwordEncrypted".to_string();
+            password_field = "password_encrypted".to_string();
         }
     }
 
@@ -709,9 +712,28 @@ mod tests {
     /// 少任何一个回 401——这正是真实站点的行为（只带 Cookie 会得到
     /// "New-Api-User header not provided"）。
     ///
+    /// **登录接口会校验字段名**：只认 `password_encrypted` + `encryption_key_id`
+    /// （该分支的形态）。字段名写错时站点回的是 "Invalid parameters"，
+    /// 不校验就抓不到这类回归——上一版就是因此漏过去。
+    ///
     /// **公钥用固定测试密钥**而不是现生成：2048 位 RSA 密钥生成要几百毫秒，
     /// 且 `rsa` crate 的密钥生成在 test 线程里可能超时；固定密钥只服务本测试，
     /// 不进任何凭据路径。
+
+    /// 请求头里 `Content-Length` 的值（没有则 None）——上面循环读完整请求体用。
+    fn content_length(request: &str) -> Option<usize> {
+        request
+            .split("\r\n\r\n")
+            .next()?
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())?
+            })
+    }
+
     async fn spawn_relay() -> String {
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
@@ -721,9 +743,27 @@ mod tests {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else { break };
                 tokio::spawn(async move {
-                    let mut buffer = [0u8; 4096];
-                    let read = stream.read(&mut buffer).await.unwrap_or(0);
-                    let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                    // 循环读到请求体完整：登录断言要看 body 里的字段名，header
+                    // 与 body 可能分两次到达，只读首段会让断言偶发假红。
+                    // 头齐且（无 Content-Length 或已读满）即收——GET 没有请求体，
+                    // 等「对端关闭」会一直阻塞到超时。
+                    let mut buffer = [0u8; 8192];
+                    let mut request = String::new();
+                    loop {
+                        let read = stream.read(&mut buffer).await.unwrap_or(0);
+                        if read == 0 {
+                            break;
+                        }
+                        request.push_str(&String::from_utf8_lossy(&buffer[..read]));
+                        let Some(body_start) = request.find("\r\n\r\n").map(|i| i + 4) else {
+                            continue;
+                        };
+                        let have = request.len() - body_start;
+                        match content_length(&request) {
+                            Some(len) if have < len => continue,
+                            _ => break,
+                        }
+                    }
                     let path = request
                         .lines()
                         .next()
@@ -733,22 +773,39 @@ mod tests {
                     let lower = request.to_lowercase();
                     let has_session = lower.contains("cookie: session=");
                     let has_user_id = lower.contains("new-api-user: 267");
+                    let body_start = request.find("\r\n\r\n").map(|i| i + 4).unwrap_or(0);
+                    let request_body = &request[body_start.min(request.len())..];
+                    // 站点要的字段名：snake_case
+                    let has_encrypted_field = request_body.contains("\"password_encrypted\"");
+                    let has_key_id_field = request_body.contains("\"encryption_key_id\"");
                     let (status, extra_headers, body) = match path.as_str() {
                         "/api/user/login/encryption-key" => (
                             "200 OK",
                             String::new(),
                             r#"{"success":true,"data":{"kid":"test-kid","public_key":"-----BEGIN RSA PUBLIC KEY-----\nMIIBCgKCAQEA2uURulknXpBYJ9ZFIS6DJ50705RIsnUbZlvf3zYETpr7Tf0hQGQT\nR6BmfveMo7wjwMe8j2Ow4wZ8+zI7lZhzXulfz46L9c4N/zXuKMudZb7iqml/n5iY\n4MUvlpg5kmOPgqXPB0yOkibxY7iOwW16FXDh+pP1t+xDnf540uPs3fmg1VYOB5Df\nH1VzsSEyTA0dTfwJ1ftgN3jrpF/J36MZODS3f7abeIA46GERFe5JfReqB7qpWz3j\nTH101Qo2dcYJ6jEkvmQEDyvCYVViZWHBgR8bH+5jNB97odaMUHitNoCOvvHcl7xS\n+nrxZq9zXaL1e1CkKEOR59mHk7aHyhKtZwIDAQAB\n-----END RSA PUBLIC KEY-----"}}"#.to_string(),
                         ),
-                        "/api/user/login" => (
+                        // 站点自述：换算系数与显示币种（自适应脚本读这两个字段）
+                        "/api/status" => (
+                            "200 OK",
+                            String::new(),
+                            r#"{"success":true,"data":{"quota_per_unit":500000,"quota_display_type":"CNY","usd_exchange_rate":1}}"#
+                                .to_string(),
+                        ),
+                        "/api/user/login" if has_encrypted_field && has_key_id_field => (
                             "200 OK",
                             "Set-Cookie: session=e2e-session-value; Path=/; Max-Age=86400; HttpOnly\r\n"
                                 .to_string(),
-                            r#"{"success":true,"data":{"id":267,"username":"tang.li"}}"#.to_string(),
+                            r#"{"success":true,"data":{"id":267,"username":"e2e-user"}}"#.to_string(),
+                        ),
+                        "/api/user/login" => (
+                            "200 OK",
+                            String::new(),
+                            r#"{"success":false,"message":"Invalid parameters"}"#.to_string(),
                         ),
                         "/api/user/self" if has_session && has_user_id => (
                             "200 OK",
                             String::new(),
-                            r#"{"success":true,"data":{"id":267,"username":"tang.li","group":"GLOBAL","quota":100437258,"used_quota":299562742}}"#
+                            r#"{"success":true,"data":{"id":267,"username":"e2e-user","group":"GLOBAL","quota":100437258,"used_quota":299562742}}"#
                                 .to_string(),
                         ),
                         "/api/user/self" => (
@@ -791,7 +848,7 @@ mod tests {
             .expect("newapi-encrypted 预设应存在");
 
         // 第一次：没有缓存，触发真实登录（走 RSA 加密）
-        let session = ensure_session(&flow, &profile, "tang.li", "tangli45678200", &base, false)
+        let session = ensure_session(&flow, &profile, "e2e-user", "e2e-password", &base, false)
             .await
             .expect("应能登录成功");
         assert_eq!(session.value, "e2e-session-value", "会话值来自 Set-Cookie");
@@ -800,24 +857,24 @@ mod tests {
         assert!(session.expires_at > now_unix() + 80_000, "应按 Max-Age 记 24 小时");
 
         // 第二次：命中缓存，不再打登录接口
-        let cached = ensure_session(&flow, &profile, "tang.li", "tangli45678200", &base, false)
+        let cached = ensure_session(&flow, &profile, "e2e-user", "e2e-password", &base, false)
             .await
             .expect("缓存应可直接用");
         assert_eq!(cached.value, session.value);
 
         // 第三次：强制重登（401 兜底路径），仍应成功
-        let forced = ensure_session(&flow, &profile, "tang.li", "tangli45678200", &base, true)
+        let forced = ensure_session(&flow, &profile, "e2e-user", "e2e-password", &base, true)
             .await
             .expect("强制重登应成功");
         assert_eq!(forced.value, session.value);
 
         // 用会话拼查询请求：Cookie + New-Api-User 两个头都要在
         let source = QuotaSource {
-            preset: super::super::adapters::PRESET_NEWAPI_ACCOUNT.into(),
+            preset: super::super::adapters::PRESET_NEWAPI.into(),
             auth_flow: super::super::auth_presets::NEWAPI_ENCRYPTED.into(),
             base_url: base.clone(),
-            account_username: "tang.li".into(),
-            account_password: "tangli45678200".into(),
+            account_username: "e2e-user".into(),
+            account_password: "e2e-password".into(),
             account_profile: profile.clone(),
             ..Default::default()
         };
@@ -828,7 +885,12 @@ mod tests {
         let login_vars = auth_flow_extra_vars(&source);
         assert_eq!(login_vars.get("userId").map(String::as_str), Some("267"));
 
+        // 默认脚本（账号密码模式）声明了 self + status 两个接口：
+        // HTTP 层用 fetch_one 逐个验证，再把两路响应按真实链路（run_declarative
+        // 的合并规则）拼成 { self, status } 喂给脚本。
         let script = super::super::scripts::default_script(&source.preset, &source).expect("应有默认脚本");
+        let declared = super::super::parse_declared_requests(&script).expect("声明块可解析");
+        assert_eq!(declared.len(), 2, "账号密码模式应声明 self 与 status");
         let request: DeclaredRequest = serde_json::from_str(&format!(
             r#"{{"name":"self","method":"GET","url":"{base}/api/user/self","headers":{{"Cookie":"session={{{{token}}}}","New-Api-User":"{{{{userId}}}}"}},"timeoutSec":5}}"#
         ))
@@ -838,8 +900,16 @@ mod tests {
             .expect("带全两个头应能查到");
         let data = response.get("data").expect("响应应有 data");
         assert_eq!(data["quota"], 100437258);
-        // 提取脚本按 500000 折算美元；这里顺带确认它真能跑通
-        let (out, _logs) = super::super::script::run_extractor_detailed(&script, &response)
+        let status_request: DeclaredRequest = serde_json::from_str(&format!(
+            r#"{{"name":"status","method":"GET","url":"{base}/api/status","timeoutSec":5}}"#
+        ))
+        .unwrap();
+        let status_response = fetch_one(&source, &status_request, &credential, &login_vars)
+            .await
+            .expect("status 接口应能查到");
+        let merged = serde_json::json!({ "self": response, "status": status_response });
+        // 自适应脚本按站点自述的 quota_per_unit（这里 500000）折算
+        let (out, _logs) = super::super::script::run_extractor_detailed(&script, &merged)
             .expect("默认脚本应能解析");
         assert_eq!(out.metrics.len(), 1, "应产出余额一档");
         let remaining = out.metrics[0].remaining.expect("余额应有剩余量");

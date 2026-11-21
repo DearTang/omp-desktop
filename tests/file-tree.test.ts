@@ -1,0 +1,108 @@
+/**
+ * 文件树与「拖进输入框」的纯逻辑单测。
+ *
+ * 覆盖三块不碰 UI 的逻辑：
+ * 1. `file-reference.ts` 的引用拼装（三种来源 + 边界：空选区、含反引号、
+ *    行号越界与颠倒）；
+ * 2. `file-highlight.ts` 的语言映射（覆盖项目里常见的、以及刻意不支持的语言）；
+ * 3. `use-text-drag.ts` 的载荷形状与事件名契约（拖拽手势本身要 DOM，
+ *    在 omp-side-panel 的挂载测试里过，这里只锁数据结构）。
+ */
+import { describe, expect, it } from 'vitest'
+import {
+  buildFileMention,
+  buildSelectionMention,
+  normalizeLineRange,
+} from '@/services/omp/file-reference'
+import { highlightLanguageOf } from '@/services/omp/file-highlight'
+import { INSERT_DRAFT_EVENT, type DraftDropPayload } from '@/views/workbench/components/use-text-drag'
+
+describe('文件引用拼装', () => {
+  it('拖文件节点：与 @ 补全的回填格式一致（尾随空格）', () => {
+    expect(buildFileMention('src/main.ts')).toBe('@src/main.ts ')
+    // 目录同样可引用（omp 的 @ 支持目录）
+    expect(buildFileMention('src/')).toBe('@src/ ')
+  })
+
+  it('拖划选：路径带行号锚，原文进代码围栏', () => {
+    const text = buildSelectionMention('src/a.ts', 12, 14, 'const a = 1\nconst b = 2', 'typescript')
+    expect(text).toBe('@src/a.ts#L12-L14\n```typescript\nconst a = 1\nconst b = 2\n```\n')
+  })
+
+  it('不传语言时围栏不带语言标注（omp 不要求语言标注）', () => {
+    const text = buildSelectionMention('LICENSE', 1, 2, 'a\nb')
+    expect(text).toBe('@LICENSE#L1-L2\n```\na\nb\n```\n')
+  })
+
+  it('单行划选不写区间（起止相同）', () => {
+    const text = buildSelectionMention('src/a.ts', 7, 7, 'let x = 1', 'typescript')
+    expect(text).toContain('#L7-L7')
+    expect(text).toContain('```typescript')
+  })
+
+  it('选中内容自带三反引号时升级为四反引号围栏', () => {
+    // 否则内层 ``` 会提前闭合围栏，行号锚后面的内容全漏进正文
+    const text = buildSelectionMention('docs/x.md', 1, 3, 'a\n```js\nb\n```\nc', 'markdown')
+    expect(text.startsWith('@docs/x.md#L1-L3\n````markdown\n')).toBe(true)
+    expect(text.endsWith('\n````\n')).toBe(true)
+  })
+
+  it('空选区退化为整份引用（不产出空围栏）', () => {
+    expect(buildSelectionMention('src/a.ts', 3, 5, '   \n  ')).toBe('@src/a.ts ')
+  })
+
+  it('行号区间归一：颠倒交换、越界夹紧、非有限值回落', () => {
+    expect(normalizeLineRange(14, 12, 100)).toEqual({ start: 12, end: 14 })
+    expect(normalizeLineRange(0, -5, 100)).toEqual({ start: 1, end: 1 })
+    expect(normalizeLineRange(50, 200, 100)).toEqual({ start: 50, end: 100 })
+    // 非有限值一律回落 1（Number.isFinite 对 NaN 与 ±Infinity 都是假）
+    expect(normalizeLineRange(Number.NaN, Number.POSITIVE_INFINITY, 100)).toEqual({ start: 1, end: 1 })
+  })
+})
+
+describe('预览语言映射', () => {
+  it('项目内常见扩展名映射到已注册的 hljs 语言', () => {
+    expect(highlightLanguageOf('a.ts')).toBe('typescript')
+    expect(highlightLanguageOf('a.mjs')).toBe('javascript')
+    expect(highlightLanguageOf('a.vue')).toBe('xml')
+    expect(highlightLanguageOf('a.py')).toBe('python')
+    expect(highlightLanguageOf('package.json')).toBe('json')
+    expect(highlightLanguageOf('deploy.sh')).toBe('bash')
+    expect(highlightLanguageOf('x.yml')).toBe('yaml')
+    expect(highlightLanguageOf('README.md')).toBe('markdown')
+  })
+
+  it('未注册语言与无扩展名返回空串（纯文本渲染，不着色）', () => {
+    // rs / go 等语言包没装：返回空串让调用方走 escapeHtml，
+    // 而不是传一个 hljs 不认识的 language 让 highlight 抛错
+    expect(highlightLanguageOf('main.rs')).toBe('')
+    expect(highlightLanguageOf('LICENSE')).toBe('')
+    expect(highlightLanguageOf('a.png')).toBe('')
+  })
+})
+
+describe('拖拽载荷契约', () => {
+  it('文件节点载荷只有 path', () => {
+    const payload: DraftDropPayload = { path: 'src/a.ts' }
+    expect(payload.startLine).toBeUndefined()
+    expect(buildFileMention(payload.path)).toBe('@src/a.ts ')
+  })
+
+  it('划选载荷带行区间与文本，事件名与 use-text-drag 导出一致', () => {
+    const payload: DraftDropPayload = {
+      path: 'src/a.ts',
+      startLine: 2,
+      endLine: 4,
+      text: 'x\ny\nz',
+    }
+    expect(INSERT_DRAFT_EVENT).toBe('omp:insert-draft')
+    const text = buildSelectionMention(
+      payload.path,
+      payload.startLine!,
+      payload.endLine!,
+      payload.text ?? '',
+      highlightLanguageOf(payload.path),
+    )
+    expect(text).toBe('@src/a.ts#L2-L4\n```typescript\nx\ny\nz\n```\n')
+  })
+})

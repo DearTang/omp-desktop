@@ -18,6 +18,7 @@ import type { OmpConfigPatch, OmpConfigSnapshot } from '@/api/omp/types'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { filterDisabledSelectors } from '@/config/ompProviders'
 import { selectorDisplayName } from '@/utils/provider-name'
+import { useOmpAutoUpdate } from '@/composables/useOmpAutoUpdate'
 import { useOmpTerminalStore } from '@/stores/modules/omp-terminal'
 import OmpConfigBrowser from './OmpConfigBrowser.vue'
 import {
@@ -101,6 +102,14 @@ const hindsightGlobalScope = ref<boolean | null>(null)
 const btwInject = ref<boolean | null>(null)
 /** 一次预测返回多个候选（omp `composer.predictionAlternatives`，18.16.0+） */
 const composerPredictionAlternatives = ref<boolean | null>(null)
+/** omp 后台自动安装更新（omp `update.auto`，18.16.0+）：
+ *  与「关于」页共用 useOmpAutoUpdate 单例（enabled/set），本面板不再自持草稿。 */
+const autoUpdate = useOmpAutoUpdate()
+
+/** 定点写 update.auto（单例内部乐观翻转、失败回滚），不经整份 patch 保存 */
+function setUpdateAuto(value: boolean): void {
+  void autoUpdate.set(value)
+}
 
 /** 高级：整份 YAML */
 const rawDraft = ref('')
@@ -122,6 +131,8 @@ const themeLightPlaceholder = OMP_DEFAULT_THEME_LIGHT
 onMounted(() => {
   void load()
   void fetchModelSelectors()
+  // 单例开关只读一次盘；若「关于」页/启动链已在飞则共享同一次结果
+  void autoUpdate.load()
 })
 
 function apply(snapshot: OmpConfigSnapshot) {
@@ -150,6 +161,8 @@ function apply(snapshot: OmpConfigSnapshot) {
   hindsightGlobalScope.value = snapshot.hindsightGlobalScope ?? null
   btwInject.value = snapshot.btwInject ?? null
   composerPredictionAlternatives.value = snapshot.composerPredictionAlternatives ?? null
+  // updateAuto 不进表单草稿：与「关于」页共用 useOmpAutoUpdate 单例，
+  // 各拉一份会形成第二份真源（整份 patch 保存把别处刚开的 true 写回 false）
 }
 
 async function load() {
@@ -246,6 +259,8 @@ async function save() {
       hindsightGlobalScope: hindsightGlobalScope.value ?? undefined,
       btwInject: btwInject.value ?? undefined,
       composerPredictionAlternatives: composerPredictionAlternatives.value ?? undefined,
+      // updateAuto 不随整份 patch 提交：由 useOmpAutoUpdate 单例的 set 定点写，
+      // 避免本面板的保存把「关于」页刚开的开关覆盖回去
     }
 
     apply(await saveOmpConfig(patch, settings.activeWorkspace || undefined))
@@ -465,6 +480,19 @@ function runConfigList() {
         <span class="field-label">{{ t('omp.configStartupSplash') }}</span>
         <div class="field-control">
           <el-switch v-model="startupShowSplash" />
+        </div>
+      </div>
+      <!-- omp 后台自动更新（18.16.0+）：发现新版本时后台装好，下次启动即用上新版。
+           与「关于」页共用 useOmpAutoUpdate 单例：点一下即定点写 omp 配置（不走整份保存）。 -->
+      <div class="field-row">
+        <span class="field-label">{{ t('omp.configUpdateAuto') }}</span>
+        <div class="field-control">
+          <el-switch
+            :model-value="autoUpdate.enabled.value"
+            :disabled="!autoUpdate.ready.value"
+            @update:model-value="setUpdateAuto"
+          />
+          <span class="field-hint">{{ t('omp.configUpdateAutoHint') }}</span>
         </div>
       </div>
       <!-- 单会话内子智能体并发上限：防止单一任务一次性铺开太多子智能体

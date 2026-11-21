@@ -197,8 +197,8 @@ importers:
         specifier: ^14.3.3
         version: 14.3.3
       myui:
-        specifier: git+https://gitee.com/argustang/my-ui.git#v1.9.15
-        version: git+https://gitee.com/argustang/my-ui.git#baf50bb442d1254d5a156c72ef0df66e7c6865d2(@element-plus/icons-vue@2.3.2(vue@3.5.44(typescript@6.0.3)))(element-plus@2.14.7(vue@3.5.44(typescript@6.0.3)))(vue-i18n@11.4.16(vue@3.5.44(typescript@6.0.3)))(vue@3.5.44(typescript@6.0.3))
+        specifier: git+https://gitee.com/argustang/my-ui.git#v1.9.17
+        version: git+https://gitee.com/argustang/my-ui.git#1da4a49cb552b9c3971f614d2c8b55fd303ffc65(@element-plus/icons-vue@2.3.2(vue@3.5.44(typescript@6.0.3)))(element-plus@2.14.7(vue@3.5.44(typescript@6.0.3)))(vue-i18n@11.4.16(vue@3.5.44(typescript@6.0.3)))(vue@3.5.44(typescript@6.0.3))
       qrcode:
         specifier: 1.5.4
         version: 1.5.4
@@ -1547,9 +1547,9 @@ packages:
   muggle-string@0.4.1:
     resolution: {integrity: sha512-VNTrAak/KhO2i8dqqnqnAHOa3cYBwXEZe9h+D5h/1ZqFSTEFHdM65lR7RoIqq3tBBYavsOXV84NoHXZ0AkPyqQ==}
 
-  myui@git+https://gitee.com/argustang/my-ui.git#baf50bb442d1254d5a156c72ef0df66e7c6865d2:
-    resolution: {commit: baf50bb442d1254d5a156c72ef0df66e7c6865d2, repo: https://gitee.com/argustang/my-ui.git, type: git}
-    version: 1.9.15
+  myui@git+https://gitee.com/argustang/my-ui.git#1da4a49cb552b9c3971f614d2c8b55fd303ffc65:
+    resolution: {commit: 1da4a49cb552b9c3971f614d2c8b55fd303ffc65, repo: https://gitee.com/argustang/my-ui.git, type: git}
+    version: 1.9.17
     engines: {node: '>=22.12.0', pnpm: '>=9'}
     peerDependencies:
       '@element-plus/icons-vue': ^2.3.0
@@ -3244,7 +3244,7 @@ snapshots:
 
   muggle-string@0.4.1: {}
 
-  myui@git+https://gitee.com/argustang/my-ui.git#baf50bb442d1254d5a156c72ef0df66e7c6865d2(@element-plus/icons-vue@2.3.2(vue@3.5.44(typescript@6.0.3)))(element-plus@2.14.7(vue@3.5.44(typescript@6.0.3)))(vue-i18n@11.4.16(vue@3.5.44(typescript@6.0.3)))(vue@3.5.44(typescript@6.0.3)):
+  myui@git+https://gitee.com/argustang/my-ui.git#1da4a49cb552b9c3971f614d2c8b55fd303ffc65(@element-plus/icons-vue@2.3.2(vue@3.5.44(typescript@6.0.3)))(element-plus@2.14.7(vue@3.5.44(typescript@6.0.3)))(vue-i18n@11.4.16(vue@3.5.44(typescript@6.0.3)))(vue@3.5.44(typescript@6.0.3)):
     dependencies:
       '@element-plus/icons-vue': 2.3.2(vue@3.5.44(typescript@6.0.3))
       element-plus: 2.14.7(vue@3.5.44(typescript@6.0.3))

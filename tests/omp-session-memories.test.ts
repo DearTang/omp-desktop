@@ -4,6 +4,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
 import ElementPlus from 'element-plus'
 import { setupMyUII18n } from 'myui'
 import { i18n } from '@/languages'
@@ -30,6 +31,8 @@ import {
   updateGuardrail,
   updateMemory,
 } from '@/services/omp/session-memories'
+import { guardInjectionFor } from '@/views/workbench/components/guard-injection'
+import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import SessionMemoriesPanel from '@/views/workbench/components/SessionMemoriesPanel.vue'
 
 const overlayMocks = vi.hoisted(() => ({
@@ -49,6 +52,10 @@ const PROJECT = 'F:\\work\\demo'
 const OTHER = 'F:\\work\\other'
 
 beforeEach(() => {
+  // 护栏注入要读 projects store（附加目录），每次换一个干净的 pinia，
+  // 免得上一个用例写进的 extraDirs 漏到下一个用例里
+  setActivePinia(createPinia())
+  localStorage.clear()
   resetSessionMemoriesForTest()
   overlayMocks.confirmDialog.mockReset()
   overlayMocks.toast.mockReset()
@@ -345,6 +352,58 @@ describe('注入文本合成', () => {
     )
     expect(prompt).toBe('[记忆 1] 内容')
     expect(composeSessionMemoryPrompt([])).toBe('')
+  })
+})
+
+/* ---------- 护栏注入（guard-injection） ---------- */
+
+describe('护栏注入（附加目录并入允许列表）', () => {
+  /**
+   * 修前必挂：项目配了附加目录但一条护栏都没挂时，`spawnArg` 必须是 undefined。
+   *
+   * 曾经把附加目录并进 `allow` **之后**才判 `allow.length === 0`，于是允许列表
+   * 因附加目录而非空、护栏扩展被挂上——而扩展是 fail-closed 的，只放行附加
+   * 目录等于把「没配护栏的会话」变成「只准写附加目录」的会话，cwd 内的正常
+   * 写入全部被拦。
+   */
+  it('没有挂护栏时不装扩展，哪怕项目配了附加目录', () => {
+    const store = useOmpProjectsStore()
+    store.setProjectExtraDirs(PROJECT, ['D:/libs/shared'])
+
+    expect(guardInjectionFor('s1', PROJECT, '护栏')).toEqual({ prompt: '', spawnArg: undefined })
+  })
+
+  it('挂了护栏时附加目录并入允许列表与提示词', () => {
+    const g = createGuardrail(PROJECT, '只改 A', ['packages/a/**'])!
+    setSessionGuardrails('s1', [g!.id])
+    const store = useOmpProjectsStore()
+    store.setProjectExtraDirs(PROJECT, ['D:/libs/shared', 'D:/libs/shared/**'])
+
+    const injection = guardInjectionFor('s1', PROJECT, '护栏')
+    // 顺序：护栏模式在前，附加目录追加在后（与文档说明一致）
+    expect(injection.spawnArg).toBe(JSON.stringify(['packages/a/**', 'D:/libs/shared', 'D:/libs/shared/**']))
+    expect(injection.prompt).toBe('护栏：packages/a/**、D:/libs/shared、D:/libs/shared/**')
+  })
+
+  it('附加目录为空数组时行为与改动前完全一致', () => {
+    const g = createGuardrail(PROJECT, '只改 A', ['packages/a/**'])!
+    setSessionGuardrails('s1', [g!.id])
+
+    expect(guardInjectionFor('s1', PROJECT, '护栏')).toEqual({
+      prompt: '护栏：packages/a/**',
+      spawnArg: JSON.stringify(['packages/a/**']),
+    })
+  })
+
+  it('附加目录不因调用而被写进 store（注入是纯读）', () => {
+    const g = createGuardrail(PROJECT, '只改 A', ['packages/a/**'])!
+    setSessionGuardrails('s1', [g!.id])
+    const store = useOmpProjectsStore()
+    store.setProjectExtraDirs(PROJECT, ['D:/libs/shared'])
+
+    guardInjectionFor('s1', PROJECT, '护栏')
+
+    expect(store.projectExtraDirsOf(PROJECT)).toEqual(['D:/libs/shared'])
   })
 })
 

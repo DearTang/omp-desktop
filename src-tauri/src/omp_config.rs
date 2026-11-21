@@ -83,6 +83,9 @@ pub struct OmpConfigSnapshot {
     pub btw_inject: Option<bool>,
     /// `composer.predictionAlternatives`（18.16.0+）：一次预测请求返回多个候选。
     pub composer_prediction_alternatives: Option<bool>,
+    /// `update.auto`（18.16.0+）：omp 后台自动安装更新。None = 未设置（回退 omp 默认 false）。
+    /// 与「显式 false」必须分开：前端据此判断用户是否开过这个开关。
+    pub update_auto: Option<bool>,
     /// 当前工作区项目级配置（只读展示）：`<cwd>/.omp/config.yml`
     pub project_path: String,
     pub project_exists: bool,
@@ -128,6 +131,9 @@ pub struct OmpConfigPatch {
     /// `composer.predictionAlternatives`：外层 None = 不修改；内层 None = 删键（回退 omp 默认 false）。
     #[serde(default, deserialize_with = "double_option")]
     pub composer_prediction_alternatives: Option<Option<bool>>,
+    /// `update.auto`：外层 None = 不修改；内层 None = 删键（回退 omp 默认 false）。
+    #[serde(default, deserialize_with = "double_option")]
+    pub update_auto: Option<Option<bool>>,
 }
 
 /// 「缺字段 / null / 有值」三态反序列化：缺失 → None，null → Some(None)，值 → Some(Some(v))。
@@ -499,6 +505,7 @@ fn snapshot(cwd: Option<&str>) -> Result<OmpConfigSnapshot, String> {
         hindsight_global_scope: bool_at(&root, &["hindsight", "globalScope"]),
         btw_inject: bool_at(&root, &["btw", "inject"]),
         composer_prediction_alternatives: bool_at(&root, &["composer", "predictionAlternatives"]),
+        update_auto: bool_at(&root, &["update", "auto"]),
         project_path,
         project_exists,
     })
@@ -599,6 +606,10 @@ fn save_omp_config_impl(patch: OmpConfigPatch, cwd: Option<String>) -> Result<Om
             &["composer", "predictionAlternatives"],
             flag.map(Value::Bool),
         )?;
+    }
+    // 三态同上：None = 不修改；Some(None) = 删键（回退 omp 默认 false）；Some(Some(v)) = 写入
+    if let Some(flag) = patch.update_auto {
+        set_at(&mut root, &["update", "auto"], flag.map(Value::Bool))?;
     }
 
     write_root(&root)?;
@@ -1276,6 +1287,35 @@ mod tests {
         // 显式 true：必须是 Some(true)
         let root = parse("btw:\n  inject: true\n");
         assert_eq!(bool_at(&root, &["btw", "inject"]), Some(true));
+    }
+
+    /// `update.auto`（omp 后台自更新）与其它布尔键同属三态：
+    /// snapshot 要能区分「未设置」（None）与「显式 false」，patch 要能区分
+    /// 「不修改」（字段缺失）与「删键」（显式 null）。
+    #[test]
+    fn update_auto_round_trips_and_clears() {
+        let mut root = parse("symbolPreset: nerd\n");
+        assert_eq!(bool_at(&root, &["update", "auto"]), None);
+
+        set_at(&mut root, &["update", "auto"], Some(Value::Bool(true))).unwrap();
+        assert_eq!(bool_at(&root, &["update", "auto"]), Some(true));
+        assert_eq!(string_at(&root, &["symbolPreset"]), "nerd", "未涉及的键不受影响");
+
+        // 翻成 false 仍要能读出来（不能与「未设置」混淆）
+        set_at(&mut root, &["update", "auto"], Some(Value::Bool(false))).unwrap();
+        assert_eq!(bool_at(&root, &["update", "auto"]), Some(false));
+
+        // 删键：键与空的父映射 update 一并清掉
+        remove_at(&mut root, &["update", "auto"]).unwrap();
+        assert_eq!(bool_at(&root, &["update", "auto"]), None);
+        assert!(!render(&root).contains("update"), "应连带清掉空的 update 段");
+
+        let absent: OmpConfigPatch = serde_json::from_str("{}").unwrap();
+        assert!(absent.update_auto.is_none(), "字段缺失 = 不修改");
+        let explicit_null: OmpConfigPatch = serde_json::from_str(r#"{"updateAuto": null}"#).unwrap();
+        assert_eq!(explicit_null.update_auto, Some(None), "显式 null = 删键回退默认");
+        let value: OmpConfigPatch = serde_json::from_str(r#"{"updateAuto": true}"#).unwrap();
+        assert_eq!(value.update_auto, Some(Some(true)));
     }
 
     /// 回归：enum 键必须拒收清单外的值。

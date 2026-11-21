@@ -386,3 +386,31 @@ html.motion-off {
   }
 }
 
+
+/* ── 文件树 / 文件预览 → 输入框的拖拽（use-text-drag）──
+ *
+ * 两类元素都由 JS 在拖拽过程中直接加 class，不进 Vue 响应式：
+ * .text-drop-ghost 是跟随指针的预览（JS 建的模块级节点，只改 left/top），
+ * .is-text-drop-target 是合法落点（带 data-text-drop 的输入面）的高亮。 */
+.text-drop-ghost {
+  position: fixed;
+  z-index: 3000;
+  max-width: 320px;
+  padding: 4px 8px;
+  border: 1px solid var(--accent);
+  border-radius: $radius-sm;
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-md);
+  color: var(--text-primary);
+  font-size: $fs-xs;
+  font-family: $font-mono;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+
+.is-text-drop-target {
+  outline: 2px dashed var(--accent);
+  outline-offset: 2px;
+}

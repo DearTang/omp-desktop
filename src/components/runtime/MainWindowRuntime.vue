@@ -229,6 +229,44 @@ async function startRuntimeServices(): Promise<void> {
   // 每天首次启动拉一次共享模型配置（内部查日期戳与同步开关，失败静默）
   startModelSyncEngine()
   runtimeDisposers.push(stopModelSyncEngine)
+  await autoInstallOmpUpdate()
+}
+
+/**
+ * omp 后台自更新（`update.auto`）的桌面端代跑。
+ *
+ * omp 自己的 `update.auto` 只在交互式启动链路里执行，而桌面端会话一律走
+ * `--mode rpc-ui`（agent.rs），那条分支连版本检查都不做——开关开了也没有
+ * 进程会执行它。这里在启动时代跑：读一次开关，命中「已开 + 已装 + 有新版本」
+ * 就走 health.update()（Rust 侧隐藏窗口执行，含 bun 预升级与失败回滚）。
+ *
+ * 放在 health.ensureNotified() 之后串行调用：启动检测必须先出结果，
+ * 否则 status 还是 unknown，判定永远不成立。
+ */
+async function autoInstallOmpUpdate(): Promise<void> {
+  await health.ensureNotified()
+  if (disposed || !isTauriRuntime()) return
+  const { useOmpAutoUpdate, shouldAutoInstallOmp } = await import('@/composables/useOmpAutoUpdate')
+  const autoUpdate = useOmpAutoUpdate()
+  try {
+    await autoUpdate.load()
+  } catch {
+    return
+  }
+  // ensureNotified 与 load 都可能等了真实耗时（共享在飞的那次检测/读盘），
+  // 期间组件可能已卸载：起更新前再查一次，避免向已卸载的壳里拉更新
+  if (disposed) return
+  if (
+    !shouldAutoInstallOmp({
+      enabled: autoUpdate.enabled.value,
+      installed: health.installed.value,
+      status: health.status.value,
+      busy: health.updating.value || health.installing.value,
+    })
+  ) {
+    return
+  }
+  await health.update()
 }
 
 onMounted(() => {

@@ -38,14 +38,45 @@ function mountPanel(agents: AgentRun[] = [], runs: TerminalRun[] = [], detached:
 }
 
 describe('右侧详情窗口', () => {
-  it('两个 tab 都在（侧问已改为独立对话框），初始都不选中', () => {
+  it('三个 tab 都在（侧问已改为独立对话框），初始都不选中', () => {
     const wrapper = mountPanel()
     const tabs = wrapper.findAll('.side-tab')
-    expect(tabs).toHaveLength(2)
-    expect(tabs.map((tab) => tab.text())).toEqual(['子智能体目录', '终端输出'])
+    expect(tabs).toHaveLength(3)
+    expect(tabs.map((tab) => tab.text())).toEqual(['子智能体目录', '终端输出', '项目文件'])
     expect(wrapper.find('.side-tab.is-active').exists()).toBe(false)
     // 侧问不在这里：它是往会话发消息的写操作，已改为居中对话框
     expect(wrapper.text()).not.toContain('侧问')
+    wrapper.unmount()
+  })
+
+  it('项目文件 tab：无工作区时给提示而不是空树', async () => {
+    const wrapper = mountPanel()
+    await wrapper.findAll('.side-tab')[2]!.trigger('click')
+    expect(wrapper.find('.side-files').exists()).toBe(true)
+    // 树不渲染（没有根可列），空态文案说明原因
+    expect(wrapper.find('.file-tree').exists()).toBe(false)
+    expect(wrapper.text()).toContain('当前会话没有工作区')
+    wrapper.unmount()
+  })
+
+  it('tab 角标：终端条数只挂终端 tab，项目文件 tab 不显示条数', async () => {
+    // 审查发现：tabCount 只特判 agents，files tab 落进默认分支、
+    // 把终端调用条数显示到项目文件 tab 上
+    const wrapper = mountPanel([], [run('r1', 'success'), run('r2', 'success')])
+    const tabs = wrapper.findAll('.side-tab')
+    expect(tabs[1]!.find('.side-tab-n').exists(), '终端 tab 应显示条数角标').toBe(true)
+    expect(tabs[2]!.find('.side-tab-n').exists(), '项目文件 tab 不应有终端条数角标').toBe(false)
+    wrapper.unmount()
+  })
+
+  it('项目文件 tab：有工作区时渲染文件树', async () => {
+    const wrapper = mountPanel()
+    // 树自己懒加载根目录；命令层在 node 下不可用（canInvokeCommands 为假），
+    // 这里只验证「有工作区就挂树、不再显示无工作区提示」
+    await wrapper.setProps({ workspace: 'F:/demo' })
+    await wrapper.findAll('.side-tab')[2]!.trigger('click')
+    expect(wrapper.find('.file-tree').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('当前会话没有工作区')
     wrapper.unmount()
   })
 

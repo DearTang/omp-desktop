@@ -559,7 +559,9 @@ onMounted(() => {
         <div v-else-if="groups.length === 0" class="ct-empty">{{ t('omp.compactNoModels') }}</div>
         <div v-for="group in groups" :key="group.provider" class="ct-group">
           <button type="button" class="ct-group-head" :aria-expanded="expanded === group.provider" @click="toggleGroup(group.provider)">
-            <MyIcon :name="expanded === group.provider ? 'ChevronDown' : 'ChevronRight'" />
+            <!-- 箭头用 ArrowRight / ArrowDown：Chevron* 不在 myui 图标表里，
+                 会回退成默认图标（实测渲染出圆弧而非箭头）。 -->
+            <MyIcon :name="expanded === group.provider ? 'ArrowDown' : 'ArrowRight'" />
             <span class="ct-group-name">{{ group.label }}</span>
             <span class="ct-group-count">{{ group.items.length }}</span>
             <span class="ct-group-actions" @click.stop>

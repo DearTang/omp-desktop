@@ -110,10 +110,13 @@ import WorkflowPanel from './components/WorkflowPanel.vue'
 import VsCodeIcon from './components/VsCodeIcon.vue'
 import { composerStateKey, discardComposerState, useComposerExtras } from './components/composer-extras'
 import { discardSessionUi, useSessionUi } from './components/session-ui-state'
+import { FILE_TREE_OPEN_EVENT } from '@/services/omp/file-tree'
 import { buildPlanFeedback, writePlanNotes, type PlanAnnotationDraft } from '@/services/omp/plan-annotations'
 import { discardTempPrompts } from './components/temp-prompts'
 import { useOmpQueueStore } from '@/stores/modules/omp-queue'
 import { slashCommandListboxId, slashCommandOptionId, useSlashCommands } from './components/use-slash-commands'
+import { fileMentionListboxId, fileMentionOptionId, useFileMentions } from './components/use-file-mentions'
+import FileMentionMenu from './components/FileMentionMenu.vue'
 import { startAutoCompact, stopAutoCompact } from '@/composables/useAutoCompact'
 import { attachAutoRetry } from '@/services/omp/auto-retry'
 import { attachDoneNotice } from '@/services/omp/done-notice'
@@ -673,6 +676,7 @@ const shortcutRows = computed(() => [
   { keys: 'Ctrl + Enter', label: t('omp.shortcutInterrupt') },
   { keys: 'Ctrl + V', label: t('omp.shortcutPasteImage') },
   { keys: '/', label: t('omp.shortcutSlash') },
+  { keys: '@', label: t('omp.shortcutAtMention') },
   { keys: 'Ctrl + K', label: t('omp.shortcutSearch') },
   { keys: 'Ctrl + N', label: t('omp.shortcutNewTask') },
 ])
@@ -856,6 +860,35 @@ function openPersonaSettings(): void {
 
 /** 当前项目：打开会话的工作区优先，其次全局默认工作区 */
 const currentProjectPath = computed(() => activeTask.value?.workspace || settings.activeWorkspace)
+
+/**
+ * 欢迎态 `@` 文件引用补全：与 `useSlashCommands` 同一只 composable 的兄弟（use-file-mentions），
+ * 数据源是 Rust 侧项目遍历。cwd 为空（还没选项目）时 composable 直接清空不查询，
+ * 菜单自然不弹；`welcomeCursor` 与 slash 补全共用同一个光标锚点。
+ */
+const {
+  matches: welcomeFileMatches,
+  index: welcomeFileIndex,
+  visible: welcomeFileVisible,
+  accept: acceptWelcomeFile,
+  handleKeydown: handleWelcomeFileKeydown,
+  caretAfterAccept: welcomeFileCaret,
+} = useFileMentions(welcomeDraft, currentProjectPath, welcomeCursor)
+
+// 「/@命令」两个 token 都能命中：slash 优先，@ 菜单让位（keydown 亦按此顺序，同 ComposerBar）
+const welcomeFileMentionActive = computed(() => welcomeFileVisible.value && !slashVisible.value)
+
+/** 接受回填后把光标放回引用之后（v-model 回写是异步的，必须等下一帧） */
+watch(welcomeFileCaret, (position) => {
+  if (position === null) return
+  welcomeFileCaret.value = null
+  void nextTick(() => welcomeInputRef.value?.setCaret(position))
+})
+
+const welcomeFileListboxId = fileMentionListboxId('welcome-file-mentions')
+const welcomeFileActiveOptionId = computed(() =>
+  welcomeFileMentionActive.value ? fileMentionOptionId(welcomeFileListboxId, welcomeFileIndex.value) : undefined,
+)
 
 /**
  * 当前项目名（只读）：来自项目设置对话框的命名，未命名时用目录名。
@@ -1544,6 +1577,10 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
       model: spawnModel.model,
       thinking: spawnModel.thinking,
       excludedTools: settings.disabledTools,
+      // 项目的附加工作区目录 → omp --add-dir（多根）。只对**新**会话下发：
+      // resume 的历史会话根集由 omp 会话文件自己还原，重复下发会让同名目录
+      // 在 /dirs 里出现两次。
+      extraDirs: options.resumeId ? undefined : projectsStore.projectExtraDirsOf(options.workspace),
       mcpAllowed: resolveSessionMcpAllowed(options.resumeId ?? '', mcpDefaultSet.defaultSetFor(options.workspace)),
       appendSystemPrompt: injectText,
       // 护栏允许列表：非空时 Rust 把护栏扩展挂进这个进程，越界写入会被真拦下
@@ -1830,6 +1867,32 @@ watch(gitOpen, (open) => {
   if (!open) gitPreselectPath.value = ''
 })
 
+/**
+ * 侧栏项目组头的「文件树」按钮 → 展开副窗口的「项目文件」tab。
+ *
+ * 三条判定，缺一条就是错的行为：
+ * 1. **欢迎态不展开**：副窗口由会话区 grid 承载，欢迎态没有那块结构，
+ *    硬开会话也没有目标工作区——提示先开会话；
+ * 2. **工作区不一致就提示**：树以当前会话的工作区为根，而插入的 `@路径`
+ *    由 omp 在**当前会话**的工作区解析。用户点的是侧栏里另一个项目时，
+ *    直接展开会让引用静默失效，必须说清；
+ * 3. 一致 → 直接切 tab，顺带清掉上一个文件的预览（换项目后旧路径在新根下
+ *    不存在，留着会显示读取失败）。
+ */
+function onOpenFileTree(event: Event): void {
+  const cwd = (event as CustomEvent<string>).detail ?? ''
+  if (!activeTask.value || !activeSession.value) {
+    toast(t('omp.fileTreeNeedSession'), { type: 'info' })
+    return
+  }
+  if (cwd && currentProjectPath.value && cwd !== currentProjectPath.value) {
+    toast(t('omp.fileTreeOtherProject'), { type: 'info' })
+    return
+  }
+  sessionUi.value.focusedFilePath = ''
+  sessionUi.value.sideTab = 'files'
+}
+
 /* ---------- 主副窗口分隔条：拖拽 / 键盘 / 双击复位 ----------
  *
  * 占比存 settings.sideWindowSplit（副窗口占会话区的百分比），与设置页滑杆同源，
@@ -1946,6 +2009,8 @@ async function openHistoryTask(meta: SessionMeta) {
 function onWelcomeKeydown(event: KeyboardEvent) {
   if (isImeKeyEvent(event)) return
   if (handleSlashKeydown(event)) return
+  // @ 文件引用菜单同权消费键盘；两个菜单经 welcomeFileMentionActive 互斥，不会双开
+  if (handleWelcomeFileKeydown(event)) return
   if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return
   event.preventDefault()
   void sendWelcomeMessage()
@@ -2741,6 +2806,10 @@ async function onHtmlDrop(event: DragEvent): Promise<void> {
 }
 
 onMounted(async () => {
+  // 侧栏项目组头「文件树」按钮：副窗口只活在会话态，判定与提示都在这里做
+  // （见 onOpenFileTree）。挂 window 而不是 prop：侧栏与工作台是兄弟组件，
+  // 且按钮的目标 tabId 只有会话态才存在。
+  window.addEventListener(FILE_TREE_OPEN_EVENT, onOpenFileTree)
   // 欢迎页模型候选按声明清单过滤，models.yml 需要先读进来
   void settings.ensureProviders()
   void tasksStore.loadTasks()
@@ -2796,6 +2865,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener(FILE_TREE_OPEN_EVENT, onOpenFileTree)
   unlistenDragDrop?.()
   unlistenDragDrop = null
   unlistenMirror?.()
@@ -3067,6 +3137,7 @@ onBeforeUnmount(() => {
             :runs="hudRuns"
             :detached="activeSession.state.subagents"
             :session="activeSession"
+            :workspace="activeTask.workspace"
             @open-subagents="sessionUi.subagentsOpen = true"
           />
         </div>
@@ -3127,6 +3198,16 @@ onBeforeUnmount(() => {
             :aria-label="t('omp.welcomePlaceholder')"
             @accept="acceptSlash"
             @hover="slashIndex = $event"
+          />
+
+          <!-- @ 文件引用菜单：与 / 菜单同族，按 cwd 查项目文件；slash 优先时让位 -->
+          <FileMentionMenu
+            v-if="welcomeFileMentionActive"
+            :hits="welcomeFileMatches"
+            :active-index="welcomeFileIndex"
+            :id="welcomeFileListboxId"
+            @accept="acceptWelcomeFile"
+            @hover="welcomeFileIndex = $event"
           />
 
           <!-- 与上方项目行同一套菜单：可切项目、可新建项目（只有「新建项目」才弹文件夹选择框） -->
@@ -3201,9 +3282,9 @@ onBeforeUnmount(() => {
             class="welcome-input"
             role="combobox"
             aria-autocomplete="list"
-            :aria-expanded="slashVisible"
-            :aria-controls="welcomeSlashListboxId"
-            :aria-activedescendant="welcomeSlashActiveOptionId"
+            :aria-expanded="slashVisible || welcomeFileMentionActive"
+            :aria-controls="welcomeFileMentionActive ? welcomeFileListboxId : welcomeSlashListboxId"
+            :aria-activedescendant="welcomeFileActiveOptionId ?? welcomeSlashActiveOptionId"
             :aria-label="t('omp.welcomePlaceholder')"
             :autosize="{ minRows: 2, maxRows: 8 }"
             :placeholder="t('omp.welcomePlaceholder')"

@@ -13,9 +13,10 @@
  */
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, MyIcon, MyResultState, MyTextArea, toast, isImeKeyEvent } from '@/components/MyUI'
+import { MyButton, MyIcon, MyResultState, MyTextArea, MyTooltip, toast, isImeKeyEvent } from '@/components/MyUI'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import MessageRow from './MessageRow.vue'
+import { clipboardFilePaths, pickFiles } from '@/api/omp/commands'
 import type { OmpSession } from '@/services/omp/rpc-client'
 import type { BtwRecordView, ChatMessage } from '@/services/omp/transcript'
 
@@ -35,6 +36,8 @@ const activeId = ref('')
 const draft = ref('')
 const sending = ref(false)
 const listRef = ref<HTMLElement | null>(null)
+/** 待提问的附件路径（粘贴 / 选择）：图片也走这里——omp RPC btw 只收 question 文本，没有多模态 images 字段 */
+const attachments = ref<string[]>([])
 
 /** 面板打开时补拉历史：会话恢复后 state.btw 是空的 */
 watch(open, (visible) => {
@@ -45,11 +48,13 @@ watch(open, (visible) => {
 
 // 会话切换：清掉追问目标与草稿（话题 id 属于上一个会话，继续沿用会发给错误的会话），
 // 并重拉新会话的历史——面板可能一直开着（TranscriptPane 不按会话重建），不重拉就是空列表。
+// 附件一并清掉：那是给上一个会话准备的文件，留着会随新会话的提问一起发出去。
 watch(
   () => props.session,
   (next) => {
     activeId.value = ''
     draft.value = ''
+    attachments.value = []
     if (props.modelValue && next) void next.btwHistory().catch(() => undefined)
   },
 )
@@ -132,12 +137,17 @@ function replyTo(recordId: string): void {
 
 async function send(): Promise<void> {
   const session = props.session
-  const question = draft.value.trim()
-  if (!session || !question || sending.value || busy.value) return
+  const body = draft.value.trim()
+  if (!session || !body || sending.value || busy.value) return
   sending.value = true
   try {
+    // 附件清单与主输入栏同格式（buildMessage 的附件段）：omp 按路径读取
+    const question = attachments.value.length
+      ? `${body}\n\n${t('omp.attachLabel')}\n${attachments.value.map((path) => `- ${path}`).join('\n')}`
+      : body
     await session.btw(question, activeId.value || undefined)
     draft.value = ''
+    attachments.value = []
     // 提问后立刻补一次历史：btw_record 首帧带来的问题文本要先显示出来
     await session.btwHistory().catch(() => undefined)
   } catch (error) {
@@ -145,6 +155,53 @@ async function send(): Promise<void> {
   } finally {
     sending.value = false
   }
+}
+
+/**
+ * 粘贴附件：资源管理器复制/剪切的文件走系统剪贴板（CF_HDROP），与主输入栏
+ * `handlePaste` 同一口径（WebView2 的 `File.path` 恒为 null）。
+ *
+ * 带文本一律不接管：Word/Excel/浏览器复制会图文并存，劫持成附件不是用户要的粘贴。
+ * 图片不单独走多模态——omp RPC btw 只收 question 文本，没有 images 字段，
+ * 只能按路径给，让模型自己读文件（与附件同一通道）。
+ */
+async function onPaste(event: ClipboardEvent): Promise<void> {
+  const data = event.clipboardData
+  if (!data) return
+  if (data.getData('text/plain')) return
+  if (!Array.from(data.items ?? []).some((item) => item.kind === 'file')) return
+  // 必须在第一个 await 之前：paste 的默认行为在处理器同步返回后就执行了
+  event.preventDefault()
+  const added = addAttachmentPaths(await clipboardFilePaths())
+  if (added > 0) toast(t('omp.attachmentsAdded', { n: added }), { type: 'success' })
+}
+
+/** 对话框选文件（图片一并收入：这里没有压缩通道，路径即内容） */
+async function attach(): Promise<void> {
+  const added = addAttachmentPaths(await pickFiles(t('omp.attachFiles')))
+  if (added > 0) toast(t('omp.attachmentsAdded', { n: added }), { type: 'success' })
+}
+
+/** 按路径去重加入附件，返回实际新增数量（口径同主输入栏 addAttachmentPaths） */
+function addAttachmentPaths(paths: string[]): number {
+  let added = 0
+  for (const raw of paths) {
+    const path = raw.trim()
+    if (!path || attachments.value.includes(path)) continue
+    attachments.value.push(path)
+    added += 1
+  }
+  return added
+}
+
+function removeAttachment(index: number): void {
+  attachments.value.splice(index, 1)
+}
+
+/** 附件芯片上的文件名（悬停给全路径） */
+function attachmentName(path: string): string {
+  const parts = path.split(/[\\/]/)
+  return parts[parts.length - 1] || path
 }
 
 /**
@@ -297,8 +354,24 @@ onBeforeUnmount(() => {
             :placeholder="busy ? t('omp.btwBusyPlaceholder') : t('omp.btwPlaceholder')"
             :disabled="busy"
             @keydown.enter="onDraftKeydown"
+            @paste="onPaste"
           />
+          <!-- 附件芯片：可逐条删（误粘的文件要能撤） -->
+          <div v-if="attachments.length" class="btw-attachments">
+            <span v-for="(path, index) in attachments" :key="path" class="btw-attach-chip" :title="path">
+              <MyIcon name="Document" :size="12" decorative />
+              <span class="btw-attach-name">{{ attachmentName(path) }}</span>
+              <button type="button" class="btw-attach-remove" :aria-label="`${t('omp.attachmentRemove')}: ${attachmentName(path)}`" @click="removeAttachment(index)">
+                <MyIcon name="Close" :size="11" decorative />
+              </button>
+            </span>
+          </div>
           <div class="btw-compose-bar">
+            <MyTooltip :content="t('omp.attachFiles')" placement="top">
+              <button type="button" class="btw-attach-btn" :disabled="busy || sending" :aria-label="t('omp.attachFiles')" @click="attach">
+                <MyIcon name="Plus" :size="13" decorative />
+              </button>
+            </MyTooltip>
             <span class="btw-flex" />
             <MyButton
               size="small"
@@ -520,6 +593,69 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: $space-2;
+}
+
+/* 附件芯片：与主输入栏的附件行同语言（文档图标 + 文件名 + 删除） */
+.btw-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: $space-1;
+}
+
+.btw-attach-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: $space-1;
+  max-width: 100%;
+  padding: 2px $space-1;
+  border-radius: $radius-sm;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: $fs-xs;
+}
+
+.btw-attach-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.btw-attach-remove {
+  display: inline-flex;
+  align-items: center;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-disabled);
+  cursor: pointer;
+
+  &:hover {
+    color: var(--danger);
+  }
+}
+
+/* 添加附件：与发送键同一操作条，贴左端（发送键贴右） */
+.btw-attach-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: $radius-sm;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+
+  &:hover {
+    color: var(--accent);
+  }
+
+  &:disabled {
+    color: var(--text-disabled);
+    cursor: not-allowed;
+  }
 }
 
 .btw-target {

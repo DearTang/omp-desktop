@@ -75,6 +75,19 @@ html.dark {
   --danger: oklch(0.62 0.24 27);
   --info: oklch(0.7 0.13 230);
 
+  // 侧栏颜色标注调色板（会话 / 项目打色用，8 色固定）。
+  // 存的是调色板 id、色值只在这里定义：换肤或调整语义 token 时标注自动跟随。
+  // 明度按「压在侧栏玻璃底上仍可辨」取：暗底用 0.65-0.72，与 --success 同档，
+  // 保证 2px 竖条与 10px 色点都够亮；不参与文字着色，故不要求 4.5:1 文本对比。
+  --label-red: oklch(0.65 0.22 27);
+  --label-orange: oklch(0.72 0.16 55);
+  --label-amber: oklch(0.78 0.15 85);
+  --label-green: oklch(0.7 0.17 150);
+  --label-teal: oklch(0.72 0.13 180);
+  --label-blue: oklch(0.68 0.15 250);
+  --label-violet: oklch(0.68 0.18 300);
+  --label-pink: oklch(0.72 0.18 350);
+
   // 阴影
   --shadow-sm: 0 1px 2px oklch(0.05 0 0 / 0.3);
   --shadow-md: 0 4px 8px oklch(0.05 0 0 / 0.4);
@@ -246,6 +259,17 @@ html.light {
   --warning: oklch(0.53 0.16 75);
   --danger: oklch(0.5 0.22 27);
   --info: oklch(0.52 0.13 230);
+
+  // 侧栏颜色标注调色板（浅色档）：亮底上整体压暗一档，与浅色状态色同口径
+  // （浅色 --success 0.5 / --danger 0.5），否则 10px 色点会糊进白底
+  --label-red: oklch(0.52 0.22 27);
+  --label-orange: oklch(0.58 0.16 55);
+  --label-amber: oklch(0.6 0.14 85);
+  --label-green: oklch(0.5 0.15 150);
+  --label-teal: oklch(0.5 0.12 180);
+  --label-blue: oklch(0.52 0.15 250);
+  --label-violet: oklch(0.52 0.17 300);
+  --label-pink: oklch(0.55 0.17 350);
 
   --shadow-sm: 0 1px 2px oklch(0.2 0.005 250 / 0.06);
   --shadow-md: 0 4px 8px oklch(0.2 0.005 250 / 0.08);

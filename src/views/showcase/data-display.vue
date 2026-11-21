@@ -96,7 +96,7 @@ const treeSelectValue = ref()
 
       <DemoBlock title="长尾控件 MyAvatar / MyRate / MyTransfer" desc="声明式薄封装：头像首字母回退、评分 label 行、穿梭框 options 驱动">
         <div class="demo-row" style="margin-bottom: 12px; align-items: center">
-          <MyAvatar name="tang.li" />
+          <MyAvatar name="zhangsan" />
           <MyAvatar name="王小明" :size="40" />
           <MyAvatar src="https://dummyimage.com/80" name="图" :size="40" alt="示例头像" shape="square" />
           <MyRate v-model="rateValue" label="界面评分" allow-half show-text />

@@ -245,7 +245,12 @@ const selectDoneOption = computed(() => {
  * 续帧不重置键盘高亮、不抢焦点——标题里的 "(N selected)" 计数会变，
  * 不能按标题比对；markableCount 在同一条链路里语义稳定。
  */
-function isCheckboxContinuation(previous: OmpUiRequest | null, current: OmpUiRequest): boolean {
+// previous 收 undefined：watch 首帧（immediate 之外）的旧值理论上可为
+// undefined，签名写 | null 会在 vue-tsc 报 TS2345。
+function isCheckboxContinuation(
+  previous: OmpUiRequest | null | undefined,
+  current: OmpUiRequest,
+): boolean {
   if (previous?.kind !== 'select' || current.kind !== 'select') return false
   if (previous.selectionMarker !== 'checkbox' || current.selectionMarker !== 'checkbox') return false
   const markable = (frame: OmpUiRequest) =>
@@ -1025,15 +1030,28 @@ watch(request, (current) => {
   }
 }, { immediate: true })
 
-/** 弹窗打开后把焦点落到选项组，方向键/回车才收得到 */
-watch(request, (current, previous) => {
-  if (current?.kind !== 'select') return
-  // checkbox 续帧（omp 勾选后重发的同题多选）：键盘高亮与焦点原地保留，
-  // 不清零、不抢焦点——「又从第一个开始」正是这里的重置造成的
-  if (isCheckboxContinuation(previous, current)) return
-  selectIndex.value = 0
-  void nextTick(() => selectGroup.value?.focus())
-})
+/**
+ * 弹窗打开后把焦点落到选项组，方向键/回车才收得到。
+ *
+ * `immediate`：会话带着一条 select 起步时（恢复的历史会话、定时任务起的会话），
+ * `request` 在挂载前就已有值——没有 immediate 这个 watch 永不触发，initialIndex
+ * 也就永远不生效（此前这里写死 `= 0`，与 selectIndex 的默认值相同，bug 被掩盖）。
+ */
+watch(
+  request,
+  (current, previous) => {
+    if (current?.kind !== 'select') return
+    // checkbox 续帧（omp 勾选后重发的同题多选）：键盘高亮与焦点原地保留，
+    // 不清零、不抢焦点——「又从第一个开始」正是这里的重置造成的
+    if (isCheckboxContinuation(previous, current)) return
+    // initialIndex：调用方建议的初始焦点（如审批框默认落在允许项）。越界或缺失
+    // 都按 0——夹到末项会把「引擎指向一个已不存在的选项」伪装成正常焦点。
+    const suggested = current.initialIndex
+    selectIndex.value = suggested !== undefined && suggested < optionViews.value.length ? suggested : 0
+    void nextTick(() => selectGroup.value?.focus())
+  },
+  { immediate: true },
+)
 
 /**
  * 键盘与 Esc 都挂 document：对话框内焦点由 EP focus trap 决定，落在容器/卡片/
@@ -1360,21 +1378,20 @@ function confirmEditor() {
             </span>
           </button>
 
-          <!-- 「自定义回答」：标签一行、输入框一行，输入框默认就在，光标落进去
-               即可打字（不做「点开再弹一层」的二级窗口，那会挡住改选其他选项）。
-               有内容即视为选中本项（空输入不算选中）；聚焦仍会让已选选项让位
-               （见 focusAskCustom），点选项时先确认再清空文本（见 toggleAskOption）。 -->
+          <!-- 「自定义回答」：与选项行同构的一行（编号 + 输入框），编号起点、
+               行高与上方选项一致；不做「点开再弹一层」的二级窗口，光标落进
+               去即可打字。有内容即视为选中本项（空输入不算选中）；聚焦仍会让
+               已选选项让位（见 focusAskCustom），点选项时先确认再清空文本
+               （见 toggleAskOption）。标签由 aria-label 承担，不占视觉行。 -->
           <div
             class="ask-option ask-option--custom"
             :class="{ 'is-chosen': askDraft(askCurrent.id).custom.trim().length > 0 }"
           >
-            <div class="ask-custom-head">
-              <span class="ask-index" aria-hidden="true">{{ (askCurrent.options?.length ?? 0) + 1 }}.</span>
-              <span class="option-label">{{ t('omp.askCustomLabel') }}</span>
-            </div>
+            <span class="ask-index" aria-hidden="true">{{ (askCurrent.options?.length ?? 0) + 1 }}.</span>
             <MyInput
               v-model="askDraft(askCurrent.id).custom"
               clearable
+              :aria-label="t('omp.askCustomLabel')"
               :placeholder="t('omp.askCustomPlaceholder')"
               @focus="focusAskCustom(askCurrent.id)"
               @keydown.enter="confirmAskCustom"
@@ -1472,21 +1489,30 @@ function confirmEditor() {
   outline: none;
 }
 
-/* harness ask 的常驻自定义回答：行首勾选框与选项行同栅格，有内容即勾（选中） */
+/* harness ask 的常驻自定义回答：与选项卡片同构（边框/内距/圆点栅格一致），
+ * 有内容即勾（选中态同 is-checked：强调边框 + 淡青底）。 */
 .select-custom {
   display: flex;
   align-items: flex-start;
   gap: $space-3;
-  margin-top: $space-2;
+  padding: $space-3;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-md;
+  background: var(--bg-surface);
+
+  &.is-chosen {
+    border-color: var(--accent);
+    background: color-mix(in oklab, var(--accent) 8%, transparent);
+  }
 
   > .my-field {
     flex: 1;
     min-width: 0;
   }
 
-  /* 对齐输入框垂直中线：MyFieldShell 行高比选项文案行更高 */
+  /* 对齐输入框垂直中线：输入框行高（约 34px）比选项文案行更高 */
   .option-radio {
-    margin-top: 8px;
+    margin-top: 10px;
   }
 }
 
@@ -1534,6 +1560,7 @@ function confirmEditor() {
 
 /* 单选圆点：实心环表示当前项 */
 .option-radio {
+  position: relative;
   flex: none;
   width: 14px;
   height: 14px;
@@ -1555,17 +1582,25 @@ function confirmEditor() {
   }
 }
 
-/* 多选勾选框：方框 + 对勾，与单选圆点同尺寸栅格对齐 */
+/* 多选勾选框：圆形 + 白色对勾（EP checkbox 同款「右+下两边旋转 45°」画法），
+ * 与单选圆点同尺寸栅格对齐。此前用 gradient 拼对勾，14px 下线条发虚、
+ * 易被读成 X（2026-11-19 用户报，要求与常规勾选样式统一） */
 .option-radio[data-marker='checkbox'] {
-  border-radius: $radius-sm;
-
   &.is-on {
     background: var(--accent);
     border-color: var(--accent);
-    /* 对勾：CSS 三段线拼出，不引图标依赖 */
-    background-image: linear-gradient(45deg, transparent 42%, var(--accent-fg) 44%, var(--accent-fg) 56%, transparent 58%),
-      linear-gradient(-45deg, transparent 50%, var(--accent-fg) 52%, var(--accent-fg) 64%, transparent 66%);
-    background-blend-mode: normal;
+
+    &::after {
+      content: '';
+      position: absolute;
+      left: 3px;
+      top: 1px;
+      width: 3px;
+      height: 6px;
+      border-right: 2px solid var(--accent-fg);
+      border-bottom: 2px solid var(--accent-fg);
+      transform: rotate(45deg);
+    }
   }
 }
 
@@ -1918,35 +1953,27 @@ function confirmEditor() {
     border-color: var(--border-strong);
   }
 
-  /* 「自定义回答」：它不是选项按钮，是一张常驻输入卡——标签占一行、输入框占
-     下一行，输入框默认可见可编辑（光标落进去即可打字，不需要先点任何按钮）。
-     没有 hover 变色与 pointer：整张卡不是可点击的提交目标。 */
+  /* 「自定义回答」：与选项行同构的一行（编号 + 输入框），不是可点击的
+     提交目标——没有 hover 变色与 pointer。 */
   &--custom {
-    flex-direction: column;
-    align-items: stretch;
-    gap: $space-2;
+    align-items: center;
     cursor: default;
 
     &:hover {
       background: var(--bg-base);
     }
 
-    /* 选中态用边框而不是底色：卡片里已经有一个带边框的输入框，再铺一层淡青底
-       会让「卡片的边」和「输入框的边」视觉打架。 */
+    /* 选中态用边框而不是底色：行里已经有一个带边框的输入框，再铺一层淡青底
+       会让「行的边」和「输入框的边」视觉打架。 */
     &.is-chosen {
       background: var(--bg-base);
       border-color: var(--accent);
     }
 
-    /* 输入框占满整行；宽度钉在直接子层（MyFieldShell），内层 .el-input 随之满宽
-       ——只给内层设 flex 时父级是 flex column，按内容收缩到约 220px（实测）。 */
+    /* 输入框占满编号之后的余宽（横排下行内铺满用 flex 而不是 width:100%） */
     > .my-field {
-      width: 100%;
+      flex: 1;
       min-width: 0;
-    }
-
-    .el-input {
-      width: 100%;
     }
   }
 }
@@ -1960,16 +1987,6 @@ function confirmEditor() {
   font-variant-numeric: tabular-nums;
 }
 
-/* 「自定义回答」标签行：编号与上面选项同一列，文案沿用 .option-label 的字号 */
-.ask-custom-head {
-  display: flex;
-  align-items: center;
-  gap: $space-2;
-
-  .ask-index {
-    margin-top: 0;
-  }
-}
 
 .ask-recommended {
   margin-left: $space-2;

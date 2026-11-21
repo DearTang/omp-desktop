@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import type { OmpInstallStatus } from '@/api/omp/types'
 
 const mocks = vi.hoisted(() => ({
   checkOmpInstall: vi.fn(),
@@ -47,7 +48,7 @@ vi.mock('@/services/omp/omp-version', () => ({
   latestSourceForChannel: (channel: string) => (channel === 'npm' || channel === 'bun' ? 'npm' : 'github'),
 }))
 
-function installedStatus() {
+function installedStatus(): OmpInstallStatus {
   return {
     installed: true,
     version: '18.2.0',
@@ -232,6 +233,24 @@ describe('omp 健康检测错误态', () => {
     expect(health.status.value).toBe('latest')
     expect(health.error.value).toBe('')
     expect(health.retryable.value).toBe(false)
+  })
+
+  it('首次检测在飞时并发的 ensureNotified 共享同一次结果（不停在 checking）', async () => {
+    const health = await createHealth()
+    // 挂起首次检测，复现启动时序：onMounted 的 ensureNotified 先发起，
+    // 自更新链（autoInstallOmpUpdate）随后 await 同一个入口。旧版第二次
+    // 调用的 check() 在 checking 期间立即返回，status 停在 'checking'，
+    // shouldAutoInstallOmp 永不成立——真有新版本的那次启动静默跳过自更新。
+    const gate = Promise.withResolvers<OmpInstallStatus>()
+    mocks.checkOmpInstall.mockImplementationOnce(() => gate.promise)
+
+    const first = health.ensureNotified()
+    const second = health.ensureNotified()
+    gate.resolve(installedStatus())
+    await second
+
+    expect(health.status.value).toBe('latest')
+    await first
   })
 })
 

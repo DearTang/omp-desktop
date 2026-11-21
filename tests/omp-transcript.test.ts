@@ -304,6 +304,100 @@ describe('omp transcript 归并', () => {
     expect(state.uiRequests.find((item) => item.id === 'u-editor')?.secret).toBeUndefined()
   })
 
+  it('optionDetails 与 initialIndex 补齐 select 帧的完整契约（18.20.0+）', () => {
+    const state = createTranscriptState()
+    // omp 只在「至少一项有描述」时才发 optionDetails，且它与 options **位置对齐**
+    // （rpc.md：hosts that do not render descriptions can continue using options alone）
+    applyFrame(state, frame('extension_ui_request', {
+      id: 'u-details',
+      method: 'select',
+      title: '方案',
+      options: ['直接改', '先看diff'],
+      optionDetails: [{ description: '立即写入文件' }, {}],
+      initialIndex: 1,
+    }))
+    // 老版本不带这两个字段：解析结果必须原样缺省，不造默认值
+    applyFrame(state, frame('extension_ui_request', {
+      id: 'u-legacy',
+      method: 'select',
+      title: '方案',
+      options: ['甲', '乙'],
+    }))
+
+    const detailed = state.uiRequests.find((item) => item.id === 'u-details')
+    expect(detailed?.options).toEqual([
+      { label: '直接改', value: '直接改', description: '立即写入文件' },
+      { label: '先看diff', value: '先看diff', description: undefined },
+    ])
+    expect(detailed?.initialIndex).toBe(1)
+
+    const legacy = state.uiRequests.find((item) => item.id === 'u-legacy')
+    expect(legacy?.options).toEqual([
+      { label: '甲', value: '甲', description: undefined },
+      { label: '乙', value: '乙', description: undefined },
+    ])
+    expect(legacy?.initialIndex).toBeUndefined()
+  })
+
+  it('optionDetails 不覆盖 options 自带的 description，非法 initialIndex 被丢弃', () => {
+    const state = createTranscriptState()
+    applyFrame(state, frame('extension_ui_request', {
+      id: 'u-both',
+      method: 'select',
+      title: '方案',
+      // 对象形态自带 description 时以它为准：与 label 同源，不会错位
+      options: [{ label: '直接改', value: 'direct', description: '对象自带' }],
+      optionDetails: [{ description: '对齐补齐' }],
+    }))
+    // 越界下标由消费端（UiRequestDialog 的 watch）按选项数收敛，解析层只做
+    // 形态校验——它拿不到选项数，夹位反而会把无效焦点伪装成正常值
+    applyFrame(state, frame('extension_ui_request', {
+      id: 'u-oob',
+      method: 'select',
+      title: '方案',
+      options: ['甲', '乙'],
+      initialIndex: 9,
+    }))
+    // 负数与非整数不是有效焦点，解析层直接丢
+    applyFrame(state, frame('extension_ui_request', {
+      id: 'u-neg',
+      method: 'select',
+      title: '方案',
+      options: ['甲'],
+      initialIndex: -1,
+    }))
+    applyFrame(state, frame('extension_ui_request', {
+      id: 'u-frac',
+      method: 'select',
+      title: '方案',
+      options: ['甲'],
+      initialIndex: 1.5,
+    }))
+
+    expect(state.uiRequests.find((item) => item.id === 'u-both')?.options[0].description).toBe('对象自带')
+    expect(state.uiRequests.find((item) => item.id === 'u-oob')?.initialIndex).toBe(9)
+    expect(state.uiRequests.find((item) => item.id === 'u-neg')?.initialIndex).toBeUndefined()
+    expect(state.uiRequests.find((item) => item.id === 'u-frac')?.initialIndex).toBeUndefined()
+  })
+
+  it('agent_end 的 awaitingAsyncWork 覆盖后台在途位（18.21.0+；字段缺失保持现值）', () => {
+    const state = createTranscriptState()
+    // 上一轮留下「后台还有活」：这一帧不带 awaitingAsyncWork 时不能把它抹掉
+    applyFrame(state, frame('session_settled', { hasPendingAsyncWork: true }))
+    expect(state.status.hasPendingAsyncWork).toBe(true)
+
+    // 老版本 omp 的 agent_end 只有 isTerminal：缺失即沿用现值
+    applyFrame(state, frame('agent_end', { isTerminal: true }))
+    expect(state.status.hasPendingAsyncWork).toBe(true)
+
+    // 新版本显式报「只有外部工作能唤醒」：以它为准
+    applyFrame(state, frame('agent_end', { isTerminal: false, yielded: true, awaitingAsyncWork: true }))
+    expect(state.status.hasPendingAsyncWork).toBe(true)
+    // 显式报「没有外部工作」：同样以它为准（此时才允许撤掉等待提示）
+    applyFrame(state, frame('agent_end', { isTerminal: false, yielded: true, awaitingAsyncWork: false }))
+    expect(state.status.hasPendingAsyncWork).toBe(false)
+  })
+
   it('get_state 快照写入上下文占用', () => {
     const state = createTranscriptState()
     applySnapshot(state, {

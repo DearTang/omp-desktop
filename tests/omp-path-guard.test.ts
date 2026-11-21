@@ -162,6 +162,49 @@ describe('允许列表匹配', () => {
     expect(matchesAllowList('packages/a/x.ts', [])).toBe(false)
     expect(matchesAllowList('packages/a/x.ts', ['  ', ''])).toBe(false)
   })
+
+  /* 附加工作区目录（omp --add-dir 的根）以绝对路径模式进允许列表：
+   * 这些目录在 cwd 之外，相对形式到不了，必须走绝对通道。 */
+  it('绝对路径模式只与绝对形式的目标路径比对', () => {
+    // 附加目录自身与其下文件都放行
+    expect(matchesAllowList('', ['D:/libs/shared/**'], 'D:/libs/shared/x.ts')).toBe(true)
+    expect(matchesAllowList('', ['D:/libs/shared'], 'D:/libs/shared')).toBe(true)
+    expect(matchesAllowList('', ['D:/libs/shared'], 'D:/libs/shared/deep/a.ts')).toBe(true)
+    // 兄弟目录不能被同前缀模式带上
+    expect(matchesAllowList('', ['D:/libs/shared/**'], 'D:/libs/shared-utils/x.ts')).toBe(false)
+    // cwd 之外的第三方目录仍被拦
+    expect(matchesAllowList('', ['D:/libs/shared/**'], 'D:/other/x.ts')).toBe(false)
+    // 盘符大小写不敏感（toPosix 统一小写盘符）
+    expect(matchesAllowList('', ['d:/libs/shared/**'], 'D:/libs/shared/x.ts')).toBe(true)
+  })
+
+  it('相对模式与绝对模式互不越界', () => {
+    // 相对模式不吃绝对路径：否则 cwd 之外的任意路径都可能被 `**` 之类的模式带上
+    expect(matchesAllowList('', ['packages/**'], 'D:/libs/packages/x.ts')).toBe(false)
+    // 绝对模式也不吃相对形式（relPath 里没有盘符，本就无从匹配）
+    expect(matchesAllowList('packages/x.ts', ['D:/libs/**'], '')).toBe(false)
+  })
+
+  /**
+   * `/**` 前缀分支与 glob 分支的大小写口径必须一致：只有绝对模式放宽。
+   *
+   * 修前 patternMatches 的 `/**` 分支对**所有**模式无条件 toLowerCase，
+   * 相对模式因此比 glob 分支松一档——`packages/a/**` 会放行
+   * `Packages/A/x.ts`，而同一条 allow 列表里的 `packages/a`（glob 分支）
+   * 会拦下它。同一个目录两种写法判定相反，Windows 上还会随 omp 传回的
+   * 路径大小写漂移，护栏时拦时放。
+   */
+  it('大小写口径只对绝对模式放宽，/** 分支与 glob 分支同源', () => {
+    // 相对模式：大小写敏感（两个分支都拦）
+    expect(matchesAllowList('Packages/A/x.ts', ['packages/a/**'])).toBe(false)
+    expect(matchesAllowList('Packages/A/x.ts', ['packages/a'])).toBe(false)
+    // 同形仍放行（不因收紧而回归）
+    expect(matchesAllowList('packages/a/x.ts', ['packages/a/**'])).toBe(true)
+    // 绝对模式：盘符与目录段都大小写不敏感
+    expect(matchesAllowList('', ['D:/LIBS/Shared/**'], 'D:/libs/shared/x.ts')).toBe(true)
+    // 兄弟目录仍被拦（放宽大小写不等于放宽边界）
+    expect(matchesAllowList('', ['D:/libs/shared/**'], 'D:/libs/shared-utils/x.ts')).toBe(false)
+  })
 })
 
 describe('工具目标路径抽取', () => {
@@ -283,5 +326,17 @@ describe('tool_call 处理器', () => {
   it('空允许列表时根本不注册 handler（等于没装）', () => {
     expect(mountGuard([]).registered).toBe(false)
     expect(mountGuard(['packages/**']).registered).toBe(true)
+  })
+
+  /* 附加工作区目录（omp --add-dir）在 cwd 之外：只配相对模式的会话会把它们的
+   * 每次写入都 fail-closed 拦掉，所以绝对模式必须真实放行。 */
+  it('绝对路径模式（附加工作区目录）内的写入放行，目录外仍拦', async () => {
+    const { call } = mountGuard(['packages/**', 'D:/libs/shared/**'])
+    expect(await call('write', { path: 'D:/libs/shared/a.ts' })).toBeUndefined()
+    expect(await call('write', { path: 'D:/libs/shared/deep/b.ts' })).toBeUndefined()
+    expect((await call('write', { path: 'D:/libs/other/c.ts' }))?.block).toBe(true)
+    // cwd 之内的相对模式照旧生效，没被绝对通道挤掉
+    expect(await call('write', { path: 'packages/a/x.ts' })).toBeUndefined()
+    expect((await call('write', { path: 'src/x.ts' }))?.block).toBe(true)
   })
 })

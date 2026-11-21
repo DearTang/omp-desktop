@@ -54,6 +54,11 @@ export interface OmpSessionStartOptions {
   thinking?: string
   /** 原样透传的 CLI flags（Rust 端只接受 -- 开头的项）；会话自动命名用 --no-session 阻止落盘 */
   cliFlags?: string[]
+  /**
+   * 项目的附加工作区目录（绝对路径）→ Rust 端逐条 `--add-dir`，一个会话跨多个根。
+   * 启动时确定，运行中不可增删（omp 无对应 RPC 通道）。
+   */
+  extraDirs?: string[]
   excludedTools?: string[]
   /** 追加到 omp 系统提示词的文本（输出语言等静默偏好） */
   appendSystemPrompt?: string
@@ -90,8 +95,21 @@ const UI_RESPONSE_TIMEOUT_MS = 8_000
  * 所以给足余量；它已不在会话启动的关键路径上，超时只影响 `/` 补全清单。
  */
 const COMMANDS_TIMEOUT_MS = 30_000
-/** omp RPC ready 握手超时：防止启动异常时所有待发送命令永久等待 */
-const READY_TIMEOUT_MS = 30_000
+/**
+ * omp RPC ready 握手超时：防止启动异常时所有待发送命令永久等待。
+ *
+ * **不是"启动慢"的判据**。实测（2026-11-19，Windows + bun 直启）：omp 在
+ * `runRpcMode` 入口第一句就写 ready 帧，从 spawn 到首帧的耗时分布是
+ * 单会话稳定态 7.1–8.6s、冷启动 17.8s，但并发起多个会话 / 机器被别的活占满时
+ * 会成倍恶化——同一天实测到 45s 零帧。旧值 30s 把这些"进程正常、只是慢"的
+ * 会话判成启动失败（omp 侧日志显示它们随后都正常跑起来了），用户看到的是
+ * 误报的「会话启动超时」。
+ *
+ * 真正的启动失败由 `omp-exit` 通道负责：进程退出时 `onFrame` 立即
+ * `failReady('会话在 ready 前退出')`，不必等这里的超时。所以这个值只兜
+ * 「进程既没 ready 也没退出」的极端情况，给足 180s。
+ */
+const READY_TIMEOUT_MS = 180_000
 /** OAuth 登录全程（浏览器授权 + 粘贴回调）用户操作时间不可控，给足 10 分钟 */
 const LOGIN_TIMEOUT_MS = 600_000
 /**
@@ -597,7 +615,7 @@ export class OmpSession {
     await this.bindChannels()
     this.cwd = options.cwd
 
-    this.readyTimer = setTimeout(() => this.failReady('会话启动超时'), READY_TIMEOUT_MS)
+    this.readyTimer = setTimeout(() => this.failReady('会话引擎迟迟未就绪（进程仍在运行，可再等待或重开会话）'), READY_TIMEOUT_MS)
     try {
       await startAgent({
         tabId: this.tabId,
@@ -606,6 +624,7 @@ export class OmpSession {
         resume: options.resume || undefined,
         thinking: options.thinking || undefined,
         cliFlags: options.cliFlags?.length ? options.cliFlags : undefined,
+        extraDirs: options.extraDirs?.length ? options.extraDirs : undefined,
         excludedTools: options.excludedTools?.length ? options.excludedTools : undefined,
         appendSystemPrompt: options.appendSystemPrompt?.trim() || undefined,
         proxy: options.proxy || undefined,

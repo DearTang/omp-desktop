@@ -13,13 +13,13 @@ import { computed, reactive, type ComputedRef } from 'vue'
 import type { PlanAnnotationDraft } from '@/services/omp/plan-annotations'
 
 /**
- * 详情副窗口的 tab：子智能体目录 / 终端输出。
+ * 详情副窗口的 tab：子智能体目录 / 终端输出 / 项目文件。
  * 空串 = 未打开——副窗口整体由它决定显隐（全关即 hide 回主窗口全宽）。
  *
  * 「侧问」不在此列：它是往会话发消息的**写操作**，已改为居中对话框
  * （见 workbench/index.vue），不放进只读的副窗口。
  */
-export type SideTab = '' | 'agents' | 'terminal'
+export type SideTab = '' | 'agents' | 'terminal' | 'files'
 export interface SessionUiState {
   /** 侧问对话框开关 */
   btwOpen: boolean
@@ -45,6 +45,14 @@ export interface SessionUiState {
   sideTab: SideTab
   /** 详情副窗口展开的终端条目（TerminalRun.id） */
   focusedRunId: string
+  /**
+   * 项目文件 tab 正在预览的文件（相对当前会话工作区的路径）。
+   * 空串 = 只看树，不预览文件。按会话隔离：切会话后预览的是新工作区的文件。
+   *
+   * 只记「打开预览」这一个动作：单击节点是选中（高亮 + 行内定位），
+   * 不进这里；选中态在树内部自持，切会话或换工作区即丢，无跨会话残留。
+   */
+  focusedFilePath: string
   /** 子智能体控制台的选中项 */
   selectedSubagentId: string
   /**
@@ -96,6 +104,7 @@ function defaults(): SessionUiState {
     focusedAgentId: '',
     sideTab: '',
     focusedRunId: '',
+    focusedFilePath: '',
     selectedSubagentId: '',
     forceExpanded: null,
     infoBarExpanded: null,

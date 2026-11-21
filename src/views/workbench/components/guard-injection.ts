@@ -13,6 +13,7 @@
  * 与同目录 `session-ui-state.ts` / `task-hud.ts` 的做法一致。
  */
 import { guardAllowListFor, guardrailIdsOf, memoryIdsOf } from '@/services/omp/session-memories'
+import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 
 export interface GuardInjection {
   /**
@@ -40,8 +41,27 @@ export function guardInjectionFor(
   projectPath: string,
   label: string,
 ): GuardInjection {
-  const allow = guardAllowListFor(sessionId, projectPath)
-  if (allow.length === 0) return { prompt: '', spawnArg: undefined }
+  const guardAllow = guardAllowListFor(sessionId, projectPath)
+  // 没有挂护栏时直接返回：**不能**把附加目录算进「有没有护栏」的判据。
+  //
+  // 护栏扩展一旦挂上就是 fail-closed（允许列表之外一律拦），只放行附加目录
+  // 等于把「没配护栏的会话」变成「只准写附加目录」的会话——cwd 内的正常
+  // 写入全部被拦，是本功能的直接回归。
+  if (guardAllow.length === 0) return { prompt: '', spawnArg: undefined }
+
+  // 项目的附加工作区目录（omp `--add-dir` 的根）并进允许列表。
+  //
+  // 它们是用户显式授权 agent 访问的目录，而护栏只认「相对 cwd 的模式」——
+  // 不并进来，这些目录里的每一次写都会被 fail-closed 拦掉，报错还看不出
+  // 真实原因（模式不匹配）。护栏扩展对绝对路径模式单独走一条比对通道
+  // （见 ompdesktop_path_guard.js 的 matchesAllowList）。
+  //
+  // 放在 guardAllowListFor 之外：那个函数属于 session-memories 模块，
+  // 不该为这一条去依赖 projects store。
+  const allow = [...guardAllow]
+  for (const dir of useOmpProjectsStore().projectExtraDirsOf(projectPath)) {
+    if (!allow.includes(dir)) allow.push(dir)
+  }
   return {
     prompt: `${label}：${allow.join('、')}`,
     spawnArg: JSON.stringify(allow),

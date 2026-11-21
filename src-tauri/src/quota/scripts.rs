@@ -15,16 +15,27 @@ use super::QuotaSource;
 ///
 /// `source` 现在**参与脚本生成**：StepFun 按 preset 区分国内 / 国际两站，
 /// 两站脚本里的接口地址写死成各自站点的真实域名（用户看得见也能改，
-/// 这正是「点国际站就显示国际站脚本」的来源）。其余 preset 的响应形状
-/// 与站点无关（端点仍归 Rust 管），当前不读 `source`——保留参数是为了
-/// 将来按站点出脚本时有地方取，不每加一个条件就改签名。
-pub fn default_script(preset: &str, _source: &QuotaSource) -> Option<String> {
+/// 这正是「点国际站就显示国际站脚本」的来源）；New API 按登录器的
+/// **注入形态**在 Cookie 版（自适应系数）与 Bearer 版（单接口）之间二选一。
+pub fn default_script(preset: &str, source: &QuotaSource) -> Option<String> {
     match preset {
-        super::adapters::PRESET_NEWAPI => Some(newapi_script()),
-        // 账号密码版与 token 版共用同一份提取脚本：查询接口、字段口径、单位
-        // 换算完全一致，差异只在凭据怎么来（登录器 vs 手填 token），
-        // 而那不在脚本层——HTTP 层由 newapi_request 决定带不带 New-Api-User 头。
-        super::adapters::PRESET_NEWAPI_ACCOUNT => Some(newapi_script()),
+        // 废弃预设（PRESET_NEWAPI_ACCOUNT）与 newapi-balance 同走这里：
+        // 迁移落盘前的窗口里它仍会被 `quota_default_script` 拿到
+        // （`adapters.rs` 对 resolve_request 也是同样的双认承诺）。
+        super::adapters::PRESET_NEWAPI | super::adapters::PRESET_NEWAPI_ACCOUNT => {
+            // 选哪版脚本由登录器的**注入形态**决定，不是「authFlow 是否非空」：
+            // Cookie 型（newapi-encrypted / newapi-plain）产 `session=xxx`，走
+            // 声明了 Cookie 头的自适应版；Bearer 型（account-password-bearer）
+            // 产裸 token，给它 Cookie 版等于发一个无凭据请求。
+            let cookie_session = super::auth_presets::flow(source.auth_flow.trim())
+                .map(|flow| flow.session_inject == super::auth_flow::SessionInject::Cookie)
+                .unwrap_or(false);
+            if cookie_session {
+                Some(newapi_account_password_script())
+            } else {
+                Some(newapi_script())
+            }
+        }
         super::adapters::PRESET_GENERIC => Some(generic_script()),
         super::adapters::PRESET_ZHIPU => Some(zhipu_script()),
         super::adapters::PRESET_MINIMAX => Some(minimax_script()),
@@ -124,6 +135,54 @@ function extract(response) {
 
 fn newapi_script() -> String {
     r#"// New API / one-api 中转站：/api/user/self
+// - 余额 quota 写死按 500000 = 1 美元折算（New API 上游默认）。站点改过
+//   quota_per_unit 或按人民币计价的，改下面 scale 这一行；账号密码登录版
+//   （newapi_account_password_script）才是读 /api/status 自适应的，别认错。
+// - 周用量是参考档，进 supplements（不占悬浮球、不触发自动切换）
+function extract(response) {
+  const data = response.data ?? {}
+  const scale = 0.000002
+  const num = (value) => {
+    const n = Number(value)
+    return Number.isFinite(n) ? n : undefined
+  }
+  const metrics = []
+  const remaining = num(data.quota ?? data.balance)
+  if (remaining !== undefined) {
+    metrics.push({
+      key: 'balance', kind: 'amount', window: 'none', unit: 'USD',
+      remaining: remaining * scale,
+      used: num(data.used_quota) === undefined ? undefined : num(data.used_quota) * scale,
+    })
+  }
+  const supplements = []
+  const weekPercent = num(data.week_usage_percent ?? data.week_percentage)
+  if (weekPercent !== undefined) {
+    supplements.push({
+      key: 'week', kind: 'percent', window: 'week', unit: '%',
+      usedPercent: weekPercent,
+      resetsAt: num(data.week_reset_at),
+    })
+  }
+  return {
+    planName: data.group ?? data.plan_name ?? '',
+    accountLabel: data.username ?? data.email ?? '',
+    metrics,
+    supplements,
+  }
+}
+"#
+    .to_string()
+}
+
+/// 已发布版本生成的 New API 默认脚本，**仅供迁移比对**（`mod.rs` 的
+/// `migrate_newapi_account_preset` 用它识别「存量源里存的是默认脚本而非
+/// 用户手改的脚本」，命中即清空、让新默认接管）。
+///
+/// 内容要与磁盘上存量 extractor 逐字一致，**冻结不动**；脚本演进写在
+/// [`newapi_script`] 里，别同步到这里。
+pub(crate) fn legacy_newapi_default_script() -> String {
+    r#"// New API / one-api 中转站：/api/user/self
 // - 余额 quota 以 500000 为 1 美元，要乘 0.000002
 // - 周用量是参考档，进 supplements（不占悬浮球、不触发自动切换）
 function extract(response) {
@@ -140,6 +199,80 @@ function extract(response) {
       key: 'balance', kind: 'amount', window: 'none', unit: 'USD',
       remaining: remaining * scale,
       used: num(data.used_quota) === undefined ? undefined : num(data.used_quota) * scale,
+    })
+  }
+  const supplements = []
+  const weekPercent = num(data.week_usage_percent ?? data.week_percentage)
+  if (weekPercent !== undefined) {
+    supplements.push({
+      key: 'week', kind: 'percent', window: 'week', unit: '%',
+      usedPercent: weekPercent,
+      resetsAt: num(data.week_reset_at),
+    })
+  }
+  return {
+    planName: data.group ?? data.plan_name ?? '',
+    accountLabel: data.username ?? data.email ?? '',
+    metrics,
+    supplements,
+  }
+}
+"#
+    .to_string()
+}
+
+/// New API 中转站 + **账号密码登录** 的提取脚本（供用户直接复制到
+/// 「单独填写」之外的提取脚本框）。
+///
+/// 与 [`newapi_script`] 的差别：
+/// - 走**多接口声明**：余额接口要带 Cookie + New-Api-User（该站硬要求，
+///   少任一个都 401），另取 `/api/status` 拿站点自述的换算系数；
+/// - 换算系数**自适应** `quota_per_unit`（该站 500000），站点改了配额不写死；
+/// - 币种按站点自述（CNY 时用 `usd_exchange_rate` 折成人民币）。
+///
+/// 为什么是「用户脚本」而不是内置预设：声明块是静态模板，而凭据形态有三种
+/// （登录器 Cookie / 手填 Bearer token / 单独填写），模板没法同时覆盖。
+/// 内置预设走单接口 + 固定系数，覆盖不了「自适应站点系数」这一层。
+pub fn newapi_account_password_script() -> String {
+    r#"// New API / one-api 中转站（账号密码登录）
+// - 换算系数自适应：读 /api/status 的 quota_per_unit（500000 quota = 1 美元）
+// - 币种也按站点自述：quota_display_type=CNY 时用 usd_exchange_rate 折成人民币
+// - 余额接口必须带 Cookie + New-Api-User（该站硬要求，缺任一个都 401）
+//
+// @quota-requests
+// {"name":"self","method":"GET","url":"{{baseUrl}}/api/user/self","headers":{"Cookie":"{{token}}","New-Api-User":"{{userId}}"},"timeoutSec":10}
+// {"name":"status","method":"GET","url":"{{baseUrl}}/api/status","timeoutSec":10}
+
+function extract(response) {
+  const data = response.self?.data ?? {}
+  const status = response.status?.data ?? {}
+  const num = (value) => {
+    const n = Number(value)
+    return Number.isFinite(n) ? n : undefined
+  }
+  // 站点自述系数优先；取不到就回落上游默认 500000
+  const perUnit = num(status.quota_per_unit) ?? 500000
+  const scale = 1 / (perUnit > 0 ? perUnit : 500000)
+  // 显示币种：CNY 站点按 usd_exchange_rate 折成人民币，其余按美元
+  const displayType = status.quota_display_type || 'USD'
+  const rate = displayType === 'CNY'
+    ? (num(status.usd_exchange_rate) ?? 1)
+    : displayType === 'CUSTOM'
+      ? (num(status.custom_currency_exchange_rate) ?? 1)
+      : 1
+  const unit = displayType === 'CNY'
+    ? 'CNY'
+    : displayType === 'CUSTOM'
+      ? (status.custom_currency_symbol || '¤')
+      : 'USD'
+
+  const metrics = []
+  const remaining = num(data.quota ?? data.balance)
+  if (remaining !== undefined) {
+    metrics.push({
+      key: 'balance', kind: 'amount', window: 'none', unit,
+      remaining: remaining * scale * rate,
+      used: num(data.used_quota) === undefined ? undefined : num(data.used_quota) * scale * rate,
     })
   }
   const supplements = []
@@ -768,6 +901,68 @@ mod tests {
         assert_eq!(out.supplements.len(), 1, "周用量是参考档");
         assert_eq!(out.supplements[0].used_percent, Some(30.0));
     }
+    /// 账号密码模式的脚本：多接口声明 + 系数随站点自述而变。
+    ///
+    /// 覆盖三件事：
+    /// 1. 声明块解析出两个接口，余额接口带 Cookie + New-Api-User（该站硬要求）；
+    /// 2. 换算系数读 `/api/status` 的 `quota_per_unit`——站点改了配额不用改脚本；
+    /// 3. `/api/status` 挂掉时回落上游默认 500000（不能整条查询失败）。
+    #[test]
+    fn account_password_script_scales_by_site_quota_per_unit() {
+        let script = super::newapi_account_password_script();
+        let declared = super::super::parse_declared_requests(&script).expect("声明块可解析");
+        assert_eq!(declared.len(), 2, "应声明 self 与 status 两个接口");
+        assert_eq!(declared[0].name, "self");
+        assert_eq!(declared[1].name, "status");
+        assert!(
+            declared[0].headers.contains_key("Cookie"),
+            "余额接口必须带 Cookie 头（该站硬要求）"
+        );
+        assert_eq!(
+            declared[0].headers.get("New-Api-User").map(String::as_str),
+            Some("{{userId}}")
+        );
+
+        // 站点自述 500000 + CNY 汇率 1
+        let response = json!({
+            "self": {
+                "success": true,
+                "data": { "group": "GLOBAL", "username": "唐理",
+                          "quota": 100437258, "used_quota": 299562742 }
+            },
+            "status": {
+                "success": true,
+                "data": { "quota_per_unit": 500000, "quota_display_type": "CNY", "usd_exchange_rate": 1 }
+            }
+        });
+        let out = run_extractor(&script, &response).expect("脚本应能跑");
+        assert_eq!(out.plan_name, "GLOBAL");
+        assert_eq!(out.account_label, "唐理");
+        assert_eq!(out.metrics[0].unit, "CNY");
+        let remaining = out.metrics[0].remaining.expect("应有余额");
+        assert!(
+            (remaining - 200.874516).abs() < 1e-6,
+            "应按站点自述的 500000 折算成 200.87，实际 {remaining}"
+        );
+
+        // 站点改了 quota_per_unit 时脚本跟着变（不写死系数）
+        let response = json!({
+            "self": { "success": true, "data": { "quota": 1000000 } },
+            "status": { "success": true, "data": { "quota_per_unit": 1000, "quota_display_type": "USD" } }
+        });
+        let out = run_extractor(&script, &response).expect("脚本应能跑");
+        assert_eq!(out.metrics[0].remaining, Some(1000.0), "应按站点自述的 1000 折算");
+        assert_eq!(out.metrics[0].unit, "USD");
+
+        // status 接口挂掉时回落默认 500000，不能整条查询失败
+        let response = json!({
+            "self": { "success": true, "data": { "quota": 500000 } },
+            "$errors": { "status": "配额接口返回 HTTP 500" }
+        });
+        let out = run_extractor(&script, &response).expect("缺 status 也要能跑");
+        assert_eq!(out.metrics[0].remaining, Some(1.0), "缺 status 时回落 500000");
+    }
+
 
     /// 老声明式配置迁移：路径与 scale 都要译进脚本。
     #[test]

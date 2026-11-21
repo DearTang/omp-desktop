@@ -1,0 +1,392 @@
+<script setup lang="ts">
+/**
+ * 项目文件树（副窗口「项目文件」tab 的单一面板）：懒加载目录树 + 过滤框，铺满整个 tab。
+ *
+ * 数据按层拉取：只在展开一个目录时才问 Rust 要它的直接子项
+ * （`list_project_dir`），不做整仓遍历——重目录的跳过口径与 `@` 补全一致
+ * （node_modules / target / dist 等），但仍可能有几千层的真实项目。
+ *
+ * 懒加载用 EP 的 lazy 模式（`:load` 按层拉取）；过滤也用 EP 的
+ * `filter`（MyTree 的 filterNodeMethod 默认按 label 即 name 匹配）：
+ * 只切节点可见性、不动 `:data`，树不重建——已展开目录与已加载的子层
+ * 都保得住，过滤后重新展开不会重复请求（EP tree-node 对每个节点
+ * v-show node.visible，lazy 下同样生效）。
+ * 关键细节：节点必须显式带 `isLeaf`——EP 在非 lazy 下按 children 是否为空
+ * 判叶子（node.mjs 的 updateLeafState），「已加载但还没展开」的目录会被
+ * 误判成叶子、展开箭头 visibility:hidden，懒加载永远触发不到。
+ *
+ * 交互（2026-11-20 改，2026-11-19 起是树铺满 + 预览右浮层并置）：树铺满 tab，
+ * **双击目录展开下级、双击文件整块接管 tab 显示预览**，单击只选中。
+ * 选中态是树内自持的 ref，不进 session-ui-state——它是过渡态，切会话或
+ * 换工作区即应丢掉。
+ *
+ * 两种投放入口：
+ * - 拖**文件节点**到输入框 → `@相对路径`（整份文件的引用）；
+ * - 拖**文件节点**到副窗口的文件预览 → 打开并预览该文件。
+ * 拖拽自己发起（不用 HTML5 DnD）：Tauri 主窗注册了原生拖放
+ * （`onDragDropEvent`），WebView2 在原生拖放下不发 HTML5 drop 事件，
+ * 只有 pointer 事件还可靠。拖动语义与手势实现在 `use-text-drag.ts`。
+ */
+import { computed, ref, watch } from 'vue'
+import { useLocale } from '@/composables/useLocale'
+import { MyIcon, MyTree } from '@/components/MyUI'
+import { listProjectDir, type ProjectDirEntry } from '@/services/omp/file-tree'
+import { useTreeDrag } from './use-text-drag'
+
+const props = defineProps<{
+  /** 当前会话的工作区（文件树的根）；缺省时整棵树不渲染 */
+  cwd?: string
+}>()
+
+const emit = defineEmits<{
+  /** 双击文件节点：打开预览（整块接管 tab） */
+  'open-file': [path: string]
+}>()
+
+const { t } = useLocale()
+
+/**
+ * 树节点：path 既作 key 又作子目录查询参数；children 未加载为 undefined。
+ *
+ * `isLeaf: false` 必须显式给出：EP 只在 **lazy 模式**下尊重数据里的 isLeaf
+ * （node.mjs 的 updateLeafState 首个分支），非 lazy 一律按 children 空否判，
+ * 「已加载但未展开」的目录会被误判成叶子、展开箭头直接隐藏。
+ */
+interface TreeNode extends ProjectDirEntry {
+  isLeaf: boolean
+  children?: TreeNode[]
+}
+
+const nodes = ref<TreeNode[]>([])
+const failed = ref(false)
+const filter = ref('')
+/** 树实例：双击目录要手动 expand / collapse（EP 的展开态在 Node 上），
+ *  过滤要调 EP 的 filter（只切可见性）。用 MyTree 的暴露面而不是
+ *  InstanceType：MyTree 是泛型 setup 组件，InstanceType 拿不到构造签名
+ *  （vue-tsc 的 TS2344）。 */
+const treeRef = ref<{
+  getNode: (key: unknown) => { expand: () => void; collapse: () => void } | undefined
+  filter: (value: string) => void
+}>()
+
+/** 每目录请求序号：同目录的慢响应不得覆盖它的更新响应 */
+const loadSeqs = new Map<string, number>()
+
+/**
+ * EP lazy 的加载回调：resolve 子节点，同时把它们写进前端这份树。
+ *
+ * 为什么两端都写：resolve 给 EP 是让它建节点；写进 nodes 是让键盘操作
+ * （currentTreeNode 按 activePath 查任意层节点的 isDir）有数据可查。
+ *
+ * EP 传进来的是内部 Node 实例而不是原始 data（见 node.mjs 的 loadData）；
+ * 根层那个 Node 的 data 是 `:data` 传进去的数组，path 取空串即项目根。
+ */
+function load(
+  node: { data: TreeNode | TreeNode[] },
+  resolve: (children: TreeNode[]) => void,
+  reject: (reason?: unknown) => void,
+): void {
+  const raw = Array.isArray(node.data) ? undefined : node.data
+  const cwd = props.cwd
+  if (!cwd || (raw && !raw.isDir)) {
+    resolve([])
+    return
+  }
+  const dir = raw?.path ?? ''
+  const seq = (loadSeqs.get(dir) ?? 0) + 1
+  loadSeqs.set(dir, seq)
+  failed.value = false
+  void listProjectDir(cwd, dir).then((entries) => {
+    if (seq !== loadSeqs.get(dir)) {
+      // 过期响应也必须 resolve：直接 return 会让 EP 的 Node.loading 恒真，
+      // 该目录永远卡在加载态。resolve([]) 只终结这次加载，不污染数据
+      // （当前目录的数据由更新的那次请求负责写入）。
+      resolve([])
+      return
+    }
+    if (entries === null) {
+      failed.value = true
+      // 失败走 reject 而不是 resolve([])：resolve 会把 EP 节点置成
+      // loaded=true，之后就再也不触发加载、这个目录永远拉不出来了；
+      // reject 只清 loading，用户再点展开箭头还能重试。
+      reject(new Error(t('omp.fileTreeLoadFailed')))
+      return
+    }
+    const children = entries.map((entry) => ({ ...entry, isLeaf: !entry.isDir }))
+    if (dir === '') {
+      nodes.value = children
+    } else {
+      const target = findNode(nodes.value, dir)
+      if (target) target.children = children
+    }
+    resolve(children)
+  })
+}
+
+function findNode(list: TreeNode[], path: string): TreeNode | undefined {
+  for (const node of list) {
+    if (node.path === path) return node
+    if (node.children) {
+      const hit = findNode(node.children, path)
+      if (hit) return hit
+    }
+  }
+  return undefined
+}
+
+/**
+ * 过滤交给 EP 的 filter（MyTree 默认 filterNodeMethod 按 label=name 模糊
+ * 匹配）：只切节点可见性、`:data` 引用不动。改 `:data` 过滤会让 EP 全量
+ * 重建树——展开态塌掉、已加载子层作废、再展开还要重复请求。
+ * 空串调用即恢复全部可见。
+ */
+watch(filter, (query) => treeRef.value?.filter(query.trim()))
+
+const emptyText = computed(() =>
+  failed.value ? t('omp.fileTreeLoadFailed') : t('omp.fileTreeEmpty'),
+)
+
+const drag = useTreeDrag()
+
+/**
+ * 当前选中的节点（单击）：树内高亮 + 供键盘操作定位。
+ *
+ * 与 `focusedFilePath` 分工：单击只是选中，双击文件才 emit `open-file`
+ * 让宿主把预览挂上来。目录也可选中（键盘要靠它展开），但不高亮——
+ * `is-selected` 只给文件节点挂，目录选中是过渡态。
+ */
+const activePath = ref('')
+
+/** 单击：只选中。展开交给箭头图标或双击（与常见文件管理器一致）。
+    目录也置选中态（键盘要靠 current node 定位），但**不上高亮**——
+    `is-selected` 只给文件节点挂，见模板里的绑定。 */
+function onNodeClick(data: TreeNode): void {
+  activePath.value = data.path
+}
+
+/** 双击目录：展开下一级；双击文件：整块接管 tab 显示预览 */
+function onNodeDblClick(data: TreeNode): void {
+  activePath.value = data.path
+  if (data.isDir) {
+    treeRef.value?.getNode(data.path)?.expand()
+    return
+  }
+  emit('open-file', data.path)
+}
+
+/** 选中后等下一拍再算：EP 的 current node 在 node-click 之后才更新 */
+function currentTreeNode(): TreeNode | null {
+  // 不查 EP 的 current node：MyTree 的 expose 清单里没有 getCurrentNode
+  // （只有 getNode / getCurrentKey / setCurrentKey），且 activePath 在
+  // node-click 时就已同步写入（见 onNodeClick），两者等价。
+  if (!activePath.value) return null
+  return nodes.value.find((node) => node.path === activePath.value) ?? null
+}
+
+/**
+ * 树内键盘：Enter 打开选中项（等价双击），← → 收起 / 展开目录，Esc 取消选中。
+ *
+ * 为什么不依赖 EP 自带的键盘导航：`useKeydown` 的左右键是 `currentItem.click()`，
+ * 而 `expand-on-click-node=false` 下单击不展开，键盘用户将被卡在「进不去目录」。
+ * 这里自行补上左右两键；↑↓ 移动焦点仍用 EP 的（那个不依赖 expandOnClickNode）。
+ * 挂在 `.file-tree` 外层而不是 MyTree：MyTree 是 inheritAttrs:false 的封装，
+ * 键盘事件能不能落到 EP 根元素取决于它的 attrs 合并方式，外层容器是确定路径。
+ */
+function onTreeKeydown(event: KeyboardEvent): void {
+  // 筛选框里的方向键是移动光标，不抢
+  if ((event.target as HTMLElement | null)?.tagName === 'INPUT') return
+  const node = currentTreeNode()
+  if (!node) return
+  if (event.key === 'Enter') {
+    event.preventDefault()
+    if (node.isDir) treeRef.value?.getNode(node.path)?.expand()
+    else emit('open-file', node.path)
+    return
+  }
+  if (event.key === 'ArrowRight' && node.isDir) {
+    event.preventDefault()
+    treeRef.value?.getNode(node.path)?.expand()
+    return
+  }
+  if (event.key === 'ArrowLeft' && node.isDir) {
+    event.preventDefault()
+    treeRef.value?.getNode(node.path)?.collapse()
+    return
+  }
+  if (event.key === 'Escape') activePath.value = ''
+}</script>
+
+<template>
+  <div class="file-tree" @keydown="onTreeKeydown">
+    <div class="file-tree-filter">
+      <MyIcon name="Search" class="file-tree-filter-icon" />
+      <input
+        v-model="filter"
+        type="search"
+        class="file-tree-filter-input"
+        :placeholder="t('omp.fileTreeFilterPlaceholder')"
+        :aria-label="t('omp.fileTreeFilterPlaceholder')"
+      />
+    </div>
+    <MyTree
+      ref="treeRef"
+      :key="props.cwd"
+      class="file-tree-body"
+      :data="nodes"
+      node-key="path"
+      :empty-text="emptyText"
+      :expand-on-click-node="false"
+      :props="{ label: 'name', children: 'children', isLeaf: 'isLeaf' }"
+      :lazy="true"
+      :load="load"
+      :default-expand-all="false"
+      :highlight-current="false"
+      @node-click="onNodeClick"
+    >
+      <template #default="{ node, data }">
+        <span
+          class="file-tree-node"
+          :class="{ 'is-selected': activePath === data.path && !data.isDir }"
+          draggable="false"
+          @pointerdown="data.isDir ? undefined : drag.start($event, { path: data.path })"
+          @dblclick="onNodeDblClick(data)"
+        >
+          <MyIcon :name="data.isDir ? 'Folder' : 'Document'" class="file-tree-node-icon" />
+          <span class="file-tree-node-name">{{ node.label }}</span>
+        </span>
+      </template>
+    </MyTree>
+    <!-- 底部常驻提示：交互从「单击打开」改成「双击」后必须告知，
+         否则第一次用只会看到高亮、不知道下一步该做什么 -->
+    <p class="file-tree-hint">{{ t('omp.fileTreeOpenHint') }}</p>
+  </div>
+</template>
+
+<style scoped lang="scss">
+.file-tree {
+  display: flex;
+  flex-direction: column;
+  gap: $space-2;
+  min-height: 0;
+  flex: 1 1 auto;
+  width: 100%;
+}
+
+.file-tree-filter {
+  display: flex;
+  align-items: center;
+  gap: $space-1;
+  padding: 2px $space-2;
+  border: 1px solid var(--glass-border);
+  border-radius: $radius-sm;
+  /* 与输入卡内槽同族玻璃底（--glass-bg-float + 玻璃边），不叠第二层
+     backdrop-filter：副窗口外层已 blur(24px)，双层只会偏色出脏边。 */
+  background: var(--glass-bg-float);
+  flex-shrink: 0;
+}
+
+.file-tree-filter-icon {
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+}
+
+.file-tree-filter-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: $fs-xs;
+  outline: none;
+
+  &::placeholder {
+    color: var(--text-disabled);
+  }
+}
+
+.file-tree-body {
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow: auto;
+  font-size: $fs-xs;
+  /* myui 的 .my-tree__body 自带 max-height:420px（(0,2,0) 带 scope id），
+     副窗再高树体也只到 420px、下半部一片空白（用户 2026-11-20 报）。
+
+     ⚠️ 为什么不能写 `:deep(.my-tree__body)` 或 `.file-tree-body { ... }`：
+     模板上 class="file-tree-body" 由 MyTree 合进**它自己的** ElTree 根元素，
+     实测 DOM 是 `class="el-tree my-tree__body file-tree-body"`，而该元素上的
+     scoped 属性只有 myui 的 data-v-086ccf4a——父组件的 scope id 不会跟着
+     attr 一起落到子组件根元素上。于是：
+       :deep(.my-tree__body)  →  `.file-tree-body[data-v-本组件] .my-tree__body`
+                                （后代关系，永远不命中）
+       .file-tree-body       →  `.file-tree-body[data-v-本组件]`
+                                （该元素没这个 scope 属性，也不命中）
+     两条都静默失效，max-height 420px 一直在（2026-11-21 实测确认）。
+
+     :global 裸类名同样不保险：`.my-tree__body` 只有 (0,1,0)，输给 myui 的
+     (0,2,0)；加 `html` 前缀只到 (0,1,1)（class 1 + type 1），**仍然输**。
+     所以这里同时挂两个库侧类名把权重抬到 (0,2,0) 以上：myui 的 ElTree 根
+     恒带 .el-tree（element-plus），叠上 .my-tree__body 即 (0,2,0)，与库侧
+     持平后再靠 `html` 前缀的 type 计数稳压成 (0,2,1)。
+     三条路径（:deep / 裸 file-tree-body / 裸 :global）都实测静默失效过，
+     别再改回其中任何一条。
+
+     max-height 之外还要两条 flex：树要「内容矮时铺满、内容高时内部滚」，
+     单有 max-height:none 只能让它不被 420px 截断，flex 项默认
+     flex:0 1 auto 的 basis 取内容高度——空目录时树体停在空态块那一百来
+     px，副窗下半部仍是空白（用户 2026-11-21 报「只占 1/3」）。
+     `.my-tree`（myui 的 flex column 外壳）同样要 flex:1，否则中间的壳
+     不拉伸，EP 根拿到的高度上不来。 */
+  :global(html .el-tree.my-tree__body) {
+    max-height: none;
+    flex: 1 1 auto;
+  }
+
+  :global(html .my-tree) {
+    flex: 1 1 auto;
+  }
+}
+
+.file-tree-node {
+  display: inline-flex;
+  align-items: center;
+  gap: $space-1;
+  min-width: 0;
+  /* 拖拽发起区铺满整行：行尾空白处按下也能拖，与行首手感一致 */
+  width: 100%;
+  /* 纵向滚动让给浏览器（与 FileViewPane 正文行同口径）：none 会连触摸
+     设备的滚动手势一起吃掉，树在触屏上就滚不动了 */
+  touch-action: pan-y;
+}
+
+/* 选中态（单击）：实心浅底 + 左侧强调色标 + 主文字色。
+   三件套都是令牌：底色 --bg-elevated 与 hover 形成层级，标线 --accent 是
+   全应用唯一的「选中」语义色，文字升到 --text-primary 保证对比度。 */
+.file-tree-node.is-selected {
+  color: var(--text-primary);
+  background: var(--bg-elevated);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.file-tree-node-icon {
+  flex-shrink: 0;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+}
+
+.file-tree-node-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 底部常驻提示：说明交互方式，弱化为三级文字色 */
+.file-tree-hint {
+  margin: 0;
+  padding: $space-1 $space-1 0;
+  flex-shrink: 0;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+}
+</style>

@@ -129,37 +129,46 @@ const panelStyle = computed(() => (maxHeight.value === null ? undefined : { maxH
 /* 与 .slash-menu 同族的容器形态：贴输入区上沿、向上弹出、内部滚动 */
 .file-mention-menu {
   position: absolute;
-  bottom: 100%;
   left: 0;
   right: 0;
+  bottom: 100%;
   margin-bottom: $space-1;
+  /* 兜底上限；脚本按实际可用空间内联覆盖（见 place） */
+  max-height: 320px;
   overflow-y: auto;
-  border: 1px solid var(--bg-border);
+  padding: $space-1;
+  border: 1px solid var(--glass-border);
   border-radius: $radius-md;
-  background: var(--bg-elevated);
-  box-shadow: 0 8px 24px rgb(0 0 0 / 24%);
-  z-index: 30;
+  /* 浮层（对话底部弹出）：跟随「弹窗不透明度」滑杆，与其余弹层同族 */
+  background: var(--glass-bg-popup);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  box-shadow: var(--glass-highlight), var(--shadow-lg);
+  z-index: 20;
 }
 
 .file-mention-group {
-  padding: $space-2 $space-3;
-  font-size: $fs-xs;
-  color: var(--text-tertiary);
   position: sticky;
-  top: 0;
-  background: var(--bg-elevated);
-  border-bottom: 1px solid var(--bg-border);
+  top: -$space-1;
+  padding: $space-1 $space-2;
+  background: var(--glass-bg-popup);
+  /* 走 metadata 令牌而不是 10px：跟随「界面字号」滑杆缩放，
+     且不新增设计红线守卫登记的硬编码 */
+  font-size: var(--font-size-metadata);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-tertiary);
 }
 
 .file-mention-item {
   display: block;
   width: 100%;
-  padding: $space-1 $space-3;
-  border: 0;
+  padding: $space-1 $space-2;
+  border: none;
+  border-radius: $radius-sm;
   background: transparent;
   color: var(--text-secondary);
-  font-family: var(--font-mono);
-  font-size: $fs-xs;
+  font-family: $font-mono;
+  font-size: $fs-sm;
   line-height: 1.5;
   text-align: left;
   white-space: nowrap;
@@ -171,18 +180,24 @@ const panelStyle = computed(() => (maxHeight.value === null ? undefined : { maxH
     color: var(--text-primary);
   }
 
+  /* 与 .slash-item.is-active 同款选中渲染：同色同字形，两个菜单不给人「两套皮肤」的观感 */
   &.is-active {
-    background: var(--bg-hover);
+    background: var(--accent-subtle);
+    color: var(--text-primary);
   }
 }
 
 .file-mention-footer {
-  padding: $space-1 $space-3;
-  font-size: $fs-xs;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $space-2;
+  padding: $space-1 $space-2;
+  font-size: var(--font-size-metadata);
   color: var(--text-tertiary);
-  border-top: 1px solid var(--bg-border);
+  border-top: 1px solid var(--border-subtle);
   position: sticky;
   bottom: 0;
-  background: var(--bg-elevated);
+  background: var(--glass-bg-popup);
 }
 </style>

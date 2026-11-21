@@ -38,6 +38,10 @@ const DENY: Record<string, true> = {
   // 任意文件/剪贴板读取：base64 回传等于把桌面磁盘内容外泄的通道
   'read_image_file': true,
   'clipboard_file_paths': true,
+  // 项目文件预览：与 read_image_file 同级——cwd 与 path 都由远程端给，
+  // 能读到**任意路径**的文本文件内容（2 MB）。远程端并没有文件树界面，
+  // 这条命令在远程侧毫无用途，暴露的只是越权读取面，必须 deny。
+  'read_project_file': true,
   // 通用 HTTP 抓取：借桌面端探内网的 SSRF 面
   'http_fetch_text': true,
   // 供应商配置整包进出（含全部 apiKey）
@@ -262,6 +266,10 @@ const READ_EXPLICIT: Record<string, true> = {
   'app_perf_snapshot': true,
   'session_usage': true,
   'search_project_files': true,
+  // 项目文件树的列目录入口：与 search_project_files 同源（都跳过重目录、
+  // 只读不落盘），暴露面同级——只列**文件名**，读不到内容。
+  // 显式登记而不是靠 list_ 前缀：这条路径能列目录结构，留一行「确认过」的记录。
+  'list_project_dir': true,
   'session_lease_probe': true,
   'app_log_dir': true,
   'app_log_settings': true,

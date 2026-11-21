@@ -57,12 +57,24 @@ function cloneSource(source: QuotaSource): QuotaSource {
   return copy
 }
 
-/** 编辑中的草稿：改的是副本，取消不影响已有配置 */
-const draft = ref<QuotaSource>(cloneSource(props.source))
+/**
+ * 草稿归一化：把持久化字段翻译成 UI 单选能显示的形态。
+ *
+ * `authFlow` 非空 = 这条源用登录器，但凭据单选的 v-model 是 `credential`
+ * 字符串——不在这里对齐的话，打开对话框会显示成「单独填写」，用户一碰
+ * 别的选项就把 authFlow 清掉了（`credential` 的 watch 只单向写 authFlow）。
+ */
+function normalizeDraft(source: QuotaSource): QuotaSource {
+  const copy = cloneSource(source)
+  if (copy.authFlow?.trim()) copy.credential = 'login'
+  return copy
+}
+
+const draft = ref<QuotaSource>(normalizeDraft(props.source))
 watch(
   () => [props.modelValue, props.source] as const,
   ([open]) => {
-    if (open) draft.value = cloneSource(props.source)
+    if (open) draft.value = normalizeDraft(props.source)
   },
   { immediate: true },
 )
@@ -216,31 +228,31 @@ async function openLoginCaptureForProvider(): Promise<void> {
   }
 }
 
-// 对话框打开时拉一次状态；捕获成功事件实时更新徽标
+/** 凭据单选与登录器的双向绑定。
+ *
+ *  `credential` 是 UI 表达，`authFlow` 才是 Rust 侧判定依据：
+ *  - 选「账号密码登录」→ 填 `newapi-encrypted`（预设随模板定）；
+ *  - 选别的 → 清空 authFlow，否则 Rust 见非空就整个绕过手填凭据。
+ *  用 watch 而不是 radio 的 @change：对话框打开时要能从存量配置回填
+ *  （authFlow 非空 → 单选显示为 login），单向 @change 做不到。
+ *
+ *  authFlow 变了要**重拉默认脚本**：Rust 侧 default_script 按它出两份脚本
+ *  （登录版带多接口声明与自适应系数，token 版单接口 Bearer）。脚本没被用户
+ *  改过（extractorDirty 为假）就顺手写回草稿，改过就只换基准不覆盖。 */
 watch(
-  () => [props.modelValue, props.source.providerId] as const,
-  ([open]) => {
-    if (open) {
-      void refreshTokenStatus()
-      void refreshAuthSession()
-      // 默认脚本拉回来就写进草稿（空草稿才算没改过，见 extractorDirty）：
-      // 「打开就看到脚本」比「还得再点一次模板」少一步，也是用户看到
-      // 「选了模板脚本框还是空」时预期的行为。
-      void refreshDefaultScript(true)
+  () => draft.value.credential,
+  (value) => {
+    const wasLogin = Boolean(draft.value.authFlow?.trim())
+    if (value === 'login') {
+      if (!wasLogin) draft.value.authFlow = 'newapi-encrypted'
+    } else if (wasLogin) {
+      draft.value.authFlow = ''
+    } else {
+      return
     }
+    void refreshDefaultScript(!extractorDirty.value)
   },
-  { immediate: true },
 )
-void listenChannel('auth://token-captured', async (payload) => {
-  const info = payload as { providerId?: string; source?: string } | null
-  // 事件带的 providerId 是**账号档案** id（凭据就落在那个键下）
-  const profile = await resolveLoginProfile()
-  if (profile && info?.providerId === profile) {
-    tokenCaptured.value = info.source ?? ''
-  }
-}).then((off) => {
-  captureUnlisten = off
-})
 
 /* ---------- 登录器（账号密码换会话）：登录态状态 ---------- */
 
@@ -248,6 +260,10 @@ void listenChannel('auth://token-captured', async (payload) => {
  * 登录器会话状态。值是 Rust `quota_auth_session_status` 的原始返回：
  * `unused` / `none` / `expired` / `unknown:<id>` / `valid:<剩余秒数>`。
  * 空串 = 还没问到（或查询失败）。
+ *
+ * 必须声明在下面那个 immediate watch 之前：watch 的回调同步调
+ * refreshAuthSession，而函数体读写 authSession / usesAuthFlow——
+ * `const` 的 TDZ 会让 setup 整体抛 ReferenceError（对话框打不开）。
  */
 const authSession = ref('')
 
@@ -274,7 +290,10 @@ const authSessionActive = computed(
 )
 
 async function refreshAuthSession(): Promise<void> {
-  if (!isNewApiAccount.value || !canInvokeCommands()) {
+  // 不用 usesAuthFlow：这个函数被上面那个 immediate watch 调用，而 usesAuthFlow
+  // 在它后面（354 行）才声明——TDZ，ReferenceError 会让整个 setup 崩掉。
+  // 判据与 usesAuthFlow 逐字相同（authFlow 非空即走登录器）。
+  if (!draft.value.authFlow?.trim() || !canInvokeCommands()) {
     authSession.value = ''
     return
   }
@@ -306,7 +325,6 @@ async function clearAuthSession(): Promise<void> {
 const PRESET_OPTIONS = [
   { value: 'generic-http', label: 'omp.quotaPresetGeneric', hint: 'omp.quotaPresetHintGenericHttp' },
   { value: 'newapi-balance', label: 'omp.quotaPresetNewApi', hint: 'omp.quotaPresetHintNewapiBalance' },
-  { value: 'newapi-account', label: 'omp.quotaPresetNewApiAccount', hint: 'omp.quotaPresetHintNewapiAccount' },
   { value: 'zhipu-coding-plan', label: 'omp.quotaPresetZhipu', hint: 'omp.quotaPresetHintZhipuCodingPlan' },
   { value: 'minimax-coding-plan', label: 'omp.quotaPresetMinimax', hint: 'omp.quotaPresetHintMinimaxCodingPlan' },
   { value: 'step-plan', label: 'omp.quotaPresetStep', hint: 'omp.quotaPresetHintStepPlan' },
@@ -320,11 +338,13 @@ const isMinimax = computed(() => draft.value.preset === 'minimax-coding-plan')
 /** StepFun 两个站点 preset（国内 / 国际）：共用同一套适配器逻辑 */
 const isStep = computed(() => draft.value.preset === 'step-plan' || draft.value.preset === 'step-plan-intl')
 const isNewApi = computed(() => draft.value.preset === 'newapi-balance')
-const isNewApiAccount = computed(() => draft.value.preset === 'newapi-account')
+/** 登录器是否启用：凭据区选了「账号密码登录」（authFlow 非空）。
+ *  预设已合并——newapi-balance 下凭据四选一，authFlow 是其中之一的表达。 */
+const usesAuthFlow = computed(() => Boolean(draft.value.authFlow?.trim()))
 const isGeneric = computed(() => draft.value.preset === 'generic-http')
 /** 声明式模板（generic-http / newapi-balance）：请求在 Rust 侧按 request 拼，
  *  用户可调的是超时；URL 走 baseUrl + 模板占位符，不需要单独填 */
-const isDeclarative = computed(() => isGeneric.value || isNewApi.value || isNewApiAccount.value)
+const isDeclarative = computed(() => isGeneric.value || isNewApi.value)
 /**
  * 脚本顶部是否声明了 `@quota-requests` 多接口块。
  *
@@ -364,16 +384,15 @@ function applyPreset(value: string): void {
     if (!('userId' in draft.value.extraVars)) draft.value.extraVars.userId = ''
     if (!draft.value.credential) draft.value.credential = 'custom'
   }
-  // 账号密码版：绑定 RSA 加密登录器，凭据走登录器通道。
-  // credential 置 custom 只是让「沿用 Key」那条 radio 不亮——真正取数走 authFlow。
-  // 切到其它模板时必须清 authFlow：Rust resolve_credential 见非空 authFlow
-  // 就走账号密码登录，残留会让手填 token 的模板被登录器整个绕过。
-  if (value === 'newapi-account') {
-    draft.value.authFlow = 'newapi-encrypted'
-    if (!('userId' in draft.value.extraVars)) draft.value.extraVars.userId = ''
-    draft.value.credential = 'custom'
-  } else {
+  // 账号密码版预设已合并：切到 newapi-balance 时保留用户的凭据选择，
+  // 但切到其它模板必须清 authFlow——Rust 侧见非空 authFlow 就走登录器，
+  // 残留会让手填 token / API Key 的模板被账号密码登录整个绕过。
+  if (value !== 'newapi-balance') {
     draft.value.authFlow = ''
+    draft.value.accountUsername = ''
+    draft.value.accountPassword = ''
+    // 单选值也要归位：'login' 只在这个模板下有意义，留着会显示成没选中任何项
+    if (draft.value.credential === 'login') draft.value.credential = 'providerKey'
   }
   // StepFun 双通道：订阅额度走控制台登录态、账户余额走 API Key，
   // 预选 both 省得用户自己发现要切（只在新配置的默认值上生效，不改已有配置）
@@ -429,6 +448,38 @@ async function refreshDefaultScript(applyToDraft: boolean): Promise<void> {
     presetDefaultScript.value = ''
   }
 }
+
+// 对话框打开时拉一次状态；捕获成功事件实时更新徽标
+//
+// 位置约束：这个 watch 的 immediate 回调同步调用 refreshTokenStatus /
+// refreshAuthSession / refreshDefaultScript，而这三个函数读写
+// authSession / presetDefaultScript 等 const——TDZ 会让 setup 整体抛
+// ReferenceError（表现为「点了配额按钮没反应」，且异常被全局
+// errorHandler 吞掉只落 app.log）。故整块置于所有被调用函数的声明之后。
+watch(
+  () => [props.modelValue, props.source.providerId] as const,
+  ([open]) => {
+    if (open) {
+      void refreshTokenStatus()
+      void refreshAuthSession()
+      // 默认脚本拉回来就写进草稿（空草稿才算没改过，见 extractorDirty）：
+      // 「打开就看到脚本」比「还得再点一次模板」少一步，也是用户看到
+      // 「选了模板脚本框还是空」时预期的行为。
+      void refreshDefaultScript(true)
+    }
+  },
+  { immediate: true },
+)
+void listenChannel('auth://token-captured', async (payload) => {
+  const info = payload as { providerId?: string; source?: string } | null
+  // 事件带的 providerId 是**账号档案** id（凭据就落在那个键下）
+  const profile = await resolveLoginProfile()
+  if (profile && info?.providerId === profile) {
+    tokenCaptured.value = info.source ?? ''
+  }
+}).then((off) => {
+  captureUnlisten = off
+})
 
 /** 「恢复默认」：拿一份新生成的默认脚本盖掉草稿 */
 async function resetExtractor(): Promise<void> {
@@ -596,13 +647,13 @@ onBeforeUnmount(() => {
             </label>
           </div>
           <!-- New API：中转站地址 + 用户 ID（才有 New-Api-User 头） -->
-          <div v-else-if="isNewApi || isNewApiAccount" class="qm-sub">
+          <div v-else-if="isNewApi" class="qm-sub">
             <label class="qd-field">
               <span class="qd-label">{{ t('omp.quotaBaseUrlNewApi') }}</span>
               <el-input v-model="draft.baseUrl" size="small" :placeholder="t('omp.quotaBaseUrlPlaceholder')" />
             </label>
-            <!-- 账号密码版不显示 userId：它由登录器从登录响应自动提取 -->
-            <label v-if="!isNewApiAccount" class="qd-field">
+            <!-- 账号密码登录时 userId 由登录器从登录响应自动提取，不用手填 -->
+            <label v-if="!usesAuthFlow" class="qd-field">
               <span class="qd-label">{{ t('omp.quotaUserId') }}</span>
               <el-input v-model="draft.extraVars.userId" size="small" />
             </label>
@@ -625,6 +676,7 @@ onBeforeUnmount(() => {
             <el-radio value="providerKey">{{ t('omp.quotaCredentialProvider') }}</el-radio>
             <el-radio value="accountToken">{{ t('omp.quotaCredentialAccount') }}</el-radio>
             <el-radio v-if="isStep" value="both">{{ t('omp.quotaCredentialBoth') }}</el-radio>
+            <el-radio v-if="isNewApi" value="login">{{ t('omp.quotaCredentialLogin') }}</el-radio>
             <el-radio value="custom">{{ t('omp.quotaCredentialCustom') }}</el-radio>
           </el-radio-group>
           <!-- 登录 token 模式：打开该供应商官网登录窗口抓取，token 自动注入后续查询 -->
@@ -658,11 +710,12 @@ onBeforeUnmount(() => {
           />
         </section>
 
-        <!-- 账号密码登录：登录器预设固定为 newapi-encrypted，界面上不暴露
-             「选哪个登录器」——它由模板决定，用户只需填账号密码。
+        <!-- 账号密码登录：凭据区选了「账号密码登录」时出现。
+             登录器预设固定为 newapi-encrypted，界面上不暴露「选哪个登录器」
+             ——它由凭据选项决定，用户只需填账号密码。
              显示登录态与「重新登录」，是因为自动续期是后台行为，
              没有状态显示时用户无从判断「到底登上没有」。 -->
-        <section v-if="isNewApiAccount" class="qm-card">
+        <section v-if="isNewApi && usesAuthFlow" class="qm-card">
           <header class="qm-card-head">
             <span class="qm-card-title">{{ t('omp.quotaAccount') }}</span>
           </header>

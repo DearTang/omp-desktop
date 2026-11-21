@@ -87,4 +87,12 @@ export const BUILTIN_SLASH_COMMANDS: OmpSlashCommand[] = [
   { name: 'export', aliases: [], description: 'Export session to HTML file', hint: '', subcommands: [], source: 'builtin' },
   { name: 'dump', aliases: [], description: 'Return full transcript as plain text', hint: '', subcommands: [], source: 'builtin' },
   { name: 'share', aliases: [], description: 'Share session via an encrypted link', hint: '', subcommands: [], source: 'builtin' },
+  // 19.0 起 omp 上报的新内置命令（19.0 实测 get_available_commands）。欢迎态兜底用；
+  // 会话建立后一律以 omp 上报为准，这里漏项只影响「还没开会话时的 / 补全」。
+  { name: 'force', aliases: [], description: 'Force the pending action (bypass confirmations)', hint: '', subcommands: [], source: 'builtin' },
+  { name: 'purge', aliases: [], description: 'Purge stored caches or history', hint: '', subcommands: [], source: 'builtin' },
+  { name: 'autoresearch', aliases: [], description: 'Run autoresearch mode', hint: '', subcommands: [], source: 'builtin' },
+  { name: 'review', aliases: [], description: 'Review code changes or a pull request', hint: '[<repo>] [#N | !N] [focus]', subcommands: [], source: 'builtin' },
+  { name: 'annotate', aliases: [], description: 'Annotate a file with review comments', hint: '<file>', subcommands: [], source: 'builtin' },
+  { name: 'init', aliases: [], description: 'Generate an AGENTS.md for this project', hint: '', subcommands: [], source: 'builtin' },
 ]

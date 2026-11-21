@@ -20,6 +20,10 @@ vi.mock('@/api/omp/commands', () => ({
 
 vi.mock('@/api/omp/bridge', () => ({
   canInvokeCommands: () => true,
+  // transcript 对每条 extension_ui_request 帧都记一行形状日志（logWarn →
+  // logger），logger 在非 Tauri 分支读 isTauriRuntime：mock 缺这个导出时
+  // applyFrame 的 catch 里二次抛错，帧直接丢，自动应答永远不触发。
+  isTauriRuntime: () => false,
   listenChannel: vi.fn(async () => vi.fn()),
   parseFrame: vi.fn((text: string) => JSON.parse(text)),
 }))

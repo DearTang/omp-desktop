@@ -297,13 +297,25 @@ const installSucceeded = ref(false)
 
 /** 启动检测：未安装 / 装了起不来弹安装引导对话框；有更新交给左下角更新卡片（AppUpdateNotice） */
 let noticed = false
-async function ensureNotified(): Promise<void> {
-  if (noticed || preview) return
-  await check()
-  noticed = true
-  if (status.value === 'missing' || status.value === 'broken') {
-    openGuide()
+/** 在飞的启动检测：并发调用共享同一次结果（见 ensureNotified 内注释） */
+let notifying: Promise<void> | null = null
+function ensureNotified(): Promise<void> {
+  if (noticed || preview) return Promise.resolve()
+  // 并发调用共享在飞的那一次：旧版每次都各自 await check()，而 check() 在
+  // checking 期间立即返回——第二次调用（自更新链）等到的 status 停在
+  // 'checking'，shouldAutoInstallOmp 永不成立，真有新版本的那次启动静默跳过。
+  if (!notifying) {
+    notifying = (async () => {
+      await check()
+      noticed = true
+      if (status.value === 'missing' || status.value === 'broken') {
+        openGuide()
+      }
+    })().finally(() => {
+      notifying = null
+    })
   }
+  return notifying
 }
 
 /**

@@ -180,6 +180,14 @@ export interface OmpUiRequest {
   title: string
   message: string
   options: Array<{ label: string; value: string; description?: string }>
+  /**
+   * select 的初始焦点下标（omp 的 `initialIndex`，18.20.0+）。
+   *
+   * 调用方建议「先看哪一项」时携带（如审批框默认落在允许项上）。宿主据此定
+   * 初始键盘高亮；缺省时按 0 处理——不接的宿主只是焦点位置与 omp 的倾向不一致，
+   * 不影响作答正确性。
+   */
+  initialIndex?: number
   url?: string
   /**
    * 输入类请求要求掩码（omp 18.13.2+ 的 `ctx.ui.input({ secret: true })`）。
@@ -663,8 +671,9 @@ export interface QuotaSource {
   providerName: string
   enabled: boolean
   /** zhipu-coding-plan | minimax-coding-plan | step-plan（StepFun 国内站）
-   *  | step-plan-intl（StepFun 国际站）| newapi-balance（中转站，手填 token）
-   *  | newapi-account（中转站，账号密码自管登录）| generic-http */
+   *  | step-plan-intl（StepFun 国际站）| newapi-balance（中转站，凭据四选一）
+   *  | generic-http。`newapi-account` 已废弃（合并进 newapi-balance），
+   *  只在存量配置迁移期被读入。 */
   preset: string
   /** 国际站：智谱 api.z.ai（裸 Authorization）、MiniMax api.minimax.io、
    *  StepFun api.stepfun.ai；国内站走默认域名 */
@@ -1017,6 +1026,12 @@ export interface OmpConfigSnapshot {
   btwInject?: boolean
   /** `composer.predictionAlternatives`（18.16.0+）：一次预测多个候选 */
   composerPredictionAlternatives?: boolean
+  /**
+   * `update.auto`（18.16.0+）：omp 启动时后台自动安装更新。
+   * `undefined` = 未设置（回退 omp 默认 false）——与「显式 false」是两回事，
+   * 保存时必须能区分，否则用户没动过开关也会把已有的 true 抹掉。
+   */
+  updateAuto?: boolean
   /** 当前工作区项目级配置路径（只读展示） */
   projectPath: string
   projectExists: boolean
@@ -1084,6 +1099,8 @@ export interface OmpConfigPatch {
   btwInject?: boolean | null
   /** `composer.predictionAlternatives`：省略 = 不修改；null = 删键 */
   composerPredictionAlternatives?: boolean | null
+  /** `update.auto`：省略 = 不修改；null = 删键（回退 omp 默认 false） */
+  updateAuto?: boolean | null
 }
 
 /** omp 安装状态（Rust check_omp_install）：用于「未安装 → 引导安装 / 已安装 → 提示更新」 */

@@ -808,6 +808,7 @@ const MOCK_OMP_CONFIG: EventPayload = {
   hindsightGlobalScope: false,
   btwInject: false,
   composerPredictionAlternatives: false,
+  updateAuto: false,
   projectPath: 'F:\\demo\\.omp\\config.yml',
   projectExists: false,
 }
@@ -825,6 +826,8 @@ let MOCK_OMP_ENTRIES: EventPayload[] = [
   { key: 'edit.fuzzyThreshold', tab: 'files', kind: 'number', options: [], value: '0.95', set: true, redacted: false },
   { key: 'modelRoles', tab: 'internal', kind: 'record', options: [], value: '{"default":"zhipu-coding-plan/glm-5.3-flash:high"}', set: true, redacted: false },
   { key: 'tools.approvalMode', tab: 'interaction', kind: 'enum', options: ['always-ask', 'write', 'yolo'], value: 'yolo', set: true, redacted: false },
+  { key: 'update.auto', tab: 'interaction', kind: 'boolean', options: [], value: 'false', set: false, redacted: false },
+  { key: 'update.channel', tab: 'interaction', kind: 'enum', options: ['stable', 'canary'], value: 'stable', set: false, redacted: false },
   { key: 'providers.webSearchOrder', tab: 'providers', kind: 'array', options: [], value: '[]', set: true, redacted: false },
   { key: 'images.urls.credentials', tab: 'internal', kind: 'record', options: [], value: '', set: true, redacted: true },
 ]

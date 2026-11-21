@@ -100,9 +100,9 @@ describe('ask 选项与自定义回答互斥', () => {
     expect(input, '应有自由输入框').toBeTruthy()
     expect(input.disabled, '输入框应默认可用（点进来就能填）').toBe(false)
     expect(
-      document.querySelector('.ask-option--custom')?.textContent,
-      '自定义回答项应有明确标签',
-    ).toContain(i18n.global.t('omp.askCustomLabel'))
+      input.getAttribute('aria-label'),
+      '自定义回答项应有明确标签（aria-label，视觉行与选项同构）',
+    ).toBe(i18n.global.t('omp.askCustomLabel'))
 
     wrapper.unmount()
     host.remove()
@@ -240,7 +240,7 @@ describe('ask 的 Other 哨兵项不渲染为选项', () => {
     expect(labels).toEqual(['PostgreSQL', 'SQLite'])
 
     // 自定义回答的编号 = 真实选项数 + 1（不是 4）：Other 不再占位
-    const customIndex = document.querySelector('.ask-custom-head .ask-index')?.textContent ?? ''
+    const customIndex = document.querySelector('.ask-option--custom .ask-index')?.textContent ?? ''
     expect(customIndex.trim()).toBe('3.')
 
     wrapper.unmount()

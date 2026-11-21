@@ -15,6 +15,7 @@ import { pruneSessionMemories, pruneSessionMemoriesForProject } from '@/services
 import { deleteSessions, listSessions } from '@/api/omp/commands'
 import { projectNameOf as folderNameOf } from '@/stores/modules/omp-tasks'
 import { isTaskBusy } from '@/services/omp/session-registry'
+import { isLabelColor, type LabelColor } from '@/services/omp/sidebar-labels'
 
 export interface ProjectMeta {
   path: string
@@ -33,6 +34,12 @@ export interface ProjectMeta {
   archivedAt?: number
   /** 项目标签（无全局注册表：可用标签 = 各项目已用标签并集，全部移除即消失） */
   tags?: string[]
+  /**
+   * 附加工作区目录（omp `--add-dir`，绝对路径）。
+   * 新会话启动时逐条挂给引擎，会话内不可增删——omp 没有对应的 RPC 查询通道，
+   * 且引擎侧的会话级根目录不落盘，改这里之后重开会话才生效。
+   */
+  extraDirs?: string[]
 }
 
 export interface ArchivedSession {
@@ -111,6 +118,15 @@ export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
     sessionPersonas: {} as Record<string, string>,
     /** 置顶会话（sessionId → true，组内置顶排序，对齐 ZCode 任务列表） */
     pinnedSessions: {} as Record<string, true>,
+    /** 置顶项目（cwd → true，项目分组排在最前） */
+    pinnedProjects: {} as Record<string, true>,
+    /**
+     * 会话颜色标注（sessionId → 调色板 id）。纯视图态：不写会话文件、不进 IPC。
+     * 存调色板 id 而非色值，换肤或调 token 时颜色自动跟随（见 sidebar-labels.ts）。
+     */
+    sessionLabels: {} as Record<string, LabelColor>,
+    /** 项目颜色标注（cwd → 调色板 id） */
+    projectLabels: {} as Record<string, LabelColor>,
     /** 折叠的项目分组（cwd → true） */
     collapsedGroups: {} as Record<string, true>,
     /** 项目展示顺序（cwd 列表；拖拽重排后写入，未提及的项目追加在末尾） */
@@ -221,6 +237,31 @@ export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
       else delete meta.tags
     },
 
+    /** 项目附加目录（未设置 = 空数组） */
+    projectExtraDirsOf(path: string): string[] {
+      return this.projects[path]?.extraDirs ?? []
+    },
+
+    /**
+     * 写入项目附加目录：trim / 去重保序 / 去掉与主路径相同的项；空数组删键。
+     *
+     * 与主路径相同要剔除：omp 会把重复根当同一个列两次（`/dirs` 实测如此），
+     * 界面上也会出现一行和项目头一样的目录。
+     */
+    setProjectExtraDirs(path: string, dirs: string[]): void {
+      const meta = this.ensureMeta(path)
+      const seen = new Set<string>([path.trim()])
+      const cleaned = dirs
+        .map((dir) => dir.trim())
+        .filter((dir) => {
+          if (!dir || seen.has(dir)) return false
+          seen.add(dir)
+          return true
+        })
+      if (cleaned.length) meta.extraDirs = cleaned
+      else delete meta.extraDirs
+    },
+
     /**
      * 项目路径过户（右键「修改文件夹路径」）：把按旧路径记账的全部状态改挂到新路径。
      * 会话记录本身不在这里改——扫描出口的别名表负责换算 cwd（见 workspace-aliases），
@@ -234,6 +275,19 @@ export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
       if (meta) {
         delete this.projects[from]
         this.projects[to] = meta
+      }
+      // 置顶与标注跟着项目路径过户：账号是按路径记的，不改键会连旧路径一起失效
+      if (this.pinnedProjects[from]) {
+        const next = { ...this.pinnedProjects }
+        delete next[from]
+        next[to] = true
+        this.pinnedProjects = next
+      }
+      if (this.projectLabels[from]) {
+        const next = { ...this.projectLabels }
+        next[to] = this.projectLabels[from]
+        delete next[from]
+        this.projectLabels = next
       }
       this.projectOrder = this.projectOrder.map((path) => (path === from ? to : path))
       this.tagProjectOrder = Object.fromEntries(
@@ -291,6 +345,60 @@ export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
     toggleSessionPin(id: string): void {
       if (this.pinnedSessions[id]) delete this.pinnedSessions[id]
       else this.pinnedSessions[id] = true
+    },
+
+    /* ---------- 项目置顶 ---------- */
+
+    isProjectPinned(cwd: string): boolean {
+      return Boolean(this.pinnedProjects[cwd])
+    },
+
+    /** 置顶 = 项目分组排到最前（组内排序仍走 projectOrder），再点一次取消 */
+    toggleProjectPin(cwd: string): void {
+      if (this.pinnedProjects[cwd]) delete this.pinnedProjects[cwd]
+      else this.pinnedProjects[cwd] = true
+    },
+
+    /* ---------- 颜色标注（纯视图态，见 sidebar-labels.ts） ---------- */
+
+    /** 该会话的标注色 id（无标注或持久化里是脏值 → undefined） */
+    sessionLabelOf(id: string): LabelColor | undefined {
+      const value = this.sessionLabels[id]
+      return isLabelColor(value) ? value : undefined
+    },
+
+    /** 项目标注色 id（同上） */
+    projectLabelOf(cwd: string): LabelColor | undefined {
+      const value = this.projectLabels[cwd]
+      return isLabelColor(value) ? value : undefined
+    },
+
+    /** 设色 / 换色；传 null = 取消标注（删键，与 setSessionName 同语义） */
+    setSessionLabel(id: string, color: LabelColor | null): void {
+      if (color === null) delete this.sessionLabels[id]
+      else this.sessionLabels[id] = color
+    },
+
+    setProjectLabel(cwd: string, color: LabelColor | null): void {
+      if (color === null) delete this.projectLabels[cwd]
+      else this.projectLabels[cwd] = color
+    },
+
+    /**
+     * 清掉一个项目的「视图态附属信息」：颜色标注 + 置顶。
+     *
+     * 项目被彻底删除（进回收站到期清理）时两样都得清——路径相同的新项目
+     * 重建时会继承旧记录，置顶尤其显眼（一个不存在的项目排在最前）。
+     * 两处调用点（deleteProjectForever / purgeExpired）共用这一处，
+     * 免得只改一头。
+     */
+    clearProjectViewState(cwd: string): void {
+      this.setProjectLabel(cwd, null)
+      if (this.pinnedProjects[cwd]) {
+        const next = { ...this.pinnedProjects }
+        delete next[cwd]
+        this.pinnedProjects = next
+      }
     },
 
     isGroupCollapsed(cwd: string): boolean {
@@ -503,8 +611,9 @@ export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
       const entry = this.archivedSessions.find((item) => item.id === id)
       if (entry?.file) await removeSessionFilesOrThrow([entry.file])
       this.restoreSession(id)
-      // 会话已不存在，挂着它的会话记忆也无处可挂
+      // 会话已不存在，挂着它的会话记忆与颜色标注也无处可挂
       pruneSessionMemories(id)
+      this.setSessionLabel(id, null)
     },
 
     /** 彻底删除归档项目：删除归档时点之前产生的该工作区全部会话文件（归档后新产生的保留） */
@@ -521,6 +630,8 @@ export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
       // 扫盘与文件删除都成功后才提交回收站状态。
       this.archivedSessions = this.archivedSessions.filter((entry) => entry.cwd !== path)
       delete this.projects[path]
+      // 项目与它归档时那一批会话都不在了：置顶与标注一并清掉，免得同路径新建项目时继承
+      this.clearProjectViewState(path)
       pruneSessionMemoriesForProject(path)
     },
 
@@ -550,13 +661,19 @@ export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
       if (expiredSessions.length) {
         const expiredIds = new Set(expiredSessions.map((entry) => entry.id))
         this.archivedSessions = this.archivedSessions.filter((entry) => !expiredIds.has(entry.id))
-        for (const id of expiredIds) pruneSessionMemories(id)
+        for (const id of expiredIds) {
+          pruneSessionMemories(id)
+          this.setSessionLabel(id, null)
+        }
       }
       if (expiredProjects.length) {
         const expiredPaths = new Set(expiredProjects.map((meta) => meta.path))
         this.archivedSessions = this.archivedSessions.filter((entry) => !expiredPaths.has(entry.cwd))
         for (const path of expiredPaths) {
           delete this.projects[path]
+          // 与 deleteProjectForever 同口径：项目连同置顶一起清，否则同路径
+          // 新建项目会继承一条指向已消失项目的置顶记录
+          this.clearProjectViewState(path)
           pruneSessionMemoriesForProject(path)
         }
       }

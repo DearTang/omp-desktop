@@ -107,6 +107,12 @@ export interface AgentStartOptions {
   thinking?: string
   /** Agent 管理页禁用能力直传的 CLI flags（--no-extensions 等） */
   cliFlags?: string[]
+  /**
+   * 项目的附加工作区目录（绝对路径）。Rust 端逐条映射为 omp 的 `--add-dir`
+   * （一个会话可跨多个根）。目录不存在时启动失败；老版本 omp 不支持该参数时
+   * 由 Rust 侧探测后整体丢弃（退化成单工作区）。
+   */
+  extraDirs?: string[]
   /** 禁用能力聚合出的工具排除清单（Rust 端映射为 --tools 白名单） */
   excludedTools?: string[]
   /** 追加到 omp 系统提示词的文本（Rust 端映射为 --append-system-prompt，如输出语言偏好） */
