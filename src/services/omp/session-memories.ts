@@ -431,7 +431,7 @@ export function guardAllowListFor(sessionId: string, projectPath: string): strin
 /* ---------- 清理 ---------- */
 
 /**
- * 项目路径过户（右键「修改文件夹路径」）：byProject 的键从旧路径改挂新路径。
+ * 项目路径过户（右键「修改项目」→ 修改地址）：byProject 的键从旧路径改挂新路径。
  * 条目本体与挂到会话的关系不动（会话 id 与路径无关）。
  */
 export function rekeyProjectMemories(oldPath: string, newPath: string): void {

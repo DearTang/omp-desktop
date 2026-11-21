@@ -337,14 +337,27 @@ function onTreeKeydown(event: KeyboardEvent): void {
      flex:0 1 auto 的 basis 取内容高度——空目录时树体停在空态块那一百来
      px，副窗下半部仍是空白（用户 2026-11-21 报「只占 1/3」）。
      `.my-tree`（myui 的 flex column 外壳）同样要 flex:1，否则中间的壳
-     不拉伸，EP 根拿到的高度上不来。 */
+     不拉伸，EP 根拿到的高度上不来。
+     min-height:0 是同一处链条的另一半：flex 项的 min-height 默认 auto，
+     等于「不许矮于内容高度」。少了它，目录多于面板高度时树体拒绝收缩，
+     整棵内容撑出 .file-tree，被 .side-pane 的 overflow:hidden 裁掉——
+     滚不动也看不见（用户 2026-11-21 报）。给了 0，shrink 才真正生效：
+     树体收到面板的有限高度，由 myui .my-tree__body 自带的
+     overflow-y:auto 接管滚动。
+     但这半截只在「每层都是 flex 项且都被裁过」时成立：中间任一层
+     overflow:visible，它就把 1651px 的内容原样递给下一层，高度链断掉，
+     树体 clientHeight 仍是 1592（2026-11-21 逐层量祖先确认）。所以
+     .side-files-tree 这一层（TaskSidePanel.vue）必须 overflow:hidden，
+     把内容裁进父级给的有限盒子里。 */
   :global(html .el-tree.my-tree__body) {
     max-height: none;
     flex: 1 1 auto;
+    min-height: 0;
   }
 
   :global(html .my-tree) {
     flex: 1 1 auto;
+    min-height: 0;
   }
 }
 

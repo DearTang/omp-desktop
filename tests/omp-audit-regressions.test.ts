@@ -511,9 +511,9 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
    * 表现为「没法直接填自定义回答」（2026-11-16 用户报）。现在互斥改由聚焦与
    * 点选项两个动作完成：聚焦清选项、点选项清文本，omp 的单选校验不会收到双答案。
    *
-   * `is-chosen`（选中态高亮）的口径是「有内容才算选中」：聚焦只是切通道，
-   * 空输入框不高亮——与 omp-ask-option-custom-exclusion.test.ts 同一口径
-   * （14cbb88 统一改的，这份漏改，曾因此红了一个版本）。
+   * `is-chosen`（选中态高亮）的口径是「聚焦即选中」：聚焦输入框就切到
+   * 「自定义回答」这一项，行内立即高亮，不再等打字——与 omp-ask-option-
+   * custom-exclusion.test.ts 同一口径（2026-11-21 统一改的，两份曾因此不一致）。
    */
   it('已选选项后输入框仍可编辑，聚焦即改选自定义回答', async () => {
     const request = askRequest()
@@ -534,10 +534,10 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     // 选了选项 → 输入框保持可编辑，不需要先取消选择
     expect(input.disabled).toBe(false)
 
-    // 聚焦输入框 = 改选「自定义回答」：已选项让位（高亮仍空，有内容才算选中）
+    // 聚焦输入框 = 改选「自定义回答」：已选项让位，自定义行立即高亮
     input.focus()
     await flush()
-    expect(document.querySelector('.ask-option--custom')?.classList.contains('is-chosen')).toBe(false)
+    expect(document.querySelector('.ask-option--custom')?.classList.contains('is-chosen')).toBe(true)
     expect(
       optionButtons.find((b) => (b.textContent ?? '').includes('SQLite'))?.className ?? '',
     ).not.toContain('is-chosen')

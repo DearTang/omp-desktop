@@ -8,8 +8,8 @@
  *
  * 当时回退成「单选已选 → 输入框禁用」，但用户点不动输入框、必须先取消选项，表现为
  * 「没法直接填自定义回答」（2026-11-16 用户报）。现在的口径：输入框始终可编辑、
- * 默认展示在「自定义回答」项下，聚焦即放弃已选项；点选项先确认再清空文本。两个方向都
- * 只留一个答案，omp 的单选校验不会被双答案拒掉。
+ * 默认展示在「自定义回答」项下，聚焦即放弃已选项并视为选中本项；点选项直接清空文本，
+ * 不再弹确认。两个方向都只留一个答案，omp 的单选校验不会被双答案拒掉。
  */
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -68,18 +68,6 @@ function typeInto(selector: string, value: string): void {
   input.dispatchEvent(new Event('input', { bubbles: true }))
 }
 
-/**
- * ElMessageBox 的开关由 Vue transition 驱动（jsdom 里事件不由定时器推进），
- * 假时钟无法让它走完——真实延时是仅剩的确定性手段（与 overlay-components
- * 测试同一模式）。
- */
-async function settle(ms = 100): Promise<void> {
-  await flushPromises()
-  const { promise, resolve } = Promise.withResolvers<void>()
-  setTimeout(resolve, ms)
-  await promise
-}
-
 /** 点页脚最后一个按钮（ask 末题的「确认」） */
 function clickConfirm(): void {
   const buttons = document.querySelectorAll('.ui-request-actions button')
@@ -121,11 +109,13 @@ describe('ask 选项与自定义回答互斥', () => {
     const options = document.querySelectorAll<HTMLElement>('.ask-option--custom')
     expect(options.length).toBe(1)
     expect(document.querySelectorAll('.ask-option')[0]?.getAttribute('aria-pressed')).toBe('false')
-    expect(document.querySelector('.ask-option--custom')?.classList.contains('is-chosen')).toBe(false)
+    // 聚焦即选中：不再等打字。此前「有内容才算选中」会让聚焦后的行看不出
+    // 处于选中态，与旁边选项的反馈不是一回事（2026-11-21 用户报）
+    expect(document.querySelector('.ask-option--custom')?.classList.contains('is-chosen')).toBe(true)
 
     typeInto('.ask-option--custom input', '用 MySQL')
     await flushPromises()
-    expect(document.querySelector('.ask-option--custom')?.classList.contains('is-chosen'), '有内容才算选中').toBe(true)
+    expect(document.querySelector('.ask-option--custom')?.classList.contains('is-chosen'), '聚焦即选中').toBe(true)
     await flushPromises()
     clickConfirm()
     await flushPromises()
@@ -150,15 +140,12 @@ describe('ask 选项与自定义回答互斥', () => {
     typeInto('.ask-option--custom input', '用 MySQL')
     await flushPromises()
 
-    // 再点 SQLite：互斥规则要求只留一个——先确认再清文本，选项生效
+    // 再点 SQLite：互斥规则要求只留一个——直接换，不再弹确认
     const second = document.querySelectorAll('.ask-option')[1] as HTMLElement
     second.click()
-    await settle()
-    const box = document.querySelector('.myui-messagebox')
-    expect(box, '已填文本时换选项应弹确认').toBeTruthy()
-    ;[...box!.querySelectorAll<HTMLButtonElement>('.el-message-box__btns button')].at(-1)!.click()
-    await settle()
+    await flushPromises()
 
+    expect(document.querySelector('.myui-messagebox'), '换选项不应再弹确认').toBeFalsy()
     expect((document.querySelector('.ask-option--custom input') as HTMLInputElement).value, '点选项应清掉已填文本').toBe('')
     expect(document.querySelector('.ask-option--custom')?.classList.contains('is-chosen')).toBe(false)
 
@@ -264,6 +251,96 @@ describe('ask 的 Other 哨兵项不渲染为选项', () => {
     expect(respondUi).toHaveBeenCalledTimes(1)
     const answers = respondUi.mock.calls[0]?.[1] as { answers: { selectedOptions: string[]; customInput?: string }[] }
     expect(answers.answers[0]).toEqual({ id: 'q1', selectedOptions: [], customInput: '用 MySQL' })
+
+    wrapper.unmount()
+    host.remove()
+  })
+})
+
+/**
+ * 2026-11-21 用户报的四条 ask 交互缺陷。
+ *
+ * 1. 多题之间自定义回答串味：第 1 题打的字出现在第 2 题输入框（ask 分支每题
+ *    独立草稿本无此患；串味出在 select 分支——omp 逐题转 select 的多选问卷，
+ *    selectCustomText 跨帧不清空，见 tests/omp-select-custom-carryover.test.ts）。
+ * 2. 填了自定义再点其他选项要过一道确认框，选不动。
+ * 3. 自定义行的选中态与普通选项不是一回事（此前「有内容才算选中」+ 只上边框）。
+ * 4. 自定义输入框里按左右键会切到别的选项，光标动不了。
+ */
+describe('ask 交互四条缺陷', () => {
+  afterEach(() => {
+    document.querySelectorAll('.el-dialog,.el-overlay').forEach((node) => node.remove())
+  })
+
+  it('自定义输入框里按左右键只移动光标，不切换选项', async () => {
+    const { wrapper, host } = mountSingleSelect()
+    await flushPromises()
+    await flushPromises()
+
+    const input = document.querySelector('.ask-option--custom input') as HTMLInputElement
+    input.focus()
+    await flushPromises()
+    // 高亮索引由 aria-pressed 表达：方向键劫持会把选中项从预选的 PostgreSQL 改掉
+    const pressedBefore = document.querySelector('.ask-option')?.getAttribute('aria-pressed')
+    for (const key of ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown']) {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))
+      await flushPromises()
+    }
+    expect(document.activeElement, '按键后焦点应留在输入框（光标归输入控件）').toBe(input)
+    expect(document.querySelector('.ask-option')?.getAttribute('aria-pressed'), '方向键不应改选项').toBe(pressedBefore)
+
+    wrapper.unmount()
+    host.remove()
+  })
+
+  it('填了自定义回答后点其他选项：直接切换，不弹确认框', async () => {
+    const { respondUi, wrapper, host } = mountSingleSelect()
+    await flushPromises()
+    await flushPromises()
+
+    const input = document.querySelector('.ask-option--custom input') as HTMLInputElement
+    input.focus()
+    await flushPromises()
+    typeInto('.ask-option--custom input', '用 MySQL')
+    await flushPromises()
+
+    ;(document.querySelectorAll('.ask-option')[1] as HTMLElement).click()
+    await flushPromises()
+    // 此前这里会弹「更换选项将清空自定义回答」确认框：不点确认就换不动选项
+    expect(document.querySelector('.myui-messagebox, .el-message-box'), '不应再弹确认框').toBeFalsy()
+    expect(document.querySelectorAll('.ask-option')[1]?.getAttribute('aria-pressed'), '选项应立即生效').toBe('true')
+    expect((document.querySelector('.ask-option--custom input') as HTMLInputElement).value, '选项生效即清空文本').toBe('')
+    expect(document.querySelector('.ask-option--custom')?.classList.contains('is-chosen')).toBe(false)
+
+    clickConfirm()
+    await flushPromises()
+    await flushPromises()
+    expect(respondUi).toHaveBeenCalledTimes(1)
+    const answers = respondUi.mock.calls[0]?.[1] as { answers: { selectedOptions: string[]; customInput?: string }[] }
+    expect(answers.answers[0]).toEqual({ id: 'q1', selectedOptions: ['SQLite'] })
+
+    wrapper.unmount()
+    host.remove()
+  })
+
+  it('自定义行的选中态与普通选项同一种视觉', async () => {
+    const { wrapper, host } = mountSingleSelect()
+    await flushPromises()
+    await flushPromises()
+
+    // 聚焦即选中：与普通选项的 is-chosen 同款淡青底，不再等打字
+    const input = document.querySelector('.ask-option--custom input') as HTMLInputElement
+    input.focus()
+    await flushPromises()
+    expect(document.querySelector('.ask-option--custom')?.classList.contains('is-chosen'), '聚焦即选中').toBe(true)
+    const chosenBg = getComputedStyle(document.querySelector('.ask-option--custom')!).backgroundColor
+    // 普通选项的选中底色作为基准：自定义行必须落在同一视觉上
+    ;(document.querySelectorAll('.ask-option')[1] as HTMLElement).click()
+    await flushPromises()
+    await flushPromises()
+    const optionBg = getComputedStyle(document.querySelectorAll('.ask-option')[1]!).backgroundColor
+    expect(chosenBg, '自定义行选中底色应与普通选项一致').toBe(optionBg)
+    expect(chosenBg).not.toBe('rgba(0, 0, 0, 0)')
 
     wrapper.unmount()
     host.remove()

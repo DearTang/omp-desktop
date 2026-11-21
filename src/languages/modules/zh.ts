@@ -897,11 +897,9 @@ export default {
     askNext: '继续',
     askDialogTitle: '待用户确认问题',
     askKeyboardHint: '↑ ↓ 移动并选中，Enter 继续；自定义回答在下方输入框填写',
-    // 多选问卷（omp 逐题转 select）：收卷行动态文案 + 换选项清空确认
+    // 多选问卷（omp 逐题转 select）：收卷行动态文案
     selectDoneLabel: '完成选择',
     selectNextLabel: '继续',
-    askCustomOverwriteTitle: '更换选项将清空自定义回答',
-    askCustomOverwriteMessage: '已输入的自定义内容会被清空，是否继续选择该选项？',
     // ask 提问弹窗超时（设置项 + 弹窗倒计时同一组文案）
     askTimeoutToggle: '提问超时自动按推荐项作答',
     askTimeoutLabel: '超时时长',
@@ -2133,11 +2131,9 @@ export default {
     optimizerKeepLanguage: '6. 输出语言必须与原文完全一致：原文是英文就输出英文，原文是中文就输出中文，不得翻译。',
     sessionNameInstruction:
       '请把下面的用户消息总结成一个不超过 {n} 个字的会话标题。要求：概括用户真正想解决的问题，用名词性短语，不要句号、引号、前缀（如「标题：」）或任何解释。只输出标题本身。消息内容如下：',
-    menuProjectSettings: '项目设置',
-    menuSetType: '修改项目类型',
+    menuProjectSettings: '修改项目',
     menuSessionStats: '项目会话统计',
-    menuRenameProject: '修改项目名称',
-    menuRepathProject: '修改文件夹路径',
+    menuRepathProject: '修改地址',
     repathProjectPick: '选择项目的新文件夹',
     repathProjectRunning: '该项目有 {n} 个会话仍在进行中，先停止或关闭后再修改路径',
     repathProjectExists: '「{project}」已占用该目录，不能把两个项目并到同一路径',
@@ -2175,7 +2171,14 @@ export default {
     copySessionNoFile: '会话文件尚未生成，等这一轮落盘后再试',
     projectNameLabel: '项目名称',
     projectNamePlaceholder: '留空使用文件夹名',
-    projectSaved: '项目设置已保存',
+    projectSaved: '项目已保存',
+    /** 主目录或附加目录不可访问（不存在 / 无读权限）：omp 起会话时会硬校验目录存在 */
+    projectPathUnavailable: '该目录当前无法访问（不存在或没有读取权限），保存前请先修正',
+    projectDirsUnavailable: '该目录无法访问，请修正或移除后再保存',
+    projectDirsMainDuplicate: '该目录就是项目主目录，无需重复添加',
+    projectDirsOpen: '打开目录',
+    /** 与其他现存项目显示名重名：只警示不禁用（有人故意同名） */
+    projectNameConflict: '已有同名项目「{name}」',
     renameSessionPrompt: '请输入新的会话名称',
     sessionNameSaved: '会话名称已更新',
     archiveProjectBinConfirm: '确定归档项目「{name}」吗？归档后可在{entry}找回，保留 {n} 天后彻底删除。',

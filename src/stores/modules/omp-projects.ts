@@ -263,7 +263,7 @@ export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
     },
 
     /**
-     * 项目路径过户（右键「修改文件夹路径」）：把按旧路径记账的全部状态改挂到新路径。
+     * 项目路径过户（右键「修改项目」→ 修改地址）：把按旧路径记账的全部状态改挂到新路径。
      * 会话记录本身不在这里改——扫描出口的别名表负责换算 cwd（见 workspace-aliases），
      * 这里只管桌面端自己的键：元数据 / 排序 / 折叠状态 / 归档会话的 cwd。
      */

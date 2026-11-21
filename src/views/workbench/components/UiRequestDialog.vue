@@ -9,7 +9,7 @@
  * CSS 变量，深浅色、强调色、字号滑杆自动跟随，没有独立外观。 */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { confirmDialog, MyButton, MyDialog, MyIcon, MyInput, MyTextArea, notify } from '@/components/MyUI'
+import { MyButton, MyDialog, MyIcon, MyInput, MyTextArea, notify } from '@/components/MyUI'
 import { openExternalUrl } from '@/api/omp/commands'
 import {
   ASK_TIMEOUT_MINUTES_MAX,
@@ -241,30 +241,6 @@ const selectDoneOption = computed(() => {
 })
 
 /**
- * 两帧是否同一道多选题的续帧（omp 勾选后重发）：可勾选项 label 序列一致。
- * 续帧不重置键盘高亮、不抢焦点——标题里的 "(N selected)" 计数会变，
- * 不能按标题比对；markableCount 在同一条链路里语义稳定。
- */
-// previous 收 undefined：watch 首帧（immediate 之外）的旧值理论上可为
-// undefined，签名写 | null 会在 vue-tsc 报 TS2345。
-function isCheckboxContinuation(
-  previous: OmpUiRequest | null | undefined,
-  current: OmpUiRequest,
-): boolean {
-  if (previous?.kind !== 'select' || current.kind !== 'select') return false
-  if (previous.selectionMarker !== 'checkbox' || current.selectionMarker !== 'checkbox') return false
-  const markable = (frame: OmpUiRequest) =>
-    frame.options.slice(0, frame.markableCount ?? frame.options.length).map((option) => option.label)
-  const before = markable(previous)
-  const after = markable(current)
-  return (
-    before.length > 0 &&
-    before.length === after.length &&
-    before.every((label, index) => label === after[index])
-  )
-}
-
-/**
  * 选项视图模型：审批选项的差别全在**作用范围**上（一次 / 本会话 / 不执行），
  * 引擎只给英文 label，范围信息得在这里补齐——不写出来用户只能靠猜。
  * 非审批的 select（引擎别处发来的通用选项）保持原样：没有 label 就不编造说明。
@@ -300,6 +276,50 @@ const optionViews = computed(() =>
 const selectHasOther = computed(() =>
   request.value?.kind === 'select' && request.value.options.some((option) => option.label === ASK_OTHER_LABEL),
 )
+
+/**
+ * 两帧是否同一道题的 select：题干（message）与可选项 label 序列都一致。
+ *
+ * 多选问卷是逐题发帧的：第 N 题勾完、收卷，omp 发第 N+1 题的新帧。同题续帧
+ * （勾选后重发）要保留键盘高亮、焦点与自定义文本，换题则必须清空——
+ * 否则第 1 题打的字会残留到第 2 题的输入框里，用户以为自己的答案已经填好，
+ * 实际发出去的是错题的答案（2026-11-21 用户报）。
+ *
+ * 为什么两条都要比：
+ * - **只看选项序列会误判**：两题的选项可以一字不差（都问「要哪些能力」、给同一组
+ *   标签），此时只有题干不同。只比序列就把换题当续帧，上一题的文字留在下一题。
+ * - **不能按帧 id 比**：实测同题续帧的 id 会变（omp 重发即新请求，
+ *   omp-select-multi-checkbox.test.ts 的 ui-multi-1 → ui-multi-2），按 id 判会把
+ *   同题误判成换题，勾选态与自定义文本在第一次勾选后就丢了。
+ * - **不能用 title 比**：title 是引擎侧字段，对 select 可能是固定值（实测恒为
+ *   'OMP'），两题会撞车；渲染出来的题干在 message（.ui-request-message）。
+ * 题干与选项都相同才视为同一题——两题同时同题干又同选项，等于同一道题问两遍。
+ *
+ * 续帧的选项数可能因 omp 的 Other 追加而多一项，所以只比**可勾选项**的 label
+ * 序列（剔除 Other 哨兵项与收卷行）。
+ */
+// previous 收 undefined：watch 首帧（immediate 之外）的旧值理论上可为
+// undefined，签名写 | null 会在 vue-tsc 报 TS2345。
+function isSameSelectQuestion(
+  previous: OmpUiRequest | null | undefined,
+  current: OmpUiRequest,
+): boolean {
+  if (previous?.kind !== 'select' || current.kind !== 'select') return false
+  if (previous.selectionMarker !== current.selectionMarker) return false
+  // 题干是题目身份：同题续帧只重发勾选态，题干不变；换题必然换题干
+  if (previous.message !== current.message) return false
+  const markable = (frame: OmpUiRequest) =>
+    frame.options
+      .filter((option) => option.label !== ASK_OTHER_LABEL && !isDoneRow(option.label))
+      .map((option) => option.label)
+  const before = markable(previous)
+  const after = markable(current)
+  return (
+    before.length > 0 &&
+    before.length === after.length &&
+    before.every((label, index) => label === after[index])
+  )
+}
 
 /** 多选链式收卷进行中：Other 文本已自动回填，等 omp 重发的 select 到达后自动收卷 */
 const pendingMultiFinish = ref(false)
@@ -375,12 +395,19 @@ function focusActiveOption(): void {
  * 方向键沿纵向排布走：↑/← 上一项，↓/→ 下一项。审批按钮是纵向卡片，只认 ↑/↓
  * 会让习惯左右键的用户以为键盘导航坏了；两种键都收，代价为零。
  *
+ * 焦点在自定义输入框里一律放行：输入控件里 ←/→ 是移动光标、↑/↓ 是滚动，
+ * 卡片若抢走这些键，用户就没法在文本里改字（2026-11-21 用户报：在自定义
+ * 回答里按左右键跳到别的选项）。
+ *
  * 监听挂在 document：EP 的 focus trap 在打开后把焦点放在对话框容器（`.el-dialog`）
  * 而不是我们的选项组，焦点位置不可控。实测（真实浏览器）焦点在容器时组件上的
  * keydown 根本收不到，箭头键完全没反应——这是「键盘不工作」的根因。
  */
 function onSelectKeydown(event: KeyboardEvent): void {
   if (request.value?.kind !== 'select') return
+  // 输入控件（自定义回答输入框 / secret 掩码框）：方向键归光标，不劫持。
+  // Esc 仍放行到下面的分支——输入框没有 Esc 语义，Esc 永远是「放弃作答」
+  if ((event.target as HTMLElement | null)?.closest('input, textarea') && event.key !== 'Escape') return
   const total = optionViews.value.length
   if (!total) return
 
@@ -479,19 +506,12 @@ function askDraft(id: string): AskDraft {
  *
  * **点选项即清空自由文本**：互斥的两个答案只能留一个（ask 的答案契约里
  * custom 非空会整份替换选项答案——2026-11-12 用户报「无法修改选项」的根因）。
- * 已填文本时先弹确认——选「否」则不选中该选项、保留文本（2026-11-19 需求）；
- * 键盘路径（selectAskOption）不弹，方向键的流畅优先。
+ * 不再就「清空文本」弹确认：点选项本身就是明确的切换意图，挡一道确认等于
+ * 「选了自定义就换不动选项」（2026-11-21 用户报）。
  * 反向由 `focusAskCustom` 保证：输入框获得焦点即放弃已选项。
  */
-async function toggleAskOption(questionId: string, label: string): Promise<void> {
+function toggleAskOption(questionId: string, label: string): void {
   const draft = askDraft(questionId)
-  if (draft.custom.trim()) {
-    const ok = await confirmDialog({
-      title: t('omp.askCustomOverwriteTitle'),
-      message: t('omp.askCustomOverwriteMessage'),
-    })
-    if (!ok) return
-  }
   draft.selected = draft.selected.includes(label) && draft.selected.length === 1 ? [] : [label]
   draft.custom = ''
   draft.customMode = false
@@ -575,7 +595,14 @@ function buildAnswer(question: { id: string }): OmpAskAnswer {
     : { id: question.id, selectedOptions: draft.selected.slice(0, 1) }
 }
 
-/** 每题至少要有一个答案（选项或自由文本），否则提交按钮禁用 */
+/**
+ * 每题至少要有一个**可提交的**答案，否则提交按钮禁用。
+ *
+ * 只看 customMode 不够：聚焦输入框即改选「自定义回答」（见 focusAskCustom），
+ * 但空文本发出去 omp 会拒（`Ask dialog response must carry N answers`），所以
+ * 仍以「有选项 或 有文本」为准。聚焦空文本时行内高亮表达「选中的是自定义回答
+ * 这一项」，按钮保持禁用，两者不矛盾——高亮说的是选中项，禁用说的是答案未成形。
+ */
 const askComplete = computed(() => {
   const questions = request.value?.questions ?? []
   if (!questions.length) return false
@@ -996,7 +1023,7 @@ function confirmAsk(): void {
 
 // immediate：组件挂载时队列头可能已是 notify/open_url（用户离开工作台期间 omp 发来请求、
 // 或切换任务重挂组件），不立即处理会永不应答并卡死整个 UI 请求队列
-watch(request, (current) => {
+watch(request, (current, previous) => {
   if (!current) return
   if (current.kind === 'input') inputValue.value = ''
   if (current.kind === 'editor') editorValue.value = ''
@@ -1004,6 +1031,11 @@ watch(request, (current) => {
   // 非 ask 请求（select / confirm / input…）不接超时：停掉上一个 ask 的表，
   // 否则倒计时会在别的弹窗上继续跑并替用户提交一份早已失效的答案。
   else stopAskTimer()
+  // select 换题（多选问卷逐题发帧）才清空自定义文本：同题续帧（勾选后重发）
+  // 保留——那是 omp 的轮询协议帧，不是新的一题
+  if (current.kind === 'select' && !isSameSelectQuestion(previous, current)) {
+    selectCustomText.value = ''
+  }
   if (current.kind === 'notify') {
     notify({ title: current.title, message: current.message, type: 'info' })
     void props.session?.respondUi(current.id, { confirmed: true })
@@ -1041,9 +1073,9 @@ watch(
   request,
   (current, previous) => {
     if (current?.kind !== 'select') return
-    // checkbox 续帧（omp 勾选后重发的同题多选）：键盘高亮与焦点原地保留，
+    // 同题续帧（omp 勾选后重发的多选帧）：键盘高亮与焦点原地保留，
     // 不清零、不抢焦点——「又从第一个开始」正是这里的重置造成的
-    if (isCheckboxContinuation(previous, current)) return
+    if (isSameSelectQuestion(previous, current)) return
     // initialIndex：调用方建议的初始焦点（如审批框默认落在允许项）。越界或缺失
     // 都按 0——夹到末项会把「引擎指向一个已不存在的选项」伪装成正常焦点。
     const suggested = current.initialIndex
@@ -1082,20 +1114,17 @@ function cancel() {
  * 用户明确点了一个选项，就算输入框有残留也按点的算（确认后清空）。
  *
  * 多选（checkbox）应答后 omp 必然重发新帧，先挂 linger 防闪回（见 armLinger）。
- * 单选带 Other 且输入框有文本时先确认：应答互斥，选其他选项会清空自定义输入，
- * 用户选「否」则不选中该选项、保留文本。
+ *
+ * 单选带 Other 时**不再就「清空自定义文本」弹确认**：点选项本身就是明确的
+ * 切换意图，挡一道确认等于「选了自定义就换不动选项」（2026-11-21 用户报）。
+ * 代价是误点会丢掉已打文本——单选语义下这是用户自己点的，与常规单选一致。
  */
-async function confirmSelect(value: string): Promise<void> {
+function confirmSelect(value: string): void {
   const current = queuedRequest.value
   if (!current) return
   if (current.selectionMarker === 'checkbox') {
     armLinger(current)
-  } else if (selectHasOther.value && selectCustomText.value.trim()) {
-    const ok = await confirmDialog({
-      title: t('omp.askCustomOverwriteTitle'),
-      message: t('omp.askCustomOverwriteMessage'),
-    })
-    if (!ok) return
+  } else {
     selectCustomText.value = ''
   }
   void props.session?.respondUi(current.id, { value })
@@ -1380,12 +1409,14 @@ function confirmEditor() {
 
           <!-- 「自定义回答」：与选项行同构的一行（编号 + 输入框），编号起点、
                行高与上方选项一致；不做「点开再弹一层」的二级窗口，光标落进
-               去即可打字。有内容即视为选中本项（空输入不算选中）；聚焦仍会让
-               已选选项让位（见 focusAskCustom），点选项时先确认再清空文本
-               （见 toggleAskOption）。标签由 aria-label 承担，不占视觉行。 -->
+               去即可打字。选中态与其他选项同一种淡青底：聚焦即视为选中本项
+               （见 focusAskCustom），不再等打字——否则「聚焦了却看不出选了
+               什么」，与旁边选项的反馈不一致（2026-11-21 用户报）。
+               点选项即清空文本（见 toggleAskOption）。标签由 aria-label 承担，
+               不占视觉行。 -->
           <div
             class="ask-option ask-option--custom"
-            :class="{ 'is-chosen': askDraft(askCurrent.id).custom.trim().length > 0 }"
+            :class="{ 'is-chosen': askDraft(askCurrent.id).customMode }"
           >
             <span class="ask-index" aria-hidden="true">{{ (askCurrent.options?.length ?? 0) + 1 }}.</span>
             <MyInput
@@ -1963,11 +1994,12 @@ function confirmEditor() {
       background: var(--bg-base);
     }
 
-    /* 选中态用边框而不是底色：行里已经有一个带边框的输入框，再铺一层淡青底
-       会让「行的边」和「输入框的边」视觉打架。 */
+    /* 选中态与普通选项完全同款（淡青底）：此前这里改成「只上边框」，
+       理由是「行里已有输入框边框、再铺底色会打架」。实测那套视觉与旁边的
+       选项不是一回事，用户看不出自定义行也处于选中态（2026-11-21 用户报）。
+       输入框自身的边框由 ElInput 自己画，行的底色只做一层，不再叠加。 */
     &.is-chosen {
-      background: var(--bg-base);
-      border-color: var(--accent);
+      background: color-mix(in oklab, var(--accent) 12%, transparent);
     }
 
     /* 输入框占满编号之后的余宽（横排下行内铺满用 flex 而不是 width:100%） */

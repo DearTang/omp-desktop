@@ -1,8 +1,7 @@
 <script setup lang="ts">
 /**
  * ZCode 式侧栏：顶部操作（新建任务/搜索/Agent 管理 + 回收站/设置）+ 按项目分组的任务列表。
- * 项目（分组头）：类型徽标 + 右键菜单（修改类型/重命名/修改文件夹路径/添加标签/
- *   归档全部会话/归档项目）；分组头下一排项目标签 + 铅笔编辑（ProjectTagsDialog）；
+ * 项目（分组头）：类型徽标 + 右键菜单（修改项目/提示词/统计/标签/同步/置顶/标注/归档）；分组头下一排项目标签 + 铅笔编辑（ProjectTagsDialog）；
  * 会话：右键菜单（归档会话/修改会话名称）；
  * 归档项进回收站（保留时长与开关见 设置 → 基础），回收站关闭时归档 = 彻底删除。
  *
@@ -61,13 +60,13 @@ import { nextCopyName } from '@/services/omp/session-copy-names'
 import { pushOne, resolveProjectIdentity } from '@/services/omp/session-sync'
 import { isTauriRuntime , canInvokeCommands } from '@/api/omp/bridge'
 import { requestUsageRefresh } from '@/services/omp/usage-refresh'
-import { copySession, pickFolder } from '@/api/omp/commands'
+import { copySession, openInApp, pickFolder } from '@/api/omp/commands'
 import { forgetWorkspaceAliasSource, rekeyWorkspacePath } from '@/services/omp/workspace-aliases'
 import { rekeyProjectMemories } from '@/services/omp/session-memories'
 import { logInfo } from '@/services/logger'
 import { useBusinessTypeLabel } from '@/composables/useBusinessTypeLabel'
 import { useAppPerf } from '@/composables/useAppPerf'
-import { FILE_TREE_OPEN_EVENT } from '@/services/omp/file-tree'
+import { FILE_TREE_OPEN_EVENT, listProjectDir } from '@/services/omp/file-tree'
 import { formatFileSize } from '@/utils/format'
 import AppPerfPanel from './components/AppPerfPanel.vue'
 import SidebarLabelSubmenu from './components/SidebarLabelSubmenu.vue'
@@ -503,9 +502,10 @@ function onMenuVisibleChange(visible: boolean, key: string): void {
 
 const projectMenuItems = (group: { tasks: unknown[]; cwd: string }): MyDropdownItem[] => {
   const items: MyDropdownItem[] = [
-    { command: 'setType', label: t('omp.menuSetType') },
-    { command: 'rename', label: t('omp.menuRenameProject') },
-    { command: 'repath', label: t('omp.menuRepathProject') },
+    // 名称 / 类型 / 主目录地址 / 附加目录全在同一个弹窗里（类型在首屏、地址紧随其后），
+    // 不再拆成三个菜单项——原来「改类型」「改名」「改路径」各开一次弹窗，同一处信息
+    // 有三个入口，用户还得记住哪件事归哪个入口。
+    { command: 'edit', label: t('omp.menuProjectSettings') },
     { command: 'projectPrompts', label: t('omp.promptManageProject') },
     { command: 'stats', label: t('omp.menuSessionStats') },
     { command: 'tags', label: t('omp.menuProjectTags') },
@@ -936,6 +936,42 @@ const projectDialog = ref<{ visible: boolean; path: string; name: string; type: 
 })
 
 /**
+ * 打开弹窗时探测到的「不可访问」附加目录集合（不含可达的）。
+ *
+ * 判据借用现成的 `list_project_dir`：Rust 侧 `project_root` 已校验「绝对路径且是目录」，
+ * 返回 null 表示这次没拿到（不存在 / 无权限 / 命令被拒），空数组才是「存在且为空」。
+ * 不做新的 Rust 命令——探测只在弹窗打开时做一次，没有别的调用方。
+ *
+ * 为什么要探测：omp 起会话时对工作区与 `--add-dir` 目录**硬校验 is_dir**，磁盘上
+ * 已经没了的目录在这里保存下来，用户要到下一次开会话时才收到一句报错。
+ */
+const projectDirsUnavailable = ref(new Set<string>())
+
+/**
+ * 主目录是否可达。默认 true：探测失败（预览模式 / 命令被拒）不能当成「目录不可用」，
+ * 那是「不知道」，警示行会误导用户去改一个可能没问题的路径。
+ */
+const projectPathUnavailable = ref(false)
+
+/**
+ * 项目名与其他现存项目重名（只警示、不禁用保存）。
+ *
+ * 允许重名是有意的：不同目录的两个项目可以叫同一个显示名，用户靠侧栏标题 tooltip
+ * 里的完整路径区分；硬拦会让这种用法无路可走。
+ */
+const projectNameConflict = computed(() => {
+  const name = projectDialog.value.name.trim()
+  if (!name) return ''
+  const clash = Object.keys(projectsStore.projects).some(
+    (path) => path !== projectDialog.value.path && projectsStore.projectNameOf(path) === name,
+  )
+  return clash ? t('omp.projectNameConflict', { name }) : ''
+})
+
+/** 附加目录里有任何一个不可访问：拦住保存，否则 omp 起会话必然失败 */
+const projectDirsBlocked = computed(() => projectDirsDraft.value.some((dir) => projectDirsUnavailable.value.has(dir)))
+
+/**
  * 编辑项目弹窗里的副目录草稿（omp `--add-dir` 的根）。
  *
  * 与主弹窗字段同一份 draft：打开时从 store 拷一份，保存时一次性写入，
@@ -957,6 +993,30 @@ function openProjectDialog(path: string) {
     type: projectsStore.projectTypeOf(path),
   }
   projectDirsDraft.value = [...projectsStore.projectExtraDirsOf(path)]
+  projectPathUnavailable.value = false
+  projectDirsUnavailable.value = new Set()
+  void probeProjectDirs()
+}
+
+/**
+ * 探测主目录与附加目录的可达性。
+ *
+ * shortcut: 只在弹窗打开时探测一次。弹窗开着期间目录才被移走，或刚「修改地址」
+ * 换到的新目录不可访问，都不会立刻反映——弹窗开着时改状态需要把确认改成异步
+ * （MyDialog 的 manualClose + confirmLoading），为一个极小窗口引入那套复杂度不划算。
+ * 真要覆盖时：把探测搬进 saveProjectDialog，并把保存改写成 async + manualClose。
+ */
+async function probeProjectDirs(): Promise<void> {
+  const path = projectDialog.value.path
+  if (!path) return
+  const unavailable = new Set<string>()
+  // 主目录与附加目录分开问：主目录问不到只警示（它已经有「修改地址」这条出路），
+  // 附加目录问不到要拦保存（用户能就地删掉那一行）。
+  if ((await listProjectDir(path, '')) === null) projectPathUnavailable.value = true
+  for (const dir of projectDirsDraft.value) {
+    if ((await listProjectDir(dir, '')) === null) unavailable.add(dir)
+  }
+  projectDirsUnavailable.value = unavailable
 }
 
 function saveProjectDialog() {
@@ -998,6 +1058,10 @@ async function addProjectDir(): Promise<void> {
   try {
     const picked = await pickFolder(t('omp.projectDirsPick'))
     if (!picked) return
+    if (picked === projectDialog.value.path) {
+      toast(t('omp.projectDirsMainDuplicate'), { type: 'warning' })
+      return
+    }
     if (projectDirsDraft.value.includes(picked)) {
       toast(t('omp.projectDirsDuplicate'), { type: 'warning' })
       return
@@ -1005,6 +1069,23 @@ async function addProjectDir(): Promise<void> {
     projectDirsDraft.value = [...projectDirsDraft.value, picked]
   } finally {
     addingProjectDir.value = false
+  }
+}
+
+/**
+ * 打开一个目录（主目录 / 附加目录共用）。
+ *
+ * 走顶部栏「打开方式」同一个 `open_in_app(explorer)`：系统文件管理器 + 已存在的
+ * 坏路径校验都在 Rust 侧，不另起一条打开通道。路径明显不可访问时直接不给点——
+ * explorer 对坏路径是静默失败，点了没有任何反应。
+ */
+async function openProjectDir(path: string): Promise<void> {
+  if (projectPathUnavailable.value && path === projectDialog.value.path) return
+  if (projectDirsUnavailable.value.has(path)) return
+  try {
+    await openInApp('explorer', path)
+  } catch (error) {
+    toast(error instanceof Error ? error.message : t('omp.openFailed'), { type: 'error' })
   }
 }
 
@@ -1111,12 +1192,8 @@ async function onProjectCommand(item: MyDropdownItem, cwd: string) {
   const group = visibleGroups.value.find((entry) => entry.cwd === cwd)
   if (!group) return
   switch (item.command) {
-    case 'setType':
-    case 'rename':
+    case 'edit':
       openProjectDialog(cwd)
-      break
-    case 'repath':
-      await repathProject(group)
       break
     case 'projectPrompts':
       openProjectPrompts(cwd)
@@ -2402,6 +2479,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
       width="min(620px, calc(100vw - 48px))"
       :confirm-text="t('common.save')"
       :cancel-text="t('common.cancel')"
+      :confirm-disabled="projectDirsBlocked"
       @confirm="saveProjectDialog"
     >
       <div class="pd-field">
@@ -2421,21 +2499,30 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
       </div>
       <div class="pd-field">
         <span class="pd-label">{{ t('omp.projectNameLabel') }}</span>
-        <MyInput
-          v-model="projectDialog.name"
-          :placeholder="t('omp.projectNamePlaceholder')"
-          maxlength="40"
-        />
+        <div class="pd-main">
+          <MyInput
+            v-model="projectDialog.name"
+            :placeholder="t('omp.projectNamePlaceholder')"
+            maxlength="40"
+          />
+          <p v-if="projectNameConflict" class="pd-warn" role="status">{{ projectNameConflict }}</p>
+        </div>
       </div>
       <div class="pd-field">
         <span class="pd-label">{{ t('omp.projectMainDirLabel') }}</span>
         <div class="pd-main">
           <p class="pd-hint" :title="projectDialog.path">{{ projectDialog.path }}</p>
-          <!-- 主目录只改地址不删除：它是项目的身份，删了项目就不存在。
-               走 repathProject 的完整搬家流程（确认 + 历史会话跟随）。 -->
-          <MyButton size="small" variant="secondary" outline :disabled="repathing" @click="repathFromProjectDialog">
-            {{ t('omp.menuRepathProject') }}
-          </MyButton>
+          <p v-if="projectPathUnavailable" class="pd-warn" role="status">{{ t('omp.projectPathUnavailable') }}</p>
+          <div class="pd-actions">
+            <!-- 主目录只改地址不删除：它是项目的身份，删了项目就不存在。
+                 走 repathProject 的完整搬家流程（确认 + 历史会话跟随）。 -->
+            <MyButton size="small" variant="secondary" outline :disabled="repathing" @click="repathFromProjectDialog">
+              {{ t('omp.menuRepathProject') }}
+            </MyButton>
+            <MyButton size="small" variant="ghost" outline :disabled="projectPathUnavailable" @click="openProjectDir(projectDialog.path)">
+              {{ t('omp.projectDirsOpen') }}
+            </MyButton>
+          </div>
         </div>
       </div>
       <div class="pd-field">
@@ -2443,9 +2530,18 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
         <div class="pd-dirs">
           <p class="pd-dirs-hint">{{ t('omp.projectDirsHint') }}</p>
           <div v-if="projectDirsDraft.length" class="pd-dirs-list">
-            <div v-for="dir in projectDirsDraft" :key="dir" class="pd-dir-row" :title="dir">
+            <div v-for="dir in projectDirsDraft" :key="dir" class="pd-dir-row" :class="{ 'is-bad': projectDirsUnavailable.has(dir) }" :title="dir">
               <span class="pd-dir-name">{{ projectDirName(dir) }}</span>
               <span class="pd-dir-path">{{ dir }}</span>
+              <MyButton
+                size="small"
+                variant="ghost"
+                outline
+                :disabled="projectDirsUnavailable.has(dir)"
+                @click="openProjectDir(dir)"
+              >
+                {{ t('omp.projectDirsOpen') }}
+              </MyButton>
               <MyButton
                 size="small"
                 variant="ghost-danger"
@@ -2455,6 +2551,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                 {{ t('omp.projectDirsRemove') }}
               </MyButton>
             </div>
+            <p v-if="projectDirsBlocked" class="pd-warn" role="status">{{ t('omp.projectDirsUnavailable') }}</p>
           </div>
           <p v-else class="pd-dirs-empty">{{ t('omp.projectDirsEmpty') }}</p>
           <MyButton size="small" variant="secondary" outline :loading="addingProjectDir" @click="addProjectDir">
@@ -3453,13 +3550,28 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
   white-space: nowrap;
 }
 
-/* 主目录行：路径 + 「修改地址」按钮并排 */
+/* 主目录行：路径 + 「修改地址 / 打开目录」并排 */
 .pd-main {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   gap: $space-2;
   min-width: 0;
+}
+
+/* 一行按钮组：主目录的两个动作，与附加目录行内的按钮对齐 */
+.pd-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: $space-2;
+}
+
+/* 警示行（重名 / 目录不可访问）：不阻断重名，只把话说清楚 */
+.pd-warn {
+  margin: 0;
+  font-size: $fs-sm;
+  line-height: 1.5;
+  color: var(--warning);
 }
 
 /* 副目录区：说明 + 列表 + 添加按钮 */
@@ -3492,6 +3604,11 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
   padding: $space-1 $space-2;
   border: 1px solid var(--border-subtle);
   border-radius: $radius-sm;
+
+  /* 目录不可访问：这一行是「保存被它拦住了」的根因，描边改警示色让它自己站出来 */
+  &.is-bad {
+    border-color: var(--warning);
+  }
 }
 
 .pd-dir-name {

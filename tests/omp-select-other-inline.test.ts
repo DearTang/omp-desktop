@@ -60,18 +60,6 @@ function typeInto(selector: string, value: string): void {
   input.dispatchEvent(new Event('input', { bubbles: true }))
 }
 
-/**
- * ElMessageBox 的开关由 Vue transition 驱动（jsdom 里事件不由定时器推进），
- * 假时钟无法让它走完——真实延时是仅剩的确定性手段（与 overlay-components
- * 测试同一模式）。
- */
-async function settle(ms = 100): Promise<void> {
-  await flushPromises()
-  const { promise, resolve } = Promise.withResolvers<void>()
-  setTimeout(resolve, ms)
-  await promise
-}
-
 describe('harness ask 的 select+Other 形态', () => {
   afterEach(() => {
     document.querySelectorAll('.el-dialog,.el-overlay').forEach((node) => node.remove())
@@ -144,7 +132,7 @@ describe('harness ask 的 select+Other 形态', () => {
     host.remove()
   })
 
-  it('单选点选项且输入框有文本：先弹确认，确认后清空并提交该选项', async () => {
+  it('单选点选项且输入框有文本：直接清空文本并提交该选项，不再多问', async () => {
     const { respondUi, wrapper, host } = mountSelectWithOther()
     await flushPromises()
     await flushPromises()
@@ -153,38 +141,15 @@ describe('harness ask 的 select+Other 形态', () => {
     await flushPromises()
     const cards = [...document.querySelectorAll('.ui-request-card')] as HTMLElement[]
     cards[0]?.click()
-    await settle()
+    await flushPromises()
+    await flushPromises()
 
-    // 换选项会清空自定义输入（答案互斥）：先确认，选「确认」才提交
-    const box = document.querySelector('.myui-messagebox')
-    expect(box, '应弹换选项确认框').toBeTruthy()
-    ;[...box!.querySelectorAll<HTMLButtonElement>('.el-message-box__btns button')].at(-1)!.click()
-    await settle()
-
+    // 换选项即清空自定义输入（答案互斥）并直接提交：此前会先弹一道确认框，
+    // 不点确认就换不动选项（2026-11-21 用户报）
+    expect(document.querySelector('.myui-messagebox'), '不应再弹换选项确认框').toBeFalsy()
     expect(respondUi).toHaveBeenCalledTimes(1)
     expect(respondUi.mock.calls[0]?.[1]).toEqual({ value: '只升 patch' })
     expect((document.querySelector('.select-custom input') as HTMLInputElement).value).toBe('')
-
-    wrapper.unmount()
-    host.remove()
-  })
-
-  it('确认框选「取消」：不选中该选项、保留文本', async () => {
-    const { respondUi, wrapper, host } = mountSelectWithOther()
-    await flushPromises()
-    await flushPromises()
-
-    typeInto('.select-custom input', '保留我')
-    await flushPromises()
-    const cards = [...document.querySelectorAll('.ui-request-card')] as HTMLElement[]
-    cards[0]?.click()
-    await settle()
-
-    document.querySelector<HTMLButtonElement>('.myui-messagebox .el-message-box__btns button')!.click()
-    await settle()
-
-    expect(respondUi).not.toHaveBeenCalled()
-    expect((document.querySelector('.select-custom input') as HTMLInputElement).value).toBe('保留我')
 
     wrapper.unmount()
     host.remove()

@@ -418,10 +418,18 @@ function focusRun(id: string): void {
 }
 
 .side-files-tree {
+  display: flex;
+  flex-direction: column;
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
-  height: 100%;
+  /* 高度链的收口点：flex 项拿到父级的有限高度，但内容更高时
+     overflow:visible 会把整棵树原样溢出（clientHeight 停在内容高度，
+     树体自己的 overflow-y:auto 永远不触发）。裁进有限盒子，滚动才
+     交给内层 .el-tree.my-tree__body。
+     这里同时必须是 flex column：block 容器里子元素按内容自然长高，
+     父级裁掉的部分只是看不见，子盒仍是 1651px，高度链在中间断掉。 */
+  overflow: hidden;
 }
 
 .side-files-view {

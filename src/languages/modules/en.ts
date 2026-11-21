@@ -899,11 +899,9 @@ export default {
     askNext: 'Continue',
     askDialogTitle: 'Question awaiting your confirmation',
     askKeyboardHint: '↑ ↓ to move and select, Enter to continue; type a custom answer below',
-    // multi-select ask rows (omp per-question select): done-row labels + overwrite confirm
+    // multi-select ask rows (omp per-question select): done-row labels
     selectDoneLabel: 'Done selecting',
     selectNextLabel: 'Next',
-    askCustomOverwriteTitle: 'Switching clears your custom answer',
-    askCustomOverwriteMessage: 'Your custom text will be cleared. Select this option anyway?',
     // ask dialog auto-answer timeout (settings + countdown share these strings)
     askTimeoutToggle: 'Auto-answer with the recommended option on timeout',
     askTimeoutLabel: 'Timeout',
@@ -2145,10 +2143,8 @@ export default {
       '6. The output language must exactly match the input: English in, English out; Chinese in, Chinese out. Do not translate.',
     sessionNameInstruction:
       'Summarize the user message below into a session title of at most {n} characters. Capture what the user actually wants done; use a noun phrase; no periods, quotes, prefixes such as "Title:", or any explanation. Output the title only. Message:',
-    menuProjectSettings: 'Project settings',
-    menuSetType: 'Change project type',
+    menuProjectSettings: 'Edit project',
     menuSessionStats: 'Project session stats',
-    menuRenameProject: 'Rename project',
     menuRepathProject: 'Change folder path',
     repathProjectPick: 'Pick the new folder for this project',
     repathProjectRunning: '{n} session(s) in this project are still running; stop or close them first',
@@ -2187,7 +2183,14 @@ export default {
     copySessionNoFile: 'the session file is not written yet — try again after this turn lands',
     projectNameLabel: 'Project name',
     projectNamePlaceholder: 'Empty = folder name',
-    projectSaved: 'Project settings saved',
+    projectSaved: 'Project saved',
+    /** Main or extra folder unreachable (missing / unreadable): omp hard-checks the dir when starting a session */
+    projectPathUnavailable: 'This folder cannot be reached right now (missing or no read permission) — fix it before saving',
+    projectDirsUnavailable: 'This folder cannot be reached — fix or remove it before saving',
+    projectDirsMainDuplicate: 'This folder is already the main folder of the project',
+    projectDirsOpen: 'Open folder',
+    /** Duplicate display name with an existing project: warn only (deliberate duplicates are allowed) */
+    projectNameConflict: 'A project named "{name}" already exists',
     renameSessionPrompt: 'Enter a new session name',
     sessionNameSaved: 'Session name updated',
     archiveProjectBinConfirm:

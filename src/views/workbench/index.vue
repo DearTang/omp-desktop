@@ -3564,8 +3564,12 @@ onBeforeUnmount(() => {
 /* 主窗口卡片：双栏态下主列自成一块，样式与外框/副窗口同源
    （同一族边框 + 圆角），两栏看起来才是两张并排的等权面板。
    四边等距：基础规则那条 padding-right 是给分隔条留缝的，这里换成卡片内边距。
-   底边例外：让出悬浮输入卡的高度（同基础规则的 padding-bottom 语义），
-   简写 padding 会把它覆盖掉，所以写四值。
+   底边**不**让出输入卡高度：让位只由 .message-list 的 padding-bottom
+   一处负责。这条曾写成四值简写（含 var(--composer-h)），与
+   .message-list 的 padding-bottom 重复抵消——输入卡是 position:absolute
+   不占布局高度，两层叠加把消息流可视区从底部多挤掉一份，滚到底时
+   最后一条消息被推到卡下方、被 overflow-y:auto 裁掉（用户 2026-11-21 报
+   「打开副窗后输出内容底部没到输入框上方」，实测内容底边超出 list 底边 28px）。
    底色只留半透明（--surface-translucent），不加 backdrop-filter：
    消息看板按用户要求还原透明态（v1.78.2 起 blur 从静默失效变为生效，
    观感从「透出壁纸」变成「磨砂」，这里回到透出）。模糊只保留在
@@ -3574,7 +3578,7 @@ onBeforeUnmount(() => {
   /* 双栏态改四边等距，右侧同样走变量：否则任务面板的 right 仍按单栏的
      4px 量，卡片边框与面板右边框会错开这 4px。 */
   --stream-pad-right: #{$space-2};
-  padding: $space-2 $space-2 var(--composer-h, var(--composer-min-height, 110px)) $space-2;
+  padding: $space-2 $space-2 0 $space-2;
   border: 1px solid var(--glass-border);
   border-radius: $radius-lg;
   background: var(--surface-translucent);
