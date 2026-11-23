@@ -52,6 +52,13 @@ const props = defineProps<{
   /** 会话历史正在重载（切分支 / 查看完整会话）：清空期沿用上一帧可见性，防面板闪退 */
   historyBusy?: boolean
   tabId?: string
+  /**
+   * 我自己打开的终端（PTY）运行数——与 bash 工具调用统计区分开：
+   * 下面那些条目是 agent 跑的命令，这一行是用户手动开的终端 tab。
+   */
+  myTerminalRunning?: number
+  /** 我自己打开的终端总数（含已退出的 tab） */
+  myTerminalTotal?: number
 }>()
 const emit = defineEmits<{
   'select-agent': [id: string]
@@ -60,6 +67,8 @@ const emit = defineEmits<{
   'stop-agent': [id: string]
   /** 停止运行中的终端命令（omp 无单条粒度，宿主按「全部」处理） */
   'stop-terminal': []
+  /** 打开底部终端面板（「我的终端」行；面板已开着则由宿主聚焦） */
+  'open-terminal': []
 }>()
 
 /**
@@ -92,6 +101,13 @@ const terminalOpen = computed({
     sessionUi.value.hudTerminalOpen = value
   },
 })
+/** 「我的终端」区块开合：面板开着才算「看到了自己的终端」，默认收起（与 bash 区块同口径） */
+const myTerminalOpen = computed({
+  get: () => sessionUi.value.hudMyTerminalOpen,
+  set: (value: boolean) => {
+    sessionUi.value.hudMyTerminalOpen = value
+  },
+})
 const agentsOpen = computed({
   get: () => sessionUi.value.hudAgentsOpen,
   set: (value: boolean) => {
@@ -100,8 +116,8 @@ const agentsOpen = computed({
 })
 
 interface CountChip {
-  key: 'proc' | 'terminal' | 'agents'
-  titleKey: 'omp.hudProcessTitle' | 'omp.hudTerminalTitle' | 'omp.hudAgentsTitle'
+  key: 'proc' | 'terminal' | 'myTerminal' | 'agents'
+  titleKey: 'omp.hudProcessTitle' | 'omp.hudTerminalTitle' | 'omp.hudMyTerminalTitle' | 'omp.hudAgentsTitle'
   icon: string
   count: number
   text: string
@@ -110,7 +126,15 @@ interface CountChip {
   open: Ref<boolean>
 }
 
-/** 概览条的三枚计数芯片：同一份描述驱动，改行为不用三处同步改 */
+/** 我的终端：宿主按当前归属（会话 / 欢迎态）算好传入，这里只展示 */
+const myTerminalRunning = computed(() => props.myTerminalRunning ?? 0)
+const myTerminalTotal = computed(() => props.myTerminalTotal ?? 0)
+
+/**
+ * 概览条的四枚计数芯片：同一份描述驱动，改行为不用四处同步改。
+ * 「我的终端」与 bash 终端分开：前者是用户手动开的 PTY tab，后者是 agent 跑的命令，
+ * 合在一枚芯片里 done/total 与数字都对不上用户看到的东西。
+ */
 const countChips = computed<CountChip[]>(() => [
   {
     key: 'proc',
@@ -129,6 +153,15 @@ const countChips = computed<CountChip[]>(() => [
     text: `${terminal.value.done}/${terminal.value.total}`,
     busy: terminal.value.running > 0,
     open: terminalOpen,
+  },
+  {
+    key: 'myTerminal',
+    titleKey: 'omp.hudMyTerminalTitle',
+    icon: 'Monitor',
+    count: myTerminalTotal.value,
+    text: `${myTerminalRunning.value}/${myTerminalTotal.value}`,
+    busy: myTerminalRunning.value > 0,
+    open: myTerminalOpen,
   },
   {
     key: 'agents',
@@ -267,7 +300,7 @@ function canStopAgent(agent: (typeof agents.value)[number]): boolean {
 }
 
 /**
- * 面板显隐：三个数据源（计划 / 终端 / 智能体）任一非空就渲染。
+ * 面板显隐：四个数据源（计划 / 终端 / 我的终端 / 智能体）任一非空就渲染。
  *
  * 历史重载（切分支、查看完整会话）期间 rpc-client 会把 messages 清空再翻页，
  * 终端与智能体两个源瞬间归零，`v-if` 直接把整块 section 拆掉 ——
@@ -276,7 +309,8 @@ function canStopAgent(agent: (typeof agents.value)[number]): boolean {
  */
 const lastNonEmpty = ref(false)
 const visible = computed(() => {
-  const nonEmpty = total.value > 0 || terminal.value.total > 0 || agents.value.length > 0
+  const nonEmpty =
+    total.value > 0 || terminal.value.total > 0 || myTerminalTotal.value > 0 || agents.value.length > 0
   if (nonEmpty) lastNonEmpty.value = true
   // 只有确定加载完了才允许收回：清空只发生在历史重载那一刻
   return nonEmpty || (lastNonEmpty.value && props.historyBusy === true)
@@ -319,6 +353,23 @@ const visible = computed(() => {
     </header>
 
     <div v-show="!collapsed" class="todo-body">
+      <!-- 我的终端：用户手动开的 PTY tab。与下方 bash 调用统计分开渲染——
+           那是 agent 跑的命令，这是用户自己的终端，混在一个区块里数字对不上。 -->
+      <div v-if="myTerminalTotal > 0" class="hud-section">
+        <button type="button" class="hud-section-head" :aria-expanded="myTerminalOpen" @click="myTerminalOpen = !myTerminalOpen">
+          <MyIcon :name="myTerminalOpen ? 'ArrowDown' : 'ArrowRight'" class="hud-chevron" />
+          <span class="hud-section-title">{{ t('omp.hudMyTerminalTitle') }}</span>
+          <span class="hud-section-meta">{{ myTerminalRunning }}/{{ myTerminalTotal }}</span>
+          <span v-if="myTerminalRunning > 0" class="hud-section-meta hud-my-terminal-running">{{ t('omp.hudMyTerminalRunning') }}</span>
+        </button>
+        <div v-show="myTerminalOpen" class="hud-section-body">
+          <button type="button" class="todo-item hud-run" @click="emit('open-terminal')">
+            <MyIcon name="Terminal" class="todo-icon" :class="{ 'is-spin': myTerminalRunning > 0 }" />
+            <span class="hud-run-cmd" :title="t('omp.hudMyTerminalTitle')">{{ t('omp.hudMyTerminalOpen') }}</span>
+          </button>
+        </div>
+      </div>
+
       <!-- 进程：标题行与清单同在面板体内，冻结行只留计数 -->
       <div v-if="total > 0" class="hud-section">
         <button type="button" class="hud-section-head" :aria-expanded="procOpen" @click="procOpen = !procOpen">

@@ -47,6 +47,27 @@ vi.mock('@/services/omp/file-tree', () => ({
   }),
 }))
 
+// git 状态源走真实 IPC 会在测试环境里 unhandled reject；mock 成「非仓库」
+// 空态：分支条与标记都不渲染，恰好锁住「非仓库不显示死控件」的契约
+vi.mock('@/api/omp/commands', () => ({
+  gitStatus: vi.fn(async () => ({
+    isRepository: false,
+    gitAvailable: true,
+    repoRoot: 'F:/demo',
+    branch: null,
+    upstream: null,
+    detached: false,
+    ahead: 0,
+    behind: 0,
+    operation: null,
+    identityConfigured: true,
+    changes: [],
+  })),
+  gitBranches: vi.fn(async () => []),
+  gitSwitchBranch: vi.fn(),
+  gitCreateBranch: vi.fn(),
+}))
+
 function mountTree() {
   return mount(FileTreePanel, {
     props: { cwd: 'F:/demo' },

@@ -85,7 +85,6 @@ import { parsePromptSequence } from '@/utils/prompt-sequence'
 import type { OmpProjectType } from '@/config/ompPrompts'
 import AppImageViewer from '@/components/AppImageViewer.vue'
 import ComposerBar from './components/ComposerBar.vue'
-import GitPanel from './components/GitPanel.vue'
 import ModelPicker from './components/ModelPicker.vue'
 import PersonaChip from './components/PersonaChip.vue'
 import ComposerMore from './components/ComposerMore.vue'
@@ -107,10 +106,12 @@ import SessionMemoriesPanel from './components/SessionMemoriesPanel.vue'
 import SubagentPanel from './components/SubagentPanel.vue'
 import BtwPanel from './components/BtwPanel.vue'
 import WorkflowPanel from './components/WorkflowPanel.vue'
+import NewSessionBranchDialog from './components/NewSessionBranchDialog.vue'
 import VsCodeIcon from './components/VsCodeIcon.vue'
 import { composerStateKey, discardComposerState, useComposerExtras } from './components/composer-extras'
 import { discardSessionUi, useSessionUi } from './components/session-ui-state'
 import { FILE_TREE_OPEN_EVENT } from '@/services/omp/file-tree'
+import { GIT_PANEL_OPEN_EVENT } from '@/services/omp/git-workspace'
 import { buildPlanFeedback, writePlanNotes, type PlanAnnotationDraft } from '@/services/omp/plan-annotations'
 import { discardTempPrompts } from './components/temp-prompts'
 import { useOmpQueueStore } from '@/stores/modules/omp-queue'
@@ -156,6 +157,20 @@ const terminalStore = useOmpTerminalStore()
 const extras = useComposerExtras()
 
 const composerRef = ref<InstanceType<typeof ComposerBar> | null>(null)
+/**
+ * 终端的归属键：会话态 = taskId；欢迎态 = `welcome:${项目路径}`。
+ *
+ * 打开终端时定格，此后不迁移：会话关闭时按它整批回收（terminalStore.terminateOwner），
+ * 切到别的会话不会看到也不影响别处的终端（各自 PTY 独立跑，输出不丢）。
+ */
+const terminalOwnerKey = computed(() =>
+  activeTask.value ? activeTask.value.taskId : `welcome:${currentProjectPath.value || 'default'}`,
+)
+/** 当前归属名下正在运行的终端数（任务面板「我的终端」行用） */
+const myTerminalRunning = computed(() => terminalStore.runningCountOfOwner(terminalOwnerKey.value))
+/** 当前归属名下的终端总数（含已退出的） */
+const myTerminalTotal = computed(() => terminalStore.tabsOfOwner(terminalOwnerKey.value).length)
+
 /** 顶部项目行：斜杠命令面板的高度天花板，避免顶部一截被它压住 */
 const projectBarEl = ref<HTMLElement | null>(null)
 
@@ -913,9 +928,7 @@ const statsOpen = ref(false)
  * 一律走 sessionUi，见 session-ui-state。
  */
 const workflowOpen = ref(false)
-/** 仓库 Git 面板开关（项目行工具栏入口） */
-const gitOpen = ref(false)
-/** Git 面板打开时要定位的文件（工具卡路径按钮写入；空 = 不定位） */
+/** Git tab 打开时要定位的文件（工具卡路径按钮写入；空 = 不定位） */
 const gitPreselectPath = ref('')
 
 /**
@@ -1059,9 +1072,15 @@ const currentProjectTitle = computed(() =>
 
 /* ---------- 顶部栏工具：打开方式 / 底部终端 ---------- */
 
-/** 顶部栏终端按钮：开关工作台底部内嵌终端（默认 cwd 为当前项目） */
+/** 顶部栏终端按钮：开关工作台底部内嵌终端（默认 cwd 为当前项目）。
+ *  打开时当前归属名下没有终端则新建一个；已有关闭只收起，PTY 与输出全保留。 */
 function toggleTerminal() {
-  terminalStore.toggle()
+  terminalStore.toggle(terminalOwnerKey.value, currentProjectPath.value)
+}
+
+/** 任务面板「我的终端」行：打开底部终端面板（面板已收起时展开；不重复新建 tab） */
+function openMyTerminal() {
+  if (!terminalStore.open) terminalStore.toggle(terminalOwnerKey.value, currentProjectPath.value)
 }
 
 /**
@@ -1851,21 +1870,24 @@ async function onToggleSessionMcp(name: string, allowed: boolean, unlisted = fal
 }
 
 /**
- * 工具卡上的文件路径 → 打开 Git 面板并定位到该文件。
+ * 工具卡上的文件路径 → 展开副窗口 Git tab 并定位到该文件。
  *
- * preselectPath 只在打开那一刻有意义，所以面板关闭时清掉：否则工具栏那个
- * 「Git」按钮（只置 gitOpen=true、不碰这个 ref）下次开面板会重放上一次的定位——
- * 强制切到「变更」页、把旧文件的 diff 收起，文件若已提交还会弹一句误导的提示。
- * 面板开着时不清，这样连点第二个路径仍能定位（GitPanel 有对应的 watcher）。
+ * preselectPath 只在 tab 打开那一刻有意义，所以离开 git tab 时清掉：否则
+ * 下次进 tab 会重放上一次的定位——强制切到「变更」页、把旧文件的 diff 收起，
+ * 文件若已提交还会弹一句误导的提示。tab 激活期间不清，连点第二个路径仍能
+ * 定位（GitPanel 有对应的 watcher）。
  */
 function openGitAtFile(path: string): void {
   gitPreselectPath.value = path
-  gitOpen.value = true
+  sessionUi.value.sideTab = 'git'
 }
 
-watch(gitOpen, (open) => {
-  if (!open) gitPreselectPath.value = ''
-})
+watch(
+  () => sessionUi.value.sideTab,
+  (tab, prev) => {
+    if (prev === 'git' && tab !== 'git') gitPreselectPath.value = ''
+  },
+)
 
 /**
  * 侧栏项目组头的「文件树」按钮 → 展开副窗口的「项目文件」tab。
@@ -1891,6 +1913,69 @@ function onOpenFileTree(event: Event): void {
   }
   sessionUi.value.focusedFilePath = ''
   sessionUi.value.sideTab = 'files'
+}
+
+/**
+ * 解析路由 ?branch=（「+ → 选分支…」的意图）：
+ * `checkout:<name>` 检出已有分支；`new:<name>` 从当前检出新建。
+ * 解析失败 / 空串返回 undefined（按无分支意图走）。
+ */
+function parseBranchQuery(raw: string): { newBranch?: string; checkoutBranch?: string } | undefined {
+  const value = raw.trim()
+  if (!value) return undefined
+  const sep = value.indexOf(':')
+  if (sep <= 0) return undefined
+  const kind = value.slice(0, sep)
+  const name = value.slice(sep + 1).trim()
+  if (!name) return undefined
+  if (kind === 'new') return { newBranch: name }
+  if (kind === 'checkout') return { checkoutBranch: name }
+  return undefined
+}
+
+/** 项目栏「+」下拉：新会话（当前检出） / 新会话（选分支…）。
+ *  选分支的会话跑在该分支的独立工作树里（~/.omp/wt），主检出不动。 */
+const newSessionMenuItems = computed<MyDropdownItem[]>(() => [
+  { command: 'plain', label: t('omp.newTask'), name: 'Plus' },
+  { command: 'branch', label: t('omp.newSessionBranchMenu'), name: 'Share' },
+])
+
+const branchPickOpen = ref(false)
+
+function onNewSessionCommand(item: MyDropdownItem): void {
+  if (String(item.command) === 'branch') {
+    if (!currentProjectPath.value) {
+      toast(t('omp.pickWorkspace'), { type: 'info' })
+      return
+    }
+    branchPickOpen.value = true
+    return
+  }
+  router.push({ path: '/workbench', query: { task: 'new', cwd: currentProjectPath.value, t: String(Date.now()) } })
+}
+
+/**
+ * 分支选定 → 带 ?branch= 的欢迎态路由。分支名同时出现在路由上：
+ * 欢迎态刷新 / 前进后退都不丢（比 session-ui-state 更稳，它按 tabId 隔离
+ * 且欢迎态没有会话）。
+ * 格式：`checkout:<name>` 检出已有分支；`new:<name>` 从当前检出新建。
+ */
+function onNewSessionBranchPicked(branch: { checkoutBranch?: string; newBranch?: string }): void {
+  const picked = branch.newBranch ? `new:${branch.newBranch}` : branch.checkoutBranch ? `checkout:${branch.checkoutBranch}` : ''
+  if (!picked) return
+  router.push({
+    path: '/workbench',
+    query: { task: 'new', cwd: currentProjectPath.value, branch: picked, t: String(Date.now()) },
+  })
+}
+
+/**
+ * 文件预览「变更」页空态的「在 Git 面板中查看」→ 副窗口切到 Git tab。
+ * FileViewPane 摸不到 sessionUi，走 window 事件（与 FILE_TREE_OPEN_EVENT
+ * 同惯例）。它只活在副窗口（会话态），这里直接切 tab 即可。
+ */
+function onOpenGitPanel(): void {
+  sessionUi.value.sideTab = 'git'
 }
 
 /* ---------- 主副窗口分隔条：拖拽 / 键盘 / 双击复位 ----------
@@ -2018,7 +2103,8 @@ function onWelcomeKeydown(event: KeyboardEvent) {
 
 /** 欢迎态发送首条消息：创建会话并立即发出。queueTexts = 多段提示词里首段之后的分段。 */
 /**
- * 会话级 worktree 的创建（设置开启时）。
+ * 会话级 worktree 的创建（设置开启时，或用户从项目栏「+ → 选分支…」
+ * 显式指定了分支）。
  *
  * 抽成共用函数：欢迎页发首条消息与项目栏「+」都是建会话入口，两处都要走同一逻辑，
  * 否则开关只对其中一个生效（此前只有项目栏那条路走了，欢迎页发的会话静默不隔离）。
@@ -2026,10 +2112,14 @@ function onWelcomeKeydown(event: KeyboardEvent) {
  */
 async function prepareSessionWorktree(
   workspace: string,
+  branch?: { newBranch?: string; checkoutBranch?: string },
 ): Promise<{ workspace: string; worktreePath: string; sourceCwd: string }> {
-  if (!settings.worktreePerSession) return { workspace, worktreePath: '', sourceCwd: '' }
+  // 显式选分支优先于设置开关：用户点了「选分支…」就该按分支隔离，
+  // 开关只兜「没选分支」时的默认隔离。
+  const wantWorktree = settings.worktreePerSession || !!branch
+  if (!wantWorktree) return { workspace, worktreePath: '', sourceCwd: '' }
   try {
-    const created = await gitWorktreeCreate(workspace)
+    const created = await gitWorktreeCreate(workspace, branch)
     // 对返回字段容错：mock/旧后端可能给空对象，直接取 .path 会 TypeError
     if (!created?.path) return { workspace, worktreePath: '', sourceCwd: '' }
     toast(t('omp.worktreeCreated', { branch: created.branch }), { type: 'info' })
@@ -2058,13 +2148,20 @@ async function sendWelcomeMessage(queueTexts: string[] = []) {
   pendingSequence.value = queueTexts
   try {
     let workspace = await ensureWorkspace()
+    // 「+ → 选分支…」落在路由上的分支意图（checkout:<name> / new:<name>）：
+    // 欢迎态刷新 / 前进后退不丢。解析一次即从路由摘除，避免误触发一次 worktree。
+    const branchQuery = String(route.query.branch ?? '')
+    const branch = parseBranchQuery(branchQuery)
+    if (branchQuery) {
+      await router.replace({ path: '/workbench', query: { ...route.query, branch: undefined } })
+    }
     // 在已归档项目里继续开工：自动恢复该项目可用（新会话不该被旧归档标记挡住）
     if (projectsStore.restoreProjectIfArchived(workspace)) {
       toast(t('omp.projectReactivated', { project: projectsStore.projectNameOf(workspace) }), { type: 'info' })
     }
     // 会话级 worktree：与项目栏「+」同一条路径（此前漏了这里——欢迎页发首条消息
     // 是主要的建会话入口，开关在这条路上静默失效）
-    const preparedWorktree = await prepareSessionWorktree(workspace)
+    const preparedWorktree = await prepareSessionWorktree(workspace, branch)
     workspace = preparedWorktree.workspace
     const taskId = `new-${Date.now()}`
     // 建会话时先给截取式临时名（createSession 需要标题）；首条消息发出后
@@ -2724,6 +2821,13 @@ function closeTask(taskId: string) {
   if (task) {
     // 主动关闭标签 = 一并结束后台进程（释放内存）；会话记录保留，可从侧栏再次恢复
     killTaskSession(taskId)
+    // 该会话名下开的终端整批回收：终端跟会话绑定，会话关了终端不该继续跑
+    // （关 tab 走 TerminalView 卸载 → stopPty，Rust 侧 Job 连根终止，dev server
+    // 之类的后代一并带走）。终端里想保长任务的用户会在关闭前看到面板还在，自行取舍。
+    const closedTerminals = terminalStore.terminateOwner(taskId)
+    if (closedTerminals.length > 0) {
+      toast(t('omp.terminalClosedWithSession', { n: closedTerminals.length }), { type: 'info' })
+    }
     // 已关会话的未发送草稿一并作废（ ComposerBar 卸载保存会因 dispose 跳过，
     // 这里兜住关闭后台会话的情况，防快照泄漏与恢复时串稿）。快照键是 tabId。
     discardComposerState(composerStateKey(task.tabId))
@@ -2810,6 +2914,8 @@ onMounted(async () => {
   // （见 onOpenFileTree）。挂 window 而不是 prop：侧栏与工作台是兄弟组件，
   // 且按钮的目标 tabId 只有会话态才存在。
   window.addEventListener(FILE_TREE_OPEN_EVENT, onOpenFileTree)
+  // 文件预览「变更」页 → 打开 Git 面板（见 onOpenGitPanel）
+  window.addEventListener(GIT_PANEL_OPEN_EVENT, onOpenGitPanel)
   // 欢迎页模型候选按声明清单过滤，models.yml 需要先读进来
   void settings.ensureProviders()
   void tasksStore.loadTasks()
@@ -2866,6 +2972,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener(FILE_TREE_OPEN_EVENT, onOpenFileTree)
+  window.removeEventListener(GIT_PANEL_OPEN_EVENT, onOpenGitPanel)
   unlistenDragDrop?.()
   unlistenDragDrop = null
   unlistenMirror?.()
@@ -2943,13 +3050,15 @@ onBeforeUnmount(() => {
         </template>
       </MyDropdown>
 
-      <MyTooltip :content="t('omp.gitTitle')" placement="bottom">
+      <!-- Git 面板住在副窗口的 tab 里，副窗口只在会话态渲染：欢迎态没有去处，
+           按钮置灰并说明要先开会话，而不是点了没反应 -->
+      <MyTooltip :content="activeSession ? t('omp.gitTitle') : t('omp.fileTreeNeedSession')" placement="bottom">
         <button
           type="button"
           class="project-tool-btn"
-          :class="{ active: gitOpen }"
-          :disabled="!currentProjectPath"
-          @click="gitOpen = true"
+          :class="{ active: sessionUi.sideTab === 'git' }"
+          :disabled="!currentProjectPath || !activeSession"
+          @click="sessionUi.sideTab = 'git'"
         >
           <MyIcon name="Share" />
         </button>
@@ -2989,17 +3098,25 @@ onBeforeUnmount(() => {
       </MyTooltip>
 
       <!-- 新建任务：跳欢迎态并保持当前项目（未提交的输入由欢迎态按项目键持久化，
-           不会再因建会话 / 重启丢失）。与侧栏顶排「新建任务」同一界面。 -->
-      <MyTooltip :content="t('omp.newTask')" placement="bottom">
+           不会再因建会话 / 重启丢失）。与侧栏顶排「新建任务」同一界面。
+           「选分支…」在同一入口的下拉里：新会话跑在所选分支的独立工作树里，
+           主检出不动（见 NewSessionBranchDialog）。 -->
+      <MyDropdown
+        :items="newSessionMenuItems"
+        trigger="click"
+        placement="bottom-end"
+        @command="onNewSessionCommand"
+      >
         <button
           type="button"
-          class="project-action"
+          class="project-tool-btn"
+          :title="t('omp.newTask')"
           :aria-label="t('omp.newTask')"
-          @click="router.push({ path: '/workbench', query: { task: 'new', cwd: currentProjectPath, t: String(Date.now()) } })"
         >
           <MyIcon name="Plus" />
+          <MyIcon name="ArrowDown" class="project-tool-arrow" />
         </button>
-      </MyTooltip>
+      </MyDropdown>
 
       <!-- 快捷键：钉在「新建任务」右侧、窗口键左侧。一半条目是全局键（Ctrl+K / Ctrl+N），
            放在这里既不像原先那样藏在会话底栏要开完会话才够得着，也不占用侧栏顶排的工具位。 -->
@@ -3031,7 +3148,12 @@ onBeforeUnmount(() => {
       }"
     >
       <WorkflowPanel v-model="workflowOpen" :workspace="currentProjectPath" />
-      <GitPanel v-model="gitOpen" :workspace="currentProjectPath" :preselect-path="gitPreselectPath" />
+      <!-- 新会话分支选择：项目栏「+」下拉的「选分支…」入口（P3 动线） -->
+      <NewSessionBranchDialog
+        v-model="branchPickOpen"
+        :workspace="currentProjectPath"
+        @picked="onNewSessionBranchPicked"
+      />
 
     <!-- 会话态：头部已并入消息流状态条（会话名称交互 + 详情面板），不再单独占一行 -->
     <template v-if="activeTask && activeSession">
@@ -3073,10 +3195,13 @@ onBeforeUnmount(() => {
                 :idle="hudIdle"
                 :active-agent-id="sessionUi.focusedAgentId"
                 :active-run-id="sessionUi.focusedRunId"
+                :my-terminal-running="myTerminalRunning"
+                :my-terminal-total="myTerminalTotal"
                 @select-agent="openAgentTab"
                 @select-run="openRunTab"
                 @stop-agent="stopAgentRun"
                 @stop-terminal="stopTerminalRuns"
+                @open-terminal="openMyTerminal"
               />
             </div>
             <!-- 输入框跟着主列走：副窗口开着时它只占主列宽，不横跨到副窗下方。
@@ -3090,10 +3215,12 @@ onBeforeUnmount(() => {
               :menu-ceiling="projectBarEl"
               :pending-sequence="pendingSequence"
               :rule-count="attachedRuleCount"
+              :my-terminal-running="myTerminalRunning"
               :on-before-send="approvePlanByTyping"
               @sent="onComposerSent"
               @open-memories="sessionUi.memoriesOpen = true"
               @manage-models="openModelSettings"
+              @open-terminal="openMyTerminal"
             >
               <!-- 快捷提示词收进输入卡顶部（embedded：去自带内边距，间距由卡片 gap 承担）。
                    必须走 #prompts 具名插槽——直接当子元素会落进默认插槽，ComposerBar 不渲染默认插槽 -->
@@ -3138,6 +3265,7 @@ onBeforeUnmount(() => {
             :detached="activeSession.state.subagents"
             :session="activeSession"
             :workspace="activeTask.workspace"
+            :git-preselect-path="gitPreselectPath"
             @open-subagents="sessionUi.subagentsOpen = true"
           />
         </div>
@@ -3441,8 +3569,10 @@ onBeforeUnmount(() => {
     </template>
     </div>
 
-    <!-- 底部内嵌终端：默认 cwd 为当前项目路径，切换项目自动重建会话 -->
-    <TerminalDock v-if="terminalStore.open" :cwd="currentProjectPath" />
+    <!-- 底部内嵌终端：常挂（v-show 开关）。关面板只收起，非活动 tab 的 PTY 与
+         xterm 滚动缓冲全部保留，重开原样恢复多终端。cwd 是「+」新建时的默认目录，
+         已开的 tab 目录定格在自己的记录里。 -->
+    <TerminalDock v-show="terminalStore.open" :cwd="currentProjectPath" :owner-key="terminalOwnerKey" />
 
     <!-- 文件拖入投放提示：Tauri drag-drop / 浏览器 dragover 触发 -->
     <div v-if="dragOver" class="drop-overlay" aria-hidden="true">

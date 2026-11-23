@@ -269,7 +269,7 @@ describe('手机端请求帧形状', () => {
 
   it('get_messages_page 首屏不带 cursor', () => {
     // 带上 undefined 的 cursor 会被序列化成 null，omp 侧分页契约要求「无 cursor 就别给这个键」
-    const frame: Record<string, unknown> = { id: 'm-2', type: 'get_messages_page', limit: 200 }
+    const frame: Record<string, unknown> = { id: 'm-2', type: 'get_messages_page', limit: 256 }
     expect('cursor' in frame).toBe(false)
   })
 

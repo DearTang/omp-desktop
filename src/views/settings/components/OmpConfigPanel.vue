@@ -326,7 +326,9 @@ function runConfigList() {
     toast(t('omp.previewBanner'), { type: 'warning' })
     return
   }
-  terminalStore.openWith('omp config list')
+  // 归属口径与工作台一致：设置页没有会话上下文，落到欢迎态（当前工作区）。
+  // 面板已开着时不新建 tab，命令投给当前活动终端（与 openWith 的语义一致）。
+  terminalStore.openWith('omp config list', `welcome:${settings.activeWorkspace}`, settings.activeWorkspace)
   void router.push('/workbench')
 }
 </script>

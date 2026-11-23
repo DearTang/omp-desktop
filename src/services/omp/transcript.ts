@@ -8,6 +8,9 @@
 import type {
   OmpAskOption,
   OmpAskQuestion,
+  OmpFormField,
+  OmpFormOption,
+  OmpFormSection,
   OmpGoal,
   OmpGoalState,
   OmpGoalStatus,
@@ -1070,7 +1073,219 @@ function applyEditorText(state: TranscriptState, frame: RawFrame): void {
 }
 /* ---------- extension_ui_request ---------- */
 
-const UI_KINDS = ['select', 'confirm', 'input', 'editor', 'notify', 'open_url', 'ask'] as const
+const UI_KINDS = ['select', 'confirm', 'input', 'editor', 'notify', 'open_url', 'ask', 'form'] as const
+
+/* ---------- form（omp 19.1.0+ 的 ask 工具载荷） ----------
+ *
+ * 帧形态（dist/cli.js 的 Rpl，协议 schema FormUiRequest）：
+ * `{ type:'extension_ui_request', id, method:'form', html, timeout? }`，
+ * 没有 title/message/options——全部语义都在模型写的 `<form>` 里。宿主应答
+ * `extension_ui_response { id, data }`，data 以控件 name 为键。
+ *
+ * 解析对齐 omp 侧 uH/Zts 的语义（choice/text 两类、checked 即推荐答案、
+ * hidden 不上屏但 omp 会用默认值兜），但刻意不做完整复刻：omp 的表单模型
+ * 还带 sections/tables/images，宿主只渲染控件与文字说明，其余忽略。
+ */
+
+/** 解析容忍的表单上限：omp 侧 64MiB 帧上限，但渲染侧几十 KB 已是极限 */
+const FORM_HTML_MAX = 512 * 1024
+
+/** label/legend 文本压平成一行 */
+function flattenLabel(el: Element): string {
+  return (el.textContent ?? '').replace(/\s+/g, ' ').trim()
+}
+
+/** name 兜底展示名：branch_on_open → branch on open（omp #w 同款） */
+function fallbackLabel(name: string): string {
+  return name.replace(/[_-]+/g, ' ').trim()
+}
+
+/** input[type] 里不构成表单控件的白名单（对齐 omp 的 Q5c 忽略表） */
+const NON_FIELD_INPUT_TYPES: Record<string, true> = {
+  button: true,
+  submit: true,
+  reset: true,
+  image: true,
+  file: true,
+  color: true,
+  date: true,
+  time: true,
+  'datetime-local': true,
+  month: true,
+  week: true,
+  password: true,
+}
+
+/**
+ * 解析一段 `<form>` HTML 为分区字段模型。
+ *
+ * 规则（宽容优先——模型生成的 HTML 不可控，任何畸形都只丢该控件，不抛）：
+ * - 控件 = input（radio/checkbox/text/number…）/ select / textarea；无 name 的丢弃
+ * - 同名 radio/checkbox 合并为一个 choice 字段（与 omp 的同组合并一致）
+ * - 控件的展示名取「包住它的 label 文字」；label 缺失用 name 兜底
+ * - fieldset legend 作为分区标题；顶层控件归入无标题分区
+ * - checked/selected/value 即模型的推荐答案（提交前的初值）
+ * - DOMParser 不可用（非渲染环境）时返回空分区，调用方按降级处理
+ */
+export function parseFormHtml(html: string): OmpFormSection[] {
+  if (!html.trim() || html.length > FORM_HTML_MAX || typeof DOMParser === 'undefined') return []
+  let doc: Document
+  try {
+    doc = new DOMParser().parseFromString(html, 'text/html')
+  } catch {
+    return []
+  }
+  const root = doc.querySelector('form') ?? doc.body
+  if (!root) return []
+
+  const sections: OmpFormSection[] = []
+  const fieldsByName = new Map<string, OmpFormField>()
+  let current: OmpFormSection = { title: '', fields: [] }
+  const openSection = (title: string): void => {
+    if (current.fields.length === 0 && !current.title) {
+      current.title = title
+      return
+    }
+    current = { title, fields: [] }
+    sections.push(current)
+  }
+  sections.push(current)
+
+  /** 找控件的正主 label：祖先链上最近的 <label>（含 input 的文字） */
+  const labelOf = (el: Element): string => {
+    for (let node = el.parentElement; node && node !== root.parentElement; node = node.parentElement) {
+      if (node.localName === 'label') {
+        // textContent 只取文本节点：内嵌 input 的 value 属性不会混进 label 文字
+        return flattenLabel(node)
+      }
+      if (node.localName === 'fieldset' || node.localName === 'form') break
+    }
+    return ''
+  }
+
+  const registerField = (field: OmpFormField): void => {
+    const existing = fieldsByName.get(field.name)
+    // 同名 radio/checkbox：并入既有 choice（html 的同组写法是多个同 name 的 input）
+    if (existing && existing.kind === 'choice' && field.kind === 'choice' && existing.multi === field.multi) {
+      existing.options.push(...field.options)
+      existing.required ||= field.required
+      if (!existing.label) existing.label = field.label
+      return
+    }
+    fieldsByName.set(field.name, field)
+    current.fields.push(field)
+  }
+
+  const controlOf = (el: Element): OmpFormField | null => {
+    const name = el.getAttribute('name') ?? ''
+    const required = el.hasAttribute('required')
+    const label = labelOf(el)
+    const local = el.localName
+    if (local === 'select') {
+      const options: OmpFormOption[] = []
+      let anyChecked = false
+      for (const option of Array.from(el.querySelectorAll('option'))) {
+        const text = flattenLabel(option)
+        const value = option.getAttribute('value') ?? text
+        const checked = option.hasAttribute('selected')
+        anyChecked ||= checked
+        options.push({ label: text, value, checked, disabled: option.hasAttribute('disabled') })
+      }
+      // 单选 select 未标 selected：omp 侧会选中第一个非 disabled 项，同样预选
+      const multi = el.hasAttribute('multiple')
+      if (!multi && !anyChecked) {
+        const first = options.find((option) => !option.disabled)
+        if (first) first.checked = true
+      }
+      return {
+        name,
+        label: label || fallbackLabel(name),
+        kind: 'choice',
+        multi,
+        multiline: false,
+        numeric: false,
+        options,
+        value: '',
+        placeholder: el.getAttribute('placeholder') ?? '',
+        required,
+      }
+    }
+    if (local === 'textarea') {
+      return {
+        name,
+        label: label || fallbackLabel(name),
+        kind: 'text',
+        multi: false,
+        multiline: true,
+        numeric: false,
+        options: [],
+        value: (el.textContent ?? '').replace(/^\r?\n/, ''),
+        placeholder: el.getAttribute('placeholder') ?? '',
+        required,
+      }
+    }
+    // input
+    const type = (el.getAttribute('type') ?? 'text').toLowerCase()
+    if (NON_FIELD_INPUT_TYPES[type] || type === 'hidden') return null
+    const value = el.getAttribute('value') ?? ''
+    if (type === 'radio' || type === 'checkbox') {
+      return {
+        name,
+        label: label || fallbackLabel(name),
+        kind: 'choice',
+        multi: type === 'checkbox',
+        multiline: false,
+        numeric: false,
+        options: [
+          {
+            label: label || value || fallbackLabel(name),
+            value: value || 'on',
+            checked: el.hasAttribute('checked'),
+            disabled: el.hasAttribute('disabled'),
+          },
+        ],
+        value: '',
+        placeholder: '',
+        required,
+      }
+    }
+    return {
+      name,
+      label: label || fallbackLabel(name),
+      kind: 'text',
+      multi: false,
+      multiline: false,
+      numeric: type === 'number' || type === 'range',
+      options: [],
+      value,
+      placeholder: el.getAttribute('placeholder') ?? '',
+      required,
+    }
+  }
+
+  // 深度优先遍历：fieldset 开新分区（legend 是标题），控件按出现顺序入当前分区
+  const walk = (parent: Element): void => {
+    for (const el of Array.from(parent.children)) {
+      const local = el.localName
+      if (local === 'fieldset') {
+        const legend = el.querySelector('legend')
+        openSection(legend ? flattenLabel(legend) : '')
+        walk(el)
+        // fieldset 可以嵌套：回到外层时续开一个空标题分区接住后续控件
+        openSection('')
+        continue
+      }
+      if (local === 'input' || local === 'select' || local === 'textarea') {
+        const field = controlOf(el)
+        if (field && field.name) registerField(field)
+        continue
+      }
+      walk(el)
+    }
+  }
+  walk(root)
+  return sections.filter((section) => section.fields.length > 0)
+}
 
 /** ask 请求的问题清单解析（questions[].options[].label 是应答身份，必须原样保留） */
 function parseAskQuestions(raw: unknown): OmpAskQuestion[] {
@@ -1165,7 +1380,9 @@ function parseUiRequest(record: RawFrame): OmpUiRequest {
     url: str(record, 'url', 'link') || undefined,
     // 掩码请求（ctx.ui.input({ secret: true })）：只在 input 上有意义，其它类型忽略
     secret: kind === 'input' && bool(record, 'secret') === true ? true : undefined,
-    // ask 的问题清单：仅 ask 请求携带；其它类型保持 undefined（UI 据此分支）
+    // form 的原始 HTML 与解析结果：仅 form 请求携带（omp 19.1.0+ 的 ask 工具）
+    formHtml: kind === 'form' ? str(record, 'html') || undefined : undefined,
+    form: kind === 'form' ? { sections: parseFormHtml(str(record, 'html')) } : undefined,
     questions: kind === 'ask' ? parseAskQuestions(field(record, 'questions')) : undefined,
     requestedAt: Date.now(),
   }

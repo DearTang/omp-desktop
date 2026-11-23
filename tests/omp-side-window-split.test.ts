@@ -218,8 +218,9 @@ describe('审计回归', () => {
     expect(block).toMatch(/window\.removeEventListener\('blur', onUp\)/)
   })
 
-  it('Git 面板关闭时清掉 preselect（否则工具栏入口会重放上次定位）', () => {
-    expect(WORKBENCH).toMatch(/watch\(gitOpen, \(open\) => \{\s*\n\s*if \(!open\) gitPreselectPath\.value = ''/)
+  it('离开 Git tab 时清掉 preselect（否则工具栏入口会重放上次定位）', () => {
+    // 语义从「关弹窗」迁到「离开 git tab」：sideTab 从 git 切走即清
+    expect(WORKBENCH).toMatch(/watch\(\s*\(\) => sessionUi\.value\.sideTab,\s*\n\s*\(tab, prev\) => \{\s*\n\s*if \(prev === 'git' && tab !== 'git'\) gitPreselectPath\.value = ''/)
   })
 
   it('TaskHudPanel 的 history-busy 绑定在位（丢了会让面板在历史重载时闪退）', () => {

@@ -38,11 +38,11 @@ function mountPanel(agents: AgentRun[] = [], runs: TerminalRun[] = [], detached:
 }
 
 describe('右侧详情窗口', () => {
-  it('三个 tab 都在（侧问已改为独立对话框），初始都不选中', () => {
+  it('四个 tab 都在（侧问已改为独立对话框，Git 由弹窗迁入副窗口），初始都不选中', () => {
     const wrapper = mountPanel()
     const tabs = wrapper.findAll('.side-tab')
-    expect(tabs).toHaveLength(3)
-    expect(tabs.map((tab) => tab.text())).toEqual(['子智能体目录', '终端输出', '项目文件'])
+    expect(tabs).toHaveLength(4)
+    expect(tabs.map((tab) => tab.text())).toEqual(['子智能体目录', '终端输出', '项目文件', 'Git'])
     expect(wrapper.find('.side-tab.is-active').exists()).toBe(false)
     // 侧问不在这里：它是往会话发消息的写操作，已改为居中对话框
     expect(wrapper.text()).not.toContain('侧问')

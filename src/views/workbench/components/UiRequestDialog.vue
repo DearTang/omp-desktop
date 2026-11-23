@@ -16,7 +16,8 @@ import {
   ASK_TIMEOUT_MINUTES_MIN,
   useOmpSettingsStore,
 } from '@/stores/modules/omp-settings'
-import type { OmpAskAnswer, OmpUiRequest } from '@/api/omp/types'
+import { formChoiceValue } from '@/config/ompPrompts'
+import type { OmpAskAnswer, OmpFormField, OmpFormSection, OmpUiRequest } from '@/api/omp/types'
 import type { TranscriptHost } from '@/services/omp/session-contract'
 
 // 只依赖宿主契约（state + respondUi）而不是 OmpSession 类：远程控制 Web 端的会话
@@ -213,7 +214,7 @@ const dialogTitle = computed(() => {
   if (approval.value.tool) return t('omp.approvalTitle', { tool: approval.value.tool })
   // 提问卡片的标题统一为「待用户确认问题」：引擎标题恒为 OMP，用户要的是
   // 「这个框在等我回答」，不是宿主进程名
-  if (request.value?.kind === 'ask') return t('omp.askDialogTitle')
+  if (request.value?.kind === 'ask' || request.value?.kind === 'form') return t('omp.askDialogTitle')
   return request.value?.title || t('omp.uiRequestTitle')
 })
 
@@ -1021,6 +1022,46 @@ function confirmAsk(): void {
   void props.session?.respondUi(current.id, { answers })
 }
 
+/* ---------- form：omp 19.1.0+ 的 ask 工具（单个 HTML 表单） ---------- */
+
+/**
+ * 每字段一份草稿：choice 存选中值（单选一个 / 多选多个），text 存输入值。
+ * 初值 = HTML 里的 checked/selected/value（模型的推荐答案），与 omp 超时
+ * 提交的 defaults 同源（YSp 校验对「缺字段」用默认值兜，这里显式带上等价）。
+ *
+ * **必须在下面那个 `watch(request, …, { immediate: true })` 之前声明**：
+ * 那个 watch 首帧就会调 resetFormDrafts，而 const 在 setup 同步顺序里是
+ * TDZ——放后面首帧直接 `Cannot access 'formDrafts' before initialization`。
+ */
+interface FormDraft {
+  choice: string[]
+  text: string
+}
+
+const formDrafts = ref<Record<string, FormDraft>>({})
+
+function resetFormDrafts(): void {
+  const drafts: Record<string, FormDraft> = {}
+  for (const section of request.value?.form?.sections ?? []) {
+    for (const field of section.fields) {
+      if (field.kind === 'choice') {
+        const preselected = field.options.filter((option) => option.checked && !option.disabled)
+        // checkbox 语义允许默认勾多项；radio 的 HTML 也可能误标多个 checked，
+        // 单选只留第一个（浏览器同款行为）
+        drafts[field.name] = {
+          choice: field.multi
+            ? preselected.map((option) => option.value)
+            : preselected.slice(0, 1).map((option) => option.value),
+          text: '',
+        }
+      } else {
+        drafts[field.name] = { choice: [], text: field.value }
+      }
+    }
+  }
+  formDrafts.value = drafts
+}
+
 // immediate：组件挂载时队列头可能已是 notify/open_url（用户离开工作台期间 omp 发来请求、
 // 或切换任务重挂组件），不立即处理会永不应答并卡死整个 UI 请求队列
 watch(request, (current, previous) => {
@@ -1028,9 +1069,10 @@ watch(request, (current, previous) => {
   if (current.kind === 'input') inputValue.value = ''
   if (current.kind === 'editor') editorValue.value = ''
   if (current.kind === 'ask') resetAskDrafts()
-  // 非 ask 请求（select / confirm / input…）不接超时：停掉上一个 ask 的表，
-  // 否则倒计时会在别的弹窗上继续跑并替用户提交一份早已失效的答案。
-  else stopAskTimer()
+  if (current.kind === 'form') resetFormDrafts()
+  // ask/form 之外不接超时：停掉上一个 ask 的表，否则倒计时会在别的弹窗上
+  // 继续跑并替用户提交一份早已失效的答案。
+  if (current.kind !== 'ask') stopAskTimer()
   // select 换题（多选问卷逐题发帧）才清空自定义文本：同题续帧（勾选后重发）
   // 保留——那是 omp 的轮询协议帧，不是新的一题
   if (current.kind === 'select' && !isSameSelectQuestion(previous, current)) {
@@ -1196,6 +1238,75 @@ function confirmInput() {
 function confirmEditor() {
   const current = queuedRequest.value
   if (current) void props.session?.respondUi(current.id, { value: editorValue.value })
+}
+
+function formDraft(name: string): FormDraft {
+  const existing = formDrafts.value[name]
+  if (existing) return existing
+  const created: FormDraft = { choice: [], text: '' }
+  formDrafts.value = { ...formDrafts.value, [name]: created }
+  return created
+}
+
+function toggleFormChoice(field: OmpFormField, value: string): void {
+  const draft = formDraft(field.name)
+  if (field.multi) {
+    draft.choice = draft.choice.includes(value)
+      ? draft.choice.filter((item) => item !== value)
+      : [...draft.choice, value]
+  } else {
+    // 单选点已选项 = 保持（HTML radio 同款；空答案交给 omp 默认值，不产生歧义）
+    draft.choice = [value]
+  }
+  formDrafts.value = { ...formDrafts.value, [field.name]: draft }
+}
+
+/** 必填项是否都有值：choice 至少一项、text 非空（omp YSp 拒空 required） */
+const formComplete = computed(() => {
+  for (const section of request.value?.form?.sections ?? []) {
+    for (const field of section.fields) {
+      if (!field.required) continue
+      const draft = formDraft(field.name)
+      if (field.kind === 'choice' && draft.choice.length === 0) return false
+      if (field.kind === 'text' && !draft.text.trim()) return false
+    }
+  }
+  return true
+})
+
+/**
+ * 组装 data：number/range 发数字（omp lpl 的 II 强转），choice 单选发字符串、
+ * 多选发字符串数组，其余发字符串。键 = 控件 name（YSp 按名字白名单校验）。
+ */
+function buildFormData(sections: OmpFormSection[]): Record<string, string | number | string[]> {
+  const data: Record<string, string | number | string[]> = {}
+  for (const section of sections) {
+    for (const field of section.fields) {
+      const draft = formDrafts.value[field.name]
+      if (!draft) continue
+      if (field.kind === 'choice') {
+        const value = formChoiceValue(field, draft.choice)
+        if (value !== undefined) data[field.name] = value
+      } else if (field.numeric && draft.text.trim() !== '' && Number.isFinite(Number(draft.text))) {
+        data[field.name] = Number(draft.text)
+      } else {
+        data[field.name] = draft.text
+      }
+    }
+  }
+  return data
+}
+
+/**
+ * 提交表单。respondUi 是尽力而为（omp 对部分方法不回帧），YSp 的拒绝发生在
+ * omp 侧且不会以帧回来——失败路径是请求继续挂着。所以提交后短暂保留弹窗：
+ * omp 收下应答会把请求结掉（队列出清、弹窗关闭）；对同一 id 的二连发只会被
+ * omp 拒（已结），无副作用。
+ */
+function confirmForm(): void {
+  const current = queuedRequest.value
+  if (current?.kind !== 'form') return
+  void props.session?.respondUi(current.id, { data: buildFormData(current.form?.sections ?? []) })
 }
 </script>
 
@@ -1431,7 +1542,68 @@ function confirmEditor() {
         </div>
       </div>
 
-      <div v-else class="ui-request-fallback">{{ t('omp.uiRequestFallback') }}</div>
+      <!-- form：omp 19.1.0+ 的 ask 工具（单个 HTML 表单）。分区标题 + 逐字段
+           渲染，choice 复用选项卡片（radio/checkbox 语义），text 走输入框。 -->
+      <div v-else-if="request.kind === 'form'" class="ui-request-form">
+        <template v-if="request.form?.sections?.length">
+          <div v-for="section in request.form.sections" :key="section.title || section.fields[0]?.name" class="form-section">
+            <p v-if="section.title" class="form-section-title">{{ section.title }}</p>
+            <div v-for="field in section.fields" :key="field.name" class="form-field">
+              <div class="form-field-head">
+                <span class="form-field-label">{{ field.label }}</span>
+                <span v-if="field.multi" class="form-field-badge">{{ t('omp.formMultiHint') }}</span>
+                <span v-if="field.required" class="form-field-badge form-field-badge--required">
+                  {{ t('omp.formRequiredHint') }}
+                </span>
+              </div>
+              <!-- choice：选项卡片（单选点击即选中，多选点击切换勾选） -->
+              <div v-if="field.kind === 'choice'" class="ui-request-options ui-request-options--cards">
+                <button
+                  v-for="option in field.options"
+                  :key="option.value"
+                  type="button"
+                  class="ui-request-card"
+                  :class="{ 'is-active': formDraft(field.name).choice.includes(option.value) }"
+                  :disabled="option.disabled"
+                  :aria-checked="formDraft(field.name).choice.includes(option.value)"
+                  :role="field.multi ? 'checkbox' : 'radio'"
+                  @click="toggleFormChoice(field, option.value)"
+                >
+                  <span
+                    class="option-radio"
+                    :class="{ 'is-on': formDraft(field.name).choice.includes(option.value) }"
+                    :data-marker="field.multi ? 'checkbox' : 'radio'"
+                    aria-hidden="true"
+                  />
+                  <span class="option-copy">
+                    <span class="option-label">{{ option.label }}</span>
+                    <span v-if="option.checked" class="ask-recommended">{{ t('omp.askRecommended') }}</span>
+                  </span>
+                </button>
+              </div>
+              <!-- text：单行输入 / 多行 textarea -->
+              <MyTextArea
+                v-else-if="field.multiline"
+                :model-value="formDraft(field.name).text"
+                :rows="4"
+                :placeholder="field.placeholder"
+                @update:model-value="(value: string) => { formDraft(field.name).text = value }"
+              />
+              <MyInput
+                v-else
+                :model-value="formDraft(field.name).text"
+                clearable
+                :placeholder="field.placeholder"
+                @update:model-value="(value: string) => { formDraft(field.name).text = value }"
+              />
+            </div>
+          </div>
+        </template>
+        <!-- 解析失败（DOMParser 缺席 / html 超限 / 无控件）：明确告知只能关闭，
+             比「交互请求（仅支持关闭）」的泛化文案多点定位信息 -->
+        <p v-else class="ui-request-message">{{ t('omp.formParseFailed') }}</p>
+      </div>
+
     </template>
 
     <template #footer>
@@ -1490,6 +1662,21 @@ function confirmEditor() {
           {{ t('common.confirm') }}
         </MyButton>
       </template>
+      <template v-else-if="request && request.kind === 'form' && request.form?.sections?.length">
+        <div class="ui-request-footer">
+          <div class="ui-request-keys">
+            <span><kbd>Esc</kbd> {{ t('omp.approvalKeysCancel') }}</span>
+          </div>
+          <div class="ui-request-actions">
+            <MyButton @click="cancel">{{ t('common.cancel') }}</MyButton>
+            <!-- 必填未齐时禁用：omp 对空 required 是整份拒绝（fH 的
+                 "Required"/"Select at least one"），点了也白点 -->
+            <MyButton variant="primary" :disabled="!formComplete" @click="confirmForm">
+              {{ t('common.confirm') }}
+            </MyButton>
+          </div>
+        </div>
+      </template>
       <template v-else>
         <MyButton @click="cancel">{{ t('common.close') }}</MyButton>
       </template>
@@ -1504,6 +1691,60 @@ function confirmEditor() {
   color: var(--text-primary);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+/* ---------- form：omp 19.1.0+ 的 ask 工具表单 ---------- */
+
+.ui-request-form {
+  display: flex;
+  flex-direction: column;
+  gap: $space-4;
+  max-height: min(56vh, 560px);
+  overflow: auto;
+  padding-right: $space-1;
+}
+
+.form-section {
+  display: flex;
+  flex-direction: column;
+  gap: $space-3;
+}
+
+.form-section-title {
+  margin: 0;
+  font-size: $fs-sm;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.form-field {
+  display: flex;
+  flex-direction: column;
+  gap: $space-2;
+}
+
+.form-field-head {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+}
+
+.form-field-label {
+  font-size: $fs-sm;
+  color: var(--text-primary);
+}
+
+.form-field-badge {
+  padding: 1px $space-2;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-full;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+
+  &--required {
+    color: var(--warning);
+    border-color: color-mix(in oklab, var(--warning) 40%, transparent);
+  }
 }
 
 /* ---------- select：审核选项卡片 ---------- */

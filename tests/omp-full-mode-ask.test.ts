@@ -143,3 +143,103 @@ describe('完全访问档自动应答 ask', () => {
     expect(calls.some((call) => call.type === 'extension_ui_response')).toBe(false)
   })
 })
+
+describe('完全访问档自动应答 form（omp 19.1.0+ 的 ask 工具）', () => {
+  /** form 帧：两个 fieldset，radio 预选 worktree、checkbox 预选 a */
+  function formFrame(): RawFrame {
+    return {
+      type: 'extension_ui_request',
+      id: 'ui-form-full',
+      method: 'form',
+      html: '<form>'
+        + '<fieldset><legend>语义</legend>'
+        + '<label><input type="radio" name="branchOnOpen" value="worktree" checked> worktree</label>'
+        + '<label><input type="radio" name="branchOnOpen" value="checkout"> checkout</label>'
+        + '</fieldset>'
+        + '<fieldset><legend>能力</legend>'
+        + '<label><input type="checkbox" name="tags" value="a" checked> A</label>'
+        + '<label><input type="checkbox" name="tags" value="b"> B</label>'
+        + '<input type="text" name="note" value="默认说明">'
+        + '</fieldset>'
+        + '</form>',
+    }
+  }
+
+  it('full 档：form 帧不入队，按字段初值回 data', async () => {
+    setActivePinia(createPinia())
+    const session = new OmpSession('tab-full-form')
+    session.chatMode = 'full'
+    const calls = feed(session)
+
+    dispatch(session, formFrame())
+    await Promise.resolve()
+
+    expect(session.state.uiRequests, 'form 帧不得入队').toHaveLength(0)
+    const answer = calls.find((call) => call.type === 'extension_ui_response')
+    expect(answer).toBeDefined()
+    expect(answer?.payload.id).toBe('ui-form-full')
+    const data = answer?.payload.data as Record<string, unknown>
+    // checked/selected/value 即模型的推荐答案，原样提交
+    expect(data.branchOnOpen).toBe('worktree')
+    expect(data.tags).toEqual(['a'])
+    expect(data.note).toBe('默认说明')
+  })
+
+  it('非 full 档：form 帧照常入队，等用户作答', async () => {
+    setActivePinia(createPinia())
+    const session = new OmpSession('tab-edit-form')
+    session.chatMode = 'edit'
+    const calls = feed(session)
+
+    dispatch(session, formFrame())
+    await Promise.resolve()
+
+    expect(session.state.uiRequests).toHaveLength(1)
+    expect(session.state.uiRequests[0].kind).toBe('form')
+    expect(calls.some((call) => call.type === 'extension_ui_response')).toBe(false)
+  })
+
+  it('必填字段没有初值时降级弹窗（空 required 会被 omp 整份拒绝）', async () => {
+    setActivePinia(createPinia())
+    const session = new OmpSession('tab-full-form-required')
+    session.chatMode = 'full'
+    const calls = feed(session)
+
+    dispatch(session, {
+      type: 'extension_ui_request',
+      id: 'ui-form-req',
+      method: 'form',
+      html: '<form><input type="text" name="why" required placeholder="必须填"></form>',
+    })
+    await Promise.resolve()
+
+    expect(session.state.uiRequests, '不可自动作答就留给用户').toHaveLength(1)
+    expect(session.state.uiRequests[0].kind).toBe('form')
+    expect(calls.some((call) => call.type === 'extension_ui_response')).toBe(false)
+  })
+
+  it('提交形态对齐 omp 校验：单个 checkbox 发字符串，未选中的单选不带键', async () => {
+    setActivePinia(createPinia())
+    const session = new OmpSession('tab-full-form-shape')
+    session.chatMode = 'full'
+    const calls = feed(session)
+
+    // omp 只对「多选且选项数 > 1」收数组，空串会被当成未知选项：
+    // 单个 checkbox 发数组、未选中的单选发空串，都会让整份应答被拒
+    dispatch(session, {
+      type: 'extension_ui_request',
+      id: 'ui-form-shape',
+      method: 'form',
+      html: '<form>'
+        + '<label><input type="checkbox" name="agree" value="yes" checked> 同意</label>'
+        + '<label><input type="radio" name="env" value="dev"> dev</label>'
+        + '<label><input type="radio" name="env" value="prod"> prod</label>'
+        + '</form>',
+    })
+    await Promise.resolve()
+
+    const data = calls.find((call) => call.type === 'extension_ui_response')?.payload.data as Record<string, unknown>
+    expect(data.agree, '单个 checkbox 是字符串，不是数组').toBe('yes')
+    expect('env' in data, '未选中的单选不带键（缺键 = omp 默认值）').toBe(false)
+  })
+})

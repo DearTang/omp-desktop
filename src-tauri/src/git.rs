@@ -1709,11 +1709,24 @@ pub struct SessionWorktreeCreated {
     pub base_commit: String,
 }
 
-fn git_worktree_create_impl(cwd: Option<String>) -> Result<SessionWorktreeCreated, String> {
+fn git_worktree_create_impl(
+    cwd: Option<String>,
+    new_branch: Option<String>,
+    checkout_branch: Option<String>,
+) -> Result<SessionWorktreeCreated, String> {
+    // 三种形态：默认时间戳新分支（对齐 omp /wt）/ 指定新分支名（-b 新建并检出）/
+    // 检出已有分支（会话直接跑在该分支上）。显式名走 check_ref_name：顺带挡掉
+    // '-' 开头的注入形态（被 git 当选项），空白即报错而不是静默换成时间戳分支。
+    if new_branch.is_some() && checkout_branch.is_some() {
+        return Err("new_branch 与 checkout_branch 只能二选一".to_string());
+    }
+    let checkout_existing = checkout_branch.is_some();
+    let branch = match new_branch.or(checkout_branch) {
+        Some(name) => check_ref_name(&name, "分支名")?,
+        None => session_worktree_branch_name(chrono::Local::now()),
+    };
     let workspace = project_root(cwd.as_deref())?;
     let repo = locate_repo(&workspace)?;
-    let branch = session_worktree_branch_name(chrono::Local::now());
-    check_ref_name(&branch, "分支名")?;
 
     // rev-parse HEAD 在空仓库里 exit 128。错误原因可能有多种（git 未安装、超时、
     // .git 损坏、索引锁……），不能全吞成「没有提交」——那会把用户引去 commit 而不是
@@ -1741,9 +1754,14 @@ fn git_worktree_create_impl(cwd: Option<String>) -> Result<SessionWorktreeCreate
     }
     std::fs::create_dir_all(&base).map_err(|e| format!("创建 worktree 基目录失败：{e}"))?;
 
-    // worktree add 在源仓库上执行：-b 新建分支，路径与分支名都已本地校验
+    // worktree add 在源仓库上执行：检出已有分支（不加 -b，会话直接跑在该分支上）；
+    // 新建分支（含默认 wt/<时间戳>）走 -b。两种形态的分支名都已本地校验
     let path_str = worktree_path.to_string_lossy().to_string();
-    let args = args_of(&["worktree", "add", "-b", &branch, &path_str]);
+    let args = if checkout_existing {
+        args_of(&["worktree", "add", &path_str, &branch])
+    } else {
+        args_of(&["worktree", "add", "-b", &branch, &path_str])
+    };
     let result = run_git_mutation(&args, &repo.root, WRITE_TIMEOUT)?;
     if !result.ok {
         return Err(format!("git worktree add 失败：{}", result.output));
@@ -1756,10 +1774,16 @@ fn git_worktree_create_impl(cwd: Option<String>) -> Result<SessionWorktreeCreate
     })
 }
 
-/// 为当前项目创建会话级 worktree（对齐 omp /wt：新分支 + 独立目录，原检出不动）。
+/// 为当前项目创建会话级 worktree：默认 wt/<时间戳> 新分支（对齐 omp /wt）；
+/// new_branch = 指定新分支名，checkout_branch = 检出已有分支（二选一）。
+/// 「新建会话选分支」的落地形态，原检出目录一律不动。
 #[tauri::command]
-pub async fn git_worktree_create(cwd: Option<String>) -> Result<SessionWorktreeCreated, String> {
-    tauri::async_runtime::spawn_blocking(move || git_worktree_create_impl(cwd))
+pub async fn git_worktree_create(
+    cwd: Option<String>,
+    new_branch: Option<String>,
+    checkout_branch: Option<String>,
+) -> Result<SessionWorktreeCreated, String> {
+    tauri::async_runtime::spawn_blocking(move || git_worktree_create_impl(cwd, new_branch, checkout_branch))
         .await
         .map_err(|e| format!("git worktree 创建任务异常：{e}"))?
 }
@@ -1869,6 +1893,21 @@ mod tests {
         // 非 Windows（或 USERPROFILE 缺失）回退 HOME
         let from_home = worktree_base_in(None, Some("/home/tester".into())).expect("回退 HOME 应成功");
         assert_eq!(from_home, PathBuf::from("/home/tester").join(".omp").join("wt"));
+    }
+
+    #[test]
+    fn worktree_create_rejects_bad_explicit_branch_names() {
+        // 显式传入的分支名原样负责：空白 / '-' 开头 / 二选一冲突都在碰仓库之前报错。
+        // 此前空白名被静默换成 wt/<时间戳>：想新建却得到一个没听过的分支名。
+        let err = |new_branch: Option<&str>, checkout_branch: Option<&str>| {
+            git_worktree_create_impl(None, new_branch.map(str::to_string), checkout_branch.map(str::to_string))
+                .err()
+                .unwrap_or_default()
+        };
+        assert!(err(Some("  "), None).contains("不能为空"));
+        assert!(err(None, Some("  ")).contains("不能为空"));
+        assert!(err(Some("-x"), None).contains("- 开头"));
+        assert!(err(Some("a"), Some("b")).contains("二选一"));
     }
 
     #[test]

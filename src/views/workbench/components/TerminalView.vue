@@ -3,6 +3,10 @@
  * 单个本地终端面板：xterm.js 渲染 + Rust 侧 portable-pty 的真 PTY。
  * 输入/输出/尺寸变更均按 tabId 路由；组件卸载时关闭 PTY。
  * 由工作台底部 TerminalDock 挂载（独立终端页已移除）。
+ *
+ * 多终端（v1.xx 起）：Dock 常挂 + v-show 切换，非活动 tab 的 TerminalView 不卸载
+ * （PTY 与 xterm 缓冲全保留），因此 props.tabId 在组件生命周期内稳定，
+ * 可以作为 store 账本的键；PTY id 另加实例序号（见 ptyId）保证唯一。
  */
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { listenChannel } from '@/api/omp/bridge'
@@ -14,7 +18,15 @@ import { terminalAppearanceOptions, watchTerminalAppearance } from '@/composable
 import type { Terminal } from '@xterm/xterm'
 import type { FitAddon } from '@xterm/addon-fit'
 
-const props = defineProps<{ tabId: string; cwd: string; active: boolean; autoRun?: string; autoRunToken?: number }>()
+const props = defineProps<{
+  tabId: string
+  cwd: string
+  /** 归属键（taskId / welcome:cwd）：PTY 账本按它归组，重挂载时找回自己的位置 */
+  ownerKey: string
+  active: boolean
+  autoRun?: string
+  autoRunToken?: number
+}>()
 
 const settings = useOmpSettingsStore()
 const terminalStore = useOmpTerminalStore()
@@ -28,11 +40,13 @@ let ptySeq = 0
 /**
  * 真正发给后端的 PTY id。
  *
- * 不能直接用 ptyId：它是 `${sessionKey}:${cwd}`，而「刷新页面」不递增
- * sessionKey —— 重挂载后的新实例会拿到与旧实例一模一样的 tabId。旧实例卸载时
+ * 不能直接用 ptyId：它是 `${ownerKey}#${seq}`，而「刷新页面」不递增
+ * seq —— 重挂载后的新实例会拿到与旧实例一模一样的 tabId。旧实例卸载时
  * 发的 stopPty 是异步的，后端看门狗稍后才补一条 pty-exit，这条事件会打到新实例
  * 上，把它的运行态清掉（顶栏绿点熄灭，终端也不再接收输入）。加实例序号后，
  * 旧实例的退出事件永远匹配不上新实例。
+ *
+ * store 账本的键是 props.tabId（稳定），不是这里的 ptyId。
  */
 const ptyId: string = `${props.tabId}#${(ptySeq += 1)}`
 
@@ -94,7 +108,7 @@ function teardown(): void {
   running = false
   // 组件内的 running 只是给 resizePty/stopPty 兜底的局部量，外部看不见；
   // 顶栏终端按钮的运行态走 store，这里同步销账，否则卸载后按钮会一直亮着「运行中」
-  terminalStore.markExited(ptyId)
+  terminalStore.markExited(props.tabId)
   terminal?.dispose()
   terminal = null
 }
@@ -148,7 +162,7 @@ onMounted(async () => {
     if (payload.tabId !== ptyId) return
     exitSeen = true
     running = false
-    terminalStore.markExited(ptyId)
+    terminalStore.markExited(props.tabId)
     exitNote.value = '\r\n\x1b[2m[进程已退出]\x1b[0m\r\n'
     terminal?.write(exitNote.value)
   })
@@ -175,7 +189,7 @@ onMounted(async () => {
     // 进程可能已经退出了（见 exitSeen）：再登记就是一颗永远灭不掉的假绿点
     if (exitSeen) return
     running = true
-    terminalStore.markRunning(ptyId)
+    terminalStore.markRunning(props.tabId, props.cwd, props.ownerKey)
     terminal.focus()
     scheduleAutoRun()
   } catch (error) {
@@ -206,8 +220,8 @@ watch(
 
 // auto-run 可能在 PTY 起来之后才送达（面板已开着时设置页写入引导命令，
 // 投递条件：token 变（父级每次取到命令都自增，所以重复的同一串命令也能再次投递）
-// 或 autoRun 从空变成有值。terminalKey 变化（切项目 / sessionKey 自增）会让本组件
-// 重新挂载，此时靠 prop 变化投递）。
+// 或 autoRun 从空变成有值。Dock 常挂后 TerminalView 不再因切 tab 重挂，
+// 这条 watch 主要兜「面板开着时命令后到」一种情形）。
 watch(
   [() => props.autoRunToken, () => props.autoRun],
   ([token, command], [prevToken]) => {

@@ -29,9 +29,17 @@
  */
 import { computed, ref, watch } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyIcon, MyTree } from '@/components/MyUI'
+import { MyDropdown, MyIcon, MyTree, promptDialog, toast } from '@/components/MyUI'
+import type { MyDropdownItem } from '@/components/MyUI'
 import { listProjectDir, type ProjectDirEntry } from '@/services/omp/file-tree'
+import { gitBranches, gitCreateBranch, gitSwitchBranch } from '@/api/omp/commands'
+import type { GitBranchEntry } from '@/api/omp/types'
+import {
+  GIT_WORKSPACE_CHANGED_EVENT,
+  type WorkspaceChange,
+} from '@/services/omp/git-workspace'
 import { useTreeDrag } from './use-text-drag'
+import { useWorkspaceGitStatus } from './use-git-status'
 
 const props = defineProps<{
   /** 当前会话的工作区（文件树的根）；缺省时整棵树不渲染 */
@@ -214,10 +222,192 @@ function onTreeKeydown(event: KeyboardEvent): void {
     return
   }
   if (event.key === 'Escape') activePath.value = ''
-}</script>
+}
+/* ---------- git 状态：节点标记 / 分支条 ---------- */
 
+/**
+ * workspace 视角的 git 快照：20s 轮询 + 写操作事件即时刷新（GitPanel 与
+ * 本组件切分支成功后广播 GIT_WORKSPACE_CHANGED_EVENT，不用等下一个周期）。
+ */
+const { status: gitStatus } = useWorkspaceGitStatus(() => props.cwd)
+
+const KIND_LABEL_KEY: Record<WorkspaceChange['kind'], string> = {
+  modified: 'omp.gitKindModified',
+  added: 'omp.gitKindAdded',
+  deleted: 'omp.gitKindDeleted',
+  renamed: 'omp.gitKindRenamed',
+}
+
+const SECTION_LABEL_KEY: Record<WorkspaceChange['section'], string> = {
+  staged: 'omp.gitSectionStaged',
+  unstaged: 'omp.gitSectionUnstaged',
+  untracked: 'omp.gitSectionUntracked',
+  conflicted: 'omp.gitSectionConflicted',
+  branch: 'omp.gitSectionBranch',
+}
+
+/** 节点 git 标记（字母 / 色 / title 一次算齐；色 + 字母双通道，不只靠色） */
+function gitMarkOf(path: string): { cls: string; letter: string; title: string } | null {
+  const change = gitStatus.value?.changes.get(path)
+  if (!change) return null
+  return {
+    cls: `is-${change.kind}`,
+    letter: change.kind.charAt(0).toUpperCase(),
+    title: `${t(KIND_LABEL_KEY[change.kind])} · ${t(SECTION_LABEL_KEY[change.section])}`,
+  }
+}
+
+/** 目录的递归变更文件数（角标）；非目录 / 无变更为 0 */
+function dirCountOf(path: string): number {
+  return gitStatus.value?.dirCounts.get(path) ?? 0
+}
+
+/**
+ * 分支换了整树重建：同一路径下的内容已属于另一条线，展开态与已加载层全部
+ * 作废。用递增 epoch 而不是把分支名拼进 :key——status 异步就绪时分支名从
+ * 空变有值，拼 key 会让首次挂载白闪一次重建（多拉一次根层）。
+ */
+const treeEpoch = ref(0)
+watch(
+  () => gitStatus.value?.branch,
+  (next, prev) => {
+    if (next && prev && next !== prev) {
+      treeEpoch.value += 1
+      nodes.value = []
+      activePath.value = ''
+    }
+  },
+)
+
+const branches = ref<GitBranchEntry[]>([])
+const branchBusy = ref(false)
+
+const branchLabel = computed(() => gitStatus.value?.branch ?? t('omp.gitDetached'))
+
+const branchTitle = computed(() =>
+  gitStatus.value?.operation
+    ? t('omp.gitSwitchBlocked', { name: gitStatus.value.operation })
+    : t('omp.fileTreeBranchTitle'),
+)
+
+const branchItems = computed<MyDropdownItem[]>(() => [
+  ...branches.value.map((branch) => ({
+    command: `switch:${branch.name}`,
+    label: branch.name,
+    selected: branch.isCurrent,
+    disabled: branchBusy.value,
+  })),
+  { command: 'new', label: t('omp.fileTreeNewBranch'), divided: true, disabled: branchBusy.value },
+])
+
+async function onBranchMenuToggle(visible: boolean): Promise<void> {
+  // 打开时才拉：分支列表变化频率低，常驻拉取白费一次 git 进程
+  if (visible) await loadBranches()
+}
+
+async function loadBranches(): Promise<void> {
+  if (!props.cwd) return
+  try {
+    branches.value = await gitBranches(props.cwd)
+  } catch {
+    // 拉不到只是下拉里少几个可选项，不打断浏览；真切换时 git 自己会报错
+    branches.value = []
+  }
+}
+
+async function onBranchCommand(item: MyDropdownItem): Promise<void> {
+  const command = String(item.command ?? '')
+  if (command === 'new') {
+    await createBranchFromTree()
+    return
+  }
+  if (command.startsWith('switch:')) await switchBranchTo(command.slice('switch:'.length))
+}
+
+function reportSwitch(result: { ok: boolean; output: string; exitCode: number | null }): boolean {
+  if (result.ok) return true
+  toast(t('omp.gitActionFailed', { reason: result.output || `exit ${result.exitCode ?? '?'}` }), {
+    type: 'error',
+  })
+  return false
+}
+
+async function switchBranchTo(name: string): Promise<void> {
+  if (branchBusy.value) return
+  // merge/rebase 进行中切分支只会留下更烂的状态，直接拦下（与 GitPanel 同判据）
+  if (gitStatus.value?.operation) {
+    toast(t('omp.gitSwitchBlocked', { name: gitStatus.value.operation }), { type: 'error' })
+    return
+  }
+  branchBusy.value = true
+  try {
+    const result = await gitSwitchBranch(props.cwd, name)
+    if (!reportSwitch(result)) return
+    toast(t('omp.gitBranchSwitched', { name }))
+    // 广播给本组件与 GitPanel 的状态源：标记与分支条立即跟随
+    window.dispatchEvent(new Event(GIT_WORKSPACE_CHANGED_EVENT))
+  } catch (cause) {
+    toast(t('omp.gitActionFailed', { reason: messageText(cause) }), { type: 'error' })
+  } finally {
+    branchBusy.value = false
+  }
+}
+
+async function createBranchFromTree(): Promise<void> {
+  if (branchBusy.value) return
+  const name = await promptDialog({
+    title: t('omp.gitCreateBranch'),
+    message: t('omp.gitCreateBranchFrom'),
+    inputPlaceholder: t('omp.gitBranchNamePlaceholder'),
+  })
+  const trimmed = name?.trim()
+  if (!trimmed) return
+  branchBusy.value = true
+  try {
+    // Rust 侧语义即「新建并切换」，成功提示与切换一致
+    const result = await gitCreateBranch(props.cwd, trimmed)
+    if (!reportSwitch(result)) return
+    toast(t('omp.gitBranchSwitched', { name: trimmed }))
+    window.dispatchEvent(new Event(GIT_WORKSPACE_CHANGED_EVENT))
+    await loadBranches()
+  } catch (cause) {
+    toast(t('omp.gitActionFailed', { reason: messageText(cause) }), { type: 'error' })
+  } finally {
+    branchBusy.value = false
+  }
+}
+
+function messageText(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause)
+}
+
+</script>
 <template>
   <div class="file-tree" @keydown="onTreeKeydown">
+    <!-- 分支条：轻量切换 / 新建；完整管理（提交、对比、历史）在 Git 面板 -->
+    <div v-if="gitStatus?.isRepository" class="file-tree-branch">
+      <MyDropdown
+        :items="branchItems"
+        trigger="click"
+        placement="bottom-start"
+        :disabled="!!gitStatus?.operation || branchBusy"
+        @command="onBranchCommand"
+        @visible-change="onBranchMenuToggle"
+      >
+        <button
+          type="button"
+          class="file-tree-branch-btn"
+          :title="branchTitle"
+          :aria-label="`${t('omp.fileTreeBranchTitle')}：${branchLabel}`"
+        >
+          <MyIcon name="Share" class="file-tree-branch-icon" />
+          <span class="file-tree-branch-name">{{ branchLabel }}</span>
+          <span v-if="gitStatus?.ahead" class="file-tree-sync is-ahead">↑{{ gitStatus?.ahead }}</span>
+          <span v-if="gitStatus?.behind" class="file-tree-sync is-behind">↓{{ gitStatus?.behind }}</span>
+          <MyIcon name="ArrowDown" class="file-tree-branch-caret" />
+        </button>
+      </MyDropdown>
+    </div>
     <div class="file-tree-filter">
       <MyIcon name="Search" class="file-tree-filter-icon" />
       <input
@@ -230,7 +420,7 @@ function onTreeKeydown(event: KeyboardEvent): void {
     </div>
     <MyTree
       ref="treeRef"
-      :key="props.cwd"
+      :key="`${props.cwd ?? ''}#${treeEpoch}`"
       class="file-tree-body"
       :data="nodes"
       node-key="path"
@@ -252,7 +442,20 @@ function onTreeKeydown(event: KeyboardEvent): void {
           @dblclick="onNodeDblClick(data)"
         >
           <MyIcon :name="data.isDir ? 'Folder' : 'Document'" class="file-tree-node-icon" />
+          <!-- git 标记：色 + 字母双通道；title 给 kind 与所在段（悬停可辨） -->
+          <span
+            v-if="gitMarkOf(data.path)"
+            class="file-tree-git"
+            :class="gitMarkOf(data.path)?.cls"
+            :title="gitMarkOf(data.path)?.title"
+          >{{ gitMarkOf(data.path)?.letter }}</span>
           <span class="file-tree-node-name">{{ node.label }}</span>
+          <!-- 目录角标：递归变更文件数，一眼看出哪片目录在动 -->
+          <span
+            v-if="data.isDir && dirCountOf(data.path) > 0"
+            class="file-tree-count"
+            :aria-label="t('omp.fileTreeDirChanges', { n: dirCountOf(data.path) })"
+          >{{ dirCountOf(data.path) }}</span>
         </span>
       </template>
     </MyTree>
@@ -401,5 +604,87 @@ function onTreeKeydown(event: KeyboardEvent): void {
   flex-shrink: 0;
   font-size: $fs-xs;
   color: var(--text-tertiary);
+}
+
+/* ---------- 分支条：与过滤框同族玻璃底，自然宽（不撑满），左对齐 ---------- */
+.file-tree-branch {
+  flex-shrink: 0;
+}
+
+.file-tree-branch-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: $space-1;
+  max-width: 100%;
+  min-height: 24px;
+  padding: 2px $space-2;
+  border: 1px solid var(--glass-border);
+  border-radius: $radius-sm;
+  background: var(--glass-bg-float);
+  color: var(--text-secondary);
+  font-size: $fs-xs;
+  cursor: pointer;
+
+  &:hover {
+    color: var(--text-primary);
+    border-color: var(--accent);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+}
+
+.file-tree-branch-icon,
+.file-tree-branch-caret {
+  flex: none;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+}
+
+.file-tree-branch-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 领先/落后远端徽标：与 GitPanel 的 git-sync 同语义色 */
+.file-tree-sync {
+  flex: none;
+  font: $fs-xs var(--font-mono);
+}
+
+.file-tree-sync.is-ahead { color: var(--success); }
+.file-tree-sync.is-behind { color: var(--danger); }
+
+/* ---------- 节点 git 标记：色 + 字母，与 GitPanel 的 git-kind 同色语义 ---------- */
+.file-tree-git {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  display: inline-grid;
+  place-items: center;
+  border-radius: $radius-sm;
+  font: 600 9px/1 var(--font-mono);
+}
+
+.file-tree-git.is-modified { color: var(--warning); background: color-mix(in srgb, var(--warning) 16%, transparent); }
+.file-tree-git.is-added { color: var(--success); background: color-mix(in srgb, var(--success) 16%, transparent); }
+.file-tree-git.is-deleted { color: var(--danger); background: color-mix(in srgb, var(--danger) 16%, transparent); }
+.file-tree-git.is-renamed { color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent); }
+
+/* 目录角标：递归变更数，弱化底色避免与选中态打架 */
+.file-tree-count {
+  flex: none;
+  min-width: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-base);
+  color: var(--text-secondary);
+  font: 600 9px/13px var(--font-mono);
+  text-align: center;
 }
 </style>

@@ -37,7 +37,7 @@ import { notifyPetTool } from './pet-bridge'
 import { MESSAGE_UPDATES_MODE, SESSION_EVENT_ALLOWLIST } from './session-events'
 import { stashSessionTodos } from './session-registry'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
-import { autoAskAnswers, shouldAutoAnswerAsk, type OmpChatMode } from '@/config/ompPrompts'
+import { autoAskAnswers, autoFormData, shouldAutoAnswerAsk, type OmpChatMode } from '@/config/ompPrompts'
 import type { OmpApprovalMode } from '@/config/ompSettings'
 
 // transcript 只负责解析，通知出口由宿主（本层，已知 UI 组件库）注入：
@@ -115,10 +115,11 @@ const LOGIN_TIMEOUT_MS = 600_000
 /**
  * 每页请求条数。注意这只是**请求值**：omp 侧还有字节上限
  * （MAX_RPC_MESSAGE_PAGE_BYTES = 768 KiB，见 rpc-messages.ts），大消息会话里
- * 字节上限先于条数生效 —— 实测 5 KB/条时一页只装得下约 140 条，达不到这里的 200。
- * 所以任何「200 × N = 总条数」的估算都不成立，别再用它推算能翻多少页。
+ * 字节上限先于条数生效 —— 实测 5 KB/条时一页只装得下约 140 条，达不到这里的 256。
+ * 所以任何「256 × N = 总条数」的估算都不成立，别再用它推算能翻多少页。
+ * 256 是 omp 公开文档（get_messages_page：limit 接受 1~256）的上限。
  */
-const HISTORY_PAGE_LIMIT = 200
+const HISTORY_PAGE_LIMIT = 256
 /**
  * 分页兜底上限。真死循环（cursor 不前进）由下面的 seenCursors 直接拦掉，
  * 这两个只是防「会话被反复追加、永远追不上」的极端情况，不是容量规划。
@@ -1398,11 +1399,28 @@ export class OmpSession {
    */
   private autoAnswerAsk(frame: RawFrame): void {
     if (frame.type !== 'extension_ui_request') return
-    if (str(frame, 'method') !== 'ask') return
+    const method = str(frame, 'method')
+    if (method !== 'ask' && method !== 'form') return
     if (!shouldAutoAnswerAsk(this.resolvedChatMode())) return
     const requestId = str(frame, 'id', 'requestId')
-    const request = this.state.uiRequests.find((item) => item.id === requestId && item.kind === 'ask')
+    const request = this.state.uiRequests.find((item) => item.id === requestId && item.kind === method)
     if (!request) return
+    // form（omp 19.1.0+ 的 ask 工具）：按字段初值提交（checked/selected/value 即
+    // 模型的推荐答案，与 omp 超时提交的 defaults 同源）；必填空值时降级弹窗——
+    // omp 对空 required 整份拒绝，自动提交等于必败。
+    if (method === 'form') {
+      const data = autoFormData(request.form?.sections ?? [])
+      if (!data) return
+      this.state.uiRequests = this.state.uiRequests.filter((item) => item.id !== requestId)
+      void this.send('extension_ui_response', { id: requestId, data }, UI_RESPONSE_TIMEOUT_MS).catch((error) => {
+        logWarn('session', '完全访问档自动应答 form 失败，退回弹窗', {
+          requestId,
+          message: error instanceof Error ? error.message : String(error),
+        })
+        if (!this.state.uiRequests.some((item) => item.id === requestId)) this.state.uiRequests.push(request)
+      })
+      return
+    }
     const answers = autoAskAnswers(request.questions, i18n.global.t('omp.askAutoAnswerNote'))
     this.state.uiRequests = this.state.uiRequests.filter((item) => item.id !== requestId)
     void this.send('extension_ui_response', { id: requestId, answers }, UI_RESPONSE_TIMEOUT_MS).catch((error) => {
@@ -1461,9 +1479,17 @@ export class OmpSession {
    * 分两件事：
    * 1. **翻到 nextCursor 为空为止**。早先这里有 20 页硬上限，超出部分被静默丢弃，
    *    用户表现为「刚发的对话不见了」且没有任何提示——宁可慢，不能少。
-   * 2. **默认只保留最近 HISTORY_RETAIN_MESSAGES 条**。大动��的会话动辄数千条，
-   *    全部塞进 reactive 数组的内存开销远超收益；每页合并后丢掉更早的整轮。
+   * 2. **默认只保留最近 HISTORY_RETAIN_MESSAGES 条**。大动辄数千条，
+   *    全部塞进 reactive 数组的内存开销远超收益；合并完成后丢掉更早的整轮。
    *    丢多少一定会在提示条上写明，并留「查看完整会话」的入口。
+   *
+   * 翻页**攒页、最后一并提交**：分页从最老一页开始，逐页 merge 会让渲染窗口
+   * 一路「贴旧追新」——打开历史会话先看到最老的 200 条，视口再被每页新内容
+   * 推到最新（omp 的 get_messages_page 只支持从头翻，没有尾部游标）。
+   * 攒页期间 state.messages 保持为空，UI 走「正在加载历史 x/y」占位
+   * （TranscriptPane 的 historyBusy 分支），翻完一次性渲染并停在最新内容。
+   * 代价是全量页数据在 JS 侧短暂驻留（数百 KB ~ 数 MB，合并后立即裁到保留
+   * 窗口），远小于每页重复触发一轮全窗口渲染的开销。
    */
   async loadHistory(options: { retainAll?: boolean } = {}): Promise<void> {
     const gen = this.historyGen
@@ -1479,8 +1505,11 @@ export class OmpSession {
     // 不产生裁剪，重置后自然为空，「更早历史」索引行随之消失
     this.state.historyTurns = []
     progress.value = { loading: true, loaded: 0, total: 0, retained: 0, truncated: false, error: '' }
+    // 攒页缓冲：只攒原始页数据，不碰响应式 state.messages（见方法注释）
+    const pendingPages: unknown[][] = []
     try {
-      for (let page = 0; page < HISTORY_MAX_PAGES; page += 1) {
+      let reachedEnd = false
+      for (let page = 0; page < HISTORY_MAX_PAGES && !reachedEnd; page += 1) {
         if (this.disposed || this.historyGen !== gen) return
         if (Date.now() - startedAt > HISTORY_MAX_ELAPSED_MS) {
           throw new Error('RPC message pagination exceeded the time budget')
@@ -1502,23 +1531,15 @@ export class OmpSession {
         if (!Array.isArray(payload.messages)) throw new Error('RPC message pagination returned invalid messages')
         loadedMessages += payload.messages.length
         if (loadedMessages > totalMessages) throw new Error('RPC message pagination exceeded the advertised total')
-        mergeHistoryPage(this.state, payload.messages)
-        // 每页合并完就收一次：把「翻到哪」与「内存里留多少」两件事分开，
-        // 进度条上的 loaded 是真实翻到的位置，retained 才是用户能看到的条数
-        const retained = retainAll
-          ? this.state.messages.length
-          : trimOldestTurns(this.state, HISTORY_RETAIN_MESSAGES)
+        pendingPages.push(payload.messages)
+        // 每页只刷新「翻到哪」：进度条与占位文案的 loaded/total 保持真实，
+        // retained/truncated 等合并后再定（加载中 UI 只读 loaded/total）
         progress.value = {
           loading: true,
           loaded: loadedMessages,
           total: totalMessages,
-          retained,
-          // 截断判据必须与 retained 同口径：**只认「确实裁掉了内容」**（骨架索引非空）。
-          // 此前拿 retained（渲染条数，toolResult 已并入工具卡不单独成条）与
-          // loadedMessages（omp 原始消息数，含 toolResult）比大小，两个口径本就不同：
-          // 实测本仓会话 623 条原始消息只渲染 308 条，恒为 true —— 于是每次都谎报
-          // 「未完整加载」、永远挂着「查看完整会话」，点完还是同一个数字，看着像卡住。
-          truncated: this.state.historyTurns.length > 0,
+          retained: 0,
+          truncated: false,
           error: '',
         }
         // 新旧契约都认：优先 nextCursor（v18 实际字段），旧字段 nextBefore 仅作兜底
@@ -1532,12 +1553,36 @@ export class OmpSession {
           if (loadedMessages !== totalMessages) {
             throw new Error('RPC message pagination ended before the advertised total')
           }
-          return
+          reachedEnd = true
+        } else {
+          if (next === cursor || seenCursors.has(next)) throw new Error('RPC message pagination repeated a cursor')
+          cursor = next
         }
-        if (next === cursor || seenCursors.has(next)) throw new Error('RPC message pagination repeated a cursor')
-        cursor = next
       }
-      throw new Error('RPC message pagination exceeded the page budget')
+      if (!reachedEnd) throw new Error('RPC message pagination exceeded the page budget')
+      // 一次性提交：全量页按到达顺序合并（mergeHistoryPage 的 toolResult 回挂、
+      // 去重签名、锚点补齐都是整会话口径的，一次性喂给它们与逐页等价）。
+      // **必须在 await 之后复查 gen**：分支切换 / 会话切换已把 state.messages 换过，
+      // 迟到的一次性提交会把整份旧会话内容灌进新会话（此前被 pty-exit 同型 bug 咬过，
+      // 这里补的是同一类守卫）。
+      if (this.disposed || this.historyGen !== gen) return
+      mergeHistoryPage(this.state, pendingPages.flat())
+      const retained = retainAll
+        ? this.state.messages.length
+        : trimOldestTurns(this.state, HISTORY_RETAIN_MESSAGES)
+      progress.value = {
+        loading: true,
+        loaded: loadedMessages,
+        total: totalMessages as number,
+        retained,
+        // 截断判据必须与 retained 同口径：**只认「确实裁掉了内容」**（骨架索引非空）。
+        // 此前拿 retained（渲染条数，toolResult 已并入工具卡不单独成条）与
+        // loadedMessages（omp 原始消息数，含 toolResult）比大小，两个口径本就不同：
+        // 实测本仓会话 623 条原始消息只渲染 308 条，恒为 true —— 于是每次都谎报
+        // 「未完整加载」、永远挂着「查看完整会话」，点完还是同一个数字，看着像卡住。
+        truncated: this.state.historyTurns.length > 0,
+        error: '',
+      }
     } catch (error) {
       // 失败文案写进会话状态：忙态给可行动的人话（等本轮结束再重试），其余原样透出；
       // 此前点击「查看完整会话」的失败只落进组件局部 ref，初始加载失败更是只进日志，
@@ -1566,21 +1611,21 @@ export class OmpSession {
   /**
    * 载入完整历史（用户在提示条上点「查看完整会话」）：清掉保留窗口的裁剪再翻一遍。
    *
-   * 失败时回滚清空动作：分页从最老消息开始、逐页追加，不先清空会和保留窗口里的
-   * 最新消息错序，所以必须清；但清完就翻页失败的话，用户眼前的最近 400 条也被
-   * 抹掉了——按 gen 守卫回滚，只有没有被更新的加载（gen 已变）接管时才还原。
+   * 先备份再清空：翻页失败时按 gen 回滚，只有没有被更新的加载（gen 已变）接管时才还原。
+   * 与 reloadTranscript 的区别：这里是**保留窗口内的裁剪**要放开，失败回滚的是本地裁剪；
+   * reloadTranscript 是路径已变（旧路径内容已无意义），失败就让它空着、由提示条给重试入口。
    */
   async loadFullHistory(): Promise<void> {
     const gen = ++this.historyGen
+    // historyTurns 已被 loadHistory 首行清空，这里只备份 messages：
+    // 备份 turns 会让回滚塞回一份「更早历史」索引，与放开保留窗口的语义相反
     const previous = this.state.messages
-    const previousTurns = this.state.historyTurns
     this.state.messages = []
     try {
       await this.loadHistory({ retainAll: true })
     } catch (error) {
       if (this.historyGen === gen && !this.disposed) {
         this.state.messages = previous
-        this.state.historyTurns = previousTurns
       }
       throw error
     }
@@ -1740,19 +1785,19 @@ export class OmpSession {
    * 分支切换后重载消息流：清空本地消息再全量翻页（当前路径已变；在途分页循环作废）。
    * 失败时回滚清空动作（gen 守卫，同 loadFullHistory）：留旧路径的内容好过留一块空白，
    * 失败文案由 historyProgress.error 呈现，用户可从提示条重试。
+   * 只回滚 messages：historyTurns 同样已被 loadHistory 重建，回滚它会把旧路径的
+   * 「更早历史」索引塞回来。
    */
   async reloadTranscript(): Promise<void> {
     if (this.disposed) return
     const gen = ++this.historyGen
     const previous = this.state.messages
-    const previousTurns = this.state.historyTurns
     this.state.messages = []
     try {
       await this.loadHistory()
     } catch (error) {
       if (this.historyGen === gen && !this.disposed) {
         this.state.messages = previous
-        this.state.historyTurns = previousTurns
       }
       throw error
     }

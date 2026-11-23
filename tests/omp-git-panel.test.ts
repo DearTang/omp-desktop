@@ -60,7 +60,7 @@ const ok = { ok: true, output: '', exitCode: 0 }
 
 function mountPanel(workspace = 'F:/demo') {
   return mount(GitPanel, {
-    props: { modelValue: true, workspace },
+    props: { workspace },
     global: { plugins: [i18n, ElementPlus] },
     attachTo: document.body,
   })
@@ -565,19 +565,43 @@ describe('GitPanel', () => {
     }
   })
 
-  it('关闭面板后停掉轮询', async () => {
+  it('卸载后停掉轮询', async () => {
     vi.useFakeTimers()
     try {
       const wrapper = mountPanel()
       await flushPromises()
       mocks.gitStatus.mockClear()
 
-      await wrapper.setProps({ modelValue: false })
+      wrapper.unmount()
       await vi.advanceTimersByTimeAsync(40_000)
       await flushPromises()
       expect(mocks.gitStatus).not.toHaveBeenCalled()
     } finally {
       vi.useRealTimers()
+    }
+  })
+
+  it('刷新未回来就失活（切走 tab / 卸载）：不再启动轮询与 focus 监听', async () => {
+    // 只伪造 interval：flushPromises 依赖真实的微任务与 setTimeout
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const addEventListener = vi.spyOn(window, 'addEventListener')
+    const pending = Promise.withResolvers<GitStatus>()
+    mocks.gitStatus.mockImplementation(() => pending.promise)
+    try {
+      const wrapper = mountPanel()
+      await flushPromises()
+
+      // activate 正卡在 await refresh() 上时失活，迟到的刷新随后才回来
+      wrapper.unmount()
+      pending.resolve(status())
+      await flushPromises()
+
+      const focusAdds = addEventListener.mock.calls.filter(([type]) => type === 'focus')
+      expect(focusAdds, '失活后不得再把 focus 监听挂回去').toHaveLength(0)
+      expect(vi.getTimerCount(), '也不得再起轮询').toBe(0)
+    } finally {
+      vi.useRealTimers()
+      addEventListener.mockRestore()
     }
   })
 })

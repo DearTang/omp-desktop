@@ -176,7 +176,7 @@ export interface OmpAskQuestion {
 /** extension_ui_request 需要宿主回应答 */
 export interface OmpUiRequest {
   id: string
-  kind: 'select' | 'confirm' | 'input' | 'editor' | 'notify' | 'open_url' | 'ask' | 'unknown'
+  kind: 'select' | 'confirm' | 'input' | 'editor' | 'notify' | 'open_url' | 'ask' | 'form' | 'unknown'
   title: string
   message: string
   options: Array<{ label: string; value: string; description?: string }>
@@ -219,8 +219,16 @@ export interface OmpUiRequest {
   /** 可勾选项数（不含 Other / Next / Chat 等协议项） */
   markableCount?: number
   /**
-   * 收到该请求的时刻（epoch ms）。
+   * form 请求（omp 19.1.0+ 的 ask 工具 / ui.formDialog）携带的解析结果。
    *
+   * 只在 kind === 'form' 时非空；DOMParser 不可用的环境退化为空分区 +
+   * 原 html（`formHtml` 仍有值，弹窗按降级文案处理）。
+   */
+  form?: { sections: OmpFormSection[] }
+  /** form 请求的原始 HTML（解析来源；调试与降级渲染兜底） */
+  formHtml?: string
+  /**
+   * 收到该请求的时刻（epoch ms）。
    * 存在的唯一理由是给「待应答」加存活上界：请求只有被用户作答（respondUi）才会移出
    * 队列，而用户可能整晚不回来。没有这个时间戳，陈旧请求会让 isSessionBusy 永远为真，
    * 连带把空闲自动压缩与超时退出一起废掉。
@@ -233,6 +241,50 @@ export interface OmpAskAnswer {
   id: string
   selectedOptions: string[]
   customInput?: string
+}
+
+/**
+ * HTML 表单里的一个控件（omp 19.1.0 起 ask 工具 / `ui.formDialog` 的载荷）。
+ *
+ * 帧只有 `{ method:'form', html }`：模型自己写 `<form>`，桌面端解析成结构化
+ * 字段后自行渲染。应答 `{ data }` 以控件 `name` 为键——字段名对不上 omp 会
+ * 整份拒绝（`Form dialog data carries unknown field`），所以 `name` 是身份。
+ */
+export interface OmpFormOption {
+  /** 选项显示文本（label 元素的文字内容） */
+  label: string
+  /** 提交值：`<option value>` / `<input value>`，缺省时与 label 相同 */
+  value: string
+  /** 该选项在 HTML 里带 checked/selected：omp 的「模型推荐答案」 */
+  checked: boolean
+  disabled: boolean
+}
+
+export interface OmpFormField {
+  /** 控件 name（应答 data 的键；无 name 的控件不上屏） */
+  name: string
+  /** 展示名：包住它的 label 文字，缺省时由 name 兜底 */
+  label: string
+  /** 控件类别：choice = radio/checkbox/select，text = 其余输入 */
+  kind: 'choice' | 'text'
+  /** choice 是否多选（checkbox / select multiple） */
+  multi: boolean
+  /** text 是否多行（textarea） */
+  multiline: boolean
+  /** number/range 控件：提交数字而不是字符串 */
+  numeric: boolean
+  /** choice 的选项表（radio 一组共享同一个 name） */
+  options: OmpFormOption[]
+  /** text 的初值（value 属性 / textarea 内容） */
+  value: string
+  placeholder: string
+  required: boolean
+}
+
+/** 表单的一个分区（`<fieldset><legend>` 或顶层无标题区） */
+export interface OmpFormSection {
+  title: string
+  fields: OmpFormField[]
 }
 
 /** 目标生命周期状态（omp GoalStatus） */

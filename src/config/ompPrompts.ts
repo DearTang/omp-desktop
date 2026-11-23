@@ -12,7 +12,7 @@
 // 否则会在语言模块与本文件之间形成循环依赖。语言模块自身零 import，方向是单向的。
 import zh from '@/languages/modules/zh'
 import en from '@/languages/modules/en'
-import type { OmpAskAnswer, OmpAskQuestion } from '@/api/omp/types'
+import type { OmpAskAnswer, OmpAskQuestion, OmpFormField, OmpFormSection } from '@/api/omp/types'
 import type { OmpApprovalMode } from '@/config/ompSettings'
 
 export type OmpChatMode = 'plan' | 'confirm' | 'edit' | 'full'
@@ -84,6 +84,53 @@ export function autoAskAnswers(
     if (option) return { id: question.id, selectedOptions: [option.label] }
     return { id: question.id, selectedOptions: [], customInput: fallbackNote }
   })
+}
+
+/**
+ * 完全访问档对 form 请求（omp 19.1.0+ 的 ask 工具）的自动答案。
+ *
+ * 按字段初值提交：choice 用 HTML 里的 checked/selected（模型预选的推荐答案），
+ * text 用 value 属性。与 omp 超时提交的 defaults（OJ/PE）同源，模型拿到的
+ * 就是自己预填的表单原样——不会引入模型没见过的值。
+ *
+ * 返回 null 表示**不可自动作答**（有必填字段没有初值）：omp 对空 required
+ * 整份拒绝（fH 的 "Required"/"Select at least one"），硬提交必败，调用方
+ * 应退回弹窗等用户。
+ */
+export function autoFormData(sections: OmpFormSection[]): Record<string, string | number | string[]> | null {
+  const data: Record<string, string | number | string[]> = {}
+  for (const section of sections) {
+    for (const field of section.fields) {
+      if (field.kind === 'choice') {
+        const chosen = field.options
+          .filter((option) => option.checked && !option.disabled)
+          .map((option) => option.value)
+        if (field.required && chosen.length === 0) return null
+        const value = formChoiceValue(field, chosen)
+        if (value !== undefined) data[field.name] = value
+      } else {
+        if (field.required && !field.value.trim()) return null
+        data[field.name] = field.value
+      }
+    }
+  }
+  return data
+}
+
+/**
+ * choice 字段的提交值，判据与 omp 的校验一致（19.1.0 的 form 响应处理）：
+ * 只有「多选且选项数 > 1」才接受字符串数组；单选、单个 checkbox、只有一个
+ * 选项的 multiple select 都必须是一个字符串——omp 见到数组会报
+ * "must carry one string, not an array"，整份应答被拒。
+ *
+ * 没有选中值时返回 undefined：调用方不带这个键（缺键 = 走 omp 默认值）。
+ * 不能发空串——omp 把它当成未知选项，同样整份拒绝。
+ */
+export function formChoiceValue(
+  field: Pick<OmpFormField, 'multi' | 'options'>,
+  chosen: string[],
+): string | string[] | undefined {
+  return field.multi && field.options.length > 1 ? chosen : chosen[0]
 }
 
 /** 模式 → i18n 键（标签/说明/正文指令前缀） */

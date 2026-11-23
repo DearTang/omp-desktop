@@ -5,7 +5,7 @@
  * 命令执行体由本层持有（MyCommandPalette 只负责过滤与选中回调）。
  */
 import { computed, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useLocale } from '@/composables/useLocale'
 import { MyCommandPalette, toast } from '@/components/MyUI'
 import type { CommandItem, CommandScopeOption } from '@/components/MyUI'
@@ -20,6 +20,7 @@ const props = defineProps<{ open: boolean }>()
 const emit = defineEmits<{ 'update:open': [value: boolean] }>()
 
 const router = useRouter()
+const route = useRoute()
 const { t } = useLocale()
 const settings = useOmpSettingsStore()
 const tasksStore = useOmpTasksStore()
@@ -84,10 +85,14 @@ const commands = computed<PaletteCommand[]>(() => [
     group: t('omp.paletteActions'),
     icon: 'Terminal',
     label: t('omp.terminal'),
-    // 终端页已移除：回工作台并展开底部终端面板（已展开则不重复开会话）
+    // 终端页已移除：回工作台并展开底部终端面板（已展开则不重复开会话，
+    // 打开时当前归属名下没有终端才新建一个）。归属键与 workbench/index.vue
+    // 的 terminalOwnerKey 同口径：会话态取路由 task 参数，欢迎态用当前工作区。
     run: () => {
       void router.push('/workbench')
-      if (!terminalStore.open) terminalStore.toggle()
+      const taskId = String(route.query.task ?? '')
+      const ownerKey = taskId && taskId !== 'new' ? taskId : `welcome:${settings.activeWorkspace}`
+      if (!terminalStore.open) terminalStore.toggle(ownerKey, settings.activeWorkspace)
     },
   },
   {

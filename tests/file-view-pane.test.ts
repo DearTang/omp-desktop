@@ -13,13 +13,14 @@
  * 3. 预览是铺满 tab 的单一面板，不是右侧浮层（树与预览二选一）；
  * 4. 「返回」按钮常驻（合并后它是唯一的回目录入口），点它 emit close。
  */
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import ElementPlus from 'element-plus'
 import { setupMyUII18n } from 'myui'
 import { i18n } from '@/languages'
 import FileViewPane from '@/views/workbench/components/FileViewPane.vue'
 import { readProjectFile, type ProjectFilePreview } from '@/services/omp/file-tree'
+import type { GitDiffResult, GitFileChange, GitStatus } from '@/api/omp/types'
 
 setupMyUII18n(i18n)
 
@@ -35,6 +36,44 @@ const PREVIEW: ProjectFilePreview = {
 vi.mock('@/services/omp/file-tree', () => ({
   readProjectFile: vi.fn(async () => PREVIEW),
 }))
+
+const mocks = vi.hoisted(() => ({ gitStatus: vi.fn(), gitDiff: vi.fn() }))
+
+// 变更页查询走真实 IPC 会在测试环境里 unhandled reject；一律 mock
+vi.mock('@/api/omp/commands', () => mocks)
+
+function statusOf(changes: GitFileChange[]): GitStatus {
+  return {
+    isRepository: true,
+    gitAvailable: true,
+    repoRoot: 'F:/demo',
+    branch: 'main',
+    upstream: null,
+    detached: false,
+    ahead: 0,
+    behind: 0,
+    operation: null,
+    identityConfigured: true,
+    changes,
+  }
+}
+
+function patchOf(path: string, addedLine: string): GitDiffResult {
+  return {
+    path,
+    availability: 'patch',
+    patch: `--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-old\n${addedLine}\n`,
+    added: 1,
+    removed: 1,
+    summary: '',
+  }
+}
+
+beforeEach(() => {
+  // 默认无变更：既有用例只看源码预览这一面（分段控件不渲染）
+  mocks.gitStatus.mockResolvedValue(statusOf([]))
+  mocks.gitDiff.mockReset()
+})
 
 function mountPane(path = 'bd/sub.css') {
   return mount(FileViewPane, {
@@ -99,6 +138,57 @@ describe('文件预览面板', () => {
     await flushPromises()
     expect(wrapper.find('.file-view-empty').text()).toContain('二进制文件')
     expect(wrapper.find('.file-view-body').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('切文件时丢弃上一个文件在途的 diff，不串进新文件的变更页', async () => {
+    mocks.gitStatus.mockResolvedValue(
+      statusOf([
+        { path: 'a.ts', kind: 'modified', section: 'unstaged', added: 1, removed: 1 },
+        { path: 'b.ts', kind: 'modified', section: 'unstaged', added: 1, removed: 1 },
+      ]),
+    )
+    const pendingA = Promise.withResolvers<GitDiffResult>()
+    mocks.gitDiff.mockImplementation((_cwd: string, path: string) =>
+      path === 'a.ts' ? pendingA.promise : Promise.resolve(patchOf('b.ts', '+from-b')),
+    )
+
+    const wrapper = mountPane('a.ts')
+    await flushPromises()
+    // a.ts 的变更页开始加载，请求挂起
+    await wrapper.findAll('.file-view-tab')[1]!.trigger('click')
+    await flushPromises()
+    expect(mocks.gitDiff).toHaveBeenCalledTimes(1)
+
+    // 切到 b.ts（它也有变更），a.ts 的响应此时才迟到
+    await wrapper.setProps({ path: 'b.ts' })
+    await flushPromises()
+    pendingA.resolve(patchOf('a.ts', '+from-a'))
+    await flushPromises()
+
+    await wrapper.findAll('.file-view-tab')[1]!.trigger('click')
+    await flushPromises()
+
+    expect(mocks.gitDiff).toHaveBeenLastCalledWith('F:/demo', 'b.ts', 'unstaged')
+    const shown = wrapper.find('.file-view-diff').text()
+    expect(shown).toContain('from-b')
+    expect(shown).not.toContain('from-a')
+    wrapper.unmount()
+  })
+
+  it('冲突文件按未暂存段看 diff（git_diff 不认 conflicted 段）', async () => {
+    mocks.gitStatus.mockResolvedValue(
+      statusOf([{ path: 'c.ts', kind: 'modified', section: 'conflicted', added: 1, removed: 1 }]),
+    )
+    mocks.gitDiff.mockResolvedValue(patchOf('c.ts', '+resolved'))
+    const wrapper = mountPane('c.ts')
+    await flushPromises()
+
+    await wrapper.findAll('.file-view-tab')[1]!.trigger('click')
+    await flushPromises()
+
+    expect(mocks.gitDiff).toHaveBeenCalledWith('F:/demo', 'c.ts', 'unstaged')
+    expect(wrapper.find('.file-view-diff').text()).toContain('resolved')
     wrapper.unmount()
   })
 })

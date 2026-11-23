@@ -76,4 +76,24 @@ describe('ui_request 的 kind 归一化', () => {
 
     expect(state.uiRequests[0]?.kind).toBe('ask')
   })
+
+  it('method:form 归一为 form（omp 19.1.0 起 ask 工具只发 HTML 表单）', () => {
+    const state = createTranscriptState()
+    // 19.1.0 的 Breaking Change：ask 工具不再发 questions[]，改发单个
+    // { method:'form', html }。不认 form 的宿主会把提问降级成「仅关闭」
+    // 弹窗并回 cancelled——ask 工具直接以 isError 收场。
+    applyFrame(state, {
+      type: 'extension_ui_request',
+      id: 'ui-form-1',
+      method: 'form',
+      html: '<form><fieldset><legend>选哪个</legend>'
+        + '<label><input type="radio" name="db" value="pg" checked> PG</label></fieldset></form>',
+    } as never)
+
+    expect(state.uiRequests[0]?.kind).toBe('form')
+    expect(state.uiRequests[0]?.form?.sections).toHaveLength(1)
+    // form 不携带 options/questions：那些字段必须留空，避免别的分支误判
+    expect(state.uiRequests[0]?.options).toEqual([])
+    expect(state.uiRequests[0]?.questions).toBeUndefined()
+  })
 })

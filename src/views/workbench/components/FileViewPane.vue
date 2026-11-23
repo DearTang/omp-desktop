@@ -17,10 +17,19 @@
  */
 import { computed, onMounted, ref, watch } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyIcon } from '@/components/MyUI'
+import { MyButton, MyIcon } from '@/components/MyUI'
 import { readProjectFile } from '@/services/omp/file-tree'
 import { ensureFileHighlight, highlightLanguageOf, highlightLines } from '@/services/omp/file-highlight'
+import { gitDiff, gitStatus } from '@/api/omp/commands'
+import type { GitChangeSection, GitDiffResult } from '@/api/omp/types'
+import {
+  GIT_PANEL_OPEN_EVENT,
+  toRepoRelativePath,
+  workspaceStatusOf,
+  type WorkspaceChange,
+} from '@/services/omp/git-workspace'
 import { useSelectionDrag } from './use-text-drag'
+import GitDiffView from './GitDiffView.vue'
 import { formatFileSize } from '@/utils/format'
 
 const props = defineProps<{
@@ -75,13 +84,128 @@ onMounted(() => {
   })
 })
 
+/* ---------- git 变更页：该文件未提交改动的行级 diff ---------- */
+
+/**
+ * 该文件的未提交变更：与正文同一快照语义（打开时查一次，不轮询）——
+ * 预览本身也是打开瞬间的内容，两者新旧一致。
+ */
+const change = ref<WorkspaceChange | null>(null)
+const changeLoading = ref(false)
+const repoRoot = ref('')
+let changeSeq = 0
+
+const view = ref<'source' | 'changes'>('source')
+const diff = ref<GitDiffResult | null>(null)
+const diffError = ref('')
+const diffLoading = ref(false)
+/** diff 拉取代数：换文件时作废上一个文件在途的请求，迟到响应不得写进新文件 */
+let diffSeq = 0
+/** 变更页实际展示的段（多段时按优先序试，第一个有内容的胜出） */
+const diffSection = ref<GitChangeSection>('unstaged')
 watch(
   () => [props.cwd, props.path] as const,
   ([cwd, path]) => {
-    if (cwd && path) void load(path)
+    if (cwd && path) {
+      void load(path)
+      void loadChange()
+    }
   },
   { immediate: true },
 )
+
+
+const SECTION_TRY_ORDER: GitChangeSection[] = ['unstaged', 'untracked', 'staged']
+
+const SECTION_TAG_KEY: Record<GitChangeSection, string> = {
+  unstaged: 'omp.fileViewDiffUnstaged',
+  staged: 'omp.fileViewDiffStaged',
+  untracked: 'omp.fileViewDiffUntracked',
+  conflicted: 'omp.gitSectionConflicted',
+  branch: 'omp.gitSectionBranch',
+}
+
+async function loadChange(): Promise<void> {
+  const cwd = props.cwd
+  const seq = ++changeSeq
+  change.value = null
+  changeLoading.value = true
+  view.value = 'source'
+  diff.value = null
+  diffError.value = ''
+  // 上一个文件在途的 diff 作废（连同加载态），迟到响应不得写进新文件
+  diffLoading.value = false
+  diffSeq += 1
+  repoRoot.value = ''
+  if (!cwd) {
+    changeLoading.value = false
+    return
+  }
+  try {
+    const status = await gitStatus(cwd)
+    if (seq !== changeSeq) return
+    repoRoot.value = status.repoRoot
+    change.value = status.isRepository
+      ? (workspaceStatusOf(status, cwd).changes.get(props.path) ?? null)
+      : null
+  } catch {
+    // 查不到变更只是不显示变更页，不打断源码预览
+    if (seq !== changeSeq) return
+    change.value = null
+  } finally {
+    if (seq === changeSeq) changeLoading.value = false
+  }
+}
+
+/**
+ * 逐段试 diff：变更条目的 section 先试，其余按序补——MM 文件（已暂存 +
+ * 未暂存同文件）在这里与 Git 面板看到的是同一段优先级。availability 为
+ * empty 表示该段没有内容，换下一段；全空则以 empty 空态收场（按钮引去
+ * Git 面板）。git_diff 只认 SECTION_TRY_ORDER 这三段：冲突条目（conflicted）
+ * 的改动落在工作区，按未暂存看。
+ */
+async function loadDiff(): Promise<void> {
+  const cwd = props.cwd
+  if (!cwd || !change.value || diffLoading.value) return
+  const seq = ++diffSeq
+  diffLoading.value = true
+  diffError.value = ''
+  const wanted = change.value.section
+  const first = SECTION_TRY_ORDER.includes(wanted) ? wanted : 'unstaged'
+  const order = [first, ...SECTION_TRY_ORDER.filter((section) => section !== first)]
+  const repoPath = toRepoRelativePath(repoRoot.value, cwd, props.path)
+  let fallback: GitDiffResult | null = null
+  try {
+    for (const section of order) {
+      const result = await gitDiff(cwd, repoPath, section)
+      if (seq !== diffSeq) return
+      if (result.availability === 'empty') {
+        fallback = fallback ?? result
+        continue
+      }
+      diff.value = result
+      diffSection.value = section
+      return
+    }
+    diff.value = fallback
+    diffSection.value = first
+  } catch (cause) {
+    if (seq === diffSeq) diffError.value = cause instanceof Error ? cause.message : String(cause)
+  } finally {
+    if (seq === diffSeq) diffLoading.value = false
+  }
+}
+
+watch(view, (next) => {
+  if (next === 'changes' && !diff.value && !diffLoading.value) void loadDiff()
+})
+
+/** Git 面板开关在 workbench 手里，走 window 事件送达（与文件树按钮同惯例） */
+function openGitPanel(): void {
+  window.dispatchEvent(new Event(GIT_PANEL_OPEN_EVENT))
+}
+
+const diffTag = computed(() => (diff.value ? t(SECTION_TAG_KEY[diffSection.value]) : ''))
 
 const lines = computed(() => (content.value ? content.value.split('\n') : []))
 const language = computed(() => highlightLanguageOf(props.path))
@@ -162,6 +286,29 @@ function rowAttrs(index: number) {
       <MyIcon name="Document" class="file-view-icon" />
       <span class="file-view-path" :title="path">{{ path }}</span>
       <span class="file-view-meta">{{ metaText }}</span>
+      <!-- 源码 | 变更 分段：文件有未提交变更（或正在查）才出现；无变更不占位 -->
+      <div
+        v-if="change || changeLoading"
+        class="file-view-tabs"
+        role="group"
+        :aria-label="t('omp.fileViewViewToggle')"
+      >
+        <button
+          type="button"
+          class="file-view-tab"
+          :class="{ active: view === 'source' }"
+          :aria-pressed="view === 'source'"
+          @click="view = 'source'"
+        >{{ t('omp.fileViewTabSource') }}</button>
+        <button
+          type="button"
+          class="file-view-tab"
+          :class="{ active: view === 'changes' }"
+          :aria-pressed="view === 'changes'"
+          :disabled="changeLoading"
+          @click="view = 'changes'"
+        >{{ t('omp.fileViewTabChanges') }}</button>
+      </div>
       <span class="file-view-flex" />
       <button
         type="button"
@@ -173,24 +320,38 @@ function rowAttrs(index: number) {
         <MyIcon name="Close" />
       </button>
     </div>
-    <div v-if="isBinary" class="file-view-empty">{{ t('omp.fileViewBinary') }}</div>
-    <div v-else-if="failed" class="file-view-empty">{{ t('omp.fileViewFailed') }}</div>
-    <div v-else-if="!loading && lines.length === 0" class="file-view-empty">{{ t('omp.fileViewEmpty') }}</div>
-    <div v-else class="file-view-body">
-      <div class="file-view-gutter" :style="{ width: gutterWidth }" aria-hidden="true">
-        <span v-for="(_, index) in lines" :key="`g${index}`">{{ index + 1 }}</span>
-      </div>
-      <div class="file-view-text">
-        <div
-          v-for="(html, index) in highlighted"
-          :key="`l${index}`"
-          class="file-view-line"
-          v-bind="rowAttrs(index)"
-          @pointerdown="selection.begin($event.currentTarget as HTMLElement, props.path, index + 1, lines.length)($event)"
-        >
-          <code class="hljs" v-html="html || '&#8203;'" />
+    <template v-if="view === 'source'">
+      <div v-if="isBinary" class="file-view-empty">{{ t('omp.fileViewBinary') }}</div>
+      <div v-else-if="failed" class="file-view-empty">{{ t('omp.fileViewFailed') }}</div>
+      <div v-else-if="!loading && lines.length === 0" class="file-view-empty">{{ t('omp.fileViewEmpty') }}</div>
+      <div v-else class="file-view-body">
+        <div class="file-view-gutter" :style="{ width: gutterWidth }" aria-hidden="true">
+          <span v-for="(_, index) in lines" :key="`g${index}`">{{ index + 1 }}</span>
+        </div>
+        <div class="file-view-text">
+          <div
+            v-for="(html, index) in highlighted"
+            :key="`l${index}`"
+            class="file-view-line"
+            v-bind="rowAttrs(index)"
+            @pointerdown="selection.begin($event.currentTarget as HTMLElement, props.path, index + 1, lines.length)($event)"
+          >
+            <code class="hljs" v-html="html || '&#8203;'" />
+          </div>
         </div>
       </div>
+    </template>
+    <!-- 变更页：行级 diff（GitDiffView 只做行着色，与 Git 面板同渲染）。
+         全段 empty 时给空态 + 引去 Git 面板，不静默白屏。 -->
+    <div v-else class="file-view-diff">
+      <p v-if="diffTag" class="file-view-diff-tag">{{ diffTag }}</p>
+      <div v-if="diff && diff.availability === 'empty'" class="file-view-diff-empty">
+        <p class="file-view-diff-empty-text">{{ t('omp.fileViewNoChanges') }}</p>
+        <MyButton size="small" variant="secondary" @click="openGitPanel">
+          <MyIcon name="Share" />{{ t('omp.fileViewOpenGit') }}
+        </MyButton>
+      </div>
+      <GitDiffView v-else :loading="diffLoading && !diff" :diff="diff" :error="diffError" />
     </div>
 
     <p v-if="truncated" class="file-view-note">{{ t('omp.fileViewTruncated') }}</p>
@@ -357,6 +518,73 @@ function rowAttrs(index: number) {
 
 .file-view-note {
   flex-shrink: 0;
+  font-size: $fs-xs;
+}
+
+/* ---------- 源码 | 变更 分段控件（有变更才出现） ---------- */
+.file-view-tabs {
+  display: inline-flex;
+  gap: 2px;
+  flex-shrink: 0;
+  padding: 2px;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-sm;
+  background: var(--bg-surface);
+}
+
+.file-view-tab {
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  padding: 2px 8px;
+  border-radius: calc($radius-sm - 1px);
+  font-size: $fs-xs;
+  cursor: pointer;
+
+  &.active {
+    color: var(--text-primary);
+    background: var(--bg-elevated);
+  }
+
+  &:disabled {
+    cursor: default;
+    opacity: 0.5;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+}
+
+/* ---------- 变更页：diff 标签 + GitDiffView ---------- */
+.file-view-diff {
+  display: flex;
+  flex-direction: column;
+  gap: $space-1;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+}
+
+.file-view-diff-tag {
+  margin: 0;
+  flex-shrink: 0;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+}
+
+.file-view-diff-empty {
+  flex: 1;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: $space-2;
+}
+
+.file-view-diff-empty-text {
+  margin: 0;
+  color: var(--text-tertiary);
   font-size: $fs-xs;
 }
 </style>

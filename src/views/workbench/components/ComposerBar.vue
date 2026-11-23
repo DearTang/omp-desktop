@@ -102,6 +102,12 @@ const props = defineProps<{
    */
   ruleCount?: number
   /**
+   * 我自己打开的终端（PTY）里正在运行的数量（按当前归属算：会话态 = 本会话，
+   * 欢迎态 = 当前项目）。与 liveRunCounts.terminal 分开：那是 agent 本轮跑的
+   * bash 命令数，这是用户手动开的终端，混在一个数字里对不上任何一边。
+   */
+  myTerminalRunning?: number
+  /**
    * 发送前的宿主钩子：返回 true 表示「本条是批准待确认的计划」，宿主已把会话
    * 档位恢复成执行档（`restorePlanMode`），本组件据此改用执行档指令拼装
    * （`planApproval`）——plan 档指令写着「在此之前不要创建、修改或删除任何
@@ -126,6 +132,8 @@ const emit = defineEmits<{
   /** 打开「会话规则」面板（原先由消息流状态条上的按钮触发，现挪到输入框控制条） */
   'open-memories': []
   'manage-models': []
+  /** 展开底部终端面板（「我的终端」计数芯片；面板已开着则由宿主聚焦） */
+  'open-terminal': []
 }>()
 const { t } = useLocale()
 
@@ -646,6 +654,12 @@ const liveRunCounts = computed(() => {
 /** 本会话挂载的规则条数（0 时不显示角标） */
 const attachedRuleCount = computed(() => props.ruleCount ?? 0)
 
+/**
+ * 我自己打开的终端运行数（独立于 liveRunCounts.terminal：那个是 agent 本轮的
+ * bash 调用，这个与 agent 无关，agent 没在跑也该亮）。
+ */
+const myTerminalRunning = computed(() => props.myTerminalRunning ?? 0)
+
 /* ---------- 底栏收纳：一行放不下时把次要控件收进「更多」 ---------- */
 
 const controlsRef = ref<HTMLElement | null>(null)
@@ -666,6 +680,7 @@ const { collapsed: controlsCollapsed } = useCollapsibleRow({
       liveElapsedText.value,
       String(liveRunCounts.value.agents),
       String(liveRunCounts.value.terminal),
+      String(myTerminalRunning.value),
       String(streaming.value),
       String(fastSupported.value),
       String(slowSupported.value),
@@ -1910,6 +1925,22 @@ defineExpose({
           <span class="live-count-num">{{ liveRunCounts.terminal }}</span>
         </span>
       </template>
+
+      <!-- 我自己打开的终端（PTY）运行数：与上面的 agent 终端计数分开，且不随
+           liveTurn 隐现——agent 没在跑时终端里照样有东西在跑。点它展开底部面板。 -->
+      <span
+        v-if="myTerminalRunning > 0"
+        class="live-count"
+        :title="t('omp.hudMyTerminalTitle')"
+        role="button"
+        tabindex="0"
+        @click="emit('open-terminal')"
+        @keydown.enter.prevent="emit('open-terminal')"
+        @keydown.space.prevent="emit('open-terminal')"
+      >
+        <MyIcon name="Monitor" class="live-count-icon is-busy is-pulse" />
+        <span class="live-count-num">{{ myTerminalRunning }}</span>
+      </span>
 
       <span class="composer-flex" />
 

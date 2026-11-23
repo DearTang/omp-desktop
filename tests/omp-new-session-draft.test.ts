@@ -22,6 +22,14 @@ import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { disposeAllSessions, getTaskSession } from '@/services/omp/session-registry'
 
+const mocks = vi.hoisted(() => ({ toast: vi.fn() }))
+
+// toast 是 MyUI 的 re-export 绑定，spyOn 拿不到可替换的槽位，必须整模块 mock
+vi.mock('@/components/MyUI', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/MyUI')>()
+  return { ...actual, toast: mocks.toast }
+})
+
 /** 每个 tab 分配唯一 mock sessionId：mock 默认把所有会话推成同一个 'mock-session'，
  *  那会让 openTasks 出现重复 taskId、activeTask 的 find 命中旧条目——mock 伪影，
  *  不是真实行为（omp 每个会话文件 id 唯一）。 */
@@ -103,6 +111,7 @@ function welcomeText(wrapper: VueWrapper): string {
 
 afterEach(() => {
   disposeAllSessions()
+  mocks.toast.mockClear()
 })
 
 enableAutoUnmount(afterEach)
@@ -176,5 +185,27 @@ describe('新建任务入口（统一进欢迎态）', () => {
     expect(getTaskSession(String(router.currentRoute.value.query.task)), '应已建立会话进程').toBeTruthy()
     expect(localStorage.getItem('omp.welcome-draft:F:\\projZ'), '发送成功应清掉草稿键').toBe(null)
     wrapper.unmount()
+  })
+
+  it('归档项目里发首条消息：重新启用的提示带上项目名', async () => {
+    localStorage.clear()
+    const { wrapper, router, pinia } = await mountWorkbench()
+    const projects = useOmpProjectsStore(pinia)
+
+    await router.push({ path: '/workbench', query: { task: 'new', cwd: 'F:\\archived2', t: '1' } })
+    await flushPromises()
+    // 进欢迎态时路由带的 cwd 已把项目恢复过一次；发送前再归档，
+    // 才能走到 sendWelcomeMessage 自己的恢复分支
+    projects.archiveProject('F:\\archived2')
+
+    await wrapper.find('.welcome-input textarea').setValue('在归档项目里继续')
+    await wrapper.find('.welcome-send-btn').trigger('click')
+    await vi.waitFor(() => expect(projects.isProjectArchived('F:\\archived2')).toBe(false), { timeout: 8000 })
+
+    const infos = mocks.toast.mock.calls
+      .filter(([, options]) => options?.type === 'info')
+      .map(([message]) => String(message))
+    // 占位符键写错时 vue-i18n 把缺失的命名参数渲染成空串：提示变成「项目「」已重新启用」
+    expect(infos).toEqual(['项目「archived2」已重新启用（原归档状态已解除）'])
   })
 })

@@ -13,13 +13,13 @@ import { computed, reactive, type ComputedRef } from 'vue'
 import type { PlanAnnotationDraft } from '@/services/omp/plan-annotations'
 
 /**
- * 详情副窗口的 tab：子智能体目录 / 终端输出 / 项目文件。
+ * 详情副窗口的 tab：子智能体目录 / 终端输出 / 项目文件 / Git。
  * 空串 = 未打开——副窗口整体由它决定显隐（全关即 hide 回主窗口全宽）。
  *
  * 「侧问」不在此列：它是往会话发消息的**写操作**，已改为居中对话框
  * （见 workbench/index.vue），不放进只读的副窗口。
  */
-export type SideTab = '' | 'agents' | 'terminal' | 'files'
+export type SideTab = '' | 'agents' | 'terminal' | 'files' | 'git'
 export interface SessionUiState {
   /** 侧问对话框开关 */
   btwOpen: boolean
@@ -39,6 +39,8 @@ export interface SessionUiState {
   hudProcOpen: boolean
   hudTerminalOpen: boolean
   hudAgentsOpen: boolean
+  /** 任务面板「我的终端」区块开合（用户手动开的 PTY tab） */
+  hudMyTerminalOpen: boolean
   /** 详情副窗口展开的子智能体详情 */
   focusedAgentId: string
   /** 详情副窗口的当前 tab（子智能体 / 终端）；空串表示副窗口关闭 */
@@ -101,6 +103,8 @@ function defaults(): SessionUiState {
     hudProcOpen: true,
     hudTerminalOpen: false,
     hudAgentsOpen: true,
+    // 「我的终端」默认收起：它只回答「我自己开了几个终端」，展开才有动作入口
+    hudMyTerminalOpen: false,
     focusedAgentId: '',
     sideTab: '',
     focusedRunId: '',

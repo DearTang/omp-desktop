@@ -1,0 +1,119 @@
+/**
+ * 视觉确认（替代浏览器）：副窗口「项目文件 + Git」tab 的挂载审计。
+ *
+ * 预览模式的 mock 会话不建 activeSession，副窗口在真实页面里挂不上来
+ * （用户浏览器里跑的是 pnpm tauri dev 的真实会话态）。这里用 VTU 直接挂
+ * TaskSidePanel，把四 tab / 分支条 / Git 面板 / 树标记的渲染结果打出来，
+ * 覆盖浏览器视觉确认要看的全部表面。
+ */
+import { describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
+import ElementPlus from 'element-plus'
+import { setupMyUII18n } from 'myui'
+import { i18n } from '@/languages'
+import TaskSidePanel from '@/views/workbench/components/TaskSidePanel.vue'
+
+setupMyUII18n(i18n)
+
+const mocks = vi.hoisted(() => ({
+  gitStatus: vi.fn(),
+  gitBranches: vi.fn(),
+  listProjectDir: vi.fn(),
+  gitSwitchBranch: vi.fn(),
+  gitCreateBranch: vi.fn(),
+}))
+
+vi.mock('@/api/omp/commands', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/api/omp/commands')>()
+  return {
+    ...actual,
+    gitStatus: mocks.gitStatus,
+    gitBranches: mocks.gitBranches,
+    gitSwitchBranch: mocks.gitSwitchBranch,
+    gitCreateBranch: mocks.gitCreateBranch,
+  }
+})
+
+vi.mock('@/services/omp/file-tree', () => ({
+  listProjectDir: mocks.listProjectDir,
+  readProjectFile: vi.fn(),
+  FILE_TREE_OPEN_EVENT: 'omp:open-file-tree',
+}))
+
+function gitStatusWithChanges() {
+  return {
+    isRepository: true,
+    gitAvailable: true,
+    repoRoot: 'F:/demo',
+    branch: 'feature/visual-check',
+    upstream: 'origin/feature/visual-check',
+    detached: false,
+    ahead: 2,
+    behind: 1,
+    operation: null,
+    identityConfigured: true,
+    changes: [
+      { path: 'src/a.ts', kind: 'modified', section: 'unstaged', added: 3, removed: 1 },
+      { path: 'src/new.ts', kind: 'added', section: 'untracked', added: 5, removed: 0 },
+    ],
+  }
+}
+
+function mountPanel() {
+  return mount(TaskSidePanel, {
+    props: { tabId: 'visual', workspace: 'F:/demo', agents: [], runs: [], detached: [] },
+    global: { plugins: [i18n, ElementPlus] },
+    attachTo: document.body,
+  })
+}
+
+/** 点 tab 条第 index 个，等渲染 */
+async function pickTab(wrapper: ReturnType<typeof mountPanel>, index: number) {
+  const tabs = wrapper.findAll('.side-tab')
+  await tabs[index]!.trigger('click')
+  await flushPromises()
+  await flushPromises()
+}
+
+describe('视觉确认 · 副窗口 git 表面', () => {
+  it('四个 tab 都在；项目文件 tab 有分支条 + 树节点 git 标记 + 目录角标', async () => {
+    mocks.gitStatus.mockResolvedValue(gitStatusWithChanges())
+    mocks.gitBranches.mockResolvedValue([
+      { name: 'feature/visual-check', isCurrent: true, upstream: 'origin/feature/visual-check', commit: 'a'.repeat(40), timestamp: 1 },
+      { name: 'main', isCurrent: false, upstream: null, commit: 'b'.repeat(40), timestamp: 2 },
+    ])
+    mocks.listProjectDir.mockImplementation(async (_cwd: string, dir: string) =>
+      dir === '' ? [{ name: 'src', path: 'src', isDir: true }] : [{ name: 'a.ts', path: 'src/a.ts', isDir: false }],
+    )
+
+    const wrapper = mountPanel()
+    await pickTab(wrapper, 2)
+
+    const texts = wrapper.findAll('.side-tab').map((t) => t.text())
+    expect(texts).toEqual(['子智能体目录', '终端输出', '项目文件', 'Git'])
+
+    // 分支条：分支名 + 领先/落后徽标
+    const branch = wrapper.find('.file-tree-branch-btn')
+    expect(branch.exists()).toBe(true)
+    expect(branch.text()).toContain('feature/visual-check')
+    expect(branch.text()).toContain('↑2')
+    expect(branch.text()).toContain('↓1')
+
+    // 展开 src：文件节点带 M 标记、目录带变更角标
+    await wrapper.find('.file-tree-node').trigger('dblclick')
+    await flushPromises()
+    await flushPromises()
+    expect(wrapper.find('.file-tree-git').text()).toBe('M')
+    expect(wrapper.find('.file-tree-git').classes()).toContain('is-modified')
+    expect(wrapper.find('.file-tree-count').text()).toBe('2')
+
+    // Git tab：面板 + 变更分组 + 分支 pill
+    await pickTab(wrapper, 3)
+    const panel = document.querySelector('.git-panel')
+    expect(panel).not.toBeNull()
+    expect(panel?.textContent).toContain('feature/visual-check')
+    expect(panel?.textContent).toContain('未暂存')
+    expect(panel?.textContent).toContain('未跟踪')
+    wrapper.unmount()
+  })
+})

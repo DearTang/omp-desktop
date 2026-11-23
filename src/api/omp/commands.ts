@@ -1307,10 +1307,20 @@ export interface SessionWorktreeCreated {
 
 /**
  * 为项目创建会话级 worktree（对齐 omp /wt 语义）：
- * 新建 wt/<时间戳> 分支、检出独立目录（~/.omp/wt 下），原检出目录不动。
+ * 新建分支、检出独立目录（~/.omp/wt 下），原检出目录不动。
+ *
+ * 三种形态：不传 = wt/<时间戳> 新分支（默认）；newBranch = 指定新分支名；
+ * checkoutBranch = 检出已有分支（会话直接跑在该分支上）。后两者二选一。
  */
-export function gitWorktreeCreate(cwd?: string): Promise<SessionWorktreeCreated> {
-  return invokeCommand<SessionWorktreeCreated>('git_worktree_create', { cwd: cwd || null })
+export function gitWorktreeCreate(
+  cwd?: string,
+  options?: { newBranch?: string; checkoutBranch?: string },
+): Promise<SessionWorktreeCreated> {
+  return invokeCommand<SessionWorktreeCreated>('git_worktree_create', {
+    cwd: cwd || null,
+    newBranch: options?.newBranch || null,
+    checkoutBranch: options?.checkoutBranch || null,
+  })
 }
 
 /** 删除 worktree（路径必须在 ~/.omp/wt 内，Rust 侧强校验） */

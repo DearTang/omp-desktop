@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { useLocale } from '@/composables/useLocale'
 import {
   MyButton,
@@ -36,6 +36,7 @@ import type {
   GitLogEntry,
   GitStatus,
 } from '@/api/omp/types'
+import { GIT_WORKSPACE_CHANGED_EVENT } from '@/services/omp/git-workspace'
 import { formatRelativeTime } from '@/utils/format'
 import GitDiffView from './GitDiffView.vue'
 import GitCommitGraph from './GitCommitGraph.vue'
@@ -45,11 +46,9 @@ import GitCommitGraph from './GitCommitGraph.vue'
  * 非空时面板自动切到「变更」页并展开该文件的 diff；文件不在变更列表里
  * （已被提交、或已被回滚）会提示一句——静默什么都不发生最让人以为功能坏了。
  */
-const props = defineProps<{ modelValue: boolean; workspace: string; preselectPath?: string }>()
-const emit = defineEmits<{ 'update:modelValue': [open: boolean] }>()
+const props = defineProps<{ workspace: string; preselectPath?: string }>()
 const { t } = useLocale()
 
-const open = computed(() => props.modelValue)
 const tab = ref<'changes' | 'branches' | 'history'>('changes')
 
 const loading = ref(false)
@@ -148,6 +147,11 @@ function reportMutation(result: GitCommandOutput): boolean {
   return false
 }
 
+/** 写操作成功：广播给文件树 / 分支条的状态源立即重拉，不等它们的 20s 轮询 */
+function notifyGitChanged(): void {
+  window.dispatchEvent(new Event(GIT_WORKSPACE_CHANGED_EVENT))
+}
+
 async function refresh(invalidateDiffs = false): Promise<void> {
   if (!props.workspace) {
     status.value = null
@@ -242,6 +246,7 @@ async function mutate(run: () => Promise<GitCommandOutput>): Promise<boolean> {
     const result = await run()
     if (!reportMutation(result)) return false
     await refresh(true)
+    notifyGitChanged()
     if (tab.value === 'branches') {
       const current = generation
       const next = await gitBranches(props.workspace)
@@ -312,6 +317,7 @@ async function commit(): Promise<void> {
     if (!reportMutation(result)) return
     commitMessage.value = ''
     includeUnstaged.value = false
+    notifyGitChanged()
     toast(t('omp.gitCommitSuccess'))
     await refresh(true)
     if (tab.value === 'history') await loadHistory(true)
@@ -433,6 +439,7 @@ async function doPull(): Promise<void> {
   try {
     const result = await gitPull(props.workspace)
     if (!reportMutation(result)) return
+    notifyGitChanged()
     toast(t('omp.gitPullSuccess'))
     await refresh(true)
     if (tab.value === 'changes') await loadBranchChanges()
@@ -449,6 +456,7 @@ async function doPush(): Promise<void> {
   try {
     const result = await gitPush(props.workspace)
     if (!reportMutation(result)) return
+    notifyGitChanged()
     toast(t('omp.gitPushSuccess'))
     await refresh(true)
   } catch (cause) {
@@ -480,6 +488,7 @@ async function createBranch(): Promise<void> {
   try {
     const result = await gitCreateBranch(props.workspace, name)
     if (!reportMutation(result)) return
+    notifyGitChanged()
     branchDialogOpen.value = false
     branchName.value = ''
     await refresh(true)
@@ -582,42 +591,59 @@ function stopAutoRefresh(): void {
 }
 
 function onFocus(): void {
-  if (open.value && !document.hidden) void refresh()
+  if (isActive && !document.hidden) void refresh()
 }
 
-watch(
-  () => props.modelValue,
-  async (value) => {
-    if (value) {
-      await refresh()
-      // 定位必须在 refresh 之后（要读 status.changes 定 section）、loadTab 之前
-      await applyPreselect()
-      void loadTab()
-      startAutoRefresh()
-      window.addEventListener('focus', onFocus)
-    } else {
-      generation += 1
-      // 世代变了，loadHistory 的 finally 不会回来复位；这里必须手动解锁，
-      // 否则下次打开面板时 historyLoading 仍是 true，被首行守卫挡成永久加载中
-      historyLoading.value = false
-      stopAutoRefresh()
-      window.removeEventListener('focus', onFocus)
-    }
-  },
-  { immediate: true },
-)
+/**
+ * 激活 / 失活对（KeepAlive 形态下的「打开 / 关闭」）：git tab 切走只失活
+ * 不卸载——提交信息草稿与已展开 diff 留住；轮询与 focus 监听随失活停掉。
+ * onMounted / onActivated 首挂会连着各跑一次，isActive 守卫保证幂等
+ * （对应弹窗时代 watch(modelValue) 的两分支语义）。
+ */
+let isActive = false
+
+async function activate(): Promise<void> {
+  if (isActive) return
+  isActive = true
+  await refresh()
+  // 等待期间可能已被切走 / 卸载（deactivate 已停掉轮询与监听）：再往下走会把
+  // 它们重新挂上，而失活不会再触发一次来收
+  if (!isActive) return
+  // 定位必须在 refresh 之后（要读 status.changes 定 section）、loadTab 之前
+  await applyPreselect()
+  if (!isActive) return
+  void loadTab()
+  startAutoRefresh()
+  window.addEventListener('focus', onFocus)
+}
+
+function deactivate(): void {
+  if (!isActive) return
+  isActive = false
+  generation += 1
+  // 世代变了，loadHistory 的 finally 不会回来复位；这里必须手动解锁，
+  // 否则下次激活时 historyLoading 仍是 true，被首行守卫挡成永久加载中
+  historyLoading.value = false
+  stopAutoRefresh()
+  window.removeEventListener('focus', onFocus)
+}
+
+onMounted(activate)
+onActivated(activate)
+onDeactivated(deactivate)
+onBeforeUnmount(deactivate)
 
 /**
- * 面板**已经开着**时又点了一个工具卡路径：modelValue 没变，上面那个 watcher 不会跑，
- * 新路径就永远不会被定位（界面看着像点了没反应）。这里补一次。
+ * 面板**已激活**时又点了一个工具卡路径：tab 没动，activate 不会跑，新路径
+ * 就永远不会被定位（界面看着像点了没反应）。这里补一次。
  *
- * 只在面板可见时处理：面板关着时 preselectPath 的写入属于「下次打开要定位的目标」，
- * 打开那一刻由上面的 watcher 负责，这里抢跑会白拉一次 git status。
+ * 只在激活时处理：失活期间的写入属于「下次激活要定位的目标」，由
+ * activate 负责，这里抢跑会白拉一次 git status。
  */
 watch(
   () => props.preselectPath,
   async () => {
-    if (!props.modelValue) return
+    if (!isActive) return
     await refresh()
     await applyPreselect()
   },
@@ -641,39 +667,17 @@ watch(
     expanded.value = []
     diffs.value = {}
     diffErrors.value = {}
-    if (open.value) {
+    if (isActive) {
       void refresh(true).then(() => loadTab())
     }
   },
 )
-
-/** 收尾：停轮询 + 摘 focus 监听 + 作废在途请求的世代。
- *
- * 必须在 onDeactivated 也调一次：工作台被 <keep-alive> 缓存，切到设置页只触发失活、
- * 不触发卸载，只挂 onBeforeUnmount 的话 20s 一次的 git status 轮询会一路空跑到
- * 缓存被 LRU 淘汰（onActivated 那边已经会重新 startAutoRefresh）。
- */
-function teardown(): void {
-  generation += 1
-  historyLoading.value = false
-  stopAutoRefresh()
-  window.removeEventListener('focus', onFocus)
-}
-
-onBeforeUnmount(teardown)
-onDeactivated(teardown)
 </script>
 
 <template>
-  <MyDialog
-    :model-value="open"
-    :title="t('omp.gitTitle')"
-    width="min(920px, calc(100vw - 48px))"
-    hide-footer
-    dismissable
-    @update:model-value="emit('update:modelValue', $event)"
-  >
-    <div class="git-panel">
+  <!-- 副窗口 git tab 的面板本体（v2.x 弹窗形态退役，见 docs/12 判例）：
+       铺满 tab、无弹窗外壳；「新建分支」仍是居中 MyDialog（表单需要模态）。 -->
+  <div class="git-panel">
       <header class="git-toolbar">
         <div class="git-tabs">
           <button type="button" :class="{ active: tab === 'changes' }" @click="tab = 'changes'">
@@ -970,12 +974,11 @@ onDeactivated(teardown)
         <p class="git-hint">{{ t('omp.gitCreateBranchFrom') }}</p>
       </div>
     </MyDialog>
-  </MyDialog>
 </template>
 
 <style scoped lang="scss">
-.git-panel { display: flex; flex-direction: column; gap: 12px; min-height: min(560px, calc(100vh - 200px)); max-height: calc(100vh - 200px); }
-.git-toolbar { display: flex; align-items: center; gap: 8px; }
+.git-panel { display: flex; flex-direction: column; gap: 12px; flex: 1 1 auto; min-height: 0; min-width: 0; }
+.git-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .git-tabs { display: flex; gap: 4px; padding: 3px; border: 1px solid var(--border-base); border-radius: $radius-md; }
 .git-tabs button { border: 0; background: transparent; color: var(--text-secondary); padding: 6px 12px; border-radius: calc($radius-md - 2px); cursor: pointer; }
 .git-tabs button.active { color: var(--text-primary); background: var(--bg-elevated); box-shadow: var(--shadow-sm); }

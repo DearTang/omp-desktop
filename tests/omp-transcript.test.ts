@@ -304,6 +304,83 @@ describe('omp transcript 归并', () => {
     expect(state.uiRequests.find((item) => item.id === 'u-editor')?.secret).toBeUndefined()
   })
 
+  it('form 帧解析为分区字段模型（omp 19.1.0+ 的 ask 工具）', () => {
+    const state = createTranscriptState()
+    applyFrame(state, frame('extension_ui_request', {
+      id: 'u-form',
+      method: 'form',
+      html: `<form>
+  <fieldset>
+    <legend>打开项目选分支的落地语义</legend>
+    <p>新建会话选定目录后如何对待分支。</p>
+    <label><input type="radio" name="branchOnOpen" value="worktree" checked> worktree 隔离（推荐）</label>
+    <label><input type="radio" name="branchOnOpen" value="checkout"> 直接 checkout 主工作区</label>
+  </fieldset>
+  <fieldset>
+    <legend>Git 管理界面的归宿</legend>
+    <label><input type="radio" name="gitHome" value="sideTab" checked> 迁入副窗口</label>
+    <input type="text" name="note" placeholder="补充说明" value="先看 P1">
+    <textarea name="extra">多行文本</textarea>
+    <input type="checkbox" name="tags" value="a" checked> A
+    <input type="checkbox" name="tags" value="b"> B
+  </fieldset>
+</form>`,
+    }))
+
+    const request = state.uiRequests[0]
+    expect(request?.kind, 'method:form 必须归为 form 而不是 unknown').toBe('form')
+    const sections = request?.form?.sections ?? []
+    expect(sections.map((section) => section.title)).toEqual(['打开项目选分支的落地语义', 'Git 管理界面的归宿'])
+
+    const branch = sections[0]?.fields[0]
+    expect(branch?.name).toBe('branchOnOpen')
+    expect(branch?.kind).toBe('choice')
+    expect(branch?.multi, 'radio 组是单选').toBe(false)
+    expect(branch?.options.map((option) => option.value)).toEqual(['worktree', 'checkout'])
+    // checked 即模型预选的推荐答案：提交前的初值
+    expect(branch?.options.find((option) => option.checked)?.value).toBe('worktree')
+
+    const second = sections[1]?.fields ?? []
+    const note = second.find((field) => field.name === 'note')
+    expect(note?.kind).toBe('text')
+    expect(note?.placeholder).toBe('补充说明')
+    expect(note?.value, 'value 属性即初值').toBe('先看 P1')
+
+    const extra = second.find((field) => field.name === 'extra')
+    expect(extra?.multiline).toBe(true)
+    expect(extra?.value).toBe('多行文本')
+
+    // 同组 checkbox 合并成一个多选字段（与 omp 的同组合并一致）
+    const tags = second.find((field) => field.name === 'tags')
+    expect(tags?.multi).toBe(true)
+    expect(tags?.options.map((option) => option.value)).toEqual(['a', 'b'])
+    expect(tags?.options.filter((option) => option.checked).map((option) => option.value)).toEqual(['a'])
+  })
+
+  it('form 帧的 html 原文保留；空 html / 缺 html 时不产生字段也不炸', () => {
+    const state = createTranscriptState()
+    applyFrame(state, frame('extension_ui_request', { id: 'u-form-raw', method: 'form', html: '<form></form>' }))
+    expect(state.uiRequests[0]?.kind).toBe('form')
+    expect(state.uiRequests[0]?.formHtml).toBe('<form></form>')
+    expect(state.uiRequests[0]?.form?.sections).toEqual([])
+    // 缺 html：kind 仍是 form，降级文案由 UI 承担
+    applyFrame(state, frame('extension_ui_request', { id: 'u-form-empty', method: 'form' }))
+    expect(state.uiRequests[1]?.kind).toBe('form')
+    expect(state.uiRequests[1]?.form?.sections).toEqual([])
+  })
+
+  it('select 未标 selected 时预选第一个可用项（omp 同款默认）', () => {
+    const state = createTranscriptState()
+    applyFrame(state, frame('extension_ui_request', {
+      id: 'u-form-select',
+      method: 'form',
+      html: '<form><select name="mode"><option value="a">A</option><option value="b">B</option></select></form>',
+    }))
+    const field = state.uiRequests[0]?.form?.sections[0]?.fields[0]
+    expect(field?.kind).toBe('choice')
+    expect(field?.options.find((option) => option.checked)?.value).toBe('a')
+  })
+
   it('optionDetails 与 initialIndex 补齐 select 帧的完整契约（18.20.0+）', () => {
     const state = createTranscriptState()
     // omp 只在「至少一项有描述」时才发 optionDetails，且它与 options **位置对齐**
@@ -540,8 +617,8 @@ describe('omp transcript 归并', () => {
     ;(session as unknown as { send: typeof send }).send = send
 
     await session.loadHistory()
-    expect(send).toHaveBeenNthCalledWith(1, 'get_messages_page', { limit: 200 })
-    expect(send).toHaveBeenNthCalledWith(2, 'get_messages_page', { cursor: 'c1', limit: 200 })
+    expect(send).toHaveBeenNthCalledWith(1, 'get_messages_page', { limit: 256 })
+    expect(send).toHaveBeenNthCalledWith(2, 'get_messages_page', { cursor: 'c1', limit: 256 })
     expect(session.state.messages.map((message) => message.id)).toEqual(['h1', 'h2'])
 
     const repeated = new OmpSession('tab-history-ring')
@@ -593,6 +670,37 @@ describe('omp transcript 归并', () => {
     expect(send).toHaveBeenCalledTimes(PAGES)
     expect(session.state.messages).toHaveLength(total)
     expect(session.historyProgress.value).toMatchObject({ loading: false, loaded: total, total, truncated: false })
+  })
+
+  /**
+   * 回归：翻页期间不得把消息写进 state。
+   *
+   * 分页从最老一页开始，逐页 merge 会让渲染窗口「贴旧追新」——打开历史会话先
+   * 看到最老的一页，视口再被每页新内容一路推到最新。攒页 + 一次性提交后，
+   * 每页到达时 messages 仍为空（UI 停在「正在加载历史」占位），翻完一次渲染。
+   */
+  it('翻页中途不落消息：攒页到最后一并提交，打开会话直接停在最新内容', async () => {
+    const session = new OmpSession('tab-history-defer')
+    const PAGES = 3
+    const seenLengths: number[] = []
+    const send = vi.fn().mockImplementation(async (_type: string, payload: Record<string, unknown>) => {
+      const page = typeof payload.cursor === 'string' ? Number(payload.cursor.replace('c', '')) : 0
+      // 每次响应到达时（合并前）都不该已有消息
+      seenLengths.push(session.state.messages.length)
+      return {
+        messages: [{ id: `m${page}`, role: 'user', content: `第 ${page} 页` }],
+        totalMessages: PAGES,
+        ...(page + 1 < PAGES ? { nextCursor: `c${page + 1}` } : {}),
+      }
+    })
+    ;(session as unknown as { send: typeof send }).send = send
+
+    await session.loadHistory()
+
+    expect(seenLengths).toEqual([0, 0, 0])
+    expect(session.state.messages.map((message) => message.id)).toEqual(['m0', 'm1', 'm2'])
+    // 提交后进度才补齐 retained/truncated；加载态随 finally 收尾
+    expect(session.historyProgress.value).toMatchObject({ loading: false, loaded: PAGES, total: PAGES, truncated: false })
   })
 
   it('默认只保留最近若干条，并在进度里如实标出丢了多少', async () => {

@@ -184,8 +184,9 @@ describe('核心 UI 可访问性源码契约', () => {
     const sidebar = read('src/layouts/WorkbenchSidebar.vue')
     const composer = read('src/views/workbench/components/ComposerBar.vue')
 
-    // 位置：项目栏里，紧跟「新建任务」的 + 之后（窗口键靠 .project-bar 的 padding 让位）
-    const plusAt = workbenchTemplate.indexOf("query: { task: 'new', cwd: currentProjectPath")
+    // 位置：项目栏里，紧跟「新建任务」下拉之后（窗口键靠 .project-bar 的 padding 让位）。
+    // 「新建任务」从裸按钮改为 MyDropdown（选分支入口同驻），锚点取下拉的 command 处理器
+    const plusAt = workbenchTemplate.indexOf('onNewSessionCommand')
     const popoverAt = workbenchTemplate.indexOf('<MyPopover', plusAt)
     expect(plusAt).toBeGreaterThan(-1)
     expect(popoverAt).toBeGreaterThan(plusAt)
@@ -225,8 +226,9 @@ describe('核心 UI 可访问性源码契约', () => {
     expect(dock).toContain('class="dock-running"')
     expect(dock).toContain('terminalStore.runningCount > 0')
 
-    // PTY id 必须带实例序号：props.tabId 是 `${sessionKey}:${cwd}`，而刷新页面不递增
-    // sessionKey —— 重挂载的新实例会拿到同一个 tabId，旧实例晚到的 pty-exit 会打上来
+    // PTY id 必须带实例序号：props.tabId 在多终端下是稳定的 `${ownerKey}#${seq}`，
+    // 但「刷新页面」不递增 seq —— 重挂载的新实例会拿到同一个 tabId，旧实例晚到的
+    // pty-exit 会打上来
     expect(view).toContain("const ptyId: string = `${props.tabId}#${(ptySeq += 1)}`")
     expect(view).not.toMatch(/\b(startPty|stopPty|resizePty|sendPtyInput)\(\s*props\.tabId/)
     // pty-output 与 pty-exit 两个监听器都得先按 ptyId 过滤。pty-output 那条
@@ -235,15 +237,17 @@ describe('核心 UI 可访问性源码契约', () => {
     expect(view.match(/if \(payload\.tabId !== ptyId[^)]*\) return/g) ?? []).toHaveLength(2)
 
     // 起来 / pty-exit / 卸载三处都要记账：少一处就留下永久亮着的假运行点。
+    // 账本键是 props.tabId（稳定），不是带实例序号的 ptyId——重挂载的新实例
+    // 与旧实例 tabId 相同，账本必须认 tabId 才不会把两者混为一谈。
     // 断言「位置」而不是「出现次数」——合法的第四处（如 onDeactivated）不该把测试打红
-    expect(view).toContain('terminalStore.markRunning(ptyId)')
+    expect(view).toContain('terminalStore.markRunning(props.tabId, props.cwd, props.ownerKey)')
     const teardownAt = view.indexOf('function teardown()')
     const exitListenerAt = view.indexOf("listenChannel('pty-exit'")
     expect(teardownAt).toBeGreaterThan(-1)
     expect(exitListenerAt).toBeGreaterThan(teardownAt)
     // teardown 与退出监听各清一次账
-    expect(view.slice(teardownAt, exitListenerAt)).toContain('terminalStore.markExited(ptyId)')
-    expect(view.slice(exitListenerAt)).toContain('terminalStore.markExited(ptyId)')
+    expect(view.slice(teardownAt, exitListenerAt)).toContain('terminalStore.markExited(props.tabId)')
+    expect(view.slice(exitListenerAt)).toContain('terminalStore.markExited(props.tabId)')
     // 退出监听先于 startPty 注册，shell 秒退时退出事件会排在 startPty 响应之前：
     // 没有这道闩锁，随后的 markRunning 会把一个已经死掉的 PTY 登记成「运行中」，
     // 顶栏绿点此后再也灭不掉
