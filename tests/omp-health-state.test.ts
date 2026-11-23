@@ -61,6 +61,7 @@ function installedStatus(): OmpInstallStatus {
     error: '',
     runtimeError: '',
     bunSource: 'npm_global',
+    managedBy: '',
   }
 }
 
@@ -346,5 +347,49 @@ describe('omp 一键安装 / 修复', () => {
 
     expect(result?.ok).toBe(false)
     expect(health.installError.value).toContain('Bun runtime must be >= 1.4.4')
+  })
+})
+
+describe('omp 由第三方管理器托管更新', () => {
+  it('托管态优先于 outdated：有更新也升不了，不能显示成「有更新」诱导用户点无效按钮', async () => {
+    const health = await createHealth()
+    mocks.checkOmpInstall.mockResolvedValueOnce({
+      ...installedStatus(),
+      // 本机实测：Tern 把自己装的 omp.exe 放进 PATH 首位，`omp update` 对它
+      // 只回一句「由 Tern 更新」就退出 0 —— 桌面端渠道命令必然空转
+      version: '19.0.1',
+      path: 'C:\\Users\\argus\\AppData\\Local\\Tern\\omp\\bin\\omp.exe',
+      managedBy: 'Tern',
+    })
+    mocks.fetchLatestOmpVersion.mockResolvedValueOnce({ latest: '19.1.0', source: 'npm', upstream: '' })
+
+    await health.check(true)
+
+    expect(health.managedBy.value).toBe('Tern')
+    expect(health.status.value).toBe('managed')
+  })
+
+  it('托管态点更新不跑渠道命令，直接提示去管理器里升', async () => {
+    const health = await createHealth()
+    mocks.checkOmpInstall.mockResolvedValueOnce({ ...installedStatus(), managedBy: 'Tern' })
+
+    await health.check(true)
+    mocks.updateOmp.mockClear()
+
+    await health.update()
+
+    // 空跑一次必然失败的命令只会让用户白等几十秒，且仍得不到可行动作
+    expect(mocks.updateOmp).not.toHaveBeenCalled()
+  })
+
+  it('非托管安装不进入托管态（字段为空串）', async () => {
+    const health = await createHealth()
+    mocks.checkOmpInstall.mockResolvedValueOnce({ ...installedStatus(), version: '19.0.1' })
+    mocks.fetchLatestOmpVersion.mockResolvedValueOnce({ latest: '19.1.0', source: 'npm', upstream: '' })
+
+    await health.check(true)
+
+    expect(health.managedBy.value).toBe('')
+    expect(health.status.value).toBe('outdated')
   })
 })

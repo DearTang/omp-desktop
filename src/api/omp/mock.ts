@@ -1691,6 +1691,7 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
         error: '',
         runtimeError: '',
         bunSource: 'standalone',
+        managedBy: '',
       } as T
     case 'install_omp':
       return {

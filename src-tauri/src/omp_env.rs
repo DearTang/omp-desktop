@@ -59,6 +59,11 @@ pub struct OmpInstallStatus {
     /// unknown。前端据此给出与一键修复一致的手动命令（npm 全局渠道的 bun 只能
     /// 用 npm 升，bun.sh 官方脚本装到 ~/.bun/bin 对它无效）。
     pub bun_source: String,
+    /// 「这份 omp 由谁托管更新」：空 = 桌面端自己的渠道（script / bun / npm…）。
+    /// 非空是第三方管理器的名字（典型：Tern 把它装的 omp.exe 写进 PATH 首位，
+    /// 并让 `omp update` 只回一句「由 Tern 更新」就退出 0）。此时桌面端的更新
+    /// 命令对它一律无效，只能提示用户去那个管理器里升。
+    pub managed_by: String,
 }
 
 /// 检测不到用户配置时的回退 registry
@@ -465,6 +470,53 @@ fn platform_key() -> &'static str {
     }
 }
 
+/// 「第三方管理器托管了这份 omp 的更新」的识别（纯函数）。
+///
+/// 背景：Tern（终端）会把自己下载的 omp.exe 装到 `%LOCALAPPDATA%\Tern\omp\bin`
+/// 并写进用户 PATH 首位，同时让 omp 内置的自更新对这份安装只回一句
+/// 「…is installed and kept up to date by Tern; update it from Tern.」就**退出 0**。
+/// 桌面端据此判「更新成功」、版本却纹丝不动，用户只看到一句「请重试」，
+/// 而界面上根本没有渠道可切——重试多少次都一样。
+///
+/// 识别的是 omp 的输出句式而不是路径：路径规则（`infer_channel`）回答的是
+/// 「这份是谁装的」，这里要回答的是「这份归谁更新」，两者可以不一致
+/// （Tern 装的 omp 在 bun 全局目录里也是 bun 渠道，但更新仍归 Tern）。
+///
+/// 句式会随第三方产品改动而失效：失其时退化成「更新命令退出码 0 但版本没动」
+/// 的既有提示（`omp.updateNoVersionChange`），不比现在差。匹配保守——
+/// 只认「is installed and kept up to date by X; update it from X」这一种完整句式，
+/// 不做模糊推断，避免把 omp 自己的正常输出误判成托管。
+pub fn omp_managed_by(output: &str) -> String {
+    // 取首个非空行：这句提示可能跟在 `Current version: …` 之后
+    let line = output
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    // 例：C:\...\omp.exe is installed and kept up to date by Tern; update it from Tern.
+    let marker = "is installed and kept up to date by ";
+    let Some(rest) = line.split_once(marker).map(|(_, rest)| rest) else {
+        return String::new();
+    };
+    // 管理器名到分号为止；分号后是 "update it from <manager>."
+    let (manager, tail) = match rest.split_once(';') {
+        Some((manager, tail)) => (manager, tail),
+        None => return String::new(),
+    };
+    let manager = manager.trim();
+    if manager.is_empty() {
+        return String::new();
+    }
+    // 尾巴必须是 "update it from <同一个管理器>"：两句对不上说明句式已变，
+    // 宁可不识别，也不把一个未知来源的输出标成托管。尾巴末尾可能带句点
+    // （原文是 `… update it from Tern.`），先剥掉再比对。
+    let tail = tail.trim().trim_end_matches('.');
+    if !tail.starts_with("update it from") || !tail.ends_with(manager) {
+        return String::new();
+    }
+    manager.to_string()
+}
+
 /// 带超时的 wait_with_output：轮询退出状态，超时则杀掉子进程并判定检测失败。
 /// 超时预算由调用方给：安装检查要快（VERSION_TIMEOUT），更新后的首次启动要宽
 /// （HEALTH_PROBE_TIMEOUT，冷启动要落位原生二进制）。
@@ -523,6 +575,7 @@ fn not_installed(path: String, arch: &str, npm_registry: String, error: String) 
         error,
         runtime_error: String::new(),
         bun_source,
+        managed_by: String::new(),
     }
 }
 
@@ -536,11 +589,39 @@ fn bun_source_key(source: &BunSource) -> String {
     .to_string()
 }
 
-/// 只给状态上报用的 bun 来源（找不到 bun 时按 unknown）。
+/// 「只给状态上报用的 bun 来源（找不到 bun 时按 unknown）。」
 fn bun_source_of(omp_path: &str) -> BunSource {
     detect_bun_exe(omp_path)
         .map(|(_, source)| source)
         .unwrap_or(BunSource::Unknown)
+}
+
+/// 跑一次 `omp update --check`，把它的输出交回给 `omp_managed_by` 判托管。
+///
+/// 为什么不看路径：`infer_channel` 回答「这份是谁装的」，托管问的是「这份归谁
+/// 更新」——Tern 装的 omp 放在 bun 全局目录里仍是 bun 渠道，但更新归 Tern。
+/// 只有 omp 自己知道它这份归不归自更新管，所以直接问它。
+///
+/// `--check` 是**只读**的（实测 Tern 托管下输出一句提示、退出码 0，不改任何东西），
+/// 失败时返回空串 = 「不托管」，不影响检测主流程。
+fn probe_managed_by() -> String {
+    match spawn_omp(&["update", "--check"], None)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => match wait_with_timeout(child) {
+            Ok(output) => {
+                let stdout = crate::omp_bin::decode_child_output(&output.stdout);
+                let stderr = crate::omp_bin::decode_child_output(&output.stderr);
+                // 这句提示在 stdout 与 stderr 都见过（Tern 走 stderr），两路都看
+                format!("{stdout}\n{stderr}")
+            }
+            Err(_) => String::new(),
+        },
+        Err(_) => String::new(),
+    }
 }
 
 fn check_omp_install_impl() -> OmpInstallStatus {
@@ -599,7 +680,18 @@ fn check_omp_install_impl() -> OmpInstallStatus {
         },
         runtime_error: String::new(),
         bun_source,
+        managed_by: if unparsable {
+            String::new()
+        } else {
+            omp_managed_by(&probe_managed_by())
+        },
     }
+}
+
+/// 当前这份 omp 是否由第三方管理器托管更新（`probe_managed_by` + 判定）。
+fn managed_omp_of_current_install() -> Option<String> {
+    let manager = omp_managed_by(&probe_managed_by());
+    (!manager.is_empty()).then_some(manager)
 }
 
 /// 启动健康检查会 spawn omp 进程（冷启动可达秒级）：同步命令跑主线程会冻结 UI，
@@ -650,6 +742,11 @@ pub async fn environment_report() -> String {
     }
     if !status.runtime_error.is_empty() {
         report.push_str(&format!("｜运行时报错：{}", status.runtime_error));
+    }
+    if !status.managed_by.is_empty() {
+        // 托管安装：渠道名会骗人（Tern 装在 bun 全局目录仍是 bun 渠道），
+        // 排障时第一眼要看见「这份不归桌面端管」
+        report.push_str(&format!("｜更新由 {} 托管", status.managed_by));
     }
     report
 }
@@ -1109,6 +1206,27 @@ fn run_update(channel: &str, target_version: Option<&str>) -> Result<OmpUpdateRe
 
     let argv = update_argv(&channel, pinned).ok_or_else(|| format!("未支持的安装渠道：{channel}"))?;
     log::info!("omp 更新开始：channel={channel} command={}", argv.join(" "));
+
+    // 托管安装：更新归第三方管理器（Tern 之类），桌面端的更新命令对它永远无效
+    // —— `omp update` 对这类安装只回一句「由 X 更新」就退出 0，跑完版本纹丝不动，
+    // 用户反复点「更新」只看到「请重试」，而界面上没有渠道可切。
+    // 直接拒绝，把「去 X 里升」说清楚，别空跑一次命令再让人重试。
+    if let Some(manager) = managed_omp_of_current_install() {
+        log::warn!("omp 由 {manager} 托管更新，跳过桌面端更新命令（channel={channel}）");
+        return Ok(OmpUpdateResult {
+            ok: false,
+            channel,
+            command: argv.join(" "),
+            output: String::new(),
+            exit_code: None,
+            version_before: probe_version_with_timeout(HEALTH_PROBE_TIMEOUT).0,
+            version_after: String::new(),
+            error: format!(
+                "这份 omp 由 {manager} 管理更新（{manager} 装的这份不受 omp update 与桌面端渠道命令影响）。请在 {manager} 里升级，或改用官方安装脚本装一份归桌面端管理的 omp"
+            ),
+        });
+    }
+
     // 更新前把 bun 顶到 omp 要求的水平：更新命令都不动 bun，而 omp 新版的 engines
     // 会抬高 bun 下限（18.14.2 起 1.4.4）——不升就是「换包成功、omp 起不来」。
     // 失败不阻断：健康检查 + 回滚兜底（2026-11-01 实测事故的根因）。
@@ -2989,6 +3107,70 @@ mod tests {
         // 前缀里没有 node_modules、磁盘上也没有对应包目录：不能凭空判成 npm。
         // 用一个保证不存在的目录，否则本机若恰好装在该路径下会命中（推断本就读盘）。
         assert_eq!(infer_channel("/nonexistent-omp-prefix-xyz/omp"), "unknown");
+    }
+
+    /* ---------- 第三方托管更新的识别 ---------- */
+
+    #[test]
+    fn 托管提示_识别出管理器名() {
+        // 2026-11-22 本机实测原文（Tern 0.9.29 装的 omp 19.0.1）。
+        // Tern 这句走 stderr，`probe_managed_by` 把 stdout 与 stderr 合起来喂进来，
+        // 所以这里只验纯函数本身对这句话的判定。
+        assert_eq!(
+            omp_managed_by(
+                "C:\\Users\\argus\\AppData\\Local\\Tern\\omp\\bin\\omp.exe is installed and kept up to date by Tern; update it from Tern."
+            ),
+            "Tern"
+        );
+    }
+
+    #[test]
+    fn 托管提示_非首行也认() {
+        // 提示跟在别的输出后面（合并 stderr 时前面会多出空行），
+        // 只扫首个非空行之外的整段都要能命中
+        assert_eq!(
+            omp_managed_by(
+                "\nC:\\Users\\x\\.bun\\bin\\omp.exe is installed and kept up to date by Tern; update it from Tern.\n"
+            ),
+            "Tern"
+        );
+        // omp 自己的正常输出没有这句
+        assert_eq!(omp_managed_by("Current version: 19.1.0\nAlready up to date"), "");
+    }
+
+    #[test]
+    fn 托管提示_管理器名带空格也认() {
+        // 名字到分号为止，含空格的产品名不该被截断
+        assert_eq!(
+            omp_managed_by(
+                "/opt/Some Tool/bin/omp is installed and kept up to date by Some Tool; update it from Some Tool."
+            ),
+            "Some Tool"
+        );
+    }
+
+    #[test]
+    fn omp_自己的输出不判成托管() {
+        // 只认「is installed and kept up to date by X; update it from X」完整句式：
+        // 缺任一半都说明不是托管提示，宁可漏判也不误判（误判会拦住正常更新）
+        assert_eq!(omp_managed_by("omp/19.1.0"), "");
+        assert_eq!(omp_managed_by("Already up to date"), "");
+        assert_eq!(omp_managed_by("Current version: 19.1.0\nAlready up to date"), "");
+        // 只有前半句
+        assert_eq!(
+            omp_managed_by("/opt/x/bin/omp is installed and kept up to date by Foo"),
+            ""
+        );
+        // 前后管理器名不一致：句式已变，不认
+        assert_eq!(
+            omp_managed_by(
+                "/opt/x/bin/omp is installed and kept up to date by Foo; update it from Bar."
+            ),
+            ""
+        );
+        // 空串 / 纯空白
+        assert_eq!(omp_managed_by(""), "");
+        assert_eq!(omp_managed_by("   \n  "), "");
     }
 
     #[test]

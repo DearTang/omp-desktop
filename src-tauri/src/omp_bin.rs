@@ -156,7 +156,31 @@ fn fallback_omp_dirs() -> Vec<String> {
     dirs
 }
 
+/// 目录是否属于「第三方管理器托管的 omp 安装」（纯路径规则，不跑子进程）。
+///
+/// 与 `omp_env::omp_managed_by` 分工：那边跑 `omp update --check` 看 omp 自己的
+/// 输出，准确但不能进同步热路径（起一次子进程秒级，而 `omp_install_dirs` 被
+/// `resolve_omp_direct_launch`（每次起会话）与 `direct_launch_diagnosis` 反复走）。
+/// 这里只认路径特征，用于「PATH 上同时有托管与非托管两份 omp 时优先选非托管那份」。
+///
+/// 只收录已知托管方的目录布局：Tern 把自己下载的 omp.exe 放在
+/// `%LOCALAPPDATA%\Tern\omp\bin` 并写进 PATH 首位（2026-11-22 实测）。
+/// 认不出的目录一律按「非托管」处理——漏判只意味着维持现状（按 PATH 顺序选），
+/// 误判才会让桌面端跳过一份本来可用的安装。
+#[cfg(target_os = "windows")]
+fn is_managed_omp_dir(dir: &str) -> bool {
+    let lower = dir.replace('\\', "/").to_ascii_lowercase();
+    lower.contains("/tern/omp/bin")
+}
+
 /// 所有 omp 安装目录：先 PATH（用户实际命中的顺序），再已知安装目录。
+///
+/// 收集后统一按「非托管安装优先、托管安装在后」排：第三方管理器（Tern 之类）
+/// 会把自己那份写进 PATH 首位，而它的 `omp update` 只回一句「由 X 更新」就退出
+/// 0 —— 桌面端若按 PATH 顺序选中它，更新按钮对这份永远无效（点了版本不动）。
+/// 只要机器上还有一份归桌面端管得了的（npm / bun / 官方脚本，含 PATH 外的
+/// bun 全局布局），就选那份，才有得更新。
+/// 只有一份 omp 时行为与原来完全一致（不引入「宁可没有也不要托管」的新失败态）。
 #[cfg(target_os = "windows")]
 fn omp_install_dirs() -> Vec<String> {
     let mut dirs: Vec<String> = Vec::new();
@@ -177,6 +201,9 @@ fn omp_install_dirs() -> Vec<String> {
             push(dir, &mut dirs);
         }
     }
+    // 稳定排序：组内保持上面的原有顺序（PATH 顺序 → 已知目录），
+    // 只把托管的整组挪到后面
+    dirs.sort_by_key(|dir| is_managed_omp_dir(dir));
     dirs
 }
 
@@ -468,8 +495,8 @@ mod tests {
     };
     #[cfg(target_os = "windows")]
     use super::{
-        apply_omp_path, extend_path_override, omp_entry_candidates, omp_exe_in_dir,
-        omp_session_command_line, resolve_omp_direct_launch,
+        apply_omp_path, extend_path_override, is_managed_omp_dir, omp_entry_candidates,
+        omp_exe_in_dir, omp_install_dirs, omp_session_command_line, resolve_omp_direct_launch,
     };
 
 
@@ -632,6 +659,111 @@ mod tests {
         assert!(!has_path, "没有覆盖时不该注入 PATH（让子进程继承进程环境）");
 
         set_path_override(before.map(|p| p.to_string_lossy().to_string()));
+    }
+
+    /* ---------- PATH 命中排序：非托管安装优先 ---------- */
+
+    /// 建一个「装着 omp 的目录」（只放 omp.exe 桩，够 omp_exe_in_dir 判定）。
+    #[cfg(target_os = "windows")]
+    fn make_omp_dir(root: &std::path::Path, rel: &str) -> std::path::PathBuf {
+        let dir = root.join(rel);
+        std::fs::create_dir_all(&dir).expect("create omp dir");
+        std::fs::write(dir.join("omp.exe"), b"stub").expect("write omp.exe");
+        dir
+    }
+
+    /// Tern 托管布局的目录：`<root>/Tern/omp/bin`（`is_managed_omp_dir` 认的路径）。
+    #[cfg(target_os = "windows")]
+    fn make_tern_dir(root: &std::path::Path) -> std::path::PathBuf {
+        make_omp_dir(root, "Tern/omp/bin")
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn path_上同时有托管与非托管时_非托管排前面() {
+        // 2026-11-22 用户实测：Tern 把自己那份写进 PATH 首位，桌面端按序选中它，
+        // 而它的 `omp update` 只回「由 Tern 更新」就退出 0 —— 更新按钮点了永远无效。
+        // 排序必须让 PATH 上另有的那份（npm / bun / 官方脚本）排在托管份之前。
+        let _guard = path_override_lock();
+        let root = std::env::temp_dir().join("omp_bin_test_managed_first");
+        let _ = std::fs::remove_dir_all(&root);
+        let managed = make_tern_dir(&root).to_string_lossy().to_string();
+        let other = make_omp_dir(&root, "bun-global").to_string_lossy().to_string();
+        let before = effective_path();
+        set_path_override(Some(format!("{managed};{other}")));
+
+        let dirs = omp_install_dirs();
+
+        // 断言两者的相对顺序（不假定它们占据前两位）：known_omp_dirs 会把本机真实的
+        // bun 全局 bin 追加到尾部，那是另一条独立链路，与这里的排序无关。
+        let at = |target: &str| dirs.iter().position(|d| d == target);
+        let (managed_at, other_at) = (at(&managed), at(&other));
+        assert!(other_at.is_some() && managed_at.is_some(), "两个目录都应被收录");
+        assert!(
+            other_at < managed_at,
+            "非托管安装应排在托管安装之前：managed={managed_at:?} other={other_at:?}"
+        );
+
+        set_path_override(before.map(|p| p.to_string_lossy().to_string()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn path_上只有托管份时行为不变() {
+        // 只有一份 omp（且是托管的）时不能把它筛掉：那会让桌面端从「能跑但更新不了」
+        // 退化成「找不到 omp」，比现状更糟。保持原序即可。
+        let _guard = path_override_lock();
+        let root = std::env::temp_dir().join("omp_bin_test_managed_only");
+        let _ = std::fs::remove_dir_all(&root);
+        let managed = make_tern_dir(&root).to_string_lossy().to_string();
+        let before = effective_path();
+        set_path_override(Some(managed.clone()));
+
+        let dirs = omp_install_dirs();
+
+        // 托管份不能被筛掉：PATH 上只有它一份时它必须在结果里（位置可能被本机真实的
+        // bun 全局 bin 抢先，那是 known_omp_dirs 那条独立链路，与本次排序无关）。
+        assert!(
+            dirs.iter().any(|d| d == &managed),
+            "只有托管份时也必须保留它，否则桌面端会从「更新不了」退化成「找不到 omp」"
+        );
+        set_path_override(before.map(|p| p.to_string_lossy().to_string()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn path_上都不托管时保持原序() {
+        // 没有托管份时排序必须是恒等的：不能因为这次调整改变了正常机器的选择顺序。
+        let _guard = path_override_lock();
+        let root = std::env::temp_dir().join("omp_bin_test_none_managed");
+        let _ = std::fs::remove_dir_all(&root);
+        let first = make_omp_dir(&root, "npm-global").to_string_lossy().to_string();
+        let second = make_omp_dir(&root, "bun-global").to_string_lossy().to_string();
+        let before = effective_path();
+        set_path_override(Some(format!("{first};{second}")));
+
+        let dirs = omp_install_dirs();
+
+        // 同样只断言相对顺序：本机真实的 bun 全局 bin 可能被追加到尾部
+        let at = |target: &str| dirs.iter().position(|d| d == target);
+        assert!(at(&first) < at(&second), "原 PATH 顺序应保持：{first} 在 {second} 前");
+
+        set_path_override(before.map(|p| p.to_string_lossy().to_string()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn 托管目录判定只认_tern_布局() {
+        // 保守匹配：认不出的按非托管处理。误判会让桌面端跳过一份本来可用的安装，
+        // 比漏判（维持现状）糟，所以这里把边界钉住。
+        assert!(is_managed_omp_dir("C:\\Users\\x\\AppData\\Local\\Tern\\omp\\bin"));
+        assert!(is_managed_omp_dir("c:/users/x/appdata/local/tern/omp/bin"));
+        assert!(!is_managed_omp_dir("C:\\Users\\x\\.bun\\bin"));
+        assert!(!is_managed_omp_dir("G:\\npmRepo"));
+        assert!(!is_managed_omp_dir("C:\\Users\\x\\AppData\\Roaming\\npm"));
     }
 
     #[test]

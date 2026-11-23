@@ -13,7 +13,17 @@ import type { OmpInstallChannel, OmpPlatform } from '@/config/ompInstall'
 import { guidesForPlatform, installCommandOf, resolveGuide } from '@/config/ompInstall'
 import { fetchLatestOmpVersion, isVersionOutdated } from '@/services/omp/omp-version'
 
-export type OmpHealthStatus = 'unknown' | 'checking' | 'missing' | 'broken' | 'outdated' | 'latest' | 'error'
+export type OmpHealthStatus =
+  | 'unknown'
+  | 'checking'
+  | 'missing'
+  | 'broken'
+  /** 第三方管理器托管更新（如 Tern 把自己装的 omp 放进 PATH 首位）：桌面端的
+   *  更新命令对这份安装一律无效，界面只引导用户去那个管理器里升级 */
+  | 'managed'
+  | 'outdated'
+  | 'latest'
+  | 'error'
 
 /** 两次真实检测之间的最小间隔（毫秒），避免设置页与启动提示重复请求 */
 const CHECK_THROTTLE = 30 * 1000
@@ -33,6 +43,8 @@ const error = ref('')
 const runtimeError = ref('')
 /** omp 实际使用的那份 bun 的来源：npm_global / standalone / unknown */
 const bunSource = ref('unknown')
+/** 这份 omp 的更新由谁托管：空 = 桌面端自己的渠道；非空 = 第三方管理器名（Tern…） */
+const managedBy = ref('')
 
 /**
  * broken 状态的诊断文案：把 omp 的原始英文报错翻成可读的中文。
@@ -72,6 +84,9 @@ const status = computed<OmpHealthStatus>(() => {
   if (!checkedAt.value) return 'unknown'
   if (error.value) return 'error'
   if (!installed.value) return runtimeError.value ? 'broken' : 'missing'
+  // 托管优先于 outdated/latest：有更新也升不了，显示成「有更新」只会诱导用户
+  // 点一个注定无效的按钮
+  if (managedBy.value) return 'managed'
   if (!latest.value) return 'error'
   return isVersionOutdated(current.value, latest.value) ? 'outdated' : 'latest'
 })
@@ -134,6 +149,7 @@ async function check(force = false): Promise<void> {
     platform.value = installState.platform || platform.value
     configDir.value = info?.configDir ?? ''
     bunSource.value = installState.bunSource || 'unknown'
+    managedBy.value = installState.managedBy || ''
 
     if (installState.installed) {
       // 版本天花板按渠道取：npm / bun 装的那份只能升到 npm registry 上的版本，
@@ -198,6 +214,13 @@ function firstLine(text: string): string {
  */
 async function update(): Promise<void> {
   if (updating.value) return
+  // 托管安装：桌面端的渠道命令对这份 omp 一律无效（Rust 侧同样会拒绝），
+  // 不空跑一次命令再让人重试 —— 直接说清「去 X 里升」。
+  // 这里的判定是保险：正常路径下托管时 status 已是 managed，按钮根本不出现。
+  if (managedBy.value) {
+    toast(translate('omp.updateManagedBy', { manager: managedBy.value }), { type: 'warning' })
+    return
+  }
   updating.value = true
   updateOutput.value = ''
   updateError.value = ''
@@ -385,6 +408,7 @@ export function useOmpHealth() {
     runtimeError,
     diagnosis,
     bunSource,
+    managedBy,
     retryable,
     checkedAt,
     preview,

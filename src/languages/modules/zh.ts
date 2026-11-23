@@ -3434,6 +3434,12 @@ export default {
     updateThenRecheck: '更新完成后重启会话即可生效，可点击「重新检测」确认版本。',
     later: '稍后',
     statusBroken: '无法启动',
+    statusManaged: '由 {manager} 管理更新',
+    updateManagedOpen: '去 {manager} 更新',
+    updateManagedBy: '这份 omp 由 {manager} 管理更新，请在 {manager} 内升级',
+    updateManagedHint:
+      '当前生效的 omp 是 {manager} 安装并管理的（{path}），桌面端的更新命令对这份安装无效，请在 {manager} 内升级；或改用官方安装脚本装一份归桌面端管理的 omp。',
+    updateManagedUnknownSite: '这份 omp 由 {manager} 管理更新，请在 {manager} 内升级',
     installGuideTitleMissing: '安装 omp CLI',
     installGuideTitleRepair: '修复 omp CLI',
     installGuideBrokenMessage: '已找到 omp（{path}），但无法启动。',

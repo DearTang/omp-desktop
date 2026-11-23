@@ -1127,6 +1127,13 @@ export interface OmpInstallStatus {
    * 决定「一键修复」升 bun 用哪条命令——npm 全局安装的 bun 只能靠 npm 升。
    */
   bunSource: string
+  /**
+   * 「这份 omp 的更新由谁托管」：空 = 桌面端自己的渠道（script / bun / npm）。
+   * 非空是第三方管理器的名字（典型：Tern 把自己装的 omp.exe 放到 PATH 首位，
+   * 并让 `omp update` 只回一句「由 Tern 更新」就退出 0）。此时桌面端的更新
+   * 命令对这份安装一律无效，界面要引导用户去那个管理器里升级。
+   */
+  managedBy: string
 }
 
 /**

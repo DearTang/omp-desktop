@@ -11,12 +11,13 @@
  */
 import { computed, onMounted, ref } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyAlert, MyButton, MyTag, MyToggle } from '@/components/MyUI'
+import { MyAlert, MyButton, MyTag, MyToggle, toast } from '@/components/MyUI'
 import { useOmpHealth } from '@/composables/useOmpHealth'
 import { useAppUpdateStore } from '@/stores/modules/app-update'
 import { useOmpAutoUpdate } from '@/composables/useOmpAutoUpdate'
 import { compareVersions } from '@/services/omp/omp-version'
 import { fetchRecommendedOmpVersion } from '@/services/omp/recommended-version'
+import { openExternalUrl } from '@/utils/external-url'
 import { formatDateTime } from '@/utils/format'
 
 defineOptions({ name: 'AboutUpdateSection' })
@@ -84,6 +85,45 @@ const belowRecommended = computed(
 /** 点「修复」：打开安装引导对话框（会话失败兜底与启动检测共用的同一入口） */
 function openOmpGuide(): void {
   health.openGuide()
+}
+
+/**
+ * 托管方（管理器）的站点：按钮「去 X 更新」的落点。
+ *
+ * 只收录已知的托管方：名单来自 Rust 侧 `omp_managed_by` 能识别的那句
+ * 「is installed and kept up to date by X; update it from X」。认不出来的管理器
+ * （Rust 换了新托管方、句式未收录）返回空串，按钮退化为纯文字说明——宁可不给
+ * 一个可能错的链接，也不替第三方产品瞎指一个去处。
+ */
+const MANAGED_BY_SITES: Record<string, string> = {
+  // Tern（Stencil 的终端）自带 omp，装在 %LOCALAPPDATA%\Tern\omp\bin
+  Tern: 'https://stencil.so/tern',
+}
+
+/** 托管方站点；未知托管方为空串 */
+const managedBySite = computed(() => MANAGED_BY_SITES[health.managedBy.value] ?? '')
+
+/**
+ * 点「去 X 更新」：已知托管方开官网，未知的只说明（按钮此时也无处可去）。
+ *
+ * 走 `@/utils/external-url` 而不是 api 层的 openExternalUrl：外链用它打开是仓库
+ * 统一约定（侧栏 / 面包屑同款），且它不依赖 Tauri invoke，远程端（手机/浏览器）
+ * 同样能跳——桌面端与远程端跑的是同一份 src/。
+ */
+function openManagedBySite(): void {
+  const site = managedBySite.value
+  if (!site) {
+    toast(t('omp.updateManagedUnknownSite', { manager: health.managedBy.value }), {
+      type: 'warning',
+    })
+    return
+  }
+  const opened = openExternalUrl(site)
+  if (!opened) {
+    toast(t('omp.updateManagedUnknownSite', { manager: health.managedBy.value }), {
+      type: 'warning',
+    })
+  }
 }
 
 onMounted(() => {
@@ -200,6 +240,19 @@ defineExpose({ checkAll })
         {{ t('omp.statusBroken') }}
       </MyTag>
       <!--
+        第三方托管更新（典型：Tern 把自己装的 omp.exe 放进 PATH 首位）。此时
+        桌面端的更新命令对这份安装一律无效，标签要说清「归 X 管」而不是
+        「已是最新 / 有更新」——后两者都会诱导用户点一个注定无效的按钮。
+      -->
+      <MyTag
+        v-else-if="health.status.value === 'managed'"
+        size="small"
+        type="info"
+        effect="plain"
+      >
+        {{ t('omp.statusManaged', { manager: health.managedBy.value }) }}
+      </MyTag>
+      <!--
         omp CLI 的更新入口与「应用版本」行对称：此前这里只有一个只读标签，
         用户必须关掉对话框、去左下角卡片才能更新（卡片 z-index 低于对话框，
         打开「关于」时正好被盖住）。useOmpHealth 是单例，这里点的按钮与卡片、
@@ -242,7 +295,29 @@ defineExpose({ checkAll })
       >
         {{ t('omp.installGuideRepair') }}
       </MyButton>
+      <!--
+        托管态：给「去 X 更新」而不是「更新」。桌面端的渠道命令对这份安装无效，
+        唯一可行的动作是打开托管方的站点（拿不到固定站点时退化为纯文字说明，
+        见 managedBySite）。
+      -->
+      <MyButton
+        v-else-if="health.status.value === 'managed'"
+        size="small"
+        variant="secondary"
+        @click="openManagedBySite"
+      >
+        {{ t('omp.updateManagedOpen', { manager: health.managedBy.value }) }}
+      </MyButton>
     </div>
+    <!--
+      托管态说明：说清「为什么桌面端更新不了」与「实际用的是哪一份」。
+      不提「PATH 上另有可更新的 omp」——走到托管态就说明 PATH 上只有这一份
+      （Rust 侧 omp_install_dirs 已让非托管安装优先，有第二份时不会进这个状态），
+      暗示一条不存在的路比不说更糟。
+    -->
+    <p v-if="health.status.value === 'managed'" class="about-cli-hint">
+      {{ t('omp.updateManagedHint', { manager: health.managedBy.value, path: health.path.value }) }}
+    </p>
     <!-- 更新失败原因（exit 0 但版本没动的情况在 toast 里，这里只放真正的失败） -->
     <p v-if="health.updateError.value" class="about-cli-error">{{ health.updateError.value }}</p>
     <!--

@@ -3455,6 +3455,12 @@ export default {
     updateThenRecheck: 'Restart the session after updating; click Re-detect to confirm the version.',
     later: 'Later',
     statusBroken: 'Cannot start',
+    statusManaged: 'Updates managed by {manager}',
+    updateManagedOpen: 'Update in {manager}',
+    updateManagedBy: 'This omp is managed by {manager}; upgrade it inside {manager}',
+    updateManagedHint:
+      'The active omp is installed and managed by {manager} ({path}); update commands from this app do not apply to it. Upgrade inside {manager}, or install a copy managed by this app with the official install script.',
+    updateManagedUnknownSite: 'This omp is managed by {manager}; upgrade it inside {manager}',
     installGuideTitleMissing: 'Install omp CLI',
     installGuideTitleRepair: 'Repair omp CLI',
     installGuideBrokenMessage: 'omp was found ({path}) but fails to start.',

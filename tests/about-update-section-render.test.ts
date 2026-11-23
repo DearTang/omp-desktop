@@ -33,6 +33,8 @@ let healthStatus = ref('latest')
 let healthCurrent = ref('')
 let healthUpdateError = ref('')
 let healthDiagnosis = ref('')
+let healthManagedBy = ref('')
+let healthPath = ref('')
 
 vi.mock('@/composables/useOmpHealth', () => ({
   useOmpHealth: () => ({
@@ -49,11 +51,19 @@ vi.mock('@/composables/useOmpHealth', () => ({
     updateError: healthUpdateError,
     installCommand: ref(''),
     bunSource: ref('unknown'),
+    managedBy: healthManagedBy,
+    path: healthPath,
     openGuide: openGuideMock,
     update: vi.fn(),
     check: vi.fn(),
     install: vi.fn(),
   }),
+}))
+
+/** 托管方站点跳转替身：外链统一走 utils/external-url（window.open 包装） */
+const openExternalUrlMock = vi.fn((_url: string) => true)
+vi.mock('@/utils/external-url', () => ({
+  openExternalUrl: (url: string) => openExternalUrlMock(url),
 }))
 
 /**
@@ -107,6 +117,8 @@ describe('AboutUpdateSection 实际渲染', () => {
     autoUpdateReady.value = true
     healthUpdateError.value = ''
     healthDiagnosis.value = ''
+    healthManagedBy.value = ''
+    healthPath.value = ''
     autoUpdateErrorText.value = ''
     autoUpdateSet.mockClear()
   })
@@ -264,6 +276,61 @@ describe('AboutUpdateSection 实际渲染', () => {
 
     expect(wrapper.text()).toContain('需要 Bun 1.3.14')
     expect(wrapper.text()).toContain('保存失败')
+    wrapper.unmount()
+  })
+
+  /* ---------- 第三方托管更新（本机实测：Tern 装的 omp 占了 PATH 首位） ---------- */
+
+  it('托管态不显示「更新」按钮，改为「去 X 更新」并说明实际路径', async () => {
+    // 用户报的：点「更新」后命令跑完、版本原地不动，界面上还没有别的出路。
+    // 契约：托管态没有无效的更新按钮，只有去管理器升级的出口 + 原因说明。
+    healthStatus.value = 'managed'
+    healthManagedBy.value = 'Tern'
+    healthCurrent.value = '19.0.1'
+    healthPath.value = 'C:\\Users\\argus\\AppData\\Local\\Tern\\omp\\bin\\omp.exe'
+    const wrapper = mountSection()
+    await wrapper.vm.$nextTick()
+    await wrapper.vm.$nextTick()
+
+    const buttons = actionButtons(wrapper)
+    expect(buttons.some((text) => text === '更新')).toBe(false)
+    const managed = buttons.find((text) => text.includes('去 Tern 更新'))
+    expect(managed, '托管态应有「去 Tern 更新」按钮').toBeTruthy()
+    // 说明要点出「桌面端命令无效」与「实际用的是哪一份」：否则用户不知道
+    // 为什么更新不了，也不知道 PATH 上那份不是桌面端装的
+    expect(wrapper.text()).toContain('Tern 安装并管理的')
+    expect(wrapper.text()).toContain('Tern\\omp\\bin\\omp.exe')
+    wrapper.unmount()
+  })
+
+  it('点「去 X 更新」打开托管方站点（已知托管方才有落点）', async () => {
+    healthStatus.value = 'managed'
+    healthManagedBy.value = 'Tern'
+    const wrapper = mountSection()
+    await wrapper.vm.$nextTick()
+
+    const button = wrapper.findAll('button').find((b) => b.text().includes('去 Tern 更新'))
+    expect(button).toBeTruthy()
+    await button!.trigger('click')
+
+    // Tern 站点已知：给了确定去处，不是一句「请自行查找」
+    expect(openExternalUrlMock).toHaveBeenCalledWith('https://stencil.so/tern')
+    wrapper.unmount()
+  })
+
+  it('未知托管方不瞎指去处：按钮不给错链接', async () => {
+    // Rust 认出了管理器但前端没有收录它的站点：宁可只给文字说明，
+    // 也不打开一个猜出来的 URL
+    healthStatus.value = 'managed'
+    healthManagedBy.value = 'Some New Tool'
+    const wrapper = mountSection()
+    await wrapper.vm.$nextTick()
+
+    const button = wrapper.findAll('button').find((b) => b.text().includes('Some New Tool'))
+    expect(button).toBeTruthy()
+    openExternalUrlMock.mockClear()
+    await button!.trigger('click')
+    expect(openExternalUrlMock).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 })
