@@ -26,8 +26,10 @@ const base: Row[] = Array.from({ length: 8 }, (_, i) => ({
 
 // 选择
 const selected = ref<Row[]>([])
-function handleSelectionChange(rows: Row[]) {
-  selected.value = rows
+function handleSelectionChange(rows: Record<PropertyKey, any>[]) {
+  // 库的事件载荷是 Record<PropertyKey, any>[]（与 EP 同形，不携带行类型），
+  // 消费方按自己的行类型收窄——这里数据源就是 base，断言安全
+  selected.value = rows as Row[]
 }
 
 // 树表
@@ -51,7 +53,7 @@ function summary({ columns, data }: { columns: { property?: string }[]; data: Ro
 </script>
 
 <template>
-  <ShowcasePage title="表格进阶" desc="选择 / 排序 / 展开 / 合计 / 树表 / 固定列，基于 MyDataTable 薄封装（列仍直接写 el-table-column）。">
+  <ShowcasePage title="表格进阶" desc="选择 / 排序 / 展开 / 合计 / 树表 / 固定列，基于 MyDataTable 自绘表格，列声明用 MyTableColumn。">
     <div class="panel showcase-section">
       <h2 class="section-title">选择与批量操作</h2>
       <DemoBlock title="多选表格" desc="勾选行并展示批量操作条">

@@ -26,7 +26,7 @@ import type { OmpGoalState, OmpUiRequest } from '@/api/omp/types'
  * 渲染冲刷：两次 nextTick。
  *
  * 组件里的焦点搬运（focusAskOption）自身挂在一个 nextTick 上，事件处理后要再等
- * 一拍才看得到 DOM 结果；挂载时 teleport 的 .el-dialog 也要一拍才进 document。
+ * 一拍才看得到 DOM 结果；挂载时 teleport 的 .my-dialog 也要一拍才进 document。
  * 用确定性 tick 而不是 sleep：不绑定真实时间，也不会把竞态藏成超时。
  */
 async function flush(): Promise<void> {
@@ -134,8 +134,8 @@ describe('GoalChip 对话框可操作性（hide-footer 回归）', () => {
     await new Promise((resolve) => setTimeout(resolve, 50))
 
     // 根因断言：MyDialog 的 hideFooter 会让整个 footer 插槽对象不注册
-    expect(document.querySelector('.el-dialog__footer')).not.toBeNull()
-    const labels = [...document.querySelectorAll('.el-dialog button')].map((b) => (b.textContent ?? '').trim())
+    expect(document.querySelector('.my-dialog__footer')).not.toBeNull()
+    const labels = [...document.querySelectorAll('.my-dialog button')].map((b) => (b.textContent ?? '').trim())
     expect(labels.some((l) => l.includes('丢弃'))).toBe(true)
     expect(labels.some((l) => l.includes('暂停'))).toBe(true)
     expect(labels.some((l) => l.includes('保存'))).toBe(true)
@@ -151,7 +151,7 @@ describe('GoalChip 对话框可操作性（hide-footer 回归）', () => {
     })
     await new Promise((resolve) => setTimeout(resolve, 50))
 
-    const labels = [...document.querySelectorAll('.el-dialog button')].map((b) => (b.textContent ?? '').trim())
+    const labels = [...document.querySelectorAll('.my-dialog button')].map((b) => (b.textContent ?? '').trim())
     expect(labels.some((l) => l.includes('设为目标'))).toBe(true)
     // 无目标时不应出现「丢弃目标」
     expect(labels.some((l) => l.includes('丢弃'))).toBe(false)
@@ -186,27 +186,27 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     await flush()
 
     // 第 1 题（单选）
-    const first = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    const first = [...document.querySelectorAll('.my-dialog .ask-option')] as HTMLElement[]
     first.find((b) => (b.textContent ?? '').includes('PostgreSQL'))?.click()
     await flush()
     // 翻到第 2 题（多选）：连点两个选项
-    const next = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+    const next = [...document.querySelectorAll('.my-dialog button')].find((b) =>
       (b.getAttribute('aria-label') ?? '').includes('下一题'),
     ) as HTMLElement | undefined
     next?.click()
     await flush()
-    const multi = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    const multi = [...document.querySelectorAll('.my-dialog .ask-option')] as HTMLElement[]
     multi.find((b) => (b.textContent ?? '').includes('缓存'))?.click()
     await flush()
     multi.find((b) => (b.textContent ?? '').includes('队列'))?.click()
     await flush()
 
     // 只保留后点的「队列」，且前一个不再是选中态
-    const after = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    const after = [...document.querySelectorAll('.my-dialog .ask-option')] as HTMLElement[]
     expect(after.find((b) => (b.textContent ?? '').includes('队列'))?.className ?? '').toContain('is-chosen')
     expect(after.find((b) => (b.textContent ?? '').includes('缓存'))?.className ?? '').not.toContain('is-chosen')
 
-    const confirm = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+    const confirm = [...document.querySelectorAll('.my-dialog button')].find((b) =>
       (b.textContent ?? '').trim().includes('确认'),
     ) as HTMLElement | undefined
     confirm?.click()
@@ -236,7 +236,7 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     })
     await flush()
 
-    const card = document.querySelector('.el-dialog .ui-request-ask') as HTMLElement
+    const card = document.querySelector('.my-dialog .ui-request-ask') as HTMLElement
     // 第 1 题有 2 个选项：按三次 ↓ 应绕回第 1 项，输入框始终不高亮。
     // 每次派发后轮询到高亮落位：focusAskOption 自己挂了一个 nextTick，
     // 连续派发会读到上一轮的旧 DOM。
@@ -244,7 +244,7 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
       card.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
       await flush()
       await waitFor(() =>
-        [...document.querySelectorAll('.el-dialog .ask-option')].some(
+        [...document.querySelectorAll('.my-dialog .ask-option')].some(
           (node) => (node.tagName === 'BUTTON' && (node.className ?? '').includes('is-highlight')),
         ),
       )
@@ -252,7 +252,7 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
 
     // 关键断言：高亮始终落在选项按钮上，从未进入自定义输入框那一行。
     // 不钉具体是哪一项——focusAskOption 走 nextTick，之后的响应式更新会再重渲染。
-    const highlighted = [...document.querySelectorAll('.el-dialog .ask-option')].filter((node) =>
+    const highlighted = [...document.querySelectorAll('.my-dialog .ask-option')].filter((node) =>
       (node.className ?? '').includes('is-highlight'),
     )
     expect(highlighted, '应恰有一个高亮项').toHaveLength(1)
@@ -278,13 +278,13 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     })
     await flush()
 
-    const card = document.querySelector('.el-dialog .ui-request-ask') as HTMLElement
+    const card = document.querySelector('.my-dialog .ui-request-ask') as HTMLElement
     card.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
     await flush()
 
     // 焦点没有进输入框，翻到了第 2 题，也没有直接提交（第 2 题还没答）
     expect(document.activeElement).not.toBe(document.querySelector('.ask-option--custom input'))
-    expect(document.querySelector('.el-dialog .ask-pager-count')?.textContent?.trim()).toBe('2 / 2')
+    expect(document.querySelector('.my-dialog .ask-pager-count')?.textContent?.trim()).toBe('2 / 2')
     expect(calls.find((c) => c.method === 'respondUi')).toBeFalsy()
     wrapper.unmount()
   })
@@ -300,20 +300,20 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     await new Promise((resolve) => setTimeout(resolve, 50))
 
     // 一次呈现一题：先在第 1 题选一个选项，再翻到第 2 题选一个，凑齐必答
-    const optionButtons = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    const optionButtons = [...document.querySelectorAll('.my-dialog .ask-option')] as HTMLElement[]
     optionButtons.find((b) => (b.textContent ?? '').includes('PostgreSQL'))?.click()
     await new Promise((resolve) => setTimeout(resolve, 30))
     // 翻页到第 2 题（多选）
-    const next = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+    const next = [...document.querySelectorAll('.my-dialog button')].find((b) =>
       (b.getAttribute('aria-label') ?? '').includes('下一题'),
     ) as HTMLElement | undefined
     next?.click()
     await new Promise((resolve) => setTimeout(resolve, 30))
-    const multiButtons = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    const multiButtons = [...document.querySelectorAll('.my-dialog .ask-option')] as HTMLElement[]
     multiButtons.find((b) => (b.textContent ?? '').includes('缓存'))?.click()
     await new Promise((resolve) => setTimeout(resolve, 30))
 
-    const confirm = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+    const confirm = [...document.querySelectorAll('.my-dialog button')].find((b) =>
       (b.textContent ?? '').trim().includes('确认'),
     ) as HTMLElement | undefined
     confirm?.click()
@@ -344,16 +344,16 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     customInput.value = '用 MySQL'
     customInput.dispatchEvent(new Event('input', { bubbles: true }))
     await new Promise((resolve) => setTimeout(resolve, 30))
-    const next = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+    const next = [...document.querySelectorAll('.my-dialog button')].find((b) =>
       (b.getAttribute('aria-label') ?? '').includes('下一题'),
     ) as HTMLElement | undefined
     next?.click()
     await new Promise((resolve) => setTimeout(resolve, 30))
-    const multiButtons = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    const multiButtons = [...document.querySelectorAll('.my-dialog .ask-option')] as HTMLElement[]
     multiButtons.find((b) => (b.textContent ?? '').includes('缓存'))?.click()
     await new Promise((resolve) => setTimeout(resolve, 30))
 
-    const confirm = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+    const confirm = [...document.querySelectorAll('.my-dialog button')].find((b) =>
       (b.textContent ?? '').trim().includes('确认'),
     ) as HTMLElement | undefined
     confirm?.click()
@@ -384,33 +384,33 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     await new Promise((resolve) => setTimeout(resolve, 50))
 
     // 初始只呈现第 1 题：第 2 题的选项不在 DOM 里
-    const firstPage = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    const firstPage = [...document.querySelectorAll('.my-dialog .ask-option')] as HTMLElement[]
     expect(firstPage.some((b) => (b.textContent ?? '').includes('PostgreSQL'))).toBe(true)
     expect(firstPage.some((b) => (b.textContent ?? '').includes('缓存'))).toBe(false)
     // 题号指示是 1 / 2
-    expect(document.querySelector('.el-dialog .ask-pager-count')?.textContent?.trim()).toBe('1 / 2')
+    expect(document.querySelector('.my-dialog .ask-pager-count')?.textContent?.trim()).toBe('1 / 2')
 
     // 选第 1 题的选项
     firstPage.find((b) => (b.textContent ?? '').includes('PostgreSQL'))?.click()
     await new Promise((resolve) => setTimeout(resolve, 30))
 
     // 翻到第 2 题
-    const next = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+    const next = [...document.querySelectorAll('.my-dialog button')].find((b) =>
       (b.getAttribute('aria-label') ?? '').includes('下一题'),
     ) as HTMLElement | undefined
     next?.click()
     await new Promise((resolve) => setTimeout(resolve, 30))
-    expect(document.querySelector('.el-dialog .ask-pager-count')?.textContent?.trim()).toBe('2 / 2')
-    const secondPage = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    expect(document.querySelector('.my-dialog .ask-pager-count')?.textContent?.trim()).toBe('2 / 2')
+    const secondPage = [...document.querySelectorAll('.my-dialog .ask-option')] as HTMLElement[]
     expect(secondPage.some((b) => (b.textContent ?? '').includes('缓存'))).toBe(true)
 
     // 翻回第 1 题：答案还在
-    const prev = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+    const prev = [...document.querySelectorAll('.my-dialog button')].find((b) =>
       (b.getAttribute('aria-label') ?? '').includes('上一题'),
     ) as HTMLElement | undefined
     prev?.click()
     await new Promise((resolve) => setTimeout(resolve, 30))
-    const back = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    const back = [...document.querySelectorAll('.my-dialog .ask-option')] as HTMLElement[]
     expect(
       back.find((b) => (b.textContent ?? '').includes('PostgreSQL'))?.className ?? '',
     ).toContain('is-chosen')
@@ -418,10 +418,10 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     // 走到末题并作答后提交：answers[] 一次带齐两题
     next?.click()
     await new Promise((resolve) => setTimeout(resolve, 30))
-    const multiButtons = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    const multiButtons = [...document.querySelectorAll('.my-dialog .ask-option')] as HTMLElement[]
     multiButtons.find((b) => (b.textContent ?? '').includes('缓存'))?.click()
     await new Promise((resolve) => setTimeout(resolve, 30))
-    const confirm = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+    const confirm = [...document.querySelectorAll('.my-dialog button')].find((b) =>
       (b.textContent ?? '').trim().includes('确认'),
     ) as HTMLElement | undefined
     confirm?.click()
@@ -440,7 +440,7 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
   })
 
   /**
-   * 窗口打开后焦点落在 `.el-dialog` 容器上时，↑↓/Enter/Esc 必须生效。
+   * 窗口打开后焦点落在 `.my-dialog` 容器上时，↑↓/Enter/Esc 必须生效。
    *
    * 回归：ask 的 keydown 原先只挂在卡片 `@keydown` 上，而 EP 的 focus trap 用
    * `focus-start-el: "container"`——弹窗打开后焦点在对话框容器（卡片的祖先）上，
@@ -457,19 +457,19 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     })
     await flush()
 
-    const dialog = document.querySelector('.el-dialog') as HTMLElement
+    const dialog = document.querySelector('.my-dialog') as HTMLElement
     // ↓ 移动高亮到第 2 项（目标 = 容器，即真实打开态的焦点位置）
     dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
     await flush()
     expect(
-      (document.querySelectorAll('.el-dialog .ask-option')[1]?.className ?? ''),
+      (document.querySelectorAll('.my-dialog .ask-option')[1]?.className ?? ''),
     ).toContain('is-highlight')
 
     // 空格选中高亮项
     dialog.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }))
     await flush()
     expect(
-      (document.querySelectorAll('.el-dialog .ask-option')[1]?.className ?? ''),
+      (document.querySelectorAll('.my-dialog .ask-option')[1]?.className ?? ''),
     ).toContain('is-chosen')
     wrapper.unmount()
   })
@@ -477,7 +477,7 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
   /**
    * document 级监听不得串到别的对话框。
    *
-   * 归属按「同一个 .el-dialog」判定：焦点在 EP 焦点容器上时目标是卡片的祖先，
+   * 归属按「同一个 .my-dialog」判定：焦点在 EP 焦点容器上时目标是卡片的祖先，
    * 按 contains 会把上面那条正在修的场景原样漏掉，因此只能比对 dialog 根。
    * 别的弹层（输入框叠在 ask 之上）里的按键必须放行，否则用户在第二个弹窗里
    * 连回车都发不出去。
@@ -526,7 +526,7 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     await flush()
 
     // 第 1 题先点一个选项（默认已预选推荐项，这里点另一个以切换）
-    const optionButtons = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    const optionButtons = [...document.querySelectorAll('.my-dialog .ask-option')] as HTMLElement[]
     optionButtons.find((b) => (b.textContent ?? '').includes('SQLite'))?.click()
     await flush()
 
@@ -550,15 +550,15 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     expect(input.value).toBe('用 MySQL')
 
     // 翻到第 2 题（多选）并提交：第 1 题只发文本，不与选项并存（omp 单选契约）
-    const next = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+    const next = [...document.querySelectorAll('.my-dialog button')].find((b) =>
       (b.getAttribute('aria-label') ?? '').includes('下一题'),
     ) as HTMLElement | undefined
     next?.click()
     await flush()
-    const multiButtons = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    const multiButtons = [...document.querySelectorAll('.my-dialog .ask-option')] as HTMLElement[]
     multiButtons.find((b) => (b.textContent ?? '').includes('缓存'))?.click()
     await flush()
-    const confirm = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+    const confirm = [...document.querySelectorAll('.my-dialog button')].find((b) =>
       (b.textContent ?? '').trim().includes('确认'),
     ) as HTMLElement | undefined
     confirm?.click()
@@ -597,7 +597,7 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     // Enter：非末题先翻页，不发应答
     input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
     await flush()
-    expect(document.querySelector('.el-dialog .ask-pager-count')?.textContent?.trim()).toBe('2 / 2')
+    expect(document.querySelector('.my-dialog .ask-pager-count')?.textContent?.trim()).toBe('2 / 2')
     expect(calls.find((c) => c.method === 'respondUi')).toBeFalsy()
 
     // 末题填内容再按 Enter：整份提交
@@ -634,11 +634,11 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     })
     await new Promise((resolve) => setTimeout(resolve, 50))
 
-    const card = document.querySelector('.el-dialog .ui-request-ask') as HTMLElement
+    const card = document.querySelector('.my-dialog .ui-request-ask') as HTMLElement
     // ↓ 移动高亮到第 2 项，并直接写进草稿
     card.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
     await new Promise((resolve) => setTimeout(resolve, 30))
-    const afterDown = [...document.querySelectorAll('.el-dialog .ask-option')]
+    const afterDown = [...document.querySelectorAll('.my-dialog .ask-option')]
     expect(afterDown[1]?.className ?? '').toContain('is-highlight')
     expect(afterDown[1]?.className ?? '').toContain('is-chosen')
     // 第 1 项的选中被方向键带走（不是残留默认值）
@@ -647,13 +647,13 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     // 空格仍是选中（停在原地重复确认不清空答案）
     card.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }))
     await new Promise((resolve) => setTimeout(resolve, 30))
-    const afterSpace = [...document.querySelectorAll('.el-dialog .ask-option')]
+    const afterSpace = [...document.querySelectorAll('.my-dialog .ask-option')]
     expect(afterSpace[1]?.className ?? '').toContain('is-chosen')
 
     // Enter 是推进：翻到第 2 题，不发应答
     card.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
     await new Promise((resolve) => setTimeout(resolve, 30))
-    expect(document.querySelector('.el-dialog .ask-pager-count')?.textContent?.trim()).toBe('2 / 2')
+    expect(document.querySelector('.my-dialog .ask-pager-count')?.textContent?.trim()).toBe('2 / 2')
     expect(calls.find((c) => c.method === 'respondUi')).toBeFalsy()
     wrapper.unmount()
   })
@@ -672,15 +672,15 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     })
     await new Promise((resolve) => setTimeout(resolve, 50))
 
-    const card = document.querySelector('.el-dialog .ui-request-ask') as HTMLElement
+    const card = document.querySelector('.my-dialog .ui-request-ask') as HTMLElement
     // 第 1 题作答
-    const firstPage = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    const firstPage = [...document.querySelectorAll('.my-dialog .ask-option')] as HTMLElement[]
     firstPage.find((b) => (b.textContent ?? '').includes('PostgreSQL'))?.click()
     await new Promise((resolve) => setTimeout(resolve, 30))
     // Enter 推进到末题（第 2 题）
     card.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
     await new Promise((resolve) => setTimeout(resolve, 30))
-    expect(document.querySelector('.el-dialog .ask-pager-count')?.textContent?.trim()).toBe('2 / 2')
+    expect(document.querySelector('.my-dialog .ask-pager-count')?.textContent?.trim()).toBe('2 / 2')
     // 末题未作答，再按 Enter：整份不发
     card.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
     await new Promise((resolve) => setTimeout(resolve, 30))
@@ -738,16 +738,16 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     await new Promise((resolve) => setTimeout(resolve, 50))
 
     // 第 1 题作答后翻到第 2 题，此时末题未作答 → 提交按钮禁用
-    const firstPage = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    const firstPage = [...document.querySelectorAll('.my-dialog .ask-option')] as HTMLElement[]
     firstPage.find((b) => (b.textContent ?? '').includes('PostgreSQL'))?.click()
     await new Promise((resolve) => setTimeout(resolve, 30))
-    const next = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+    const next = [...document.querySelectorAll('.my-dialog button')].find((b) =>
       (b.getAttribute('aria-label') ?? '').includes('下一题'),
     ) as HTMLElement | undefined
     next?.click()
     await new Promise((resolve) => setTimeout(resolve, 30))
 
-    const confirm = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+    const confirm = [...document.querySelectorAll('.my-dialog button')].find((b) =>
       (b.textContent ?? '').trim().includes('确认'),
     ) as HTMLButtonElement | undefined
     expect(confirm?.disabled).toBe(true)
@@ -776,19 +776,19 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     })
     await flush()
 
-    const first = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    const first = [...document.querySelectorAll('.my-dialog .ask-option')] as HTMLElement[]
     expect(first.find((b) => (b.textContent ?? '').includes('PostgreSQL'))?.className ?? '').toContain('is-chosen')
 
     // 直接提交（推荐项已是答案）：q1 发推荐项，q2 仍须作答
-    const next = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+    const next = [...document.querySelectorAll('.my-dialog button')].find((b) =>
       (b.getAttribute('aria-label') ?? '').includes('下一题'),
     ) as HTMLElement | undefined
     next?.click()
     await flush()
-    const second = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    const second = [...document.querySelectorAll('.my-dialog .ask-option')] as HTMLElement[]
     second.find((b) => (b.textContent ?? '').includes('队列'))?.click()
     await flush()
-    const confirm = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+    const confirm = [...document.querySelectorAll('.my-dialog button')].find((b) =>
       (b.textContent ?? '').trim().includes('确认'),
     ) as HTMLElement | undefined
     confirm?.click()
@@ -820,16 +820,16 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     })
     await flush()
 
-    const next = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+    const next = [...document.querySelectorAll('.my-dialog button')].find((b) =>
       (b.getAttribute('aria-label') ?? '').includes('下一题'),
     ) as HTMLElement | undefined
     next?.click()
     await flush()
 
-    const chosen = [...document.querySelectorAll('.el-dialog .ask-option.is-chosen')]
+    const chosen = [...document.querySelectorAll('.my-dialog .ask-option.is-chosen')]
     expect(chosen).toHaveLength(0)
     // 末题未作答 → 提交按钮禁用（预选若残留，这里会变成可用）
-    const confirm = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+    const confirm = [...document.querySelectorAll('.my-dialog button')].find((b) =>
       (b.textContent ?? '').trim().includes('确认'),
     ) as HTMLButtonElement | undefined
     expect(confirm?.disabled).toBe(true)
@@ -860,7 +860,7 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     expect(calls.find((c) => c.method === 'respondUi')).toBeFalsy()
 
     // 焦点在卡片容器上时 Esc 才是「放弃作答」
-    const card = document.querySelector('.el-dialog .ui-request-ask') as HTMLElement
+    const card = document.querySelector('.my-dialog .ui-request-ask') as HTMLElement
     card.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
     await flush()
     expect(calls.find((c) => c.method === 'respondUi')).toBeTruthy()
@@ -870,7 +870,7 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
   /**
    * 页脚「取消」与「继续 / 确认」必须紧挨在一起。
    *
-   * Element Plus 的 `.el-button + .el-button` 带 margin-left:12px，两个按钮
+   * Element Plus 的 `.my-button + .my-button` 带 margin-left:12px，两个按钮
    * 之间因此被拉开一截，看着像两组操作。用 .ui-request-actions 包一层 + gap
    * 覆写掉它。这里直接读计算样式，测的是最终视觉结果而不是类名。
    */
@@ -884,7 +884,7 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     })
     await flush()
 
-    const buttons = [...document.querySelectorAll('.el-dialog .ui-request-actions .el-button')] as HTMLElement[]
+    const buttons = [...document.querySelectorAll('.my-dialog .ui-request-actions .my-button')] as HTMLElement[]
     expect(buttons).toHaveLength(2)
     const cancelBox = buttons[0]!.getBoundingClientRect()
     const primaryBox = buttons[1]!.getBoundingClientRect()
@@ -900,7 +900,7 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
  * 上下确认了」）。
  *
  * 根因是两条叠在一起：翻页前的焦点持有者随 v-if 重渲染被销毁后，EP 的 focus
- * trap 只能把焦点丢回 body；而 onAskKeydown 的归属判定只认「同一个 .el-dialog」，
+ * trap 只能把焦点丢回 body；而 onAskKeydown 的归属判定只认「同一个 .my-dialog」，
  * 目标在 body 上时直接放行——方向键与 Esc 一起失灵。
  *
  * 三条进入第 2 题的路径都要覆盖，因为焦点落点各不相同：
@@ -920,7 +920,7 @@ describe('UiRequestDialog ask 翻页后键盘仍可用', () => {
 
   /** 选项高亮类名快照：用来判断方向键是否真的搬动了高亮 */
   function highlights(): string[] {
-    return [...document.querySelectorAll('.el-dialog .ask-option')].map((o) => o.className)
+    return [...document.querySelectorAll('.my-dialog .ask-option')].map((o) => o.className)
   }
   /** 从当前焦点（或 body）发一次方向键，返回高亮是否变化 */
   async function pressArrowDown(): Promise<boolean> {
@@ -941,11 +941,11 @@ describe('UiRequestDialog ask 翻页后键盘仍可用', () => {
     })
     await flush()
 
-    const firstOption = document.querySelectorAll('.el-dialog .ask-option')[0] as HTMLElement
+    const firstOption = document.querySelectorAll('.my-dialog .ask-option')[0] as HTMLElement
     firstOption.focus()
     firstOption.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
     await flush()
-    expect(document.querySelector('.el-dialog .ask-pager-count')?.textContent?.trim()).toBe('2 / 2')
+    expect(document.querySelector('.my-dialog .ask-pager-count')?.textContent?.trim()).toBe('2 / 2')
 
     // 焦点可能已被丢回 body：这正是复现路径，方向键必须仍然生效
     expect(await pressArrowDown()).toBe(true)
@@ -962,13 +962,13 @@ describe('UiRequestDialog ask 翻页后键盘仍可用', () => {
     })
     await flush()
 
-    const next = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+    const next = [...document.querySelectorAll('.my-dialog button')].find((b) =>
       (b.getAttribute('aria-label') ?? '').includes('下一题'),
     ) as HTMLElement
     next.focus()
     next.click()
     await flush()
-    expect(document.querySelector('.el-dialog .ask-pager-count')?.textContent?.trim()).toBe('2 / 2')
+    expect(document.querySelector('.my-dialog .ask-pager-count')?.textContent?.trim()).toBe('2 / 2')
 
     expect(await pressArrowDown()).toBe(true)
     wrapper.unmount()
@@ -984,13 +984,13 @@ describe('UiRequestDialog ask 翻页后键盘仍可用', () => {
     })
     await flush()
 
-    const cont = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+    const cont = [...document.querySelectorAll('.my-dialog button')].find((b) =>
       (b.textContent ?? '').trim().includes('继续'),
     ) as HTMLElement
     cont.focus()
     cont.click()
     await flush()
-    expect(document.querySelector('.el-dialog .ask-pager-count')?.textContent?.trim()).toBe('2 / 2')
+    expect(document.querySelector('.my-dialog .ask-pager-count')?.textContent?.trim()).toBe('2 / 2')
 
     expect(await pressArrowDown()).toBe(true)
 
@@ -1013,16 +1013,16 @@ describe('UiRequestDialog ask 翻页后键盘仍可用', () => {
     })
     await flush()
 
-    const cont = [...document.querySelectorAll('.el-dialog button')].find((b) =>
+    const cont = [...document.querySelectorAll('.my-dialog button')].find((b) =>
       (b.textContent ?? '').trim().includes('继续'),
     ) as HTMLElement
     cont.focus()
     cont.click()
     await flush()
-    await waitFor(() => document.activeElement === document.querySelectorAll('.el-dialog .ask-option')[0])
+    await waitFor(() => document.activeElement === document.querySelectorAll('.my-dialog .ask-option')[0])
     // 焦点与高亮一致：都在新题首项
-    expect(document.activeElement).toBe(document.querySelectorAll('.el-dialog .ask-option')[0])
-    expect(document.querySelectorAll('.el-dialog .ask-option')[0]?.className ?? '').toContain('is-highlight')
+    expect(document.activeElement).toBe(document.querySelectorAll('.my-dialog .ask-option')[0])
+    expect(document.querySelectorAll('.my-dialog .ask-option')[0]?.className ?? '').toContain('is-highlight')
     wrapper.unmount()
   })
 })
@@ -1078,7 +1078,7 @@ describe('UiRequestDialog ask 超时自动作答', () => {
     await flush()
 
     // 倒计时行显示中（mm:ss，初始 01:00）
-    const countdown = document.querySelector('.el-dialog .ask-countdown')
+    const countdown = document.querySelector('.my-dialog .ask-countdown')
     expect(countdown?.textContent ?? '').toContain('01:00')
 
     // 推进 60 秒到点
@@ -1094,7 +1094,7 @@ describe('UiRequestDialog ask 超时自动作答', () => {
     expect(answers[0]?.selectedOptions).toEqual(['PostgreSQL'])
     expect(answers[1]?.selectedOptions).toEqual(['队列'])
     // 到点后倒计时行消失
-    expect(document.querySelector('.el-dialog .ask-countdown')).toBeNull()
+    expect(document.querySelector('.my-dialog .ask-countdown')).toBeNull()
     wrapper.unmount()
   })
 
@@ -1108,7 +1108,7 @@ describe('UiRequestDialog ask 超时自动作答', () => {
       attachTo: document.body,
     })
     await flush()
-    expect(document.querySelector('.el-dialog .ask-countdown')).toBeNull()
+    expect(document.querySelector('.my-dialog .ask-countdown')).toBeNull()
 
     await tick(120)
     expect(calls.find((c) => c.method === 'respondUi')).toBeFalsy()
@@ -1126,13 +1126,13 @@ describe('UiRequestDialog ask 超时自动作答', () => {
       attachTo: document.body,
     })
     await flush()
-    expect(document.querySelector('.el-dialog .ask-countdown')).not.toBeNull()
+    expect(document.querySelector('.my-dialog .ask-countdown')).not.toBeNull()
 
     // 第 1 题改选另一个选项（不是推荐项）→ 倒计时必须收起来
-    const options = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    const options = [...document.querySelectorAll('.my-dialog .ask-option')] as HTMLElement[]
     options.find((b) => (b.textContent ?? '').includes('SQLite'))?.click()
     await flush()
-    expect(document.querySelector('.el-dialog .ask-countdown')).toBeNull()
+    expect(document.querySelector('.my-dialog .ask-countdown')).toBeNull()
 
     // 再等一个超时周期：不得发出任何应答
     await tick(90)
@@ -1156,7 +1156,7 @@ describe('UiRequestDialog ask 超时自动作答', () => {
     await flush()
 
     // 没有倒计时，取而代之的是「本题没有推荐项」的说明
-    const countdown = document.querySelector('.el-dialog .ask-countdown')
+    const countdown = document.querySelector('.my-dialog .ask-countdown')
     expect(countdown?.className ?? '').toContain('ask-countdown--blocked')
     expect(countdown?.textContent ?? '').toContain('没有推荐项')
 
@@ -1176,10 +1176,10 @@ describe('UiRequestDialog ask 超时自动作答', () => {
       attachTo: document.body,
     })
     await flush()
-    expect(document.querySelector('.el-dialog .ask-countdown')?.textContent ?? '').toContain('05:00')
+    expect(document.querySelector('.my-dialog .ask-countdown')?.textContent ?? '').toContain('05:00')
 
     await tick(30)
-    expect(document.querySelector('.el-dialog .ask-countdown')?.textContent ?? '').toContain('04:30')
+    expect(document.querySelector('.my-dialog .ask-countdown')?.textContent ?? '').toContain('04:30')
     wrapper.unmount()
   })
 
@@ -1194,16 +1194,16 @@ describe('UiRequestDialog ask 超时自动作答', () => {
       attachTo: document.body,
     })
     await flush()
-    expect(document.querySelector('.el-dialog .ask-countdown')?.textContent ?? '').toContain('01:00')
+    expect(document.querySelector('.my-dialog .ask-countdown')?.textContent ?? '').toContain('01:00')
 
     // 点倒计时行里的「我自己选」
-    const stop = [...document.querySelectorAll('.el-dialog .ask-countdown-stop')] as HTMLElement[]
+    const stop = [...document.querySelectorAll('.my-dialog .ask-countdown-stop')] as HTMLElement[]
     stop[0]?.click()
     await flush()
 
     // 倒计时行消失，换成一句「已停止自动作答，等你选择」
-    expect(document.querySelector('.el-dialog .ask-countdown-line')).toBeNull()
-    const stopped = document.querySelector('.el-dialog .ask-countdown')
+    expect(document.querySelector('.my-dialog .ask-countdown-line')).toBeNull()
+    const stopped = document.querySelector('.my-dialog .ask-countdown')
     expect(stopped?.className ?? '').toContain('ask-countdown--stopped')
     expect(stopped?.textContent ?? '').toContain('已停止自动作答')
 
@@ -1225,20 +1225,20 @@ describe('UiRequestDialog ask 超时自动作答', () => {
     })
     await flush()
 
-    const stop = [...document.querySelectorAll('.el-dialog .ask-countdown-stop')] as HTMLElement[]
+    const stop = [...document.querySelectorAll('.my-dialog .ask-countdown-stop')] as HTMLElement[]
     stop[0]?.click()
     await flush()
 
     // 先改选到非推荐项（此时 canAutoAnswerAll 已为假，watch 会补一次起表），
     // 再改选回推荐项（canAutoAnswerAll 回到真，watch 又补一次起表）——
     // 两轮都要被「用户已停表」挡住，否则倒计时会复活。
-    const options = [...document.querySelectorAll('.el-dialog .ask-option')] as HTMLElement[]
+    const options = [...document.querySelectorAll('.my-dialog .ask-option')] as HTMLElement[]
     options.find((b) => (b.textContent ?? '').includes('SQLite'))?.click()
     await flush()
     options.find((b) => (b.textContent ?? '').includes('PostgreSQL'))?.click()
     await flush()
 
-    expect(document.querySelector('.el-dialog .ask-countdown-line')).toBeNull()
+    expect(document.querySelector('.my-dialog .ask-countdown-line')).toBeNull()
     await tick(120)
     expect(calls.find((c) => c.method === 'respondUi')).toBeFalsy()
     wrapper.unmount()
@@ -1266,17 +1266,17 @@ describe('UiRequestDialog ask 超时自动作答', () => {
     await flush()
 
     // 第一张提问：停表
-    const stop = [...document.querySelectorAll('.el-dialog .ask-countdown-stop')] as HTMLElement[]
+    const stop = [...document.querySelectorAll('.my-dialog .ask-countdown-stop')] as HTMLElement[]
     stop[0]?.click()
     await flush()
-    expect(document.querySelector('.el-dialog .ask-countdown-line')).toBeNull()
+    expect(document.querySelector('.my-dialog .ask-countdown-line')).toBeNull()
 
     // 换一张新的 ask：倒计时必须重新出现（否则用户之后每个提问都没法自动作答）
     const next = recommendedAsk()
     next.id = 'ui-ask-2'
     state.uiRequests = [next]
     await flush()
-    expect(document.querySelector('.el-dialog .ask-countdown-line')?.textContent ?? '').toContain('01:00')
+    expect(document.querySelector('.my-dialog .ask-countdown-line')?.textContent ?? '').toContain('01:00')
     wrapper.unmount()
   })
 })

@@ -76,7 +76,7 @@ function clickConfirm(): void {
 
 describe('ask 选项与自定义回答互斥', () => {
   afterEach(() => {
-    document.querySelectorAll('.el-dialog,.el-overlay').forEach((node) => node.remove())
+    document.querySelectorAll('.my-dialog,.my-dialog__overlay').forEach((node) => node.remove())
   })
 
   it('自定义输入框默认可用，预选推荐项也不禁用', async () => {
@@ -213,7 +213,7 @@ describe('ask 的 Other 哨兵项不渲染为选项', () => {
   }
 
   afterEach(() => {
-    document.querySelectorAll('.el-dialog').forEach((node) => node.remove())
+    document.querySelectorAll('.my-dialog').forEach((node) => node.remove())
   })
 
   it('Other 项不进选项序列，编号续在真实选项之后', async () => {
@@ -269,7 +269,7 @@ describe('ask 的 Other 哨兵项不渲染为选项', () => {
  */
 describe('ask 交互四条缺陷', () => {
   afterEach(() => {
-    document.querySelectorAll('.el-dialog,.el-overlay').forEach((node) => node.remove())
+    document.querySelectorAll('.my-dialog,.my-dialog__overlay').forEach((node) => node.remove())
   })
 
   it('自定义输入框里按左右键只移动光标，不切换选项', async () => {

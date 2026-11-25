@@ -168,7 +168,7 @@ watch(
 
     <div v-if="agent.prompt" class="agent-block">
       <button type="button" class="agent-block-head" @click="promptExpanded = !promptExpanded">
-        <MyIcon :name="promptExpanded ? 'ArrowDown' : 'ArrowRight'" class="agent-chevron" />
+        <MyIcon :name="promptExpanded ? 'ChevronDown' : 'ChevronRight'" class="agent-chevron" />
         <span>{{ t('omp.agentPrompt') }}</span>
       </button>
       <p class="agent-prompt" :class="{ 'is-clamped': !promptExpanded }">{{ agent.prompt }}</p>

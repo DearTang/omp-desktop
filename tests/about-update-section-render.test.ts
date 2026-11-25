@@ -104,6 +104,8 @@ function mountSection() {
 function actionButtons(wrapper: ReturnType<typeof mountSection>): string[] {
   return wrapper
     .findAll('button')
+    // MyToggle 自绘后的开关本体也是 button（role=switch），它不是动作按钮
+    .filter((b) => b.attributes('role') !== 'switch')
     .map((b) => b.text())
     .filter((text) => !text.includes(CHECK_ALL_TEXT))
 }

@@ -348,7 +348,7 @@ const visible = computed(() => {
         :aria-expanded="!collapsed"
         @click="collapsed = !collapsed"
       >
-        <MyIcon :name="collapsed ? 'ArrowUp' : 'ArrowDown'" />
+        <MyIcon :name="collapsed ? 'ChevronUp' : 'ChevronDown'" />
       </button>
     </header>
 
@@ -357,7 +357,7 @@ const visible = computed(() => {
            那是 agent 跑的命令，这是用户自己的终端，混在一个区块里数字对不上。 -->
       <div v-if="myTerminalTotal > 0" class="hud-section">
         <button type="button" class="hud-section-head" :aria-expanded="myTerminalOpen" @click="myTerminalOpen = !myTerminalOpen">
-          <MyIcon :name="myTerminalOpen ? 'ArrowDown' : 'ArrowRight'" class="hud-chevron" />
+          <MyIcon :name="myTerminalOpen ? 'ChevronDown' : 'ChevronRight'" class="hud-chevron" />
           <span class="hud-section-title">{{ t('omp.hudMyTerminalTitle') }}</span>
           <span class="hud-section-meta">{{ myTerminalRunning }}/{{ myTerminalTotal }}</span>
           <span v-if="myTerminalRunning > 0" class="hud-section-meta hud-my-terminal-running">{{ t('omp.hudMyTerminalRunning') }}</span>
@@ -373,7 +373,7 @@ const visible = computed(() => {
       <!-- 进程：标题行与清单同在面板体内，冻结行只留计数 -->
       <div v-if="total > 0" class="hud-section">
         <button type="button" class="hud-section-head" :aria-expanded="procOpen" @click="procOpen = !procOpen">
-          <MyIcon :name="procOpen ? 'ArrowDown' : 'ArrowRight'" class="hud-chevron" />
+          <MyIcon :name="procOpen ? 'ChevronDown' : 'ChevronRight'" class="hud-chevron" />
           <span class="hud-section-title">{{ t('omp.hudProcessTitle') }}</span>
           <span class="hud-section-meta">{{ done }}/{{ total }}</span>
         </button>
@@ -406,7 +406,7 @@ const visible = computed(() => {
         <!-- 停止按钮不能嵌进 .hud-section-head（它是 button）：并排放在同一行的容器里 -->
         <div class="hud-section-bar">
           <button type="button" class="hud-section-head" :aria-expanded="terminalOpen" @click="terminalOpen = !terminalOpen">
-            <MyIcon :name="terminalOpen ? 'ArrowDown' : 'ArrowRight'" class="hud-chevron" />
+            <MyIcon :name="terminalOpen ? 'ChevronDown' : 'ChevronRight'" class="hud-chevron" />
             <span class="hud-section-title">{{ t('omp.hudTerminalTitle') }}</span>
             <span class="hud-section-meta">{{ terminal.done }}/{{ terminal.total }}</span>
             <span v-if="terminalMeta" class="hud-section-meta">{{ terminalMeta }}</span>
@@ -455,7 +455,7 @@ const visible = computed(() => {
       <!-- 智能体：task 工具调起的子智能体 -->
       <div v-if="agents.length > 0" class="hud-section">
         <button type="button" class="hud-section-head" :aria-expanded="agentsOpen" @click="agentsOpen = !agentsOpen">
-          <MyIcon :name="agentsOpen ? 'ArrowDown' : 'ArrowRight'" class="hud-chevron" />
+          <MyIcon :name="agentsOpen ? 'ChevronDown' : 'ChevronRight'" class="hud-chevron" />
           <span class="hud-section-title">{{ t('omp.hudAgentsTitle') }}</span>
           <span class="hud-section-meta">{{ agentsDone }}/{{ agents.length }}</span>
         </button>

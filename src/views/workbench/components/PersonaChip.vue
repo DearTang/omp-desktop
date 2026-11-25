@@ -74,7 +74,7 @@ function manage(): void {
     <button type="button" class="persona-chip" :class="{ 'is-active': !!active }" :aria-label="t('omp.personaSwitch')">
       <MyIcon name="Robot" class="persona-chip-icon" />
       <span class="persona-chip-label">{{ chipLabel }}</span>
-      <MyIcon name="ArrowDown" class="persona-chip-arrow" />
+      <MyIcon name="ChevronDown" class="persona-chip-arrow" />
     </button>
     <template #content>
       <div class="persona-panel">

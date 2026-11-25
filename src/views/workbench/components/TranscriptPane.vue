@@ -1106,7 +1106,7 @@ watch(
         :title="t(forceExpanded === false ? 'omp.expandAllBlocks' : 'omp.collapseAllBlocks')"
         @click="forceExpanded = forceExpanded === false ? true : false"
       >
-        <MyIcon :name="forceExpanded === false ? 'ArrowDown' : 'ArrowUp'" />
+        <MyIcon :name="forceExpanded === false ? 'ChevronDown' : 'ChevronUp'" />
         <span>{{ t(forceExpanded === false ? 'omp.expandAllBlocks' : 'omp.collapseAllBlocks') }}</span>
       </button>
       <!-- 「只看对话」净屏：工具卡整段不渲染（对齐 omp Ctrl+O）——比折叠更彻底，
@@ -1238,7 +1238,7 @@ watch(
           <span class="context-text">{{ contextLabel }}</span>
           <!-- 箭头必须跟着展开状态走：此前写死 ArrowUp，弹层开了箭头也不变，
                用户分不清点开没有。同 TaskHudPanel / MessageRow 的三元写法。 -->
-          <MyIcon :name="panelVisible ? 'ArrowDown' : 'ArrowUp'" class="context-caret" />
+          <MyIcon :name="panelVisible ? 'ChevronDown' : 'ChevronUp'" class="context-caret" />
         </button>
         <template #content>
           <ContextPanel

@@ -62,7 +62,7 @@ function typeInto(selector: string, value: string): void {
 
 describe('harness ask 的 select+Other 形态', () => {
   afterEach(() => {
-    document.querySelectorAll('.el-dialog,.el-overlay').forEach((node) => node.remove())
+    document.querySelectorAll('.my-dialog,.my-dialog__overlay').forEach((node) => node.remove())
   })
 
   it('Other 不渲染为选项按钮，常驻输入框出现', async () => {

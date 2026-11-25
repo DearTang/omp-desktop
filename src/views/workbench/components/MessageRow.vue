@@ -298,7 +298,7 @@ async function clearNotes(): Promise<void> {
   </div>
   <div v-else class="assistant-row">
     <button v-if="props.message.thinking" type="button" class="thinking-block" :class="{ 'is-open': thinkingOpen }" @click="thinkingOpen = !thinkingOpen">
-      <span class="thinking-caret"><MyIcon :name="thinkingOpen ? 'ArrowDown' : 'ArrowRight'" /></span>
+      <span class="thinking-caret"><MyIcon :name="thinkingOpen ? 'ChevronDown' : 'ChevronRight'" /></span>
       <MyIcon name="Thinking" class="thinking-icon" />
       <span class="thinking-label">{{ t('omp.thinkingBlock') }}</span>
       <span v-if="props.message.streaming && !props.message.text" class="thinking-live">{{ t('omp.thinkingLive') }}</span>

@@ -82,7 +82,7 @@ const colorItems = computed<MyDropdownItem[]>(() =>
          会让这一行比别人高 10px。 -->
     <button type="button" class="wb-label-submenu-trigger">
       <span class="wb-label-submenu-label">{{ label }}</span>
-      <MyIcon name="ArrowRight" class="wb-label-submenu-caret" />
+      <MyIcon name="ChevronRight" class="wb-label-submenu-caret" />
     </button>
     <!-- 二级行：色点 + 色名。色点负责扫视归类，色名负责确认（只凭颜色
          区分不了相邻的琥珀/橙、青碧/绿），勾选由 MyDropdown 按 selected 追加。
@@ -102,10 +102,11 @@ const colorItems = computed<MyDropdownItem[]>(() =>
 <style scoped lang="scss">
 /* 触发器长成一级菜单项的样子（与 MyDropdown 的菜单行同高同缩进）：
    用户看它是菜单里的一行，不是又一个按钮。
-   hover 事件由 EP 绑在这个 button 上，所以它必须铺满整行、并自己带上
-   li 原本的 5px 16px padding——否则鼠标要精确指到文字才展开二级色板
+   hover 事件落在这个 button 所在的触发器上，所以它必须铺满整行、并自己带上
+   菜单行原本的 5px 16px padding——否则鼠标要精确指到文字才展开二级色板
    （用户 2026-11-21 反馈「应该鼠标放到对应选项行上就展开」）。
-   把 padding 从 li 移进这里的两条配套规则在 element-theme.scss。 */
+   把 padding 从菜单行移走、并让 button 上头两层包装铺满的三条配套规则在
+   element-theme.scss：其中内层触发器是 MyDropdown 渲染的，这里的 scoped 够不到。 */
 .wb-label-submenu-trigger {
   display: flex;
   align-items: center;
@@ -126,15 +127,6 @@ const colorItems = computed<MyDropdownItem[]>(() =>
     background: var(--bg-elevated);
     color: var(--text-primary);
   }
-}
-
-/* 中间那层 .el-dropdown（EP）是 inline-flex + shrink-to-fit，会把 button 收成
-   文字宽，hover 区随之只剩四个字。这里显式铺满：它只是事件与定位的载体，
-   视觉完全由 button 承担。 */
-.wb-label-submenu {
-  display: flex;
-  flex: 1;
-  min-width: 0;
 }
 
 .wb-label-submenu-caret {

@@ -60,7 +60,7 @@ function activeLabel(): string {
 
 describe('select 的 initialIndex 初始焦点', () => {
   afterEach(() => {
-    document.querySelectorAll('.el-dialog,.el-overlay').forEach((node) => node.remove())
+    document.querySelectorAll('.my-dialog,.my-dialog__overlay').forEach((node) => node.remove())
   })
 
   it('initialIndex 落在选项数内时高亮该项', async () => {

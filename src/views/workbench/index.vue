@@ -101,6 +101,7 @@ import { currentTurnTools, summarizeTools, AGENT_STATE_LABEL_KEYS } from './comp
 import TranscriptPane from './components/TranscriptPane.vue'
 import SessionNameBar from './components/SessionNameBar.vue'
 import SessionStatsDialog from './components/SessionStatsDialog.vue'
+import LiveSessionsPanel from './components/LiveSessionsPanel.vue'
 import AbnormalSessionsDialog, { type AbnormalSessionItem } from './components/AbnormalSessionsDialog.vue'
 import SessionMemoriesPanel from './components/SessionMemoriesPanel.vue'
 import SubagentPanel from './components/SubagentPanel.vue'
@@ -1072,6 +1073,11 @@ const currentProjectTitle = computed(() =>
 
 /* ---------- 顶部栏工具：打开方式 / 底部终端 ---------- */
 
+/** 顶栏「运行中会话」点行：与侧栏行同一条路由意图（t 令牌强制重开已释放的会话） */
+function openLiveSession(payload: { id: string; cwd: string }): void {
+  void router.push({ path: '/workbench', query: { task: payload.id, cwd: payload.cwd, t: String(Date.now()) } })
+}
+
 /** 顶部栏终端按钮：开关工作台底部内嵌终端（默认 cwd 为当前项目）。
  *  打开时当前归属名下没有终端则新建一个；已有关闭只收起，PTY 与输出全保留。 */
 function toggleTerminal() {
@@ -1933,25 +1939,15 @@ function parseBranchQuery(raw: string): { newBranch?: string; checkoutBranch?: s
   return undefined
 }
 
-/** 项目栏「+」下拉：新会话（当前检出） / 新会话（选分支…）。
- *  选分支的会话跑在该分支的独立工作树里（~/.omp/wt），主检出不动。 */
-const newSessionMenuItems = computed<MyDropdownItem[]>(() => [
-  { command: 'plain', label: t('omp.newTask'), name: 'Plus' },
-  { command: 'branch', label: t('omp.newSessionBranchMenu'), name: 'Share' },
-])
-
 const branchPickOpen = ref(false)
 
-function onNewSessionCommand(item: MyDropdownItem): void {
-  if (String(item.command) === 'branch') {
-    if (!currentProjectPath.value) {
-      toast(t('omp.pickWorkspace'), { type: 'info' })
-      return
-    }
-    branchPickOpen.value = true
+/** 项目选择下拉的「新会话（选分支…）」：分支会话跑在独立工作树里（见 NewSessionBranchDialog）。 */
+function openBranchPick(): void {
+  if (!currentProjectPath.value) {
+    toast(t('omp.pickWorkspace'), { type: 'info' })
     return
   }
-  router.push({ path: '/workbench', query: { task: 'new', cwd: currentProjectPath.value, t: String(Date.now()) } })
+  branchPickOpen.value = true
 }
 
 /**
@@ -3000,24 +2996,15 @@ onBeforeUnmount(() => {
         placement="bottom-start"
         @select="switchProject"
         @create="onCreateProject"
+        @branch="openBranchPick"
       >
         <button type="button" class="project-picker" :title="currentProjectTitle">
           <ProjectTypeBadge v-if="currentProjectPath" :type="currentProjectType" />
           <MyIcon :name="currentProjectPath ? 'Folder' : 'FolderAdd'" class="project-picker-icon" />
           <span class="project-picker-name">{{ currentProjectName }}</span>
-          <MyIcon name="ArrowDown" class="project-picker-arrow" />
+          <MyIcon name="ChevronDown" class="project-picker-arrow" />
         </button>
       </ProjectMenu>
-      <!-- 会话统计：当前项目的上下文 token 汇总（图标 + 文字，明确是按钮） -->
-      <button
-        type="button"
-        class="project-tool-btn"
-        :aria-label="t('omp.sessionStatsTitle')"
-        @click="statsOpen = true"
-      >
-        <MyIcon name="DataLine" />
-        <span>{{ t('omp.sessionStatsTitle') }}</span>
-      </button>
       <!-- 会话名称框：顶栏居中（左项目 / 中会话）。放在这里而不是会话卡片里——
            信息栏位置有限，窄窗口下次级读数会被逐级收纳，名称是最占宽度的一项；
            顶栏本就为它留着一片空白（两个 project-flex 之间）。单击展开/收起
@@ -3032,6 +3019,11 @@ onBeforeUnmount(() => {
       />
       <span class="project-flex" />
 
+      <!-- 运行中会话：跨项目的进程存活列表（三档计数 + 点进 / 关闭）。
+           放在打开方式左侧——它回答的是「现在有哪些会话在跑」，属全局运行态，
+           与右侧那几个「对当前项目做什么」的工具不同族。 -->
+      <LiveSessionsPanel :active-id="activeTaskId" @open="openLiveSession" />
+
       <!-- 打开方式：系统文件管理器 / VS Code（VS Code 以当前项目为工作区打开） -->
       <MyDropdown
         :items="openWithItems"
@@ -3041,7 +3033,7 @@ onBeforeUnmount(() => {
       >
         <button type="button" class="project-tool-btn" :title="t('omp.openWith')">
           <MyIcon name="FolderOpened" />
-          <MyIcon name="ArrowDown" class="project-tool-arrow" />
+          <MyIcon name="ChevronDown" class="project-tool-arrow" />
         </button>
         <template #item="{ item }">
           <VsCodeIcon v-if="item.command === 'vscode'" class="open-with-icon" />
@@ -3097,28 +3089,20 @@ onBeforeUnmount(() => {
         </button>
       </MyTooltip>
 
-      <!-- 新建任务：跳欢迎态并保持当前项目（未提交的输入由欢迎态按项目键持久化，
-           不会再因建会话 / 重启丢失）。与侧栏顶排「新建任务」同一界面。
-           「选分支…」在同一入口的下拉里：新会话跑在所选分支的独立工作树里，
-           主检出不动（见 NewSessionBranchDialog）。 -->
-      <MyDropdown
-        :items="newSessionMenuItems"
-        trigger="click"
-        placement="bottom-end"
-        @command="onNewSessionCommand"
+      <!-- 会话统计：当前项目的上下文 token 汇总。只留图标（文案在 title / aria-label 里）：
+           原位置被项目选择器占着，文字标签在窄视口下会把整排挤爆；新建任务入口已删
+           （侧栏顶排同名入口，功能重复），这一格让给统计。 -->
+      <button
+        type="button"
+        class="project-tool-btn"
+        :title="t('omp.sessionStatsTitle')"
+        :aria-label="t('omp.sessionStatsTitle')"
+        @click="statsOpen = true"
       >
-        <button
-          type="button"
-          class="project-tool-btn"
-          :title="t('omp.newTask')"
-          :aria-label="t('omp.newTask')"
-        >
-          <MyIcon name="Plus" />
-          <MyIcon name="ArrowDown" class="project-tool-arrow" />
-        </button>
-      </MyDropdown>
+        <MyIcon name="DataLine" />
+      </button>
 
-      <!-- 快捷键：钉在「新建任务」右侧、窗口键左侧。一半条目是全局键（Ctrl+K / Ctrl+N），
+      <!-- 快捷键：钉在统计按钮右侧、窗口键左侧。一半条目是全局键（Ctrl+K / Ctrl+N），
            放在这里既不像原先那样藏在会话底栏要开完会话才够得着，也不占用侧栏顶排的工具位。 -->
       <MyPopover placement="bottom-end" trigger="click" :width="330">
         <button
@@ -3338,7 +3322,7 @@ onBeforeUnmount(() => {
             @hover="welcomeFileIndex = $event"
           />
 
-          <!-- 与上方项目行同一套菜单：可切项目、可新建项目（只有「新建项目」才弹文件夹选择框） -->
+          <!-- 与上方项目行同一套菜单：可切项目、可新建项目（只有「新建项目」才弹文件夹选择框）、可按分支开新会话 -->
           <ProjectMenu
             class="welcome-project-menu"
             :options="projectOptions"
@@ -3346,11 +3330,12 @@ onBeforeUnmount(() => {
             placement="top-start"
             @select="switchProject"
             @create="onCreateProject"
+            @branch="openBranchPick"
           >
             <button type="button" class="workspace-chip" :title="currentProjectTitle">
               <MyIcon name="FolderOpened" />
               <span class="workspace-chip-name">{{ currentProjectName }}</span>
-              <MyIcon name="ArrowDown" class="workspace-chip-arrow" />
+              <MyIcon name="ChevronDown" class="workspace-chip-arrow" />
             </button>
           </ProjectMenu>
 
@@ -3443,7 +3428,7 @@ onBeforeUnmount(() => {
                 <button type="button" class="footer-tool-btn mode-btn">
                   <span class="mode-dot" :style="{ background: welcomeModeDotColor }" />
                   <span class="mode-btn-label">{{ welcomeModeMeta ? t(welcomeModeMeta.labelKey) : '' }}</span>
-                  <MyIcon name="ArrowDown" class="mode-btn-arrow" />
+                  <MyIcon name="ChevronDown" class="mode-btn-arrow" />
                 </button>
                 <template #item="{ item }">
                   <span class="mode-menu-item">
@@ -4380,44 +4365,31 @@ onBeforeUnmount(() => {
   color: var(--text-tertiary);
 }
 
-/* 思考等级：按内容自适应宽度。class 不能挂在 MySelect 上——MyUI 把 $attrs 透传到
-   内层 el-select，不带本组件 scope id，scoped 选择器永远匹配不到（须用包裹层 + :deep）。
-   与 ComposerBar 的 .level-select 同构：拆 .el-select 的 100% 基础宽与 trigger
-   padding/min-width，配合 :filterable="false" 关掉筛选输入框的固有占位。 */
+/* 思考等级：按内容自适应宽度。v1.47.7 起 MySelect 把消费方 class 落到最外层
+   字段容器（.my-field），内层控件是 .my-select / .my-select__trigger / .my-select__display。
+   EP 时代的 .el-select__wrapper / .el-select__placeholder 已不存在（那段补丁修的是 EP
+   的 z-index:-1 absolute 选中文字，myui 自绘没有这个问题）。与 ComposerBar 的
+   .level-select 同构，配合 :filterable="false" 关掉筛选输入框的固有占位。 */
 .welcome-level-select {
   flex-shrink: 0;
   display: inline-flex;
 
-  :deep(.el-select) {
+  :deep(.my-select) {
     width: auto !important;
     min-width: 0;
   }
 
-  :deep(.el-select .el-select__wrapper) {
+  :deep(.my-select__trigger) {
     min-width: 0 !important;
     padding: 0 $space-2 !important;
-    /* 不要 backdrop-filter：EP 选中文字在 z-index:-1 的 absolute 层，层叠上下文会把它垫没（空白 trigger） */
     background: transparent;
   }
 
-  /* 同 ComposerBar：把 absolute+z-index:-1 的选中文字拉回静态层，否则不可见 */
-  :deep(.el-select .el-select__selected-item.el-select__placeholder) {
-    position: static;
-    z-index: auto;
-    width: auto;
-    transform: none;
-    color: var(--text-primary);
-  }
-
-  :deep(.el-select .el-select__placeholder.is-transparent) {
-    color: var(--text-tertiary);
-  }
-
-  :deep(.el-select .el-select__placeholder),
-  :deep(.el-select .el-select__selected-item) {
+  :deep(.my-select__display) {
     min-width: 0;
     max-width: none;
     white-space: nowrap;
+    color: var(--text-primary);
   }
 }
 
@@ -4586,11 +4558,9 @@ onBeforeUnmount(() => {
 /*
  * 窄视口（手机 / 远程端）顶排降级。
  *
- * 实测 390px 下这一排放不下：项目选择器 77 + 八枚按钮 + 9 个 gap 合计 401px，
- * 而 .project-tool-btn 的 span 允许收缩——「项目会话统计」被压成 13×102 的竖排
- * 单字，整排还把「新建任务」挤到可视区边缘。两件事一起处理：
- *   1. 文字标签整组退场，只留图标（title / aria-label 已完整表达含义）；
- *   2. gap 与按钮尺寸按触控目标重排（24px 高在手机上点不准）。
+ * 实测 390px 下这一排放不下：项目选择器 77 + 若干枚按钮 + gap 合计接近可用宽度。
+ * 顶排按钮已全部是纯图标（title / aria-label 表达含义），只需把 gap 与按钮尺寸
+ * 按触控目标重排（24px 高在手机上点不准）。
  * 桌面窗口最小 960px，永远命中不到这里；触屏笔记本也不受影响。
  */
 @media (max-width: 820px) {
@@ -4607,9 +4577,9 @@ onBeforeUnmount(() => {
     padding-left: calc(var(--chrome-top-height) + #{$space-2});
   }
 
-  /* 只隐藏文字标签：MyIcon 也渲染成 span.my-icon，用 :not 排除，
-     否则手机顶排会连图标一起消失，只剩一片空白按钮。 */
-  .project-tool-btn > span:not(.my-icon) {
+  /* 项目选择器只留图标：顶排按钮已排满，名称占的那 50 余像素正是溢出的来源。
+     完整项目名仍在按钮 title 与欢迎态 chip 里，不丢信息。 */
+  .project-picker-name {
     display: none;
   }
 

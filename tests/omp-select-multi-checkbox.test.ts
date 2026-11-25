@@ -91,7 +91,7 @@ function typeIntoCustom(value: string): void {
 
 describe('harness ask 的多选形态', () => {
   afterEach(() => {
-    document.querySelectorAll('.el-dialog,.el-overlay').forEach((node) => node.remove())
+    document.querySelectorAll('.my-dialog,.my-dialog__overlay').forEach((node) => node.remove())
   })
 
   it('Other 与收卷行不渲染为选项；勾选框形态生效', async () => {

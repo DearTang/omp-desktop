@@ -438,7 +438,7 @@ html .el-popper.perf-panel-popper {
 
 // 侧栏「颜色标注」的二级色板（SidebarLabelSubmenu）：
 // 每行是「色点 + 色名」，却被 myui 的
-// `.my-dropdown .el-dropdown-menu__item { min-width:140px }` 撑到 143px——
+// `.my-dropdown .my-dropdown__item { min-width:140px }` 撑到 143px——
 // 和主菜单同宽，右侧一大片空白（用户 2026-11-20 反馈「内容与宽度差异较大」）。
 //
 // 这里把宽度还给内容：min-width 归零、行高 16px（比菜单项的 22px 紧一档，
@@ -451,7 +451,11 @@ html .el-popper.perf-panel-popper {
 // `.my-dropdown__item-body` 由 myui 渲染，应用侧只追加 label-swatch。
 // 注意是后代选择器：myui 在 #item 插槽外面还包了一层自己的
 // span.my-dropdown__item-body，label-swatch 是它的子节点，不是行的直接子元素。
-html .my-dropdown .el-dropdown-menu__item:has(.label-swatch) {
+//
+// v1.47.5 起 MyDropdown 换 Reka 自绘（不再封装 el-dropdown）：EP 的
+// `.el-dropdown-menu__item` 已不存在，行元素是 `div.my-dropdown__item`。
+// 下方所有规则的选择器随之迁移，逻辑不变。
+html .my-dropdown .my-dropdown__item:has(.label-swatch) {
   position: relative;
   min-width: 0;
   /* 右侧给勾选留位：选中勾绝对定位在行尾，文字不能顶到那里被压。
@@ -474,42 +478,51 @@ html .my-dropdown .my-dropdown__item-body .label-swatch-dot {
    同时压掉 myui 给选中行加的 600 字重与 accent 文字色：色板里八行文字要
    一样重、同色，选中与否由色点右侧那枚勾表示（实测选中行文字会变粗变蓝）。
    两条规则分别命中选中/未选中行，优先级都高于 myui 的 `.my-dropdown
-   .el-dropdown-menu__item.is-selected{color:var(--accent);font-weight:600}`。 */
-html .my-dropdown .el-dropdown-menu__item:has(.label-swatch) .label-swatch-name,
-html .my-dropdown .el-dropdown-menu__item.is-selected:has(.label-swatch) .label-swatch-name {
+   .my-dropdown__item.is-selected{color:var(--accent);font-weight:600}`。 */
+html .my-dropdown .my-dropdown__item:has(.label-swatch) .label-swatch-name,
+html .my-dropdown .my-dropdown__item.is-selected:has(.label-swatch) .label-swatch-name {
   font-size: var(--fs-sm, 13px);
   font-weight: 400;
   color: var(--text-primary);
   white-space: nowrap;
 }
 
-/* 一级「颜色标注」行：EP 把 hover 事件绑在 button.wb-label-submenu-trigger 上，
-   而 button 被中间两层 inline-flex（myui 的 .my-dropdown__item-body 与 EP 的
-   .el-dropdown）收成文字宽，鼠标必须精确指到「颜色标注」四个字才展开二级
-   色板（用户 2026-11-21 反馈「应该鼠标放到对应选项行上就展开」）。
-   这里把 li 的 padding 移进 button，并让中间两层横向铺满，hover 区因此
+/* 一级「颜色标注」行：hover 事件绑在 button.wb-label-submenu-trigger 上，
+   而 button 上头有两层 shrink-to-fit 的包装（myui 的 .my-dropdown__item-body 与
+   Reka 渲染的 .my-dropdown__trigger），不铺满的话鼠标必须精确指到「颜色标注」
+   四个字才展开二级色板（用户 2026-11-21 反馈「应该鼠标放到对应选项行上就展开」）。
+   这里把行的 padding 移进 button，并让两层包装横向铺满，hover 区因此
    等于整行，与其它菜单行逐像素重合（行高仍是 5+22+5=32）。
-   :has() 的钩子是 .wb-label-submenu——popper 类名被 myui 写死，加不上去。 */
-html .my-dropdown .el-dropdown-menu__item:has(.wb-label-submenu) {
+   钩子是 .wb-label-submenu：<MyDropdown class="wb-label-submenu"> 的 class 落在
+   嵌套下拉的触发器上（myui v1.47.7 起），触发器又在主菜单这一行里，:has() 才成立。 */
+html .my-dropdown .my-dropdown__item:has(.wb-label-submenu) {
   padding: 0;
 }
 
 /* myui 那层包装是 inline-flex + gap:8px，与应用侧的色点/色名间距一致。 */
-html .my-dropdown .el-dropdown-menu__item:has(.label-swatch) > .my-dropdown__item-body {
+html .my-dropdown .my-dropdown__item:has(.label-swatch) > .my-dropdown__item-body {
   gap: 8px;
 }
 
-/* 同上：一级项里两层包装都要铺满，button 才拿得到整行宽度。
-   min-width:0 必须有：myui 给 .my-dropdown__item-body 设了 min-width:0，
-   但 EP 的 .el-dropdown 没有，文字过长时会撑破菜单。 */
-html .my-dropdown .el-dropdown-menu__item:has(.wb-label-submenu) > .my-dropdown__item-body {
+/* 同上：一级项里包装层要铺满，button 才拿得到整行宽度。 */
+html .my-dropdown .my-dropdown__item:has(.wb-label-submenu) > .my-dropdown__item-body {
+  flex: 1;
+  min-width: 0;
+}
+
+/* 内层触发器（.my-dropdown__trigger）同样要铺满，而且只能写在这里：
+   它是 MyDropdown 渲染的，不是 SidebarLabelSubmenu 模板里的元素，带不上后者
+   的 scope 标记——组件里 scoped 的 `.wb-label-submenu { flex: 1 }` 匹配不到它
+   （实测只占 104px / 行宽 138px，行尾约 34px 悬停不展开）。
+   min-width:0 必须有：文字过长时它会撑破菜单。 */
+html .my-dropdown .my-dropdown__item:has(.wb-label-submenu) .my-dropdown__trigger {
   flex: 1;
   min-width: 0;
 }
 
 /* 选中勾（myui 对 selected 项自动追加）：绝对定位贴在行尾，
    不占 flex 位，色点与色名因此保持一条直线、选中行也不移位。 */
-html .my-dropdown .el-dropdown-menu__item:has(.label-swatch) .my-dropdown__check {
+html .my-dropdown .my-dropdown__item:has(.label-swatch) .my-dropdown__check {
   position: absolute;
   right: 8px;
   top: 50%;

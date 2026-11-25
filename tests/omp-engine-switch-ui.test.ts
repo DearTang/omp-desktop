@@ -58,13 +58,14 @@ describe('ContextPanel：引擎自动压缩开关', () => {
   }
 
   it('开关反映 status.autoCompactionEnabled', () => {
-    expect(mountPanel({ autoCompactionEnabled: true }).wrapper.html()).toContain('is-checked')
-    expect(mountPanel({ autoCompactionEnabled: false }).wrapper.html()).not.toContain('is-checked')
+    // MyToggle 自绘：勾选态是开关本体的 aria-checked（不再是 is-checked 类）
+    expect(mountPanel({ autoCompactionEnabled: true }).wrapper.find('.my-toggle__track').attributes('aria-checked')).toBe('true')
+    expect(mountPanel({ autoCompactionEnabled: false }).wrapper.find('.my-toggle__track').attributes('aria-checked')).toBe('false')
   })
 
   it('翻转时向父级 emit 布尔值（MyToggle 的载荷是宽类型，须归一为 true）', async () => {
     const { wrapper } = mountPanel({ autoCompactionEnabled: true })
-    await wrapper.find('.my-toggle, .el-switch, button').trigger('click')
+    await wrapper.find('.my-toggle__track').trigger('click')
     const events = wrapper.emitted('toggle-engine-compaction')
     expect(events).toBeTruthy()
     expect(events?.[0]).toEqual([false])

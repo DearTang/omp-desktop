@@ -107,17 +107,17 @@ describe('overlay 函数式 API', () => {
   })
 })
 
-describe('MyDialog / MyDrawer 薄封装', () => {
+describe('MyDialog / MyDrawer（myui v1.14/v1.15 起自绘，容器类名 my-dialog__* / my-drawer__*）', () => {
   it('MyDialog 默认 footer 使用 myui.overlay 词条，确认正确发事件且不误发 cancel', async () => {
     const wrapper = mountOverlay(MyDialog, { modelValue: true, title: '删除任务', class: 'case-default-footer' })
     await settle()
 
     const dialog = document.body.querySelector('.case-default-footer')
     expect(dialog).toBeTruthy()
-    const buttons = [...dialog!.querySelectorAll<HTMLButtonElement>('.el-dialog__footer button')]
+    const buttons = [...dialog!.querySelectorAll<HTMLButtonElement>('.my-dialog__footer button')]
     expect(buttons.map((button) => button.textContent?.trim())).toEqual(['取消', '确认'])
     // 默认防误关：无关闭按钮，遮罩/Escape props 均关闭
-    expect(dialog!.querySelector('.el-dialog__headerbtn')).toBeFalsy()
+    expect(dialog!.querySelector('.my-dialog__close')).toBeFalsy()
 
     buttons[1]!.click()
     await settle()
@@ -130,7 +130,7 @@ describe('MyDialog / MyDrawer 薄封装', () => {
   it('MyDialog footer 取消只发一次 cancel；dismissable 显式开启用户关闭路径', async () => {
     const cancel = mountOverlay(MyDialog, { modelValue: true, class: 'case-cancel-once' })
     await settle()
-    const cancelButton = document.body.querySelector<HTMLButtonElement>('.case-cancel-once .el-dialog__footer button')!
+    const cancelButton = document.body.querySelector<HTMLButtonElement>('.case-cancel-once .my-dialog__footer button')!
     cancelButton.click()
     await settle()
     expect(cancel.emitted('cancel')).toHaveLength(1)
@@ -138,7 +138,7 @@ describe('MyDialog / MyDrawer 薄封装', () => {
 
     const dismissable = mountOverlay(MyDialog, { modelValue: true, dismissable: true, class: 'case-dismissable' })
     await settle()
-    const closeButton = document.body.querySelector<HTMLButtonElement>('.case-dismissable .el-dialog__headerbtn')!
+    const closeButton = document.body.querySelector<HTMLButtonElement>('.case-dismissable .my-dialog__close')!
     expect(closeButton).toBeTruthy()
     closeButton.click()
     await settle()
@@ -158,10 +158,13 @@ describe('MyDialog / MyDrawer 薄封装', () => {
 
     const maskCase = mountOverlay(MyDialog, { modelValue: true, dismissable: true, class: 'case-mask-close' })
     await settle()
-    // EP 遮罩点击经 useSameTarget 校验 mousedown/mouseup/click 同目标（绑在 .el-overlay-dialog 上）
-    const overlayDialog = document.body.querySelector<HTMLElement>('.el-overlay-dialog')!
-    for (const type of ['mousedown', 'mouseup', 'click'] as const) {
-      overlayDialog.dispatchEvent(new MouseEvent(type, { bubbles: true }))
+    // 自绘 MyDialog（Reka Dialog）的遮罩是面板的兄弟节点 .my-dialog__overlay；面板上的
+    // DismissableLayer 监听 document 的 pointerdown，落点在面板之外即派发 pointer-down-outside。
+    // 用真实指针事件序列（pointerdown → click）在遮罩上模拟一次遮罩点击。
+    const overlay = document.body.querySelector<HTMLElement>('.my-dialog__overlay')
+    expect(overlay, '未找到遮罩').toBeTruthy()
+    for (const type of ['pointerdown', 'pointerup', 'click'] as const) {
+      overlay!.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0 }))
     }
     await settle()
     expect(maskCase.emitted('cancel')).toHaveLength(1)
@@ -178,12 +181,12 @@ describe('MyDialog / MyDrawer 薄封装', () => {
     })
     await settle()
     const dialog = document.body.querySelector('.case-manual-close')!
-    ;[...dialog.querySelectorAll<HTMLButtonElement>('.el-dialog__footer button')].at(-1)!.click()
+    ;[...dialog.querySelectorAll<HTMLButtonElement>('.my-dialog__footer button')].at(-1)!.click()
     await settle()
     expect(wrapper.emitted('confirm')).toHaveLength(1)
     expect(wrapper.emitted('cancel')).toBeUndefined()
     expect(wrapper.emitted('update:modelValue')).toBeUndefined()
-    document.body.querySelector<HTMLButtonElement>('.case-manual-close .el-dialog__headerbtn')!.click()
+    document.body.querySelector<HTMLButtonElement>('.case-manual-close .my-dialog__close')!.click()
     await settle()
     expect(wrapper.emitted('cancel')).toHaveLength(1)
     wrapper.unmount()
@@ -201,14 +204,14 @@ describe('MyDialog / MyDrawer 薄封装', () => {
 
     const hidden = mountOverlay(MyDialog, { modelValue: true, hideFooter: true, class: 'case-hidden-footer' })
     await settle()
-    expect(document.body.querySelector('.case-hidden-footer .el-dialog__footer')).toBeFalsy()
+    expect(document.body.querySelector('.case-hidden-footer .my-dialog__footer')).toBeFalsy()
     hidden.unmount()
   })
 
   it('MyDrawer 渲染标题并跟随 modelValue 开关', async () => {
     const wrapper = mountOverlay(MyDrawer, { modelValue: true, title: '分段详情', class: 'case-drawer' })
     await settle()
-    expect(document.body.querySelector('.case-drawer .el-drawer__title')?.textContent).toContain('分段详情')
+    expect(document.body.querySelector('.case-drawer .my-drawer__title')?.textContent).toContain('分段详情')
 
     await wrapper.setProps({ modelValue: false })
     await settle()

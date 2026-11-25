@@ -1,7 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue'
-import { ElMessage, type UploadFile, type UploadFiles } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import 'element-plus/es/components/message/style/css'
+// v1.47.5 起 MyUpload 自绘，UploadFile/UploadFiles 从库导入（EP 的同名类型
+// status 必填，库的允许 undefined——混用会让 validate-error 回调逆变失败）
+import type { UploadFile, UploadFiles } from '@/components/MyUI'
 import ShowcasePage from '@/showcase/components/ShowcasePage.vue'
 import DemoBlock from '@/showcase/components/DemoBlock.vue'
 import { MyButton, MyUpload } from '@/components/MyUI'

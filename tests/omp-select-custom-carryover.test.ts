@@ -83,7 +83,7 @@ function typeInto(selector: string, value: string): void {
 }
 
 afterEach(() => {
-  document.querySelectorAll('.el-dialog,.el-overlay').forEach((node) => node.remove())
+  document.querySelectorAll('.my-dialog,.my-dialog__overlay').forEach((node) => node.remove())
 })
 
 describe('select 分支：自定义回答换题清空', () => {

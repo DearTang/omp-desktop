@@ -1818,7 +1818,7 @@ defineExpose({
           <button type="button" class="tool-btn mode-btn">
             <span class="mode-dot" :style="{ background: modeDotColor }" />
             <span class="mode-btn-label">{{ currentModeMeta ? t(currentModeMeta.labelKey) : '' }}</span>
-            <MyIcon name="ArrowDown" class="mode-btn-arrow" />
+            <MyIcon name="ChevronDown" class="mode-btn-arrow" />
           </button>
           <template #item="{ item }">
             <span class="mode-menu-item">
@@ -2117,7 +2117,7 @@ defineExpose({
   /* 清掉 EP textarea 自带的外观：否则它自己的 6px 圆角 + 实底会从半透明
      玻璃槽里透出来（槽是半透明的，实底子层把「玻璃感」整个吃掉）。
      背景留 transparent 让槽的玻璃色透上来。 */
-  :deep(.el-textarea__inner) {
+  :deep(textarea.my-textarea) {
     background: transparent;
     border-color: transparent;
     box-shadow: none;
@@ -2125,7 +2125,7 @@ defineExpose({
   }
 
   /* EP 的 focus 态是 box-shadow 内描边，同样会画出第二道框 */
-  :deep(.el-textarea__inner:focus) {
+  :deep(textarea.my-textarea:focus) {
     box-shadow: none;
   }
 }
@@ -2571,49 +2571,31 @@ defineExpose({
   color: var(--accent);
 }
 
-/* 思考等级：选项文案只有「思考: low」这类短词，按内容自适应即可，不占固定 170px。
-   class 不能挂在 MySelect 上——MyUI 把 $attrs 透传到内层 el-select，不带本组件
-   scope id，scoped 选择器永远匹配不到（须用包裹层 + :deep）。
-
-   el-select 自带 min-width 与 trigger padding，导致「思考: max」也会撑出比
-   内容宽出 100px+ 的固定宽度。拆掉 .el-select 的最小宽度与 padding，
-   让 trigger 完全按选中文字自适应；el-input--small 的高度保留（小号输入规范）。 */
+/* 思考等级：选项文案只有「思考: low」这类短词，按内容自适应即可，不占固定宽度。
+   v1.47.7 起 MySelect 把消费方 class 落到最外层字段容器（.my-field），
+   内层控件是 .my-select / .my-select__trigger / .my-select__display。
+   EP 时代的 .el-select__wrapper / .el-select__placeholder 已不存在（那段补丁自绘改写后
+   一直失效：它修的是 EP 的 z-index:-1 absolute 选中文字，myui 自绘没有这个问题）。 */
 .level-select {
   flex-shrink: 0;
   display: inline-flex;     /* 让容器按 trigger 内容宽度收敛 */
 
-  :deep(.el-select) {
+  :deep(.my-select) {
     width: auto !important;
     min-width: 0;
   }
 
-  :deep(.el-select .el-select__wrapper) {
+  :deep(.my-select__trigger) {
     min-width: 0 !important;
     padding: 0 $space-2 !important;
-    /* 不要在这里加背景/backdrop-filter：会建 stacking context，
-       EP 把选中文字放在 z-index:-1 的 absolute 层，垫进背景后就再也画不出来了（白屏空 trigger） */
     background: transparent;
   }
 
-  /* EP 把单选选中文字渲染成 .selected-item.placeholder（absolute + z-index:-1）。
-     wrapper 的 backdrop-filter 会创建层叠上下文把 -1 层垫到背景之后 → 文字不可见。
-     拉回静态层并去掉 absolute，trigger 才有字。 */
-  :deep(.el-select .el-select__selected-item.el-select__placeholder) {
-    position: static;
-    z-index: auto;
-    width: auto;
-    transform: none;
-    color: var(--text-primary);
-  }
-
-  :deep(.el-select .el-select__placeholder.is-transparent) {
-    color: var(--text-tertiary);
-  }
-
-  :deep(.el-select .el-select__selected-item) {
+  :deep(.my-select__display) {
     min-width: 0;
     max-width: none;
     white-space: nowrap;
+    color: var(--text-primary);
   }
 }
 
@@ -2692,7 +2674,8 @@ defineExpose({
   color: var(--accent);
 }
 
-.composer-params :deep(.el-select__wrapper) {
+/* v1.47.7：内层控件是 .my-select__trigger（EP 的 __wrapper 已不存在） */
+.composer-params :deep(.my-select__trigger) {
   padding: 0 $space-2 !important;
 }
 

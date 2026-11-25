@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
  * ZCode 式侧栏：顶部操作（新建任务/搜索/Agent 管理 + 回收站/设置）+ 按项目分组的任务列表。
- * 项目（分组头）：类型徽标 + 右键菜单（修改项目/提示词/统计/标签/同步/置顶/标注/归档）；分组头下一排项目标签 + 铅笔编辑（ProjectTagsDialog）；
+ * 项目（分组头）：类型徽标 + 右键菜单（修改项目/提示词/统计/同步/置顶/标注/归档）；分组头下一排项目标签（编辑入口在「修改项目」弹窗内）；
  * 会话：右键菜单（归档会话/修改会话名称）；
  * 归档项进回收站（保留时长与开关见 设置 → 基础），回收站关闭时归档 = 彻底删除。
  *
@@ -26,6 +26,7 @@ import {
   MyInput,
   MyResultState,
   MySegmented,
+  MyTag,
   MyTooltip,
   confirmDialog,
   promptDialog,
@@ -76,7 +77,6 @@ import { remoteEnabled } from '@/services/omp/remote-flag'
 import ProjectTypeBadge from '@/views/workbench/components/ProjectTypeBadge.vue'
 import RecycleBinDialog from '@/views/workbench/components/RecycleBinDialog.vue'
 import SidebarSessionRow from './components/SidebarSessionRow.vue'
-import ProjectTagsDialog from './components/ProjectTagsDialog.vue'
 
 // 「关于」（含检查更新 / 更新历史）与「反馈」都按需加载：
 // 入口 chunk 只留触发按钮，弹窗本体（及 CHANGELOG?raw）进异步 chunk
@@ -113,8 +113,6 @@ const remoteAccessOpen = ref(false)
 const schedulesOpen = ref(false)
 /** 项目右键 → 会话统计弹窗（当前打开的项目路径） */
 const statsDialog = ref<{ open: boolean; path: string }>({ open: false, path: '' })
-/** 项目标签编辑弹窗（右键「添加标签」与分组头铅笔共用；path 为空 = 关闭） */
-const tagsDialog = ref<{ open: boolean; path: string }>({ open: false, path: '' })
 /** 会话同步弹窗：workspace 带上右键的项目，弹窗打开时预选它 */
 const sessionSyncOpen = ref(false)
 const sessionSyncTarget = ref('')
@@ -266,10 +264,6 @@ function onTagProjectReorder(tag: string, items: Array<{ cwd: string }>): void {
     tag,
     mergeProjectOrder(projectsStore.tagProjectOrder[tag] ?? [], items.map((item) => item.cwd)),
   )
-}
-
-function openTagsDialog(cwd: string): void {
-  tagsDialog.value = { open: true, path: cwd }
 }
 
 /**
@@ -508,7 +502,6 @@ const projectMenuItems = (group: { tasks: unknown[]; cwd: string }): MyDropdownI
     { command: 'edit', label: t('omp.menuProjectSettings') },
     { command: 'projectPrompts', label: t('omp.promptManageProject') },
     { command: 'stats', label: t('omp.menuSessionStats') },
-    { command: 'tags', label: t('omp.menuProjectTags') },
     // 会话同步：把本项目不在运行的会话推到远端（另一个项目入口在弹窗里）
     { command: 'sync', label: t('omp.menuSyncProject') },
   ]
@@ -975,10 +968,48 @@ const projectDirsBlocked = computed(() => projectDirsDraft.value.some((dir) => p
  * 编辑项目弹窗里的副目录草稿（omp `--add-dir` 的根）。
  *
  * 与主弹窗字段同一份 draft：打开时从 store 拷一份，保存时一次性写入，
- * 取消不落库——与 ProjectTagsDialog 同一套模式。
+ * 取消不落库（与标签草稿同一套模式）。
  * 主目录不在草稿里：它走 repathProject 的确认流程，不在本弹窗内直接改。
  */
 const projectDirsDraft = ref<string[]>([])
+
+/**
+ * 编辑项目弹窗里的标签草稿（与副目录同模式：打开时拷一份，保存时一次性写入，
+ * 取消不落库）。候选池 = 全部项目已用标签的并集，没有全局标签注册表。
+ */
+const projectTagsDraft = ref<string[]>([])
+const projectTagsQuery = ref('')
+const projectTagsTrimmed = computed(() => projectTagsQuery.value.trim())
+
+/** 候选标签：全部标签里去掉已选，再按搜索词过滤（大小写不敏感） */
+const projectTagCandidates = computed(() => {
+  const keyword = projectTagsTrimmed.value.toLowerCase()
+  return projectsStore.allTags.filter(
+    (tag) => !projectTagsDraft.value.includes(tag) && (!keyword || tag.toLowerCase().includes(keyword)),
+  )
+})
+
+/** 搜索词是全新名称时才给「新建」；已存在（无论在不在已选里）走添加即可 */
+const projectTagCanCreate = computed(
+  () =>
+    projectTagsTrimmed.value !== '' &&
+    !projectsStore.allTags.includes(projectTagsTrimmed.value) &&
+    !projectTagsDraft.value.includes(projectTagsTrimmed.value),
+)
+
+function addProjectTag(tag: string): void {
+  if (!tag || projectTagsDraft.value.includes(tag)) return
+  projectTagsDraft.value = [...projectTagsDraft.value, tag]
+}
+
+function removeProjectTag(tag: string): void {
+  projectTagsDraft.value = projectTagsDraft.value.filter((item) => item !== tag)
+}
+
+function createProjectTagFromQuery(): void {
+  addProjectTag(projectTagsTrimmed.value)
+  projectTagsQuery.value = ''
+}
 
 /** 业务类型选项：来自提示词 store 的动态类型（展示业务类型名称，而非内部编码） */
 const promptsStore = useOmpPromptsStore()
@@ -993,6 +1024,8 @@ function openProjectDialog(path: string) {
     type: projectsStore.projectTypeOf(path),
   }
   projectDirsDraft.value = [...projectsStore.projectExtraDirsOf(path)]
+  projectTagsDraft.value = [...projectsStore.projectTagsOf(path)]
+  projectTagsQuery.value = ''
   projectPathUnavailable.value = false
   projectDirsUnavailable.value = new Set()
   void probeProjectDirs()
@@ -1024,6 +1057,7 @@ function saveProjectDialog() {
   projectsStore.setProjectType(dialog.path, dialog.type)
   projectsStore.renameProject(dialog.path, dialog.name)
   projectsStore.setProjectExtraDirs(dialog.path, projectDirsDraft.value)
+  projectsStore.setProjectTags(dialog.path, projectTagsDraft.value)
   dialog.visible = false
   toast(t('omp.projectSaved'), { type: 'success' })
 }
@@ -1204,9 +1238,6 @@ async function onProjectCommand(item: MyDropdownItem, cwd: string) {
     case 'sync':
       sessionSyncTarget.value = cwd
       sessionSyncOpen.value = true
-      break
-    case 'tags':
-      openTagsDialog(cwd)
       break
     case 'pin':
       projectsStore.toggleProjectPin(cwd)
@@ -1805,7 +1836,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
           :aria-expanded="!foldAllCollapsed"
           @click="toggleFoldAll"
         >
-          <MyIcon :name="foldAllCollapsed ? 'ArrowRight' : 'ArrowDown'" />
+          <MyIcon :name="foldAllCollapsed ? 'ChevronRight' : 'ChevronDown'" />
         </button>
       </MyTooltip>
     </div>
@@ -1877,7 +1908,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                 >
                   <!-- 折叠箭头：展开朝下、折叠朝右（直接切图标，不再用 transform 旋转） -->
                   <MyIcon
-                    :name="projectsStore.isGroupCollapsed(group.cwd) ? 'ArrowRight' : 'ArrowDown'"
+                    :name="projectsStore.isGroupCollapsed(group.cwd) ? 'ChevronRight' : 'ChevronDown'"
                     class="wb-group-caret"
                   />
                   <ProjectTypeBadge :type="group.type" />
@@ -1919,24 +1950,11 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                   <!-- 会话数独立成框，钉在 + 号前：原来它挤在项目名尾巴上，量级与名字糊成一片 -->
                   <span class="wb-group-count">{{ group.tasks.length }}</span>
                 </span>
-                <!-- 标签管理入口钉在 + 号前：标签行本身只在有标签时出现，
-                     入口留在组头才始终可发现 -->
-                <MyTooltip :content="t('omp.projectTagsEdit')" placement="bottom">
-                  <button
-                    type="button"
-                    class="wb-group-tags-edit"
-                    :aria-label="`${t('omp.projectTagsEdit')}: ${group.project}`"
-                    @click="openTagsDialog(group.cwd)"
-                  >
-                    <MyIcon name="EditPen" />
-                  </button>
-                </MyTooltip>
-                <!-- 项目文件树：展开副窗口的「项目文件」tab。入口与编辑标签并排，
-                     同属「这个项目里有什么」的一组操作（标签是元数据，文件是内容）。 -->
+                <!-- 项目文件树：展开副窗口的「项目文件」tab（标签编辑已并入「修改项目」弹窗）。 -->
                 <MyTooltip :content="t('omp.openFileTree')" placement="bottom">
                   <button
                     type="button"
-                    class="wb-group-tags-edit"
+                    class="wb-group-tool"
                     :aria-label="`${t('omp.openFileTree')}: ${group.project}`"
                     @click="openFileTree(group.cwd)"
                   >
@@ -2074,7 +2092,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                   @click="projectsStore.toggleTagCollapsed(tagGroup.tag)"
                 >
                   <MyIcon
-                    :name="projectsStore.isTagCollapsed(tagGroup.tag) ? 'ArrowRight' : 'ArrowDown'"
+                    :name="projectsStore.isTagCollapsed(tagGroup.tag) ? 'ChevronRight' : 'ChevronDown'"
                     class="wb-group-caret"
                   />
                   <MyIcon v-if="tagGroup.tag !== UNTAGGED_KEY" name="CollectionTag" class="wb-tag-mark" />
@@ -2128,7 +2146,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                             @click="toggleGroupCollapse(group.cwd)"
                           >
                             <MyIcon
-                              :name="projectsStore.isGroupCollapsed(group.cwd) ? 'ArrowRight' : 'ArrowDown'"
+                              :name="projectsStore.isGroupCollapsed(group.cwd) ? 'ChevronRight' : 'ChevronDown'"
                               class="wb-group-caret"
                             />
                             <ProjectTypeBadge :type="group.type" />
@@ -2168,22 +2186,10 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                             </template>
                             <span class="wb-group-count">{{ group.tasks.length }}</span>
                           </span>
-                          <MyTooltip :content="t('omp.projectTagsEdit')" placement="bottom">
-                            <button
-                              type="button"
-                              class="wb-group-tags-edit"
-                              :aria-label="`${t('omp.projectTagsEdit')}: ${group.project}`"
-                              @click="openTagsDialog(group.cwd)"
-                            >
-                              <MyIcon name="EditPen" />
-                            </button>
-                          </MyTooltip>
-                          <!-- 与项目视图同款：两个视图只是归并方式不同，项目这一层的
-                               可操作项必须一致（见文件头注释）。 -->
                           <MyTooltip :content="t('omp.openFileTree')" placement="bottom">
                             <button
                               type="button"
-                              class="wb-group-tags-edit"
+                              class="wb-group-tool"
                               :aria-label="`${t('omp.openFileTree')}: ${group.project}`"
                               @click="openFileTree(group.cwd)"
                             >
@@ -2559,6 +2565,39 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
           </MyButton>
         </div>
       </div>
+      <!-- 标签：原「添加标签」独立弹窗并入这里（类型 / 名称 / 目录 / 标签同属一个项目的元数据，
+           分三个入口只会让用户记不清哪件事归哪个入口）。 -->
+      <div class="pd-field">
+        <span class="pd-label">{{ t('omp.projectTagsTitle') }}</span>
+        <div class="pd-tags">
+          <MyInput
+            v-model="projectTagsQuery"
+            :placeholder="t('omp.projectTagsSearchPlaceholder')"
+            maxlength="20"
+          />
+          <div v-if="projectTagsDraft.length" class="pd-tag-list">
+            <MyTag v-for="tag in projectTagsDraft" :key="tag" size="small" closable @close="removeProjectTag(tag)">
+              {{ tag }}
+            </MyTag>
+          </div>
+          <span v-else class="pd-tags-empty">{{ t('omp.untaggedLabel') }}</span>
+          <div v-if="projectTagCandidates.length" class="pd-tag-list">
+            <button
+              v-for="tag in projectTagCandidates"
+              :key="tag"
+              type="button"
+              class="pd-tag-candidate"
+              @click="addProjectTag(tag)"
+            >
+              + {{ tag }}
+            </button>
+          </div>
+          <span v-else-if="!projectTagCanCreate" class="pd-tags-empty">{{ t('omp.projectTagsEmpty') }}</span>
+          <MyButton v-if="projectTagCanCreate" size="small" variant="secondary" outline @click="createProjectTagFromQuery">
+            {{ t('omp.projectTagsCreate', { name: projectTagsTrimmed }) }}
+          </MyButton>
+        </div>
+      </div>
     </MyDialog>
 
     <RecycleBinDialog v-model="recycleVisible" />
@@ -2573,14 +2612,6 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
       :project-path="statsDialog.path"
       :project-name="projectsStore.projectNameOf(statsDialog.path)"
       @update:model-value="statsDialog.open = $event"
-    />
-
-    <!-- 项目标签编辑：右键「添加标签」与分组头铅笔共用 -->
-    <ProjectTagsDialog
-      v-if="tagsDialog.open"
-      :model-value="tagsDialog.open"
-      :project-path="tagsDialog.path"
-      @update:model-value="tagsDialog.open = $event"
     />
 
     <!-- 会话同步：项目/会话右键「同步到远程」，或页脚入口（不带预选项目） -->
@@ -3090,8 +3121,8 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
   border-radius: $radius-sm;
 }
 
-/* 标签编辑入口：与 + 号同尺同色，紧贴在它左侧 */
-.wb-group-tags-edit {
+/* 组头工具入口（项目文件树）：与 + 号同尺同色，紧贴在它左侧 */
+.wb-group-tool {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -3629,6 +3660,42 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
 
 .pd-dirs-empty {
   margin: 0;
+  font-size: $fs-sm;
+  color: var(--text-tertiary);
+}
+
+/* 标签区（原独立标签弹窗并入）：搜索框 + 已选药丸 + 候选按钮 */
+.pd-tags {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: $space-2;
+  min-width: 0;
+  width: 100%;
+}
+
+.pd-tag-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: $space-1;
+}
+
+.pd-tag-candidate {
+  padding: 2px $space-2;
+  font-size: $fs-sm;
+  color: var(--text-primary);
+  background: transparent;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-sm;
+  cursor: pointer;
+
+  &:hover {
+    color: var(--accent);
+    border-color: var(--accent);
+  }
+}
+
+.pd-tags-empty {
   font-size: $fs-sm;
   color: var(--text-tertiary);
 }

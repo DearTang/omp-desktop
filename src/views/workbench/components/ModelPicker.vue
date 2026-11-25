@@ -407,7 +407,7 @@ function manage(): void {
     <button type="button" class="picker-trigger" :disabled="disabled" :title="displayLabel || modelValue">
       <MyIcon name="Cpu" class="picker-trigger-icon" />
       <span class="picker-trigger-label">{{ displayLabel || t('omp.modelPlaceholder') }}</span>
-      <MyIcon name="ArrowDown" class="picker-trigger-arrow" />
+      <MyIcon name="ChevronDown" class="picker-trigger-arrow" />
     </button>
 
     <template #content>

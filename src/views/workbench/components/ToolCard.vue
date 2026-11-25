@@ -442,7 +442,7 @@ const stateLabel = computed(() => {
       @click="toggleExpanded"
     >
       <span class="tool-caret" :class="{ 'is-open': expanded }">
-        <MyIcon :name="expanded ? 'ArrowDown' : 'ArrowRight'" />
+        <MyIcon :name="expanded ? 'ChevronDown' : 'ChevronRight'" />
       </span>
       <MyIcon :name="categoryMeta.icon" class="tool-icon" />
       <span class="tool-label" :class="`is-${props.tool.status}`">

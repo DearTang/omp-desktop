@@ -279,6 +279,36 @@ watch(
   },
 )
 
+/**
+ * 根层引导：v1.47.5 起 MyTree 换 Reka 内核，不再有 EP 的「挂载即对根层数据
+ * 调一次 load」行为——根层 nodes 初始为空、展开键也为空，`lazy` 永远不会被
+ * 触发。这里在 cwd 就绪 / 树重建（treeEpoch）时显式拉一次根层。
+ */
+async function loadRoot(): Promise<void> {
+  const cwd = props.cwd
+  if (!cwd) return
+  const seq = (loadSeqs.get('') ?? 0) + 1
+  loadSeqs.set('', seq)
+  failed.value = false
+  const entries = await listProjectDir(cwd, '')
+  if (seq !== loadSeqs.get('')) return
+  if (entries === null) {
+    failed.value = true
+    nodes.value = []
+    return
+  }
+  nodes.value = entries.map((entry) => ({ ...entry, isLeaf: !entry.isDir }))
+}
+
+watch(
+  () => [props.cwd, treeEpoch.value] as const,
+  () => {
+    nodes.value = []
+    void loadRoot()
+  },
+  { immediate: true },
+)
+
 const branches = ref<GitBranchEntry[]>([])
 const branchBusy = ref(false)
 
@@ -426,7 +456,13 @@ function messageText(cause: unknown): string {
       node-key="path"
       :empty-text="emptyText"
       :expand-on-click-node="false"
-      :props="{ label: 'name', children: 'children', isLeaf: 'isLeaf' }"
+      :props="{
+        label: 'name',
+        children: 'children',
+        // v1.47.5 起 props.isLeaf 只收函数（字段名字符串是 EP 形态）。
+        // 懒加载下显式 isLeaf 必须给：未取回子项的目录不能被当成叶子。
+        isLeaf: (data: Record<string, unknown>) => data.isLeaf === true,
+      }"
       :lazy="true"
       :load="load"
       :default-expand-all="false"
@@ -517,10 +553,10 @@ function messageText(cause: unknown): string {
      副窗再高树体也只到 420px、下半部一片空白（用户 2026-11-20 报）。
 
      ⚠️ 为什么不能写 `:deep(.my-tree__body)` 或 `.file-tree-body { ... }`：
-     模板上 class="file-tree-body" 由 MyTree 合进**它自己的** ElTree 根元素，
-     实测 DOM 是 `class="el-tree my-tree__body file-tree-body"`，而该元素上的
-     scoped 属性只有 myui 的 data-v-086ccf4a——父组件的 scope id 不会跟着
-     attr 一起落到子组件根元素上。于是：
+     模板上 class="file-tree-body" 由 MyTree 合进**它自己的** TreeRoot 元素，
+     实测 DOM 是 `class="my-tree__body file-tree-body"`，而该元素上的
+     scoped 属性只有 myui 的 data-v——父组件的 scope id 不会跟着 attr
+     一起落到子组件根元素上。于是：
        :deep(.my-tree__body)  →  `.file-tree-body[data-v-本组件] .my-tree__body`
                                 （后代关系，永远不命中）
        .file-tree-body       →  `.file-tree-body[data-v-本组件]`
@@ -529,9 +565,9 @@ function messageText(cause: unknown): string {
 
      :global 裸类名同样不保险：`.my-tree__body` 只有 (0,1,0)，输给 myui 的
      (0,2,0)；加 `html` 前缀只到 (0,1,1)（class 1 + type 1），**仍然输**。
-     所以这里同时挂两个库侧类名把权重抬到 (0,2,0) 以上：myui 的 ElTree 根
-     恒带 .el-tree（element-plus），叠上 .my-tree__body 即 (0,2,0)，与库侧
-     持平后再靠 `html` 前缀的 type 计数稳压成 (0,2,1)。
+     v1.47.5 起 MyTree 换 Reka 内核，根元素不再有 `.el-tree`（那是 EP 时代
+     的类），原 `html .el-tree.my-tree__body` 选择器整条落空。改用库自己的
+     外壳类 `.my-tree` 作祖先提权到 (0,2,0)，再叠 `html` 的 type 计数压成 (0,2,1)。
      三条路径（:deep / 裸 file-tree-body / 裸 :global）都实测静默失效过，
      别再改回其中任何一条。
 
@@ -540,7 +576,7 @@ function messageText(cause: unknown): string {
      flex:0 1 auto 的 basis 取内容高度——空目录时树体停在空态块那一百来
      px，副窗下半部仍是空白（用户 2026-11-21 报「只占 1/3」）。
      `.my-tree`（myui 的 flex column 外壳）同样要 flex:1，否则中间的壳
-     不拉伸，EP 根拿到的高度上不来。
+     不拉伸，TreeRoot 拿到的高度上不来。
      min-height:0 是同一处链条的另一半：flex 项的 min-height 默认 auto，
      等于「不许矮于内容高度」。少了它，目录多于面板高度时树体拒绝收缩，
      整棵内容撑出 .file-tree，被 .side-pane 的 overflow:hidden 裁掉——
@@ -552,7 +588,7 @@ function messageText(cause: unknown): string {
      树体 clientHeight 仍是 1592（2026-11-21 逐层量祖先确认）。所以
      .side-files-tree 这一层（TaskSidePanel.vue）必须 overflow:hidden，
      把内容裁进父级给的有限盒子里。 */
-  :global(html .el-tree.my-tree__body) {
+  :global(html .my-tree .my-tree__body) {
     max-height: none;
     flex: 1 1 auto;
     min-height: 0;

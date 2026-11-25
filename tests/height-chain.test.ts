@@ -12,7 +12,7 @@ import { describe, expect, it } from 'vitest'
  * 都因 scoped-CSS 的作用域合并规则静默失效，所以这里逐条钉住写法本身。
  *
  * 守护四件事：
- *  1. myui 的 ElTree 根（.my-tree__body）max-height:420px 必须被覆盖，
+ *  1. myui 的树体（.my-tree__body）max-height:420px 必须被覆盖，
  *     且必须用 `html` 前缀的 `:global()` 双类名写法（唯一压得过的权重路径）；
  *  2. 树体与外壳都要 min-height:0 —— flex 项默认 min-height:auto 等于
  *     「不许矮于内容高度」，少了它目录一多树就拒绝收缩；
@@ -40,18 +40,20 @@ describe('高度链 · 项目文件树（副窗「项目文件」tab）', () => 
     // 不写「不许用 :deep()」的否定断言：解释失效路径的那段注释本身就在
     // 样式段内（SCSS 注释贴在规则上方），文本匹配无法区分「声明」与「提及」。
     // 真正要守的是下面三条正向契约——权重路径一旦写错，它们立刻挂。
-    // 同时挂 .el-tree 与 .my-tree__body 两个库侧类名把权重抬到 (0,2,0)，
+    // 用库自己的外壳类 .my-tree 作祖先、叠上树体类 .my-tree__body 把权重抬到 (0,2,0)，
     // 再靠 html 前缀的 type 计数稳压成 (0,2,1)，否则压不过 myui 的 (0,2,0)。
-    expect(src).toMatch(/:global\(html \.el-tree\.my-tree__body\)\s*\{[^}]*max-height:\s*none;/)
-    expect(src).toMatch(/:global\(html \.el-tree\.my-tree__body\)\s*\{[^}]*flex:\s*1 1 auto;/)
-    expect(src).toMatch(/:global\(html \.el-tree\.my-tree__body\)\s*\{[^}]*min-height:\s*0;/)
+    // v1.47.x 起 MyTree 换 Reka 内核，DOM 分两层（.my-tree 外壳 > .my-tree__body 树体），
+    // EP 时代的 .el-tree 已不存在——原 `html .el-tree.my-tree__body` 写法整条落空。
+    expect(src).toMatch(/:global\(html \.my-tree \.my-tree__body\)\s*\{[^}]*max-height:\s*none;/)
+    expect(src).toMatch(/:global\(html \.my-tree \.my-tree__body\)\s*\{[^}]*flex:\s*1 1 auto;/)
+    expect(src).toMatch(/:global\(html \.my-tree \.my-tree__body\)\s*\{[^}]*min-height:\s*0;/)
     // 外壳 .my-tree 同样要 flex + min-height:0，否则中间的壳不拉伸
     expect(src).toMatch(/:global\(html \.my-tree\)\s*\{[^}]*flex:\s*1 1 auto;/)
   })
 
   it('树体与外壳都带 min-height:0（flex 项默认 auto 会让树拒绝收缩）', () => {
     const src = styleOf(read(FILE_TREE))
-    expect(src).toMatch(/:global\(html \.el-tree\.my-tree__body\)\s*\{[^}]*min-height:\s*0;/)
+    expect(src).toMatch(/:global\(html \.my-tree \.my-tree__body\)\s*\{[^}]*min-height:\s*0;/)
     expect(src).toMatch(/:global\(html \.my-tree\)\s*\{[^}]*min-height:\s*0;/)
   })
 

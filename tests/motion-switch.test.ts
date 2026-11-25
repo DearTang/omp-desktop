@@ -284,7 +284,7 @@ describe('运行态可读性', () => {
 
   it('上下文触发器箭头跟随展开状态，并公开 aria-expanded', () => {
     const pane = read('src/views/workbench/components/TranscriptPane.vue')
-    expect(pane).toContain(":name=\"panelVisible ? 'ArrowDown' : 'ArrowUp'\"")
+    expect(pane).toContain(":name=\"panelVisible ? 'ChevronDown' : 'ChevronUp'\"")
     expect(pane).toContain(':aria-expanded="panelVisible"')
   })
 

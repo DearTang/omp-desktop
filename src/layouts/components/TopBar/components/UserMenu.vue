@@ -44,7 +44,7 @@ async function handleCommand(item: MyDropdownItem) {
     <button class="user-btn">
       <MyAvatar :src="avatarUrl" :name="username" :size="28" alt="" />
       <span class="username">{{ username }}</span>
-      <MyIcon name="ArrowDown" :size="12" class="caret" />
+      <MyIcon name="ChevronDown" :size="12" class="caret" />
     </button>
     <template #item="{ item }">
       <span v-if="item.command === undefined" class="role-tag">{{ item.label }}</span>

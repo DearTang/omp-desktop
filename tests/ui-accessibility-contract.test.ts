@@ -178,18 +178,18 @@ describe('核心 UI 可访问性源码契约', () => {
     expect(read('src/layouts/WorkbenchSidebar.vue')).toContain('<MyIcon name="Robot" class="wb-action-icon" />')
   })
 
-  it('快捷键入口在项目栏「新建会话」右侧，侧栏与会话底栏都不再放一份', () => {
+  it('快捷键入口在项目栏会话统计右侧，侧栏与会话底栏都不再放一份', () => {
     const workbench = read('src/views/workbench/index.vue')
     const workbenchTemplate = templateOf(workbench)
     const sidebar = read('src/layouts/WorkbenchSidebar.vue')
     const composer = read('src/views/workbench/components/ComposerBar.vue')
 
-    // 位置：项目栏里，紧跟「新建任务」下拉之后（窗口键靠 .project-bar 的 padding 让位）。
-    // 「新建任务」从裸按钮改为 MyDropdown（选分支入口同驻），锚点取下拉的 command 处理器
-    const plusAt = workbenchTemplate.indexOf('onNewSessionCommand')
-    const popoverAt = workbenchTemplate.indexOf('<MyPopover', plusAt)
-    expect(plusAt).toBeGreaterThan(-1)
-    expect(popoverAt).toBeGreaterThan(plusAt)
+    // 位置：项目栏里，紧跟会话统计按钮之后（窗口键靠 .project-bar 的 padding 让位）。
+    // 原「新建任务」下拉已删（与侧栏同名入口重复），锚点改取统计按钮
+    const statsAt = workbenchTemplate.indexOf('statsOpen = true')
+    const popoverAt = workbenchTemplate.indexOf('<MyPopover', statsAt)
+    expect(statsAt).toBeGreaterThan(-1)
+    expect(popoverAt).toBeGreaterThan(statsAt)
 
     // 纯图标按钮必须有可访问名（MyIcon 也带 label，tooltip 之外多一道保险）
     expect(workbenchTemplate).toContain(':aria-label="t(\'omp.shortcuts\')"')
@@ -525,7 +525,7 @@ describe('核心 UI 可访问性源码契约', () => {
       ':aria-label="foldAllCollapsed ? t(\'omp.expandAllProjects\') : t(\'omp.collapseAllProjects\')"',
     )
     expect(template).toContain(':aria-expanded="!foldAllCollapsed"')
-    expect(template).toContain('<MyIcon :name="foldAllCollapsed ? \'ArrowRight\' : \'ArrowDown\'" />')
+    expect(template).toContain('<MyIcon :name="foldAllCollapsed ? \'ChevronRight\' : \'ChevronDown\'" />')
     // 与项目行折叠箭头同一套图标语义：Fold/Expand 在本仓专指整面板开关
     const viewRow = template.slice(viewAt, template.indexOf('class="wb-list"'))
     expect(viewRow).toContain('class="wb-tool-btn"') // 防止切片为空导致下面两条空断言

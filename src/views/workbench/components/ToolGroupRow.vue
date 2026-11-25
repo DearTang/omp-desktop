@@ -107,7 +107,7 @@ function toggleExpanded(): void {
   <div class="tool-group">
     <button type="button" class="tool-group-head" :aria-expanded="expanded" @click="toggleExpanded">
       <span class="tool-caret" :class="{ 'is-open': expanded }">
-        <MyIcon :name="expanded ? 'ArrowDown' : 'ArrowRight'" />
+        <MyIcon :name="expanded ? 'ChevronDown' : 'ChevronRight'" />
       </span>
       <MyIcon name="FolderOpened" class="tool-group-icon" />
       <span class="tool-group-label">

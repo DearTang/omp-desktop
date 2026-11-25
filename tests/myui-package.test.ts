@@ -42,17 +42,23 @@ describe('myui 包消费冒烟', () => {
     expect(MyImage).toBeDefined()
   })
 
-  it('图标注册表可解析（包内单一注册表）', () => {
+  it('图标注册表可解析（包内单一注册表）', async () => {
     expect(Object.keys(iconRegistry).length).toBeGreaterThan(50)
     expect(resolveIcon('MagicStick')).toBeTruthy()
     // v0.14 起库内新增的 AI 图标（应用本地副本曾没有）
     expect(resolveIcon('Ai')).toBeTruthy()
     expect(resolveIcon('ArrowUp')).toBeTruthy()
     expect(resolveIcon('ArrowDown')).toBeTruthy()
+    // v1.48.0 起 EP 标准名的字形改为内联 lucide 数据（24 网格描边），
+    // 不再走 v1.47.0 的动态 import + defineAsyncComponent，首帧即出字形。
     const icon = mount(MyIcon, {
       props: { name: 'Setting' },
       global: { plugins: [ElementPlus] },
     })
     expect(icon.find('svg').exists()).toBe(true)
+    expect(icon.find('svg').attributes('viewBox')).toBe('0 0 24 24')
+    // 自绘名同样同步渲染
+    const drawn = mount(MyIcon, { props: { name: 'ArrowUpLeft' }, global: { plugins: [ElementPlus] } })
+    expect(drawn.find('svg').exists()).toBe(true)
   })
 })

@@ -681,6 +681,7 @@ onDeactivated(teardown)
       :title="t('omp.workflowEditorTitle')"
       :width="editorMode === 'graph' ? 'min(1280px, calc(100vw - 48px))' : 'min(760px, calc(100vw - 48px))'"
       class="workflow-editor-dialog"
+      body-class="workflow-editor-body"
       :confirm-text="t('omp.workflowSave')"
       :cancel-text="t('omp.workflowCancel')"
       :confirm-loading="saving"
@@ -795,18 +796,19 @@ onDeactivated(teardown)
 .workflow-editor { display: grid; gap: 12px; }
 /* 图形模式：名称/说明/页签按内容高，画布吃弹窗剩下的（min-height:0 防止 grid 行被内容撑破） */
 .workflow-editor.is-graph { flex: 1; min-height: 0; grid-template-rows: auto auto auto minmax(0, 1fr); }
-/* EP 默认 margin:15vh auto 50px，在矮窗口里连同 680px 最小高把弹层顶出视口（外层 overlay 出现滚动条）。
-   双类选择器提高特异性压过 EP 的 margin 简写，两个工作流弹窗收成 24px 固定上边距，高度由弹窗定高消化。 */
-:global(.el-dialog.workflow-dialog),
-:global(.el-dialog.workflow-editor-dialog) {
+/* v1.47.5 起 MyDialog 为 Reka 自绘（不再封装 el-dialog），容器类名是 .my-dialog、
+   内容区是 .my-dialog__body（经 bodyClass prop 追加钩子类）。
+   原 .el-dialog / .el-dialog__body 选择器整条落空，规则静默失效。 */
+:global(.my-dialog.workflow-dialog),
+:global(.my-dialog.workflow-editor-dialog) {
   margin: 24px auto 0;
 }
-:global(.el-dialog.workflow-editor-dialog) {
+:global(.my-dialog.workflow-editor-dialog) {
   display: flex;
   flex-direction: column;
   height: calc(100vh - 48px);
 }
-:global(.el-dialog.workflow-editor-dialog .el-dialog__body) {
+:global(.my-dialog.workflow-editor-dialog .my-dialog__body.workflow-editor-body) {
   flex: 1;
   min-height: 0;
   display: flex;

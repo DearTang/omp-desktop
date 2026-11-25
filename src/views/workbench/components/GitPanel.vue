@@ -781,7 +781,7 @@ watch(
                   @click="toggleDiff(change.section, change.path)"
                 >
                   <MyIcon
-                    :name="isExpanded(change.section, change.path) ? 'ArrowDown' : 'ArrowRight'"
+                    :name="isExpanded(change.section, change.path) ? 'ChevronDown' : 'ChevronRight'"
                     class="git-chevron"
                   />
                   <span class="git-kind" :class="KIND_CLASS[change.kind]">
@@ -833,7 +833,7 @@ watch(
                   @click="toggleDiff('branch', change.path)"
                 >
                   <MyIcon
-                    :name="isExpanded('branch', change.path) ? 'ArrowDown' : 'ArrowRight'"
+                    :name="isExpanded('branch', change.path) ? 'ChevronDown' : 'ChevronRight'"
                     class="git-chevron"
                   />
                   <span class="git-kind" :class="KIND_CLASS[change.kind]">

@@ -144,9 +144,8 @@ function baseName(path: string): string {
       />
 
       <!-- 添加附件：图片按扩展名走多模态通道，其余按路径进附件通道（同输入栏）。
-           图标用 Plus 而不是 Paperclip：后者不在 myui 图标表里，会回退成
-           Unknown（问号），看着像「这是什么」而不是「添加」。主输入栏的附件
-           按钮同样是 Plus。 -->
+           图标用 Plus 而不是 Paperclip：与主输入栏的附件按钮保持一致（Paperclip
+           在 v1.48.3 起已进图标表，不再回退成 Unknown，此处纯为同屏一致性）。 -->
       <div class="qe-actions">
         <MyButton variant="secondary" size="small" :loading="adding" @click="addAttachments">
           <MyIcon name="Plus" :size="13" decorative />

@@ -10,6 +10,7 @@
   },
   "scripts": {
     "dev": "vite",
+    "dev:wb": "vite --open /#/workbench",
     "dev:mobile": "vite --config vite.mobile.config.ts",
     "build": "vite build",
     "build:mobile": "vite build --config vite.mobile.config.ts",
@@ -42,8 +43,9 @@
     "dompurify": "^3.4.17",
     "highlight.js": "^11.12.0",
     "markdown-it": "^14.3.3",
-    "myui": "git+https://gitee.com/argustang/my-ui.git#v1.9.17",
-    "qrcode": "1.5.4"
+    "myui": "git+https://gitee.com/argustang/my-ui.git#v1.48.3",
+    "qrcode": "1.5.4",
+    "reka-ui": "^2.11.0"
   },
   "devDependencies": {
     "@element-plus/icons-vue": "^2.3.2",

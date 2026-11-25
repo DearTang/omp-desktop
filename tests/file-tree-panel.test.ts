@@ -97,11 +97,11 @@ describe('项目文件树', () => {
     await vi.waitFor(() => expect(labels(wrapper)).toEqual(['src', 'docs', 'a.ts']))
 
     expect(requested).toEqual([''])
-    // 目录不带 is-leaf，文件带——前者才点得开
-    const classes = wrapper.findAll('.el-tree-node__expand-icon').map((node) => node.classes().join(','))
-    expect(classes[0]).not.toContain('is-leaf')
-    expect(classes[1]).not.toContain('is-leaf')
-    expect(classes[2]).toContain('is-leaf')
+    // 目录带箭头（可展开），文件只有占位符——前者才点得开
+    const arrows = wrapper.findAll('.my-tree__arrow:not(.is-placeholder)')
+    const placeholders = wrapper.findAll('.my-tree__arrow.is-placeholder')
+    expect(arrows).toHaveLength(2)
+    expect(placeholders).toHaveLength(1)
     wrapper.unmount()
   })
 
@@ -110,12 +110,12 @@ describe('项目文件树', () => {
     const wrapper = mountTree()
     await vi.waitFor(() => expect(labels(wrapper)).toHaveLength(3))
 
-    await wrapper.findAll('.el-tree-node__expand-icon')[0]!.trigger('click')
+    await wrapper.findAll('.my-tree__arrow:not(.is-placeholder)')[0]!.trigger('click')
     await vi.waitFor(() => expect(labels(wrapper)).toEqual(['src', 'views', 'main.ts', 'docs', 'a.ts']))
 
     // 再点一次（收起后重开）：children 已在手，不得再发请求
-    await wrapper.findAll('.el-tree-node__expand-icon')[0]!.trigger('click')
-    await wrapper.findAll('.el-tree-node__expand-icon')[0]!.trigger('click')
+    await wrapper.findAll('.my-tree__arrow:not(.is-placeholder)')[0]!.trigger('click')
+    await wrapper.findAll('.my-tree__arrow:not(.is-placeholder)')[0]!.trigger('click')
     expect(requested).toEqual(['', 'src'])
     wrapper.unmount()
   })
@@ -124,7 +124,7 @@ describe('项目文件树', () => {
     requested.length = 0
     const wrapper = mountTree()
     await vi.waitFor(() => expect(labels(wrapper)).toHaveLength(3))
-    await wrapper.findAll('.el-tree-node__expand-icon')[0]!.trigger('click')
+    await wrapper.findAll('.my-tree__arrow:not(.is-placeholder)')[0]!.trigger('click')
     await vi.waitFor(() => expect(labels(wrapper)).toHaveLength(5))
 
     await wrapper.find('.file-tree-filter-input').setValue('main')
@@ -140,13 +140,14 @@ describe('项目文件树', () => {
     requested.length = 0
     const wrapper = mountTree()
     await vi.waitFor(() => expect(labels(wrapper)).toHaveLength(3))
-    await wrapper.findAll('.el-tree-node__expand-icon')[0]!.trigger('click')
+    await wrapper.findAll('.my-tree__arrow:not(.is-placeholder)')[0]!.trigger('click')
     await vi.waitFor(() => expect(labels(wrapper)).toHaveLength(5))
 
     await wrapper.find('.file-tree-filter-input').setValue('main')
     await vi.waitFor(() => expect(labels(wrapper)).toEqual(['src', 'main.ts']))
-    // :data 引用未变 → EP 节点未重建，src 仍是展开态（修前：塌回去）
-    expect(wrapper.findAll('.el-tree-node')[0]!.classes()).toContain('is-expanded')
+    // :data 引用未变 → 节点未重建，src 仍是展开态（修前：塌回去）。
+    // v1.47.5 起展开态落在行内箭头，行元素本身不带状态类
+    expect(wrapper.find('.my-tree__arrow.is-expanded').exists()).toBe(true)
 
     await wrapper.find('.file-tree-filter-input').setValue('')
     await vi.waitFor(() => expect(labels(wrapper)).toEqual(['src', 'views', 'main.ts', 'docs', 'a.ts']))
@@ -167,12 +168,12 @@ describe('项目文件树', () => {
       requested.push(dir)
       return null
     })
-    await wrapper.findAll('.el-tree-node__expand-icon')[0]!.trigger('click')
+    await wrapper.findAll('.my-tree__arrow:not(.is-placeholder)')[0]!.trigger('click')
     await flushPromises()
     expect(requested).toEqual(['', 'src'])
 
     // 再点箭头必须重新请求并成功
-    await wrapper.findAll('.el-tree-node__expand-icon')[0]!.trigger('click')
+    await wrapper.findAll('.my-tree__arrow:not(.is-placeholder)')[0]!.trigger('click')
     await vi.waitFor(() => expect(labels(wrapper)).toEqual(['src', 'views', 'main.ts', 'docs', 'a.ts']))
     expect(requested.filter((dir) => dir === 'src')).toHaveLength(2)
     wrapper.unmount()
@@ -191,8 +192,8 @@ describe('项目文件树', () => {
     const wrapper = mountTree()
     await vi.waitFor(() => expect(labels(wrapper)).toHaveLength(3))
 
-    await wrapper.findAll('.el-tree-node__expand-icon')[0]!.trigger('click') // src：挂起
-    await wrapper.findAll('.el-tree-node__expand-icon')[1]!.trigger('click') // docs：先回
+    await wrapper.findAll('.my-tree__arrow:not(.is-placeholder)')[0]!.trigger('click') // src：挂起
+    await wrapper.findAll('.my-tree__arrow:not(.is-placeholder)')[1]!.trigger('click') // docs：先回
     await vi.waitFor(() => expect(labels(wrapper)).toContain('guide.md'))
 
     // src 的响应最后才到：修前直接 return 不 resolve，src 永久卡 loading
@@ -249,24 +250,30 @@ describe('项目文件树', () => {
     const wrapper = mountTree()
     await vi.waitFor(() => expect(labels(wrapper)).toHaveLength(3))
 
-    // 前提事实：class 由 MyTree 合进 ElTree 根元素，而该元素上**只有 myui 的
-    // scope 属性**（data-v-086ccf4a），没有父组件的。这决定了下面三条路径全废：
+    // 前提事实（v1.47.5 起 MyTree 换 Reka 内核，DOM 分两层）：
+    //   .my-tree（外壳，消费方 class 落这里，只带父组件 scope 属性）
+    //     └ .my-tree__body（TreeRoot，只带 myui 的 scope 属性）
+    // 这决定了下面三条路径全废：
     //   :deep(.my-tree__body) → 后代关系，不命中
-    //   .file-tree-body     → 带父 scope id，不命中
+    //   .file-tree-body       → 落在外壳上，够不到内层树体
     //   :global(.my-tree__body) → (0,1,0)，输给 myui 的 (0,2,0)
     const body = wrapper.find('.my-tree__body')
     expect(body.exists()).toBe(true)
-    expect(body.classes()).toContain('file-tree-body')
-    expect(body.classes()).toContain('el-tree')
+    const shell = wrapper.find('.my-tree')
+    expect(shell.exists()).toBe(true)
+    expect(shell.classes()).toContain('file-tree-body')
+    // EP 时代的 .el-tree 已不存在（库不再封装 el-tree）
+    expect(body.classes()).not.toContain('el-tree')
 
     const source = readFileSync(resolve(REPO_ROOT, 'src/views/workbench/components/FileTreePanel.vue'), 'utf8')
     const css = source.slice(source.indexOf('<style'))
-    // 唯一生效的写法：:global 双类名（.el-tree + .my-tree__body）+ html 前缀
-    expect(css).toMatch(/:global\(html \.el-tree\.my-tree__body\)/)
+    // 唯一生效的写法：:global 用库外壳类 .my-tree 作祖先把权重抬到 (0,2,0)，
+    // 再叠 html 的 type 计数压成 (0,2,1)
+    expect(css).toMatch(/:global\(html \.my-tree \.my-tree__body\)/)
     expect(css).toMatch(/max-height:\s*none/)
     // flex:1 同样必需：max-height:none 只解除 420px 截断，flex 项默认
     // flex:0 1 auto 取内容高度，空目录时树体仍停在空态块那一百来 px
-    expect(css).toMatch(/:global\(html \.el-tree\.my-tree__body\)\s*\{[^}]*flex:\s*1 1 auto/s)
+    expect(css).toMatch(/:global\(html \.my-tree \.my-tree__body\)\s*\{[^}]*flex:\s*1 1 auto/s)
     expect(css).toMatch(/:global\(html \.my-tree\)\s*\{[^}]*flex:\s*1 1 auto/s)
     wrapper.unmount()
   })

@@ -55,13 +55,22 @@ function mountDialog(items: AbnormalSessionItem[]) {
   })
 }
 
-/** aria-label 落在 el-checkbox 的 label 上（MyCheckbox 的 bare 形态），真勾选框是它内部的 input */
-function itemCheckbox(title: string): HTMLInputElement {
-  const label = [...document.body.querySelectorAll<HTMLLabelElement>('label.el-checkbox')].find(
+/**
+ * MyCheckbox（bare 形态）自绘后是 `button.my-checkbox[role=checkbox]`：aria-label 与
+ * 勾选态（aria-checked）都落在它上面，不再是「label 包着原生 input」。
+ * 返回与原生 input 同形的 { checked, click }，调用点无需区分。
+ */
+function itemCheckbox(title: string): { checked: boolean; click: () => void } {
+  const button = [...document.body.querySelectorAll<HTMLButtonElement>('button.my-checkbox')].find(
     (node) => node.getAttribute('aria-label') === title,
   )
-  expect(label, `未找到「${title}」的勾选框`).toBeDefined()
-  return label!.querySelector<HTMLInputElement>('input[type="checkbox"]')!
+  expect(button, `未找到「${title}」的勾选框`).toBeDefined()
+  return {
+    get checked(): boolean {
+      return button!.getAttribute('aria-checked') === 'true'
+    },
+    click: () => button!.click(),
+  }
 }
 
 function buttonOf(text: string): HTMLButtonElement {
@@ -156,9 +165,9 @@ describe('启动「打开哪个会话？」弹窗', () => {
   it('选项区撑满弹窗：body flex column，列表与行均设 flex-grow', async () => {
     const wrapper = mountDialog(MIXED_ITEMS)
     await flushPromises()
-    const body = document.body.querySelector<HTMLElement>('.el-dialog.my-dialog .el-dialog__body')
+    const body = document.body.querySelector<HTMLElement>('.my-dialog .my-dialog__body')
     expect(body, '未找到弹窗 body').toBeDefined()
-    // body-class 落到 EP 的 body 容器上（MyDialog 的显式 prop，不靠 :deep 打穿类名）
+    // body-class 落到自绘 MyDialog 的 body 容器上（显式 prop，不靠 :deep 打穿类名）
     expect(body!.classList.contains('abnormal-body')).toBe(true)
     const list = document.body.querySelector<HTMLElement>('.abnormal-list')
     expect(list, '未找到选项列表').toBeDefined()

@@ -165,7 +165,7 @@ function shortPath(path: string): string {
           {{ exactTime(node.commit) }}
         </span>
         <span class="git-ago">{{ formatRelativeTime(node.commit.timestamp * 1000) }}</span>
-        <MyIcon :name="isExpanded(node.commit.hash) ? 'ArrowDown' : 'ArrowRight'" class="git-chevron" />
+        <MyIcon :name="isExpanded(node.commit.hash) ? 'ChevronDown' : 'ChevronRight'" class="git-chevron" />
       </button>
 
       <div v-if="isExpanded(node.commit.hash)" class="git-commit-detail">

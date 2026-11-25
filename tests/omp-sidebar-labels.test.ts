@@ -316,13 +316,42 @@ describe('侧栏：标注菜单契约', () => {
     const submenu = wrapper
       .findAllComponents({ name: 'SidebarLabelSubmenu' })
       .find((item) => item.props('scope') === 'session')!
-    // teleported 不是 MyDropdown 声明的 prop，props('teleported') 读不到；
-    // 它经 $attrs 落到 EP 的 ElDropdown 上，从组件的 attrs 读最直接。
-    // 为什么守着它：myui 的 useContainedTeleport 在 onMounted 时读
-    // attrs.teleported，缺省会因为「已在 popper 内」而返回 false，
-    // 二级面板随之挂进主菜单的 .el-scrollbar__wrap（overflow:auto）被裁掉右侧。
+    // myui v1.47.6 起 teleported 是 MyDropdown 的显式 prop（此前只能经 $attrs 传、类型面不可见）。
+    // 为什么守着它：MyDropdown 的 containment 自适应会因为它「已在主菜单弹层内」而判为
+    // 不 teleport，二级面板随之挂进主菜单的滚动层（overflow:auto）被裁掉右侧。
     // 真实页面上的裁剪效果由人工验收（浏览器里 hover 一级项）。
-    expect(submenu.findComponent({ name: 'MyDropdown' }).vm.$attrs.teleported).toBe(true)
+    expect(submenu.findComponent({ name: 'MyDropdown' }).props('teleported')).toBe(true)
+    wrapper.unmount()
+  })
+
+  /**
+   * 一级「颜色标注」行的 hover 区铺满整行，靠的是全局样式里以 .wb-label-submenu
+   * 为钩子的规则（契约见 omp-sidebar-label-hover.test.ts）。那些规则成立的前提是：
+   * `<MyDropdown class="wb-label-submenu">` 的 class 落在嵌套下拉的**触发器**上，
+   * 且触发器就在主菜单这一行里。源码断言看不出 class 实际落在哪，这里在 DOM 上守。
+   */
+  it('「颜色标注」行：wb-label-submenu 落在行内的触发器上（全局铺满规则的钩子）', async () => {
+    seedTasks([{ id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 }])
+    const wrapper = await mountSidebar()
+
+    const sessionDropdown = wrapper
+      .findAllComponents({ name: 'MyDropdown' })
+      .find((item) => {
+        const items = (item.props('items') as Array<{ command?: unknown }>) ?? []
+        return items.some((entry) => entry.command === 'copyId')
+      })!
+    openDropdown(sessionDropdown)
+    await flushPromises()
+
+    const trigger = document.querySelector('.my-dropdown__trigger.wb-label-submenu')
+    expect(trigger, '主菜单展开后应渲染出带钩子类的触发器').toBeTruthy()
+    // 钩子在主菜单这一行内部，:has(.wb-label-submenu) 才成立
+    expect(trigger!.closest('.my-dropdown__item'), '触发器应在主菜单的菜单行里').toBeTruthy()
+    // 按钮是触发器的直接子元素：它的 width:100% 直接相对触发器，中间没有别的包装
+    expect(
+      [...trigger!.children].some((child) => child.classList.contains('wb-label-submenu-trigger')),
+      '色板按钮应是触发器的直接子元素',
+    ).toBe(true)
     wrapper.unmount()
   })
 

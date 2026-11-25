@@ -43,7 +43,7 @@ const { t } = useLocale()
     @dblclick="emit('open-details')"
   >
     <span class="session-name-text">{{ title }}</span>
-    <MyIcon :name="expanded ? 'ArrowDown' : 'ArrowUp'" class="session-name-caret" />
+    <MyIcon :name="expanded ? 'ChevronDown' : 'ChevronUp'" class="session-name-caret" />
   </button>
 </template>
 

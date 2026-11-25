@@ -79,7 +79,7 @@ async function copyCode(): Promise<void> {
         :title="collapsed ? t('omp.codeBlockExpand') : t('omp.codeBlockCollapse')"
         @click="toggleCollapsed"
       >
-        <MyIcon :name="collapsed ? 'ArrowRight' : 'ArrowDown'" />
+        <MyIcon :name="collapsed ? 'ChevronRight' : 'ChevronDown'" />
       </button>
       <span class="code-block-dot" :data-dot="block.dot" aria-hidden="true" />
       <span class="code-block-lang">{{ block.label }}</span>
