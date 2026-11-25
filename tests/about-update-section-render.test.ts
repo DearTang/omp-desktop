@@ -214,7 +214,8 @@ describe('AboutUpdateSection 实际渲染', () => {
     const row = wrapper.find('.about-auto-update')
     expect(row.exists(), '应有自动更新开关行').toBe(true)
     expect(row.find('.version-label').text()).toBe('omp 自动更新')
-    const toggle = row.find('.my-switch, .el-switch')
+    // MyToggle 自绘：外壳 span.my-toggle，开关本体是内层 button.my-toggle__track[role=switch]
+    const toggle = row.find('.my-toggle__track')
     expect(toggle.exists(), '应渲染成开关控件').toBe(true)
 
     // 点它：写的是 omp 的 update.auto（替身 set 收到 true）
@@ -232,7 +233,8 @@ describe('AboutUpdateSection 实际渲染', () => {
 
     const row = wrapper.find('.about-auto-update')
     expect(row.exists()).toBe(true)
-    expect(row.find('.my-switch, .el-switch').classes()).toContain('is-disabled')
+    // 自绘 MyToggle 的禁用态落在开关本体的原生 disabled 属性上（不是 is-disabled 类）
+    expect(row.find('.my-toggle__track').attributes('disabled')).toBeDefined()
     wrapper.unmount()
   })
 

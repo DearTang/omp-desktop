@@ -773,7 +773,7 @@ describe('批量归档：运行中的会话不可选', () => {
     expect(wrapper.find('.wb-batch-count').text()).toContain('0 / 1')
     expect(wrapper.find('.wb-batch-running').text()).toContain('2')
 
-    await wrapper.find('.wb-batch input[type="checkbox"], .wb-batch .el-checkbox').trigger('click')
+    await wrapper.find('.wb-batch .my-checkbox').trigger('click')
     await flushPromises()
     expect(wrapper.find('.wb-batch-count').text()).toContain('1 / 1')
     wrapper.unmount()

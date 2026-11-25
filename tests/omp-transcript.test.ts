@@ -1057,6 +1057,9 @@ describe('omp transcript 归并', () => {
     applyFrame(state, frame('notice', { level: 'info', source: 'xdev', message: 'xd://: unmounted mcp__a' }))
     // 无 source 时按正文兜住（老版本 / 裁剪过的帧）
     applyFrame(state, frame('notice', { content: 'xd://: mounted mcp__chrome_devtools_click' }))
+    // omp 19.x 换了公告措辞（不再带 xdev source，正文是 Tool commands: …）
+    applyFrame(state, frame('notice', { level: 'info', content: 'Tool commands: added mcp__chrome_devtools_click, mcp__chrome_devtools_close_page' }))
+    applyFrame(state, frame('notice', { level: 'info', content: 'Tool commands: removed mcp__a' }))
     expect(state.messages).toHaveLength(0)
     // 同一通道的其它 notice 不能被误吞
     applyFrame(state, frame('notice', { source: 'priority', message: 'The current model has no service-tier control' }))

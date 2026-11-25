@@ -2,7 +2,7 @@
 import { useTableQuery } from '@/composables/useTableQuery'
 import { useDateShortcuts } from '@/composables/useDateShortcuts'
 import ShowcasePage from '@/showcase/components/ShowcasePage.vue'
-import { MyPageHeader, MyFilterBar, MyDataTable, MyStatusTag, MyResultState } from '@/components/MyUI'
+import { MyDataTable, MyFilterBar, MyPageHeader, MyResultState, MyStatusTag, MyTableColumn } from '@/components/MyUI'
 import type { PagedResponse } from '@/types/http'
 import { formatMoney, formatPercent } from '@/utils/format'
 import { Plus } from '@element-plus/icons-vue'
@@ -86,26 +86,26 @@ void fetchData
       paginated
       @change="onPaginationChange"
     >
-      <el-table-column prop="id" label="ID" width="70" sortable class-name="num" />
-      <el-table-column prop="orderNo" label="单号" min-width="130" class-name="num" />
-      <el-table-column prop="customer" label="客户" min-width="110" show-overflow-tooltip />
-      <el-table-column prop="amount" label="金额" sortable class-name="num">
+      <MyTableColumn prop="id" label="ID" width="70" sortable class-name="num" />
+      <MyTableColumn prop="orderNo" label="单号" min-width="130" class-name="num" />
+      <MyTableColumn prop="customer" label="客户" min-width="110" show-overflow-tooltip />
+      <MyTableColumn prop="amount" label="金额" sortable class-name="num">
         <template #default="{ row }">{{ formatMoney(row.amount, { prefix: '¥' }) }}</template>
-      </el-table-column>
-      <el-table-column prop="changePct" label="变动" sortable class-name="num">
+      </MyTableColumn>
+      <MyTableColumn prop="changePct" label="变动" sortable class-name="num">
         <template #default="{ row }">
           <span :class="row.changePct >= 0 ? 'up' : 'down'">{{ formatPercent(row.changePct) }}</span>
         </template>
-      </el-table-column>
-      <el-table-column label="状态" width="90">
+      </MyTableColumn>
+      <MyTableColumn label="状态" width="90">
         <template #default="{ row }"><MyStatusTag :status="row.status" /></template>
-      </el-table-column>
-      <el-table-column label="操作" width="130" fixed="right">
+      </MyTableColumn>
+      <MyTableColumn label="操作" width="130" fixed="right">
         <template #default>
           <el-button link type="primary" size="small">编辑</el-button>
           <el-button link type="danger" size="small">删除</el-button>
         </template>
-      </el-table-column>
+      </MyTableColumn>
       <template #empty>
         <MyResultState type="empty" description="没有符合条件的订单" />
       </template>

@@ -117,8 +117,10 @@ describe('快捷提示词条：图标已移除', () => {
       await wrapper.vm.$nextTick()
 
       const bar = wrapper.find('.quick-prompt-bar')
-      // 真实行的「更多」是 bar 的直接子级（能点的那个），不是测量行里的副本
-      expect(bar.findAll(':scope > .qp-more').length).toBe(1)
+      // 真实行的「更多」是能点的那个（MyPopover 的触发器，包在 .my-popover__trigger
+      // 锚点里），不是测量行里的副本。v1.47.7 起 MyPopover 根是锚点 span，触发器
+      // 是它的子元素，所以不能再断言「bar 的直接子级」。
+      expect(bar.findAll('.my-popover__trigger .qp-more').length).toBe(1)
       // 放不下的 chip 收进「更多」，行内只留放得下的那几个
       const visible = bar.findAll(':scope > .qp-chip').length
       const all = wrapper.findAll('.qp-measure .qp-chip').length

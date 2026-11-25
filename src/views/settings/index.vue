@@ -1812,9 +1812,10 @@ function backToWorkbench() {
   gap: $space-2;
 }
 
-/* 桌宠选择器：占满控制列（4800+ 只，靠 filter-method 截断防卡下拉） */
+/* 桌宠选择器：占满控制列（4800+ 只，靠 filter-method 截断防卡下拉）。
+   v1.47.7：内层控件是 .my-select（EP 的 .el-select 已不存在）。 */
 .pet-pick {
-  :deep(.el-select) {
+  :deep(.my-select) {
     width: 100%;
     max-width: 340px;
   }

@@ -37,6 +37,13 @@ vi.mock('@/components/MyUI', async (importOriginal) => {
 })
 
 setupMyUII18n(i18n)
+// 顺序约束：必须先卸载组件、再清空 body（afterEach 逆序执行，后注册的先跑），
+// 所以清空钩子要注册在 enableAutoUnmount 之前。myui v1.47.x 的弹层基于 Reka Portal，
+// 传送内容以 Fragment 直接落在 body；先清空再卸载会让 Vue 的 removeFragment 拿到
+// 已脱离 DOM 的锚点而抛错（Cannot read properties of null (reading 'nextSibling')）。
+afterEach(() => {
+  document.body.innerHTML = ''
+})
 enableAutoUnmount(afterEach)
 
 function status(overrides: Partial<GitStatus> = {}): GitStatus {
@@ -113,10 +120,6 @@ function logEntry(overrides: Partial<GitLogEntry> = {}): GitLogEntry {
     ...overrides,
   }
 }
-
-afterEach(() => {
-  document.body.innerHTML = ''
-})
 
 describe('GitPanel', () => {
   it('按区段分组渲染改动，并显示分支与领先落后', async () => {
@@ -525,8 +528,11 @@ describe('GitPanel', () => {
     textarea.dispatchEvent(new Event('input'))
     await flushPromises()
 
-    const checkboxes = [...document.querySelectorAll<HTMLInputElement>('.git-commit input[type="checkbox"]')]
-    const pushAfter = checkboxes.at(-1)!
+    // MyCheckbox v1.21 起自绘（role="checkbox" 的 button，无原生 input）：
+    // 按 label 文案定位「提交后推送」那一项
+    const pushAfter = [...document.querySelectorAll<HTMLElement>('.git-commit .my-checkbox')].find((node) =>
+      node.textContent?.includes('推送'),
+    )!
     pushAfter.click()
     await flushPromises()
 

@@ -201,21 +201,33 @@ describe('模型管理 · 拉取候选可搜索', () => {
   function toggleSelectAll(): void {
     const label = document.querySelector<HTMLElement>('.pull-toolbar .el-checkbox')
     if (!label) throw new Error('未找到全选复选框')
-    label.click()
+    // EP 的 change 由内部原生 input 派发：直接 click 标签容器不会触发
+    const input = label.querySelector<HTMLInputElement>('input[type="checkbox"]')
+    if (input) input.click()
+    else label.click()
   }
 
-  /** Element Plus 把 is-indeterminate 打在 .el-checkbox__input 上，不是根 label */
+  /** 原生 el-checkbox 的半选态落在内部 input 的 indeterminate 属性上（EP 不写类名） */
   const isIndeterminate = (): boolean =>
-    document.querySelector('.pull-toolbar .el-checkbox__input')?.classList.contains('is-indeterminate') ?? false
+    document.querySelector<HTMLInputElement>('.pull-toolbar .el-checkbox input')?.indeterminate ?? false
 
   /** 底部「导入所选（n）」按钮的文案 —— 用它断言已勾选数量（跨过滤累计） */
+  /** 只取打开态的 MyDialog 页脚：关闭后内容仍挂载（destroyOnClose=false），会读到别的弹窗 */
   const importText = (): string => {
-    const buttons = [...document.querySelectorAll<HTMLElement>('.el-dialog__footer button')]
+    const dialogs = [...document.querySelectorAll<HTMLElement>('.my-dialog')].filter(
+      (node) => node.getAttribute('data-state') === 'open',
+    )
+    const dialog = dialogs.at(-1)
+    const buttons = [...(dialog?.querySelectorAll<HTMLElement>('.my-dialog__footer button') ?? [])]
     return buttons.at(-1)?.textContent?.replace(/\s+/g, ' ').trim() ?? ''
   }
 
   async function commitImport(): Promise<void> {
-    const buttons = [...document.querySelectorAll<HTMLElement>('.el-dialog__footer button')]
+    // 只取打开态弹窗的页脚：MyDialog 关闭后内容仍挂载，全局取最后一个会点到别的弹窗
+    const dialog = [...document.querySelectorAll<HTMLElement>('.my-dialog')]
+      .filter((node) => node.getAttribute('data-state') === 'open')
+      .at(-1)
+    const buttons = [...(dialog?.querySelectorAll<HTMLElement>('.my-dialog__footer button') ?? [])]
     buttons.at(-1)!.click()
     await flushAsync()
   }
@@ -238,7 +250,10 @@ describe('模型管理 · 拉取候选可搜索', () => {
     const item = [...document.querySelectorAll<HTMLElement>('.pull-list .el-checkbox')].find((node) =>
       node.textContent?.includes(id),
     )
-    item?.click()
+    // EP 的 change 由内部原生 input 派发：直接 click 标签容器不会触发
+    const input = item?.querySelector<HTMLInputElement>('input[type="checkbox"]')
+    if (input) input.click()
+    else item?.click()
   }
 
   it('「全选」只作用于可见项，且跨过滤保留已勾选的模型', async () => {

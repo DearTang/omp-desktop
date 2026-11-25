@@ -119,14 +119,10 @@ describe('窄视口（手机 / 远程端）顶排与安全区', () => {
     return source.slice(at, source.indexOf('}', at))
   }
 
-  it('顶排文字标签在窄视口退场，只留图标', () => {
-    // 实测 390px：项目选择器 77 + 八枚按钮 + 9 个 gap 合计 401px 放不下，
-    // 而按钮内的 span 允许收缩——「项目会话统计」被压成 13×102 的竖排单字。
-    // 降级必须用 :not(.my-icon) 排除图标：MyIcon 也渲染成 span.my-icon，
-    // 一刀切会把图标一起隐藏，只剩空白按钮。
-    const media = workbench.slice(workbench.indexOf('@media (max-width: 820px)'))
-    expect(media).toContain('.project-tool-btn > span:not(.my-icon)')
-    expect(media).toMatch(/display:\s*none/)
+  it('顶排按钮全部是纯图标，窄视口不再有文字标签要隐藏', () => {
+    // 统计按钮的文字标签已删（改纯图标），顶排不再有需要整组退场的文字，
+    // 因此也不该留下针对 span 的 display:none 规则——它只会误伤将来的图标。
+    expect(workbench).not.toContain('.project-tool-btn > span:not(.my-icon)')
     // 窄视口规则必须排在基础规则之后（同特异度靠源码序决胜）
     expect(workbench.indexOf('@media (max-width: 820px)')).toBeGreaterThan(
       workbench.indexOf('.project-tool-btn {'),

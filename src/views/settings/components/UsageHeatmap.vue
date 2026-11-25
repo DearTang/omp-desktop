@@ -211,8 +211,8 @@ const ariaLabel = computed(
 .heat-year {
   width: 108px;
 
-  /* MySelect 的 class 透传到 el-select，不带 scope 属性：宽度只能从包裹层下达 */
-  :deep(.el-select) {
+  /* 内层控件是 .my-select（v1.47.7：EP 的 .el-select 已不存在） */
+  :deep(.my-select) {
     width: 100%;
   }
 }

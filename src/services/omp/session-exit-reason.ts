@@ -7,6 +7,8 @@
  * 模式识别成稳定的分类键，由调用方翻成 i18n 文案；识别不到时回落到 stderr 首行。
  */
 
+import { logWarn } from '../logger'
+
 /** 已识别的退出原因分类。未命中的场景返回 null，由调用方决定回落策略。 */
 export type OmpExitReasonKind =
   /** 子进程 stdin 不可用：omp 在 rpc 模式启动即读 stdin 并 fatal（历史故障源是本仓的句柄继承代码，已修） */
@@ -59,6 +61,10 @@ export function classifyOmpExit(stderr: string): OmpExitReasonKind | null {
   // 排在 model-not-found 之后：两者不会同时出现，但先匹配更具体的那个更稳。
   if (/Could not restore model/.test(stderr)) return 'session-model-missing'
   if (/Session ".+" not found/.test(stderr)) return 'session-not-found'
+  // 未命中已知故障模式：omp 换报错措辞时调用方只能回落 stderr 首行（可能带
+  // Bun 源码定位片段）。记一条样本，下次补模式有原文可对照。warn 档：默认落盘，
+  // 用户回传日志即可定位，无需先指导其开 Debug。
+  logWarn('session-exit', 'stderr 未命中已知退出模式', { text: stderr.slice(0, 200) })
   return null
 }
 

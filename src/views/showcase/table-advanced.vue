@@ -2,7 +2,7 @@
 import { ref } from 'vue'
 import ShowcasePage from '@/showcase/components/ShowcasePage.vue'
 import DemoBlock from '@/showcase/components/DemoBlock.vue'
-import { MyDataTable, MyStatusTag } from '@/components/MyUI'
+import { MyDataTable, MyStatusTag, MyTableColumn } from '@/components/MyUI'
 import { formatMoney, formatPercent } from '@/utils/format'
 
 defineOptions({ name: 'ScTableAdvanced' })
@@ -61,18 +61,18 @@ function summary({ columns, data }: { columns: { property?: string }[]; data: Ro
           已选 {{ selected.length }} 项：<el-button link type="danger" size="small">批量删除</el-button>
         </el-alert>
         <MyDataTable :data="base" @selection-change="handleSelectionChange">
-          <el-table-column type="selection" width="46" />
-          <el-table-column prop="id" label="ID" width="70" sortable class-name="num" />
-          <el-table-column prop="name" label="名称" min-width="140" />
-          <el-table-column prop="price" label="价格" sortable class-name="num" />
-          <el-table-column label="涨跌幅" sortable prop="changePct">
+          <MyTableColumn type="selection" width="46" />
+          <MyTableColumn prop="id" label="ID" width="70" sortable class-name="num" />
+          <MyTableColumn prop="name" label="名称" min-width="140" />
+          <MyTableColumn prop="price" label="价格" sortable class-name="num" />
+          <MyTableColumn label="涨跌幅" sortable prop="changePct">
             <template #default="{ row }">
               <span :class="row.changePct >= 0 ? 'up' : 'down'">{{ formatPercent(row.changePct) }}</span>
             </template>
-          </el-table-column>
-          <el-table-column label="状态">
+          </MyTableColumn>
+          <MyTableColumn label="状态">
             <template #default="{ row }"><MyStatusTag :status="row.status" /></template>
-          </el-table-column>
+          </MyTableColumn>
         </MyDataTable>
       </DemoBlock>
     </div>
@@ -81,25 +81,25 @@ function summary({ columns, data }: { columns: { property?: string }[]; data: Ro
       <h2 class="section-title">展开与合计</h2>
       <DemoBlock title="展开行" desc="点击行首箭头查看明细">
         <MyDataTable :data="base" row-key="id">
-          <el-table-column type="expand">
+          <MyTableColumn type="expand">
             <template #default="{ row }">
               <div class="expand-detail">ID {{ row.id }} · {{ row.name }} 的展开明细内容区</div>
             </template>
-          </el-table-column>
-          <el-table-column prop="id" label="ID" width="70" class-name="num" />
-          <el-table-column prop="name" label="名称" min-width="160" />
-          <el-table-column prop="price" label="价格" class-name="num" />
+          </MyTableColumn>
+          <MyTableColumn prop="id" label="ID" width="70" class-name="num" />
+          <MyTableColumn prop="name" label="名称" min-width="160" />
+          <MyTableColumn prop="price" label="价格" class-name="num" />
         </MyDataTable>
       </DemoBlock>
 
       <DemoBlock title="合计行" desc="show-summary + 自定义 summary-method">
         <MyDataTable :data="base" show-summary :summary-method="summary">
-          <el-table-column prop="id" label="ID" width="70" class-name="num" />
-          <el-table-column prop="name" label="名称" min-width="160" />
-          <el-table-column prop="price" label="价格" sortable class-name="num" />
-          <el-table-column label="涨跌幅" prop="changePct" class-name="num">
+          <MyTableColumn prop="id" label="ID" width="70" class-name="num" />
+          <MyTableColumn prop="name" label="名称" min-width="160" />
+          <MyTableColumn prop="price" label="价格" sortable class-name="num" />
+          <MyTableColumn label="涨跌幅" prop="changePct" class-name="num">
             <template #default="{ row }">{{ formatPercent(row.changePct) }}</template>
-          </el-table-column>
+          </MyTableColumn>
         </MyDataTable>
       </DemoBlock>
     </div>
@@ -108,26 +108,26 @@ function summary({ columns, data }: { columns: { property?: string }[]; data: Ro
       <h2 class="section-title">树表与固定列</h2>
       <DemoBlock title="树形表格" desc="row-key + children 数据结构，自动渲染层级">
         <MyDataTable :data="treeData" row-key="id" default-expand-all>
-          <el-table-column prop="id" label="ID" width="70" class-name="num" />
-          <el-table-column prop="name" label="名称（树节点）" min-width="200" />
-          <el-table-column prop="price" label="价格" class-name="num" />
+          <MyTableColumn prop="id" label="ID" width="70" class-name="num" />
+          <MyTableColumn prop="name" label="名称（树节点）" min-width="200" />
+          <MyTableColumn prop="price" label="价格" class-name="num" />
         </MyDataTable>
       </DemoBlock>
 
       <DemoBlock title="固定列" desc="宽表格横向滚动 + 操作列 fixed right（fixed 列背景已做不透明处理）">
         <MyDataTable :data="base" row-key="id">
-          <el-table-column prop="id" label="ID" width="70" fixed="left" class-name="num" />
-          <el-table-column prop="name" label="名称" min-width="160" />
-          <el-table-column prop="price" label="价格" min-width="140" class-name="num" />
-          <el-table-column prop="changePct" label="涨跌幅" min-width="130" class-name="num" />
-          <el-table-column prop="status" label="状态" min-width="110" />
-          <el-table-column prop="name" label="备注" min-width="220" show-overflow-tooltip />
-          <el-table-column label="操作" width="140" fixed="right">
+          <MyTableColumn prop="id" label="ID" width="70" fixed="left" class-name="num" />
+          <MyTableColumn prop="name" label="名称" min-width="160" />
+          <MyTableColumn prop="price" label="价格" min-width="140" class-name="num" />
+          <MyTableColumn prop="changePct" label="涨跌幅" min-width="130" class-name="num" />
+          <MyTableColumn prop="status" label="状态" min-width="110" />
+          <MyTableColumn prop="name" label="备注" min-width="220" show-overflow-tooltip />
+          <MyTableColumn label="操作" width="140" fixed="right">
             <template #default>
               <el-button link type="primary" size="small">编辑</el-button>
               <el-button link type="danger" size="small">删除</el-button>
             </template>
-          </el-table-column>
+          </MyTableColumn>
         </MyDataTable>
       </DemoBlock>
     </div>

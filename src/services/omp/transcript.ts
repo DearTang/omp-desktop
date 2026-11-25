@@ -5,6 +5,7 @@
  * TranscriptState；全部函数可独立单测（tests/omp-transcript.test.ts）。
  * 协议字段参考 omp 官方文档 docs/rpc.md，未知字段一律容忍忽略。
  */
+import { toRaw } from 'vue'
 import type {
   OmpAskOption,
   OmpAskQuestion,
@@ -69,6 +70,90 @@ export function clampToolText(text: string): string {
   const head = text.slice(0, TOOL_TEXT_HEAD_CHARS)
   const tail = text.slice(-TOOL_TEXT_TAIL_CHARS)
   return `${head}\n… [已截断：原文 ${text.length} 字符，仅保留首尾] …\n${tail}`
+}
+
+/**
+ * 单条正文 / 思考的字符上限（字符）。
+ *
+ * 工具文本早就有了上限（见上），**正文与思考一直没有**：流式路径每帧 `+=`，
+ * 一次异常长的回答（或引擎把整段工具输出回灌进正文）就能把单条消息顶到
+ * 几十 MB，而它整条常驻在 `state.messages` 里。
+ *
+ * 取值与工具文本同档（256KB）：正常回答远不到这个量级；真超了，保留头尾
+ * （开头的意图与结尾的结论）比整条留着更安全。
+ */
+const MESSAGE_TEXT_MAX_CHARS = 256 * 1024
+
+/** 超出上限时保留的头部字符数（正文开头 / 思考开头） */
+const MESSAGE_TEXT_HEAD_CHARS = 192 * 1024
+
+/** 超出上限时保留的尾部字符数（结论 / 收尾） */
+const MESSAGE_TEXT_TAIL_CHARS = 32 * 1024
+
+/**
+ * 把正文 / 思考收进上限：未超限原样返回，超限裁成「头 + 标记 + 尾」。
+ *
+ * 与 clampToolText 同款，只是上限与文案分开——两者的语义来源不同
+ * （工具输出是「原始输出被裁」，正文是「回答被裁」），混用会让提示文案对不上。
+ */
+function clampMessageText(text: string): string {
+  if (text.length <= MESSAGE_TEXT_MAX_CHARS) return text
+  const head = text.slice(0, MESSAGE_TEXT_HEAD_CHARS)
+  const tail = text.slice(-MESSAGE_TEXT_TAIL_CHARS)
+  return `${head}\n… [已截断：原文 ${text.length} 字符，仅保留首尾] …\n${tail}`
+}
+
+/**
+ * 单张图片载荷的字符上限（字符）。
+ *
+ * 图片以 data URL / base64 原样进 `ChatMessageImage.data`（见 imagesOfParts），
+ * 一张 4K 截图的 base64 就有好几 MB，而它整条常驻在 state 里。实测会话里的
+ * 图片多是 `blob:sha256:` 引用（几十字节），base64 只在上游直接给二进制时出现。
+ *
+ * 超限的载荷直接**丢弃**而不是截断：base64 被截断后解不出图，只会让用户
+ * 看到一张坏图，还白占内存。宁可少一张图，也不要为一个坏图把堆撑爆。
+ */
+const IMAGE_DATA_MAX_CHARS = 8 * 1024 * 1024
+
+/**
+ * 单个会话在 JS 堆里的文本预算（字符）。
+ *
+ * 为什么单条上限不够：单条上限只管住「一条」，管不住「一万条」。2026-11-25
+ * 主窗口 renderer 的 V8 OOM（转储 `EBWebView/Crashpad/reports/0db37411-…dmp`：
+ * `v8_oom.cc:49 V8 javascript OOM`，V8 堆 2406MB）就是这么来的——会话文本、
+ * 工具输出、渲染缓存一起堆到 GB 级，Chromium 直接杀掉 renderer，页面弹出
+ * 「内存不足」。
+ *
+ * 取 8MB：与既有「保留最近 400 条消息」窗口同量级（实测一个 20MB / 3055 条
+ * 原始消息的真实会话合并后只有 2.8MB 文本），正常长会话不会被裁；超出后
+ * 裁掉最旧的整轮（骨架摘要仍可见、可按需重载），于是单个会话的常驻有界，
+ * 32 份快照的总量也跟着有界。
+ */
+const TRANSCRIPT_TEXT_BUDGET = 8 * 1024 * 1024
+
+/**
+ * 会话状态里几个「只增不减」的小集合的条数上限。
+ *
+ * 它们单条都不大，但都跟着会话活到结束（会话退出后还会作为 snapshot 留着）：
+ * 侧问记录、子智能体快照、待应答 UI 请求、免交互 UI 请求。历史上都没有上限，
+ * 长时间跑的会话能把它们堆到成百上千条——每条还可能带一段结构化结果。
+ */
+const MAX_BTW_RECORDS = 64
+const MAX_SUBAGENT_VIEWS = 128
+const MAX_UI_REQUESTS = 32
+const MAX_SILENT_REQUESTS = 64
+
+/**
+ * 追加后按上限裁掉最旧的条目（返回被裁条数）。
+ *
+ * 裁最旧而不是最新：这几个集合的语义都是「最近的才有用」（最近一次侧问、
+ * 最近一次待应答请求），旧的留着也没人回头看。
+ */
+function trimToLimit<T>(list: T[], limit: number): number {
+  if (list.length <= limit) return 0
+  const removed = list.length - limit
+  list.splice(0, removed)
+  return removed
 }
 
 export interface ToolCallView {
@@ -766,9 +851,9 @@ function applyContentParts(message: ChatMessage, parts: unknown[]): void {
     if (!isRecord(part)) continue
     const type = str(part, 'type')
     if (type === 'text') {
-      message.text += str(part, 'text', 'content')
+      message.text = clampMessageText(message.text + str(part, 'text', 'content'))
     } else if (type === 'thinking') {
-      message.thinking += str(part, 'thinking', 'text', 'content')
+      message.thinking = clampMessageText(message.thinking + str(part, 'thinking', 'text', 'content'))
     } else if (type === 'toolCall' || type === 'tool_call' || type === 'toolcall') {
       const tool = upsertTool(message.tools, str(part, 'id'), str(part, 'name') || 'tool')
       tool.argsText = stringifyArgs(field(part, 'arguments') ?? field(part, 'args'))
@@ -801,7 +886,14 @@ function imagesOfParts(parts: unknown[]): ChatMessageImage[] {
     if (!isRecord(part)) continue
     if (str(part, 'type') !== 'image') continue
     const data = str(part, 'data', 'url', 'src')
-    if (data) images.push({ mimeType: str(part, 'mimeType', 'mime', 'mediaType') || 'image/png', data })
+    if (!data) continue
+    if (data.length > IMAGE_DATA_MAX_CHARS) {
+      // 超上限的载荷直接丢弃：base64 截断后解不出图，留着只会得到一张坏图
+      // 还白占堆。留日志是为了「图怎么没出来」有据可查。
+      logWarn('transcript', '图片载荷超上限，已丢弃', { chars: data.length })
+      continue
+    }
+    images.push({ mimeType: str(part, 'mimeType', 'mime', 'mediaType') || 'image/png', data })
   }
   return images
 }
@@ -1787,7 +1879,7 @@ export function mergeHistoryPage(
     const message: ChatMessage = { id: rawId || `hist-${index}`, role, text: '', thinking: '', tools: [], images: [], streaming: false }
     const content = field(raw, 'content')
     if (typeof content === 'string') {
-      message.text = content
+      message.text = clampMessageText(content)
     } else if (Array.isArray(content)) {
       applyContentParts(message, content)
     }
@@ -1805,6 +1897,8 @@ export function mergeHistoryPage(
     if (tokens !== null) message.usage = tokens
     state.messages.push(message)
   }
+  // 历史合并是「一次性灌入」的入口：分页可能带回整段会话，超预算时在此裁掉最旧的整轮。
+  enforceTextBudget(state)
 }
 
 /**
@@ -1830,6 +1924,84 @@ export function trimOldestTurns(state: TranscriptState, keep: number): number {
   state.historyTurns.push(...summarizeHistoryTurns(messages.slice(0, cut)))
   state.messages = messages.slice(cut)
   return state.messages.length
+}
+
+/**
+ * 一条消息占用的字符数（正文 + 思考 + 工具入参/输出 + 图片载荷）。
+ *
+ * 读的是**原始对象**（toRaw）：生产里 state 是 reactive 的，逐个属性读都要过
+ * Proxy get——1400 条消息 / 7000 张工具卡的全量统计实测 7.9ms/次，流式每帧
+ * 调就是主线程的四分之一时间。toRaw 拿到同一批底层对象，属性读是普通读，
+ * 实测快一个数量级（值与代理上的完全一致，reactive 代理读写的就是它）。
+ */
+function messageTextChars(message: ChatMessage): number {
+  const raw = toRaw(message)
+  let total = raw.text.length + raw.thinking.length
+  for (const tool of raw.tools) total += tool.argsText.length + tool.output.length
+  for (const image of raw.images ?? []) total += image.data.length
+  return total
+}
+
+/**
+ * 会话当前占用的文本字符数（见 messageTextChars）。
+ */
+export function transcriptTextChars(state: TranscriptState): number {
+  let total = 0
+  for (const message of toRaw(state.messages)) total += messageTextChars(message)
+  return total
+}
+
+/**
+ * 会话文本超预算时裁掉最旧的整轮。
+ *
+ * 与 trimOldestTurns（按条数）同款语义，只是判据换成**字符预算**：
+ * 条数少但每条都带 256KB 工具输出时，400 条能轻松上到百 MB。
+ *
+ * 三条约束：
+ * - **按整轮裁**：一轮 = 一个 user 提问到下一个 user 提问之前的全部消息。
+ *   toolResult 是挂在 assistant 消息上的工具卡，砍掉 assistant 却留下它的
+ *   toolResult，那轮工具输出会凭空消失——所以只能整轮整轮地丢。
+ * - **当前轮一定保留**：最后一轮是用户正在看的（哪怕它自己就超预算），
+ *   砍它等于把正在看的内容弄丢；单条上限（正文 / 工具文本各 256KB）
+ *   已经把单轮的量级压在可接受范围。
+ * - 整段会话没有 user 边界（异常数据）：不裁。
+ *
+ * 被裁的轮次折叠成骨架摘要登记进 `state.historyTurns`——用户在「更早历史」
+ * 里仍能看到那轮问了什么，点名时再全量加载。
+ *
+ * 返回被裁掉的消息条数（0 = 没裁）。
+ */
+export function enforceTextBudget(state: TranscriptState): number {
+  if (transcriptTextChars(state) <= TRANSCRIPT_TEXT_BUDGET) return 0
+  // 裁到预算的 80%：留出余量，免得下一帧又触发一次裁剪（裁剪本身也要重建数组）。
+  const target = Math.floor(TRANSCRIPT_TEXT_BUDGET * 0.8)
+  const messages = state.messages
+  // 轮起点：每个 user 消息开启一轮
+  const starts: number[] = []
+  for (let index = 0; index < messages.length; index += 1) {
+    if (messages[index].role === 'user') starts.push(index)
+  }
+  if (starts.length === 0) return 0
+  // 从最后一轮往前整轮累加，超预算就停：保留区 = 最后一个装得下的完整轮
+  let cut = messages.length
+  let kept = 0
+  for (let turn = starts.length - 1; turn >= 0; turn -= 1) {
+    const start = starts[turn]
+    const end = turn + 1 < starts.length ? starts[turn + 1] : messages.length
+    let chars = 0
+    for (let index = start; index < end; index += 1) chars += messageTextChars(messages[index])
+    // 最后一轮无条件保留（cut 还没落到任何轮起点时）
+    if (kept + chars > target && cut < messages.length) break
+    kept += chars
+    cut = start
+  }
+  // cut = 0 表示「第一轮也得裁」——那等于把会话清空，不做。
+  if (cut <= 0 || cut >= messages.length) return 0
+  state.historyTurns.push(...summarizeHistoryTurns(messages.slice(0, cut)))
+  state.messages = messages.slice(cut)
+  // 留日志：会话被裁是「用户看不到更早的正文了」的可见变化，得有据可查。
+  logWarn('transcript', '会话文本超预算，已裁掉最旧的轮次', { removed: cut, chars: transcriptTextChars(state) })
+  return cut
 }
 
 /** 骨架行的问题文本上限：单行化后截断，索引行只需要「能认出这轮是干嘛的」 */
@@ -2389,6 +2561,12 @@ function applyEngineEventGroup(state: TranscriptState, frame: RawFrame, type: st
       const raw = str(frame, 'content', 'text', 'message')
       if (raw) {
         const localized = persistenceNoticeText(raw)
+        // 未识别的 notice 记样本：omp 换措辞（如设备公告文案漂移那次）时，
+        // 日志里有原文可对照，不必再裸起 omp --mode rpc 抓帧。
+        // warn 档：默认落盘，用户回传日志即可定位，无需先指导其开 Debug。
+        if (!localized) {
+          logWarn('transcript', 'notice 未命中已知句式，按原文透传', { source: str(frame, 'source'), text: raw.slice(0, 200) })
+        }
         pushSystem(state, localized ?? raw)
         // 会话文件被别的进程占着只是「存到别处」，对话本身不受影响；但用户不加理会
         // 以为记录丢了或被覆盖，属于需要用户关注的异步事件 → 右上角通知（非 toast：
@@ -2498,6 +2676,7 @@ function applyExtensionEventGroup(state: TranscriptState, frame: RawFrame, type:
       if (method === 'set_editor_text') applyEditorText(state, frame)
       if (method && SILENT_UI_METHODS[method]) {
         state.silentRequests.push({ id: str(frame, 'id', 'requestId'), method })
+        trimToLimit(state.silentRequests, MAX_SILENT_REQUESTS)
         break
       }
       // 调试取证（2026-11-19）：用户报 ask 弹窗仍显示 Other 选项且无自定义回答卡，
@@ -2511,6 +2690,7 @@ function applyExtensionEventGroup(state: TranscriptState, frame: RawFrame, type:
         options: (list(frame, 'options') ?? list(frame, 'choices') ?? []).length,
       })
       state.uiRequests.push(parseUiRequest(frame))
+      trimToLimit(state.uiRequests, MAX_UI_REQUESTS)
       break
     }
   }
@@ -2528,14 +2708,17 @@ export function applyFrame(state: TranscriptState, frame: RawFrame): void {
   const type = str(frame, 'type')
   // 回合结束：无论有没有产出，都不再等待回应（没产出的失败原因由系统行给出）
   if (type === 'agent_end') state.status.awaitingResponse = false
-  if (AGENT_FRAMES.has(type)) return applyAgentEventGroup(state, frame, type)
-  if (MESSAGE_FRAMES.has(type)) return applyMessageEventGroup(state, frame, type)
-  if (TOOL_FRAMES.has(type)) return applyToolEventGroup(state, frame, type)
-  if (SESSION_FRAMES.has(type)) return applySessionEventGroup(state, frame, type)
-  if (SUBAGENT_FRAMES.has(type)) return applySubagentEventGroup(state, frame, type)
-  if (EXTENSION_FRAMES.has(type)) return applyExtensionEventGroup(state, frame, type)
-  if (ENGINE_FRAMES.has(type)) return applyEngineEventGroup(state, frame, type)
+  if (AGENT_FRAMES.has(type)) applyAgentEventGroup(state, frame, type)
+  else if (MESSAGE_FRAMES.has(type)) applyMessageEventGroup(state, frame, type)
+  else if (TOOL_FRAMES.has(type)) applyToolEventGroup(state, frame, type)
+  else if (SESSION_FRAMES.has(type)) applySessionEventGroup(state, frame, type)
+  else if (SUBAGENT_FRAMES.has(type)) applySubagentEventGroup(state, frame, type)
+  else if (EXTENSION_FRAMES.has(type)) applyExtensionEventGroup(state, frame, type)
+  else if (ENGINE_FRAMES.has(type)) applyEngineEventGroup(state, frame, type)
   // 未识别的 type：保持原 default 分支的 no-op
+  // 预算闸门统一在最后跑：上面各分组处理函数都是提前 return 的，写在分支里
+  // 会被 return 跳过。实时路径是「会话越跑越长」的主要入口，闸门必须在这条路上。
+  enforceTextBudget(state)
 }
 
 /** 系统行监听（自动切换引擎等消费方注册）：pushSystem 时回调 */
@@ -2749,14 +2932,17 @@ function pushSystem(state: TranscriptState, text: string): void {
 }
 
 /**
- * omp 的动态设备挂载公告（`notice` 帧，source=`xdev`）：正文形如
- * `xd://: mounted mcp__a, mcp__b` / `xd://: unmounted …`。
+ * omp 的动态设备挂载公告（`notice` 帧，source=`xdev`）。
  *
  * 它只说「哪些工具挂上了」，属于运行期内部事件：新会话一次性挂载几十个 MCP 工具时
  * 会连刷好几行，用户既读不懂也没有可做的动作（MCP 可用性由能力面板呈现）。
  * source 是主判据，正文前缀兜住不带 source 的帧。
+ *
+ * 实测正文两代：18.x 的 `xd://: mounted <工具名,…>`（卸载同形 unmounted），
+ * 以及 19.x 起的 `Tool commands: added/removed <工具名,…>`（omp 换了措辞，
+ * 旧正则失配过一次，公告就整条漏回对话流）。
  */
-const DEVICE_ROSTER_NOTICE = /^xd:\/\/: (?:un)?mounted\b/
+const DEVICE_ROSTER_NOTICE = /^(?:xd:\/\/: (?:un)?mounted|Tool commands: (?:added|removed))\b/
 
 function isDeviceRosterNotice(frame: RawFrame, raw: string): boolean {
   if (str(frame, 'source') === 'xdev') return true
@@ -3093,8 +3279,8 @@ function partsToText(parts: unknown): string {
 function applyAssistantEventDelta(target: ChatMessage, event: Record<string, unknown>): void {
   const deltaType = str(event, 'type')
   const delta = str(event, 'delta')
-  if (deltaType === 'text_delta' && delta) target.text += delta
-  if (deltaType === 'thinking_delta' && delta) target.thinking += delta
+  if (deltaType === 'text_delta' && delta) target.text = clampMessageText(target.text + delta)
+  if (deltaType === 'thinking_delta' && delta) target.thinking = clampMessageText(target.thinking + delta)
   if (deltaType === 'toolcall_start' || deltaType === 'tool_call_start') {
     upsertTool(target.tools, str(event, 'id'), str(event, 'name') || 'tool')
   }
@@ -3160,6 +3346,7 @@ export function upsertBtwRecord(state: TranscriptState, record: BtwRecordView): 
   const index = state.btw.findIndex((item) => item.id === record.id)
   if (index >= 0) state.btw[index] = record
   else state.btw.push(record)
+  trimToLimit(state.btw, MAX_BTW_RECORDS)
 }
 
 /**
@@ -3456,6 +3643,7 @@ function upsertSubagent(state: TranscriptState, view: SubagentView): SubagentVie
   const existing = state.subagents.find((item) => item.id === view.id)
   if (existing) return Object.assign(existing, view)
   state.subagents.push(view)
+  trimToLimit(state.subagents, MAX_SUBAGENT_VIEWS)
   return view
 }
 
@@ -3580,7 +3768,7 @@ export function subagentTranscriptToMessages(
     }
     const content = field(item, 'content')
     if (typeof content === 'string') {
-      message.text = content
+      message.text = clampMessageText(content)
     } else if (Array.isArray(content)) {
       applyContentParts(message, content)
     }

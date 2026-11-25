@@ -14,7 +14,7 @@ import { MyButton, MyDialog, MyEmpty, MyIcon, confirmDialog, toast } from '@/com
 import { listOmpModels } from '@/api/omp/commands'
 import type { OmpCatalogModel } from '@/api/omp/types'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
-import { filterDisabledSelectors } from '@/config/ompProviders'
+import { filterDisabledSelectors, isChatModelApi } from '@/config/ompProviders'
 import { useOmpAutoswitchStore, type AutoSwitchRule, type AutoSwitchRuleKind, type AutoSwitchTrigger } from '@/stores/modules/omp-autoswitch'
 import { runRuleNow } from '@/services/omp/auto-switch'
 import { formatDateTime } from '@/utils/format'
@@ -71,11 +71,15 @@ const modelOptions = computed(() => {
   const options: Array<{ value: string; label: string }> = []
   for (const provider of settings.providers) {
     for (const model of provider.models) {
+      // 自动切换是把会话切到另一个对话模型：生图 / 语音模型切过去必然失败
+      if (!isChatModelApi(model.api)) continue
       const value = `${provider.id}/${model.id}`
       options.push({ value, label: `${selectorDisplayName(value, aliases)}${model.name ? ` · ${model.name}` : ''}` })
     }
   }
   for (const model of catalog.value) {
+    // 目录快照带全部类型，只留对话模型
+    if (model.kind && model.kind !== 'chat') continue
     options.push({
       value: model.selector,
       label: `${selectorDisplayName(model.selector, aliases)}${model.name && model.name !== model.id ? ` · ${model.name}` : ''}`,

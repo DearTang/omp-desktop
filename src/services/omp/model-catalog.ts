@@ -68,20 +68,25 @@ export const MODEL_CATALOG_TTL_MS = 30 * 60_000
 /**
  * 目录快照 → 选择器模型清单（与 RPC `get_available_models` 的 OmpModelInfo 同构）。
  * 欢迎页与会话输入栏共用：会话清单就绪前，输入栏以此兜底。
+ *
+ * **只保留对话模型**：目录快照现在带全部类型（生图 / 语音 / 向量 / 搜索），
+ * 混进模型选择器会被当作对话模型发请求。`kind` 缺省视为 chat（老版本 omp 无该字段）。
  */
 export function catalogToModelInfos(models: readonly OmpCatalogModel[]): OmpModelInfo[] {
-  return models.map((model) => ({
-    id: model.id,
-    provider: model.provider || undefined,
-    name: model.name || undefined,
-    contextWindow: model.contextWindow,
-    maxTokens: model.maxTokens,
-    reasoning: model.reasoning,
-    // 输入模态：CLI 与 RPC 同为 `input` 数组，是能力标签的唯一来源
-    input: model.input,
-    // thinking 走同一个 parseThinkingSpec：CLI 通道是裸数组、RPC 通道是对象，两种都认
-    thinking: parseThinkingSpec(model.thinking),
-  }))
+  return models
+    .filter((model) => !model.kind || model.kind === 'chat')
+    .map((model) => ({
+      id: model.id,
+      provider: model.provider || undefined,
+      name: model.name || undefined,
+      contextWindow: model.contextWindow,
+      maxTokens: model.maxTokens,
+      reasoning: model.reasoning,
+      // 输入模态：CLI 与 RPC 同为 `input` 数组，是能力标签的唯一来源
+      input: model.input,
+      // thinking 走同一个 parseThinkingSpec：CLI 通道是裸数组、RPC 通道是对象，两种都认
+      thinking: parseThinkingSpec(model.thinking),
+    }))
 }
 
 /**

@@ -754,7 +754,7 @@ function saveSort(): void {
   min-width: 0;
 }
 
-.add-field :deep(.el-textarea__inner) {
+.add-field :deep(textarea.my-textarea) {
   font-family: inherit;
   font-size: $fs-sm;
   line-height: 1.6;

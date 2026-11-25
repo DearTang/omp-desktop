@@ -54,6 +54,7 @@ import { formatTokenCount } from '@/utils/format'
 import { providerDisplayName, selectorDisplayName } from '@/utils/provider-name'
 import {
   DEFAULT_CONTEXT_WINDOW,
+  OMP_MODEL_OUTPUT_APIS,
   OMP_PROVIDER_PRESETS,
   applyMinimaxChannel,
   applyZcodeChannel,
@@ -61,6 +62,7 @@ import {
   canonicalizePlanForSave,
   clampOutputTokens,
   filterDisabledModels,
+  isChatModelApi,
   isProxyPlanBaseUrl,
   mergePresetModels,
   minimaxChannelOf,
@@ -205,6 +207,8 @@ const compactTargets = computed(() => {
     for (const model of provider.models ?? []) {
       const modelId = model.id?.trim()
       if (!modelId) continue
+      // 生图 / 语音模型没有上下文阈值可言：它们不进会话，压缩阈值也用不上
+      if (!isChatModelApi(model.api)) continue
       merged.set(`${id}/${modelId}`, {
         provider: id,
         modelId,
@@ -216,6 +220,8 @@ const compactTargets = computed(() => {
     const provider = row.provider?.trim()
     const modelId = row.id?.trim()
     if (!provider || !modelId) continue
+    // 同上：只有对话模型才谈得上上下文阈值
+    if (row.kind && row.kind !== 'chat') continue
     const key = `${provider}/${modelId}`
     if (merged.has(key)) continue
     merged.set(key, {
@@ -271,7 +277,6 @@ function notifyConfigUpdatedIfRunning(): void {
     title: t('omp.modelsUpdatedNotifyTitle'),
     message: t('omp.modelsUpdatedNotifyBody', { n: running }),
     type: 'warning',
-    duration: 0,
   })
 }
 
@@ -380,6 +385,31 @@ async function saveQuotaSource(source: QuotaSource): Promise<void> {
 
 type Selection = { kind: 'custom' | 'omp'; id: string }
 const selection = ref<Selection>({ kind: 'custom', id: '' })
+
+/**
+ * 模型管理里可展示的目录类型。
+ *
+ * 搜索 / 小模型 / 评审类（search / tiny / judge）没有模型管理能表达的字段，
+ * 列出来只会是一堆不可编辑的卡片；对话与各类生成模型保留。
+ */
+const MANAGEABLE_KINDS: ReadonlySet<string> = new Set([
+  'chat',
+  'image',
+  'tts',
+  'stt',
+  'embedding',
+  'rerank',
+])
+
+/** 目录 kind → 徽标文案（未知类型原样显示，便于 omp 新增类型时自行暴露） */
+const KIND_LABEL_KEYS: Record<string, string> = {
+  chat: 'omp.modelKindChat',
+  image: 'omp.modelKindImage',
+  tts: 'omp.modelKindTts',
+  stt: 'omp.modelKindStt',
+  embedding: 'omp.modelKindEmbedding',
+  rerank: 'omp.modelKindRerank',
+}
 function blankProvider(): OmpCustomProvider {
   return { id: '', alias: '', baseUrl: '', apiKey: '', api: OMP_WIRE_APIS[0], authHeader: false, models: [] }
 }
@@ -675,6 +705,9 @@ const ompProviders = computed(() => {
   const customIds = new Set(settings.providers.map((provider) => provider.id))
   const groups = new Map<string, OmpCatalogModel[]>()
   for (const model of settings.modelCatalog) {
+    // 只列模型管理能表达的类型：搜索 / 小模型 / 评审类条目没有可编辑字段，
+    // 混进来会凭空冒出 `web` 的 25 个搜索模型、`local` 的 8 个 tiny 模型卡片。
+    if (!MANAGEABLE_KINDS.has(model.kind ?? 'chat')) continue
     // models.yml 里的供应商同样会出现在 omp 目录中：已在自定义列表里的不再重复成卡
     if (customIds.has(model.provider)) continue
     const list = groups.get(model.provider) ?? []
@@ -885,6 +918,53 @@ function hasCaps(model: CapSource): boolean {
   return Boolean(model.reasoning || model.input?.includes('image') || model.supportsTools)
 }
 
+/** 模型级协议 → i18n 键（与下拉选项共用一张表） */
+const MODEL_API_LABEL_KEYS: Record<string, string> = {
+  'openai-images': 'omp.modelApi_openai_images',
+  'openrouter-images': 'omp.modelApi_openrouter_images',
+  'openai-speech': 'omp.modelApi_openai_speech',
+  'openai-transcriptions': 'omp.modelApi_openai_transcriptions',
+  'openai-embeddings': 'omp.modelApi_openai_embeddings',
+  'openrouter-rerank': 'omp.modelApi_openrouter_rerank',
+}
+
+/**
+ * 输出类型徽标文案：`kind`（目录行）或模型级 `api`（草稿行）→ 展示文本。
+ * 对话模型返回空串（不显示徽标——默认类型不需要占位）。
+ *
+ * 只给**短类型词**（生图 / 语音合成 …）：能力列只有 150px，写全「生图 · OpenRouter」
+ * 会把操作列挤到重叠。完整协议名进 title。
+ */
+function kindBadge(kind?: string, api?: string | null): string {
+  const key = kind?.trim() || ''
+  if (key && key !== 'chat') {
+    const labelKey = KIND_LABEL_KEYS[key]
+    return labelKey ? t(labelKey) : key
+  }
+  const value = api?.trim()
+  if (!value) return ''
+  const short = MODEL_API_KIND[value]
+  return short ? t(short) : value
+}
+
+/** 模型级协议 → 短类型词 i18n 键（徽标用；完整协议名见 MODEL_API_LABEL_KEYS） */
+const MODEL_API_KIND: Record<string, string> = {
+  'openai-images': 'omp.modelKindImage',
+  'openrouter-images': 'omp.modelKindImage',
+  'openai-speech': 'omp.modelKindTts',
+  'openai-transcriptions': 'omp.modelKindStt',
+  'openai-embeddings': 'omp.modelKindEmbedding',
+  'openrouter-rerank': 'omp.modelKindRerank',
+}
+
+/** 模型级协议 → 完整展示名（徽标 title 用） */
+function apiLabel(api?: string | null): string {
+  const value = api?.trim()
+  if (!value) return ''
+  const labelKey = MODEL_API_LABEL_KEYS[value]
+  return labelKey ? t(labelKey) : value
+}
+
 /**
  * 移除：自定义真删 models.yml；内置目录删不掉，退化为本地隐藏。
  *
@@ -1032,6 +1112,8 @@ interface ModelEditForm {
   setDefault: boolean
   /** 该模型的默认思考强度（空串 = 不指定，沿用「支持的最高档」策略） */
   thinkingLevel: string
+  /** 输出类型 = 模型级 `api`（空串 = 跟随供应商，即对话模型） */
+  outputApi: string
 }
 
 const modelEdit = ref<ModelEditForm>({
@@ -1046,6 +1128,7 @@ const modelEdit = ref<ModelEditForm>({
   tools: true,
   setDefault: false,
   thinkingLevel: '',
+  outputApi: '',
 })
 
 /**
@@ -1123,6 +1206,7 @@ function openModelEdit(index: number): void {
     tools: profile.tools,
     setDefault: isActive(activeProviderId.value, row.id),
     thinkingLevel: profile.thinkingLevel ?? '',
+    outputApi: row.api?.trim() ?? '',
   }
 }
 
@@ -1156,6 +1240,10 @@ function saveModelEdit(): void {
   row.reasoning = form.reasoning
   row.input = form.images ? ['text', 'image'] : ['text']
   row.supportsTools = form.tools
+  // 输出类型 = 模型级 api：非对话模型（生图/语音/向量/重排）全靠它，空值删键
+  const outputApi = form.outputApi.trim()
+  if (outputApi) row.api = outputApi
+  else delete row.api
   // 归属供应商要取「即将落盘的那个 id」：新建供应商时 selection.id 还是空串，
   // activeProviderId 会返回 ''，setActive('', id) 会把 selector 写成 `/<model>`，
   // 之后所有新会话都带着这个畸形 selector 启动。
@@ -1499,6 +1587,14 @@ function modelFromMetadata(id: string, entry?: ModelMetadataEntry): OmpCustomMod
   if (!entry) return base
   const contextWindow = entry.contextLength && entry.contextLength > 0 ? entry.contextLength : base.contextWindow
   const outputLength = entry.outputLength && entry.outputLength > 0 ? entry.outputLength : base.maxTokens
+  // 生图模型：OpenRouter 目录的 output_modalities 含 image 才是「能生图」（输入含
+  // image 只是「能看图」）。协议按供应商端点选：OpenRouter 自己的 /images 走
+  // openrouter-images，其余按 OpenAI 兼容的 /images/generations 走 openai-images。
+  const outputApi = entry.outputModalities?.includes('image')
+    ? openRouterEndpoint()
+      ? 'openrouter-images'
+      : 'openai-images'
+    : undefined
   return {
     ...base,
     contextWindow,
@@ -1509,7 +1605,13 @@ function modelFromMetadata(id: string, entry?: ModelMetadataEntry): OmpCustomMod
     maxTokens: clampOutputTokens(outputLength, contextWindow, entry.outputLength),
     reasoning: entry.reasoning ?? base.reasoning,
     input: entry.images ? ['text', 'image'] : base.input,
+    ...(outputApi ? { api: outputApi } : {}),
   }
+}
+
+/** 当前草稿的 baseUrl 是否指向 OpenRouter（决定生图协议用 openrouter-images 还是 openai-images） */
+function openRouterEndpoint(): boolean {
+  return draft.value.baseUrl.toLowerCase().includes('openrouter.ai')
 }
 
 /**
@@ -1537,6 +1639,8 @@ async function pullModels(): Promise<void> {
       return
     }
     pullMeta.value = await metadataFor(fresh)
+    // 生图端点补充来的模型：元数据查不到（它们不在 /models 目录里），但类型是确定的
+    pullImageIds.value = new Set(result.imageModels ?? [])
     pullOptions.value = fresh
     // 默认取消全选：避免「整批全勾」误导入已知保留前缀的模型，用户手动勾自己想要的
     pullSelected.value = []
@@ -1556,6 +1660,8 @@ const pullOptions = ref<string[]>([])
 const pullSelected = ref<string[]>([])
 /** 候选模型的目录元数据（拉取时查好；未命中的 id 不在表里 → 显示为「默认值」） */
 const pullMeta = ref<Map<string, ModelMetadataEntry>>(new Map())
+/** 来自 OpenRouter `/images/models` 的生图模型 id：元数据查不到，但类型确定 */
+const pullImageIds = ref<Set<string>>(new Set())
 /** 搜索关键字：部分供应商的 `/models` 会返回上百个条目，边搜边勾才选得动 */
 const pullQuery = ref('')
 
@@ -1589,6 +1695,10 @@ function togglePullVisible(checked: boolean): void {
 
 /** 候选行的一行说明：命中的显示真实规格，未命中的明说按默认值填入 */
 function pullHint(id: string): string {
+  // 生图端点补充来的模型：没有目录元数据，但类型确定，直接说明
+  if (pullImageIds.value.has(id)) {
+    return `${t('omp.modelKindImage')} · ${t('omp.pullMetaMiss')}`
+  }
   const entry = pullMeta.value.get(id)
   if (!entry) return t('omp.pullMetaMiss')
   const parts: string[] = []
@@ -1596,15 +1706,24 @@ function pullHint(id: string): string {
   if (entry.outputLength) parts.push(`${t('omp.modelMaxOutput')} ${formatTokenCount(entry.outputLength)}`)
   if (entry.reasoning) parts.push(t('omp.modelReasoning'))
   if (entry.images) parts.push(t('omp.modelImages'))
+  if (entry.outputModalities?.includes('image')) parts.push(t('omp.modelKindImage'))
   return parts.join(' · ')
 }
 
 /** 元数据命中数：对话框标题下给出「已识别 n/m」，未命中的需要用户自己确认（口径 = 当前可见项） */
-const pullMatchedCount = computed(() => pullVisible.value.filter((id) => pullMeta.value.has(id)).length)
+const pullMatchedCount = computed(
+  () => pullVisible.value.filter((id) => pullMeta.value.has(id) || pullImageIds.value.has(id)).length,
+)
 
 function importPulledModels(): void {
   for (const id of pullSelected.value) {
-    draft.value.models.push(modelFromMetadata(id, pullMeta.value.get(id)))
+    const entry = pullMeta.value.get(id)
+    const model = modelFromMetadata(id, entry)
+    // 生图端点来的模型（元数据查不到）也要落生图协议，否则会当对话模型写进 models.yml
+    if (!model.api && pullImageIds.value.has(id)) {
+      model.api = openRouterEndpoint() ? 'openrouter-images' : 'openai-images'
+    }
+    draft.value.models.push(model)
   }
   pullOpen.value = false
   toast(t('omp.pullModelsDone', { n: pullSelected.value.length }), { type: 'success' })
@@ -1715,6 +1834,10 @@ async function enrichDraftModels(): Promise<void> {
       }
       model.reasoning = entry.reasoning ?? model.reasoning
       if (entry.images) model.input = ['text', 'image']
+      // 生图能力同样只补缺：用户手填过模型级 api 的条目不动
+      if (!model.api?.trim() && entry.outputModalities?.includes('image')) {
+        model.api = openRouterEndpoint() ? 'openrouter-images' : 'openai-images'
+      }
       filled += 1
     }
     toast(filled > 0 ? t('omp.enrichDone', { n: filled }) : t('omp.enrichNoMatch'), {
@@ -2337,6 +2460,9 @@ onBeforeRouteLeave(async () => {
                     @change="(value: number | undefined) => { row.maxTokens = value ?? 0 }"
                   />
                   <div class="caps mr-caps">
+                    <span v-if="kindBadge(undefined, row.api)" class="cap-chip is-kind" :title="apiLabel(row.api)">
+                      {{ kindBadge(undefined, row.api) }}
+                    </span>
                     <span
                       v-if="row.reasoning"
                       class="cap-chip is-reasoning"
@@ -2414,6 +2540,9 @@ onBeforeRouteLeave(async () => {
             <el-table-column :label="t('omp.modelCaps')" width="190">
               <template #default="{ row }">
                 <div class="caps">
+                  <span v-if="kindBadge(row.kind)" class="cap-chip is-kind" :title="kindBadge(row.kind)">
+                    {{ kindBadge(row.kind) }}
+                  </span>
                   <span
                     v-if="row.reasoning"
                     class="cap-chip is-reasoning"
@@ -2618,7 +2747,7 @@ onBeforeRouteLeave(async () => {
           <el-checkbox v-for="id in pullVisible" :key="id" :value="id" :label="id">
             <span class="pull-item">
               <span class="pull-item-id">{{ id }}</span>
-              <span class="pull-item-hint" :class="{ 'is-miss': !pullMeta.has(id) }">{{ pullHint(id) }}</span>
+              <span class="pull-item-hint" :class="{ 'is-miss': !pullMeta.has(id) && !pullImageIds.has(id) }">{{ pullHint(id) }}</span>
             </span>
           </el-checkbox>
         </el-checkbox-group>
@@ -2651,6 +2780,23 @@ onBeforeRouteLeave(async () => {
           <span class="edit-label">{{ t('omp.modelMaxOutput') }}</span>
           <el-input-number v-model="modelEdit.maxTokens" size="small" :min="0" :step="1000" controls-position="right" class="edit-num" />
         </label>
+        <label class="edit-field">
+          <span class="edit-label">{{ t('omp.modelOutputType') }}</span>
+          <el-select
+            v-model="modelEdit.outputApi"
+            size="small"
+            :aria-label="t('omp.modelOutputType')"
+            class="edit-select"
+          >
+            <el-option
+              v-for="api in OMP_MODEL_OUTPUT_APIS"
+              :key="api || 'chat'"
+              :label="api ? t(`omp.modelApi_${api.replace(/-/g, '_')}`) : t('omp.modelApiChat')"
+              :value="api"
+            />
+          </el-select>
+        </label>
+        <p class="edit-hint">{{ t('omp.modelOutputTypeHint') }}</p>
         <div class="edit-checks">
           <el-checkbox v-model="modelEdit.reasoning" size="small">{{ t('omp.modelReasoning') }}</el-checkbox>
           <el-checkbox v-model="modelEdit.images" size="small">{{ t('omp.modelImages') }}</el-checkbox>
@@ -3800,6 +3946,24 @@ onBeforeRouteLeave(async () => {
 
 .cap-chip.is-image {
   color: var(--success);
+}
+
+/* 输出类型徽标：文字而非图标（image / tts / stt … 没有对应图标，且类型名要能读） */
+.cap-chip.is-kind {
+  width: auto;
+  padding: 0 $space-1;
+  font-size: $fs-xs;
+  line-height: 1.6;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-subtle);
+}
+
+.edit-hint {
+  margin: 0;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+  line-height: 1.5;
 }
 
 .cap-empty {

@@ -11,6 +11,9 @@
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
+// 发送图标沿用旧版 EP 纸飞机：myui v1.48 把 Promotion 换成了 lucide 喇叭，
+// 与「发出去」的语义对不上，这里直接引用 EP 原形状（与侧栏 EpFold 同一做法）。
+import { Promotion as EpPromotion } from '@element-plus/icons-vue'
 import { useLocale } from '@/composables/useLocale'
 import {
   MyButton,
@@ -2018,10 +2021,9 @@ defineExpose({
         @click="submit"
       >
         <span class="send-btn-label">{{ t('omp.send') }}</span>
-        <!-- Promotion 而非 ArrowUp：Element Plus 的 ArrowUp 是一条**无杆**的 `^` 折角
-             （两笔从顶点向左右下），文字标签又被 .send-btn-label 藏了，渲染出来就是
-             一个光秃秃的尖括号。Promotion 是带杆的纸飞机，读作「发出去」。 -->
-        <MyIcon name="Promotion" class="send-btn-icon" />
+        <!-- 纸飞机 = EP 的 Promotion 原形状（myui v1.48 的同名图标已变喇叭）；
+             文字标签被 .send-btn-label 藏了，只留图形。 -->
+        <MyIcon :icon="EpPromotion" class="send-btn-icon" />
       </MyButton>
     </div>
 

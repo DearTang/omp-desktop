@@ -119,7 +119,7 @@ async function openDialog(wrapper: VueWrapper): Promise<void> {
 }
 
 const saveButton = () =>
-  [...document.querySelectorAll('.el-dialog button')].find((node) => node.textContent?.trim() === '保存')
+  [...document.querySelectorAll('.my-dialog button')].find((node) => node.textContent?.trim() === '保存')
 
 enableAutoUnmount(afterEach)
 
@@ -184,7 +184,7 @@ describe('「修改项目」弹窗', () => {
 
     await openDialog(wrapper)
 
-    const dialog = document.querySelector('.el-dialog')!
+    const dialog = document.querySelector('.my-dialog')!
     expect(dialog.textContent).toContain('修改项目')
     expect(dialog.textContent).toContain(MAIN)
     // 名称填在输入框里（v-model 写 value，不在 textContent）
@@ -303,6 +303,59 @@ describe('「修改项目」弹窗', () => {
     mainOpen!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     await flushPromises()
     expect(openInAppMock).toHaveBeenLastCalledWith('explorer', MAIN)
+    wrapper.unmount()
+  })
+
+  it('标签区与项目字段同窗：预填已选、可直接新建并随保存落库', async () => {
+    const store = useOmpProjectsStore()
+    store.setProjectTags(MAIN, ['工作', '紧急'])
+    seedTasks([{ id: 'a', title: '会话 A', cwd: MAIN, modified: 300 }])
+    const wrapper = await mountSidebar()
+
+    await openDialog(wrapper)
+    const dialog = document.querySelector('.my-dialog')!
+    // 已选标签预填（打开时从 store 拷草稿）
+    const selected = dialog.querySelector('.pd-tag-list')!
+    expect(selected.textContent).toContain('工作')
+    expect(selected.textContent).toContain('紧急')
+    // 已选的标签不再出现在候选区
+    const candidates = [...dialog.querySelectorAll('.pd-tag-candidate')].map((node) => node.textContent ?? '')
+    expect(candidates.join('|')).not.toContain('工作')
+
+    // 搜索框输入全新名称 → 出现「新建」，点它加入已选
+    const input = dialog.querySelector('.pd-tags input') as HTMLInputElement
+    input.value = '验收标签'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    await flushPromises()
+    const create = [...dialog.querySelectorAll('.pd-tags button')].find((node) =>
+      node.textContent?.includes('验收标签'),
+    )
+    expect(create).toBeDefined()
+    create!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await flushPromises()
+    expect(dialog.querySelector('.pd-tag-list')!.textContent).toContain('验收标签')
+
+    // 保存一次性写回（与类型 / 名称 / 附加目录同一动作）
+    saveButton()?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await flushPromises()
+    expect(useOmpProjectsStore().projectTagsOf(MAIN)).toEqual(['工作', '紧急', '验收标签'])
+    wrapper.unmount()
+  })
+
+  it('移除已选标签后保存即删掉该标签', async () => {
+    const store = useOmpProjectsStore()
+    store.setProjectTags(MAIN, ['工作', '紧急'])
+    seedTasks([{ id: 'a', title: '会话 A', cwd: MAIN, modified: 300 }])
+    const wrapper = await mountSidebar()
+
+    await openDialog(wrapper)
+    const closeBtn = document.querySelector('.pd-tag-list .my-tag__close') as HTMLElement | null
+    expect(closeBtn).not.toBeNull()
+    closeBtn!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await flushPromises()
+    saveButton()?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await flushPromises()
+    expect(useOmpProjectsStore().projectTagsOf(MAIN)).toEqual(['紧急'])
     wrapper.unmount()
   })
 

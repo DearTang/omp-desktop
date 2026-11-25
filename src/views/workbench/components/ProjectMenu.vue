@@ -1,7 +1,11 @@
 <script setup lang="ts">
 /**
- * 项目下拉：首项「新建项目」（选文件夹作为项目根目录），其后为已有项目（当前项 selected 高亮）。
+ * 项目下拉：首项「新建项目」（选文件夹作为项目根目录），首组末尾「新会话（选分支…）」，
+ * 其后为已有项目（当前项 selected 高亮）。
  * 触发元素由调用方通过默认插槽给出（会话窗口顶部行 / 新建任务卡的 chip 共用）。
+ *
+ * 选分支入口挂在这里是因为顶栏原来的「+」下拉已删（新建任务与侧栏同名入口重复），
+ * 而分支会话必须留一个入口。
  */
 import { computed } from 'vue'
 import { MyDropdown } from '@/components/MyUI'
@@ -11,6 +15,8 @@ import ProjectTypeBadge from './ProjectTypeBadge.vue'
 
 /** 新建项目的哨兵 command（项目 path 以盘符或 / 开头，不会冲突） */
 const CREATE_COMMAND = '__create_project__'
+/** 「新会话（选分支…）」的哨兵 command（同上，不会与项目路径冲突） */
+const BRANCH_COMMAND = '__branch_session__'
 
 const props = defineProps<{
   options: Array<{ path: string; name: string; type: string }>
@@ -18,12 +24,13 @@ const props = defineProps<{
   placement?: 'bottom' | 'bottom-start' | 'bottom-end' | 'top' | 'top-start' | 'top-end'
 }>()
 
-const emit = defineEmits<{ select: [path: string]; create: [] }>()
+const emit = defineEmits<{ select: [path: string]; create: []; branch: [] }>()
 
 const { t } = useLocale()
 
 const menuItems = computed<MyDropdownItem[]>(() => [
   { command: CREATE_COMMAND, name: 'FolderAdd', label: t('omp.newProject') },
+  { command: BRANCH_COMMAND, name: 'Share', label: t('omp.newSessionBranchMenu') },
   ...props.options.map((project, index) => ({
     command: project.path,
     label: project.name,
@@ -40,6 +47,10 @@ function projectOf(item: MyDropdownItem) {
 function onCommand(item: MyDropdownItem): void {
   if (item.command === CREATE_COMMAND) {
     emit('create')
+    return
+  }
+  if (item.command === BRANCH_COMMAND) {
+    emit('branch')
     return
   }
   if (typeof item.command === 'string') emit('select', item.command)

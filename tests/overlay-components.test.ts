@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { h } from 'vue'
 import { mount, flushPromises } from '@vue/test-utils'
 import ElementPlus from 'element-plus'
@@ -104,6 +104,23 @@ describe('overlay 函数式 API', () => {
     expect(document.body.querySelector('.myui-notification.el-notification')).toBeTruthy()
     handler.close()
     await settle()
+  })
+
+  it('notify 未显式给 duration 时 5s 自动关闭', async () => {
+    vi.useFakeTimers()
+    try {
+      const handler = notify({ title: '默认时长', message: '5 秒后自动关闭' })
+      await vi.advanceTimersByTimeAsync(100)
+      const el = document.body.querySelector<HTMLElement>('.myui-notification.el-notification')
+      expect(el).toBeTruthy()
+      expect(el!.style.display).not.toBe('none')
+      await vi.advanceTimersByTimeAsync(5000)
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(el!.style.display).toBe('none')
+      handler.close()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 

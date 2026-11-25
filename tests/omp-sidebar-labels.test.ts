@@ -72,6 +72,15 @@ async function mountSidebar() {
   return wrapper
 }
 
+/**
+ * 打开下拉：MyDropdown 的 #item 插槽只在菜单内容挂载后渲染（v1.17 起关闭即卸载内容体），
+ * 仅 $emit('visible-change') 不会挂载内容，二级色板因此找不到。走 expose 的 open()。
+ */
+async function openDropdown(instance: { vm: unknown }): Promise<void> {
+  ;(instance.vm as { open?: () => void }).open?.()
+  await flushPromises()
+}
+
 function seedTasks(tasks: Array<{ id: string; title: string; cwd: string; modified: number }>) {
   const tasksStore = useOmpTasksStore()
   tasksStore.setTasks(
@@ -206,11 +215,12 @@ describe('侧栏：标注菜单契约', () => {
     store.setProjectLabel('F:\\proj1', 'amber')
     await flushPromises()
 
+    // 同上：按菜单内容区分会话行（含 copyId）与项目组头
     const sessionDropdown = wrapper
       .findAllComponents({ name: 'MyDropdown' })
       .find((item) => {
         const items = (item.props('items') as Array<{ command?: unknown }>) ?? []
-        return items.some((entry) => entry.command === 'pin') && Boolean(item.element.closest('.wb-group-panel'))
+        return items.some((entry) => entry.command === 'copyId')
       })!
     sessionDropdown.vm.$emit('command', { command: 'clearLabel', label: '取消颜色标注' })
     await flushPromises()
@@ -239,12 +249,15 @@ describe('侧栏：标注菜单契约', () => {
 
     // 色板只在菜单展开时挂载（30 行各挂一份嵌套下拉会把侧栏渲染顶穿，
     // 见 WorkbenchSidebar 的 openMenuKey）。展开会话行那一份：
+    // MyDropdown 根是 Fragment（trigger + Teleport），element 会回落到父容器，
+    // 靠 closest('.wb-group-panel') 分不开项目组头与会话行两份。按菜单内容区分：
+    // 会话行含 rename/copyId，项目组头含 edit/projectPrompts。
     const sessionDropdown = () =>
       wrapper.findAllComponents({ name: 'MyDropdown' }).find((item) => {
         const items = (item.props('items') as Array<{ command?: unknown }>) ?? []
-        return items.some((entry) => entry.command === 'pin') && Boolean(item.element.closest('.wb-group-panel'))
+        return items.some((entry) => entry.command === 'copyId')
       })
-    sessionDropdown()!.vm.$emit('visible-change', true)
+    openDropdown(sessionDropdown()!)
     await flushPromises()
 
     // 会话行那一份（同页面还有项目组头的一份，靠 scope prop 区分：
@@ -304,13 +317,14 @@ describe('侧栏：标注菜单契约', () => {
     seedTasks([{ id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 }])
     const wrapper = await mountSidebar()
 
+    // 同上：按菜单内容区分会话行（含 copyId）与项目组头
     const sessionDropdown = wrapper
       .findAllComponents({ name: 'MyDropdown' })
       .find((item) => {
         const items = (item.props('items') as Array<{ command?: unknown }>) ?? []
-        return items.some((entry) => entry.command === 'pin') && Boolean(item.element.closest('.wb-group-panel'))
+        return items.some((entry) => entry.command === 'copyId')
       })!
-    sessionDropdown.vm.$emit('visible-change', true)
+    openDropdown(sessionDropdown)
     await flushPromises()
 
     const submenu = wrapper
@@ -366,7 +380,7 @@ describe('侧栏：标注菜单契约', () => {
 
     // 展开项目组头那一份菜单（色板只挂展开中的行，同上）
     const projectDropdown = wrapper.findAllComponents({ name: 'MyDropdown' })[0]!
-    projectDropdown.vm.$emit('visible-change', true)
+    openDropdown(projectDropdown)
     await flushPromises()
 
     const submenu = wrapper
@@ -394,12 +408,15 @@ describe('侧栏：标注菜单契约', () => {
     const countSubmenus = () => wrapper.findAllComponents({ name: 'SidebarLabelSubmenu' }).length
     expect(countSubmenus()).toBe(0)
 
+    // MyDropdown 根是 Fragment（trigger + Teleport），element 会回落到父容器，
+    // 靠 closest('.wb-group-panel') 分不开项目组头与会话行两份。按菜单内容区分：
+    // 会话行含 rename/copyId，项目组头含 edit/projectPrompts。
     const sessionDropdown = () =>
       wrapper.findAllComponents({ name: 'MyDropdown' }).find((item) => {
         const items = (item.props('items') as Array<{ command?: unknown }>) ?? []
-        return items.some((entry) => entry.command === 'pin') && Boolean(item.element.closest('.wb-group-panel'))
+        return items.some((entry) => entry.command === 'copyId')
       })
-    sessionDropdown()!.vm.$emit('visible-change', true)
+    openDropdown(sessionDropdown()!)
     await flushPromises()
     expect(countSubmenus()).toBe(1)
 

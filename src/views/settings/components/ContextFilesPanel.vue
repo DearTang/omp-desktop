@@ -852,10 +852,12 @@ onBeforeUnmount(() => {
 }
 
 /* 项目选择：占满剩余宽度前先让路径有地方显示，上限 320px */
+/* v1.47.7 起 class 落 MyFieldShell 根（.my-field），内层控件是 .my-select。
+   EP 时代的 .el-select 已不存在，那条 :deep 从未生效过。 */
 .main-project-select {
   width: 220px;
 
-  :deep(.el-select) {
+  :deep(.my-select) {
     width: 100%;
   }
 }

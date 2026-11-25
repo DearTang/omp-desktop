@@ -142,11 +142,13 @@ describe('harness ask 的多选形态', () => {
     expect(respondUi.mock.calls[0]?.[1]).toEqual({ value: 'pinia' })
 
     // 应答已出队、omp 新帧未到：linger 让弹窗保持显示（不闪）
-    const overlay = [...document.querySelectorAll('.el-overlay')].find((node) =>
-      node.querySelector('.ui-request-card'),
-    ) as HTMLElement | undefined
+    // UiRequestDialog 用 MyDialog（Reka Dialog）：打开态是 data-state="open" 的 .my-dialog，
+    // 没有 EP 的 .el-overlay。linger 期间 request 已出队但 lingerRequest 仍挂，
+    // model-value 保持 true，弹窗因此不闪。
+    const overlay = [...document.querySelectorAll<HTMLElement>('.my-dialog')].find(
+      (node) => node.getAttribute('data-state') === 'open' && node.querySelector('.ui-request-card'),
+    )
     expect(overlay, '应答出队后弹窗应保持挂载（linger）').toBeTruthy()
-    expect(overlay?.style.display).not.toBe('none')
 
     // omp 重发续帧（同可勾选项、新 checkedIndices）：高亮原地保留
     state.uiRequests.splice(0, state.uiRequests.length, multiFrame('ui-multi-2', [1, 2]))

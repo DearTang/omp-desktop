@@ -272,13 +272,13 @@ describe('运行态可读性', () => {
     expect(bar).toContain('session.state.status.fastMode = value')
   })
 
-  it('发送按钮用带杆图标，不用无杆折角 ArrowUp', () => {
-    // Element Plus 的 ArrowUp 是两笔的 `^`，文字标签又被藏了，渲染出来就是个尖括号
+  it('发送按钮用 EP 纸飞机（myui 同名 Promotion 已是喇叭）', () => {
+    // myui v1.48 起 Promotion 换成 lucide megaphone；发送键沿用旧版 EP 纸飞机形状
     for (const file of [
       'src/views/workbench/components/ComposerBar.vue',
       'src/views/workbench/index.vue',
     ]) {
-      expect(read(file)).toContain('<MyIcon name="Promotion" class="send-btn-icon" />')
+      expect(read(file)).toContain('<MyIcon :icon="EpPromotion" class="send-btn-icon" />')
     }
   })
 

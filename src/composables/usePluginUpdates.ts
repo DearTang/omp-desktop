@@ -256,7 +256,6 @@ async function rescanUpgraded(model: string): Promise<void> {
             title: translate('omp.securityQuarantinedTitle'),
             message: translate('omp.securityQuarantinedBody', { skills: outcome.quarantined.join('、') }),
             type: 'warning',
-            duration: 0,
           })
         }
       } catch (error) {

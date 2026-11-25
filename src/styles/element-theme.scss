@@ -340,6 +340,30 @@ html .el-picker__popper {
   }
 }
 
+// myui 自绘弹层（MyDropdown / MySelect / MyPopover / MyTooltip 等，统一挂 .my-popper）：
+// 库默认取 --glass-bg / --bg-surface，不跟随应用的弹层不透明度旋钮（--ui-popup-solidity）。
+// 这里套同一套浮层口径，让自绘弹层与 EP 浮层观感一致（含选中项与 hover 色）。
+html .my-popper {
+  background: var(--glass-bg-popup) !important;
+  border: 1px solid var(--glass-border) !important;
+  box-shadow: var(--glass-highlight), var(--shadow-lg) !important;
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation)) !important;
+
+  .my-select-dropdown__item:hover,
+  .my-select-dropdown__item[data-highlighted],
+  .my-dropdown__item:hover,
+  .my-dropdown__item:focus {
+    background: var(--accent-subtle) !important;
+    color: var(--accent) !important;
+  }
+
+  .my-select-dropdown__item.is-selected,
+  .my-dropdown__item.is-selected {
+    color: var(--accent) !important;
+    font-weight: 600;
+  }
+}
+
 // 空状态/分组标题文字色
 html .el-select-dropdown__empty,
 html .el-select-group__title {

@@ -33,7 +33,7 @@ import { MyDropdown, MyIcon, MyTree, promptDialog, toast } from '@/components/My
 import type { MyDropdownItem } from '@/components/MyUI'
 import { listProjectDir, type ProjectDirEntry } from '@/services/omp/file-tree'
 import { gitBranches, gitCreateBranch, gitSwitchBranch } from '@/api/omp/commands'
-import type { GitBranchEntry } from '@/api/omp/types'
+import type { GitBranchEntry, GitChangeKind } from '@/api/omp/types'
 import {
   GIT_WORKSPACE_CHANGED_EVENT,
   type WorkspaceChange,
@@ -262,6 +262,39 @@ function dirCountOf(path: string): number {
   return gitStatus.value?.dirCounts.get(path) ?? 0
 }
 
+/** 目录内混合状态的代表优先级：删除最要紧，其次修改，再次重命名，最后新增 */
+const DIR_KIND_PRIORITY: Record<GitChangeKind, number> = {
+  deleted: 0,
+  modified: 1,
+  renamed: 2,
+  added: 3,
+}
+
+/**
+ * 目录 path → 内部变更的代表 kind（按 DIR_KIND_PRIORITY 取最严重的一种）。
+ * 目录本身没有单一变更类型，着色得先归并成一种；逐个文件向上展开，
+ * 树里每个可见层级只算一次。
+ */
+const dirKinds = computed(() => {
+  const kinds = new Map<string, GitChangeKind>()
+  for (const [path, change] of gitStatus.value?.changes ?? []) {
+    let slash = path.lastIndexOf('/')
+    while (slash > 0) {
+      const dir = path.slice(0, slash)
+      const prev = kinds.get(dir)
+      if (!prev || DIR_KIND_PRIORITY[change.kind] < DIR_KIND_PRIORITY[prev]) kinds.set(dir, change.kind)
+      slash = path.lastIndexOf('/', slash - 1)
+    }
+  }
+  return kinds
+})
+
+/** 节点名的状态色 class：文件取自身 kind，目录取内部代表 kind；无变更返回空 */
+function nameClassOf(data: { path: string; isDir?: boolean }): string {
+  const kind = data.isDir ? dirKinds.value.get(data.path) : gitStatus.value?.changes.get(data.path)?.kind
+  return kind ? `is-${kind}` : ''
+}
+
 /**
  * 分支换了整树重建：同一路径下的内容已属于另一条线，展开态与已加载层全部
  * 作废。用递增 epoch 而不是把分支名拼进 :key——status 异步就绪时分支名从
@@ -478,18 +511,20 @@ function messageText(cause: unknown): string {
           @dblclick="onNodeDblClick(data)"
         >
           <MyIcon :name="data.isDir ? 'Folder' : 'Document'" class="file-tree-node-icon" />
-          <!-- git 标记：色 + 字母双通道；title 给 kind 与所在段（悬停可辨） -->
+          <span class="file-tree-node-name" :class="nameClassOf(data)">{{ node.label }}</span>
+          <!-- git 标记：色 + 字母双通道；title 给 kind 与所在段（悬停可辨）。
+               放在文件名后面：名字已按状态着色，徽标退到后缀位，行首对齐不被它挤歪。 -->
           <span
             v-if="gitMarkOf(data.path)"
             class="file-tree-git"
             :class="gitMarkOf(data.path)?.cls"
             :title="gitMarkOf(data.path)?.title"
           >{{ gitMarkOf(data.path)?.letter }}</span>
-          <span class="file-tree-node-name">{{ node.label }}</span>
-          <!-- 目录角标：递归变更文件数，一眼看出哪片目录在动 -->
+          <!-- 目录角标：递归变更文件数，颜色跟随目录内代表状态 -->
           <span
             v-if="data.isDir && dirCountOf(data.path) > 0"
             class="file-tree-count"
+            :class="nameClassOf(data)"
             :aria-label="t('omp.fileTreeDirChanges', { n: dirCountOf(data.path) })"
           >{{ dirCountOf(data.path) }}</span>
         </span>
@@ -633,6 +668,13 @@ function messageText(cause: unknown): string {
   white-space: nowrap;
 }
 
+/* 名字状态色与 git 徽标同色（文件取自身状态，目录取内部代表状态）：
+   M 黄 / A 绿 / D 红 / R 强调色；选中态也不压回主文字色。 */
+.file-tree-node-name.is-modified { color: var(--warning); }
+.file-tree-node-name.is-added { color: var(--success); }
+.file-tree-node-name.is-deleted { color: var(--danger); }
+.file-tree-node-name.is-renamed { color: var(--accent); }
+
 /* 底部常驻提示：说明交互方式，弱化为三级文字色 */
 .file-tree-hint {
   margin: 0;
@@ -711,7 +753,7 @@ function messageText(cause: unknown): string {
 .file-tree-git.is-deleted { color: var(--danger); background: color-mix(in srgb, var(--danger) 16%, transparent); }
 .file-tree-git.is-renamed { color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent); }
 
-/* 目录角标：递归变更数，弱化底色避免与选中态打架 */
+/* 目录角标：递归变更数，弱化底色避免与选中态打架；文字/描边跟随代表状态色 */
 .file-tree-count {
   flex: none;
   min-width: 15px;
@@ -723,4 +765,9 @@ function messageText(cause: unknown): string {
   font: 600 9px/13px var(--font-mono);
   text-align: center;
 }
+
+.file-tree-count.is-modified { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 45%, transparent); }
+.file-tree-count.is-added { color: var(--success); border-color: color-mix(in srgb, var(--success) 45%, transparent); }
+.file-tree-count.is-deleted { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, transparent); }
+.file-tree-count.is-renamed { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
 </style>

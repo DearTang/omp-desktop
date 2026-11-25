@@ -564,7 +564,7 @@ onBeforeUnmount(() => {
    在 .btw-textarea 上写 :deep 编译成 `.btw-textarea[data-v-x] …` 永不命中
    （输入框自带 EP 的 inset 描边，于是外框 + 内框 = 双层框）。改为从带 scope
    的包裹层往下穿透。 */
-.btw-input-shell :deep(.el-textarea__inner) {
+.btw-input-shell :deep(textarea.my-textarea) {
   padding: 0;
   border-radius: 0;
   background: transparent;
@@ -576,16 +576,16 @@ onBeforeUnmount(() => {
   resize: none;
 }
 
-.btw-input-shell :deep(.el-textarea__inner:hover),
-.btw-input-shell :deep(.el-textarea__inner:focus) {
+.btw-input-shell :deep(textarea.my-textarea:hover),
+.btw-input-shell :deep(textarea.my-textarea:focus) {
   box-shadow: none;
 }
 
-.btw-input-shell :deep(.el-textarea__inner::placeholder) {
+.btw-input-shell :deep(textarea.my-textarea::placeholder) {
   color: var(--text-tertiary);
 }
 
-.btw-input-shell :deep(.el-textarea__inner:focus-visible) {
+.btw-input-shell :deep(textarea.my-textarea:focus-visible) {
   outline: none;
 }
 

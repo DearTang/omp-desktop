@@ -170,11 +170,13 @@ async function loadRenderer(): Promise<(text: string) => string> {
       } else {
         html = md.utils.escapeHtml(code)
       }
-      if (highlightCache.size >= HIGHLIGHT_CACHE_LIMIT) {
-        const oldest = highlightCache.keys().next().value
-        if (oldest !== undefined) highlightCache.delete(oldest)
+      if (highlightCache.size >= HIGHLIGHT_CACHE_LIMIT) evictOldestHighlight()
+      // 字节预算：条目数达标但体积超限时继续淘汰最旧的，直到放得下。
+      while (highlightCacheBytes + key.length + html.length > HIGHLIGHT_CACHE_BYTE_BUDGET) {
+        if (!evictOldestHighlight()) break
       }
       highlightCache.set(key, html)
+      highlightCacheBytes += key.length + html.length
       return html
     },
   })
@@ -256,7 +258,25 @@ async function loadRenderer(): Promise<(text: string) => string> {
 
 /** 代码块高亮缓存（见 highlight 回调注释）：键 = 语言 + NUL + 代码原文 */
 const HIGHLIGHT_CACHE_LIMIT = 400
+/**
+ * 高亮缓存的字节预算（键 + 值合计）。
+ *
+ * 只限条数不够：一条 50KB 的代码块，高亮后的 HTML 轻易到几百 KB，400 条就能
+ * 堆到百 MB——这是 2026-11-25 主窗口 renderer V8 OOM（堆 2406MB）的贡献项之一。
+ */
+const HIGHLIGHT_CACHE_BYTE_BUDGET = 32 * 1024 * 1024
 const highlightCache = new Map<string, string>()
+/** 当前已缓存的字节数（键 + 值）；增量维护，淘汰时减去 */
+let highlightCacheBytes = 0
+
+/** 淘汰最旧的一条高亮缓存（返回是否真的删掉了） */
+function evictOldestHighlight(): boolean {
+  const oldest = highlightCache.keys().next().value
+  if (oldest === undefined) return false
+  highlightCacheBytes -= oldest.length + (highlightCache.get(oldest)?.length ?? 0)
+  highlightCache.delete(oldest)
+  return true
+}
 
 /**
  * 渲染结果缓存：同一条文本重复渲染时直接复用。

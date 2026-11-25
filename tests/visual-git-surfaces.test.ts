@@ -99,13 +99,25 @@ describe('视觉确认 · 副窗口 git 表面', () => {
     expect(branch.text()).toContain('↑2')
     expect(branch.text()).toContain('↓1')
 
-    // 展开 src：文件节点带 M 标记、目录带变更角标
+    // 展开 src：文件名按状态着色，徽标在名字之后；目录名/角标同色
     await wrapper.find('.file-tree-node').trigger('dblclick')
     await flushPromises()
     await flushPromises()
-    expect(wrapper.find('.file-tree-git').text()).toBe('M')
-    expect(wrapper.find('.file-tree-git').classes()).toContain('is-modified')
+    const dirName = wrapper.findAll('.file-tree-node-name')[0]!
+    expect(dirName.text()).toBe('src')
+    expect(dirName.classes()).toContain('is-modified')
     expect(wrapper.find('.file-tree-count').text()).toBe('2')
+    expect(wrapper.find('.file-tree-count').classes()).toContain('is-modified')
+
+    const fileNode = wrapper.findAll('.file-tree-node')[1]!
+    const fileName = fileNode.find('.file-tree-node-name')
+    const fileBadge = fileNode.find('.file-tree-git')
+    expect(fileName.text()).toBe('a.ts')
+    expect(fileName.classes()).toContain('is-modified')
+    expect(fileBadge.text()).toBe('M')
+    expect(fileBadge.classes()).toContain('is-modified')
+    // 徽标紧跟在文件名之后（行首对齐不再被字母块挤歪）
+    expect(fileName.element.nextElementSibling).toBe(fileBadge.element)
 
     // Git tab：面板 + 变更分组 + 分支 pill
     await pickTab(wrapper, 3)

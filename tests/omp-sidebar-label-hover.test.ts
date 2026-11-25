@@ -45,7 +45,7 @@ describe('一级「颜色标注」项的 hover 区铺满整行', () => {
     // 两条都必须在全局样式里：触发器带不上 SidebarLabelSubmenu 的 scope 标记。
     const theme = readFileSync(themePath, 'utf8')
     expect(theme).toMatch(
-      /\.el-dropdown-menu__item:has\(\.wb-label-submenu\) > \.my-dropdown__item-body\s*{[^}]*flex: 1/s,
+      /\.my-dropdown__item:has\(\.wb-label-submenu\) > \.my-dropdown__item-body\s*{[^}]*flex: 1/s,
     )
     expect(theme).toMatch(
       /\.my-dropdown__item:has\(\.wb-label-submenu\) \.my-dropdown__trigger\s*{[^}]*flex: 1/s,
@@ -56,6 +56,6 @@ describe('一级「颜色标注」项的 hover 区铺满整行', () => {
 
   it('菜单行自身 padding 归零（否则 button 接手后这一行比别人高一截）', () => {
     const theme = readFileSync(themePath, 'utf8')
-    expect(theme).toMatch(/\.el-dropdown-menu__item:has\(\.wb-label-submenu\)\s*{\s*padding: 0;/s)
+    expect(theme).toMatch(/\.my-dropdown__item:has\(\.wb-label-submenu\)\s*{\s*padding: 0;/s)
   })
 })

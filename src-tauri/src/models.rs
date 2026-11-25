@@ -16,13 +16,13 @@ use serde_yaml::{Mapping, Value};
 use crate::omp_bin::spawn_omp;
 use crate::lock_util::lock;
 
-const MODELS_TIMEOUT: Duration = Duration::from_secs(25);
+const MODELS_TIMEOUT: Duration = Duration::from_secs(40);
 
 /// 桌面端管理的供应商键（其余键原样保留）
 const MANAGED_PROVIDER_KEYS: [&str; 8] = ["alias", "baseUrl", "apiKey", "api", "authHeader", "auth", "headers", "models"];
 
 /// 桌面端管理的模型键
-const MANAGED_MODEL_KEYS: [&str; 9] = [
+const MANAGED_MODEL_KEYS: [&str; 10] = [
     "id",
     "alias",
     "name",
@@ -32,6 +32,7 @@ const MANAGED_MODEL_KEYS: [&str; 9] = [
     "thinking",
     "input",
     "supportsTools",
+    "api",
 ];
 
 /* ---------- 与前端交换的类型 ---------- */
@@ -65,6 +66,13 @@ pub struct CustomModelEntry {
     /// 支持工具调用
     #[serde(default)]
     pub supports_tools: bool,
+    /// 模型级线协议覆盖（`models[].api`）。
+    ///
+    /// provider 级 `api` 只能是对话协议，生图 / 语音 / 向量模型靠这个字段把单条
+    /// 模型改成非对话协议（`openrouter-images` → 目录 kind=image）。空 = 跟随
+    /// provider，不落盘。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -114,6 +122,12 @@ pub struct ModelsConfigSnapshot {
 #[serde(rename_all = "camelCase")]
 pub struct OmpCatalogModel {
     pub provider: String,
+    /// 目录类型：chat / image / tts / stt / embedding / rerank / search / tiny …
+    ///
+    /// 模型级 `api` 覆盖决定它（`openrouter-images` → image），所以同一供应商下
+    /// 可以既有对话模型又有生图模型。会话选择器只认 `chat`，见
+    /// `catalogToModelInfos` 的过滤。
+    pub kind: String,
     pub id: String,
     pub selector: String,
     pub name: String,
@@ -264,6 +278,11 @@ fn parse_model(item: &Value) -> Option<CustomModelEntry> {
         thinking: map.get(key("thinking")).and_then(|value| serde_json::to_value(value).ok()),
         input,
         supports_tools: as_bool(map.get(key("supportsTools"))),
+        api: {
+            let raw = as_str(map.get(key("api")));
+            let trimmed = raw.trim();
+            if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
+        },
     })
 }
 
@@ -377,6 +396,10 @@ fn model_to_mapping(provider_id: &str, model: &CustomModelEntry, existing: Optio
     }
     if model.supports_tools {
         map.insert(key("supportsTools"), Value::Bool(true));
+    }
+    // 模型级协议：非对话类型（生图 / 语音 / 向量）全靠它，空值不写
+    if let Some(api) = model.api.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+        map.insert(key("api"), Value::String(api.to_string()));
     }
     ensure_dsml_think_guard(&model.id, &mut map);
     ensure_minimax_effort_guard(provider_id, &model.id, &mut map);
@@ -676,8 +699,11 @@ pub async fn delete_models_provider(id: String) -> Result<(), String> {
 }
 
 /// `omp models --json`（实现体）：内置目录 + 已配置供应商的模型元数据
+///
+/// 必须带 `--kind all`：不带时 omp 只回 chat，生图 / 语音 / 向量模型在桌面端
+/// 完全不可见（模型管理列不出、也无法按类型新增）。
 fn list_omp_models_impl(cwd: Option<String>) -> Result<Vec<OmpCatalogModel>, String> {
-    let mut command = spawn_omp(&["models", "--json"], cwd.as_deref());
+    let mut command = spawn_omp(&["models", "--kind", "all", "--json"], cwd.as_deref());
     let proxy_url = crate::proxy::effective_url(None);
     crate::session_process::apply_proxy_env(&mut command, proxy_url.as_deref());
     hide_window(&mut command);
@@ -718,6 +744,14 @@ fn list_omp_models_impl(cwd: Option<String>) -> Result<Vec<OmpCatalogModel>, Str
                 .unwrap_or_default();
             Some(OmpCatalogModel {
                 provider,
+                // 缺省 chat：老 omp 版本不带 kind 字段，语义与 chat 一致
+                kind: item
+                    .get("kind")
+                    .and_then(|value| value.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or("chat")
+                    .to_string(),
                 id,
                 selector,
                 name: item.get("name").and_then(|value| value.as_str()).unwrap_or_default().to_string(),
@@ -860,6 +894,10 @@ pub struct ProviderModelsResult {
     pub message: String,
     /// 去重排序后的模型 id 清单
     pub models: Vec<String>,
+    /// 其中属于生图端点的模型 id（OpenRouter 的 `/images/models` 补充而来）。
+    /// 前端据此把模型级 `api` 直接填成生图协议，用户不必逐条手改。
+    #[serde(default)]
+    pub image_models: Vec<String>,
 }
 
 /// 兼容三种 `GET /models` 响应形态：`{data:[{id}]}` / `{models:[{id}|"id"]}` / 裸数组
@@ -929,14 +967,58 @@ pub async fn list_provider_models(
             ok: false,
             message: format!("HTTP {}（检查 baseUrl / API Key）", status.as_u16()),
             models: Vec::new(),
+            image_models: Vec::new(),
         });
     }
     let payload: Value = response.json().await.map_err(|e| format!("解析响应失败：{e}"))?;
     let mut models = collect_model_ids(&payload);
+
+    // 生图模型不在 `/models` 里：OpenRouter 的 71 个生图模型只有 10 个同时出现在
+    // `/models`（`gpt-image-2`、`seedream-4.5` 等只有 `/images/models` 才有）。
+    // 不补这一步，用户在 OpenRouter 供应商下根本拉不到能生图的模型。
+    // 该端点是 OpenRouter 专有，其它供应商返回 404 时静默忽略。
+    let mut image_models: Vec<String> = Vec::new();
+    if base.contains("openrouter") {
+        match fetch_openrouter_image_models(&client, &base, api_key.as_deref()).await {
+            Ok(ids) => image_models = ids,
+            Err(reason) => log::info!("拉取 OpenRouter 生图模型失败（忽略）：{reason}"),
+        }
+        for id in &image_models {
+            if !models.contains(id) {
+                models.push(id.clone());
+            }
+        }
+        models.sort();
+    }
+
     models.truncate(MAX_MODELS);
-    let message = format!("{} 个模型", models.len());
+    let message = if image_models.is_empty() {
+        format!("{} 个模型", models.len())
+    } else {
+        format!("{} 个模型（含 {} 个生图）", models.len(), image_models.len())
+    };
     log::info!("拉取供应商模型 base={base} → {message}");
-    Ok(ProviderModelsResult { ok: true, message, models })
+    Ok(ProviderModelsResult { ok: true, message, models, image_models })
+}
+
+/// OpenRouter 生图模型清单：`GET {base}/images/models`（只在该供应商上尝试）。
+///
+/// 该端点返回 `{data:[{id,…}]}`，与 `/models` 同形；缺失或非 2xx 时由调用方忽略。
+async fn fetch_openrouter_image_models(
+    client: &reqwest::Client,
+    base: &str,
+    api_key: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let mut request = client.get(format!("{base}/images/models"));
+    if let Some(key) = api_key.map(str::trim).filter(|value| !value.is_empty()) {
+        request = request.bearer_auth(key);
+    }
+    let response = request.send().await.map_err(|e| format!("请求失败：{e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status().as_u16()));
+    }
+    let payload: Value = response.json().await.map_err(|e| format!("解析响应失败：{e}"))?;
+    Ok(collect_model_ids(&payload))
 }
 
 /* ---------- 从其它工具的配置导入供应商 ---------- */
@@ -1790,6 +1872,48 @@ providers:
             model.get(key("thinking")).is_none(),
             "关闭后残留 thinking 会被 omp 拒绝（efforts 缺失）"
         );
+    }
+
+    /// 模型级 api：生图 / 语音模型的唯一落盘通道，必须能写能读能清
+    #[test]
+    fn model_level_api_round_trips_and_clears() {
+        let existing_yaml = serde_yaml::from_str::<Value>(
+            r#"
+providers:
+  or:
+    baseUrl: https://openrouter.ai/api/v1
+    apiKey: k
+    api: openai-completions
+    models:
+    - id: google/gemini-2.5-flash-image
+      alias: nano-banana
+      api: openrouter-images
+"#,
+        )
+        .unwrap();
+        let existing = existing_yaml
+            .get(key("providers"))
+            .and_then(|p| p.get(key("or")))
+            .and_then(Value::as_mapping)
+            .cloned()
+            .unwrap();
+        let mut provider = parse_providers(&existing_yaml).remove(0);
+        assert_eq!(provider.models[0].api.as_deref(), Some("openrouter-images"));
+
+        // 原样回写：api 必须在 MANAGED_MODEL_KEYS 里，否则会被当作未知键重复插入
+        let rendered = provider_to_mapping(&provider, Some(&existing));
+        let model = rendered.get(key("models")).and_then(Value::as_sequence).unwrap()[0]
+            .as_mapping()
+            .unwrap();
+        assert_eq!(model.get(key("api")).and_then(Value::as_str), Some("openrouter-images"));
+
+        // 改成对话模型（清空 api）后，文件里的 api 必须消失，否则 omp 仍按生图协议走
+        provider.models[0].api = None;
+        let rendered = provider_to_mapping(&provider, Some(&existing));
+        let model = rendered.get(key("models")).and_then(Value::as_sequence).unwrap()[0]
+            .as_mapping()
+            .unwrap();
+        assert!(model.get(key("api")).is_none(), "清空后残留 api 会让模型仍是生图类型");
     }
 }
 

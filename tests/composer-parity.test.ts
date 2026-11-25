@@ -63,16 +63,16 @@ describe('Composer 同构与斜杠命令语义', () => {
     // autosize 把算出的高度写进行内 min-height，样式表压不住，必须 !important
     expect(shared).toContain('min-height: var(--composer-min-height) !important')
 
-    // 规则必须落在非 scoped 块里：composer-textarea 经两层 inheritAttrs:false 透传到
-    // myui 的 div.el-textarea 上，该元素只有 class、没有 data-v-*，scoped 块里
-    // 以它作祖先的 :deep 选择器匹配不上（实测整个 scoped 块从未生效）
+    // 规则必须落在非 scoped 块里：v1.47.7 起 MyTextArea 把消费方 class 落在最外层
+    // 字段容器（.my-field），内层原生控件是 .my-textarea；class 经两层透传后元素上没有
+    // 本组件的 data-v-*，scoped 块里以它作祖先的 :deep 选择器匹配不上。
     expect(shared).toMatch(
-      /<style lang="scss">[\s\S]*?\.composer-textarea \.el-textarea__inner \{[\s\S]*?min-height: var\(--composer-min-height\) !important/,
+      /<style lang="scss">[\s\S]*?\.composer-textarea textarea\.my-textarea \{[\s\S]*?min-height: var\(--composer-min-height\) !important/,
     )
-    expect(shared).not.toMatch(/:deep\(\.el-textarea__inner\)\s*\{[^}]*min-height: var\(--composer-min-height\)/)
+    expect(shared).not.toMatch(/:deep\([^)]*my-textarea[^)]*\)\s*\{[^}]*min-height: var\(--composer-min-height\)/)
 
     // 两处宿主都不许再私自定义底高：同特异度的两条规则只能靠打包顺序决胜负
-    expect(composer).not.toMatch(/\.el-textarea__inner\)\s*\{[^}]*min-height/)
-    expect(workbench).not.toMatch(/\.el-textarea__inner\)\s*\{[^}]*min-height/)
+    expect(composer).not.toMatch(/my-textarea[^)]*\)?\s*\{[^}]*min-height/)
+    expect(workbench).not.toMatch(/my-textarea[^)]*\)?\s*\{[^}]*min-height/)
   })
 })

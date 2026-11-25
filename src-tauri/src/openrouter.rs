@@ -34,6 +34,11 @@ pub struct CatalogEntry {
     /// 输入模态（`text` / `image` / `audio` …），来自 `architecture.input_modalities`
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input_modalities: Vec<String>,
+    /// 输出模态（`text` / `image` / `audio` …），来自 `architecture.output_modalities`。
+    /// 生图模型靠它识别：输入带 image 只说明「能看图」，输出带 image 才是「能生图」。
+    /// 旧缓存没有该字段，读出来是空数组。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_modalities: Vec<String>,
     /// 是否具备推理能力（`supported_parameters` 含 `reasoning` / `include_reasoning`）
     #[serde(default)]
     pub reasoning: bool,
@@ -135,6 +140,16 @@ fn parse_catalog(payload: &Value, saved_at: i64) -> Result<Catalog, String> {
                         .collect()
                 })
                 .unwrap_or_default();
+            let output_modalities = item
+                .get("architecture")
+                .and_then(|arch| arch.get("output_modalities"))
+                .and_then(Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|entry| entry.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
             // 推理能力：supported_parameters 里带 reasoning 相关参数即视为支持
             let reasoning = item
                 .get("supported_parameters")
@@ -159,6 +174,7 @@ fn parse_catalog(payload: &Value, saved_at: i64) -> Result<Catalog, String> {
                 context_length,
                 output_length,
                 input_modalities,
+                output_modalities,
                 reasoning,
                 display_name: item
                     .get("name")
@@ -226,6 +242,13 @@ pub fn fuzzy_images(catalog: &[CatalogEntry], model_id: &str) -> Option<bool> {
 /// 模糊匹配推理能力
 pub fn fuzzy_reasoning(catalog: &[CatalogEntry], model_id: &str) -> Option<bool> {
     find_entry(catalog, model_id).map(|entry| entry.reasoning)
+}
+
+/// 模糊匹配输出模态（`image` 表示该模型能生图，而不是只能读图）
+pub fn fuzzy_output_modalities(catalog: &[CatalogEntry], model_id: &str) -> Option<Vec<String>> {
+    find_entry(catalog, model_id)
+        .map(|entry| entry.output_modalities.clone())
+        .filter(|modalities| !modalities.is_empty())
 }
 
 /* ---------- 每日拉取 ---------- */
@@ -333,6 +356,9 @@ pub struct ModelMetadata {
     pub output_length: Option<u64>,
     pub images: Option<bool>,
     pub reasoning: Option<bool>,
+    /// 输出模态；含 `image` 表示能生图（用于自动判定模型级 `api`）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_modalities: Option<Vec<String>>,
 }
 
 /// 按模型 id 批量查询 OpenRouter 目录（拉取模型列表后自动补全元数据用）。
@@ -364,6 +390,7 @@ pub async fn lookup_model_metadata(
                 output_length: fuzzy_output(entries, &id),
                 images: fuzzy_images(entries, &id),
                 reasoning: fuzzy_reasoning(entries, &id),
+                output_modalities: fuzzy_output_modalities(entries, &id),
             };
             (id, metadata)
         })
@@ -381,6 +408,7 @@ mod tests {
             context_length: ctx,
             output_length: out,
             input_modalities: vec![],
+            output_modalities: vec![],
             reasoning: false,
             display_name: String::new(),
             created_at: Some(created.to_string()),
@@ -510,5 +538,38 @@ mod tests {
         catalog[0].input_modalities = vec!["text".into(), "image".into()];
         assert_eq!(fuzzy_images(&catalog, "vision-model"), Some(true));
         assert_eq!(fuzzy_images(&catalog, "text-only"), None);
+    }
+
+    /// 生图模型识别靠 output_modalities：输入带 image 只是「能看图」
+    #[test]
+    fn output_modalities_distinguish_generators_from_viewers() {
+        let mut catalog = vec![
+            entry("vision-model", 200_000, 8_192, "2026-08-01T00:00:00Z"),
+            entry("image-model", 32_768, 32_768, "2026-08-02T00:00:00Z"),
+        ];
+        catalog[0].input_modalities = vec!["text".into(), "image".into()];
+        catalog[0].output_modalities = vec!["text".into()];
+        catalog[1].input_modalities = vec!["text".into()];
+        catalog[1].output_modalities = vec!["image".into()];
+        assert_eq!(fuzzy_output_modalities(&catalog, "vision-model"), Some(vec!["text".to_string()]));
+        assert_eq!(fuzzy_output_modalities(&catalog, "image-model"), Some(vec!["image".to_string()]));
+        // 旧缓存没有该字段 → None（调用方回落「不自动判定」）
+        assert_eq!(fuzzy_output_modalities(&catalog, "no-such-model"), None);
+    }
+
+    #[test]
+    fn parse_reads_output_modalities() {
+        let payload: Value = serde_json::json!({
+            "data": [{
+                "id": "google/gemini-2.5-flash-image",
+                "context_length": 32_768,
+                "architecture": {
+                    "input_modalities": ["text", "image"],
+                    "output_modalities": ["image"]
+                }
+            }]
+        });
+        let catalog = parse_catalog(&payload, 1).unwrap();
+        assert_eq!(catalog.models[0].output_modalities, vec!["image"]);
     }
 }

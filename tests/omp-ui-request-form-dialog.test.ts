@@ -92,7 +92,7 @@ describe('UiRequestDialog form 分支', () => {
     bCard?.click()
     await flushPromises()
 
-    const buttons = [...document.querySelectorAll<HTMLButtonElement>('.el-button')]
+    const buttons = [...document.querySelectorAll<HTMLButtonElement>('.my-button')]
     const submit = buttons.find((button) => (button.textContent ?? '').includes('确认'))
     submit?.click()
     await flushPromises()
@@ -118,7 +118,7 @@ describe('UiRequestDialog form 分支', () => {
     const wrapper = mountDialog({ state, respondUi })
     await flushPromises()
 
-    const submit = [...document.querySelectorAll<HTMLButtonElement>('.el-button')].find((button) =>
+    const submit = [...document.querySelectorAll<HTMLButtonElement>('.my-button')].find((button) =>
       (button.textContent ?? '').includes('确认'),
     )
     expect(submit?.disabled, '必填文本为空时禁用').toBe(true)
@@ -134,7 +134,7 @@ describe('UiRequestDialog form 分支', () => {
     const wrapper = mountDialog({ state, respondUi })
     await flushPromises()
 
-    const cancel = [...document.querySelectorAll<HTMLButtonElement>('.el-button')].find((button) =>
+    const cancel = [...document.querySelectorAll<HTMLButtonElement>('.my-button')].find((button) =>
       (button.textContent ?? '').includes('取消'),
     )
     cancel?.click()
@@ -158,7 +158,7 @@ describe('UiRequestDialog form 分支', () => {
 
     /** 点确认并返回刚发出去的 data；respondUi 第二个参数的形状由被测组件决定 */
     async function submit(): Promise<Record<string, unknown>> {
-      const button = [...document.querySelectorAll<HTMLButtonElement>('.el-button')].find(
+      const button = [...document.querySelectorAll<HTMLButtonElement>('.my-button')].find(
         (item) => (item.textContent ?? '').includes('确认'),
       )
       button?.click()

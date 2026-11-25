@@ -13,7 +13,9 @@ import {
   filterDeclaredModels,
   filterDisabledModels,
   filterDisabledSelectors,
+  isChatModelApi,
   isZcodePlanChannel,
+  mergeDeclaredMissing,
   mergeModelIds,
   mergePresetModels,
   presetModelToCustom,
@@ -179,6 +181,39 @@ describe('禁用供应商后各选择界面查不到它', () => {
 
   it('禁用名单里有空白项时按空处理，不误伤任何供应商', () => {
     expect(filterDisabledSelectors(['a/b', 'c/d'], ['  '])).toEqual(['a/b', 'c/d'])
+  })
+})
+
+describe('非对话模型不进会话选择器', () => {
+  it('isChatModelApi：空值 / 对话协议为真，生图 / 语音 / 向量 / 重排为假', () => {
+    expect(isChatModelApi(undefined)).toBe(true)
+    expect(isChatModelApi('')).toBe(true)
+    expect(isChatModelApi('openai-completions')).toBe(true)
+    expect(isChatModelApi('openrouter-images')).toBe(false)
+    expect(isChatModelApi('openai-images')).toBe(false)
+    expect(isChatModelApi('openai-speech')).toBe(false)
+    expect(isChatModelApi('openai-transcriptions')).toBe(false)
+    expect(isChatModelApi('openai-embeddings')).toBe(false)
+    expect(isChatModelApi('openrouter-rerank')).toBe(false)
+  })
+
+  it('mergeDeclaredMissing 跳过声明了非对话协议的模型（生图模型不该出现在输入栏）', () => {
+    const providers = [
+      {
+        id: 'or',
+        alias: 'or',
+        models: [
+          { id: 'gemini-2.5-flash', alias: 'flash' },
+          { id: 'gemini-2.5-flash-image', alias: 'nano-banana', api: 'openrouter-images' },
+        ],
+      },
+    ]
+    const merged = mergeDeclaredMissing([], providers, (seed) => ({
+      id: seed.id,
+      provider: seed.provider,
+      name: seed.name,
+    }))
+    expect(merged.map((model) => model.id)).toEqual(['gemini-2.5-flash'])
   })
 })
 

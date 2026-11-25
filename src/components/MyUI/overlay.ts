@@ -237,6 +237,10 @@ export function toast(message: string, options: ToastOptions = {}) {
 /** 通知（notification）：透传 ElNotification，统一 myui-notification 观感 class。 */
 export function notify(options: NotifyOptions) {
   return ElNotification({
+    // 右上角通知默认 5s 自动关闭：库默认 4.5s，且显式 duration:0 的调用会
+    // 永久留在屏幕上（用户反馈「部分提醒不会自己消失」）。需要常驻的更新类
+    // 通知走 version.ts 的左下角卡片，不经过这里。
+    duration: options.duration ?? 5000,
     ...options,
     customClass: 'myui-notification',
   } as Parameters<typeof ElNotification>[0])

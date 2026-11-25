@@ -51,13 +51,13 @@ async function typeKeyword(text: string): Promise<void> {
   input!.dispatchEvent(new Event('input'))
 }
 
-/** 类型下拉：点开 EP select 的 wrapper，再点浮层里的同名选项 */
+/** 类型下拉：点开 MySelect 的 trigger，再点浮层里的同名选项 */
 async function pickKind(label: string): Promise<void> {
-  const wrapper = document.body.querySelector<HTMLElement>('.recycle-kind .el-select__wrapper')
+  const wrapper = document.body.querySelector<HTMLElement>('.recycle-kind .my-select__trigger')
   expect(wrapper, '未找到类型下拉').toBeTruthy()
   wrapper!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
   await flushPromises()
-  const option = [...document.body.querySelectorAll<HTMLElement>('.el-select-dropdown__item')].find(
+  const option = [...document.body.querySelectorAll<HTMLElement>('.my-select-dropdown__item')].find(
     (node) => node.textContent?.trim() === label,
   )
   expect(option, `未找到选项「${label}」`).toBeTruthy()

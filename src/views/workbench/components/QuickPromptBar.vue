@@ -559,7 +559,7 @@ function openAdd(): void {
   gap: $space-3;
 }
 
-.qp-add-body :deep(.el-textarea__inner) {
+.qp-add-body :deep(textarea.my-textarea) {
   font-family: inherit;
   font-size: $fs-sm;
   line-height: 1.6;

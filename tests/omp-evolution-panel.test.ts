@@ -211,7 +211,7 @@ describe('自进化面板', () => {
     const wrapper = mountPanel()
     await flushPromises()
 
-    await wrapper.get('.el-switch').trigger('click')
+    await wrapper.get('.my-toggle__track').trigger('click')
     await flushPromises()
 
     expect(evolutionSetEnabled).toHaveBeenCalledWith(true)
@@ -301,7 +301,7 @@ describe('自进化面板', () => {
   it('关闭开关时调用启停命令', async () => {
     const wrapper = mountPanel()
     await flushPromises()
-    const toggle = wrapper.get('.el-switch')
+    const toggle = wrapper.get('.my-toggle__track')
     await toggle.trigger('click')
     await flushPromises()
 

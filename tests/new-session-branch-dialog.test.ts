@@ -66,7 +66,7 @@ describe('NewSessionBranchDialog', () => {
 
     expect(mocks.gitStatus).toHaveBeenCalledWith('F:/demo')
     expect(mocks.gitBranches).toHaveBeenCalledWith('F:/demo')
-    const dlg = document.querySelector('.el-dialog')
+    const dlg = document.querySelector('.my-dialog')
     expect(dlg?.textContent).toContain('main')
     expect(dlg?.textContent).toContain('feature/x')
   })
@@ -99,7 +99,7 @@ describe('NewSessionBranchDialog', () => {
     await flushPromises()
 
     // 确认按钮在 MyDialog footer（confirm-text 文案即键名译文）
-    const buttons = document.querySelectorAll('.el-dialog__footer button')
+    const buttons = document.querySelectorAll('.my-dialog__footer button')
     const confirmBtn = buttons[buttons.length - 1] as HTMLButtonElement
     confirmBtn.click()
     await flushPromises()
@@ -124,7 +124,7 @@ describe('NewSessionBranchDialog', () => {
     expect(radios[0]!.checked).toBe(false)
     expect(radios[1]!.checked, '默认选中第一个非当前分支').toBe(true)
 
-    const confirmButton = [...document.querySelectorAll<HTMLButtonElement>('.el-dialog__footer button')].at(-1)!
+    const confirmButton = [...document.querySelectorAll<HTMLButtonElement>('.my-dialog__footer button')].at(-1)!
     confirmButton.click()
     await flushPromises()
     expect(wrapper.emitted('picked')?.[0]?.[0]).toEqual({ checkoutBranch: 'feature/x' })
@@ -138,7 +138,7 @@ describe('NewSessionBranchDialog', () => {
     mountDialog()
     await flushPromises()
 
-    const confirmBtn = [...document.querySelectorAll<HTMLButtonElement>('.el-dialog__footer button')].at(-1)!
+    const confirmBtn = [...document.querySelectorAll<HTMLButtonElement>('.my-dialog__footer button')].at(-1)!
     expect(confirmBtn.disabled, '唯一分支不可选且没填新名').toBe(true)
   })
 })

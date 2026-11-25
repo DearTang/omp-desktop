@@ -1527,8 +1527,9 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
       // 预览模式不联网：返回一组模拟模型 id，便于看「拉取模型」交互
       return {
         ok: true,
-        message: '预览：3 个模型',
-        models: ['preview-chat', 'preview-reasoner', 'preview-vision'],
+        message: '预览：4 个模型（含 1 个生图）',
+        models: ['preview-chat', 'preview-reasoner', 'preview-vision', 'preview-image'],
+        imageModels: ['preview-image'],
       } as T
     case 'lookup_model_metadata': {
       // 预览模式不联网：给出部分命中 + 一条未命中，便于看「已识别 n/m」两种态

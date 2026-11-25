@@ -456,8 +456,12 @@ describe('模型管理面板 · 卡片图标区', () => {
 
     // 对话框 Teleport 到 body，从 document 取标题；
     // 第二张卡片的供应商是「智谱」——打开的必须是它，不是当前选中的第一家
-    const dialogs = [...document.body.querySelectorAll<HTMLElement>('.el-dialog')]
-    const dialog = dialogs[dialogs.length - 1]!
+    // MyDialog 关闭后内容仍挂载（destroyOnClose=false）：必须只取打开态的那份，
+    // 否则会读到先前用例残留的弹窗（DOM 顺序上排在后面）。
+    const dialogs = [...document.body.querySelectorAll<HTMLElement>('.my-dialog')].filter(
+      (node) => node.getAttribute('data-state') === 'open',
+    )
+    const dialog = dialogs.at(-1)!
     expect(dialog.textContent).toContain(i18n.global.t('omp.quotaDialogTitle', { name: '智谱' }))
   })
 

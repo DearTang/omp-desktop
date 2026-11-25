@@ -7,6 +7,8 @@
  * 归类成一句可执行的话，未命中的原样透传（不猜、不改写未知错误）。
  */
 
+import { logWarn } from '../logger'
+
 /** 归类结果：`key` 为 i18n 词条，`params` 供 {…} 插值，null 表示未识别 */
 interface ErrorHint {
   key: string
@@ -69,5 +71,9 @@ export function explainError(detail: string, status: number): ErrorHint | null {
   if (CREDENTIAL_RE.test(text)) return { key: 'omp.errCredential', params: {} }
   if (CONTEXT_RE.test(text)) return { key: 'omp.errContextOverflow', params: {} }
   if (OVERLOADED_RE.test(text) || status >= 500) return { key: 'omp.errServiceUnavailable', params: {} }
+  // 未命中任何已知句式：上游（provider / 中转）换报文措辞时这里会静默透传，
+  // 记一条样本供下次补规则（不猜、不改写未知错误）。warn 档：默认落盘，
+  // 用户回传日志即可定位，无需先指导其开 Debug。
+  logWarn('error-explain', '失败报文未命中已知句式', { status, text: text.slice(0, 200) })
   return null
 }

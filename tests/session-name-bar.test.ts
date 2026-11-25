@@ -183,11 +183,16 @@ describe('信息栏展开态与详情面板（TranscriptPane 侧）', () => {
 describe('接线与词条', () => {
   it('名称框挂在工作台顶栏（项目栏）居中，只欢迎态之外渲染', () => {
     const page = read('src/views/workbench/index.vue')
-    // 顶栏模板：项目统计按钮之后，两个 project-flex 之间夹着名称框（居中）
+    // 顶栏模板：两个 project-flex 之间夹着名称框（居中）
     const at = page.indexOf('<SessionNameBar')
     expect(at).toBeGreaterThan(0)
     const around = page.slice(Math.max(0, at - 900), at + 900)
-    expect(around).toContain('@click="statsOpen = true"')
+    // 统计入口是纯图标按钮（原位置让给新建任务的位置，文字标签已删）
+    expect(page).toContain('@click="statsOpen = true"')
+    expect(page).toContain(':aria-label="t(\'omp.sessionStatsTitle\')"')
+    const statsAt = page.indexOf('@click="statsOpen = true"')
+    const statsBlock = page.slice(statsAt, page.indexOf('</button>', statsAt))
+    expect(statsBlock).not.toContain('<span>')
     // 前后各一个弹性占位：两个等分 spacer 把名称框顶到顶栏中线
     expect(around.match(/<span class="project-flex" \/>/g)?.length).toBe(2)
     // 只在会话态渲染（欢迎态没有会话可命名）

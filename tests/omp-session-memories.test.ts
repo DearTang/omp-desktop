@@ -46,6 +46,13 @@ vi.mock('@/components/MyUI', async (importOriginal) => {
 })
 
 setupMyUII18n(i18n)
+// 顺序约束：必须先卸载组件、再清空 body（afterEach 逆序执行，后注册的先跑），
+// 所以清空钩子要注册在 enableAutoUnmount 之前。myui v1.47.x 的弹层基于 Reka Portal，
+// 传送内容以 Fragment 直接落在 body；先清空再卸载会让 Vue 的 removeFragment 拿到
+// 已脱离 DOM 的锚点而抛错（Cannot read properties of null (reading 'nextSibling')）。
+afterEach(() => {
+  document.body.innerHTML = ''
+})
 enableAutoUnmount(afterEach)
 
 const PROJECT = 'F:\\work\\demo'
@@ -59,10 +66,6 @@ beforeEach(() => {
   resetSessionMemoriesForTest()
   overlayMocks.confirmDialog.mockReset()
   overlayMocks.toast.mockReset()
-})
-
-afterEach(() => {
-  document.body.innerHTML = ''
 })
 
 /* ---------- 记忆条目 CRUD ---------- */
@@ -468,7 +471,7 @@ function bodyButton(label: string): HTMLButtonElement | undefined {
 }
 
 function bodyCheckbox(index: number): HTMLElement | undefined {
-  return document.body.querySelectorAll<HTMLElement>('.el-checkbox')[index]
+  return document.body.querySelectorAll<HTMLElement>('.my-checkbox')[index]
 }
 
 describe('会话规则面板', () => {
@@ -675,7 +678,8 @@ describe('会话规则面板（欢迎页草稿态）', () => {
     expect(claimPendingSessionMemories('new-1').memories).toEqual([a!.id])
     // 领取后回到未选状态：面板的勾选框随预选位清空而取消
     await flushPromises()
-    const boxes = document.body.querySelectorAll<HTMLElement>('.rule-row .el-checkbox')
-    expect(boxes[0].classList.contains('is-checked')).toBe(false)
+    // 面板用的是自绘 MyCheckbox：选中态走 aria-checked（无 .is-checked 类）
+    const boxes = document.body.querySelectorAll<HTMLElement>('.rule-row .my-checkbox')
+    expect(boxes[0]?.getAttribute('aria-checked')).toBe('false')
   })
 })

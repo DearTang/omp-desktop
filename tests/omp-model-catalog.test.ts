@@ -112,6 +112,20 @@ describe('catalogToModelInfos：目录条目 → 选择器清单', () => {
     expect(infos[1].input).toEqual([])
   })
 
+  it('只保留对话模型：生图 / 语音 / 搜索条目不进选择器', async () => {
+    const { catalogToModelInfos } = await import('@/services/omp/model-catalog')
+    const infos = catalogToModelInfos([
+      { ...model('chat-model'), kind: 'chat' },
+      { ...model('image-model'), kind: 'image' },
+      { ...model('tts-model'), kind: 'tts' },
+      { ...model('search-model'), kind: 'search' },
+      // 老版本 omp 不带 kind：按对话模型处理
+      model('legacy-model'),
+    ])
+
+    expect(infos.map((info) => info.id)).toEqual(['chat-model', 'legacy-model'])
+  })
+
   it('thinking 两种通道形态都归一：CLI 裸数组与 RPC 对象', async () => {
     const { catalogToModelInfos } = await import('@/services/omp/model-catalog')
     const [cli, rpc] = catalogToModelInfos([

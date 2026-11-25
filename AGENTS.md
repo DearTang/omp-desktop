@@ -64,11 +64,26 @@
 （✨新增 / 🛠️优化 / 🐛修复 / 🔒安全）。纯讨论 / 无代码变更不追加。
 打包流程见 `docs/packing.md`；`/omp-pack` 可触发。
 
+## 界面改动的验收（改前端前先读）
+
+改 `src/views` / `src/components` / `src/layouts` / `src/styles` 后，先在**浏览器预览**里看：
+`pnpm dev:wb`（工作台）或 `pnpm dev`（组件演示页），真实组件跑 `src/api/omp/mock.ts` 的假数据，
+启动约 2s、改完 HMR 约 0.3s。**不得用打测试包代替看界面**——打包只证明「装得上」。
+
+只有改 `src-tauri`、`@tauri-apps/*` 调用、PTY、文件读写、安装器/托盘/自启动配置时，
+才升级到 `pnpm tauri dev` 或 `pnpm tauri:build:test`。完整选档规则见
+`docs/13-ui-iteration-workflow.md`。
+
 ## 导航
 
 - 排查「应用为什么占这么多内存」→ `scripts/perf-tree.ps1`（进程树按子树汇总；
   分类口径与单测在 `src-tauri/src/perf.rs`）。
+- 界面弹「内存不足」、窗口白屏 → WebView2 renderer 被 Chromium 判 OOM 杀了：
+  取证看 `%LOCALAPPDATA%/com.argustang.ompdesktop/EBWebView/Crashpad/reports/*.dmp`
+  （定案字样 `v8_oom.cc:49 V8 javascript OOM` + `v8-oom-memory-allocator-size`；
+  转储是二进制，用 `strings` 扫关键词即可）。
 - 目录结构 / API 层 / 页面骨架 / 组件规范 → `docs/README.md` 索引。
+- 改界面怎么快速看效果 → `docs/13-ui-iteration-workflow.md`（三档：浏览器预览 / tauri dev / 测试包）。
 
 ## 通知与弹窗规范（新增提示前先对照）
 

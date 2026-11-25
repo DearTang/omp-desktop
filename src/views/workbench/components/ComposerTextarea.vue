@@ -51,31 +51,20 @@ defineExpose({
 </template>
 
 <!--
-  非 scoped：composer-textarea 这个 class 经 ComposerTextarea → MyTextArea 两层
-  inheritAttrs:false 的 v-bind="$attrs" 透传，最终落在 myui 渲染的
-  div.el-textarea 上。实测该元素上只有 class、没有任何 data-v-* scope 属性
-  （父组件的 scope id 到不了包内组件的根元素），所以下面那个 scoped 块里凡是
-  以 .composer-textarea 作祖先的选择器都匹配不上、从未生效过。新规则一律写在这里。
+  v1.47.7 起 MyTextArea 把消费方 class 落在**最外层字段容器**（MyFieldShell 的 .my-field），
+  内层原生控件是 .my-textarea。EP 时代的 div.el-textarea / .el-textarea__inner 已不存在，
+  那些规则从未生效过（自绘改写后一直失效）。
+  非 scoped：class 经 ComposerTextarea → MyTextArea 两层透传，元素上没有父组件的 data-v。
 -->
 <style lang="scss">
 /* 输入框底高：会话态与新建任务欢迎态共用 --composer-min-height，
    超出后仍按 autosize 继续长高（minRows 只决定初始下限，行内 min-height 才是真底）。
    必须 !important：autosize 会把按行数算出的高度写进行内 min-height，
-   行内样式压过样式表，不用 !important 兜不住。
-   放在这一处而不是两处宿主各写一份：两条同特异度的规则只能靠打包顺序决胜负，
-   改一处忘一处就会两边不一样。 */
-.composer-textarea .el-textarea__inner {
+   行内样式压过样式表，不用 !important 兜不住。 */
+.composer-textarea textarea.my-textarea {
   min-height: var(--composer-min-height) !important;
-}
-</style>
-
-<style scoped lang="scss">
-.composer-textarea {
-  width: 100%;
-}
-
-.composer-textarea :deep(.el-textarea__inner) {
   padding: 0;
+  border: 0;
   border-radius: $radius-sm;
   background: transparent;
   color: var(--text-primary);
@@ -83,14 +72,25 @@ defineExpose({
   font-size: $fs-sm;
   line-height: 1.6;
   resize: none;
+  /* 清掉 myui 自带的 1px 内描边（静态灰框 / 聚焦 accent 框）：
+     输入区只保留外层卡片那一条边框，否则聚焦时灰+青+外框三层线并存。
+     hover/focus 必须各写一条——库内规则带 [data-v] + 伪类，特异性高于本行。 */
+  box-shadow: none;
 }
 
-.composer-textarea :deep(.el-textarea__inner::placeholder) {
+.composer-textarea textarea.my-textarea:hover,
+.composer-textarea textarea.my-textarea:focus {
+  box-shadow: none;
+}
+
+.composer-textarea textarea.my-textarea::placeholder {
   color: var(--text-tertiary);
 }
+</style>
 
-.composer-textarea :deep(.el-textarea__inner:focus-visible) {
-  outline: 2px solid var(--accent);
-  outline-offset: 3px;
+<style scoped lang="scss">
+/* class 落 .my-field 根，宽度规则用 :deep 穿透到组件内部 */
+.composer-textarea {
+  width: 100%;
 }
 </style>

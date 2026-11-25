@@ -6,6 +6,9 @@
  */
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+// 发送图标沿用旧版 EP 纸飞机：myui v1.48 把 Promotion 换成了 lucide 喇叭，
+// 与「发出去」的语义对不上，这里直接引用 EP 原形状（与侧栏 EpFold 同一做法）。
+import { Promotion as EpPromotion } from '@element-plus/icons-vue'
 import { useLocale } from '@/composables/useLocale'
 import { MyButton, MyDialog, MyDropdown, MyIcon, MyPopover, MySelect, MyTooltip, confirmDialog, notify, toast, isImeKeyEvent } from '@/components/MyUI'
 import type { MyDropdownItem, SelectOption } from '@/components/MyUI'
@@ -536,7 +539,7 @@ watch(
         title: t('omp.agentNotifyTitle'),
         message: `${agent.label} · ${t(AGENT_STATE_LABEL_KEYS[agent.state])}`,
         type: agent.state === 'success' ? 'success' : 'warning',
-        duration: 6000,
+        duration: 5000,
       })
     }
 
@@ -3528,8 +3531,8 @@ onBeforeUnmount(() => {
               @click="sendWelcomeMessage()"
             >
               <span class="send-btn-label">{{ t('omp.send') }}</span>
-              <!-- 与会话输入栏同一个图标：ArrowUp 是无杆折角，读起来像尖括号 -->
-              <MyIcon name="Promotion" class="send-btn-icon" />
+              <!-- 与会话输入栏同一个图标（EP 纸飞机，myui 同名图标已变喇叭） -->
+              <MyIcon :icon="EpPromotion" class="send-btn-icon" />
             </MyButton>
           </div>
         </div>
@@ -4108,7 +4111,8 @@ onBeforeUnmount(() => {
 
   &:focus-within {
     border-color: var(--accent);
-    box-shadow: var(--glass-highlight), 0 10px 28px oklch(0.03 0 0 / 0.5), var(--glow-accent);
+    /* 不加 --glow-accent：输入卡聚焦只保留一条边框色变化，
+       背景光晕会把卡内玻璃层次糊成一片（用户明确要求取消）。 */
   }
 }
 

@@ -1596,7 +1596,6 @@ async function runScan(
         title: t('omp.securityQuarantinedTitle'),
         message: t('omp.securityQuarantinedBody', { skills: outcome.quarantined.join('、') }),
         type: 'warning',
-        duration: 0,
       })
     } else if (background) {
       // 后台静默：成功/低风险不打 toast，结果落在安全 tab 的徽标上

@@ -90,6 +90,13 @@ vi.mock('@/components/MyUI', async (importOriginal) => {
 })
 
 setupMyUII18n(i18n)
+// 顺序约束：必须先卸载组件、再清空 body（afterEach 逆序执行，后注册的先跑），
+// 所以清空钩子要注册在 enableAutoUnmount 之前。myui v1.47.x 的弹层基于 Reka Portal，
+// 传送内容以 Fragment 直接落在 body；先清空再卸载会让 Vue 的 removeFragment 拿到
+// 已脱离 DOM 的锚点而抛错（Cannot read properties of null (reading 'nextSibling')）。
+afterEach(() => {
+  document.body.innerHTML = ''
+})
 enableAutoUnmount(afterEach)
 
 const EMPTY_CATALOG: SkillCatalogUserPatch = { hidden: [], modified: {}, custom: [] }
@@ -163,10 +170,6 @@ beforeEach(() => {
   commandMocks.setPluginEnabled.mockResolvedValue({ ok: true })
   commandMocks.installPlugin.mockResolvedValue({ ok: true, command: '', output: '', exitCode: 0, error: '' })
   commandMocks.upgradePlugins.mockResolvedValue({ ok: true, command: '', output: '', exitCode: 0, error: '' })
-})
-
-afterEach(() => {
-  document.body.innerHTML = ''
 })
 
 it('插件命令失败时展示真实原因，而不是「命令退出码 N」这类壳信息', async () => {

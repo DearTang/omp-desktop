@@ -12,6 +12,41 @@
  */
 import type { OmpCustomModel, OmpCustomProvider } from '@/api/omp/types'
 
+/**
+ * 模型级 `api` 可选值 = 模型管理里的「输出类型」下拉。
+ *
+ * provider 级 `api` 只能是对话协议（omp schema 枚举），生图 / 语音 / 向量 / 重排
+ * 只能逐模型覆盖：omp 按这个值把目录条目标成 image / tts / stt / embedding / rerank。
+ * 空串 = 跟随供应商（对话模型）。
+ *
+ * 不含视频：omp 19.0.1 有 `openrouter-video` 协议但没有 generate_video 工具，
+ * 桌面端也没有视频结果渲染，加进下拉只会产出一个永远用不上的条目。
+ */
+export const OMP_MODEL_OUTPUT_APIS = [
+  '',
+  'openai-images',
+  'openrouter-images',
+  'openai-speech',
+  'openai-transcriptions',
+  'openai-embeddings',
+  'openrouter-rerank',
+] as const
+
+/** 非对话模型级协议：这些模型不能进会话模型选择器 */
+const NON_CHAT_MODEL_APIS: ReadonlySet<string> = new Set(OMP_MODEL_OUTPUT_APIS.filter(Boolean))
+
+/**
+ * 该模型级协议是否仍属对话模型。
+ *
+ * 会话选择器只认对话模型：生图 / 语音模型混进选择器后会被当成对话模型发请求，
+ * 上游直接 400。目录快照按 `kind` 过滤，声明清单（models.yml）没有 kind，只能按
+ * 模型级 `api` 判定——两条通道口径必须一致。
+ */
+export function isChatModelApi(api?: string | null): boolean {
+  const value = api?.trim()
+  return !value || !NON_CHAT_MODEL_APIS.has(value)
+}
+
 /** 预置模型的简写形态（缺失字段按默认值补齐） */
 export interface OmpPresetModel {
   id: string
@@ -395,7 +430,7 @@ export function mergeDeclaredMissing<T extends { provider?: string; id: string }
   providers: ReadonlyArray<{
     id: string
     alias?: string
-    models: ReadonlyArray<{ id: string; alias?: string; name?: string }>
+    models: ReadonlyArray<{ id: string; alias?: string; name?: string; api?: string | null }>
   }>,
   /** 缺失模型的构造器：调用方按自己的条目形状补齐其余字段（如 OmpModelInfo 的能力字段） */
   create: (seed: { id: string; provider: string; name: string }) => T,
@@ -406,6 +441,8 @@ export function mergeDeclaredMissing<T extends { provider?: string; id: string }
     for (const model of provider.models) {
       const id = model.id.trim()
       if (!id) continue
+      // 非对话模型（生图 / 语音 / 向量）不进选择器：补进来就成了「能选、但一发就 400」的项
+      if (!isChatModelApi(model.api)) continue
       const selector = `${provider.id}/${id}`
       if (reported.has(selector)) continue
       missing.push(create({ id, provider: provider.id, name: model.alias?.trim() || model.name?.trim() || id }))

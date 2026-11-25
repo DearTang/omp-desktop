@@ -407,6 +407,13 @@ export interface OmpCustomModel {
   /** 输入模态：text / image */
   input: string[]
   supportsTools: boolean
+  /**
+   * 模型级线协议覆盖（`models[].api`）。
+   *
+   * provider 级 `api` 只能是对话协议；生图 / 语音 / 向量模型靠这个字段把单条模型
+   * 改成非对话协议（如 `openrouter-images`）。空 = 跟随供应商。
+   */
+  api?: string
 }
 
 /** 自定义供应商（omp models.yml providers.<id>） */
@@ -438,6 +445,11 @@ export interface ProviderModelsResult {
   message: string
   /** 去重排序后的模型 id 清单 */
   models: string[]
+  /**
+   * 其中属于生图端点的模型 id（OpenRouter 的 `/images/models` 补充而来）。
+   * 这些模型不在 `/models` 里，导入时直接按生图协议落 `api`。
+   */
+  imageModels?: string[]
 }
 
 /** models.yml 读取结果（Rust read_models_config） */
@@ -497,6 +509,14 @@ export interface LogTail {
 /** omp models --json 单条模型元数据（上下文长度/类型/最大输出的自动来源） */
 export interface OmpCatalogModel {
   provider: string
+  /**
+   * 目录类型：`chat` / `image` / `tts` / `stt` / `embedding` / `rerank` / `search` / `tiny` …
+   *
+   * 由模型级 `api` 决定（`openrouter-images` → image）。**会话选择器只认 chat**：
+   * 生图 / 语音模型混进模型选择器会被当成对话模型发请求。
+   * 老版本 omp 不带该字段，Rust 侧已兜底为 `chat`。
+   */
+  kind?: string
   id: string
   selector: string
   name: string
@@ -523,6 +543,8 @@ export interface ModelMetadataEntry {
   outputLength?: number
   images?: boolean
   reasoning?: boolean
+  /** 输出模态；含 `image` 表示能生图（不是「能看图」） */
+  outputModalities?: string[]
 }
 
 /** lookup_model_metadata 结果：fetched=false 表示目录尚未就绪（按默认值处理即可） */

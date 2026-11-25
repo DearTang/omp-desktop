@@ -121,6 +121,18 @@ beforeEach(() => {
   resetRunLogForTest()
 })
 
+/**
+ * 取**最后打开**的 MyDialog。
+ * MyDialog 默认 destroyOnClose=false（关闭后内容仍挂载），且前序用例可能留下仍标
+ * data-state="open" 的弹窗，所以按 DOM 顺序取最后一个——最新打开的那份总在后面。
+ */
+function openDialog(): HTMLElement | null {
+  const all = [...document.querySelectorAll<HTMLElement>('.my-dialog')].filter(
+    (node) => node.getAttribute('data-state') === 'open',
+  )
+  return all.at(-1) ?? null
+}
+
 describe('buildTagGroups：标签 → 项目两级分组', () => {
   interface Group {
     cwd: string
@@ -274,7 +286,7 @@ describe('侧栏：按标签视图与标签行', () => {
     wrapper.unmount()
   })
 
-  it('项目视图分组头下渲染标签行，组头铅笔打开标签弹窗', async () => {
+  it('项目视图分组头下渲染标签行，且不再有独立的标签编辑入口', async () => {
     seedTasks([{ id: 'a', title: '会话 A', cwd: 'F:\\projA', modified: 300 }])
     const wrapper = await mountSidebar()
     const projectsStore = useOmpProjectsStore()
@@ -291,49 +303,16 @@ describe('侧栏：按标签视图与标签行', () => {
     const row = wrapper.find('.wb-group-tags')
     expect(row.exists()).toBe(true)
     expect(row.text()).toContain('工作')
-    // 编辑入口在组头里，与 + 号同排，不在标签行内
-    expect(row.find('.wb-group-tags-edit').exists()).toBe(false)
-    expect(wrapper.find('.wb-group-head .wb-group-tags-edit').exists()).toBe(true)
-
-    await wrapper.find('.wb-group-tags-edit').trigger('click')
-    await flushPromises()
-    // 弹窗按 v-if 挂载；标题走 i18n
-    const dialog = document.querySelector('.el-dialog')
-    expect(dialog?.textContent).toContain('项目标签')
-    wrapper.unmount()
-  })
-
-  it('标签弹窗载入项目已有标签，直接保存不丢标签', async () => {
-    seedTasks([{ id: 'a', title: '会话 A', cwd: 'F:\\projA', modified: 300 }])
-    const wrapper = await mountSidebar()
-    const projectsStore = useOmpProjectsStore()
-    projectsStore.setProjectTags('F:\\projA', ['个人项目', 'OMP'])
-    await flushPromises()
-
-    await wrapper.find('.wb-group-head .wb-group-tags-edit').trigger('click')
-    await flushPromises()
-
-    // 已选区必须带上项目原有标签：弹窗是 v-if 挂载，创建时 modelValue 已是 true，
-    // watcher 不加 immediate 就收不到那次变化，已选区恒为空、保存即覆盖原标签。
-    const selected = document.querySelector('.pt-section .pt-tags')
-    expect(selected?.textContent).toContain('个人项目')
-    expect(selected?.textContent).toContain('OMP')
-    // 已选的两个标签不应再出现在候选区
-    const candidates = [...document.querySelectorAll('.pt-candidate')].map((node) => node.textContent ?? '')
-    expect(candidates.join('|')).not.toContain('个人项目')
-
-    const saveButton = [...document.querySelectorAll('.el-dialog button')].find(
-      (node) => node.textContent?.trim() === '保存',
-    )
-    saveButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
-    await flushPromises()
-    expect(projectsStore.projectTagsOf('F:\\projA')).toEqual(['个人项目', 'OMP'])
+    // 组头只剩文件树 + 新建会话；标签编辑已并入「修改项目」弹窗（见 omp-project-edit-dialog.test.ts）
+    expect(wrapper.find('.wb-group-head .wb-group-tool').exists()).toBe(true)
+    expect(wrapper.find('.wb-group-head .wb-group-tags-edit').exists()).toBe(false)
+    expect(wrapper.find('.wb-group-head .wb-group-add').exists()).toBe(true)
     wrapper.unmount()
   })
 })
 
 describe('侧栏：标签视图的项目层与项目视图一致', () => {
-  it('项目子头带三档状态计数、标签编辑与新建会话入口（与项目视图组头同款）', async () => {
+  it('项目子头带三档状态计数、文件树与新建会话入口（与项目视图组头同款）', async () => {
     seedTasks([
       { id: 'a', title: '会话 A', cwd: 'F:\\projA', modified: 300 },
       { id: 'b', title: '会话 B', cwd: 'F:\\projB', modified: 200 },
@@ -351,14 +330,10 @@ describe('侧栏：标签视图的项目层与项目视图一致', () => {
     expect(head.find('.wb-group-state.is-running').text()).toContain('1')
     // 会话总数仍在行尾
     expect(head.find('.wb-group-count').text()).toBe('1')
-    // 标签编辑 + 新建会话入口都挂在子头上
-    expect(head.find('.wb-group-tags-edit').exists()).toBe(true)
+    // 文件树 + 新建会话入口都挂在子头上（标签编辑已并入「修改项目」弹窗）
+    expect(head.find('.wb-group-tool').exists()).toBe(true)
     expect(head.find('.wb-group-add').exists()).toBe(true)
-
-    // 铅笔打开的是同一个项目标签弹窗
-    await head.find('.wb-group-tags-edit').trigger('click')
-    await flushPromises()
-    expect(document.querySelector('.el-dialog')?.textContent).toContain('项目标签')
+    expect(head.find('.wb-group-tags-edit').exists()).toBe(false)
     wrapper.unmount()
   })
 
