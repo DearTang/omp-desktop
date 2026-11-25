@@ -128,9 +128,10 @@ describe('自绘标题栏契约（窗口键并入顶排）', () => {
   })
 
   it('浏览器运行时收回窗口键让位，类在 Web 入口打上', () => {
-    // 浏览器里 WindowControls 因 isTauriRuntime() 为假整组不渲染，那 158px 让位
-    // 变成纯空白挤在顶排最右：实测 375px 下项目栏可用宽度只剩 205px，
+    // 远程 Web 端（手机/浏览器）没有窗口系统：WindowControls 整组不渲染，
+    // 那 158px 让位变成纯空白挤在顶排最右——实测 375px 下项目栏可用宽度只剩 205px，
     // 项目名被压成一个图标，看着就是「样式错位」。
+    // 桌面产物在浏览器里预览（pnpm dev）是另一回事：三键照画、按浏览器等价行为接线。
     const tokens = read('src/styles/tokens.scss')
     const entry = read('src/mobile/main.ts')
 

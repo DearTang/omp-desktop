@@ -60,6 +60,9 @@ import { isLabelColor, labelColorVar, type LabelColor } from '@/services/omp/sid
 import { nextCopyName } from '@/services/omp/session-copy-names'
 import { pushOne, resolveProjectIdentity } from '@/services/omp/session-sync'
 import { isTauriRuntime , canInvokeCommands } from '@/api/omp/bridge'
+// 侧栏收起键沿用旧版 EP 折线箭头：myui v1.48.0 把 EP 标准名字形换成 lucide
+// （Fold 变成上下双折角），与「面板收起」的语义对不上，故这里直接引用 EP 原形状。
+import { Fold as EpFold } from '@element-plus/icons-vue'
 import { requestUsageRefresh } from '@/services/omp/usage-refresh'
 import { copySession, openInApp, pickFolder } from '@/api/omp/commands'
 import { forgetWorkspaceAliasSource, rekeyWorkspacePath } from '@/services/omp/workspace-aliases'
@@ -100,6 +103,13 @@ const projectsStore = useOmpProjectsStore()
 const { groupedTasks } = storeToRefs(tasksStore)
 
 const activeTaskId = computed(() => String(route.query.task ?? ''))
+
+/**
+ * 刷新要重新扫描会话列表：桌面走 Rust、远程 Web 走命令桥、`pnpm dev` 走 mock，
+ * 三者都有去处；只有「生产构建且没装命令桥」的 Web 产物点了才会报错。
+ * `canInvokeCommands()` 只覆盖前两者，浏览器预览的 mock 由 DEV 常量单独判。
+ */
+const canRefreshSessions = computed(() => canInvokeCommands() || import.meta.env.DEV)
 // 测试包带 -test 后缀（__APP_FLAVOR__）：两个应用界面相同，光靠 v1.30.0 分不出谁是谁
 const appVersion = __APP_FLAVOR__ ? `${__APP_VERSION__}-${__APP_FLAVOR__}` : __APP_VERSION__
 const showAutomations = false // ZCode 的自动化入口按需求不做
@@ -1763,7 +1773,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
           :aria-expanded="!globalStore.isCollapse"
           @click="settings.toggleSidebar()"
         >
-          <MyIcon name="Fold" />
+          <MyIcon :icon="EpFold" />
         </button>
       </MyTooltip>
     </div>
@@ -1800,14 +1810,15 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
           @update:model-value="onViewChange"
         />
       </div>
-      <!-- 定位当前会话：展开所属项目并滚动到那一行（多项目/长列表时快速找到当前会话） -->
-      <MyTooltip v-if="canInvokeCommands()" :content="t('omp.locateSession')" placement="bottom">
+      <!-- 定位当前会话：展开所属项目并滚动到那一行（多项目/长列表时快速找到当前会话）。
+           纯本地操作（展开分组 + 滚动），不碰命令层，任何运行时都可用 -->
+      <MyTooltip :content="t('omp.locateSession')" placement="bottom">
         <button type="button" class="wb-tool-btn" :aria-label="t('omp.locateSession')" @click="locateActiveSession">
           <MyIcon name="Aim" />
         </button>
       </MyTooltip>
       <!-- 手动刷新：与 60s 自动刷新同一条路径（强制重扫） -->
-      <MyTooltip v-if="canInvokeCommands()" :content="t('common.refresh')" placement="bottom">
+      <MyTooltip v-if="canRefreshSessions" :content="t('common.refresh')" placement="bottom">
         <button
           type="button"
           class="wb-tool-btn"

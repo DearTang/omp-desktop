@@ -37,8 +37,24 @@ defineOptions({ name: 'WindowControls' })
 
 const { t } = useLocale()
 
-/** 浏览器预览没有窗口可言，整组按钮不渲染（而不是渲染成点了没反应的死键） */
-const available = isTauriRuntime()
+/**
+ * 桌面 shell：三键接窗口命令。
+ *
+ * `pnpm dev` 浏览器预览也画三键：顶排右侧那 158px 让位不能空着，界面验收时
+ * 顶排布局要与桌面一致。浏览器里能做的事照做——最大化/还原 = Fullscreen API
+ * （图标随 fullscreenchange 翻态），关闭 = window.close()；最小化没有浏览器
+ * 等价物，置灰不可点（比三个死键更诚实，也不影响布局比对）。
+ * 生产构建的远程 Web 端既无窗口系统也没装命令桥，整组仍不渲染。
+ */
+const tauri = isTauriRuntime()
+/**
+ * 远程 Web 端（`src/mobile/main.ts` 在 createApp 前给 <html> 打的 `web-runtime`）
+ * 既没有窗口系统，也让 `--window-controls-width` 归零——即使 DEV 下跑它的预览
+ * 也不能画这组键，否则会直接压在顶排上。
+ */
+const webRuntime = typeof document !== 'undefined' && document.documentElement.classList.contains('web-runtime')
+const available = tauri || (import.meta.env.DEV && !webRuntime)
+const webPreview = !tauri && !webRuntime
 const maximized = shallowRef(false)
 let stopWatching: (() => void) | null = null
 
@@ -50,26 +66,54 @@ const labels = computed(() => ({
   close: t('omp.windowClose'),
 }))
 
+function onFullscreenChange(): void {
+  maximized.value = Boolean(document.fullscreenElement)
+}
+
 async function onToggleMaximize(): Promise<void> {
+  if (webPreview) {
+    if (document.fullscreenElement) await document.exitFullscreen()
+    else await document.documentElement.requestFullscreen()
+    return
+  }
   const next = await toggleMaximizeWindow()
   if (next !== null) maximized.value = next
 }
 
+function onMinimize(): void {
+  // 浏览器没有窗口可最小化：按钮已按 webPreview 置灰，这里只兜底不接线
+  if (webPreview) return
+  minimizeWindow()
+}
+
+function onClose(): void {
+  if (webPreview) {
+    window.close()
+    return
+  }
+  closeWindow()
+}
+
 onMounted(async () => {
   if (!available) return
+  if (webPreview) {
+    document.addEventListener('fullscreenchange', onFullscreenChange)
+    return
+  }
   stopWatching = await watchWindowMaximized((value) => {
     maximized.value = value
   })
 })
 
 onBeforeUnmount(() => {
+  if (webPreview) document.removeEventListener('fullscreenchange', onFullscreenChange)
   stopWatching?.()
   stopWatching = null
 })
 </script>
 
 <template>
-  <div v-if="available" class="win-controls">
+  <div v-if="available" class="win-controls" :class="{ 'is-web-preview': webPreview }">
     <!-- 与左侧工具区之间的分隔（纯装饰，宽度已计入 --window-controls-width） -->
     <span class="win-divider" aria-hidden="true" />
     <span class="win-divider" aria-hidden="true" />
@@ -77,9 +121,9 @@ onBeforeUnmount(() => {
     <MyWindowControls
       :maximized="maximized"
       :labels="labels"
-      @minimize="minimizeWindow"
+      @minimize="onMinimize"
       @toggle-maximize="onToggleMaximize"
-      @close="closeWindow"
+      @close="onClose"
     />
   </div>
 </template>
@@ -115,5 +159,11 @@ onBeforeUnmount(() => {
   height: 100%;
   /* 标题栏按钮跟系统一致用箭头，不是手型——这里不是网页链接 */
   cursor: default;
+}
+
+/* 浏览器预览：最小化没有等价行为，置灰并吸收点击，避免出现点了没反应的死键 */
+.win-controls.is-web-preview :deep(.my-window-controls__btn:first-child) {
+  opacity: 0.4;
+  pointer-events: none;
 }
 </style>
