@@ -362,6 +362,25 @@ html .my-popper {
     color: var(--accent) !important;
     font-weight: 600;
   }
+
+  /* myui 压缩产物里的禁用态丢了 `.is-disabled` 限定（见 myui-lib.css：
+     普通项也吃 text-disabled + not-allowed），表现为打开思考强度/模型等下拉后
+     所有选项鼠标都显示禁用图标、文字发灰（用户 2026-11-26 报）。
+     这里按类名恢复基线；hover / 选中态由上面的 !important 规则接管。 */
+  .my-select-dropdown__item:not(.is-disabled) {
+    cursor: pointer;
+  }
+
+  .my-select-dropdown__item:not(.is-disabled):not(.is-selected) {
+    color: var(--text-primary);
+    background: transparent;
+  }
+
+  .my-select-dropdown__item.is-disabled {
+    cursor: not-allowed;
+    color: var(--text-disabled);
+    background: transparent;
+  }
 }
 
 // 空状态/分组标题文字色

@@ -3326,21 +3326,22 @@ onBeforeUnmount(() => {
           />
 
           <!-- 与上方项目行同一套菜单：可切项目、可新建项目（只有「新建项目」才弹文件夹选择框）、可按分支开新会话 -->
-          <ProjectMenu
-            class="welcome-project-menu"
-            :options="projectOptions"
-            :current-path="currentProjectPath"
-            placement="top-start"
-            @select="switchProject"
-            @create="onCreateProject"
-            @branch="openBranchPick"
-          >
-            <button type="button" class="workspace-chip" :title="currentProjectTitle">
-              <MyIcon name="FolderOpened" />
-              <span class="workspace-chip-name">{{ currentProjectName }}</span>
-              <MyIcon name="ChevronDown" class="workspace-chip-arrow" />
-            </button>
-          </ProjectMenu>
+          <div class="welcome-project-row">
+            <ProjectMenu
+              :options="projectOptions"
+              :current-path="currentProjectPath"
+              placement="top-start"
+              @select="switchProject"
+              @create="onCreateProject"
+              @branch="openBranchPick"
+            >
+              <button type="button" class="workspace-chip" :title="currentProjectTitle">
+                <MyIcon name="FolderOpened" />
+                <span class="workspace-chip-name">{{ currentProjectName }}</span>
+                <MyIcon name="ChevronDown" class="workspace-chip-arrow" />
+              </button>
+            </ProjectMenu>
+          </div>
 
           <div v-if="extras.attachments.value.length" class="welcome-attachments">
             <span
@@ -3392,30 +3393,32 @@ onBeforeUnmount(() => {
             @close="welcomePreviewOpen = false"
           />
 
-          <div class="welcome-input-box">
-            <ComposerTextarea
-              ref="welcomeInputRef"
-              v-model="welcomeDraft"
-              class="welcome-input"
-              role="combobox"
-              aria-autocomplete="list"
-              :aria-expanded="slashVisible || welcomeFileMentionActive"
-              :aria-controls="welcomeFileMentionActive ? welcomeFileListboxId : welcomeSlashListboxId"
-              :aria-activedescendant="welcomeFileActiveOptionId ?? welcomeSlashActiveOptionId"
-              :aria-label="t('omp.welcomePlaceholder')"
-              :autosize="{ minRows: 2, maxRows: 8 }"
-              :placeholder="t('omp.welcomePlaceholder')"
-              :disabled="extras.optimizing.value"
-              @keydown="onWelcomeKeydown"
-              @keyup="syncWelcomeCursor"
-              @input="syncWelcomeCursor"
-              @click="syncWelcomeCursor"
-              @select="syncWelcomeCursor"
-              @paste="extras.handlePaste"
-            />
-          </div>
+          <ComposerTextarea
+            ref="welcomeInputRef"
+            v-model="welcomeDraft"
+            class="welcome-input"
+            role="combobox"
+            aria-autocomplete="list"
+            :aria-expanded="slashVisible || welcomeFileMentionActive"
+            :aria-controls="welcomeFileMentionActive ? welcomeFileListboxId : welcomeSlashListboxId"
+            :aria-activedescendant="welcomeFileActiveOptionId ?? welcomeSlashActiveOptionId"
+            :aria-label="t('omp.welcomePlaceholder')"
+            :autosize="{ minRows: 2, maxRows: 8 }"
+            :placeholder="t('omp.welcomePlaceholder')"
+            :disabled="extras.optimizing.value"
+            @keydown="onWelcomeKeydown"
+            @keyup="syncWelcomeCursor"
+            @input="syncWelcomeCursor"
+            @click="syncWelcomeCursor"
+            @select="syncWelcomeCursor"
+            @paste="extras.handlePaste"
+          />
 
-          <div ref="welcomeFooterRef" class="welcome-composer-footer" :class="{ 'is-collapsed': welcomeCollapsed }">
+          <div
+            ref="welcomeFooterRef"
+            class="welcome-composer-footer"
+            :class="{ 'is-collapsed': welcomeCollapsed }"
+          >
             <MyTooltip :content="t('omp.attachFiles')" placement="top">
               <button type="button" class="footer-tool-btn" :disabled="extras.optimizing.value" @click="extras.attach">
                 <MyIcon name="Plus" />
@@ -4278,18 +4281,13 @@ onBeforeUnmount(() => {
   color: var(--text-disabled);
 }
 
-/* 输入面：与会话输入栏同一层玻璃槽（1px 边 + 12px 圆角 + 浮层玻璃底），
-   聚焦转强调色。欢迎页此前是裸 textarea，输入区没有可辨认的边界。 */
-.welcome-input-box {
-  border: 1px solid var(--glass-border);
-  border-radius: 12px;
-  background: var(--glass-bg-popup);
-  padding: $space-2 $space-3;
-  transition: border-color $duration-fast $ease-out;
-
-  &:focus-within {
-    border-color: var(--accent);
-  }
+/* 三段式第一段：项目芯片行；下边框与底部控件行上方那条同款，
+   把「选项目 / 写提示词 / 调参数」三层分开（用户 2026-11-26 按参考图要求）。
+   必须用宿主自己的 div 承载横线：ProjectMenu 的 class 经 $attrs 落在内层
+   trigger 上，父组件的 scoped 选择器命中不到（实测 border 从未生效）。 */
+.welcome-project-row {
+  padding-bottom: $space-2;
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .welcome-input {
@@ -4345,17 +4343,26 @@ onBeforeUnmount(() => {
 }
 
 /* 对话模式富下拉触发按钮（footer-tool-btn 定宽方形，这里放开为自适应）。
-   选中态给一层极浅底，和其余静默工具拉开层次。 */
+   与模型选择触发器同一规格的边框胶囊（26px / 8px 圆角 / border-base / elevated 底）：
+   底栏四个选项（模式 / 人格 / 模型 / 思考）读数一致，不再混用「浅底无框」与「描边」两种形态。 */
 .welcome-composer-footer .mode-btn {
   width: auto;
+  height: 26px;
   gap: $space-1;
   padding: 0 $space-2;
-  background: oklch(1 0 0 / 0.07);
-  color: var(--text-primary);
+  border: 1px solid var(--border-base);
+  border-radius: $radius-md;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+
+  &:hover:not(:disabled) {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
 }
 
 .mode-btn-label {
-  font-size: $fs-xs;
+  font-size: $fs-sm;
 }
 
 .mode-btn-arrow {
@@ -4475,6 +4482,14 @@ onBeforeUnmount(() => {
 .welcome-send-btn {
   flex-shrink: 0;
   margin-left: $space-1;
+}
+
+/* 与底部选项胶囊同高（26px）：MyButton 默认 32px，会比旁边的模型/思考框
+   高出一截（用户 2026-11-26 报「发送按钮比菜单大」）。 */
+.welcome-composer-footer .welcome-send-btn {
+  height: 26px;
+  padding: 0 $space-2;
+  border-radius: $radius-md;
 }
 
 .welcome-send-btn .send-btn-label {

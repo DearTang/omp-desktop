@@ -429,7 +429,8 @@ function openAdd(): void {
 }
 
 /* 行首两个动作按钮（新增 / 提示词管理）：26px 无框图标按钮，
-   与输入卡底栏 .tool-btn 同档；放最左不缩，项目 chip 放不下时由它们让位。 */
+   与输入卡底栏 .tool-btn 同档——透明默认、hover 才浮出底色；
+   放最左不缩，项目 chip 放不下时由它们让位。 */
 .qp-action {
   display: inline-flex;
   align-items: center;
@@ -437,15 +438,15 @@ function openAdd(): void {
   flex-shrink: 0;
   width: 26px;
   height: 26px;
-  border: 1px solid var(--border-subtle);
+  border: 1px solid transparent;
   border-radius: $radius-md;
-  background: var(--bg-elevated);
-  color: var(--text-secondary);
+  background: transparent;
+  color: var(--text-tertiary);
   cursor: pointer;
 
   &:hover {
-    border-color: var(--accent);
-    color: var(--accent);
+    background: var(--bg-elevated);
+    color: var(--text-primary);
   }
 }
 

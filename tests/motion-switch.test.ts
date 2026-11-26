@@ -218,23 +218,56 @@ describe('动效只挂在「真的在跑」的状态上', () => {
     }
   })
 
-  it('欢迎页输入面与会话输入栏同构，发送按钮不再带背景光晕', () => {
+  it('输入窗口改版：欢迎页三段式、底部选项与模型选择同形、图标钮无框', () => {
     const workbench = read('src/views/workbench/index.vue')
-    expect(workbench).toContain('<div class="welcome-input-box">')
-    const box = workbench.slice(workbench.indexOf('.welcome-input-box {'), workbench.indexOf('.welcome-input {'))
-    expect(box).toContain('border: 1px solid var(--glass-border);')
-    expect(box).toContain('border-radius: 12px;')
-    expect(box).toContain('background: var(--glass-bg-popup);')
-    expect(box).toContain('border-color: var(--accent);')
+    // 不再套内层输入槽（按参考图），由项目行下 / 控件行上两条横线分段
+    expect(workbench).not.toContain('welcome-input-box')
+    const projectRow = workbench.slice(
+      workbench.indexOf('.welcome-project-row {'),
+      workbench.indexOf('.welcome-input {'),
+    )
+    expect(projectRow).toContain('border-bottom: 1px solid var(--border-subtle);')
+    expect(projectRow).toContain('padding-bottom: $space-2;')
+    expect(workbench).toMatch(
+      /\.welcome-composer-footer \{[\s\S]*?border-top: 1px solid var\(--border-subtle\)/,
+    )
+
+    // 模式按钮与模型选择触发器同一规格（26px / 8px 圆角 / border-base / elevated 底）
+    const modeBtn = workbench.slice(
+      workbench.indexOf('.welcome-composer-footer .mode-btn {'),
+      workbench.indexOf('.mode-btn-label {'),
+    )
+    expect(modeBtn).toContain('border: 1px solid var(--border-base);')
+    expect(modeBtn).toContain('border-radius: $radius-md;')
+    expect(modeBtn).toContain('background: var(--bg-elevated);')
+
+    // 人格 chip 同形
+    const persona = read('src/views/workbench/components/PersonaChip.vue')
+    const personaBlock = persona.slice(persona.indexOf('.persona-chip {'), persona.indexOf('.persona-chip-icon'))
+    expect(personaBlock).toContain('border: 1px solid var(--border-base);')
+    expect(personaBlock).toContain('border-radius: $radius-md;')
+    expect(personaBlock).toContain('background: var(--bg-elevated);')
+
+    // 会话输入栏：内槽下线；行首 + 不再有圆形玻璃底特例；快捷条 + 无框
+    const composer = read('src/views/workbench/components/ComposerBar.vue')
+    expect(composer).not.toContain('.composer-input {')
+    expect(composer).not.toContain('.composer-controls > .tool-btn:first-child')
+    const quick = read('src/views/workbench/components/QuickPromptBar.vue')
+    const action = quick.slice(quick.indexOf('.qp-action {'), quick.indexOf('/* 高度锁 26px'))
+    expect(action).toContain('border: 1px solid transparent;')
+    expect(action).toContain('background: transparent;')
 
     // 发送键周围的 accent 光晕已按用户要求取消（两侧各一处）
     const welcomeSendStart = workbench.indexOf('.welcome-send-btn {')
     const welcomeSend = workbench.slice(welcomeSendStart, workbench.indexOf('}', welcomeSendStart) + 1)
     expect(welcomeSend).not.toContain('box-shadow')
-    const composer = read('src/views/workbench/components/ComposerBar.vue')
     const sendStart = composer.indexOf('.send-btn {')
     const sendBlock = composer.slice(sendStart, composer.indexOf('}', sendStart) + 1)
     expect(sendBlock).not.toContain('box-shadow')
+
+    // 发送键与底部选项胶囊同高（26px），不再比菜单大一圈
+    expect(workbench).toMatch(/\.welcome-composer-footer \.welcome-send-btn \{[\s\S]*?height: 26px;/)
+    expect(composer).toMatch(/\.composer-controls \.send-btn \{[\s\S]*?height: 26px;/)
   })
 
   it('单栏会话框窄窗口不溢出容器（min-width 必须带 100% 封顶）', () => {

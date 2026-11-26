@@ -2093,47 +2093,10 @@ defineExpose({
   box-shadow: var(--glass-highlight), 0 10px 28px oklch(0.03 0 0 / 0.5);
 }
 
-/* ---------- 输入面（iOS 胶囊玻璃槽） ----------
- * 输入框不再是一整块无底色区域，而是收进一层内嵌圆角玻璃槽：与卡片的
- * 「外松内紧」两级圆角，视觉上把「写字的地方」从工具条里独立出来。
- * 玻璃取自 --glass-bg-popup（浮层族）：它是压在消息流之上的浮层，
- * 与 SlashCommandMenu / AgentDetailPanel / QuestionHistoryPanel 同族，
- * 跟随「弹窗不透明度」滑杆，比输入卡自己的 strong 档更实，文字不会糊。
- *
- * 不用 backdrop-filter：textarea 在槽内，EP 的 autosize 会把行内 min-height
- * 写在 textarea 上，槽与 textarea 是父子两层，模糊背后 = 模糊自己，
- * 出一圈脏边。玻璃质感靠「半透明底 + 1px 玻璃边」表达，与 no-glass 降级同形。 */
-.composer-input {
-  border: 1px solid var(--glass-border);
-  border-radius: 12px;
-  background: var(--glass-bg-popup);
-  transition: border-color $duration-fast $ease-out;
-
-  /* 输入文字与槽边的呼吸。放 wrapper 而不是 textarea：textarea 的 padding 由
-      ComposerTextarea 的共享规则管（欢迎态共用，那边是 0），改它等于改欢迎态。 */
-  padding: $space-2 $space-3;
-
-/* 聚焦：边框转强调色。不加 glow——卡片本身已有 focus-within 的强调光晕，
-     再叠一层会把「槽在卡片里」的层次糊掉。 */
-  &:focus-within {
-    border-color: var(--accent);
-  }
-
-  /* 清掉 EP textarea 自带的外观：否则它自己的 6px 圆角 + 实底会从半透明
-     玻璃槽里透出来（槽是半透明的，实底子层把「玻璃感」整个吃掉）。
-     背景留 transparent 让槽的玻璃色透上来。 */
-  :deep(textarea.my-textarea) {
-    background: transparent;
-    border-color: transparent;
-    box-shadow: none;
-    border-radius: $radius-sm;
-  }
-
-  /* EP 的 focus 态是 box-shadow 内描边，同样会画出第二道框 */
-  :deep(textarea.my-textarea:focus) {
-    box-shadow: none;
-  }
-}
+/* ---------- 输入面 ----------
+ * 输入区不再套第二层玻璃槽：整张卡就是输入面的框（用户 2026-11-26 按参考图改版）。
+ * textarea 自身的边框 / 底色 / 聚焦描边由 ComposerTextarea 的共享规则清掉；
+ * 本 div 只保留拖拽落点语义（data-text-drop），无视觉样式。 */
 
 /* ---------- 目标模式（goal） ---------- */
 /* 芯片行：只在有目标时由 GoalChip 自己渲染内容；容器常驻（高度为 0 不占位） */
@@ -2441,15 +2404,8 @@ defineExpose({
   }
 }
 
-/* 行首附件钮走圆形（iOS 浮层语言）：控件行左侧第一个动作，
-   与方形的模式/人格/思考档位一眼分开。圆形按钮与槽内左侧加号同源，
-   指向「往输入里添东西」这一族入口。
-   28px 是控件行的统一高度基准，圆角取它的一半即正圆；图标 16px 不变。 */
-.composer-controls > .tool-btn:first-child {
-  border-radius: 50%;
-  border-color: var(--glass-border);
-  background: var(--glass-bg-popup);
-}
+/* 行首附件钮与同行图标按钮同形：透明无框、hover 才浮出底色。
+   此前单独给圆形玻璃底，用户要求左侧 + 不再带外框（与魔法棒 / 记忆等一致）。 */
 
 .restore-btn {
   color: var(--accent);
@@ -2616,17 +2572,26 @@ defineExpose({
 }
 
 /* 对话模式富下拉：触发按钮 + 菜单行（图标 / 名称 / 说明，选中勾由 MyDropdown 内建）。
-   选中态给一层极浅底，和其余静默工具拉开层次。 */
+   按钮与模型选择触发器同一规格的边框胶囊（26px / 8px 圆角 / border-base / elevated 底），
+   与欢迎页 .welcome-composer-footer .mode-btn 同源——底栏四个选项读数一致。 */
 .mode-btn {
   width: auto;
+  height: 26px;
   gap: $space-1;
   padding: 0 $space-2;
-  background: oklch(1 0 0 / 0.07);
-  color: var(--text-primary);
+  border: 1px solid var(--border-base);
+  border-radius: $radius-md;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+
+  &:hover:not(:disabled) {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
 }
 
 .mode-btn-label {
-  font-size: $fs-xs;
+  font-size: $fs-sm;
 }
 
 .mode-btn-arrow {
@@ -2710,6 +2675,14 @@ defineExpose({
 .send-btn {
   flex-shrink: 0;
   margin-left: $space-1;
+}
+
+/* 与底部选项胶囊同高（26px）：MyButton 默认 32px，会比旁边的模型/思考框
+   高出一截（用户 2026-11-26 报「发送按钮比菜单大」）。 */
+.composer-controls .send-btn {
+  height: 26px;
+  padding: 0 $space-2;
+  border-radius: $radius-md;
 }
 
 /* 发送只留图标：文字由 tooltip 承担，把宽度让给输入内容 */

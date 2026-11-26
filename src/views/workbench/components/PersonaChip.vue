@@ -121,11 +121,13 @@ function manage(): void {
   gap: $space-1;
   height: 26px;
   padding: 0 $space-2;
-  border: 1px solid var(--border-subtle);
-  border-radius: $radius-sm;
+  /* 与模型选择触发器同一规格（border-base / 8px 圆角 / 13px 字）：
+     底栏「模式 / 人格 / 模型 / 思考」四个选项同形，不再一个描边一个浅底。 */
+  border: 1px solid var(--border-base);
+  border-radius: $radius-md;
   background: var(--bg-elevated);
   color: var(--text-secondary);
-  font-size: $fs-xs;
+  font-size: $fs-sm;
   cursor: pointer;
   max-width: 180px;
 
