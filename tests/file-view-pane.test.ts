@@ -176,6 +176,33 @@ describe('文件预览面板', () => {
     wrapper.unmount()
   })
 
+  it('打开文件即叠行级变更标记（不用切到变更分段）', async () => {
+    vi.mocked(readProjectFile).mockResolvedValueOnce({ ...PREVIEW, content: 'a\nB\nc', bytes: 5, lines: 3 })
+    mocks.gitStatus.mockResolvedValue(
+      statusOf([{ path: 'bd/sub.css', kind: 'modified', section: 'unstaged', added: 1, removed: 1 }]),
+    )
+    mocks.gitDiff.mockResolvedValue({
+      path: 'bd/sub.css',
+      availability: 'patch',
+      patch: '--- a/bd/sub.css\n+++ b/bd/sub.css\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n',
+      added: 1,
+      removed: 1,
+      summary: '',
+    })
+
+    const wrapper = mountPane()
+    await flushPromises()
+
+    // 没点「变更」分段，源码视图已带标记：删除行插在原文位置、新增行着色
+    expect(mocks.gitDiff).toHaveBeenCalledWith('F:/demo', 'bd/sub.css', 'unstaged')
+    const lines = wrapper.findAll('.file-view-line')
+    expect(lines.map((line) => line.text())).toEqual(['a', 'b', 'B', 'c'])
+    expect(lines[1]!.classes()).toContain('is-del')
+    expect(lines[2]!.classes()).toContain('is-add')
+    expect(lines[0]!.classes()).toContain('is-ctx')
+    wrapper.unmount()
+  })
+
   it('冲突文件按未暂存段看 diff（git_diff 不认 conflicted 段）', async () => {
     mocks.gitStatus.mockResolvedValue(
       statusOf([{ path: 'c.ts', kind: 'modified', section: 'conflicted', added: 1, removed: 1 }]),

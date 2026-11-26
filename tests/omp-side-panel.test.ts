@@ -49,6 +49,15 @@ describe('右侧详情窗口', () => {
     wrapper.unmount()
   })
 
+  it('project-only（无会话宿主）：只保留项目文件与 Git 两个 tab', () => {
+    const wrapper = mount(TaskSidePanel, {
+      props: { projectOnly: true, agents: [], runs: [], detached: [] },
+      global: { plugins: [i18n, ElementPlus] },
+    })
+    expect(wrapper.findAll('.side-tab').map((tab) => tab.text())).toEqual(['项目文件', 'Git'])
+    wrapper.unmount()
+  })
+
   it('项目文件 tab：无工作区时给提示而不是空树', async () => {
     const wrapper = mountPanel()
     await wrapper.findAll('.side-tab')[2]!.trigger('click')

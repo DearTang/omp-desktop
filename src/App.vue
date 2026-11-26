@@ -7,6 +7,7 @@ import { isAuxWindow } from '@/api/omp/bridge'
 import { clampFontScale, clampSolidity } from '@/utils/appearance'
 import { useLocale } from '@/composables/useLocale'
 import { installWindowVisibility } from '@/composables/useWindowVisible'
+import { installPointerFocusGuard } from '@/composables/usePointerFocusGuard'
 import { installShortcuts, registerShortcutHandler } from '@/composables/useShortcuts'
 import { useFontSizeShortcuts } from '@/composables/useFontSizeShortcuts'
 import { getMenuI18nKey } from '@/languages/menu'
@@ -25,6 +26,7 @@ setOverlayLabels(() => ({ confirm: t('common.confirm'), cancel: t('common.cancel
 /** 辅助窗口必须在路由初始化前按 Tauri label 同步判定。 */
 const auxWindow = isAuxWindow()
 installWindowVisibility()
+const uninstallPointerFocusGuard = installPointerFocusGuard()
 document.documentElement.classList.toggle('aux-window', auxWindow)
 
 const {
@@ -314,6 +316,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  uninstallPointerFocusGuard()
   unregisterFontShortcuts.forEach((off) => off())
   unregisterFontShortcuts.length = 0
 })

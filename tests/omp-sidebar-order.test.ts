@@ -2,7 +2,7 @@
  * 侧栏排序纯逻辑：项目顺序（含拖拽合并）、时间线打平。
  */
 import { describe, expect, it } from 'vitest'
-import { flattenByTime, mergeProjectOrder, orderProjects } from '@/services/omp/sidebar-order'
+import { flattenByTime, mergeProjectOrder, mergeRegisteredProjects, orderProjects } from '@/services/omp/sidebar-order'
 
 interface Group {
   cwd: string
@@ -62,6 +62,29 @@ describe('拖拽后合并完整顺序', () => {
   it('拖动新项目到可见位置时，落到老顺序的第一个可见槽位（尊重拖出的位置）', () => {
     // y 可见、x 不可见：y 的槽位被新项目 a 顶上，剩下的 y 追加到末尾
     expect(mergeProjectOrder(['x', 'y'], ['a', 'y'])).toEqual(['x', 'a', 'y'])
+  })
+})
+
+describe('已登记项目补入侧栏', () => {
+  const makeEmpty = (cwd: string): Group => ({ cwd, tasks: [] })
+
+  it('扫盘没有、但已登记且未归档的项目补成空分组', () => {
+    const merged = mergeRegisteredProjects([group('a', [{ id: 'x', modified: 1 }])], ['a', 'b'], () => false, makeEmpty)
+    expect(merged.map((item) => item.cwd)).toEqual(['a', 'b'])
+    expect(merged[1].tasks).toEqual([])
+  })
+
+  it('已归档的项目不补、已有的分组保持原对象', () => {
+    const existing = group('a', [{ id: 'x', modified: 1 }])
+    const merged = mergeRegisteredProjects([existing], ['a', 'archived'], (cwd) => cwd === 'archived', makeEmpty)
+    expect(merged).toBeInstanceOf(Array)
+    expect(merged).toHaveLength(1)
+    expect(merged[0]).toBe(existing)
+  })
+
+  it('没有要补的项目时原样返回（不复制数组）', () => {
+    const groups = [group('a')]
+    expect(mergeRegisteredProjects(groups, ['a'], () => false, makeEmpty)).toBe(groups)
   })
 })
 

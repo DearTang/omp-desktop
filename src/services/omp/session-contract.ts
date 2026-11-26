@@ -14,4 +14,9 @@ export interface TranscriptHost {
   readonly state: TranscriptState
   /** 应答 omp 的 extension_ui_request：回发形状由实现方负责（两端逐字一致） */
   respondUi(requestId: string, fields: Record<string, unknown>): Promise<void>
+  /**
+   * 会话工作目录（ask 表单里的本地图片按它解析相对路径）。
+   * 远程端替身可以不给：没有基准目录时相对路径不加载，绝对路径/URL 不受影响。
+   */
+  readonly cwd?: string
 }

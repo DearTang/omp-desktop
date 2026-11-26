@@ -68,6 +68,32 @@ export function mergeProjectOrder(all: string[], visibleOrder: string[]): string
 }
 
 /**
+ * 补入「已登记但磁盘上还没有会话」的项目分组。
+ *
+ * 侧栏分组原先只来自扫盘结果（`groupedTasks`）：在工作台新建的项目没有会话文件，
+ * 侧栏因此完全不出现——用户会认为「新增项目没生效」。这里把项目元数据里
+ * 未归档的路径补成空分组，由渲染层区分「新项目」与「会话全部归档」两种空态。
+ *
+ * 已归档的项目不补（归档就是收起）；`groupedTasks` 已有的路径保持原对象，
+ * 只在末尾追加，顺序交给 `orderProjects`。
+ */
+export function mergeRegisteredProjects<T extends { cwd: string; tasks: unknown[] }>(
+  groups: T[],
+  registeredPaths: string[],
+  isArchived: (cwd: string) => boolean,
+  makeEmpty: (cwd: string) => T,
+): T[] {
+  const known = new Set(groups.map((group) => group.cwd))
+  const extra: T[] = []
+  for (const cwd of registeredPaths) {
+    if (known.has(cwd) || isArchived(cwd)) continue
+    known.add(cwd)
+    extra.push(makeEmpty(cwd))
+  }
+  return extra.length ? [...groups, ...extra] : groups
+}
+
+/**
  * 时间线：打平所有项目的会话，按最近执行时间从新到旧。
  * 平局（同一秒的会话）保持传入顺序，结果稳定。
  */

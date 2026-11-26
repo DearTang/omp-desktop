@@ -42,6 +42,10 @@ export type PromptDialogOptions = Omit<
   inputPlaceholder?: string
   /** 输入校验：返回 true 或错误提示文案 */
   inputValidator?: (value: string) => boolean | string
+  /** 确认按钮文案（实现里经 `...rest` 覆盖默认值）；缺省走 setOverlayLabels 注入值 */
+  confirmButtonText?: string
+  /** 取消按钮文案；同上 */
+  cancelButtonText?: string
 }
 
 export interface ToastAction {

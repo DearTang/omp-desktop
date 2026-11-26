@@ -29,8 +29,14 @@ import {
 
 const { t } = useLocale()
 
-/** 勾选的清理项（默认全选：预览零成本，用户能看清每项都会做什么） */
-const selected = ref<OmpGcFlag[]>([...OMP_GC_FLAGS])
+/**
+ * 勾选的清理项。
+ *
+ * 默认全选除 `--strip` 外的项：预览零成本，用户能看清每项都会做什么；
+ * `--strip` 会删掉思考签名/加密推理/缓存响应（会话仍可恢复，但缓存复用下降），
+ * 必须由用户显式勾选。
+ */
+const selected = ref<OmpGcFlag[]>([...OMP_GC_FLAGS].filter((flag) => flag !== '--strip'))
 /** 弹窗模式：null = 关着；否则是本次弹窗对应的动作，用于标题与脚注文案 */
 const mode = ref<'preview' | 'apply' | null>(null)
 const output = ref('')
@@ -49,6 +55,7 @@ const FLAG_LABEL_KEYS: Record<OmpGcFlag, string> = {
   '--wal': 'omp.gcFlagWal',
   '--stale': 'omp.gcFlagStale',
   '--compress': 'omp.gcFlagCompress',
+  '--strip': 'omp.gcFlagStrip',
 }
 
 const selectedSet = computed(() => new Set(selected.value))
@@ -127,6 +134,7 @@ async function run(apply: boolean): Promise<void> {
             {{ labelOf(flag) }}
           </MyCheckbox>
         </div>
+        <p v-if="selectedSet.has('--strip')" class="block-hint">{{ t('omp.gcStripHint') }}</p>
       </div>
     </div>
     <!-- 操作行：标签位留空，按钮与上一行的控件列左缘对齐（同页代理区块同款写法） -->

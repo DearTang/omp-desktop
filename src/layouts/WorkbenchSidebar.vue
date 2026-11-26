@@ -55,7 +55,7 @@ import {
   type TaskRunState,
 } from '@/services/omp/session-registry'
 import { getRunRecord, INTERRUPTED_REASON, pruneExpired, reconcileOnStart } from '@/services/omp/session-run-log'
-import { buildTagGroups, flattenByTime, mergeProjectOrder, orderProjects, UNTAGGED_KEY } from '@/services/omp/sidebar-order'
+import { buildTagGroups, flattenByTime, mergeProjectOrder, mergeRegisteredProjects, orderProjects, UNTAGGED_KEY } from '@/services/omp/sidebar-order'
 import { isLabelColor, labelColorVar, type LabelColor } from '@/services/omp/sidebar-labels'
 import { nextCopyName } from '@/services/omp/session-copy-names'
 import { pushOne, resolveProjectIdentity } from '@/services/omp/session-sync'
@@ -91,6 +91,7 @@ const RemoteAccessDialog = defineAsyncComponent(() => import('@/components/Remot
 const ScheduleManagerDialog = defineAsyncComponent(() => import('@/views/workbench/components/ScheduleManagerDialog.vue'))
 const SessionStatsDialog = defineAsyncComponent(() => import('@/views/workbench/components/SessionStatsDialog.vue'))
 const SessionSyncDialog = defineAsyncComponent(() => import('@/views/workbench/components/SessionSyncDialog.vue'))
+const WorktreeListDialog = defineAsyncComponent(() => import('@/views/workbench/components/WorktreeListDialog.vue'))
 
 const route = useRoute()
 const router = useRouter()
@@ -123,34 +124,51 @@ const remoteAccessOpen = ref(false)
 const schedulesOpen = ref(false)
 /** 项目右键 → 会话统计弹窗（当前打开的项目路径） */
 const statsDialog = ref<{ open: boolean; path: string }>({ open: false, path: '' })
+/** 项目右键「查看 worktree 列表」：与统计弹窗同形状（open + 路径） */
+const worktreesDialog = ref<{ open: boolean; path: string }>({ open: false, path: '' })
 /** 会话同步弹窗：workspace 带上右键的项目，弹窗打开时预选它 */
 const sessionSyncOpen = ref(false)
 const sessionSyncTarget = ref('')
 /** 归档过滤 + 名称覆盖后的可见分组；组内置顶优先（对齐 ZCode 任务列表） */
 const visibleGroups = computed(() => {
-  const groups = groupedTasks.value
-    .filter((group) => !projectsStore.isProjectArchived(group.cwd))
-    .map((group) => {
-      const tasks = group.tasks
-        .filter((task) => !projectsStore.isSessionArchived(task.id))
-        .map((task) => ({ ...task, title: projectsStore.sessionTitleOf(task.id, task.title) }))
-        .sort((a, b) => {
-          const rank = (id: string) => (projectsStore.isSessionPinned(id) ? 0 : 1)
-          return rank(a.id) - rank(b.id)
-        })
-      return {
-        cwd: group.cwd,
-        project: projectsStore.projectNameOf(group.cwd),
-        type: projectsStore.projectTypeOf(group.cwd),
-        tags: projectsStore.projectTagsOf(group.cwd),
-        tasks,
-        /** 磁盘上还有会话、只是全部进了回收站：项目保留显示（归不归档项目由用户决定） */
-        allArchived: tasks.length === 0 && group.tasks.length > 0,
-      }
-    })
-    // 项目不因「会话全部归档」从侧栏消失——那是隐性的项目归档，越过了用户的决定；
-    // 只有显式归档项目（上面的 isProjectArchived）或会话文件全部消失后才不出现
-    .filter((group) => group.tasks.length > 0 || group.allArchived)
+  const groups = mergeRegisteredProjects(
+    groupedTasks.value
+      .filter((group) => !projectsStore.isProjectArchived(group.cwd))
+      .map((group) => {
+        const tasks = group.tasks
+          .filter((task) => !projectsStore.isSessionArchived(task.id))
+          .map((task) => ({ ...task, title: projectsStore.sessionTitleOf(task.id, task.title) }))
+          .sort((a, b) => {
+            const rank = (id: string) => (projectsStore.isSessionPinned(id) ? 0 : 1)
+            return rank(a.id) - rank(b.id)
+          })
+        return {
+          cwd: group.cwd,
+          project: projectsStore.projectNameOf(group.cwd),
+          type: projectsStore.projectTypeOf(group.cwd),
+          tags: projectsStore.projectTagsOf(group.cwd),
+          tasks,
+          /** 磁盘上还有会话、只是全部进了回收站：项目保留显示（归不归档项目由用户决定） */
+          allArchived: tasks.length === 0 && group.tasks.length > 0,
+          /** 已登记但从未产生过会话的新项目：正文提示「还没有会话」而不是「全部已归档」 */
+          fresh: false,
+        }
+      })
+      // 项目不因「会话全部归档」从侧栏消失——那是隐性的项目归档，越过了用户的决定；
+      // 只有显式归档项目（上面的 isProjectArchived）或会话文件全部消失后才不出现
+      .filter((group) => group.tasks.length > 0 || group.allArchived),
+    Object.keys(projectsStore.projects),
+    (cwd) => projectsStore.isProjectArchived(cwd),
+    (cwd) => ({
+      cwd,
+      project: projectsStore.projectNameOf(cwd),
+      type: projectsStore.projectTypeOf(cwd),
+      tags: projectsStore.projectTagsOf(cwd),
+      tasks: [],
+      allArchived: false,
+      fresh: true,
+    }),
+  )
   // 项目顺序 = 用户拖出来的顺序；新出现的项目（顺序表里没有）置顶，见 orderProjects。
   // 置顶项目再分一段排在最前：段内仍按 projectOrder 排（不是按置顶的先后），
   // 用户拖出来的相对顺序不会被「谁先置顶」打乱。
@@ -514,6 +532,8 @@ const projectMenuItems = (group: { tasks: unknown[]; cwd: string }): MyDropdownI
     { command: 'stats', label: t('omp.menuSessionStats') },
     // 会话同步：把本项目不在运行的会话推到远端（另一个项目入口在弹窗里）
     { command: 'sync', label: t('omp.menuSyncProject') },
+    // worktree 列表：查看主检出与全部分支工作树，清理 omp 管理的残留
+    { command: 'worktrees', label: t('omp.menuWorktreeList') },
   ]
   // 置顶与标注是「这一行本身」的属性，紧跟项目操作组之后
   items.push({
@@ -521,12 +541,9 @@ const projectMenuItems = (group: { tasks: unknown[]; cwd: string }): MyDropdownI
     label: projectsStore.isProjectPinned(group.cwd) ? t('omp.taskUnpin') : t('omp.taskPin'),
   })
   items.push(...labelMenuItems(projectsStore.projectLabelOf(group.cwd)))
-  // 有可见会话才有「归档会话」一族操作；全部归档的空分组仍可归档项目本身
+  // 有可见会话才有「归档会话」操作；全部归档的空分组仍可归档项目本身
   if (group.tasks.length > 0) {
-    items.push(
-      { command: 'batchArchive', label: t('omp.menuBatchArchive'), divided: true },
-      { command: 'archiveSessions', label: t('omp.menuArchiveAllSessions') },
-    )
+    items.push({ command: 'batchArchive', label: t('omp.menuBatchArchive'), divided: true })
   }
   items.push({ command: 'archiveProject', label: t('omp.menuArchiveProject'), divided: group.tasks.length === 0 })
   return items
@@ -1249,14 +1266,14 @@ async function onProjectCommand(item: MyDropdownItem, cwd: string) {
       sessionSyncTarget.value = cwd
       sessionSyncOpen.value = true
       break
+    case 'worktrees':
+      worktreesDialog.value = { open: true, path: cwd }
+      break
     case 'pin':
       projectsStore.toggleProjectPin(cwd)
       break
     case 'batchArchive':
       enterBatchMode(cwd)
-      break
-    case 'archiveSessions':
-      await archiveAllSessions(group)
       break
     case 'archiveProject':
       await archiveProject(group)
@@ -1269,7 +1286,7 @@ async function onProjectCommand(item: MyDropdownItem, cwd: string) {
 }
 
 /**
- * 归档一批会话（单条 / 全部 / 批量选择共用）：先结束后台进程再进回收站；
+ * 归档一批会话（批量选择共用）：先结束后台进程再进回收站；
  * 回收站关闭时归档即彻底删除（调用方已做过强提示确认）。
  * 运行中的会话一律跳过（isTaskBusy 含 awaitingResponse 空窗：prompt 已发出、
  * 首个回应帧未到时杀进程同样打断执行）——全部运行时整批不做。
@@ -1299,17 +1316,6 @@ async function archiveSessionList(
     }
     toast(t('omp.deletedForever'), { type: 'info' })
   }
-}
-
-async function archiveAllSessions(group: { cwd: string; project: string; tasks: Array<{ id: string; title: string; cwd: string; file: string }> }) {
-  if (!group.tasks.length) return
-  const confirmed = await confirmDialog({
-    title: t('omp.menuArchiveAllSessions'),
-    message: binConfirmMessage(group.project, group.tasks.length),
-    type: projectsStore.recycleBinEnabled ? 'warning' : 'error',
-  })
-  if (!confirmed) return
-  await archiveSessionList(group.tasks)
 }
 
 /* ---------- 批量归档：项目右键进入，会话行前出现选框，确认后整批归档 ---------- */
@@ -2018,12 +2024,21 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                     </MyButton>
                   </div>
                 </div>
-                <!-- 会话全部归档的空分组：项目保留在侧栏，归档与否由用户决定 -->
+                <!-- 会话全部归档的空分组：项目保留在侧栏，归档与否由用户决定；
+                     从未产生过会话的新项目走另一条文案（不是「归档」，是「还没开始」）。 -->
                 <p v-else-if="group.tasks.length === 0" class="wb-group-empty">
-                  {{ t('omp.allSessionsArchived') }}
-                  <button type="button" class="wb-group-empty-link" @click="recycleVisible = true">
-                    {{ t('omp.recycleBin') }}
-                  </button>
+                  <template v-if="group.fresh">
+                    {{ t('omp.projectNoSessions') }}
+                    <button type="button" class="wb-group-empty-link" @click="newSessionInProject(group.cwd)">
+                      {{ t('omp.newSessionInProject') }}
+                    </button>
+                  </template>
+                  <template v-else>
+                    {{ t('omp.allSessionsArchived') }}
+                    <button type="button" class="wb-group-empty-link" @click="recycleVisible = true">
+                      {{ t('omp.recycleBin') }}
+                    </button>
+                  </template>
                 </p>
                 <SidebarSessionRow
                   v-for="task in visibleTasksOf(group)"
@@ -2631,6 +2646,14 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
       :model-value="sessionSyncOpen"
       :workspace="sessionSyncTarget"
       @update:model-value="sessionSyncOpen = $event"
+    />
+
+    <!-- 项目右键 → 查看 worktree 列表：主检出 + 各分支工作树，可清理 omp 管理的目录 -->
+    <WorktreeListDialog
+      v-if="worktreesDialog.open"
+      :model-value="worktreesDialog.open"
+      :workspace="worktreesDialog.path"
+      @update:model-value="worktreesDialog.open = $event"
     />
   </div>
 </template>

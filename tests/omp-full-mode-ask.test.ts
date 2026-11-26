@@ -199,7 +199,7 @@ describe('完全访问档自动应答 form（omp 19.1.0+ 的 ask 工具）', () 
     expect(calls.some((call) => call.type === 'extension_ui_response')).toBe(false)
   })
 
-  it('必填字段没有初值时降级弹窗（空 required 会被 omp 整份拒绝）', async () => {
+  it('必填字段没有初值时降级弹窗（模型没给推荐答案，留给用户填）', async () => {
     setActivePinia(createPinia())
     const session = new OmpSession('tab-full-form-required')
     session.chatMode = 'full'

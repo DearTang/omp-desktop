@@ -326,13 +326,6 @@ export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
      */
     compactTiers: [] as Array<{ minWindow: number; percent: number }>,
     /**
-     * 会话级 worktree（对齐 omp /wt 语义，桌面端自建——RPC 模式下 omp 原生的
-     * worktree.onStart 不可达）：开启后「新建会话」先建 wt/<时间戳> 分支与独立
-     * 工作树（~/.omp/wt），会话 --cwd 指向 worktree，原检出目录不动。
-     * 建树失败回落原目录（fail-open）。
-     */
-    worktreePerSession: false,
-    /**
      * 错误码自动重试：模型请求以错误收尾（stopReason=error）时，按错误码决定是否重发该回合。
      * 只对 retryErrorCodes 里列出的码生效；次数与间隔由下方两项控制。
      */

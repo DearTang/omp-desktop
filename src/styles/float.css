@@ -538,6 +538,27 @@ html.omp-float-panel body {
   line-height: 1.5;
   color: var(--text-tertiary);
 }
+/* 免费积分登录入口：提示占满一行，登录按钮靠右；授权码单独一行（面板窄，不挤） */
+.fp-credit-pool-login {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.fp-credit-pool-hint {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-tertiary);
+}
+.fp-credit-pool-code {
+  flex-basis: 100%;
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
 .fp-credit-error {
   margin: 0;
   font-size: 11px;

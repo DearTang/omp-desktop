@@ -10,6 +10,7 @@ import type {
   OmpAskOption,
   OmpAskQuestion,
   OmpFormField,
+  OmpFormMedia,
   OmpFormOption,
   OmpFormSection,
   OmpGoal,
@@ -378,6 +379,13 @@ export interface TodoPhaseView {
 export interface AgentStatus {
   model: string
   thinkingLevel: string
+  /**
+   * 当前模型可选的思考档位（`get_state.thinkingLevels`，omp 19.x 起由引擎直接上报）。
+   *
+   * 顺序与内容都由 omp 决定（`off`、`auto` 在前，随后是模型自己的 efforts）。
+   * 空数组 = 没拿到（极端异常）或模型不支持思考；选择器据此隐藏。
+   */
+  thinkingLevels: string[]
   streaming: boolean
   sessionId: string
   sessionName: string
@@ -612,6 +620,7 @@ export function createTranscriptState(): TranscriptState {
     status: {
       model: '',
       thinkingLevel: '',
+      thinkingLevels: [],
       streaming: false,
       sessionId: '',
       sessionName: '',
@@ -1181,6 +1190,10 @@ const UI_KINDS = ['select', 'confirm', 'input', 'editor', 'notify', 'open_url', 
 
 /** 解析容忍的表单上限：omp 侧 64MiB 帧上限，但渲染侧几十 KB 已是极限 */
 const FORM_HTML_MAX = 512 * 1024
+/** 表单插图的 src 上限：正常 URL / data URI 远小于此，超长视为畸形 */
+const FORM_MEDIA_SRC_MAX = 4096
+/** 内联 SVG 的 HTML 上限：超过就当没这张图，避免一份畸形节点撑爆弹窗 */
+const FORM_MEDIA_SVG_MAX = 64 * 1024
 
 /** label/legend 文本压平成一行 */
 function flattenLabel(el: Element): string {
@@ -1216,6 +1229,7 @@ const NON_FIELD_INPUT_TYPES: Record<string, true> = {
  * - 同名 radio/checkbox 合并为一个 choice 字段（与 omp 的同组合并一致）
  * - 控件的展示名取「包住它的 label 文字」；label 缺失用 name 兜底
  * - fieldset legend 作为分区标题；顶层控件归入无标题分区
+ * - `<img>` / `<svg>` 作为分区插图收集（omp 的 ask 表单支持图片与内联图）
  * - checked/selected/value 即模型的推荐答案（提交前的初值）
  * - DOMParser 不可用（非渲染环境）时返回空分区，调用方按降级处理
  */
@@ -1232,13 +1246,13 @@ export function parseFormHtml(html: string): OmpFormSection[] {
 
   const sections: OmpFormSection[] = []
   const fieldsByName = new Map<string, OmpFormField>()
-  let current: OmpFormSection = { title: '', fields: [] }
+  let current: OmpFormSection = { title: '', fields: [], media: [] }
   const openSection = (title: string): void => {
-    if (current.fields.length === 0 && !current.title) {
+    if (current.fields.length === 0 && current.media.length === 0 && !current.title) {
       current.title = title
       return
     }
-    current = { title, fields: [] }
+    current = { title, fields: [], media: [] }
     sections.push(current)
   }
   sections.push(current)
@@ -1372,11 +1386,24 @@ export function parseFormHtml(html: string): OmpFormSection[] {
         if (field && field.name) registerField(field)
         continue
       }
+      // 插图：只收图像本身，不递归子节点（<picture>/<svg> 的包装层在下面的 walk 里）
+      if (local === 'img') {
+        const src = (el.getAttribute('src') ?? '').trim()
+        if (src && src.length <= FORM_MEDIA_SRC_MAX) {
+          current.media.push({ kind: 'img', src, alt: (el.getAttribute('alt') ?? '').trim().slice(0, 200) })
+        }
+        continue
+      }
+      if (local === 'svg') {
+        const markup = el.outerHTML
+        if (markup.length <= FORM_MEDIA_SVG_MAX) current.media.push({ kind: 'svg', markup })
+        continue
+      }
       walk(el)
     }
   }
   walk(root)
-  return sections.filter((section) => section.fields.length > 0)
+  return sections.filter((section) => section.fields.length > 0 || section.media.length > 0)
 }
 
 /** ask 请求的问题清单解析（questions[].options[].label 是应答身份，必须原样保留） */
@@ -1488,6 +1515,17 @@ export function applySnapshot(state: TranscriptState, snapshot: unknown): void {
   const modelLabelValue = modelSelector(snapshot.model)
   if (modelLabelValue) assignModel(status, modelLabelValue)
   if (typeof snapshot.thinkingLevel === 'string') status.thinkingLevel = snapshot.thinkingLevel
+  // 思考档位以引擎上报为准：omp 19.x 的 get_state.thinkingLevels 已含
+  // off/auto 与当前模型自己的 efforts，不再由桌面端按模型名猜。
+  if (Array.isArray(snapshot.thinkingLevels)) {
+    const levels: string[] = []
+    for (const level of snapshot.thinkingLevels) {
+      if (typeof level !== 'string') continue
+      const trimmed = level.trim()
+      if (trimmed && !levels.includes(trimmed)) levels.push(trimmed)
+    }
+    status.thinkingLevels = levels
+  }
   if (typeof snapshot.isStreaming === 'boolean') status.streaming = snapshot.isStreaming
   if (typeof snapshot.sessionId === 'string') status.sessionId = snapshot.sessionId
   if (typeof snapshot.sessionName === 'string') status.sessionName = snapshot.sessionName

@@ -199,7 +199,10 @@ const WRITE_EXPLICIT: Record<string, true> = {
   'git_commit': true,
   'git_create_branch': true,
   'git_switch_branch': true,
+  'git_branch_delete': true,
   'git_pull': true,
+  'git_fetch': true,
+  'git_init': true,
   'git_worktree_create': true,
   'git_worktree_remove': true,
   // 插件：安装 / 卸载会落盘并执行插件代码
@@ -311,6 +314,7 @@ const READ_EXPLICIT: Record<string, true> = {
   'git_diff': true,
   'git_branch_changes': true,
   'git_remote_url': true,
+  'git_worktree_list': true,
   'skill_security_state': true,
   // 其余只读但命名不带 read/list 前缀的
   'skill_catalog_get_patch': true,

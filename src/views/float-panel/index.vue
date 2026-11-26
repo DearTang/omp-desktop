@@ -15,6 +15,7 @@ import { closeFloatPanel, floatPanelPinned, floatPanelReposition, hideFloatPanel
 import { isTauriRuntime, listenChannel, emitChannelRequest } from '@/api/omp/bridge'
 import { MyTooltip, toast } from '@/components/MyUI'
 import { useLocale } from '@/composables/useLocale'
+import { useMinimaxOauth } from '@/composables/useMinimaxOauth'
 import type { MinimaxCreditStatus, MinimaxResetCard, MinimaxResetStatus, QuotaBroadcast, QuotaMetric, QuotaSnapshot, ResetStatus } from '@/api/omp/types'
 import { metricLabel, metricPercent, metricValueText, snapshotTitle, sortMetrics, usageTone, canResetWindow, QUOTA_RESET_MIN_PERCENT } from '@/utils/quota'
 import type { QuotaDisplayMode } from '@/utils/quota'
@@ -546,6 +547,62 @@ const creditRemainingText = computed(() =>
 )
 
 /**
+ * 账户积分池文案：`付费 + 免费`（免费为 0 时只显示付费）。
+ *
+ * 与 MiniMax Code 客户端同一规则：8531 + 12371；免费为 0 时官方只显示付费那一个数，
+ * 不拖一个「+ 0」的尾巴。
+ */
+const creditPoolText = computed(() => {
+  const pool = credit.value?.opCredits
+  if (!pool) return ''
+  return pool.free > 0
+    ? `${pool.purchased.toLocaleString()} + ${pool.free.toLocaleString()}`
+    : pool.purchased.toLocaleString()
+})
+
+/** 积分池明细（付费 / 免费），数字统一千分位；
+ *  不显示合计：服务端两个余额的小数各自截断，合计会比两项相加多 1，列出来反而让人怀疑账目 */
+const creditPoolDesc = computed(() => {
+  const pool = credit.value?.opCredits
+  if (!pool) return ''
+  return t('omp.creditPoolDesc', {
+    purchased: pool.purchased.toLocaleString(),
+    free: pool.free.toLocaleString(),
+  })
+})
+
+/**
+ * 免费积分（签到奖励）走 MiniMax Code 的 OAuth 通道，与控制台登录是两套凭据。
+ * 面板直接给设备码登录入口：成功后按当前供应商重取积分，不用用户自己去模型管理里找。
+ * 站点跟随供应商的接口域名（国内 minimaxi / 国际 minimax.io），与 Rust 侧取数网关同区。
+ */
+const codeOauth = useMinimaxOauth(
+  () => {
+    const profile = current.value?.accountProfile ?? ''
+    if (profile) void loadCreditStatus(profile)
+    toast(t('omp.creditPoolLoginDone'), { type: 'success' })
+  },
+  (reason) => {
+    toast(
+      reason === 'timeout'
+        ? t('omp.creditPoolLoginTimeout')
+        : t('omp.creditPoolLoginFailed', { reason }),
+      { type: 'warning' },
+    )
+  },
+  () => current.value?.accountProfile ?? '',
+)
+
+/** 模板只认顶层 ref；codeOauth 是普通对象，其属性需在脚本里解包 */
+const codeLoginBusy = computed(() => codeOauth.busy.value)
+const codeLoginCode = computed(() => codeOauth.userCode.value)
+
+function startCodeLogin(): void {
+  const site = (current.value?.baseUrl ?? '').includes('minimax.io') ? 'en' : 'cn'
+  void codeOauth.start(site)
+}
+
+/**
  * 主配额列表里已经有积分档（Rust 合成的 credits 档）：余额已在上面那行显示，
  * 这里不再重复。反之（Key 通道）才由本区块补上余额。
  */
@@ -956,16 +1013,40 @@ function toneOf(metric: QuotaMetric): string {
             </p>
           </template>
           <template v-else>
-            <!-- 余额：Rust 侧只有「会话通道」才把积分合成进主配额列表；
-                 Key 通道（providerKey）没有那一档，这里用面板自己取到的余额补上——
-                 与下方开关同属当前账号档案，不跟套餐占比混成一条。 -->
-            <div v-if="!creditInMainList" class="fp-credit-row">
-              <span class="fp-credit-value" :class="{ 'is-zero': credit?.remainingCredits === 0 }">
-                {{ creditRemainingText }}
-              </span>
-              <span class="fp-credit-unit">{{ t('omp.creditUnit') }}</span>
+            <!-- 账户积分池（付费 + 免费/签到）：显示成「8,531 + 12,371」，
+                 与 MiniMax Code 客户端同口径。主配额列表那条 credits 档仍是
+                 订阅余额（Rust 合成），这里补的是账号积分池的另一半。 -->
+            <template v-if="credit?.opCredits">
+              <div class="fp-credit-row">
+                <span class="fp-credit-value" :class="{ 'is-zero': credit.opCredits.total === 0 }">
+                  {{ creditPoolText }}
+                </span>
+                <span class="fp-credit-unit">{{ t('omp.creditUnit') }}</span>
+              </div>
+              <p class="fp-credit-desc">{{ creditPoolDesc }}</p>
+            </template>
+            <template v-else>
+              <!-- 没有积分池数据：Key 通道下这里补订阅余额 -->
+              <div v-if="!creditInMainList" class="fp-credit-row">
+                <span class="fp-credit-value" :class="{ 'is-zero': credit?.remainingCredits === 0 }">
+                  {{ creditRemainingText }}
+                </span>
+                <span class="fp-credit-unit">{{ t('omp.creditUnit') }}</span>
+              </div>
+              <p v-if="!creditInMainList" class="fp-credit-desc">{{ t('omp.creditSources') }}</p>
+            </template>
+
+            <!-- 未登录 MiniMax Code：免费积分（签到奖励）看不到，就地给设备码登录入口 -->
+            <div v-if="credit && !credit.codeAuthed" class="fp-credit-pool-login">
+              <span class="fp-credit-pool-hint">{{ t('omp.creditPoolLoginHint') }}</span>
+              <button type="button" class="fp-credit-login" :disabled="codeLoginBusy" @click="startCodeLogin">
+                {{ codeLoginBusy ? t('omp.creditPoolLoginRunning') : t('omp.creditPoolLogin') }}
+              </button>
+              <p v-if="codeLoginCode" class="fp-credit-pool-code">
+                {{ t('omp.creditPoolLoginCode', { code: codeLoginCode }) }}
+              </p>
             </div>
-            <p v-if="!creditInMainList" class="fp-credit-desc">{{ t('omp.creditSources') }}</p>
+
             <div class="fp-credit-toggle">
               <span class="fp-credit-toggle-label">{{ t('omp.creditFallback') }}</span>
               <MyTooltip :content="t('omp.creditFallbackHint')" placement="top">

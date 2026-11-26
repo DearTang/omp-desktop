@@ -30,6 +30,11 @@ export interface ProjectMeta {
   typeChosen?: boolean
   /** 显示名覆盖（空 = 用目录名） */
   name?: string
+  /**
+   * 新建任务上次选中的 Git 分支（仅项目元数据，不影响任何已开会话）。
+   * 下次进入该项目的新建任务页时默认选中它；分支被删除 / 改名后由选择器回退。
+   */
+  lastBranch?: string
   /** 有值 = 已归档（回收站中） */
   archivedAt?: number
   /** 项目标签（无全局注册表：可用标签 = 各项目已用标签并集，全部移除即消失） */
@@ -179,6 +184,19 @@ export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
 
     projectTypeOf(path: string): string {
       return this.projects[path]?.type ?? 'dev'
+    },
+
+    /** 新建任务上次选中的分支（未设置 = 空串，由选择器解析默认分支） */
+    projectBranchOf(path: string): string {
+      return this.projects[path]?.lastBranch?.trim() ?? ''
+    },
+
+    /** 记住新建任务的分支选择；空串删键 */
+    setProjectBranch(path: string, branch: string): void {
+      const meta = this.ensureMeta(path)
+      const trimmed = branch.trim()
+      if (trimmed) meta.lastBranch = trimmed
+      else delete meta.lastBranch
     },
 
     /**

@@ -248,6 +248,7 @@ let subagentMocks: EventPayload[] = [
 const MOCK_STATE: EventPayload = {
   model: 'glm-5.3-flash:high',
   thinkingLevel: 'medium',
+  thinkingLevels: ['off', 'low', 'high', 'max'],
   isStreaming: false,
   sessionId: 'mock-session',
   sessionName: '预览会话',
@@ -1933,8 +1934,8 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
         isRepository: true,
         gitAvailable: true,
         repoRoot: String(args.cwd ?? 'F:\\demo'),
-        branch: 'main',
-        upstream: 'origin/main',
+        branch: 'master',
+        upstream: 'origin/master',
         detached: false,
         ahead: 2,
         behind: 0,
@@ -1949,7 +1950,7 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
       } as T
     case 'git_branches':
       return [
-        { name: 'main', isCurrent: true, upstream: 'origin/main', commit: 'e1c9bc4', timestamp: 1_790_493_573 },
+        { name: 'master', isCurrent: true, upstream: 'origin/master', commit: 'e1c9bc4', timestamp: 1_790_493_573 },
         { name: 'feature/git-panel', isCurrent: false, upstream: null, commit: 'a1b2c3d', timestamp: 1_790_400_000 },
       ] as T
     case 'git_log': {
@@ -1983,10 +1984,38 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
     case 'git_commit':
     case 'git_create_branch':
     case 'git_switch_branch':
+    case 'git_branch_delete':
+    case 'git_init':
+    case 'git_fetch':
     case 'git_discard':
     case 'git_pull':
     case 'git_push':
       return { ok: true, output: '（预览模式）', exitCode: 0 } as T
+    case 'git_worktree_list':
+      return [
+        {
+          path: 'F:/projects/ompDesktop',
+          head: '0f1e2d3c4b5a69788796a5b4c3d2e1f0a1b2c3d4',
+          branch: 'master',
+          detached: false,
+          bare: false,
+          locked: null,
+          prunable: null,
+          isMain: true,
+          managed: false,
+        },
+        {
+          path: 'C:/Users/preview/.omp/wt/feat-x-0123abcd',
+          head: 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678',
+          branch: 'feat/x',
+          detached: false,
+          bare: false,
+          locked: null,
+          prunable: null,
+          isMain: false,
+          managed: true,
+        },
+      ] as T
     // worktree：必须显式给形状。落到 default 会返回 undefined，调用方取 .path 直接
     // TypeError（被 catch 吞成「worktree 创建失败」），预览里这个开关等于不可验证。
     case 'git_worktree_create': {

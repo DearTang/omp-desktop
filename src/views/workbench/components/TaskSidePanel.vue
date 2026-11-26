@@ -41,6 +41,8 @@ const props = defineProps<{
   workspace?: string
   /** Git tab 打开时要定位的文件（工具卡路径按钮写入，GitPanel 消费后自持） */
   gitPreselectPath?: string
+  /** 仅项目级 tab（项目文件 / Git）：无会话宿主（欢迎态）用，子智能体与终端不渲染 */
+  projectOnly?: boolean
 }>()
 const emit = defineEmits<{ 'open-subagents': [] }>()
 
@@ -120,6 +122,14 @@ const TABS: Array<{ key: Exclude<SideTab, ''>; labelKey: string; icon: string }>
   { key: 'git', labelKey: 'omp.sideTabGit', icon: 'Share' },
 ]
 
+/**
+ * 无会话（欢迎态 / 新建任务）只有项目级 tab：项目文件与 Git 本就是按工作区
+ * 打开的，不该被「先开会话」挡住；子智能体 / 终端属于某个会话进程，没有就无从展示。
+ */
+const tabs = computed(() =>
+  props.projectOnly ? TABS.filter((tab) => tab.key === 'files' || tab.key === 'git') : TABS,
+)
+
 function tabCount(key: Exclude<SideTab, ''>): number {
   if (key === 'agents') return agentCount.value
   // 只有终端 tab 显示调用条数：新增 tab（如项目文件）若落进默认分支，
@@ -156,7 +166,7 @@ function focusRun(id: string): void {
     <!-- tab 条：点同一枚再点一次收起（三个 tab 全空即恢复全宽对话） -->
     <nav class="side-tabs" role="tablist">
       <button
-        v-for="tab in TABS"
+        v-for="tab in tabs"
         :key="tab.key"
         type="button"
         role="tab"

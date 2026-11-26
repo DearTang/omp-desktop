@@ -93,9 +93,9 @@ export function autoAskAnswers(
  * text 用 value 属性。与 omp 超时提交的 defaults（OJ/PE）同源，模型拿到的
  * 就是自己预填的表单原样——不会引入模型没见过的值。
  *
- * 返回 null 表示**不可自动作答**（有必填字段没有初值）：omp 对空 required
- * 整份拒绝（fH 的 "Required"/"Select at least one"），硬提交必败，调用方
- * 应退回弹窗等用户。
+ * 返回 null 表示**不可自动作答**（有必填字段没有初值）：模型没给推荐答案，
+ * 说明这项需要用户自己填；自动提交空值只会让模型收到一份没信息的表单。
+ * 这是完全访问档的产品语义，与 omp 的校验无关——19.2 起空必填不再被整份拒绝。
  */
 export function autoFormData(sections: OmpFormSection[]): Record<string, string | number | string[]> | null {
   const data: Record<string, string | number | string[]> = {}

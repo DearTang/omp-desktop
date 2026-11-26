@@ -120,7 +120,7 @@ describe('宿主的 grid 与拖拽', () => {
     // 主列必须带互补份数：fr 是份额比，写死 1fr 会得到 1:N 而不是 (100-N):N
     expect(WORKBENCH).toMatch(/minmax\(0, \$\{100 - settings\.sideWindowSplit\}fr\) 5px minmax\(320px, \$\{settings\.sideWindowSplit\}fr\)/)
     // 关闭时只有一列，消息流铺满
-    expect(WORKBENCH).toMatch(/:\s*'minmax\(0, 1fr\)',/)
+    expect(WORKBENCH).toMatch(/:\s*'minmax\(0, 1fr\)'/)
   })
 
   it('主副两侧份数之和恒为 100（fr 份额比，不是百分比）', () => {
@@ -199,7 +199,7 @@ describe('审计回归', () => {
   const WORKBENCH = read('src/views/workbench/index.vue')
 
   it('CRITICAL：grid 份额比必须互补（1fr:30fr 会让副窗口占 97%）', () => {
-    const block = WORKBENCH.match(/const sideGridStyle = computed[\s\S]{0,400}?\n\}\)/)?.[0] ?? ''
+    const block = WORKBENCH.match(/function gridColumns[\s\S]{0,400}?\n\}/)?.[0] ?? ''
     expect(block).toContain('100 - settings.sideWindowSplit')
     // 主列不许再写死 1fr
     expect(block).not.toMatch(/`minmax\(0, 1fr\) 5px/)

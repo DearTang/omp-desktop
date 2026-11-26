@@ -15,6 +15,7 @@ import type {
   LoginCaptureProfile,
   GitBranchEntry,
   GitCommandOutput,
+  GitWorktreeEntry,
   GitCommitFile,
   GitDiffResult,
   GitFileChange,
@@ -366,6 +367,7 @@ export const OMP_GC_FLAGS = [
   '--wal',
   '--stale',
   '--compress',
+  '--strip',
 ] as const
 export type OmpGcFlag = (typeof OMP_GC_FLAGS)[number]
 
@@ -1283,6 +1285,30 @@ export function gitCreateBranch(cwd: string | undefined, name: string, startPoin
 /** 切换到已有本地分支 */
 export function gitSwitchBranch(cwd: string | undefined, name: string): Promise<GitCommandOutput> {
   return invokeCommand<GitCommandOutput>('git_switch_branch', { cwd: cwd || null, name })
+}
+
+/** 删除本地分支；force=false 走 -d，未合并时由前端二次确认后传 true 走 -D */
+export function gitBranchDelete(
+  cwd: string | undefined,
+  name: string,
+  force = false,
+): Promise<GitCommandOutput> {
+  return invokeCommand<GitCommandOutput>('git_branch_delete', { cwd: cwd || null, name, force })
+}
+
+/** 非 git 项目初始化仓库（已是仓库时 Rust 侧直接返回成功） */
+export function gitInit(cwd?: string): Promise<GitCommandOutput> {
+  return invokeCommand<GitCommandOutput>('git_init', { cwd: cwd || null })
+}
+
+/** 抓取全部远端并清理已删除的远端分支（不动工作区） */
+export function gitFetch(cwd?: string): Promise<GitCommandOutput> {
+  return invokeCommand<GitCommandOutput>('git_fetch', { cwd: cwd || null })
+}
+
+/** 列出仓库的全部工作树（含主检出） */
+export function gitWorktreeList(cwd?: string): Promise<GitWorktreeEntry[]> {
+  return invokeCommand<GitWorktreeEntry[]>('git_worktree_list', { cwd: cwd || null })
 }
 
 /** 快进拉取。分叉时 git 会拒绝并把原因带回来（不会偷偷生成 merge commit） */

@@ -81,6 +81,7 @@ import ToolsPanel from './components/ToolsPanel.vue'
 import TerminalPanel from './components/TerminalPanel.vue'
 import ShortcutsPanel from './components/ShortcutsPanel.vue'
 import UsagePanel from './components/UsagePanel.vue'
+import ProjectsPanel from './components/ProjectsPanel.vue'
 import AboutUpdateSection from '@/views/workbench/components/AboutUpdateSection.vue'
 import OmpGcPanel from './components/OmpGcPanel.vue'
 
@@ -395,7 +396,7 @@ onMounted(() => {
   void ensureModelCatalogFresh().catch(() => undefined)
 })
 
-const sectionKeys = ['basic', 'appearance', 'terminal', 'shortcuts', 'model', 'context', 'evolution', 'autoSwitch', 'autoRetry', 'prompts', 'personas', 'ompConfig', 'subagents', 'mcp', 'skills', 'commands', 'hooks', 'tools', 'plugins', 'usage', 'remote', 'about'] as const
+const sectionKeys = ['basic', 'projects', 'appearance', 'terminal', 'shortcuts', 'model', 'context', 'evolution', 'autoSwitch', 'autoRetry', 'prompts', 'personas', 'ompConfig', 'subagents', 'mcp', 'skills', 'commands', 'hooks', 'tools', 'plugins', 'usage', 'remote', 'about'] as const
 type SectionKey = (typeof sectionKeys)[number]
 
 const activeKey = ref<SectionKey>('basic')
@@ -493,6 +494,8 @@ watch(
 
 const sections = computed<SettingsSection[]>(() => [
   { key: 'basic', label: t('omp.settingsBasic'), icon: 'FolderOpened' },
+  // 项目管理：集中登记 / 编辑 / 归档项目（侧栏只显示有会话或被登记的项目）
+  { key: 'projects', label: t('omp.settingsProjects'), icon: 'Collection' },
   { key: 'appearance', label: t('omp.settingsAppearance'), icon: 'Brush' },
   { key: 'terminal', label: t('omp.settingsTerminal'), icon: 'Terminal' },
   { key: 'shortcuts', label: t('omp.settingsShortcuts'), icon: 'Menu' },
@@ -521,7 +524,7 @@ const sections = computed<SettingsSection[]>(() => [
 
 /** 左侧菜单分组（对齐 zcode-assistant 排版）：组标题不可点，仅做视觉分区 */
 const SECTION_GROUPS: Array<{ titleKey: 'omp.settingsGroupGeneral' | 'omp.settingsGroupAgent' | 'omp.settingsGroupData'; keys: SectionKey[] }> = [
-  { titleKey: 'omp.settingsGroupGeneral', keys: ['basic', 'appearance', 'terminal', 'shortcuts', 'model', 'context', 'evolution'] },
+  { titleKey: 'omp.settingsGroupGeneral', keys: ['basic', 'projects', 'appearance', 'terminal', 'shortcuts', 'model', 'context', 'evolution'] },
   { titleKey: 'omp.settingsGroupAgent', keys: ['autoSwitch', 'autoRetry', 'prompts', 'personas', 'ompConfig', 'subagents', 'mcp', 'skills', 'commands', 'hooks', 'tools', 'plugins'] },
   { titleKey: 'omp.settingsGroupData', keys: ['usage', 'remote', 'about'] },
 ]
@@ -1221,14 +1224,6 @@ function backToWorkbench() {
           </div>
           <p class="block-hint">{{ t('omp.maxLiveSessionsMemoryHint') }}</p>
 
-          <!-- 会话级 worktree：新建会话先建 wt 时间戳分支与独立工作树，原检出目录不动 -->
-          <div class="field-row">
-            <span class="field-label">{{ t('omp.worktreeToggle') }}</span>
-            <div class="field-control">
-              <MyToggle v-model="settings.worktreePerSession" :aria-label="t('omp.worktreeToggle')" />
-            </div>
-          </div>
-          <p v-if="settings.worktreePerSession" class="block-hint">{{ t('omp.worktreeHint') }}</p>
 
           <!-- 压缩阈值已统一收到引擎侧，入口在「模型管理 → 压缩阈值」；
                这里只留一句指路，不再放第二套阈值控件 -->
@@ -1519,6 +1514,9 @@ function backToWorkbench() {
         <!-- 宠物管理：当前宠物预览 + 官网代码导入 + 本地宠物库 -->
         <PetBrowser v-model="petBrowserOpen" />
       </template>
+
+      <!-- 项目管理：集中增删改与归档入口（侧栏项目右键是快捷通道，这里是管理视图） -->
+      <ProjectsPanel v-if="activeKey == 'projects'" />
 
       <template v-if="activeKey == 'terminal'">
         <TerminalPanel />

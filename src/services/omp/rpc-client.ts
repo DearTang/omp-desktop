@@ -1415,8 +1415,8 @@ export class OmpSession {
     const request = this.state.uiRequests.find((item) => item.id === requestId && item.kind === method)
     if (!request) return
     // form（omp 19.1.0+ 的 ask 工具）：按字段初值提交（checked/selected/value 即
-    // 模型的推荐答案，与 omp 超时提交的 defaults 同源）；必填空值时降级弹窗——
-    // omp 对空 required 整份拒绝，自动提交等于必败。
+    // 模型的推荐答案，与 omp 超时提交的 defaults 同源）；必填没有初值时留给用户——
+    // 自动交空表单等于替用户回了一句没有信息的话，不是载荷失败。
     if (method === 'form') {
       const data = autoFormData(request.form?.sections ?? [])
       if (!data) return

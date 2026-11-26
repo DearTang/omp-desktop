@@ -262,6 +262,16 @@ function dirCountOf(path: string): number {
   return gitStatus.value?.dirCounts.get(path) ?? 0
 }
 
+/**
+ * 文件的行级变更量（+N/-N）：git status 已带 numstat，树里直接显示，
+ * 不必打开文件或 Git 面板才知道改了多少行。未跟踪 / 无变更为 null。
+ */
+function lineStatOf(path: string): { added: number; removed: number } | null {
+  const change = gitStatus.value?.changes.get(path)
+  if (!change || (!change.added && !change.removed)) return null
+  return change
+}
+
 /** 目录内混合状态的代表优先级：删除最要紧，其次修改，再次重命名，最后新增 */
 const DIR_KIND_PRIORITY: Record<GitChangeKind, number> = {
   deleted: 0,
@@ -520,6 +530,11 @@ function messageText(cause: unknown): string {
             :class="gitMarkOf(data.path)?.cls"
             :title="gitMarkOf(data.path)?.title"
           >{{ gitMarkOf(data.path)?.letter }}</span>
+          <!-- 行级变更量：+N/-N 直接可见（不用打开文件或 Git 面板） -->
+          <span v-if="!data.isDir && lineStatOf(data.path)" class="file-tree-stat" aria-hidden="true">
+            <span v-if="lineStatOf(data.path)?.added" class="is-added">+{{ lineStatOf(data.path)?.added }}</span>
+            <span v-if="lineStatOf(data.path)?.removed" class="is-removed">-{{ lineStatOf(data.path)?.removed }}</span>
+          </span>
           <!-- 目录角标：递归变更文件数，颜色跟随目录内代表状态 -->
           <span
             v-if="data.isDir && dirCountOf(data.path) > 0"
@@ -752,6 +767,17 @@ function messageText(cause: unknown): string {
 .file-tree-git.is-added { color: var(--success); background: color-mix(in srgb, var(--success) 16%, transparent); }
 .file-tree-git.is-deleted { color: var(--danger); background: color-mix(in srgb, var(--danger) 16%, transparent); }
 .file-tree-git.is-renamed { color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent); }
+
+/* 行级变更量：与 GitPanel 的 .git-stats 同色语义，字重压低避免抢文件名 */
+.file-tree-stat {
+  flex: none;
+  display: inline-flex;
+  gap: 4px;
+  font: 500 9px/1 var(--font-mono);
+}
+
+.file-tree-stat .is-added { color: var(--success); }
+.file-tree-stat .is-removed { color: var(--danger); }
 
 /* 目录角标：递归变更数，弱化底色避免与选中态打架；文字/描边跟随代表状态色 */
 .file-tree-count {

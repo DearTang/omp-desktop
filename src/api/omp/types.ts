@@ -281,10 +281,29 @@ export interface OmpFormField {
   required: boolean
 }
 
+/** 表单里的一张图片（`<img src>`）：http(s)、data: 或本地路径 */
+export interface OmpFormMediaImage {
+  kind: 'img'
+  /** 原始 src（已去空白）；协议判定在渲染层做 */
+  src: string
+  /** alt 文字（可为空） */
+  alt: string
+}
+
+/** 表单里的内联 `<svg>`：outerHTML 原样交给渲染层净化 */
+export interface OmpFormMediaSvg {
+  kind: 'svg'
+  markup: string
+}
+
+export type OmpFormMedia = OmpFormMediaImage | OmpFormMediaSvg
+
 /** 表单的一个分区（`<fieldset><legend>` 或顶层无标题区） */
 export interface OmpFormSection {
   title: string
   fields: OmpFormField[]
+  /** 该分区里的插图（omp 的 ask 表单支持 `<img>` 与内联 `<svg>`），按出现顺序 */
+  media: OmpFormMedia[]
 }
 
 /** 目标生命周期状态（omp GoalStatus） */
@@ -890,6 +909,33 @@ export interface MinimaxCreditStatus {
   fallbackEnabled: boolean
   /** 脱敏账号标识，仅供确认读到哪个账号 */
   accountLabel: string
+  /**
+   * MiniMax Code 账户积分池（付费 + 免费/签到）。
+   *
+   * 走 OAuth 通道（该供应商自己的 MiniMax Code 登录态），未登录 / 查询失败为 null；
+   * 面板按「只有订阅积分」降级展示，不影响上面的余额与开关。
+   */
+  opCredits?: MinimaxOpCredits | null
+  /**
+   * 该供应商是否已登录 MiniMax Code（OAuth）。
+   * 用来区分「没登录所以没有积分池」与「登录了但账号没有免费积分」。
+   */
+  codeAuthed?: boolean
+}
+
+/**
+ * MiniMax Code 账户积分池：`op_credit_summary` 的三个余额（整数）。
+ *
+ * 服务端给字符串小数，Rust 侧已取整数部分——与 MiniMax Code 客户端的显示一致
+ * （免费为 0 时客户端只显示付费那一个数）。
+ */
+export interface MinimaxOpCredits {
+  /** 合计（付费 + 免费） */
+  total: number
+  /** 付费积分剩余（订阅 / 充值） */
+  purchased: number
+  /** 免费积分剩余（签到奖励等；不可用于图片/视频生成） */
+  free: number
 }
 
 /** 写入「积分自动消耗」开关的结果；值是服务端回读值，用它回滚 UI 最可靠。 */
@@ -1873,6 +1919,24 @@ export interface GitBranchEntry {
   commit: string | null
   /** committer 时间（epoch 秒） */
   timestamp: number | null
+}
+
+/** 一个工作树（Rust git_worktree_list） */
+export interface GitWorktreeEntry {
+  path: string
+  head: string | null
+  /** 检出的本地分支短名；detached / 裸仓库为 null */
+  branch: string | null
+  detached: boolean
+  bare: boolean
+  /** 有值即被锁定（值可能是空串） */
+  locked: string | null
+  /** 有值即可被 prune（通常是目录已不存在） */
+  prunable: string | null
+  /** 主工作树（用户平时打开的检出） */
+  isMain: boolean
+  /** 路径在 omp 管理的 ~/.omp/wt 下，允许从这里移除 */
+  managed: boolean
 }
 
 /** 单条提交（Rust git_log） */

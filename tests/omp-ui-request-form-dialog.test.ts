@@ -10,7 +10,7 @@
  * - 提交键是控件 name，多选发字符串数组、number 发数字（omp YSp 的 lpl/rot
  *   校验对类型与字段名都是整份拒绝）；
  * - HTML 里的 checked/selected 作为初值预选（模型的推荐答案）；
- * - 必填未齐时提交按钮禁用（空 required 同样整份被拒）。
+ * - 必填未齐不再禁用提交：omp 19.2 起只标记缺失项、照样收下应答。
  */
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -111,7 +111,7 @@ describe('UiRequestDialog form 分支', () => {
     wrapper.unmount()
   })
 
-  it('必填未齐时提交按钮禁用（空 required 会被 omp 整份拒绝）', async () => {
+  it('必填未齐时仍可提交（omp 19.2 只标记缺失项，不拦截应答）', async () => {
     const { respondUi, state } = sessionWithForm(
       '<form><input type="text" name="why" required placeholder="说明原因"></form>',
     )
@@ -121,10 +121,13 @@ describe('UiRequestDialog form 分支', () => {
     const submit = [...document.querySelectorAll<HTMLButtonElement>('.my-button')].find((button) =>
       (button.textContent ?? '').includes('确认'),
     )
-    expect(submit?.disabled, '必填文本为空时禁用').toBe(true)
+    expect(submit?.disabled, '必填文本为空时不再禁用').toBe(false)
+    expect(document.body.textContent, '仍给出未填完提示').toContain('也可以直接提交')
     submit?.click()
     await flushPromises()
-    expect(respondUi).not.toHaveBeenCalled()
+    expect(respondUi).toHaveBeenCalledTimes(1)
+    const [, fields] = respondUi.mock.calls[0] as [string, Record<string, unknown>]
+    expect(fields.data, '空必填原样提交').toEqual({ why: '' })
 
     wrapper.unmount()
   })

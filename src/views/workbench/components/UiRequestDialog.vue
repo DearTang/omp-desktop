@@ -10,7 +10,8 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useLocale } from '@/composables/useLocale'
 import { MyButton, MyDialog, MyIcon, MyInput, MyTextArea, notify } from '@/components/MyUI'
-import { openExternalUrl } from '@/api/omp/commands'
+import { openExternalUrl, readImageFile } from '@/api/omp/commands'
+import AppImageViewer from '@/components/AppImageViewer.vue'
 import {
   ASK_TIMEOUT_MINUTES_MAX,
   ASK_TIMEOUT_MINUTES_MIN,
@@ -1062,14 +1063,127 @@ function resetFormDrafts(): void {
   formDrafts.value = drafts
 }
 
+/* ---------- form 插图：http/data 直渲，本地读图，内联 SVG 转图片文档 ---------- */
+
+/** `sectionIndex:mediaIndex` → 可渲染的图片 URL */
+const formMediaUrls = ref<Record<string, string>>({})
+const mediaPreviewOpen = ref(false)
+const mediaPreviewUrls = ref<string[]>([])
+const mediaPreviewIndex = ref(0)
+/** 解析批次号：快速切换表单时丢弃上一批的异步结果 */
+let mediaRun = 0
+
+function mediaKey(sectionIndex: number, mediaIndex: number): string {
+  return `${sectionIndex}:${mediaIndex}`
+}
+
+/**
+ * `<img src>` 的本地路径：file: URL 与相对路径都归一到文件系统路径。
+ * 相对路径按会话 cwd 展开；没有 cwd（远程端替身）返回空串，由调用方降级。
+ */
+function localMediaPath(src: string): string {
+  let raw = src
+  if (/^file:\/\//i.test(raw)) {
+    raw = raw.replace(/^file:\/\//i, '')
+    if (/^\/[A-Za-z]:\//.test(raw)) raw = raw.slice(1)
+  }
+  try {
+    raw = decodeURIComponent(raw)
+  } catch {
+    // 非法百分号编码：保留原样，让 Rust 侧报「文件不存在」
+  }
+  if (/^[A-Za-z]:[\\/]/.test(raw) || raw.startsWith('/') || raw.startsWith('\\\\')) return raw
+  const cwd = props.session?.cwd?.trim()
+  if (!cwd) return ''
+  return `${cwd.replace(/[\\/]+$/, '')}/${raw}`
+}
+
+/**
+ * 内联 SVG → data URL。用 `<img>` 渲染而不是 v-html：浏览器把 SVG 图片文档
+ * 按静态图片处理，脚本不执行、外部资源不加载；下面的正则只做纵深防御
+ * （移除 script / foreignObject / 事件属性），不作为安全边界。
+ */
+function svgDataUrl(markup: string): string {
+  const cleaned = markup
+    .replace(/<script\b[\s\S]*?<\/script>/gi, '')
+    .replace(/<foreignObject\b[\s\S]*?<\/foreignObject>/gi, '')
+    .replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(cleaned)}`
+}
+
+async function resolveFormMedia(): Promise<void> {
+  const run = ++mediaRun
+  const urls: Record<string, string> = {}
+  const sections = request.value?.form?.sections ?? []
+  for (let sectionIndex = 0; sectionIndex < sections.length; sectionIndex++) {
+    const media = sections[sectionIndex].media
+    for (let mediaIndex = 0; mediaIndex < media.length; mediaIndex++) {
+      const item = media[mediaIndex]
+      const key = mediaKey(sectionIndex, mediaIndex)
+      if (item.kind === 'svg') {
+        urls[key] = svgDataUrl(item.markup)
+        continue
+      }
+      if (/^(data:|https?:)/i.test(item.src)) {
+        urls[key] = item.src
+        continue
+      }
+      // 其他协议（ftp: 等）不加载；file: 与相对路径走本地读取。
+      // 不按 isTauriRuntime 拦截：远程端没有 cwd 时相对路径已被 localMediaPath 拒绝，
+      // 绝对路径仍可经命令代理（read_image_file 在远程策略里是 read）读到。
+      if (/^[a-z][a-z0-9+.-]*:/i.test(item.src) && !/^file:/i.test(item.src)) continue
+      const path = localMediaPath(item.src)
+      if (!path) continue
+      try {
+        const file = await readImageFile(path)
+        urls[key] = `data:${file.mimeType};base64,${file.data}`
+      } catch {
+        // 文件不存在/过大/不是图片：模板按「未加载」占位
+      }
+    }
+  }
+  if (run !== mediaRun) return
+  formMediaUrls.value = urls
+}
+
+function clearFormMedia(): void {
+  mediaRun += 1
+  formMediaUrls.value = {}
+  mediaPreviewOpen.value = false
+}
+
+function openMediaPreview(sectionIndex: number, mediaIndex: number): void {
+  const media = request.value?.form?.sections[sectionIndex]?.media ?? []
+  const urls: string[] = []
+  let target = 0
+  for (let index = 0; index < media.length; index++) {
+    const url = formMediaUrls.value[mediaKey(sectionIndex, index)]
+    if (!url) continue
+    if (index === mediaIndex) target = urls.length
+    urls.push(url)
+  }
+  if (!urls.length) return
+  mediaPreviewUrls.value = urls
+  mediaPreviewIndex.value = target
+  mediaPreviewOpen.value = true
+}
+
 // immediate：组件挂载时队列头可能已是 notify/open_url（用户离开工作台期间 omp 发来请求、
 // 或切换任务重挂组件），不立即处理会永不应答并卡死整个 UI 请求队列
 watch(request, (current, previous) => {
-  if (!current) return
+  if (!current) {
+    clearFormMedia()
+    return
+  }
   if (current.kind === 'input') inputValue.value = ''
   if (current.kind === 'editor') editorValue.value = ''
   if (current.kind === 'ask') resetAskDrafts()
-  if (current.kind === 'form') resetFormDrafts()
+  if (current.kind === 'form') {
+    resetFormDrafts()
+    void resolveFormMedia()
+  } else {
+    clearFormMedia()
+  }
   // ask/form 之外不接超时：停掉上一个 ask 的表，否则倒计时会在别的弹窗上
   // 继续跑并替用户提交一份早已失效的答案。
   if (current.kind !== 'ask') stopAskTimer()
@@ -1261,17 +1375,21 @@ function toggleFormChoice(field: OmpFormField, value: string): void {
   formDrafts.value = { ...formDrafts.value, [field.name]: draft }
 }
 
-/** 必填项是否都有值：choice 至少一项、text 非空（omp YSp 拒空 required） */
-const formComplete = computed(() => {
+/**
+ * 必填项是否还有空的：只用于提示，**不再阻止提交**。
+ * omp 19.2 起表单校验只标记缺失项、照样收下应答；禁用提交会让用户无法
+ * 用一句空答案回话（19.2 的明确行为）。
+ */
+const formIncomplete = computed(() => {
   for (const section of request.value?.form?.sections ?? []) {
     for (const field of section.fields) {
       if (!field.required) continue
       const draft = formDraft(field.name)
-      if (field.kind === 'choice' && draft.choice.length === 0) return false
-      if (field.kind === 'text' && !draft.text.trim()) return false
+      if (field.kind === 'choice' && draft.choice.length === 0) return true
+      if (field.kind === 'text' && !draft.text.trim()) return true
     }
   }
-  return true
+  return false
 })
 
 /**
@@ -1546,7 +1664,11 @@ function confirmForm(): void {
            渲染，choice 复用选项卡片（radio/checkbox 语义），text 走输入框。 -->
       <div v-else-if="request.kind === 'form'" class="ui-request-form">
         <template v-if="request.form?.sections?.length">
-          <div v-for="section in request.form.sections" :key="section.title || section.fields[0]?.name" class="form-section">
+          <div
+            v-for="(section, sectionIndex) in request.form.sections"
+            :key="section.title || section.fields[0]?.name || `media-${sectionIndex}`"
+            class="form-section"
+          >
             <p v-if="section.title" class="form-section-title">{{ section.title }}</p>
             <div v-for="field in section.fields" :key="field.name" class="form-field">
               <div class="form-field-head">
@@ -1597,11 +1719,37 @@ function confirmForm(): void {
                 @update:model-value="(value: string) => { formDraft(field.name).text = value }"
               />
             </div>
+            <!-- 插图：http/data 直接显示；本地图经 read_image_file 读成 data URL；
+                 内联 SVG 转成图片文档；加载不了的显示文件名占位 -->
+            <div v-if="section.media.length" class="form-media">
+              <template v-for="(item, mediaIndex) in section.media" :key="`${sectionIndex}-${mediaIndex}`">
+                <button
+                  v-if="formMediaUrls[mediaKey(sectionIndex, mediaIndex)]"
+                  type="button"
+                  class="form-media-thumb"
+                  :title="t('omp.messageImageZoom')"
+                  @click="openMediaPreview(sectionIndex, mediaIndex)"
+                >
+                  <img
+                    :src="formMediaUrls[mediaKey(sectionIndex, mediaIndex)]"
+                    :alt="item.kind === 'img' ? (item.alt || t('omp.messageImageAlt')) : 'SVG'"
+                    loading="lazy"
+                    referrerpolicy="no-referrer"
+                  />
+                </button>
+                <p v-else class="form-media-missing">
+                  {{ t('omp.formImageUnavailable', { name: item.kind === 'img' ? (item.alt || item.src) : 'SVG' }) }}
+                </p>
+              </template>
+            </div>
           </div>
         </template>
+        <p v-if="request.form?.sections?.length && formIncomplete" class="ui-request-message ui-request-message--hint">
+          {{ t('omp.formIncompleteHint') }}
+        </p>
         <!-- 解析失败（DOMParser 缺席 / html 超限 / 无控件）：明确告知只能关闭，
              比「交互请求（仅支持关闭）」的泛化文案多点定位信息 -->
-        <p v-else class="ui-request-message">{{ t('omp.formParseFailed') }}</p>
+        <p v-if="!request.form?.sections?.length" class="ui-request-message">{{ t('omp.formParseFailed') }}</p>
       </div>
 
     </template>
@@ -1669,9 +1817,9 @@ function confirmForm(): void {
           </div>
           <div class="ui-request-actions">
             <MyButton @click="cancel">{{ t('common.cancel') }}</MyButton>
-            <!-- 必填未齐时禁用：omp 对空 required 是整份拒绝（fH 的
-                 "Required"/"Select at least one"），点了也白点 -->
-            <MyButton variant="primary" :disabled="!formComplete" @click="confirmForm">
+            <!-- omp 19.2 起必填/pattern 只标记不拦截：按钮始终可点，
+                 未填项由上方提示说明，用户可以用空答案直接回话 -->
+            <MyButton variant="primary" @click="confirmForm">
               {{ t('common.confirm') }}
             </MyButton>
           </div>
@@ -1681,6 +1829,13 @@ function confirmForm(): void {
         <MyButton @click="cancel">{{ t('common.close') }}</MyButton>
       </template>
     </template>
+
+    <AppImageViewer
+      v-if="mediaPreviewOpen && mediaPreviewUrls.length"
+      :urls="mediaPreviewUrls"
+      :initial-index="mediaPreviewIndex"
+      @close="mediaPreviewOpen = false"
+    />
   </MyDialog>
 </template>
 
@@ -1691,6 +1846,11 @@ function confirmForm(): void {
   color: var(--text-primary);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+
+  /* 未填完的提示：说明可以照提交，不改变提交能力 */
+  &--hint {
+    color: var(--warning);
+  }
 }
 
 /* ---------- form：omp 19.1.0+ 的 ask 工具表单 ---------- */
@@ -1745,6 +1905,41 @@ function confirmForm(): void {
     color: var(--warning);
     border-color: color-mix(in oklab, var(--warning) 40%, transparent);
   }
+}
+
+/* form 插图：缩略图与消息图片同尺寸口径，点击进 AppImageViewer */
+.form-media {
+  display: flex;
+  flex-wrap: wrap;
+  gap: $space-2;
+}
+
+.form-media-thumb {
+  display: block;
+  padding: 2px;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-sm;
+  background: var(--bg-surface);
+  cursor: zoom-in;
+
+  img {
+    display: block;
+    max-width: 240px;
+    max-height: 150px;
+    object-fit: contain;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+}
+
+.form-media-missing {
+  margin: 0;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+  overflow-wrap: anywhere;
 }
 
 /* ---------- select：审核选项卡片 ---------- */

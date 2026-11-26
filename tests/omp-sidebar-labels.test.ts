@@ -361,11 +361,10 @@ describe('侧栏：标注菜单契约', () => {
     expect(trigger, '主菜单展开后应渲染出带钩子类的触发器').toBeTruthy()
     // 钩子在主菜单这一行内部，:has(.wb-label-submenu) 才成立
     expect(trigger!.closest('.my-dropdown__item'), '触发器应在主菜单的菜单行里').toBeTruthy()
-    // 按钮是触发器的直接子元素：它的 width:100% 直接相对触发器，中间没有别的包装
-    expect(
-      [...trigger!.children].some((child) => child.classList.contains('wb-label-submenu-trigger')),
-      '色板按钮应是触发器的直接子元素',
-    ).toBe(true)
+    // myui 1.48.8 起单元素插槽走 as-child：触发器直接就是那枚 button
+    // （class="my-dropdown__trigger wb-label-submenu-trigger"），不再多包一层。
+    // 全局铺满规则挂在这个类上，所以它必须仍在触发器自身。
+    expect(trigger!.classList.contains('wb-label-submenu-trigger'), '色板按钮应就是触发器本身').toBe(true)
     wrapper.unmount()
   })
 

@@ -22,6 +22,8 @@ import { readProjectFile } from '@/services/omp/file-tree'
 import { ensureFileHighlight, highlightLanguageOf, highlightLines } from '@/services/omp/file-highlight'
 import { gitDiff, gitStatus } from '@/api/omp/commands'
 import type { GitChangeSection, GitDiffResult } from '@/api/omp/types'
+import { escapeHtml } from '@/utils/html'
+import { inlineDiffOf } from '@/services/omp/diff-lines'
 import {
   GIT_PANEL_OPEN_EVENT,
   toRepoRelativePath,
@@ -148,6 +150,8 @@ async function loadChange(): Promise<void> {
     change.value = status.isRepository
       ? (workspaceStatusOf(status, cwd).changes.get(props.path) ?? null)
       : null
+    // 有变更就直接拉 diff：源码视图要叠行级标记，不能等用户点「变更」才发请求
+    if (change.value) void loadDiff()
   } catch {
     // 查不到变更只是不显示变更页，不打断源码预览
     if (seq !== changeSeq) return
@@ -196,9 +200,11 @@ async function loadDiff(): Promise<void> {
   }
 }
 
-watch(view, (next) => {
-  if (next === 'changes' && !diff.value && !diffLoading.value) void loadDiff()
-})
+function onLinePointerDown(event: PointerEvent, line: RenderLine): void {
+  const index = line.sourceIndex
+  if (index === null) return
+  selection.begin(event.currentTarget as HTMLElement, props.path, index + 1, lines.value.length)(event)
+}
 
 /** Git 面板开关在 workbench 手里，走 window 事件送达（与文件树按钮同惯例） */
 function openGitPanel(): void {
@@ -216,6 +222,49 @@ const highlighted = computed(() => {
 })
 
 const selection = useSelectionDrag()
+
+/**
+ * 源码视图的渲染行：源码行 + 由 diff 推出的删除行（插在原文对应位置）。
+ *
+ * 打开文件即带行级变更着色，不必切到「变更」分段——这是用户诉求：
+ * 「具体文件需要能直接看到行级变更信息」。
+ *
+ * shortcut: 锚点只按新文件行号推。预览被截断（truncated）时，截断点之后的
+ * 删除行会堆到末尾；此时 diff 与正文本来就不一致，不额外处理。
+ */
+interface RenderLine {
+  kind: 'ctx' | 'add' | 'del'
+  /** 源码行索引（0 基）；删除行没有源码行（不可拖拽） */
+  sourceIndex: number | null
+  /** 行号：源码行取新文件行号，删除行取旧文件行号 */
+  no: number | null
+  html: string
+}
+
+const inline = computed(() => (diff.value?.patch ? inlineDiffOf(diff.value.patch) : null))
+
+const renderLines = computed<RenderLine[]>(() => {
+  const source = lines.value
+  const marks = inline.value
+  const out: RenderLine[] = []
+  const pushRemovals = (anchor: number): void => {
+    for (const line of marks?.removals.get(anchor) ?? []) {
+      out.push({ kind: 'del', sourceIndex: null, no: line.oldNo, html: escapeHtml(line.text.slice(1)) })
+    }
+  }
+  pushRemovals(0)
+  source.forEach((_, index) => {
+    pushRemovals(index + 1)
+    out.push({
+      kind: marks?.added.has(index + 1) ? 'add' : 'ctx',
+      sourceIndex: index,
+      no: index + 1,
+      html: highlighted.value[index] ?? '',
+    })
+  })
+  pushRemovals(source.length + 1)
+  return out
+})
 
 /**
  * 预览面板的键盘契约：Esc 关闭 + 打开时把焦点移进来（键盘用户从预览开始，
@@ -236,7 +285,11 @@ function onRootKeydown(event: KeyboardEvent): void {
 }
 
 /** 行号文本：预览可能上万行，等宽数字才不会在滚动时左右抖 */
-const gutterWidth = computed(() => `${String(lines.value.length).length + 1}ch`)
+const gutterWidth = computed(() => {
+  // 删除行显示的是旧文件行号，可能比新文件行数多一位；按两者最大值算宽度，避免截断
+  const maxNo = renderLines.value.reduce((max, line) => Math.max(max, line.no ?? 0), 0)
+  return `${Math.max(String(lines.value.length).length, String(maxNo).length) + 1}ch`
+})
 
 const metaText = computed(() => {
   const parts = [t('omp.rawOutputLines', { n: lines.value.length })]
@@ -326,17 +379,22 @@ function rowAttrs(index: number) {
       <div v-else-if="!loading && lines.length === 0" class="file-view-empty">{{ t('omp.fileViewEmpty') }}</div>
       <div v-else class="file-view-body">
         <div class="file-view-gutter" :style="{ width: gutterWidth }" aria-hidden="true">
-          <span v-for="(_, index) in lines" :key="`g${index}`">{{ index + 1 }}</span>
+          <span
+            v-for="(line, index) in renderLines"
+            :key="`g${index}`"
+            :class="`is-${line.kind}`"
+          ><span v-if="line.kind !== 'ctx'" class="file-view-sign">{{ line.kind === 'add' ? '+' : '-' }}</span>{{ line.no }}</span>
         </div>
         <div class="file-view-text">
           <div
-            v-for="(html, index) in highlighted"
+            v-for="(line, index) in renderLines"
             :key="`l${index}`"
             class="file-view-line"
-            v-bind="rowAttrs(index)"
-            @pointerdown="selection.begin($event.currentTarget as HTMLElement, props.path, index + 1, lines.length)($event)"
+            :class="`is-${line.kind}`"
+            v-bind="line.sourceIndex === null ? {} : rowAttrs(line.sourceIndex)"
+            @pointerdown="onLinePointerDown($event, line)"
           >
-            <code class="hljs" v-html="html || '&#8203;'" />
+            <code class="hljs" v-html="line.html || '&#8203;'" />
           </div>
         </div>
       </div>
@@ -506,6 +564,29 @@ function rowAttrs(index: number) {
     background: transparent;
     padding: 0;
   }
+}
+
+/* 行级变更：新增行绿底、被删除行以红底插在原位置（写在 :hover 之后，
+   变更行的底色优先于悬停高亮） */
+.file-view-line.is-add {
+  background: color-mix(in srgb, var(--success) 16%, transparent);
+}
+
+.file-view-line.is-del {
+  background: color-mix(in srgb, var(--danger) 18%, transparent);
+  color: var(--danger);
+}
+
+.file-view-gutter span.is-add {
+  color: var(--success);
+}
+
+.file-view-gutter span.is-del {
+  color: var(--danger);
+}
+
+.file-view-sign {
+  margin-right: 2px;
 }
 
 .file-view-empty,

@@ -1159,6 +1159,75 @@ pub async fn git_switch_branch(cwd: Option<String>, name: String) -> Result<GitC
         .map_err(|e| format!("git 切换分支任务异常：{e}"))?
 }
 
+fn git_branch_delete_impl(cwd: Option<String>, name: String, force: bool) -> Result<GitCommandOutput, String> {
+    let workspace = project_root(cwd.as_deref())?;
+    let repo = locate_repo(&workspace)?;
+    let name = check_ref_name(&name, "分支名")?;
+    // 当前分支不能删：`git branch -d` 自己也会拒绝，但前端要能拿到明确原因，
+    // 而不是一句从英文报错里猜出来的「not fully merged」。
+    let current = run_git_text(&args_of(&["rev-parse", "--abbrev-ref", "HEAD"]), &repo.root, READ_TIMEOUT)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if current == name {
+        return Err("不能删除当前分支，请先切换到其他分支".to_string());
+    }
+    let flag = if force { "-D" } else { "-d" };
+    run_git_mutation(&args_of(&["branch", flag, &name]), &repo.root, WRITE_TIMEOUT)
+}
+
+/// 删除本地分支。force=false 走 `-d`（未合并会被拒绝），前端二次确认后传 true 走 `-D`。
+#[tauri::command]
+pub async fn git_branch_delete(
+    cwd: Option<String>,
+    name: String,
+    force: Option<bool>,
+) -> Result<GitCommandOutput, String> {
+    let force = force.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || git_branch_delete_impl(cwd, name, force))
+        .await
+        .map_err(|e| format!("git 删除分支任务异常：{e}"))?
+}
+
+fn git_init_impl(cwd: Option<String>) -> Result<GitCommandOutput, String> {
+    let workspace = project_root(cwd.as_deref())?;
+    if locate_repo(&workspace).is_ok() {
+        return Ok(GitCommandOutput {
+            ok: true,
+            output: "当前目录已经是 Git 仓库".to_string(),
+            exit_code: Some(0),
+        });
+    }
+    // 分支名交给 git 自己的 init.defaultBranch 决定：这里强行 `-b master` 会与
+    // 用户全局配置打架，空仓库的首个分支由首次提交时 git 报出的名字为准。
+    run_git_mutation(&args_of(&["init"]), &workspace, WRITE_TIMEOUT)
+}
+
+#[tauri::command]
+pub async fn git_init(cwd: Option<String>) -> Result<GitCommandOutput, String> {
+    tauri::async_runtime::spawn_blocking(move || git_init_impl(cwd))
+        .await
+        .map_err(|e| format!("git 初始化任务异常：{e}"))?
+}
+
+fn git_fetch_impl(cwd: Option<String>) -> Result<GitCommandOutput, String> {
+    let workspace = project_root(cwd.as_deref())?;
+    let repo = locate_repo(&workspace)?;
+    // 只抓远端引用并清理已删除的远端分支，不动工作区；ahead/behind 由随后的 status 重算。
+    run_git_mutation(
+        &args_of(&["fetch", "--all", "--prune"]),
+        &repo.root,
+        NETWORK_TIMEOUT,
+    )
+}
+
+#[tauri::command]
+pub async fn git_fetch(cwd: Option<String>) -> Result<GitCommandOutput, String> {
+    tauri::async_runtime::spawn_blocking(move || git_fetch_impl(cwd))
+        .await
+        .map_err(|e| format!("git 抓取远端任务异常：{e}"))?
+}
+
 fn git_pull_impl(cwd: Option<String>) -> Result<GitCommandOutput, String> {
     let workspace = project_root(cwd.as_deref())?;
     let repo = locate_repo(&workspace)?;
@@ -1709,6 +1778,132 @@ pub struct SessionWorktreeCreated {
     pub base_commit: String,
 }
 
+/// `git worktree list --porcelain` 的一条记录（解析中间态）。
+struct RawWorktree {
+    path: String,
+    head: Option<String>,
+    branch: Option<String>,
+    detached: bool,
+    bare: bool,
+    locked: Option<String>,
+    prunable: Option<String>,
+}
+
+/// 解析 `git worktree list --porcelain`：记录之间用空行分隔，每个记录以
+/// `worktree <path>` 开头；branch 字段带 `refs/heads/` 前缀，这里直接裁成短名。
+fn parse_worktree_list(raw: &str) -> Vec<RawWorktree> {
+    let mut entries: Vec<RawWorktree> = Vec::new();
+    let mut current: Option<RawWorktree> = None;
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            if let Some(item) = current.take() {
+                entries.push(item);
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("worktree ") {
+            if let Some(item) = current.take() {
+                entries.push(item);
+            }
+            current = Some(RawWorktree {
+                path: rest.trim().to_string(),
+                head: None,
+                branch: None,
+                detached: false,
+                bare: false,
+                locked: None,
+                prunable: None,
+            });
+            continue;
+        }
+        let Some(item) = current.as_mut() else { continue };
+        if let Some(rest) = line.strip_prefix("HEAD ") {
+            item.head = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("branch ") {
+            item.branch = Some(rest.trim().trim_start_matches("refs/heads/").to_string());
+        } else if line == "detached" {
+            item.detached = true;
+        } else if line == "bare" {
+            item.bare = true;
+        } else if let Some(rest) = line.strip_prefix("locked") {
+            item.locked = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("prunable") {
+            item.prunable = Some(rest.trim().to_string());
+        }
+    }
+    if let Some(item) = current {
+        entries.push(item);
+    }
+    entries
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitWorktreeEntry {
+    /// worktree 绝对路径
+    pub path: String,
+    /// 该工作树的 HEAD，裸仓库可能为空
+    pub head: Option<String>,
+    /// 检出的本地分支短名；detached 或裸仓库为 None
+    pub branch: Option<String>,
+    pub detached: bool,
+    pub bare: bool,
+    /// 有值即被锁定（值是 git 给的锁原因，可能为空串）
+    pub locked: Option<String>,
+    /// 有值即可被 prune（通常是目录已不存在）
+    pub prunable: Option<String>,
+    /// 第一条记录 = 主工作树（用户平时打开的检出）
+    pub is_main: bool,
+    /// 路径是否在 omp 管理的 ~/.omp/wt 下：只有这些允许从这里移除
+    pub managed: bool,
+}
+
+fn git_worktree_list_impl(cwd: Option<String>) -> Result<Vec<GitWorktreeEntry>, String> {
+    let workspace = project_root(cwd.as_deref())?;
+    let repo = locate_repo(&workspace)?;
+    let raw = run_git_text(
+        &args_of(&["worktree", "list", "--porcelain"]),
+        &repo.root,
+        READ_TIMEOUT,
+    )?;
+    let base = omp_worktree_base().ok().and_then(|path| path.canonicalize().ok());
+    Ok(parse_worktree_list(&raw)
+        .into_iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let managed = base
+                .as_ref()
+                .and_then(|base| {
+                    PathBuf::from(&item.path)
+                        .canonicalize()
+                        .ok()
+                        .map(|target| target.starts_with(base))
+                })
+                .unwrap_or(false);
+            GitWorktreeEntry {
+                path: item.path,
+                head: item.head,
+                branch: item.branch,
+                detached: item.detached,
+                bare: item.bare,
+                locked: item.locked,
+                prunable: item.prunable,
+                is_main: index == 0,
+                managed,
+            }
+        })
+        .collect())
+}
+
+/// 列出仓库的全部工作树（含主检出）。供「项目右键 → 查看 worktree 列表」与
+/// 分支选择器标记「已被其他工作树占用」使用。
+#[tauri::command]
+pub async fn git_worktree_list(cwd: Option<String>) -> Result<Vec<GitWorktreeEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || git_worktree_list_impl(cwd))
+        .await
+        .map_err(|e| format!("git worktree 列表任务异常：{e}"))?
+}
+
 fn git_worktree_create_impl(
     cwd: Option<String>,
     new_branch: Option<String>,
@@ -1893,6 +2088,38 @@ mod tests {
         // 非 Windows（或 USERPROFILE 缺失）回退 HOME
         let from_home = worktree_base_in(None, Some("/home/tester".into())).expect("回退 HOME 应成功");
         assert_eq!(from_home, PathBuf::from("/home/tester").join(".omp").join("wt"));
+    }
+
+    #[test]
+    fn parses_worktree_list_porcelain() {
+        let raw = [
+            "worktree F:/repo",
+            "HEAD aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "branch refs/heads/master",
+            "",
+            "worktree F:/repo/.omp-wt/feat-x",
+            "HEAD bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "branch refs/heads/feat/x",
+            "locked reason here",
+            "",
+            "worktree F:/repo/old",
+            "HEAD cccccccccccccccccccccccccccccccccccccccc",
+            "detached",
+            "prunable gitdir file points to non-existent location",
+            "",
+        ]
+        .join("\n");
+        // 空行分隔的记录 + 末尾换行：解析器不能把最后一条丢掉
+        let entries = parse_worktree_list(&raw);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].path, "F:/repo");
+        assert_eq!(entries[0].branch.as_deref(), Some("master"));
+        assert!(!entries[0].detached);
+        assert_eq!(entries[1].branch.as_deref(), Some("feat/x"));
+        assert_eq!(entries[1].locked.as_deref(), Some("reason here"));
+        assert!(entries[2].detached);
+        assert_eq!(entries[2].branch, None);
+        assert!(entries[2].prunable.as_deref().unwrap().contains("non-existent"));
     }
 
     #[test]

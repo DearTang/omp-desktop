@@ -633,6 +633,16 @@ describe('批量归档：项目右键进入选择态', () => {
       )
   }
 
+  it('项目右键只保留批量归档，不再提供「归档全部会话」', async () => {
+    seedTasks([{ id: 'a', title: '会话', cwd: 'F:\\proj1', modified: 100 }])
+    const { wrapper } = await mountSidebar()
+    const dropdown = findProjectDropdown(wrapper)
+    expect(dropdown).toBeDefined()
+    const commands = ((dropdown!.props('items') as Array<{ command?: string }>) ?? []).map((item) => item.command)
+    expect(commands, '批量归档入口保留').toContain('batchArchive')
+    expect(commands, '归档全部会话入口已移除').not.toContain('archiveSessions')
+  })
+
   it('勾选 → 确认 → 批量归档；Esc 退出选择态', async () => {
     seedTasks([
       { id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 },

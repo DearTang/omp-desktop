@@ -1,0 +1,274 @@
+<script setup lang="ts">
+/**
+ * 项目右键「查看 worktree 列表」：列出主检出与全部分支工作树。
+ *
+ * 只有 ~/.omp/wt 下的工作树可以在这里移除（Rust 侧同样强校验）；用户自己
+ * 在别处建的 worktree 只读展示，避免 GUI 误删任意目录。移除不删分支，
+ * 分支仍留在本地，需要删分支去 Git 管理。
+ */
+import { ref, watch } from 'vue'
+import { MyButton, MyDialog, MyIcon, MySpinner, confirmDialog, toast } from '@/components/MyUI'
+import { useLocale } from '@/composables/useLocale'
+import { gitWorktreeList, gitWorktreeRemove, openInApp } from '@/api/omp/commands'
+import type { GitWorktreeEntry } from '@/api/omp/types'
+import { GIT_WORKSPACE_CHANGED_EVENT } from '@/services/omp/git-workspace'
+
+const props = defineProps<{
+  modelValue: boolean
+  workspace: string
+}>()
+
+const emit = defineEmits<{ 'update:modelValue': [open: boolean] }>()
+
+const { t } = useLocale()
+
+const loading = ref(false)
+const error = ref('')
+const entries = ref<GitWorktreeEntry[]>([])
+const removing = ref('')
+/** 加载批次：切换 workspace / 重开弹窗时丢弃上一批的晚到结果 */
+let generation = 0
+
+async function load(): Promise<void> {
+  if (!props.workspace) return
+  const request = ++generation
+  loading.value = true
+  error.value = ''
+  try {
+    const list = await gitWorktreeList(props.workspace)
+    if (request !== generation) return
+    entries.value = list
+  } catch (cause) {
+    if (request !== generation) return
+    error.value = cause instanceof Error ? cause.message : String(cause)
+    entries.value = []
+  } finally {
+    if (request === generation) loading.value = false
+  }
+}
+
+watch(
+  () => props.modelValue,
+  (open) => {
+    if (open) void load()
+  },
+  { immediate: true },
+)
+
+watch(
+  () => props.workspace,
+  () => {
+    if (props.modelValue) void load()
+  },
+)
+
+function branchLabel(entry: GitWorktreeEntry): string {
+  if (entry.branch) return entry.branch
+  return entry.detached ? t('omp.gitDetached') : t('omp.gitWorktreeNoBranch')
+}
+
+async function reveal(entry: GitWorktreeEntry): Promise<void> {
+  try {
+    await openInApp('explorer', entry.path)
+  } catch (cause) {
+    toast(t('omp.gitActionFailed', { reason: cause instanceof Error ? cause.message : String(cause) }), {
+      type: 'error',
+    })
+  }
+}
+
+async function remove(entry: GitWorktreeEntry): Promise<void> {
+  if (removing.value || !entry.managed || entry.isMain) return
+  const confirmed = await confirmDialog({
+    title: t('omp.gitWorktreeRemoveTitle'),
+    message: t('omp.gitWorktreeRemoveConfirm', { branch: branchLabel(entry), path: entry.path }),
+    type: 'error',
+    confirmButtonText: t('omp.gitWorktreeRemove'),
+    cancelButtonText: t('common.cancel'),
+  })
+  if (!confirmed) return
+  removing.value = entry.path
+  try {
+    const result = await gitWorktreeRemove(props.workspace, entry.path)
+    if (!result.ok) {
+      toast(t('omp.gitActionFailed', { reason: result.output || `退出码 ${result.exitCode ?? '未知'}` }), {
+        type: 'error',
+      })
+      return
+    }
+    toast(t('omp.gitWorktreeRemoved'))
+    window.dispatchEvent(new Event(GIT_WORKSPACE_CHANGED_EVENT))
+    await load()
+  } catch (cause) {
+    toast(t('omp.gitActionFailed', { reason: cause instanceof Error ? cause.message : String(cause) }), {
+      type: 'error',
+    })
+  } finally {
+    removing.value = ''
+  }
+}
+</script>
+
+<template>
+  <MyDialog
+    :model-value="modelValue"
+    :title="t('omp.gitWorktreeListTitle')"
+    width="min(780px, calc(100vw - 48px))"
+    hide-footer
+    dismissable
+    @update:model-value="emit('update:modelValue', $event)"
+  >
+    <div class="wt-panel">
+      <p class="wt-repo" :title="workspace">{{ workspace }}</p>
+      <p v-if="error" class="wt-state is-error">
+        {{ t('omp.gitWorktreeLoadFailed', { reason: error }) }}
+      </p>
+      <MySpinner v-else-if="loading && !entries.length" class="wt-state" />
+      <p v-else-if="!entries.length" class="wt-state">{{ t('omp.gitWorktreeEmpty') }}</p>
+      <div v-else class="wt-list">
+        <div v-for="entry in entries" :key="entry.path" class="wt-row">
+          <MyIcon name="Share" class="wt-icon" />
+          <div class="wt-main">
+            <div class="wt-title-row">
+              <span class="wt-branch">{{ branchLabel(entry) }}</span>
+              <span v-if="entry.isMain" class="wt-badge">{{ t('omp.gitWorktreeMain') }}</span>
+              <span v-if="entry.locked !== null" class="wt-badge is-warning">{{ t('omp.gitWorktreeLocked') }}</span>
+              <span v-if="entry.prunable !== null" class="wt-badge is-warning">{{ t('omp.gitWorktreePrunable') }}</span>
+            </div>
+            <span class="wt-path" :title="entry.path">{{ entry.path }}</span>
+            <span v-if="entry.head" class="wt-head">{{ entry.head.slice(0, 12) }}</span>
+          </div>
+          <MyButton size="small" variant="ghost" @click="reveal(entry)">
+            {{ t('omp.gitWorktreeOpen') }}
+          </MyButton>
+          <MyButton
+            v-if="entry.managed && !entry.isMain"
+            size="small"
+            variant="ghost-danger"
+            :loading="removing === entry.path"
+            :disabled="!!removing"
+            @click="remove(entry)"
+          >
+            {{ t('omp.gitWorktreeRemove') }}
+          </MyButton>
+        </div>
+      </div>
+      <p v-if="entries.some((entry) => !entry.managed && !entry.isMain)" class="wt-hint">
+        {{ t('omp.gitWorktreeUnmanagedHint') }}
+      </p>
+      <div class="wt-footer">
+        <MyButton size="small" variant="secondary" :loading="loading" @click="load">
+          {{ t('omp.gitRefresh') }}
+        </MyButton>
+      </div>
+    </div>
+  </MyDialog>
+</template>
+
+<style scoped lang="scss">
+.wt-panel {
+  display: flex;
+  flex-direction: column;
+  gap: $space-2;
+  max-height: min(62vh, 560px);
+}
+
+.wt-repo {
+  margin: 0;
+  overflow: hidden;
+  color: var(--text-tertiary);
+  font: $fs-xs var(--font-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wt-state {
+  display: block;
+  margin: $space-4 0;
+  color: var(--text-secondary);
+  text-align: center;
+
+  &.is-error {
+    color: var(--danger);
+  }
+}
+
+.wt-list {
+  display: flex;
+  flex-direction: column;
+  gap: $space-1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.wt-row {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  padding: $space-2;
+  border: 1px solid var(--border-base);
+  border-radius: $radius-md;
+  background: var(--bg-surface);
+}
+
+.wt-icon {
+  flex: none;
+  color: var(--text-tertiary);
+}
+
+.wt-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+
+.wt-title-row {
+  display: flex;
+  align-items: center;
+  gap: $space-1;
+  flex-wrap: wrap;
+}
+
+.wt-branch {
+  font-weight: 600;
+  font-size: $fs-sm;
+  color: var(--text-primary);
+}
+
+.wt-badge {
+  padding: 0 4px;
+  border-radius: 2px;
+  background: var(--accent-subtle);
+  color: var(--accent);
+  font-size: $fs-xs;
+
+  &.is-warning {
+    background: color-mix(in srgb, var(--warning) 16%, transparent);
+    color: var(--warning);
+  }
+}
+
+.wt-path,
+.wt-head {
+  overflow: hidden;
+  color: var(--text-tertiary);
+  font: $fs-xs var(--font-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wt-hint {
+  margin: 0;
+  color: var(--text-tertiary);
+  font-size: $fs-xs;
+}
+
+.wt-footer {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: $space-1;
+  border-top: 1px solid var(--border-subtle);
+}
+</style>

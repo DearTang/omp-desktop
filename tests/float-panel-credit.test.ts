@@ -104,13 +104,16 @@ function creditsText(wrapper: VueWrapper): string {
 }
 
 /** 一次成功的余额读取 */
-function credit(remaining: number, fallbackEnabled = false) {
+function credit(remaining: number, fallbackEnabled = false, extra: Record<string, unknown> = {}) {
   return {
     totalCredits: remaining,
     usedCredits: 0,
     remainingCredits: remaining,
     fallbackEnabled,
     accountLabel: 'test@example.com',
+    // 默认按「已登录 MiniMax Code」：未登录的入口另有用例专门覆盖
+    codeAuthed: true,
+    ...extra,
   }
 }
 
@@ -201,6 +204,41 @@ describe('悬浮面板 · MiniMax 积分', () => {
     expect(creditsText(wrapper)).not.toContain('积分')
     expect(wrapper.find('.fp-credit-error').text()).toContain('尚未获取 MiniMax 登录信息')
     expect(wrapper.find('.fp-credit-login').exists()).toBe(true)
+  })
+
+  /**
+   * 账户积分池（付费 + 免费/签到）：MiniMax Code 的显示口径是
+   * 「付费 + 免费」，免费为 0 时只显示付费。签到积分就在免费那一半里。
+   */
+  it('已登录 MiniMax Code：积分池显示「付费 + 免费」并附明细', async () => {
+    const wrapper = await mountPanel(broadcast, {
+      value: credit(900, true, { opCredits: { total: 20903, purchased: 8531, free: 12371 } }),
+    })
+
+    const expected = `${(8531).toLocaleString()} + ${(12371).toLocaleString()}`
+    expect(wrapper.find('.fp-credit-value').text()).toBe(expected)
+    expect(wrapper.find('.fp-credit-desc').text()).toContain((12371).toLocaleString())
+  })
+
+  it('免费积分为 0 时不拖「+ 0」的尾巴（与 MiniMax Code 一致）', async () => {
+    const wrapper = await mountPanel(broadcast, {
+      value: credit(900, true, { opCredits: { total: 8531, purchased: 8531, free: 0 } }),
+    })
+
+    expect(wrapper.find('.fp-credit-value').text()).toBe((8531).toLocaleString())
+  })
+
+  it('未登录 MiniMax Code：积分区给登录入口', async () => {
+    const wrapper = await mountPanel(broadcast, { value: credit(900, true, { codeAuthed: false }) })
+
+    expect(wrapper.find('.fp-credit-pool-login').exists()).toBe(true)
+    expect(wrapper.find('.fp-credit-pool-hint').text()).toContain('签到')
+  })
+
+  it('已登录但没有免费积分池：不显示登录入口（不是没登录）', async () => {
+    const wrapper = await mountPanel(broadcast, { value: credit(900, true, { codeAuthed: true }) })
+
+    expect(wrapper.find('.fp-credit-pool-login').exists()).toBe(false)
   })
 })
 

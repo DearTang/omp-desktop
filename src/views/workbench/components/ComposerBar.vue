@@ -32,8 +32,7 @@ import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { toOmpImages, useOmpQueueStore } from '@/stores/modules/omp-queue'
 import type { QueuedMessage } from '@/stores/modules/omp-queue'
 import { compactIfModelOverflow } from '@/services/omp/context-guard'
-import { thinkingLevelsFor, defaultLevelOf, carryThinkingLevelToModel } from '@/services/omp/thinking-levels'
-import type { ThinkingLevel } from '@/stores/modules/omp-settings'
+import { defaultLevelOf, carryThinkingLevelToModel } from '@/services/omp/thinking-levels'
 import { filterDeclaredModels, filterDisabledModels, mergeDeclaredMissing } from '@/config/ompProviders'
 import { catalogToModelInfos } from '@/services/omp/model-catalog'
 import { supportsFastMode } from '@/services/omp/fast-mode'
@@ -391,8 +390,12 @@ const modelPickerLabel = computed(() => {
   return name && name !== model.id ? name : model.id
 })
 
-/** 当前模型可选思考等级：不支持思考的模型返回空 → 选择器整体隐藏 */
-const thinkingLevels = computed(() => thinkingLevelsFor(currentModel.value))
+/**
+ * 当前模型可选思考等级：直接取 omp `get_state.thinkingLevels` 的权威清单。
+ * 顺序与内容由引擎决定（off/auto + 当前模型的 efforts），不再按模型名猜；
+ * 空数组 → 选择器整体隐藏。
+ */
+const thinkingLevels = computed(() => props.session?.state.status.thinkingLevels ?? [])
 
 /** omp 认为的该模型默认等级（提示用；glm-5.3 家族为 max） */
 const modelDefaultLevel = computed(() => defaultLevelOf(currentModel.value))

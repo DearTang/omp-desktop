@@ -14,11 +14,14 @@ import {
 } from '@/components/MyUI'
 import {
   gitBranchChanges,
+  gitBranchDelete,
   gitBranches,
   gitCommit,
   gitCreateBranch,
   gitDiff,
   gitDiscard,
+  gitFetch,
+  gitInit,
   gitLog,
   gitPull,
   gitPush,
@@ -70,7 +73,11 @@ const committing = ref(false)
 const messageGenerating = ref(false)
 const pulling = ref(false)
 const pushing = ref(false)
+const fetching = ref(false)
+const initializing = ref(false)
 const busyPath = ref('')
+const branchFilter = ref('')
+const deletingBranch = ref('')
 
 const expanded = ref<string[]>([])
 const diffs = ref<Record<string, GitDiffResult | null>>({})
@@ -114,6 +121,12 @@ const sections = computed(() => {
     label: t(SECTION_KEY[id]),
     changes: all.filter((change) => change.section === id),
   })).filter((group) => group.changes.length > 0)
+})
+
+const filteredBranches = computed(() => {
+  const query = branchFilter.value.trim().toLowerCase()
+  if (!query) return branches.value
+  return branches.value.filter((branch) => branch.name.toLowerCase().includes(query))
 })
 
 const stagedPaths = computed(() =>
@@ -433,6 +446,73 @@ async function generateCommitMessage(): Promise<void> {
   }
 }
 
+async function doFetch(): Promise<void> {
+  if (fetching.value) return
+  fetching.value = true
+  try {
+    const result = await gitFetch(props.workspace)
+    if (!reportMutation(result)) return
+    notifyGitChanged()
+    toast(t('omp.gitFetchSuccess'))
+    await refresh(true)
+    if (tab.value === 'branches') await loadTab(true)
+    if (tab.value === 'changes') await loadBranchChanges()
+  } catch (cause) {
+    fail(cause)
+  } finally {
+    fetching.value = false
+  }
+}
+
+/** 非仓库空态的初始化入口：init 成功后立即刷新，空仓库由分支页提示先提交 */
+async function initializeRepo(): Promise<void> {
+  if (initializing.value) return
+  initializing.value = true
+  try {
+    const result = await gitInit(props.workspace)
+    if (!reportMutation(result)) return
+    notifyGitChanged()
+    toast(t('omp.gitInitSuccess'))
+    await refresh(true)
+    await loadTab(true)
+  } catch (cause) {
+    fail(cause)
+  } finally {
+    initializing.value = false
+  }
+}
+
+/**
+ * 删除本地分支：先 `-d`，git 明确报「未完全合并」才提供强制删除。
+ * 其他失败（分支正被其他 worktree 检出等）直接透出，不要拿 -D 再试一次。
+ */
+async function deleteBranch(branch: GitBranchEntry): Promise<void> {
+  if (branch.isCurrent || deletingBranch.value) return
+  deletingBranch.value = branch.name
+  try {
+    let result = await gitBranchDelete(props.workspace, branch.name, false)
+    if (!result.ok && /not fully merged|未合并|未完全合并/i.test(result.output)) {
+      const force = await confirmDialog({
+        title: t('omp.gitBranchDeleteTitle'),
+        message: t('omp.gitBranchDeleteUnmerged', { name: branch.name }),
+        type: 'error',
+        confirmButtonText: t('omp.gitBranchDeleteForce'),
+        cancelButtonText: t('common.cancel'),
+      })
+      if (!force) return
+      result = await gitBranchDelete(props.workspace, branch.name, true)
+    }
+    if (!reportMutation(result)) return
+    notifyGitChanged()
+    toast(t('omp.gitBranchDeleted', { name: branch.name }))
+    await loadTab(true)
+  } catch (cause) {
+    fail(cause)
+  } finally {
+    deletingBranch.value = ''
+  }
+}
+
 async function doPull(): Promise<void> {
   if (pulling.value) return
   pulling.value = true
@@ -699,6 +779,9 @@ watch(
           <span v-if="status?.behind" class="git-sync is-behind">{{ t('omp.gitBehind', { n: status.behind }) }}</span>
         </div>
 
+        <MyButton size="small" variant="secondary" :disabled="!usable" :loading="fetching" @click="doFetch">
+          <MyIcon name="Download" />{{ t('omp.gitFetch') }}
+        </MyButton>
         <MyButton size="small" variant="secondary" :disabled="!usable" :loading="pulling" @click="doPull">
           <MyIcon name="RefreshLeft" />{{ t('omp.gitPull') }}
         </MyButton>
@@ -735,8 +818,11 @@ watch(
       <div v-else-if="status && !status.gitAvailable" class="git-state is-error">
         {{ t('omp.gitUnavailable') }}
       </div>
-      <div v-else-if="status && !status.isRepository" class="git-state">
-        {{ t('omp.gitNotRepository') }}
+      <div v-else-if="status && !status.isRepository" class="git-state git-empty">
+        <p class="git-empty-text">{{ t('omp.gitNotRepository') }}</p>
+        <MyButton size="small" variant="primary" :loading="initializing" @click="initializeRepo">
+          {{ t('omp.gitInitRepo') }}
+        </MyButton>
       </div>
 
       <template v-else-if="status">
@@ -904,31 +990,62 @@ watch(
         <!-- 分支 -->
         <div v-else-if="tab === 'branches'" class="git-body">
           <div class="git-toolbar">
+            <MyInput
+              v-model="branchFilter"
+              size="small"
+              clearable
+              class="git-branch-search"
+              :placeholder="t('omp.gitBranchSearch')"
+              :aria-label="t('omp.gitBranchSearch')"
+            />
             <span class="git-flex" />
             <MyButton size="small" variant="secondary" @click="openBranchDialog">
               <MyIcon name="Plus" />{{ t('omp.gitCreateBranch') }}
             </MyButton>
           </div>
           <div class="git-list">
-            <MyResultState v-if="!branches.length" type="empty" :title="t('omp.gitTabBranches')" compact />
-            <button
-              v-for="branch in branches"
+            <MyResultState
+              v-if="!branches.length"
+              type="empty"
+              :title="t('omp.gitBranchNoCommits')"
+              compact
+            />
+            <p v-else-if="!filteredBranches.length" class="git-hint git-branch-empty">
+              {{ t('omp.gitBranchNoMatch') }}
+            </p>
+            <div
+              v-for="branch in filteredBranches"
               :key="branch.name"
-              type="button"
               class="git-list-item"
               :class="{ active: branch.isCurrent }"
-              :disabled="busyPath === branch.name"
-              @click="switchTo(branch)"
             >
-              <MyIcon name="Share" />
-              <span class="git-list-title">{{ branch.name }}</span>
-              <span v-if="branch.isCurrent" class="git-badge">{{ t('omp.gitCurrentBranch') }}</span>
-              <span class="git-flex" />
-              <span v-if="branch.upstream" class="git-list-meta">{{ branch.upstream }}</span>
-              <span v-if="branch.timestamp" class="git-list-meta">
-                {{ formatRelativeTime(branch.timestamp * 1000) }}
-              </span>
-            </button>
+              <button
+                type="button"
+                class="git-list-main"
+                :disabled="busyPath === branch.name"
+                @click="switchTo(branch)"
+              >
+                <MyIcon name="Share" />
+                <span class="git-list-title">{{ branch.name }}</span>
+                <span v-if="branch.isCurrent" class="git-badge">{{ t('omp.gitCurrentBranch') }}</span>
+                <span class="git-flex" />
+                <span v-if="branch.upstream" class="git-list-meta">{{ branch.upstream }}</span>
+                <span v-if="branch.timestamp" class="git-list-meta">
+                  {{ formatRelativeTime(branch.timestamp * 1000) }}
+                </span>
+              </button>
+              <MyButton
+                v-if="!branch.isCurrent"
+                size="small"
+                variant="ghost-danger"
+                :loading="deletingBranch === branch.name"
+                :disabled="!!deletingBranch"
+                :title="t('omp.gitBranchDeleteTitle')"
+                @click="deleteBranch(branch)"
+              >
+                {{ t('omp.gitBranchDelete') }}
+              </MyButton>
+            </div>
           </div>
         </div>
 
@@ -991,6 +1108,8 @@ watch(
 .git-operation { display: flex; align-items: center; gap: 6px; margin: 0; padding: 8px 10px; border: 1px solid var(--border-base); border-radius: $radius-md; background: var(--bg-surface); color: var(--text-secondary); font-size: $fs-sm; }
 .git-state { min-height: 240px; display: grid; place-items: center; color: var(--text-secondary); }
 .git-state.is-error { color: var(--danger); }
+.git-state.git-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; text-align: center; }
+.git-empty-text { margin: 0; color: var(--text-secondary); }
 .git-body { display: flex; flex-direction: column; gap: 12px; min-height: 0; flex: 1; }
 .git-changes { flex: 1; min-height: 0; overflow: auto; border: 1px solid var(--border-base); border-radius: $radius-lg; }
 .git-group-head { display: flex; align-items: center; gap: 8px; position: sticky; top: 0; z-index: 1; padding: 8px 10px; background: var(--bg-surface); border-bottom: 1px solid var(--border-base); }
@@ -1019,9 +1138,13 @@ watch(
 .git-hint { margin: 0; color: var(--text-tertiary); font-size: $fs-xs; }
 .git-hint.is-error { color: var(--danger); }
 .git-list { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 2px; }
-.git-list-item { display: flex; align-items: center; gap: 8px; width: 100%; padding: 9px 10px; border: 1px solid transparent; border-radius: $radius-md; background: transparent; color: var(--text-primary); text-align: left; cursor: pointer; }
+.git-list-item { display: flex; align-items: center; gap: 4px; width: 100%; border: 1px solid transparent; border-radius: $radius-md; background: transparent; color: var(--text-primary); }
 .git-list-item:hover { background: var(--surface-translucent-hover); }
 .git-list-item.active { background: var(--bg-elevated); border-color: var(--accent); }
+.git-list-main { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; padding: 9px 10px; border: 0; background: transparent; color: inherit; text-align: left; cursor: pointer; }
+.git-list-main:disabled { cursor: not-allowed; opacity: 0.6; }
+.git-branch-search { width: 200px; }
+.git-branch-empty { padding: 8px 10px; }
 .git-list-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .git-list-meta { color: var(--text-tertiary); font-size: $fs-xs; white-space: nowrap; }
 .git-badge { flex: none; padding: 1px 6px; border-radius: 999px; background: var(--bg-elevated); border: 1px solid var(--border-base); color: var(--text-secondary); font-size: $fs-xs; }

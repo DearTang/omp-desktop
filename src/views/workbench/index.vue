@@ -10,10 +10,10 @@ import { useRoute, useRouter } from 'vue-router'
 // 与「发出去」的语义对不上，这里直接引用 EP 原形状（与侧栏 EpFold 同一做法）。
 import { Promotion as EpPromotion } from '@element-plus/icons-vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, MyDialog, MyDropdown, MyIcon, MyPopover, MySelect, MyTooltip, confirmDialog, notify, toast, isImeKeyEvent } from '@/components/MyUI'
+import { MyButton, MyDialog, MyDropdown, MyIcon, MyPopover, MySelect, MyToggle, MyTooltip, confirmDialog, confirmDialogAction, notify, toast, isImeKeyEvent } from '@/components/MyUI'
 import type { MyDropdownItem, SelectOption } from '@/components/MyUI'
 import ComposerTextarea from './components/ComposerTextarea.vue'
-import { openInApp, pickFolder, gitWorktreeCreate, setPlanPending, setMcpSessionOverride } from '@/api/omp/commands'
+import { openInApp, pickFolder, gitWorktreeCreate, listContextFiles, setPlanPending, setMcpSessionOverride } from '@/api/omp/commands'
 import { canInvokeCommands, isTauriRuntime, listenChannel } from '@/api/omp/bridge'
 import { requestUsageRefresh } from '@/services/omp/usage-refresh'
 import { REMOTE_SESSION_STARTED_EVENT } from '@/services/omp/remote-mirror'
@@ -110,7 +110,8 @@ import SessionMemoriesPanel from './components/SessionMemoriesPanel.vue'
 import SubagentPanel from './components/SubagentPanel.vue'
 import BtwPanel from './components/BtwPanel.vue'
 import WorkflowPanel from './components/WorkflowPanel.vue'
-import NewSessionBranchDialog from './components/NewSessionBranchDialog.vue'
+import GitBranchPicker from './components/GitBranchPicker.vue'
+import { type NewSessionBranchChoice } from './components/session-branch'
 import VsCodeIcon from './components/VsCodeIcon.vue'
 import { composerStateKey, discardComposerState, useComposerExtras } from './components/composer-extras'
 import { discardSessionUi, useSessionUi } from './components/session-ui-state'
@@ -1901,22 +1902,17 @@ watch(
 /**
  * 侧栏项目组头的「文件树」按钮 → 展开副窗口的「项目文件」tab。
  *
- * 三条判定，缺一条就是错的行为：
- * 1. **欢迎态不展开**：副窗口由会话区 grid 承载，欢迎态没有那块结构，
- *    硬开会话也没有目标工作区——提示先开会话；
- * 2. **工作区不一致就提示**：树以当前会话的工作区为根，而插入的 `@路径`
- *    由 omp 在**当前会话**的工作区解析。用户点的是侧栏里另一个项目时，
- *    直接展开会让引用静默失效，必须说清；
- * 3. 一致 → 直接切 tab，顺带清掉上一个文件的预览（换项目后旧路径在新根下
- *    不存在，留着会显示读取失败）。
+ * 不再要求先开会话：副窗口在欢迎态也渲染（只留项目文件 / Git 两个项目级 tab），
+ * git 与文件查看都按当前项目打开。工作区不一致时仍要提示：树以当前项目为根，
+ * 用户点的是侧栏里另一个项目，直接展开会看到错的项目内容。
  */
 function onOpenFileTree(event: Event): void {
   const cwd = (event as CustomEvent<string>).detail ?? ''
-  if (!activeTask.value || !activeSession.value) {
-    toast(t('omp.fileTreeNeedSession'), { type: 'info' })
+  if (!currentProjectPath.value) {
+    toast(t('omp.pickWorkspace'), { type: 'info' })
     return
   }
-  if (cwd && currentProjectPath.value && cwd !== currentProjectPath.value) {
+  if (cwd && cwd !== currentProjectPath.value) {
     toast(t('omp.fileTreeOtherProject'), { type: 'info' })
     return
   }
@@ -1925,56 +1921,48 @@ function onOpenFileTree(event: Event): void {
 }
 
 /**
- * 解析路由 ?branch=（「+ → 选分支…」的意图）：
- * `checkout:<name>` 检出已有分支；`new:<name>` 从当前检出新建。
- * 解析失败 / 空串返回 undefined（按无分支意图走）。
+ * 新会话的分支意图与 worktree 开关。
+ *
+ * 分支选择器自己加载 / 解析默认值（上次选择 → master → main → 当前分支），
+ * 这里只保存结果：当前分支直接开会话，其他分支或新分支由建会话流程放进
+ * 独立 worktree，主检出目录不动。worktree 开关不持久化，每次进入新建任务
+ * 都回到关闭。
  */
-function parseBranchQuery(raw: string): { newBranch?: string; checkoutBranch?: string } | undefined {
-  const value = raw.trim()
-  if (!value) return undefined
-  const sep = value.indexOf(':')
-  if (sep <= 0) return undefined
-  const kind = value.slice(0, sep)
-  const name = value.slice(sep + 1).trim()
-  if (!name) return undefined
-  if (kind === 'new') return { newBranch: name }
-  if (kind === 'checkout') return { checkoutBranch: name }
-  return undefined
-}
+const newSessionBranch = ref<NewSessionBranchChoice | null>(null)
+const newSessionWorktree = ref(false)
 
-const branchPickOpen = ref(false)
+watch(currentProjectPath, () => {
+  newSessionBranch.value = null
+  newSessionWorktree.value = false
+  // 欢迎态换项目：上一个项目的文件预览路径在新根下不存在，留着会显示读取失败。
+  // 会话态由会话自己的 side state 承载，面板随会话卸载，不用在这里清。
+  if (!activeTask.value) sessionUi.value.focusedFilePath = ''
+})
 
-/** 项目选择下拉的「新会话（选分支…）」：分支会话跑在独立工作树里（见 NewSessionBranchDialog）。 */
-function openBranchPick(): void {
+// 会话建好后回到欢迎态（关闭会话 / 切项目）：下次新建任务默认不隔离。
+watch(
+  () => activeTask.value?.taskId,
+  (taskId) => {
+    if (!taskId) newSessionWorktree.value = false
+  },
+)
+
+/**
+ * Git 面板入口（顶部 Git 按钮、文件预览「在 Git 面板中查看」、分支选择器的
+ * 「Git 管理」共用）：一律切右侧 Git tab，会话态与欢迎态同一落点——git 本就是
+ * 按项目看的，没有会话也一样能查看 / 初始化仓库。
+ */
+function openGitPanelSurface(): void {
   if (!currentProjectPath.value) {
     toast(t('omp.pickWorkspace'), { type: 'info' })
     return
   }
-  branchPickOpen.value = true
-}
-
-/**
- * 分支选定 → 带 ?branch= 的欢迎态路由。分支名同时出现在路由上：
- * 欢迎态刷新 / 前进后退都不丢（比 session-ui-state 更稳，它按 tabId 隔离
- * 且欢迎态没有会话）。
- * 格式：`checkout:<name>` 检出已有分支；`new:<name>` 从当前检出新建。
- */
-function onNewSessionBranchPicked(branch: { checkoutBranch?: string; newBranch?: string }): void {
-  const picked = branch.newBranch ? `new:${branch.newBranch}` : branch.checkoutBranch ? `checkout:${branch.checkoutBranch}` : ''
-  if (!picked) return
-  router.push({
-    path: '/workbench',
-    query: { task: 'new', cwd: currentProjectPath.value, branch: picked, t: String(Date.now()) },
-  })
-}
-
-/**
- * 文件预览「变更」页空态的「在 Git 面板中查看」→ 副窗口切到 Git tab。
- * FileViewPane 摸不到 sessionUi，走 window 事件（与 FILE_TREE_OPEN_EVENT
- * 同惯例）。它只活在副窗口（会话态），这里直接切 tab 即可。
- */
-function onOpenGitPanel(): void {
   sessionUi.value.sideTab = 'git'
+}
+
+/** 文件预览「变更」页空态的事件入口（见 FileViewPane） */
+function onOpenGitPanel(): void {
+  openGitPanelSurface()
 }
 
 /* ---------- 主副窗口分隔条：拖拽 / 键盘 / 双击复位 ----------
@@ -1998,11 +1986,30 @@ const sideResizing = ref(false)
  * 副窗口占 30/31 ≈ 97%，不是 70:30。所以主列必须带上互补份数 `100 - split`，
  * 两者相加才等于整体——这里曾经漏掉，把消息流压到 3%。
  */
-const sideGridStyle = computed(() => ({
-  gridTemplateColumns: sessionUi.value.sideTab
+const sideGridStyle = computed(() => ({ gridTemplateColumns: gridColumns(!!sessionUi.value.sideTab) }))
+
+/**
+ * 欢迎态（无会话）可渲染的副窗口 tab：只有项目文件与 Git。
+ * 子智能体 / 终端属于某个会话进程，没有会话就无从展示。
+ */
+const welcomeSideTab = computed(() => {
+  const tab = sessionUi.value.sideTab
+  return tab === 'files' || tab === 'git' ? tab : ''
+})
+
+/** 欢迎态同一套列宽（与会话态共用拖拽状态与占比设置） */
+const welcomeGridStyle = computed(() => ({ gridTemplateColumns: gridColumns(!!welcomeSideTab.value) }))
+
+/** 副窗口是否真的在渲染：会话态任一副窗 tab，欢迎态仅项目级 tab */
+const sideWindowOpen = computed(() =>
+  activeTask.value && activeSession.value ? !!sessionUi.value.sideTab : !!welcomeSideTab.value,
+)
+
+function gridColumns(open: boolean): string {
+  return open
     ? `minmax(0, ${100 - settings.sideWindowSplit}fr) 5px minmax(320px, ${settings.sideWindowSplit}fr)`
-    : 'minmax(0, 1fr)',
-}))
+    : 'minmax(0, 1fr)'
+}
 
 /** 拖拽中的解绑函数：重入前先解掉上一次，避免两套监听同时改占比 */
 let stopSideResize: (() => void) | null = null
@@ -2100,41 +2107,77 @@ function onWelcomeKeydown(event: KeyboardEvent) {
   void sendWelcomeMessage()
 }
 
-/** 欢迎态发送首条消息：创建会话并立即发出。queueTexts = 多段提示词里首段之后的分段。 */
 /**
- * 会话级 worktree 的创建（设置开启时，或用户从项目栏「+ → 选分支…」
- * 显式指定了分支）。
+ * 会话级 worktree 的创建（新建任务行开关打开时，或用户选了非当前分支）。
  *
- * 抽成共用函数：欢迎页发首条消息与项目栏「+」都是建会话入口，两处都要走同一逻辑，
- * 否则开关只对其中一个生效（此前只有项目栏那条路走了，欢迎页发的会话静默不隔离）。
- * 失败不阻断（fail-open）：回落原目录开会话，把原因带出来。
+ * 返回 null = 中止建会话（显式选分支但隔离失败）：在错误分支上开会话比
+ * 报错更糟。开关打开但没显式选分支时保持 fail-open，回落原目录。
  */
 async function prepareSessionWorktree(
   workspace: string,
-  branch?: { newBranch?: string; checkoutBranch?: string },
-): Promise<{ workspace: string; worktreePath: string; sourceCwd: string }> {
-  // 显式选分支优先于设置开关：用户点了「选分支…」就该按分支隔离，
-  // 开关只兜「没选分支」时的默认隔离。
-  const wantWorktree = settings.worktreePerSession || !!branch
-  if (!wantWorktree) return { workspace, worktreePath: '', sourceCwd: '' }
+  choice: NewSessionBranchChoice | null,
+  isolate: boolean,
+): Promise<{ workspace: string; worktreePath: string; sourceCwd: string } | null> {
+  const explicit = !!choice && (choice.isNew || !choice.isCurrent)
+  if (!isolate && !explicit) return { workspace, worktreePath: '', sourceCwd: '' }
+  const options = choice?.isNew
+    ? { newBranch: choice.name }
+    : explicit
+      ? { checkoutBranch: choice!.name }
+      : undefined
   try {
-    const created = await gitWorktreeCreate(workspace, branch)
+    const created = await gitWorktreeCreate(workspace, options)
     // 对返回字段容错：mock/旧后端可能给空对象，直接取 .path 会 TypeError
-    if (!created?.path) return { workspace, worktreePath: '', sourceCwd: '' }
+    if (!created?.path) throw new Error(t('omp.worktreeCreateEmpty'))
     toast(t('omp.worktreeCreated', { branch: created.branch }), { type: 'info' })
     // sourceCwd 一并带回：回收孤儿 worktree 时 Rust 侧的 git 命令必须在源仓库里执行
     return { workspace: created.path, worktreePath: created.path, sourceCwd: workspace }
   } catch (error) {
-    toast(
-      t('omp.worktreeCreateFailed', {
-        reason: error instanceof Error ? error.message : String(error),
-      }),
-      { type: 'warning' },
-    )
+    const reason = error instanceof Error ? error.message : String(error)
+    if (explicit) {
+      toast(t('omp.worktreeCreateAborted', { reason }), { type: 'error' })
+      return null
+    }
+    toast(t('omp.worktreeCreateFailed', { reason }), { type: 'warning' })
     return { workspace, worktreePath: '', sourceCwd: '' }
   }
 }
 
+/** 「该项目不再询问初始化」的 localStorage 键前缀（按项目路径分键，与欢迎态草稿同款） */
+const PROJECT_INIT_DECLINED_PREFIX = 'omp.project-init-declined:'
+
+/**
+ * 新会话首条消息前的初始化闸门：项目还没有生效的 AGENTS.md 时询问是否先跑 /init。
+ *
+ * 判定走 listContextFiles（Rust 侧知道 .omp/AGENTS.md 遮蔽根目录的规则）。命令失败、
+ * 远程端旧版本、浏览器预览拿不到清单时一律 fail-open，不阻断发送。
+ * 用户点「不再询问」后按项目路径记下，此后该项目不再提示（手动建出 AGENTS.md 也一样）。
+ */
+async function shouldOfferProjectInit(workspace: string, text: string): Promise<boolean> {
+  // 用户自己发斜杠命令（含 /init）：不抢在他前面再插一次初始化
+  if (text.startsWith('/')) return false
+  // 记忆键与文案都用源项目：worktree 路径每次都带新时间戳，用它会每次重新询问
+  const projectPath = currentProjectPath.value || workspace
+  const declinedKey = `${PROJECT_INIT_DECLINED_PREFIX}${projectPath}`
+  if (localStorage.getItem(declinedKey) === '1') return false
+  const files = await listContextFiles(workspace).catch(() => null)
+  if (!Array.isArray(files)) return false
+  if (files.some((file) => file.kind === 'agents' && file.scope === 'project' && file.exists)) return false
+  const confirmed = await confirmDialogAction({
+    title: t('omp.projectInitTitle'),
+    message: t('omp.projectInitConfirm', {
+      project: projectsStore.projectNameOf(projectPath),
+    }),
+    type: 'info',
+    confirmButtonText: t('omp.projectInitAction'),
+    cancelButtonText: t('omp.projectInitCancel'),
+  })
+  // 只有明确点「不再询问」才记忆；Esc / 点遮罩只是临时关掉，下次仍应提醒
+  if (confirmed === 'cancel') localStorage.setItem(declinedKey, '1')
+  return confirmed === 'confirm'
+}
+
+/** 欢迎态发送首条消息：创建会话并立即发出。queueTexts = 多段提示词里首段之后的分段。 */
 async function sendWelcomeMessage(queueTexts: string[] = []) {
   const text = welcomeDraft.value.trim()
   const welcomeDraftAtSend = welcomeDraft.value
@@ -2147,26 +2190,34 @@ async function sendWelcomeMessage(queueTexts: string[] = []) {
   pendingSequence.value = queueTexts
   try {
     let workspace = await ensureWorkspace()
-    // 「+ → 选分支…」落在路由上的分支意图（checkout:<name> / new:<name>）：
-    // 欢迎态刷新 / 前进后退不丢。解析一次即从路由摘除，避免误触发一次 worktree。
-    const branchQuery = String(route.query.branch ?? '')
-    const branch = parseBranchQuery(branchQuery)
-    if (branchQuery) {
-      await router.replace({ path: '/workbench', query: { ...route.query, branch: undefined } })
-    }
     // 在已归档项目里继续开工：自动恢复该项目可用（新会话不该被旧归档标记挡住）
     if (projectsStore.restoreProjectIfArchived(workspace)) {
       toast(t('omp.projectReactivated', { project: projectsStore.projectNameOf(workspace) }), { type: 'info' })
     }
-    // 会话级 worktree：与项目栏「+」同一条路径（此前漏了这里——欢迎页发首条消息
-    // 是主要的建会话入口，开关在这条路上静默失效）
-    const preparedWorktree = await prepareSessionWorktree(workspace, branch)
+    // 分支意图与 worktree 开关在发送瞬间快照：建会话期间用户改选择不该影响这一单
+    const preparedWorktree = await prepareSessionWorktree(
+      workspace,
+      newSessionBranch.value,
+      newSessionWorktree.value,
+    )
+    if (!preparedWorktree) return
     workspace = preparedWorktree.workspace
+    // 初始化闸门必须在 workspace 定稿（含 worktree 切换）之后问：问的是这次会话真正使用的目录
+    const initBeforePrompt = await shouldOfferProjectInit(workspace, text)
     const taskId = `new-${Date.now()}`
     // 建会话时先给截取式临时名（createSession 需要标题）；首条消息发出后
     // autoNameSession 会用模型总结的标题覆盖它（斜杠命令则一直留着默认名）
     const title = text.startsWith('/') ? defaultSessionTitle() : titleFromText(text) || defaultSessionTitle()
     const { session } = await createSession({ taskId, title, workspace })
+    // 用户确认初始化：先下发 /init，首条消息随后以 follow_up 排队，init 回合结束后
+    // 自动执行——顺序由 omp 的队列保证，不必等 init 跑完再发。
+    if (initBeforePrompt) {
+      try {
+        await session.prompt('/init', 'followUp')
+      } catch (error) {
+        toast(error instanceof Error ? error.message : t('omp.sendFailed'), { type: 'error' })
+      }
+    }
     const message = extras.buildMessage(text, session)
     // 模式指令记账发送成功后提交：失败回填草稿重发时，按未提交的旧签名重拼指令
     const modeCommit = extras.takeModeDirectiveCommit()
@@ -2999,7 +3050,6 @@ onBeforeUnmount(() => {
         placement="bottom-start"
         @select="switchProject"
         @create="onCreateProject"
-        @branch="openBranchPick"
       >
         <button type="button" class="project-picker" :title="currentProjectTitle">
           <ProjectTypeBadge v-if="currentProjectPath" :type="currentProjectType" />
@@ -3045,15 +3095,15 @@ onBeforeUnmount(() => {
         </template>
       </MyDropdown>
 
-      <!-- Git 面板住在副窗口的 tab 里，副窗口只在会话态渲染：欢迎态没有去处，
-           按钮置灰并说明要先开会话，而不是点了没反应 -->
-      <MyTooltip :content="activeSession ? t('omp.gitTitle') : t('omp.fileTreeNeedSession')" placement="bottom">
+      <!-- Git 管理：有会话时切右侧 Git tab；欢迎态用对话框承载同一个 GitPanel，
+           不再置灰——新建任务时也要能看仓库、初始化仓库 -->
+      <MyTooltip :content="t('omp.gitManage')" placement="bottom">
         <button
           type="button"
           class="project-tool-btn"
-          :class="{ active: sessionUi.sideTab === 'git' }"
-          :disabled="!currentProjectPath || !activeSession"
-          @click="sessionUi.sideTab = 'git'"
+          :class="{ active: sideWindowOpen && sessionUi.sideTab === 'git' }"
+          :disabled="!currentProjectPath"
+          @click="openGitPanelSurface"
         >
           <MyIcon name="Share" />
         </button>
@@ -3131,16 +3181,10 @@ onBeforeUnmount(() => {
       class="workbench-content-frame"
       :class="{
         'is-session': Boolean(activeTask && activeSession),
-        'side-open': Boolean(activeTask && activeSession && sessionUi.sideTab),
+        'side-open': sideWindowOpen,
       }"
     >
       <WorkflowPanel v-model="workflowOpen" :workspace="currentProjectPath" />
-      <!-- 新会话分支选择：项目栏「+」下拉的「选分支…」入口（P3 动线） -->
-      <NewSessionBranchDialog
-        v-model="branchPickOpen"
-        :workspace="currentProjectPath"
-        @picked="onNewSessionBranchPicked"
-      />
 
     <!-- 会话态：头部已并入消息流状态条（会话名称交互 + 详情面板），不再单独占一行 -->
     <template v-if="activeTask && activeSession">
@@ -3291,6 +3335,14 @@ onBeforeUnmount(() => {
 
     <!-- 欢迎态 -->
     <template v-else>
+      <!-- 副窗口在欢迎态同样可开（只有项目文件 / Git 两个项目级 tab）：
+           文件树与 git 都按当前项目打开，不再要求先开会话。 -->
+      <div
+        ref="sessionMainRef"
+        class="session-main welcome-main"
+        :class="{ 'side-resizing': sideResizing }"
+        :style="welcomeGridStyle"
+      >
       <div class="welcome">
         <h1 class="welcome-greeting">{{ greeting }}</h1>
 
@@ -3333,7 +3385,6 @@ onBeforeUnmount(() => {
               placement="top-start"
               @select="switchProject"
               @create="onCreateProject"
-              @branch="openBranchPick"
             >
               <button type="button" class="workspace-chip" :title="currentProjectTitle">
                 <MyIcon name="FolderOpened" />
@@ -3341,6 +3392,24 @@ onBeforeUnmount(() => {
                 <MyIcon name="ChevronDown" class="workspace-chip-arrow" />
               </button>
             </ProjectMenu>
+
+            <!-- 新建任务的分支与隔离：分支决定会话从哪起步，worktree 决定是否
+                 另开一份工作树。开关不持久化，每次进入新建任务都回到关闭。 -->
+            <GitBranchPicker
+              v-model="newSessionBranch"
+              :workspace="currentProjectPath"
+              @manage="openGitPanelSurface"
+            />
+
+            <span class="welcome-project-flex" />
+
+            <MyTooltip :content="t('omp.newSessionWorktreeHint')" placement="top">
+              <span class="worktree-switch">
+                <MyIcon name="CopyDocument" class="worktree-switch-icon" />
+                <span class="worktree-switch-label">{{ t('omp.newSessionWorktreeLabel') }}</span>
+                <MyToggle v-model="newSessionWorktree" :aria-label="t('omp.newSessionWorktreeLabel')" />
+              </span>
+            </MyTooltip>
           </div>
 
           <div v-if="extras.attachments.value.length" class="welcome-attachments">
@@ -3560,6 +3629,31 @@ onBeforeUnmount(() => {
         />
 
         <div v-if="previewMode" class="preview-banner">{{ t('omp.previewBanner') }}</div>
+      </div>
+        <div
+          v-if="welcomeSideTab"
+          class="side-resizer"
+          role="separator"
+          tabindex="0"
+          aria-orientation="vertical"
+          :aria-label="t('omp.sideWindowResize')"
+          :aria-valuenow="settings.sideWindowSplit"
+          :aria-valuemin="SIDE_WINDOW_SPLIT_MIN"
+          :aria-valuemax="SIDE_WINDOW_SPLIT_MAX"
+          :title="t('omp.sideWindowResizeTip')"
+          @mousedown.prevent="startSideResize"
+          @keydown="onSideResizerKeydown"
+          @dblclick="settings.sideWindowSplit = SIDE_WINDOW_SPLIT_DEFAULT"
+        />
+        <!-- 无会话时 TaskSidePanel 只出项目文件 / Git；agents / terminal 属于会话进程 -->
+        <TaskSidePanel
+          v-if="welcomeSideTab"
+          project-only
+          :agents="[]"
+          :runs="[]"
+          :detached="[]"
+          :workspace="currentProjectPath"
+        />
       </div>
     </template>
     </div>
@@ -4074,6 +4168,8 @@ onBeforeUnmount(() => {
 .welcome {
   flex: 1;
   min-height: 0;
+  /* grid 列内的收缩基准：输入面定宽 680，窄窗下要能跟着列宽缩 */
+  min-width: 0;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -4287,8 +4383,42 @@ onBeforeUnmount(() => {
    必须用宿主自己的 div 承载横线：ProjectMenu 的 class 经 $attrs 落在内层
    trigger 上，父组件的 scoped 选择器命中不到（实测 border 从未生效）。 */
 .welcome-project-row {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  min-width: 0;
   padding-bottom: $space-2;
   border-bottom: 1px solid var(--border-subtle);
+}
+
+.welcome-project-flex {
+  flex: 1;
+  min-width: $space-1;
+}
+
+/* worktree 开关与项目 / 分支同一行，靠最右；窄窗口只留开关不留长文案 */
+.worktree-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: $space-1;
+  flex: none;
+  color: var(--text-secondary);
+  font-size: $fs-xs;
+  user-select: none;
+}
+
+.worktree-switch-icon {
+  opacity: 0.7;
+}
+
+.worktree-switch-label {
+  white-space: nowrap;
+}
+
+@media (max-width: 520px) {
+  .worktree-switch-label {
+    display: none;
+  }
 }
 
 .welcome-input {

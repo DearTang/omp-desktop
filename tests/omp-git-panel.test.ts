@@ -15,6 +15,9 @@ const mocks = vi.hoisted(() => ({
   gitCommit: vi.fn(),
   gitCreateBranch: vi.fn(),
   gitSwitchBranch: vi.fn(),
+  gitBranchDelete: vi.fn(),
+  gitInit: vi.fn(),
+  gitFetch: vi.fn(),
   gitPull: vi.fn(),
   gitPush: vi.fn(),
   gitDiscard: vi.fn(),
@@ -84,6 +87,9 @@ beforeEach(() => {
     'gitCommit',
     'gitCreateBranch',
     'gitSwitchBranch',
+    'gitBranchDelete',
+    'gitInit',
+    'gitFetch',
     'gitPull',
     'gitPush',
     'gitDiscard',
@@ -236,7 +242,7 @@ describe('GitPanel', () => {
     document.querySelectorAll<HTMLButtonElement>('.git-tabs button')[1]!.click()
     await flushPromises()
 
-    document.querySelector<HTMLButtonElement>('.git-list-item')!.click()
+    document.querySelector<HTMLButtonElement>('.git-list-main')!.click()
     await flushPromises()
 
     expect(mocks.gitSwitchBranch).not.toHaveBeenCalled()
@@ -789,5 +795,55 @@ describe('GitPanel AI 生成提交信息', () => {
     resolve({ ok: true, output: 'feat: done', exitCode: 0, error: '' })
     await flushPromises()
     expect(document.querySelector('.git-commit-ai-running')).toBeNull()
+  })
+
+  it('抓取按钮调用 git_fetch 并刷新状态', async () => {
+    mountPanel()
+    await flushPromises()
+    mocks.gitStatus.mockClear()
+
+    const fetchButton = [...document.querySelectorAll<HTMLButtonElement>('.git-toolbar button')].find((button) =>
+      (button.textContent ?? '').includes('抓取'),
+    )!
+    fetchButton.click()
+    await flushPromises()
+
+    expect(mocks.gitFetch).toHaveBeenCalledWith('F:/demo')
+    expect(mocks.gitStatus).toHaveBeenCalled()
+  })
+
+  it('非仓库空态可初始化仓库，成功后重新读状态', async () => {
+    mocks.gitStatus.mockResolvedValue(status({ isRepository: false }))
+    mountPanel()
+    await flushPromises()
+    mocks.gitStatus.mockClear()
+
+    const initButton = [...document.querySelectorAll<HTMLButtonElement>('.git-empty button')][0]!
+    initButton.click()
+    await flushPromises()
+
+    expect(mocks.gitInit).toHaveBeenCalledWith('F:/demo')
+    expect(mocks.gitStatus).toHaveBeenCalled()
+  })
+
+  it('删除分支先走 -d；成功后才重新拉分支列表', async () => {
+    mocks.gitBranches.mockResolvedValue([
+      { name: 'main', isCurrent: true, upstream: 'origin/main', commit: 'aaa', timestamp: 1 },
+      { name: 'feature/x', isCurrent: false, upstream: null, commit: 'bbb', timestamp: 2 },
+    ])
+    mountPanel()
+    await flushPromises()
+    document.querySelectorAll<HTMLButtonElement>('.git-tabs button')[1]!.click()
+    await flushPromises()
+    mocks.gitBranches.mockClear()
+
+    const deleteButton = [...document.querySelectorAll<HTMLButtonElement>('.git-list-item button')].find((button) =>
+      (button.textContent ?? '').includes('删除'),
+    )!
+    deleteButton.click()
+    await flushPromises()
+
+    expect(mocks.gitBranchDelete).toHaveBeenCalledWith('F:/demo', 'feature/x', false)
+    expect(mocks.gitBranches).toHaveBeenCalledWith('F:/demo')
   })
 })

@@ -2401,11 +2401,11 @@ pub struct OmpGcResult {
 /// - `apply=true`：显式加 `--apply`；由用户在对话框里二次确认后才可能走到这里。
 /// - flags 由前端按固定枚举白名单给出，不接受任意字符串拼接。
 fn gc_argv(apply: bool, flags: &[String]) -> Result<Vec<String>, String> {
-    // 白名单逐条照 omp gc --help 抄（2026-10-19 实测 v18.12.2），且只放行**布尔开关**。
+    // 白名单逐条照 omp gc --help 抄（2026-11-25 实测 v19.2.1），且只放行**布尔开关**。
     // 带取值的那些（--agent-dir=… / --cold-archive-after-days=… 等）一律不开前端通道：
     // 路径类拼进命令行就是注入面，保留策略类则与本应用自己的留存概念打架，
     // 两个策略源分庭抗礼更糟。不给比给错好。
-    const ALLOWED: [&str; 5] = ["--blobs", "--archive", "--wal", "--stale", "--compress"];
+    const ALLOWED: [&str; 6] = ["--blobs", "--archive", "--wal", "--stale", "--compress", "--strip"];
     let mut argv = vec!["omp".to_string(), "gc".to_string()];
     for flag in flags {
         let trimmed = flag.trim();
@@ -3288,16 +3288,30 @@ mod tests {
         // omp gc 确实有这些取值开关，但**故意不开前端通道**：路径类是注入面，
         // 留存策略类与本应用自己的留存概念冲突（两个策略源打架）。
         // 即便名字在白名单里，带 `=` 的形态也拒 —— 防止将来有人加了取值开关却忘了改这里。
-        for bad in ["--agent-dir=C:\\x", "--retain-newest-global=10", "--compress-after-days=7"] {
+        for bad in ["--agent-dir=C:\\x", "--retain-newest-global=10", "--compress-after-days=7", "--strip-after-days=7"] {
             assert!(gc_argv(false, &[bad.to_string()]).is_err(), "不该放行 {bad}");
         }
     }
 
     #[test]
     fn gc_白名单只含帮助里真实存在的布尔开关() {
-        // 与 `omp gc --help`（v18.12.2 实测）对齐：五个布尔开关 + 我们自己追加的 --apply
-        let argv = gc_argv(true, &["--blobs".into(), "--archive".into(), "--wal".into(), "--stale".into(), "--compress".into()]).expect("全选");
-        assert_eq!(argv, vec!["omp", "gc", "--blobs", "--archive", "--wal", "--stale", "--compress", "--apply"]);
+        // 与 `omp gc --help`（v19.2.1 实测）对齐：六个布尔开关 + 我们自己追加的 --apply
+        let argv = gc_argv(
+            true,
+            &[
+                "--blobs".into(),
+                "--archive".into(),
+                "--wal".into(),
+                "--stale".into(),
+                "--compress".into(),
+                "--strip".into(),
+            ],
+        )
+        .expect("全选");
+        assert_eq!(
+            argv,
+            vec!["omp", "gc", "--blobs", "--archive", "--wal", "--stale", "--compress", "--strip", "--apply"]
+        );
     }
 
     /* ---------- omp commit 的 argv ---------- */

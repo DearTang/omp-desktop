@@ -77,7 +77,7 @@ export const OMP_DOC_URL = 'https://omp.sh'
  *
  * 维护方式：调整它 = 已在新版 omp 上验证过桌面端兼容性。
  */
-export const OMP_RECOMMENDED_VERSION = '18.16.0'
+export const OMP_RECOMMENDED_VERSION = '19.2.1'
 
 /**
  * 一键安装 / 修复实际执行的命令（必须与 Rust 侧 omp_env 逐字一致：

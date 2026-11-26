@@ -58,8 +58,27 @@ describe('omp gc 面板', () => {
 
     expect(mocks.ompGcPreview).toHaveBeenCalledTimes(1)
     expect(mocks.ompGcApply).not.toHaveBeenCalled()
-    // 全选状态下五个开关都传过去，面板不是摆设
-    expect(mocks.ompGcPreview.mock.calls[0][0]).toHaveLength(5)
+    // 默认勾选除 --strip 外的五项：预览覆盖全部常规清理，但剥离重放数据必须显式勾
+    const flags = mocks.ompGcPreview.mock.calls[0][0] as string[]
+    expect(flags).toHaveLength(5)
+    expect(flags).not.toContain('--strip')
+  })
+
+  it('勾选剥离重放数据后才把它传给预览，并显示影响说明', async () => {
+    const panel = mountPanel()
+    const strip = panel
+      .findAll('.gc-flags .my-checkbox')
+      .find((element) => element.text().includes('剥离重放数据'))
+    expect(strip, '面板里应有剥离重放数据开关').toBeDefined()
+    await strip!.trigger('click')
+    await flushPromises()
+
+    expect(panel.text()).toContain('缓存复用会下降')
+    await panel.findAll('button').find((b) => b.text().includes('预览'))!.trigger('click')
+    await flushPromises()
+    const flags = mocks.ompGcPreview.mock.calls[0][0] as string[]
+    expect(flags).toHaveLength(6)
+    expect(flags).toContain('--strip')
   })
 
   it('执行前必须确认；用户取消则一个请求都不发', async () => {

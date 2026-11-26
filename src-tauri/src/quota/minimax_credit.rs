@@ -28,6 +28,13 @@ const CREDIT_ORIGIN: &str = GATEWAY_ORIGIN;
 const TIMEOUT_SEC: u64 = GATEWAY_TIMEOUT_SEC;
 const CREDIT_PATH: &str = "/backend/account/token_plan_credit";
 const FALLBACK_PATH: &str = "/backend/account/token_plan_credit/fallback";
+/// MiniMax Code 的账户信息接口（会员 + 积分池）。与控制台不是同一套鉴权：
+/// 实测控制台 `_token` Cookie 调它回 401，只有 MiniMax Code 的 OAuth access token 可用。
+/// 取数来源：客户端产物 `matrix/api/v1/commerce/get_membership_info`（2026-11-26 实测）。
+const MEMBERSHIP_PATH: &str = "/matrix/api/v1/commerce/get_membership_info";
+/// MiniMax Code 网关：国内 / 国际各一套（与 OAuth 登录的区域一致）。
+const CODE_ORIGIN_CN: &str = "https://agent.minimax.cn";
+const CODE_ORIGIN_EN: &str = "https://agent.minimax.io";
 
 /* ---------- 协议 ---------- */
 
@@ -52,6 +59,29 @@ pub struct CreditStatus {
     pub fallback_enabled: bool,
     /// 脱敏账号标识，仅供确认读到哪个账号
     pub account_label: String,
+    /// MiniMax Code 账户积分池（付费 + 免费/签到）。
+    /// 需要该供应商自己的 OAuth 登录态；未登录 / 查询失败为 None，
+    /// 前端按「只有订阅积分」降级展示。
+    pub op_credits: Option<OpCredits>,
+    /// 该供应商是否已登录 MiniMax Code（OAuth）。前端据此区分
+    /// 「没登录所以没数据」与「登录了但账号没有免费积分池」。
+    pub code_authed: bool,
+}
+
+/// MiniMax Code 账户积分池：`op_credit_summary` 的三个余额。
+///
+/// 服务端给的是带小数的字符串（`"8531.533"` / `"12371.864"`），客户端界面
+/// （MiniMax Code）显示整数部分并用 `付费 + 免费` 拼接；这里同样取整数部分，
+/// 面板与官方客户端读数一致。
+#[derive(Serialize, Clone, Default, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct OpCredits {
+    /// 合计（付费 + 免费）
+    pub total: i64,
+    /// 付费积分剩余（订阅 / 充值获得）
+    pub purchased: i64,
+    /// 免费积分剩余（签到奖励等；不可用于图片/视频生成）
+    pub free: i64,
 }
 
 /// 开关写入的结果。
@@ -108,7 +138,90 @@ fn read_credit(body: &Value, creds: &super::minimax_reset::MinimaxCredentials) -
             .and_then(Value::as_bool)
             .unwrap_or(false),
         account_label: account_label(creds),
+        op_credits: None,
+        code_authed: false,
     }
+}
+
+/* ---------- MiniMax Code 账户积分池（付费 + 免费/签到） ---------- */
+
+/// 积分数值的整数部分。
+///
+/// `op_credit_summary` 给的是**字符串小数**（`"8531.533"`），也可能漂移成数字；
+/// 两种都吃，小数直接截断——MiniMax Code 的显示同样是整数部分（`split('.')`）。
+fn credit_integer(value: Option<&Value>) -> Option<i64> {
+    match value? {
+        Value::Number(number) => number
+            .as_i64()
+            .or_else(|| number.as_f64().map(|float| float.trunc() as i64)),
+        Value::String(text) => {
+            let trimmed = text.trim();
+            // 先按整数解析（服务端绝大多数是整数字符串）；小数与指数形态交给 f64，
+            // 避免 "1e3" 被按 '.'/'e' 切段后误读成 1。
+            if let Ok(integer) = trimmed.parse::<i64>() {
+                return Some(integer);
+            }
+            trimmed
+                .parse::<f64>()
+                .ok()
+                .filter(|value| value.is_finite())
+                .map(|value| value.trunc() as i64)
+        }
+        _ => None,
+    }
+}
+
+/// 解析 `get_membership_info` 里的 `op_credit_summary`。
+///
+/// 三项缺一即视为「没有这份数据」：MiniMax Code 自己的判据也是如此
+/// （任一字段缺失时整行不显示），半份数据拼出来的「付费 + 免费」会误导用户。
+fn read_op_credits(body: &Value) -> Option<OpCredits> {
+    let summary = body.get("op_credit_summary")?;
+    let total = credit_integer(summary.get("total_remaining_amount"))?;
+    let purchased = credit_integer(
+        summary
+            .get("purchased_remaining_amount")
+            .or_else(|| summary.get("purchased_credit")),
+    )?;
+    let free = credit_integer(
+        summary
+            .get("free_remaining_amount")
+            .or_else(|| summary.get("free_credit")),
+    )?;
+    Some(OpCredits { total, purchased, free })
+}
+
+/// 拉 MiniMax Code 账户积分池。
+///
+/// **只认 OAuth**：这套接口挂 `agent.minimax.cn`，控制台 `_token` Cookie 实测 401；
+/// 凭据按供应商档案取，两个账号各看各的。未登录 / 网络失败一律 None——
+/// 免费积分是附加信息，不能把主余额（订阅额度）一起拖垮。
+/// 返回 `(是否已登录 MiniMax Code, 积分池)`：两个信息前端都要用。
+async fn fetch_op_credits(provider_id: &str) -> (bool, Option<OpCredits>) {
+    let Ok(auth) = crate::minimax_code_auth::resolve(provider_id).await else {
+        return (false, None);
+    };
+    let origin = if auth.region.as_str() == "cn" {
+        CODE_ORIGIN_CN
+    } else {
+        CODE_ORIGIN_EN
+    };
+    let response = crate::http::client()
+        .post(format!("{origin}{MEMBERSHIP_PATH}"))
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", auth.token))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .timeout(Duration::from_secs(TIMEOUT_SEC))
+        .body("{}")
+        .send()
+        .await;
+    let Ok(response) = response else {
+        return (true, None);
+    };
+    let body = match read_json(response, "MiniMax Code 账户信息").await {
+        Ok(body) => body,
+        Err(_) => return (true, None),
+    };
+    (true, read_op_credits(&body))
 }
 
 /* ---------- 接口调用 ---------- */
@@ -129,7 +242,13 @@ pub async fn fetch_status(
         .await
         .map_err(|error| format!("连接 MiniMax 网关失败：{error}"))?;
     let body = read_json(response, "积分余额查询").await?;
-    Ok(read_credit(&body, &creds))
+    let mut status = read_credit(&body, &creds);
+    // 账户积分池（付费 + 免费/签到）走 MiniMax Code 的 OAuth 通道；
+    // 未登录时保持 None，面板只展示订阅积分。
+    let (code_authed, op_credits) = fetch_op_credits(provider_id).await;
+    status.op_credits = op_credits;
+    status.code_authed = code_authed;
+    Ok(status)
 }
 
 /// 写入「积分自动消耗」开关。
@@ -296,5 +415,83 @@ mod tests {
         // 回读值本身有效时必须以它为准（请求 true、服务端回 false → false）
         let echoed = json!({"token_plan_credit_fallback_enabled": false});
         assert!(!read_fallback_echo(&echoed, true), "有效回读值应优先于请求值");
+    }
+
+    /// 账户积分池：服务端给字符串小数，取整数部分（与 MiniMax Code 的显示一致）。
+    #[test]
+    fn op_credits_reads_string_decimals_as_integers() {
+        let body = json!({
+            "op_credit_summary": {
+                "total_remaining_amount": "20903.396999999997",
+                "purchased_remaining_amount": "8531.533",
+                "free_remaining_amount": "12371.864"
+            },
+            "base_resp": {"status_code": 0, "status_msg": "success"}
+        });
+        assert_eq!(
+            read_op_credits(&body),
+            Some(OpCredits { total: 20903, purchased: 8531, free: 12371 })
+        );
+    }
+
+    /// 字段漂移：旧名（`purchased_credit` / `free_credit`）与数字形式都要认。
+    #[test]
+    fn op_credits_accepts_legacy_names_and_numbers() {
+        let body = json!({
+            "op_credit_summary": {
+                "total_remaining_amount": 1200,
+                "purchased_credit": 800,
+                "free_credit": 400
+            }
+        });
+        assert_eq!(
+            read_op_credits(&body),
+            Some(OpCredits { total: 1200, purchased: 800, free: 400 })
+        );
+    }
+
+    /// 任一字段缺失 → 整份丢弃：半份数据拼出的「付费 + 免费」会误导用户。
+    #[test]
+    fn op_credits_requires_all_three_fields() {
+        let missing_free = json!({
+            "op_credit_summary": {
+                "total_remaining_amount": "100",
+                "purchased_remaining_amount": "100"
+            }
+        });
+        assert_eq!(read_op_credits(&missing_free), None);
+        assert_eq!(read_op_credits(&json!({})), None, "没有摘要就该整行不显示");
+    }
+
+    /// 0 是合法余额（免费积分用完了），不能被当成缺失。
+    #[test]
+    fn op_credits_zero_free_is_valid() {
+        let body = json!({
+            "op_credit_summary": {
+                "total_remaining_amount": "8531.533",
+                "purchased_remaining_amount": "8531.533",
+                "free_remaining_amount": "0"
+            }
+        });
+        assert_eq!(
+            read_op_credits(&body),
+            Some(OpCredits { total: 8531, purchased: 8531, free: 0 })
+        );
+    }
+
+    /// 指数形式（`1e3`）不能被按 '.'/'e' 切段读成 1。
+    #[test]
+    fn op_credits_accepts_exponent_notation() {
+        let body = json!({
+            "op_credit_summary": {
+                "total_remaining_amount": "1e3",
+                "purchased_remaining_amount": "1.2e3",
+                "free_remaining_amount": "0e0"
+            }
+        });
+        assert_eq!(
+            read_op_credits(&body),
+            Some(OpCredits { total: 1000, purchased: 1200, free: 0 })
+        );
     }
 }

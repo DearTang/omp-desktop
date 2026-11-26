@@ -12,7 +12,7 @@
  * - `minimax-m3` 吃 `minimal/low/medium/high/xhigh`
  */
 import { describe, expect, it } from 'vitest'
-import { parseThinkingSpec } from '@/services/omp/transcript'
+import { applySnapshot, createTranscriptState, parseThinkingSpec } from '@/services/omp/transcript'
 import {
   configuredLevelOf,
   defaultLevelOf,
@@ -220,5 +220,27 @@ describe('configuredLevelOf：模型档案里的默认思考强度', () => {
   it('未知等级返回 null（不把垃圾值塞进 set_thinking_level）', () => {
     expect(configuredLevelOf({ thinkingLevel: 'ultra' })).toBeNull()
     expect(configuredLevelOf({ thinkingLevel: 'MAX' })).toBeNull()
+  })
+})
+
+describe('get_state.thinkingLevels：引擎上报的档位清单', () => {
+  it('字符串数组去重、去空白，非法项忽略', () => {
+    const state = createTranscriptState()
+    applySnapshot(state, { thinkingLevels: ['off', 'low', 'low', '', ' high ', 42, null] })
+    expect(state.status.thinkingLevels).toEqual(['off', 'low', 'high'])
+  })
+
+  it('非数组不改动既有清单（异常快照不把选择器清空）', () => {
+    const state = createTranscriptState()
+    applySnapshot(state, { thinkingLevels: ['off', 'low', 'high'] })
+    applySnapshot(state, { thinkingLevels: 'off' })
+    expect(state.status.thinkingLevels).toEqual(['off', 'low', 'high'])
+  })
+
+  it('空数组是有效值：模型不支持思考时选择器据此隐藏', () => {
+    const state = createTranscriptState()
+    applySnapshot(state, { thinkingLevels: ['off', 'low'] })
+    applySnapshot(state, { thinkingLevels: [] })
+    expect(state.status.thinkingLevels).toEqual([])
   })
 })

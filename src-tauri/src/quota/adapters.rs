@@ -1224,6 +1224,7 @@ mod tests {
             remaining_credits: 750,
             fallback_enabled: true,
             account_label: "a@b.c".into(),
+            ..Default::default()
         };
         let metric = credit_metric(&credit);
         assert_eq!(metric.kind, "credits");
