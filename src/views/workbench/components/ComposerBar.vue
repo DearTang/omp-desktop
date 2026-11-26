@@ -1641,8 +1641,11 @@ defineExpose({
 
 <template>
   <div ref="root" class="composer-bar" :aria-busy="!sessionReady">
-    <!-- 快捷提示词条：宿主以 prompts 插槽传入，收进输入卡顶部（embed 形态去自带内边距） -->
-    <slot name="prompts" />
+    <!-- 快捷提示词条：宿主以 prompts 插槽传入，收进输入卡顶部（embed 形态去自带内边距）。
+         下边框与控件行上方那条同款：把「选提示词 / 写内容 / 调参数」分开。 -->
+    <div v-if="$slots.prompts" class="composer-prompts">
+      <slot name="prompts" />
+    </div>
 
     <!-- 目标模式（goal）：常驻挂载（内部仅在已有目标时渲染芯片）；
          无目标时点下方控件行的目标按钮即可新建。 -->
@@ -2097,6 +2100,13 @@ defineExpose({
  * 输入区不再套第二层玻璃槽：整张卡就是输入面的框（用户 2026-11-26 按参考图改版）。
  * textarea 自身的边框 / 底色 / 聚焦描边由 ComposerTextarea 的共享规则清掉；
  * 本 div 只保留拖拽落点语义（data-text-drop），无视觉样式。 */
+
+/* 提示词条行：下边框与控件行上方那条同款，把「选提示词 / 写内容 / 调参数」
+   三层分开（用户 2026-11-26 报「项目提示词按钮下面缺横线」）。 */
+.composer-prompts {
+  padding-bottom: $space-2;
+  border-bottom: 1px solid var(--border-subtle);
+}
 
 /* ---------- 目标模式（goal） ---------- */
 /* 芯片行：只在有目标时由 GoalChip 自己渲染内容；容器常驻（高度为 0 不占位） */

@@ -252,6 +252,14 @@ describe('动效只挂在「真的在跑」的状态上', () => {
     const composer = read('src/views/workbench/components/ComposerBar.vue')
     expect(composer).not.toContain('.composer-input {')
     expect(composer).not.toContain('.composer-controls > .tool-btn:first-child')
+    // 提示词条行（prompts 插槽）下方也要有一道横线，与控件行上方那条同款
+    expect(composer).toContain('<div v-if="$slots.prompts" class="composer-prompts">')
+    const promptsBlock = composer.slice(
+      composer.indexOf('.composer-prompts {'),
+      composer.indexOf('/* ---------- 目标模式'),
+    )
+    expect(promptsBlock).toContain('border-bottom: 1px solid var(--border-subtle);')
+    expect(promptsBlock).toContain('padding-bottom: $space-2;')
     const quick = read('src/views/workbench/components/QuickPromptBar.vue')
     const action = quick.slice(quick.indexOf('.qp-action {'), quick.indexOf('/* 高度锁 26px'))
     expect(action).toContain('border: 1px solid transparent;')
