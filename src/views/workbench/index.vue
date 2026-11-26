@@ -3392,26 +3392,28 @@ onBeforeUnmount(() => {
             @close="welcomePreviewOpen = false"
           />
 
-          <ComposerTextarea
-            ref="welcomeInputRef"
-            v-model="welcomeDraft"
-            class="welcome-input"
-            role="combobox"
-            aria-autocomplete="list"
-            :aria-expanded="slashVisible || welcomeFileMentionActive"
-            :aria-controls="welcomeFileMentionActive ? welcomeFileListboxId : welcomeSlashListboxId"
-            :aria-activedescendant="welcomeFileActiveOptionId ?? welcomeSlashActiveOptionId"
-            :aria-label="t('omp.welcomePlaceholder')"
-            :autosize="{ minRows: 2, maxRows: 8 }"
-            :placeholder="t('omp.welcomePlaceholder')"
-            :disabled="extras.optimizing.value"
-            @keydown="onWelcomeKeydown"
-            @keyup="syncWelcomeCursor"
-            @input="syncWelcomeCursor"
-            @click="syncWelcomeCursor"
-            @select="syncWelcomeCursor"
-            @paste="extras.handlePaste"
-          />
+          <div class="welcome-input-box">
+            <ComposerTextarea
+              ref="welcomeInputRef"
+              v-model="welcomeDraft"
+              class="welcome-input"
+              role="combobox"
+              aria-autocomplete="list"
+              :aria-expanded="slashVisible || welcomeFileMentionActive"
+              :aria-controls="welcomeFileMentionActive ? welcomeFileListboxId : welcomeSlashListboxId"
+              :aria-activedescendant="welcomeFileActiveOptionId ?? welcomeSlashActiveOptionId"
+              :aria-label="t('omp.welcomePlaceholder')"
+              :autosize="{ minRows: 2, maxRows: 8 }"
+              :placeholder="t('omp.welcomePlaceholder')"
+              :disabled="extras.optimizing.value"
+              @keydown="onWelcomeKeydown"
+              @keyup="syncWelcomeCursor"
+              @input="syncWelcomeCursor"
+              @click="syncWelcomeCursor"
+              @select="syncWelcomeCursor"
+              @paste="extras.handlePaste"
+            />
+          </div>
 
           <div ref="welcomeFooterRef" class="welcome-composer-footer" :class="{ 'is-collapsed': welcomeCollapsed }">
             <MyTooltip :content="t('omp.attachFiles')" placement="top">
@@ -3518,6 +3520,7 @@ onBeforeUnmount(() => {
                   :options="welcomeThinkingOptions"
                   size="small"
                   :filterable="false"
+                  :clearable="false"
                   :placeholder="t('omp.thinking')"
                 />
               </div>
@@ -4275,6 +4278,20 @@ onBeforeUnmount(() => {
   color: var(--text-disabled);
 }
 
+/* 输入面：与会话输入栏同一层玻璃槽（1px 边 + 12px 圆角 + 浮层玻璃底），
+   聚焦转强调色。欢迎页此前是裸 textarea，输入区没有可辨认的边界。 */
+.welcome-input-box {
+  border: 1px solid var(--glass-border);
+  border-radius: 12px;
+  background: var(--glass-bg-popup);
+  padding: $space-2 $space-3;
+  transition: border-color $duration-fast $ease-out;
+
+  &:focus-within {
+    border-color: var(--accent);
+  }
+}
+
 .welcome-input {
   width: 100%;
   border: none;
@@ -4371,9 +4388,10 @@ onBeforeUnmount(() => {
 
 /* 思考等级：按内容自适应宽度。v1.47.7 起 MySelect 把消费方 class 落到最外层
    字段容器（.my-field），内层控件是 .my-select / .my-select__trigger / .my-select__display。
-   EP 时代的 .el-select__wrapper / .el-select__placeholder 已不存在（那段补丁修的是 EP
-   的 z-index:-1 absolute 选中文字，myui 自绘没有这个问题）。与 ComposerBar 的
-   .level-select 同构，配合 :filterable="false" 关掉筛选输入框的固有占位。 */
+   外观与模型选择触发器（ModelPicker .picker-trigger）对齐：26px 高、8px 圆角、
+   1px --border-base 内描边、--bg-elevated 底、hover 转 accent。
+   myui 默认 32px 高 / 4px 方角 / 透明底，并排时两个控件一眼不是同一族
+   （用户 2026-11-25 报「选框类型不一样」）。 */
 .welcome-level-select {
   flex-shrink: 0;
   display: inline-flex;
@@ -4385,8 +4403,17 @@ onBeforeUnmount(() => {
 
   :deep(.my-select__trigger) {
     min-width: 0 !important;
+    height: 26px;
+    min-height: 26px;
     padding: 0 $space-2 !important;
-    background: transparent;
+    border-radius: $radius-md;
+    background: var(--bg-elevated);
+    box-shadow: 0 0 0 1px var(--border-base) inset;
+    transition: box-shadow $duration-fast $ease-out;
+  }
+
+  :deep(.my-select__trigger:hover) {
+    box-shadow: 0 0 0 1px var(--accent) inset;
   }
 
   :deep(.my-select__display) {
@@ -4394,6 +4421,7 @@ onBeforeUnmount(() => {
     max-width: none;
     white-space: nowrap;
     color: var(--text-primary);
+    font-size: $fs-sm;
   }
 }
 
@@ -4442,11 +4470,11 @@ onBeforeUnmount(() => {
 }
 
 /* 发送：全页唯一的高饱和块，只留图标（文字由 tooltip 承担）。
-   永不收缩、永不换行：它掉到第二行行首就是用户报的「选项被换行」 */
+   永不收缩、永不换行：它掉到第二行行首就是用户报的「选项被换行」。
+   不加背景光晕：周围那圈 accent 光只让底栏更吵（用户要求取消）。 */
 .welcome-send-btn {
   flex-shrink: 0;
   margin-left: $space-1;
-  box-shadow: 0 0 16px oklch(0.72 0.15 var(--accent-hue) / 0.3);
 }
 
 .welcome-send-btn .send-btn-label {

@@ -187,6 +187,56 @@ describe('动效只挂在「真的在跑」的状态上', () => {
     expect(read('src/styles/reset.scss')).toMatch(new RegExp(`::-webkit-scrollbar \\{[^}]*width:\\s*${gutter}px`))
   })
 
+  it('状态条与输入卡右边停在滚动条左侧（滚动条不被压住、两卡仍对齐）', () => {
+    const pane = read('src/views/workbench/components/TranscriptPane.vue')
+    const bar = pane.slice(pane.indexOf('.status-bar {'), pane.indexOf('.status-item {'))
+    // transcript-pane 右缘 = 滚动条槽外沿，right 直接等于槽宽
+    expect(bar).toMatch(/right:\s*var\(--scrollbar-gutter-w, 6px\);/)
+
+    const composer = read('src/views/workbench/components/ComposerBar.vue')
+    const card = composer.slice(composer.indexOf('.composer-bar {'), composer.indexOf('/* ---------- 输入面'))
+    // 输入卡定位基准是 .session-stream 的 padding box：自身留白 + 滚动条槽
+    expect(card).toMatch(
+      /right:\s*calc\(var\(--stream-pad-right, 0px\) \+ var\(--scrollbar-gutter-w, 6px\)\);/,
+    )
+  })
+
+  it('思考档位与模型选择是同一种选框，且不带清除钮', () => {
+    // 模型选择触发器：26px 高 / 8px 圆角 / 1px border-base / --bg-elevated 底
+    for (const [file, blockStart] of [
+      ['src/views/workbench/components/ComposerBar.vue', '.level-select {'],
+      ['src/views/workbench/index.vue', '.welcome-level-select {'],
+    ] as const) {
+      const source = read(file)
+      const block = source.slice(source.indexOf(blockStart), source.indexOf(blockStart) + 1600)
+      expect(block, `${file} 思考选框应与模型触发器同形`).toContain('height: 26px;')
+      expect(block).toContain('border-radius: $radius-md;')
+      expect(block).toContain('background: var(--bg-elevated);')
+      expect(block).toMatch(/box-shadow:\s*0 0 0 1px var\(--border-base\) inset;/)
+      // 清除钮（MySelect clearable 默认 true）与模型选择不一致，两处都关掉
+      expect(source).toContain(':clearable="false"')
+    }
+  })
+
+  it('欢迎页输入面与会话输入栏同构，发送按钮不再带背景光晕', () => {
+    const workbench = read('src/views/workbench/index.vue')
+    expect(workbench).toContain('<div class="welcome-input-box">')
+    const box = workbench.slice(workbench.indexOf('.welcome-input-box {'), workbench.indexOf('.welcome-input {'))
+    expect(box).toContain('border: 1px solid var(--glass-border);')
+    expect(box).toContain('border-radius: 12px;')
+    expect(box).toContain('background: var(--glass-bg-popup);')
+    expect(box).toContain('border-color: var(--accent);')
+
+    // 发送键周围的 accent 光晕已按用户要求取消（两侧各一处）
+    const welcomeSendStart = workbench.indexOf('.welcome-send-btn {')
+    const welcomeSend = workbench.slice(welcomeSendStart, workbench.indexOf('}', welcomeSendStart) + 1)
+    expect(welcomeSend).not.toContain('box-shadow')
+    const composer = read('src/views/workbench/components/ComposerBar.vue')
+    const sendStart = composer.indexOf('.send-btn {')
+    const sendBlock = composer.slice(sendStart, composer.indexOf('}', sendStart) + 1)
+    expect(sendBlock).not.toContain('box-shadow')
+  })
+
   it('单栏会话框窄窗口不溢出容器（min-width 必须带 100% 封顶）', () => {
     // 旧写法 `min-width: 960px` 在主区不足 960px 时让居中元素溢出容器：
     // 实测主区 820px 时外框仍 960px，左越到侧栏底下、右超出主区 70px，

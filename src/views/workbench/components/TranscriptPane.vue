@@ -1708,7 +1708,10 @@ watch(
      下方滑过；静置贴顶时由消息流的 padding-top 保证第一条不被压住。 */
   position: absolute;
   left: 0;
-  right: 0;
+  /* 右侧让出消息流的滚动条槽（与底部输入卡同一档）：状态条压到右边缘时
+     滚动条被挡在卡底下，看得见却拖不到（用户 2026-11-25 报）。
+     transcript-pane 右缘即滚动条槽外沿，right 直接等于槽宽。 */
+  right: var(--scrollbar-gutter-w, 6px);
   top: 0;
   z-index: 8;
   /* 状态条是单行：窄窗口下宁可让左侧标题先收缩，也不能让右侧读数换行。

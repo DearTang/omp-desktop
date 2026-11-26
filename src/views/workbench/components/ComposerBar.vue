@@ -1982,6 +1982,7 @@ defineExpose({
               :options="thinkingOptions"
               size="small"
               :filterable="false"
+              :clearable="false"
               style="width: auto"
               :placeholder="t('omp.thinking')"
             />
@@ -2061,7 +2062,9 @@ defineExpose({
      定位基准是 .session-stream（它已有 position: relative）。 */
   position: absolute;
   left: 0;
-  right: var(--stream-pad-right, 0px);
+  /* 右侧让出消息流的滚动条槽：卡右边界停在滚动条左侧，与状态条同一条线。
+     不让位时滚动条被压在卡底下，滚轮能用但拖不动（用户 2026-11-25 报）。 */
+  right: calc(var(--stream-pad-right, 0px) + var(--scrollbar-gutter-w, 6px));
   bottom: 0;
   z-index: 8;
   display: flex;
@@ -2576,8 +2579,9 @@ defineExpose({
 /* 思考等级：选项文案只有「思考: low」这类短词，按内容自适应即可，不占固定宽度。
    v1.47.7 起 MySelect 把消费方 class 落到最外层字段容器（.my-field），
    内层控件是 .my-select / .my-select__trigger / .my-select__display。
-   EP 时代的 .el-select__wrapper / .el-select__placeholder 已不存在（那段补丁自绘改写后
-   一直失效：它修的是 EP 的 z-index:-1 absolute 选中文字，myui 自绘没有这个问题）。 */
+   外观与模型选择触发器（ModelPicker .picker-trigger）对齐：26px 高、8px 圆角、
+   1px --border-base 内描边、--bg-elevated 底、hover 转 accent。
+   myui 默认 32px 高 / 4px 方角 / 透明底，并排时两个控件一眼不是同一族。 */
 .level-select {
   flex-shrink: 0;
   display: inline-flex;     /* 让容器按 trigger 内容宽度收敛 */
@@ -2589,8 +2593,17 @@ defineExpose({
 
   :deep(.my-select__trigger) {
     min-width: 0 !important;
+    height: 26px;
+    min-height: 26px;
     padding: 0 $space-2 !important;
-    background: transparent;
+    border-radius: $radius-md;
+    background: var(--bg-elevated);
+    box-shadow: 0 0 0 1px var(--border-base) inset;
+    transition: box-shadow $duration-fast $ease-out;
+  }
+
+  :deep(.my-select__trigger:hover) {
+    box-shadow: 0 0 0 1px var(--accent) inset;
   }
 
   :deep(.my-select__display) {
@@ -2598,6 +2611,7 @@ defineExpose({
     max-width: none;
     white-space: nowrap;
     color: var(--text-primary);
+    font-size: $fs-sm;
   }
 }
 
@@ -2691,11 +2705,11 @@ defineExpose({
 }
 
 /* ---------- 发送按钮：全屏唯一的高饱和块 ----------
- * 永不收缩、永不换行：它掉到第二行行首就是用户报的「选项被换行」 */
+ * 永不收缩、永不换行：它掉到第二行行首就是用户报的「选项被换行」。
+ * 不加背景光晕：周围那圈 accent 光只让底栏更吵（用户要求取消）。 */
 .send-btn {
   flex-shrink: 0;
   margin-left: $space-1;
-  box-shadow: 0 0 16px oklch(0.72 0.15 var(--accent-hue) / 0.3);
 }
 
 /* 发送只留图标：文字由 tooltip 承担，把宽度让给输入内容 */
