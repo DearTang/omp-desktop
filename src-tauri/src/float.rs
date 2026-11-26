@@ -2,9 +2,9 @@
 //!
 //! 交互（对齐 zcode-assistant）：
 //! - 悬浮球：拖拽移动；悬停 → 显示面板；单击 → 固定/取消固定面板；双击 → 打开主界面；
-//! - 面板：悬停自身取消收起，鼠标离开立即收起；固定态忽略自动收起，点 ✕ 或再单击球才收起；
-//! - 跨窗口协调走事件总线：`float://ball-leave`（球离开，前端 emit）、
-//!   `float://panel-pinned`（固定态变更，本模块 emit）。
+//! - 面板：悬停自身取消收起，鼠标离开后延迟收起；固定态忽略自动收起，点 ✕ 或再单击球才收起；
+//! - 跨窗口协调走事件总线：`float://ball-enter` / `float://ball-leave`（球上鼠标进出，
+//!   前端 emit）、`float://panel-pinned`（固定态变更，本模块 emit）。
 //!
 //! 窗口创建必须离开主线程（见 float_ball_set 注释）：同步命令/托盘回调在主线程上建窗会死锁。
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -304,6 +304,17 @@ pub fn toggle_float_panel_pin(app: tauri::AppHandle) -> Result<bool, String> {
 #[tauri::command]
 pub fn float_panel_pinned() -> bool {
     PANEL_PINNED.load(Ordering::SeqCst)
+}
+
+/// 球上鼠标进入 → 通知面板「鼠标还在球上」（两窗跨域 hover 需经后端广播，
+/// 前端 JS emit 不保证投递到其他 webview）。
+///
+/// 与 [`ball_leave`] 成对：面板据此判断「鼠标在球上」时**不收起自己**——
+/// 鼠标从面板移回球的过程中，面板的 mouseleave 先到、球的 mouseenter 后到，
+/// 没有这个信号面板会在鼠标还在球上时把自己收掉。
+#[tauri::command]
+pub fn ball_enter(app: tauri::AppHandle) -> Result<(), String> {
+    app.emit("float://ball-enter", ()).map_err(|e| e.to_string())
 }
 
 /// 球上鼠标离开 → 通知面板延迟隐藏（两窗跨域 hover 需经后端广播，

@@ -17,3 +17,11 @@
   width: 50%;
   min-width: 160px;
 }
+
+// MySegmented 选中项默认是「近白字 + 强调色底」（--solid-fg = oklch(99%)），
+// 实测对比度 2.2:1（axe color-contrast，2026-11-26 审计）。强调色底不能为迁就
+// 白字而压暗，改用深青黑字；权重必须压过 myui 的 scoped 规则
+// `.my-segmented__item.is-selected[data-v-…]`（0,3,0）。
+html .my-segmented .my-segmented__item.is-selected {
+  color: oklch(0.19 0.02 180);
+}

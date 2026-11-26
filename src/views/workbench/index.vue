@@ -3534,6 +3534,7 @@ onBeforeUnmount(() => {
               variant="primary"
               :disabled="!welcomeDraft.trim() || creating || extras.optimizing.value"
               :loading="creating"
+              :aria-label="t('omp.send')"
               @click="sendWelcomeMessage()"
             >
               <span class="send-btn-label">{{ t('omp.send') }}</span>

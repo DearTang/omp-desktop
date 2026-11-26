@@ -101,12 +101,12 @@ describe('动效词汇表', () => {
 })
 
 describe('动效只挂在「真的在跑」的状态上', () => {
-  it('侧栏：只有存活 / 运行中 / 待确认才动', () => {
+  it('侧栏：只有运行中 / 待确认才动', () => {
     const row = read('src/layouts/components/SidebarSessionRow.vue')
-    // 呼吸点挂在 alive 上，不是无脑常亮
-    expect(row).toContain("'is-pulse': alive")
-    // 运行结果点只 running 呼吸——完成(黄)与失败(红)是终态，转起来等于说还在跑
+    // 状态点只 running 呼吸——完成(黄)与失败(红)是终态，转起来等于说还在跑；
+    // 进程存活本身不动（存活而空闲时呼吸只是噪声，行里也只有这一颗点）
     expect(row).toContain("'is-pulse': runState === 'running'")
+    expect(row).not.toContain("'is-pulse': alive")
     // 待确认是唯一需要用户动手的状态，给它脉冲
     expect(row).toContain('class="is-pulse"')
   })

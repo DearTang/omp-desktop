@@ -3,11 +3,13 @@
  * 悬浮球（对齐 zcode-assistant）：双环显示最紧张的两档配额，中心双行百分比。
  * - 拖拽移动；悬停 → 显示信息面板（float-panel 独立窗口）；
  * - 单击 → 固定/取消固定面板；双击 → 打开主界面；
- * - 鼠标离开通过 float://ball-leave 通知面板延迟隐藏（跨窗口 hover 需事件协调）。
+ * - 鼠标进入通过 float://ball-enter、离开通过 float://ball-leave 通知面板
+ *   「鼠标还在不在球上」（跨窗口 hover 需事件协调，否则面板会在鼠标还在球上时收掉自己）。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { MyDualRing } from '@/components/MyUI'
 import {
+  emitBallEnter,
   emitBallLeave,
   floatOpenMenu,
   floatPanelPinned,
@@ -258,6 +260,9 @@ function onMouseDown(event: MouseEvent): void {
 }
 
 function onMouseEnter(): void {
+  // 先广播「鼠标在球上」：面板据此知道鼠标停在球上时不该把自己收起
+  //（鼠标从面板移回球时，面板的 mouseleave 先到、球的 mouseenter 后到）
+  void emitBallEnter().catch(() => undefined)
   void showFloatPanel().catch(() => undefined)
 }
 

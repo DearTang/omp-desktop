@@ -2077,7 +2077,7 @@ export interface RemoteTab {
   /** 会话被置顶（projects store 的组内置顶）；缺省 = 未置顶 / 旧桌面端 */
   pinned?: boolean
   /**
-   * 侧栏右侧小点的运行结果：running / failed / done / stopped。
+   * 侧栏状态点的运行结果：running / failed / done / stopped。
    *
    * 与 `status`（idle/running/error/stopped）分开而不是复用：`status` 被
    * 手机聊天页的词条映射消费，语义是「这条会话此刻怎么样」；这里是侧栏

@@ -13,6 +13,7 @@ import { BUILTIN_SLASH_COMMANDS } from '@/config/ompCommands'
 import ComposerBar from '@/views/workbench/components/ComposerBar.vue'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { discardComposerState } from '@/views/workbench/components/composer-extras'
+import { discardPromptHistory, stepPromptHistory } from '@/views/workbench/components/prompt-history'
 import { optimizePrompt } from '@/services/omp/prompt-optimizer'
 
 // 优化走 LLM 服务：统一 mock 成同步回显，泄漏用例再逐用例改成受控 promise
@@ -398,5 +399,32 @@ describe('ComposerBar 会话切换草稿隔离', () => {
     expect(prompts[1]).toContain('第二段')
     expect(draftOf(wrapper)).toBe('')
     wrapper.unmount()
+  })
+})
+
+describe('ComposerBar 历史会话的提问回填', () => {
+  it('打开历史会话后 ↑ 能召回历史提问，且剥掉注入的模式指令', async () => {
+    discardPromptHistory('tab-1')
+    const directive = i18n.global.t('omp.modeFullDirective')
+    const session = makeSession() as unknown as { state: { messages: unknown[] } }
+    session.state.messages = [
+      { role: 'user', text: `${directive}\n\n第一问`, tools: [] },
+      { role: 'assistant', text: '回答', tools: [] },
+      { role: 'user', text: '第二问', tools: [] },
+    ]
+    const pinia = createPinia()
+    const wrapper = mount(ComposerBar, {
+      props: { session: session as never },
+      global: { plugins: [i18n, ElementPlus, pinia], stubs: { ElInput: ElInputStub } },
+      attachTo: document.body,
+    })
+    await flushPromises()
+    // 修前：内存历史为空（step 返回 null），恢复的会话按 ↑ 毫无反应
+    expect(stepPromptHistory('tab-1', -1, '', 50)).toBe('第二问')
+    expect(stepPromptHistory('tab-1', -1, '', 50)).toBe('第一问')
+    // 注入段没有混进输入框
+    expect(stepPromptHistory('tab-1', -1, '', 50)).toBeNull()
+    wrapper.unmount()
+    discardPromptHistory('tab-1')
   })
 })

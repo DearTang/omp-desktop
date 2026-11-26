@@ -2,9 +2,10 @@
 /**
  * 悬浮球的悬停信息面板（独立 float-panel 窗口）：按供应商列出全部配额档位。
  *
- * 收起联动：球离开 → float://ball-leave → 250ms 后隐藏；
- * 鼠标进入本面板 → 取消隐藏；离开本面板 → 立即隐藏；
- * 固定态（单击球切换）忽略上述自动收起，点 ✕ 或再单击球才收起。
+ * 收起联动：鼠标在面板内或还在球上 → 不收起；两者都没有 → 250ms 后收起。
+ * 面板自己知道「鼠标在面板内」（mouseenter/mouseleave），「鼠标在球上」靠
+ * 球的 float://ball-enter / float://ball-leave 广播同步（跨窗口 hover 必须
+ * 经后端，前端 JS emit 不保证投递到别的 webview）。
  *
  * 展示口径全部来自 `@/utils/quota` 的纯函数：档位名、值文案、颜色阈值与托盘同源，
  * 面板说 70% 是黄、球说 70% 是绿这种事不允许发生。
@@ -57,6 +58,11 @@ let hideTimer: ReturnType<typeof setTimeout> | null = null
 const pinnedRef = ref(false)
 watch(pinned, (value) => (pinnedRef.value = value), { immediate: true })
 
+/** 鼠标是否在面板内 */
+const hovering = ref(false)
+/** 鼠标是否在悬浮球上（跨窗口：球 enter/leave 广播同步） */
+const ballHovered = ref(false)
+
 function cancelHide(): void {
   if (hideTimer) {
     clearTimeout(hideTimer)
@@ -64,18 +70,40 @@ function cancelHide(): void {
   }
 }
 
-function scheduleHide(): void {
+/**
+ * 唯一的隐藏入口：固定态、鼠标在面板内、鼠标还在球上——任一成立都不隐藏。
+ *
+ * 「离开面板立即隐藏」在跨窗口 hover 下必然出错，两个方向都会翻车：
+ * - 鼠标从面板移回球：面板的 mouseleave 先到、球的 mouseenter 后到，
+ *   立即隐藏会在鼠标还停在球上时把面板收掉（球不会再触发 mouseenter，面板就没了）；
+ * - 鼠标从球移到面板：球的 float://ball-leave 广播可能**晚于**面板的 mouseenter
+ *   到达，cancelHide 先跑（当时还没有定时器，等于什么都没取消），
+ *   随后 ball-leave 又起一个定时器 → 面板在鼠标底下消失。
+ * 所以改成「延迟 + 到期再查一次状态」：两个方向的乱序都能兜住。
+ */
+function requestHide(): void {
   if (pinnedRef.value) return
+  if (hovering.value) return
+  if (ballHovered.value) return
   cancelHide()
   hideTimer = setTimeout(() => {
+    hideTimer = null
+    // 等待期间鼠标可能又回来了：到期再查一次
+    if (hovering.value || ballHovered.value) return
     void hideFloatPanel().catch(() => undefined)
   }, HIDE_DELAY)
 }
 
-function hideNow(): void {
-  if (pinnedRef.value) return
+/** 鼠标进入面板：不收起 */
+function onPanelEnter(): void {
+  hovering.value = true
   cancelHide()
-  void hideFloatPanel().catch(() => undefined)
+}
+
+/** 鼠标离开面板：延迟收起（鼠标可能只是移回球上，那边会取消这次收起） */
+function onPanelLeave(): void {
+  hovering.value = false
+  requestHide()
 }
 
 const unlisten: Array<() => void> = []
@@ -503,13 +531,30 @@ const creditUpdating = ref(false)
 /** 序号：快速切换供应商时，迟到响应不得覆盖新一轮结果 */
 let creditLoadSeq = 0
 
-/** 积分区块只在 MiniMax 供应商下出现（余额本身在主配额列表里） */
+/** 积分区块只在 MiniMax 供应商下出现（余额取自当前账号档案） */
 const showCredit = computed(() => resetVendor.value === 'minimax')
+
+/**
+ * 余额文案：面板自己取到的剩余积分。
+ *
+ * Rust 侧只在**会话通道**（accountToken）把积分合成进主配额列表；
+ * Key 通道（providerKey）拿不到那一档——但面板已经按账号档案取到余额了，
+ * 数字在手却不显示，就是「看不到积分余额」这个故障。
+ */
+const creditRemainingText = computed(() =>
+  credit.value ? credit.value.remainingCredits.toLocaleString() : '—',
+)
+
+/**
+ * 主配额列表里已经有积分档（Rust 合成的 credits 档）：余额已在上面那行显示，
+ * 这里不再重复。反之（Key 通道）才由本区块补上余额。
+ */
+const creditInMainList = computed(() => rows.value.some((metric) => metric.kind === 'credits'))
 
 /**
  * 积分取数：按**当前查看的供应商**取它自己的登录态。
  *
- * 取回来的余额给主配额列表用（Rust 侧合成 credits 档），这里只留开关状态；
+ * 取回来的余额在主配额列表里没有对应档位时（Key 通道）由本区块显示；
  * 取数失败时连开关也不给——没有登录态就谈不上升降。
  *
  * `providerId` 由调用方传入（切换供应商时由 loadResetStatus 传入当前那家），
@@ -642,7 +687,15 @@ onMounted(async () => {
     selectedId.value = null
     void loadResetStatus()
   }).then(track)
-  void listenChannel('float://ball-leave', () => scheduleHide()).then(track)
+  // 球的鼠标进出：跨窗口 hover 的唯一真源（前端 JS emit 不保证投递到别的 webview）
+  void listenChannel('float://ball-enter', () => {
+    ballHovered.value = true
+    cancelHide()
+  }).then(track)
+  void listenChannel('float://ball-leave', () => {
+    ballHovered.value = false
+    requestHide()
+  }).then(track)
   // 登录窗口抓到凭据：立刻重取重置额度，用户不用手动刷新
   void listenChannel('auth://token-captured', () => {
     void loadResetStatus()
@@ -689,7 +742,7 @@ function toneOf(metric: QuotaMetric): string {
 </script>
 
 <template>
-  <div class="fp-root" @mouseenter="cancelHide" @mouseleave="hideNow">
+  <div class="fp-root" @mouseenter="onPanelEnter" @mouseleave="onPanelLeave">
     <div class="fp-card">
       <div class="fp-header">
         <span class="fp-title">
@@ -886,9 +939,10 @@ function toneOf(metric: QuotaMetric): string {
           </template>
         </section>
 
-        <!-- 「积分自动消耗」开关：仅 MiniMax 套餐站。
-             积分余额本身已并入主配额列表（一条 credits 档），这里只留动作——
-             余额是数据、开关是操作，混在一个区块里会让人以为开关只管这块数字。 -->
+        <!-- 「积分余额 + 积分自动消耗」开关：仅 MiniMax 套餐站。
+             余额与开关同属当前账号档案（面板自己取的那份登录态）。
+             会话通道下 Rust 已把余额合成进主配额列表，此时这里只留开关，
+             不重复显示同一个数字。 -->
         <section v-if="showCredit" class="fp-credit">
           <template v-if="creditError && !credit">
             <div class="fp-credit-head">
@@ -901,22 +955,34 @@ function toneOf(metric: QuotaMetric): string {
               <span>{{ creditError }}</span>
             </p>
           </template>
-          <div v-else class="fp-credit-toggle">
-            <span class="fp-credit-toggle-label">{{ t('omp.creditFallback') }}</span>
-            <MyTooltip :content="t('omp.creditFallbackHint')" placement="top">
-              <button
-                type="button"
-                class="fp-switch"
-                role="switch"
-                :aria-checked="credit?.fallbackEnabled ? 'true' : 'false'"
-                :aria-label="t('omp.creditFallback')"
-                :disabled="creditUpdating"
-                @click="toggleCreditFallback(!(credit?.fallbackEnabled ?? false))"
-              >
-                <span class="fp-switch-dot" />
-              </button>
-            </MyTooltip>
-          </div>
+          <template v-else>
+            <!-- 余额：Rust 侧只有「会话通道」才把积分合成进主配额列表；
+                 Key 通道（providerKey）没有那一档，这里用面板自己取到的余额补上——
+                 与下方开关同属当前账号档案，不跟套餐占比混成一条。 -->
+            <div v-if="!creditInMainList" class="fp-credit-row">
+              <span class="fp-credit-value" :class="{ 'is-zero': credit?.remainingCredits === 0 }">
+                {{ creditRemainingText }}
+              </span>
+              <span class="fp-credit-unit">{{ t('omp.creditUnit') }}</span>
+            </div>
+            <p v-if="!creditInMainList" class="fp-credit-desc">{{ t('omp.creditSources') }}</p>
+            <div class="fp-credit-toggle">
+              <span class="fp-credit-toggle-label">{{ t('omp.creditFallback') }}</span>
+              <MyTooltip :content="t('omp.creditFallbackHint')" placement="top">
+                <button
+                  type="button"
+                  class="fp-switch"
+                  role="switch"
+                  :aria-checked="credit?.fallbackEnabled ? 'true' : 'false'"
+                  :aria-label="t('omp.creditFallback')"
+                  :disabled="creditUpdating"
+                  @click="toggleCreditFallback(!(credit?.fallbackEnabled ?? false))"
+                >
+                  <span class="fp-switch-dot" />
+                </button>
+              </MyTooltip>
+            </div>
+          </template>
         </section>
       </template>
 

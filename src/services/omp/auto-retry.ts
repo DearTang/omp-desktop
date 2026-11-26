@@ -405,6 +405,107 @@ async function fireRetry(session: OmpSession, state: RetryState, gen: number): P
 }
 
 /**
+ * 换模型后等「引擎真的开始回合」的上限。
+ *
+ * `/retry` 只负责排程（omp 内部是 delayMs=1 的 post-prompt 任务），真正的回合
+ * 要等队列 flush 后才发 agent_start。给 10 秒：既盖住正常排程延迟，又能在
+ * 「引擎接受了却没起回合」时尽快把控制权还给用户。
+ */
+const TURN_START_TIMEOUT_MS = 10_000
+
+/** 轮询判定回合是否真的开始了（agent_start 会把 streaming 置 true） */
+async function awaitTurnStart(session: OmpSession, gen: number): Promise<boolean> {
+  const deadline = Date.now() + TURN_START_TIMEOUT_MS
+  for (;;) {
+    const status = session.state.status
+    if (session.isDisposed || status.exited) return false
+    if (status.streaming) return true
+    if (stateOf(session.tabId).gen !== gen) return false
+    if (Date.now() >= deadline) return false
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+}
+
+/** 换模型后自动继续上次失败回合的时间窗口：超过就不翻旧账（重跑要花钱） */
+const MODEL_SWITCH_RESUME_WINDOW_MS = 30 * 60_000
+
+/** 继续失败回合的两条失败路径共用：把原始错误如实带给用户 */
+function toastResumeFailure(error: unknown): void {
+  const detail = error instanceof Error ? error.message.trim() : String(error ?? '').trim()
+  toast(
+    detail ? i18n.global.t('omp.restoreFailedDetail', { detail }) : i18n.global.t('omp.restoreFailed'),
+    { type: 'error' },
+  )
+}
+
+/**
+ * 用当前（新）模型继续上次失败的回合。
+ *
+ * 两条退路都必须看得见，不能假装继续：
+ * - 引擎说没有可重试的失败回合 → toast 如实告知；
+ * - 引擎接受了 `/retry` 却没起回合（omp 19.2 在恢复会话上实测会这样：返回
+ *   agentInvoked=true、输出「Retrying the last failed turn.」，随后没有任何回合）
+ *   → 退化为一条普通「继续」消息，等价于用户手动催一次。
+ */
+async function continueFailedTurn(session: OmpSession, gen: number): Promise<void> {
+  // 让同一调用栈里的后续命令先发出去：切模型后紧跟着的 set_thinking_level
+  // 若被 /retry 抢在前面，重试会带着旧模型的思考等级重发。
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  if (stateOf(session.tabId).gen !== gen) return
+  if (session.isDisposed || session.state.status.exited || session.state.status.streaming) return
+  let started = false
+  try {
+    started = await session.retryTurn()
+  } catch (error) {
+    toastResumeFailure(error)
+    return
+  }
+  if (stateOf(session.tabId).gen !== gen) return
+  if (!started) {
+    toast(i18n.global.t('omp.modelSwitchNothingToResume'), { type: 'info' })
+    return
+  }
+  if (await awaitTurnStart(session, gen)) return
+  // 引擎接了却没起回合：先收掉「已等待 N 秒」占位，再补一条普通消息真正催动回合。
+  if (stateOf(session.tabId).gen !== gen) return
+  if (session.isDisposed || session.state.status.exited || session.state.status.streaming) return
+  session.state.status.awaitingResponse = false
+  pushSystemLine(session.state, i18n.global.t('omp.retryNotStartedFallback'))
+  try {
+    await session.prompt(i18n.global.t('omp.abnormalContinuePrompt'), 'followUp')
+  } catch (error) {
+    toastResumeFailure(error)
+  }
+}
+
+/**
+ * 切模型成功后的接管。
+ *
+ * 用户实测场景：失败回合触发自动重试 → 重试在等待/在途时换模型 → 界面显示
+ * 「正在重试」却始终没有产出，随后一个终结帧把会话收成空闲态。旧模型的重试
+ * 链条不知道模型已换，而引擎可能根本没起回合；两边都得在这里收口。
+ */
+function handleModelSwitched(session: OmpSession): void {
+  const state = stateOf(session.tabId)
+  state.session = session
+  const status = session.state.status
+  if (session.isDisposed || status.exited) return
+  // 旧模型的预算与倒计时属于旧模型：先作废，避免它到点用新模型偷跑一次
+  const hadRetry = state.timer !== null || state.runningGen !== null || status.retryStartedAt > 0 || status.retrying
+  if (hadRetry) cancelAutoRetry(session.tabId)
+  // 回合在跑：omp 下一回合自然用新模型，不插队
+  if (status.streaming) return
+  // 引擎自己的退避还在：它到点会用新模型重发（cancelAutoRetry 也特意保留了这段占位）
+  if (status.retrying) return
+  // 用户刚发了消息、还在等回应：那是他的新一轮，不能插队重跑上一轮
+  if (status.awaitingResponse) return
+  if (!status.lastRunFailed) return
+  // 只接管「刚失败」的回合：隔了很久再换模型不该翻出旧账重跑（要花钱）
+  if (status.lastFailureAt > 0 && Date.now() - status.lastFailureAt > MODEL_SWITCH_RESUME_WINDOW_MS) return
+  void continueFailedTurn(session, stateOf(session.tabId).gen)
+}
+
+/**
  * 给会话挂上回合结束钩子（会话创建处调用；重复调用只是覆盖同一个回调，无副作用）。
  * 只挂在工作台的用户会话上 —— 提示词优化等内部静默会话不该被重试。
  */
@@ -412,6 +513,8 @@ export function attachAutoRetry(session: OmpSession): void {
   session.onTurnEnd = (failed: boolean) => handleTurnEnd(session, failed)
   // 用户自己发了消息 / 打断 / 插话：撤销等待中的重试，把控制权让给用户
   session.onUserInput = () => cancelAutoRetry(session.tabId)
+  // 换模型：旧模型的重试链条交接给新模型（见 handleModelSwitched）
+  session.onModelSwitched = () => handleModelSwitched(session)
   // 会话关闭时撤掉链条并**放下会话引用**：states Map 不按 tabId 删除，
   // 不释放的话每个已关会话连同一整份 transcript state 都无法被 GC。
   const prevRelease = session.onRuntimeRelease

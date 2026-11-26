@@ -103,9 +103,11 @@ const triggerLabel = computed(() => {
   return [t('omp.liveSessionsTitle'), ...parts].join(' · ')
 })
 
+/** 状态点悬停：运行状态说明在前，保活说明跟在后面（stopped 行不渲染点，空串不会展示） */
 function runTitle(row: LiveRow): string {
-  if (row.state === 'stopped') return t('omp.sessionStopped')
-  return t(RUN_STATE_LABEL_KEY[row.state])
+  if (row.state === 'stopped') return ''
+  const base = t(RUN_STATE_LABEL_KEY[row.state])
+  return row.keepAlive ? `${base} · ${t('omp.sessionKeepAliveTip')}` : base
 }
 
 function openRow(row: LiveRow): void {
@@ -160,20 +162,25 @@ function closeRow(row: LiveRow): void {
             :class="{ active: row.id === props.activeId }"
           >
             <button type="button" class="live-session-main" :title="row.title" @click="openRow(row)">
-              <span class="live-session-status" :style="{ '--status-color': row.keepAlive ? 'var(--warning)' : 'var(--success)' }">
-                <span class="live-session-status-dot" :class="{ 'is-pulse': row.state === 'running' }" aria-hidden="true" />
+              <!-- 行首状态点（与侧栏会话行同一形态）：绿=在跑且呼吸 / 黄=跑完待看 / 红=失败，
+                   保活为空心环；stopped（没有运行结果）只留占位，标题与有点的行对齐 -->
+              <span v-if="row.state !== 'stopped'" class="live-session-status" :title="runTitle(row)">
+                <span
+                  class="live-session-status-dot"
+                  :class="[
+                    taskRunStateSemantics(row.state).className,
+                    { 'is-pulse': row.state === 'running', 'is-keep-alive': row.keepAlive },
+                  ]"
+                  :style="statusCssStyle(taskRunStateSemantics(row.state))"
+                  aria-hidden="true"
+                />
               </span>
+              <span v-else class="live-session-status" />
               <span class="live-session-body">
                 <span class="live-session-title">{{ row.title }}</span>
                 <span class="live-session-project">{{ row.projectName }}</span>
               </span>
               <span class="live-session-time">{{ row.timeText }}</span>
-              <span
-                v-if="row.state !== 'stopped'"
-                class="live-session-run"
-                :style="statusCssStyle(taskRunStateSemantics(row.state))"
-                :title="runTitle(row)"
-              />
             </button>
             <MyTooltip :content="t('omp.killSession')" placement="left">
               <button
@@ -370,7 +377,8 @@ function closeRow(row: LiveRow): void {
   }
 }
 
-/* 左侧进程点：绿=存活，黄=存活且保活（与侧栏同一语义） */
+/* 行首状态点（与侧栏会话行同一形态）：颜色由 status-semantics 按 runState 投影，
+   running 才呼吸；stopped 时容器单独渲染，只做占位 */
 .live-session-status {
   display: inline-flex;
   align-items: center;
@@ -383,6 +391,11 @@ function closeRow(row: LiveRow): void {
   width: 6px;
   height: 6px;
   border-radius: 50%;
+  background: var(--status-color);
+}
+
+/* 保活：空心环。形状只说明「不会被自动回收」，颜色仍归运行状态 */
+.live-session-status-dot.is-keep-alive {
   background: transparent;
   border: 1.5px solid var(--status-color);
   opacity: 0.9;
@@ -414,15 +427,6 @@ function closeRow(row: LiveRow): void {
   flex-shrink: 0;
   font-size: var(--font-size-metadata);
   color: var(--text-tertiary);
-}
-
-/* 右侧结果点：颜色由 status-semantics 投影，running 才呼吸 */
-.live-session-run {
-  flex-shrink: 0;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--status-color);
 }
 
 .live-session-close {

@@ -7,6 +7,7 @@
  * 设置用真实 Pinia store；会话对象为轻量 fake；定时器驱动用假时钟。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { Mock } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 
 vi.mock('@/components/MyUI', () => ({ toast: vi.fn() }))
@@ -41,8 +42,12 @@ function fakeSession(tabId = 'tab-1') {
     tabId,
     isDisposed: false,
     state,
-    retryTurn: vi.fn(async () => true),
-  } as unknown as OmpSession & { retryTurn: ReturnType<typeof vi.fn> }
+    retryTurn: vi.fn<(...args: unknown[]) => Promise<boolean>>(async () => true),
+    prompt: vi.fn<(...args: unknown[]) => Promise<void>>(async () => undefined),
+  } as unknown as OmpSession & {
+    retryTurn: Mock<(...args: unknown[]) => Promise<boolean>>
+    prompt: Mock<(...args: unknown[]) => Promise<void>>
+  }
 }
 
 /** 让会话进入「刚以错误收尾」状态（引擎读 status 判定）；detail 为报文原文，供拦截规则匹配 */
@@ -556,6 +561,103 @@ describe('自动重试调度', () => {
     // 用户自己发了消息：等待中的重试作废
     session.onUserInput?.()
     await vi.advanceTimersByTimeAsync(10_000)
+    expect(session.retryTurn).not.toHaveBeenCalled()
+  })
+})
+
+describe('换模型接管失败的回合', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    resetAutoRetryForTest()
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    resetAutoRetryForTest()
+    vi.useRealTimers()
+  })
+
+  it('切模型后用新模型继续上次失败的回合', async () => {
+    const session = fakeSession()
+    attachAutoRetry(session)
+    failTurn(session, 429)
+    session.retryTurn.mockImplementation(async () => {
+      session.state.status.streaming = true
+      return true
+    })
+
+    session.onModelSwitched?.()
+    await vi.advanceTimersByTimeAsync(60)
+    expect(session.retryTurn).toHaveBeenCalledTimes(1)
+    // 回合真的起来了：不再补发消息
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(session.prompt).not.toHaveBeenCalled()
+  })
+
+  it('引擎接受 /retry 却没起回合时补发「继续」，并留下系统行', async () => {
+    const session = fakeSession()
+    attachAutoRetry(session)
+    failTurn(session, 429)
+    // agentInvoked=true，但始终没有 agent_start（omp 19.2 恢复会话的实测形态）
+    session.retryTurn.mockResolvedValue(true)
+
+    session.onModelSwitched?.()
+    await vi.advanceTimersByTimeAsync(11_000)
+    expect(session.prompt).toHaveBeenCalledTimes(1)
+    expect(String(session.prompt.mock.calls[0][0])).toBe('继续')
+    expect(session.state.messages.some((message) => message.text.includes('没有启动回合'))).toBe(true)
+  })
+
+  it('没有可继续的失败回合时如实提示，不补发消息', async () => {
+    const session = fakeSession()
+    attachAutoRetry(session)
+    failTurn(session, 429)
+    session.retryTurn.mockResolvedValue(false)
+
+    session.onModelSwitched?.()
+    await vi.advanceTimersByTimeAsync(11_000)
+    expect(session.prompt).not.toHaveBeenCalled()
+    expect(toast).toHaveBeenCalledTimes(1)
+  })
+
+  it('切模型会撤掉旧模型等待中的重试，不会到点偷跑一次', async () => {
+    const settings = useOmpSettingsStore()
+    settings.autoRetryEnabled = true
+    settings.retryErrorCodes = [429]
+    settings.retryIntervalSeconds = 5
+    const session = fakeSession()
+    attachAutoRetry(session)
+    failTurn(session, 429)
+    session.onTurnEnd?.(true)
+    expect(vi.getTimerCount()).toBe(1)
+    session.retryTurn.mockImplementation(async () => {
+      session.state.status.streaming = true
+      return true
+    })
+
+    session.onModelSwitched?.()
+    await vi.advanceTimersByTimeAsync(10_000)
+    // 旧链条（5 秒后）作废，只有切模型交接的那一次
+    expect(session.retryTurn).toHaveBeenCalledTimes(1)
+  })
+
+  it('失败已久（超过 30 分钟）换模型不翻旧账重跑', async () => {
+    const session = fakeSession()
+    attachAutoRetry(session)
+    failTurn(session, 429, Date.now() - 31 * 60_000)
+
+    session.onModelSwitched?.()
+    await vi.advanceTimersByTimeAsync(60)
+    expect(session.retryTurn).not.toHaveBeenCalled()
+  })
+
+  it('上一回合正常结束（lastRunFailed=false）换模型不动作', async () => {
+    const session = fakeSession()
+    attachAutoRetry(session)
+
+    session.onModelSwitched?.()
+    await vi.advanceTimersByTimeAsync(60)
     expect(session.retryTurn).not.toHaveBeenCalled()
   })
 })

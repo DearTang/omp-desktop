@@ -2004,8 +2004,6 @@ export default {
     sessionModelFallbackFailed:
       'Reopened with another model, but the session still would not start — check your model settings',
     resumeMissing: 'The original session no longer exists (it may have been deleted); started a new session instead',
-    sessionRunning: 'Session instance running',
-    sessionStopped: 'Not running',
     /** Status dot tooltip (kept alive): explains why it is never reclaimed automatically */
     sessionKeepAliveTip: 'Kept alive: exempt from idle timeout and the live-session limit',
     menuKeepAlive: 'Keep alive (never reclaimed automatically)',
@@ -2773,6 +2771,7 @@ export default {
     exportFailed: 'Export failed',
     importFailed: 'Import failed',
     modelPlaceholder: 'Default model (empty = omp config)',
+    modelPickerLabel: 'Model selection',
     contextUsage: 'Context usage',
     tokensPerSecondAvgShort: 'avg {n} tok/s',
     tokensPerSecondNowShort: 'now {n} tok/s',
@@ -3428,6 +3427,8 @@ export default {
     autoRetryExhausted: 'Auto-retry gave up after {n} attempts — retry manually later or check the model service',
     autoRetryFailed: 'Auto-retry failed',
     autoRetryFailedDetail: 'Auto-retry failed: {detail}',
+    modelSwitchNothingToResume: 'Model switched, but there is no failed turn to continue',
+    retryNotStartedFallback: 'The retry request was acknowledged but the engine did not start a turn — sent a "continue" message instead',
     maxTokensRepaired: 'Set {model} max output to {value} (the upstream ceiling). omp reads that setting only at startup — start a new session or reopen this one for it to take effect.',
     maxTokensRepairedToast: 'Fixed the model max output to {value}; start a new session or reopen this one to apply it',
     /* Readable explanations for known failures (classified in error-explain;

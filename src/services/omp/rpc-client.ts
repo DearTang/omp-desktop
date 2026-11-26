@@ -510,6 +510,14 @@ export class OmpSession {
   onUserInput?: () => void
 
   /**
+   * 模型切换回调（`set_model` 成功之后）：自动重试引擎据此把旧模型的重试链条
+   * 交接给新模型。切换可能发生在重试的等待期或请求在途期，旧链条不会自己知道
+   * 换了模型；不接管的话，它到点用新模型重发一次失败回合，而那时用户可能已经
+   * 在输入框里做了别的打算。
+   */
+  onModelSwitched?: () => void
+
+  /**
    * 用户主动打断标记：abort/abortAndPrompt 会把当前回合作废，
    * 这类收尾不该触发自动重试（用户已表达「不要这轮」）。
    * 新回合开始（agent_start）时复位——否则空闲时按下的 abort 会一直挂着，
@@ -1292,6 +1300,7 @@ export class OmpSession {
       throw new Error(i18n.global.t('omp.modelSwitchNotFound', { model: selector.trim() }))
     }
     await this.send('set_model', payload)
+    this.safeVoid('onModelSwitched', () => this.onModelSwitched?.())
   }
 
   async setThinkingLevel(level: string): Promise<void> {

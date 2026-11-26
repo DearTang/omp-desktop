@@ -19,7 +19,13 @@ import { setupMyUII18n } from 'myui'
 import LiveSessionsPanel from '@/views/workbench/components/LiveSessionsPanel.vue'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { useOmpTasksStore } from '@/stores/modules/omp-tasks'
-import { bindTaskSession, disposeAllSessions, registerSession } from '@/services/omp/session-registry'
+import {
+  bindTaskSession,
+  disposeAllSessions,
+  registerSession,
+  resetKeepAliveForTest,
+  setSessionKeepAlive,
+} from '@/services/omp/session-registry'
 import { createTranscriptState } from '@/services/omp/transcript'
 import type { OmpSession } from '@/services/omp/rpc-client'
 
@@ -51,6 +57,7 @@ beforeEach(() => {
 
 afterEach(() => {
   disposeAllSessions()
+  resetKeepAliveForTest()
 })
 
 /** 造一个存活会话：streaming 置位 → 运行中；不置位且无历史 → stopped */
@@ -222,6 +229,40 @@ describe('LiveSessionsPanel：关闭与进入', () => {
     const rows = await openPanel(wrapper)
     expect(rows).toHaveLength(1)
     expect(document.body.textContent).toContain('会话 A')
+    wrapper.unmount()
+  })
+})
+
+describe('LiveSessionsPanel：一行只留一颗状态点', () => {
+  it('状态点在行首：running 实心且呼吸、保活变空心环、stopped 只留占位', async () => {
+    seedTasks([
+      { id: 'run', title: '运行中', cwd: 'F:\\p', modified: 400 },
+      { id: 'kept', title: '保活中', cwd: 'F:\\p', modified: 300 },
+      { id: 'idle', title: '刚启动', cwd: 'F:\\p', modified: 100 },
+    ])
+    for (const taskId of ['run', 'kept', 'idle']) {
+      registerSession(fakeSession(`tab-${taskId}`, taskId === 'idle' ? {} : { streaming: true }))
+      bindTaskSession(taskId, `tab-${taskId}`)
+    }
+    setSessionKeepAlive('kept', true)
+
+    const wrapper = mountPanel()
+    await flushPromises()
+    const rows = await openPanel(wrapper)
+
+    // 每行最多一颗点；stopped（刚启动）那行只剩占位容器
+    expect(rows.map((row) => row.querySelectorAll('.live-session-status-dot').length)).toEqual([1, 1, 0])
+    expect(rows.every((row) => row.querySelector('.live-session-status') !== null)).toBe(true)
+    const [run, kept] = rows
+    const runDot = run!.querySelector('.live-session-status-dot')!
+    const keptDot = kept!.querySelector('.live-session-status-dot')!
+    expect(runDot.classList.contains('is-pulse')).toBe(true)
+    expect(runDot.classList.contains('is-keep-alive')).toBe(false)
+    expect(keptDot.classList.contains('is-keep-alive')).toBe(true)
+    // 悬停：运行状态说明在前，保活说明跟在后面
+    expect(kept!.querySelector('.live-session-status')!.getAttribute('title')).toContain(
+      '对话进行中 · 保活中：不受空闲超时与存活会话数上限回收',
+    )
     wrapper.unmount()
   })
 })

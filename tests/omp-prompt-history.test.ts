@@ -5,7 +5,9 @@ import {
   promptHistoryOptions,
   pushPromptHistory,
   resetPromptHistoryCursor,
+  seedPromptHistory,
   stepPromptHistory,
+  stripInjectedPrompt,
 } from '@/views/workbench/components/prompt-history'
 
 const TAB = 'tab-1'
@@ -105,5 +107,61 @@ describe('prompt 历史', () => {
     discardPromptHistory(TAB)
     expect(promptHistoryOptions(TAB, 50)).toEqual([])
     expect(stepPromptHistory(TAB, -1, '', 50)).toBeNull()
+  })
+})
+
+describe('打开历史会话后的历史回填', () => {
+  beforeEach(() => {
+    discardPromptHistory(TAB)
+    discardPromptHistory(OTHER)
+  })
+
+  it('磁盘历史按新→旧合并，↑ 能召回最近一条', () => {
+    seedPromptHistory(TAB, ['最早的问题', '中间的问题', '最近的问题'])
+    expect(promptHistoryOptions(TAB, 50)).toEqual(['最近的问题', '中间的问题', '最早的问题'])
+    // 修前（无回填）这里是 null——恢复的历史会话按 ↑ 毫无反应
+    expect(stepPromptHistory(TAB, -1, '草稿', 50)).toBe('最近的问题')
+    expect(stepPromptHistory(TAB, -1, '', 50)).toBe('中间的问题')
+  })
+
+  it('本次运行已发的条目优先且全量去重（比磁盘历史更新）', () => {
+    pushPromptHistory(TAB, '刚发的')
+    seedPromptHistory(TAB, ['旧的', '刚发的'])
+    expect(promptHistoryOptions(TAB, 50)).toEqual(['刚发的', '旧的'])
+  })
+
+  it('回填同样受 HARD_MAX 上限约束', () => {
+    const many = Array.from({ length: 205 }, (_, i) => `问题${i}`)
+    seedPromptHistory(TAB, many)
+    const list = promptHistoryOptions(TAB, 1000)
+    expect(list.length).toBe(200)
+    expect(list[0]).toBe('问题204')
+    expect(list[199]).toBe('问题5')
+  })
+
+  it('空 tabId / 空列表不写任何东西', () => {
+    seedPromptHistory(undefined, ['一'])
+    seedPromptHistory(TAB, [])
+    seedPromptHistory(TAB, ['   '])
+    expect(promptHistoryOptions(TAB, 50)).toEqual([])
+  })
+})
+
+describe('从会话消息里剥离注入段落', () => {
+  const DIRECTIVES = ['【计划模式】先出计划。', '【智能计划】先判断复杂度。']
+  const ATTACH = '附件（OMP 可按路径读取）'
+
+  it('剥掉模式指令与附件清单，只留用户正文（保留正文内部换行）', () => {
+    const body = ['【计划模式】先出计划。', '【智能计划】先判断复杂度。', '请看这个：\n\n- 第一行\n- 第二行', `${ATTACH}\n- F:/a.txt`].join('\n\n')
+    expect(stripInjectedPrompt(body, DIRECTIVES, ATTACH)).toBe('请看这个：\n\n- 第一行\n- 第二行')
+  })
+
+  it('没有注入段落时原样返回（旧版本/另一种语言的会话）', () => {
+    expect(stripInjectedPrompt('用户自己的问题', DIRECTIVES, ATTACH)).toBe('用户自己的问题')
+    expect(stripInjectedPrompt('【旧版指令】没匹配上\n\n正文', DIRECTIVES, ATTACH)).toBe('【旧版指令】没匹配上\n\n正文')
+  })
+
+  it('只有注入段落（空正文）时返回空串，不把整段指令填进输入框', () => {
+    expect(stripInjectedPrompt('【计划模式】先出计划。', DIRECTIVES, ATTACH)).toBe('')
   })
 })

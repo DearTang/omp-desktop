@@ -73,6 +73,8 @@ const { t } = useLocale()
 const open = ref(false)
 const keyword = ref('')
 const searchRef = ref<InstanceType<typeof MyInput> | null>(null)
+/** 触发按钮：键盘打开时焦点留在它上面，关闭时按需归还 */
+const triggerRef = ref<HTMLButtonElement | null>(null)
 
 /** 二级面板的宽度上下限（自适应区间，见下方 PANEL_WIDTH） */
 const PANEL_MIN_WIDTH = 220
@@ -366,11 +368,34 @@ function onCascadeClick(event: MouseEvent): void {
   pick(selector)
 }
 
-/** 打开：重置搜索，并把焦点交给搜索框（键盘用户可直接输） */
+/**
+ * 打开/关闭的焦点策略。
+ *
+ * 打开时**不再无条件聚焦搜索框**：此前鼠标点开选择器就把焦点抢进搜索框，
+ * 用户在会话输入框里按 Enter 时被搜索框吃掉（不发送），菜单里还留下一圈
+ * accent 焦点描边——「回车输入了，旁边菜单图标却亮着」的病灶。
+ * 只有键盘打开（Enter / Space / ↓ 落在触发按钮上）才聚焦搜索框；
+ * 鼠标打开时焦点留在触发按钮上，用户想搜再点搜索框。
+ *
+ * 关闭时只有焦点真的掉到 body 才归还触发按钮：点外部关闭时焦点已在用户
+ * 点的目标上，抢回来会把光标从他的输入框里拽走。
+ */
+let openedByKeyboard = false
+
+function onTriggerKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Enter' || event.key === ' ' || event.key === 'ArrowDown') openedByKeyboard = true
+}
+
 async function onVisibleChange(visible: boolean): Promise<void> {
   open.value = visible
-  if (!visible) return
+  if (!visible) {
+    const byKeyboard = openedByKeyboard
+    openedByKeyboard = false
+    if (byKeyboard && document.activeElement === document.body) triggerRef.value?.focus()
+    return
+  }
   keyword.value = ''
+  if (!openedByKeyboard) return
   await nextTick()
   searchRef.value?.focus()
 }
@@ -402,9 +427,18 @@ function manage(): void {
     :disabled="disabled"
     popper-class="model-picker-popper"
     :popper-style="{ padding: '0' }"
+    :aria-label="t('omp.modelPickerLabel')"
+    @open-auto-focus.prevent
     @update:model-value="onVisibleChange"
   >
-    <button type="button" class="picker-trigger" :disabled="disabled" :title="displayLabel || modelValue">
+    <button
+      ref="triggerRef"
+      type="button"
+      class="picker-trigger"
+      :disabled="disabled"
+      :title="displayLabel || modelValue"
+      @keydown="onTriggerKeydown"
+    >
       <MyIcon name="Cpu" class="picker-trigger-icon" />
       <span class="picker-trigger-label">{{ displayLabel || t('omp.modelPlaceholder') }}</span>
       <MyIcon name="ChevronDown" class="picker-trigger-arrow" />
@@ -516,8 +550,11 @@ function manage(): void {
   display: inline-flex;
   align-items: center;
   gap: $space-1;
-  /* 长选择器（`zhipu-coding-plan/glm-5.2-highspeed[1m]`）到此为止，其余省略 */
-  max-width: 200px;
+  /* 长选择器（`zhipu-coding-plan/glm-5.2-highspeed[1m]`）到此为止，其余省略。
+     260 而不是 200：图标/间距/箭头还要吃掉约 46px，200 只剩 154px 给文字，
+     `auto/deepseek-v4.1-flash`（约 158px）会被截成省略号——用户报的
+     「文字占比少、中间一大段留白」，其实名字被截断、固定元素占掉了右侧。 */
+  max-width: 260px;
   height: 26px;
   padding: 0 $space-2;
   border: 1px solid var(--border-base);

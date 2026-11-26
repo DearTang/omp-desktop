@@ -82,7 +82,9 @@ import {
   exitPromptHistory,
   pushPromptHistory,
   resetPromptHistoryCursor,
+  seedPromptHistory,
   stepPromptHistory,
+  stripInjectedPrompt,
   usePromptHistoryList,
 } from './prompt-history'
 
@@ -175,6 +177,54 @@ const historyItems = computed<CommandItem[]>(() =>
   })),
 )
 const sending = ref(false)
+
+/* ---------- 历史会话回填：打开历史会话后 ↑ 要能召回它自己的提问 ---------- */
+
+/**
+ * GUI 拼进正文的段落（模式指令）候选文本：与 `buildMessage` 用的是同一批 i18n 词条。
+ * 回填历史提问时按它们剥掉前缀，否则 ↑ 召回的是「【完全访问】以下为对话模式设定…」。
+ */
+const injectedDirectiveTexts = computed(() => {
+  const modes = Object.keys(CHAT_MODE_META) as OmpChatMode[]
+  return [
+    ...modes.map((mode) => t(CHAT_MODE_META[mode].labelKey)),
+    ...modes.map((mode) => t('omp.smartPlanDirective', { mode: t(CHAT_MODE_META[mode].labelKey) })),
+    t('omp.modePlanDirective'),
+    t('omp.modeConfirmDirective'),
+    t('omp.modeFullDirective'),
+    t('omp.modeEditDirective'),
+  ]
+})
+
+/** 已回填过的会话对象：每个会话只回填一次（WeakSet 随会话对象回收，不积内存） */
+const seededHistorySessions = new WeakSet<object>()
+
+/**
+ * 会话消息首次就位时，把这个会话已有的用户提问回填进 ↑/↓ 历史。
+ *
+ * 打开历史会话（--resume）会铸新 tabId，而 prompt 历史只存在内存 Map 里——
+ * 不回填的话，用户在恢复的会话里按 ↑ 永远没有反应。只认 role=user 的消息，
+ * 并用 `stripInjectedPrompt` 剥掉模式指令与附件清单，召回的是当初打的正文。
+ */
+watch(
+  () => [props.session, props.session?.state.messages?.length ?? 0] as const,
+  ([session, count]) => {
+    if (!session || !count) return
+    if (seededHistorySessions.has(session)) return
+    seededHistorySessions.add(session)
+    const directives = injectedDirectiveTexts.value
+    const attachLabel = t('omp.attachLabel')
+    const prompts: string[] = []
+    for (const message of session.state.messages ?? []) {
+      if (message.role !== 'user') continue
+      const text = stripInjectedPrompt(message.text, directives, attachLabel)
+      if (text) prompts.push(text)
+    }
+    seedPromptHistory(session.tabId, prompts)
+  },
+  { immediate: true },
+)
+
 /** 组件是否还挂着：发送成功时要靠它区分「清理当前输入框」还是「回写会话快照」 */
 let alive = true
 /** 停止（撤回队列 + 打断）进行中：连点会重复回填同一批撤回文本 */

@@ -71,7 +71,12 @@ function manage(): void {
 
 <template>
   <MyPopover v-model="open" trigger="click" placement="top-start" :width="300" :popper-style="{ padding: '8px' }">
-    <button type="button" class="persona-chip" :class="{ 'is-active': !!active }" :aria-label="t('omp.personaSwitch')">
+    <button
+      type="button"
+      class="persona-chip"
+      :class="{ 'is-active': !!active }"
+      :aria-label="`${t('omp.personaSwitch')}：${chipLabel}`"
+    >
       <MyIcon name="Robot" class="persona-chip-icon" />
       <span class="persona-chip-label">{{ chipLabel }}</span>
       <MyIcon name="ChevronDown" class="persona-chip-arrow" />

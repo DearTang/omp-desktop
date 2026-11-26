@@ -498,7 +498,7 @@ describe('失败红点（跨进程重启）', () => {
 
     const { wrapper } = await mountSidebar()
 
-    const dot = wrapper.find('.wb-run-dot')
+    const dot = wrapper.find('.wb-status')
     expect(dot.exists()).toBe(true)
     expect(dot.classes()).toContain('status-danger')
     expect(dot.attributes('style')).toContain('--status-color: var(--danger)')
@@ -510,12 +510,12 @@ describe('失败红点（跨进程重启）', () => {
     wrapper.unmount()
   })
 
-  it('没有运行记录的会话不展示右侧结果点', async () => {
+  it('没有运行记录的会话不展示状态点', async () => {
     seedTasks([{ id: 'task-clean', title: '干净会话', cwd: 'F:\\proj1', modified: 100 }])
 
     const { wrapper } = await mountSidebar()
 
-    expect(wrapper.find('.wb-run-dot').exists()).toBe(false)
+    expect(wrapper.find('.wb-status').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -525,7 +525,7 @@ describe('失败红点（跨进程重启）', () => {
 
     const { wrapper } = await mountSidebar()
 
-    expect(wrapper.find('.wb-run-dot').exists()).toBe(false)
+    expect(wrapper.find('.wb-status').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -534,13 +534,13 @@ describe('失败红点（跨进程重启）', () => {
     markRunFailed('task-failed', 429, 'Rate limit reached')
 
     const { wrapper } = await mountSidebar()
-    expect(wrapper.find('.wb-run-dot').exists()).toBe(true)
+    expect(wrapper.find('.wb-status').exists()).toBe(true)
 
     // 用户点进会话看过（进入即打点）
     sessionRegistry.acknowledgeTaskFailure('task-failed')
     await flushPromises()
 
-    expect(wrapper.find('.wb-run-dot').exists()).toBe(false)
+    expect(wrapper.find('.wb-status').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -552,13 +552,13 @@ describe('失败红点（跨进程重启）', () => {
     const { wrapper } = await mountSidebar()
     sessionRegistry.acknowledgeTaskFailure('task-failed')
     await flushPromises()
-    expect(wrapper.find('.wb-run-dot').exists()).toBe(false)
+    expect(wrapper.find('.wb-status').exists()).toBe(false)
 
     // 同一会话后来又失败一次（时刻更晚）
     markRunFailed('task-failed', 500, 'boom again', first + 1000)
     await flushPromises()
 
-    expect(wrapper.find('.wb-run-dot').exists()).toBe(true)
+    expect(wrapper.find('.wb-status').exists()).toBe(true)
     wrapper.unmount()
   })
 })
@@ -1071,9 +1071,10 @@ describe('会话右键「保活」', () => {
     wrapper.unmount()
   })
 
-  it('进程在跑时给「保活」，点完变「取消保活」且状态点转黄', async () => {
+  it('进程在跑时给「保活」，点完变「取消保活」且状态点变空心环', async () => {
     seedTasks([{ id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 }])
     vi.spyOn(sessionRegistry, 'isTaskAlive').mockReturnValue(true)
+    vi.spyOn(sessionRegistry, 'visibleRunState').mockReturnValue('running')
     const { wrapper } = await mountSidebar()
 
     const dropdown = findSessionDropdown(wrapper, 'keepAlive')
@@ -1083,8 +1084,8 @@ describe('会话右键「保活」', () => {
     )?.label
     expect(label).toBe('保活（不被自动回收）')
 
-    // 状态点初始是运行绿
-    expect(wrapper.find('.wb-status').attributes('style')).toContain('var(--success)')
+    // 状态点初始是实心（没保活）
+    expect(wrapper.find('.wb-status').classes()).not.toContain('is-keep-alive')
 
     dropdown!.vm.$emit('command', { command: 'keepAlive', label: '保活（不被自动回收）' })
     await flushPromises()
@@ -1096,7 +1097,7 @@ describe('会话右键「保活」', () => {
       (item) => item.command === 'keepAlive',
     )?.label
     expect(afterLabel).toBe('取消保活')
-    expect(wrapper.find('.wb-status').attributes('style')).toContain('var(--warning)')
+    expect(wrapper.find('.wb-status').classes()).toContain('is-keep-alive')
     wrapper.unmount()
   })
 })

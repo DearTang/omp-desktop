@@ -138,16 +138,20 @@ body::after {
   z-index: 0;
 }
 
-// 浅色下光晕减弱（但仍可见）
+// 浅色光球：白底上「光」只能靠色度显形，明度取亮一档才清透、不发灰；
+// 不透明度要比暗色档再高一截，补偿浅色玻璃更实（--glass-bg 自 0.72 起）的遮挡。
+// 原值 0.18 / 0.12 / 0.08 透过玻璃后最大色差仅 ΔE≈0.04（暗色档 0.12），等于看不见
+// （2026-11-26 用户报「浅色模式看不到背景光效」）；现值 ≈0.08，次要文字对比度最低仍 6:1。
+// 暖橙光球落在输入卡之后、被玻璃挡得最严，只作点缀，与暗色档同取 0.2。
 html.light {
   body::before {
-    background: radial-gradient(circle, oklch(0.55 0.13 var(--accent-hue) / 0.18), transparent 70%);
+    background: radial-gradient(circle, oklch(0.72 0.15 var(--accent-hue) / 0.45), transparent 70%);
   }
   body::after {
-    background: radial-gradient(circle, oklch(0.5 0.16 280 / 0.12), transparent 70%);
+    background: radial-gradient(circle, oklch(0.6 0.19 280 / 0.32), transparent 70%);
   }
   #app::before {
-    background: radial-gradient(circle, oklch(0.6 0.14 60 / 0.08), transparent 70%);
+    background: radial-gradient(circle, oklch(0.78 0.15 60 / 0.2), transparent 70%);
   }
 }
 

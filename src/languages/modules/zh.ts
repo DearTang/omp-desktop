@@ -1994,8 +1994,6 @@ export default {
       '引擎没能还原本会话记录的模型，且当前没有可回退的默认模型：请先在设置里选一个默认模型',
     sessionModelFallbackFailed: '已换用其他模型重开，但仍没能打开这个会话：请在设置里检查模型配置',
     resumeMissing: '原历史会话不存在（可能已被删除），已自动新建会话',
-    sessionRunning: '会话实例运行中',
-    sessionStopped: '未运行',
     /** 左侧小点悬停（保活中）：解释为什么不会被自动回收 */
     sessionKeepAliveTip: '保活中：不受空闲超时与存活会话数上限回收',
     menuKeepAlive: '保活（不被自动回收）',
@@ -2750,6 +2748,7 @@ export default {
     exportFailed: '导出失败',
     importFailed: '导入失败',
     modelPlaceholder: '默认模型（留空用 omp 配置）',
+    modelPickerLabel: '模型选择',
     contextUsage: '上下文占用',
     tokensPerSecondAvgShort: '均 {n} tok/s',
     tokensPerSecondNowShort: '现 {n} tok/s',
@@ -3412,6 +3411,8 @@ export default {
     autoRetryExhausted: '自动重试已达上限（{n} 次），请稍后手动重试或检查模型服务',
     autoRetryFailed: '自动重试失败',
     autoRetryFailedDetail: '自动重试失败：{detail}',
+    modelSwitchNothingToResume: '切换模型成功，但没有可继续的回合',
+    retryNotStartedFallback: '重试请求已发出，但引擎没有启动回合；已改发一条「继续」',
     maxTokensRepaired: '已把 {model} 的最大输出改为 {value}（上游上限）。omp 只在启动时读取该配置，新开会话或重新打开本会话后生效。',
     maxTokensRepairedToast: '已修正模型的最大输出为 {value}，新开或重开会话后生效',
     /* 已知失败原因的可读说明（error-explain 归类；未识别时透传英文原文） */

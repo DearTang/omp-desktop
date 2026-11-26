@@ -173,6 +173,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKeydown))
         class="sidebar-resizer"
         role="separator"
         aria-orientation="vertical"
+        aria-hidden="true"
         :aria-label="t('omp.sidebarResize')"
         @mousedown.prevent="startSidebarResize"
       />

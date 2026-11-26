@@ -5,6 +5,7 @@ const FLOAT_BALL_COMMANDS: &[&str] = &[
     "float_panel_pinned",
     "show_float_panel",
     "toggle_float_panel_pin",
+    "ball_enter",
     "ball_leave",
     "show_main_window",
     // 右键菜单：球窗口只有 64×64，HTML 浮层放不下 → 弹原生菜单

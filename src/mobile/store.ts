@@ -103,7 +103,7 @@ export interface TabView {
   /** 会话被置顶（桌面组内置顶；旧桌面端 = false） */
   pinned: boolean
   /**
-   * 侧栏右侧小点的运行结果（桌面 visibleRunState；空串 = 旧桌面端未提供）。
+   * 侧栏状态点的运行结果（桌面 visibleRunState；空串 = 旧桌面端未提供）。
    * 侧栏渲染时与本地注册表的状态合并：本地有真实状态用本地，否则用这个。
    */
   runState: string

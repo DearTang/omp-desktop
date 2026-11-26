@@ -1,5 +1,5 @@
 /**
- * 侧栏会话状态：左侧点（进程是否存活）+ 右侧点（最近一次运行结果 / 对话进行中），
+ * 侧栏会话状态：行首状态点（最近一次运行结果 / 对话进行中；stopped 不展示），
  * 以及右键「停止会话」背后的 killTaskSession。
  * 注册表是模块级单例，每个用例前清空。
  */
@@ -66,12 +66,12 @@ beforeEach(() => {
 })
 
 describe('会话运行态（侧栏小点）', () => {
-  it('未注册的会话：未运行，右侧不展示结果点', () => {
+  it('未注册的会话：未运行，不展示状态点', () => {
     expect(isTaskAlive('task-x')).toBe(false)
     expect(taskRunState('task-x')).toBe('stopped')
   })
 
-  it('进程存活但还没跑过回合 → 不展示右侧点；跑过一轮且空闲 → 运行完成（蓝点）', () => {
+  it('进程存活但还没跑过回合 → 不展示状态点；跑过一轮且空闲 → 运行完成（蓝点）', () => {
     const { state } = registerFake('tab-1', 'task-1')
     expect(isTaskAlive('task-1')).toBe(true)
     expect(taskRunState('task-1')).toBe('stopped')

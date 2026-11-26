@@ -1539,6 +1539,11 @@ export function floatPanelPinned(): Promise<boolean> {
   return invokeCommand<boolean>('float_panel_pinned')
 }
 
+/** 球上鼠标进入：告诉信息面板「鼠标还在球上」（经后端广播到面板窗口） */
+export function emitBallEnter(): Promise<void> {
+  return invokeCommand('ball_enter')
+}
+
 /** 球上鼠标离开：通知信息面板延迟收起（经后端广播到面板窗口） */
 export function emitBallLeave(): Promise<void> {
   return invokeCommand('ball_leave')

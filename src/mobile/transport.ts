@@ -32,7 +32,7 @@ export interface RemoteTab {
   /** 会话被置顶（桌面组内置顶）；缺失 = 未置顶 / 旧版桌面端 */
   pinned?: boolean
   /**
-   * 侧栏右侧小点的运行结果：running / failed / done / stopped。
+   * 侧栏状态点的运行结果：running / failed / done / stopped。
    *
    * 与 `status`（idle/running/error/stopped）是两套口径：`status` 描述「这条会话
    * 此刻怎么样」，这个是侧栏小点的**上一次回合结果**，由桌面 `visibleRunState`

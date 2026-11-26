@@ -75,6 +75,7 @@ const DENY: Record<string, true> = {
   'toggle_float_panel_pin': true,
   'float_panel_pinned': true,
   'last_quota': true,
+  'ball_enter': true,
   'ball_leave': true,
   'pet_set': true,
   'pet_open_menu': true,

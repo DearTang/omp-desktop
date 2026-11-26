@@ -492,6 +492,7 @@ pub fn run() {
                 float::toggle_float_panel_pin,
                 float::float_panel_pinned,
                 float::last_quota,
+                float::ball_enter,
                 float::ball_leave,
                 windows_terminal::read_windows_terminal_font,
                 remote::remote_snapshot,

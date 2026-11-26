@@ -192,7 +192,7 @@ const EMPTY_STATE_COUNTS: ProjectStateCounts = { running: 0, done: 0, failed: 0 
  *
  * 只统计**进程存活**的会话（isTaskAlive）：这个读数回答的是「该项目现在有几条
  * 会话在跑、各跑成什么样」，进程已退出的历史会话不在此列（它们的记录在行内）。
- * 状态取 visibleRunState——与行内右侧状态点同源，所以三档数字与行里的点数
+ * 状态取 visibleRunState——与行内状态点同源，所以三档数字与行里的点数
  * 永远对得上；stopped（存活但还没跑过回合）不进任何一档。
  *
  * 按项目缓存成 Map 而不是模板里现算：徽标挂在每个分组头上，模板一次渲染要
@@ -615,7 +615,7 @@ const sessionMenuItems = (taskId: string): MyDropdownItem[] => {
   return items
 }
 
-/** 会话运行结果 → 提示文案（右侧小点；未运行的会话不展示右侧点） */
+/** 会话运行结果 → 提示文案（行首状态点；没有运行结果的会话不展示状态点） */
 const RUN_STATE_LABEL_KEY: Record<Exclude<TaskRunState, 'stopped'>, string> = {
   running: 'omp.sessionRunRunning',
   failed: 'omp.sessionRunFailed',
@@ -1340,7 +1340,7 @@ function runningCountOf(group: { tasks: Array<{ id: string }> }): number {
 /**
  * 该分组的三档状态计数（项目头右侧徽标）。
  *
- * 判据用 isTaskAlive + visibleRunState，与行内右侧状态点同一口径——数字和点数
+ * 判据用 isTaskAlive + visibleRunState，与行内状态点同一口径——数字和点数
  * 不一致，用户会以为界面漏渲染。计的是分组下**全部**会话（不受「显示更多」
  * 折叠影响），否则展开前后数字会跳。
  */
@@ -1479,7 +1479,7 @@ async function onTaskCommand(item: MyDropdownItem, task: { id: string; title: st
       killSession(task.id)
       break
     case 'keepAlive': {
-      // 切换后立即提示：反馈只有 6px 状态点变色，加一句 toast 才不用凑近看
+      // 切换后立即提示：反馈只有 6px 状态点变空心环，加一句 toast 才不用凑近看
       const next = !isSessionKeepAlive(task.id)
       setSessionKeepAlive(task.id, next)
       toast(next ? t('omp.sessionKeepAliveOn') : t('omp.sessionKeepAliveOff'), { type: 'success' })
@@ -2400,7 +2400,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
       <button
         type="button"
         class="wb-version"
-        :aria-label="t('omp.aboutTitle')"
+        :aria-label="`${t('omp.aboutTitle')} v${appVersion}`"
         :title="t('omp.footerVersionHint')"
         @click="aboutOpen = true"
       >
@@ -3333,8 +3333,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
 }
 
 /* 项目头状态徽标：一颗实心点 + 数字，按会话状态着色（绿运行中 / 黄已完成 / 红失败）。
-   点用实心而非空心环——这个读数是「会话跑成什么样」的结果，不是「进程在不在」的
-   空心标记；行内那颗存活点仍保持空心，两处语义靠位置与形状分开。
+   与行内状态点同一语义、同一口径：都是实心，空心环只留给行内的保活标记。
    数字保持静态（闪动的数字读不出来），呼吸只由「运行中」那档的点负责。 */
 .wb-group-state {
   display: inline-flex;

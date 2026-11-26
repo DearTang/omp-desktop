@@ -151,6 +151,26 @@ describe('悬浮面板 · MiniMax 积分', () => {
     expect(creditsText(wrapper)).toContain('剩余 900 积分')
   })
 
+  it('主列表已有积分档时，积分区块不重复显示余额', async () => {
+    const wrapper = await mountPanel(broadcast)
+
+    // 同一个数字出现两次会让人以为是两笔余额
+    expect(wrapper.find('.fp-credit-value').exists()).toBe(false)
+  })
+
+  /**
+   * Key 通道（providerKey）下 Rust 不会把积分合成进主配额列表，
+   * 但面板自己按账号档案取到了余额——数字在手却不显示，就是「看不到积分余额」。
+   */
+  it('主列表没有积分档时（Key 通道），积分区块自己显示余额', async () => {
+    const noCredits = snapshot('minimax', 'MiniMax', 'https://api.minimaxi.com/v1')
+    noCredits.metrics = noCredits.metrics.filter((m) => m.key !== 'credits')
+    const wrapper = await mountPanel({ primary: 'minimax', snapshots: [noCredits] })
+
+    expect(wrapper.find('.fp-credit-value').text()).toBe('900')
+    expect(creditsText(wrapper)).not.toContain('积分')
+  })
+
   it('非 MiniMax 供应商不渲染开关区', async () => {
     const wrapper = await mountPanel({ primary: 'zhipu', snapshots: [ZHIPU] })
 

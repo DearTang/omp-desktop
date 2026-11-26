@@ -837,12 +837,12 @@ function backToWorkbench() {
 
       <div class="settings-content" :class="{ 'is-model': activeKey === 'model' }">
         <header class="settings-content-head">
-          <h2 class="settings-content-title">{{ activeSection?.label }}</h2>
+          <h1 class="settings-content-title">{{ activeSection?.label }}</h1>
         </header>
         <div class="settings-content-body" :class="{ 'is-fill': activeKey === 'model' }">
       <template v-if="activeKey === 'basic'">
         <section class="settings-block">
-          <h3 class="block-title">{{ t('omp.settingsLanguageTitle') }}</h3>
+          <h2 class="block-title">{{ t('omp.settingsLanguageTitle') }}</h2>
           <div class="field-row">
             <span class="field-label">{{ t('nav.language') }}</span>
             <div class="field-control">
@@ -859,7 +859,7 @@ function backToWorkbench() {
 
         <!-- 新建会话默认：模式 / 模型 / 思考等级；会话内的修改只对单会话生效 -->
         <section class="settings-block">
-          <h3 class="block-title">{{ t('omp.defaultsTitle') }}</h3>
+          <h2 class="block-title">{{ t('omp.defaultsTitle') }}</h2>
           <div class="field-row">
             <span class="field-label">{{ t('omp.chatModeLabel') }}</span>
             <div class="field-control">
@@ -901,7 +901,7 @@ function backToWorkbench() {
         </section>
 
         <section class="settings-block">
-          <h3 class="block-title">{{ t('omp.autostartLabel') }}</h3>
+          <h2 class="block-title">{{ t('omp.autostartLabel') }}</h2>
           <div class="field-row">
             <span class="field-label">{{ t('omp.autostartLabel') }}</span>
             <div class="field-control">
@@ -917,7 +917,7 @@ function backToWorkbench() {
         </section>
 
         <section class="settings-block">
-          <h3 class="block-title">{{ t('omp.doneNoticeLabel') }}</h3>
+          <h2 class="block-title">{{ t('omp.doneNoticeLabel') }}</h2>
           <div class="field-row">
             <span class="field-label">{{ t('omp.doneNoticeLabel') }}</span>
             <div class="field-control">
@@ -932,7 +932,7 @@ function backToWorkbench() {
         </section>
 
         <section class="settings-block">
-          <h3 class="block-title">{{ t('omp.startupPickerLabel') }}</h3>
+          <h2 class="block-title">{{ t('omp.startupPickerLabel') }}</h2>
           <div class="field-row">
             <span class="field-label">{{ t('omp.startupPickerToggle') }}</span>
             <div class="field-control">
@@ -946,7 +946,7 @@ function backToWorkbench() {
         </section>
 
         <section class="settings-block">
-          <h3 class="block-title">{{ t('omp.proxyTitle') }}</h3>
+          <h2 class="block-title">{{ t('omp.proxyTitle') }}</h2>
           <div class="field-row">
             <span class="field-label">{{ t('omp.proxyToggle') }}</span>
             <div class="field-control">
@@ -1045,7 +1045,7 @@ function backToWorkbench() {
         </section>
 
         <section class="settings-block">
-          <h3 class="block-title">{{ t('omp.memoryToggle') }}</h3>
+          <h2 class="block-title">{{ t('omp.memoryToggle') }}</h2>
           <div class="field-row">
             <span class="field-label">{{ t('omp.memoryToggle') }}</span>
             <div class="field-control">
@@ -1056,7 +1056,7 @@ function backToWorkbench() {
         </section>
 
         <section class="settings-block">
-          <h3 class="block-title">{{ t('omp.recycleBin') }}</h3>
+          <h2 class="block-title">{{ t('omp.recycleBin') }}</h2>
           <div class="field-row">
             <span class="field-label">{{ t('omp.recycleBinEnabledLabel') }}</span>
             <div class="field-control">
@@ -1086,12 +1086,12 @@ function backToWorkbench() {
           正好把两者的边界说清；放在「关于」那栏会让人以为清的是应用数据。
         -->
         <section class="settings-block">
-          <h3 class="block-title">{{ t('omp.gcTitle') }}</h3>
+          <h2 class="block-title">{{ t('omp.gcTitle') }}</h2>
           <OmpGcPanel />
         </section>
 
         <section class="settings-block">
-          <h3 class="block-title">{{ t('omp.logTitle') }}</h3>
+          <h2 class="block-title">{{ t('omp.logTitle') }}</h2>
           <div class="field-row">
             <span class="field-label">{{ t('omp.logRetentionLabel') }}</span>
             <div class="field-control">
@@ -1108,7 +1108,7 @@ function backToWorkbench() {
         </section>
 
         <section class="settings-block">
-          <h3 class="block-title">{{ t('omp.autoArchiveTitle') }}</h3>
+          <h2 class="block-title">{{ t('omp.autoArchiveTitle') }}</h2>
           <div class="field-row">
             <span class="field-label">{{ t('omp.autoArchiveToggle') }}</span>
             <div class="field-control">
@@ -1133,7 +1133,7 @@ function backToWorkbench() {
         </section>
 
         <section class="settings-block">
-          <h3 class="block-title">{{ t('omp.autoCompactTitle') }}</h3>
+          <h2 class="block-title">{{ t('omp.autoCompactTitle') }}</h2>
           <div class="field-row">
             <span class="field-label">{{ t('omp.sessionIdleExitToggle') }}</span>
             <div class="field-control">
@@ -1264,12 +1264,12 @@ function backToWorkbench() {
         <!-- 外观主题：整套外观的命名快照，放分区最顶——用户先挑一套再微调，
              比拖完 13 个控件才发现「刚才那套更好」再回头找要省事 -->
         <section class="settings-block">
-          <h3 class="block-title">{{ t('settings.themeTitle') }}</h3>
+          <h2 class="block-title">{{ t('settings.themeTitle') }}</h2>
           <AppearanceThemePanel />
         </section>
 
         <section class="settings-block">
-          <h3 class="block-title">{{ t('omp.settingsAppearance') }}</h3>
+          <h2 class="block-title">{{ t('omp.settingsAppearance') }}</h2>
           <div class="field-row">
             <span class="field-label">{{ t('settings.labelDark') }}</span>
             <div class="field-control">
@@ -1403,7 +1403,7 @@ function backToWorkbench() {
 
         <!-- 桌面背景：模式 / 图片 / 强度，独立分区（毛玻璃的能量来源） -->
         <section class="settings-block">
-          <h3 class="block-title">{{ t('settings.backgroundTitle') }}</h3>
+          <h2 class="block-title">{{ t('settings.backgroundTitle') }}</h2>
           <div class="field-row">
             <span class="field-label">{{ t('settings.labelBackgroundMode') }}</span>
             <div class="field-control">
@@ -1454,7 +1454,7 @@ function backToWorkbench() {
 
         <!-- 桌面悬浮件：悬浮球（配额环）与桌宠（像素精灵），都是「外观」的一部分 -->
         <section class="settings-block">
-          <h3 class="block-title">{{ t('omp.floatBallLabel') }}</h3>
+          <h2 class="block-title">{{ t('omp.floatBallLabel') }}</h2>
           <div class="field-row">
             <span class="field-label">{{ t('omp.floatBallLabel') }}</span>
             <div class="field-control">
@@ -1483,7 +1483,7 @@ function backToWorkbench() {
         </section>
 
         <section class="settings-block">
-          <h3 class="block-title">{{ t('omp.desktopPetLabel') }}</h3>
+          <h2 class="block-title">{{ t('omp.desktopPetLabel') }}</h2>
           <div class="field-row">
             <span class="field-label">{{ t('omp.desktopPetLabel') }}</span>
             <div class="field-control">
@@ -1618,7 +1618,7 @@ function backToWorkbench() {
           （Tauri 里 window.open 到系统浏览器），列表数据在 creditProjects。
         -->
         <section class="settings-block">
-          <h3 class="block-title">{{ t('omp.aboutCreditsTitle') }}</h3>
+          <h2 class="block-title">{{ t('omp.aboutCreditsTitle') }}</h2>
           <ul class="credits-list">
             <li v-for="project in creditProjects" :key="project.url">
               <a :href="project.url" @click.prevent="openExternalUrl(project.url)">{{ project.name }}</a>

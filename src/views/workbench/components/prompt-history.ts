@@ -7,7 +7,7 @@
  * 只记**成功发送**的正文：手动编辑过的草稿不进栈，否则用户改到一半的半成品
  * 会被自己 ↑ 回来，看着像没编辑成功。倒序存（新→旧），召回时指针从头走。
  */
-import { computed, type Ref } from 'vue'
+import { computed, ref, type Ref } from 'vue'
 
 /**
  * 硬顶：设置里的上限被改坏时的兜底，正常走设置值（默认 50）。
@@ -27,7 +27,12 @@ const cursors = new Map<string, number>()
 const stash = new Map<string, string>()
 
 /**
- * 记录一条已发送的 prompt。
+ * 历史内容的修订号：`histories` 是普通 Map（不需要响应式代理），
+ * 但 Ctrl+↑ 选择器是 computed —— 入栈 / 回填 / 清空都要能让它重算。
+ */
+const revision = ref(0)
+
+/** 记录一条已发送的 prompt。
  *
  * 连续问同一个问题时只保留最新那条：历史的作用是召回不同的问题，
  * 重复项会把有用的条目挤出上限。比较前先 trim —— 末尾空行不算内容差异。
@@ -41,9 +46,64 @@ export function pushPromptHistory(tabId: string | undefined, prompt: string): vo
   // 会把真正有用的条目挤出上限。先滤掉再 unshift，保持「最新在最前」。
   const list = [text, ...previous.filter((item) => item !== text)].slice(0, HARD_MAX)
   histories.set(key, list)
+  revision.value += 1
   // 入栈即退出历史态：用户发完新问题后 ↑ 应该从最新那条开始，而不是接着刚才的位置
   cursors.set(key, -1)
   stash.delete(key)
+}
+
+/**
+ * 把一段会话历史（按时间旧→新）回填进某 tab 的 prompt 历史。
+ *
+ * 打开历史会话时 tabId 是新建的，内存里的 `histories` 一条都没有——这正是
+ * 「恢复历史会话后按 ↑ 召不回任何提问」的原因。回填按「最新在前」合并、
+ * 全量去重，已有条目优先（本次运行里刚发的话比磁盘历史更新）。
+ */
+export function seedPromptHistory(tabId: string | undefined, prompts: readonly string[]): void {
+  const key = tabId ?? ''
+  if (!key || prompts.length === 0) return
+  const existing = histories.get(key) ?? []
+  const seen = new Set(existing)
+  const merged: string[] = []
+  // prompts 是旧→新：从尾部往回走，合并结果自然变成新→旧
+  for (let index = prompts.length - 1; index >= 0; index -= 1) {
+    const text = prompts[index]?.trim() ?? ''
+    if (!text || seen.has(text)) continue
+    seen.add(text)
+    merged.push(text)
+  }
+  if (!merged.length) return
+  histories.set(key, [...existing, ...merged].slice(0, HARD_MAX))
+  revision.value += 1
+}
+
+/**
+ * 从会话消息里剥掉 GUI 自己拼进去的段落，只留用户当初打的正文。
+ *
+ * 下发的正文形如：模式指令（可能多条）+ 用户正文 + 附件清单（`buildMessage`）。
+ * 回填历史时若整段塞回输入框，↑ 召回的就是一大段注入提示词而不是用户的问题。
+ * - 指令段：按当前语言下各档位/智能附录取文本做前缀匹配，循环剥到没有为止；
+ * - 附件段：正文之后以「\n\n + 附件标签」开头的一段。
+ * 历史会话若由别的语言/版本保存，指令匹配不到就原样保留（宁可带前缀，不丢内容）。
+ */
+export function stripInjectedPrompt(
+  body: string,
+  directives: readonly string[],
+  attachLabel: string,
+): string {
+  let rest = body.trim()
+  if (!rest) return ''
+  // 指令最多连续 2~3 段（档位指令 + 智能附录），给 4 次兜底防止构造异常消息死循环
+  for (let guard = 0; guard < 4; guard += 1) {
+    const hit = directives.find((directive) => Boolean(directive) && rest.startsWith(directive))
+    if (!hit) break
+    rest = rest.slice(hit.length).replace(/^\n\n/, '')
+  }
+  if (attachLabel) {
+    const attachAt = rest.indexOf(`\n\n${attachLabel}`)
+    if (attachAt >= 0) rest = rest.slice(0, attachAt)
+  }
+  return rest.trim()
 }
 
 /**
@@ -88,6 +148,7 @@ export function discardPromptHistory(tabId: string | undefined): void {
   histories.delete(key)
   cursors.delete(key)
   stash.delete(key)
+  revision.value += 1
 }
 
 /** 输入框内容被手动改动时调用：退出历史态，否则 ↑ 会把用户刚打的字当成草稿存走 */
@@ -112,7 +173,11 @@ export function promptHistoryOptions(tabId: string | undefined, limit: number): 
  * 上限为 0 时列表为空、选择器不触发。
  */
 export function usePromptHistoryList(tabId: () => string | undefined, limit: () => number): Ref<string[]> {
-  return computed(() => promptHistoryOptions(tabId(), limit()))
+  return computed(() => {
+    // 读修订号建立依赖：回填（打开历史会话）与入栈都要让选择器列表重算
+    revision.value
+    return promptHistoryOptions(tabId(), limit())
+  })
 }
 
 /** 选择器选中后退出历史态：下一次 ↑ 从最新那条重新开始 */

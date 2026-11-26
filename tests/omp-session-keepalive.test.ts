@@ -165,8 +165,8 @@ describe('SidebarSessionRow 的保活呈现', () => {
         active: false,
         pinned: false,
         alive: true,
-        runState: 'stopped',
-        runTitle: '',
+        runState: 'running',
+        runTitle: '对话进行中',
         timeText: '刚刚',
         menuItems: [],
         registerMenu: () => {},
@@ -177,18 +177,38 @@ describe('SidebarSessionRow 的保活呈现', () => {
     })
   }
 
-  it('存活 + 保活：左侧状态点取警告色（黄），不是运行绿', () => {
+  it('存活 + 保活：状态点变空心环，颜色仍是运行状态色（不抢运行绿）', () => {
     const wrapper = mountRow({ alive: true, keepAlive: true })
-    expect(wrapper.find('.wb-status').attributes('style')).toContain('var(--warning)')
+    const dot = wrapper.find('.wb-status')
+    expect(dot.classes()).toContain('is-keep-alive')
+    expect(dot.attributes('style')).toContain('var(--success)')
+    // 悬停：运行状态说明在前，保活说明跟在后面
+    expect(wrapper.html()).toContain('对话进行中 · 保活中：不受空闲超时与存活会话数上限回收')
   })
 
-  it('存活但没保活：仍是运行绿', () => {
+  it('存活但没保活：实心状态点，悬停不提保活', () => {
     const wrapper = mountRow({ alive: true, keepAlive: false })
-    expect(wrapper.find('.wb-status').attributes('style')).toContain('var(--success)')
+    expect(wrapper.find('.wb-status').classes()).not.toContain('is-keep-alive')
+    expect(wrapper.html()).not.toContain('保活中')
   })
 
-  it('进程已停：灰点（保活标记留着也无进程可保护，不谎报黄色）', () => {
+  it('保活会话失败：仍是红点（保活不盖掉失败色）', () => {
+    const wrapper = mountRow({ alive: true, keepAlive: true, runState: 'failed', runTitle: '运行失败：boom' })
+    const dot = wrapper.find('.wb-status')
+    expect(dot.classes()).toContain('is-keep-alive')
+    expect(dot.classes()).toContain('status-danger')
+    expect(dot.attributes('style')).toContain('var(--danger)')
+  })
+
+  it('进程已停：保活标记不生效（没进程可保护，不变环、不提保活）', () => {
     const wrapper = mountRow({ alive: false, keepAlive: true })
-    expect(wrapper.find('.wb-status').attributes('style')).toContain('var(--text-tertiary)')
+    expect(wrapper.find('.wb-status').classes()).not.toContain('is-keep-alive')
+    expect(wrapper.html()).not.toContain('保活中')
+  })
+
+  it('没有运行结果（stopped）：不渲染状态点，只留占位', () => {
+    const wrapper = mountRow({ runState: 'stopped', runTitle: '' })
+    expect(wrapper.find('.wb-status').exists()).toBe(false)
+    expect(wrapper.find('.wb-status-hit').exists()).toBe(true)
   })
 })

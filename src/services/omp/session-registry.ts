@@ -148,7 +148,7 @@ const taskSessions = ref<Record<string, string>>({})
  * 远程端（手机/浏览器）跑的是 relay 域名下的另一份页面，它的注册表里只有
  * 本窗口 `registerSession` 过的会话。桌面端开的会话、以及手机发起由桌面
  * `mirrorRemoteSession` 建的镜像会话，在远程注册表里都不存在——于是侧栏
- * 一律灰点、无红点。桌面端把每条会话的 `visibleRunState` 随 index 帧推下来，
+ * 没有任何状态点。桌面端把每条会话的 `visibleRunState` 随 index 帧推下来，
  * 本地注册表查不到时从这里读，让两端小点一致。
  *
  * 只影响**展示**（isTaskAlive / displayRunState / visibleRunState 的回落），
@@ -563,7 +563,7 @@ export function dropTaskBinding(taskId: string): void {
 }
 
 /**
- * 会话是否在后台存活（进程未退出且未被主动关闭）：侧栏绿点判定，模板内调用保持响应式。
+ * 会话是否在后台存活（进程未退出且未被主动关闭）：侧栏行尾「结束进程」按钮与保活标记的判定，模板内调用保持响应式。
  *
  * 本地注册表没有绑定时（远程端最常见：桌面开的会话、镜像会话在远程注册表里都不在册）
  * 回落到桌面端下发的运行态——`running` 意味着桌面那边进程确实在跑。
@@ -671,11 +671,11 @@ export function isTaskAwaitingInput(taskId: string): boolean {
 }
 
 /**
- * 会话最近一次运行的结果（侧栏右侧小点）：
+ * 会话最近一次运行的结果（侧栏行首状态点）：
  * - running：正在生成回复（橙点）；
  * - failed：最近一个回合失败，或进程异常退出（红点）；
  * - done：进程存活但当前空闲，上一个回合正常结束（蓝点）；
- * - stopped：没有后台进程，或还没跑过任何回合（侧栏不展示右侧点，只留左侧灰点）。
+ * - stopped：没有后台进程，或还没跑过任何回合（侧栏不展示状态点）。
  *
  * 进程不在册时回落到持久化的运行记录（session-run-log）：这样「上次没跑完就关了」
  * 或「上次失败后进程已退出」仍然显示红点，而不是退回无状态。

@@ -26,11 +26,12 @@ const props = defineProps<{
   pinned: boolean
   /** 颜色标注（调色板 id；无标注 = 不渲染底色与左侧描边） */
   label?: LabelColor
-  /** 后台进程存活（左侧小点绿/灰） */
+  /** 后台进程存活（行尾「结束进程」按钮的显示条件；保活环也以它为前提） */
   alive: boolean
   /**
-   * 保活中（用户显式标记「别自动回收我」）。存活 + 保活时左侧小点转黄——
-   * 语义是「进程在，而且不会被空闲超时 / 存活上限收走」。
+   * 保活中（用户显式标记「别自动回收我」）。存活 + 保活时状态点变空心环——
+   * 语义是「进程在，而且不会被空闲超时 / 存活上限收走」。颜色不让给保活：
+   * 在跑 / 跑完待看 / 失败由颜色承载（失败的保活会话必须还是红点），形状单独说明保活。
    */
   keepAlive?: boolean
   /**
@@ -39,9 +40,9 @@ const props = defineProps<{
    * 「**现在轮到你**」——行会加底色与指针图标把它顶出来。
    */
   awaitingInput?: boolean
-  /** 最近一次运行结果（右侧小点；stopped = 不展示） */
+  /** 最近一次运行结果（行首状态点；stopped = 不展示，只留占位） */
   runState: TaskRunState
-  /** 右侧小点的悬停说明（失败时含原因与错误码） */
+  /** 状态点的悬停说明（失败时含原因与错误码） */
   runTitle: string
   /** 相对时间文案 */
   timeText: string
@@ -75,14 +76,18 @@ const showProject = computed(() => Boolean(props.projectName))
 const runSemantics = computed(() => taskRunStateSemantics(props.runState))
 /** 标注色 → 组件局部 CSS 变量（样式只读 --label-color，不直接写色值） */
 const labelStyle = computed(() => (props.label ? { '--label-color': labelColorVar(props.label) } : undefined))
-const aliveStatusStyle = computed(() => ({
-  // 保活只在进程存活时有意义（未运行时仍走灰点：标了保活也没进程可保护）
-  '--status-color': !props.alive
-    ? 'var(--text-tertiary)'
-    : props.keepAlive
-      ? 'var(--warning)'
-      : 'var(--success)',
-}))
+/** 保活且进程在：未运行时标了保活也没进程可保护，不变环、不提保活 */
+const keptAlive = computed(() => props.alive && Boolean(props.keepAlive))
+
+/**
+ * 状态点悬停：运行状态说明在前（失败带原因与错误码），保活说明跟在后面。
+ * 只在有状态点时渲染，runTitle 为空时不留悬空的分隔符。
+ */
+const statusTip = computed(() => {
+  const parts = props.runTitle ? [props.runTitle] : []
+  if (keptAlive.value) parts.push(t('omp.sessionKeepAliveTip'))
+  return parts.join(' · ')
+})
 </script>
 
 <template>
@@ -113,16 +118,18 @@ const aliveStatusStyle = computed(() => ({
         :aria-pressed="selectable ? selected : undefined"
         @click="selectable ? emit('select') : emit('open')"
       >
-        <!-- 左侧：进程是否在后台存活（绿点=运行中，黄点=运行中且保活，灰点=未运行），悬停确认 -->
-        <MyTooltip
-          v-if="!selectable"
-          :content="keepAlive && alive ? t('omp.sessionKeepAliveTip') : alive ? t('omp.sessionRunning') : t('omp.sessionStopped')"
-          placement="right"
-        >
+        <!-- 行首：会话状态点（绿=在跑且呼吸 / 黄=跑完待看 / 红=失败），保活为空心环。
+             stopped（没有运行结果）只留占位，标题与有点的行对齐。 -->
+        <MyTooltip v-if="!selectable && runState !== 'stopped'" :content="statusTip" placement="right">
           <span class="wb-status-hit">
-            <span class="wb-status" :class="{ 'is-pulse': alive }" :style="aliveStatusStyle" />
+            <span
+              class="wb-status"
+              :class="[runSemantics.className, { 'is-pulse': runState === 'running', 'is-keep-alive': keptAlive }]"
+              :style="statusCssStyle(runSemantics)"
+            />
           </span>
         </MyTooltip>
+        <span v-else-if="!selectable" class="wb-status-hit" />
         <MyIcon v-if="pinned" name="Top" class="wb-task-top" :title="t('omp.taskPin')" />
         <!-- 待确认：指针图标 + 文字胶囊 + 整行底色。底色负责「扫一眼就看见」，
              图标负责「色弱/暗色下也能分辨」，文字负责「不点开也知道要做什么」——
@@ -144,14 +151,6 @@ const aliveStatusStyle = computed(() => ({
           <span v-if="showProject" class="wb-task-project">{{ projectName }}</span>
         </span>
         <span class="wb-task-time">{{ timeText }}</span>
-        <!-- 右侧：最近一次运行结果（绿=在跑 / 黄=跑完待看 / 红=失败）；无结果时不展示 -->
-        <MyTooltip v-if="runState !== 'stopped'" :content="runTitle" placement="top">
-          <span
-            class="wb-run-dot"
-            :class="[runSemantics.className, { 'is-pulse': runState === 'running' }]"
-            :style="statusCssStyle(runSemantics)"
-          />
-        </MyTooltip>
       </button>
       <MyTooltip v-if="alive" :content="t('omp.killSession')" placement="top">
         <button
@@ -356,7 +355,8 @@ const aliveStatusStyle = computed(() => ({
   white-space: nowrap;
 }
 
-/* 状态点的悬停热区：小点本身只有 6px，撑到 12px 才好悬停确认文字 */
+/* 状态点的悬停热区：小点本身只有 6px，撑到 12px 才好悬停确认文字；
+   stopped 时它单独渲染，充当占位让标题与有点的行对齐 */
 .wb-status-hit {
   display: inline-flex;
   align-items: center;
@@ -377,33 +377,26 @@ const aliveStatusStyle = computed(() => ({
   align-self: stretch;
 }
 
-/* 左侧状态点：success = 后台进程存活，warning = 存活且保活，neutral = 未运行。
-   空心环而非实心：右侧结果点也是 6px 实心圆，而运行态改用 --success(绿) 后
-   两侧会同为绿色。靠「空心 / 实心」区分进程在不在，比颜色更不易误读。
-   保活用 --warning 黄：与右侧「跑完待看」的实心黄点靠空心/实心 + 左右位置区分，
-   悬停文案同时改成保活说明（颜色之外的第二条线索）。
-   存活时挂 .is-pulse 呼吸（v1.8.0 曾移除，见 styles/utilities.scss 的动效词汇表）：
-   6px 的点缩放幅度只能到 0.82，再小环就糊成一团；主信号其实是那 0.35 的不透明度。 */
+/* 行首状态点：颜色与语义类名由 status-semantics.ts 按 runState 投影
+   （绿=在跑 / 黄=跑完待看 / 红=失败）。只有 running 挂 .is-pulse——完成与失败是终态，
+   呼吸会让它们看着还在跑；stopped 不渲染，由 .wb-status-hit 占位。
+   行里只留这一颗点：进程存活与运行状态原先各占一颗，存活而空闲时两颗同时亮着，
+   读起来是重复信息。 */
 .wb-status {
   display: inline-block;
   flex-shrink: 0;
   width: 6px;
   height: 6px;
   border-radius: 50%;
+  background: var(--status-color);
+}
+
+/* 保活且进程在：改空心环。形状只说明「不会被自动回收」，颜色仍归运行状态——
+   保活若改用黄色，失败时会盖掉比它更要紧的红点。悬停文案同时带上保活说明。 */
+.wb-status.is-keep-alive {
   background: transparent;
   border: 1.5px solid var(--status-color);
   opacity: 0.9;
-}
-
-/* 右侧结果点：颜色与图标语义由 status-semantics.ts 统一投影。
-   只有 running 挂 .is-pulse——完成(黄)与失败(红)是终态，呼吸会让它们看着还在跑。 */
-.wb-run-dot {
-  display: inline-block;
-  flex-shrink: 0;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--status-color);
 }
 
 /* 置顶标记：行内小图钉（与项目组头置顶同款 Top 图标） */

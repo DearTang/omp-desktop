@@ -16,7 +16,7 @@ describe('侧栏状态点接入统一语义表', () => {
     expect(source).toContain('background: var(--status-color)')
   })
 
-  it('存活点和结果点不再消费 disabled 色或 10px 元数据字号', () => {
+  it('状态点不再消费 disabled 色或 10px 元数据字号', () => {
     expect(source).not.toContain('background: var(--text-disabled)')
     expect(source).not.toContain('font-size: 10px')
   })
