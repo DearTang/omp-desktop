@@ -119,6 +119,10 @@ const READ_PREFIX_WRITE: Record<string, true> = {
   // models.yml 回显含明文 apiKey：view 档（只读房间）也不该看到密钥，
   // control 档才放行（与「能控制 = 全权」的房间语义一致）。
   'read_models_config': true,
+  // 同样回显明文凭据：配额源含解密后的账号密码与 extra_vars 里的 token
+  // （quota/mod.rs 的 load_sources 解密后返回），代理设置含 password。
+  'quota_sources_get': true,
+  'proxy_settings_get': true,
 }
 
 /**
@@ -322,8 +326,6 @@ const READ_EXPLICIT: Record<string, true> = {
   'skill_catalog_get_patch': true,
   // npm 描述译文缓存：只读本地缓存文件
   'npm_translations_get': true,
-  'proxy_settings_get': true,
-  'quota_sources_get': true,
   // 登录器预设 id 列表：不含任何凭据，只是「支持哪几种登录形态」
   'quota_auth_flows': true,
   'fetch_releases_page': true,

@@ -178,33 +178,36 @@ describe('核心 UI 可访问性源码契约', () => {
     expect(read('src/layouts/WorkbenchSidebar.vue')).toContain('<MyIcon name="Robot" class="wb-action-icon" />')
   })
 
-  it('快捷键入口在项目栏会话统计右侧，侧栏与会话底栏都不再放一份', () => {
+  it('快捷键入口在侧栏顶排主题切换右侧，项目栏与会话底栏都不再放一份', () => {
     const workbench = read('src/views/workbench/index.vue')
     const workbenchTemplate = templateOf(workbench)
     const sidebar = read('src/layouts/WorkbenchSidebar.vue')
+    const sidebarTemplate = templateOf(sidebar)
     const composer = read('src/views/workbench/components/ComposerBar.vue')
 
-    // 位置：项目栏里，紧跟会话统计按钮之后（窗口键靠 .project-bar 的 padding 让位）。
-    // 原「新建任务」下拉已删（与侧栏同名入口重复），锚点改取统计按钮
-    const statsAt = workbenchTemplate.indexOf('statsOpen = true')
-    const popoverAt = workbenchTemplate.indexOf('<MyPopover', statsAt)
-    expect(statsAt).toBeGreaterThan(-1)
-    expect(popoverAt).toBeGreaterThan(statsAt)
+    // 位置：侧栏顶排工具组里紧跟主题切换，其后才是用量统计 / 回收站 / 设置
+    const themeAt = sidebarTemplate.indexOf('globalStore.isDark = !globalStore.isDark')
+    const popoverAt = sidebarTemplate.indexOf('<MyPopover', themeAt)
+    const usageAt = sidebarTemplate.indexOf("t('omp.usageTitle')", popoverAt)
+    expect(themeAt).toBeGreaterThan(-1)
+    expect(popoverAt).toBeGreaterThan(themeAt)
+    expect(usageAt).toBeGreaterThan(popoverAt)
 
     // 纯图标按钮必须有可访问名（MyIcon 也带 label，tooltip 之外多一道保险）
-    expect(workbenchTemplate).toContain(':aria-label="t(\'omp.shortcuts\')"')
-    expect(workbenchTemplate).toContain('<MyIcon name="Unknown" :label="t(\'omp.shortcuts\')" />')
-    expect(workbench).toContain('const shortcutRows = computed(')
-    expect(workbench).toContain('.shortcut-list {')
+    expect(sidebarTemplate).toContain(':aria-label="t(\'omp.shortcuts\')"')
+    expect(sidebarTemplate).toContain('<MyIcon name="Unknown" :label="t(\'omp.shortcuts\')" />')
+    expect(sidebar).toContain('const shortcutRows = computed(')
+    expect(sidebar).toContain('.shortcut-list {')
 
-    // 侧栏顶排与会话底栏都不许再留一份
-    for (const [name, source] of [
-      ['WorkbenchSidebar', sidebar],
-      ['ComposerBar', composer],
+    // 项目栏与会话底栏都不许再留一份
+    for (const [name, source, template] of [
+      ['workbench', workbench, workbenchTemplate],
+      ['ComposerBar', composer, templateOf(composer)],
     ] as const) {
       expect(source, name).not.toContain('shortcutRows')
       expect(source, name).not.toContain('omp.shortcutsHint')
       expect(source, name).not.toContain('.shortcut-list {')
+      expect(template, name).not.toContain('<MyPopover')
     }
   })
 

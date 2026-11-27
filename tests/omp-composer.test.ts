@@ -125,6 +125,25 @@ describe('ComposerBar 斜杠命令补全', () => {
     wrapper.unmount()
   })
 
+  it('输入法组合期间不改写顿号，组合结束后纠正为斜杠', async () => {
+    const wrapper = mountComposer()
+    const textarea = wrapper.find('textarea')
+
+    // 组合中：输入法把 / 打成顿号，v-model 随之更新。此时改写会被 IME 提交覆盖，
+    // 草稿里最终留下「/、」——所以组合期间必须原样保留。
+    await textarea.trigger('compositionstart')
+    await textarea.setValue('、')
+    expect(draftOf(wrapper)).toBe('、')
+
+    // 组合结束：浏览器提交组合文本之后才纠正
+    await textarea.trigger('compositionend')
+    await flushPromises()
+    await nextTick()
+    expect(draftOf(wrapper)).toBe('/')
+
+    wrapper.unmount()
+  })
+
   it('继续输入按命令名与别名过滤', async () => {
     const wrapper = mountComposer()
     await wrapper.find('textarea').setValue('/mod')

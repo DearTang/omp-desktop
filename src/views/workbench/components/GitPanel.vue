@@ -175,7 +175,7 @@ function fail(cause: unknown): void {
 /** 写操作后把 git 的原话交给用户：git 的报错比任何自造文案都有信息量 */
 function reportMutation(result: GitCommandOutput): boolean {
   if (result.ok) return true
-  toast(t('omp.gitActionFailed', { reason: result.output || `退出码 ${result.exitCode ?? '未知'}` }), {
+  toast(t('omp.gitActionFailed', { reason: result.output || t('omp.gitExitCode', { code: result.exitCode ?? '?' }) }), {
     type: 'error',
   })
   return false
@@ -333,7 +333,10 @@ async function commit(): Promise<void> {
     toast(t('omp.gitIdentityMissing'), { type: 'error' })
     return
   }
-  if (!stagedPaths.value.length) {
+  // 勾了「一并提交未暂存的改动」时，暂存区为空恰恰是这个选项的目标场景
+  // （暂存为空 + 有未暂存改动）：先 stage 再提交，不能在这里按「没有暂存」拦下。
+  const includedUnstaged = includeUnstaged.value && unstageablePaths.value.length > 0
+  if (!stagedPaths.value.length && !includedUnstaged) {
     toast(t('omp.gitCommitNothingStaged'), { type: 'error' })
     return
   }

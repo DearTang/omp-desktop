@@ -24,6 +24,7 @@ import {
   MyDropdown,
   MyIcon,
   MyInput,
+  MyPopover,
   MyResultState,
   MySegmented,
   MyTag,
@@ -64,6 +65,7 @@ import { isTauriRuntime , canInvokeCommands } from '@/api/omp/bridge'
 // （Fold 变成上下双折角），与「面板收起」的语义对不上，故这里直接引用 EP 原形状。
 import { Fold as EpFold } from '@element-plus/icons-vue'
 import { requestUsageRefresh } from '@/services/omp/usage-refresh'
+import { workflowCenterOpen } from '@/services/omp/workflow-center'
 import { copySession, openInApp, pickFolder } from '@/api/omp/commands'
 import { forgetWorkspaceAliasSource, rekeyWorkspacePath } from '@/services/omp/workspace-aliases'
 import { isWorktreeWorkspace } from '@/services/omp/worktree-owners'
@@ -105,6 +107,18 @@ const projectsStore = useOmpProjectsStore()
 const { groupedTasks } = storeToRefs(tasksStore)
 
 const activeTaskId = computed(() => String(route.query.task ?? ''))
+
+/** 快捷键说明（顶排帮助按钮的弹层）：会话级与全局键混列——它们都属于这个应用 */
+const shortcutRows = computed(() => [
+  { keys: 'Enter', label: t('omp.shortcutSend') },
+  { keys: 'Shift + Enter', label: t('omp.shortcutNewline') },
+  { keys: 'Ctrl + Enter', label: t('omp.shortcutInterrupt') },
+  { keys: 'Ctrl + V', label: t('omp.shortcutPasteImage') },
+  { keys: '/', label: t('omp.shortcutSlash') },
+  { keys: '@', label: t('omp.shortcutAtMention') },
+  { keys: 'Ctrl + K', label: t('omp.shortcutSearch') },
+  { keys: 'Ctrl + N', label: t('omp.shortcutNewTask') },
+])
 
 /**
  * 刷新要重新扫描会话列表：桌面走 Rust、远程 Web 走命令桥、`pnpm dev` 走 mock，
@@ -798,6 +812,15 @@ function openAgentAdmin() {
 
 function openSettings() {
   void router.push({ path: '/settings' })
+}
+
+/**
+ * 工作流中心：面板本体挂在工作台页（依赖当前工作区与它的懒加载链路），入口在全局侧栏。
+ * 不在工作台时先回去——否则弹窗在缓存的页面里打开，用户看不到任何反馈。
+ */
+function openWorkflowCenter() {
+  workflowCenterOpen.value = true
+  if (route.path !== '/workbench') void router.push({ path: '/workbench' })
 }
 
 /** 用量统计：直达设置页的使用统计分区（与顶部快捷入口同一落点）；重复点击也重拉数据 */
@@ -1747,43 +1770,72 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
       <!-- 应用标识：顶排左侧、弹性占位之前（唯一不参与交互的装饰位；侧栏过窄时按 @container 退场） -->
       <img class="wb-app-mark" :src="appMarkUrl" alt="" aria-hidden="true" />
       <span class="wb-logo-flex" />
-      <!-- 顺序：主题切换 → 用量统计 → 回收站 → 设置 → 收起侧栏（主题挨着使用统计，收起放最外侧） -->
-      <MyTooltip :content="globalStore.isDark ? t('nav.switchDark') : t('nav.switchLight')" placement="bottom">
-        <button
-          type="button"
-          class="wb-tool-btn"
-          :aria-label="globalStore.isDark ? t('nav.switchDark') : t('nav.switchLight')"
-          @click="globalStore.isDark = !globalStore.isDark"
-        >
-          <MyIcon :name="globalStore.isDark ? 'Sunny' : 'Moon'" />
-        </button>
-      </MyTooltip>
-      <MyTooltip :content="t('omp.usageTitle')" placement="bottom">
-        <button type="button" class="wb-tool-btn" :aria-label="t('omp.usageTitle')" @click="openUsage">
-          <MyIcon name="DataLine" />
-        </button>
-      </MyTooltip>
-      <MyTooltip :content="t('omp.recycleBin')" placement="bottom">
-        <button type="button" class="wb-tool-btn" :aria-label="t('omp.recycleBin')" @click="recycleVisible = true">
-          <MyIcon name="TrashRecycle" />
-        </button>
-      </MyTooltip>
-      <MyTooltip :content="t('menu.settings')" placement="bottom">
-        <button type="button" class="wb-tool-btn" :aria-label="t('menu.settings')" @click="openSettings">
-          <MyIcon name="Setting" />
-        </button>
-      </MyTooltip>
-      <MyTooltip :content="t('omp.sidebarCollapse')" placement="bottom">
-        <button
-          type="button"
-          class="wb-tool-btn"
-          :aria-label="t('omp.sidebarCollapse')"
-          :aria-expanded="!globalStore.isCollapse"
-          @click="settings.toggleSidebar()"
-        >
-          <MyIcon :icon="EpFold" />
-        </button>
-      </MyTooltip>
+      <!-- 顺序：主题切换 → 工作流中心 → 帮助 → 用量统计 → 回收站 → 设置 → 收起侧栏
+           （工作流/帮助紧跟主题：都是「看一眼」类入口，收起放最外侧）。
+           整组独立成 .wb-logo-tools：组内间距比行间距更紧，7 枚键才放得下。 -->
+      <div class="wb-logo-tools">
+        <MyTooltip :content="globalStore.isDark ? t('nav.switchDark') : t('nav.switchLight')" placement="bottom">
+          <button
+            type="button"
+            class="wb-tool-btn"
+            :aria-label="globalStore.isDark ? t('nav.switchDark') : t('nav.switchLight')"
+            @click="globalStore.isDark = !globalStore.isDark"
+          >
+            <MyIcon :name="globalStore.isDark ? 'Sunny' : 'Moon'" />
+          </button>
+        </MyTooltip>
+        <MyTooltip :content="t('omp.workflowCenterTitle')" placement="bottom">
+          <button
+            type="button"
+            class="wb-tool-btn"
+            :aria-label="t('omp.workflowCenterTitle')"
+            @click="openWorkflowCenter"
+          >
+            <MyIcon name="List" />
+          </button>
+        </MyTooltip>
+        <!-- 帮助 = 快捷键清单：一半条目是全局键，放顶排不依赖会话态 -->
+        <MyPopover placement="bottom-start" trigger="click" :width="330">
+          <button type="button" class="wb-tool-btn" :aria-label="t('omp.shortcuts')">
+            <MyIcon name="Unknown" :label="t('omp.shortcuts')" />
+          </button>
+          <template #content>
+            <div class="shortcut-list">
+              <div v-for="row in shortcutRows" :key="row.keys" class="shortcut-row">
+                <kbd>{{ row.keys }}</kbd>
+                <span>{{ row.label }}</span>
+              </div>
+              <p class="shortcut-hint">{{ t('omp.shortcutsHint') }}</p>
+            </div>
+          </template>
+        </MyPopover>
+        <MyTooltip :content="t('omp.usageTitle')" placement="bottom">
+          <button type="button" class="wb-tool-btn" :aria-label="t('omp.usageTitle')" @click="openUsage">
+            <MyIcon name="DataLine" />
+          </button>
+        </MyTooltip>
+        <MyTooltip :content="t('omp.recycleBin')" placement="bottom">
+          <button type="button" class="wb-tool-btn" :aria-label="t('omp.recycleBin')" @click="recycleVisible = true">
+            <MyIcon name="TrashRecycle" />
+          </button>
+        </MyTooltip>
+        <MyTooltip :content="t('menu.settings')" placement="bottom">
+          <button type="button" class="wb-tool-btn" :aria-label="t('menu.settings')" @click="openSettings">
+            <MyIcon name="Setting" />
+          </button>
+        </MyTooltip>
+        <MyTooltip :content="t('omp.sidebarCollapse')" placement="bottom">
+          <button
+            type="button"
+            class="wb-tool-btn"
+            :aria-label="t('omp.sidebarCollapse')"
+            :aria-expanded="!globalStore.isCollapse"
+            @click="settings.toggleSidebar()"
+          >
+            <MyIcon :icon="EpFold" />
+          </button>
+        </MyTooltip>
+      </div>
     </div>
 
     <div class="wb-actions">
@@ -2701,7 +2753,55 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
   flex: 1;
 }
 
-/* 应用标识：顶排最左端的品牌标记，20px 不超过右侧 26px 工具键，不参与交互 */
+/* 顶排工具组：7 枚键依次排开，组内间距比行间距紧一档（$space-1=4px） */
+.wb-logo-tools {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: $space-1;
+
+  /* 24px 与项目栏的 .project-tool-btn 同高，也是 WCAG 2.2 的触控下限；
+     沿用 26px 时默认 260px 侧栏放不下 7 枚（整排会溢出被外层裁掉） */
+  button {
+    width: 24px;
+    height: 24px;
+  }
+}
+
+/* 帮助弹层：快捷键清单（随入口一起从工作台项目栏搬来） */
+.shortcut-list {
+  display: flex;
+  flex-direction: column;
+  gap: $space-1;
+  font-size: $fs-xs;
+  color: var(--text-secondary);
+}
+
+.shortcut-row {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+
+  kbd {
+    flex-shrink: 0;
+    min-width: 96px;
+    padding: 1px 6px;
+    border: 1px solid var(--border-subtle);
+    border-radius: $radius-sm;
+    background: var(--bg-base);
+    font-family: $font-mono;
+    font-size: $fs-xs;
+    color: var(--text-primary);
+  }
+}
+
+.shortcut-hint {
+  margin: $space-2 0 0;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+}
+
+/* 应用标识：顶排最左端的品牌标记，20px 不超过右侧 24px 工具键，不参与交互 */
 .wb-app-mark {
   flex-shrink: 0;
   width: 20px;
@@ -2714,9 +2814,11 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
 
 /**
  * 顶排在窄侧栏下的收缩。
- * 6 枚 26px 工具键 + 品牌标识 + 内边距的最小内容宽约 260px，而侧栏可拖到 220px：
- * 窄于此就会溢出，并被外层 .workbench-sidebar 的 overflow:hidden 直接裁掉。
- * 窄了先让品牌标识退场（它是三者里唯一纯装饰的），再把间距收到一半。
+ * 品牌标识 + 7 枚 24px 工具键 + 内边距的最小内容宽约 248px：默认 260px 侧栏
+ * （内容盒 259px）刚好放得下，但侧栏可拖到 220px，窄于此就会溢出，并被外层
+ * .workbench-sidebar 的 overflow:hidden 直接裁掉。收缩分两步：先让品牌标识退场
+ * （它是三者里唯一纯装饰的），再把左右内边距收到 8px——去掉标识后整排仍需
+ * 212px，默认内边距 28px 在 220px 下限会差 5px。
  *
  * 阈值是 258px 而非 259px：容器查询比的是**内容盒**宽度，`.wb-sidebar` 宽 260px
  * 时内容盒只有 259px（差 1px 是纵向滚动条占位）——写 259px 会让默认宽度下
@@ -2726,14 +2828,13 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
 @container sidebar (max-width: 258px) {
   .wb-logo {
     gap: $space-1;
+    padding-inline: $space-2;
   }
 
   .wb-app-mark {
     display: none;
   }
 }
-
-/* 快捷键说明已搬到主区项目栏（workbench/index.vue），钉在「新建会话」右侧 */
 
 /* 页脚：版本号（开关于）+ 更新小绿点 + 反馈入口 */
 .wb-footer {

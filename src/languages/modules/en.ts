@@ -3005,6 +3005,7 @@ export default {
     gitNoFiles: 'This commit changed no files',
     gitLoadMore: 'Load more',
     gitActionFailed: 'Action failed: {reason}',
+    gitExitCode: 'Exit code {code}',
     gitBranchSwitched: 'Switched to {name}',
     gitKindModified: 'Modified',
     gitKindAdded: 'Added',

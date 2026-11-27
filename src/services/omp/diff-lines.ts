@@ -29,12 +29,22 @@ export function parseUnifiedDiff(patch: string): DiffLine[] {
   const rows = patch.split('\n')
   // 末尾换行会产生一个空元素，按上下文行处理就会多渲染一行幽灵空行
   if (rows.at(-1) === '') rows.pop()
+  // 文件头只在 hunk 之外成立：hunk 内删除行的正文以 `-- ` 开头时，diff 里
+  // 那一行就是 `--- ...`；新增行正文以 `++ ` 开头时是 `+++ ...`。按文件头
+  // 吃掉它们会让 oldNo/newNo 停止推进，该 hunk 之后的行号全部错位。
+  let inHunk = false
   for (const raw of rows) {
-    if (raw.startsWith('diff --git') || raw.startsWith('index ') || raw.startsWith('--- ') || raw.startsWith('+++ ')) {
+    if (raw.startsWith('diff --git')) {
+      inHunk = false
+      out.push({ kind: 'meta', text: raw, oldNo: null, newNo: null })
+      continue
+    }
+    if (!inHunk && (raw.startsWith('index ') || raw.startsWith('--- ') || raw.startsWith('+++ '))) {
       out.push({ kind: 'meta', text: raw, oldNo: null, newNo: null })
       continue
     }
     if (raw.startsWith('@@')) {
+      inHunk = true
       // @@ -old[,count] +new[,count] @@ 头部给的是**首行行号**，计数从下一行开始推，
       // 所以起点要减一。原来只解析 - 侧、把旧起始行赋给新侧，任何「上方有过插入」
       // 的 hunk 右侧行号都会错位；起点不减一还让两侧行号整体 +1。
