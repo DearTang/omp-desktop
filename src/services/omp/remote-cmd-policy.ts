@@ -106,6 +106,7 @@ const DENY: Record<string, true> = {
   // 桌面内部流程：审批覆盖层 / 内部广播 / Web 端有自己的落盘替身
   'set_approval_overlay': true,
   'set_plan_pending': true,
+  'set_session_mcp_allowed': true,
   'broadcast_quota': true,
   'save_transcript_output': true,
   // 登录捕获流：在桌面端弹出捕获窗口并落凭据，远程触发属凭据获取面
@@ -199,6 +200,7 @@ const WRITE_EXPLICIT: Record<string, true> = {
   'git_commit': true,
   'git_create_branch': true,
   'git_switch_branch': true,
+  'git_checkout_remote_branch': true,
   'git_branch_delete': true,
   'git_pull': true,
   'git_fetch': true,

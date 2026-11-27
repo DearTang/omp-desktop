@@ -47,8 +47,10 @@ const props = withDefaults(
   defineProps<{
     session: OmpSession
     btwOpen?: boolean
+    /** 引擎支持会话级 MCP 热重载（能力面板据此换提示文案） */
+    liveMcpReload?: boolean
   }>(),
-  { btwOpen: false },
+  { btwOpen: false, liveMcpReload: false },
 )
 const emit = defineEmits<{
   'run-slash': [command: string]
@@ -1289,6 +1291,7 @@ watch(
             :messages="messages"
             :session-mcp-allowed="sessionMcpAllowed"
             :mcp-default-set="mcpDefaultSet.defaultSet.value"
+            :live-mcp-reload="props.liveMcpReload"
             @toggle-session-mcp="(name: string, allowed: boolean, unlisted: boolean) => emit('toggle-session-mcp', name, allowed, unlisted)"
           />
         </template>

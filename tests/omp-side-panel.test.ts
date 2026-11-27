@@ -42,7 +42,7 @@ describe('右侧详情窗口', () => {
     const wrapper = mountPanel()
     const tabs = wrapper.findAll('.side-tab')
     expect(tabs).toHaveLength(4)
-    expect(tabs.map((tab) => tab.text())).toEqual(['子智能体目录', '终端输出', '项目文件', 'Git'])
+    expect(tabs.map((tab) => tab.text())).toEqual(['子agent', '终端', '项目', 'Git'])
     expect(wrapper.find('.side-tab.is-active').exists()).toBe(false)
     // 侧问不在这里：它是往会话发消息的写操作，已改为居中对话框
     expect(wrapper.text()).not.toContain('侧问')
@@ -54,7 +54,7 @@ describe('右侧详情窗口', () => {
       props: { projectOnly: true, agents: [], runs: [], detached: [] },
       global: { plugins: [i18n, ElementPlus] },
     })
-    expect(wrapper.findAll('.side-tab').map((tab) => tab.text())).toEqual(['项目文件', 'Git'])
+    expect(wrapper.findAll('.side-tab').map((tab) => tab.text())).toEqual(['项目', 'Git'])
     wrapper.unmount()
   })
 
@@ -93,11 +93,11 @@ describe('右侧详情窗口', () => {
     const wrapper = mountPanel([agent('a1', 'success')], [run('r1', 'success')])
 
     await wrapper.findAll('.side-tab')[0]!.trigger('click')
-    expect(wrapper.find('.side-tab.is-active').text()).toContain('子智能体目录')
+    expect(wrapper.find('.side-tab.is-active').text()).toContain('子agent')
     expect(wrapper.find('.side-group').exists()).toBe(true)
 
     await wrapper.findAll('.side-tab')[1]!.trigger('click')
-    expect(wrapper.find('.side-tab.is-active').text()).toContain('终端输出')
+    expect(wrapper.find('.side-tab.is-active').text()).toContain('终端')
 
     // 再点一次同一枚：收起到「无选中」，宿主据此不渲染本组件
     await wrapper.findAll('.side-tab')[1]!.trigger('click')

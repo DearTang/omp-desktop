@@ -593,6 +593,13 @@ export interface TranscriptState {
   subagents: SubagentView[]
   /** 最近一次下发的消息原文（斜杠命令输出标注来源） */
   lastPrompt: string
+  /**
+   * 内部斜杠命令（桌面端代替用户下发的维护命令，如 `/mcp reload`）。
+   *
+   * 这类命令的 `command_output` 不进转录：消息流里不该出现用户没输入过的命令
+   * 和它的英文回显，结果由宿主的 toast 呈现。下一次 `prompt()` 会重置此标记。
+   */
+  silentCommand: boolean
   lastError: string
   /** 最近一次收到 omp 事件帧的时间戳（空闲自动压缩的活跃判定；0 = 尚无活动） */
   lastFrameAt: number
@@ -679,6 +686,7 @@ export function createTranscriptState(): TranscriptState {
     defaultModelId: '',
     subagents: [],
     lastPrompt: '',
+    silentCommand: false,
     lastError: '',
     lastFrameAt: 0,
     historyTurns: [],
@@ -949,11 +957,18 @@ function contentText(value: unknown): string {
   return ''
 }
 
-/** 工具结果统一取可读文本：优先 content 文本块，非文本结构保留为原始 JSON。 */
+/**
+ * 工具结果统一取可读文本：优先 content 文本块，非文本结构保留为原始 JSON。
+ *
+ * **带 `content` 数组的结果包封不参与 JSON 兜底**：background 命令的
+ * tool_execution_update 文本就是空串，`details` 里却是 shell trace 等引擎内部结构，
+ * stringify 后用户看到几 KB 的 `{"content":[…],"details":{"trace":…}}`（2026-11-27
+ * 实测：缓存里的工具输出整段包封还重复出现两次）。没有文本就返回空串。
+ */
 function toolResultText(value: unknown): string {
   const text = contentText(value)
   if (text) return text
-  if (isRecord(value) && Array.isArray(value.content) && value.content.length === 0) return ''
+  if (isRecord(value) && Array.isArray(value.content)) return ''
   // 纯图片结果不 stringify：整个结构里只有 base64 图片数据，JSON 化后整段进 output，
   // 再经 RPC → Rust → Tauri IPC 到渲染层、常驻 state.messages，并被 save_transcript_output
   // 落一份磁盘文件——而用户要看的是图片本身（已由 toolResultImages 走缩略图通道）。
@@ -2538,13 +2553,17 @@ function applyEngineEventGroup(state: TranscriptState, frame: RawFrame, type: st
       // 内置斜杠命令的本地输出：不起 agent 回合，也没有 message_* 帧，只有这一路文本
       const text = str(frame, 'text', 'content', 'output', 'message')
       const command = slashLineOf(state.lastPrompt)
-      if (text) pushCommand(state, text, command)
+      // 内部维护命令（如 `/mcp reload`）不写进消息流：命令是桌面端代发的，回显也是
+      // 引擎的实现细节，结果由宿主 toast 呈现。
+      if (text && !state.silentCommand) pushCommand(state, text, command)
       // 该路径同样没有任何会清占位的帧（老版本 omp 不发 prompt_result 时的兜底）：
       // 非流式时的本地命令输出一到，就收掉「思考中」
       if (!state.status.streaming) state.status.awaitingResponse = false
       break
     }
     case 'prompt_result': {
+      // 内部命令的静默窗口到此为止：下一帧命令输出恢复记账
+      state.silentCommand = false
       // 本地斜杠命令的终态标记（agentInvoked=false）：整条路径没有 agent/message 帧，
       // 收到它才能把「思考中」占位收起来
       state.status.awaitingResponse = false

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
- * 右侧详情窗口（ZCode 的「子智能体目录」模式）：对话窗口在左，右侧停一个可切换的
- * tab 窗口，子智能体目录 / 终端输出二选一（侧问已改为居中对话框，见 workbench/index.vue）。
+ * 右侧详情窗口（ZCode 的子智能体目录模式）：对话窗口在左，右侧停一个可切换的
+ * tab 窗口，子agent / 终端二选一（侧问已改为居中对话框，见 workbench/index.vue）。
  * 宽度由宿主决定（workbench/index.vue 的 grid 列宽 + 可拖拽分隔条），
  * 本组件不自带宽度——见下方 .side-window 的注释。
  *
@@ -163,23 +163,26 @@ function focusRun(id: string): void {
 
 <template>
   <aside class="side-window" :aria-label="t('omp.sideWindowTitle')">
-    <!-- tab 条：点同一枚再点一次收起（三个 tab 全空即恢复全宽对话） -->
-    <nav class="side-tabs" role="tablist">
-      <button
-        v-for="tab in tabs"
-        :key="tab.key"
-        type="button"
-        role="tab"
-        class="side-tab"
-        :class="{ 'is-active': sessionUi.sideTab === tab.key }"
-        :aria-selected="sessionUi.sideTab === tab.key"
-        @click="selectTab(tab.key)"
-      >
-        <MyIcon :name="tab.icon" />
-        <span>{{ t(tab.labelKey) }}</span>
-        <span v-if="tabCount(tab.key) > 0" class="side-tab-n">{{ tabCount(tab.key) }}</span>
-      </button>
-      <span class="side-flex" />
+    <!-- tab 条：点同一枚再点一次收起（三个 tab 全空即恢复全宽对话）。
+         窄窗（320px 下限）下 4 枚 tab 放不下：tab 区自己横向滚，关闭按钮留在外面常驻，
+         否则整行被挤成两行、角标掉到第二行。 -->
+    <nav class="side-tabs">
+      <div class="side-tabs-scroll" role="tablist">
+        <button
+          v-for="tab in tabs"
+          :key="tab.key"
+          type="button"
+          role="tab"
+          class="side-tab"
+          :class="{ 'is-active': sessionUi.sideTab === tab.key }"
+          :aria-selected="sessionUi.sideTab === tab.key"
+          @click="selectTab(tab.key)"
+        >
+          <MyIcon :name="tab.icon" />
+          <span>{{ t(tab.labelKey) }}</span>
+          <span v-if="tabCount(tab.key) > 0" class="side-tab-n">{{ tabCount(tab.key) }}</span>
+        </button>
+      </div>
       <button type="button" class="side-tab-btn" :title="t('omp.sideWindowClose')" :aria-label="t('omp.sideWindowClose')" @click="closeTab">
         <MyIcon name="Close" />
       </button>
@@ -340,7 +343,7 @@ function focusRun(id: string): void {
   flex-direction: column;
   gap: $space-2;
   min-height: 0;
-  /* 下限 320px：再窄 tab 标题与终端输出都没法看 */
+  /* 下限 320px：再窄 tab 标题与终端输出都没法看（tab 区已允许横向滚动） */
   min-width: 320px;
   padding: $space-2;
   border: 1px solid var(--glass-border);
@@ -363,10 +366,27 @@ function focusRun(id: string): void {
   border-bottom: 1px solid var(--border-subtle);
 }
 
+/* tab 区：窄窗下横向滚动，关闭按钮固定在右侧（不随 tab 一起被挤出可视区） */
+.side-tabs-scroll {
+  display: flex;
+  align-items: center;
+  gap: $space-1;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}
+
 .side-tab {
   display: inline-flex;
   align-items: center;
   gap: 3px;
+  flex: 0 0 auto;
+  white-space: nowrap;
   padding: 2px $space-2;
   border: 1px solid transparent;
   border-radius: $radius-sm;
@@ -396,10 +416,6 @@ function focusRun(id: string): void {
   font-family: $font-mono;
   font-size: 10px;
   font-weight: 600;
-}
-
-.side-flex {
-  flex: 1;
 }
 
 .side-tab-btn {

@@ -68,6 +68,7 @@ import { requestUsageRefresh } from '@/services/omp/usage-refresh'
 import { workflowCenterOpen } from '@/services/omp/workflow-center'
 import { copySession, openInApp, pickFolder } from '@/api/omp/commands'
 import { forgetWorkspaceAliasSource, rekeyWorkspacePath } from '@/services/omp/workspace-aliases'
+import { isWorktreeWorkspace } from '@/services/omp/worktree-owners'
 import { rekeyProjectMemories } from '@/services/omp/session-memories'
 import { logInfo } from '@/services/logger'
 import { useBusinessTypeLabel } from '@/composables/useBusinessTypeLabel'
@@ -171,7 +172,8 @@ const visibleGroups = computed(() => {
       // 项目不因「会话全部归档」从侧栏消失——那是隐性的项目归档，越过了用户的决定；
       // 只有显式归档项目（上面的 isProjectArchived）或会话文件全部消失后才不出现
       .filter((group) => group.tasks.length > 0 || group.allArchived),
-    Object.keys(projectsStore.projects),
+    // 工作树目录不是项目：会话已经归到源项目，历史遗留的登记项也不再补成分组
+    Object.keys(projectsStore.projects).filter((path) => !isWorktreeWorkspace(path)),
     (cwd) => projectsStore.isProjectArchived(cwd),
     (cwd) => ({
       cwd,
@@ -740,7 +742,7 @@ async function revealTaskRow(taskId: string): Promise<void> {
 }
 
 /**
- * 项目文件树入口：请工作台展开副窗口的「项目文件」tab。
+ * 项目文件树入口：请工作台展开副窗口的「项目」tab。
  *
  * 为什么不在这里直接改状态：副窗口的显隐与 tab 存在 `session-ui-state`
  * （按 tabId 隔离，键在会话上），侧栏拿不到那个 tabId；且副窗口只在会话态
@@ -2019,7 +2021,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                   <!-- 会话数独立成框，钉在 + 号前：原来它挤在项目名尾巴上，量级与名字糊成一片 -->
                   <span class="wb-group-count">{{ group.tasks.length }}</span>
                 </span>
-                <!-- 项目文件树：展开副窗口的「项目文件」tab（标签编辑已并入「修改项目」弹窗）。 -->
+                <!-- 项目文件树：展开副窗口的「项目」tab（标签编辑已并入「修改项目」弹窗）。 -->
                 <MyTooltip :content="t('omp.openFileTree')" placement="bottom">
                   <button
                     type="button"
@@ -2718,8 +2720,10 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
   /* 顶排要按「侧栏自身宽度」而不是视口宽度做响应式收缩（见下方 @container） */
   container-type: inline-size;
   container-name: sidebar;
-  /* 玻璃底：背景光晕/桌面背景图透出，毛玻璃层次的前提 */
+  /* 玻璃底：与新建任务输入卡同源（--glass-bg-strong + 同款模糊），
+     只给 token 不加模糊时，壁纸/光晕背景下侧栏是一块平的实色，与输入卡观感不一致 */
   background: var(--glass-bg-strong);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   border-right: 1px solid var(--border-subtle);
 }
 

@@ -52,6 +52,8 @@ const props = defineProps<{
   sessionMcpAllowed?: string[]
   /** 新会话的 MCP 默认加载集（全局启用 − 设置页排除）：用来区分「默认加载」与「本会话临时打开」 */
   mcpDefaultSet?: string[]
+  /** 引擎支持会话级 MCP 热重载：开关不再重开会话，提示文案据此切换 */
+  liveMcpReload?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -369,7 +371,7 @@ const hasExt = computed(() => props.statuses.length > 0 || props.widgets.length 
         <!-- 管控开关：与清单同段。原来是「全部」视图里的独立一节，而「已用」是默认
              视图——用户打开面板想临时关台服务器得先切 tab，关完还要切回去看有没有生效。 -->
         <div v-if="sessionToggleable.length" class="mcp-session-block">
-          <p class="panel-hint">{{ t('omp.capMcpSessionHint') }}</p>
+          <p class="panel-hint">{{ t(props.liveMcpReload ? 'omp.capMcpSessionHintLive' : 'omp.capMcpSessionHint') }}</p>
           <ul class="entry-list">
             <li v-for="entry in sessionToggleable" :key="`session-${entry.name}`" class="entry-item session-row">
               <span class="entry-name" :title="entry.name">{{ entry.name }}</span>

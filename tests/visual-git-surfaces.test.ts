@@ -79,8 +79,9 @@ describe('视觉确认 · 副窗口 git 表面', () => {
   it('四个 tab 都在；项目文件 tab 有分支条 + 树节点 git 标记 + 目录角标', async () => {
     mocks.gitStatus.mockResolvedValue(gitStatusWithChanges())
     mocks.gitBranches.mockResolvedValue([
-      { name: 'feature/visual-check', isCurrent: true, upstream: 'origin/feature/visual-check', commit: 'a'.repeat(40), timestamp: 1 },
-      { name: 'main', isCurrent: false, upstream: null, commit: 'b'.repeat(40), timestamp: 2 },
+      { name: 'feature/visual-check', kind: 'local', isCurrent: true, upstream: 'origin/feature/visual-check', commit: 'a'.repeat(40), timestamp: 1, ahead: 1, behind: 0 },
+      { name: 'main', kind: 'local', isCurrent: false, upstream: null, commit: 'b'.repeat(40), timestamp: 2, ahead: 0, behind: 0 },
+      { name: 'origin/release/1.90', kind: 'remote', isCurrent: false, upstream: null, commit: 'c'.repeat(40), timestamp: 3, ahead: 0, behind: 0 },
     ])
     mocks.listProjectDir.mockImplementation(async (_cwd: string, dir: string) =>
       dir === '' ? [{ name: 'src', path: 'src', isDir: true }] : [{ name: 'a.ts', path: 'src/a.ts', isDir: false }],
@@ -90,7 +91,7 @@ describe('视觉确认 · 副窗口 git 表面', () => {
     await pickTab(wrapper, 2)
 
     const texts = wrapper.findAll('.side-tab').map((t) => t.text())
-    expect(texts).toEqual(['子智能体目录', '终端输出', '项目文件', 'Git'])
+    expect(texts).toEqual(['子agent', '终端', '项目', 'Git'])
 
     // 分支条：分支名 + 领先/落后徽标
     const branch = wrapper.find('.file-tree-branch-btn')
@@ -126,6 +127,20 @@ describe('视觉确认 · 副窗口 git 表面', () => {
     expect(panel?.textContent).toContain('feature/visual-check')
     expect(panel?.textContent).toContain('未暂存')
     expect(panel?.textContent).toContain('未跟踪')
+
+    // 分支页：本地 / 远程分组，远程行带「检出」入口
+    const branchTab = [...document.querySelectorAll<HTMLButtonElement>('.git-tabs button')].find((button) =>
+      (button.textContent ?? '').includes('分支'),
+    )!
+    branchTab.click()
+    await flushPromises()
+    const groups = [...document.querySelectorAll<HTMLElement>('.git-branch-group')]
+    expect(groups.map((group) => group.querySelector('.git-group-label')?.textContent)).toEqual([
+      '本地分支',
+      '远程分支',
+    ])
+    expect(groups[1]?.textContent).toContain('origin/release/1.90')
+    expect(groups[1]?.textContent).toContain('检出')
     wrapper.unmount()
   })
 })

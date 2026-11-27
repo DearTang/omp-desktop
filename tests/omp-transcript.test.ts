@@ -1505,6 +1505,27 @@ describe('工具帧跨消息定位（end/update 无 messageId 时不能丢终态
     expect(tool?.output).toBe('partial')
   })
 
+  it('空白结果包封不落 JSON：background 任务的空文本 update 不带 details.trace 进输出', () => {
+    const state = createTranscriptState()
+    applyFrame(state, frame('agent_start'))
+    applyFrame(state, frame('tool_execution_start', { toolCallId: 'bg-1', toolName: 'bash', args: { command: 'sleep 1' } }))
+    applyFrame(state, frame('tool_execution_update', {
+      toolCallId: 'bg-1',
+      toolName: 'bash',
+      partialResult: { content: [{ type: 'text', text: 'Backgrounded as job bg_1' }] },
+    }))
+    // 实测背景任务后续 update：文本块是空串，details 里带 shell trace
+    applyFrame(state, frame('tool_execution_update', {
+      toolCallId: 'bg-1',
+      toolName: 'bash',
+      partialResult: { content: [{ type: 'text', text: '' }], details: { trace: { rootVpid: 1 } } },
+    }))
+
+    const tool = state.messages.flatMap((message) => message.tools).find((item) => item.id === 'bg-1')
+    expect(tool?.output).toBe('Backgrounded as job bg_1')
+    expect(tool?.output).not.toContain('rootVpid')
+  })
+
   it('帧带 messageId 时仍优先按该消息定位（不改变既有行为）', () => {
     const state = createTranscriptState()
     applyFrame(state, frame('message_start', { messageId: 'c1', message: { role: 'assistant', content: [] } }))

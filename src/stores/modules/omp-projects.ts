@@ -15,6 +15,12 @@ import { pruneSessionMemories, pruneSessionMemoriesForProject } from '@/services
 import { deleteSessions, listSessions } from '@/api/omp/commands'
 import { projectNameOf as folderNameOf } from '@/stores/modules/omp-tasks'
 import { isTaskBusy } from '@/services/omp/session-registry'
+import {
+  rekeyWorktreeOwners,
+  sameWorkspacePath,
+  worktreeOwnerOf,
+  worktreePathsOwnedBy,
+} from '@/services/omp/worktree-owners'
 import { isLabelColor, type LabelColor } from '@/services/omp/sidebar-labels'
 
 export interface ProjectMeta {
@@ -75,6 +81,20 @@ function errorText(cause: unknown, fallback: string): string {
   if (cause instanceof Error && cause.message.trim()) return cause.message
   const text = String(cause ?? '').trim()
   return text || fallback
+}
+
+/**
+ * 会话 cwd 是否归该项目：会话级 worktree 归它的源仓库根。
+ * 归档 / 彻底删除项目必须按这个口径，否则工作树里的会话会留在侧栏成为孤儿。
+ */
+function sessionBelongsToProject(cwd: string, projectPath: string): boolean {
+  return sameWorkspacePath(cwd, projectPath) || sameWorkspacePath(worktreeOwnerOf(cwd), projectPath)
+}
+
+/** 项目连同它的工作树目录一起清记忆（记忆按 cwd 目录记账） */
+function pruneProjectMemories(path: string): void {
+  pruneSessionMemoriesForProject(path)
+  for (const worktree of worktreePathsOwnedBy(path)) pruneSessionMemoriesForProject(worktree)
 }
 
 /** 删除文件并给出可判定结果；调用方只有拿到 ok=true 才能提交回收站状态。 */
@@ -323,6 +343,8 @@ export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
       for (const entry of this.archivedSessions) {
         if (entry.cwd === from) entry.cwd = to
       }
+      // 工作树会话归到源项目：归属账本里的 value 也一起过户
+      rekeyWorktreeOwners(from, to)
     },
 
     /* ---------- 会话显示名 ---------- */
@@ -565,7 +587,7 @@ export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
       const exclude = new Set(excludeIds)
       const sessions = await listSessions(1000, true)
       for (const session of sessions) {
-        if (session.cwd !== path) continue
+        if (!sessionBelongsToProject(session.cwd, path)) continue
         if (exclude.has(session.id)) continue
         this.archiveSession(session)
       }
@@ -642,15 +664,15 @@ export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
       const sessions = await listSessions(1000, true)
       const cutoffSec = meta.archivedAt / 1000
       const files = sessions
-        .filter((session) => session.cwd === path && session.file && session.modified <= cutoffSec)
+        .filter((session) => sessionBelongsToProject(session.cwd, path) && session.file && session.modified <= cutoffSec)
         .map((session) => session.file)
       await removeSessionFilesOrThrow(files)
       // 扫盘与文件删除都成功后才提交回收站状态。
-      this.archivedSessions = this.archivedSessions.filter((entry) => entry.cwd !== path)
+      this.archivedSessions = this.archivedSessions.filter((entry) => !sessionBelongsToProject(entry.cwd, path))
       delete this.projects[path]
       // 项目与它归档时那一批会话都不在了：置顶与标注一并清掉，免得同路径新建项目时继承
       this.clearProjectViewState(path)
-      pruneSessionMemoriesForProject(path)
+      pruneProjectMemories(path)
     },
 
     /** 回收站到期清理：先扫齐全部目标并确认删除，再统一提交会话与项目状态。 */
@@ -668,7 +690,7 @@ export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
           const cutoffSec = (meta.archivedAt ?? 0) / 1000
           files.push(
             ...sessions
-              .filter((session) => session.cwd === meta.path && session.file && session.modified <= cutoffSec)
+              .filter((session) => sessionBelongsToProject(session.cwd, meta.path) && session.file && session.modified <= cutoffSec)
               .map((session) => session.file),
           )
         }
@@ -685,14 +707,16 @@ export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
         }
       }
       if (expiredProjects.length) {
-        const expiredPaths = new Set(expiredProjects.map((meta) => meta.path))
-        this.archivedSessions = this.archivedSessions.filter((entry) => !expiredPaths.has(entry.cwd))
+        const expiredPaths = expiredProjects.map((meta) => meta.path)
+        this.archivedSessions = this.archivedSessions.filter(
+          (entry) => !expiredPaths.some((path) => sessionBelongsToProject(entry.cwd, path)),
+        )
         for (const path of expiredPaths) {
           delete this.projects[path]
           // 与 deleteProjectForever 同口径：项目连同置顶一起清，否则同路径
           // 新建项目会继承一条指向已消失项目的置顶记录
           this.clearProjectViewState(path)
-          pruneSessionMemoriesForProject(path)
+          pruneProjectMemories(path)
         }
       }
     },

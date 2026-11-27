@@ -9,7 +9,10 @@
 import { describe, expect, it, beforeEach, vi } from 'vitest'
 import { OMP_RECOMMENDED_VERSION } from '@/config/ompInstall'
 import {
+  fetchLiveMcpReloadMinVersion,
   fetchRecommendedOmpVersion,
+  isLiveMcpReloadSupported,
+  parseRecommendedPayload,
   parseRecommendedVersion,
   resetRecommendedVersionCacheForTests,
 } from '@/services/omp/recommended-version'
@@ -95,5 +98,54 @@ describe('建议版本获取与兜底', () => {
     } finally {
       tauriRuntime.value = true
     }
+  })
+})
+
+describe('能力门槛（会话级 MCP 热重载）', () => {
+  beforeEach(() => {
+    resetRecommendedVersionCacheForTests()
+    httpGetText.mockReset()
+  })
+
+  it('两个字段各自独立校验：写坏一个不连累另一个', () => {
+    const payload = parseRecommendedPayload(
+      '{"recommendedOmpVersion":"19.2.0","liveMcpReloadMinVersion":" v19.4.0 "}',
+    )
+    expect(payload).toEqual({ recommended: '19.2.0', liveReloadMin: '19.4.0' })
+    // 门槛写坏（两段 / 预发布）只丢门槛，建议版本仍然可用
+    expect(parseRecommendedPayload('{"recommendedOmpVersion":"19.2.0","liveMcpReloadMinVersion":"19.4"}')).toEqual(
+      { recommended: '19.2.0', liveReloadMin: '' },
+    )
+    expect(parseRecommendedPayload('{"recommendedOmpVersion":"19.2.0"}')).toEqual({
+      recommended: '19.2.0',
+      liveReloadMin: '',
+    })
+    expect(parseRecommendedPayload('nope')).toEqual({ recommended: '', liveReloadMin: '' })
+  })
+
+  it('门槛缺席 / 当前版本未知一律不支持（失败方向是多一次重启）', () => {
+    expect(isLiveMcpReloadSupported('19.5.0', '')).toBe(false)
+    expect(isLiveMcpReloadSupported('', '19.4.0')).toBe(false)
+    expect(isLiveMcpReloadSupported('19.3.9', '19.4.0')).toBe(false)
+    expect(isLiveMcpReloadSupported('19.4.0', '19.4.0')).toBe(true)
+    expect(isLiveMcpReloadSupported('19.5.1', '19.4.0')).toBe(true)
+  })
+
+  it('门槛与建议版本共用一次拉取', async () => {
+    httpGetText.mockResolvedValue(
+      '{"recommendedOmpVersion":"19.2.0","liveMcpReloadMinVersion":"19.4.0"}',
+    )
+    await expect(fetchLiveMcpReloadMinVersion(true)).resolves.toBe('19.4.0')
+    await expect(fetchRecommendedOmpVersion()).resolves.toBe('19.2.0')
+    expect(httpGetText).toHaveBeenCalledTimes(1)
+  })
+
+  it('远端删掉门槛 = 能力下线，不沿用旧缓存', async () => {
+    httpGetText.mockResolvedValue(
+      '{"recommendedOmpVersion":"19.2.0","liveMcpReloadMinVersion":"19.4.0"}',
+    )
+    await expect(fetchLiveMcpReloadMinVersion(true)).resolves.toBe('19.4.0')
+    httpGetText.mockResolvedValue('{"recommendedOmpVersion":"19.2.0"}')
+    await expect(fetchLiveMcpReloadMinVersion(true)).resolves.toBe('')
   })
 })

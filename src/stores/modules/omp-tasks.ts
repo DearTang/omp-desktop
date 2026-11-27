@@ -6,6 +6,8 @@ import { i18n } from '@/languages'
 import { listSessions } from '@/api/omp/commands'
 import type { SessionMeta } from '@/api/omp/types'
 import { useOmpSettingsStore } from './omp-settings'
+import { useOmpProjectsStore } from './omp-projects'
+import { normalizeOwnerPath, resolveWorktreeOwners, sameWorkspacePath, worktreeOwnerOf } from '@/services/omp/worktree-owners'
 
 /**
  * 子智能体会话的标题前缀（**与 Rust `sessions::SUBAGENT_SESSION_PREFIX` 同值**）。
@@ -51,11 +53,20 @@ export const useOmpTasksStore = defineStore('ompdesktop-tasks', {
     /** 按 cwd 分组（新→旧），组内按 modified 倒序 */
     groupedTasks(state): Array<{ project: string; cwd: string; tasks: TaskItem[] }> {
       const settings = useOmpSettingsStore()
+      // 已登记项目的原始形态：worktree 归属路径来自 git（正斜杠）或选择框（反斜杠），
+      // 同一目录可能两种写法，分组键对齐到登记表里的那一份，免得侧栏多出一个空分组
+      const registered = new Map<string, string>()
+      for (const path of Object.keys(useOmpProjectsStore().projects)) {
+        registered.set(normalizeOwnerPath(path), path)
+      }
       const groups = new Map<string, TaskItem[]>()
       const order: string[] = []
       const sorted = [...state.tasks].sort((a, b) => b.modified - a.modified)
       for (const task of sorted) {
-        const key = task.cwd || '/'
+        // 会话级 worktree 归到源项目：隔离目录不是新项目，只是这条会话的工作目录
+        const owner = worktreeOwnerOf(task.cwd)
+        const home = owner ? registered.get(normalizeOwnerPath(owner)) || owner : ''
+        const key = home || task.cwd || '/'
         if (!groups.has(key)) {
           groups.set(key, [])
           order.push(key)
@@ -64,8 +75,8 @@ export const useOmpTasksStore = defineStore('ompdesktop-tasks', {
       }
       // 当前工作区置顶
       order.sort((a, b) => {
-        const aActive = a === settings.activeWorkspace ? -1 : 0
-        const bActive = b === settings.activeWorkspace ? -1 : 0
+        const aActive = sameWorkspacePath(a, settings.activeWorkspace) ? -1 : 0
+        const bActive = sameWorkspacePath(b, settings.activeWorkspace) ? -1 : 0
         return aActive - bActive
       })
       return order.map((cwd) => ({
@@ -122,6 +133,9 @@ export const useOmpTasksStore = defineStore('ompdesktop-tasks', {
         this.refreshing = true
         const sessions = await listSessions(300, true)
         this.setTasks(sessions)
+        // 工作树会话归到源项目：历史会话 / omp CLI 建的 worktree 没有登记过归属，
+        // 这里按需反查（只在形态像 ~/.omp/wt 的路径上跑，结果写回后 getter 自动归并）
+        void resolveWorktreeOwners(this.tasks.map((task) => task.cwd))
         this.error = ''
         this.retryable = false
         this.loadedAt = Date.now()

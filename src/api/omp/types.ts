@@ -1911,14 +1911,21 @@ export interface GitStatus {
   changes: GitFileChange[]
 }
 
-/** 本地分支（Rust git_branches） */
+/** 分支（Rust git_branches）：本地与远程共用一种结构，kind 区分 */
 export interface GitBranchEntry {
+  /** 本地分支为短名（`main`），远程分支为 `remote/short`（`origin/main`） */
   name: string
+  /** 旧桌面端不返回该字段：缺省按本地分支处理 */
+  kind?: 'local' | 'remote'
   isCurrent: boolean
   upstream: string | null
   commit: string | null
   /** committer 时间（epoch 秒） */
   timestamp: number | null
+  /** 领先上游的提交数；远程分支 / 旧桌面端恒 0 */
+  ahead?: number
+  /** 落后上游的提交数；远程分支 / 旧桌面端恒 0 */
+  behind?: number
 }
 
 /** 一个工作树（Rust git_worktree_list） */

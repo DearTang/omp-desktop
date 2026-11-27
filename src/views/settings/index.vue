@@ -595,6 +595,16 @@ const localeOptions = [
   { label: 'English', value: 'en' },
 ]
 
+/** 默认主题色相（青绿 180°，与 globalStore 初值一致，「复位」回到这里） */
+const ACCENT_HUE_DEFAULT = 180
+
+/**
+ * 色相轨道渐变：与 oklch 色相环一致（0° 红 → 120° 绿 → 240° 蓝 → 360° 红）。
+ * 滑杆本体的轨道画不出每个位置的颜色，常驻一条参考带，用户不必猜「210° 是什么颜色」。
+ */
+const HUE_TRACK_GRADIENT =
+  'linear-gradient(to right, oklch(0.72 0.15 0), oklch(0.72 0.15 60), oklch(0.72 0.15 120), oklch(0.72 0.15 180), oklch(0.72 0.15 240), oklch(0.72 0.15 300), oklch(0.72 0.15 360))'
+
 /** 主题色预设（oklch 色相；180 青绿为默认） */
 const accentPresets = [
   { hue: 180, key: 'settings.accentTeal' },
@@ -1289,6 +1299,36 @@ function backToWorkbench() {
               </button>
             </div>
           </div>
+          <!-- 色相滑杆：0-360° 连续取色，与上方色块共用一个字段——点色块滑杆
+               自动落位；拖滑杆时只有落在预设值上色块才高亮。渐变参考带独占
+               第二行（flex-basis: 100%），用户不必试错某个度数是什么颜色。 -->
+          <div class="field-row">
+            <span class="field-label">{{ t('settings.labelAccentHue') }}</span>
+            <div class="field-control">
+              <MySlider
+                v-model="globalStore.accentHue"
+                :min="0"
+                :max="360"
+                :step="5"
+                unit="°"
+                :aria-label="t('settings.labelAccentHue')"
+                class="slider-control"
+              />
+              <button
+                type="button"
+                class="block-link"
+                @click="globalStore.accentHue = ACCENT_HUE_DEFAULT"
+              >
+                {{ t('settings.accentHueReset') }}
+              </button>
+              <div
+                class="accent-hue-track"
+                :style="{ background: HUE_TRACK_GRADIENT }"
+                aria-hidden="true"
+              />
+            </div>
+          </div>
+          <p class="block-hint">{{ t('settings.accentHueHint') }}</p>
           <!-- 助手正文字体风格：mweb-themes 资产库，只作用于正文段。
                按界面明暗**硬分**选项（深色壳只列深色主题、浅色壳只列浅色主题），
                切明暗时清单跟着变；持久化里不属于本组的值按「跟随界面」呈现，
@@ -1904,6 +1944,16 @@ function backToWorkbench() {
   justify-content: center;
   font-size: 13px;
   color: var(--accent-fg);
+}
+
+/* 色相渐变参考带：独占控件列第二行（渐变本身由模板内联写入，这里只管
+   布局与尺寸）。6px 高与滑杆轨道同档，3px 圆角即半高。 */
+.accent-hue-track {
+  flex-basis: 100%;
+  height: 6px;
+  margin-top: $space-1;
+  border-radius: 3px;
+  opacity: 0.75;
 }
 
 /* 背景图预览缩略图（与 URL 输入 / 选图按钮同行） */

@@ -31,6 +31,10 @@
   `src/config/ompInstall.ts` 的 `OMP_RECOMMENDED_VERSION` 内置默认值）。
   界面在 `AboutUpdateSection.vue`：当前 omp 低于建议版本时顶部显示黄底提示条。
 - 自进化链路（会话扫描 → 候选 → 人工确认 → 写 `AGENTS.evolved.md`）：`docs/agent-evolution.md`。
+- **Git 读取纪律**：随桌面端安装到 `~/.omp/agent/skills/git-read-discipline/`
+  （缺失才写、不覆盖用户修改）。取状态先 `git status --porcelain=v2 --branch`，
+  看改动先 `--stat` 再按文件，未跟踪文件用
+  `git diff --no-index -- /dev/null <path>`（退出码 1 是正常差异）。
 - **开发前设计质疑闸门 / 设计红线单一权威**：`docs/12-design-review.md`
   （命中触发清单必须先停下问，不得直接实现）。
 - **远程端（手机/浏览器）跑的是桌面的同一份 `src/`**——改桌面端等于同时改远程端，
