@@ -10,7 +10,7 @@ import { useRoute, useRouter } from 'vue-router'
 // 与「发出去」的语义对不上，这里直接引用 EP 原形状（与侧栏 EpFold 同一做法）。
 import { Promotion as EpPromotion } from '@element-plus/icons-vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, MyDialog, MyDropdown, MyIcon, MyPopover, MySelect, MyToggle, MyTooltip, confirmDialog, confirmDialogAction, notify, toast, isImeKeyEvent } from '@/components/MyUI'
+import { MyButton, MyDialog, MyDropdown, MyIcon, MySelect, MyToggle, MyTooltip, confirmDialog, confirmDialogAction, notify, toast, isImeKeyEvent } from '@/components/MyUI'
 import type { MyDropdownItem, SelectOption } from '@/components/MyUI'
 import ComposerTextarea from './components/ComposerTextarea.vue'
 import { openInApp, pickFolder, gitWorktreeCreate, listContextFiles, setPlanPending, setMcpSessionOverride } from '@/api/omp/commands'
@@ -117,6 +117,7 @@ import { composerStateKey, discardComposerState, useComposerExtras } from './com
 import { discardSessionUi, useSessionUi } from './components/session-ui-state'
 import { FILE_TREE_OPEN_EVENT } from '@/services/omp/file-tree'
 import { GIT_PANEL_OPEN_EVENT } from '@/services/omp/git-workspace'
+import { workflowCenterOpen } from '@/services/omp/workflow-center'
 import { buildPlanFeedback, writePlanNotes, type PlanAnnotationDraft } from '@/services/omp/plan-annotations'
 import { discardTempPrompts } from './components/temp-prompts'
 import { useOmpQueueStore } from '@/stores/modules/omp-queue'
@@ -687,20 +688,6 @@ const welcomeModelChoices = computed<OmpModelInfo[]>(() =>
   ),
 )
 
-/** 欢迎态图片悬停大图：MyPopover v0.16 非受控模式，无需逐项维护 visible */
-
-/** 快捷键说明：会话级与全局键混列——它们都属于这个应用，顶栏一处列全 */
-const shortcutRows = computed(() => [
-  { keys: 'Enter', label: t('omp.shortcutSend') },
-  { keys: 'Shift + Enter', label: t('omp.shortcutNewline') },
-  { keys: 'Ctrl + Enter', label: t('omp.shortcutInterrupt') },
-  { keys: 'Ctrl + V', label: t('omp.shortcutPasteImage') },
-  { keys: '/', label: t('omp.shortcutSlash') },
-  { keys: '@', label: t('omp.shortcutAtMention') },
-  { keys: 'Ctrl + K', label: t('omp.shortcutSearch') },
-  { keys: 'Ctrl + N', label: t('omp.shortcutNewTask') },
-])
-
 /** 欢迎态模型选择：默认取设置的默认模型；显式选择后立即成为新会话默认 */
 const welcomeModelValue = computed({
   get: () => settings.resolvedModel || '',
@@ -931,8 +918,8 @@ const statsOpen = ref(false)
  * 工作流 / Git 面板开关保持全局：它们是项目级面板（同一工作区内容一致，
  * 切换会话不该重置）。会话级面板（侧问/子智能体/记忆/历史/上下文/任务面板）
  * 一律走 sessionUi，见 session-ui-state。
+ * 工作流开关本身放在 `services/omp/workflow-center`：入口在全局侧栏顶排。
  */
-const workflowOpen = ref(false)
 /** Git tab 打开时要定位的文件（工具卡路径按钮写入；空 = 不定位） */
 const gitPreselectPath = ref('')
 
@@ -3109,18 +3096,6 @@ onBeforeUnmount(() => {
         </button>
       </MyTooltip>
 
-      <MyTooltip :content="t('omp.workflowCenterTitle')" placement="bottom">
-        <button
-          type="button"
-          class="project-tool-btn"
-          :class="{ active: workflowOpen }"
-          :disabled="!currentProjectPath"
-          @click="workflowOpen = true"
-        >
-          <MyIcon name="List" />
-        </button>
-      </MyTooltip>
-
       <!-- 底部终端面板开关：按钮常驻（它的职责是开关面板），PTY 活着时叠一个运行态点 -->
       <MyTooltip
         :content="terminalStore.runningCount > 0 ? t('omp.terminalRunning') : t('omp.terminal')"
@@ -3154,27 +3129,6 @@ onBeforeUnmount(() => {
       >
         <MyIcon name="DataLine" />
       </button>
-
-      <!-- 快捷键：钉在统计按钮右侧、窗口键左侧。一半条目是全局键（Ctrl+K / Ctrl+N），
-           放在这里既不像原先那样藏在会话底栏要开完会话才够得着，也不占用侧栏顶排的工具位。 -->
-      <MyPopover placement="bottom-end" trigger="click" :width="330">
-        <button
-          type="button"
-          class="project-tool-btn"
-          :aria-label="t('omp.shortcuts')"
-        >
-          <MyIcon name="Unknown" :label="t('omp.shortcuts')" />
-        </button>
-        <template #content>
-          <div class="shortcut-list">
-            <div v-for="row in shortcutRows" :key="row.keys" class="shortcut-row">
-              <kbd>{{ row.keys }}</kbd>
-              <span>{{ row.label }}</span>
-            </div>
-            <p class="shortcut-hint">{{ t('omp.shortcutsHint') }}</p>
-          </div>
-        </template>
-      </MyPopover>
     </div>
 
     <div
@@ -3184,7 +3138,7 @@ onBeforeUnmount(() => {
         'side-open': sideWindowOpen,
       }"
     >
-      <WorkflowPanel v-model="workflowOpen" :workspace="currentProjectPath" />
+      <WorkflowPanel v-model="workflowCenterOpen" :workspace="currentProjectPath" />
 
     <!-- 会话态：头部已并入消息流状态条（会话名称交互 + 详情面板），不再单独占一行 -->
     <template v-if="activeTask && activeSession">
@@ -4065,39 +4019,6 @@ onBeforeUnmount(() => {
 .project-tool-arrow {
   font-size: 10px;
   color: var(--text-disabled);
-}
-
-/* ---------- 快捷键说明 ---------- */
-.shortcut-list {
-  display: flex;
-  flex-direction: column;
-  gap: $space-1;
-  font-size: $fs-xs;
-  color: var(--text-secondary);
-}
-
-.shortcut-row {
-  display: flex;
-  align-items: center;
-  gap: $space-2;
-
-  kbd {
-    flex-shrink: 0;
-    min-width: 96px;
-    padding: 1px 6px;
-    border: 1px solid var(--border-subtle);
-    border-radius: $radius-sm;
-    background: var(--bg-base);
-    font-family: $font-mono;
-    font-size: 10px;
-    color: var(--text-primary);
-  }
-}
-
-.shortcut-hint {
-  margin: $space-2 0 0;
-  font-size: 10px;
-  color: var(--text-tertiary);
 }
 
 /* 终端运行态：PTY 活着时按钮转主色 + 右下角呼吸点。

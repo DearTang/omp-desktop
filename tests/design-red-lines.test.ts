@@ -79,7 +79,7 @@ const LEGACY: Record<string, number> = {
   'src/views/workbench/components/TranscriptPane.vue': 5,
   'src/views/workbench/components/TranscriptRawOutput.vue': 6,
   'src/views/workbench/components/WorkflowGraphEditor.vue': 4,
-  'src/views/workbench/index.vue': 6,
+  'src/views/workbench/index.vue': 4,
 }
 
 function walkSource(dir: string, out: string[] = []): string[] {
