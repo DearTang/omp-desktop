@@ -4107,10 +4107,10 @@ onBeforeUnmount(() => {
   border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
   min-height: var(--chrome-top-height);
-  /* 与左侧栏、新建任务输入卡同一块玻璃底：此前用更透的 --glass-bg，
-     顶排与侧栏/输入卡并排时是三种灰度 */
-  background: var(--glass-bg-strong);
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  /* 与左侧菜单、设置菜单同一块轻纱玻璃（--glass-bg、不叠模糊）：
+     壁纸/光晕原样透出，整条顶排与侧栏观感一致；
+     此前用 --glass-bg-strong + 模糊，与透出的侧栏并排是两种灰度 */
+  background: var(--glass-bg);
 
   /* el-dropdown 为 inline-flex：不放开收缩约束，长项目名会把「+」挤出可视区 */
   > :deep(.el-dropdown) {
@@ -4200,7 +4200,7 @@ onBeforeUnmount(() => {
 
 .project-branch-icon {
   flex-shrink: 0;
-  font-size: 11px;
+  font-size: $fs-xs;
   opacity: 0.7;
 }
 
@@ -4216,7 +4216,7 @@ onBeforeUnmount(() => {
   border-radius: 2px;
   background: var(--bg-surface);
   color: var(--accent);
-  font-size: 10px;
+  font-size: $fs-xs;
 }
 
 .project-flex {

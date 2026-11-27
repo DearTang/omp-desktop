@@ -2668,10 +2668,10 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
   /* 顶排要按「侧栏自身宽度」而不是视口宽度做响应式收缩（见下方 @container） */
   container-type: inline-size;
   container-name: sidebar;
-  /* 玻璃底：与新建任务输入卡同源（--glass-bg-strong + 同款模糊），
-     只给 token 不加模糊时，壁纸/光晕背景下侧栏是一块平的实色，与输入卡观感不一致 */
-  background: var(--glass-bg-strong);
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  /* 玻璃底：与设置中心左侧分组菜单同源（--glass-bg、不叠 backdrop 模糊），
+     壁纸/光晕原样透出。此前用 --glass-bg-strong + 24px 模糊，
+     同一张壁纸下侧栏是糊掉的实底，穿透感明显弱于设置菜单 */
+  background: var(--glass-bg);
   border-right: 1px solid var(--border-subtle);
 }
 
