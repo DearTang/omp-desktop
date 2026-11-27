@@ -81,10 +81,22 @@ describe('rekeyProject（项目 store 过户）', () => {
     store.rekeyProject(OLD, NEW)
 
     expect(store.projects[NEW]?.name).toBe('演示项目')
+    // 回收站与到期清理都拿 meta.path 当键回查 projects：它必须跟着过户，
+    // 否则改过地址的项目归档后既不能恢复也不能彻底删除。
+    expect(store.projects[NEW]?.path).toBe(NEW)
     expect(store.projects[OLD]).toBeUndefined()
     expect(store.projectOrder).toEqual([NEW])
     expect(store.isGroupCollapsed(NEW)).toBe(true)
     expect(store.isGroupCollapsed(OLD)).toBe(false)
+    expect(store.archivedSessions[0]?.cwd).toBe(NEW)
+  })
+
+  it('归档会话的 cwd 按同一路径口径匹配（尾斜杠不挡过户）', () => {
+    const store = useOmpProjectsStore()
+    store.archiveSession({ id: 's1', title: '旧会话', cwd: `${OLD}/`, file: 'x.jsonl' })
+
+    store.rekeyProject(OLD, NEW)
+
     expect(store.archivedSessions[0]?.cwd).toBe(NEW)
   })
 

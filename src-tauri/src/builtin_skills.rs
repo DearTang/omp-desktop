@@ -9,6 +9,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use crate::capabilities;
 use crate::file_storage::atomic_write;
@@ -19,6 +20,16 @@ const SKILL_NAME: &str = "git-read-discipline";
 
 /// 技能正文：编译期嵌入，不依赖安装包资源。
 const SKILL_BODY: &str = include_str!("../resources/skills/git-read-discipline/SKILL.md");
+
+/// 落盘用的正文：把 checkout 换行归一成 LF。
+///
+/// Windows 上 core.autocrlf 默认开，`include_str!` 会带 `\r\n`；技能文件的
+/// frontmatter 与测试都按 LF 断言，不同机器不该写出不同字节。
+static SKILL_BODY_LF: LazyLock<String> = LazyLock::new(|| SKILL_BODY.replace("\r\n", "\n"));
+
+fn skill_body() -> &'static str {
+    &SKILL_BODY_LF
+}
 
 /// 安装结果：日志与单测都要能区分「本次写入」和「已存在跳过」。
 #[derive(Debug, PartialEq, Eq)]
@@ -37,7 +48,7 @@ pub(crate) fn ensure_skill(agent_dir: &Path) -> Result<EnsureOutcome, String> {
         return Ok(EnsureOutcome::Exists);
     }
     fs::create_dir_all(&dir).map_err(|error| format!("创建技能目录失败：{error}"))?;
-    atomic_write(&path, SKILL_BODY.as_bytes())?;
+    atomic_write(&path, skill_body().as_bytes())?;
     Ok(EnsureOutcome::Created)
 }
 
@@ -98,7 +109,7 @@ mod tests {
     /// 描述必须在预览预算内，才能原样进入系统提示的技能列表。
     #[test]
     fn description_fits_prompt_preview() {
-        let description = SKILL_BODY
+        let description = skill_body()
             .lines()
             .find_map(|line| line.strip_prefix("description: "))
             .expect("frontmatter 缺 description");

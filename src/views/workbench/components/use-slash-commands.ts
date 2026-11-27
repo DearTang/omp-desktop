@@ -65,6 +65,7 @@ export function useSlashCommands(
   draft: Ref<string>,
   commands: Ref<OmpSlashCommand[]>,
   cursor?: Ref<number | null>,
+  composing?: Ref<boolean>,
 ) {
   /**
    * 光标位置（已钳制到草稿长度）：所有语境判定都以它为右边界。
@@ -174,6 +175,13 @@ export function useSlashCommands(
     },
   )
 
+  /** 行首顿号纠正成斜杠（中文输入法把 `/` 打成「、」的高频误触）。 */
+  function fixLeadingDunhao(text: string): boolean {
+    if (!text.startsWith('、')) return false
+    draft.value = `/${text.slice(1)}`
+    return true
+  }
+
   /**
    * 中文输入法下首字符「、」是「/」的高频误触：立即纠正，让补全照常唤起（仅首字符，不影响正文里的顿号）。
    *
@@ -184,16 +192,31 @@ export function useSlashCommands(
    *
    * 只认「行首刚敲下一个字符」（previous 就是插入前的草稿，长度只差 1）：粘贴、
    * 快照恢复、优化回填都是程序写稿，它们的首字符可能本来就是顿号，光标不能挪。
+   *
+   * **输入法组合期间必须跳过**：textarea 的 v-model 在组合中会持续更新，此时程序
+   * 改值会被输入法随后的组合提交覆盖，草稿里留下「/、」两条（用户可见的鬼影）。
+   * 组合结束后由下面的 composing 监听补一次纠正。
    */
   watch(
     draft,
     (text, previous) => {
-      if (!text.startsWith('、')) return
-      draft.value = `/${text.slice(1)}`
+      if (composing?.value) return
+      if (!fixLeadingDunhao(text)) return
       if (text.slice(1) === previous) caretAfterAccept.value = 1
     },
     { flush: 'sync', immediate: true },
   )
+
+  if (composing) {
+    watch(composing, (active) => {
+      if (active) return
+      // 组合结束：浏览器会把组合文本写回 textarea，并可能补一次 input（由上面的
+      // watch 处理）。排到微任务里再纠正一次，覆盖「不补 input」的实现差异。
+      void Promise.resolve().then(() => {
+        if (fixLeadingDunhao(draft.value)) caretAfterAccept.value = 1
+      })
+    })
+  }
 
   function move(step: number): void {
     const total = activeCount()

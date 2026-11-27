@@ -194,12 +194,16 @@ fn read_op_credits(body: &Value) -> Option<OpCredits> {
 /// 拉 MiniMax Code 账户积分池。
 ///
 /// **只认 OAuth**：这套接口挂 `agent.minimax.cn`，控制台 `_token` Cookie 实测 401；
-/// 凭据按供应商档案取，两个账号各看各的。未登录 / 网络失败一律 None——
+/// 凭据按供应商档案取，两个账号各看各的。积分池本身取不到一律 None——
 /// 免费积分是附加信息，不能把主余额（订阅额度）一起拖垮。
 /// 返回 `(是否已登录 MiniMax Code, 积分池)`：两个信息前端都要用。
 async fn fetch_op_credits(provider_id: &str) -> (bool, Option<OpCredits>) {
-    let Ok(auth) = crate::minimax_code_auth::resolve(provider_id).await else {
-        return (false, None);
+    let auth = match crate::minimax_code_auth::resolve(provider_id).await {
+        Ok(auth) => auth,
+        // 只有「凭据失效」才算未登录。账号服务连不上时凭据可能仍然有效，
+        // 标成未登录会把用户引向「重新登录」这条同样必然失败的路径。
+        Err(error) if error.needs_login() => return (false, None),
+        Err(_) => return (true, None),
     };
     let origin = if auth.region.as_str() == "cn" {
         CODE_ORIGIN_CN

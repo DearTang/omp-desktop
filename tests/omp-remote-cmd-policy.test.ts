@@ -69,6 +69,16 @@ describe('远程命令分级', () => {
     expect(classifyRemoteCmd('read_models_config')).toBe('write')
   })
 
+  it('回显明文凭据的读取命令归 write：配额源密码、代理密码（view 档不给看）', () => {
+    // quota_sources_get 返回解密后的 account_password 与 extra_vars 里的 token；
+    // proxy_settings_get 返回 ProxySettings.password。
+    for (const cmd of ['quota_sources_get', 'proxy_settings_get']) {
+      expect(classifyRemoteCmd(cmd), cmd).toBe('write')
+      expect(remoteCmdAllowed(cmd, true).ok, cmd).toBe(false)
+      expect(remoteCmdAllowed(cmd, false).ok, cmd).toBe(true)
+    }
+  })
+
   it('未知命令默认 write，不默认放行', () => {
     expect(classifyRemoteCmd('some_future_command')).toBe('write')
   })

@@ -311,6 +311,10 @@ export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
       if (!from || !to || from === to) return
       const meta = this.projects[from]
       if (meta) {
+        // 键与 meta.path 必须同时过户：回收站、到期清理都拿 meta.path 当键
+        // 回查 this.projects（见 archivedProjectList 的消费方），只改键会让
+        // 这些查询落到「项目不存在」，归档项目既不能恢复也不能彻底删除。
+        meta.path = to
         delete this.projects[from]
         this.projects[to] = meta
       }
@@ -341,7 +345,7 @@ export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
         this.collapsedGroups = next
       }
       for (const entry of this.archivedSessions) {
-        if (entry.cwd === from) entry.cwd = to
+        if (sameWorkspacePath(entry.cwd, from)) entry.cwd = to
       }
       // 工作树会话归到源项目：归属账本里的 value 也一起过户
       rekeyWorktreeOwners(from, to)

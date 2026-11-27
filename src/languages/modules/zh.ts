@@ -2983,6 +2983,7 @@ export default {
     gitNoFiles: '这个提交没有改动任何文件',
     gitLoadMore: '加载更多',
     gitActionFailed: '动作失败：{reason}',
+    gitExitCode: '退出码 {code}',
     gitBranchSwitched: '已切换到 {name}',
     gitKindModified: '已修改',
     gitKindAdded: '已新增',

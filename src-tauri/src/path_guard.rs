@@ -7,6 +7,7 @@
 // 复用 `skill_security.rs` 内嵌扫描规则的现成写法（include_str! + atomic_write）。
 use std::fs;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use tauri::Manager;
 
@@ -14,6 +15,19 @@ use crate::file_storage::atomic_write;
 
 /// 扩展脚本源码：与前端护栏测试共用同一份，纯逻辑导出便于单测。
 const EXTENSION_SOURCE: &str = include_str!("ompdesktop_path_guard.js");
+
+/// 落盘用的源码：把 checkout 换行归一成 LF。
+///
+/// `include_str!` 的字节取决于检出配置：Windows 上 core.autocrlf 默认开，
+/// 仓库没有 .gitattributes，同一份源码在不同机器上会是 CRLF。写盘内容与
+/// 「内容一致就跳过」的比较都必须用归一化后的文本，否则每次启动都重写，
+/// 且扩展脚本的字节序列随机器漂移。
+static EXTENSION_SOURCE_LF: LazyLock<String> =
+    LazyLock::new(|| EXTENSION_SOURCE.replace("\r\n", "\n"));
+
+fn extension_source() -> &'static str {
+    &EXTENSION_SOURCE_LF
+}
 
 /// 扩展读取的允许列表环境变量（JSON 字符串数组）
 pub const GUARD_ENV_KEY: &str = "OMP_DESKTOP_GUARD_PATHS";
@@ -44,10 +58,10 @@ pub fn ensure_extension(app: &tauri::AppHandle) -> Result<PathBuf, String> {
         .to_path_buf();
     fs::create_dir_all(&dir).map_err(|err| format!("创建扩展脚本目录失败：{err}"))?;
     // 内容一致就不写，省掉每次启动的一次写盘
-    if fs::read_to_string(&path).map(|old| old == EXTENSION_SOURCE).unwrap_or(false) {
+    if fs::read_to_string(&path).map(|old| old == extension_source()).unwrap_or(false) {
         return Ok(path);
     }
-    atomic_write(&path, EXTENSION_SOURCE.as_bytes())
+    atomic_write(&path, extension_source().as_bytes())
         .map_err(|err| format!("写入路径护栏扩展失败：{err}"))?;
     Ok(path)
 }
@@ -92,10 +106,10 @@ mod tests {
 
     #[test]
     fn 内嵌脚本是合法的扩展入口() {
-        assert!(EXTENSION_SOURCE.contains("export default function pathGuardExtension"));
-        assert!(EXTENSION_SOURCE.contains("OMP_DESKTOP_GUARD_PATHS"));
-        // 单行约束同注入文本：命令行参数不接受换行
-        assert!(!EXTENSION_SOURCE.contains("\r\n"));
+        assert!(extension_source().contains("export default function pathGuardExtension"));
+        assert!(extension_source().contains("OMP_DESKTOP_GUARD_PATHS"));
+        // CRLF 的检出不该漏进写盘内容（见 extension_source 的注释）
+        assert!(!extension_source().contains("\r\n"));
     }
 
     #[test]

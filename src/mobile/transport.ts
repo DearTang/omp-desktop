@@ -391,6 +391,8 @@ export class RemoteTransport {
     }
 
     socket.onmessage = (event) => {
+      // 已被 movedTo / disconnect 换掉的旧连接：丢弃它的帧，别注入新会话
+      if (this.socket !== socket) return
       let frame: PhoneInbound
       try {
         frame = JSON.parse(String(event.data)) as PhoneInbound
@@ -405,6 +407,12 @@ export class RemoteTransport {
     }
 
     socket.onclose = (event) => {
+      // 旧连接的收尾不能作用到新连接：movedTo 先 close 再 open，而 close 事件
+      // 异步排队，跑到这里时 this.socket 往往已是新句柄——清空它会丢掉新连接的
+      // 发送能力，并再排一次重连（同一房间两个 WebSocket，帧双份投递）。
+      // 只拦「已被替换」：disconnect() 刻意把 this.socket 置空并靠这条 onclose
+      // 通知界面进入已关闭态，null 时不能拦。
+      if (this.socket !== null && this.socket !== socket) return
       this.clearHeartbeat()
       this.socket = null
       if (this.closedByUser) {

@@ -19,6 +19,16 @@ describe('unified diff 解析', () => {
     // '+B' 是新文件第 2 行、旧文件没有行号
     expect([lines[5]!.oldNo, lines[5]!.newNo]).toEqual([null, 2])
   })
+
+  it('hunk 内容行以 -- / ++ 开头时仍按内容行解析，不当成文件头', () => {
+    // 删除行正文 `-- 旧注释` 在 diff 里写作 `--- 旧注释`；新增行正文
+    // `++ 新注释` 写作 `+++ 新注释`。按文件头吃掉它们会让行号停止推进。
+    const patch = `--- a/x.sql\n+++ b/x.sql\n@@ -1,1 +1,1 @@\n--- 旧注释\n+++ 新注释\n`
+    const lines = parseUnifiedDiff(patch)
+    expect(lines.map((line) => line.kind)).toEqual(['meta', 'meta', 'hunk', 'del', 'add'])
+    expect([lines[3]!.oldNo, lines[3]!.newNo]).toEqual([1, null])
+    expect([lines[4]!.oldNo, lines[4]!.newNo]).toEqual([null, 1])
+  })
 })
 
 describe('源码视图的行内标记', () => {

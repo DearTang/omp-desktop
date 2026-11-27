@@ -91,7 +91,7 @@ async function remove(entry: GitWorktreeEntry): Promise<void> {
   try {
     const result = await gitWorktreeRemove(props.workspace, entry.path)
     if (!result.ok) {
-      toast(t('omp.gitActionFailed', { reason: result.output || `退出码 ${result.exitCode ?? '未知'}` }), {
+      toast(t('omp.gitActionFailed', { reason: result.output || t('omp.gitExitCode', { code: result.exitCode ?? '?' }) }), {
         type: 'error',
       })
       return

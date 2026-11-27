@@ -794,6 +794,12 @@ function onMoreChoose(key: string, value: string): void {
   if (key === 'thinking') thinkingValue.value = value
 }
 
+/**
+ * 输入法组合态：textarea 的 composition 事件维护。
+ * slash 的「行首顿号纠正」在组合期改写草稿会被 IME 提交覆盖，留下「/、」。
+ */
+const composing = ref(false)
+
 const {
   matches: slashMatches,
   matchCount: slashMatchCount,
@@ -803,7 +809,7 @@ const {
   accept: acceptSlash,
   handleKeydown: handleSlashKeydown,
   caretAfterAccept,
-} = useSlashCommands(draft, commands, cursorPos)
+} = useSlashCommands(draft, commands, cursorPos, composing)
 
 /**
  * 补全回填后把光标放回 token 之后：v-model 回写是异步的，必须等下一帧。
@@ -1855,6 +1861,8 @@ defineExpose({
         @input="syncCursor"
         @click="syncCursor"
         @select="syncCursor"
+        @compositionstart="composing = true"
+        @compositionend="composing = false"
         @paste="onPaste"
       />
     </div>
