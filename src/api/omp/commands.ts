@@ -1265,14 +1265,45 @@ export function evolutionEnable(id: string, cwd?: string): Promise<OmpContextFil
 
 /* ---------- 仓库 git（状态 / 暂存 / 提交 / 分支 / 拉取 / 历史） ---------- */
 
+/**
+ * 只读 git 查询的在途去重：工作台里 Git 面板、文件树、新建任务分支选择器会
+ * 在相近时刻各拉一次同一仓库的数据，共享同一次桌面端调用即可。
+ *
+ * 只共享**尚未返回**的请求，不做时间缓存：写操作后的刷新必须拿到新结果，
+ * 缓存命中会退化成旧状态。失败也随请求一起结束，下一次调用正常重试。
+ */
+const inflightGitReads = new Map<string, Promise<unknown>>()
+
+/**
+ * fresh=true 用于写操作后的强制刷新：跳过并**替换**在途的旧请求。
+ * 否则写前发出的轮询尚未返回时，写后的刷新会共享那份旧结果。
+ */
+function dedupeGitRead<T>(key: string, run: () => Promise<T>, fresh = false): Promise<T> {
+  const existing = inflightGitReads.get(key)
+  if (existing && !fresh) return existing as Promise<T>
+  const pending = run().finally(() => {
+    if (inflightGitReads.get(key) === pending) inflightGitReads.delete(key)
+  })
+  inflightGitReads.set(key, pending)
+  return pending
+}
+
 /** 读工作区 git 快照。不在仓库内或没装 git 都走 isRepository/gitAvailable 空态，不抛错 */
-export function gitStatus(cwd?: string): Promise<GitStatus> {
-  return invokeCommand<GitStatus>('git_status', { cwd: cwd || null })
+export function gitStatus(cwd?: string, fresh = false): Promise<GitStatus> {
+  return dedupeGitRead(
+    `status:${cwd ?? ''}`,
+    () => invokeCommand<GitStatus>('git_status', { cwd: cwd || null }),
+    fresh,
+  )
 }
 
 /** 分支列表（当前分支置顶，其余按最近提交时间倒序）；includeRemote 时附带 origin/xxx */
-export function gitBranches(cwd?: string, includeRemote = false): Promise<GitBranchEntry[]> {
-  return invokeCommand<GitBranchEntry[]>('git_branches', { cwd: cwd || null, includeRemote })
+export function gitBranches(cwd?: string, includeRemote = false, fresh = false): Promise<GitBranchEntry[]> {
+  return dedupeGitRead(
+    `branches:${cwd ?? ''}:${includeRemote}`,
+    () => invokeCommand<GitBranchEntry[]>('git_branches', { cwd: cwd || null, includeRemote }),
+    fresh,
+  )
 }
 
 /** 提交历史分页：skip 为已加载条数 */
@@ -1336,9 +1367,13 @@ export function gitFetch(cwd?: string): Promise<GitCommandOutput> {
   return invokeCommand<GitCommandOutput>('git_fetch', { cwd: cwd || null })
 }
 
-/** 列出仓库的全部工作树（含主检出） */
-export function gitWorktreeList(cwd?: string): Promise<GitWorktreeEntry[]> {
-  return invokeCommand<GitWorktreeEntry[]>('git_worktree_list', { cwd: cwd || null })
+/** 列出仓库的全部工作树（含主检出）。fresh 同 gitStatus：写操作后的刷新必须拿新结果 */
+export function gitWorktreeList(cwd?: string, fresh = false): Promise<GitWorktreeEntry[]> {
+  return dedupeGitRead(
+    `worktrees:${cwd ?? ''}`,
+    () => invokeCommand<GitWorktreeEntry[]>('git_worktree_list', { cwd: cwd || null }),
+    fresh,
+  )
 }
 
 /**
@@ -1388,6 +1423,26 @@ export function gitWorktreeCreate(
 /** 删除 worktree（路径必须在 ~/.omp/wt 内，Rust 侧强校验） */
 export function gitWorktreeRemove(cwd: string | undefined, path: string): Promise<GitCommandOutput> {
   return invokeCommand<GitCommandOutput>('git_worktree_remove', { cwd: cwd || null, path })
+}
+
+/** 合并 / 变基 / 冲突续作的动作；continue 与 abort 由 Rust 依据仓库标记决定走 merge 还是 rebase */
+export type GitOperationAction = 'merge' | 'rebase' | 'continue' | 'abort'
+
+/**
+ * 合并 / 变基 / 冲突续作。
+ * merge 把 branch 并入当前分支，rebase 把当前分支重放到 branch 上；
+ * branch 仅前两种动作需要，且必须是本地分支。
+ */
+export function gitOperation(
+  cwd: string | undefined,
+  action: GitOperationAction,
+  branch?: string,
+): Promise<GitCommandOutput> {
+  return invokeCommand<GitCommandOutput>('git_operation', {
+    cwd: cwd || null,
+    action,
+    branch: branch || null,
+  })
 }
 
 /** 丢弃改动：untracked=false 还原已跟踪文件到 HEAD，untracked=true 直接删文件 */

@@ -15,7 +15,6 @@ import { closeFloatPanel, floatPanelPinned, floatPanelReposition, hideFloatPanel
 import { isTauriRuntime, listenChannel, emitChannelRequest } from '@/api/omp/bridge'
 import { MyTooltip, toast } from '@/components/MyUI'
 import { useLocale } from '@/composables/useLocale'
-import { useMinimaxOauth } from '@/composables/useMinimaxOauth'
 import type { MinimaxCreditStatus, MinimaxResetCard, MinimaxResetStatus, QuotaBroadcast, QuotaMetric, QuotaSnapshot, ResetStatus } from '@/api/omp/types'
 import { metricLabel, metricPercent, metricValueText, snapshotTitle, sortMetrics, usageTone, canResetWindow, QUOTA_RESET_MIN_PERCENT } from '@/utils/quota'
 import type { QuotaDisplayMode } from '@/utils/quota'
@@ -572,37 +571,6 @@ const creditPoolDesc = computed(() => {
 })
 
 /**
- * 免费积分（签到奖励）走 MiniMax Code 的 OAuth 通道，与控制台登录是两套凭据。
- * 面板直接给设备码登录入口：成功后按当前供应商重取积分，不用用户自己去模型管理里找。
- * 站点跟随供应商的接口域名（国内 minimaxi / 国际 minimax.io），与 Rust 侧取数网关同区。
- */
-const codeOauth = useMinimaxOauth(
-  () => {
-    const profile = current.value?.accountProfile ?? ''
-    if (profile) void loadCreditStatus(profile)
-    toast(t('omp.creditPoolLoginDone'), { type: 'success' })
-  },
-  (reason) => {
-    toast(
-      reason === 'timeout'
-        ? t('omp.creditPoolLoginTimeout')
-        : t('omp.creditPoolLoginFailed', { reason }),
-      { type: 'warning' },
-    )
-  },
-  () => current.value?.accountProfile ?? '',
-)
-
-/** 模板只认顶层 ref；codeOauth 是普通对象，其属性需在脚本里解包 */
-const codeLoginBusy = computed(() => codeOauth.busy.value)
-const codeLoginCode = computed(() => codeOauth.userCode.value)
-
-function startCodeLogin(): void {
-  const site = (current.value?.baseUrl ?? '').includes('minimax.io') ? 'en' : 'cn'
-  void codeOauth.start(site)
-}
-
-/**
  * 主配额列表里已经有积分档（Rust 合成的 credits 档）：余额已在上面那行显示，
  * 这里不再重复。反之（Key 通道）才由本区块补上余额。
  */
@@ -1036,16 +1004,9 @@ function toneOf(metric: QuotaMetric): string {
               <p v-if="!creditInMainList" class="fp-credit-desc">{{ t('omp.creditSources') }}</p>
             </template>
 
-            <!-- 未登录 MiniMax Code：免费积分（签到奖励）看不到，就地给设备码登录入口 -->
-            <div v-if="credit && !credit.codeAuthed" class="fp-credit-pool-login">
-              <span class="fp-credit-pool-hint">{{ t('omp.creditPoolLoginHint') }}</span>
-              <button type="button" class="fp-credit-login" :disabled="codeLoginBusy" @click="startCodeLogin">
-                {{ codeLoginBusy ? t('omp.creditPoolLoginRunning') : t('omp.creditPoolLogin') }}
-              </button>
-              <p v-if="codeLoginCode" class="fp-credit-pool-code">
-                {{ t('omp.creditPoolLoginCode', { code: codeLoginCode }) }}
-              </p>
-            </div>
+            <!-- 未登录 MiniMax Code 时不展示登录入口：免费积分（签到奖励）的凭证
+                 属于 MiniMax Code 通道配置，登录只留在设置 → 模型里做一次，
+                 面板不再要求「控制台 + MiniMax Code」两次登录。 -->
 
             <div class="fp-credit-toggle">
               <span class="fp-credit-toggle-label">{{ t('omp.creditFallback') }}</span>

@@ -1187,6 +1187,47 @@ describe('omp transcript 归并', () => {
     expect(sum).toBe(2000)
   })
 
+  it('omp 19.x 的 MCP 命令清单（反引号名）也算已挂载', () => {
+    // 实测 omp 19.2.1 --mode rpc：`## MCP Tool Routes` 与 `xd://` 前缀都取消了，MCP 工具
+    // 变成 `## MCP Tool Commands` / `## More commands` 下的命令清单项（名字包反引号）。
+    // 只扫 xd:// 时 mcpMounted 恒为空，能力面板会对着 4 台正常连着的服务器报
+    // 「一个工具都没挂上」。
+    const state = createTranscriptState()
+    applySnapshot(state, {
+      contextUsage: { tokens: 3000, contextWindow: 100000, percent: 3 },
+      systemPrompt: [
+        [
+          '## Tool Inventory',
+          '- read',
+          '',
+          '## MCP Tool Commands',
+          '',
+          'Run each as a command with the bash tool.',
+          '- "click" → `mcp__chrome_devtools_click` — Clicks on the provided element',
+          '- "search" → `mcp__obsidian_search_vault` — Search filenames',
+          '',
+          'Additional mounted MCP tools omitted: prompt bounded. Further tools are mounted under their `mcp__<server>__<tool>` command names.',
+          '',
+          '## More commands (help on demand)',
+          '- `ast_edit` — AST-aware edits',
+          '- `mcp__myshell_ssh_exec` — Run a shell command',
+        ].join('\n'),
+      ],
+      dumpTools: [{ name: 'read', description: '读取文件', parameters: { type: 'object' } }],
+    })
+
+    // 占位符 `mcp__<server>__<tool>` 不能被当成一台服务器
+    expect(state.status.mcpMounted.map((entry) => entry.name)).toEqual([
+      'mcp__chrome_devtools_click',
+      'mcp__obsidian_search_vault',
+      'mcp__myshell_ssh_exec',
+    ])
+    // 这些字符已计入 systemPrompt 分类，MCP 分类仍记 0，六类之和不变
+    expect(state.status.contextBreakdown.mcpTools).toBe(0)
+    const sum = Object.values(state.status.contextBreakdown).reduce((total, value) => total + value, 0)
+    expect(sum).toBe(3000)
+  })
+
   it('按配置原名把工具归到正确的服务器（清洗后的名字可能含下划线）', () => {
     const groups = groupMcpTools(
       [

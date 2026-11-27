@@ -5,6 +5,7 @@ import {
   MyButton,
   MyCheckbox,
   MyDialog,
+  MyDropdown,
   MyIcon,
   MyInput,
   MyResultState,
@@ -12,6 +13,7 @@ import {
   confirmDialog,
   toast,
 } from '@/components/MyUI'
+import type { MyDropdownItem } from '@/components/MyUI'
 import {
   gitBranchChanges,
   gitBranchDelete,
@@ -24,6 +26,7 @@ import {
   gitFetch,
   gitInit,
   gitLog,
+  gitOperation,
   gitPull,
   gitPush,
   gitStage,
@@ -79,6 +82,8 @@ const initializing = ref(false)
 const busyPath = ref('')
 const branchFilter = ref('')
 const deletingBranch = ref('')
+/** 合并 / 变基 / 续作进行中：菜单与顶部按钮共用，避免并发操作 */
+const operating = ref(false)
 
 const expanded = ref<string[]>([])
 const diffs = ref<Record<string, GitDiffResult | null>>({})
@@ -195,7 +200,10 @@ async function refresh(invalidateDiffs = false): Promise<void> {
   loading.value = true
   error.value = ''
   try {
-    const next = await gitStatus(props.workspace)
+    // 写操作后的刷新必须绕过在途去重，否则可能共享写前发出的旧请求
+    const next = invalidateDiffs
+      ? await gitStatus(props.workspace, true)
+      : await gitStatus(props.workspace)
     if (current !== generation) return
     status.value = next
     // 工作区变了，已展开的 diff 全部作废；只有写操作才需要，轮询刷新不该打断阅读
@@ -218,7 +226,10 @@ async function loadTab(force = false): Promise<void> {
   if (tab.value === 'branches' && (force || !branches.value.length)) {
     const current = generation
     try {
-      const next = await gitBranches(props.workspace, true)
+      // force = 写后 / 切 tab 的强制刷新：同上，不能吃在途旧结果
+      const next = force
+        ? await gitBranches(props.workspace, true, true)
+        : await gitBranches(props.workspace, true)
       // 迟到的旧工作区响应必须丢弃：面板开着切工作区时，旧仓库的分支列表
       // 覆盖新面板（refresh/loadHistory 已有同款守卫，这里漏了）
       if (current !== generation) return
@@ -283,7 +294,7 @@ async function mutate(run: () => Promise<GitCommandOutput>): Promise<boolean> {
     notifyGitChanged()
     if (tab.value === 'branches') {
       const current = generation
-      const next = await gitBranches(props.workspace, true)
+      const next = await gitBranches(props.workspace, true, true)
       if (current === generation) branches.value = next
     }
     if (tab.value === 'history') await loadHistory(true)
@@ -638,11 +649,148 @@ async function createBranch(): Promise<void> {
     branchDialogOpen.value = false
     branchName.value = ''
     await refresh(true)
-    branches.value = await gitBranches(props.workspace, true)
+    branches.value = await gitBranches(props.workspace, true, true)
   } catch (cause) {
     fail(cause)
   } finally {
     branchCreating.value = false
+  }
+}
+
+/**
+ * 分支行「更多」菜单：合并 / 变基都是把**别的分支**作用到当前分支上，
+ * 与 VSCode 的分支菜单同语义。删除也收进来——面板窄，行内再放一个
+ * 删除按钮会把分支名和落后读数挤到换行。
+ */
+function branchOperationItems(branch: GitBranchEntry): MyDropdownItem[] {
+  const current = status.value?.branch ?? ''
+  const blocked = operating.value || !!status.value?.operation || !!status.value?.detached
+  return [
+    {
+      command: 'rebase',
+      label: t('omp.gitBranchRebaseOnto', { current, branch: branch.name }),
+      disabled: blocked,
+    },
+    {
+      command: 'merge',
+      label: t('omp.gitBranchMergeInto', { branch: branch.name, current }),
+      disabled: blocked,
+    },
+    {
+      command: 'delete',
+      label: t('omp.gitBranchDelete'),
+      disabled: operating.value || deletingBranch.value === branch.name,
+      danger: true,
+      divided: true,
+    },
+  ]
+}
+
+/** 合并 / 变基 / 续作后统一重拉：状态、分支、历史与分支对比都可能变 */
+async function refreshAfterOperation(): Promise<void> {
+  await refresh(true)
+  notifyGitChanged()
+  if (tab.value === 'branches') await loadTab(true)
+  if (tab.value === 'history') await loadHistory(true)
+  if (tab.value === 'changes') await loadBranchChanges()
+}
+
+/**
+ * 冲突时 git 退出码非 0，但仓库已经进入 merge/rebase 状态——这不是普通失败。
+ * 给一句可执行的提示，后续由顶部横幅的「继续 / 中止」接住。
+ */
+function reportOperationFailure(result: GitCommandOutput, operation?: string): void {
+  if (operation === 'merge' || operation === 'rebase') {
+    toast(t('omp.gitOperationConflict', { name: operation }), { type: 'warning' })
+    return
+  }
+  toast(
+    t('omp.gitActionFailed', {
+      reason: result.output || t('omp.gitExitCode', { code: result.exitCode ?? '?' }),
+    }),
+    { type: 'error' },
+  )
+}
+
+async function runBranchOperation(action: 'merge' | 'rebase', branch: GitBranchEntry): Promise<void> {
+  if (operating.value || branch.isCurrent) return
+  operating.value = true
+  busyPath.value = branch.name
+  try {
+    const result = await gitOperation(props.workspace, action, branch.name)
+    await refreshAfterOperation()
+    if (result.ok) {
+      toast(
+        action === 'merge'
+          ? t('omp.gitMergeSuccess', { branch: branch.name })
+          : t('omp.gitRebaseSuccess', { branch: branch.name }),
+      )
+      return
+    }
+    reportOperationFailure(result, status.value?.operation ?? undefined)
+  } catch (cause) {
+    fail(cause)
+  } finally {
+    operating.value = false
+    busyPath.value = ''
+  }
+}
+
+async function onBranchOperationCommand(item: MyDropdownItem, branch: GitBranchEntry): Promise<void> {
+  if (item.command === 'delete') {
+    await deleteBranch(branch)
+    return
+  }
+  if (item.command === 'merge' || item.command === 'rebase') {
+    await runBranchOperation(item.command, branch)
+  }
+}
+
+async function continueOperation(): Promise<void> {
+  const operation = status.value?.operation
+  if (operating.value || (operation !== 'merge' && operation !== 'rebase')) return
+  operating.value = true
+  try {
+    const result = await gitOperation(props.workspace, 'continue')
+    await refreshAfterOperation()
+    if (!result.ok) {
+      // 仍有未解决冲突：仓库仍是 merge/rebase，提示继续处理
+      reportOperationFailure(result, status.value?.operation ?? operation)
+      return
+    }
+    toast(t('omp.gitOperationContinued', { name: operation }))
+  } catch (cause) {
+    fail(cause)
+  } finally {
+    operating.value = false
+  }
+}
+
+async function abortOperation(): Promise<void> {
+  const operation = status.value?.operation
+  if (operating.value || (operation !== 'merge' && operation !== 'rebase')) return
+  const confirmed = await confirmDialog({
+    title: t('omp.gitOperationAbortTitle', { name: operation }),
+    message: t('omp.gitOperationAbortConfirm', { name: operation }),
+    type: 'error',
+    confirmButtonText: t('omp.gitOperationAbort'),
+    cancelButtonText: t('common.cancel'),
+  })
+  if (!confirmed) return
+  operating.value = true
+  try {
+    const result = await gitOperation(props.workspace, 'abort')
+    await refreshAfterOperation()
+    if (!result.ok) {
+      // 中止失败要看 git 原文（例如索引锁），别用冲突提示盖掉
+      reportOperationFailure(result)
+      return
+    }
+    toast(t('omp.gitOperationAborted', { name: operation }))
+  } catch (cause) {
+    fail(cause)
+  } finally {
+    operating.value = false
   }
 }
 
@@ -875,7 +1023,16 @@ watch(
 
       <p v-if="status?.operation" class="git-operation">
         <MyIcon name="Warning" />
-        <span>{{ t('omp.gitSwitchBlocked', { name: status.operation }) }}</span>
+        <span>{{ t('omp.gitOperationInProgress', { name: status.operation }) }}</span>
+        <span class="git-flex" />
+        <template v-if="status.operation === 'merge' || status.operation === 'rebase'">
+          <MyButton size="small" variant="secondary" :loading="operating" @click="continueOperation">
+            {{ t('omp.gitOperationContinue') }}
+          </MyButton>
+          <MyButton size="small" variant="ghost-danger" :disabled="operating" @click="abortOperation">
+            {{ t('omp.gitOperationAbort') }}
+          </MyButton>
+        </template>
       </p>
 
       <div v-if="!workspace" class="git-state">{{ t('omp.gitNeedWorkspace') }}</div>
@@ -1111,17 +1268,23 @@ watch(
                     {{ formatRelativeTime(branch.timestamp * 1000) }}
                   </span>
                 </button>
-                <MyButton
+                <MyDropdown
                   v-if="!branch.isCurrent"
-                  size="small"
-                  variant="ghost-danger"
-                  :loading="deletingBranch === branch.name"
-                  :disabled="!!deletingBranch"
-                  :title="t('omp.gitBranchDeleteTitle')"
-                  @click="deleteBranch(branch)"
+                  :items="branchOperationItems(branch)"
+                  trigger="click"
+                  placement="bottom-end"
+                  :disabled="operating || !!deletingBranch"
+                  @command="(item: MyDropdownItem) => onBranchOperationCommand(item, branch)"
                 >
-                  {{ t('omp.gitBranchDelete') }}
-                </MyButton>
+                  <MyButton
+                    size="small"
+                    variant="ghost"
+                    :loading="deletingBranch === branch.name"
+                    :title="t('omp.gitBranchOperations')"
+                  >
+                    <MyIcon name="More" />
+                  </MyButton>
+                </MyDropdown>
               </div>
             </section>
 

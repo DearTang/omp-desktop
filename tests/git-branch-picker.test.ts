@@ -15,6 +15,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { i18n } from '@/languages'
 import GitBranchPicker from '@/views/workbench/components/GitBranchPicker.vue'
 import { resolveNewSessionBranch } from '@/views/workbench/components/session-branch'
+import { WORKTREE_CHANGED_EVENT } from '@/services/omp/git-workspace'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 
 setupMyUII18n(i18n)
@@ -144,12 +145,39 @@ describe('GitBranchPicker 默认值', () => {
     })
   })
 
-  it('非仓库不拉分支列表，选择置空', async () => {
+  it('非仓库不展示分支列表，选择置空', async () => {
     mocks.gitStatus.mockResolvedValue(repoStatus({ isRepository: false }))
     const wrapper = mountPicker({ name: 'master', isNew: false, isCurrent: true })
     await flushPromises()
-    expect(mocks.gitBranches).not.toHaveBeenCalled()
+    // 三个只读查询并发发出以省一次往返；非仓库时分支结果直接丢弃，不进入界面
     expect(wrapper.emitted('update:modelValue')?.[0]?.[0]).toBeNull()
+  })
+
+  it('worktree 被移除后重算占用：释放的分支恢复为默认选择', async () => {
+    const store = useOmpProjectsStore()
+    store.setProjectBranch('F:/demo', 'master')
+    mocks.gitWorktreeList.mockResolvedValue([
+      { path: 'F:/demo', branch: 'feature/current', isMain: true, managed: false },
+      { path: 'C:/Users/x/.omp/wt/master-1', branch: 'master', isMain: false, managed: true },
+    ])
+    const wrapper = mountPicker()
+    await flushPromises()
+    expect(wrapper.emitted('update:modelValue')?.at(-1)?.[0]).toEqual({
+      name: 'main',
+      isNew: false,
+      isCurrent: false,
+    })
+
+    mocks.gitWorktreeList.mockResolvedValue([
+      { path: 'F:/demo', branch: 'feature/current', isMain: true, managed: false },
+    ])
+    window.dispatchEvent(new Event(WORKTREE_CHANGED_EVENT))
+    await flushPromises()
+    expect(wrapper.emitted('update:modelValue')?.at(-1)?.[0]).toEqual({
+      name: 'master',
+      isNew: false,
+      isCurrent: false,
+    })
   })
 
   it('创建新分支：以 isNew 选择，且不写回「上次选择」', async () => {

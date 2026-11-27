@@ -111,7 +111,7 @@ function credit(remaining: number, fallbackEnabled = false, extra: Record<string
     remainingCredits: remaining,
     fallbackEnabled,
     accountLabel: 'test@example.com',
-    // 默认按「已登录 MiniMax Code」：未登录的入口另有用例专门覆盖
+    // 默认按「已登录 MiniMax Code」；未登录时的降级另有用例覆盖
     codeAuthed: true,
     ...extra,
   }
@@ -228,17 +228,11 @@ describe('悬浮面板 · MiniMax 积分', () => {
     expect(wrapper.find('.fp-credit-value').text()).toBe((8531).toLocaleString())
   })
 
-  it('未登录 MiniMax Code：积分区给登录入口', async () => {
+  it('未登录 MiniMax Code：不出现第二次登录入口（面板只做一次控制台登录）', async () => {
     const wrapper = await mountPanel(broadcast, { value: credit(900, true, { codeAuthed: false }) })
 
-    expect(wrapper.find('.fp-credit-pool-login').exists()).toBe(true)
-    expect(wrapper.find('.fp-credit-pool-hint').text()).toContain('签到')
-  })
-
-  it('已登录但没有免费积分池：不显示登录入口（不是没登录）', async () => {
-    const wrapper = await mountPanel(broadcast, { value: credit(900, true, { codeAuthed: true }) })
-
-    expect(wrapper.find('.fp-credit-pool-login').exists()).toBe(false)
+    // 免费积分的 OAuth 登录只在设置 → 模型里做；面板不再摆出第二个登录按钮
+    expect(wrapper.find('.fp-credit-login').exists()).toBe(false)
   })
 })
 

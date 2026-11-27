@@ -26,6 +26,7 @@ const mocks = vi.hoisted(() => ({
   gitBranchChanges: vi.fn(),
   gitCommitFiles: vi.fn(),
   ompCommitGenerate: vi.fn(),
+  gitOperation: vi.fn(),
   confirmDialog: vi.fn(),
 }))
 
@@ -95,6 +96,7 @@ beforeEach(() => {
     'gitPull',
     'gitPush',
     'gitDiscard',
+    'gitOperation',
   ] as const) {
     mocks[name].mockResolvedValue(ok)
   }
@@ -284,6 +286,53 @@ describe('GitPanel', () => {
 
     expect(mocks.gitSwitchBranch).not.toHaveBeenCalled()
     expect(document.body.textContent).toContain('merge 进行中')
+  })
+
+  it('分支菜单把目标分支合并到当前分支，完成后重新读取状态', async () => {
+    mocks.gitBranches.mockResolvedValue([
+      { name: 'main', kind: 'local', isCurrent: true, upstream: 'origin/main', commit: 'aaa', timestamp: 1_790_493_573, ahead: 0, behind: 0 },
+      { name: 'feature/x', kind: 'local', isCurrent: false, upstream: null, commit: 'bbb', timestamp: 1_790_400_000, ahead: 0, behind: 0 },
+    ])
+    mountPanel()
+    await flushPromises()
+    document.querySelectorAll<HTMLButtonElement>('.git-tabs button')[1]!.click()
+    await flushPromises()
+    mocks.gitStatus.mockClear()
+
+    const more = [...document.querySelectorAll<HTMLButtonElement>('.git-list-item button')].find(
+      (button) => button.title === '分支操作',
+    )!
+    more.click()
+    await flushPromises()
+
+    const mergeItem = [...document.querySelectorAll<HTMLElement>('.my-dropdown__item')].find((item) =>
+      (item.textContent ?? '').includes("将 'feature/x' 合并到 'main' 中"),
+    )!
+    mergeItem.click()
+    await flushPromises()
+
+    expect(mocks.gitOperation).toHaveBeenCalledWith('F:/demo', 'merge', 'feature/x')
+    expect(mocks.gitStatus).toHaveBeenCalled()
+  })
+
+  it('merge 进行中提供继续与中止入口', async () => {
+    mocks.gitStatus.mockResolvedValue(status({ operation: 'merge' }))
+    mountPanel()
+    await flushPromises()
+
+    const operationButtons = () =>
+      [...document.querySelectorAll<HTMLButtonElement>('.git-operation button')]
+    expect(operationButtons().map((button) => button.textContent?.trim())).toEqual(['继续', '中止'])
+
+    operationButtons().find((button) => button.textContent?.includes('继续'))!.click()
+    await flushPromises()
+    expect(mocks.gitOperation).toHaveBeenCalledWith('F:/demo', 'continue')
+
+    mocks.confirmDialog.mockResolvedValue(true)
+    operationButtons().find((button) => button.textContent?.includes('中止'))!.click()
+    await flushPromises()
+    expect(mocks.confirmDialog).toHaveBeenCalledTimes(1)
+    expect(mocks.gitOperation).toHaveBeenCalledWith('F:/demo', 'abort')
   })
 
   it('git 报错原样透出，不替换成笼统失败文案', async () => {
@@ -482,7 +531,7 @@ describe('GitPanel', () => {
     await wrapper.setProps({ workspace: 'F:/other' })
     await flushPromises()
 
-    expect(mocks.gitStatus).toHaveBeenCalledWith('F:/other')
+    expect(mocks.gitStatus).toHaveBeenCalledWith('F:/other', true)
   })
 
   it('展开文件时按区段懒加载 diff，再次展开命中缓存', async () => {
@@ -921,13 +970,19 @@ describe('GitPanel AI 生成提交信息', () => {
     await flushPromises()
     mocks.gitBranches.mockClear()
 
-    const deleteButton = [...document.querySelectorAll<HTMLButtonElement>('.git-list-item button')].find((button) =>
-      (button.textContent ?? '').includes('删除'),
+    const moreButton = [...document.querySelectorAll<HTMLButtonElement>('.git-list-item button')].find(
+      (button) => button.title === '分支操作',
     )!
-    deleteButton.click()
+    moreButton.click()
+    await flushPromises()
+
+    const deleteItem = [...document.querySelectorAll<HTMLElement>('.my-dropdown__item')].find(
+      (item) => item.textContent?.trim() === '删除',
+    )!
+    deleteItem.click()
     await flushPromises()
 
     expect(mocks.gitBranchDelete).toHaveBeenCalledWith('F:/demo', 'feature/x', false)
-    expect(mocks.gitBranches).toHaveBeenCalledWith('F:/demo', true)
+    expect(mocks.gitBranches).toHaveBeenCalledWith('F:/demo', true, true)
   })
 })

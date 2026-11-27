@@ -23,6 +23,7 @@ const mocks = vi.hoisted(() => ({
   gitWorktreeList: vi.fn(),
   gitWorktreeRemove: vi.fn(),
   confirmDialog: vi.fn(),
+  allSessions: vi.fn(),
 }))
 
 vi.mock('@/api/omp/commands', async (importOriginal) => {
@@ -33,6 +34,10 @@ vi.mock('@/api/omp/commands', async (importOriginal) => {
     gitWorktreeRemove: mocks.gitWorktreeRemove,
   }
 })
+
+vi.mock('@/services/omp/session-registry', () => ({
+  allSessions: mocks.allSessions,
+}))
 
 vi.mock('@/components/MyUI', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/components/MyUI')>()
@@ -89,6 +94,7 @@ beforeEach(() => {
   mocks.gitWorktreeList.mockResolvedValue(entries)
   mocks.gitWorktreeRemove.mockResolvedValue({ ok: true, output: '', exitCode: 0 })
   mocks.confirmDialog.mockResolvedValue(true)
+  mocks.allSessions.mockReturnValue([])
 })
 
 describe('WorktreeListDialog', () => {
@@ -111,6 +117,10 @@ describe('WorktreeListDialog', () => {
   })
 
   it('移除走二次确认并重新加载列表', async () => {
+    // 删除后的重载返回不含该工作树的列表：真实 git 不会再列出它
+    mocks.gitWorktreeList
+      .mockResolvedValueOnce(entries)
+      .mockResolvedValue([entries[0], entries[2]])
     mountDialog()
     await flushPromises()
     mocks.gitWorktreeList.mockClear()
@@ -123,7 +133,28 @@ describe('WorktreeListDialog', () => {
 
     expect(mocks.confirmDialog).toHaveBeenCalledTimes(1)
     expect(mocks.gitWorktreeRemove).toHaveBeenCalledWith('F:/demo', 'C:/Users/x/.omp/wt/feat-x-01')
-    expect(mocks.gitWorktreeList).toHaveBeenCalledWith('F:/demo')
+    expect(mocks.gitWorktreeList).toHaveBeenCalledWith('F:/demo', true)
+    expect(document.body.textContent).not.toContain('feat/x')
+  })
+
+  it('工作树里还有运行中的会话时，确认文案提示先关闭会话', async () => {
+    mocks.allSessions.mockReturnValue([
+      {
+        isDisposed: false,
+        cwd: 'C:/Users/x/.omp/wt/feat-x-01',
+        state: { status: { exited: false, exitCode: null } },
+      },
+    ])
+    mountDialog()
+    await flushPromises()
+
+    const removeButton = [...document.querySelectorAll<HTMLButtonElement>('.wt-row button')].find((button) =>
+      (button.textContent ?? '').includes('移除'),
+    )!
+    removeButton.click()
+    await flushPromises()
+
+    expect(mocks.confirmDialog.mock.calls[0]?.[0]?.message).toContain('运行中的会话')
   })
 
   it('取消确认时不调用删除', async () => {

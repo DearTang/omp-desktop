@@ -130,7 +130,7 @@ describe('能力面板', () => {
     const w = mountPanel({ sessionId: 'session-1', sessionMcpAllowed: ['obsidian'] })
     await Promise.resolve()
     await Promise.resolve()
-    expect(w.find('p[role="alert"]').text()).toContain('一个工具都没挂上')
+    expect(w.find('p[role="alert"]').text()).toContain('未检测到已挂载的 MCP 工具')
   })
 
   it('已挂载的服务器都在配置里时不报警', async () => {
@@ -422,26 +422,47 @@ describe('本会话 MCP 开关 · 宿主接线（源码契约）', () => {
   const WORKBENCH = readFileSync('src/views/workbench/index.vue', 'utf8')
 
   /**
-   * 覆盖表决定「这个会话加载哪些服务器」，它写下去而会话没重启，界面开关就与
-   * 引擎实际挂载的服务器长期不一致（开关说关了，进程还在跑）。
-   *
-   * restartSession 对「正在跑回合 / 会话未就绪」是静默提前返回的，所以这两道闸
-   * 必须排在写覆盖表**之前**——顺序错了不会报错，只会让开关变成纯装饰。
+   * 覆盖表决定「这个会话加载哪些服务器」，但引擎只在重启 / `/mcp reload` 时
+   * 重读名单。回合进行中翻转时若直接放弃，开关就是纯装饰；写成覆盖表却不登记
+   * 待应用项，界面会长期停在目标态而进程仍是旧集合。
    */
-  it('先判「能否重启」再写覆盖表，顺序不能反', () => {
+  it('忙时先写覆盖表再登记待应用，且提示「回合结束后生效」', () => {
     const fn = WORKBENCH.match(/async function onToggleSessionMcp[\s\S]*?\n}/)?.[0] ?? ''
     expect(fn, '应存在 onToggleSessionMcp').not.toBe('')
-    const guardAt = fn.indexOf('isSessionBusy(session)')
-    const writeAt = fn.indexOf('setSessionMcpAllowed(sessionId')
-    expect(guardAt).toBeGreaterThan(-1)
+    const busyBlock = fn.match(/if \(isSessionBusy\(session\)\) \{[\s\S]*?\n  \}/)?.[0] ?? ''
+    expect(busyBlock, '应保留忙碌分支').not.toBe('')
+    const writeAt = busyBlock.indexOf('setSessionMcpAllowed(sessionId')
+    const markAt = busyBlock.indexOf('markMcpApplyPending(task.taskId)')
     expect(writeAt).toBeGreaterThan(-1)
-    expect(guardAt, '忙碌闸必须在写覆盖表之前').toBeLessThan(writeAt)
-    // 写入之后必须真的重启：overlay 的 disabledExtensions 不会被热重载
-    expect(fn.indexOf('await restartSession(')).toBeGreaterThan(writeAt)
+    expect(markAt, '忙碌分支必须登记待应用项').toBeGreaterThan(writeAt)
+    expect(busyBlock).toContain('omp.capMcpQueued')
+  })
+
+  it('会话空闲后由轮询把待应用项落进引擎', () => {
+    const drain = WORKBENCH.match(/async function drainPendingMcpApply[\s\S]*?\n}/)?.[0] ?? ''
+    expect(drain, '应存在 drainPendingMcpApply').not.toBe('')
+    expect(drain).toContain('isSessionBusy(session)')
+    expect(drain).toContain('clearMcpApplyPending(taskId)')
+    expect(drain).toMatch(/applySessionMcpChange\(task, session/)
   })
 
   it('启动路径把解析后的允许集交给 startAgent', () => {
     expect(WORKBENCH).toMatch(/mcpAllowed:\s*resolveSessionMcpAllowed\(/)
+  })
+
+  it('关闭会话时同批清掉待应用项', () => {
+    expect(WORKBENCH).toContain('clearMcpApplyPending(task.taskId)')
+  })
+
+  /**
+   * 回归：`restartTaskSession` 曾把「进程已退出」也归进统一的提前返回，于是
+   * 「重启以加载记忆」这类交互动作对着已退出的会话变成静默空操作（改造前是
+   * --resume 复活它）。自动应用路径才是该跳过的那一侧。
+   */
+  it('进程已退出的会话只在自动路径跳过重启', () => {
+    const fn = WORKBENCH.match(/async function restartTaskSession[\s\S]*?\n}/)?.[0] ?? ''
+    expect(fn, '应存在 restartTaskSession').not.toBe('')
+    expect(fn).toMatch(/if \(quiet && session\.state\.status\.exitCode !== null\) return 'failed'/)
   })
 })
 

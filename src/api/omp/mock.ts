@@ -7,6 +7,8 @@ type EventHandler = (payload: EventPayload) => void
 
 const mockHandlers = new Map<string, Set<EventHandler>>()
 const timers = new Set<ReturnType<typeof setTimeout>>()
+/** 预览里「移除」过的 worktree：让列表在删除后真的少一行（刷新不复活） */
+const previewRemovedWorktrees = new Set<string>()
 
 function later(delay: number, fn: () => void): void {
   const timer = setTimeout(() => {
@@ -2054,8 +2056,10 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
     case 'git_pull':
     case 'git_push':
       return { ok: true, output: '（预览模式）', exitCode: 0 } as T
-    case 'git_worktree_list':
-      return [
+    case 'git_operation':
+      return { ok: true, output: '（预览模式）', exitCode: 0 } as T
+    case 'git_worktree_list': {
+      const list = [
         {
           path: 'F:/projects/ompDesktop',
           head: '0f1e2d3c4b5a69788796a5b4c3d2e1f0a1b2c3d4',
@@ -2078,7 +2082,9 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
           isMain: false,
           managed: true,
         },
-      ] as T
+      ]
+      return list.filter((entry) => !previewRemovedWorktrees.has(entry.path)) as T
+    }
     // worktree：必须显式给形状。落到 default 会返回 undefined，调用方取 .path 直接
     // TypeError（被 catch 吞成「worktree 创建失败」），预览里这个开关等于不可验证。
     case 'git_worktree_create': {
@@ -2091,6 +2097,7 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
       } as T
     }
     case 'git_worktree_remove':
+      previewRemovedWorktrees.add(String(args.path ?? ''))
       return { ok: true, output: '（预览模式）worktree 已移除', exitCode: 0 } as T
     case 'git_branch_changes':
       return [

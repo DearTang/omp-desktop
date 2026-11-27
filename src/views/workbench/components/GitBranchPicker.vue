@@ -9,12 +9,13 @@
  * 非仓库 / 无 git 时仍可打开：popover 给出原因和「初始化 Git 仓库」入口，
  * 否则用户只能离开新建任务页去找别的入口。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { MyButton, MyIcon, MyInput, MyPopover, toast, promptDialog } from '@/components/MyUI'
 import { useLocale } from '@/composables/useLocale'
 import { gitBranches, gitInit, gitStatus, gitWorktreeList } from '@/api/omp/commands'
 import type { GitBranchEntry, GitStatus, GitWorktreeEntry } from '@/api/omp/types'
 import { generateBranchName } from '@/services/omp/branch-name'
+import { WORKTREE_CHANGED_EVENT } from '@/services/omp/git-workspace'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import {
   resolveNewSessionBranch,
@@ -92,7 +93,13 @@ async function load(): Promise<void> {
   }
   loading.value = true
   try {
-    const nextStatus = await gitStatus(workspace)
+    // 三个只读查询并发发：分支与工作树只用来标记占用，不必等 status 落地。
+    // 非仓库时这两个请求会失败，按空数组降级，不把整个选择器打成错误态。
+    const [nextStatus, nextBranches, nextWorktrees] = await Promise.all([
+      gitStatus(workspace),
+      gitBranches(workspace).catch(() => [] as GitBranchEntry[]),
+      gitWorktreeList(workspace).catch(() => [] as GitWorktreeEntry[]),
+    ])
     if (request !== generation) return
     status.value = nextStatus
     if (!nextStatus.isRepository || !nextStatus.gitAvailable) {
@@ -101,13 +108,6 @@ async function load(): Promise<void> {
       emitChoice(null)
       return
     }
-    // worktree 列表只是增强（标记占用）；旧后端 / 预览没有该命令时退化为空列表，
-    // 不能让「读不到 worktree」把整个分支选择器打成错误态。
-    const [nextBranches, nextWorktrees] = await Promise.all([
-      gitBranches(workspace),
-      gitWorktreeList(workspace).catch(() => [] as GitWorktreeEntry[]),
-    ])
-    if (request !== generation) return
     branches.value = nextBranches
     worktrees.value = nextWorktrees
     const choice = resolveNewSessionBranch({
@@ -130,6 +130,17 @@ async function load(): Promise<void> {
 }
 
 watch(() => props.workspace, () => void load(), { immediate: true })
+
+/**
+ * 工作树被移除后重算占用：删除的是另一个组件（侧栏弹窗），不重载的话
+ * 被释放的分支仍显示为「占用」，只能靠切会话导致 workspace 变化才恢复。
+ */
+function onWorktreeChanged(): void {
+  if (props.workspace.trim()) void load()
+}
+
+onMounted(() => window.addEventListener(WORKTREE_CHANGED_EVENT, onWorktreeChanged))
+onBeforeUnmount(() => window.removeEventListener(WORKTREE_CHANGED_EVENT, onWorktreeChanged))
 
 function pick(branch: GitBranchEntry): void {
   if (occupied.value.has(branch.name) && !branch.isCurrent) return

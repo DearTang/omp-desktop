@@ -294,9 +294,11 @@ export interface ContextBreakdown {
  * 数据来源有两条，**互不替代**：
  * - `dumpTools`：只有 `rpc-ui` 等把自定义工具当 essential 挂到顶层的会话才有条目，
  *   此时能拿到工具定义，tokens 有意义；
- * - `systemPrompt` 的 `## MCP Tool Routes`：普通 `--mode rpc` 会话（hasUI=false）里
- *   omp 把 MCP 工具降级成 `xd://` 设备，**只出现在提示词的设备路由清单里**，
- *   没有定义文本，tokens 记 0（这些字符已计入 systemPrompt 分类，不能重复计）。
+ * - `systemPrompt` 的 MCP 工具清单：普通 `--mode rpc` 会话（hasUI=false）里 MCP 工具
+ *   只出现在提示词的清单中，没有定义文本，tokens 记 0（这些字符已计入 systemPrompt
+ *   分类，不能重复计）。清单形态随 omp 版本变：18.x 是 `## MCP Tool Routes` 里的
+ *   `xd://mcp__…` 设备路由，19.x 是 `## MCP Tool Commands` / `## More commands` 里
+ *   反引号包着的 `mcp__…`（见 MCP_DEVICE_REF / MCP_COMMAND_REF）。
  */
 export interface McpMountedTool {
   name: string
@@ -350,6 +352,16 @@ export function groupMcpTools(mounted: readonly McpMountedTool[], configuredName
  * 只配合 `matchAll` 使用：matchAll 内部克隆正则，不会踩到 /g 实例的 lastIndex 残留。
  */
 export const MCP_DEVICE_REF = /xd:\/\/(mcp__[A-Za-z0-9_]+)/g
+
+/**
+ * 提示词里反引号包着的 `mcp__<server>_<tool>`（omp 19.x 的挂载面）。
+ *
+ * 19.x 去掉了 `xd://` 设备前缀，MCP 工具改写成 `## MCP Tool Commands` /
+ * `## More commands` 下的命令清单项（`- "click" → \`mcp__chrome_devtools_click\` — …`）。
+ * 只认反引号锚定的名字：清单末尾的占位符 `mcp__<server>__<tool>` 里 `<` 不是合法字符，
+ * 因此不会被当成一台不存在的服务器。
+ */
+export const MCP_COMMAND_REF = /`(mcp__[A-Za-z0-9_]+)`/g
 
 /** 本会话累计 token 用量（get_session_stats） */
 export interface AgentSessionTokens {
@@ -1736,14 +1748,17 @@ function applyContextSources(state: TranscriptState, snapshot: RawFrame): void {
     breakdown.mcpTools = mcpTools
   }
 
-  // 普通 RPC 会话（hasUI=false）的 MCP 工具只以 xd:// 设备路由出现在提示词里，dumpTools 没有它们。
-  // 这些路由文本已整段计入 systemPrompt 分类，token 因此记 0——再算进 MCP 分类会让六类之和
-  // 超过实际已用（差额项被压成 0）。
+  // 普通 RPC 会话（hasUI=false）的 MCP 工具只出现在提示词的命令清单里，dumpTools 没有它们。
+  // 这些文本已整段计入 systemPrompt 分类，token 因此记 0——再算进 MCP 分类会让六类之和
+  // 超过实际已用（差额项被压成 0）。清单形态随 omp 版本变，两种都要扫：
+  // 18.x 的 `xd://` 设备路由与 19.x 的反引号命令名。
   if (parts) {
     for (const text of parts) {
-      if (typeof text !== 'string' || !text.includes('xd://mcp__')) continue
-      for (const match of text.matchAll(MCP_DEVICE_REF)) {
-        if (!mounted.has(match[1])) mounted.set(match[1], { name: match[1], tokens: 0 })
+      if (typeof text !== 'string' || !text.includes('mcp__')) continue
+      for (const pattern of [MCP_DEVICE_REF, MCP_COMMAND_REF]) {
+        for (const match of text.matchAll(pattern)) {
+          if (!mounted.has(match[1])) mounted.set(match[1], { name: match[1], tokens: 0 })
+        }
       }
     }
   }

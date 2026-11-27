@@ -21,6 +21,13 @@ export const GIT_WORKSPACE_CHANGED_EVENT = 'omp:git-workspace-changed'
 /** 请求打开 Git 面板（workbench/index.vue 监听，无载荷） */
 export const GIT_PANEL_OPEN_EVENT = 'omp:open-git-panel'
 
+/**
+ * worktree 增删后广播：新建任务的分支选择器要靠它重算「已被其他工作树检出」。
+ * 与 GIT_WORKSPACE_CHANGED_EVENT 分开是因为后者覆盖暂存/提交等高频写操作，
+ * 让选择器跟着每次暂存重载会重置用户已选的分支。
+ */
+export const WORKTREE_CHANGED_EVENT = 'omp:worktree-changed'
+
 /** workspace 相对路径的变更条目（树标记 / 预览变更页共用） */
 export interface WorkspaceChange {
   path: string

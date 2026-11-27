@@ -204,6 +204,8 @@ pub fn run() {
             approval_overlay::initialize(app.handle());
             // 会话注入文件（--append-system-prompt 的落盘载体）：同样清遗留
             session_inject::initialize(app.handle());
+            // 登录抓取窗口的一次性数据目录：清掉上次进程残留（强杀时销毁回调没跑）
+            auth_capture::initialize(app.handle());
             // omp 环境快照：版本 / 渠道 / 直启判定。2026-10-29 事故复盘补的
             // 采集——当时「用户机器为什么走 cmd /C 回落」整轮排查无日志可查。
             // 探测要起 omp 进程（秒级），放后台任务不阻塞启动。
@@ -396,6 +398,7 @@ pub fn run() {
                 git::git_worktree_list,
                 git::git_worktree_create,
                 git::git_worktree_remove,
+                git::git_operation,
                 context_files::save_context_file,
                 context_files::snapshot_context_file,
                 plugins::list_plugins,

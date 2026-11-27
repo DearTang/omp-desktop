@@ -56,6 +56,7 @@ import {
   sessionUnlistedMcpServers,
   setSessionMcpAllowed,
 } from '@/services/omp/session-mcp-overrides'
+import { clearMcpApplyPending, markMcpApplyPending, pendingMcpApply } from '@/services/omp/mcp-pending'
 import { guardInjectionFor, ruleCountFor } from './components/guard-injection'
 import { loadWelcomeDraft, saveWelcomeDraft } from './components/welcome-draft'
 import { findPendingPlanId } from '@/services/omp/turn-stats'
@@ -606,6 +607,8 @@ watch(
 onActivated(() => {
   // 失活时被停掉的评估循环在这里恢复（start 幂等，重复调用不会起第二个定时器）
   startAutoCompact()
+  // 排队表可能跨组件销毁存活（模块级状态）：恢复时补起轮询，否则这些改动再没人应用
+  if (Object.keys(pendingMcpApply.value).length > 0) ensureMcpPendingTimer()
   // 从设置页（模型管理）回来：目录可能刚被改过，按 TTL 判定补拉一次
   ensureWelcomeModelsFresh()
   const taskId = lastTaskId.value
@@ -1825,16 +1828,38 @@ async function adoptSessionFileId(session: OmpSession, task: OpenTask, currentId
  */
 async function restartSession(reasonKey: string, params?: Record<string, unknown>): Promise<void> {
   const task = activeTask.value
-  const session = activeSession.value
-  if (!task || !session) return
+  if (task) await restartTaskSession(task, reasonKey, params)
+}
+
+/**
+ * 按任务重开会话：走 --resume 恢复同一个会话文件，历史不丢。
+ *
+ * 从 activeTask 参数化到指定 task 是为了「会话空闲后自动应用 MCP 开关」：
+ * 排队的会话不一定是当前激活的那个，只认 activeTask 的旧实现让后台改动永远
+ * 等不到执行。
+ *
+ * 三态返回而不是 void：自动路径要区分「会话又忙了（下一拍重试）」与「启动失败
+ * （不再重试）」。交互路径仍按原样 toast 两种拒绝原因。
+ */
+async function restartTaskSession(
+  task: OpenTask,
+  reasonKey: string,
+  params?: Record<string, unknown>,
+  quiet = false,
+): Promise<'restarted' | 'busy' | 'failed'> {
+  const session = getTaskSession(task.taskId)
+  if (!session || session.isDisposed) return 'failed'
+  // 进程已退出：自动路径没有可应用的目标（覆盖表已写，下次启动自然带上），直接放弃；
+  // 交互路径保持改造前的行为——对已退出的会话 --resume 复活它，不能静默什么都不做。
+  if (quiet && session.state.status.exitCode !== null) return 'failed'
   if (isSessionBusy(session)) {
-    toast(t('omp.sessionMemoryRestartBusy'), { type: 'warning' })
-    return
+    if (!quiet) toast(t('omp.sessionMemoryRestartBusy'), { type: 'warning' })
+    return 'busy'
   }
   const sessionId = session.state.status.sessionId
   if (!sessionId) {
-    toast(t('omp.sessionMemoryRestartTooEarly'), { type: 'warning' })
-    return
+    if (!quiet) toast(t('omp.sessionMemoryRestartTooEarly'), { type: 'warning' })
+    return 'busy'
   }
   session.dispose()
   removeSession(task.tabId)
@@ -1850,9 +1875,11 @@ async function restartSession(reasonKey: string, params?: Record<string, unknown
   openTasks.value = openTasks.value.filter((item) => item.tabId !== task.tabId)
   try {
     await createSession({ taskId: sessionId, title: task.title, resumeId: sessionId, workspace: task.workspace })
-    toast(params ? t(reasonKey, params) : t(reasonKey), { type: 'success' })
+    if (!quiet) toast(params ? t(reasonKey, params) : t(reasonKey), { type: 'success' })
+    return 'restarted'
   } catch (error) {
     startFailedToast(error)
+    return 'failed'
   }
 }
 
@@ -1898,55 +1925,135 @@ watch(
 /**
  * 能力面板里翻转某 MCP 服务器的「本会话」开关。
  *
- * 两条路径，按引擎能力选：
+ * 空闲时立即应用：热重载优先（改 overlay + `/mcp reload`，进程不重启），
+ * 旧引擎重启会话（--resume，历史不丢）。
  *
- * 1. **热重载**（omp ≥ `liveMcpReloadMinVersion`）：改写本会话的 `--config` overlay
- *    并下发 `/mcp reload`。omp 对 overlay 文件挂了配置轮询（500ms + 200ms debounce），
- *    改完约 0.7s 引擎里的 `disabledExtensions` 就是新值，随后重连 MCP 完成工具
- *    重绑——会话进程不重启，历史、连接与运行态全部保留。
- * 2. **重启会话**（旧版引擎）：`disabledExtensions` 只在启动建工具集时读一次，
- *    热改文件不会让已加载的服务器消失或出现，只能重启。走 --resume，历史不丢。
+ * 回合进行中不拒绝：覆盖表立即写入（开关显示目标态），并登记「待应用」，
+ * 由 drainPendingMcpApply 在会话空闲后统一落进引擎。见下面两条注释。
  *
  * 覆盖表的键是 sessionId：重启铸新 tabId，但 resume 延用同一个会话 id，
  * 所以「本会话临时打开」能跨重启存活，而关掉会话重开即回默认集。
- *
- * 顺序很关键：`restartSession` 会因「正在跑回合 / 会话未就绪」**提前返回**，
- * 此时若已经写了覆盖表，开关翻了、进程还在跑旧集合，界面与引擎就长期不一致。
- * 所以那两个前置条件先在这里判一遍，判过再写表——判过之后重启必然真的执行。
  *
  * ## 全局停用（`enabled: false`）的服务器
  *
  * overlay 剔不掉它，也加不回来：`disabledExtensions` 只能减。要加载它必须先写
  * 用户级 mcp.json 的 `enabledServers` 名单（实测 omp 18.18.6 认这个覆盖）。
- * 这份名单**跨客户端可见**（CLI 也会看到），所以只在真的重启前才写，
- * 写失败就整体回滚——不能出现「界面显示已开、引擎仍是停用」的静默不一致。
+ * 这份名单**跨客户端可见**（CLI 也会看到），所以只在真正应用前才写；
+ * 写失败就把本次解禁项退回「停用」，不能出现「界面显示已开、引擎仍是停用」。
  */
 async function onToggleSessionMcp(name: string, allowed: boolean, unlisted = false): Promise<void> {
   const session = activeSession.value
-  if (!session) return
+  const task = activeTask.value
+  if (!session || !task) return
   const sessionId = session.state.status.sessionId
   if (!sessionId) {
     toast(t('omp.capMcpSessionTooEarly'), { type: 'warning' })
     return
   }
   if (isSessionBusy(session)) {
-    toast(t('omp.sessionMemoryRestartBusy'), { type: 'warning' })
-    return
-  }
-  // 这台服务器在 mcp.json 里是否 enabled:false：决定走「写名单解禁」还是纯 overlay 白名单
-  if (unlisted) {
-    try {
-      // 先落盘再写覆盖表：名单写失败时覆盖表还是干净的，回滚代价为零
-      await setMcpSessionOverride(name, allowed)
-    } catch (error) {
-      toast(error instanceof Error ? error.message : t('omp.capLoadFailed'), { type: 'error' })
-      return
+    // 关闭解禁是清理动作，不能延后：队列可能一直排到回合结束，期间 CLI 等
+    // 客户端仍会看到这台服务器被解禁。打开解禁才等应用时再写。
+    if (unlisted && !allowed) {
+      try {
+        await setMcpSessionOverride(name, false)
+      } catch (error) {
+        toast(error instanceof Error ? error.message : t('omp.capLoadFailed'), { type: 'error' })
+        return
+      }
     }
+    setSessionMcpAllowed(sessionId, name, allowed, unlisted)
+    markMcpApplyPending(task.taskId)
+    ensureMcpPendingTimer()
+    toast(t('omp.capMcpQueued'), { type: 'info' })
+    return
   }
   setSessionMcpAllowed(sessionId, name, allowed, unlisted)
   const key = allowed ? 'omp.capMcpSessionEnabled' : 'omp.capMcpSessionBlocked'
-  const task = activeTask.value
-  if (task && (await canLiveReloadMcp())) {
+  await applySessionMcpChange(task, session, key, { mcp: name })
+}
+
+/** 待应用表的轮询间隔：只处理排队项，1s 足够灵敏且成本可忽略 */
+const MCP_PENDING_POLL_MS = 1_000
+let mcpPendingTimer: ReturnType<typeof setInterval> | null = null
+
+function ensureMcpPendingTimer(): void {
+  if (mcpPendingTimer) return
+  mcpPendingTimer = setInterval(() => {
+    void drainPendingMcpApply()
+  }, MCP_PENDING_POLL_MS)
+}
+
+function stopMcpPendingTimer(): void {
+  if (!mcpPendingTimer) return
+  clearInterval(mcpPendingTimer)
+  mcpPendingTimer = null
+}
+
+/**
+ * 把排队的 MCP 改动落进引擎：会话已关 / 已退出 → 丢弃（覆盖表随 closeTask 回收）；
+ * 仍忙 → 留到下一拍；空闲 → 先取出再执行。
+ *
+ * 先清表再执行：执行可能耗时数秒（热重载约 1s，重启更久），期间下一拍不能对
+ * 同一个会话重复下发。执行中被重新排队的项（会话又忙了）会由下一拍接上。
+ */
+async function drainPendingMcpApply(): Promise<void> {
+  const taskIds = Object.keys(pendingMcpApply.value)
+  if (taskIds.length === 0) {
+    stopMcpPendingTimer()
+    return
+  }
+  for (const taskId of taskIds) {
+    if (!(taskId in pendingMcpApply.value)) continue
+    const task = openTasks.value.find((item) => item.taskId === taskId)
+    const session = getTaskSession(taskId)
+    if (!task || !session || session.isDisposed) {
+      clearMcpApplyPending(taskId)
+      continue
+    }
+    if (isSessionBusy(session)) continue
+    clearMcpApplyPending(taskId)
+    await applySessionMcpChange(task, session, 'omp.capMcpApplied', undefined, true)
+  }
+  if (Object.keys(pendingMcpApply.value).length === 0) stopMcpPendingTimer()
+}
+
+/**
+ * 把本会话的允许集落进引擎。
+ *
+ * 1. 全局停用的服务器：补写用户级 `enabledServers` 名单（排队期间不写）。
+ * 2. 热重载：写 overlay → 等 omp 的配置轮询 → 下发 `/mcp reload`。
+ * 3. 旧引擎：重启会话；忙碌（判定后被新回合抢先）则重新排队，启动失败不再重试。
+ */
+async function applySessionMcpChange(
+  task: OpenTask,
+  session: OmpSession,
+  announceKey: string,
+  announceParams?: Record<string, unknown>,
+  quiet = false,
+): Promise<void> {
+  const sessionId = session.state.status.sessionId
+  if (!sessionId) return
+  // 排队期间会话被关闭 / 重启：旧 session 对象不再代表任何进程，别往孤儿 overlay 里写
+  if (getTaskSession(task.taskId) !== session) return
+  const announce = () =>
+    toast(announceParams ? t(announceKey, announceParams) : t(announceKey), { type: 'success' })
+
+  const unlisted = sessionUnlistedMcpServers(sessionId)
+  const written: string[] = []
+  try {
+    for (const name of unlisted) {
+      await setMcpSessionOverride(name, true)
+      written.push(name)
+    }
+  } catch (error) {
+    for (const name of written) void setMcpSessionOverride(name, false).catch(() => undefined)
+    // 本次没写成的解禁项退回停用；其他开关的覆盖保持不动
+    for (const name of unlisted) setSessionMcpAllowed(sessionId, name, false, true)
+    toast(error instanceof Error ? error.message : t('omp.capLoadFailed'), { type: 'error' })
+    return
+  }
+
+  if (await canLiveReloadMcp()) {
     try {
       // 与 spawn 时同一口径：默认集 ∪ 本会话打开 − 本会话关闭
       const allowedSet = resolveSessionMcpAllowed(sessionId, mcpDefaultSet.defaultSetFor(task.workspace))
@@ -1954,18 +2061,30 @@ async function onToggleSessionMcp(name: string, allowed: boolean, unlisted = fal
       // omp 的 settings 轮询（500ms）+ debounce（200ms）：等新名单落进引擎再触发重连
       await new Promise((resolve) => setTimeout(resolve, MCP_OVERLAY_SETTLE_MS))
       await session.prompt('/mcp reload', 'followUp', undefined, true)
-      toast(t(key, { mcp: name }), { type: 'success' })
+      announce()
       return
     } catch (error) {
       // overlay 没写成 / 命令没下发：回落重启，语义与改造前一致（历史不丢）
       logWarn('mcp', '会话级 MCP 热重载失败，回落重启', {
         session: sessionId,
-        server: name,
+        tab: task.tabId,
         reason: error instanceof Error ? error.message : String(error),
       })
     }
   }
-  await restartSession(key, { mcp: name })
+
+  const outcome = await restartTaskSession(task, announceKey, announceParams, quiet)
+  if (outcome === 'restarted') {
+    // quiet 路径（自动应用）不在 restartTaskSession 里播报，这里补一次
+    if (quiet) announce()
+    return
+  }
+  if (outcome === 'busy') {
+    // 两次判定之间会话又忙起来：重新排队，下一拍再试
+    markMcpApplyPending(task.taskId)
+    ensureMcpPendingTimer()
+  }
+  // failed：startFailedToast 已经说明原因，不再重试
 }
 
 /**
@@ -2998,6 +3117,8 @@ function closeTask(taskId: string) {
       })
     }
     discardSessionMcpOverrides(task.taskId)
+    // 排队的开关改动随会话关闭一并作废：覆盖表已回收，再应用只会把旧意图写进新进程
+    clearMcpApplyPending(task.taskId)
     // 闸门记账同批回收：会话已关（overlay 随进程消失），留着会让下次同 tabId
     // 复用时误判「闸门已关」而跳过下发
     planGateOpen.delete(task.tabId)
@@ -3120,6 +3241,7 @@ onBeforeUnmount(() => {
   unlistenMirror = null
   // 卸载兜底（正常路径是下面的 onDeactivated）
   stopAutoCompact()
+  stopMcpPendingTimer()
 })
 </script>
 

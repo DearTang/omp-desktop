@@ -33,15 +33,19 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(300);
 /// 推送：pre-push hook 可能跑完整测试流水线，10min 才不算误杀
 const PUSH_TIMEOUT: Duration = Duration::from_secs(600);
+/// 合并 / 变基：大仓库重放几十个提交可能超过普通写命令的 60s
+const OPERATION_TIMEOUT: Duration = Duration::from_secs(180);
 /// stdout 采集上限。status 在超大仓库可能上百 MB，截断比撑爆内存合理
 const MAX_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 /// 单个 diff 正文回给前端的行数上限：超出只给头部并标记 truncated
 const MAX_DIFF_LINES: usize = 2000;
 /// 统计未跟踪文件行数的单文件读取上限
 const UNTRACKED_STAT_MAX_BYTES: usize = 1024 * 1024;
-/// 统计未跟踪行数的总预算与文件数上限：build 目录动辄上万个未跟踪文件
-const UNTRACKED_STAT_TOTAL_BYTES: usize = 16 * 1024 * 1024;
-const UNTRACKED_STAT_MAX_FILES: usize = 2000;
+/// 统计未跟踪行数的总预算与文件数上限：build 目录动辄上万个未跟踪文件。
+/// 阈值压得低是性能取舍——`git_status` 每 20s 被多个面板调用一次，
+/// 为几千个刚生成的文件逐个 open 会把面板拖到秒级；超限文件只是不显示行数。
+const UNTRACKED_STAT_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+const UNTRACKED_STAT_MAX_FILES: usize = 300;
 /// 错误回显上限：git 的报错可能很长，UI 里只给个可读的摘要
 const MAX_STDERR_CHARS: usize = 4000;
 /// 单次历史分页上限
@@ -269,6 +273,10 @@ fn git_command() -> Result<Command, String> {
     command.env("GIT_OPTIONAL_LOCKS", "0");
     command.env("GIT_PAGER", "cat");
     command.env("GIT_FLUSH", "1");
+    // GUI 没有可交互的终端：rebase --continue / merge --continue 需要编辑提交信息时，
+    // 默认编辑器会挂在无 tty 的子进程里。true 让 git 直接沿用原信息。
+    command.env("GIT_EDITOR", "true");
+    command.env("GIT_SEQUENCE_EDITOR", "true");
     Ok(command)
 }
 
@@ -335,7 +343,9 @@ fn run_git(args: &[String], cwd: &Path, timeout: Duration) -> Result<GitOutput, 
                     kill_process_tree(&mut child);
                     return Err(format!("git 命令超时（超过 {} 秒），已终止", timeout.as_secs()));
                 }
-                std::thread::sleep(Duration::from_millis(60));
+                // 10ms 而不是 60ms：线程空转代价远小于每个命令白等 60ms 的固定延迟，
+                // status 一次连发 4 个 git 进程时这段延迟会叠加到两百毫秒以上。
+                std::thread::sleep(Duration::from_millis(10));
             }
             Err(err) => return Err(format!("等待 git 命令失败：{err}")),
         }
@@ -824,6 +834,8 @@ fn parse_for_each_ref(raw: &str) -> Vec<GitBranchEntry> {
             let (ahead, behind) = parse_track(fields.next().unwrap_or(""));
             let refname = fields.next().unwrap_or("").trim();
             let symref = fields.next().unwrap_or("").trim();
+            // %(HEAD) 对当前检出的分支输出 `*`，其余为空；detached HEAD 时全为空
+            let head = fields.next().unwrap_or("").trim();
             if !symref.is_empty() {
                 return None;
             }
@@ -835,7 +847,7 @@ fn parse_for_each_ref(raw: &str) -> Vec<GitBranchEntry> {
             // 远程分支只用于「检出为本地分支」，没有可比较的上游，统一给 0
             let (ahead, behind) = if kind == "remote" { (0, 0) } else { (ahead, behind) };
             Some(GitBranchEntry {
-                is_current: false,
+                is_current: head == "*",
                 upstream,
                 commit,
                 timestamp,
@@ -854,15 +866,6 @@ fn parse_for_each_ref(raw: &str) -> Vec<GitBranchEntry> {
             .then_with(|| left.name.cmp(&right.name))
     });
     branches
-}
-
-fn parse_current_branch(raw: &str) -> Option<String> {
-    let name = raw.trim();
-    if name.is_empty() || name == "(detached)" {
-        None
-    } else {
-        Some(name.to_string())
-    }
 }
 
 /**
@@ -943,6 +946,15 @@ fn check_ref_name(name: &str, label: &str) -> Result<String, String> {
 
 // ---------------------------------------------------------------- 命令实现
 
+/// merge/rebase/cherry-pick 等进行中的仓库状态；None = 没有未完成操作。
+/// 按标记文件判断而不是解析 `git status` 文案：各 git 版本措辞不一致。
+fn current_operation(git_dir: &Path) -> Option<&'static str> {
+    OPERATION_MARKERS
+        .iter()
+        .find(|(marker, _)| git_dir.join(marker).exists())
+        .map(|(_, label)| *label)
+}
+
 fn git_status_impl(cwd: Option<String>) -> Result<GitStatus, String> {
     let workspace = project_root(cwd.as_deref())?;
     if resolve_git_binary().is_none() {
@@ -954,41 +966,48 @@ fn git_status_impl(cwd: Option<String>) -> Result<GitStatus, String> {
         Err(_) => return Ok(empty_status(&workspace, true, false)),
     };
 
-    let raw_status = run_git_text(
-        &args_of(&["status", "--porcelain=v2", "--branch", "-z"]),
-        &repo.root,
-        READ_TIMEOUT,
-    )?;
+    // 四个 git 进程彼此独立，并行跑把耗时从「四次之和」压到「最慢一次」。
+    // status 是唯一硬依赖，其余三项失败时按原样降级，不拖垮整份状态。
+    let (raw_status, staged_raw, unstaged_raw, identity_raw) = std::thread::scope(|scope| {
+        let status = scope.spawn(|| {
+            run_git_text(
+                &args_of(&["status", "--porcelain=v2", "--branch", "-z"]),
+                &repo.root,
+                READ_TIMEOUT,
+            )
+        });
+        let staged = scope.spawn(|| {
+            run_git_text(
+                &args_of(&["diff", "--cached", "--numstat", "-z", "--find-renames", "--"]),
+                &repo.root,
+                READ_TIMEOUT,
+            )
+        });
+        let unstaged = scope.spawn(|| {
+            run_git_text(
+                &args_of(&["diff", "--numstat", "-z", "--find-renames", "--"]),
+                &repo.root,
+                READ_TIMEOUT,
+            )
+        });
+        let identity = scope.spawn(|| {
+            run_git_text(&args_of(&["config", "--get", "user.email"]), &repo.root, READ_TIMEOUT)
+        });
+        (
+            status.join().unwrap_or_else(|_| Err("读取 git 状态线程异常".to_string())),
+            staged.join().unwrap_or_else(|_| Err(String::new())),
+            unstaged.join().unwrap_or_else(|_| Err(String::new())),
+            identity.join().unwrap_or_else(|_| Err(String::new())),
+        )
+    });
+
+    let raw_status = raw_status?;
     let parsed = parse_status(&raw_status);
+    let staged_stats = staged_raw.map(|raw| parse_numstat(&raw)).unwrap_or_default();
+    let unstaged_stats = unstaged_raw.map(|raw| parse_numstat(&raw)).unwrap_or_default();
+    let identity_configured = identity_raw.map(|value| !value.trim().is_empty()).unwrap_or(false);
 
-    // 行数统计失败不该拖垮整份状态：退化成 0 增删
-    let staged_stats = run_git_text(
-        &args_of(&["diff", "--cached", "--numstat", "-z", "--find-renames", "--"]),
-        &repo.root,
-        READ_TIMEOUT,
-    )
-    .map(|raw| parse_numstat(&raw))
-    .unwrap_or_default();
-    let unstaged_stats = run_git_text(
-        &args_of(&["diff", "--numstat", "-z", "--find-renames", "--"]),
-        &repo.root,
-        READ_TIMEOUT,
-    )
-    .map(|raw| parse_numstat(&raw))
-    .unwrap_or_default();
-
-    let identity_configured = run_git_text(
-        &args_of(&["config", "--get", "user.email"]),
-        &repo.root,
-        READ_TIMEOUT,
-    )
-    .map(|value| !value.trim().is_empty())
-    .unwrap_or(false);
-
-    let operation = OPERATION_MARKERS
-        .iter()
-        .find(|(marker, _)| repo.git_dir.join(marker).exists())
-        .map(|(_, label)| (*label).to_string());
+    let operation = current_operation(&repo.git_dir).map(str::to_string);
 
     let mut changes = build_changes(&parsed, &staged_stats, &unstaged_stats);
     // 未跟踪文件没有 numstat 行数，单独读一遍补上，否则整片都是 +0
@@ -1041,21 +1060,11 @@ fn git_branches_impl(cwd: Option<String>, include_remote: bool) -> Result<Vec<Gi
         args.push("refs/remotes".to_string());
     }
     args.push(
-        "--format=%(refname:short)%00%(upstream:short)%00%(objectname)%00%(committerdate:unix)%00%(upstream:track,nobracket)%00%(refname)%00%(symref)"
+        "--format=%(refname:short)%00%(upstream:short)%00%(objectname)%00%(committerdate:unix)%00%(upstream:track,nobracket)%00%(refname)%00%(symref)%00%(HEAD)"
             .to_string(),
     );
     let raw = run_git_text(&args, &repo.root, READ_TIMEOUT)?;
     let mut branches = parse_for_each_ref(&raw);
-    if let Some(current) = run_git_text(&args_of(&["rev-parse", "--abbrev-ref", "HEAD"]), &repo.root, READ_TIMEOUT)
-        .ok()
-        .and_then(|raw| parse_current_branch(&raw))
-    {
-        for branch in branches.iter_mut() {
-            if branch.kind == "local" && branch.name == current {
-                branch.is_current = true;
-            }
-        }
-    }
     // 当前分支置顶，其余按最近提交时间倒序（UI 再按 kind 分组）
     let current_index = branches.iter().position(|branch| branch.is_current);
     if let Some(index) = current_index {
@@ -1339,6 +1348,74 @@ pub async fn git_pull(cwd: Option<String>, mode: Option<String>) -> Result<GitCo
     tauri::async_runtime::spawn_blocking(move || git_pull_impl(cwd, mode))
         .await
         .map_err(|e| format!("git 拉取任务异常：{e}"))?
+}
+
+// ---------------------------------------------------------------- 合并 / 变基
+
+/// 合并 / 变基 / 续作 / 中止。
+///
+/// 语义对齐编辑器习惯：`merge` 把目标分支并入当前分支（允许快进），
+/// `rebase` 把当前分支重放到目标分支上。`continue` / `abort` 依据仓库里
+/// 进行中的标记文件决定走 merge 还是 rebase，不依赖前端记忆操作类型。
+fn git_operation_impl(
+    cwd: Option<String>,
+    action: String,
+    branch: Option<String>,
+) -> Result<GitCommandOutput, String> {
+    let workspace = project_root(cwd.as_deref())?;
+    let repo = locate_repo(&workspace)?;
+    match action.as_str() {
+        "merge" | "rebase" => {
+            let name = check_ref_name(
+                branch.as_deref().ok_or_else(|| "缺少目标分支".to_string())?,
+                "分支名",
+            )?;
+            // 只接受本地分支：让它以 refs/heads 全名验证，同名文件/标签不会混淆
+            let ref_name = format!("refs/heads/{name}");
+            let exists = run_git(
+                &args_of(&["rev-parse", "--verify", "--quiet", &ref_name]),
+                &repo.root,
+                READ_TIMEOUT,
+            )
+            .map(|output| output.code == Some(0))
+            .unwrap_or(false);
+            if !exists {
+                return Err(format!("本地分支不存在：{name}"));
+            }
+            let args = if action == "merge" {
+                args_of(&["merge", "--no-edit", &name])
+            } else {
+                args_of(&["rebase", &name])
+            };
+            run_git_mutation(&args, &repo.root, OPERATION_TIMEOUT)
+        }
+        "continue" | "abort" => {
+            let operation = current_operation(&repo.git_dir)
+                .ok_or_else(|| "当前没有进行中的合并或变基".to_string())?;
+            let args = match (operation, action.as_str()) {
+                ("merge", "continue") => args_of(&["merge", "--continue"]),
+                ("merge", "abort") => args_of(&["merge", "--abort"]),
+                ("rebase", "continue") => args_of(&["rebase", "--continue"]),
+                ("rebase", "abort") => args_of(&["rebase", "--abort"]),
+                (other, _) => {
+                    return Err(format!("{other} 进行中，面板只支持继续或中止合并与变基"))
+                }
+            };
+            run_git_mutation(&args, &repo.root, OPERATION_TIMEOUT)
+        }
+        other => Err(format!("未知的 git 操作：{other}")),
+    }
+}
+
+#[tauri::command]
+pub async fn git_operation(
+    cwd: Option<String>,
+    action: String,
+    branch: Option<String>,
+) -> Result<GitCommandOutput, String> {
+    tauri::async_runtime::spawn_blocking(move || git_operation_impl(cwd, action, branch))
+        .await
+        .map_err(|e| format!("git 合并/变基任务异常：{e}"))?
 }
 
 // ---------------------------------------------------------------- 提交详情
@@ -2085,7 +2162,9 @@ pub async fn git_worktree_create(
         .map_err(|e| format!("git worktree 创建任务异常：{e}"))?
 }
 
-/// 删除会话级 worktree：`git worktree remove --force <path>` + 分支已推进时保留分支。
+/// 删除会话级 worktree：目录先原子改名到同卷的 `.trash-*`，再 `git worktree prune`
+/// 清元数据，最后在后台线程里慢慢删目录。git 自己在 Windows 上逐文件递归删
+/// node_modules 这类工作树会拖到十几秒，改名则是常数时间。
 /// 校验只放行 omp worktree 基目录下的路径——防止误删任意目录。
 fn git_worktree_remove_impl(cwd: Option<String>, path: String) -> Result<GitCommandOutput, String> {
     let workspace = project_root(cwd.as_deref())?;
@@ -2094,7 +2173,9 @@ fn git_worktree_remove_impl(cwd: Option<String>, path: String) -> Result<GitComm
     if target.as_os_str().is_empty() {
         return Err("worktree 路径不能为空".to_string());
     }
-    let canonical = target.canonicalize().map_err(|e| format!("worktree 路径无效：{e}"))?;
+    if !target.is_absolute() {
+        return Err("worktree 路径必须是绝对路径".to_string());
+    }
     let base = omp_worktree_base()?;
     // 基目录也要 canonicalize 才能与已规范化的 target 比出正确结果（Windows 上会
     // 带上 \\?\ 前缀与真实大小写）。此前写 `unwrap_or(base)` 静默降级成拿未规范化的
@@ -2103,16 +2184,160 @@ fn git_worktree_remove_impl(cwd: Option<String>, path: String) -> Result<GitComm
     let base_canonical = base
         .canonicalize()
         .map_err(|e| format!("worktree 基目录不可用（{}）：{e}", base.display()))?;
-    if !canonical.starts_with(&base_canonical) {
+    let canonical = canonical_worktree_target(&base_canonical, &target)?;
+    let path_str = canonical.to_string_lossy().to_string();
+    let path_key = worktree_path_key(&path_str);
+
+    // 锁定的工作树 prune 不会清：先明确拒绝，避免目录被移走后 git 仍留着记录。
+    // 目录已被手工删掉时同样要先查——否则返回「已移除」但元数据还在，界面上删不掉。
+    let raw = run_git_text(
+        &args_of(&["worktree", "list", "--porcelain"]),
+        &repo.root,
+        READ_TIMEOUT,
+    )?;
+    if parse_worktree_list(&raw)
+        .iter()
+        .any(|item| item.locked.is_some() && worktree_path_key(&item.path) == path_key)
+    {
+        return Err("worktree 已锁定，请先在终端执行 git worktree unlock".to_string());
+    }
+
+    // 目录已经不在了（用户手工删过）：只清元数据，不再报「路径无效」
+    if !canonical.exists() {
+        return run_git_mutation(&args_of(&["worktree", "prune"]), &repo.root, WRITE_TIMEOUT);
+    }
+
+    sweep_worktree_trash(&base_canonical);
+    let trash = worktree_trash_path(&base_canonical);
+    match std::fs::rename(&canonical, &trash) {
+        Ok(()) => {
+            match run_git_mutation(&args_of(&["worktree", "prune"]), &repo.root, WRITE_TIMEOUT) {
+                Ok(result) if result.ok => {
+                    spawn_trash_cleanup(trash);
+                    Ok(GitCommandOutput {
+                        ok: true,
+                        output: "已移除 worktree".to_string(),
+                        exit_code: Some(0),
+                    })
+                }
+                // prune 失败：把目录放回原位，保持「要么完成、要么原样」的语义
+                other => {
+                    if let Err(rollback) = std::fs::rename(&trash, &canonical) {
+                        log::warn!("worktree 回滚失败（{}）：{rollback}", canonical.display());
+                        spawn_trash_cleanup(trash);
+                        return Err(format!(
+                            "清理 worktree 元数据失败，目录已移到 {} 并在后台删除",
+                            base_canonical.display()
+                        ));
+                    }
+                    let reason = match other {
+                        Ok(result) => result.output,
+                        Err(error) => error,
+                    };
+                    Err(format!("清理 worktree 元数据失败：{reason}"))
+                }
+            }
+        }
+        Err(rename_error) => {
+            // 被会话占用 / 权限不足：回退 git 自己的删除（慢，但保持原语义）
+            log::warn!("worktree 目录改名失败，回退 git worktree remove：{rename_error}");
+            // --force：会话结束后残留的未跟踪产物（构建缓存等）不应挡住清理
+            run_git_mutation(
+                &args_of(&["worktree", "remove", "--force", &path_str]),
+                &repo.root,
+                WRITE_TIMEOUT,
+            )
+        }
+    }
+}
+
+/// 校验并规范化要删除的 worktree 路径。目录已不存在时改用父目录校验：
+/// 手工删过目录的残留 worktree 仍应能通过 `prune` 清理。
+fn canonical_worktree_target(base_canonical: &Path, target: &Path) -> Result<PathBuf, String> {
+    if target.exists() {
+        let canonical = target
+            .canonicalize()
+            .map_err(|e| format!("worktree 路径无效：{e}"))?;
+        if !canonical.is_dir() {
+            return Err(format!("worktree 路径不是目录：{}", canonical.display()));
+        }
+        // 基目录本身不是 worktree：改名删除会把整个 ~/.omp/wt 连所有工作树一起搬走。
+        // 旧实现靠 `git worktree remove` 拒绝，现在改名在自己手里，必须自己挡。
+        if canonical == base_canonical {
+            return Err("拒绝删除：这是 omp worktree 基目录本身".to_string());
+        }
+        if !canonical.starts_with(base_canonical) {
+            return Err(format!(
+                "拒绝删除：{} 不在 omp worktree 基目录（{}）内",
+                canonical.display(),
+                base_canonical.display()
+            ));
+        }
+        return Ok(canonical);
+    }
+    let parent = target
+        .parent()
+        .ok_or_else(|| "worktree 路径无效".to_string())?;
+    let name = target
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| "worktree 路径无效".to_string())?;
+    let parent_canonical = parent
+        .canonicalize()
+        .map_err(|e| format!("worktree 路径无效：{e}"))?;
+    if !parent_canonical.starts_with(base_canonical) {
         return Err(format!(
             "拒绝删除：{} 不在 omp worktree 基目录（{}）内",
-            canonical.display(),
+            target.display(),
             base_canonical.display()
         ));
     }
-    let path_str = canonical.to_string_lossy().to_string();
-    // --force：会话结束后残留的未跟踪产物（构建缓存等）不应挡住清理
-    run_git_mutation(&args_of(&["worktree", "remove", "--force", &path_str]), &repo.root, WRITE_TIMEOUT)
+    Ok(parent_canonical.join(name))
+}
+
+/// worktree 路径归一化：Windows 的 canonicalize 会带 `\\?\` 前缀，
+/// git 输出用正斜杠；比较元数据条目时统一掉这些形态差异。
+fn worktree_path_key(path: &str) -> String {
+    path.trim()
+        .trim_start_matches(r"\\?\")
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_lowercase()
+}
+
+/// 后台删除的目录名前缀：与 worktree 同基目录、同卷，改名是常数时间。
+const WORKTREE_TRASH_PREFIX: &str = ".trash-";
+
+fn worktree_trash_path(base: &Path) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    base.join(format!("{WORKTREE_TRASH_PREFIX}{nanos}-{}", std::process::id()))
+}
+
+/// 目录内容在后台慢慢删；失败只记日志，残留由下一次删除前扫掉。
+fn spawn_trash_cleanup(path: PathBuf) {
+    std::thread::spawn(move || {
+        if let Err(error) = std::fs::remove_dir_all(&path) {
+            log::warn!("清理 worktree 垃圾目录失败（{}）：{error}", path.display());
+        }
+    });
+}
+
+fn sweep_worktree_trash(base: &Path) {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(WORKTREE_TRASH_PREFIX)
+        {
+            spawn_trash_cleanup(entry.path());
+        }
+    }
 }
 
 /// 删除指定 worktree（路径必须在 ~/.omp/wt 内）；分支是否删除由 git 的分支状态决定由前端另行处理。
@@ -2388,10 +2613,10 @@ mod tests {
 
     #[test]
     fn parses_branch_list() {
-        // 字段顺序：短名、上游、hash、时间、track、完整 ref、symref
+        // 字段顺序：短名、上游、hash、时间、track、完整 ref、symref、HEAD 标记
         let raw = concat!(
-            "main\u{0}origin/main\u{0}abc123\u{0}1790493573\u{0}ahead 2, behind 1\u{0}refs/heads/main\u{0}\n",
-            "feature\u{0}\u{0}def456\u{0}1790490000\u{0}\u{0}refs/heads/feature\u{0}\n"
+            "main\u{0}origin/main\u{0}abc123\u{0}1790493573\u{0}ahead 2, behind 1\u{0}refs/heads/main\u{0}\u{0}*\n",
+            "feature\u{0}\u{0}def456\u{0}1790490000\u{0}\u{0}refs/heads/feature\u{0}\u{0}\n"
         );
         let branches = parse_for_each_ref(raw);
         assert_eq!(branches.len(), 2);
@@ -2400,6 +2625,8 @@ mod tests {
         // 时间倒序：main 最近提交过，排在前面
         assert_eq!(branches[0].name, "main");
         assert_eq!(branches[0].kind, "local");
+        assert!(branches[0].is_current);
+        assert!(!branches[1].is_current);
         assert_eq!(branches[0].upstream.as_deref(), Some("origin/main"));
         assert_eq!((branches[0].ahead, branches[0].behind), (2, 1));
         assert_eq!(branches[1].upstream, None);
@@ -2418,9 +2645,9 @@ mod tests {
     #[test]
     fn parses_remote_branches_and_skips_symbolic_head() {
         let raw = concat!(
-            "origin/HEAD\u{0}\u{0}abc123\u{0}1790493573\u{0}\u{0}refs/remotes/origin/HEAD\u{0}refs/remotes/origin/main\n",
-            "origin/main\u{0}\u{0}abc123\u{0}1790493573\u{0}\u{0}refs/remotes/origin/main\u{0}\n",
-            "origin/feat\u{0}\u{0}def456\u{0}1790490000\u{0}\u{0}refs/remotes/origin/feat\u{0}\n"
+            "origin/HEAD\u{0}\u{0}abc123\u{0}1790493573\u{0}\u{0}refs/remotes/origin/HEAD\u{0}refs/remotes/origin/main\u{0}\n",
+            "origin/main\u{0}\u{0}abc123\u{0}1790493573\u{0}\u{0}refs/remotes/origin/main\u{0}\u{0}\n",
+            "origin/feat\u{0}\u{0}def456\u{0}1790490000\u{0}\u{0}refs/remotes/origin/feat\u{0}\u{0}\n"
         );
         let branches = parse_for_each_ref(raw);
         // origin/HEAD 是符号引用，必须被过滤，否则与 origin/main 重复
@@ -2428,7 +2655,55 @@ mod tests {
         assert!(branches.iter().all(|branch| branch.kind == "remote"));
         // 远程分支没有可比较的上游，ahead/behind 恒 0
         assert!(branches.iter().all(|branch| branch.ahead == 0 && branch.behind == 0));
+        assert!(branches.iter().all(|branch| !branch.is_current));
         assert_eq!(branches[0].name, "origin/main");
+    }
+
+    #[test]
+    fn detects_operation_markers() {
+        let dir = std::env::temp_dir().join(format!("ompdesktop-git-op-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(current_operation(&dir), None);
+        std::fs::write(dir.join("MERGE_HEAD"), "abc\n").unwrap();
+        assert_eq!(current_operation(&dir), Some("merge"));
+        std::fs::remove_file(dir.join("MERGE_HEAD")).unwrap();
+        std::fs::create_dir_all(dir.join("rebase-merge")).unwrap();
+        assert_eq!(current_operation(&dir), Some("rebase"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn normalizes_worktree_paths_for_metadata_compare() {
+        assert_eq!(
+            worktree_path_key(r"\\?\C:\Users\X\.omp\wt\wt-1"),
+            worktree_path_key("c:/Users/X/.omp/wt/wt-1/")
+        );
+    }
+
+    #[test]
+    fn validates_worktree_target_inside_base() {
+        let base = std::env::temp_dir().join(format!("ompdesktop-wt-base-{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("ompdesktop-wt-out-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("live")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let base_canonical = base.canonicalize().unwrap();
+
+        // 存在的目录：规范化后通过
+        let live = canonical_worktree_target(&base_canonical, &base.join("live")).unwrap();
+        assert!(live.ends_with("live"));
+
+        // 已不存在的目录：父目录校验通过（用于清理手工删除后的残留）
+        let gone = canonical_worktree_target(&base_canonical, &base.join("gone")).unwrap();
+        assert!(gone.ends_with("gone"));
+
+        // 基目录外与穿越路径一律拒绝
+        assert!(canonical_worktree_target(&base_canonical, &outside).is_err());
+        assert!(canonical_worktree_target(&base_canonical, &base.join("..").join("escape")).is_err());
+        // 基目录本身不是 worktree：改名删除会把整棵树搬走（旧实现靠 git 拒绝，现在要自己挡）
+        assert!(canonical_worktree_target(&base_canonical, &base).is_err());
+
+        std::fs::remove_dir_all(&base).ok();
+        std::fs::remove_dir_all(&outside).ok();
     }
 
     #[test]

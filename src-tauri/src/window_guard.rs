@@ -165,6 +165,9 @@ mod tests {
         assert!(authorize_command("zcode_reset_status", "float-panel").is_ok());
         assert!(authorize_command("zcode_reset_idempotency_key", "float-panel").is_ok());
         assert!(authorize_command("zcode_reset_use", "float-panel").is_ok());
+        // 面板不再提供 MiniMax Code 设备码登录入口：这些命令保持主窗口专属
+        assert!(authorize_command("minimax_code_login_start", "float-panel").is_err());
+        assert!(authorize_command("open_url", "float-panel").is_err());
 
         assert!(authorize_command("hide_float_panel", "float-ball").is_err());
         assert!(authorize_command("last_quota", "desktop-pet").is_err());

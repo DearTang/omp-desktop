@@ -15,10 +15,11 @@
  * - 技能：本会话命令清单里 source === 'skill' 的条目（omp 在会话建立后
  *   available_commands_update 上报，命令名带 skill: 前缀；未上报时退回
  *   listCapabilities 的技能清单兜底）。
- * - MCP：运行态取 get_state 的 mcpMounted（dumpTools 的 mcp__ 工具 + 提示词
- *   `xd://mcp__…` 设备路由合并，按配置里的服务器名分组），配置态取 listCapabilities
- *   （读盘，轻量），两者对不上即静默失败警示。**本会话启停开关与清单同在「已用」
- *   视图**（默认视图）：关一台服务器后不必切 tab 就能看它从清单里消失。
+ * - MCP：运行态取 get_state 的 mcpMounted（dumpTools 的 mcp__ 工具 + 提示词里的
+ *   MCP 命令清单合并——18.x 是 `xd://mcp__…` 设备路由，19.x 是反引号命令名，按配置里
+ *   的服务器名分组），配置态取 listCapabilities（读盘，轻量），两者对不上即静默失败警示。
+ *   **本会话启停开关与清单同在「已用」视图**（默认视图）：关一台服务器后不必切 tab
+ *   就能看它从清单里消失。
  * - 扩展状态：session.state.extStatuses / extWidgets，渲染交给 ExtensionWidgetCards
  *   （ANSI 清洗、上界裁剪、纯文本渲染都在那边，这里只管排位）。
  */
@@ -263,15 +264,16 @@ const loadedConfiguredCount = computed(() => {
 })
 
 /**
- * MCP 加载警示：本会话期望加载的服务器一个工具都没挂上 = 全部静默失败（握手失败
- * 只进 omp 日志，界面上原本毫无痕迹）；部分挂上时也提示，方便发现个别服务器挂了。
+ * MCP 加载警示：本会话期望加载的服务器一个工具都没挂上（握手失败只进 omp 日志，
+ * 界面上原本毫无痕迹）；部分挂上时也提示，方便发现个别服务器挂了。
  *
  * 运行态来自 get_state，会话首帧未到 / refreshState 在途时还是空数组——此时判
  * 'none' 会对着一个还在加载的会话喊「N 个配置全挂了」。因此「会话已经产出过状态帧」
  * 是前置条件（sessionId 为空即启动未完成）。
  *
- * 有挂载 ≠ 握手成功：omp 对连不上的服务器仍会挂上工具缓存里的路由。措辞因此收敛到
- * 「已挂载」，不宣称「已连通」。
+ * 有挂载 ≠ 握手成功：omp 对连不上的服务器仍会挂上工具缓存的路由。措辞因此收敛到
+ * 「已挂载」，不宣称「已连通」；反过来，运行态为空也可能是引擎换了清单形态而没被
+ * 识别（18.x 的 xd:// 路由 / 19.x 的反引号命令名），警示文案不能断言是握手失败。
  */
 const mcpWarning = computed<'none' | 'partial' | null>(() => {
   const expected = expectedMcpNames.value.length

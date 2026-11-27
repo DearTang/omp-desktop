@@ -11,7 +11,9 @@ import { MyButton, MyDialog, MyIcon, MySpinner, confirmDialog, toast } from '@/c
 import { useLocale } from '@/composables/useLocale'
 import { gitWorktreeList, gitWorktreeRemove, openInApp } from '@/api/omp/commands'
 import type { GitWorktreeEntry } from '@/api/omp/types'
-import { GIT_WORKSPACE_CHANGED_EVENT } from '@/services/omp/git-workspace'
+import { GIT_WORKSPACE_CHANGED_EVENT, WORKTREE_CHANGED_EVENT } from '@/services/omp/git-workspace'
+import { allSessions } from '@/services/omp/session-registry'
+import { sameWorkspacePath } from '@/services/omp/worktree-owners'
 
 const props = defineProps<{
   modelValue: boolean
@@ -29,13 +31,14 @@ const removing = ref('')
 /** 加载批次：切换 workspace / 重开弹窗时丢弃上一批的晚到结果 */
 let generation = 0
 
-async function load(): Promise<void> {
+/** fresh=true 用于移除后的重载：不能共享移除前发出的在途列表请求 */
+async function load(fresh = false): Promise<void> {
   if (!props.workspace) return
   const request = ++generation
   loading.value = true
   error.value = ''
   try {
-    const list = await gitWorktreeList(props.workspace)
+    const list = await gitWorktreeList(props.workspace, fresh)
     if (request !== generation) return
     entries.value = list
   } catch (cause) {
@@ -67,6 +70,16 @@ function branchLabel(entry: GitWorktreeEntry): string {
   return entry.detached ? t('omp.gitDetached') : t('omp.gitWorktreeNoBranch')
 }
 
+/** 该工作树里还在跑的会话数：Windows 上文件被占用时目录改名会失败，提前提醒 */
+function liveSessionCount(path: string): number {
+  return allSessions().filter((session) => {
+    if (session.isDisposed) return false
+    const state = session.state.status
+    if (state.exited || state.exitCode !== null) return false
+    return sameWorkspacePath(session.cwd, path)
+  }).length
+}
+
 async function reveal(entry: GitWorktreeEntry): Promise<void> {
   try {
     await openInApp('explorer', entry.path)
@@ -79,9 +92,17 @@ async function reveal(entry: GitWorktreeEntry): Promise<void> {
 
 async function remove(entry: GitWorktreeEntry): Promise<void> {
   if (removing.value || !entry.managed || entry.isMain) return
+  const live = liveSessionCount(entry.path)
   const confirmed = await confirmDialog({
     title: t('omp.gitWorktreeRemoveTitle'),
-    message: t('omp.gitWorktreeRemoveConfirm', { branch: branchLabel(entry), path: entry.path }),
+    message:
+      live > 0
+        ? t('omp.gitWorktreeRemoveConfirmInUse', {
+            branch: branchLabel(entry),
+            path: entry.path,
+            count: live,
+          })
+        : t('omp.gitWorktreeRemoveConfirm', { branch: branchLabel(entry), path: entry.path }),
     type: 'error',
     confirmButtonText: t('omp.gitWorktreeRemove'),
     cancelButtonText: t('common.cancel'),
@@ -97,8 +118,11 @@ async function remove(entry: GitWorktreeEntry): Promise<void> {
       return
     }
     toast(t('omp.gitWorktreeRemoved'))
+    // 先就地移除，不等下一次 list 往返；真正的目录在 Rust 侧后台删
+    entries.value = entries.value.filter((item) => item.path !== entry.path)
     window.dispatchEvent(new Event(GIT_WORKSPACE_CHANGED_EVENT))
-    await load()
+    window.dispatchEvent(new Event(WORKTREE_CHANGED_EVENT))
+    void load(true)
   } catch (cause) {
     toast(t('omp.gitActionFailed', { reason: cause instanceof Error ? cause.message : String(cause) }), {
       type: 'error',
@@ -157,7 +181,7 @@ async function remove(entry: GitWorktreeEntry): Promise<void> {
         {{ t('omp.gitWorktreeUnmanagedHint') }}
       </p>
       <div class="wt-footer">
-        <MyButton size="small" variant="secondary" :loading="loading" @click="load">
+        <MyButton size="small" variant="secondary" :loading="loading" @click="load()">
           {{ t('omp.gitRefresh') }}
         </MyButton>
       </div>

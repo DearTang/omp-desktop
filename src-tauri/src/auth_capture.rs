@@ -10,6 +10,8 @@
 //! 落盘：应用私有配置目录 `account-tokens.json`（按 providerId 分键，凭据不进
 //! webview localStorage）。下游消费（配额登录态接口等）按供应商取用。
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -524,6 +526,49 @@ pub fn derive_profile(template: &LoginCaptureProfile, provider_id: &str) -> Logi
     }
 }
 
+/* ---------- 登录窗口的一次性数据目录 ---------- */
+
+/// 登录窗口数据目录根：`app_cache_dir()/login-capture`。
+///
+/// 每个登录窗口用**一次性子目录**。WebView2 默认让所有窗口共享同一 user-data
+/// 目录（Cookie / localStorage 全落在里面），上一次登录的会话会让下一次「登录」
+/// 打开即命中上一个账号——窗口闪一下就算登录成功，同一家的第二个账号永远登不进去。
+/// 目录名带时间戳与进程内序号，天然不复用；窗口销毁后尽力删除，进程被强杀留下的
+/// 残留在下次启动时统一回收。
+const CAPTURE_DATA_DIR: &str = "login-capture";
+
+/// 进程内序号：同一毫秒内先后打开两个登录窗口（不同供应商）也不会撞目录。
+static CAPTURE_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn capture_data_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_cache_dir()
+        .map(|dir| dir.join(CAPTURE_DATA_DIR))
+        .map_err(|error| format!("取登录窗口缓存目录失败：{error}"))
+}
+
+fn capture_session_dir(root: &Path, provider_id: &str) -> PathBuf {
+    let stamp_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0);
+    let seq = CAPTURE_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    root.join(format!("{}-{stamp_ms}-{seq}", sanitize_label(provider_id)))
+}
+
+/// 启动时清空登录抓取缓存：强杀进程时窗口销毁回调不会跑，残留目录只占磁盘
+/// （新窗口永远用新目录，不复用旧会话）。启动阶段没有登录窗口，删除安全。
+pub fn initialize(app: &tauri::AppHandle) {
+    let Ok(root) = capture_data_root(app) else {
+        return;
+    };
+    if let Err(error) = std::fs::remove_dir_all(&root) {
+        if root.exists() {
+            log::warn!("清理登录抓取缓存失败：{error}");
+        }
+    }
+}
+
 /// 打开登录窗口并开始轮询（按档案渲染扫描脚本）。抓到候选后：取第一个落盘、
 /// 广播 `auth://token-captured`（只带元信息）、关窗。
 ///
@@ -588,6 +633,13 @@ fn open_and_watch(
         return Ok(());
     }
 
+    // 一次性数据目录：不复用上一次登录留下的 Cookie / localStorage。
+    // 「窗口已存在」走上面的聚焦分支，不建目录。
+    let data_root = capture_data_root(&app)?;
+    let data_dir = capture_session_dir(&data_root, &profile.provider_id);
+    std::fs::create_dir_all(&data_dir)
+        .map_err(|error| format!("创建登录窗口数据目录失败：{error}"))?;
+
     let probe = probe_script(&profile);
     // Cookie 罐按 URL 查询（WebView2 需要完整 URL），且**登录常被重定向到另一个
     // 站点**：档案写的是 platform.minimaxi.com，实测登录后停在 platform.minimax.cn。
@@ -608,6 +660,8 @@ fn open_and_watch(
         .inner_size(WINDOW_SIZE.0, WINDOW_SIZE.1)
         // 与主窗口同一串（含 HideCursorWhileTyping 开关），见 WEBVIEW_BROWSER_ARGS
         .additional_browser_args(crate::WEBVIEW_BROWSER_ARGS)
+        // 每个登录窗口独立 user-data 目录：共享时会带着上一个账号的登录态打开
+        .data_directory(data_dir.clone())
         .initialization_script(&probe)
         .on_navigation(move |url| {
             if !url.path().contains(CAPTURE_MARKER) {
@@ -626,9 +680,35 @@ fn open_and_watch(
             handle_capture_payload(&nav_app, &nav_provider_id, &kind, &encoded);
             false
         })
-        .build()
-        .map_err(|error| format!("创建登录窗口失败：{error}"))?;
+        .build();
+    let window = match window {
+        Ok(window) => window,
+        Err(error) => {
+            // 建窗失败时目录没人管，当场回收
+            let _ = std::fs::remove_dir_all(&data_dir);
+            return Err(format!("创建登录窗口失败：{error}"));
+        }
+    };
     log::info!("登录抓取窗口已打开：{}（{}）", profile.label, profile.provider_id);
+
+    // 窗口销毁后回收一次性目录：WebView2 子进程还会占用一会儿，延迟再删；
+    // 删不掉也无害——下次启动的 initialize 会统一回收。
+    // 用普通线程而不是 async 任务：删 profile 目录是同步文件操作，放在 tokio worker
+    // 上会阻塞其他会话的帧处理。
+    let cleanup_dir = data_dir.clone();
+    window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            let dir = cleanup_dir.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1500));
+                if dir.exists() {
+                    if let Err(error) = std::fs::remove_dir_all(&dir) {
+                        log::warn!("登录窗口数据目录清理失败（下次启动回收）：{error}");
+                    }
+                }
+            });
+        }
+    });
 
     // 兜底通道：标题轮询（title 通道可能被长度截断，解码失败必须留痕）
     let watcher = app.clone();
@@ -1183,6 +1263,22 @@ mod tests {
         assert_eq!(sanitize_label("open router/x"), "open_router_x");
         assert_eq!(sanitize_label("***"), "___");
         assert_eq!(sanitize_label(""), "default");
+    }
+
+    /// 登录窗口必须每次拿到全新的 user-data 目录：复用目录会带上前一个账号的
+    /// Cookie / localStorage，第二个账号点「登录」时页面已是登录态，直接抓到旧会话。
+    #[test]
+    fn capture_session_dirs_are_never_reused() {
+        let root = Path::new("login-capture");
+        let first = capture_session_dir(root, "minimax");
+        let second = capture_session_dir(root, "minimax");
+        assert_ne!(first, second);
+        assert!(first.starts_with(root));
+        let name = first
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default();
+        assert!(name.starts_with("minimax-"), "目录名应带 provider 前缀：{name}");
     }
 
     #[test]

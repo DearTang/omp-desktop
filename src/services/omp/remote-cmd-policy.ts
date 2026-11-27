@@ -211,6 +211,7 @@ const WRITE_EXPLICIT: Record<string, true> = {
   'git_init': true,
   'git_worktree_create': true,
   'git_worktree_remove': true,
+  'git_operation': true,
   // 插件：安装 / 卸载会落盘并执行插件代码
   'plugin_install': true,
   'plugin_uninstall': true,
