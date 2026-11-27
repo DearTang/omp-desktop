@@ -4154,7 +4154,7 @@ onBeforeUnmount(() => {
 
 .project-branch-icon {
   flex-shrink: 0;
-  font-size: 11px;
+  font-size: $fs-xs;
   opacity: 0.7;
 }
 
@@ -4170,7 +4170,7 @@ onBeforeUnmount(() => {
   border-radius: 2px;
   background: var(--bg-surface);
   color: var(--accent);
-  font-size: 10px;
+  font-size: $fs-xs;
 }
 
 .project-flex {
