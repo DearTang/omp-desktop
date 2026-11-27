@@ -6,6 +6,7 @@ mod apps;
 mod account_tokens;
 mod approval_overlay;
 mod auth_capture;
+mod builtin_skills;
 mod capabilities;
 mod clipboard_files;
 mod context_files;
@@ -197,6 +198,8 @@ pub fn run() {
             system::bootstrap(app.handle());
             // 路径护栏扩展预置：写进应用自己的 app_data，不碰用户的 ~/.omp
             path_guard::initialize(app.handle());
+            // 内置技能：缺失才写入用户技能目录，已存在不覆盖（用户可能改过）
+            builtin_skills::initialize();
             // 审批档位 overlay：清掉上次进程遗留的文件（会话进程随本进程退出而终止）
             approval_overlay::initialize(app.handle());
             // 会话注入文件（--append-system-prompt 的落盘载体）：同样清遗留
@@ -288,6 +291,7 @@ pub fn run() {
                 agent::agent_stop,
                 approval_overlay::set_approval_overlay,
                 approval_overlay::set_plan_pending,
+                approval_overlay::set_session_mcp_allowed,
                 session_plan::save_session_plan,
                 session_plan::load_session_plan,
                 session_plan::remove_session_plan,
@@ -383,6 +387,7 @@ pub fn run() {
                 git::git_commit,
                 git::git_create_branch,
                 git::git_switch_branch,
+                git::git_checkout_remote_branch,
                 git::git_pull,
                 git::git_push,
                 git::git_fetch,

@@ -13,7 +13,7 @@ import { useLocale } from '@/composables/useLocale'
 import { MyButton, MyDialog, MyDropdown, MyIcon, MyPopover, MySelect, MyToggle, MyTooltip, confirmDialog, confirmDialogAction, notify, toast, isImeKeyEvent } from '@/components/MyUI'
 import type { MyDropdownItem, SelectOption } from '@/components/MyUI'
 import ComposerTextarea from './components/ComposerTextarea.vue'
-import { openInApp, pickFolder, gitWorktreeCreate, listContextFiles, setPlanPending, setMcpSessionOverride } from '@/api/omp/commands'
+import { openInApp, pickFolder, gitWorktreeCreate, listContextFiles, setPlanPending, setMcpSessionOverride, setSessionMcpOverlay } from '@/api/omp/commands'
 import { canInvokeCommands, isTauriRuntime, listenChannel } from '@/api/omp/bridge'
 import { requestUsageRefresh } from '@/services/omp/usage-refresh'
 import { REMOTE_SESSION_STARTED_EVENT } from '@/services/omp/remote-mirror'
@@ -28,6 +28,7 @@ import {
 import { projectNameOf, useOmpTasksStore } from '@/stores/modules/omp-tasks'
 import { useOmpAutoswitchStore } from '@/stores/modules/omp-autoswitch'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
+import { isWorktreeWorkspace, rememberWorktreeOwner, sameWorkspacePath, worktreeOwnerOf } from '@/services/omp/worktree-owners'
 import { useOmpTerminalStore } from '@/stores/modules/omp-terminal'
 import { useOmpPromptsStore } from '@/stores/modules/omp-prompts'
 import { OMP_OPEN_TARGETS, OPEN_TARGET_LABEL_KEYS, type OmpOpenTarget } from '@/config/ompOpen'
@@ -65,6 +66,7 @@ import {
 } from '@/services/omp/session-namer'
 import { stdinDisconnectNotice } from '@/services/omp/omp-compat'
 import { useOmpHealth } from '@/composables/useOmpHealth'
+import { fetchLiveMcpReloadMinVersion, isLiveMcpReloadSupported } from '@/services/omp/recommended-version'
 import {
   acknowledgeTaskFailure,
   allSessions,
@@ -111,6 +113,7 @@ import SubagentPanel from './components/SubagentPanel.vue'
 import BtwPanel from './components/BtwPanel.vue'
 import WorkflowPanel from './components/WorkflowPanel.vue'
 import GitBranchPicker from './components/GitBranchPicker.vue'
+import { useWorkspaceGitStatus } from './components/use-git-status'
 import { type NewSessionBranchChoice } from './components/session-branch'
 import VsCodeIcon from './components/VsCodeIcon.vue'
 import { composerStateKey, discardComposerState, useComposerExtras } from './components/composer-extras'
@@ -154,6 +157,8 @@ const settings = useOmpSettingsStore()
 const health = useOmpHealth()
 /** 新会话的 MCP 默认加载集（全局启用 − 设置页排除）；createSession 与能力面板共用 */
 const mcpDefaultSet = useMcpDefaultSet()
+/** 本机 omp 能否把会话级 MCP 开关热生效（能力面板文案与开关路径共用） */
+const mcpLiveReload = ref(false)
 /** 会话失败的环境故障引导框只自动弹一次（每次应用生命周期），之后仅 toast 原因 */
 let envGuideShown = false
 const tasksStore = useOmpTasksStore()
@@ -911,14 +916,23 @@ const welcomeFileActiveOptionId = computed(() =>
 )
 
 /**
+ * 当前项目的归属路径：会话在独立 worktree 里时归到它的源项目。
+ * 工作目录本身仍用 currentProjectPath（文件树 / git / 终端都跟着真实目录走）。
+ */
+const currentProjectHome = computed(() => {
+  const path = currentProjectPath.value
+  return path ? worktreeOwnerOf(path) || path : ''
+})
+
+/**
  * 当前项目名（只读）：来自项目设置对话框的命名，未命名时用目录名。
  * 顶部只做展示与切换，改名一律走项目右键菜单 → 项目设置对话框。
  */
 const currentProjectName = computed(() =>
-  currentProjectPath.value ? projectsStore.projectNameOf(currentProjectPath.value) : t('omp.selectProject'),
+  currentProjectHome.value ? projectsStore.projectNameOf(currentProjectHome.value) : t('omp.selectProject'),
 )
 
-const currentProjectType = computed(() => projectsStore.projectTypeOf(currentProjectPath.value))
+const currentProjectType = computed(() => projectsStore.projectTypeOf(currentProjectHome.value))
 
 /* ---------- 业务类型失效校验：业务类型被删除后，启动该项目会话时要求重选 ---------- */
 
@@ -1060,8 +1074,10 @@ const typeChoiceCopy = computed(() =>
 
 watch(
   () => activeTask.value?.workspace,
-  (cwd) => {
-    if (!cwd) return
+  (workspace) => {
+    if (!workspace) return
+    // 工作树会话的业务类型记在源项目上（工作树目录每次都新，不能各自存一份）
+    const cwd = worktreeOwnerOf(workspace) || workspace
     const type = projectsStore.projectTypeOf(cwd)
     if (promptsStore.businessTypes.includes(type) || typePromptedPaths.has(cwd)) return
     // 项目携带的业务类型已不存在（被删除）：弹窗要求重新选择
@@ -1074,6 +1090,26 @@ watch(
 const currentProjectTitle = computed(() =>
   currentProjectPath.value ? `${currentProjectName.value} · ${currentProjectPath.value}` : t('omp.selectProject'),
 )
+
+/**
+ * 会话态顶栏的分支条（只读）：复用文件树 / 分支条同一份 git 状态源，
+ * 自带 20s 轮询 + GIT_WORKSPACE_CHANGED_EVENT 刷新（Git 面板切分支后自动跟上）。
+ */
+const sessionGit = useWorkspaceGitStatus(() => activeTask.value?.workspace)
+const sessionBranchLabel = computed(() => {
+  const status = sessionGit.status.value
+  if (!status?.isRepository) return ''
+  return status.detached || !status.branch ? t('omp.gitDetached') : status.branch
+})
+/**
+ * 会话是否跑在独立 worktree 里：worktree 目录不登记为项目（新建任务只登记项目根），
+ * 用「工作区不在项目登记表」区分主检出会话与隔离会话。
+ * shortcut: 用户手工把 worktree 路径登记成项目会判错，出现时改用 git_worktree_list 判定
+ */
+const sessionInWorktree = computed(() => {
+  const workspace = activeTask.value?.workspace
+  return !!workspace && isWorktreeWorkspace(workspace)
+})
 
 /* ---------- 顶部栏工具：打开方式 / 底部终端 ---------- */
 
@@ -1110,7 +1146,9 @@ async function openWith(target: OmpOpenTarget) {
   }
   try {
     await openInApp(target, path)
-    if (target === 'vscode') settings.setActiveWorkspace(path)
+    // 当前项目仍是源项目：会话在 worktree 里只说明这一条会话的工作目录，
+    // 把 wt 目录设为 activeWorkspace 会让之后的欢迎态新会话落进隔离树
+    if (target === 'vscode') settings.setActiveWorkspace(currentProjectHome.value || path)
     toast(t('omp.openedWith', { app: t(OPEN_TARGET_LABEL_KEYS[target]), name: currentProjectName.value }), {
       type: 'success',
     })
@@ -1139,6 +1177,8 @@ const projectOptions = computed(() => {
   const push = (path: string) => {
     const trimmed = (path ?? '').trim()
     if (!trimmed || seen.has(trimmed) || projectsStore.isProjectArchived(trimmed)) return
+    // 工作树目录不是项目：它的会话归到源项目，选择器里也不该出现
+    if (isWorktreeWorkspace(trimmed)) return
     seen.add(trimmed)
     options.push({
       path: trimmed,
@@ -1831,12 +1871,54 @@ async function restartSession(reasonKey: string, params?: Record<string, unknown
 
 const restartSessionForMemories = (): Promise<void> => restartSession('omp.sessionMemoryRestartDone')
 
+/** omp 侧 settings 文件轮询 500ms + debounce 200ms：留到 900ms 再发 `/mcp reload` */
+const MCP_OVERLAY_SETTLE_MS = 900
+/**
+ * 能力门槛等待上限：开关是交互动作，不为一条补充信息卡住。
+ *
+ * 远端配置拉取与建议版本共用缓存；超过这个时间还没回来就按「不支持」处理
+ * （走重启，语义与改造前一致），拉取本身继续跑，下次开关直接用缓存。
+ */
+const LIVE_MCP_GATE_WAIT_MS = 1_500
+
+/**
+ * 本机 omp 是否支持会话级 MCP 热重载（RPC 侧 `/mcp reload` 真正重连）。
+ *
+ * 门槛来自远端 `omp-recommended.json` 的 `liveMcpReloadMinVersion`：那个键缺席
+ * 说明 omp 还没发布该能力（旧版只在 TUI 里重连，RPC 分支是空操作）。
+ */
+async function canLiveReloadMcp(): Promise<boolean> {
+  const current = health.current.value
+  if (!current) return false
+  const min = await Promise.race([
+    fetchLiveMcpReloadMinVersion(),
+    new Promise<string>((resolve) => setTimeout(() => resolve(''), LIVE_MCP_GATE_WAIT_MS)),
+  ])
+  return isLiveMcpReloadSupported(current, min)
+}
+
+/** 版本检测出结果 / 换版本后重判一次：能力面板的提示文案与开关路径必须同一口径 */
+watch(
+  () => health.current.value,
+  () => {
+    void canLiveReloadMcp().then((supported) => {
+      mcpLiveReload.value = supported
+    })
+  },
+  { immediate: true },
+)
+
 /**
  * 能力面板里翻转某 MCP 服务器的「本会话」开关。
  *
- * 写覆盖表后**必须重启会话**：`disabledExtensions` 只在 omp 启动建工具集时读一次
- * （没有配置 watcher，与 `browser.enabled` / `mcp.enableProjectConfig` 不同），
- * 热改文件不会让已加载的服务器消失或出现。重启走 --resume，历史不丢。
+ * 两条路径，按引擎能力选：
+ *
+ * 1. **热重载**（omp ≥ `liveMcpReloadMinVersion`）：改写本会话的 `--config` overlay
+ *    并下发 `/mcp reload`。omp 对 overlay 文件挂了配置轮询（500ms + 200ms debounce），
+ *    改完约 0.7s 引擎里的 `disabledExtensions` 就是新值，随后重连 MCP 完成工具
+ *    重绑——会话进程不重启，历史、连接与运行态全部保留。
+ * 2. **重启会话**（旧版引擎）：`disabledExtensions` 只在启动建工具集时读一次，
+ *    热改文件不会让已加载的服务器消失或出现，只能重启。走 --resume，历史不丢。
  *
  * 覆盖表的键是 sessionId：重启铸新 tabId，但 resume 延用同一个会话 id，
  * 所以「本会话临时打开」能跨重启存活，而关掉会话重开即回默认集。
@@ -1876,6 +1958,26 @@ async function onToggleSessionMcp(name: string, allowed: boolean, unlisted = fal
   }
   setSessionMcpAllowed(sessionId, name, allowed, unlisted)
   const key = allowed ? 'omp.capMcpSessionEnabled' : 'omp.capMcpSessionBlocked'
+  const task = activeTask.value
+  if (task && (await canLiveReloadMcp())) {
+    try {
+      // 与 spawn 时同一口径：默认集 ∪ 本会话打开 − 本会话关闭
+      const allowedSet = resolveSessionMcpAllowed(sessionId, mcpDefaultSet.defaultSetFor(task.workspace))
+      await setSessionMcpOverlay(task.tabId, allowedSet, task.workspace)
+      // omp 的 settings 轮询（500ms）+ debounce（200ms）：等新名单落进引擎再触发重连
+      await new Promise((resolve) => setTimeout(resolve, MCP_OVERLAY_SETTLE_MS))
+      await session.prompt('/mcp reload', 'followUp', undefined, true)
+      toast(t(key, { mcp: name }), { type: 'success' })
+      return
+    } catch (error) {
+      // overlay 没写成 / 命令没下发：回落重启，语义与改造前一致（历史不丢）
+      logWarn('mcp', '会话级 MCP 热重载失败，回落重启', {
+        session: sessionId,
+        server: name,
+        reason: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
   await restartSession(key, { mcp: name })
 }
 
@@ -1900,7 +2002,7 @@ watch(
 )
 
 /**
- * 侧栏项目组头的「文件树」按钮 → 展开副窗口的「项目文件」tab。
+ * 侧栏项目组头的「文件树」按钮 → 展开副窗口的「项目」tab。
  *
  * 不再要求先开会话：副窗口在欢迎态也渲染（只留项目文件 / Git 两个项目级 tab），
  * git 与文件查看都按当前项目打开。工作区不一致时仍要提示：树以当前项目为根，
@@ -1912,7 +2014,7 @@ function onOpenFileTree(event: Event): void {
     toast(t('omp.pickWorkspace'), { type: 'info' })
     return
   }
-  if (cwd && cwd !== currentProjectPath.value) {
+  if (cwd && !sameWorkspacePath(cwd, currentProjectHome.value)) {
     toast(t('omp.fileTreeOtherProject'), { type: 'info' })
     return
   }
@@ -2129,6 +2231,8 @@ async function prepareSessionWorktree(
     const created = await gitWorktreeCreate(workspace, options)
     // 对返回字段容错：mock/旧后端可能给空对象，直接取 .path 会 TypeError
     if (!created?.path) throw new Error(t('omp.worktreeCreateEmpty'))
+    // 登记归属：会话侧栏归到源项目，工作树本身不作为新项目出现
+    rememberWorktreeOwner(created.path, created.sourceCwd || workspace)
     toast(t('omp.worktreeCreated', { branch: created.branch }), { type: 'info' })
     // sourceCwd 一并带回：回收孤儿 worktree 时 Rust 侧的 git 命令必须在源仓库里执行
     return { workspace: created.path, worktreePath: created.path, sourceCwd: workspace }
@@ -2157,7 +2261,7 @@ async function shouldOfferProjectInit(workspace: string, text: string): Promise<
   // 用户自己发斜杠命令（含 /init）：不抢在他前面再插一次初始化
   if (text.startsWith('/')) return false
   // 记忆键与文案都用源项目：worktree 路径每次都带新时间戳，用它会每次重新询问
-  const projectPath = currentProjectPath.value || workspace
+  const projectPath = currentProjectHome.value || workspace
   const declinedKey = `${PROJECT_INIT_DECLINED_PREFIX}${projectPath}`
   if (localStorage.getItem(declinedKey) === '1') return false
   const files = await listContextFiles(workspace).catch(() => null)
@@ -3044,7 +3148,10 @@ onBeforeUnmount(() => {
          落在同一条 44px 顶排上，窗口键也才能贴在它右端而不是悬在卡片上沿。
          deep：整排空白处是 Tauri 拖拽区（双击最大化同样由 Tauri 接管），按钮/下拉自动豁免 -->
     <div ref="projectBarEl" class="project-bar" data-tauri-drag-region="deep">
+      <!-- 会话态锁项目：会话与目录绑定，切换项目等于换掉当前会话；
+           这里只读展示项目名，分支另起一条只读 chip。欢迎态仍可切换 / 新建项目。 -->
       <ProjectMenu
+        v-if="!activeTask || !activeSession"
         :options="projectOptions"
         :current-path="currentProjectPath"
         placement="bottom-start"
@@ -3058,6 +3165,30 @@ onBeforeUnmount(() => {
           <MyIcon name="ChevronDown" class="project-picker-arrow" />
         </button>
       </ProjectMenu>
+      <button
+        v-else
+        type="button"
+        class="project-picker is-locked"
+        :title="`${currentProjectTitle} · ${t('omp.gitBranchLockedHint')}`"
+      >
+        <ProjectTypeBadge v-if="currentProjectPath" :type="currentProjectType" />
+        <MyIcon :name="currentProjectPath ? 'Folder' : 'FolderAdd'" class="project-picker-icon" />
+        <span class="project-picker-name">{{ currentProjectName }}</span>
+      </button>
+      <span
+        v-if="activeTask && activeSession && sessionBranchLabel"
+        class="project-branch"
+        :class="{ 'is-worktree': sessionInWorktree }"
+        :title="
+          sessionInWorktree
+            ? t('omp.gitBranchWorktreeHint', { branch: sessionBranchLabel })
+            : sessionBranchLabel
+        "
+      >
+        <MyIcon name="Share" class="project-branch-icon" />
+        <span class="project-branch-name">{{ sessionBranchLabel }}</span>
+        <span v-if="sessionInWorktree" class="project-branch-badge">{{ t('omp.gitWorktreeBadge') }}</span>
+      </span>
       <!-- 会话名称框：顶栏居中（左项目 / 中会话）。放在这里而不是会话卡片里——
            信息栏位置有限，窄窗口下次级读数会被逐级收纳，名称是最占宽度的一项；
            顶栏本就为它留着一片空白（两个 project-flex 之间）。单击展开/收起
@@ -3202,6 +3333,7 @@ onBeforeUnmount(() => {
           <div class="session-stream" :style="{ '--composer-h': `${composerHeightPx}px` }">
             <TranscriptPane
             :session="activeSession"
+            :live-mcp-reload="mcpLiveReload"
             @run-slash="runSlashCommand"
             @plan-run="runPlanConfirm"
             @plan-adjust="composerRef?.focus()"
@@ -3398,6 +3530,7 @@ onBeforeUnmount(() => {
             <GitBranchPicker
               v-model="newSessionBranch"
               :workspace="currentProjectPath"
+              :prompt-text="welcomeDraft"
               @manage="openGitPanelSurface"
             />
 
@@ -3974,7 +4107,10 @@ onBeforeUnmount(() => {
   border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
   min-height: var(--chrome-top-height);
-  background: var(--glass-bg);
+  /* 与左侧栏、新建任务输入卡同一块玻璃底：此前用更透的 --glass-bg，
+     顶排与侧栏/输入卡并排时是三种灰度 */
+  background: var(--glass-bg-strong);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
 
   /* el-dropdown 为 inline-flex：不放开收缩约束，长项目名会把「+」挤出可视区 */
   > :deep(.el-dropdown) {
@@ -4028,6 +4164,59 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
   font-size: 10px;
   color: var(--text-disabled);
+}
+
+/* 会话态：项目名只读（不弹下拉、无 hover 反馈） */
+.project-picker.is-locked {
+  cursor: default;
+
+  &:hover {
+    border-color: transparent;
+    background: transparent;
+    color: var(--text-secondary);
+  }
+}
+
+/* 会话态当前分支：纯展示，无交互（切分支走右侧 Git 面板） */
+.project-branch {
+  display: inline-flex;
+  align-items: center;
+  gap: $space-1;
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 180px;
+  padding: 2px $space-2;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-md;
+  color: var(--text-tertiary);
+  font-size: $fs-xs;
+
+  &.is-worktree {
+    color: var(--accent);
+    border-color: var(--accent-subtle);
+    background: var(--accent-subtle);
+  }
+}
+
+.project-branch-icon {
+  flex-shrink: 0;
+  font-size: 11px;
+  opacity: 0.7;
+}
+
+.project-branch-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-branch-badge {
+  flex-shrink: 0;
+  padding: 0 4px;
+  border-radius: 2px;
+  background: var(--bg-surface);
+  color: var(--accent);
+  font-size: 10px;
 }
 
 .project-flex {
@@ -4758,6 +4947,12 @@ onBeforeUnmount(() => {
   /* 项目选择器只留图标：顶排按钮已排满，名称占的那 50 余像素正是溢出的来源。
      完整项目名仍在按钮 title 与欢迎态 chip 里，不丢信息。 */
   .project-picker-name {
+    display: none;
+  }
+
+  /* 分支条同理：窄屏只留分支图标，完整分支名在 title 里 */
+  .project-branch-name,
+  .project-branch-badge {
     display: none;
   }
 

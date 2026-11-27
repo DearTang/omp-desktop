@@ -213,14 +213,24 @@ pub(crate) fn disabled_extensions_for_session(
     let Some(allowed) = mcp_allowed else {
         return Vec::new();
     };
-    let mut all = read_disabled_extensions(cwd);
-    all.extend(mcp_disabled_entries(
+    merge_disabled_extensions(
+        read_disabled_extensions(cwd),
         &crate::capabilities::registered_mcp_server_names(cwd),
         allowed,
-    ));
-    all.sort();
-    all.dedup();
-    all
+    )
+}
+
+/// 并集 + 白名单反算（纯函数，便于单测）：基础禁用项原样保留，再补上
+/// 「全部已登记服务器 − 允许集」的 `mcp:<name>` 条目。
+fn merge_disabled_extensions(
+    mut base: Vec<String>,
+    all_servers: &[String],
+    allowed: &[String],
+) -> Vec<String> {
+    base.extend(mcp_disabled_entries(all_servers, allowed));
+    base.sort();
+    base.dedup();
+    base
 }
 
 /// 白名单反算（纯函数，便于单测）：全部已登记服务器 − 允许集，折成 `mcp:<name>` 条目。
@@ -467,6 +477,49 @@ pub async fn set_plan_pending(
     })
     .await
     .map_err(|error| format!("计划待确认写入任务异常：{error}"))?
+}
+
+/// 会话级 MCP 开关的热生效：重算白名单并写回本会话的 `--config` overlay，
+/// **不重启会话进程**。
+///
+/// omp 把 `--config` overlay 也纳入了配置轮询（`config/settings.ts` 的
+/// `startWatching`：500ms 轮询 + 200ms debounce），改完约 0.7s 后
+/// `disabledExtensions` 就是新值；前端随后发一条 `/mcp reload` 触发 MCP
+/// 重新发现即生效。前提是引擎把 RPC 侧的 `/mcp reload` 接到真实重连
+/// （旧版只在 TUI 里重连，RPC 是空实现），所以调用方必须先做能力判定，
+/// 判定不过就走原来的重启路径。
+///
+/// 与另两条 overlay 写入路径同一把按 tab 的锁、同一种「读-改-写」：
+/// approvalMode / memory / todo 三类键原样带回，否则会静默摘掉记忆禁用或
+/// 把用户全局禁用的技能放出来。
+#[tauri::command]
+pub async fn set_session_mcp_allowed(
+    app: tauri::AppHandle,
+    tab_id: String,
+    workspace: Option<String>,
+    allowed: Vec<String>,
+) -> Result<(), String> {
+    let lock = lock_handle(&tab_id);
+    tauri::async_runtime::spawn_blocking(move || {
+        // 句柄先于 guard 声明（move 进闭包），guard 才不会提前释放
+        let _guard = lock.lock_ignore_poison();
+        let dir = overlay_dir(&app)?;
+        let path = dir.join(format!("{}.yml", safe_tab_id(&tab_id)));
+        if !path.is_file() {
+            return Err(format!("会话 {tab_id} 没有运行中的配置 overlay"));
+        }
+        let memory_off = memory_off_in_file(&path);
+        let mode = approval_mode_in_file(&path);
+        let pending = plan_pending_in_file(&path);
+        let disabled = disabled_extensions_for_session(Some(&allowed), workspace.as_deref());
+        crate::file_storage::atomic_write(
+            &path,
+            render_overlay(mode.as_deref(), memory_off, pending, &disabled).as_bytes(),
+        )
+        .map_err(|error| format!("写入会话 MCP 名单失败：{error}"))
+    })
+    .await
+    .map_err(|error| format!("会话 MCP 名单写入任务异常：{error}"))?
 }
 
 /// 读回 overlay 里「记忆已关」的标记。
@@ -850,6 +903,30 @@ mod tests {
         let mut some = super::mcp_disabled_entries(&servers, &[" mem0 ".to_string(), String::new()]);
         some.sort();
         assert_eq!(some, vec!["mcp:dbx", "mcp:obsidian"]);
+    }
+
+    /// 热改会话 MCP 名单（`set_session_mcp_allowed`）用的合并口径：基础层
+    /// （全局/项目 `disabledExtensions`）原样保留，只重算 `mcp:` 那部分。
+    ///
+    /// 覆盖写空的后果：全局关掉的 skill 在本会话复活；重复条目的后果：
+    /// 同一服务器被写两遍（数组整体替换，不影响语义但每次开关都在涨文件）。
+    #[test]
+    fn merge_disabled_extensions_keeps_base_and_recomputes_mcp() {
+        let base = vec![
+            "skill:docx".to_string(),
+            "mcp:legacy".to_string(),
+            "skill:xlsx".to_string(),
+        ];
+        let servers = vec!["dbx".to_string(), "mem0".to_string(), "legacy".to_string()];
+        let merged = super::merge_disabled_extensions(base.clone(), &servers, &["mem0".to_string()]);
+        assert_eq!(
+            merged,
+            vec!["mcp:dbx", "mcp:legacy", "skill:docx", "skill:xlsx"],
+            "基础层保留、mcp 段按新允许集重算、去重排序"
+        );
+        // 允许集包含基础层已禁的条目时同样只出现一次（去重）
+        let merged = super::merge_disabled_extensions(base, &servers, &servers);
+        assert_eq!(merged, vec!["mcp:legacy", "skill:docx", "skill:xlsx"]);
     }
 
     /// 全局与项目两层的 `disabledExtensions` 必须并进本会话的名单。

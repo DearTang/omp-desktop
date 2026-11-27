@@ -2,17 +2,15 @@
  * 会话自动命名：用一个不落盘的临时 omp RPC 会话，
  * 把用户首条消息总结成不超过 AUTO_TITLE_LENGTH 个字的会话标题。
  *
- * 与 prompt-optimizer 同构（start → prompt → 轮询等待 → 取最后一条 assistant → dispose），
- * 但标题是纯 UI 元信息：任何失败都不该影响用户流程，所以这里**不抛错**，
+ * 问答过程见 oneshot.askOnce（start → prompt → 轮询 → dispose），
+ * 标题是纯 UI 元信息：任何失败都不该影响用户流程，所以这里**不抛错**，
  * 一律返回空字符串，由调用方回落到截取式命名。
  *
- * 必须带 `--no-session`：否则这个一次性会话会和其他会话一样被写成 JSONL，
- * 侧栏扫描时它和真实会话长得一模一样——每个自动命名的会话旁边都会多出一条空会话。
+ * 一次性会话必须不落盘（`--no-session`），理由见 oneshot。
  */
 import { i18n } from '@/languages'
-import { OmpSession } from './rpc-client'
+import { askOnce } from './oneshot'
 
-const POLL_INTERVAL_MS = 200
 const NAME_TIMEOUT_MS = 60_000
 
 /**
@@ -31,18 +29,6 @@ export const AUTO_TITLE_LENGTH = 20
 export interface SessionNamerOptions {
   cwd?: string
   model?: string
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
-
-function lastAssistantOf(session: OmpSession): string {
-  for (let index = session.state.messages.length - 1; index >= 0; index -= 1) {
-    const message = session.state.messages[index]
-    if (message.role === 'assistant' && message.text.trim()) return message.text
-  }
-  return ''
 }
 
 /** 去掉模型偶尔加的代码块/引号包裹与换行，标题必须是一行 */
@@ -73,45 +59,18 @@ export async function nameSessionTitle(raw: string, options: SessionNamerOptions
   // 长度从常量插值：提示词里写死数字时，改 AUTO_TITLE_LENGTH 会与送给模型的约束不一致
   const instruction = i18n.global.t('omp.sessionNameInstruction', { n: AUTO_TITLE_LENGTH })
 
-  const session = new OmpSession(`name-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
-  const deadline = Date.now() + NAME_TIMEOUT_MS
   try {
-    await session.start({
-      cwd: options.cwd?.trim() || '.',
-      model: options.model || undefined,
-      thinking: 'minimal',
-      // 标题是纯 UI 元信息，落盘只会给侧栏凭空多出一条空会话：
-      // omp 默认把每个 RPC 会话写成 JSONL，扫描侧栏时它和真实会话一模一样地被列出来。
-      // --no-session 是 omp 自带的 ephemeral 开关；--no-title 关掉 omp 自己的标题生成
-      // （那是另一套机制，会另起一个同样落盘的会话），标题由本模块负责。
-      cliFlags: ['--no-session', '--no-title'],
+    const answer = await askOnce(`${instruction}${text}`, {
+      cwd: options.cwd,
+      model: options.model,
+      timeoutMs: NAME_TIMEOUT_MS,
+      prefix: 'name',
     })
-
-    await session.prompt(`${instruction}${text}`)
-
-    let sawStreaming = false
-    let completed = false
-    while (Date.now() < deadline) {
-      await sleep(POLL_INTERVAL_MS)
-      const last = lastAssistantOf(session)
-      if (session.state.status.streaming) {
-        sawStreaming = true
-        continue
-      }
-      if (sawStreaming || last.trim()) {
-        completed = true
-        break
-      }
-      if (session.state.status.exited) break
-    }
-    if (!completed) return ''
-    const title = sanitizeTitle(lastAssistantOf(session))
+    const title = sanitizeTitle(answer)
     // 超长说明模型没守住约束：按字符截断，别把整个标题判废（截断后通常仍是有效概括）
     return Array.from(title).slice(0, AUTO_TITLE_LENGTH).join('')
   } catch {
     // 命名失败不影响会话使用：侧栏继续用截取式标题
     return ''
-  } finally {
-    session.dispose()
   }
 }

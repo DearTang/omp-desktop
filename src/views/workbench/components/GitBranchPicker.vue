@@ -14,6 +14,7 @@ import { MyButton, MyIcon, MyInput, MyPopover, toast, promptDialog } from '@/com
 import { useLocale } from '@/composables/useLocale'
 import { gitBranches, gitInit, gitStatus, gitWorktreeList } from '@/api/omp/commands'
 import type { GitBranchEntry, GitStatus, GitWorktreeEntry } from '@/api/omp/types'
+import { generateBranchName } from '@/services/omp/branch-name'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import {
   resolveNewSessionBranch,
@@ -26,6 +27,8 @@ const props = defineProps<{
   workspace: string
   /** 当前选择（null = 正在加载 / 无可用分支） */
   modelValue: NewSessionBranchChoice | null
+  /** 用户已写下的任务描述（欢迎页草稿）：AI 生成分支名的输入 */
+  promptText?: string
 }>()
 
 const emit = defineEmits<{
@@ -167,6 +170,40 @@ async function createBranch(): Promise<void> {
   open.value = false
 }
 
+const generating = ref(false)
+
+/**
+ * AI 生成分支名：拿用户已写的任务描述命名，成功即按「新分支」选择切过去
+ * （与会话启动流程同一语义：建会话时创建并检出到独立 worktree）。
+ * 描述在点击瞬间快照，生成期间改草稿不影响这一单。
+ */
+async function aiGenerateBranch(): Promise<void> {
+  if (generating.value) return
+  const prompt = props.promptText?.trim() ?? ''
+  if (!prompt) {
+    toast(t('omp.gitBranchAiEmpty'), { type: 'info' })
+    return
+  }
+  generating.value = true
+  try {
+    const name = await generateBranchName(prompt, {
+      cwd: props.workspace,
+      taken: [...branches.value.map((branch) => branch.name), ...occupied.value],
+    })
+    emitChoice({ name, isNew: true, isCurrent: false })
+    open.value = false
+  } catch (cause) {
+    toast(
+      t('omp.gitBranchAiFailed', {
+        reason: cause instanceof Error ? cause.message : String(cause),
+      }),
+      { type: 'error' },
+    )
+  } finally {
+    generating.value = false
+  }
+}
+
 async function initialize(): Promise<void> {
   if (initializing.value) return
   initializing.value = true
@@ -277,6 +314,16 @@ function manage(): void {
           <button type="button" class="branch-action" @click="createBranch">
             <MyIcon name="Plus" />
             <span>{{ t('omp.gitBranchCreate') }}</span>
+          </button>
+          <button
+            type="button"
+            class="branch-action"
+            :disabled="generating"
+            :title="t('omp.gitBranchAiCreate')"
+            @click="aiGenerateBranch"
+          >
+            <MyIcon name="MagicStick" />
+            <span>{{ generating ? t('omp.gitBranchAiGenerating') : t('omp.gitBranchAiCreate') }}</span>
           </button>
         </template>
 
@@ -452,9 +499,14 @@ function manage(): void {
   text-align: left;
   cursor: pointer;
 
-  &:hover {
+  &:hover:not(:disabled) {
     background: var(--bg-elevated);
     color: var(--text-primary);
+  }
+
+  &:disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
   }
 }
 

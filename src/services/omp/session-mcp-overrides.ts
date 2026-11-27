@@ -8,8 +8,10 @@
  * 那个「允许集」：设置页的白名单（常驻）∪ 本会话临时打开 − 本会话临时关闭。
  *
  * omp 没有运行时 MCP 增删的 RPC 命令，`/mcp enable|disable` 只会写全局 `mcp.json`；
- * overlay 的 `disabledExtensions` 是唯一只影响本进程的通道，但它只在启动时读一次
- * ——切换必须重启会话（走 --resume，历史不丢）。
+ * overlay 的 `disabledExtensions` 是唯一只影响本进程的通道。它的生效方式取决于引擎：
+ * 新引擎（RPC 侧 `/mcp reload` 会真正重连，门槛见 `omp-recommended.json` 的
+ * `liveMcpReloadMinVersion`）改写 overlay 后下发一次 `/mcp reload` 即热生效；
+ * 旧引擎只在启动建工具集时读一次，切换必须重启会话（走 --resume，历史不丢）。
  *
  * ## 全局停用的服务器：唯一例外要落盘
  *

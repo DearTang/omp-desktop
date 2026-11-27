@@ -1948,11 +1948,73 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
           { path: 'docs/legacy.md', kind: 'renamed', section: 'staged', originalPath: 'docs/old.md', added: 0, removed: 0 },
         ],
       } as T
-    case 'git_branches':
-      return [
-        { name: 'master', isCurrent: true, upstream: 'origin/master', commit: 'e1c9bc4', timestamp: 1_790_493_573 },
-        { name: 'feature/git-panel', isCurrent: false, upstream: null, commit: 'a1b2c3d', timestamp: 1_790_400_000 },
-      ] as T
+    case 'git_branches': {
+      const locals = [
+        {
+          name: 'master',
+          kind: 'local',
+          isCurrent: true,
+          upstream: 'origin/master',
+          commit: 'e1c9bc4',
+          timestamp: 1_790_493_573,
+          ahead: 2,
+          behind: 0,
+        },
+        {
+          name: 'feature/git-panel',
+          kind: 'local',
+          isCurrent: false,
+          upstream: 'origin/feature/git-panel',
+          commit: 'a1b2c3d',
+          timestamp: 1_790_400_000,
+          ahead: 0,
+          behind: 3,
+        },
+        {
+          name: 'release/1.90',
+          kind: 'local',
+          isCurrent: false,
+          upstream: null,
+          commit: 'b7c8d9e',
+          timestamp: 1_790_300_000,
+          ahead: 0,
+          behind: 0,
+        },
+      ]
+      const remotes = [
+        {
+          name: 'origin/master',
+          kind: 'remote',
+          isCurrent: false,
+          upstream: null,
+          commit: 'e1c9bc4',
+          timestamp: 1_790_493_573,
+          ahead: 0,
+          behind: 0,
+        },
+        {
+          name: 'origin/feature/git-panel',
+          kind: 'remote',
+          isCurrent: false,
+          upstream: null,
+          commit: '9f8e7d6',
+          timestamp: 1_790_455_000,
+          ahead: 0,
+          behind: 0,
+        },
+        {
+          name: 'origin/feature/remote-only',
+          kind: 'remote',
+          isCurrent: false,
+          upstream: null,
+          commit: '5a4b3c2',
+          timestamp: 1_790_200_000,
+          ahead: 0,
+          behind: 0,
+        },
+      ]
+      return (args.includeRemote ? [...locals, ...remotes] : locals) as T
+    }
     case 'git_log': {
       const skip = Number(args.skip ?? 0)
       const total = 4
@@ -1984,6 +2046,7 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
     case 'git_commit':
     case 'git_create_branch':
     case 'git_switch_branch':
+    case 'git_checkout_remote_branch':
     case 'git_branch_delete':
     case 'git_init':
     case 'git_fetch':

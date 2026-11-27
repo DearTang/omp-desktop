@@ -218,6 +218,28 @@ export function setPlanPending(tabId: string, pending: boolean): Promise<void> {
 }
 
 /**
+ * 会话级 MCP 名单热生效：把新的允许集写进本会话的 `--config` overlay（不重启进程）。
+ *
+ * 与审批档位/计划闸门共用同一份 overlay、同一种读-改-写（另外三类键原样保留）。
+ * omp 把 `--config` overlay 也纳入配置轮询（500ms 轮询 + 200ms debounce），
+ * 改完约 0.7s 生效；随后前端再发一条 `/mcp reload` 触发 MCP 重新发现。
+ *
+ * 只有引擎版本达到 `liveMcpReloadMinVersion` 时才该调用：旧版把 RPC 侧的
+ * `/mcp reload` 实现成空操作（只重发命令列表），改了 overlay 也不会重连。
+ */
+export function setSessionMcpOverlay(
+  tabId: string,
+  allowed: string[],
+  workspace?: string,
+): Promise<void> {
+  return invokeCommand('set_session_mcp_allowed', {
+    tabId,
+    allowed,
+    workspace: workspace || null,
+  })
+}
+
+/**
  * 计划正文落盘/回读（`<app_data>/plans/<sessionId>.md`）。
  *
  * 为什么需要：智能计划把计划当普通助手消息渲染，而 omp 的上下文压缩会改写消息流
@@ -1248,9 +1270,9 @@ export function gitStatus(cwd?: string): Promise<GitStatus> {
   return invokeCommand<GitStatus>('git_status', { cwd: cwd || null })
 }
 
-/** 本地分支列表（当前分支置顶，其余按最近提交时间倒序） */
-export function gitBranches(cwd?: string): Promise<GitBranchEntry[]> {
-  return invokeCommand<GitBranchEntry[]>('git_branches', { cwd: cwd || null })
+/** 分支列表（当前分支置顶，其余按最近提交时间倒序）；includeRemote 时附带 origin/xxx */
+export function gitBranches(cwd?: string, includeRemote = false): Promise<GitBranchEntry[]> {
+  return invokeCommand<GitBranchEntry[]>('git_branches', { cwd: cwd || null, includeRemote })
 }
 
 /** 提交历史分页：skip 为已加载条数 */
@@ -1287,6 +1309,14 @@ export function gitSwitchBranch(cwd: string | undefined, name: string): Promise<
   return invokeCommand<GitCommandOutput>('git_switch_branch', { cwd: cwd || null, name })
 }
 
+/**
+ * 把远程分支检出成本地跟踪分支（origin/feat → feat）。
+ * 本地已有同名分支时 Rust 侧返回失败，不猜用户想切哪条历史。
+ */
+export function gitCheckoutRemoteBranch(cwd: string | undefined, name: string): Promise<GitCommandOutput> {
+  return invokeCommand<GitCommandOutput>('git_checkout_remote_branch', { cwd: cwd || null, name })
+}
+
 /** 删除本地分支；force=false 走 -d，未合并时由前端二次确认后传 true 走 -D */
 export function gitBranchDelete(
   cwd: string | undefined,
@@ -1311,14 +1341,20 @@ export function gitWorktreeList(cwd?: string): Promise<GitWorktreeEntry[]> {
   return invokeCommand<GitWorktreeEntry[]>('git_worktree_list', { cwd: cwd || null })
 }
 
-/** 快进拉取。分叉时 git 会拒绝并把原因带回来（不会偷偷生成 merge commit） */
-export function gitPull(cwd?: string): Promise<GitCommandOutput> {
-  return invokeCommand<GitCommandOutput>('git_pull', { cwd: cwd || null })
+/**
+ * 拉取。mode='ff-only'（默认）分叉时失败；mode='rebase' 走 `--rebase --autostash`，
+ * 由前端在确认「本地已有提交」之后才使用。
+ */
+export function gitPull(cwd?: string, mode: 'ff-only' | 'rebase' = 'ff-only'): Promise<GitCommandOutput> {
+  return invokeCommand<GitCommandOutput>('git_pull', { cwd: cwd || null, mode })
 }
 
-/** 推送当前分支；无上游时按 branch.<name>.remote → pushDefault → origin → 唯一远端 解析并 --set-upstream */
-export function gitPush(cwd?: string): Promise<GitCommandOutput> {
-  return invokeCommand<GitCommandOutput>('git_push', { cwd: cwd || null })
+/**
+ * 推送当前分支；无上游时按 branch.<name>.remote → pushDefault → origin → 唯一远端 解析并 --set-upstream。
+ * force=true 走 `--force-with-lease`（远端被他人更新过时仍会被拒绝）。
+ */
+export function gitPush(cwd?: string, force = false): Promise<GitCommandOutput> {
+  return invokeCommand<GitCommandOutput>('git_push', { cwd: cwd || null, force })
 }
 
 /** 会话级 worktree 创建结果（Rust git_worktree_create） */

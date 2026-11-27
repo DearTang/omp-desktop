@@ -7,10 +7,8 @@
  */
 import { i18n } from '@/languages'
 import { bilingual, OPTIMIZE_SCENE_HINT } from '@/config/ompPrompts'
-import { OmpSession } from './rpc-client'
-import type { ChatMessage } from './transcript'
+import { askOnce, OneshotError } from './oneshot'
 
-const POLL_INTERVAL_MS = 200
 const OPTIMIZE_TIMEOUT_MS = 120_000
 
 export interface PromptOptimizeOptions {
@@ -18,18 +16,6 @@ export interface PromptOptimizeOptions {
   model?: string
   /** 业务类型（内置三类才有场景提示；自建类型无措辞时按无场景处理） */
   projectType?: string
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
-
-function lastAssistantOf(session: OmpSession): ChatMessage | undefined {
-  for (let index = session.state.messages.length - 1; index >= 0; index -= 1) {
-    const message = session.state.messages[index]
-    if (message.role === 'assistant') return message
-  }
-  return undefined
 }
 
 /** 「优化后的提示词：」「Rewritten prompt:」这类模型爱加的前置标签 */
@@ -74,44 +60,22 @@ export async function optimizePrompt(raw: string, options: PromptOptimizeOptions
   const instruction =
     `${i18n.global.t('omp.optimizerInstruction')}\n${scene}\n\n${rules}\n${keepLanguage}\n\n${text}`
 
-  const session = new OmpSession(`opt-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
-  const deadline = Date.now() + OPTIMIZE_TIMEOUT_MS
+  let answer: string
   try {
-    await session.start({
-      cwd: options.cwd?.trim() || '.',
-      model: options.model || undefined,
-      thinking: 'minimal',
-      // 一次性会话必须 --no-session：否则 omp 会把它当普通会话落盘成 JSONL，
-      // 侧栏扫描纳管，项目会话列表里多出一条「提示词优化」会话（同 session-namer）
-      cliFlags: ['--no-session', '--no-title'],
+    answer = await askOnce(instruction, {
+      cwd: options.cwd,
+      model: options.model,
+      timeoutMs: OPTIMIZE_TIMEOUT_MS,
+      prefix: 'opt',
     })
-    await session.prompt(instruction)
-
-    let sawStreaming = false
-    let completed = false
-    while (Date.now() < deadline) {
-      await sleep(POLL_INTERVAL_MS)
-      const last = lastAssistantOf(session)
-      if (session.state.status.streaming) {
-        sawStreaming = true
-        continue
-      }
-      if (sawStreaming || (last && !last.streaming && last.text.trim())) {
-        completed = true
-        break
-      }
-      if (session.state.status.exited) break
-    }
-    if (!completed) {
-      throw new Error(i18n.global.t('omp.optimizeTimeout'))
-    }
-    const answer = unwrapAnswer(lastAssistantOf(session)?.text ?? '')
-    if (!answer) throw new Error(i18n.global.t('omp.optimizeFailed'))
-    // 模型没照做、把「我在改写提示词」的元话语当正文返回：宁可报失败让用户留原文，
-    // 也不要把一段指令塞进输入框（用户点优化是为了改写，拿到指令只会更困惑）
-    if (looksLikeMeta(answer)) throw new Error(i18n.global.t('omp.optimizeFailed'))
-    return answer
-  } finally {
-    session.dispose()
+  } catch (cause) {
+    const timeout = cause instanceof OneshotError && cause.reason === 'timeout'
+    throw new Error(i18n.global.t(timeout ? 'omp.optimizeTimeout' : 'omp.optimizeFailed'))
   }
+  const cleaned = unwrapAnswer(answer)
+  if (!cleaned) throw new Error(i18n.global.t('omp.optimizeFailed'))
+  // 模型没照做、把「我在改写提示词」的元话语当正文返回：宁可报失败让用户留原文，
+  // 也不要把一段指令塞进输入框（用户点优化是为了改写，拿到指令只会更困惑）
+  if (looksLikeMeta(cleaned)) throw new Error(i18n.global.t('omp.optimizeFailed'))
+  return cleaned
 }

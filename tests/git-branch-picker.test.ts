@@ -31,6 +31,7 @@ const mocks = vi.hoisted(() => ({
   gitWorktreeList: vi.fn(),
   gitInit: vi.fn(),
   promptDialog: vi.fn(),
+  generateBranchName: vi.fn(),
 }))
 
 vi.mock('@/api/omp/commands', async (importOriginal) => {
@@ -48,6 +49,10 @@ vi.mock('@/components/MyUI', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/components/MyUI')>()
   return { ...actual, promptDialog: mocks.promptDialog }
 })
+
+vi.mock('@/services/omp/branch-name', () => ({
+  generateBranchName: mocks.generateBranchName,
+}))
 
 function repoStatus(overrides: Record<string, unknown> = {}) {
   return {
@@ -68,20 +73,23 @@ function repoStatus(overrides: Record<string, unknown> = {}) {
 
 function branches() {
   return [
-    { name: 'master', isCurrent: false, upstream: null, commit: 'a', timestamp: 1 },
-    { name: 'main', isCurrent: false, upstream: null, commit: 'b', timestamp: 2 },
-    { name: 'feature/current', isCurrent: true, upstream: null, commit: 'c', timestamp: 3 },
-    { name: 'feature/x', isCurrent: false, upstream: null, commit: 'd', timestamp: 4 },
+    { name: 'master', kind: 'local', isCurrent: false, upstream: null, commit: 'a', timestamp: 1, ahead: 0, behind: 0 },
+    { name: 'main', kind: 'local', isCurrent: false, upstream: null, commit: 'b', timestamp: 2, ahead: 0, behind: 0 },
+    { name: 'feature/current', kind: 'local', isCurrent: true, upstream: null, commit: 'c', timestamp: 3, ahead: 0, behind: 0 },
+    { name: 'feature/x', kind: 'local', isCurrent: false, upstream: null, commit: 'd', timestamp: 4, ahead: 0, behind: 0 },
   ]
 }
 
-function mountPicker(modelValue: {
-  name: string
-  isNew: boolean
-  isCurrent: boolean
-} | null = null) {
+function mountPicker(
+  modelValue: {
+    name: string
+    isNew: boolean
+    isCurrent: boolean
+  } | null = null,
+  promptText = '修侧栏红点',
+) {
   return mount(GitBranchPicker, {
-    props: { workspace: 'F:/demo', modelValue },
+    props: { workspace: 'F:/demo', modelValue, promptText },
     global: { plugins: [i18n, ElementPlus] },
     attachTo: document.body,
   })
@@ -94,6 +102,7 @@ beforeEach(() => {
   mocks.gitBranches.mockResolvedValue(branches())
   mocks.gitWorktreeList.mockResolvedValue([])
   mocks.gitInit.mockResolvedValue({ ok: true, output: '', exitCode: 0 })
+  mocks.generateBranchName.mockResolvedValue('fix/sidebar-red-dot')
 })
 
 describe('GitBranchPicker 默认值', () => {
@@ -159,6 +168,46 @@ describe('GitBranchPicker 默认值', () => {
     const emitted = wrapper.emitted('update:modelValue') ?? []
     expect(emitted.at(-1)?.[0]).toEqual({ name: 'feat/new', isNew: true, isCurrent: false })
     expect(useOmpProjectsStore().projectBranchOf('F:/demo')).toBe('')
+  })
+
+  it('AI 生成分支名：按当前草稿命名并以 isNew 直接切换', async () => {
+    const wrapper = mountPicker()
+    await flushPromises()
+    await wrapper.find('.branch-chip').trigger('click')
+    await flushPromises()
+
+    const aiButton = [...document.querySelectorAll<HTMLButtonElement>('button')].find((button) =>
+      (button.textContent ?? '').includes('AI 生成分支名'),
+    )!
+    aiButton.click()
+    await flushPromises()
+
+    expect(mocks.generateBranchName).toHaveBeenCalledWith(
+      '修侧栏红点',
+      expect.objectContaining({ cwd: 'F:/demo' }),
+    )
+    const emitted = wrapper.emitted('update:modelValue') ?? []
+    expect(emitted.at(-1)?.[0]).toEqual({
+      name: 'fix/sidebar-red-dot',
+      isNew: true,
+      isCurrent: false,
+    })
+  })
+
+  it('草稿为空时不调模型，保持当前选择', async () => {
+    const wrapper = mountPicker(null, '   ')
+    await flushPromises()
+    await wrapper.find('.branch-chip').trigger('click')
+    await flushPromises()
+
+    const aiButton = [...document.querySelectorAll<HTMLButtonElement>('button')].find((button) =>
+      (button.textContent ?? '').includes('AI 生成分支名'),
+    )!
+    aiButton.click()
+    await flushPromises()
+
+    expect(mocks.generateBranchName).not.toHaveBeenCalled()
+    expect(wrapper.emitted('update:modelValue')).toHaveLength(1)
   })
 })
 

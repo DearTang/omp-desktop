@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   gitCommit: vi.fn(),
   gitCreateBranch: vi.fn(),
   gitSwitchBranch: vi.fn(),
+  gitCheckoutRemoteBranch: vi.fn(),
   gitBranchDelete: vi.fn(),
   gitInit: vi.fn(),
   gitFetch: vi.fn(),
@@ -87,6 +88,7 @@ beforeEach(() => {
     'gitCommit',
     'gitCreateBranch',
     'gitSwitchBranch',
+    'gitCheckoutRemoteBranch',
     'gitBranchDelete',
     'gitInit',
     'gitFetch',
@@ -157,8 +159,8 @@ describe('GitPanel', () => {
 
   it('切换到分支页才拉分支列表（不与状态一起并发）', async () => {
     mocks.gitBranches.mockResolvedValue([
-      { name: 'main', isCurrent: true, upstream: 'origin/main', commit: 'aaa', timestamp: 1_790_493_573 },
-      { name: 'feature/x', isCurrent: false, upstream: null, commit: 'bbb', timestamp: 1_790_400_000 },
+      { name: 'main', kind: 'local', isCurrent: true, upstream: 'origin/main', commit: 'aaa', timestamp: 1_790_493_573, ahead: 2, behind: 0 },
+      { name: 'feature/x', kind: 'local', isCurrent: false, upstream: 'origin/feature/x', commit: 'bbb', timestamp: 1_790_400_000, ahead: 0, behind: 3 },
     ])
     mountPanel()
     await flushPromises()
@@ -166,8 +168,43 @@ describe('GitPanel', () => {
 
     document.querySelectorAll<HTMLButtonElement>('.git-tabs button')[1]!.click()
     await flushPromises()
-    expect(mocks.gitBranches).toHaveBeenCalledWith('F:/demo')
-    expect(document.body.textContent).toContain('feature/x')
+    expect(mocks.gitBranches).toHaveBeenCalledWith('F:/demo', true)
+    const text = document.body.textContent ?? ''
+    expect(text).toContain('feature/x')
+    expect(text).toContain('本地分支')
+    // 每个分支的状态来自 upstream:track，不靠当前分支的 status
+    expect(text).toContain('落后 3')
+  })
+
+  it('分支页列出远程分支并支持检出为本地跟踪分支', async () => {
+    mocks.gitBranches.mockResolvedValue([
+      { name: 'main', kind: 'local', isCurrent: true, upstream: 'origin/main', commit: 'aaa', timestamp: 1_790_493_573, ahead: 0, behind: 0 },
+      { name: 'origin/feat/remote-only', kind: 'remote', isCurrent: false, upstream: null, commit: 'ccc', timestamp: 1_790_300_000, ahead: 0, behind: 0 },
+      { name: 'origin/feat/taken', kind: 'remote', isCurrent: false, upstream: null, commit: 'ddd', timestamp: 1_790_200_000, ahead: 0, behind: 0 },
+      { name: 'feat/taken', kind: 'local', isCurrent: false, upstream: null, commit: 'eee', timestamp: 1_790_100_000, ahead: 0, behind: 0 },
+    ])
+    mountPanel()
+    await flushPromises()
+    document.querySelectorAll<HTMLButtonElement>('.git-tabs button')[1]!.click()
+    await flushPromises()
+
+    const text = document.body.textContent ?? ''
+    expect(text).toContain('远程分支')
+    expect(text).toContain('origin/feat/remote-only')
+
+    const remoteRows = [...document.querySelectorAll<HTMLElement>('.git-branch-group')].at(-1)!
+      .querySelectorAll<HTMLElement>('.git-list-item')
+    expect(remoteRows).toHaveLength(2)
+    // 同名本地分支存在时不能检出：按钮禁用，点击也不发命令
+    const takenRow = [...remoteRows].find((row) => row.textContent?.includes('origin/feat/taken'))!
+    const takenButton = [...takenRow.querySelectorAll<HTMLButtonElement>('button')].at(-1)!
+    expect(takenButton.disabled).toBe(true)
+
+    const freeRow = [...remoteRows].find((row) => row.textContent?.includes('origin/feat/remote-only'))!
+    const checkoutButton = [...freeRow.querySelectorAll<HTMLButtonElement>('button')].at(-1)!
+    checkoutButton.click()
+    await flushPromises()
+    expect(mocks.gitCheckoutRemoteBranch).toHaveBeenCalledWith('F:/demo', 'origin/feat/remote-only')
   })
 
   it('暂存单个文件后重新读取状态', async () => {
@@ -235,7 +272,7 @@ describe('GitPanel', () => {
   it('merge 进行中禁止切换分支', async () => {
     mocks.gitStatus.mockResolvedValue(status({ operation: 'merge' }))
     mocks.gitBranches.mockResolvedValue([
-      { name: 'feature/x', isCurrent: false, upstream: null, commit: 'bbb', timestamp: 1_790_400_000 },
+      { name: 'feature/x', kind: 'local', isCurrent: false, upstream: null, commit: 'bbb', timestamp: 1_790_400_000, ahead: 0, behind: 0 },
     ])
     mountPanel()
     await flushPromises()
@@ -266,6 +303,53 @@ describe('GitPanel', () => {
 
     expect(document.body.textContent).toContain('动作失败：')
     expect(document.body.textContent).toContain('Not possible to fast-forward')
+    // 分叉失败会先给一次「改用变基」的机会；用户取消后仍要看到 git 原话
+    expect(mocks.confirmDialog).toHaveBeenCalled()
+    expect(mocks.gitPull).toHaveBeenCalledTimes(1)
+  })
+
+  it('确认变基后以 rebase 模式重试拉取', async () => {
+    mocks.confirmDialog.mockResolvedValue(true)
+    mocks.gitPull.mockResolvedValueOnce({
+      ok: false,
+      output: 'fatal: Not possible to fast-forward, aborting.',
+      exitCode: 1,
+    })
+    mocks.gitPull.mockResolvedValueOnce(ok)
+    mountPanel()
+    await flushPromises()
+
+    const pullButton = [...document.querySelectorAll<HTMLButtonElement>('.git-toolbar button')].find((button) =>
+      (button.textContent ?? '').includes('拉取'),
+    )!
+    pullButton.click()
+    await flushPromises()
+
+    expect(mocks.gitPull).toHaveBeenNthCalledWith(1, 'F:/demo')
+    expect(mocks.gitPull).toHaveBeenNthCalledWith(2, 'F:/demo', 'rebase')
+    expect(document.body.textContent).toContain('已拉取最新改动')
+  })
+
+  it('推送被拒绝时确认后以 force-with-lease 重试', async () => {
+    mocks.confirmDialog.mockResolvedValue(true)
+    mocks.gitPush.mockResolvedValueOnce({
+      ok: false,
+      output: ' ! [rejected]        main -> main (non-fast-forward)',
+      exitCode: 1,
+    })
+    mocks.gitPush.mockResolvedValueOnce(ok)
+    mountPanel()
+    await flushPromises()
+
+    const pushButton = [...document.querySelectorAll<HTMLButtonElement>('.git-toolbar button')].find((button) =>
+      (button.textContent ?? '').includes('推送'),
+    )!
+    pushButton.click()
+    await flushPromises()
+
+    expect(mocks.gitPush).toHaveBeenNthCalledWith(1, 'F:/demo')
+    expect(mocks.gitPush).toHaveBeenNthCalledWith(2, 'F:/demo', true)
+    expect(document.body.textContent).toContain('已推送到远端')
   })
 
   it('历史分页把后续页追加到已有列表', async () => {
@@ -828,8 +912,8 @@ describe('GitPanel AI 生成提交信息', () => {
 
   it('删除分支先走 -d；成功后才重新拉分支列表', async () => {
     mocks.gitBranches.mockResolvedValue([
-      { name: 'main', isCurrent: true, upstream: 'origin/main', commit: 'aaa', timestamp: 1 },
-      { name: 'feature/x', isCurrent: false, upstream: null, commit: 'bbb', timestamp: 2 },
+      { name: 'main', kind: 'local', isCurrent: true, upstream: 'origin/main', commit: 'aaa', timestamp: 1, ahead: 0, behind: 0 },
+      { name: 'feature/x', kind: 'local', isCurrent: false, upstream: null, commit: 'bbb', timestamp: 2, ahead: 0, behind: 0 },
     ])
     mountPanel()
     await flushPromises()
@@ -844,6 +928,6 @@ describe('GitPanel AI 生成提交信息', () => {
     await flushPromises()
 
     expect(mocks.gitBranchDelete).toHaveBeenCalledWith('F:/demo', 'feature/x', false)
-    expect(mocks.gitBranches).toHaveBeenCalledWith('F:/demo')
+    expect(mocks.gitBranches).toHaveBeenCalledWith('F:/demo', true)
   })
 })

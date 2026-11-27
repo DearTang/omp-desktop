@@ -16,6 +16,7 @@ import {
   gitBranchChanges,
   gitBranchDelete,
   gitBranches,
+  gitCheckoutRemoteBranch,
   gitCommit,
   gitCreateBranch,
   gitDiff,
@@ -125,9 +126,29 @@ const sections = computed(() => {
 
 const filteredBranches = computed(() => {
   const query = branchFilter.value.trim().toLowerCase()
-  if (!query) return branches.value
-  return branches.value.filter((branch) => branch.name.toLowerCase().includes(query))
+  const list = query
+    ? branches.value.filter((branch) => branch.name.toLowerCase().includes(query))
+    : branches.value
+  return {
+    // 旧桌面端不返回 kind：未标记的一律按本地分支显示，不能让整个列表消失
+    local: list.filter((branch) => (branch.kind ?? 'local') === 'local'),
+    remote: list.filter((branch) => branch.kind === 'remote'),
+  }
 })
+
+/** 本地分支短名集合：远程分支「检出」要判断是否已有同名本地分支 */
+const localBranchNames = computed(
+  () => new Set(branches.value.filter((branch) => branch.kind === 'local').map((branch) => branch.name)),
+)
+
+/** `origin/feature/x` → `feature/x`：远程分支检出后落在本地的名字 */
+function remoteShortName(name: string): string {
+  return name.slice(name.indexOf('/') + 1)
+}
+
+function canCheckoutRemote(branch: GitBranchEntry): boolean {
+  return !busyPath.value && !localBranchNames.value.has(remoteShortName(branch.name))
+}
 
 const stagedPaths = computed(() =>
   (status.value?.changes ?? []).filter((change) => change.section === 'staged').map((change) => change.path),
@@ -197,7 +218,7 @@ async function loadTab(force = false): Promise<void> {
   if (tab.value === 'branches' && (force || !branches.value.length)) {
     const current = generation
     try {
-      const next = await gitBranches(props.workspace)
+      const next = await gitBranches(props.workspace, true)
       // 迟到的旧工作区响应必须丢弃：面板开着切工作区时，旧仓库的分支列表
       // 覆盖新面板（refresh/loadHistory 已有同款守卫，这里漏了）
       if (current !== generation) return
@@ -262,7 +283,7 @@ async function mutate(run: () => Promise<GitCommandOutput>): Promise<boolean> {
     notifyGitChanged()
     if (tab.value === 'branches') {
       const current = generation
-      const next = await gitBranches(props.workspace)
+      const next = await gitBranches(props.workspace, true)
       if (current === generation) branches.value = next
     }
     if (tab.value === 'history') await loadHistory(true)
@@ -513,15 +534,30 @@ async function deleteBranch(branch: GitBranchEntry): Promise<void> {
   }
 }
 
+/** 本地与远端各有新提交时 ff-only 必失败：给一次改用变基的机会，而不是只丢一句英文报错 */
+function isDivergedPull(output: string): boolean {
+  return /not possible to fast-forward|diverging|cannot fast-forward|无法快进/i.test(output)
+}
+
 async function doPull(): Promise<void> {
   if (pulling.value) return
   pulling.value = true
   try {
-    const result = await gitPull(props.workspace)
+    let result = await gitPull(props.workspace)
+    if (!result.ok && isDivergedPull(result.output)) {
+      const rebase = await confirmDialog({
+        title: t('omp.gitPullRebaseTitle'),
+        message: t('omp.gitPullRebaseMessage'),
+        confirmButtonText: t('omp.gitPullRebaseConfirm'),
+        cancelButtonText: t('common.cancel'),
+      })
+      if (rebase) result = await gitPull(props.workspace, 'rebase')
+    }
     if (!reportMutation(result)) return
     notifyGitChanged()
     toast(t('omp.gitPullSuccess'))
     await refresh(true)
+    if (tab.value === 'branches') await loadTab(true)
     if (tab.value === 'changes') await loadBranchChanges()
   } catch (cause) {
     fail(cause)
@@ -530,11 +566,26 @@ async function doPull(): Promise<void> {
   }
 }
 
+/** 远端有本地没有的提交时普通推送会被拒绝：确认后用 --force-with-lease 重试 */
+function isRejectedPush(output: string): boolean {
+  return /non-fast-forward|fetch first|\[rejected\]|failed to push some refs/i.test(output)
+}
+
 async function doPush(): Promise<void> {
   if (pushing.value) return
   pushing.value = true
   try {
-    const result = await gitPush(props.workspace)
+    let result = await gitPush(props.workspace)
+    if (!result.ok && isRejectedPush(result.output)) {
+      const force = await confirmDialog({
+        title: t('omp.gitPushForceTitle'),
+        message: t('omp.gitPushForceMessage'),
+        type: 'error',
+        confirmButtonText: t('omp.gitPushForceConfirm'),
+        cancelButtonText: t('common.cancel'),
+      })
+      if (force) result = await gitPush(props.workspace, true)
+    }
     if (!reportMutation(result)) return
     notifyGitChanged()
     toast(t('omp.gitPushSuccess'))
@@ -543,6 +594,18 @@ async function doPush(): Promise<void> {
     fail(cause)
   } finally {
     pushing.value = false
+  }
+}
+
+/** 远程分支 → 本地跟踪分支。同名本地分支存在时按钮已禁用，Rust 侧也会再挡一次 */
+async function checkoutRemote(branch: GitBranchEntry): Promise<void> {
+  if (!canCheckoutRemote(branch)) return
+  busyPath.value = branch.name
+  try {
+    const ok = await mutate(() => gitCheckoutRemoteBranch(props.workspace, branch.name))
+    if (ok) toast(t('omp.gitBranchCheckedOut', { name: remoteShortName(branch.name) }))
+  } finally {
+    busyPath.value = ''
   }
 }
 
@@ -572,7 +635,7 @@ async function createBranch(): Promise<void> {
     branchDialogOpen.value = false
     branchName.value = ''
     await refresh(true)
-    branches.value = await gitBranches(props.workspace)
+    branches.value = await gitBranches(props.workspace, true)
   } catch (cause) {
     fail(cause)
   } finally {
@@ -1010,42 +1073,90 @@ watch(
               :title="t('omp.gitBranchNoCommits')"
               compact
             />
-            <p v-else-if="!filteredBranches.length" class="git-hint git-branch-empty">
+            <p
+              v-else-if="!filteredBranches.local.length && !filteredBranches.remote.length"
+              class="git-hint git-branch-empty"
+            >
               {{ t('omp.gitBranchNoMatch') }}
             </p>
-            <div
-              v-for="branch in filteredBranches"
-              :key="branch.name"
-              class="git-list-item"
-              :class="{ active: branch.isCurrent }"
-            >
-              <button
-                type="button"
-                class="git-list-main"
-                :disabled="busyPath === branch.name"
-                @click="switchTo(branch)"
+
+            <section v-if="filteredBranches.local.length" class="git-branch-group">
+              <header class="git-branch-group-head">
+                <span class="git-group-label">{{ t('omp.gitBranchesLocal') }}</span>
+                <span class="git-group-count">{{ filteredBranches.local.length }}</span>
+              </header>
+              <div
+                v-for="branch in filteredBranches.local"
+                :key="branch.name"
+                class="git-list-item"
+                :class="{ active: branch.isCurrent }"
               >
-                <MyIcon name="Share" />
-                <span class="git-list-title">{{ branch.name }}</span>
-                <span v-if="branch.isCurrent" class="git-badge">{{ t('omp.gitCurrentBranch') }}</span>
-                <span class="git-flex" />
-                <span v-if="branch.upstream" class="git-list-meta">{{ branch.upstream }}</span>
-                <span v-if="branch.timestamp" class="git-list-meta">
-                  {{ formatRelativeTime(branch.timestamp * 1000) }}
-                </span>
-              </button>
-              <MyButton
-                v-if="!branch.isCurrent"
-                size="small"
-                variant="ghost-danger"
-                :loading="deletingBranch === branch.name"
-                :disabled="!!deletingBranch"
-                :title="t('omp.gitBranchDeleteTitle')"
-                @click="deleteBranch(branch)"
-              >
-                {{ t('omp.gitBranchDelete') }}
-              </MyButton>
-            </div>
+                <button
+                  type="button"
+                  class="git-list-main"
+                  :disabled="busyPath === branch.name"
+                  @click="switchTo(branch)"
+                >
+                  <MyIcon name="Share" />
+                  <span class="git-list-title">{{ branch.name }}</span>
+                  <span v-if="branch.isCurrent" class="git-badge">{{ t('omp.gitCurrentBranch') }}</span>
+                  <span class="git-flex" />
+                  <span v-if="branch.ahead" class="git-sync is-ahead">{{ t('omp.gitAhead', { n: branch.ahead }) }}</span>
+                  <span v-if="branch.behind" class="git-sync is-behind">{{ t('omp.gitBehind', { n: branch.behind }) }}</span>
+                  <span v-if="branch.upstream" class="git-list-meta">{{ branch.upstream }}</span>
+                  <span v-if="branch.timestamp" class="git-list-meta">
+                    {{ formatRelativeTime(branch.timestamp * 1000) }}
+                  </span>
+                </button>
+                <MyButton
+                  v-if="!branch.isCurrent"
+                  size="small"
+                  variant="ghost-danger"
+                  :loading="deletingBranch === branch.name"
+                  :disabled="!!deletingBranch"
+                  :title="t('omp.gitBranchDeleteTitle')"
+                  @click="deleteBranch(branch)"
+                >
+                  {{ t('omp.gitBranchDelete') }}
+                </MyButton>
+              </div>
+            </section>
+
+            <section v-if="filteredBranches.remote.length" class="git-branch-group">
+              <header class="git-branch-group-head">
+                <span class="git-group-label">{{ t('omp.gitBranchesRemote') }}</span>
+                <span class="git-group-count">{{ filteredBranches.remote.length }}</span>
+              </header>
+              <div v-for="branch in filteredBranches.remote" :key="branch.name" class="git-list-item">
+                <button
+                  type="button"
+                  class="git-list-main"
+                  :disabled="!canCheckoutRemote(branch)"
+                  :title="
+                    localBranchNames.has(remoteShortName(branch.name))
+                      ? t('omp.gitBranchCheckoutExists', { name: remoteShortName(branch.name) })
+                      : branch.name
+                  "
+                  @click="checkoutRemote(branch)"
+                >
+                  <MyIcon name="Connection" />
+                  <span class="git-list-title">{{ branch.name }}</span>
+                  <span class="git-flex" />
+                  <span v-if="branch.timestamp" class="git-list-meta">
+                    {{ formatRelativeTime(branch.timestamp * 1000) }}
+                  </span>
+                </button>
+                <MyButton
+                  size="small"
+                  variant="ghost"
+                  :disabled="!canCheckoutRemote(branch)"
+                  :loading="busyPath === branch.name"
+                  @click="checkoutRemote(branch)"
+                >
+                  {{ t('omp.gitBranchCheckout') }}
+                </MyButton>
+              </div>
+            </section>
           </div>
         </div>
 
@@ -1138,6 +1249,10 @@ watch(
 .git-hint { margin: 0; color: var(--text-tertiary); font-size: $fs-xs; }
 .git-hint.is-error { color: var(--danger); }
 .git-list { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 2px; }
+.git-branch-group { display: flex; flex-direction: column; gap: 2px; }
+.git-branch-group + .git-branch-group { margin-top: 10px; }
+.git-branch-group-head { display: flex; align-items: center; gap: 8px; padding: 4px 10px; color: var(--text-tertiary); }
+.git-branch-group-head .git-group-label { color: var(--text-secondary); }
 .git-list-item { display: flex; align-items: center; gap: 4px; width: 100%; border: 1px solid transparent; border-radius: $radius-md; background: transparent; color: var(--text-primary); }
 .git-list-item:hover { background: var(--surface-translucent-hover); }
 .git-list-item.active { background: var(--bg-elevated); border-color: var(--accent); }

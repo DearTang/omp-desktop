@@ -13,7 +13,7 @@ import { computed, reactive, type ComputedRef } from 'vue'
 import type { PlanAnnotationDraft } from '@/services/omp/plan-annotations'
 
 /**
- * 详情副窗口的 tab：子智能体目录 / 终端输出 / 项目文件 / Git。
+ * 详情副窗口的 tab：子agent / 终端 / 项目 / Git。
  * 空串 = 未打开——副窗口整体由它决定显隐（全关即 hide 回主窗口全宽）。
  *
  * 「侧问」不在此列：它是往会话发消息的**写操作**，已改为居中对话框

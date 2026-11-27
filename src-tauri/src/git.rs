@@ -119,11 +119,18 @@ pub struct GitStatus {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitBranchEntry {
+    /// 本地分支为短名（`main`），远程分支为 `remote/short`（`origin/main`）
     pub name: String,
+    /// local | remote
+    pub kind: String,
     pub is_current: bool,
     pub upstream: Option<String>,
     pub commit: Option<String>,
     pub timestamp: Option<i64>,
+    /// 领先上游的提交数；远程分支没有可比对象，恒 0
+    pub ahead: i64,
+    /// 落后上游的提交数；远程分支没有可比对象，恒 0
+    pub behind: i64,
 }
 
 #[derive(Serialize)]
@@ -769,8 +776,29 @@ fn parse_decorations(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// 解析 `git for-each-ref refs/heads --format=a%00b%00c%00d`：字段 NUL 分隔、记录换行分隔。
-/// `for-each-ref` 不会标出当前分支，is_current 由调用方解析 HEAD 后回填。
+/// 解析 `%(upstream:track,nobracket)` 的输出：`ahead 2, behind 1` / `ahead 2` /
+/// `behind 1` / 空串（与上游一致，或该分支没有上游）。这两个词是 ref-filter
+/// 里的字面量，不随 git 语言环境变化。
+fn parse_track(raw: &str) -> (i64, i64) {
+    let mut ahead = 0;
+    let mut behind = 0;
+    for part in raw.split(',') {
+        let part = part.trim();
+        if let Some(rest) = part.strip_prefix("ahead ") {
+            ahead = rest.trim().parse().unwrap_or(0);
+        } else if let Some(rest) = part.strip_prefix("behind ") {
+            behind = rest.trim().parse().unwrap_or(0);
+        }
+    }
+    (ahead, behind)
+}
+
+/// 解析 `for-each-ref refs/heads refs/remotes` 的 NUL 分隔输出：
+/// 短名、上游短名、对象 hash、提交时间、上游跟踪状态、完整 ref 名、符号引用。
+///
+/// `refs/remotes/*/HEAD` 是符号引用（`origin/HEAD -> origin/main`），按 symref
+/// 非空过滤，否则远程列表里会多一条与真实分支重复的指针。
+/// `is_current` 由调用方解析 HEAD 后回填。
 fn parse_for_each_ref(raw: &str) -> Vec<GitBranchEntry> {
     let mut branches: Vec<GitBranchEntry> = raw
         .split('\n')
@@ -782,19 +810,38 @@ fn parse_for_each_ref(raw: &str) -> Vec<GitBranchEntry> {
             if name.is_empty() {
                 return None;
             }
+            let upstream = fields
+                .next()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| value.to_string());
+            let commit = fields
+                .next()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| value.to_string());
+            let timestamp = fields.next().and_then(|value| value.trim().parse().ok());
+            let (ahead, behind) = parse_track(fields.next().unwrap_or(""));
+            let refname = fields.next().unwrap_or("").trim();
+            let symref = fields.next().unwrap_or("").trim();
+            if !symref.is_empty() {
+                return None;
+            }
+            let kind = if refname.starts_with("refs/remotes/") {
+                "remote"
+            } else {
+                "local"
+            };
+            // 远程分支只用于「检出为本地分支」，没有可比较的上游，统一给 0
+            let (ahead, behind) = if kind == "remote" { (0, 0) } else { (ahead, behind) };
             Some(GitBranchEntry {
                 is_current: false,
-                upstream: fields
-                    .next()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(|value| value.to_string()),
-                commit: fields
-                    .next()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(|value| value.to_string()),
-                timestamp: fields.next().and_then(|value| value.trim().parse().ok()),
+                upstream,
+                commit,
+                timestamp,
+                ahead,
+                behind,
+                kind: kind.to_string(),
                 name,
             })
         })
@@ -983,29 +1030,33 @@ pub async fn git_status(cwd: Option<String>) -> Result<GitStatus, String> {
         .map_err(|e| format!("读取 git 状态任务异常：{e}"))?
 }
 
-fn git_branches_impl(cwd: Option<String>) -> Result<Vec<GitBranchEntry>, String> {
+/// include_remote=true 时一并列出 `refs/remotes/*`（`origin/HEAD` 之类的符号引用已过滤）。
+/// 每个本地分支带相对上游的 ahead/behind：整份列表由一次 `for-each-ref`
+/// 用 `%(upstream:track)` 算出，UI 不必逐分支再发查询。
+fn git_branches_impl(cwd: Option<String>, include_remote: bool) -> Result<Vec<GitBranchEntry>, String> {
     let workspace = project_root(cwd.as_deref())?;
     let repo = locate_repo(&workspace)?;
-    let raw = run_git_text(
-        &args_of(&[
-            "for-each-ref",
-            "refs/heads",
-            "--format=%(refname:short)%00%(upstream:short)%00%(objectname)%00%(committerdate:unix)",
-        ]),
-        &repo.root,
-        READ_TIMEOUT,
-    )?;
+    let mut args = args_of(&["for-each-ref", "refs/heads"]);
+    if include_remote {
+        args.push("refs/remotes".to_string());
+    }
+    args.push(
+        "--format=%(refname:short)%00%(upstream:short)%00%(objectname)%00%(committerdate:unix)%00%(upstream:track,nobracket)%00%(refname)%00%(symref)"
+            .to_string(),
+    );
+    let raw = run_git_text(&args, &repo.root, READ_TIMEOUT)?;
     let mut branches = parse_for_each_ref(&raw);
-    if let Some(current) = parse_current_branch(
-        &run_git_text(&args_of(&["rev-parse", "--abbrev-ref", "HEAD"]), &repo.root, READ_TIMEOUT)?,
-    ) {
+    if let Some(current) = run_git_text(&args_of(&["rev-parse", "--abbrev-ref", "HEAD"]), &repo.root, READ_TIMEOUT)
+        .ok()
+        .and_then(|raw| parse_current_branch(&raw))
+    {
         for branch in branches.iter_mut() {
-            if branch.name == current {
+            if branch.kind == "local" && branch.name == current {
                 branch.is_current = true;
             }
         }
     }
-    // 当前分支置顶，其余按最近提交时间倒序
+    // 当前分支置顶，其余按最近提交时间倒序（UI 再按 kind 分组）
     let current_index = branches.iter().position(|branch| branch.is_current);
     if let Some(index) = current_index {
         let entry = branches.remove(index);
@@ -1015,8 +1066,9 @@ fn git_branches_impl(cwd: Option<String>) -> Result<Vec<GitBranchEntry>, String>
 }
 
 #[tauri::command]
-pub async fn git_branches(cwd: Option<String>) -> Result<Vec<GitBranchEntry>, String> {
-    tauri::async_runtime::spawn_blocking(move || git_branches_impl(cwd))
+pub async fn git_branches(cwd: Option<String>, include_remote: Option<bool>) -> Result<Vec<GitBranchEntry>, String> {
+    let include_remote = include_remote.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || git_branches_impl(cwd, include_remote))
         .await
         .map_err(|e| format!("读取 git 分支任务异常：{e}"))?
 }
@@ -1159,6 +1211,45 @@ pub async fn git_switch_branch(cwd: Option<String>, name: String) -> Result<GitC
         .map_err(|e| format!("git 切换分支任务异常：{e}"))?
 }
 
+/// 把远程分支检出成本地跟踪分支（`origin/feat` → 本地 `feat`）。
+///
+/// 本地已有同名分支时直接拒绝，而不是悄悄 `git switch feat`：同名不等于同历史，
+/// 用户点的是远程那一行，结果落在另一条历史上是最难排查的一类「看起来没反应」。
+fn git_checkout_remote_branch_impl(cwd: Option<String>, name: String) -> Result<GitCommandOutput, String> {
+    let workspace = project_root(cwd.as_deref())?;
+    let repo = locate_repo(&workspace)?;
+    let name = check_ref_name(&name, "远程分支名")?;
+    let Some((remote, branch)) = name.split_once('/') else {
+        return Err("远程分支名应形如 origin/main".to_string());
+    };
+    if remote.is_empty() || branch.is_empty() {
+        return Err("远程分支名应形如 origin/main".to_string());
+    }
+    // 短名单独校验：`origin/--force` 整体不以 - 开头，但 `switch -c` 会把 --force 当选项
+    let remote = check_ref_name(remote, "远端名")?;
+    let branch = check_ref_name(branch, "本地分支名")?;
+    let track = format!("{remote}/{branch}");
+    let local_ref = format!("refs/heads/{branch}");
+    let local_exists = run_git(&args_of(&["rev-parse", "--verify", "--quiet", &local_ref]), &repo.root, READ_TIMEOUT)
+        .map(|out| out.code == Some(0))
+        .unwrap_or(false);
+    if local_exists {
+        return Err(format!("本地已存在分支 {branch}，请直接从本地分支切换"));
+    }
+    run_git_mutation(
+        &args_of(&["switch", "-c", &branch, "--track", &track]),
+        &repo.root,
+        WRITE_TIMEOUT,
+    )
+}
+
+#[tauri::command]
+pub async fn git_checkout_remote_branch(cwd: Option<String>, name: String) -> Result<GitCommandOutput, String> {
+    tauri::async_runtime::spawn_blocking(move || git_checkout_remote_branch_impl(cwd, name))
+        .await
+        .map_err(|e| format!("git 检出远程分支任务异常：{e}"))?
+}
+
 fn git_branch_delete_impl(cwd: Option<String>, name: String, force: bool) -> Result<GitCommandOutput, String> {
     let workspace = project_root(cwd.as_deref())?;
     let repo = locate_repo(&workspace)?;
@@ -1228,21 +1319,24 @@ pub async fn git_fetch(cwd: Option<String>) -> Result<GitCommandOutput, String> 
         .map_err(|e| format!("git 抓取远端任务异常：{e}"))?
 }
 
-fn git_pull_impl(cwd: Option<String>) -> Result<GitCommandOutput, String> {
+/// 拉取模式：`ff-only`（默认，分叉时失败）| `rebase`（`--autostash`，工作区脏也能拉）。
+/// 不提供 merge 模式：GUI 不该静默生成 merge commit，分叉时由前端二次确认改用 rebase。
+fn git_pull_impl(cwd: Option<String>, mode: Option<String>) -> Result<GitCommandOutput, String> {
     let workspace = project_root(cwd.as_deref())?;
     let repo = locate_repo(&workspace)?;
-    // --ff-only：GUI 里的「拉取」不该偷偷生成 merge commit。
-    // 分叉时宁可失败并把 git 的原话报上去，让用户自己决定 rebase 还是 merge。
-    run_git_mutation(
-        &args_of(&["pull", "--ff-only", "--no-rebase"]),
-        &repo.root,
-        NETWORK_TIMEOUT,
-    )
+    let args = match mode.as_deref().unwrap_or("ff-only") {
+        // --ff-only：GUI 里的「拉取」不该偷偷生成 merge commit。
+        // 分叉时宁可失败并把 git 的原话报上去，让用户自己决定 rebase 还是 merge。
+        "ff-only" => args_of(&["pull", "--ff-only", "--no-rebase"]),
+        "rebase" => args_of(&["pull", "--rebase", "--autostash"]),
+        other => return Err(format!("未知的拉取模式：{other}")),
+    };
+    run_git_mutation(&args, &repo.root, NETWORK_TIMEOUT)
 }
 
 #[tauri::command]
-pub async fn git_pull(cwd: Option<String>) -> Result<GitCommandOutput, String> {
-    tauri::async_runtime::spawn_blocking(move || git_pull_impl(cwd))
+pub async fn git_pull(cwd: Option<String>, mode: Option<String>) -> Result<GitCommandOutput, String> {
+    tauri::async_runtime::spawn_blocking(move || git_pull_impl(cwd, mode))
         .await
         .map_err(|e| format!("git 拉取任务异常：{e}"))?
 }
@@ -1708,7 +1802,7 @@ pub async fn git_remote_url(cwd: Option<String>) -> Result<String, String> {
         .map_err(|error| format!("读取 git 远端任务失败：{error}"))?
 }
 
-fn git_push_impl(cwd: Option<String>) -> Result<GitCommandOutput, String> {
+fn git_push_impl(cwd: Option<String>, force: bool) -> Result<GitCommandOutput, String> {
     let workspace = project_root(cwd.as_deref())?;
     let repo = locate_repo(&workspace)?;
     let status = git_status_impl(cwd.clone())?;
@@ -1717,19 +1811,27 @@ fn git_push_impl(cwd: Option<String>) -> Result<GitCommandOutput, String> {
         // detached HEAD 没有可推的 ref，硬推等于把用户当诱饵
         _ => return Err("当前处于游离 HEAD，没有可推送的分支".to_string()),
     };
-    let args = if status.upstream.is_some() {
-        args_of(&["push"])
-    } else {
+    // --force-with-lease 而不是 --force：远端在本次 fetch 之后又被别人推过时，
+    // 强制推送会被拒绝，避免把别人的提交冲掉。
+    let mut args = args_of(&["push"]);
+    if force {
+        args.push("--force-with-lease".to_string());
+    }
+    if status.upstream.is_none() {
         let remote = resolve_push_remote(&repo.root, &branch)
             .ok_or("没有上游分支，也找不到可用的远端；请先为该分支设置上游")?;
-        args_of(&["push", "--set-upstream", &remote, &branch])
-    };
+        args.push("--set-upstream".to_string());
+        args.push(remote);
+        args.push(branch);
+    }
     run_git_mutation(&args, &repo.root, PUSH_TIMEOUT)
 }
 
+/// force=true 走 `--force-with-lease`（远端被他人更新过时仍会拒绝）。
 #[tauri::command]
-pub async fn git_push(cwd: Option<String>) -> Result<GitCommandOutput, String> {
-    tauri::async_runtime::spawn_blocking(move || git_push_impl(cwd))
+pub async fn git_push(cwd: Option<String>, force: Option<bool>) -> Result<GitCommandOutput, String> {
+    let force = force.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || git_push_impl(cwd, force))
         .await
         .map_err(|e| format!("git 推送任务异常：{e}"))?
 }
@@ -2286,11 +2388,10 @@ mod tests {
 
     #[test]
     fn parses_branch_list() {
-        // 用 \u{0} 显式写 NUL：Rust 的 \0 后接数字不会被当成八进制转义，
-        // 但写成 \01790493573 这种形态可读性太差，读者分不清分隔符在哪
+        // 字段顺序：短名、上游、hash、时间、track、完整 ref、symref
         let raw = concat!(
-            "main\u{0}origin/main\u{0}abc123\u{0}1790493573\n",
-            "feature\u{0}\u{0}def456\u{0}1790490000\n"
+            "main\u{0}origin/main\u{0}abc123\u{0}1790493573\u{0}ahead 2, behind 1\u{0}refs/heads/main\u{0}\n",
+            "feature\u{0}\u{0}def456\u{0}1790490000\u{0}\u{0}refs/heads/feature\u{0}\n"
         );
         let branches = parse_for_each_ref(raw);
         assert_eq!(branches.len(), 2);
@@ -2298,8 +2399,36 @@ mod tests {
         assert_eq!(branches[1].timestamp, Some(1_790_490_000));
         // 时间倒序：main 最近提交过，排在前面
         assert_eq!(branches[0].name, "main");
+        assert_eq!(branches[0].kind, "local");
         assert_eq!(branches[0].upstream.as_deref(), Some("origin/main"));
+        assert_eq!((branches[0].ahead, branches[0].behind), (2, 1));
         assert_eq!(branches[1].upstream, None);
+        assert_eq!((branches[1].ahead, branches[1].behind), (0, 0));
+    }
+
+    #[test]
+    fn parses_track_states() {
+        assert_eq!(parse_track("ahead 3"), (3, 0));
+        assert_eq!(parse_track("behind 4"), (0, 4));
+        assert_eq!(parse_track("ahead 1, behind 2"), (1, 2));
+        // 与上游一致、或该分支没有上游，都输出空串（实测 git 2.56）
+        assert_eq!(parse_track(""), (0, 0));
+    }
+
+    #[test]
+    fn parses_remote_branches_and_skips_symbolic_head() {
+        let raw = concat!(
+            "origin/HEAD\u{0}\u{0}abc123\u{0}1790493573\u{0}\u{0}refs/remotes/origin/HEAD\u{0}refs/remotes/origin/main\n",
+            "origin/main\u{0}\u{0}abc123\u{0}1790493573\u{0}\u{0}refs/remotes/origin/main\u{0}\n",
+            "origin/feat\u{0}\u{0}def456\u{0}1790490000\u{0}\u{0}refs/remotes/origin/feat\u{0}\n"
+        );
+        let branches = parse_for_each_ref(raw);
+        // origin/HEAD 是符号引用，必须被过滤，否则与 origin/main 重复
+        assert_eq!(branches.len(), 2);
+        assert!(branches.iter().all(|branch| branch.kind == "remote"));
+        // 远程分支没有可比较的上游，ahead/behind 恒 0
+        assert!(branches.iter().all(|branch| branch.ahead == 0 && branch.behind == 0));
+        assert_eq!(branches[0].name, "origin/main");
     }
 
     #[test]

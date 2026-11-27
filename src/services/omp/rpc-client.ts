@@ -1051,12 +1051,19 @@ export class OmpSession {
 
   /* ---------- 面向页面的命令封装 ---------- */
 
-  async prompt(message: string, behavior: StreamBehavior = 'followUp', images?: OmpImageContent[]): Promise<void> {
+  async prompt(
+    message: string,
+    behavior: StreamBehavior = 'followUp',
+    images?: OmpImageContent[],
+    silent = false,
+  ): Promise<void> {
     // 用户意图先记录；真正写入 RPC 前仍要等 omp ready 与宿主初始加载结束。
     this.onUserInput?.()
     await this.waitForInputReady()
-    // 记录原文：本地斜杠命令的输出帧不带命令名，用它标注输出块来源
+    // 记录原文：本地斜杠命令的输出帧不带命令名，用它标注输出块来源。
+    // silent 的内部命令（`/mcp reload` 等）连输出一起静默，见 state.silentCommand。
     this.state.lastPrompt = message
+    this.state.silentCommand = silent
     // 问题已发出、等首个回应帧：这段空窗期界面上要有「思考中」占位，
     // 否则用户消息下面一片空白，看不出任务在不在跑
     this.state.status.awaitingResponse = true
