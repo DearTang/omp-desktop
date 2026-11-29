@@ -68,6 +68,23 @@ export function mergeProjectOrder(all: string[], visibleOrder: string[]): string
 }
 
 /**
+ * 把顺序表里还没有的可见项目补到表头（新项目置顶只发生一次）。
+ *
+ * 不补的话顺序表永远只含「上次拖动那一刻」的项目：之后出现的项目每次渲染都从
+ * unlisted 分支插到顶部，段内顺序还跟着会话 mtime 变——表现就是顺序自己会变。
+ * 补进表后位置固定，只有再次拖动才变。
+ *
+ * 不在 `visibleOrder` 里的既有项目保留原位（暂时被过滤 / 归档，回来时位置不变）。
+ * 返回 `null` = 无需更新（顺序表已覆盖全部可见项目）。
+ */
+export function adoptNewProjects(order: string[], visibleOrder: string[]): string[] | null {
+  if (!order.length) return visibleOrder.length ? [...visibleOrder] : null
+  const known = new Set(order)
+  const fresh = visibleOrder.filter((cwd) => !known.has(cwd))
+  return fresh.length ? [...fresh, ...order] : null
+}
+
+/**
  * 补入「已登记但磁盘上还没有会话」的项目分组。
  *
  * 侧栏分组原先只来自扫盘结果（`groupedTasks`）：在工作台新建的项目没有会话文件，

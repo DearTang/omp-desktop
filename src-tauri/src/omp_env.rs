@@ -3352,23 +3352,25 @@ mod tests {
 
     /// 回归：`run_quiet` 的 argv[0] 是**程序名**，不能整体加引号。
     ///
-    /// 曾经的 bug：整个 argv 都交给 `push_cmd_arg`，生成 `cmd /C "where" "cmd"`。
-    /// cmd 对首个引号段做特殊处理，把 `"where" "cmd"` 连成一个不存在的可执行名，
+    /// 曾经的 bug：整个 argv 都交给 `push_cmd_arg`，生成 `cmd /C "echo" "x"`。
+    /// cmd 对首个引号段做特殊处理，把 `"echo" "x"` 连成一个不存在的可执行名，
     /// 退出码 1 报「不是内部或外部命令」——Windows 上 omp 更新 / 存储回收 /
     /// 生成提交信息三个入口全部恒定失败。
     ///
-    /// 用 `where` 做被测程序：它在 System32 里必然存在，且「找不到目标」时
-    /// 退出码是 0，能干净地区分「命令根本没被启动」（1）与「启动了但没命中」。
+    /// 用 cmd 内建的 `echo` 做被测程序。**不要用 `where`**：`where "cmd.exe"`（模式带引号）
+    /// 本身就返回 1（实测 Windows 10.0.26300），会把「参数逐个加引号」误判成
+    /// 「程序名被加引号」——参数加引号是必须的元字符防护。
     #[cfg(target_os = "windows")]
     #[test]
     fn run_quiet_keeps_program_name_unquoted() {
-        let (code, _) = run_quiet(&["where", "cmd.exe"], Duration::from_secs(20), None, "测试")
-            .expect("where 应能启动");
+        let (code, output) = run_quiet(&["echo", "guard-probe"], Duration::from_secs(20), None, "测试")
+            .expect("echo 应能启动");
         assert_eq!(
             code,
             Some(0),
             "程序名被整体加引号时 cmd 找不到该命令（退出码 1）"
         );
+        assert!(output.contains("guard-probe"), "命令应真的执行并输出：{output}");
     }
 
     /* ---------- 类 Unix：PATH 兜底定位（GUI 会话不加载 shell 启动文件） ---------- */

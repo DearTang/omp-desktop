@@ -56,7 +56,7 @@ import {
   type TaskRunState,
 } from '@/services/omp/session-registry'
 import { getRunRecord, INTERRUPTED_REASON, pruneExpired, reconcileOnStart } from '@/services/omp/session-run-log'
-import { buildTagGroups, flattenByTime, mergeProjectOrder, mergeRegisteredProjects, orderProjects, UNTAGGED_KEY } from '@/services/omp/sidebar-order'
+import { adoptNewProjects, buildTagGroups, flattenByTime, mergeProjectOrder, mergeRegisteredProjects, orderProjects, UNTAGGED_KEY } from '@/services/omp/sidebar-order'
 import { isLabelColor, labelColorVar, type LabelColor } from '@/services/omp/sidebar-labels'
 import { nextCopyName } from '@/services/omp/session-copy-names'
 import { pushOne, resolveProjectIdentity } from '@/services/omp/session-sync'
@@ -208,6 +208,24 @@ const visibleGroups = computed(() => {
     ),
   ]
 })
+
+/**
+ * 项目顺序快照维护：新出现的项目补到表头，置顶只发生一次，之后位置固定。
+ *
+ * 顺序表原先只在拖动时整体写入，之后新增的项目每次渲染都从 unlisted 分支插到
+ * 顶部、段内顺序还随会话 mtime 变——用户看到的就是「顺序自己会变」。
+ * 等首次扫描完成（loadedAt）再补：扫描前的列表只有已登记的占位分组，
+ * 此时固化会把「登记顺序」当成用户排的顺序。
+ */
+watch(
+  () => (tasksStore.loadedAt ? visibleGroups.value.map((group) => group.cwd) : null),
+  (cwds) => {
+    if (!cwds) return
+    const next = adoptNewProjects(projectsStore.projectOrder, cwds)
+    if (next) projectsStore.setProjectOrder(next)
+  },
+  { immediate: true },
+)
 
 /** 项目头三档计数的固定展示顺序：绿（运行中）→ 黄（运行完成）→ 红（失败） */
 const PROJECT_STATE_ORDER = ['running', 'done', 'failed'] as const

@@ -2,7 +2,7 @@
  * 侧栏排序纯逻辑：项目顺序（含拖拽合并）、时间线打平。
  */
 import { describe, expect, it } from 'vitest'
-import { flattenByTime, mergeProjectOrder, mergeRegisteredProjects, orderProjects } from '@/services/omp/sidebar-order'
+import { adoptNewProjects, flattenByTime, mergeProjectOrder, mergeRegisteredProjects, orderProjects } from '@/services/omp/sidebar-order'
 
 interface Group {
   cwd: string
@@ -39,6 +39,36 @@ describe('项目顺序', () => {
     const groups = [group('a'), group('b')]
     expect(orderProjects(groups, [])).toBe(groups)
     expect(orderProjects(groups, [], 'first')).toBe(groups)
+  })
+})
+
+describe('新增项目写入顺序表快照', () => {
+  it('空表时直接固化当前可见顺序', () => {
+    expect(adoptNewProjects([], ['a', 'b'])).toEqual(['a', 'b'])
+  })
+
+  it('新项目补到表头，既有顺序原样保留', () => {
+    expect(adoptNewProjects(['a', 'b'], ['new2', 'a', 'new1', 'b'])).toEqual(['new2', 'new1', 'a', 'b'])
+  })
+
+  it('顺序表已覆盖全部可见项目时不动（返回 null，不触发写盘）', () => {
+    expect(adoptNewProjects(['a', 'b'], ['b', 'a'])).toBeNull()
+  })
+
+  it('暂时不可见的老项目留在原位（过滤 / 归档回来时位置不变）', () => {
+    expect(adoptNewProjects(['a', 'hidden', 'b'], ['b', 'a'])).toBeNull()
+    expect(adoptNewProjects(['a', 'hidden', 'b'], ['new', 'b'])).toEqual(['new', 'a', 'hidden', 'b'])
+  })
+
+  it('空表且没有可见项目时不产生空快照', () => {
+    expect(adoptNewProjects([], [])).toBeNull()
+  })
+
+  it('补表后再次渲染顺序固定：传入顺序（会话 mtime）再变也不插队', () => {
+    const order = adoptNewProjects(['a', 'b'], ['n2', 'a', 'n1', 'b'])!
+    // 第二次渲染时扫描顺序完全颠倒（模拟会话活跃时间变化）
+    const rerendered = orderProjects([group('b'), group('n1'), group('a'), group('n2')], order, 'first')
+    expect(rerendered.map((item) => item.cwd)).toEqual(['n2', 'n1', 'a', 'b'])
   })
 })
 
