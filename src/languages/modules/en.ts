@@ -2331,7 +2331,7 @@ export default {
     onlyDesktopSessionsTitle: 'Session source',
     onlyDesktopSessionsToggle: 'Desktop sessions only',
     onlyDesktopSessionsHint:
-      'When on, the sidebar lists only sessions this desktop app started or opened; sessions written into the same project folder by other clients (e.g. running omp in a terminal) stay hidden (the files remain on disk — turn the switch off to see them). The first enable backfills history from the launch log; sessions older than the log are always kept.',
+      'When on, the sidebar lists only sessions this desktop app started or opened. On first enable (or an app upgrade), every session that already exists is recorded as history and kept; afterwards only sessions this desktop app creates or opens are shown. New sessions written into the same project folder by other clients (e.g. running omp in a terminal) stay hidden — the files remain on disk, turn the switch off to see them.',
     logTitle: 'Logs',
     logRetentionLabel: 'Retention',
     logRetentionDaysValue: '{days} days',

@@ -2309,7 +2309,7 @@ export default {
     onlyDesktopSessionsTitle: '会话来源',
     onlyDesktopSessionsToggle: '只显示桌面端会话',
     onlyDesktopSessionsHint:
-      '开启后，侧栏只列出本桌面端启动或打开过的会话；在终端里直接运行 omp 等其它客户端写在同一项目目录的会话不再混入（文件仍在磁盘，关掉开关即可看到）。首次开启会用启动日志回填历史，日志未覆盖的老会话一律保留。',
+      '开启后，侧栏只列出本桌面端启动或打开过的会话。首次启用（或应用升级）时，当前已有的全部会话会记为历史并保留；之后只显示本桌面端新增或打开的会话，在终端里直接运行 omp 等其它客户端写在同一项目目录的新会话不再混入（文件仍在磁盘，关掉开关即可看到）。',
     logTitle: '日志',
     logRetentionLabel: '保留时长',
     logRetentionDaysValue: '保留 {days} 天',

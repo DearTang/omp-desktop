@@ -4,8 +4,8 @@
  * 会话文件里没有客户端来源字段（见 Rust `desktop_sessions.rs` 模块头），
  * 所以来源由桌面端自己记账：
  * - 运行期：RPC 状态报出 `sessionFile` 就 {@link markOwnedSession}；
- * - 一次性基线：首次开启时 {@link ensureDesktopBaseline} 让 Rust 读 app.log
- *   回填历史（老会话保留、日志覆盖期内只认 spawn 记录）。
+ * - 一次性基线：首次开启（或白名单版本升级）时 {@link ensureDesktopBaseline}
+ *   让 Rust 把当前可见的全部会话纳管为历史；之后只追加桌面端新开/打开的会话。
  *
  * 基线未建立（或读取失败）时 {@link desktopBaselineAt} 返回 0，调用方**不要过滤**——
  * 宁可多显示，也不能把整片历史会话藏掉。
@@ -31,9 +31,10 @@ export function ensureDesktopBaseline(): Promise<void> {
     try {
       const state = await desktopSessionsState()
       baselineAt = state.baselineAt
-      if (baselineAt > 0) return
       // 基线只在桌面壳建立（远程端的只读房间没有写权限；桌面端建好后两端共用）
       if (!isTauriRuntime()) return
+      // 每次都问一次 Rust：它按白名单版本决定是否重建（首次安装 / 版本升级时
+      // 把当前全部会话纳管为历史），已是当前版本时只读一次文件、不扫目录。
       // session-registry 对 transcript 只有 type-only 引用，静态导入不成环
       const running = allSessions()
         .map((session) => session.state.status.sessionFile)

@@ -1021,26 +1021,24 @@ pub async fn desktop_sessions_state() -> Result<crate::desktop_sessions::Desktop
         .map_err(|e| format!("会话白名单读取任务失败：{e}"))
 }
 
-/// 首次建立「只显示桌面端会话」的基线；已建立时幂等返回。
+/// 建立「只显示桌面端会话」的基线；已建立且版本一致时幂等返回。
 ///
-/// 日志只用于回填历史（判断哪些会话是桌面端当初开的）：会话文件本身没有
-/// 客户端来源字段，见 `desktop_sessions` 模块头注释。
+/// 首次启用（或白名单版本升级）时把当前可见会话全部纳管为历史；之后只靠
+/// 运行期 [`mark_desktop_session`] 追加，见 `desktop_sessions` 模块头注释。
 #[tauri::command]
 pub async fn enable_desktop_only(
-    app: tauri::AppHandle,
     running: Option<Vec<String>>,
 ) -> Result<crate::desktop_sessions::DesktopSessionsState, String> {
-    use tauri::Manager as _;
-    // app.log 可能几十 MB、基线扫描要遍历全部会话文件：两者都放阻塞线程里，
-    // 不在 async 运行时上同步读盘。
-    let log_path = app.path().app_log_dir().ok().map(|dir| dir.join("app.log"));
+    // 基线扫描要遍历全部会话文件：放阻塞线程里，不在 async 运行时上同步读盘。
     let running = running.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
-        let log_text = log_path
-            .and_then(|path| fs::read_to_string(path).ok())
-            .unwrap_or_default();
-        let sessions = list_for_bootstrap(1000)?;
-        crate::desktop_sessions::enable(&log_text, &sessions, &running)
+        // 幂等路径只读一次白名单；只有真正重建时才扫会话目录。
+        let sessions = if crate::desktop_sessions::needs_rebuild() {
+            list_for_bootstrap(1000)?
+        } else {
+            Vec::new()
+        };
+        crate::desktop_sessions::enable(&sessions, &running)
     })
     .await
     .map_err(|e| format!("会话基线任务失败：{e}"))?
