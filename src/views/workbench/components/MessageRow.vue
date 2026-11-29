@@ -90,6 +90,17 @@ const { t } = useLocale()
  */
 const userText = computed(() => stripSkillExpansion(stripModeDirective(props.message.text)))
 
+/**
+ * 扩展 custom 消息的标题（omp-dynamic-workflows）：`workflow-result` 是后台运行
+ * 结果，`workflows` 是命令输出。空串表示不是这两类，模板按普通系统行处理。
+ */
+const workflowNoteLabel = computed(() => {
+  const customType = props.message.customType
+  if (customType === 'workflow-result') return t('omp.workflowResultLabel')
+  if (customType === 'workflows') return t('omp.workflowCommandLabel')
+  return ''
+})
+
 /** 本行思考过程展开态（原先是父级的全量 Set，内聚后不再互相影响） */
 const thinkingOpen = ref(false)
 /**
@@ -263,7 +274,11 @@ async function clearNotes(): Promise<void> {
 </script>
 
 <template>
-  <div v-if="props.message.role === 'system'" class="system-line">{{ props.message.text }}</div>
+  <div v-if="workflowNoteLabel" class="workflow-note">
+    <div class="workflow-note-title">{{ workflowNoteLabel }}</div>
+    <MessageMarkdown :text="props.message.text" :debounce-ms="0" />
+  </div>
+  <div v-else-if="props.message.role === 'system'" class="system-line">{{ props.message.text }}</div>
   <div v-else-if="props.message.role === 'command'" class="command-block">
     <div v-if="props.message.command" class="command-title">{{ props.message.command }}</div>
     <pre class="command-output">{{ props.message.text }}</pre>
@@ -442,6 +457,24 @@ async function clearNotes(): Promise<void> {
   font-size: $fs-xs;
   color: var(--text-tertiary);
   text-align: center;
+}
+
+/* 扩展工作流消息（omp-dynamic-workflows）：结果正文走 Markdown，自带长文折叠与链接 */
+.workflow-note {
+  align-self: stretch;
+  max-width: 92%;
+  margin: $space-1 0;
+  padding: $space-2 $space-3;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-md;
+  background: var(--bg-surface);
+}
+
+.workflow-note-title {
+  margin-bottom: $space-1;
+  font-size: $fs-xs;
+  font-weight: 600;
+  color: var(--text-secondary);
 }
 
 /* 本地斜杠命令输出：等宽原样呈现，贴近 omp 终端观感 */

@@ -363,13 +363,14 @@ describe('运行态可读性', () => {
     expect(bar).toContain('session.state.status.fastMode = value')
   })
 
-  it('发送按钮用 EP 纸飞机（myui 同名 Promotion 已是喇叭）', () => {
-    // myui v1.48 起 Promotion 换成 lucide megaphone；发送键沿用旧版 EP 纸飞机形状
+  it('发送按钮用纸飞机（库内 Promotion 自 v1.48.10 起映射到 lucide send）', () => {
+    // myui v1.48.10 修正了 Promotion 的映射（此前误映射成 lucide megaphone），
+    // 发送键直接用库内图标，不再绕道引用 EP 原形状
     for (const file of [
       'src/views/workbench/components/ComposerBar.vue',
       'src/views/workbench/index.vue',
     ]) {
-      expect(read(file)).toContain('<MyIcon :icon="EpPromotion" class="send-btn-icon" />')
+      expect(read(file)).toContain('<MyIcon name="Promotion" class="send-btn-icon" />')
     }
   })
 

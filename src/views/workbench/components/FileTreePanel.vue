@@ -642,6 +642,13 @@ function messageText(cause: unknown): string {
     max-height: none;
     flex: 1 1 auto;
     min-height: 0;
+    /* 取消库自带的深色方框（--bg-base + border + 8px 内边距 + 圆角）：
+       树直接铺在副窗口的玻璃底上，不再套一层「框」。文字色/选中态由本组件的
+       节点样式与库的 row 样式负责，不受影响。 */
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    padding: 0;
   }
 
   :global(html .my-tree) {

@@ -106,8 +106,10 @@ fn validate_patch(patch: &JsonValue) -> Result<(), String> {
                 }
             }
             if let Some(summary) = fields.get("summary") {
-                if summary.as_str().is_none() {
-                    return Err("summary 必须是字符串".to_string());
+                // 与 custom 条目同一长度上限：patch 是整份写回 app data 的，
+                // 不设界就能把存储文件撑到任意大
+                if summary.as_str().map(|text| text.chars().count() <= MAX_TEXT) != Some(true) {
+                    return Err("summary 必须是长度受限的字符串".to_string());
                 }
             }
         }

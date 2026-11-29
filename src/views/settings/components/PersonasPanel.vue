@@ -337,8 +337,8 @@ async function importExpert(expert: MarketExpert): Promise<void> {
       </div>
       <p class="add-hint">{{ t('omp.personaBodyHint') }}</p>
       <template #footer>
-        <MyButton variant="secondary" size="small" @click="addOpen = false">{{ t('common.cancel') }}</MyButton>
-        <MyButton variant="primary" size="small" @click="confirmAdd">{{ t('common.save') }}</MyButton>
+        <MyButton variant="secondary" @click="addOpen = false">{{ t('common.cancel') }}</MyButton>
+        <MyButton variant="primary" @click="confirmAdd">{{ t('common.save') }}</MyButton>
       </template>
     </MyDialog>
 
@@ -353,8 +353,8 @@ async function importExpert(expert: MarketExpert): Promise<void> {
         <MyTextArea v-model="editDraft.body" :autosize="{ minRows: 4, maxRows: 14 }" :placeholder="t('omp.personaBodyPlaceholder')" />
       </div>
       <template #footer>
-        <MyButton variant="secondary" size="small" @click="editOpen = false">{{ t('common.cancel') }}</MyButton>
-        <MyButton variant="primary" size="small" @click="confirmEdit">{{ t('common.save') }}</MyButton>
+        <MyButton variant="secondary" @click="editOpen = false">{{ t('common.cancel') }}</MyButton>
+        <MyButton variant="primary" @click="confirmEdit">{{ t('common.save') }}</MyButton>
       </template>
     </MyDialog>
 
@@ -422,7 +422,7 @@ async function importExpert(expert: MarketExpert): Promise<void> {
         <p v-else-if="filteredExperts.length === 0" class="market-hint">{{ t('omp.personaMarketEmpty') }}</p>
       </div>
       <template #footer>
-        <MyButton variant="secondary" size="small" @click="marketOpen = false">{{ t('common.close') }}</MyButton>
+        <MyButton variant="secondary" @click="marketOpen = false">{{ t('common.close') }}</MyButton>
       </template>
     </MyDialog>
   </div>

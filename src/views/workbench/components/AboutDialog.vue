@@ -121,16 +121,15 @@ function close(): void {
       <MyButton
         variant="secondary"
         outline
-        size="small"
         :loading="update.checking || health.checking.value"
         @click="updateSection?.checkAll()"
       >
         {{ t('omp.checkUpdate') }}
       </MyButton>
-      <MyButton variant="secondary" size="small" @click="openReleases">
+      <MyButton variant="secondary" @click="openReleases">
         {{ t('omp.aboutOpenReleases') }}
       </MyButton>
-      <MyButton variant="secondary" size="small" @click="close">
+      <MyButton variant="secondary" @click="close">
         {{ t('omp.aboutClose') }}
       </MyButton>
     </template>

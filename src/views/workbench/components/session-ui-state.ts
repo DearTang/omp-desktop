@@ -55,6 +55,21 @@ export interface SessionUiState {
    * 不进这里；选中态在树内部自持，切会话或换工作区即丢，无跨会话残留。
    */
   focusedFilePath: string
+  /**
+   * 文件预览要定位的起始行（1 基）；0 = 不带行号。
+   * 正文里双击 `path:12` 时由 markdown 的 `data-open-line` 带进来。
+   */
+  focusedFileLine: number
+  /** 文件预览要定位的结束行（1 基）；0 或小于起始行时按单行处理 */
+  focusedFileEndLine: number
+  /**
+   * 项目文件预览里有未保存的 md 草稿。
+   *
+   * 预览组件在编辑态变化时上报：切文件、回文件树这两条**父级发起**的路径切换
+   * 要先确认再丢弃（组件自己的关闭入口已经确认过）。放这里是因为发起方是
+   * workbench，它拿不到 FileViewPane 的内部状态。
+   */
+  fileDraftDirty: boolean
   /** 子智能体控制台的选中项 */
   selectedSubagentId: string
   /**
@@ -109,6 +124,9 @@ function defaults(): SessionUiState {
     sideTab: '',
     focusedRunId: '',
     focusedFilePath: '',
+    focusedFileLine: 0,
+    focusedFileEndLine: 0,
+    fileDraftDirty: false,
     selectedSubagentId: '',
     forceExpanded: null,
     infoBarExpanded: null,

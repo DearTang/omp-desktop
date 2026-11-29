@@ -29,6 +29,7 @@ import type { OmpModelInfo } from '@/api/omp/types'
 import { modelCaps, type ModelCap } from '@/services/omp/model-caps'
 import { providerDisplayName, selectorDisplayName } from '@/utils/provider-name'
 import { providerIdOrder } from '@/views/settings/components/models-order'
+import { normalizeModelSelector, useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { useLocale } from '@/composables/useLocale'
 
 const props = defineProps<{
@@ -69,6 +70,9 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useLocale()
+
+/** 选择偏好（顶部「常用模型」）：每次手动选择累加，三个宿主共用同一份统计 */
+const settings = useOmpSettingsStore()
 
 const open = ref(false)
 const keyword = ref('')
@@ -158,6 +162,40 @@ const groups = computed(() => {
       if (rankB !== undefined) return 1
       return a.provider.localeCompare(b.provider)
     })
+})
+
+/**
+ * 常用模型（弹层顶部快捷区）：偏好统计 ∩ 当前可用清单，按选择次数降序、
+ * 最近使用作平手，取前 3。被禁用 / 删除的供应商在这里自然查不到，不再展示。
+ * 匹配用归一化键（provider 大小写不敏感），裸 id 的统计（`/model` 只上报 id 时）
+ * 回落到模型 id 查找，避免同一模型的偏好跨清单丢失。
+ */
+const frequentSelectors = computed(() => {
+  const available = new Map<string, OmpModelInfo & { selector: string }>()
+  const byId = new Map<string, OmpModelInfo & { selector: string }>()
+  for (const group of groups.value) {
+    for (const model of group.models) {
+      available.set(normalizeModelSelector(model.selector), model)
+      if (!byId.has(model.id)) byId.set(model.id, model)
+    }
+  }
+  const hits: Array<{ model: OmpModelInfo & { selector: string }; count: number; lastAt: number }> = []
+  for (const [selector, stat] of Object.entries(settings.modelChoiceStats)) {
+    const model = available.get(normalizeModelSelector(selector)) ?? byId.get(selector)
+    if (model) hits.push({ model, ...stat })
+  }
+  // 当前正在用的模型兜底：统计还没覆盖到它时（刚升级 / HMR / 切模型的时序窗口），
+  // 顶部至少有一条可点的，而不是整块消失。count 0 排最后，统计满 3 条时被截掉。
+  const currentEntry = props.modelValue
+    ? (available.get(normalizeModelSelector(props.modelValue)) ?? byId.get(props.modelValue))
+    : undefined
+  if (currentEntry && !hits.some((hit) => hit.model.selector === currentEntry.selector)) {
+    hits.push({ model: currentEntry, count: 0, lastAt: 0 })
+  }
+  return hits
+    .sort((a, b) => b.count - a.count || b.lastAt - a.lastAt)
+    .slice(0, 3)
+    .map((hit) => hit.model)
 })
 
 /**
@@ -401,6 +439,8 @@ async function onVisibleChange(visible: boolean): Promise<void> {
 }
 
 function pick(selector: string): void {
+  // 偏好只在用户亲手选择时累加：搜索行、级联叶子、单模型供应商行都汇到这里
+  settings.noteModelChoice(selector)
   emit('update:modelValue', selector)
   open.value = false
 }
@@ -460,6 +500,25 @@ function manage(): void {
         </div>
 
         <div class="picker-list">
+          <!-- 常用：用户自己选得最多的 3 个模型，一次点击直达（搜索 / 加载态不展示） -->
+          <div v-if="!searching && frequentSelectors.length" class="picker-frequent">
+            <div class="picker-frequent-title">{{ t('omp.modelFrequentTitle') }}</div>
+            <button
+              v-for="model in frequentSelectors"
+              :key="`frequent-${model.selector}`"
+              type="button"
+              class="picker-row"
+              :class="{ 'is-active': model.selector === current }"
+              @click="pick(model.selector)"
+            >
+              <span class="picker-row-label">
+                <span v-if="model.provider" class="picker-row-provider">{{ providerLabelOf(model.provider) }}</span>
+                {{ modelNameOf(model) }}
+              </span>
+              <MyIcon v-if="model.selector === current" name="Check" class="picker-row-check" />
+            </button>
+          </div>
+
           <!-- 首次拉取未返回：冷启动那几秒是正常等待，不能报成「没有匹配的模型」 -->
           <template v-if="loadingEmpty">
             <MyEmpty compact :image-size="40" :description="t('omp.modelListLoading')">
@@ -616,6 +675,18 @@ function manage(): void {
   min-height: 0;
   overflow-y: auto;
   padding: $space-1 0;
+}
+
+/* 「常用模型」快捷区：贴在搜索框下、级联之上，与清单之间用一条细分隔线断开 */
+.picker-frequent {
+  padding-bottom: $space-1;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.picker-frequent-title {
+  padding: $space-1 $space-3 2px;
+  color: var(--text-tertiary);
+  font-size: $fs-xs;
 }
 
 .picker-row {

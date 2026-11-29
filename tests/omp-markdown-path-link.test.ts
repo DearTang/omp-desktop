@@ -4,6 +4,7 @@ import ElementPlus from 'element-plus'
 import { i18n } from '@/languages'
 import { setupMyUII18n } from 'myui'
 import { linkifyInlineCode, linkifyPaths, renderMarkdown } from '@/services/omp/markdown'
+import { FILE_PREVIEW_OPEN_EVENT } from '@/services/omp/file-tree'
 import MessageMarkdown from '@/views/workbench/components/MessageMarkdown.vue'
 
 const openExternalUrlMock = vi.hoisted(() => vi.fn().mockResolvedValue(undefined))
@@ -100,6 +101,64 @@ describe('行内代码整段成链（linkifyInlineCode）', () => {
     expect(anchor?.getAttribute('data-open-path')).toBe('F:\\a"b\\<c>.txt')
     // 文本里不许冒出真的元素
     expect(anchor?.querySelector('*')).toBeNull()
+  })
+})
+
+describe('路径行号后缀（path:line / path:12-34）', () => {
+  function anchorAttrs(html: string): Record<string, string | null> {
+    const anchor = hostOf(html).querySelector('a[data-open-path]')
+    return {
+      path: anchor?.getAttribute('data-open-path') ?? null,
+      line: anchor?.getAttribute('data-open-line') ?? null,
+      endLine: anchor?.getAttribute('data-open-end-line') ?? null,
+    }
+  }
+
+  it('Windows 与 POSIX 路径的行号被拆成属性，显示文本保留行号', () => {
+    expect(anchorAttrs(linkifyPaths('见 F:\\a\\b.ts:12'))).toEqual({
+      path: 'F:\\a\\b.ts',
+      line: '12',
+      endLine: null,
+    })
+    expect(anchorAttrs(linkifyPaths('见 /usr/a/b.ts:34'))).toEqual({
+      path: '/usr/a/b.ts',
+      line: '34',
+      endLine: null,
+    })
+    expect(hostOf(linkifyPaths('见 F:\\a\\b.ts:12')).querySelector('a')?.textContent).toBe(
+      'F:\\a\\b.ts:12',
+    )
+  })
+
+  it('行区间拆成起止两行，倒序按起始行处理', () => {
+    expect(anchorAttrs(linkifyPaths('改 F:\\a\\b.ts:12-34'))).toEqual({
+      path: 'F:\\a\\b.ts',
+      line: '12',
+      endLine: '34',
+    })
+    expect(anchorAttrs(linkifyPaths('改 F:\\a\\b.ts:34-12'))).toEqual({
+      path: 'F:\\a\\b.ts',
+      line: '34',
+      endLine: null,
+    })
+  })
+
+  it('URL 端口、盘符冒号与命令行不被误判', () => {
+    expect(anchorOf(linkifyPaths('http://127.0.0.1:5173/#/a/b'))).toBeNull()
+    expect(anchorOf(linkifyPaths('盘符 F:12 不是路径'))).toBeNull()
+    // 命令 + 路径：行内代码回落逐段识别，路径照常链接（不把 `cd` 吞进去）
+    const html = linkifyInlineCode('cd F:\\a b.ts:12')
+    expect(hostOf(html).querySelector('a[data-open-path]')?.getAttribute('data-open-path')).toBe(
+      'F:\\a',
+    )
+  })
+
+  it('行内代码整段带行号时链接目标只带路径', () => {
+    const html = linkifyInlineCode('F:\\a b\\c.ts:7-9')
+    const anchor = hostOf(html).querySelector('a[data-open-path]')
+    expect(anchor?.getAttribute('data-open-path')).toBe('F:\\a b\\c.ts')
+    expect(anchor?.getAttribute('data-open-line')).toBe('7')
+    expect(anchor?.getAttribute('data-open-end-line')).toBe('9')
   })
 })
 
@@ -220,6 +279,36 @@ describe('消息组件点击委托', () => {
 
     expect(openInAppMock).not.toHaveBeenCalled()
     expect(event.defaultPrevented).toBe(false)
+  })
+
+  it('双击路径链接派发副窗口预览事件（Ctrl+点击的行为不变）', async () => {
+    const wrapper = mountMessage('打开 F:\\proj\\ompDesktop\\src\\main.ts 看看')
+    await flushPromises()
+    openInAppMock.mockClear()
+
+    const seen: { path?: string; line?: number; endLine?: number }[] = []
+    const onPreview = (event: Event) => seen.push((event as CustomEvent).detail)
+    window.addEventListener(FILE_PREVIEW_OPEN_EVENT, onPreview)
+    await wrapper.find('a[data-open-path]').trigger('dblclick')
+    window.removeEventListener(FILE_PREVIEW_OPEN_EVENT, onPreview)
+
+    expect(seen).toEqual([{ path: 'F:\\proj\\ompDesktop\\src\\main.ts', line: 0, endLine: 0 }])
+    expect(openInAppMock).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('双击带行号的路径 → 预览事件带上行号', async () => {
+    const wrapper = mountMessage('打开 F:\\proj\\ompDesktop\\src\\main.ts:42 看看')
+    await flushPromises()
+
+    const seen: { path?: string; line?: number; endLine?: number }[] = []
+    const onPreview = (event: Event) => seen.push((event as CustomEvent).detail)
+    window.addEventListener(FILE_PREVIEW_OPEN_EVENT, onPreview)
+    await wrapper.find('a[data-open-path]').trigger('dblclick')
+    window.removeEventListener(FILE_PREVIEW_OPEN_EVENT, onPreview)
+
+    expect(seen).toEqual([{ path: 'F:\\proj\\ompDesktop\\src\\main.ts', line: 42, endLine: 0 }])
+    wrapper.unmount()
   })
 
   it('点击 URL 链接 → openExternalUrl 唤起系统浏览器（而非 webview 导航）', async () => {

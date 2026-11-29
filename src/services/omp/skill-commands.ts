@@ -24,26 +24,29 @@ function skillToCommand(skill: { name: string; description: string }): OmpSlashC
 }
 
 const skillCommands = ref<OmpSlashCommand[]>([])
-let loaded = false
-let loading: Promise<void> | null = null
+let loadedFor: string | null = null
+let generation = 0
 
 /** 技能命令清单（响应式，加载完成后菜单自动补上技能分组） */
 export function skillSlashCommands() {
   return skillCommands
 }
 
-/** 拉取一次技能清单（幂等；失败可重试，不影响会话可用性） */
+/** 拉取一次技能清单（按项目幂等；失败可重试，不影响会话可用性） */
 export async function loadSkillCommands(cwd?: string): Promise<void> {
-  if (loaded) return
-  loading ??= listCapabilities(cwd || undefined)
-    .then((snapshot) => {
-      skillCommands.value = snapshot.skills.filter((skill) => !skill.disabled).map(skillToCommand)
-      loaded = true
-    })
-    .catch(() => {
-      loading = null
-    })
-  await loading
+  const key = cwd || ''
+  // 清单含项目级技能：必须按项目分别加载，切项目后不能继续用上一个项目的清单
+  if (loadedFor === key) return
+  const current = ++generation
+  try {
+    const snapshot = await listCapabilities(key || undefined)
+    // 期间又切了项目：丢掉这次结果，由最后一次请求写清单
+    if (current !== generation) return
+    skillCommands.value = snapshot.skills.filter((skill) => !skill.disabled).map(skillToCommand)
+    loadedFor = key
+  } catch {
+    // loadedFor 未更新，下次调用会重试
+  }
 }
 
 /** 内置 + 技能的完整兜底清单（欢迎态与无命令上报的会话共用） */

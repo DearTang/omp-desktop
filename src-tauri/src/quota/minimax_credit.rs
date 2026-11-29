@@ -66,6 +66,13 @@ pub struct CreditStatus {
     /// 该供应商是否已登录 MiniMax Code（OAuth）。前端据此区分
     /// 「没登录所以没数据」与「登录了但账号没有免费积分池」。
     pub code_authed: bool,
+    /// **控制台会话**是否可用：订阅积分、自动消耗开关、`account_label` 的数据源。
+    ///
+    /// 与 [`Self::code_authed`] 是两套完全独立的凭据（控制台 `_token` Cookie /
+    /// MiniMax Code OAuth）。此处为 false 不代表整条命令失败——积分池仍可能可用。
+    pub session_authed: bool,
+    /// 控制台会话不可用的原因（未登录 / 登录态失效 / 请求失败）；可用时空串。
+    pub session_error: String,
 }
 
 /// MiniMax Code 账户积分池：`op_credit_summary` 的三个余额。
@@ -140,6 +147,8 @@ fn read_credit(body: &Value, creds: &super::minimax_reset::MinimaxCredentials) -
         account_label: account_label(creds),
         op_credits: None,
         code_authed: false,
+        session_authed: false,
+        session_error: String::new(),
     }
 }
 
@@ -233,7 +242,22 @@ async fn fetch_op_credits(provider_id: &str) -> (bool, Option<OpCredits>) {
 /// 拉取积分余额与开关状态。
 ///
 /// 按供应商取该供应商自己的登录态：积分是账号级资源，两个账号互不相通。
+///
+/// **两路凭据独立降级**（2026-11-28）：控制台会话与 MiniMax Code OAuth 是两套
+/// 完全不同的凭据，任一缺失都很常见（只登录 Code、只登录控制台）。此前会话缺失
+/// 直接 `Err`，导致只登录 Code 的用户连积分池都看不到——面板只剩一句「去登录」，
+/// 用户以为积分没了。现在一路失败只填自己的 `session_error`，另一路照常展示。
 pub async fn fetch_status(
+    app: &tauri::AppHandle,
+    provider_id: &str,
+) -> Result<CreditStatus, String> {
+    let session = fetch_session_credit(app, provider_id).await;
+    let (code_authed, op_credits) = fetch_op_credits(provider_id).await;
+    Ok(compose_status(session, code_authed, op_credits))
+}
+
+/// 控制台会话那一路：凭据 + `token_plan_credit`。
+async fn fetch_session_credit(
     app: &tauri::AppHandle,
     provider_id: &str,
 ) -> Result<CreditStatus, String> {
@@ -246,13 +270,24 @@ pub async fn fetch_status(
         .await
         .map_err(|error| format!("连接 MiniMax 网关失败：{error}"))?;
     let body = read_json(response, "积分余额查询").await?;
-    let mut status = read_credit(&body, &creds);
-    // 账户积分池（付费 + 免费/签到）走 MiniMax Code 的 OAuth 通道；
-    // 未登录时保持 None，面板只展示订阅积分。
-    let (code_authed, op_credits) = fetch_op_credits(provider_id).await;
+    Ok(read_credit(&body, &creds))
+}
+
+/// 合并两路结果。纯函数：网络不可用的分支也能用单测钉住。
+fn compose_status(
+    session: Result<CreditStatus, String>,
+    code_authed: bool,
+    op_credits: Option<OpCredits>,
+) -> CreditStatus {
+    let (mut status, session_error) = match session {
+        Ok(status) => (status, String::new()),
+        Err(error) => (CreditStatus::default(), error),
+    };
+    status.session_authed = session_error.is_empty();
+    status.session_error = session_error;
     status.op_credits = op_credits;
     status.code_authed = code_authed;
-    Ok(status)
+    status
 }
 
 /// 写入「积分自动消耗」开关。
@@ -497,5 +532,33 @@ mod tests {
             read_op_credits(&body),
             Some(OpCredits { total: 1000, purchased: 1200, free: 0 })
         );
+    }
+
+    /// 控制台会话缺失（只登录了 MiniMax Code）不能让积分池一起消失：
+    /// 两路凭据独立，这是「积分只显示一部分」的主因。
+    #[test]
+    fn session_failure_keeps_code_credit_pool() {
+        let pool = OpCredits { total: 20903, purchased: 8531, free: 12371 };
+        let status = compose_status(Err("尚未获取 minimax 的 MiniMax 登录信息".into()), true, Some(pool.clone()));
+        assert!(!status.session_authed, "会话缺失必须如实标记");
+        assert!(status.session_error.contains("MiniMax 登录信息"));
+        assert_eq!(status.op_credits, Some(pool), "积分池不得被会话失败连带清掉");
+        assert!(status.code_authed);
+        assert_eq!(status.remaining_credits, 0);
+    }
+
+    /// 会话正常时错误为空、订阅余额原样保留；积分池缺失不反过来影响会话。
+    #[test]
+    fn session_success_is_independent_of_missing_pool() {
+        let mut session = CreditStatus::default();
+        session.remaining_credits = 900;
+        session.account_label = "a***@example.com".into();
+        let status = compose_status(Ok(session), false, None);
+        assert!(status.session_authed);
+        assert!(status.session_error.is_empty());
+        assert_eq!(status.remaining_credits, 900);
+        assert_eq!(status.account_label, "a***@example.com");
+        assert_eq!(status.op_credits, None);
+        assert!(!status.code_authed);
     }
 }

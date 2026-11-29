@@ -156,7 +156,7 @@ function pick(branch: GitBranchEntry): void {
 }
 
 /** 新建分支时的名字校验：只挡能确定非法的形态，其余交给 git 自己报错 */
-function validateBranchName(raw: string): boolean | string {
+function validateBranchName(raw: string): true | string {
   const name = raw.trim()
   if (!name) return t('omp.gitBranchNameRequired')
   if (/\s/.test(name)) return t('omp.gitBranchNameNoSpace')

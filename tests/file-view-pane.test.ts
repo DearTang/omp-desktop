@@ -15,11 +15,12 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
+import { nextTick } from 'vue'
 import ElementPlus from 'element-plus'
 import { setupMyUII18n } from 'myui'
 import { i18n } from '@/languages'
 import FileViewPane from '@/views/workbench/components/FileViewPane.vue'
-import { readProjectFile, type ProjectFilePreview } from '@/services/omp/file-tree'
+import { readProjectFile, writeProjectFile, type ProjectFilePreview } from '@/services/omp/file-tree'
 import type { GitDiffResult, GitFileChange, GitStatus } from '@/api/omp/types'
 
 setupMyUII18n(i18n)
@@ -31,10 +32,12 @@ const PREVIEW: ProjectFilePreview = {
   lines: 1,
   truncated: false,
   isBinary: false,
+  utf8Valid: true,
 }
 
 vi.mock('@/services/omp/file-tree', () => ({
   readProjectFile: vi.fn(async () => PREVIEW),
+  writeProjectFile: vi.fn(async () => ({ ok: true })),
 }))
 
 const mocks = vi.hoisted(() => ({ gitStatus: vi.fn(), gitDiff: vi.fn() }))
@@ -75,9 +78,9 @@ beforeEach(() => {
   mocks.gitDiff.mockReset()
 })
 
-function mountPane(path = 'bd/sub.css') {
+function mountPane(path = 'bd/sub.css', extra: Record<string, unknown> = {}) {
   return mount(FileViewPane, {
-    props: { cwd: 'F:/demo', path },
+    props: { cwd: 'F:/demo', path, ...extra },
     global: { plugins: [i18n, ElementPlus] },
   })
 }
@@ -216,6 +219,142 @@ describe('文件预览面板', () => {
 
     expect(mocks.gitDiff).toHaveBeenCalledWith('F:/demo', 'c.ts', 'unstaged')
     expect(wrapper.find('.file-view-diff').text()).toContain('resolved')
+    wrapper.unmount()
+  })
+
+  it('md 默认阅读视图，顶部给「阅读 / 编辑」两段', async () => {
+    vi.mocked(readProjectFile).mockResolvedValueOnce({
+      ...PREVIEW,
+      path: 'README.md',
+      content: '# 标题\n\n正文 **粗体**',
+      bytes: 24,
+      lines: 3,
+    })
+    const wrapper = mountPane('README.md')
+    await flushPromises()
+
+    expect(wrapper.findAll('.file-view-tab').map((tab) => tab.text())).toEqual(['阅读', '编辑'])
+    expect(wrapper.find('.file-view-read').exists()).toBe(true)
+    expect(wrapper.find('.file-view-body').exists()).toBe(false)
+    // 渲染后的正文（不是原始 markdown 文本）
+    await vi.waitFor(() => expect(wrapper.find('.message-prose').text()).toContain('标题'))
+    expect(wrapper.find('.message-prose').text()).not.toContain('# 标题')
+    wrapper.unmount()
+  })
+
+  it('targetLine 定位：切到源码视图，目标行带 data-no 与区间高亮', async () => {
+    vi.mocked(readProjectFile).mockResolvedValueOnce({
+      ...PREVIEW,
+      path: 'README.md',
+      content: '# 标题\n\n正文\n\n更多',
+      bytes: 20,
+      lines: 5,
+    })
+    const scrollIntoView = vi.fn()
+    const original = Element.prototype.scrollIntoView
+    Element.prototype.scrollIntoView = scrollIntoView
+    try {
+      const wrapper = mountPane('README.md', { targetLine: 3, targetEndLine: 4 })
+      await flushPromises()
+      await nextTick()
+
+      // md 默认阅读视图没有行号可滚：定位必须先切到源码视图
+      expect(wrapper.find('.file-view-body').exists()).toBe(true)
+      const rows = wrapper.findAll('.file-view-line')
+      expect(rows[2].attributes('data-no')).toBe('3')
+      expect(rows[2].classes()).toContain('is-target')
+      expect(rows[3].classes()).toContain('is-target')
+      expect(rows[0].classes()).not.toContain('is-target')
+      expect(scrollIntoView).toHaveBeenCalled()
+      wrapper.unmount()
+    } finally {
+      Element.prototype.scrollIntoView = original
+    }
+  })
+
+  it('停在变更页时定位行仍切回源码视图（修前只认阅读视图，目标行永远看不到）', async () => {
+    vi.mocked(readProjectFile).mockResolvedValueOnce({
+      ...PREVIEW,
+      content: 'a\nb\nc',
+      bytes: 5,
+      lines: 3,
+    })
+    mocks.gitStatus.mockResolvedValue(
+      statusOf([{ path: 'bd/sub.css', kind: 'modified', section: 'unstaged', added: 1, removed: 1 }]),
+    )
+    mocks.gitDiff.mockResolvedValue(patchOf('bd/sub.css', '+B'))
+
+    const scrollIntoView = vi.fn()
+    const original = Element.prototype.scrollIntoView
+    Element.prototype.scrollIntoView = scrollIntoView
+    try {
+      const wrapper = mountPane()
+      await flushPromises()
+      // 有变更才有第二个分段：切到变更页
+      const tabs = wrapper.findAll('.file-view-tab')
+      await tabs[tabs.length - 1]!.trigger('click')
+      await flushPromises()
+      expect(wrapper.find('.file-view-diff').exists()).toBe(true)
+
+      // 正文双击同一文件的 path:2：父级只更新行号，不重新加载文件
+      await wrapper.setProps({ targetLine: 2, targetEndLine: 2 })
+      await flushPromises()
+      await nextTick()
+
+      expect(wrapper.find('.file-view-body').exists()).toBe(true)
+      // 变更行会把删除行插进渲染列表，按 data-no 找源码第 2 行，不按显示索引
+      const row = wrapper
+        .findAll('.file-view-line')
+        .find((node) => node.attributes('data-no') === '2')
+      expect(row?.classes()).toContain('is-target')
+      expect(scrollIntoView).toHaveBeenCalled()
+      wrapper.unmount()
+    } finally {
+      Element.prototype.scrollIntoView = original
+    }
+  })
+
+  it('切到编辑后保存：textarea 原文回填，保存把新内容交给写回命令', async () => {
+    vi.mocked(readProjectFile).mockResolvedValueOnce({
+      ...PREVIEW,
+      path: 'README.md',
+      content: '# 旧标题',
+      bytes: 10,
+      lines: 1,
+    })
+    vi.mocked(writeProjectFile).mockClear()
+    const wrapper = mountPane('README.md')
+    await flushPromises()
+
+    await wrapper.findAll('.file-view-tab')[1]!.trigger('click')
+    const textarea = wrapper.find('textarea')
+    expect((textarea.element as HTMLTextAreaElement).value).toBe('# 旧标题')
+    expect((wrapper.find('.file-view-save').element as HTMLButtonElement).disabled).toBe(true)
+
+    await textarea.setValue('# 新标题\n第二行')
+    expect((wrapper.find('.file-view-save').element as HTMLButtonElement).disabled).toBe(false)
+    await wrapper.find('.file-view-save').trigger('click')
+    await flushPromises()
+
+    expect(vi.mocked(writeProjectFile)).toHaveBeenCalledWith('F:/demo', 'README.md', '# 新标题\n第二行')
+    // 草稿脏态要上报给父级：切文件 / 回树时父级据此弹「丢弃草稿」确认
+    expect(wrapper.emitted('dirty-change')?.at(-1)).toEqual([false])
+    wrapper.unmount()
+  })
+
+  it('非 UTF-8 文本不给编辑框，说明原因', async () => {
+    vi.mocked(readProjectFile).mockResolvedValueOnce({
+      ...PREVIEW,
+      path: 'README.md',
+      content: 'GBK 乱码',
+      utf8Valid: false,
+    })
+    const wrapper = mountPane('README.md')
+    await flushPromises()
+
+    await wrapper.findAll('.file-view-tab')[1]!.trigger('click')
+    expect(wrapper.find('textarea').exists()).toBe(false)
+    expect(wrapper.find('.file-view-empty').text()).toContain('非 UTF-8')
     wrapper.unmount()
   })
 })

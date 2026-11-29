@@ -1602,6 +1602,9 @@ fn run_actor(
             guard_paths: None,
             // workflow actor 用工具白名单收紧权限，审批档位交给 omp 自己（不下发 flag）
             approval_mode: None,
+            // 工作流 actor 不套用项目的专家团白名单：工作流定义里已写死要派发的
+            // 成员名，收紧反而会让本团工作流在项目内跑不起来
+            expert_agents: None,
             // 工作流 actor 不是用户会话：不套用桌面端的 MCP 白名单
             // （也不挂审批 overlay，见上一行）
             mcp_allowed: None,
@@ -2469,6 +2472,267 @@ pub fn workflow_capabilities(app: AppHandle) -> Result<Value, String> {
     }))
 }
 
+/// 把编译好的脚本写入 `<cwd>/.pi/workflows/pending/`。
+///
+/// 插件的 `/workflows exec` 只执行这个目录下的脚本（防任意路径执行），所以
+/// 写入与执行是同一套约定。返回相对 cwd 的路径，宿主直接拼进 slash 命令。
+#[tauri::command]
+pub async fn workflow_write_pending_script(
+    cwd: String,
+    name: String,
+    script: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || write_pending_script_impl(&cwd, &name, &script))
+        .await
+        .map_err(|error| format!("写入工作流脚本任务异常：{error}"))?
+}
+
+fn write_pending_script_impl(cwd: &str, name: &str, script: &str) -> Result<String, String> {
+    let workspace = validate_workspace(cwd)?;
+    let file = format!("{}.js", safe_id(name, "name")?);
+    let root = workspace.join(".pi").join("workflows").join("pending");
+    fs::create_dir_all(&root).map_err(|error| format!("创建工作流脚本目录失败：{error}"))?;
+    let path = root.join(&file);
+    ensure_contained(&root, &path)?;
+    atomic_write(&path, script.as_bytes())?;
+    prune_pending_scripts(&root, &file);
+    Ok(format!(".pi/workflows/pending/{file}"))
+}
+
+/// 工作区 `.pi/workflows/pending` 保留的待执行脚本份数（每次运行写一份）。
+const PENDING_SCRIPT_KEEP: usize = 50;
+
+/// 只保留最近 50 份待执行脚本（刚写入的那份必定保留）。
+///
+/// 更早的脚本已随运行记录持久化（插件把 script 写进 run 记录），resume 不读
+/// pending；不清理会让工作区 `.pi` 随运行次数无限增长，并一直出现在 git status。
+fn prune_pending_scripts(root: &Path, keep: &str) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("js"))
+        .filter_map(|entry| {
+            let modified = entry.metadata().ok()?.modified().ok()?;
+            Some((modified, entry.path()))
+        })
+        .collect();
+    if files.len() <= PENDING_SCRIPT_KEEP {
+        return;
+    }
+    files.sort_by(|a, b| b.0.cmp(&a.0)); // 新 → 旧
+    for (_, path) in files.iter().skip(PENDING_SCRIPT_KEEP) {
+        if path.file_name().and_then(|name| name.to_str()) == Some(keep) {
+            continue;
+        }
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// 脚本工作流运行摘要。只读插件持久化文件的 `index` 段：完整快照是 delta
+/// 日志（`*.events.jsonl`），重放它需要插件内部实现，桌面端用摘要列表即可。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptRunSummary {
+    pub run_id: String,
+    pub workflow_name: String,
+    pub status: String,
+    pub current_phase: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub token_total: Option<u64>,
+    pub cost: Option<f64>,
+    pub updated_at: Option<String>,
+    pub session_file: Option<String>,
+}
+
+#[tauri::command]
+pub async fn workflow_list_script_runs() -> Result<Vec<ScriptRunSummary>, String> {
+    tauri::async_runtime::spawn_blocking(list_script_runs_impl)
+        .await
+        .map_err(|error| format!("读取脚本工作流运行失败：{error}"))?
+}
+
+fn list_script_runs_impl() -> Result<Vec<ScriptRunSummary>, String> {
+    let home = user_home()?;
+    let projects = home.join(".pi").join("workflows").join("projects");
+    let mut runs = Vec::new();
+    let Ok(projects) = fs::read_dir(&projects) else {
+        return Ok(runs);
+    };
+    for project in projects.flatten() {
+        let runs_dir = project.path().join("runs");
+        let Ok(files) = fs::read_dir(&runs_dir) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let path = file.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(record) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            // 非 pi-workflow-run-v2 的记录（例如别的格式）直接跳过，不猜字段
+            if record.get("format").and_then(Value::as_str) != Some("pi-workflow-run-v2") {
+                continue;
+            }
+            let Some(index) = record.get("index") else {
+                continue;
+            };
+            let Some(run_id) = index.get("runId").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(workflow_name) = index.get("workflowName").and_then(Value::as_str) else {
+                continue;
+            };
+            let token_usage = index.get("tokenUsage");
+            runs.push(ScriptRunSummary {
+                run_id: run_id.to_string(),
+                workflow_name: workflow_name.to_string(),
+                status: index
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string(),
+                current_phase: index
+                    .get("currentPhase")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                duration_ms: index.get("durationMs").and_then(Value::as_u64),
+                token_total: token_usage
+                    .and_then(|usage| usage.get("total"))
+                    .and_then(Value::as_u64),
+                cost: token_usage
+                    .and_then(|usage| usage.get("cost"))
+                    .and_then(Value::as_f64),
+                updated_at: index
+                    .get("updatedAt")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                session_file: index
+                    .get("parentSessionFile")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            });
+        }
+    }
+    runs.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    runs.truncate(50);
+    Ok(runs)
+}
+
+/// 把脚本运行返回的 `artifacts` 落盘到运行所属项目的归档目录
+/// （`~/.pi/workflows/projects/<key>/artifacts/<runId>/`）。
+///
+/// 脚本沙箱没有文件系统，artifact 步骤只能把内容放进返回值；DAG 的产物语义
+/// 因此由宿主补最后一跳。目标跟着运行记录走而不看当前工作区：运行列表是跨项目
+/// 的，按当前工作区导出会把别的项目的产物写进来。幂等：同一 run 重复导出覆盖同名文件。
+#[tauri::command]
+pub async fn workflow_export_script_artifacts(run_id: String) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || export_artifacts_impl(&run_id))
+        .await
+        .map_err(|error| format!("导出工作流产物任务异常：{error}"))?
+}
+
+fn safe_artifact_filename(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.trim().chars() {
+        if ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            out.push(ch);
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('.').to_string();
+    if trimmed.is_empty() {
+        "artifact".to_string()
+    } else {
+        trimmed.chars().take(80).collect()
+    }
+}
+
+/// 产物目录：与运行记录的 `runs/` 同级，按 runId 分目录。
+fn artifacts_dir_for(project_dir: &Path, run_id: &str) -> PathBuf {
+    project_dir.join("artifacts").join(run_id)
+}
+
+fn export_artifacts_impl(run_id: &str) -> Result<Vec<String>, String> {
+    safe_id(run_id, "runId")?;
+    let home = user_home()?;
+    let projects = home.join(".pi").join("workflows").join("projects");
+    let prefix = format!("{run_id}.json.result-");
+    let Ok(projects) = fs::read_dir(&projects) else {
+        return Ok(Vec::new());
+    };
+    for project in projects.flatten() {
+        let runs = project.path().join("runs");
+        let Ok(files) = fs::read_dir(&runs) else {
+            continue;
+        };
+        for file in files.flatten() {
+            if !file.file_name().to_string_lossy().starts_with(&prefix) {
+                continue;
+            }
+            let text = fs::read_to_string(file.path())
+                .map_err(|error| format!("读取工作流结果失败：{error}"))?;
+            let record: Value = serde_json::from_str(&text)
+                .map_err(|error| format!("解析工作流结果失败：{error}"))?;
+            let Some(artifacts) = record
+                .get("result")
+                .and_then(|result| result.get("artifacts"))
+                .and_then(Value::as_array)
+            else {
+                return Ok(Vec::new());
+            };
+            let out_root = artifacts_dir_for(&project.path(), run_id);
+            fs::create_dir_all(&out_root).map_err(|error| format!("创建产物目录失败：{error}"))?;
+            return write_script_artifacts(&out_root, artifacts);
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// 按 artifact 的 `type` 补扩展名并写入目录。内容不是字符串时按 JSON 序列化。
+fn write_script_artifacts(out_root: &Path, artifacts: &[Value]) -> Result<Vec<String>, String> {
+    let mut written = Vec::new();
+    for artifact in artifacts {
+        let Some(name) = artifact.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let kind = artifact
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("markdown");
+        let content = artifact
+            .get("content")
+            .map(|value| match value {
+                Value::String(text) => text.clone(),
+                other => serde_json::to_string_pretty(other).unwrap_or_default(),
+            })
+            .unwrap_or_default();
+        let stem = safe_artifact_filename(name);
+        let extension = match kind {
+            "json" => Some("json"),
+            "text" => Some("txt"),
+            "file" => None,
+            _ => Some("md"),
+        };
+        let file = match extension {
+            Some(ext) => format!("{stem}.{ext}"),
+            None => stem,
+        };
+        let path = out_root.join(&file);
+        ensure_contained(out_root, &path)?;
+        atomic_write(&path, content.as_bytes())?;
+        written.push(path.to_string_lossy().to_string());
+    }
+    Ok(written)
+}
+
 #[tauri::command]
 pub async fn workflow_start(
     app: AppHandle,
@@ -2916,6 +3180,64 @@ mod tests {
         }
         fs::remove_dir_all(workspace).ok();
         fs::remove_dir_all(outside).ok();
+    }
+
+    #[test]
+    fn pending_script_is_written_inside_its_staging_dir() {
+        let dir = temp_dir("pending-script");
+        let cwd = dir.to_string_lossy().to_string();
+        let relative = write_pending_script_impl(&cwd, "wf-demo-1", "export const meta = {};").unwrap();
+        assert_eq!(relative, ".pi/workflows/pending/wf-demo-1.js");
+        let written = dir.join(&relative);
+        assert!(written.is_file());
+        assert_eq!(fs::read_to_string(&written).unwrap(), "export const meta = {};");
+        // 路径穿越与非法字符必须在写入前被拒绝
+        assert!(write_pending_script_impl(&cwd, "../escape", "x").is_err());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 每次运行写一份待执行脚本：工作区里的 `.pi` 不能随运行次数无限增长，
+    /// 只保留最近 50 份（更早的脚本已随运行记录持久化，resume 不读 pending）。
+    #[test]
+    fn pending_scripts_are_pruned_to_a_bounded_set() {
+        let dir = temp_dir("pending-prune");
+        let cwd = dir.to_string_lossy().to_string();
+        let pending = dir.join(".pi").join("workflows").join("pending");
+        fs::create_dir_all(&pending).unwrap();
+        for index in 0..60 {
+            fs::write(pending.join(format!("old-{index}.js")), "x").unwrap();
+        }
+        let relative = write_pending_script_impl(&cwd, "wf-fresh", "export const meta = {};").unwrap();
+        let count = fs::read_dir(&pending).unwrap().count();
+        assert!(count <= 51, "pending 目录应有上限，实际 {count} 个文件");
+        assert!(dir.join(&relative).is_file(), "刚写入的脚本不能被清理");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn artifacts_dir_follows_the_run_project() {
+        let project = PathBuf::from("home")
+            .join(".pi")
+            .join("workflows")
+            .join("projects")
+            .join("demo-abc");
+        let out = artifacts_dir_for(&project, "wf-demo-1");
+        assert!(out.ends_with(Path::new("demo-abc").join("artifacts").join("wf-demo-1")));
+    }
+
+    #[test]
+    fn writes_script_artifacts_with_safe_names() {
+        let dir = temp_dir("artifacts");
+        let artifacts = vec![
+            json!({"name": "review report", "type": "markdown", "content": "# hi"}),
+            json!({"name": "data", "type": "json", "content": {"a": 1}}),
+        ];
+        let written = write_script_artifacts(&dir, &artifacts).unwrap();
+        assert_eq!(written.len(), 2);
+        assert!(dir.join("review_report.md").is_file());
+        let data = fs::read_to_string(dir.join("data.json")).unwrap();
+        assert!(data.contains("\"a\": 1"));
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

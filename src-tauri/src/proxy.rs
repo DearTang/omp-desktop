@@ -248,6 +248,23 @@ pub fn install(app: &tauri::AppHandle) {
 
 /* ---------- 对外：注入给 omp 的代理地址 ---------- */
 
+/// 日志用：把 URL 的 userinfo 段替换成 `***`。
+///
+/// 代理地址可能带账号密码；SOCKS 桥地址的「用户名」就是本地桥令牌。两者都只该
+/// 出现在注入给 omp 的环境变量里，进日志或在排障导出里原样出现即凭据泄露。
+pub fn redact_url(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let rest = &url[scheme_end + 3..];
+    // 只在 authority 段（第一个 '/' 之前）里找 '@'：路径里出现 '@' 不是 userinfo
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let Some(at) = rest[..authority_end].rfind('@') else {
+        return url.to_string();
+    };
+    format!("{}://***{}", &url[..scheme_end], &rest[at..])
+}
+
 /// 解析实际注入 `HTTP_PROXY` / `HTTPS_PROXY` 的地址。
 ///
 /// - `override_url` 非空时优先（workflow 运行时快照带的显式代理，供测试与自定义场景）；
@@ -864,6 +881,27 @@ pub async fn proxy_test_connection(settings: ProxySettings) -> Result<ProxyTestR
 mod tests {
     use super::*;
     use tokio::net::TcpListener as TokioListener;
+
+    #[test]
+    fn redact_url_hides_userinfo_and_bridge_token() {
+        assert_eq!(
+            redact_url("http://user:pass@proxy.local:8080"),
+            "http://***@proxy.local:8080"
+        );
+        // SOCKS 桥地址把令牌放在用户名位并保留冒号
+        assert_eq!(
+            redact_url("http://abcd1234:@127.0.0.1:51234"),
+            "http://***@127.0.0.1:51234"
+        );
+        // 无凭据与无 scheme 的输入原样返回
+        assert_eq!(redact_url("socks5://host:1080"), "socks5://host:1080");
+        assert_eq!(redact_url("127.0.0.1:8080"), "127.0.0.1:8080");
+        // 路径里的 '@' 不是 userinfo：只替换第一个 '/' 之前的部分
+        assert_eq!(
+            redact_url("http://user:pw@host/path/a@b"),
+            "http://***@host/path/a@b"
+        );
+    }
 
     #[test]
     fn normalized_fills_scheme_and_default_port() {

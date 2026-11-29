@@ -6,31 +6,71 @@ import type MarkdownIt from 'markdown-it'
 import { escapeHtml } from '@/utils/html'
 
 /**
- * 正文里的「明确路径」识别（点击后在系统文件管理器中打开/定位）。
+ * 正文里的「明确路径」识别（点击后在系统文件管理器中打开/定位，双击在
+ * 「项目文件」里预览并定位行）。
  *
  * 三种锚点：Windows 盘符（`F:\a\b` / `F:/a/b`）、POSIX 绝对路径（`/usr/local`，
  * 至少两段）、家目录（`~/x`）。各带负向后行断言：
  * - 盘符分支排除字母数字前缀，避免把 `https://` 里的 `s://` 吞成盘符路径；
  * - POSIX 分支排除**一切 URL 合法字符**前缀（RFC3986 的 unreserved + reserved +
  *   `%`），避免匹配 URL 内部。只排 `:` 与 `/` 不够：`http://h:5173/#/a/b` 的
- *    fragment 前是 `#`、`http://h/?x=/a/b` 的查询值前是 `=`，都会把 URL 后半段
+ *   fragment 前是 `#`、`http://h/?x=/a/b` 的查询值前是 `=`，都会把 URL 后半段
  *   误判成路径——渲染出来一个链接劈成两种颜色（正文色 + accent），看着就是
  *   「展示不完整」。反引号里的裸 URL 同理（code_inline 也走本函数）。
  *
  * 字符集只排空白与 Windows 非法字符，中文路径名可命中；行尾标点由
- * TRAILING_PUNCT 剥离（`F:\a\b。` → `F:\a\b`）。
+ * TRAILING_PUNCT 剥离（`F:\a\b。` → `F:\a\b`）。行号后缀 `:12` / `:12-34`
+ * 由 splitPathAndLine 拆出，链接的显示文本保留行号，点击目标只带路径。
  */
 // URL 合法字符（RFC3986 unreserved / reserved + %）：紧邻 `/` 的左边是这些字符
 // 时，这段斜杠属于某个 URL 而不是文件系统路径。负向后行必须覆盖全集，否则
 // `#/a/b`（fragment）、`=/a/b`（查询值）都会被当成 POSIX 路径。
 const URL_CHAR = "[A-Za-z0-9\\-._~:/?#\\[\\]@!$&'()*+,;=%]"
 const PATH_ANCHOR_RE = new RegExp(
-  `(?<![A-Za-z0-9])[A-Za-z]:[\\\\/][^\\s<>"'|?*]+|(?<!${URL_CHAR})~?\\/[A-Za-z0-9._+-]+(?:\\/[A-Za-z0-9._+-]+)+`,
+  `(?<![A-Za-z0-9])[A-Za-z]:[\\\\/][^\\s<>"'|?*]+|(?<!${URL_CHAR})~?\\/[A-Za-z0-9._+-]+(?:\\/[A-Za-z0-9._+-]+)+(?::\\d+(?:-\\d+)?)?`,
   'g',
 )
 
+/** 行号后缀：`:12` 或 `:12-34`（只认行尾，路径中间的冒号不动） */
+const LINE_SUFFIX_RE = /:(\d+)(?:-(\d+))?$/
+
 /** 剥离后必须仍是完整路径（防止 `F:\.` 剥成裸盘符 `F` 之类的残根） */
 const VALID_PATH_RE = /^(?:[A-Za-z]:[\\/].+|~?\/.+)$/
+
+interface PathHit {
+  /** 剥掉行号后的路径（点击目标） */
+  path: string
+  /** 1 基起始行；0 = 不带行号 */
+  line: number
+  /** 1 基结束行；没有区间时等于 line */
+  endLine: number
+}
+
+/**
+ * 从路径候选里拆出行号。剥离后必须仍是完整路径，否则原样返回：
+ * `F:12` 这种不是路径，不能把最后的数字当行号吃掉。
+ */
+function splitPathAndLine(candidate: string): PathHit {
+  const match = LINE_SUFFIX_RE.exec(candidate)
+  if (!match) return { path: candidate, line: 0, endLine: 0 }
+  const path = candidate.slice(0, match.index)
+  if (!VALID_PATH_RE.test(path)) return { path: candidate, line: 0, endLine: 0 }
+  const line = Number(match[1])
+  const endLine = match[2] ? Number(match[2]) : line
+  if (!Number.isSafeInteger(line) || line <= 0) return { path: candidate, line: 0, endLine: 0 }
+  return { path, line, endLine: endLine >= line ? endLine : line }
+}
+
+/**
+ * 单个路径候选的链接标签：显示原文（含行号），点击目标只带路径。
+ * 属性值用全量转义（含引号）：行内代码的内容不受 PATH_ANCHOR_RE 字符集保护。
+ */
+function pathAnchor(candidate: string): string {
+  const hit = splitPathAndLine(candidate)
+  const lineAttr = hit.line > 0 ? ` data-open-line="${hit.line}"` : ''
+  const endAttr = hit.endLine > hit.line ? ` data-open-end-line="${hit.endLine}"` : ''
+  return `<a data-open-path="${escapeHtml(hit.path)}"${lineAttr}${endAttr}>${escapeHtmlText(candidate)}</a>`
+}
 
 /** 路径末尾的悬挂标点：中文路径后常跟全角标点，需剥掉再判有效性 */
 const TRAILING_PUNCT: Record<string, true> = {
@@ -78,9 +118,7 @@ export function linkifyPaths(text: string): string {
     }
     if (!VALID_PATH_RE.test(candidate)) continue
     out += escapeHtmlText(text.slice(last, start))
-    // escapeHtmlText 不转义引号：属性值上下文安全依赖两个正则分支都排除 "'，
-    // 若放宽 PATH_ANCHOR_RE 字符集，这里必须换成全量属性转义
-    out += `<a data-open-path="${escapeHtmlText(candidate)}">${escapeHtmlText(candidate)}</a>`
+    out += pathAnchor(candidate)
     last = start + candidate.length
   }
   return out + escapeHtmlText(text.slice(last))
@@ -105,8 +143,7 @@ export function linkifyInlineCode(code: string): string {
     !candidate.includes('\n') &&
     !candidate.split(/\s+/).slice(1).some((segment) => SEGMENT_PATH_START_RE.test(segment))
   if (!wholeIsPath) return linkifyPaths(code)
-  // 属性值必须全量转义（含引号）：行内代码的内容不受 PATH_ANCHOR_RE 字符集保护
-  return `<a data-open-path="${escapeHtml(candidate)}">${escapeHtmlText(candidate)}</a>`
+  return pathAnchor(candidate)
 }
 
 let renderer: ((text: string) => string) | null = null
@@ -413,6 +450,21 @@ export interface HtmlSegment {
 
 /** 段对象进缓存后全仓共享，只读；任何写路径都会静默污染所有命中同文本的消息 */
 export type MarkdownSegment = Readonly<HtmlSegment> | Readonly<CodeSegment>
+
+/**
+ * 这一段代码块是不是可直接渲染的 SVG 图表。
+ *
+ * 只认围栏代码块（`markdown-it` 配了 `html:false`，正文里的裸 `<svg>` 本来
+ * 就被转义成文本，不存在第二个入口）。语言标 `svg` 无条件认；模型常把 SVG
+ * 标成 `xml` / `html` 或干脆不标语言，这时要求代码以 `<svg` 开头——普通的
+ * XML/HTML 示例不会被误当成图表。
+ */
+export function isSvgChartSegment(segment: MarkdownSegment): segment is CodeSegment {
+  if (segment.kind !== 'code') return false
+  if (segment.language === 'svg') return true
+  if (segment.language !== '' && segment.language !== 'xml' && segment.language !== 'html') return false
+  return /^\s*<svg[\s>]/i.test(segment.code)
+}
 
 /**
  * 文本节点重新序列化回 HTML。

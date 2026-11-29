@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
+import { ref, computed, nextTick, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/modules/auth'
 import { MyIcon, MyIconButton } from '@/components/MyUI'
@@ -66,19 +66,12 @@ function onInputKeydown(e: KeyboardEvent) {
   }
 }
 
-// Ctrl/Cmd+K 快捷打开；卸载时移除全局监听
-function onGlobalKeydown(e: KeyboardEvent) {
-  if ((e.ctrlKey || e.metaKey) && e.key === 'k') {
-    e.preventDefault()
-    openSearch()
-  }
-}
-onMounted(() => window.addEventListener('keydown', onGlobalKeydown))
-onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKeydown))
+// Ctrl/Cmd+K 归 useShortcuts 的命令面板（SearchPalette）：这里不能再注册全局监听，
+// 否则同一个快捷键会同时打开两个搜索层。按钮本身仍可点击打开菜单搜索。
 </script>
 
 <template>
-  <MyIconButton name="Search" :label="`${t('nav.searchMenu')} (Ctrl+K)`" @click="openSearch" />
+  <MyIconButton name="Search" :label="t('nav.searchMenu')" @click="openSearch" />
 
   <el-dialog v-model="visible" width="min(480px, calc(100vw - 24px))" :show-close="false" append-to-body class="search-dialog">
     <div class="search-input-wrap">

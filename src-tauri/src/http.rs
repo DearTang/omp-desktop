@@ -76,7 +76,10 @@ fn apply_proxy(builder: reqwest::ClientBuilder, proxy_url: &str) -> reqwest::Cli
     match reqwest::Proxy::all(proxy_url) {
         Ok(proxy) => builder.proxy(proxy.no_proxy(reqwest::NoProxy::from_string(NO_PROXY_HOSTS))),
         Err(error) => {
-            log::warn!("网络代理地址无效（{proxy_url}），HTTP 请求按直连发出：{error}");
+            log::warn!(
+                "网络代理地址无效（{}），HTTP 请求按直连发出：{error}",
+                crate::proxy::redact_url(proxy_url)
+            );
             builder
         }
     }

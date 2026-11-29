@@ -1,6 +1,6 @@
 [package]
 name = "ompdesktop"
-version = "1.95.0"
+version = "2.0.0"
 description = "OMP Desktop — oh-my-pi 编码代理桌面客户端（MyUI + Tauri v2）"
 edition = "2021"
 
@@ -104,6 +104,8 @@ windows-sys = { version = "0.61.2", features = [
     # float.rs compact_style：窗口样式手术（GWL_STYLE/SetWindowPos），绕开带
     # 标题栏样式窗口的 SM_CXMINTRACK 最小宽钳制
     "Win32_UI_WindowsAndMessaging",
+    # float.rs 自绘拖动：GetCursorPos 跟随光标、GetAsyncKeyState 判断左键松开
+    "Win32_UI_Input_KeyboardAndMouse",
     # perf.rs：进程树枚举（ToolHelp）与进程内存/CPU 统计（ProcessStatus）
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",

@@ -368,10 +368,31 @@ pub fn account_token_status(app: tauri::AppHandle) -> Result<Value, String> {
             serde_json::json!({
                 "source": item.get("source").and_then(Value::as_str).unwrap_or(""),
                 "capturedAt": item.get("capturedAt").and_then(Value::as_str).unwrap_or(""),
+                // 「登录的是哪个账号」：登错账号时这是唯一可核对的信息。
+                // 主 token 多半是会话 JWT；Cookie 通道抓到的非 JWT 值时退回 extras 里的 JWT。
+                "accountLabel": account_label_of(&item),
             }),
         );
     }
     Ok(Value::Object(out))
+}
+
+/// 从一条已存凭据里解出脱敏账号标识；解不出返回空串（不是错误）。
+fn account_label_of(item: &Value) -> String {
+    let mut candidates: Vec<&str> = Vec::new();
+    if let Some(token) = item.get("token").and_then(Value::as_str) {
+        candidates.push(token);
+    }
+    if let Some(extras) = item.get("extras").and_then(Value::as_object) {
+        candidates.extend(extras.values().filter_map(Value::as_str));
+    }
+    for candidate in candidates {
+        let label = crate::quota::zcode_reset::jwt_account_label(candidate);
+        if !label.is_empty() {
+            return label;
+        }
+    }
+    String::new()
 }
 
 /// 供配额查询复用：按供应商读已捕获的登录 token 明文（转发到读取层，旧调用点不变）
@@ -1171,9 +1192,11 @@ fn urlencoding_decode(value: &str) -> Option<String> {
     while i < bytes.len() {
         match bytes[i] {
             b'%' if i + 3 <= bytes.len() => {
-                let hex = &value[i + 1..i + 3];
-                let byte = u8::from_str_radix(hex, 16).ok()?;
-                out.push(byte);
+                // 按字节取十六进制，不做 str 切片：`%` 后若紧跟多字节字符，
+                // 切片会落在字符中间直接 panic（导航 URL 由登录页远端内容控制）
+                let hi = (bytes[i + 1] as char).to_digit(16)?;
+                let lo = (bytes[i + 2] as char).to_digit(16)?;
+                out.push((hi * 16 + lo) as u8);
                 i += 3;
             }
             b'+' => {

@@ -28,6 +28,7 @@ import {
   matchBlockRule,
   normalizeBlockRules,
   normalizeErrorCodes,
+  rankFallbackCandidates,
   resetAutoRetryForTest,
   shouldRetryCode,
   validateBlockRule,
@@ -36,22 +37,44 @@ import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import type { OmpSession } from '@/services/omp/rpc-client'
 
 /** 轻量会话替身：只带引擎读到的字段 */
-function fakeSession(tabId = 'tab-1') {
+interface FakeSession extends OmpSession {
+  retryTurn: Mock<(...args: unknown[]) => Promise<boolean>>
+  prompt: Mock<(...args: unknown[]) => Promise<void>>
+  setModel: Mock<(selector: string) => Promise<void>>
+  setThinkingLevel: Mock<(...args: unknown[]) => Promise<void>>
+  refreshState: Mock<(...args: unknown[]) => Promise<void>>
+}
+
+function fakeSession(tabId = 'tab-1'): FakeSession {
   const state = createTranscriptState()
   return {
     tabId,
     isDisposed: false,
+    mirrored: false,
     state,
     retryTurn: vi.fn<(...args: unknown[]) => Promise<boolean>>(async () => true),
     prompt: vi.fn<(...args: unknown[]) => Promise<void>>(async () => undefined),
-  } as unknown as OmpSession & {
-    retryTurn: Mock<(...args: unknown[]) => Promise<boolean>>
-    prompt: Mock<(...args: unknown[]) => Promise<void>>
-  }
+    setModel: vi.fn<(selector: string) => Promise<void>>(async () => undefined),
+    setThinkingLevel: vi.fn<(...args: unknown[]) => Promise<void>>(async () => undefined),
+    refreshState: vi.fn<(...args: unknown[]) => Promise<void>>(async () => undefined),
+  } as unknown as FakeSession
+}
+
+/** 带模型清单与当前模型的会话（自动降级读这两项） */
+function fallbackSession(current: string, ids: string[], provider = 'p'): FakeSession {
+  const session = fakeSession()
+  session.state.status.model = current
+  session.state.models = ids.map((id) => ({ id, provider }))
+  // 真实 setModel 会更新状态并触发 onModelSwitched：替身保持同一时序
+  session.setModel.mockImplementation(async (selector: string) => {
+    session.state.status.model = selector
+    session.onModelSwitched?.()
+  })
+  return session
 }
 
 /** 让会话进入「刚以错误收尾」状态（引擎读 status 判定）；detail 为报文原文，供拦截规则匹配 */
-function failTurn(session: ReturnType<typeof fakeSession>, code: number, at = Date.now(), detail = '') {
+function failTurn(session: FakeSession, code: number, at = Date.now(), detail = '') {
   session.state.status.lastRunFailed = true
   session.state.status.lastErrorStatus = code
   session.state.status.lastFailureAt = at
@@ -659,5 +682,170 @@ describe('换模型接管失败的回合', () => {
     session.onModelSwitched?.()
     await vi.advanceTimersByTimeAsync(60)
     expect(session.retryTurn).not.toHaveBeenCalled()
+  })
+})
+
+describe('降级候选链（按模型偏好排序）', () => {
+  it('按选择次数降序、最近使用平手，过滤当前与已试模型', () => {
+    const stats = {
+      'p/a': { count: 9, lastAt: 1 },
+      'p/b': { count: 5, lastAt: 2 },
+      'p/c': { count: 5, lastAt: 3 },
+      'gone/x': { count: 99, lastAt: 4 },
+    }
+    const available = [
+      { id: 'a', provider: 'p' },
+      { id: 'b', provider: 'p' },
+      { id: 'c', provider: 'p' },
+    ]
+    expect(rankFallbackCandidates(stats, available, 'p/a')).toEqual(['p/c', 'p/b'])
+    expect(rankFallbackCandidates(stats, available, 'p/a', ['p/c'])).toEqual(['p/b'])
+  })
+
+  it('偏好里存裸 id 也能对应到带 provider 的清单项', () => {
+    expect(
+      rankFallbackCandidates(
+        { b: { count: 1, lastAt: 1 } },
+        [
+          { id: 'a', provider: 'p' },
+          { id: 'b', provider: 'p' },
+        ],
+        'p/a',
+      ),
+    ).toEqual(['p/b'])
+  })
+})
+
+describe('自动降级到偏好模型', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    resetAutoRetryForTest()
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    resetAutoRetryForTest()
+    vi.useRealTimers()
+  })
+
+  /** 让当前模型把重试预算用尽：失败 → 到点重试 → 再失败 */
+  async function exhaustBudget(session: FakeSession, startAt: number): Promise<number> {
+    failTurn(session, 429, startAt)
+    handleTurnEnd(session, true)
+    await vi.advanceTimersByTimeAsync(1000)
+    failTurn(session, 429, startAt + 1)
+    handleTurnEnd(session, true)
+    // 降级是异步的：setModel → 思考档 → 续跑（continueFailedTurn 先等 50ms）
+    await vi.advanceTimersByTimeAsync(60)
+    return startAt + 2
+  }
+
+  it('默认关闭：重试预算用尽只提示，不切模型', async () => {
+    const settings = useOmpSettingsStore()
+    settings.autoRetryEnabled = true
+    settings.retryErrorCodes = [429]
+    settings.retryMaxAttempts = 1
+    settings.retryIntervalSeconds = 1
+    settings.modelChoiceStats = {
+      'p/a': { count: 5, lastAt: 1 },
+      'p/b': { count: 1, lastAt: 1 },
+    }
+    expect(settings.autoRetryModelFallback).toBe(false)
+    const session = fallbackSession('p/a', ['a', 'b'])
+
+    await exhaustBudget(session, 1000)
+
+    expect(session.setModel).not.toHaveBeenCalled()
+    expect(session.state.messages.some((message) => message.text.includes('上限'))).toBe(true)
+  })
+
+  it('按偏好顺序逐级降级，最后一个也失败后停手', async () => {
+    const settings = useOmpSettingsStore()
+    settings.autoRetryEnabled = true
+    settings.autoRetryModelFallback = true
+    settings.retryErrorCodes = [429]
+    settings.retryMaxAttempts = 1
+    settings.retryIntervalSeconds = 1
+    settings.modelChoiceStats = {
+      'p/a': { count: 9, lastAt: 1 },
+      'p/b': { count: 5, lastAt: 2 },
+      'p/c': { count: 1, lastAt: 3 },
+    }
+    const session = fallbackSession('p/a', ['a', 'b', 'c'])
+    attachAutoRetry(session)
+    // 第 1、3、5… 次是「预算内重试」→ true；降级后的续跑（偶数次）返回 false，
+    // 立即结束而不进入「等回合真的起来」的 10 秒轮询。
+    let retryCalls = 0
+    session.retryTurn.mockImplementation(async () => {
+      retryCalls += 1
+      return retryCalls % 2 === 1
+    })
+
+    // A 用尽 → B
+    await exhaustBudget(session, 1000)
+    expect(session.setModel).toHaveBeenLastCalledWith('p/b')
+    expect(session.retryTurn).toHaveBeenCalledTimes(2)
+
+    // B 用尽 → C
+    await exhaustBudget(session, 3000)
+    expect(session.setModel).toHaveBeenLastCalledWith('p/c')
+
+    // C 用尽 → 没有候选，提示降级链到底
+    await exhaustBudget(session, 5000)
+    expect(session.setModel).toHaveBeenCalledTimes(2)
+    const lines = session.state.messages.filter((message) => message.role === 'system').map((message) => message.text)
+    expect(lines.some((text) => text.includes('模型降级'))).toBe(true)
+    expect(lines.some((text) => text.includes('最后一个模型'))).toBe(true)
+    // 最后一个模型失败仍然走原有「重试已达上限」收尾
+    expect(lines.some((text) => text.includes('自动重试已达上限'))).toBe(true)
+  })
+
+  it('命中不重试规则（额度耗尽）时立即降级', async () => {
+    const settings = useOmpSettingsStore()
+    settings.autoRetryEnabled = true
+    settings.autoRetryModelFallback = true
+    settings.retryErrorCodes = [429]
+    settings.retryBlockRules = ['使用上限']
+    settings.modelChoiceStats = {
+      'p/a': { count: 5, lastAt: 1 },
+      'p/b': { count: 1, lastAt: 1 },
+    }
+    const session = fallbackSession('p/a', ['a', 'b'])
+    attachAutoRetry(session)
+    session.retryTurn.mockResolvedValue(false)
+
+    failTurn(session, 429, 1000, '429 已达到 5 小时的使用上限')
+    handleTurnEnd(session, true)
+    await vi.advanceTimersByTimeAsync(60)
+
+    expect(session.setModel).toHaveBeenCalledWith('p/b')
+    expect(session.state.messages.some((message) => message.text.includes('不重试'))).toBe(true)
+  })
+
+  it('跳过被禁用供应商与不在会话清单里的模型', async () => {
+    const settings = useOmpSettingsStore()
+    settings.autoRetryEnabled = true
+    settings.autoRetryModelFallback = true
+    settings.retryErrorCodes = [429]
+    settings.retryMaxAttempts = 1
+    settings.retryIntervalSeconds = 1
+    settings.disabledProviders = ['p']
+    settings.modelChoiceStats = {
+      'p/a': { count: 5, lastAt: 1 },
+      'p/b': { count: 1, lastAt: 1 },
+      'other/c': { count: 2, lastAt: 1 },
+    }
+    const session = fallbackSession('p/a', ['a', 'b'])
+    attachAutoRetry(session)
+
+    await exhaustBudget(session, 1000)
+
+    // 偏好里只有被禁用的 p 家与不在清单里的 other/c：没有可降级候选
+    expect(session.setModel).not.toHaveBeenCalled()
+    expect(session.state.messages.some((message) => message.text.includes('自动重试已达上限'))).toBe(true)
+    // 一次都没切过模型时不得写「降级到最后一个模型」（修前 triedModels 只含起点，
+    // 仍会误报「已尝试 1 个模型」，与上面的「已达上限」互相矛盾）
+    expect(session.state.messages.some((message) => message.text.includes('最后一个模型'))).toBe(false)
   })
 })

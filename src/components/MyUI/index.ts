@@ -1,20 +1,27 @@
 /**
  * MyUI 消费入口（v0.16.0 起切换为消费 npm/Gitee 包）。
  *
- * 组件、类型、图标注册表、lib i18n 一律来自 'myui' 包；
- * 本目录仅保留应用本地增强：overlay.ts（三态确认 confirmDialogAction 是
- * 包内 overlay 没有的动作维度），并在此统一再导出，应用代码继续从
- * '@/components/MyUI' 导入。
+ * 组件、类型、图标注册表、lib i18n 一律来自 'myui' 包，在此统一再导出，
+ * 应用代码只从 '@/components/MyUI' 导入。
+ *
+ * v1.48.10 起 overlay.ts 只保留一处本地逻辑：给 toast / notify 补默认 5s 时长。
  */
-export { confirmDialog, confirmDialogAction, promptDialog, toast, notify } from './overlay'
-export { setOverlayLabels, resolveOverlayLabels } from 'myui'
-export type { OverlayLabelResolver } from 'myui'
+export {
+  confirmDialog,
+  confirmDialogAction,
+  promptDialog,
+  toast,
+  notify,
+  setOverlayLabels,
+  resolveOverlayLabels,
+} from './overlay'
 export type {
   ConfirmDialogOptions,
   PromptDialogOptions,
   ToastAction,
   ToastOptions,
   NotifyOptions,
+  OverlayLabelResolver,
 } from './overlay'
 
 export {

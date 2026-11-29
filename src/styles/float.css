@@ -538,6 +538,29 @@ html.omp-float-panel body {
   line-height: 1.5;
   color: var(--text-tertiary);
 }
+/* 读到哪个账号：登错账号时唯一能一眼看出来的位置 */
+.fp-credit-account {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 控制台未登录：提示与「去登录」同排（面板窄，提示自动换行） */
+.fp-credit-login-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.fp-credit-hint {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-tertiary);
+}
 .fp-credit-error {
   margin: 0;
   font-size: 11px;

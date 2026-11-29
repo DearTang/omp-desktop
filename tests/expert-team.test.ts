@@ -12,8 +12,10 @@ import {
   buildTeamWorkflow,
   teamAgentName,
   teamSlug,
+  teamsFromWorkflows,
   type TeamRosterEntry,
 } from '@/services/omp/expert-team'
+import type { WorkflowSavedEntry } from '@/api/omp/types'
 import { analyzeWorkflowDefinition } from '@/services/omp/workflow-definition'
 
 describe('teamSlug / teamAgentName', () => {
@@ -98,5 +100,67 @@ describe('buildTeamWorkflow', () => {
     const analysis = analyzeWorkflowDefinition(definition)
     expect(analysis.valid).toBe(true)
     expect(definition.steps).toHaveLength(25)
+  })
+})
+
+describe('teamsFromWorkflows', () => {
+  function entry(id: string, name: string, agents: string[]): WorkflowSavedEntry {
+    return {
+      id,
+      scope: 'user',
+      source: 'user',
+      name,
+      description: '',
+      path: `~/.omp/agent/workflows/${id}.json`,
+      readable: true,
+      definition: {
+        schemaVersion: 1,
+        id,
+        name,
+        description: '',
+        parameters: {},
+        steps: [
+          { id: 'context', name: '共享事实', kind: 'agent', prompt: '收集事实' },
+          ...agents.map((agent, index) => ({
+            id: `m${index}`,
+            name: agent,
+            kind: 'agent' as const,
+            agent,
+            dependsOn: ['context'],
+            prompt: '分析',
+          })),
+        ],
+      },
+    } as unknown as WorkflowSavedEntry
+  }
+
+  it('只认 team- 工作流；主理人取最后一个带 agent 的步骤', () => {
+    const teams = teamsFromWorkflows([
+      entry('team-ops', '运维专家团', ['team-ops-member', 'team-ops-lead']),
+      { ...entry('normal', '普通工作流', ['someone']), id: 'normal' },
+    ])
+    expect(teams).toHaveLength(1)
+    expect(teams[0]).toMatchObject({
+      id: 'team-ops',
+      name: '运维专家团',
+      lead: 'team-ops-lead',
+      members: ['team-ops-member', 'team-ops-lead'],
+    })
+  })
+
+  it('context 步（无 agent 字段）不算成员；重复 agent 去重；按名称排序', () => {
+    const teams = teamsFromWorkflows([
+      entry('team-b', '乙团', ['team-b-m1', 'team-b-m1', 'team-b-lead']),
+      entry('team-a', '甲团', ['team-a-lead']),
+    ])
+    expect(teams.map((team) => team.id)).toEqual(['team-a', 'team-b'])
+    expect(teams[1].members).toEqual(['team-b-m1', 'team-b-lead'])
+    expect(teams[0].members).toEqual(['team-a-lead'])
+  })
+
+  it('没有 agent 步骤的 team- 工作流不成团；不可读的定义跳过', () => {
+    const empty = entry('team-empty', '空团', [])
+    const broken = { ...entry('team-broken', '坏团', ['team-broken-lead']), definition: undefined as never }
+    expect(teamsFromWorkflows([empty, broken])).toEqual([])
   })
 })

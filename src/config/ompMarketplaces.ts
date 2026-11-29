@@ -16,6 +16,7 @@ export interface OmpRecommendedMarketplace {
     | 'omp.pluginMarketSkillsNote'
     | 'omp.pluginMarketAgentSkillsNote'
     | 'omp.pluginMarketCommunityNote'
+    | 'omp.pluginMarketVoltagentNote'
   /** 该推荐源是否提供技能仓库；不要通过 noteKey 反推业务属性 */
   kind: 'skills' | 'plugins'
 }
@@ -50,6 +51,14 @@ export const OMP_RECOMMENDED_MARKETPLACES: OmpRecommendedMarketplace[] = [
     source: 'wshobson/agents',
     label: 'Wshobson Agent Workflows',
     noteKey: 'omp.pluginMarketCommunityNote',
+    kind: 'plugins',
+  },
+  {
+    // 实测 10 个类别插件、164 个 agent（语言 / 框架专家为主，与 agency 角色几乎不重叠：
+    // 精确同名仅 3 个）。同样走 .claude-plugin/marketplace.json，omp 直接兼容。
+    source: 'VoltAgent/awesome-claude-code-subagents',
+    label: 'VoltAgent Subagents',
+    noteKey: 'omp.pluginMarketVoltagentNote',
     kind: 'plugins',
   },
 ]

@@ -153,7 +153,9 @@ describe('会话隔离：对话模式 / 极速模式', () => {
 })
 
 describe('会话隔离：人格按会话归属', () => {
-  it('A 选的人格不出现在 B，也不改全局默认', async () => {
+  it('A 选的人格不出现在 B，也不改全局默认', () => {
+    // 人格 chip 现在只在新建任务页出现、只管全局默认（omp 的 system prompt 进程内
+    // 不可变，已开始的会话不提供切换入口）；「按会话记」的契约落在 store 层。
     const pinia = createPinia()
     setActivePinia(pinia)
     resetPersonasForTest()
@@ -166,16 +168,6 @@ describe('会话隔离：人格按会话归属', () => {
     expect(sessionPersona('sess-b')?.id).toBe(personaB.id)
     // 全局默认（新建任务页的人格 chip）仍未选中
     expect(activePersona()).toBeNull()
-
-    const wrapper = mountComposer(makeSession('tab-a', 'edit'), 'sess-a', pinia)
-    expect(wrapper.find('.persona-chip-label').text()).toBe('代码审查员')
-
-    // 切到 B：显示 B 自己的人格，A 的不串过来
-    await wrapper.setProps({ session: makeSession('tab-b', 'edit') as never, taskId: 'sess-b' })
-    expect(wrapper.find('.persona-chip-label').text()).toBe('文档写手')
-    // 切换显示不写全局默认
-    expect(activePersona()).toBeNull()
-    wrapper.unmount()
   })
 })
 

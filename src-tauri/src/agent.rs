@@ -84,6 +84,13 @@ pub struct AgentStartOptions {
     /// overlay 文件并随该路径下发；None 时不挂 overlay，由 omp 自己的 config.yml
     /// `tools.approvalMode` 决定。
     pub approval_mode: Option<String>,
+    /// 本会话允许使用的专家团成员（子智能体名白名单）。
+    ///
+    /// `None` = 该项目没绑定专家团，不做任何控制（存量项目行为不变）。
+    /// `Some(名单)` 时 Rust 端反算成 `--config` overlay 的 `task.disabledAgents`：
+    /// 写入「已装的全部 `team-` 团队型子智能体 − 这份名单」，其余团成员在本会话
+    /// 不可见。只收窄 `team-` 前缀，用户手写与散装导入的角色不受影响。
+    pub expert_agents: Option<Vec<String>>,
     /// 本会话允许加载的 MCP 服务器名（白名单）。
     ///
     /// Rust 端反算成 `--config` overlay 的 `disabledExtensions`：写入
@@ -586,6 +593,16 @@ pub(crate) fn start_agent_process(
         options.mcp_allowed.as_deref(),
         workspace,
     );
+    // 项目绑定的专家团：反算成 `task.disabledAgents`（白名单 → 禁用名单）。
+    // 只列 `team-` 团成员，用户手写与散装导入的角色不受影响；`None` = 不控制。
+    let disabled_agents = crate::approval_overlay::disabled_agents_for_session(
+        options.expert_agents.as_deref(),
+        workspace,
+    );
+    // 子智能体并发上限：用户全局/项目 config.yml 都没设置过时注入桌面端默认 5，
+    // 压住引擎原生默认 32——一次批量派发不再能同时铺开几十个子代理。
+    let task_max_concurrency =
+        crate::approval_overlay::task_max_concurrency_for_session(workspace);
     if let Some(allowed) = options.allowed_tools {
         if allowed.is_empty() {
             return Err("OMP 工具白名单不能为空".into());
@@ -606,7 +623,12 @@ pub(crate) fn start_agent_process(
     let _overlay_guard = overlay_lock.lock_ignore_poison();
     let mut has_overlay = false;
     let mut has_inject = false;
-    if approval_mode.is_some() || memory_off || !disabled_extensions.is_empty() {
+    if approval_mode.is_some()
+        || memory_off
+        || !disabled_extensions.is_empty()
+        || !disabled_agents.is_empty()
+        || task_max_concurrency.is_some()
+    {
         // overlay 必须先落盘：omp 对 --config 是严格加载，文件缺失直接拒绝启动。
         // 写失败就得让会话启动失败——静默回落会让界面宣称的档位与引擎实际不符。
         // 用 write：本函数已持该 tab 的锁，write 按前置条件不再取锁
@@ -617,7 +639,9 @@ pub(crate) fn start_agent_process(
             approval_mode.as_deref(),
             memory_off,
             false,
+            &disabled_agents,
             &disabled_extensions,
+            task_max_concurrency,
         )?;
         args.push("--config".into());
         args.push(path.to_string_lossy().to_string());
@@ -885,6 +909,7 @@ pub async fn agent_start(
     proxy: Option<String>,
     guard_paths: Option<String>,
     approval_mode: Option<String>,
+    expert_agents: Option<Vec<String>>,
     mcp_allowed: Option<Vec<String>>,
 ) -> Result<(), String> {
     // tab_id 会被 move 进 AgentStartOptions，observer 闭包需要自己那份
@@ -926,6 +951,7 @@ pub async fn agent_start(
                 proxy,
                 guard_paths,
                 approval_mode,
+                expert_agents,
                 mcp_allowed,
             },
             observers,

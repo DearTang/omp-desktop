@@ -41,6 +41,10 @@ pub struct SessionMeta {
     /// 只用于扫描阶段的识别，不下发前端、也不进索引缓存（缓存里只剩可见会话）。
     #[serde(default, skip_serializing)]
     pub parent_session: String,
+    /// 桌面端白名单标记（见 `desktop_sessions.rs`）：true = 桌面端启动/打开过。
+    /// 不进索引缓存：白名单运行期会变，缓存里恒 false，读回后统一重算。
+    #[serde(default)]
+    pub owned: bool,
 }
 
 impl SessionMeta {
@@ -123,7 +127,7 @@ struct ModelChangeEvent {
     model: String,
 }
 
-fn agent_sessions_dir() -> Option<PathBuf> {
+pub(crate) fn agent_sessions_dir() -> Option<PathBuf> {
     let home = if cfg!(target_os = "windows") {
         std::env::var("USERPROFILE").ok().map(PathBuf::from)
     } else {
@@ -428,7 +432,7 @@ struct FirstUserMessage {
 }
 
 /// 从 content 里抽出纯文本（图片等非 text 部件不参与）。
-fn message_text(content: &Option<serde_json::Value>) -> String {
+pub(crate) fn message_text(content: &Option<serde_json::Value>) -> String {
     let Some(value) = content else { return String::new() };
     if let Some(text) = value.as_str() {
         return text.to_string();
@@ -482,7 +486,7 @@ fn first_user_title(raw: &str) -> String {
 /// 的标题变成 `[Full access] The following conversation-mode…`（实测本机
 /// 21 个英文会话）。用户正文极少以方括号开头；引用了指令措辞的正文更不会，
 /// 判据不匹配 `「静默生效」` 这种夹在句中的引号形态。
-fn strip_mode_directives(text: &str) -> &str {
+pub(crate) fn strip_mode_directives(text: &str) -> &str {
     let mut rest = text.trim_start();
     while let Some(end) = rest.find("\n\n") {
         let (paragraph, tail) = rest.split_at(end);
@@ -512,7 +516,7 @@ fn is_directive_paragraph(paragraph: &str) -> bool {
 }
 
 /// 剥掉行首的 `<file name="…"></file>` 标签（可连续多个）。
-fn strip_file_tags(text: &str) -> Option<&str> {
+pub(crate) fn strip_file_tags(text: &str) -> Option<&str> {
     let mut rest = text.trim_start();
     let mut stripped = false;
     while let Some(body) = rest.strip_prefix("<file") {
@@ -590,6 +594,7 @@ fn read_session_meta(path: &PathBuf, modified: f64, size: u64) -> Option<Session
         size,
         model: read_last_model_change(path, size),
         parent_session: header.parent_session,
+        owned: false,
     })
 }
 
@@ -658,10 +663,21 @@ fn write_cache(sessions: &[SessionMeta]) {
     let Some(path) = cache_path() else {
         return;
     };
+    // 缓存写失败不影响本次结果：下次冷启动退化为全量扫描
+    // `owned` 是运行期标记：写进缓存会把某一刻的白名单固定下来，读回后由
+    // desktop_sessions::annotate 重算，所以落盘前统一清零。
+    let sanitized: Vec<SessionMeta> = sessions
+        .iter()
+        .cloned()
+        .map(|mut session| {
+            session.owned = false;
+            session
+        })
+        .collect();
     let cache = SessionCache {
         version: CACHE_VERSION,
         updated_at: now_secs(),
-        sessions: sessions.to_vec(),
+        sessions: sanitized,
     };
     let Ok(text) = serde_json::to_string(&cache) else {
         return;
@@ -823,6 +839,8 @@ fn list_sessions_impl(cap: usize, refresh: bool) -> Result<Vec<SessionMeta>, Str
             // 缓存由旧版本写入时可能带 fork 副本，两条路径口径必须一致
             collapse_family_duplicates(&mut sessions);
             sessions.truncate(cap);
+            // 白名单运行期会变（新会话记账），缓存里不带该标记，每次返回前重算
+            crate::desktop_sessions::annotate(&mut sessions);
             return Ok(sessions);
         }
     }
@@ -861,8 +879,15 @@ fn list_sessions_impl(cap: usize, refresh: bool) -> Result<Vec<SessionMeta>, Str
     // resume 产生的 fork 副本折叠成一条：否则每打开一次历史会话，侧栏就多一行同内容会话
     collapse_family_duplicates(&mut sessions);
     sessions.truncate(cap);
+    // 缓存写入前不带 owned（见 write_cache），返回给前端的这一份才标注
     write_cache(&sessions);
+    crate::desktop_sessions::annotate(&mut sessions);
     Ok(sessions)
+}
+
+/// 首次建立「只显示桌面端会话」基线时的全量扫描（不过滤 owned）。
+pub(crate) fn list_for_bootstrap(cap: usize) -> Result<Vec<SessionMeta>, String> {
+    list_sessions_impl(cap, true)
 }
 
 /// 从已过滤的会话清单算出被折叠的副本（[`collapse_family_duplicates`] 的补集）。
@@ -978,6 +1003,47 @@ pub async fn list_session_duplicates(limit: Option<usize>) -> Result<Vec<Session
     tauri::async_runtime::spawn_blocking(move || list_session_duplicates_impl(cap))
         .await
         .map_err(|e| format!("会话副本扫描任务失败：{e}"))?
+}
+
+/// 运行期记账：把桌面端此刻持有（RPC 报出的 sessionFile）的会话写入白名单。
+#[tauri::command]
+pub async fn mark_desktop_session(files: Vec<String>) -> Result<crate::desktop_sessions::DesktopSessionsState, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::desktop_sessions::mark(&files))
+        .await
+        .map_err(|e| format!("会话白名单写入任务失败：{e}"))?
+}
+
+/// 白名单状态（设置页展示基线时间与纳管条数）。
+#[tauri::command]
+pub async fn desktop_sessions_state() -> Result<crate::desktop_sessions::DesktopSessionsState, String> {
+    tauri::async_runtime::spawn_blocking(crate::desktop_sessions::state)
+        .await
+        .map_err(|e| format!("会话白名单读取任务失败：{e}"))
+}
+
+/// 首次建立「只显示桌面端会话」的基线；已建立时幂等返回。
+///
+/// 日志只用于回填历史（判断哪些会话是桌面端当初开的）：会话文件本身没有
+/// 客户端来源字段，见 `desktop_sessions` 模块头注释。
+#[tauri::command]
+pub async fn enable_desktop_only(
+    app: tauri::AppHandle,
+    running: Option<Vec<String>>,
+) -> Result<crate::desktop_sessions::DesktopSessionsState, String> {
+    use tauri::Manager as _;
+    // app.log 可能几十 MB、基线扫描要遍历全部会话文件：两者都放阻塞线程里，
+    // 不在 async 运行时上同步读盘。
+    let log_path = app.path().app_log_dir().ok().map(|dir| dir.join("app.log"));
+    let running = running.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        let log_text = log_path
+            .and_then(|path| fs::read_to_string(path).ok())
+            .unwrap_or_default();
+        let sessions = list_for_bootstrap(1000)?;
+        crate::desktop_sessions::enable(&log_text, &sessions, &running)
+    })
+    .await
+    .map_err(|e| format!("会话基线任务失败：{e}"))?
 }
 
 /// 回收站「彻底删除」：只允许删除 agent sessions 目录内的 .jsonl 文件。
@@ -2665,6 +2731,7 @@ mod tests {
             size,
             model: String::new(),
             parent_session: String::new(),
+            owned: false,
         }
     }
 

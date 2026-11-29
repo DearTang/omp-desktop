@@ -10,10 +10,6 @@
  * - 模型与思考等级的修改即时下发到 omp（set_model / set_thinking_level）。
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from 'vue'
-import { useRouter } from 'vue-router'
-// 发送图标沿用旧版 EP 纸飞机：myui v1.48 把 Promotion 换成了 lucide 喇叭，
-// 与「发出去」的语义对不上，这里直接引用 EP 原形状（与侧栏 EpFold 同一做法）。
-import { Promotion as EpPromotion } from '@element-plus/icons-vue'
 import { useLocale } from '@/composables/useLocale'
 import {
   MyButton,
@@ -45,7 +41,7 @@ import {
   type OmpChatMode,
 } from '@/config/ompPrompts'
 import { parsePromptSequence } from '@/utils/prompt-sequence'
-import { fallbackSlashCommands, loadSkillCommands } from '@/services/omp/skill-commands'
+import { fallbackSlashCommands } from '@/services/omp/skill-commands'
 import { useNow } from '@/composables/useNow'
 import { currentTurnTools, summarizeTools } from './task-hud'
 import { useSticky } from '@/composables/useSticky'
@@ -64,7 +60,6 @@ import ComposerMore from './ComposerMore.vue'
 import type { ComposerMoreItem } from './composer-more'
 import { useCollapsibleRow } from './use-collapsible-row'
 import GoalChip from './GoalChip.vue'
-import PersonaChip from './PersonaChip.vue'
 import {
   clearSubmittedComposerState,
   composerStateKey,
@@ -150,14 +145,8 @@ const TURN_HOLD_MS = 5_000
 const settings = useOmpSettingsStore()
 const queue = useOmpQueueStore()
 const extras = useComposerExtras()
-const router = useRouter()
 
 const draft = ref('')
-
-/** 人格库管理：跳设置页提示词分区（人格库挂在那里，不另开一页） */
-function openPersonaSettings(): void {
-  void router.push({ path: '/settings', query: { section: 'prompts' } })
-}
 
 /* ---------- prompt 历史（↑/↓ 召回，Ctrl+↑ 选择器） ---------- */
 
@@ -503,6 +492,19 @@ const currentModel = computed(() => {
     models.value.find((item) => `${item.provider ?? ''}/${item.id}` === current)
   )
 })
+
+/**
+ * 实际用过的模型也计入偏好：`/model`、自动切换、会话恢复都不经过选择器的 `pick`，
+ * 只统计点击会让顶部长期空着（刚升级、或习惯用命令切模型时最明显）。
+ * 裸 id 原样记录，选择器按模型 id 兜底匹配。
+ */
+watch(
+  () => props.session?.state.status.model,
+  (model) => {
+    if (model) settings.noteModelChoice(model)
+  },
+  { immediate: true },
+)
 
 /** set_fast_mode 的请求序号：快速连点时只有最新请求的失败才允许回滚 */
 let fastRequestId = 0
@@ -1165,8 +1167,8 @@ onMounted(() => {
   // （此时 ensureScope 已在本组件 setup 里按新任务 id 跑过，入队不会被清掉）
   for (const text of props.pendingSequence ?? []) enqueueText(text, { withAttachments: false })
   void drainQueue()
-  // 会话命令尚未上报时 `/` 补全的技能兜底（幂等，工作台挂载时已带 cwd 拉取）
-  void loadSkillCommands()
+  // 技能兜底由工作台按当前项目加载（loadSkillCommands(cwd)）；不在这里再调：
+  // 不带 cwd 的一次会覆盖按项目的清单（项目级技能丢失）
 })
 
 onBeforeUnmount(() => {
@@ -1898,13 +1900,6 @@ defineExpose({
         </MyDropdown>
       </MyTooltip>
 
-      <!-- 人格（角色覆盖）：与模式档位并排，但只在新会话生效——tooltip 写明，
-           别让用户以为点了就换人（omp 的 system prompt 进程内不可变）。
-           按会话记：这里选的人格只属于本会话，不会串到别的会话或新建任务页 -->
-      <MyTooltip :content="t('omp.personaSwitchTip')" placement="top">
-        <PersonaChip :on-manage="openPersonaSettings" :session-id="props.taskId ?? ''" />
-      </MyTooltip>
-
       <!-- 次要图标簇（优化 / 会话规则 / 目标 / 还原）：一行放不下时整组收进行尾
            「更多」弹层。收纳与否由 use-collapsible-row 按实测行宽判定，不写断点：
            模型名长短、运行指示出现与否都会改行宽，断点猜不准。 -->
@@ -2086,9 +2081,9 @@ defineExpose({
         @click="submit"
       >
         <span class="send-btn-label">{{ t('omp.send') }}</span>
-        <!-- 纸飞机 = EP 的 Promotion 原形状（myui v1.48 的同名图标已变喇叭）；
+        <!-- 纸飞机 = 库内 Promotion（v1.48.10 起映射到 lucide send；此前误映射成喇叭）；
              文字标签被 .send-btn-label 藏了，只留图形。 -->
-        <MyIcon :icon="EpPromotion" class="send-btn-icon" />
+        <MyIcon name="Promotion" class="send-btn-icon" />
       </MyButton>
     </div>
 
@@ -2769,8 +2764,8 @@ defineExpose({
  * 极窄列（手机竖屏）下的输入栏降级：运行读数让位给发送。
  *
  * 收纳判定（use-collapsible-row）只把**可收起的**次要组算进需求，收纳之后
- * 行内仍留着「附件 + 模式 + 人格 + 更多 + 运行指示 + 模型 + 发送」这一串
- * 不可再收的项。实测 375px 下列宽 319px，这些项自然宽合计 515px——
+ * 行内仍留着「附件 + 模式 + 更多 + 运行指示 + 模型 + 发送」这一串
+ * 不可再收的项。实测 375px 下列宽 319px，这些项自然宽合计远超列宽——
  * 发送按钮被推到 x=452（视口外），手机用户根本点不到「发送」，而输入框是
  * 这个页面唯一的核心动作。宁可让「已运行多久」这个读数消失，也不能让发送不可达。
  *
@@ -2797,17 +2792,9 @@ defineExpose({
   }
 
   /* 模型选择：留图标不留名（完整名与列表由下拉面板承担）。
-     它与模式、人格同属「这轮怎么发」的开关族，是除发送外最该保留的一个。 */
+     它与模式同属「这轮怎么发」的开关族，是除发送外最该保留的一个。 */
   .composer-params :deep(.picker-trigger) {
     max-width: 56px;
-  }
-
-  /* 人格 chip：名可省，切换能力留着（无人格时它只有 86px 宽，
-     是这一行里仅次于模式按钮的占用项）。
-     :deep() 必需——chip 在 PersonaChip 内部，带的是它自己的 scope id，
-     普通 scoped 选择器永远匹配不到（与 .picker-trigger 同因）。 */
-  :deep(.persona-chip-label) {
-    display: none;
   }
 }
 </style>

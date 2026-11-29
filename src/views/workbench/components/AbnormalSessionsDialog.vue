@@ -135,8 +135,8 @@ function confirm(): void {
 
     <template #footer>
       <span class="abnormal-count">{{ t('omp.abnormalSelectedCount', { n: selected.size }) }}</span>
-      <MyButton variant="secondary" size="small" @click="open = false">{{ t('common.cancel') }}</MyButton>
-      <MyButton variant="primary" size="small" :disabled="selected.size === 0" @click="confirm">
+      <MyButton variant="secondary" @click="open = false">{{ t('common.cancel') }}</MyButton>
+      <MyButton variant="primary" :disabled="selected.size === 0" @click="confirm">
         {{ t('omp.abnormalContinue') }}
       </MyButton>
     </template>

@@ -197,7 +197,7 @@ function baseName(path: string): string {
       <MyButton variant="secondary" @click="emit('update:open', false)">
         {{ t('common.cancel') }}
       </MyButton>
-      <MyButton :disabled="!draftText.trim()" @click="save">{{ t('common.save') }}</MyButton>
+      <MyButton variant="primary" :disabled="!draftText.trim()" @click="save">{{ t('common.save') }}</MyButton>
     </template>
   </MyDialog>
 </template>

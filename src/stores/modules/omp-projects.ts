@@ -51,6 +51,14 @@ export interface ProjectMeta {
    * 且引擎侧的会话级根目录不落盘，改这里之后重开会话才生效。
    */
   extraDirs?: string[]
+  /**
+   * 绑定的专家团成员（子智能体名白名单）。
+   *
+   * 有值 = 该项目只使用这些团队型子智能体（`team-` 前缀），其余团成员在本项目
+   * 会话启动时写进 overlay 的 `task.disabledAgents` 被禁用；用户手写、按部门
+   * 导入的散装角色、内置与插件角色不受影响。未设置 = 不控制（全部团可用）。
+   */
+  expertAgentNames?: string[]
 }
 
 export interface ArchivedSession {
@@ -170,6 +178,12 @@ export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
     /** 自动归档：超过闲置周期没有新对话的会话，启动时批量归档 */
     autoArchiveEnabled: false,
     autoArchiveDays: 30,
+    /**
+     * 只显示桌面端启动/打开过的会话（白名单见 services/omp/desktop-sessions）。
+     * 默认开：其他客户端（裸 `omp` CLI、直接调 cli.js 的工具）写在同一项目
+     * 目录的会话不再混进侧栏。基线未建立时不过滤（宁可多显示，不丢历史）。
+     */
+    onlyDesktopSessions: true,
   }),
   getters: {
     /** 已归档项目列表（回收站展示，新→旧） */
@@ -278,6 +292,32 @@ export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
     /** 项目附加目录（未设置 = 空数组） */
     projectExtraDirsOf(path: string): string[] {
       return this.projects[path]?.extraDirs ?? []
+    },
+
+    /** 项目绑定的专家团成员（未设置 = 不收窄，全部团可用） */
+    projectExpertAgentsOf(path: string): string[] | undefined {
+      const names = this.projects[path]?.expertAgentNames
+      return names?.length ? names : undefined
+    },
+
+    /**
+     * 写入项目绑定的专家团成员：trim / 去重保序；空数组删键（= 恢复为不收窄）。
+     *
+     * 白名单语义：写了名单 = 该项目只用这些团成员。清空要回到「不控制」而不是
+     * 「一个都不用」，所以空数组直接删字段。
+     */
+    setProjectExpertAgents(path: string, names: string[] | undefined): void {
+      const meta = this.ensureMeta(path)
+      const seen = new Set<string>()
+      const cleaned: string[] = []
+      for (const name of names ?? []) {
+        const trimmed = name.trim()
+        if (!trimmed || seen.has(trimmed)) continue
+        seen.add(trimmed)
+        cleaned.push(trimmed)
+      }
+      if (cleaned.length) meta.expertAgentNames = cleaned
+      else delete meta.expertAgentNames
     },
 
     /**

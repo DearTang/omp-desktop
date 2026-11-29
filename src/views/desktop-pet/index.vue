@@ -12,7 +12,7 @@
  *   用户确认 UI 请求）→ failed（最近一问失败）→ 一问完成（running→idle）先
  *   waving 2.5 秒再回 idle；另有 `pet://tool`：agent 干活期间每次工具启动闪一个
  *   jumping 小动作（petdex 官方桌面端 hook 服务器的内置版）；
- * - 交互：拖拽移动（mousedown + startDragging，位移 >4px 才算拖）、双击打开主界面、
+ * - 交互：拖拽移动（mousedown + 自绘拖动，位移 >4px 才算拖）、双击打开主界面、
  *   右键弹出菜单（随机换一只 / 管理宠物 / 隐藏桌宠——隐藏是显式菜单项，不再右键即消失）。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
@@ -266,31 +266,24 @@ function setKeyframesStyle(css: string): void {
   el.textContent = css
 }
 
-/* ---------- 窗口交互：拖拽 / 双击 / 右键隐藏（同悬浮球的判定方式） ---------- */
+/* ---------- 窗口交互：拖动（Rust 全局输入监视）/ 双击 / 右键隐藏 ---------- */
 
 let pressPoint: { x: number; y: number } | null = null
 let clickTimer: ReturnType<typeof setTimeout> | null = null
+/** 拖动结束后的短暂窗口：忽略紧随其后的单击（拖完不该再算双击的第一次） */
+let suppressClickUntil = 0
 
 function onMouseDown(event: MouseEvent): void {
   if (event.button !== 0) return
-  pressPoint = { x: event.screenX, y: event.screenY }
-  window.addEventListener('mousemove', onMouseMove)
+  if (Date.now() < suppressClickUntil) {
+    pressPoint = null
+    return
+  }
+  pressPoint = { x: event.clientX, y: event.clientY }
   window.addEventListener('mouseup', onMouseUp)
 }
 
-async function onMouseMove(event: MouseEvent): Promise<void> {
-  if (!pressPoint) return
-  const moved = Math.abs(event.screenX - pressPoint.x) + Math.abs(event.screenY - pressPoint.y)
-  if (moved <= 4) return
-  pressPoint = null
-  window.removeEventListener('mousemove', onMouseMove)
-  window.removeEventListener('mouseup', onMouseUp)
-  const { getCurrentWindow } = await import('@tauri-apps/api/window')
-  void getCurrentWindow().startDragging()
-}
-
 function onMouseUp(): void {
-  window.removeEventListener('mousemove', onMouseMove)
   window.removeEventListener('mouseup', onMouseUp)
   if (!pressPoint) return
   pressPoint = null
@@ -302,6 +295,8 @@ function onMouseUp(): void {
 }
 
 function onDoubleClick(): void {
+  // 拖动后的双击不该打开主界面（拖动结束广播比 click 晚，见 suppressClickUntil）
+  if (Date.now() < suppressClickUntil) return
   if (clickTimer !== null) {
     clearTimeout(clickTimer)
     clickTimer = null
@@ -389,6 +384,10 @@ onMounted(async () => {
     await listenChannel('pet://menu', (payload) => {
       void onMenuAction(String(payload ?? ''))
     }),
+    await listenChannel('window://dragged', (payload) => {
+      // Rust 全局拖动结束（有位移）：忽略紧随其后的单击，避免拖完触发双击判定
+      if ((payload as unknown) === 'desktop-pet') suppressClickUntil = Date.now() + 400
+    }),
   )
   void loadPet()
   window.addEventListener('mousedown', onMouseDown)
@@ -410,6 +409,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('storage', onStorageChange)
   stopStepping()
   window.removeEventListener('mousedown', onMouseDown)
+  window.removeEventListener('mouseup', onMouseUp)
   window.removeEventListener('dblclick', onDoubleClick)
   window.removeEventListener('contextmenu', onContextMenu)
 })

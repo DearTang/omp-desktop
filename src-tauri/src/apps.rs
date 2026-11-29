@@ -294,6 +294,45 @@ pub fn open_html_export(path: String) -> Result<(), String> {
     open_external_url(&target)
 }
 
+/// 保存前端生成的导出文件（SVG 图表 / PNG 图片）到保存对话框选定的路径。
+///
+/// 路径来自系统保存对话框（用户已确认落点），但仍要求绝对路径且父目录存在——
+/// 这条命令不做「新建目录」之类的额外能力。内容用 base64 传输：二进制 PNG
+/// 不该经过字符串编码层，任何编码转换都会改字节。
+#[tauri::command]
+pub async fn save_export_file(path: String, base64: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || save_export_file_impl(&path, &base64))
+        .await
+        .map_err(|error| format!("写入导出文件任务异常：{error}"))?
+}
+
+fn save_export_file_impl(path: &str, base64: &str) -> Result<(), String> {
+    use base64::Engine;
+    const MAX_EXPORT_BYTES: usize = 64 * 1024 * 1024;
+    // 解码会放大 3/4：先按编码长度挡一次，避免超大输入在 decode 里先分配一遍再被拒
+    const MAX_BASE64_LEN: usize = MAX_EXPORT_BYTES / 3 * 4 + 8;
+    let target = std::path::PathBuf::from(path.trim());
+    if !target.is_absolute() {
+        return Err("导出路径必须是绝对路径".to_string());
+    }
+    let parent = target
+        .parent()
+        .ok_or_else(|| "导出路径没有父目录".to_string())?;
+    if !parent.is_dir() {
+        return Err(format!("导出目录不存在：{}", parent.display()));
+    }
+    if base64.len() > MAX_BASE64_LEN {
+        return Err("导出内容超过 64 MB".to_string());
+    }
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(base64.as_bytes())
+        .map_err(|err| format!("导出内容解码失败：{err}"))?;
+    if data.len() > MAX_EXPORT_BYTES {
+        return Err("导出内容超过 64 MB".to_string());
+    }
+    std::fs::write(&target, data).map_err(|err| format!("写入导出文件失败：{err}"))
+}
+
 /// 打开资源管理器 / VS Code。
 ///
 /// async + spawn_blocking：explorer 的「在文件夹中显示」是同步 Shell 调用
@@ -398,7 +437,7 @@ fn base64_encode(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{base64_encode, is_duplicate_dir_open, is_valid_blob_name, DIR_DEDUPE_WINDOW};
+    use super::{base64_encode, is_duplicate_dir_open, is_valid_blob_name, save_export_file_impl, DIR_DEDUPE_WINDOW};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
@@ -443,5 +482,17 @@ mod tests {
         assert!(!is_duplicate_dir_open(&state, r"f:\b", t0 + Duration::from_millis(50)));
         // 回到刚才那个目录但已过窗：也重新打开（窗口从 t0+50ms 那次计算）
         assert!(!is_duplicate_dir_open(&state, r"f:\b", t0 + DIR_DEDUPE_WINDOW + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn export_rejects_oversize_base64_before_decoding() {
+        // 回归：修前先 decode 再判大小，超限输入会先分配整份解码结果再被拒；
+        // 现在长度在解码前挡住，错误消息必须是「超过 64 MB」而不是解码失败。
+        let path = std::env::temp_dir().join(format!("omp-export-test-{}.bin", std::process::id()));
+        let target = path.to_string_lossy().to_string();
+        let huge = "A".repeat(64 * 1024 * 1024 / 3 * 4 + 9);
+        let error = save_export_file_impl(&target, &huge).unwrap_err();
+        assert!(error.contains("超过 64 MB"), "超限输入应在解码前被拒：{error}");
+        assert!(!path.exists(), "被拒的导出不得落盘");
     }
 }

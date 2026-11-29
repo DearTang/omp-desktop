@@ -172,19 +172,19 @@ function close(): void {
     </details>
 
     <template #footer>
-      <MyButton variant="secondary" outline size="small" @click="copyDiagnostics">
+      <MyButton variant="secondary" outline @click="copyDiagnostics">
         {{ copied ? t('omp.feedbackCopiedShort') : t('omp.feedbackCopy') }}
       </MyButton>
-      <MyButton variant="secondary" outline size="small" :loading="logTailLoading" @click="copyLogs">
+      <MyButton variant="secondary" outline :loading="logTailLoading" @click="copyLogs">
         {{ logsCopied ? t('omp.feedbackLogsCopiedShort') : t('omp.feedbackCopyLogs') }}
       </MyButton>
-      <MyButton variant="secondary" outline size="small" @click="openLogs">
+      <MyButton variant="secondary" outline @click="openLogs">
         {{ t('omp.feedbackOpenLogs') }}
       </MyButton>
-      <MyButton variant="primary" size="small" @click="openIssue">
+      <MyButton variant="primary" @click="openIssue">
         {{ t('omp.feedbackOpenIssue') }}
       </MyButton>
-      <MyButton variant="secondary" size="small" @click="close">
+      <MyButton variant="secondary" @click="close">
         {{ t('omp.aboutClose') }}
       </MyButton>
     </template>

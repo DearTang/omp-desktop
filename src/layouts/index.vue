@@ -2,8 +2,6 @@
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { MyIcon, MyTooltip } from '@/components/MyUI'
-// 与侧栏收起键同一套旧版形状（EP 折线箭头）；myui v1.48.0 起库内 Fold/Expand 已换 lucide 字形
-import { Expand as EpExpand } from '@element-plus/icons-vue'
 import { useLocale } from '@/composables/useLocale'
 import { registerShortcutHandler } from '@/composables/useShortcuts'
 import {
@@ -202,7 +200,7 @@ onBeforeUnmount(() => {
         :aria-label="t('omp.sidebarExpand')"
         @click="openSidebar"
       >
-        <MyIcon :icon="EpExpand" />
+        <MyIcon name="PanelLeftOpen" />
       </button>
     </MyTooltip>
 

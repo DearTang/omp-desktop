@@ -33,10 +33,9 @@ const LEGACY: Record<string, number> = {
   'src/views/settings/components/SkillsPanel.vue': 2,
   'src/views/settings/components/SubagentsPanel.vue': 2,
   'src/views/settings/components/ToolsPanel.vue': 1,
-  // ElMessage / ElNotification / ElMessageBox：MyUI 的 overlay.ts 是薄封装本身，
-  // 必须调 EP 原生 API；demo / showcase 按 docs/11 第 5.5 节豁免（「demo/showcase 除外」）
-  'src/components/MyUI/overlay.ts': 9,
-  'src/layouts/components/TopBar/components/SettingsDrawer.vue': 1,
+  // ElMessage / ElNotification / ElMessageBox：demo / showcase 按 docs/11 第 5.5 节豁免
+  // （「demo/showcase 除外」）。overlay.ts 的包装层已删（v1.48.10：库自绘 API 直接转出），
+  // SettingsDrawer 的最后一处 ElMessage 同步换成库 toast。
   'src/showcase/components/DemoBlock.vue': 2,
   'src/views/demo/sections/FormSection.vue': 1,
   'src/views/showcase/icons.vue': 2,

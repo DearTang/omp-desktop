@@ -628,7 +628,7 @@ onMounted(() => {
 
     <template #footer>
       <MyButton variant="secondary" @click="requestClose">{{ t('common.cancel') }}</MyButton>
-      <MyButton :loading="saving" :disabled="!!tierError" @click="save">{{ t('common.save') }}</MyButton>
+      <MyButton :loading="saving" variant="primary" :disabled="!!tierError" @click="save">{{ t('common.save') }}</MyButton>
     </template>
   </MyDialog>
 </template>

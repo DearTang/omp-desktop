@@ -20,6 +20,34 @@ import { canInvokeCommands } from '@/api/omp/bridge'
  */
 export const FILE_TREE_OPEN_EVENT = 'omp:open-file-tree'
 
+/**
+ * 会话正文里的文件路径被双击 → 右侧详情窗口「项目文件」打开该文件预览。
+ *
+ * 与 FILE_TREE_OPEN_EVENT 同走 window 事件：双击发生在 MessageMarkdown
+ * （消息流深处），副窗口的显隐与路径解析在 workbench；中间隔了
+ * MessageRow / TranscriptPane 两层，透传 prop 只会制造同一条链路的副本。
+ * detail = `{ path, line, endLine }`（正文里写的路径，行号 0 表示不带行号；
+ * 绝对或相对路径由 workbench 归一到工作区相对）。旧派发方直接给字符串，
+ * 消费方两种形态都要认。
+ */
+export const FILE_PREVIEW_OPEN_EVENT = 'omp:open-file-preview'
+
+/** 会话正文路径 → 工作区相对路径；落在工作区外的绝对路径返回 null。
+ *
+ * 相对路径原样返回（真正的边界校验在 Rust 侧 `read_project_file`）；
+ * `~/...` 无法可靠映射到工作区，按工作区外处理。
+ */
+export function workspaceRelativeFile(cwd: string, raw: string): string | null {
+  const path = raw.trim().replace(/\\/g, '/')
+  if (!path) return null
+  if (!/^(?:[A-Za-z]:\/|\/|~\/)/.test(path)) return path
+  if (path.startsWith('~/')) return null
+  const home = cwd.trim().replace(/\\/g, '/').replace(/\/+$/, '')
+  if (!home) return null
+  if (!path.toLowerCase().startsWith(`${home.toLowerCase()}/`)) return null
+  return path.slice(home.length + 1)
+}
+
 /** 单个目录的直接子项（Rust `DirEntryHit` 的 camelCase 形态） */
 export interface ProjectDirEntry {
   name: string
@@ -36,6 +64,8 @@ export interface ProjectFilePreview {
   lines: number
   truncated: boolean
   isBinary: boolean
+  /** 原文是合法 UTF-8：非 UTF-8 文本写回会损坏文件，编辑入口据此关闭 */
+  utf8Valid: boolean
 }
 // 懒加载 @tauri-apps/api：静态 import 会把 Tauri API 打进远程 Web 产物并静默失效（门禁 remote-web-compat）
 
@@ -67,5 +97,26 @@ export async function readProjectFile(cwd: string, path: string): Promise<Projec
     return await invokeTauri<ProjectFilePreview>('read_project_file', { cwd, path })
   } catch {
     return null
+  }
+}
+
+/**
+ * 写回项目内文件（md 编辑保存）。
+ *
+ * 与 readProjectFile 的沉默失败不同，失败必须带原因：用户刚敲完内容，
+ * 「没保存上但不说为什么」比报错更糟。不可用的运行时也返回空原因，
+ * 由调用方补一句通用文案。
+ */
+export async function writeProjectFile(
+  cwd: string,
+  path: string,
+  content: string,
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  if (!canInvokeCommands() || !cwd || !path) return { ok: false, reason: '' }
+  try {
+    await invokeTauri('write_project_file', { cwd, path, content })
+    return { ok: true }
+  } catch (cause) {
+    return { ok: false, reason: cause instanceof Error ? cause.message : String(cause) }
   }
 }

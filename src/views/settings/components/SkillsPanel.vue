@@ -55,6 +55,15 @@ function pluginLabel(entry: SkillEntry): string {
 /** 用户/自动习得目录下的技能可删除；项目与 .agent 来源只读 */
 const removable = (entry: SkillEntry) => entry.source === 'user' || entry.source === 'managed'
 
+/**
+ * 桌面端内置技能的统一前缀（与 Rust `builtin_skills::BUILTIN_PREFIX` 约定一致）。
+ *
+ * 这里按前缀判断而不是让后端下发字段：前缀是桌面端保留的命名空间，
+ * 少一次 API/类型改动；用户自建同名前缀也会被标成内置，说明文案里已写明。
+ */
+const BUILTIN_PREFIX = 'omp_dt_'
+const isBuiltin = (entry: SkillEntry) => entry.name.startsWith(BUILTIN_PREFIX)
+
 const generation = useWorkspaceScopedRefresh(refresh)
 
 async function refresh() {
@@ -157,7 +166,9 @@ async function toggle(entry: SkillEntry, enabled: boolean) {
 async function remove(entry: SkillEntry) {
   const confirmed = await confirmDialog({
     title: t('omp.skillRemoveTitle'),
-    message: t('omp.skillRemoveConfirm', { name: entry.name }),
+    message: isBuiltin(entry)
+      ? `${t('omp.skillRemoveConfirm', { name: entry.name })}\n\n${t('omp.skillBuiltinRemoveHint')}`
+      : t('omp.skillRemoveConfirm', { name: entry.name }),
     type: 'warning',
   })
   if (!confirmed) return
@@ -199,6 +210,8 @@ async function remove(entry: SkillEntry) {
 
     <p v-if="loadError" class="cap-error" role="alert">{{ loadError }}</p>
 
+    <p v-else class="cap-hint">{{ t('omp.skillBuiltinHint') }}</p>
+
     <div v-if="!loadError && filtered.length === 0 && !loading" class="cap-empty">
       <p class="cap-empty-text">{{ t('omp.skillEmpty') }}</p>
       <MyButton size="small" @click="openCreate">{{ t('omp.skillNew') }}</MyButton>
@@ -214,6 +227,8 @@ async function remove(entry: SkillEntry) {
         <div class="cap-row-main">
           <div class="cap-row-title">
             <span class="cap-name">{{ entry.name }}</span>
+            <!-- 桌面端内置技能（omp_dt_ 前缀）：与插件/个人技能一眼区分 -->
+            <el-tag v-if="isBuiltin(entry)" size="small" effect="plain" type="info">{{ t('omp.skillBuiltinTag') }}</el-tag>
             <el-tag size="small" effect="plain" :type="entry.source === 'project' ? 'warning' : entry.source === 'managed' ? 'info' : 'success'">
               {{ entry.source === 'plugin' ? pluginLabel(entry) : sourceLabel(entry.source) }}
             </el-tag>
@@ -333,6 +348,13 @@ async function remove(entry: SkillEntry) {
   margin: 0;
   font-size: $fs-xs;
   color: var(--danger, #f56c6c);
+}
+
+/* 内置技能说明：常驻在标题与列表之间，删除/覆盖规则必须写在用户能看到的地方 */
+.cap-hint {
+  margin: 0;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
 }
 
 .cap-empty {

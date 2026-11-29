@@ -1,44 +1,32 @@
 <script setup lang="ts">
 /**
- * 人格切换条：输入区常驻的角色选择器（对齐对话模式档位的呈现节奏）。
+ * 人格选择器：新建任务页的角色选择（只影响之后启动的会话）。
  *
  * 形态选「一颗 chip + popover」而不是又一个富下拉：模式档位是四选一、人人每天动，
- * 人格是「选一次然后忘掉」——多数会话根本不该碰它，一个收起的 chip 比常驻下拉安静。
+ * 人格是「选一次然后忘掉」——新建任务页才需要它，一个收起的 chip 比常驻下拉安静。
  * popover 里给搜索 + 全量列表 + 管理入口，够用即止。
  *
- * **按作用域**：`sessionId` 给了就只改这个会话的人格（各会话各记各的，
- * 不会因为在 A 会话选了人格就让 B 会话也显示它）；没给（欢迎态）改全局默认
- * ——全局默认是「下一个新会话按它起步」的设置，与任何已建会话无关。
- *
- * 只对新会话生效：omp 的 system prompt 进程内不可变，切换后必须新开/恢复会话。
- * 所以 chip 上带「只对新会话生效」的提示，不让用户以为点了就换人。
+ * **只管全局默认**：写 `activePersona`，即「下一个新会话按它起步」的设置。
+ * 已开始的会话不提供切换入口——omp 的 system prompt 进程内不可变，启动后再选
+ * 也不生效；会话实际用的人格由侧栏徽标与会话信息栏展示（两处读启动时的记录）。
  */
 import { computed, ref } from 'vue'
 import { useLocale } from '@/composables/useLocale'
 import { MyButton, MyIcon, MyInput, MyPopover } from '@/components/MyUI'
-import {
-  activePersona,
-  listPersonas,
-  selectPersona,
-  sessionPersona,
-  setSessionPersona,
-  type Persona,
-} from '@/stores/modules/omp-personas'
+import { activePersona, listPersonas, selectPersona, type Persona } from '@/stores/modules/omp-personas'
 
 const { t } = useLocale()
 
 const props = defineProps<{
   /** 管理模式入口：跳设置页人格库（由宿主给，组件不认路由） */
   onManage?: () => void
-  /** 本会话 id（空 = 欢迎态，改全局默认） */
-  sessionId?: string
 }>()
 
 const open = ref(false)
 const keyword = ref('')
 
 const personas = computed(() => listPersonas().filter((item) => item.enabled))
-const active = computed(() => (props.sessionId ? sessionPersona(props.sessionId) : activePersona()))
+const active = computed(() => activePersona())
 
 const filtered = computed(() => {
   const query = keyword.value.trim().toLowerCase()
@@ -52,14 +40,12 @@ const filtered = computed(() => {
 const chipLabel = computed(() => active.value?.name ?? t('omp.personaNone'))
 
 function pick(item: Persona): void {
-  if (props.sessionId) setSessionPersona(props.sessionId, item.id)
-  else selectPersona(item.id)
+  selectPersona(item.id)
   open.value = false
 }
 
 function clear(): void {
-  if (props.sessionId) setSessionPersona(props.sessionId, '')
-  else selectPersona('')
+  selectPersona('')
   open.value = false
 }
 

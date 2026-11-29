@@ -49,7 +49,6 @@ describe('远程命令分级', () => {
     for (const cmd of [
       'get_omp_info',
       'list_sessions',
-      'read_omp_config',
       'check_omp_install',
       'lookup_model_metadata',
       'probe_mcp_server',
@@ -72,11 +71,17 @@ describe('远程命令分级', () => {
   it('回显明文凭据的读取命令归 write：配额源密码、代理密码（view 档不给看）', () => {
     // quota_sources_get 返回解密后的 account_password 与 extra_vars 里的 token；
     // proxy_settings_get 返回 ProxySettings.password。
-    for (const cmd of ['quota_sources_get', 'proxy_settings_get']) {
+    // read_omp_config 回传 config.yml 原文（含 auth.broker.token 等明文凭据）
+    for (const cmd of ['quota_sources_get', 'proxy_settings_get', 'read_omp_config']) {
       expect(classifyRemoteCmd(cmd), cmd).toBe('write')
       expect(remoteCmdAllowed(cmd, true).ok, cmd).toBe(false)
       expect(remoteCmdAllowed(cmd, false).ok, cmd).toBe(true)
     }
+  })
+
+  it('proxy_test_connection 借桌面端探测任意 host:port，归 write（SSRF 面）', () => {
+    expect(classifyRemoteCmd('proxy_test_connection')).toBe('write')
+    expect(remoteCmdAllowed('proxy_test_connection', true).ok).toBe(false)
   })
 
   it('未知命令默认 write，不默认放行', () => {

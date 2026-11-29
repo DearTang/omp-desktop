@@ -760,7 +760,11 @@ async fn query_minimax_by_session(
     // 我们合成好的那个数。
     let mut raw = response.clone();
     if let Ok(credit) = super::minimax_credit::fetch_status(app, profile).await {
-        snapshot.metrics.push(credit_metric(&credit));
+        // 会话不可用时**不合成 credits 档**：全 0 的假档会让面板与托盘显示
+        // 「剩余 0 积分」，比少一档更容易被当成真账（积分池照旧走面板独立区块）。
+        if credit.session_authed {
+            snapshot.metrics.push(credit_metric(&credit));
+        }
         if let Some(object) = raw.as_object_mut() {
             object.insert("credit".into(), serde_json::to_value(&credit).unwrap_or(Value::Null));
         }

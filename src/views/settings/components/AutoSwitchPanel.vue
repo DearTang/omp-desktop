@@ -349,10 +349,10 @@ onMounted(loadCatalog)
       </div>
 
       <template #footer>
-        <MyButton v-if="store.logs.length" variant="ghost-danger" size="small" @click="store.clearLogs()">
+        <MyButton v-if="store.logs.length" variant="ghost-danger" @click="store.clearLogs()">
           {{ t('omp.autoSwitchClearLogs') }}
         </MyButton>
-        <MyButton variant="secondary" size="small" @click="logsOpen = false">{{ t('common.close') }}</MyButton>
+        <MyButton variant="secondary" @click="logsOpen = false">{{ t('common.close') }}</MyButton>
       </template>
     </MyDialog>
   </div>

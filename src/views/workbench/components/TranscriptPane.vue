@@ -10,6 +10,7 @@
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useSessionUi } from './session-ui-state'
+import { pendingJumpOf, takePendingJump } from './pending-jump'
 import { useLocale } from '@/composables/useLocale'
 import { MyButton, MyIcon, MyPopover, MyResultState, MyTag, MyTooltip, confirmDialog, toast } from '@/components/MyUI'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
@@ -943,6 +944,56 @@ async function loadFullHistory(): Promise<void> {
   await props.session.loadFullHistory().catch(() => undefined)
 }
 
+/* ---------- 搜索里点「历史提问」进来的定位 ----------
+ * 意图按 tabId 暂存（`pending-jump.ts`）：--resume 会 fork 新会话 id，路由 query
+ * 带不住定位参数。这里等历史加载完再找那条消息。
+ *
+ * 两个键：时刻 + 正文前段。实测 fork 后 27 条可比对的提问里 6 条时间戳被改写
+ * （22%），只按时刻会漏。正文用索引侧的文本做子串匹配：Rust 已剥掉模式指令与
+ * 附件标签、折叠空白，剥掉的只是前缀，所以它在原始正文里必然作为子串存在。
+ */
+let jumpingFor: number | null = null
+
+function findPromptMessage(jump: { timestamp: number; text: string }) {
+  const users = messages.value.filter((message) => message.role === 'user')
+  const byTime = users.find((message) => message.timestamp === jump.timestamp)
+  if (byTime) return byTime
+  const needle = jump.text.slice(0, 40)
+  if (!needle) return undefined
+  return users.find((message) => message.text.replace(/\s+/g, ' ').includes(needle))
+}
+
+/** 定位尝试：命中即跳；不在内存且历史被截断时全量加载后重试一次 */
+async function locatePendingPrompt(): Promise<void> {
+  const jump = pendingJumpOf(props.session.tabId)
+  if (!jump || historyBusy.value || jumpingFor === jump.timestamp) return
+  const hit = findPromptMessage(jump)
+  if (!hit) {
+    // 已被 trimOldestTurns 折叠：全量加载后再找一次（失败静默，会话已打开）
+    if (historyTruncated.value) {
+      jumpingFor = jump.timestamp
+      await loadFullHistory()
+      jumpingFor = null
+      const retry = findPromptMessage(jump)
+      takePendingJump(props.session.tabId)
+      if (retry) jumpToMessage(retry.id)
+      return
+    }
+    // 历史已完整加载却找不到（fork 改写了两者，或会话家族折叠到了另一份文件）：
+    // 意图作废，否则后续每来一条新消息都会重试一次定位
+    if (messages.value.length > 0) takePendingJump(props.session.tabId)
+    return
+  }
+  takePendingJump(props.session.tabId)
+  jumpToMessage(hit.id)
+}
+
+watch(
+  () => [pendingJumpOf(props.session.tabId)?.timestamp, messages.value.length, historyBusy.value] as const,
+  () => void locatePendingPrompt(),
+  { immediate: true },
+)
+
 /* ---------- 导出完整会话 HTML ----------
  * 全量阅读场景外包给浏览器：omp 的 export_html 生成自包含 HTML（含工具渲染器），
  * 落盘在会话文件旁边，导出后直接用系统默认程序打开。 */
@@ -1326,7 +1377,10 @@ watch(
         </template>
       </div>
       <div class="info-row">
-        <span class="info-label">{{ t('omp.sessionInfoPersona') }}</span>
+        <!-- 人格在启动时注入、会话内不可改：删掉输入栏切换入口后，这里要说明原因 -->
+        <MyTooltip :content="t('omp.sessionInfoPersonaTip')" placement="top">
+          <span class="info-label">{{ t('omp.sessionInfoPersona') }}</span>
+        </MyTooltip>
         <span class="info-value">{{ sessionPersona || t('omp.sessionPersonaNone') }}</span>
       </div>
       <div class="info-row">

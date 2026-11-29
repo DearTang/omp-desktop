@@ -350,10 +350,10 @@ watch(
         <span class="footer-note">
           {{ canRestart ? t('omp.sessionMemoryRestartHint') : t('omp.sessionMemoryDraftHint') }}
         </span>
-        <MyButton v-if="canRestart" variant="secondary" size="small" :disabled="!sessionId" @click="restart">
+        <MyButton v-if="canRestart" variant="secondary" :disabled="!sessionId" @click="restart">
           {{ t('omp.sessionMemoryRestart') }}
         </MyButton>
-        <MyButton variant="primary" size="small" @click="close">{{ t('common.close') }}</MyButton>
+        <MyButton variant="primary" @click="close">{{ t('common.close') }}</MyButton>
       </div>
     </template>
   </MyDialog>

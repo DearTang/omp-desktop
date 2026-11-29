@@ -151,7 +151,7 @@ function close(): void {
     </template>
 
     <template #footer>
-      <MyButton variant="secondary" size="small" @click="close">{{ t('omp.aboutClose') }}</MyButton>
+      <MyButton variant="secondary" @click="close">{{ t('omp.aboutClose') }}</MyButton>
     </template>
   </MyDialog>
 </template>

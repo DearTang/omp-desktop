@@ -171,7 +171,7 @@ async function run(apply: boolean): Promise<void> {
       </p>
 
       <template #footer>
-        <MyButton variant="secondary" size="small" @click="mode = null">{{ t('common.close') }}</MyButton>
+        <MyButton variant="secondary" @click="mode = null">{{ t('common.close') }}</MyButton>
       </template>
     </MyDialog>
   </div>

@@ -1,9 +1,17 @@
-import { describe, expect, it, vi } from 'vitest'
+/**
+ * MyUI 弹层契约（应用侧）：MyDialog / MyDrawer 是库自绘件，本文件只锁
+ * 「应用实际依赖的行为」——默认 footer 词条、cancel 只发一次、manualClose
+ * 不吞后续关闭、可关闭路径、插槽覆盖与抽屉标题。
+ *
+ * v1.48.10 起不再有 overlay 包装层（toast / notify / confirmDialog /
+ * confirmDialogAction 直接从库转出），原来的 EP DOM 断言随之删除——
+ * 那些行为由库自己的 tests/overlay-components.test.ts 与 tests/v139-toast.test.ts
+ * 覆盖，应用侧再测一遍只是复述库的实现。
+ */
+import { describe, expect, it } from 'vitest'
 import { h } from 'vue'
-import { mount, flushPromises } from '@vue/test-utils'
-import ElementPlus from 'element-plus'
-import { MyDialog, MyDrawer, setOverlayLabels, setupMyUII18n } from 'myui'
-import { confirmDialog, notify, toast } from '@/components/MyUI/overlay'
+import { mount } from '@vue/test-utils'
+import { MyDialog, MyDrawer, setupMyUII18n } from 'myui'
 import { i18n } from '@/languages'
 
 setupMyUII18n(i18n)
@@ -16,115 +24,20 @@ function mountOverlay(
   return mount(component, {
     props: props as never,
     slots: slots as never,
-    global: { plugins: [i18n, ElementPlus] },
+    global: { plugins: [i18n] },
     attachTo: document.body,
   })
 }
 
 /**
  * flushPromises 只冲刷微任务；弹层挂载/事件绑定还需真实时间片。
- * 注意：不要在用例间清空 document.body——那会破坏 happy-dom 下续挂载弹层的插槽/事件绑定；
- * 函数式 API 用例也放在组件用例之前（抽屉关闭过渡未完成即 unmount 会污染后续 MessageBox）。
+ * 注意：不要在用例间清空 document.body——那会破坏 happy-dom 下续挂载弹层的插槽/事件绑定。
  */
 async function settle(ms = 100) {
-  await flushPromises()
   await new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-describe('overlay 函数式 API', () => {
-  it('confirmDialog 确认返回 true、取消返回 false', async () => {
-    const confirmed = confirmDialog({ message: '确认删除该任务？' })
-    await settle()
-    const box = document.body.querySelector('.myui-messagebox')
-    expect(box).toBeTruthy()
-    ;[...box!.querySelectorAll<HTMLButtonElement>('.el-message-box__btns button')].at(-1)!.click()
-    await expect(confirmed).resolves.toBe(true)
-
-    const cancelled = confirmDialog({ message: '再次确认？' })
-    await settle()
-    document.body.querySelector<HTMLButtonElement>('.myui-messagebox .el-message-box__btns button')!.click()
-    await expect(cancelled).resolves.toBe(false)
-  })
-
-  it('setOverlayLabels 提供按钮默认文案，options 仍可逐次覆盖', async () => {
-    setOverlayLabels(() => ({ confirm: '确认', cancel: '退出' }))
-    const confirmed = confirmDialog({ message: '归档会话？' })
-    await settle()
-    const buttons = [...document.body.querySelectorAll<HTMLButtonElement>('.myui-messagebox .el-message-box__btns button')]
-    expect(buttons.map((button) => button.textContent?.trim())).toEqual(['退出', '确认'])
-    buttons[1]!.click()
-    await expect(confirmed).resolves.toBe(true)
-
-    // 单次覆盖优先于注入的默认值
-    const overridden = confirmDialog({ message: '覆盖文案？', confirmButtonText: '删除', cancelButtonText: '退出' })
-    await settle()
-    const overriddenButtons = [
-      ...document.body.querySelectorAll<HTMLButtonElement>('.myui-messagebox .el-message-box__btns button'),
-    ]
-    expect(overriddenButtons.map((button) => button.textContent?.trim())).toEqual(['退出', '删除'])
-    overriddenButtons[1]!.click()
-    await expect(overridden).resolves.toBe(true)
-
-    setOverlayLabels(null)
-  })
-
-  it('toast 携带 myui-message 观感 class 渲染', async () => {
-    const handler = toast('已开始下载', { type: 'success' })
-    await settle()
-    expect(document.body.querySelector('.myui-message.el-message--success')).toBeTruthy()
-    handler.close()
-    await settle()
-  })
-
-  it('error 类 toast 默认带关闭按钮且点击即隐藏，其余类型默认不带', async () => {
-    const errorToast = toast('模型请求失败', { type: 'error', duration: 0 })
-    await settle()
-    const errorEl = document.body.querySelector<HTMLElement>('.myui-message.el-message--error')
-    expect(errorEl).toBeTruthy()
-    // EP：showClose 时挂 is-closable 并渲染关闭钮
-    expect(errorEl!.classList.contains('is-closable')).toBe(true)
-    errorEl!.querySelector<HTMLElement>('.el-message__closeBtn')!.click()
-    await settle()
-    expect(errorEl!.style.display).toBe('none')
-    errorToast.close()
-    await settle()
-
-    const infoToast = toast('已复制', { type: 'info', duration: 0 })
-    await settle()
-    const infoEl = document.body.querySelector<HTMLElement>('.myui-message.el-message--info')
-    expect(infoEl).toBeTruthy()
-    expect(infoEl!.classList.contains('is-closable')).toBe(false)
-    infoToast.close()
-    await settle()
-  })
-
-  it('notify 携带 myui-notification 观感 class 渲染', async () => {
-    const handler = notify({ title: '下载完成', message: 'setup.exe' })
-    await settle()
-    expect(document.body.querySelector('.myui-notification.el-notification')).toBeTruthy()
-    handler.close()
-    await settle()
-  })
-
-  it('notify 未显式给 duration 时 5s 自动关闭', async () => {
-    vi.useFakeTimers()
-    try {
-      const handler = notify({ title: '默认时长', message: '5 秒后自动关闭' })
-      await vi.advanceTimersByTimeAsync(100)
-      const el = document.body.querySelector<HTMLElement>('.myui-notification.el-notification')
-      expect(el).toBeTruthy()
-      expect(el!.style.display).not.toBe('none')
-      await vi.advanceTimersByTimeAsync(5000)
-      await vi.advanceTimersByTimeAsync(1000)
-      expect(el!.style.display).toBe('none')
-      handler.close()
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-})
-
-describe('MyDialog / MyDrawer（myui v1.14/v1.15 起自绘，容器类名 my-dialog__* / my-drawer__*）', () => {
+describe('MyDialog / MyDrawer（myui 自绘，容器类名 my-dialog__* / my-drawer__*）', () => {
   it('MyDialog 默认 footer 使用 myui.overlay 词条，确认正确发事件且不误发 cancel', async () => {
     const wrapper = mountOverlay(MyDialog, { modelValue: true, title: '删除任务', class: 'case-default-footer' })
     await settle()

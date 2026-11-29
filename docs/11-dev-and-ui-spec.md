@@ -78,7 +78,13 @@ import { MyButton, MyDialog, confirmDialog, toast } from '@/components/MyUI'
 - **长内容滚动**：`body-scroll`（内容区自身滚动），不要给 `.el-dialog__body`
   写高度——那是 EP 内部类名，换版即失效。
 - **footer**：默认 footer（取消/确认）够用时不要自定义 `#footer`；
-  需要自定义时用 `#footer` 插槽 + `MyButton variant="secondary"`（参考 `AboutDialog`）。
+  需要自定义时用 `#footer` 插槽 + `MyButton`（参考 `AboutDialog`）。
+  - 尺寸统一库默认档，**不写 `size="small"`**：自定义 footer 与默认 footer
+    的按钮同高（32px），否则同是弹窗、底部按钮两种高度。
+  - 间距由全局规则统一（`myui-compat.scss` 的 `.my-dialog__footer`：8px 右对齐，
+    窄屏 12px + 等宽铺满 48px），组件里不要手写间距或包一层 flex 容器。
+  - 主操作 `variant="primary"`，其余 `variant="secondary"`；不要留空落到默认值。
+  - 存量 `el-dialog` 未迁移时，相邻按钮间距已在 `element-theme.scss` 调平为 8px。
 
 ### 1.4 弹窗内部通用类（已下沉全局，直接用）
 

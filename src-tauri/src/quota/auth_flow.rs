@@ -234,12 +234,19 @@ async fn login(
     let url = format!("{root}{}", flow.login_endpoint.trim());
 
     let mut body = flow.login_body.clone();
+    // 模板形如 `"password": "{{password}}"`：占位符在双引号内，替换值必须先
+    // JSON 转义——密码含引号/反斜杠时直拼会产出非法 JSON，含 `",` 时还能往
+    // 请求体注入额外字段（预设见 auth_presets.rs，三个都按引号内嵌编写）
+    let json_inner = |value: &str| -> String {
+        let quoted = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string());
+        quoted[1..quoted.len() - 1].to_string()
+    };
     let mut password_field = "password".to_string();
     match flow.password_encoding {
         PasswordEncoding::Plain => {
             body = body
-                .replace("{{username}}", username)
-                .replace("{{password}}", password);
+                .replace("{{username}}", &json_inner(username))
+                .replace("{{password}}", &json_inner(password));
         }
         PasswordEncoding::RsaOaepSha256 => {
             let key_url = format!("{root}{}", flow.key_endpoint.trim());
@@ -262,10 +269,10 @@ async fn login(
             // 站点要的字段名由 login_body 模板决定（这个分支用
             // `password_encrypted` + `encryption_key_id`）；占位符名是引擎内部的
             body = body
-                .replace("{{username}}", username)
-                .replace("{{password}}", password)
-                .replace("{{passwordEncrypted}}", &encrypted)
-                .replace("{{encryptionKeyId}}", &kid);
+                .replace("{{username}}", &json_inner(username))
+                .replace("{{password}}", &json_inner(password))
+                .replace("{{passwordEncrypted}}", &json_inner(&encrypted))
+                .replace("{{encryptionKeyId}}", &json_inner(&kid));
             password_field = "password_encrypted".to_string();
         }
     }

@@ -11,7 +11,8 @@ const label = computed(() => (isFullscreen.value ? t('nav.fullscreenExit') : t('
 
 function toggle() {
   if (!screenfull.isEnabled) return
-  screenfull.toggle()
+  // 全屏可能被浏览器策略拒绝（非用户手势 / 权限受限）：吞掉 rejection，避免未处理拒绝
+  void screenfull.toggle().catch(() => undefined)
 }
 
 function onChange() {

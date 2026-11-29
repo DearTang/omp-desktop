@@ -12,7 +12,7 @@
  */
 import { computed } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyIcon } from '@/components/MyUI'
+import { MyIcon, confirmDialog } from '@/components/MyUI'
 import AgentDetailPanel from './AgentDetailPanel.vue'
 import TerminalRunPanel from './TerminalRunPanel.vue'
 import FileTreePanel from './FileTreePanel.vue'
@@ -139,11 +139,55 @@ function tabCount(key: Exclude<SideTab, ''>): number {
 }
 
 function selectTab(tab: Exclude<SideTab, ''>): void {
-  sessionUi.value.sideTab = sessionUi.value.sideTab === tab ? '' : tab
+  const next = sessionUi.value.sideTab === tab ? '' : tab
+  if (sessionUi.value.sideTab === 'files' && next !== 'files' && sessionUi.value.fileDraftDirty) {
+    void confirmDialog({
+      title: t('omp.fileViewUnsavedTitle'),
+      message: t('omp.fileViewUnsavedMessage'),
+      confirmButtonText: t('omp.fileViewDiscard'),
+      cancelButtonText: t('common.cancel'),
+      type: 'warning',
+    }).then((confirmed) => {
+      if (!confirmed) return
+      sessionUi.value.fileDraftDirty = false
+      sessionUi.value.sideTab = next
+    })
+    return
+  }
+  sessionUi.value.sideTab = next
 }
 
 function closeTab(): void {
+  if (sessionUi.value.fileDraftDirty) {
+    void confirmDialog({
+      title: t('omp.fileViewUnsavedTitle'),
+      message: t('omp.fileViewUnsavedMessage'),
+      confirmButtonText: t('omp.fileViewDiscard'),
+      cancelButtonText: t('common.cancel'),
+      type: 'warning',
+    }).then((confirmed) => {
+      if (!confirmed) return
+      sessionUi.value.fileDraftDirty = false
+      sessionUi.value.sideTab = ''
+    })
+    return
+  }
   sessionUi.value.sideTab = ''
+}
+
+/** 关闭文件预览（预览组件自己的返回 / 关闭按钮）：草稿确认已在组件内做过 */
+function closeFilePreview(): void {
+  sessionUi.value.focusedFilePath = ''
+  sessionUi.value.focusedFileLine = 0
+  sessionUi.value.focusedFileEndLine = 0
+  sessionUi.value.fileDraftDirty = false
+}
+
+/** 从文件树打开文件：树没有行号概念，清掉上一次正文双击留下的定位行 */
+function openFileFromTree(path: string): void {
+  sessionUi.value.focusedFilePath = path
+  sessionUi.value.focusedFileLine = 0
+  sessionUi.value.focusedFileEndLine = 0
 }
 
 /**
@@ -294,14 +338,17 @@ function focusRun(id: string): void {
           v-if="props.workspace && !sessionUi.focusedFilePath"
           class="side-files-tree"
           :cwd="props.workspace"
-          @open-file="sessionUi.focusedFilePath = $event"
+          @open-file="openFileFromTree"
         />
         <FileViewPane
           v-else-if="props.workspace"
           class="side-files-view"
           :cwd="props.workspace"
           :path="sessionUi.focusedFilePath"
-          @close="sessionUi.focusedFilePath = ''"
+          :target-line="sessionUi.focusedFileLine"
+          :target-end-line="sessionUi.focusedFileEndLine"
+          @dirty-change="sessionUi.fileDraftDirty = $event"
+          @close="closeFilePreview"
         />
         <p v-else class="side-empty">{{ t('omp.fileTreeNeedWorkspace') }}</p>
       </div>

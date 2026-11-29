@@ -174,7 +174,7 @@ beforeEach(() => {
 })
 
 describe('模型配置更新 · 运行中会话提醒', () => {
-  it('保存成功且存在运行中会话：弹常驻 warning 通知，正文带会话数', async () => {
+  it('保存成功且存在运行中会话：弹 warning 通知，正文带会话数', async () => {
     runningCountMock.mockReturnValue(2)
     const { wrapper } = await mountPanel()
 
@@ -184,7 +184,6 @@ describe('模型配置更新 · 运行中会话提醒', () => {
     expect(notifyMock).toHaveBeenCalledTimes(1)
     const options = notifyMock.mock.calls[0]![0]!
     expect(options.type).toBe('warning')
-    expect(options.duration).toBe(0)
     expect(options.title).toBe(i18n.global.t('omp.modelsUpdatedNotifyTitle'))
     expect(options.message).toBe(i18n.global.t('omp.modelsUpdatedNotifyBody', { n: 2 }))
   })

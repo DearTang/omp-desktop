@@ -76,9 +76,9 @@ describe('UiRequestDialog form 分支', () => {
     const titles = [...document.querySelectorAll('.form-section-title')].map((node) => node.textContent ?? '')
     expect(titles).toContain('落地语义')
     const labels = [...document.querySelectorAll('.form-field-label')].map((node) => node.textContent ?? '')
-    // radio 组的展示名取组内第一个选项的 label 文字（「worktree 隔离」），
-    // 无 label 的裸控件才退回 name（note / limit）
-    expect(labels).toContain('worktree 隔离')
+    // radio 组的展示名与组内第一个选项重复（组名在 fieldset legend 里），
+    // 字段头不再重复渲染；无 label 的裸控件才用 name 当字段名（note / limit）
+    expect(labels).not.toContain('worktree 隔离')
     expect(labels).toContain('note')
     expect(labels).toContain('limit')
 
@@ -177,6 +177,147 @@ describe('UiRequestDialog form 分支', () => {
     document.querySelector<HTMLButtonElement>('.ui-request-card')?.click()
     await flushPromises()
     expect(await submit()).toEqual({ agree: 'yes' })
+    wrapper.unmount()
+  })
+
+  /**
+   * 方向键：omp 19.1+ 的 form 把选项渲染成 role=radio / checkbox 的 button，
+   * 浏览器不给这类按钮方向键语义，此前 ↑↓ 完全没反应（2026-11-28 用户报）。
+   */
+  it('方向键在单选组内切换并选中，多选组只搬焦点不勾选', async () => {
+    const { respondUi, state } = sessionWithForm(FORM_HTML)
+    const wrapper = mountDialog({ state, respondUi })
+    await flushPromises()
+
+    const groups = [...document.querySelectorAll<HTMLElement>('.ui-request-options--cards')]
+    const radios = [...groups[0]!.querySelectorAll<HTMLButtonElement>('.ui-request-card')]
+    const checks = [...groups[1]!.querySelectorAll<HTMLButtonElement>('.ui-request-card')]
+    const active = (nodes: HTMLButtonElement[]) => nodes.map((node) => node.classList.contains('is-active'))
+
+    // 初值来自 HTML checked：worktree 预选、tags 勾了 a
+    expect(active(radios)).toEqual([true, false])
+    expect(active(checks)).toEqual([true, false])
+
+    // 单选组：↓ 移动即选中
+    radios[0]!.focus()
+    radios[0]!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+    await flushPromises()
+    expect(document.activeElement).toBe(radios[1])
+    expect(active(radios)).toEqual([false, true])
+
+    // 多选组：↓ 只搬焦点，已勾项不被顺手改掉
+    checks[0]!.focus()
+    checks[0]!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+    await flushPromises()
+    expect(document.activeElement).toBe(checks[1])
+    expect(active(checks)).toEqual([true, false])
+
+    wrapper.unmount()
+  })
+
+  it('焦点不在选项上时，↓ 从已选中项起步（FORM_HTML 的已选项恰在第 0 位）', async () => {
+    const { respondUi, state } = sessionWithForm(FORM_HTML)
+    const wrapper = mountDialog({ state, respondUi })
+    await flushPromises()
+
+    const radios = [...document.querySelectorAll<HTMLButtonElement>(
+      '.ui-request-options--cards .ui-request-card',
+    )].slice(0, 2)
+
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+    await flushPromises()
+
+    expect(document.activeElement).toBe(radios[0])
+    expect(radios.map((node) => node.classList.contains('is-active'))).toEqual([true, false])
+    wrapper.unmount()
+  })
+
+  it('单选组的已选项不在第一项时，↓ 直接落到它（不是第一项）', async () => {
+    const { respondUi, state } = sessionWithForm(
+      '<form>'
+      + '<label><input type="radio" name="env" value="dev"> dev</label>'
+      + '<label><input type="radio" name="env" value="prod" checked> prod</label>'
+      + '</form>',
+    )
+    const wrapper = mountDialog({ state, respondUi })
+    await flushPromises()
+
+    const radios = [...document.querySelectorAll<HTMLButtonElement>('.ui-request-card')]
+
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+    await flushPromises()
+
+    expect(document.activeElement, '落点是预选的 prod').toBe(radios[1])
+    expect(radios.map((node) => node.classList.contains('is-active'))).toEqual([false, true])
+    wrapper.unmount()
+  })
+
+  it('多选组的 ↓ 落到第一个已勾项，且不顺手改勾选', async () => {
+    const { respondUi, state } = sessionWithForm(
+      '<form>'
+      + '<label><input type="checkbox" name="tags" value="a"> A</label>'
+      + '<label><input type="checkbox" name="tags" value="b" checked> B</label>'
+      + '<label><input type="checkbox" name="tags" value="c" checked> C</label>'
+      + '</form>',
+    )
+    const wrapper = mountDialog({ state, respondUi })
+    await flushPromises()
+
+    const checks = [...document.querySelectorAll<HTMLButtonElement>('.ui-request-card')]
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+    await flushPromises()
+
+    expect(document.activeElement, '落点是第一个已勾项 B').toBe(checks[1])
+    expect(checks.map((node) => node.getAttribute('aria-checked'))).toEqual(['false', 'true', 'true'])
+    wrapper.unmount()
+  })
+
+  /** Enter = 交卷：原生回车只点选卡片、不提交表单（2026-11-28 用户报） */
+  it('焦点不在选项上时 Enter 直接提交，带上预选值', async () => {
+    const { respondUi, state } = sessionWithForm(FORM_HTML)
+    const wrapper = mountDialog({ state, respondUi })
+    await flushPromises()
+
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    await flushPromises()
+
+    expect(respondUi).toHaveBeenCalledTimes(1)
+    const [, fields] = respondUi.mock.calls[0] as [string, { data: Record<string, unknown> }]
+    expect(fields.data).toMatchObject({ branchOnOpen: 'worktree', tags: ['a'] })
+    wrapper.unmount()
+  })
+
+  it('单选卡片上 Enter = 选中焦点项并提交', async () => {
+    const { respondUi, state } = sessionWithForm(FORM_HTML)
+    const wrapper = mountDialog({ state, respondUi })
+    await flushPromises()
+
+    const radios = [...document.querySelectorAll<HTMLButtonElement>(
+      '.ui-request-options--cards .ui-request-card',
+    )].slice(0, 2)
+    radios[1]!.focus()
+    radios[1]!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    await flushPromises()
+
+    expect(respondUi).toHaveBeenCalledTimes(1)
+    const [, fields] = respondUi.mock.calls[0] as [string, { data: Record<string, unknown> }]
+    expect(fields.data.branchOnOpen, '提交的是焦点项').toBe('checkout')
+    wrapper.unmount()
+  })
+
+  it('多选卡片上 Enter 不提交（保留原生切换勾选）', async () => {
+    const { respondUi, state } = sessionWithForm(FORM_HTML)
+    const wrapper = mountDialog({ state, respondUi })
+    await flushPromises()
+
+    const checks = [...document.querySelectorAll<HTMLButtonElement>(
+      '.ui-request-options--cards .ui-request-card',
+    )].slice(2, 4)
+    checks[1]!.focus()
+    checks[1]!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    await flushPromises()
+
+    expect(respondUi, '多选 Enter 是勾选动作，不是交卷').not.toHaveBeenCalled()
     wrapper.unmount()
   })
 })

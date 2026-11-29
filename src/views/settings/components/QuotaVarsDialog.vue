@@ -270,7 +270,7 @@ function originLabel(origin: string): string {
         <template #prefix><MyIcon name="Refresh" /></template>
         {{ t('omp.quotaVarsRefresh') }}
       </MyButton>
-      <MyButton @click="emit('update:modelValue', false)">{{ t('omp.quotaVarsClose') }}</MyButton>
+      <MyButton variant="secondary" @click="emit('update:modelValue', false)">{{ t('omp.quotaVarsClose') }}</MyButton>
     </template>
   </MyDialog>
 </template>

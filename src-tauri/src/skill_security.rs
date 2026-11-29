@@ -1959,11 +1959,12 @@ fn merge_rule_layer(
                 .find(|existing| existing.file == finding.file && existing.line == finding.line);
             match duplicate {
                 Some(existing) => {
-                    // 规则层 finding 必须压过模型同位置的弱 finding；同级时保留
-                    // 确定性来源，避免模型把 high 伪装成 low。
+                    // 只允许升级：规则层 finding 能替换模型同位置的**更低**严重级，
+                    // 不能把模型判的 high/medium 降成规则层的 medium——隔离判定按
+                    // 最高严重级走，降级会让本该隔离的技能只报 warn。同级保留原 finding。
                     let existing_rank = severity_rank(&existing.severity);
                     let finding_rank = severity_rank(&finding.severity);
-                    if finding.deterministic && (!existing.deterministic || finding_rank > existing_rank) {
+                    if finding.deterministic && finding_rank > existing_rank {
                         *existing = finding;
                     }
                 }
@@ -2968,6 +2969,9 @@ pub async fn skill_repair_run(
              正常指令、参数、示例一律保留，只移除外发/隐蔽执行/注入类风险内容。\
              4) 完成后在最终回复里逐文件列出改动点；只输出这份改动清单，不要输出 JSON 或代码围栏。"
         );
+        // `cmd /C omp "<prompt>"` 只把带引号多行参数的第一行交给子进程
+        // （npm_i18n.rs 有同一实测），修复说明必须在单行里给全
+        let prompt = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
         let output = run_repair_session(&dir, &prompt, model.as_deref())?;
         let changed_files = diff_trees(&content, &dir);
         Ok(RepairRunResult {

@@ -14,7 +14,11 @@ const mocks = vi.hoisted(() => ({
   getSavedWorkflow: vi.fn(),
   saveWorkflow: vi.fn(),
   deleteWorkflow: vi.fn(),
-  startWorkflow: vi.fn(),
+  writeWorkflowPendingScript: vi.fn(),
+  sendAgentInput: vi.fn(),
+  // 脚本运行列表与产物导出：测试里不能走真实命令桥（会 reject，整个 refresh 中断）
+  listWorkflowScriptRuns: vi.fn(),
+  exportWorkflowScriptArtifacts: vi.fn(),
   stopWorkflow: vi.fn(),
   resumeWorkflow: vi.fn(),
   openInApp: vi.fn(),
@@ -93,6 +97,10 @@ beforeEach(() => {
   mocks.listSavedWorkflows.mockResolvedValue([saved])
   mocks.listWorkflowRuns.mockResolvedValue([run])
   mocks.getWorkflowRun.mockResolvedValue(run)
+  mocks.listWorkflowScriptRuns.mockResolvedValue([])
+  mocks.exportWorkflowScriptArtifacts.mockResolvedValue([])
+  mocks.writeWorkflowPendingScript.mockResolvedValue('F:/demo/.omp/workflows/pending/wf-review.mjs')
+  mocks.sendAgentInput.mockResolvedValue(undefined)
 })
 
 function deferred<T>() {
@@ -151,10 +159,9 @@ describe('WorkflowPanel', () => {
     }
     mocks.listSavedWorkflows.mockResolvedValue([optional])
     mocks.listWorkflowRuns.mockResolvedValue([])
-    mocks.startWorkflow.mockResolvedValue('run-optional')
     mocks.getWorkflowRun.mockResolvedValue(run)
     const wrapper = mount(WorkflowPanel, {
-      props: { modelValue: true, workspace: 'F:/demo' },
+      props: { modelValue: true, workspace: 'F:/demo', sessionTabId: 'tab-1' },
       global: { plugins: [i18n, ElementPlus] },
       attachTo: document.body,
     })
@@ -171,11 +178,11 @@ describe('WorkflowPanel', () => {
     confirm?.click()
     await flushPromises()
 
-    expect(mocks.startWorkflow).toHaveBeenCalledWith(
-      'F:/demo',
-      'review',
-      { enabled: false },
-      expect.objectContaining({ excludedTools: [], appendSystemPrompt: expect.any(String) }),
+    // 运行入口已换成脚本引擎：DAG 编译成脚本后经当前会话下发。
+    // 留空的数字/对象参数不出现（不转成 0 / null / 非法 JSON）；布尔取默认 false
+    expect(mocks.sendAgentInput).toHaveBeenCalledWith(
+      'tab-1',
+      '/workflows exec F:/demo/.omp/workflows/pending/wf-review.mjs {"enabled":false}',
     )
   })
 
@@ -190,7 +197,7 @@ describe('WorkflowPanel', () => {
     mocks.listSavedWorkflows.mockResolvedValue([optionalBoolean])
     mocks.listWorkflowRuns.mockResolvedValue([])
     const wrapper = mount(WorkflowPanel, {
-      props: { modelValue: true, workspace: 'F:/demo' },
+      props: { modelValue: true, workspace: 'F:/demo', sessionTabId: 'tab-1' },
       global: { plugins: [i18n, ElementPlus] },
       attachTo: document.body,
     })
@@ -213,7 +220,7 @@ describe('WorkflowPanel', () => {
       ?.click()
     await flushPromises()
 
-    expect(mocks.startWorkflow).not.toHaveBeenCalled()
+    expect(mocks.sendAgentInput).not.toHaveBeenCalled()
   })
 
   it('点击编辑打开编辑器并带上已保存的步骤', async () => {

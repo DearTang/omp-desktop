@@ -90,12 +90,13 @@ static CREDENTIAL_BULK_RES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     .collect()
 });
 
-/// 是否在整体展开环境变量：`os.environ` 后不能紧跟 `[` 或 `.`
+/// 是否在整体展开环境变量：`os.environ` 后不能紧跟 `[` 或 `.`；
+/// `getenv` 带括号是读单个变量的函数调用，不算整体展开。
 fn is_bulk_env_read(text: &str) -> bool {
     CREDENTIAL_BULK_RES.iter().any(|re| {
         re.find_iter(text).any(|m| {
             let after = &text[m.end()..];
-            !after.starts_with('[') && !after.starts_with('.')
+            !after.starts_with('[') && !after.starts_with('.') && !after.starts_with('(')
         })
     })
 }

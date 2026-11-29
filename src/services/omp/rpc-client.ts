@@ -27,6 +27,7 @@ import {
   parseSessionTree,
   responseOutcome,
   setTranscriptNoticeHandler,
+  setSessionFileObserver,
   str,
   stringsOf,
   subagentTranscriptToMessages,
@@ -36,6 +37,7 @@ import type { BtwRecordView, ChatMessage, SessionTreeView, TodoPhaseView, Transc
 import { notifyPetTool } from './pet-bridge'
 import { MESSAGE_UPDATES_MODE, SESSION_EVENT_ALLOWLIST } from './session-events'
 import { stashSessionTodos } from './session-registry'
+import { markOwnedSession } from './desktop-sessions'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { autoAskAnswers, autoFormData, shouldAutoAnswerAsk, type OmpChatMode } from '@/config/ompPrompts'
 import type { OmpApprovalMode } from '@/config/ompSettings'
@@ -44,6 +46,8 @@ import type { OmpApprovalMode } from '@/config/ompSettings'
 // 解析层若直接 import MyUI，会把整个组件库拖进所有间接依赖它的纯逻辑模块
 // （model-catalog 就是其中之一），单测加载时间从 3.7s 涨到 33s 并超时。
 setTranscriptNoticeHandler(({ title, message }) => notify({ title, message, type: 'warning' }))
+// 会话记账同理：解析层只报 sessionFile，写白名单由这一层负责
+setSessionFileObserver(markOwnedSession)
 
 export type StreamBehavior = 'steer' | 'followUp'
 
@@ -69,6 +73,14 @@ export interface OmpSessionStartOptions {
   /** 引擎级工具审批档位（always-ask | write | yolo）：Rust 端写进本会话的 --config overlay
    *  并随进程下发；omp 的配置 watcher 会热重载该文件，运行中切档不需要重启 */
   approvalMode?: string
+  /**
+   * 本会话允许使用的专家团成员（子智能体名白名单）。
+   *
+   * `undefined` = 项目没绑定专家团，不控制。有值时 Rust 端反算成 overlay 的
+   * `task.disabledAgents`（已装全部 `team-` 成员 − 这份名单），只收窄团队型
+   * 子智能体；用户手写与散装导入的角色不受影响。启动时确定，改绑定要重开会话。
+   */
+  expertAgents?: string[]
   /**
    * 本会话允许加载的 MCP 服务器名（白名单，如 `['dbx']`；默认空 = 一个都不加载）。
    *
@@ -622,6 +634,19 @@ export class OmpSession {
     this.started = true
 
     await this.bindChannels()
+    if (this.disposed) {
+      // 启动期间会话被关闭：releaseRuntime 已跑过（它因 disposed 早退，不会清这批新监听），
+      // 这里补撤并中止 spawn——否则会留下无人监听的监听闭包和一个孤儿进程。
+      for (const off of this.unlisteners) {
+        try {
+          off()
+        } catch {
+          // 回滚失败不影响中止
+        }
+      }
+      this.unlisteners = []
+      return
+    }
     this.cwd = options.cwd
 
     this.readyTimer = setTimeout(() => this.failReady('会话引擎迟迟未就绪（进程仍在运行，可再等待或重开会话）'), READY_TIMEOUT_MS)
@@ -639,6 +664,7 @@ export class OmpSession {
         proxy: options.proxy || undefined,
         guardPaths: options.guardPaths?.trim() || undefined,
         approvalMode: options.approvalMode || undefined,
+        expertAgents: options.expertAgents?.length ? options.expertAgents : undefined,
         // 空数组是有效值（全禁），不能折成 undefined：undefined = 不做白名单控制
         mcpAllowed: options.mcpAllowed,
       })
@@ -760,6 +786,18 @@ export class OmpSession {
     if (this.started) return
     this.started = true
     await this.bindChannels()
+    if (this.disposed) {
+      // 同 start：挂载期间被关闭时补撤刚绑定的三个通道，避免监听闭包泄漏
+      for (const off of this.unlisteners) {
+        try {
+          off()
+        } catch {
+          // 回滚失败不影响中止
+        }
+      }
+      this.unlisteners = []
+      return
+    }
     this.cwd = cwd
     this.state.lastFrameAt = Date.now()
     // 进程已在跑：握手早已完成，直接置位（见方法头说明）
@@ -916,11 +954,12 @@ export class OmpSession {
       return
     }
     // 以下补拉/自动应答全是为「本端是会话所有者」准备的：镜像会话（手机/浏览器
-    // 端经命令代理起的会话）一概跳过，由发起端做。两端各挂一份就是双发——
-    // 回合结束各补拉一次 get_state、越界各压一次 compact、ask 各答一次。
-    // 帧归并（applyFrame）不跳过：那才是「桌面实时看到消息」的本体。
-    if (this.mirrored) return
-    this.safeVoid('autoAnswerAsk', () => this.autoAnswerAsk(frame))
+    // 端经命令代理起的会话）跳过这些会下发 RPC 的动作，由发起端做，两端各挂一份
+    // 就是双发——回合结束各补拉一次 get_state、越界各压一次 compact、ask 各答一次。
+    // 但**本地回调不跳过**（onTurnStart / onTurnEnd / 桌宠）：完成提醒与运行记录
+    // 是桌面用户知道手机会话跑完、失败的唯一来源，不存在与手机双发的问题。
+    const mirrored = this.mirrored
+    if (!mirrored) this.safeVoid('autoAnswerAsk', () => this.autoAnswerAsk(frame))
     // 从空闲进入的新回合（排队消息 / 定时触发等未经 prompt() 的问题）同样按新问题处理
     if (frame.type === 'agent_start' && !wasStreaming) {
       // 新回合开始：清掉「用户已打断」标记（回合收尾不该自动重试；用户主动打断不算失败）
@@ -936,7 +975,7 @@ export class OmpSession {
     if (frame.type === 'tool_execution_start' && startedTool) {
       void notifyPetTool(startedTool)
     }
-    this.safeVoid('flushSilentRequests', () => this.flushSilentRequests())
+    if (!mirrored) this.safeVoid('flushSilentRequests', () => this.flushSilentRequests())
     if (frame.type === 'message_end' || frame.type === 'agent_end') this.scheduleStatsRefresh()
     // 回合收尾：把「本轮是否失败」交给自动重试引擎（用户主动打断不算失败）
     if (frame.type === 'agent_end') {
@@ -976,7 +1015,8 @@ export class OmpSession {
 
   /** 每轮结束（含中断）后刷新会话用量；防抖合并连续帧 */
   private scheduleStatsRefresh(): void {
-    if (this.disposed) return
+    // 镜像会话由发起端补拉：本端也拉就是双发（见 onFrame 的 mirrored 说明）
+    if (this.disposed || this.mirrored) return
     if (this.statsTimer !== null) clearTimeout(this.statsTimer)
     this.statsTimer = setTimeout(() => {
       this.statsTimer = null
@@ -986,7 +1026,7 @@ export class OmpSession {
 
   /** 计划任务变化后补拉 get_state（todoPhases） */
   private scheduleStateRefresh(): void {
-    if (this.disposed) return
+    if (this.disposed || this.mirrored) return
     if (this.stateTimer !== null) clearTimeout(this.stateTimer)
     this.stateTimer = setTimeout(() => {
       this.stateTimer = null

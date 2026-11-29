@@ -33,6 +33,8 @@ const sourceOptions = computed(() => {
   const options: Array<{ value: 'all' | SubagentEntry['source']; label: string }> = [{ value: 'all', label: t('omp.capFilterAll') }]
   if (present.has('project')) options.push({ value: 'project', label: t('omp.capSourceProject') })
   if (present.has('user')) options.push({ value: 'user', label: t('omp.capSourceUser') })
+  // 插件（Claude 市场插件带的 agent）：omp 的发现顺序在用户目录之后、内置之前
+  if (present.has('plugin')) options.push({ value: 'plugin', label: t('omp.capSourcePlugin') })
   if (present.has('bundled')) options.push({ value: 'bundled', label: t('omp.capSourceBundled') })
   return options
 })
@@ -56,9 +58,13 @@ const fileBacked = (entry: SubagentEntry) => entry.source === 'user'
  */
 const takenNames = computed(() => entries.value.map((entry) => entry.name))
 
-function sourceLabel(source: SubagentEntry['source']): string {
-  if (source === 'project') return t('omp.capSourceProject')
-  if (source === 'user') return t('omp.capSourceUser')
+function sourceLabel(entry: SubagentEntry): string {
+  if (entry.source === 'project') return t('omp.capSourceProject')
+  if (entry.source === 'user') return t('omp.capSourceUser')
+  // 插件条目带上插件名：装了多个插件时，光「插件」两个字看不出是哪来的
+  if (entry.source === 'plugin') {
+    return entry.pluginName ? `${t('omp.capSourcePlugin')} · ${entry.pluginName}` : t('omp.capSourcePlugin')
+  }
   return t('omp.capSourceBundled')
 }
 
@@ -118,6 +124,10 @@ async function confirmSave() {
       tools: draft.value.tools.split(/[,，]/).map((tool) => tool.trim()).filter(Boolean),
       model: draft.value.model.trim() || undefined,
       systemPrompt: draft.value.systemPrompt,
+      // 编辑既有条目时把 GUI 表达不了的字段原样带回：Rust 侧整份重写文件，
+      // 缺省即抹掉（专家团主理人的 spawns、思考等级都在这里）
+      spawns: editing.value?.spawns,
+      thinkingLevel: editing.value?.thinkingLevel,
     })
     dialogVisible.value = false
     toast(t('omp.subagentSaved'), { type: 'success' })
@@ -210,7 +220,7 @@ async function remove(entry: SubagentEntry) {
           <div class="cap-row-title">
             <span class="cap-name">{{ entry.name }}</span>
             <el-tag size="small" effect="plain" :type="entry.source === 'bundled' ? 'info' : entry.source === 'project' ? 'warning' : 'success'">
-              {{ sourceLabel(entry.source) }}
+              {{ sourceLabel(entry) }}
             </el-tag>
             <span class="cap-meta">{{ toolsLabel(entry) }}</span>
             <span v-if="entry.model" class="cap-meta mono">{{ entry.model }}</span>

@@ -7,7 +7,7 @@ import { useGlobalStore } from '@/stores/modules/global'
 import { openExternalUrl } from '@/utils/external-url'
 import { useLocale } from '@/composables/useLocale'
 import { getMenuI18nKey } from '@/languages/menu'
-import { ArrowRight } from '@element-plus/icons-vue'
+import { MyIcon } from '@/components/MyUI'
 
 const route = useRoute()
 const router = useRouter()
@@ -48,7 +48,7 @@ function onClick(item: Menu.MenuOptions, isLast: boolean) {
         {{ menuTitle(item) }}
       </button>
       <span v-else class="crumb active" aria-current="page">{{ menuTitle(item) }}</span>
-      <el-icon v-if="i < breadcrumbList.length - 1" class="sep"><ArrowRight /></el-icon>
+      <MyIcon v-if="i < breadcrumbList.length - 1" name="ArrowRight" class="sep" />
     </template>
   </nav>
 </template>

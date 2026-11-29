@@ -39,7 +39,7 @@ const style = styleOf(source)
 
 /** 取网络代理那一段 <section>，避免断言被页面其它同构块误命中 */
 function proxySection(): string {
-  const start = template.indexOf("<h3 class=\"block-title\">{{ t('omp.proxyTitle') }}</h3>")
+  const start = template.indexOf("<h2 class=\"block-title\">{{ t('omp.proxyTitle') }}</h2>")
   expect(start, '未找到网络代理区块').toBeGreaterThanOrEqual(0)
   const end = template.indexOf('</section>', start)
   expect(end).toBeGreaterThan(start)

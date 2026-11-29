@@ -152,6 +152,9 @@ const MAX_DIR_ENTRIES: usize = 2000;
 /// webview 的内存与 DOM 节点数打爆。
 const MAX_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
 
+/// 编辑回写的体积上限（与预览同一口径：读到多少才可能改多少）
+const MAX_WRITE_BYTES: usize = MAX_PREVIEW_BYTES as usize;
+
 /// 截断文件的二进制判定补看窗口（文件末尾这么多字节）。
 /// NUL 落在 2 MB 之后时，只嗅前缀会把这个二进制文件当文本渲染。
 const BINARY_TAIL_BYTES: u64 = 256 * 1024;
@@ -180,6 +183,9 @@ pub struct FilePreview {
     pub truncated: bool,
     /// 含 NUL 的二进制文件：没有可读文本，前端据此走空态而不是渲染垃圾
     pub is_binary: bool,
+    /// 原文是合法 UTF-8。非 UTF-8（GBK 等）经 lossy 解出的 U+FFFD 写回去会
+    /// 永久损坏文件，前端据此关闭编辑入口。
+    pub utf8_valid: bool,
 }
 
 /// 相对路径 → 项目内绝对路径。
@@ -349,6 +355,8 @@ fn read_file_impl(cwd: &str, path: String) -> Result<FilePreview, String> {
     } else {
         bytes.contains(&0)
     };
+    // 截断文件的 utf8Valid 没有意义（前端本来就不许编辑）：前缀是全量时才算
+    let utf8_valid = !truncated && std::str::from_utf8(&bytes).is_ok();
     let content = if is_binary {
         String::new()
     } else {
@@ -362,7 +370,31 @@ fn read_file_impl(cwd: &str, path: String) -> Result<FilePreview, String> {
         lines,
         truncated,
         is_binary,
+        utf8_valid,
     })
+}
+
+/// 写回项目内一个**已存在**的文本文件（预览面板的 md 编辑）。
+///
+/// 与读取同一套信任边界：相对路径先挡 `..` / 盘符段，再用 canonicalize 判
+/// 真实落点在项目根内——否则 `write_project_file` 就是任意文件写入的面。
+///
+/// 只写已存在的普通文件（不创建、不改目录）：预览面板的编辑入口只对已打开的
+/// 文件出现，新建文件是 omp 的工作，不是这里的。
+fn write_file_impl(cwd: &str, path: String, content: String) -> Result<(), String> {
+    let root = project_root(cwd)?;
+    let target = resolve_inside(&root, &path)?;
+    let meta = fs::metadata(&target).map_err(|err| format!("读取文件属性失败：{err}"))?;
+    if meta.is_dir() {
+        return Err(format!("这是目录，不是文件：{path}"));
+    }
+    ensure_inside_real_root(&root, &target)?;
+    if content.len() > MAX_WRITE_BYTES {
+        return Err(format!("内容超过 {} MB，拒绝写入", MAX_WRITE_BYTES / 1024 / 1024));
+    }
+    // shortcut: 直接覆盖，不做临时文件 + rename；本机桌面单用户场景够用，
+    // 需要抗断电/并发写时再改原子写。
+    fs::write(&target, content.as_bytes()).map_err(|err| format!("写入文件失败：{err}"))
 }
 
 #[tauri::command]
@@ -377,6 +409,14 @@ pub async fn read_project_file(cwd: String, path: String) -> Result<FilePreview,
     tauri::async_runtime::spawn_blocking(move || read_file_impl(&cwd, path))
         .await
         .map_err(|e| format!("读取项目文件任务异常：{e}"))?
+}
+
+/// 写回项目内文件（预览面板的 md 编辑保存）。
+#[tauri::command]
+pub async fn write_project_file(cwd: String, path: String, content: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || write_file_impl(&cwd, path, content))
+        .await
+        .map_err(|e| format!("写入项目文件任务异常：{e}"))?
 }
 
 #[tauri::command]
@@ -680,6 +720,13 @@ mod tests {
         assert_eq!(text.bytes, 13);
         assert!(!text.is_binary);
         assert!(!text.truncated);
+        assert!(text.utf8_valid, "UTF-8 文本应可编辑");
+
+        // 非 UTF-8 文本（GBK 单字节 0xC4）读出 U+FFFD，但不能当可编辑
+        fs::write(dir.join("gbk.txt"), [0xC4, 0xE3, 0xBA, 0xC3]).expect("写 GBK");
+        let gbk = read_file_impl(dir.to_str().unwrap(), "gbk.txt".to_string()).expect("读 GBK");
+        assert!(!gbk.is_binary, "无 NUL 的 GBK 文本不算二进制");
+        assert!(!gbk.utf8_valid, "非 UTF-8 文本必须标为不可编辑");
 
         let binary = read_file_impl(dir.to_str().unwrap(), "bin.dat".to_string()).expect("读二进制");
         assert!(binary.is_binary);
@@ -691,6 +738,48 @@ mod tests {
         assert!(read_file_impl(dir.to_str().unwrap(), ".".to_string()).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_file_roundtrip_and_boundaries() {
+        let dir = std::env::temp_dir().join(format!("fs_test_write_{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("fs_test_write_out_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(dir.join("docs")).expect("建目录");
+        fs::create_dir_all(&outside).expect("建外部目录");
+        fs::write(dir.join("docs/a.md"), "old").expect("写文件");
+        fs::write(outside.join("secret.txt"), "TOP-SECRET").expect("写外部文件");
+
+        // 正常往返
+        write_file_impl(dir.to_str().unwrap(), "docs/a.md".to_string(), "# new".to_string())
+            .expect("写回");
+        assert_eq!(fs::read_to_string(dir.join("docs/a.md")).unwrap(), "# new");
+
+        // 越界 / 目录 / 缺失文件一律拒绝
+        assert!(write_file_impl(dir.to_str().unwrap(), "../secret.txt".to_string(), "x".to_string()).is_err());
+        assert!(write_file_impl(dir.to_str().unwrap(), "docs".to_string(), "x".to_string()).is_err());
+        assert!(write_file_impl(dir.to_str().unwrap(), "docs/new.md".to_string(), "x".to_string()).is_err());
+        assert!(write_file_impl(dir.to_str().unwrap(), "C:/Windows/system.ini".to_string(), "x".to_string()).is_err());
+        // 超限
+        let big = "x".repeat(MAX_WRITE_BYTES + 1);
+        assert!(write_file_impl(dir.to_str().unwrap(), "docs/a.md".to_string(), big).is_err());
+        // 失败路径不得改动原文
+        assert_eq!(fs::read_to_string(dir.join("docs/a.md")).unwrap(), "# new");
+
+        // 指向项目外的符号链接：写穿链接同样越界
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join("secret.txt"), dir.join("link.txt")).expect("建链接");
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(outside.join("secret.txt"), dir.join("link.txt")).expect("建链接");
+        assert!(
+            write_file_impl(dir.to_str().unwrap(), "link.txt".to_string(), "hacked".to_string()).is_err(),
+            "指向项目外的链接必须拒绝写入"
+        );
+        assert_eq!(fs::read_to_string(outside.join("secret.txt")).unwrap(), "TOP-SECRET");
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
     }
 
     #[test]

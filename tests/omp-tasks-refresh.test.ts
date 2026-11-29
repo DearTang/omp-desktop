@@ -8,6 +8,8 @@ const { listSessionsMock } = vi.hoisted(() => ({
 
 vi.mock('@/api/omp/commands', () => ({
   listSessions: listSessionsMock,
+  // loadTasks 先建会话白名单基线：没有这个 mock 会走真实命令桥并记一条失败日志
+  desktopSessionsState: async () => ({ baselineAt: 0, count: 0 }),
 }))
 
 import { useOmpTasksStore } from '@/stores/modules/omp-tasks'
@@ -86,7 +88,8 @@ describe('会话列表刷新', () => {
     void store.loadTasks(true)
     void store.loadTasks(true)
     expect(store.refreshQueued).toBe(true)
-    expect(listSessionsMock).toHaveBeenCalledTimes(1)
+    // 扫描在建基线之后才发起（loadTasks 里的 await）：等它真正开始再断言只有一次
+    await vi.waitFor(() => expect(listSessionsMock).toHaveBeenCalledTimes(1))
 
     finishFirstScan([oldSession])
     await running

@@ -635,7 +635,13 @@ fn metric_block(spec: &super::MetricSpec, target: &str) -> String {
 
 /// JS 字符串字面量转义：路径里可能有单引号或反斜杠。
 fn js_string(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('\'', "\\'")
+    // 换行/回车必须转义：JS 字符串字面量里出现裸换行会让整段脚本语法错误
+    // （路径候选与标签来自用户配置，可能含换行）
+    value
+        .replace('\\', "\\\\")
+        .replace('\'', "\\'")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 
 #[cfg(test)]

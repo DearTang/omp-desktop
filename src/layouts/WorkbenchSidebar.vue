@@ -61,9 +61,8 @@ import { isLabelColor, labelColorVar, type LabelColor } from '@/services/omp/sid
 import { nextCopyName } from '@/services/omp/session-copy-names'
 import { pushOne, resolveProjectIdentity } from '@/services/omp/session-sync'
 import { isTauriRuntime , canInvokeCommands } from '@/api/omp/bridge'
-// 侧栏收起键沿用旧版 EP 折线箭头：myui v1.48.0 把 EP 标准名字形换成 lucide
-// （Fold 变成上下双折角），与「面板收起」的语义对不上，故这里直接引用 EP 原形状。
-import { Fold as EpFold } from '@element-plus/icons-vue'
+// 侧栏收起键用 myui 的 PanelLeftClose（v1.48.10 补入白名单的 lucide 原生名）：
+// EP 的 Fold 语义是「折叠面板」，lucide 同名字形是上下双折角，与「侧栏收起」对不上。
 import { requestUsageRefresh } from '@/services/omp/usage-refresh'
 import { workflowCenterOpen } from '@/services/omp/workflow-center'
 import { copySession, openInApp, pickFolder } from '@/api/omp/commands'
@@ -81,6 +80,7 @@ import { useOmpPromptsStore } from '@/stores/modules/omp-prompts'
 import { appUpdateAvailable, appUpdateTag } from '@/services/omp/app-update-flag'
 import { remoteEnabled } from '@/services/omp/remote-flag'
 import ProjectTypeBadge from '@/views/workbench/components/ProjectTypeBadge.vue'
+import ExpertTeamPicker from '@/views/workbench/components/ExpertTeamPicker.vue'
 import RecycleBinDialog from '@/views/workbench/components/RecycleBinDialog.vue'
 import SidebarSessionRow from './components/SidebarSessionRow.vue'
 
@@ -105,6 +105,13 @@ const tasksStore = useOmpTasksStore()
 const projectsStore = useOmpProjectsStore()
 
 const { groupedTasks } = storeToRefs(tasksStore)
+
+// 「只显示桌面端开启的会话」切换后立即重扫：来源过滤发生在 setTasks 入库时，
+// 不重扫最长要等 60s 定时器；关掉开关也不会让被隐藏的会话回来。
+watch(
+  () => projectsStore.onlyDesktopSessions,
+  () => void tasksStore.loadTasks(true),
+)
 
 const activeTaskId = computed(() => String(route.query.task ?? ''))
 
@@ -973,7 +980,7 @@ function timeLabel(modified: number): string {
 
 /* ---------- 项目设置对话框 ---------- */
 
-const projectDialog = ref<{ visible: boolean; path: string; name: string; type: string }>({
+const projectDialog = ref<{ visible: boolean; path: string; name: string; type: string; expertAgentNames?: string[] }>({
   visible: false,
   path: '',
   name: '',
@@ -1068,12 +1075,18 @@ const promptsStore = useOmpPromptsStore()
 const { typeLabel } = useBusinessTypeLabel()
 const typeOptions = computed(() => promptsStore.businessTypes.map((type) => ({ value: type, label: typeLabel(type) })))
 
+/** 项目绑定的专家团成员数（>0 时项目名前显示机器人图标） */
+function expertTeamCountOf(path: string): number {
+  return projectsStore.projectExpertAgentsOf(path)?.length ?? 0
+}
+
 function openProjectDialog(path: string) {
   projectDialog.value = {
     visible: true,
     path,
     name: projectsStore.projects[path]?.name ?? '',
     type: projectsStore.projectTypeOf(path),
+    expertAgentNames: projectsStore.projectExpertAgentsOf(path),
   }
   projectDirsDraft.value = [...projectsStore.projectExtraDirsOf(path)]
   projectTagsDraft.value = [...projectsStore.projectTagsOf(path)]
@@ -1110,6 +1123,7 @@ function saveProjectDialog() {
   projectsStore.renameProject(dialog.path, dialog.name)
   projectsStore.setProjectExtraDirs(dialog.path, projectDirsDraft.value)
   projectsStore.setProjectTags(dialog.path, projectTagsDraft.value)
+  projectsStore.setProjectExpertAgents(dialog.path, dialog.expertAgentNames)
   dialog.visible = false
   toast(t('omp.projectSaved'), { type: 'success' })
 }
@@ -1832,7 +1846,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
             :aria-expanded="!globalStore.isCollapse"
             @click="settings.toggleSidebar()"
           >
-            <MyIcon :icon="EpFold" />
+            <MyIcon name="PanelLeftClose" />
           </button>
         </MyTooltip>
       </div>
@@ -1992,6 +2006,15 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                     aria-hidden="true"
                   />
                   <span class="wb-group-name">{{ group.project }}</span>
+                  <!-- 已绑定专家团：项目名前的机器人图标（悬停给出团成员数） -->
+                  <MyIcon
+                    v-if="expertTeamCountOf(group.cwd)"
+                    name="Bot"
+                    class="wb-group-bot"
+                    role="img"
+                    :title="t('omp.projectExpertTeamsBadge', { n: expertTeamCountOf(group.cwd) })"
+                    :aria-label="t('omp.projectExpertTeamsBadge', { n: expertTeamCountOf(group.cwd) })"
+                  />
                   <!-- 置顶标记：与折叠箭头同级的组头图标（会话置顶同款 Top） -->
                   <MyIcon v-if="projectsStore.isProjectPinned(group.cwd)" name="Top" class="wb-group-top" :title="t('omp.taskPin')" />
                 </button>
@@ -2239,6 +2262,14 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                               aria-hidden="true"
                             />
                             <span class="wb-tag-project-name">{{ group.project }}</span>
+                            <MyIcon
+                              v-if="expertTeamCountOf(group.cwd)"
+                              name="Bot"
+                              class="wb-group-bot"
+                              role="img"
+                              :title="t('omp.projectExpertTeamsBadge', { n: expertTeamCountOf(group.cwd) })"
+                              :aria-label="t('omp.projectExpertTeamsBadge', { n: expertTeamCountOf(group.cwd) })"
+                            />
                             <MyIcon
                               v-if="projectsStore.isProjectPinned(group.cwd)"
                               name="Top"
@@ -2593,6 +2624,10 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
           />
           <p v-if="projectNameConflict" class="pd-warn" role="status">{{ projectNameConflict }}</p>
         </div>
+      </div>
+      <div class="pd-field">
+        <span class="pd-label">{{ t('omp.projectExpertTeamsLabel') }}</span>
+        <ExpertTeamPicker v-model="projectDialog.expertAgentNames" :project-path="projectDialog.path" :active="projectDialog.visible" />
       </div>
       <div class="pd-field">
         <span class="pd-label">{{ t('omp.projectMainDirLabel') }}</span>
@@ -3546,6 +3581,13 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
   flex-shrink: 0;
   font-size: var(--font-size-metadata);
   color: var(--accent);
+}
+
+/* 已绑定专家团：项目名前的机器人图标（两处项目头共用同一个类） */
+.wb-group-bot {
+  flex-shrink: 0;
+  font-size: var(--font-size-metadata);
+  color: var(--text-2);
 }
 
 /* 项目行最右：在该项目下新建会话（靠左的读数区已用 margin-left:auto 占住 auto 外边距） */

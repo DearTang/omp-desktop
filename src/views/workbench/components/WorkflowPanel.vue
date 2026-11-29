@@ -8,12 +8,15 @@ import {
   getWorkflowRun,
   listSavedWorkflows,
   listWorkflowRuns,
+  listWorkflowScriptRuns,
+  exportWorkflowScriptArtifacts,
   openInApp,
   resumeWorkflow,
   saveWorkflow,
-  startWorkflow,
+  sendAgentInput,
   stopWorkflow,
   workflowCapabilities,
+  writeWorkflowPendingScript,
 } from '@/api/omp/commands'
 import type {
   WorkflowCapabilities,
@@ -22,16 +25,18 @@ import type {
   WorkflowRunDetail,
   WorkflowRunSummary,
   WorkflowSavedEntry,
+  WorkflowScriptRunSummary,
   WorkflowStepDefinition,
 } from '@/api/omp/types'
 import WorkflowGraphEditor from './WorkflowGraphEditor.vue'
 import { analyzeWorkflowDefinition } from '@/services/omp/workflow-definition'
+import { compileWorkflowToScript } from '@/services/omp/workflow-compile'
 import { outputLanguageAppendPrompt } from '@/config/ompSettings'
 import { composePersonaPrompt } from '@/stores/modules/omp-personas'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
-import { formatDateTime } from '@/utils/format'
+import { formatDateTime, formatTokenCount } from '@/utils/format'
 
-const props = defineProps<{ modelValue: boolean; workspace: string }>()
+const props = defineProps<{ modelValue: boolean; workspace: string; sessionTabId?: string }>()
 const emit = defineEmits<{ 'update:modelValue': [open: boolean] }>()
 const { t } = useLocale()
 const settings = useOmpSettingsStore()
@@ -46,6 +51,14 @@ const capabilities = ref<WorkflowCapabilities | null>(null)
 const selectedSavedId = ref('')
 const selectedRunId = ref('')
 const selectedRun = ref<WorkflowRunDetail | null>(null)
+/** 合并后新建的运行都走脚本引擎，这里只读插件持久化摘要 */
+const scriptRuns = ref<WorkflowScriptRunSummary[]>([])
+const selectedScriptRunId = ref('')
+/** 已成功导出产物的运行：失败会移除，下次刷新重试 */
+const exportedScriptRuns = new Set<string>()
+const selectedScriptRun = computed(
+  () => scriptRuns.value.find((run) => run.runId === selectedScriptRunId.value) ?? null,
+)
 const editorOpen = ref(false)
 const paramsOpen = ref(false)
 const saving = ref(false)
@@ -61,6 +74,7 @@ let generation = 0
 let listenerGeneration = 0
 let unlisten: (() => void) | null = null
 let refreshTimer: ReturnType<typeof setTimeout> | null = null
+let scriptPollTimer: ReturnType<typeof setTimeout> | null = null
 
 const selectedSaved = computed(() => saved.value.find((item) => item.id === selectedSavedId.value) ?? null)
 const selectedAnalysis = computed(() => {
@@ -142,16 +156,19 @@ async function refresh(): Promise<void> {
   if (!props.workspace) {
     saved.value = []
     runs.value = []
+    scriptRuns.value = []
     return
   }
   const current = ++generation
   loading.value = true
   error.value = ''
   try {
-    const [nextCapabilities, nextSaved, nextRuns] = await Promise.all([
+    const [nextCapabilities, nextSaved, nextRuns, nextScriptRuns] = await Promise.all([
       workflowCapabilities(),
       listSavedWorkflows(props.workspace),
       listWorkflowRuns(props.workspace),
+      // 插件未装/旧桌面端时命令不存在：脚本运行列表为空不应拖垮整个面板
+      listWorkflowScriptRuns().catch(() => []),
     ])
     if (current !== generation) return
     if (!nextCapabilities.maxConcurrency || !nextCapabilities.formats.includes('json')) {
@@ -160,6 +177,11 @@ async function refresh(): Promise<void> {
     capabilities.value = nextCapabilities
     saved.value = nextSaved
     runs.value = nextRuns
+    scriptRuns.value = nextScriptRuns
+    scheduleScriptPoll()
+    for (const run of nextScriptRuns) {
+      if (run.status === 'completed') void exportScriptArtifacts(run)
+    }
     if (!selectedSavedId.value && nextSaved.length) selectedSavedId.value = nextSaved[0].id
     if (!selectedRunId.value && nextRuns.length) selectedRunId.value = nextRuns[0].runId
     if (selectedRunId.value) {
@@ -182,10 +204,54 @@ function scheduleRefresh(): void {
   refreshTimer = setTimeout(() => void refresh(), 120)
 }
 
+/**
+ * 脚本运行没有事件推送（旧引擎才走 workflow-event 通道），存在进行中的运行时
+ * 每 2 秒补拉一次摘要；全部结束后自然停止。
+ *
+ * `force` 用于刚发起运行的场景：插件在 slash 命令执行时才写运行记录，首次
+ * refresh 往往还看不到它，无从判断「有没有进行中的运行」。
+ */
+function scheduleScriptPoll(force = false): void {
+  if (scriptPollTimer !== null) return
+  if (!force && !scriptRuns.value.some((run) => run.status === 'running' || run.status === 'pending')) return
+  scriptPollTimer = setTimeout(() => {
+    scriptPollTimer = null
+    void refresh()
+  }, 2000)
+}
+
+/**
+ * 运行完成即把 artifact 落盘（DAG 的产物语义）。脚本沙箱没有文件系统，
+ * 产物内容在返回值里，由宿主写文件；失败不提示，下次刷新重试。
+ */
+async function exportScriptArtifacts(run: WorkflowScriptRunSummary): Promise<void> {
+  if (exportedScriptRuns.has(run.runId)) return
+  exportedScriptRuns.add(run.runId)
+  try {
+    const paths = await exportWorkflowScriptArtifacts(run.runId)
+    if (paths.length > 0) {
+      // 产物落在运行自己的归档目录（不写当前工作区）：路径要让用户找得到
+      const dir = paths[0].replace(/[\\/][^\\/]+$/, '')
+      toast(t('omp.workflowArtifactsExported', { n: paths.length, dir }), { type: 'success' })
+    }
+  } catch {
+    exportedScriptRuns.delete(run.runId)
+  }
+}
+
+/** 选中一条脚本运行：清掉旧引擎的选中，避免详情区同时渲染两套数据 */
+function selectScriptRun(runId: string): void {
+  selectedScriptRunId.value = runId
+  selectedRunId.value = ''
+  selectedRun.value = null
+  tab.value = 'runs'
+}
+
 async function selectRun(runId: string): Promise<void> {
   const workspace = props.workspace
   const currentGeneration = generation
   selectedRunId.value = runId
+  selectedScriptRunId.value = ''
   tab.value = 'runs'
   try {
     const detail = await getWorkflowRun(workspace, runId)
@@ -399,15 +465,26 @@ async function launch(): Promise<void> {
     toast(cause instanceof Error ? cause.message : String(cause), { type: 'warning' })
     return
   }
+  const tabId = props.sessionTabId
+  if (!tabId) {
+    toast(t('omp.workflowNoActiveSession'), { type: 'warning' })
+    return
+  }
   saving.value = true
   try {
-    const runId = await startWorkflow(props.workspace, entry.id, args, workflowRuntimeOptions())
-    const run = await getWorkflowRun(props.workspace, runId)
+    // 合并后的唯一执行引擎：DAG 在这里编译成动态工作流脚本，交给当前会话的
+    // 插件执行（slash 命令不触发模型回合，结果由运行列表轮询）。
+    const compiled = compileWorkflowToScript(entry.definition)
+    if (compiled.warnings.length > 0) toast(compiled.warnings.join('\n'), { type: 'warning' })
+    const name = `wf-${entry.id}-${Date.now().toString(36)}`
+    const scriptPath = await writeWorkflowPendingScript(props.workspace, name, compiled.script)
+    const argsJson = Object.keys(args).length > 0 ? ` ${JSON.stringify(args)}` : ''
+    await sendAgentInput(tabId, `/workflows exec ${scriptPath}${argsJson}`)
     paramsOpen.value = false
-    selectedRunId.value = runId
-    selectedRun.value = run
     tab.value = 'runs'
     await refresh()
+    // 运行记录由插件异步落盘；这里不依赖 refresh 的结果，强制补拉一次
+    scheduleScriptPoll(true)
     toast(t('omp.workflowStarted'), { type: 'success' })
   } catch (cause) {
     toast(cause instanceof Error ? cause.message : String(cause), { type: 'error' })
@@ -501,6 +578,10 @@ function teardown(): void {
     clearTimeout(refreshTimer)
     refreshTimer = null
   }
+  if (scriptPollTimer !== null) {
+    clearTimeout(scriptPollTimer)
+    scriptPollTimer = null
+  }
 }
 
 onBeforeUnmount(teardown)
@@ -511,8 +592,9 @@ onDeactivated(teardown)
   <MyDialog
     :model-value="open"
     :title="t('omp.workflowCenterTitle')"
-    width="min(1120px, calc(100vw - 48px))"
+    width="min(1040px, calc(100vw - 48px))"
     class="workflow-dialog"
+    body-class="workflow-body"
     hide-footer
     dismissable
     @update:model-value="emit('update:modelValue', $event)"
@@ -555,6 +637,25 @@ onDeactivated(teardown)
             </button>
           </template>
           <template v-else>
+            <button
+              v-for="run in scriptRuns"
+              :key="`script:${run.runId}`"
+              type="button"
+              class="workflow-list-item"
+              :class="{ active: run.runId === selectedScriptRunId }"
+              @click="selectScriptRun(run.runId)"
+            >
+              <span class="workflow-list-title">{{ run.workflowName }}</span>
+              <span class="workflow-list-meta">
+                <span class="workflow-status" :class="statusClass(run.status)">{{ statusLabel(run.status) }}</span>
+                <template v-if="run.currentPhase"> · {{ run.currentPhase }}</template>
+                <template v-if="run.tokenTotal"> · {{ formatTokenCount(run.tokenTotal) }}</template>
+                · {{ formatDateTime(run.updatedAt) }}
+              </span>
+            </button>
+            <div v-if="scriptRuns.length && runs.length" class="workflow-script-divider">
+              {{ t('omp.workflowLegacyRuns') }}
+            </div>
             <button
               v-for="run in runs"
               :key="run.runId"
@@ -604,7 +705,7 @@ onDeactivated(teardown)
                   <div>
                     <strong>{{ step.name || step.id }}</strong>
                     <span class="workflow-step-kind">{{ step.kind }}</span>
-                    <p>{{ step.description || step.prompt || step.content || '' }}</p>
+                    <p :title="step.description || step.prompt || step.content || ''">{{ step.description || step.prompt || step.content || '' }}</p>
                     <small v-if="step.dependsOn?.length">{{ t('omp.workflowDependsOn') }}: {{ step.dependsOn.join(', ') }}</small>
                   </div>
                 </div>
@@ -617,7 +718,30 @@ onDeactivated(teardown)
           </template>
 
           <template v-else>
-            <MyResultState v-if="!selectedRun" type="empty" :title="t('omp.workflowSelectRun')" compact />
+            <template v-if="selectedScriptRun">
+              <div class="workflow-detail-head">
+                <div>
+                  <h3>{{ selectedScriptRun.workflowName }}</h3>
+                  <p>
+                    {{ selectedScriptRun.runId }}
+                    <template v-if="selectedScriptRun.currentPhase"> · {{ selectedScriptRun.currentPhase }}</template>
+                  </p>
+                </div>
+                <span class="workflow-flex" />
+                <span class="workflow-status" :class="statusClass(selectedScriptRun.status)">{{ statusLabel(selectedScriptRun.status) }}</span>
+              </div>
+              <div class="workflow-run-grid">
+                <section>
+                  <h4>{{ t('omp.workflowScriptSummary') }}</h4>
+                  <p v-if="selectedScriptRun.updatedAt">{{ t('omp.workflowLastUpdated') }}: {{ formatDateTime(selectedScriptRun.updatedAt) }}</p>
+                  <p v-if="selectedScriptRun.durationMs">{{ (selectedScriptRun.durationMs / 1000).toFixed(1) }}s</p>
+                  <p v-if="selectedScriptRun.tokenTotal">{{ formatTokenCount(selectedScriptRun.tokenTotal) }} tokens</p>
+                  <p v-if="selectedScriptRun.cost">${{ selectedScriptRun.cost.toFixed(4) }}</p>
+                  <p v-if="selectedScriptRun.sessionFile" class="workflow-path">{{ selectedScriptRun.sessionFile }}</p>
+                </section>
+              </div>
+            </template>
+            <MyResultState v-else-if="!selectedRun" type="empty" :title="t('omp.workflowSelectRun')" compact />
             <template v-else>
               <div class="workflow-detail-head">
                 <div>
@@ -737,40 +861,41 @@ onDeactivated(teardown)
 </template>
 
 <style scoped lang="scss">
-/* 100vh 需扣掉弹窗固定开销：margin-top 24 + el-dialog 上下 padding 16×2 + header ≈43 ≈ 99px，
-   取 112 留余量——否则矮窗口下列表钉满上限时弹层仍会溢出几像素出现外滚动条 */
-.workflow-center { display: flex; flex-direction: column; min-height: min(680px, calc(100vh - 112px)); max-height: calc(100vh - 112px); }
-.workflow-toolbar { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
+/* 弹窗高度固定、内容自己管滚动：外层 .my-dialog__body 不再滚（那会和右栏详情叠成两层滚动条），
+   左列表与右详情各自一层。高度按视口收口，120px 留给遮罩上下的呼吸空间。 */
+.workflow-center { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.workflow-toolbar { flex: none; display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
 .workflow-tabs { display: flex; gap: 4px; padding: 3px; border: 1px solid var(--border-base); border-radius: $radius-md; }
 .workflow-tabs button { border: 0; background: transparent; color: var(--text-secondary); padding: 6px 12px; border-radius: calc($radius-md - 2px); cursor: pointer; }
 .workflow-tabs button.active { color: var(--text-primary); background: var(--bg-elevated); box-shadow: var(--shadow-sm); }
 .workflow-flex { flex: 1; }
-.workflow-grid { min-height: 0; flex: 1; display: grid; grid-template-columns: minmax(210px, 280px) minmax(0, 1fr); border: 1px solid var(--border-base); border-radius: $radius-lg; overflow: hidden; }
-.workflow-sidebar { overflow: auto; padding: 8px; border-right: 1px solid var(--border-base); background: var(--bg-surface); }
-.workflow-list-item { width: 100%; display: flex; flex-direction: column; gap: 4px; text-align: left; border: 1px solid transparent; border-radius: $radius-md; padding: 10px; background: transparent; color: var(--text-primary); cursor: pointer; }
+.workflow-grid { min-height: 0; flex: 1; display: grid; grid-template-columns: minmax(196px, 240px) minmax(0, 1fr); border: 1px solid var(--border-base); border-radius: $radius-lg; overflow: hidden; }
+.workflow-sidebar { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 8px; border-right: 1px solid var(--border-base); background: var(--bg-surface); }
+.workflow-script-divider { margin: $space-1 $space-2; font-size: $fs-xs; color: var(--text-tertiary); }
+.workflow-list-item { width: 100%; display: flex; flex-direction: column; gap: 3px; text-align: left; border: 1px solid transparent; border-radius: $radius-md; padding: 8px 10px; background: transparent; color: var(--text-primary); cursor: pointer; }
 .workflow-list-item:hover { background: var(--surface-translucent-hover); }
 .workflow-list-item.active { background: var(--bg-elevated); border-color: var(--accent); }
 .workflow-list-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .workflow-list-meta, .workflow-list-error { color: var(--text-tertiary); font-size: $fs-xs; }
 .workflow-list-error, .workflow-error { color: var(--danger); }
-.workflow-detail { min-width: 0; overflow: auto; padding: 18px; }
-.workflow-detail-head { display: flex; align-items: flex-start; gap: 8px; }
+.workflow-detail { min-width: 0; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 14px 16px; }
+.workflow-detail-head { display: flex; align-items: flex-start; gap: 8px; flex-wrap: wrap; }
 .workflow-detail-head h3, .workflow-detail-head p { margin: 0; }
 .workflow-detail-head p { color: var(--text-secondary); margin-top: 4px; }
-.workflow-path { margin: 12px 0; color: var(--text-tertiary); font: $fs-xs var(--font-mono); overflow-wrap: anywhere; }
-.workflow-analysis { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-bottom: 12px; color: var(--text-tertiary); font-size: $fs-xs; }
+.workflow-path { margin: 10px 0; color: var(--text-tertiary); font: $fs-xs var(--font-mono); overflow-wrap: anywhere; }
+.workflow-analysis { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-bottom: 10px; color: var(--text-tertiary); font-size: $fs-xs; }
 .workflow-analysis .is-success { color: var(--success); }
-.workflow-state { min-height: 280px; display: grid; place-items: center; color: var(--text-secondary); }
+.workflow-state { flex: 1; display: grid; place-items: center; color: var(--text-secondary); }
 .workflow-state.is-error { color: var(--danger); }
-.workflow-steps { display: grid; gap: 8px; }
-.workflow-step-card { display: grid; grid-template-columns: 28px 1fr; gap: 10px; padding: 12px; border: 1px solid var(--border-base); border-radius: $radius-md; background: var(--bg-surface); }
-.workflow-step-index { width: 24px; height: 24px; display: grid; place-items: center; border-radius: 50%; color: var(--accent-fg); background: var(--accent); }
+.workflow-steps { display: grid; gap: 6px; }
+.workflow-step-card { display: grid; grid-template-columns: 22px 1fr; gap: 8px; padding: 9px 10px; border: 1px solid var(--border-base); border-radius: $radius-md; background: var(--bg-surface); }
+.workflow-step-index { width: 20px; height: 20px; display: grid; place-items: center; border-radius: 50%; color: var(--accent-fg); background: var(--accent); font-size: $fs-xs; }
 .workflow-step-card strong { margin-right: 8px; }
 .workflow-step-kind, .workflow-step-card small { color: var(--text-tertiary); font-size: $fs-xs; }
-.workflow-step-card p { margin: 6px 0 0; color: var(--text-secondary); white-space: pre-wrap; }
+.workflow-step-card p { margin: 4px 0 0; color: var(--text-secondary); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
 .workflow-json { margin-top: 14px; }
 .workflow-json pre, .workflow-report pre, .workflow-run-step pre, .workflow-run-actor pre { white-space: pre-wrap; overflow-wrap: anywhere; font: $fs-xs var(--font-mono); }
-.workflow-run-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 16px; }
+.workflow-run-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); align-items: start; gap: 12px; margin-top: 14px; }
 .workflow-run-grid section { min-width: 0; border: 1px solid var(--border-base); border-radius: $radius-md; padding: 12px; }
 .workflow-run-grid h4 { margin: 0 0 10px; }
 .workflow-run-step { display: grid; grid-template-columns: 10px 1fr; gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--border-base); }
@@ -799,14 +924,38 @@ onDeactivated(teardown)
 /* v1.47.5 起 MyDialog 为 Reka 自绘（不再封装 el-dialog），容器类名是 .my-dialog、
    内容区是 .my-dialog__body（经 bodyClass prop 追加钩子类）。
    原 .el-dialog / .el-dialog__body 选择器整条落空，规则静默失效。 */
-:global(.my-dialog.workflow-dialog),
-:global(.my-dialog.workflow-editor-dialog) {
-  margin: 24px auto 0;
+/* 弹窗本体定高并垂直居中，滚动交给内部两栏；body 默认的 auto 滚动在这里必须关掉，
+   否则详情区一滚，外层也跟着滚，右侧叠出两条滚动条。 */
+:global(.my-dialog.workflow-dialog) {
+  --workflow-dialog-height: min(640px, calc(100dvh - 200px));
+  top: max(24px, calc((100dvh - var(--workflow-dialog-height)) / 2));
+  height: var(--workflow-dialog-height);
+  max-height: none;
+  /* 与应用内其他弹层同档：弹窗族用 popup 透明度，默认的 strong 档太透，小窗时背后文字会透进来 */
+  background: var(--glass-bg-popup);
+  margin: 0 auto;
 }
+:global(.my-dialog.workflow-dialog .my-dialog__body.workflow-body) {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+  overflow: hidden;
+  display: flex;
+}
+/* 打开时 Reka 把焦点交给关闭按钮，48px 命中区上的方框看着像凭空多了个空框：
+   圆环收进图标附近，键盘焦点仍可见。 */
+:global(.my-dialog.workflow-dialog .my-dialog__close:focus-visible) {
+  outline-offset: -14px;
+  border-radius: 50%;
+}
+/* 编辑器沿用同样收口：原先 top:15dvh + height:100vh-48px 底部必然溢出视口。 */
 :global(.my-dialog.workflow-editor-dialog) {
+  top: 24px;
+  height: calc(100dvh - 48px);
+  max-height: none;
+  margin: 0 auto;
   display: flex;
   flex-direction: column;
-  height: calc(100vh - 48px);
 }
 :global(.my-dialog.workflow-editor-dialog .my-dialog__body.workflow-editor-body) {
   flex: 1;

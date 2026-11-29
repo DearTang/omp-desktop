@@ -442,8 +442,9 @@ describe('智能计划 ↔ 对话模式联动', () => {
     await flushPromises()
     expect(session.chatMode, '出计划应自动切到计划模式').toBe('plan')
     clickRun(wrapper)
-    await flushPromises()
+    // 恢复在任何 await 之前同步完成；之后 mock 剧本会再回一份新计划把模式切回 plan
     expect(session.chatMode, '批准后应恢复进入前的完全访问').toBe('full')
+    await flushPromises()
     wrapper.unmount()
   })
 
@@ -454,9 +455,13 @@ describe('智能计划 ↔ 对话模式联动', () => {
     pushPlan(session, 'plan-manual-1')
     await flushPromises()
     expect(session.chatMode).toBe('plan')
+    const tier = vi.spyOn(session, 'switchApprovalTier')
     clickRun(wrapper)
-    await flushPromises()
+    // 恢复档位在任何 await 之前同步完成；此后再等，mock 剧本会回一份新计划把
+    // 模式正确切回 plan——那是另一条联动，不能当成批准结果
     expect(session.chatMode, '手选 plan 时批准应去自动编辑').toBe('edit')
+    expect(tier).toHaveBeenCalledWith('write')
+    await flushPromises()
     wrapper.unmount()
   })
 
@@ -469,8 +474,9 @@ describe('智能计划 ↔ 对话模式联动', () => {
     session.chatMode = 'confirm' // 用户掌舵：切到变更前确认
     await flushPromises()
     clickRun(wrapper)
-    await flushPromises()
+    // 无进入前档位记录 → 批准不恢复（同步）；之后 mock 的新计划会切回 plan，与本用例无关
     expect(session.chatMode, '批准后应停在用户手选的档位').toBe('confirm')
+    await flushPromises()
     wrapper.unmount()
   })
 })

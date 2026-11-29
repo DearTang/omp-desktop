@@ -339,6 +339,17 @@ onMounted(async () => {
             <MySlider v-model="interval" :min="1" :max="10" :step="1" :unit="t('omp.unitSeconds')" class="slider-control" />
           </div>
         </div>
+
+        <div class="field-row">
+          <span class="field-label">{{ t('omp.autoRetryModelFallbackToggle') }}</span>
+          <div class="field-control">
+            <MyToggle v-model="settings.autoRetryModelFallback" />
+          </div>
+        </div>
+
+        <p v-if="settings.autoRetryModelFallback" class="block-hint">
+          {{ t('omp.autoRetryModelFallbackHint') }}
+        </p>
       </template>
 
       <p class="block-hint">{{ t('omp.autoRetryCodesHint') }}</p>

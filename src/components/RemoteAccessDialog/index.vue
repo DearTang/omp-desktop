@@ -548,7 +548,7 @@ onUnmounted(() => {
     </div>
 
     <template #footer>
-      <MyButton variant="secondary" size="small" @click="close">
+      <MyButton variant="secondary" @click="close">
         {{ t('omp.aboutClose') }}
       </MyButton>
     </template>

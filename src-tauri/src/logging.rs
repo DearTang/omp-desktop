@@ -102,7 +102,8 @@ fn write_panic_fallback(message: &str) {
     else {
         return;
     };
-    let _ = writeln!(file, "[{}] {message}", now_stamp_public());
+    // 与主日志同口径脱敏：panic 文本会带上断言两侧的值（可能含凭据）与路径
+    let _ = writeln!(file, "[{}] {}", now_stamp_public(), scrub(message));
 }
 
 /// 本地时区时间戳（毫秒精度），供 panic 兜底落盘复用。
@@ -313,6 +314,18 @@ fn list_log_files(dir: &Path) -> Vec<(PathBuf, SystemTime, u64)> {
     files
 }
 
+/// 日志插件当前持有句柄的文件（见 build_plugin 的 file_name）：清理器不能删它们。
+/// 插件以 FILE_SHARE_DELETE 打开文件，删除永远「成功」，之后的写入全部落进
+/// 已脱离目录的文件——排障时 app.log / app-error.log 静默缺内容。
+/// 这两个文件由 512KB 轮转约束体量，不参与保留期清理没有失控风险。
+const ACTIVE_LOG_FILES: [&str; 2] = ["app.log", "app-error.log"];
+
+fn is_active_log(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| ACTIVE_LOG_FILES.contains(&name))
+}
+
 /// 清理日志目录：返回（过期删除数, 容量裁剪数, 剩余总字节）
 fn prune_log_dir(
     dir: &Path,
@@ -324,6 +337,12 @@ fn prune_log_dir(
     let mut expired = 0usize;
     let mut survivors: Vec<(PathBuf, SystemTime, u64)> = Vec::new();
     for (path, mtime, size) in files {
+        // 活动文件不能删：插件句柄带 FILE_SHARE_DELETE，删了之后写入全进脱离目录的
+        // 文件（日志静默丢失，见 ACTIVE_LOG_FILES）
+        if is_active_log(&path) {
+            survivors.push((path, mtime, size));
+            continue;
+        }
         if is_expired(mtime, now, retention) && std::fs::remove_file(&path).is_ok() {
             expired += 1;
         } else {
@@ -338,7 +357,7 @@ fn prune_log_dir(
     let mut index = 0;
     while total > max_total && index < survivors.len() {
         let (path, _, size) = &survivors[index];
-        if std::fs::remove_file(path).is_ok() {
+        if !is_active_log(path) && std::fs::remove_file(path).is_ok() {
             total -= size;
             overflow += 1;
         }

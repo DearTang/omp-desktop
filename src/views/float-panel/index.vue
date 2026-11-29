@@ -361,27 +361,32 @@ async function loadResetStatus(): Promise<void> {
       minimaxStatus.value = null
       minimaxError.value = ''
     } else {
-      const status = await minimaxResetStatus(profile)
-      if (seq !== resetLoadSeq) return
-      minimaxStatus.value = status
-      minimaxError.value = ''
-      resetStatus.value = null
-      resetError.value = ''
-      // 积分与重置券同源：一次拉两份，切换供应商时不会出现「重置有了、积分还没到」
-      await loadCreditStatus(profile)
+      // 券与积分是两路独立凭据（控制台会话 / MiniMax Code OAuth）：并发发起，
+      // 券失败也不阻断积分取数，否则「只登录 Code」的用户连积分池都看不到。
+      const creditTask = loadCreditStatus(profile)
+      try {
+        const status = await minimaxResetStatus(profile)
+        if (seq !== resetLoadSeq) return
+        minimaxStatus.value = status
+        minimaxError.value = ''
+        resetStatus.value = null
+        resetError.value = ''
+      } catch (error) {
+        if (seq !== resetLoadSeq) return
+        minimaxStatus.value = null
+        minimaxError.value = error instanceof Error ? error.message : String(error)
+        resetStatus.value = null
+        resetError.value = ''
+      }
+      await creditTask
     }
   } catch (error) {
     if (seq !== resetLoadSeq) return
-    const message = error instanceof Error ? error.message : String(error)
+    // 只剩智谱那条路会走到这里
     resetStatus.value = null
-    resetError.value = vendor === 'zhipu' ? message : ''
+    resetError.value = error instanceof Error ? error.message : String(error)
     minimaxStatus.value = null
-    minimaxError.value = vendor === 'minimax' ? message : ''
-    // 重置券拉取失败时积分通常也拉不到（同一登录态），一并清掉避免显示陈旧余额
-    if (vendor === 'minimax') {
-      credit.value = null
-      creditError.value = message
-    }
+    minimaxError.value = ''
   } finally {
     // 高度必须在这里补量一次：重置区是异步返回后才进 DOM 的，而 syncWindowHeight
     // 原先只挂在 watch(rows) 与挂载上——数据到位时 DOM 变高但没人再量，窗口停在旧高度，
@@ -567,6 +572,16 @@ const creditPoolDesc = computed(() => {
   return t('omp.creditPoolDesc', {
     purchased: pool.purchased.toLocaleString(),
     free: pool.free.toLocaleString(),
+  })
+})
+
+/** 订阅积分明细（累计 / 已用）：主列表的 credits 档只讲剩余，这里补口径 */
+const creditSessionDesc = computed(() => {
+  const status = credit.value
+  if (!status) return ''
+  return t('omp.creditSessionDesc', {
+    total: status.totalCredits.toLocaleString(),
+    used: status.usedCredits.toLocaleString(),
   })
 })
 
@@ -966,8 +981,8 @@ function toneOf(metric: QuotaMetric): string {
 
         <!-- 「积分余额 + 积分自动消耗」开关：仅 MiniMax 套餐站。
              余额与开关同属当前账号档案（面板自己取的那份登录态）。
-             会话通道下 Rust 已把余额合成进主配额列表，此时这里只留开关，
-             不重复显示同一个数字。 -->
+             两路凭据各自降级：控制台会话（订阅积分/开关）与 MiniMax Code OAuth
+             （付费 + 免费积分池）任一缺失都只影响自己那一块，不再整块空白。 -->
         <section v-if="showCredit" class="fp-credit">
           <template v-if="creditError && !credit">
             <div class="fp-credit-head">
@@ -981,11 +996,42 @@ function toneOf(metric: QuotaMetric): string {
             </p>
           </template>
           <template v-else>
-            <!-- 账户积分池（付费 + 免费/签到）：显示成「8,531 + 12,371」，
-                 与 MiniMax Code 客户端同口径。主配额列表那条 credits 档仍是
-                 订阅余额（Rust 合成），这里补的是账号积分池的另一半。 -->
+            <!-- 读到哪个账号：登错账号时这是唯一能一眼看出来的地方 -->
+            <p v-if="credit?.accountLabel" class="fp-credit-account">
+              {{ t('omp.creditAccount', { account: credit.accountLabel }) }}
+            </p>
+
+            <!-- 订阅积分（控制台会话）：主列表已有 credits 档时不再重复同一个数字 -->
+            <template v-if="credit?.sessionAuthed">
+              <template v-if="!creditInMainList">
+                <div class="fp-credit-row">
+                  <span class="fp-credit-label">{{ t('omp.creditSessionLabel') }}</span>
+                  <span class="fp-credit-value" :class="{ 'is-zero': credit.remainingCredits === 0 }">
+                    {{ creditRemainingText }}
+                  </span>
+                  <span class="fp-credit-unit">{{ t('omp.creditUnit') }}</span>
+                </div>
+                <p class="fp-credit-desc">{{ creditSessionDesc }}</p>
+              </template>
+            </template>
+            <!-- 控制台未登录：订阅积分那一半缺失，就地给登录入口（不再整块消失） -->
+            <div v-else-if="credit" class="fp-credit-login-row">
+              <span class="fp-credit-hint">{{ t('omp.creditSessionLoginHint') }}</span>
+              <button type="button" class="fp-credit-login" @click="goMinimaxLogin">
+                {{ t('omp.quotaResetGoLogin') }}
+              </button>
+            </div>
+            <!-- 会话缺失的原因摊开：登录态失效 / 网络失败与「没登录」是两回事，
+                 只给「去登录」会让用户以为重新登录就能解决 -->
+            <p
+              v-if="credit && !credit.sessionAuthed && credit.sessionError"
+              class="fp-credit-desc"
+            >{{ credit.sessionError }}</p>
+
+            <!-- 账号积分池（MiniMax Code OAuth）：付费 + 免费 -->
             <template v-if="credit?.opCredits">
               <div class="fp-credit-row">
+                <span class="fp-credit-label">{{ t('omp.creditPoolLabel') }}</span>
                 <span class="fp-credit-value" :class="{ 'is-zero': credit.opCredits.total === 0 }">
                   {{ creditPoolText }}
                 </span>
@@ -993,22 +1039,14 @@ function toneOf(metric: QuotaMetric): string {
               </div>
               <p class="fp-credit-desc">{{ creditPoolDesc }}</p>
             </template>
-            <template v-else>
-              <!-- 没有积分池数据：Key 通道下这里补订阅余额 -->
-              <div v-if="!creditInMainList" class="fp-credit-row">
-                <span class="fp-credit-value" :class="{ 'is-zero': credit?.remainingCredits === 0 }">
-                  {{ creditRemainingText }}
-                </span>
-                <span class="fp-credit-unit">{{ t('omp.creditUnit') }}</span>
-              </div>
-              <p v-if="!creditInMainList" class="fp-credit-desc">{{ t('omp.creditSources') }}</p>
-            </template>
+            <!-- 登录了 Code 但服务端没给积分摘要：是账号没有这份数据，不是加载失败 -->
+            <p v-else-if="credit?.codeAuthed" class="fp-credit-desc">{{ t('omp.creditPoolEmpty') }}</p>
+            <!-- 没登录 Code：免费积分（签到奖励）的凭证属于 MiniMax Code 通道，
+                 登录留在设置 → 模型里做，面板只指路不重复开设备码流程 -->
+            <p v-else-if="credit" class="fp-credit-desc">{{ t('omp.creditPoolNeedCodeLogin') }}</p>
 
-            <!-- 未登录 MiniMax Code 时不展示登录入口：免费积分（签到奖励）的凭证
-                 属于 MiniMax Code 通道配置，登录只留在设置 → 模型里做一次，
-                 面板不再要求「控制台 + MiniMax Code」两次登录。 -->
-
-            <div class="fp-credit-toggle">
+            <!-- 积分自动消耗开关只属于控制台会话：没有会话就不可操作 -->
+            <div v-if="credit?.sessionAuthed" class="fp-credit-toggle">
               <span class="fp-credit-toggle-label">{{ t('omp.creditFallback') }}</span>
               <MyTooltip :content="t('omp.creditFallbackHint')" placement="top">
                 <button

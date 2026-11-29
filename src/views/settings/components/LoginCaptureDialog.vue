@@ -231,7 +231,7 @@ onBeforeUnmount(() => {
     </div>
 
     <template #footer>
-      <MyButton :loading="saving" variant="primary" size="small" @click="persist">
+      <MyButton :loading="saving" variant="primary" @click="persist">
         {{ t('common.save') }}
       </MyButton>
     </template>

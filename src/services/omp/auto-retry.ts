@@ -23,10 +23,14 @@ import { watch } from 'vue'
 import { i18n } from '@/languages'
 import { toast } from '@/components/MyUI'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
+import { filterDisabledModels } from '@/config/ompProviders'
 import { selectorDisplayName } from '@/utils/provider-name'
 import { parseMaxTokensCeiling } from './error-explain'
 import { repairMaxTokens } from './max-tokens-repair'
 import { clearRetryState, pushSystemLine } from './transcript'
+import { selectorMatches } from './auto-switch'
+import { carryThinkingLevelToModel } from './thinking-levels'
+import { compactIfModelOverflow } from './context-guard'
 import type { OmpSession } from './rpc-client'
 
 interface RetryState {
@@ -50,6 +54,17 @@ interface RetryState {
    * 撤销定时器的各条路径也要借它把占位收掉 —— clearTimer 只有 state 没有 session。
    */
   session: OmpSession | null
+  /**
+   * 本次失败链里已经用过的模型（含降级前当前模型与切换失败的候选）。
+   * 只在成功回合 / 用户发新消息 / 关闭开关 / 会话释放时清空 —— 降级切模型本身
+   * 会走 cancelAutoRetry，不能在那里清，否则链条会绕回已经失败过的模型。
+   */
+  triedModels: string[]
+  /**
+   * 正在执行降级切换：handleModelSwitched 不再自己做「交接 + 续跑」，
+   * 否则降级流程和它各发一次 /retry。
+   */
+  fallbackSwitching: boolean
 }
 
 /** tabId → 重试状态 */
@@ -61,7 +76,16 @@ let stopSettingsWatch: (() => void) | null = null
 function stateOf(tabId: string): RetryState {
   let state = states.get(tabId)
   if (!state) {
-    state = { attempts: 0, timer: null, gen: 0, runningGen: null, handledFailureAt: 0, session: null }
+    state = {
+      attempts: 0,
+      timer: null,
+      gen: 0,
+      runningGen: null,
+      handledFailureAt: 0,
+      session: null,
+      triedModels: [],
+      fallbackSwitching: false,
+    }
     states.set(tabId, state)
   }
   return state
@@ -85,11 +109,13 @@ function clearTimer(state: RetryState): void {
 function clearQueuedRetries(): void {
   for (const state of states.values()) {
     clearTimer(state)
-    // 代数 +1：在途的 fireRetry 回来发现自己已失效，整段放弃
+    // 代数 +1：在途的 fireRetry / runFallback 回来发现自己已失效，整段放弃
     state.gen += 1
     state.runningGen = null
     state.attempts = 0
     state.handledFailureAt = 0
+    state.triedModels = []
+    state.fallbackSwitching = false
   }
 }
 
@@ -221,6 +247,146 @@ export function clampIntervalSeconds(value: number): number {
   return Math.min(10, Math.max(1, Math.trunc(value)))
 }
 
+/** 模型选择偏好的一条统计（settings.modelChoiceStats 的值） */
+export interface ModelChoiceStat {
+  count: number
+  lastAt: number
+}
+
+/**
+ * 自动降级的候选链：模型选择偏好的排序 ∩ 当前会话可用模型。
+ *
+ * - 排序与选择器顶部「常用模型」一致：选择次数降序、最近使用作平手；
+ * - 过滤当前模型与本次链条已试过的模型（`selectorMatches` 兼容裸 id / `provider/id`）；
+ * - `available` 由调用方先按禁用供应商过滤，这里只认清单里真实存在的条目，
+ *   偏好里被删 / 改名的旧 selector 自然跳过。
+ */
+export function rankFallbackCandidates(
+  stats: Readonly<Record<string, ModelChoiceStat>> | undefined,
+  available: ReadonlyArray<{ id: string; provider?: string }>,
+  current: string,
+  tried: readonly string[] = [],
+): string[] {
+  const usable = available.map((model) => (model.provider ? `${model.provider}/${model.id}` : model.id))
+  const blocked = [...tried, current].filter(Boolean)
+  const seen = new Set<string>()
+  const out: string[] = []
+  const entries = Object.entries(stats ?? {}).sort((a, b) => b[1].count - a[1].count || b[1].lastAt - a[1].lastAt)
+  for (const [selector] of entries) {
+    const matched = usable.find((item) => selectorMatches(item, selector))
+    if (!matched || seen.has(matched)) continue
+    if (blocked.some((item) => selectorMatches(item, matched))) continue
+    seen.add(matched)
+    out.push(matched)
+  }
+  return out
+}
+
+/** 降级切换后的收尾：与桌面选择器同一套（思考档对齐 + 溢出压缩） */
+async function finishFallbackSwitch(session: OmpSession, selector: string): Promise<void> {
+  const settings = useOmpSettingsStore()
+  await carryThinkingLevelToModel(session, selector, {
+    available: session.state.models,
+    // 与远程路径同口径：没有「本机手调过等级」的记账，就近迁移而不是拉满最高档
+    touched: true,
+    defaultThinking: settings.defaultThinking,
+    profiles: settings.modelProfiles,
+  })
+  void compactIfModelOverflow(session)
+}
+
+/**
+ * 按偏好顺序逐个切模型，切成功即交出控制权。
+ *
+ * 续跑复用切模型后的既有链路（`continueFailedTurn`）——思考档 / 溢出 / /retry
+ * 的先后关系只在这里与远程切模型两处出现，不复制第二套。
+ */
+async function runFallback(
+  session: OmpSession,
+  state: RetryState,
+  candidates: string[],
+  from: string,
+  gen: number,
+): Promise<boolean> {
+  const settings = useOmpSettingsStore()
+  let lastError = ''
+  for (const target of candidates) {
+    // 用户接管 / 关闭开关会让代数前进：放弃本次降级，不再碰新链条
+    if (gen !== state.gen) return true
+    if (session.isDisposed || session.state.status.exited) return true
+    try {
+      state.fallbackSwitching = true
+      try {
+        await session.setModel(target)
+      } finally {
+        state.fallbackSwitching = false
+      }
+      state.triedModels.push(target)
+      await finishFallbackSwitch(session, target)
+      clearTimer(state)
+      state.attempts = 0
+      // tried 里此时含起点模型 + 之前切换过的模型：它的长度就是本个备用模型的序号
+      const backupIndex = Math.max(1, state.triedModels.length - 1)
+      pushSystemLine(
+        session.state,
+        i18n.global.t('omp.autoRetryFallbackSwitched', {
+          from: selectorDisplayName(from, settings.providerAliasMap),
+          to: selectorDisplayName(target, settings.providerAliasMap),
+          n: backupIndex,
+        }),
+      )
+      await continueFailedTurn(session, state.gen)
+      return true
+    } catch (error) {
+      state.fallbackSwitching = false
+      // setModel 成功之后的收尾若抛错，target 已经记过，不能重复计入序号
+      if (!state.triedModels.some((item) => selectorMatches(item, target))) state.triedModels.push(target)
+      lastError = error instanceof Error ? error.message.trim() : String(error ?? '').trim()
+    }
+  }
+  pushSystemLine(
+    session.state,
+    lastError
+      ? i18n.global.t('omp.autoRetryFallbackFailed', { detail: lastError })
+      : i18n.global.t('omp.autoRetryFailed'),
+  )
+  return false
+}
+
+/**
+ * 重试预算用尽 / 命中拦截规则后的出口：开关开启且偏好链里还有候选时接手降级。
+ * 返回 true = 已交给降级流程，调用方不要再写「放弃」提示。
+ */
+function startFallback(session: OmpSession, state: RetryState): boolean {
+  const settings = useOmpSettingsStore()
+  if (!settings.autoRetryEnabled || !settings.autoRetryModelFallback) return false
+  // 远程镜像会话的模型由发起端管：两端同时 set_model，界面显示与引擎实际用的模型会错配
+  if (session.mirrored) return false
+  if (state.fallbackSwitching) return true
+  const status = session.state.status
+  // 把起点模型记入链条：否则切到 B 之后 B 失败时，偏好表第一位的 A 会重新成为候选，
+  // 两边来回横跳。selectorMatches 去重兼容裸 id / provider/id 两种写法。
+  const current = status.model || ''
+  if (current && !state.triedModels.some((item) => selectorMatches(item, current))) {
+    state.triedModels.push(current)
+  }
+  const available = filterDisabledModels(session.state.models ?? [], settings.disabledProviders)
+  const candidates = rankFallbackCandidates(settings.modelChoiceStats, available, current, state.triedModels)
+  if (candidates.length === 0) {
+    // 只记了起点模型（length 1）说明一次都没切过：此时说「降级到最后一个模型」
+    // 与实际不符，还会和调用方随后写的「重试已达上限」互相矛盾
+    if (state.triedModels.length > 1) {
+      pushSystemLine(
+        session.state,
+        i18n.global.t('omp.autoRetryFallbackExhausted', { n: state.triedModels.length }),
+      )
+    }
+    return false
+  }
+  void runFallback(session, state, candidates, current, state.gen).catch(() => undefined)
+  return true
+}
+
 /**
  * 失败报文是「max_tokens 超上限」时，按报文里的上界改写该模型的配置。
  *
@@ -265,6 +431,7 @@ export function handleTurnEnd(session: OmpSession, failed: boolean): void {
     clearTimer(state)
     state.attempts = 0
     state.handledFailureAt = 0
+    state.triedModels = []
     return
   }
 
@@ -305,17 +472,21 @@ export function handleTurnEnd(session: OmpSession, failed: boolean): void {
     )
     clearTimer(state)
     state.attempts = 0
+    // 「重试也没用」正是换模型的场景（典型是 429 额度耗尽）：开关开启时继续走降级链
+    startFallback(session, state)
     return
   }
 
   const maxAttempts = clampAttempts(settings.retryMaxAttempts)
   if (state.attempts >= maxAttempts) {
-    // 预算用尽：明确收尾并告知，避免会话静默停在失败态。
+    // 预算用尽：先看偏好链里还有没有下一个模型。切过去了就不该再写「放弃」，
+    // 否则会话里先出现「已达上限」再出现「降级」两句话，用户读了会以为前者作废。
+    clearTimer(state)
+    state.attempts = 0
+    if (startFallback(session, state)) return
     // attempts 清零（下一次失败重新从第 1 次计），但 handledFailureAt 保留 ——
     // 它是「这次失败已处理过」的凭据，清掉会让同一失败再次收尾时重新开一轮重试。
     pushSystemLine(session.state, i18n.global.t('omp.autoRetryExhausted', { n: maxAttempts }))
-    clearTimer(state)
-    state.attempts = 0
     return
   }
 
@@ -488,6 +659,10 @@ async function continueFailedTurn(session: OmpSession, gen: number): Promise<voi
 function handleModelSwitched(session: OmpSession): void {
   const state = stateOf(session.tabId)
   state.session = session
+  // 降级流程自己负责清预算与续跑：这里再走一遍会重复下发 /retry
+  if (state.fallbackSwitching) return
+  // 用户手动换模型：新模型是用户的选择，降级链从它重新开始
+  state.triedModels = []
   const status = session.state.status
   if (session.isDisposed || status.exited) return
   // 旧模型的预算与倒计时属于旧模型：先作废，避免它到点用新模型偷跑一次
@@ -511,8 +686,12 @@ function handleModelSwitched(session: OmpSession): void {
  */
 export function attachAutoRetry(session: OmpSession): void {
   session.onTurnEnd = (failed: boolean) => handleTurnEnd(session, failed)
-  // 用户自己发了消息 / 打断 / 插话：撤销等待中的重试，把控制权让给用户
-  session.onUserInput = () => cancelAutoRetry(session.tabId)
+  // 用户自己发了消息 / 打断 / 插话：撤销等待中的重试与降级链，把控制权让给用户
+  session.onUserInput = () => {
+    const state = stateOf(session.tabId)
+    state.triedModels = []
+    cancelAutoRetry(session.tabId)
+  }
   // 换模型：旧模型的重试链条交接给新模型（见 handleModelSwitched）
   session.onModelSwitched = () => handleModelSwitched(session)
   // 会话关闭时撤掉链条并**放下会话引用**：states Map 不按 tabId 删除，
@@ -522,7 +701,11 @@ export function attachAutoRetry(session: OmpSession): void {
     prevRelease?.(reason)
     cancelAutoRetry(session.tabId)
     const state = states.get(session.tabId)
-    if (state) state.session = null
+    if (state) {
+      state.session = null
+      state.triedModels = []
+      state.fallbackSwitching = false
+    }
   }
 }
 

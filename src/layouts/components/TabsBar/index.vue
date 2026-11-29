@@ -9,7 +9,7 @@ import { HOME_URL } from '@/config'
 import { PAGE_REFRESH_KEY } from '@/composables/usePageRefresh'
 import { useLocale } from '@/composables/useLocale'
 import { getMenuI18nKey } from '@/languages/menu'
-import { Close } from '@element-plus/icons-vue'
+import { MyIcon } from '@/components/MyUI'
 import TabsActions from './components/TabsActions.vue'
 
 defineOptions({ name: 'TabsBar' })
@@ -195,7 +195,7 @@ if (typeof document !== 'undefined') {
             :aria-label="t('tabs.closeSuffix', { title: tabTitle(item) })"
             @click="handleClose(item.path, $event)"
           >
-            <el-icon aria-hidden="true"><Close /></el-icon>
+            <MyIcon name="Close" aria-hidden="true" />
           </button>
         </div>
       </div>

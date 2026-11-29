@@ -1146,6 +1146,20 @@ function backToWorkbench() {
         </section>
 
         <section class="settings-block">
+          <h2 class="block-title">{{ t('omp.onlyDesktopSessionsTitle') }}</h2>
+          <div class="field-row">
+            <span class="field-label">{{ t('omp.onlyDesktopSessionsToggle') }}</span>
+            <div class="field-control">
+              <MyToggle
+                v-model="projectsStore.onlyDesktopSessions"
+                :aria-label="t('omp.onlyDesktopSessionsToggle')"
+              />
+            </div>
+          </div>
+          <p class="block-hint">{{ t('omp.onlyDesktopSessionsHint') }}</p>
+        </section>
+
+        <section class="settings-block">
           <h2 class="block-title">{{ t('omp.autoCompactTitle') }}</h2>
           <div class="field-row">
             <span class="field-label">{{ t('omp.sessionIdleExitToggle') }}</span>

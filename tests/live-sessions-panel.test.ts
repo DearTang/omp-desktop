@@ -172,6 +172,20 @@ describe('LiveSessionsPanel：只列进程存活的会话', () => {
 })
 
 describe('LiveSessionsPanel：关闭与进入', () => {
+  it('打开面板不把焦点搬进列表（第一行不长键盘焦点框）', async () => {
+    seedTasks([{ id: 'a', title: '会话 A', cwd: 'F:\\p', modified: 300 }])
+    registerSession(fakeSession('tab-a', { streaming: true }))
+    bindTaskSession('a', 'tab-a')
+
+    const wrapper = mountPanel()
+    await flushPromises()
+    await openPanel(wrapper)
+
+    // reka-ui 默认 auto focus 到第一个可聚焦项：第一行按钮会带上 focus-visible
+    // 外描边，被滚动列表裁成「一段弧 + 一条竖线」（2026-11-28 用户报）
+    expect(document.activeElement?.classList.contains('live-session-main')).toBe(false)
+    wrapper.unmount()
+  })
   it('点 × 结束该会话进程，行消失且计数减一', async () => {
     seedTasks([
       { id: 'a', title: '会话 A', cwd: 'F:\\p', modified: 300 },

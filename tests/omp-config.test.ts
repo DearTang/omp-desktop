@@ -87,7 +87,7 @@ describe('omp 配置读写（浏览器预览走 mock）', () => {
     const set = await saveOmpConfig({ taskMaxConcurrency: 4 })
     expect(set.taskMaxConcurrency).toBe(4)
 
-    // null = 删除该键（回退 omp 内置默认 32）
+    // null = 删除该键（桌面端会话回退默认 5）
     const cleared = await saveOmpConfig({ taskMaxConcurrency: null })
     expect(cleared.taskMaxConcurrency).toBeNull()
   })

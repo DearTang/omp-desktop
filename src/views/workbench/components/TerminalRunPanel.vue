@@ -142,6 +142,9 @@ watch(
   flex: 1 1 auto;
   padding: $space-2 $space-3;
   font-size: $fs-xs;
+  /* 窗口高度不足整块内容的最小高度时整块滚动：不加这条，多出来的部分被
+     .side-pane 裁掉，命令 / 输出在下方看不见也滚不到。 */
+  overflow-y: auto;
 }
 
 .run-head {
@@ -267,11 +270,20 @@ watch(
 
 .run-block--grow {
   flex: 1 1 auto;
+  /* 输出区保底：窗口再矮也留两行可读。低于这个高度由 .run-panel 滚动兜底 */
+  min-height: 56px;
 }
 
 /* 命令块：内容长时自身滚动，不把输出区挤没 */
+.run-block--cmd {
+  /* 高度不足时**不许收缩**：flex 默认 shrink=1，窗口一矮 <pre> 就被压到
+     几像素，只剩一条横向滚动条（用户实测 2026-11-28 的截图）。 */
+  flex: 0 0 auto;
+}
+
 .run-block--cmd .run-cmd {
   max-height: 96px;
+  flex: 0 0 auto;
 }
 
 .run-block-head {

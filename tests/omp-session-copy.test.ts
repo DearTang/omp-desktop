@@ -110,6 +110,9 @@ beforeEach(() => {
   copySessionMock.mockReset()
   writeTextMock.mockReset()
   writeTextMock.mockResolvedValue(undefined)
+  // 「只显示桌面端开启的会话」默认开：基线一建立，这里种下的会话（没有 owned 标记）
+  // 就会被整片滤掉；而基线由 mock 桥异步建成，滤不滤取决于用例执行的快慢
+  useOmpProjectsStore().onlyDesktopSessions = false
   // jsdom 没有剪贴板实现，装一个可断言的替身
   Object.defineProperty(navigator, 'clipboard', { value: { writeText: writeTextMock }, configurable: true })
   copySessionMock.mockImplementation(async (file: string) => ({

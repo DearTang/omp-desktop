@@ -163,4 +163,40 @@ describe('模型档案与供应商管理', () => {
     store.setActiveSelector('')
     expect(store.resolvedModel).toBe('glm-5.3-flash')
   })
+
+  it('记录模型选择偏好：同键累加，空白忽略', () => {
+    const store = useOmpSettingsStore()
+    store.modelChoiceStats = {}
+    store.noteModelChoice('zhipu/glm-5.2')
+    store.noteModelChoice('zhipu/glm-5.2')
+    store.noteModelChoice('openai/gpt-5.2')
+    store.noteModelChoice('   ')
+
+    expect(store.modelChoiceStats['zhipu/glm-5.2'].count).toBe(2)
+    expect(store.modelChoiceStats['openai/gpt-5.2'].count).toBe(1)
+    expect(Object.keys(store.modelChoiceStats)).toHaveLength(2)
+  })
+
+  it('偏好条目超过 20 条时按次数 + 最近使用裁剪', () => {
+    const store = useOmpSettingsStore()
+    store.modelChoiceStats = {}
+    // 先把 m0 抬到 3 次再灌入 25 个新键：高频条目必须能扛过裁剪
+    store.noteModelChoice('p/m0')
+    store.noteModelChoice('p/m0')
+    for (let i = 0; i < 25; i += 1) store.noteModelChoice(`p/m${i}`)
+
+    expect(Object.keys(store.modelChoiceStats)).toHaveLength(20)
+    expect(store.modelChoiceStats['p/m0'].count).toBe(3)
+    expect(Object.values(store.modelChoiceStats).filter((stat) => stat.count === 1)).toHaveLength(19)
+  })
+
+  it('偏好键按 provider 大小写归一，同一模型不会分成两份', () => {
+    const store = useOmpSettingsStore()
+    store.modelChoiceStats = {}
+    store.noteModelChoice('StepFun/step-2')
+    store.noteModelChoice('stepfun/step-2')
+
+    expect(Object.keys(store.modelChoiceStats)).toEqual(['stepfun/step-2'])
+    expect(store.modelChoiceStats['stepfun/step-2'].count).toBe(2)
+  })
 })

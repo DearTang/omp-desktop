@@ -1,0 +1,406 @@
+diff --git a/src/views/workbench/components/LiveSessionsPanel.vue b/src/views/workbench/components/LiveSessionsPanel.vue
+index 14d4bba..842aeb8 100644
+--- a/src/views/workbench/components/LiveSessionsPanel.vue
++++ b/src/views/workbench/components/LiveSessionsPanel.vue
+@@ -95,6 +95,18 @@ const hasCounts = computed(() => COUNT_ORDER.some((state) => counts.value[state]
+ /** 受控开合：点行进会话后要主动收起（点击弹层内部不会触发 MyPopover 的外部关闭） */
+ const panelOpen = ref(false)
+ 
++/**
++ * 打开时不把焦点搬进列表。
++ *
++ * reka-ui 的 Popover 会在打开时自动聚焦第一个可聚焦项（第一行的「打开会话」
++ * 按钮），程序化聚焦给第一行画上键盘焦点框；而列表是 overflow 滚动容器，
++ * 外描边被裁成「左上一段弧 + 右侧竖线」的残线（2026-11-28 用户报）。
++ * 非模态弹层不需要抢焦点：按键用 Tab 进入列表，Esc 由 DismissableLayer 兜。
++ */
++function keepFocusOnTrigger(event: Event): void {
++  event.preventDefault()
++}
++
+ /** 触发器可访问名：把三档数字读出来，纯图标按钮对读屏也有内容 */
+ const triggerLabel = computed(() => {
+   const parts = COUNT_ORDER.filter((state) => counts.value[state] > 0).map((state) =>
+@@ -128,6 +140,7 @@ function closeRow(row: LiveRow): void {
+     trigger="click"
+     :width="360"
+     :popper-style="{ maxWidth: 'calc(100vw - 24px)' }"
++    @open-auto-focus="keepFocusOnTrigger"
+   >
+     <button
+       type="button"
+@@ -371,9 +384,12 @@ function closeRow(row: LiveRow): void {
+     color: var(--accent);
+   }
+ 
++  /* 焦点描边画在内侧：外层 outline 会被 .live-sessions-list 的滚动容器裁掉
++     左右两侧与顶边，只剩「一段弧 + 一条竖线」（2026-11-28 用户报）。
++     内描边完整、不超出卡片，也不会被下一行盖住。 */
+   &:focus-visible {
+-    outline: 2px solid var(--accent);
+-    outline-offset: 1px;
++    outline: none;
++    box-shadow: inset 0 0 0 1px var(--border-strong);
+   }
+ }
+ 
+diff --git a/src/views/workbench/components/ModelPicker.vue b/src/views/workbench/components/ModelPicker.vue
+index 64de70d..3edbc26 100644
+--- a/src/views/workbench/components/ModelPicker.vue
++++ b/src/views/workbench/components/ModelPicker.vue
+@@ -29,6 +29,7 @@ import type { OmpModelInfo } from '@/api/omp/types'
+ import { modelCaps, type ModelCap } from '@/services/omp/model-caps'
+ import { providerDisplayName, selectorDisplayName } from '@/utils/provider-name'
+ import { providerIdOrder } from '@/views/settings/components/models-order'
++import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
+ import { useLocale } from '@/composables/useLocale'
+ 
+ const props = defineProps<{
+@@ -70,6 +71,9 @@ const emit = defineEmits<{
+ 
+ const { t } = useLocale()
+ 
++/** 选择偏好（顶部「常用模型」）：每次手动选择累加，三个宿主共用同一份统计 */
++const settings = useOmpSettingsStore()
++
+ const open = ref(false)
+ const keyword = ref('')
+ const searchRef = ref<InstanceType<typeof MyInput> | null>(null)
+@@ -160,6 +164,22 @@ const groups = computed(() => {
+     })
+ })
+ 
++/**
++ * 常用模型（弹层顶部快捷区）：偏好统计 ∩ 当前可用清单，按选择次数降序、
++ * 最近使用作平手，取前 3。被禁用 / 删除的供应商在这里自然查不到，不再展示。
++ */
++const frequentSelectors = computed(() => {
++  const available = new Map<string, OmpModelInfo & { selector: string }>()
++  for (const group of groups.value) {
++    for (const model of group.models) available.set(model.selector, model)
++  }
++  return Object.entries(settings.modelChoiceStats)
++    .filter(([selector]) => available.has(selector))
++    .sort((a, b) => b[1].count - a[1].count || b[1].lastAt - a[1].lastAt)
++    .slice(0, 3)
++    .map(([selector]) => available.get(selector)!)
++})
++
+ /**
+  * 估算一段文本在当前字号下的像素宽（不做真实测量，避免每次重排都跑一次 DOM 量宽）。
+  *
+@@ -401,6 +421,8 @@ async function onVisibleChange(visible: boolean): Promise<void> {
+ }
+ 
+ function pick(selector: string): void {
++  // 偏好只在用户亲手选择时累加：搜索行、级联叶子、单模型供应商行都汇到这里
++  settings.noteModelChoice(selector)
+   emit('update:modelValue', selector)
+   open.value = false
+ }
+@@ -460,6 +482,25 @@ function manage(): void {
+         </div>
+ 
+         <div class="picker-list">
++          <!-- 常用：用户自己选得最多的 3 个模型，一次点击直达（搜索 / 加载态不展示） -->
++          <div v-if="!searching && frequentSelectors.length" class="picker-frequent">
++            <div class="picker-frequent-title">{{ t('omp.modelFrequentTitle') }}</div>
++            <button
++              v-for="model in frequentSelectors"
++              :key="`frequent-${model.selector}`"
++              type="button"
++              class="picker-row"
++              :class="{ 'is-active': model.selector === current }"
++              @click="pick(model.selector)"
++            >
++              <span class="picker-row-label">
++                <span v-if="model.provider" class="picker-row-provider">{{ providerLabelOf(model.provider) }}</span>
++                {{ modelNameOf(model) }}
++              </span>
++              <MyIcon v-if="model.selector === current" name="Check" class="picker-row-check" />
++            </button>
++          </div>
++
+           <!-- 首次拉取未返回：冷启动那几秒是正常等待，不能报成「没有匹配的模型」 -->
+           <template v-if="loadingEmpty">
+             <MyEmpty compact :image-size="40" :description="t('omp.modelListLoading')">
+@@ -618,6 +659,18 @@ function manage(): void {
+   padding: $space-1 0;
+ }
+ 
++/* 「常用模型」快捷区：贴在搜索框下、级联之上，与清单之间用一条细分隔线断开 */
++.picker-frequent {
++  padding-bottom: $space-1;
++  border-bottom: 1px solid var(--border-subtle);
++}
++
++.picker-frequent-title {
++  padding: $space-1 $space-3 2px;
++  color: var(--text-tertiary);
++  font-size: $fs-xs;
++}
++
+ .picker-row {
+   display: flex;
+   align-items: center;
+diff --git a/src/views/workbench/components/WorkflowPanel.vue b/src/views/workbench/components/WorkflowPanel.vue
+index 4f3ae26..43de16e 100644
+--- a/src/views/workbench/components/WorkflowPanel.vue
++++ b/src/views/workbench/components/WorkflowPanel.vue
+@@ -8,12 +8,15 @@ import {
+   getWorkflowRun,
+   listSavedWorkflows,
+   listWorkflowRuns,
++  listWorkflowScriptRuns,
++  exportWorkflowScriptArtifacts,
+   openInApp,
+   resumeWorkflow,
+   saveWorkflow,
+-  startWorkflow,
++  sendAgentInput,
+   stopWorkflow,
+   workflowCapabilities,
++  writeWorkflowPendingScript,
+ } from '@/api/omp/commands'
+ import type {
+   WorkflowCapabilities,
+@@ -22,16 +25,18 @@ import type {
+   WorkflowRunDetail,
+   WorkflowRunSummary,
+   WorkflowSavedEntry,
++  WorkflowScriptRunSummary,
+   WorkflowStepDefinition,
+ } from '@/api/omp/types'
+ import WorkflowGraphEditor from './WorkflowGraphEditor.vue'
+ import { analyzeWorkflowDefinition } from '@/services/omp/workflow-definition'
++import { compileWorkflowToScript } from '@/services/omp/workflow-compile'
+ import { outputLanguageAppendPrompt } from '@/config/ompSettings'
+ import { composePersonaPrompt } from '@/stores/modules/omp-personas'
+ import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
+-import { formatDateTime } from '@/utils/format'
++import { formatDateTime, formatTokenCount } from '@/utils/format'
+ 
+-const props = defineProps<{ modelValue: boolean; workspace: string }>()
++const props = defineProps<{ modelValue: boolean; workspace: string; sessionTabId?: string }>()
+ const emit = defineEmits<{ 'update:modelValue': [open: boolean] }>()
+ const { t } = useLocale()
+ const settings = useOmpSettingsStore()
+@@ -46,6 +51,14 @@ const capabilities = ref<WorkflowCapabilities | null>(null)
+ const selectedSavedId = ref('')
+ const selectedRunId = ref('')
+ const selectedRun = ref<WorkflowRunDetail | null>(null)
++/** 合并后新建的运行都走脚本引擎，这里只读插件持久化摘要 */
++const scriptRuns = ref<WorkflowScriptRunSummary[]>([])
++const selectedScriptRunId = ref('')
++/** 已成功导出产物的运行：失败会移除，下次刷新重试 */
++const exportedScriptRuns = new Set<string>()
++const selectedScriptRun = computed(
++  () => scriptRuns.value.find((run) => run.runId === selectedScriptRunId.value) ?? null,
++)
+ const editorOpen = ref(false)
+ const paramsOpen = ref(false)
+ const saving = ref(false)
+@@ -61,6 +74,7 @@ let generation = 0
+ let listenerGeneration = 0
+ let unlisten: (() => void) | null = null
+ let refreshTimer: ReturnType<typeof setTimeout> | null = null
++let scriptPollTimer: ReturnType<typeof setTimeout> | null = null
+ 
+ const selectedSaved = computed(() => saved.value.find((item) => item.id === selectedSavedId.value) ?? null)
+ const selectedAnalysis = computed(() => {
+@@ -142,16 +156,19 @@ async function refresh(): Promise<void> {
+   if (!props.workspace) {
+     saved.value = []
+     runs.value = []
++    scriptRuns.value = []
+     return
+   }
+   const current = ++generation
+   loading.value = true
+   error.value = ''
+   try {
+-    const [nextCapabilities, nextSaved, nextRuns] = await Promise.all([
++    const [nextCapabilities, nextSaved, nextRuns, nextScriptRuns] = await Promise.all([
+       workflowCapabilities(),
+       listSavedWorkflows(props.workspace),
+       listWorkflowRuns(props.workspace),
++      // 插件未装/旧桌面端时命令不存在：脚本运行列表为空不应拖垮整个面板
++      listWorkflowScriptRuns().catch(() => []),
+     ])
+     if (current !== generation) return
+     if (!nextCapabilities.maxConcurrency || !nextCapabilities.formats.includes('json')) {
+@@ -160,6 +177,11 @@ async function refresh(): Promise<void> {
+     capabilities.value = nextCapabilities
+     saved.value = nextSaved
+     runs.value = nextRuns
++    scriptRuns.value = nextScriptRuns
++    scheduleScriptPoll()
++    for (const run of nextScriptRuns) {
++      if (run.status === 'completed') void exportScriptArtifacts(run)
++    }
+     if (!selectedSavedId.value && nextSaved.length) selectedSavedId.value = nextSaved[0].id
+     if (!selectedRunId.value && nextRuns.length) selectedRunId.value = nextRuns[0].runId
+     if (selectedRunId.value) {
+@@ -182,10 +204,54 @@ function scheduleRefresh(): void {
+   refreshTimer = setTimeout(() => void refresh(), 120)
+ }
+ 
++/**
++ * 脚本运行没有事件推送（旧引擎才走 workflow-event 通道），存在进行中的运行时
++ * 每 2 秒补拉一次摘要；全部结束后自然停止。
++ *
++ * `force` 用于刚发起运行的场景：插件在 slash 命令执行时才写运行记录，首次
++ * refresh 往往还看不到它，无从判断「有没有进行中的运行」。
++ */
++function scheduleScriptPoll(force = false): void {
++  if (scriptPollTimer !== null) return
++  if (!force && !scriptRuns.value.some((run) => run.status === 'running' || run.status === 'pending')) return
++  scriptPollTimer = setTimeout(() => {
++    scriptPollTimer = null
++    void refresh()
++  }, 2000)
++}
++
++/**
++ * 运行完成即把 artifact 落盘（DAG 的产物语义）。脚本沙箱没有文件系统，
++ * 产物内容在返回值里，由宿主写文件；失败不提示，下次刷新重试。
++ */
++async function exportScriptArtifacts(run: WorkflowScriptRunSummary): Promise<void> {
++  if (exportedScriptRuns.has(run.runId)) return
++  exportedScriptRuns.add(run.runId)
++  try {
++    const paths = await exportWorkflowScriptArtifacts(run.runId)
++    if (paths.length > 0) {
++      // 产物落在运行自己的归档目录（不写当前工作区）：路径要让用户找得到
++      const dir = paths[0].replace(/[\\/][^\\/]+$/, '')
++      toast(t('omp.workflowArtifactsExported', { n: paths.length, dir }), { type: 'success' })
++    }
++  } catch {
++    exportedScriptRuns.delete(run.runId)
++  }
++}
++
++/** 选中一条脚本运行：清掉旧引擎的选中，避免详情区同时渲染两套数据 */
++function selectScriptRun(runId: string): void {
++  selectedScriptRunId.value = runId
++  selectedRunId.value = ''
++  selectedRun.value = null
++  tab.value = 'runs'
++}
++
+ async function selectRun(runId: string): Promise<void> {
+   const workspace = props.workspace
+   const currentGeneration = generation
+   selectedRunId.value = runId
++  selectedScriptRunId.value = ''
+   tab.value = 'runs'
+   try {
+     const detail = await getWorkflowRun(workspace, runId)
+@@ -399,15 +465,26 @@ async function launch(): Promise<void> {
+     toast(cause instanceof Error ? cause.message : String(cause), { type: 'warning' })
+     return
+   }
++  const tabId = props.sessionTabId
++  if (!tabId) {
++    toast(t('omp.workflowNoActiveSession'), { type: 'warning' })
++    return
++  }
+   saving.value = true
+   try {
+-    const runId = await startWorkflow(props.workspace, entry.id, args, workflowRuntimeOptions())
+-    const run = await getWorkflowRun(props.workspace, runId)
++    // 合并后的唯一执行引擎：DAG 在这里编译成动态工作流脚本，交给当前会话的
++    // 插件执行（slash 命令不触发模型回合，结果由运行列表轮询）。
++    const compiled = compileWorkflowToScript(entry.definition)
++    if (compiled.warnings.length > 0) toast(compiled.warnings.join('\n'), { type: 'warning' })
++    const name = `wf-${entry.id}-${Date.now().toString(36)}`
++    const scriptPath = await writeWorkflowPendingScript(props.workspace, name, compiled.script)
++    const argsJson = Object.keys(args).length > 0 ? ` ${JSON.stringify(args)}` : ''
++    await sendAgentInput(tabId, `/workflows exec ${scriptPath}${argsJson}`)
+     paramsOpen.value = false
+-    selectedRunId.value = runId
+-    selectedRun.value = run
+     tab.value = 'runs'
+     await refresh()
++    // 运行记录由插件异步落盘；这里不依赖 refresh 的结果，强制补拉一次
++    scheduleScriptPoll(true)
+     toast(t('omp.workflowStarted'), { type: 'success' })
+   } catch (cause) {
+     toast(cause instanceof Error ? cause.message : String(cause), { type: 'error' })
+@@ -501,6 +578,10 @@ function teardown(): void {
+     clearTimeout(refreshTimer)
+     refreshTimer = null
+   }
++  if (scriptPollTimer !== null) {
++    clearTimeout(scriptPollTimer)
++    scriptPollTimer = null
++  }
+ }
+ 
+ onBeforeUnmount(teardown)
+@@ -555,6 +636,25 @@ onDeactivated(teardown)
+             </button>
+           </template>
+           <template v-else>
++            <button
++              v-for="run in scriptRuns"
++              :key="`script:${run.runId}`"
++              type="button"
++              class="workflow-list-item"
++              :class="{ active: run.runId === selectedScriptRunId }"
++              @click="selectScriptRun(run.runId)"
++            >
++              <span class="workflow-list-title">{{ run.workflowName }}</span>
++              <span class="workflow-list-meta">
++                <span class="workflow-status" :class="statusClass(run.status)">{{ statusLabel(run.status) }}</span>
++                <template v-if="run.currentPhase"> · {{ run.currentPhase }}</template>
++                <template v-if="run.tokenTotal"> · {{ formatTokenCount(run.tokenTotal) }}</template>
++                · {{ formatDateTime(run.updatedAt) }}
++              </span>
++            </button>
++            <div v-if="scriptRuns.length && runs.length" class="workflow-script-divider">
++              {{ t('omp.workflowLegacyRuns') }}
++            </div>
+             <button
+               v-for="run in runs"
+               :key="run.runId"
+@@ -617,7 +717,30 @@ onDeactivated(teardown)
+           </template>
+ 
+           <template v-else>
+-            <MyResultState v-if="!selectedRun" type="empty" :title="t('omp.workflowSelectRun')" compact />
++            <template v-if="selectedScriptRun">
++              <div class="workflow-detail-head">
++                <div>
++                  <h3>{{ selectedScriptRun.workflowName }}</h3>
++                  <p>
++                    {{ selectedScriptRun.runId }}
++                    <template v-if="selectedScriptRun.currentPhase"> · {{ selectedScriptRun.currentPhase }}</template>
++                  </p>
++                </div>
++                <span class="workflow-flex" />
++                <span class="workflow-status" :class="statusClass(selectedScriptRun.status)">{{ statusLabel(selectedScriptRun.status) }}</span>
++              </div>
++              <div class="workflow-run-grid">
++                <section>
++                  <h4>{{ t('omp.workflowScriptSummary') }}</h4>
++                  <p v-if="selectedScriptRun.updatedAt">{{ t('omp.workflowLastUpdated') }}: {{ formatDateTime(selectedScriptRun.updatedAt) }}</p>
++                  <p v-if="selectedScriptRun.durationMs">{{ (selectedScriptRun.durationMs / 1000).toFixed(1) }}s</p>
++                  <p v-if="selectedScriptRun.tokenTotal">{{ formatTokenCount(selectedScriptRun.tokenTotal) }} tokens</p>
++                  <p v-if="selectedScriptRun.cost">${{ selectedScriptRun.cost.toFixed(4) }}</p>
++                  <p v-if="selectedScriptRun.sessionFile" class="workflow-path">{{ selectedScriptRun.sessionFile }}</p>
++                </section>
++              </div>
++            </template>
++            <MyResultState v-else-if="!selectedRun" type="empty" :title="t('omp.workflowSelectRun')" compact />
+             <template v-else>
+               <div class="workflow-detail-head">
+                 <div>
+@@ -747,6 +870,7 @@ onDeactivated(teardown)
+ .workflow-flex { flex: 1; }
+ .workflow-grid { min-height: 0; flex: 1; display: grid; grid-template-columns: minmax(210px, 280px) minmax(0, 1fr); border: 1px solid var(--border-base); border-radius: $radius-lg; overflow: hidden; }
+ .workflow-sidebar { overflow: auto; padding: 8px; border-right: 1px solid var(--border-base); background: var(--bg-surface); }
++.workflow-script-divider { margin: $space-1 $space-2; font-size: $fs-xs; color: var(--text-tertiary); }
+ .workflow-list-item { width: 100%; display: flex; flex-direction: column; gap: 4px; text-align: left; border: 1px solid transparent; border-radius: $radius-md; padding: 10px; background: transparent; color: var(--text-primary); cursor: pointer; }
+ .workflow-list-item:hover { background: var(--surface-translucent-hover); }
+ .workflow-list-item.active { background: var(--bg-elevated); border-color: var(--accent); }

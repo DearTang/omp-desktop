@@ -17,6 +17,14 @@ import McpPanel from '@/views/settings/components/McpPanel.vue'
 import { listCapabilities, saveMcpServer } from '@/api/omp/commands'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 
+// 删除确认框不是被测对象：库自绘确认框的 DOM 行为由 myui 自己的测试覆盖，这里直接放行
+const confirmDialogMock = vi.hoisted(() => vi.fn<() => Promise<boolean>>().mockResolvedValue(true))
+
+vi.mock('@/components/MyUI', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/MyUI')>()
+  return { ...actual, confirmDialog: confirmDialogMock }
+})
+
 setupMyUII18n(i18n)
 
 vi.mock('@/api/omp/commands', () => ({
@@ -190,6 +198,7 @@ describe('MCP 面板：删除服务器', () => {
         },
       ],
     } as never)
+    confirmDialogMock.mockClear()
     const wrapper = await mountPanel()
     const store = useOmpSettingsStore()
     store.mcpExcludedFromDefault = ['obsidian', 'keepme']
@@ -204,12 +213,8 @@ describe('MCP 面板：删除服务器', () => {
     expect(removeButton).toBeDefined()
     await removeButton!.trigger('click')
     await flushPromises()
-    // MyUI 的 confirmDialog 透传 ElMessageBox，容器是 .myui-messagebox
-    const confirm = document.body.querySelector<HTMLButtonElement>(
-      '.myui-messagebox .el-message-box__btns button:last-child',
-    )
-    expect(confirm).toBeTruthy()
-    confirm!.click()
+    // 确实问过一次；确认框本身走上面的 mock
+    expect(confirmDialogMock).toHaveBeenCalledTimes(1)
     await flushPromises()
 
     expect(store.mcpExcludedFromDefault).toEqual(['keepme'])

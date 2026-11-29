@@ -429,13 +429,19 @@ pub fn install_sources_path(path: std::path::PathBuf) {
 /// 走缓存：这是转发器的**每请求**路径（每条 plan / MiniMax Code 调用一次），
 /// 每次读盘 + 解析整份配额配置毫无必要。键取文件 mtime（保存配置必然改写它），
 /// 所以设置页改完立刻生效，不需要额外的失效通知。
-fn resolve_profile_at(path: &std::path::Path, provider_id: &str) -> String {
+/// 配置里该 provider **实际绑定**的账号档案；`None` = 配置里没有这条源
+/// （文件缺失 / 解析失败 / 找不到该 provider）。
+///
+/// 与 [`resolve_profile_at`] 的区别：后者把「没找到」回落成 providerId，
+/// 而第二个同线账号绑定的档案**就是它自己的 providerId**——两者同形，
+/// 只比字符串无法区分「配置里没有这条源」与「绑到自己」。
+fn bound_profile_at(path: &std::path::Path, provider_id: &str) -> Option<String> {
     let id = provider_id.trim();
     if id.is_empty() {
-        return String::new();
+        return None;
     }
     let Ok(mtime) = std::fs::metadata(path).and_then(|meta| meta.modified()) else {
-        return id.to_string();
+        return None;
     };
     let mut cache = lock(&PROFILE_CACHE);
     let fresh = matches!(
@@ -455,19 +461,47 @@ fn resolve_profile_at(path: &std::path::Path, provider_id: &str) -> String {
             // 读不出 / 解析失败：不留旧缓存（配置文件已被改坏，旧结论不再成立）
             None => {
                 *cache = None;
-                return id.to_string();
+                return None;
             }
         }
     }
     let Some((_, _, sources)) = cache.as_ref() else {
-        return id.to_string();
+        return None;
     };
     sources
         .iter()
         .find(|source| source.provider_id.trim() == id)
         .map(|source| source.account_profile.trim().to_string())
+}
+
+fn resolve_profile_at(path: &std::path::Path, provider_id: &str) -> String {
+    let id = provider_id.trim();
+    if id.is_empty() {
+        return String::new();
+    }
+    bound_profile_at(path, id)
         .filter(|profile| !profile.is_empty())
         .unwrap_or_else(|| id.to_string())
+}
+
+/// 单条源的登录档案：显式指定 > 配置里该源绑定的档案 > 单源规则。
+///
+/// `bound` = 配置里该源落盘的 account_profile（`None` = 配置里没有这条源）。
+/// 不能用「bound == providerId」判「没有这条源」：第二个同线账号绑定的档案
+/// 就是它自己的 providerId，按单源规则回落会与第一个账号共用同一把会话。
+fn login_profile_of(source: &QuotaSource, bound: Option<String>) -> String {
+    let explicit = source.account_profile.trim();
+    if !explicit.is_empty() {
+        return explicit.to_string();
+    }
+    if source.provider_id.trim().is_empty() {
+        return account_profile_of(source);
+    }
+    match bound {
+        Some(profile) if !profile.trim().is_empty() => profile,
+        Some(_) => source.provider_id.trim().to_string(),
+        None => account_profile_of(source),
+    }
 }
 
 /// 设置页 / 登录流程用：按供应商解析账号档案。
@@ -1706,18 +1740,29 @@ pub async fn quota_default_script(preset: String, source: QuotaSource) -> Result
 /// 必然漂移（前端按 A 登录、Rust 按 B 取数，登录成功却仍说未登录）。
 #[tauri::command]
 pub async fn quota_login_profile(
+    app: tauri::AppHandle,
     preset: String,
     provider_id: String,
     account_profile: Option<String>,
 ) -> Result<QuotaLoginProfile, String> {
+    let explicit = account_profile.unwrap_or_default();
     let source = QuotaSource {
         provider_id,
         preset,
-        account_profile: account_profile.unwrap_or_default(),
+        account_profile: explicit.clone(),
         ..Default::default()
     };
+    // 未显式指定档案时**先查配额配置里该供应商已绑定的那条**：同一家的第二个
+    // 账号（如 zhipu-wu）在配置里绑的是自己的 providerId，按单源规则会回落到
+    // 内置的 `zcode` —— 两个账号共用一把会话，表现就是「登录了却看到别人的额度」。
+    // 配置里没有该源时才走单源规则：这样智谱新供应商仍会落到存量的 `zcode` 档案。
+    let bound = match sources_path(&app) {
+        Ok(path) => bound_profile_at(&path, &source.provider_id),
+        Err(_) => None,
+    };
+    let profile = login_profile_of(&source, bound);
     Ok(QuotaLoginProfile {
-        profile: account_profile_of(&source),
+        profile,
         template: capture_template_profile(&source.preset).unwrap_or_default().to_string(),
     })
 }
@@ -2229,6 +2274,9 @@ mod tests {
 
         assert_eq!(resolve_profile_at(&path, "zhipu-coding-plan"), "zcode");
         assert_eq!(resolve_profile_at(&path, "zhipu-wu"), "zhipu-wu");
+        // 绑定查询要能区分「配置里有这条源」与「没有」：前者即使绑到自己也要如实返回
+        assert_eq!(bound_profile_at(&path, "zhipu-wu"), Some("zhipu-wu".to_string()));
+        assert_eq!(bound_profile_at(&path, "openrouter"), None);
         // 显式绑到别的名字：解析结果必须听配置的，不按 id 猜
         assert_eq!(resolve_profile_at(&path, "minimax"), "minimax-wu");
         // 未登记 / 空 id：回退 id 本身，不误读任何存量会话
@@ -2252,6 +2300,34 @@ mod tests {
         assert_eq!(resolve_profile_at(&path, "minimax"), "minimax");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 登录档案选择：配置里存在的源一律用它的绑定，即使绑定值就是 provider id。
+    ///
+    /// 回归现场：修前把 `bound == providerId` 当「配置里没有该源」的哨兵，
+    /// 第二个同线账号（zhipu-wu）因此回落到内置 `zcode`，两个账号共用一把会话。
+    #[test]
+    fn login_profile_prefers_the_bound_profile_over_the_single_source_rule() {
+        let second = QuotaSource {
+            provider_id: "zhipu-wu".into(),
+            preset: adapters::PRESET_ZHIPU.into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            login_profile_of(&second, Some("zhipu-wu".into())),
+            "zhipu-wu",
+            "绑到自己的第二个同线账号不得回落内置档案"
+        );
+        // 配置里没有这条源：仍走单源规则（智谱新供应商落到存量 zcode）
+        assert_eq!(login_profile_of(&second, None), "zcode");
+        // 显式指定优先
+        let explicit = QuotaSource {
+            account_profile: "custom".into(),
+            ..second.clone()
+        };
+        assert_eq!(login_profile_of(&explicit, Some("zhipu-wu".into())), "custom");
+        // 配置里有源但档案为空（理论上分配时已填）：用自己的 provider id
+        assert_eq!(login_profile_of(&second, Some(String::new())), "zhipu-wu");
     }
 
     /* ---------- 脚本顶部 @quota-requests 声明块 ---------- */

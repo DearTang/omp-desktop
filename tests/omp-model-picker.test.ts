@@ -9,10 +9,12 @@
  *    el-select 且不带 scope id，直接挂在组件上的 scoped 宽度规则静默失效。
  */
 import { describe, expect, it } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { mount, type VueWrapper } from '@vue/test-utils'
 import ElementPlus from 'element-plus'
+import { createPinia, setActivePinia, type Pinia } from 'pinia'
 import { setupMyUII18n } from 'myui'
 import ModelPicker from '@/views/workbench/components/ModelPicker.vue'
+import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { i18n } from '@/languages'
 
 setupMyUII18n(i18n)
@@ -23,13 +25,18 @@ const models = [
   { id: 'gpt-5.2', provider: 'openai' },
 ]
 
-function mountPicker(props: Record<string, unknown> = {}) {
-  return mount(ModelPicker, {
+/** 最近一次挂载：cleanup 时先卸载，避免清空 body 后组件仍收到更新（insertBefore null） */
+let mounted: VueWrapper | null = null
+
+function mountPicker(props: Record<string, unknown> = {}, pinia: Pinia = createPinia()) {
+  setActivePinia(pinia)
+  mounted = mount(ModelPicker, {
     props: { models, modelValue: '', ...props },
     // MyPopover 的内容 teleport 到 body，须挂到 body 上才查得到
     attachTo: document.body,
-    global: { plugins: [i18n, ElementPlus] },
+    global: { plugins: [pinia, i18n, ElementPlus] },
   })
+  return mounted
 }
 
 /** 打开弹层（MyPopover 受控：触发 update:modelValue=true 走宿主状态机） */
@@ -47,8 +54,10 @@ function inBody(selector: string): HTMLElement | null {
   return document.body.querySelector<HTMLElement>(selector)
 }
 
-/** 每个用例后清掉 body 上残留的弹层，避免用例间互相污染 */
+/** 每个用例后先卸载再清掉 body 上残留的弹层，避免用例间互相污染 */
 function cleanup() {
+  mounted?.unmount()
+  mounted = null
   document.body.innerHTML = ''
 }
 
@@ -334,6 +343,109 @@ describe('ModelPicker：选择与事件', () => {
     const rows = document.body.querySelectorAll('.picker-row')
     expect(rows).toHaveLength(1)
     expect(inBody('.my-cascade-menu__list')).toBeNull()
+
+    cleanup()
+  })
+})
+
+describe('ModelPicker：常用模型快捷区', () => {
+  const frequentModels = [
+    { id: 'a', provider: 'p1' },
+    { id: 'b', provider: 'p2' },
+    { id: 'c', provider: 'p3' },
+    { id: 'd', provider: 'p4' },
+  ]
+
+  it('按选择次数展示前 3 个，点一行直接选中并累加偏好', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const settings = useOmpSettingsStore()
+    for (let i = 0; i < 4; i += 1) settings.noteModelChoice('p1/a')
+    for (let i = 0; i < 3; i += 1) settings.noteModelChoice('p2/b')
+    for (let i = 0; i < 2; i += 1) settings.noteModelChoice('p3/c')
+    settings.noteModelChoice('p4/d')
+
+    const wrapper = await openPicker(mountPicker({ models: frequentModels }, pinia))
+    const frequent = document.body.querySelector<HTMLElement>('.picker-frequent')
+    expect(frequent).not.toBeNull()
+    const rows = [...frequent!.querySelectorAll<HTMLElement>('.picker-row')]
+    expect(rows).toHaveLength(3)
+    expect(rows[0].textContent).toContain('p1')
+    expect(rows[1].textContent).toContain('p2')
+    expect(rows[2].textContent).toContain('p3')
+    // 第 4 名不进快捷区
+    expect(frequent!.textContent).not.toContain('p4')
+
+    rows[0].click()
+    await wrapper.vm.$nextTick()
+    expect(wrapper.emitted('update:modelValue')?.[0]).toEqual(['p1/a'])
+    expect(settings.modelChoiceStats['p1/a'].count).toBe(5)
+
+    cleanup()
+  })
+
+  it('统计键与清单只差 provider 大小写时照样命中', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    useOmpSettingsStore().noteModelChoice('P1/a')
+
+    await openPicker(mountPicker({ models: frequentModels }, pinia))
+
+    const rows = document.body.querySelectorAll('.picker-frequent .picker-row')
+    expect(rows).toHaveLength(1)
+    expect(rows[0].textContent).toContain('a')
+
+    cleanup()
+  })
+
+  it('裸 id 的统计（/model 只上报 id）按模型 id 兜底命中', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    useOmpSettingsStore().noteModelChoice('b')
+
+    await openPicker(mountPicker({ models: frequentModels }, pinia))
+
+    const rows = document.body.querySelectorAll('.picker-frequent .picker-row')
+    expect(rows).toHaveLength(1)
+    expect(rows[0].textContent).toContain('b')
+
+    cleanup()
+  })
+
+  it('统计为空时兜底展示当前模型（打开选择器不空着）', async () => {
+    await openPicker(mountPicker({ models: frequentModels, modelValue: 'p2/b' }))
+
+    const rows = document.body.querySelectorAll('.picker-frequent .picker-row')
+    expect(rows).toHaveLength(1)
+    expect(rows[0].textContent).toContain('b')
+
+    cleanup()
+  })
+
+  it('清单里已不存在的偏好不展示（供应商被禁用 / 删除后自动消失）', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    useOmpSettingsStore().noteModelChoice('ghost/gone')
+
+    await openPicker(mountPicker({}, pinia))
+
+    expect(document.body.querySelector('.picker-frequent')).toBeNull()
+
+    cleanup()
+  })
+
+  it('搜索态不展示常用区，避免与平铺结果抢视线', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    useOmpSettingsStore().noteModelChoice('zhipu/glm-5.2')
+
+    const wrapper = await openPicker(mountPicker({}, pinia))
+    expect(document.body.querySelector('.picker-frequent')).not.toBeNull()
+
+    wrapper.findComponent({ name: 'MyPopover' }).findComponent({ name: 'MyInput' }).vm.$emit('update:modelValue', 'glm')
+    await wrapper.vm.$nextTick()
+
+    expect(document.body.querySelector('.picker-frequent')).toBeNull()
 
     cleanup()
   })

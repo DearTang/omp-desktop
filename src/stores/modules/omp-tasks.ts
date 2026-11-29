@@ -7,6 +7,7 @@ import { listSessions } from '@/api/omp/commands'
 import type { SessionMeta } from '@/api/omp/types'
 import { useOmpSettingsStore } from './omp-settings'
 import { useOmpProjectsStore } from './omp-projects'
+import { desktopBaselineAt, ensureDesktopBaseline } from '@/services/omp/desktop-sessions'
 import { normalizeOwnerPath, resolveWorktreeOwners, sameWorkspacePath, worktreeOwnerOf } from '@/services/omp/worktree-owners'
 
 /**
@@ -120,6 +121,12 @@ export const useOmpTasksStore = defineStore('ompdesktop-tasks', {
       const hadTasks = this.tasks.length > 0
       if (!hadTasks) this.loading = true
       try {
+        // 进入扫描即占位：建基线 / 读缓存都要 await，让出事件循环期间不能再放
+        // 第二路扫描进来（强制刷新靠 refreshing 合并成一次补跑）
+        this.refreshing = true
+        // 先建基线再扫列表：本次扫描返回的 owned 才是对照白名单算出来的
+        // （首屏并发点：settings 与侧栏会同时到达这里，ensure 内部单飞）
+        await ensureDesktopBaseline()
         if (!hadTasks) {
           try {
             const cached = await listSessions(300, false)
@@ -130,7 +137,6 @@ export const useOmpTasksStore = defineStore('ompdesktop-tasks', {
           this.loading = false
         }
 
-        this.refreshing = true
         const sessions = await listSessions(300, true)
         this.setTasks(sessions)
         // 工作树会话归到源项目：历史会话 / omp CLI 建的 worktree 没有登记过归属，
@@ -155,7 +161,11 @@ export const useOmpTasksStore = defineStore('ompdesktop-tasks', {
     },
 
     setTasks(sessions: SessionMeta[]) {
+      // 基线没建起来（读盘失败 / 首次同步未完成）时不过滤：宁可多显示，不丢历史
+      const onlyDesktop =
+        useOmpProjectsStore().onlyDesktopSessions && desktopBaselineAt() > 0
       this.tasks = sessions
+        .filter((session) => !onlyDesktop || session.owned === true)
         .filter((session) => !session.title.trimStart().startsWith(SUBAGENT_SESSION_PREFIX))
         .map((session) => ({
           id: session.id,

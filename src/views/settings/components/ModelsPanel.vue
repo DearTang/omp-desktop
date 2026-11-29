@@ -37,8 +37,9 @@ import {
 } from '@/api/omp/commands'
 import { useZaiOauth } from '@/composables/useZaiOauth'
 import { useMinimaxOauth } from '@/composables/useMinimaxOauth'
+import { useAccountLogin } from '@/composables/useAccountLogin'
 import { dropThresholdsForProvider, ensureThresholdsForModels, resolveCompactTiers } from '@/composables/useCompactThresholds'
-import { canInvokeCommands, isTauriRuntime } from '@/api/omp/bridge'
+import { canInvokeCommands, isTauriRuntime, listenChannel } from '@/api/omp/bridge'
 import type {
   ImportedProviderInfo,
   ModelMetadataEntry,
@@ -603,6 +604,31 @@ function handleZaiLoginGranted(apiKey: string, site: ZaiSite): void {
   void recheckZaiAuth()
 }
 
+/* ---------- 控制台账号登录（配额 / 积分 / 重置券的凭据） ----------
+ * 与上面的「模型调用」登录是两套凭据：配额数据读的是登录抓取得到的控制台会话
+ * （`auth_capture` 的 `_token` Cookie），既不等于 API Key，也不等于 Coding Plan
+ * 的 z.ai OAuth。此前这个入口只在悬浮面板取数失败时出现——账号登错但数据读得
+ * 通的状态下，界面里没有任何地方能重新登录（2026-11-28 用户实测）。
+ */
+const accountLogin = useAccountLogin(
+  () => draft.value,
+  (reason) => toast(t('omp.accountLoginFailed', { reason }), { type: 'warning' }),
+)
+const accountLoginPreset = accountLogin.preset
+const accountLoginState = accountLogin.state
+const accountLoginAccount = accountLogin.account
+const accountLoginCapturedAt = accountLogin.capturedAt
+const accountLoginBusy = accountLogin.busy
+let stopAccountLoginEvents: (() => void) | null = null
+/** 事件监听在卸载后才落地时立即释放（listenChannel 的 unlisten 是异步回传的） */
+let accountLoginEventsDisposed = false
+
+async function startAccountLogin(): Promise<void> {
+  if (await accountLogin.start()) {
+    toast(t('omp.accountLoginWindowOpened'), { type: 'info' })
+  }
+}
+
 /**
  * 换供应商就重探两条通道的登录态。
  *
@@ -622,18 +648,29 @@ watch(
     if (!previousId) {
       void recheckZaiAuth()
       void minimaxOauth.refresh()
+      void accountLogin.refresh()
       return
     }
     // 立刻失效旧结论：等网络返回的这段时间也不能显示别家的状态
     zaiAuth.value = { state: 'none', account: '', capturedAt: '', plans: 0 }
     minimaxOauth.state.value = 'none'
     minimaxOauth.expiresAtMs.value = 0
+    accountLogin.reset()
     if (authProbeTimer) clearTimeout(authProbeTimer)
     authProbeTimer = setTimeout(() => {
       authProbeTimer = null
       void recheckZaiAuth()
       void minimaxOauth.refresh()
+      void accountLogin.refresh()
     }, 400)
+  },
+)
+
+/** 通道/端点变化会改变供应商归属（MiniMax ↔ 智谱），账号档案跟着换 */
+watch(
+  () => accountLoginPreset.value,
+  () => {
+    if (draft.value.id.trim()) void accountLogin.refresh()
   },
 )
 
@@ -1926,6 +1963,18 @@ onMounted(() => {
   void recheckZaiAuth()
   // MiniMax Code 登录态同理：进设置先探一次，通道行给出的状态才是当下结论。
   void minimaxOauth.refresh()
+  // 控制台账号（配额 / 积分 / 重置券）：常驻状态行，进设置即刷新
+  void accountLogin.refresh()
+  // 登录窗口抓到 token 后刷新状态行：用户不必手动「重新检查」
+  void listenChannel('auth://token-captured', () => {
+    void accountLogin.refresh()
+  }).then((off) => {
+    if (accountLoginEventsDisposed) {
+      off()
+      return
+    }
+    stopAccountLoginEvents = off
+  })
   // 登录抓 token：状态与捕获事件都由管理对话框自持，这里不再挂钩子
   // 关闭窗口 / 刷新浏览器：未保存时弹原生确认
   window.addEventListener('beforeunload', beforeUnloadHandler)
@@ -1936,8 +1985,11 @@ onDeactivated(() => {
 })
 
 onBeforeUnmount(() => {
+  accountLoginEventsDisposed = true
   window.removeEventListener('beforeunload', beforeUnloadHandler)
   if (authProbeTimer) clearTimeout(authProbeTimer)
+  stopAccountLoginEvents?.()
+  stopAccountLoginEvents = null
   stopProviderResize?.()
   stopProviderResize = null
 })
@@ -2365,6 +2417,26 @@ onBeforeRouteLeave(async () => {
                   {{ t('omp.zaiAuthLogin') }}
                 </MyButton>
               </div>
+              <!--
+                控制台账号：配额 / 积分 / 重置券读的是这套会话（auth_capture 抓的
+                `_token` Cookie），与上面的模型调用凭据（API Key / z.ai OAuth /
+                MiniMax Code OAuth）是两套东西。常驻显示，登错账号时直接重登覆盖。
+              -->
+              <div v-if="accountLoginPreset" class="field-inline account-login-row">
+                <span class="account-login-badge" :class="`is-${accountLoginState}`" role="status">
+                  {{ accountLoginState === 'valid' ? t('omp.accountLoginStateValid') : t('omp.accountLoginStateNone') }}
+                </span>
+                <span v-if="accountLoginAccount" class="zai-auth-account">{{ accountLoginAccount }}</span>
+                <span v-if="accountLoginCapturedAt" class="zai-auth-time">
+                  {{ t('omp.accountLoginCapturedAt', { time: accountLoginCapturedAt }) }}
+                </span>
+                <span class="detail-flex" />
+                <MyButton variant="secondary" size="small" :loading="accountLoginBusy" @click="startAccountLogin">
+                  <MyIcon name="Key" :size="13" decorative />
+                  {{ accountLoginState === 'valid' ? t('omp.accountLoginAgain') : t('omp.accountLogin') }}
+                </MyButton>
+              </div>
+              <p v-if="accountLoginPreset" class="field-hint">{{ t('omp.accountLoginHint') }}</p>
             </div>
           </section>
           <section v-else class="detail-section connection-section readonly-section">
@@ -2754,8 +2826,8 @@ onBeforeRouteLeave(async () => {
         <p v-if="pullVisible.length === 0" class="pull-empty">{{ t('omp.pullNoMatch') }}</p>
       </div>
       <template #footer>
-        <MyButton variant="secondary" size="small" @click="pullOpen = false">{{ t('common.cancel') }}</MyButton>
-        <MyButton variant="primary" size="small" :disabled="pullSelected.length === 0" @click="importPulledModels">
+        <MyButton variant="secondary" @click="pullOpen = false">{{ t('common.cancel') }}</MyButton>
+        <MyButton variant="primary" :disabled="pullSelected.length === 0" @click="importPulledModels">
           {{ t('omp.pullImportSelected', { n: pullSelected.length }) }}
         </MyButton>
       </template>
@@ -2822,8 +2894,8 @@ onBeforeRouteLeave(async () => {
         </label>
       </div>
       <template #footer>
-        <MyButton variant="secondary" size="small" @click="modelEdit.open = false">{{ t('common.cancel') }}</MyButton>
-        <MyButton variant="primary" size="small" @click="saveModelEdit">{{ t('common.save') }}</MyButton>
+        <MyButton variant="secondary" @click="modelEdit.open = false">{{ t('common.cancel') }}</MyButton>
+        <MyButton variant="primary" @click="saveModelEdit">{{ t('common.save') }}</MyButton>
       </template>
     </MyDialog>
   </div>
@@ -3252,7 +3324,7 @@ onBeforeRouteLeave(async () => {
   display: flex;
   align-items: center;
   justify-content: flex-start;
-  gap: $space-1;
+  gap: $space-2;
   min-width: 0;
   background: transparent;
   border-left: 1px solid var(--border-subtle);
@@ -3752,13 +3824,15 @@ onBeforeRouteLeave(async () => {
   flex-shrink: 0;
 }
 
-/* z.ai 登录态行：常驻在通道选择下方，三种状态各一色 */
-.zai-auth-row {
+/* z.ai 登录态行 / 控制台账号行：视觉同一套，语义各自独立（测试与样式都按语义定位） */
+.zai-auth-row,
+.account-login-row {
   gap: $space-2;
   flex-wrap: wrap;
 }
 
-.zai-auth-badge {
+.zai-auth-badge,
+.account-login-badge {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -3769,7 +3843,8 @@ onBeforeRouteLeave(async () => {
   white-space: nowrap;
 }
 
-.zai-auth-badge.is-valid {
+.zai-auth-badge.is-valid,
+.account-login-badge.is-valid {
   color: var(--success);
   border-color: var(--success);
 }
@@ -3779,7 +3854,8 @@ onBeforeRouteLeave(async () => {
   border-color: var(--warning, #f0a020);
 }
 
-.zai-auth-badge.is-none {
+.zai-auth-badge.is-none,
+.account-login-badge.is-none {
   color: var(--text-tertiary);
 }
 

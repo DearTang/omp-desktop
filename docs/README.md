@@ -24,6 +24,7 @@
 | [06-conventions.md](./06-conventions.md) | 命名/TS 纪律/权限/keepAlive/菜单与后端适配约定 |
 | [12-design-review.md](./12-design-review.md) | 开发前设计质疑闸门：设计红线单一权威清单 + 触发条件（ompDesktop） |
 | [13-ui-iteration-workflow.md](./13-ui-iteration-workflow.md) | 界面改动验收：三档看效果（浏览器预览 / tauri dev / 测试包）与选档规则（ompDesktop） |
+| [dynamic-workflows.md](./dynamic-workflows.md) | 动态工作流：DAG 编译成脚本、运行记录与产物、内置技能与排障（ompDesktop） |
 | [quota-extractor.md](./quota-extractor.md) | 配额提取脚本：安全模型（boa 沙箱边界与知情同意）、脚本 API、四家默认脚本与存量迁移（ompDesktop） |
 | [remote-access.md](./remote-access.md) | 远程访问（手机/浏览器 → 桌面端）：拓扑、命令代理、三档白名单、构建部署 |
 | [packing.md](./packing.md) | 打包发布流水线：触发词、确认门、令牌位置、步骤 |

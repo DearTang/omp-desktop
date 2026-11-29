@@ -39,6 +39,20 @@ export function setTranscriptNoticeHandler(handler: TranscriptNoticeHandler | nu
 }
 
 /**
+ * 会话文件出现/变化的出口（与 notice 同一注入风格）。
+ *
+ * 记账（`desktop-sessions`）依赖 commands 与 session-registry；transcript 是
+ * 纯解析层，被 model-catalog 等间接引入，不能直接拖这两条依赖进来。
+ * 由 rpc-client 注册实际实现。
+ */
+type SessionFileObserver = (file: string) => void
+let sessionFileObserver: SessionFileObserver | null = null
+
+export function setSessionFileObserver(handler: SessionFileObserver | null): void {
+  sessionFileObserver = handler
+}
+
+/**
  * 工具参数 / 输出文本的硬上限（字符）。
  *
  * 2026-11-17 OOM 定案（转储 `EBWebView/Crashpad/reports/67669b0b-…dmp`，
@@ -248,6 +262,9 @@ export interface ChatMessage {
   completedAt?: number
   /** role=command：触发该输出的斜杠命令行，如 `/fast on` */
   command?: string
+  /** role=system 且来自扩展的 custom 消息：保留 customType 供渲染层区分
+   *  （workflow-result / workflows 是 omp-dynamic-workflows 的运行结果与命令输出） */
+  customType?: string
   /** 该条 assistant 消息的 token 消耗（帧内 usage；问题小结 = 轮内各条之和） */
   usage?: number
 }
@@ -1556,7 +1573,11 @@ export function applySnapshot(state: TranscriptState, snapshot: unknown): void {
   if (typeof snapshot.isStreaming === 'boolean') status.streaming = snapshot.isStreaming
   if (typeof snapshot.sessionId === 'string') status.sessionId = snapshot.sessionId
   if (typeof snapshot.sessionName === 'string') status.sessionName = snapshot.sessionName
-  if (typeof snapshot.sessionFile === 'string') status.sessionFile = snapshot.sessionFile
+  if (typeof snapshot.sessionFile === 'string') {
+    status.sessionFile = snapshot.sessionFile
+    // 会话此刻归桌面端所有：记账后才会出现在「只显示桌面端会话」的列表里
+    sessionFileObserver?.(snapshot.sessionFile)
+  }
   if (typeof snapshot.fastMode === 'boolean') status.fastMode = snapshot.fastMode
   if (typeof snapshot.fastModeEnabled === 'boolean') status.fastMode = snapshot.fastModeEnabled
   if (typeof snapshot.tokensPerSecond === 'number') status.tokensPerSecond = snapshot.tokensPerSecond
@@ -2397,7 +2418,11 @@ function applySessionEventGroup(state: TranscriptState, frame: RawFrame, type: s
     case 'session_info_update': {
       state.status.sessionId = str(frame, 'sessionId') || state.status.sessionId
       state.status.sessionName = str(frame, 'sessionName', 'title') || state.status.sessionName
-      state.status.sessionFile = str(frame, 'sessionFile') || state.status.sessionFile
+      const file = str(frame, 'sessionFile')
+      if (file) {
+        state.status.sessionFile = file
+        sessionFileObserver?.(file)
+      }
       break
     }
     case 'model_changed': {
@@ -2940,6 +2965,13 @@ function pushEngineNote(state: TranscriptState, raw: RawFrame, fallbackKey: stri
   // （eval-state-context 等内部 system-reminder 全是这一类），omp TUI 的渲染器同样按它
   // 过滤；这里漏判就会把内部上下文当成人看的提示行摊在对话里。缺省按可见处理。
   if (str(raw, 'role') === 'custom' && bool(raw, 'display') === false) return
+  // 工作流扩展的 custom 消息不是引擎笔记：命令输出与后台结果原样展示，
+  // 渲染层按 customType 决定样式（结果里的落盘路径/URL 要能点开）。
+  const customType = str(raw, 'customType')
+  if (customType === 'workflow-result' || customType === 'workflows') {
+    pushWorkflowNote(state, raw, customType)
+    return
+  }
   const rawId = str(raw, 'id')
   if (rawId && findMessage(state, rawId)) return
   const detail = engineNoteText(str(raw, 'summary', 'content', 'text'))
@@ -2966,6 +2998,40 @@ function pushEngineNote(state: TranscriptState, raw: RawFrame, fallbackKey: stri
   }
   pushSystem(state, text)
   if (rawId) state.messages[state.messages.length - 1].id = rawId
+}
+
+/**
+ * 扩展自定义消息（customType=workflow-result / workflows）落成一条系统行。
+ *
+ * 与引擎笔记的区别：正文就是给用户看的产物（后台结果、命令清单），不能套
+ * 「引擎提示：」壳，也不做摘要——完整正文留给渲染层的 Markdown 与折叠处理。
+ */
+function pushWorkflowNote(state: TranscriptState, raw: RawFrame, customType: string): void {
+  const rawId = str(raw, 'id')
+  if (rawId && findMessage(state, rawId)) return
+  const detail = engineNoteText(field(raw, 'content') ?? field(raw, 'text'))
+  if (!detail) return
+  const text = clampMessageText(detail)
+  if (!rawId) {
+    const tail = state.messages.slice(-20)
+    if (
+      tail.some(
+        (message) => message.role === 'system' && message.customType === customType && message.text === text,
+      )
+    ) {
+      return
+    }
+  }
+  state.messages.push({
+    id: rawId ?? `workflow-${state.messages.length}-${Date.now()}`,
+    role: 'system',
+    customType,
+    text,
+    thinking: '',
+    tools: [],
+    streaming: false,
+    timestamp: timestampOf(raw),
+  })
 }
 
 /** 结构性条目的 content 可能是字符串，也可能是 ContentBlock 数组 */
@@ -3218,6 +3284,10 @@ function applyMessageEvent(state: TranscriptState, phase: string, frame: RawFram
   if (!target || !target.streaming) {
     target = ensureMessage(state, `assistant-${state.messages.length}-${Date.now()}`, 'assistant')
   }
+  // 帧内 timestamp（omp 打的时刻）优先，与 user 分支同一契约：历史分页合并按
+  // 「角色 + 时间戳」去重，实时副本用客户端时钟就永远对不上同一条历史消息
+  const frameTimestamp = timestampOf(message)
+  if (frameTimestamp !== undefined) target.timestamp = frameTimestamp
 
   if (Array.isArray(field(message, 'content'))) {
     // 每帧 message.content 是完整累积内容：权威重建（工具卡片 upsert 幂等）。

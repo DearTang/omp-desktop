@@ -2265,6 +2265,35 @@ describe('omp 结构性条目渲染（compactionSummary / branchSummary / custom
     expect(state.messages).toHaveLength(1)
     expect(state.messages[0].text).toContain('阻塞项：缺少回归测试')
   })
+
+  // 工作流扩展（omp-dynamic-workflows）把后台结果与命令输出走 custom 消息：
+  // 它们是用户要读的产物，不能被「引擎提示：…」的外壳包住。
+  it('workflow-result / workflows 保留 customType 且不套引擎提示壳', () => {
+    const state = createTranscriptState()
+    applyFrame(state, {
+      type: 'message_end',
+      message: {
+        id: 'wf-1',
+        role: 'custom',
+        customType: 'workflow-result',
+        display: true,
+        content: '✓ Background workflow "probe_one" finished (1 agents · 3.6s).\n\nOK',
+      },
+    } as never)
+
+    expect(state.messages).toHaveLength(1)
+    expect(state.messages[0].role).toBe('system')
+    expect(state.messages[0].customType).toBe('workflow-result')
+    expect(state.messages[0].text).toContain('Background workflow')
+    expect(state.messages[0].text).not.toContain('引擎提示')
+
+    mergeHistoryPage(state, [
+      { id: 'wf-2', role: 'custom', customType: 'workflows', content: 'No workflow runs yet.' },
+    ])
+    const command = state.messages[1]
+    expect(command.customType).toBe('workflows')
+    expect(command.text).toBe('No workflow runs yet.')
+  })
 })
 
 /**

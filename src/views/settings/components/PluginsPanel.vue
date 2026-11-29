@@ -3846,7 +3846,7 @@ function openInstall(): void {
   flex-shrink: 0;
   display: flex;
   align-items: center;
-  gap: $space-1;
+  gap: $space-2;
 }
 
 .plugin-installed-tag {

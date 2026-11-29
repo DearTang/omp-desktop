@@ -303,7 +303,11 @@ export function autoSyncProjects(
  */
 export function startSessionSyncLoop(): () => void {
   stopSessionSyncLoop()
-  const intervalMs = Math.max(MIN_INTERVAL_MINUTES, useOmpSessionSyncStore().autoIntervalMinutes) * 60_000
+  // 持久化值可能缺失或被手改（localStorage 任何脚本都能碰）：
+  // NaN 会让 setInterval 变成 0ms，把整条同步链路打成忙轮询
+  const configured = Number(useOmpSessionSyncStore().autoIntervalMinutes)
+  const minutes = Number.isFinite(configured) ? configured : MIN_INTERVAL_MINUTES
+  const intervalMs = Math.max(MIN_INTERVAL_MINUTES, minutes) * 60_000
   const tick = async () => {
     // 检查后立即置位：置位若放在多个 await 之后，慢同步撞上下一次
     // interval 时会重入，同一批会话被推两遍。

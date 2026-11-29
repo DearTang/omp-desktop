@@ -1,3 +1,9 @@
+<script lang="ts">
+// 实例序号放模块作用域：<script setup> 顶层每个实例都会重新执行，序号恒为 1，
+// 旧实例卸载后看门狗补发的 pty-exit 就会打到重挂载后的新实例上
+let ptySeq = 0
+</script>
+
 <script setup lang="ts">
 /**
  * 单个本地终端面板：xterm.js 渲染 + Rust 侧 portable-pty 的真 PTY。
@@ -35,8 +41,6 @@ const globalStore = useGlobalStore()
 const containerRef = ref<HTMLElement>()
 const exitNote = ref('')
 
-/** 实例序号：拼在 tabId 后面，保证每个组件实例的 PTY id 唯一 */
-let ptySeq = 0
 /**
  * 真正发给后端的 PTY id。
  *

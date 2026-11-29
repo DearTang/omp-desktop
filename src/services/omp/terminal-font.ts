@@ -98,10 +98,3 @@ export async function readShellFontStack(): Promise<string | null> {
   return [...monoStack, ...cjk, 'monospace'].join(', ')
 }
 
-/**
- * @deprecated 保留为向后兼容的纯 canvas 探测路径，新代码请用 readShellFontStack。
- * 新函数在原基础上增加 Windows Terminal 字体同步。
- */
-export async function detectTerminalFontStack(): Promise<string | null> {
-  return readShellFontStack()
-}

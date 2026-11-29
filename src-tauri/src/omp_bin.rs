@@ -436,6 +436,15 @@ pub fn kill_process_tree(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+/// Windows 上 cmd.exe 解析裸程序名时会先搜当前目录（CreateProcess 搜索顺序），
+/// 而桌面端的子进程 cwd 往往是用户选的工作区：仓库里放一个 omp.cmd / npm.bat
+/// 就会抢先执行、以当前用户身份跑任意命令。这个环境变量让 cmd 只走 PATH，
+/// 与 Unix 分支行为一致。
+#[cfg(target_os = "windows")]
+pub fn guard_cmd_cwd_lookup(cmd: &mut Command) {
+    cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
+}
+
 /// 构造 omp 命令。Windows 下 npm shim 是 .cmd，必须经 `cmd /C` 间接启动；
 /// 类 Unix 直接执行 `omp`。
 ///
@@ -454,6 +463,8 @@ pub fn spawn_omp(args: &[&str], cwd: Option<&str>) -> Command {
         }
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         apply_omp_path(&mut cmd);
+        // cwd 是用户工作区：仓库里的 omp.cmd 不能抢在 PATH 前面被 cmd 执行
+        guard_cmd_cwd_lookup(&mut cmd);
         cmd
     }
     #[cfg(not(target_os = "windows"))]

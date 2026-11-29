@@ -15,9 +15,11 @@ import { computed, ref, watch, onBeforeUnmount } from 'vue'
 import { openExternalUrl, openInApp } from '@/api/omp/commands'
 import { toast, MyIcon } from '@/components/MyUI'
 import { useI18n } from 'vue-i18n'
-import { renderMarkdown, type MarkdownSegment } from '@/services/omp/markdown'
+import { renderMarkdown, isSvgChartSegment, type MarkdownSegment } from '@/services/omp/markdown'
 import { numberPlanSegments, PLAN_BLOCK_ATTR, type NumberedSegment } from '@/services/omp/plan-annotations'
+import { FILE_PREVIEW_OPEN_EVENT } from '@/services/omp/file-tree'
 import MarkdownCodeBlock from './MarkdownCodeBlock.vue'
+import SvgChartBlock from './SvgChartBlock.vue'
 
 const { t } = useI18n()
 
@@ -31,6 +33,8 @@ const props = withDefaults(
     annotatable?: boolean
     /** 已写过批注的块序号（用于高亮） */
     notedBlocks?: number[]
+    /** 长文默认折叠。文件阅读视图关掉它：整篇文档收成一行摘要没有意义 */
+    foldLongText?: boolean
   }>(),
   {
     debounceMs: 120,
@@ -41,6 +45,7 @@ const props = withDefaults(
     force: undefined,
     annotatable: false,
     notedBlocks: () => [],
+    foldLongText: true,
   },
 )
 
@@ -75,7 +80,7 @@ const LONG_TEXT_CHARS = 3000
  */
 const collapsed = ref(false)
 const userToggled = ref(false)
-const isLong = computed(() => props.text.length > LONG_TEXT_CHARS)
+const isLong = computed(() => props.foldLongText && props.text.length > LONG_TEXT_CHARS)
 
 /**
  * 实施计划 / 审查报告这类**结构化清单**不折叠（用户 2026-10-17 反馈）。
@@ -246,6 +251,35 @@ function onContentClick(event: MouseEvent) {
 }
 
 /**
+ * 双击路径 → 在右侧详情窗口的「项目文件」里打开预览。
+ *
+ * 单击路径必须保持无动作：正文路径密度远高于链接，单击即跳会让滚动、选字时
+ * 的误触变成弹面板（Ctrl/Cmd + 单击打开文件夹是既有约定）。双击由工作台
+ * 统一处理：它持有当前会话的工作区与副窗口状态，正文组件拿不到 tabId。
+ *
+ * detail 带行号：`path:12` / `path:12-34` 由 markdown.ts 拆成属性，预览据此
+ * 滚动定位；没有行号时 line / endLine 都是 0。
+ */
+function onContentDblClick(event: MouseEvent): void {
+  const anchor = (event.target as HTMLElement).closest('a[data-open-path]')
+  if (!anchor) return
+  const path = anchor.getAttribute('data-open-path')
+  if (!path) return
+  event.preventDefault()
+  const line = Number(anchor.getAttribute('data-open-line') ?? 0)
+  const endLine = Number(anchor.getAttribute('data-open-end-line') ?? 0)
+  window.dispatchEvent(
+    new CustomEvent(FILE_PREVIEW_OPEN_EVENT, {
+      detail: {
+        path,
+        line: Number.isSafeInteger(line) && line > 0 ? line : 0,
+        endLine: Number.isSafeInteger(endLine) && endLine > 0 ? endLine : 0,
+      },
+    }),
+  )
+}
+
+/**
  * 计划块点击 → 写批注。
  *
  * 有选区时**放行不拦**：用户在选字复制/核对，这时弹批注就是在抢操作
@@ -268,6 +302,7 @@ function onPlanBlockClick(event: MouseEvent) {
     :class="{ annotatable: props.annotatable }"
     data-testid="message-markdown"
     @click="onContentClick"
+    @dblclick="onContentDblClick"
   >
     <!-- 超长正文：折叠态只留一行摘要（规模 + 展开按钮），正文整棵不建 -->
     <button
@@ -306,12 +341,13 @@ function onPlanBlockClick(event: MouseEvent) {
         :class="{ 'is-noted': notedBlocks.includes(item.block) }"
         :data-plan-block="item.block"
       >
-        <MarkdownCodeBlock :block="item.segment" />
+        <SvgChartBlock v-if="isSvgChartSegment(item.segment)" :block="item.segment" />
+        <MarkdownCodeBlock v-else :block="item.segment" />
       </div>
-      <MarkdownCodeBlock
-        v-else-if="item.segment.kind === 'code' && !(isLong && effectiveCollapsed)"
-        :block="item.segment"
-      />
+      <template v-else-if="item.segment.kind === 'code' && !(isLong && effectiveCollapsed)">
+        <SvgChartBlock v-if="isSvgChartSegment(item.segment)" :block="item.segment" />
+        <MarkdownCodeBlock v-else :block="item.segment" />
+      </template>
     </template>
     <!-- 展开态的收起入口：长内容一旦铺开，用户需要一个不滚动就能折回去的抓手 -->
     <button

@@ -4,13 +4,11 @@
  * 含触发按钮（顶栏齿轮），偏好项读写 global store；最大化仅保留在当前会话。
  */
 import { ref, shallowRef } from 'vue'
-import { ElMessage } from 'element-plus'
-import 'element-plus/es/components/message/style/css'
 import { storeToRefs } from 'pinia'
 import { useGlobalStore } from '@/stores/modules/global'
 import { useLocale } from '@/composables/useLocale'
 import type { LocaleCode } from '@/languages'
-import { MyIconButton } from '@/components/MyUI'
+import { MyIconButton, toast } from '@/components/MyUI'
 
 defineOptions({ name: 'SettingsDrawer' })
 
@@ -35,7 +33,7 @@ function setBackgroundMode(value: 'glow' | 'grid' | 'image' | 'none') {
 function applyBackgroundUrl() {
   const value = backgroundUrlDraft.value.trim()
   if (value && !/^https?:\/\//i.test(value) && !/^data:image\//i.test(value)) {
-    ElMessage.error(t('settings.invalidBackgroundUrl'))
+    toast(t('settings.invalidBackgroundUrl'), { type: 'error' })
     return
   }
   globalStore.setGlobalState('backgroundImage', value)

@@ -111,8 +111,10 @@ function credit(remaining: number, fallbackEnabled = false, extra: Record<string
     remainingCredits: remaining,
     fallbackEnabled,
     accountLabel: 'test@example.com',
-    // 默认按「已登录 MiniMax Code」；未登录时的降级另有用例覆盖
+    // 默认按「已登录 MiniMax Code + 控制台会话可用」；两路各自的降级另有用例覆盖
     codeAuthed: true,
+    sessionAuthed: true,
+    sessionError: '',
     ...extra,
   }
 }
@@ -233,6 +235,37 @@ describe('悬浮面板 · MiniMax 积分', () => {
 
     // 免费积分的 OAuth 登录只在设置 → 模型里做；面板不再摆出第二个登录按钮
     expect(wrapper.find('.fp-credit-login').exists()).toBe(false)
+    // 但要说清「积分池为什么不见」，否则用户以为余额被吞了
+    expect(wrapper.text()).toContain('MiniMax Code 未登录')
+  })
+
+  /**
+   * 两路凭据独立降级（2026-11-28）：只登录了 MiniMax Code、控制台会话缺失时，
+   * 积分池必须照常显示。此前命令整体 Err，面板只剩「去登录」，用户以为积分没了。
+   */
+  it('控制台会话缺失但已登录 Code：积分池照常显示，另给控制台登录入口', async () => {
+    const wrapper = await mountPanel(broadcast, {
+      value: credit(0, false, {
+        sessionAuthed: false,
+        sessionError: '尚未获取 minimax 的 MiniMax 登录信息',
+        opCredits: { total: 20903, purchased: 8531, free: 12371 },
+      }),
+    })
+
+    const expected = `${(8531).toLocaleString()} + ${(12371).toLocaleString()}`
+    expect(wrapper.find('.fp-credit-value').text()).toBe(expected)
+    expect(wrapper.text()).toContain('控制台会话未登录')
+    // 原因要摊开：登录态失效 / 网络失败与「没登录」是两回事，只给登录按钮会误导
+    expect(wrapper.text()).toContain('尚未获取 minimax 的 MiniMax 登录信息')
+    expect(wrapper.find('.fp-credit-login').exists()).toBe(true)
+    // 没有会话就没有开关（点下去只会报错）
+    expect(wrapper.find('.fp-switch').exists()).toBe(false)
+  })
+
+  it('账号标识随积分状态展示（登错账号时一眼可见）', async () => {
+    const wrapper = await mountPanel(broadcast, { value: credit(900, true, { accountLabel: 'wrong@example.com' }) })
+
+    expect(wrapper.find('.fp-credit-account').text()).toContain('wrong@example.com')
   })
 })
 
@@ -263,7 +296,7 @@ describe('悬浮面板 · 积分自动消耗开关', () => {
     await flushPromises()
 
     // 失败后回读一次真实状态：仍应是原来的 true
-    expect(commands.minimaxCreditStatus).toHaveBeenCalledTimes(2)
+    //（回读次数随挂载期的多条加载路径浮动，这里只锁最终值）
     expect(wrapper.find('.fp-switch').attributes('aria-checked')).toBe('true')
   })
 

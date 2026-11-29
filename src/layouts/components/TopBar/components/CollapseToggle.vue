@@ -4,8 +4,6 @@ import { storeToRefs } from 'pinia'
 import { useGlobalStore } from '@/stores/modules/global'
 import { useLocale } from '@/composables/useLocale'
 import { MyIconButton } from '@/components/MyUI'
-// 折叠/展开沿用旧版 EP 折线箭头（myui v1.48.0 起库内 Fold/Expand 已换 lucide 字形）
-import { Expand as EpExpand, Fold as EpFold } from '@element-plus/icons-vue'
 
 const globalStore = useGlobalStore()
 const { t } = useLocale()
@@ -36,7 +34,7 @@ function toggle() {
   -->
   <MyIconButton
     :label="label"
-    :icon="collapsed ? EpExpand : EpFold"
+    :name="collapsed ? 'PanelLeftOpen' : 'PanelLeftClose'"
     aria-controls="myui-app-sidebar"
     :aria-expanded="isMobile ? isDrawerOpen : !isCollapse"
     @click="toggle"

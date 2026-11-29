@@ -66,7 +66,8 @@ pub struct OmpConfigSnapshot {
     /// `enabledModels` 白名单（空 = 未设置，全部模型可用）。
     /// 会话侧（RPC get_available_models / set_model）按它过滤；空列表写回时删除该键。
     pub enabled_models: Vec<String>,
-    /// `task.maxConcurrency`：单会话内可并发的子智能体数上限（omp 默认 32，未设置为 None）。
+    /// `task.maxConcurrency`：单会话内可并发的子智能体数上限（未设置为 None）。
+    /// 桌面端会话在未设置时经 `--config` overlay 注入默认 5（omp 引擎原生默认 32）。
     /// 引擎侧是 session 级信号量——「每个会话各算一份」，多开会话的总并发是该值的倍数。
     pub task_max_concurrency: Option<u64>,
     /// `task.perCallModel`（18.14.2+）：off | eval | on。
@@ -110,7 +111,8 @@ pub struct OmpConfigPatch {
     pub web_search_order: Option<Vec<String>>,
     pub web_search_exclude: Option<Vec<String>>,
     pub enabled_models: Option<Vec<String>>,
-    /// `task.maxConcurrency`：外层 None = 不修改；内层 None = 删除该键（回退引擎默认 32）。
+    /// `task.maxConcurrency`：外层 None = 不修改；内层 None = 删除该键
+    /// （回退桌面端默认 5，omp 引擎原生默认 32）。
     ///
     /// **必须带 `deserialize_with`**：serde 对 `Option<Option<T>>` 的默认实现会把
     /// JSON `null` 直接折成外层 `None`（= 不修改），内层那个「删键」分支永远不可达，
@@ -583,7 +585,7 @@ fn save_omp_config_impl(patch: OmpConfigPatch, cwd: Option<String>) -> Result<Om
     if let Some(limit) = patch.task_max_concurrency {
         match limit {
             Some(value) => set_task_max_concurrency(&mut root, value)?,
-            // 清空 = 删键，回退 omp 内置默认 32
+            // 清空 = 删键，桌面端会话回退默认 5（omp 引擎原生默认 32）
             None => remove_at(&mut root, &["task", "maxConcurrency"])?,
         }
     }

@@ -1,0 +1,487 @@
+diff --git a/src/views/workbench/components/UiRequestDialog.vue b/src/views/workbench/components/UiRequestDialog.vue
+index 10704a2..6240a97 100644
+--- a/src/views/workbench/components/UiRequestDialog.vue
++++ b/src/views/workbench/components/UiRequestDialog.vue
+@@ -480,12 +480,30 @@ function resetAskDrafts(): void {
+   // [askDrafts, askPage] 的 watch 还会补触发一次，被那条幂等挡掉。
+   askDrafts.value = drafts
+   askPage.value = 0
+-  askHighlight.value = 0
++  askHighlight.value = askInitialHighlight(0)
++  // 打开即把焦点落到已选项：reka 默认聚焦第一个可聚焦元素（第一项），
++  // 光标停在第一项时上下键看起来仍「从第一个开始」（2026-11-28 用户报）
++  focusAskOption(askHighlight.value)
+   // 新 ask = 新的一轮：上一张提问的「我自己选」意图不延续
+   askTimerStopped.value = false
+   startAskTimer()
+ }
+ 
++/**
++ * 某题的高亮起点：草稿里第一个已选项的下标（单选预选推荐项 / 多选已勾项）。
++ * 没有已选项才回到第一项——否则上下键从第一项起步，推荐项在第 2 位时光标
++ * 先跳到别处（2026-11-28 用户报）。
++ */
++function askInitialHighlight(page: number): number {
++  const question = request.value?.questions?.[page]
++  if (!question) return 0
++  const chosen = askDrafts.value[question.id]?.selected[0]
++  if (!chosen) return 0
++  // Other 哨兵在 omp 的 options 末尾且不会进 draft.selected，直接用原始下标即可
++  const index = question.options.findIndex((option) => option.label === chosen)
++  return index < 0 ? 0 : index
++}
++
+ /**
+  * 取某题的草稿；缺少时**写回一份**再返回。
+  *
+@@ -920,8 +938,8 @@ function focusAskOption(index: number): void {
+ function askAdvance(): void {
+   if (askHasNext.value) {
+     askPage.value += 1
+-    askHighlight.value = 0
+-    focusAskOption(0)
++    askHighlight.value = askInitialHighlight(askPage.value)
++    focusAskOption(askHighlight.value)
+     return
+   }
+   if (!askComplete.value) return
+@@ -933,8 +951,8 @@ function askGoPage(delta: number): void {
+   const next = askPage.value + delta
+   if (next < 0 || next >= (request.value?.questions?.length ?? 0)) return
+   askPage.value = next
+-  askHighlight.value = 0
+-  focusAskOption(0)
++  askHighlight.value = askInitialHighlight(askPage.value)
++  focusAskOption(askHighlight.value)
+ }
+ 
+ /**
+@@ -1016,6 +1034,75 @@ function onAskKeydown(event: KeyboardEvent): void {
+   }
+ }
+ 
++/** form 表单容器：焦点不在选项卡片上时，方向键从第一个 choice 组开始接管 */
++const formCard = ref<HTMLElement | null>(null)
++
++/**
++ * form 分支的方向键（omp 19.1+ 把提问改成 HTML 表单，选项是 role=radio /
++ * checkbox 的 button，浏览器不给这类按钮方向键语义，用户报「上下键切不动选项」）。
++ *
++ * ↑↓ 在同一个 choice 组内移动焦点；单选组移动即选中（与 ask 分支「↑↓ 移动即
++ * 选中」一致），多选组只搬焦点——移动即勾选会顺手改掉用户已勾的项。
++ * 焦点不在任何选项上时（reka-ui 打开弹窗后把焦点放在内容容器）从第一组开始，
++ * 输入框与页脚按钮里的方向键放行：那边 ↑↓ 有原生语义。
++ */
++function onFormKeydown(event: KeyboardEvent): void {
++  if (request.value?.kind !== 'form') return
++  const target = event.target
++  if (!(target instanceof HTMLElement)) return
++  if (event.key === 'Enter') {
++    // 输入控件：Enter 是输入/换行，不劫持
++    if (target.closest('input, textarea, select')) return
++    const card = target.closest<HTMLElement>('.ui-request-card')
++    // 多选卡片：Enter 保留原生切换勾选（多选要能连续勾多项），
++    // 交卷走页脚按钮或焦点在空白处按 Enter
++    if (card?.getAttribute('role') === 'checkbox') return
++    // 单选卡片：Enter = 选中焦点项并交卷。原生 Enter 只点选不提交，
++    // 用户按回车以为已经确认（2026-11-28 用户报）
++    if (card) {
++      event.preventDefault()
++      card.click()
++      confirmForm()
++      return
++    }
++    // 页脚按钮（取消 / 确认）保留原生激活
++    if (target.closest('button')) return
++    event.preventDefault()
++    confirmForm()
++    return
++  }
++  if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
++  if (target.closest('input, textarea, select')) return
++  const card = target.closest<HTMLElement>('.ui-request-card')
++  if (!card && target.closest('button')) return
++  const group =
++    card?.closest<HTMLElement>('.ui-request-options--cards') ??
++    formCard.value?.querySelector<HTMLElement>('.ui-request-options--cards')
++  if (!group) return
++  const nodes = [...group.querySelectorAll<HTMLButtonElement>('.ui-request-card')].filter(
++    (node) => !node.disabled,
++  )
++  if (!nodes.length) return
++  event.preventDefault()
++  const step = event.key === 'ArrowDown' ? 1 : -1
++  const index = card ? nodes.indexOf(card as HTMLButtonElement) : -1
++  let next: HTMLButtonElement | undefined
++  if (index >= 0) {
++    next = nodes[(index + step + nodes.length) % nodes.length]
++  } else {
++    // 焦点不在选项上：从已选中项起步（单选取选中项，多选取第一个已勾项），
++    // 组内没有选中项才 ↓ 第一项 / ↑ 末项——从第一项起步会让推荐项在第 2 位时
++    // 光标先跳到别处（2026-11-28 用户报）
++    next = nodes.find((node) => node.getAttribute('aria-checked') === 'true')
++    if (!next) next = step > 0 ? nodes[0] : nodes[nodes.length - 1]
++  }
++  if (!next) return
++  next.focus()
++  // 单选组移动即选中；无当前项（焦点在容器上）时也按落点选中，否则从推荐项
++  // 切走要按两次 ↓（第一次只搬焦点、不换答案）
++  if ((card ?? next).getAttribute('role') === 'radio') next.click()
++}
++
+ function confirmAsk(): void {
+   const current = queuedRequest.value
+   if (!current?.questions?.length) return
+@@ -1152,6 +1239,22 @@ function clearFormMedia(): void {
+   mediaPreviewOpen.value = false
+ }
+ 
++/**
++ * 弹窗打开后把焦点落到第一个已选中项（单选 = 预选推荐项，多选 = 第一个已勾项）。
++ *
++ * reka 的 Dialog 打开时会把焦点放在第一个可聚焦元素（即第一个选项卡片），
++ * 光标停在第一项而不是推荐/已勾的那项，上下键看起来「从第一个开始」
++ * （2026-11-28 用户报）。rAF 晚于 reka 的聚焦，避免被它覆盖。
++ */
++function focusFormChecked(): void {
++  void nextTick(() => {
++    window.requestAnimationFrame(() => {
++      const node = formCard.value?.querySelector<HTMLElement>('.ui-request-card[aria-checked="true"]')
++      node?.focus()
++    })
++  })
++}
++
+ function openMediaPreview(sectionIndex: number, mediaIndex: number): void {
+   const media = request.value?.form?.sections[sectionIndex]?.media ?? []
+   const urls: string[] = []
+@@ -1180,6 +1283,7 @@ watch(request, (current, previous) => {
+   if (current.kind === 'ask') resetAskDrafts()
+   if (current.kind === 'form') {
+     resetFormDrafts()
++    focusFormChecked()
+     void resolveFormMedia()
+   } else {
+     clearFormMedia()
+@@ -1260,6 +1364,9 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onSelectKeydown))
+ onMounted(() => document.addEventListener('keydown', onAskKeydown))
+ onBeforeUnmount(() => document.removeEventListener('keydown', onAskKeydown))
+ 
++onMounted(() => document.addEventListener('keydown', onFormKeydown))
++onBeforeUnmount(() => document.removeEventListener('keydown', onFormKeydown))
++
+ function cancel() {
+   const current = queuedRequest.value
+   if (current) void props.session?.respondUi(current.id, { cancelled: true })
+@@ -1375,6 +1482,15 @@ function toggleFormChoice(field: OmpFormField, value: string): void {
+   formDrafts.value = { ...formDrafts.value, [field.name]: draft }
+ }
+ 
++/**
++ * 同 name 的 radio/checkbox 组没有独立组名：解析层取到的是「包住首个控件的
++ * label」文案，与首项重复（模型通常把组名写成 fieldset legend，那里已是分区
++ * 标题）。重复时不渲染字段头，多选语义由方形选框承载。
++ */
++function fieldHasOwnLabel(field: OmpFormField): boolean {
++  return field.label !== field.options[0]?.label
++}
++
+ /**
+  * 必填项是否还有空的：只用于提示，**不再阻止提交**。
+  * omp 19.2 起表单校验只标记缺失项、照样收下应答；禁用提交会让用户无法
+@@ -1492,7 +1608,23 @@ function confirmForm(): void {
+             :class="{ 'is-on': isMultiSelect ? isOptionChecked(option.rawLabel) : index === selectIndex }"
+             :data-marker="isMultiSelect ? 'checkbox' : 'radio'"
+             aria-hidden="true"
+-          />
++          >
++            <!-- 多选框用 MyUI MyCheckbox 同款对勾（10×10 SVG） -->
++            <svg
++              v-if="isMultiSelect"
++              class="option-check"
++              viewBox="0 0 12 12"
++              width="10"
++              height="10"
++              fill="none"
++              stroke="currentColor"
++              stroke-width="1.8"
++              stroke-linecap="round"
++              stroke-linejoin="round"
++            >
++              <path d="M2 6.5 4.5 9 10 3.5" />
++            </svg>
++          </span>
+           <span class="option-copy">
+             <span class="option-label">{{ option.label }}</span>
+             <span v-if="option.desc" class="option-desc">{{ option.desc }}</span>
+@@ -1514,7 +1646,21 @@ function confirmForm(): void {
+             :class="{ 'is-on': selectCustomText.trim().length > 0 }"
+             data-marker="checkbox"
+             aria-hidden="true"
+-          />
++          >
++            <svg
++              class="option-check"
++              viewBox="0 0 12 12"
++              width="10"
++              height="10"
++              fill="none"
++              stroke="currentColor"
++              stroke-width="1.8"
++              stroke-linecap="round"
++              stroke-linejoin="round"
++            >
++              <path d="M2 6.5 4.5 9 10 3.5" />
++            </svg>
++          </span>
+           <MyInput
+             v-model="selectCustomText"
+             clearable
+@@ -1662,7 +1808,7 @@ function confirmForm(): void {
+ 
+       <!-- form：omp 19.1.0+ 的 ask 工具（单个 HTML 表单）。分区标题 + 逐字段
+            渲染，choice 复用选项卡片（radio/checkbox 语义），text 走输入框。 -->
+-      <div v-else-if="request.kind === 'form'" class="ui-request-form">
++      <div v-else-if="request.kind === 'form'" ref="formCard" class="ui-request-form">
+         <template v-if="request.form?.sections?.length">
+           <div
+             v-for="(section, sectionIndex) in request.form.sections"
+@@ -1671,9 +1817,9 @@ function confirmForm(): void {
+           >
+             <p v-if="section.title" class="form-section-title">{{ section.title }}</p>
+             <div v-for="field in section.fields" :key="field.name" class="form-field">
+-              <div class="form-field-head">
+-                <span class="form-field-label">{{ field.label }}</span>
+-                <span v-if="field.multi" class="form-field-badge">{{ t('omp.formMultiHint') }}</span>
++              <div v-if="fieldHasOwnLabel(field) || field.required" class="form-field-head">
++                <span v-if="fieldHasOwnLabel(field)" class="form-field-label">{{ field.label }}</span>
++                <span v-if="field.multi && fieldHasOwnLabel(field)" class="form-field-badge">{{ t('omp.formMultiHint') }}</span>
+                 <span v-if="field.required" class="form-field-badge form-field-badge--required">
+                   {{ t('omp.formRequiredHint') }}
+                 </span>
+@@ -1696,10 +1842,27 @@ function confirmForm(): void {
+                     :class="{ 'is-on': formDraft(field.name).choice.includes(option.value) }"
+                     :data-marker="field.multi ? 'checkbox' : 'radio'"
+                     aria-hidden="true"
+-                  />
++                  >
++                    <svg
++                      v-if="field.multi"
++                      class="option-check"
++                      viewBox="0 0 12 12"
++                      width="10"
++                      height="10"
++                      fill="none"
++                      stroke="currentColor"
++                      stroke-width="1.8"
++                      stroke-linecap="round"
++                      stroke-linejoin="round"
++                    >
++                      <path d="M2 6.5 4.5 9 10 3.5" />
++                    </svg>
++                  </span>
+                   <span class="option-copy">
+-                    <span class="option-label">{{ option.label }}</span>
+-                    <span v-if="option.checked" class="ask-recommended">{{ t('omp.askRecommended') }}</span>
++                    <span class="option-label">
++                      {{ option.label }}
++                      <span v-if="option.checked" class="ask-recommended">{{ t('omp.askRecommended') }}</span>
++                    </span>
+                   </span>
+                 </button>
+               </div>
+@@ -1768,7 +1931,7 @@ function confirmForm(): void {
+                应答收卷行的原始 value；omp 未下发收卷行（必答题零勾选）时按钮
+                禁用，与 omp 自身「勾了才出现收卷行」的语义一致。 -->
+           <div class="ui-request-actions">
+-            <MyButton @click="cancel">{{ t('common.cancel') }}</MyButton>
++            <MyButton variant="secondary" @click="cancel">{{ t('common.cancel') }}</MyButton>
+             <MyButton
+               v-if="isMultiSelect"
+               variant="primary"
+@@ -1781,7 +1944,7 @@ function confirmForm(): void {
+         </div>
+       </template>
+       <template v-else-if="request && request.kind === 'confirm'">
+-        <MyButton @click="confirmBoolean(false)">{{ t('common.no') }}</MyButton>
++        <MyButton variant="secondary" @click="confirmBoolean(false)">{{ t('common.no') }}</MyButton>
+         <MyButton variant="primary" @click="confirmBoolean(true)">{{ t('common.yes') }}</MyButton>
+       </template>
+       <template v-else-if="request && request.kind === 'ask'">
+@@ -1793,7 +1956,7 @@ function confirmForm(): void {
+             <span>{{ t('omp.askKeyboardHint') }}</span>
+           </div>
+           <div class="ui-request-actions">
+-            <MyButton @click="cancel">{{ t('common.cancel') }}</MyButton>
++            <MyButton variant="secondary" @click="cancel">{{ t('common.cancel') }}</MyButton>
+             <MyButton
+               variant="primary"
+               :disabled="!askHasNext && !askComplete"
+@@ -1805,7 +1968,7 @@ function confirmForm(): void {
+         </div>
+       </template>
+       <template v-else-if="request && (request.kind === 'input' || request.kind === 'editor')">
+-        <MyButton @click="cancel">{{ t('common.cancel') }}</MyButton>
++        <MyButton variant="secondary" @click="cancel">{{ t('common.cancel') }}</MyButton>
+         <MyButton variant="primary" @click="request.kind === 'input' ? confirmInput() : confirmEditor()">
+           {{ t('common.confirm') }}
+         </MyButton>
+@@ -1816,7 +1979,7 @@ function confirmForm(): void {
+             <span><kbd>Esc</kbd> {{ t('omp.approvalKeysCancel') }}</span>
+           </div>
+           <div class="ui-request-actions">
+-            <MyButton @click="cancel">{{ t('common.cancel') }}</MyButton>
++            <MyButton variant="secondary" @click="cancel">{{ t('common.cancel') }}</MyButton>
+             <!-- omp 19.2 起必填/pattern 只标记不拦截：按钮始终可点，
+                  未填项由上方提示说明，用户可以用空答案直接回话 -->
+             <MyButton variant="primary" @click="confirmForm">
+@@ -1826,7 +1989,7 @@ function confirmForm(): void {
+         </div>
+       </template>
+       <template v-else>
+-        <MyButton @click="cancel">{{ t('common.close') }}</MyButton>
++        <MyButton variant="secondary" @click="cancel">{{ t('common.close') }}</MyButton>
+       </template>
+     </template>
+ 
+@@ -1969,7 +2132,7 @@ function confirmForm(): void {
+ 
+   &.is-chosen {
+     border-color: var(--accent);
+-    background: color-mix(in oklab, var(--accent) 8%, transparent);
++    background: color-mix(in oklab, var(--accent) 12%, transparent);
+   }
+ 
+   > .my-field {
+@@ -2007,9 +2170,14 @@ function confirmForm(): void {
+     border-color: var(--border-strong);
+   }
+ 
+-  &:focus-visible {
+-    outline: 2px solid var(--accent);
+-    outline-offset: 1px;
++  /* 键盘焦点与「已选中 / 已勾选」同款底色：多选时两者唯一的区别是勾选框有没有
++     对勾（2026-11-28 用户报「分不清光标滑到哪」）。用 :focus 而非 :focus-visible：
++     方向键导航是程序化 focus，各 WebView 版本对 focus-visible 的判定不一致；
++     鼠标点完该项本就被选中，底色一致不会误导。 */
++  &:focus {
++    outline: none;
++    border-color: var(--accent);
++    background: color-mix(in oklab, var(--accent) 12%, transparent);
+   }
+ }
+ 
+@@ -2049,32 +2217,48 @@ function confirmForm(): void {
+   }
+ }
+ 
+-/* 多选勾选框：圆形 + 白色对勾（EP checkbox 同款「右+下两边旋转 45°」画法），
+- * 与单选圆点同尺寸栅格对齐。此前用 gradient 拼对勾，14px 下线条发虚、
+- * 易被读成 X（2026-11-19 用户报，要求与常规勾选样式统一） */
++/* 多选勾选框：与 MyUI MyCheckbox 的 __box 同规格（14px、2px 圆角、1px 边框、
++ * 勾选时 --accent 底 + --solid-fg 色的 10×10 对勾）。手绘伪元素勾在 14px 下
++ * 又粗又偏，用户认不出这是 MyUI 的多选（2026-11-28 用户报）。 */
+ .option-radio[data-marker='checkbox'] {
++  display: inline-grid;
++  place-items: center;
++  border-width: 1px;
++  border-radius: 2px;
++  background: var(--bg-elevated);
++  color: transparent;
++  transition:
++    background $duration-fast ease,
++    border-color $duration-fast ease,
++    color $duration-fast ease;
++
++  .option-check {
++    opacity: 0;
++    transition: opacity $duration-fast ease;
++  }
++
+   &.is-on {
+-    background: var(--accent);
+     border-color: var(--accent);
++    background: var(--accent);
++    color: var(--solid-fg);
+ 
+-    &::after {
+-      content: '';
+-      position: absolute;
+-      left: 3px;
+-      top: 1px;
+-      width: 3px;
+-      height: 6px;
+-      border-right: 2px solid var(--accent-fg);
+-      border-bottom: 2px solid var(--accent-fg);
+-      transform: rotate(45deg);
++    .option-check {
++      opacity: 1;
+     }
+   }
++
++  /* 拒绝项（审批 Deny）也换成实心危险色，不继承单选圆点的径向渐变 */
++  .is-danger &.is-on {
++    border-color: var(--danger);
++    background: var(--danger);
++  }
+ }
+ 
+-/* 多选：已勾选项整行的选中底色（与键盘高亮 is-active 并存） */
++/* 多选：已勾选项与键盘焦点 / 单选选中同款底色——多选时两者唯一的区别是
++ * 勾选框有没有对勾（2026-11-28 用户报「分不清光标在哪」） */
+ .ui-request-card.is-checked {
+   border-color: var(--accent);
+-  background: color-mix(in oklab, var(--accent) 8%, transparent);
++  background: color-mix(in oklab, var(--accent) 12%, transparent);
+ }
+ 
+ .option-copy {
+@@ -2267,13 +2451,10 @@ function confirmForm(): void {
+   gap: $space-3;
+   max-height: 62vh;
+   overflow-y: auto;
+-  /* 键盘操作（↑↓/Enter/Esc）需要焦点落在卡片上 */
++  /* 键盘操作（↑↓/Enter/Esc）需要焦点落在卡片上，但卡片本身只是滚动容器：
++     外描边会在滚动容器边缘被裁成孤零零的圆角弧，也不再画框——键盘位置由
++     选项的 is-highlight / 选中底色表达。 */
+   outline: none;
+-
+-  &:focus-visible {
+-    outline: 2px solid var(--accent);
+-    outline-offset: 2px;
+-  }
+ }
+ 
+ /* 题干行：左边 chip + 问题，右边翻页控件 */
+@@ -2403,8 +2584,9 @@ function confirmForm(): void {
+   }
+ 
+   &:focus-visible {
+-    outline: 2px solid var(--accent);
+-    outline-offset: 1px;
++    outline: none;
++    /* 同 .ui-request-card：外描边与选中/高亮的 accent 信号打架，内描边中性色 */
++    box-shadow: inset 0 0 0 1px var(--border-strong);
+   }
+ 
+   /* 选中态：淡青底。刻意不加粗边框——深色主题下 1px 亮青边在整行上过于抢眼，
+@@ -2456,13 +2638,16 @@ function confirmForm(): void {
+ }
+ 
+ 
++/* 只在 .option-label（flex 行）内使用：推到行末，紧贴文案会读成标签的一部分。
++ * 底/字用主题强调色（--accent / --accent-fg）：外观设置换主题色时跟着变，
++ * 与「推荐项默认选中」的淡色底同一色系，一眼能对上。 */
+ .ask-recommended {
+-  margin-left: $space-2;
++  margin-left: auto;
+   padding: 1px $space-2;
+-  border: 1px solid var(--border-subtle);
+   border-radius: $radius-full;
++  background: var(--accent);
++  color: var(--accent-fg);
+   font-size: $fs-xs;
+   font-weight: 600;
+-  color: var(--text-tertiary);
+ }
+ </style>

@@ -1055,6 +1055,8 @@ fn run_quiet(
         // 与 where_hits 同一处理，把安装目录一并给到子进程，否则更新命令
         // （omp update / npm i -g …）在「装好了但不在 PATH 上」的机器上必然 ENOENT。
         crate::omp_bin::apply_omp_path(&mut cmd);
+        // cwd 是用户工作区（提交信息生成等）：仓库里的 omp.cmd 不能抢在 PATH 前
+        crate::omp_bin::guard_cmd_cwd_lookup(&mut cmd);
         cmd
     };
 
@@ -2179,7 +2181,10 @@ fn run_install(mode: &str) -> Result<OmpInstallResult, String> {
             preflight.script,
             preflight.build,
             bun.is_some(),
-            proxy.as_deref().unwrap_or("未配置（按继承环境）")
+            proxy
+                .as_deref()
+                .map(crate::proxy::redact_url)
+                .unwrap_or_else(|| "未配置（按继承环境）".to_string())
         );
         return Ok(OmpInstallResult {
             ok: false,
@@ -2229,18 +2234,21 @@ fn run_install(mode: &str) -> Result<OmpInstallResult, String> {
         proxy.as_deref(),
     )
     .ok_or_else(|| format!("未支持的安装模式：{mode}"))?;
-    log::info!(
-        "omp {mode} 命令：{}",
-        [
-            bun_plan.as_ref().map(BunUpgradePlan::display).unwrap_or_default(),
-            bun_bootstrap.as_ref().map(|argv| argv.join(" ")).unwrap_or_default(),
-        ]
-        .into_iter()
-        .filter(|step| !step.is_empty())
-        .chain(chain.iter().map(|argv| argv.join(" ")))
-        .collect::<Vec<_>>()
-        .join(" && ")
-    );
+    let command_line = [
+        bun_plan.as_ref().map(BunUpgradePlan::display).unwrap_or_default(),
+        bun_bootstrap.as_ref().map(|argv| argv.join(" ")).unwrap_or_default(),
+    ]
+    .into_iter()
+    .filter(|step| !step.is_empty())
+    .chain(chain.iter().map(|argv| argv.join(" ")))
+    .collect::<Vec<_>>()
+    .join(" && ");
+    // 代理地址（含账号密码 / 桥令牌）会原样出现在步骤文本里：落盘前统一脱敏
+    let command_line = proxy
+        .as_deref()
+        .map(|url| command_line.replace(url, &crate::proxy::redact_url(url)))
+        .unwrap_or(command_line);
+    log::info!("omp {mode} 命令：{command_line}");
     let (version_before, _, _) = probe_version_with_timeout(HEALTH_PROBE_TIMEOUT);
 
     // best_effort 步骤失败不中断链（bootstrap 失败还有官方脚本的独立二进制兜底）

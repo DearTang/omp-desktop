@@ -191,4 +191,38 @@ describe('技能页插件来源与中文摘要', () => {
     // 预计算表本身必须存在
     expect(source).toContain('const descMap = computed(')
   })
+
+  it('桌面端内置技能显示内置徽章与说明，普通技能不受影响', async () => {
+    commandMocks.listCapabilities.mockResolvedValue(
+      snapshot([
+        skill({ name: 'omp_dt_dynamic_workflows', description: '内置动态工作流说明' }),
+        skill({ name: 'hive-master' }),
+      ]),
+    )
+    const wrapper = await mountPanel()
+    await flushPromises()
+
+    expect(wrapper.find('.cap-hint').text()).toContain('omp_dt_')
+    const rows = wrapper.findAll('.cap-row')
+    const builtin = rows.find((row) => row.text().includes('omp_dt_dynamic_workflows'))!
+    const plain = rows.find((row) => row.text().includes('hive-master'))!
+    expect(builtin.text()).toContain('内置')
+    expect(plain.text()).not.toContain('内置')
+  })
+
+  it('删除内置技能时确认框提示下次启动会重装', async () => {
+    commandMocks.listCapabilities.mockResolvedValue(
+      snapshot([skill({ name: 'omp_dt_git_read_discipline' })]),
+    )
+    const wrapper = await mountPanel()
+    await flushPromises()
+
+    const removeButton = wrapper.findAll('.cap-row-actions button').at(0)
+    expect(removeButton, '用户层技能应带移除按钮').toBeTruthy()
+    await removeButton!.trigger('click')
+    await flushPromises()
+
+    const options = commandMocks.confirmDialog.mock.calls.at(-1)?.[0] as { message?: string } | undefined
+    expect(String(options?.message ?? '')).toContain('重新安装')
+  })
 })

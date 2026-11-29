@@ -28,6 +28,7 @@ const mocks = vi.hoisted(() => ({
   ompCommitGenerate: vi.fn(),
   gitOperation: vi.fn(),
   confirmDialog: vi.fn(),
+  toast: vi.fn(),
 }))
 
 vi.mock('@/api/omp/commands', async (importOriginal) => {
@@ -35,11 +36,15 @@ vi.mock('@/api/omp/commands', async (importOriginal) => {
   return { ...actual, ...mocks }
 })
 
-// confirmDialog 是 re-export 的绑定，spyOn 拿不到可替换的槽位，必须整模块 mock
+// confirmDialog / toast 是 re-export 的绑定，spyOn 拿不到可替换的槽位，必须整模块 mock。
+// toast 不走真实实现：库自绘 toast 的宿主只挂载一次，用例间清空 body 会让后续用例的提示落空
 vi.mock('@/components/MyUI', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/components/MyUI')>()
-  return { ...actual, confirmDialog: mocks.confirmDialog }
+  return { ...actual, confirmDialog: mocks.confirmDialog, toast: mocks.toast }
 })
+
+/** toast 已 mock：按调用参数断言提示文案 */
+const toastText = () => mocks.toast.mock.calls.map(([message]) => String(message)).join('\n')
 
 setupMyUII18n(i18n)
 // 顺序约束：必须先卸载组件、再清空 body（afterEach 逆序执行，后注册的先跑），
@@ -261,7 +266,7 @@ describe('GitPanel', () => {
     mountPanel()
     await flushPromises()
     expect(document.body.textContent).toContain('不在 Git 仓库中')
-    expect(document.body.textContent).not.toContain('动作失败')
+    expect(toastText()).not.toContain('动作失败')
   })
 
   it('没有工作区时不调用后端', async () => {
@@ -285,7 +290,7 @@ describe('GitPanel', () => {
     await flushPromises()
 
     expect(mocks.gitSwitchBranch).not.toHaveBeenCalled()
-    expect(document.body.textContent).toContain('merge 进行中')
+    expect(toastText()).toContain('merge 进行中')
   })
 
   it('分支菜单把目标分支合并到当前分支，完成后重新读取状态', async () => {
@@ -350,8 +355,8 @@ describe('GitPanel', () => {
     pullButton.click()
     await flushPromises()
 
-    expect(document.body.textContent).toContain('动作失败：')
-    expect(document.body.textContent).toContain('Not possible to fast-forward')
+    expect(toastText()).toContain('动作失败：')
+    expect(toastText()).toContain('Not possible to fast-forward')
     // 分叉失败会先给一次「改用变基」的机会；用户取消后仍要看到 git 原话
     expect(mocks.confirmDialog).toHaveBeenCalled()
     expect(mocks.gitPull).toHaveBeenCalledTimes(1)
@@ -376,7 +381,7 @@ describe('GitPanel', () => {
 
     expect(mocks.gitPull).toHaveBeenNthCalledWith(1, 'F:/demo')
     expect(mocks.gitPull).toHaveBeenNthCalledWith(2, 'F:/demo', 'rebase')
-    expect(document.body.textContent).toContain('已拉取最新改动')
+    expect(toastText()).toContain('已拉取最新改动')
   })
 
   it('推送被拒绝时确认后以 force-with-lease 重试', async () => {
@@ -398,7 +403,7 @@ describe('GitPanel', () => {
 
     expect(mocks.gitPush).toHaveBeenNthCalledWith(1, 'F:/demo')
     expect(mocks.gitPush).toHaveBeenNthCalledWith(2, 'F:/demo', true)
-    expect(document.body.textContent).toContain('已推送到远端')
+    expect(toastText()).toContain('已推送到远端')
   })
 
   it('历史分页把后续页追加到已有列表', async () => {
@@ -594,7 +599,7 @@ describe('GitPanel', () => {
     await flushPromises()
 
     expect(mocks.gitPush).toHaveBeenCalledWith('F:/demo')
-    expect(document.body.textContent).toContain('Authentication failed')
+    expect(toastText()).toContain('Authentication failed')
   })
 
   it('detached HEAD 时禁用推送入口', async () => {
@@ -847,7 +852,7 @@ describe('GitPanel AI 生成提交信息', () => {
     await flushPromises()
 
     expect(document.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe('')
-    expect(document.body.textContent).toContain('没有输出内容')
+    expect(toastText()).toContain('没有输出内容')
   })
 
   it('框里已有内容时先问是否覆盖，确认文案也要区分', async () => {
@@ -880,7 +885,7 @@ describe('GitPanel AI 生成提交信息', () => {
     await flushPromises()
 
     expect(document.querySelector<HTMLTextAreaElement>('textarea')?.value).toContain('保留我写的')
-    expect(document.body.textContent).toContain('not a git repository')
+    expect(toastText()).toContain('not a git repository')
   })
 
   it('模型没输出内容时不把输入框清空', async () => {
@@ -907,7 +912,7 @@ describe('GitPanel AI 生成提交信息', () => {
     document.querySelector<HTMLButtonElement>('.git-commit-ai')!.click()
     await flushPromises()
 
-    expect(document.body.textContent).toContain('omp_commit_generate not found')
+    expect(toastText()).toContain('omp_commit_generate not found')
   })
 
   /**

@@ -6,7 +6,7 @@
  * 命名规则：成员与主理人统一 `team-<slug>-<memberId>` 前缀，跨团队重名 id（如
  * valuation-analyst 同属两个团队）落盘互不覆盖，主理人 spawns 只放本团名单。
  */
-import type { WorkflowDefinition } from '@/api/omp/types'
+import type { WorkflowDefinition, WorkflowSavedEntry } from '@/api/omp/types'
 
 /** teamId → 文件/工作流 id 的安全 slug：只留字母数字，驼峰处断开 */
 export function teamSlug(teamId: string): string {
@@ -147,4 +147,45 @@ export function buildTeamWorkflow(input: TeamWorkflowInput): WorkflowDefinition 
       },
     ],
   }
+}
+
+/** 一个已导入的专家团（从它落盘的工作流反推，供项目绑定用） */
+export interface ExpertTeamOption {
+  /** 工作流 id（`team-<slug>`），团的选择单位 */
+  id: string
+  /** 工作流名（导入时是 `<团名>（专家团）`） */
+  name: string
+  /** 主理人的子智能体名，用来从项目绑定名单反推「这个团选没选中」 */
+  lead: string
+  /** 本团全部子智能体名（成员 + 主理人） */
+  members: string[]
+}
+
+/**
+ * 从已保存的工作流里解析出专家团。
+ *
+ * 团的身份以 `team-<slug>` 工作流为准：`teamAgentName` 生成的名字里 slug 边界
+ * 无法用字符串唯一切分（`team-a-b-lead` 两种拆法都成立），所以不从子智能体名
+ * 反推，只认导入时写下的那张工作流。主理人取最后一个带 `agent` 的步骤——
+ * `buildTeamWorkflow` 的成员步都排在主理人之前。
+ */
+export function teamsFromWorkflows(entries: readonly WorkflowSavedEntry[]): ExpertTeamOption[] {
+  const teams: ExpertTeamOption[] = []
+  for (const entry of entries) {
+    if (!entry.id.startsWith('team-')) continue
+    const agents: string[] = []
+    for (const step of entry.definition?.steps ?? []) {
+      const agent = typeof step.agent === 'string' ? step.agent.trim() : ''
+      if (step.kind !== 'agent' || !agent) continue
+      if (!agents.includes(agent)) agents.push(agent)
+    }
+    if (agents.length === 0) continue
+    teams.push({
+      id: entry.id,
+      name: entry.name?.trim() || entry.id,
+      lead: agents[agents.length - 1],
+      members: agents,
+    })
+  }
+  return teams.sort((a, b) => a.name.localeCompare(b.name))
 }

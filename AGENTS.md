@@ -31,8 +31,8 @@
   `src/config/ompInstall.ts` 的 `OMP_RECOMMENDED_VERSION` 内置默认值）。
   界面在 `AboutUpdateSection.vue`：当前 omp 低于建议版本时顶部显示黄底提示条。
 - 自进化链路（会话扫描 → 候选 → 人工确认 → 写 `AGENTS.evolved.md`）：`docs/agent-evolution.md`。
-- **Git 读取纪律**：随桌面端安装到 `~/.omp/agent/skills/git-read-discipline/`
-  （缺失才写、不覆盖用户修改）。取状态先 `git status --porcelain=v2 --branch`，
+- **Git 读取纪律**：随桌面端安装到 `~/.omp/agent/skills/omp_dt_git_read_discipline/`
+  （内置技能统一 `omp_dt_` 前缀，缺失才写、不覆盖用户修改）。取状态先 `git status --porcelain=v2 --branch`，
   看改动先 `--stat` 再按文件，未跟踪文件用
   `git diff --no-index -- /dev/null <path>`（退出码 1 是正常差异）。
 - **开发前设计质疑闸门 / 设计红线单一权威**：`docs/12-design-review.md`
@@ -78,8 +78,18 @@
 才升级到 `pnpm tauri dev` 或 `pnpm tauri:build:test`。完整选档规则见
 `docs/13-ui-iteration-workflow.md`。
 
+## 动态工作流（DAG ↔ 脚本）
+
+- 用户在**工作流中心**（侧栏顶排）可视化编辑并运行；模型直接编排用 `workflow` 工具，
+  先加载内置技能 `omp_dt_dynamic_workflows`，脚本契约见插件的 `workflow-authoring`。
+  DAG 定义是 JSON，不能直接执行，只有面板会把它编译成脚本。
+- 执行链路、目录布局、排障与限制 → `docs/dynamic-workflows.md`。
+- 内置技能统一 `omp_dt_` 前缀（`src-tauri/src/builtin_skills.rs`，缺失才写），
+  设置 → 技能页有「内置」标注与覆盖/重装说明。
+
 ## 导航
 
+- 动态工作流（DAG 面板 ↔ 脚本引擎）→ `docs/dynamic-workflows.md`（链路、目录、排障）。
 - 排查「应用为什么占这么多内存」→ `scripts/perf-tree.ps1`（进程树按子树汇总；
   分类口径与单测在 `src-tauri/src/perf.rs`）。
 - 界面弹「内存不足」、窗口白屏 → WebView2 renderer 被 Chromium 判 OOM 杀了：

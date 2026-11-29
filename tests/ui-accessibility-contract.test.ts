@@ -278,6 +278,28 @@ describe('核心 UI 可访问性源码契约', () => {
     expect(labelStyle).toMatch(/border-radius:\s*\$radius-full;/)
   })
 
+  it('人格只在新建任务页选择，会话列表标签用主题底色且位于标题前', () => {
+    // 会话内不再提供人格切换：omp 的 system prompt 启动后不可变，
+    // 摆一个切了也不生效的控件只会骗用户「已经换人」
+    const composer = read('src/views/workbench/components/ComposerBar.vue')
+    expect(templateOf(composer)).not.toContain('PersonaChip')
+
+    const source = read('src/layouts/components/SidebarSessionRow.vue')
+    const template = templateOf(source)
+    const personaAt = template.indexOf('class="wb-task-persona"')
+    const titleAt = template.indexOf('class="wb-task-title"')
+    expect(personaAt).toBeGreaterThan(-1)
+    // 标签在标题前，作为第一层识别线索
+    expect(personaAt).toBeLessThan(titleAt)
+
+    // 底色走主题 token：外观（明暗 / 实心度 / 主题）变化时自动跟随，
+    // 不写死色值；窄侧栏下靠限宽 + 省略保证标题不被挤没
+    const personaStyle = cssBlock(source, '.wb-task-persona')
+    expect(personaStyle).toContain('background: var(--bg-elevated);')
+    expect(personaStyle).toMatch(/max-width:\s*68px;/)
+    expect(personaStyle).toMatch(/text-overflow:\s*ellipsis;/)
+  })
+
   it('会话主入口使用原生按钮并公开当前项、对象化结束会话标签与键盘焦点', () => {
     const source = read('src/layouts/components/SidebarSessionRow.vue')
     const template = templateOf(source)

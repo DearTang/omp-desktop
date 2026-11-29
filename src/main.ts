@@ -8,7 +8,8 @@ import { useOmpSettingsStore } from './stores/modules/omp-settings'
 // Element Plus 组件/样式按需注入：模板层 el-* 由 Vite resolver（importStyle: 'css'）
 // 按需引入；MyUI 包内组件自 v0.19.0 起每模块自带 EP 按需样式副作用 import（摇树修复），
 // 不再需要这里全量引入 theme-chalk/index.css（保留会造成双重打包、撑爆入口预算）。
-// 脚本层直接使用的 ElMessage / ElMessageBox 等在各自文件里显式引入对应样式。
+// 脚本层直接使用的 EP 组件（v1.48.10 后只剩 utils/version.ts 的 ElNotification，
+// 更新提示需要动作按钮，库的 notify 暂不支持）在各自文件里显式引入对应样式。
 import '@/styles/reset.scss'
 // 正文字体风格的配色基线：全局 + :where()，让选中的主题压得住它（见文件头注释）
 import '@/styles/prose-baseline.scss'

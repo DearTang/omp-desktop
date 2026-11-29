@@ -516,12 +516,12 @@ export function bindTaskSession(taskId: string, tabId: string): void {
  * 那是上一次执行的真实结果，正是侧栏该回看的信息。
  */
 export function killTaskSession(taskId: string): void {
-  const tabId = taskSessions.value[taskId]
-  if (!tabId) return
-  getSession(tabId)?.dispose()
-  removeSession(tabId)
-  delete taskSessions.value[taskId]
-  clearRunningRecord(taskId)
+  const session = resolveTaskSession(taskId)
+  if (!session) return
+  // 反查命中 = 绑定缺席（id 迁移没跟上）：先补绑定，killSessionByTabId 的
+  // 「清掉该 tabId 的全部 owner」才会把这个 taskId 的运行记录一并收走
+  if (!taskSessions.value[taskId]) bindTaskSession(taskId, session.tabId)
+  killSessionByTabId(session.tabId)
 }
 
 /**
@@ -545,12 +545,14 @@ export function killSessionByTabId(tabId: string): void {
 
 /** 页面侧关闭任务标签时调用（进程可能仍在跑，需一并回收） */
 export function unbindTaskSession(taskId: string): void {
-  const tabId = taskSessions.value[taskId]
-  if (!tabId) return
-  const session = getSession(tabId)
-  if (session) session.dispose()
-  removeSession(tabId)
-  delete taskSessions.value[taskId]
+  const session = resolveTaskSession(taskId)
+  if (!session) return
+  session.dispose()
+  removeSession(session.tabId)
+  // 一个 tabId 可能被多个 taskId 指向（会话 id 迁移前后的窗口）：只删 taskId 会留悬空绑定
+  for (const id of Object.keys(taskSessions.value)) {
+    if (taskSessions.value[id] === session.tabId) delete taskSessions.value[id]
+  }
 }
 
 /**
@@ -569,10 +571,9 @@ export function dropTaskBinding(taskId: string): void {
  * 回落到桌面端下发的运行态——`running` 意味着桌面那边进程确实在跑。
  */
 export function isTaskAlive(taskId: string): boolean {
-  const tabId = taskSessions.value[taskId]
-  if (!tabId) return remoteRunStateOf(taskId) === 'running'
-  const session = getSession(tabId)
-  return !!session && !session.isDisposed && session.state.status.exitCode === null
+  const session = resolveTaskSession(taskId)
+  if (!session) return remoteRunStateOf(taskId) === 'running'
+  return !session.isDisposed && session.state.status.exitCode === null
 }
 
 /**
@@ -688,8 +689,7 @@ function hasRunHistory(session: OmpSession): boolean {
 }
 
 export function taskRunState(taskId: string): TaskRunState {
-  const tabId = taskSessions.value[taskId]
-  const session = tabId ? getSession(tabId) : undefined
+  const session = resolveTaskSession(taskId)
   if (!session || session.isDisposed) return 'stopped'
   const status = session.state.status
   if (status.exitCode !== null) return status.exitCode === 0 ? 'stopped' : 'failed'
@@ -710,10 +710,42 @@ export function taskRunState(taskId: string): TaskRunState {
   return hasRunHistory(session) ? 'done' : 'stopped'
 }
 
+/**
+ * taskId → 会话：先按绑定取，绑定缺席或指向已摘除的 runtime 时按会话文件 id 反查。
+ *
+ * 反查是 id 迁移失败的自愈路径：omp 在 fork / branch / 续作时静默换掉会话文件
+ * （新 sessionId、同一个进程），侧栏行按新文件 id 展示，而 openTasks 的键可能
+ * 还停在旧 id——只认绑定会让那行判定成 stopped：没有状态点、没有结束按钮、
+ * 没有当前行高亮，底部计时却照常（它读的是 activeSession 对象，与绑定无关）。
+ */
+function resolveTaskSession(taskId: string): OmpSession | undefined {
+  const tabId = taskSessions.value[taskId]
+  const bound = tabId ? getSession(tabId) : undefined
+  if (bound) return bound
+  return sessionByFileId(taskId)
+}
+
+/**
+ * 按会话文件 id 反查在册会话。
+ *
+ * live 优先：快照是同一会话退场后的残留，存活与运行判定必须落在还在跑的进程上。
+ * 快照仍返回（没有 live 命中时），失败记录 / 待看的红点还要读它。
+ */
+function sessionByFileId(taskId: string): OmpSession | undefined {
+  if (!taskId) return undefined
+  let snapshot: OmpSession | undefined
+  for (const session of allSessions()) {
+    if (session.isDisposed) continue
+    if (session.state.status.sessionId !== taskId) continue
+    if (liveSessions.get(session.tabId) === session) return session
+    snapshot ??= session
+  }
+  return snapshot
+}
+
 /** 按 taskId 取运行中的会话客户端（无绑定或已回收返回 undefined） */
 export function getTaskSession(taskId: string): OmpSession | undefined {
-  const tabId = taskSessions.value[taskId]
-  return tabId ? getSession(tabId) : undefined
+  return resolveTaskSession(taskId)
 }
 
 /**
@@ -996,7 +1028,7 @@ export function displayRunState(taskId: string): TaskRunState {
 
 /** 这个状态是从桌面端下发的（本地注册表与运行记录都没有话说）。 */
 function isRemoteFallback(taskId: string): boolean {
-  if (taskSessions.value[taskId]) return false
+  if (resolveTaskSession(taskId)) return false
   const record = getRunRecord(taskId)
   return !record || isExpired(record)
 }
@@ -1034,8 +1066,7 @@ export function visibleRunState(taskId: string): TaskRunState {
   const state = displayRunState(taskId)
   if (state !== 'failed') return state
   if (isRemoteFallback(taskId)) return 'failed'
-  const tabId = taskSessions.value[taskId]
-  const session = tabId ? getSession(tabId) : undefined
+  const session = resolveTaskSession(taskId)
   return isFailureHandled(taskId, failureAt(taskId, session)) ? 'stopped' : 'failed'
 }
 
@@ -1048,8 +1079,7 @@ export function visibleRunState(taskId: string): TaskRunState {
  */
 export function acknowledgeTaskFailure(taskId: string): void {
   if (!taskId) return
-  const tabId = taskSessions.value[taskId]
-  const session = tabId ? getSession(tabId) : undefined
+  const session = resolveTaskSession(taskId)
   const at = failureAt(taskId, session)
   if (!at) return
   markFailureHandled(taskId, Math.max(Date.now(), at))

@@ -95,6 +95,18 @@ const hasCounts = computed(() => COUNT_ORDER.some((state) => counts.value[state]
 /** 受控开合：点行进会话后要主动收起（点击弹层内部不会触发 MyPopover 的外部关闭） */
 const panelOpen = ref(false)
 
+/**
+ * 打开时不把焦点搬进列表。
+ *
+ * reka-ui 的 Popover 会在打开时自动聚焦第一个可聚焦项（第一行的「打开会话」
+ * 按钮），程序化聚焦给第一行画上键盘焦点框；而列表是 overflow 滚动容器，
+ * 外描边被裁成「左上一段弧 + 右侧竖线」的残线（2026-11-28 用户报）。
+ * 非模态弹层不需要抢焦点：按键用 Tab 进入列表，Esc 由 DismissableLayer 兜。
+ */
+function keepFocusOnTrigger(event: Event): void {
+  event.preventDefault()
+}
+
 /** 触发器可访问名：把三档数字读出来，纯图标按钮对读屏也有内容 */
 const triggerLabel = computed(() => {
   const parts = COUNT_ORDER.filter((state) => counts.value[state] > 0).map((state) =>
@@ -128,6 +140,7 @@ function closeRow(row: LiveRow): void {
     trigger="click"
     :width="360"
     :popper-style="{ maxWidth: 'calc(100vw - 24px)' }"
+    @open-auto-focus="keepFocusOnTrigger"
   >
     <button
       type="button"
@@ -371,9 +384,12 @@ function closeRow(row: LiveRow): void {
     color: var(--accent);
   }
 
+  /* 焦点描边画在内侧：外层 outline 会被 .live-sessions-list 的滚动容器裁掉
+     左右两侧与顶边，只剩「一段弧 + 一条竖线」（2026-11-28 用户报）。
+     内描边完整、不超出卡片，也不会被下一行盖住。 */
   &:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 1px;
+    outline: none;
+    box-shadow: inset 0 0 0 1px var(--border-strong);
   }
 }
 

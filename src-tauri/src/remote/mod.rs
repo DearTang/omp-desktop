@@ -588,7 +588,14 @@ impl RemoteHub {
             // 状态变了要推：面板上的版本提示依赖它
             self.emit_status();
         }
-        log::info!("远程：手机命令代理 {payload}，转交渲染层处理");
+        // 只记录帧类型：cmd_request 的 args 可携带写入内容 / 路径 / 配置值，
+        // 整帧落日志等于把用户数据留在 app.log（7 天保留期）。
+        let frame_kind = frame
+            .get("t")
+            .and_then(|value| value.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        log::info!("远程：手机命令代理 {frame_kind}，转交渲染层处理");
         let _ = self.app.emit(CMD_REQUEST_EVENT, frame);
     }
 

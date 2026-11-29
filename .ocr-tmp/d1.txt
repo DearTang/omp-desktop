@@ -1,0 +1,403 @@
+diff --git a/src/views/workbench/components/FileViewPane.vue b/src/views/workbench/components/FileViewPane.vue
+index 55ec6b7..382639f 100644
+--- a/src/views/workbench/components/FileViewPane.vue
++++ b/src/views/workbench/components/FileViewPane.vue
+@@ -17,8 +17,8 @@
+  */
+ import { computed, onMounted, ref, watch } from 'vue'
+ import { useLocale } from '@/composables/useLocale'
+-import { MyButton, MyIcon } from '@/components/MyUI'
+-import { readProjectFile } from '@/services/omp/file-tree'
++import { MyButton, MyIcon, confirmDialog, toast } from '@/components/MyUI'
++import { readProjectFile, writeProjectFile } from '@/services/omp/file-tree'
+ import { ensureFileHighlight, highlightLanguageOf, highlightLines } from '@/services/omp/file-highlight'
+ import { gitDiff, gitStatus } from '@/api/omp/commands'
+ import type { GitChangeSection, GitDiffResult } from '@/api/omp/types'
+@@ -32,6 +32,7 @@ import {
+ } from '@/services/omp/git-workspace'
+ import { useSelectionDrag } from './use-text-drag'
+ import GitDiffView from './GitDiffView.vue'
++import MessageMarkdown from './MessageMarkdown.vue'
+ import { formatFileSize } from '@/utils/format'
+ 
+ const props = defineProps<{
+@@ -51,6 +52,14 @@ const truncated = ref(false)
+ const isBinary = ref(false)
+ const failed = ref(false)
+ const loading = ref(false)
++/** 原文是否合法 UTF-8：非 UTF-8 文本写回会损坏文件，编辑入口据此关闭 */
++const utf8Valid = ref(true)
++
++/** 编辑草稿（textarea 的值）。load 时以文件内容为基线，保存成功后才回写 content */
++const draft = ref('')
++/** 原文件的换行风格：textarea 会把 CRLF 归一成 LF，保存时必须还原，否则整文件变 LF */
++const lineEnding = ref<'\n' | '\r\n'>('\n')
++const saving = ref(false)
+ 
+ let loadSeq = 0
+ 
+@@ -66,12 +75,18 @@ async function load(path: string): Promise<void> {
+   if (!preview) {
+     failed.value = true
+     content.value = ''
++    draft.value = ''
+     return
+   }
+-  content.value = preview.content
++  content.value = preview.content.replace(/\r\n/g, '\n')
+   bytes.value = preview.bytes
+   truncated.value = preview.truncated
+   isBinary.value = preview.isBinary
++  utf8Valid.value = preview.utf8Valid
++  // 编辑草稿以读到的内容为基线；换行风格在保存时按原文件还原
++  // （textarea 的 value 恒为 LF，基线也统一成 LF，否则 CRLF 文件一打开就被判「已修改」）
++  draft.value = content.value
++  lineEnding.value = preview.content.includes('\r\n') ? '\r\n' : '\n'
+ }
+ 
+ /**
+@@ -97,7 +112,18 @@ const changeLoading = ref(false)
+ const repoRoot = ref('')
+ let changeSeq = 0
+ 
+-const view = ref<'source' | 'changes'>('source')
++/**
++ * 视图：阅读 / 源码 / 变更。
++ *
++ * `.md` 默认阅读（渲染后的正文），非 md 默认源码。编辑只对 md 开放，
++ * 且需要文件本身可安全回写（非二进制、未截断、原文是 UTF-8）。
++ */
++const isMarkdown = computed(() => /\.(?:md|markdown)$/i.test(props.path))
++const view = ref<'read' | 'source' | 'edit' | 'changes'>(isMarkdown.value ? 'read' : 'source')
++const canEdit = computed(
++  () => isMarkdown.value && !isBinary.value && !truncated.value && utf8Valid.value && !failed.value,
++)
++const dirty = computed(() => draft.value !== content.value)
+ const diff = ref<GitDiffResult | null>(null)
+ const diffError = ref('')
+ const diffLoading = ref(false)
+@@ -132,7 +158,7 @@ async function loadChange(): Promise<void> {
+   const seq = ++changeSeq
+   change.value = null
+   changeLoading.value = true
+-  view.value = 'source'
++  view.value = isMarkdown.value ? 'read' : 'source'
+   diff.value = null
+   diffError.value = ''
+   // 上一个文件在途的 diff 作废（连同加载态），迟到响应不得写进新文件
+@@ -278,10 +304,66 @@ const rootRef = ref<HTMLElement>()
+ onMounted(() => {
+   rootRef.value?.focus()
+ })
++
++/** 编辑入口不可用的原因（空串 = 可编辑） */
++const editBlockedHint = computed(() => {
++  if (isBinary.value) return t('omp.fileViewBinary')
++  if (truncated.value) return t('omp.fileViewEditTruncated')
++  if (!utf8Valid.value) return t('omp.fileViewEditEncoding')
++  return ''
++})
++
++/**
++ * 保存 md 编辑。
++ *
++ * 回写按原文件的换行风格还原（textarea 的 value 恒为 LF），并保持基线更新为
++ * textarea 的 LF 形态——否则保存后下一次按键立刻又被判成「已修改」。
++ *
++ * shortcut: 不做外部改动冲突检测（打开期间文件被别处改写会直接覆盖）；
++ * 需要多人/多进程同时改同一个 md 时再加 mtime 校验。
++ */
++async function save(): Promise<void> {
++  if (!canEdit.value || !dirty.value || saving.value) return
++  const cwd = props.cwd
++  if (!cwd) return
++  const normalized = draft.value.replace(/\r\n/g, '\n')
++  const payload = lineEnding.value === '\r\n' ? normalized.replace(/\n/g, '\r\n') : normalized
++  saving.value = true
++  const result = await writeProjectFile(cwd, props.path, payload)
++  saving.value = false
++  if (!result.ok) {
++    toast(
++      t('omp.fileViewSaveFailed', {
++        reason: result.reason || t('omp.fileViewSaveUnavailable'),
++      }),
++      { type: 'error' },
++    )
++    return
++  }
++  content.value = normalized
++  bytes.value = new Blob([payload]).size
++  toast(t('omp.fileViewSaved'), { type: 'success' })
++}
++
++/** 关闭入口统一走这里：有未保存的草稿先确认，避免误触 Esc/返回丢改动 */
++async function requestClose(): Promise<void> {
++  if (dirty.value) {
++    const confirmed = await confirmDialog({
++      title: t('omp.fileViewUnsavedTitle'),
++      message: t('omp.fileViewUnsavedMessage'),
++      confirmButtonText: t('omp.fileViewDiscard'),
++      cancelButtonText: t('common.cancel'),
++      type: 'warning',
++    })
++    if (!confirmed) return
++  }
++  emit('close')
++}
++
+ function onRootKeydown(event: KeyboardEvent): void {
+   if (event.key !== 'Escape') return
+   event.stopPropagation()
+-  emit('close')
++  void requestClose()
+ }
+ 
+ /** 行号文本：预览可能上万行，等宽数字才不会在滚动时左右抖 */
+@@ -332,21 +414,38 @@ function rowAttrs(index: number) {
+         class="file-view-btn file-view-back"
+         :title="t('omp.fileViewBack')"
+         :aria-label="t('omp.fileViewBack')"
+-        @click="emit('close')"
++        @click="requestClose"
+       >
+         <MyIcon name="ArrowLeft" />
+       </button>
+       <MyIcon name="Document" class="file-view-icon" />
+       <span class="file-view-path" :title="path">{{ path }}</span>
+       <span class="file-view-meta">{{ metaText }}</span>
+-      <!-- 源码 | 变更 分段：文件有未提交变更（或正在查）才出现；无变更不占位 -->
++      <!-- 视图分段：md 给「阅读 / 编辑」，其余给「源码」；有未提交变更时追加「变更」 -->
+       <div
+-        v-if="change || changeLoading"
++        v-if="isMarkdown || change || changeLoading"
+         class="file-view-tabs"
+         role="group"
+         :aria-label="t('omp.fileViewViewToggle')"
+       >
++        <template v-if="isMarkdown">
++          <button
++            type="button"
++            class="file-view-tab"
++            :class="{ active: view === 'read' }"
++            :aria-pressed="view === 'read'"
++            @click="view = 'read'"
++          >{{ t('omp.fileViewTabRead') }}</button>
++          <button
++            type="button"
++            class="file-view-tab"
++            :class="{ active: view === 'edit' }"
++            :aria-pressed="view === 'edit'"
++            @click="view = 'edit'"
++          >{{ t('omp.fileViewTabEdit') }}</button>
++        </template>
+         <button
++          v-else
+           type="button"
+           class="file-view-tab"
+           :class="{ active: view === 'source' }"
+@@ -354,6 +453,7 @@ function rowAttrs(index: number) {
+           @click="view = 'source'"
+         >{{ t('omp.fileViewTabSource') }}</button>
+         <button
++          v-if="change || changeLoading"
+           type="button"
+           class="file-view-tab"
+           :class="{ active: view === 'changes' }"
+@@ -362,18 +462,41 @@ function rowAttrs(index: number) {
+           @click="view = 'changes'"
+         >{{ t('omp.fileViewTabChanges') }}</button>
+       </div>
++      <!-- 编辑态才有保存入口；无改动时禁用，未保存时点标提示 -->
++      <button
++        v-if="view === 'edit' && canEdit"
++        type="button"
++        class="file-view-save"
++        :class="{ 'is-dirty': dirty }"
++        :disabled="!dirty || saving"
++        :title="t('omp.fileViewSaveHint')"
++        @click="save"
++      >
++        <MyIcon name="Check" />
++        <span>{{ t('common.save') }}</span>
++        <span v-if="dirty" class="file-view-dirty-dot" aria-hidden="true" />
++      </button>
+       <span class="file-view-flex" />
+       <button
+         type="button"
+         class="file-view-btn"
+         :title="t('omp.sideWindowClose')"
+         :aria-label="t('omp.sideWindowClose')"
+-        @click="emit('close')"
++        @click="requestClose"
+       >
+         <MyIcon name="Close" />
+       </button>
+     </div>
+-    <template v-if="view === 'source'">
++    <!-- 阅读：md 渲染后的正文。不折叠长文——整篇文档收成一行摘要没有意义；
++         链接/代码块复用消息流同一套渲染，行为与聊天正文一致。 -->
++    <div v-if="view === 'read'" class="file-view-read">
++      <div v-if="isBinary" class="file-view-empty">{{ t('omp.fileViewBinary') }}</div>
++      <div v-else-if="failed" class="file-view-empty">{{ t('omp.fileViewFailed') }}</div>
++      <div v-else-if="!loading && lines.length === 0" class="file-view-empty">{{ t('omp.fileViewEmpty') }}</div>
++      <div v-else-if="loading && !content" class="file-view-empty">{{ t('common.loading') }}</div>
++      <MessageMarkdown v-else :text="content" :debounce-ms="0" :fold-long-text="false" />
++    </div>
++    <template v-else-if="view === 'source'">
+       <div v-if="isBinary" class="file-view-empty">{{ t('omp.fileViewBinary') }}</div>
+       <div v-else-if="failed" class="file-view-empty">{{ t('omp.fileViewFailed') }}</div>
+       <div v-else-if="!loading && lines.length === 0" class="file-view-empty">{{ t('omp.fileViewEmpty') }}</div>
+@@ -399,6 +522,21 @@ function rowAttrs(index: number) {
+         </div>
+       </div>
+     </template>
++    <!-- 编辑：只对可安全回写的 md 开放（非二进制 / 未截断 / UTF-8） -->
++    <div v-else-if="view === 'edit'" class="file-view-edit">
++      <div v-if="!canEdit" class="file-view-empty">
++        {{ editBlockedHint || t('omp.fileViewFailed') }}
++      </div>
++      <textarea
++        v-else
++        v-model="draft"
++        class="file-view-textarea"
++        spellcheck="false"
++        :aria-label="t('omp.fileViewTitle', { path })"
++        @keydown.ctrl.s.prevent="save"
++        @keydown.meta.s.prevent="save"
++      />
++    </div>
+     <!-- 变更页：行级 diff（GitDiffView 只做行着色，与 Git 面板同渲染）。
+          全段 empty 时给空态 + 引去 Git 面板，不静默白屏。 -->
+     <div v-else class="file-view-diff">
+@@ -417,22 +555,18 @@ function rowAttrs(index: number) {
+ </template>
+ 
+ <style scoped lang="scss">
+-/* 单一面板：铺满整个 tab，与副窗口同一族玻璃底（输入卡外层同 token：
+-   --glass-bg-float + --glass-border + --glass-highlight）。
++/* 单一面板：铺满整个 tab。**不再自带外框**（border / 背景 / 圆角 / 阴影）：
++   副窗口已经是一层玻璃框，预览再套一层就是「框里再套一个框」，
++   内容被一圈重复的边线压得很闷。内容直接铺在副窗口底色上，
++   与文件树去框后的形态一致。
+    刻意**不叠第二层 backdrop-filter**：父层 .side-window 已经 blur(24px)，
+-   双层半透明叠加只会偏色、出一圈脏边（见 element-theme.scss 的同款注释）。
+-   玻璃质感靠「半透明底 + 1px 玻璃边」表达，与 ComposerBar 输入槽同形。 */
++   双层半透明叠加只会偏色、出一圈脏边（见 element-theme.scss 的同款注释）。 */
+ .file-view {
+   display: flex;
+   flex-direction: column;
+   gap: $space-1;
+   min-height: 0;
+   flex: 1 1 auto;
+-  padding: $space-2;
+-  border: 1px solid var(--glass-border);
+-  border-radius: $radius-md;
+-  background: var(--glass-bg-float);
+-  box-shadow: var(--glass-highlight);
+   font-size: $fs-xs;
+ 
+   /* 接管 tab 时淡入（合并后没有「从右滑出」的空间因果：左侧不是树，
+@@ -455,7 +589,7 @@ function rowAttrs(index: number) {
+   align-items: center;
+   gap: $space-1;
+   min-height: 22px;
+-  padding-bottom: $space-1;
++  padding: 0 $space-1 $space-1;
+   border-bottom: 1px solid var(--border-subtle);
+   flex-shrink: 0;
+ }
+@@ -520,10 +654,8 @@ function rowAttrs(index: number) {
+   flex: 1 1 auto;
+   overflow: auto;
+   /* 深底固定（hljs github-dark 的 #0d1117），与消息流代码块同色。
+-     边框一圈把「嵌在外壳里的代码面板」这个关系说出来——浅色主题下尤其需要，
+-     否则黑块直接贴玻璃边，像贴上去的补丁。 */
+-  border: 1px solid var(--border-subtle);
+-  border-radius: $radius-sm;
++     去掉边框与圆角：外框已由「面板」带到副窗口这一层，代码区只作为底色的
++     分界，不再是一张嵌进去的卡片。 */
+   background: #0d1117;
+   font-family: $font-mono;
+   line-height: 1.55;
+@@ -602,6 +734,81 @@ function rowAttrs(index: number) {
+   font-size: $fs-xs;
+ }
+ 
++/* ---------- 阅读视图（md 渲染正文）：直接铺在面板上，滚动交给它自己 ---------- */
++.file-view-read {
++  flex: 1 1 auto;
++  min-height: 0;
++  overflow: auto;
++  padding: 0 $space-1 $space-2;
++}
++
++/* ---------- 编辑视图：无框 textarea，等宽字形与源码视图对齐 ---------- */
++.file-view-edit {
++  display: flex;
++  flex: 1 1 auto;
++  min-height: 0;
++  min-width: 0;
++}
++
++.file-view-textarea {
++  flex: 1 1 auto;
++  min-height: 0;
++  width: 100%;
++  resize: none;
++  border: 0;
++  outline: none;
++  padding: $space-2;
++  background: transparent;
++  color: var(--text-primary);
++  font-family: $font-mono;
++  font-size: $fs-xs;
++  line-height: 1.55;
++  tab-size: 2;
++}
++
++/* ---------- 保存按钮（编辑态） ---------- */
++.file-view-save {
++  display: inline-flex;
++  align-items: center;
++  gap: 3px;
++  flex-shrink: 0;
++  padding: 2px 6px;
++  border: 1px solid var(--border-subtle);
++  border-radius: $radius-sm;
++  background: transparent;
++  color: var(--text-secondary);
++  font: inherit;
++  font-size: $fs-xs;
++  cursor: pointer;
++
++  &:hover:not(:disabled) {
++    color: var(--text-primary);
++    border-color: var(--accent);
++  }
++
++  &.is-dirty {
++    color: var(--accent);
++    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
++  }
++
++  &:disabled {
++    cursor: default;
++    opacity: 0.55;
++  }
++
++  &:focus-visible {
++    outline: 2px solid var(--accent);
++    outline-offset: 1px;
++  }
++}
++
++.file-view-dirty-dot {
++  width: 6px;
++  height: 6px;
++  border-radius: 50%;
++  background: var(--accent);
++}
++
+ /* ---------- 源码 | 变更 分段控件（有变更才出现） ---------- */
+ .file-view-tabs {
+   display: inline-flex;

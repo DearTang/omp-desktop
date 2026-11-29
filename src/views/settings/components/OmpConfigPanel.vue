@@ -88,7 +88,7 @@ const webSearchOrder = ref<string[]>([])
 const webSearchExclude = ref<string[]>([])
 /**
  * 单会话内子智能体并发上限（omp `task.maxConcurrency`）。
- * null = 未设置 → 保存时删键 → 回退 omp 内置默认 32。
+ * null = 未设置 → 保存时删键 → 桌面端会话回退默认 5（omp 引擎原生默认 32）。
  */
 const taskMaxConcurrency = ref<number | null>(null)
 /** 子智能体能否被指定单个模型（omp `task.perCallModel`，18.14.2+） */
@@ -246,7 +246,7 @@ async function save() {
       startupShowSplash: startupShowSplash.value,
       webSearchOrder: webSearchOrder.value,
       webSearchExclude: webSearchExclude.value,
-      // 空输入 = 删键（回退引擎默认 32）；非空则夹到 1..64 再提交
+      // 空输入 = 删键（桌面端会话回退默认 5）；非空则夹到 1..64 再提交
       taskMaxConcurrency:
         taskMaxConcurrency.value === null
           ? null

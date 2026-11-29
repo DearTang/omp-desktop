@@ -398,6 +398,29 @@ function scriptedAnswer(tabId: string, promptId: unknown, message: string): void
     later(900, () => frame(tabId, { type: 'agent_end', isTerminal: true }))
     return
   }
+  // 表单（form）剧本：omp 19.1.0+ 的 ask 工具把整份提问塞进一段 <form> HTML
+  // （多选 checkbox + 预勾的推荐项）。UiRequestDialog 的 form 分支没有别的预览
+  // 入口，「推荐」徽章同行、多选方形选框都靠这条链路肉眼验（2026-11-28 用户报）。
+  if (message.includes('表单')) {
+    frame(tabId, { type: 'agent_start' })
+    const html = [
+      '<form>',
+      '<fieldset><legend>你处于哪个年龄段（可多选）</legend>',
+      '<label><input type="checkbox" name="age" value="18-22"> 18–22，学生/刚入行</label>',
+      '<label><input type="checkbox" name="age" value="28-32" checked> 28–32，主力开发、开始搭工具链</label>',
+      '<label><input type="checkbox" name="age" value="33-37"> 33–37，带项目/定规范</label>',
+      '</fieldset>',
+      '<fieldset><legend>补充线索</legend>',
+      '<label>从业年限 <input type="text" name="years"></label>',
+      '</fieldset>',
+      '</form>',
+    ].join('')
+    later(300, () =>
+      frame(tabId, { type: 'extension_ui_request', id: `ui-form-${Date.now()}`, kind: 'form', title: 'OMP', html }),
+    )
+    later(900, () => frame(tabId, { type: 'agent_end', isTerminal: true }))
+    return
+  }
   // 引擎自动重试剧本：点名「引擎重试」→ 模拟 omp 退避重试的完整帧序（流中断报错 →
   // auto_retry_start 退避 8 秒 → 重试回合成功）。预览必备——「正在重试」倒计时占位、
   // 取消重试入口、退避结束的衔接都靠这条链路，否则浏览器预览无从验证。
@@ -580,12 +603,16 @@ const MOCK_CAPABILITIES: EventPayload = {
     { name: 'scout', description: 'Fast read-only scout for exploratory codebase research (mock)', tools: ['read', 'grep', 'glob', 'web_search'], model: '@smol', source: 'bundled', disabled: false },
     { name: 'task', description: 'General-purpose subagent with full capabilities (mock)', tools: [], model: '@task', source: 'bundled', disabled: false },
     { name: 'demo-writer', description: '预览用自定义子智能体示例', tools: ['read', 'write'], model: '', source: 'user', disabled: false, filePath: 'C:\\Users\\you\\.omp\\agent\\agents\\demo-writer.md' },
+    // 插件来源示例：验证「插件 · <插件名>」标签与来源筛选（真实数据来自 claude-code-workflows）
+    { name: 'team-lead', description: '插件带来的团队编排者（mock）', tools: ['read', 'grep'], model: '', source: 'plugin', disabled: false, pluginId: 'agent-teams@claude-code-workflows', pluginName: 'agent-teams' },
   ],
   mcpServers: [
     { name: 'example-stdio', transport: 'stdio', command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem', '.'], url: null, envKeys: [], enabled: true, source: 'user', filePath: 'C:\\Users\\you\\.omp\\agent\\mcp.json' },
   ],
   skills: [
     { name: 'demo-skill', description: '预览用技能示例（mock）', dir: 'C:\\Users\\you\\.omp\\agent\\skills\\demo-skill', source: 'user', disabled: false },
+    // 桌面端内置技能示例：验证「内置」徽章与说明（真实数据由 builtin_skills 启动写入）
+    { name: 'omp_dt_dynamic_workflows', description: '内置技能：发起、排查动态工作流（mock）', dir: 'C:\\Users\\you\\.omp\\agent\\skills\\omp_dt_dynamic_workflows', source: 'user', disabled: false },
   ],
   commands: [
     {
@@ -805,7 +832,7 @@ const MOCK_OMP_CONFIG: EventPayload = {
   webSearchOrder: [],
   webSearchExclude: [],
   enabledModels: [],
-  taskMaxConcurrency: 32,
+  taskMaxConcurrency: 5,
   taskPerCallModel: 'off',
   taskMaxEffort: '',
   hindsightGlobalScope: false,
@@ -973,6 +1000,53 @@ const MOCK_WORKFLOW_SAVED: EventPayload[] = [
         { id: 'summary', name: 'Summary', kind: 'report', dependsOn: ['code', 'tests'] },
       ],
     },
+  },
+  {
+    id: 'team-due-diligence',
+    scope: 'user',
+    name: '尽调专家团（专家团）',
+    description: '成员并行研判，主理人收口综合报告。',
+    source: 'user',
+    path: 'C:\\Users\\demo\\.omp\\agent\\workflows\\team-due-diligence.json',
+    readable: true,
+    definition: {
+      id: 'team-due-diligence',
+      schemaVersion: 1,
+      name: '尽调专家团（专家团）',
+      description: '成员并行研判，主理人收口综合报告。',
+      parameters: { question: { type: 'string', description: '提交给专家团研判的问题', required: true } },
+      steps: [
+        { id: 'context', name: '共享事实', kind: 'agent', prompt: '收集全团共享的背景资料与数据' },
+        { id: 'm0', name: '财务分析', kind: 'agent', dependsOn: ['context'], agent: 'team-due-diligence-finance', prompt: '分析' },
+        { id: 'm1', name: '法务审查', kind: 'agent', dependsOn: ['context'], agent: 'team-due-diligence-legal', prompt: '分析' },
+        { id: 'lead', name: '主理人收口', kind: 'agent', dependsOn: ['m0', 'm1'], agent: 'team-due-diligence-lead', prompt: '收口' },
+      ],
+    },
+  },
+]
+
+/** 脚本引擎运行摘要（工作流面板的「运行」页签读这个列表） */
+const MOCK_WORKFLOW_SCRIPT_RUNS: EventPayload[] = [
+  {
+    runId: 'script-run-1',
+    workflowName: 'release_review',
+    status: 'running',
+    currentPhase: 'Test review',
+    tokenTotal: 18400,
+    cost: 0.021,
+    updatedAt: new Date().toISOString(),
+    sessionFile: 'C:\\Users\\demo\\.omp\\agent\\sessions\\--F--demo--\\mock.jsonl',
+  },
+  {
+    runId: 'script-run-0',
+    workflowName: 'auth_audit',
+    status: 'completed',
+    currentPhase: 'Verify',
+    durationMs: 41200,
+    tokenTotal: 96000,
+    cost: 0.184,
+    updatedAt: new Date(Date.now() - 3600_000).toISOString(),
+    sessionFile: 'C:\\Users\\demo\\.omp\\agent\\sessions\\--F--demo--\\mock.jsonl',
   },
 ]
 
@@ -1478,8 +1552,19 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
     }
     case 'list_sessions':
       return [
-        { id: 'mock-0001', title: '预览历史会话 A', cwd: 'F:\\demo', file: '', timestamp: '2026-09-14T10:00:00Z', modified: 1757900000, size: 1024 },
-        { id: 'mock-0002', title: '预览历史会话 B', cwd: 'F:\\demo', file: '', timestamp: '2026-09-13T09:00:00Z', modified: 1757800000, size: 2048 },
+        { id: 'mock-0001', title: '预览历史会话 A', cwd: 'F:\\demo', file: '', timestamp: '2026-09-14T10:00:00Z', modified: 1757900000, size: 1024, owned: true },
+        { id: 'mock-0002', title: '预览历史会话 B', cwd: 'F:\\demo', file: '', timestamp: '2026-09-13T09:00:00Z', modified: 1757800000, size: 2048, owned: true },
+      ] as T
+    case 'desktop_sessions_state':
+    case 'mark_desktop_session':
+    case 'enable_desktop_only':
+      return { baselineAt: 1757900000000, count: 2 } as T
+    case 'list_session_prompts':
+      // 预览模式没有真实会话文件：给几条示例让「历史问题」域有内容可看
+      return [
+        { sessionId: 'mock-0001', title: '预览历史会话 A', cwd: 'F:\\demo', timestamp: 1757900000000, text: '预览问题：这个项目的打包流程怎么走？' },
+        { sessionId: 'mock-0001', title: '预览历史会话 A', cwd: 'F:\\demo', timestamp: 1757900100000, text: '预览问题：历史问题面板能不能跳转？' },
+        { sessionId: 'mock-0002', title: '预览历史会话 B', cwd: 'F:\\demo', timestamp: 1757800000000, text: '预览问题：搜索面板支持哪些过滤域？' },
       ] as T
     case 'list_session_duplicates':
       // 预览模式没有真实会话文件：给一条示例让回收站分区不空着
@@ -1744,6 +1829,12 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
     }
     case 'workflow_list_runs':
       return MOCK_WORKFLOW_RUNS as T
+    case 'workflow_list_script_runs':
+      return MOCK_WORKFLOW_SCRIPT_RUNS as T
+    case 'workflow_write_pending_script':
+      return `.pi/workflows/pending/${String(args.name ?? 'mock')}.js` as T
+    case 'workflow_export_script_artifacts':
+      return [] as T
     case 'workflow_get_run': {
       const runId = String(args.runId ?? '')
       return (MOCK_WORKFLOW_RUNS.find((item) => item.runId === runId) ?? MOCK_WORKFLOW_RUNS[0]) as T
@@ -2164,6 +2255,55 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
       return mockQuotaScriptVars(args as EventPayload) as T
     case 'quota_query_test':
       return mockQuotaQueryTest(args as EventPayload) as T
+    /* ---------- 控制台账号 / MiniMax 积分：预览模式给一份可核对的假账 ---------- */
+    case 'account_token_status':
+      return {
+        minimax: { source: 'cookiejar:_token', capturedAt: new Date().toISOString(), accountLabel: 'demo***@example.com' },
+        'zhipu-coding-plan': { source: 'localStorage:zcodejwttoken', capturedAt: new Date().toISOString(), accountLabel: 'demo@example.com' },
+      } as T
+    case 'quota_login_profile':
+      return { profile: String(args.providerId ?? ''), template: '' } as T
+    case 'open_login_capture':
+      return undefined as T
+    case 'minimax_credit_status':
+      return {
+        totalCredits: 20903,
+        usedCredits: 4000,
+        remainingCredits: 16903,
+        fallbackEnabled: true,
+        accountLabel: 'demo***@example.com',
+        opCredits: { total: 20903, purchased: 8531, free: 12372 },
+        codeAuthed: true,
+        sessionAuthed: true,
+        sessionError: '',
+      } as T
+    case 'minimax_reset_status':
+      return { accountLabel: 'demo***@example.com', cards: [], total: 0, fetchedAt: new Date().toISOString() } as T
+    /* 悬浮面板/悬浮球挂载时读最近一次广播：预览模式给一份 MiniMax 快照，
+       积分区块（订阅积分 + 付费/免费池）才能看到完整形态 */
+    case 'last_quota':
+      return {
+        primary: 'minimax',
+        displayMode: 'used',
+        snapshots: [
+          {
+            providerId: 'minimax',
+            providerName: 'MiniMax',
+            planName: 'MiniMax Coding Plan',
+            baseUrl: 'https://api.minimaxi.com/v1',
+            accountLabel: 'demo***@example.com',
+            accountProfile: 'minimax',
+            captureTemplate: 'minimax',
+            error: '',
+            fetchedAt: new Date().toISOString(),
+            metrics: [
+              { key: 'fiveHour', kind: 'percent', window: 'fiveHour', label: '', unit: '%', usedPercent: 32, used: null, total: 100, remaining: null, resetsAt: '' },
+              { key: 'week', kind: 'percent', window: 'week', label: '', unit: '%', usedPercent: 55, used: null, total: 100, remaining: null, resetsAt: '' },
+              { key: 'credits', kind: 'credits', window: 'none', label: '', unit: '积分', usedPercent: null, used: 4000, total: 20903, remaining: 16903, resetsAt: '' },
+            ],
+          },
+        ],
+      } as T
     default:
       return undefined as T
   }

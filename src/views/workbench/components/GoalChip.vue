@@ -262,7 +262,7 @@ async function dropGoal(): Promise<void> {
     <template #footer>
       <template v-if="goal">
         <MyButton variant="danger" outline :disabled="busy" @click="dropGoal">{{ t('omp.goalDrop') }}</MyButton>
-        <MyButton :disabled="busy" @click="togglePause">
+        <MyButton variant="secondary" :disabled="busy" @click="togglePause">
           {{ paused ? t('omp.goalResume') : t('omp.goalPause') }}
         </MyButton>
         <!-- 目标已存在时，同一表单即「改目标」（omp 以 create 覆盖当前目标） -->
@@ -271,7 +271,7 @@ async function dropGoal(): Promise<void> {
         </MyButton>
       </template>
       <template v-else>
-        <MyButton @click="open = false">{{ t('common.cancel') }}</MyButton>
+        <MyButton variant="secondary" @click="open = false">{{ t('common.cancel') }}</MyButton>
         <MyButton variant="primary" :disabled="busy || !canCreate" :loading="busy" @click="createGoal">
           {{ t('omp.goalCreate') }}
         </MyButton>

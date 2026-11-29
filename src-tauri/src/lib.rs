@@ -35,6 +35,7 @@ mod path_guard;
 mod perf;
 mod pet;
 mod plugins;
+mod prompt_index;
 mod proxy;
 mod redact;
 mod secret_store;
@@ -46,6 +47,7 @@ mod session_process;
 mod session_plan;
 mod session_sync;
 mod sessions;
+mod desktop_sessions;
 mod skill_catalog;
 mod skill_rules;
 mod skill_security;
@@ -179,6 +181,10 @@ pub fn run() {
             logging::start_prune_loop(app.handle().clone());
             // 子智能体会话巡检：启动清一次，之后每 6 小时回收闲置超 1 天的转录
             sessions::start_subagent_prune_loop();
+            // 跨会话提问索引预热：全量会话冷扫要几秒，放后台，首次搜索不必等
+            prompt_index::start_warmup();
+            // 悬浮球 / 桌宠拖动：webview 收不到鼠标按下事件，改由 Rust 监视系统输入
+            float::start_drag_watch(app.handle().clone());
             log::info!(
                 "OMP Desktop 启动 v{}（{} {}）",
                 env!("CARGO_PKG_VERSION"),
@@ -302,6 +308,9 @@ pub fn run() {
                 workflow::workflow_save_saved,
                 workflow::workflow_delete_saved,
                 workflow::workflow_capabilities,
+                workflow::workflow_write_pending_script,
+                workflow::workflow_list_script_runs,
+                workflow::workflow_export_script_artifacts,
                 workflow::workflow_start,
                 workflow::workflow_list_runs,
                 workflow::workflow_get_run,
@@ -313,9 +322,13 @@ pub fn run() {
                 pty::pty_stop,
                 sessions::list_sessions,
                 sessions::list_session_duplicates,
+                sessions::mark_desktop_session,
+                sessions::desktop_sessions_state,
+                sessions::enable_desktop_only,
                 sessions::delete_sessions,
                 sessions::copy_session,
                 sessions::session_usage,
+                prompt_index::list_session_prompts,
                 transcript_output::save_transcript_output,
                 info::get_omp_info,
                 omp_env::check_omp_install,
@@ -328,6 +341,7 @@ pub fn run() {
                 apps::pick_directory,
                 apps::read_omp_blob,
                 apps::open_html_export,
+                apps::save_export_file,
                 // 本地图片设为背景：复制进应用自管目录，让 asset 协议 scope 覆盖它
                 wallpaper::import_wallpaper,
                 // 拖入的图片在 Tauri 下只有路径（HTML5 drop 被拦截），读成 base64 才能走多模态
@@ -361,6 +375,7 @@ pub fn run() {
                 file_search::search_project_files,
                 file_search::list_project_dir,
                 file_search::read_project_file,
+                file_search::write_project_file,
                 evolution::evolution_status,
                 evolution::evolution_scan,
                 evolution::evolution_set_enabled,

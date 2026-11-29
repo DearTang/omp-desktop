@@ -6,9 +6,6 @@
  */
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-// 发送图标沿用旧版 EP 纸飞机：myui v1.48 把 Promotion 换成了 lucide 喇叭，
-// 与「发出去」的语义对不上，这里直接引用 EP 原形状（与侧栏 EpFold 同一做法）。
-import { Promotion as EpPromotion } from '@element-plus/icons-vue'
 import { useLocale } from '@/composables/useLocale'
 import { MyButton, MyDialog, MyDropdown, MyIcon, MySelect, MyToggle, MyTooltip, confirmDialog, confirmDialogAction, notify, toast, isImeKeyEvent } from '@/components/MyUI'
 import type { MyDropdownItem, SelectOption } from '@/components/MyUI'
@@ -98,6 +95,7 @@ import type { ComposerMoreItem } from './components/composer-more'
 import { useCollapsibleRow } from './components/use-collapsible-row'
 import ProjectMenu from './components/ProjectMenu.vue'
 import ProjectTypeBadge from './components/ProjectTypeBadge.vue'
+import ExpertTeamPicker from './components/ExpertTeamPicker.vue'
 import QuickPromptBar from './components/QuickPromptBar.vue'
 import SlashCommandMenu from './components/SlashCommandMenu.vue'
 import TerminalDock from './components/TerminalDock.vue'
@@ -119,7 +117,8 @@ import { type NewSessionBranchChoice } from './components/session-branch'
 import VsCodeIcon from './components/VsCodeIcon.vue'
 import { composerStateKey, discardComposerState, useComposerExtras } from './components/composer-extras'
 import { discardSessionUi, useSessionUi } from './components/session-ui-state'
-import { FILE_TREE_OPEN_EVENT } from '@/services/omp/file-tree'
+import { claimPendingJump } from './components/pending-jump'
+import { FILE_PREVIEW_OPEN_EVENT, FILE_TREE_OPEN_EVENT, workspaceRelativeFile } from '@/services/omp/file-tree'
 import { GIT_PANEL_OPEN_EVENT } from '@/services/omp/git-workspace'
 import { workflowCenterOpen } from '@/services/omp/workflow-center'
 import { buildPlanFeedback, writePlanNotes, type PlanAnnotationDraft } from '@/services/omp/plan-annotations'
@@ -585,7 +584,7 @@ watch(
     notifiedFailures.set(tabId, at)
     if (!state.lastError || seen === undefined || seen === at) return
     const code = state.status.lastErrorStatus
-    toast(code && code !== 0 ? `${state.lastError} · HTTP ${code}` : state.lastError, { type: 'error', duration: 8_000 })
+    toast(code && code !== 0 ? `${state.lastError} · HTTP ${code}` : state.lastError, { type: 'error', duration: 5_000 })
   },
 )
 
@@ -975,6 +974,26 @@ watch(
 )
 
 /**
+ * 会话文件 id 变化（历史面板 fork / branch、或 omp 续作新文件）→ 补做 id 迁移。
+ *
+ * omp 换文件没有专用帧：forkFrom / branchFrom 只发一次 `session-switched`，而迁移
+ * 在那一刻只试 3 次；`status.sessionId` 晚到时后续再无补偿，openTasks 与注册表的
+ * 绑定都停在旧 id。侧栏按**新文件 id** 展示，于是状态点、行尾结束按钮、当前行
+ * 高亮全丢（底部计时照常，它读的是 activeSession 对象）。盯住已生效的 sessionId，
+ * 任何路径换文件都能自愈；adoptSessionFileId 对「已经相等」早退，重复触发无副作用。
+ */
+watch(
+  () => activeSession.value?.state.status.sessionId,
+  (sessionId) => {
+    const task = activeTask.value
+    const session = activeSession.value
+    if (!sessionId || !task || !session) return
+    if (task.taskId === sessionId) return
+    void adoptSessionFileId(session, task, task.taskId).catch(() => undefined)
+  },
+)
+
+/**
  * 历史问题面板分支完成：所选问题恢复为草稿（可能携带历史模式指令与误粘的
  * 技能展开正文，先剥离），回填输入栏聚焦，由用户修改后重新发出——发出即走新分支。
  */
@@ -1004,7 +1023,7 @@ const { typeLabel: typeLabelOf } = useBusinessTypeLabel()
 /** 弹窗提问：new = 刚选的新文件夹还没有业务类型；invalid = 原类型被删除需重选 */
 type TypeChoiceReason = 'new' | 'invalid'
 
-const typeChoice = ref<{ open: boolean; path: string; type: string; reason: TypeChoiceReason }>({
+const typeChoice = ref<{ open: boolean; path: string; type: string; reason: TypeChoiceReason; expertAgentNames?: string[] }>({
   open: false,
   path: '',
   type: 'dev',
@@ -1030,6 +1049,8 @@ function askProjectType(path: string, reason: TypeChoiceReason): Promise<void> {
     // 原类型还在就直接作为默认项，否则回退到第一个可用业务类型
     type: promptsStore.businessTypes.includes(current) ? current : (promptsStore.businessTypes[0] ?? 'dev'),
     reason,
+    // 新建时才允许选团；重选业务类型不碰已绑定的专家团
+    expertAgentNames: reason === 'new' ? projectsStore.projectExpertAgentsOf(path) : undefined,
   }
   return new Promise((resolve) => {
     typeChoiceResolver = resolve
@@ -1040,7 +1061,11 @@ function askProjectType(path: string, reason: TypeChoiceReason): Promise<void> {
 function closeTypeChoice(commit: boolean): void {
   const choice = typeChoice.value
   typeChoice.value = { open: false, path: '', type: choice.type, reason: 'invalid' }
-  if (commit && choice.path) projectsStore.setProjectType(choice.path, choice.type)
+  if (commit && choice.path) {
+    projectsStore.setProjectType(choice.path, choice.type)
+    // 只写用户显式选过的团：reason 不是 new 时这里是 undefined，别把已有绑定清掉
+    if (choice.reason === 'new') projectsStore.setProjectExpertAgents(choice.path, choice.expertAgentNames)
+  }
   const resolver = typeChoiceResolver
   typeChoiceResolver = null
   resolver?.()
@@ -1576,6 +1601,10 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
     pendingUnnamedTitle: !!options.resumeId && !options.title.trim(),
   }
   openTasks.value.push(openTask)
+  // 搜索里点「历史提问」进来的：把定位意图从「会话 id」搬到「tabId」。
+  // 必须在这里（tabId 刚铸好、还没开始加载历史）——早了没有 tabId，
+  // 晚了消息流已经挂载并错过唤醒。
+  claimPendingJump(options.taskId, tabId)
 
   try {
     // 新会话：先把欢迎页预选的记忆挂到临时键上，下面拼注入文本才读得到
@@ -1640,6 +1669,10 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
       // resume 的历史会话根集由 omp 会话文件自己还原，重复下发会让同名目录
       // 在 /dirs 里出现两次。
       extraDirs: options.resumeId ? undefined : projectsStore.projectExtraDirsOf(options.workspace),
+      // 项目绑定的专家团（白名单 → Rust 反算 `task.disabledAgents`）。
+      // 工作树会话按源项目算：绑定记在项目根上，worktree 目录本身不是项目。
+      // resume 的会话也要带：overlay 每次启动都重写，不传等于绑定失效。
+      expertAgents: projectsStore.projectExpertAgentsOf(worktreeOwnerOf(options.workspace) || options.workspace),
       mcpAllowed: resolveSessionMcpAllowed(options.resumeId ?? '', mcpDefaultSet.defaultSetFor(options.workspace)),
       appendSystemPrompt: injectText,
       // 护栏允许列表：非空时 Rust 把护栏扩展挂进这个进程，越界写入会被真拦下
@@ -2108,6 +2141,21 @@ watch(
 )
 
 /**
+ * 项目文件预览有未保存的 md 草稿时，父级发起的切换（回树 / 换文件）先确认。
+ * 组件自己的返回与关闭按钮已在 FileViewPane 内确认过，这里只管它管不到的两条。
+ */
+async function confirmDiscardFileDraft(): Promise<boolean> {
+  if (!sessionUi.value.fileDraftDirty) return true
+  return confirmDialog({
+    title: t('omp.fileViewUnsavedTitle'),
+    message: t('omp.fileViewUnsavedMessage'),
+    confirmButtonText: t('omp.fileViewDiscard'),
+    cancelButtonText: t('common.cancel'),
+    type: 'warning',
+  })
+}
+
+/**
  * 侧栏项目组头的「文件树」按钮 → 展开副窗口的「项目」tab。
  *
  * 不再要求先开会话：副窗口在欢迎态也渲染（只留项目文件 / Git 两个项目级 tab），
@@ -2124,8 +2172,62 @@ function onOpenFileTree(event: Event): void {
     toast(t('omp.fileTreeOtherProject'), { type: 'info' })
     return
   }
-  sessionUi.value.focusedFilePath = ''
-  sessionUi.value.sideTab = 'files'
+  void confirmDiscardFileDraft().then((confirmed) => {
+    if (!confirmed) return
+    sessionUi.value.fileDraftDirty = false
+    sessionUi.value.focusedFilePath = ''
+    sessionUi.value.focusedFileLine = 0
+    sessionUi.value.focusedFileEndLine = 0
+    sessionUi.value.sideTab = 'files'
+  })
+}
+
+/**
+ * 会话正文里双击文件路径 → 副窗口「项目文件」直接打开该文件。
+ *
+ * 路径来自 markdown 正文，可能是绝对路径（盘符 / POSIX）或工作区相对路径。
+ * 绝对路径必须先归一到工作区相对——`read_project_file` 只收根内相对路径，
+ * 原样传绝对路径会被当成「根内的同名段」而读不到。工作区外的路径不猜，
+ * 给一句提示而不是打开一个必然失败的空白预览。
+ *
+ * detail 可能是字符串（旧派发方）或 `{ path, line, endLine }`；行号是 1 基，
+ * 0 表示不带行号，预览据此滚动定位。
+ */
+function onOpenFilePreview(event: Event): void {
+  if (!activeTask.value || !activeSession.value) return
+  const detail = (event as CustomEvent<string | { path?: string; line?: number; endLine?: number }>)
+    .detail
+  const raw = (typeof detail === 'string' ? detail : String(detail?.path ?? '')).trim()
+  if (!raw) return
+  // 行号归一：NaN / 0 / 小数一律当不带行号（Number(undefined) 是 NaN）
+  const givenLine = typeof detail === 'object' && detail ? Number(detail.line) : 0
+  const givenEnd = typeof detail === 'object' && detail ? Number(detail.endLine) : 0
+  const line = Number.isSafeInteger(givenLine) && givenLine > 0 ? givenLine : 0
+  const endLine = Number.isSafeInteger(givenEnd) && givenEnd > 0 ? givenEnd : 0
+  const cwd = activeTask.value.workspace
+  if (!cwd) {
+    toast(t('omp.fileTreeNeedWorkspace'), { type: 'info' })
+    return
+  }
+  const relative = workspaceRelativeFile(cwd, raw)
+  if (!relative) {
+    toast(t('omp.filePreviewOutside'), { type: 'info' })
+    return
+  }
+  // 同一个文件再双击：只更新定位行并切回 tab，不弹「丢弃草稿」
+  if (relative === sessionUi.value.focusedFilePath && sessionUi.value.sideTab === 'files') {
+    sessionUi.value.focusedFileLine = line
+    sessionUi.value.focusedFileEndLine = endLine
+    return
+  }
+  void confirmDiscardFileDraft().then((confirmed) => {
+    if (!confirmed) return
+    sessionUi.value.fileDraftDirty = false
+    sessionUi.value.focusedFilePath = relative
+    sessionUi.value.focusedFileLine = line
+    sessionUi.value.focusedFileEndLine = endLine
+    sessionUi.value.sideTab = 'files'
+  })
 }
 
 /**
@@ -2144,7 +2246,11 @@ watch(currentProjectPath, () => {
   newSessionWorktree.value = false
   // 欢迎态换项目：上一个项目的文件预览路径在新根下不存在，留着会显示读取失败。
   // 会话态由会话自己的 side state 承载，面板随会话卸载，不用在这里清。
-  if (!activeTask.value) sessionUi.value.focusedFilePath = ''
+  if (!activeTask.value) {
+    sessionUi.value.focusedFilePath = ''
+    sessionUi.value.focusedFileLine = 0
+    sessionUi.value.focusedFileEndLine = 0
+  }
 })
 
 // 会话建好后回到欢迎态（关闭会话 / 切项目）：下次新建任务默认不隔离。
@@ -2861,7 +2967,11 @@ watch(
       const session = getSession(existing.tabId)
       // 释放只回收 omp 进程，工作台条目可能还在；仅当会话仍存活时才复用。
       const live = !!session && !session.isDisposed && !session.state.status.exited && session.state.status.exitCode === null
-      if (live) return
+      if (live) {
+        // 会话已开着（搜索里点的正是当前会话）：意图直接搬到它的 tabId
+        claimPendingJump(taskId, existing.tabId)
+        return
+      }
       // 自然退出已释放 runtime；重开前再从注册表摘除旧 tabId，避免每次重开
       // 都留下一个持有 transcript / 回调的 OmpSession。
       session?.dispose()
@@ -2881,6 +2991,7 @@ watch(
       const stale = openTasks.value.find((item) => item.tabId === bySessionId.tabId)
       if (stale) {
         bindTaskSession(taskId, bySessionId.tabId)
+        claimPendingJump(taskId, bySessionId.tabId)
         if (stale.taskId !== taskId) {
           dropTaskBinding(stale.taskId)
           rekeyRunLog(bySessionId, taskId)
@@ -2896,6 +3007,7 @@ watch(
     // 挂载即接管：此后关闭标签 / 空闲回收按常规路径结束该进程，执行记录由 runner 收尾。
     const bound = getTaskSession(taskId)
     if (bound && !bound.isDisposed && !bound.state.status.exited && bound.state.status.exitCode === null) {
+      claimPendingJump(taskId, bound.tabId)
       openTasks.value.push({
         taskId,
         tabId: bound.tabId,
@@ -3050,7 +3162,7 @@ async function continueAbnormalSessions(ids: string[]): Promise<void> {
       firstOpened ||= item.id
     } catch (error) {
       const detail = error instanceof Error ? error.message.trim() : ''
-      toast(`${item.title}：${detail || t('omp.startFailed')}`, { type: 'error', duration: 8_000 })
+      toast(`${item.title}：${detail || t('omp.startFailed')}`, { type: 'error', duration: 5_000 })
     }
   }
   // 跳到第一条打开的会话，让用户直接看到；一条都没成时留在原地
@@ -3176,6 +3288,7 @@ onMounted(async () => {
   // （见 onOpenFileTree）。挂 window 而不是 prop：侧栏与工作台是兄弟组件，
   // 且按钮的目标 tabId 只有会话态才存在。
   window.addEventListener(FILE_TREE_OPEN_EVENT, onOpenFileTree)
+  window.addEventListener(FILE_PREVIEW_OPEN_EVENT, onOpenFilePreview)
   // 文件预览「变更」页 → 打开 Git 面板（见 onOpenGitPanel）
   window.addEventListener(GIT_PANEL_OPEN_EVENT, onOpenGitPanel)
   // 欢迎页模型候选按声明清单过滤，models.yml 需要先读进来
@@ -3234,6 +3347,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener(FILE_TREE_OPEN_EVENT, onOpenFileTree)
+  window.removeEventListener(FILE_PREVIEW_OPEN_EVENT, onOpenFilePreview)
   window.removeEventListener(GIT_PANEL_OPEN_EVENT, onOpenGitPanel)
   unlistenDragDrop?.()
   unlistenDragDrop = null
@@ -3391,7 +3505,11 @@ onBeforeUnmount(() => {
         'side-open': sideWindowOpen,
       }"
     >
-      <WorkflowPanel v-model="workflowCenterOpen" :workspace="currentProjectPath" />
+      <WorkflowPanel
+        v-model="workflowCenterOpen"
+        :workspace="currentProjectPath"
+        :session-tab-id="activeSession?.tabId"
+      />
 
     <!-- 会话态：头部已并入消息流状态条（会话名称交互 + 详情面板），不再单独占一行 -->
     <template v-if="activeTask && activeSession">
@@ -3816,8 +3934,8 @@ onBeforeUnmount(() => {
               @click="sendWelcomeMessage()"
             >
               <span class="send-btn-label">{{ t('omp.send') }}</span>
-              <!-- 与会话输入栏同一个图标（EP 纸飞机，myui 同名图标已变喇叭） -->
-              <MyIcon :icon="EpPromotion" class="send-btn-icon" />
+              <!-- 与会话输入栏同一个图标（库内 Promotion → lucide send 纸飞机） -->
+              <MyIcon name="Promotion" class="send-btn-icon" />
             </MyButton>
           </div>
         </div>
@@ -3894,8 +4012,15 @@ onBeforeUnmount(() => {
     >
       <p class="type-choice-hint">{{ typeChoiceCopy.hint }}</p>
       <MySelect v-model="typeChoice.type" :options="promptsStore.businessTypes.map((type) => ({ value: type, label: typeLabelOf(type) }))" />
+      <!-- 专家团只在新项目时可选：绑定会收窄该项目会话可用的团队型子智能体 -->
+      <ExpertTeamPicker
+        v-if="typeChoice.reason === 'new'"
+        v-model="typeChoice.expertAgentNames"
+        :project-path="typeChoice.path"
+        :active="typeChoice.open"
+      />
       <template #footer>
-        <MyButton variant="primary" size="small" @click="confirmTypeChoice">{{ t('common.confirm') }}</MyButton>
+        <MyButton variant="primary" @click="confirmTypeChoice">{{ t('common.confirm') }}</MyButton>
       </template>
     </MyDialog>
   </div>

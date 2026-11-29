@@ -42,6 +42,11 @@ const DENY: Record<string, true> = {
   // 能读到**任意路径**的文本文件内容（2 MB）。远程端并没有文件树界面，
   // 这条命令在远程侧毫无用途，暴露的只是越权读取面，必须 deny。
   'read_project_file': true,
+  // 项目文件写回：与 read_project_file 同一套路径参数（cwd + path 都由远程端给），
+  // 远程端没有编辑器界面，放行等于开放任意文件写入，必须 deny。
+  'write_project_file': true,
+  // 保存导出文件（图表 SVG/PNG）：路径来自桌面保存对话框，远程端无法安全给落点
+  'save_export_file': true,
   // 通用 HTTP 抓取：借桌面端探内网的 SSRF 面
   'http_fetch_text': true,
   // 供应商配置整包进出（含全部 apiKey）
@@ -123,6 +128,11 @@ const READ_PREFIX_WRITE: Record<string, true> = {
   // （quota/mod.rs 的 load_sources 解密后返回），代理设置含 password。
   'quota_sources_get': true,
   'proxy_settings_get': true,
+  // config.yml 原文回传（OmpConfigSnapshot.raw）含 auth.broker.token 等明文凭据，
+  // 与 read_models_config 同口径：只读房间不给看
+  'read_omp_config': true,
+  // 对调用方给的 baseUrl 发 GET 并回传模型清单：借桌面端出网 / 探内网的 SSRF 面
+  'list_provider_models': true,
 }
 
 /**
@@ -145,6 +155,8 @@ const WRITE_EXPLICIT: Record<string, true> = {
   'workflow_save_saved': true,
   'workflow_delete_saved': true,
   'workflow_start': true,
+  'workflow_write_pending_script': true,
+  'workflow_export_script_artifacts': true,
   'workflow_stop': true,
   'workflow_resume': true,
   // 交互式终端：远程端可开 PTY 并输入
@@ -155,8 +167,13 @@ const WRITE_EXPLICIT: Record<string, true> = {
   // 会话文件操作
   'delete_sessions': true,
   'copy_session': true,
+  // 会话来源白名单：写 ~/.omp/agent/.ompdesktop/desktop-sessions.json
+  'mark_desktop_session': true,
+  'enable_desktop_only': true,
   // GC 清理会真删磁盘文件
   'omp_gc_apply': true,
+  // 探活对任意 host:port 发起连接并以错误文案 / 耗时回传：借桌面端扫内网的 SSRF 面
+  'proxy_test_connection': true,
   // 打开本机程序 / 弹原生对话框：动作发生在桌面端
   'open_in_app': true,
   'pick_directory': true,
@@ -276,6 +293,7 @@ const READ_EXPLICIT: Record<string, true> = {
   'autostart_enabled': true,
   'app_perf_snapshot': true,
   'session_usage': true,
+  'desktop_sessions_state': true,
   'search_project_files': true,
   // 项目文件树的列目录入口：与 search_project_files 同源（都跳过重目录、
   // 只读不落盘），暴露面同级——只列**文件名**，读不到内容。
@@ -305,13 +323,13 @@ const READ_EXPLICIT: Record<string, true> = {
   'workflow_list_saved': true,
   'workflow_get_saved': true,
   'workflow_list_runs': true,
+  'workflow_list_script_runs': true,
   'workflow_get_run': true,
   'workflow_capabilities': true,
   'plugin_features': true,
   'plugin_doctor': true,
   'plugin_check_updates': true,
   'test_provider_connection': true,
-  'proxy_test_connection': true,
   'quota_default_script': true,
   // git 只读检视
   'git_status': true,

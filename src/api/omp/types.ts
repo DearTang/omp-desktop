@@ -921,6 +921,15 @@ export interface MinimaxCreditStatus {
    * 用来区分「没登录所以没有积分池」与「登录了但账号没有免费积分」。
    */
   codeAuthed?: boolean
+  /**
+   * **控制台会话**是否可用：订阅积分、自动消耗开关、`accountLabel` 的数据源。
+   *
+   * 与 `codeAuthed` 是两套独立凭据：false 不代表整条查询失败，
+   * 积分池（`opCredits`）仍可能可用——面板按两路各自降级渲染。
+   */
+  sessionAuthed: boolean
+  /** 控制台会话不可用的原因（未登录 / 登录态失效 / 请求失败）；可用时空串 */
+  sessionError: string
 }
 
 /**
@@ -1050,6 +1059,31 @@ export interface SessionMeta {
    * 不能据此判定模型不匹配。
    */
   model?: string
+  /**
+   * 桌面端启动/打开过的会话（Rust 白名单标记）。其他客户端（裸 `omp` CLI、
+   * 直接调 `cli.js` 的工具）写在同一项目目录的会话为 false。
+   */
+  owned?: boolean
+}
+
+/** 会话白名单状态（Rust desktop_sessions_state / enable_desktop_only）。 */
+export interface DesktopSessionsState {
+  /** 基线建立时间（毫秒；0 = 尚未建立） */
+  baselineAt: number
+  /** 已纳管会话条数 */
+  count: number
+}
+
+/** 跨会话历史提问的一条记录（Rust list_session_prompts） */
+export interface SessionPromptEntry {
+  /** 会话文件 id（`--resume` 的入参，也是路由 query.task 的值） */
+  sessionId: string
+  title: string
+  cwd: string
+  /** 提问时刻（ms）：前端按它对到消息流里的那条 user 消息 */
+  timestamp: number
+  /** 提问正文（已剥模式指令、折叠空白，最多 240 字） */
+  text: string
 }
 
 /** omp 环境信息（Rust get_omp_info） */
@@ -1128,8 +1162,8 @@ export interface OmpConfigSnapshot {
   enabledModels: string[]
   /**
    * `task.maxConcurrency`：单会话内可并发的子智能体数上限。
-   * null = 未设置（走 omp 内置默认 32）。引擎侧是 session 级信号量，
-   * 每个会话各算一份——多开会话的总并发是该值的倍数。
+   * null = 未设置（桌面端会话由 `--config` overlay 注入默认 5；omp 引擎原生默认 32）。
+   * 引擎侧是 session 级信号量，每个会话各算一份——多开会话的总并发是该值的倍数。
    */
   taskMaxConcurrency: number | null
   /** `task.perCallModel`（18.14.2+）：off | eval | on（空串 = 未设置） */
@@ -1206,7 +1240,8 @@ export interface OmpConfigPatch {
   webSearchExclude?: string[]
   enabledModels?: string[]
   /**
-   * `task.maxConcurrency`：省略 = 不修改；null = 删除该键（回退 omp 内置默认 32）。
+   * `task.maxConcurrency`：省略 = 不修改；null = 删除该键
+   * （桌面端会话回退默认 5，omp 引擎原生默认 32）。
    */
   taskMaxConcurrency?: number | null
   /** `task.perCallModel`：off | eval | on；空串 = 删键 */
@@ -1382,6 +1417,10 @@ export interface SubagentEntry {
   source: 'user' | 'project' | 'bundled' | string
   filePath?: string
   disabled: boolean
+  /** 来源为 plugin 时的插件身份（`name@marketplace`）；其它来源为空 */
+  pluginId?: string
+  /** 插件名（界面标签用）；其它来源为空 */
+  pluginName?: string
 }
 
 /** MCP 服务器条目（mcp.json；enabled=false 由 omp 原生忽略该服务器） */
@@ -1822,6 +1861,20 @@ export interface WorkflowArtifact {
   path: string
   bytes: number
   contentHash: string
+}
+
+/** 脚本工作流运行摘要：桌面端只读插件持久化文件的 index 段，不重放 delta 日志 */
+export interface WorkflowScriptRunSummary {
+  runId: string
+  workflowName: string
+  status: WorkflowRunStatus | 'unknown'
+  currentPhase?: string
+  durationMs?: number
+  tokenTotal?: number
+  cost?: number
+  /** ISO 时间串（插件原样写入，不做时区换算） */
+  updatedAt?: string
+  sessionFile?: string
 }
 
 export interface WorkflowRunSummary {

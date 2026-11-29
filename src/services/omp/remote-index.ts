@@ -24,6 +24,7 @@ import { setRemoteEnabled } from './remote-flag'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { handledFailuresOf } from './session-run-log'
+import { desktopBaselineAt, ensureDesktopBaseline } from './desktop-sessions'
 import { logWarn } from '@/services/logger'
 
 const POLL_INTERVAL = 2000
@@ -244,6 +245,16 @@ function hiddenFilter(): (sessionId: string, cwd: string) => boolean {
   }
 }
 
+/** 侧栏「只显示桌面端会话」：手机历史列表同步该口径。 */
+function onlyDesktopEnabled(): boolean {
+  try {
+    return useOmpProjectsStore().onlyDesktopSessions && desktopBaselineAt() > 0
+  } catch {
+    // 预览模式 / pinia 未安装：不过滤
+    return false
+  }
+}
+
 /** 项目标签查询：手机端「按标签」分组与项目标签展示的数据源。 */
 function tagsOfProject(): (cwd: string) => string[] {
   try {
@@ -322,14 +333,18 @@ export function startRemoteIndexPublisher(): () => void {
         setRemoteEnabled(snapshot.config.enabled)
         if (!snapshot.config.enabled) return
         const now = Date.now()
+        await ensureDesktopBaseline()
         if (now - historyAt >= HISTORY_REFRESH_MS) {
           // 首次扫描必须 refresh：缓存文件可能还不存在（应用刚装 / 缓存被清）
           history = await listSessions(HISTORY_LIMIT, historyAt === 0)
           historyAt = now
         }
+        const visibleHistory = onlyDesktopEnabled()
+          ? history.filter((session) => session.owned === true)
+          : history
         const next = buildRemoteIndex(
           allSessions(),
-          history,
+          visibleHistory,
           hiddenFilter(),
           tagsOfProject(),
           pinnedOfSession(),

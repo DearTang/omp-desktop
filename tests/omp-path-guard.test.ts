@@ -108,6 +108,9 @@ describe('路径归一', () => {
 
   it('绝对路径算成相对 cwd；cwd 之外的退化成绝对串（护栏自然不命中）', () => {
     expect(relativeToCwd('F:\\work\\demo\\packages\\a\\x.ts', CWD)).toBe('packages/a/x.ts')
+    // 回归：cwd 含大写（Windows 用户名/自定义目录）时两侧都必须小写比较，
+    // 否则 norm 小写后与保留原大小写的 base 失配 → 相对白名单整体失效、合法写入全被拦
+    expect(relativeToCwd('F:\\Work\\Demo\\packages\\a\\x.ts', 'F:\\Work\\Demo')).toBe('packages/a/x.ts')
     expect(relativeToCwd('packages/a/x.ts', CWD)).toBe('packages/a/x.ts')
     expect(relativeToCwd('F:\\other\\x.ts', CWD)).toBe('f:/other/x.ts')
   })

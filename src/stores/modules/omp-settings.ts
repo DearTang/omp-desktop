@@ -11,7 +11,7 @@ import type { OmpOutputLanguage } from '@/config/ompSettings'
 import type { QuotaDisplayMode } from '@/utils/quota'
 import { readModelsConfig } from '@/api/omp/commands'
 import { isTauriRuntime } from '@/api/omp/bridge'
- import type { OmpCatalogModel, OmpCustomProvider } from '@/api/omp/types'
+import type { OmpCatalogModel, OmpCustomProvider } from '@/api/omp/types'
 
 export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'auto'
 
@@ -89,6 +89,9 @@ export const ASK_TIMEOUT_MINUTES_STEP = 1
  */
 const MEMORY_TOOLS = ['memory_edit', 'recall', 'reflect', 'retain']
 
+/** 模型选择偏好最多保留的条目数（选择器只展示前 3，见 noteModelChoice） */
+const MODEL_CHOICE_STATS_LIMIT = 20
+
 /** omp models.yml 允许的线协议（api 字段） */
 export const OMP_WIRE_APIS = [
   'openai-completions',
@@ -109,6 +112,20 @@ export const OMP_WIRE_APIS = [
  */
 export function providerKey(kind: 'custom' | 'omp', id: string): string {
   return `${kind}:${id}`
+}
+
+/**
+ * 模型选择器键归一化：provider 段大小写不敏感。
+ *
+ * 同一个模型在 models.yml 与 omp 内置目录里可能只差 provider 大小写
+ * （项目已知的 `stepFun` / `stepfun` 撞名），全等匹配会让偏好条目在另一份
+ * 清单里查不到、顶部「常用模型」凭空消失。模型 id 原样保留——id 自己可能带
+ * `/`（如 openrouter 的 `deepseek/deepseek-v3`），整串小写会改掉真实名字。
+ */
+export function normalizeModelSelector(selector: string): string {
+  const trimmed = selector.trim()
+  const slash = trimmed.indexOf('/')
+  return slash > 0 ? `${trimmed.slice(0, slash).toLowerCase()}${trimmed.slice(slash)}` : trimmed
 }
 
 /**
@@ -330,6 +347,14 @@ export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
      * 只对 retryErrorCodes 里列出的码生效；次数与间隔由下方两项控制。
      */
     autoRetryEnabled: false,
+    /**
+     * 所有重试都失败后自动降级模型（默认关闭）。
+     *
+     * 降级顺序 = 模型选择偏好（modelChoiceStats）的排序，只切当前会话、不改默认模型。
+     * 与 omp 引擎的 retry.modelFallback / fallbackChains 是两套机制：这里不写引擎配置，
+     * 只在本进程外层重试放弃后接手。
+     */
+    autoRetryModelFallback: false,
     /** 触发重试的错误码列表（HTTP 语义；默认 429 = 限流） */
     retryErrorCodes: [429] as number[],
     /** 单回合最多重试次数（1-5） */
@@ -413,6 +438,12 @@ export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
     quotaDisplayMode: 'used' as QuotaDisplayMode,
     /** 会话默认模型（selector 形式 `provider/modelId`，空 = 跟随 omp 默认） */
     activeSelector: '',
+    /**
+     * 模型选择偏好：selector → 选择次数与最近一次选择时间。
+     * 由 ModelPicker 每次手动选择累加，弹层顶部「常用模型」按它取前 3。
+     * 上限 20 条（见 noteModelChoice）：选择器用不到更长的榜，旧条目不该长期占 localStorage。
+     */
+    modelChoiceStats: {} as Record<string, { count: number; lastAt: number }>,
     /**
      * 日志保留天数（设置 → 常规）。
      * 真身在 Rust 侧（`app_data/logging.json`，巡检线程直接读它），这里只是内存镜像：
@@ -643,6 +674,29 @@ export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
     /** 会话默认模型（单选）：空串 = 跟随 omp 默认 */
     setActiveSelector(selector: string) {
       this.activeSelector = selector.trim()
+    },
+
+    /**
+     * 记录一次用户主动的模型选择（选择器顶部「常用模型」按次数 + 最近使用排序）。
+     * 键按 provider 大小写归一，同一模型不会因为两条清单写法不同而分成两份。
+     * 只留 20 条：选择器只展示前 3，被删供应商的旧条目不该一直占着 localStorage。
+     */
+    noteModelChoice(selector: string) {
+      const key = normalizeModelSelector(selector)
+      if (!key) return
+      const next = {
+        ...this.modelChoiceStats,
+        [key]: { count: (this.modelChoiceStats[key]?.count ?? 0) + 1, lastAt: Date.now() },
+      }
+      const entries = Object.entries(next)
+      this.modelChoiceStats =
+        entries.length <= MODEL_CHOICE_STATS_LIMIT
+          ? next
+          : Object.fromEntries(
+              entries
+                .sort((a, b) => b[1].count - a[1].count || b[1].lastAt - a[1].lastAt)
+                .slice(0, MODEL_CHOICE_STATS_LIMIT),
+            )
     },
 
     /** 默认配额供应商（空串 = 恢复自动：跟随默认模型的供应商，再退回第一个有数据的源） */

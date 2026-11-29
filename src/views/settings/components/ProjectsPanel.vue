@@ -405,7 +405,7 @@ async function deleteForever(row: ProjectRow): Promise<void> {
 .pp-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: $space-1;
+  gap: $space-2;
   justify-content: flex-end;
   flex: none;
 }

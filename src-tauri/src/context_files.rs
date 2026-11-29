@@ -124,11 +124,19 @@ fn resolve(paths: &[PathBuf]) -> (PathBuf, bool) {
 /// 用户随后保存 X 时校验反而通过（比对的是 Y），乐观并发就失效了。
 fn read_entry(path: &Path) -> (String, bool, String) {
     match fs::read(path) {
-        Ok(bytes) => (
-            String::from_utf8_lossy(&bytes).into_owned(),
-            true,
-            digest_of(&bytes),
-        ),
+        Ok(bytes) => {
+            // 指纹取自原字节；内容必须严格 UTF-8 才算「可写基线」——GBK / UTF-16
+            // 的 AGENTS.md 用 lossy 读出来带 U+FFFD，保存或补导入行会把乱码写回磁盘
+            let revision = digest_of(&bytes);
+            match String::from_utf8(bytes) {
+                Ok(text) => (text, true, revision),
+                Err(error) => (
+                    String::from_utf8_lossy(error.as_bytes()).into_owned(),
+                    false,
+                    revision,
+                ),
+            }
+        }
         Err(_) => (String::new(), false, String::new()),
     }
 }
@@ -273,6 +281,18 @@ fn save_context_file_impl(
 ) -> Result<ContextFileEntry, String> {
     // 中毒的锁照样放行：前一个写者 panic 不该让上下文文件永久不可写
     let _guard = lock(&WRITE_LOCK);
+    save_context_file_locked(kind, scope, content, cwd, base_revision)
+}
+
+/// 写入实现：调用方必须已持有 `WRITE_LOCK`。锁是非重入的，快照命令已经拿着它，
+/// 在锁内只能调这个版本——再进 `save_context_file_impl` 会自锁死。
+fn save_context_file_locked(
+    kind: String,
+    scope: Option<String>,
+    content: String,
+    cwd: Option<String>,
+    base_revision: Option<String>,
+) -> Result<ContextFileEntry, String> {
     let kind = kind.trim().to_string();
     let scope = parse_scope(scope.as_deref())?;
     let paths = candidates(&kind, scope, cwd.as_deref())?;
@@ -470,7 +490,9 @@ pub async fn snapshot_context_file(
         // 与保存共用一把锁：中间被别的写入方插进来，快照就不是「写盘后那一刻」
         let _guard = lock(&WRITE_LOCK);
         let scope = parse_scope(scope.as_deref())?;
-        let entry = save_context_file_impl(
+        // 直接在已持有的 WRITE_LOCK 内调实现：锁是非重入的，
+        // 再进 save_context_file_impl 会自锁死（命令永不返回、后续写入全阻塞）
+        let entry = save_context_file_locked(
             kind.clone(),
             Some(scope.to_string()),
             content,

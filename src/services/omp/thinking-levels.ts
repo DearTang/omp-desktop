@@ -179,7 +179,13 @@ export async function carryThinkingLevelToModel(
     next = normalizeThinkingLevel(model, current as ThinkingLevel)
   }
   if (!next || next === current) return
-  // 会话内就近迁移：只改 omp 侧与本会话显示，不动全局默认思考等级
-  await session.setThinkingLevel(next).catch(() => undefined)
+  // 会话内就近迁移：只改 omp 侧与本会话显示，不动全局默认思考等级。
+  // 写入 state 必须以 omp 接受为前提：被拒的档位写进去，界面显示的等级
+  // 与引擎实际使用的不一致，用户看不出「这次切换没生效」。
+  const applied = await session.setThinkingLevel(next).then(
+    () => true,
+    () => false,
+  )
+  if (!applied) return
   session.state.status.thinkingLevel = next
 }

@@ -5,7 +5,7 @@
 import { describe, expect, it, vi, afterEach } from 'vitest'
 import { defineComponent, h, nextTick } from 'vue'
 import { mount, flushPromises } from '@vue/test-utils'
-import { createPinia } from 'pinia'
+import { createPinia, setActivePinia } from 'pinia'
 import ElementPlus from 'element-plus'
 import { i18n } from '@/languages'
 import { setupMyUII18n } from 'myui'
@@ -84,6 +84,7 @@ function makeSession(commands = COMMANDS, model = '') {
 
 function mountComposer(commands = COMMANDS, model = '', fastFeature = false) {
   const pinia = createPinia()
+  setActivePinia(pinia)
   // 极速模式功能门默认关闭：这里显式打开，否则所有极速用例都量不到开关
   useOmpSettingsStore(pinia).fastModeFeatureEnabled = fastFeature
   return mount(ComposerBar, {
@@ -111,6 +112,15 @@ function fastToggleCount(model: string, fastFeature = true): number {
 function draftOf(wrapper: ReturnType<typeof mountComposer>): string {
   return (wrapper.find('textarea').element as HTMLTextAreaElement).value
 }
+
+describe('ComposerBar 模型偏好', () => {
+  it('会话已上报的模型也计入偏好（不必先在选择器里点）', () => {
+    const wrapper = mountComposer(COMMANDS, 'zhipu/glm-5.2')
+    const stats = useOmpSettingsStore().modelChoiceStats
+    expect(stats['zhipu/glm-5.2']?.count).toBe(1)
+    wrapper.unmount()
+  })
+})
 
 describe('ComposerBar 斜杠命令补全', () => {
   it('输入 / 打开补全菜单并列出全部命令（带描述与参数提示）', async () => {

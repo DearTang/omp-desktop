@@ -93,7 +93,11 @@ fn run_omp_capture(args: &[&str], cwd: Option<&str>, timeout: Duration) -> Resul
                 return Ok(out);
             }
             Ok(None) => {}
-            Err(error) => return Err(format!("等待 omp 结束失败：{error}")),
+            Err(error) => {
+                // 查不到状态不代表子进程已退出：不杀就会留下孤儿 omp
+                crate::omp_bin::kill_process_tree(&mut child);
+                return Err(format!("等待 omp 结束失败：{error}"));
+            }
         }
         if Instant::now() >= deadline {
             crate::omp_bin::kill_process_tree(&mut child);
@@ -132,6 +136,27 @@ pub fn pack_session(session_file: &str, passphrase: &str, staging: &Path) -> Res
     let source = PathBuf::from(session_file.trim());
     if !source.is_file() {
         return Err(format!("会话文件不存在：{}", source.display()));
+    }
+    // 信任边界：session_file 来自 remote_session_push（控制档远程端可自行构造），
+    // 只检查「是个文件」等于允许把任意本机文件打包加密上传。只放行 sessions
+    // 目录树下的 .jsonl 会话文件。
+    let root = crate::sessions::agent_sessions_dir().ok_or("无法定位用户主目录")?;
+    let inside = match (root.canonicalize(), source.canonicalize()) {
+        (Ok(root), Ok(source)) => {
+            #[cfg(target_os = "windows")]
+            {
+                // canonicalize 不统一盘符与目录名的大小写，Windows 路径比较需忽略大小写
+                source.to_string_lossy().to_lowercase().starts_with(&root.to_string_lossy().to_lowercase())
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                source.starts_with(root)
+            }
+        }
+        _ => false,
+    };
+    if !inside || source.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+        return Err(format!("会话文件不在本机会话目录内：{}", source.display()));
     }
     let archive = staging.join(format!("{}.tar", uuid_like()));
     let result = run_omp_capture(
@@ -207,7 +232,10 @@ pub fn unpack_session(
         }
     }
     let archive = staging.join(format!("{}.tar", uuid_like()));
-    std::fs::write(&archive, &plain).map_err(|error| format!("写入临时会话包失败：{error}"))?;
+    // 解出来的明文是完整会话（可能含凭据与隐私）：缓存目录权限宽松，
+    // 用收紧权限的原子写，进程崩溃时不把明文留在磁盘上可读
+    crate::file_storage::atomic_write_credential(&archive, &plain)
+        .map_err(|error| format!("写入临时会话包失败：{error}"))?;
 
     let result = run_omp_capture(
         &["session", "unpack", &archive.to_string_lossy(), "--cwd", &target.to_string_lossy()],

@@ -11,15 +11,19 @@
  */
 import { computed, ref, watch } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, MyCheckbox, MyDialog, MyInput, MyProgress, MySelect, confirmDialog, toast } from '@/components/MyUI'
+import { MyButton, MyCheckbox, MyDialog, MyInput, MyProgress, MySegmented, MySelect, confirmDialog, toast } from '@/components/MyUI'
 import {
   fetchExpertLibrary,
+  fetchRunbooks,
+  importExpertTeam,
   importExperts,
   listExpertChannels,
   readExpertCache,
   type ExpertEntry,
   type ExpertLibrary,
+  type ExpertRunbook,
 } from '@/services/omp/expert-library'
+import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { formatDateTime } from '@/utils/format'
 
 const props = defineProps<{ installedNames: string[] }>()
@@ -48,6 +52,25 @@ const fetchedAt = ref(0)
 const selected = ref<Set<string>>(new Set())
 const importing = ref(false)
 const progress = ref({ done: 0, total: 0 })
+
+/** 视图：按部门挑角色 / 按名册装整团 */
+const mode = ref<'roles' | 'teams'>('roles')
+const modeOptions = computed(() => [
+  { label: t('omp.expertModeRoles'), value: 'roles' },
+  { label: t('omp.expertModeTeams'), value: 'teams' },
+])
+const runbooks = ref<ExpertRunbook[]>([])
+const runbookLoading = ref(false)
+const runbookError = ref('')
+/** 正在导入的团队 slug（空串 = 空闲） */
+const teamBusy = ref('')
+const settings = useOmpSettingsStore()
+
+/** 名册里能在当前清单解析到的成员数：解析不到的正文必然 404，装也装不上 */
+function runbookResolved(runbook: ExpertRunbook): ExpertEntry[] {
+  const byId = new Map(entries.value.map((entry) => [entry.id, entry]))
+  return runbook.agents.map((id) => byId.get(id)).filter((entry): entry is ExpertEntry => Boolean(entry))
+}
 
 const entries = computed(() => library.value.entries)
 const installedSet = computed(() => new Set(props.installedNames))
@@ -161,6 +184,24 @@ watch(open, (value) => {
   if (value && !channel.value) void openChannel(channels.value[0]?.id ?? '')
 })
 
+/** 切到团队视图时按需拉名册：拉不到只影响这一页，不影响按部门浏览 */
+async function ensureRunbooks(): Promise<void> {
+  if (runbooks.value.length > 0 || runbookLoading.value) return
+  runbookLoading.value = true
+  runbookError.value = ''
+  try {
+    runbooks.value = await fetchRunbooks()
+  } catch (cause) {
+    runbookError.value = cause instanceof Error ? cause.message : String(cause)
+  } finally {
+    runbookLoading.value = false
+  }
+}
+
+watch(mode, (value) => {
+  if (value === 'teams') void ensureRunbooks()
+})
+
 async function switchChannel(value: unknown): Promise<void> {
   await openChannel(String(value))
 }
@@ -215,6 +256,66 @@ async function importSelected(): Promise<void> {
     progress.value = { done: 0, total: 0 }
   }
 }
+
+/**
+ * 装一整套团队：成员 + 主理人 + 「成员并行 → 主理人收口」工作流。
+ *
+ * 工作流需要工作区才能保存（`saveWorkflow` 按 cwd 定位用户级根目录）；没有打开
+ * 工作区时成员与主理人照装，只是不生成工作流，结果里如实说明。
+ */
+async function importTeam(runbook: ExpertRunbook): Promise<void> {
+  if (!channel.value || teamBusy.value || importing.value) return
+  const resolved = runbookResolved(runbook)
+  if (resolved.length === 0) return
+  const confirmed = await confirmDialog({
+    title: t('omp.expertTeamConfirmTitle', { name: runbook.title, n: resolved.length }),
+    message: t('omp.expertTeamConfirmMessage', { n: resolved.length }),
+    type: 'warning',
+  })
+  if (!confirmed) return
+  teamBusy.value = runbook.slug
+  importing.value = true
+  progress.value = { done: 0, total: Math.max(resolved.length - 1, 1) }
+  try {
+    const result = await importExpertTeam(
+      channel.value,
+      runbook,
+      library.value,
+      installedSet.value,
+      { cwd: settings.activeWorkspace || undefined },
+      (done, total) => {
+        progress.value = { done, total }
+      },
+    )
+    const installedMembers = result.installed.length
+    if (result.failed.length > 0) {
+      toast(
+        t('omp.expertTeamPartial', { name: runbook.title, ok: installedMembers, failed: result.failed.length }),
+        { type: 'warning' },
+      )
+    } else if (installedMembers > 0) {
+      toast(t('omp.expertTeamImported', { name: runbook.title, n: installedMembers }), { type: 'success' })
+    } else {
+      // 名册里的成员一个都解析不到（只剩主理人）时 installed/failed 都是空，
+      // 修前会弹「已装 0 位成员」的成功 toast，看起来像装好了
+      toast(t('omp.expertTeamNoMembers', { name: runbook.title }), { type: 'warning' })
+    }
+    if (result.workflowId) {
+      toast(t('omp.expertTeamWorkflowReady', { name: runbook.title }), { type: 'success' })
+    } else if (result.workflowError) {
+      toast(t('omp.expertTeamWorkflowFailed', { reason: result.workflowError }), { type: 'info' })
+    } else if (result.workflowSkipReason === 'no-workspace') {
+      toast(t('omp.expertTeamWorkflowNoWorkspace'), { type: 'info' })
+    } else if (result.workflowSkipReason === 'lead-missing') {
+      toast(t('omp.expertTeamWorkflowNoLead'), { type: 'info' })
+    }
+    if (installedMembers > 0) emit('imported')
+  } finally {
+    teamBusy.value = ''
+    importing.value = false
+    progress.value = { done: 0, total: 0 }
+  }
+}
 </script>
 
 <template>
@@ -227,8 +328,13 @@ async function importSelected(): Promise<void> {
   >
     <p class="expert-hint">{{ t('omp.expertLibraryHint') }}</p>
 
+    <div class="expert-mode">
+      <MySegmented v-model="mode" :options="modeOptions" size="small" />
+    </div>
+
     <div class="expert-tools">
       <MyInput
+        v-if="mode === 'roles'"
         v-model="keyword"
         size="small"
         clearable
@@ -244,7 +350,14 @@ async function importSelected(): Promise<void> {
         :aria-label="t('omp.expertChannel')"
         @update:model-value="switchChannel"
       />
-      <MySelect v-model="deptId" :options="deptOptions" size="small" class="expert-dept" :aria-label="t('omp.expertAllDepts')" />
+      <MySelect
+        v-if="mode === 'roles'"
+        v-model="deptId"
+        :options="deptOptions"
+        size="small"
+        class="expert-dept"
+        :aria-label="t('omp.expertAllDepts')"
+      />
     </div>
 
     <div class="expert-status">
@@ -254,7 +367,37 @@ async function importSelected(): Promise<void> {
       </MyButton>
     </div>
 
-    <div class="expert-list" :aria-busy="loading">
+    <!-- 团队视图：上游现成名册，一键装成员 + 主理人 + 圆桌工作流 -->
+    <div v-if="mode === 'teams'" class="expert-list" :aria-busy="runbookLoading">
+      <div v-for="runbook in runbooks" :key="runbook.slug" class="expert-row expert-team-row">
+        <div class="expert-row-main">
+          <div class="expert-row-title">
+            <span class="expert-name">{{ runbook.title }}</span>
+            <span v-if="runbook.mode" class="expert-badge expert-badge--origin">{{ runbook.mode }}</span>
+            <span class="expert-id mono">
+              {{ t('omp.expertTeamMembers', { n: runbookResolved(runbook).length, total: runbook.agents.length }) }}
+            </span>
+          </div>
+          <p class="expert-desc">{{ runbook.summary }}</p>
+        </div>
+        <MyButton
+          variant="secondary"
+          size="small"
+          :loading="teamBusy === runbook.slug"
+          :disabled="importing || runbookResolved(runbook).length === 0"
+          @click="importTeam(runbook)"
+        >
+          {{ t('omp.expertTeamInstall') }}
+        </MyButton>
+      </div>
+      <p v-if="runbookLoading && !runbooks.length" class="expert-hint-row">{{ t('omp.expertLoading') }}</p>
+      <p v-else-if="runbookError" class="expert-hint-row expert-hint-row--error">
+        {{ t('omp.expertFailed', { reason: runbookError }) }}
+      </p>
+      <p v-else-if="!runbooks.length" class="expert-hint-row">{{ t('omp.expertTeamEmpty') }}</p>
+    </div>
+
+    <div v-else class="expert-list" :aria-busy="loading">
       <label v-if="selectable.length" class="expert-row expert-select-all">
         <MyCheckbox
           :model-value="allSelected"
@@ -297,11 +440,15 @@ async function importSelected(): Promise<void> {
     </div>
 
     <template #footer>
-      <span class="expert-footer-count">{{ t('omp.expertSelectedCount', { n: selected.size }) }}</span>
-      <MyButton variant="secondary" size="small" :disabled="importing" @click="clearSelection">{{ t('omp.expertClearSelection') }}</MyButton>
-      <MyButton variant="primary" size="small" :loading="importing" :disabled="!selected.size" @click="importSelected">
-        {{ t('omp.expertImportSelected', { n: selected.size }) }}
-      </MyButton>
+      <template v-if="mode === 'roles'">
+        <span class="expert-footer-count">{{ t('omp.expertSelectedCount', { n: selected.size }) }}</span>
+        <MyButton variant="secondary" :disabled="importing" @click="clearSelection">{{ t('omp.expertClearSelection') }}</MyButton>
+        <MyButton variant="primary" :loading="importing" :disabled="!selected.size" @click="importSelected">
+          {{ t('omp.expertImportSelected', { n: selected.size }) }}
+        </MyButton>
+      </template>
+      <!-- 团队视图每个名册行自带「装这一队」按钮，底栏只留关闭 -->
+      <MyButton v-else variant="secondary" @click="open = false">{{ t('common.close') }}</MyButton>
     </template>
   </MyDialog>
 </template>
@@ -312,6 +459,10 @@ async function importSelected(): Promise<void> {
   color: var(--text-tertiary);
   font-size: $fs-xs;
   line-height: 1.5;
+}
+
+.expert-mode {
+  margin-bottom: $space-2;
 }
 
 .expert-tools {
@@ -367,6 +518,12 @@ async function importSelected(): Promise<void> {
 
   &.is-installed {
     opacity: 0.6;
+  }
+
+  /* MyCheckbox 的 .my-field 外壳自带 width:100%，在 flex 行里会把文字列挤成 0 宽 */
+  :deep(.my-field) {
+    flex: none;
+    width: auto;
   }
 }
 

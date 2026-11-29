@@ -68,6 +68,13 @@ pub struct SubagentEntry {
     pub source: String,
     pub file_path: Option<String>,
     pub disabled: bool,
+    /// 来源为 `plugin` 时的插件身份（`installed_plugins.json` 的键，如 `ponytail@ponytail`）；
+    /// 其它来源为空串。与 `SkillEntry` 同名同义，界面据此显示「哪个插件带的」。
+    #[serde(default)]
+    pub plugin_id: String,
+    /// 插件名；其它来源为空串。
+    #[serde(default)]
+    pub plugin_name: String,
 }
 
 #[derive(Serialize, Clone)]
@@ -185,7 +192,15 @@ pub(crate) fn read_config_yaml() -> Result<serde_yaml::Value, String> {
     }
     let label = path.file_name().unwrap_or_default().to_string_lossy();
     let text = fs::read_to_string(&path).map_err(|e| format!("读取 {label} 失败：{e}"))?;
-    serde_yaml::from_str(&text).map_err(|e| format!("解析 {label} 失败：{e}"))
+    let value: serde_yaml::Value =
+        serde_yaml::from_str(&text).map_err(|e| format!("解析 {label} 失败：{e}"))?;
+    // 空文件 / 只有注释时 serde_yaml 给 Null：后续 set_config_string_list 取
+    // as_mapping_mut 会报「结构异常」，所有启停操作失败且无自愈路径。
+    // 与 omp_config::read_root 同口径：空文件就是空配置。
+    Ok(match value {
+        serde_yaml::Value::Null => serde_yaml::Value::Mapping(serde_yaml::Mapping::new()),
+        other => other,
+    })
 }
 
 pub(crate) fn write_config_yaml(config: &serde_yaml::Value) -> Result<(), String> {
@@ -355,6 +370,8 @@ fn bundled_subagents() -> Vec<SubagentEntry> {
         source: "bundled".to_string(),
         file_path: None,
         disabled: false,
+        plugin_id: String::new(),
+        plugin_name: String::new(),
     };
     vec![
         entry(
@@ -395,6 +412,32 @@ fn bundled_subagents() -> Vec<SubagentEntry> {
     ]
 }
 
+/// 单个 agent 定义文件 → 条目。文件名兜底 name，正文即 system prompt。
+fn load_agent_file(path: &Path, source: &str) -> Option<SubagentEntry> {
+    let content = fs::read_to_string(path).ok()?;
+    let (front, body) = parse_frontmatter(&content);
+    let fallback = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let name = yaml_string(&front, &["name"]).unwrap_or(fallback);
+    Some(SubagentEntry {
+        name,
+        description: yaml_string(&front, &["description"]).unwrap_or_default(),
+        tools: yaml_tools(&front),
+        model: yaml_string(&front, &["model"]),
+        spawns: yaml_string(&front, &["spawns"]),
+        thinking_level: yaml_string(&front, &["thinkingLevel"])
+            .or_else(|| yaml_string(&front, &["thinking-level"])),
+        system_prompt: body,
+        source: source.to_string(),
+        file_path: Some(path.to_string_lossy().to_string()),
+        disabled: false,
+        plugin_id: String::new(),
+        plugin_name: String::new(),
+    })
+}
+
 fn load_agents_from_dir(dir: &Path, source: &str) -> Vec<SubagentEntry> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
@@ -407,30 +450,7 @@ fn load_agents_from_dir(dir: &Path, source: &str) -> Vec<SubagentEntry> {
     files.sort();
     files
         .into_iter()
-        .filter_map(|path| {
-            let Ok(content) = fs::read_to_string(&path) else {
-                return None;
-            };
-            let (front, body) = parse_frontmatter(&content);
-            let fallback = path
-                .file_stem()
-                .map(|stem| stem.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let name = yaml_string(&front, &["name"]).unwrap_or(fallback);
-            Some(SubagentEntry {
-                name,
-                description: yaml_string(&front, &["description"]).unwrap_or_default(),
-                tools: yaml_tools(&front),
-                model: yaml_string(&front, &["model"]),
-                spawns: yaml_string(&front, &["spawns"]),
-                thinking_level: yaml_string(&front, &["thinkingLevel"])
-                    .or_else(|| yaml_string(&front, &["thinking-level"])),
-                system_prompt: body,
-                source: source.to_string(),
-                file_path: Some(path.to_string_lossy().to_string()),
-                disabled: false,
-            })
-        })
+        .filter_map(|path| load_agent_file(&path, source))
         .collect()
 }
 
@@ -1057,6 +1077,87 @@ fn plugin_skill_entries(plugins_dir: &Path) -> Vec<SkillEntry> {
     out
 }
 
+/// 枚举已安装插件的子智能体（供子智能体页展示）。
+///
+/// 与 omp 的发现顺序对齐：Claude 市场插件的 agent 目录优先级高于内置、低于用户目录，
+/// 所以这些条目在 `list_capabilities_impl_pure` 里插在 user 与 bundled 之间。
+/// 目录规则同 `plugin_skill_roots`：manifest 的 `agents` 可声明文件或目录，缺省回落
+/// 插件根的 `agents/`。禁用插件整体跳过——omp 侧不会加载它们，列出来只会误导。
+fn plugin_agent_entries(plugins_dir: &Path) -> Vec<SubagentEntry> {
+    let disabled = disabled_plugin_names(plugins_dir);
+    let mut out: Vec<SubagentEntry> = Vec::new();
+    for (plugin_id, plugin_name, _version, install_path) in read_installed_plugins(plugins_dir) {
+        let Some(base) = plugin_cache_dir(plugins_dir, &plugin_id, &install_path) else {
+            continue;
+        };
+        if is_plugin_disabled(&disabled, &plugin_id, &base) {
+            continue;
+        }
+        let manifest = read_plugin_manifest(&base, &plugin_name);
+        // 插件清单是不可信输入：声明项里的绝对路径 / `..` / 符号链接都可能把
+        // 读取面引出插件目录（load_agent_file 会把整份文件读成 systemPrompt）。
+        let Ok(real_base) = base.canonicalize() else {
+            continue;
+        };
+        let mut roots: Vec<PathBuf> = Vec::new();
+        let declared = manifest
+            .as_ref()
+            .and_then(|value| value.get("agents"))
+            .and_then(|value| match value {
+                JsonValue::String(text) => Some(vec![text.clone()]),
+                JsonValue::Array(items) => Some(
+                    items
+                        .iter()
+                        .filter_map(JsonValue::as_str)
+                        .map(str::to_string)
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default();
+        for relative in declared {
+            let relative = relative.trim().replace('\\', "/");
+            if relative.is_empty() || relative.split('/').any(|segment| segment == "..") {
+                continue;
+            }
+            let Ok(real) = base.join(&relative).canonicalize() else {
+                continue;
+            };
+            if !real.starts_with(&real_base) {
+                continue;
+            }
+            // 声明项可能是单个文件，也可能是一个目录：两种都要收。
+            // 文件只收 `.md`（与 load_agents_from_dir 同口径）。
+            if real.is_dir() {
+                roots.push(real);
+            } else if real.is_file() && real.extension().and_then(|ext| ext.to_str()) == Some("md") {
+                roots.push(real);
+            }
+        }
+        if roots.is_empty() {
+            roots.push(base.join("agents"));
+        }
+        // manifest 可能同时声明目录与其下的文件：同一个 agent 只收一次
+        let mut names: HashSet<String> = HashSet::new();
+        for root in roots {
+            let entries: Vec<SubagentEntry> = if root.is_file() {
+                load_agent_file(&root, "plugin").into_iter().collect()
+            } else {
+                load_agents_from_dir(&root, "plugin")
+            };
+            for mut entry in entries {
+                if !names.insert(entry.name.clone()) {
+                    continue;
+                }
+                entry.plugin_id = plugin_id.clone();
+                entry.plugin_name = plugin_name.clone();
+                out.push(entry);
+            }
+        }
+    }
+    out
+}
+
 // ============ 命令 / 钩子 / 工具（omp capability 资源） ============
 
 /// omp 原生配置根目录：project = `<cwd>/.omp`，user = `~/.omp/agent`。
@@ -1296,6 +1397,24 @@ fn list_capabilities_impl_pure(cwd: Option<String>) -> Result<CapabilitiesSnapsh
                 agent_entry.disabled = disabled_agents.iter().any(|name| name == &agent_entry.name);
                 subagents.push(agent_entry);
             }
+        }
+    }
+    // 插件 agent：omp 的发现顺序在用户目录之后、内置之前。与技能同一套取舍——
+    // 同名时**不进清单**，只给已生效那条标出「插件里还有一份」，列表规模不翻倍。
+    if let Some(home) = home_dir() {
+        let plugins_dir = home.join(".omp").join("plugins");
+        for mut plugin_agent in plugin_agent_entries(&plugins_dir) {
+            if !seen.insert(plugin_agent.name.clone()) {
+                if let Some(existing) = subagents.iter_mut().find(|item| item.name == plugin_agent.name) {
+                    if !existing.plugin_name.is_empty() {
+                        existing.plugin_name.push_str(", ");
+                    }
+                    existing.plugin_name.push_str(&plugin_agent.plugin_name);
+                }
+                continue;
+            }
+            plugin_agent.disabled = disabled_agents.iter().any(|name| name == &plugin_agent.name);
+            subagents.push(plugin_agent);
         }
     }
     for mut bundled in bundled_subagents() {
@@ -2573,6 +2692,143 @@ mod tests {
         assert_eq!(alpha.plugin_id, "array@mkt");
         assert_eq!(alpha.plugin_name, "array");
         assert_eq!(alpha.plugin_version, "1.0.0");
+
+        fs::remove_dir_all(&plugins).ok();
+    }
+
+    /// 插件 agent 枚举：manifest 声明目录 / 声明单个文件 / 缺省回落 `agents/` 三条路径。
+    ///
+    /// 三条在真实插件里都出现过：wshobson 的插件把 agent 放在 `agents/` 下且不声明，
+    /// VoltAgent 的 plugin.json 用 `agents: ["./x.md", …]` 逐个列文件。漏掉文件形态
+    /// 会让整类插件在子智能体页上凭空消失。
+    #[test]
+    fn plugin_agent_entries_covers_all_manifest_shapes() {
+        let plugins = unique_test_dir("agent-shapes");
+        let write_agent = |path: &Path, name: &str| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(
+                path,
+                format!("---\nname: {name}\ndescription: desc of {name}\ntools: [read, grep]\n---\n\nbody\n"),
+            )
+            .unwrap();
+        };
+
+        // 1. 目录形态：manifest 声明 ./agents；同时重复列出一个目录内文件，
+        //    模拟「目录 + 额外文件」的声明方式——同一 agent 不能被收两遍。
+        let dir_base = plugins.join("cache").join("plugins").join("mkt___diragent___1.0.0");
+        fs::create_dir_all(dir_base.join(".claude-plugin")).unwrap();
+        fs::write(
+            dir_base.join(".claude-plugin").join("plugin.json"),
+            r#"{"name":"diragent","agents":["./agents","./agents/a1.md"]}"#,
+        )
+        .unwrap();
+        write_agent(&dir_base.join("agents").join("a1.md"), "a1");
+
+        // 2. 文件形态（VoltAgent）：manifest 逐个列 md 文件
+        let file_base = plugins.join("cache").join("plugins").join("mkt___fileagent___2.0.0");
+        fs::create_dir_all(file_base.join(".claude-plugin")).unwrap();
+        fs::write(
+            file_base.join(".claude-plugin").join("plugin.json"),
+            r#"{"name":"fileagent","agents":["./b1.md","./b2.md"]}"#,
+        )
+        .unwrap();
+        write_agent(&file_base.join("b1.md"), "b1");
+        write_agent(&file_base.join("b2.md"), "b2");
+
+        // 3. 缺省回落：没有 agents 键 → 扫插件根 agents/
+        let fallback_base = plugins.join("cache").join("plugins").join("mkt___fallback___3.0.0");
+        fs::create_dir_all(fallback_base.join(".claude-plugin")).unwrap();
+        fs::write(
+            fallback_base.join(".claude-plugin").join("plugin.json"),
+            r#"{"name":"fallback"}"#,
+        )
+        .unwrap();
+        write_agent(&fallback_base.join("agents").join("c1.md"), "c1");
+
+        // 4. 被禁用的插件：agent 不该出现
+        let off_base = plugins.join("cache").join("plugins").join("mkt___off___4.0.0");
+        fs::create_dir_all(off_base.join(".claude-plugin")).unwrap();
+        fs::write(
+            off_base.join(".claude-plugin").join("plugin.json"),
+            r#"{"name":"off"}"#,
+        )
+        .unwrap();
+        write_agent(&off_base.join("agents").join("d1.md"), "d1");
+
+        fs::write(
+            plugins.join("installed_plugins.json"),
+            r#"{"version":2,"plugins":{
+                "diragent@mkt":[{"scope":"user","installPath":"IRRELEVANT","version":"1.0.0"}],
+                "fileagent@mkt":[{"scope":"user","installPath":"IRRELEVANT","version":"2.0.0"}],
+                "fallback@mkt":[{"scope":"user","installPath":"IRRELEVANT","version":"3.0.0"}],
+                "off@mkt":[{"scope":"user","installPath":"IRRELEVANT","version":"4.0.0"}]
+            }}"#,
+        )
+        .unwrap();
+        fs::write(
+            plugins.join("omp-plugins.lock.json"),
+            r#"{"plugins":{"off":{"version":"4.0.0","enabled":false}}}"#,
+        )
+        .unwrap();
+
+        let entries = plugin_agent_entries(&plugins);
+        let mut names: Vec<&str> = entries.iter().map(|item| item.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, vec!["a1", "b1", "b2", "c1"], "目录/文件/回落都要进来，禁用的不进");
+
+        let a1 = entries.iter().find(|item| item.name == "a1").unwrap();
+        assert_eq!(a1.source, "plugin");
+        assert_eq!(a1.plugin_id, "diragent@mkt");
+        assert_eq!(a1.plugin_name, "diragent");
+        // frontmatter 的 tools 与正文都要正常解析，否则插件 agent 装上了也用不了
+        assert_eq!(a1.tools, vec!["read", "grep"]);
+        assert!(a1.system_prompt.contains("body"));
+
+        fs::remove_dir_all(&plugins).ok();
+    }
+
+    /// 插件 manifest 的 agents 声明不可信：`..`、绝对路径、非 md 文件都不得被读进来。
+    /// 修前只判 is_file()，`../../../.ssh/id_rsa` 会被整份读成 systemPrompt 下发。
+    #[test]
+    fn plugin_agent_declarations_cannot_escape_plugin_dir() {
+        let plugins = unique_test_dir("agent-escape");
+        let base = plugins.join("cache").join("plugins").join("mkt___escape___1.0.0");
+        fs::create_dir_all(base.join(".claude-plugin")).unwrap();
+        fs::create_dir_all(base.join("agents")).unwrap();
+        let write_agent = |path: &Path, name: &str| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(
+                path,
+                format!("---\nname: {name}\ndescription: desc of {name}\ntools: [read]\n---\n\nbody\n"),
+            )
+            .unwrap();
+        };
+
+        // 插件目录外：相对逃逸与绝对路径各一份
+        let outside = plugins.join("cache").join("plugins").join("outside.md");
+        write_agent(&outside, "outside");
+        let absolute = serde_json::to_string(&outside.to_string_lossy()).unwrap();
+        // 插件目录内：正常 md + 非 md（不得被当 agent 读）
+        write_agent(&base.join("agents").join("ok.md"), "ok");
+        fs::write(base.join("agents").join("notes.txt"), "not an agent").unwrap();
+        fs::write(
+            base.join(".claude-plugin").join("plugin.json"),
+            format!(
+                r#"{{"name":"escape","agents":["../outside.md",{absolute},"./agents/notes.txt","./agents/ok.md"]}}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            plugins.join("installed_plugins.json"),
+            r#"{"version":2,"plugins":{
+                "escape@mkt":[{"scope":"user","installPath":"IRRELEVANT","version":"1.0.0"}]
+            }}"#,
+        )
+        .unwrap();
+
+        let entries = plugin_agent_entries(&plugins);
+        let names: Vec<&str> = entries.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, vec!["ok"], "只允许插件目录内的 .md：{names:?}");
 
         fs::remove_dir_all(&plugins).ok();
     }

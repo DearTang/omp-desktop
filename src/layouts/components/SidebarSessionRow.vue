@@ -140,14 +140,14 @@ const statusTip = computed(() => {
             <span class="wb-task-await-label">{{ t('omp.awaitingInputBadge') }}</span>
           </span>
         </MyTooltip>
+        <!-- 人格标签：这个会话启动时用的是哪条人格。注入之后无从反推，
+             带上它日后才分得清「哪个会话是 DBA 人格」。放在标题前当第一层
+             识别线索；限宽由样式兜住，全名走 title。 -->
+        <span v-if="persona" class="wb-task-persona" :title="t('omp.sessionPersonaBadge', { name: persona })">
+          {{ persona }}
+        </span>
         <span class="wb-task-body">
           <span class="wb-task-title">{{ task.title }}</span>
-          <!-- 人格徽标：这个会话启动时用的是哪条人格。注入之后无从反推，
-               带上它日后才分得清「哪个会话是 DBA 人格」。 -->
-          <span v-if="persona" class="wb-task-persona" :title="t('omp.sessionPersonaBadge', { name: persona })">
-            <MyIcon name="Robot" class="wb-task-persona-icon" />
-            <span class="wb-task-persona-name">{{ persona }}</span>
-          </span>
           <span v-if="showProject" class="wb-task-project">{{ projectName }}</span>
         </span>
         <span class="wb-task-time">{{ timeText }}</span>
@@ -305,10 +305,12 @@ const statusTip = computed(() => {
   white-space: nowrap;
 }
 
-/* 标题 +（时间视图下的）项目名：两行纵向排布 */
+/* 标题 +（时间视图下的）项目名：两行纵向排布。
+   min-width 48px 是标题的可读下限：侧栏拖到 210px 时人格标签必须先让位
+   （flex 收缩会优先压标签），否则标题只剩一两个字，列表失去识别作用。 */
 .wb-task-body {
   flex: 1;
-  min-width: 0;
+  min-width: 48px;
   display: flex;
   flex-direction: column;
   gap: 1px;
@@ -332,27 +334,26 @@ const statusTip = computed(() => {
   color: var(--text-tertiary);
 }
 
-/* 人格徽标：与项目名同一行级（metadata 字号），用强调色把它从「归属信息」
-   里区分出来——它是「这个会话以什么身份在干活」，比项目名更该被看见 */
+/* 人格标签：放在标题前，是「这个会话以什么身份在干活」的识别线索。
+   底色用 --bg-elevated，随外观（明暗 / 实心度 / 外观主题）自动走，不写死色值；
+   文字留在 secondary——accent 属于 hover / active 行的「当前操作」，
+   标签是静态归属，两种强调挤在同一行会读不清。
+   带图标会把宽度吃满（实测 243px 侧栏下标题只剩 48px），所以只留文字：
+   68px 上限约合四个字，足够区分角色，全名由 title 承载。 */
 .wb-task-persona {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
+  flex: 0 1 auto;
   min-width: 0;
-  max-width: 100%;
-  font-size: var(--font-size-metadata);
-  color: var(--accent);
-}
-
-.wb-task-persona-icon {
-  flex-shrink: 0;
-}
-
-.wb-task-persona-name {
-  min-width: 0;
+  max-width: 68px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  padding: 0 4px;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-full;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: var(--font-size-metadata);
+  line-height: 1.5;
 }
 
 /* 状态点的悬停热区：小点本身只有 6px，撑到 12px 才好悬停确认文字；

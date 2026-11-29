@@ -41,7 +41,6 @@ const CLICK_DELAY = 260
 const broadcast = ref<QuotaBroadcast | null>(null)
 const pinned = ref(false)
 let clickTimer: ReturnType<typeof setTimeout> | null = null
-let wasDragged = false
 
 /**
  * 球只讲「主供应商」（当前默认模型所属的那家）的两档占比。
@@ -196,6 +195,12 @@ onMounted(async () => {
       pinned.value = (payload as unknown) === true
     }),
   )
+  track(
+    listenChannel('window://dragged', (payload) => {
+      // Rust 全局拖动结束（有位移）：抑制紧随其后的 click，避免拖完误切固定态
+      if ((payload as unknown) === 'float-ball') suppressClickUntil = Date.now() + 400
+    }),
+  )
 })
 
 onBeforeUnmount(() => {
@@ -204,9 +209,6 @@ onBeforeUnmount(() => {
     clearInterval(pulseTimer)
     pulseTimer = null
   }
-  // 拖拽途中卸载：onMove/onUp 是闭包，只在它们自己跑到的分支里解绑，
-  // 这里必须单独兜一次，否则残留的 mousemove 会继续触发 startDragging
-  stopDrag?.()
   for (const off of unlisten) off()
   unlisten.length = 0
   if (clickTimer) clearTimeout(clickTimer)
@@ -214,50 +216,12 @@ onBeforeUnmount(() => {
   motionQuery?.removeEventListener('change', onReducedMotionChange)
 })
 
-/** 当前这次按压注册的解绑函数（用于重入与卸载兜底） */
-let stopDrag: (() => void) | null = null
-
-/** 按住并移动超过阈值才进入系统拖拽；原地松开 = 单击 */
-function onMouseDown(event: MouseEvent): void {
-  if (event.button !== 0) return
-  if (clickTimer) {
-    clearTimeout(clickTimer)
-    clickTimer = null
-  }
-  // 重入：上一次按压的监听没解干净就先解掉
-  stopDrag?.()
-  const startX = event.screenX
-  const startY = event.screenY
-  let pressed = true
-  const onMove = (moveEvent: MouseEvent) => {
-    if (!pressed) return
-    if (Math.abs(moveEvent.screenX - startX) > 4 || Math.abs(moveEvent.screenY - startY) > 4) {
-      // 先摘监听再 await：系统拖拽会吞掉 mouseup（与 desktop-pet 同一处理）。
-      // 不摘的话这一对监听永远留着，拖完 wasDragged 也还是 false，
-      // 下一次单击会被误判成「拖完顺手点一下」而把面板 pin 住。
-      pressed = false
-      detach()
-      wasDragged = true
-      void import('@tauri-apps/api/window')
-        .then(({ getCurrentWindow }) => getCurrentWindow().startDragging())
-        .catch(() => undefined)
-    }
-  }
-  const onUp = () => {
-    if (!pressed) return
-    pressed = false
-    detach()
-    wasDragged = false
-  }
-  const detach = () => {
-    window.removeEventListener('mousemove', onMove)
-    window.removeEventListener('mouseup', onUp)
-    stopDrag = null
-  }
-  stopDrag = detach
-  window.addEventListener('mousemove', onMove)
-  window.addEventListener('mouseup', onUp)
-}
+/**
+ * 拖动由 Rust 的全局输入监视完成（球窗收不到鼠标按下事件，见 float.rs）。
+ * 拖完松手后若 webview 仍派发 click，会被误当成单击切固定态——Rust 在拖动
+ * 结束时广播 `window://dragged`，这里短暂忽略紧随其后的单击。
+ */
+let suppressClickUntil = 0
 
 function onMouseEnter(): void {
   // 先广播「鼠标在球上」：面板据此知道鼠标停在球上时不该把自己收起
@@ -271,13 +235,13 @@ function onMouseLeave(): void {
 }
 
 function onClick(): void {
-  if (wasDragged) {
-    wasDragged = false
-    return
-  }
+  if (Date.now() < suppressClickUntil) return
   if (clickTimer) return
   clickTimer = setTimeout(() => {
     clickTimer = null
+    // 再查一次：click 可能先于 Rust 的 `window://dragged` 广播到达（松开到轮询
+    // 检测有 ~16ms 延迟），只在入口判断会让拖完松手仍然切换固定态。
+    if (Date.now() < suppressClickUntil) return
     void toggleFloatPanelPin().catch(() => undefined)
   }, CLICK_DELAY)
 }
@@ -323,7 +287,6 @@ function onContextMenu(event: MouseEvent): void {
       :aria-label="pinned ? t('omp.floatBallPinnedHint') : t('omp.floatBallUnpinnedHint')"
       :title="pinned ? t('omp.floatBallPinnedHint') : t('omp.floatBallUnpinnedHint')"
       @keydown="onKeydown"
-      @mousedown="onMouseDown"
       @mouseenter="onMouseEnter"
       @mouseleave="onMouseLeave"
       @click="onClick"

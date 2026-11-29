@@ -76,6 +76,8 @@ import type {
   ResetResult,
   ResetStatus,
   SessionMeta,
+  SessionPromptEntry,
+  DesktopSessionsState,
   TestConnectionResult,
   ProviderModelsResult,
   ProxySettings,
@@ -98,6 +100,7 @@ import type {
   WorkflowRunDetail,
   WorkflowRunSummary,
   WorkflowSavedEntry,
+  WorkflowScriptRunSummary,
 } from './types'
 
 export interface AgentStartOptions {
@@ -124,6 +127,14 @@ export interface AgentStartOptions {
   guardPaths?: string
   /** 引擎级工具审批档位（Rust 端写进本会话的 --config overlay）；留空 = 交给 omp 自己的 config.yml */
   approvalMode?: string
+  /**
+   * 本会话允许使用的专家团成员（子智能体名白名单）。
+   *
+   * `undefined` = 该项目没绑定专家团，不控制（全部团可用）。有值时 Rust 端反算成
+   * overlay 的 `task.disabledAgents`（已装全部 `team-` 成员 − 这份名单），只收窄
+   * 团队型子智能体；用户手写与按部门导入的散装角色不受影响。
+   */
+  expertAgents?: string[]
   /**
    * 本会话允许加载的 MCP 服务器名（白名单；`undefined` = 不做 MCP 白名单控制）。
    *
@@ -304,9 +315,44 @@ export async function listSessions(limit = 300, refresh = false): Promise<Sessio
   )
 }
 
+/**
+ * 桌面端会话白名单：运行期记账与一次性基线。
+ *
+ * 会话文件里没有「客户端来源」字段，只有桌面端自己知道哪些会话是它开的；
+ * 侧栏按 `SessionMeta.owned` 过滤（见 `services/omp/desktop-sessions.ts`）。
+ */
+export function markDesktopSession(files: string[]): Promise<DesktopSessionsState> {
+  return invokeCommand<DesktopSessionsState>('mark_desktop_session', { files })
+}
+
+export function desktopSessionsState(): Promise<DesktopSessionsState> {
+  return invokeCommand<DesktopSessionsState>('desktop_sessions_state')
+}
+
+export function enableDesktopOnly(running: string[]): Promise<DesktopSessionsState> {
+  return invokeCommand<DesktopSessionsState>('enable_desktop_only', { running })
+}
+
+/**
+ * 全部历史提问（Ctrl+K 的「问题」域）。
+ *
+ * 数据源是 Rust 侧的落盘索引（`~/.omp/agent/.ompdesktop/prompts-index.json`）：
+ * 首次全量扫一遍会话文件，之后只重扫 mtime/size 变过的文件。返回的是全量清单
+ * （实测 3131 条），过滤交给命令面板自己的输入框，所以不在 Rust 侧做关键词筛选。
+ */
+export async function listSessionPrompts(): Promise<SessionPromptEntry[]> {
+  const entries = await invokeCommand<SessionPromptEntry[]>('list_session_prompts')
+  return entries.map((entry) => (entry.cwd ? { ...entry, cwd: resolveWorkspacePath(entry.cwd) } : entry))
+}
+
 /** 将超长工具输出写入应用缓存目录；目标路径完全由 Rust 生成，不接受前端传绝对路径。 */
 export function saveTranscriptOutput(toolName: string, text: string): Promise<SavedTranscriptOutput> {
   return invokeCommand<SavedTranscriptOutput>('save_transcript_output', { toolName, text })
+}
+
+/** 保存前端生成的导出文件（图表 SVG / PNG）：桌面端先经保存对话框选路径 */
+export function saveExportFile(path: string, base64: string): Promise<void> {
+  return invokeCommand('save_export_file', { path, base64 })
 }
 
 /** 回收站彻底删除：删除 agent sessions 目录内的会话文件（Rust 端做目录边界校验） */
@@ -980,8 +1026,23 @@ export function startWorkflow(
   return invokeCommand('workflow_start', { cwd, definitionId, args, runtimeOptions: runtimeOptions ?? null })
 }
 
+/** 把编译好的脚本写进 `.pi/workflows/pending/`，返回相对 cwd 的路径。 */
+export function writeWorkflowPendingScript(cwd: string, name: string, script: string): Promise<string> {
+  return invokeCommand('workflow_write_pending_script', { cwd, name, script })
+}
+
 export function listWorkflowRuns(cwd?: string): Promise<WorkflowRunSummary[]> {
   return invokeCommand('workflow_list_runs', cwd ? { cwd } : {})
+}
+
+/** 脚本工作流运行列表（跨项目，按更新时间倒序，最多 50 条）。 */
+export function listWorkflowScriptRuns(): Promise<WorkflowScriptRunSummary[]> {
+  return invokeCommand('workflow_list_script_runs')
+}
+
+/** 把脚本运行返回值里的 artifacts 落盘到该运行的归档目录，返回写出路径。 */
+export function exportWorkflowScriptArtifacts(runId: string): Promise<string[]> {
+  return invokeCommand('workflow_export_script_artifacts', { runId })
 }
 
 export function getWorkflowRun(cwd: string, runId: string): Promise<WorkflowRunDetail> {
@@ -1037,8 +1098,14 @@ export function setMcpSessionOverride(name: string, enabled: boolean): Promise<v
   return invokeCommand('set_mcp_session_override', { name, enabled })
 }
 
-export function probeMcpServer(name: string, cwd?: string, timeoutMs = 6000): Promise<McpProbeResult> {
-  return invokeCommand<McpProbeResult>('probe_mcp_server', { name, cwd: cwd || null, timeoutMs })
+export function probeMcpServer(name: string, cwd?: string, timeoutMs?: number): Promise<McpProbeResult> {
+  // 不传时不带该键：Rust 侧据此回落到服务器自己的 timeout 配置，再回落 6s。
+  // 从前前端默认 6000 会永久盖掉配置（配了 timeout:120000 的服务器照样 6s 报红）
+  return invokeCommand<McpProbeResult>('probe_mcp_server', {
+    name,
+    cwd: cwd || null,
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
+  })
 }
 
 export function saveSkill(name: string, description: string, content: string): Promise<void> {
@@ -1893,9 +1960,14 @@ export function loginCaptureProfilesSet(profiles: LoginCaptureProfile[]): Promis
 }
 
 /** 已保存登录凭据的元信息（按供应商；不含 token 值） */
-export function accountTokenStatus(): Promise<Record<string, { source?: string; capturedAt?: string }> | null> {
+export function accountTokenStatus(): Promise<
+  Record<string, { source?: string; capturedAt?: string; accountLabel?: string }> | null
+> {
   return invokeCommand('account_token_status')
 }
+
+// 悬浮球拖动不走 startDragging：球窗是 WS_POPUP，系统 modal 拖动在它上面不产生位移，
+// 改用 floatBallDragBegin/End（Rust 侧跟随系统光标）。
 
 /** 托盘/悬浮球唤起主窗口 */
 export function showMainWindow(): Promise<void> {

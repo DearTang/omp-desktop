@@ -827,7 +827,7 @@ onBeforeUnmount(() => {
 
     <template #footer>
       <MyButton variant="secondary" :loading="testing" :disabled="!draft.enabled" @click="runTest">{{ t('omp.quotaTest') }}</MyButton>
-      <MyButton @click="save">{{ t('omp.quotaSave') }}</MyButton>
+      <MyButton variant="primary" @click="save">{{ t('omp.quotaSave') }}</MyButton>
     </template>
   </MyDialog>
 

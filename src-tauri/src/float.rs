@@ -293,6 +293,8 @@ fn hide_panel(app: &tauri::AppHandle) -> Result<(), String> {
 pub fn toggle_float_panel_pin(app: tauri::AppHandle) -> Result<bool, String> {
     let next = !PANEL_PINNED.load(Ordering::SeqCst);
     PANEL_PINNED.store(next, Ordering::SeqCst);
+    // 固定态是用户可感知的状态（小点 + 面板不收），留痕便于排查「面板关不掉」
+    log::info!("面板固定态切换：{next}");
     if !next {
         let _ = hide_panel(&app);
     }
@@ -322,6 +324,128 @@ pub fn ball_enter(app: tauri::AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub fn ball_leave(app: tauri::AppHandle) -> Result<(), String> {
     app.emit("float://ball-leave", ()).map_err(|e| e.to_string())
+}
+
+/* ---------- 拖动：全局输入监视（不依赖 webview 的按下事件） ----------
+ * 实测（2026-11-28，测试版日志）：球窗能收到 mousemove（悬停弹面板正常），
+ * 但收不到 mousedown —— 前端拖动判定永不触发，拖动命令调用日志为零。
+ * 系统 modal 拖动（`startDragging` / `WM_NCLBUTTONDOWN+HTCAPTION`）在
+ * `compact_style` 改成 WS_POPUP 的球窗上同样不产生位移（主窗口同一路径可拖）。
+ *
+ * 所以拖动改由 Rust 基于**系统输入状态**接管：轮询左键与光标，按下点落在
+ * 球/桌宠窗口矩形内就开始跟手移动；webview 只保留悬停、单击、双击、右键。
+ * 空闲时每 16ms 只读两个 Win32 状态，窗口不可见直接跳过，开销远低于透明
+ * 窗口里跑 60fps 动画。
+ */
+
+const DRAG_WINDOW_LABELS: &[&str] = &["float-ball", "desktop-pet"];
+
+#[cfg(windows)]
+fn cursor_pos() -> Option<(i32, i32)> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut point = POINT { x: 0, y: 0 };
+    // SAFETY: 指针指向栈上已初始化的 POINT，Win32 只在返回非零时写入它。
+    (unsafe { GetCursorPos(&mut point) } != 0).then_some((point.x, point.y))
+}
+
+#[cfg(windows)]
+fn left_button_down() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    // SAFETY: GetAsyncKeyState 不接收指针，VK_LBUTTON 是编译期常量；最高位为 1 表示按下。
+    unsafe { GetAsyncKeyState(VK_LBUTTON as i32) < 0 }
+}
+
+/// 系统光标是否落在窗口矩形内（物理像素，与 `outer_position` 同坐标系）。
+#[cfg(windows)]
+fn cursor_inside(window: &tauri::WebviewWindow) -> bool {
+    let (Some((x, y)), Ok(pos), Ok(size)) = (cursor_pos(), window.outer_position(), window.outer_size())
+    else {
+        return false;
+    };
+    x >= pos.x && x < pos.x + size.width as i32 && y >= pos.y && y < pos.y + size.height as i32
+}
+
+/// 启动全局拖动监视（进程内只启动一次；在应用 setup 里调用）。
+pub fn start_drag_watch(app: tauri::AppHandle) {
+    #[cfg(windows)]
+    {
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        if STARTED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        std::thread::spawn(move || {
+            use std::time::Duration;
+            // (label, 窗口, 拖动起点窗口坐标, 拖动起点光标)
+            let mut drag: Option<(&'static str, tauri::WebviewWindow, (i32, i32), (i32, i32))> = None;
+            let mut was_down = false;
+            loop {
+                std::thread::sleep(Duration::from_millis(16));
+                let down = left_button_down();
+                if drag.is_none() && down && !was_down {
+                    for label in DRAG_WINDOW_LABELS {
+                        let Some(window) = app.get_webview_window(label) else {
+                            continue;
+                        };
+                        if !window.is_visible().unwrap_or(false) || !cursor_inside(&window) {
+                            continue;
+                        }
+                        let (Ok(pos), Some((cursor_x, cursor_y))) =
+                            (window.outer_position(), cursor_pos())
+                        else {
+                            continue;
+                        };
+                        log::info!(
+                            "{label} 拖动开始（全局输入监视，cursor=({cursor_x},{cursor_y})）"
+                        );
+                        drag = Some((label, window, (pos.x, pos.y), (cursor_x, cursor_y)));
+                        break;
+                    }
+                }
+                if let Some((label, window, origin, start)) = drag.as_ref() {
+                    if let Some((x, y)) = cursor_pos() {
+                        let _ = window.set_position(tauri::PhysicalPosition::new(
+                            origin.0 + (x - start.0),
+                            origin.1 + (y - start.1),
+                        ));
+                    }
+                    if !down {
+                        // 位移超过阈值才算拖动：让 webview 把紧随其后的 click 当作
+                        // 「拖完松手」而不是单击（两端各自的单击语义不同）。
+                        let moved = cursor_pos()
+                            .map(|(x, y)| (x - start.0).abs() + (y - start.1).abs() > 3)
+                            .unwrap_or(false);
+                        if moved {
+                            let _ = app.emit("window://dragged", *label);
+                        }
+                        log::info!("{label} 拖动结束（moved={moved}）");
+                        // 拖动期间窗口是由外部程序移动的，Chromium 的鼠标离开追踪会失效：
+                        // 用户把鼠标移开时 webview 不再派发 mouseleave，悬浮面板就一直挂着。
+                        // 这里在拖动结束后分几次核对光标，一旦离开窗口就补发 leave。
+                        if *label == "float-ball" {
+                            let leave_app = app.clone();
+                            let leave_window = window.clone();
+                            std::thread::spawn(move || {
+                                for _ in 0..4 {
+                                    std::thread::sleep(Duration::from_millis(400));
+                                    if !cursor_inside(&leave_window) {
+                                        let _ = leave_app.emit("float://ball-leave", ());
+                                        return;
+                                    }
+                                }
+                            });
+                        }
+                        drag = None;
+                    }
+                }
+                was_down = down;
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+    }
 }
 
 /// 最近一次广播的配额（悬浮球/面板挂载时立即出数，不必等下一轮轮询）

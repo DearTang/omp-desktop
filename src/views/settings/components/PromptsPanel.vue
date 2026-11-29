@@ -481,8 +481,8 @@ function saveSort(): void {
         <code class="add-example">{{ t('omp.promptAutoSendExample') }}</code>
       </div>
       <template #footer>
-        <MyButton variant="secondary" size="small" @click="addOpen = false">{{ t('common.cancel') }}</MyButton>
-        <MyButton variant="primary" size="small" @click="confirmAdd">{{ t('common.save') }}</MyButton>
+        <MyButton variant="secondary" @click="addOpen = false">{{ t('common.cancel') }}</MyButton>
+        <MyButton variant="primary" @click="confirmAdd">{{ t('common.save') }}</MyButton>
       </template>
     </MyDialog>
 
@@ -506,8 +506,8 @@ function saveSort(): void {
         </MyButton>
       </div>
       <template #footer>
-        <MyButton variant="secondary" size="small" @click="typeManageOpen = false">{{ t('common.cancel') }}</MyButton>
-        <MyButton variant="primary" size="small" @click="applyTypeNames">{{ t('common.save') }}</MyButton>
+        <MyButton variant="secondary" @click="typeManageOpen = false">{{ t('common.cancel') }}</MyButton>
+        <MyButton variant="primary" @click="applyTypeNames">{{ t('common.save') }}</MyButton>
       </template>
     </MyDialog>
 
@@ -530,8 +530,8 @@ function saveSort(): void {
         </template>
       </MyDraggableList>
       <template #footer>
-        <MyButton variant="secondary" size="small" @click="sortOpen = false">{{ t('common.cancel') }}</MyButton>
-        <MyButton variant="primary" size="small" @click="saveSort">{{ t('common.save') }}</MyButton>
+        <MyButton variant="secondary" @click="sortOpen = false">{{ t('common.cancel') }}</MyButton>
+        <MyButton variant="primary" @click="saveSort">{{ t('common.save') }}</MyButton>
       </template>
     </MyDialog>
   </div>

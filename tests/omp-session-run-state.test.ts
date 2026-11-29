@@ -11,6 +11,7 @@ import {
   bindTaskSession,
   displayRunState,
   disposeAllSessions,
+  getTaskSession,
   isTaskAlive,
   killTaskSession,
   MAX_LIVE_SESSIONS,
@@ -133,6 +134,32 @@ describe('会话运行态（侧栏小点）', () => {
     killTaskSession('task-1')
     expect(isTaskAlive('task-1')).toBe(false)
     expect(taskRunState('task-1')).toBe('stopped')
+  })
+
+  /**
+   * omp 在 fork / branch / 续作时静默换会话文件（新 sessionId、同一进程），
+   * 侧栏行按新文件 id 展示，而 taskSessions 的键可能还停在旧 id。
+   * 只认绑定会让那行判定成 stopped —— 现场表现就是「会话在跑，左侧没有活动点」。
+   */
+  it('绑定还停在旧 id：按会话文件 id 反查仍认得在跑的进程', () => {
+    const { state } = registerFake('tab-1', 'new-1795858242337')
+    state.status.sessionId = '01a2217a-edb9-736e-8a1e-f85ec18ef271'
+    applyFrame(state, frame('agent_start'))
+
+    expect(isTaskAlive('01a2217a-edb9-736e-8a1e-f85ec18ef271')).toBe(true)
+    expect(taskRunState('01a2217a-edb9-736e-8a1e-f85ec18ef271')).toBe('running')
+    expect(visibleRunState('01a2217a-edb9-736e-8a1e-f85ec18ef271')).toBe('running')
+    expect(getTaskSession('01a2217a-edb9-736e-8a1e-f85ec18ef271')).toBeDefined()
+  })
+
+  it('绑定失配时结束进程：进程被回收，反查键也不再判活', () => {
+    const { state } = registerFake('tab-1', 'new-1')
+    state.status.sessionId = 'sess-new'
+
+    killTaskSession('sess-new')
+
+    expect(isTaskAlive('sess-new')).toBe(false)
+    expect(getTaskSession('sess-new')).toBeUndefined()
   })
 })
 
