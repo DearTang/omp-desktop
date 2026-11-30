@@ -2151,9 +2151,12 @@ defineExpose({
      定位基准是 .session-stream（它已有 position: relative）。 */
   position: absolute;
   left: 0;
-  /* 右侧让出消息流的滚动条槽：卡右边界停在滚动条左侧，与状态条同一条线。
-     不让位时滚动条被压在卡底下，滚轮能用但拖不动（用户 2026-11-25 报）。 */
-  right: calc(var(--stream-pad-right, 0px) + var(--scrollbar-gutter-w, 6px));
+  /* 右边界与状态条 / 正文 / 右上角任务面板同一条线：自身留白 + $space-4
+     （正文右内边距 10px + 滚动条槽 6px 恒等于它）。大于槽宽，卡不会压住
+     滚动条（用户 2026-11-25 报过遮挡）。
+     不写 SCSS 插值：$space-4 在 calc() 里由 Dart Sass 直接求值，
+     块内出现花括号会截断 tests/ 里的规则块切片。 */
+  right: calc(var(--stream-pad-right, 0px) + $space-4);
   bottom: 0;
   z-index: 8;
   display: flex;

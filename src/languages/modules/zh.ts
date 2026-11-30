@@ -1230,7 +1230,7 @@ export default {
     sessionGuardPanelTitle: '路径护栏',
     sessionGuardPanelHint: '路径护栏是结构化的可写范围：既写进系统提示词让模型事先知道边界，也挂一个 omp 扩展真的拦下越界写入。',
     sessionGuardLimit: '能力边界：护栏覆盖 write / edit / ast_edit 这类带路径的工具；bash 命令拦不住（输入只有一条命令串），学习与技能类工具也不在内。它提高越界的门槛，但不是沙箱。',
-    sessionGuardDefault: '不勾选任何护栏时默认围栏仍然生效：只允许修改本项目目录与项目的附加工作区目录；越界写入会先弹窗请你确认，确认只放行那一次。',
+    sessionGuardDefault: '不勾选任何护栏时默认围栏仍然生效：只允许修改本项目目录与项目的附加工作区目录；越界写入会先弹窗请你确认，可选仅本次、本会话此文件、本会话所有项目外文件。',
     sessionGuardScopeHint: '一行一个路径，相对工作区根。支持 packages/a/** 与裸目录名 packages/a（视作整棵子树）。全项目通用的规则更适合写进 AGENTS.md。',
     sessionGuardAttachedCount: '本会话已挂 {n} 条护栏',
     sessionGuardPendingCount: '已为下个会话预选 {n} 条护栏',

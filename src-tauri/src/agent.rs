@@ -80,6 +80,9 @@ pub struct AgentStartOptions {
     pub proxy: Option<String>,
     /// 路径护栏允许列表（JSON 字符串数组）。非空时挂载护栏扩展并注入对应 env。
     pub guard_paths: Option<String>,
+    /// 护栏文案的界面语言（`zh-CN` / `en`）。随 guard_paths 注入扩展的
+    /// `OMP_DESKTOP_GUARD_LOCALE`；None 时扩展按中文输出。
+    pub guard_locale: Option<String>,
     /// 引擎级审批档位（always-ask | write | yolo）。非空时写成本会话的 --config
     /// overlay 文件并随该路径下发；None 时不挂 overlay，由 omp 自己的 config.yml
     /// `tools.approvalMode` 决定。
@@ -559,11 +562,21 @@ pub(crate) fn start_agent_process(
             args.push(crate::path_guard::extension_flag(&extension));
             // 护栏「配了却不生效」最难查，这里留一条可 grep 的记录：扩展挂了没、允许了几条
             let count = serde_json::from_str::<Vec<String>>(json).map(|list| list.len()).unwrap_or(0);
+            let locale = options
+                .guard_locale
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
             log::info!(
-                "路径护栏已挂载 tab={tab_id} 扩展={} 允许路径 {count} 条",
-                extension.display()
+                "路径护栏已挂载 tab={tab_id} 扩展={} 允许路径 {count} 条 语言={}",
+                extension.display(),
+                locale.unwrap_or("(默认中文)")
             );
-            vec![(crate::path_guard::GUARD_ENV_KEY, json)]
+            let mut env = vec![(crate::path_guard::GUARD_ENV_KEY, json)];
+            if let Some(locale) = locale {
+                env.push((crate::path_guard::GUARD_LOCALE_ENV_KEY, locale));
+            }
+            env
         }
         None => Vec::new(),
     };
@@ -908,6 +921,7 @@ pub async fn agent_start(
     append_system_prompt: Option<String>,
     proxy: Option<String>,
     guard_paths: Option<String>,
+    guard_locale: Option<String>,
     approval_mode: Option<String>,
     expert_agents: Option<Vec<String>>,
     mcp_allowed: Option<Vec<String>>,
@@ -950,6 +964,7 @@ pub async fn agent_start(
                 append_system_prompt,
                 proxy,
                 guard_paths,
+                guard_locale,
                 approval_mode,
                 expert_agents,
                 mcp_allowed,

@@ -364,6 +364,29 @@ function scriptedAnswer(tabId: string, promptId: unknown, message: string): void
     later(900, () => frame(tabId, { type: 'agent_end', isTerminal: true }))
     return
   }
+  // 路径护栏剧本：消息点名「护栏」→ 发一条护栏扩展的 select 确认框（四个放行
+  // 范围，宽范围项带 ⚠）。真实弹窗只有写到项目外路径才出现，浏览器预览靠这条
+  // 链路肉眼验：范围说明、⚠ 项常驻标红（UiRequestDialog 的 is-warning）。
+  // 选项用**纯字符串数组**（与真实扩展一致）：宿主 parseUiRequest 对对象选项
+  // 解析出的 value 是空串，应答回发的正是 option.value——对象形态会让用户选
+  // 任何范围都变成拒绝。范围说明放 message，select 没有正文位。
+  if (message.includes('护栏')) {
+    frame(tabId, { type: 'agent_start' })
+    later(300, () =>
+      frame(tabId, {
+        type: 'extension_ui_request',
+        id: `ui-guard-${Date.now()}`,
+        kind: 'select',
+        title: '允许修改项目外文件「f:/tmp/cdp-shot.mjs」？',
+        message:
+          '「f:/tmp/cdp-shot.mjs」是项目外文件，不在本会话允许修改的范围内。\n当前允许范围：无\n\n请选择放行范围：\n· 仅允许本次 —— 只放行这一次；同一路径下次修改会重新询问。\n· 本会话允许修改此文件 —— 本会话内同一路径不再询问。\n· ⚠ 本会话允许操作所有项目外文件 —— 谨慎选择：本会话内所有项目外路径都不再询问。\n· 拒绝 —— 拦住本次修改，模型会收到拦截原因。',
+        options: ['仅允许本次', '本会话允许修改此文件', '⚠ 本会话允许操作所有项目外文件', '拒绝'],
+        timeout: 120000,
+      }),
+    )
+    later(900, () => frame(tabId, { type: 'agent_end', isTerminal: true }))
+    return
+  }
   // 提问（ask）剧本：点名「提问」→ 发一条引擎形态的 extension_ui_request ask
   // （两题，各带 recommended）。ask 卡片 / 逐题翻页 / 超时倒计时与「我自己选」
   // 都靠这条链路验证——设置 → 常规打开「提问超时自动按推荐项作答」后即见倒计时。

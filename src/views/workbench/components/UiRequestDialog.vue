@@ -260,6 +260,9 @@ const optionViews = computed(() =>
     .filter((option) => !(isMultiSelect.value && isDoneRow(option.label)))
     .map((option) => {
       const deny = /^\s*(deny|reject)\b/i.test(option.label)
+      // 危险选项约定：label 以 ⚠ 开头的项（如护栏的「本会话允许所有项目外文件」）
+      // 常驻标红——用户点它之前就该看到风险，不依赖键盘高亮碰巧停在哪一项。
+      const warning = cleanOptionLabel(option.label).startsWith('⚠')
       const session = APPROVAL_SESSION_OPTION.test(option.label)
       const allow = /^\s*(allow|approve)\b/i.test(option.label)
       let desc = option.description ?? ''
@@ -270,7 +273,7 @@ const optionViews = computed(() =>
       }
       // rawLabel 保留原文：勾选匹配（checkedIndices→label）必须用 omp 的
       // 原文比对，optionLabel 的本地化只影响显示。
-      return { value: option.value, label: optionLabel(option.label), rawLabel: option.label, desc, deny }
+      return { value: option.value, label: optionLabel(option.label), rawLabel: option.label, desc, deny, warning }
     }),
 )
 
@@ -1596,6 +1599,8 @@ function confirmForm(): void {
           :class="{
             'is-active': index === selectIndex,
             'is-danger': index === selectIndex && option.deny,
+            // 危险选项（⚠ 前缀）：常驻标红，不只是键盘高亮时
+            'is-warning': option.warning,
             // 多选：勾选态由 omp 的 checkedIndices 表达（轮询协议——每次
             // 勾选后 omp 重发新帧），高亮（键盘焦点）与已勾是两回事
             'is-checked': isMultiSelect && isOptionChecked(option.rawLabel),
@@ -2207,6 +2212,13 @@ function confirmForm(): void {
 .ui-request-card.is-active.is-danger {
   border-color: var(--danger);
   background: color-mix(in oklab, var(--danger) 12%, transparent);
+}
+
+/* 危险选项（label 以 ⚠ 开头）：不论焦点都标红，避免「本会话全部放行」
+   这类宽范围许可被当成普通选项点掉。⚠ 符号本身也保留在 label 里。 */
+.ui-request-card.is-warning .option-label,
+.ui-request-card.is-warning .option-desc {
+  color: var(--danger);
 }
 
 /* 单选圆点：实心环表示当前项 */

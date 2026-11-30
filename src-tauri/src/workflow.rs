@@ -1600,6 +1600,7 @@ fn run_actor(
             proxy: snapshot.runtime_options.proxy.clone(),
             // 工作流 actor 走自己的策略，不挂会话护栏
             guard_paths: None,
+            guard_locale: None,
             // workflow actor 用工具白名单收紧权限，审批档位交给 omp 自己（不下发 flag）
             approval_mode: None,
             // 工作流 actor 不套用项目的专家团白名单：工作流定义里已写死要派发的

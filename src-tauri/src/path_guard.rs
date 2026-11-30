@@ -32,6 +32,11 @@ fn extension_source() -> &'static str {
 /// 扩展读取的允许列表环境变量（JSON 字符串数组）
 pub const GUARD_ENV_KEY: &str = "OMP_DESKTOP_GUARD_PATHS";
 
+/// 扩展读取的界面语言环境变量（`zh-CN` / `en`）。
+///
+/// 护栏弹窗与拦给模型的话按它单选一种语言输出；缺失或空串时扩展按中文。
+pub const GUARD_LOCALE_ENV_KEY: &str = "OMP_DESKTOP_GUARD_LOCALE";
+
 /// 扩展脚本在 app_data 下的相对位置
 fn extension_file() -> &'static str {
     "omp/path-guardrail.js"
@@ -108,6 +113,7 @@ mod tests {
     fn 内嵌脚本是合法的扩展入口() {
         assert!(extension_source().contains("export default function pathGuardExtension"));
         assert!(extension_source().contains("OMP_DESKTOP_GUARD_PATHS"));
+        assert!(extension_source().contains("OMP_DESKTOP_GUARD_LOCALE"));
         // CRLF 的检出不该漏进写盘内容（见 extension_source 的注释）
         assert!(!extension_source().contains("\r\n"));
     }

@@ -70,6 +70,8 @@ export interface OmpSessionStartOptions {
   proxy?: string
   /** 路径护栏允许列表（JSON 字符串数组）；非空时挂载护栏扩展，越界写入会被真拦下 */
   guardPaths?: string
+  /** 护栏文案的界面语言（`zh-CN` / `en`）；缺省时扩展按中文输出 */
+  guardLocale?: string
   /** 引擎级工具审批档位（always-ask | write | yolo）：Rust 端写进本会话的 --config overlay
    *  并随进程下发；omp 的配置 watcher 会热重载该文件，运行中切档不需要重启 */
   approvalMode?: string
@@ -663,6 +665,7 @@ export class OmpSession {
         appendSystemPrompt: options.appendSystemPrompt?.trim() || undefined,
         proxy: options.proxy || undefined,
         guardPaths: options.guardPaths?.trim() || undefined,
+        guardLocale: options.guardLocale || undefined,
         approvalMode: options.approvalMode || undefined,
         expertAgents: options.expertAgents?.length ? options.expertAgents : undefined,
         // 空数组是有效值（全禁），不能折成 undefined：undefined = 不做白名单控制

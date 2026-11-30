@@ -12,22 +12,30 @@
  *          以及 learn / manage_skill / rewind 这类没有路径字段但会改文件的工具
  * - 抽不出目标路径时 **fail-closed 拦截**：护栏解析不了等于没护栏，宁可拦下让人说明
  *
- * 放行语义：**只放行紧接着的那一次**。被拦 → 用户确认（弹窗答「是」，或
- * 在对话里说「允许修改」）→ 重试同一路径时放行一次并清空 pending → 再碰
- * 同一路径重新走完整流程。不按目录记住、不跨调用记忆。
+ * 放行语义：**一次拦截换一个范围，由用户在弹窗里选**。
+ * - 仅本次：只放行紧接着的那一次（pending 用完即清）；
+ * - 本会话此文件：同一路径在本会话内直接放行；
+ * - 本会话所有项目外文件：cwd 之外的路径本会话内直接放行（自定义护栏限定的
+ *   项目内路径仍按允许列表拦，不被这一项带上）；
+ * - 拒绝：拦下，并进入「用户打字放行」兜底。
  *
- * 确认通道两条，按可用性选：
- * - **弹窗确权**（默认围栏的主通道）：`ctx.ui.confirm` 下发
- *   `extension_ui_request`，宿主弹「是否允许修改」。仅 `--mode rpc-ui`
- *   且未传 `--no-ui` 时存在，老 omp 的 rpc 模式下 UI 是空实现（confirm
- *   恒 false），代码按 `typeof ctx.ui?.confirm === 'function'` 探测后回落。
+ * 确认通道按可用性降级：
+ * - **select 弹窗**（主通道）：`ctx.ui.select` 下发 `extension_ui_request`，
+ *   宿主渲染成选项卡片。仅 `--mode rpc-ui` 且未传 `--no-ui` 时存在。
+ * - **confirm 弹窗**（老宿主只有它时）：答「是」等价于「仅本次」。
  * - **打字放行**（兜底）：用户在对话里回复「允许修改 <path>」，模型重试即通过。
+ *
+ * 文案只出**一种语言**：宿主经 `OMP_DESKTOP_GUARD_LOCALE` 传界面语言，
+ * 缺省中文。中英并排会让用户只看懂一半，也把弹窗撑高。
  *
  * 拦下时的 `reason` 会被原样变成工具错误文本喂给模型（agent-loop 的 catch 分支），
  * 所以它**是写给模型的指令**，不是给人看的日志——用户看到的转述由模型转述。
  */
 
 const GUARD_ENV = 'OMP_DESKTOP_GUARD_PATHS'
+
+/** 宿主界面语言（`zh-CN` / `en`）；缺失或空串按中文 */
+const GUARD_LOCALE_ENV = 'OMP_DESKTOP_GUARD_LOCALE'
 
 /** 用户放行时说的话里认这个词 */
 const GRANT_PHRASE = '允许修改'
@@ -40,6 +48,126 @@ const GRANT_PHRASE = '允许修改'
  * false（拒绝），并回落「模型转述 + 打字放行」通道，功能不中断。
  */
 const GUARD_CONFIRM_TIMEOUT_MS = 120_000
+
+/* ------------------------------------------------------------------ *
+ * 文案（单语）
+ * ------------------------------------------------------------------ */
+
+/**
+ * 每个范围一项，顺序即弹窗里的显示顺序：从窄到宽。
+ * 「所有项目外文件」的 label 以 `⚠` 开头——宿主按这个前缀把它标红（见
+ * UiRequestDialog 的 is-warning），不靠颜色也有一眼可辨的警告符号。
+ *
+ * **选项必须是纯字符串，不能带 description 的对象**：宿主的 parseUiRequest
+ * 对对象选项取 `value: str(raw,'value','id','name')`，没有这些键就是空串，
+ * 而应答回发的正是 option.value——对象选项会让四个范围全部落空，用户选了
+ * 任何一项都变成拒绝（2026-11-30 delegate 审查实证）。描述因此并进
+ * dialogMessage，逐行跟在对应选项后面。
+ */
+const GUARD_TEXTS = {
+  zh: {
+    options: {
+      once: '仅允许本次',
+      file: '本会话允许修改此文件',
+      outside: '⚠ 本会话允许操作所有项目外文件',
+      deny: '拒绝',
+    },
+    optionOrder: ['once', 'file', 'outside', 'deny'],
+    optionDescriptions: {
+      once: '只放行这一次；同一路径下次修改会重新询问。',
+      file: '本会话内同一路径不再询问。',
+      outside: '谨慎选择：本会话内所有项目外路径都不再询问。',
+      deny: '拦住本次修改，模型会收到拦截原因。',
+    },
+    dialogTitle: (relPath, outside) =>
+      outside ? `允许修改项目外文件「${relPath}」？` : `允许修改「${relPath}」？`,
+    dialogMessage: (relPath, allow, outside) =>
+      [
+        targetSentence(relPath, outside, true),
+        `当前允许范围：${allow.join('、') || '无'}`,
+        '',
+        '请选择放行范围：',
+        ...GUARD_TEXTS.zh.optionOrder.map(
+          (name) => `· ${GUARD_TEXTS.zh.options[name]} —— ${GUARD_TEXTS.zh.optionDescriptions[name]}`,
+        ),
+      ].join('\n'),
+    blockReason: (relPath, allow) => [
+      `护栏拦截：「${relPath}」不在本会话允许修改的范围内。`,
+      `当前允许范围：${allow.join('、') || '无'}`,
+      '',
+      '如果这一步不是完成用户请求的必需步骤，请停下来向用户说明，不要继续尝试。',
+      '',
+      '确实需要修改时，让用户在确认弹窗里选择放行范围（仅本次 / 本会话此文件 / ' +
+        '本会话所有项目外文件）；宿主没有弹窗时，用户回复「允许修改 ' +
+        relPath +
+        '」，然后你重试同一个操作即可通过一次。',
+    ].join('\n'),
+    unparsedTarget: (toolName) => `<${toolName}> 的目标路径（无法从工具入参中解析）`,
+  },
+  en: {
+    options: {
+      once: 'Allow once',
+      file: 'Allow this file for this session',
+      outside: '⚠ Allow all files outside the project for this session',
+      deny: 'Deny',
+    },
+    optionOrder: ['once', 'file', 'outside', 'deny'],
+    optionDescriptions: {
+      once: 'Allow only this change; the same path asks again next time.',
+      file: 'Stop asking for this path for the rest of the session.',
+      outside: 'Choose carefully: no outside-project path asks again this session.',
+      deny: 'Block this change; the model receives the block reason.',
+    },
+    dialogTitle: (relPath, outside) =>
+      outside ? `Allow editing the non-project file "${relPath}"?` : `Allow editing "${relPath}"?`,
+    dialogMessage: (relPath, allow, outside) =>
+      [
+        targetSentence(relPath, outside, false),
+        `Currently allowed: ${allow.join(', ') || '(none)'}`,
+        '',
+        'Pick a scope:',
+        ...GUARD_TEXTS.en.optionOrder.map(
+          (name) => `· ${GUARD_TEXTS.en.options[name]} — ${GUARD_TEXTS.en.optionDescriptions[name]}`,
+        ),
+      ].join('\n'),
+    blockReason: (relPath, allow) => [
+      `Path guard blocked: "${relPath}" is outside this session's allowed write scope.`,
+      `Currently allowed: ${allow.join(', ') || '(none)'}`,
+      '',
+      'If this step is not strictly required to fulfill the user request, stop and explain instead of retrying.',
+      '',
+      'If the change is really wanted, ask the user to pick a scope in the confirmation dialog ' +
+        '(once / this file for the session / all outside-project files for the session); without a dialog, ' +
+        'reply 「允许修改 ' +
+        relPath +
+        '」 and retry the same operation exactly once.',
+    ].join('\n'),
+    unparsedTarget: (toolName) => `<${toolName}> target path (could not be parsed from the tool input)`,
+  },
+}
+
+/** 弹窗正文第一句：点明「项目外文件」还是「项目内但不在允许列表」 */
+function targetSentence(relPath, outside, zh) {
+  if (zh) {
+    return outside
+      ? `「${relPath}」是项目外文件，不在本会话允许修改的范围内。`
+      : `「${relPath}」不在本会话允许修改的范围内（未列入本会话的允许范围）。`
+  }
+  return outside
+    ? `"${relPath}" is a non-project file and outside this session's allowed write scope.`
+    : `"${relPath}" is not in this session's allowed write scope.`
+}
+
+/** 语言代码 → 文案表；只有 en 走英文，其余一律中文（产品默认） */
+function guardTexts(locale) {
+  return /^en\b/i.test(String(locale || '').trim()) ? GUARD_TEXTS.en : GUARD_TEXTS.zh
+}
+
+/** 读宿主传进来的界面语言；缺失时退回中文 */
+function guardLocaleOf(env = typeof process !== 'undefined' ? process.env : {}) {
+  const raw = env[GUARD_LOCALE_ENV]
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : 'zh'
+}
 
 /* ------------------------------------------------------------------ *
  * 纯逻辑（导出以便单测直接跑这个文件）
@@ -200,6 +328,33 @@ function isAbsolutePattern(pattern) {
 }
 
 /**
+ * 目标是否在 cwd 之外：绝对形式（`relativeToCwd` 的退化分支），或以 `..`
+ * 开头的相对逃逸（`foldSegments` 对相对路径保留前导 `..`）。
+ * 「本会话允许所有项目外文件」只对这一类目标生效。
+ */
+function isOutsideCwd(relPath) {
+  return isAbsolutePattern(relPath) || relPath === '..' || relPath.startsWith('../')
+}
+
+/**
+ * 会话级放行的身份键：相对路径按 cwd 折成绝对形式，再统一大小写口径。
+ *
+ * 不按工具传来的原始写法记：模型重试时可能这次写 `F:/other/x.ts`、下次写
+ * `../other/x.ts`，两者是同一个文件。Windows（盘符 / UNC）大小写不敏感，
+ * 其余平台保持原样。
+ */
+function sessionKeyOf(rawPath, cwd) {
+  const folded = foldSegments(toPosix(rawPath))
+  if (!folded) return ''
+  const base = foldSegments(toPosix(cwd || ''))
+  const absolute =
+    isAbsolutePattern(folded) || !base ? folded : foldSegments(`${base}/${folded}`)
+  return /^[a-z]:\//i.test(absolute) || absolute.startsWith('//')
+    ? absolute.toLowerCase()
+    : absolute
+}
+
+/**
  * 允许列表判定。
  *
  * `relPath` 仍是相对 cwd 的形式；`absPath`（可省）是归一后的绝对形式。
@@ -308,30 +463,12 @@ export function isGrantedSince(branch, pending, phrase = GRANT_PHRASE) {
 }
 
 /**
- * 拦截时给模型的话：说清发生了什么、让模型先判断是否必需、以及用户要怎么说。
+ * 拦截时给模型的话：说清发生了什么、让模型先判断是否必需、以及放行通道。
  *
- * 三段语义（用户要的行为顺序）：
- * 1. 事实：这个路径不在本会话允许范围内；
- * 2. 判断：**如果这一步不是完成用户请求的必需步骤，请停下来说明**，不要
- *    擅自继续——越界写入只有在用户明确需要时才该发生；
- * 3. 通道：用户确认途径（弹窗已答「是」时不走这条，见 deny）。
+ * 单语输出（`locale` 默认中文）：与弹窗同一份文案表。
  */
-export function blockReason(relPath, allow) {
-  return [
-    `护栏拦截：「${relPath}」不在本会话允许修改的范围内。`,
-    `Path guard blocked: "${relPath}" is outside this session's allowed write scope.`,
-    `当前允许：${allow.join('、') || '(无)'}`,
-    '',
-    '如果这一步不是完成用户请求的必需步骤，请停下来向用户说明，不要继续尝试。',
-    'If this step is not strictly required to fulfill the user request, stop and explain instead of retrying.',
-    '',
-    '确实需要修改时，请用户在对话中回复「允许修改 ' +
-      relPath +
-      '」，然后你重试同一个操作即可通过一次。',
-    'If the change is really wanted, ask the user to reply 「允许修改 ' +
-      relPath +
-      '」; retrying the same operation right after that reply is allowed exactly once.',
-  ].join('\n')
+export function blockReason(relPath, allow, locale = 'zh') {
+  return guardTexts(locale).blockReason(relPath, Array.isArray(allow) ? allow : [])
 }
 
 /* ------------------------------------------------------------------ *
@@ -355,51 +492,83 @@ export default function pathGuardExtension(pi) {
   const allow = readAllowList()
   if (allow.length === 0) return
 
+  const text = guardTexts(guardLocaleOf())
+  /** 本会话已按「此文件」放行的路径键（sessionKeyOf 归一） */
+  const sessionPaths = new Set()
+  /** 用户选了「本会话允许操作所有项目外文件」 */
+  let allowOutside = false
   /** @type {{ path: string, branchLen: number } | null} */
   let pending = null
 
   /**
-   * 记 pending → 判一次性放行 → 返回拦截结果或 undefined。
+   * 判放行 → 弹窗确权 → 返回拦截结果或 undefined。
    *
-   * 放行三条通道，按优先级：
-   * 1. **打字放行**（已有）：用户在对话里说过「允许修改 <path>」→ 放行一次；
-   * 2. **弹窗确权**（默认围栏的主通道）：`ctx.ui.confirm` 弹「是否允许修改」，
-   *    答「是」放行**仅此一次**，答「否」/超时都算拒绝；
-   * 3. **回落**：宿主没有 UI（`--mode rpc` 老 omp、headless）时 block + 让模型
+   * 放行通道，按优先级：
+   * 1. **打字放行**：用户在拦截之后说过「允许修改 <path>」→ 放行一次；
+   * 2. **本会话已放行**：同一路径（或已开「所有项目外文件」）直接通过，不再问；
+   * 3. **select 弹窗**：四个范围选项（本次 / 本会话此文件 / 本会话所有项目外 /
+   *    拒绝），超时或取消按拒绝处理；
+   * 4. **confirm 弹窗**（老宿主）：答「是」等价于「仅本次」；
+   * 5. **回落**：没有 UI（`--mode rpc` 老 omp、headless）时 block + 让模型
    *    转述、引导用户打字放行。
-   *
-   * 不放行整个目录、不跨调用记忆：一次确权只放行这一个路径的这一次写入，
-   * 再碰同一路径重新走完整流程。按目录记住会让围栏对会话失效。
    */
-  const deny = async (ctx, blockedPath, reason) => {
+  const deny = async (ctx, blockedPath, sessionKey, outside, reason) => {
     const branch = ctx && ctx.sessionManager && ctx.sessionManager.getBranch
       ? ctx.sessionManager.getBranch()
       : []
-    // 放行一次就作废：清空 pending 后再碰同一路径会重新被拦
+    // 打字放行只放行一次：清空 pending 后再碰同一路径重新走完整流程
     if (pending && pending.path === blockedPath && isGrantedSince(branch, pending)) {
       pending = null
       return undefined
     }
+    // 本会话级别的放行：命中即通过，不再弹窗
+    if (sessionKey && sessionPaths.has(sessionKey)) return undefined
+    if (allowOutside && outside) return undefined
+
     // 弹窗确权：只在宿主真有 UI 时走。UI 缺失（老 omp 的 rpc 模式、headless）
     // 直接回落，不空等超时。
     const ui = ctx && ctx.ui
-    if (ui && typeof ui.confirm === 'function' && ctx.hasUI !== false) {
+    const canPrompt = ui && ctx.hasUI !== false
+    if (canPrompt && typeof ui.select === 'function') {
       try {
-        const ok = await ui.confirm(
-          `允许修改「${blockedPath}」？`,
-          [
-            `该路径不在本会话的允许范围内（当前允许：${allow.join('、') || '无'}）。`,
-            `Path guard: "${blockedPath}" is outside this session's allowed write scope.`,
-            '',
-            '选择「是」仅放行这一次；之后再次修改同一路径会重新询问。',
-            'Choosing yes allows this one change only; the next attempt asks again.',
-          ].join('\n'),
+        const choice = await ui.select(
+          `${text.dialogTitle(blockedPath, outside)}\n\n${text.dialogMessage(blockedPath, allow, outside)}`,
+          // 选项必须是**纯字符串数组**：宿主 parseUiRequest 对对象选项解析出的
+          // value 是空串（没有 value/id/name 键），而应答回发的正是 option.value，
+          // 对象形态会让用户选任何范围都变成拒绝。label 与 value 同文，扩展侧
+          // 的 `choice === options.xxx` 比对才成立。范围说明并进 title，因为
+          // select 只有 (title, options, opts) 三个参数，没有正文位。
+          text.optionOrder.map((name) => text.options[name]),
           { timeout: GUARD_CONFIRM_TIMEOUT_MS },
         )
-        // 确认 = 放行一次（与打字放行同语义：只此一次，不记住目录）
-        if (ok) return undefined
+        // choice 是宿主回发的 option.value：选项为纯字符串时它与 label 同文，
+        // 因此直接与文案表比对即「用户选了这一项」。
+        if (choice === text.options.once) return undefined
+        if (choice === text.options.file) {
+          if (sessionKey) sessionPaths.add(sessionKey)
+          return undefined
+        }
+        if (choice === text.options.outside) {
+          // 宽范围生效，但只对「项目外」类目标：当前这次若是项目内路径，
+          // 选了它也不等于放行这次（继续走 block），避免范围语义被顺手绕过。
+          allowOutside = true
+          if (outside) return undefined
+        }
+        // 选「拒绝」/ 超时 / 取消：继续走 block
       } catch {
         // 弹窗本身失败（帧丢、宿主未应答）：按拒绝处理并回落，绝不因 UI 故障放行
+      }
+    } else if (canPrompt && typeof ui.confirm === 'function') {
+      try {
+        const ok = await ui.confirm(
+          text.dialogTitle(blockedPath, outside),
+          text.dialogMessage(blockedPath, allow, outside),
+          { timeout: GUARD_CONFIRM_TIMEOUT_MS },
+        )
+        // 老宿主只有是/否：是 = 仅本次
+        if (ok) return undefined
+      } catch {
+        // 同上：按拒绝处理
       }
     }
     pending = { path: blockedPath, branchLen: branch.length }
@@ -413,11 +582,14 @@ export default function pathGuardExtension(pi) {
 
     // 空数组 = 在覆盖范围内却抽不出目标路径。护栏解析不了等于没护栏，
     // 按 fail-closed 拦下让人说明，不能因为「没匹配到违规项」就放行。
+    // 抽不出路径就没有「项目外文件」可言，不参与会话级放行。
     if (paths.length === 0) {
       return deny(
         ctx,
         `<${event.toolName}>`,
-        blockReason(`<${event.toolName}> 的目标路径（无法从工具入参中解析）`, allow),
+        '',
+        false,
+        text.blockReason(text.unparsedTarget(event.toolName), allow),
       )
     }
 
@@ -426,10 +598,23 @@ export default function pathGuardExtension(pi) {
     // （omp `--add-dir` 的根）用——那些目录在 cwd 之外，相对形式到不了。
     const rels = paths.map((p) => relativeToCwd(p, cwd))
     const abses = paths.map((p) => foldSegments(toPosix(p)))
-    const violated = paths.filter((_, i) => !matchesAllowList(rels[i], allow, abses[i]))
+    const keys = paths.map((p) => sessionKeyOf(p, cwd))
+    const violated = paths.filter((_, i) => {
+      if (matchesAllowList(rels[i], allow, abses[i])) return false
+      if (allowOutside && isOutsideCwd(rels[i])) return false
+      if (keys[i] && sessionPaths.has(keys[i])) return false
+      return true
+    })
     if (violated.length === 0) return undefined
 
-    const blockedPath = rels[paths.indexOf(violated[0])] || violated[0]
-    return deny(ctx, blockedPath, blockReason(blockedPath, allow))
+    const index = paths.indexOf(violated[0])
+    const blockedPath = rels[index] || violated[0]
+    return deny(
+      ctx,
+      blockedPath,
+      keys[index],
+      isOutsideCwd(rels[index]),
+      text.blockReason(blockedPath, allow),
+    )
   })
 }

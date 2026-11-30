@@ -126,6 +126,8 @@ export interface AgentStartOptions {
   proxy?: string
   /** 路径护栏允许列表（JSON 字符串数组）；非空时 Rust 挂载护栏扩展并注入 OMP_DESKTOP_GUARD_PATHS */
   guardPaths?: string
+  /** 护栏弹窗/拦截文案的界面语言（`zh-CN` / `en`）；Rust 注入 OMP_DESKTOP_GUARD_LOCALE，扩展据此单语输出 */
+  guardLocale?: string
   /** 引擎级工具审批档位（Rust 端写进本会话的 --config overlay）；留空 = 交给 omp 自己的 config.yml */
   approvalMode?: string
   /**

@@ -74,6 +74,9 @@ const emit = defineEmits<{
   /** 能力面板里翻转某 MCP 服务器的「本会话」开关；宿主写覆盖表并重启会话。
    *  第三参 `unlisted`：该服务器全局停用，宿主要先写 enabledServers 名单解禁 */
   'toggle-session-mcp': [name: string, allowed: boolean, unlisted: boolean]
+  /** 状态条实测高度：宿主回写 --status-bar-h。36px 常量只是首帧默认，
+   *  字号或内容变高时实际高度更大，任务面板与消息流按常量避让就会被压住。 */
+  'status-bar-height': [height: number]
 }>()
 const { t } = useLocale()
 const projectsStore = useOmpProjectsStore()
@@ -521,6 +524,14 @@ async function adjustStatusHide(): Promise<void> {
 
 let statusBarObserver: ResizeObserver | null = null
 
+/** 状态条实测高度交给宿主：常量 36px 只是首帧默认，真实高度随内容/字号变，
+ *  任务面板（.session-hud-rail 的 top）与消息流顶部避让都按它算。 */
+function emitStatusBarHeight(): void {
+  const height = statusBarRef.value?.offsetHeight ?? 0
+  // v-show 收起时高度为 0：不覆盖上一次有效值（收起态由 info-collapsed 类接管定位）
+  if (height > 0) emit('status-bar-height', height)
+}
+
 /* ---------- 贴底跟随：内容实际高度一变就补滚 ----------
  * 文本长度变化不足以判断布局完成：markdown HTML 异步渲染、图片/代码高亮加载
  * 都会在 nextTick 之后继续撑高 scrollHeight（表现为"总差一行到不了底"）。
@@ -623,9 +634,12 @@ onMounted(() => {
     viewportHeight.value = containerRef.value.clientHeight
   }
   statusBarObserver = new ResizeObserver(() => {
+    emitStatusBarHeight()
     void adjustStatusHide()
   })
-  if (statusBarRef.value) statusBarObserver.observe(statusBarRef.value)
+  // border-box：高度由内容 + 内边距共同决定，只观察 content-box 会漏掉内边距变化
+  if (statusBarRef.value) statusBarObserver.observe(statusBarRef.value, { box: 'border-box' })
+  emitStatusBarHeight()
   void adjustStatusHide()
 })
 
@@ -1757,7 +1771,9 @@ watch(
      契约见 tests/motion-switch.test.ts：两张卡同圆角/同描边/同底色。 */
   background: var(--glass-bg-float);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  min-height: var(--status-bar-h, 36px);
+  /* 最小高度写常量：--status-bar-h 现在由宿主按实测高度回写，
+     两者互引会把高度锁死（内容变矮时缩不回去）。 */
+  min-height: #{$space-2 * 2 + 20px};
   /* 悬浮：贴在消息流顶部。absolute 而非 sticky——
      与底部输入卡同一套做法（见 ComposerBar 的 .composer-bar）：sticky 占布局
      高度会把消息流挤短，滚动时文字到不了玻璃后方，出不了「文字滑过玻璃」的
@@ -1765,10 +1781,11 @@ watch(
      下方滑过；静置贴顶时由消息流的 padding-top 保证第一条不被压住。 */
   position: absolute;
   left: 0;
-  /* 右侧让出消息流的滚动条槽（与底部输入卡同一档）：状态条压到右边缘时
-     滚动条被挡在卡底下，看得见却拖不到（用户 2026-11-25 报）。
-     transcript-pane 右缘即滚动条槽外沿，right 直接等于槽宽。 */
-  right: var(--scrollbar-gutter-w, 6px);
+  /* 右边界与正文 / 右上角任务面板同一条线：$space-4 = message-list 的
+     右内边距 10px + 滚动条槽 6px（那两行恒为 16）。它本就大于槽宽，
+     滚动条不会被压在卡底下（用户 2026-11-25 报过遮挡）。
+     包含块是 transcript-pane（padding box 右缘），right 直接取 $space-4。 */
+  right: $space-4;
   top: 0;
   z-index: 8;
   /* 状态条是单行：窄窗口下宁可让左侧标题先收缩，也不能让右侧读数换行。

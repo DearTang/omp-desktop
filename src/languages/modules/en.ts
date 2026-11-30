@@ -1226,7 +1226,7 @@ export default {
     sessionGuardPanelTitle: 'Path guardrail',
     sessionGuardPanelHint: 'A path guardrail is a structured writable scope: it goes into the system prompt so the model knows the boundary up front, and it also mounts an omp extension that actually blocks out-of-scope writes.',
     sessionGuardLimit: 'Limits: the guardrail covers path-bearing tools such as write / edit / ast_edit. It cannot block bash (its input is a single command string), and learn/skill tools are out of scope. It raises the bar against out-of-scope edits; it is not a sandbox.',
-    sessionGuardDefault: 'With no guardrail checked, the default fence still applies: only this project directory and its extra workspace directories are writable. An out-of-scope write asks for your confirmation first, and a confirmation allows that one attempt only.',
+    sessionGuardDefault: 'With no guardrail checked, the default fence still applies: only this project directory and its extra workspace directories are writable. An out-of-scope write asks for your confirmation first; you can allow it once, for this file this session, or for all outside-project files this session.',
     sessionGuardScopeHint: 'One path per line, relative to the workspace root. Both packages/a/** and a bare directory packages/a (treated as its whole subtree) are supported. Project-wide rules fit AGENTS.md better.',
     sessionGuardAttachedCount: '{n} guardrails attached to this session',
     sessionGuardPendingCount: '{n} guardrails selected for the next session',

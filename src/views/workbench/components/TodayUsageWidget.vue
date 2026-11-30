@@ -35,7 +35,7 @@ const MODEL_ROWS_VISIBLE = 3
 
 const { t } = useLocale()
 const settings = useOmpSettingsStore()
-const dim = ref<UsageDim>('kinds')
+const dim = ref<UsageDim>('models')
 
 const dimOptions = computed(() => [
   { label: t('omp.todayUsageDimKinds'), value: 'kinds' },
@@ -170,32 +170,32 @@ watch(
 
 <template>
   <section class="wb-usage" :aria-label="t('omp.todayUsageTitle')">
-    <div class="wb-usage-head">
-      <strong class="wb-usage-title">{{ t('omp.todayUsageTitle') }}</strong>
-      <MySegmented :model-value="dim" :options="dimOptions" size="small" @update:model-value="onDimChange" />
-    </div>
     <div class="wb-usage-total">
+      <strong class="wb-usage-title">{{ t('omp.todayUsageTitle') }}</strong>
       <span class="wb-usage-total-value">{{ formatTokenCount(kinds.total) }}</span>
       <span class="wb-usage-total-unit">tokens</span>
       <span class="wb-usage-total-meta">{{ t('omp.todayUsageConversations', { n: kinds.messages }) }}</span>
     </div>
     <div class="wb-usage-body">
-      <svg class="wb-usage-ring" viewBox="0 0 56 56" width="56" height="56" role="img" :aria-label="ringLabel">
-        <circle class="wb-usage-ring-track" cx="28" cy="28" :r="RING_R" />
-        <circle
-          v-for="(segment, index) in segments"
-          :key="index"
-          class="wb-usage-ring-seg"
-          cx="28"
-          cy="28"
-          :r="RING_R"
-          :style="{
-            stroke: segment.color,
-            strokeDasharray: `${segment.length} ${segment.rest}`,
-            strokeDashoffset: -segment.offset,
-          }"
-        />
-      </svg>
+      <div class="wb-usage-side">
+        <svg class="wb-usage-ring" viewBox="0 0 56 56" width="56" height="56" role="img" :aria-label="ringLabel">
+          <circle class="wb-usage-ring-track" cx="28" cy="28" :r="RING_R" />
+          <circle
+            v-for="(segment, index) in segments"
+            :key="index"
+            class="wb-usage-ring-seg"
+            cx="28"
+            cy="28"
+            :r="RING_R"
+            :style="{
+              stroke: segment.color,
+              strokeDasharray: `${segment.length} ${segment.rest}`,
+              strokeDashoffset: -segment.offset,
+            }"
+          />
+        </svg>
+        <MySegmented :model-value="dim" :options="dimOptions" size="small" block @update:model-value="onDimChange" />
+      </div>
       <ul
         class="wb-usage-list"
         :class="{ 'is-two': dim === 'models' }"
@@ -247,16 +247,6 @@ watch(
   border-top: 1px solid var(--border-subtle);
 }
 
-.wb-usage-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: $space-2;
-  margin-bottom: $space-2;
-  font-size: $fs-xs;
-  color: var(--text-secondary);
-}
-
 .wb-usage-title {
   font-size: $fs-sm;
   font-weight: 600;
@@ -295,6 +285,23 @@ watch(
   display: flex;
   align-items: center;
   gap: $space-2;
+}
+
+/* 左列：环在上、「类型 | 模型」切换在下。切换控件用 block 占满列宽、内边距收到 4px，
+   76px 才放得下两个 13px 字——列宽直接决定右侧列表剩多少，别随手加宽 */
+.wb-usage-side {
+  flex: none;
+  width: 76px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+
+  /* 带上 .is-small 才压得过 myui 自己的 `.my-segmented.is-small .my-segmented__item`（同为 0,3,0 时它后加载会赢） */
+  :deep(.my-segmented.is-small .my-segmented__item) {
+    padding: 0 $space-1;
+  }
 }
 
 /* 环只当占比图形：从顶部起画，旋转 -90° */

@@ -187,17 +187,17 @@ describe('动效只挂在「真的在跑」的状态上', () => {
     expect(read('src/styles/reset.scss')).toMatch(new RegExp(`::-webkit-scrollbar \\{[^}]*width:\\s*${gutter}px`))
   })
 
-  it('状态条与输入卡右边停在滚动条左侧（滚动条不被压住、两卡仍对齐）', () => {
+  it('状态条与输入卡右边界与正文 / 任务面板同线（且不压滚动条）', () => {
     const pane = read('src/views/workbench/components/TranscriptPane.vue')
     const bar = pane.slice(pane.indexOf('.status-bar {'), pane.indexOf('.status-item {'))
-    // transcript-pane 右缘 = 滚动条槽外沿，right 直接等于槽宽
-    expect(bar).toMatch(/right:\s*var\(--scrollbar-gutter-w, 6px\);/)
+    // 包含块是 transcript-pane：正文右边界 = 右内边距 10 + 滚动条槽 6，恒为 $space-4
+    expect(bar).toMatch(/right:\s*\$space-4;/)
 
     const composer = read('src/views/workbench/components/ComposerBar.vue')
     const card = composer.slice(composer.indexOf('.composer-bar {'), composer.indexOf('/* ---------- 输入面'))
-    // 输入卡定位基准是 .session-stream 的 padding box：自身留白 + 滚动条槽
+    // 输入卡定位基准是 .session-stream 的 padding box：自身留白 + $space-4
     expect(card).toMatch(
-      /right:\s*calc\(var\(--stream-pad-right, 0px\) \+ var\(--scrollbar-gutter-w, 6px\)\);/,
+      /right:\s*calc\(var\(--stream-pad-right, 0px\) \+ \$space-4\);/,
     )
   })
 
@@ -458,11 +458,19 @@ describe('运行态可读性', () => {
     // 变量必须定义在两者的共同祖先 .session-pane 上：
     // 状态条在 .transcript-pane 内、右侧栏是它的兄弟，挂在状态条上两边都取不到。
     // （[\s\S] 而非 [^}]：SCSS 插值 #{...} 自带右花括号，会截断字符类）
-    expect(workbench).toMatch(/\.session-pane \{[\s\S]{0,300}?--status-bar-h:/)
+    expect(workbench).toMatch(/\.session-pane \{[\s\S]{0,900}?--status-bar-h:/)
     expect(workbench).toMatch(/\.session-hud-rail \{[\s\S]{0,300}?top: calc\(var\(--status-bar-h/)
     expect(workbench).not.toMatch(/\.session-hud-rail \{[\s\S]{0,300}?top: 48px;/)
     // 信息栏经顶栏名称框收起时右侧栏上移到消息区最顶上（类绑在 .session-pane 上）
     expect(workbench).toMatch(/\.session-pane\.info-collapsed \.session-hud-rail \{[\s\S]{0,120}?top: 0;/)
+
+    // 36px 常量只是首帧默认：状态条实际高度随内容变高，必须实测回写
+    // （否则任务面板/正文仍按常量避让，压住顶栏右端读数——用户 2026-11-30 报）
+    const pane = read('src/views/workbench/components/TranscriptPane.vue')
+    expect(pane).toContain("'status-bar-height': [height: number]")
+    expect(pane).toContain('statusBarObserver = new ResizeObserver(() => {\n    emitStatusBarHeight()')
+    expect(workbench).toMatch(/--status-bar-h':\s*`\$\{statusBarHeightPx\}px`/)
+    expect(workbench).toContain('@status-bar-height="statusBarHeightPx = $event"')
   })
 
   it('任务面板右边框与消息流正文右边界同一条线，不压滚动条', () => {

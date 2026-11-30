@@ -149,7 +149,7 @@ defineOptions({ name: 'WorkbenchHome' })
 
 const route = useRoute()
 const router = useRouter()
-const { t } = useLocale()
+const { t, locale } = useLocale()
 /** 注入文本里「记忆」这个词的形态：按界面语言给，存储层不引 i18n */
 const memoryLabel = computed(() => t('omp.sessionMemoryInjectLabel'))
 /** 注入文本里「护栏」这个词的形态 */
@@ -198,6 +198,12 @@ const projectBarEl = ref<HTMLElement | null>(null)
  * 此时回落令牌值，避免 padding-bottom 归零导致消息被压。
  */
 const composerHeightPx = computed(() => Number(composerRef.value?.height) || 0)
+
+/** 状态条实测高度（px），供 .session-pane 回写 --status-bar-h。
+ *  36 只是首帧默认（SCSS 里的同值常量）：状态条内容高于 20px 行高时实际
+ *  高度更大，任务面板与消息流按常量避让就会被压住（用户 2026-11-30 报）。
+ *  来源是 TranscriptPane 的 ResizeObserver，见 @status-bar-height。 */
+const statusBarHeightPx = ref(36)
 
 interface OpenTask {
   taskId: string
@@ -1676,8 +1682,10 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
       expertAgents: projectsStore.projectExpertAgentsOf(worktreeOwnerOf(options.workspace) || options.workspace),
       mcpAllowed: resolveSessionMcpAllowed(options.resumeId ?? '', mcpDefaultSet.defaultSetFor(options.workspace)),
       appendSystemPrompt: injectText,
-      // 护栏允许列表：非空时 Rust 把护栏扩展挂进这个进程，越界写入会被真拦下
+      // 护栏允许列表：非空时 Rust 把护栏扩展挂进这个进程，越界写入会被真拦下。
+      // 文案语言随界面语言走（扩展只输出一种语言的弹窗/拦截原因）。
       guardPaths: guardSpawnArg(options.taskId, options.workspace),
+      guardLocale: locale.value,
       // 引擎级审批档位：与上面按当前对话模式求的是同一个值（Rust 端写 overlay 并下发 --config）
       approvalMode: spawnApprovalMode,
       // 不传 proxy：Rust 侧按自己的网络代理配置解析（HTTP/HTTPS 透传、SOCKS5 经本地桥）
@@ -3514,7 +3522,11 @@ onBeforeUnmount(() => {
 
     <!-- 会话态：头部已并入消息流状态条（会话名称交互 + 详情面板），不再单独占一行 -->
     <template v-if="activeTask && activeSession">
-      <div class="session-pane" :class="{ 'info-collapsed': !infoBarExpanded }">
+      <div
+        class="session-pane"
+        :class="{ 'info-collapsed': !infoBarExpanded }"
+        :style="{ '--status-bar-h': `${statusBarHeightPx}px` }"
+      >
         <!-- 主区：消息流列 + 分隔条 + 右侧详情窗口横向并排（grid，按设置里的占比分宽）。
              侧问不在这层——它是居中对话框（见下方 btw-dialog），
              因此 hud-rail 的 absolute right 只需避开右侧窗口。 -->
@@ -3541,6 +3553,7 @@ onBeforeUnmount(() => {
             @toggle-btw="openBtwTab(!sessionUi.btwOpen)"
             @open-file="openGitAtFile"
             @toggle-session-mcp="onToggleSessionMcp"
+            @status-bar-height="statusBarHeightPx = $event"
           />
             <!-- 任务面板概览仍在右上角浮着（原位不动）：只收计数与清单，详情进右侧窗口 -->
             <div class="session-hud-rail">
@@ -4169,7 +4182,10 @@ onBeforeUnmount(() => {
      与下方 .session-hud-rail）。定在这里是因为这两者一个在 .transcript-pane 内、
      一个是它的兄弟，变量必须挂在共同祖先上才都能取到。
      36px = $space-2 上下内边距 + 20px 行高；与输入框静置底高
-     （tokens.scss 的 --composer-min-height）同值，用户拍板的统一高度。 */
+     （tokens.scss 的 --composer-min-height）同值，用户拍板的统一高度。
+     只是**首帧默认**：运行期由 TranscriptPane 实测状态条高度后经
+     @status-bar-height 回写成本元素的内联样式（内容更高时任务面板/正文
+     的避让跟着长，否则面板会压住顶栏右端读数）。 */
   --status-bar-h: #{$space-2 * 2 + 20px};
 
   position: relative;

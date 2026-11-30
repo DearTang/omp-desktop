@@ -314,7 +314,7 @@ omp 配置 / 子智能体 / MCP / 技能 / 命令 / 钩子 / 工具 / 插件 / �
 |----|------|------|
 | 数据 | `src/services/omp/session-memories.ts` | `PathGuardrail {name, allow[]}` 按项目存 localStorage，按会话勾选挂载 |
 | 装配 | `src/views/workbench/components/guard-injection.ts` | 合并允许列表 → 系统提示词 + spawn 入参；**无自定义护栏时合成默认围栏 `['**', ...附加目录]`** |
-| 落盘 | `src-tauri/src/path_guard.rs` | `include_str!` 内嵌扩展脚本写到 app_data，spawn 时 `--extension=` + env `OMP_DESKTOP_GUARD_PATHS` |
+| 落盘 | `src-tauri/src/path_guard.rs` | `include_str!` 内嵌扩展脚本写到 app_data，spawn 时 `--extension=` + env `OMP_DESKTOP_GUARD_PATHS` / `OMP_DESKTOP_GUARD_LOCALE` |
 | 真拦 | `src-tauri/src/ompdesktop_path_guard.js` | omp 进程内 `pi.on('tool_call')` 拦 `write`/`edit`/`ast_edit` |
 
 默认围栏（2026-11-30 起）的语义与坑：
@@ -329,12 +329,16 @@ omp 配置 / 子智能体 / MCP / 技能 / 命令 / 钩子 / 工具 / 插件 / �
 - 覆盖范围：`write` / `edit`（含 apply_patch 补丁正文里的目标）/ `ast_edit`。
   **bash 拦不住**（入参只有一条命令串），`learn` / `manage_skill` 也不在覆盖内。
   抽不出目标路径时 fail-closed 拦下。
-- 放行语义 = **仅此一次**：弹窗答「是」或在对话里说「允许修改 <path>」都只
-  放行那一次，不按目录记住、不跨调用记忆。按目录记住会让围栏对会话失效。
-- 弹窗走 omp 扩展的 `ctx.ui.confirm`（`--mode rpc-ui` 才有）；老 omp 的 rpc
-  模式与 headless 下 UI 是空实现，代码按 `typeof ctx.ui?.confirm === 'function'`
-  探测后回落「模型转述 + 用户打字放行」。
-- 纯逻辑在 `tests/omp-path-guard.test.ts`（45 例），装配层在
+- 放行语义 = **一次拦截换一个范围**，由用户在弹窗里选：仅本次（会话内不记）、
+  本会话此文件（同一路径不再问）、本会话所有项目外文件（cwd 外路径不再问，
+  自定义护栏限定的项目内路径仍按允许列表拦）、拒绝。打字放行「允许修改 <path>」
+  仍只放行一次，作为没有弹窗时的兜底。
+- 弹窗走 omp 扩展的 `ctx.ui.select`（`--mode rpc-ui` 才有），选项带范围说明；
+  老宿主只有 `ctx.ui.confirm` 时降级为「是 = 仅本次」；两者都没有（headless /
+  老 rpc 模式）时回落「模型转述 + 用户打字放行」。弹窗文案与拦给模型的话都按
+  宿主界面语言**单语**输出（`OMP_DESKTOP_GUARD_LOCALE`，缺省中文），不并排
+  中英文。
+- 纯逻辑在 `tests/omp-path-guard.test.ts`（50 例），装配层在
   `tests/omp-session-memories.test.ts`；护栏被改坏时这两个文件先红。
 
 ---

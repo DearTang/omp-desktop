@@ -124,9 +124,9 @@ describe('今日用量 · 展示', () => {
     wrapper.unmount()
   })
 
-  it('模型行只显示最后一个斜杠之后的短名，副行是「用量 · 供应商展示名」', async () => {
+  it('默认展示模型档：模型行只显示最后一个斜杠之后的短名，副行是「用量 · 供应商展示名」', async () => {
+    // 不点切换：默认就是模型档
     const wrapper = await mountWidget()
-    await wrapper.get('.wb-usage-head button:last-child').trigger('click')
 
     const row = wrapper.get('.wb-usage-row').text()
     expect(row).toContain('glm-5.4')
@@ -134,6 +134,13 @@ describe('今日用量 · 展示', () => {
     // 副行两个 span 靠 CSS 间距分开，.text() 不带空格，分别断言
     expect(wrapper.get('.wb-usage-sub-value').text()).toBe('120K')
     expect(wrapper.get('.wb-usage-sub-provider').text()).toBe(`· ${providerDisplayName('zhipu-coding-plan')}`)
+    wrapper.unmount()
+  })
+
+  it('点「类型」切回四类构成', async () => {
+    const wrapper = await mountWidget()
+    await wrapper.get('.wb-usage-side button:first-child').trigger('click')
+    expect(wrapper.findAll('.wb-usage-name').map((node) => node.text())).toEqual(['输入', '输出', '缓存读', '缓存写'])
     wrapper.unmount()
   })
 
