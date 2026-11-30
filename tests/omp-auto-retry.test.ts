@@ -16,8 +16,23 @@ const { repairMock } = vi.hoisted(() => ({ repairMock: vi.fn(async () => ({ repa
 
 vi.mock('@/services/omp/max-tokens-repair', () => ({ repairMaxTokens: repairMock }))
 
+const { probeMock } = vi.hoisted(() => ({
+  probeMock: vi.fn(
+    async (): Promise<{
+      ok: boolean
+      kind: 'ok' | 'auth' | 'rate-limit' | 'transient' | 'unsupported'
+      status: number | null
+      latencyMs: number
+      message: string
+    }> => ({ ok: false, kind: 'transient', status: null, latencyMs: 0, message: '' }),
+  ),
+}))
+
+vi.mock('@/api/omp/commands', () => ({ probeModelHealth: probeMock }))
+
 import { toast } from '@/components/MyUI'
 import { createTranscriptState, extractErrorStatus } from '@/services/omp/transcript'
+import { isNetworkFailure } from '@/services/omp/error-explain'
 import {
   attachAutoRetry,
   cancelAutoRetry,
@@ -28,11 +43,12 @@ import {
   matchBlockRule,
   normalizeBlockRules,
   normalizeErrorCodes,
-  rankFallbackCandidates,
   resetAutoRetryForTest,
   shouldRetryCode,
+  syncModelView,
   validateBlockRule,
 } from '@/services/omp/auto-retry'
+import { rankFallbackCandidates } from '@/services/omp/fallback-chain'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import type { OmpSession } from '@/services/omp/rpc-client'
 
@@ -43,6 +59,8 @@ interface FakeSession extends OmpSession {
   setModel: Mock<(selector: string) => Promise<void>>
   setThinkingLevel: Mock<(...args: unknown[]) => Promise<void>>
   refreshState: Mock<(...args: unknown[]) => Promise<void>>
+  abort: Mock<() => Promise<void>>
+  abortRetry: Mock<() => Promise<void>>
 }
 
 function fakeSession(tabId = 'tab-1'): FakeSession {
@@ -57,6 +75,12 @@ function fakeSession(tabId = 'tab-1'): FakeSession {
     setModel: vi.fn<(selector: string) => Promise<void>>(async () => undefined),
     setThinkingLevel: vi.fn<(...args: unknown[]) => Promise<void>>(async () => undefined),
     refreshState: vi.fn<(...args: unknown[]) => Promise<void>>(async () => undefined),
+    abort: vi.fn<() => Promise<void>>(async () => {
+      state.status.streaming = false
+    }),
+    abortRetry: vi.fn<() => Promise<void>>(async () => {
+      state.status.retrying = false
+    }),
   } as unknown as FakeSession
 }
 
@@ -100,6 +124,25 @@ describe('错误码提取', () => {
     expect(extractErrorStatus({})).toBe(0)
     // 文本里的年份/端口不该被当成错误码
     expect(extractErrorStatus({ errorMessage: 'Invalid JSON at position 2026' })).toBe(0)
+  })
+})
+
+describe('网络失败识别（自动降级的触发条件）', () => {
+  it('命中传输层措辞', () => {
+    expect(isNetworkFailure("Couldn't connect to 127.0.0.1:3425 (connection refused)")).toBe(true)
+    expect(isNetworkFailure('connect ECONNREFUSED 127.0.0.1:3425')).toBe(true)
+    expect(isNetworkFailure('request failed: getaddrinfo ENOTFOUND api.example.com')).toBe(true)
+    expect(isNetworkFailure('socket hang up')).toBe(true)
+    expect(isNetworkFailure('network request failed')).toBe(true)
+  })
+
+  it('不把普通错误与空报文当网络失败', () => {
+    expect(isNetworkFailure('')).toBe(false)
+    expect(isNetworkFailure('Invalid API key')).toBe(false)
+    expect(isNetworkFailure('context length exceeded')).toBe(false)
+    expect(isNetworkFailure('something odd happened')).toBe(false)
+    // 裸 timeout 可能是上游慢响应，不算传输层故障
+    expect(isNetworkFailure('upstream took too long, timeout')).toBe(false)
   })
 })
 
@@ -722,6 +765,12 @@ describe('自动降级到偏好模型', () => {
     vi.clearAllMocks()
     resetAutoRetryForTest()
     vi.useFakeTimers()
+    // 持久化插件会把上一个用例写的字段带回新 store（localStorage），降级相关字段必须显式复位
+    const settings = useOmpSettingsStore()
+    settings.modelFallbackMode = 'preference'
+    settings.customFallbackChain = []
+    settings.autoRetryRecoverOriginal = true
+    settings.disabledProviders = []
   })
 
   afterEach(() => {
@@ -847,5 +896,284 @@ describe('自动降级到偏好模型', () => {
     // 一次都没切过模型时不得写「降级到最后一个模型」（修前 triedModels 只含起点，
     // 仍会误报「已尝试 1 个模型」，与上面的「已达上限」互相矛盾）
     expect(session.state.messages.some((message) => message.text.includes('最后一个模型'))).toBe(false)
+  })
+
+  it('无 HTTP 码的网络连接失败直接降级（开关开启）', async () => {
+    const settings = useOmpSettingsStore()
+    settings.autoRetryEnabled = true
+    settings.autoRetryModelFallback = true
+    settings.retryErrorCodes = [429]
+    settings.modelChoiceStats = {
+      'p/a': { count: 5, lastAt: 1 },
+      'p/b': { count: 1, lastAt: 1 },
+    }
+    const session = fallbackSession('p/a', ['a', 'b'])
+    attachAutoRetry(session)
+    session.retryTurn.mockResolvedValue(false)
+
+    failTurn(
+      session,
+      0,
+      1000,
+      "Couldn't connect to 127.0.0.1:3425 (connection refused). Check that the server is running and reachable.",
+    )
+    handleTurnEnd(session, true)
+    await vi.advanceTimersByTimeAsync(60)
+
+    expect(session.setModel).toHaveBeenCalledWith('p/b')
+  })
+
+  it('网络失败但降级开关关闭：不切模型也不排重试', async () => {
+    const settings = useOmpSettingsStore()
+    settings.autoRetryEnabled = true
+    settings.autoRetryModelFallback = false
+    settings.retryErrorCodes = [429]
+    settings.modelChoiceStats = {
+      'p/a': { count: 5, lastAt: 1 },
+      'p/b': { count: 1, lastAt: 1 },
+    }
+    const session = fallbackSession('p/a', ['a', 'b'])
+
+    failTurn(session, 0, 1000, 'connect ECONNREFUSED 127.0.0.1:3425')
+    handleTurnEnd(session, true)
+    await vi.advanceTimersByTimeAsync(60)
+
+    expect(session.setModel).not.toHaveBeenCalled()
+    expect(session.retryTurn).not.toHaveBeenCalled()
+  })
+
+  it('无码但非网络错误不降级', async () => {
+    const settings = useOmpSettingsStore()
+    settings.autoRetryEnabled = true
+    settings.autoRetryModelFallback = true
+    settings.retryErrorCodes = [429]
+    settings.modelChoiceStats = {
+      'p/a': { count: 5, lastAt: 1 },
+      'p/b': { count: 1, lastAt: 1 },
+    }
+    const session = fallbackSession('p/a', ['a', 'b'])
+
+    failTurn(session, 0, 1000, 'something odd happened')
+    handleTurnEnd(session, true)
+    await vi.advanceTimersByTimeAsync(60)
+
+    expect(session.setModel).not.toHaveBeenCalled()
+  })
+
+  it('自定义模式按用户配置的链顺序降级，忽略常用偏好', async () => {
+    const settings = useOmpSettingsStore()
+    settings.autoRetryEnabled = true
+    settings.autoRetryModelFallback = true
+    settings.modelFallbackMode = 'custom'
+    settings.customFallbackChain = [
+      { selector: 'p/b', windows: [] },
+      { selector: 'p/c', windows: [] },
+    ]
+    settings.retryErrorCodes = [429]
+    settings.retryMaxAttempts = 1
+    settings.retryIntervalSeconds = 1
+    // 偏好里 c 排第一：自定义模式不应采用它
+    settings.modelChoiceStats = { 'p/c': { count: 99, lastAt: 2 } }
+    const session = fallbackSession('p/a', ['a', 'b', 'c'])
+    attachAutoRetry(session)
+
+    await exhaustBudget(session, 1000)
+    // 降级后的续跑不再起回合：避免进入 10 秒「等回合开始」轮询
+    session.retryTurn.mockResolvedValue(false)
+
+    expect(session.setModel).toHaveBeenCalledWith('p/b')
+  })
+
+  it('自定义链为空时不降级并提示', async () => {
+    const settings = useOmpSettingsStore()
+    settings.autoRetryEnabled = true
+    settings.autoRetryModelFallback = true
+    settings.modelFallbackMode = 'custom'
+    settings.customFallbackChain = []
+    settings.retryErrorCodes = [429]
+    settings.retryMaxAttempts = 1
+    settings.retryIntervalSeconds = 1
+    const session = fallbackSession('p/a', ['a', 'b'])
+
+    await exhaustBudget(session, 1000)
+
+    expect(session.setModel).not.toHaveBeenCalled()
+    expect(session.state.messages.some((message) => message.text.includes('没有可用的降级模型'))).toBe(true)
+  })
+
+  it('降级后探测原模型恢复，自动切回', async () => {
+    const settings = useOmpSettingsStore()
+    settings.autoRetryEnabled = true
+    settings.autoRetryModelFallback = true
+    settings.autoRetryRecoverOriginal = true
+    settings.retryErrorCodes = [429]
+    settings.retryMaxAttempts = 1
+    settings.retryIntervalSeconds = 1
+    settings.modelChoiceStats = {
+      'p/a': { count: 9, lastAt: 1 },
+      'p/b': { count: 5, lastAt: 1 },
+    }
+    const session = fallbackSession('p/a', ['a', 'b'])
+    attachAutoRetry(session)
+
+    await exhaustBudget(session, 1000)
+    // 降级后的续跑不再起回合：避免进入 10 秒「等回合开始」轮询
+    session.retryTurn.mockResolvedValue(false)
+    expect(session.setModel).toHaveBeenLastCalledWith('p/b')
+
+    probeMock.mockResolvedValue({ ok: true, kind: 'ok', status: 200, latencyMs: 12, message: 'HTTP 200' })
+    await vi.advanceTimersByTimeAsync(180_000)
+    await vi.advanceTimersByTimeAsync(100)
+
+    expect(session.setModel).toHaveBeenLastCalledWith('p/a')
+    expect(session.state.messages.some((message) => message.text.includes('已恢复'))).toBe(true)
+  })
+
+  it('探测仍限流时继续退避，不切回', async () => {
+    const settings = useOmpSettingsStore()
+    settings.autoRetryEnabled = true
+    settings.autoRetryModelFallback = true
+    settings.autoRetryRecoverOriginal = true
+    settings.retryErrorCodes = [429]
+    settings.retryMaxAttempts = 1
+    settings.retryIntervalSeconds = 1
+    settings.modelChoiceStats = {
+      'p/a': { count: 9, lastAt: 1 },
+      'p/b': { count: 5, lastAt: 1 },
+    }
+    const session = fallbackSession('p/a', ['a', 'b'])
+    attachAutoRetry(session)
+    probeMock.mockResolvedValue({ ok: false, kind: 'rate-limit', status: 429, latencyMs: 8, message: 'HTTP 429' })
+
+    await exhaustBudget(session, 1000)
+    // 降级后的续跑不再起回合：避免进入 10 秒「等回合开始」轮询
+    session.retryTurn.mockResolvedValue(false)
+    await vi.advanceTimersByTimeAsync(180_000)
+    expect(probeMock).toHaveBeenCalledTimes(1)
+    expect(session.setModel).toHaveBeenCalledTimes(1)
+
+    // 固定 3 分钟后再探一次
+    await vi.advanceTimersByTimeAsync(180_000)
+    expect(probeMock).toHaveBeenCalledTimes(2)
+    expect(session.setModel).toHaveBeenCalledTimes(1)
+  })
+
+  it('探测凭据失败后停止，不再重试', async () => {
+    const settings = useOmpSettingsStore()
+    settings.autoRetryEnabled = true
+    settings.autoRetryModelFallback = true
+    settings.autoRetryRecoverOriginal = true
+    settings.retryErrorCodes = [429]
+    settings.retryMaxAttempts = 1
+    settings.retryIntervalSeconds = 1
+    settings.modelChoiceStats = {
+      'p/a': { count: 9, lastAt: 1 },
+      'p/b': { count: 5, lastAt: 1 },
+    }
+    const session = fallbackSession('p/a', ['a', 'b'])
+    attachAutoRetry(session)
+    probeMock.mockResolvedValue({ ok: false, kind: 'auth', status: 401, latencyMs: 5, message: 'HTTP 401' })
+
+    await exhaustBudget(session, 1000)
+    // 降级后的续跑不再起回合：避免进入 10 秒「等回合开始」轮询
+    session.retryTurn.mockResolvedValue(false)
+    await vi.advanceTimersByTimeAsync(180_000)
+    expect(session.state.messages.some((message) => message.text.includes('停止探测'))).toBe(true)
+
+    await vi.advanceTimersByTimeAsync(1_800_000)
+    expect(probeMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('探测恢复时正在跑 B 的回合：主动中断、切回并续跑', async () => {
+    const settings = useOmpSettingsStore()
+    settings.autoRetryEnabled = true
+    settings.autoRetryModelFallback = true
+    settings.autoRetryRecoverOriginal = true
+    settings.retryErrorCodes = [429]
+    settings.retryMaxAttempts = 1
+    settings.retryIntervalSeconds = 1
+    settings.modelChoiceStats = {
+      'p/a': { count: 9, lastAt: 1 },
+      'p/b': { count: 5, lastAt: 1 },
+    }
+    const session = fallbackSession('p/a', ['a', 'b'])
+    attachAutoRetry(session)
+
+    await exhaustBudget(session, 1000)
+    session.retryTurn.mockResolvedValue(false)
+    probeMock.mockResolvedValue({ ok: true, kind: 'ok', status: 200, latencyMs: 12, message: 'HTTP 200' })
+    // 探测到点时 B 正在跑一个回合
+    session.state.status.streaming = true
+
+    await vi.advanceTimersByTimeAsync(180_000)
+    await vi.advanceTimersByTimeAsync(500)
+
+    expect(session.abort).toHaveBeenCalledTimes(1)
+    expect(session.setModel).toHaveBeenLastCalledWith('p/a')
+    expect(session.state.messages.some((message) => message.text.includes('中断'))).toBe(true)
+  })
+
+  it('恢复开关关闭时不探测', async () => {
+    const settings = useOmpSettingsStore()
+    settings.autoRetryEnabled = true
+    settings.autoRetryModelFallback = true
+    settings.autoRetryRecoverOriginal = false
+    settings.retryErrorCodes = [429]
+    settings.retryMaxAttempts = 1
+    settings.retryIntervalSeconds = 1
+    settings.modelChoiceStats = {
+      'p/a': { count: 9, lastAt: 1 },
+      'p/b': { count: 5, lastAt: 1 },
+    }
+    const session = fallbackSession('p/a', ['a', 'b'])
+    attachAutoRetry(session)
+
+    await exhaustBudget(session, 1000)
+    // 降级后的续跑不再起回合：避免进入 10 秒「等回合开始」轮询
+    session.retryTurn.mockResolvedValue(false)
+    await vi.advanceTimersByTimeAsync(400_000)
+
+    expect(probeMock).not.toHaveBeenCalled()
+  })
+})
+
+describe('切模型后的界面状态同步', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    resetAutoRetryForTest()
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    resetAutoRetryForTest()
+    vi.useRealTimers()
+  })
+
+  it('状态晚到时轮询刷新，直到与目标模型一致', async () => {
+    const session = fakeSession()
+    session.state.status.model = 'p/a'
+    let calls = 0
+    session.refreshState.mockImplementation(async () => {
+      calls += 1
+      if (calls >= 3) session.state.status.model = 'p/b'
+    })
+
+    const pending = syncModelView(session, 'p/b')
+    await vi.advanceTimersByTimeAsync(2_000)
+
+    expect(await pending).toBe(true)
+    expect(session.refreshState).toHaveBeenCalledTimes(3)
+  })
+
+  it('始终不同步时返回 false 并提示', async () => {
+    const session = fakeSession()
+    session.state.status.model = 'p/a'
+
+    const pending = syncModelView(session, 'p/b')
+    await vi.advanceTimersByTimeAsync(5_000)
+
+    expect(await pending).toBe(false)
+    expect(toast).toHaveBeenCalled()
   })
 })

@@ -57,6 +57,11 @@ describe('设置项落位 · 外观分区', () => {
     expect(appearance).toContain('settings.desktopPetEnabled')
   })
 
+  it('侧栏「今日用量」开关在外观分区，绑的是与页脚开关同一个状态', () => {
+    expect(blockOf('appearance')).toContain('settings.usageWidgetOpen')
+    expect(blockOf('basic')).not.toContain('settings.usageWidgetOpen')
+  })
+
   it('基础分区不再有这三项（同一功能只有一处入口）', () => {
     const basic = blockOf('basic')
     expect(basic).not.toContain('settings.sessionInfoBarExpanded')

@@ -30,6 +30,11 @@ function setBackgroundMode(value: 'glow' | 'grid' | 'image' | 'none') {
   globalStore.setGlobalState('backgroundMode', value)
 }
 
+/** 抽屉只有两态开关：拨动即退出跟随系统，显式落到亮 / 暗 */
+function setDark(value: string | number | boolean) {
+  globalStore.setThemeMode(value ? 'dark' : 'light')
+}
+
 function applyBackgroundUrl() {
   const value = backgroundUrlDraft.value.trim()
   if (value && !/^https?:\/\//i.test(value) && !/^data:image\//i.test(value)) {
@@ -44,6 +49,7 @@ function applyBackgroundUrl() {
 function resetAll() {
   globalStore.$patch({
     isDark: true,
+    followSystemTheme: false,
     isCollapse: false,
     accordion: true,
     breadcrumb: true,
@@ -89,7 +95,7 @@ function resetAll() {
       <h4 class="settings-title">{{ t('settings.groupTheme') }}</h4>
       <div class="settings-item">
         <span>{{ t('settings.labelDark') }}</span>
-        <el-switch v-model="isDark" :aria-label="t('settings.labelDark')" @change="globalStore.setGlobalState('isDark', isDark)" />
+        <el-switch :model-value="isDark" :aria-label="t('settings.labelDark')" @change="setDark" />
       </div>
       <div class="settings-item">
         <span>{{ t('settings.labelMarketColor') }}</span>

@@ -80,6 +80,7 @@ import { useOmpPromptsStore } from '@/stores/modules/omp-prompts'
 import { appUpdateAvailable, appUpdateTag } from '@/services/omp/app-update-flag'
 import { remoteEnabled } from '@/services/omp/remote-flag'
 import ProjectTypeBadge from '@/views/workbench/components/ProjectTypeBadge.vue'
+import TodayUsageWidget from '@/views/workbench/components/TodayUsageWidget.vue'
 import ExpertTeamPicker from '@/views/workbench/components/ExpertTeamPicker.vue'
 import RecycleBinDialog from '@/views/workbench/components/RecycleBinDialog.vue'
 import SidebarSessionRow from './components/SidebarSessionRow.vue'
@@ -133,6 +134,8 @@ const shortcutRows = computed(() => [
  * `canInvokeCommands()` 只覆盖前两者，浏览器预览的 mock 由 DEV 常量单独判。
  */
 const canRefreshSessions = computed(() => canInvokeCommands() || import.meta.env.DEV)
+/** 侧栏「今日用量」模块与页脚开关的去处：与 canRefreshSessions 同口径（桌面真命令 / 远程命令桥 / 预览 mock） */
+const canShowUsageWidget = computed(() => canInvokeCommands() || import.meta.env.DEV)
 // 测试包带 -test 后缀（__APP_FLAVOR__）：两个应用界面相同，光靠 v1.30.0 分不出谁是谁
 const appVersion = __APP_FLAVOR__ ? `${__APP_VERSION__}-${__APP_FLAVOR__}` : __APP_VERSION__
 const showAutomations = false // ZCode 的自动化入口按需求不做
@@ -1811,7 +1814,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
             type="button"
             class="wb-tool-btn"
             :aria-label="globalStore.isDark ? t('nav.switchDark') : t('nav.switchLight')"
-            @click="globalStore.isDark = !globalStore.isDark"
+            @click="globalStore.toggleTheme()"
           >
             <MyIcon :name="globalStore.isDark ? 'Sunny' : 'Moon'" />
           </button>
@@ -2508,6 +2511,9 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
 
     </div>
 
+    <!-- 今日用量（类型 / 模型）：页脚开关控制展开；收起即卸载、停止轮询 -->
+    <TodayUsageWidget v-if="canShowUsageWidget && settings.usageWidgetOpen" />
+
     <!--
       页脚：版本号点击开「关于」/ 右侧信封开反馈。
       产品名已撤下，图形标识挪到本组件顶排最左端。
@@ -2577,6 +2583,23 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
         </button>
       </MyTooltip>
       <span class="wb-footer-flex" />
+      <!-- 今日用量：展开 / 隐藏侧栏底部的用量模块（状态持久化）。展开时常驻强调色 + aria-pressed -->
+      <MyTooltip
+        v-if="canShowUsageWidget"
+        :content="settings.usageWidgetOpen ? t('omp.todayUsageHide') : t('omp.todayUsageShow')"
+        placement="top"
+      >
+        <button
+          type="button"
+          class="wb-feedback"
+          :class="{ 'is-on': settings.usageWidgetOpen }"
+          :aria-pressed="settings.usageWidgetOpen"
+          :aria-label="settings.usageWidgetOpen ? t('omp.todayUsageHide') : t('omp.todayUsageShow')"
+          @click="settings.usageWidgetOpen = !settings.usageWidgetOpen"
+        >
+          <MyIcon name="Histogram" />
+        </button>
+      </MyTooltip>
       <!--
         远程访问入口：默认灰色（未启用），启用后转绿。
         着色只读 remoteEnabled 这一个布尔，由 remote-index 的轮询快照写入，
@@ -2955,6 +2978,22 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
   }
 }
 
+/*
+ * 页脚多了一枚「今日用量」开关后，默认 260px 宽度下读数带着两个图标放不下
+ * （「2.3 GB」折成两行）。读数是只读的低优先级信息：这一档收起图标只留数字
+ * （「4% 2.3GB」仍可读，悬停明细照旧），侧栏拖宽到 300px 以上图标回来。
+ * 必须排在下面 ≤258px 那条之前：同特异性，更窄的「整体收起」要后写才赢。
+ */
+@container sidebar (max-width: 300px) {
+  .wb-perf {
+    padding: 0;
+
+    :deep(.my-icon) {
+      display: none;
+    }
+  }
+}
+
 @container sidebar (max-width: 258px) {
   .wb-perf {
     display: none;
@@ -3011,6 +3050,12 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
     outline: 2px solid var(--accent);
     outline-offset: 1px;
   }
+}
+
+/* 今日用量开关：模块展开时常驻强调色（aria-pressed=true）。不用 .on 的绿——那是远程通道「开着」的语义 */
+.wb-feedback.is-on,
+.wb-feedback.is-on:hover {
+  color: var(--accent);
 }
 
 /* 顶部工具：回收站 / 设置（原底部 footer 上移至此） */

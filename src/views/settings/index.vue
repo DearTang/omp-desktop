@@ -53,9 +53,11 @@ import {
   FONT_SIZE_MIN_PX,
   FONT_SIZE_STEP_PX,
   fontScaleToPx,
+  normalizeThemeMode,
   percentToSolidity,
   pxToFontScale,
   solidityToPercent,
+  type ThemeMode,
 } from '@/utils/appearance'
 import { ensureModelCatalogFresh } from '@/services/omp/model-catalog'
 import { requestUsageRefresh } from '@/services/omp/usage-refresh'
@@ -615,6 +617,21 @@ const accentPresets = [
   { hue: 25, key: 'settings.accentRed' },
   { hue: 330, key: 'settings.accentPink' },
 ]
+
+/** 主题模式三态：跟随系统时 isDark 由 App.vue 按系统偏好同步，这里只负责显示归属 */
+const themeMode = computed<ThemeMode>(() =>
+  globalStore.followSystemTheme ? 'system' : globalStore.isDark ? 'dark' : 'light',
+)
+
+const themeModeOptions = computed(() => [
+  { label: t('settings.themeModeLight'), value: 'light' },
+  { label: t('settings.themeModeDark'), value: 'dark' },
+  { label: t('settings.themeModeSystem'), value: 'system' },
+])
+
+function onThemeModeChange(value: string | number | boolean): void {
+  globalStore.setThemeMode(normalizeThemeMode(value))
+}
 
 /**
  * 正文字体风格选项：**只列当前明暗的内置 31 套** + 用户自定义的若干套，
@@ -1290,9 +1307,14 @@ function backToWorkbench() {
         <section class="settings-block">
           <h2 class="block-title">{{ t('omp.settingsAppearance') }}</h2>
           <div class="field-row">
-            <span class="field-label">{{ t('settings.labelDark') }}</span>
+            <span class="field-label">{{ t('settings.labelThemeMode') }}</span>
             <div class="field-control">
-              <MyToggle v-model="globalStore.isDark" :aria-label="t('settings.labelDark')" />
+              <MySegmented
+                :model-value="themeMode"
+                :options="themeModeOptions"
+                :aria-label="t('settings.labelThemeMode')"
+                @update:model-value="onThemeModeChange"
+              />
             </div>
           </div>
           <div class="field-row">
@@ -1448,6 +1470,15 @@ function backToWorkbench() {
             </div>
           </div>
           <p class="block-hint">{{ t('omp.sessionInfoBarHint') }}</p>
+          <!-- 侧栏「今日用量」：与页脚手机图标左侧的开关是同一个状态（两处联动）。
+               关闭即卸载模块、不再查询用量统计 -->
+          <div class="field-row">
+            <span class="field-label">{{ t('omp.todayUsageTitle') }}</span>
+            <div class="field-control">
+              <MyToggle v-model="settings.usageWidgetOpen" :aria-label="t('omp.todayUsageTitle')" />
+            </div>
+          </div>
+          <p class="block-hint">{{ t('omp.todayUsageSettingHint') }}</p>
         </section>
 
         <!-- 桌面背景：模式 / 图片 / 强度，独立分区（毛玻璃的能量来源） -->

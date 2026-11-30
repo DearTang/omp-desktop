@@ -78,3 +78,18 @@ export function pxToFontScale(px: number): number {
 export function fontScaleToPx(scale: number): number {
   return Math.round(clampFontScale(scale) * FONT_SIZE_BASE_PX)
 }
+
+/* ---------- 主题模式（浅色 / 深色 / 跟随系统） ---------- */
+
+/** 主题三态：'system' 跟随操作系统 prefers-color-scheme */
+export type ThemeMode = 'light' | 'dark' | 'system'
+
+/** 系统是否偏好深色；无 matchMedia 的运行环境按浅色兜底 */
+export function systemPrefersDark(): boolean {
+  return typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: dark)').matches
+}
+
+/** 控件与持久化都是不可信输入：只认三个合法档位，其余回落深色 */
+export function normalizeThemeMode(value: unknown): ThemeMode {
+  return value === 'light' || value === 'system' ? value : 'dark'
+}

@@ -11,8 +11,10 @@
  * **归属分两条线**（此前只有一条全局线，导致「在 A 会话选的人格到处显示」）：
  * - **按会话**（`personaBySession`）：每个会话各记各的人格。选在会话 A，
  *   B 不受影响；A 的人格也不会串到新建任务页。恢复历史会话时沿用当初那一条。
- * - **全局默认**（`activeId`）：新建任务页的 chip 与人格库面板的「设为当前」写它，
- *   定时任务与工作流也用它（无人值守场景没有会话上下文可挂）。
+ * - **新建任务页预选**（`draftId`）：chip 选的那一条，只对下一次启动的会话生效，
+ *   消费后清空——每次新建会话都回到「无人格」重新选。
+ * - **全局默认**（`activeId`）：人格库面板的「设为当前」写它，定时任务与工作流
+ *   也用它（无人值守场景没有会话上下文可挂），不参与手动新建会话。
  *
  * 生效范围与上下文文件一致：**只对新会话生效**。omp 的 system prompt 进程内不可变，
  * RPC 也没有改它的方法，会话内改人格要重开该会话才生效（`session-memories.ts`
@@ -58,8 +60,14 @@ interface PersistedShape {
 /** 人格列表（响应式，面板列表与切换条直接读） */
 const personas = ref<Persona[]>([])
 
-/** 全局默认人格 id（'' = 无人格） */
+/** 全局默认人格 id（'' = 无人格）：定时任务与工作流（无人值守）用 */
 const activeId = ref('')
+
+/**
+ * 新建任务页的预选人格 id（'' = 无人格）：不落盘，被下一次会话启动消费后清空。
+ * 每次新建会话都要重新选——不接受「上一次选的人格自动带过来」。
+ */
+const draftId = ref('')
 
 /** 会话 id → 人格 id（响应式：会话内改人格立即反映到 chip） */
 const personaBySession = ref<Record<string, string>>({})
@@ -227,19 +235,24 @@ function setLegacySessionPersonaName(sessionId: string, name: string): void {
 }
 
 /**
- * 建会话时解析该会话的人格：**本会话的记录优先，没有才用全局默认**，
- * 并把结果**冻结进记录**（此后全局默认再改也不动这个会话）。
+ * 建会话时解析该会话的人格：**本会话的记录优先**（启动失败的重试靠它）。
  *
- * 冻结的理由：会话记录的就是「这个会话实际在跑什么」。若每次读都回落全局默认，
- * 改了全局默认会让所有旧会话的 chip 集体变脸——那正是本次要修的「到处显示」。
+ * 只有新会话（`isNewSession`）才取新建任务页的预选，取到即**冻结进记录并清空预选**——
+ * 下次新建会话回到「无人格」，要用人格得重新选。恢复历史会话绝不碰预选：
+ * 打开一条旧会话不该顺走用户还没发出去的选择。
+ *
+ * 不回落全局默认：全局默认只服务定时任务与工作流（无人值守），
+ * 手动新建的会话继承上一次的选择正是要修的「上一单的人格跟着下一单走」。
  */
-export function resolveSessionPersona(sessionId: string): Persona | null {
+export function resolveSessionPersona(sessionId: string, isNewSession: boolean): Persona | null {
   if (!sessionId) return null
   const bound = sessionPersona(sessionId)
   if (bound) return bound
-  const fallback = activePersona()
-  if (fallback) setSessionPersona(sessionId, fallback.id)
-  return fallback
+  if (!isNewSession) return null
+  const picked = draftPersona()
+  draftId.value = ''
+  if (picked) setSessionPersona(sessionId, picked.id)
+  return picked
 }
 
 /**
@@ -319,6 +332,7 @@ export function setPersonaEnabled(id: string, enabled: boolean): void {
   // 否则会留下「指向已停用条目」的悬空 id（activePersona 恒为 null，新会话静默不注入）。
   if (!enabled) {
     if (activeId.value === id) activeId.value = ''
+    if (draftId.value === id) draftId.value = ''
     detachPersonaFromSessions(id)
   }
   persist()
@@ -327,6 +341,7 @@ export function setPersonaEnabled(id: string, enabled: boolean): void {
 export function removePersona(id: string): void {
   personas.value = personas.value.filter((item) => item.id !== id)
   if (activeId.value === id) activeId.value = ''
+  if (draftId.value === id) draftId.value = ''
   // 被删人格的会话引用一并清掉（引用已不存在的人格没有意义）
   detachPersonaFromSessions(id)
   persist()
@@ -338,10 +353,21 @@ export function selectPersona(id: string): void {
   persist()
 }
 
+/** 新建任务页当前显示的人格（只看预选，不回落全局默认——每次新建会话都要重新选） */
+export function draftPersona(): Persona | null {
+  return personaById(draftId.value)
+}
+
+/** 选新建任务页的预选人格（id 为空 = 无人格）；停用或不存在的 id 一律视为取消选中 */
+export function selectDraftPersona(id: string): void {
+  draftId.value = personaById(id) ? id : ''
+}
+
 /** 仅供测试：复位模块级单例 */
 export function resetPersonasForTest(): void {
   personas.value = []
   activeId.value = ''
+  draftId.value = ''
   personaBySession.value = {}
   try {
     localStorage.removeItem(STORAGE_KEY)

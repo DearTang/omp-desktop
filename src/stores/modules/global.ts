@@ -3,9 +3,11 @@ import piniaPersistConfig from '@/stores/helper/persist'
 import type { GlobalState } from '@/stores/interface'
 import { PROSE_THEME_SYSTEM } from '@/config/proseThemes'
 import type { AppearanceTheme } from '@/config/appearanceThemes'
+import { systemPrefersDark } from '@/utils/appearance'
+import type { ThemeMode } from '@/utils/appearance'
 
 const PERSISTED_GLOBAL_KEYS = [
-  'isDark', 'isCollapse', 'sidebarWidth', 'accordion', 'breadcrumb', 'tabs', 'footer', 'cnMarketColor',
+  'isDark', 'followSystemTheme', 'isCollapse', 'sidebarWidth', 'accordion', 'breadcrumb', 'tabs', 'footer', 'cnMarketColor',
   'backgroundMode', 'backgroundImage', 'backgroundOpacity', 'accentHue', 'uiSolidity', 'popupSolidity',
   'uiFontScale', 'motionEnabled', 'shortcutBindings', 'proseThemeDark', 'proseThemeLight',
   'customProseThemes', 'appearanceThemes',
@@ -21,6 +23,11 @@ export const useGlobalStore = defineStore('myui-global', {
   state: () => ({
     /** 主题模式：暗色为主交付，可切换浅色 */
     isDark: true,
+    /**
+     * 跟随系统明暗：true 时 App.vue 用 matchMedia 把系统偏好写进 isDark。
+     * 默认 false —— 存量用户升级后观感不变。
+     */
+    followSystemTheme: false,
     /** 侧边栏折叠 */
     isCollapse: false,
     /** 侧边栏宽度（px）：拖拽右缘调整，180-420 夹取并持久化 */
@@ -109,6 +116,18 @@ export const useGlobalStore = defineStore('myui-global', {
   actions: {
     setGlobalState<K extends keyof GlobalState>(key: K, value: GlobalState[K]) {
       this.$patch({ [key]: value })
+    },
+    /**
+     * 三态主题：'system' 立即按系统偏好落成实际明暗（之后由 App.vue 的
+     * matchMedia 监听持续同步）；显式档位直接写 isDark 并退出跟随。
+     */
+    setThemeMode(mode: ThemeMode) {
+      this.followSystemTheme = mode === 'system'
+      this.isDark = mode === 'system' ? systemPrefersDark() : mode === 'dark'
+    },
+    /** 明暗按钮：翻到当前实际明暗的反色并退出跟随，否则下次系统切换会把手动选择盖回去 */
+    toggleTheme() {
+      this.setThemeMode(this.isDark ? 'light' : 'dark')
     },
   },
   // 最大化、移动端与抽屉均为会话态，启动时必须回到默认值。

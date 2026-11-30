@@ -1610,10 +1610,11 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
     // 新会话：先把欢迎页预选的记忆挂到临时键上，下面拼注入文本才读得到
     if (options.taskId.startsWith('new-')) claimPendingSessionMemories(options.taskId)
     // 人格（角色覆盖）：**按会话**取——本会话记的是什么就注入什么。
-    // 恢复历史会话时沿用当初那一条；新会话取全局默认（欢迎态 chip 选的就是它），
+    // 恢复历史会话时沿用当初那一条；新会话取欢迎态 chip 的预选（一次性：取到即清空，
+    // 下次新建会话回到「无人格」重新选，不沿用上一次）。
     // 取到的立刻按 taskId 落库（此刻 omp 还没铸出会话文件 id，id 就位后迁过去）。
     // 名称快照（侧栏徽标/会话详情）由 store 一并写好，两处同源。
-    const persona = resolveSessionPersona(options.taskId)
+    const persona = resolveSessionPersona(options.taskId, !options.resumeId)
     if (persona) setSessionPersona(options.taskId, persona.id)
     // 输出语言偏好 + 本会话挂载的记忆/护栏，都走 omp 的 system prompt 追加通道：
     // 静默注入、每轮持续生效、用户消息零污染。全空时 start 会省掉该 flag。

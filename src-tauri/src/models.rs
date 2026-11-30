@@ -889,6 +889,149 @@ pub async fn test_provider_connection(
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
+pub struct ProbeModelHealthResult {
+    /// 模型当前是否可用（2xx）
+    pub ok: bool,
+    /// ok / auth / rate-limit / transient / unsupported
+    pub kind: String,
+    pub status: Option<u16>,
+    pub latency_ms: u64,
+    pub message: String,
+}
+
+/// 探测结果分类：只有 2xx 算恢复；401/403 不会自行恢复，429 仍受限流，
+/// 其余（5xx / 连接失败 / 超时）按瞬时故障继续退避。
+fn classify_probe_status(status: Option<u16>) -> &'static str {
+    match status {
+        Some(code) if (200..300).contains(&code) => "ok",
+        Some(401) | Some(403) => "auth",
+        Some(429) => "rate-limit",
+        _ => "transient",
+    }
+}
+
+/// 按供应商 baseUrl 拼 API 路径：已带 `/v1` 直接接，否则补一段。
+fn join_api_path(base: &str, path: &str) -> String {
+    let base = base.trim().trim_end_matches('/');
+    if base.ends_with("/v1") {
+        format!("{base}{path}")
+    } else {
+        format!("{base}/v1{path}")
+    }
+}
+
+/// 探测某个模型当前是否可用：发一次最小请求（1 输出 token），供降级后的自动恢复判断。
+///
+/// 为什么不复用 `test_provider_connection`：那条只测 `GET /models`，目录可达不等于
+/// 模型可调用（429 额度耗尽时目录照样 200）。这里按线协议发最小 completion：
+/// - `openai-completions` → `POST /chat/completions`；
+/// - `anthropic-messages` → `POST /messages`；
+/// - 其余协议回落 `GET /models`（只证明连通性，仍按 2xx 判恢复）。
+///
+/// 凭据只从 models.yml 读、只在 Rust 侧使用，不回传前端。解析不到配置时返回
+/// `unsupported` 而不是 Err：调用方据此停止探测，不需要区分异常分支。
+#[tauri::command]
+pub async fn probe_model_health(selector: String) -> Result<ProbeModelHealthResult, String> {
+    let unsupported = |message: &str| ProbeModelHealthResult {
+        ok: false,
+        kind: "unsupported".into(),
+        status: None,
+        latency_ms: 0,
+        message: message.into(),
+    };
+    let selector = selector.trim();
+    let Some((provider_id, model_id)) = selector.split_once('/') else {
+        return Ok(unsupported("selector 需要 provider/model"));
+    };
+    if provider_id.is_empty() || model_id.is_empty() {
+        return Ok(unsupported("selector 需要 provider/model"));
+    }
+    let root = match read_root() {
+        Ok(root) => root,
+        Err(error) => return Ok(unsupported(&format!("读取 models.yml 失败：{error}"))),
+    };
+    let Some(provider) = parse_providers(&root)
+        .into_iter()
+        .find(|item| item.id == provider_id)
+    else {
+        return Ok(unsupported("供应商不在 models.yml（可能是内置 OAuth 供应商）"));
+    };
+    if provider.auth.as_deref() == Some("oauth") {
+        return Ok(unsupported("OAuth 供应商无法用 API Key 探测"));
+    }
+    let api_key = provider.api_key.trim();
+    if api_key.is_empty() {
+        return Ok(unsupported("供应商没有配置 API Key"));
+    }
+    let model_api = provider
+        .models
+        .iter()
+        .find(|model| model.id == model_id)
+        .and_then(|model| model.api.clone())
+        .filter(|value| !value.trim().is_empty());
+    let api = model_api.unwrap_or_else(|| provider.api.clone());
+
+    let client = crate::http::client_builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("构建 HTTP 客户端失败：{e}"))?;
+    let started = Instant::now();
+    let response = match api.as_str() {
+        "anthropic-messages" => {
+            client
+                .post(join_api_path(&provider.base_url, "/messages"))
+                .header("x-api-key", api_key)
+                .header("anthropic-version", "2023-06-01")
+                .json(&serde_json::json!({
+                    "model": model_id,
+                    "max_tokens": 1,
+                    "messages": [{ "role": "user", "content": "ping" }]
+                }))
+                .send()
+                .await
+        }
+        "openai-completions" => client
+            .post(join_api_path(&provider.base_url, "/chat/completions"))
+            .bearer_auth(api_key)
+            .json(&serde_json::json!({
+                "model": model_id,
+                "max_tokens": 1,
+                "stream": false,
+                "messages": [{ "role": "user", "content": "ping" }]
+            }))
+            .send()
+            .await,
+        _ => client
+            .get(join_api_path(&provider.base_url, "/models"))
+            .bearer_auth(api_key)
+            .send()
+            .await,
+    };
+    let latency_ms = started.elapsed().as_millis() as u64;
+    Ok(match response {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let kind = classify_probe_status(Some(status));
+            ProbeModelHealthResult {
+                ok: kind == "ok",
+                kind: kind.into(),
+                status: Some(status),
+                latency_ms,
+                message: format!("HTTP {status}"),
+            }
+        }
+        Err(error) => ProbeModelHealthResult {
+            ok: false,
+            kind: "transient".into(),
+            status: None,
+            latency_ms,
+            message: format!("请求失败：{error}"),
+        },
+    })
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
 pub struct ProviderModelsResult {
     pub ok: bool,
     pub message: String,
@@ -1917,4 +2060,35 @@ providers:
     }
 }
 
+#[cfg(test)]
+mod probe_tests {
+    use super::{classify_probe_status, join_api_path};
 
+    #[test]
+    fn probe_status_classification_covers_recovery_and_terminal_cases() {
+        assert_eq!(classify_probe_status(Some(200)), "ok");
+        assert_eq!(classify_probe_status(Some(204)), "ok");
+        assert_eq!(classify_probe_status(Some(401)), "auth");
+        assert_eq!(classify_probe_status(Some(403)), "auth");
+        assert_eq!(classify_probe_status(Some(429)), "rate-limit");
+        assert_eq!(classify_probe_status(Some(500)), "transient");
+        assert_eq!(classify_probe_status(Some(503)), "transient");
+        assert_eq!(classify_probe_status(None), "transient");
+    }
+
+    #[test]
+    fn probe_api_path_keeps_existing_v1_prefix() {
+        assert_eq!(
+            join_api_path("https://api.example.com/v1", "/chat/completions"),
+            "https://api.example.com/v1/chat/completions"
+        );
+        assert_eq!(
+            join_api_path("https://api.example.com/v1/", "/messages"),
+            "https://api.example.com/v1/messages"
+        );
+        assert_eq!(
+            join_api_path("https://api.example.com", "/models"),
+            "https://api.example.com/v1/models"
+        );
+    }
+}

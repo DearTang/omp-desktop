@@ -186,7 +186,7 @@ describe('核心 UI 可访问性源码契约', () => {
     const composer = read('src/views/workbench/components/ComposerBar.vue')
 
     // 位置：侧栏顶排工具组里紧跟主题切换，其后才是用量统计 / 回收站 / 设置
-    const themeAt = sidebarTemplate.indexOf('globalStore.isDark = !globalStore.isDark')
+    const themeAt = sidebarTemplate.indexOf('globalStore.toggleTheme()')
     const popoverAt = sidebarTemplate.indexOf('<MyPopover', themeAt)
     const usageAt = sidebarTemplate.indexOf("t('omp.usageTitle')", popoverAt)
     expect(themeAt).toBeGreaterThan(-1)
@@ -607,7 +607,7 @@ describe('核心 UI 可访问性源码契约', () => {
       'omp.autoArchiveIdleLabel',
       'omp.sessionIdleExitToggle',
       'omp.sessionIdleExitLabel',
-      'settings.labelDark',
+      'settings.labelThemeMode',
       'settings.labelUiOpacity',
       'settings.labelPopupOpacity',
       'settings.labelMotion',

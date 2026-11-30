@@ -201,6 +201,18 @@ const PROXY_MIRROR_KEYS = new Set([
   'proxyPassword',
 ])
 
+/** 自定义降级链中某个模型的一条不可用时间段（本地时区，HH:mm；start > end 表示跨午夜） */
+export interface FallbackWindow {
+  start: string
+  end: string
+}
+
+/** 自定义降级链的一条：模型 selector + 不可用时间段（可多条） */
+export interface FallbackChainEntry {
+  selector: string
+  windows: FallbackWindow[]
+}
+
 export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
   state: () => ({
     /** 当前工作区（新会话/新终端的默认 cwd） */
@@ -350,11 +362,25 @@ export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
     /**
      * 所有重试都失败后自动降级模型（默认关闭）。
      *
-     * 降级顺序 = 模型选择偏好（modelChoiceStats）的排序，只切当前会话、不改默认模型。
-     * 与 omp 引擎的 retry.modelFallback / fallbackChains 是两套机制：这里不写引擎配置，
-     * 只在本进程外层重试放弃后接手。
+     * 降级候选来源由 `modelFallbackMode` 决定：常用模型偏好，或用户自定义链。
+     * 只切当前会话、不改默认模型；与 omp 引擎的 retry.modelFallback / fallbackChains
+     * 是两套机制：这里不写引擎配置，只在本进程外层重试放弃后接手。
      */
     autoRetryModelFallback: false,
+    /** 降级候选来源：preference = 常用模型偏好；custom = 自定义链 */
+    modelFallbackMode: 'preference' as 'preference' | 'custom',
+    /**
+     * 自定义降级链（有序）。`windows` 是该模型的不可用时间段（本地时区 HH:mm，
+     * 可多条；start > end 表示跨午夜），命中时段时跳过该模型继续向下。
+     */
+    customFallbackChain: [] as FallbackChainEntry[],
+    /**
+     * 降级后探测原模型并自动切回（默认开启）。
+     *
+     * 探测只发最小请求（1 输出 token），按 60s→30min 退避；仅在会话空闲时切回。
+     * 关掉后降级照常，但不会自动恢复。
+     */
+    autoRetryRecoverOriginal: true,
     /** 触发重试的错误码列表（HTTP 语义；默认 429 = 限流） */
     retryErrorCodes: [429] as number[],
     /** 单回合最多重试次数（1-5） */
@@ -455,6 +481,8 @@ export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
     sidebarCollapsed: false,
     /** 工作台侧栏宽度（px，220–420，拖拽/键盘调整并持久化） */
     sidebarWidth: 260,
+    /** 工作台侧栏「今日用量」模块是否展开（页脚开关切换，持久化） */
+    usageWidgetOpen: true,
     /** 底部终端面板高度（拖拽上沿调整，持久化） */
     terminalDockHeight: 280,
     /**

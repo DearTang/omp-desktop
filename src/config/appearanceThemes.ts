@@ -57,6 +57,8 @@ export interface AppearanceTheme {
 export interface AppearanceSources {
   global: {
     isDark: boolean
+    /** 主题是否跟随系统；快照记录的是显式明暗，应用时退出跟随 */
+    followSystemTheme: boolean
     accentHue: number
     uiSolidity: number
     popupSolidity: number
@@ -159,6 +161,9 @@ export function readAppearanceValues(sources: AppearanceSources): AppearanceValu
  *  亮色界面时只改亮色侧，不会把暗色侧也冲掉（2026-11-05 拆分后各归其位）。 */
 export function applyAppearanceValues(sources: AppearanceSources, values: AppearanceValues): void {
   const next = normalizeAppearanceValues(values)
+  // 快照记的是「存盘那一刻显式选定的明暗」：应用后退出跟随系统，
+  // 否则下一次系统主题变化会把刚应用的主题又翻回去。
+  sources.global.followSystemTheme = false
   sources.global.isDark = next.isDark
   sources.global.accentHue = next.accentHue
   sources.global.uiSolidity = next.uiSolidity

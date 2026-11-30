@@ -23,8 +23,10 @@ export interface GuardInjection {
   prompt: string
   /**
    * 传给 Rust 的 `guardPaths` 入参（JSON 数组）。
-   * `undefined` = 没有护栏 —— Rust 侧据此**不挂**扩展、也不设 env，
-   * 护栏不会凭空生效。
+   *
+   * 恒有值：没挂自定义护栏时是默认围栏（`["**", ...附加目录]`），Rust 据此
+   * 挂扩展并设 env——护栏默认就生效。`undefined` 只在允许列表为空时出现
+   * （当前不可达），语义是「不装扩展」。
    */
   spawnArg: string | undefined
 }
@@ -41,29 +43,32 @@ export function guardInjectionFor(
   projectPath: string,
   label: string,
 ): GuardInjection {
-  const guardAllow = guardAllowListFor(sessionId, projectPath)
-  // 没有挂护栏时直接返回：**不能**把附加目录算进「有没有护栏」的判据。
+  const custom = guardAllowListFor(sessionId, projectPath)
+  // 没有挂自定义护栏时启用**默认围栏**：项目目录内全部可写（`**` 是相对
+  // cwd 的全放行），cwd 之外只有项目的附加工作区目录放行。
   //
-  // 护栏扩展一旦挂上就是 fail-closed（允许列表之外一律拦），只放行附加目录
-  // 等于把「没配护栏的会话」变成「只准写附加目录」的会话——cwd 内的正常
-  // 写入全部被拦，是本功能的直接回归。
-  if (guardAllow.length === 0) return { prompt: '', spawnArg: undefined }
-
-  // 项目的附加工作区目录（omp `--add-dir` 的根）并进允许列表。
+  // 为什么默认就要拦：护栏原本是 opt-in，没配 = `spawnArg: undefined` =
+  // 不挂扩展 = 会话可以写任意绝对路径。在 a 项目里改 b 项目零提示，
+  // 「项目」这个边界对 agent 完全不存在。默认围栏让边界至少先存在，
+  // 越界时弹窗问过再写。
   //
-  // 它们是用户显式授权 agent 访问的目录，而护栏只认「相对 cwd 的模式」——
-  // 不并进来，这些目录里的每一次写都会被 fail-closed 拦掉，报错还看不出
-  // 真实原因（模式不匹配）。护栏扩展对绝对路径模式单独走一条比对通道
-  // （见 ompdesktop_path_guard.js 的 matchesAllowList）。
-  //
-  // 放在 guardAllowListFor 之外：那个函数属于 session-memories 模块，
-  // 不该为这一条去依赖 projects store。
-  const allow = [...guardAllow]
-  for (const dir of useOmpProjectsStore().projectExtraDirsOf(projectPath)) {
+  // 注意 `**` 只走相对通道（见 matchesAllowList 的 outsideCwd 分支）：
+  // 它放行 cwd 内的一切，但**不会**放行 cwd 外的绝对路径——那必须由
+  // 下面的绝对模式（项目根 / 附加目录）显式列出，否则默认围栏会被
+  // `f:/other/proj/x.ts` 这类路径整个绕过。
+  const extraDirs = useOmpProjectsStore().projectExtraDirsOf(projectPath)
+  const allow = custom.length > 0 ? [...custom] : ['**']
+  for (const dir of extraDirs) {
     if (!allow.includes(dir)) allow.push(dir)
   }
+  // 合并后的列表不可能为空（默认围栏至少含 `**`），保留该分支只是契约完整性：
+  // 万一未来默认围栏被关掉，这里仍保证「空列表 = 不装扩展」。
+  if (allow.length === 0) return { prompt: '', spawnArg: undefined }
+
   return {
-    prompt: `${label}：${allow.join('、')}`,
+    prompt: custom.length > 0
+      ? `${label}：${allow.join('、')}`
+      : `${label}（默认：仅本项目目录${extraDirs.length ? '与附加工作区目录' : ''}）：${allow.join('、')}`,
     spawnArg: JSON.stringify(allow),
   }
 }

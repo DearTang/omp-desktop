@@ -72,6 +72,19 @@ function applyTheme(dark: boolean): void {
   html.classList.toggle('light', !resolved)
 }
 
+/**
+ * 跟随系统明暗：系统偏好变化时把解析结果写进 isDark。
+ * html class、正文主题、终端配色等都挂在 isDark 的 watch 上，
+ * 所以这里只维护一个事实来源，不逐个组件再认一次系统。
+ */
+const systemDarkQuery = window.matchMedia('(prefers-color-scheme: dark)')
+function syncSystemTheme(): void {
+  if (!globalStore.followSystemTheme) return
+  if (isDark.value !== systemDarkQuery.matches) globalStore.isDark = systemDarkQuery.matches
+}
+// 首帧前先校正：持久化的 isDark 是上次的解析值，系统可能已经换了
+syncSystemTheme()
+
 function sanitizeBackgroundImage(value: string): string {
   if (!value) return ''
   if (/^data:image\/(?:png|jpeg|webp|gif|svg\+xml);/i.test(value)) return value
@@ -296,6 +309,7 @@ async function healWallpaperOnStartup(): Promise<void> {
 
 onMounted(() => {
   applyTheme(isDark.value)
+  systemDarkQuery.addEventListener('change', syncSystemTheme)
   applyBackground()
   applyAppearance()
   applyMarketColorPreference(cnMarketColor.value)
@@ -316,12 +330,15 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  systemDarkQuery.removeEventListener('change', syncSystemTheme)
   uninstallPointerFocusGuard()
   unregisterFontShortcuts.forEach((off) => off())
   unregisterFontShortcuts.length = 0
 })
 
 watch(isDark, applyTheme)
+// 直接改 followSystemTheme（不经 setThemeMode）也要立刻对齐当前系统偏好
+watch(() => globalStore.followSystemTheme, syncSystemTheme)
 watch([backgroundMode, backgroundImage, backgroundOpacity], applyBackground)
 watch([accentHue, uiSolidity, popupSolidity, uiFontScale], applyAppearance)
 watch(cnMarketColor, applyMarketColorPreference)

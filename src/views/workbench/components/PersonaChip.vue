@@ -6,14 +6,16 @@
  * 人格是「选一次然后忘掉」——新建任务页才需要它，一个收起的 chip 比常驻下拉安静。
  * popover 里给搜索 + 全量列表 + 管理入口，够用即止。
  *
- * **只管全局默认**：写 `activePersona`，即「下一个新会话按它起步」的设置。
+ * **只管本次新建任务的预选**：写 `draftPersona`（不落盘），会话一启动就被消费清空，
+ * 下次新建任务回到「无人格」——上一次选的人格不会自动带过来。
+ * 全局默认（人格库的「设为当前」）只服务定时任务与工作流，不是这里的初始化值。
  * 已开始的会话不提供切换入口——omp 的 system prompt 进程内不可变，启动后再选
  * 也不生效；会话实际用的人格由侧栏徽标与会话信息栏展示（两处读启动时的记录）。
  */
 import { computed, ref } from 'vue'
 import { useLocale } from '@/composables/useLocale'
 import { MyButton, MyIcon, MyInput, MyPopover } from '@/components/MyUI'
-import { activePersona, listPersonas, selectPersona, type Persona } from '@/stores/modules/omp-personas'
+import { draftPersona, listPersonas, selectDraftPersona, type Persona } from '@/stores/modules/omp-personas'
 
 const { t } = useLocale()
 
@@ -26,7 +28,7 @@ const open = ref(false)
 const keyword = ref('')
 
 const personas = computed(() => listPersonas().filter((item) => item.enabled))
-const active = computed(() => activePersona())
+const active = computed(() => draftPersona())
 
 const filtered = computed(() => {
   const query = keyword.value.trim().toLowerCase()
@@ -40,12 +42,12 @@ const filtered = computed(() => {
 const chipLabel = computed(() => active.value?.name ?? t('omp.personaNone'))
 
 function pick(item: Persona): void {
-  selectPersona(item.id)
+  selectDraftPersona(item.id)
   open.value = false
 }
 
 function clear(): void {
-  selectPersona('')
+  selectDraftPersona('')
   open.value = false
 }
 

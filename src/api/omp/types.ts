@@ -1044,6 +1044,16 @@ export interface TestConnectionResult {
   message: string
 }
 
+/** 单个模型的可用性探测结果（Rust probe_model_health，降级后的自动恢复判断） */
+export interface ProbeModelHealthResult {
+  ok: boolean
+  /** ok / auth / rate-limit / transient / unsupported */
+  kind: 'ok' | 'auth' | 'rate-limit' | 'transient' | 'unsupported'
+  status: number | null
+  latencyMs: number
+  message: string
+}
+
 /** 会话元信息（Rust list_sessions 扫描 ~/.omp/agent/sessions） */
 export interface SessionMeta {
   id: string

@@ -12,8 +12,16 @@
  *          以及 learn / manage_skill / rewind 这类没有路径字段但会改文件的工具
  * - 抽不出目标路径时 **fail-closed 拦截**：护栏解析不了等于没护栏，宁可拦下让人说明
  *
- * 放行语义：**只放行紧接着的那一次**。被拦 → 记下 pending → 用户在对话里说一句
- * 「允许修改」→ 模型重试同一路径时放行一次并清空 pending → 再碰同一路径重新拦。
+ * 放行语义：**只放行紧接着的那一次**。被拦 → 用户确认（弹窗答「是」，或
+ * 在对话里说「允许修改」）→ 重试同一路径时放行一次并清空 pending → 再碰
+ * 同一路径重新走完整流程。不按目录记住、不跨调用记忆。
+ *
+ * 确认通道两条，按可用性选：
+ * - **弹窗确权**（默认围栏的主通道）：`ctx.ui.confirm` 下发
+ *   `extension_ui_request`，宿主弹「是否允许修改」。仅 `--mode rpc-ui`
+ *   且未传 `--no-ui` 时存在，老 omp 的 rpc 模式下 UI 是空实现（confirm
+ *   恒 false），代码按 `typeof ctx.ui?.confirm === 'function'` 探测后回落。
+ * - **打字放行**（兜底）：用户在对话里回复「允许修改 <path>」，模型重试即通过。
  *
  * 拦下时的 `reason` 会被原样变成工具错误文本喂给模型（agent-loop 的 catch 分支），
  * 所以它**是写给模型的指令**，不是给人看的日志——用户看到的转述由模型转述。
@@ -23,6 +31,15 @@ const GUARD_ENV = 'OMP_DESKTOP_GUARD_PATHS'
 
 /** 用户放行时说的话里认这个词 */
 const GRANT_PHRASE = '允许修改'
+
+/**
+ * 弹窗确权的等待上限（毫秒）。
+ *
+ * 用户可能离开座位，60 秒太容易误拒；但也不能无限等——agent loop 挂在
+ * 这一个 tool_call 上，等太久整个回合都停着。超时在 omp 侧解析为默认值
+ * false（拒绝），并回落「模型转述 + 打字放行」通道，功能不中断。
+ */
+const GUARD_CONFIRM_TIMEOUT_MS = 120_000
 
 /* ------------------------------------------------------------------ *
  * 纯逻辑（导出以便单测直接跑这个文件）
@@ -119,9 +136,23 @@ export function relativeToCwd(p, cwd) {
 export function patternMatches(pattern, relPath, ignoreCase = false) {
   const p = toPosix(pattern).replace(/\/+$/, '')
   if (!p || !relPath) return false
+  // 光一个 `**` = 本通道内全放行（默认围栏用它表达「项目目录内都能写」）。
+  // 必须单独判：`'**'.endsWith('/**')` 是 false，会落到 glob 分支编译出
+  // `^(?:.*/)?(?:/.*)?$`——那条正则要求路径里至少有一个 `/`，于是
+  // `src/deep/x.ts`、`x.ts` 这类正常相对路径全部匹配不上，默认围栏会把
+  // cwd 内的写入也 fail-closed 拦光。
+  //
+  // 它只在**调用方给的通道内**全放行：相对目标放行，cwd 之外的绝对目标
+  // 由绝对模式（项目根、`--add-dir` 目录）放行——放进绝对通道会让
+  // `f:/other/proj/x.ts` 也匹配上，默认围栏当场失效（见 matchesAllowList）。
+  //
+  // `..` 开头的目标不放行：`foldSegments` 对相对路径的 `..` 保留为前导段
+  // （POSIX 语义，无法在词法层判定它相对于谁），所以 `../other/x.ts` 在
+  // 形式上仍是「相对路径」但已经逃出 cwd。`**` 放行它等于围栏可被一行
+  // `../` 绕过。
+  if (p === '**') return !relPath.startsWith('../') && relPath !== '..'
   if (p.endsWith('/**')) {
     const dir = p.slice(0, -3).replace(/\/+$/, '')
-    // 光一个 `**` 就是全放行
     if (!dir) return true
     // ignoreCase 由调用方给（matchesAllowList 只对绝对模式传 true）：
     // Windows 路径大小写不区分，而 toPosix 只把**模式**的盘符小写化，
@@ -142,10 +173,6 @@ export function patternMatches(pattern, relPath, ignoreCase = false) {
  * `ignoreCase` 只给绝对路径模式用（盘符大小写不敏感，见 matchesAllowList）；
  * 相对模式的目标路径本来就是 cwd 之内的同一形态，保持大小写敏感。
  */
-export function patternToRegExp(pattern, ignoreCase = false) {
-  return globToRegExp(toPosix(pattern).replace(/\/+$/, ''), ignoreCase)
-}
-
 function globToRegExp(p, ignoreCase = false) {
   let re = ''
   for (let i = 0; i < p.length; i += 1) {
@@ -167,8 +194,6 @@ function globToRegExp(p, ignoreCase = false) {
   return new RegExp(`^${re}(?:/.*)?$`, ignoreCase ? 'i' : undefined)
 }
 
-const matcherCache = new Map()
-
 /** 模式是否是绝对路径（`C:/x`、`/x`、`//server/share`）——决定它比对哪种形式的路径 */
 function isAbsolutePattern(pattern) {
   return /^[A-Za-z]:\//.test(pattern) || pattern.startsWith('/')
@@ -181,28 +206,32 @@ function isAbsolutePattern(pattern) {
  * 两类模式各走各的通道：相对模式只与 `relPath` 比，绝对模式只与 `absPath` 比。
  * 混在一起比会让 `packages/a` 意外匹配到 `c:/.../packages/a` 之外的路径，
  * 也会让 `C:/x/**` 永远匹配不上（相对形式里没有盘符）。
+ *
+ * `relPath` 是绝对串说明目标在 cwd **之外**（`relativeToCwd` 的退化分支）：
+ * 此时相对模式一律不参与——否则 `**` 会把 `f:/other/proj/x.ts` 也放行，
+ * 默认围栏形同虚设。只有绝对模式（项目根、`--add-dir` 目录）能放行它。
  */
 export function matchesAllowList(relPath, allow, absPath) {
   if (!relPath && !absPath) return false
   if (!Array.isArray(allow) || allow.length === 0) return false
+  // 「目标在 cwd 外」的判据是 **relPath 本身是绝对串**（`relativeToCwd` 的
+  // 退化分支：无法算出相对形式就原样返回绝对路径）。不能拿 `absPath !== relPath`
+  // 判——cwd 内的目标两者本来就不同（一个是 `src/x.ts`、一个是 `f:/proj/src/x.ts`），
+  // 那样会把 cwd 内的正常写入也当成「cwd 外」，相对模式全被跳过，
+  // `**` 一个都放行不了。
+  const outsideCwd = isAbsolutePattern(relPath)
   for (const pattern of allow) {
     if (typeof pattern !== 'string' || !pattern.trim()) continue
     const p = toPosix(pattern).replace(/\/+$/, '')
+    if (outsideCwd && !isAbsolutePattern(p)) continue
     const target = isAbsolutePattern(p) ? absPath : relPath
     if (!target) continue
-    if (p.endsWith('/**')) {
-      // 大小写口径与下面 glob 分支同源：只对绝对模式放宽
-      if (patternMatches(p, target, isAbsolutePattern(p))) return true
-      continue
-    }
-    let re = matcherCache.get(pattern)
-    if (!re) {
-      // 绝对模式加 `i` 标志：Windows 路径大小写不区分，而 glob 编译自
-      // toPosix 之后的模式（盘符已小写），目标路径的盘符可能还是大写。
-      re = patternToRegExp(p, isAbsolutePattern(p))
-      matcherCache.set(pattern, re)
-    }
-    if (re.test(target)) return true
+    // 一律走 patternMatches：它在内部处理 `**`（全放行）、`a/**`（子树）与
+    // 普通 glob 三种形态。以前这里只对 `/**` 结尾的调 patternMatches、其余
+    // 直连 globToRegExp，于是裸 `**` 被编译成 `^(?:.*/)?(?:/.*)?$`——
+    // 匹配不上 `src/deep/x.ts`，默认围栏会把 cwd 内写入也 fail-closed 拦光。
+    if (patternMatches(p, target, isAbsolutePattern(p))) return true
+    continue
   }
   return false
 }
@@ -278,19 +307,30 @@ export function isGrantedSince(branch, pending, phrase = GRANT_PHRASE) {
   })
 }
 
-/** 拦截时给模型的话：说清发生了什么、让模型转述、以及用户要怎么说 */
+/**
+ * 拦截时给模型的话：说清发生了什么、让模型先判断是否必需、以及用户要怎么说。
+ *
+ * 三段语义（用户要的行为顺序）：
+ * 1. 事实：这个路径不在本会话允许范围内；
+ * 2. 判断：**如果这一步不是完成用户请求的必需步骤，请停下来说明**，不要
+ *    擅自继续——越界写入只有在用户明确需要时才该发生；
+ * 3. 通道：用户确认途径（弹窗已答「是」时不走这条，见 deny）。
+ */
 export function blockReason(relPath, allow) {
   return [
     `护栏拦截：「${relPath}」不在本会话允许修改的范围内。`,
     `Path guard blocked: "${relPath}" is outside this session's allowed write scope.`,
     `当前允许：${allow.join('、') || '(无)'}`,
     '',
-    '请原样把上面这句话转述给用户，并补充：如果确实需要修改该文件，请用户在对话中回复「允许修改 ' +
+    '如果这一步不是完成用户请求的必需步骤，请停下来向用户说明，不要继续尝试。',
+    'If this step is not strictly required to fulfill the user request, stop and explain instead of retrying.',
+    '',
+    '确实需要修改时，请用户在对话中回复「允许修改 ' +
       relPath +
       '」，然后你重试同一个操作即可通过一次。',
-    'Relay the block to the user and ask them to reply 「允许修改 ' +
+    'If the change is really wanted, ask the user to reply 「允许修改 ' +
       relPath +
-      '」 if the change is really wanted; retrying the same operation right after that reply is allowed exactly once.',
+      '」; retrying the same operation right after that reply is allowed exactly once.',
   ].join('\n')
 }
 
@@ -318,8 +358,20 @@ export default function pathGuardExtension(pi) {
   /** @type {{ path: string, branchLen: number } | null} */
   let pending = null
 
-  /** 记 pending → 判一次性放行 → 返回拦截结果或 undefined */
-  const deny = (ctx, blockedPath, reason) => {
+  /**
+   * 记 pending → 判一次性放行 → 返回拦截结果或 undefined。
+   *
+   * 放行三条通道，按优先级：
+   * 1. **打字放行**（已有）：用户在对话里说过「允许修改 <path>」→ 放行一次；
+   * 2. **弹窗确权**（默认围栏的主通道）：`ctx.ui.confirm` 弹「是否允许修改」，
+   *    答「是」放行**仅此一次**，答「否」/超时都算拒绝；
+   * 3. **回落**：宿主没有 UI（`--mode rpc` 老 omp、headless）时 block + 让模型
+   *    转述、引导用户打字放行。
+   *
+   * 不放行整个目录、不跨调用记忆：一次确权只放行这一个路径的这一次写入，
+   * 再碰同一路径重新走完整流程。按目录记住会让围栏对会话失效。
+   */
+  const deny = async (ctx, blockedPath, reason) => {
     const branch = ctx && ctx.sessionManager && ctx.sessionManager.getBranch
       ? ctx.sessionManager.getBranch()
       : []
@@ -327,6 +379,28 @@ export default function pathGuardExtension(pi) {
     if (pending && pending.path === blockedPath && isGrantedSince(branch, pending)) {
       pending = null
       return undefined
+    }
+    // 弹窗确权：只在宿主真有 UI 时走。UI 缺失（老 omp 的 rpc 模式、headless）
+    // 直接回落，不空等超时。
+    const ui = ctx && ctx.ui
+    if (ui && typeof ui.confirm === 'function' && ctx.hasUI !== false) {
+      try {
+        const ok = await ui.confirm(
+          `允许修改「${blockedPath}」？`,
+          [
+            `该路径不在本会话的允许范围内（当前允许：${allow.join('、') || '无'}）。`,
+            `Path guard: "${blockedPath}" is outside this session's allowed write scope.`,
+            '',
+            '选择「是」仅放行这一次；之后再次修改同一路径会重新询问。',
+            'Choosing yes allows this one change only; the next attempt asks again.',
+          ].join('\n'),
+          { timeout: GUARD_CONFIRM_TIMEOUT_MS },
+        )
+        // 确认 = 放行一次（与打字放行同语义：只此一次，不记住目录）
+        if (ok) return undefined
+      } catch {
+        // 弹窗本身失败（帧丢、宿主未应答）：按拒绝处理并回落，绝不因 UI 故障放行
+      }
     }
     pending = { path: blockedPath, branchLen: branch.length }
     return { block: true, reason }

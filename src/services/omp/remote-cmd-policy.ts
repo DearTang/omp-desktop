@@ -49,6 +49,9 @@ const DENY: Record<string, true> = {
   'save_export_file': true,
   // 通用 HTTP 抓取：借桌面端探内网的 SSRF 面
   'http_fetch_text': true,
+  // 模型可用性探测：会真的向供应商发一次最小 completion（消耗额度），
+  // 且只服务于桌面端会话的自动恢复；远程端不该触发。
+  'probe_model_health': true,
   // 供应商配置整包进出（含全部 apiKey）
   'export_models_config': true,
   'import_models_config': true,

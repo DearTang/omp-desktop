@@ -289,6 +289,7 @@ watch(
     <template v-else>
       <p class="panel-hint">{{ t('omp.sessionGuardPanelHint') }}</p>
       <p class="panel-limit">{{ t('omp.sessionGuardLimit') }}</p>
+      <p class="panel-limit">{{ t('omp.sessionGuardDefault') }}</p>
       <div class="panel-toolbar">
         <span class="panel-count">{{ guardCountLabel }}</span>
         <span class="panel-flex" />

@@ -360,23 +360,39 @@ describe('注入文本合成', () => {
 
 /* ---------- 护栏注入（guard-injection） ---------- */
 
-describe('护栏注入（附加目录并入允许列表）', () => {
+describe('护栏注入（默认围栏 + 附加目录并入允许列表）', () => {
   /**
-   * 修前必挂：项目配了附加目录但一条护栏都没挂时，`spawnArg` 必须是 undefined。
+   * 默认围栏（2026-11-30 起）：没挂自定义护栏也要装扩展。
    *
-   * 曾经把附加目录并进 `allow` **之后**才判 `allow.length === 0`，于是允许列表
-   * 因附加目录而非空、护栏扩展被挂上——而扩展是 fail-closed 的，只放行附加
-   * 目录等于把「没配护栏的会话」变成「只准写附加目录」的会话，cwd 内的正常
-   * 写入全部被拦。
+   * 修前 `spawnArg: undefined` = 不挂扩展 = 会话可写任意绝对路径——在 a 项目
+   * 里改 b 项目零提示，「项目」边界对 agent 不存在。现在默认围栏恒生效：
+   * `**` 只走相对通道（cwd 内全放行），cwd 之外必须由绝对模式列出。
    */
-  it('没有挂护栏时不装扩展，哪怕项目配了附加目录', () => {
+  it('没有挂护栏时启用默认围栏：仅项目目录内可写', () => {
+    expect(guardInjectionFor('s1', PROJECT, '护栏')).toEqual({
+      prompt: '护栏（默认：仅本项目目录）：**',
+      spawnArg: JSON.stringify(['**']),
+    })
+  })
+
+  it('默认围栏把附加工作区目录并入允许列表', () => {
     const store = useOmpProjectsStore()
     store.setProjectExtraDirs(PROJECT, ['D:/libs/shared'])
 
-    expect(guardInjectionFor('s1', PROJECT, '护栏')).toEqual({ prompt: '', spawnArg: undefined })
+    const injection = guardInjectionFor('s1', PROJECT, '护栏')
+    // 顺序：默认的 `**` 在前，附加目录追加在后
+    expect(injection.spawnArg).toBe(JSON.stringify(['**', 'D:/libs/shared']))
+    expect(injection.prompt).toBe('护栏（默认：仅本项目目录与附加工作区目录）：**、D:/libs/shared')
   })
 
-  it('挂了护栏时附加目录并入允许列表与提示词', () => {
+  it('附加目录去重：默认围栏不会重复列出同一目录', () => {
+    const store = useOmpProjectsStore()
+    store.setProjectExtraDirs(PROJECT, ['**', '**'])
+
+    expect(guardInjectionFor('s1', PROJECT, '护栏').spawnArg).toBe(JSON.stringify(['**']))
+  })
+
+  it('挂了护栏时以它为准，附加目录仍并入允许列表与提示词', () => {
     const g = createGuardrail(PROJECT, '只改 A', ['packages/a/**'])!
     setSessionGuardrails('s1', [g!.id])
     const store = useOmpProjectsStore()
@@ -388,7 +404,7 @@ describe('护栏注入（附加目录并入允许列表）', () => {
     expect(injection.prompt).toBe('护栏：packages/a/**、D:/libs/shared、D:/libs/shared/**')
   })
 
-  it('附加目录为空数组时行为与改动前完全一致', () => {
+  it('挂了护栏且附加目录为空数组时行为与改动前完全一致', () => {
     const g = createGuardrail(PROJECT, '只改 A', ['packages/a/**'])!
     setSessionGuardrails('s1', [g!.id])
 

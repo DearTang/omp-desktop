@@ -381,3 +381,14 @@ export function durationParts(ms: number): { days: number; hours: number; minute
     minutes: minutes % 60,
   }
 }
+
+/**
+ * 模型 id 的短名：omp 记的 model 常带供应商前缀（`anthropic/claude-sonnet-4-5`），
+ * 侧栏「今日用量」只显示最后一段，供应商另起一行走 providerDisplayName。
+ * 没有斜杠的原样返回；切出来是空串（尾部多余斜杠）也回原值，不显示成空白。
+ */
+export function modelShortName(model: string): string {
+  const trimmed = model.trim()
+  const short = trimmed.slice(trimmed.lastIndexOf('/') + 1)
+  return short || trimmed
+}

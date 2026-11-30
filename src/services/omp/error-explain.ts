@@ -45,6 +45,21 @@ export function parseMaxTokensCeiling(detail: string): number | null {
 }
 
 /**
+ * 传输层失败（连接被拒 / 重置 / 超时 / DNS）的报文特征。
+ *
+ * 为什么单独导出：这类失败没有 HTTP 状态码（`extractErrorStatus` 返回 0），
+ * 按状态码匹配的重试清单永远命中不了；自动降级需要它来判定「换模型是解」。
+ * 只认明确的传输层措辞，不含裸 `timeout` —— 上游慢响应也带这个词，误判会白切模型。
+ */
+const NETWORK_FAILURE_RE =
+  /ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE|connection refused|connection reset|socket hang up|fetch failed|Couldn't connect to|connect(?:ion)? timed out|connect timeout|getaddrinfo|network request failed/i
+
+export function isNetworkFailure(detail: string): boolean {
+  const text = detail.trim()
+  return text ? NETWORK_FAILURE_RE.test(text) : false
+}
+
+/**
  * 失败报文 → 可读提示。
  *
  * 顺序有讲究：先判「能力不支持」（图片那条在 OpenRouter 上会同时命中 404，

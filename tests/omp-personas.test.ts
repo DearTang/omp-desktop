@@ -12,10 +12,12 @@ import {
   composePersonaPrompt,
   composePersonaPromptFor,
   createPersona,
+  draftPersona,
   listPersonas,
   removePersona,
   resetPersonasForTest,
   resolveSessionPersona,
+  selectDraftPersona,
   selectPersona,
   sessionPersona,
   setPersonaEnabled,
@@ -134,7 +136,7 @@ describe('人格按会话归属', () => {
     expect(sessionPersona('s-1')?.id).toBe(a.id)
     expect(activePersona()).toBeNull()
 
-    // 全局作用域（欢迎态 chip）
+    // 全局作用域（定时任务 / 工作流的默认人格）
     selectPersona(b.id)
     expect(activePersona()?.id).toBe(b.id)
     // 全局默认不写进任何会话：各会话各记各的
@@ -148,18 +150,32 @@ describe('人格按会话归属', () => {
     expect(sessionPersona('s-unknown')).toBeNull()
   })
 
-  it('建会话时取全局默认并冻结进该会话的记录', () => {
+  it('建会话时取预选并冻结进该会话的记录，预选只消费一次', () => {
+    const b = createPersona('乙', '正文乙')!
+    selectDraftPersona(b.id)
+    // 建会话那一刻取预选
+    expect(resolveSessionPersona('s-1', true)?.id).toBe(b.id)
+    // 取过一次即清空：下一次新建会话回到无人格，要用人格得重新选
+    expect(draftPersona()).toBeNull()
+    expect(resolveSessionPersona('s-2', true)).toBeNull()
+    // 已冻结的会话不受影响
+    expect(sessionPersona('s-1')?.id).toBe(b.id)
+    expect(resolveSessionPersona('s-1', true)?.id).toBe(b.id)
+  })
+
+  it('恢复历史会话不碰预选（打开旧会话不顺走还没发出去的选择）', () => {
+    const b = createPersona('乙', '正文乙')!
+    selectDraftPersona(b.id)
+    expect(resolveSessionPersona('s-old', false)).toBeNull()
+    expect(draftPersona()?.id).toBe(b.id)
+    expect(sessionPersona('s-old')).toBeNull()
+  })
+
+  it('新建会话不继承全局默认（那只给定时任务与工作流）', () => {
     const b = createPersona('乙', '正文乙')!
     selectPersona(b.id)
-    // 建会话那一刻取全局默认
-    expect(resolveSessionPersona('s-1')?.id).toBe(b.id)
-    // 之后改全局默认，这个会话不动（各记各的）
-    const c = createPersona('丙', '正文丙')!
-    selectPersona(c.id)
-    expect(sessionPersona('s-1')?.id).toBe(b.id)
-    expect(resolveSessionPersona('s-1')?.id).toBe(b.id)
-    // 新会话才吃到新的全局默认
-    expect(resolveSessionPersona('s-2')?.id).toBe(c.id)
+    expect(activePersona()?.id).toBe(b.id)
+    expect(resolveSessionPersona('s-1', true)).toBeNull()
   })
 
   it('删除人格会清掉所有会话对它的引用（不留下悬空 id）', () => {

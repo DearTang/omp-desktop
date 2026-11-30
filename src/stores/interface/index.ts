@@ -4,7 +4,13 @@ import type { CustomProseTheme } from '@/config/proseThemes'
 import type { AppearanceTheme } from '@/config/appearanceThemes'
 
 export interface GlobalState {
+  /** 当前实际明暗（由 themeMode / 系统偏好解析而来，见 global store 的 setThemeMode） */
   isDark: boolean
+  /**
+   * 主题是否跟随系统：true 时由 App.vue 的 matchMedia 监听把系统偏好同步进 isDark。
+   * false 时 isDark 就是用户显式选择（默认，与引入本能力之前一致）。
+   */
+  followSystemTheme: boolean
   isCollapse: boolean
   /** 侧边栏宽度（px，拖拽调整并持久化） */
   sidebarWidth: number

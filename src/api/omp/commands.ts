@@ -79,6 +79,7 @@ import type {
   SessionPromptEntry,
   DesktopSessionsState,
   TestConnectionResult,
+  ProbeModelHealthResult,
   ProviderModelsResult,
   ProxySettings,
   ProxyTestResult,
@@ -1609,6 +1610,14 @@ export function saveTool(draft: ToolDraft): Promise<void> {
 
 export function testProviderConnection(baseUrl: string, apiKey?: string): Promise<TestConnectionResult> {
   return invokeCommand('test_provider_connection', { baseUrl, apiKey: apiKey || undefined })
+}
+
+/**
+ * 探测单个模型当前是否可用：Rust 侧从 models.yml 取凭据，发一次最小 completion。
+ * 只供自动降级后的恢复判断使用；凭据不回传前端。
+ */
+export function probeModelHealth(selector: string): Promise<ProbeModelHealthResult> {
+  return invokeCommand<ProbeModelHealthResult>('probe_model_health', { selector })
 }
 
 /** 「拉取模型」：GET {baseUrl}/models 读回供应商真实模型 id 清单（Rust 侧发起，免 CORS） */

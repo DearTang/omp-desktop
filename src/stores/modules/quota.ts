@@ -430,3 +430,16 @@ export function quotaDisplayMode(): 'used' | 'remaining' {
     return 'used'
   }
 }
+
+/**
+ * 悬浮球当前的刷新间隔（毫秒）：球展示的是主快照，节拍就按它算。
+ * 其他要与球同拍的常驻读数（侧栏「今日用量」）从这里取，别各自抄一份常量——
+ * 节奏一变（耗尽降频 / 恢复）两边一起变。store 未就绪时按基础节奏。
+ */
+export function quotaRefreshIntervalMs(): number {
+  try {
+    return intervalMs(useQuotaStore().primarySnapshot)
+  } catch {
+    return QUOTA_REFRESH_MS
+  }
+}

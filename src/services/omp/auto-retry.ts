@@ -25,12 +25,16 @@ import { toast } from '@/components/MyUI'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { filterDisabledModels } from '@/config/ompProviders'
 import { selectorDisplayName } from '@/utils/provider-name'
-import { parseMaxTokensCeiling } from './error-explain'
+import { isNetworkFailure, parseMaxTokensCeiling } from './error-explain'
 import { repairMaxTokens } from './max-tokens-repair'
 import { clearRetryState, pushSystemLine } from './transcript'
 import { selectorMatches } from './auto-switch'
+import { fallbackCandidates } from './fallback-chain'
 import { carryThinkingLevelToModel } from './thinking-levels'
 import { compactIfModelOverflow } from './context-guard'
+import { probeModelHealth } from '@/api/omp/commands'
+import { logWarn } from '../logger'
+import type { ProbeModelHealthResult } from '@/api/omp/types'
 import type { OmpSession } from './rpc-client'
 
 interface RetryState {
@@ -65,6 +69,17 @@ interface RetryState {
    * 否则降级流程和它各发一次 /retry。
    */
   fallbackSwitching: boolean
+  /** 降级后对原模型的探测链条（null = 没有在探测） */
+  recovery: RecoveryState | null
+}
+
+/** 降级后探测原模型的状态：固定间隔发一次最小请求 */
+interface RecoveryState {
+  /** 降级前的模型 selector（恢复目标） */
+  original: string
+  timer: ReturnType<typeof setTimeout> | null
+  /** 链条代数：与 RetryState.gen 对账，用户接管 / 关开关后旧回调自然失效 */
+  gen: number
 }
 
 /** tabId → 重试状态 */
@@ -85,6 +100,7 @@ function stateOf(tabId: string): RetryState {
       session: null,
       triedModels: [],
       fallbackSwitching: false,
+      recovery: null,
     }
     states.set(tabId, state)
   }
@@ -124,12 +140,192 @@ function ensureSettingsWatch(): void {
   if (stopSettingsWatch) return
   const settings = useOmpSettingsStore()
   stopSettingsWatch = watch(
-    () => settings.autoRetryEnabled,
-    (enabled) => {
+    () => [settings.autoRetryEnabled, settings.autoRetryModelFallback] as const,
+    ([enabled, fallback]) => {
       if (!enabled) clearQueuedRetries()
+      // 关掉降级后，已登记的恢复探测也不该再切模型
+      if (!fallback) {
+        for (const state of states.values()) cancelRecovery(state)
+      }
     },
     { flush: 'sync' },
   )
+}
+
+/** 恢复探测的固定间隔：3 分钟一次（用户要求，不再指数退避） */
+const RECOVERY_INTERVAL_MS = 3 * 60_000
+
+function cancelRecovery(state: RetryState): void {
+  if (state.recovery?.timer) clearTimeout(state.recovery.timer)
+  state.recovery = null
+}
+
+/** 排下一次「原模型是否恢复」的探测（固定 3 分钟；开关关闭时不排） */
+function scheduleRecovery(session: OmpSession, state: RetryState, original: string): void {
+  if (!useOmpSettingsStore().autoRetryRecoverOriginal) return
+  cancelRecovery(state)
+  const recovery: RecoveryState = { original, timer: null, gen: state.gen }
+  state.recovery = recovery
+  recovery.timer = setTimeout(() => {
+    recovery.timer = null
+    void probeRecovery(session, state, recovery, state.gen)
+  }, RECOVERY_INTERVAL_MS)
+}
+
+/** 等会话离开流式 / 引擎退避态（中断是异步生效的） */
+async function waitUntilIdle(session: OmpSession, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const status = session.state.status
+    if (!status.streaming && !status.retrying) return
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+}
+
+/**
+ * 探测原模型：成功则（必要时先中断当前回合）切回并续跑，失败等下一次。
+ *
+ * 会话正在跑 B 的回合时也主动中断 —— 恢复优先于继续用备用模型（用户明确要求）。
+ * 中断后切回原模型，再尝试 `/retry` 续跑被中断的回合；引擎不接受时提示手动继续。
+ */
+async function probeRecovery(
+  session: OmpSession,
+  state: RetryState,
+  recovery: RecoveryState,
+  gen: number,
+): Promise<void> {
+  if (gen !== state.gen || state.recovery !== recovery) return
+  const settings = useOmpSettingsStore()
+  if (!settings.autoRetryModelFallback || !settings.autoRetryRecoverOriginal) {
+    cancelRecovery(state)
+    return
+  }
+  if (session.isDisposed || session.state.status.exited) {
+    cancelRecovery(state)
+    return
+  }
+
+  let result: ProbeModelHealthResult
+  try {
+    result = await probeModelHealth(recovery.original)
+  } catch (error) {
+    result = {
+      ok: false,
+      kind: 'transient',
+      status: null,
+      latencyMs: 0,
+      message: error instanceof Error ? error.message : String(error),
+    }
+  }
+  // await 期间可能被用户接管 / 新降级覆盖：只认自己那条链条
+  if (gen !== state.gen || state.recovery !== recovery) return
+
+  if (!result.ok) {
+    if (result.kind === 'auth' || result.kind === 'unsupported') {
+      pushSystemLine(
+        session.state,
+        i18n.global.t('omp.autoRetryRecoverStopped', {
+          model: selectorDisplayName(recovery.original, settings.providerAliasMap),
+          reason: i18n.global.t(
+            result.kind === 'auth' ? 'omp.autoRetryRecoverReasonAuth' : 'omp.autoRetryRecoverReasonUnsupported',
+          ),
+        }),
+      )
+      cancelRecovery(state)
+      return
+    }
+    scheduleRecovery(session, state, recovery.original)
+    return
+  }
+
+  let interrupted = false
+  if (session.state.status.streaming || session.state.status.retrying) {
+    interrupted = true
+    pushSystemLine(
+      session.state,
+      i18n.global.t('omp.autoRetryRecoverInterrupting', {
+        model: selectorDisplayName(recovery.original, settings.providerAliasMap),
+      }),
+    )
+    try {
+      if (session.state.status.streaming) await session.abort()
+      else await session.abortRetry()
+    } catch (error) {
+      logWarn('auto-retry', '中断当前回合失败', {
+        message: error instanceof Error ? error.message : String(error),
+      })
+    }
+    await waitUntilIdle(session, 5_000)
+  }
+  if (session.isDisposed || session.state.status.exited) return
+
+  await restoreOriginalModel(session, state, recovery)
+
+  // 切回后尝试续跑被中断 / 上次失败的回合；没有可续跑的回合时 retryTurn 返回 false
+  let resumed = false
+  try {
+    resumed = await session.retryTurn()
+  } catch {
+    resumed = false
+  }
+  if (!resumed && interrupted) {
+    pushSystemLine(session.state, i18n.global.t('omp.autoRetryRecoverResumeFailed'))
+  }
+}
+
+/** 切回原模型：与降级同一套收尾（思考档对齐 / 溢出压缩 / 界面同步） */
+async function restoreOriginalModel(
+  session: OmpSession,
+  state: RetryState,
+  recovery: RecoveryState,
+): Promise<void> {
+  const settings = useOmpSettingsStore()
+  state.fallbackSwitching = true
+  try {
+    await session.setModel(recovery.original)
+    await finishFallbackSwitch(session, recovery.original)
+    state.triedModels = []
+    cancelRecovery(state)
+    pushSystemLine(
+      session.state,
+      i18n.global.t('omp.autoRetryRecovered', {
+        model: selectorDisplayName(recovery.original, settings.providerAliasMap),
+      }),
+    )
+  } catch (error) {
+    logWarn('auto-retry', '恢复原模型失败', {
+      target: recovery.original,
+      message: error instanceof Error ? error.message : String(error),
+    })
+    if (state.recovery === recovery) scheduleRecovery(session, state, recovery.original)
+  } finally {
+    state.fallbackSwitching = false
+  }
+}
+
+/**
+ * 切模型后确认界面状态真的跟上了。
+ *
+ * `setModel` 只下发命令，`status.model` 靠引擎 model_changed 帧 + get_state 补拉；
+ * 降级发生在 agent_end 收尾期间，补拉可能被后续帧覆盖，输入栏会继续显示旧模型。
+ * 这里主动刷新并按 selector 校验，最多 6 次（约 1.8 秒）。
+ */
+export async function syncModelView(session: OmpSession, target: string): Promise<boolean> {
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    try {
+      await session.refreshState()
+    } catch {
+      // 刷新失败不是切模型的失败：下一轮再试
+    }
+    if (selectorMatches(session.state.status.model, target)) return true
+    if (attempt < 5) await new Promise((resolve) => setTimeout(resolve, 300))
+  }
+  logWarn('auto-retry', '模型切换后界面状态未同步', {
+    target,
+    actual: session.state.status.model,
+  })
+  toast(i18n.global.t('omp.autoRetryModelSyncFailed'), { type: 'warning' })
+  return false
 }
 
 /** 重置某会话的重试链条（成功、用户接管、预算用尽都走这里） */
@@ -247,41 +443,6 @@ export function clampIntervalSeconds(value: number): number {
   return Math.min(10, Math.max(1, Math.trunc(value)))
 }
 
-/** 模型选择偏好的一条统计（settings.modelChoiceStats 的值） */
-export interface ModelChoiceStat {
-  count: number
-  lastAt: number
-}
-
-/**
- * 自动降级的候选链：模型选择偏好的排序 ∩ 当前会话可用模型。
- *
- * - 排序与选择器顶部「常用模型」一致：选择次数降序、最近使用作平手；
- * - 过滤当前模型与本次链条已试过的模型（`selectorMatches` 兼容裸 id / `provider/id`）；
- * - `available` 由调用方先按禁用供应商过滤，这里只认清单里真实存在的条目，
- *   偏好里被删 / 改名的旧 selector 自然跳过。
- */
-export function rankFallbackCandidates(
-  stats: Readonly<Record<string, ModelChoiceStat>> | undefined,
-  available: ReadonlyArray<{ id: string; provider?: string }>,
-  current: string,
-  tried: readonly string[] = [],
-): string[] {
-  const usable = available.map((model) => (model.provider ? `${model.provider}/${model.id}` : model.id))
-  const blocked = [...tried, current].filter(Boolean)
-  const seen = new Set<string>()
-  const out: string[] = []
-  const entries = Object.entries(stats ?? {}).sort((a, b) => b[1].count - a[1].count || b[1].lastAt - a[1].lastAt)
-  for (const [selector] of entries) {
-    const matched = usable.find((item) => selectorMatches(item, selector))
-    if (!matched || seen.has(matched)) continue
-    if (blocked.some((item) => selectorMatches(item, matched))) continue
-    seen.add(matched)
-    out.push(matched)
-  }
-  return out
-}
-
 /** 降级切换后的收尾：与桌面选择器同一套（思考档对齐 + 溢出压缩） */
 async function finishFallbackSwitch(session: OmpSession, selector: string): Promise<void> {
   const settings = useOmpSettingsStore()
@@ -293,6 +454,8 @@ async function finishFallbackSwitch(session: OmpSession, selector: string): Prom
     profiles: settings.modelProfiles,
   })
   void compactIfModelOverflow(session)
+  // 界面上的模型选择器读 status.model：切完必须确认它真的跟上了目标模型
+  await syncModelView(session, selector)
 }
 
 /**
@@ -335,6 +498,8 @@ async function runFallback(
           n: backupIndex,
         }),
       )
+      // 降级成功：登记「原模型是否恢复」的探测（开关关闭时 scheduleRecovery 自己跳过）
+      scheduleRecovery(session, state, from)
       await continueFailedTurn(session, state.gen)
       return true
     } catch (error) {
@@ -371,11 +536,21 @@ function startFallback(session: OmpSession, state: RetryState): boolean {
     state.triedModels.push(current)
   }
   const available = filterDisabledModels(session.state.models ?? [], settings.disabledProviders)
-  const candidates = rankFallbackCandidates(settings.modelChoiceStats, available, current, state.triedModels)
+  const candidates = fallbackCandidates({
+    mode: settings.modelFallbackMode,
+    chain: settings.customFallbackChain,
+    stats: settings.modelChoiceStats,
+    available,
+    current,
+    tried: state.triedModels,
+  })
   if (candidates.length === 0) {
-    // 只记了起点模型（length 1）说明一次都没切过：此时说「降级到最后一个模型」
-    // 与实际不符，还会和调用方随后写的「重试已达上限」互相矛盾
-    if (state.triedModels.length > 1) {
+    if (settings.modelFallbackMode === 'custom') {
+      // 自定义链为空或全部被跳过：明确告知，不静默回落到偏好模式
+      pushSystemLine(session.state, i18n.global.t('omp.autoRetryFallbackNoCandidate'))
+    } else if (state.triedModels.length > 1) {
+      // 只记了起点模型（length 1）说明一次都没切过：此时说「降级到最后一个模型」
+      // 与实际不符，还会和调用方随后写的「重试已达上限」互相矛盾
       pushSystemLine(
         session.state,
         i18n.global.t('omp.autoRetryFallbackExhausted', { n: state.triedModels.length }),
@@ -459,11 +634,21 @@ export function handleTurnEnd(session: OmpSession, failed: boolean): void {
   }
 
   const code = status.lastErrorStatus
-  if (!shouldRetryCode(code, settings.retryErrorCodes)) return
+  const detail = status.lastErrorText
+  if (!shouldRetryCode(code, settings.retryErrorCodes)) {
+    // 无 HTTP 码的传输层失败（连接被拒 / 超时 / DNS）按状态码匹配的清单永远命中不了，
+    // 但「换模型」正是这类故障的解：引擎已对同一端点重试到预算耗尽才把回合交出来，
+    // 外层再试同模型没有收益。降级开关开启时直接交给降级链；否则维持原样留给用户。
+    if (code === 0 && settings.autoRetryModelFallback && isNetworkFailure(detail)) {
+      clearTimer(state)
+      state.attempts = 0
+      startFallback(session, state)
+    }
+    return
+  }
 
   // 拦截规则优先于错误码：报文里出现「重试也没用」的特征（如限额耗尽、余额不足）时
   // 直接收尾，不再消耗重试次数与等待时间 —— 这类错误等到额度重置才会恢复。
-  const detail = status.lastErrorText
   const blockedBy = firstMatchingBlockRule(detail, settings.retryBlockRules)
   if (blockedBy) {
     pushSystemLine(
@@ -661,7 +846,8 @@ function handleModelSwitched(session: OmpSession): void {
   state.session = session
   // 降级流程自己负责清预算与续跑：这里再走一遍会重复下发 /retry
   if (state.fallbackSwitching) return
-  // 用户手动换模型：新模型是用户的选择，降级链从它重新开始
+  // 用户手动换模型：新模型是用户的选择，既重置降级链，也停止「恢复原模型」的探测
+  cancelRecovery(state)
   state.triedModels = []
   const status = session.state.status
   if (session.isDisposed || status.exited) return
@@ -705,6 +891,7 @@ export function attachAutoRetry(session: OmpSession): void {
       state.session = null
       state.triedModels = []
       state.fallbackSwitching = false
+      cancelRecovery(state)
     }
   }
 }
@@ -713,6 +900,9 @@ export function attachAutoRetry(session: OmpSession): void {
 export function resetAutoRetryForTest(): void {
   stopSettingsWatch?.()
   stopSettingsWatch = null
-  for (const [, state] of states) clearTimer(state)
+  for (const [, state] of states) {
+    clearTimer(state)
+    cancelRecovery(state)
+  }
   states.clear()
 }

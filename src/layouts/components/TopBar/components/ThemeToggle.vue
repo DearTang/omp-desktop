@@ -11,10 +11,6 @@ const { isDark } = storeToRefs(globalStore)
 
 /** 名称描述「点了会怎样」，与被按下的状态无关 */
 const label = computed(() => (isDark.value ? t('nav.switchDark') : t('nav.switchLight')))
-
-function toggle() {
-  globalStore.setGlobalState('isDark', !isDark.value)
-}
 </script>
 
 <template>
@@ -26,6 +22,6 @@ function toggle() {
   <MyIconButton
     :label="label"
     :name="isDark ? 'Sunny' : 'Moon'"
-    @click="toggle"
+    @click="globalStore.toggleTheme()"
   />
 </template>

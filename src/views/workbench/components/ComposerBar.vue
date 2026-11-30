@@ -570,6 +570,32 @@ const fastValue = computed({
   },
 })
 
+/**
+ * 自动降级开关（会话界面快捷入口）：与设置页同一字段。
+ *
+ * 开启时顺带打开「自动重试」总开关——降级挂在外层重试之后，只开降级不开重试
+ * 等于按钮没反应，用户无从判断。
+ */
+const fallbackValue = computed({
+  get: () => settings.autoRetryModelFallback,
+  set: (value: boolean) => {
+    settings.autoRetryModelFallback = value
+    if (value && !settings.autoRetryEnabled) {
+      settings.autoRetryEnabled = true
+      toast(t('omp.autoRetryFallbackEnabledToast'), { type: 'success' })
+    }
+  },
+})
+
+const fallbackTip = computed(() =>
+  t('omp.autoRetryFallbackButtonHint', {
+    mode:
+      settings.modelFallbackMode === 'custom'
+        ? t('omp.autoRetryFallbackModeCustom')
+        : t('omp.autoRetryFallbackModePreference'),
+  }),
+)
+
 const { attachments, images, optimizing, originalPrompt } = extras
 
 /**
@@ -2027,10 +2053,14 @@ defineExpose({
            与左侧图标簇同一个开关位：放不下就一起收进「更多」，
            收完整行只剩核心四项，模型名才不必被截到读不出来。 -->
       <span
-        v-if="!controlsCollapsed && (thinkingOptions.length || fastSupported || slowSupported)"
+        v-if="!controlsCollapsed"
         ref="tailRef"
         class="composer-tail"
       >
+        <!-- 自动降级：低频开关，与极速/低优先级同列；不依赖模型能力，恒显示 -->
+        <MyTooltip :content="fallbackTip" placement="top">
+          <MyToggle v-model="fallbackValue" size="small" :aria-label="t('omp.autoRetryFallbackButton')" />
+        </MyTooltip>
         <!-- 思考等级：可选档位来自 omp 逐模型上报的 thinking.efforts。
              filterable 必须关：EP 筛选输入框默认占位约 150px（size=20），
              不关的话 width:auto 的 trigger 永远比选中文字宽一截。 -->

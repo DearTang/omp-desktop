@@ -280,9 +280,11 @@ ToolsPanel / MarketplaceSourcesDialog / PluginDetailDialog / PluginsPanel）
   **模型选择**（`ModelPicker`）、**快速提示词**（`QuickPromptBar`）。
 - **任务 HUD**（`TaskHudPanel` / `task-hud.ts`）：当前回合工具流与状态。
 - **Git 面板**（`GitPanel` / `GitDiffView` / `GitCommitGraph`）、
-  **终端**（`TerminalDock` / `TerminalView` / `TerminalRunPanel`）。
+  **终端**（`TerminalDock` / `TerminalView` / `TerminalRunLogPanel`）。
 - **弹窗族**：`AboutDialog`、`SessionStatsDialog`、`ScheduleManagerDialog`、
   `QueueEditDialog`、`RecycleBinDialog`（回收站，类型筛选 + 名称搜索）、`GoalChip`（目标设定）。
+- **规则与护栏**（`SessionMemoriesPanel` / `guard-injection.ts`）：会话记忆 +
+  路径护栏，机制见 4.5。
 
 ### 4.3 设置中心（`src/views/settings/index.vue`，19 个 section）
 
@@ -303,6 +305,37 @@ omp 配置 / 子智能体 / MCP / 技能 / 命令 / 钩子 / 工具 / 插件 / �
   不进入壁纸透出档。理由是小窗贴在任意桌面背景上，亮色档的浅色卡片会失去
   边界，而悬浮球的球面是写死的深色渐变、中心数字取 `--text-primary`，
   亮色档下就是深字压深球。主题色相与字号仍跟随（不影响可读性）。
+
+### 4.5 路径护栏与会话围栏
+
+「项目内会话只准改项目内文件」由四层协作完成，改动任何一层前先读全链路：
+
+| 层 | 文件 | 职责 |
+|----|------|------|
+| 数据 | `src/services/omp/session-memories.ts` | `PathGuardrail {name, allow[]}` 按项目存 localStorage，按会话勾选挂载 |
+| 装配 | `src/views/workbench/components/guard-injection.ts` | 合并允许列表 → 系统提示词 + spawn 入参；**无自定义护栏时合成默认围栏 `['**', ...附加目录]`** |
+| 落盘 | `src-tauri/src/path_guard.rs` | `include_str!` 内嵌扩展脚本写到 app_data，spawn 时 `--extension=` + env `OMP_DESKTOP_GUARD_PATHS` |
+| 真拦 | `src-tauri/src/ompdesktop_path_guard.js` | omp 进程内 `pi.on('tool_call')` 拦 `write`/`edit`/`ast_edit` |
+
+默认围栏（2026-11-30 起）的语义与坑：
+
+- **未挂自定义护栏 ≠ 不拦**。默认围栏恒生效：`**` 放行 cwd 内一切，cwd 之外
+  只放行项目根与 `--add-dir` 附加目录。在 A 项目里写 B 项目会先弹窗问你。
+- `**` 只走**相对通道**：`matchesAllowList` 按「目标本身是不是绝对形式」
+  判定 cwd 内外，相对模式不参与 cwd 外目标。把 `**` 放进绝对通道会让
+  `f:/other/x.ts` 也匹配上，默认围栏当场失效。
+- `**` 不放行 `..` 逃逸：`foldSegments` 保留相对路径的前导 `..`，
+  `../other/x.ts` 形式上是相对路径但已逃出 cwd，必须单独拦。
+- 覆盖范围：`write` / `edit`（含 apply_patch 补丁正文里的目标）/ `ast_edit`。
+  **bash 拦不住**（入参只有一条命令串），`learn` / `manage_skill` 也不在覆盖内。
+  抽不出目标路径时 fail-closed 拦下。
+- 放行语义 = **仅此一次**：弹窗答「是」或在对话里说「允许修改 <path>」都只
+  放行那一次，不按目录记住、不跨调用记忆。按目录记住会让围栏对会话失效。
+- 弹窗走 omp 扩展的 `ctx.ui.confirm`（`--mode rpc-ui` 才有）；老 omp 的 rpc
+  模式与 headless 下 UI 是空实现，代码按 `typeof ctx.ui?.confirm === 'function'`
+  探测后回落「模型转述 + 用户打字放行」。
+- 纯逻辑在 `tests/omp-path-guard.test.ts`（45 例），装配层在
+  `tests/omp-session-memories.test.ts`；护栏被改坏时这两个文件先红。
 
 ---
 

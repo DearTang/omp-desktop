@@ -447,6 +447,7 @@ pub fn run() {
                 models::delete_models_provider,
                 models::list_omp_models,
                 models::test_provider_connection,
+                models::probe_model_health,
                 models::import_provider_config,
                 models::export_models_config,
                 apps::open_url,

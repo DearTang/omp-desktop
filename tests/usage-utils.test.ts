@@ -10,6 +10,7 @@ import {
   emptyUsageTokens,
   filterByRange,
   foldPivotRows,
+  modelShortName,
   parseDayKey,
   peakDayTotal,
   pivot,
@@ -299,5 +300,15 @@ describe('用量统计：命名映射', () => {
     expect(projectLabel('F:\\')).toBe('F:')
     expect(projectLabel('unknown')).toBe('')
     expect(projectLabel('')).toBe('')
+  })
+})
+
+describe('用量统计：模型短名', () => {
+  it('modelShortName 去掉供应商前缀，没斜杠的原样返回', () => {
+    expect(modelShortName('anthropic/claude-sonnet-4-5')).toBe('claude-sonnet-4-5')
+    expect(modelShortName('zhipu-coding-plan/glm-4.6')).toBe('glm-4.6')
+    expect(modelShortName('glm-5.3-flash')).toBe('glm-5.3-flash')
+    // 尾部多余斜杠切出空串：回原值，不显示成空白
+    expect(modelShortName('foo/')).toBe('foo/')
   })
 })

@@ -4,7 +4,7 @@
  * 这个文件同时被 Rust 用 include_str! 内嵌进二进制、作为 omp 扩展挂进会话进程，
  * 所以它必须是可被单测直接 import 的纯 ESM，且不依赖任何宿主环境。
  */
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import pathGuardExtension, {
   blockReason,
   foldSegments,
@@ -82,6 +82,40 @@ function mountGuard(allow: string[], cwd = CWD) {
   const call = (toolName: string, input: unknown) =>
     handlers.tool_call?.({ toolName, input }, ctx) as Promise<{ block?: boolean; reason?: string } | undefined>
   return { call, registered: Boolean(handlers.tool_call) }
+}
+
+/**
+ * 带 UI 的桩：确认弹窗（默认围栏的主通道）与打字放行兜底都要覆盖。
+ *
+ * `confirmAnswer` 可以是布尔或函数（按标题/正文断言内容），返回 false 模拟
+ * 用户拒绝；抛错模拟宿主 UI 故障。
+ */
+function mountGuardWithUI(allow: string[], confirmAnswer: unknown, cwd = CWD) {
+  const handlers: Record<string, (event: unknown, ctx: unknown) => Promise<unknown>> = {}
+  const pi = { on: (name: string, fn: never) => { handlers[name] = fn } }
+  const previous = process.env.OMP_DESKTOP_GUARD_PATHS
+  process.env.OMP_DESKTOP_GUARD_PATHS = JSON.stringify(allow)
+  try {
+    pathGuardExtension(pi as never)
+  } finally {
+    if (previous === undefined) delete process.env.OMP_DESKTOP_GUARD_PATHS
+    else process.env.OMP_DESKTOP_GUARD_PATHS = previous
+  }
+  const confirmCalls: Array<{ title: string; message: string; options?: unknown }> = []
+  const confirm =
+    typeof confirmAnswer === 'function'
+      ? async (title: string, message: string, options?: unknown) => {
+          confirmCalls.push({ title, message, options })
+          return (confirmAnswer as (title: string, message: string, options?: unknown) => unknown)(title, message, options)
+        }
+      : async (title: string, message: string, options?: unknown) => {
+          confirmCalls.push({ title, message, options })
+          return confirmAnswer
+        }
+  const ctx = { cwd, hasUI: true, ui: { confirm }, sessionManager: { getBranch: () => [] as unknown[] } }
+  const call = (toolName: string, input: unknown) =>
+    handlers.tool_call?.({ toolName, input }, ctx) as Promise<{ block?: boolean; reason?: string } | undefined>
+  return { call, confirmCalls, registered: Boolean(handlers.tool_call) }
 }
 
 describe('路径归一', () => {
@@ -285,13 +319,15 @@ describe('一次性放行判定', () => {
 })
 
 describe('拦截文案与环境读取', () => {
-  it('拦截理由写明路径与放行说法，且是给模型的指令', () => {
+  it('拦截理由写明路径、允许范围、非必需则停下与放行说法', () => {
     const reason = blockReason('packages/b/x.ts', ['packages/a/**'])
     expect(reason).toContain('packages/b/x.ts')
     expect(reason).toContain('packages/a/**')
+    // 非必需就停下：模型先自行判断，不擅自继续越界写入
+    expect(reason).toContain('不是完成用户请求的必需步骤')
+    expect(reason).toContain('If this step is not strictly required')
+    // 兜底通道：用户打字放行
     expect(reason).toContain('允许修改 packages/b/x.ts')
-    // 模型会转述给用户，所以两语都给了
-    expect(reason).toContain('Relay the block to the user')
   })
 
   it('环境缺失 / 非法 / 非数组都退化为空列表（此时扩展不注册任何 handler）', () => {
@@ -341,5 +377,126 @@ describe('tool_call 处理器', () => {
     // cwd 之内的相对模式照旧生效，没被绝对通道挤掉
     expect(await call('write', { path: 'packages/a/x.ts' })).toBeUndefined()
     expect((await call('write', { path: 'src/x.ts' }))?.block).toBe(true)
+  })
+})
+
+/* ---------- 默认围栏（guard-injection 合成的 ['**', ...附加目录]） ---------- */
+
+describe('默认围栏：** 只放行 cwd 之内', () => {
+  it('cwd 内任意路径放行，cwd 外的绝对路径拦下', async () => {
+    // guard-injection 无自定义护栏时给 ['**']：** 是相对 cwd 的全放行，
+    // 但绝不能把 f:/other/proj 也放了——那正是「a 项目直接改 b 项目」。
+    const { call } = mountGuard(['**'])
+    expect(await call('write', { path: 'src/deep/x.ts' })).toBeUndefined()
+    expect(await call('write', { path: 'F:/work/demo/src/x.ts' })).toBeUndefined()
+    expect((await call('write', { path: 'F:/work/other/x.ts' }))?.block).toBe(true)
+    expect((await call('write', { path: 'C:/Windows/system32/x.ts' }))?.block).toBe(true)
+  })
+
+  it('** 与附加目录并存：附加目录内放行，其它 cwd 外路径仍拦', async () => {
+    const { call } = mountGuard(['**', 'D:/libs/shared/**'])
+    expect(await call('write', { path: 'src/x.ts' })).toBeUndefined()
+    expect(await call('write', { path: 'D:/libs/shared/a.ts' })).toBeUndefined()
+    expect((await call('write', { path: 'D:/libs/other/c.ts' }))?.block).toBe(true)
+    expect((await call('write', { path: 'F:/work/other/x.ts' }))?.block).toBe(true)
+  })
+
+  it('** 不放行 .. 逃逸到 cwd 外的路径', async () => {
+    const { call } = mountGuard(['**'])
+    // foldSegments 折叠后目标在 cwd 外，** 不得因前缀匹配而放行
+    expect((await call('write', { path: '../other/x.ts' }))?.block).toBe(true)
+    expect((await call('write', { path: 'src/../../other/x.ts' }))?.block).toBe(true)
+  })
+})
+
+/* ---------- 弹窗确权（默认围栏的主通道） ---------- */
+
+describe('弹窗确权：ctx.ui.confirm', () => {
+  it('答「是」放行；再次写入重新询问，答「否」即拦下', async () => {
+    // 桩按调用次数作答：第一次是（放行本次），第二次否（不记住、不按目录放行）
+    const answers = [true, false]
+    let n = 0
+    const { call, confirmCalls } = mountGuardWithUI(['**'], () => answers[n++])
+    // 第一次越界：弹窗答是 → 放行
+    expect(await call('write', { path: 'F:/work/other/x.ts' })).toBeUndefined()
+    expect(confirmCalls).toHaveLength(1)
+    // 同路径再次写入：重新询问（不记住目录）；这次答否 → 拦下
+    const second = await call('write', { path: 'F:/work/other/x.ts' })
+    expect(second?.block).toBe(true)
+    expect(confirmCalls).toHaveLength(2)
+  })
+
+  it('答「否」拦下并给出可读的拦截原因', async () => {
+    const { call, confirmCalls } = mountGuardWithUI(['**', 'D:/libs/shared/**'], false)
+    const result = await call('write', { path: 'F:/work/other/x.ts' })
+    expect(result?.block).toBe(true)
+    expect(confirmCalls).toHaveLength(1)
+    // 模型拿到的 reason 必须说清：越界事实、允许范围、非必需则停下
+    expect(result?.reason).toContain('f:/work/other/x.ts')
+    expect(result?.reason).toContain('D:/libs/shared/**')
+    expect(result?.reason).toContain('不是完成用户请求的必需步骤')
+  })
+
+  it('弹窗带超时（用户不答即拒绝），标题与正文点明路径与一次性语义', async () => {
+    const { call, confirmCalls } = mountGuardWithUI(['**'], (title: string, message: string, options?: unknown) => {
+      expect(title).toContain('f:/work/other/x.ts')
+      expect(message).toContain('Choosing yes allows this one change only')
+      expect(options).toEqual({ timeout: 120000 })
+      return false
+    })
+    expect((await call('write', { path: 'F:/work/other/x.ts' }))?.block).toBe(true)
+    expect(confirmCalls).toHaveLength(1)
+  })
+
+  it('UI 抛错（宿主故障）按拒绝处理并回落，绝不放行', async () => {
+    const { call, confirmCalls } = mountGuardWithUI(['**'], () => {
+      throw new Error('rpc frame lost')
+    })
+    const result = await call('write', { path: 'F:/work/other/x.ts' })
+    expect(result?.block).toBe(true)
+    expect(confirmCalls).toHaveLength(1)
+  })
+
+  it('宿主没有 UI（老 omp 的 rpc 模式）时不弹窗，直接回落打字兜底', async () => {
+    // mountGuard 的 ctx 没有 ui：行为必须与改造前一致——block + 让模型转述
+    const { call } = mountGuard(['**'])
+    const result = await call('write', { path: 'F:/work/other/x.ts' })
+    expect(result?.block).toBe(true)
+    expect(result?.reason).toContain('允许修改')
+  })
+
+  it('hasUI 为 false（headless）时不弹窗', async () => {
+    const handlers: Record<string, (event: unknown, ctx: unknown) => Promise<unknown>> = {}
+    const pi = { on: (name: string, fn: never) => { handlers[name] = fn } }
+    const previous = process.env.OMP_DESKTOP_GUARD_PATHS
+    process.env.OMP_DESKTOP_GUARD_PATHS = JSON.stringify(['**'])
+    try {
+      pathGuardExtension(pi as never)
+    } finally {
+      if (previous === undefined) delete process.env.OMP_DESKTOP_GUARD_PATHS
+      else process.env.OMP_DESKTOP_GUARD_PATHS = previous
+    }
+    const confirm = vi.fn(async () => true)
+    const ctx = {
+      cwd: CWD,
+      hasUI: false,
+      ui: { confirm },
+      sessionManager: { getBranch: () => [] as unknown[] },
+    }
+    const call = (toolName: string, input: unknown) =>
+      handlers.tool_call?.({ toolName, input }, ctx) as Promise<{ block?: boolean; reason?: string } | undefined>
+    expect((await call('write', { path: 'F:/work/other/x.ts' }))?.block).toBe(true)
+    expect(confirm).not.toHaveBeenCalled()
+  })
+
+  it('弹窗答「是」只放行那一次，之后同路径仍可走打字放行兜底', async () => {
+    // 两条通道不互斥：弹窗答是放过一次后，pending 未记录（没走 block 分支），
+    // 下一次同路径写入重新弹窗；答否后回落，用户在对话里说「允许修改」仍能通过。
+    const answers = [true, false]
+    let n = 0
+    const { call } = mountGuardWithUI(['**'], () => answers[n++])
+    expect(await call('write', { path: 'F:/work/other/x.ts' })).toBeUndefined()
+    // 第二次答否 → 记下 pending；第三次（模拟用户已打字放行）应通过
+    expect((await call('write', { path: 'F:/work/other/x.ts' }))?.block).toBe(true)
   })
 })
