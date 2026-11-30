@@ -1,9 +1,14 @@
 <script setup lang="ts">
 /**
- * 侧栏「今日用量」：当日 Token 总量 + 对话次数，按「类型 / 模型」两个维度看占比环与明细。
+ * 侧栏「今日用量」：当日 Token 总量 + 对话次数，按「类型 / 模型」两个维度看占比与明细。
  *
  * 数据源与设置页「使用统计」是同一个 `get_usage_stats`（Rust 侧按文件 (mtime, size)
  * 缓存，重复调用只重读变化过的文件）；这里只取今日的桶，计算复用 `@/utils/usage`。
+ *
+ * 两套主题（设置 → 外观切换，`settings.usageWidgetTheme`），同一份数据与刷新纪律：
+ * - compact：数字独占一行当唯一主角 → 6px 整宽比例条 → 明细；维度用文字 tab。
+ * - classic：总量与标题同行 → 56px 环形图 + 实心分段控件 → 明细。
+ * 列表模板只写一份，两套主题靠根节点 `.is-<theme>` 的 grid / 行高覆盖区分。
  *
  * 刷新节拍与右侧悬浮球同拍：间隔取 `quotaRefreshIntervalMs()`（配额轮询的统一节奏，
  * 耗尽降频时两边一起变），入口刷新信号（usageRefreshTick）到来时立即重拉。
@@ -30,12 +35,13 @@ const RING_R = 24.5
 const RING_CIRC = 2 * Math.PI * RING_R
 const RING_GAP = 1.5
 const MIN_SHARE = 0.015
-/** 模型档列表高 94px、每行 30px：超过 3 行才会内滚动 */
+/** 模型档列表容高 = 3 行：超过 3 个模型才内滚动 */
 const MODEL_ROWS_VISIBLE = 3
 
 const { t } = useLocale()
 const settings = useOmpSettingsStore()
 const dim = ref<UsageDim>('models')
+const theme = computed(() => settings.usageWidgetTheme)
 
 const dimOptions = computed(() => [
   { label: t('omp.todayUsageDimKinds'), value: 'kinds' },
@@ -92,15 +98,30 @@ function colorOf(index: number): string {
   return `var(${CHART_PALETTE_TOKENS[index % CHART_PALETTE_TOKENS.length]})`
 }
 
-/** 环的分段：零值项不画；顶部起顺时针，段间留 RING_GAP */
-const segments = computed(() => {
-  const values =
-    dim.value === 'kinds'
-      ? kindItems.value.map((item) => item.value)
-      : modelItems.value.map((item) => item.value)
-  const total = values.reduce((sum, value) => sum + value, 0)
+/** 当前维度下各分项用量，环与比例条共用一份，避免两套主题各算一遍 */
+const chartValues = computed(() =>
+  dim.value === 'kinds'
+    ? kindItems.value.map((item) => item.value)
+    : modelItems.value.map((item) => item.value),
+)
+
+const chartTotal = computed(() => chartValues.value.reduce((sum, value) => sum + value, 0))
+
+/** 比例条（compact）：零值项不画；段宽按占比 flex-grow，2px 间隙由 CSS gap 出 */
+const barSegments = computed(() =>
+  chartValues.value
+    .map((value, index) => ({
+      index,
+      share: chartTotal.value > 0 ? value / chartTotal.value : 0,
+    }))
+    .filter((segment) => segment.share > 0),
+)
+
+/** 环的分段（classic）：零值项不画；顶部起顺时针，段间留 RING_GAP */
+const ringSegments = computed(() => {
+  const values = chartValues.value
   const shares = values.map((value) =>
-    value > 0 && total > 0 ? Math.max(value / total, MIN_SHARE) : 0,
+    value > 0 && chartTotal.value > 0 ? Math.max(value / chartTotal.value, MIN_SHARE) : 0,
   )
   const shareSum = shares.reduce((sum, share) => sum + share, 0)
   let offset = 0
@@ -114,7 +135,8 @@ const segments = computed(() => {
   return all.filter((segment) => segment.length > 0)
 })
 
-const ringLabel = computed(() => {
+/** 环与比例条共用的读屏文案 */
+const chartLabel = computed(() => {
   const items =
     dim.value === 'kinds'
       ? kindItems.value.map((item) => `${item.label} ${formatPercent(item.percent)}`)
@@ -169,19 +191,19 @@ watch(
 </script>
 
 <template>
-  <section class="wb-usage" :aria-label="t('omp.todayUsageTitle')">
-    <div class="wb-usage-total">
-      <strong class="wb-usage-title">{{ t('omp.todayUsageTitle') }}</strong>
-      <span class="wb-usage-total-value">{{ formatTokenCount(kinds.total) }}</span>
-      <span class="wb-usage-total-unit">tokens</span>
-      <span class="wb-usage-total-meta">{{ t('omp.todayUsageConversations', { n: kinds.messages }) }}</span>
-    </div>
-    <div class="wb-usage-body">
+  <section class="wb-usage" :class="`is-${theme}`" :aria-label="t('omp.todayUsageTitle')">
+    <template v-if="theme === 'classic'">
+      <div class="wb-usage-total">
+        <strong class="wb-usage-title">{{ t('omp.todayUsageTitle') }}</strong>
+        <span class="wb-usage-total-value">{{ formatTokenCount(kinds.total) }}</span>
+        <span class="wb-usage-total-unit">tokens</span>
+        <span class="wb-usage-total-meta">{{ t('omp.todayUsageConversations', { n: kinds.messages }) }}</span>
+      </div>
       <div class="wb-usage-side">
-        <svg class="wb-usage-ring" viewBox="0 0 56 56" width="56" height="56" role="img" :aria-label="ringLabel">
+        <svg class="wb-usage-ring" viewBox="0 0 56 56" width="56" height="56" role="img" :aria-label="chartLabel">
           <circle class="wb-usage-ring-track" cx="28" cy="28" :r="RING_R" />
           <circle
-            v-for="(segment, index) in segments"
+            v-for="(segment, index) in ringSegments"
             :key="index"
             class="wb-usage-ring-seg"
             cx="28"
@@ -196,142 +218,201 @@ watch(
         </svg>
         <MySegmented :model-value="dim" :options="dimOptions" size="small" block @update:model-value="onDimChange" />
       </div>
-      <ul
-        class="wb-usage-list"
-        :class="{ 'is-two': dim === 'models' }"
-        :tabindex="listScrollable ? 0 : undefined"
-      >
-        <li v-if="isEmpty" class="wb-usage-empty">{{ t('omp.todayUsageEmpty') }}</li>
-        <template v-else-if="dim === 'kinds'">
-          <li
-            v-for="(item, index) in kindItems"
-            :key="item.key"
-            class="wb-usage-row"
-            :title="`${item.label} ${formatTokenCount(item.value)} tokens · ${formatPercent(item.percent)}`"
+    </template>
+    <template v-else>
+      <div class="wb-usage-head">
+        <span class="wb-usage-label">{{ t('omp.todayUsageTitle') }}</span>
+        <div class="wb-usage-tabs">
+          <button
+            v-for="option in dimOptions"
+            :key="option.value"
+            type="button"
+            class="wb-usage-tab"
+            :class="{ 'is-on': dim === option.value }"
+            :aria-pressed="dim === option.value"
+            @click="onDimChange(option.value)"
           >
-            <span class="wb-usage-dot" :style="{ background: colorOf(index) }" />
-            <span class="wb-usage-name">{{ item.label }}</span>
-            <span class="wb-usage-value">{{ formatTokenCount(item.value) }}</span>
-            <span class="wb-usage-pct">{{ formatPercent(item.percent) }}</span>
-          </li>
-        </template>
-        <template v-else>
-          <li
-            v-for="(item, index) in modelItems"
-            :key="item.key"
-            class="wb-usage-row is-two"
-            :title="`${item.fullId} ${formatTokenCount(item.value)} tokens · ${formatPercent(item.percent)}`"
-          >
-            <span class="wb-usage-dot" :style="{ background: colorOf(index) }" />
-            <span class="wb-usage-main">
-              <span class="wb-usage-line">
-                <span class="wb-usage-name">{{ item.name }}</span>
-                <span class="wb-usage-pct">{{ formatPercent(item.percent) }}</span>
-              </span>
-              <span class="wb-usage-sub">
-                <span class="wb-usage-sub-value">{{ formatTokenCount(item.value) }}</span>
-                <span v-if="item.provider" class="wb-usage-sub-provider">· {{ item.provider }}</span>
-              </span>
+            {{ option.label }}
+          </button>
+        </div>
+      </div>
+      <div class="wb-usage-hero">
+        <span class="wb-usage-hero-value">{{ formatTokenCount(kinds.total) }}</span>
+        <span class="wb-usage-hero-unit">tokens</span>
+        <span class="wb-usage-conv">{{ t('omp.todayUsageConversations', { n: kinds.messages }) }}</span>
+      </div>
+      <div class="wb-usage-bar" role="img" :aria-label="chartLabel">
+        <i
+          v-for="segment in barSegments"
+          :key="segment.index"
+          class="wb-usage-bar-seg"
+          :style="{ flexGrow: segment.share, background: colorOf(segment.index) }"
+        />
+      </div>
+    </template>
+    <ul
+      class="wb-usage-list"
+      :class="{ 'is-two': dim === 'models' }"
+      :tabindex="listScrollable ? 0 : undefined"
+    >
+      <li v-if="isEmpty" class="wb-usage-empty">{{ t('omp.todayUsageEmpty') }}</li>
+      <template v-else-if="dim === 'kinds'">
+        <li
+          v-for="(item, index) in kindItems"
+          :key="item.key"
+          class="wb-usage-row"
+          :title="`${item.label} ${formatTokenCount(item.value)} tokens · ${formatPercent(item.percent)}`"
+        >
+          <span class="wb-usage-dot" :style="{ background: colorOf(index) }" />
+          <span class="wb-usage-name">{{ item.label }}</span>
+          <span class="wb-usage-value">{{ formatTokenCount(item.value) }}</span>
+          <span class="wb-usage-pct">{{ formatPercent(item.percent) }}</span>
+        </li>
+      </template>
+      <template v-else>
+        <li
+          v-for="(item, index) in modelItems"
+          :key="item.key"
+          class="wb-usage-row is-two"
+          :title="`${item.fullId} ${formatTokenCount(item.value)} tokens · ${formatPercent(item.percent)}`"
+        >
+          <span class="wb-usage-dot" :style="{ background: colorOf(index) }" />
+          <span class="wb-usage-main">
+            <span class="wb-usage-line">
+              <span class="wb-usage-name">{{ item.name }}</span>
+              <span class="wb-usage-pct">{{ formatPercent(item.percent) }}</span>
             </span>
-          </li>
-        </template>
-      </ul>
-    </div>
+            <span class="wb-usage-sub">
+              <span class="wb-usage-sub-value">{{ formatTokenCount(item.value) }}</span>
+              <span v-if="item.provider" class="wb-usage-sub-provider">· {{ item.provider }}</span>
+            </span>
+          </span>
+        </li>
+      </template>
+    </ul>
   </section>
 </template>
 
 <style scoped lang="scss">
+/* 根节点用 grid：紧凑档单列流式；经典档两列（76px 侧列 + 明细），列表模板因此只写一份 */
 .wb-usage {
   flex: none;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   padding: $space-2 $space-3;
   border-top: 1px solid var(--border-subtle);
 }
 
-.wb-usage-title {
-  font-size: $fs-sm;
-  font-weight: 600;
-  color: var(--text-primary);
-}
+/* ============================ 紧凑档（默认） ============================ */
 
-.wb-usage-total {
+.wb-usage-head {
   display: flex;
-  align-items: baseline;
-  gap: $space-1;
-  margin-bottom: $space-2;
-  white-space: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: $space-2;
+  margin-bottom: 6px;
 }
 
-.wb-usage-total-value {
-  font-family: $font-mono;
-  font-size: $fs-lg;
-  font-weight: 700;
-  color: var(--text-primary);
-  font-variant-numeric: tabular-nums;
-}
-
-.wb-usage-total-unit {
+.wb-usage-label {
   font-size: $fs-xs;
   color: var(--text-tertiary);
 }
 
-.wb-usage-total-meta {
-  margin-left: auto;
+/* 维度切换：文字 tab。不用实心分段控件——那一块的面积和总量相当，会把焦点抢走 */
+.wb-usage-tabs {
+  display: flex;
+  gap: 10px;
+}
+
+.wb-usage-tab {
+  appearance: none;
+  padding: 0 0 3px;
+  border: 0;
+  border-bottom: 1.5px solid transparent;
+  background: none;
+  font: inherit;
   font-size: $fs-xs;
-  color: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
-}
+  line-height: 1;
+  color: var(--text-tertiary);
+  cursor: pointer;
+  transition: color $duration-base $ease-out;
 
-.wb-usage-body {
-  display: flex;
-  align-items: center;
-  gap: $space-2;
-}
+  &:hover {
+    color: var(--text-secondary);
+  }
 
-/* 左列：环在上、「类型 | 模型」切换在下。切换控件用 block 占满列宽、内边距收到 4px，
-   76px 才放得下两个 13px 字——列宽直接决定右侧列表剩多少，别随手加宽 */
-.wb-usage-side {
-  flex: none;
-  width: 76px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
+  &.is-on {
+    color: var(--text-primary);
+    border-bottom-color: var(--accent);
+  }
 
-  /* 带上 .is-small 才压得过 myui 自己的 `.my-segmented.is-small .my-segmented__item`（同为 0,3,0 时它后加载会赢） */
-  :deep(.my-segmented.is-small .my-segmented__item) {
-    padding: 0 $space-1;
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    border-radius: $radius-sm;
   }
 }
 
-/* 环只当占比图形：从顶部起画，旋转 -90° */
-.wb-usage-ring {
-  flex: none;
-  display: block;
-  transform: rotate(-90deg);
+.wb-usage-hero {
+  display: flex;
+  align-items: baseline;
+  gap: $space-1;
+  margin-bottom: 6px;
+  white-space: nowrap;
 }
 
-.wb-usage-ring-track,
-.wb-usage-ring-seg {
-  fill: none;
-  stroke-width: 7;
+.wb-usage-hero-value {
+  font-family: $font-mono;
+  font-size: $fs-2xl;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
 }
 
-.wb-usage-ring-track {
-  stroke: var(--bg-elevated);
+.wb-usage-hero-unit {
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
 }
 
-/* 列表区高 94px：类型档 4 行 × 22px、模型档 3 行 × 30px 都刚好铺满，超出内滚动 */
+.wb-usage-conv {
+  margin-left: auto;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 比例条：6px 一眼占比，替掉经典档 56px 的环（环要一整列，明细只能挤在右边） */
+.wb-usage-bar {
+  display: flex;
+  gap: 2px;
+  height: 6px;
+  margin-bottom: 6px;
+  border-radius: $radius-full;
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.wb-usage-bar-seg {
+  flex-basis: 0;
+  flex-shrink: 1;
+  min-width: 2px;
+  border-radius: $radius-full;
+}
+
+/* ============================ 明细列表（两档共用） ============================ */
+
+/* 容高 = 9 个 $fs-xs（约 3 行模型行）：3 行整行可见，第 4 行起内滚动。
+   写死 px 会在大字号下滑杆调大后切掉半行 */
 .wb-usage-list {
-  flex: 1 1 0;
   min-width: 0;
-  height: 94px;
+  max-height: calc($fs-xs * 9);
   margin: 0;
   padding: 0;
   list-style: none;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
   overflow-y: auto;
   overscroll-behavior: contain;
 
@@ -347,7 +428,7 @@ watch(
   display: flex;
   align-items: center;
   gap: $space-1;
-  height: 22px;
+  min-height: 21px;
   border-radius: $radius-sm;
   font-size: $fs-xs;
   transition: background $duration-base $ease-out;
@@ -381,13 +462,13 @@ watch(
 }
 
 .wb-usage-value {
-  color: var(--text-secondary);
+  color: var(--text-tertiary);
 }
 
 .wb-usage-pct {
-  width: 34px;
+  width: 36px;
   text-align: right;
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
 }
 
 .wb-usage-empty {
@@ -396,11 +477,11 @@ watch(
   color: var(--text-tertiary);
 }
 
-/* 模型行：名称 + 占比一行、用量 · 供应商一行（2px 上边距 + 两行 14px = 30px） */
+/* 模型行：名称 + 占比一行、用量 · 供应商一行；行高随字号阶梯走，不写死 px */
 .wb-usage-row.is-two {
-  height: 30px;
   align-items: flex-start;
-  padding-top: 2px;
+  gap: 6px;
+  padding: 2px 0;
 
   .wb-usage-dot {
     margin-top: 5px;
@@ -412,12 +493,13 @@ watch(
   min-width: 0;
   display: flex;
   flex-direction: column;
-  line-height: 14px;
+  gap: 1px;
+  line-height: 1.2;
 }
 
 .wb-usage-line {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   gap: $space-1;
 }
 
@@ -444,15 +526,141 @@ watch(
   text-overflow: ellipsis;
 }
 
-/* 窄档（≤258px，与 .wb-sidebar 的 @container 阈值同源）：环与列表并排放不下，环居中、列表铺满 */
-@container sidebar (max-width: 258px) {
-  .wb-usage-body {
+/* ============================ 经典档 ============================ */
+/* 严格复原旧观感：总行与标题同行、56px 环、实心分段控件、30px 两行明细、94px 列表。
+   所有覆盖都挂在 .is-classic 下，避免顶回紧凑档 */
+
+.wb-usage.is-classic {
+  grid-template-columns: 76px minmax(0, 1fr);
+  column-gap: $space-2;
+  align-items: center;
+
+  .wb-usage-total {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: baseline;
+    gap: $space-1;
+    margin-bottom: $space-2;
+    white-space: nowrap;
+  }
+
+  .wb-usage-title {
+    font-size: $fs-sm;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .wb-usage-total-value {
+    font-family: $font-mono;
+    font-size: $fs-lg;
+    font-weight: 700;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .wb-usage-total-unit {
+    font-size: $fs-xs;
+    color: var(--text-tertiary);
+  }
+
+  .wb-usage-total-meta {
+    margin-left: auto;
+    font-size: $fs-xs;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* 环在上、「类型 | 模型」切换在下；切换用 block 占满列宽、内边距收到 4px，
+     76px 才放得下两个 13px 字 */
+  .wb-usage-side {
+    grid-column: 1;
+    width: 100%;
+    display: flex;
     flex-direction: column;
-    gap: $space-2;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+
+    :deep(.my-segmented.is-small .my-segmented__item) {
+      padding: 0 $space-1;
+    }
+  }
+
+  /* 环只当占比图形：从顶部起画，旋转 -90° */
+  .wb-usage-ring {
+    flex: none;
+    display: block;
+    transform: rotate(-90deg);
+  }
+
+  .wb-usage-ring-track,
+  .wb-usage-ring-seg {
+    fill: none;
+    stroke-width: 7;
+  }
+
+  .wb-usage-ring-track {
+    stroke: var(--bg-elevated);
   }
 
   .wb-usage-list {
-    flex: none;
+    grid-column: 2;
+    height: 94px;
+    max-height: none;
+  }
+
+  .wb-usage-row {
+    height: 22px;
+    min-height: 0;
+    gap: $space-1;
+  }
+
+  .wb-usage-row.is-two {
+    height: 30px;
+    padding: 2px 0 0;
+    gap: $space-1;
+  }
+
+  .wb-usage-value {
+    color: var(--text-secondary);
+  }
+
+  .wb-usage-pct {
+    width: 34px;
+    color: var(--text-tertiary);
+  }
+
+  .wb-usage-main {
+    gap: 0;
+    line-height: 14px;
+  }
+}
+
+/* 窄档（≤258px，与 .wb-sidebar 的 @container 阈值同源）：
+   紧凑档总量与对话次数一行放不下 → 对话次数下沉为第二行；
+   经典档放不下侧列 → 回落单列，环与切换居中、明细整宽 */
+@container sidebar (max-width: 258px) {
+  .wb-usage.is-compact .wb-usage-hero {
+    flex-wrap: wrap;
+    row-gap: 2px;
+  }
+
+  .wb-usage.is-compact .wb-usage-conv {
+    flex-basis: 100%;
+    margin-left: 0;
+  }
+
+  .wb-usage.is-classic {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .wb-usage.is-classic .wb-usage-side {
+    width: auto;
+    justify-self: center;
+  }
+
+  .wb-usage.is-classic .wb-usage-list {
+    grid-column: 1;
     width: 100%;
   }
 }

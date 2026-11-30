@@ -93,9 +93,9 @@ describe('select 分支：自定义回答换题清空', () => {
     await flushPromises()
     await flushPromises()
 
-    typeInto('.select-custom input', '第一题的答案')
+    typeInto('.option-custom input', '第一题的答案')
     await flushPromises()
-    expect((document.querySelector('.select-custom input') as HTMLInputElement).value).toBe('第一题的答案')
+    expect((document.querySelector('.option-custom input') as HTMLInputElement).value).toBe('第一题的答案')
 
     // omp 收卷后发下一题的新帧：题干与选项都不同，必然判为换题
     const second = questionFrame('ui-sel-2', '第 2 题', ['C', 'D'])
@@ -103,7 +103,7 @@ describe('select 分支：自定义回答换题清空', () => {
     await flushPromises()
     await flushPromises()
 
-    expect((document.querySelector('.select-custom input') as HTMLInputElement).value, '换题必须清空').toBe('')
+    expect((document.querySelector('.option-custom input') as HTMLInputElement).value, '换题必须清空').toBe('')
 
     wrapper.unmount()
     host.remove()
@@ -115,7 +115,7 @@ describe('select 分支：自定义回答换题清空', () => {
     await flushPromises()
     await flushPromises()
 
-    typeInto('.select-custom input', '第一题的答案')
+    typeInto('.option-custom input', '第一题的答案')
     await flushPromises()
 
     // 第 2 题选项完全相同，只有题干不同——问卷里完全可能这样问
@@ -124,7 +124,7 @@ describe('select 分支：自定义回答换题清空', () => {
     await flushPromises()
     await flushPromises()
 
-    expect((document.querySelector('.select-custom input') as HTMLInputElement).value, '题干不同即换题').toBe('')
+    expect((document.querySelector('.option-custom input') as HTMLInputElement).value, '题干不同即换题').toBe('')
     expect(document.querySelector('.ui-request-message')?.textContent, '题干应已换成第 2 题').toContain('还要哪些能力')
 
     wrapper.unmount()
@@ -137,7 +137,7 @@ describe('select 分支：自定义回答换题清空', () => {
     await flushPromises()
     await flushPromises()
 
-    typeInto('.select-custom input', '补充说明')
+    typeInto('.option-custom input', '补充说明')
     await flushPromises()
     // omp 勾选后重发的同题帧：id 变（omp 重发即新请求）、题干不变、checkedIndices 变
     const continuation = { ...questionFrame('ui-multi-2', '要装哪些依赖？', ['vue', 'pinia']), checkedIndices: [0] }
@@ -145,7 +145,7 @@ describe('select 分支：自定义回答换题清空', () => {
     await flushPromises()
     await flushPromises()
 
-    expect((document.querySelector('.select-custom input') as HTMLInputElement).value, '同题续帧不清空').toBe('补充说明')
+    expect((document.querySelector('.option-custom input') as HTMLInputElement).value, '同题续帧不清空').toBe('补充说明')
 
     wrapper.unmount()
     host.remove()
@@ -158,7 +158,7 @@ describe('select 分支：输入控件内方向键归光标', () => {
     await flushPromises()
     await flushPromises()
 
-    const input = document.querySelector('.select-custom input') as HTMLInputElement
+    const input = document.querySelector('.option-custom input') as HTMLInputElement
     input.focus()
     await flushPromises()
     const before = [...document.querySelectorAll('.ui-request-card')].findIndex((node) =>

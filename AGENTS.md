@@ -89,6 +89,8 @@
 
 ## 导航
 
+- 流程库（可复用任务）：侧栏「流程库」入口，数据与运行链路见 `docs/flow-library.md`
+  （技能/命令为真相，流程库只编目；重复提问与工作流进「待确认」，不自动写盘）。
 - 动态工作流（DAG 面板 ↔ 脚本引擎）→ `docs/dynamic-workflows.md`（链路、目录、排障）。
 - 排查「应用为什么占这么多内存」→ `scripts/perf-tree.ps1`（进程树按子树汇总；
   分类口径与单测在 `src-tauri/src/perf.rs`）。

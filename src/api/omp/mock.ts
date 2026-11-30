@@ -422,12 +422,18 @@ function scriptedAnswer(tabId: string, promptId: unknown, message: string): void
     return
   }
   // 表单（form）剧本：omp 19.1.0+ 的 ask 工具把整份提问塞进一段 <form> HTML
-  // （多选 checkbox + 预勾的推荐项）。UiRequestDialog 的 form 分支没有别的预览
-  // 入口，「推荐」徽章同行、多选方形选框都靠这条链路肉眼验（2026-11-28 用户报）。
+  // （单选 radio、多选 checkbox + 预勾的推荐项）。UiRequestDialog 的 form 分支
+  // 没有别的预览入口：「推荐」徽章同行、方形/圆形选框、每组末尾的「自定义回答」
+  // 都靠这条链路肉眼验（2026-11-28 用户报）。
   if (message.includes('表单')) {
     frame(tabId, { type: 'agent_start' })
     const html = [
       '<form>',
+      '<fieldset><legend>主要使用的编辑器</legend>',
+      '<label><input type="radio" name="editor" value="vscode" checked> VS Code</label>',
+      '<label><input type="radio" name="editor" value="cursor"> Cursor</label>',
+      '<label><input type="radio" name="editor" value="zed"> Zed</label>',
+      '</fieldset>',
       '<fieldset><legend>你处于哪个年龄段（可多选）</legend>',
       '<label><input type="checkbox" name="age" value="18-22"> 18–22，学生/刚入行</label>',
       '<label><input type="checkbox" name="age" value="28-32" checked> 28–32，主力开发、开始搭工具链</label>',
@@ -435,6 +441,12 @@ function scriptedAnswer(tabId: string, promptId: unknown, message: string): void
       '</fieldset>',
       '<fieldset><legend>补充线索</legend>',
       '<label>从业年限 <input type="text" name="years"></label>',
+      '</fieldset>',
+      '<fieldset><legend>附图</legend>',
+      // 1×1 PNG：ask 弹窗里的插图预览（AppImageViewer）只能在真实弹窗链路里验，
+      // 这段就是它的预览入口——打开后要能点关闭 / 空白处退出（reka 弹窗会把
+      // body 锁成 pointer-events:none，查看器必须自己恢复指针事件）
+      '<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==" alt="预览插图">',
       '</fieldset>',
       '</form>',
     ].join('')
@@ -1818,6 +1830,18 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
       } as T
     case 'list_capabilities':
       return MOCK_CAPABILITIES as T
+    case 'skill_list_files':
+      return {
+        dir: `C:\\Users\\you\\.omp\\agent\\skills\\${String(args.name ?? 'demo-skill')}`,
+        files: [{ path: 'SKILL.md', bytes: 1200, mtimeMs: Date.now() }],
+        backups: [],
+      } as T
+    case 'read_capability_file':
+      return '# 预览示例\n\n## 何时使用\n\n浏览器预览里的技能正文示例。\n' as T
+    case 'skill_write_file':
+      return String(args.relPath ?? 'scripts/file.mjs') as T
+    case 'skill_restore_backup':
+      return undefined as T
     case 'workflow_capabilities':
       return { version: 1, features: ['dag', 'typed-actor', 'journal', 'artifact', 'resume'], maxConcurrency: 4, formats: ['json'] } as T
     case 'workflow_list_saved':

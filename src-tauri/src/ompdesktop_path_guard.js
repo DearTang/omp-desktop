@@ -84,7 +84,8 @@ const GUARD_TEXTS = {
     dialogMessage: (relPath, allow, outside) =>
       [
         targetSentence(relPath, outside, true),
-        `当前允许范围：${allow.join('、') || '无'}`,
+        // 默认围栏的项目内通配是 `**`，直接展示会让用户以为是某个叫 `**` 的目录
+        `当前允许范围：${allow.map((p) => (p === '**' ? '本项目目录内（**）' : p)).join('、') || '无'}`,
         '',
         '请选择放行范围：',
         ...GUARD_TEXTS.zh.optionOrder.map(
@@ -102,7 +103,7 @@ const GUARD_TEXTS = {
         relPath +
         '」，然后你重试同一个操作即可通过一次。',
     ].join('\n'),
-    unparsedTarget: (toolName) => `<${toolName}> 的目标路径（无法从工具入参中解析）`,
+    unparsedTarget: (toolName) => `${toolName} 调用的目标路径（未能识别）`,
   },
   en: {
     options: {
@@ -123,7 +124,7 @@ const GUARD_TEXTS = {
     dialogMessage: (relPath, allow, outside) =>
       [
         targetSentence(relPath, outside, false),
-        `Currently allowed: ${allow.join(', ') || '(none)'}`,
+        `Currently allowed: ${allow.map((p) => (p === '**' ? 'the project directory (**)' : p)).join(', ') || '(none)'}`,
         '',
         'Pick a scope:',
         ...GUARD_TEXTS.en.optionOrder.map(
@@ -142,7 +143,7 @@ const GUARD_TEXTS = {
         relPath +
         '」 and retry the same operation exactly once.',
     ].join('\n'),
-    unparsedTarget: (toolName) => `<${toolName}> target path (could not be parsed from the tool input)`,
+    unparsedTarget: (toolName) => `the target path of the ${toolName} call (unrecognized)`,
   },
 }
 
@@ -172,6 +173,49 @@ function guardLocaleOf(env = typeof process !== 'undefined' ? process.env : {}) 
 /* ------------------------------------------------------------------ *
  * 纯逻辑（导出以便单测直接跑这个文件）
  * ------------------------------------------------------------------ */
+
+/** hashline 文件头的快照标记：`#` + 4 位十六进制（omp 的 HL_FILE_HASH_SEP + HL_FILE_HASH_LENGTH） */
+const HASHLINE_TAG_RE = /#[0-9A-Fa-f]{4}$/
+
+/**
+ * 剥掉 hashline 的 `[path#TAG]` 包装，返回文件系统路径。
+ *
+ * hashline 模式（omp 的默认编辑模式）下，`read` 输出的文件头与 `write`/`edit`
+ * 的 `path` 都可能是 `[PATH#TAG]` 形态，omp 执行前自己 unwrap——但扩展收到的是
+ * **原始参数**，不剥就会把 `[f:/outside/x.ts#A1B2]` 当成项目内的相对路径
+ * （首字符是 `[`，不是盘符），`**` 放行，实际落盘却在项目外：护栏被绕过。
+ *
+ * 只认严格形态 `[path]` / `[path#XXXX]`：形状不符（选择器、非 4 位 tag、
+ * 无 tag 却含 `#`）原样返回，避免把合法文件名改成别的路径。
+ */
+export function unwrapHashlineHeaderPath(raw) {
+  if (typeof raw !== 'string') return raw
+  const trimmed = raw.trimEnd()
+  if (trimmed.length < 3 || trimmed[0] !== '[' || trimmed[trimmed.length - 1] !== ']') return raw
+  const inner = trimmed.slice(1, -1)
+  const tag = HASHLINE_TAG_RE.exec(inner)
+  const path = tag ? inner.slice(0, tag.index) : inner
+  if (!path || (!tag && path.includes('#'))) return raw
+  return path
+}
+
+/**
+ * hashline **补丁头**里的路径：去 tag、去成对引号。
+ * 与 `unwrapHashlineHeaderPath` 分开是因为补丁头允许引号（omp 的 header 解析
+ * 会剥成对引号），而工具参数里的 `path` 不会带引号。
+ */
+function hashlineHeaderPath(body) {
+  let trimmed = body.trim()
+  if (!trimmed) return ''
+  const tag = HASHLINE_TAG_RE.exec(trimmed)
+  let path = tag ? trimmed.slice(0, tag.index) : trimmed
+  if (path.length >= 2) {
+    const quote = path[0]
+    if ((quote === '"' || quote === "'") && path[path.length - 1] === quote) path = path.slice(1, -1)
+  }
+  // 与 omp 的 header 解析一致：无 4 位 tag 时整段就是路径，`#` 可以是文件名的一部分
+  return path
+}
 
 /**
  * 把路径统一成正斜杠、小写盘符、去掉 ./ 前缀。
@@ -401,6 +445,28 @@ export function parsePatchPaths(text) {
   }
   for (const m of text.matchAll(/^\*\*\*\s+(?:Add|Update|Delete)\s+File:\s*(.+)$/gm)) push(m)
   for (const m of text.matchAll(/^\*\*\*\s+Move\s+to:\s*(.+)$/gm)) push(m)
+  // hashline：文件头 `[PATH#TAG]` 独占一行，body 行一律以 `+` 开头，不会误判成头；
+  // `MV DEST` 只在 hashline 节内出现——用 `*** ` 行重置，避免把 apply_patch
+  // 的上下文行（例如 ` MV x`）误当成移动目标。
+  let inHashline = false
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.replace(/\r$/, '')
+    if (line.startsWith('*** ')) {
+      inHashline = false
+      continue
+    }
+    if (line.startsWith('[') && line.endsWith(']')) {
+      const path = hashlineHeaderPath(line.slice(1, -1))
+      if (path) out.push(path)
+      inHashline = true
+      continue
+    }
+    const trimmed = line.trim()
+    if (inHashline && trimmed.startsWith('MV ')) {
+      const path = hashlineHeaderPath(trimmed.slice(3))
+      if (path) out.push(path)
+    }
+  }
   return out
 }
 
@@ -413,7 +479,7 @@ export function targetPathsOf(toolName, input) {
   if (!input || typeof input !== 'object') return []
   switch (toolName) {
     case 'write': {
-      if (typeof input.path === 'string' && input.path) return [input.path]
+      if (typeof input.path === 'string' && input.path) return [unwrapHashlineHeaderPath(input.path)]
       return []
     }
     case 'edit': {
@@ -421,7 +487,14 @@ export function targetPathsOf(toolName, input) {
       // 合法路径，同时在 input 的补丁正文里写 `*** Update File: <白名单外路径>`，
       // 整条护栏就被绕过了（补丁正文里的目标此前从不被检查）。
       const targets = []
-      if (typeof input.path === 'string' && input.path) targets.push(input.path)
+      // path 可能是 hashline 的 `[PATH#TAG]` 包装（omp 执行前自己剥，扩展拿到的是原文）
+      if (typeof input.path === 'string' && input.path) targets.push(unwrapHashlineHeaderPath(input.path))
+      // omp 对多文件 hashline 补丁补的派生字段（此时没有 path）
+      if (Array.isArray(input.paths)) {
+        for (const p of input.paths) {
+          if (typeof p === 'string' && p) targets.push(unwrapHashlineHeaderPath(p))
+        }
+      }
       // apply_patch / hashline / sloppy：整段补丁塞在一个 input 字符串里
       if (typeof input.input === 'string') targets.push(...parsePatchPaths(input.input))
       return targets
@@ -584,13 +657,8 @@ export default function pathGuardExtension(pi) {
     // 按 fail-closed 拦下让人说明，不能因为「没匹配到违规项」就放行。
     // 抽不出路径就没有「项目外文件」可言，不参与会话级放行。
     if (paths.length === 0) {
-      return deny(
-        ctx,
-        `<${event.toolName}>`,
-        '',
-        false,
-        text.blockReason(text.unparsedTarget(event.toolName), allow),
-      )
+      const label = text.unparsedTarget(event.toolName)
+      return deny(ctx, label, '', false, text.blockReason(label, allow))
     }
 
     const cwd = ctx && ctx.cwd ? ctx.cwd : ''

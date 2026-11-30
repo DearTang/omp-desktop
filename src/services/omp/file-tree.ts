@@ -32,20 +32,38 @@ export const FILE_TREE_OPEN_EVENT = 'omp:open-file-tree'
  */
 export const FILE_PREVIEW_OPEN_EVENT = 'omp:open-file-preview'
 
-/** 会话正文路径 → 工作区相对路径；落在工作区外的绝对路径返回 null。
+/** 一次可预览的文件定位：读它时作为根传给 Rust 命令的目录 + 相对该根的路径 */
+export interface PreviewFileTarget {
+  /** 会话工作区，或某个附加目录（omp `--add-dir` 的根） */
+  root: string
+  /** 相对 root 的路径，`/` 分隔 */
+  path: string
+}
+
+/** 会话正文路径 → 可预览的根与相对路径；工作区与附加目录之外返回 null。
  *
- * 相对路径原样返回（真正的边界校验在 Rust 侧 `read_project_file`）；
+ * 相对路径以会话工作区为根（真正的边界校验在 Rust 侧 `read_project_file`）；
+ * 绝对路径依次对主目录、附加目录做前缀匹配，命中的那个目录就是预览的根——
+ * Rust 命令只收「根内相对路径」，附加目录的文件只能以它自己为根去读。
  * `~/...` 无法可靠映射到工作区，按工作区外处理。
  */
-export function workspaceRelativeFile(cwd: string, raw: string): string | null {
+export function previewFileTarget(
+  cwd: string,
+  extraDirs: readonly string[],
+  raw: string,
+): PreviewFileTarget | null {
   const path = raw.trim().replace(/\\/g, '/')
   if (!path) return null
-  if (!/^(?:[A-Za-z]:\/|\/|~\/)/.test(path)) return path
+  if (!/^(?:[A-Za-z]:\/|\/|~\/)/.test(path)) return { root: cwd, path }
   if (path.startsWith('~/')) return null
-  const home = cwd.trim().replace(/\\/g, '/').replace(/\/+$/, '')
-  if (!home) return null
-  if (!path.toLowerCase().startsWith(`${home.toLowerCase()}/`)) return null
-  return path.slice(home.length + 1)
+  const lower = path.toLowerCase()
+  for (const root of [cwd, ...extraDirs]) {
+    const home = root.trim().replace(/\\/g, '/').replace(/\/+$/, '')
+    if (!home) continue
+    // 带上分隔符比较：`F:/tmp2` 不能被 `F:/tmp` 命中
+    if (lower.startsWith(`${home.toLowerCase()}/`)) return { root, path: path.slice(home.length + 1) }
+  }
+  return null
 }
 
 /** 单个目录的直接子项（Rust `DirEntryHit` 的 camelCase 形态） */

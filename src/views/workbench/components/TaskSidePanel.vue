@@ -178,6 +178,7 @@ function closeTab(): void {
 /** 关闭文件预览（预览组件自己的返回 / 关闭按钮）：草稿确认已在组件内做过 */
 function closeFilePreview(): void {
   sessionUi.value.focusedFilePath = ''
+  sessionUi.value.focusedFileRoot = ''
   sessionUi.value.focusedFileLine = 0
   sessionUi.value.focusedFileEndLine = 0
   sessionUi.value.fileDraftDirty = false
@@ -185,6 +186,7 @@ function closeFilePreview(): void {
 
 /** 从文件树打开文件：树没有行号概念，清掉上一次正文双击留下的定位行 */
 function openFileFromTree(path: string): void {
+  sessionUi.value.focusedFileRoot = ''
   sessionUi.value.focusedFilePath = path
   sessionUi.value.focusedFileLine = 0
   sessionUi.value.focusedFileEndLine = 0
@@ -343,7 +345,7 @@ function focusRun(id: string): void {
         <FileViewPane
           v-else-if="props.workspace"
           class="side-files-view"
-          :cwd="props.workspace"
+          :cwd="sessionUi.focusedFileRoot || props.workspace"
           :path="sessionUi.focusedFilePath"
           :target-line="sessionUi.focusedFileLine"
           :target-end-line="sessionUi.focusedFileEndLine"

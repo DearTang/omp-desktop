@@ -82,7 +82,7 @@ function footerConfirm(): HTMLButtonElement | null {
 }
 
 function typeIntoCustom(value: string): void {
-  const input = document.querySelector('.select-custom input') as HTMLInputElement | null
+  const input = document.querySelector('.option-custom input') as HTMLInputElement | null
   if (!input) throw new Error('找不到自定义回答输入框')
   const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set
   setter?.call(input, value)
@@ -224,13 +224,13 @@ describe('harness ask 的多选形态', () => {
     await flushPromises()
     await flushPromises()
 
-    const marker = document.querySelector('.select-custom .option-radio')
+    const marker = document.querySelector('.option-custom .option-radio')
     expect(marker?.classList.contains('is-on'), '空输入不算选中').toBe(false)
 
     typeIntoCustom('都要')
     await flushPromises()
-    expect(document.querySelector('.select-custom .option-radio')?.classList.contains('is-on')).toBe(true)
-    expect(document.querySelector('.select-custom')?.classList.contains('is-chosen')).toBe(true)
+    expect(document.querySelector('.option-custom .option-radio')?.classList.contains('is-on')).toBe(true)
+    expect(document.querySelector('.option-custom')?.classList.contains('is-chosen')).toBe(true)
 
     wrapper.unmount()
     host.remove()

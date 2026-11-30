@@ -275,6 +275,13 @@ export interface OmpFormField {
   numeric: boolean
   /** choice 的选项表（radio 一组共享同一个 name） */
   options: OmpFormOption[]
+  /**
+   * 这组选项是否接受「Other」自由回答：radio/checkbox 组、选项数 ≥ 2、且没有
+   * 以 Other 开头的选项（与 omp `parseHtmlForm` 的 `ChoiceField.other` 同规则）。
+   * 提交时一个不匹配任何选项 value 的字符串即被 omp 当成 Other 文本；select
+   * 控件不支持。
+   */
+  other: boolean
   /** text 的初值（value 属性 / textarea 内容） */
   value: string
   placeholder: string
@@ -1463,6 +1470,8 @@ export interface SkillEntry {
   pluginName?: string
   /** 插件版本；仅 source==='plugin' 有值 */
   pluginVersion?: string
+  /** SKILL.md 修改时间（ms，0 = 取不到） */
+  mtimeMs?: number
 }
 
 /**
@@ -1488,6 +1497,31 @@ export interface ResourceEntry {
   /** config.yml disabledExtensions 中的 id，启停操作以此为准 */
   extensionId: string
   disabled: boolean
+  /** 文件修改时间（ms，0 = 取不到） */
+  mtimeMs?: number
+}
+
+/** 技能目录内的一个文件（Rust skill_list_files） */
+export interface SkillFileEntry {
+  /** 相对技能目录的路径（/ 分隔） */
+  path: string
+  bytes: number
+  mtimeMs: number
+}
+
+/** 一份可回滚的技能备份 */
+export interface SkillBackupEntry {
+  /** 时间戳 id（YYYY-MM-DD_HHmmss[-毫秒]） */
+  id: string
+  createdAt: number
+  bytes: number
+}
+
+/** 技能目录文件与备份快照 */
+export interface SkillFilesSnapshot {
+  dir: string
+  files: SkillFileEntry[]
+  backups: SkillBackupEntry[]
 }
 
 /** 能力清单快照（Rust list_capabilities） */

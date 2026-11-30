@@ -1127,6 +1127,8 @@ function confirmAsk(): void {
 interface FormDraft {
   choice: string[]
   text: string
+  /** choice 组的「自定义回答」文本（omp 侧为 Other 自由条目，仅 field.other 时有值） */
+  custom: string
 }
 
 const formDrafts = ref<Record<string, FormDraft>>({})
@@ -1144,9 +1146,10 @@ function resetFormDrafts(): void {
             ? preselected.map((option) => option.value)
             : preselected.slice(0, 1).map((option) => option.value),
           text: '',
+          custom: '',
         }
       } else {
-        drafts[field.name] = { choice: [], text: field.value }
+        drafts[field.name] = { choice: [], text: field.value, custom: '' }
       }
     }
   }
@@ -1467,12 +1470,12 @@ function confirmEditor() {
 function formDraft(name: string): FormDraft {
   const existing = formDrafts.value[name]
   if (existing) return existing
-  const created: FormDraft = { choice: [], text: '' }
+  const created: FormDraft = { choice: [], text: '', custom: '' }
   formDrafts.value = { ...formDrafts.value, [name]: created }
   return created
 }
 
-function toggleFormChoice(field: OmpFormField, value: string): void {
+function toggleFormChoice(field: OmpFormField, value: string, event: MouseEvent): void {
   const draft = formDraft(field.name)
   if (field.multi) {
     draft.choice = draft.choice.includes(value)
@@ -1482,6 +1485,32 @@ function toggleFormChoice(field: OmpFormField, value: string): void {
     // 单选点已选项 = 保持（HTML radio 同款；空答案交给 omp 默认值，不产生歧义）
     draft.choice = [value]
   }
+  // 单选：选项与自定义回答互斥，点选项即放弃自定义文本。多选：两者是并列的
+  // 额外项（buildFormData 会一起提交），保留用户已输入的文本。
+  if (field.other && !field.multi) draft.custom = ''
+  // 单选让焦点跟到被点项：全局 pointer 焦点守卫（usePointerFocusGuard）吃掉了点击的
+  // 默认聚焦，焦点会留在打开时落的预选项上——它保持 :focus 高亮像「还选着」，
+  // 紧接着的 Enter 还会把答案改回预选项再提交（2026-11-30 用户报）。
+  if (!field.multi) (event.currentTarget as HTMLElement | null)?.focus()
+  formDrafts.value = { ...formDrafts.value, [field.name]: draft }
+}
+
+/**
+ * 聚焦「自定义回答」= 选中这一项。单选里它是排他的：不清掉已选选项，卡片上会
+ * 同时亮着两个答案，用户不知道发出去的是哪个。多选保留已勾项——omp 的自定义
+ * 文本就是额外一项。
+ */
+function focusFormCustom(field: OmpFormField): void {
+  if (!field.other || field.multi) return
+  const draft = formDraft(field.name)
+  if (draft.choice.length === 0) return
+  draft.choice = []
+  formDrafts.value = { ...formDrafts.value, [field.name]: draft }
+}
+
+function updateFormCustom(field: OmpFormField, value: string): void {
+  const draft = formDraft(field.name)
+  draft.custom = value
   formDrafts.value = { ...formDrafts.value, [field.name]: draft }
 }
 
@@ -1504,7 +1533,9 @@ const formIncomplete = computed(() => {
     for (const field of section.fields) {
       if (!field.required) continue
       const draft = formDraft(field.name)
-      if (field.kind === 'choice' && draft.choice.length === 0) return true
+      if (field.kind === 'choice' && draft.choice.length === 0 && !(field.other && draft.custom.trim())) {
+        return true
+      }
       if (field.kind === 'text' && !draft.text.trim()) return true
     }
   }
@@ -1522,7 +1553,17 @@ function buildFormData(sections: OmpFormSection[]): Record<string, string | numb
       const draft = formDrafts.value[field.name]
       if (!draft) continue
       if (field.kind === 'choice') {
-        const value = formChoiceValue(field, draft.choice)
+        const custom = field.other ? draft.custom.trim() : ''
+        // 自定义文本在 omp 侧是「不匹配任何选项的自由条目」：单选取代选项值，
+        // 多选作为额外一项。与已选值同文时不重复发（重复条目会被判 unexpected）。
+        const chosen = !custom
+          ? draft.choice
+          : field.multi
+            ? draft.choice.includes(custom)
+              ? draft.choice
+              : [...draft.choice, custom]
+            : [custom]
+        const value = formChoiceValue(field, chosen)
         if (value !== undefined) data[field.name] = value
       } else if (field.numeric && draft.text.trim() !== '' && Number.isFinite(Number(draft.text))) {
         data[field.name] = Number(draft.text)
@@ -1645,7 +1686,7 @@ function confirmForm(): void {
              有内容即视为选中 Other：行首勾选框与选项同款；✕ 清空后即未选中。 -->
         <div
           v-if="selectHasOther"
-          class="select-custom"
+          class="option-custom"
           :class="{ 'is-chosen': selectCustomText.trim().length > 0 }"
         >
           <span
@@ -1842,7 +1883,7 @@ function confirmForm(): void {
                   :disabled="option.disabled"
                   :aria-checked="formDraft(field.name).choice.includes(option.value)"
                   :role="field.multi ? 'checkbox' : 'radio'"
-                  @click="toggleFormChoice(field, option.value)"
+                  @click="toggleFormChoice(field, option.value, $event)"
                 >
                   <span
                     class="option-radio"
@@ -1872,6 +1913,44 @@ function confirmForm(): void {
                     </span>
                   </span>
                 </button>
+                <!-- 「自定义回答」：与选项卡片同构的一行（同样的标记、内距与选中态）。
+                     聚焦即选中——omp 把不匹配任何选项的提交值当成 Other 文本；
+                     单选互斥（聚焦清空已选项），多选作为额外一项（见 buildFormData）。 -->
+                <div
+                  v-if="field.other"
+                  class="option-custom"
+                  :class="{ 'is-chosen': formDraft(field.name).custom.trim().length > 0 }"
+                >
+                  <span
+                    class="option-radio"
+                    :class="{ 'is-on': formDraft(field.name).custom.trim().length > 0 }"
+                    :data-marker="field.multi ? 'checkbox' : 'radio'"
+                    aria-hidden="true"
+                  >
+                    <svg
+                      v-if="field.multi"
+                      class="option-check"
+                      viewBox="0 0 12 12"
+                      width="10"
+                      height="10"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    >
+                      <path d="M2 6.5 4.5 9 10 3.5" />
+                    </svg>
+                  </span>
+                  <MyInput
+                    :model-value="formDraft(field.name).custom"
+                    clearable
+                    :aria-label="t('omp.askCustomLabel')"
+                    :placeholder="t('omp.formCustomPlaceholder')"
+                    @focus="focusFormCustom(field)"
+                    @update:model-value="(value: string) => updateFormCustom(field, value)"
+                  />
+                </div>
               </div>
               <!-- text：单行输入 / 多行 textarea -->
               <MyTextArea
@@ -2140,9 +2219,10 @@ function confirmForm(): void {
   outline: none;
 }
 
-/* harness ask 的常驻自定义回答：与选项卡片同构（边框/内距/圆点栅格一致），
- * 有内容即勾（选中态同 is-checked：强调边框 + 淡青底）。 */
-.select-custom {
+/* 常驻自定义回答：与选项卡片同构（边框/内距/圆点栅格一致），
+ * 有内容即勾（选中态同 is-active：强调边框 + 淡青底）。
+ * select（harness ask 单题）与 form（radio/checkbox 组的 Other）共用。 */
+.option-custom {
   display: flex;
   align-items: flex-start;
   gap: $space-3;
@@ -2206,6 +2286,16 @@ function confirmForm(): void {
 .ui-request-card.is-active {
   border-color: var(--accent);
   background: color-mix(in oklab, var(--accent) 12%, transparent);
+}
+
+/* 单选卡片「有焦点但未选中」只给焦点环，不画选中底色：Tab 等路径仍会让焦点与
+   选中分家，同款底色会被当成「上一个选项还选着」（2026-11-30 用户报）。
+   多选保留同款底色：焦点与勾选本就两回事，靠对勾区分。 */
+.ui-request-card[role='radio']:focus:not(.is-active) {
+  border-color: var(--border-subtle);
+  background: var(--bg-surface);
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 /* 拒绝项：高亮时换成危险色，避免「高亮=许可」的误读 */

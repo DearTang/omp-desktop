@@ -9,3 +9,9 @@ import { ref } from 'vue'
 
 /** 工作流中心弹窗是否展开 */
 export const workflowCenterOpen = ref(false)
+
+/**
+ * 打开工作流中心时要落到的工作流名（流程库的「重复工作流」候选跳转时写入）：
+ * 非空则直接进「运行记录」页并选中其最近一次运行。一次性，面板读取后即清空。
+ */
+export const workflowCenterFocus = ref('')

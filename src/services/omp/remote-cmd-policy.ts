@@ -120,6 +120,10 @@ const DENY: Record<string, true> = {
   // 登录捕获流：在桌面端弹出捕获窗口并落凭据，远程触发属凭据获取面
   'open_login_capture': true,
   'login_capture_profiles_set': true,
+  // 技能附件：source_path 由调用方给，复制进技能目录后又能被 read_capability_file
+  // 读回——等于任意绝对路径读取通道（与 read_project_file 同级）。远程端没有本地
+  // 文件选择器（pickFiles 走浏览器 input，拿到的不是绝对路径），UI 本来就用不到。
+  'skill_write_file': true,
 }
 
 /** 命中了 read 前缀、但仍按 write 处理的例外。 */
@@ -195,6 +199,8 @@ const WRITE_EXPLICIT: Record<string, true> = {
   'save_skill': true,
   'delete_skill': true,
   'set_skill_enabled': true,
+  // 流程库：备份回滚会覆盖技能文件（目录与备份 id 都受 Rust 侧校验，无任意路径）
+  'skill_restore_backup': true,
   'set_resource_enabled': true,
   'delete_resource': true,
   'save_command': true,
@@ -344,6 +350,10 @@ const READ_EXPLICIT: Record<string, true> = {
   'git_remote_url': true,
   'git_worktree_list': true,
   'skill_security_state': true,
+  // 技能目录文件清单（只列路径/大小/时间，不读内容）：流程库详情页用
+  'skill_list_files': true,
+  // 技能/命令目录内的文本预览：Rust 侧 canonicalize 后限定在能力目录与扩展名白名单
+  'read_capability_file': true,
   // 其余只读但命名不带 read/list 前缀的
   'skill_catalog_get_patch': true,
   // npm 描述译文缓存：只读本地缓存文件

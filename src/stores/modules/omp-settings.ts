@@ -18,6 +18,9 @@ export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhi
 export const WORKBENCH_SIDEBAR_MIN_WIDTH = 220
 export const WORKBENCH_SIDEBAR_MAX_WIDTH = 420
 
+/** 侧栏「今日用量」主题：紧凑 = 比例条 + 文字切换；经典 = 环形图 + 分段控件 */
+export type UsageWidgetTheme = 'compact' | 'classic'
+
 /**
  * 日志保留天数的回落默认：后端不可用（浏览器预览）时的初值。
  * 真值以后端 `app_log_settings` 为准，保留期由后端巡检线程直接消费。
@@ -483,6 +486,8 @@ export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
     sidebarWidth: 260,
     /** 工作台侧栏「今日用量」模块是否展开（页脚开关切换，持久化） */
     usageWidgetOpen: true,
+    /** 「今日用量」主题（设置 → 外观切换，持久化）；两套共用同一份数据与刷新纪律 */
+    usageWidgetTheme: 'compact' as UsageWidgetTheme,
     /** 底部终端面板高度（拖拽上沿调整，持久化） */
     terminalDockHeight: 280,
     /**
@@ -752,6 +757,11 @@ export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
         WORKBENCH_SIDEBAR_MAX_WIDTH,
         Math.max(WORKBENCH_SIDEBAR_MIN_WIDTH, Math.round(width)),
       )
+    },
+
+    /** 「今日用量」主题（设置 → 外观）；未知值回落紧凑档 */
+    setUsageWidgetTheme(theme: UsageWidgetTheme) {
+      this.usageWidgetTheme = theme === 'classic' ? 'classic' : 'compact'
     },
 
     /** 更新模型档案（元数据），缺失字段用默认值补齐 */

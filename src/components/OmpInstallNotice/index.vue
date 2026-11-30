@@ -96,6 +96,9 @@ function retry(): void {
   left: $space-4;
   bottom: $space-4;
   z-index: 2000;
+  /* 安装引导不能被一个对话弹窗卡住：reka 弹窗锁 body 的 pointer-events，
+     这一层在 #app 内会继承 none，这里恢复。 */
+  pointer-events: auto;
   display: flex;
   flex-direction: column;
   gap: $space-2;

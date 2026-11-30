@@ -215,6 +215,35 @@ describe('UiRequestDialog form 分支', () => {
     wrapper.unmount()
   })
 
+  /**
+   * 鼠标点另一张单选卡：焦点要跟到被点项。全局 pointer 焦点守卫吃掉了点击的
+   * 默认聚焦，此前焦点留在预选项上——它保持 :focus 高亮像「还选着」，紧接着的
+   * Enter 还会把答案改回预选项再提交（2026-11-30 用户报）。
+   */
+  it('鼠标切换单选后焦点跟到被点项，Enter 提交的是被点项', async () => {
+    const { respondUi, state } = sessionWithForm(FORM_HTML)
+    const wrapper = mountDialog({ state, respondUi })
+    await flushPromises()
+
+    const groups = [...document.querySelectorAll<HTMLElement>('.ui-request-options--cards')]
+    const radios = [...groups[0]!.querySelectorAll<HTMLButtonElement>('.ui-request-card')]
+    radios[0]!.focus()
+    // happy-dom 的 click() 不搬焦点，与守卫生效后的鼠标点击同形
+    radios[1]!.click()
+    await flushPromises()
+
+    expect(document.activeElement, '焦点跟到被点项').toBe(radios[1])
+    expect(radios.map((node) => node.classList.contains('is-active'))).toEqual([false, true])
+
+    // Enter = 选中焦点项并交卷：提交的必须是被点的 checkout，不是预选的 worktree
+    radios[1]!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    await flushPromises()
+    const data = respondUi.mock.calls.at(-1)?.[1].data as Record<string, unknown>
+    expect(data.branchOnOpen).toBe('checkout')
+
+    wrapper.unmount()
+  })
+
   it('焦点不在选项上时，↓ 从已选中项起步（FORM_HTML 的已选项恰在第 0 位）', async () => {
     const { respondUi, state } = sessionWithForm(FORM_HTML)
     const wrapper = mountDialog({ state, respondUi })

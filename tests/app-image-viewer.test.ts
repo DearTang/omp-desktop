@@ -156,6 +156,15 @@ describe('AppImageViewer 图片查看器', () => {
     wrapper.unmount()
   })
 
+  it('根节点显式恢复指针事件：ask 弹窗锁 body 时不继承 none', () => {
+    // reka 的 DialogContent 会把 body 设成 pointer-events:none，Teleport 到 body 的
+    // 查看器整层失效（按钮 / 空白关闭 / 拖拽 / 滚轮），只有 Esc 还能用。
+    // happy-dom 不做样式继承，这条只能在源码层面兜住（2026-11-30 用户报）。
+    const source = readSource('src/components/AppImageViewer.vue')
+    const root = /\.app-image-viewer\s*\{[^}]*\}/.exec(source)?.[0] ?? ''
+    expect(root).toContain('pointer-events: auto')
+  })
+
   // 欢迎页输入栏（workbench/index.vue）是会话输入栏（ComposerBar.vue）的复刻件，
   // 两处图片缩略图必须走同一只查看器。旧版各自带 320px 悬停弹层「看不清」，
   // 改版时只改了会话态、欢迎页漏网——这里按全仓扫描兜住，再复制一份也会红。

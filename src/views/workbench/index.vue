@@ -28,6 +28,8 @@ import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { isWorktreeWorkspace, rememberWorktreeOwner, sameWorkspacePath, worktreeOwnerOf } from '@/services/omp/worktree-owners'
 import { useOmpTerminalStore } from '@/stores/modules/omp-terminal'
 import { useOmpPromptsStore } from '@/stores/modules/omp-prompts'
+import { useOmpFlowLibraryStore } from '@/stores/modules/omp-flow-library'
+import { requestFlowCompose } from '@/services/omp/flow-library-request'
 import { OMP_OPEN_TARGETS, OPEN_TARGET_LABEL_KEYS, type OmpOpenTarget } from '@/config/ompOpen'
 import { askToolAppendPrompt, challengeGateAppendPrompt, communicationAppendPrompt, outputLanguageAppendPrompt, sessionInjectSoftLimit, verificationLoopAppendPrompt } from '@/config/ompSettings'
 import { composePersonaPromptFor, resolveSessionPersona, rekeySessionPersona, setSessionPersona } from '@/stores/modules/omp-personas'
@@ -118,7 +120,7 @@ import VsCodeIcon from './components/VsCodeIcon.vue'
 import { composerStateKey, discardComposerState, useComposerExtras } from './components/composer-extras'
 import { discardSessionUi, useSessionUi } from './components/session-ui-state'
 import { claimPendingJump } from './components/pending-jump'
-import { FILE_PREVIEW_OPEN_EVENT, FILE_TREE_OPEN_EVENT, workspaceRelativeFile } from '@/services/omp/file-tree'
+import { FILE_PREVIEW_OPEN_EVENT, FILE_TREE_OPEN_EVENT, previewFileTarget } from '@/services/omp/file-tree'
 import { GIT_PANEL_OPEN_EVENT } from '@/services/omp/git-workspace'
 import { workflowCenterOpen } from '@/services/omp/workflow-center'
 import { buildPlanFeedback, writePlanNotes, type PlanAnnotationDraft } from '@/services/omp/plan-annotations'
@@ -932,6 +934,7 @@ const currentProjectType = computed(() => projectsStore.projectTypeOf(currentPro
 /* ---------- 业务类型失效校验：业务类型被删除后，启动该项目会话时要求重选 ---------- */
 
 const promptsStore = useOmpPromptsStore()
+const flowLibraryStore = useOmpFlowLibraryStore()
 
 /** 会话统计弹窗开关（顶部项目名旁按钮） */
 const statsOpen = ref(false)
@@ -1148,6 +1151,15 @@ function toggleTerminal() {
 /** 任务面板「我的终端」行：打开底部终端面板（面板已收起时展开；不重复新建 tab） */
 function openMyTerminal() {
   if (!terminalStore.open) terminalStore.toggle(terminalOwnerKey.value, currentProjectPath.value)
+}
+
+/** 「存为流程」：把当前会话标题带进流程库新建草稿，正文由用户在编辑器里补 */
+function onSaveFlow(): void {
+  const title = activeTask.value?.title || t('omp.flowUnnamed')
+  requestFlowCompose({
+    title,
+    description: t('omp.flowCaptureDesc', { title }),
+  })
 }
 
 /**
@@ -2185,6 +2197,7 @@ function onOpenFileTree(event: Event): void {
     if (!confirmed) return
     sessionUi.value.fileDraftDirty = false
     sessionUi.value.focusedFilePath = ''
+    sessionUi.value.focusedFileRoot = ''
     sessionUi.value.focusedFileLine = 0
     sessionUi.value.focusedFileEndLine = 0
     sessionUi.value.sideTab = 'files'
@@ -2218,13 +2231,19 @@ function onOpenFilePreview(event: Event): void {
     toast(t('omp.fileTreeNeedWorkspace'), { type: 'info' })
     return
   }
-  const relative = workspaceRelativeFile(cwd, raw)
-  if (!relative) {
+  const target = previewFileTarget(cwd, projectsStore.projectExtraDirsOf(cwd), raw)
+  if (!target) {
     toast(t('omp.filePreviewOutside'), { type: 'info' })
     return
   }
+  // 主目录的文件仍用空串表示（FileViewPane 回落到会话工作区）；附加目录显式记住根
+  const root = sameWorkspacePath(target.root, cwd) ? '' : target.root
   // 同一个文件再双击：只更新定位行并切回 tab，不弹「丢弃草稿」
-  if (relative === sessionUi.value.focusedFilePath && sessionUi.value.sideTab === 'files') {
+  if (
+    target.path === sessionUi.value.focusedFilePath &&
+    root === sessionUi.value.focusedFileRoot &&
+    sessionUi.value.sideTab === 'files'
+  ) {
     sessionUi.value.focusedFileLine = line
     sessionUi.value.focusedFileEndLine = endLine
     return
@@ -2232,7 +2251,8 @@ function onOpenFilePreview(event: Event): void {
   void confirmDiscardFileDraft().then((confirmed) => {
     if (!confirmed) return
     sessionUi.value.fileDraftDirty = false
-    sessionUi.value.focusedFilePath = relative
+    sessionUi.value.focusedFileRoot = root
+    sessionUi.value.focusedFilePath = target.path
     sessionUi.value.focusedFileLine = line
     sessionUi.value.focusedFileEndLine = endLine
     sessionUi.value.sideTab = 'files'
@@ -2257,6 +2277,7 @@ watch(currentProjectPath, () => {
   // 会话态由会话自己的 side state 承载，面板随会话卸载，不用在这里清。
   if (!activeTask.value) {
     sessionUi.value.focusedFilePath = ''
+    sessionUi.value.focusedFileRoot = ''
     sessionUi.value.focusedFileLine = 0
     sessionUi.value.focusedFileEndLine = 0
   }
@@ -2586,6 +2607,22 @@ async function sendWelcomeMessage(queueTexts: string[] = []) {
     creating.value = false
   }
 }
+
+/** 流程库运行请求：面板写入 store，这里消费一次后按模式发送或回填。
+ *  路由只带 flow id 作为触发信号；真正的文本在 store 里，避免把长正文塞进 URL。 */
+watch(
+  // t 是「再跑一次同一流程」的信号：task/flow 都不变时也要触发（否则第二次点运行无反应）
+  () => [route.query.task, route.query.flow, route.query.t] as const,
+  async ([task, flow]) => {
+    if (route.path !== '/workbench' || !flow || task !== 'new') return
+    const request = flowLibraryStore.consumeRun()
+    if (!request) return
+    if (request.cwd) settings.setActiveWorkspace(request.cwd)
+    welcomeDraft.value = request.text
+    if (request.mode === 'send') await sendWelcomeMessage()
+  },
+  { immediate: true },
+)
 
 /** 欢迎态提示词优化：优化期间不允许发送 */
 async function optimizeWelcomeDraft() {
@@ -3592,6 +3629,7 @@ onBeforeUnmount(() => {
               @open-memories="sessionUi.memoriesOpen = true"
               @manage-models="openModelSettings"
               @open-terminal="openMyTerminal"
+              @save-flow="onSaveFlow"
             >
               <!-- 快捷提示词收进输入卡顶部（embedded：去自带内边距，间距由卡片 gap 承担）。
                    必须走 #prompts 具名插槽——直接当子元素会落进默认插槽，ComposerBar 不渲染默认插槽 -->
@@ -5003,6 +5041,11 @@ onBeforeUnmount(() => {
 
 .welcome-send-btn .send-btn-icon {
   display: inline-flex;
+}
+
+/* 与会话输入栏 .send-btn-icon 同规则：暗色主题下纸飞机跟随界面文字色 */
+html.dark .welcome-send-btn:not(.is-disabled) .send-btn-icon {
+  color: var(--text-primary);
 }
 
 .welcome-quick {

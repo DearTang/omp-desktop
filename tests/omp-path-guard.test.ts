@@ -16,6 +16,7 @@ import pathGuardExtension, {
   targetPathsOf,
   textOfMessage,
   toPosix,
+  unwrapHashlineHeaderPath,
 } from '../src-tauri/src/ompdesktop_path_guard.js'
 import { applyFrame, createTranscriptState } from '@/services/omp/transcript'
 import type { RawFrame } from '@/api/omp/types'
@@ -65,6 +66,29 @@ describe('edit 护栏端到端：补丁里的白名单外路径必须被拦', ()
       input: '*** Update File: packages/a/other.ts\n+x',
     })
     expect(result?.block).toBeFalsy()
+  })
+})
+
+describe('hashline 包装不能绕过护栏（omp 默认编辑模式）', () => {
+  it('write 的 `[项目外绝对路径#TAG]` 必须被拦：剥掉包装后它不在 cwd 内', async () => {
+    // 修前：首字符 `[` 让它看起来是相对路径，默认围栏 `**` 放行；
+    // omp 执行前 unwrap 成 f:/work/other/x.ts，写到项目外。
+    const { call } = mountGuard(['**'])
+    const result = await call('write', { path: '[F:/work/other/x.ts#A1B2]' })
+    expect(result?.block).toBe(true)
+    expect(result?.reason).toContain('f:/work/other/x.ts')
+  })
+
+  it('hashline 补丁指向白名单外 → 拦截；白名单内 → 放行', async () => {
+    const { call } = mountGuard(['packages/**'])
+    const outside = await call('edit', {
+      input: '*** Begin Patch\n[secrets/leak.ts#A1B2]\nPUT 1.=1:\n+x\n*** End Patch',
+    })
+    expect(outside?.block).toBe(true)
+    const inside = await call('edit', {
+      input: '*** Begin Patch\n[packages/a/x.ts#A1B2]\nPUT 1.=1:\n+x\n*** End Patch',
+    })
+    expect(inside?.block).toBeFalsy()
   })
 })
 
@@ -337,6 +361,49 @@ describe('工具目标路径抽取', () => {
     expect(targetPathsOf('edit', { path: 'a.ts', input: '*** Update File: b.ts' })).toEqual(['a.ts', 'b.ts'])
   })
 
+  it('hashline 补丁从 `[PATH#TAG]` 头抽路径，MV 目标也收', () => {
+    // hashline 是 omp 的默认编辑模式：头不是 apply_patch 的 `*** Update File:`，
+    // 解析不到就会 fail-closed 弹出「edit 调用的目标路径（未能识别）」，每个 edit 都拦。
+    const patch = [
+      '*** Begin Patch',
+      '[src/a.ts#A1B2]',
+      'PUT 3.=3:',
+      '+const x = 1',
+      'MV src/moved.ts',
+      '[dir/b.ts#00ff]',
+      'PUT >$:',
+      '+tail',
+      '*** End Patch',
+    ].join('\n')
+    expect(targetPathsOf('edit', { input: patch })).toEqual(['src/a.ts', 'src/moved.ts', 'dir/b.ts'])
+  })
+
+  it('hashline 的 `[PATH#TAG]` 包装在 write / edit 的 path 上都剥掉', () => {
+    // 不剥时 `[F:/outside/x.ts#A1B2]` 首字符是 `[`，被当成项目内相对路径，
+    // 默认围栏的 `**` 直接放行——omp 执行前却会 unwrap 后写到项目外。
+    expect(unwrapHashlineHeaderPath('[packages/a/x.ts#A1B2]')).toBe('packages/a/x.ts')
+    expect(unwrapHashlineHeaderPath('[packages/a/x.ts]')).toBe('packages/a/x.ts')
+    expect(unwrapHashlineHeaderPath('[packages/a/x.ts#nothex]')).toBe('[packages/a/x.ts#nothex]')
+    expect(unwrapHashlineHeaderPath('a#b/c.ts')).toBe('a#b/c.ts')
+    expect(targetPathsOf('write', { path: '[packages/a/x.ts#A1B2]' })).toEqual(['packages/a/x.ts'])
+    expect(targetPathsOf('edit', { path: '[packages/a/x.ts#A1B2]' })).toEqual(['packages/a/x.ts'])
+  })
+
+  it('无 4 位 tag 的补丁头仍取路径（`#` 可以是文件名的一部分）', () => {
+    expect(parsePatchPaths('*** Begin Patch\n[styles#old.css]\nPUT 1.=1:\n+x\n*** End Patch')).toEqual([
+      'styles#old.css',
+    ])
+  })
+
+  it('apply_patch 上下文行里的 `MV x` 不会被当成移动目标', () => {
+    const patch = ['*** Begin Patch', '*** Update File: src/old.ts', ' MV target', '*** End Patch'].join('\n')
+    expect(targetPathsOf('edit', { input: patch })).toEqual(['src/old.ts'])
+  })
+
+  it('omp 给多文件 hashline 补丁补的 paths 字段也读', () => {
+    expect(targetPathsOf('edit', { paths: ['[a.ts#A1B2]', 'b.ts'] })).toEqual(['a.ts', 'b.ts'])
+  })
+
   it('覆盖范围内但抽不出路径 → 空数组（调用方须 fail-closed）', () => {
     expect(targetPathsOf('write', {})).toEqual([])
     expect(targetPathsOf('edit', { input: '看不懂的补丁' })).toEqual([])
@@ -425,7 +492,7 @@ describe('tool_call 处理器', () => {
     expect((await call('write', {}))?.block).toBe(true)
     expect((await call('edit', { input: '看不懂的补丁' }))?.block).toBe(true)
     const reason = (await call('write', {}))?.reason ?? ''
-    expect(reason).toContain('无法从工具入参中解析')
+    expect(reason).toContain('write 调用的目标路径（未能识别）')
   })
 
   it('不在覆盖范围的工具不注册拦截（bash/read 放行）', async () => {
@@ -586,6 +653,8 @@ describe('弹窗确权：ctx.ui.select', () => {
         ])
         // 宽范围项必须带警告符号：宿主据此标红（UiRequestDialog 的 is-warning）
         expect(options[2]?.startsWith('⚠')).toBe(true)
+        // 默认围栏的 `**` 在弹窗里要说明是「本项目目录内」，不能像某个目录名
+        expect(title).toContain('本项目目录内（**）')
         expect(dialogOptions).toEqual({ timeout: 120000 })
         return GUARD_OPTIONS.zh.deny
       },

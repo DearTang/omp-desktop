@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { analyzeWorkflowDefinition, defaultWorkflowParameters, interpolateWorkflowText } from '@/services/omp/workflow-definition'
-import type { WorkflowDefinition } from '@/api/omp/types'
+import type { WorkflowDefinition, WorkflowStepDefinition } from '@/api/omp/types'
 
 function definition(overrides: Partial<WorkflowDefinition> = {}): WorkflowDefinition {
   return {
@@ -53,6 +53,17 @@ describe('workflow definition analysis', () => {
     expect(analysis.diagnostics.map((item) => item.code)).toEqual(
       expect.arrayContaining(['missing_prompt', 'missing_artifact_name', 'invalid_schema']),
     )
+  })
+
+  it('maxRepairs 未设置时放行 Rust 落盘往返产生的 null，越界值仍报错', () => {
+    // save/list 走 Rust 的 WorkflowStep（Option 字段没有 skip_serializing_if），没设置的 maxRepairs 回到前端是 null
+    const roundTripped = definition({
+      steps: [{ id: 'a', kind: 'agent', prompt: 'A', maxRepairs: null } as unknown as WorkflowStepDefinition],
+    })
+    expect(analyzeWorkflowDefinition(roundTripped).valid).toBe(true)
+
+    const outOfRange = definition({ steps: [{ id: 'a', kind: 'agent', prompt: 'A', maxRepairs: 3 }] })
+    expect(analyzeWorkflowDefinition(outOfRange).diagnostics.map((item) => item.code)).toEqual(['invalid_repair_budget'])
   })
 })
 

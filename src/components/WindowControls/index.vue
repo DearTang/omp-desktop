@@ -133,7 +133,11 @@ onBeforeUnmount(() => {
   position: fixed;
   top: 0;
   right: 0;
-  z-index: 1500;
+  /* 高于 MyDialog 内容与遮罩的 2000：模态打开时窗口三键仍要能关 / 最小化窗口。
+     reka 把 body 锁成 pointer-events:none 且遮罩盖住 1500 层，这里同时恢复
+     指针事件并抬高层级；低于 AppImageViewer 的 2500（全屏看图时不误触）。 */
+  z-index: 2400;
+  pointer-events: auto;
   display: flex;
   align-items: stretch;
   /* 与顶排同高：侧栏工具行 / 项目栏 / 设置顶栏都按这个 token 对齐 */

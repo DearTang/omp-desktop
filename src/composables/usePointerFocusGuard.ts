@@ -14,6 +14,13 @@
 const INTERACTIVE =
   'button, a[href], summary, [role="button"], [role="tab"], [role="checkbox"], [role="switch"], [tabindex]:not([tabindex="-1"])'
 const TEXT_INPUT = 'input, textarea, select, option, [contenteditable]:not([contenteditable="false"])'
+/**
+ * 拖拽手柄豁免：取消 pointerdown 的默认动作会连带压制兼容的 `mousedown`
+ * （Chromium 行为），而这些手柄（侧栏/副窗/侧问/终端调宽条）都靠 mousedown
+ * 驱动——它们又都需要 tabindex 支持键盘调宽，正好落在 INTERACTIVE 里。
+ * 这类元素点击后不留焦点也无所谓，跳过即可。
+ */
+const DRAG_HANDLE = '[role="separator"]'
 
 /** 安装全局守卫，返回卸载函数（App.vue 挂载一次即可）。 */
 export function installPointerFocusGuard(): () => void {
@@ -21,6 +28,7 @@ export function installPointerFocusGuard(): () => void {
     if (event.pointerType !== 'mouse') return
     const target = event.target instanceof Element ? event.target : null
     if (!target || target.closest(TEXT_INPUT)) return
+    if (target.closest(DRAG_HANDLE)) return
     if (target.closest(INTERACTIVE)) event.preventDefault()
   }
   document.addEventListener('pointerdown', onPointerDown, true)

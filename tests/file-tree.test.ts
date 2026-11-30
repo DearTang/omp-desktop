@@ -6,7 +6,8 @@
  *    行号越界与颠倒）；
  * 2. `file-highlight.ts` 的语言映射（覆盖项目里常见的、以及刻意不支持的语言）；
  * 3. `use-text-drag.ts` 的载荷形状与事件名契约（拖拽手势本身要 DOM，
- *    在 omp-side-panel 的挂载测试里过，这里只锁数据结构）。
+ *    在 omp-side-panel 的挂载测试里过，这里只锁数据结构）；
+ * 4. `file-tree.ts` 的预览路径解析（主目录 / 附加目录 → 预览根与相对路径）。
  */
 import { describe, expect, it } from 'vitest'
 import {
@@ -15,6 +16,7 @@ import {
   normalizeLineRange,
 } from '@/services/omp/file-reference'
 import { highlightLanguageOf } from '@/services/omp/file-highlight'
+import { previewFileTarget } from '@/services/omp/file-tree'
 import { INSERT_DRAFT_EVENT, type DraftDropPayload } from '@/views/workbench/components/use-text-drag'
 
 describe('文件引用拼装', () => {
@@ -78,6 +80,41 @@ describe('预览语言映射', () => {
     expect(highlightLanguageOf('main.rs')).toBe('')
     expect(highlightLanguageOf('LICENSE')).toBe('')
     expect(highlightLanguageOf('a.png')).toBe('')
+  })
+})
+
+describe('预览路径解析（主目录 / 附加目录）', () => {
+  const cwd = 'F:/personalProject/ompDesktop'
+  const extra = ['F:\\tmp']
+
+  it('主目录内的绝对路径以主目录为根', () => {
+    expect(previewFileTarget(cwd, extra, 'F:/personalProject/ompDesktop/src/a.ts')).toEqual({
+      root: cwd,
+      path: 'src/a.ts',
+    })
+  })
+
+  it('附加目录内的绝对路径以附加目录为根（吸收反斜杠与大小写差异）', () => {
+    // 用户实际场景：F:/tmp 加为附加目录后双击 F:/tmp/wb-usage2.png
+    expect(previewFileTarget(cwd, extra, 'f:\\TMP\\wb-usage2.png')).toEqual({
+      root: 'F:\\tmp',
+      path: 'wb-usage2.png',
+    })
+    expect(previewFileTarget(cwd, extra, 'F:/tmp/wb-usage2.png')).toEqual({
+      root: 'F:\\tmp',
+      path: 'wb-usage2.png',
+    })
+  })
+
+  it('前缀相同但不是子目录不算命中', () => {
+    // F:/tmp 不能把 F:/tmp2 吞掉，否则预览会拿错根读出「文件不存在」
+    expect(previewFileTarget(cwd, ['F:/tmp'], 'F:/tmp2/a.png')).toBeNull()
+  })
+
+  it('相对路径以会话工作区为根；~ 与真正的越界路径返回 null', () => {
+    expect(previewFileTarget(cwd, extra, 'src/a.ts')).toEqual({ root: cwd, path: 'src/a.ts' })
+    expect(previewFileTarget(cwd, extra, '~/notes.md')).toBeNull()
+    expect(previewFileTarget(cwd, extra, 'D:/elsewhere/a.png')).toBeNull()
   })
 })
 

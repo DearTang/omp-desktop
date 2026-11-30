@@ -452,6 +452,16 @@ function onQuotaDisplayMode(value: string | number | boolean): void {
   settings.setQuotaDisplayMode(value === 'remaining' ? 'remaining' : 'used')
 }
 
+/** 「今日用量」主题（经典环形图 / 紧凑比例条）：同一份数据与刷新纪律，只换版面 */
+const usageWidgetThemeOptions = computed(() => [
+  { label: t('omp.todayUsageThemeClassic'), value: 'classic' },
+  { label: t('omp.todayUsageThemeCompact'), value: 'compact' },
+])
+
+function onUsageWidgetTheme(value: string | number | boolean): void {
+  settings.setUsageWidgetTheme(value === 'classic' ? 'classic' : 'compact')
+}
+
 /** 桌宠开关：同悬浮球机制（懒创建/隐藏；宠物管理在 PetBrowser 对话框） */
 async function toggleDesktopPet(value: string | number | boolean): Promise<void> {
   const enable = Boolean(value)
@@ -1479,6 +1489,20 @@ function backToWorkbench() {
             </div>
           </div>
           <p class="block-hint">{{ t('omp.todayUsageSettingHint') }}</p>
+          <!-- 用量主题：经典=环形图+实心分段控件，紧凑=整宽比例条+文字切换。
+               两套共用同一份用量数据与刷新纪律，只换版面；与扩展坞里的展示口径一样用分段控件 -->
+          <div class="field-row">
+            <span class="field-label">{{ t('omp.todayUsageTheme') }}</span>
+            <div class="field-control">
+              <MySegmented
+                :model-value="settings.usageWidgetTheme"
+                :options="usageWidgetThemeOptions"
+                :aria-label="t('omp.todayUsageTheme')"
+                @update:model-value="onUsageWidgetTheme"
+              />
+            </div>
+          </div>
+          <p class="block-hint">{{ t('omp.todayUsageThemeHint') }}</p>
         </section>
 
         <!-- 桌面背景：模式 / 图片 / 强度，独立分区（毛玻璃的能量来源） -->

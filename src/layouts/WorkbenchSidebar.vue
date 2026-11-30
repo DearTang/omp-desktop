@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * ZCode 式侧栏：顶部操作（新建任务/搜索/Agent 管理 + 回收站/设置）+ 按项目分组的任务列表。
+ * ZCode 式侧栏：顶部操作（新建任务/搜索/流程库/定时任务 + 回收站/设置）+ 按项目分组的任务列表。
  * 项目（分组头）：类型徽标 + 右键菜单（修改项目/提示词/统计/同步/置顶/标注/归档）；分组头下一排项目标签（编辑入口在「修改项目」弹窗内）；
  * 会话：右键菜单（归档会话/修改会话名称）；
  * 归档项进回收站（保留时长与开关见 设置 → 基础），回收站关闭时归档 = 彻底删除。
@@ -65,6 +65,8 @@ import { isTauriRuntime , canInvokeCommands } from '@/api/omp/bridge'
 // EP 的 Fold 语义是「折叠面板」，lucide 同名字形是上下双折角，与「侧栏收起」对不上。
 import { requestUsageRefresh } from '@/services/omp/usage-refresh'
 import { workflowCenterOpen } from '@/services/omp/workflow-center'
+import { scheduleManagerOpen } from '@/services/omp/schedule-manager'
+import { flowLibraryOpenRequest } from '@/services/omp/flow-library-request'
 import { copySession, openInApp, pickFolder } from '@/api/omp/commands'
 import { forgetWorkspaceAliasSource, rekeyWorkspacePath } from '@/services/omp/workspace-aliases'
 import { isWorktreeWorkspace } from '@/services/omp/worktree-owners'
@@ -77,6 +79,7 @@ import { formatFileSize } from '@/utils/format'
 import AppPerfPanel from './components/AppPerfPanel.vue'
 import SidebarLabelSubmenu from './components/SidebarLabelSubmenu.vue'
 import { useOmpPromptsStore } from '@/stores/modules/omp-prompts'
+import { useOmpFlowLibraryStore } from '@/stores/modules/omp-flow-library'
 import { appUpdateAvailable, appUpdateTag } from '@/services/omp/app-update-flag'
 import { remoteEnabled } from '@/services/omp/remote-flag'
 import ProjectTypeBadge from '@/views/workbench/components/ProjectTypeBadge.vue'
@@ -93,6 +96,7 @@ const AppFeedbackDialog = defineAsyncComponent(() => import('@/components/AppFee
 const RemoteAccessDialog = defineAsyncComponent(() => import('@/components/RemoteAccessDialog/index.vue'))
 // 定时任务管理同理：侧栏入口只有一个按钮，弹窗（含 cron 辅助与模型目录）按需加载
 const ScheduleManagerDialog = defineAsyncComponent(() => import('@/views/workbench/components/ScheduleManagerDialog.vue'))
+const FlowLibraryDialog = defineAsyncComponent(() => import('@/views/workbench/components/FlowLibraryDialog.vue'))
 const SessionStatsDialog = defineAsyncComponent(() => import('@/views/workbench/components/SessionStatsDialog.vue'))
 const SessionSyncDialog = defineAsyncComponent(() => import('@/views/workbench/components/SessionSyncDialog.vue'))
 const WorktreeListDialog = defineAsyncComponent(() => import('@/views/workbench/components/WorktreeListDialog.vue'))
@@ -138,15 +142,16 @@ const canRefreshSessions = computed(() => canInvokeCommands() || import.meta.env
 const canShowUsageWidget = computed(() => canInvokeCommands() || import.meta.env.DEV)
 // 测试包带 -test 后缀（__APP_FLAVOR__）：两个应用界面相同，光靠 v1.30.0 分不出谁是谁
 const appVersion = __APP_FLAVOR__ ? `${__APP_VERSION__}-${__APP_FLAVOR__}` : __APP_VERSION__
-const showAutomations = false // ZCode 的自动化入口按需求不做
 
 const recycleVisible = ref(false)
 const aboutOpen = ref(false)
 const feedbackOpen = ref(false)
 /** 远程访问配置弹窗（页脚手机图标入口） */
 const remoteAccessOpen = ref(false)
-/** 定时任务管理弹窗（Agent 管理入口下方） */
+/** 定时任务管理弹窗（流程库入口下方） */
 const schedulesOpen = ref(false)
+/** 流程库弹窗：可复用任务的统一入口 */
+const flowLibraryOpen = ref(false)
 /** 项目右键 → 会话统计弹窗（当前打开的项目路径） */
 const statsDialog = ref<{ open: boolean; path: string }>({ open: false, path: '' })
 /** 项目右键「查看 worktree 列表」：与统计弹窗同形状（open + 路径） */
@@ -492,6 +497,8 @@ let pruneTimer: number | null = null
 /** 列表自动刷新周期：会话文件由外部进程持续改写，UI 侧没有事件源，只能定轮扫描 */
 const LIST_REFRESH_MS = 60_000
 let listRefreshTimer: number | null = null
+/** 启动后延迟算沉淀候选的一次性定时器（卸载时清掉，避免已卸载组件继续拉文件） */
+let suggestionsTimer: number | null = null
 
 /** Esc 退出批量归档选择态（与各输入框的 Esc 行为不冲突：输入事件不会冒泡到 window 后误伤） */
 function onGlobalKeydown(event: KeyboardEvent): void {
@@ -514,6 +521,14 @@ onMounted(() => {
   pruneTimer = window.setInterval(() => pruneExpired(), PRUNE_INTERVAL_MS)
   // 列表每分钟自动刷新一次（不强制：命中 30s 节流时自然跳过，冲突时 store 自行排队补跑）
   listRefreshTimer = window.setInterval(() => void tasksStore.loadTasks(), LIST_REFRESH_MS)
+  // 流程库提醒：启动后延迟算一次沉淀候选（24h 内不重算）。候选只进面板列表，
+  // 侧栏只按数量显示徽标，不弹窗、不通知。
+  suggestionsTimer = window.setTimeout(() => {
+    suggestionsTimer = null
+    if (!canInvokeCommands() && !import.meta.env.DEV) return
+    if (flowStore.lastScanAt && Date.now() - flowStore.lastScanAt < 24 * 60 * 60 * 1000) return
+    void flowStore.refreshSuggestions().catch(() => undefined)
+  }, 3000)
 })
 
 onBeforeUnmount(() => {
@@ -522,6 +537,8 @@ onBeforeUnmount(() => {
   pruneTimer = null
   if (listRefreshTimer !== null) window.clearInterval(listRefreshTimer)
   listRefreshTimer = null
+  if (suggestionsTimer !== null) window.clearTimeout(suggestionsTimer)
+  suggestionsTimer = null
 })
 
 function newTask() {
@@ -834,9 +851,19 @@ function openSearch() {
   router.push({ query: { ...route.query, palette: '1' } })
 }
 
-function openAgentAdmin() {
-  void router.push({ path: '/settings', query: { section: 'subagents' } })
-}
+/** 流程库面板里的「打开定时任务」：本组件持有弹窗状态，外部只发信号 */
+watch(scheduleManagerOpen, (open) => {
+  if (!open) return
+  schedulesOpen.value = true
+  scheduleManagerOpen.value = false
+})
+
+/** 会话输入栏「存为流程」：打开流程库（面板会取走预填信息） */
+watch(flowLibraryOpenRequest, (open) => {
+  if (!open) return
+  flowLibraryOpen.value = true
+  flowLibraryOpenRequest.value = false
+})
 
 function openSettings() {
   void router.push({ path: '/settings' })
@@ -1093,6 +1120,7 @@ function createProjectTagFromQuery(): void {
 
 /** 业务类型选项：来自提示词 store 的动态类型（展示业务类型名称，而非内部编码） */
 const promptsStore = useOmpPromptsStore()
+const flowStore = useOmpFlowLibraryStore()
 const { typeLabel } = useBusinessTypeLabel()
 const typeOptions = computed(() => promptsStore.businessTypes.map((type) => ({ value: type, label: typeLabel(type) })))
 
@@ -1884,9 +1912,10 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
         <span class="wb-action-label">{{ t('omp.search') }}</span>
         <kbd class="wb-kbd">Ctrl+K</kbd>
       </button>
-      <button v-if="!showAutomations" type="button" class="wb-action" @click="openAgentAdmin">
-        <MyIcon name="Robot" class="wb-action-icon" />
-        <span class="wb-action-label">{{ t('omp.agentAdmin') }}</span>
+      <button type="button" class="wb-action" @click="flowLibraryOpen = true">
+        <MyIcon name="Collection" class="wb-action-icon" />
+        <span class="wb-action-label">{{ t('omp.flowLibrary') }}</span>
+        <span v-if="flowStore.pendingCount" class="wb-action-badge">{{ flowStore.pendingCount }}</span>
       </button>
       <button type="button" class="wb-action" @click="schedulesOpen = true">
         <MyIcon name="AlarmClock" class="wb-action-icon" />
@@ -2758,7 +2787,14 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
 
     <RecycleBinDialog v-model="recycleVisible" />
 
-    <!-- 定时任务管理：Agent 管理入口下方按钮打开 -->
+    <!-- 流程库：可复用任务的统一入口（原 Agent 管理按钮位置） -->
+    <FlowLibraryDialog
+      v-if="flowLibraryOpen"
+      v-model="flowLibraryOpen"
+      :workspace="settings.activeWorkspace"
+    />
+
+    <!-- 定时任务管理：流程库入口下方按钮打开 -->
     <ScheduleManagerDialog v-model="schedulesOpen" />
 
     <!-- 项目右键 → 会话统计：该项目上下文 token 汇总 -->
@@ -3154,6 +3190,19 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 流程库待确认数量：仅数字，不改变行高（与 kbd 同宽档） */
+.wb-action-badge {
+  flex-shrink: 0;
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: 9px;
+  font-size: $font-size-metadata;
+  line-height: 16px;
+  text-align: center;
+  background: var(--accent);
+  color: #fff;
 }
 
 .wb-kbd {

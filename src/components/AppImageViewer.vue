@@ -369,6 +369,11 @@ onBeforeUnmount(() => {
 .app-image-viewer {
   position: fixed;
   inset: 0;
+  /* reka 弹窗打开时把 body 锁成 pointer-events:none（只放行弹窗内容）。查看器
+     Teleport 到 body 会继承 none——按钮、点空白关闭、拖拽、滚轮全部点不到
+     （2026-11-30 用户报：ask 表单里的图片打开后关不掉）。它是最上层模态，
+     自己恢复指针事件。 */
+  pointer-events: auto;
   overflow: hidden;
   background: rgba(0, 0, 0, 0.78);
   outline: none;

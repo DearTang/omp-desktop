@@ -60,4 +60,14 @@ describe('pointer focus guard', () => {
     expect(pointerDown(row)).toBe(true)
     expect(pointerDown(programmatic)).toBe(false)
   })
+
+  it('拖拽手柄（role="separator" + tabindex）不拦默认动作', () => {
+    // 取消 pointerdown 会连带压制兼容 mousedown，手柄靠 mousedown 启动拖拽，
+    // 拦了就变成拖不动的分隔条（侧栏/副窗/侧问宽度都中招）。
+    const handle = document.createElement('div')
+    handle.setAttribute('role', 'separator')
+    handle.tabIndex = 0
+    document.body.appendChild(handle)
+    expect(pointerDown(handle)).toBe(false)
+  })
 })

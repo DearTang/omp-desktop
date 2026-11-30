@@ -5,6 +5,7 @@ import { setupMyUII18n } from 'myui'
 import { createPinia, setActivePinia } from 'pinia'
 import WorkflowPanel from '@/views/workbench/components/WorkflowPanel.vue'
 import { i18n } from '@/languages'
+import { workflowCenterFocus } from '@/services/omp/workflow-center'
 import type { WorkflowRunDetail, WorkflowSavedEntry } from '@/api/omp/types'
 
 const mocks = vi.hoisted(() => ({
@@ -101,6 +102,7 @@ beforeEach(() => {
   mocks.exportWorkflowScriptArtifacts.mockResolvedValue([])
   mocks.writeWorkflowPendingScript.mockResolvedValue('F:/demo/.omp/workflows/pending/wf-review.mjs')
   mocks.sendAgentInput.mockResolvedValue(undefined)
+  workflowCenterFocus.value = ''
 })
 
 function deferred<T>() {
@@ -285,5 +287,48 @@ describe('WorkflowPanel', () => {
     await wrapper.setProps({ modelValue: false })
     expect(offFirst).toHaveBeenCalledTimes(1)
     expect(offSecond).toHaveBeenCalledTimes(1)
+  })
+
+  it('带工作流名打开时落到运行记录页并选中其最近一次脚本运行，不显示空态', async () => {
+    workflowCenterFocus.value = 'probe_one'
+    mocks.listSavedWorkflows.mockResolvedValue([])
+    mocks.listWorkflowRuns.mockResolvedValue([])
+    mocks.listWorkflowScriptRuns.mockResolvedValue([
+      { runId: 's-old', workflowName: 'probe_one', status: 'completed', updatedAt: '2026-11-01T00:00:00Z' },
+      { runId: 's-new', workflowName: 'probe_one', status: 'completed', updatedAt: '2026-11-28T00:00:00Z' },
+      { runId: 's-other', workflowName: 'exec_probe', status: 'completed', updatedAt: '2026-11-29T00:00:00Z' },
+    ])
+    mount(WorkflowPanel, {
+      props: { modelValue: true, workspace: 'F:/demo' },
+      global: { plugins: [i18n, ElementPlus] },
+      attachTo: document.body,
+    })
+    await flushPromises()
+
+    // 此前停在空的「工作流」页并显示「还没有工作流」，看着像什么都没有
+    const tabs = document.querySelectorAll<HTMLButtonElement>('.workflow-tabs button')
+    expect(tabs[1]?.classList.contains('active')).toBe(true)
+    expect(document.body.textContent).not.toContain('还没有工作流')
+    expect(document.body.textContent).toContain('probe_one')
+    expect(document.body.textContent).toContain('s-new')
+    expect(document.body.textContent).not.toContain('s-old')
+    // 一次性：名字被读走，下次从侧栏打开回到「工作流」页
+    expect(workflowCenterFocus.value).toBe('')
+  })
+
+  it('只有脚本运行记录时不显示空态', async () => {
+    mocks.listSavedWorkflows.mockResolvedValue([])
+    mocks.listWorkflowRuns.mockResolvedValue([])
+    mocks.listWorkflowScriptRuns.mockResolvedValue([
+      { runId: 's-1', workflowName: 'probe_one', status: 'completed', updatedAt: '2026-11-28T00:00:00Z' },
+    ])
+    mount(WorkflowPanel, {
+      props: { modelValue: true, workspace: 'F:/demo' },
+      global: { plugins: [i18n, ElementPlus] },
+      attachTo: document.body,
+    })
+    await flushPromises()
+
+    expect(document.body.textContent).not.toContain('还没有工作流')
   })
 })

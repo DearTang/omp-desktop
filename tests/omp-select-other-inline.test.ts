@@ -75,7 +75,7 @@ describe('harness ask 的 select+Other 形态', () => {
     )
     expect(labels).toEqual(['只升 patch', '跨 minor'])
     expect(labels.some((label) => label.includes('Other'))).toBe(false)
-    expect(document.querySelector('.select-custom input'), '应有常驻自定义输入框').toBeTruthy()
+    expect(document.querySelector('.option-custom input'), '应有常驻自定义输入框').toBeTruthy()
 
     wrapper.unmount()
     host.remove()
@@ -86,9 +86,9 @@ describe('harness ask 的 select+Other 形态', () => {
     await flushPromises()
     await flushPromises()
 
-    typeInto('.select-custom input', '全升到 latest')
+    typeInto('.option-custom input', '全升到 latest')
     await flushPromises()
-    ;(document.querySelector('.select-custom input') as HTMLElement).dispatchEvent(
+    ;(document.querySelector('.option-custom input') as HTMLElement).dispatchEvent(
       new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
     )
     await flushPromises()
@@ -106,9 +106,9 @@ describe('harness ask 的 select+Other 形态', () => {
     await flushPromises()
     await flushPromises()
 
-    typeInto('.select-custom input', '全升到 latest')
+    typeInto('.option-custom input', '全升到 latest')
     await flushPromises()
-    ;(document.querySelector('.select-custom input') as HTMLElement).dispatchEvent(
+    ;(document.querySelector('.option-custom input') as HTMLElement).dispatchEvent(
       new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
     )
     await flushPromises()
@@ -137,7 +137,7 @@ describe('harness ask 的 select+Other 形态', () => {
     await flushPromises()
     await flushPromises()
 
-    typeInto('.select-custom input', '残留文本')
+    typeInto('.option-custom input', '残留文本')
     await flushPromises()
     const cards = [...document.querySelectorAll('.ui-request-card')] as HTMLElement[]
     cards[0]?.click()
@@ -149,7 +149,7 @@ describe('harness ask 的 select+Other 形态', () => {
     expect(document.querySelector('.myui-messagebox'), '不应再弹换选项确认框').toBeFalsy()
     expect(respondUi).toHaveBeenCalledTimes(1)
     expect(respondUi.mock.calls[0]?.[1]).toEqual({ value: '只升 patch' })
-    expect((document.querySelector('.select-custom input') as HTMLInputElement).value).toBe('')
+    expect((document.querySelector('.option-custom input') as HTMLInputElement).value).toBe('')
 
     wrapper.unmount()
     host.remove()
@@ -202,7 +202,7 @@ describe('harness ask 的 select+Other 形态', () => {
     await flushPromises()
     await flushPromises()
 
-    expect(document.querySelector('.select-custom'), '审批 select 不该有自定义输入').toBeNull()
+    expect(document.querySelector('.option-custom'), '审批 select 不该有自定义输入').toBeNull()
 
     wrapper.unmount()
     host.remove()

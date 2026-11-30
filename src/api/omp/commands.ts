@@ -12,6 +12,7 @@ import type { ProjectStackSnapshot, SkillCatalogUserPatch } from '@/config/skill
 import type {
   AppPerfSnapshot,
   CapabilitiesSnapshot,
+  SkillFilesSnapshot,
   LoginCaptureProfile,
   GitBranchEntry,
   GitCommandOutput,
@@ -1111,8 +1112,45 @@ export function probeMcpServer(name: string, cwd?: string, timeoutMs?: number): 
   })
 }
 
-export function saveSkill(name: string, description: string, content: string): Promise<void> {
-  return invokeCommand('save_skill', { name, description, content })
+export function saveSkill(
+  name: string,
+  description: string,
+  content: string,
+  hidden?: boolean,
+  scope?: 'user' | 'project',
+  cwd?: string,
+): Promise<void> {
+  // hidden/scope/cwd 显式传（null = 默认值）：tauri 对缺失的 Option 参数按缺参报错
+  return invokeCommand('save_skill', {
+    name,
+    description,
+    content,
+    hidden: hidden ?? null,
+    scope: scope ?? null,
+    cwd: cwd || null,
+  })
+}
+
+/* ---------- 技能文件与备份（流程库） ---------- */
+
+/** 技能目录文件清单 + 可回滚备份 */
+export function skillListFiles(name: string, cwd?: string): Promise<SkillFilesSnapshot> {
+  return invokeCommand<SkillFilesSnapshot>('skill_list_files', { name, cwd: cwd || null })
+}
+
+/** 把本地文件复制进技能目录的 scripts / assets / references 下，返回相对路径 */
+export function skillWriteFile(name: string, relPath: string, sourcePath: string, cwd?: string): Promise<string> {
+  return invokeCommand<string>('skill_write_file', { name, relPath, sourcePath, cwd: cwd || null })
+}
+
+/** 回滚到某份技能备份（覆盖整个技能目录） */
+export function skillRestoreBackup(name: string, backup: string, cwd?: string): Promise<void> {
+  return invokeCommand('skill_restore_backup', { name, backup, cwd: cwd || null })
+}
+
+/** 只读预览技能 / 命令目录内的文本文件 */
+export function readCapabilityFile(path: string, cwd?: string): Promise<string> {
+  return invokeCommand<string>('read_capability_file', { path, cwd: cwd || null })
 }
 
 export function deleteSkill(dir: string, cwd?: string): Promise<void> {

@@ -31,6 +31,7 @@ import type {
 import WorkflowGraphEditor from './WorkflowGraphEditor.vue'
 import { analyzeWorkflowDefinition } from '@/services/omp/workflow-definition'
 import { compileWorkflowToScript } from '@/services/omp/workflow-compile'
+import { workflowCenterFocus } from '@/services/omp/workflow-center'
 import { outputLanguageAppendPrompt } from '@/config/ompSettings'
 import { composePersonaPrompt } from '@/stores/modules/omp-personas'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
@@ -533,8 +534,18 @@ watch(
   (visible) => {
     if (visible) {
       const currentListener = ++listenerGeneration
-      tab.value = 'saved'
-      void refresh()
+      // 流程库的「重复工作流」候选跳转时带着名字：落到运行记录页并选中其最近一次
+      // 脚本运行；不带名字（侧栏入口）照常进「工作流」页
+      const focusName = workflowCenterFocus.value
+      workflowCenterFocus.value = ''
+      tab.value = focusName ? 'runs' : 'saved'
+      void refresh().then(() => {
+        if (!focusName) return
+        const latest = scriptRuns.value
+          .filter((run) => run.workflowName === focusName)
+          .sort((a, b) => (Date.parse(b.updatedAt ?? '') || 0) - (Date.parse(a.updatedAt ?? '') || 0))[0]
+        if (latest) selectScriptRun(latest.runId)
+      })
       void listenChannel('workflow-event', scheduleRefresh).then((off) => {
         if (open.value && currentListener === listenerGeneration) unlisten = off
         else off()
@@ -616,7 +627,7 @@ onDeactivated(teardown)
 
       <div v-if="!workspace" class="workflow-state">{{ t('omp.workflowNeedWorkspace') }}</div>
       <div v-else-if="error" class="workflow-state is-error">{{ error }}</div>
-      <div v-else-if="!loading && tab === 'saved' && saved.length === 0 && runs.length === 0" class="workflow-state">
+      <div v-else-if="!loading && tab === 'saved' && saved.length === 0 && runs.length === 0 && scriptRuns.length === 0" class="workflow-state">
         {{ t('omp.workflowEmpty') }}
       </div>
 
@@ -948,8 +959,10 @@ onDeactivated(teardown)
   outline-offset: -14px;
   border-radius: 50%;
 }
-/* 编辑器沿用同样收口：原先 top:15dvh + height:100vh-48px 底部必然溢出视口。 */
+/* 编辑器沿用同样收口：原先 top:15dvh + height:100vh-48px 底部必然溢出视口。
+   底色跟 .workflow-dialog 走 popup 档：库默认 strong 档太透，下层工作流中心的内容会透进来。 */
 :global(.my-dialog.workflow-editor-dialog) {
+  background: var(--glass-bg-popup);
   top: 24px;
   height: calc(100dvh - 48px);
   max-height: none;

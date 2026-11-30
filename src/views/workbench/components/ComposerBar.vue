@@ -133,6 +133,8 @@ const emit = defineEmits<{
   'manage-models': []
   /** 展开底部终端面板（「我的终端」计数芯片；面板已开着则由宿主聚焦） */
   'open-terminal': []
+  /** 把当前会话存成流程（宿主打开流程库并预填编辑器） */
+  'save-flow': []
 }>()
 const { t } = useLocale()
 
@@ -783,6 +785,7 @@ const moreItems = computed<ComposerMoreItem[]>(() => {
       disabled: !draft.value.trim() || sending.value || optimizing.value || draft.value.trimStart().startsWith('/'),
     },
     { key: 'memories', label: t('omp.sessionRulePanelTitle'), icon: 'Collection', badge: attachedRuleCount.value || undefined },
+    { key: 'save-flow', label: t('omp.flowSaveCurrent'), icon: 'Star' },
     { key: 'goal', label: t('omp.goalTitle'), icon: 'Aim' },
   ]
   if (thinkingOptions.value.length) {
@@ -807,6 +810,8 @@ function onMoreAction(key: string): void {
     else void optimize()
   } else if (key === 'memories') {
     emit('open-memories')
+  } else if (key === 'save-flow') {
+    emit('save-flow')
   } else if (key === 'goal') {
     goalOpen.value = true
   }
@@ -1947,6 +1952,12 @@ defineExpose({
           </button>
         </MyTooltip>
 
+        <MyTooltip :content="t('omp.flowSaveCurrent')" placement="top">
+          <button type="button" class="tool-btn flow-save-btn" :aria-label="t('omp.flowSaveCurrent')" @click="emit('save-flow')">
+            <MyIcon name="Star" />
+          </button>
+        </MyTooltip>
+
         <!-- 会话规则：紧挨优化提示词。挂载条数角标（0 条不显示） -->
         <MyTooltip :content="t('omp.sessionRulePanelTitle')" placement="top">
           <button type="button" class="tool-btn rule-btn" :class="{ 'is-active': attachedRuleCount > 0 }" @click="emit('open-memories')">
@@ -2791,6 +2802,14 @@ defineExpose({
 
 .send-btn-icon {
   display: inline-flex;
+}
+
+/* 纸飞机跟随界面文字色（用户 2026-11-30：整个输入栏只有它是黑的）。
+   MyButton primary 的前景 --accent-fg 在暗色主题下是近黑，为的是压住亮青绿底；
+   浅色主题下 accent 底是深青绿、--accent-fg 本就是白字，不必覆盖。
+   排除禁用态：禁用时按钮自己降到 --text-tertiary，不该被这里抬回主文字色。 */
+html.dark .send-btn:not(.is-disabled) .send-btn-icon {
+  color: var(--text-primary);
 }
 
 /*

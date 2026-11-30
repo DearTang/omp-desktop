@@ -93,7 +93,8 @@ export function analyzeWorkflowDefinition(definition: WorkflowDefinition): Workf
     if (step.kind === 'artifact' && !step.artifactName?.trim()) {
       diagnostics.push(diagnostic('missing_artifact_name', `产物步骤「${step.name || step.id}」缺少产物名称`, step))
     }
-    if (step.maxRepairs !== undefined && (!Number.isInteger(step.maxRepairs) || step.maxRepairs < 0 || step.maxRepairs > 2)) {
+    // Rust 落盘往返后未设置的 Option 字段是 null 而非 undefined，两种「没设置」都要放行
+    if (step.maxRepairs != null && (!Number.isInteger(step.maxRepairs) || step.maxRepairs < 0 || step.maxRepairs > 2)) {
       diagnostics.push(diagnostic('invalid_repair_budget', `步骤「${step.name || step.id}」的 maxRepairs 必须在 0~2 之间`, step))
     }
     const schemaError = validateSchema(step.outputSchema, step)

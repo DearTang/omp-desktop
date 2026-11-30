@@ -340,6 +340,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKeydown))
   top: max($space-3, env(safe-area-inset-top));
   right: max($space-3, env(safe-area-inset-right));
   z-index: 3000;
+  /* reka 弹窗把 body 锁成 pointer-events:none：全页面里开着对话框时，
+     退出最大化仍要能点。 */
+  pointer-events: auto;
   display: flex;
   align-items: center;
   gap: $space-2;

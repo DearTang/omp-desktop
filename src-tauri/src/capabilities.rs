@@ -115,6 +115,9 @@ pub struct SkillEntry {
     /// 插件版本；其它来源为空串。
     #[serde(default)]
     pub plugin_version: String,
+    /// SKILL.md 的修改时间（ms，0 = 取不到）。流程库按它排「最近更新」。
+    #[serde(default)]
+    pub mtime_ms: i64,
 }
 
 /// 命令 / 钩子 / 工具共用的资源条目（对齐 omp capability 体系的原生目录）。
@@ -143,6 +146,9 @@ pub struct ResourceEntry {
     /// config.yml `disabledExtensions` 中的 id，启停操作以此为准
     pub extension_id: String,
     pub disabled: bool,
+    /// 文件修改时间（ms，0 = 取不到）
+    #[serde(default)]
+    pub mtime_ms: i64,
 }
 
 #[derive(Serialize)]
@@ -274,6 +280,16 @@ fn sorted_unique(list: Vec<String>) -> Vec<String> {
 }
 
 // ============ frontmatter 解析 ============
+
+/** 文件修改时间（ms）；取不到返回 0，调用方按「未知」展示。 */
+fn file_mtime_ms(path: &Path) -> i64 {
+    fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
 
 /** 解析 markdown frontmatter（serde_yaml 子集）+ 正文 */
 fn parse_frontmatter(content: &str) -> (serde_yaml::Value, String) {
@@ -708,6 +724,7 @@ fn load_skills_from_dir(
             plugin_id: plugin.map(|item| item.plugin_id.clone()).unwrap_or_default(),
             plugin_name: plugin.map(|item| item.plugin_name.clone()).unwrap_or_default(),
             plugin_version: plugin.map(|item| item.plugin_version.clone()).unwrap_or_default(),
+            mtime_ms: file_mtime_ms(skill_md),
         });
     };
     if include_self {
@@ -1223,6 +1240,7 @@ fn scan_commands(dirs: &[(PathBuf, String)], disabled: &[String]) -> Vec<Resourc
                 source: source.clone(),
                 disabled: is_disabled(disabled, &extension_id),
                 extension_id,
+                mtime_ms: file_mtime_ms(&path),
             });
         }
     }
@@ -1264,6 +1282,7 @@ fn scan_hooks(dirs: &[(PathBuf, String)], disabled: &[String]) -> Vec<ResourceEn
                     source: source.clone(),
                     disabled: is_disabled(disabled, &extension_id),
                     extension_id,
+                    mtime_ms: file_mtime_ms(&path),
                 });
             }
         }
@@ -1359,6 +1378,7 @@ fn scan_tools(dirs: &[(PathBuf, String)], disabled: &[String]) -> Vec<ResourceEn
                 source: source.clone(),
                 disabled: is_disabled(disabled, &extension_id),
                 extension_id,
+                mtime_ms: file_mtime_ms(&file_path),
             });
         }
     }
@@ -2249,27 +2269,492 @@ async fn probe_mcp_http(name: &str, node: &JsonValue, timeout_ms: Option<u64>) -
 
 // ============ 技能 CRUD ============
 
-fn save_skill_impl(name: String, description: String, content: String) -> Result<(), String> {
-    let name = validate_skill_name(&name)?;
-    let dir = agent_dir().ok_or("无法定位用户主目录")?.join("skills").join(&name);
-    fs::create_dir_all(&dir).map_err(|e| format!("创建技能目录失败：{e}"))?;
+/// 桌面端每次保存都重写的技能 frontmatter 键；编辑时其余键原样保留。
+const MANAGED_SKILL_KEYS: [&str; 2] = ["name", "description"];
+/// 「仅手动调用」的三种等价写法：hidden 明确指定时统一重写成 hide；
+/// 未指定（None）时原样保留——调用方可能只是没管这个字段。
+const HIDDEN_SKILL_KEYS: [&str; 3] = [
+    "hide",
+    "disable-model-invocation",
+    "disableModelInvocation",
+];
+
+/** 旧 frontmatter 字段写回：标量单行；序列/映射用块缩进。
+ *  直接拼在 `key: ` 后面会破坏 YAML——第二行顶格后整份 frontmatter 解析失败，
+ *  name/description 一起丢（下次加载技能只剩目录名）。 */
+fn push_frontmatter_field(front: &mut String, key: &str, value: &serde_yaml::Value) {
+    match value {
+        serde_yaml::Value::String(text) => {
+            front.push_str(&format!("{key}: {}\n", yaml_quote(text)));
+        }
+        serde_yaml::Value::Mapping(_)
+        | serde_yaml::Value::Sequence(_)
+        | serde_yaml::Value::Tagged(_) => {
+            let text = serde_yaml::to_string(value).unwrap_or_default();
+            front.push_str(&format!("{key}:\n"));
+            for line in text.lines() {
+                front.push_str("  ");
+                front.push_str(line);
+                front.push('\n');
+            }
+        }
+        other => {
+            let text = serde_yaml::to_string(other).unwrap_or_default();
+            front.push_str(&format!("{key}: {}\n", text.trim()));
+        }
+    }
+}
+
+/// 生成 SKILL.md 的 frontmatter。旧文件的非托管字段原样保留（origin/version 等），
+/// 托管字段（name/description/hide）按本次输入重写。
+fn build_skill_frontmatter(
+    old: Option<&str>,
+    name: &str,
+    description: &str,
+    hidden: Option<bool>,
+) -> String {
     let mut front = String::from("---\n");
-    front.push_str(&format!("name: {}\n", yaml_quote(&name)));
+    if let Some(old) = old {
+        let (old_front, _) = parse_frontmatter(old);
+        if let Some(map) = old_front.as_mapping() {
+            for (key, value) in map {
+                let Some(key) = key.as_str() else { continue };
+                if key.is_empty() || MANAGED_SKILL_KEYS.contains(&key) {
+                    continue;
+                }
+                // hidden 明确指定（Some）时由下方 hide 统一重写，旧写法一并清掉；
+                // None = 调用方没管这个字段（如 SkillsPanel 的新建对话框），保留旧值。
+                if hidden.is_some() && HIDDEN_SKILL_KEYS.contains(&key) {
+                    continue;
+                }
+                push_frontmatter_field(&mut front, key, value);
+            }
+        }
+    }
+    front.push_str(&format!("name: {}\n", yaml_quote(name)));
     front.push_str(&format!("description: {}\n", yaml_quote(description.trim())));
+    if hidden == Some(true) {
+        front.push_str("hide: true\n");
+    }
     front.push_str("---\n\n");
-    atomic_write(
-        &dir.join("SKILL.md"),
-        format!("{front}{}\n", content.trim()).as_bytes(),
-    )
-    .map_err(|e| format!("写入 SKILL.md 失败：{e}"))?;
+    front
+}
+
+fn save_skill_impl(
+    name: String,
+    description: String,
+    content: String,
+    hidden: Option<bool>,
+    scope: Option<String>,
+    cwd: Option<String>,
+) -> Result<(), String> {
+    let name = validate_skill_name(&name)?;
+    let dir = match scope.as_deref() {
+        Some("project") => {
+            // 与 resource_target_dir 同口径：cwd 由前端给（远程端也可构造），
+            // 不校验就会在任意绝对路径下 create_dir_all + 写文件
+            let project = cwd
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or("项目作用域需要工作目录")?;
+            let workspace = Path::new(project);
+            if !workspace.is_absolute() {
+                return Err(format!("工作区必须是绝对路径：{project}"));
+            }
+            if !workspace.is_dir() {
+                return Err(format!("工作区目录不存在或不可访问：{project}"));
+            }
+            workspace.join(".omp").join("skills").join(&name)
+        }
+        _ => agent_dir().ok_or("无法定位用户主目录")?.join("skills").join(&name),
+    };
+    fs::create_dir_all(&dir).map_err(|e| format!("创建技能目录失败：{e}"))?;
+    let skill_md = dir.join("SKILL.md");
+    // 覆盖前留一份可回滚快照。备份失败不阻断保存（任务正文丢失比少一份备份更糟），只记日志。
+    if skill_md.is_file() {
+        if let Err(error) = backup_skill_dir(&dir) {
+            log::warn!("技能备份失败：{name}: {error}");
+        }
+    }
+    // 编辑现有技能时保留桌面端不管理的 frontmatter 字段（origin / version / license 等）。
+    // 旧实现整段重建，会把用户与第三方技能的自定义字段静默抹掉。
+    let old = fs::read_to_string(&skill_md).ok();
+    let front = build_skill_frontmatter(old.as_deref(), &name, &description, hidden);
+    atomic_write(&skill_md, format!("{front}{}\n", content.trim()).as_bytes())
+        .map_err(|e| format!("写入 SKILL.md 失败：{e}"))?;
     Ok(())
 }
 
 #[tauri::command]
-pub async fn save_skill(name: String, description: String, content: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || save_skill_impl(name, description, content))
-        .await
-        .map_err(|e| format!("技能操作任务失败：{e}"))?
+pub async fn save_skill(
+    name: String,
+    description: String,
+    content: String,
+    hidden: Option<bool>,
+    scope: Option<String>,
+    cwd: Option<String>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        save_skill_impl(name, description, content, hidden, scope, cwd)
+    })
+    .await
+    .map_err(|e| format!("技能操作任务失败：{e}"))?
+}
+
+// ============ 技能附件与备份（流程库） ============
+
+/// 每个技能保留的备份份数（整目录快照，含脚本附件）
+const SKILL_BACKUP_KEEP: usize = 10;
+/// 单个附件上限：脚本/模板，超过这个体积不适合放进技能目录
+const SKILL_ATTACHMENT_LIMIT_BYTES: u64 = 8 * 1024 * 1024;
+/// 正文预览上限：再大请用文件管理器打开
+const CAPABILITY_READ_LIMIT_BYTES: u64 = 256 * 1024;
+const CAPABILITY_READ_EXTENSIONS: [&str; 10] = [
+    "md", "txt", "json", "yaml", "yml", "sh", "ps1", "mjs", "js", "py",
+];
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillFileEntry {
+    pub path: String,
+    pub bytes: u64,
+    pub mtime_ms: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillBackupEntry {
+    pub id: String,
+    pub created_at: i64,
+    pub bytes: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillFilesSnapshot {
+    pub dir: String,
+    pub files: Vec<SkillFileEntry>,
+    pub backups: Vec<SkillBackupEntry>,
+}
+
+/// 备份根目录：与 sessions-index / prompts-index 同级的应用自有目录
+fn skill_backup_root() -> Option<PathBuf> {
+    agent_dir().map(|dir| dir.join(".ompdesktop").join("skill-backups"))
+}
+
+fn copy_dir_recursive(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        // 符号链接不跟：指向技能目录自身的链接会让备份无限递归
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let source = entry.path();
+        let target = to.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive(&source, &target)?;
+        } else {
+            fs::copy(&source, &target)?;
+        }
+    }
+    Ok(())
+}
+
+fn dir_bytes(path: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let file_type = entry.file_type().ok()?;
+            if file_type.is_symlink() {
+                return None;
+            }
+            let item = entry.path();
+            Some(if file_type.is_dir() {
+                dir_bytes(&item)
+            } else {
+                entry.metadata().map(|meta| meta.len()).unwrap_or(0)
+            })
+        })
+        .sum()
+}
+
+/// 覆盖前把整个技能目录快照到 `.ompdesktop/skill-backups/<name>/<stamp>/`。
+/// 失败返回 Err，由调用方决定是否阻断：保存正文时不阻断，恢复/写附件时阻断。
+fn backup_skill_dir(skill_dir: &Path) -> Result<(), String> {
+    let root = skill_backup_root().ok_or("无法定位用户主目录")?;
+    let Some(name) = skill_dir.file_name().and_then(|value| value.to_str()) else {
+        return Err("技能目录名无效".to_string());
+    };
+    if !skill_dir.join("SKILL.md").is_file() {
+        return Ok(());
+    }
+    let stamp = chrono::Local::now().format("%Y-%m-%d_%H%M%S").to_string();
+    // 同一秒内连续写两次：补毫秒后缀，避免覆盖上一份
+    let mut id = stamp.clone();
+    if root.join(name).join(&id).exists() {
+        id = format!("{stamp}-{}", chrono::Local::now().timestamp_subsec_millis());
+    }
+    let target = root.join(name).join(&id);
+    copy_dir_recursive(skill_dir, &target).map_err(|e| format!("备份技能失败：{e}"))?;
+    prune_skill_backups(&root.join(name), SKILL_BACKUP_KEEP);
+    Ok(())
+}
+
+fn prune_skill_backups(dir: &Path, keep: usize) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .filter_map(|entry| entry.file_name().to_str().map(|value| value.to_string()))
+        .collect();
+    // 时间戳字典序即时间序；同秒的毫秒后缀也保持单调
+    names.sort();
+    while names.len() > keep {
+        let oldest = names.remove(0);
+        let _ = fs::remove_dir_all(dir.join(oldest));
+    }
+}
+
+/// 同名技能目录：项目 > 用户（与 omp 优先级一致）；不存在时回落用户目录，供新建/恢复使用。
+fn find_skill_dir(name: &str, cwd: Option<&str>) -> PathBuf {
+    for (root, _) in skill_scan_dirs(cwd) {
+        let dir = root.join(name);
+        if dir.join("SKILL.md").is_file() {
+            return dir;
+        }
+    }
+    agent_dir()
+        .map(|dir| dir.join("skills").join(name))
+        .unwrap_or_default()
+}
+
+fn collect_skill_files(root: &Path, current: &Path, out: &mut Vec<SkillFileEntry>) {
+    let Ok(entries) = fs::read_dir(current) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if file_type.is_dir() {
+            collect_skill_files(root, &path, out);
+            continue;
+        }
+        let Ok(relative) = path.strip_prefix(root) else {
+            continue;
+        };
+        let rel = relative.to_string_lossy().replace('\\', "/");
+        if rel.is_empty() {
+            continue;
+        }
+        out.push(SkillFileEntry {
+            path: rel,
+            bytes: entry.metadata().map(|meta| meta.len()).unwrap_or(0),
+            mtime_ms: file_mtime_ms(&path),
+        });
+    }
+}
+
+/// 附件相对路径：只允许 scripts / assets / references 下的文件，禁止绝对路径与 ..
+fn normalize_attachment_path(raw: &str) -> Result<String, String> {
+    let normalized = raw.trim().replace('\\', "/");
+    let parts: Vec<&str> = normalized
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    if parts.len() < 2 {
+        return Err("附件路径需包含目录与文件名（如 scripts/deploy.mjs）".to_string());
+    }
+    if parts.iter().any(|part| *part == "..") {
+        return Err("附件路径不能包含 ..".to_string());
+    }
+    if !matches!(parts[0], "scripts" | "assets" | "references") {
+        return Err("附件只能放在 scripts / assets / references 下".to_string());
+    }
+    Ok(parts.join("/"))
+}
+
+fn validate_backup_id(value: &str) -> Result<(), String> {
+    if value.is_empty()
+        || !value
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || ch == '-' || ch == '_')
+    {
+        return Err("备份标识无效".to_string());
+    }
+    Ok(())
+}
+
+/// 技能目录文件清单 + 可回滚备份（流程库详情页）
+#[tauri::command]
+pub async fn skill_list_files(name: String, cwd: Option<String>) -> Result<SkillFilesSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let name = validate_skill_name(&name)?;
+        let dir = find_skill_dir(&name, cwd.as_deref());
+        if dir.as_os_str().is_empty() {
+            return Err("无法定位技能目录".to_string());
+        }
+        if !dir.join("SKILL.md").is_file() {
+            return Err("技能不存在".to_string());
+        }
+        let mut files = Vec::new();
+        collect_skill_files(&dir, &dir, &mut files);
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut backups = Vec::new();
+        if let Some(root) = skill_backup_root() {
+            if let Ok(entries) = fs::read_dir(root.join(&name)) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    let Some(id) = entry.file_name().to_str().map(|value| value.to_string()) else {
+                        continue;
+                    };
+                    backups.push(SkillBackupEntry {
+                        created_at: file_mtime_ms(&path),
+                        bytes: dir_bytes(&path),
+                        id,
+                    });
+                }
+            }
+        }
+        backups.sort_by(|a, b| b.id.cmp(&a.id));
+        Ok(SkillFilesSnapshot {
+            dir: dir.to_string_lossy().to_string(),
+            files,
+            backups,
+        })
+    })
+    .await
+    .map_err(|e| format!("技能文件任务失败：{e}"))?
+}
+
+/// 把本地文件复制进技能目录的 scripts / assets / references 下
+#[tauri::command]
+pub async fn skill_write_file(
+    name: String,
+    rel_path: String,
+    source_path: String,
+    cwd: Option<String>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let name = validate_skill_name(&name)?;
+        let rel = normalize_attachment_path(&rel_path)?;
+        let dir = find_skill_dir(&name, cwd.as_deref());
+        if dir.as_os_str().is_empty() {
+            return Err("无法定位技能目录".to_string());
+        }
+        if !dir.join("SKILL.md").is_file() {
+            return Err("技能不存在".to_string());
+        }
+        let source = PathBuf::from(source_path.trim());
+        let meta = fs::metadata(&source).map_err(|e| format!("附件不存在：{e}"))?;
+        if !meta.is_file() {
+            return Err("附件必须是文件".to_string());
+        }
+        if meta.len() > SKILL_ATTACHMENT_LIMIT_BYTES {
+            return Err(format!(
+                "附件超过 {} MB",
+                SKILL_ATTACHMENT_LIMIT_BYTES / 1024 / 1024
+            ));
+        }
+        let target = dir.join(Path::new(&rel));
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建附件目录失败：{e}"))?;
+        }
+        if target.is_file() {
+            backup_skill_dir(&dir)?;
+        }
+        fs::copy(&source, &target).map_err(|e| format!("写入附件失败：{e}"))?;
+        Ok(rel)
+    })
+    .await
+    .map_err(|e| format!("技能文件任务失败：{e}"))?
+}
+
+/// 回滚到某份技能备份（覆盖整个技能目录，恢复前先备份当前状态）
+#[tauri::command]
+pub async fn skill_restore_backup(
+    name: String,
+    backup: String,
+    cwd: Option<String>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let name = validate_skill_name(&name)?;
+        validate_backup_id(&backup)?;
+        let root = skill_backup_root().ok_or("无法定位用户主目录")?;
+        let source = root.join(&name).join(&backup);
+        if !source.is_dir() {
+            return Err("备份不存在".to_string());
+        }
+        let dir = find_skill_dir(&name, cwd.as_deref());
+        if dir.as_os_str().is_empty() {
+            return Err("无法定位技能目录".to_string());
+        }
+        if dir.is_dir() {
+            backup_skill_dir(&dir)?;
+            fs::remove_dir_all(&dir).map_err(|e| format!("清理技能目录失败：{e}"))?;
+        }
+        copy_dir_recursive(&source, &dir).map_err(|e| format!("恢复备份失败：{e}"))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("技能文件任务失败：{e}"))?
+}
+
+/// 只读预览技能 / 命令目录内的文本文件（流程库详情用）。
+/// 路径必须落在 omp 能力目录内：技能根、技能子目录、命令目录；扩展名与大小都受限。
+#[tauri::command]
+pub async fn read_capability_file(path: String, cwd: Option<String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let target = fs::canonicalize(path.trim())
+            .map_err(|e| format!("文件不存在或不可访问：{e}"))?;
+        let mut allowed: Vec<PathBuf> = Vec::new();
+        for (root, _) in skill_scan_dirs(cwd.as_deref()) {
+            if let Ok(canonical) = fs::canonicalize(&root) {
+                allowed.push(canonical);
+            }
+        }
+        for (root, _) in resource_config_dirs(cwd.as_deref()) {
+            if let Ok(canonical) = fs::canonicalize(root.join("commands")) {
+                allowed.push(canonical);
+            }
+        }
+        if !allowed.iter().any(|root| target.starts_with(root)) {
+            return Err("只允许读取技能或命令目录内的文件".to_string());
+        }
+        let extension = target
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !CAPABILITY_READ_EXTENSIONS.contains(&extension.as_str()) {
+            return Err("该文件类型不支持预览".to_string());
+        }
+        let meta = fs::metadata(&target).map_err(|e| format!("读取失败：{e}"))?;
+        if meta.len() > CAPABILITY_READ_LIMIT_BYTES {
+            return Err(format!(
+                "文件超过 {} KB，请在文件管理器中查看",
+                CAPABILITY_READ_LIMIT_BYTES / 1024
+            ));
+        }
+        fs::read_to_string(&target).map_err(|e| format!("读取失败：{e}"))
+    })
+    .await
+    .map_err(|e| format!("读取任务失败：{e}"))?
 }
 
 fn delete_skill_impl(dir: String, cwd: Option<String>) -> Result<(), String> {
@@ -3406,5 +3891,112 @@ process.stdin.on('data', (chunk) => {
             "失败详情应带服务器 stderr，实际：{}",
             result.detail
         );
+    }
+
+    /// 编辑技能时保留非托管 frontmatter 字段，托管字段按本次输入重写。
+    /// 回归背景：旧实现整段重建，第三方技能的 origin/version 会被静默抹掉。
+    #[test]
+    fn skill_frontmatter_keeps_unknown_fields() {
+        let old = "---\nname: old\ndescription: 旧描述\nallowed-tools:\n  - Read\n  - Write\norigin: ecc\nversion: 1.2.0\n---\n\n# 正文";
+        let front = build_skill_frontmatter(Some(old), "demo", "新描述", Some(true));
+        assert!(front.contains("origin: \"ecc\""), "frontmatter：{front}");
+        assert!(front.contains("version: \"1.2.0\""), "frontmatter：{front}");
+        assert!(front.contains("name: \"demo\""), "frontmatter：{front}");
+        assert!(front.contains("description: \"新描述\""), "frontmatter：{front}");
+        assert!(front.contains("hide: true"), "frontmatter：{front}");
+        assert!(!front.contains("旧描述"), "frontmatter：{front}");
+        // 序列字段必须仍是合法 YAML：修前直接拼在 `key: ` 后，第二行顶格，
+        // 整份 frontmatter 解析失败（name/description 一起丢）。
+        let (parsed, _) = parse_frontmatter(&front);
+        let tools = parsed
+            .get("allowed-tools")
+            .and_then(|value| value.as_sequence())
+            .unwrap_or_else(|| panic!("序列字段应保留，frontmatter：{front}"));
+        assert_eq!(tools.len(), 2, "frontmatter：{front}");
+        assert_eq!(tools[0].as_str(), Some("Read"), "frontmatter：{front}");
+    }
+
+    /// hidden 未指定（None）时不得删除旧的「仅手动调用」标记：SkillsPanel 的新建
+    /// 对话框仍用三参 save_skill，命令也可能被不带 hidden 的调用方触发。明确传
+    /// false 才取消；传 true 时把三种旧写法归一化成 hide，避免新旧键并存。
+    #[test]
+    fn skill_frontmatter_hidden_none_preserves_legacy_flags() {
+        let old_hide = "---\nname: old\ndescription: 旧描述\nhide: true\n---\n\n# 正文";
+        let keep = build_skill_frontmatter(Some(old_hide), "demo", "新描述", None);
+        assert!(keep.contains("hide: true"), "None 应保留 hide：{keep}");
+
+        let old_disable =
+            "---\nname: old\ndescription: 旧描述\ndisable-model-invocation: true\n---\n\n# 正文";
+        let keep_legacy = build_skill_frontmatter(Some(old_disable), "demo", "新描述", None);
+        assert!(
+            keep_legacy.contains("disable-model-invocation: true"),
+            "None 应保留旧写法：{keep_legacy}"
+        );
+
+        let canceled = build_skill_frontmatter(Some(old_disable), "demo", "新描述", Some(false));
+        assert!(
+            !canceled.contains("disable-model-invocation"),
+            "Some(false) 应删除旧标记：{canceled}"
+        );
+        assert!(!canceled.contains("hide:"), "Some(false) 不应写 hide：{canceled}");
+
+        let normalized = build_skill_frontmatter(Some(old_disable), "demo", "新描述", Some(true));
+        assert!(normalized.contains("hide: true"), "Some(true) 应写 hide：{normalized}");
+        assert!(
+            !normalized.contains("disable-model-invocation"),
+            "Some(true) 应清掉旧写法：{normalized}"
+        );
+    }
+
+    /// 新建技能（没有旧文件）不写 hide；附件路径拒绝穿越与任意顶层目录。
+    #[test]
+    fn attachment_paths_are_confined() {
+        assert_eq!(
+            normalize_attachment_path("scripts/deploy.mjs").unwrap(),
+            "scripts/deploy.mjs"
+        );
+        assert_eq!(
+            normalize_attachment_path("assets\\templates\\a b.txt").unwrap(),
+            "assets/templates/a b.txt"
+        );
+        assert!(normalize_attachment_path("../etc/passwd").is_err());
+        assert!(normalize_attachment_path("C:/Windows/x.sh").is_err());
+        assert!(normalize_attachment_path("deploy.mjs").is_err());
+        assert!(normalize_attachment_path("hack/deploy.mjs").is_err());
+        let front = build_skill_frontmatter(None, "demo", "描述", None);
+        assert!(!front.contains("hide:"));
+    }
+
+    /// 项目作用域保存：cwd 由前端给（远程端也能构造），必须绝对且存在。
+    /// 修前只做了「非空」判断，任意绝对路径都会在下面 create_dir_all 写文件。
+    #[test]
+    fn save_skill_project_scope_validates_workspace() {
+        let save = |cwd: Option<&str>| {
+            save_skill_impl(
+                "demo".to_string(),
+                "描述".to_string(),
+                "正文".to_string(),
+                None,
+                Some("project".to_string()),
+                cwd.map(str::to_string),
+            )
+        };
+        assert!(save(None).is_err(), "缺 cwd 必须拒绝");
+        assert!(save(Some("  ")).is_err(), "空 cwd 必须拒绝");
+        assert!(save(Some("relative/dir")).is_err(), "相对路径必须拒绝");
+        let missing = std::env::temp_dir().join(format!("ompdesktop-missing-{}", std::process::id()));
+        assert!(
+            save(Some(&missing.to_string_lossy())).is_err(),
+            "不存在的目录必须拒绝"
+        );
+
+        // 正常路径仍能写入，证明校验没有误伤
+        let workspace = std::env::temp_dir().join(format!("ompdesktop-skill-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&workspace);
+        fs::create_dir_all(&workspace).expect("建工作区");
+        assert!(save(Some(&workspace.to_string_lossy())).is_ok());
+        let written = fs::read_to_string(workspace.join(".omp/skills/demo/SKILL.md")).expect("读回 SKILL.md");
+        assert!(written.contains("name: \"demo\""), "SKILL.md：{written}");
+        let _ = fs::remove_dir_all(&workspace);
     }
 }

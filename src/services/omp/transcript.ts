@@ -1290,6 +1290,8 @@ export function parseFormHtml(html: string): OmpFormSection[] {
 
   const sections: OmpFormSection[] = []
   const fieldsByName = new Map<string, OmpFormField>()
+  /** select 控件来源的字段：omp 的 Other 只加在 radio/checkbox 组上，select 不支持 */
+  const selectBacked = new WeakSet<OmpFormField>()
   let current: OmpFormSection = { title: '', fields: [], media: [] }
   const openSection = (title: string): void => {
     if (current.fields.length === 0 && current.media.length === 0 && !current.title) {
@@ -1347,7 +1349,7 @@ export function parseFormHtml(html: string): OmpFormSection[] {
         const first = options.find((option) => !option.disabled)
         if (first) first.checked = true
       }
-      return {
+      const field: OmpFormField = {
         name,
         label: label || fallbackLabel(name),
         kind: 'choice',
@@ -1355,10 +1357,13 @@ export function parseFormHtml(html: string): OmpFormSection[] {
         multiline: false,
         numeric: false,
         options,
+        other: false,
         value: '',
         placeholder: el.getAttribute('placeholder') ?? '',
         required,
       }
+      selectBacked.add(field)
+      return field
     }
     if (local === 'textarea') {
       return {
@@ -1369,6 +1374,7 @@ export function parseFormHtml(html: string): OmpFormSection[] {
         multiline: true,
         numeric: false,
         options: [],
+        other: false,
         value: (el.textContent ?? '').replace(/^\r?\n/, ''),
         placeholder: el.getAttribute('placeholder') ?? '',
         required,
@@ -1394,6 +1400,7 @@ export function parseFormHtml(html: string): OmpFormSection[] {
             disabled: el.hasAttribute('disabled'),
           },
         ],
+        other: false,
         value: '',
         placeholder: '',
         required,
@@ -1407,6 +1414,7 @@ export function parseFormHtml(html: string): OmpFormSection[] {
       multiline: false,
       numeric: type === 'number' || type === 'range',
       options: [],
+      other: false,
       value,
       placeholder: el.getAttribute('placeholder') ?? '',
       required,
@@ -1447,6 +1455,16 @@ export function parseFormHtml(html: string): OmpFormSection[] {
     }
   }
   walk(root)
+  // 与 omp parseHtmlForm 同规则：radio/checkbox 组（选项 ≥ 2、非 select）自动带
+  // 「Other」自由回答；组里已有 Other 行时不再提供，避免两个入口抢同一个答案。
+  for (const section of sections) {
+    for (const field of section.fields) {
+      if (field.kind !== 'choice' || selectBacked.has(field)) continue
+      field.other =
+        field.options.length >= 2 &&
+        !field.options.some((option) => /^\s*other\b/i.test(option.label))
+    }
+  }
   return sections.filter((section) => section.fields.length > 0 || section.media.length > 0)
 }
 

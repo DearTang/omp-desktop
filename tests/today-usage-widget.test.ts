@@ -14,6 +14,7 @@ import TodayUsageWidget from '@/views/workbench/components/TodayUsageWidget.vue'
 import * as commands from '@/api/omp/commands'
 import type { UsageStats } from '@/api/omp/types'
 import { usageRefreshTick } from '@/services/omp/usage-refresh'
+import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { providerDisplayName } from '@/utils/provider-name'
 import { todayKey } from '@/utils/usage'
 
@@ -60,6 +61,8 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   pinia = createPinia()
   setActivePinia(pinia)
+  // 主题会被持久化插件写进 localStorage；每条用例从紧凑档起跑，避免上一条的经典档串味
+  useOmpSettingsStore().setUsageWidgetTheme('compact')
   getUsageStats.mockReset()
   getUsageStats.mockResolvedValue(STATS)
 })
@@ -117,7 +120,7 @@ describe('今日用量 · 刷新纪律', () => {
 describe('今日用量 · 展示', () => {
   it('顶部是今日总量与对话次数', async () => {
     const wrapper = await mountWidget()
-    const total = wrapper.get('.wb-usage-total').text()
+    const total = wrapper.get('.wb-usage-hero').text()
     expect(total).toContain('120K')
     expect(total).toContain('tokens')
     expect(total).toContain('7')
@@ -139,16 +142,40 @@ describe('今日用量 · 展示', () => {
 
   it('点「类型」切回四类构成', async () => {
     const wrapper = await mountWidget()
-    await wrapper.get('.wb-usage-side button:first-child').trigger('click')
+    await wrapper.get('.wb-usage-tabs button:first-child').trigger('click')
     expect(wrapper.findAll('.wb-usage-name').map((node) => node.text())).toEqual(['输入', '输出', '缓存读', '缓存写'])
     wrapper.unmount()
   })
 
-  it('今日没有用量时只留一行空态文案，环上没有分段', async () => {
+  it('经典主题：环与分段控件回来，明细照旧，比例条不渲染', async () => {
+    useOmpSettingsStore().setUsageWidgetTheme('classic')
+    const wrapper = await mountWidget()
+
+    expect(wrapper.get('.wb-usage').classes()).toContain('is-classic')
+    expect(wrapper.find('.wb-usage-ring').exists()).toBe(true)
+    expect(wrapper.find('.wb-usage-side').exists()).toBe(true)
+    expect(wrapper.find('.wb-usage-bar').exists()).toBe(false)
+    expect(wrapper.get('.wb-usage-row').text()).toContain('glm-5.4')
+    wrapper.unmount()
+  })
+
+  it('切主题只换版面，不重新拉用量统计', async () => {
+    const wrapper = await mountWidget()
+    expect(getUsageStats).toHaveBeenCalledTimes(1)
+
+    useOmpSettingsStore().setUsageWidgetTheme('classic')
+    await flushPromises()
+
+    expect(wrapper.get('.wb-usage').classes()).toContain('is-classic')
+    expect(getUsageStats).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('今日没有用量时只留一行空态文案，比例条上没有分段', async () => {
     getUsageStats.mockResolvedValue({ buckets: [], sessions: [], firstDate: '', lastDate: '' })
     const wrapper = await mountWidget()
     expect(wrapper.get('.wb-usage-empty').text()).toBe('今日暂无用量')
-    expect(wrapper.findAll('.wb-usage-ring-seg')).toHaveLength(0)
+    expect(wrapper.findAll('.wb-usage-bar-seg')).toHaveLength(0)
     wrapper.unmount()
   })
 })

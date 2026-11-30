@@ -138,6 +138,8 @@ function dismissUpdate(): void {
   left: 0;
   right: 0;
   z-index: 3000;
+  /* 断线重连 / 网页更新属于壳状态：MyUI 弹窗锁 body 的 pointer-events 时仍要能点 */
+  pointer-events: auto;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -159,6 +161,7 @@ function dismissUpdate(): void {
   left: 0;
   right: 0;
   z-index: 2999;
+  pointer-events: auto;
   display: flex;
   align-items: center;
   justify-content: center;

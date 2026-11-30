@@ -175,6 +175,9 @@ async function upgradePluginsNow(): Promise<void> {
   left: $space-4;
   bottom: $space-4;
   z-index: 2100;
+  /* 高于弹窗遮罩（2000）所以弹窗打开时卡片可见；reka 的 body pointer-events
+     锁会让它继承 none——看得见点不到，这里恢复。 */
+  pointer-events: auto;
   width: 320px;
   max-width: calc(100vw - #{$space-4} * 2);
   display: flex;

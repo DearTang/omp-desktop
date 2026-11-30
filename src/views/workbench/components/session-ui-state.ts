@@ -48,13 +48,20 @@ export interface SessionUiState {
   /** 详情副窗口展开的终端条目（TerminalRun.id） */
   focusedRunId: string
   /**
-   * 项目文件 tab 正在预览的文件（相对当前会话工作区的路径）。
+   * 项目文件 tab 正在预览的文件（相对当前预览根的路径）。
    * 空串 = 只看树，不预览文件。按会话隔离：切会话后预览的是新工作区的文件。
    *
    * 只记「打开预览」这一个动作：单击节点是选中（高亮 + 行内定位），
    * 不进这里；选中态在树内部自持，切会话或换工作区即丢，无跨会话残留。
    */
   focusedFilePath: string
+  /**
+   * 预览文件的根：空串 = 会话工作区；非空 = 文件所在的附加目录。
+   *
+   * Rust 的 `read_project_file` 只收「根内相对路径」，附加目录（omp `--add-dir`）
+   * 里的文件只能以它自己为根去读——`focusedFilePath` 因此不能总是相对会话工作区。
+   */
+  focusedFileRoot: string
   /**
    * 文件预览要定位的起始行（1 基）；0 = 不带行号。
    * 正文里双击 `path:12` 时由 markdown 的 `data-open-line` 带进来。
@@ -124,6 +131,7 @@ function defaults(): SessionUiState {
     sideTab: '',
     focusedRunId: '',
     focusedFilePath: '',
+    focusedFileRoot: '',
     focusedFileLine: 0,
     focusedFileEndLine: 0,
     fileDraftDirty: false,
