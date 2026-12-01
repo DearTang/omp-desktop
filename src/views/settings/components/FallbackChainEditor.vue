@@ -3,16 +3,17 @@
  * 自定义降级链编辑器：有序模型列表 + 每个模型的多条不可用时间段。
  *
  * 只在「自定义」降级模式下渲染；数据直接读写 settings.customFallbackChain。
- * 时间段按本地时区、每天重复；start > end 表示跨午夜（由 fallback-chain.ts 判定）。
+ * 时间段按本地时区，可限定「周几到周几」；start > end 表示跨午夜（由 fallback-chain.ts 判定）。
  */
 import { computed, onMounted, ref } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, toast } from '@/components/MyUI'
+import { MyButton, MyDraggableList, toast } from '@/components/MyUI'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { listOmpModels } from '@/api/omp/commands'
 import { selectorDisplayName } from '@/utils/provider-name'
 import type { OmpCatalogModel } from '@/api/omp/types'
-import type { FallbackChainEntry } from '@/stores/modules/omp-settings'
+import type { FallbackChainEntry, FallbackWindow } from '@/stores/modules/omp-settings'
+import { expandWeekdayRange } from '@/services/omp/fallback-chain'
 
 defineOptions({ name: 'FallbackChainEditor' })
 
@@ -27,8 +28,36 @@ const adding = ref('')
 const windowTarget = ref('')
 const windowStart = ref('22:00')
 const windowEnd = ref('08:00')
+const windowFromDay = ref(0)
+const windowToDay = ref(6)
 
 const entries = computed(() => settings.customFallbackChain)
+
+const weekdayOptions = computed(() =>
+  ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((label, value) => ({
+    value,
+    label: t(`omp.weekday${label}`),
+  })),
+)
+
+/** 把展开后的 days 压缩成连续区间显示；缺省 = 每天（兼容旧配置）。 */
+function formatWindow(window: FallbackWindow): string {
+  const time = `${window.start}–${window.end}`
+  const days = window.days
+  if (!days?.length || days.length === 7) return `${t('omp.autoRetryFallbackWindowEveryday')} ${time}`
+  const sorted = [...days].sort((a, b) => a - b)
+  const spans: string[] = []
+  let i = 0
+  while (i < sorted.length) {
+    let j = i
+    while (j + 1 < sorted.length && sorted[j + 1] === sorted[j] + 1) j += 1
+    const from = weekdayOptions.value[sorted[i]]?.label ?? String(sorted[i])
+    const to = weekdayOptions.value[sorted[j]]?.label ?? String(sorted[j])
+    spans.push(j > i ? `${from}–${to}` : from)
+    i = j + 1
+  }
+  return `${spans.join(', ')} ${time}`
+}
 
 const modelOptions = computed(() =>
   catalog.value
@@ -59,19 +88,12 @@ function removeModel(selector: string) {
   persist(entries.value.filter((entry) => entry.selector !== selector))
 }
 
-function moveModel(selector: string, delta: number) {
-  const index = entries.value.findIndex((entry) => entry.selector === selector)
-  const target = index + delta
-  if (index < 0 || target < 0 || target >= entries.value.length) return
-  const next = [...entries.value]
-  ;[next[index], next[target]] = [next[target], next[index]]
-  persist(next)
-}
-
 function toggleWindow(selector: string) {
   windowTarget.value = windowTarget.value === selector ? '' : selector
   windowStart.value = '22:00'
   windowEnd.value = '08:00'
+  windowFromDay.value = 0
+  windowToDay.value = 6
 }
 
 function addWindow(selector: string) {
@@ -81,9 +103,11 @@ function addWindow(selector: string) {
     toast(t('omp.autoRetryFallbackWindowInvalid'), { type: 'warning' })
     return
   }
+  const days = expandWeekdayRange(windowFromDay.value, windowToDay.value)
+  if (!days) return
   persist(
     entries.value.map((entry) =>
-      entry.selector === selector ? { ...entry, windows: [...entry.windows, { start, end }] } : entry,
+      entry.selector === selector ? { ...entry, windows: [...entry.windows, { start, end, days }] } : entry,
     ),
   )
   windowTarget.value = ''
@@ -133,71 +157,74 @@ onMounted(async () => {
 
     <p v-if="!entries.length" class="chain-empty">{{ t('omp.autoRetryFallbackCustomEmpty') }}</p>
 
-    <div v-for="(entry, index) in entries" :key="entry.selector" class="chain-entry">
-      <div class="entry-head">
-        <span class="entry-index">{{ index + 1 }}</span>
-        <span class="entry-name" :title="entry.selector">
-          {{ selectorDisplayName(entry.selector, settings.providerAliasMap) }}
-        </span>
-        <span class="entry-actions">
-          <button type="button" class="mini-action" :disabled="index === 0" @click="moveModel(entry.selector, -1)">
-            {{ t('omp.autoRetryFallbackCustomMoveUp') }}
-          </button>
-          <button
-            type="button"
-            class="mini-action"
-            :disabled="index === entries.length - 1"
-            @click="moveModel(entry.selector, 1)"
-          >
-            {{ t('omp.autoRetryFallbackCustomMoveDown') }}
-          </button>
-          <button type="button" class="mini-action is-danger" @click="removeModel(entry.selector)">
-            {{ t('omp.autoRetryFallbackCustomRemove') }}
-          </button>
-        </span>
-      </div>
+    <MyDraggableList
+      v-if="entries.length"
+      :model-value="entries"
+      item-key="selector"
+      handle-only
+      @update:model-value="persist"
+    >
+      <template #default="{ item: entry, index, dragging, handleProps }">
+        <div class="chain-entry" :class="{ 'is-dragging': dragging }">
+          <div class="entry-head">
+            <span class="drag-grip" :title="t('omp.dragToReorder')" v-bind="handleProps" />
+            <span class="entry-index">{{ index + 1 }}</span>
+            <span class="entry-name" :title="entry.selector">
+              {{ selectorDisplayName(entry.selector, settings.providerAliasMap) }}
+            </span>
+            <span class="entry-actions">
+              <button type="button" class="mini-action is-danger" @click="removeModel(entry.selector)">
+                {{ t('omp.autoRetryFallbackCustomRemove') }}
+              </button>
+            </span>
+          </div>
 
-      <div class="entry-windows">
-        <el-tag
-          v-for="(window, windowIndex) in entry.windows"
-          :key="`${window.start}-${window.end}-${windowIndex}`"
-          size="small"
-          closable
-          type="warning"
-          effect="plain"
-          @close="removeWindow(entry.selector, windowIndex)"
-        >
-          {{ window.start }}–{{ window.end }}
-        </el-tag>
-        <span v-if="!entry.windows.length" class="windows-empty">{{ t('omp.autoRetryFallbackWindowEmpty') }}</span>
-        <button type="button" class="mini-action" @click="toggleWindow(entry.selector)">
-          {{ t('omp.autoRetryFallbackWindowAdd') }}
-        </button>
-      </div>
+          <div class="entry-windows">
+            <el-tag
+              v-for="(window, windowIndex) in entry.windows"
+              :key="`${window.start}-${window.end}-${windowIndex}`"
+              size="small"
+              closable
+              type="warning"
+              effect="plain"
+              @close="removeWindow(entry.selector, windowIndex)"
+            >
+              {{ formatWindow(window) }}
+            </el-tag>
+            <span v-if="!entry.windows.length" class="windows-empty">{{ t('omp.autoRetryFallbackWindowEmpty') }}</span>
+            <button type="button" class="mini-action" @click="toggleWindow(entry.selector)">
+              {{ t('omp.autoRetryFallbackWindowAdd') }}
+            </button>
+          </div>
 
-      <div v-if="windowTarget === entry.selector" class="window-editor">
-        <el-time-picker
-          v-model="windowStart"
-          format="HH:mm"
-          value-format="HH:mm"
-          :clearable="false"
-          size="small"
-          class="time-input"
-        />
-        <span class="window-sep">–</span>
-        <el-time-picker
-          v-model="windowEnd"
-          format="HH:mm"
-          value-format="HH:mm"
-          :clearable="false"
-          size="small"
-          class="time-input"
-        />
-        <MyButton variant="secondary" outline size="small" @click="addWindow(entry.selector)">
-          {{ t('omp.autoRetryFallbackWindowAdd') }}
-        </MyButton>
-      </div>
-    </div>
+          <div v-if="windowTarget === entry.selector" class="window-editor">
+            <el-select v-model="windowFromDay" :options="weekdayOptions" size="small" class="day-input" />
+            <span class="window-sep">–</span>
+            <el-select v-model="windowToDay" :options="weekdayOptions" size="small" class="day-input" />
+            <el-time-picker
+              v-model="windowStart"
+              format="HH:mm"
+              value-format="HH:mm"
+              :clearable="false"
+              size="small"
+              class="time-input"
+            />
+            <span class="window-sep">–</span>
+            <el-time-picker
+              v-model="windowEnd"
+              format="HH:mm"
+              value-format="HH:mm"
+              :clearable="false"
+              size="small"
+              class="time-input"
+            />
+            <MyButton variant="secondary" outline size="small" @click="addWindow(entry.selector)">
+              {{ t('omp.autoRetryFallbackWindowAdd') }}
+            </MyButton>
+          </div>
+        </div>
+      </template>
+    </MyDraggableList>
 
     <p class="chain-hint">{{ t('omp.autoRetryFallbackWindowHint') }}</p>
   </div>
@@ -234,6 +261,15 @@ onMounted(async () => {
   padding: $space-2;
   border: 1px solid var(--border-subtle);
   border-radius: $radius-sm;
+
+  &.is-dragging {
+    opacity: 0.55;
+  }
+}
+
+/* MyDraggableList 用 flex 纵向布局，子项需撑满 */
+.fallback-chain :deep(.my-draggable-list__item) {
+  display: block;
 }
 
 .entry-head {
@@ -279,9 +315,14 @@ onMounted(async () => {
 
 .window-editor {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: $space-2;
   padding-left: 26px;
+}
+
+.day-input {
+  width: 100px;
 }
 
 .time-input {

@@ -762,6 +762,53 @@ const MIME = {
 }
 
 /**
+ * 静态资源与面板的安全响应头。
+ *
+ * 远程端页面没有 Tauri 的 CSP 兜底（桌面端由 webview 注入），而它跑在公网
+ * relay 上——XSS 一旦成立，房间里的一切（会话内容、PTY 输入）都在攻击者手里。
+ * `nosniff` 同时挡住「把静态目录里的非 HTML 文件按 HTML 执行」这类 MIME 嗅探。
+ */
+const SECURITY_HEADERS = {
+  'x-content-type-options': 'nosniff',
+  'x-frame-options': 'DENY',
+  'referrer-policy': 'no-referrer',
+}
+
+/**
+ * 手机端页面的 CSP。
+ *
+ * 产物里只有同源脚本与同源 WebSocket；样式由 Element Plus 动态注入 `<style>`，
+ * 所以 style-src 必须留 `'unsafe-inline'`（与桌面端 Tauri CSP 同一口径）。
+ * 共享设置页还会直连人格市场 / 专家库 / npm 等 HTTPS 数据源，connect-src
+ * 必须与桌面 CSP 一样保留 `https:`，否则远程端这些既有功能会被静默拦截。
+ * `frame-ancestors 'none'` 与 `X-Frame-Options` 重复，是给只认 CSP 的浏览器兜底。
+ */
+const SITE_CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob: https:",
+  "media-src 'self' blob:",
+  "font-src 'self' data:",
+  "connect-src 'self' https:",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "frame-ancestors 'none'",
+].join('; ')
+
+/** 管理面板是单文件内联脚本 + 内联样式，脚本策略必须放行内联。 */
+const ADMIN_CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "frame-ancestors 'none'",
+].join('; ')
+
+/**
  * 解析静态文件路径。必须挡住 `..` 逃逸——否则 relay 会被当成任意文件读取器，
  * 而它跑在有公网地址的机器上。
  *
@@ -829,9 +876,15 @@ function clientIp(req) {
   return socketIp
 }
 
-/** IPv4 → 数值；IPv6 记 0（不进白名单，除非部署者显式放开）。 */
+/**
+ * IPv4 → 数值；IPv6 记 0（不进白名单，除非部署者显式放开）。
+ *
+ * `::ffff:a.b.c.d` 是双栈监听（`HOST=::`）下 IPv4 客户端的实际形态：
+ * 不剥前缀会让**所有** IPv4 来源都判成 0，管理面板在网络白名单里也不可达。
+ */
 function ipToNumber(ip) {
-  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(String(ip ?? ''))
+  const text = String(ip ?? '').replace(/^::ffff:/i, '')
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(text)
   if (!match) return 0
   const [a, b, c, d] = match.slice(1, 5).map((part) => Number(part))
   if ([a, b, c, d].some((part) => part > 255)) return 0
@@ -894,6 +947,7 @@ function json(res, status, payload, headers = {}) {
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
+    ...SECURITY_HEADERS,
     ...headers,
   })
   res.end(JSON.stringify(payload))
@@ -993,7 +1047,7 @@ async function handleAdmin(req, res) {
 
   // 1) 网段（黑名单优先于白名单）。早于一切：探测者拿到的应当是 404 而不是 401。
   if (!ipAllowed(clientIp(req))) {
-    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', ...SECURITY_HEADERS })
     res.end('not found')
     return true
   }
@@ -1018,6 +1072,8 @@ async function handleAdmin(req, res) {
       'content-type': 'text/html; charset=utf-8',
       // 面板是随服务一起升级的，必须每次回源，否则改完不生效
       'cache-control': 'no-store',
+      ...SECURITY_HEADERS,
+      'content-security-policy': ADMIN_CSP,
     })
     res.end(html)
     return true
@@ -1448,19 +1504,19 @@ const server = createServer(async (req, res) => {
   if (req.url === '/healthz') {
     const payload = { ok: true }
     if (INSTANCE_ID) payload.instanceId = INSTANCE_ID
-    res.writeHead(200, { 'content-type': 'application/json' })
+    res.writeHead(200, { 'content-type': 'application/json', ...SECURITY_HEADERS })
     res.end(JSON.stringify(payload))
     return
   }
   // 链接形如 /r/<roomId>，回落到手机端首页；密钥在 fragment 里，服务器收不到
   const candidate = resolveStatic(req.url || '/')
   if (candidate === BAD_REQUEST) {
-    res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' })
+    res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8', ...SECURITY_HEADERS })
     res.end('地址编码不合法')
     return
   }
   if (candidate === FORBIDDEN) {
-    res.writeHead(403).end('forbidden')
+    res.writeHead(403, SECURITY_HEADERS).end('forbidden')
     return
   }
   let target = candidate
@@ -1484,21 +1540,24 @@ const server = createServer(async (req, res) => {
       }
     }
     if (!target) {
-      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
+      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', ...SECURITY_HEADERS })
       res.end('手机端页面未部署：请把 build:mobile 的产物放进 public/')
       return
     }
   }
   try {
     const body = await readFile(target)
+    const isHtml = target.endsWith('.html')
     res.writeHead(200, {
       'content-type': MIME[extname(target)] || 'application/octet-stream',
       // 手机端资源带 hash，内容不会变；index.html 必须每次回源否则更新不生效
-      'cache-control': target.endsWith('.html') ? 'no-cache' : 'public, max-age=31536000, immutable',
+      'cache-control': isHtml ? 'no-cache' : 'public, max-age=31536000, immutable',
+      ...SECURITY_HEADERS,
+      ...(isHtml ? { 'content-security-policy': SITE_CSP } : {}),
     })
     res.end(body)
   } catch {
-    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', ...SECURITY_HEADERS })
     res.end('手机端页面未部署：请把 build:mobile 的产物放进 public/')
   }
 })

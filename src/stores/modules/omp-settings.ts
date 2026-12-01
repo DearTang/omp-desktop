@@ -208,6 +208,11 @@ const PROXY_MIRROR_KEYS = new Set([
 export interface FallbackWindow {
   start: string
   end: string
+  /**
+   * 命中的星期（0 = 周日 … 6 = 周六，展开后的集合）。
+   * 缺省或空数组 = 每天——旧版本持久化数据没有这个字段，按每天处理即可。
+   */
+  days?: number[]
 }
 
 /** 自定义降级链的一条：模型 selector + 不可用时间段（可多条） */

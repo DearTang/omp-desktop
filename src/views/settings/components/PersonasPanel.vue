@@ -6,12 +6,30 @@
  * （点击回填输入框、每次产生一条用户消息），这条是「角色覆盖」（整个会话生效）。
  * 混在一张表里，用户分不清点一下会发生什么。
  *
+ * 列表形态：**卡片网格**。人格正文是给模型看的注入文本（市场专家正文 5-7KB，
+ * 开头是英文身份指令与 Markdown 标题），把它塞进行内预览读不出「这个角色能做什么」。
+ * 卡片固定展示名称、职称、一句话简介、来源徽标与正文规模，正文全文留在编辑弹窗。
+ * 简介的三级回填与职称兜底在 `services/omp/persona-display.ts`（纯函数，可单测）。
+ *
  * 市场导入：WorkBuddy 专家市场是公开只读接口（429 位专家 / 15 分类），
  * 运行时按需拉取，原文不进安装包。失败只影响导入，手写链路照常。
  */
 import { computed, ref } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, MyDialog, MyIcon, MyInput, MySelect, MyTextArea, MyToggle, confirmDialog, toast } from '@/components/MyUI'
+import {
+  MyButton,
+  MyDialog,
+  MyDropdown,
+  MyIcon,
+  MyInput,
+  MySelect,
+  MyTextArea,
+  MyToggle,
+  MyTooltip,
+  confirmDialog,
+  toast,
+} from '@/components/MyUI'
+import type { MyDropdownItem } from '@/components/MyUI'
 import {
   activePersona,
   createPersona,
@@ -31,6 +49,13 @@ import {
   readMarketCache,
   type MarketExpert,
 } from '@/services/omp/persona-market'
+import {
+  formatPersonaSize,
+  personaAvatarLabel,
+  personaAvatarTone,
+  personaProfessionOf,
+  personaSummaryOf,
+} from '@/services/omp/persona-display'
 import { LARGE_TEAM_HINT_THRESHOLD } from '@/services/omp/expert-team'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { formatDateTime } from '@/utils/format'
@@ -44,30 +69,127 @@ const settings = useOmpSettingsStore()
 const personas = computed(() => listPersonas())
 const active = computed(() => activePersona())
 
+/**
+ * 市场清单里的本地化简介，按 `<渠道>:<专家 id>` 建索引。
+ *
+ * 存量导入条目没有 summary 字段（字段是后加的），这里用市场缓存回填，**不写回存储**：
+ * 用户没编辑过的人格不该被界面悄悄改写。每个渠道只解析一次缓存（缓存是整块 JSON，
+ * 逐条解析会把面板渲染拖成秒级）。
+ */
+const marketSummaries = computed(() => {
+  const index = new Map<string, string>()
+  const keys = personas.value.map((item) => item.origin?.expertId).filter((key): key is string => !!key)
+  if (!keys.length) return index
+  const channels = new Map<string, Map<string, string>>()
+  for (const key of keys) {
+    const split = key.indexOf(':')
+    if (split <= 0) continue
+    const channelId = key.slice(0, split)
+    let lookup = channels.get(channelId)
+    if (!lookup) {
+      lookup = new Map(
+        (readMarketCache(channelId)?.market.experts ?? []).map((expert) => [expert.id, expert.description]),
+      )
+      channels.set(channelId, lookup)
+    }
+    const description = lookup.get(key.slice(split + 1))?.trim()
+    if (description) index.set(key, description)
+  }
+  return index
+})
+
 /* ---------- 列表搜索 ---------- */
 
 const keyword = ref('')
 
-/** 人格库本地搜索：名称与正文都参与匹配（正文才是注入内容，按名字找不到时可翻正文）。
+/** 人格库本地搜索：名称、正文、简介（含市场回填的简介）都参与匹配。
  *  与技能 / MCP 面板同一模式：小输入框 + clearable，无结果时给一句区分「没有条目」与「没有匹配」。 */
 const filteredPersonas = computed(() => {
   const query = keyword.value.trim().toLowerCase()
   if (!query) return personas.value
-  return personas.value.filter(
-    (item) => item.name.toLowerCase().includes(query) || item.body.toLowerCase().includes(query),
-  )
+  return personas.value.filter((item) => {
+    const market = item.origin?.expertId ? marketSummaries.value.get(item.origin.expertId) ?? '' : ''
+    const haystack = `${item.name}\n${item.body}\n${item.summary ?? ''}\n${market}`.toLowerCase()
+    return haystack.includes(query)
+  })
 })
+
+/* ---------- 卡片展示派生 ---------- */
+
+function summaryOf(item: Persona): string {
+  return personaSummaryOf(item, { market: marketSummaries.value })
+}
+
+/** 职称行：专家职称（与名称相同就不重复）→ 团队型 / 手写 / 专家兜底。文案走 i18n。 */
+function roleOf(item: Persona): string {
+  const profession = personaProfessionOf(item)
+  if (profession) return profession
+  if (item.origin?.team?.length) return t('omp.personaRoleTeam')
+  return item.source === 'manual' ? t('omp.personaRoleManual') : t('omp.personaRoleExpert')
+}
+
+function avatarOf(item: Persona): string {
+  return personaAvatarLabel(item.name)
+}
+
+/** 头像色取自侧栏标注调色板：`--tone` 由卡片内联样式给，CSS 只负责混合与着色 */
+function cardStyle(item: Persona): Record<string, string> {
+  return { '--tone': `var(--label-${personaAvatarTone(item.id)})` }
+}
+
+function sizeOf(item: Persona): string {
+  return t('omp.personaSize', { n: formatPersonaSize(item.body.length) })
+}
+
+/** 卡片名称/职称/简介都会省略：完整文本同时给鼠标提示与辅助技术。 */
+function cardDescriptionOf(item: Persona): string {
+  return [item.name, roleOf(item), summaryOf(item)].filter(Boolean).join('\n')
+}
+
+/* ---------- 卡片菜单 ---------- */
+
+/** 菜单项：默认态在「设为默认 / 取消默认」之间切换；停用条目不能设为默认（store 也会拒绝） */
+function menuItemsOf(item: Persona): MyDropdownItem[] {
+  const isDefault = item.id === active.value?.id
+  return [
+    {
+      command: isDefault ? 'unset' : 'default',
+      label: isDefault ? t('omp.personaUnselect') : t('omp.personaSelect'),
+      selected: isDefault,
+      disabled: !isDefault && !item.enabled,
+    },
+    { command: 'edit', label: t('omp.personaEdit'), name: 'Edit' },
+    { command: 'delete', label: t('omp.personaDelete'), name: 'Delete', danger: true, divided: true },
+  ]
+}
+
+function onCardCommand(item: Persona, command: MyDropdownItem): void {
+  switch (String(command.command ?? '')) {
+    case 'default':
+      selectPersona(item.id)
+      break
+    case 'unset':
+      selectPersona('')
+      break
+    case 'edit':
+      openEdit(item)
+      break
+    case 'delete':
+      void remove(item)
+      break
+  }
+}
 
 /* ---------- 手写条目 ---------- */
 
 const addOpen = ref(false)
-const addDraft = ref({ name: '', body: '' })
+const addDraft = ref({ name: '', summary: '', body: '' })
 const editingId = ref('')
 const editOpen = ref(false)
-const editDraft = ref({ name: '', body: '' })
+const editDraft = ref({ name: '', summary: '', body: '' })
 
 function openAdd(): void {
-  addDraft.value = { name: '', body: '' }
+  addDraft.value = { name: '', summary: '', body: '' }
   addOpen.value = true
 }
 
@@ -78,14 +200,15 @@ function confirmAdd(): void {
     toast(t('omp.personaAddRequired'), { type: 'warning' })
     return
   }
-  createPersona(name, body)
+  createPersona(name, body, undefined, addDraft.value.summary)
   addOpen.value = false
   toast(t('omp.personaAddSaved'), { type: 'success' })
 }
 
+/** 编辑弹窗只回填**已存储**的简介：市场回填值不写进草稿，避免用户只改名就把它固化下来 */
 function openEdit(item: Persona): void {
   editingId.value = item.id
-  editDraft.value = { name: item.name, body: item.body }
+  editDraft.value = { name: item.name, summary: item.summary ?? '', body: item.body }
   editOpen.value = true
 }
 
@@ -264,8 +387,19 @@ async function importExpert(expert: MarketExpert): Promise<void> {
 <template>
   <div class="personas-panel">
     <div class="panel-head">
-      <!-- 标题由设置页页头给（独立分区），这里只留一行说明与操作 -->
-      <p class="panel-hint">{{ t('omp.personaPanelHint') }}</p>
+      <!-- 标题由设置页页头给（独立分区）；这里只留统计与操作，长说明收进 ⓘ -->
+      <p class="panel-hint">
+        <span>{{ t('omp.personaCount', { n: personas.length }) }}</span>
+        <template v-if="active">
+          <span class="hint-sep" aria-hidden="true">·</span>
+          <span>{{ t('omp.personaDefaultOf', { name: active.name }) }}</span>
+        </template>
+        <MyTooltip :content="t('omp.personaPanelHint')" placement="top-start">
+          <button type="button" class="hint-tip" :aria-label="t('omp.personaPanelHint')">
+            <MyIcon name="InfoFilled" :size="13" />
+          </button>
+        </MyTooltip>
+      </p>
       <div class="panel-head-tools">
         <MyInput
           v-model="keyword"
@@ -286,44 +420,80 @@ async function importExpert(expert: MarketExpert): Promise<void> {
       </div>
     </div>
 
-    <div class="persona-rows">
-      <div v-for="item in filteredPersonas" :key="item.id" class="persona-row" :class="{ off: !item.enabled, 'is-active': item.id === active?.id }">
-        <MyToggle :model-value="item.enabled" size="small" @update:model-value="(value: boolean | string | number) => setPersonaEnabled(item.id, Boolean(value))" />
-        <div class="row-main">
-          <div class="row-title">
-            <span class="row-name">{{ item.name }}</span>
-            <span v-if="item.source === 'market'" class="row-badge">{{ t('omp.personaSourceMarket') }}</span>
-            <!-- 团队徽标：悬停列出成员名——成员本体在设置页子智能体里，这里只给索引 -->
-            <span
-              v-if="item.origin?.team?.length"
-              class="row-badge row-badge--team"
-              :title="t('omp.personaTeamMembers', { names: item.origin.team.join('、') })"
-            >
-              {{ t('omp.personaTeamBadge', { n: item.origin.team.length }) }}
+    <div v-if="personas.length > 0" class="persona-grid">
+      <article
+        v-for="item in filteredPersonas"
+        :key="item.id"
+        class="persona-card"
+        :class="{ 'is-default': item.id === active?.id, 'is-off': !item.enabled }"
+        :style="cardStyle(item)"
+      >
+        <button
+          type="button"
+          class="card-open"
+          :aria-label="`${t('omp.personaEdit')}：${item.name}`"
+          :aria-description="cardDescriptionOf(item)"
+          :title="cardDescriptionOf(item)"
+          @click="openEdit(item)"
+        >
+          <span class="card-head">
+            <span class="card-avatar" aria-hidden="true">{{ avatarOf(item) }}</span>
+            <span class="card-ident">
+              <span class="card-name">{{ item.name }}</span>
+              <span class="card-role">{{ roleOf(item) }}</span>
             </span>
-            <span v-if="item.id === active?.id" class="row-badge row-badge--active">{{ t('omp.personaActiveBadge') }}</span>
-          </div>
-          <p class="row-body">{{ item.body }}</p>
-        </div>
-        <div class="row-actions">
-          <MyButton v-if="item.id !== active?.id" variant="secondary" size="small" :disabled="!item.enabled" @click="selectPersona(item.id)">
-            {{ t('omp.personaSelect') }}
-          </MyButton>
-          <MyButton v-else variant="secondary" size="small" @click="selectPersona('')">
-            {{ t('omp.personaUnselect') }}
-          </MyButton>
-          <button type="button" class="row-btn" :title="t('omp.personaEdit')" @click="openEdit(item)">
-            <MyIcon name="Edit" />
+          </span>
+          <span class="card-desc" :class="{ 'is-empty': !summaryOf(item) }">{{ summaryOf(item) || t('omp.personaNoSummary') }}</span>
+        </button>
+        <MyDropdown
+          :items="menuItemsOf(item)"
+          trigger="click"
+          placement="bottom-end"
+          class="card-menu"
+          @command="(command: MyDropdownItem) => onCardCommand(item, command)"
+        >
+          <button type="button" class="card-more" :aria-label="t('omp.personaMore')">
+            <MyIcon name="More" :size="14" />
           </button>
-          <button type="button" class="row-btn row-btn--danger" :title="t('omp.personaDelete')" @click="remove(item)">
-            <MyIcon name="Delete" />
-          </button>
+        </MyDropdown>
+        <div class="card-foot">
+          <span v-if="item.id === active?.id" class="card-badge card-badge--default">{{ t('omp.personaActiveBadge') }}</span>
+          <span
+            v-if="item.origin?.team?.length"
+            class="card-badge card-badge--team"
+            :title="t('omp.personaTeamMembers', { names: item.origin.team.join('、') })"
+          >
+            {{ t('omp.personaTeamBadgeShort', { n: item.origin.team.length }) }}
+          </span>
+          <span v-if="item.source === 'market'" class="card-badge">{{ t('omp.personaSourceMarket') }}</span>
+          <span v-if="!item.enabled" class="card-badge card-badge--off">{{ t('omp.personaDisabledBadge') }}</span>
+          <span class="card-size">{{ sizeOf(item) }}</span>
+          <MyToggle
+            class="card-switch"
+            :model-value="item.enabled"
+            size="small"
+            :aria-label="t('omp.personaEnabled')"
+            @update:model-value="(value: boolean | string | number) => setPersonaEnabled(item.id, Boolean(value))"
+          />
         </div>
-      </div>
-
-      <p v-if="personas.length === 0" class="section-hint">{{ t('omp.personaEmptyHint') }}</p>
-      <p v-else-if="filteredPersonas.length === 0" class="section-hint">{{ t('omp.personaNoMatch') }}</p>
+      </article>
     </div>
+
+    <div v-else class="persona-empty">
+      <span class="empty-icon"><MyIcon name="Robot" :size="22" /></span>
+      <p class="empty-text">{{ t('omp.personaEmptyHint') }}</p>
+      <div class="empty-actions">
+        <MyButton variant="primary" size="small" @click="openAdd">
+          <template #prefix><MyIcon name="Plus" /></template>
+          {{ t('omp.personaAdd') }}
+        </MyButton>
+        <MyButton variant="secondary" size="small" @click="openMarket">
+          <template #prefix><MyIcon name="Download" /></template>
+          {{ t('omp.personaMarketOpen') }}
+        </MyButton>
+      </div>
+    </div>
+    <p v-if="personas.length > 0 && filteredPersonas.length === 0" class="section-hint">{{ t('omp.personaNoMatch') }}</p>
 
     <!-- 新增人格 -->
     <MyDialog v-model="addOpen" :title="t('omp.personaAddTitle')" size="sm" dismissable>
@@ -332,9 +502,14 @@ async function importExpert(expert: MarketExpert): Promise<void> {
         <MyInput v-model="addDraft.name" size="small" :placeholder="t('omp.personaNamePlaceholder')" maxlength="40" />
       </div>
       <div class="add-field">
+        <span class="add-label">{{ t('omp.personaSummary') }}</span>
+        <MyInput v-model="addDraft.summary" size="small" :placeholder="t('omp.personaSummaryPlaceholder')" maxlength="60" />
+      </div>
+      <div class="add-field">
         <span class="add-label">{{ t('omp.personaBody') }}</span>
         <MyTextArea v-model="addDraft.body" :autosize="{ minRows: 4, maxRows: 14 }" :placeholder="t('omp.personaBodyPlaceholder')" />
       </div>
+      <p class="add-hint">{{ t('omp.personaSummaryHint') }}</p>
       <p class="add-hint">{{ t('omp.personaBodyHint') }}</p>
       <template #footer>
         <MyButton variant="secondary" @click="addOpen = false">{{ t('common.cancel') }}</MyButton>
@@ -347,6 +522,10 @@ async function importExpert(expert: MarketExpert): Promise<void> {
       <div class="add-field">
         <span class="add-label">{{ t('omp.personaName') }}</span>
         <MyInput v-model="editDraft.name" size="small" :placeholder="t('omp.personaNamePlaceholder')" maxlength="40" />
+      </div>
+      <div class="add-field">
+        <span class="add-label">{{ t('omp.personaSummary') }}</span>
+        <MyInput v-model="editDraft.summary" size="small" :placeholder="t('omp.personaSummaryPlaceholder')" maxlength="60" />
       </div>
       <div class="add-field">
         <span class="add-label">{{ t('omp.personaBody') }}</span>
@@ -442,12 +621,46 @@ async function importExpert(expert: MarketExpert): Promise<void> {
   gap: $space-3;
 }
 
-/* 一行说明（标题在设置页页头）：与工具行同一基线，窄屏时换行到上方 */
+/* 一行统计（标题在设置页页头）：长说明收进 ⓘ，窄屏时让位给工具行 */
 .panel-hint {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: $space-1;
   min-width: 0;
   color: var(--text-tertiary);
   font-size: $fs-xs;
   line-height: 1.5;
+  /* 统计项自身不逐字断行：父级被压窄时中文会一个字一行 */
+  white-space: nowrap;
+}
+
+.hint-sep {
+  color: var(--border-strong);
+}
+
+.hint-tip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: $radius-full;
+  background: transparent;
+  color: var(--text-tertiary);
+  cursor: pointer;
+
+  &:hover {
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
 }
 
 .panel-head-tools {
@@ -456,97 +669,178 @@ async function importExpert(expert: MarketExpert): Promise<void> {
   gap: $space-2;
 }
 
+/* 窄屏（远程端手机）：统计独占一行、工具行换行铺满，搜索框吃掉剩余宽度。
+   不这么做时 flex 会把统计文字压成竖排、搜索框压到不可用。 */
+@media (max-width: 720px) {
+  .panel-head {
+    flex-wrap: wrap;
+  }
+
+  .panel-hint {
+    width: 100%;
+  }
+
+  .panel-head-tools {
+    width: 100%;
+  }
+
+  .panel-head-tools .persona-search {
+    flex: 1 1 auto;
+    width: auto;
+    min-width: 0;
+  }
+}
+
 /* 列表搜索：与技能 / MCP 面板同宽同档（220px） */
 .persona-search {
   width: 220px;
 }
 
-.persona-rows {
+/* 卡片网格：200px 起排，900px 内容宽下 4 列；窄屏自动降到 2 / 1 列 */
+.persona-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: $space-3;
+}
+
+.persona-card {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: $space-2;
+  min-height: 168px;
+  padding: $space-3;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-lg;
+  background: var(--bg-surface);
+  transition: border-color $duration-fast $ease-out, box-shadow $duration-fast $ease-out;
+
+  &:hover {
+    border-color: var(--border-base);
+  }
+
+  &.is-default {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 4%, var(--bg-surface));
+  }
+
+  /* 停用：只弱化名称/简介/头像，徽标与字数保持可读（整卡 opacity 会让「已停用」看不清） */
+  &.is-off {
+    background: color-mix(in srgb, var(--bg-surface) 72%, transparent);
+
+    .card-name,
+    .card-desc {
+      color: var(--text-tertiary);
+    }
+
+    .card-avatar {
+      opacity: 0.6;
+    }
+  }
 }
 
-.persona-row {
+/* 卡片主体是按钮（点开编辑），内部只用 span 保证 phrasing content 合法 */
+.card-open {
+  display: flex;
+  flex-direction: column;
+  gap: $space-2;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    border-radius: $radius-md;
+  }
+}
+
+.card-head {
   display: flex;
   align-items: flex-start;
   gap: $space-2;
-  padding: $space-2;
-  border: 1px solid var(--border-subtle);
-  border-radius: $radius-md;
-  background: var(--bg-surface);
-
-  &.off {
-    opacity: 0.55;
-  }
-
-  &.is-active {
-    border-color: var(--accent);
-  }
+  /* 给右上角的「⋯」让位，避免长名称压到菜单按钮下 */
+  padding-right: $space-5;
 }
 
-.row-main {
+.card-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 32px;
+  height: 32px;
+  margin-top: 1px;
+  border-radius: $radius-md;
+  background: color-mix(in srgb, var(--tone) 20%, transparent);
+  color: var(--tone);
+  font-size: $fs-sm;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.card-ident {
   display: flex;
-  flex: 1;
   flex-direction: column;
-  gap: $space-1;
+  gap: 1px;
   min-width: 0;
 }
 
-.row-title {
-  display: flex;
-  align-items: center;
-  gap: $space-1;
-}
-
-.row-name {
+.card-name {
+  overflow: hidden;
+  color: var(--text-primary);
   font-size: $fs-sm;
   font-weight: 500;
-  color: var(--text-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+
+  .is-default & {
+    font-weight: 600;
+  }
 }
 
-.row-badge {
-  padding: 0 4px;
-  border-radius: 2px;
-  background: var(--bg-elevated);
+.card-role {
+  overflow: hidden;
   color: var(--text-tertiary);
   font-size: $fs-xs;
-
-  &--active {
-    background: var(--accent-subtle);
-    color: var(--accent);
-  }
-
-  /* 团队徽标用信息色而不是强调色：强调色已经给了「使用中」，
-     这里要能与「市场」「使用中」并排区分 */
-  &--team {
-    background: color-mix(in srgb, var(--info) 18%, transparent);
-    color: var(--info);
-  }
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.row-body {
-  margin: 0;
+.card-desc {
+  display: -webkit-box;
+  min-height: 38px;
+  overflow: hidden;
   color: var(--text-secondary);
   font-size: $fs-xs;
-  line-height: 1.5;
-  max-height: 84px;
-  overflow-y: auto;
-  white-space: pre-wrap;
-  word-break: break-word;
+  line-height: 1.6;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+
+  &.is-empty {
+    color: var(--text-tertiary);
+  }
 }
 
-.row-actions {
-  display: flex;
-  flex-shrink: 0;
-  align-items: center;
-  gap: $space-1;
+.card-menu {
+  position: absolute;
+  top: $space-1;
+  right: $space-1;
 }
 
-.row-btn {
+.card-more {
   display: inline-flex;
   align-items: center;
-  padding: $space-1;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
   border: none;
   border-radius: $radius-sm;
   background: transparent;
@@ -558,9 +852,96 @@ async function importExpert(expert: MarketExpert): Promise<void> {
     color: var(--text-primary);
   }
 
-  &--danger:hover {
-    color: var(--danger);
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
   }
+}
+
+.card-foot {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: $space-1;
+  margin-top: auto;
+}
+
+.card-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: $radius-sm;
+  background: var(--bg-elevated);
+  color: var(--text-tertiary);
+  font-size: $fs-xs;
+  line-height: 16px;
+  white-space: nowrap;
+
+  &--default {
+    background: var(--accent-subtle);
+    /* accent 直接压在 accent-subtle 底上只有 4.3-4.4:1（12px 文字不达标，实测）；
+       混入正文色把对比推到 4.5 以上，色相方向仍由 accent 主导 */
+    color: color-mix(in srgb, var(--accent) 70%, var(--text-primary));
+  }
+
+  /* 团队徽标用信息色而不是强调色：强调色已经给了「默认」。
+     文字同样混入正文色：info 直接压 18% info 底只有 3.3-4.2:1（实测） */
+  &--team {
+    background: color-mix(in srgb, var(--info) 14%, transparent);
+    color: color-mix(in srgb, var(--info) 60%, var(--text-primary));
+  }
+
+  &--off {
+    background: color-mix(in srgb, var(--text-tertiary) 12%, transparent);
+    /* tertiary 压 12% tertiary 底在暗色只有 3.8:1；状态徽标需要读得清 */
+    color: var(--text-secondary);
+  }
+}
+
+.card-size {
+  color: var(--text-tertiary);
+  font-size: $fs-xs;
+  white-space: nowrap;
+}
+
+.card-switch {
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.persona-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: $space-2;
+  padding: $space-10 $space-5;
+  border: 1px dashed var(--border-base);
+  border-radius: $radius-lg;
+  background: color-mix(in srgb, var(--bg-surface) 55%, transparent);
+  text-align: center;
+}
+
+.empty-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border-radius: $radius-lg;
+  background: var(--bg-elevated);
+  color: var(--text-tertiary);
+}
+
+.empty-text {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: $fs-sm;
+}
+
+.empty-actions {
+  display: flex;
+  gap: $space-2;
+  margin-top: $space-1;
 }
 
 .section-hint {
@@ -669,12 +1050,12 @@ async function importExpert(expert: MarketExpert): Promise<void> {
   font-size: $fs-xs;
 }
 
-/* 市场里的团队徽标：与人格行的团队徽标同色系，两处一眼能对应上 */
+/* 市场里的团队徽标：与人格卡片的团队徽标同色系，两处一眼能对应上 */
 .market-item-team {
   padding: 0 4px;
   border-radius: 2px;
-  background: color-mix(in srgb, var(--info) 18%, transparent);
-  color: var(--info);
+  background: color-mix(in srgb, var(--info) 14%, transparent);
+  color: color-mix(in srgb, var(--info) 60%, var(--text-primary));
   font-size: $fs-xs;
 }
 

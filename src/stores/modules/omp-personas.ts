@@ -45,6 +45,12 @@ export interface Persona {
    * 徽标悬停展示（不存正文——成员正文在子智能体里，人格这边只留名）。
    */
   origin?: { expertId: string; profession: string; team?: string[] }
+  /**
+   * 一句话简介（可选）：人格库卡片上回答「这个角色能做什么」。
+   * 市场导入写清单里的本地化 description；手写条目可留空，卡片回落到正文首行。
+   * **不参与注入**：注入文本仍只由 name + body 合成。
+   */
+  summary?: string
   enabled: boolean
   updatedAt: number
 }
@@ -95,6 +101,7 @@ function readPersona(value: unknown): Persona | null {
             team: Array.isArray(item.origin.team) ? item.origin.team.filter((name): name is string => typeof name === 'string') : undefined,
           }
         : undefined,
+    ...(typeof item.summary === 'string' && item.summary.trim() ? { summary: item.summary.trim() } : {}),
     enabled: item.enabled !== false,
     updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : 0,
   }
@@ -290,15 +297,18 @@ function detachPersonaFromSessions(personaId: string): void {
   for (const sessionId of detached) setLegacySessionPersonaName(sessionId, '')
 }
 
-export function createPersona(name: string, body: string, origin?: Persona['origin']): Persona | null {
+export function createPersona(name: string, body: string, origin?: Persona['origin'], summary?: string): Persona | null {
   const trimmedName = name.trim()
   const trimmedBody = body.trim()
   // 名称用于识别、正文用于注入，缺一不可：空正文注入进去等于没人格
   if (!trimmedName || !trimmedBody) return null
+  const trimmedSummary = summary?.trim() ?? ''
   const item: Persona = {
     id: newId(),
     name: trimmedName,
     body: trimmedBody,
+    // 简介空着就不落字段：卡片回填由 persona-display 决定，存储里不留空串
+    ...(trimmedSummary ? { summary: trimmedSummary } : {}),
     source: origin ? 'market' : 'manual',
     origin,
     enabled: true,
@@ -309,14 +319,18 @@ export function createPersona(name: string, body: string, origin?: Persona['orig
   return item
 }
 
-export function updatePersona(id: string, patch: { name?: string; body?: string }): boolean {
+export function updatePersona(id: string, patch: { name?: string; body?: string; summary?: string }): boolean {
   const index = personas.value.findIndex((item) => item.id === id)
   if (index < 0) return false
   const name = (patch.name ?? personas.value[index].name).trim()
   const body = (patch.body ?? personas.value[index].body).trim()
   if (!name || !body) return false
+  const summary = patch.summary === undefined ? personas.value[index].summary : patch.summary.trim()
   const next = [...personas.value]
   next[index] = { ...next[index], name, body, updatedAt: Date.now() }
+  // 简介允许清空：清空即删字段，而不是留一个空串（读回时会当没填）
+  if (summary) next[index].summary = summary
+  else delete next[index].summary
   personas.value = next
   persist()
   return true

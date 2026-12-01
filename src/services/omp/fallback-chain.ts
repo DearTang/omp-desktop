@@ -55,11 +55,26 @@ function minutesOf(value: string): number | null {
   return hours * 60 + minutes
 }
 
+/** 周几区间 → 展开后的集合（含跨周，如周五→周一 = [5, 6, 0, 1]）；非法返回 null */
+export function expandWeekdayRange(from: number, to: number): number[] | null {
+  if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || from > 6 || to < 0 || to > 6) return null
+  const out: number[] = []
+  let day = from
+  for (let i = 0; i < 7; i += 1) {
+    out.push(day)
+    if (day === to) return out
+    day = (day + 1) % 7
+  }
+  return out
+}
+
 /**
  * 当前时刻是否落在一条不可用时间段内（本地时区）。
  *
  * - 左闭右开：`22:00–23:00` 在 23:00 整点已不算命中；
  * - `start > end` 表示跨午夜（`23:00–02:00` 命中 23:00–23:59 与 00:00–01:59）；
+ *   凌晨命中按「窗口起始那天」判星期，否则周日 22:00–02:00 会在周一凌晨失效；
+ * - `days` 缺省或空 = 每天，兼容没有星期字段的旧配置；
  * - 起止相同或格式非法一律视为「不命中」，避免配置笔误把模型永久跳过。
  */
 export function isTimeInWindow(now: Date, window: FallbackWindow): boolean {
@@ -67,7 +82,10 @@ export function isTimeInWindow(now: Date, window: FallbackWindow): boolean {
   const end = minutesOf(window.end)
   if (start === null || end === null || start === end) return false
   const current = now.getHours() * 60 + now.getMinutes()
-  return start < end ? current >= start && current < end : current >= start || current < end
+  const overnight = start > end
+  const day = overnight && current < end ? (now.getDay() + 6) % 7 : now.getDay()
+  if (window.days?.length && !window.days.includes(day)) return false
+  return overnight ? current >= start || current < end : current >= start && current < end
 }
 
 /** 该自定义链条目当前是否处于不可用时间段（任一条命中即跳过） */

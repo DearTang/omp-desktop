@@ -207,8 +207,8 @@ async function pushToPhone(payload: Record<string, unknown>): Promise<void> {
   }
 }
 
-function syncEventSubscriptions(channels: string[]): void {
-  const wanted = channels.filter(remoteEventChannelAllowed)
+function syncEventSubscriptions(channels: string[], viewOnly: boolean): void {
+  const wanted = channels.filter((channel) => remoteEventChannelAllowed(channel, viewOnly))
   for (const channel of wanted) {
     if (subscriptions.has(channel)) continue
     let unbind = () => {}
@@ -239,7 +239,7 @@ async function handleCmdRequest(frame: CmdRequestFrame): Promise<void> {
     return
   }
   if (frame.t === 'event_subscribe') {
-    syncEventSubscriptions(frame.channels ?? [])
+    syncEventSubscriptions(frame.channels ?? [], frame.viewOnly === true)
     return
   }
   const reqId = frame.reqId ?? ''

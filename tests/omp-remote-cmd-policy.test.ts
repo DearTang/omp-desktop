@@ -127,6 +127,18 @@ describe('远程事件通道白名单', () => {
     }
   })
 
+  it('只读房间拿不到 PTY 流：终端输出属控制档', () => {
+    // 事件订阅不经过命令白名单，view 档必须在这里单独拦——
+    // 否则一条只读链接就能把每个 tab 的终端输出（含粘贴的密钥）读走。
+    for (const channel of ['pty-output', 'pty-exit']) {
+      expect(remoteEventChannelAllowed(channel, true), channel).toBe(false)
+    }
+    // 日志与状态是只读房间的必需信息，收紧 PTY 不连带误伤它们
+    for (const channel of ['omp-log', 'omp-exit', 'remote://status']) {
+      expect(remoteEventChannelAllowed(channel, true), channel).toBe(true)
+    }
+  })
+
   it('任意其它通道拒绝', () => {
     for (const channel of ['window://state', 'pet://reload', 'app-update']) {
       expect(remoteEventChannelAllowed(channel), channel).toBe(false)

@@ -326,7 +326,12 @@ export async function importPersonaFromMarket(channelId: string, expert: MarketE
     await httpGetText(promptUrl(channel, expert.promptFile), { timeoutMs: FETCH_TIMEOUT_MS }),
   )
   if (!body) throw new Error('empty prompt file')
-  const created = createPersona(expert.name, body, { expertId: `${channelId}:${expert.id}`, profession: expert.profession })
+  const created = createPersona(
+    expert.name,
+    body,
+    { expertId: `${channelId}:${expert.id}`, profession: expert.profession },
+    expert.description,
+  )
   if (!created) throw new Error('invalid persona')
   return { id: created.id }
 }
@@ -398,11 +403,16 @@ export async function importTeamFromMarket(
   // 主理人用专家自己的 promptFile（manifest 的团队级字段），members 里的 lead 与之相同
   const leadBody = await fetchPromptBody(channel, expert.promptFile)
   const members = expert.members.filter((member) => member.role !== 'lead')
-  const created = createPersona(expert.name, leadBody, {
-    expertId: `${channelId}:${expert.id}`,
-    profession: expert.profession,
-    team: members.map((member) => member.name),
-  })
+  const created = createPersona(
+    expert.name,
+    leadBody,
+    {
+      expertId: `${channelId}:${expert.id}`,
+      profession: expert.profession,
+      team: members.map((member) => member.name),
+    },
+    expert.description,
+  )
   if (!created) throw new Error('invalid persona')
 
   const slug = teamSlug(expert.id)

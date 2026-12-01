@@ -62,6 +62,7 @@ import {
 import { ensureModelCatalogFresh } from '@/services/omp/model-catalog'
 import { requestUsageRefresh } from '@/services/omp/usage-refresh'
 import AutoRetryPanel from './components/AutoRetryPanel.vue'
+import AutoFallbackSection from './components/AutoFallbackSection.vue'
 import AppearanceThemePanel from './components/AppearanceThemePanel.vue'
 import ProseThemePanel from './components/ProseThemePanel.vue'
 import RemoteControlPanel from './components/RemoteControlPanel.vue'
@@ -694,7 +695,7 @@ const uiOpacityPercent = computed({
   },
 })
 
-/** 弹窗不透明度（下拉/对话框/通知/任务面板等浮层），独立于界面 */
+/** 弹窗不透明度（下拉/对话框/通知等浮层），独立于界面 */
 const popupOpacityPercent = computed({
   get: () => solidityToPercent(globalStore.popupSolidity),
   set: (value: number) => {
@@ -939,6 +940,9 @@ function backToWorkbench() {
           <p class="block-hint">{{ t('omp.fastModeFeatureHint') }}</p>
           <p class="block-hint">{{ t('omp.defaultsHint') }}</p>
         </section>
+
+        <!-- 自动降级是全局行为，与默认模型同属基础设置；会话内不再放快捷入口 -->
+        <AutoFallbackSection />
 
         <section class="settings-block">
           <h2 class="block-title">{{ t('omp.autostartLabel') }}</h2>

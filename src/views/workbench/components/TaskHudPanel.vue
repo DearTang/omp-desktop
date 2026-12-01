@@ -534,10 +534,10 @@ const visible = computed(() => {
   padding: $space-2 $space-3;
   border: 1px solid var(--border-subtle);
   border-radius: $radius-md;
-  /* 浮层面板：跟随「弹窗不透明度」——压在消息流之上，需比常驻界面更实才读得清 */
-  background: var(--glass-bg-popup, var(--bg-surface));
+  /* 与顶部信息栏 / 底部输入卡同属悬浮卡族：跟随「界面不透明度」，背景保持一致 */
+  background: var(--glass-bg-float);
   box-shadow: var(--shadow-md);
-  backdrop-filter: blur(var(--glass-blur, 8px));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   font-size: $fs-xs;
 
   &.collapsed {

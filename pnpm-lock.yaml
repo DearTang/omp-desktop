@@ -197,8 +197,8 @@ importers:
         specifier: ^14.3.3
         version: 14.3.3
       myui:
-        specifier: git+https://gitee.com/argustang/my-ui.git#v1.48.12
-        version: git+https://gitee.com/argustang/my-ui.git#da6767b10a9b29c6de8b1789e767e12877fd3adb(element-plus@2.14.7(vue@3.5.44(typescript@6.0.3)))(reka-ui@2.11.0(vue@3.5.44(typescript@6.0.3)))(vue-i18n@11.4.16(vue@3.5.44(typescript@6.0.3)))(vue@3.5.44(typescript@6.0.3))
+        specifier: git+https://gitee.com/argustang/my-ui.git#v1.48.13
+        version: git+https://gitee.com/argustang/my-ui.git#ae2f9f0c9ded314fe4fc1b80be3d3297826b7f72(element-plus@2.14.7(vue@3.5.44(typescript@6.0.3)))(reka-ui@2.11.0(vue@3.5.44(typescript@6.0.3)))(vue-i18n@11.4.16(vue@3.5.44(typescript@6.0.3)))(vue@3.5.44(typescript@6.0.3))
       qrcode:
         specifier: 1.5.4
         version: 1.5.4
@@ -1576,9 +1576,9 @@ packages:
   muggle-string@0.4.1:
     resolution: {integrity: sha512-VNTrAak/KhO2i8dqqnqnAHOa3cYBwXEZe9h+D5h/1ZqFSTEFHdM65lR7RoIqq3tBBYavsOXV84NoHXZ0AkPyqQ==}
 
-  myui@git+https://gitee.com/argustang/my-ui.git#da6767b10a9b29c6de8b1789e767e12877fd3adb:
-    resolution: {commit: da6767b10a9b29c6de8b1789e767e12877fd3adb, repo: https://gitee.com/argustang/my-ui.git, type: git}
-    version: 1.48.12
+  myui@git+https://gitee.com/argustang/my-ui.git#ae2f9f0c9ded314fe4fc1b80be3d3297826b7f72:
+    resolution: {commit: ae2f9f0c9ded314fe4fc1b80be3d3297826b7f72, repo: https://gitee.com/argustang/my-ui.git, type: git}
+    version: 1.48.13
     engines: {node: '>=22.12.0', pnpm: '>=9'}
     peerDependencies:
       element-plus: ^2.14.0
@@ -3311,7 +3311,7 @@ snapshots:
 
   muggle-string@0.4.1: {}
 
-  myui@git+https://gitee.com/argustang/my-ui.git#da6767b10a9b29c6de8b1789e767e12877fd3adb(element-plus@2.14.7(vue@3.5.44(typescript@6.0.3)))(reka-ui@2.11.0(vue@3.5.44(typescript@6.0.3)))(vue-i18n@11.4.16(vue@3.5.44(typescript@6.0.3)))(vue@3.5.44(typescript@6.0.3)):
+  myui@git+https://gitee.com/argustang/my-ui.git#ae2f9f0c9ded314fe4fc1b80be3d3297826b7f72(element-plus@2.14.7(vue@3.5.44(typescript@6.0.3)))(reka-ui@2.11.0(vue@3.5.44(typescript@6.0.3)))(vue-i18n@11.4.16(vue@3.5.44(typescript@6.0.3)))(vue@3.5.44(typescript@6.0.3)):
     dependencies:
       reka-ui: 2.11.0(vue@3.5.44(typescript@6.0.3))
       vue: 3.5.44(typescript@6.0.3)

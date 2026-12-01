@@ -399,6 +399,15 @@ export function remoteCmdAllowed(cmd: string, viewOnly: boolean): RemoteCmdVerdi
  */
 const EVENT_CHANNELS: readonly RegExp[] = [/^omp-(log|exit)$/, /^remote:\/\//, /^pty-(output|exit)$/]
 
-export function remoteEventChannelAllowed(channel: string): boolean {
-  return EVENT_CHANNELS.some((pattern) => pattern.test(channel))
+/**
+ * 只给 control 档的通道：PTY 输出是人手敲进终端的一切（命令、粘贴的密钥、
+ * `cat ~/.ssh/id_rsa` 的结果）。只读房间没有终端界面，放行等于让一条只读
+ * 链接把所有 tab 的终端内容都读走——事件订阅不经过命令白名单，必须在这里拦。
+ */
+const CONTROL_ONLY_CHANNELS: readonly RegExp[] = [/^pty-(output|exit)$/]
+
+export function remoteEventChannelAllowed(channel: string, viewOnly = false): boolean {
+  if (!EVENT_CHANNELS.some((pattern) => pattern.test(channel))) return false
+  if (viewOnly && CONTROL_ONLY_CHANNELS.some((pattern) => pattern.test(channel))) return false
+  return true
 }

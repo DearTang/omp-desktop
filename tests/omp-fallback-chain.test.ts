@@ -6,6 +6,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import {
+  expandWeekdayRange,
   fallbackCandidates,
   isModelUnavailableNow,
   isTimeInWindow,
@@ -15,6 +16,11 @@ import {
 /** 本地时区的某个时刻（避免 UTC 偏移让时段断言随机器时区漂移） */
 function at(hours: number, minutes = 0): Date {
   return new Date(2026, 0, 1, hours, minutes)
+}
+
+/** 指定星期的某时刻（2026-01-04 是周日，加 day 偏移即得对应星期） */
+function atWeekday(day: number, hours: number, minutes = 0): Date {
+  return new Date(2026, 0, 4 + day, hours, minutes)
 }
 
 describe('不可用时间段', () => {
@@ -36,6 +42,43 @@ describe('不可用时间段', () => {
     expect(isTimeInWindow(at(10, 0), { start: '10:00', end: '10:00' })).toBe(false)
     expect(isTimeInWindow(at(10, 0), { start: '25:00', end: '26:00' })).toBe(false)
     expect(isTimeInWindow(at(10, 0), { start: '', end: '12:00' })).toBe(false)
+  })
+
+  it('days 限定命中的星期，缺省按每天', () => {
+    const weekdays = { start: '09:00', end: '18:00', days: [1, 2, 3, 4, 5] }
+    expect(isTimeInWindow(atWeekday(1, 10), weekdays)).toBe(true)
+    expect(isTimeInWindow(atWeekday(5, 17, 59), weekdays)).toBe(true)
+    expect(isTimeInWindow(atWeekday(6, 10), weekdays)).toBe(false)
+    expect(isTimeInWindow(atWeekday(0, 10), weekdays)).toBe(false)
+    expect(isTimeInWindow(atWeekday(6, 10), { start: '09:00', end: '18:00' })).toBe(true)
+  })
+
+  it('跨周区间（周五到周一）按展开集合判定', () => {
+    const days = expandWeekdayRange(5, 1)
+    expect(days).toEqual([5, 6, 0, 1])
+    const window = { start: '09:00', end: '18:00', days: days ?? [] }
+    expect(isTimeInWindow(atWeekday(5, 10), window)).toBe(true)
+    expect(isTimeInWindow(atWeekday(0, 10), window)).toBe(true)
+    expect(isTimeInWindow(atWeekday(1, 10), window)).toBe(true)
+    expect(isTimeInWindow(atWeekday(3, 10), window)).toBe(false)
+  })
+
+  it('跨午夜窗口的星期按起始日判定', () => {
+    const sundayNight = { start: '22:00', end: '02:00', days: [0] }
+    expect(isTimeInWindow(atWeekday(0, 23, 30), sundayNight)).toBe(true)
+    // 周一 01:00 是周日那条窗口的延续
+    expect(isTimeInWindow(atWeekday(1, 1), sundayNight)).toBe(true)
+    expect(isTimeInWindow(atWeekday(1, 23, 30), sundayNight)).toBe(false)
+    expect(isTimeInWindow(atWeekday(0, 12, 0), sundayNight)).toBe(false)
+  })
+
+  it('expandWeekdayRange：单日、整周与非法输入', () => {
+    expect(expandWeekdayRange(3, 3)).toEqual([3])
+    expect(expandWeekdayRange(0, 6)).toEqual([0, 1, 2, 3, 4, 5, 6])
+    expect(expandWeekdayRange(6, 0)).toEqual([6, 0])
+    expect(expandWeekdayRange(-1, 3)).toBeNull()
+    expect(expandWeekdayRange(2, 7)).toBeNull()
+    expect(expandWeekdayRange(1.5, 3)).toBeNull()
   })
 
   it('多条时间段任一条命中即不可用', () => {

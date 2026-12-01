@@ -157,15 +157,20 @@ describe('Element Plus 浮层引用弹窗 token', () => {
     expect(theme).toContain('background: var(--glass-bg-popup) !important')
   })
 
-  it('浮层面板组件不再直接消费界面族 token', () => {
+  it('弹窗族面板不再直接消费界面族 token', () => {
     const popupPanels = [
-      'src/views/workbench/components/TaskHudPanel.vue',
       'src/views/workbench/components/AgentDetailPanel.vue',
       'src/views/workbench/components/TranscriptPane.vue',
     ]
     for (const file of popupPanels) {
       expect(read(file)).toContain('--glass-bg-popup')
     }
+  })
+
+  it('任务面板与顶部信息栏共用悬浮卡背景', () => {
+    const hud = read('src/views/workbench/components/TaskHudPanel.vue')
+    const panel = hud.slice(hud.indexOf('.todo-panel {'), hud.indexOf('&.collapsed'))
+    expect(panel).toMatch(/background:\s*var\(--glass-bg-float\);/)
   })
 })
 

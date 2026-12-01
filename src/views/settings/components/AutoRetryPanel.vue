@@ -16,7 +16,6 @@ import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { listOmpConfigEntries } from '@/api/omp/commands'
 import { logWarn } from '@/services/logger'
 import type { OmpConfigEntry } from '@/api/omp/types'
-import FallbackChainEditor from './FallbackChainEditor.vue'
 import {
   clampAttempts,
   clampIntervalSeconds,
@@ -341,40 +340,6 @@ onMounted(async () => {
           </div>
         </div>
 
-        <div class="field-row">
-          <span class="field-label">{{ t('omp.autoRetryModelFallbackToggle') }}</span>
-          <div class="field-control">
-            <MyToggle v-model="settings.autoRetryModelFallback" />
-          </div>
-        </div>
-
-        <template v-if="settings.autoRetryModelFallback">
-          <div class="field-row">
-            <span class="field-label">{{ t('omp.autoRetryFallbackModeLabel') }}</span>
-            <div class="field-control">
-              <el-radio-group v-model="settings.modelFallbackMode" size="small">
-                <el-radio-button value="preference">{{ t('omp.autoRetryFallbackModePreference') }}</el-radio-button>
-                <el-radio-button value="custom">{{ t('omp.autoRetryFallbackModeCustom') }}</el-radio-button>
-              </el-radio-group>
-            </div>
-          </div>
-
-          <FallbackChainEditor v-if="settings.modelFallbackMode === 'custom'" />
-
-          <div class="field-row">
-            <span class="field-label">{{ t('omp.autoRetryRecoverToggle') }}</span>
-            <div class="field-control">
-              <MyToggle v-model="settings.autoRetryRecoverOriginal" />
-            </div>
-          </div>
-          <p v-if="settings.autoRetryRecoverOriginal" class="block-hint">
-            {{ t('omp.autoRetryRecoverHint') }}
-          </p>
-
-          <p class="block-hint">
-            {{ t('omp.autoRetryModelFallbackHint') }}
-          </p>
-        </template>
       </template>
 
       <p class="block-hint">{{ t('omp.autoRetryCodesHint') }}</p>

@@ -24,8 +24,12 @@ const SECRET = 'test-enroll-key'
  * 端口基址：按进程 PID 派生，避免「上一次测试运行遗留的 relay 进程」与本次
  * 撞同一批端口（撞上时新实例绑定失败，而探活会打到旧实例上，断言就跑在旧状态上）。
  * 同一进程内各用例用 `PORT + N` 错开，实例之间不会互撞。
+ *
+ * Windows 的 WinNAT/Hyper-V 会预留一大段动态端口（`netsh int ipv4 show
+ * excludedportrange`），派生结果落进去时 bind 直接 EACCES，整份测试在第一个
+ * 用例就挂掉。`RELAY_TEST_PORT` 用来在那种机器上指定一个确定可用的基址。
  */
-const PORT = 18787 + (process.pid % 200) * 32
+const PORT = Number(process.env.RELAY_TEST_PORT ?? 18787 + (process.pid % 200) * 32)
 const DEVICES_FILE = join(tmpdir(), `omp-relay-test-devices-${process.pid}.json`)
 
 let child
@@ -2892,6 +2896,9 @@ describe('网页版本管理面板接口', () => {
       ADMIN_ALLOW_CIDR: '192.168.1.0/24,127.0.0.0/8',
       PUBLIC_DIR: publicDir,
       CONNECT_PER_MIN: '5000',
+      // 采信 X-Real-IP：后面有一例专测「双栈下 IPv4 客户端的 ::ffff: 形态」，
+      // 只有让 clientIp 读头里的地址才走得到 ipToNumber 的解析。
+      TRUST_PROXY: '1',
     })
     base = `http://127.0.0.1:${PORT + 24}`
     const login = await fetch(`${base}/admin/api/login`, {
@@ -2913,6 +2920,34 @@ describe('网页版本管理面板接口', () => {
     const res = await fetch(`${base}/index.html`)
     assert.equal(res.status, 200)
     assert.match(await res.text(), /1\.0\.0/)
+  })
+
+  test('静态响应带安全头：HTML 拿 CSP，非 HTML 只拿 nosniff 系', async () => {
+    const page = await fetch(`${base}/index.html`)
+    assert.equal(page.headers.get('x-content-type-options'), 'nosniff')
+    assert.equal(page.headers.get('x-frame-options'), 'DENY')
+    assert.equal(page.headers.get('referrer-policy'), 'no-referrer')
+    const csp = page.headers.get('content-security-policy') ?? ''
+    assert.match(csp, /script-src 'self'/, csp)
+    // 远程端共享设置页仍直连人格市场 / 专家库 / npm 等 HTTPS 数据源；
+    // 只收紧脚本会把这些既有功能一起拦掉。
+    assert.match(csp, /connect-src 'self' https:/, csp)
+    assert.match(csp, /frame-ancestors 'none'/, csp)
+    assert.doesNotMatch(csp, /script-src[^;]*unsafe-inline/, '页面脚本不允许内联')
+
+    const asset = await fetch(`${base}/version.json`)
+    assert.equal(asset.headers.get('x-content-type-options'), 'nosniff')
+    // CSP 只约束文档；给 .json 挂一份只会误导排障
+    assert.equal(asset.headers.get('content-security-policy'), null)
+  })
+
+  test('双栈下的 IPv4-mapped 地址仍能进管理面板白名单', async () => {
+    // `::ffff:192.168.1.50` 是 HOST=:: 监听时 IPv4 客户端的实际地址形态。
+    // 不剥前缀时 ipToNumber 记 0，面板对**所有** IPv4 来源都回 404。
+    const res = await fetch(`${base}/admin/api/web-version`, {
+      headers: { 'x-real-ip': '::ffff:192.168.1.50' },
+    })
+    assert.notEqual(res.status, 404)
   })
 
   test('web-version 快照：当前版 + 无暂存', async () => {

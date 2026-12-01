@@ -15,6 +15,8 @@ import {
   MyDialog,
   MyEmpty,
   MyIcon,
+  MyIconButton,
+  MyListRow,
   confirmDialog,
   toast,
 } from '@/components/MyUI'
@@ -386,7 +388,7 @@ watch(visible, (open) => {
     v-model="visible"
     body-max-height="calc(100vh - 240px)"
     :title="t('omp.schedTitle')"
-    width="min(560px, calc(100vw - 48px))"
+    width="min(640px, calc(100vw - 48px))"
     body-scroll
     :hide-footer="!editing"
     :dismissable="!editing"
@@ -404,34 +406,50 @@ watch(visible, (open) => {
         </div>
 
         <div v-if="store.tasks.length" class="sched-list">
-          <div v-for="task in store.tasks" :key="task.id" class="sched-item">
-            <el-switch
-              :model-value="task.enabled"
-              size="small"
-              :aria-label="task.name"
-              @change="(value: string | number | boolean) => store.upsertTask({ ...task, enabled: Boolean(value) })"
-            />
-            <div class="sched-main">
-              <div class="sched-name-line">
+          <MyListRow
+            v-for="task in store.tasks"
+            :key="task.id"
+            clickable
+            class="sched-row"
+            @activate="startEdit(task)"
+          >
+            <template #lead>
+              <el-switch
+                :model-value="task.enabled"
+                size="small"
+                :aria-label="task.name"
+                @click.stop
+                @change="(value: string | number | boolean) => store.upsertTask({ ...task, enabled: Boolean(value) })"
+              />
+            </template>
+            <span class="sched-main">
+              <span class="sched-name-line">
                 <span class="sched-name" :title="task.name">{{ task.name }}</span>
                 <span v-if="latestRunOf(task)?.status === 'running'" class="sched-running">
                   <MyIcon name="Loading" spin class="sched-running-icon" />
                   {{ t('omp.schedStatusRunning') }}
                 </span>
-              </div>
-              <div class="sched-meta">
+              </span>
+              <span class="sched-meta">
                 <span>{{ describeCron(task.cron) }}</span>
                 <span>· {{ projectsStore.projectNameOf(task.cwd) }}</span>
                 <span>· {{ nextRunLabel(task) }}</span>
-              </div>
-            </div>
-            <div class="sched-actions">
-              <MyButton variant="secondary" size="small" @click="runNow(task)">{{ t('omp.schedRunNow') }}</MyButton>
-              <MyButton variant="ghost" size="small" @click="openHistory(task)">{{ t('omp.schedHistory') }}</MyButton>
-              <MyButton variant="ghost" size="small" @click="startEdit(task)">{{ t('omp.capEdit') }}</MyButton>
-              <MyButton variant="ghost-danger" size="small" @click="removeTask(task)">{{ t('omp.remove') }}</MyButton>
-            </div>
-          </div>
+              </span>
+            </span>
+            <template #actions>
+              <MyIconButton
+                name="VideoPlay"
+                :label="t('omp.schedRunNow')"
+                :box-size="28"
+                :size="15"
+                :disabled="latestRunOf(task)?.status === 'running'"
+                @click="runNow(task)"
+              />
+              <MyIconButton name="Clock" :label="t('omp.schedHistory')" :box-size="28" :size="15" @click="openHistory(task)" />
+              <MyIconButton name="EditPen" :label="t('omp.capEdit')" :box-size="28" :size="15" @click="startEdit(task)" />
+              <MyIconButton name="Delete" :label="t('omp.remove')" :box-size="28" :size="15" @click="removeTask(task)" />
+            </template>
+          </MyListRow>
         </div>
         <MyEmpty v-else :description="t('omp.schedEmpty')" :image-size="48" />
       </template>
@@ -616,22 +634,25 @@ watch(visible, (open) => {
   justify-content: flex-end;
 }
 
+/* 列表容器画一圈细边，行之间用内阴影分隔：行自身保持 MyListRow 的整行
+   hover 底色与圆角，不被分隔线切断。 */
 .sched-list {
   display: flex;
   flex-direction: column;
-  gap: $space-2;
-}
-
-.sched-item {
-  display: flex;
-  align-items: flex-start;
-  gap: $space-3;
-  padding: $space-3;
   border: 1px solid var(--border-subtle);
   border-radius: $radius-md;
+  overflow: hidden;
+}
+
+.sched-row {
+  & + .sched-row {
+    box-shadow: inset 0 1px 0 var(--border-subtle);
+  }
 
   .sched-main {
-    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
     min-width: 0;
   }
 
@@ -639,6 +660,7 @@ watch(visible, (open) => {
     display: flex;
     align-items: center;
     gap: $space-2;
+    min-width: 0;
   }
 
   .sched-name {
@@ -660,23 +682,11 @@ watch(visible, (open) => {
   }
 
   .sched-meta {
-    margin-top: 2px;
     display: flex;
     flex-wrap: wrap;
     gap: 4px;
     font-size: $fs-xs;
     color: var(--text-tertiary);
-  }
-
-  // 四个操作按钮横向排成一行：纵向堆叠会让单个任务项占四行，列表里一眼
-  // 看不到几个任务。弹窗宽度 min(560px, 100vw - 48px) 容得下四个 small 按钮
-  // （中文文案 2–4 字，最长英文 "Run history" 也放得下）。
-  .sched-actions {
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    gap: $space-1;
-    flex-shrink: 0;
   }
 }
 
