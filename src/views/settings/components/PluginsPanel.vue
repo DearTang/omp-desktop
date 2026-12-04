@@ -9,7 +9,7 @@
  */
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, MySelect, confirmDialog, notify, toast } from '@/components/MyUI'
+import { MyButton, MyDialog, MySelect, confirmDialog, notify, toast } from '@/components/MyUI'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { usePluginUpdates } from '@/composables/usePluginUpdates'
@@ -2521,11 +2521,12 @@ function openInstall(): void {
         </div>
 
         <!-- npm 包详情：manifest、依赖、体积、许可证（安装前的评估材料） -->
-        <el-dialog
+        <MyDialog
           v-model="npmDetailVisible"
           :title="npmDetailTarget"
           width="640px"
-          append-to-body
+          appendToBody
+          dismissable
         >
           <div v-if="npmDetailLoading" class="plugin-empty">
             <p class="plugin-empty-text">{{ t('common.loading') }}</p>
@@ -2567,9 +2568,9 @@ function openInstall(): void {
             </a>
           </div>
           <template #footer>
-            <el-button @click="npmDetailVisible = false">{{ t('common.close') }}</el-button>
+            <MyButton @click="npmDetailVisible = false">{{ t('common.close') }}</MyButton>
           </template>
-        </el-dialog>
+        </MyDialog>
       </template>
 
       <!-- 推荐插件：不进市场目录也能装，市场列表空 / 没找到目标时它是唯一的入口 -->
@@ -2762,7 +2763,7 @@ function openInstall(): void {
     </template>
 
     <!-- 自定义安装 -->
-    <el-dialog v-model="installVisible" :title="t('omp.pluginInstallTitle')" width="520px" append-to-body>
+    <MyDialog v-model="installVisible" :title="t('omp.pluginInstallTitle')" width="520px" appendToBody dismissable>
       <el-form label-width="92px">
         <el-form-item :label="t('omp.pluginInstallTarget')" required>
           <el-input
@@ -2779,23 +2780,24 @@ function openInstall(): void {
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="installVisible = false">{{ t('common.cancel') }}</el-button>
-        <el-button
-          type="primary"
+        <MyButton @click="installVisible = false">{{ t('common.cancel') }}</MyButton>
+        <MyButton
+          variant="primary"
           :disabled="Boolean(busy)"
           @click="performInstall(installTarget, installScope, installForce)"
         >
           {{ t('common.confirm') }}
-        </el-button>
+        </MyButton>
       </template>
-    </el-dialog>
+    </MyDialog>
 
     <!-- 长操作进度（安装 / AI 修复）：无分段进度，展示目标与已耗时，模态挡住防误触 -->
-    <el-dialog
+    <MyDialog
       :model-value="opProgress.running"
       :title="opProgress.title"
       width="420px"
-      append-to-body
+      appendToBody
+      hide-footer
       :show-close="false"
       :close-on-click-modal="false"
       :close-on-press-escape="false"
@@ -2805,7 +2807,7 @@ function openInstall(): void {
       <p class="install-progress-elapsed">
         {{ t('omp.securityScanProgressElapsed', { time: formatElapsed(opElapsed) }) }}
       </p>
-    </el-dialog>
+    </MyDialog>
 
     <!-- 市场源管理：列表 / 详情 / 刷新 / 删除 / GUI 禁用 -->
     <MarketplaceSourcesDialog
@@ -2832,20 +2834,21 @@ function openInstall(): void {
     />
 
     <!-- 命令失败详情：完整输出（可复制），toast 已报一句原因 -->
-    <el-dialog v-model="errorDetail.visible" :title="errorDetail.title" width="640px" append-to-body>
+    <MyDialog v-model="errorDetail.visible" :title="errorDetail.title" width="640px" appendToBody dismissable>
       <el-input :model-value="errorDetail.output" type="textarea" :rows="14" readonly class="repair-textarea" />
       <template #footer>
-        <el-button @click="errorDetail.visible = false">{{ t('common.close') }}</el-button>
-        <el-button type="primary" @click="copyErrorDetail">{{ t('omp.commandFailedCopy') }}</el-button>
+        <MyButton @click="errorDetail.visible = false">{{ t('common.close') }}</MyButton>
+        <MyButton variant="primary" @click="copyErrorDetail">{{ t('omp.commandFailedCopy') }}</MyButton>
       </template>
-    </el-dialog>
+    </MyDialog>
 
     <!-- 相似插件提醒：用途相近，装之前先问 -->
-    <el-dialog
+    <MyDialog
       :model-value="Boolean(similarInstall)"
       :title="t('omp.pluginSimilarTitle')"
       width="520px"
-      append-to-body
+      appendToBody
+      dismissable
       @update:model-value="similarInstall = null"
     >
       <template v-if="similarInstall">
@@ -2858,14 +2861,14 @@ function openInstall(): void {
         </ul>
       </template>
       <template #footer>
-        <el-button @click="similarInstall = null">{{ t('common.cancel') }}</el-button>
-        <el-button @click="proceedInstallDespiteSimilar">{{ t('omp.pluginSimilarContinue') }}</el-button>
-        <el-button type="primary" @click="replaceSimilarAndInstall">{{ t('omp.pluginSimilarReplace') }}</el-button>
+        <MyButton @click="similarInstall = null">{{ t('common.cancel') }}</MyButton>
+        <MyButton @click="proceedInstallDespiteSimilar">{{ t('omp.pluginSimilarContinue') }}</MyButton>
+        <MyButton variant="primary" @click="replaceSimilarAndInstall">{{ t('omp.pluginSimilarReplace') }}</MyButton>
       </template>
-    </el-dialog>
+    </MyDialog>
 
     <!-- 添加市场 -->
-    <el-dialog v-model="marketAddVisible" :title="t('omp.pluginAddMarket')" width="560px" append-to-body>
+    <MyDialog v-model="marketAddVisible" :title="t('omp.pluginAddMarket')" width="560px" appendToBody dismissable>
       <el-form label-width="92px">
         <el-form-item :label="t('omp.pluginMarketSource')" required>
           <el-input
@@ -2890,13 +2893,13 @@ function openInstall(): void {
       </div>
       <p class="dialog-hint">{{ t('omp.pluginMarketSourceHint') }}</p>
       <template #footer>
-        <el-button @click="marketAddVisible = false">{{ t('common.cancel') }}</el-button>
-        <el-button type="primary" :disabled="Boolean(busy)" @click="submitMarketAdd">{{ t('common.confirm') }}</el-button>
+        <MyButton @click="marketAddVisible = false">{{ t('common.cancel') }}</MyButton>
+        <MyButton variant="primary" :disabled="Boolean(busy)" @click="submitMarketAdd">{{ t('common.confirm') }}</MyButton>
       </template>
-    </el-dialog>
+    </MyDialog>
 
     <!-- 插件体检 -->
-    <el-dialog v-model="doctorVisible" :title="t('omp.pluginDoctorTitle')" width="560px" append-to-body>
+    <MyDialog v-model="doctorVisible" :title="t('omp.pluginDoctorTitle')" width="560px" appendToBody dismissable>
       <p v-if="doctorChecks.length === 0" class="dialog-hint">{{ t('omp.pluginDoctorEmpty') }}</p>
       <div v-else class="doctor-list">
         <div v-for="check in doctorChecks" :key="check.name" class="doctor-row">
@@ -2911,15 +2914,15 @@ function openInstall(): void {
         </div>
       </div>
       <template #footer>
-        <el-button @click="doctorVisible = false">{{ t('common.close') }}</el-button>
-        <el-button type="primary" :disabled="Boolean(busy)" @click="runDoctor(true)">
+        <MyButton @click="doctorVisible = false">{{ t('common.close') }}</MyButton>
+        <MyButton variant="primary" :disabled="Boolean(busy)" @click="runDoctor(true)">
           {{ t('omp.pluginDoctorFix') }}
-        </el-button>
+        </MyButton>
       </template>
-    </el-dialog>
+    </MyDialog>
 
     <!-- 安检详情：该插件各技能的判定与 findings -->
-    <el-dialog v-model="findingsVisible" :title="findingsTitle" width="640px" append-to-body>
+    <MyDialog v-model="findingsVisible" :title="findingsTitle" width="640px" appendToBody dismissable>
       <p v-if="findingsVerdicts.length === 0" class="dialog-hint">{{ t('omp.securityNoFindings') }}</p>
       <div v-else class="findings-list">
         <div v-for="verdict in findingsVerdicts" :key="verdict.name" class="findings-skill">
@@ -2943,27 +2946,28 @@ function openInstall(): void {
         </div>
       </div>
       <template #footer>
-        <el-button @click="findingsVisible = false">{{ t('common.close') }}</el-button>
+        <MyButton @click="findingsVisible = false">{{ t('common.close') }}</MyButton>
       </template>
-    </el-dialog>
+    </MyDialog>
 
     <!-- 修复被隔离的技能：生成提示词，粘贴到任意会话让 agent 就地修复 -->
-    <el-dialog v-model="repairVisible" :title="t('omp.securityRepairTitle') + ' · ' + repairSkill" width="640px" append-to-body>
+    <MyDialog v-model="repairVisible" :title="t('omp.securityRepairTitle') + ' · ' + repairSkill" width="640px" appendToBody dismissable>
       <p class="dialog-hint">{{ t('omp.securityRepairHint') }}</p>
       <el-input :model-value="repairText" type="textarea" :rows="12" readonly class="repair-textarea" />
       <template #footer>
-        <el-button @click="repairVisible = false">{{ t('common.close') }}</el-button>
-        <el-button type="primary" @click="copyRepairText">{{ t('omp.securityRepairCopy') }}</el-button>
+        <MyButton @click="repairVisible = false">{{ t('common.close') }}</MyButton>
+        <MyButton variant="primary" @click="copyRepairText">{{ t('omp.securityRepairCopy') }}</MyButton>
       </template>
-    </el-dialog>
+    </MyDialog>
 
     <!-- AI 修复结果：改动说明 + 文件 diff，可回退（备份拷回）或立即重扫 -->
-    <el-dialog
+    <MyDialog
       v-if="aiRepairResult"
       v-model="aiRepairResult.visible"
       :title="t('omp.securityRepairResultTitle') + ' · ' + aiRepairResult.skill"
       width="640px"
-      append-to-body
+      appendToBody
+      dismissable
     >
       <p class="dialog-hint">{{ t('omp.securityRepairChanged') }}</p>
       <p v-if="aiRepairResult.changedFiles.length === 0" class="dialog-hint">
@@ -2984,16 +2988,16 @@ function openInstall(): void {
       <p class="dialog-hint">{{ t('omp.securityRepairOutput') }}</p>
       <el-input :model-value="aiRepairResult.output" type="textarea" :rows="10" readonly class="repair-textarea" />
       <template #footer>
-        <el-button :loading="aiRepairResult.rolling" @click="rollbackAiRepair">
+        <MyButton :loading="aiRepairResult.rolling" @click="rollbackAiRepair">
           {{ t('omp.securityRepairRollback') }}
-        </el-button>
-        <el-button @click="aiRepairResult.visible = false">{{ t('common.close') }}</el-button>
-        <el-button type="primary" @click="rescanAfterAiRepair">{{ t('omp.securityRepairRescan') }}</el-button>
+        </MyButton>
+        <MyButton @click="aiRepairResult.visible = false">{{ t('common.close') }}</MyButton>
+        <MyButton variant="primary" @click="rescanAfterAiRepair">{{ t('omp.securityRepairRescan') }}</MyButton>
       </template>
-    </el-dialog>
+    </MyDialog>
 
     <!-- 项目推荐：指纹 → catalog 匹配 → 勾选安装（装完自动安检） -->
-    <el-dialog v-model="recommendVisible" :title="t('omp.pluginRecommendTitle')" width="720px" append-to-body>
+    <MyDialog v-model="recommendVisible" :title="t('omp.pluginRecommendTitle')" width="720px" appendToBody dismissable>
       <div class="recommend-bar">
         <MySelect
           v-model="recommendProject"
@@ -3051,20 +3055,20 @@ function openInstall(): void {
         </div>
       </div>
       <template #footer>
-        <el-button @click="recommendVisible = false">{{ t('common.cancel') }}</el-button>
-        <el-button
-          type="primary"
+        <MyButton @click="recommendVisible = false">{{ t('common.cancel') }}</MyButton>
+        <MyButton
+          variant="primary"
           :loading="recommendInstalling"
           :disabled="recommendChecked.length === 0"
           @click="installRecommended"
         >
           {{ t('omp.pluginRecommendInstall', { n: recommendChecked.length }) }}
-        </el-button>
+        </MyButton>
       </template>
-    </el-dialog>
+    </MyDialog>
 
     <!-- 推荐清单管理：内置 + 自定义，用户层删改单独存 -->
-    <el-dialog v-model="catalogVisible" :title="t('omp.pluginManageCatalogTitle')" width="720px" append-to-body>
+    <MyDialog v-model="catalogVisible" :title="t('omp.pluginManageCatalogTitle')" width="720px" appendToBody dismissable>
       <div class="recommend-bar">
         <MySelect v-model="catalogCategory" :options="catalogCategoryOptions" class="recommend-project" />
         <el-input
@@ -3103,10 +3107,10 @@ function openInstall(): void {
         </div>
       </div>
       <template #footer>
-        <el-button @click="catalogVisible = false">{{ t('common.close') }}</el-button>
-        <el-button type="primary" @click="openEditEntry()">{{ t('omp.catalogAdd') }}</el-button>
+        <MyButton @click="catalogVisible = false">{{ t('common.close') }}</MyButton>
+        <MyButton variant="primary" @click="openEditEntry()">{{ t('omp.catalogAdd') }}</MyButton>
       </template>
-    </el-dialog>
+    </MyDialog>
 
     <!-- 扫描进度：一次 omp 会话最长 330 秒。可收起的内联区块（不弹模态框、 -->
     <!-- 不挡界面），收起时 tab 栏只剩一行小结 —— 后台静默跑的入口形态。    -->
@@ -3145,11 +3149,12 @@ function openInstall(): void {
     </div>
 
     <!-- 条目编辑 / 新增 -->
-    <el-dialog
+    <MyDialog
       v-model="editVisible"
       :title="editDraft?.isCustom ? t('omp.catalogAdd') : t('omp.catalogEditTitle')"
       width="560px"
-      append-to-body
+      appendToBody
+      dismissable
     >
       <el-form v-if="editDraft" label-width="92px">
         <el-form-item :label="t('omp.catalogFieldTarget')" required>
@@ -3170,10 +3175,10 @@ function openInstall(): void {
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="editVisible = false">{{ t('common.cancel') }}</el-button>
-        <el-button type="primary" @click="saveEditEntry">{{ t('common.confirm') }}</el-button>
+        <MyButton @click="editVisible = false">{{ t('common.cancel') }}</MyButton>
+        <MyButton variant="primary" @click="saveEditEntry">{{ t('common.confirm') }}</MyButton>
       </template>
-    </el-dialog>
+    </MyDialog>
   </div>
 </template>
 
@@ -3272,8 +3277,9 @@ function openInstall(): void {
   line-height: 1.5;
 }
 
-/* 虚拟滚动容器：固定高度 + 内部绝对定位行 */
-.plugin-list--virtual {
+/* 虚拟滚动容器：固定高度 + 内部绝对定位行；选择器提高特异性以压过后面的 .plugin-list 网格 */
+.plugin-list.plugin-list--virtual {
+  display: block;
   position: relative;
   overflow-y: auto;
   max-height: calc(100vh - 320px);
@@ -3286,15 +3292,23 @@ function openInstall(): void {
   width: 100%;
 }
 
-/* 行绝对定位在占位层里，靠 translateY 落到自己的位置 */
-.plugin-row--virtual {
+/* 行绝对定位在占位层里，靠 translateY 落到自己的位置；
+   .plugin-row 的卡片列布局在这里还原成单行，行高与 NPM_ROW_HEIGHT 对应 */
+.plugin-row.plugin-row--virtual {
   position: absolute;
   top: 0;
   left: 0;
   width: 100%;
-  /* 行高与 NPM_ROW_HEIGHT 对应：描述 clamp 两行，不引入动态测量 */
   height: 92px;
   box-sizing: border-box;
+  flex-direction: row;
+  align-items: center;
+  gap: $space-3;
+
+  /* 行布局里 auto 外边距会把操作区顶到行底，这里复位 */
+  .plugin-row-actions {
+    margin-top: 0;
+  }
 }
 
 /* npm 包详情：定义列表式网格，键列固定宽度 */
@@ -3550,10 +3564,11 @@ function openInstall(): void {
 }
 
 .plugin-list {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
   gap: $space-2;
   min-height: 60px;
+  align-items: stretch;
   /* 一屏内尽量展示完整：超出部分在本列表内滚动，不拖长整个设置页 */
   max-height: calc(100vh - 340px);
   overflow-y: auto;
@@ -3561,8 +3576,9 @@ function openInstall(): void {
 
 .plugin-row {
   display: flex;
-  align-items: center;
-  gap: $space-3;
+  flex-direction: column;
+  gap: $space-2;
+  min-width: 0;
   padding: $space-3;
   border: 1px solid var(--border-subtle);
   border-radius: $radius-md;
@@ -3828,9 +3844,11 @@ function openInstall(): void {
   align-items: center;
   gap: $space-2;
   flex-wrap: wrap;
+  min-width: 0;
   margin: $space-1 0 0;
   font-size: $fs-xs;
   color: var(--text-tertiary);
+  overflow-wrap: anywhere;
 }
 
 .plugin-link {
@@ -3846,7 +3864,9 @@ function openInstall(): void {
   flex-shrink: 0;
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: $space-2;
+  margin-top: auto;
 }
 
 .plugin-installed-tag {
@@ -3855,10 +3875,16 @@ function openInstall(): void {
 }
 
 .recommended-plugins {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
   gap: $space-2;
   margin-top: $space-4;
+  align-items: stretch;
+}
+
+.recommended-plugins-head,
+.recommended-plugins-hint {
+  grid-column: 1 / -1;
 }
 
 .recommended-plugins-head {

@@ -12,10 +12,66 @@
 import { onActivated, onBeforeUnmount, onDeactivated, ref, watch, type Ref } from 'vue'
 import { i18n } from '@/languages'
 import type { OmpSession } from '@/services/omp/rpc-client'
-import type { ChatMessage } from '@/services/omp/transcript'
+import {
+  createTranscriptState,
+  enforceTextBudget,
+  transcriptTextChars,
+  trimOldestTurns,
+  type ChatMessage,
+} from '@/services/omp/transcript'
 
 /** 运行中的转录多久续拉一次（毫秒） */
 const POLL_INTERVAL_MS = 2500
+const SUBAGENT_RETAIN_MESSAGES = 400
+/** 子会话沿用主会话的 8 MiB 文本预算；当前轮由 enforceTextBudget 豁免。 */
+const SUBAGENT_TEXT_BUDGET = 8 * 1024 * 1024
+
+/** 仅供测试：按条数/字符裁剪子会话转录，保留运行中的当前轮。 */
+export function trimSubagentMessages(messages: ChatMessage[], running: boolean): ChatMessage[] {
+  const budgeted = createTranscriptState()
+  budgeted.messages = messages
+  trimOldestTurns(budgeted, SUBAGENT_RETAIN_MESSAGES)
+  let currentStart = -1
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (messages[index].role === 'user') {
+      currentStart = index
+      break
+    }
+  }
+  if (running && currentStart > 0) {
+    // running 的最后一条 user 及其后的消息就是当前轮，无论多长都完整保留。
+    const current = messages.slice(currentStart)
+    const currentIds = new Set(current.map((message) => message.id))
+    const previous = budgeted.messages.filter((message) => !currentIds.has(message.id))
+    budgeted.messages = [...previous, ...current]
+  }
+  if (transcriptTextChars(budgeted) > SUBAGENT_TEXT_BUDGET) {
+    enforceTextBudget(budgeted)
+  }
+  // 后续页的 toolResult 只通过 existingMessages 回挂：已结束轮若整体消失，
+  // 下一页刚到工具结果就会静默丢失。最多保留最近一轮的 assistant 工具卡锚点，
+  // 但剥掉正文/思考/图片，既不无限增长，也不让跨页结果失去归属。
+  let anchorStart = -1
+  for (let index = messages.length - 2; index > 0; index -= 1) {
+    if (messages[index].role === 'assistant' && messages[index - 1].role === 'user') {
+      anchorStart = index
+      break
+    }
+  }
+  const keptIds = new Set(budgeted.messages.map((message) => message.id))
+  const anchor = messages[anchorStart]
+  if (anchor?.tools.length && !keptIds.has(anchor.id)) {
+    const toolAnchor: ChatMessage = {
+      ...anchor,
+      text: '',
+      thinking: '',
+      images: [],
+      tools: anchor.tools.map((tool) => ({ ...tool, argsText: '', output: '', images: undefined })),
+    }
+    budgeted.messages.unshift(toolAnchor)
+  }
+  return budgeted.messages
+}
 
 /**
  * @param session 归属会话（null = 不拉）
@@ -103,6 +159,7 @@ export function useSubagentTranscript(
         seenIds.add(message.id)
         messages.value.push(message)
       }
+      messages.value = trimSubagentMessages(messages.value, running.value)
       // nextByte 是服务端确认的真实字节游标，不能用 `|| fromByte` 把 0 吞掉。
       fromByte = result.nextByte
       error.value = ''

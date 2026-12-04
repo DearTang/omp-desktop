@@ -88,6 +88,9 @@ pub fn guarded_handler<R: tauri::Runtime>(
         match authorize_command(&command, &window_label) {
             Ok(()) => command_handler(invoke),
             Err(error) => {
+                log::warn!(
+                    "应用命令被窗口权限拒绝 command={command} window={window_label}：{error}"
+                );
                 invoke.resolver.reject(error);
                 true
             }

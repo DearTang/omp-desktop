@@ -2,7 +2,8 @@
  * 会话运行记录：回合生命周期写入、异常关闭判定、失败红点保留期。
  * 记录是模块级单例 + localStorage，每个用例前复位。
  */
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import * as logger from '@/services/logger'
 import type { OmpSession } from '@/services/omp/rpc-client'
 import {
   FAILURE_TTL_MS,
@@ -51,16 +52,24 @@ describe('保留期', () => {
 
 describe('回合生命周期', () => {
   it('回合开始写进行中，失败改写为失败（带错误码与原因）', () => {
-    markRunStarted('t1', 1000)
-    expect(getRunRecord('t1')).toMatchObject({ status: 'running', at: 1000 })
+    const logged = vi.spyOn(logger, 'logError').mockImplementation(() => undefined)
+    try {
+      markRunStarted('t1', 1000)
+      expect(getRunRecord('t1')).toMatchObject({ status: 'running', at: 1000 })
 
-    markRunFailed('t1', 429, 'Rate limit reached', 2000)
-    expect(getRunRecord('t1')).toMatchObject({
-      status: 'failed',
-      at: 2000,
-      code: 429,
-      reason: 'Rate limit reached',
-    })
+      markRunFailed('t1', 429, 'Rate limit\n  reached', 2000)
+      expect(getRunRecord('t1')).toMatchObject({
+        status: 'failed',
+        at: 2000,
+        code: 429,
+        reason: 'Rate limit reached',
+      })
+      expect(logged).toHaveBeenCalledWith('session', '会话运行失败', {
+        taskId: 't1', code: 429, reason: 'Rate limit reached', at: 2000,
+      })
+    } finally {
+      logged.mockRestore()
+    }
   })
 
   it('成功回合清掉记录（侧栏不为成功留标记）', () => {

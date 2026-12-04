@@ -132,6 +132,8 @@ describe('自进化面板', () => {
       scannedFiles: 12,
       skippedFiles: 0,
       totalRecords: 34,
+      currentOmpVersion: '19.4.1',
+      versionFilterComplete: true,
     })
 
     const wrapper = mountPanel()
@@ -180,6 +182,8 @@ describe('自进化面板', () => {
       scannedFiles: 1,
       skippedFiles: 0,
       totalRecords: 1,
+      currentOmpVersion: '19.4.1',
+      versionFilterComplete: true,
     })
     vi.mocked(distillCandidates).mockResolvedValue([
       { ...suggestion(), id: 'evo-user-evolved-same', scope: 'user' },
@@ -236,6 +240,8 @@ describe('自进化面板', () => {
       scannedFiles: 1,
       skippedFiles: 0,
       totalRecords: 1,
+      currentOmpVersion: '19.4.1',
+      versionFilterComplete: true,
     })
     vi.mocked(distillCandidates).mockResolvedValue([suggestion()])
     const wrapper = mountPanel()
@@ -296,6 +302,22 @@ describe('自进化面板', () => {
 
     // 关键区别：走 info 文案而不是 actionFailed
     expect(wrapper.text()).not.toContain('动作失败')
+  })
+
+  it('已生效规则展示版本与应用前后统计', async () => {
+    vi.mocked(evolutionListSuggestions).mockResolvedValue({
+      items: [suggestion({
+        status: 'applied', appliedAt: Date.now(), appliedAppBuild: '2.2.1-123', appliedOmpVersion: '19.4.1',
+        impact: { beforeCount: 8, afterCount: 2, beforePerDay: 8 / 7, afterPerDay: 2 / 7, changePercent: 75, beforeDays: 7, afterDays: 7 },
+      })],
+      rejectedFps: [],
+    })
+    const wrapper = mountPanel()
+    await flushPromises()
+    expect(wrapper.text()).toContain('2.2.1-123')
+    expect(wrapper.text()).toContain('19.4.1')
+    expect(wrapper.text()).toContain('应用前后统计')
+    expect(wrapper.text()).toContain('日均下降 75%')
   })
 
   it('关闭开关时调用启停命令', async () => {

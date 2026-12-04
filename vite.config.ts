@@ -10,8 +10,9 @@ import type { Plugin } from 'vite'
 // 展示版本、部署身份与构建时间分别承担不同职责，更新判断只比较 buildId。
 const semver = JSON.parse(readFileSync(resolve(import.meta.dirname, 'package.json'), 'utf-8')).version as string
 const buildTime = new Date().toISOString()
+// 与 Rust build.rs 使用相同优先级和兜底规则；显式传 BUILD_ID 时两端构建才能保证一致。
 const buildId =
-  process.env.BUILD_ID?.trim() || process.env.GITHUB_SHA?.trim() || `${semver}-${buildTime}`
+  process.env.BUILD_ID?.trim() || process.env.GITHUB_SHA?.trim() || `${semver}-${Math.floor(Date.now() / 1000)}`
 
 function versionPlugin(): Plugin {
   return {
@@ -81,6 +82,14 @@ export default defineConfig(({ mode }) => ({
     // 这里再显式设目标，是防止将来有人重新加回别名时又被压缩器裁掉标准版：
     // 该目标下压缩器会正确输出标准属性、并去掉多余别名。
     cssTarget: 'chrome120',
+    rollupOptions: {
+      output: {
+        // 双语文案约 400 KB，全塞入口会突破 600 KB 门禁；独立分包但保持同步依赖，首屏语义不变。
+        manualChunks(id) {
+          if (id.includes('/src/languages/modules/')) return 'i18n-messages'
+        },
+      },
+    },
   },
   server: {
     // 默认仅本机访问；真机/LAN 联调时显式运行 pnpm dev --host 0.0.0.0。

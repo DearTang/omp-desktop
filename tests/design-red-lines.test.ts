@@ -23,23 +23,12 @@ const ROOT = process.cwd()
 
 /** 已登记存量：file -> 数量。新代码零新增；触碰该文件时顺手清，清完删登记。 */
 const LEGACY: Record<string, number> = {
-  // <el-dialog>：docs/11 第 1.6 节登记的存量 + demo 陈列
-  'src/layouts/components/TopBar/components/SearchMenu.vue': 1,
-  'src/views/demo/sections/FeedbackSection.vue': 6,
-  'src/views/settings/components/CommandsPanel.vue': 1,
-  'src/views/settings/components/HooksPanel.vue': 1,
-  'src/views/settings/components/McpPanel.vue': 6,
-  'src/views/settings/components/PluginsPanel.vue': 34,
-  'src/views/settings/components/SkillsPanel.vue': 2,
-  'src/views/settings/components/SubagentsPanel.vue': 2,
-  'src/views/settings/components/ToolsPanel.vue': 1,
   // ElMessage / ElNotification / ElMessageBox：demo / showcase 按 docs/11 第 5.5 节豁免
   // （「demo/showcase 除外」）。overlay.ts 的包装层已删（v1.48.10：库自绘 API 直接转出），
   // SettingsDrawer 的最后一处 ElMessage 同步换成库 toast。
   'src/showcase/components/DemoBlock.vue': 2,
   'src/views/demo/sections/FormSection.vue': 1,
   'src/views/showcase/icons.vue': 2,
-  'src/views/showcase/media.vue': 1,
   'src/views/showcase/upload.vue': 2,
   // 硬编码 font-size / hex 兜底：docs/11 第 5.1 节「已知待清存量」
   'src/components/AppImageViewer.vue': 2,
@@ -51,10 +40,14 @@ const LEGACY: Record<string, number> = {
   'src/views/settings/components/AutoRetryPanel.vue': 1,
   'src/views/settings/components/CompactThresholdDialog.vue': 1,
   'src/views/settings/components/MarketplaceSourcesDialog.vue': 3,
+  'src/views/settings/components/McpPanel.vue': 5,
   'src/views/settings/components/ModelsPanel.vue': 4,
   'src/views/settings/components/PluginDetailDialog.vue': 6,
+  'src/views/settings/components/PluginsPanel.vue': 24,
   'src/views/settings/components/RemoteControlPanel.vue': 1,
   'src/views/settings/components/ResourceListPanel.vue': 1,
+  'src/views/settings/components/SkillsPanel.vue': 1,
+  'src/views/settings/components/SubagentsPanel.vue': 1,
   'src/views/settings/components/UsageDonut.vue': 2,
   'src/views/settings/components/UsagePanel.vue': 1,
   'src/views/settings/index.vue': 4,

@@ -51,6 +51,9 @@ const props = defineProps<{
    * 人格注入后无从反推，由 projects store 的 sessionPersonas 提供。
    */
   persona?: string
+  /** 远程会话身份：主机名 + 工作区，只作展示，不参与本机路径操作 */
+  remoteLabel?: string
+  remoteTip?: string
   /** 时间视图下展示的所属项目名（项目视图留空，归属由分组头表达） */
   projectName?: string
   /** 批量归档选择态：行首展示选框，点行改为勾选 */
@@ -140,6 +143,12 @@ const statusTip = computed(() => {
             <span class="wb-task-await-label">{{ t('omp.awaitingInputBadge') }}</span>
           </span>
         </MyTooltip>
+        <MyTooltip v-if="remoteLabel" :content="remoteTip || remoteLabel" placement="right">
+          <span class="wb-task-remote">
+            <MyIcon name="Monitor" />
+            <span>{{ remoteLabel }}</span>
+          </span>
+        </MyTooltip>
         <!-- 人格标签：这个会话启动时用的是哪条人格。注入之后无从反推，
              带上它日后才分得清「哪个会话是 DBA 人格」。放在标题前当第一层
              识别线索；限宽由样式兜住，全名走 title。 -->
@@ -177,6 +186,18 @@ const statusTip = computed(() => {
   border-radius: $radius-md;
 }
 
+.wb-task-remote {
+  display: inline-flex;
+  align-items: center;
+  gap: $space-1;
+  max-width: 96px;
+  padding: 0 $space-1;
+  border-radius: $radius-sm;
+  background: var(--fill-light);
+  color: var(--text-secondary);
+  font-size: $fs-xs;
+  span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}
 .wb-task {
   display: flex;
   align-items: center;

@@ -8,7 +8,7 @@
  */
 import { computed, ref, watch } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, toast } from '@/components/MyUI'
+import { MyButton, MyDialog, toast } from '@/components/MyUI'
 import { pluginFeatures } from '@/api/omp/commands'
 import type { PluginSecurityStatus, SkillSecurityVerdict } from '@/api/omp/types'
 
@@ -142,11 +142,12 @@ async function toggleFeature(name: string, enabled: boolean): Promise<void> {
 </script>
 
 <template>
-  <el-dialog
+  <MyDialog
     :model-value="modelValue"
     :title="(plugin?.name ?? '') + (plugin?.version ? ' · ' + plugin.version : '')"
     width="640px"
-    append-to-body
+    appendToBody
+    dismissable
     @update:model-value="emit('update:modelValue', $event)"
   >
     <template v-if="plugin">
@@ -229,9 +230,9 @@ async function toggleFeature(name: string, enabled: boolean): Promise<void> {
       </section>
     </template>
     <template #footer>
-      <el-button @click="emit('update:modelValue', false)">{{ t('common.close') }}</el-button>
+      <MyButton @click="emit('update:modelValue', false)">{{ t('common.close') }}</MyButton>
     </template>
-  </el-dialog>
+  </MyDialog>
 </template>
 
 <style scoped lang="scss">

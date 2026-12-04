@@ -3,7 +3,6 @@ import { HOME_URL, LOGIN_URL } from '@/config'
 import { showcaseManifest } from '@/showcase/manifest'
 
 const views = import.meta.glob('@/views/**/*.vue')
-const hasDemoView = !!views['/src/views/demo/index.vue']
 const hasDocsViews = !!views['/src/views/docs/structure.vue'] && !!views['/src/views/docs/conventions.vue']
 
 /**
@@ -54,13 +53,6 @@ export const staticMenuRoutes: Menu.MenuOptions[] = [
     name: 'OmpSettings',
     meta: { icon: 'Setting', title: '设置', isKeepAlive: true },
   } satisfies Menu.MenuOptions,
-  ...(hasDemoView
-    ? [{
-        path: '/demo',
-        name: 'FrameworkDemo',
-        meta: { icon: 'Histogram', title: '组件演示', isKeepAlive: true },
-      } satisfies Menu.MenuOptions]
-    : []),
   showcaseMenu,
   ...(hasDocsViews
     ? [{
@@ -87,6 +79,8 @@ export const staticMenuRoutes: Menu.MenuOptions[] = [
  * Vue Router 路由记录
  */
 export const staticRouter: RouteRecordRaw[] = [
+  // 兼容旧演示链接；不再注册独立 demo 视图或菜单。
+  { path: '/demo', redirect: '/showcase/foundations' },
   ...showcaseManifest.map((category): RouteRecordRaw => ({
     path: `/showcase/cat-${category.legacySlug}`,
     redirect: `/showcase/cat-${category.slug}`,
@@ -160,7 +154,6 @@ export const errorRouter: RouteRecordRaw[] = [
 const nameMap: Record<string, string> = Object.fromEntries([
   ['/workbench', '/workbench/index'],
   ['/settings', '/settings/index'],
-  ['/demo', '/demo/index'],
   ['/docs/structure', '/docs/structure'],
   ['/docs/conventions', '/docs/conventions'],
   ['/cases/unified-ui', '/cases/unified-ui/index'],

@@ -22,6 +22,7 @@ import {
   worktreePathsOwnedBy,
 } from '@/services/omp/worktree-owners'
 import { isLabelColor, type LabelColor } from '@/services/omp/sidebar-labels'
+import { remoteProjectKey, type RemoteBackend } from '@/services/omp/remote-projects'
 
 export interface ProjectMeta {
   path: string
@@ -59,6 +60,16 @@ export interface ProjectMeta {
    * 导入的散装角色、内置与插件角色不受影响。未设置 = 不控制（全部团可用）。
    */
   expertAgentNames?: string[]
+  /**
+   * 远程项目：所属主机与应用类型。有这个字段的项目，键由主机 id 与服务器上的
+   * 绝对路径组成（见 services/omp/remote-projects），不是本机路径。
+   */
+  remote?: RemoteProjectRef
+}
+
+export interface RemoteProjectRef {
+  hostId: string
+  backend: RemoteBackend
 }
 
 export interface ArchivedSession {
@@ -338,6 +349,53 @@ export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
         })
       if (cleaned.length) meta.extraDirs = cleaned
       else delete meta.extraDirs
+    },
+
+    /* ---------- 远程项目 ---------- */
+
+    /**
+     * 登记远程项目并返回它的键。workspace 必须是服务器上的绝对路径（调用方先经
+     * `resolveRemotePath` 解析），远端会话列表回传的 cwd 才与它同形、落进同一分组。
+     * 重复登记同一目录只是更新应用类型与显示名。
+     */
+    addRemoteProject(input: { hostId: string; workspace: string; backend: RemoteBackend; name?: string }): string {
+      const key = remoteProjectKey(input.hostId, input.workspace)
+      const meta = this.ensureMeta(key)
+      meta.remote = { hostId: input.hostId, backend: input.backend }
+      const name = input.name?.trim()
+      if (name) meta.name = name
+      else delete meta.name
+      delete meta.archivedAt
+      return key
+    },
+
+    remoteProjectOf(key: string): RemoteProjectRef | undefined {
+      return this.projects[key]?.remote
+    },
+
+    /** 该主机下已登记的远程项目键（移除主机时级联清理用） */
+    remoteProjectKeysOfHost(hostId: string): string[] {
+      return Object.keys(this.projects).filter((key) => this.projects[key]?.remote?.hostId === hostId)
+    },
+
+    /** 移除远程项目登记：只动这台电脑上的记录，服务器上的文件与会话不受影响。 */
+    removeRemoteProject(key: string): void {
+      if (!this.projects[key]?.remote) return
+      delete this.projects[key]
+      this.clearProjectViewState(key)
+      this.projectOrder = this.projectOrder.filter((cwd) => cwd !== key)
+      this.tagProjectOrder = Object.fromEntries(
+        Object.entries(this.tagProjectOrder).map(([tag, order]) => [tag, order.filter((cwd) => cwd !== key)]),
+      )
+      const collapsed = { ...this.collapsedGroups }
+      delete collapsed[key]
+      this.collapsedGroups = collapsed
+    },
+
+    removeRemoteProjectsOfHost(hostId: string): number {
+      const keys = this.remoteProjectKeysOfHost(hostId)
+      for (const key of keys) this.removeRemoteProject(key)
+      return keys.length
     },
 
     /**

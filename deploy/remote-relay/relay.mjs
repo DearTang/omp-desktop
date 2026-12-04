@@ -1525,18 +1525,31 @@ const server = createServer(async (req, res) => {
     if (info.isDirectory()) target = join(target, 'index.html')
     await stat(target)
   } catch {
-    // SPA 兜底：手机从 /r/<room> 进来，静态目录里没有这个路径，交给前端解析。
-    // index.html 是标准名；mobile.html 是旧构建的产物名，一并认。
-    // 基目录同样取 currentDir：版本切换后兜底也走新版。
-    target = null
-    for (const name of ['index.html', 'mobile.html']) {
-      const candidateIndex = join(webVersions.currentDir, name)
+    // 版本切换后，旧页面仍可能请求旧 hash chunk；previous/ 保留的正是这些文件。
+    const relativePath = target.slice(webVersions.currentDir.length + 1).replace(/\\/g, '/')
+    const isAsset = relativePath.startsWith('assets/')
+    let previousInfo
+    if (!webVersions.legacy && isAsset) {
       try {
-        await stat(candidateIndex)
-        target = candidateIndex
-        break
+        previousInfo = await stat(join(webVersions.previousDir, relativePath))
       } catch {
-        /* 试下一个 */
+        /* 上一版没有该资源，资源路径不回退 HTML */
+      }
+    }
+    if (previousInfo?.isFile()) {
+      target = join(webVersions.previousDir, relativePath)
+    } else if (!isAsset) {
+      // 只有非资源路径才回退新版 index.html，避免旧 chunk 404 时拿到 HTML 执行。
+      target = null
+      for (const name of ['index.html', 'mobile.html']) {
+        const candidateIndex = join(webVersions.currentDir, name)
+        try {
+          await stat(candidateIndex)
+          target = candidateIndex
+          break
+        } catch {
+          /* 试下一个 */
+        }
       }
     }
     if (!target) {

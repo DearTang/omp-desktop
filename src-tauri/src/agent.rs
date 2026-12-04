@@ -5,7 +5,7 @@
 //! `omp-log` / `omp-exit` 与前端通信，带保留前缀的 actor 则额外交给 Rust observer。
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,9 +15,52 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::approval_overlay::OverlayLockExt;
 use crate::lock_util::lock;
+use crate::remote_host::{self, RemoteHost};
 use crate::session_process::{
-    spawn_omp_session, SessionChildStdin, SessionExit, SessionJob, SessionProcess, SessionSpawn,
+    spawn_omp_session, spawn_remote_omp_session, spawn_session_command, SessionChildStdin, SessionExit,
+    SessionJob, SessionProcess, SessionSpawn,
 };
+
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteSessionMeta {
+    host: RemoteHost,
+    workspace: String,
+    owner_token: String,
+    inject_path: Option<String>,
+    cleaned: Arc<AtomicU64>,
+}
+
+impl RemoteSessionMeta {
+    fn cleanup(&self) {
+        if self.cleaned.swap(1, Ordering::SeqCst) != 0 {
+            return;
+        }
+        let mut removed = true;
+        if let Some(path) = &self.inject_path {
+            match remote_host::remove_remote_text(&self.host, path) {
+                Ok(()) => {}
+                Err(error) => {
+                    removed = false;
+                    log::warn!("远端注入文件删除失败：{error}");
+                }
+            }
+        }
+        let mut cleaned = removed;
+        if let Err(error) = remote_host::cleanup_lease(&self.host, &self.workspace, &self.owner_token) {
+            cleaned = false;
+            // 保留一次重试：远端临时不可达时，不让清理标记永久吞掉失败。
+            log::warn!("远端会话清理失败，将重试一次：{error}");
+            if let Err(retry) = remote_host::cleanup_lease(&self.host, &self.workspace, &self.owner_token) {
+                log::error!("远端会话清理重试仍失败 workspace={}: {retry}", self.workspace);
+            } else {
+                cleaned = removed;
+            }
+        }
+        if !cleaned {
+            self.cleaned.store(0, Ordering::SeqCst);
+        }
+    }
+}
 
 pub const WORKFLOW_ACTOR_PREFIX: &str = "workflow-actor:";
 
@@ -107,6 +150,11 @@ pub struct AgentStartOptions {
     /// 与 `mcp.json` 的 `enabled: false` 的区别：那个是持久化的全局登记开关（发现
     /// 阶段直接 suppress，本会话无法开回来）；这里只在当前进程内生效。
     pub mcp_allowed: Option<Vec<String>>,
+    /// 远程开发：主机 id 与远端绝对工作区。两者必须同时给出。
+    pub remote_host_id: Option<String>,
+    pub remote_workspace: Option<String>,
+    /// 用户已确认接管残留锁时才为 true。
+    pub remote_force: Option<bool>,
 }
 
 #[derive(Serialize, Clone)]
@@ -140,6 +188,16 @@ pub struct AgentProcess {
     /// 会话根进程 pid：占用采样按它展开该会话的整棵进程子树。
     /// 单独存一份而不去锁 child 读——watcher 每 250ms 轮询那个互斥量。
     pub pid: u32,
+    remote: Option<RemoteSessionMeta>,
+}
+
+impl Drop for AgentProcess {
+    fn drop(&mut self) {
+        if let Some(remote) = &self.remote {
+            let meta = remote.clone();
+            thread::spawn(move || meta.cleanup());
+        }
+    }
 }
 
 impl AgentProcess {
@@ -411,13 +469,16 @@ pub(crate) fn start_agent_process(
     // 锁到注册表写入为止：查重与插入之间必须串行（否则并发同 tab_id 会互相覆盖），
     // 但没必要把 PATH 扫描与 CreateProcess 也圈进来——那些是纯 CPU/IO，不碰注册表。
     // 锁中毒时取回内层错误继续用：一次 spawn panic 不该让之后所有会话都启动失败
-    let _startup_guard = lock(&START_LOCK);
+    let startup_guard = lock(&START_LOCK);
     {
         let processes = lock(&registry.0);
         if processes.contains_key(&tab_id) {
             return Err(format!("标签 {tab_id} 已有运行中的会话"));
         }
     }
+    // 远程探活/取工作区路径最多要串行多次 SSH；先放掉全局启动锁，
+    // 在真正取租约前再重新校验并持有到注册表插入。
+    drop(startup_guard);
     log::info!(
         "会话启动 tab={tab_id} cwd={} model={} resume={}",
         if options.cwd.trim().is_empty() {
@@ -439,12 +500,40 @@ pub(crate) fn start_agent_process(
             .unwrap_or("-")
     );
 
+    let remote = match (options.remote_host_id.as_deref(), options.remote_workspace.as_deref()) {
+        (Some(host_id), Some(workspace)) => Some((host_id, workspace)),
+        (None, None) => None,
+        _ => return Err("远程会话必须同时提供主机与远端工作区".into()),
+    };
+
     // 工作区目录：空值时由 omp 按自己的规则定位；非空目录不存在直接报错。
+    // 远端目录在 SSH 上验证，不能用本机 Path::is_dir。
     let workspace = options.cwd.trim();
     let workspace = (!workspace.is_empty()).then_some(workspace);
-    if let Some(dir) = workspace {
-        if !std::path::Path::new(dir).is_dir() {
-            return Err(format!("工作区目录不存在或不可访问：{dir}"));
+    let remote_host = if let Some((host_id, remote_workspace)) = remote {
+        let host = remote_host::host_by_id(app, host_id)?;
+        let workspace = remote_host::canonical_workspace(&host, remote_workspace)?;
+        let probe = remote_host::probe_remote(&host)?;
+        if !probe.ok {
+            return Err(format!("远程连接失败（{}）：{}", probe.stage, probe.message));
+        }
+        if !remote_host::workspace_exists(&host, &workspace)? {
+            return Err(format!("远端工作区不存在或不可访问：{workspace}"));
+        }
+        Some((host, workspace))
+    } else {
+        None
+    };
+    let workspace = if let Some((_, remote_workspace)) = &remote_host {
+        Some(remote_workspace.as_str())
+    } else {
+        workspace
+    };
+    if remote_host.is_none() {
+        if let Some(dir) = workspace {
+            if !std::path::Path::new(dir).is_dir() {
+                return Err(format!("工作区目录不存在或不可访问：{dir}"));
+            }
         }
     }
 
@@ -454,7 +543,7 @@ pub(crate) fn start_agent_process(
     // 整体丢掉（退化成单工作区，功能缺失但不炸会话）。探测放在校验之前，
     // 免得为了一个注定被丢掉的目录让整次启动失败。
     let mut extra_dirs: Vec<&str> = Vec::new();
-    if crate::engine_caps::supports_add_dir() {
+    if remote_host.is_none() && crate::engine_caps::supports_add_dir() {
         for dir in options.extra_dirs.iter().flatten() {
             let dir = dir.trim();
             if dir.is_empty() || dir == workspace.unwrap_or("") {
@@ -474,7 +563,7 @@ pub(crate) fn start_agent_process(
     //
     // `rpc-ui` 是 18.4.x 才有的模式，老 omp 收到这个值会启动即退。桌面端不钉
     // 最低 omp 版本，所以先探测再决定（探测失败一律当不支持，退回 rpc 仍能起会话）。
-    let mode = if crate::engine_caps::supports_rpc_ui() {
+    let mode = if remote_host.is_some() || crate::engine_caps::supports_rpc_ui() {
         "rpc-ui"
     } else {
         "rpc"
@@ -554,7 +643,12 @@ pub(crate) fn start_agent_process(
         }
     }
     // 路径护栏：把内嵌的扩展脚本挂进这个 omp 进程，允许列表走 env。
-    let guard_env: Vec<(&str, &str)> = match crate::path_guard::normalize_guard_paths(
+    // 远端会话的护栏扩展是本机绝对路径，不可挂载；审批与 MCP 名单同样
+    // 以远端配置为准，不在本机生成 overlay 后试图让远端读取。
+    let guard_env: Vec<(&str, &str)> = if remote_host.is_some() {
+        Vec::new()
+    } else {
+    match crate::path_guard::normalize_guard_paths(
         options.guard_paths.as_deref(),
     ) {
         Some(json) => {
@@ -579,7 +673,12 @@ pub(crate) fn start_agent_process(
             env
         }
         None => Vec::new(),
+    }
     };
+    // 本机路径护栏未挂载；远端沿用服务器自己的规则，静默降级会误导用户。
+    if remote_host.is_some() {
+        log::info!("远程会话未挂载本机路径护栏，审批与项目规则以远端为准 tab={tab_id}");
+    }
     // 记忆工具禁用：走 overlay 的 `memory.backend: off`，**不再**用 `--tools` 白名单。
     //
     // `--tools` 排除法在这个引擎上行不通（实测 omp 18.12.3）：
@@ -602,20 +701,31 @@ pub(crate) fn start_agent_process(
     //
     // 并集（全局 ∪ 项目 ∪ 反算出的 mcp 条目）在 overlay 里一次算清：omp 对数组是
     // 整体替换，只写本会话那几条会把用户关掉的 skill 在这个会话里放出来。
-    let disabled_extensions = crate::approval_overlay::disabled_extensions_for_session(
-        options.mcp_allowed.as_deref(),
-        workspace,
-    );
+    let disabled_extensions = if remote_host.is_some() {
+        Vec::new()
+    } else {
+        crate::approval_overlay::disabled_extensions_for_session(
+            options.mcp_allowed.as_deref(),
+            workspace,
+        )
+    };
     // 项目绑定的专家团：反算成 `task.disabledAgents`（白名单 → 禁用名单）。
     // 只列 `team-` 团成员，用户手写与散装导入的角色不受影响；`None` = 不控制。
-    let disabled_agents = crate::approval_overlay::disabled_agents_for_session(
-        options.expert_agents.as_deref(),
-        workspace,
-    );
+    let disabled_agents = if remote_host.is_some() {
+        Vec::new()
+    } else {
+        crate::approval_overlay::disabled_agents_for_session(
+            options.expert_agents.as_deref(),
+            workspace,
+        )
+    };
     // 子智能体并发上限：用户全局/项目 config.yml 都没设置过时注入桌面端默认 5，
     // 压住引擎原生默认 32——一次批量派发不再能同时铺开几十个子代理。
-    let task_max_concurrency =
-        crate::approval_overlay::task_max_concurrency_for_session(workspace);
+    let task_max_concurrency = if remote_host.is_some() {
+        None
+    } else {
+        crate::approval_overlay::task_max_concurrency_for_session(workspace)
+    };
     if let Some(allowed) = options.allowed_tools {
         if allowed.is_empty() {
             return Err("OMP 工具白名单不能为空".into());
@@ -623,24 +733,95 @@ pub(crate) fn start_agent_process(
         args.push("--tools".into());
         args.push(allowed.join(","));
     }
+    // 远端租约：**在全局启动锁之外**取。
+    //
+    // 取租约要走 SSH（远端慢或不可达时单次 20 秒超时）。持着全局锁做这件事
+    // 会把同进程里**所有**会话的启动一起堵住——一个远端网络抖动，本机新会话
+    // 也起不来。远端锁本身由远端 lease guard 串行化，不依赖这里的全局锁。
+    //
+    // 代价：取完租约到注册表插入之间存在窗口。窗口内同 tab_id 的并发启动会
+    // 各取一次租约（第二个拿到 busy，天然失败），并在拿到全局锁后被注册表
+    // 查重拦下——那时要把租约还回去，不能让它悬在远端。
+    let remote_meta = if let Some((host, workspace)) = &remote_host {
+        let device_id = remote_host::device_id(app)?;
+        let mut token_bytes = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut token_bytes);
+        let owner_token = remote_host::hex_bytes(&token_bytes);
+        let owner_json = serde_json::json!({
+            "deviceId": device_id,
+            "tabId": tab_id,
+            "workspace": workspace,
+            "startedAt": chrono::Utc::now().to_rfc3339(),
+        })
+        .to_string();
+        match remote_host::acquire_lease(host, workspace, &owner_json, &owner_token) {
+            Ok(()) => {}
+            // 残留锁：持锁进程已死。只有用户确认接管才强制释放——否则会把
+            // 另一台机器上「正在跑但 pid 记录不全」的会话踢掉。
+            Err(remote_host::LeaseError::Stale) => {
+                if options.remote_force != Some(true) {
+                    return Err("[remote-lease-stale] 检测到残留工作区锁。请确认原会话已结束后重试并选择接管".to_string());
+                }
+                remote_host::force_release_lease(host, workspace)?;
+                remote_host::acquire_lease(host, workspace, &owner_json, &owner_token)
+                    .map_err(|error| match error {
+                        remote_host::LeaseError::Busy(detail) => {
+                            format!("接管工作区失败：原会话仍可能处于活跃状态{detail}")
+                        }
+                        remote_host::LeaseError::Stale => "接管工作区失败：残留锁未能释放".to_string(),
+                        remote_host::LeaseError::Failed(error) => error,
+                    })?;
+            }
+            Err(remote_host::LeaseError::Busy(detail)) => {
+                return Err(format!(
+                    "工作区 {workspace} 正在另一台 ompDesktop 中使用，请先结束或接管原会话{detail}"
+                ));
+            }
+            Err(remote_host::LeaseError::Failed(error)) => {
+                return Err(error);
+            }
+        }
+        Some(RemoteSessionMeta {
+            host: host.clone(),
+            workspace: workspace.clone(),
+            owner_token,
+            inject_path: None,
+            cleaned: Arc::new(AtomicU64::new(0)),
+        })
+    } else {
+        None
+    };
     // 审批档位 overlay：**放在所有可失败校验之后、spawn 之前**。
     // 文件写入是这条链上最后一件可能留下副作用的事，写成功就意味着紧接着要 spawn；
     // 放在前面则每条早退路径（护栏扩展落盘、工具白名单校验）都得各挂一次清理。
     //
     // 锁从 write 一直持到注册表 insert 之后（见下方）：否则「停止会话」的 remove
     // 能插进写与 spawn 之间把 omp 正要加载的文件删掉（启动失败报
-    // `Config overlay not found`，与真实操作对不上），或插进 spawn 与 insert 之间
+    // `Config overlay not found`，与真实操作不符），或插进 spawn 与 insert 之间
     // 留下一个 omp 早已不在的孤儿文件。spawn 是同步 CreateProcess、不跨 await。
     // 两步取锁（先句柄后 guard）：链式会让临时 Arc 在语句末尾 drop。
+    let _startup_guard = lock(&START_LOCK);
+    {
+        let processes = lock(&registry.0);
+        if processes.contains_key(&tab_id) {
+            // 查重失败：把刚取到的远端租约还回去（否则它悬在远端到超时）。
+            if let Some(remote) = &remote_meta {
+                remote.cleanup();
+            }
+            return Err(format!("标签 {tab_id} 已有运行中的会话"));
+        }
+    }
     let overlay_lock = crate::approval_overlay::lock_handle(&tab_id);
     let _overlay_guard = overlay_lock.lock_ignore_poison();
     let mut has_overlay = false;
     let mut has_inject = false;
-    if approval_mode.is_some()
-        || memory_off
-        || !disabled_extensions.is_empty()
-        || !disabled_agents.is_empty()
-        || task_max_concurrency.is_some()
+    let mut remote_inject_path: Option<String> = None;
+    if remote_meta.is_none()
+        && (approval_mode.is_some()
+            || memory_off
+            || !disabled_extensions.is_empty()
+            || !disabled_agents.is_empty()
+            || task_max_concurrency.is_some())
     {
         // overlay 必须先落盘：omp 对 --config 是严格加载，文件缺失直接拒绝启动。
         // 写失败就得让会话启动失败——静默回落会让界面宣称的档位与引擎实际不符。
@@ -666,9 +847,27 @@ pub(crate) fn start_agent_process(
     // 拦死（2026-10-29 事故：cmd 回落路径报「命令行太长。」秒退）；落盘后上限
     // 消失。写失败同样让启动失败——静默跳过等于界面挂着人格、引擎什么都没收到。
     if let Some(text) = &append_prompt {
-        let path = crate::session_inject::write(app, &tab_id, text)?;
+        let path = if let Some(remote) = &remote_meta {
+            use sha2::{Digest, Sha256};
+            let digest = Sha256::digest(tab_id.as_bytes());
+            let key: String = digest[..16].iter().map(|byte| format!("{byte:02x}")).collect();
+            let path = format!("~/.omp/agent/session-injects/{key}.ompdesktop.txt");
+            if let Err(error) = remote_host::write_remote_text(&remote.host, &path, text) {
+                if let Err(cleanup) = remote_host::remove_remote_text(&remote.host, &path) {
+                    log::warn!("远端启动失败后清理注入文件失败：{cleanup}");
+                }
+                remote.cleanup();
+                return Err(error);
+            }
+            remote_inject_path = Some(path.clone());
+            path
+        } else {
+            crate::session_inject::write(app, &tab_id, text)?
+                .to_string_lossy()
+                .to_string()
+        };
         args.push("--append-system-prompt".into());
-        args.push(path.to_string_lossy().to_string());
+        args.push(path);
         has_inject = true;
     }
     // 代理解析收口到 proxy 模块：HTTP/HTTPS 直接透传（Bun 原生支持、按 userinfo 自动带
@@ -679,9 +878,21 @@ pub(crate) fn start_agent_process(
     // omp 只在本进程启动时读一次 models.yml：套餐通道的转发器地址若与本次实例的
     // 端口/令牌不一致（另一构建写过、旧备份导入过、用户手改过），这一整个回合就是
     // connection refused。起会话前对齐一次，代价是一次小文件读。
-    crate::zcode_proxy::sync_models_yml_before_session(app);
+    if remote_meta.is_none() {
+        crate::zcode_proxy::sync_models_yml_before_session(app);
+    }
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let spawned = match spawn_omp_session(&arg_refs, workspace, proxy_url, &guard_env) {
+    let spawned = match if let Some(remote) = &remote_meta {
+        spawn_remote_omp_session(
+            &remote.host,
+            &arg_refs,
+            &remote.workspace,
+            remote.host.profile.as_deref(),
+            Some(remote_host::lock_dir(&remote.workspace).as_str()),
+        )
+    } else {
+        spawn_omp_session(&arg_refs, workspace, proxy_url, &guard_env)
+    } {
         Ok(spawned) => spawned,
         Err(error) => {
             // 先放锁再清理：remove 内部会取同一把按 tab 的锁，持锁重入 std Mutex
@@ -693,7 +904,18 @@ pub(crate) fn start_agent_process(
             }
             // 注入文件同理：omp 没起到读它，留着就是孤儿
             if has_inject {
-                crate::session_inject::remove(app, &tab_id);
+                if let Some(path) = &remote_inject_path {
+                    if let Some(remote) = &remote_meta {
+                        if let Err(cleanup) = remote_host::remove_remote_text(&remote.host, path) {
+                            log::warn!("远端启动失败后清理注入文件失败：{cleanup}");
+                        }
+                    }
+                } else {
+                    crate::session_inject::remove(app, &tab_id);
+                }
+            }
+            if let Some(remote) = &remote_meta {
+                remote.cleanup();
             }
             log::error!("omp 启动失败 tab={tab_id}: {error}");
             return Err(format!("启动 omp 失败：{error}"));
@@ -719,6 +941,10 @@ pub(crate) fn start_agent_process(
     let started_at = std::time::Instant::now();
 
     // 先登记再启动监视线程：即使根进程极快退出，watcher 也能找到并清理这一代会话。
+    let remote_meta = remote_meta.map(|mut remote| {
+        remote.inject_path = remote_inject_path.clone();
+        remote
+    });
     lock(&registry.0).insert(
         tab_id.clone(),
         AgentProcess {
@@ -728,6 +954,7 @@ pub(crate) fn start_agent_process(
             exit_notified: Arc::clone(&exit_notified),
             on_exit: exit_observer.clone(),
             pid,
+            remote: remote_meta,
         },
     );
     // 至此「写 overlay → spawn → 注册」整段完成，可以放锁：此后的 set/remove 都
@@ -875,16 +1102,50 @@ pub(crate) fn send_agent_line(
     }
 }
 
-/// 停止并回收一个 actor；返回是否找到注册项。
+/// 停止并回收一个 actor；返回是否找到注册项。工作流 actor 需要立即停止。
 pub(crate) fn stop_agent_process(registry: &AgentRegistry, tab_id: &str) -> bool {
+    stop_agent_process_inner(registry, tab_id, false)
+}
+
+/// 用户停止会话：先关闭 stdin，让 omp 释放 daemon 租约，超时后再强制终止。
+pub(crate) fn stop_agent_process_graceful(registry: &AgentRegistry, tab_id: &str) -> bool {
+    stop_agent_process_inner(registry, tab_id, true)
+}
+
+fn stop_agent_process_inner(registry: &AgentRegistry, tab_id: &str, graceful: bool) -> bool {
     let process = lock(&registry.0).remove(tab_id);
     let found = process.is_some();
     if let Some(process) = process {
         process.notify_exit(None);
+        if graceful && close_stdin(&process) {
+            log::info!("会话 stdin 已关闭，等待 omp 正常释放 tab={tab_id} pid={}", process.pid);
+            if wait_until(process.pid, GRACEFUL_STOP_TIMEOUT, || process_exited(&process), "omp 优雅退出") {
+                terminate_process(&process);
+                // 根进程已退出时不能再用 job_empty：Job 最后一个句柄随 process 释放，
+                // Windows 会异步回收后代，此时查询仍可能短暂报告活动进程。
+                wait_until(process.pid, STOP_WAIT_TIMEOUT, || job_empty(&process.job, process.pid), "omp 会话整树释放");
+                return true;
+            }
+            log::warn!("会话优雅退出超时，改为强制终止 tab={tab_id} pid={}", process.pid);
+        }
         terminate_process(&process);
-        wait_process_bounded(process, STOP_WAIT_TIMEOUT);
+        wait_for_release(&process, STOP_WAIT_TIMEOUT);
     }
     found
+}
+
+/// 只关管道，不等待锁：stdin 可能正被长写入占用，关闭动作不能卡住停止命令。
+fn close_stdin(process: &AgentProcess) -> bool {
+    match process.stdin.try_lock() {
+        Ok(mut guard) => {
+            *guard = None;
+            true
+        }
+        Err(_) => {
+            log::warn!("会话 stdin 正被写入，跳过优雅关闭 tab pid={}", process.pid);
+            false
+        }
+    }
 }
 
 /// runtime 控制记录丢失时，仍按保留前缀清理某次 run 遗留的 actor。
@@ -917,6 +1178,7 @@ pub async fn agent_start(
     thinking: Option<String>,
     cli_flags: Option<Vec<String>>,
     extra_dirs: Option<Vec<String>>,
+    allowed_tools: Option<Vec<String>>,
     excluded_tools: Option<Vec<String>>,
     append_system_prompt: Option<String>,
     proxy: Option<String>,
@@ -925,6 +1187,9 @@ pub async fn agent_start(
     approval_mode: Option<String>,
     expert_agents: Option<Vec<String>>,
     mcp_allowed: Option<Vec<String>>,
+    remote_host_id: Option<String>,
+    remote_workspace: Option<String>,
+    remote_force: Option<bool>,
 ) -> Result<(), String> {
     // tab_id 会被 move 进 AgentStartOptions，observer 闭包需要自己那份
     let remote_tab = tab_id.clone();
@@ -959,7 +1224,7 @@ pub async fn agent_start(
                 thinking,
                 cli_flags,
                 extra_dirs,
-                allowed_tools: None,
+                allowed_tools,
                 excluded_tools,
                 append_system_prompt,
                 proxy,
@@ -968,6 +1233,9 @@ pub async fn agent_start(
                 approval_mode,
                 expert_agents,
                 mcp_allowed,
+                remote_host_id,
+                remote_workspace,
+                remote_force,
             },
             observers,
         )
@@ -1018,7 +1286,7 @@ pub async fn agent_stop(app: AppHandle, tab_id: String) -> Result<(), String> {
     let overlay_tab = tab_id.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let registry = app.state::<AgentRegistry>();
-        let found = stop_agent_process(registry.inner(), &tab_id);
+        let found = stop_agent_process_graceful(registry.inner(), &tab_id);
         // 主动停止直接把注册项摘走，不经过退出监视线程，于是 watcher 那条
         // remove_if_current 分支永远不会命中——overlay 就留在数据目录里了。
         // 流程 actor（workflow.rs）approval_mode 恒为 None，本就无文件可删，
@@ -1045,18 +1313,25 @@ pub fn kill_all(app: &AppHandle) {
     if !drained.is_empty() {
         log::info!("退出清场：停止 {} 个 omp 会话", drained.len());
     }
+    let deadline = Instant::now() + STOP_WAIT_TIMEOUT;
     for (_, process) in &drained {
         process.notify_exit(None);
         terminate_process(process);
     }
     for (_, process) in drained {
-        // 与单会话停止同一口径：Job 终止成功后进程必然立即退出，但若那条路径
-        // 自己失败了，无上限的 wait() 会把事件循环永久挂住（窗口已消失、进程不退）。
-        wait_process_bounded(process, STOP_WAIT_TIMEOUT);
+        // 所有会话先终止，再共用一个截止时间；最坏 5 秒，而不是 5N 秒。
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        wait_for_release(&process, remaining);
     }
 }
 
 fn terminate_process(process: &AgentProcess) {
+    // 远端清理可能等待 SSH 超时，不能卡住本机停止/退出；本机 ssh 随后终止，
+    // 远端托管 shell 的 HUP/EXIT 兜底终止 omp 并释放租约。
+    if let Some(remote) = &process.remote {
+        let remote = remote.clone();
+        thread::spawn(move || remote.cleanup());
+    }
     if let Err(error) = process.job.terminate() {
         log::debug!("终止 omp Job 失败（进程可能已退出）: {error}");
     }
@@ -1066,34 +1341,67 @@ fn terminate_process(process: &AgentProcess) {
     }
 }
 
-/// 带上限的等待：Job 终止失败 / 进程赖着不走时不会把调用方永久挂住。
-/// 超时只记日志——进程已从注册表摘掉，继续挂着只是残留，不该再阻塞界面。
-fn wait_process_bounded(process: AgentProcess, timeout: std::time::Duration) {
+fn wait_until(
+    pid: u32,
+    timeout: std::time::Duration,
+    mut done: impl FnMut() -> bool,
+    target: &str,
+) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while !done() {
+        if std::time::Instant::now() >= deadline {
+            log::warn!("等待 {target} 超时 pid={pid}（{timeout:?}），不再阻塞");
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    true
+}
+
+/// 强制终止后根进程与 Job 后代都退出，才算完成释放。
+fn wait_for_release(process: &AgentProcess, timeout: std::time::Duration) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        let done = {
-            let mut child = lock(&process.child);
-            match child.try_wait() {
-                Ok(Some(_)) => true,
-                Ok(None) => false,
-                Err(error) => {
-                    log::debug!("轮询 omp 根进程退出失败: {error}");
-                    true
-                }
-            }
-        };
-        if done {
-            return;
+        if process_exited(process) && job_empty(&process.job, process.pid) {
+            return true;
         }
         if std::time::Instant::now() >= deadline {
-            log::warn!("等待 omp 根进程退出超时（{timeout:?}），不再阻塞");
-            return;
+            log::warn!("等待 omp 会话整树释放超时 pid={}（{timeout:?}）", process.pid);
+            return false;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
 
-/// 用户主动停止时的等待上限：Job 已经 terminate 过了，正常路径几百毫秒内就退出
+fn process_exited(process: &AgentProcess) -> bool {
+    let mut child = lock(&process.child);
+    match child.try_wait() {
+        Ok(Some(_)) => true,
+        Ok(None) => false,
+        Err(error) => {
+            log::debug!("轮询 omp 根进程退出失败: {error}");
+            true
+        }
+    }
+}
+
+fn job_empty(job: &SessionJob, pid: u32) -> bool {
+    match job.active_processes() {
+        Ok(0) => true,
+        Ok(active) => {
+            log::debug!("omp Job 仍有 {active} 个活动进程 pid={pid}");
+            false
+        }
+        Err(error) => {
+            log::debug!("查询 omp Job 活动进程失败 pid={pid}: {error}");
+            true
+        }
+    }
+}
+
+/// 用户主动停止时先给 omp 3 秒正常 dispose；超时后由 Job 强制终止。
+const GRACEFUL_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// Job 终止后的等待上限，避免赖着不走的进程拖住关闭命令。
 const STOP_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[cfg(test)]
@@ -1105,6 +1413,48 @@ mod tests {
             "{{\"type\":\"message_update\",\"assistantMessageEvent\":{{\"type\":\"thinking_delta\"}},\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"thinking\",\"thinking\":\"{}\"}}]}}}}",
             "x".repeat(text_bytes)
         )
+    }
+
+    /// 起一个受管进程并返回 stdin，验证关闭管道能让 omp 走正常 EOF 退出路径。
+    fn spawn_eof_process() -> SessionSpawn {
+        spawn_session_command(
+            {
+                let mut command = std::process::Command::new("node");
+                command.args([
+                    "-e",
+                    "process.stdin.resume(); process.stdin.on('end', () => process.exit(0));",
+                ]);
+                command
+            },
+            "EOF 测试",
+        )
+        .expect("启动 EOF 测试进程")
+    }
+
+    #[test]
+    fn closing_stdin_lets_managed_process_exit_without_job_termination() {
+        let spawned = spawn_eof_process();
+        let process = Arc::new(Mutex::new(spawned.process));
+        let stdin = Arc::new(Mutex::new(Some(spawned.stdin)));
+        let job = spawned.job;
+        let agent = AgentProcess {
+            child: Arc::clone(&process),
+            stdin,
+            job,
+            exit_notified: Arc::new(AtomicBool::new(false)),
+            on_exit: None,
+            pid: lock(&process).id(),
+            remote: None,
+        };
+
+        assert!(close_stdin(&agent), "应关闭 stdin");
+        assert!(wait_until(agent.pid, Duration::from_secs(5), || process_exited(&agent), "EOF 退出"), "EOF 后进程应自行退出");
+        // 进程退出与 Job 计数清零不是同一时刻（句柄全部关闭前仍计入 active），
+        // 这里等它最终清空，而不是在退出瞬间立即断言。
+        assert!(
+            wait_until(agent.pid, Duration::from_secs(5), || job_empty(&agent.job, agent.pid), "Job 释放"),
+            "进程退出后 Job 应清空"
+        );
     }
 
     /// 时限内连续 message_update：只扣不发，冲刷时只出最新一帧

@@ -113,9 +113,11 @@ function sourceLabel(entry: ResourceEntry): string {
             :disabled="Boolean(busy)"
             @change="(value: string | number | boolean) => emit('toggle', entry, Boolean(value))"
           />
-          <MyButton size="small" variant="ghost-danger" :disabled="Boolean(busy)" @click="emit('remove', entry)">
-            {{ t('omp.remove') }}
-          </MyButton>
+          <span class="cap-action-buttons">
+            <MyButton size="small" variant="ghost-danger" :disabled="Boolean(busy)" @click="emit('remove', entry)">
+              {{ t('omp.remove') }}
+            </MyButton>
+          </span>
         </div>
       </div>
     </div>
@@ -200,20 +202,22 @@ function sourceLabel(entry: ResourceEntry): string {
 }
 
 .cap-list {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
   gap: $space-2;
   min-height: 60px;
+  align-items: stretch;
 }
 
 .cap-row {
   display: flex;
-  align-items: center;
-  gap: $space-3;
+  flex-direction: column;
+  gap: $space-2;
   padding: $space-3;
   border: 1px solid var(--border-subtle);
   border-radius: $radius-md;
   background: var(--bg-surface);
+  min-width: 0;
 
   &.disabled {
     opacity: 0.6;
@@ -268,9 +272,16 @@ function sourceLabel(entry: ResourceEntry): string {
 }
 
 .cap-row-actions {
-  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: $space-1;
+  margin-top: auto;
+}
+
+.cap-action-buttons {
+  display: flex;
+  align-items: center;
+  gap: $space-1;
+  margin-left: auto;
 }
 </style>

@@ -49,6 +49,7 @@ export function useCollapsibleRow(options: {
   const collapsed = ref(false)
   let groupWidth = 0
   let observer: ResizeObserver | null = null
+  let measureFrame: number | null = null
   let flipTimes: number[] = []
   let stormLocked = false
   let lastFree = 0
@@ -97,10 +98,18 @@ export function useCollapsibleRow(options: {
     return true
   }
 
+  function scheduleMeasure(): void {
+    if (measureFrame !== null) return
+    measureFrame = requestAnimationFrame(() => {
+      measureFrame = null
+      measure()
+    })
+  }
+
   onMounted(() => {
     const row = rowRef()
     if (typeof ResizeObserver === 'function' && row) {
-      observer = new ResizeObserver(() => measure())
+      observer = new ResizeObserver(scheduleMeasure)
       observer.observe(row)
     }
     void nextTick(measure)
@@ -108,6 +117,8 @@ export function useCollapsibleRow(options: {
   onBeforeUnmount(() => {
     observer?.disconnect()
     observer = null
+    if (measureFrame !== null) cancelAnimationFrame(measureFrame)
+    measureFrame = null
   })
   watch(signature, () => void nextTick(measure))
   // 不再 watch(collapsed) 回测：翻转本身会改行内 DOM，测出的数值与展开态口径

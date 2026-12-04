@@ -238,12 +238,17 @@ onMounted(loadCatalog)
     <!-- 规则列表 -->
     <div v-if="store.rules.length" class="rule-list">
       <div v-for="rule in store.rules" :key="rule.id" class="rule-row">
-        <el-switch :model-value="rule.enabled" size="small" @change="(value: string | number | boolean) => store.setRuleEnabled(rule.id, Boolean(value))" />
-        <div class="rule-main">
+        <div class="rule-head">
           <span class="rule-name">{{ rule.name }}</span>
-          <span class="rule-desc" :title="describeRule(rule)">{{ describeRule(rule) }}</span>
+          <el-tag size="small" effect="plain" type="info">{{ kindLabel(rule.kind) }}</el-tag>
+          <el-switch
+            :model-value="rule.enabled"
+            size="small"
+            class="rule-switch"
+            @change="(value: string | number | boolean) => store.setRuleEnabled(rule.id, Boolean(value))"
+          />
         </div>
-        <el-tag size="small" effect="plain" type="info">{{ kindLabel(rule.kind) }}</el-tag>
+        <span class="rule-desc" :title="describeRule(rule)">{{ describeRule(rule) }}</span>
         <!-- 行内操作统一走 ghost 系（三者都无边框），执行用 ghost-primary 保住主操作辨识度 -->
         <div class="rule-actions">
           <MyButton
@@ -391,46 +396,51 @@ onMounted(loadCatalog)
 }
 
 .rule-list {
-  display: flex;
-  flex-direction: column;
-  border: 1px solid var(--border-subtle);
-  border-radius: $radius-md;
-  background: var(--bg-surface);
-  overflow: hidden;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: $space-2;
+  align-items: stretch;
 }
 
 .rule-row {
   display: flex;
-  align-items: center;
-  gap: $space-3;
-  padding: $space-2 $space-3;
-
-  & + .rule-row {
-    border-top: 1px solid var(--border-subtle);
-  }
-}
-
-.rule-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: $space-2;
+  min-width: 0;
+  padding: $space-3;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-md;
+  background: var(--bg-surface);
 }
 
-/* 行内操作区：按钮挤在一起，$space-1 与项目内其它 *-row-actions 一致；
-   整块按钮与左侧标签之间靠行内 gap($space-3) 断开，不再逐个按钮撑开 */
-.rule-actions {
-  flex-shrink: 0;
+.rule-head {
   display: flex;
   align-items: center;
+  gap: $space-2;
+  min-width: 0;
+}
+
+.rule-switch {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.rule-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
   gap: $space-1;
+  margin-top: auto;
 }
 
 .rule-name {
   font-size: $fs-sm;
   font-weight: 600;
   color: var(--text-primary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .rule-desc {

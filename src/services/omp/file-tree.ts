@@ -8,7 +8,7 @@
  * 远程端经命令桥调用，被拒 / 失效时返回 null 而不是抛错：树的节点就地收起，
  * 不弹错误打断浏览。
  */
-import { canInvokeCommands } from '@/api/omp/bridge'
+import { canInvokeCommands, invokeCommand } from '@/api/omp/bridge'
 
 /**
  * 侧栏项目组头「文件树」按钮 → 工作台展开副窗口「项目文件」tab 的事件名。
@@ -85,12 +85,7 @@ export interface ProjectFilePreview {
   /** 原文是合法 UTF-8：非 UTF-8 文本写回会损坏文件，编辑入口据此关闭 */
   utf8Valid: boolean
 }
-// 懒加载 @tauri-apps/api：静态 import 会把 Tauri API 打进远程 Web 产物并静默失效（门禁 remote-web-compat）
 
-async function invokeTauri<T>(cmd: string, args: Record<string, string>): Promise<T | null> {
-  const { invoke } = await import('@tauri-apps/api/core')
-  return invoke<T>(cmd, args)
-}
 
 /**
  * 列一层目录。`dir` 为空串 = 项目根。
@@ -102,7 +97,7 @@ async function invokeTauri<T>(cmd: string, args: Record<string, string>): Promis
 export async function listProjectDir(cwd: string, dir: string): Promise<ProjectDirEntry[] | null> {
   if (!canInvokeCommands() || !cwd) return null
   try {
-    return await invokeTauri<ProjectDirEntry[]>('list_project_dir', { cwd, dir })
+    return await invokeCommand<ProjectDirEntry[]>('list_project_dir', { cwd, dir })
   } catch {
     return null
   }
@@ -112,7 +107,7 @@ export async function listProjectDir(cwd: string, dir: string): Promise<ProjectD
 export async function readProjectFile(cwd: string, path: string): Promise<ProjectFilePreview | null> {
   if (!canInvokeCommands() || !cwd || !path) return null
   try {
-    return await invokeTauri<ProjectFilePreview>('read_project_file', { cwd, path })
+    return await invokeCommand<ProjectFilePreview>('read_project_file', { cwd, path })
   } catch {
     return null
   }
@@ -132,7 +127,7 @@ export async function writeProjectFile(
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
   if (!canInvokeCommands() || !cwd || !path) return { ok: false, reason: '' }
   try {
-    await invokeTauri('write_project_file', { cwd, path, content })
+    await invokeCommand('write_project_file', { cwd, path, content })
     return { ok: true }
   } catch (cause) {
     return { ok: false, reason: cause instanceof Error ? cause.message : String(cause) }

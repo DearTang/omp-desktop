@@ -317,7 +317,7 @@ defineOptions({ name: 'FlowLibraryDialog' })
   <MyDialog
     v-model="visible"
     :title="t('omp.flowLibrary')"
-    width="min(720px, calc(100vw - 48px))"
+    width="min(900px, calc(100vw - 48px))"
     body-max-height="calc(100vh - 240px)"
     body-scroll
     :hide-footer="true"
@@ -535,18 +535,24 @@ defineOptions({ name: 'FlowLibraryDialog' })
 }
 
 .flow-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: $space-2;
 }
 
 .flow-row {
   display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 10px;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
   border: 1px solid var(--border-subtle);
-  border-radius: 8px;
+  border-radius: $radius-md;
+  background: var(--bg-elevated);
+  transition: border-color 0.15s ease;
+
+  &:hover {
+    border-color: var(--border-strong);
+  }
 }
 
 .flow-row.is-missing {
@@ -566,6 +572,7 @@ defineOptions({ name: 'FlowLibraryDialog' })
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .flow-kind-icon {
@@ -576,7 +583,8 @@ defineOptions({ name: 'FlowLibraryDialog' })
   font-size: $fs-sm;
   font-weight: 600;
   color: var(--text-primary);
-  max-width: 260px;
+  min-width: 0;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -607,22 +615,14 @@ defineOptions({ name: 'FlowLibraryDialog' })
 }
 
 .flow-actions {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, auto));
+  display: flex;
+  flex-wrap: wrap;
   gap: 4px;
-  flex-shrink: 0;
+  margin-top: auto;
+  padding-top: 2px;
 }
 
 @media (max-width: 640px) {
-  .flow-row {
-    flex-direction: column;
-  }
-
-  .flow-actions {
-    flex-direction: row;
-    flex-wrap: wrap;
-  }
-
   .flow-search {
     width: 100%;
   }

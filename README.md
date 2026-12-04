@@ -1,6 +1,6 @@
 # OMP Desktop
 
-[oh-my-pi](https://github.com/can1357/oh-my-pi)（`omp`）编码代理的桌面客户端（v1.50.0）。
+[oh-my-pi](https://github.com/can1357/oh-my-pi)（`omp`）编码代理的桌面客户端（v2.2.1）。
 
 **技术栈**：Tauri v2（Rust）+ MyUI 统一设计架构（Vue 3 + TypeScript + Element Plus + Pinia）+ xterm.js + ECharts。
 整体架构参考 myShell（Tauri 桌面工作台 + PTY 终端），信息架构与交互参考 ZCode Desktop（任务列表、流式对话、工具卡片、设置中心、Agent 能力管理）。
@@ -40,7 +40,7 @@
   进程区块的阶段名与任务名由 AI 写出（多为英文），会按 i18n 术语表 `omp.todoGlossary` 在渲染前映射为当前语言，悬停保留模型原文；终端命令与子智能体标签属技术标识符，不参与翻译。
 - **侧栏会话状态**：左侧小点表示后台进程存活（绿=运行中且带呼吸，灰=未运行，悬停确认，运行态画空心环以便与右侧实心点区分）；右侧小点表示最近一次运行结果（绿=运行中带呼吸 / 黄=已完成 / 红=失败），未运行的会话不展示右侧点。**待确认**：会话卡在等用户应答（路径护栏授权、OAuth 登录等）时，行内加指针图标（呼吸）+ 整行琥珀底色 + 左侧竖条——这类会话此前与普通空闲会话外观完全一致，用户无从得知它在等人点。后台任务在途不单开状态（不要求用户做任何动作），只并入「运行中」。状态动效由设置 → 外观的「界面动效」开关统一管理（默认开启，关掉后回到纯颜色区分）；动效全部集中在全局词汇表一处定义，关闭时一次掐断，避免散落各组件的无限动画把 WebView2 顶在持续出帧。
 - **停止会话**：会话右键菜单「停止会话」结束后台 omp 子进程释放内存（会话记录保留，再点即恢复）；归档会话、归档全部会话、归档项目时会一并结束相关进程；项目右键另有「批量归档会话」（选择态勾选整批归档）；会话全部归档后项目保留在侧栏（空态提示 + 回收站入口），何时归档项目由用户显式决定。
-- **上下文治理**：状态条进度条给出占用率与告警，达到阈值提供一键压缩；「压缩上下文 / 交接摘要」直接走 RPC 并回报 `token 前后对比` 或失败原因，执行后补拉用量让占用条即时回落；切换到窗口更小的模型导致上下文越界时会**主动压缩**（否则该会话无法继续对话）；空闲自动压缩按「空闲时长 + 占用阈值」双条件触发（设置里可配，默认关闭），**占用达到「阈值 + 10」的回合在回答结束后立即压缩、不等空闲**；**按模型压缩阈值**（按 `provider/model` 设定各自压缩点，写入 omp 原生 `compaction.modelThresholds` 由引擎侧生效，带语法校验）；**引擎自动压缩开关**（上下文面板可关掉引擎自身的触顶压缩，与桌面端空闲压缩是两条独立路径）；**会话级 worktree**（开启后新建会话先建 `wt/<时间戳>` 分支与独立工作树，会话在树内进行、原检出目录不动，并发会话互不干扰；关闭会话不自动删树，需自行清理）；另可开启**会话超时自动退出**（空闲超时自动结束进程释放内存，记录保留）。
+- **上下文治理**：状态条进度条给出占用率与告警，达到阈值提供一键压缩；omp 19.4.1+ 还可「清空上下文」——保留会话 ID、标题、模型与可见转录，仅让后续请求从空上下文开始（执行前确认，不可撤销）；「压缩上下文 / 交接摘要」直接走 RPC 并回报 `token 前后对比` 或失败原因，执行后补拉用量让占用条即时回落；切换到窗口更小的模型导致上下文越界时会**主动压缩**（否则该会话无法继续对话）；空闲自动压缩按「空闲时长 + 占用阈值」双条件触发（设置里可配，默认关闭），**占用达到「阈值 + 10」的回合在回答结束后立即压缩、不等空闲**；**按模型压缩阈值**（按 `provider/model` 设定各自压缩点，写入 omp 原生 `compaction.modelThresholds` 由引擎侧生效，带语法校验）；**引擎自动压缩开关**（上下文面板可关掉引擎自身的触顶压缩，与桌面端空闲压缩是两条独立路径）；**会话级 worktree**（开启后新建会话先建 `wt/<时间戳>` 分支与独立工作树，会话在树内进行、原检出目录不动，并发会话互不干扰；关闭会话不自动删树，需自行清理）；另可开启**会话超时自动退出**（空闲超时自动结束进程释放内存，记录保留）。
 - **错误码自动重试**：模型请求以错误收尾时按错误码决定是否重发该回合，默认重试 429，可自行增删错误码（100–599），次数与间隔可调；另支持「不重试的拦截关键字」——失败报文命中关键字或 `/正则/` 时直接按失败结束不再白等（典型如额度耗尽）；重试过程在会话流写入系统提示，用户打断或发新消息即停止（设置 → Agent 配置，默认关闭）。
 
 ### 输入区：待提交队列 / 图片 / 斜杠命令
@@ -110,7 +110,7 @@
 | 模型角色 | `modelRoles.*` / `modelRoleStorage` | 9 个内置角色（default/smol/slow/vision/plan/commit/tiny/task/advisor）各绑一个模型 selector（`provider/model[:thinking]`，候选来自 `omp models --json`）；角色写入位置可选全局或项目 |
 | 界面 | `theme.dark` / `theme.light` / `symbolPreset` | 主题名与图标预设（unicode / nerd / ascii） |
 | 行为 | `memory.backend` / `tools.approvalMode` / `startup.quiet` / `startup.showSplash` | 记忆后端（off/local/hindsight/mnemopi）、工具审批（always-ask/write/yolo）、启动装饰开关 |
-| Web 搜索 | `providers.webSearchOrder` / `providers.webSearchExclude` | 搜索 Provider 优先级与排除项（24 个来源可选） |
+| Web 搜索 | `web_search.enabled` | 是否挂载 `web_search` 工具；Provider、超时与 keyless 策略在全量配置浏览器中按当前 omp 版本调整 |
 | 高级 | 整份 YAML | 直接编辑配置文件（保存前校验可解析且根节点为映射），兜底 hooks / tui / statusLine / 各工具开关等未入表单的键 |
 
 写回策略（`omp_config.rs`）：读整份 YAML → 只改表单覆盖的键 → 全量写回，**其余键原样保留**；表单留空的字段会从配置中移除该键。因为是重序列化，注释与原有排版可能丢失，需保注释时用 YAML 编辑器维护。
@@ -150,6 +150,8 @@ src-tauri/src/
 
 ### OMP 安装与更新检查
 
+当前建议 omp 版本为 **19.4.1**（后台载体 `omp-recommended.json`，前端兜底与 Rust 远程主机探测共用同一版本基线）。
+
 桌面端在启动时体检本机 omp（`where`/`which` 定位 + `omp --version` 解析版本号 + 按安装路径推断渠道），结果统一由**左下角更新卡片**管理（不出右上角通知、设置页不再展示版本明细）：
 
 | 检查结果 | 处理方式 |
@@ -168,13 +170,19 @@ pnpm version:sync       # 以 Cargo.toml 为来源，同步 package.json / tauri
 pnpm test:typecheck     # 强制类型检查应用、Vitest 配置与工程门禁测试
 pnpm test               # Vitest 前端测试 + Node 工程脚本测试
 pnpm test:rust          # Rust 单元/集成测试（发布门禁需显式执行）
-pnpm check              # 版本检查 + 前端构建 + 完整类型检查 + 全部前端/脚本测试 + bundle 预算
+pnpm build:web          # 桌面与移动网页同一次构建，共享 BUILD_ID
+pnpm test:browser       # Playwright + Edge：桌面/移动 smoke 与弹层真实点击
+pnpm check              # 版本检查 + 桌面/移动网页双端构建 + 完整类型检查 + 前端/脚本测试 + Rust 测试 + bundle 预算
 pnpm tauri:build          # 发布构建：仅生成 NSIS，自带前端构建（保证版本号烤进产物）
 ```
 
 `tsconfig.test.json` 严格检查 `vitest.config.ts` 与工程门禁契约测试 `tests/engineering-gates.test.ts`；既有业务测试大量使用有意精简的 mock/fixture，仍由 `pnpm test:frontend` 做全量运行时验证，不通过 `any` 或 `@ts-nocheck` 掩盖其类型边界。这样新增门禁本身始终受 TypeScript 约束，同时不让历史测试夹具决定日常门禁能否落地。
 
-`pnpm check` 有意不直接合并 `cargo test`：冷编译耗时显著，适合日常前端门禁；发布流水线不再重复预检（开发收尾时已通过全量门禁），直接进入构建安装器。运行时契约以 `package.json` 为准：Node `^22.12.0 || ^24.0.0 || >=26.0.0`，包管理器 `pnpm@12.5.1`。
+`pnpm check` 包含 `pnpm test:rust`（`cargo test --manifest-path src-tauri/Cargo.toml`），发布前必须通过。
+只想快速检查前端时，可分别执行 `pnpm test:typecheck`、`pnpm test:frontend` 与 `pnpm test:scripts`。
+`pnpm build:web` 是发布与安装器构建的唯一网页入口；Tauri 的 `beforeBuildCommand` 已指向它。
+`pnpm build` 与 `pnpm build:mobile` 保留给单端调试，不要用两次独立构建的结果发布。
+运行时契约以 `package.json` 为准：Node `^22.12.0 || ^24.0.0 || >=26.0.0`，包管理器 `pnpm@12.5.1`。
 
 发布时推荐显式传入刚生成的安装器：
 
@@ -182,7 +190,7 @@ pnpm tauri:build          # 发布构建：仅生成 NSIS，自带前端构建�
 node scripts/publish-gitee-release.mjs "<version>" "<notes-file>" "<path-to-installer>"
 ```
 
-旧调用可省略安装器路径，但目录中必须只有一个文件名精确包含目标版本的发布产物（`*-setup.exe` 或 `*.deb`，按扩展名识别渠道）；脚本不再按 mtime 猜测。联网前还会校验 `dist/version.json` 的 `semver`、`buildId`、`buildTime`，并要求安装器生成时间不早于该构建元数据。
+旧调用可省略安装器路径，但目录中必须只有一个文件名精确包含目标版本的发布产物（`*-setup.exe` 或 `*.deb`，按扩展名识别渠道）；脚本不再按 mtime 猜测。联网前还会校验 `dist/version.json` 的 `semver`、`buildId`、`buildTime`，要求安装器生成时间不早于该构建元数据，并校验 `dist-mobile` 与桌面产物同源；缺少网页产物默认拒绝发布。
 
 ```bash
 pnpm dev                # 浏览器开发预览（mock 层：模拟 RPC/PTY/能力清单）
@@ -288,7 +296,7 @@ pnpm tauri:dev
 
 ## 开发约定摘要
 
-- MyUI 门禁 `pnpm check` 必须全绿；入口 gzip 预算见 `scripts/check-bundle.mjs`（当前 110KB，历次放宽原因均注释在脚本内）。
+- `pnpm check` 必须全绿；入口 gzip 预算见 `scripts/check-bundle.mjs`（当前 **432,000 B**），ECharts gzip 合计预算 **232,000 B**，历次放宽原因均注释在脚本内。媒体样式走 `myui/media/styles` 局部引入，不加入主入口预算。
 - 重依赖（xterm/markdown-it/highlight.js/ECharts）按路由懒加载守预算；设置页四个能力面板随 `/settings` 路由 chunk 拆分。
 - i18n 文案中 `@` 必须写成 `{'@'}` 字面量（vue-i18n 链接语法冲突）；toast 用位置参数签名 `toast(message, { type })`。
 - 组件 defineOptions name 与路由 name 一致（keepAlive）；文件 kebab-case；禁用 `as any`。

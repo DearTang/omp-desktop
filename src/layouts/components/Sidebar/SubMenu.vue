@@ -67,7 +67,7 @@ function handleClick(item: Menu.MenuOptions) {
   background: var(--accent-subtle);
   color: var(--accent);
   position: relative;
-  box-shadow: inset 0 0 20px oklch(0.72 0.15 180 / 0.06);
+  box-shadow: inset 0 0 20px color-mix(in srgb, var(--accent) 6%, transparent);
 
   &::before {
     content: '';
@@ -78,7 +78,7 @@ function handleClick(item: Menu.MenuOptions) {
     width: 3px;
     background: var(--accent);
     border-radius: 0 $radius-sm $radius-sm 0;
-    box-shadow: 0 0 8px oklch(0.72 0.15 180 / 0.5);
+    box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 50%, transparent);
   }
 }
 

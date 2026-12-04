@@ -269,7 +269,7 @@ onBeforeUnmount(() => {
 .sidebar-overlay {
   position: absolute;
   inset: 0 auto 0 0;
-  box-shadow: 18px 0 42px rgb(0 0 0 / 28%);
+  box-shadow: var(--shadow-lg);
 }
 
 .workbench-sidebar-scrim {
@@ -277,7 +277,7 @@ onBeforeUnmount(() => {
   inset: 0;
   z-index: 15;
   border: 0;
-  background: rgb(0 0 0 / 38%);
+  background: var(--scrim);
   cursor: default;
 }
 
@@ -304,14 +304,19 @@ onBeforeUnmount(() => {
   color: var(--accent);
 }
 
-/* 窄视口：28px 在手机上点不准，抬到 32px（与顶排按钮同档）。
-   同时把 left 收 1px，避免放大后压住项目选择器左缘。 */
+/* 窄视口：触控目标抬到 44px；项目栏已按同一宽度留位。 */
 @media (max-width: 820px) {
   .sidebar-toggle {
-    width: 32px;
-    height: 32px;
-    top: 6px;
+    width: 44px;
+    height: 44px;
+    top: 4px;
     left: 4px;
+  }
+
+  /* 抽屉放宽，顶排 7 枚 44px 工具键才能排下；更窄窗口允许自然换行。 */
+  .workbench-sidebar.sidebar-overlay {
+    width: min(320px, calc(100vw - 24px)) !important;
+    max-width: calc(100vw - 24px);
   }
 }
 

@@ -1173,8 +1173,8 @@ export interface OmpConfigSnapshot {
   marketplaceAutoUpdate: string
   startupQuiet: boolean | null
   startupShowSplash: boolean | null
-  webSearchOrder: string[]
-  webSearchExclude: string[]
+  /** `web_search.enabled`：是否挂载 web_search 工具；null = 未显式设置（omp 默认 true） */
+  webSearchEnabled: boolean | null
   /** `enabledModels` 白名单（空 = 未设置，全部模型可用）；只约束会话侧的模型选择器 */
   enabledModels: string[]
   /**
@@ -1253,8 +1253,8 @@ export interface OmpConfigPatch {
   marketplaceAutoUpdate?: string
   startupQuiet?: boolean
   startupShowSplash?: boolean
-  webSearchOrder?: string[]
-  webSearchExclude?: string[]
+  /** `web_search.enabled`：省略 = 不修改 */
+  webSearchEnabled?: boolean
   enabledModels?: string[]
   /**
    * `task.maxConcurrency`：省略 = 不修改；null = 删除该键
@@ -1393,6 +1393,26 @@ export interface AppPerfSnapshot {
   top: AppPerfProcess[]
   /** 各会话占用（按工作集降序）：按会话根进程的子树聚合 */
   sessions: AppPerfSession[]
+}
+
+export interface OmpDaemonUnitsSnapshot {
+  available: boolean
+  daemonPid: number | null
+  units: AppPerfDaemonUnit[]
+}
+
+export interface AppPerfDaemonUnit {
+  id: string
+  kind: string
+  label: string
+  state: string
+  scopeKind: 'project' | 'session' | 'global' | string
+  scopeName: string
+  pids: number[]
+  leases: number
+  idleMs: number | null
+  idleAt: number | null
+  idleOverdue: boolean
 }
 
 /** 进程性质：界面 / 引擎 / MCP 服务 / 用户项目的工具链 */
@@ -2324,6 +2344,8 @@ export interface EvolutionCandidateSample {
   err: string
   ts: number
   cwd: string
+  ompVersion?: string
+  appBuild?: string
 }
 
 export interface EvolutionScanResult {
@@ -2331,6 +2353,10 @@ export interface EvolutionScanResult {
   scannedFiles: number
   skippedFiles: number
   totalRecords: number
+  /** 本次扫描识别到的 omp 版本；无法确定时为空 */
+  currentOmpVersion: string
+  /** 版本是否已确定；false 时未知版本样本仍会参与聚合 */
+  versionFilterComplete: boolean
 }
 
 export interface EvolutionCandidate {
@@ -2341,6 +2367,8 @@ export interface EvolutionCandidate {
   firstSeen: number
   lastSeen: number
   samples: EvolutionCandidateSample[]
+  /** 样本中包含无法识别 omp 版本的记录 */
+  unknownVersionIncluded?: boolean
 }
 
 export interface EvolutionSuggestion {
@@ -2364,6 +2392,24 @@ export interface EvolutionSuggestion {
   lineNo: number
   /** 证据快照：这条规则从哪几次失败提炼而来 */
   evidence: EvolutionCandidateSample[]
+  /** 规则写入时的应用构建；历史条目可能为空 */
+  appliedAppBuild?: string
+  /** 规则写入时的 omp 版本；历史条目可能为空 */
+  appliedOmpVersion?: string
+  /** 同指纹、同 omp 版本的应用前后统计；只描述相关性，不证明因果 */
+  impact?: EvolutionRuleImpact
+}
+
+/** 规则生效前后各最多 7 天的失败统计 */
+export interface EvolutionRuleImpact {
+  beforeCount: number
+  afterCount: number
+  beforePerDay: number
+  afterPerDay: number
+  /** 日均下降比例；基线为 0 或观察期不足时为 null */
+  changePercent: number | null
+  beforeDays: number
+  afterDays: number
 }
 
 /** 自动写入的当日运行状态（引擎据此决定开机要不要跑） */

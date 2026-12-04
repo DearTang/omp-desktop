@@ -26,7 +26,7 @@ import { LABEL_COLORS, isLabelColor, labelColorVar, type LabelColor } from '@/se
 const { t } = useLocale()
 
 const props = defineProps<{
-  /** 当前标注色（二级菜单里勾选它；「清除标注」的可用性也由它决定） */
+  /** 当前标注色（二级菜单里勾选它，并据此显示「取消颜色标注」） */
   current: LabelColor | undefined
   /** 一级项文案（主菜单透传，避免这里再取一次 i18n 键） */
   label: string
@@ -51,17 +51,20 @@ function swatchStyle(command: MyDropdownItem['command']): Record<string, string>
 }
 
 /**
- * 8 个色项，无「清除标注」行：清除入口在主菜单（有标注时才出现），
- * 两份都放会让人在同一处看到两个能清的地方。
+ * 8 个色项；有当前标注时末尾追加「取消颜色标注」，清除入口与选色在同一处。
  * 每行带 aria-label 与 title：色点是唯一视觉线索，不靠颜色单独传达信息。
  */
-const colorItems = computed<MyDropdownItem[]>(() =>
-  LABEL_COLORS.map((color) => ({
+const colorItems = computed<MyDropdownItem[]>(() => {
+  const items: MyDropdownItem[] = LABEL_COLORS.map((color) => ({
     command: { kind: 'label', color } as const,
     label: t(`omp.labelColor${color[0].toUpperCase()}${color.slice(1)}`),
     selected: color === props.current,
-  })),
-)
+  }))
+  if (props.current) {
+    items.push({ command: 'clearLabel', label: t('omp.labelClear'), divided: true })
+  }
+  return items
+})
 </script>
 
 <template>
@@ -84,15 +87,16 @@ const colorItems = computed<MyDropdownItem[]>(() =>
       <span class="wb-label-submenu-label">{{ label }}</span>
       <MyIcon name="ChevronRight" class="wb-label-submenu-caret" />
     </button>
-    <!-- 二级行：色点 + 色名。色点负责扫视归类，色名负责确认（只凭颜色
-         区分不了相邻的琥珀/橙、青碧/绿），勾选由 MyDropdown 按 selected 追加。
+    <!-- 二级行：色点 + 色名；清除行没有色载荷，隐藏色点只留文字。
+         色点负责扫视归类，色名负责确认（只凭颜色区分不了相邻的琥珀/橙、青碧/绿），
+         勾选由 MyDropdown 按 selected 追加。
          label-swatch 挂在 my-dropdown__item-body 上：popper 的类名由 myui
          写死（popper-class: "my-dropdown"），应用侧加不了类，而
          element-theme.scss 的窄化规则需要一个钩子——这个 span 是
          应用渲染进 popper 的真实节点，选择器够得到。 -->
     <template #item="{ item }">
       <span class="my-dropdown__item-body label-swatch">
-        <span class="label-swatch-dot" :style="swatchStyle(item.command)" aria-hidden="true" />
+        <span v-if="swatchStyle(item.command)" class="label-swatch-dot" :style="swatchStyle(item.command)" aria-hidden="true" />
         <span class="label-swatch-name">{{ item.label }}</span>
       </span>
     </template>

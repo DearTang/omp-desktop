@@ -39,6 +39,13 @@ $font-sans / $font-mono
 --font-sans / --font-mono                                    // 字体
 ```
 
+## 应用与 MyUI token 权威边界
+
+- **应用侧 `styles/tokens.scss` 是业务语义与外观覆盖的权威源**：应用的色相、明暗主题、玻璃与实心度等由它定义和覆盖，业务页面只消费令牌。
+- **MyUI 是库组件基础 token 的权威源**：库组件自身的基础 token 由 MyUI 提供，应用不复制或另建一套库组件变量。
+- **`styles/_variables.scss` 负责消费字号变量**：`$fs-*` 通过 `var(--fs-*, calc(... * var(--fs-scale, 1)))` 消费字号，不写死 px；应用与 MyUI、Element Plus 共享同一套 `--fs-*` 字号源。
+- **当前不引入 theme-v2**。未来若切换，必须明确 `--accent-hue`（应用业务外观）与 `--myui-accent-hue`（MyUI 库组件）的同步职责，并说明 `solidity` / `--ui-solidity` 的应用覆盖与 MyUI 基础值之间的优先级，避免双重权威。
+
 ## 使用规则
 
 ### 1. 禁止硬编码

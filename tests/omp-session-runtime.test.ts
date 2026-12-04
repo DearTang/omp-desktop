@@ -23,6 +23,8 @@ const commands = vi.hoisted(() => ({
 
 vi.mock('@/api/omp/bridge', () => ({
   canInvokeCommands: () => true,
+  getTauriWindowLabel: () => 'main',
+  isTauriRuntime: () => false,
   listenChannel: vi.fn(async (channel: string, handler: (payload: unknown) => void) => {
     bridge.handlers[channel] = handler
     return bridge.off
@@ -133,6 +135,35 @@ describe('OmpSession runtime 生命周期', () => {
 
     await expect(request).rejects.toThrow('omp 进程已退出')
     expect(runtime.pending.size).toBe(0)
+  })
+
+  // 回归：重开远端会话时旧会话的远端租约还没释放，新会话取锁会撞上
+  // 「另一台 ompDesktop 正在使用」——持有者就是刚关掉的自己。
+  // dispose() 只发起停止、不等完成，重开路径必须等停止命令返回。
+  it('stopAndWait 等停止命令返回后才算停完', async () => {
+    const session = new OmpSession('stop-and-wait')
+    await session.start({ cwd: 'C:/work' })
+
+    let releaseStop = (): void => {}
+    const stopped = new Promise<void>((resolve) => {
+      releaseStop = resolve
+    })
+    commands.stopAgent.mockImplementationOnce(async () => {
+      await stopped
+    })
+
+    let done = false
+    const pending = session.stopAndWait().then(() => {
+      done = true
+    })
+    await Promise.resolve()
+    expect(done).toBe(false)
+    expect(commands.stopAgent).toHaveBeenCalledWith('stop-and-wait')
+
+    releaseStop()
+    await pending
+    expect(done).toBe(true)
+    expect(session.isDisposed).toBe(true)
   })
 })
 

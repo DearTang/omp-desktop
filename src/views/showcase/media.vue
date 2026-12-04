@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, shallowRef, useTemplateRef } from 'vue'
-import { ElMessage, type UploadFile, type UploadFiles } from 'element-plus'
-import 'element-plus/es/components/message/style/css'
+import { toast, type UploadFile, type UploadFiles } from 'myui'
+import 'myui/media/styles'
 import ShowcasePage from '@/showcase/components/ShowcasePage.vue'
 import DemoBlock from '@/showcase/components/DemoBlock.vue'
 import { MyImage, MyImagePreview, MyVideoPreview, MyFilePreview } from 'myui/media'
@@ -43,7 +43,7 @@ function openGallery(index: number): void {
 function onLocalFileChange(file: UploadFile): void {
   const raw = file.raw
   if (!raw?.type.startsWith('image/')) {
-    ElMessage.warning('请选择图片文件')
+    toast('请选择图片文件', { type: 'warning' })
     localFileList.value = []
     localFile.value = null
     return

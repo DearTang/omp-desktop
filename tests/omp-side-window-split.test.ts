@@ -110,6 +110,7 @@ describe('TaskSidePanel 不再自带宽度', () => {
 
 describe('宿主的 grid 与拖拽', () => {
   const WORKBENCH = read('src/views/workbench/index.vue')
+  const PANELS = read('src/views/workbench/components/use-workbench-panels.ts')
 
   it('session-main 用 grid：分隔条要占一列，flex 下算不准', () => {
     const block = WORKBENCH.match(/\.session-main\s*\{([^}]*)\}/)?.[1] ?? ''
@@ -118,9 +119,9 @@ describe('宿主的 grid 与拖拽', () => {
 
   it('列宽按副窗口占比生成，副窗口关闭时退化为单列', () => {
     // 主列必须带互补份数：fr 是份额比，写死 1fr 会得到 1:N 而不是 (100-N):N
-    expect(WORKBENCH).toMatch(/minmax\(0, \$\{100 - settings\.sideWindowSplit\}fr\) 5px minmax\(320px, \$\{settings\.sideWindowSplit\}fr\)/)
+    expect(PANELS).toMatch(/minmax\(0, \$\{100 - settings\.sideWindowSplit\}fr\) 5px minmax\(320px, \$\{settings\.sideWindowSplit\}fr\)/)
     // 关闭时只有一列，消息流铺满
-    expect(WORKBENCH).toMatch(/:\s*'minmax\(0, 1fr\)'/)
+    expect(PANELS).toMatch(/:\s*'minmax\(0, 1fr\)'/)
   })
 
   it('主副两侧份数之和恒为 100（fr 份额比，不是百分比）', () => {
@@ -132,7 +133,7 @@ describe('宿主的 grid 与拖拽', () => {
       expect(main).toBeGreaterThan(0)
     }
     // 源码里不能出现写死的主列 1fr
-    expect(WORKBENCH).not.toMatch(/`minmax\(0, 1fr\) 5px minmax\(320px, \$\{settings\.sideWindowSplit\}fr\)`/)
+    expect(PANELS).not.toMatch(/`minmax\(0, 1fr\) 5px minmax\(320px, \$\{settings\.sideWindowSplit\}fr\)`/)
   })
 
   it('分隔条只��副窗口开着时渲染（副窗口关闭时没有可调对象）', () => {
@@ -149,23 +150,23 @@ describe('宿主的 grid 与拖拽', () => {
   })
 
   it('拖拽写的是同一个 store 字段，与设置页滑杆同源', () => {
-    expect(WORKBENCH).toMatch(/settings\.sideWindowSplit = clampSplit\(sideRatio\)/)
+    expect(PANELS).toMatch(/settings\.sideWindowSplit = clampSplit\(sideRatio\)/)
     // 键盘调整写同一个字段
-    expect(WORKBENCH).toMatch(/settings\.sideWindowSplit = clampSplit\(next\)/)
+    expect(PANELS).toMatch(/settings\.sideWindowSplit = clampSplit\(next\)/)
     // 双击复位回默认
     expect(WORKBENCH).toMatch(/@dblclick="settings\.sideWindowSplit = SIDE_WINDOW_SPLIT_DEFAULT"/)
   })
 
   it('拖拽做边界收敛（store 里的旧值不能把布局带出界）', () => {
-    const block = WORKBENCH.match(/function clampSplit[\s\S]{0,240}?\n\}/)?.[0] ?? ''
+    const block = PANELS.match(/function clampSplit[\s\S]{0,240}?\r?\n\s*\}/)?.[0] ?? ''
     expect(block).toContain('SIDE_WINDOW_SPLIT_MAX')
     expect(block).toContain('SIDE_WINDOW_SPLIT_MIN')
   })
 
   it('拖拽监听在卸载时解绑（副窗口开着时切走会话，留着的监听会改一个已经不存在的容器）', () => {
-    expect(WORKBENCH).toMatch(/stopSideResize\?\.\(\)/)
+    expect(PANELS).toMatch(/stopSideResize\?\.\(\)/)
     // blur 兜底：指针在窗口外松开时 mouseup 会丢
-    expect(WORKBENCH).toMatch(/window\.addEventListener\('blur', onUp, \{ once: true \}\)/)
+    expect(PANELS).toMatch(/window\.addEventListener\('blur', onUp, \{ once: true \}\)/)
   })
 })
 
@@ -197,16 +198,18 @@ describe('设置页滑杆', () => {
  */
 describe('审计回归', () => {
   const WORKBENCH = read('src/views/workbench/index.vue')
+  const PANELS = read('src/views/workbench/components/use-workbench-panels.ts')
+  const FILES = read('src/views/workbench/components/use-workbench-files.ts')
 
   it('CRITICAL：grid 份额比必须互补（1fr:30fr 会让副窗口占 97%）', () => {
-    const block = WORKBENCH.match(/function gridColumns[\s\S]{0,400}?\n\}/)?.[0] ?? ''
+    const block = PANELS.match(/function gridColumns[\s\S]{0,400}?\r?\n\s*\}/)?.[0] ?? ''
     expect(block).toContain('100 - settings.sideWindowSplit')
     // 主列不许再写死 1fr
     expect(block).not.toMatch(/`minmax\(0, 1fr\) 5px/)
   })
 
   it('HOME/END 对齐 ARIA slider 惯例：Home=最小、End=最大', () => {
-    const block = WORKBENCH.match(/function onSideResizerKeydown[\s\S]{0,700}?\n\}/)?.[0] ?? ''
+    const block = PANELS.match(/function onSideResizerKeydown[\s\S]{0,700}?\r?\n\s*\}/)?.[0] ?? ''
     const home = block.match(/'Home'\)\s*next\s*=\s*(\w+)/)?.[1]
     const end = block.match(/'End'\)\s*next\s*=\s*(\w+)/)?.[1]
     expect(home).toBe('SIDE_WINDOW_SPLIT_MIN')
@@ -214,13 +217,13 @@ describe('审计回归', () => {
   })
 
   it('拖拽结束要摘掉 blur 监听（否则下次无关失焦会回滚 body 光标）', () => {
-    const block = WORKBENCH.match(/function startSideResize[\s\S]{0,2000}?\n\}/)?.[0] ?? ''
+    const block = PANELS.match(/function startSideResize[\s\S]{0,2000}?window\.removeEventListener\('blur', onUp\)/)?.[0] ?? ''
     expect(block).toMatch(/window\.removeEventListener\('blur', onUp\)/)
   })
 
   it('离开 Git tab 时清掉 preselect（否则工具栏入口会重放上次定位）', () => {
     // 语义从「关弹窗」迁到「离开 git tab」：sideTab 从 git 切走即清
-    expect(WORKBENCH).toMatch(/watch\(\s*\(\) => sessionUi\.value\.sideTab,\s*\n\s*\(tab, prev\) => \{\s*\n\s*if \(prev === 'git' && tab !== 'git'\) gitPreselectPath\.value = ''/)
+    expect(FILES).toMatch(/watch\(\s*\(\) => sessionUi\.value\.sideTab,\s*\n\s*\(tab, prev\) => \{\s*\n\s*if \(prev === 'git' && tab !== 'git'\) gitPreselectPath\.value = ''/)
   })
 
   it('TaskHudPanel 的 history-busy 绑定在位（丢了会让面板在历史重载时闪退）', () => {
@@ -370,8 +373,12 @@ describe('审计回归 · 第二轮（high/medium 遗留）', () => {
   })
 
   it('TranscriptRawOutput 的展开按钮与实际渲染的正文对齐（不给死按钮）', () => {
-    const block = RAW.match(/const canShowBody = computed\([\s\S]{0,400}?\n\)/)?.[0] ?? ''
-    expect(block).toMatch(/!isLong\.value \|\| saveFailed\.value/)
+    // 正文渲染与展开按钮交给 MyRawOutput：折叠态不渲染 <pre>，展开按钮恒在
+    // （aria-expanded 跟随折叠态）——两者由同一个状态驱动，不会出现「有按钮
+    // 却没正文可展开」的死按钮。
+    expect(RAW).toMatch(/<MyRawOutput/)
+    expect(RAW).not.toMatch(/const canShowBody/)
+    expect(RAW).not.toMatch(/collapsedByDefault/)
   })
 
   it('MessageMarkdown 不再有失效的 collapsedByDefault（模板三处门控都要求 isLong）', () => {
@@ -386,9 +393,10 @@ describe('审计回归 · 第二轮（high/medium 遗留）', () => {
   })
 
   it('会话关闭时回收完成通知记账（否则 Map 随会话数无限增长）', () => {
-    const WORKBENCH = read('src/views/workbench/index.vue')
-    expect(WORKBENCH).toMatch(/notifiedBackgroundAgents\.delete\(task\.tabId\)/)
-    expect(WORKBENCH).toMatch(/backgroundRunningSnapshot\.delete\(task\.tabId\)/)
+    // 记账随面板 composable 拆走了：回收在 use-workbench-panels.ts
+    const PANELS = read('src/views/workbench/components/use-workbench-panels.ts')
+    expect(PANELS).toMatch(/notifiedBackgroundAgents\.delete\(tabId\)/)
+    expect(PANELS).toMatch(/backgroundRunningSnapshot\.delete\(tabId\)/)
   })
 })
 
@@ -452,8 +460,9 @@ describe('审计回归 · 第三轮', () => {
 
   it('审批档位来自对话模式映射，不再有全局/项目两套设置值', () => {
     // 只求值一次，同一个值进 start 选项
-    expect(WORKBENCH).toMatch(/const spawnApprovalMode = CHAT_MODE_APPROVAL_TIER\[normalizeChatMode\(session\.chatMode/)
-    expect(WORKBENCH).toMatch(/approvalMode: spawnApprovalMode/)
+    const sessions = read('src/views/workbench/components/use-workbench-sessions.ts')
+    expect(sessions).toMatch(/const spawnApprovalMode = CHAT_MODE_APPROVAL_TIER\[normalizeChatMode\(session\.chatMode/)
+    expect(sessions).toMatch(/approvalMode:\s*options\.remoteHostId\s*\?\s*undefined\s*:\s*spawnApprovalMode/)
     // 顶部 chip 已下线：档位只在输入栏的模式下拉改，会话模式下拉是唯一改动入口，
     // 因此 TranscriptPane 的脚本里不该再读 CHAT_MODE_APPROVAL_TIER（宿主的 runtime
     // 值也早已移除）。只查 script 段：模板注释里说明变更缘由是正常的。

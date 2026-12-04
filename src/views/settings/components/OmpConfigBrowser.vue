@@ -26,6 +26,7 @@ import { listOmpConfigEntries, saveOmpConfigEntries } from '@/api/omp/commands'
 import { canInvokeCommands, isTauriRuntime } from '@/api/omp/bridge'
 import type { OmpConfigEntry, OmpConfigEntryPatch } from '@/api/omp/types'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
+import { isCapabilityConfigEntry, matchesConfigSearch } from '@/services/omp/config-capabilities'
 
 defineOptions({ name: 'OmpConfigBrowser' })
 
@@ -44,6 +45,7 @@ const draft = ref<Record<string, string>>({})
 const keyword = ref('')
 const groupFilter = ref('')
 const onlyChanged = ref(false)
+const capabilityOnly = ref(false)
 /** 折叠面板的展开项（搜索时由匹配结果接管） */
 const expanded = ref<string[]>([])
 
@@ -111,8 +113,8 @@ const filtered = computed(() => {
   return entries.value.filter((entry) => {
     if (groupFilter.value && entry.tab !== groupFilter.value) return false
     if (onlyChanged.value && !isChanged(entry)) return false
-    if (!text) return true
-    return entry.key.toLowerCase().includes(text) || entry.value.toLowerCase().includes(text)
+    if (capabilityOnly.value && !isCapabilityConfigEntry(entry)) return false
+    return matchesConfigSearch(entry, text)
   })
 })
 
@@ -126,8 +128,10 @@ const groups = computed(() => {
   return [...map.entries()].map(([tab, items]) => ({ tab, label: tabLabel(tab), items }))
 })
 
-/** 搜索时自动展开命中的分组，否则用用户手动展开的项 */
-const activeCollapse = computed(() => (keyword.value.trim() ? groups.value.map((group) => group.tab) : expanded.value))
+/** 搜索或能力过滤时自动展开命中分组，否则沿用用户手动展开项 */
+const activeCollapse = computed(() =>
+  keyword.value.trim() || capabilityOnly.value ? groups.value.map((group) => group.tab) : expanded.value,
+)
 
 /** 折叠面板行：name 驱动展开态，group 随行携带供 #title/#item 插槽取数 */
 type CollapseRow = MyCollapseItem & { group: (typeof groups.value)[number] }
@@ -225,6 +229,7 @@ defineExpose({ reload: load })
         :filterable="false"
       />
       <MyCheckbox v-model="onlyChanged" size="small">{{ t('omp.configOnlyChanged') }}</MyCheckbox>
+      <MyCheckbox v-model="capabilityOnly" size="small">{{ t('omp.configCapabilityOnly') }}</MyCheckbox>
       <div class="toolbar-spacer" />
       <MyTag v-if="dirtyCount" size="small" type="warning" effect="plain">
         {{ t('omp.configEntriesDirty', { n: dirtyCount }) }}

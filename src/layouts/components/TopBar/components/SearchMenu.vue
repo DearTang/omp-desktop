@@ -2,7 +2,7 @@
 import { ref, computed, nextTick, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/modules/auth'
-import { MyIcon, MyIconButton } from '@/components/MyUI'
+import { MyDialog, MyIcon, MyIconButton } from '@/components/MyUI'
 import { useLocale } from '@/composables/useLocale'
 import { getMenuI18nKey } from '@/languages/menu'
 
@@ -73,7 +73,17 @@ function onInputKeydown(e: KeyboardEvent) {
 <template>
   <MyIconButton name="Search" :label="t('nav.searchMenu')" @click="openSearch" />
 
-  <el-dialog v-model="visible" width="min(480px, calc(100vw - 24px))" :show-close="false" append-to-body class="search-dialog">
+  <MyDialog
+    v-model="visible"
+    width="min(480px, calc(100vw - 24px))"
+    hide-header
+    hide-footer
+    :show-close="false"
+    :close-on-press-escape="true"
+    :close-on-click-modal="true"
+    body-class="search-dialog-body"
+    appendToBody
+  >
     <div class="search-input-wrap">
       <MyIcon name="Search" class="search-icon" decorative />
       <input
@@ -108,17 +118,12 @@ function onInputKeydown(e: KeyboardEvent) {
         <span class="result-path num">{{ item.path }}</span>
       </button>
     </div>
-  </el-dialog>
+  </MyDialog>
 </template>
 
 <style scoped lang="scss">
-:deep(.search-dialog) {
-  .el-dialog__header {
-    display: none;
-  }
-  .el-dialog__body {
-    padding: 0;
-  }
+:global(.my-dialog__body.search-dialog-body) {
+  padding: 0;
 }
 
 .search-input-wrap {

@@ -105,7 +105,6 @@ export const OMP_WIRE_APIS = [
   'bedrock-converse-stream',
   'openai-codex-responses',
   'google-vertex',
-  'google-gemini-cli',
 ] as const
 
 /**
@@ -263,13 +262,12 @@ export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
      */
     fastModeFeatureEnabled: false,
     /**
-     * 启动时询问打开哪个会话（全局，默认开启）。
+     * 有异常会话时询问恢复（全局，默认开启）。
      *
-     * 开启时每次冷启动弹「打开哪个会话？」：异常会话（上次未正常结束）置顶并
-     * 默认全选，普通最近会话按最后活跃时间补 5 个；异常会话打开后各发一条
-     * 「继续」接着跑，普通会话只打开、不发消息。
+     * 开启时仅在检测到上次未正常结束的会话后弹恢复清单，默认全选；打开后各发
+     * 一条「继续」接着跑。普通启动直接进欢迎态，不再列出最近会话。
      *
-     * 关闭后启动直接进欢迎态，弹窗完全不出现。
+     * 关闭后弹窗完全不出现。
      */
     startupSessionPickerEnabled: true,
     /** 极速模式默认状态：新会话起步值；会话内切换只改单会话 */

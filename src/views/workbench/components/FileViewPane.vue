@@ -17,8 +17,9 @@
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, MyIcon, confirmDialog, toast } from '@/components/MyUI'
+import { MyButton, MyIcon, MyAlert, confirmDialog, toast } from '@/components/MyUI'
 import { readProjectFile, writeProjectFile } from '@/services/omp/file-tree'
+import { readRemoteFile, sameRemoteScope, writeRemoteFile, type RemoteFileScope } from '@/services/omp/remote-dev'
 import { ensureFileHighlight, highlightLanguageOf, highlightLines } from '@/services/omp/file-highlight'
 import { gitDiff, gitStatus } from '@/api/omp/commands'
 import type { GitChangeSection, GitDiffResult } from '@/api/omp/types'
@@ -38,6 +39,7 @@ import { formatFileSize } from '@/utils/format'
 const props = defineProps<{
   /** 当前会话的工作区（文件树的根） */
   cwd?: string
+  remoteScope?: RemoteFileScope
   /** 相对工作区的文件路径 */
   path: string
   /** 要定位的起始行（1 基）；0 = 不带行号，按普通预览打开 */
@@ -55,6 +57,7 @@ const bytes = ref(0)
 const truncated = ref(false)
 const isBinary = ref(false)
 const failed = ref(false)
+const loadError = ref('')
 const loading = ref(false)
 /** 原文是否合法 UTF-8：非 UTF-8 文本写回会损坏文件，编辑入口据此关闭 */
 const utf8Valid = ref(true)
@@ -64,7 +67,9 @@ const draft = ref('')
 /** 原文件的换行风格：textarea 会把 CRLF 归一成 LF，保存时必须还原，否则整文件变 LF */
 const lineEnding = ref<'\n' | '\r\n'>('\n')
 const saving = ref(false)
-
+const remoteRevision = ref('')
+const remoteBusy = ref(false)
+const saveError = ref('')
 let loadSeq = 0
 
 async function load(path: string): Promise<void> {
@@ -73,6 +78,38 @@ async function load(path: string): Promise<void> {
   const seq = ++loadSeq
   loading.value = true
   failed.value = false
+  loadError.value = ''
+  saveError.value = ''
+  remoteBusy.value = false
+  if (props.remoteScope) {
+    const scope = props.remoteScope
+    try {
+      const preview = await readRemoteFile(scope, path)
+      if (seq !== loadSeq || !sameRemoteScope(scope, props.remoteScope)) return
+      content.value = preview.content.replace(/\r\n/g, '\n')
+      draft.value = content.value
+      bytes.value = preview.bytes
+      truncated.value = preview.truncated
+      isBinary.value = preview.isBinary
+      utf8Valid.value = preview.utf8Valid
+      remoteRevision.value = preview.revision
+      lineEnding.value = preview.content.includes('\r\n') ? '\r\n' : '\n'
+    } catch (cause) {
+      if (seq !== loadSeq || !sameRemoteScope(scope, props.remoteScope)) return
+      failed.value = true
+      loadError.value = cause instanceof Error ? cause.message : String(cause)
+      content.value = ''
+      draft.value = ''
+      bytes.value = 0
+      truncated.value = false
+      isBinary.value = false
+      utf8Valid.value = true
+      remoteRevision.value = ''
+    } finally {
+      if (seq === loadSeq) loading.value = false
+    }
+    return
+  }
   const preview = await readProjectFile(cwd, path)
   if (seq !== loadSeq) return
   loading.value = false
@@ -125,7 +162,7 @@ let changeSeq = 0
 const isMarkdown = computed(() => /\.(?:md|markdown)$/i.test(props.path))
 const view = ref<'read' | 'source' | 'edit' | 'changes'>(isMarkdown.value ? 'read' : 'source')
 const canEdit = computed(
-  () => isMarkdown.value && !isBinary.value && !truncated.value && utf8Valid.value && !failed.value,
+  () => (isMarkdown.value || !!props.remoteScope) && !isBinary.value && !truncated.value && utf8Valid.value && !failed.value && !remoteBusy.value,
 )
 const dirty = computed(() => draft.value !== content.value)
 /** 上报草稿脏态：父级（workbench）在切文件 / 回树前据此确认，防静默丢改动 */
@@ -138,7 +175,7 @@ let diffSeq = 0
 /** 变更页实际展示的段（多段时按优先序试，第一个有内容的胜出） */
 const diffSection = ref<GitChangeSection>('unstaged')
 watch(
-  () => [props.cwd, props.path] as const,
+  () => [props.cwd, props.path, props.remoteScope?.hostId, props.remoteScope?.workspace] as const,
   ([cwd, path]) => {
     if (cwd && path) {
       void load(path)
@@ -171,7 +208,7 @@ async function loadChange(): Promise<void> {
   diffLoading.value = false
   diffSeq += 1
   repoRoot.value = ''
-  if (!cwd) {
+  if (!cwd || props.remoteScope) {
     changeLoading.value = false
     return
   }
@@ -362,8 +399,8 @@ const editBlockedHint = computed(() => {
  * 回写按原文件的换行风格还原（textarea 的 value 恒为 LF），并保持基线更新为
  * textarea 的 LF 形态——否则保存后下一次按键立刻又被判成「已修改」。
  *
- * shortcut: 不做外部改动冲突检测（打开期间文件被别处改写会直接覆盖）；
- * 需要多人/多进程同时改同一个 md 时再加 mtime 校验。
+ * shortcut: 本机 md 编辑不做外部冲突检测；远程文件使用内容哈希版本令牌，
+ * agent 或另一台机器改过同一文件时会拒绝覆盖。
  */
 async function save(): Promise<void> {
   if (!canEdit.value || !dirty.value || saving.value) return
@@ -375,6 +412,63 @@ async function save(): Promise<void> {
   // 迟到的成功不得把旧文件正文塞进新文件的读视图
   const targetPath = props.path
   saving.value = true
+  saveError.value = ''
+  if (props.remoteScope) {
+    const scope = props.remoteScope
+    remoteBusy.value = true
+    try {
+      await writeRemoteFile(scope, targetPath, payload, remoteRevision.value)
+      if (targetPath !== props.path || !sameRemoteScope(scope, props.remoteScope)) return
+      content.value = normalized
+      toast(t('omp.fileViewSaved'), { type: 'success' })
+      // 写入已成功；回读 revision 失败不能把「保存失败」误报给用户
+      try {
+        const preview = await readRemoteFile(scope, targetPath)
+        if (targetPath === props.path && sameRemoteScope(scope, props.remoteScope)) {
+          remoteRevision.value = preview.revision
+        }
+      } catch {
+        // 保留旧 revision，下次保存仍会走冲突确认
+      }
+    } catch (cause) {
+      const reason = cause instanceof Error ? cause.message : String(cause)
+      saveError.value = reason
+      if (!reason.includes('远端文件已被修改')) {
+        toast(reason, { type: 'error' })
+        return
+      }
+      const force = await confirmDialog({
+        title: t('omp.remoteDev.conflictTitle'),
+        message: reason,
+        confirmButtonText: t('omp.remoteDev.forceOverwrite'),
+        cancelButtonText: t('common.cancel'),
+        type: 'warning',
+      })
+      if (force && targetPath === props.path && sameRemoteScope(scope, props.remoteScope)) {
+        try {
+          await writeRemoteFile(scope, targetPath, payload, '')
+          if (targetPath !== props.path || !sameRemoteScope(scope, props.remoteScope)) return
+          content.value = normalized
+          saveError.value = ''
+          toast(t('omp.fileViewSaved'), { type: 'success' })
+          try {
+            const preview = await readRemoteFile(scope, targetPath)
+            if (targetPath === props.path && sameRemoteScope(scope, props.remoteScope)) {
+              remoteRevision.value = preview.revision
+            }
+          } catch {
+            // 文件已落盘；revision 读取失败只影响下一次冲突检测
+          }
+        } catch (overwriteError) {
+          toast(overwriteError instanceof Error ? overwriteError.message : String(overwriteError), { type: 'error' })
+        }
+      }
+    } finally {
+      remoteBusy.value = false
+      saving.value = false
+    }
+    return
+  }
   const result = await writeProjectFile(cwd, targetPath, payload)
   saving.value = false
   if (!result.ok) {
@@ -455,6 +549,7 @@ function rowAttrs(index: number) {
     role="dialog"
     :aria-label="t('omp.fileViewTitle', { path })"
     tabindex="-1"
+    v-local-select-all="view === 'read' ? '.file-view-read' : view === 'source' ? '.file-view-text' : undefined"
     @keydown="onRootKeydown"
   >
     <!-- 不挂 aria-modal：没有焦点陷阱却声称模态是虚假承诺，见上方键盘契约注释。
@@ -473,11 +568,12 @@ function rowAttrs(index: number) {
         <MyIcon name="ArrowLeft" />
       </button>
       <MyIcon name="Document" class="file-view-icon" />
-      <span class="file-view-path" :title="path">{{ path }}</span>
+      <span class="file-view-path" :title="path">{{ props.remoteScope ? `${props.remoteScope.hostId}:${path}` : path }}</span>
+      <span v-if="props.remoteScope" class="file-view-meta">{{ t('omp.remoteDev.sourceRemote') }}</span>
       <span class="file-view-meta">{{ metaText }}</span>
       <!-- 视图分段：md 给「阅读 / 编辑」，其余给「源码」；有未提交变更时追加「变更」 -->
       <div
-        v-if="isMarkdown || change || changeLoading"
+        v-if="isMarkdown || !!props.remoteScope || change || changeLoading"
         class="file-view-tabs"
         role="group"
         :aria-label="t('omp.fileViewViewToggle')"
@@ -490,14 +586,15 @@ function rowAttrs(index: number) {
             :aria-pressed="view === 'read'"
             @click="view = 'read'"
           >{{ t('omp.fileViewTabRead') }}</button>
-          <button
-            type="button"
-            class="file-view-tab"
-            :class="{ active: view === 'edit' }"
-            :aria-pressed="view === 'edit'"
-            @click="view = 'edit'"
-          >{{ t('omp.fileViewTabEdit') }}</button>
         </template>
+        <button
+          v-if="isMarkdown"
+          type="button"
+          class="file-view-tab"
+          :class="{ active: view === 'edit' }"
+          :aria-pressed="view === 'edit'"
+          @click="view = 'edit'"
+        >{{ t('omp.fileViewTabEdit') }}</button>
         <button
           v-else
           type="button"
@@ -545,14 +642,14 @@ function rowAttrs(index: number) {
          链接/代码块复用消息流同一套渲染，行为与聊天正文一致。 -->
     <div v-if="view === 'read'" class="file-view-read">
       <div v-if="isBinary" class="file-view-empty">{{ t('omp.fileViewBinary') }}</div>
-      <div v-else-if="failed" class="file-view-empty">{{ t('omp.fileViewFailed') }}</div>
+      <div v-else-if="failed" class="file-view-empty">{{ loadError || t('omp.fileViewFailed') }}</div>
       <div v-else-if="!loading && lines.length === 0" class="file-view-empty">{{ t('omp.fileViewEmpty') }}</div>
       <div v-else-if="loading && !content" class="file-view-empty">{{ t('common.loading') }}</div>
-      <MessageMarkdown v-else :text="content" :debounce-ms="0" :fold-long-text="false" />
+      <MessageMarkdown v-else :text="content" :debounce-ms="0" :fold-long-text="false" :remote-session="!!props.remoteScope" />
     </div>
     <template v-else-if="view === 'source'">
       <div v-if="isBinary" class="file-view-empty">{{ t('omp.fileViewBinary') }}</div>
-      <div v-else-if="failed" class="file-view-empty">{{ t('omp.fileViewFailed') }}</div>
+      <div v-else-if="failed" class="file-view-empty">{{ loadError || t('omp.fileViewFailed') }}</div>
       <div v-else-if="!loading && lines.length === 0" class="file-view-empty">{{ t('omp.fileViewEmpty') }}</div>
       <div v-else class="file-view-body">
         <div class="file-view-gutter" :style="{ width: gutterWidth }" aria-hidden="true">
@@ -604,6 +701,7 @@ function rowAttrs(index: number) {
       <GitDiffView v-else :loading="diffLoading && !diff" :diff="diff" :error="diffError" />
     </div>
 
+    <MyAlert v-if="saveError" tone="warning" compact>{{ saveError }}</MyAlert>
     <p v-if="truncated" class="file-view-note">{{ t('omp.fileViewTruncated') }}</p>
   </div>
 </template>

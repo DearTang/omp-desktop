@@ -14,6 +14,7 @@ import '@/styles/reset.scss'
 // 正文字体风格的配色基线：全局 + :where()，让选中的主题压得住它（见文件头注释）
 import '@/styles/prose-baseline.scss'
 import 'element-plus/theme-chalk/dark/css-vars.css'
+import { registerBrandIcons } from '@/icons/brand'
 import 'myui/styles'
 // myui 的 EP 覆盖层（主按钮深青绿实底 + 同色系 disabled，按钮与 --accent 刻意分档；
 // 必须在应用侧 @/styles/element-theme.scss 之前，后者仍负责其余 EP 微调）
@@ -60,15 +61,23 @@ if (windowLabel === 'float-ball' || windowLabel === 'float-panel' || windowLabel
 
 setupMyUII18n(I18n as unknown as Parameters<typeof setupMyUII18n>[0])
 setLocale(getStoredLocale())
+registerBrandIcons()
 
 // 日志尽早接管：此后任何 console.error / 脚本异常 / Promise 拒绝都会落盘
 installLogger()
 
 const app = createApp(App)
 
-// Vue 组件树内未捕获的异常统一落日志
-app.config.errorHandler = (err, _instance, info) => {
-  logError('vue', `组件异常：${info}`, err instanceof Error ? { message: err.message, stack: err.stack } : String(err))
+// Vue 组件树内的异常与警告统一落日志；组件名用于多窗口定位。
+app.config.errorHandler = (err, instance, info) => {
+  const type = (instance as { type?: { name?: string; __name?: string } } | null)?.type
+  const component = type?.name ?? type?.__name
+  logError('vue', `组件异常：${info}${component ? `（${component}）` : ''}`, err instanceof Error ? { message: err.message, stack: err.stack } : String(err))
+}
+app.config.warnHandler = (msg, instance, trace) => {
+  const type = (instance as { type?: { name?: string; __name?: string } } | null)?.type
+  const component = type?.name ?? type?.__name
+  logWarn('vue', `组件警告：${msg}${component ? `（${component}）` : ''}`, { trace })
 }
 
 // Pinia 必须先于 Router 安装：路由守卫首次导航时会读取 auth/keepAlive store。
@@ -109,6 +118,11 @@ if (!isAuxiliaryWindow) {
   void import('@/services/omp/remote-host')
     .then(({ startRemoteCmdHost }) => startRemoteCmdHost())
     .catch((error: unknown) => logWarn('remote', '远程命令代理启动失败', { message: String(error) }))
+  // 非当前会话的待提交队列补出队：切到别的会话后，旧会话的队列不能被冻结，
+  // 回合结束时要在后台自己继续执行（见 services/omp/queue-auto-drain）
+  void import('@/services/omp/queue-auto-drain')
+    .then(({ startQueueAutoDrain }) => startQueueAutoDrain())
+    .catch((error: unknown) => logWarn('queue', '后台队列补出队启动失败', { message: String(error) }))
   // 会话同步的自动循环：默认关，用户开开关后由设置面板重启它
   void import('@/services/omp/session-sync')
     .then(({ startSessionSyncLoop }) => startSessionSyncLoop())

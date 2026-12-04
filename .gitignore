@@ -70,6 +70,11 @@ pnpm-debug.log*
 # CDP 调试用的浏览器 profile（可达数百 MB，且文件名千奇百怪，别让它进 git status）
 /.zcode/
 
+# Playwright 本地运行产物（基线截图单独留在 tests/browser 下）
+/playwright-report/
+/test-results/
+/playwright/.cache/
+
 # 工具产物：代码索引库 / 外部参考解包 —— 体积大（数百 MB），绝不提交
 .codegraph/
 .tmp_ref/

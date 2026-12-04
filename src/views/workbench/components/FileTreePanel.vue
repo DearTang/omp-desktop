@@ -29,9 +29,10 @@
  */
 import { computed, ref, watch } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyDropdown, MyIcon, MyTree, promptDialog, toast } from '@/components/MyUI'
+import { MyAlert, MyDropdown, MyIcon, MyTree, promptDialog, toast } from '@/components/MyUI'
 import type { MyDropdownItem } from '@/components/MyUI'
 import { listProjectDir, type ProjectDirEntry } from '@/services/omp/file-tree'
+import { listRemoteDirs, remoteTreeEntry, type RemoteFileScope } from '@/services/omp/remote-dev'
 import { gitBranches, gitCreateBranch, gitSwitchBranch } from '@/api/omp/commands'
 import type { GitBranchEntry, GitChangeKind } from '@/api/omp/types'
 import {
@@ -44,6 +45,8 @@ import { useWorkspaceGitStatus } from './use-git-status'
 const props = defineProps<{
   /** 当前会话的工作区（文件树的根）；缺省时整棵树不渲染 */
   cwd?: string
+  /** 远程文件域；存在时目录与 Git 状态都从服务器读取 */
+  remoteScope?: RemoteFileScope
 }>()
 
 const emit = defineEmits<{
@@ -79,6 +82,8 @@ const treeRef = ref<{
 
 /** 每目录请求序号：同目录的慢响应不得覆盖它的更新响应 */
 const loadSeqs = new Map<string, number>()
+/** 文件域代数：切换 cwd/主机后，旧代数发起的在途响应一律作废。 */
+let scopeGeneration = 0
 
 /**
  * EP lazy 的加载回调：resolve 子节点，同时把它们写进前端这份树。
@@ -89,11 +94,25 @@ const loadSeqs = new Map<string, number>()
  * EP 传进来的是内部 Node 实例而不是原始 data（见 node.mjs 的 loadData）；
  * 根层那个 Node 的 data 是 `:data` 传进去的数组，path 取空串即项目根。
  */
-function load(
+async function listDir(dir: string): Promise<ProjectDirEntry[] | null> {
+  const cwd = props.cwd
+  const scope = props.remoteScope
+  if (!cwd) return null
+  if (!scope) return listProjectDir(cwd, dir)
+  try {
+    const target = dir ? `${cwd.replace(/\/+$/, '')}/${dir}` : cwd
+    const entries = await listRemoteDirs(scope.hostId, target)
+    return entries.map((entry) => remoteTreeEntry(entry, cwd))
+  } catch {
+    return null
+  }
+}
+
+async function load(
   node: { data: TreeNode | TreeNode[] },
   resolve: (children: TreeNode[]) => void,
   reject: (reason?: unknown) => void,
-): void {
+) {
   const raw = Array.isArray(node.data) ? undefined : node.data
   const cwd = props.cwd
   if (!cwd || (raw && !raw.isDir)) {
@@ -101,11 +120,12 @@ function load(
     return
   }
   const dir = raw?.path ?? ''
-  const seq = (loadSeqs.get(dir) ?? 0) + 1
-  loadSeqs.set(dir, seq)
+  const key = `${scopeGeneration}:${dir}`
+  const seq = (loadSeqs.get(key) ?? 0) + 1
+  loadSeqs.set(key, seq)
   failed.value = false
-  void listProjectDir(cwd, dir).then((entries) => {
-    if (seq !== loadSeqs.get(dir)) {
+  void listDir(dir).then((entries) => {
+    if (seq !== loadSeqs.get(key)) {
       // 过期响应也必须 resolve：直接 return 会让 EP 的 Node.loading 恒真，
       // 该目录永远卡在加载态。resolve([]) 只终结这次加载，不污染数据
       // （当前目录的数据由更新的那次请求负责写入）。
@@ -156,6 +176,10 @@ const emptyText = computed(() =>
 
 const drag = useTreeDrag()
 
+function focusTree(event: Event): void {
+  (event.currentTarget as HTMLElement).focus()
+}
+
 /**
  * 当前选中的节点（单击）：树内高亮 + 供键盘操作定位。
  *
@@ -164,12 +188,14 @@ const drag = useTreeDrag()
  * `is-selected` 只给文件节点挂，目录选中是过渡态。
  */
 const activePath = ref('')
+const selectedPaths = ref(new Set<string>())
 
 /** 单击：只选中。展开交给箭头图标或双击（与常见文件管理器一致）。
     目录也置选中态（键盘要靠 current node 定位），但**不上高亮**——
     `is-selected` 只给文件节点挂，见模板里的绑定。 */
 function onNodeClick(data: TreeNode): void {
   activePath.value = data.path
+  selectedPaths.value = data.isDir ? new Set() : new Set([data.path])
 }
 
 /** 双击目录：展开下一级；双击文件：整块接管 tab 显示预览 */
@@ -201,8 +227,32 @@ function currentTreeNode(): TreeNode | null {
  * 键盘事件能不能落到 EP 根元素取决于它的 attrs 合并方式，外层容器是确定路径。
  */
 function onTreeKeydown(event: KeyboardEvent): void {
-  // 筛选框里的方向键是移动光标，不抢
-  if ((event.target as HTMLElement | null)?.tagName === 'INPUT') return
+  // 筛选框里的按键是编辑文本，不抢
+  if ((event.target as HTMLElement | null)?.closest('input, textarea, [contenteditable="true"]')) return
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'a' && !event.isComposing && event.keyCode !== 229) {
+    event.preventDefault()
+    event.stopPropagation()
+    const root = (event.currentTarget as HTMLElement).querySelector<HTMLElement>('.file-tree-body')
+    const paths = Array.from(root?.querySelectorAll<HTMLElement>('.file-tree-node') ?? [])
+      .filter((node) => {
+        // 懒加载树只处理 DOM 已渲染且当前可见的文件，不遍历未加载目录。
+        for (let el: Element | null = node; el && el !== root; el = el.parentElement) {
+          if (el.hasAttribute('hidden') || (el instanceof HTMLElement && el.style.display === 'none')) return false
+        }
+        return node.dataset.isDir === 'false'
+      })
+      .map((node) => node.dataset.path)
+      .filter((path): path is string => !!path)
+    selectedPaths.value = new Set(paths)
+    activePath.value = paths.length === 1 ? paths[0]! : ''
+    window.getSelection()?.removeAllRanges()
+    return
+  }
+  if (event.key === 'Escape') {
+    activePath.value = ''
+    selectedPaths.value.clear()
+    return
+  }
   const node = currentTreeNode()
   if (!node) return
   if (event.key === 'Enter') {
@@ -219,9 +269,7 @@ function onTreeKeydown(event: KeyboardEvent): void {
   if (event.key === 'ArrowLeft' && node.isDir) {
     event.preventDefault()
     treeRef.value?.getNode(node.path)?.collapse()
-    return
   }
-  if (event.key === 'Escape') activePath.value = ''
 }
 /* ---------- git 状态：节点标记 / 分支条 ---------- */
 
@@ -229,7 +277,7 @@ function onTreeKeydown(event: KeyboardEvent): void {
  * workspace 视角的 git 快照：20s 轮询 + 写操作事件即时刷新（GitPanel 与
  * 本组件切分支成功后广播 GIT_WORKSPACE_CHANGED_EVENT，不用等下一个周期）。
  */
-const { status: gitStatus } = useWorkspaceGitStatus(() => props.cwd)
+const { status: gitStatus, refresh: refreshGitStatus } = useWorkspaceGitStatus(() => props.cwd, () => props.remoteScope)
 
 const KIND_LABEL_KEY: Record<WorkspaceChange['kind'], string> = {
   modified: 'omp.gitKindModified',
@@ -330,11 +378,12 @@ watch(
 async function loadRoot(): Promise<void> {
   const cwd = props.cwd
   if (!cwd) return
-  const seq = (loadSeqs.get('') ?? 0) + 1
-  loadSeqs.set('', seq)
+  const key = `${scopeGeneration}:`
+  const seq = (loadSeqs.get(key) ?? 0) + 1
+  loadSeqs.set(key, seq)
   failed.value = false
-  const entries = await listProjectDir(cwd, '')
-  if (seq !== loadSeqs.get('')) return
+  const entries = await listDir('').catch(() => null)
+  if (seq !== loadSeqs.get(key)) return
   if (entries === null) {
     failed.value = true
     nodes.value = []
@@ -344,8 +393,12 @@ async function loadRoot(): Promise<void> {
 }
 
 watch(
-  () => [props.cwd, treeEpoch.value] as const,
+  () => [props.cwd, props.remoteScope?.hostId, props.remoteScope?.workspace, treeEpoch.value] as const,
   () => {
+    scopeGeneration += 1
+    loadSeqs.clear()
+    activePath.value = ''
+    selectedPaths.value.clear()
     nodes.value = []
     void loadRoot()
   },
@@ -456,9 +509,9 @@ function messageText(cause: unknown): string {
 
 </script>
 <template>
-  <div class="file-tree" @keydown="onTreeKeydown">
+  <div class="file-tree" tabindex="-1" @pointerdown="focusTree" @keydown="onTreeKeydown">
     <!-- 分支条：轻量切换 / 新建；完整管理（提交、对比、历史）在 Git 面板 -->
-    <div v-if="gitStatus?.isRepository" class="file-tree-branch">
+    <div v-if="!props.remoteScope && gitStatus?.isRepository" class="file-tree-branch">
       <MyDropdown
         :items="branchItems"
         trigger="click"
@@ -481,6 +534,15 @@ function messageText(cause: unknown): string {
         </button>
       </MyDropdown>
     </div>
+    <button
+      v-if="props.remoteScope"
+      type="button"
+      class="file-tree-branch-btn"
+      :title="t('omp.gitRefresh')"
+      @click="refreshGitStatus"
+    >
+      <MyIcon name="RefreshRight" />
+    </button>
     <div class="file-tree-filter">
       <MyIcon name="Search" class="file-tree-filter-icon" />
       <input
@@ -491,10 +553,12 @@ function messageText(cause: unknown): string {
         :aria-label="t('omp.fileTreeFilterPlaceholder')"
       />
     </div>
+    <MyAlert v-if="failed" tone="warning" compact>{{ t('omp.fileTreeLoadFailed') }}</MyAlert>
     <MyTree
       ref="treeRef"
       :key="`${props.cwd ?? ''}#${treeEpoch}`"
       class="file-tree-body"
+      aria-multiselectable="true"
       :data="nodes"
       node-key="path"
       :empty-text="emptyText"
@@ -515,7 +579,9 @@ function messageText(cause: unknown): string {
       <template #default="{ node, data }">
         <span
           class="file-tree-node"
-          :class="{ 'is-selected': activePath === data.path && !data.isDir }"
+          :class="{ 'is-selected': selectedPaths.has(data.path) && !data.isDir }"
+          :data-is-dir="String(data.isDir)"
+          :data-path="data.path"
           draggable="false"
           @pointerdown="data.isDir ? undefined : drag.start($event, { path: data.path })"
           @dblclick="onNodeDblClick(data)"

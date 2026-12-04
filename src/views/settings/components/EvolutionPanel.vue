@@ -5,7 +5,7 @@
  * 数据来自 omp 会话文件（Rust 侧 `evolution.rs` 扫 ~/.omp/agent/sessions），
  * 本面板只做三件事：触发扫描、把候选交给一次性会话蒸馏成规则、展示待审阅项。
  *
- * 全流程不做自动写入：任何一条规则都要用户点「接受」才落盘（docs/agent-evolution.md）。
+ * 手动路径由用户确认后落盘；自动路径仅在版本过滤完整时写入（docs/agent-evolution.md）。
  */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useLocale } from '@/composables/useLocale'
@@ -38,6 +38,7 @@ import type {
   EvolutionAutoState,
   EvolutionBlockEntry,
   EvolutionCandidate,
+  EvolutionRuleImpact,
   EvolutionStatus,
   EvolutionSuggestion,
 } from '@/api/omp/types'
@@ -50,6 +51,9 @@ const settings = useOmpSettingsStore()
 const status = ref<EvolutionStatus | null>(null)
 /** 最近一次扫描得到的候选（蒸馏输入，同时在面板上作为证据展示） */
 const candidates = ref<EvolutionCandidate[]>([])
+const currentOmpVersion = ref('')
+const versionFilterComplete = ref(false)
+const hasScanned = ref(false)
 const suggestions = ref<EvolutionSuggestion[]>([])
 const busy = ref<'scan' | 'distill' | 'save' | 'auto' | ''>('')
 const error = ref('')
@@ -107,6 +111,9 @@ async function scan(): Promise<void> {
   try {
     const result = await evolutionScan()
     candidates.value = result.candidates
+    currentOmpVersion.value = result.currentOmpVersion
+    versionFilterComplete.value = result.versionFilterComplete
+    hasScanned.value = true
     status.value = await evolutionStatus()
     const summary = t('omp.evolutionScanDone', {
       files: result.scannedFiles,
@@ -244,6 +251,28 @@ function fileLabel(item: EvolutionSuggestion): string {
   return item.kind === 'rules' ? 'RULES.md' : 'AGENTS.md'
 }
 
+function percent(value: number): string {
+  return new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(value)
+}
+
+function impactSample(impact: EvolutionRuleImpact): string {
+  return t('omp.evolutionImpactSample', {
+    before: impact.beforeCount,
+    after: impact.afterCount,
+    beforePerDay: percent(impact.beforePerDay),
+    afterPerDay: percent(impact.afterPerDay),
+    beforeDays: impact.beforeDays,
+    afterDays: impact.afterDays,
+  })
+}
+
+function impactChange(impact: EvolutionRuleImpact): string {
+  if (impact.changePercent === null) return t('omp.evolutionImpactInsufficient')
+  return impact.changePercent >= 0
+    ? t('omp.evolutionImpactChange', { percent: percent(impact.changePercent) })
+    : t('omp.evolutionImpactIncrease', { percent: percent(Math.abs(impact.changePercent)) })
+}
+
 function lastScanLabel(): string {
   const value = status.value?.lastScanAt
   if (!value) return t('omp.evolutionNeverScanned')
@@ -304,8 +333,16 @@ async function runAutoNow(): Promise<void> {
   busy.value = 'auto'
   try {
     const scan = await evolutionAutoScan()
+    candidates.value = scan.candidates
+    currentOmpVersion.value = scan.currentOmpVersion
+    versionFilterComplete.value = scan.versionFilterComplete
+    hasScanned.value = true
     if (!scan.candidates.length) {
       toast(t('omp.evolutionNoCandidates'), { type: 'info' })
+      return
+    }
+    if (!scan.versionFilterComplete) {
+      toast(t('omp.evolutionVersionUnknown'), { type: 'warning' })
       return
     }
     const drafts = await distillCandidates(scan.candidates, {
@@ -434,6 +471,9 @@ onBeforeUnmount(offContextChanged)
       </div>
       <p class="block-hint">{{ t('omp.evolutionHint') }}</p>
       <p v-if="status?.sessionsDir" class="block-hint evo-path">{{ status.sessionsDir }}</p>
+      <p v-if="currentOmpVersion" class="block-hint">
+        {{ t('omp.evolutionCurrentVersion', { version: currentOmpVersion }) }}
+      </p>
       <div class="evo-actions">
         <MyButton size="small" :loading="busy === 'scan'" :disabled="!enabled" @click="scan">
           {{ t('omp.evolutionScan') }}
@@ -449,6 +489,9 @@ onBeforeUnmount(offContextChanged)
         </MyButton>
       </div>
       <p v-if="error" class="block-hint evo-error">{{ error }}</p>
+      <p v-if="hasScanned && !versionFilterComplete" class="block-hint evo-error">
+        {{ t('omp.evolutionVersionUnknown') }}
+      </p>
     </header>
 
     <!-- 自动写入：每天开机后跑一次，人工只做巡检与清理 -->
@@ -495,6 +538,9 @@ onBeforeUnmount(offContextChanged)
               {{ t('omp.evolutionSpread', { sessions: item.sessions, days: item.days }) }}
             </MyTag>
           </header>
+          <p v-if="item.unknownVersionIncluded" class="block-hint evo-error">
+            {{ t('omp.evolutionUnknownVersionSample') }}
+          </p>
           <pre v-for="(sample, index) in item.samples" :key="index" class="evo-sample">{{
             sample.cmd
           }}
@@ -574,9 +620,32 @@ onBeforeUnmount(offContextChanged)
           <p v-if="item.targetPath" class="block-hint evo-path">
             {{ item.targetPath }}<template v-if="item.lineNo">:{{ item.lineNo }}</template>
           </p>
+          <p class="block-hint">
+            {{
+              item.appliedOmpVersion
+                ? t('omp.evolutionAppliedVersion', {
+                    version: item.appliedOmpVersion,
+                    build: item.appliedAppBuild || '—',
+                  })
+                : t('omp.evolutionAppliedVersionUnknown')
+            }}
+          </p>
+          <div class="evo-impact">
+            <h5 class="evo-section-title">{{ t('omp.evolutionImpactTitle') }}</h5>
+            <template v-if="item.impact">
+              <p class="evo-impact-line">{{ impactSample(item.impact) }}</p>
+              <p class="evo-impact-line">{{ impactChange(item.impact) }}</p>
+            </template>
+            <p v-else class="evo-impact-line evo-error">{{ t('omp.evolutionImpactInsufficient') }}</p>
+            <p class="block-hint">{{ t('omp.evolutionImpactNote') }}</p>
+          </div>
           <div class="evo-actions">
             <MyButton size="small" variant="secondary" @click="toggleEvidence(item.id)">
-              {{ evidenceOpen.has(item.id) ? t('omp.evolutionEvidenceHide') : t('omp.evolutionEvidenceShow') }}
+              {{
+                evidenceOpen.has(item.id)
+                  ? t('omp.evolutionEvidenceHide')
+                  : t('omp.evolutionEvidenceShow')
+              }}
             </MyButton>
             <MyButton
               size="small"
@@ -680,17 +749,20 @@ onBeforeUnmount(offContextChanged)
   display: flex;
   gap: $space-2;
   flex-wrap: wrap;
+  grid-column: 1 / -1;
 }
 
 .evo-section {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
   gap: $space-2;
   padding-top: $space-3;
   border-top: 1px solid var(--border-subtle);
+  align-items: stretch;
 }
 
 .evo-section-title {
+  grid-column: 1 / -1;
   font-size: $fs-sm;
   color: var(--text-secondary);
 }
@@ -699,6 +771,7 @@ onBeforeUnmount(offContextChanged)
   display: flex;
   flex-direction: column;
   gap: $space-2;
+  min-width: 0;
   padding: $space-2 $space-3;
   border: 1px solid var(--border-subtle);
   border-radius: $radius-md;
@@ -745,6 +818,21 @@ onBeforeUnmount(offContextChanged)
   font-size: $fs-xs;
   color: var(--text-tertiary);
   line-height: 1.6;
+}
+
+.evo-impact {
+  display: flex;
+  flex-direction: column;
+  gap: $space-1;
+  padding-top: $space-2;
+  border-top: 1px dashed var(--border-subtle);
+}
+
+.evo-impact-line {
+  margin: 0;
+  font-size: $fs-xs;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
 }
 
 .evo-applied {

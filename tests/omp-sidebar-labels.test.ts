@@ -14,6 +14,7 @@ import { createPinia, setActivePinia, type Pinia } from 'pinia'
 import { i18n } from '@/languages'
 import { setupMyUII18n } from 'myui'
 import type { MyDropdownItem } from '@/components/MyUI'
+import type * as MyUIModule from '@/components/MyUI'
 import WorkbenchSidebar from '@/layouts/WorkbenchSidebar.vue'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { useOmpTasksStore } from '@/stores/modules/omp-tasks'
@@ -29,11 +30,21 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+const confirmDialogMock = vi.hoisted(() => vi.fn<(options: unknown) => Promise<boolean>>())
+
+// confirmDialog 是 re-export 的绑定，spyOn 拿不到可替换的槽位，必须整模块 mock；
+// 只换弹窗，组件保持真身（挂载整条侧栏需要它们）。
+vi.mock('@/components/MyUI', async (importOriginal) => {
+  const actual = await importOriginal<typeof MyUIModule>()
+  return { ...actual, confirmDialog: (options: unknown) => confirmDialogMock(options) }
+})
+
 vi.mock('@/api/omp/bridge', async () => {
   const mock = await import('@/api/omp/mock')
   return {
     isTauriRuntime: () => true,
     canInvokeCommands: () => true,
+    getTauriWindowLabel: () => 'main',
     invokeCommand: <T,>(cmd: string, args?: Record<string, unknown>) => mock.invokeMock<T>(cmd, args),
     listenChannel: (channel: string, handler: (payload: Record<string, unknown>) => void) =>
       mock.subscribeMock(channel, handler),
@@ -101,6 +112,9 @@ beforeEach(() => {
   pinia = createPinia()
   setActivePinia(pinia)
   resetRunLogForTest()
+  // 默认拒绝：多数用例只关心标注本身，不该被置顶联动的确认框拖走状态
+  confirmDialogMock.mockReset()
+  confirmDialogMock.mockResolvedValue(false)
 })
 
 describe('sidebar-labels 数据层', () => {
@@ -270,19 +284,22 @@ describe('侧栏：标注菜单契约', () => {
       return found!
     }
 
-    // 二级面板自己的下拉 items（组件内部 computed，经它挂的 MyDropdown 读）：只有 8 色
     const subItems = () =>
       (submenu().findComponent({ name: 'MyDropdown' }).props('items') as Array<{
-        command: { kind: string; color: string | null }
+        command: string | { kind: string; color: string | null }
         label: string
         selected?: boolean
         disabled?: boolean
       }>) ?? []
 
+    // 未标注时二级面板只有 8 个色项，清除入口随当前标注出现
     expect(subItems()).toHaveLength(8)
     // 断言 command 载荷而不是文案：语言是全局单例，前一条用例切到 en 后不会自动
     // 还原，文案断言会跟着串。
-    expect(subItems().map((item) => item.command.color)).toEqual([
+    const hasColor = (
+      command: string | { kind: string; color: string | null },
+    ): command is { kind: string; color: string | null } => typeof command !== 'string'
+    expect(subItems().map((item) => hasColor(item.command) ? item.command.color : item.command)).toEqual([
       'red',
       'orange',
       'amber',
@@ -292,17 +309,56 @@ describe('侧栏：标注菜单契约', () => {
       'violet',
       'pink',
     ])
-    // 二级里没有清除行（color: null 已移到这里之外）
-    expect(subItems().some((item) => item.command.color === null)).toBe(false)
+    expect(subItems().some((item) => hasColor(item.command) && item.command.color === null)).toBe(false)
 
     // 点「绿色」：经 emit 落到 applyLabel → setSessionLabel
-    const green = subItems().find((item) => item.command.color === 'green')!
+    const green = subItems().find((item) => hasColor(item.command) && item.command.color === 'green')!
     submenu()!.vm.$emit('command', { command: green.command, label: green.label })
     await flushPromises()
     expect(store.sessionLabelOf('a')).toBe('green')
-    // 勾选跟着走
+    wrapper.unmount()
+  })
+
+  /**
+   * 已标注态（勾选 + 末尾「取消颜色标注」）与清除派发单独挂载验证：
+   * 选色后菜单会随确认框一起收起，真实用户是再次右键展开，而不是在
+   * 已卸载的旧色板实例上继续点。
+   */
+  it('已标注：色板勾选当前色，取消项删键', async () => {
+    seedTasks([{ id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 }])
+    const store = useOmpProjectsStore()
+    store.setSessionLabel('a', 'green')
+    const wrapper = await mountSidebar()
+
+    const sessionDropdown = wrapper
+      .findAllComponents({ name: 'MyDropdown' })
+      .find((item) => {
+        const items = (item.props('items') as Array<{ command?: unknown }>) ?? []
+        return items.some((entry) => entry.command === 'copyId')
+      })!
+    openDropdown(sessionDropdown)
     await flushPromises()
-    expect(subItems().find((item) => item.command.color === 'green')?.selected).toBe(true)
+
+    const submenu = wrapper
+      .findAllComponents({ name: 'SidebarLabelSubmenu' })
+      .find((item) => item.props('scope') === 'session')!
+    const items = submenu.findComponent({ name: 'MyDropdown' }).props('items') as Array<{
+      command: unknown
+      label: string
+      selected?: boolean
+    }>
+    const green = items.find((item) => {
+      const command = item.command
+      return typeof command === 'object' && command !== null && 'color' in command && command.color === 'green'
+    })
+    expect(green?.selected).toBe(true)
+    // 已标注时二级菜单末尾追加取消项，不再只依赖主菜单
+    expect(items).toHaveLength(9)
+    expect(items[8]).toMatchObject({ command: 'clearLabel', label: '取消颜色标注', divided: true })
+
+    submenu.vm.$emit('command', items[8])
+    await flushPromises()
+    expect(store.sessionLabelOf('a')).toBeUndefined()
     wrapper.unmount()
   })
 
@@ -372,7 +428,7 @@ describe('侧栏：标注菜单契约', () => {
    * 项目标注走同一条二级色板（组头与标签视图子头都挂哨兵项）：
    * 点色项要写 projectLabels 而不是 sessionLabels。
    */
-  it('项目标注：二级色板点色项写进 projectLabels', async () => {
+  it('项目标注：二级色板点色项写进 projectLabels，取消项清除项目标注', async () => {
     seedTasks([{ id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 }])
     const wrapper = await mountSidebar()
     const store = useOmpProjectsStore()
@@ -386,12 +442,34 @@ describe('侧栏：标注菜单契约', () => {
       .findAllComponents({ name: 'SidebarLabelSubmenu' })
       .find((item) => item.props('scope') === 'project')!
     const subItems = submenu.findComponent({ name: 'MyDropdown' }).props('items') as Array<{
-      command: { kind: string; color: string | null }
+      command: string | { kind: string; color: string | null }
       label: string
     }>
     submenu.vm.$emit('command', { command: subItems[2].command, label: subItems[2].label })
     await flushPromises()
     expect(store.projectLabelOf('F:\\proj1')).toBe('amber')
+    wrapper.unmount()
+  })
+
+  it('项目已标注：色板取消项清除项目标注', async () => {
+    seedTasks([{ id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 }])
+    const store = useOmpProjectsStore()
+    store.setProjectLabel('F:\\proj1', 'amber')
+    const wrapper = await mountSidebar()
+
+    const projectDropdown = wrapper.findAllComponents({ name: 'MyDropdown' })[0]!
+    openDropdown(projectDropdown)
+    await flushPromises()
+    const submenu = wrapper
+      .findAllComponents({ name: 'SidebarLabelSubmenu' })
+      .find((item) => item.props('scope') === 'project')!
+    const clear = (submenu.findComponent({ name: 'MyDropdown' }).props('items') as Array<{ command: unknown }>).find(
+      (item) => item.command === 'clearLabel',
+    )!
+    expect(clear).toBeDefined()
+    submenu.vm.$emit('command', { command: clear.command, label: '取消颜色标注' })
+    await flushPromises()
+    expect(store.projectLabelOf('F:\\proj1')).toBeUndefined()
     wrapper.unmount()
   })
 
@@ -565,36 +643,46 @@ describe('侧栏：项目置顶', () => {
     wrapper.unmount()
   })
 
-  it('置顶标记用 Top 图标（与会话置顶同一个图标名）', async () => {
+  it.each(['project', 'tag'] as const)('%s 视图置顶标记用 Top 图标且紧跟类型标签', async (view) => {
     seedTasks([{ id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 }])
-    useOmpProjectsStore().toggleProjectPin('F:\\proj1')
+    const store = useOmpProjectsStore()
+    store.toggleProjectPin('F:\\proj1')
+    store.setProjectTags('F:\\proj1', ['测试'])
+    store.setSidebarView(view)
     const wrapper = await mountSidebar()
 
     const marks = wrapper.findAll('.wb-group-top')
     expect(marks).toHaveLength(1)
     // MyIcon 落到 DOM 是一个带 role=img 的 span（aria-hidden 走 title 透出）
     expect(marks[0].find('svg').exists()).toBe(true)
+    expect(marks[0].element.previousElementSibling?.classList.contains('type-badge')).toBe(true)
+    expect(marks[0].element.nextElementSibling?.classList.contains(view === 'project' ? 'wb-group-name' : 'wb-tag-project-name')).toBe(true)
     wrapper.unmount()
   })
 })
 
-describe('侧栏：项目标注竖条', () => {
-  it('项目视图组头在项目名前渲染 2px 竖条', async () => {
+describe('侧栏：项目颜色标注', () => {
+  it.each(['project', 'tag'] as const)('%s 视图组头铺标注底色并带 --label-color', async (view) => {
     seedTasks([{ id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 }])
-    useOmpProjectsStore().setProjectLabel('F:\\proj1', 'green')
+    const store = useOmpProjectsStore()
+    store.setProjectLabel('F:\\proj1', 'green')
+    store.setProjectTags('F:\\proj1', ['测试'])
+    store.setSidebarView(view)
     const wrapper = await mountSidebar()
 
-    const bar = wrapper.find('.wb-group-label-bar')
-    expect(bar.exists()).toBe(true)
-    expect(bar.attributes('style')).toContain('--label-color: var(--label-green)')
+    const head = wrapper.find(view === 'project' ? '.wb-group-head' : '.wb-tag-project-head')
+    expect(head.classes()).toContain('has-label')
+    expect(head.attributes('style')).toContain('--label-color: var(--label-green)')
+    expect(head.find('.wb-group-label-bar').exists()).toBe(false)
     wrapper.unmount()
   })
 
-  it('无标注的项目不渲染竖条', async () => {
+  it('无标注的组头不铺底色', async () => {
     seedTasks([{ id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 }])
     const wrapper = await mountSidebar()
 
-    expect(wrapper.find('.wb-group-label-bar').exists()).toBe(false)
+    expect(wrapper.find('.wb-group-head').classes()).not.toContain('has-label')
+    expect(wrapper.find('.wb-group-head').attributes('style') ?? '').not.toContain('--label-color')
     wrapper.unmount()
   })
 })
@@ -603,3 +691,131 @@ describe('侧栏：项目标注竖条', () => {
 function namesOf(wrapper: VueWrapper): string[] {
   return wrapper.findAll('.wb-group-name').map((node) => node.text())
 }
+
+describe('侧栏：标注与置顶联动', () => {
+  /** 会话行下拉（按菜单含 copyId 识别，同上文几个用例） */
+  function sessionDropdown(wrapper: VueWrapper) {
+    return wrapper.findAllComponents({ name: 'MyDropdown' }).find((item) => {
+      const items = (item.props('items') as Array<{ command?: unknown }>) ?? []
+      return items.some((entry) => entry.command === 'copyId')
+    })!
+  }
+
+  async function openSessionSubmenu(wrapper: VueWrapper): Promise<VueWrapper> {
+    openDropdown(sessionDropdown(wrapper))
+    await flushPromises()
+    return wrapper
+      .findAllComponents({ name: 'SidebarLabelSubmenu' })
+      .find((item) => item.props('scope') === 'session')!
+  }
+
+  const submenuItems = (submenu: VueWrapper): MyDropdownItem[] =>
+    submenu.findComponent({ name: 'MyDropdown' }).props('items') as MyDropdownItem[]
+
+  /**
+   * 用户 2026-12-04 需求：打色时提示是否置顶，取消标注且有置顶时提示是否取消置顶。
+   * 只在动作会改变置顶状态时问：已置顶再打色不弹，未置顶的取消标注不弹。
+   */
+  it('会话打色：未置顶时问，拒绝则只留标注', async () => {
+    seedTasks([{ id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 }])
+    const wrapper = await mountSidebar()
+    const store = useOmpProjectsStore()
+    const submenu = await openSessionSubmenu(wrapper)
+
+    // 拒绝：标注照样落库，置顶不变
+    confirmDialogMock.mockResolvedValueOnce(false)
+    submenu.vm.$emit('command', submenuItems(submenu)[0])
+    await flushPromises()
+    expect(store.sessionLabelOf('a')).toBe('red')
+    expect(store.isSessionPinned('a')).toBe(false)
+    expect(confirmDialogMock).toHaveBeenCalledTimes(1)
+    // 提示里带会话名，用户能确认问的是哪一条
+    expect(confirmDialogMock.mock.calls[0][0]).toMatchObject({ message: expect.stringContaining('会话 A') })
+    wrapper.unmount()
+  })
+
+  it('会话打色：同意则顺带置顶', async () => {
+    seedTasks([{ id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 }])
+    const wrapper = await mountSidebar()
+    const store = useOmpProjectsStore()
+    const submenu = await openSessionSubmenu(wrapper)
+
+    confirmDialogMock.mockResolvedValueOnce(true)
+    submenu.vm.$emit('command', submenuItems(submenu)[0])
+    await flushPromises()
+    expect(store.sessionLabelOf('a')).toBe('red')
+    expect(store.isSessionPinned('a')).toBe(true)
+    expect(confirmDialogMock).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('会话已置顶时打色/换色不再询问', async () => {
+    seedTasks([{ id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 }])
+    const store = useOmpProjectsStore()
+    store.toggleSessionPin('a')
+    const wrapper = await mountSidebar()
+    const submenu = await openSessionSubmenu(wrapper)
+
+    submenu.vm.$emit('command', submenuItems(submenu)[1])
+    await flushPromises()
+    expect(store.sessionLabelOf('a')).toBe('orange')
+    expect(store.isSessionPinned('a')).toBe(true)
+    expect(confirmDialogMock).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('会话取消标注：已置顶才问，拒绝保留置顶，同意一并取消', async () => {
+    seedTasks([{ id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 }])
+    const wrapper = await mountSidebar()
+    const store = useOmpProjectsStore()
+    const dropdown = sessionDropdown(wrapper)
+    store.setSessionLabel('a', 'red')
+    store.toggleSessionPin('a')
+    await flushPromises()
+
+    // 主菜单入口（switch 分支）：拒绝 → 只清标注
+    confirmDialogMock.mockResolvedValueOnce(false)
+    dropdown.vm.$emit('command', { command: 'clearLabel', label: '取消颜色标注' })
+    await flushPromises()
+    expect(store.sessionLabelOf('a')).toBeUndefined()
+    expect(store.isSessionPinned('a')).toBe(true)
+    expect(confirmDialogMock).toHaveBeenCalledTimes(1)
+
+    // 重新标注后同意 → 标注与置顶一起清
+    store.setSessionLabel('a', 'blue')
+    confirmDialogMock.mockResolvedValueOnce(true)
+    dropdown.vm.$emit('command', { command: 'clearLabel', label: '取消颜色标注' })
+    await flushPromises()
+    expect(store.sessionLabelOf('a')).toBeUndefined()
+    expect(store.isSessionPinned('a')).toBe(false)
+    expect(confirmDialogMock).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('项目：打色问置顶，取消标注（已置顶）问取消置顶', async () => {
+    seedTasks([{ id: 'a', title: '会话 A', cwd: 'F:\\proj1', modified: 300 }])
+    const wrapper = await mountSidebar()
+    const store = useOmpProjectsStore()
+    const dropdown = wrapper.findAllComponents({ name: 'MyDropdown' })[0]!
+    openDropdown(dropdown)
+    await flushPromises()
+    const submenu = wrapper
+      .findAllComponents({ name: 'SidebarLabelSubmenu' })
+      .find((item) => item.props('scope') === 'project')!
+
+    confirmDialogMock.mockResolvedValueOnce(true)
+    submenu.vm.$emit('command', submenuItems(submenu)[0])
+    await flushPromises()
+    expect(store.projectLabelOf('F:\\proj1')).toBe('red')
+    expect(store.isProjectPinned('F:\\proj1')).toBe(true)
+    expect(confirmDialogMock.mock.calls[0][0]).toMatchObject({ message: expect.stringContaining('proj1') })
+
+    confirmDialogMock.mockResolvedValueOnce(true)
+    dropdown.vm.$emit('command', { command: 'clearLabel', label: '取消颜色标注' })
+    await flushPromises()
+    expect(store.projectLabelOf('F:\\proj1')).toBeUndefined()
+    expect(store.isProjectPinned('F:\\proj1')).toBe(false)
+    expect(confirmDialogMock).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+})

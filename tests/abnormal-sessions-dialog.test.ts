@@ -8,6 +8,7 @@
  * MyDialog 默认 teleport 到 body，断言一律读 document.body，不能读 wrapper。
  */
 import { afterEach, describe, expect, it } from 'vitest'
+import { readFileSync } from 'node:fs'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import ElementPlus from 'element-plus'
@@ -172,5 +173,12 @@ describe('启动「打开哪个会话？」弹窗', () => {
     const list = document.body.querySelector<HTMLElement>('.abnormal-list')
     expect(list, '未找到选项列表').toBeDefined()
     wrapper.unmount()
+  })
+
+  it('启动恢复只在有异常记录时触发，不再补最近会话', () => {
+    const sessions = readFileSync('src/views/workbench/components/use-workbench-sessions.ts', 'utf8')
+    expect(sessions).toMatch(/const failures = failedRunRecords\(\)\s*\n\s*if \(!failures\.length\) return/)
+    expect(sessions).not.toContain('RECENT_SESSION_PICK_LIMIT')
+    expect(sessions).not.toMatch(/const recent = \[\.\.\.tasksStore\.tasks\]/)
   })
 })

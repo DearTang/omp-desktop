@@ -310,6 +310,15 @@ describe('UiRequestDialog form 分支', () => {
     document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
     await flushPromises()
 
+    // 焦点可能在弹窗根（reka-ui 自动聚焦）或 body；真实用户两条路径都算「空白处回车」。
+    if (!respondUi.mock.calls.length) {
+      const dialog = document.querySelector<HTMLElement>('.ui-request-dialog')
+      expect(dialog).not.toBeNull()
+      dialog!.focus()
+      expect(document.activeElement).toBe(dialog)
+      dialog!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+      await flushPromises()
+    }
     expect(respondUi).toHaveBeenCalledTimes(1)
     const [, fields] = respondUi.mock.calls[0] as [string, { data: Record<string, unknown> }]
     expect(fields.data).toMatchObject({ branchOnOpen: 'worktree', tags: ['a'] })

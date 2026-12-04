@@ -99,6 +99,8 @@ export const useOmpQueueStore = defineStore('ompdesktop-queue', {
     items: [] as QueuedMessage[],
     /** 出队发送中：避免 streaming 抖动导致重复发送 */
     draining: false,
+    /** 队列修订号：整合方案只可覆盖自分析开始以来从未变化的队列 */
+    revision: 0,
   }),
   getters: {
     size: (state) => state.items.length,
@@ -122,21 +124,30 @@ export const useOmpQueueStore = defineStore('ompdesktop-queue', {
       }
       this.items = archived
       this.draining = false
+      this.revision += 1
       this.evictOldestBuckets()
     },
 
     /**
      * 把当前 items 同步进当前 scope 的桶，并刷新它的访问序（LRU touch）。
      *
-     * delete + 重新赋值才能把键挪到末尾：直接赋值给已存在的键，`Object.keys`
-     * 顺序不变，淘汰就退化成 FIFO（见 evictOldestBuckets）。
-     * 六处写点必须都走这里，否则「哪些桶算刚用过」的口径就散了。
+     * 当前 scope 的所有写点必须都走这里，否则「哪些桶算刚用过」的口径就散了。
      */
     syncBucket(): void {
+      this.revision += 1
       if (!this.scope) return
-      const items = this.items
-      delete this.buckets[this.scope]
-      this.buckets[this.scope] = items
+      this.writeBucket(this.scope, this.items)
+    },
+
+    /**
+     * 桶写入的唯一收口（当前 scope 与后台补出队都走这里）。
+     *
+     * delete + 重新赋值才能把键挪到末尾：直接赋值给已存在的键，`Object.keys`
+     * 顺序不变，淘汰就退化成 FIFO（见 evictOldestBuckets）。
+     */
+    writeBucket(scope: string, list: QueuedMessage[]): void {
+      delete this.buckets[scope]
+      this.buckets[scope] = list
     },
 
     /** 桶超限时丢**最久未访问**的（LRU）。
@@ -151,6 +162,21 @@ export const useOmpQueueStore = defineStore('ompdesktop-queue', {
       if (total <= MAX_QUEUE_BUCKETS) return
       const keys = Object.keys(this.buckets).filter((key) => key !== this.scope)
       for (const key of keys.slice(0, total - MAX_QUEUE_BUCKETS)) delete this.buckets[key]
+    },
+
+    /** 会话 id 迁移（resume 会 fork）时搬走队列，不能把待发送消息留在旧键。 */
+    rekeyScope(from: string, to: string): void {
+      if (!from || !to || from === to) return
+      const archived = this.buckets[from]
+      if (archived?.length) {
+        this.buckets[to] = [...(this.buckets[to] ?? []), ...archived]
+      }
+      delete this.buckets[from]
+      if (this.scope === from) {
+        this.scope = to
+        this.items = this.buckets[to] ?? []
+      }
+      this.evictOldestBuckets()
     },
 
     enqueue(message: Omit<QueuedMessage, 'id' | 'createdAt'>): QueuedMessage {
@@ -178,6 +204,7 @@ export const useOmpQueueStore = defineStore('ompdesktop-queue', {
       item.text = next.text
       item.preview = next.preview
       item.modeCommit = next.modeCommit
+      this.syncBucket()
     },
 
     /**
@@ -218,9 +245,86 @@ export const useOmpQueueStore = defineStore('ompdesktop-queue', {
       this.syncBucket()
     },
 
+    /**
+     * 非当前 scope 的出队（后台补出队用，见 services/omp/queue-auto-drain）。
+     *
+     * 当前 scope 必须走 take：items 是它的投影，两者是同一份数组。
+     * 跨 scope 时同步刷新访问序——刚出过队的会话不该先被 LRU 淘汰。
+     */
+    takeInScope(scope: string, id?: string): QueuedMessage | undefined {
+      if (!scope) return undefined
+      if (this.scope === scope) return this.take(id)
+      const list = this.buckets[scope]
+      if (!list?.length) return undefined
+      const index = id ? list.findIndex((item) => item.id === id) : 0
+      if (index < 0) return undefined
+      const [item] = list.splice(index, 1)
+      this.revision += 1
+      this.writeBucket(scope, list)
+      return item
+    },
+
+    /** 非当前 scope 的发送失败回插（与 restore 同口径：插回队首，消息不丢） */
+    restoreInScope(scope: string, item: QueuedMessage, index = 0): void {
+      if (!scope) return
+      if (this.scope === scope) {
+        this.restore(item, index)
+        return
+      }
+      const list = this.buckets[scope] ?? []
+      if (list.some((entry) => entry.id === item.id)) return
+      list.splice(Math.min(index, list.length), 0, item)
+      this.revision += 1
+      this.writeBucket(scope, list)
+    },
+
+    /** 拖拽 / 键盘重排的唯一写入口，同时使在途整合方案失效。 */
+    replaceItems(items: QueuedMessage[]): void {
+      this.items = items
+      this.syncBucket()
+    },
+
+    /**
+     * 原子替换为整合后的队列。快照过期或来源任务变化时整次拒绝，不部分覆盖。
+     * groups 只给来源 id 与已重建载荷；id、图片去重和附件合并由 store 一次完成。
+     */
+    replaceConsolidated(
+      expectedRevision: number,
+      sourceIds: readonly string[],
+      groups: ReadonlyArray<{ itemIds: string[]; text: string; preview: string; summary: string; modeCommit?: () => void }>,
+    ): boolean {
+      if (this.revision !== expectedRevision || this.items.length !== sourceIds.length) return false
+      const byId = new Map(this.items.map((item) => [item.id, item]))
+      if (sourceIds.some((id) => !byId.has(id)) || !groups.length) return false
+      const groupedIds = groups.flatMap((group) => group.itemIds)
+      if (groupedIds.length !== sourceIds.length || new Set(groupedIds).size !== sourceIds.length || groupedIds.some((id) => !byId.has(id))) return false
+      const next: QueuedMessage[] = []
+      for (const group of groups) {
+        const members = group.itemIds.map((id) => byId.get(id)).filter((item): item is QueuedMessage => !!item)
+        if (!members.length) return false
+        const first = members[0]
+        const images = [...new Map(members.flatMap((item) => item.images).map((image) => [image.id, image])).values()]
+        next.push({
+          ...first,
+          id: nextId(),
+          createdAt: Date.now(),
+          text: group.text,
+          preview: group.preview,
+          summary: group.summary,
+          modeCommit: group.modeCommit,
+          images,
+          attachments: [...new Set(members.flatMap((item) => item.attachments))],
+        })
+      }
+      this.items = next
+      this.syncBucket()
+      return true
+    },
+
     /** 清空当前 scope 的队列（面板上的「清空」按钮） */
     clear(): void {
       this.items = []
+      this.revision += 1
       if (this.scope) delete this.buckets[this.scope]
       this.draining = false
     },
@@ -230,6 +334,7 @@ export const useOmpQueueStore = defineStore('ompdesktop-queue', {
      * 不调的话 buckets 里会留下孤儿条目，白占内存且再也回不来。
      */
     discardScope(scope: string): void {
+      this.revision += 1
       delete this.buckets[scope]
       if (this.scope === scope) {
         this.scope = ''

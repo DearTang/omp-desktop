@@ -99,9 +99,11 @@ describe('工具长输出自动落盘', () => {
 
     const outputBox = wrapper.find('.raw-output')
     expect(outputBox.classes()).toContain('is-long')
-    expect(outputBox.find('.raw-output-count').text()).toMatch(/^\d+ 行$/)
+    // 落盘后只留文件卡：行数与体积在文件卡的 meta 上，正文不挂载
+    expect(outputBox.find('.raw-output-meta').text()).toMatch(/\d+ 行/)
     expect(outputBox.find('.raw-output-path').text()).toContain('read-tool-1-output.json')
-    expect(outputBox.find('.raw-output-body').exists()).toBe(false)
+    // 正文不挂载：落盘后只有文件卡
+    expect(outputBox.find('.my-raw-output__pre').exists()).toBe(false)
     expect(saveTranscriptOutputMock).toHaveBeenCalledWith('read-tool-1-output', output)
   })
 
@@ -112,7 +114,7 @@ describe('工具长输出自动落盘', () => {
     await flushPromises()
 
     expect(wrapper.find('.raw-output-path').text()).toContain('read-tool-1-output.txt')
-    expect(wrapper.find('.raw-output-count').text()).toBe('1 行')
+    expect(wrapper.find('.raw-output-meta').text()).toMatch(/1 行/)
     expect(saveTranscriptOutputMock).toHaveBeenCalledWith('read-tool-1-output', output)
   })
 
@@ -158,7 +160,13 @@ describe('工具长输出自动落盘', () => {
 
     const outputBox = wrapper.find('.raw-output')
     expect(outputBox.find('.raw-output-failed').text()).toContain('保存失败')
-    expect(outputBox.find('.raw-output-body').text()).toBe(output)
+    // 落盘失败 → 回退渲染原文（MyRawOutput）：读类工具默认折叠，展开后拿到全文
+    const toggle = outputBox.find('.my-raw-output__toggle')
+    expect(toggle.exists()).toBe(true)
+    if (outputBox.find('.my-raw-output').classes().includes('is-collapsed')) {
+      await toggle.trigger('click')
+    }
+    expect(outputBox.find('.my-raw-output__pre').text()).toBe(output)
 
     await outputBox.find('.raw-output-action').trigger('click')
     await flushPromises()
@@ -172,7 +180,12 @@ describe('工具长输出自动落盘', () => {
 
     const outputBox = wrapper.find('.raw-output')
     expect(outputBox.classes()).not.toContain('is-long')
-    expect(outputBox.find('.raw-output-body').text()).toBe(output)
+    // 读类工具默认折叠；展开后拿到原文
+    const toggle = outputBox.find('.my-raw-output__toggle')
+    if (outputBox.find('.my-raw-output').classes().includes('is-collapsed')) {
+      await toggle.trigger('click')
+    }
+    expect(outputBox.find('.my-raw-output__pre').text()).toBe(output)
     expect(saveTranscriptOutputMock).not.toHaveBeenCalled()
 
     await outputBox.find('.raw-output-action').trigger('click')
@@ -205,17 +218,21 @@ describe('读类工具输出默认折叠（素材 vs 结论）', () => {
       await flushPromises()
 
       const outputBox = wrapper.find('.raw-output')
-      expect(outputBox.find('.raw-output-body').classes()).toContain('is-hidden')
+      // 折叠态：MyRawOutput 不渲染正文（.my-raw-output__pre 不存在）
+      expect(outputBox.find('.my-raw-output').classes()).toContain('is-collapsed')
+      expect(outputBox.find('.my-raw-output__pre').exists()).toBe(false)
 
-      const reveal = outputBox.find('.raw-output-reveal')
-      expect(reveal.text()).toContain('展开全文')
+      const toggle = outputBox.find('.my-raw-output__toggle')
+      expect(toggle.exists()).toBe(true)
+      expect(toggle.attributes('aria-expanded')).toBe('false')
 
-      await reveal.trigger('click')
-      expect(outputBox.find('.raw-output-body').classes()).not.toContain('is-hidden')
+      await toggle.trigger('click')
+      expect(outputBox.find('.my-raw-output').classes()).not.toContain('is-collapsed')
+      expect(outputBox.find('.my-raw-output__pre').text()).toContain('line 0')
       // 展开后要有收起入口，否则几百行铺开就回不去。
       // 断言 aria-expanded 翻转而不是文案：措辞随本地化统一变过
       // （折回 → 收起），盯字面只会让改文案变成改测试。
-      const collapse = outputBox.find('.raw-output-reveal')
+      const collapse = outputBox.find('.my-raw-output__toggle')
       expect(collapse.attributes('aria-expanded')).toBe('true')
       expect(collapse.text()).toBeTruthy()
     })
@@ -228,8 +245,8 @@ describe('读类工具输出默认折叠（素材 vs 结论）', () => {
       await flushPromises()
 
       const outputBox = wrapper.find('.raw-output')
-      expect(outputBox.find('.raw-output-body').classes()).not.toContain('is-hidden')
-      expect(outputBox.find('.raw-output-reveal').exists()).toBe(false)
+      expect(outputBox.find('.my-raw-output').classes()).not.toContain('is-collapsed')
+      expect(outputBox.find('.my-raw-output__pre').text()).toContain('line 0')
     })
   }
 
@@ -238,13 +255,13 @@ describe('读类工具输出默认折叠（素材 vs 结论）', () => {
     await wrapper.find('.tool-head').trigger('click')
     await flushPromises()
 
-    await wrapper.find('.raw-output-reveal').trigger('click')
-    await wrapper.find('.raw-output-reveal').trigger('click')
-    expect(wrapper.find('.raw-output-body').classes()).toContain('is-hidden')
+    await wrapper.find('.my-raw-output__toggle').trigger('click')
+    await wrapper.find('.my-raw-output__toggle').trigger('click')
+    expect(wrapper.find('.my-raw-output').classes()).toContain('is-collapsed')
 
     // 输出继续增长（流式），折叠态保持
     await wrapper.setProps({ tool: { id: 't', name: 'read', argsText: '', output: SHORT + '\nmore', status: 'running' } })
     await flushPromises()
-    expect(wrapper.find('.raw-output-body').classes()).toContain('is-hidden')
+    expect(wrapper.find('.my-raw-output').classes()).toContain('is-collapsed')
   })
 })

@@ -13,7 +13,7 @@ import { OmpSession } from './rpc-client'
 const POLL_INTERVAL_MS = 200
 const DEFAULT_TIMEOUT_MS = 60_000
 
-export type OneshotFailure = 'timeout' | 'exited' | 'empty'
+export type OneshotFailure = 'timeout' | 'exited' | 'empty' | 'failed' | 'cancelled'
 
 export class OneshotError extends Error {
   readonly reason: OneshotFailure
@@ -31,6 +31,14 @@ export interface OneshotOptions {
   timeoutMs?: number
   /** 会话 tabId 前缀，只用于日志辨识 */
   prefix?: string
+  thinking?: 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'auto'
+  /** 仅允许这些内置工具；Rust 同时传 --no-tools，禁用 MCP、扩展、LSP 与记忆。 */
+  allowedTools?: string[]
+  /** 追加启动开关；只用于收紧工具与上下文，不接受执行类能力。 */
+  cliFlags?: string[]
+  /** 等 agent_end 终态而非首次流式停止，避免采用尚未收尾的回复。 */
+  awaitTurnEnd?: boolean
+  signal?: AbortSignal
 }
 
 function sleep(ms: number): Promise<void> {
@@ -52,32 +60,58 @@ export async function askOnce(instruction: string, options: OneshotOptions = {})
     `${options.prefix ?? 'ask'}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
   )
   const deadline = Date.now() + timeoutMs
+  if (options.signal?.aborted) {
+    session.dispose()
+    throw new OneshotError('cancelled')
+  }
+  let turnEnded = false
+  session.onTurnEnd = (_failed, terminal) => {
+    if (terminal) turnEnded = true
+  }
+  const cancel = () => session.dispose()
+  options.signal?.addEventListener('abort', cancel, { once: true })
+  const restricted = Boolean(options.allowedTools?.length)
   try {
     await session.start({
       cwd: options.cwd?.trim() || '.',
       model: options.model || undefined,
-      thinking: 'minimal',
-      cliFlags: ['--no-session', '--no-title'],
+      thinking: options.thinking ?? 'minimal',
+      cliFlags: [
+        '--no-session',
+        '--no-title',
+        ...(restricted ? ['--no-tools'] : []),
+        ...(options.cliFlags ?? []),
+      ],
+      allowedTools: restricted ? options.allowedTools : undefined,
+      excludedTools: restricted ? ['memory_edit', 'recall', 'reflect', 'retain', 'learn'] : undefined,
+      mcpAllowed: restricted ? [] : undefined,
+      approvalMode: restricted ? 'always-ask' : undefined,
     })
+    if (options.signal?.aborted) throw new OneshotError('cancelled')
     await session.prompt(instruction)
 
     // 先看到流式再等它停下：omp 起进程要几秒，字符还没到时把「无回复」当完成会拿到空串
     let sawStreaming = false
     while (Date.now() < deadline) {
+      if (options.signal?.aborted) throw new OneshotError('cancelled')
       await sleep(POLL_INTERVAL_MS)
-      if (session.state.status.streaming) {
-        sawStreaming = true
-        continue
+      if (options.signal?.aborted) throw new OneshotError('cancelled')
+      if (session.state.status.streaming) sawStreaming = true
+      if (session.state.status.exited) throw new OneshotError('exited')
+      if (session.state.status.streaming || session.state.status.awaitingResponse) continue
+      if (options.awaitTurnEnd) {
+        if (!turnEnded) continue
+        if (session.state.status.lastRunFailed) throw new OneshotError('failed')
       }
       const text = lastAssistantOf(session)
       if (sawStreaming || text.trim()) {
         if (!text.trim()) throw new OneshotError('empty')
         return text
       }
-      if (session.state.status.exited) throw new OneshotError('exited')
     }
     throw new OneshotError('timeout')
   } finally {
+    options.signal?.removeEventListener('abort', cancel)
     session.dispose()
   }
 }

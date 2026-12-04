@@ -16,7 +16,6 @@ import {
   MyEmpty,
   MyIcon,
   MyIconButton,
-  MyListRow,
   confirmDialog,
   toast,
 } from '@/components/MyUI'
@@ -170,7 +169,9 @@ const projectOptions = computed(() => {
     if (trimmed) seen.add(trimmed)
   }
   push(settings.activeWorkspace)
-  for (const group of tasksStore.groupedTasks) push(group.cwd)
+  for (const group of tasksStore.groupedTasks) {
+    if (!group.cwd.startsWith('remote:')) push(group.cwd)
+  }
   for (const path of settings.recentWorkspaces) push(path)
   for (const path of Object.keys(projectsStore.projects)) push(path)
   if (editing.value?.cwd) push(editing.value.cwd)
@@ -388,7 +389,7 @@ watch(visible, (open) => {
     v-model="visible"
     body-max-height="calc(100vh - 240px)"
     :title="t('omp.schedTitle')"
-    width="min(640px, calc(100vw - 48px))"
+    width="min(860px, calc(100vw - 48px))"
     body-scroll
     :hide-footer="!editing"
     :dismissable="!editing"
@@ -406,50 +407,47 @@ watch(visible, (open) => {
         </div>
 
         <div v-if="store.tasks.length" class="sched-list">
-          <MyListRow
+          <article
             v-for="task in store.tasks"
             :key="task.id"
-            clickable
-            class="sched-row"
-            @activate="startEdit(task)"
+            class="sched-card"
+            :class="{ 'is-off': !task.enabled }"
           >
-            <template #lead>
+            <div class="sched-card-head">
+              <span class="sched-name" :title="task.name">{{ task.name }}</span>
+              <span v-if="latestRunOf(task)?.status === 'running'" class="sched-running">
+                <MyIcon name="Loading" spin class="sched-running-icon" />
+                {{ t('omp.schedStatusRunning') }}
+              </span>
+            </div>
+            <p class="sched-desc" :title="task.prompt">{{ task.prompt }}</p>
+            <div class="sched-meta">
+              <span>{{ describeCron(task.cron) }}</span>
+              <span>{{ projectsStore.projectNameOf(task.cwd) }}</span>
+              <span>{{ nextRunLabel(task) }}</span>
+            </div>
+            <div class="sched-card-foot" @click.stop>
               <el-switch
                 :model-value="task.enabled"
                 size="small"
                 :aria-label="task.name"
-                @click.stop
                 @change="(value: string | number | boolean) => store.upsertTask({ ...task, enabled: Boolean(value) })"
               />
-            </template>
-            <span class="sched-main">
-              <span class="sched-name-line">
-                <span class="sched-name" :title="task.name">{{ task.name }}</span>
-                <span v-if="latestRunOf(task)?.status === 'running'" class="sched-running">
-                  <MyIcon name="Loading" spin class="sched-running-icon" />
-                  {{ t('omp.schedStatusRunning') }}
-                </span>
+              <span class="sched-actions">
+                <MyIconButton
+                  name="VideoPlay"
+                  :label="t('omp.schedRunNow')"
+                  :box-size="28"
+                  :size="15"
+                  :disabled="latestRunOf(task)?.status === 'running'"
+                  @click="runNow(task)"
+                />
+                <MyIconButton name="Clock" :label="t('omp.schedHistory')" :box-size="28" :size="15" @click="openHistory(task)" />
+                <MyIconButton name="EditPen" :label="t('omp.capEdit')" :box-size="28" :size="15" @click="startEdit(task)" />
+                <MyIconButton name="Delete" :label="t('omp.remove')" :box-size="28" :size="15" @click="removeTask(task)" />
               </span>
-              <span class="sched-meta">
-                <span>{{ describeCron(task.cron) }}</span>
-                <span>· {{ projectsStore.projectNameOf(task.cwd) }}</span>
-                <span>· {{ nextRunLabel(task) }}</span>
-              </span>
-            </span>
-            <template #actions>
-              <MyIconButton
-                name="VideoPlay"
-                :label="t('omp.schedRunNow')"
-                :box-size="28"
-                :size="15"
-                :disabled="latestRunOf(task)?.status === 'running'"
-                @click="runNow(task)"
-              />
-              <MyIconButton name="Clock" :label="t('omp.schedHistory')" :box-size="28" :size="15" @click="openHistory(task)" />
-              <MyIconButton name="EditPen" :label="t('omp.capEdit')" :box-size="28" :size="15" @click="startEdit(task)" />
-              <MyIconButton name="Delete" :label="t('omp.remove')" :box-size="28" :size="15" @click="removeTask(task)" />
-            </template>
-          </MyListRow>
+            </div>
+          </article>
         </div>
         <MyEmpty v-else :description="t('omp.schedEmpty')" :image-size="48" />
       </template>
@@ -634,59 +632,97 @@ watch(visible, (open) => {
   justify-content: flex-end;
 }
 
-/* 列表容器画一圈细边，行之间用内阴影分隔：行自身保持 MyListRow 的整行
-   hover 底色与圆角，不被分隔线切断。 */
+/* 卡片网格：与流程库一致的小卡片形态；窄屏自动降为单列。 */
 .sched-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: $space-2;
+}
+
+.sched-card {
   display: flex;
   flex-direction: column;
+  gap: $space-1;
+  padding: $space-3;
   border: 1px solid var(--border-subtle);
   border-radius: $radius-md;
+  background: var(--bg-elevated);
+  transition: border-color 0.15s ease;
+
+  &:hover,
+  &:focus-visible {
+    border-color: var(--border-strong);
+  }
+
+  &:focus-visible {
+    outline: 1px solid var(--accent);
+    outline-offset: 1px;
+  }
+}
+
+.sched-card-head {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  min-width: 0;
+}
+
+.sched-name {
+  font-size: $fs-sm;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sched-desc {
+  margin: 0;
+  font-size: $fs-xs;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
   overflow: hidden;
 }
 
-.sched-row {
-  & + .sched-row {
-    box-shadow: inset 0 1px 0 var(--border-subtle);
-  }
+.sched-running {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: $fs-xs;
+  color: var(--warning, var(--text-tertiary));
+  flex-shrink: 0;
+}
 
-  .sched-main {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 0;
-  }
+.sched-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: $font-size-metadata;
+  color: var(--text-tertiary);
+}
 
-  .sched-name-line {
-    display: flex;
-    align-items: center;
-    gap: $space-2;
-    min-width: 0;
-  }
+.sched-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $space-2;
+  margin-top: auto;
+  padding-top: $space-1;
+}
 
-  .sched-name {
-    font-size: $fs-sm;
-    font-weight: 600;
-    color: var(--text-primary);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
+.sched-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
 
-  .sched-running {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: $fs-xs;
-    color: var(--warning, var(--text-tertiary));
-    flex-shrink: 0;
-  }
-
-  .sched-meta {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 4px;
-    font-size: $fs-xs;
-    color: var(--text-tertiary);
+.sched-card.is-off {
+  .sched-name,
+  .sched-desc {
+    opacity: 0.6;
   }
 }
 

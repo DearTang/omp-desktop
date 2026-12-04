@@ -11,7 +11,7 @@ import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { getRunRecord, isExpired, clearRunningRecord, isFailureHandled, markFailureHandled } from './session-run-log'
 import { appWorkingSetBytes } from './memory-pressure'
 import { findPendingPlanId } from './turn-stats'
-import type { TodoPhaseView } from './transcript'
+import { transcriptTextChars, type TodoPhaseView } from './transcript'
 
 /**
  * 计划任务（todoPhases）按 omp sessionId 的暂存。
@@ -80,6 +80,8 @@ export const LIVE_SESSION_MEMORY_THRESHOLD_MIN_GB = 1
 export const LIVE_SESSION_MEMORY_THRESHOLD_MAX_GB = 32
 /** 最多保留的已退出 transcript snapshot；超过后按 LRU 回收最旧 snapshot。 */
 export const MAX_SESSION_SNAPSHOTS = 32
+/** 已退出 transcript snapshot 的总文本预算（字符）；条数少但正文长也必须有界。 */
+export const MAX_SESSION_SNAPSHOT_CHARS = 32 * 1024 * 1024
 /** 语义更明确的别名，供调用方/测试引用而不改变原有 API。 */
 export const MAX_LIVE_SESSION_RUNTIMES = MAX_LIVE_SESSIONS
 
@@ -129,6 +131,8 @@ export function liveSessionLimitArmed(): boolean {
 
 const liveSessions = new Map<string, OmpSession>()
 const sessionSnapshots = new Map<string, OmpSession>()
+/** snapshot 内容在降级后不再流式增长，字符数只需估算一次。 */
+const snapshotChars = new WeakMap<OmpSession, number>()
 
 interface RuntimeReleaseBinding {
   previous?: (reason: string) => void
@@ -256,20 +260,20 @@ function attachRuntimeRelease(session: OmpSession): void {
 }
 
 function pruneSnapshots(): void {
-  while (sessionSnapshots.size > MAX_SESSION_SNAPSHOTS) {
-    let removed = false
+  let chars = 0
+  for (const session of sessionSnapshots.values()) chars += snapshotChars.get(session) ?? 0
+  while (sessionSnapshots.size > MAX_SESSION_SNAPSHOTS || chars > MAX_SESSION_SNAPSHOT_CHARS) {
+    let oldest: string | undefined
     for (const tabId of sessionSnapshots.keys()) {
       if (tabId === preferredTabId) continue
-      sessionSnapshots.delete(tabId)
-      removed = true
+      oldest = tabId
       break
     }
-    // 理论上最多只有一个 preferred；兜底删除最旧项，保证缓存硬上限不被突破。
-    if (!removed) {
-      const oldest = sessionSnapshots.keys().next().value as string | undefined
-      if (oldest === undefined) break
-      sessionSnapshots.delete(oldest)
-    }
+    // 当前页豁免；只剩它时允许暂时超预算，不能把正在回看的会话从手下释放掉。
+    if (oldest === undefined) return
+    const session = sessionSnapshots.get(oldest)
+    sessionSnapshots.delete(oldest)
+    if (session) chars -= snapshotChars.get(session) ?? 0
   }
 }
 
@@ -277,6 +281,7 @@ function moveToSnapshot(session: OmpSession): void {
   const tabId = session.tabId
   if (liveSessions.get(tabId) === session) liveSessions.delete(tabId)
   sessionSnapshots.delete(tabId)
+  snapshotChars.set(session, transcriptTextChars(session.state))
   sessionSnapshots.set(tabId, session)
   // 降级即回收 runtime：这个会话不再是「在后台跑着」。不清的话 markRunStarted
   // 写下的 running 会一直悬空，下次启动 reconcileOnStart 改判失败——把一个
@@ -356,6 +361,7 @@ export function registerSession(session: OmpSession): void {
       }
     } else {
       sessionSnapshots.delete(tabId)
+      snapshotChars.delete(previous)
     }
     detachRuntimeRelease(previous)
   }
@@ -369,6 +375,7 @@ export function registerSession(session: OmpSession): void {
   sessionSnapshots.delete(tabId)
   liveSessions.delete(tabId)
   liveSessions.set(tabId, session)
+  snapshotChars.delete(session)
   enforceLiveLimit(session)
   registryTick.value += 1
 }
@@ -389,7 +396,10 @@ export function getSession(tabId: string): OmpSession | undefined {
 
 export function removeSession(tabId: string): void {
   const session = liveSessions.get(tabId) ?? sessionSnapshots.get(tabId)
-  if (session) detachRuntimeRelease(session)
+  if (session) {
+    detachRuntimeRelease(session)
+    snapshotChars.delete(session)
+  }
   liveSessions.delete(tabId)
   sessionSnapshots.delete(tabId)
   if (preferredTabId === tabId) preferredTabId = null
@@ -432,6 +442,14 @@ export function allSessions(): OmpSession[] {
 export function sessionRegistryCounts(): { live: number; snapshots: number } {
   void registryTick.value
   return { live: liveSessions.size, snapshots: sessionSnapshots.size }
+}
+
+/** 只读估算：已退出 snapshot 当前占用的文本字符数。 */
+export function sessionSnapshotTextChars(): number {
+  void registryTick.value
+  let chars = 0
+  for (const session of sessionSnapshots.values()) chars += snapshotChars.get(session) ?? 0
+  return chars
 }
 
 /**
@@ -748,8 +766,14 @@ export function getTaskSession(taskId: string): OmpSession | undefined {
   return resolveTaskSession(taskId)
 }
 
-/**
- * 会话是否「正在忙」——破坏性操作（归档、空闲回收、关标签）的统一拦截口径。
+/** 当前任务的远程身份；本地会话或已回收会话返回 undefined。 */
+export function remoteIdentityOfTask(taskId: string): { hostId: string; workspace: string } | undefined {
+  const session = resolveTaskSession(taskId)
+  if (!session?.remoteHostId) return undefined
+  return { hostId: session.remoteHostId, workspace: session.remoteWorkspace }
+}
+
+/** 会话是否「正在忙」——破坏性操作（归档、空闲回收、关标签）的统一拦截口径。
  *
  * 判据不能只看「有没有帧流入」：`lastFrameAt` 只在收到帧时前进，而下面几种
  * 状态期间帧流可以长时间为空，光靠帧间隔会把「正在执行」误判成「闲置」：
@@ -838,7 +862,7 @@ export const UI_REQUEST_LIVENESS_MS = 60 * 60_000
  * taskRunState）：这两者正常运行时都有帧流在动——detached 子代理推进度、
  * 后台任务完成都会发帧——所以「帧流静默满一小时」本身就是它们已经消失的证据。
  * **注意**：原先注释写「子智能体靠 get_subagents 归并自愈」，那是错的——
- * refreshSubagents 全仓只有会话启动与 SubagentPanel 挂载两个调用点，
+ * refreshSubagents 全仓只有会话启动、SubagentPanel 挂载与插话失败后三处调用点，
  * 没有任何定时刷新，自愈路径事实上不存在。
  */
 export const STALE_BUSY_MS = 60 * 60_000
@@ -892,6 +916,7 @@ export function hasLiveWork(session: OmpSession | null | undefined): boolean {
   // null = 进程还活着，0 与非 0 = 已退出（两种都要拦）。
   // 真值判断会漏掉 exitCode===0（正常退出），!== null 会误伤 undefined。
   if (status.exitCode != null) return false
+  if (status.recoveryPhase === 'recovering') return true
   if (status.streaming || status.awaitingResponse) return true
   // subagents / messages 走 ?? []：本函数被界面多处与测试直接调用，
   // 不能假设调用方构造的是完整的 createTranscriptState（缺字段时判成不在跑，
@@ -942,7 +967,7 @@ function hasRunningTool(session: OmpSession): boolean {
  * 帧流静默满 STALE_BUSY_MS 本身就是它已经消失的证据。
  *
  * 原先这里刻意不设界，理由是「自愈靠 get_subagents 归并」——该假设经核实不成立：
- * refreshSubagents 全仓只有会话启动与 SubagentPanel 挂载两处调用，没有定时刷新。
+ * refreshSubagents 全仓只有会话启动、SubagentPanel 挂载与插话失败后三处调用，没有定时刷新。
  */
 function hasRunningSubagent(session: OmpSession): boolean {
   if (!session.state.subagents.some((agent) => agent.status === 'running')) return false

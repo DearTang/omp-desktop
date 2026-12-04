@@ -11,6 +11,7 @@ import type { ZcodeProxyInfo } from '@/config/ompProviders'
 import type { ProjectStackSnapshot, SkillCatalogUserPatch } from '@/config/skillCatalog'
 import type {
   AppPerfSnapshot,
+  OmpDaemonUnitsSnapshot,
   CapabilitiesSnapshot,
   SkillFilesSnapshot,
   LoginCaptureProfile,
@@ -121,6 +122,8 @@ export interface AgentStartOptions {
   extraDirs?: string[]
   /** 禁用能力聚合出的工具排除清单（Rust 端映射为 --tools 白名单） */
   excludedTools?: string[]
+  /** 精确内置工具白名单（搭配 cliFlags 的 --no-tools，供只读临时会话使用） */
+  allowedTools?: string[]
   /** 追加到 omp 系统提示词的文本（Rust 端映射为 --append-system-prompt，如输出语言偏好） */
   appendSystemPrompt?: string
   /** HTTP 代理地址（Rust 端注入 HTTP(S)_PROXY 环境变量） */
@@ -147,6 +150,11 @@ export interface AgentStartOptions {
    * 只对当前进程生效：不改 `mcp.json`，重开会话即回到默认集（白名单默认空）。
    */
   mcpAllowed?: string[]
+  /** 远程开发：已配置主机 id 与远端绝对工作区；桌面本地专用 */
+  remoteHostId?: string
+  remoteWorkspace?: string
+  /** 已确认接管残留工作区锁 */
+  remoteForce?: boolean
 }
 
 export interface SavedTranscriptOutput {
@@ -500,6 +508,14 @@ export function openInApp(target: OmpOpenTarget, path: string): Promise<void> {
   return invokeCommand('open_in_app', { target, path })
 }
 
+/**
+ * 用系统默认关联程序打开文件（图片 → 看图，.html → 浏览器，目录 → 文件管理器）。
+ * 可执行/脚本扩展名由 Rust 侧拒绝。
+ */
+export function openFile(path: string): Promise<void> {
+  return invokeCommand('open_file', { path })
+}
+
 /** 用系统默认浏览器打开 http(s) 链接（Rust 侧只放行 http/https） */
 export function openExternalUrl(url: string): Promise<void> {
   return invokeCommand('open_url', { url })
@@ -604,6 +620,23 @@ export function appLogTail(bytes?: number): Promise<LogTail> {
   return invokeCommand<LogTail>('app_log_tail', { bytes: bytes ?? null })
 }
 
+/** 会话恢复诊断时间线（固定扫描 ~/.omp/logs/omp.*.log，最多 200 条）。 */
+export interface OmpSessionTimelineEntry {
+  at: string
+  level: string
+  message: string
+  pid: number
+}
+
+export function readOmpSessionTimeline(sessionId: string): Promise<OmpSessionTimelineEntry[]> {
+  return invokeCommand<OmpSessionTimelineEntry[]>('read_omp_session_timeline', { sessionId })
+}
+
+/** 远程 Web 端回传脱敏错误摘要；Rust 只接受 warn/error */
+export function remoteClientLog(level: 'warn' | 'error', message: string, context: Record<string, unknown>): Promise<void> {
+  return invokeCommand<void>('remote_client_log', { level, message, context })
+}
+
 export function getUsageStats(): Promise<UsageStats> {
   return invokeCommand<UsageStats>('get_usage_stats')
 }
@@ -616,6 +649,10 @@ export function getUsageStats(): Promise<UsageStats> {
  */
 export function appPerfSnapshot(): Promise<AppPerfSnapshot> {
   return invokeCommand<AppPerfSnapshot>('app_perf_snapshot')
+}
+
+export function ompDaemonUnits(): Promise<OmpDaemonUnitsSnapshot> {
+  return invokeCommand<OmpDaemonUnitsSnapshot>('omp_daemon_units')
 }
 
 /** 桌宠窗口开关（Rust 侧懒创建/隐藏，与悬浮球同机制） */

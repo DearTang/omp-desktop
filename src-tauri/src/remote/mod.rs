@@ -75,6 +75,44 @@ fn is_loopback_url(url: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost")
 }
 
+/// relay 地址 →（主机, 端口）。`wss` 缺省 443、`ws` 缺省 80，剥掉 userinfo 与路径。
+///
+/// 自己解析而不是交给 tungstenite：TCP 必须由 `proxy::connect_tunnel` 建
+/// （应用代理只在那一层生效），而 `connect_async*` 不接受外部流。
+fn relay_endpoint(url: &str) -> Result<(String, u16), String> {
+    let (scheme, rest) = url
+        .trim()
+        .split_once("://")
+        .ok_or_else(|| "远程服务地址无效".to_string())?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // userinfo（`wss://user:pass@host`）不属于连接目标
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let default_port = if scheme.eq_ignore_ascii_case("wss") { 443 } else { 80 };
+
+    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+        // IPv6 字面量：`[::1]:8443`
+        let (host, tail) = inner
+            .split_once(']')
+            .ok_or_else(|| "远程服务地址无效".to_string())?;
+        (host, tail.strip_prefix(':').map(str::to_string))
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port.to_string())),
+            None => (authority, None),
+        }
+    };
+    if host.is_empty() {
+        return Err("远程服务地址无效".to_string());
+    }
+    let port = match port {
+        Some(raw) if !raw.is_empty() => raw
+            .parse()
+            .map_err(|_| "远程服务地址端口无效".to_string())?,
+        _ => default_port,
+    };
+    Ok((host.to_string(), port))
+}
+
 /// 毫秒时间戳 → 可读文本。只用于日志与快照里的「到期」说明。
 fn format_millis(value: i64) -> String {
     if value <= 0 {
@@ -1331,6 +1369,8 @@ impl RemoteHub {
             return Err("远程服务地址必须以 wss:// 开头（凭据不允许明文传输）".into());
         }
 
+        let (host, port) = relay_endpoint(&url)?;
+
         let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
             // 默认 64 MiB。异常或恶意的中转推一个大帧，桌面端会先把它整个
             // 分配下来才轮到 MAX_PAYLOAD_BYTES 那一关生效——限制必须落在
@@ -1338,13 +1378,27 @@ impl RemoteHub {
             max_message_size: Some(MAX_PAYLOAD_BYTES),
             ..Default::default()
         };
-        // 连接超时：目标不可达时 TCP connect 会挂到系统级超时（Windows 上
-        // 约两分钟），这期间既进不了 select! 也感知不到 stop()，退避形同虚设。
-        // 第三个参数是 enable_nagle（connect_async 内部也传 true），
-        // 帧大小上限走 WebSocketConfig。
+        // 连接超时：目标（或代理）不可达时 TCP connect 会挂到系统级超时
+        // （Windows 上约两分钟），这期间既进不了 select! 也感知不到 stop()，
+        // 退避形同虚设。上限同时罩住隧道建立、TLS 与 WebSocket 握手三段。
+        // 帧大小上限走 WebSocketConfig，Nagle 由 `proxy::connect_tunnel` 关掉。
         let (stream, _) = tokio::time::timeout(
             Duration::from_secs(15),
-            tokio_tungstenite::connect_async_with_config(&url, Some(config), true),
+            async {
+                // TCP 由 `proxy::connect_tunnel` 建（代理启用时经 HTTP CONNECT /
+                // SOCKS5 隧道），WebSocket 与 TLS 握手在它给出的流上完成。
+                // 直接交给 `connect_async*` 的话它会自己 `TcpStream::connect`，
+                // 完全绕过设置页的应用代理。
+                let socket = crate::proxy::connect_tunnel(&host, port).await?;
+                tokio_tungstenite::client_async_tls_with_config(
+                    &url,
+                    socket,
+                    Some(config),
+                    None,
+                )
+                .await
+                .map_err(|error| std::io::Error::other(error.to_string()))
+            },
         )
         .await
         .map_err(|_| "连接远程服务超时（15 秒）".to_string())?
@@ -2054,6 +2108,40 @@ mod tests {
         ] {
             assert!(!is_loopback_url(bad), "非回环地址不应放行明文：{bad}");
         }
+    }
+
+    /// relay 地址解析：TCP 由自建隧道建立，主机/端口必须从这里取对
+    #[test]
+    fn relay_endpoint_parses_host_and_port() {
+        assert_eq!(
+            relay_endpoint("wss://relay.example.com/ws").unwrap(),
+            ("relay.example.com".to_string(), 443)
+        );
+        assert_eq!(
+            relay_endpoint("wss://relay.example.com:8443/ws").unwrap(),
+            ("relay.example.com".to_string(), 8443)
+        );
+        assert_eq!(
+            relay_endpoint("ws://127.0.0.1:8787").unwrap(),
+            ("127.0.0.1".to_string(), 8787)
+        );
+        // IPv6 字面量：方括号只属于 URL，连接目标不带
+        assert_eq!(
+            relay_endpoint("wss://[::1]:9000/ws").unwrap(),
+            ("::1".to_string(), 9000)
+        );
+        assert_eq!(
+            relay_endpoint("wss://[::1]/ws").unwrap(),
+            ("::1".to_string(), 443)
+        );
+        // userinfo 不属于连接目标
+        assert_eq!(
+            relay_endpoint("wss://user:pw@relay.example.com/ws").unwrap(),
+            ("relay.example.com".to_string(), 443)
+        );
+        assert!(relay_endpoint("relay.example.com/ws").is_err());
+        assert!(relay_endpoint("wss://").is_err());
+        assert!(relay_endpoint("wss://relay.example.com:abc/ws").is_err());
     }
 
     #[test]

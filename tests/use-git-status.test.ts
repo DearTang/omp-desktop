@@ -6,14 +6,17 @@
  * 2. 工作区清空后在途的旧响应作废：否则迟到后会把刚清空的 status 盖回去。
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { KeepAlive, defineComponent, h, ref } from 'vue'
+import { KeepAlive, defineComponent, h, ref, type Ref } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import type { GitStatus } from '@/api/omp/types'
 import { useWorkspaceGitStatus, type WorkspaceGitStatusSource } from '@/views/workbench/components/use-git-status'
+import { remoteGitStatus, type RemoteFileScope } from '@/services/omp/remote-dev'
 
 const mocks = vi.hoisted(() => ({ gitStatus: vi.fn() }))
 
 vi.mock('@/api/omp/commands', () => ({ gitStatus: mocks.gitStatus }))
+vi.mock('@/api/omp/bridge', () => ({ canInvokeCommands: () => true }))
+vi.mock('@/services/omp/remote-dev', () => ({ remoteGitStatus: vi.fn() }))
 
 function statusOf(repoRoot: string): GitStatus {
   return {
@@ -32,12 +35,12 @@ function statusOf(repoRoot: string): GitStatus {
 }
 
 /** 把 composable 装进 KeepAlive 里的宿主组件（与文件树在工作台里的真实位置一致） */
-function mountHost(initialDir: string) {
+function mountHost(initialDir: string, scope?: Ref<RemoteFileScope | undefined>) {
   const dir = ref(initialDir)
   const host: { source?: WorkspaceGitStatusSource } = {}
   const Consumer = defineComponent({
     setup() {
-      host.source = useWorkspaceGitStatus(() => dir.value)
+      host.source = useWorkspaceGitStatus(() => dir.value, () => scope?.value)
       return () => h('div')
     },
   })
@@ -63,6 +66,29 @@ describe('useWorkspaceGitStatus', () => {
 
     expect(mocks.gitStatus).toHaveBeenCalledTimes(1)
     wrapper.unmount()
+  })
+
+  it('切到远端后停止本机轮询，并按新 scope 拉取一次远端状态', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.mocked(remoteGitStatus).mockResolvedValue({
+        repoRoot: '/srv/app', isRepository: false, branch: '', changes: [],
+      })
+      const scope = ref<RemoteFileScope | undefined>(undefined)
+      const { wrapper } = mountHost('F:/a', scope)
+      await flushPromises()
+      expect(mocks.gitStatus).toHaveBeenCalledTimes(1)
+
+      scope.value = { hostId: 'host-a', workspace: 'F:/a' }
+      await flushPromises()
+      expect(vi.mocked(remoteGitStatus)).toHaveBeenCalledTimes(1)
+
+      await vi.advanceTimersByTimeAsync(20_000)
+      expect(vi.mocked(remoteGitStatus)).toHaveBeenCalledTimes(1)
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('工作区清空后，在途的旧响应不把 status 盖回去', async () => {

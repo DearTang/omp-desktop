@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -92,8 +93,8 @@ pub struct FileStamp {
 }
 
 /// 一条失败记录（已脱敏、已归一）
-#[derive(Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase", default)]
 pub struct FailureRecord {
     /// 来源会话文件绝对路径：增量重扫时按它整组替换
     pub file: String,
@@ -104,10 +105,16 @@ pub struct FailureRecord {
     pub fp: String,
     pub cmd: String,
     pub err: String,
+    /// 该行所属 omp 版本；旧记录/无版本行缺失
+    #[serde(default)]
+    pub omp_version: String,
+    /// 扫描时的桌面应用构建 ID
+    #[serde(default)]
+    pub app_build: String,
 }
 
 /// 聚合后的候选（前端蒸馏的输入）
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Candidate {
     pub fp: String,
@@ -117,15 +124,24 @@ pub struct Candidate {
     pub first_seen: i64,
     pub last_seen: i64,
     pub samples: Vec<CandidateSample>,
+    /// 候选包含版本未知的旧记录，不能断言已完成版本过滤
+    #[serde(default)]
+    pub unknown_version_included: bool,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase", default)]
 pub struct CandidateSample {
     pub cmd: String,
     pub err: String,
     pub ts: i64,
     pub cwd: String,
+    /// 样本来源 omp 版本；旧记录/未知版本为空
+    #[serde(default)]
+    pub omp_version: String,
+    /// 扫描时的桌面应用构建 ID
+    #[serde(default)]
+    pub app_build: String,
 }
 
 #[derive(Serialize)]
@@ -146,11 +162,30 @@ pub struct ScanResult {
     pub scanned_files: usize,
     pub skipped_files: usize,
     pub total_records: usize,
+    /// 探测到的当前 omp 版本；空串表示版本未知
+    pub current_omp_version: String,
+    /// 当前版本已知且没有版本未知记录参与候选
+    pub version_filter_complete: bool,
+}
+
+/// 规则应用前后的失败统计。只描述相关性，不证明因果。
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleImpact {
+    pub before_count: usize,
+    pub after_count: usize,
+    pub before_per_day: f64,
+    pub after_per_day: f64,
+    /// 基线为 0 或观察期不足 7 天时为 null
+    pub change_percent: Option<f64>,
+    /// 窗口内经过的自然日数，含没有失败的日子（各最多 7）
+    pub before_days: usize,
+    pub after_days: usize,
 }
 
 /// 蒸馏产物：一条待确认的规则
-#[derive(Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Suggestion {
     pub id: String,
     /// 来源指纹（防幻觉：必须出现在候选集里）
@@ -180,6 +215,15 @@ pub struct Suggestion {
     /// 证据快照：来源失败的命令与错误，用于事后追溯「为什么会有这条规则」
     #[serde(default)]
     pub evidence: Vec<CandidateSample>,
+    /// 应用时的桌面应用构建；旧记录可能为空
+    #[serde(default)]
+    pub applied_app_build: String,
+    /// 应用时的 omp 版本；旧记录可能为空
+    #[serde(default)]
+    pub applied_omp_version: String,
+    /// 读取建议时按原始记录计算，不落盘
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub impact: Option<RuleImpact>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -543,6 +587,18 @@ pub(crate) fn parse_session_text(
 ) -> Vec<FailureRecord> {
     let mut starts: HashMap<String, (String, String)> = HashMap::new();
     let mut records = Vec::new();
+    // 会话头可能没有 runtime；先取文件里第一次出现的版本作为缺省值，
+    // 后续无版本的行仍沿用真实来源，而不是猜成当前安装版本。
+    let mut header_version = String::new();
+    for line in text.lines().take(8) {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if let Some(version) = runtime_version(&value) {
+            header_version = version;
+            break;
+        }
+    }
 
     for line in text.lines() {
         if line.trim().is_empty() {
@@ -616,10 +672,48 @@ pub(crate) fn parse_session_text(
             fp: fingerprint(command),
             cmd: first_line_limited(&redact(command)),
             err,
+            omp_version: runtime_version(&value).unwrap_or_else(|| header_version.clone()),
+            app_build: crate::logging::app_build_id().to_string(),
         });
     }
 
     records
+}
+
+fn runtime_version(value: &Value) -> Option<String> {
+    value
+        .get("runtime")
+        .and_then(|runtime| runtime.get("version"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|version| !version.is_empty())
+        .map(str::to_string)
+}
+
+/// `version_probe_sync` 可能带可读后缀；会话里只有裸版本号，比较时统一提取。
+fn current_omp_version() -> String {
+    current_omp_version_from(&crate::omp_env::version_probe_sync())
+}
+
+fn current_omp_version_from(text: &str) -> String {
+    if text.starts_with("探测失败") {
+        return String::new();
+    }
+    let token = text
+        .split(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_')))
+        .find(|token| {
+            token.contains('.')
+                && token
+                    .split(['.', '-', '_'])
+                    .take(3)
+                    .filter(|part| !part.is_empty())
+                    .count() == 3
+                && token
+                    .split(['.', '-', '_'])
+                    .take(3)
+                    .all(|part| part.bytes().all(|byte| byte.is_ascii_digit()))
+        });
+    token.unwrap_or_default().to_string()
 }
 
 /// toolResult 的 content 是 `[{type:"text", text:"..."}]`；也容忍纯字符串。
@@ -680,11 +774,24 @@ pub(crate) const AUTO_THRESHOLDS: Thresholds = Thresholds {
     days: AUTO_MIN_DAYS,
 };
 
+#[cfg(test)]
 pub(crate) fn aggregate_with(
     records: &[FailureRecord],
     rejected: &[String],
     thresholds: &Thresholds,
 ) -> Vec<Candidate> {
+    aggregate_filtered(records, rejected, thresholds, "", &[]).0
+}
+
+/// 当前 omp 版本已知时排除异版本记录；未知版本保留并标记，不能宣称过滤完成。
+/// 已应用（含停用）的指纹不再进入候选，但原始记录仍供成效统计使用。
+fn aggregate_filtered(
+    records: &[FailureRecord],
+    rejected: &[String],
+    thresholds: &Thresholds,
+    current_version: &str,
+    applied_fps: &[String],
+) -> (Vec<Candidate>, bool) {
     struct Bucket {
         occurrences: usize,
         sessions: BTreeSet<String>,
@@ -692,12 +799,24 @@ pub(crate) fn aggregate_with(
         first_seen: i64,
         last_seen: i64,
         samples: Vec<CandidateSample>,
+        unknown_version: bool,
     }
     let mut buckets: BTreeMap<String, Bucket> = BTreeMap::new();
+    let mut unknown_version = false;
     for record in records {
-        if rejected.iter().any(|fp| fp == &record.fp) {
+        if rejected.iter().any(|fp| fp == &record.fp)
+            || applied_fps.iter().any(|fp| fp == &record.fp)
+        {
             continue;
         }
+        // 只有明确的异版本才排除；版本未知的记录保留并标记，避免静默漏掉旧客户端数据。
+        if !current_version.is_empty()
+            && !record.omp_version.is_empty()
+            && record.omp_version != current_version
+        {
+            continue;
+        }
+        unknown_version |= record.omp_version.is_empty();
         let bucket = buckets.entry(record.fp.clone()).or_insert_with(|| Bucket {
             occurrences: 0,
             sessions: BTreeSet::new(),
@@ -705,7 +824,9 @@ pub(crate) fn aggregate_with(
             first_seen: record.ts,
             last_seen: record.ts,
             samples: Vec::new(),
+            unknown_version: record.omp_version.is_empty(),
         });
+        bucket.unknown_version |= record.omp_version.is_empty();
         bucket.occurrences += 1;
         bucket.sessions.insert(record.sid.clone());
         bucket.days.insert(day_of(record.ts));
@@ -717,6 +838,8 @@ pub(crate) fn aggregate_with(
                 err: record.err.clone(),
                 ts: record.ts,
                 cwd: record.cwd.clone(),
+                omp_version: record.omp_version.clone(),
+                app_build: record.app_build.clone(),
             });
         }
     }
@@ -736,10 +859,100 @@ pub(crate) fn aggregate_with(
             first_seen: bucket.first_seen,
             last_seen: bucket.last_seen,
             samples: bucket.samples,
+            unknown_version_included: bucket.unknown_version,
         })
         .collect();
     out.sort_by(|a, b| b.occurrences.cmp(&a.occurrences).then(a.fp.cmp(&b.fp)));
-    out
+    (out, unknown_version)
+}
+
+fn applied_fps(items: &[Suggestion]) -> Vec<String> {
+    items
+        .iter()
+        .filter(|item| matches!(item.status.as_str(), "applied" | "disabled"))
+        .map(|item| item.fp.clone())
+        .collect()
+}
+
+/// 同指纹、同应用 omp 版本的原始记录；基线固定 7 天，观察期最多 7 天且只计已过去部分。
+fn rule_impact(item: &Suggestion, records: &[FailureRecord], last_scan_at: i64) -> RuleImpact {
+    rule_impact_at(item, records, chrono::Utc::now().timestamp_millis(), last_scan_at)
+}
+
+fn rule_impact_at(item: &Suggestion, records: &[FailureRecord], now: i64, last_scan_at: i64) -> RuleImpact {
+    const WINDOW_MS: i64 = 7 * 86_400_000;
+    let matched = |record: &FailureRecord| {
+        record.fp == item.fp
+            && record.ts < item.applied_at
+            && (item.applied_omp_version.is_empty()
+                || record.omp_version == item.applied_omp_version)
+    };
+    let before_days = if item.applied_at <= 0 {
+        0
+    } else {
+        7
+    };
+    let observed_through = now.min(last_scan_at);
+    let after_days = if item.applied_at <= 0
+        || item.applied_omp_version.is_empty()
+        || last_scan_at < item.applied_at
+    {
+        0
+    } else {
+        let applied_day = chrono::DateTime::from_timestamp_millis(item.applied_at)
+            .map(|value| value.date_naive().num_days_from_ce())
+            .unwrap_or(0);
+        let observed_day = chrono::DateTime::from_timestamp_millis(observed_through)
+            .map(|value| value.date_naive().num_days_from_ce())
+            .unwrap_or(0);
+        (observed_day.saturating_sub(applied_day) + 1).min(7) as usize
+    };
+    let before_count = records
+        .iter()
+        .filter(|record| {
+            matched(record)
+                && record.ts >= item.applied_at.saturating_sub(WINDOW_MS)
+        })
+        .count();
+    let after_count = records
+        .iter()
+        .filter(|record| {
+            record.fp == item.fp
+                && record.ts >= item.applied_at
+                && record.ts < item.applied_at.saturating_add(WINDOW_MS)
+                && record.ts <= now
+                && (item.applied_omp_version.is_empty()
+                    || record.omp_version == item.applied_omp_version)
+        })
+        .count();
+    let before_per_day = if before_days == 0 {
+        0.0
+    } else {
+        before_count as f64 / before_days as f64
+    };
+    let after_per_day = if after_days == 0 || item.applied_omp_version.is_empty() {
+        0.0
+    } else {
+        after_count as f64 / after_days as f64
+    };
+    let change_percent = if before_count == 0
+        || after_days < 7
+        || observed_through - item.applied_at < WINDOW_MS
+        || before_days == 0
+    {
+        None
+    } else {
+        Some((1.0 - after_per_day / before_per_day) * 100.0)
+    };
+    RuleImpact {
+        before_count,
+        after_count,
+        before_per_day,
+        after_per_day,
+        change_percent,
+        before_days,
+        after_days,
+    }
 }
 
 fn day_of(ts: i64) -> String {
@@ -1151,12 +1364,24 @@ fn scan_impl_with(
     write_records(app, &records)?;
     write_state(app, &latest)?;
 
-    let candidates = aggregate_with(&records, &suggestions.rejected_fps, thresholds);
+    let current_version = current_omp_version();
+    let (candidates, unknown_version) = aggregate_filtered(
+        &records,
+        &suggestions.rejected_fps,
+        thresholds,
+        &current_version,
+        &applied_fps(&suggestions.items),
+    );
+    let version_filter_complete = !current_version.is_empty()
+        && !unknown_version
+        && !candidates.iter().any(|item| item.unknown_version_included);
     Ok(ScanResult {
         candidates,
         scanned_files: scanned,
         skipped_files: skipped,
         total_records: records.len(),
+        current_omp_version: current_version,
+        version_filter_complete,
     })
 }
 
@@ -1279,6 +1504,8 @@ pub async fn evolution_blocklist(app: tauri::AppHandle) -> Result<Vec<BlockEntry
                     err: record.err.clone(),
                     ts: record.ts,
                     cwd: record.cwd.clone(),
+                    omp_version: record.omp_version.clone(),
+                    app_build: record.app_build.clone(),
                 })
                 .collect();
             out.push(BlockEntry {
@@ -1461,6 +1688,7 @@ pub async fn evolution_enable(
             return Err("该规则已在生效中".to_string());
         }
         let item = file.items[index].clone();
+        let current_version = current_omp_version();
         crate::context_files::ensure_import(&item.scope, cwd.as_deref())?;
         let entry = crate::context_files::load_entry(
             crate::context_files::EVOLVED_KIND,
@@ -1486,6 +1714,8 @@ pub async fn evolution_enable(
         file.items[index].status = "applied".to_string();
         file.items[index].kind = crate::context_files::EVOLVED_KIND.to_string();
         file.items[index].applied_at = chrono::Utc::now().timestamp_millis();
+        file.items[index].applied_app_build = crate::logging::app_build_id().to_string();
+        file.items[index].applied_omp_version = current_version;
         file.items[index].target_path = saved.path.clone();
         file.items[index].line_no = line_no;
         write_suggestions(&app, &file)?;
@@ -1529,7 +1759,20 @@ pub async fn evolution_auto_apply(
         }
         let records = read_records(&app);
         let mut file = read_suggestions(&app)?;
-        let candidates = aggregate_with(&records, &file.rejected_fps, &AUTO_THRESHOLDS);
+        let current_version = current_omp_version();
+        let (candidates, unknown_version) = aggregate_filtered(
+            &records,
+            &file.rejected_fps,
+            &AUTO_THRESHOLDS,
+            &current_version,
+            &applied_fps(&file.items),
+        );
+        if current_version.is_empty()
+            || unknown_version
+            || candidates.iter().any(|item| item.unknown_version_included)
+        {
+            return Err("当前 omp 版本或候选版本未知，自动写入已跳过".into());
+        }
 
         let mut applied = 0usize;
         let mut rejected: Vec<String> = Vec::new();
@@ -1603,6 +1846,8 @@ pub async fn evolution_auto_apply(
             };
             item.status = "applied".to_string();
             item.applied_at = chrono::Utc::now().timestamp_millis();
+            item.applied_app_build = crate::logging::app_build_id().to_string();
+            item.applied_omp_version = current_version.clone();
             item.target_path = saved.path.clone();
             item.line_no = line_no;
             file.items.push(item);
@@ -1634,7 +1879,17 @@ pub async fn evolution_auto_apply(
 
 #[tauri::command]
 pub async fn evolution_list_suggestions(app: tauri::AppHandle) -> Result<SuggestionsFile, String> {
-    tauri::async_runtime::spawn_blocking(move || read_suggestions(&app))
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = read_state(&app);
+        let records = read_records(&app);
+        let mut file = read_suggestions(&app)?;
+        for item in &mut file.items {
+            if item.status == "applied" && item.applied_at > 0 {
+                item.impact = Some(rule_impact(item, &records, state.last_scan_at));
+            }
+        }
+        Ok(file)
+    })
         .await
         .map_err(|err| format!("读取演化建议任务异常：{err}"))?
 }
@@ -1656,7 +1911,14 @@ pub async fn evolution_save_suggestions(
         }
         let records = read_records(&app);
         let mut file = read_suggestions(&app)?;
-        let candidates = aggregate_with(&records, &file.rejected_fps, &MANUAL_THRESHOLDS);
+        let current_version = current_omp_version();
+        let (candidates, _) = aggregate_filtered(
+            &records,
+            &file.rejected_fps,
+            &MANUAL_THRESHOLDS,
+            &current_version,
+            &applied_fps(&file.items),
+        );
 
         let mut saved = 0usize;
         let mut rejected: Vec<String> = Vec::new();
@@ -1684,6 +1946,12 @@ pub async fn evolution_save_suggestions(
                 rejected.push(format!("{}：已存在同一来源的建议", item.fp));
                 continue;
             }
+            // 模型输出的 evidence 不可信；原始记录按候选指纹补齐，最多 3 条。
+            item.evidence = candidates
+                .iter()
+                .find(|candidate| candidate.fp == item.fp)
+                .map(|candidate| candidate.samples.clone())
+                .unwrap_or_default();
             // 项目级去重必须读**该项目**的文件：不传 cwd 时 load_entry 必然失败，
             // 去重会静默失效、同一规则被反复提议
             let entry = crate::context_files::load_entry(&item.kind, &item.scope, cwd.as_deref());
@@ -1735,6 +2003,7 @@ pub async fn evolution_apply(
         }
         let item = file.items[index].clone();
         let text = text_override.unwrap_or_else(|| item.text.clone());
+        let current_version = current_omp_version();
 
         // 先确保导入行存在：没有 `@AGENTS.evolved.md` 时，专属文件写得再对也不生效
         let imported = crate::context_files::ensure_import(&item.scope, cwd.as_deref())?;
@@ -1750,6 +2019,8 @@ pub async fn evolution_apply(
             file.items[index].status = "applied".to_string();
             file.items[index].kind = crate::context_files::EVOLVED_KIND.to_string();
             file.items[index].applied_at = chrono::Utc::now().timestamp_millis();
+            file.items[index].applied_app_build = crate::logging::app_build_id().to_string();
+            file.items[index].applied_omp_version = current_version.clone();
             file.items[index].target_path = entry.path.clone();
             file.items[index].line_no = find_rule_line(&entry.content, &text);
             write_suggestions(&app, &file)?;
@@ -1771,6 +2042,8 @@ pub async fn evolution_apply(
         file.items[index].kind = crate::context_files::EVOLVED_KIND.to_string();
         file.items[index].text = text;
         file.items[index].applied_at = chrono::Utc::now().timestamp_millis();
+        file.items[index].applied_app_build = crate::logging::app_build_id().to_string();
+        file.items[index].applied_omp_version = current_version.clone();
         file.items[index].target_path = saved.path.clone();
         file.items[index].line_no = line_no;
         write_suggestions(&app, &file)?;
@@ -1817,6 +2090,10 @@ mod tests {
     use super::*;
 
     fn record(ts: i64, sid: &str, fp: &str) -> FailureRecord {
+        record_version(ts, sid, fp, "18.12.2")
+    }
+
+    fn record_version(ts: i64, sid: &str, fp: &str, version: &str) -> FailureRecord {
         FailureRecord {
             file: format!("/sessions/{sid}.jsonl"),
             ts,
@@ -1826,6 +2103,8 @@ mod tests {
             fp: fp.to_string(),
             cmd: "dir | head".to_string(),
             err: "'head' 不是内部或外部命令".to_string(),
+            omp_version: version.to_string(),
+            app_build: "build-1".to_string(),
         }
     }
 
@@ -1872,6 +2151,7 @@ mod tests {
             target_path: String::new(),
             line_no: 0,
             evidence: Vec::new(),
+            ..Suggestion::default()
         };
         let candidates = vec![Candidate {
             fp: "fp1".to_string(),
@@ -1881,6 +2161,7 @@ mod tests {
             first_seen: 0,
             last_seen: 0,
             samples: Vec::new(),
+            unknown_version_included: false,
         }];
         assert!(validate_suggestion(&suggestion, &candidates, "").is_ok());
         // 写手写 AGENTS.md 的旧类型必须被挡掉：那会覆盖用户正文
@@ -2017,6 +2298,133 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_filters_known_mismatched_versions() {
+        let day = 86_400_000i64;
+        let records = vec![
+            record_version(0, "a", "f1", "18.12.2"),
+            record_version(day, "a", "f1", "18.12.2"),
+            record_version(2 * day, "b", "f1", "18.12.2"),
+            record_version(0, "a", "f2", "18.11.0"),
+            record_version(day, "a", "f2", "18.12.2"),
+            record_version(2 * day, "b", "f2", "18.12.2"),
+            record_version(0, "a", "f3", "18.11.0"),
+            record_version(day, "a", "f3", "18.11.0"),
+            record_version(2 * day, "b", "f3", "18.11.0"),
+        ];
+        let (candidates, unknown) =
+            aggregate_filtered(&records, &[], &MANUAL_THRESHOLDS, "18.12.2", &[]);
+        assert!(!unknown);
+        assert!(candidates.iter().all(|item| item.fp != "f3"));
+        assert_eq!(candidates.iter().find(|item| item.fp == "f1").unwrap().occurrences, 3);
+
+        // 已应用指纹不再进入候选，但记录本身没有被删除或改写。
+        let mut records = records;
+        records.push(record_version(0, "a", "f4", "18.12.2"));
+        records.push(record_version(day, "a", "f4", "18.12.2"));
+        records.push(record_version(2 * day, "b", "f4", "18.12.2"));
+        let (candidates, _) =
+            aggregate_filtered(&records, &[], &MANUAL_THRESHOLDS, "18.12.2", &["f4".to_string()]);
+        assert!(candidates.iter().all(|item| item.fp != "f4"));
+        assert_eq!(records.iter().filter(|record| record.fp == "f4").count(), 3);
+    }
+
+    #[test]
+    fn aggregate_keeps_unknown_versions_and_marks_them() {
+        let day = 86_400_000i64;
+        let base = 1_700_000_000_000i64;
+        let records = vec![
+            record_version(base, "a", "f1", ""),
+            record_version(base + day, "a", "f1", ""),
+            record_version(base + 2 * day, "b", "f1", ""),
+            record_version(base, "a", "f2", "18.11.0"),
+            record_version(base + day, "a", "f2", "18.11.0"),
+            record_version(base + 2 * day, "b", "f2", "18.11.0"),
+        ];
+        let (candidates, unknown) =
+            aggregate_filtered(&records, &[], &MANUAL_THRESHOLDS, "18.12.2", &[]);
+        assert!(unknown, "版本未知记录进入候选，不能宣称过滤完成");
+        assert_eq!(candidates.len(), 1, "{candidates:?}");
+        assert!(candidates[0].unknown_version_included);
+        assert_eq!(candidates[0].occurrences, 3);
+        assert_eq!(candidates[0].samples[0].omp_version, "");
+        assert_eq!(candidates[0].samples[0].app_build, "build-1");
+
+        // 当前版本也未知：所有记录保留，所有候选都要标记。
+        let (candidates, unknown) = aggregate_filtered(&records, &[], &MANUAL_THRESHOLDS, "", &[]);
+        assert!(unknown);
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates.iter().all(|item| item.unknown_version_included || item.fp == "f2"), "{candidates:?}");
+    }
+
+    #[test]
+    fn impact_uses_seven_day_windows_and_same_fingerprint_version() {
+        let day = 86_400_000i64;
+        let applied_at = 30 * day + 43_200_000;
+        let now = applied_at + 7 * day;
+        let mut item = Suggestion {
+            fp: "f1".to_string(),
+            status: "applied".to_string(),
+            applied_at,
+            applied_omp_version: "18.12.2".to_string(),
+            ..Suggestion::default()
+        };
+        let mut records = vec![
+            record_version(applied_at - day, "a", "f1", "18.12.2"),
+            record_version(applied_at - 2 * day, "a", "f1", "18.12.2"),
+            record_version(applied_at - 3 * day, "a", "f1", "18.12.2"),
+            record_version(applied_at - 4 * day, "a", "f1", "18.12.2"),
+            record_version(applied_at + day, "a", "f1", "18.12.2"),
+            record_version(applied_at + 2 * day, "a", "f1", "18.12.2"),
+        ];
+        // 边界外、异版本、异指纹都不计入。
+        records.push(record_version(applied_at - 8 * day, "a", "f1", "18.12.2"));
+        records.push(record_version(applied_at + day, "a", "f1", "18.11.0"));
+        records.push(record_version(applied_at + day, "a", "f2", "18.12.2"));
+        let impact = rule_impact_at(&item, &records, now, applied_at + 7 * day);
+        assert_eq!(impact.before_count, 4);
+        assert_eq!(impact.after_count, 2);
+        assert_eq!(impact.before_days, 7);
+        assert_eq!(impact.after_days, 7);
+        assert!((impact.before_per_day - 4.0 / 7.0).abs() < 1e-9);
+        assert!((impact.after_per_day - 2.0 / 7.0).abs() < 1e-9);
+        assert!((impact.change_percent.unwrap() - 50.0).abs() < 1e-9, "{impact:?}");
+
+        // 未满 7 天：保留原始计数/日均，但不给出变化百分比。
+        let partial = rule_impact_at(&item, &records, applied_at + 3 * day, applied_at + 3 * day);
+        assert_eq!(partial.after_days, 4);
+        assert_eq!(partial.after_count, 2);
+        assert_eq!(partial.change_percent, None);
+        assert!((partial.after_per_day - 0.5).abs() < 1e-9);
+
+        // 基线为 0：无法计算下降比例。
+        let zero = rule_impact_at(&item, &[record(applied_at + day, "a", "f1")], now, applied_at + 7 * day);
+        assert_eq!(zero.before_count, 0);
+        assert_eq!(zero.change_percent, None);
+
+        // 历史条目没有版本：只能退化为同指纹统计，不能冒充版本内统计。
+        item.applied_omp_version.clear();
+        let legacy = rule_impact_at(&item, &records, now, applied_at + 7 * day);
+        assert_eq!(legacy.after_count, 3);
+        assert_eq!(legacy.after_days, 0, "历史条目无法限定同版本观察期");
+        assert_eq!(legacy.after_per_day, 0.0);
+        assert_eq!(legacy.change_percent, None);
+
+        // 长时间未扫描：旧记录不能充当观察期数据，否则零失败会伪造 100% 改善。
+        item.applied_omp_version = "18.12.2".to_string();
+        let stale = rule_impact_at(&item, &records, now, applied_at + 2 * day);
+        assert_eq!(stale.after_days, 3);
+        assert_eq!(stale.change_percent, None);
+    }
+
+    #[test]
+    fn version_probe_accepts_only_semantic_version_tokens() {
+        assert_eq!(current_omp_version_from("omp 18.12.2（退出码 0）"), "18.12.2");
+        assert_eq!(current_omp_version_from("omp/19.3.0-beta.1"), "19.3.0-beta.1");
+        assert_eq!(current_omp_version_from("探测失败：cli.js: 拒绝访问"), "");
+        assert_eq!(current_omp_version_from(""), "");
+    }
+
+    #[test]
     fn parse_pairs_start_with_result() {
         let text = [
             r#"{"type":"session","cwd":"F:/proj"}"#,
@@ -2029,9 +2437,28 @@ mod tests {
 
         let records = parse_session_text(&text, "/x/2026-01-01T00-00-00-000Z_abc.jsonl", 0, "F:/proj");
         assert_eq!(records.len(), 1, "只收失败且能配到命令的条目");
+        assert!(records[0].omp_version.is_empty());
+        assert_eq!(records[0].app_build, crate::logging::app_build_id());
         assert_eq!(records[0].cmd, "dir | head");
         assert_eq!(records[0].sid, "abc");
         assert!(records[0].ts > 0);
+    }
+
+    #[test]
+    fn parse_uses_each_runtime_version_with_header_fallback() {
+        let text = [
+            r#"{"type":"session","runtime":{"version":"18.11.0"}}"#,
+            r#"{"type":"custom","customType":"tool_execution_start","data":{"toolCallId":"c1","toolName":"bash","args":{"command":"dir | head"}}}"#,
+            r#"{"type":"message","runtime":{"version":"18.12.2"},"message":{"role":"toolResult","toolCallId":"c1","toolName":"bash","isError":true,"content":"'head' 不是内部或外部命令"}}"#,
+            r#"{"type":"custom","customType":"tool_execution_start","data":{"toolCallId":"c2","toolName":"bash","args":{"command":"dir | head"}}}"#,
+            r#"{"type":"message","message":{"role":"toolResult","toolCallId":"c2","toolName":"bash","isError":true,"content":"'head' 不是内部或外部命令"}}"#,
+        ]
+        .join("\n");
+        let records = parse_session_text(&text, "/x/s.jsonl", 0, "");
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].omp_version, "18.12.2", "当前行版本优先");
+        assert_eq!(records[1].omp_version, "18.11.0", "缺行版本时回落会话头");
+        assert!(records.iter().all(|record| record.app_build == crate::logging::app_build_id()));
     }
 
     #[test]
@@ -2157,6 +2584,7 @@ mod tests {
             first_seen: 0,
             last_seen: 0,
             samples: Vec::new(),
+            unknown_version_included: false,
         }];
         let mut suggestion = Suggestion {
             id: "x".into(),
@@ -2172,6 +2600,7 @@ mod tests {
             target_path: String::new(),
             line_no: 0,
             evidence: Vec::new(),
+            ..Suggestion::default()
         };
         assert!(validate_suggestion(&suggestion, &candidates, "").is_ok());
 

@@ -29,6 +29,7 @@ import { MyIcon } from '@/components/MyUI'
 import { listCapabilities } from '@/api/omp/commands'
 import { fallbackSlashCommands } from '@/services/omp/skill-commands'
 import { formatTokenCount } from '@/utils/format'
+import { deriveRuntimeCapabilities } from '@/services/omp/runtime-capabilities'
 import ExtensionWidgetCards from './ExtensionWidgetCards.vue'
 import {
   MCP_DEVICE_REF,
@@ -65,6 +66,8 @@ const emit = defineEmits<{
    * 用户级 `enabledServers` 名单解禁它，否则 overlay 剔不掉也加不回来。
    */
   'toggle-session-mcp': [name: string, allowed: boolean, unlisted: boolean]
+  /** 运行只读的 omp 命令（如 /memory view、/workflows） */
+  'run-command': [command: string]
 }>()
 
 const { t } = useLocale()
@@ -321,6 +324,17 @@ function sessionOffHint(name: string, globallyEnabled: boolean): string {
 
 /** 没有扩展在说话就不占位：空一块比不渲染更难解释 */
 const hasExt = computed(() => props.statuses.length > 0 || props.widgets.length > 0)
+
+/** omp 当前会话真实注册的工具与命令，不另建第二套能力注册表 */
+const runtimeCapabilities = computed(() =>
+  deriveRuntimeCapabilities(props.status.runtimeTools ?? [], props.commands),
+)
+
+function runtimeStatusLabel(status: (typeof runtimeCapabilities.value)[number]['status']): string {
+  if (status === 'tool') return t('omp.capRuntimeTool')
+  if (status === 'command') return t('omp.capRuntimeCommand')
+  return t('omp.capRuntimeUnavailable')
+}
 </script>
 
 <template>
@@ -330,6 +344,27 @@ const hasExt = computed(() => props.statuses.length > 0 || props.widgets.length 
       <el-radio-button value="used">{{ t('omp.capPanelUsed') }}</el-radio-button>
       <el-radio-button value="all">{{ t('omp.capPanelAll') }}</el-radio-button>
     </el-radio-group>
+
+    <section class="panel-section runtime-section">
+      <div class="section-head">
+        <MyIcon name="Blocks" class="section-icon" />
+        <span class="section-title">{{ t('omp.capRuntimeTitle') }}</span>
+      </div>
+      <ul class="entry-list runtime-list">
+        <li v-for="cap in runtimeCapabilities" :key="cap.key" class="entry-item runtime-row">
+          <span class="entry-name">{{ t(cap.labelKey) }}</span>
+          <span class="entry-meta" :class="`is-${cap.status}`">{{ runtimeStatusLabel(cap.status) }}</span>
+          <button
+            v-if="cap.action && cap.status !== 'unavailable'"
+            type="button"
+            class="runtime-action"
+            @click="emit('run-command', cap.action!)"
+          >{{ t('omp.capRuntimeRun') }}</button>
+          <span v-else class="runtime-command">{{ cap.command }}</span>
+        </li>
+      </ul>
+      <p class="panel-hint">{{ t('omp.capRuntimeHint') }}</p>
+    </section>
 
     <template v-if="scope === 'used'">
       <p v-if="usedSkills.length === 0 && usedMcp.length === 0 && !sessionToggleable.length" class="panel-hint">
@@ -356,7 +391,7 @@ const hasExt = computed(() => props.statuses.length > 0 || props.widgets.length 
           <span class="section-title">{{ t('omp.capPanelMcp') }}</span>
           <span v-if="mcpRows.length" class="section-count">{{ mcpRows.length }}</span>
         </div>
-        <ul v-if="mcpRows.length" class="entry-list">
+        <ul v-if="mcpRows.length" class="entry-list mcp-usage-list">
           <li v-for="row in mcpRows" :key="row.server" class="entry-item">
             <span class="entry-name" :title="row.server">{{ row.server }}</span>
             <span class="entry-meta">
@@ -559,6 +594,53 @@ const hasExt = computed(() => props.statuses.length > 0 || props.widgets.length 
   font-family: $font-mono;
   font-size: var(--font-size-metadata);
   color: var(--text-tertiary);
+}
+
+.runtime-row {
+  align-items: center;
+}
+
+.runtime-row .entry-meta.is-tool {
+  color: var(--success);
+}
+
+.runtime-row .entry-meta.is-command {
+  color: var(--info);
+}
+
+.runtime-row .entry-meta.is-unavailable {
+  color: var(--text-disabled);
+}
+
+.runtime-action,
+.runtime-command {
+  flex-shrink: 0;
+  margin-left: auto;
+  font-size: var(--font-size-metadata);
+}
+
+.runtime-action {
+  padding: 2px $space-2;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-sm;
+  background: transparent;
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.runtime-action:hover {
+  border-color: var(--accent);
+  background: var(--accent-subtle);
+}
+
+.runtime-action:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.runtime-command {
+  color: var(--text-disabled);
+  font-family: var(--font-mono);
 }
 
 /* 本会话启停段：与上方「已挂载」清单拉开一档，避免看成同一份数据的两列 */

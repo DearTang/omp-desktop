@@ -26,23 +26,19 @@ use std::ptr;
 use windows_sys::Win32::Foundation::HANDLE;
 #[cfg(windows)]
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-};
-#[cfg(all(test, windows))]
-use windows_sys::Win32::System::JobObjects::{
-    JobObjectBasicAccountingInformation, QueryInformationJobObject,
-    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 #[cfg(windows)]
 use crate::omp_bin::{omp_session_command_line, resolve_omp_direct_launch, OmpLaunch};
-
 #[cfg(not(windows))]
 use crate::omp_bin::spawn_omp;
+use crate::remote_host::{remote_shell_script, shell_quote, ssh_command, RemoteHost};
 
 #[derive(Debug, Clone, Copy)]
 pub struct SessionExit {
@@ -115,17 +111,11 @@ impl SessionJob {
     }
 
     /// 把已启动的会话根进程挂进本 Job，其后代随之纳入 KILL_ON_JOB_CLOSE。
-    ///
-    /// 改用 `std::process::Command` 后不再能靠 `PROC_THREAD_ATTRIBUTE_JOB_LIST` 在
-    /// 创建时就原子归组，只能 spawn 后补挂；omp 启动到补挂之间极短，且工具子进程
-    /// 都在其后代链上，仍会被一并回收。
     fn attach(&self, child: &Child) -> io::Result<()> {
         self.attach_handle(child.as_raw_handle())
     }
 
-    /// 同 `attach`，但接受裸句柄：终端的 Child 来自 portable-pty，不是
-    /// `std::process::Child`，只暴露 `as_raw_handle()`。
-    #[cfg(windows)]
+    /// 接受 portable-pty 等只暴露裸句柄的子进程。
     pub(crate) fn attach_handle(
         &self,
         handle: std::os::windows::io::RawHandle,
@@ -142,7 +132,6 @@ impl SessionJob {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(crate) fn active_processes(&self) -> io::Result<u32> {
         let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
         let ok = unsafe {
@@ -160,7 +149,6 @@ impl SessionJob {
         Ok(info.ActiveProcesses)
     }
 }
-
 #[cfg(not(windows))]
 impl SessionJob {
     pub(crate) fn new() -> Result<Self, String> {
@@ -169,6 +157,10 @@ impl SessionJob {
 
     pub fn terminate(&self) -> std::io::Result<()> {
         Ok(())
+    }
+
+    pub(crate) fn active_processes(&self) -> std::io::Result<u32> {
+        Ok(0)
     }
 }
 
@@ -276,10 +268,75 @@ pub fn spawn_omp_session(
     for (key, value) in extra_env {
         command.env(key, value);
     }
+    spawn_session_command(command, "omp")
+}
+
+/// 远程 omp 仍是同一个 stdio RPC 进程，只把本机 spawn 换成系统 ssh。
+/// 参数在远端 shell 上逐个转义；workspace/profile 也来自同一份主机配置。
+pub fn spawn_remote_omp_session(
+    host: &RemoteHost,
+    args: &[&str],
+    workspace: &str,
+    profile: Option<&str>,
+    lease_dir: Option<&str>,
+) -> Result<SessionSpawn, String> {
+    let mut command_line = vec!["omp".to_string()];
+    if let Some(profile) = profile.map(str::trim).filter(|value| !value.is_empty()) {
+        command_line.push("--profile".into());
+        command_line.push(profile.to_string());
+    }
+    command_line.extend(args.iter().map(|arg| (*arg).to_string()));
+    let script = remote_session_script(&command_line, workspace, lease_dir);
+    let command = ssh_command(host, &remote_shell_script(&script));
+    spawn_session_command(command, "远程 omp")
+}
+
+fn remote_session_script(command_line: &[String], workspace: &str, lease_dir: Option<&str>) -> String {
+    let quoted_args = command_line
+        .iter()
+        .map(|arg| shell_quote(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if let Some(dir) = lease_dir {
+        return format!(
+            "{}\ncd \"$_omp_path\" || exit 4\n\
+             lock={dir}\n\
+             token=$(cat \"$lock/token\" 2>/dev/null) || exit 5\n\
+             [ -n \"$token\" ] || exit 5\n\
+             exec 3<&0\n\
+             {release_commands}\n\
+             {tree}\n\
+             _omp_stop_session() {{\n\
+               _omp_signal_tree \"$child\" TERM\n\
+               _omp_stop_wait=0\n\
+               while [ \"$_omp_stop_wait\" -lt 40 ] && kill -0 \"$child\" 2>/dev/null; do sleep 0.05; _omp_stop_wait=$((_omp_stop_wait + 1)); done\n\
+               _omp_signal_tree \"$child\" KILL\n\
+               kill -9 \"$child\" 2>/dev/null || true\n\
+               wait \"$child\" 2>/dev/null || true\n\
+               _omp_release_session\n\
+             }}\n\
+             trap '_omp_stop_session' EXIT\n\
+             trap 'exit 143' TERM\n\
+             trap 'exit 130' INT\n\
+             trap 'exit 129' HUP\n\
+             {quoted_args} <&3 &\n\
+             child=$!\n\
+             printf '%s' \"$child\" > \"$lock/pid\" || exit 5\n\
+             printf '%s' \"$(ps -p \"$child\" -o lstart= 2>/dev/null || true)\" > \"$lock/start\" || exit 5\n\
+             wait \"$child\"",
+            crate::remote_host::remote_path_setup(workspace),
+            dir = shell_quote(dir),
+            release_commands = format!("{}\n{}", crate::remote_host::lease_guard_script(), crate::remote_host::release_session_commands()),
+            tree = crate::remote_host::terminate_process_tree_script(),
+        )
+    }
+    format!("{}\ncd \"$_omp_path\" || exit 4\n{quoted_args}", crate::remote_host::remote_path_setup(workspace))
+}
+
+pub(crate) fn spawn_session_command(mut command: std::process::Command, label: &str) -> Result<SessionSpawn, String> {
     // Windows 统一加 CREATE_NO_WINDOW：GUI 进程拉起控制台子进程会弹黑窗。
     #[cfg(windows)]
     command.creation_flags(CREATE_NO_WINDOW);
-
     // 挂上 Job 之前的任何一步失败都会让子进程走 ? 早退，而 Rust 的 Child 不带
     // kill-on-drop —— 那会留下一个没人管的 omp 进程（还在写盘、占端口）。
     // 显式守卫兜住，注册成功后再 take 走所有权。
@@ -291,8 +348,12 @@ pub fn spawn_omp_session(
             .spawn()
             .map_err(|error| {
                 format!(
-                    "启动 omp 失败：{error}{}",
-                    crate::omp_env::spawn_enoent_hint(&error)
+                    "启动{label}失败：{error}{}",
+                    if label == "omp" {
+                        crate::omp_env::spawn_enoent_hint(&error)
+                    } else {
+                        String::new()
+                    }
                 )
             })?,
     ));
@@ -301,7 +362,6 @@ pub fn spawn_omp_session(
     #[cfg(windows)]
     job.attach(guard.0.as_ref().expect("刚 spawn，必然存在"))
         .map_err(|error| format!("把 omp 会话挂入 Job 失败：{error}"))?;
-
     let (id, stdin, stdout, stderr) = {
         let child = guard.0.as_mut().expect("刚 spawn，必然存在");
         let id = child.id();
@@ -325,6 +385,34 @@ pub fn spawn_omp_session(
         stdout,
         stderr,
     })
+}
+
+/// 探活子进程使用与真实会话相同的 Job 生命周期，返回仍持有的 Job。
+pub(crate) fn spawn_probe_command(mut command: std::process::Command) -> Result<(Child, SessionJob), String> {
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("启动 MCP 探活失败：{error}"))?;
+    #[cfg(windows)]
+    {
+        let job = SessionJob::new().map_err(|error| {
+            let _ = crate::omp_bin::kill_process_tree(&mut child);
+            format!("创建 MCP 探活 Job 失败：{error}")
+        })?;
+        if let Err(error) = job.attach(&child) {
+            let _ = crate::omp_bin::kill_process_tree(&mut child);
+            return Err(format!("把 MCP 探活挂入 Job 失败：{error}"));
+        }
+        Ok((child, job))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok((child, SessionJob))
+    }
 }
 
 /// 早退时终止子进程；`take()` 走之后守卫即失效，不再干预。
@@ -512,6 +600,59 @@ fn validate_arg(arg: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(all(test, unix))]
+mod remote_shell_tests {
+    use super::*;
+    use std::fs;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn remote_managed_shell_terminates_child_and_releases_lease_on_term() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let home = std::env::temp_dir().join(format!("omp-remote-shell-{}-{nonce}", std::process::id()));
+        let workspace = home.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let lock = home.join("lease.lock");
+        fs::create_dir_all(&lock).unwrap();
+        fs::write(lock.join("token"), "session-a").unwrap();
+        fs::write(lock.join("owner.json"), r#"{"deviceId":"audit"}"#).unwrap();
+        let marker = home.join("child.pid");
+        let fake_omp = home.join("omp");
+        fs::write(&fake_omp, format!("#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nsleep 30\n", marker.display())).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_omp, fs::Permissions::from_mode(0o755)).unwrap();
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![home.clone()];
+        paths.extend(std::env::split_paths(&old_path));
+        let script = remote_session_script(
+            &["omp".into(), "--mode".into(), "rpc-ui".into()],
+            workspace.to_str().unwrap(),
+            lock.to_str(),
+        );
+        let mut shell = Command::new("sh")
+            .arg("-c").arg(&script)
+            .env("HOME", &home).env("PATH", std::env::join_paths(paths).unwrap())
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !marker.exists() {
+            assert!(std::time::Instant::now() < deadline, "子进程未启动");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let child_pid: i32 = fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
+        Command::new("sh").arg("-c").arg(format!("kill -TERM {}", shell.id())).status().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while lock.exists() {
+            assert!(std::time::Instant::now() < deadline, "托管 shell 未释放租约");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = shell.wait();
+        let alive = Command::new("sh").arg("-c").arg(format!("kill -0 {child_pid} 2>/dev/null")).status().unwrap().success();
+        assert!(!alive, "远端 omp 子进程仍存活");
+        let _ = fs::remove_dir_all(home);
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -656,6 +797,15 @@ mod tests {
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         lock(&LOCK)
+    }
+
+    #[test]
+    fn remote_session_script_signals_the_whole_process_tree() {
+        let script = remote_session_script(&["omp".into(), "--mode".into(), "rpc-ui".into()], "/srv/app", Some("/locks/app.lock"));
+        assert!(script.contains("_omp_signal_tree \"$child\" TERM"));
+        assert!(script.contains("_omp_signal_tree \"$child\" KILL"));
+        assert!(script.contains("ps -eo pid=,ppid="));
+        assert!(!script.contains("kill \"$child\" 2>/dev/null || true"));
     }
 
     #[test]

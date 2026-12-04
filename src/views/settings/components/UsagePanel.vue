@@ -19,7 +19,7 @@
  * 注：Coding Plan 配额与使用统计无关，已迁至设置 → 基础（配额本身仍由托盘 /
  * 悬浮球消费，不在这里重复展示）。
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useLocale } from '@/composables/useLocale'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
@@ -142,7 +142,19 @@ onMounted(() => {
   // 路径直接挂载（工作台跳转），读一次保证别名表不是空的
   void settingsStore.ensureProviders()
   void load()
+  document.addEventListener('visibilitychange', reloadWhenVisible)
+  window.addEventListener('focus', reloadWhenVisible)
 })
+
+onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', reloadWhenVisible)
+  window.removeEventListener('focus', reloadWhenVisible)
+})
+
+/** 面板开着时统计不会自己变；切回窗口补拉一次（与手动刷新按钮同口径） */
+function reloadWhenVisible(): void {
+  if (document.visibilityState === 'visible' && !loading.value) void load()
+}
 
 // 设置页被 keep-alive 缓存：再次点「使用统计」入口不会重新挂载，靠信号重拉
 watch(usageRefreshTick, () => {

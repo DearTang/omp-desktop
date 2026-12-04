@@ -2,8 +2,7 @@
  * omp 全局配置（`~/.omp/agent/config.yml`）的可选值清单。
  *
  * 取值来源：omp 官方设置参考 docs/settings.md ——
- * modelRoles 角色名、symbolPreset / memory.backend / tools.approvalMode 枚举、
- * providers.webSearchOrder 的搜索 Provider id 列表。
+ * modelRoles 角色名、symbolPreset / memory.backend / tools.approvalMode 枚举。
  */
 export const OMP_MODEL_ROLES = ['default', 'smol', 'slow', 'vision', 'plan', 'commit', 'tiny', 'task', 'advisor'] as const
 export type OmpModelRole = (typeof OMP_MODEL_ROLES)[number]
@@ -29,35 +28,6 @@ export type OmpMarketplaceAutoUpdate = (typeof OMP_MARKETPLACE_AUTO_UPDATE)[numb
 
 export const OMP_ROLE_STORAGE = ['global', 'project'] as const
 export type OmpRoleStorage = (typeof OMP_ROLE_STORAGE)[number]
-
-/** `providers.webSearchOrder` / `webSearchExclude` 可用的搜索 Provider id */
-export const OMP_WEB_SEARCH_PROVIDERS = [
-  'perplexity',
-  'gemini',
-  'anthropic',
-  'codex',
-  'xai',
-  'zai',
-  'exa',
-  'tinyfish',
-  'jina',
-  'kagi',
-  'tavily',
-  'firecrawl',
-  'brave',
-  'kimi',
-  'parallel',
-  'synthetic',
-  'ollama',
-  'searxng',
-  'startpage',
-  'duckduckgo',
-  'keenable',
-  'ecosia',
-  'google',
-  'mojeek',
-  'public',
-] as const
 
 /** omp 内置主题默认值（未配置时使用） */
 export const OMP_DEFAULT_THEME_DARK = 'titanium'

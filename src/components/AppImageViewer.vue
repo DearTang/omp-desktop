@@ -25,6 +25,8 @@ const props = withDefaults(
     zIndex?: number
     /** 工具条旁展示的说明（如输入栏里的文件名） */
     caption?: string
+    /** 打开预览的缩略图；关闭后把焦点还给它 */
+    opener?: HTMLElement | null
   }>(),
   { initialIndex: 0, zIndex: 2500, caption: '' },
 )
@@ -130,12 +132,36 @@ function onImageDblClick(): void {
   else fitToWindow()
 }
 
-/* ---------- 拖拽平移 ---------- */
+/* ---------- 拖拽平移 / 双指缩放 ---------- */
 
-let activePointer: number | null = null
+const pointers = new Map<number, { x: number; y: number }>()
 let startPointer = { x: 0, y: 0 }
 let startOffset = { x: 0, y: 0 }
+let pinch: { distance: number; midpoint: { x: number; y: number }; scale: number; offset: { x: number; y: number } } | null = null
 let moved = false
+
+function startPinch(): void {
+  const [a, b] = [...pointers.values()]
+  if (!a || !b) return
+  const rect = stageRef.value?.getBoundingClientRect()
+  pinch = {
+    distance: Math.hypot(b.x - a.x, b.y - a.y),
+    midpoint: {
+      x: (a.x + b.x) / 2 - (rect ? rect.left + rect.width / 2 : window.innerWidth / 2),
+      y: (a.y + b.y) / 2 - (rect ? rect.top + rect.height / 2 : window.innerHeight / 2),
+    },
+    scale: scale.value,
+    offset: { ...offset.value },
+  }
+  dragging.value = false
+}
+
+function beginPan(event: PointerEvent): void {
+  startPointer = { x: event.clientX, y: event.clientY }
+  startOffset = { ...offset.value }
+  moved = false
+  dragging.value = true
+}
 
 function clampOffset(next: { x: number; y: number }): { x: number; y: number } {
   const { width, height } = natural.value
@@ -153,37 +179,65 @@ function clampOffset(next: { x: number; y: number }): { x: number; y: number } {
 }
 
 function onStagePointerDown(event: PointerEvent): void {
-  if (event.button !== 0) return
-  // 工具条 / 关闭 / 切换按钮上的按下不进入拖拽
+  if (event.button !== 0 && event.pointerType !== 'touch') return
+  // 工具条 / 关闭 / 切换按钮上的按下不进入手势
   if ((event.target as HTMLElement).closest('[data-viewer-ui]')) return
-  activePointer = event.pointerId
-  startPointer = { x: event.clientX, y: event.clientY }
-  startOffset = { ...offset.value }
-  moved = false
-  dragging.value = true
+  pointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
+  if (pointers.size === 1) beginPan(event)
+  else if (pointers.size === 2) startPinch()
   // setPointerCapture 在老环境 / happy-dom 可能缺：拖拽丢失捕捉只是体验退化，不该报错
   stageRef.value?.setPointerCapture?.(event.pointerId)
 }
 
 function onStagePointerMove(event: PointerEvent): void {
-  if (activePointer !== event.pointerId) return
+  if (!pointers.has(event.pointerId)) return
+  pointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
+  if (pinch && pointers.size >= 2) {
+    const [a, b] = [...pointers.values()]
+    const distance = Math.hypot(b.x - a.x, b.y - a.y)
+    const rect = stageRef.value?.getBoundingClientRect()
+    const centerX = rect ? rect.left + rect.width / 2 : window.innerWidth / 2
+    const centerY = rect ? rect.top + rect.height / 2 : window.innerHeight / 2
+    const midpoint = { x: (a.x + b.x) / 2 - centerX, y: (a.y + b.y) / 2 - centerY }
+    // 两指中点指向的图片点在缩放前后都停在同一个屏幕位置
+    const ratio = pinch.distance > 0 ? distance / pinch.distance : 1
+    const nextScale = Math.min(MAX_SCALE, Math.max(MIN_SCALE, pinch.scale * ratio))
+    offset.value = {
+      x: midpoint.x - (pinch.midpoint.x - pinch.offset.x) * (nextScale / pinch.scale),
+      y: midpoint.y - (pinch.midpoint.y - pinch.offset.y) * (nextScale / pinch.scale),
+    }
+    scale.value = nextScale
+    moved = touched.value = true
+    return
+  }
+  if (pointers.size !== 1) return
   const dx = event.clientX - startPointer.x
   const dy = event.clientY - startPointer.y
   if (!moved && Math.hypot(dx, dy) < 4) return
-  moved = true
-  touched.value = true
+  moved = touched.value = true
   offset.value = clampOffset({ x: startOffset.x + dx, y: startOffset.y + dy })
 }
 
 function onStagePointerUp(event: PointerEvent): void {
-  if (activePointer !== event.pointerId) return
-  const hitUi = !!(event.target as HTMLElement).closest('[data-viewer-ui]')
-  const hitImage = !!(event.target as HTMLElement).closest('img')
-  const isBackdropClick = !moved && !hitUi && !hitImage
-  activePointer = null
-  dragging.value = false
-  // 点空白处关闭（未发生拖动才算「点」）
-  if (isBackdropClick) emit('close')
+  if (!pointers.delete(event.pointerId)) return
+  const wasMultitouch = pointers.size > 0 || pinch !== null
+  if (pointers.size === 0) {
+    pinch = null
+    dragging.value = false
+    const hitUi = !!(event.target as HTMLElement).closest('[data-viewer-ui]')
+    const hitImage = !!(event.target as HTMLElement).closest('img')
+    // 双指抬起或取消的最后一指不能当成空白点击
+    if (!wasMultitouch && !moved && !hitUi && !hitImage) emit('close')
+    return
+  }
+  // 一根手指取消后另一根仍可继续拖，不遗留 grabbing
+  const [remaining] = [...pointers.values()]
+  if (remaining) {
+    pinch = null
+    beginPan({ clientX: remaining.x, clientY: remaining.y } as PointerEvent)
+    // 多指手势的最后一指抬起不能退化成空白点击
+    moved = wasMultitouch
+  }
 }
 
 /* ---------- 滚轮缩放 ---------- */
@@ -245,9 +299,18 @@ onMounted(() => {
   stageRef.value?.focus()
 })
 
+function restoreOpenerFocus(): void {
+  const opener = props.opener
+  if (opener?.isConnected) opener.focus()
+}
+
 onBeforeUnmount(() => {
   window.removeEventListener('resize', onWindowResize)
   window.removeEventListener('keydown', onKeydown, true)
+  dragging.value = false
+  pointers.clear()
+  pinch = null
+  restoreOpenerFocus()
 })
 </script>
 
@@ -378,6 +441,7 @@ onBeforeUnmount(() => {
   background: rgba(0, 0, 0, 0.78);
   outline: none;
   user-select: none;
+  touch-action: none;
 }
 
 .viewer-image {
@@ -493,7 +557,7 @@ onBeforeUnmount(() => {
 
 .viewer-toolbar {
   position: absolute;
-  bottom: $space-4;
+  bottom: calc(#{$space-4} + env(safe-area-inset-bottom, 0px));
   left: 50%;
   transform: translateX(-50%);
   display: flex;
@@ -558,5 +622,19 @@ onBeforeUnmount(() => {
   height: 16px;
   margin: 0 4px;
   background: rgba(255, 255, 255, 0.16);
+}
+
+/* 桌面保持紧凑；触屏窄窗口扩大命中区，图标本身不跟着变大。 */
+@media (max-width: 820px), (pointer: coarse) {
+  .viewer-close,
+  .viewer-nav {
+    width: 44px;
+    height: 44px;
+  }
+
+  .viewer-tool {
+    min-width: 44px;
+    height: 44px;
+  }
 }
 </style>

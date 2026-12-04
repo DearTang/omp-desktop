@@ -45,6 +45,7 @@ import {
 import { useAppUpdateStore } from '@/stores/modules/app-update'
 import { PROSE_THEME_SYSTEM, proseThemesFor } from '@/config/proseThemes'
 import { useOmpHealth } from '@/composables/useOmpHealth'
+import { filterSettingsGroups } from '@/services/omp/settings-search'
 import { useOmpProjectsStore, RECYCLE_RETENTION_OPTIONS } from '@/stores/modules/omp-projects'
 import { useGlobalStore } from '@/stores/modules/global'
 import {
@@ -66,6 +67,7 @@ import AutoFallbackSection from './components/AutoFallbackSection.vue'
 import AppearanceThemePanel from './components/AppearanceThemePanel.vue'
 import ProseThemePanel from './components/ProseThemePanel.vue'
 import RemoteControlPanel from './components/RemoteControlPanel.vue'
+import RemoteHostsPanel from './components/RemoteHostsPanel.vue'
 import AutoSwitchPanel from './components/AutoSwitchPanel.vue'
 import CommandsPanel from './components/CommandsPanel.vue'
 import HooksPanel from './components/HooksPanel.vue'
@@ -399,10 +401,11 @@ onMounted(() => {
   void ensureModelCatalogFresh().catch(() => undefined)
 })
 
-const sectionKeys = ['basic', 'projects', 'appearance', 'terminal', 'shortcuts', 'model', 'context', 'evolution', 'autoSwitch', 'autoRetry', 'prompts', 'personas', 'ompConfig', 'subagents', 'mcp', 'skills', 'commands', 'hooks', 'tools', 'plugins', 'usage', 'remote', 'about'] as const
+const sectionKeys = ['basic', 'projects', 'appearance', 'terminal', 'shortcuts', 'model', 'context', 'evolution', 'remoteDev', 'autoSwitch', 'autoRetry', 'prompts', 'personas', 'ompConfig', 'subagents', 'mcp', 'skills', 'commands', 'hooks', 'tools', 'plugins', 'usage', 'remote', 'about'] as const
 type SectionKey = (typeof sectionKeys)[number]
 
 const activeKey = ref<SectionKey>('basic')
+const sectionKeyword = ref('')
 
 /** 左栏切分区：点「使用统计」时无条件重拉（已停在该分区也要刷新） */
 function selectSection(key: SectionKey): void {
@@ -505,7 +508,9 @@ watch(
   { immediate: true },
 )
 
-const sections = computed<SettingsSection[]>(() => [
+type SearchableSettingsSection = SettingsSection & { searchTerms?: string[] }
+
+const sections = computed<SearchableSettingsSection[]>(() => [
   { key: 'basic', label: t('omp.settingsBasic'), icon: 'FolderOpened' },
   // 项目管理：集中登记 / 编辑 / 归档项目（侧栏只显示有会话或被登记的项目）
   { key: 'projects', label: t('omp.settingsProjects'), icon: 'Collection' },
@@ -517,12 +522,18 @@ const sections = computed<SettingsSection[]>(() => [
   // 自进化建议：原挂在上下文文件分区下方，两块内容混在一页（文件编辑 + 会话扫描提炼），
   // 2026-10-30 拆成独立分区。标签复用面板内那个词条，不新造一份。
   { key: 'evolution', label: t('omp.evolutionTitle'), icon: 'MagicStick' },
+  { key: 'remoteDev', label: t('omp.remoteDev.title'), icon: 'Monitor' },
   { key: 'autoSwitch', label: t('omp.settingsAutoSwitch'), icon: 'Promotion' },
   { key: 'autoRetry', label: t('omp.autoRetryTitle'), icon: 'RefreshRight' },
   { key: 'prompts', label: t('omp.settingsPrompts'), icon: 'ChatLineSquare' },
   // 人格库：与提示词管理同分区时两条列表混在一页（快捷指令 vs 角色覆盖），拆开各占一页
   { key: 'personas', label: t('omp.personaPanelTitle'), icon: 'User' },
-  { key: 'ompConfig', label: t('omp.settingsOmpConfig'), icon: 'Setting' },
+  {
+    key: 'ompConfig',
+    label: t('omp.settingsOmpConfig'),
+    icon: 'Setting',
+    searchTerms: [t('omp.configTabMemory'), t('omp.configTabTools'), t('omp.configTabProviders'), t('omp.configTabContext')],
+  },
   { key: 'subagents', label: t('omp.settingsSubagents'), icon: 'Ai' },
   { key: 'mcp', label: t('omp.settingsMcp'), icon: 'Connection' },
   { key: 'skills', label: t('omp.settingsSkills'), icon: 'Collection' },
@@ -537,17 +548,18 @@ const sections = computed<SettingsSection[]>(() => [
 
 /** 左侧菜单分组（对齐 zcode-assistant 排版）：组标题不可点，仅做视觉分区 */
 const SECTION_GROUPS: Array<{ titleKey: 'omp.settingsGroupGeneral' | 'omp.settingsGroupAgent' | 'omp.settingsGroupData'; keys: SectionKey[] }> = [
-  { titleKey: 'omp.settingsGroupGeneral', keys: ['basic', 'projects', 'appearance', 'terminal', 'shortcuts', 'model', 'context', 'evolution'] },
+  { titleKey: 'omp.settingsGroupGeneral', keys: ['basic', 'projects', 'appearance', 'terminal', 'shortcuts', 'model', 'context', 'evolution', 'remoteDev'] },
   { titleKey: 'omp.settingsGroupAgent', keys: ['autoSwitch', 'autoRetry', 'prompts', 'personas', 'ompConfig', 'subagents', 'mcp', 'skills', 'commands', 'hooks', 'tools', 'plugins'] },
   { titleKey: 'omp.settingsGroupData', keys: ['usage', 'remote', 'about'] },
 ]
 
 const sectionGroups = computed(() => {
   const byKey = new Map(sections.value.map((section) => [section.key, section]))
-  return SECTION_GROUPS.map((group) => ({
+  const groups = SECTION_GROUPS.map((group) => ({
     titleKey: group.titleKey,
-    items: group.keys.map((key) => byKey.get(key)).filter((item): item is SettingsSection => item !== undefined),
+    items: group.keys.map((key) => byKey.get(key)).filter((item): item is SearchableSettingsSection => item !== undefined),
   }))
+  return filterSettingsGroups(groups, sectionKeyword.value)
 })
 
 const activeSection = computed(() => sections.value.find((section) => section.key === activeKey.value) ?? null)
@@ -853,6 +865,14 @@ function backToWorkbench() {
         {{ t('omp.backToWorkbench') }}
       </MyButton>
       <span class="topbar-title">{{ t('nav.settings') }}</span>
+      <MyInput
+        v-model="sectionKeyword"
+        class="settings-search"
+        size="small"
+        clearable
+        :placeholder="t('omp.settingsSearchPlaceholder')"
+        :aria-label="t('omp.settingsSearchPlaceholder')"
+      />
     </div>
 
     <!-- 左侧分组菜单 + 右侧内容（对齐 zcode-assistant 排版：组标题 + 页标题） -->
@@ -874,6 +894,9 @@ function backToWorkbench() {
             <span class="settings-nav-label">{{ section.label }}</span>
           </button>
         </template>
+        <p v-if="sectionKeyword.trim() && !sectionGroups.length" class="settings-search-empty">
+          {{ t('omp.settingsSearchEmpty') }}
+        </p>
       </nav>
 
       <div class="settings-content" :class="{ 'is-model': activeKey === 'model' }">
@@ -1310,7 +1333,7 @@ function backToWorkbench() {
         </section>
       </template>
 
-      <template v-if="activeKey == 'appearance'">
+      <template v-if="activeKey === 'appearance'">
         <!-- 外观主题：整套外观的命名快照，放分区最顶——用户先挑一套再微调，
              比拖完 13 个控件才发现「刚才那套更好」再回头找要省事 -->
         <section class="settings-block">
@@ -1629,82 +1652,86 @@ function backToWorkbench() {
       </template>
 
       <!-- 项目管理：集中增删改与归档入口（侧栏项目右键是快捷通道，这里是管理视图） -->
-      <ProjectsPanel v-if="activeKey == 'projects'" />
+      <ProjectsPanel v-if="activeKey === 'projects'" />
 
-      <template v-if="activeKey == 'terminal'">
+      <template v-if="activeKey === 'terminal'">
         <TerminalPanel />
       </template>
 
-      <template v-else-if="activeKey == 'shortcuts'">
+      <template v-else-if="activeKey === 'shortcuts'">
         <ShortcutsPanel />
       </template>
 
       <!-- 模型管理 / 上下文文件：缓存面板实例，切换分组不丢未保存草稿（离开页面仍走保存确认守卫） -->
       <KeepAlive>
-        <ModelsPanel v-if="activeKey == 'model'" />
-        <ContextFilesPanel v-else-if="activeKey == 'context'" />
+        <ModelsPanel v-if="activeKey === 'model'" />
+        <ContextFilesPanel v-else-if="activeKey === 'context'" />
       </KeepAlive>
 
       <!-- 自进化建议：独立分区（无编辑器草稿，不需要 KeepAlive）。
            2026-10-30 前它挂在上下文分区下方，一页里两块内容。 -->
-      <EvolutionPanel v-if="activeKey == 'evolution'" />
+      <EvolutionPanel v-if="activeKey === 'evolution'" />
 
-      <template v-if="activeKey == 'autoSwitch'">
+      <template v-if="activeKey === 'autoSwitch'">
         <AutoSwitchPanel />
       </template>
 
-      <template v-if="activeKey == 'autoRetry'">
+      <template v-if="activeKey === 'autoRetry'">
         <AutoRetryPanel />
       </template>
 
-      <template v-if="activeKey == 'remote'">
+      <template v-if="activeKey === 'remoteDev'">
+        <RemoteHostsPanel />
+      </template>
+
+      <template v-if="activeKey === 'remote'">
         <RemoteControlPanel />
       </template>
 
-      <template v-if="activeKey == 'prompts'">
+      <template v-if="activeKey === 'prompts'">
         <PromptsPanel />
       </template>
 
       <!-- 人格库：与提示词管理拆分后各自占一个分区（2026-10-30 前两条列表同页） -->
-      <PersonasPanel v-if="activeKey == 'personas'" />
+      <PersonasPanel v-if="activeKey === 'personas'" />
 
-      <template v-if="activeKey == 'ompConfig'">
+      <template v-if="activeKey === 'ompConfig'">
         <OmpConfigPanel />
       </template>
 
-      <template v-if="activeKey == 'subagents'">
+      <template v-if="activeKey === 'subagents'">
         <SubagentsPanel />
       </template>
 
-      <template v-if="activeKey == 'mcp'">
+      <template v-if="activeKey === 'mcp'">
         <McpPanel />
       </template>
 
-      <template v-if="activeKey == 'skills'">
+      <template v-if="activeKey === 'skills'">
         <SkillsPanel />
       </template>
 
-      <template v-if="activeKey == 'plugins'">
+      <template v-if="activeKey === 'plugins'">
         <PluginsPanel />
       </template>
 
-      <template v-if="activeKey == 'commands'">
+      <template v-if="activeKey === 'commands'">
         <CommandsPanel />
       </template>
 
-      <template v-if="activeKey == 'hooks'">
+      <template v-if="activeKey === 'hooks'">
         <HooksPanel />
       </template>
 
-      <template v-if="activeKey == 'tools'">
+      <template v-if="activeKey === 'tools'">
         <ToolsPanel />
       </template>
 
-      <template v-if="activeKey == 'usage'">
+      <template v-if="activeKey === 'usage'">
         <UsagePanel />
       </template>
 
-      <template v-if="activeKey == 'about'">
+      <template v-if="activeKey === 'about'">
         <!--
           页头已经有一个 20px 的「关于」大标题，这里不再重复一个同名的 block-title：
           其他分区的 block-title 是「语言 / 外观」这类真实分组标题，重复标题正是
@@ -1770,6 +1797,19 @@ function backToWorkbench() {
   font-size: $fs-md;
   font-weight: 600;
   color: var(--text-primary);
+}
+
+.settings-search {
+  width: min(320px, 40vw);
+  margin-left: auto;
+}
+
+.settings-search-empty {
+  margin: $space-2;
+  padding: $space-3;
+  color: var(--text-tertiary);
+  font-size: $fs-sm;
+  text-align: center;
 }
 
 /* 左侧分组菜单 + 右侧内容（对齐 zcode-assistant 排版） */
@@ -2058,6 +2098,7 @@ function backToWorkbench() {
 
   /* 刘海 / 灵动岛：顶排下移，返回按钮与标题不被遮。桌面 env() 为 0，高度不变。 */
   .settings-topbar {
+    flex-wrap: wrap;
     gap: $space-2;
     min-height: calc(var(--chrome-top-height) + env(safe-area-inset-top, 0px));
     padding-top: env(safe-area-inset-top, 0px);
@@ -2065,6 +2106,22 @@ function backToWorkbench() {
 
   .topbar-title {
     padding-left: $space-2;
+  }
+
+  .settings-search {
+    order: 3;
+    flex-basis: 100%;
+    width: 100%;
+    margin-left: 0;
+
+    :deep(.my-input__wrapper),
+    :deep(.my-input__inner) {
+      min-height: 44px;
+    }
+  }
+
+  .settings-topbar :deep(.my-button) {
+    min-height: 44px;
   }
 
   .settings-nav {
@@ -2095,6 +2152,7 @@ function backToWorkbench() {
   .settings-nav-item {
     flex-shrink: 0;
     width: auto;
+    min-height: 44px;
     white-space: nowrap;
   }
 

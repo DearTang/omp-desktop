@@ -6,7 +6,7 @@
  */
 import { computed, ref } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, MyIcon, MyToggle, confirmDialog, toast } from '@/components/MyUI'
+import { MyButton, MyDialog, MyIcon, MyToggle, confirmDialog, toast } from '@/components/MyUI'
 import type { SubagentEntry } from '@/api/omp/types'
 import { deleteSubagent, listCapabilities, saveSubagent, setSubagentEnabled } from '@/api/omp/commands'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
@@ -230,13 +230,15 @@ async function remove(entry: SubagentEntry) {
         </div>
         <div class="cap-row-actions">
           <el-switch :model-value="!entry.disabled" size="small" @change="(value: string | number | boolean) => toggle(entry, Boolean(value))" />
-          <el-button v-if="fileBacked(entry)" size="small" text @click="openEdit(entry)">{{ t('omp.capEdit') }}</el-button>
-          <el-button v-if="fileBacked(entry)" size="small" text type="danger" @click="remove(entry)">{{ t('omp.remove') }}</el-button>
+          <span class="cap-action-buttons">
+            <el-button v-if="fileBacked(entry)" size="small" text @click="openEdit(entry)">{{ t('omp.capEdit') }}</el-button>
+            <el-button v-if="fileBacked(entry)" size="small" text type="danger" @click="remove(entry)">{{ t('omp.remove') }}</el-button>
+          </span>
         </div>
       </div>
     </div>
 
-    <el-dialog v-model="dialogVisible" :title="editing ? t('omp.capEdit') : t('omp.subagentNew')" width="560px" append-to-body>
+    <MyDialog v-model="dialogVisible" :title="editing ? t('omp.capEdit') : t('omp.subagentNew')" width="560px" appendToBody dismissable>
       <el-form label-width="92px">
         <el-form-item :label="t('omp.subagentName')" required>
           <el-input v-model="draft.name" :disabled="Boolean(editing)" :placeholder="t('omp.subagentNamePlaceholder')" />
@@ -255,10 +257,10 @@ async function remove(entry: SubagentEntry) {
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="dialogVisible = false">{{ t('common.cancel') }}</el-button>
-        <el-button type="primary" @click="confirmSave">{{ t('common.confirm') }}</el-button>
+        <MyButton @click="dialogVisible = false">{{ t('common.cancel') }}</MyButton>
+        <MyButton variant="primary" @click="confirmSave">{{ t('common.confirm') }}</MyButton>
       </template>
-    </el-dialog>
+    </MyDialog>
 
     <!-- 专家角色库：装完刷新本列表，新条目就地可见（受功能开关控制，默认关闭） -->
     <ExpertLibraryDialog v-if="settings.expertLibraryEnabled" v-model="libraryOpen" :installed-names="takenNames" @imported="refresh" />
@@ -369,20 +371,22 @@ async function remove(entry: SubagentEntry) {
 }
 
 .cap-list {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
   gap: $space-2;
   min-height: 60px;
+  align-items: stretch;
 }
 
 .cap-row {
   display: flex;
-  align-items: center;
-  gap: $space-3;
+  flex-direction: column;
+  gap: $space-2;
   padding: $space-3;
   border: 1px solid var(--border-subtle);
   border-radius: $radius-md;
   background: var(--bg-surface);
+  min-width: 0;
 
   &.disabled {
     opacity: 0.6;
@@ -437,9 +441,16 @@ async function remove(entry: SubagentEntry) {
 }
 
 .cap-row-actions {
-  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: $space-1;
+  margin-top: auto;
+}
+
+.cap-action-buttons {
+  display: flex;
+  align-items: center;
+  gap: $space-1;
+  margin-left: auto;
 }
 </style>

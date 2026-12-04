@@ -12,7 +12,10 @@
 1. **新功能先找已有的**：本文第 3、4 节列出的组件 / composables / 服务 / 全局类，
    覆盖不到的才写新的。写新的之前先 grep 同类功能怎么做的。
 2. **外观不发明**：颜色 / 字号 / 间距 / 圆角 / 阴影只用 `docs/02-design-tokens.md`
-   的令牌。`tokens.scss` 是唯一色源，`_variables.scss` 是唯一字号间距源。
+   的令牌。应用侧 `tokens.scss` 负责业务语义与外观覆盖，是应用外观色源；MyUI
+   负责库组件基础 token；`_variables.scss` 消费 `--fs-*`，字号共用同一变量源、间距
+   等常量仍由它提供。当前不引入 theme-v2，未来切换须明确 `--accent-hue` /
+   `--myui-accent-hue` 与 solidity 的优先级（见 docs/02 的 token 权威边界）。
 3. **弹层只有一条路**：见第 1 节。`el-dialog` / `ElMessage` / `ElMessageBox` /
    `ElNotification` 在新代码里**禁止**出现，一律走 MyUI 封装。
 
@@ -81,9 +84,12 @@ import { MyButton, MyDialog, confirmDialog, toast } from '@/components/MyUI'
   需要自定义时用 `#footer` 插槽 + `MyButton`（参考 `AboutDialog`）。
   - 尺寸统一库默认档，**不写 `size="small"`**：自定义 footer 与默认 footer
     的按钮同高（32px），否则同是弹窗、底部按钮两种高度。
-  - 间距由全局规则统一（`myui-compat.scss` 的 `.my-dialog__footer`：8px 右对齐，
-    窄屏 12px + 等宽铺满 48px），组件里不要手写间距或包一层 flex 容器。
+  - 间距由库统一（myui v1.49.1 起自定义 `#footer` 与默认 footer 共用
+    `.my-dialog__footer-inner`：8px 右对齐，窄屏 12px + 等宽铺满 48px），
+    组件里不要手写间距或包一层 flex 容器。
   - 主操作 `variant="primary"`，其余 `variant="secondary"`；不要留空落到默认值。
+  - 所有 `#footer` 一律用 `MyButton`，不要写 `el-button`：库的 footer 契约（8px 间距、
+    窄屏等宽 48px）只对 MyButton 有稳定观感，EP 按钮还会叠加自身的相邻 margin。
   - 存量 `el-dialog` 未迁移时，相邻按钮间距已在 `element-theme.scss` 调平为 8px。
 
 ### 1.4 弹窗内部通用类（已下沉全局，直接用）

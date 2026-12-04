@@ -1,6 +1,11 @@
 // =============================================================================
 // MyUI npm 包兼容层
 // =============================================================================
+// v1.49.1 起本文件只剩一条**消费方视觉选择**，不再有任何库缺陷补偿：
+// - MyDialog 自定义 #footer 的容器契约、MySelect 的 input 可访问名称、
+//   MyCheckbox / MyToggle / 字段 clear 钮的触屏命中区都已回到库内
+//   （应用侧对应补丁与本文件其余段落已删除）。
+//
 // MySlider 塌缩已于 myui v0.31.0 修复（根因是宽度循环依赖，库侧用
 // `:where(.my-slider){width:100%;min-width:0}` 解开，权重 (0,0,0) 故不压消费方覆盖）。
 // 原「塌缩补偿」块（.my-slider__control 的 flex 补偿）随之失效，已删——根元素有了
@@ -10,46 +15,10 @@
 // 空旷且不好拖动，故上限取半行。库侧已保证生效——其宽度声明写在 :where() 里
 // （权重 0,0,0），低于本文件 .my-slider 的 (0,1,0)。
 // ⚠️ 删掉本文件会让滑块恢复占满整行（库默认行为）。
-//
-// v1.48.10：原 MySegmented 选中项文字色补丁已删——myui v1.48.9 起选中态改用
-// 主题感知的 `var(--accent-fg)`（暗色深字 / 浅色白字），当时那条固定
-// `oklch(0.19 0.02 180)` 的覆盖会在浅色主题下把本该是白字的选中项压成深字。
 // =============================================================================
 .my-slider {
   // 占满剩余空间；上限取半行，长轨道在设置页里过于空旷且不好拖动
   flex: 0 1 auto;
   width: 50%;
   min-width: 160px;
-}
-
-// MyDialog 的 #footer 插槽被消费方覆盖时，库不会套 .my-dialog__footer-inner
-// （那是默认 footer 的内部容器），于是 flex 布局与 8px 间距全部丢失——两个
-// 相邻 MyButton 之间只剩模板换行，实测间距 0px（启动「打开哪个会话？」弹窗
-// 的「取消 / 打开」曾完全贴死）。这里补齐与库默认 footer 相同的契约：
-// 右对齐、8px 间距；窄屏 12px + 按钮等宽铺满，与库对 .my-dialog__footer-inner
-// 的 ≤767.98px 规则一档。:has() 排除默认 footer，不动库自己的布局。
-.my-dialog__footer:not(:has(> .my-dialog__footer-inner)) {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  flex-wrap: wrap;
-  gap: 8px;
-
-  // EP 的相邻按钮 12px 规则会与本规则的 gap 叠加成 20px（原生 el-dialog
-  // 改造成 MyDialog 时 footer 里常是 el-button），这里中和掉。
-  > .el-button + .el-button {
-    margin-left: 0;
-  }
-}
-
-@media (max-width: 767.98px) {
-  .my-dialog__footer:not(:has(> .my-dialog__footer-inner)) {
-    gap: 12px;
-
-    > .my-button,
-    > .el-button {
-      flex: 1;
-      min-height: 48px;
-    }
-  }
 }

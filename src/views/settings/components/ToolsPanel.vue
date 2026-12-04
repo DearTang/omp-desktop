@@ -11,7 +11,7 @@
  */
 import { computed, ref } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MySelect, confirmDialog, toast } from '@/components/MyUI'
+import { MyButton, MyDialog, MySelect, confirmDialog, toast } from '@/components/MyUI'
 import type { ResourceEntry } from '@/api/omp/types'
 import { deleteResource, listCapabilities, saveTool, setResourceEnabled } from '@/api/omp/commands'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
@@ -151,7 +151,7 @@ async function remove(entry: ResourceEntry): Promise<void> {
       @remove="remove"
     />
 
-    <el-dialog v-model="dialogVisible" :title="t('omp.toolNew')" width="620px" append-to-body>
+    <MyDialog v-model="dialogVisible" :title="t('omp.toolNew')" width="620px" appendToBody dismissable>
       <el-form label-width="104px">
         <el-form-item :label="t('omp.toolName')" required>
           <el-input v-model="draft.name" :placeholder="t('omp.toolNamePlaceholder')" />
@@ -168,10 +168,10 @@ async function remove(entry: ResourceEntry): Promise<void> {
       </el-form>
       <p class="dialog-hint">{{ t('omp.toolHint') }}</p>
       <template #footer>
-        <el-button @click="dialogVisible = false">{{ t('common.cancel') }}</el-button>
-        <el-button type="primary" @click="confirmSave">{{ t('common.confirm') }}</el-button>
+        <MyButton @click="dialogVisible = false">{{ t('common.cancel') }}</MyButton>
+        <MyButton variant="primary" @click="confirmSave">{{ t('common.confirm') }}</MyButton>
       </template>
-    </el-dialog>
+    </MyDialog>
   </div>
 </template>
 

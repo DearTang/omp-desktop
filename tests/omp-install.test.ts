@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { i18n } from '@/languages'
 import { checkOmpInstall, updateOmp } from '@/api/omp/commands'
 import { compareVersions, fetchLatestOmpVersion, isVersionOutdated } from '@/services/omp/omp-version'
-import { guidesForPlatform, installCommandOf, resolveGuide } from '@/config/ompInstall'
+import { guidesForPlatform, installCommandOf, OMP_RECOMMENDED_VERSION, resolveGuide } from '@/config/ompInstall'
 
 describe('omp 版本比较', () => {
   it('按段比较语义化版本', () => {
@@ -90,7 +90,9 @@ describe('omp 安装检测', () => {
   it('浏览器预览模式回落到 mock 安装状态', async () => {
     const status = await checkOmpInstall()
     expect(status.installed).toBe(true)
-    expect(status.version).toBe('18.1.20')
+    // 预览态版本跟 mock 走（mock 与建议版本同源），不写死字面量：
+    // 版本一升级，这条断言就会假失败。
+    expect(status.version).toBe(OMP_RECOMMENDED_VERSION)
     expect(status.channel).toBe('bun')
   })
 
@@ -104,7 +106,7 @@ describe('omp 安装检测', () => {
     const bun = await updateOmp('bun')
     expect(bun.ok).toBe(true)
     expect(bun.command).toContain('bun update -g')
-    expect(bun.versionAfter).toBe('18.2.0')
+    expect(bun.versionAfter).toBe(OMP_RECOMMENDED_VERSION)
 
     const script = await updateOmp('script')
     expect(script.command).toBe('omp update')

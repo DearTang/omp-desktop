@@ -29,8 +29,8 @@
 ## 提交前检查清单
 
 ```bash
-cd web
-pnpm typecheck   # 必须零错误
+# 在应用仓库根目录执行
+pnpm check       # 版本检查 + 前端构建 + 类型检查 + 前端/脚本测试 + Rust 测试 + bundle 预算
 pnpm build       # 必须成功
 pnpm dev         # 起本地 + 浏览器过一遍改动页面（暗/亮主题都看）
 ```
@@ -58,16 +58,17 @@ pnpm dev         # 起本地 + 浏览器过一遍改动页面（暗/亮主题都
 
 ## 路由与布局约定
 
-- Hash 路由（`createWebHashHistory`），`vite base` 按目标应用部署路径设置（MyUI 模板默认 `/`）。
+- Hash 路由（`createWebHashHistory`），`vite base` 按目标应用部署路径设置。
 - 登录与辅助窗口页走 staticRouter；工作台和设置页动态注册到 `layouts/index.vue`（`WorkbenchShell`）。
 - 独立运行：菜单来自 `staticRouter.ts` 的 staticMenuRoutes；接入后端：改 `stores/modules/auth.ts` 的 fetchMe 数据源，守卫与注册逻辑不动。
 - 登录/登出流程只走 `authStore.login/logout`。
+- 在线文档统一走 `/#/showcase`；`/#/demo` 只做兼容跳转，不再新增演示页。
 - 工作台壳层状态（侧栏折叠、宽度、沉浸路由）由 `WorkbenchShell` 与 `ompSettings` store 负责；`layouts/AppShell.vue` 仅为遗留参考，不得新增接线。
 
 ## 版本与部署
 
 - 构建注入 `__APP_VERSION__`（`v{pkg}@{时间戳}`），Sidebar 底部展示；`utils/version.ts` 轮询 `version.json` 检测发版并强制刷新（自动清 `_v` 参数）。
-- `vite base` 按目标应用的部署路径设置；`/api` 代理目标在 `vite.config.ts` 中指向后端。
+- `vite base` 按目标应用的部署路径设置；需要开发代理时由应用在 `vite.config.ts` 中自行配置，MyUI 安装本身不要求 `/api`。
 - dev 环境验证：`pnpm dev`（:5173）+ 浏览器过一遍改动页面（暗/亮主题都看）。
 
 ## 包管理与工具链

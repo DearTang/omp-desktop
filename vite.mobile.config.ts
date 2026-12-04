@@ -9,8 +9,9 @@ import { ElementPlusResolver } from 'unplugin-vue-components/resolvers'
 // 构建期常量与桌面 vite.config.ts 同源：桌面壳组件的版本芯片直接读它们
 const semver = JSON.parse(readFileSync(resolve(import.meta.dirname, 'package.json'), 'utf-8')).version as string
 const buildTime = new Date().toISOString()
+// 与 Rust build.rs 使用相同优先级和兜底规则；显式传 BUILD_ID 时两端构建才能保证一致。
 const buildId =
-  process.env.BUILD_ID?.trim() || process.env.GITHUB_SHA?.trim() || `${semver}-${buildTime}`
+  process.env.BUILD_ID?.trim() || process.env.GITHUB_SHA?.trim() || `${semver}-${Math.floor(Date.now() / 1000)}`
 
 /**
  * 版本标识产物：与桌面 vite.config.ts 的 versionPlugin 同款。
@@ -141,6 +142,12 @@ export default defineConfig(({ mode }) => ({
     emptyOutDir: true,
     rollupOptions: {
       input: resolve(import.meta.dirname, 'src/mobile/index.html'),
+      output: {
+        // 与桌面端同口径：双语文案独立分包，避免入口 chunk 超预算。
+        manualChunks(id) {
+          if (id.includes('/src/languages/modules/')) return 'i18n-messages'
+        },
+      },
     },
   },
   server: {

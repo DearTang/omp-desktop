@@ -11,6 +11,7 @@
  */
 import { computed, onScopeDispose, ref, watch, type Ref } from 'vue'
 import { searchProjectFiles, type ProjectFileHit } from '@/services/omp/file-search'
+import { sameRemoteScope, type RemoteFileScope } from '@/services/omp/remote-dev'
 
 /** 菜单最多展示条数：Rust 侧已截断到 50，这里再兜一层防契约漂移 */
 const MAX_ITEMS = 50
@@ -29,7 +30,7 @@ export function fileMentionOptionId(listboxId: string, index: number): string {
   return `${listboxId}-option-${Math.max(0, Math.trunc(index))}`
 }
 
-export function useFileMentions(draft: Ref<string>, cwd: Ref<string>, cursor?: Ref<number | null>) {
+export function useFileMentions(draft: Ref<string>, cwd: Ref<string>, cursor?: Ref<number | null>, scope?: Ref<RemoteFileScope | undefined>) {
   const caret = computed(() => {
     const text = draft.value
     const raw = cursor?.value
@@ -65,22 +66,25 @@ export function useFileMentions(draft: Ref<string>, cwd: Ref<string>, cursor?: R
   let timer: ReturnType<typeof setTimeout> | undefined
 
   watch(
-    () => [token.value?.query ?? null, cwd.value] as const,
+    () => [token.value?.query ?? null, cwd.value, scope?.value?.hostId, scope?.value?.workspace] as const,
     ([query, cwdValue]) => {
       clearTimeout(timer)
+      if (query && cwdValue) matches.value = []
       // 空 token / 空关键字 / 无工作区：立即清空（刚敲 @ 不做全项目遍历）
       if (!query || !cwdValue) {
         matches.value = []
         return
       }
       timer = setTimeout(() => {
-        // 发起时刻的 query：响应回来时用户可能已继续输入（新 timer 已排上），
-        // 过期结果不得写入——否则闪现上一版结果或空列表
-        void searchProjectFiles(cwdValue, query).then((hits) => {
-          if (token.value?.query !== query) return
-          matches.value = hits.slice(0, MAX_ITEMS)
+        // 发起时刻的 query 与文件域：响应回来时用户可能已继续输入或切了主机，
+        // 过期结果不得写入——否则会把另一台服务器的路径插进 prompt。
+        const scopeAtStart = scope?.value
+        void Promise.resolve(searchProjectFiles(cwdValue, query, scopeAtStart)).then((hits) => {
+          if (token.value?.query !== query || cwd.value !== cwdValue) return
+          if (!sameRemoteScope(scopeAtStart, scope?.value)) return
+          matches.value = Array.isArray(hits) ? hits.slice(0, MAX_ITEMS) : []
           index.value = 0
-        })
+        }).catch(() => undefined)
       }, DEBOUNCE_MS)
     },
     { immediate: true },

@@ -30,13 +30,19 @@
  * 必须停，否则空转。
  */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { appPerfSnapshot } from '@/api/omp/commands'
-import type { AppPerfSnapshot } from '@/api/omp/types'
+import { appPerfSnapshot, ompDaemonUnits } from '@/api/omp/commands'
+import type { AppPerfSnapshot, AppPerfDaemonUnit } from '@/api/omp/types'
 import { recordAppWorkingSetBytes } from '@/services/omp/memory-pressure'
 import { formatFileSize } from '@/utils/format'
 
 /** 采样间隔（毫秒） */
 const POLL_INTERVAL_MS = 5_000
+/** daemon 单元查询会启动一次 omp ps，单独低频采集，不拖慢进程树采样。 */
+const DAEMON_POLL_INTERVAL_MS = 30_000
+const daemonUnits = ref<AppPerfDaemonUnit[]>([])
+const daemonAvailable = ref(false)
+let daemonInFlight = false
+let daemonPolledAt = 0
 
 const snapshot = ref<AppPerfSnapshot | null>(null)
 /** 上一轮请求还没回来时为 true，防止 IPC 变慢时请求堆积 */
@@ -90,6 +96,22 @@ async function poll(): Promise<void> {
   }
 }
 
+async function pollDaemonUnits(): Promise<void> {
+  if (daemonInFlight) return
+  daemonInFlight = true
+  try {
+    const next = await ompDaemonUnits()
+    daemonUnits.value = next.available ? next.units : []
+    daemonAvailable.value = next.available
+  } catch (error) {
+    daemonAvailable.value = false
+    console.warn('[app-perf] daemon 单元读取失败', error)
+  } finally {
+    daemonInFlight = false
+    daemonPolledAt = Date.now()
+  }
+}
+
 function stopTimer(): void {
   if (timer !== null) {
     window.clearInterval(timer)
@@ -132,7 +154,11 @@ export function useAppPerf() {
     mounted += 1
     if (timer === null && !unsupported) {
       void poll()
-      timer = window.setInterval(() => void poll(), POLL_INTERVAL_MS)
+      timer = window.setInterval(() => {
+        void poll()
+        if (Date.now() - daemonPolledAt >= DAEMON_POLL_INTERVAL_MS) void pollDaemonUnits()
+      }, POLL_INTERVAL_MS)
+      void pollDaemonUnits()
     }
   })
 
@@ -153,6 +179,8 @@ export function useAppPerf() {
     processCount,
     categories,
     sessions,
+    daemonUnits,
+    daemonAvailable,
     snapshot,
   }
 }

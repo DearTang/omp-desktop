@@ -3274,6 +3274,7 @@ dependencies = [
  "regex",
  "reqwest 0.12.28",
  "rsa",
+ "rustls",
  "scrypt",
  "serde",
  "serde_json",
@@ -3286,7 +3287,9 @@ dependencies = [
  "tauri-plugin-log",
  "tauri-plugin-single-instance",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
+ "webpki-roots 0.26.11",
  "windows-sys 0.61.2",
  "zip",
 ]

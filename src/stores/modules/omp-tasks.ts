@@ -9,6 +9,7 @@ import { useOmpSettingsStore } from './omp-settings'
 import { useOmpProjectsStore } from './omp-projects'
 import { desktopBaselineAt, ensureDesktopBaseline } from '@/services/omp/desktop-sessions'
 import { normalizeOwnerPath, resolveWorktreeOwners, sameWorkspacePath, worktreeOwnerOf } from '@/services/omp/worktree-owners'
+import piniaPersistConfig from '@/stores/helper/persist'
 
 /**
  * 子智能体会话的标题前缀（**与 Rust `sessions::SUBAGENT_SESSION_PREFIX` 同值**）。
@@ -32,11 +33,19 @@ export interface TaskItem {
    * 只对**未运行**的会话有意义：运行中的会话以 omp 运行时上报的 model 为准。
    */
   model?: string
+  /** 当前会话所在主机；用于远端分组显示，不参与本机路径操作。 */
+  remoteHostId?: string
+  remoteHostName?: string
+  backend?: 'omp' | 'hermes'
+  remoteWorkspace?: string
+  connectionLost?: boolean
 }
 
 export const useOmpTasksStore = defineStore('ompdesktop-tasks', {
   state: () => ({
     tasks: [] as TaskItem[],
+    /** 已打开的远端会话；本机扫描不会覆盖，持久化用于重启后恢复侧栏。 */
+    remoteTasks: [] as TaskItem[],
     loading: false,
     /** 后台增量刷新中（不遮罩已有列表） */
     refreshing: false,
@@ -50,6 +59,10 @@ export const useOmpTasksStore = defineStore('ompdesktop-tasks', {
     retryable: false,
     loadedAt: 0,
   }),
+  persist: {
+    ...piniaPersistConfig('ompdesktop-remote-tasks'),
+    pick: ['remoteTasks'],
+  },
   getters: {
     /** 按 cwd 分组（新→旧），组内按 modified 倒序 */
     groupedTasks(state): Array<{ project: string; cwd: string; tasks: TaskItem[] }> {
@@ -62,12 +75,12 @@ export const useOmpTasksStore = defineStore('ompdesktop-tasks', {
       }
       const groups = new Map<string, TaskItem[]>()
       const order: string[] = []
-      const sorted = [...state.tasks].sort((a, b) => b.modified - a.modified)
+      const sorted = [...state.tasks, ...state.remoteTasks].sort((a, b) => b.modified - a.modified)
       for (const task of sorted) {
         // 会话级 worktree 归到源项目：隔离目录不是新项目，只是这条会话的工作目录
         const owner = worktreeOwnerOf(task.cwd)
         const home = owner ? registered.get(normalizeOwnerPath(owner)) || owner : ''
-        const key = home || task.cwd || '/'
+        const key = task.remoteHostId ? `remote:${task.remoteHostId}:${task.cwd}` : home || task.cwd || '/'
         if (!groups.has(key)) {
           groups.set(key, [])
           order.push(key)
@@ -158,6 +171,17 @@ export const useOmpTasksStore = defineStore('ompdesktop-tasks', {
           void this.loadTasks(true)
         }
       }
+    },
+
+    /** 登记已打开的远端任务；只驻留内存，本机扫描不会覆盖。 */
+    upsertRemoteTask(task: TaskItem): void {
+      const index = this.remoteTasks.findIndex((item) => item.id === task.id)
+      if (index >= 0) this.remoteTasks[index] = task
+      else this.remoteTasks.push(task)
+    },
+
+    removeRemoteTask(taskId: string): void {
+      this.remoteTasks = this.remoteTasks.filter((task) => task.id !== taskId)
     },
 
     setTasks(sessions: SessionMeta[]) {

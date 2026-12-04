@@ -12,17 +12,19 @@
  */
 import { computed } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyIcon, confirmDialog } from '@/components/MyUI'
+import { MyIcon, MyAlert, confirmDialog } from '@/components/MyUI'
 import AgentDetailPanel from './AgentDetailPanel.vue'
 import TerminalRunPanel from './TerminalRunPanel.vue'
 import FileTreePanel from './FileTreePanel.vue'
 import GitPanel from './GitPanel.vue'
 import FileViewPane from './FileViewPane.vue'
+import RemoteGitPanel from './RemoteGitPanel.vue'
 import { useSessionUi, type SideTab } from './session-ui-state'
 import { AGENT_STATE_LABEL_KEYS, subagentStateOf, type AgentRun, type TerminalRun } from './task-hud'
 import { agentRunStateSemantics, statusCssStyle } from '@/services/omp/status-semantics'
 import type { OmpSession } from '@/services/omp/rpc-client'
 import type { SubagentView } from '@/services/omp/transcript'
+import type { RemoteFileScope } from '@/services/omp/remote-dev'
 
 const props = defineProps<{
   tabId?: string
@@ -39,6 +41,7 @@ const props = defineProps<{
    * 此时 tab 显示「没有工作区」提示而不是树。
    */
   workspace?: string
+  remoteScope?: RemoteFileScope
   /** Git tab 打开时要定位的文件（工具卡路径按钮写入，GitPanel 消费后自持） */
   gitPreselectPath?: string
   /** 仅项目级 tab（项目文件 / Git）：无会话宿主（欢迎态）用，子智能体与终端不渲染 */
@@ -340,12 +343,14 @@ function focusRun(id: string): void {
           v-if="props.workspace && !sessionUi.focusedFilePath"
           class="side-files-tree"
           :cwd="props.workspace"
+          :remote-scope="props.remoteScope"
           @open-file="openFileFromTree"
         />
         <FileViewPane
           v-else-if="props.workspace"
           class="side-files-view"
           :cwd="sessionUi.focusedFileRoot || props.workspace"
+          :remote-scope="props.remoteScope"
           :path="sessionUi.focusedFilePath"
           :target-line="sessionUi.focusedFileLine"
           :target-end-line="sessionUi.focusedFileEndLine"
@@ -358,14 +363,17 @@ function focusRun(id: string): void {
       <!-- Git：管理态（变更 / 分支 / 历史）。独立于上面的 v-if 链：
            外面这层 KeepAlive 必须常驻，切走 tab 只失活不卸载——提交信息
            草稿与已展开的 diff 才能留住；GitPanel 自己按激活态启停轮询。 -->
-      <KeepAlive>
-        <GitPanel
-          v-if="sessionUi.sideTab === 'git'"
-          class="side-pane"
-          :workspace="props.workspace ?? ''"
-          :preselect-path="props.gitPreselectPath"
-        />
-      </KeepAlive>
+        <div v-if="sessionUi.sideTab === 'git' && props.remoteScope" class="side-pane">
+          <RemoteGitPanel :scope="props.remoteScope" :preselect-path="props.gitPreselectPath" />
+        </div>
+        <KeepAlive>
+          <GitPanel
+            v-if="sessionUi.sideTab === 'git' && !props.remoteScope"
+            class="side-pane"
+            :workspace="props.workspace ?? ''"
+            :preselect-path="props.gitPreselectPath"
+          />
+        </KeepAlive>
     </div>
   </aside>
 </template>

@@ -70,6 +70,8 @@ const props = defineProps<{
    * 待确认语义（pendingPlanId 恒为空），徽标点不动反而像漏了一步。
    */
   hidePlanCard?: boolean
+  /** 远程会话：正文路径不得调用本机默认程序 */
+  remoteSession?: boolean
 
 }>()
 
@@ -158,6 +160,7 @@ const {
   urls: messageImageUrls,
   previewOpen,
   previewIndex,
+  previewTrigger,
   openImagePreview,
 } = useImageSrcs(() => props.message.images)
 
@@ -276,7 +279,7 @@ async function clearNotes(): Promise<void> {
 <template>
   <div v-if="workflowNoteLabel" class="workflow-note">
     <div class="workflow-note-title">{{ workflowNoteLabel }}</div>
-    <MessageMarkdown :text="props.message.text" :debounce-ms="0" />
+    <MessageMarkdown :text="props.message.text" :debounce-ms="0" :remote-session="props.remoteSession" />
   </div>
   <div v-else-if="props.message.role === 'system'" class="system-line">{{ props.message.text }}</div>
   <div v-else-if="props.message.role === 'command'" class="command-block">
@@ -298,7 +301,7 @@ async function clearNotes(): Promise<void> {
           type="button"
           class="user-image-thumb"
           :title="t('omp.messageImageZoom')"
-          @click="openImagePreview(index)"
+          @click="openImagePreview(index, $event.currentTarget)"
         >
           <img :src="url" :alt="t('omp.messageImageAlt')" loading="lazy" />
         </button>
@@ -308,6 +311,7 @@ async function clearNotes(): Promise<void> {
       v-if="previewOpen && messageImageUrls.length"
       :urls="messageImageUrls"
       :initial-index="previewIndex"
+      :opener="previewTrigger"
       @close="previewOpen = false"
     />
   </div>
@@ -316,6 +320,9 @@ async function clearNotes(): Promise<void> {
       <span class="thinking-caret"><MyIcon :name="thinkingOpen ? 'ChevronDown' : 'ChevronRight'" /></span>
       <MyIcon name="Thinking" class="thinking-icon" />
       <span class="thinking-label">{{ t('omp.thinkingBlock') }}</span>
+      <span v-if="props.message.thinkingDurationMs != null" class="thinking-duration">
+        {{ t('omp.thinkingDuration', { time: formatDurationLong(props.message.thinkingDurationMs, t) }) }}
+      </span>
       <span v-if="props.message.streaming && !props.message.text" class="thinking-live">{{ t('omp.thinkingLive') }}</span>
       <span v-if="!thinkingOpen && thinkingSummary && !(props.message.streaming && !props.message.text)" class="thinking-summary">{{ thinkingSummary }}</span>
 
@@ -329,8 +336,12 @@ async function clearNotes(): Promise<void> {
       :streaming="props.message.streaming"
       :annotatable="planPending"
       :noted-blocks="notedBlocks"
+      :remote-session="props.remoteSession"
       @plan-block-click="onBlockClick"
     />
+    <div v-if="props.message.interrupted" class="interrupted-note" role="status">
+      <MyIcon name="Warning" />{{ t('omp.replyInterrupted') }}
+    </div>
     <div v-if="props.message.tools.length && !props.hideTools" class="tool-list">
       <template v-for="segment in toolSegments" :key="segment.key">
         <ToolCard
@@ -680,6 +691,15 @@ async function clearNotes(): Promise<void> {
     color: var(--danger);
     background: var(--bg-surface);
   }
+}
+
+.interrupted-note {
+  display: inline-flex;
+  align-items: center;
+  gap: $space-1;
+  align-self: flex-start;
+  color: var(--warning);
+  font-size: $fs-xs;
 }
 
 /* 思考过程：暗灰单行折叠（ZCode 式），正文等宽暗色 */

@@ -26,6 +26,7 @@ vi.mock('@/api/omp/bridge', async () => {
   return {
     isTauriRuntime: () => true,
     canInvokeCommands: () => true,
+    getTauriWindowLabel: () => 'main',
     invokeCommand: <T,>(cmd: string, args?: Record<string, unknown>) => mock.invokeMock<T>(cmd, args),
     listenChannel: (channel: string, handler: (payload: Record<string, unknown>) => void) => mock.subscribeMock(channel, handler),
     parseFrame: (line: string) => {
@@ -487,6 +488,30 @@ describe('智能计划 ↔ 对话模式联动', () => {
  * - 欢迎页切换工作区 → 恢复该项目的草稿，旧项目草稿不被写进新项目键（不串项目）；
  * - 清空输入 → 键删除（下次进入不再复活已发送/已删除的内容）。 */
 describe('欢迎页草稿持久化', () => {
+  it('远程欢迎稿按主机与后端隔离，不写本机项目键', { timeout: 15_000 }, async () => {
+    localStorage.clear()
+    const { wrapper, router, pinia } = await mountWorkbench()
+    const settings = useOmpSettingsStore(pinia)
+    settings.activeWorkspace = 'F:\\local-project'
+    const input = () => wrapper.find('.welcome-input textarea')
+
+    await router.push({ path: '/workbench', query: { task: 'new', remoteHostId: 'host-a', cwd: '/srv/app' } })
+    await flushPromises()
+    await input().setValue('服务器 A 草稿')
+    await flushPromises()
+    expect(localStorage.getItem('omp.welcome-draft:remote:host-a:omp:/srv/app')).toBe('服务器 A 草稿')
+    expect(localStorage.getItem('omp.welcome-draft:F:\\local-project')).toBeNull()
+
+    await router.push({ path: '/workbench', query: { task: 'new', remoteHostId: 'host-b', cwd: '/srv/app' } })
+    await flushPromises()
+    expect((input().element as HTMLTextAreaElement).value).toBe('')
+    await input().setValue('服务器 B 草稿')
+    await flushPromises()
+    expect(localStorage.getItem('omp.welcome-draft:remote:host-b:omp:/srv/app')).toBe('服务器 B 草稿')
+    expect(localStorage.getItem('omp.welcome-draft:remote:host-a:omp:/srv/app')).toBe('服务器 A 草稿')
+    wrapper.unmount()
+  })
+
   it('输入按工作区落盘、切项目换稿不串、清空即清键', { timeout: 15_000 }, async () => {
     localStorage.clear()
     const { wrapper, pinia } = await mountWorkbench()

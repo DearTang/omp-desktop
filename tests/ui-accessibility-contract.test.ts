@@ -113,6 +113,21 @@ describe('核心 UI 可访问性源码契约', () => {
     expect(users, `仍有优化按钮用着 Sparkle：${users.join(', ')}`).toEqual([])
   })
 
+  it('窄屏会隐藏文字的控件仍有可访问名称', () => {
+    const composer = read('src/views/workbench/components/ComposerBar.vue')
+    const workbench = read('src/views/workbench/index.vue')
+    const picker = read('src/views/workbench/components/ModelPicker.vue')
+
+    expect(composer).toMatch(/class="tool-btn mode-btn"[\s\S]{0,120}:aria-label=/)
+    expect(workbench).toMatch(/class="footer-tool-btn mode-btn"[\s\S]{0,120}:aria-label=/)
+    expect(workbench).toMatch(/class="project-picker"[^>]*:aria-label="currentProjectName"/)
+    expect(picker).toMatch(/class="picker-trigger"[\s\S]{0,120}:aria-label=/)
+    expect(composer).toMatch(/class="tool-btn"[^>]*:aria-label="t\('omp\.attachFiles'\)"/)
+    expect(composer).toMatch(/class="tool-btn rule-btn"[\s\S]{0,140}:aria-label="t\('omp\.sessionRulePanelTitle'\)"/)
+    expect(composer).toMatch(/:placeholder="t\('omp\.thinking'\)"\s+:aria-label="t\('omp\.thinking'\)"/)
+    expect(composer).toMatch(/class="send-btn"[\s\S]{0,180}:aria-label="t\('omp\.send'\)"/)
+  })
+
   it('会话规则入口在输入框控制条上，紧挨优化提示词', () => {
     const composer = read('src/views/workbench/components/ComposerBar.vue')
     const composerTemplate = templateOf(composer)
@@ -143,10 +158,9 @@ describe('核心 UI 可访问性源码契约', () => {
     expect(workbench).toMatch(/@open-memories="[^"]*memoriesOpen = true"/)
   })
 
-  it('智能体相关的所有入口统一用 Robot 图标', () => {
-    // 智能体图标散在四处：会话输入框角标、消息流状态条的后台子智能体控制台、
-    // 智能体详情面板头部、侧栏「Agent 管理」。前几版只改了其中一两处，
-    // 其余各处仍是 User / Ai，肉眼分不出差别。改成全仓扫，改一处漏一处就红。
+  it('智能体入口不使用 User / Ai / Cpu，详情与计数统一 Robot', () => {
+    // 当前智能体入口是输入栏计数、右侧详情 tab 与详情面板头；侧栏已不再保留
+    // 独立「Agent 管理」行。全仓扫描只拦实际存在且与智能体相关的旧图标。
     //
     // Cpu 也在黑名单里（它和 User/Ai 一样容易被当成人形图标用），但有两处
     // 合法占用：模型选择器触发按钮、设置页「内置 omp 供应商」来源标记。
@@ -166,8 +180,7 @@ describe('核心 UI 可访问性源码契约', () => {
     })
     expect(stale, `智能体入口仍在用 User / Ai / Cpu：\n${stale.join('\n')}`).toEqual([])
 
-    // 四处都得真的换过（输入栏计数芯片 / 右侧详情窗口 tab / 详情面板头 / 侧栏 Agent 管理）。
-    // 消息流每问小结行那枚已删——计数搬到了输入栏运行时长右边。
+    // 输入栏计数、右侧详情 tab 与详情面板头保持一致；消息流本身不再放智能体入口。
     expect(read('src/views/workbench/components/ComposerBar.vue')).toContain(
       '<MyIcon name="Robot" class="live-count-icon is-busy is-pulse" />',
     )
@@ -175,7 +188,6 @@ describe('核心 UI 可访问性源码契约', () => {
     expect(read('src/views/workbench/components/MessageRow.vue')).not.toContain('name="Robot"')
     expect(read('src/views/workbench/components/TranscriptPane.vue')).not.toContain('name="Robot"')
     expect(read('src/views/workbench/components/AgentDetailPanel.vue')).toContain('<MyIcon name="Robot" class="agent-head-icon"')
-    expect(read('src/layouts/WorkbenchSidebar.vue')).toContain('<MyIcon name="Robot" class="wb-action-icon" />')
   })
 
   it('快捷键入口在侧栏顶排主题切换右侧，项目栏与会话底栏都不再放一份', () => {

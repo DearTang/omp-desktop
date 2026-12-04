@@ -34,6 +34,11 @@ vi.mock('@/api/omp/commands', async (importOriginal) => {
   }
 })
 
+vi.mock('@/api/omp/bridge', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/api/omp/bridge')>()
+  return { ...actual, canInvokeCommands: () => true }
+})
+
 vi.mock('@/services/omp/file-tree', () => ({
   listProjectDir: mocks.listProjectDir,
   readProjectFile: vi.fn(),

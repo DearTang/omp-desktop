@@ -12,7 +12,7 @@
  * 整条回答被顶出视野且无从收起。代码块有折叠，正文此前没有，是同一类噪音的漏网路径。
  */
 import { computed, ref, watch, onBeforeUnmount } from 'vue'
-import { openExternalUrl, openInApp } from '@/api/omp/commands'
+import { openExternalUrl, openFile } from '@/api/omp/commands'
 import { toast, MyIcon } from '@/components/MyUI'
 import { useI18n } from 'vue-i18n'
 import { renderMarkdown, isSvgChartSegment, type MarkdownSegment } from '@/services/omp/markdown'
@@ -35,6 +35,8 @@ const props = withDefaults(
     notedBlocks?: number[]
     /** 长文默认折叠。文件阅读视图关掉它：整篇文档收成一行摘要没有意义 */
     foldLongText?: boolean
+    /** 远程会话：禁止把服务器路径交给本机默认程序打开 */
+    remoteSession?: boolean
   }>(),
   {
     debounceMs: 120,
@@ -46,6 +48,7 @@ const props = withDefaults(
     annotatable: false,
     notedBlocks: () => [],
     foldLongText: true,
+    remoteSession: false,
   },
 )
 
@@ -217,8 +220,9 @@ onBeforeUnmount(() => {
  * v-html 段内的链接与路径点击委托：
  * - `<a href>`：webview 里 target=_blank 不会唤起系统浏览器，统一改走 Rust
  *   open_url（http/https 白名单 → 默认浏览器）；
- * - `<a data-open-path>`：markdown.ts 识别出的明确路径 → **Ctrl/Cmd + 左键**才用
- *   资源管理器打开/定位。正文里路径密度远高于链接，单击即开会把选字、滚动时
+ * - `<a data-open-path>`：markdown.ts 识别出的明确路径 → **Ctrl/Cmd + 左键**才
+ *   用系统默认程序打开文件本身（图片 → 默认看图程序，.html → 默认浏览器，
+ *   目录 → 文件管理器）。正文里路径密度远高于链接，单击即开会把选字、滚动时
  *   的误触变成弹窗（用户 2026-10-27 要求改为组合键）。
  * - `[data-plan-block]`（可批注的计划正文）：点块 → 通知宿主加一条批注。
  */
@@ -245,7 +249,11 @@ function onContentClick(event: MouseEvent) {
     })
     return
   }
-  void openInApp('explorer', path!).catch((error: unknown) => {
+  if (props.remoteSession) {
+    toast(t('omp.remoteDev.openWithLocalOnly'), { type: 'info' })
+    return
+  }
+  void openFile(path!).catch((error: unknown) => {
     toast(error instanceof Error ? error.message : t('omp.openFailed'), { type: 'warning' })
   })
 }

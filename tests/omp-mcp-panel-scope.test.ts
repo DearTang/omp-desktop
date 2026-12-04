@@ -41,9 +41,8 @@ const mockSave = vi.mocked(saveMcpServer)
 const WORKSPACE = 'F:/work/proj'
 
 async function mountPanel(workspace: string | null = WORKSPACE) {
-  // el-dialog 用 append-to-body：上一条用例残留的对话框会留在 body 里，
-  // querySelector 命中的是旧的那一个。挂载前先清干净。
-  for (const stale of Array.from(document.body.querySelectorAll('.el-dialog'))) stale.remove()
+  // MyDialog 默认 teleport 到 body，挂载前清掉上一条用例残留的弹层。
+  document.body.innerHTML = ''
   const pinia = createPinia()
   setActivePinia(pinia)
   const store = useOmpSettingsStore()
@@ -54,12 +53,14 @@ async function mountPanel(workspace: string | null = WORKSPACE) {
   return wrapper
 }
 
-/** 当前挂载的对话框内容（el-dialog 传送到 body） */
+/** 当前打开的新建服务器 MyDialog（关闭后内容仍挂载，只取打开态）。 */
 function dialogRoot(): HTMLElement {
-  const dialogs = document.body.querySelectorAll('.el-dialog')
-  const last = dialogs[dialogs.length - 1]
-  expect(last).toBeTruthy()
-  return last as HTMLElement
+  const dialogs = [...document.body.querySelectorAll<HTMLElement>('.my-dialog[role="dialog"]')].filter(
+    (node) => node.getAttribute('data-state') === 'open',
+  )
+  const dialog = dialogs.at(-1)
+  expect(dialog).toBeTruthy()
+  return dialog!
 }
 
 describe('MCP 面板：生效范围', () => {
@@ -116,7 +117,7 @@ describe('MCP 面板：生效范围', () => {
     await createButton!.trigger('click')
     await flushPromises()
 
-    // el-dialog 用 append-to-body，内容挂在 document.body 上
+    // MyDialog 的正文传送到 body，只取打开态弹层。
     const dialog = dialogRoot()
     expect(dialog.textContent).toContain('生效范围')
     expect(dialog.textContent).toContain('项目')

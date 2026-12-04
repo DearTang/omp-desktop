@@ -131,6 +131,17 @@ function dismissUpdate(): void {
 </template>
 
 <style scoped lang="scss">
+/* reset 的 #app > * 会压住 relative/z-index；壳层横幅必须保持 fixed 浮层。 */
+:global(#app > .banner) {
+  position: fixed;
+  z-index: 3000;
+}
+
+:global(#app > .update-banner) {
+  position: fixed;
+  z-index: 2999;
+}
+
 /* 横幅悬在整应用之上（桌面壳层没有为它留位），断线提示必须始终可见 */
 .banner {
   position: fixed;
@@ -145,6 +156,7 @@ function dismissUpdate(): void {
   justify-content: center;
   gap: $space-3;
   padding: $space-2 $space-4;
+  padding-top: max($space-2, env(safe-area-inset-top, 0px));
   font-size: $fs-sm;
   background: var(--bg-elevated);
   border-bottom: 1px solid var(--border-base);
@@ -167,6 +179,7 @@ function dismissUpdate(): void {
   justify-content: center;
   gap: $space-3;
   padding: $space-2 $space-4;
+  padding-top: max($space-2, env(safe-area-inset-top, 0px));
   font-size: $fs-sm;
   background: color-mix(in srgb, var(--accent) 16%, var(--bg-elevated));
   border-bottom: 1px solid var(--accent);

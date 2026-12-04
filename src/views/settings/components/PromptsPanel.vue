@@ -84,7 +84,9 @@ const projectScopes = computed<string[]>(() => {
   }
   for (const scopeKey of Object.keys(store.byProject)) push(projectPathOfScope(scopeKey) ?? undefined)
   for (const meta of Object.values(projectsStore.projects)) push(meta.path)
-  for (const group of tasksStore.groupedTasks) push(group.cwd)
+  for (const group of tasksStore.groupedTasks) {
+    if (!group.cwd.startsWith('remote:')) push(group.cwd)
+  }
   for (const path of settings.recentWorkspaces) push(path)
   push(settings.activeWorkspace)
   // 当前作用域若是项目，无论如何要留在候选里（下拉要能显示已选值）
@@ -409,6 +411,7 @@ function saveSort(): void {
     <section class="prompt-section">
       <div v-for="row in rows" :key="row.key" class="prompt-row" :class="{ off: !row.enabled, open: expanded.has(row.key) }">
         <MyToggle
+          class="row-toggle"
           :model-value="row.enabled"
           size="small"
           :aria-label="t('omp.promptToggleAria', { name: row.label })"
@@ -579,21 +582,25 @@ function saveSort(): void {
   color: var(--text-disabled);
 }
 
+/* 卡片网格：折叠态一卡一条，展开态该卡横跨整行，编辑器拿回完整宽度 */
 .prompt-section {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
   gap: $space-2;
+  align-items: start;
 }
 
-/* 行：启停 | 摘要行（点开展开）；展开时详情占满第二行
-   徽章固定跟在名称后，预览文本吃掉剩余宽度并截断——不论哪一行，
-   名称、徽章、预览的相对位置都一致。 */
+/* 卡片：摘要行占主列、启停开关在右上角；展开详情跨整卡宽度 */
 .prompt-row {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    'line toggle'
+    'detail detail';
   align-items: center;
-  gap: $space-2;
-  padding: $space-1 $space-2;
+  gap: $space-1 $space-2;
+  min-width: 0;
+  padding: $space-2 $space-3;
   border: 1px solid var(--border-subtle);
   border-radius: $radius-md;
   background: var(--bg-surface);
@@ -603,15 +610,22 @@ function saveSort(): void {
   }
 
   &.open {
+    grid-column: 1 / -1;
     border-color: var(--border-strong);
     background: var(--bg-elevated);
   }
 }
 
+.row-toggle {
+  grid-area: toggle;
+}
+
 .row-line {
+  grid-area: line;
   display: flex;
   align-items: center;
-  gap: $space-2;
+  flex-wrap: wrap;
+  gap: $space-1 $space-2;
   min-width: 0;
   padding: 0;
   border: none;
@@ -629,7 +643,7 @@ function saveSort(): void {
 
 .row-label {
   flex-shrink: 0;
-  max-width: 40%;
+  max-width: 100%;
   font-size: $fs-sm;
   color: var(--text-primary);
   overflow: hidden;
@@ -638,7 +652,7 @@ function saveSort(): void {
 }
 
 .row-preview {
-  flex: 1;
+  flex: 1 1 96px;
   min-width: 0;
   font-size: $fs-xs;
   color: var(--text-tertiary);
@@ -677,7 +691,7 @@ function saveSort(): void {
 
 /* 展开区：名称 + 正文 + （自定义才有）删除 */
 .row-detail {
-  grid-column: 1 / -1;
+  grid-area: detail;
   display: flex;
   align-items: flex-start;
   gap: $space-2;

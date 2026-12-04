@@ -10,6 +10,7 @@
 //!
 //! 入包前统一过 `redact::scrub`：应用日志落盘时已脱敏，重复 scrub 幂等；
 //! CLI 日志由 omp 自己写入，脱敏责任只能落在这里。
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -129,12 +130,14 @@ fn export_to(
         "ompdesktop-logs-{}.zip",
         chrono::Local::now().format("%Y%m%d-%H%M%S")
     ));
+    let detected_builds = detected_app_builds(&app_files);
     let about = about_text(
         app_dir,
         cli_dir,
         app_files.len() + cli_files.len(),
         app_dropped + cli_dropped,
         omp_environment,
+        &detected_builds,
     );
     let (files, bytes) = write_bundle(&zip_path, &app_files, &cli_files, &about)?;
     log::info!("日志导出完成：{}（{files} 个文件，{bytes} 字节）", zip_path.display());
@@ -272,6 +275,51 @@ fn write_bundle(
     Ok((count, bytes))
 }
 
+/// 从纳入包内的应用日志逐行提取版本与构建标识，按文件汇总。
+fn detected_app_builds(app_files: &[(PathBuf, u64)]) -> BTreeMap<String, BTreeSet<(String, String)>> {
+    let mut builds = BTreeMap::new();
+    for (path, _) in app_files {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        for line in text.lines() {
+            if let Some((version, build)) = log_version_builds(line) {
+                builds
+                    .entry(
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                    )
+                    .or_insert_with(BTreeSet::new)
+                    .insert((version, build));
+            }
+        }
+    }
+    builds
+}
+
+/// 每行只接受行首元数据区中的版本/构建；正文里的同形标记不算。
+fn log_version_builds(line: &str) -> Option<(String, String)> {
+    let mut rest = line.strip_prefix('[')?;
+    rest = rest.split_once("][")?.1;
+    if let Some(after_pid) = rest.strip_prefix("pid:") {
+        rest = after_pid.split_once(']')?.1.strip_prefix('[')?;
+    }
+    let version = rest.strip_prefix("v:")?;
+    let (version, rest) = version.split_once("][b:")?;
+    let (build, _) = rest.split_once(']')?;
+    if version.is_empty()
+        || build.is_empty()
+        || [version, build]
+            .iter()
+            .any(|value| value.chars().any(char::is_control))
+    {
+        return None;
+    }
+    Some((version.to_string(), build.to_string()))
+}
+
 /// 包内说明：用户把 zip 发出去时，接收方不用再问「什么版本、哪个目录」。
 fn about_text(
     app_dir: &Path,
@@ -279,13 +327,30 @@ fn about_text(
     included: usize,
     dropped: usize,
     omp_environment: &str,
+    detected_builds: &BTreeMap<String, BTreeSet<(String, String)>>,
 ) -> String {
     let mut text = String::from("OMP Desktop 日志导出\n");
     text.push_str(&format!(
         "导出时间：{}\n",
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S %:z")
     ));
-    text.push_str(&format!("应用版本：{}\n", env!("CARGO_PKG_VERSION")));
+    text.push_str(&format!(
+        "导出时应用版本：{}（构建 {}）\n",
+        crate::logging::app_version(),
+        crate::logging::app_build_id()
+    ));
+    text.push_str("日志文件检测版本/构建：\n");
+    if detected_builds.is_empty() {
+        text.push_str("  未检测到带版本/构建标记的应用日志\n");
+    } else {
+        for (file, builds) in detected_builds {
+            let builds: Vec<String> = builds
+                .iter()
+                .map(|(version, build)| format!("[v:{version}][b:{build}]"))
+                .collect();
+            text.push_str(&format!("  {}：{}\n", file, builds.join(", ")));
+        }
+    }
     text.push_str(&format!(
         "运行环境：{} {}\n",
         std::env::consts::OS,
@@ -445,7 +510,11 @@ mod tests {
         let out_dir = root.join("out");
         fs::create_dir_all(&app_dir).unwrap();
         fs::create_dir_all(&cli_dir).unwrap();
-        touch(&app_dir.join("app.log"), 60, b"app body\n");
+        touch(
+            &app_dir.join("app.log"),
+            60,
+            b"[2026-12-03 10:00:00.000][v:1.0.0][b:build-old] app body\n",
+        );
         touch(&cli_dir.join("omp.log"), 60, b"cli body\n");
         // 时间窗外的文件不该进来
         touch(&app_dir.join("ancient.log"), LOOKBACK_DAYS * 86_400 + 600, b"old\n");
@@ -469,11 +538,54 @@ mod tests {
             .unwrap();
         assert!(about.contains("纳入文件：2 个"), "{about}");
         assert!(
+            about.contains("app.log：[v:1.0.0][b:build-old]"),
+            "about.txt 应逐文件列出检测到的版本与构建：{about}"
+        );
+        assert!(
             about.contains("omp 版本：test"),
             "about.txt 应含 omp 环境段（2026-10-29 事故复盘补的采集）：{about}"
         );
 
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn 导出版本索引逐文件聚合且忽略非法标记() {
+        let dir = temp_dir("versions");
+        let app = dir.join("app.log");
+        let rotated = dir.join("app-rotated.log");
+        let plain = dir.join("plain.log");
+        fs::write(
+            &app,
+            "[2026-12-03 10:00:00.000][pid:1][v:1.0.0][b:aaa] first\n[v:2.0.0][b:bbb] second\n[2026-12-03 10:00:00.000][v:2.0.0][b:bbb] duplicate\n[v:3.0.0] missing build\n[v:][b:bad] empty version\n[v:4.0.0] [b:split] split markers\n[frontend] message [v:3.0.0][b:ccc]\n",
+        )
+        .unwrap();
+        fs::write(&rotated, "[2026-12-03 10:00:00.000][v:2.0.0][b:bbb] old\n").unwrap();
+        fs::write(&plain, "legacy log\n").unwrap();
+
+        let builds = detected_app_builds(&[
+            (app.clone(), 1),
+            (rotated.clone(), 1),
+            (plain.clone(), 1),
+        ]);
+        assert_eq!(builds.len(), 2, "{builds:?}");
+        assert_eq!(
+            builds["app.log"],
+            BTreeSet::from([
+                ("1.0.0".to_string(), "aaa".to_string()),
+                ("2.0.0".to_string(), "bbb".to_string()),
+            ])
+        );
+        assert_eq!(builds["app-rotated.log"].len(), 1);
+
+        let about = about_text(&dir, None, 3, 0, "", &builds);
+        assert!(about.contains("app-rotated.log：[v:2.0.0][b:bbb]"), "{about}");
+        assert!(
+            about.contains("[v:1.0.0][b:aaa], [v:2.0.0][b:bbb]"),
+            "{about}"
+        );
+        assert!(!about.contains("plain.log"), "无标记文件不应伪造版本");
+        fs::remove_dir_all(&dir).ok();
     }
 
     /// 两个目录都空（或都超时间窗）时必须明确报错，不能产出一个只有 about.txt 的空包。

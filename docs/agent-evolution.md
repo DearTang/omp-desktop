@@ -16,7 +16,7 @@
 | 1 · TTSR 规则 | 固定命令模式的运行时拦截 | `~/.omp/agent/rules/*.md`（手工或演化产出，用户确认后放入） |
 | 2 · 会话扫描 | 采集「重复失败的命令」 | `src-tauri/src/evolution.rs` |
 | 3 · 蒸馏 + 审阅 | 生成候选规则、人工确认 | `src/services/omp/evolution.ts` + `EvolutionPanel.vue` |
-| 4 · 写入 | 落 AGENTS.md / RULES.md | `evolution_apply` + `context_files::save_context_file` |
+| 4 · 写入 + 成效 | 落 AGENTS.evolved.md，按版本统计应用前后失败 | `evolution_apply` + `context_files::save_context_file` + `evolution_list_suggestions` |
 
 ### 明确不做
 
@@ -49,7 +49,8 @@
 - `toolResult.message` **恒带 `isError`**（`true` / `false`），另有 `toolCallId` 可精确配对；
 - `tool_execution_start` 在 `type: "custom"` 行里带完整 `args`；
 - 目录按 cwd 编码（`--F--projects-ompDesktop--`），天然给出项目维度；
-- 每行带 `runtime.version`，可用于版本兼容判断。
+- 每行带 `runtime.version`，解析时逐行读取；缺行版本时回落文件前 8 行中首次出现的版本，
+  再缺则记为未知版本，绝不补成当前安装版本。
 
 推论：
 
@@ -139,6 +140,16 @@ days        >= 2
 
 三者同时满足才成为候选。单次事故是偶发，跨天说明是习惯。
 
+版本过滤：扫描时通过 `omp_env::version_probe_sync` 获取当前 omp 版本。
+当前版本已知时，**只聚合与当前版本一致的原始记录**；版本未知的旧记录保留但标记，
+不能宣称已过滤。当前版本也未知时保留全部记录并标记，自动蒸馏/写入直接跳过，
+避免无人审阅时混入异版本习惯。面板展示当前版本、`versionFilterComplete` 与候选的
+`unknownVersionIncluded`，未知版本明确提示“样本含未知版本”。
+
+`FailureRecord` 持久化 `ompVersion` 与扫描时的 `appBuild`，旧记录由 serde 默认值兼容；
+应用建议时记录 `appliedAppBuild` / `appliedOmpVersion`。已 `applied` / `disabled` 的指纹
+不再进入新候选，但原始记录不删除，仍供成效统计。
+
 **不做「后续成功」配对**：`okAfter` 需要跨会话时间窗推断，且真值不可得；
 保留这个信号只会制造虚假精确度。
 
@@ -186,6 +197,7 @@ await session.prompt(instruction)
 `fp` 在候选集内、与现有条目重复检测。
 
 `anchor` 不存在时降级为「追加到文件末尾」，不丢条目。
+证据由后端按候选指纹从原始记录补齐，最多 3 条；模型输出的 evidence 一律忽略。
 
 ## 6. 写入
 
@@ -222,7 +234,7 @@ await session.prompt(instruction)
 4. 预算检查：超限则拒绝并提示先清理（v1 不做自动归档）
 5. 在内存中插入（anchor 小节末尾 / 文件末尾）
 6. save_entry → 内部走 backup_before_write(10) + atomic_write
-7. 把建议状态置 applied 并回写 suggestions.json
+7. 把建议状态置 applied，记录 appliedAppBuild / appliedOmpVersion 并回写 suggestions.json
 8. log::info! 记录落点与指纹
 ```
 
@@ -249,6 +261,7 @@ await session.prompt(instruction)
 - 写入全部走 `file_storage::atomic_write`，写前 `backup_before_write`
   （state 5 份、raw 3 份、suggestions 5 份）。
 - 拒绝的 `fp` 记入 `rejectedFps`，永久不再提议。
+- 已应用/停用指纹不再进入候选；原始失败记录继续保留，供应用前后统计使用。
 
 ### 7.1 扫描上限
 
@@ -266,7 +279,7 @@ await session.prompt(instruction)
 | `evolution_status` | 开关、上次扫描时间、已扫描文件数、累计记录数、待审阅数 |
 | `evolution_scan` | 扫描会话文件，返回候选证据（窗口 90 天，阈值 3/2/2） |
 | `evolution_set_enabled` | 开关 |
-| `evolution_list_suggestions` | 读取建议与黑名单 |
+| `evolution_list_suggestions` | 读取建议与黑名单，并为 applied 条目计算 impact |
 | `evolution_save_suggestions` | 保存蒸馏产物（逐条校验，返回 `(保存数, 丢弃原因[])`） |
 | `evolution_apply` | 应用一条建议到 `AGENTS.evolved.md`（revision 校验 + 预算检查） |
 | `evolution_reject` | 拒绝一条建议并记入黑名单 |
@@ -297,9 +310,28 @@ await session.prompt(instruction)
   应用整天开着不会在午夜突然改用户提示词；
 - 跨天不补跑；失败只写 `state.lastAutoError`，不弹错误框打断用户；
 - 阈值提高到 5 次 / 3 会话 / 3 天（无人审核兜底），单轮最多 3 条；
+- `versionFilterComplete=false`（当前 omp 版本未知或候选含未知版本样本）时跳过蒸馏与写入；
 - 预算超限不写盘，条目转 `proposed` 等人工处理，不静默丢弃。
 
 ## 9. 前端
+
+### 7.3 成效口径（impact）
+
+`evolution_list_suggestions` 为 applied 条目读取同指纹、同应用 omp 版本的原始记录，
+按 `appliedAt` 前 7 天为基线、后最多 7 天为观察期计算：
+
+- `beforeCount` / `afterCount`：两个半开窗口 `[appliedAt-7d, appliedAt)`、
+  `[appliedAt, appliedAt+7d)` 内的失败次数，观察期只计已经过去且已被最近一次扫描覆盖的记录；
+- `beforeDays` / `afterDays`：窗口内经过的 UTC 自然日数（含 applied 当天，最多 7 天），
+  没有失败的日期也计入分母；历史条目缺少 `appliedOmpVersion` 时观察期记为 0；
+- `beforePerDay` / `afterPerDay` = 次数 / 对应窗口日数；
+- `changePercent` = `(1 - afterPerDay / beforePerDay) * 100`；基线为 0、扫描未覆盖
+  完整 7×24 小时观察期、观察不足 7×24 小时或缺少应用版本时为 null。正值表示下降，
+  负值表示上升；长期未扫描时不得把“没有新记录”解释为 100% 改善。
+- impact 只在读取时计算，不写回 suggestions.json。
+
+这只是**相关性**，不是因果：模型、项目、任务难度、会话量和 omp 自身变化都可能影响
+失败数。样本不足时 UI 明确显示“样本不足”，不得把 null 当作 0% 或宣称规则有效。
 
 设置页 `context` 分区底部追加「演化建议」区块（`EvolutionPanel.vue`），
 与 `ContextFilesPanel` 并列渲染（不进 `KeepAlive`：面板没有编辑器草稿）。
@@ -311,7 +343,7 @@ await session.prompt(instruction)
 | 候选证据 | 每条：指纹、命中次数、会话/天数分布、最多 3 条样例命令与错误 |
 | 规则草案 | 蒸馏产出先在这里确认（可编辑正文），点「保存草案」才交给 Rust 校验落库 |
 | 待审阅 | 作用域 + 目标文件、可编辑正文、接受 / 拒绝 |
-| 已生效规则 | 落点 `路径:行号`、证据展开、停用 / 删除 / 永久拉黑 |
+| 已生效规则 | 落点 `路径:行号`、生效 omp 版本/应用构建、应用前后次数与日均变化、证据展开、停用 / 删除 / 永久拉黑 |
 | 已停用 | 正文 + 重新启用 / 删除 |
 | 永久黑名单 | 指纹 + 最近失败证据 + 解除 |
 
@@ -369,12 +401,13 @@ i18n 词条必须 `zh.ts` / `en.ts` 同步（parity 测试会校验）。
 
 ## 10. 验证
 
-- Rust 单测：指纹归一（含多字节文本）、噪声过滤、脱敏、宽容解析、阈值边界、插入位置、预算、建议校验。
+- Rust 单测：指纹归一（含多字节文本）、噪声过滤、脱敏、宽容解析、阈值边界、插入位置、预算、建议校验，
+  以及版本过滤/未知版本保留标记、应用指纹排除、`runtime.version` 逐行回落、成效窗口与样本不足。
 - `pnpm check` 已包含 `test:rust`（全量门禁）。
 - `node scripts/install-git-hooks.mjs` 安装 pre-commit：**只跑 `pnpm test:rust`**。
   仓库当前有存量失败（vue-tsc 19 行、`tests/omp-sidebar` 2 个用例），
   直接挂 `pnpm check` 会让每次提交都被存量问题挡住；等存量清完再改成 `pnpm check`。
-- 前端单测：`tests/omp-evolution.test.ts`（蒸馏输出的围栏剥离 / 数组提取 / 字段收敛）、
+- 前端单测：`tests/omp-evolution.test.ts`（蒸馏输出的围栏剥离 / 数组提取 / 字段收敛 / 手动证据最多 3 条）、
   `tests/omp-context-files.test.ts`（含 revision 回传断言）。
 - 端到端：内置 `real_scan` 测试（`--ignored`）读真实会话文件。实测结果：
   226 个会话文件 → 1071 条失败记录 → 候选含
@@ -392,7 +425,10 @@ i18n 词条必须 `zh.ts` / `en.ts` 同步（parity 测试会校验）。
   这是既有缺陷，演化链路沿用同一路径，不额外放大。
 - **仅 Windows 场景优先**：噪声过滤与环境事实以 CMD/PowerShell 为主。
 - **候选只覆盖命令行工具**：`edit` / `write` 的失败多为代码问题，不是习惯。
-- **不做自动应用**：v1 全部人工确认。
+- **自动应用严格限版本**：当前 omp 版本未知或候选含未知版本样本时自动链路跳过；
+  手动审阅仍可基于带标记的候选决定是否保存。
+- **成效不是因果**：仅比较同指纹、同 omp 版本在规则应用前后的失败数；任务难度、
+  会话量、模型与项目变化都未控制，观察期未满或基线为 0 时不计算变化幅度。
 - **不产出 TTSR 规则**：`~/.omp/agent/rules/*.md` 的运行时拦截是更强的形态，
   但需要手写正则，误报代价高。后续若要自动产出，必须先在 UI 里展示正则与命中样例。
 - **项目级去重依赖工作区**：`evolution_save_suggestions` 需要 `cwd` 才能读到

@@ -10,8 +10,9 @@
  * - classic：总量与标题同行 → 56px 环形图 + 实心分段控件 → 明细。
  * 列表模板只写一份，两套主题靠根节点 `.is-<theme>` 的 grid / 行高覆盖区分。
  *
- * 刷新节拍与右侧悬浮球同拍：间隔取 `quotaRefreshIntervalMs()`（配额轮询的统一节奏，
- * 耗尽降频时两边一起变），入口刷新信号（usageRefreshTick）到来时立即重拉。
+ * 刷新：固定 30 秒轮询 + 入口刷新信号（usageRefreshTick）+ 窗口重新可见时补拉。
+ * **不跟配额轮询同拍**：配额耗尽后降频到 5 分钟是为了少打供应商接口，而 token
+ * 统计是本地文件扫描，跟降频毫无收益，还会让读数长时间停在旧值。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useLocale } from '@/composables/useLocale'
@@ -19,7 +20,6 @@ import { MySegmented } from '@/components/MyUI'
 import { getUsageStats } from '@/api/omp/commands'
 import type { UsageStats } from '@/api/omp/types'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
-import { quotaRefreshIntervalMs } from '@/stores/modules/quota'
 import { usageRefreshTick } from '@/services/omp/usage-refresh'
 import { CHART_PALETTE_TOKENS } from '@/styles/chart-palette'
 import { formatTokenCount } from '@/utils/format'
@@ -149,7 +149,10 @@ const listScrollable = computed(
   () => dim.value === 'models' && modelItems.value.length > MODEL_ROWS_VISIBLE,
 )
 
-/* ---------- 刷新：与悬浮球同拍 ---------- */
+/* ---------- 刷新：固定节拍 + 可见性补拉 ---------- */
+
+/** 今日用量的轮询间隔：本地文件扫描，与配额轮询完全解耦 */
+const USAGE_REFRESH_MS = 30_000
 
 let timer: ReturnType<typeof setTimeout> | null = null
 let seq = 0
@@ -172,22 +175,26 @@ function schedule(): void {
   timer = setTimeout(() => {
     timer = null
     void load()
-  }, quotaRefreshIntervalMs())
+  }, USAGE_REFRESH_MS)
 }
 
-onMounted(() => void load())
+/** 窗口重新可见 / 获得焦点时补拉：后台窗口的定时器会被浏览器节流，读数可能停在旧值 */
+function refreshWhenVisible(): void {
+  if (document.visibilityState === 'visible') void load()
+}
+
+onMounted(() => {
+  void load()
+  document.addEventListener('visibilitychange', refreshWhenVisible)
+  window.addEventListener('focus', refreshWhenVisible)
+})
 onBeforeUnmount(() => {
   seq += 1
   if (timer !== null) clearTimeout(timer)
+  document.removeEventListener('visibilitychange', refreshWhenVisible)
+  window.removeEventListener('focus', refreshWhenVisible)
 })
 watch(usageRefreshTick, () => void load())
-// 节拍变了（配额耗尽降频 / 恢复）立刻按新间隔重排，不等旧定时器到期
-watch(
-  () => quotaRefreshIntervalMs(),
-  () => {
-    if (timer !== null) schedule()
-  },
-)
 </script>
 
 <template>

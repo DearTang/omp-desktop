@@ -196,4 +196,15 @@ function act(key: string): void {
     color: var(--accent);
   }
 }
+@media (max-width: 820px) {
+  .composer-more-btn {
+    width: 44px;
+    height: 44px;
+  }
+
+  .composer-more-row,
+  .composer-more-chip {
+    min-height: 44px;
+  }
+}
 </style>

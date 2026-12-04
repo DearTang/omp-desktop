@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
+import { spawn } from 'node:child_process'
 import test from 'node:test'
 
 const scriptUrl = new URL('./publish-gitee-release.mjs', import.meta.url)
@@ -14,6 +15,8 @@ async function loadPublishTools() {
     'assertInstallerSize',
     'validateBuildMetadata',
     'resolveAsset',
+    'buildWebBundle',
+    'uploadAttachment',
   ]) {
     assert.match(
       source,
@@ -29,11 +32,11 @@ async function createReleaseFixture() {
   const nsisDir = join(root, 'target', 'release', 'bundle', 'nsis')
   const debDir = join(root, 'target', 'release', 'bundle', 'deb')
   const distDir = join(root, 'dist')
-  await import('node:fs/promises').then(({ mkdir }) => Promise.all([
+  await Promise.all([
     mkdir(nsisDir, { recursive: true }),
     mkdir(debDir, { recursive: true }),
     mkdir(distDir, { recursive: true }),
-  ]))
+  ])
   return { root, nsisDir, debDir, distDir }
 }
 
@@ -236,6 +239,106 @@ test('validates dist metadata version, buildId, buildTime, and installer freshne
       /buildId/,
     )
   } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+async function writeWebFixture(root, { version = '1.10.0', buildId = 'same-build' } = {}) {
+  const desktopDistDir = join(root, 'dist')
+  const distDir = join(root, 'dist-mobile')
+  await mkdir(join(distDir, 'assets'), { recursive: true })
+  const metadata = JSON.stringify({ semver: version, buildId })
+  await writeFile(join(desktopDistDir, 'version.json'), metadata)
+  await writeFile(join(distDir, 'version.json'), metadata)
+  await writeFile(join(distDir, 'index.html'), `<!doctype html><title>${version}</title>`)
+  await writeFile(join(distDir, 'assets', 'app.js'), `/* ${version} */`)
+  return { desktopDistDir, distDir }
+}
+
+test('buildWebBundle：拒绝旧 buildId，正常同源产物可打包', async () => {
+  const { buildWebBundle } = await loadPublishTools()
+  const { root } = await createReleaseFixture()
+  const { desktopDistDir, distDir } = await writeWebFixture(root)
+
+  try {
+    await writeFile(join(distDir, 'version.json'), JSON.stringify({ semver: '1.10.0', buildId: 'old-build' }))
+    await assert.rejects(
+      buildWebBundle('1.10.0', { distDir, desktopDistDir, exec: () => assert.fail('校验失败时不应打包') }),
+      /buildId.*same-build/,
+    )
+    await writeFile(join(distDir, 'version.json'), JSON.stringify({ semver: '1.10.0', buildId: 'same-build' }))
+    const bundlePath = await buildWebBundle('1.10.0', { distDir, desktopDistDir })
+    assert.equal(bundlePath, join(root, 'remote-web-1.10.0.tar.gz'))
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('buildWebBundle：拒绝两端 semver 不匹配', async () => {
+  const { buildWebBundle } = await loadPublishTools()
+  const { root } = await createReleaseFixture()
+  const { desktopDistDir, distDir } = await writeWebFixture(root, { version: '1.9.0' })
+
+  try {
+    await assert.rejects(
+      buildWebBundle('1.10.0', { distDir, desktopDistDir, exec: () => assert.fail('校验失败时不应打包') }),
+      /网页产物版本 1\.9\.0.*1\.10\.0/,
+    )
+    await writeFile(join(distDir, 'version.json'), JSON.stringify({ semver: '1.10.0', buildId: 'same-build' }))
+    await assert.rejects(
+      buildWebBundle('1.10.0', { distDir, desktopDistDir, exec: () => assert.fail('校验失败时不应打包') }),
+      /semver 1\.10\.0.*1\.9\.0/,
+    )
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('buildWebBundle：缺少产物默认拒绝，只有显式 desktopOnly 才返回 null', async () => {
+  const { buildWebBundle } = await loadPublishTools()
+  const { root } = await createReleaseFixture()
+  const desktopDistDir = join(root, 'dist')
+  const distDir = join(root, 'dist-mobile')
+
+  try {
+    await assert.rejects(buildWebBundle('1.10.0', { distDir, desktopDistDir }), /缺少网页产物目录/)
+    assert.equal(await buildWebBundle('1.10.0', { distDir, desktopDistDir, desktopOnly: true }), null)
+    await mkdir(distDir)
+    await assert.rejects(buildWebBundle('1.10.0', { distDir, desktopDistDir, desktopOnly: true }), /缺少 version\.json/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('上传确认分支：同名小体积附件响应丢失后必须重试，不能误判成功', async () => {
+  const { uploadAttachment } = await loadPublishTools()
+  const root = await mkdtemp(join(tmpdir(), 'ompdesktop-attachment-'))
+  const fileName = 'remote-web-1.10.0.tar.gz'
+  const filePath = join(root, fileName)
+  await writeFile(filePath, Buffer.alloc(64, 0x61))
+  const originalFetch = globalThis.fetch
+  let attachmentPosts = 0
+  let failFirstAttachmentPost = true
+  globalThis.fetch = async (url, init = {}) => {
+    const method = init.method ?? 'GET'
+    if (method === 'GET') {
+      return Response.json([{ name: fileName, size: 16 }])
+    }
+    assert.equal(method, 'POST')
+    assert.ok(url.endsWith('/attach_files'))
+    attachmentPosts += 1
+    if (failFirstAttachmentPost) {
+      failFirstAttachmentPost = false
+      throw new TypeError('fetch failed')
+    }
+    return Response.json({ id: 1 })
+  }
+
+  try {
+    await uploadAttachment('test-token', 1, filePath)
+    assert.equal(attachmentPosts, 2)
+  } finally {
+    globalThis.fetch = originalFetch
     await rm(root, { recursive: true, force: true })
   }
 })

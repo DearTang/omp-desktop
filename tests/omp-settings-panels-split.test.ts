@@ -34,17 +34,17 @@ describe('设置分区拆分', () => {
   })
 
   it('四个面板各挂在自己的 activeKey 上，不再同页混排', () => {
-    expect(settings).toMatch(/<ContextFilesPanel v-else-if="activeKey == 'context'" \/>/)
-    expect(settings).toMatch(/<EvolutionPanel v-if="activeKey == 'evolution'" \/>/)
+    expect(settings).toMatch(/<ContextFilesPanel v-else-if="activeKey === 'context'" \/>/)
+    expect(settings).toMatch(/<EvolutionPanel v-if="activeKey === 'evolution'" \/>/)
     expect(settings).toMatch(/<PromptsPanel \/>/)
-    expect(settings).toMatch(/<PersonasPanel v-if="activeKey == 'personas'" \/>/)
+    expect(settings).toMatch(/<PersonasPanel v-if="activeKey === 'personas'" \/>/)
     // 旧的混排写法：自进化挂在 context 下、人格与提示词同页。
     // 按块取出来断言，别用「200 字符内不出现」这种会被注释/空行打飞的松匹配
     const blockOf = (key: string) => {
-      const at = settings.indexOf(`<template v-if="activeKey == '${key}'">`)
+      const at = settings.indexOf(`<template v-if="activeKey === '${key}'">`)
       return at === -1 ? '' : settings.slice(at, settings.indexOf('</template>', at))
     }
-    expect(settings).not.toMatch(/<EvolutionPanel v-if="activeKey == 'context'" \/>/)
+    expect(settings).not.toMatch(/<EvolutionPanel v-if="activeKey === 'context'" \/>/)
     expect(blockOf('prompts')).toContain('<PromptsPanel />')
     expect(blockOf('prompts')).not.toContain('PersonasPanel')
   })

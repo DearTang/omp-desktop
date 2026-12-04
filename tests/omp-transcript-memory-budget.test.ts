@@ -8,13 +8,16 @@
  * 裁掉的轮次折叠成骨架摘要（用户在「更早历史」里仍能看到）。
  */
 import { describe, expect, it } from 'vitest'
+import { reactive, toRaw } from 'vue'
 
 import {
   applyFrame,
   createTranscriptState,
   enforceTextBudget,
+  MAX_HISTORY_TURNS,
   mergeHistoryPage,
   transcriptTextChars,
+  trimOldestTurns,
 } from '@/services/omp/transcript'
 import type { ChatMessage } from '@/services/omp/transcript'
 import type { RawFrame } from '@/api/omp/types'
@@ -91,6 +94,79 @@ describe('会话文本预算闸门', () => {
     expect(state.historyTurns).toHaveLength(1)
   })
 
+  it('工具图片载荷计入字符预算并触发整轮裁剪', () => {
+    const state = createTranscriptState()
+    state.messages = [
+      message('u1', 'user', 1024),
+      message('a1', 'assistant', 1024),
+      message('u2', 'user', 1024),
+      message('a2', 'assistant', 1024),
+    ]
+    state.messages[1].tools.push({
+      id: 't1',
+      name: 'read',
+      argsText: '',
+      output: '',
+      status: 'success',
+      images: [{ mimeType: 'image/png', data: 'i'.repeat(9 * MB) }],
+    })
+
+    expect(transcriptTextChars(state)).toBeGreaterThan(9 * MB)
+    expect(enforceTextBudget(state)).toBe(2)
+    expect(state.messages.map((item) => item.id)).toEqual(['u2', 'a2'])
+  })
+
+  it('流式更新分片不重复扫描旧消息，结束帧才执行全量预算', () => {
+    const state = reactive(createTranscriptState())
+    const initial = twoTurns(3 * MB)
+    state.messages.push(...initial)
+    applyFrame(state, { type: 'agent_end' } as RawFrame)
+    // 下面把历史旧轮重新放回保留区，只观察流式分片是否再全量扫描它。
+    const oldMessage = toRaw(initial[1])!
+    let reads = 0
+    Object.defineProperty(oldMessage, 'text', {
+      configurable: true,
+      get() {
+        reads += 1
+        return 'x'.repeat(5 * MB)
+      },
+    })
+    // 把被裁掉的旧轮放回非当前轮，模拟裁剪后仍存活的历史消息。
+    state.messages.unshift(toRaw(initial[0])!, oldMessage)
+
+    for (let index = 0; index < 50; index += 1) {
+      applyFrame(state, {
+        type: 'message_update',
+        message: { role: 'assistant' },
+        assistantMessageEvent: { type: 'text_delta', delta: 'y' },
+      } as RawFrame)
+    }
+
+    expect(reads).toBe(0)
+    expect(state.messages).toHaveLength(5)
+    applyFrame(state, { type: 'agent_end' } as RawFrame)
+    expect(reads).toBeGreaterThan(0)
+    expect(state.messages.length).toBeLessThan(5)
+    expect(state.messages[0].role).toBe('user')
+  })
+
+  it.each([
+    ['command_output', { text: '/local output' }],
+    ['prompt_result', { status: 'error', error: { message: 'provider failed' } }],
+    ['notice', { text: 'session notice' }],
+    ['extension_error', { error: 'extension failed' }],
+  ] as Array<[string, Record<string, unknown>]>)('%s 新增消息后立即触发预算裁剪', (type, payload) => {
+    const state = createTranscriptState()
+    state.messages = twoTurns(2 * MB)
+    const previousHistory = state.historyTurns.length
+
+    applyFrame(state, { type, ...payload } as RawFrame)
+
+    expect(state.messages.map((item) => item.id)).not.toContain('a1')
+    expect(state.historyTurns.length).toBeGreaterThan(previousHistory)
+    expect(transcriptTextChars(state)).toBeLessThanOrEqual(8 * MB)
+  })
+
   it('历史合并路径也会触发裁剪', () => {
     const state = createTranscriptState()
     // 单条正文上限 256KB：要让会话总量过预算，得有足够多条
@@ -103,6 +179,23 @@ describe('会话文本预算闸门', () => {
 
     expect(state.messages.length).toBeLessThan(40)
     expect(state.historyTurns.length).toBeGreaterThan(0)
+  })
+})
+
+describe('历史骨架容量', () => {
+  it('持续裁剪时只保留最近的骨架，消息保留窗口不受影响', () => {
+    const state = createTranscriptState()
+    for (let turn = 0; turn < MAX_HISTORY_TURNS + 20; turn += 1) {
+      state.messages.push(message(`u-${turn}`, 'user', 1), message(`a-${turn}`, 'assistant', 1))
+      trimOldestTurns(state, 2)
+    }
+
+    expect(state.historyTurns).toHaveLength(MAX_HISTORY_TURNS)
+    expect(state.historyTurns[0].question).toBe('x')
+    expect(state.messages.map((item) => item.id)).toEqual([
+      `u-${MAX_HISTORY_TURNS + 19}`,
+      `a-${MAX_HISTORY_TURNS + 19}`,
+    ])
   })
 })
 

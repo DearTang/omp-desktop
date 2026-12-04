@@ -16,11 +16,15 @@ import { useLocale } from '@/composables/useLocale'
 import { MyButton, MyDialog, MyIcon, MyInput, MyProgress, MyTag, MyTextArea, confirmDialog, toast } from '@/components/MyUI'
 import type { OmpGoalState, OmpGoalStatus } from '@/api/omp/types'
 import type { OmpSession } from '@/services/omp/rpc-client'
+import type { WelcomeGoalDraft } from './welcome-draft'
 
-const props = defineProps<{ session: OmpSession | null }>()
+const props = defineProps<{ session?: OmpSession | null }>()
 const { t } = useLocale()
 
 const open = defineModel<boolean>({ default: false })
+/** 欢迎态（无会话）的预选目标：提交只写草稿，等新会话起来由 welcome 链路登记 */
+const draftGoal = defineModel<WelcomeGoalDraft | null>('draftGoal', { default: null })
+const draftMode = computed(() => !props.session)
 
 const goalState = computed<OmpGoalState | null>(() => props.session?.state.goal ?? null)
 const goal = computed(() => goalState.value?.goal ?? null)
@@ -71,6 +75,13 @@ function chipSummary(objective: string): string {
   return trimmed.length > 40 ? `${trimmed.slice(0, 40)}…` : trimmed
 }
 
+/** 芯片与对话框共用：草稿模式没有 RPC 目标，用预选目标顶上 */
+const displayObjective = computed(() => goal.value?.objective ?? draftGoal.value?.objective ?? '')
+function prefillBudget(): string {
+  const budget = goal.value?.tokenBudget ?? draftGoal.value?.tokenBudget
+  return budget ? String(budget) : ''
+}
+
 /* ---------- 新建目标 ---------- */
 
 const draftObjective = ref('')
@@ -82,8 +93,8 @@ const budgetError = ref('')
 // 每次打开对话框重置草稿：避免上次输入残留被误提交成新目标
 watch(open, (visible) => {
   if (!visible) return
-  draftObjective.value = goal.value?.objective ?? ''
-  draftBudget.value = goal.value?.tokenBudget ? String(goal.value.tokenBudget) : ''
+  draftObjective.value = displayObjective.value
+  draftBudget.value = prefillBudget()
 })
 
 // 会话切换：对话框可能还开着（ComposerBar 不按会话重建），草稿属于上一会话的目标，
@@ -91,8 +102,8 @@ watch(open, (visible) => {
 watch(
   () => props.session,
   () => {
-    draftObjective.value = goal.value?.objective ?? ''
-    draftBudget.value = goal.value?.tokenBudget ? String(goal.value.tokenBudget) : ''
+    draftObjective.value = displayObjective.value
+    draftBudget.value = prefillBudget()
   },
 )
 
@@ -133,15 +144,29 @@ async function run(action: () => Promise<unknown>, successKey: string, failKey: 
 }
 
 async function createGoal(): Promise<void> {
-  const session = props.session
   const objective = draftObjective.value.trim()
-  if (!session || !objective) return
+  if (!objective) return
+  const session = props.session
+  // 欢迎态没有会话：先记进草稿，新会话起来后由 welcome 链路登记
+  if (!session) {
+    draftGoal.value = { objective, tokenBudget: parsedBudget() }
+    toast(t('omp.goalDraftSaved'), { type: 'success' })
+    open.value = false
+    return
+  }
   await run(
     () => session.goal('create', { objective, tokenBudget: parsedBudget() }),
     'omp.goalCreated',
     'omp.goalCreateFailed',
   )
   open.value = false
+}
+
+/** 草稿模式的「清除目标」：只清预选，不碰任何会话（此时也没有会话） */
+function clearDraftGoal(): void {
+  draftGoal.value = null
+  open.value = false
+  toast(t('omp.goalDraftCleared'), { type: 'success' })
 }
 
 async function togglePause(): Promise<void> {
@@ -170,20 +195,20 @@ async function dropGoal(): Promise<void> {
 </script>
 
 <template>
-  <!-- 芯片：仅在有目标时出现，点开管理对话框 -->
+  <!-- 芯片：仅在有目标（或欢迎态已有预选目标）时出现，点开管理对话框 -->
   <button
-    v-if="goal"
+    v-if="goal || draftGoal"
     type="button"
     class="goal-chip"
     :class="{ 'is-paused': paused }"
-    :title="goal.objective"
-    :aria-label="`${t('omp.goalTitle')}: ${goal.objective}`"
+    :title="displayObjective"
+    :aria-label="`${t('omp.goalTitle')}: ${displayObjective}`"
     @click="open = true"
   >
     <MyIcon name="Aim" class="goal-chip-icon" />
-    <span class="goal-chip-text">{{ chipSummary(goal.objective) }}</span>
+    <span class="goal-chip-text">{{ chipSummary(displayObjective) }}</span>
     <span v-if="budgetPercent !== null" class="goal-chip-budget">{{ budgetPercent }}%</span>
-    <span class="goal-chip-status">{{ statusLabel(goal.status) }}</span>
+    <span class="goal-chip-status">{{ goal ? statusLabel(goal.status) : t('omp.goalDraftPending') }}</span>
   </button>
 
   <!-- 不能带 hide-footer：MyDialog 在 hideFooter 时整个 footer 插槽对象都不注册，
@@ -241,7 +266,7 @@ async function dropGoal(): Promise<void> {
       </template>
 
       <template v-else>
-        <p class="goal-hint">{{ t('omp.goalNone') }}</p>
+        <p class="goal-hint">{{ draftMode ? t('omp.goalDraftNone') : t('omp.goalNone') }}</p>
         <label class="goal-field">
           <span class="goal-field-label">{{ t('omp.goalObjective') }}</span>
           <MyTextArea v-model="draftObjective" :rows="3" :placeholder="t('omp.goalObjectivePlaceholder')" />
@@ -255,7 +280,7 @@ async function dropGoal(): Promise<void> {
             :placeholder="t('omp.goalBudgetPlaceholder')"
           />
         </label>
-        <p class="goal-hint">{{ t('omp.goalCreateHint') }}</p>
+        <p class="goal-hint">{{ draftMode ? t('omp.goalDraftHint') : t('omp.goalCreateHint') }}</p>
       </template>
     </div>
 
@@ -271,6 +296,9 @@ async function dropGoal(): Promise<void> {
         </MyButton>
       </template>
       <template v-else>
+        <MyButton v-if="draftGoal" variant="danger" outline @click="clearDraftGoal">
+          {{ t('omp.goalDraftClear') }}
+        </MyButton>
         <MyButton variant="secondary" @click="open = false">{{ t('common.cancel') }}</MyButton>
         <MyButton variant="primary" :disabled="busy || !canCreate" :loading="busy" @click="createGoal">
           {{ t('omp.goalCreate') }}

@@ -269,6 +269,133 @@ pub fn open_url(url: String) -> Result<(), String> {
     open_external_url(target)
 }
 
+/// 系统默认程序会「执行」而不是「查看」的扩展名。
+///
+/// 正文路径可能来自 AI 输出或外部粘贴，Ctrl+点击的意图是查看文件；对这类
+/// 扩展名 ShellExecute 等价于运行，必须在命令层拒绝（前端不提供绕过开关）。
+const EXECUTABLE_EXTS: &[&str] = &[
+    "exe", "com", "bat", "cmd", "msi", "msp", "ps1", "psm1", "psd1", "ps1xml", "pssc",
+    "psc1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "cpl", "scr", "pif", "reg",
+    "lnk", "url", "inf", "jar", "msix", "appx", "msixbundle", "appxbundle", "appref-ms",
+    "application", "desktop", "py", "pyw", "sh", "bash", "zsh", "ksh", "csh", "tcsh", "pl",
+    "rb", "php", "lua", "tcl", "msc", "scf", "diagcab", "vsix",
+];
+
+fn is_executable_path(path: &std::path::Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    // Windows 会忽略文件名末尾的点和空格，也会把冒号后的部分当数据流；
+    // `setup.exe.` 与 `setup.exe:stream` 都可能落到同一个可执行文件上。
+    // 这里按 Windows 的解析口径先归一化再比对，避免扩展名黑名单被绕过。
+    #[cfg(windows)]
+    if name.contains(':') {
+        return true;
+    }
+    let name = name.trim_end_matches([' ', '.']);
+    let extension = name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
+    EXECUTABLE_EXTS
+        .iter()
+        .any(|blocked| extension.eq_ignore_ascii_case(blocked))
+}
+
+/// Windows 的 8.3 短名可能没有扩展名，但仍指向一个 PE 文件；扩展名黑名单
+/// 看不到这种别名。读取前两个字节识别 MZ 头，作为最后的兜底。
+#[cfg(windows)]
+fn has_windows_executable_magic(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 2];
+    file.read_exact(&mut magic).is_ok() && &magic == b"MZ"
+}
+
+/// 用系统默认关联程序打开文件：图片 → 看图程序，.html → 浏览器，文档 → 各自关联程序。
+#[cfg(target_os = "windows")]
+fn shell_open_file(path: &str) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let wide = |text: &str| -> Vec<u16> {
+        std::ffi::OsStr::new(text)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let verb = wide("open");
+    let file = wide(path);
+    // SAFETY: 两个宽字符串都以 NUL 结尾且在本作用域内存活；其余参数用默认值。
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // Win32 历史约定：返回值 > 32 才是成功，<= 32 是错误码
+    if result as isize <= 32 {
+        return Err(format!("打开文件失败：ShellExecute 返回 {}（{path}）", result as isize));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn shell_open_file(path: &str) -> Result<(), String> {
+    let mut cmd = Command::new("open");
+    cmd.arg(path);
+    spawn_detached(&mut cmd, "打开文件")
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn shell_open_file(path: &str) -> Result<(), String> {
+    if !which("xdg-open") {
+        return Err("未找到 xdg-open，无法打开文件".to_string());
+    }
+    let mut cmd = Command::new("xdg-open");
+    cmd.arg(path);
+    spawn_detached(&mut cmd, "打开文件")
+}
+
+/// 用系统默认关联程序打开文件（正文路径 Ctrl+左键的落点）。
+///
+/// 目录 → 打开文件管理器本身；文件 → 默认程序。可执行/脚本扩展名一律拒绝：
+/// 路径可能来自 AI 输出，Ctrl+点击是「查看」不是「运行」（见 EXECUTABLE_EXTS）。
+#[tauri::command]
+pub async fn open_file(path: String) -> Result<(), String> {
+    // 只把全空白当空路径；不能 trim 后使用，Unix 文件名允许首尾空格。
+    if path.trim().is_empty() {
+        return Err("文件路径为空".to_string());
+    }
+    let target = path;
+    let file = std::path::Path::new(&target);
+    if !file.exists() {
+        return Err(format!("路径不存在：{target}"));
+    }
+    if file.is_dir() {
+        return open_in_file_manager(&target);
+    }
+    // 符号链接的扩展名可能是 .txt，真实目标却是可执行文件；能解析时一并检查。
+    let resolved = std::fs::canonicalize(file).ok();
+    #[cfg(windows)]
+    let executable_magic = has_windows_executable_magic(file);
+    #[cfg(not(windows))]
+    let executable_magic = false;
+    if is_executable_path(file)
+        || resolved.as_deref().map(is_executable_path).unwrap_or(false)
+        || executable_magic
+    {
+        return Err(format!("出于安全考虑，不打开可执行文件：{target}"));
+    }
+    tauri::async_runtime::spawn_blocking(move || shell_open_file(&target))
+        .await
+        .map_err(|error| format!("打开文件任务失败：{error}"))?
+}
+
 /// 用系统默认程序打开导出的会话 HTML（浏览器阅读全量会话的出口）。
 ///
 /// 与 open_url 同走系统协议处理通道，但语义是「打开本机刚导出的产物」：
@@ -437,7 +564,10 @@ fn base64_encode(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{base64_encode, is_duplicate_dir_open, is_valid_blob_name, save_export_file_impl, DIR_DEDUPE_WINDOW};
+    use super::{
+        base64_encode, is_duplicate_dir_open, is_executable_path, is_valid_blob_name,
+        save_export_file_impl, DIR_DEDUPE_WINDOW,
+    };
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
@@ -482,6 +612,47 @@ mod tests {
         assert!(!is_duplicate_dir_open(&state, r"f:\b", t0 + Duration::from_millis(50)));
         // 回到刚才那个目录但已过窗：也重新打开（窗口从 t0+50ms 那次计算）
         assert!(!is_duplicate_dir_open(&state, r"f:\b", t0 + DIR_DEDUPE_WINDOW + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn executable_extensions_are_refused_case_insensitively() {
+        use std::path::Path;
+        // 双击/默认打开等价于执行：一个都不能漏
+        for name in [
+            "setup.exe",
+            "run.BAT",
+            "x.Ps1",
+            "a.vbs",
+            "shortcut.lnk",
+            "pkg.msi",
+            "x.desktop",
+            "page.URL",
+            "setup.exe.",
+            "setup.exe ",
+            "setup.exe. . ",
+            "script.py",
+            "run.PYW",
+        ] {
+            assert!(is_executable_path(Path::new(name)), "{name} 应被拒绝");
+        }
+        #[cfg(windows)]
+        assert!(is_executable_path(Path::new("setup.exe:stream")), "数据流名应被拒绝");
+        // 查看类文件照常放行；无扩展名的普通文件（Makefile）不在此列
+        for name in ["photo.PNG", "README.md", "main.rs", "page.html", "archive.tar.gz", "Makefile"] {
+            assert!(!is_executable_path(Path::new(name)), "{name} 应放行");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_mz_magic_is_detected_for_short_names() {
+        use super::has_windows_executable_magic;
+        let path = std::env::temp_dir().join(format!("ompdesktop-mz-{}.txt", std::process::id()));
+        std::fs::write(&path, b"MZ short-name payload").unwrap();
+        assert!(has_windows_executable_magic(&path));
+        std::fs::write(&path, b"plain text").unwrap();
+        assert!(!has_windows_executable_magic(&path));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

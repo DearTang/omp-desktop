@@ -32,6 +32,8 @@ async function runOnce(): Promise<boolean> {
   // 不能用 useLocale()：它内部的 useI18n() 依赖组件实例，定时回调里没有
   const t = i18n.global.t
   const scan = await evolutionAutoScan()
+  // 当前 omp 版本未知时无法证明候选只来自当前版本；无人审阅的自动写入先跳过。
+  if (!scan.versionFilterComplete) return true
   if (!scan.candidates.length) return true
 
   const drafts = await distillCandidates(scan.candidates, {

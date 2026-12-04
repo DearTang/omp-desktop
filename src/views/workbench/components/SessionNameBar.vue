@@ -98,4 +98,11 @@ const { t } = useLocale()
 .session-name-box:hover .session-name-caret {
   color: inherit;
 }
+
+@media (max-width: 820px) {
+  .session-name-box {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
 </style>

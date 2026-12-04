@@ -4,7 +4,8 @@
  * 组件、类型、图标注册表、lib i18n 一律来自 'myui' 包，在此统一再导出，
  * 应用代码只从 '@/components/MyUI' 导入。
  *
- * v1.48.10 起 overlay.ts 只保留一处本地逻辑：给 toast / notify 补默认 5s 时长。
+ * v1.49.3 起 overlay.ts 只做一件事：把 toast / notify 的默认时长配置为 5s
+ * （库 setOverlayDefaults），调用面直接再出口库的实现。
  */
 export {
   confirmDialog,
@@ -48,10 +49,10 @@ export {
   MyFieldRow,
   MyInput,
   MyTextArea,
-  MySelect,
   MyNumberField,
   MyToggle,
   MySlider,
+  MySelect,
   MyButton,
   MySpinner,
   MyProgress,
@@ -97,6 +98,7 @@ export {
   MyAvatar,
   MyRate,
   MyTransfer,
+  MyRawOutput,
   // v0.20.0 通用拖拽重排（列表 / 卡片网格）
   MyDraggableList,
   // v0.29.0 富列表行（骨架 + 行内控件点击/键盘守卫 + 可访问性收口）
@@ -214,6 +216,8 @@ export type {
   MyAvatarProps,
   MyRateProps,
   MyTransferProps,
+  MyRawOutputProps,
+  MyRawOutputOverflowPayload,
   TransferOption,
   MyDraggableListProps,
   MyDraggableListSlots,

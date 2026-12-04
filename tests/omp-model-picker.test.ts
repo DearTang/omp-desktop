@@ -39,11 +39,9 @@ function mountPicker(props: Record<string, unknown> = {}, pinia: Pinia = createP
   return mounted
 }
 
-/** 打开弹层（MyPopover 受控：触发 update:modelValue=true 走宿主状态机） */
+/** 打开弹层：点击真实触发器，让 MyPopover 通过事件更新宿主的 open 状态。 */
 async function openPicker(wrapper: ReturnType<typeof mountPicker>) {
-  const popover = wrapper.findComponent({ name: 'MyPopover' })
-  // EP 的 visible 走 watcher + transition，需等一拍才把内容渲染出来
-  await popover.vm.$emit('update:modelValue', true)
+  await wrapper.get('.picker-trigger').trigger('click')
   await wrapper.vm.$nextTick()
   await new Promise((resolve) => setTimeout(resolve, 0))
   return wrapper
@@ -322,7 +320,8 @@ describe('ModelPicker：选择与事件', () => {
 
   it('「管理模型」入口 emit manage', async () => {
     const wrapper = await openPicker(mountPicker())
-    const button = inBody('.picker-manage')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const button = inBody('.model-picker .picker-manage')
     expect(button).not.toBeNull()
     button!.click()
     await wrapper.vm.$nextTick()
@@ -334,15 +333,12 @@ describe('ModelPicker：选择与事件', () => {
 
   it('搜索态跨供应商平铺命中，且不再渲染级联菜单', async () => {
     const wrapper = await openPicker(mountPicker())
-    const popover = wrapper.findComponent({ name: 'MyPopover' })
-    // 搜索词直接驱动组件内部状态：通过 MyInput 的 v-model 写入
-    const search = popover.findComponent({ name: 'MyInput' })
-    search.vm.$emit('update:modelValue', 'gpt')
+    wrapper.findComponent({ name: 'MyPopover' }).findComponent({ name: 'MyInput' }).vm.$emit('update:modelValue', 'gpt')
     await wrapper.vm.$nextTick()
 
-    const rows = document.body.querySelectorAll('.picker-row')
+    const rows = document.body.querySelectorAll('.model-picker .picker-row')
     expect(rows).toHaveLength(1)
-    expect(inBody('.my-cascade-menu__list')).toBeNull()
+    expect(inBody('.model-picker .my-cascade-menu__list')).toBeNull()
 
     cleanup()
   })

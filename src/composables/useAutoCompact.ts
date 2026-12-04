@@ -67,8 +67,8 @@ export function evaluateAutoCompactOnce(): void {
   }
   for (const session of allSessions()) {
     // 远程镜像会话的一切自动行为归发起端（手机/浏览器端挂着同一套引擎）：
-    // 越界兜底压缩由它做，桌面再压一次是双发 compact。空闲退出已由保活标记
-    // 豁免，这里显式跳过更直白（双保险）。
+    // 越界兜底压缩由它做，桌面再压一次是双发 compact。远程开发会话只跳过
+    // 压缩，空闲退出仍要执行——它们没有常驻服务，不能永远占着服务器进程。
     if (session.mirrored) continue
     if (session.isDisposed) continue
     const status = session.state.status
@@ -88,7 +88,7 @@ export function evaluateAutoCompactOnce(): void {
     //   这时不看开关、也不等空闲 —— 不压缩这个会话已经无法继续对话。
     //   压缩阈值虽已移交引擎，但引擎此时也救不回来（触发点按新窗口算、仍高于当前占用），
     //   所以这份兜底保留。
-    if (sessionContextOverflow(session)) {
+    if (!session.remoteHostId && sessionContextOverflow(session)) {
       // 越界分支原本在冷却判定之前直接 continue，等于完全不受 COMPACT_COOLDOWN_MS
       // 约束：压缩没能把占用降下来时（模型窗口本就装不下这次的内容），
       // 每 30 秒就会重下一次 compact RPC。首次仍立即下发，之后按冷却退避。

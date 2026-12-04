@@ -42,10 +42,11 @@
 //! 进程树 CPU 时间增量 ÷ 采样间隔 ÷ 逻辑核数 = 整机百分比（0-100）。
 //! 不除核数的话，多核机器上的读数会远超 100%。
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager};
 
 use crate::agent::AgentRegistry;
@@ -116,6 +117,225 @@ pub struct PerfSession {
     pub working_set_bytes: u64,
     pub commit_bytes: u64,
     pub process_count: u32,
+}
+
+/// 一个 daemon 共享单元的只读快照；不计入桌面进程树主读数。
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonUnitSnapshot {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub state: String,
+    pub scope_kind: String,
+    pub scope_name: String,
+    pub pids: Vec<u32>,
+    pub leases: u32,
+    pub idle_ms: Option<u64>,
+    pub idle_at: Option<u64>,
+    pub idle_overdue: bool,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonUnitsSnapshot {
+    pub available: bool,
+    pub daemon_pid: Option<u32>,
+    pub units: Vec<DaemonUnitSnapshot>,
+}
+
+#[derive(Deserialize)]
+struct DaemonProbeSnapshot {
+    available: bool,
+    #[serde(default, rename = "daemonPid")]
+    daemon_pid: Option<u32>,
+    #[serde(default)]
+    units: Vec<OmpDaemonUnit>,
+}
+
+#[derive(Deserialize)]
+struct OmpDaemonUnit {
+    id: String,
+    kind: String,
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    label: String,
+    state: String,
+    scope: OmpPsScope,
+    #[serde(default)]
+    pids: Vec<u32>,
+    #[serde(default)]
+    leases: u32,
+    policy: OmpPsPolicy,
+    #[serde(default, rename = "idleAt")]
+    idle_at: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct OmpPsScope {
+    kind: String,
+    #[serde(default)]
+    dir: String,
+    #[serde(default)]
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct OmpPsPolicy {
+    hold: String,
+    #[serde(default, rename = "idleMs")]
+    idle_ms: u64,
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn idle_overdue(leases: u32, idle_ms: Option<u64>, idle_at: Option<u64>, now: u64) -> bool {
+    matches!((leases, idle_ms, idle_at), (0, Some(_), Some(at)) if now > at)
+}
+
+fn daemon_snapshot_from_probe(probe: DaemonProbeSnapshot, now: u64) -> DaemonUnitsSnapshot {
+    if !probe.available {
+        return DaemonUnitsSnapshot::default();
+    }
+    let mut units = Vec::new();
+    for unit in probe.units {
+        if !matches!(
+            unit.state.as_str(),
+            "starting" | "running" | "ready" | "restarting" | "stopping"
+        ) {
+            continue;
+        }
+        let (scope_kind, scope_name) = match unit.scope.kind.as_str() {
+            "project" => ("project", unit.scope.dir),
+            "session" => ("session", unit.scope.id),
+            _ => ("global", String::new()),
+        };
+        let idle_ms = (unit.policy.hold == "leases").then_some(unit.policy.idle_ms);
+        units.push(DaemonUnitSnapshot {
+            id: unit.id,
+            kind: unit.kind,
+            label: if unit.label.is_empty() {
+                unit.key
+            } else {
+                unit.label
+            },
+            state: unit.state,
+            scope_kind: scope_kind.to_string(),
+            scope_name,
+            pids: unit.pids,
+            leases: unit.leases,
+            idle_ms,
+            idle_overdue: idle_overdue(unit.leases, idle_ms, unit.idle_at, now),
+            idle_at: unit.idle_at,
+        });
+    }
+    units.sort_by(|a, b| {
+        b.idle_overdue
+            .cmp(&a.idle_overdue)
+            .then_with(|| b.leases.cmp(&a.leases))
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    DaemonUnitsSnapshot {
+        available: true,
+        daemon_pid: probe.daemon_pid,
+        units,
+    }
+}
+
+fn daemon_client_module(entry: &str) -> Option<std::path::PathBuf> {
+    let root = std::path::Path::new(entry).parent()?.parent()?;
+    let module = root.join("src").join("daemon").join("client.ts");
+    module.is_file().then_some(module)
+}
+
+fn read_daemon_probe(
+    program: &str,
+    script: &std::path::Path,
+    client_module: &std::path::Path,
+) -> Result<DaemonProbeSnapshot, String> {
+    let mut command = std::process::Command::new(program);
+    command.args([
+        script.to_string_lossy().as_ref(),
+        client_module.to_string_lossy().as_ref(),
+    ]);
+    crate::omp_bin::apply_path_override(&mut command);
+    let (mut child, job) = crate::session_process::spawn_probe_command(command)
+        .map_err(|error| format!("启动 omp daemon 探针失败：{error}"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or("无法读取 omp daemon 探针 stdout")?;
+    let stderr = child.stderr.take();
+    if let Some(mut stderr) = stderr {
+        thread::spawn(move || {
+            let mut sink = std::io::sink();
+            let _ = std::io::copy(&mut stderr, &mut sink);
+        });
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = std::io::Read::read_to_end(&mut stdout, &mut bytes);
+        let _ = tx.send(result.map(|_| bytes));
+    });
+    let read = rx.recv_timeout(Duration::from_secs(3));
+    let _ = job.terminate();
+    let _ = child.kill();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while child
+        .try_wait()
+        .map(|status| status.is_none())
+        .unwrap_or(false)
+    {
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    match read {
+        Ok(Ok(bytes)) => serde_json::from_slice(&bytes)
+            .map_err(|error| format!("解析 omp daemon 探针失败：{error}")),
+        Ok(Err(error)) => Err(format!("读取 omp daemon 探针失败：{error}")),
+        Err(_) => Err("读取 omp daemon 探针超时".into()),
+    }
+}
+
+/// 读取 daemon 单元列表。没有运行中的 daemon 时返回不可用，不读取离线数据库。
+#[tauri::command]
+pub async fn omp_daemon_units(app: AppHandle) -> Result<DaemonUnitsSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(not(target_os = "windows"))]
+        return Ok(DaemonUnitsSnapshot::default());
+        #[cfg(target_os = "windows")]
+        {
+            let Some(launch) = crate::omp_bin::resolve_omp_direct_launch() else {
+                return Ok(DaemonUnitsSnapshot::default());
+            };
+            let Some(client_module) = daemon_client_module(&launch.entry) else {
+                return Ok(DaemonUnitsSnapshot::default());
+            };
+            let script = include_str!("../scripts/daemon-probe.mjs");
+            let path = app
+                .path()
+                .app_data_dir()
+                .map_err(|error| format!("定位应用数据目录失败：{error}"))?
+                .join("daemon-probe.mjs");
+            if std::fs::read_to_string(&path).ok().as_deref() != Some(script) {
+                std::fs::write(&path, script)
+                    .map_err(|error| format!("写入 omp daemon 探针失败：{error}"))?;
+            }
+            let probe = read_daemon_probe(&launch.program, &path, &client_module)?;
+            Ok(daemon_snapshot_from_probe(probe, unix_ms()))
+        }
+    })
+    .await
+    .map_err(|error| format!("读取 omp daemon 单元任务失败：{error}"))?
 }
 
 /// 单个进程的采样值。
@@ -240,14 +460,14 @@ mod platform {
 #[cfg(windows)]
 mod platform {
     use super::{
-        aggregate_subtree, cpu_percent_of, AppPerfSnapshot, Baseline, PerfCategoryStat, PerfProcess,
-        PerfSession, ProcCategory, ProcSample, ProcUsage, BASELINE, TOP_N,
+        aggregate_subtree, cpu_percent_of, AppPerfSnapshot, Baseline, PerfCategoryStat,
+        PerfProcess, PerfSession, ProcCategory, ProcSample, ProcUsage, BASELINE, TOP_N,
     };
+    use crate::lock_util::lock;
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::mem;
     use std::time::Instant;
-    use crate::lock_util::lock;
     use windows_sys::Wdk::System::Threading::{
         NtQueryInformationProcess, ProcessCommandLineInformation,
     };
@@ -376,22 +596,28 @@ mod platform {
                 return None;
             }
 
-            let mut creation = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-            let mut exit = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-            let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-            let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-            let cpu_time = if GetProcessTimes(
-                handle,
-                &mut creation,
-                &mut exit,
-                &mut kernel,
-                &mut user,
-            ) != 0
-            {
-                filetime_to_u64(kernel) + filetime_to_u64(user)
-            } else {
-                0
+            let mut creation = FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
             };
+            let mut exit = FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            };
+            let mut kernel = FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            };
+            let mut user = FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            };
+            let cpu_time =
+                if GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) != 0 {
+                    filetime_to_u64(kernel) + filetime_to_u64(user)
+                } else {
+                    0
+                };
 
             let (mut commit_bytes, mut working_set_bytes) = (0u64, 0u64);
             if can_read_memory {
@@ -476,11 +702,7 @@ mod platform {
     ///
     /// 命令行读不到时（权限不足）跟随父进程，父进程也没有就归 engine——
     /// 宁可归成应用的一部分，也不谎称是别的东西。
-    pub fn categorize(
-        cmdline: &str,
-        name: &str,
-        parent: Option<ProcCategory>,
-    ) -> ProcCategory {
+    pub fn categorize(cmdline: &str, name: &str, parent: Option<ProcCategory>) -> ProcCategory {
         if !cmdline.is_empty() {
             if is_ui_webview(cmdline) || name == "ompdesktop.exe" {
                 return ProcCategory::Ui;
@@ -499,7 +721,9 @@ mod platform {
     }
 
     fn logical_cores() -> usize {
-        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
     }
 
     pub fn sample(session_pids: Vec<(String, u32)>) -> AppPerfSnapshot {
@@ -512,10 +736,7 @@ mod platform {
             .iter()
             .map(|(pid, _, name)| (*pid, name.clone()))
             .collect();
-        let parents: HashMap<u32, u32> = table
-            .iter()
-            .map(|(pid, ppid, _)| (*pid, *ppid))
-            .collect();
+        let parents: HashMap<u32, u32> = table.iter().map(|(pid, ppid, _)| (*pid, *ppid)).collect();
         let pids = tree_pids(&table);
         // 父子表（pid → 子 pid 列表）：会话子树聚合要用
         let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -536,7 +757,9 @@ mod platform {
             };
             let cmdline = command_line(*pid);
             let name = names.get(pid).cloned().unwrap_or_default();
-            let parent_category = parents.get(pid).and_then(|ppid| categories.get(ppid).copied());
+            let parent_category = parents
+                .get(pid)
+                .and_then(|ppid| categories.get(ppid).copied());
             let category = categorize(&cmdline, &name, parent_category);
             categories.insert(*pid, category);
 
@@ -590,7 +813,10 @@ mod platform {
             }
             None => None,
         };
-        *guard = Some(Baseline { at: now, procs: procs.clone() });
+        *guard = Some(Baseline {
+            at: now,
+            procs: procs.clone(),
+        });
         drop(guard);
 
         let mut top: Vec<PerfProcess> = procs
@@ -646,7 +872,73 @@ mod platform {
 
 #[cfg(test)]
 mod tests {
-    use super::cpu_percent_of;
+    use super::{cpu_percent_of, daemon_snapshot_from_probe, idle_overdue};
+
+    #[test]
+    fn daemon_空闲告警只在零租约且超过截止时间后触发() {
+        assert!(!idle_overdue(1, Some(300_000), Some(1_000), 2_000));
+        assert!(!idle_overdue(0, None, Some(1_000), 2_000));
+        assert!(!idle_overdue(0, Some(300_000), None, 2_000));
+        assert!(!idle_overdue(0, Some(300_000), Some(1_000), 1_000));
+        assert!(idle_overdue(0, Some(300_000), Some(1_000), 1_001));
+    }
+
+    #[test]
+    fn daemon_单元保留租约与作用域并过滤终态() {
+        let probe: super::DaemonProbeSnapshot = serde_json::from_slice(
+            br#"{
+            "available": true,
+            "daemonPid": 42,
+            "units": [
+                {
+                    "id": "mcp-1", "kind": "mcp", "key": "obsidian", "label": "",
+                    "state": "ready", "scope": { "kind": "project", "dir": "F:/vault" },
+                    "pids": [100], "leases": 0, "idleAt": 900,
+                    "policy": { "hold": "leases", "idleMs": 300000 }
+                },
+                {
+                    "id": "lsp-1", "kind": "lsp", "key": "typescript", "label": "TypeScript",
+                    "state": "ready", "scope": { "kind": "session", "id": "session-1" },
+                    "pids": [101], "leases": 2, "idleAt": null,
+                    "policy": { "hold": "leases", "idleMs": 300000 }
+                },
+                {
+                    "id": "old-1", "kind": "proc", "key": "old", "label": "Old",
+                    "state": "exited", "scope": { "kind": "global" },
+                    "pids": [], "leases": 0, "policy": { "hold": "persist", "idleMs": 0 }
+                }
+            ]
+        }"#,
+        )
+        .expect("测试 JSON 必须可解析");
+        let snapshot = daemon_snapshot_from_probe(probe, 1_000);
+        assert_eq!(snapshot.daemon_pid, Some(42));
+        assert_eq!(snapshot.units.len(), 2);
+        assert_eq!(snapshot.units[0].id, "mcp-1");
+        assert_eq!(snapshot.units[0].leases, 0);
+        assert_eq!(snapshot.units[0].scope_name, "F:/vault");
+        assert_eq!(snapshot.units[0].idle_at, Some(900));
+        assert!(snapshot.units[0].idle_overdue);
+        assert_eq!(snapshot.units[1].id, "lsp-1");
+        assert_eq!(snapshot.units[1].leases, 2);
+        assert_eq!(snapshot.units[1].scope_name, "session-1");
+        assert!(!snapshot.units[1].idle_overdue);
+    }
+
+    #[test]
+    fn daemon_客户端模块只认包内源码入口() {
+        let root =
+            std::env::temp_dir().join(format!("omp_daemon_probe_test_{}", std::process::id()));
+        let module = root.join("src").join("daemon").join("client.ts");
+        std::fs::create_dir_all(module.parent().expect("父目录")).expect("创建测试目录");
+        std::fs::write(&module, b"export {}").expect("写入测试模块");
+        let entry = root.join("dist").join("cli.js");
+        assert_eq!(
+            super::daemon_client_module(entry.to_str().expect("路径")),
+            Some(module)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn 单核跑满一半_两秒窗口内用掉一秒的_cpu() {
@@ -784,16 +1076,23 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn 归类_mcp_优先于名字特征_引擎与_ui_各归各位() {
-        use super::platform::{categorize, is_engine, is_mcp, is_user_tool, is_ui_webview};
+        use super::platform::{categorize, is_engine, is_mcp, is_ui_webview, is_user_tool};
         use super::ProcCategory;
 
         assert!(is_engine("bun.exe G:\\npmRepo\\node_modules\\@oh-my-pi\\pi-coding-agent\\dist\\cli.js --mode rpc"));
-        assert!(is_ui_webview("msedgewebview2.exe --webview-exe-name=ompdesktop.exe --user-data-dir=..."));
+        assert!(is_ui_webview(
+            "msedgewebview2.exe --webview-exe-name=ompdesktop.exe --user-data-dir=..."
+        ));
 
         // codegraph 曾经被我列进 user tool 特征，但它其实是 MCP 服务（命令行带 --mcp）：
         // MCP 判定必须排在 user tool 前面，否则它会被误归成「用户项目工具」。
-        assert!(!is_user_tool("node G:\\npmRepo\\node_modules\\@colbymchenry\\codegraph\\npm-shim.js serve --mcp"));
-        assert!(is_mcp("node G:\\npmRepo\\node_modules\\@colbymchenry\\codegraph\\npm-shim.js serve --mcp", "node.exe"));
+        assert!(!is_user_tool(
+            "node G:\\npmRepo\\node_modules\\@colbymchenry\\codegraph\\npm-shim.js serve --mcp"
+        ));
+        assert!(is_mcp(
+            "node G:\\npmRepo\\node_modules\\@colbymchenry\\codegraph\\npm-shim.js serve --mcp",
+            "node.exe"
+        ));
         assert_eq!(
             categorize(
                 "node G:\\npmRepo\\node_modules\\@colbymchenry\\codegraph\\npm-shim.js serve --mcp",
@@ -805,13 +1104,21 @@ mod tests {
 
         // myshell-mcp / mem0-mcp：靠进程名里的 mcp
         assert_eq!(
-            categorize("E:\\Program Files\\MyShell\\myshell-mcp.exe", "myshell-mcp.exe", None),
+            categorize(
+                "E:\\Program Files\\MyShell\\myshell-mcp.exe",
+                "myshell-mcp.exe",
+                None
+            ),
             ProcCategory::Mcp
         );
 
         // tsserver / LSP → userTool
         assert_eq!(
-            categorize("node.exe .../typescript/lib/tsserver.js --serverMode partialSemantic", "node.exe", None),
+            categorize(
+                "node.exe .../typescript/lib/tsserver.js --serverMode partialSemantic",
+                "node.exe",
+                None
+            ),
             ProcCategory::UserTool
         );
 
@@ -821,13 +1128,21 @@ mod tests {
             ProcCategory::Engine
         );
         assert_eq!(
-            categorize("msedgewebview2.exe --webview-exe-name=ompdesktop.exe", "msedgewebview2.exe", None),
+            categorize(
+                "msedgewebview2.exe --webview-exe-name=ompdesktop.exe",
+                "msedgewebview2.exe",
+                None
+            ),
             ProcCategory::Ui
         );
 
         // 其余跟随父进程（shell 包装器、conhost）
         assert_eq!(
-            categorize("cmd.exe /C node foo.js", "cmd.exe", Some(ProcCategory::Engine)),
+            categorize(
+                "cmd.exe /C node foo.js",
+                "cmd.exe",
+                Some(ProcCategory::Engine)
+            ),
             ProcCategory::Engine
         );
         // 读不到命令行时也跟随父进程

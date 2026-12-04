@@ -146,6 +146,9 @@ const IMAGE_DATA_MAX_CHARS = 8 * 1024 * 1024
  */
 const TRANSCRIPT_TEXT_BUDGET = 8 * 1024 * 1024
 
+/** 更早历史骨架的容量上界：只留索引，不能随会话长度无限增长。 */
+export const MAX_HISTORY_TURNS = 512
+
 /**
  * 会话状态里几个「只增不减」的小集合的条数上限。
  *
@@ -255,6 +258,10 @@ export interface ChatMessage {
   images?: ChatMessageImage[]
   streaming: boolean
   stopReason?: string
+  /** 回复提前停止（19.4.1+ 显式上报，旧版由 stopReason=aborted 兜底） */
+  interrupted?: boolean
+  /** omp 19.4.1+：思考内容块自报耗时（毫秒）；旧消息没有时不估算 */
+  thinkingDurationMs?: number
   /** 消息时间（ms）：实时消息优先取帧内 timestamp、历史消息取帧内 timestamp（历史问题面板展示） */
   timestamp?: number
   /** 消息完成时刻（ms）：omp 在 message_end 用本地时钟打的 completedAt（中断/中止同样会打），
@@ -405,6 +412,11 @@ export interface TodoPhaseView {
   tasks: TodoItemView[]
 }
 
+export interface RuntimeToolView {
+  name: string
+  description: string
+}
+
 export interface AgentStatus {
   model: string
   thinkingLevel: string
@@ -416,6 +428,11 @@ export interface AgentStatus {
    */
   thinkingLevels: string[]
   streaming: boolean
+  /** 引擎正在压缩上下文；压缩期间主回合可能暂时没有新帧，不按卡住恢复。 */
+  compacting: boolean
+  /** 自动恢复状态；只驱动既有消息流占位，不另开面板。 */
+  recoveryPhase: 'idle' | 'recovering' | 'failed'
+  recoveryAttempt: number
   sessionId: string
   sessionName: string
   sessionFile: string
@@ -439,6 +456,8 @@ export interface AgentStatus {
    * 才是失败证据；有路由只代表已挂载，可能来自工具缓存。
    */
   mcpMounted: McpMountedTool[]
+  /** 本会话注册的非 MCP 工具，来源 get_state.dumpTools；能力面板据此展示底层运行时能力 */
+  runtimeTools: RuntimeToolView[]
   /** 本会话累计用量（get_session_stats 拉取，未拉到时为 0） */
   sessionTokens: AgentSessionTokens
   sessionToolCalls: number
@@ -658,6 +677,9 @@ export function createTranscriptState(): TranscriptState {
       thinkingLevel: '',
       thinkingLevels: [],
       streaming: false,
+      compacting: false,
+      recoveryPhase: 'idle',
+      recoveryAttempt: 0,
       sessionId: '',
       sessionName: '',
       sessionFile: '',
@@ -678,6 +700,7 @@ export function createTranscriptState(): TranscriptState {
         other: 0,
       },
       mcpMounted: [],
+      runtimeTools: [],
       sessionTokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
       sessionToolCalls: 0,
       cacheHitRate: 0,
@@ -800,7 +823,7 @@ function num(record: RawFrame, ...keys: string[]): number | undefined {
   return undefined
 }
 
-function bool(record: RawFrame, ...keys: string[]): boolean | undefined {
+export function bool(record: RawFrame, ...keys: string[]): boolean | undefined {
   for (const key of keys) {
     const value = field(record, key)
     if (typeof value === 'boolean') return value
@@ -900,6 +923,10 @@ function applyContentParts(message: ChatMessage, parts: unknown[]): void {
       message.text = clampMessageText(message.text + str(part, 'text', 'content'))
     } else if (type === 'thinking') {
       message.thinking = clampMessageText(message.thinking + str(part, 'thinking', 'text', 'content'))
+      const duration = num(part, 'duration')
+      if (duration !== undefined && Number.isFinite(duration) && duration >= 0) {
+        message.thinkingDurationMs = (message.thinkingDurationMs ?? 0) + duration
+      }
     } else if (type === 'toolCall' || type === 'tool_call' || type === 'toolcall') {
       const tool = upsertTool(message.tools, str(part, 'id'), str(part, 'name') || 'tool')
       tool.argsText = stringifyArgs(field(part, 'arguments') ?? field(part, 'args'))
@@ -1768,6 +1795,8 @@ function applyContextSources(state: TranscriptState, snapshot: RawFrame): void {
   let systemTools = 0
   let mcpTools = 0
   const mounted = new Map<string, McpMountedTool>()
+  const runtimeTools: RuntimeToolView[] = []
+  const seenRuntimeTools = new Set<string>()
   if (tools) {
     for (const tool of tools) {
       if (!isRecord(tool)) continue
@@ -1776,15 +1805,21 @@ function applyContextSources(state: TranscriptState, snapshot: RawFrame): void {
         estimateTokens(str(tool, 'description')) +
         estimateTokens(stringifyArgs(field(tool, 'parameters')))
       const name = str(tool, 'name')
+      const description = str(tool, 'description')
       if (name.startsWith('mcp__')) {
         mcpTools += tokens
         mounted.set(name, { name, tokens })
       } else {
         systemTools += tokens
+        if (name && !seenRuntimeTools.has(name)) {
+          seenRuntimeTools.add(name)
+          runtimeTools.push({ name, description })
+        }
       }
     }
     breakdown.systemTools = systemTools
     breakdown.mcpTools = mcpTools
+    state.status.runtimeTools = runtimeTools
   }
 
   // 普通 RPC 会话（hasUI=false）的 MCP 工具只出现在提示词的命令清单里，dumpTools 没有它们。
@@ -1992,6 +2027,7 @@ export function mergeHistoryPage(
     }
     message.timestamp = timestamp
     message.completedAt = completedAt
+    message.interrupted = bool(raw, 'interrupted') === true || str(raw, 'stopReason', 'stop_reason') === 'aborted'
     // 起始锚点此刻才可补：applyContentParts 建条目时 message.timestamp 还是
     // undefined（上面才赋值），历史时刻拿不到。没有锚点的条目在 hasRunningTool
     // 里只能靠会话 lastFrameAt 兜底，两个都缺时直接判「不忙」（见那里的注释）。
@@ -2028,9 +2064,17 @@ export function trimOldestTurns(state: TranscriptState, keep: number): number {
   let cut = messages.length - keep
   while (cut > 0 && messages[cut].role !== 'user') cut -= 1
   if (cut <= 0) return messages.length
-  state.historyTurns.push(...summarizeHistoryTurns(messages.slice(0, cut)))
+  appendHistoryTurns(state, messages.slice(0, cut))
   state.messages = messages.slice(cut)
   return state.messages.length
+}
+
+/** 骨架只保留最近若干轮，避免长会话越裁反而占越多内存。 */
+function appendHistoryTurns(state: TranscriptState, messages: ChatMessage[]): void {
+  state.historyTurns.push(...summarizeHistoryTurns(messages))
+  if (state.historyTurns.length > MAX_HISTORY_TURNS) {
+    state.historyTurns = state.historyTurns.slice(-MAX_HISTORY_TURNS)
+  }
 }
 
 /**
@@ -2044,7 +2088,10 @@ export function trimOldestTurns(state: TranscriptState, keep: number): number {
 function messageTextChars(message: ChatMessage): number {
   const raw = toRaw(message)
   let total = raw.text.length + raw.thinking.length
-  for (const tool of raw.tools) total += tool.argsText.length + tool.output.length
+  for (const tool of raw.tools) {
+    total += tool.argsText.length + tool.output.length
+    for (const image of tool.images ?? []) total += image.data.length
+  }
   for (const image of raw.images ?? []) total += image.data.length
   return total
 }
@@ -2104,7 +2151,7 @@ export function enforceTextBudget(state: TranscriptState): number {
   }
   // cut = 0 表示「第一轮也得裁」——那等于把会话清空，不做。
   if (cut <= 0 || cut >= messages.length) return 0
-  state.historyTurns.push(...summarizeHistoryTurns(messages.slice(0, cut)))
+  appendHistoryTurns(state, messages.slice(0, cut))
   state.messages = messages.slice(cut)
   // 留日志：会话被裁是「用户看不到更早的正文了」的可见变化，得有据可查。
   logWarn('transcript', '会话文本超预算，已裁掉最旧的轮次', { removed: cut, chars: transcriptTextChars(state) })
@@ -2468,10 +2515,12 @@ function applySessionEventGroup(state: TranscriptState, frame: RawFrame, type: s
 function applyEngineEventGroup(state: TranscriptState, frame: RawFrame, type: string): void {
   switch (type) {
     case 'auto_compaction_start': {
+      state.status.compacting = true
       pushSystem(state, i18n.global.t('omp.engineCompactRunning'))
       break
     }
     case 'auto_compaction_end': {
+      state.status.compacting = false
       // 结束帧带终态：aborted（被中断）/ skipped（无事可做）/ errorMessage（失败）
       // 都可能出现。此前无条件写「压缩完成」，失败与中断也被报成成功——用户按提示
       // 以为上下文已经瘦身，实际没有。
@@ -2496,6 +2545,7 @@ function applyEngineEventGroup(state: TranscriptState, frame: RawFrame, type: st
       break
     }
     case 'manual_compaction_start': {
+      state.status.compacting = true
       // 手动压缩（18.13.3+）与自动压缩同构，唯一差别是它**先 abort 当前 live turn**。
       // 没有这行，用户看到的是「回合凭空停了 → 一个压缩完成的 toast」，中间那步
       // 无从解释。mode 是 `/compact <mode>` 的子命令名，带上让用户知道用的哪种压缩。
@@ -2504,7 +2554,8 @@ function applyEngineEventGroup(state: TranscriptState, frame: RawFrame, type: st
       break
     }
     case 'manual_compaction_end': {
-      // 判定顺序与 auto_compaction_end 完全一致（omp 的 payload 形状相同）：
+      state.status.compacting = false
+      // 判定顺序与 auto_compaction_end 完全一致（omp 19.x 的 payload 形状相同）：
       // aborted → skipped → errorMessage → 成功。手动压缩的 skipped 同样带
       // errorMessage（实测 "Nothing to compact (session too small)"），
       // 那句话是「为什么跳过」的解释，不是失败原因。
@@ -2830,10 +2881,35 @@ export function applyFrame(state: TranscriptState, frame: RawFrame): void {
   else if (SUBAGENT_FRAMES.has(type)) applySubagentEventGroup(state, frame, type)
   else if (EXTENSION_FRAMES.has(type)) applyExtensionEventGroup(state, frame, type)
   else if (ENGINE_FRAMES.has(type)) applyEngineEventGroup(state, frame, type)
-  // 未识别的 type：保持原 default 分支的 no-op
-  // 预算闸门统一在最后跑：上面各分组处理函数都是提前 return 的，写在分支里
-  // 会被 return 跳过。实时路径是「会话越跑越长」的主要入口，闸门必须在这条路上。
-  enforceTextBudget(state)
+  // 未识别的 type：保持原 default 分支的 no-op。
+  // 只在结构显著增长或回合结束时全量统计；流式分片只追加/更新现有消息，
+  // 高频全量扫描会把主线程耗在遍历旧消息上。
+  if (
+    type === 'agent_start' ||
+    type === 'agent_end' ||
+    type === 'message_start' ||
+    type === 'message_end' ||
+    type === 'tool_execution_start' ||
+    type === 'tool_execution_end' ||
+    type === 'command_output' ||
+    type === 'prompt_result' ||
+    type === 'notice' ||
+    type === 'extension_error' ||
+    type === 'auto_compaction_start' ||
+    type === 'auto_compaction_end' ||
+    type === 'manual_compaction_start' ||
+    type === 'manual_compaction_end' ||
+    type === 'auto_retry_start' ||
+    type === 'auto_retry_end' ||
+    type === 'retry_fallback_applied' ||
+    type === 'retry_fallback_succeeded' ||
+    type === 'ttsr_triggered' ||
+    type === 'config_warnings_changed' ||
+    type === 'advisor_yielded' ||
+    (type === 'session_info_update' && state.messages.length === 0)
+  ) {
+    enforceTextBudget(state)
+  }
 }
 
 /** 系统行监听（自动切换引擎等消费方注册）：pushSystem 时回调 */
@@ -3312,6 +3388,7 @@ function applyMessageEvent(state: TranscriptState, phase: string, frame: RawFram
     // images 同样整体重建：image 部件是 push 非幂等，不重置的话每帧重复追加
     target.text = ''
     target.thinking = ''
+    target.thinkingDurationMs = undefined
     target.images = []
     applyContentParts(target, field(message, 'content') as unknown[])
   } else if (event) {
@@ -3335,6 +3412,8 @@ function applyMessageEvent(state: TranscriptState, phase: string, frame: RawFram
   if (messageTokens !== null) target.usage = messageTokens
   const stop = str(message, 'stopReason', 'stop_reason')
   if (stop) target.stopReason = stop
+  // 19.4.1 部分中断路径只给 stopReason=aborted（实测 Esc），显式标记缺省时据此兜底
+  target.interrupted = bool(message, 'interrupted') === true || stop === 'aborted'
   // 回合以错误收尾（stopReason=error/failed 等）：给侧栏红点提供判据；
   // aborted 是用户主动打断，不算失败
   if (phase === 'message_end' && stop && /error|fail/i.test(stop)) {

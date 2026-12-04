@@ -14,11 +14,25 @@ import { describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { flushPromises, mount } from '@vue/test-utils'
+import { nextTick } from 'vue'
 import ElementPlus from 'element-plus'
 import { setupMyUII18n } from 'myui'
 import { i18n } from '@/languages'
 import FileTreePanel from '@/views/workbench/components/FileTreePanel.vue'
 import { listProjectDir, type ProjectDirEntry } from '@/services/omp/file-tree'
+import { listRemoteDirs, type RemoteDirEntry } from '@/services/omp/remote-dev'
+
+vi.mock('@/services/omp/remote-dev', () => ({
+  listRemoteDirs: vi.fn(),
+  remoteGitStatus: vi.fn(async () => ({
+    repoRoot: '/srv/app', isRepository: false, branch: '', changes: [],
+  })),
+  remoteTreeEntry: (entry: RemoteDirEntry, workspace: string) => {
+    const root = workspace.replace(/\/+$/, '')
+    const path = entry.path === root ? '' : entry.path.startsWith(`${root}/`) ? entry.path.slice(root.length + 1) : entry.path
+    return { name: entry.name, path, isDir: entry.isDir }
+  },
+}))
 
 const REPO_ROOT = process.cwd()
 
@@ -153,6 +167,69 @@ describe('项目文件树', () => {
     await vi.waitFor(() => expect(labels(wrapper)).toEqual(['src', 'views', 'main.ts', 'docs', 'a.ts']))
     // 过滤前中后不重复请求任何目录
     expect(requested).toEqual(['', 'src'])
+    wrapper.unmount()
+  })
+
+  it('Ctrl+A 只选当前可见文件，不选目录或过滤隐藏项，也不拉未加载目录', async () => {
+    requested.length = 0
+    const wrapper = mountTree()
+    await vi.waitFor(() => expect(labels(wrapper)).toHaveLength(3))
+    await wrapper.findAll('.my-tree__arrow:not(.is-placeholder)')[0]!.trigger('click')
+    await vi.waitFor(() => expect(labels(wrapper)).toHaveLength(5))
+
+    await wrapper.find('.file-tree-filter-input').setValue('main')
+    await vi.waitFor(() => expect(labels(wrapper)).toEqual(['src', 'main.ts']))
+    const event = new KeyboardEvent('keydown', { key: 'a', ctrlKey: true, bubbles: true, cancelable: true })
+    wrapper.find('.file-tree').element.dispatchEvent(event)
+    await nextTick()
+
+    expect(event.defaultPrevented).toBe(true)
+    expect(wrapper.findAll('.file-tree-node.is-selected').map((node) => node.text())).toEqual(['main.ts'])
+    expect(requested).toEqual(['', 'src'])
+
+    wrapper.find('.file-tree').element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await nextTick()
+    expect(wrapper.findAll('.file-tree-node.is-selected')).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('筛选框内 Ctrl+A 不被树拦截，单击文件恢复单选', async () => {
+    const wrapper = mountTree()
+    await vi.waitFor(() => expect(labels(wrapper)).toHaveLength(3))
+    wrapper.find('.file-tree').element.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', ctrlKey: true, bubbles: true, cancelable: true }))
+    await nextTick()
+    expect(wrapper.findAll('.file-tree-node.is-selected')).toHaveLength(1)
+
+    const filter = wrapper.find('.file-tree-filter-input')
+    const event = new KeyboardEvent('keydown', { key: 'a', ctrlKey: true, bubbles: true, cancelable: true })
+    filter.element.dispatchEvent(event)
+    expect(event.defaultPrevented).toBe(false)
+
+    await wrapper.findAll('.file-tree-node')[1]!.trigger('click')
+    expect(wrapper.findAll('.file-tree-node.is-selected')).toHaveLength(0)
+    await wrapper.findAll('.file-tree-node')[0]!.trigger('click')
+    expect(wrapper.findAll('.file-tree-node.is-selected')).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('切换远端主机时丢弃旧主机根层的迟到响应', async () => {
+    const pendingA = Promise.withResolvers<RemoteDirEntry[]>()
+    vi.mocked(listRemoteDirs).mockImplementation(async (hostId) => {
+      if (hostId === 'host-a') return pendingA.promise
+      return [{ name: 'b.ts', path: '/srv/app/b.ts', isDir: false }]
+    })
+    const wrapper = mount(FileTreePanel, {
+      props: { cwd: '/srv/app', remoteScope: { hostId: 'host-a', workspace: '/srv/app' } },
+      global: { plugins: [i18n, ElementPlus] },
+    })
+    await flushPromises()
+
+    await wrapper.setProps({ remoteScope: { hostId: 'host-b', workspace: '/srv/app' } })
+    await flushPromises()
+    pendingA.resolve([{ name: 'a.ts', path: '/srv/app/a.ts', isDir: false }])
+    await flushPromises()
+
+    expect(labels(wrapper)).toEqual(['b.ts'])
     wrapper.unmount()
   })
 

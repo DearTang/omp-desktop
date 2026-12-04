@@ -179,11 +179,20 @@ function removeTemp(item: PromptChip): void {
 }
 
 let observer: ResizeObserver | null = null
+let recomputeFrame: number | null = null
+
+function scheduleRecompute(): void {
+  if (recomputeFrame !== null) return
+  recomputeFrame = requestAnimationFrame(() => {
+    recomputeFrame = null
+    recompute()
+  })
+}
 
 onMounted(async () => {
   // ResizeObserver 不可用的环境（个别测试/旧运行时）退化为仅在挂载与集合变化时重算
   if (typeof ResizeObserver === 'function' && barRef.value) {
-    observer = new ResizeObserver(() => recompute())
+    observer = new ResizeObserver(scheduleRecompute)
     observer.observe(barRef.value)
   }
   await nextTick()
@@ -193,6 +202,8 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   observer?.disconnect()
   observer = null
+  if (recomputeFrame !== null) cancelAnimationFrame(recomputeFrame)
+  recomputeFrame = null
 })
 
 /**
@@ -571,5 +582,19 @@ function openAdd(): void {
   font-size: $fs-xs;
   line-height: 1.6;
   color: var(--text-tertiary);
+}
+
+/* 手机 / 远程端：提示词是输入区的高频动作，视觉仍是 chip，但命中区统一 44px。 */
+@media (max-width: 820px) {
+  .qp-action {
+    width: 44px;
+    height: 44px;
+  }
+
+  .qp-chip,
+  .qp-more,
+  .qp-more-item {
+    min-height: 44px;
+  }
 }
 </style>

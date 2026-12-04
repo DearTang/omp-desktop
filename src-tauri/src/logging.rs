@@ -13,10 +13,12 @@
 //!   落盘在 `app_data/logging.json`；启动时清理 + 每 6 小时巡检，
 //!   mtime 超过保留期的 *.log 直接删除；目录总量超过 32MB 时从最旧文件开始丢弃；
 //! - 改保留期后立即巡检一次（调小不必等到下一个 6 小时周期）。
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use log::LevelFilter;
 use serde::{Deserialize, Serialize};
@@ -25,6 +27,16 @@ use tauri_plugin_log::{RotationStrategy, Target, TargetKind, TimezoneStrategy};
 
 use crate::file_storage::atomic_write;
 use crate::redact::scrub;
+
+/// 当前应用版本，与 Cargo 包版本保持一致。
+pub fn app_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+/// 本次编译的构建标识：优先 BUILD_ID / GITHUB_SHA，否则版本号 + Unix 秒。
+pub fn app_build_id() -> &'static str {
+    include_str!(concat!(env!("OUT_DIR"), "/omp_build_id"))
+}
 
 /// 默认日志保留天数（未配置 / 配置损坏时回落到此）
 pub const DEFAULT_RETENTION_DAYS: u64 = 7;
@@ -48,6 +60,51 @@ static RETENTION_DAYS: AtomicU64 = AtomicU64::new(DEFAULT_RETENTION_DAYS);
 /// panic 钩子的重入保护：panic 发生在日志写入路径里时，钩子再走一次日志就是死锁。
 /// 这里用标志位挡住重入，第二次 panic 退回 stderr。
 static PANIC_HOOK_ACTIVE: AtomicU64 = AtomicU64::new(0);
+
+/// 远程日志去重窗口：相同级别、上下文与消息前缀十秒内只记一次。
+static REMOTE_LOG_SEEN: Mutex<Option<HashMap<(String, String, String), Instant>>> = Mutex::new(None);
+
+fn allow_remote_log(level: &str, message: &str, context: &str) -> bool {
+    let prefix: String = message.chars().take(160).collect();
+    let now = Instant::now();
+    let mut seen = REMOTE_LOG_SEEN
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let entries = seen.get_or_insert_with(HashMap::new);
+    entries.retain(|_, at| now.duration_since(*at) < Duration::from_secs(10));
+    let key = (level.to_string(), context.to_string(), prefix);
+    if entries.contains_key(&key) {
+        return false;
+    }
+    entries.insert(key, now);
+    true
+}
+
+/// 单个客户端每分钟最多 120 条；全部客户端合计每分钟最多 600 条。
+static REMOTE_LOG_RATE: LazyLock<Mutex<HashMap<String, (Instant, u32)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static REMOTE_LOG_TOTAL: LazyLock<Mutex<(Instant, u32)>> = LazyLock::new(|| Mutex::new((Instant::now(), 0)));
+
+fn allow_remote_rate(instance: &str) -> bool {
+    let now = Instant::now();
+    let mut rate = REMOTE_LOG_RATE.lock().unwrap_or_else(|error| error.into_inner());
+    rate.retain(|_, (at, _)| now.duration_since(*at) < Duration::from_secs(60));
+    let entry = rate.entry(instance.to_string()).or_insert_with(|| (now, 0));
+    if entry.1 >= 120 {
+        return false;
+    }
+    let mut total = REMOTE_LOG_TOTAL.lock().unwrap_or_else(|error| error.into_inner());
+    if total.0.elapsed() >= Duration::from_secs(60) {
+        *total = (now, 1);
+        entry.1 += 1;
+        return true;
+    }
+    if total.1 >= 600 {
+        return false;
+    }
+    total.1 += 1;
+    entry.1 += 1;
+    true
+}
 
 /// 安装 panic 钩子：把 panic 位置与原因写进 app.log，再交回原钩子（保留默认回显）。
 /// 没有它时 Rust 侧崩溃在日志里只表现为「某行之后什么都没有」。
@@ -103,7 +160,14 @@ fn write_panic_fallback(message: &str) {
         return;
     };
     // 与主日志同口径脱敏：panic 文本会带上断言两侧的值（可能含凭据）与路径
-    let _ = writeln!(file, "[{}] {}", now_stamp_public(), scrub(message));
+    let _ = writeln!(
+        file,
+        "[{}][v:{}][b:{}] {}",
+        now_stamp_public(),
+        app_version(),
+        app_build_id(),
+        scrub(message)
+    );
 }
 
 /// 本地时区时间戳（毫秒精度），供 panic 兜底落盘复用。
@@ -179,8 +243,10 @@ pub fn build_plugin<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
             // 已 clear，这里必须自带时间戳，否则只剩裸消息无法排障。
             Target::new(TargetKind::Stdout).format(|callback, message, record| {
                 callback.finish(format_args!(
-                    "[{}][{}] [{}] {}",
+                    "[{}][v:{}][b:{}][{}] [{}] {}",
                     now_stamp(),
+                    app_version(),
+                    app_build_id(),
                     record.level(),
                     record.target(),
                     message
@@ -194,9 +260,11 @@ pub fn build_plugin<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
             })
             .format(|callback, message, record| {
                 callback.finish(format_args!(
-                    "[{}][pid:{}][{}] {}",
+                    "[{}][pid:{}][v:{}][b:{}][{}] {}",
                     now_stamp(),
                     std::process::id(),
+                    app_version(),
+                    app_build_id(),
                     record.level(),
                     scrub(&format!("[{}] {}", record.target(), message)),
                 ))
@@ -209,9 +277,11 @@ pub fn build_plugin<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
             .filter(|metadata| metadata.level() == log::Level::Error)
             .format(|callback, message, record| {
                 callback.finish(format_args!(
-                    "[{}][pid:{}][{}] {}",
+                    "[{}][pid:{}][v:{}][b:{}][{}] {}",
                     now_stamp(),
                     std::process::id(),
+                    app_version(),
+                    app_build_id(),
                     record.level(),
                     scrub(&format!("[{}] {}", record.target(), message)),
                 ))
@@ -373,7 +443,8 @@ fn prune_and_log<R: Runtime>(app: &AppHandle<R>) {
         return;
     };
     let retention = Duration::from_secs(retention_days() * 24 * 60 * 60);
-    let (expired, overflow, total) = prune_log_dir(&dir, SystemTime::now(), MAX_TOTAL_BYTES, retention);
+    let (expired, overflow, total) =
+        prune_log_dir(&dir, SystemTime::now(), MAX_TOTAL_BYTES, retention);
     if expired + overflow > 0 {
         log::info!("日志清理：过期删除 {expired} 个，容量裁剪 {overflow} 个，剩余 {total} 字节");
     } else {
@@ -452,6 +523,105 @@ pub struct LogTail {
     pub retention_days: u64,
 }
 
+fn scrub_context(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(fields) => serde_json::Value::Object(
+            fields
+                .iter()
+                .map(|(key, value)| {
+                    let normalized = key.to_ascii_lowercase().replace(['-', '_'], "");
+                    let sensitive = [
+                        "password", "passwd", "token", "secret", "apikey", "authorization", "credential",
+                    ]
+                    .iter()
+                    .any(|needle| normalized.contains(needle));
+                    (
+                        key.clone(),
+                        if sensitive {
+                            serde_json::Value::String(crate::redact::MASK.into())
+                        } else {
+                            scrub_context(value)
+                        },
+                    )
+                })
+                .collect(),
+        ),
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(scrub_context).collect())
+        }
+        serde_json::Value::String(text) => serde_json::Value::String(scrub(text)),
+        _ => value.clone(),
+    }
+}
+
+fn remote_log_text(
+    level: &str,
+    message: String,
+    context: Option<serde_json::Value>,
+) -> Result<Option<String>, String> {
+    if !matches!(level, "warn" | "error") {
+        return Err("远程日志级别仅支持 warn/error".into());
+    }
+    let message = message.trim();
+    if message.is_empty() {
+        return Err("远程日志消息不能为空".into());
+    }
+    if message.chars().count() > 2000 {
+        return Err("远程日志消息不能超过 2000 个字符".into());
+    }
+    let message = scrub(message).replace(['\r', '\n'], "\\n");
+    if message.chars().count() > 2000 {
+        return Err("远程日志消息不能超过 2000 个字符".into());
+    }
+    if message.chars().any(|ch| ch.is_control() && ch != '\t') {
+        return Err("远程日志消息不能包含控制字符".into());
+    }
+    let context = context.unwrap_or_else(|| serde_json::json!({}));
+    if !context.is_object() {
+        return Err("远程日志 context 必须是 JSON 对象".into());
+    }
+    let context = serde_json::to_string(&scrub_context(&context))
+        .map_err(|error| format!("远程日志 context 序列化失败：{error}"))?;
+    if context.chars().count() > 2000 {
+        return Err("远程日志 context 不能超过 2000 个字符".into());
+    }
+    let instance = context
+        .split("\"instance\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or("unknown")
+        .chars()
+        .take(128)
+        .collect::<String>();
+    if !allow_remote_rate(&instance) {
+        return Ok(None);
+    }
+    if !allow_remote_log(level, &message, &context) {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "远程客户端日志 level={level} context={context} message={message}"
+    )))
+}
+
+/// 远程客户端日志：校验、限流后复用应用的统一脱敏与分级落盘出口。
+#[tauri::command]
+pub async fn remote_client_log(
+    level: String,
+    message: String,
+    context: Option<serde_json::Value>,
+) -> Result<(), String> {
+    if let Some(text) = remote_log_text(&level, message, context)? {
+        // 目标格式会统一 scrub，stdout 沿用开发期不脱敏的既有约定。
+        if level == "error" {
+            log::error!("{text}");
+        } else {
+            log::warn!("{text}");
+        }
+    }
+    Ok(())
+}
+
 /// 当前日志设置（设置页回填用）
 #[tauri::command]
 pub fn app_log_settings() -> LogSettings {
@@ -518,7 +688,10 @@ pub async fn app_log_dir<R: Runtime>(app: AppHandle<R>) -> Result<String, String
 
 /// 取日志尾部供「复制日志」：默认 64KB，上限 256KB
 #[tauri::command]
-pub async fn app_log_tail<R: Runtime>(app: AppHandle<R>, bytes: Option<u64>) -> Result<LogTail, String> {
+pub async fn app_log_tail<R: Runtime>(
+    app: AppHandle<R>,
+    bytes: Option<u64>,
+) -> Result<LogTail, String> {
     let wanted = bytes.unwrap_or(64 * 1024).clamp(1024, MAX_TAIL_BYTES);
     tauri::async_runtime::spawn_blocking(move || {
         let dir = app
@@ -540,6 +713,7 @@ pub async fn app_log_tail<R: Runtime>(app: AppHandle<R>, bytes: Option<u64>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::fs;
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -569,12 +743,105 @@ mod tests {
     }
 
     #[test]
+    fn 版本与构建标识格式有效() {
+        assert_eq!(app_version(), env!("CARGO_PKG_VERSION"));
+        let build_id = app_build_id();
+        assert!(!build_id.is_empty());
+        assert!(!build_id.contains(['\n', '\r']), "{build_id:?}");
+        // 显式 BUILD_ID 或共享网页构建标识可以是 commit SHA，不强制版本前缀。
+        if let Some(seconds) = build_id.strip_prefix(&format!("{}-", app_version())) {
+            assert!(seconds.parse::<u64>().is_ok(), "{build_id}");
+        }
+    }
+
+    #[test]
+    fn 远程日志拒绝非法输入() {
+        assert!(remote_log_text("info", "ok".into(), None).is_err());
+        assert!(remote_log_text("error", "  ".into(), None).is_err());
+        assert!(remote_log_text("warn", "x".repeat(2001), None).is_err());
+        assert!(remote_log_text("warn", "ok".into(), Some(json!(["bad"]))).is_err());
+        assert!(remote_log_text("warn", "ok\u{0007}forged".into(), None).is_err());
+        let multiline = remote_log_text("warn", "first\nsecond".into(), None)
+            .unwrap()
+            .unwrap();
+        assert!(multiline.contains("first\\nsecond"));
+        assert_eq!(multiline.lines().count(), 1);
+        let redacted = remote_log_text(
+            "warn",
+            "ok".into(),
+            Some(json!({"password": "plain", "nested": {"apiKey": "secret-value"}})),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(redacted.contains("<已遮罩>"));
+        assert!(!redacted.contains("plain"));
+        assert!(!redacted.contains("secret-value"));
+        assert!(
+            remote_log_text("warn", "ok".into(), Some(json!({"big": "x".repeat(2001)}))).is_err()
+        );
+    }
+
+    #[test]
+    fn 远程日志校验文本并对重复前缀限流() {
+        let unique = format!(
+            "限流测试-{}",
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let first = remote_log_text("warn", format!(" {unique} "), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first,
+            format!("远程客户端日志 level=warn context={{}} message={unique}")
+        );
+        assert!(
+            remote_log_text("warn", unique.clone(), Some(json!({"instance": "b"})))
+                .unwrap()
+                .is_some(),
+            "不同客户端上下文不应被去重吞掉"
+        );
+        let rate_instance = format!("rate-{unique}");
+        for index in 0..120 {
+            assert!(
+                remote_log_text("warn", format!("{unique}-{index}"), Some(json!({"instance": rate_instance})))
+                    .unwrap()
+                    .is_some(),
+                "前 120 条应允许"
+            );
+        }
+        assert!(
+            remote_log_text("warn", format!("{unique}-overflow"), Some(json!({"instance": rate_instance})))
+                .unwrap()
+                .is_none(),
+            "单客户端每分钟第 121 条必须被限流"
+        );
+        assert!(
+            remote_log_text("warn", unique.clone(), Some(json!({"instance": "b"})))
+                .unwrap()
+                .is_none()
+        );
+        let other_level = remote_log_text("error", unique, None).unwrap();
+        assert!(other_level.is_some(), "不同级别不应互相限流");
+    }
+
+    #[test]
     fn 过期判定按保留期边界() {
         let now = SystemTime::now();
         let retention = days(7);
         assert!(is_expired(now - retention, now, retention));
-        assert!(is_expired(now - retention - Duration::from_secs(1), now, retention));
-        assert!(!is_expired(now - retention + Duration::from_secs(1), now, retention));
+        assert!(is_expired(
+            now - retention - Duration::from_secs(1),
+            now,
+            retention
+        ));
+        assert!(!is_expired(
+            now - retention + Duration::from_secs(1),
+            now,
+            retention
+        ));
         // 未来时间（时钟回拨）不判过期
         assert!(!is_expired(now + Duration::from_secs(60), now, retention));
     }
@@ -592,10 +859,16 @@ mod tests {
         assert_eq!(&stamp[16..17], ":", "{stamp}");
         assert_eq!(&stamp[19..20], ".", "{stamp}");
         assert!(
-            stamp[0..4].parse::<i32>().is_ok_and(|y| (2020..2100).contains(&y)),
+            stamp[0..4]
+                .parse::<i32>()
+                .is_ok_and(|y| (2020..2100).contains(&y)),
             "年份不合理：{stamp}"
         );
-        assert_eq!(&stamp[20..23], format!("{:03}", stamp[20..23].parse::<u32>().unwrap_or(999)), "{stamp}");
+        assert_eq!(
+            &stamp[20..23],
+            format!("{:03}", stamp[20..23].parse::<u32>().unwrap_or(999)),
+            "{stamp}"
+        );
     }
 
     /// 钉住时区回归：now_stamp 曾因偏移恒算 0 而输出 UTC（比本地早 8 小时）。
@@ -680,8 +953,7 @@ mod tests {
         touch(&dir.join("new.log"), 50, &[b'x'; 100]);
 
         // 上限 500 字节：旧文件（600B）被裁，新文件（100B）保留
-        let (expired, overflow, total) =
-            prune_log_dir(&dir, SystemTime::now(), 500, days(7));
+        let (expired, overflow, total) = prune_log_dir(&dir, SystemTime::now(), 500, days(7));
         assert_eq!((expired, overflow), (0, 1));
         assert!(!dir.join("old.log").exists());
         assert!(dir.join("new.log").exists());
@@ -719,7 +991,11 @@ mod tests {
         assert!(text.contains("以上内容已截断"), "{text}");
         // 原始内容全是 x，取回的必然是它的一段且长度远小于全文
         let payload = text.lines().last().unwrap_or_default();
-        assert!(payload.len() < 8192, "取回长度 {} 应远小于全文", payload.len());
+        assert!(
+            payload.len() < 8192,
+            "取回长度 {} 应远小于全文",
+            payload.len()
+        );
 
         fs::remove_dir_all(&dir).ok();
     }

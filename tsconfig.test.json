@@ -8,5 +8,5 @@
     "lib": ["ES2024", "DOM", "DOM.Iterable"],
     "allowJs": true
   },
-  "include": ["tests/**/*.test.ts", "vitest.config.ts", "src/**/*.d.ts"]
+  "include": ["tests/**/*.test.ts", "tests/browser/**/*.spec.ts", "vitest.config.ts", "playwright.config.ts", "src/**/*.d.ts"]
 }

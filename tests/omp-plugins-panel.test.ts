@@ -146,6 +146,15 @@ async function mountPanel() {
   })
 }
 
+/** 按标题或正文定位打开态的 MyDialog；关闭后内容仍挂载，不能取全局最后一个。 */
+function openDialog(text: string): HTMLElement {
+  const dialog = [...document.body.querySelectorAll<HTMLElement>('.my-dialog[role="dialog"]')].find(
+    (node) => node.getAttribute('data-state') === 'open' && node.textContent?.includes(text),
+  )
+  expect(dialog, `未找到包含「${text}」的打开态 MyDialog`).toBeTruthy()
+  return dialog!
+}
+
 beforeEach(() => {
   setActivePinia(createPinia())
   localStorage.clear()
@@ -191,8 +200,8 @@ it('插件命令失败时展示真实原因，而不是「命令退出码 N」�
     .find((button) => button.text().includes('添加市场'))!
     .vm.$emit('click')
   await flushPromises()
-  // 对话框 append-to-body，输入框挂在 document.body 上而不属于 wrapper
-  const sourceInput = [...document.body.querySelectorAll<HTMLInputElement>('.el-dialog input')].at(-1)!
+  // MyDialog 默认 teleport 到 body，按「添加市场」标题定位表单，输入框不属于 wrapper。
+  const sourceInput = openDialog('添加市场').querySelector<HTMLInputElement>('input')!
   sourceInput.value = 'https://github.com/x.git'
   sourceInput.dispatchEvent(new Event('input', { bubbles: true }))
   sourceInput.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }))
@@ -326,7 +335,7 @@ describe('插件安全门禁与扫描', () => {
     scanAll.vm.$emit('click')
     await flushPromises()
 
-    // 弹窗 append-to-body，从 document 里取行；未完成的第二个插件仍是「排队中」
+    // 弹窗默认 teleport 到 body，从 document 里取行；未完成的第二个插件仍是「排队中」
     expect(document.querySelectorAll('.scan-progress-row')).toHaveLength(2)
     const rows = () => [...document.querySelectorAll<HTMLElement>('.scan-progress-row')]
     expect(rows()[0]!.textContent).toContain('扫描中')
@@ -391,15 +400,13 @@ describe('插件安全门禁与扫描', () => {
       .find((button) => button.text().includes('自定义安装'))!
     custom.vm.$emit('click')
     await flushPromises()
-    // 自定义安装对话框 append-to-body：按「安装目标」定位表单输入框
-    const dialog = [...document.querySelectorAll<HTMLElement>('.el-dialog')].find((item) =>
-      item.textContent?.includes('安装目标'),
-    )!
+    // 自定义安装 MyDialog 按「安装目标」定位，只取打开态，避免读到关闭后仍挂载的内容。
+    const dialog = openDialog('安装目标')
     const input = dialog.querySelector<HTMLInputElement>('input')!
     input.value = 'ponytail@ponytail'
     input.dispatchEvent(new Event('input', { bubbles: true }))
     await flushPromises()
-    dialog.querySelector<HTMLButtonElement>('.el-button--primary')!.click()
+    dialog.querySelector<HTMLButtonElement>('.my-button.is-primary')!.click()
     await flushPromises()
 
     // 安装未返回前：进度弹窗显示目标名
@@ -421,9 +428,11 @@ describe('插件安全门禁与扫描', () => {
     expect(commandMocks.installPlugin).toHaveBeenNthCalledWith(2, 'ponytail@ponytail', 'user', true)
     // 安装结果先于安检反馈：装成功就要明说，避免把安检失败读成安装失败
     expect(commandMocks.toast).toHaveBeenCalledWith('安装完成', { type: 'success' })
-    // 覆盖安装结束后进度弹窗收起（el-dialog 关闭后内容仍挂载，判 overlay 隐藏）
-    const overlay = document.querySelector('.install-progress-name')?.closest<HTMLElement>('.el-overlay')
-    expect(overlay?.style.display).toBe('none')
+    // 覆盖安装结束后进度 MyDialog 关闭；关闭后内容仍挂载，断言没有打开态的进度弹窗。
+    const progressDialog = [...document.querySelectorAll<HTMLElement>('.my-dialog[role="dialog"]')]
+      .filter((node) => node.getAttribute('data-state') === 'open')
+      .find((node) => node.querySelector('.install-progress-name'))
+    expect(progressDialog).toBeUndefined()
   })
 
   it('AI 修复弹结果对话框；回退走备份并自动重扫', async () => {
@@ -451,10 +460,8 @@ describe('插件安全门禁与扫描', () => {
     aiRepair.vm.$emit('click')
     await flushPromises()
 
-    // 修复结果对话框：改动文件与 AI 自述都在
-    const dialog = [...document.querySelectorAll<HTMLElement>('.el-dialog')].find((item) =>
-      item.textContent?.includes('修复结果'),
-    )!
+    // 修复结果 MyDialog：改动文件与 AI 自述都在
+    const dialog = openDialog('修复结果')
     expect(dialog.textContent).toContain('SKILL.md（修改）')
     expect((dialog.querySelector('textarea') as HTMLTextAreaElement).value).toContain('已移除 SKILL.md 中的外发指令')
 
@@ -495,20 +502,16 @@ describe('插件安全门禁与扫描', () => {
       .find((button) => button.text().includes('自定义安装'))!
     custom.vm.$emit('click')
     await flushPromises()
-    const installDialog = [...document.querySelectorAll<HTMLElement>('.el-dialog')].find((item) =>
-      item.textContent?.includes('安装目标'),
-    )!
+    const installDialog = openDialog('安装目标')
     const input = installDialog.querySelector<HTMLInputElement>('input')!
     input.value = 'code-review-helper-extra'
     input.dispatchEvent(new Event('input', { bubbles: true }))
     await flushPromises()
-    installDialog.querySelector<HTMLButtonElement>('.el-button--primary')!.click()
+    installDialog.querySelector<HTMLButtonElement>('.my-button.is-primary')!.click()
     await flushPromises()
 
     // 命中相似：先不安装
-    const similarDialog = [...document.querySelectorAll<HTMLElement>('.el-dialog')].find((item) =>
-      item.textContent?.includes('用途相近'),
-    )!
+    const similarDialog = openDialog('用途相近')
     expect(similarDialog.textContent).toContain('code-review-helper')
     expect(commandMocks.installPlugin).not.toHaveBeenCalled()
 
@@ -570,10 +573,8 @@ describe('插件安全门禁与扫描', () => {
     await wrapper.find('.plugin-row-actions .el-switch').trigger('click')
     await flushPromises()
 
-    // 详情对话框里的启用开关 / 状态必须与列表一致，而不是停在打开那一刻的 true
-    const detailDialog = [...document.querySelectorAll<HTMLElement>('.el-dialog')].find((item) =>
-      item.textContent?.includes('sync-check'),
-    )!
+    // 详情 MyDialog 里的启用开关 / 状态必须与列表一致，而不是停在打开那一刻的 true
+    const detailDialog = openDialog('sync-check')
     const detailSwitch = detailDialog.querySelector<HTMLElement>('.el-switch')
     expect(detailSwitch?.classList.contains('is-checked'), '详情开关必须跟随列表变为关闭').toBe(false)
   })
@@ -599,9 +600,7 @@ describe('插件安全门禁与扫描', () => {
     entry.vm.$emit('click')
     await flushPromises()
 
-    const dialog = [...document.querySelectorAll<HTMLElement>('.el-dialog')].find((item) =>
-      item.textContent?.includes('市场源管理'),
-    )!
+    const dialog = openDialog('市场源管理')
     expect(dialog.textContent).toContain('anthropic-agent-skills')
     expect(dialog.textContent).toContain('marketplace.json')
     // 禁用只动 GUI 层，不调用 omp 命令

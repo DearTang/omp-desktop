@@ -21,7 +21,16 @@ import { setupMyUII18n } from 'myui'
 import { i18n } from '@/languages'
 import FileViewPane from '@/views/workbench/components/FileViewPane.vue'
 import { readProjectFile, writeProjectFile, type ProjectFilePreview } from '@/services/omp/file-tree'
+import { readRemoteFile } from '@/services/omp/remote-dev'
+import type { RemoteFilePreview } from '@/services/omp/remote-dev'
 import type { GitDiffResult, GitFileChange, GitStatus } from '@/api/omp/types'
+
+vi.mock('@/services/omp/remote-dev', () => ({
+  readRemoteFile: vi.fn(),
+  writeRemoteFile: vi.fn(),
+  sameRemoteScope: (left?: { hostId: string; workspace: string }, right?: { hostId: string; workspace: string }) =>
+    left?.hostId === right?.hostId && left?.workspace === right?.workspace,
+}))
 
 setupMyUII18n(i18n)
 
@@ -141,6 +150,44 @@ describe('文件预览面板', () => {
     await flushPromises()
     expect(wrapper.find('.file-view-empty').text()).toContain('二进制文件')
     expect(wrapper.find('.file-view-body').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('远程非 Markdown 文件只有源码按钮，不提供阅读/编辑', async () => {
+    vi.mocked(readRemoteFile).mockResolvedValueOnce({ ...PREVIEW, content: 'const x = 1', revision: 'rev-a', mtimeMs: 0 })
+    const wrapper = mountPane('src/a.ts', {
+      remoteScope: { hostId: 'host-a', workspace: '/srv/app' },
+    })
+    await flushPromises()
+    const tabs = wrapper.findAll('.file-view-tab').map((tab) => tab.text())
+    expect(tabs).toEqual(['源码'])
+    expect(wrapper.find('.file-view-text').text()).toContain('const x = 1')
+    wrapper.unmount()
+  })
+
+  it('切换远端文件域时重新读取，旧主机迟到响应不覆盖新主机内容', async () => {
+    const pendingA = Promise.withResolvers<RemoteFilePreview>()
+    vi.mocked(readRemoteFile).mockImplementation((scope) =>
+      scope.hostId === 'host-a'
+        ? pendingA.promise
+        : Promise.resolve({ ...PREVIEW, content: 'from-host-b', revision: 'rev-b', mtimeMs: 0 }),
+    )
+    const wrapper = mountPane('same.ts', {
+      remoteScope: { hostId: 'host-a', workspace: '/srv/app' },
+    })
+    await flushPromises()
+    expect(vi.mocked(readRemoteFile)).toHaveBeenCalledWith(
+      { hostId: 'host-a', workspace: '/srv/app' },
+      'same.ts',
+    )
+
+    await wrapper.setProps({ remoteScope: { hostId: 'host-b', workspace: '/srv/app' } })
+    await flushPromises()
+    pendingA.resolve({ ...PREVIEW, content: 'from-host-a', revision: 'rev-a', mtimeMs: 0 })
+    await flushPromises()
+
+    expect(wrapper.find('.file-view-body').text()).toContain('from-host-b')
+    expect(wrapper.find('.file-view-body').text()).not.toContain('from-host-a')
     wrapper.unmount()
   })
 

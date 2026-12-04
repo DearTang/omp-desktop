@@ -447,10 +447,11 @@ export function useComposerExtras() {
    */
   function buildMessage(
     text: string,
-    session?: { chatMode: OmpChatMode | null; modeSignature: string | null; modeDirectiveSent: boolean },
+    session?: { backend?: 'omp' | 'hermes'; remoteHostId?: string; chatMode: OmpChatMode | null; modeSignature: string | null; modeDirectiveSent: boolean },
     options: { attachments?: string[]; forceModeDirective?: boolean; planApproval?: boolean } = {},
   ): string {
     pendingModeCommit = null
+    if (session?.remoteHostId) return text
     // 斜杠命令由 omp 解析首个 token，必须原样下发：加了模式前缀就不再是命令。
     // 也不生成模式记账——命令不是正文，模式尚未告知 omp，下一条真实消息仍需带指令
     if (text.trimStart().startsWith('/')) return text
@@ -464,7 +465,8 @@ export function useComposerExtras() {
       : null
     // planApproval 额外把 plan 档指令剔掉：那是批准执行的回合，带上「不要创建、
     // 修改或删除任何文件」等于让模型拒绝执行用户刚批准的事。
-    const keys = modeDirectiveKeysFor(mode, smart).filter((key) =>
+    // 远端 omp 的审批与 Hermes 的模式均由服务器管理，不接收本机四档指令。
+    const keys = session?.backend === 'hermes' ? [] : modeDirectiveKeysFor(mode, smart).filter((key) =>
       options.planApproval ? key !== 'omp.modePlanDirective' : true,
     )
     const pending =

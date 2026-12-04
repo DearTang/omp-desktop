@@ -6,6 +6,8 @@ type EventPayload = Record<string, unknown>
 type EventHandler = (payload: EventPayload) => void
 
 const mockHandlers = new Map<string, Set<EventHandler>>()
+const remoteTabs = new Map<string, boolean>()
+const noSessionTabs = new Set<string>()
 const timers = new Set<ReturnType<typeof setTimeout>>()
 /** 预览里「移除」过的 worktree：让列表在删除后真的少一行（刷新不复活） */
 const previewRemovedWorktrees = new Set<string>()
@@ -105,6 +107,11 @@ const MOCK_MODELS: EventPayload[] = [
   { id: 'gpt-5.2', provider: 'openai', name: 'GPT-5.2', contextWindow: 400000, reasoning: true },
 ]
 
+/** 远端预览使用独立的服务器目录，避免把本机模型误当成服务器能力。 */
+const MOCK_REMOTE_MODELS: EventPayload[] = [
+  { id: 'qwen3-coder', provider: 'remote-openai', name: 'Qwen3 Coder', contextWindow: 262144, reasoning: true },
+  { id: 'remote-reasoner', provider: 'remote-openai', name: 'Remote Reasoner', contextWindow: 131072, reasoning: true },
+]
 /** 预览用斜杠命令清单（与真实 available_commands_update 同构，name 不带前导 /） */
 const MOCK_COMMANDS: EventPayload[] = [
   { name: 'model', aliases: ['models'], description: 'Show current model selection', source: 'builtin' },
@@ -152,8 +159,14 @@ let logoutAccountsMock: EventPayload[] = [
   },
 ]
 
-/** 预览用侧问话题：id → 问题文本（btw 造题后供 get_btw_history 回读，模拟会话内累积） */
-const btwMock = new Map<string, string>()
+interface MockBtwRecord {
+  question: string
+  answer: string
+  status: 'running' | 'complete' | 'cancelled'
+}
+
+/** 预览用侧问话题：id → 问题与回答（btw 造题后供 get_btw_history 回读，模拟会话内累积） */
+const btwMock = new Map<string, MockBtwRecord>()
 
 /**
  * 预览用目标状态（可变：goal 的 create/pause/resume/drop 要靠它体现生命周期）。
@@ -178,16 +191,48 @@ function makeGoalMock(objective: string, tokenBudget?: number): EventPayload {
   }
 }
 
+/**
+ * 队列整合的预览回答：从问题文本里取队列项 id（q- 前缀），造一份合法分组 JSON。
+ * 其他侧问仍返回固定示例文本。
+ */
+function mockQueueConsolidationAnswer(question: string): string | undefined {
+  const ids = [...new Set(
+    [...question.matchAll(/"id":"(q-[^"]+)"/g)]
+      .map((match) => match[1])
+      .filter((id): id is string => !!id),
+  )]
+  if (ids.length < 2) return undefined
+  const zh = question.includes('待提交任务：') || question.includes('待提交整合分析')
+  return JSON.stringify({
+    groups: [
+      {
+        id: 'g1',
+        title: zh ? '同批小修' : 'Small batch',
+        reason: zh ? '同一批小改动，合并执行' : 'Same small batch, run together',
+        itemIds: ids.slice(0, 2),
+        after: [],
+      },
+      ...ids.slice(2).map((id, index) => ({
+        id: `g${index + 2}`,
+        title: zh ? `独立任务 ${index + 3}` : `Task ${index + 3}`,
+        reason: zh ? '与其他任务无直接依赖' : 'No direct dependency',
+        itemIds: [id],
+        after: [],
+      })),
+    ],
+  })
+}
+
 /** get_btw_history 的预览数据：把本会话问过的话题按新到旧返回（与 omp 顺序一致） */
 function mockBtwRecords(tabId: string): EventPayload[] {
   void tabId
   return [...btwMock.entries()]
     .reverse()
-    .map(([id, question]) => ({
+    .map(([id, record]) => ({
       id,
-      question,
-      answer: '这是预览模式下的示例回答：侧问不打断主回合。',
-      status: 'complete',
+      question: record.question,
+      answer: record.answer,
+      status: record.status,
       createdAt: Date.now(),
       updatedAt: Date.now(),
     }))
@@ -276,6 +321,11 @@ const MOCK_STATE: EventPayload = {
     { name: 'read', description: '读取文件内容', parameters: { type: 'object', properties: { path: { type: 'string' } } } },
     { name: 'write', description: '写入文件内容', parameters: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } } } },
     { name: 'task', description: '派发子智能体', parameters: { type: 'object', properties: { prompt: { type: 'string' } } } },
+    { name: 'browser', description: '浏览器自动化（mock）', parameters: { type: 'object', properties: {} } },
+    { name: 'computer', description: '计算机操作（mock）', parameters: { type: 'object', properties: {} } },
+    { name: 'web_search', description: '网页搜索（mock）', parameters: { type: 'object', properties: { query: { type: 'string' } } } },
+    { name: 'memory_edit', description: '记忆编辑（mock）', parameters: { type: 'object', properties: {} } },
+    { name: 'eval', description: '动态工作流脚本（mock）', parameters: { type: 'object', properties: {} } },
     { name: 'mcp__example-stdio_read_file', description: 'MCP 文件读取（mock）', parameters: { type: 'object', properties: { path: { type: 'string' } } } },
     { name: 'mcp__example-stdio_search', description: 'MCP 搜索（mock）', parameters: { type: 'object', properties: { query: { type: 'string' } } } },
     { name: 'mcp__demo-remote_fetch', description: 'MCP 远程抓取（mock）', parameters: { type: 'object', properties: { url: { type: 'string' } } } },
@@ -290,6 +340,18 @@ const MOCK_STATE: EventPayload = {
   usageLimit: { stage: 'wrap_up', resetsAtSec: Math.floor(Date.now() / 1000) + 5400, extraUsage: false },
 }
 
+const MOCK_REMOTE_STATE: EventPayload = {
+  ...MOCK_STATE,
+  model: 'remote-openai/qwen3-coder',
+  thinkingLevel: 'high',
+  thinkingLevels: ['low', 'high'],
+  sessionId: 'mock-session',
+  sessionName: '服务器上的会话',
+}
+
+/** 按会话保存开关覆盖，避免远端操作改写本地或其他会话的预览状态。 */
+const mockSessionStates = new Map<string, Partial<EventPayload>>()
+
 /** 预览用会话统计：get_session_stats 同构 */
 const MOCK_SESSION_STATS: EventPayload = {
   sessionId: 'mock-session',
@@ -303,7 +365,32 @@ const MOCK_SESSION_STATS: EventPayload = {
   contextUsage: { tokens: 42000, contextWindow: 200000, percent: 21 },
 }
 
-function scriptedAnswer(tabId: string, promptId: unknown, message: string): void {
+function scriptedAnswer(tabId: string, promptId: unknown, message: string, noSession = false): void {
+  if (noSession && tabId.startsWith('queue-merge-')) {
+    frame(tabId, { type: 'message_start', promptId, message: { id: `m-user-${promptId}`, role: 'user', content: [{ type: 'text', text: message }] } })
+    frame(tabId, { type: 'message_end', promptId, message: { id: `m-user-${promptId}`, role: 'user', content: [{ type: 'text', text: message }] } })
+    const taskBlock = message.split('待提交任务：').at(-1) ?? message.split('Queued tasks:').at(-1) ?? ''
+    let tasks: Array<{ id: string; text: string }> = []
+    try {
+      tasks = JSON.parse(taskBlock.trim()) as Array<{ id: string; text: string }>
+    } catch {
+      tasks = []
+    }
+    const groups = tasks.length >= 2
+      ? [
+          { id: 'g1', title: '相关修改', reason: '预览模式：首尾任务同组，中间任务独立', itemIds: [tasks[0].id, tasks[tasks.length - 1].id], after: [] },
+          ...tasks.slice(1, -1).map((task, index) => ({ id: `g${index + 2}`, title: `任务 ${index + 2}`, reason: '预览模式：保持独立', itemIds: [task.id], after: [] })),
+        ]
+      : tasks.map((task, index) => ({ id: `g${index + 1}`, title: `任务 ${index + 1}`, reason: '预览模式：保持独立', itemIds: [task.id], after: [] }))
+    const answer = JSON.stringify({ groups })
+    const id = `m-assistant-${promptId}`
+    frame(tabId, { type: 'agent_start' })
+    frame(tabId, { type: 'message_start', message: { id, role: 'assistant' } })
+    frame(tabId, { type: 'message_update', message: { id, role: 'assistant' }, data: { type: 'text_delta', delta: answer } })
+    frame(tabId, { type: 'message_end', message: { id, role: 'assistant', stopReason: 'stop' } })
+    frame(tabId, { type: 'agent_end', isTerminal: true })
+    return
+  }
   // 真实 omp 的 start/end 两帧都携带完整 content（transcript 的 user 分支按尾部文本
   // 去重正是为此）。end 帧只给 {id, role} 的话 partsToText 得到空串，与刚推入的
   // 非空用户消息对不上 → 预览模式每发一条消息就多一个空的「>」气泡。
@@ -487,6 +574,15 @@ function scriptedAnswer(tabId: string, promptId: unknown, message: string): void
     later(10100, () => frame(tabId, { type: 'agent_end', isTerminal: true }))
     return
   }
+  // 中断回复：验证 19.4.1 interrupted 标记与旧 stopReason 的兼容展示
+  if (message.includes('中断回复')) {
+    frame(tabId, { type: 'agent_start' })
+    later(60, () => frame(tabId, { type: 'message_start', message: { id: 'm-interrupted', role: 'assistant' } }))
+    later(180, () => frame(tabId, { type: 'message_update', message: { id: 'm-interrupted' }, data: { type: 'text_delta', delta: '只写了一半的回答' } }))
+    later(300, () => frame(tabId, { type: 'message_end', message: { id: 'm-interrupted', role: 'assistant', stopReason: 'aborted', interrupted: true } }))
+    later(320, () => frame(tabId, { type: 'agent_end', isTerminal: true }))
+    return
+  }
   // 思考块：验证折叠态的一行摘要（首个有内容行）
   // agent_start 必须先发：900ms 处的 agent_end 靠它把 streaming 拉起来，
   // 此前被误删成「只有批量段才 start」——于是普通剧本先终态、后 start 再终态，
@@ -550,7 +646,16 @@ function scriptedAnswer(tabId: string, promptId: unknown, message: string): void
   })
   // 回合收口在 t1 收尾（500+350=850ms）之后
   later(900, () => {
-    frame(tabId, { type: 'message_end', message: { id: 'm-assistant', role: 'assistant', stopReason: 'stop' } })
+    frame(tabId, {
+      type: 'message_end',
+      message: {
+        id: 'm-assistant', role: 'assistant', stopReason: 'stop',
+        content: [
+          { type: 'thinking', thinking: '先看看工程配置与依赖结构，再决定改哪里', duration: 335 },
+          { type: 'text', text: '（预览）已读取配置并完成修改。' },
+        ],
+      },
+    })
     frame(tabId, { type: 'agent_end', isTerminal: true })
   })
   // 批量 task 派发（t2）：派发即返回（无 tool_execution_update），真状态只在子智能体快照里。
@@ -643,6 +748,7 @@ const MOCK_CAPABILITIES: EventPayload = {
   ],
   mcpServers: [
     { name: 'example-stdio', transport: 'stdio', command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem', '.'], url: null, envKeys: [], enabled: true, source: 'user', filePath: 'C:\\Users\\you\\.omp\\agent\\mcp.json' },
+    { name: 'chrome-devtools', transport: 'stdio', command: 'chrome-devtools-mcp', args: [], url: null, envKeys: [], enabled: true, source: 'user', filePath: 'C:\\Users\\you\\.omp\\agent\\mcp.json' },
   ],
   skills: [
     { name: 'demo-skill', description: '预览用技能示例（mock）', dir: 'C:\\Users\\you\\.omp\\agent\\skills\\demo-skill', source: 'user', disabled: false },
@@ -864,8 +970,7 @@ const MOCK_OMP_CONFIG: EventPayload = {
   marketplaceAutoUpdate: 'notify',
   startupQuiet: null,
   startupShowSplash: null,
-  webSearchOrder: [],
-  webSearchExclude: [],
+  webSearchEnabled: true,
   enabledModels: [],
   taskMaxConcurrency: 5,
   taskPerCallModel: 'off',
@@ -893,7 +998,8 @@ let MOCK_OMP_ENTRIES: EventPayload[] = [
   { key: 'tools.approvalMode', tab: 'interaction', kind: 'enum', options: ['always-ask', 'write', 'yolo'], value: 'yolo', set: true, redacted: false },
   { key: 'update.auto', tab: 'interaction', kind: 'boolean', options: [], value: 'false', set: false, redacted: false },
   { key: 'update.channel', tab: 'interaction', kind: 'enum', options: ['stable', 'canary'], value: 'stable', set: false, redacted: false },
-  { key: 'providers.webSearchOrder', tab: 'providers', kind: 'array', options: [], value: '[]', set: true, redacted: false },
+  { key: 'web_search.enabled', tab: 'tools', kind: 'boolean', options: [], value: 'true', set: true, redacted: false },
+  { key: 'browser.enabled', tab: 'tools', kind: 'boolean', options: [], value: 'true', set: true, redacted: false },
   { key: 'images.urls.credentials', tab: 'internal', kind: 'record', options: [], value: '', set: true, redacted: true },
 ]
 
@@ -1305,8 +1411,18 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
   const tabId = String(args.tabId ?? '')
   switch (cmd) {
     case 'agent_start': {
+      const remote = args.remoteHostId != null
+      remoteTabs.set(tabId, remote)
+      mockSessionStates.delete(tabId)
+      const noSession = Array.isArray(args.cliFlags) && args.cliFlags.includes('--no-session')
+      if (noSession) noSessionTabs.add(tabId)
+      else noSessionTabs.delete(tabId)
       later(100, () => frame(tabId, { type: 'ready', protocolVersion: 1 }))
-      later(150, () => frame(tabId, { type: 'session_info_update', sessionId: 'mock-session', sessionName: '预览会话' }))
+      if (!noSession) later(150, () => frame(tabId, {
+        type: 'session_info_update',
+        sessionId: 'mock-session',
+        sessionName: remote ? '服务器上的会话' : '预览会话',
+      }))
       later(180, () => frame(tabId, { type: 'available_commands_update', commands: MOCK_COMMANDS }))
       return undefined as T
     }
@@ -1321,13 +1437,21 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
       switch (parsed.type) {
         case 'get_state':
           // goal 随会话状态一起回传（含 null：键存在才让前端知道「确实没有目标」）
-          later(30, () => response(tabId, id, true, { state: { ...MOCK_STATE, goal: goalMock } }))
+          later(30, () => response(tabId, id, true, {
+            state: {
+              ...(remoteTabs.get(tabId) ? MOCK_REMOTE_STATE : MOCK_STATE),
+              ...mockSessionStates.get(tabId),
+              goal: goalMock,
+            },
+          }))
           break
         case 'get_session_stats':
           later(30, () => response(tabId, id, true, MOCK_SESSION_STATS))
           break
         case 'get_available_models':
-          later(30, () => response(tabId, id, true, { models: MOCK_MODELS, defaultId: 'glm-5.3-flash:high' }))
+          later(30, () => response(tabId, id, true, remoteTabs.get(tabId)
+            ? { models: MOCK_REMOTE_MODELS, defaultId: 'remote-openai/qwen3-coder' }
+            : { models: MOCK_MODELS, defaultId: 'glm-5.3-flash:high' }))
           break
         case 'get_available_commands':
           later(30, () => response(tabId, id, true, { commands: MOCK_COMMANDS }))
@@ -1344,7 +1468,7 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
             later(60, () => response(tabId, id, true, { agentInvoked: false }))
             break
           }
-          later(50, () => scriptedAnswer(tabId, id, message))
+          later(50, () => scriptedAnswer(tabId, id, message, noSessionTabs.has(tabId)))
           later(60, () => response(tabId, id, true))
           break
         }
@@ -1414,39 +1538,78 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
           later(30, () => response(tabId, id, true, { records: mockBtwRecords(tabId) }))
           break
         case 'btw': {
-          // 造一个话题并流式吐几段回答，便于验证增量归并与状态切换
+          // 造一个话题并流式吐几段回答，便于验证增量归并与状态切换。
+          // 队列整合问题返回合法分组 JSON，让预览环境也能走完整条链路。
           const question = String(parsed.question ?? '（空问题）')
           const recordId = typeof parsed.recordId === 'string' && parsed.recordId ? parsed.recordId : 'btw-mock-1'
-          btwMock.set(recordId, question)
-          later(40, () =>
+          const queueAnswer = mockQueueConsolidationAnswer(question)
+          const answer = queueAnswer ?? '这是预览模式下的示例回答：侧问不打断主回合。'
+          const record: MockBtwRecord = { question, answer: '', status: 'running' }
+          btwMock.set(recordId, record)
+          later(40, () => {
+            if (btwMock.get(recordId) !== record) return
             frame(tabId, {
               type: 'btw_record',
               record: { id: recordId, question, answer: '', status: 'running', createdAt: Date.now(), updatedAt: Date.now() },
-            }),
-          )
-          const parts = ['这是预览模式下的', '示例回答：', '侧问不打断主回合。']
-          parts.forEach((part, index) => {
-            later(160 + index * 120, () => frame(tabId, { type: 'btw_delta', recordId, delta: part }))
+            })
           })
-          later(160 + parts.length * 120, () =>
+          const parts = queueAnswer
+            ? [answer]
+            : ['这是预览模式下的', '示例回答：', '侧问不打断主回合。']
+          parts.forEach((part, index) => {
+            later(160 + index * 120, () => {
+              if (btwMock.get(recordId) !== record || record.status !== 'running') return
+              record.answer += part
+              frame(tabId, { type: 'btw_delta', recordId, delta: part })
+            })
+          })
+          later(160 + parts.length * 120, () => {
+            if (btwMock.get(recordId) !== record || record.status !== 'running') return
+            record.status = 'complete'
             frame(tabId, {
               type: 'btw_record',
               record: {
                 id: recordId,
                 question,
-                answer: parts.join(''),
+                answer: record.answer,
                 status: 'complete',
                 createdAt: Date.now(),
                 updatedAt: Date.now(),
               },
-            }),
-          )
+            })
+          })
           later(60, () => response(tabId, id, true, { record: { id: recordId, question, answer: '', status: 'running' } }))
           break
         }
-        case 'btw_cancel':
-          later(40, () => response(tabId, id, true, { cancelled: false }))
+        case 'btw_cancel': {
+          const recordId = typeof parsed.recordId === 'string' && parsed.recordId ? parsed.recordId : undefined
+          const entries = [...btwMock.entries()].reverse()
+          const target = recordId
+            ? entries.find(([entryId]) => entryId === recordId)
+            : entries.find(([, record]) => record.status === 'running')
+          if (!target || target[1].status !== 'running') {
+            later(40, () => response(tabId, id, true, { cancelled: false }))
+            break
+          }
+          const [targetId, record] = target
+          record.status = 'cancelled'
+          later(30, () => {
+            if (btwMock.get(targetId) !== record) return
+            frame(tabId, {
+              type: 'btw_record',
+              record: {
+                id: targetId,
+                question: record.question,
+                answer: record.answer,
+                status: 'cancelled',
+                createdAt: Date.now(),
+                updatedAt: Date.now(),
+              },
+            })
+          })
+          later(40, () => response(tabId, id, true, { cancelled: true }))
           break
+        }
         case 'goal': {
           const op = String(parsed.op ?? 'get')
           const payload = goalMock ? (goalMock.goal as EventPayload) : null
@@ -1482,16 +1645,19 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
         // args 只有 {tabId, line}，读它恒得 undefined）。
         case 'set_slow_mode': {
           const enabled = parsed.enabled === true
-          MOCK_STATE.slowModeEnabled = enabled
+          mockSessionStates.set(tabId, { ...mockSessionStates.get(tabId), slowModeEnabled: enabled })
           later(30, () => response(tabId, id, true, { enabled }))
           break
         }
         case 'set_auto_compaction': {
           const enabled = parsed.enabled === true
-          MOCK_STATE.autoCompactionEnabled = enabled
+          mockSessionStates.set(tabId, { ...mockSessionStates.get(tabId), autoCompactionEnabled: enabled })
           later(30, () => response(tabId, id, true))
           break
         }
+        case 'clear_context':
+          later(30, () => response(tabId, id, true, { droppedCount: 2 }))
+          break
         case 'abort_retry':
           // 与真实 omp 同形：取消会引来一条 success:false + "Retry cancelled"
           later(40, () => frame(tabId, { type: 'auto_retry_end', success: false, attempt: 1, finalError: 'Retry cancelled' }))
@@ -1513,6 +1679,9 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
       return undefined as T
     }
     case 'agent_stop':
+      remoteTabs.delete(tabId)
+      noSessionTabs.delete(tabId)
+      mockSessionStates.delete(tabId)
       later(30, () => emit('omp-exit', { tabId, code: 0 }))
       return undefined as T
     case 'pty_start': {
@@ -1566,6 +1735,17 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
         ],
       } as T
     }
+    case 'omp_daemon_units': {
+      return {
+        available: true,
+        daemonPid: 24320,
+        units: [
+          { id: 'lsp-1', kind: 'lsp', label: 'typescript-language-server', state: 'ready', scopeKind: 'project', scopeName: 'F:/demo', pids: [20344], leases: 1, idleMs: 300000, idleAt: null, idleOverdue: false },
+          { id: 'mcp-1', kind: 'mcp', label: 'mcp obsidian', state: 'ready', scopeKind: 'project', scopeName: 'G:/vault', pids: [45288], leases: 0, idleMs: 300000, idleAt: 1, idleOverdue: true },
+          { id: 'browser-1', kind: 'proc', label: 'Shared headless Chromium', state: 'ready', scopeKind: 'project', scopeName: 'F:/demo', pids: [40296], leases: 0, idleMs: 3000, idleAt: null, idleOverdue: false },
+        ],
+      } as T
+    }
     case 'save_transcript_output': {
       const text = String(args.text ?? '')
       const folder = 'C:\\Users\\you\\AppData\\Local\\com.argustang.ompdesktop\\transcript-outputs'
@@ -1585,11 +1765,66 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
         format,
       } as T
     }
+    case 'remote_host_list':
+      return [
+        { id: 'preview-server', name: '预览服务器', host: 'example.com', user: 'deploy', port: 22, workspace: '~/projects/demo' },
+      ] as T
+    case 'remote_host_probe':
+      return { stage: 'ready', ok: true, message: '远程 omp 已就绪（预览）', version: '18.14.0', recommendedVersion: '18.14.0', workspaceValid: true, python3Valid: true } as T
+    case 'remote_host_import_ssh_config':
+      return [{ alias: 'preview-server', host: 'example.com', user: 'deploy', port: 22, identityFile: '~/.ssh/id_ed25519' }] as T
+    case 'remote_host_list_dirs': {
+      const base = String(args.path ?? '~/projects/demo').replace(/\/$/, '')
+      if (base.endsWith('/src')) {
+        return [
+          { name: 'components', path: `${base}/components`, isDir: true },
+          { name: 'main.ts', path: `${base}/main.ts`, isDir: false },
+        ] as T
+      }
+      if (base.endsWith('/src/components')) {
+        return [{ name: 'App.vue', path: `${base}/App.vue`, isDir: false }] as T
+      }
+      return [
+        { name: 'src', path: `${base}/src`, isDir: true },
+        { name: 'docs', path: `${base}/docs`, isDir: true },
+      ] as T
+    }
+    case 'remote_sessions_list':
+      return [
+        { id: 'remote-preview-1', title: '服务器上的会话', cwd: String(args.workspace ?? '/home/deploy/projects/demo'), timestamp: '2026-12-01T09:00:00Z', modified: 1793514000 },
+      ] as T
+    case 'remote_search_files':
+      return [{ path: 'src/main.ts', isDir: false }, { path: 'src/components', isDir: true }] as T
+    case 'remote_file_read':
+      return { content: '# 远端文件预览\n\n这是浏览器预览中的服务器文件内容。\n', bytes: 82, truncated: false, isBinary: false, utf8Valid: true, revision: 'preview-revision', mtimeMs: Date.now() } as T
+    case 'remote_file_write':
+    case 'remote_host_save':
+    case 'remote_host_remove':
+    case 'hermes_config_save':
+    case 'hermes_gateway_disconnect':
+      return undefined as T
+    case 'remote_path_resolve': {
+      const path = String(args.path ?? '~/projects/demo')
+      const home = '/home/deploy'
+      const resolved = path === '~' ? home : path.startsWith('~/') ? `${home}/${path.slice(2)}` : path
+      return (resolved.replace(/\/+$/, '') || '/') as T
+    }
+    case 'hermes_config_get':
+      return { hostId: 'preview-server' } as T
+    case 'remote_git_status':
+      return { repoRoot: '~/projects/demo', isRepository: true, branch: 'main', changes: [{ path: 'src/main.ts', section: 'unstaged', kind: 'modified' }] } as T
+    case 'remote_git_diff':
+      return { path: String(args.path ?? ''), patch: '@@ -1 +1 @@\n-old\n+new\n', truncated: false } as T
     case 'list_sessions':
       return [
         { id: 'mock-0001', title: '预览历史会话 A', cwd: 'F:\\demo', file: '', timestamp: '2026-09-14T10:00:00Z', modified: 1757900000, size: 1024, owned: true },
         { id: 'mock-0002', title: '预览历史会话 B', cwd: 'F:\\demo', file: '', timestamp: '2026-09-13T09:00:00Z', modified: 1757800000, size: 2048, owned: true },
       ] as T
+    case 'load_session_plan':
+      return '' as T
+    case 'save_session_plan':
+    case 'delete_session_plan':
+      return undefined as T
     case 'desktop_sessions_state':
     case 'mark_desktop_session':
     case 'enable_desktop_only':
@@ -1625,6 +1860,9 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
         size: 1024,
       } as T
     case 'open_in_app':
+      // 预览模式没有真实文件系统：调用方已做预览拦截，这里兜底静默成功
+      return undefined as T
+    case 'open_file':
       // 预览模式没有真实文件系统：调用方已做预览拦截，这里兜底静默成功
       return undefined as T
     case 'open_url':
@@ -1705,6 +1943,8 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
         truncated: false,
         retentionDays: 7,
       } as T
+    case 'remote_client_log':
+      return undefined as T
     /* ---------- 远程控制：预览模式没有真 relay，但界面要能完整浏览与验排版 ---------- */
     case 'remote_snapshot':
       return previewRemoteSnapshot() as T
@@ -1772,7 +2012,7 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
       return { ...MOCK_OMP_CONFIG, exists: true } as T
     }
     case 'get_omp_info':
-      return { version: '18.1.20 (web 预览)', configDir: '', configYml: '# 浏览器预览模式：无本地配置', home: '' } as T
+      return { version: '19.4.1 (web 预览)', configDir: '', configYml: '# 浏览器预览模式：无本地配置', home: '' } as T
     case 'read_models_config':
       return { path: 'C:\\Users\\you\\.omp\\agent\\models.yml', providers: MOCK_CUSTOM_PROVIDERS } as T
     case 'list_omp_models':
@@ -1797,16 +2037,16 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
         command,
         output: `（浏览器预览）已模拟静默执行：${command}`,
         exitCode: 0,
-        versionBefore: '18.1.20',
-        versionAfter: '18.2.0',
+        versionBefore: '19.4.0',
+        versionAfter: '19.4.1',
         error: '',
       } as T
     }
     case 'check_omp_install':
       return {
         installed: true,
-        version: '18.1.20',
-        rawVersion: 'omp 18.1.20 (web 预览)',
+        version: '19.4.1',
+        rawVersion: 'omp 19.4.1 (web 预览)',
         path: 'C:\\Users\\you\\.bun\\bin\\omp',
         channel: 'bun',
         platform: 'windows',

@@ -529,4 +529,12 @@ function manage(): void {
 .branch-panel-action {
   align-self: flex-start;
 }
+
+@media (max-width: 820px) {
+  .branch-chip,
+  .branch-item,
+  .branch-action {
+    min-height: 44px;
+  }
+}
 </style>

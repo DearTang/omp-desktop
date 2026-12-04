@@ -127,6 +127,7 @@ function distillationPrompt(): DistillPromptText {
  *
  * `fp` **一律取候选**、不采信模型输出：调用方已按 fp 找到 candidate，
  * 模型再编一个别的指纹只会让 Rust 侧「指纹必须在候选集内」永远失败。
+ * 证据只取当前候选最多 3 条，不采信模型编造的样本。
  */
 export function toSuggestion(
   raw: unknown,
@@ -156,7 +157,9 @@ export function toSuggestion(
     appliedAt: 0,
     targetPath: '',
     lineNo: 0,
-    evidence: [],
+    evidence: candidate.samples.slice(0, 3),
+    appliedAppBuild: '',
+    appliedOmpVersion: '',
   }
 }
 

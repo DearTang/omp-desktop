@@ -20,6 +20,7 @@
 // 详见 ./link-fragment.ts 顶部说明。
 import './link-fragment'
 import { createApp } from 'vue'
+import { registerBrandIcons } from '@/icons/brand'
 // 样式加载链与桌面 main.ts 同序（缺一层就是一层视觉差异），pet/float 除外：
 // 那两块是桌宠与悬浮球的窗口样式，Web 产物不渲染。
 import '@/styles/reset.scss'
@@ -40,6 +41,7 @@ import { installRemoteCmdBridge } from './cmd-bridge'
 import type { WebCommandDispatch } from '@/api/omp/web-bridge'
 import i18n, { getExplicitLocale, setLocale, type LocaleCode } from '@/languages/index'
 import { setupMyUII18n, setOverlayLabels } from '@/components/MyUI'
+import { installLogger, logError, logWarn } from '@/services/logger'
 
 /**
  * 浏览器运行时在 <html> 上打标，**必须在 createApp 之前**。
@@ -67,6 +69,7 @@ setLocale(initialLocale)
 // ComposerIntl 泛型无法由推断统一（同桌面 main.ts 的写法），只做一次断言。
 const myuiI18n = i18n as unknown as Parameters<typeof setupMyUII18n>[0]
 setupMyUII18n(myuiI18n)
+registerBrandIcons()
 setOverlayLabels(() => ({
   confirm: i18n.global.t('common.confirm'),
   cancel: i18n.global.t('common.cancel'),
@@ -121,6 +124,8 @@ const browserFallback: WebCommandDispatch = (cmd, args) => {
  * 「在资源管理器中显示」由桌面端代为打开。
  */
 installRemoteCmdBridge(browserFallback)
+// 命令桥就绪后再装 logger，远程 Web 端的警告/异常可回传桌面落盘。
+installLogger()
 
 const app = createApp(App)
 // 桌面同款挂载：鉴权门通过后 App.vue 渲染桌面的 router-view，
@@ -130,6 +135,16 @@ import directives from '@/directives/index'
 import router from '@/routers'
 import pinia from '@/stores'
 app.use(pinia).use(directives).use(i18n).use(router)
+app.config.errorHandler = (err, instance, info) => {
+  const type = (instance as { type?: { name?: string; __name?: string } } | null)?.type
+  const component = type?.name ?? type?.__name
+  logError('vue', `组件异常：${info}${component ? `（${component}）` : ''}`, err instanceof Error ? { message: err.message, stack: err.stack } : String(err))
+}
+app.config.warnHandler = (msg, instance, trace) => {
+  const type = (instance as { type?: { name?: string; __name?: string } } | null)?.type
+  const component = type?.name ?? type?.__name
+  logWarn('vue', `组件警告：${msg}${component ? `（${component}）` : ''}`, { trace })
+}
 app.mount('#app')
 
 // 现场排障用：Web 端没有 devtools 快捷方式，出问题时在浏览器控制台里

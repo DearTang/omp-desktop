@@ -309,8 +309,10 @@ pub fn mark_launch() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let _ = writeln!(
         file,
-        "[{epoch_ms}][pid {}][{}] args={args:?}",
+        "[{epoch_ms}][pid {}][v:{}][b:{}][{}] args={args:?}",
         std::process::id(),
+        crate::logging::app_version(),
+        crate::logging::app_build_id(),
         launch_origin()
     );
 }

@@ -94,6 +94,7 @@ const {
   urls: toolImageUrls,
   previewOpen,
   previewIndex,
+  previewTrigger,
   openImagePreview,
 } = useImageSrcs(() => props.tool.images, { allowRemote: false })
 
@@ -517,7 +518,7 @@ const stateLabel = computed(() => {
             type="button"
             class="tool-image-thumb"
             :aria-label="t('omp.toolImageOpen', { n: index + 1 })"
-            @click="openImagePreview(index)"
+            @click="openImagePreview(index, $event.currentTarget)"
           >
             <img :src="url" :alt="t('omp.toolImageAlt', { n: index + 1 })" loading="lazy" />
           </button>
@@ -526,6 +527,7 @@ const stateLabel = computed(() => {
           v-if="previewOpen"
           :urls="toolImageUrls"
           :initial-index="previewIndex"
+          :opener="previewTrigger"
           @close="previewOpen = false"
         />
       </div>

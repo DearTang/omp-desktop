@@ -170,12 +170,12 @@ describe('nameSessionTitle', () => {
  * 进入 autoNameSession，两路各起一个总结会话、各写一次标题互相覆盖。
  */
 describe('autoNameSession 认领时序', () => {
-  const workbench = readFileSync(resolve(process.cwd(), 'src/views/workbench/index.vue'), 'utf8')
+  const sessions = readFileSync(resolve(process.cwd(), 'src/views/workbench/components/use-workbench-sessions.ts'), 'utf8')
 
   it('把 pendingTitle 置位放在模型调用之前', () => {
-    const start = workbench.indexOf('async function autoNameSession')
+    const start = sessions.indexOf('async function autoNameSession')
     expect(start).toBeGreaterThan(-1)
-    const body = workbench.slice(start, workbench.indexOf('/**', start + 10))
+    const body = sessions.slice(start, sessions.indexOf('/**', start + 10))
     const claimAt = body.indexOf('task.pendingTitle = false')
     const callAt = body.indexOf('await nameSessionTitle')
     expect(claimAt).toBeGreaterThan(-1)

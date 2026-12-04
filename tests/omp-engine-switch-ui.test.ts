@@ -78,6 +78,34 @@ describe('ContextPanel：引擎自动压缩开关', () => {
     await nextTick()
     expect(wrapper.emitted('toggle-engine-compaction')?.[0]).toEqual([false])
   })
+
+  it('清空上下文按钮只发出动作，不在这里直接调用 RPC', async () => {
+    const { wrapper } = mountPanel()
+    expect(wrapper.props('clearContextSupported')).toBe(true)
+    const button = wrapper.findAll('button').find((item) => item.text().includes('清空上下文'))
+    expect(button, wrapper.html()).toBeTruthy()
+    await button!.trigger('click')
+    expect(wrapper.emitted('clear-context')).toEqual([[]])
+  })
+
+  it('旧版引擎不展示清空上下文入口', () => {
+    const status = reactive(createTranscriptState().status)
+    const wrapper = mount(ContextPanel, {
+      props: { status: status as never, clearContextSupported: false },
+      global: { plugins: [ElementPlus, i18n] },
+    })
+    expect(wrapper.text()).not.toContain('清空上下文')
+    expect(wrapper.text()).toContain('压缩上下文')
+  })
+
+  it('远端只读面板不展示清空上下文入口', () => {
+    const status = reactive(createTranscriptState().status)
+    const wrapper = mount(ContextPanel, {
+      props: { status: status as never, readOnly: true },
+      global: { plugins: [ElementPlus, i18n] },
+    })
+    expect(wrapper.text()).not.toContain('清空上下文')
+  })
 })
 
 describe('工具结果图片：外链拦截（安全边界）', () => {

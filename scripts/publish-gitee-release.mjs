@@ -9,8 +9,9 @@
  * Linux 发版根本走不到上传那一步。
  *
  * 用法：
- *   node scripts/publish-gitee-release.mjs <version> <notes-file> [installer-path]
+ *   node scripts/publish-gitee-release.mjs <version> <notes-file> [installer-path] [--desktop-only]
  *
+ *   --desktop-only  显式允许本次只发桌面端；否则缺少 dist-mobile 构建产物时拒绝发布
  *   version         不带 "v" 前缀的版本号，如 "1.10.0"（tag 为 v1.10.0）
  *   notes-file      Markdown 文件，内容作为 release 正文
  *   installer-path  可选；推荐显式传入本次构建的 *-setup.exe 或 *.deb。省略时在
@@ -335,7 +336,7 @@ async function findAttachment(token, releaseId, fileName) {
 }
 
 function usage() {
-  return 'usage: node scripts/publish-gitee-release.mjs <version> <notes-file> [installer-path]'
+  return 'usage: node scripts/publish-gitee-release.mjs <version> <notes-file> [installer-path] [--desktop-only]'
 }
 
 /**
@@ -345,7 +346,7 @@ function usage() {
  * （remote-web-<version>.tar.gz）。两者的上传语义完全一致（同名同体积即
  * 跳过、网络错误先查再判），复制一遍必然漂移。
  */
-async function uploadAttachment(token, releaseId, filePath) {
+export async function uploadAttachment(token, releaseId, filePath) {
   const name = basename(filePath)
   const fileBuffer = await readFile(filePath)
   console.log(`=== 上传资产 ${name}（${fileBuffer.length} 字节）===`)
@@ -383,10 +384,10 @@ async function uploadAttachment(token, releaseId, filePath) {
       return
     } catch (error) {
       // 网络错误 ≠ 上传失败：POST 可能已在服务端成功。直接重试会在同一
-      // release 下挂出第二份同名附件——先查附件，同名已存在即视为
-      // 上一发实际到达，收尾退出而不是再 POST。
+      // release 下挂出第二份同名附件——只有同名且体积一致才能确认上一发到达。
+      // 同名小体积附件是旧构建的残包，不能据此跳过上传并留下错误产物。
       const confirmed = await findAttachment(token, releaseId, name)
-      if (confirmed) {
+      if (confirmed && Number(confirmed.size) === fileBuffer.length) {
         console.log(`  [upload] 响应丢失但附件已到达服务器（${confirmed.size} 字节），视为上传成功`)
         return
       }
@@ -420,14 +421,26 @@ function tarForceLocalArgs() {
  * 对 .tar.gz 是 100% 支持；而 Windows 自带的 bsdtar 写 zip 读 zip 都行，
  * 但 GNU tar 解 zip 取决于编译选项，不可靠。
  *
- * 返回包路径；`dist-mobile` 不存在时返回 null（本次只发桌面端）。
+ * 返回包路径；`dist-mobile` 不存在时默认拒绝，只有显式 `desktopOnly` 才返回 null。
+ * 桌面 dist 与手机产物必须来自同一次构建，relay 才与桌面端声明的版本一致。
  */
-export async function buildWebBundle(version, { distDir = join(ROOT, 'dist-mobile'), exec = execFileSync } = {}) {
+export async function buildWebBundle(
+  version,
+  {
+    distDir = join(ROOT, 'dist-mobile'),
+    desktopDistDir = join(ROOT, 'dist'),
+    desktopOnly = false,
+    exec = execFileSync,
+  } = {},
+) {
   let dirStats
   try {
     dirStats = await stat(distDir)
   } catch (error) {
-    if (error?.code === 'ENOENT') return null
+    if (error?.code === 'ENOENT') {
+      if (desktopOnly) return null
+      throw new Error(`发布 ${version} 缺少网页产物目录 ${distDir}；请构建 dist-mobile，或显式传入 --desktop-only`)
+    }
     throw new Error(`无法读取网页产物目录 ${distDir}：${error.message}`)
   }
   if (!dirStats.isDirectory()) throw new Error(`网页产物路径不是目录：${distDir}`)
@@ -443,6 +456,17 @@ export async function buildWebBundle(version, { distDir = join(ROOT, 'dist-mobil
   if (webMeta?.semver !== version) {
     throw new Error(
       `网页产物版本 ${webMeta?.semver ?? '未知'} 与发布版本 ${version} 不一致——请重新构建 dist-mobile`,
+    )
+  }
+  const desktopMeta = JSON.parse(await readFile(join(desktopDistDir, 'version.json'), 'utf8'))
+  if (!desktopMeta || webMeta.semver !== desktopMeta.semver) {
+    throw new Error(
+      `网页产物 semver ${webMeta.semver} 与桌面 dist/version.json 的 ${desktopMeta?.semver ?? '未知'} 不一致——请重新构建两端产物`,
+    )
+  }
+  if (webMeta.buildId !== desktopMeta.buildId) {
+    throw new Error(
+      `网页产物 buildId ${webMeta.buildId ?? '未知'} 与桌面 dist/version.json 的 ${desktopMeta.buildId ?? '未知'} 不一致——请重新构建两端产物`,
     )
   }
 
@@ -476,8 +500,11 @@ function exec(command, args) {
 }
 
 async function main(argv = process.argv.slice(2)) {
-  const [rawVersion, notesFile, installerPath] = argv
-  if (!rawVersion || !notesFile) throw new Error(usage())
+  const unknownOptions = argv.filter((option) => option.startsWith('-') && option !== '--desktop-only')
+  if (unknownOptions.length) throw new Error(`未知参数：${unknownOptions.join('、')}\n${usage()}`)
+  const [rawVersion, notesFile, installerPath, ...extra] = argv.filter((option) => option !== '--desktop-only')
+  if (!rawVersion || !notesFile || extra.length) throw new Error(usage())
+  const desktopOnly = argv.includes('--desktop-only')
 
   const version = normalizeVersion(rawVersion)
   const notes = await readFile(resolve(notesFile), 'utf8')
@@ -490,6 +517,8 @@ async function main(argv = process.argv.slice(2)) {
     debDir: join(bundleDir, 'deb'),
   })
   const metadata = await validateBuildMetadata({ root: ROOT, version, installerPath: asset })
+  // 上传安装器之前先完成网页包校验，避免同源性失败时已创建 release 或上传附件。
+  const webBundle = await buildWebBundle(version, { desktopOnly })
 
   console.log(`本地发布预检通过：${version}，buildId=${metadata.buildId}`)
   console.log(`发布资产：${asset}`)
@@ -539,13 +568,10 @@ async function main(argv = process.argv.slice(2)) {
   await uploadAttachment(token, releaseId, asset)
 
   // 网页包（远程控制端产物）：relay 的版本管理从 release 拉它。
-  // 缺 dist-mobile 不是错误——本次只发桌面端时（比如紧急修一个 Rust bug）
-  // 不该被挡住；但产物在而 version.json 不在，说明构建不完整，必须报错。
-  const webBundle = await buildWebBundle(version)
   if (webBundle) {
     await uploadAttachment(token, releaseId, webBundle)
   } else {
-    console.log('未找到 dist-mobile 产物，跳过网页包上传（远程端版本不变）')
+    console.log('已显式指定 --desktop-only，跳过网页包上传（远程端版本不变）')
   }
 
   console.log(`=== 完成: https://gitee.com/${OWNER}/${REPO}/releases/tag/${tag} ===`)

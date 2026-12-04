@@ -1,10 +1,11 @@
 import { computed, ref } from 'vue'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
-import { listCapabilities } from '@/api/omp/commands'
-import type { McpServerEntry } from '@/api/omp/types'
+import { listCapabilities, listOmpConfigEntries } from '@/api/omp/commands'
+import type { McpServerEntry, OmpConfigEntry } from '@/api/omp/types'
+import { overlapsBuiltinBrowser } from '@/services/omp/browser-mcp-overlap'
 
 /**
- * 新会话的 MCP 默认加载集：**全局已启用的服务器 − 用户排除的**。
+ * 新会话的 MCP 默认加载集：**全局已启用的服务器 − 用户排除的 − 确认可用的内建 browser 重叠项**。
  *
  * ## 为什么需要它
  *
@@ -31,12 +32,21 @@ import type { McpServerEntry } from '@/api/omp/types'
  * `globallyEnabled` 提到模块作用域：启动路径（workbench）与能力面板（TranscriptPane）
  * 各持一个 composable 实例，若缓存放在实例里会各打一次 IPC，且切工作区时两份缓存
  * 各存各的、永远对不上。单例 + 按 workspace 记，两处读到的始终是同一份。
+ * 缓存同时包含该工作区的 `browser.enabled` 确认结果，避免切配置后复用旧的浏览器可用性。
  */
 
-/** workspace → 全局已启用的服务器名。null 值 = 该 workspace 拉取失败 */
-const cache = new Map<string, string[] | null>()
+/** workspace → 原始全局启用名单及同一快照里的 browser 可用性。null = 该 workspace 拉取失败 */
+interface DefaultSetSnapshot {
+  names: string[]
+  overlap: string[]
+  browserEnabled: boolean | null
+}
+const cache = new Map<string, DefaultSetSnapshot | null>()
+/** workspace → 确认内建 browser 可用才为 true；false = 已确认不可用；null = 无法确认 */
+const browserAvailability = new Map<string, boolean | null>()
 /** workspace → 在飞请求。并发调用复用同一个 promise，不打重复 IPC */
-const inFlight = new Map<string, Promise<string[] | null>>()
+const inFlight = new Map<string, Promise<DefaultSetSnapshot | null>>()
+const browserInFlight = new Map<string, Promise<boolean | null>>()
 /** 最近一次 load 失败的原因（成功时为空串）。模块级：两个实例要能看到同一份 */
 const lastError = ref('')
 /** 缓存变更计数器：让各实例的 computed 重新求值 */
@@ -56,7 +66,9 @@ let cacheGeneration = 0
 export function invalidateMcpDefaultSetCache(): void {
   cacheGeneration += 1
   cache.clear()
+  browserAvailability.clear()
   inFlight.clear()
+  browserInFlight.clear()
   lastError.value = ''
   revision.value += 1
 }
@@ -80,14 +92,19 @@ export function useMcpDefaultSet(workspace?: () => string) {
     // 发起时记下代数：回来时对不上说明这期间缓存被失效过（设置页改了 mcp.json）
     const generation = cacheGeneration
     const request = listCapabilities(workspace)
-      .then((snapshot) => {
+      .then(async (snapshot) => {
         if (generation !== cacheGeneration) return null
-        const names = snapshot.mcpServers
-          .filter((entry: McpServerEntry) => entry.enabled)
-          .map((entry: McpServerEntry) => entry.name)
-        cache.set(key, names)
+        const browserEnabled = await loadBrowserAvailability(workspace)
+        if (generation !== cacheGeneration) return null
+        const enabledServers = snapshot.mcpServers.filter((entry: McpServerEntry) => entry.enabled)
+        const result = {
+          names: enabledServers.map((entry: McpServerEntry) => entry.name),
+          overlap: enabledServers.filter(overlapsBuiltinBrowser).map((entry: McpServerEntry) => entry.name),
+          browserEnabled,
+        }
+        cache.set(key, result)
         lastError.value = ''
-        return names
+        return result
       })
       .catch((cause: unknown) => {
         if (generation !== cacheGeneration) return null
@@ -104,9 +121,41 @@ export function useMcpDefaultSet(workspace?: () => string) {
     return request.then(() => undefined)
   }
 
+  /**
+   * 只有配置明确返回 true 才认定内建 browser 可用；缺项、旧版引擎、解析失败都不排除重叠 MCP。
+   * 按 workspace 缓存，与默认集共用代数：切换配置后不会复用旧可用性。
+   */
+  function loadBrowserAvailability(workspace?: string): Promise<boolean | null> {
+    const key = workspace ?? ''
+    if (browserAvailability.has(key)) return Promise.resolve(browserAvailability.get(key)!)
+    const existing = browserInFlight.get(key)
+    if (existing) return existing
+    const generation = cacheGeneration
+    const request = listOmpConfigEntries(workspace)
+      .then((entries) => {
+        if (generation !== cacheGeneration) return null
+        const entry = entries.find((item: OmpConfigEntry) => item.key === 'browser.enabled')
+        const value = entry?.value.trim().toLowerCase()
+        const available = value === 'true' ? true : value === 'false' ? false : null
+        browserAvailability.set(key, available)
+        return available
+      })
+      .catch(() => {
+        if (generation !== cacheGeneration) return null
+        browserAvailability.set(key, null)
+        return null
+      })
+      .finally(() => {
+        browserInFlight.delete(key)
+        revision.value += 1
+      })
+    browserInFlight.set(key, request)
+    return request
+  }
+
   /** 当前工作区的全局启用集；未拉到或失败时为 null */
   function globallyEnabledFor(workspace?: string): string[] | null {
-    return cache.get(workspace ?? '') ?? null
+    return cache.get(workspace ?? '')?.names ?? null
   }
 
   /**
@@ -115,10 +164,11 @@ export function useMcpDefaultSet(workspace?: () => string) {
    * 拉取失败时为空集——静默加载一堆服务器比不加载危险。
    */
   function defaultSetFor(workspace?: string): string[] {
-    const enabled = cache.get(workspace ?? '')
-    if (!enabled) return []
+    const snapshot = cache.get(workspace ?? '')
+    if (!snapshot) return []
     const excluded = new Set(settings.mcpExcludedFromDefault)
-    return enabled.filter((name) => !excluded.has(name))
+    const browserOverlap = snapshot.browserEnabled === true ? new Set(snapshot.overlap) : null
+    return snapshot.names.filter((name) => !excluded.has(name) && !browserOverlap?.has(name))
   }
 
   return {

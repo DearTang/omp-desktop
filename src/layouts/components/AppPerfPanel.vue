@@ -15,7 +15,7 @@
 import { computed } from 'vue'
 import { useLocale } from '@/composables/useLocale'
 import { formatFileSize } from '@/utils/format'
-import type { AppPerfCategory, AppPerfProcess, AppPerfSession } from '@/api/omp/types'
+import type { AppPerfCategory, AppPerfDaemonUnit, AppPerfProcess, AppPerfSession } from '@/api/omp/types'
 
 const props = defineProps<{
   /** 进程树进程数 */
@@ -30,6 +30,10 @@ const props = defineProps<{
   top: AppPerfProcess[]
   /** 各会话占用（后端已按工作集降序） */
   sessions: AppPerfSession[]
+  /** daemon 共享单元（只读，不计入进程树主读数） */
+  daemonUnits?: AppPerfDaemonUnit[]
+  /** daemon 单元采集是否可用；失败时不展示旧数据 */
+  daemonAvailable?: boolean
   /**
    * 会话标题（tabId → 标题）。取不到时留空，由本组件回落到 tabId——
    * 引擎上报的会话名在别处（会话状态）才有，这里不跨层取。
@@ -41,6 +45,13 @@ const { t } = useLocale()
 
 /** 会话行最多显示几条：会话多时面板会撑出屏幕，其余不显示 */
 const MAX_SESSION_ROWS = 10
+const MAX_DAEMON_UNIT_ROWS = 8
+const DAEMON_UNIT_LABEL_KEY: Record<string, string> = {
+  lsp: 'omp.perfDaemonKind.lsp',
+  mcp: 'omp.perfDaemonKind.mcp',
+  proc: 'omp.perfDaemonKind.proc',
+  external: 'omp.perfDaemonKind.external',
+}
 
 /**
  * 进程性质 → i18n 键。显式表而非拼 key：拼 key 时改一个类别名会静默变成
@@ -85,10 +96,26 @@ const processRows = computed(() =>
   })),
 )
 
-/**
- * 会话行：按工作集降序（前端再排一次，顺序不依赖后端已排好），
- * 标题取不到时回落到 tabId（至少能让人认出是哪条会话）。
- */
+/** daemon 单元来自独立后台，不能累加进桌面进程树主读数。 */
+const daemonUnitRows = computed(() =>
+  (props.daemonAvailable === false ? [] : props.daemonUnits ?? [])
+    .slice(0, MAX_DAEMON_UNIT_ROWS)
+    .map((unit) => ({
+      key: `${unit.id}:${unit.kind}`,
+      name: `${t(DAEMON_UNIT_LABEL_KEY[unit.kind] ?? 'omp.perfDaemonKind.other')} · ${unit.label || unit.kind}`,
+      scope: unit.scopeName || unit.scopeKind,
+      detail: unit.leases > 0
+        ? t('omp.perfDaemonLeases', { n: unit.leases })
+        : unit.idleMs === null
+          ? t('omp.perfDaemonPersistent')
+          : unit.idleOverdue
+            ? t('omp.perfDaemonOverdue')
+            : t('omp.perfDaemonIdle', { ms: unit.idleMs }),
+      state: unit.state,
+      overdue: unit.idleOverdue,
+    })),
+)
+
 const sessionRows = computed(() =>
   [...props.sessions]
     .sort((a, b) => b.workingSetBytes - a.workingSetBytes)
@@ -113,6 +140,15 @@ const sessionRows = computed(() =>
       <div v-for="row in sessionRows" :key="row.key" class="perf-panel-row">
         <span class="perf-panel-name">{{ row.name }}</span>
         <span class="perf-panel-size">{{ row.size }}</span>
+      </div>
+    </div>
+    <div v-if="daemonUnitRows.length" class="perf-panel-label">{{ t('omp.perfDetailDaemon') }}</div>
+    <div v-if="daemonUnitRows.length" class="perf-panel-rows">
+      <div v-for="row in daemonUnitRows" :key="row.key" class="perf-panel-row perf-panel-row--daemon">
+        <span class="perf-panel-name" :title="`${row.scope} · ${row.state}`">
+          {{ row.name }}<span :class="{ 'is-overdue': row.overdue }"> · {{ row.detail }}</span>
+        </span>
+        <span class="perf-panel-size">{{ row.state }}</span>
       </div>
     </div>
     <div class="perf-panel-label">{{ t('omp.perfDetailCategory') }}</div>
@@ -207,6 +243,20 @@ const sessionRows = computed(() =>
 
 .perf-panel-name--proc {
   font-family: $font-mono;
+  font-size: $fs-xs;
+}
+
+.perf-panel-row--daemon .perf-panel-name {
+  white-space: normal;
+  line-height: 1.4;
+}
+
+.perf-panel-row--daemon .is-overdue {
+  color: var(--danger);
+}
+
+.perf-panel-row--daemon .perf-panel-size {
+  color: var(--text-tertiary);
   font-size: $fs-xs;
 }
 

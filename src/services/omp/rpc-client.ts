@@ -8,7 +8,7 @@
 import { reactive, ref } from 'vue'
 import { i18n } from '@/languages'
 import { notify, toast } from '@/components/MyUI'
-import { logWarn } from '@/services/logger'
+import { logError, logWarn } from '@/services/logger'
 import { listenChannel, parseFrame } from '@/api/omp/bridge'
 import { sendAgentInput, setApprovalOverlay, startAgent, stopAgent } from '@/api/omp/commands'
 import type { OmpGoalState, OmpImageContent, OmpLoginProvider, OmpLogoutAccount, RawFrame } from '@/api/omp/types'
@@ -22,6 +22,7 @@ import {
   createTranscriptState,
   list,
   mergeHistoryPage,
+  bool,
   parseBtwRecord,
   parseGoalState,
   parseSessionTree,
@@ -41,6 +42,7 @@ import { markOwnedSession } from './desktop-sessions'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { autoAskAnswers, autoFormData, shouldAutoAnswerAsk, type OmpChatMode } from '@/config/ompPrompts'
 import type { OmpApprovalMode } from '@/config/ompSettings'
+import type { SessionRecovery } from './session-recovery'
 
 // transcript 只负责解析，通知出口由宿主（本层，已知 UI 组件库）注入：
 // 解析层若直接 import MyUI，会把整个组件库拖进所有间接依赖它的纯逻辑模块
@@ -64,6 +66,8 @@ export interface OmpSessionStartOptions {
    */
   extraDirs?: string[]
   excludedTools?: string[]
+  /** 精确内置工具白名单；与 --no-tools 搭配，禁用默认工具集、MCP、扩展、LSP 与记忆。 */
+  allowedTools?: string[]
   /** 追加到 omp 系统提示词的文本（输出语言等静默偏好） */
   appendSystemPrompt?: string
   /** HTTP 代理地址（Rust 端注入 HTTP(S)_PROXY 环境变量） */
@@ -92,12 +96,16 @@ export interface OmpSessionStartOptions {
    * 所以切换入口一律走「重启本会话」。
    */
   mcpAllowed?: string[]
+  remoteHostId?: string
+  remoteWorkspace?: string
+  remoteForce?: boolean
 }
 
 interface PendingRequest {
   resolve: (payload: Record<string, unknown>) => void
   reject: (error: Error) => void
   timer: ReturnType<typeof setTimeout>
+  type: string
 }
 
 const DEFAULT_TIMEOUT_MS = 180_000
@@ -449,6 +457,8 @@ export class OmpSession {
    * （`ctx-opt-` / `evo-` / `sched-` …）时必然漏判，而漏判的表现是静默双发。
    */
   readonly mirrored: boolean
+  /** 会话来源；omp 为缺省，Hermes 由适配器覆盖。 */
+  readonly backend: 'omp' | 'hermes' = 'omp'
 
   /**
    * 本会话当前对话模式（会话级覆盖）：由创建方按全局默认（settings.chatMode）赋初值，
@@ -493,6 +503,21 @@ export class OmpSession {
    * 服务器全标成「设置页已排除」。与 chatMode 同一理由。
    */
   private readonly cwdState = ref('')
+  private readonly remoteHostState = ref('')
+  private readonly remoteWorkspaceState = ref('')
+
+  get remoteHostId(): string {
+    return this.remoteHostState.value
+  }
+
+  get remoteWorkspace(): string {
+    return this.remoteWorkspaceState.value
+  }
+
+  protected setRemoteIdentity(hostId: string, workspace: string): void {
+    this.remoteHostState.value = hostId
+    this.remoteWorkspaceState.value = workspace
+  }
 
   get cwd(): string {
     return this.cwdState.value
@@ -518,7 +543,7 @@ export class OmpSession {
    * 回合结束回调（agent_end 之后）：自动重试引擎据此判定「刚结束的回合是否失败」。
    * 参数是该回合是否以 error 收尾（status.lastRunFailed）。
    */
-  onTurnEnd?: (failed: boolean) => void
+  onTurnEnd?: (failed: boolean, terminal?: boolean) => void
 
   /** 用户接管回调（发消息 / 打断 / 插话）：自动重试引擎据此撤销等待中的重试 */
   onUserInput?: () => void
@@ -537,12 +562,13 @@ export class OmpSession {
    * 新回合开始（agent_start）时复位——否则空闲时按下的 abort 会一直挂着，
    * 把下一轮真实的失败也误判成「用户不要」。
    */
-  private userAborted = false
+  protected userAborted = false
+  private recoveryState: SessionRecovery | null = null
 
   private seq = 0
   private pending = new Map<string, PendingRequest>()
   private unlisteners: Array<() => void> = []
-  private started = false
+  protected started = false
   private disposed = false
 
   /** 协议 ready 状态用 ref 持有：宿主 computed 能追踪，不把生命周期字段塞进 transcript。 */
@@ -609,7 +635,7 @@ export class OmpSession {
     if (this.disposed || this.state.status.exited) throw new Error('会话已退出')
   }
 
-  private markReady(): void {
+  protected markReady(): void {
     if (this.readySettled) return
     this.readySettled = true
     this.readyState.value = true
@@ -620,7 +646,7 @@ export class OmpSession {
     this.resolveReady()
   }
 
-  private failReady(reason: string): void {
+  protected failReady(reason: string): void {
     if (this.readyTimer !== null) {
       clearTimeout(this.readyTimer)
       this.readyTimer = null
@@ -650,6 +676,8 @@ export class OmpSession {
       return
     }
     this.cwd = options.cwd
+    this.remoteHostState.value = options.remoteHostId || ''
+    this.remoteWorkspaceState.value = options.remoteWorkspace || ''
 
     this.readyTimer = setTimeout(() => this.failReady('会话引擎迟迟未就绪（进程仍在运行，可再等待或重开会话）'), READY_TIMEOUT_MS)
     try {
@@ -662,6 +690,8 @@ export class OmpSession {
         cliFlags: options.cliFlags?.length ? options.cliFlags : undefined,
         extraDirs: options.extraDirs?.length ? options.extraDirs : undefined,
         excludedTools: options.excludedTools?.length ? options.excludedTools : undefined,
+        // undefined 与 [] 语义不同：[] 是「一个工具都不要」，不能折成 undefined。
+        allowedTools: options.allowedTools,
         appendSystemPrompt: options.appendSystemPrompt?.trim() || undefined,
         proxy: options.proxy || undefined,
         guardPaths: options.guardPaths?.trim() || undefined,
@@ -670,6 +700,9 @@ export class OmpSession {
         expertAgents: options.expertAgents?.length ? options.expertAgents : undefined,
         // 空数组是有效值（全禁），不能折成 undefined：undefined = 不做白名单控制
         mcpAllowed: options.mcpAllowed,
+        remoteHostId: options.remoteHostId,
+        remoteWorkspace: options.remoteWorkspace,
+        remoteForce: options.remoteForce,
       })
     } catch (error) {
       this.failReady(error instanceof Error ? error.message : String(error))
@@ -853,15 +886,46 @@ export class OmpSession {
     }
   }
 
-  /** 主动结束：释放 runtime，并通知 Rust 停止子进程。 */
+  /** 宿主设置的自动恢复器；只在本机 omp 会话启用。 */
+  get recovery(): SessionRecovery | null {
+    return this.recoveryState
+  }
+
+  setRecovery(recovery: SessionRecovery): void {
+    this.recoveryState = recovery
+  }
+
+  /** 回合开始或收到有效帧时通知自动恢复器。 */
+  protected notifyRecovery(type: string): void {
+    this.recoveryState?.frame(type)
+  }
+
   dispose(): void {
     if (this.disposed) return
     this.releaseRuntime('会话已关闭')
     void stopAgent(this.tabId).catch(() => undefined)
   }
 
+  /**
+   * 等待会话真正停掉（停止命令返回即止）。
+   *
+   * `dispose()` 只是发起停止、不等它完成：重开远端会话时旧会话的远端租约往往
+   * 还没释放，新会话取锁会撞上「另一台 ompDesktop 正在使用」——持有者其实就是
+   * 刚关掉的自己。需要「停干净再开」的路径（如自动重开）必须 await 这个。
+   */
+  async stopAndWait(): Promise<void> {
+    if (!this.disposed) {
+      this.releaseRuntime('会话已关闭')
+    }
+    try {
+      await stopAgent(this.tabId)
+    } catch {
+      // 停止失败不阻断调用方：进程可能已经自己退出了
+    }
+  }
+
   /** 只释放运行时资源，保留 transcript / stderr 等供退出后的界面回看。 */
-  private releaseRuntime(reason: string): void {
+  protected releaseRuntime(reason: string): void {
     if (this.disposed) return
     this.disposed = true
     // 先作废所有快照代数：dispose 之后即使 RPC promise 正常 resolve，也不能再写 reactive state。
@@ -877,9 +941,13 @@ export class OmpSession {
     if (this.state.status.sessionId && this.state.todos.length > 0) {
       stashSessionTodos(this.state.status.sessionId, this.state.todos)
     }
+    this.recoveryState?.dispose()
+    this.recoveryState = null
     this.state.status.exited = true
     this.state.status.streaming = false
     this.state.status.awaitingResponse = false
+    this.state.status.recoveryPhase = 'idle'
+    this.state.status.recoveryAttempt = 0
     this.failReady(reason)
     this.readyState.value = false
     if (this.statsTimer !== null) clearTimeout(this.statsTimer)
@@ -901,8 +969,9 @@ export class OmpSession {
 
   /** 清算全部未决请求（进程退出/会话关闭）：立即 reject，不等各自超时 */
   private failAllPending(reason: string): void {
-    for (const [, request] of this.pending) {
+    for (const [id, request] of this.pending) {
       clearTimeout(request.timer)
+      logError('session', 'RPC 请求失败', { tabId: this.tabId, requestType: request.type, requestId: id, code: 'runtime_released', message: reason })
       request.reject(new Error(reason))
     }
     this.pending.clear()
@@ -917,10 +986,10 @@ export class OmpSession {
    * 会连带吞掉本帧剩余的收尾逻辑（用量补拉、状态刷新、重试判定），
    * 更糟的是它还会冒泡到 dispatch 层，让其它会话这一帧也收不到。
    */
-  private safeCallback<T>(tag: string, fn: ((arg: T) => void) | undefined, arg: T): void {
+  private safeCallback<T extends unknown[]>(tag: string, fn: ((...args: T) => void) | undefined, ...args: T): void {
     if (!fn) return
     try {
-      fn(arg)
+      fn(...args)
     } catch (error) {
       logWarn('session', `回调 ${tag} 抛错`, { message: String(error) })
     }
@@ -935,9 +1004,47 @@ export class OmpSession {
     }
   }
 
-  private onFrame(frame: RawFrame): void {
+  /** 事件重放时同一错误只记一条；只按事件/调用/回合身份去重，不用错误摘要。 */
+  private readonly loggedFrameErrors = new Set<string>()
+  private loggedFrameErrorSequence = 0
+
+  private logFrameError(frame: RawFrame): void {
+    const isToolError = frame.type === 'tool_execution_end' && (
+      frame.success === false || frame.isError === true || frame.status === 'error'
+    )
+    const isPromptError = frame.type === 'prompt_result' && frame.status === 'error'
+    if (!isToolError && !isPromptError && frame.type !== 'extension_error') return
+    const error = frame.error
+    const errorRecord = typeof error === 'object' && error !== null && !Array.isArray(error)
+      ? error as Record<string, unknown>
+      : null
+    const toolCallId = str(frame, 'toolCallId', 'tool_call_id')
+    const summary = str(frame, 'errorMessage', 'error', 'message', 'content')
+      || (errorRecord ? str(errorRecord, 'message') : '')
+      || (typeof error === 'string' ? error : '')
+      || '命令执行失败'
+    const sessionId = str(frame, 'sessionId') || this.state.status.sessionId
+    const identity = toolCallId || str(frame, 'eventId', 'id', 'turnId', 'promptId', 'requestId')
+      || `unidentified-${++this.loggedFrameErrorSequence}`
+    const key = `${frame.type}:${sessionId}:${identity}`
+    if (this.loggedFrameErrors.has(key)) return
+    if (this.loggedFrameErrors.size >= 512) this.loggedFrameErrors.clear()
+    this.loggedFrameErrors.add(key)
+    logError('session', '会话事件错误', {
+      tabId: this.tabId,
+      sessionId,
+      toolCallId: toolCallId || undefined,
+      toolName: str(frame, 'toolName', 'name') || undefined,
+      requestType: frame.type,
+      code: str(frame, 'code', 'httpStatus') || (errorRecord ? str(errorRecord, 'code', 'httpStatus') : '') || frame.type,
+      message: summary.slice(0, 400),
+    })
+  }
+
+  protected onFrame(frame: RawFrame): void {
     // listener 注销与 Tauri 退出事件之间可能还有一帧在途；释放后不再归并任何帧。
     if (this.disposed) return
+    this.logFrameError(frame)
     if (frame.type === 'ready') {
       this.markReady()
       return
@@ -956,6 +1063,7 @@ export class OmpSession {
       logWarn('session', '归并帧失败', { type: frame.type, message: String(error) })
       return
     }
+    this.notifyRecovery(String(frame.type))
     // 以下补拉/自动应答全是为「本端是会话所有者」准备的：镜像会话（手机/浏览器
     // 端经命令代理起的会话）跳过这些会下发 RPC 的动作，由发起端做，两端各挂一份
     // 就是双发——回合结束各补拉一次 get_state、越界各压一次 compact、ask 各答一次。
@@ -965,7 +1073,8 @@ export class OmpSession {
     if (!mirrored) this.safeVoid('autoAnswerAsk', () => this.autoAnswerAsk(frame))
     // 从空闲进入的新回合（排队消息 / 定时触发等未经 prompt() 的问题）同样按新问题处理
     if (frame.type === 'agent_start' && !wasStreaming) {
-      // 新回合开始：清掉「用户已打断」标记（回合收尾不该自动重试；用户主动打断不算失败）
+      this.recoveryState?.beginTurn()
+      // 新回合开始：清掉「用户已打断」标记（回合收尾不该触发自动重试；用户主动打断不算失败）
       this.userAborted = false
       // todo_reminder 的 episode 由 attempt=1 识别；omp 的 continuation 也可能发
       // agent_start，不能在这里把同一 episode 的提醒状态重置。
@@ -983,8 +1092,9 @@ export class OmpSession {
     // 回合收尾：把「本轮是否失败」交给自动重试引擎（用户主动打断不算失败）
     if (frame.type === 'agent_end') {
       const failed = this.state.status.lastRunFailed && !this.userAborted
+      const terminal = typeof frame.isTerminal === 'boolean' ? frame.isTerminal : true
       this.userAborted = false
-      this.safeCallback('onTurnEnd', this.onTurnEnd, failed)
+      this.safeVoid('onTurnEnd', () => this.onTurnEnd?.(failed, terminal))
     }
     // 计划任务（todoPhases）只在 get_state 里，没有推送帧：
     // todo 工具收尾、turn_end（每个 turn 一把工具跑完）、回合首尾都补拉，
@@ -1046,7 +1156,7 @@ export class OmpSession {
     }
   }
 
-  private resolvePending(id: string, frame: RawFrame): void {
+  protected resolvePending(id: string, frame: RawFrame): void {
     const request = this.pending.get(id)
     if (!request) return
     this.pending.delete(id)
@@ -1055,15 +1165,17 @@ export class OmpSession {
     if (outcome.ok) {
       request.resolve(outcome.payload)
     } else {
+      const code = typeof frame.code === 'string' ? frame.code : 'request_failed'
       const error = new Error(typeof frame.error === 'string' ? frame.error : '命令执行失败')
       // omp 的错误帧带 machine-readable code（如 get_messages_page 忙态的 session_busy），
       // 只透传文本会把可重试判定逼成字符串匹配；code 挂上，调用方按语义处理
       if (typeof frame.code === 'string') (error as Error & { code?: string }).code = frame.code
+      logError('session', 'RPC 响应失败', { tabId: this.tabId, requestType: request.type, requestId: id, code, message: error.message })
       request.reject(error)
     }
   }
 
-  private async send(type: string, payload: Record<string, unknown> = {}, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<Record<string, unknown>> {
+  protected async send(type: string, payload: Record<string, unknown> = {}, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<Record<string, unknown>> {
     // omp 进程启动与 RPC ready 是两件事：ready 之前不把命令写进 stdin。
     await this.waitUntilReady()
     if (this.disposed || this.state.status.exited) throw new Error('会话已退出')
@@ -1074,9 +1186,10 @@ export class OmpSession {
     const promise = new Promise<Record<string, unknown>>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id)
+        logError('session', 'RPC 请求超时', { tabId: this.tabId, requestType: type, requestId: id, code: 'timeout' })
         reject(new Error(`命令 ${type} 超时`))
       }, timeoutMs)
-      this.pending.set(id, { resolve, reject, timer })
+      this.pending.set(id, { resolve, reject, timer, type })
     })
     try {
       await sendAgentInput(this.tabId, JSON.stringify({ id, type, ...payload }))
@@ -1087,6 +1200,7 @@ export class OmpSession {
         clearTimeout(request.timer)
         this.pending.delete(id)
       }
+      logError('session', 'RPC stdin 写入失败', { tabId: this.tabId, requestType: type, requestId: id, code: 'stdin_failed', message: error instanceof Error ? error.message : String(error) })
       throw error
     }
     return promise
@@ -1103,6 +1217,7 @@ export class OmpSession {
     // 用户意图先记录；真正写入 RPC 前仍要等 omp ready 与宿主初始加载结束。
     this.onUserInput?.()
     await this.waitForInputReady()
+    if (!this.state.status.streaming) this.recoveryState?.beginTurn()
     // 记录原文：本地斜杠命令的输出帧不带命令名，用它标注输出块来源。
     // silent 的内部命令（`/mcp reload` 等）连输出一起静默，见 state.silentCommand。
     this.state.lastPrompt = message
@@ -1131,6 +1246,7 @@ export class OmpSession {
     // 用户已用新消息顶掉这一轮：被打断回合的收尾不该触发自动重试
     this.onUserInput?.()
     await this.waitForInputReady()
+    this.recoveryState?.beginTurn()
     this.userAborted = true
     this.state.lastPrompt = message
     this.state.status.awaitingResponse = true
@@ -1150,6 +1266,7 @@ export class OmpSession {
   async steer(message: string, images?: OmpImageContent[]): Promise<void> {
     this.onUserInput?.()
     await this.waitForInputReady()
+    if (!this.state.status.streaming) this.recoveryState?.beginTurn()
     this.state.lastPrompt = message
     await this.send('steer', { message, ...(images?.length ? { images } : {}) })
   }
@@ -1158,8 +1275,9 @@ export class OmpSession {
   async followUp(message: string, images?: OmpImageContent[]): Promise<void> {
     this.onUserInput?.()
     await this.waitForInputReady()
+    if (!this.state.status.streaming) this.recoveryState?.beginTurn()
     this.state.lastPrompt = message
-    // 追问同样要等 omp 起新回合：空窗期也给出「思考中」占位
+    // 追问同样要等 omp 起新回合：空窗期也要给出「思考中」占位
     this.state.status.awaitingResponse = true
     try {
       await this.send('follow_up', { message, ...(images?.length ? { images } : {}) })
@@ -1181,6 +1299,7 @@ export class OmpSession {
    */
   async abort(): Promise<void> {
     await this.waitForInputReady()
+    this.recoveryState?.cancel()
     this.userAborted = true
     await Promise.all([
       this.send('abort'),
@@ -1209,12 +1328,13 @@ export class OmpSession {
    * 返回的文本是队列 chip 原文（omp 已做过斜杠命令/模板展开前的原文匹配，见 RPC 文档
    * `remove_queued_message` 一节），可直接回填进本地队列重发。
    */
-  async abortAndRestoreQueue(): Promise<{ steering: string[]; followUp: string[] } | null> {
+  async abortAndRestoreQueue(timeoutMs = DEFAULT_TIMEOUT_MS, preserveRecovery = false): Promise<{ steering: string[]; followUp: string[] } | null> {
     await this.waitForInputReady()
+    if (!preserveRecovery) this.recoveryState?.cancel()
     this.userAborted = true
     try {
       const [payload] = await Promise.all([
-        this.send('abort_and_restore_queue'),
+        this.send('abort_and_restore_queue', {}, timeoutMs),
         // 老版本 omp 没有 abort_bash；失败只记日志，另一条已生效
         this.send('abort_bash').catch((error: unknown) => {
           logWarn('session', 'abort_bash 未生效', { detail: error instanceof Error ? error.message : String(error) })
@@ -1231,7 +1351,7 @@ export class OmpSession {
         detail: error instanceof Error ? error.message : String(error),
       })
       await Promise.all([
-        this.send('abort'),
+        this.send('abort', {}, timeoutMs),
         this.send('abort_bash').catch((bashError: unknown) => {
           logWarn('session', 'abort_bash 未生效', { detail: bashError instanceof Error ? bashError.message : String(bashError) })
         }),
@@ -1263,6 +1383,8 @@ export class OmpSession {
    */
   async retryTurn(): Promise<boolean> {
     await this.waitForInputReady()
+    this.recoveryState?.cancel()
+    if (!this.state.status.streaming) this.recoveryState?.beginTurn()
     // 重试同样是「发出后等回应」：空窗期也要有「思考中」占位
     this.state.status.awaitingResponse = true
     let payload: Record<string, unknown>
@@ -1415,6 +1537,13 @@ export class OmpSession {
     await this.send('compact')
   }
 
+  /** omp 19.4.1+：清空上下文但保留会话身份、标题、模型与转录文件；返回移除的消息数 */
+  async clearContext(): Promise<number> {
+    await this.waitForInputReady()
+    const payload = await this.send('clear_context')
+    return typeof payload.droppedCount === 'number' && Number.isFinite(payload.droppedCount) ? payload.droppedCount : 0
+  }
+
   async renameSession(name: string): Promise<void> {
     await this.send('set_session_name', { name })
   }
@@ -1516,7 +1645,7 @@ export class OmpSession {
    * historyGen：分支切换（reloadTranscript）会作废在途的分页循环——树面板允许在
    * 非流式但初始分页未完时分支，两路并发写 messages 会把新旧路径混在一条流里。
    */
-  private historyGen = 0
+  protected historyGen = 0
 
   /**
    * 历史加载状态，供提示条展示。
@@ -1950,13 +2079,19 @@ export class OmpSession {
 
   /**
    * 删除一份已存凭据（omp RPC logout）。
-   * 返回 remainingSource：非空表示该 provider 仍有其它凭据生效（例如删了 OAuth 但
-   * 环境变量里的 API key 还在），调用方据此提示用户「并未完全登出」。
+   * remainingSource 非空表示仍有其它凭据生效；signOutError（19.4.1+）表示本地已删除，
+   * 但供应商未能确认远端撤销，调用方必须区分提示，不能谎报完全登出。
    * 凭据已不存在时 omp 侧返回失败（幂等性由调用方处理：重拉清单即可）。
    */
-  async logoutProvider(providerId: string, credentialId: number): Promise<string> {
+  async logoutProvider(
+    providerId: string,
+    credentialId: number,
+  ): Promise<{ remainingSource: string; signOutError: string }> {
     const payload = await this.send('logout', { providerId, credentialId })
-    return typeof payload.remainingSource === 'string' ? payload.remainingSource : ''
+    return {
+      remainingSource: typeof payload.remainingSource === 'string' ? payload.remainingSource : '',
+      signOutError: typeof payload.signOutError === 'string' ? payload.signOutError : '',
+    }
   }
 
   /* ---------- 子智能体控制 ---------- */

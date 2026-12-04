@@ -243,14 +243,14 @@ function closeRow(row: LiveRow): void {
   }
 }
 
-/* 窄视口（手机 / 远程端）：与顶栏其它按钮一样抬到 36px 触控目标。
+/* 窄视口（手机 / 远程端）：与顶栏其它按钮一样抬到 44px 触控目标。
    有计数时按内容撑宽（min-width 会把三枚胶囊压成一串数字），并收掉圆点——
    390px 顶排已接近满载，圆点是纯装饰，数字才是信息。 */
 @media (max-width: 820px) {
   .live-sessions-trigger {
     justify-content: center;
-    min-width: 36px;
-    height: 36px;
+    min-width: 44px;
+    height: 44px;
   }
 
   .live-sessions-trigger.has-counts {

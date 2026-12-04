@@ -2,7 +2,7 @@
 //!
 //! 与 `models.yml` 的分工：这里管的是 omp settings 层——模型角色（modelRoles）、
 //! 界面（theme / symbolPreset）、行为（memory.backend / tools.approvalMode / startup.*）、
-//! Web 搜索（providers.webSearchOrder / webSearchExclude）等；models.yml 管自定义模型与供应商定义。
+//! Web 搜索（web_search.enabled）等；models.yml 管自定义模型与供应商定义。
 //!
 //! 写回策略与其余能力页一致：读整份 YAML → 只改桌面端表单覆盖的键 → 全量写回；
 //! 表单未涉及的键（hooks / tui / statusLine / 各工具开关等）原样保留。
@@ -61,8 +61,8 @@ pub struct OmpConfigSnapshot {
     pub marketplace_auto_update: String,
     pub startup_quiet: Option<bool>,
     pub startup_show_splash: Option<bool>,
-    pub web_search_order: Vec<String>,
-    pub web_search_exclude: Vec<String>,
+    /// `web_search.enabled`：None = 未显式设置（omp 默认 true）。
+    pub web_search_enabled: Option<bool>,
     /// `enabledModels` 白名单（空 = 未设置，全部模型可用）。
     /// 会话侧（RPC get_available_models / set_model）按它过滤；空列表写回时删除该键。
     pub enabled_models: Vec<String>,
@@ -108,8 +108,8 @@ pub struct OmpConfigPatch {
     pub marketplace_auto_update: Option<String>,
     pub startup_quiet: Option<bool>,
     pub startup_show_splash: Option<bool>,
-    pub web_search_order: Option<Vec<String>>,
-    pub web_search_exclude: Option<Vec<String>>,
+    /// `web_search.enabled`：None = 不修改。
+    pub web_search_enabled: Option<bool>,
     pub enabled_models: Option<Vec<String>>,
     /// `task.maxConcurrency`：外层 None = 不修改；内层 None = 删除该键
     /// （回退桌面端默认 5，omp 引擎原生默认 32）。
@@ -498,8 +498,7 @@ fn snapshot(cwd: Option<&str>) -> Result<OmpConfigSnapshot, String> {
         marketplace_auto_update: string_at(&root, &["marketplace", "autoUpdate"]),
         startup_quiet: bool_at(&root, &["startup", "quiet"]),
         startup_show_splash: bool_at(&root, &["startup", "showSplash"]),
-        web_search_order: string_list_at(&root, &["providers", "webSearchOrder"]),
-        web_search_exclude: string_list_at(&root, &["providers", "webSearchExclude"]),
+        web_search_enabled: bool_at(&root, &["web_search", "enabled"]),
         enabled_models: string_list_at(&root, &["enabledModels"]),
         task_max_concurrency: number_at(&root, &["task", "maxConcurrency"]),
         task_per_call_model: string_at(&root, &["task", "perCallModel"]),
@@ -573,11 +572,8 @@ fn save_omp_config_impl(patch: OmpConfigPatch, cwd: Option<String>) -> Result<Om
             Some(Value::Bool(value)),
         )?;
     }
-    if let Some(list) = patch.web_search_order.as_ref() {
-        set_string_list(&mut root, &["providers", "webSearchOrder"], list)?;
-    }
-    if let Some(list) = patch.web_search_exclude.as_ref() {
-        set_string_list(&mut root, &["providers", "webSearchExclude"], list)?;
+    if let Some(value) = patch.web_search_enabled {
+        set_at(&mut root, &["web_search", "enabled"], Some(Value::Bool(value)))?;
     }
     if let Some(list) = patch.enabled_models.as_ref() {
         set_string_list(&mut root, &["enabledModels"], list)?;
@@ -1011,15 +1007,15 @@ mod tests {
             "exa".to_string(),
             String::new(),
         ];
-        set_string_list(&mut root, &["providers", "webSearchOrder"], &items).unwrap();
+        set_string_list(&mut root, &["statusLine", "leftSegments"], &items).unwrap();
         assert_eq!(
-            string_list_at(&root, &["providers", "webSearchOrder"]),
+            string_list_at(&root, &["statusLine", "leftSegments"]),
             vec!["perplexity", "exa"]
         );
 
-        set_string_list(&mut root, &["providers", "webSearchOrder"], &[]).unwrap();
-        assert!(string_list_at(&root, &["providers", "webSearchOrder"]).is_empty());
-        assert!(!render(&root).contains("providers"), "空列表应连带清理父映射");
+        set_string_list(&mut root, &["statusLine", "leftSegments"], &[]).unwrap();
+        assert!(string_list_at(&root, &["statusLine", "leftSegments"]).is_empty());
+        assert!(!render(&root).contains("statusLine"), "空列表应连带清理父映射");
     }
 
     #[test]
@@ -1168,15 +1164,28 @@ mod tests {
     #[test]
     fn entry_patch_writes_nested_dotted_keys() {
         let mut root = parse("theme:\n  dark: titanium\n");
-        let path: Vec<&str> = "providers.webSearchOrder".split('.').collect();
+        let path: Vec<&str> = "statusLine.leftSegments".split('.').collect();
         set_at(
             &mut root,
             &path,
-            parse_entry_value(&patch("providers.webSearchOrder", "array", Some("[\"exa\"]"))).unwrap(),
+            parse_entry_value(&patch("statusLine.leftSegments", "array", Some("[\"model\"]"))).unwrap(),
         )
         .unwrap();
-        assert_eq!(string_list_at(&root, &["providers", "webSearchOrder"]), vec!["exa"]);
+        assert_eq!(string_list_at(&root, &["statusLine", "leftSegments"]), vec!["model"]);
         assert_eq!(string_at(&root, &["theme", "dark"]), "titanium");
+    }
+
+    #[test]
+    fn web_search_enabled_patch_uses_current_key() {
+        let patch: OmpConfigPatch = serde_json::from_str(r#"{"webSearchEnabled":false}"#).unwrap();
+        assert_eq!(patch.web_search_enabled, Some(false));
+
+        let mut root = parse("{}\n");
+        if let Some(value) = patch.web_search_enabled {
+            set_at(&mut root, &["web_search", "enabled"], Some(Value::Bool(value))).unwrap();
+        }
+        assert_eq!(bool_at(&root, &["web_search", "enabled"]), Some(false));
+        assert!(render(&root).contains("web_search:"));
     }
 
     #[test]

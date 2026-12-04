@@ -3,7 +3,7 @@
  * OMP 配置：把 `~/.omp/agent/config.yml` 的常用设置做成可视化表单，保存即写回 omp 原生配置。
  *
  * 覆盖：模型角色（modelRoles）/ 角色写入位置 / 主题与图标预设 / 记忆后端 / 工具审批 /
- * 启动项 / Web 搜索 Provider 顺序与排除项；表单未覆盖的键原样保留。
+ * 启动项 / Web 搜索开关；表单未覆盖的键原样保留。
  * 底部提供整份 YAML 编辑器兜底其余设置（hooks、tui、工具开关等）。
  *
  * omp 在启动时读取配置，保存后新会话生效。
@@ -36,7 +36,6 @@ import {
   OMP_ROLE_STORAGE_LABEL_KEYS,
   OMP_SYMBOL_LABEL_KEYS,
   OMP_SYMBOL_PRESETS,
-  OMP_WEB_SEARCH_PROVIDERS,
   type OmpModelRole,
 } from '@/config/ompSettings'
 import { OMP_EFFORT_ORDER } from '@/services/omp/thinking-levels'
@@ -84,8 +83,9 @@ const approvalMode = ref('')
 const marketplaceAutoUpdate = ref('')
 const startupQuiet = ref(false)
 const startupShowSplash = ref(false)
-const webSearchOrder = ref<string[]>([])
-const webSearchExclude = ref<string[]>([])
+/** `web_search.enabled`；快照 null = 未显式设置，展示 omp 默认 true，未改动时不提交 */
+const webSearchEnabled = ref(true)
+const webSearchEnabledDirty = ref(false)
 /**
  * 单会话内子智能体并发上限（omp `task.maxConcurrency`）。
  * null = 未设置 → 保存时删键 → 桌面端会话回退默认 5（omp 引擎原生默认 32）。
@@ -153,8 +153,8 @@ function apply(snapshot: OmpConfigSnapshot) {
   marketplaceAutoUpdate.value = snapshot.marketplaceAutoUpdate
   startupQuiet.value = snapshot.startupQuiet ?? false
   startupShowSplash.value = snapshot.startupShowSplash ?? false
-  webSearchOrder.value = [...snapshot.webSearchOrder]
-  webSearchExclude.value = [...snapshot.webSearchExclude]
+  webSearchEnabled.value = snapshot.webSearchEnabled ?? true
+  webSearchEnabledDirty.value = false
   taskMaxConcurrency.value = snapshot.taskMaxConcurrency ?? null
   taskPerCallModel.value = snapshot.taskPerCallModel ?? ''
   taskMaxEffort.value = snapshot.taskMaxEffort ?? ''
@@ -244,8 +244,7 @@ async function save() {
       marketplaceAutoUpdate: marketplaceAutoUpdate.value,
       startupQuiet: startupQuiet.value,
       startupShowSplash: startupShowSplash.value,
-      webSearchOrder: webSearchOrder.value,
-      webSearchExclude: webSearchExclude.value,
+      webSearchEnabled: webSearchEnabledDirty.value ? webSearchEnabled.value : undefined,
       // 空输入 = 删键（桌面端会话回退默认 5）；非空则夹到 1..64 再提交
       taskMaxConcurrency:
         taskMaxConcurrency.value === null
@@ -567,22 +566,15 @@ function runConfigList() {
     <section class="config-block">
       <h3 class="block-title">{{ t('omp.configWebSearch') }}</h3>
       <div class="field-row">
-        <span class="field-label">{{ t('omp.configWebSearchOrder') }}</span>
+        <span class="field-label">{{ t('omp.configWebSearchEnabled') }}</span>
         <div class="field-control">
-          <el-select v-model="webSearchOrder" class="wide-control" multiple filterable allow-create clearable>
-            <el-option v-for="item in OMP_WEB_SEARCH_PROVIDERS" :key="item" :label="item" :value="item" />
-          </el-select>
+          <el-switch
+            :model-value="webSearchEnabled"
+            @update:model-value="(value: boolean) => { webSearchEnabled = value; webSearchEnabledDirty = true }"
+          />
+          <span class="field-hint">{{ t('omp.configWebSearchEnabledHint') }}</span>
         </div>
       </div>
-      <div class="field-row">
-        <span class="field-label">{{ t('omp.configWebSearchExclude') }}</span>
-        <div class="field-control">
-          <el-select v-model="webSearchExclude" class="wide-control" multiple filterable allow-create clearable>
-            <el-option v-for="item in OMP_WEB_SEARCH_PROVIDERS" :key="item" :label="item" :value="item" />
-          </el-select>
-        </div>
-      </div>
-      <p class="block-hint">{{ t('omp.configWebSearchHint') }}</p>
     </section>
 
     <section class="config-block">

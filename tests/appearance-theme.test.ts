@@ -382,7 +382,7 @@ describe('落位', () => {
   const settings = readFileSync(resolve(ROOT, 'src/views/settings/index.vue'), 'utf8')
 
   it('面板挂在外观分区，且只挂一次', () => {
-    const appearanceAt = settings.indexOf("<template v-if=\"activeKey == 'appearance'\">")
+    const appearanceAt = settings.indexOf("<template v-if=\"activeKey === 'appearance'\">")
     const panelAt = settings.indexOf('<AppearanceThemePanel />')
     expect(appearanceAt).toBeGreaterThan(-1)
     expect(panelAt).toBeGreaterThan(appearanceAt)

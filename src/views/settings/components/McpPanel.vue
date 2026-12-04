@@ -6,7 +6,7 @@
  */
 import { computed, ref } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, confirmDialog, toast } from '@/components/MyUI'
+import { MyButton, MyDialog, confirmDialog, toast } from '@/components/MyUI'
 import type { McpServerEntry } from '@/api/omp/types'
 import { deleteMcpServer, listCapabilities, probeMcpServer, saveMcpServer, setMcpEnabled } from '@/api/omp/commands'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
@@ -293,9 +293,9 @@ async function probe(entry: McpServerEntry) {
 
     <div v-else class="cap-list" v-loading="loading">
       <div v-for="entry in filtered" :key="entry.source + entry.name" class="cap-row" :class="{ disabled: !entry.enabled }">
-        <span class="mcp-dot" :class="{ ok: probeOf(entry).ok === true, fail: probeOf(entry).ok === false }" :title="probeOf(entry).detail || t('omp.mcpNotProbed')" />
         <div class="cap-row-main">
           <div class="cap-row-title">
+            <span class="mcp-dot" :class="{ ok: probeOf(entry).ok === true, fail: probeOf(entry).ok === false }" :title="probeOf(entry).detail || t('omp.mcpNotProbed')" />
             <span class="cap-name">{{ entry.name }}</span>
             <el-tag size="small" effect="plain" :type="entry.source === 'project' ? 'warning' : 'success'">{{ sourceLabel(entry) }}</el-tag>
             <span v-if="entry.envKeys.length" class="cap-meta">{{ t('omp.mcpEnvCount', { n: entry.envKeys.length }) }}</span>
@@ -324,21 +324,23 @@ async function probe(entry: McpServerEntry) {
         </div>
         <div class="cap-row-actions">
           <el-switch :model-value="entry.enabled" size="small" @change="(value: string | number | boolean) => toggle(entry, Boolean(value))" />
-          <!-- 停用的服务器 omp 根本不启动它，探活只会报一条误导性的失败：按钮停用并说明原因 -->
-          <MyButton
-            variant="secondary"
-            size="small"
-            :loading="probeOf(entry).probing"
-            :disabled="!entry.enabled"
-            :title="entry.enabled ? '' : t('omp.mcpProbeDisabled')"
-            @click="probe(entry)"
-          >{{ t('omp.mcpProbe') }}</MyButton>
-          <el-button size="small" text type="danger" @click="remove(entry)">{{ t('omp.remove') }}</el-button>
+          <span class="cap-action-buttons">
+            <!-- 停用的服务器 omp 根本不启动它，探活只会报一条误导性的失败：按钮停用并说明原因 -->
+            <MyButton
+              variant="secondary"
+              size="small"
+              :loading="probeOf(entry).probing"
+              :disabled="!entry.enabled"
+              :title="entry.enabled ? '' : t('omp.mcpProbeDisabled')"
+              @click="probe(entry)"
+            >{{ t('omp.mcpProbe') }}</MyButton>
+            <el-button size="small" text type="danger" @click="remove(entry)">{{ t('omp.remove') }}</el-button>
+          </span>
         </div>
       </div>
     </div>
 
-    <el-dialog v-model="dialogVisible" :title="t('omp.mcpNew')" width="560px" append-to-body>
+    <MyDialog v-model="dialogVisible" :title="t('omp.mcpNew')" width="560px" appendToBody dismissable>
       <el-form label-width="92px">
         <el-form-item :label="t('omp.mcpName')" required>
           <el-input v-model="draft.name" :placeholder="t('omp.mcpNamePlaceholder')" />
@@ -376,10 +378,10 @@ async function probe(entry: McpServerEntry) {
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="dialogVisible = false">{{ t('common.cancel') }}</el-button>
-        <el-button type="primary" @click="confirmSave">{{ t('common.confirm') }}</el-button>
+        <MyButton @click="dialogVisible = false">{{ t('common.cancel') }}</MyButton>
+        <MyButton variant="primary" @click="confirmSave">{{ t('common.confirm') }}</MyButton>
       </template>
-    </el-dialog>
+    </MyDialog>
   </div>
 </template>
 
@@ -449,20 +451,22 @@ async function probe(entry: McpServerEntry) {
 }
 
 .cap-list {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
   gap: $space-2;
   min-height: 60px;
+  align-items: stretch;
 }
 
 .cap-row {
   display: flex;
-  align-items: center;
-  gap: $space-3;
+  flex-direction: column;
+  gap: $space-2;
   padding: $space-3;
   border: 1px solid var(--border-subtle);
   border-radius: $radius-md;
   background: var(--bg-surface);
+  min-width: 0;
 
   &.disabled {
     opacity: 0.6;
@@ -527,7 +531,8 @@ async function probe(entry: McpServerEntry) {
 .mcp-default-row {
   display: flex;
   align-items: center;
-  gap: $space-2;
+  flex-wrap: wrap;
+  gap: $space-1 $space-2;
   margin: $space-1 0 0;
   font-size: var(--font-size-metadata);
   color: var(--text-tertiary);
@@ -535,6 +540,8 @@ async function probe(entry: McpServerEntry) {
 }
 
 .mcp-default-label {
+  flex-shrink: 0;
+  white-space: nowrap;
   color: var(--text-secondary);
 }
 
@@ -546,6 +553,7 @@ async function probe(entry: McpServerEntry) {
 }
 
 .mcp-default-hint {
+  flex-basis: 100%;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -571,9 +579,16 @@ async function probe(entry: McpServerEntry) {
 }
 
 .cap-row-actions {
-  flex-shrink: 0;
   display: flex;
   align-items: center;
-  gap: $space-2;
+  gap: $space-1;
+  margin-top: auto;
+}
+
+.cap-action-buttons {
+  display: flex;
+  align-items: center;
+  gap: $space-1;
+  margin-left: auto;
 }
 </style>

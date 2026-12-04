@@ -8,11 +8,11 @@ import { FILE_PREVIEW_OPEN_EVENT } from '@/services/omp/file-tree'
 import MessageMarkdown from '@/views/workbench/components/MessageMarkdown.vue'
 
 const openExternalUrlMock = vi.hoisted(() => vi.fn().mockResolvedValue(undefined))
-const openInAppMock = vi.hoisted(() => vi.fn().mockResolvedValue(undefined))
+const openFileMock = vi.hoisted(() => vi.fn().mockResolvedValue(undefined))
 
 vi.mock('@/api/omp/commands', () => ({
   openExternalUrl: openExternalUrlMock,
-  openInApp: openInAppMock,
+  openFile: openFileMock,
 }))
 
 setupMyUII18n(i18n)
@@ -249,42 +249,64 @@ describe('linkify 尾部裁剪：URL 后紧跟的 markdown/CJK 不吞进链接',
 })
 
 describe('消息组件点击委托', () => {
-  function mountMessage(text: string) {
+  function mountMessage(text: string, remoteSession = false) {
     return mount(MessageMarkdown, {
-      props: { text, debounceMs: 0 },
+      props: { text, debounceMs: 0, remoteSession },
       global: { plugins: [i18n, ElementPlus] },
     })
   }
 
   // 路径链接改用 Ctrl/Cmd + 左键（用户 2026-10-27 要求）：正文里路径密度远高于
   // 普通链接，单击即开会把选字、滚动误触变成弹窗。
-  it('Ctrl + 左键点击路径链接 → openInApp(explorer) 打开/定位', async () => {
+  it('Ctrl + 左键点击路径链接 → openFile 用系统默认程序打开文件本身', async () => {
     const wrapper = mountMessage('打开 F:\\proj\\ompDesktop 看看')
     await flushPromises()
-    openInAppMock.mockClear()
+    openFileMock.mockClear()
 
     await wrapper.find('a[data-open-path]').trigger('click', { ctrlKey: true })
-    expect(openInAppMock).toHaveBeenCalledWith('explorer', 'F:\\proj\\ompDesktop')
+    expect(openFileMock).toHaveBeenCalledWith('F:\\proj\\ompDesktop')
+  })
+
+  it('远程会话 Ctrl + 点击路径不得调用本机 openFile', async () => {
+    const wrapper = mountMessage('打开 /srv/app/src/main.ts 看看', true)
+    await flushPromises()
+    openFileMock.mockClear()
+
+    await wrapper.find('a[data-open-path]').trigger('click', { ctrlKey: true })
+    expect(openFileMock).not.toHaveBeenCalled()
+  })
+
+  it('图片与网页文件路径同样走 openFile（由默认关联程序决定打开方式）', async () => {
+    const wrapper = mountMessage('截图在 F:\\proj\\shot.PNG 里，页面在 `F:\\proj\\docs\\index.html`')
+    await flushPromises()
+    openFileMock.mockClear()
+
+    const anchors = wrapper.findAll('a[data-open-path]')
+    expect(anchors).toHaveLength(2)
+    await anchors[0].trigger('click', { ctrlKey: true })
+    await anchors[1].trigger('click', { ctrlKey: true })
+    expect(openFileMock).toHaveBeenNthCalledWith(1, 'F:\\proj\\shot.PNG')
+    expect(openFileMock).toHaveBeenNthCalledWith(2, 'F:\\proj\\docs\\index.html')
   })
 
   it('普通左键点击路径链接不打开（也不拦截默认行为）', async () => {
     const wrapper = mountMessage('打开 F:\\proj\\ompDesktop 看看')
     await flushPromises()
-    openInAppMock.mockClear()
+    openFileMock.mockClear()
 
     const anchor = wrapper.find('a[data-open-path]')
     const event = new MouseEvent('click', { bubbles: true, cancelable: true })
     anchor.element.dispatchEvent(event)
     await flushPromises()
 
-    expect(openInAppMock).not.toHaveBeenCalled()
+    expect(openFileMock).not.toHaveBeenCalled()
     expect(event.defaultPrevented).toBe(false)
   })
 
   it('双击路径链接派发副窗口预览事件（Ctrl+点击的行为不变）', async () => {
     const wrapper = mountMessage('打开 F:\\proj\\ompDesktop\\src\\main.ts 看看')
     await flushPromises()
-    openInAppMock.mockClear()
+    openFileMock.mockClear()
 
     const seen: { path?: string; line?: number; endLine?: number }[] = []
     const onPreview = (event: Event) => seen.push((event as CustomEvent).detail)
@@ -293,7 +315,7 @@ describe('消息组件点击委托', () => {
     window.removeEventListener(FILE_PREVIEW_OPEN_EVENT, onPreview)
 
     expect(seen).toEqual([{ path: 'F:\\proj\\ompDesktop\\src\\main.ts', line: 0, endLine: 0 }])
-    expect(openInAppMock).not.toHaveBeenCalled()
+    expect(openFileMock).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 

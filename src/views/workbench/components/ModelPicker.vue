@@ -32,7 +32,7 @@ import { providerIdOrder } from '@/views/settings/components/models-order'
 import { normalizeModelSelector, useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { useLocale } from '@/composables/useLocale'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   /** 可用模型清单（omp get_available_models 上报） */
   models: OmpModelInfo[]
   /** 当前选择器（`provider/id`，空 = 未定） */
@@ -41,6 +41,8 @@ const props = defineProps<{
   label?: string
   /** 模型元数据就绪前禁用（避免点开空列表） */
   disabled?: boolean
+  /** 远端会话只能看服务器目录，不能进入本机模型管理 */
+  canManage?: boolean
   /**
    * 清单正在加载（首次拉取尚未返回）。
    * 空列表 + loading 显示「正在加载模型…」而不是「没有匹配的模型」：
@@ -61,7 +63,7 @@ const props = defineProps<{
    * 不传时整体字母序（旧行为）。
    */
   modelOrder?: Record<string, string[]>
-}>()
+}>(), { canManage: true })
 
 const emit = defineEmits<{
   'update:modelValue': [value: string]
@@ -477,6 +479,7 @@ function manage(): void {
       class="picker-trigger"
       :disabled="disabled"
       :title="displayLabel || modelValue"
+      :aria-label="displayLabel || t('omp.modelPlaceholder')"
       @keydown="onTriggerKeydown"
     >
       <MyIcon name="Cpu" class="picker-trigger-icon" />
@@ -595,7 +598,7 @@ function manage(): void {
         </div>
 
         <!-- 管理入口：供应商 / 模型增删改一律去设置页（单一管理界面） -->
-        <button type="button" class="picker-manage" @click="manage">
+        <button v-if="props.canManage !== false" type="button" class="picker-manage" @click="manage">
           <MyIcon name="Setting" />
           {{ t('omp.modelManage') }}
         </button>

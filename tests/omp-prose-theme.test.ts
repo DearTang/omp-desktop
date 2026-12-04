@@ -35,13 +35,13 @@ import {
 import { renderMarkdown } from '@/services/omp/markdown'
 
 const openExternalUrlMock = vi.hoisted(() => vi.fn().mockResolvedValue(undefined))
-const openInAppMock = vi.hoisted(() => vi.fn().mockResolvedValue(undefined))
+const openFileMock = vi.hoisted(() => vi.fn().mockResolvedValue(undefined))
 
 // 必须 mock：MessageMarkdown 的点击委托 import 了这两个命令，真实实现走
 // Tauri bridge，在 node 测试环境里抛错会打断渲染链（同 omp-markdown-path-link.test.ts）。
 vi.mock('@/api/omp/commands', () => ({
   openExternalUrl: openExternalUrlMock,
-  openInApp: openInAppMock,
+  openFile: openFileMock,
 }))
 
 setupMyUII18n(i18n)

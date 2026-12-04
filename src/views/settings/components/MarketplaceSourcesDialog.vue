@@ -5,7 +5,7 @@
  * 数据与命令都由父面板提供，本组件只做展示与动作转发。
  */
 import { useLocale } from '@/composables/useLocale'
-import { MyButton } from '@/components/MyUI'
+import { MyButton, MyDialog } from '@/components/MyUI'
 import type { PluginMarketplaceSource } from '@/api/omp/types'
 
 defineOptions({ name: 'MarketplaceSourcesDialog' })
@@ -34,11 +34,12 @@ function copyText(text: string): void {
 </script>
 
 <template>
-  <el-dialog
+  <MyDialog
     :model-value="modelValue"
     :title="t('omp.pluginMarketManageTitle')"
     width="680px"
-    append-to-body
+    appendToBody
+    dismissable
     @update:model-value="emit('update:modelValue', $event)"
   >
     <div class="ms-head">
@@ -55,10 +56,26 @@ function copyText(text: string): void {
             <span class="ms-type">{{ source.sourceType }}</span>
             <span v-if="disabledNames.includes(source.name)" class="ms-off">{{ t('omp.pluginMarketDisabled') }}</span>
           </div>
-          <p class="ms-uri mono" :title="source.sourceUri" @click="copyText(source.sourceUri)">
+          <p
+            class="ms-uri mono"
+            :title="source.sourceUri"
+            role="button"
+            tabindex="0"
+            @click="copyText(source.sourceUri)"
+            @keydown.enter="copyText(source.sourceUri)"
+            @keydown.space.prevent="copyText(source.sourceUri)"
+          >
             {{ source.sourceUri }}
           </p>
-          <p class="ms-path mono" :title="source.catalogPath" @click="copyText(source.catalogPath)">
+          <p
+            class="ms-path mono"
+            :title="source.catalogPath"
+            role="button"
+            tabindex="0"
+            @click="copyText(source.catalogPath)"
+            @keydown.enter="copyText(source.catalogPath)"
+            @keydown.space.prevent="copyText(source.catalogPath)"
+          >
             {{ source.catalogPath || t('omp.pluginMarketPathMissing') }}
           </p>
           <p class="ms-time">{{ t('omp.pluginMarketUpdatedAt', { time: source.updatedAt || '—' }) }}</p>
@@ -83,9 +100,9 @@ function copyText(text: string): void {
       <p v-if="sources.length === 0" class="ms-empty">{{ t('omp.pluginMarketManageEmpty') }}</p>
     </div>
     <template #footer>
-      <el-button @click="emit('update:modelValue', false)">{{ t('common.close') }}</el-button>
+      <MyButton @click="emit('update:modelValue', false)">{{ t('common.close') }}</MyButton>
     </template>
-  </el-dialog>
+  </MyDialog>
 </template>
 
 <style scoped lang="scss">
@@ -162,6 +179,14 @@ function copyText(text: string): void {
   text-overflow: ellipsis;
   white-space: nowrap;
   cursor: copy;
+}
+
+/* 点击复制：role=button 需要可见焦点环（WCAG 2.4.7） */
+.ms-uri:focus-visible,
+.ms-path:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: $radius-sm;
 }
 
 .ms-path {

@@ -104,17 +104,39 @@ fn attach_job(_child: &(dyn portable_pty::Child + Send + Sync)) -> Option<Sessio
     None
 }
 
-/// 终止一个终端会话：先整树终止（Job），再兜底杀 shell。
-///
-/// 两条路径都留着是因为 `job` 可能为 None（见 `attach_job`），而且 Job 终止
-/// 之后 shell 句柄仍需要显式处理——portable-pty 的 `WinChild` 不会自行回收。
-fn terminate_session(session: &PtySession) {
+/// 终止一个终端会话：先整树终止（Job），再兜底杀 shell，并等待整棵树退出。
+fn terminate_session(session: &PtySession) -> bool {
+    terminate_session_before(session, std::time::Instant::now() + Duration::from_secs(5))
+}
+
+fn terminate_session_before(session: &PtySession, deadline: std::time::Instant) -> bool {
     if let Some(job) = &session.job {
         if let Err(error) = job.terminate() {
             log::debug!("终止终端 Job 失败（进程可能已退出）：{error}");
         }
     }
     let _ = lock(&session.child).kill();
+    loop {
+        let exited = lock(&session.child).try_wait().map(|status| status.is_some()).unwrap_or(true);
+        let job_empty = match &session.job {
+            Some(job) => match job.active_processes() {
+                Ok(active) => active == 0,
+                Err(error) => {
+                    log::debug!("查询终端 Job 活动进程失败：{error}");
+                    true
+                }
+            },
+            None => true,
+        };
+        if exited && job_empty {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            log::warn!("等待终端整树退出超时，停止命令不再阻塞");
+            return false;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn default_shell() -> &'static str {
@@ -371,13 +393,18 @@ pub fn pty_resize(
 }
 
 #[tauri::command]
-pub fn pty_stop(registry: State<PtyRegistry>, tab_id: String) -> Result<(), String> {
+pub async fn pty_stop(app: AppHandle, tab_id: String) -> Result<(), String> {
     log::info!("终端主动停止 tab={tab_id}");
-    let session = lock(&registry.inner().0).remove(&tab_id);
-    if let Some(session) = session {
-        terminate_session(&session);
-    }
-    Ok(())
+    tauri::async_runtime::spawn_blocking(move || {
+        let registry = app.state::<PtyRegistry>();
+        let session = lock(&registry.inner().0).remove(&tab_id);
+        if let Some(session) = session {
+            terminate_session(&session);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| format!("终端停止任务异常：{error}"))?
 }
 
 /// 应用退出时清掉所有 PTY 会话（见 lib.rs 的 RunEvent::Exit）。
@@ -392,8 +419,15 @@ pub fn kill_all(app: &AppHandle) {
     if !drained.is_empty() {
         log::info!("退出清场：停止 {} 个终端会话", drained.len());
     }
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    for (_, session) in &drained {
+        let _ = lock(&session.child).kill();
+        if let Some(job) = &session.job {
+            let _ = job.terminate();
+        }
+    }
     for (_, session) in drained {
-        terminate_session(&session);
+        terminate_session_before(&session, deadline);
     }
 }
 
@@ -451,24 +485,12 @@ mod tests {
     /// `terminate_session` 必须把 Job 清空：残留的作业进程意味着关标签后
     /// 后台任务还在跑。
     #[test]
-    fn terminate_session_empties_the_job() {
+    fn terminate_session_reports_job_empty() {
         let session = spawn_session("ping -n 30 127.0.0.1 >NUL");
-        terminate_session(&session);
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let alive = session
-                .job
-                .as_ref()
-                .and_then(|job| job.active_processes().ok())
-                .unwrap_or(0);
-            if alive == 0 {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "Job 终止后仍有 {alive} 个终端进程存活"
-            );
-            thread::sleep(Duration::from_millis(50));
-        }
+        assert!(terminate_session(&session));
+        assert_eq!(
+            session.job.as_ref().and_then(|job| job.active_processes().ok()),
+            Some(0)
+        );
     }
 }

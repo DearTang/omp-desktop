@@ -31,7 +31,7 @@ describe('engineering gate contract', () => {
     expect(pkg.scripts['version:check']).toBe('node scripts/version-sync.mjs --check')
     expect(pkg.scripts['version:sync']).toBe('node scripts/version-sync.mjs --sync')
     expect(pkg.scripts.check).toBe(
-      'pnpm version:check && pnpm build && pnpm test:typecheck && pnpm test && pnpm test:rust && pnpm check:bundle',
+      'pnpm version:check && pnpm build && pnpm build:mobile && pnpm test:typecheck && pnpm test && pnpm test:rust && pnpm check:bundle',
     )
     expect(pkg.scripts.check).toContain('pnpm test:typecheck')
     expect(pkg.scripts.check).toContain('pnpm test:rust')
@@ -43,7 +43,7 @@ describe('engineering gate contract', () => {
 
     expect(scripts['test:frontend']).toBe('vitest run')
     expect(scripts['test:scripts']).toBe(
-      'node --test scripts/version-sync.test.mjs scripts/publish-gitee-release.test.mjs',
+      'node --test scripts/version-sync.test.mjs scripts/publish-gitee-release.test.mjs scripts/build-web.test.mjs',
     )
     expect(scripts.test).toBe('pnpm test:frontend && pnpm test:scripts')
     expect(scripts['test:typecheck']).toBe('vue-tsc -b --force')
@@ -68,7 +68,9 @@ describe('engineering gate contract', () => {
     // types 里的 pinia-plugin-persistedstate 提供 persist 选项的模块增强
     expect(testConfig.include).toEqual([
       'tests/**/*.test.ts',
+      'tests/browser/**/*.spec.ts',
       'vitest.config.ts',
+      'playwright.config.ts',
       'src/**/*.d.ts',
     ])
   })

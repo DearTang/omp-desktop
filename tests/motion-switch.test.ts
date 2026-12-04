@@ -296,7 +296,7 @@ describe('动效只挂在「真的在跑」的状态上', () => {
     // 真正拒绝仍由 omp 回答，走失败回滚 + toast，所以 tooltip 不自己下断言
     expect(bar).toContain('const fastSupported = computed(')
     expect(bar).toMatch(/supportsFastMode\(currentModel\.value/)
-    expect(bar).toContain('v-if="fastSupported"')
+    expect(bar).toMatch(/v-if="[^"]*fastSupported"/)
     // 设置里的功能门默认关闭：不提供极速开关（能力判定是并集的第二道门）
     expect(bar).toContain('if (!session || !settings.fastModeFeatureEnabled) return false')
     expect(read('src/stores/modules/omp-settings.ts')).toContain('fastModeFeatureEnabled: false')
@@ -524,7 +524,7 @@ describe('运行态可读性', () => {
     // 判据收敛到 hasLiveWork：同一份逻辑写三处必然走偏——上一轮就因为
     // 「hasPendingAsyncWork 当主信号、子智能体当旁证」而漏判了只有子智能体在跑的情况。
     expect(bar).toContain('const turnRunning = computed(() => hasLiveWork(props.session))')
-    expect(bar).toContain('v-if="liveTurn"')
+    expect(bar).toMatch(/v-if="[^"]*liveTurn"/)
     // 位置随参考图放在左侧工具簇（restore-btn 之后），不是工具条正中
     const at = bar.indexOf('class="turn-running"')
     expect(at).toBeGreaterThan(bar.indexOf('class="tool-btn restore-btn"'))

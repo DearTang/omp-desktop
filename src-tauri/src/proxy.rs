@@ -23,7 +23,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 /// 单次连接读取的请求头上限：代理请求头不该超过这个量，超过即判为异常请求
@@ -407,6 +407,224 @@ fn spawn_bridge(settings: ProxySettings) {
     let _ = start_bridge(&settings);
 }
 
+/* ---------- 对外：任意 TCP 出站（远程控制 relay 等） ---------- */
+
+/// 已打通的出站字节流：具体类型随代理协议不同（裸 TCP / 到代理本体的 TLS），统一装箱。
+///
+/// 存在的理由：`tokio-tungstenite` 自己建 TCP，看不到应用代理配置；远程控制那条
+/// relay WebSocket 因此不能直接用 `connect_async*`，得先由这里把隧道铺好。
+pub trait TunnelStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> TunnelStream for T {}
+
+/// 按当前代理配置连到 `host:port`。
+///
+/// - 未启用 / 目标是回环地址 → 直连（与 `http.rs` 的 NO_PROXY 口径一致：本地 relay、
+///   本地供应商永不被代理劫走）；
+/// - SOCKS5 → 直接握手，域名交给代理解析（`socks5` 与 `socks5h` 在本实现里等价）；
+/// - HTTP(S) → `CONNECT` 隧道，`https://` 先与代理本体建 TLS。
+pub async fn connect_tunnel(host: &str, port: u16) -> io::Result<Box<dyn TunnelStream>> {
+    let settings = current_settings();
+    if !settings.usable() || is_loopback_host(host) {
+        return Ok(Box::new(no_delay(TcpStream::connect((host, port)).await?)?));
+    }
+    if settings.is_socks() {
+        let endpoint = SocksEndpoint::from_settings(&settings)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "SOCKS5 代理地址无效"))?;
+        log::info!("出站连接经 SOCKS5 代理 {}:{}", endpoint.host, endpoint.port);
+        let stream = socks5_connect(&endpoint, host, port).await.map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "经 SOCKS5 代理 {}:{} 连接失败：{error}",
+                    endpoint.host, endpoint.port
+                ),
+            )
+        })?;
+        return Ok(Box::new(no_delay(stream)?));
+    }
+    log::info!(
+        "出站连接经 {} 代理 {}:{}",
+        settings.scheme,
+        settings.host,
+        settings.port
+    );
+    Ok(Box::new(
+        connect_via_http_proxy(&settings, host, port)
+            .await
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "经 {} 代理 {}:{} 连接失败：{error}",
+                        settings.scheme, settings.host, settings.port
+                    ),
+                )
+            })?,
+    ))
+}
+
+/// 回环目标不过代理：与 `http.rs` 的 NO_PROXY 名单同一口径，但按 IP 判断以免
+/// 漏掉 `127.0.0.2` 这类同段回环地址。
+fn is_loopback_host(host: &str) -> bool {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare.eq_ignore_ascii_case("localhost")
+        || bare
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+}
+
+/// 关掉 Nagle：WebSocket 帧小、交互频繁，等对端 ACK 的合并延迟会让心跳与
+/// 输入回显肉眼可感（与原 `connect_async_with_config(..., disable_nagle = true)`
+/// 同一效果，换成自建 TCP 后要自己做）。
+fn no_delay(stream: TcpStream) -> io::Result<TcpStream> {
+    stream.set_nodelay(true)?;
+    Ok(stream)
+}
+
+/// 经 HTTP(S) 代理开 `CONNECT` 隧道。
+///
+/// 只做 CONNECT，不转发普通 HTTP 请求：调用方（WebSocket 握手）只需要一条到目标的
+/// 裸字节管道，不需要代理帮忙改写请求。
+fn validate_tunnel_host(host: &str) -> io::Result<()> {
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '/' | '\\' | '@' | '#' | '?' | '[' | ']'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("隧道目标主机名无效：{host:?}"),
+        ));
+    }
+    Ok(())
+}
+
+async fn connect_via_http_proxy(
+    settings: &ProxySettings,
+    host: &str,
+    port: u16,
+) -> io::Result<Box<dyn TunnelStream>> {
+    validate_tunnel_host(host)?;
+    let tcp = no_delay(TcpStream::connect((settings.host.as_str(), settings.port)).await?)?;
+    let mut stream: Box<dyn TunnelStream> = if settings.scheme == "https" {
+        Box::new(tls_to_proxy(tcp, &settings.host).await?)
+    } else {
+        Box::new(tcp)
+    };
+
+    // IPv6 目标在 authority 里必须带方括号，否则 `::1:443` 会被拆成多个冒号段
+    let authority = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let mut head = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+    if !settings.username.is_empty() {
+        use base64::Engine as _;
+        let token = base64::engine::general_purpose::STANDARD
+            .encode(format!("{}:{}", settings.username, settings.password));
+        head.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).await?;
+
+    let (response, consumed) = read_head(&mut stream).await?;
+    let status = String::from_utf8_lossy(&response[..consumed])
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    // 只认 200：407 缺凭据、403 被策略拒、502 代理连不上目标，都该原样报给用户
+    if status.split_whitespace().nth(1) != Some("200") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("代理拒绝 CONNECT {authority}：{status}"),
+        ));
+    }
+    let buffered = response[consumed..].to_vec();
+    if buffered.is_empty() {
+        Ok(stream)
+    } else {
+        // CONNECT 响应与目标首字节可能同段到达；头后的字节必须留给 WebSocket 层。
+        Ok(Box::new(PrefixedStream::new(stream, buffered)))
+    }
+}
+
+/// 把握手预读的字节重新接到隧道前端，之后仍从底层流继续读取。
+struct PrefixedStream<S> {
+    inner: S,
+    buffered: Vec<u8>,
+    offset: usize,
+}
+
+impl<S> PrefixedStream<S> {
+    fn new(inner: S, buffered: Vec<u8>) -> Self {
+        Self { inner, buffered, offset: 0 }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.offset < self.buffered.len() {
+            let count = buf.remaining().min(self.buffered.len() - self.offset);
+            buf.put_slice(&self.buffered[self.offset..self.offset + count]);
+            self.offset += count;
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// 与 `https://` 代理本体建立 TLS（不是与目标站——目标站的 TLS 由 WebSocket 层再包一层）。
+///
+/// 根证书用 webpki 内置集合，与 tungstenite 的默认连接器同一口径。
+/// 局限：企业自签 CA 的 HTTPS 代理会校验失败，需要时再补 native roots。
+async fn tls_to_proxy(
+    stream: TcpStream,
+    host: &str,
+) -> io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = rustls::pki_types::ServerName::try_from(host.to_string())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "HTTPS 代理主机名无效"))?;
+    tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
+        .connect(name, stream)
+        .await
+        .map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::Other,
+                format!("与 HTTPS 代理建立 TLS 失败：{error}"),
+            )
+        })
+}
+
 /* ---------- SOCKS5 客户端 ---------- */
 
 #[derive(Clone, Debug)]
@@ -609,7 +827,7 @@ async fn serve_client(mut client: TcpStream, upstream: SocksEndpoint) -> io::Res
 }
 
 /// 读到请求头结束（`\r\n\r\n`）。返回（含头的完整字节, 头结束的下标）。
-async fn read_head(client: &mut TcpStream) -> io::Result<(Vec<u8>, usize)> {
+async fn read_head<S: AsyncRead + Unpin>(client: &mut S) -> io::Result<(Vec<u8>, usize)> {
     let mut buffer: Vec<u8> = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     loop {
@@ -1489,5 +1707,117 @@ mod tests {
         assert!(stream.is_ok(), "带凭据的握手应成功：{:?}", stream.err());
         let creds = creds_rx.await.unwrap();
         assert_eq!(creds, ("alice".to_string(), "s3cret".to_string()));
+    }
+
+    /// 假 HTTP 代理：读 CONNECT 头 → 回给定状态行 → 之后字节原样回显。
+    async fn fake_http_proxy(
+        status: &'static str,
+    ) -> (std::net::SocketAddr, tokio::sync::oneshot::Receiver<String>) {
+        let listener = TokioListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (head, _) = read_head(&mut stream).await.unwrap();
+            let _ = tx.send(String::from_utf8_lossy(&head).to_string());
+            stream
+                .write_all(format!("HTTP/1.1 {status}\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut buffer = [0u8; 64];
+            let read = stream.read(&mut buffer).await.unwrap();
+            stream.write_all(&buffer[..read]).await.unwrap();
+        });
+        (addr, rx)
+    }
+
+    /// 远程控制的 relay 连接经 HTTP 代理：CONNECT 要带目标 authority，
+    /// 配了账号时要带 Proxy-Authorization，隧道打通后字节双向可过。
+    #[tokio::test]
+    async fn http_proxy_tunnel_sends_connect_and_carries_bytes() {
+        let listener = TokioListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (head, _) = read_head(&mut stream).await.unwrap();
+            tx.send(String::from_utf8_lossy(&head).to_string()).await.unwrap();
+            // 故意把 CONNECT 响应与目标首字节放在同一次写入，复现预读丢失。
+            stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\nserver-first").await.unwrap();
+            let mut buffer = [0u8; 4];
+            stream.read_exact(&mut buffer).await.unwrap();
+            stream.write_all(&buffer).await.unwrap();
+        });
+        let settings = ProxySettings {
+            enabled: true,
+            scheme: "http".into(),
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            username: "alice".into(),
+            password: "s3cret".into(),
+        };
+        let mut stream = connect_via_http_proxy(&settings, "relay.example.com", 443)
+            .await
+            .expect("CONNECT 应成功");
+
+        let head = rx.recv().await.unwrap();
+        assert!(
+            head.starts_with("CONNECT relay.example.com:443 HTTP/1.1\r\n"),
+            "{head}"
+        );
+        assert!(head.contains("Host: relay.example.com:443\r\n"), "{head}");
+        assert!(
+            head.contains("Proxy-Authorization: Basic YWxpY2U6czNjcmV0\r\n"),
+            "{head}"
+        );
+
+        let mut greeting = [0u8; 12];
+        stream.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(&greeting, b"server-first");
+        stream.write_all(b"ping").await.unwrap();
+        let mut echo = [0u8; 4];
+        stream.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"ping");
+    }
+
+    /// authority 会原样进入 CONNECT 请求头：控制字符与路径分隔符必须提前拒绝
+    #[test]
+    fn tunnel_host_rejects_header_injection_and_authority_noise() {
+        for host in ["", "relay.example.com\r\nX-Injected: 1", "relay example.com", "a/b", "a@b", "[::1]"] {
+            assert!(validate_tunnel_host(host).is_err(), "{host:?} 应被拒绝");
+        }
+        for host in ["relay.example.com", "127.0.0.1", "::1", "xn--bcher-kva.example"] {
+            assert!(validate_tunnel_host(host).is_ok(), "{host:?} 应放行");
+        }
+    }
+
+    /// 非 200 必须报错并带上状态行：407 不能让调用方当成隧道已通
+    #[tokio::test]
+    async fn http_proxy_tunnel_surfaces_rejection() {
+        let (addr, _head_rx) = fake_http_proxy("407 Proxy Authentication Required").await;
+        let settings = ProxySettings {
+            enabled: true,
+            scheme: "http".into(),
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            ..Default::default()
+        };
+        let error = match connect_via_http_proxy(&settings, "relay.example.com", 443).await {
+            Ok(_) => panic!("407 不该当成功"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("407"), "{error}");
+    }
+
+    /// 回环目标永不过代理；名字相近的公网域名要照常走代理
+    #[test]
+    fn loopback_hosts_bypass_proxy_but_lookalikes_do_not() {
+        for host in ["localhost", "LOCALHOST", "127.0.0.1", "127.0.0.2", "::1", "[::1]"] {
+            assert!(is_loopback_host(host), "应判为回环：{host}");
+        }
+        for host in ["relay.example.com", "127.0.0.1.evil.com", "localhost.evil", "10.0.0.1"] {
+            assert!(!is_loopback_host(host), "不该判为回环：{host}");
+        }
     }
 }

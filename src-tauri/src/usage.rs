@@ -3,7 +3,9 @@
 //! 数据源：`~/.omp/agent/sessions/<bucket>/<时间戳>_<id>.jsonl`，每行一个事件。
 //! - 会话头（`{"type":"session",...,"cwd":"..."}`）给出会话 id 与项目目录；
 //! - 统计只取 `message.role == "assistant"` 且带 `usage` 的行，`provider` / `model`
-//!   直接取 omp 写入的字段，因此模型与供应商维度无需桌面端维护映射表。
+//!   直接取 omp 写入的字段，因此模型与供应商维度无需桌面端维护映射表；
+//! - 子智能体转录写在**父会话同名目录**里（`<bucket>/<stem>/<Agent>.jsonl`），
+//!   同样计入日期 / 模型 / 项目用量，但只计 token、不计对话条数，也不单独成为一条会话。
 //!
 //! 时区：omp 写的是 UTC 毫秒时间戳（`message.timestamp`，缺省回退 `timestamp` 的
 //! ISO 串）。这里统一换算成**本地日历日**——旧实现按 UTC 日期分桶，东八区凌晨
@@ -182,6 +184,29 @@ fn agent_sessions_dir() -> Option<PathBuf> {
     Some(home.join(".omp").join("agent").join("sessions"))
 }
 
+/// 路径是否真在会话目录里。
+///
+/// `archive_subagent_usage` 由巡检线程调用，必须挡住「临时目录里的测试文件」：
+/// 测试删的是 `%TEMP%` 下的假会话，不设防就会把幽灵桶写进用户真账本
+/// （历史事故：账本里留着一批 `ompdesktop-usage-dup-*` 的测试路径）。
+fn under_agent_sessions(path: &Path) -> bool {
+    #[cfg(test)]
+    if let Some(root) = USAGE_ROOT_OVERRIDE.with(|root| root.borrow().clone()) {
+        return path.starts_with(root);
+    }
+    let Some(root) = agent_sessions_dir() else { return false };
+    if path.starts_with(&root) {
+        return true;
+    }
+    // 巡检的 root 可能是 canonicalize 过的（Windows 长路径带 `\\?\`）
+    root.canonicalize().map(|canonical| path.starts_with(canonical)).unwrap_or(false)
+}
+
+#[cfg(test)]
+thread_local! {
+    static USAGE_ROOT_OVERRIDE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 /* ---------- 时间换算 ---------- */
 
 /// 毫秒时间戳 → 本地日历日（YYYY-MM-DD）
@@ -234,6 +259,13 @@ fn cache() -> &'static Mutex<HashMap<PathBuf, SessionAgg>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, SessionAgg>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
+
+/// 账本（`usage-archive.json`）的读-改-写锁。
+///
+/// 账本是整份 JSON，写入路径有三处：扫描发现文件消失、文件恢复时撤账、
+/// 巡检删除子智能体转录前入账。后两者跑在独立线程（`start_subagent_prune_loop`），
+/// 与 30 秒一次的统计扫描并发时不加锁会互相用陈旧快照覆盖（丢账）。
+static ARCHIVE_LOCK: Mutex<()> = Mutex::new(());
 
 /* ---------- 已删除会话的用量账本 ---------- */
 
@@ -327,6 +359,7 @@ fn archive_missing_files(present: &[PathBuf], cache_guard: &mut HashMap<PathBuf,
     if missing.is_empty() {
         return;
     }
+    let _guard = lock(&ARCHIVE_LOCK);
     let mut archive = read_usage_archive();
     let mut archived = 0usize;
     for path in missing {
@@ -348,12 +381,40 @@ fn archive_missing_files(present: &[PathBuf], cache_guard: &mut HashMap<PathBuf,
 /// 账本里的文件又回来了（回收站恢复、或同路径重新生成）：撤掉对应条目，
 /// 否则同一条用量会被活文件与账本各计一次。
 fn unarchive_revived_files(present: &[PathBuf]) {
+    let _guard = lock(&ARCHIVE_LOCK);
     let mut archive = read_usage_archive();
     let before = archive.by_file.len();
     archive.by_file.retain(|path, _| !present.contains(&PathBuf::from(path)));
     if archive.by_file.len() != before {
         write_usage_archive(&archive);
     }
+}
+
+/// 子智能体转录被删除前，把它的用量搬进账本。
+///
+/// `scan` 只认盘上还存在的文件；巡检（`sessions::prune_subagent_sessions`）在
+/// 应用启动时就先跑一轮，可能早于首次统计扫描 —— 不先入账，这批 token 会永久消失
+/// （子代理转录闲置 24h 即删，且不参与任何别的累计）。
+///
+/// `nested` 与 `scan` 同口径：嵌套转录只计 token，不计对话条数。
+pub(crate) fn archive_subagent_usage(path: &Path, nested: bool) {
+    if !under_agent_sessions(path) {
+        return;
+    }
+    let mut agg = parse_session(path);
+    if agg.rows.is_empty() {
+        return;
+    }
+    if nested {
+        for row in &mut agg.rows {
+            row.bucket.messages = 0;
+        }
+    }
+    let _guard = lock(&ARCHIVE_LOCK);
+    let mut archive = read_usage_archive();
+    // 同一路径覆盖写：扫描侧若已把这份文件记为「消失」，内容相同，不会重复计。
+    archive.by_file.insert(path.to_string_lossy().to_string(), agg.rows);
+    write_usage_archive(&archive);
 }
 
 /// 把账本里的行并入结果，走与活文件**完全相同**的去重规则。
@@ -517,6 +578,52 @@ fn parse_session(path: &Path) -> SessionAgg {
     agg
 }
 
+/// 待扫描的会话文件：顶层是父会话，父会话同名目录里的是子智能体转录。
+struct ScanFile {
+    path: PathBuf,
+    nested: bool,
+}
+
+/// 收集会话文件（两层：`<bucket>/*.jsonl` 与 `<bucket>/<stem>/*.jsonl`）。
+///
+/// 排序必须是确定的：`read_dir` 不保证顺序，若按 inode / 哈希序走，哪个副本被当成
+/// 「首次」会漂移，同一条用量今天算这个项目、明天算那个项目。父文件
+/// `<stem>.jsonl` 的字典序在同名目录 `<stem>/...` 之前（`.` < `/`），
+/// 所以嵌套转录按父会话先于子文件的顺序参与去重。
+fn collect_files(root: &Path) -> Vec<ScanFile> {
+    let mut files: Vec<ScanFile> = Vec::new();
+    if !root.is_dir() {
+        return files;
+    }
+    let Ok(buckets) = fs::read_dir(root) else { return files };
+    for bucket in buckets.flatten() {
+        let bucket_path = bucket.path();
+        if !bucket_path.is_dir() {
+            continue;
+        }
+        let Ok(children) = fs::read_dir(&bucket_path) else { continue };
+        for child in children.flatten() {
+            let path = child.path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
+                files.push(ScanFile { path, nested: false });
+                continue;
+            }
+            if !path.is_dir() {
+                continue;
+            }
+            let Ok(kids) = fs::read_dir(&path) else { continue };
+            for kid in kids.flatten() {
+                let path = kid.path();
+                if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
+                    files.push(ScanFile { path, nested: true });
+                }
+            }
+        }
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files
+}
+
 /// 遍历会话目录，按「日期 × 模型 × 供应商 × 项目」合并出全局桶与会话清单。
 ///
 /// 副本去重：复制会话（桌面端 `copy_session`）与 fork / `--resume`（omp）都会把同一批
@@ -525,8 +632,9 @@ fn parse_session(path: &Path) -> SessionAgg {
 /// 这里按文件名序遍历（文件名前缀是创建时刻，字典序即时间序），同一 message id 只认
 /// **第一个**文件里的那行，后续副本里重复出现的行整行跳过。
 ///
-/// 顺序必须是确定的：`read_dir` 不保证顺序，若按 inode / 哈希序走，哪个副本被当成
-/// 「首次」会漂移，同一条用量今天算这个项目、明天算那个项目。
+/// 子智能体转录（`<bucket>/<stem>/<Agent>.jsonl`）同样参与去重并计入 token 桶，
+/// 但 `messages` 记 0（对话条数仍按父会话的 assistant 行算），也不单独产出会话条目；
+/// 其 token 累加到父会话条目的 `total` 上，这样「会话数」不会被每个子代理撑爆。
 ///
 /// 缓存仍然有效：`parse_session` 是单文件纯函数，去重在合并阶段按行做，所以
 /// `(mtime, size)` 未变的文件直接复用缓存的行列表即可。
@@ -534,35 +642,21 @@ fn parse_session(path: &Path) -> SessionAgg {
 /// 账本里并入的用量（来自已删除的会话）并进全局桶，并在受影响的桶上打
 /// `archived` 标记——前端据此标注「含已删除会话」，不再单独维护第二份数字。
 fn scan(root: &Path) -> (Vec<UsageBucket>, Vec<UsageSession>) {
-    let mut files: Vec<PathBuf> = Vec::new();
-    if root.is_dir() {
-        if let Ok(entries) = fs::read_dir(root) {
-            for bucket in entries.flatten() {
-                let bucket_path = bucket.path();
-                if !bucket_path.is_dir() {
-                    continue;
-                }
-                let Ok(children) = fs::read_dir(&bucket_path) else { continue };
-                for child in children.flatten() {
-                    let path = child.path();
-                    if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
-                        files.push(path);
-                    }
-                }
-            }
-        }
-    }
-    files.sort();
+    let files = collect_files(root);
+    let present: Vec<PathBuf> = files.iter().map(|file| file.path.clone()).collect();
 
     let mut merged: BTreeMap<(String, String, String, String), UsageBucket> = BTreeMap::new();
     let mut sessions: Vec<UsageSession> = Vec::new();
     // 已计入过的 assistant 消息 id（跨文件）。空 id 不去重：omp 若哪天不写 id，
     // 退化成旧行为（重复计数）也比漏计一整批真实用量安全。
     let mut seen_ids: HashSet<String> = HashSet::new();
+    // 子智能体转录 token 按父会话目录暂存，父文件处理完后再折进它的会话条目
+    let mut child_tokens: HashMap<PathBuf, u64> = HashMap::new();
+    let mut session_of_dir: HashMap<PathBuf, usize> = HashMap::new();
     let mut cache_guard = lock(cache());
     // 账本里活过来的文件先撤账：恢复的会话由正常路径计，不能与账本各计一次
-    unarchive_revived_files(&files);
-    for path in &files {
+    unarchive_revived_files(&present);
+    for ScanFile { path, nested } in &files {
         let stamp = file_stamp(path).unwrap_or((0, 0));
         let cached = cache_guard
             .get(path)
@@ -588,7 +682,12 @@ fn scan(root: &Path) -> (Vec<UsageBucket>, Vec<UsageSession>) {
                 started_at = Some(started_at.map_or(at, |current| current.min(at)));
                 ended_at = Some(ended_at.map_or(at, |current| current.max(at)));
             }
-            let bucket = &row.bucket;
+            let mut bucket = row.bucket;
+            // 子智能体转录只贡献 token：`messages` 是「对话条数」，子代理回合
+            // 会把次数撑到与用户实际提问无关的量级。
+            if *nested {
+                bucket.messages = 0;
+            }
             let key = (
                 bucket.date.clone(),
                 bucket.model.clone(),
@@ -602,9 +701,17 @@ fn scan(root: &Path) -> (Vec<UsageBucket>, Vec<UsageSession>) {
                 project: bucket.project.clone(),
                 ..Default::default()
             });
-            add_bucket(entry, bucket);
+            add_bucket(entry, &bucket);
             total = total.saturating_add(bucket.total);
-            messages += 1;
+            messages = messages.saturating_add(bucket.messages);
+        }
+        if *nested {
+            if total > 0 {
+                if let Some(dir) = path.parent() {
+                    *child_tokens.entry(dir.to_path_buf()).or_default() += total;
+                }
+            }
+            continue;
         }
         // 整份文件都是别人历史的副本：不产出会话条目（侧栏把它折叠成一条，
         // 统计也不该把它算成一场独立的对话）
@@ -623,9 +730,16 @@ fn scan(root: &Path) -> (Vec<UsageBucket>, Vec<UsageSession>) {
             total,
             messages,
         });
+        session_of_dir.insert(path.with_extension(""), sessions.len() - 1);
+    }
+    // 子智能体的 token 折进父会话（会话列表里只有父会话一条，总量含子代理）
+    for (dir, extra) in child_tokens {
+        if let Some(index) = session_of_dir.get(&dir) {
+            sessions[*index].total = sessions[*index].total.saturating_add(extra);
+        }
     }
     // 已消失的会话文件：把用量搬进账本后再清缓存（顺序不能反，反了就没有可入账的数据）
-    archive_missing_files(&files, &mut cache_guard);
+    archive_missing_files(&present, &mut cache_guard);
     // 账本（已删除会话留下的用量）按同一套去重规则并入全局桶，
     // 并给受影响的桶打上 `archived` 标记（前端据此标注「含已删除会话」）
     let archive = read_usage_archive();
@@ -995,6 +1109,93 @@ mod tests {
         assert_eq!(buckets.len(), 1);
         assert_eq!(buckets[0].total, 25);
         assert!(buckets[0].archived, "含账本那部分的桶要带归档标记");
+
+        restore_usage_archive_root();
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_file(&archive_path);
+    }
+
+    /// 子智能体转录（父会话同名目录里的 jsonl）计入 token 桶与父会话总量，
+    /// 但不新增会话条目、也不计入对话条数。
+    #[test]
+    fn 子智能体转录计入用量但不新增会话() {
+        let dir = std::env::temp_dir().join(format!("ompdesktop-usage-child-{}", std::process::id()));
+        // 与其它用例共用进程级解析缓存：串行跑，否则互相入账
+        let _serial = SERIAL.lock().expect("串行闸门");
+        let archive_path = isolate_usage_archive("child");
+        let bucket = dir.join("--demo--");
+        let _ = fs::create_dir_all(&bucket);
+        let parent = bucket.join("2026-09-17T02-00-00-000Z_src.jsonl");
+        fs::write(
+            &parent,
+            format!(
+                "{}\n{}\n",
+                r#"{"type":"session","version":3,"id":"src","timestamp":"2026-09-17T02:00:00.000Z","cwd":"F:\\proj"}"#,
+                r#"{"type":"message","id":"p1","timestamp":"2026-09-17T02:00:02.000Z","message":{"role":"assistant","model":"glm-5.1","provider":"zhipu","usage":{"input":10,"output":5,"totalTokens":15}}}"#,
+            ),
+        )
+        .expect("写父会话");
+        // 同名目录就是子智能体转录的落点（omp 19.x 布局）
+        let child_dir = bucket.join("2026-09-17T02-00-00-000Z_src");
+        fs::create_dir_all(&child_dir).expect("建子代理目录");
+        fs::write(
+            child_dir.join("Architecture.jsonl"),
+            format!(
+                "{}\n{}\n",
+                r#"{"type":"session","version":3,"id":"child","timestamp":"2026-09-17T02:00:05.000Z","cwd":"F:\\proj","parentSession":"C:\\sessions\\src.jsonl"}"#,
+                r#"{"type":"message","id":"c1","timestamp":"2026-09-17T02:00:09.000Z","message":{"role":"assistant","model":"glm-5.1","provider":"zhipu","usage":{"input":7,"output":3,"totalTokens":10}}}"#,
+            ),
+        )
+        .expect("写子智能体转录");
+        // 同一目录里的产物文件（没有 usage 行）不得影响结果
+        fs::write(child_dir.join("changes.jsonl"), "{}\n").expect("写变更日志");
+
+        let (buckets, sessions) = scan(&dir);
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0].total, 25, "父 15 + 子代理 10");
+        assert_eq!(buckets[0].messages, 1, "对话条数只数父会话");
+        assert_eq!(sessions.len(), 1, "子代理不产出独立会话");
+        assert_eq!(sessions[0].total, 25, "父会话总量要含子代理");
+        assert_eq!(sessions[0].messages, 1);
+
+        restore_usage_archive_root();
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_file(&archive_path);
+    }
+
+    /// 巡检删除子智能体转录前必须先入账：应用启动时巡检先于首次统计扫描，
+    /// 直接删掉的那批 token 会永久消失（子代理转录闲置 24h 即删）。
+    #[test]
+    fn 子智能体转录清理前先入账() {
+        let dir = std::env::temp_dir().join(format!("ompdesktop-usage-prune-{}", std::process::id()));
+        let _serial = SERIAL.lock().expect("串行闸门");
+        let archive_path = isolate_usage_archive("prune");
+        let bucket = dir.join("--demo--");
+        let child_dir = bucket.join("2026-09-17T02-00-00-000Z_src");
+        fs::create_dir_all(&child_dir).expect("建子代理目录");
+        let child = child_dir.join("Architecture.jsonl");
+        fs::write(
+            &child,
+            format!(
+                "{}\n{}\n",
+                r#"{"type":"session","version":3,"id":"child","timestamp":"2026-09-17T02:00:05.000Z","cwd":"F:\\proj"}"#,
+                r#"{"type":"message","id":"c1","timestamp":"2026-09-17T02:00:09.000Z","message":{"role":"assistant","model":"glm-5.1","provider":"zhipu","usage":{"input":7,"output":3,"totalTokens":10}}}"#,
+            ),
+        )
+        .expect("写子智能体转录");
+
+        // 巡检顺序：先入账，再删文件；此后才轮到统计扫描
+        USAGE_ROOT_OVERRIDE.with(|root| *root.borrow_mut() = Some(dir.clone()));
+        archive_subagent_usage(&child, true);
+        USAGE_ROOT_OVERRIDE.with(|root| *root.borrow_mut() = None);
+        fs::remove_file(&child).expect("删除子智能体转录");
+
+        let (buckets, sessions) = scan(&dir);
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0].total, 10);
+        assert_eq!(buckets[0].messages, 0, "子代理不算对话条数");
+        assert!(buckets[0].archived, "入账的桶要带归档标记");
+        assert!(sessions.is_empty(), "已删除的子代理不产出会话");
 
         restore_usage_archive_root();
         let _ = fs::remove_dir_all(&dir);

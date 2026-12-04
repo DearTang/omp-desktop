@@ -1,4 +1,6 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import * as logger from '@/services/logger'
+import * as commands from '@/api/omp/commands'
 
 import {
   applyCommands,
@@ -30,6 +32,31 @@ function frame(type: string, payload: Record<string, unknown> = {}): RawFrame {
   return { type, ...payload }
 }
 
+/** 暴露受保护入口，直接验证 RPC 宿主的错误日志，不启动引擎/监听器。 */
+class TestSession extends OmpSession {
+  feed(value: RawFrame): void {
+    this.onFrame(value)
+  }
+
+  request(type: string, payload: Record<string, unknown> = {}, timeoutMs?: number): Promise<Record<string, unknown>> {
+    return this.send(type, payload, timeoutMs)
+  }
+
+  ready(): void {
+    this.started = true
+    this.markReady()
+  }
+
+  rejectPending(id: string): void {
+    this.resolvePending(id, { type: 'response', id, ok: false, error: 'bad request', code: 'session_busy' })
+  }
+}
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.useRealTimers()
+})
+
 /** get_tree 原始节点构造器（omp SessionTreeNode：entry + children + label?） */
 function treeNode(
   id: string,
@@ -50,6 +77,93 @@ function treeNode(
     ...(extra.label ? { label: extra.label } : {}),
   }
 }
+
+describe('RPC 错误日志', () => {
+  it('事件错误带会话/工具身份，重放同一终态不重复记录', () => {
+    const logged = vi.spyOn(logger, 'logError').mockImplementation(() => undefined)
+    const session = new TestSession('tab-rpc-log')
+    session.state.status.sessionId = 'session-1'
+    const tool = frame('tool_execution_end', {
+      isError: true, toolCallId: 'call-1', toolName: 'bash', errorMessage: 'exit 1',
+    })
+    session.feed(tool)
+    session.feed(tool)
+    session.feed(frame('extension_error', { eventId: 'ext-1', error: { message: 'extension failed' } }))
+    session.feed(frame('prompt_result', { turnId: 'turn-1', status: 'error', error: { message: 'provider failed', code: 'rate_limit' } }))
+
+    expect(logged).toHaveBeenCalledTimes(3)
+    expect(logged).toHaveBeenNthCalledWith(1, 'session', '会话事件错误', {
+      tabId: 'tab-rpc-log', sessionId: 'session-1', toolCallId: 'call-1', toolName: 'bash',
+      requestType: 'tool_execution_end', code: 'tool_execution_end', message: 'exit 1',
+    })
+    expect(logged).toHaveBeenNthCalledWith(3, 'session', '会话事件错误', expect.objectContaining({
+      tabId: 'tab-rpc-log', sessionId: 'session-1', requestType: 'prompt_result',
+      code: 'rate_limit', message: 'provider failed',
+    }))
+  })
+
+  it('工具终态三种失败信号都记录，无身份错误不按摘要吞并', () => {
+    const logged = vi.spyOn(logger, 'logError').mockImplementation(() => undefined)
+    const session = new TestSession('tab-rpc-log')
+    for (const failure of [{ success: false }, { isError: true }, { status: 'error' }]) {
+      session.feed(frame('tool_execution_end', { toolCallId: `call-${JSON.stringify(failure)}`, ...failure }))
+    }
+    session.feed(frame('tool_execution_end', { success: false }))
+    session.feed(frame('extension_error', { error: 'same failure' }))
+    session.feed(frame('extension_error', { error: 'same failure' }))
+
+    const eventErrors = () => logged.mock.calls.filter(([, , extra]) => (
+      typeof extra === 'object' && extra !== null && 'requestType' in extra && extra.requestType !== 'tool_call'
+    ))
+    expect(eventErrors().filter(([, , extra]) => (
+      typeof extra === 'object' && extra !== null && 'message' in extra && extra.message === 'same failure'
+    ))).toHaveLength(2)
+    expect(eventErrors()).toHaveLength(6)
+  })
+
+  it('stdin 失败立即记录请求身份，并清理定时器', async () => {
+    vi.useFakeTimers()
+    const logged = vi.spyOn(logger, 'logError').mockImplementation(() => undefined)
+    vi.spyOn(commands, 'sendAgentInput').mockRejectedValueOnce(new Error('pipe closed'))
+    const session = new TestSession('tab-rpc-stdin')
+    session.ready()
+    const pending = session.request('get_state', {}, 1000)
+    await expect(pending).rejects.toThrow('pipe closed')
+    expect(logged).toHaveBeenCalledWith('session', 'RPC stdin 写入失败', {
+      tabId: 'tab-rpc-stdin', requestType: 'get_state', requestId: 'ui-0',
+      code: 'stdin_failed', message: 'pipe closed',
+    })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(logged).toHaveBeenCalledTimes(1)
+  })
+
+  it('响应失败与超时记录请求身份和错误码', async () => {
+    vi.useFakeTimers()
+    const logged = vi.spyOn(logger, 'logError').mockImplementation(() => undefined)
+    vi.spyOn(commands, 'sendAgentInput').mockResolvedValue(undefined)
+    const session = new TestSession('tab-rpc-timeout')
+    session.ready()
+
+    const rejected = session.request('get_messages_page', {}, 1000)
+    const rejectedAssertion = expect(rejected).rejects.toThrow('bad request')
+    await Promise.resolve()
+    session.rejectPending('ui-0')
+    await rejectedAssertion
+
+    const timedOut = session.request('get_state', {}, 1000)
+    const timedOutAssertion = expect(timedOut).rejects.toThrow('命令 get_state 超时')
+    await vi.advanceTimersByTimeAsync(1000)
+    await timedOutAssertion
+
+    expect(logged).toHaveBeenCalledWith('session', 'RPC 响应失败', {
+      tabId: 'tab-rpc-timeout', requestType: 'get_messages_page', requestId: 'ui-0',
+      code: 'session_busy', message: 'bad request',
+    })
+    expect(logged).toHaveBeenCalledWith('session', 'RPC 请求超时', {
+      tabId: 'tab-rpc-timeout', requestType: 'get_state', requestId: 'ui-1', code: 'timeout',
+    })
+  })
+})
 
 describe('omp transcript 归并', () => {
   it('文本增量在 message_end 收口并结束流式状态', () => {
@@ -1162,6 +1276,27 @@ describe('omp transcript 归并', () => {
     // 六类合计恒等于已用 token
     const sum = Object.values(breakdown).reduce((total, value) => total + value, 0)
     expect(sum).toBe(1000)
+  })
+
+  it('get_state.dumpTools 提取非 MCP 运行时工具，缺字段保留、空数组清空', () => {
+    const state = createTranscriptState()
+    applySnapshot(state, {
+      dumpTools: [
+        { name: 'browser', description: '浏览器' },
+        { name: 'mcp__srv_tool', description: 'MCP' },
+        { name: 'memory_edit', description: '记忆' },
+      ],
+    })
+    expect(state.status.runtimeTools).toEqual([
+      { name: 'browser', description: '浏览器' },
+      { name: 'memory_edit', description: '记忆' },
+    ])
+
+    applySnapshot(state, { model: 'glm-5.3' })
+    expect(state.status.runtimeTools).toHaveLength(2)
+
+    applySnapshot(state, { dumpTools: [] })
+    expect(state.status.runtimeTools).toEqual([])
   })
 
   it('普通 RPC 会话的 MCP 工具只在提示词设备路由里（dumpTools 没有）', () => {

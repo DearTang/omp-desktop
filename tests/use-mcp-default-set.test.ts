@@ -20,15 +20,20 @@ import {
   resetMcpDefaultSetCache,
 } from '@/composables/useMcpDefaultSet'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
+import { resolveSessionMcpAllowed } from '@/services/omp/session-mcp-overrides'
 
 const listCapabilities = vi.fn()
+const listOmpConfigEntries = vi.fn()
 vi.mock('@/api/omp/commands', () => ({
   listCapabilities: (...args: unknown[]) => listCapabilities(...args),
+  listOmpConfigEntries: (...args: unknown[]) => listOmpConfigEntries(...args),
 }))
 
 beforeEach(() => {
   setActivePinia(createPinia())
   listCapabilities.mockReset()
+  listOmpConfigEntries.mockReset()
+  listOmpConfigEntries.mockResolvedValue([])
   // 缓存是模块级的（启动路径与能力面板共用一份），测试间必须清空，
   // 否则上一个用例的 workspace 名单会漏到下一个用例里。
   resetMcpDefaultSetCache()
@@ -163,6 +168,76 @@ describe('MCP 默认加载集', () => {
     const scoped = useMcpDefaultSet(() => 'F:/work/proj')
     await scoped.load('F:/work/proj')
     expect(scoped.defaultSet.value).toEqual(['obsidian'])
+  })
+
+  it('browser.enabled=true 时不把 chrome-devtools 放进默认集', async () => {
+    listCapabilities.mockResolvedValue({
+      mcpServers: [
+        { name: 'obsidian', enabled: true },
+        { name: 'chrome-devtools', enabled: true },
+      ],
+    })
+    listOmpConfigEntries.mockResolvedValue([{ key: 'browser.enabled', kind: 'boolean', value: 'true', set: true }])
+    const { defaultSet, globallyEnabledFor, load } = useMcpDefaultSet()
+    await load()
+    expect(defaultSet.value).toEqual(['obsidian'])
+    expect(globallyEnabledFor()).toEqual(['obsidian', 'chrome-devtools'])
+    expect(listOmpConfigEntries).toHaveBeenCalledWith(undefined)
+  })
+
+  it('browser.enabled=false 或未知时不误排重叠 MCP', async () => {
+    listCapabilities.mockResolvedValue({ mcpServers: [{ name: 'chrome-devtools', enabled: true }] })
+    const { defaultSetFor, load } = useMcpDefaultSet()
+    listOmpConfigEntries.mockResolvedValue([{ key: 'browser.enabled', kind: 'boolean', value: 'false', set: true }])
+    await load('F:/off')
+    expect(defaultSetFor('F:/off')).toEqual(['chrome-devtools'])
+
+    listOmpConfigEntries.mockResolvedValue([])
+    await load('F:/unknown')
+    expect(defaultSetFor('F:/unknown')).toEqual(['chrome-devtools'])
+  })
+
+  it('读取 browser.enabled 失败时不误排重叠 MCP', async () => {
+    listCapabilities.mockResolvedValue({ mcpServers: [{ name: 'chrome-devtools', enabled: true }] })
+    listOmpConfigEntries.mockRejectedValue(new Error('旧版引擎不支持'))
+    const { defaultSet, load } = useMcpDefaultSet()
+    await load()
+    expect(defaultSet.value).toEqual(['chrome-devtools'])
+  })
+
+  it('默认集排除不阻止会话临时覆盖重新加入', async () => {
+    listCapabilities.mockResolvedValue({ mcpServers: [{ name: 'chrome-devtools', enabled: true }] })
+    listOmpConfigEntries.mockResolvedValue([{ key: 'browser.enabled', kind: 'boolean', value: 'true', set: true }])
+    const { defaultSet, load } = useMcpDefaultSet()
+    await load()
+    expect(defaultSet.value).toEqual([])
+    expect(resolveSessionMcpAllowed('session-1', defaultSet.value, {
+      'session-1': { enabled: ['chrome-devtools'], disabled: [], unlisted: [] },
+    })).toEqual(['chrome-devtools'])
+  })
+
+  it('browser 可用性按 workspace 隔离，配置切换后不复用旧结果', async () => {
+    listCapabilities.mockResolvedValue({ mcpServers: [{ name: 'chrome-devtools', enabled: true }] })
+    listOmpConfigEntries.mockResolvedValueOnce([{ key: 'browser.enabled', kind: 'boolean', value: 'true', set: true }])
+    const { defaultSetFor, load } = useMcpDefaultSet()
+    await load('F:/a')
+    expect(defaultSetFor('F:/a')).toEqual([])
+    await load('F:/b')
+    expect(defaultSetFor('F:/b')).toEqual(['chrome-devtools'])
+    expect(listOmpConfigEntries).toHaveBeenNthCalledWith(1, 'F:/a')
+    expect(listOmpConfigEntries).toHaveBeenNthCalledWith(2, 'F:/b')
+  })
+
+  it('缓存失效后重新确认 browser.enabled', async () => {
+    listCapabilities.mockResolvedValue({ mcpServers: [{ name: 'chrome-devtools', enabled: true }] })
+    listOmpConfigEntries.mockResolvedValueOnce([{ key: 'browser.enabled', kind: 'boolean', value: 'true', set: true }])
+    const { defaultSetFor, load } = useMcpDefaultSet()
+    await load('F:/work')
+    expect(defaultSetFor('F:/work')).toEqual([])
+    invalidateMcpDefaultSetCache()
+    listOmpConfigEntries.mockResolvedValueOnce([{ key: 'browser.enabled', kind: 'boolean', value: 'false', set: true }])
+    await load('F:/work')
+    expect(defaultSetFor('F:/work')).toEqual(['chrome-devtools'])
   })
 
   it('缓存失效后按新配置重拉（设置页改了 mcp.json）', async () => {

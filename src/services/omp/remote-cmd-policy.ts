@@ -70,6 +70,9 @@ const DENY: Record<string, true> = {
   'git_discard': true,
   // 桌面窗口 / 小窗 / 桌宠 / 提示音：远程端没有这些界面，操控无意义
   'open_html_export': true,
+  // 用系统默认关联程序打开本机文件：远程端点完看不到任何结果，且默认
+  // 关联程序对脚本/程序等价于执行——只留给桌面端渲染层
+  'open_file': true,
   'show_main_window': true,
   'play_done_sound': true,
   // 重启桌面应用会杀掉正在服务远程的那台机器（含当前连接）
@@ -111,6 +114,27 @@ const DENY: Record<string, true> = {
   'remote_session_push': true,
   'remote_session_pull': true,
   'remote_cmd_send': true,
+  // 远程开发的主机与凭据只在桌面本地管理：经 relay 放行等于把房间密钥
+  // 升级成服务器 SSH 通道。远端会话启动也必须本地发起。
+  'remote_host_list': true,
+  'remote_host_save': true,
+  'remote_host_remove': true,
+  'remote_host_probe': true,
+  'remote_host_list_dirs': true,
+  'remote_path_resolve': true,
+  'remote_host_import_ssh_config': true,
+  'remote_host_fingerprint': true,
+  'remote_host_trust': true,
+  'remote_file_read': true,
+  'remote_file_write': true,
+  'remote_search_files': true,
+  'remote_git_status': true,
+  'remote_git_diff': true,
+  'remote_sessions_list': true,
+  'hermes_config_get': true,
+  'hermes_config_save': true,
+  'hermes_gateway_attach': true,
+  'hermes_gateway_disconnect': true,
   // 桌面内部流程：审批覆盖层 / 内部广播 / Web 端有自己的落盘替身
   'set_approval_overlay': true,
   'set_plan_pending': true,
@@ -301,17 +325,16 @@ const READ_PREFIXES: readonly RegExp[] = [
 const READ_EXPLICIT: Record<string, true> = {
   'autostart_enabled': true,
   'app_perf_snapshot': true,
+  'omp_daemon_units': true,
   'session_usage': true,
   'desktop_sessions_state': true,
-  'search_project_files': true,
-  // 项目文件树的列目录入口：与 search_project_files 同源（都跳过重目录、
-  // 只读不落盘），暴露面同级——只列**文件名**，读不到内容。
-  // 显式登记而不是靠 list_ 前缀：这条路径能列目录结构，留一行「确认过」的记录。
-  'list_project_dir': true,
   'session_lease_probe': true,
   'app_log_dir': true,
   'app_log_settings': true,
   'app_log_tail': true,
+  'read_omp_session_timeline': true,
+  // 远程端只允许回传 warn/error 脱敏摘要，Rust 侧另行校验
+  'remote_client_log': true,
   'zcode_proxy_info': true,
   'zcode_reset_status': true,
   'zcode_reset_idempotency_key': true,
@@ -350,6 +373,10 @@ const READ_EXPLICIT: Record<string, true> = {
   'git_remote_url': true,
   'git_worktree_list': true,
   'skill_security_state': true,
+  // 项目文件树 / @ 搜索：只列文件名与路径，不读内容；远程 Web 端复用同一套
+  // 工作台界面，文件树与项目可用性检查都依赖这两条。
+  'search_project_files': true,
+  'list_project_dir': true,
   // 技能目录文件清单（只列路径/大小/时间，不读内容）：流程库详情页用
   'skill_list_files': true,
   // 技能/命令目录内的文本预览：Rust 侧 canonicalize 后限定在能力目录与扩展名白名单

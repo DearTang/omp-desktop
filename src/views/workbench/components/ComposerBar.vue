@@ -9,7 +9,7 @@
  *   菜单按来源分组（内置 / 技能 / MCP 提示词 / 扩展 / 自定义 / 项目文件）。
  * - 模型与思考等级的修改即时下发到 omp（set_model / set_thinking_level）。
  */
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, useTemplateRef, watch } from 'vue'
 import { useLocale } from '@/composables/useLocale'
 import {
   MyButton,
@@ -28,6 +28,7 @@ import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { toOmpImages, useOmpQueueStore } from '@/stores/modules/omp-queue'
 import type { QueuedMessage } from '@/stores/modules/omp-queue'
 import { compactIfModelOverflow } from '@/services/omp/context-guard'
+import { logError, logInfo } from '@/services/logger'
 import { defaultLevelOf, carryThinkingLevelToModel } from '@/services/omp/thinking-levels'
 import { filterDeclaredModels, filterDisabledModels, mergeDeclaredMissing } from '@/config/ompProviders'
 import { catalogToModelInfos } from '@/services/omp/model-catalog'
@@ -41,6 +42,10 @@ import {
   type OmpChatMode,
 } from '@/config/ompPrompts'
 import { parsePromptSequence } from '@/utils/prompt-sequence'
+import { QueueConsolidationError, mergedQueueText, type ConsolidationGroup } from '@/utils/queue-consolidation'
+import { QueueBtwBusyError, consolidateQueueTasks, consolidateQueueTasksViaBtw } from '@/services/omp/queue-consolidator'
+import { isUnknownCommandError } from '@/services/omp/rpc-client'
+import { OneshotError } from '@/services/omp/oneshot'
 import { fallbackSlashCommands } from '@/services/omp/skill-commands'
 import { useNow } from '@/composables/useNow'
 import { currentTurnTools, summarizeTools } from './task-hud'
@@ -55,6 +60,7 @@ import ComposerTextarea from './ComposerTextarea.vue'
 import FileMentionMenu from './FileMentionMenu.vue'
 import { fileMentionListboxId, fileMentionOptionId, useFileMentions } from './use-file-mentions'
 import QueueEditDialog from './QueueEditDialog.vue'
+import QueueConsolidationDialog from './QueueConsolidationDialog.vue'
 import ModelPicker from './ModelPicker.vue'
 import ComposerMore from './ComposerMore.vue'
 import type { ComposerMoreItem } from './composer-more'
@@ -72,6 +78,7 @@ import { slashCommandListboxId, slashCommandOptionId, useSlashCommands } from '.
 import { INSERT_DRAFT_EVENT, type DraftDropPayload } from './use-text-drag'
 import { buildFileMention, buildSelectionMention } from '@/services/omp/file-reference'
 import { highlightLanguageOf } from '@/services/omp/file-highlight'
+import type { RemoteFileScope } from '@/services/omp/remote-dev'
 import {
   exitPromptHistory,
   pushPromptHistory,
@@ -86,6 +93,8 @@ import {
 const props = defineProps<{
   session: OmpSession | null
   taskId?: string
+  /** 远端会话的文件域；有值时 @ 搜索只查服务器。 */
+  remoteScope?: RemoteFileScope
   ready?: boolean
   /** 斜杠命令面板的高度天花板（会话态传顶部项目行），透传给 SlashCommandMenu */
   menuCeiling?: HTMLElement | null
@@ -136,7 +145,7 @@ const emit = defineEmits<{
   /** 把当前会话存成流程（宿主打开流程库并预填编辑器） */
   'save-flow': []
 }>()
-const { t } = useLocale()
+const { t, locale } = useLocale()
 
 /**
  * 运行指示的粘性窗口：轮内两次工具调用之间 turnRunning 会瞬间翻假，
@@ -147,6 +156,8 @@ const TURN_HOLD_MS = 5_000
 const settings = useOmpSettingsStore()
 const queue = useOmpQueueStore()
 const extras = useComposerExtras()
+/** 远端会话的模型与协议属于服务器；本机偏好、指令与文件路径不跨域生效。 */
+const remoteSession = computed(() => !!props.session?.remoteHostId || props.session?.backend === 'hermes')
 
 const draft = ref('')
 
@@ -230,6 +241,14 @@ const cursorPos = ref<number | null>(null)
 const editBody = ref('')
 /** 编辑对话框是否打开 */
 const queueEditOpen = ref(false)
+const queueMerging = ref(false)
+const queueMergeOpen = ref(false)
+const queueMergeGroups = ref<ConsolidationGroup[]>([])
+const queueMergeSnapshot = ref<QueuedMessage[]>([])
+const queueMergeRevision = ref(0)
+const queueMergeController = ref<AbortController | null>(null)
+/** 只有本地 omp 会话能读取当前项目；远端与浏览器预览不提供整合。 */
+const queueMergeAvailable = computed(() => !!props.session && !remoteSession.value && !props.session?.isDisposed)
 
 const streaming = computed(() => props.session?.state.status.streaming ?? false)
 const sessionReady = computed(() => props.ready ?? true)
@@ -248,6 +267,7 @@ const sessionReady = computed(() => props.ready ?? true)
  * 最后剔除被禁用的供应商（模型管理里的启用开关）：禁用后各选择界面都查不到它。
  */
 const models = computed(() => {
+  if (remoteSession.value) return props.session?.state.models ?? []
   const sessionModels = filterDeclaredModels(props.session?.state.models ?? [], settings.providers)
   const base =
     sessionModels.length > 0
@@ -262,7 +282,7 @@ const models = computed(() => {
   return filterDisabledModels(merged, settings.disabledProviders)
 })
 /** 清单仍在加载：无候选且目录拉取在途（仅冷启动窗口内为真，拉完仍空就是真的空） */
-const modelsLoading = computed(() => models.value.length === 0 && settings.modelCatalogLoading)
+const modelsLoading = computed(() => !remoteSession.value && models.value.length === 0 && settings.modelCatalogLoading)
 /**
  * 「不能直发、只能排队」的忙态：本地有在途操作（优化提示词 / 发送在途 / 出队在途）。
  *
@@ -344,10 +364,34 @@ const chatModeValue = computed({
   },
 })
 
-const currentModeMeta = computed(() => CHAT_MODE_META[chatModeValue.value])
+/**
+ * 会话模式的**本地镜像**：切换后立刻更新。
+ *
+ * `props.session.chatMode` 是不是响应式取决于会话对象本身——真实 OmpSession 用
+ * ref 存（响应式），但会话对象一旦来自非响应式来源（快照、mock、跨窗口
+ * 结构化克隆），computed 就不会重算，按钮上的档位名会停在旧值（点了「完全访问」
+ * 仍显示「自动编辑」）。镜像 + 监听保证显示与实际档位一致。
+ */
+const chatModeMirror = ref<OmpChatMode | null>(null)
+const displayedChatMode = computed(() => chatModeMirror.value ?? chatModeValue.value)
+watch(
+  () => props.session?.chatMode ?? settings.chatMode,
+  (value) => {
+    chatModeMirror.value = normalizeChatMode(value)
+  },
+  { immediate: true },
+)
+watch(
+  () => props.session,
+  () => {
+    chatModeMirror.value = null
+  },
+)
+
+const currentModeMeta = computed(() => CHAT_MODE_META[displayedChatMode.value])
 
 /** 模式状态点配色：一颗点表示「放手的程度」（计划蓝/确认黄/编辑绿/完全访问红） */
-const modeDotColor = computed(() => CHAT_MODE_DOT_COLORS[chatModeValue.value] ?? 'var(--text-tertiary)')
+const modeDotColor = computed(() => CHAT_MODE_DOT_COLORS[displayedChatMode.value] ?? 'var(--text-tertiary)')
 
 /** 富下拉选项：在 MyDropdownItem 基础上携带 command/tip/selected */
 type ModeMenuOption = Omit<MyDropdownItem, 'icon'> & { command: OmpChatMode; tip: string; selected?: boolean }
@@ -357,12 +401,14 @@ const modeMenuItems = computed<ModeMenuOption[]>(() =>
     command: mode,
     label: t(CHAT_MODE_META[mode].labelKey),
     tip: t(CHAT_MODE_META[mode].tipKey),
-    selected: mode === chatModeValue.value,
+    selected: mode === displayedChatMode.value,
   })),
 )
 
 function onModeCommand(item: MyDropdownItem): void {
   chatModeValue.value = item.command as OmpChatMode
+  // 镜像立刻跟上：会话对象的 chatMode 未必是响应式的（见 chatModeMirror 注释）。
+  chatModeMirror.value = normalizeChatMode(item.command as OmpChatMode)
 }
 
 /**
@@ -401,9 +447,10 @@ const thinkingTip = computed(() => {
 })
 
 const thinkingOptions = computed<SelectOption[]>(() => {
+  if (props.session?.backend === 'hermes') return []
   const levels = [...thinkingLevels.value]
   // 当前生效等级永远可见：即使不在模型收敛清单里，也插到首位，避免下拉显示成空壳
-  const current = props.session?.state.status.thinkingLevel || settings.defaultThinking
+  const current = props.session?.state.status.thinkingLevel || (remoteSession.value ? '' : settings.defaultThinking)
   if (current && !levels.includes(current as (typeof levels)[number])) {
     levels.unshift(current as (typeof levels)[number])
   }
@@ -414,7 +461,7 @@ const thinkingOptions = computed<SelectOption[]>(() => {
 })
 
 const modelValue = computed({
-  get: () => props.session?.state.status.model || settings.resolvedModel || '',
+  get: () => props.session?.state.status.model || (remoteSession.value ? '' : settings.resolvedModel || ''),
   set: async (value: string) => {
     // 会话内切换只改本会话（omp set_model）；全局默认在设置页/欢迎页调整
     if (!props.session || !value) return
@@ -441,7 +488,7 @@ const modelValue = computed({
  */
 async function carryThinkingLevelTo(selector: string): Promise<void> {
   const session = props.session
-  if (!session) return
+  if (!session || remoteSession.value) return
   await carryThinkingLevelToModel(session, selector, {
     available: models.value,
     touched: thinkingTouched.value,
@@ -454,13 +501,13 @@ async function carryThinkingLevelTo(selector: string): Promise<void> {
 const thinkingTouched = ref(false)
 
 const thinkingValue = computed({
-  get: () => props.session?.state.status.thinkingLevel || settings.defaultThinking,
+  get: () => props.session?.state.status.thinkingLevel || (remoteSession.value ? '' : settings.defaultThinking),
   set: async (value: string) => {
     thinkingTouched.value = true
     // 会话内调整只改本会话（omp set_thinking_level）；全局默认在设置页/欢迎页调整
     const session = props.session
     if (!session || !value) return
-    const previous = session.state.status.thinkingLevel || settings.defaultThinking
+    const previous = session.state.status.thinkingLevel || (remoteSession.value ? '' : settings.defaultThinking)
     // 就地乐观更新显示（omp 的状态回报有延迟），失败回滚
     session.state.status.thinkingLevel = value
     try {
@@ -479,7 +526,7 @@ const thinkingValue = computed({
 watch(
   () => props.session?.state.status.model,
   (model, previous) => {
-    if (!model || model === previous || !props.session) return
+    if (!model || model === previous || !props.session || remoteSession.value) return
     void compactIfModelOverflow(props.session)
   },
 )
@@ -503,7 +550,7 @@ const currentModel = computed(() => {
 watch(
   () => props.session?.state.status.model,
   (model) => {
-    if (model) settings.noteModelChoice(model)
+    if (model && !remoteSession.value) settings.noteModelChoice(model)
   },
   { immediate: true },
 )
@@ -522,6 +569,7 @@ let fastRequestId = 0
  * 避免冷启动那十几秒里把开关先藏掉、加载完再凭空冒出来。
  */
 const fastSupported = computed(() => {
+  if (remoteSession.value) return false
   const session = props.session
   if (!session || !settings.fastModeFeatureEnabled) return false
   return supportsFastMode(currentModel.value ?? { id: session.state.status.model ?? '' })
@@ -584,7 +632,7 @@ const { attachments, images, optimizing, originalPrompt } = extras
  * 所以读 omp 上报的 slowModeSupported —— 它是唯一权威判据，未知一律不显示。
  */
 let slowRequestId = 0
-const slowSupported = computed(() => props.session?.state.status.slowModeSupported === true)
+const slowSupported = computed(() => !remoteSession.value && props.session?.state.status.slowModeSupported === true)
 const slowEnabled = computed(() => props.session?.state.status.slowModeEnabled === true)
 /** 账号级开关会波及其它会话，提示里要讲清楚，别让用户以为只影响当前会话 */
 const slowTip = computed(() => {
@@ -618,6 +666,7 @@ const slowValue = computed({
 /** 命令清单：以 omp 上报为准（实测 120+ 条，含技能与扩展），未上报时用内置 + 技能命令兜底 */
 const commands = computed(() => {
   const live = props.session?.state.commands ?? []
+  if (remoteSession.value) return live
   return live.length ? live : fallbackSlashCommands()
 })
 
@@ -751,6 +800,7 @@ const { collapsed: controlsCollapsed } = useCollapsibleRow({
 
 /** 「更多」弹层条目：与行内控件同一批动作，只是换了个位置 */
 const moreItems = computed<ComposerMoreItem[]>(() => {
+  if (remoteSession.value) return []
   const items: ComposerMoreItem[] = [
     {
       key: 'optimize',
@@ -832,6 +882,7 @@ watch(caretAfterAccept, (position) => {
 /* ---------- @ 文件引用补全（use-file-mentions；行为对齐 slash 补全） ---------- */
 
 const sessionCwd = computed(() => props.session?.cwd ?? '')
+const fileMentionScope = computed(() => props.remoteScope)
 const {
   matches: fileMentionMatches,
   index: fileMentionIndex,
@@ -839,7 +890,7 @@ const {
   accept: acceptFileMention,
   handleKeydown: handleFileMentionKeydown,
   caretAfterAccept: fileMentionCaret,
-} = useFileMentions(draft, sessionCwd, cursorPos)
+} = useFileMentions(draft, sessionCwd, cursorPos, fileMentionScope)
 
 // 「/@命令」这类输入两个 token 都能命中：slash 优先，@ 菜单让位（keydown 亦按此顺序）
 const fileMentionActive = computed(() => fileMentionVisible.value && !slashVisible.value)
@@ -900,6 +951,12 @@ watch(
   () => (props.taskId ?? '') + '|' + (props.session?.tabId ?? ''),
   () => {
     holdsDrain = false
+    queueMergeController.value?.abort()
+    queueMergeController.value = null
+    queueMerging.value = false
+    queueMergeOpen.value = false
+    queueMergeGroups.value = []
+    queueMergeSnapshot.value = []
   },
 )
 
@@ -918,6 +975,14 @@ function isCurrentBinding(binding: ComposerSendContext | null): binding is Compo
   return !!binding && composerGeneration === binding.generation && (props.taskId ?? '') === binding.taskId && props.session === binding.session && (props.session?.tabId ?? '') === binding.sessionId
 }
 
+function logComposerError(binding: ComposerSendContext, action: string, error?: unknown): void {
+  logError('composer', '消息操作失败', { action, tabId: binding.sessionId, sessionId: binding.sessionId, message: error instanceof Error ? error.message.slice(0, 400) : error === undefined ? '操作未完成' : String(error).slice(0, 400) })
+}
+
+function logComposerSuccess(binding: ComposerSendContext, action: string, startedAt: number): void {
+  logInfo('composer', '消息操作成功', { action, tabId: binding.sessionId, sessionId: binding.sessionId, durationMs: Math.round(performance.now() - startedAt) })
+}
+
 /**
  * 稳定会话身份（session 对象 + tabId）：新建会话的 taskId 会从 new-<ts> 迁移成 omp 文件
  * id（adoptSessionFileId），那是**同一个会话**——按 isCurrentBinding（含 taskId/generation）
@@ -930,24 +995,24 @@ function isCurrentConversation(binding: ComposerSendContext | null): boolean {
 }
 
 /** 当前输入状态快照（草稿 + 附件 + 图片 + 优化原文）：切走会话时存，防未发送内容串会话 */
-function currentComposerSnapshot(): ComposerStateSnapshot {
+function currentComposerSnapshot(isRemote = remoteSession.value): ComposerStateSnapshot {
   return {
     draft: draft.value,
-    attachments: [...extras.attachments.value],
+    attachments: isRemote ? [] : [...extras.attachments.value],
     // 快照只留可重建的最小字段：preview 由 mimeType+data 重建，驻留内存省一半
-    images: extras.images.value.map(({ id, name, mimeType, data }) => ({ id, name, mimeType, data })),
-    originalPrompt: extras.originalPrompt.value,
+    images: isRemote ? [] : extras.images.value.map(({ id, name, mimeType, data }) => ({ id, name, mimeType, data })),
+    originalPrompt: isRemote ? '' : extras.originalPrompt.value,
   }
 }
 
 /** 把快照铺回输入框；无快照（新会话/欢迎态回来首次进入）铺成空白，顺带收掉行内编辑态 */
 function applyComposerSnapshot(snapshot: ComposerStateSnapshot | null): void {
   draft.value = snapshot?.draft ?? ''
-  extras.attachments.value = snapshot ? [...snapshot.attachments] : []
-  extras.images.value = snapshot
+  extras.attachments.value = snapshot && !remoteSession.value ? [...snapshot.attachments] : []
+  extras.images.value = snapshot && !remoteSession.value
     ? snapshot.images.map((image) => ({ ...image, preview: `data:${image.mimeType};base64,${image.data}` }))
     : []
-  extras.originalPrompt.value = snapshot?.originalPrompt ?? ''
+  extras.originalPrompt.value = snapshot && !remoteSession.value ? snapshot.originalPrompt : ''
   queueEditOpen.value = false
   editBody.value = ''
 }
@@ -967,7 +1032,8 @@ watch(
     // 换键清空启动期间输入的草稿。恢复放队列换 scope 之后，这样清编辑态触发的
     // 补出队看到的是新会话自己的队列。已 dispose 的旧会话（closeTask 先 kill 再切走/
     // 重开）不留快照，否则 closeTask 侧的 discard 会被这里复活成孤儿条目。
-    if (previous && !previous[2]?.isDisposed) saveComposerState(composerStateKey(previous[1]), currentComposerSnapshot())
+    const previousRemote = !!previous?.[2]?.remoteHostId || previous?.[2]?.backend === 'hermes'
+    if (previous && !previous[2]?.isDisposed) saveComposerState(composerStateKey(previous[1]), currentComposerSnapshot(previousRemote))
     // 队列不再在切会话时清空：待发送的消息（含图片与附件）可能已攒很久，
     // 随切走凭空消失就是用户输入丢失。ensureScope 内部按 scope 存档/取回，
     // 各会话的队列互不干扰；只有显式「清空」按钮或会话关闭才真的丢弃。
@@ -1067,18 +1133,21 @@ async function drainQueue(): Promise<void> {
   if (sending.value) return
   // 编辑对话框打开时不出队：出队会把用户正在改的那条摘走，
   // 对话框随即指向一个不存在的项，改到一半的正文无声丢失
-  if (queueEditOpen.value) return
+  if (queueEditOpen.value || queueMerging.value || queueMergeOpen.value) return
   acquireDrain()
   const item = queue.take()
   if (!item) {
     releaseDrain()
     return
   }
+  const startedAt = performance.now()
   try {
     await session.prompt(item.text, 'followUp', toOmpImages(item.images))
     if (!isCurrentBinding(binding)) return
     item.modeCommit?.()
+    logComposerSuccess(binding, 'drainQueue', startedAt)
   } catch (error) {
+    logComposerError(binding, 'drainQueue', error)
     if (isCurrentBinding(binding)) {
       queue.restore(item) // 发送失败插回队首，消息不丢（记账也随项保留，重发成功再提交）
       toast(error instanceof Error ? error.message : t('omp.sendFailed'), { type: 'error' })
@@ -1101,18 +1170,23 @@ async function runQueuedNow(id: string): Promise<void> {
     queue.draining ||
     sending.value ||
     optimizing.value ||
+    queueMerging.value ||
+    queueMergeOpen.value ||
     session.state.status.exited ||
     session.state.status.exitCode !== null ||
     session.state.status.awaitingResponse
   ) return
   acquireDrain()
+  const startedAt = performance.now()
   try {
     if (session.state.status.streaming) await session.abortAndPrompt(item.text, toOmpImages(item.images))
     else await session.prompt(item.text, 'followUp', toOmpImages(item.images))
     if (!isCurrentBinding(binding)) return
     item.modeCommit?.()
     queue.remove(id) // 成功才出队：失败时消息留在队列里
+    logComposerSuccess(binding, 'runQueuedNow', startedAt)
   } catch (error) {
+    logComposerError(binding, 'runQueuedNow', error)
     if (isCurrentBinding(binding)) toast(error instanceof Error ? error.message : t('omp.sendFailed'), { type: 'error' })
   } finally {
     if (isCurrentBinding(binding)) releaseDrain()
@@ -1188,12 +1262,142 @@ onBeforeUnmount(() => {
   // 让所有尚未 settle 的发送/出队回调失效；不触碰共享 queue 的内容，只把自己持有的锁还回去
   composerGeneration += 1
   sending.value = false
+  queueMergeController.value?.abort()
+  queueMergeController.value = null
+  queueMerging.value = false
+  queueMergeOpen.value = false
+  queueMergeGroups.value = []
   releaseDrain()
 })
 
+async function consolidateQueue(): Promise<void> {
+  const session = props.session
+  const binding = currentBinding()
+  if (
+    !session || !binding || !isCurrentBinding(binding) || !queueMergeAvailable.value ||
+        queue.items.length < 2 || queue.draining || sending.value || queueEditOpen.value ||
+    queueMerging.value || queueMergeOpen.value || session.state.status.exited
+  ) return
+  queueMerging.value = true
+  queueMergeRevision.value = queue.revision
+  queueMergeSnapshot.value = [...queue.items]
+  const controller = new AbortController()
+  queueMergeController.value = controller
+  try {
+    const tasks = queueMergeSnapshot.value.map((item) => ({
+      id: item.id,
+      text: item.preview,
+      attachments: item.attachments,
+    }))
+    const options = {
+      cwd: session.cwd || settings.activeWorkspace,
+      model: session.state.status.model || settings.resolvedModel,
+      locale: locale.value,
+      signal: controller.signal,
+    }
+    let groups: ConsolidationGroup[]
+    try {
+      groups = await consolidateQueueTasksViaBtw(session, tasks, options)
+    } catch (error) {
+      // 用户的侧问正忙或旧版 omp 不支持 btw 时回落只读一次性会话。
+      if (error instanceof QueueBtwBusyError || isUnknownCommandError(error)) {
+        groups = await consolidateQueueTasks(tasks, options)
+      } else {
+        throw error
+      }
+    }
+    if (controller.signal.aborted || !isCurrentBinding(binding)) return
+    queueMergeGroups.value = groups
+    queueMergeOpen.value = true
+  } catch (error) {
+    if (controller.signal.aborted || !isCurrentBinding(binding)) return
+    const reason = error instanceof OneshotError
+      ? error.reason === 'timeout' ? t('omp.queueMergeTimeout') : t('omp.queueMergeFailed')
+      : error instanceof QueueConsolidationError && error.reason === 'too-large'
+        ? t('omp.queueMergeTooLarge')
+        : t('omp.queueMergeFailed')
+    toast(reason, { type: 'error' })
+  } finally {
+    if (queueMergeController.value === controller) {
+      queueMergeController.value = null
+      queueMerging.value = false
+      // 分析失败或取消后主动补出队；只看队列长度不会因锁释放而变化。
+      void drainQueue()
+    }
+  }
+}
+
+function cancelQueueMerge(): void {
+  queueMergeController.value?.abort()
+  queueMergeController.value = null
+  queueMerging.value = false
+  queueMergeSnapshot.value = []
+  void drainQueue()
+}
+
+function onQueueMergeOpen(open: boolean): void {
+  queueMergeOpen.value = open
+  if (!open) {
+    queueMergeGroups.value = []
+    queueMergeSnapshot.value = []
+    void drainQueue()
+  }
+}
+
+function applyQueueMerge(groups: ConsolidationGroup[]): void {
+  const session = props.session
+  if (!session || queueMerging.value) return
+  const sourceIds = queueMergeSnapshot.value.map((item) => item.id)
+  // 用户可在确认页调整展示顺序，但依赖约束不能被手动移动破坏。
+  const pending = new Map(groups.map((group) => [group.id, new Set(group.after)]))
+  const ordered: ConsolidationGroup[] = []
+  while (pending.size) {
+    const group = groups.find((entry) => pending.has(entry.id) && pending.get(entry.id)?.size === 0)
+    if (!group) {
+      toast(t('omp.queueMergeFailed'), { type: 'error' })
+      return
+    }
+    ordered.push(group)
+    pending.delete(group.id)
+    for (const deps of pending.values()) deps.delete(group.id)
+  }
+  let position = 0
+  const payloads = ordered.map((group) => {
+    const members = group.itemIds.map((id) => queueMergeSnapshot.value.find((item) => item.id === id))
+      .filter((item): item is QueuedMessage => !!item)
+    position += 1
+    if (members.length === 1) {
+      return {
+        itemIds: group.itemIds,
+        text: members[0].text,
+        preview: members[0].preview,
+        summary: members[0].summary,
+        modeCommit: members[0].modeCommit,
+      }
+    }
+    const preview = group.title ? `${position}. ${group.title}\n${mergedQueueText(members)}` : mergedQueueText(members)
+    const text = extras.buildMessage(preview, session, {
+      attachments: [...new Set(members.flatMap((item) => item.attachments))],
+      forceModeDirective: position === 1,
+    })
+    const modeCommit = extras.takeModeDirectiveCommit() ?? undefined
+    const images = [...new Map(members.flatMap((item) => item.images).map((image) => [image.id, image])).values()]
+    const summary = queueEditSummary(images.length, [...new Set(members.flatMap((item) => item.attachments))].length)
+    return { itemIds: group.itemIds, text, preview, summary, modeCommit }
+  })
+  const applied = queue.replaceConsolidated(queueMergeRevision.value, sourceIds, payloads)
+  queueMergeOpen.value = false
+  queueMergeGroups.value = []
+  queueMergeSnapshot.value = []
+  if (applied) toast(t('omp.queueMergeDone', { n: payloads.length }), { type: 'success' })
+  else toast(t('omp.queueMergeStale'), { type: 'warning' })
+  void drainQueue()
+}
+
 /** 队列拖动重排：直接把新顺序写回 store（拖拽即改发送顺序） */
 function onQueueReorder(items: QueuedMessage[]): void {
-  queue.items = items
+  if (queueMerging.value || queueMergeOpen.value) return
+  queue.replaceItems(items)
 }
 
 /** 队列项预览：单行截断 */
@@ -1285,7 +1489,7 @@ watch(editingItem, (item, previous) => {
 })
 
 async function optimize() {
-  if (!draft.value.trim() || optimizing.value || sending.value) return
+  if (remoteSession.value || !draft.value.trim() || optimizing.value || sending.value) return
   const binding = currentBinding()
   const draftAtStart = draft.value
   // staleness 谓词传进 optimizeDraft：originalPrompt 的写入本身带守卫，
@@ -1445,6 +1649,7 @@ async function submit() {
   const imageIds = extras.images.value.map((item) => item.id)
   const draftAtSubmit = draft.value
   sending.value = true
+  const startedAt = performance.now()
   try {
     // 打字批准计划：宿主先恢复会话档位（引擎 overlay + 模式记账），再按执行档
     // 拼装指令。按钮路径走 runPlanConfirm，打字路径没有等价物——不恢复的话
@@ -1463,7 +1668,9 @@ async function submit() {
       // 已发送的正文进 prompt 历史（失败不入栈：重发时草稿还在，不该记两次）
       pushPromptHistory(props.session?.tabId, text)
     }
+    logComposerSuccess(binding, 'submit', startedAt)
   } catch (error) {
+    logComposerError(binding, 'submit', error)
     if (isCurrentBinding(binding)) toast(error instanceof Error ? error.message : t('omp.sendFailed'), { type: 'error' })
   } finally {
     if (isCurrentBinding(binding)) sending.value = false
@@ -1514,6 +1721,7 @@ async function submitInterrupt() {
 
   sending.value = true
   acquireDrain()
+  const startedAt = performance.now()
   try {
     if (session.state.status.streaming) {
       await session.abortAndPrompt(payload.text, wireImages)
@@ -1535,7 +1743,9 @@ async function submitInterrupt() {
       head.modeCommit?.()
       queue.remove(head.id)
     }
+    logComposerSuccess(binding, 'submitInterrupt', startedAt)
   } catch (error) {
+    logComposerError(binding, 'submitInterrupt', error)
     if (isCurrentBinding(binding)) toast(error instanceof Error ? error.message : t('omp.sendFailed'), { type: 'error' })
   } finally {
     if (isCurrentBinding(binding)) sending.value = false
@@ -1548,15 +1758,27 @@ async function submitInterrupt() {
 /** 大图预览：点击缩略图打开 AppImageViewer（按应用窗口适配，可缩放 / 平移 / 关闭） */
 const previewOpen = ref(false)
 const previewIndex = ref(0)
+const previewTrigger = shallowRef<HTMLElement | null>(null)
 const previewUrls = computed(() => images.value.map((image) => image.preview))
 const previewCaption = computed(() => images.value[previewIndex.value]?.name ?? '')
-function openImagePreview(index: number): void {
+function openImagePreview(index: number, trigger: EventTarget | null): void {
+  if (!(trigger instanceof HTMLElement)) return
   previewIndex.value = index
+  previewTrigger.value = trigger
   previewOpen.value = true
 }
 
 async function onPaste(event: ClipboardEvent) {
-  await extras.handlePaste(event)
+  if (!remoteSession.value) {
+    await extras.handlePaste(event)
+    return
+  }
+  const data = event.clipboardData
+  if (!data || data.getData('text/plain')) return
+  const hasFile = Array.from(data.items ?? []).some((item) => item.kind === 'file')
+  if (!hasFile) return
+  event.preventDefault()
+  toast(t('omp.remoteDev.attachmentsLocalOnly'), { type: 'info' })
 }
 
 /**
@@ -1701,7 +1923,7 @@ defineExpose({
   focus: () => inputRef.value?.focus(),
   /** 宿主把拖入的文件路径转交进来（Tauri drag-drop 事件在页面层统一接管）。
    *  内部按扩展名分流：图片进图片通道（真多模态），其余进附件清单。 */
-  addDroppedPathsSplit: (paths: string[]) => extras.addDroppedPathsSplit(paths),
+  addDroppedPathsSplit: (paths: string[]) => remoteSession.value ? Promise.resolve({ images: 0, files: 0 }) : extras.addDroppedPathsSplit(paths),
 })
 </script>
 
@@ -1715,7 +1937,7 @@ defineExpose({
 
     <!-- 目标模式（goal）：常驻挂载（内部仅在已有目标时渲染芯片）；
          无目标时点下方控件行的目标按钮即可新建。 -->
-    <div v-if="session" class="composer-goal">
+    <div v-if="session && !remoteSession" class="composer-goal">
       <GoalChip v-model="goalOpen" :session="session" />
     </div>
 
@@ -1725,6 +1947,17 @@ defineExpose({
         <span class="queue-title">{{ t('omp.queueTitle', { n: queue.items.length }) }}</span>
         <span class="queue-hint">{{ t('omp.queueHint') }}</span>
         <span class="queue-flex" />
+        <button
+          v-if="queueMergeAvailable && queue.items.length > 1"
+          type="button"
+          class="queue-btn queue-merge-btn"
+          :disabled="queue.draining || sending || queueMergeOpen || !!editingItem"
+          :aria-busy="queueMerging"
+          @click="queueMerging ? cancelQueueMerge() : consolidateQueue()"
+        >
+          <MyIcon name="Connection" />
+          {{ queueMerging ? t('omp.queueMergeCancel') : t('omp.queueMerge') }}
+        </button>
         <button type="button" class="queue-btn" @click="queue.clear()">{{ t('omp.queueClear') }}</button>
       </div>
       <!-- 排序走拖动手柄；keyboard 让整行可聚焦，↑/↓/Home/End 同样能改顺序（键盘可达）。
@@ -1788,6 +2021,15 @@ defineExpose({
       :body="editBody"
       @save="commitQueueEdit"
     />
+    <QueueConsolidationDialog
+      :open="queueMergeOpen"
+      :groups="queueMergeGroups"
+      :items="queueMergeSnapshot"
+      :stale="queue.revision !== queueMergeRevision"
+      @update:open="onQueueMergeOpen"
+      @update:groups="queueMergeGroups = $event"
+      @confirm="applyQueueMerge"
+    />
 
     <!-- 图片缩略图：点击打开大图查看器（AppImageViewer，按应用窗口适配） -->
     <div v-if="images.length" class="composer-images">
@@ -1797,7 +2039,7 @@ defineExpose({
           class="image-thumb"
           :title="t('omp.messageImageZoom')"
           :aria-label="`${t('omp.messageImageZoom')}: ${image.name}`"
-          @click="openImagePreview(index)"
+          @click="openImagePreview(index, $event.currentTarget)"
         >
           <img :src="image.preview" :alt="image.name" />
         </button>
@@ -1875,21 +2117,25 @@ defineExpose({
     </div>
 
     <div ref="controlsRef" class="composer-controls" :class="{ 'is-collapsed': controlsCollapsed }">
-      <MyTooltip :content="t('omp.attachFiles')" placement="top">
-        <button type="button" class="tool-btn" :disabled="optimizing" @click="extras.attach">
+      <MyTooltip v-if="!remoteSession" :content="t('omp.attachFiles')" placement="top">
+        <button type="button" class="tool-btn" :aria-label="t('omp.attachFiles')" :disabled="optimizing" @click="extras.attach">
           <MyIcon name="Plus" />
         </button>
       </MyTooltip>
 
       <!-- 对话模式（ZCode 四档）：图标 + 名称 + 说明的富下拉 -->
-      <MyTooltip :content="currentModeMeta ? t(currentModeMeta.tipKey) : ''" :disabled="!currentModeMeta" placement="top">
+      <MyTooltip v-if="!remoteSession" :content="currentModeMeta ? t(currentModeMeta.tipKey) : ''" :disabled="!currentModeMeta" placement="top">
         <MyDropdown
           :items="modeMenuItems as unknown as MyDropdownItem[]"
           trigger="click"
           placement="top-start"
           @command="onModeCommand"
         >
-          <button type="button" class="tool-btn mode-btn">
+          <button
+            type="button"
+            class="tool-btn mode-btn"
+            :aria-label="currentModeMeta ? t(currentModeMeta.labelKey) : t('omp.chatModeLabel')"
+          >
             <span class="mode-dot" :style="{ background: modeDotColor }" />
             <span class="mode-btn-label">{{ currentModeMeta ? t(currentModeMeta.labelKey) : '' }}</span>
             <MyIcon name="ChevronDown" class="mode-btn-arrow" />
@@ -1908,7 +2154,7 @@ defineExpose({
       <!-- 次要图标簇（优化 / 会话规则 / 目标 / 还原）：一行放不下时整组收进行尾
            「更多」弹层。收纳与否由 use-collapsible-row 按实测行宽判定，不写断点：
            模型名长短、运行指示出现与否都会改行宽，断点猜不准。 -->
-      <span v-if="!controlsCollapsed" ref="secondaryRef" class="composer-secondary">
+      <span v-if="!controlsCollapsed && !remoteSession" ref="secondaryRef" class="composer-secondary">
         <MyTooltip
           :content="optimizing ? t('omp.optimizing') : originalPrompt ? t('omp.optimizeRestoreHint') : t('omp.optimizePrompt')"
           placement="top"
@@ -1916,6 +2162,7 @@ defineExpose({
           <button
             type="button"
             class="tool-btn optimize-btn"
+            :aria-label="optimizing ? t('omp.optimizing') : t('omp.optimizePrompt')"
             :disabled="!draft.trim() || sending || optimizing || draft.trimStart().startsWith('/')"
             @click="optimize"
           >
@@ -1934,7 +2181,13 @@ defineExpose({
 
         <!-- 会话规则：紧挨优化提示词。挂载条数角标（0 条不显示） -->
         <MyTooltip :content="t('omp.sessionRulePanelTitle')" placement="top">
-          <button type="button" class="tool-btn rule-btn" :class="{ 'is-active': attachedRuleCount > 0 }" @click="emit('open-memories')">
+          <button
+            type="button"
+            class="tool-btn rule-btn"
+            :class="{ 'is-active': attachedRuleCount > 0 }"
+            :aria-label="t('omp.sessionRulePanelTitle')"
+            @click="emit('open-memories')"
+          >
             <MyIcon name="Collection" />
             <span v-if="attachedRuleCount > 0" class="rule-btn-count">{{ attachedRuleCount }}</span>
           </button>
@@ -1954,13 +2207,13 @@ defineExpose({
         </MyTooltip>
 
         <MyTooltip v-if="originalPrompt" :content="t('omp.restoreOriginal')" placement="top">
-          <button type="button" class="tool-btn restore-btn" @click="restore">
+          <button type="button" class="tool-btn restore-btn" :aria-label="t('omp.restoreOriginal')" @click="restore">
             <MyIcon name="RefreshLeft" />
           </button>
         </MyTooltip>
       </span>
       <ComposerMore
-        v-else
+        v-else-if="!remoteSession"
         :items="moreItems"
         :label="t('omp.composerMore')"
         @action="onMoreAction"
@@ -1974,7 +2227,7 @@ defineExpose({
            挂在 liveTurn 上，跑完即隐；宽限期让它扛过工具调用间隙不闪断。
            位置随参考图放在工具条左侧而非正中：那里是「这轮在发生什么」的语义区，
            正中那段空白留给弹性占位，视觉上更安静。 -->
-      <span v-if="liveTurn" class="turn-running">
+      <span v-if="!remoteSession && liveTurn" class="turn-running">
         <!-- role=status 只套在**不变**的标签上：套在整枚胶囊上会让读屏器每秒
              把「运行中 42秒」整句重报一遍（aria-live 按 text 变化触发）。
              标签挂载时播报一次「运行中」，表盘与秒数对读屏隐藏（视觉信息，无增量语义）。 -->
@@ -1988,7 +2241,7 @@ defineExpose({
       <!-- 本轮运行中的子智能体 / 终端：只有「图标 + 数字」，紧跟运行时长。
            从每问小结行搬到这里：那里一回合结束就定格，数字会变成上一轮的历史读数；
            输入栏才是「这一轮还在跑」的现场。数字随 liveTurn 一起隐现。 -->
-      <template v-if="liveTurn">
+      <template v-if="!remoteSession && liveTurn">
         <span v-if="liveRunCounts.agents > 0" class="live-count" :title="t('omp.hudAgentsTitle')">
           <MyIcon name="Robot" class="live-count-icon is-busy is-pulse" />
           <span class="live-count-num">{{ liveRunCounts.agents }}</span>
@@ -2002,7 +2255,7 @@ defineExpose({
       <!-- 我自己打开的终端（PTY）运行数：与上面的 agent 终端计数分开，且不随
            liveTurn 隐现——agent 没在跑时终端里照样有东西在跑。点它展开底部面板。 -->
       <span
-        v-if="myTerminalRunning > 0"
+        v-if="!remoteSession && myTerminalRunning > 0"
         class="live-count"
         :title="t('omp.hudMyTerminalTitle')"
         role="button"
@@ -2020,7 +2273,7 @@ defineExpose({
       <!-- 模型选择：搜索优先 + 供应商分组下钻（上百条模型平铺滚不动）。
              核心四项之一，永不收纳；行宽实在不够时只有它的名字走省略号
              （完整名由 title 与下拉面板承担） -->
-      <span class="composer-params">
+      <span v-if="!remoteSession && controlsCollapsed" class="composer-params">
         <ModelPicker
           v-model="modelValue"
           :models="models"
@@ -2029,7 +2282,20 @@ defineExpose({
           :provider-order="providerOrderList"
           :model-order="settings.declaredModelOrder"
           :loading="modelsLoading"
-          :disabled="!props.session"
+          @manage="emit('manage-models')"
+        />
+      </span>
+      <span v-else class="composer-params">
+        <ModelPicker
+          v-model="modelValue"
+          :models="models"
+          :label="modelPickerLabel"
+          :provider-aliases="providerAliases"
+          :provider-order="providerOrderList"
+          :model-order="settings.declaredModelOrder"
+          :loading="modelsLoading"
+          :disabled="!props.session || !models.length || props.session.backend === 'hermes'"
+          :can-manage="!remoteSession"
           @manage="emit('manage-models')"
         />
       </span>
@@ -2055,18 +2321,19 @@ defineExpose({
               :clearable="false"
               style="width: auto"
               :placeholder="t('omp.thinking')"
+              :aria-label="t('omp.thinking')"
             />
           </div>
         </MyTooltip>
 
         <!-- 极速模式：只在当前模型能切服务层级时出现（同 slowSupported 的门控原则） -->
-        <MyTooltip v-if="fastSupported" :content="t('omp.fastMode')" placement="top">
+        <MyTooltip v-if="!remoteSession && fastSupported" :content="t('omp.fastMode')" placement="top">
           <MyToggle v-model="fastValue" size="small" :aria-label="t('omp.fastMode')" />
         </MyTooltip>
 
         <!-- 低优先级模式：只在 omp 上报支持时出现（不支持时 omp 会直接报错，
              常驻一个必然失败的开关只会让人反复试）。 -->
-        <MyTooltip v-if="slowSupported" :content="slowTip" placement="top">
+        <MyTooltip v-if="!remoteSession && slowSupported" :content="slowTip" placement="top">
           <MyToggle v-model="slowValue" size="small" :aria-label="t('omp.slowMode')" />
         </MyTooltip>
       </span>
@@ -2089,6 +2356,7 @@ defineExpose({
         variant="primary"
         :disabled="!draft.trim() || !props.session || optimizing || sending"
         :loading="sending"
+        :aria-label="t('omp.send')"
         @click="submit"
       >
         <span class="send-btn-label">{{ t('omp.send') }}</span>
@@ -2104,6 +2372,7 @@ defineExpose({
       :urls="previewUrls"
       :initial-index="previewIndex"
       :caption="previewCaption"
+      :opener="previewTrigger"
       @close="previewOpen = false"
     />
 
@@ -2332,8 +2601,9 @@ defineExpose({
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 20px;
-  height: 20px;
+  gap: $space-1;
+  min-width: 24px;
+  height: 24px;
   padding: 0 $space-1;
   border: none;
   border-radius: $radius-sm;
@@ -2782,6 +3052,15 @@ html.dark .send-btn:not(.is-disabled) .send-btn-icon {
   color: var(--text-primary);
 }
 
+/* 停止标签跟主文字色（用户 2026-12-04 报「停止按钮看不清字」）。
+   库内 danger-outline 的前景是 --danger-text（oklch 66% .2 27），压在
+   12% 危险色底上只有约 3.3:1，12px 标签读不出来；换 --text-primary 后
+   暗色约 8.8:1、浅色近黑压淡粉底同样拉得开。排除禁用态：那是「正在打断」，
+   按钮自己降到 --text-tertiary 才是正确的弱化。 */
+.composer-controls .send-btn.is-danger:not(.is-disabled) {
+  color: var(--text-primary);
+}
+
 /*
  * 极窄列（手机竖屏）下的输入栏降级：运行读数让位给发送。
  *
@@ -2817,6 +3096,29 @@ html.dark .send-btn:not(.is-disabled) .send-btn-icon {
      它与模式同属「这轮怎么发」的开关族，是除发送外最该保留的一个。 */
   .composer-params :deep(.picker-trigger) {
     max-width: 56px;
+  }
+}
+/* 窄屏触控：图标按钮与参数触发器统一抬到 44px，桌面视觉尺寸不变。 */
+@media (max-width: 820px) {
+  .tool-btn,
+  .composer-more-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .mode-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .composer-params :deep(.picker-trigger),
+  .level-select :deep(.my-select__trigger),
+  .send-btn {
+    min-height: 44px;
+  }
+
+  .send-btn {
+    min-width: 44px;
   }
 }
 </style>

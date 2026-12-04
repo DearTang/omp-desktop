@@ -318,9 +318,9 @@ if (typeof document !== 'undefined') {
   &.active {
     background: var(--accent-subtle);
     color: var(--accent);
-    border-color: oklch(0.72 0.15 180 / 0.3);
+    border-color: color-mix(in srgb, var(--accent) 30%, transparent);
     font-weight: 500;
-    box-shadow: 0 0 12px oklch(0.72 0.15 180 / 0.15);
+    box-shadow: 0 0 12px color-mix(in srgb, var(--accent) 15%, transparent);
   }
 
   .tab-close {

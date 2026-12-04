@@ -200,10 +200,11 @@ describe('接线与词条', () => {
     // 两个出口：单击切展开态、双击开详情（详情开关经 openSessionInfo 写 sessionUi）
     expect(page).toContain('@toggle="toggleInfoBar"')
     expect(page).toContain('@open-details="openSessionInfo"')
-    expect(page).toContain('sessionUi.value.infoOpen = true')
-    // 展开态解析与顶栏取名
-    expect(page).toContain('sessionUi.value.infoBarExpanded ?? settings.sessionInfoBarExpanded')
-    expect(page).toContain('activeSession.value?.state.status.sessionName')
+    // 展示状态与动作已迁到面板 composable；入口只负责接线
+    const panels = read('src/views/workbench/components/use-workbench-panels.ts')
+    expect(panels).toContain('sessionUi.value.infoOpen = true')
+    expect(panels).toContain('sessionUi.value.infoBarExpanded ?? settings.sessionInfoBarExpanded')
+    expect(panels).toContain('activeSession.value?.state.status.sessionName')
   })
 
   it('设置页提供默认展开开关，store 默认 true', () => {

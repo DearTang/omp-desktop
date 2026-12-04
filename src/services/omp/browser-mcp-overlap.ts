@@ -16,13 +16,16 @@
  * browserbase / browser-tools / browser-use 与几个包名正则——**chrome-devtools
  * 不在其中**。于是本机同时跑着两套浏览器能力：
  *
- * - 内建 browser：per-project 共享，空闲 30 分钟自动关标签；
- * - chrome-devtools MCP：每个会话各起一份 stdio server，还各自拉一个完整 Chrome
- *   （实测单份 1.2 GB / 21 进程），且多个会话抢同一个固定 profile 时**后起的
- *   根本拿不到浏览器**（实测报 `The browser is already running for …`）。
+ * - 内建 browser：per-project 共享，会话与子智能体在同一浏览器里各开标签；
+ * - 本机旧协议 chrome-devtools MCP：每个会话各起一份 stdio server，并各自拉起
+ *   独立 Chrome，多开会话会重复占用内存。
  *
- * 引擎那份名单在上游，本仓库改不了；但**告诉用户「这两个能力重复了」是本仓库
- * 该做的**——这里只做提示，不自动改用户的配置。
+ * 确认 `browser.enabled=true` 时，桌面端默认集排除这里的重叠项，避免重复启动；
+ * 无法确认浏览器可用性时不排除，用户仍可在单会话临时启用。引擎那份名单在上游，
+ * 本仓库不改；这里只识别重叠，不改用户的 mcp.json。
+ *
+ * 上游较新 chrome-devtools 版本提供 `idleTimeout` 等参数，但桌面端当前未强制配置，
+ * 本机旧协议版本的 `--help` 也没有该参数；不要假定 MCP 会按统一空闲策略回收进程。
  */
 
 /**

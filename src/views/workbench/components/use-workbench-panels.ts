@@ -1,0 +1,261 @@
+import { computed, onBeforeUnmount, ref, watch, type Ref } from 'vue'
+import { confirmDialog, notify, toast } from '@/components/MyUI'
+import type { OmpSession } from '@/services/omp/rpc-client'
+import { hasLiveWork } from '@/services/omp/session-registry'
+import {
+  SIDE_WINDOW_SPLIT_DEFAULT,
+  SIDE_WINDOW_SPLIT_MAX,
+  SIDE_WINDOW_SPLIT_MIN,
+  type useOmpSettingsStore,
+} from '@/stores/modules/omp-settings'
+import type { SessionUiState } from './session-ui-state'
+import type { OpenTask } from './workbench-types'
+import { AGENT_STATE_LABEL_KEYS, currentTurnTools, summarizeTools } from './task-hud'
+
+interface PanelOptions {
+  activeSession: Ref<OmpSession | null>
+  activeTask: Ref<OpenTask | null>
+  sessionUi: Ref<SessionUiState>
+  settings: ReturnType<typeof useOmpSettingsStore>
+  t: ReturnType<typeof import('@/composables/useLocale').useLocale>['t']
+}
+
+/** 任务 HUD、完成通知与主副窗口拖拽：只依赖会话显示状态，不拥有会话生命周期。 */
+export function useWorkbenchPanels(options: PanelOptions) {
+  const { activeSession, activeTask, sessionUi, settings, t } = options
+
+  const allTools = computed(() => (activeSession.value ? activeSession.value.state.messages.flatMap((message) => message.tools) : []))
+  const hudTools = computed(() => currentTurnTools(activeSession.value?.state.messages ?? []))
+  const hudIdle = computed(() => !hasLiveWork(activeSession.value))
+  const hudSummary = computed(() =>
+    summarizeTools(hudTools.value, { idle: hudIdle.value, subagents: activeSession.value?.state.subagents ?? [] }),
+  )
+  const hudAgents = computed(() => hudSummary.value.agents)
+  const hudRuns = computed(() => hudSummary.value.terminal.runs)
+
+  const infoBarExpanded = computed(() => sessionUi.value.infoBarExpanded ?? settings.sessionInfoBarExpanded)
+  function toggleInfoBar(): void {
+    sessionUi.value.infoBarExpanded = !infoBarExpanded.value
+  }
+  function openSessionInfo(): void {
+    sessionUi.value.infoOpen = true
+  }
+  const sessionNameText = computed(() => activeSession.value?.state.status.sessionName || t('omp.unnamed'))
+
+  function openAgentTab(id: string): void {
+    sessionUi.value.focusedAgentId = id
+    sessionUi.value.focusedRunId = ''
+    sessionUi.value.sideTab = 'agents'
+  }
+  function openRunTab(id: string): void {
+    sessionUi.value.focusedRunId = id
+    sessionUi.value.focusedAgentId = ''
+    sessionUi.value.sideTab = 'terminal'
+  }
+
+  async function stopAgentRun(id: string): Promise<void> {
+    const session = activeSession.value
+    const agent = hudAgents.value.find((item) => item.id === id)
+    if (!session || !agent?.subagentId) return
+    const confirmed = await confirmDialog({
+      title: t('omp.hudStopAgent'),
+      message: t('omp.hudStopAgentConfirm'),
+      type: 'warning',
+    })
+    if (!confirmed) return
+    try {
+      const cancelled = await session.cancelSubagent(agent.subagentId)
+      if (cancelled) toast(t('omp.hudStopAgentDone'), { type: 'success' })
+      else toast(t('omp.hudStopAgentNoop'), { type: 'info' })
+      await session.refreshSubagents().catch(() => undefined)
+    } catch (error) {
+      toast(`${t('omp.hudStopAgentFailed')}${error instanceof Error ? error.message : String(error)}`, { type: 'error' })
+    }
+  }
+
+  async function stopTerminalRuns(): Promise<void> {
+    const session = activeSession.value
+    if (!session) return
+    const confirmed = await confirmDialog({
+      title: t('omp.hudStopTerminal'),
+      message: t('omp.hudStopTerminalConfirm'),
+      type: 'warning',
+    })
+    if (!confirmed) return
+    try {
+      await session.abortBash()
+      toast(t('omp.hudStopTerminalDone'), { type: 'success' })
+    } catch (error) {
+      toast(`${t('omp.hudStopTerminalFailed')}${error instanceof Error ? error.message : String(error)}`, { type: 'error' })
+    }
+  }
+
+  function openBtwTab(open: boolean): void {
+    sessionUi.value.btwOpen = open
+  }
+
+  const notifiedBackgroundAgents = new Map<string, Set<string>>()
+  const backgroundRunningSnapshot = new Map<string, Set<string>>()
+  const notifiedFailures = new Map<string, number>()
+  const MAX_NOTIFIED_PER_SESSION = 50
+
+  function clearTaskPanelNotifications(tabId: string): void {
+    notifiedBackgroundAgents.delete(tabId)
+    backgroundRunningSnapshot.delete(tabId)
+    notifiedFailures.delete(tabId)
+  }
+
+  watch(
+    () => summarizeTools(allTools.value, { idle: hudIdle.value, subagents: activeSession.value?.state.subagents ?? [] }).agents,
+    (agents) => {
+      const tabId = activeSession.value?.tabId
+      if (!tabId) return
+      const notified = notifiedBackgroundAgents.get(tabId) ?? new Set<string>()
+      notifiedBackgroundAgents.set(tabId, notified)
+      const wasRunning = backgroundRunningSnapshot.get(tabId) ?? new Set<string>()
+      const runningNow = new Set<string>()
+      for (const agent of agents) {
+        if (!agent.background || agent.state === 'unknown') continue
+        if (agent.state === 'running') {
+          runningNow.add(agent.id)
+          continue
+        }
+        if (!wasRunning.has(agent.id) || notified.has(agent.id)) continue
+        notified.add(agent.id)
+        notify({
+          title: t('omp.agentNotifyTitle'),
+          message: `${agent.label} · ${t(AGENT_STATE_LABEL_KEYS[agent.state])}`,
+          type: agent.state === 'success' ? 'success' : 'warning',
+          duration: 5000,
+        })
+      }
+      backgroundRunningSnapshot.set(tabId, runningNow)
+      if (notified.size > MAX_NOTIFIED_PER_SESSION) {
+        notifiedBackgroundAgents.set(tabId, new Set([...notified].slice(-Math.floor(MAX_NOTIFIED_PER_SESSION / 2))))
+      }
+    },
+  )
+
+  watch(
+    () => {
+      const session = activeSession.value
+      return session ? `${session.tabId}|${session.state.status.lastFailureAt}` : ''
+    },
+    () => {
+      const session = activeSession.value
+      if (!session) return
+      const { tabId, state } = session
+      const at = state.status.lastFailureAt
+      const seen = notifiedFailures.get(tabId)
+      notifiedFailures.set(tabId, at)
+      if (!state.lastError || seen === undefined || seen === at) return
+      const code = state.status.lastErrorStatus
+      toast(code && code !== 0 ? `${state.lastError} · HTTP ${code}` : state.lastError, { type: 'error', duration: 5_000 })
+    },
+  )
+
+  const sessionMainRef = ref<HTMLElement>()
+  const sideResizing = ref(false)
+  const sideGridStyle = computed(() => ({ gridTemplateColumns: gridColumns(!!sessionUi.value.sideTab) }))
+  const welcomeSideTab = computed(() => {
+    const tab = sessionUi.value.sideTab
+    return tab === 'files' || tab === 'git' ? tab : ''
+  })
+  const welcomeGridStyle = computed(() => ({ gridTemplateColumns: gridColumns(!!welcomeSideTab.value) }))
+  const sideWindowOpen = computed(() =>
+    activeTask.value && activeSession.value ? !!sessionUi.value.sideTab : !!welcomeSideTab.value,
+  )
+
+  function gridColumns(open: boolean): string {
+    return open
+      ? `minmax(0, ${100 - settings.sideWindowSplit}fr) 5px minmax(320px, ${settings.sideWindowSplit}fr)`
+      : 'minmax(0, 1fr)'
+  }
+
+  let stopSideResize: (() => void) | null = null
+  function clampSplit(value: number): number {
+    return Math.min(SIDE_WINDOW_SPLIT_MAX, Math.max(SIDE_WINDOW_SPLIT_MIN, Math.round(value)))
+  }
+
+  function startSideResize(event: MouseEvent): void {
+    const container = sessionMainRef.value
+    if (!container) return
+    stopSideResize?.()
+    event.preventDefault()
+    const rect = container.getBoundingClientRect()
+    if (rect.width <= 0) return
+    sideResizing.value = true
+    const body = document.body
+    const prevCursor = body.style.cursor
+    const prevSelect = body.style.userSelect
+    body.style.cursor = 'col-resize'
+    body.style.userSelect = 'none'
+    const onMove = (moveEvent: MouseEvent) => {
+      const sideRatio = ((rect.right - moveEvent.clientX) / rect.width) * 100
+      settings.sideWindowSplit = clampSplit(sideRatio)
+    }
+    const onUp = () => {
+      sideResizing.value = false
+      body.style.cursor = prevCursor
+      body.style.userSelect = prevSelect
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+      window.removeEventListener('blur', onUp)
+      stopSideResize = null
+    }
+    stopSideResize = onUp
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+    window.addEventListener('blur', onUp, { once: true })
+  }
+
+  function onSideResizerKeydown(event: KeyboardEvent): void {
+    const step = event.shiftKey ? 10 : 2
+    let next: number | null = null
+    if (event.key === 'ArrowLeft') next = settings.sideWindowSplit - step
+    else if (event.key === 'ArrowRight') next = settings.sideWindowSplit + step
+    else if (event.key === 'Home') next = SIDE_WINDOW_SPLIT_MIN
+    else if (event.key === 'End') next = SIDE_WINDOW_SPLIT_MAX
+    if (next === null) return
+    event.preventDefault()
+    settings.sideWindowSplit = clampSplit(next)
+  }
+
+  onBeforeUnmount(() => {
+    stopSideResize?.()
+    stopSideResize = null
+  })
+
+  return {
+    allTools,
+    hudTools,
+    hudIdle,
+    hudSummary,
+    hudAgents,
+    hudRuns,
+    infoBarExpanded,
+    toggleInfoBar,
+    openSessionInfo,
+    sessionNameText,
+    openAgentTab,
+    openRunTab,
+    stopAgentRun,
+    stopTerminalRuns,
+    openBtwTab,
+    notifiedBackgroundAgents,
+    backgroundRunningSnapshot,
+    notifiedFailures,
+    clearTaskPanelNotifications,
+    sessionMainRef,
+    sideResizing,
+    sideGridStyle,
+    welcomeSideTab,
+    welcomeGridStyle,
+    sideWindowOpen,
+    startSideResize,
+    onSideResizerKeydown,
+    resetSideSplit: () => {
+      settings.sideWindowSplit = SIDE_WINDOW_SPLIT_DEFAULT
+    },
+  }
+}

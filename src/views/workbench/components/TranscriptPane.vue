@@ -47,11 +47,14 @@ const USAGE_REFRESH_LIVE_MS = 3_000
 const props = withDefaults(
   defineProps<{
     session: OmpSession
+    remoteSession?: boolean
     btwOpen?: boolean
     /** 引擎支持会话级 MCP 热重载（能力面板据此换提示文案） */
     liveMcpReload?: boolean
+    /** 当前引擎支持 clear_context（omp 19.4.1+） */
+    clearContextSupported?: boolean
   }>(),
-  { btwOpen: false, liveMcpReload: false },
+  { btwOpen: false, liveMcpReload: false, clearContextSupported: true },
 )
 const emit = defineEmits<{
   'run-slash': [command: string]
@@ -89,7 +92,7 @@ const mcpDefaultSet = useMcpDefaultSet(() => props.session.cwd)
 watch(
   () => props.session.cwd,
   (cwd) => {
-    if (cwd) void mcpDefaultSet.load(cwd)
+    if (cwd && !props.remoteSession) void mcpDefaultSet.load(cwd)
   },
   { immediate: true },
 )
@@ -138,10 +141,10 @@ const LIVE_TURN_HOLD_MS = 5_000
 /* ---------- 智能计划：待确认判定（纯函数在 turn-stats，与侧栏「待确认」标记共用） ---------- */
 
 /** 待确认的计划消息 id：最后一条计划消息之后还没有新的用户消息（未确认 / 未调整） */
-const pendingPlanId = computed(() => findPendingPlanId(messages.value))
+const pendingPlanId = computed(() => props.remoteSession ? null : findPendingPlanId(messages.value))
 
 /** 提问已发出、omp 尚无任何回应：消息流末尾展示「思考中」占位（见 pending-row） */
-const awaitingResponse = computed(() => status.value.awaitingResponse === true && !status.value.exited)
+const awaitingResponse = computed(() => (status.value.awaitingResponse === true || status.value.recoveryPhase === 'recovering') && !status.value.exited)
 
 /**
  * 自动重试进行中且用户还看不到产出。
@@ -189,6 +192,12 @@ const retryElapsedSeconds = computed(() => {
  * 嵌套三元在模板里读不出来，参数还得逐态拼。
  */
 const pendingLabel = computed<{ key: string; params: Record<string, number | string> }>(() => {
+  if (status.value.recoveryPhase === 'recovering') {
+    return { key: 'omp.autoRecoveryInProgress', params: { attempt: status.value.recoveryAttempt } }
+  }
+  if (status.value.recoveryPhase === 'failed') {
+    return { key: 'omp.autoRecoveryFailedShort', params: {} }
+  }
   if (retryActive.value) {
     const attempt = status.value.retryAttempt || '?'
     const total = status.value.retryMaxAttempts || '?'
@@ -593,6 +602,10 @@ function onPointerDown(event: PointerEvent): void {
   if (event.button !== 0) return
   pointerHeld = true
   markUserScroll()
+  // 点击正文时让局部全选有稳定焦点；按钮和输入框保留自己的焦点。
+  if (!(event.target instanceof Element) || !event.target.closest('button, a, input, textarea, [role="button"]')) {
+    containerRef.value?.focus({ preventScroll: true })
+  }
 }
 
 /**
@@ -781,7 +794,8 @@ const capabilityPanelVisible = computed({
 watch(capabilityPanelVisible, (visible) => {
   if (!visible) return
   void props.session.refreshState().catch(() => undefined)
-  if (props.session.cwd) void mcpDefaultSet.load(props.session.cwd)
+  void props.session.refreshCommands().catch(() => undefined)
+  if (!props.remoteSession && props.session.cwd) void mcpDefaultSet.load(props.session.cwd)
 })
 
 /** 上下文窗口：直接用 omp 上报的真实值 */
@@ -1099,6 +1113,27 @@ async function cancelEngineRetry(): Promise<void> {
   }
 }
 
+/** 清空上下文：保留会话身份与可见转录，只让后续请求不再携带旧上下文 */
+async function clearContext(): Promise<void> {
+  const session = props.session
+  if (!session || props.remoteSession || !props.clearContextSupported || status.value.exited || status.value.streaming) return
+  const confirmed = await confirmDialog({
+    title: t('omp.actionClearContext'),
+    message: t('omp.clearContextConfirm'),
+    type: 'warning',
+  })
+  if (!confirmed) return
+  try {
+    const droppedCount = await session.clearContext()
+    await Promise.all([session.refreshState(), session.refreshSessionStats()])
+    toast(t('omp.clearContextDone', { n: droppedCount }), { type: 'success' })
+  } catch (error) {
+    toast(`${t('common.actionFailed', { reason: error instanceof Error ? error.message : String(error) })}`, {
+      type: 'error',
+    })
+  }
+}
+
 /** set_auto_compaction 的请求序号：与 fast/slow 同构，快速连点时只有最新请求的失败才回滚 */
 let engineCompactionRequestId = 0
 
@@ -1111,7 +1146,7 @@ let engineCompactionRequestId = 0
  */
 async function toggleEngineCompaction(enabled: boolean): Promise<void> {
   const session = props.session
-  if (!session || status.value.exited) return
+  if (!session || props.remoteSession || status.value.exited) return
   const previous = status.value.autoCompactionEnabled
   session.state.status.autoCompactionEnabled = enabled
   const requestId = ++engineCompactionRequestId
@@ -1311,11 +1346,14 @@ watch(
           <ContextPanel
             :status="status"
             :persona="sessionPersona"
+            :read-only="props.remoteSession"
+            :clear-context-supported="props.clearContextSupported"
             :avg-speed="averageSpeed"
             :now-speed="currentSpeed"
             :session-usage="contextUsage"
             @run-slash="(command) => emit('run-slash', command)"
             @toggle-engine-compaction="toggleEngineCompaction"
+            @clear-context="clearContext"
           />
         </template>
       </MyPopover>
@@ -1324,6 +1362,7 @@ watch(
            （会话窗口只剩读数是不够的，那张卡一直在那儿）。入口贴在上下文胶囊
            右边——两者都是「这一场会话挂了什么」这一族，位置相邻最省记忆成本。 -->
       <MyPopover
+        v-if="!props.remoteSession"
         v-model="capabilityPanelVisible"
         trigger="click"
         placement="top-end"
@@ -1358,6 +1397,7 @@ watch(
             :mcp-default-set="mcpDefaultSet.defaultSet.value"
             :live-mcp-reload="props.liveMcpReload"
             @toggle-session-mcp="(name: string, allowed: boolean, unlisted: boolean) => emit('toggle-session-mcp', name, allowed, unlisted)"
+            @run-command="(command) => emit('run-slash', command)"
           />
         </template>
       </MyPopover>
@@ -1437,6 +1477,8 @@ watch(
     <div
       ref="containerRef"
       class="message-list"
+      tabindex="-1"
+      v-local-select-all="'.message-content'"
       @scroll="onScroll"
       @pointerdown="onPointerDown"
       @wheel.passive="markUserScroll"
@@ -1448,7 +1490,7 @@ watch(
              都说明「内容在路上」，直接显示「发送第一条消息开始会话」会让用户以为消息真没了；
              只有确实加载完且无历史时才是真空态。 -->
         <MyResultState
-          v-if="messages.length === 0 && !awaitingResponse && !historyBusy && !sessionStarting"
+          v-if="messages.length === 0 && !awaitingResponse && !historyBusy && !sessionStarting && status.recoveryPhase !== 'failed'"
           type="empty"
           :title="t('omp.emptyTranscript')"
           description=""
@@ -1483,6 +1525,7 @@ watch(
         :force-expanded="forceExpanded"
         :collapsed-by-default="row.collapsedByDefault"
         :hide-tools="sessionUi.proseOnly"
+        :remote-session="props.remoteSession"
         :plan-notes="sessionUi.planNotes[row.message.id] ?? null"
         plan-annotatable
 
@@ -1497,9 +1540,9 @@ watch(
       <!-- 提问已发出、omp 还没有任何回应：先给出「思考中」占位并滚动到位，
            否则用户消息下面一片空白，看不出任务到底有没有在跑。
            自动重试期同样走这里（退避倒计时 / 在途已等秒数），两段都只靠占位表达。 -->
-      <div v-if="awaitingResponse || retryActive" class="assistant-row pending-row">
+      <div v-if="awaitingResponse || retryActive || status.recoveryPhase === 'failed'" class="assistant-row pending-row">
         <span class="thinking-block is-pending">
-          <MyIcon name="Loading" class="thinking-icon is-spin" />
+          <MyIcon :name="status.recoveryPhase === 'failed' ? 'Warning' : 'Loading'" :class="{ 'is-spin': status.recoveryPhase !== 'failed' }" />
           <span class="thinking-label">{{ t(pendingLabel.key, pendingLabel.params) }}</span>
         </span>
       </div>
@@ -1508,7 +1551,7 @@ watch(
 
     <!-- 悬浮工具：历史问题 / 回到底部（贴底时隐藏回底按钮） -->
     <div class="float-tools">
-      <MyTooltip :content="t('omp.historyQuestions')" placement="left">
+      <MyTooltip v-if="!props.remoteSession" :content="t('omp.historyQuestions')" placement="left">
         <button
           type="button"
           class="float-btn"
@@ -1520,7 +1563,7 @@ watch(
         </button>
       </MyTooltip>
       <!-- 侧问：主回合跑着也能问，回答不打断也不进主转录 -->
-      <MyTooltip :content="t('omp.btwTitle')" placement="left">
+      <MyTooltip v-if="!props.remoteSession" :content="t('omp.btwTitle')" placement="left">
         <button
           type="button"
           class="float-btn"
@@ -1545,6 +1588,7 @@ watch(
 
     <!-- 历史问题面板（新→旧）：当前路径的问题可跳转，任意节点可从该点开新分支 -->
     <QuestionHistoryPanel
+      v-if="!props.remoteSession"
       v-model="sessionUi.historyOpen"
       :session="session"
       @jump="jumpToMessage"
@@ -2031,6 +2075,34 @@ watch(
 .context-caret {
   font-size: $fs-xs;
   color: var(--text-disabled);
+}
+
+/* 手机 / 远程端：状态条与悬浮工具保持紧凑视觉，但命中区统一到 44px。 */
+@media (max-width: 820px) {
+  .status-bar {
+    gap: $space-1;
+    padding-left: $space-2;
+    padding-right: $space-2;
+  }
+
+  .collapse-toggle,
+  .context-trigger,
+  .capability-trigger,
+  .context-alert-btn,
+  .retry-chip,
+  .history-bar-btn,
+  .load-earlier {
+    min-height: 44px;
+  }
+
+  .capability-trigger {
+    min-width: 44px;
+  }
+
+  .float-btn {
+    width: 44px;
+    height: 44px;
+  }
 }
 
 .message-list {

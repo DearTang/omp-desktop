@@ -53,6 +53,7 @@ import {
   planViewedVersion,
   setSessionKeepAlive,
   visibleRunState,
+  remoteIdentityOfTask,
   type TaskRunState,
 } from '@/services/omp/session-registry'
 import { getRunRecord, INTERRUPTED_REASON, pruneExpired, reconcileOnStart } from '@/services/omp/session-run-log'
@@ -70,6 +71,8 @@ import { flowLibraryOpenRequest } from '@/services/omp/flow-library-request'
 import { copySession, openInApp, pickFolder } from '@/api/omp/commands'
 import { forgetWorkspaceAliasSource, rekeyWorkspacePath } from '@/services/omp/workspace-aliases'
 import { isWorktreeWorkspace } from '@/services/omp/worktree-owners'
+import { isRemoteProjectKey, parseRemoteProjectKey, type RemoteBackend } from '@/services/omp/remote-projects'
+import { brandIconOf, brandNameOf } from '@/icons/brand'
 import { rekeyProjectMemories } from '@/services/omp/session-memories'
 import { logInfo } from '@/services/logger'
 import { useBusinessTypeLabel } from '@/composables/useBusinessTypeLabel'
@@ -159,6 +162,18 @@ const worktreesDialog = ref<{ open: boolean; path: string }>({ open: false, path
 /** 会话同步弹窗：workspace 带上右键的项目，弹窗打开时预选它 */
 const sessionSyncOpen = ref(false)
 const sessionSyncTarget = ref('')
+/** 远程分组的应用类型：优先项目登记；没登记的旧会话组看组里有没有 Hermes 会话 */
+function remoteBackendOf(cwd: string, tasks: Array<{ backend?: string }>): RemoteBackend | undefined {
+  if (!isRemoteProjectKey(cwd)) return undefined
+  return projectsStore.remoteProjectOf(cwd)?.backend ?? (tasks.some((task) => task.backend === 'hermes') ? 'hermes' : 'omp')
+}
+
+/** 远程项目在侧栏统一带「（远程）」前缀：应用类型图标之外再给一层文字区分。 */
+function projectGroupLabelOf(cwd: string): string {
+  const name = projectsStore.projectNameOf(cwd)
+  return isRemoteProjectKey(cwd) ? `${t('omp.remoteDev.labelPrefix')}${name}` : name
+}
+
 /** 归档过滤 + 名称覆盖后的可见分组；组内置顶优先（对齐 ZCode 任务列表） */
 const visibleGroups = computed(() => {
   const groups = mergeRegisteredProjects(
@@ -174,7 +189,7 @@ const visibleGroups = computed(() => {
           })
         return {
           cwd: group.cwd,
-          project: projectsStore.projectNameOf(group.cwd),
+          project: projectGroupLabelOf(group.cwd),
           type: projectsStore.projectTypeOf(group.cwd),
           tags: projectsStore.projectTagsOf(group.cwd),
           tasks,
@@ -182,6 +197,7 @@ const visibleGroups = computed(() => {
           allArchived: tasks.length === 0 && group.tasks.length > 0,
           /** 已登记但从未产生过会话的新项目：正文提示「还没有会话」而不是「全部已归档」 */
           fresh: false,
+          remote: remoteBackendOf(group.cwd, tasks),
         }
       })
       // 项目不因「会话全部归档」从侧栏消失——那是隐性的项目归档，越过了用户的决定；
@@ -192,12 +208,13 @@ const visibleGroups = computed(() => {
     (cwd) => projectsStore.isProjectArchived(cwd),
     (cwd) => ({
       cwd,
-      project: projectsStore.projectNameOf(cwd),
+      project: projectGroupLabelOf(cwd),
       type: projectsStore.projectTypeOf(cwd),
       tags: projectsStore.projectTagsOf(cwd),
       tasks: [],
       allArchived: false,
       fresh: true,
+      remote: remoteBackendOf(cwd, []),
     }),
   )
   // 项目顺序 = 用户拖出来的顺序；新出现的项目（顺序表里没有）置顶，见 orderProjects。
@@ -583,7 +600,30 @@ function onMenuVisibleChange(visible: boolean, key: string): void {
   }
 }
 
+/**
+ * 关掉所有右键菜单。
+ *
+ * 标注/置顶的确认框走 overlay（z-index 2000），而菜单弹层是 2300：菜单不关时
+ * 会浮在确认框上方，窄屏（手机远程端）下菜单几乎铺满侧栏，把标题、正文与
+ * 取消按钮全挡住（用户 2026-12-04 反馈「手机屏幕下内容会被遮住」）。
+ * 选完颜色/清除项后菜单本来就该收起，不需要等 click-outside 慢慢判。
+ */
+function closeAllMenus(): void {
+  openMenuKey.value = null
+  for (const instance of menuRefs.values()) instance.close?.()
+}
+
 const projectMenuItems = (group: { tasks: unknown[]; cwd: string }): MyDropdownItem[] => {
+  if (group.cwd.startsWith('remote:')) {
+    return [
+      { command: 'pin', label: projectsStore.isProjectPinned(group.cwd) ? t('omp.taskUnpin') : t('omp.taskPin') },
+      ...labelMenuItems(projectsStore.projectLabelOf(group.cwd)),
+      // 只有登记过的远程项目才谈得上「移除登记」；旧版本留下的会话组没有登记可移
+      ...(projectsStore.remoteProjectOf(group.cwd)
+        ? [{ command: 'removeRemote', label: t('omp.remoteDev.removeProject'), divided: true, danger: true }]
+        : []),
+    ]
+  }
   const items: MyDropdownItem[] = [
     // 名称 / 类型 / 主目录地址 / 附加目录全在同一个弹窗里（类型在首屏、地址紧随其后），
     // 不再拆成三个菜单项——原来「改类型」「改名」「改路径」各开一次弹窗，同一处信息
@@ -626,8 +666,8 @@ const LABEL_SUBMENU_COMMAND = 'labelGroup'
  *
  * 返回的是「占位项」：command 是哨兵字符串，点它不会触发任何 store 写入；
  * 真正的选择发生在二级色板的 @command（SidebarLabelSubmenu 自己派发）。
- * 已标注时再追加一项「取消颜色标注」：二级色板里只放色点（无文字、无清除行），
- * 取消是低频动作，放主菜单一级层级、hover 一下就能点到。
+ * 已标注时再追加一项「取消颜色标注」：与二级色板末尾的清除入口一致，
+ * 会话和项目都走同一个 labelMenuItems。
  *
  * 按当前色缓存整组（key = 当前色或 'none'）：侧栏每行渲染都要调一次，
  * 30 行时现构造对象会把「定位当前会话」的渲染预算顶穿
@@ -659,6 +699,7 @@ function labelMenuItems(current: LabelColor | undefined): MyDropdownItem[] {
 
 const sessionMenuItems = (taskId: string): MyDropdownItem[] => {
   const items: MyDropdownItem[] = []
+  const remoteTask = tasksStore.remoteTasks.find((task) => task.id === taskId)
   // 只有后台还在跑的会话才给「停止会话」与「保活」：进程没了，
   // 前者无从结束、后者也无从保护。
   if (isTaskAlive(taskId)) {
@@ -676,20 +717,24 @@ const sessionMenuItems = (taskId: string): MyDropdownItem[] => {
   // 它会重新跑那一回合（产生费用），对正在跑的会话点它没有意义。
   // `displayRunState` 可能返回 done（进程在册+空闲+有历史），此时 `isTaskAlive`
   // 必为 true，所以 done 分支在这里不可达——不可达的来源是 `!isTaskAlive` 这个合取支。
-  if (!isTaskAlive(taskId) && displayRunState(taskId) === 'failed') {
+  if (!remoteTask && !isTaskAlive(taskId) && displayRunState(taskId) === 'failed') {
     items.push({ command: 'restore', label: t('omp.menuRestoreSession') })
   }
   items.push(
     { command: 'rename', label: t('omp.menuRenameSession') },
     // 会话标识：ID 供 RPC / 日志 / 反馈定位，文件路径供排查会话记录本身
     { command: 'copyId', label: t('omp.menuCopySessionId') },
-    { command: 'copyPath', label: t('omp.menuCopySessionPath') },
-    // 复制会话：整段历史落成独立新会话文件，两条会话各自往下处理（不受运行状态限制）
-    { command: 'copy', label: t('omp.menuCopySession') },
-    // 单条会话同步：运行中的不给（文件在写，打包会拿到半截内容）
-    { command: 'sync', label: t('omp.menuSyncSession') },
-    { command: 'archive', label: t('omp.menuArchiveSession'), divided: true },
   )
+  if (!remoteTask) {
+    items.push(
+      { command: 'copyPath', label: t('omp.menuCopySessionPath') },
+      // 复制会话：整段历史落成独立新会话文件，两条会话各自往下处理（不受运行状态限制）
+      { command: 'copy', label: t('omp.menuCopySession') },
+      // 单条会话同步：运行中的不给（文件在写，打包会拿到半截内容）
+      { command: 'sync', label: t('omp.menuSyncSession') },
+      { command: 'archive', label: t('omp.menuArchiveSession'), divided: true },
+    )
+  }
   return items
 }
 
@@ -732,6 +777,12 @@ function sessionRunTitle(taskId: string): string {
  * 取**并集**：新建会话先按临时 taskId 落库（那一刻 omp 还没铸出会话文件 id），
  * id 就位后 adoptSessionFileId 会再按正式 id 写一份。旧键不删，所以两边都要查。
  */
+/**
+ * 该会话启动时用的人格名（空串 = 未使用人格，侧栏不渲染徽标）。
+ *
+ * 取**并集**：新建会话先按临时 taskId 落库（那一刻 omp 还没铸出会话文件 id），
+ * id 就位后 adoptSessionFileId 会再按正式 id 写一份。旧键不删，所以两边都要查。
+ */
 function sessionPersonaLabel(taskId: string): string {
   return projectsStore.sessionPersonaOf(taskId)
 }
@@ -750,15 +801,45 @@ function sessionAwaitingInput(taskId: string): boolean {
   return isTaskAwaitingInput(taskId)
 }
 
+function remoteWorkspaceOfGroup(group: { cwd: string; tasks: Array<{ cwd: string; remoteHostId?: string; remoteWorkspace?: string }> }): string | undefined {
+  if (!group.cwd.startsWith('remote:')) return undefined
+  const task = group.tasks[0]
+  return task?.remoteHostId ? task.remoteWorkspace || task.cwd : undefined
+}
+
+/**
+ * 远程分组对应的「主机 + 服务器目录 + 应用类型」：优先项目登记；没登记的旧会话组从
+ * 组内会话取。登记了但还没有会话的远程项目同样在侧栏成组，不能靠「找得到会话」判远程。
+ */
+function remoteProjectOfGroup(groupCwd: string): { hostId: string; workspace: string; backend: RemoteBackend } | undefined {
+  if (!groupCwd.startsWith('remote:')) return undefined
+  const registered = projectsStore.remoteProjectOf(groupCwd)
+  const parsed = parseRemoteProjectKey(groupCwd)
+  if (registered && parsed) return { hostId: registered.hostId, workspace: parsed.workspace, backend: registered.backend }
+  const task = tasksStore.remoteTasks.find((item) => groupCwd === `remote:${item.remoteHostId}:${item.cwd}`)
+  if (!task?.remoteHostId) return undefined
+  return {
+    hostId: task.remoteHostId,
+    workspace: task.remoteWorkspace || task.cwd,
+    backend: remoteBackendOf(groupCwd, tasksStore.remoteTasks) ?? 'omp',
+  }
+}
+
 /**
  * 项目行「+」：进该项目的「新建任务」欢迎态（与侧栏顶排「新建任务」同一条路，
  * 只是顺带把项目切过去）。不再单独建会话进程——那会让「上一次没提交的输入」
  * 只活在内存快照里，重启即丢；欢迎态的草稿按项目键落 localStorage。
  */
-function newSessionInProject(cwd: string) {
-  // 新项目占了这个路径：清掉指向别处的过户别名，该路径从此属于新项目
+function newSessionInProject(cwd: string, groupCwd = cwd) {
+  const remote = remoteProjectOfGroup(groupCwd)
+  if (remote) {
+    void router.push({
+      path: '/workbench',
+      query: { task: 'new', remoteHostId: remote.hostId, cwd: remote.workspace, backend: remote.backend, t: String(Date.now()) },
+    })
+    return
+  }
   forgetWorkspaceAliasSource(cwd)
-  settings.setActiveWorkspace(cwd)
   void router.push({ path: '/workbench', query: { task: 'new', cwd, t: String(Date.now()) } })
 }
 
@@ -795,7 +876,17 @@ async function revealTaskRow(taskId: string): Promise<void> {
  * 把「用户想打开哪个项目的文件树」送到工作台——与 `omp:context-changed`
  * 同款的轻量跨面板通道。
  */
-function openFileTree(cwd: string): void {
+function openFileTree(cwd: string, groupCwd = cwd): void {
+  const remoteTask = tasksStore.remoteTasks.find((task) => task.remoteHostId && (task.remoteWorkspace || task.cwd) === cwd && (!groupCwd.startsWith('remote:') || `remote:${task.remoteHostId}:${task.cwd}` === groupCwd))
+  if (remoteTask) {
+    void router.push({ path: '/workbench', query: { task: remoteTask.id, cwd, files: '1', remoteHostId: remoteTask.remoteHostId, t: String(Date.now()) } })
+    return
+  }
+  // 远程项目还没有会话：没有可挂副窗口的会话，先进它的新建任务页（那里有项目文件 tab）
+  if (remoteProjectOfGroup(groupCwd)) {
+    newSessionInProject(cwd, groupCwd)
+    return
+  }
   window.dispatchEvent(new CustomEvent<string>(FILE_TREE_OPEN_EVENT, { detail: cwd }))
 }
 
@@ -885,6 +976,11 @@ function openUsage() {
 }
 
 function openTask(id: string, cwd: string) {
+  const remoteTask = tasksStore.remoteTasks.find((task) => task.id === id)
+  if (remoteTask) {
+    void router.push({ path: '/workbench', query: { task: id, cwd: remoteTask.cwd, remoteHostId: remoteTask.remoteHostId, t: String(Date.now()) } })
+    return
+  }
   // 同一任务被释放后 URL 可能完全不变；t 作为打开意图，强制工作台重新检查并恢复会话。
   void router.push({ path: '/workbench', query: { task: id, cwd, t: String(Date.now()) } })
 }
@@ -921,6 +1017,8 @@ const perfWorkingSetBytes = perf.workingSetBytes
 const perfCommitBytes = perf.commitBytes
 const perfCategories = perf.categories
 const perfSessions = perf.sessions
+const perfDaemonUnits = perf.daemonUnits
+const perfDaemonAvailable = perf.daemonAvailable
 const perfTop = computed(() => perf.snapshot.value?.top ?? [])
 
 /** 释放进行中（避免重复点击叠加） */
@@ -1129,7 +1227,20 @@ function expertTeamCountOf(path: string): number {
   return projectsStore.projectExpertAgentsOf(path)?.length ?? 0
 }
 
+/** 项目标注与会话同款：整行铺底 + 左侧描边，色值仍只来自 --label-* 令牌。 */
+function projectHeadStyle(path: string) {
+  const color = projectsStore.projectLabelOf(path)
+  return color ? { '--label-color': labelColorVar(color) } : undefined
+}
+
 function openProjectDialog(path: string) {
+  if (path.startsWith('remote:')) {
+    const task = tasksStore.remoteTasks.find((item) => path === `remote:${item.remoteHostId}:${item.cwd}`)
+    if (task) {
+      void router.push({ path: '/workbench', query: { task: task.id, cwd: task.cwd } })
+      return
+    }
+  }
   projectDialog.value = {
     visible: true,
     path,
@@ -1337,7 +1448,39 @@ async function repathProject(group: { cwd: string; project: string; tasks?: Arra
   toast(t('omp.repathProjectDone', { project: projectsStore.projectNameOf(newPath) }), { type: 'success' })
 }
 
+/** 移除远程项目登记：只动这台电脑上的记录；该项目已打开的会话仍留在侧栏（由会话反推成组）。 */
+async function removeRemoteProject(cwd: string): Promise<void> {
+  const name = projectsStore.projectNameOf(cwd)
+  const confirmed = await confirmDialog({
+    title: t('omp.remoteDev.removeProjectTitle'),
+    message: t('omp.remoteDev.removeProjectMessage', { name }),
+    type: 'warning',
+  })
+  if (!confirmed) return
+  projectsStore.removeRemoteProject(cwd)
+  toast(t('omp.remoteDev.removed', { name }), { type: 'success' })
+}
+
 async function onProjectCommand(item: MyDropdownItem, cwd: string) {
+  if (cwd.startsWith('remote:')) {
+    const task = tasksStore.remoteTasks.find((entry) => cwd === `remote:${entry.remoteHostId}:${entry.cwd}`)
+    if (item.command === 'pin') {
+      projectsStore.toggleProjectPin(cwd)
+      return
+    }
+    if (item.command === 'removeRemote') {
+      void removeRemoteProject(cwd)
+      return
+    }
+    // 远程项目同样支持标注（清除时顺带问是否取消置顶）；此前漏了这条，
+    // 远程项目点「取消颜色标注」会落到末尾的「打开会话」分支
+    if (item.command === 'clearLabel') {
+      await applyProjectLabel(cwd, item)
+      return
+    }
+    if (task) void router.push({ path: '/workbench', query: { task: task.id, cwd: task.cwd } })
+    return
+  }
   const group = visibleGroups.value.find((entry) => entry.cwd === cwd)
   if (!group) return
   switch (item.command) {
@@ -1366,9 +1509,9 @@ async function onProjectCommand(item: MyDropdownItem, cwd: string) {
     case 'archiveProject':
       await archiveProject(group)
       break
-    // 取消标注：与二级色板选色同一条写入路径（null = 删键）
+    // 取消标注：与二级色板同一条写入路径（null = 删键）；已置顶时顺带问是否取消置顶
     case 'clearLabel':
-      projectsStore.setProjectLabel(cwd, null)
+      await applyProjectLabel(cwd, item)
       break
   }
 }
@@ -1382,6 +1525,12 @@ async function onProjectCommand(item: MyDropdownItem, cwd: string) {
 async function archiveSessionList(
   tasks: Array<{ id: string; title: string; cwd: string; file: string }>,
 ): Promise<void> {
+  const localTasks = tasks.filter((task) => !tasksStore.remoteTasks.some((remote) => remote.id === task.id))
+  if (localTasks.length !== tasks.length) {
+    toast(t('omp.remoteDev.remoteProjectLocalOnly'), { type: 'info' })
+  }
+  if (!localTasks.length) return
+  tasks = localTasks
   const running = tasks.filter((task) => isTaskBusy(task.id))
   const rest = tasks.filter((task) => !isTaskBusy(task.id))
   if (running.length) {
@@ -1514,6 +1663,10 @@ async function confirmBatchArchive(): Promise<void> {
 }
 
 async function archiveProject(group: { cwd: string; project: string; tasks?: Array<{ id: string; title: string; cwd: string; file: string }> }) {
+  if (group.cwd.startsWith('remote:')) {
+    toast(t('omp.remoteDev.remoteProjectLocalOnly'), { type: 'info' })
+    return
+  }
   const tasks = group.tasks ?? []
   // 预检只为确认文案正确；真正的划分在用户确认后重估（对话框期间会话可能起跑/结束）
   const preRunning = tasks.filter((task) => isTaskBusy(task.id))
@@ -1568,6 +1721,9 @@ async function archiveProject(group: { cwd: string; project: string; tasks?: Arr
 }
 
 async function onTaskCommand(item: MyDropdownItem, task: { id: string; title: string; cwd: string; file: string }) {
+  // 远端会话只允许不触碰本机会话文件的动作；stop/keepAlive 仍走会话注册表。
+  const remote = tasksStore.remoteTasks.some((item) => item.id === task.id)
+  if (remote && ['copyPath', 'copy', 'sync', 'archive', 'restore'].includes(String(item.command))) return
   switch (item.command) {
     case 'stop':
       killSession(task.id)
@@ -1583,6 +1739,7 @@ async function onTaskCommand(item: MyDropdownItem, task: { id: string; title: st
       projectsStore.toggleSessionPin(task.id)
       break
     case 'restore':
+      if (tasksStore.remoteTasks.some((remote) => remote.id === task.id)) return
       await restoreInterruptedSession(task)
       break
     case 'rename':
@@ -1603,9 +1760,9 @@ async function onTaskCommand(item: MyDropdownItem, task: { id: string; title: st
     case 'archive':
       await archiveSession(task)
       break
-    // 取消标注：与二级色板选色同一条写入路径（null = 删键）
+    // 取消标注：与二级色板同一条写入路径（null = 删键）；已置顶时顺带问是否取消置顶
     case 'clearLabel':
-      projectsStore.setSessionLabel(task.id, null)
+      await applyLabel(task, item)
       break
   }
 }
@@ -1620,16 +1777,56 @@ async function onTaskCommand(item: MyDropdownItem, task: { id: string; title: st
  * 这是此前「点了颜色不生效」的根因——旧代码在主菜单 switch 里写
  * `case 'label'`，而 command 是对象 `{ kind:'label', color }`，永远不相等，
  * 于是所有色项点了都没反应（测试只覆盖菜单构造与 store 读写，没覆盖派发链路）。
+ *
+ * 置顶联动：打色时（未置顶）问是否顺带置顶，清色时（已置顶）问是否顺带取消。
+ * 只在动作会改变置顶状态时问——已置顶还问「要不要置顶」是纯噪音。
+ * 标注先落库再问：提示里点「取消」只放弃置顶，刚选的颜色照常保留。
  */
-function applyLabel(taskId: string, item: MyDropdownItem): void {
+async function applyLabel(task: { id: string; title: string }, item: MyDropdownItem): Promise<void> {
+  closeAllMenus()
   const color = labelColorOfCommand(item.command)
-  projectsStore.setSessionLabel(taskId, color)
+  const pinned = projectsStore.isSessionPinned(task.id)
+  projectsStore.setSessionLabel(task.id, color)
+  const name = projectsStore.sessionTitleOf(task.id, task.title)
+  if (color && !pinned) {
+    if (await confirmPinWithLabel(name)) projectsStore.toggleSessionPin(task.id)
+  } else if (!color && pinned) {
+    if (await confirmUnpinWithLabel(name)) projectsStore.toggleSessionPin(task.id)
+  }
 }
 
-/** 项目标注：payload 同上 */
-function applyProjectLabel(cwd: string, item: MyDropdownItem): void {
+/** 项目标注：payload 同上（远程项目也走这里，注释与置顶账本同键） */
+async function applyProjectLabel(cwd: string, item: MyDropdownItem): Promise<void> {
+  closeAllMenus()
   const color = labelColorOfCommand(item.command)
+  const pinned = projectsStore.isProjectPinned(cwd)
   projectsStore.setProjectLabel(cwd, color)
+  const name = projectsStore.projectNameOf(cwd)
+  if (color && !pinned) {
+    if (await confirmPinWithLabel(name)) projectsStore.toggleProjectPin(cwd)
+  } else if (!color && pinned) {
+    if (await confirmUnpinWithLabel(name)) projectsStore.toggleProjectPin(cwd)
+  }
+}
+
+/** 打色后问是否顺带置顶（需求：颜色标注时提示置顶） */
+async function confirmPinWithLabel(name: string): Promise<boolean> {
+  return confirmDialog({
+    title: t('omp.labelPinTitle'),
+    message: t('omp.labelPinConfirm', { name }),
+    confirmButtonText: t('omp.taskPin'),
+    cancelButtonText: t('common.cancel'),
+  })
+}
+
+/** 清色后问是否顺带取消置顶（仅已置顶时调用） */
+async function confirmUnpinWithLabel(name: string): Promise<boolean> {
+  return confirmDialog({
+    title: t('omp.labelUnpinTitle'),
+    message: t('omp.labelUnpinConfirm', { name }),
+    confirmButtonText: t('omp.taskUnpin'),
+    cancelButtonText: t('common.cancel'),
+  })
 }
 
 /** 从菜单 command 载荷里取出标注色（非法值 → null = 清除） */
@@ -2030,7 +2227,11 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                 />
                 <template v-else>{{ item.label }}</template>
               </template>
-              <div class="wb-group-head">
+              <div
+                class="wb-group-head"
+                :class="{ 'has-label': Boolean(projectsStore.projectLabelOf(group.cwd)) }"
+                :style="projectHeadStyle(group.cwd)"
+              >
                 <!-- 拖动手柄与折叠按钮同级，避免 button 内再嵌交互控件。 -->
                 <span class="drag-grip wb-group-grip" :title="t('omp.dragToReorder')" v-bind="handleProps" />
                 <button
@@ -2046,14 +2247,14 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                     :name="projectsStore.isGroupCollapsed(group.cwd) ? 'ChevronRight' : 'ChevronDown'"
                     class="wb-group-caret"
                   />
-                  <ProjectTypeBadge :type="group.type" />
-                  <!-- 颜色标注：项目名左侧 2px 竖条（会话的标注色同样来自 --label-* 令牌） -->
-                  <span
-                    v-if="projectsStore.projectLabelOf(group.cwd)"
-                    class="wb-group-label-bar"
-                    :style="{ '--label-color': labelColorVar(projectsStore.projectLabelOf(group.cwd)!) }"
-                    :title="t('omp.menuLabelColor')"
-                    aria-hidden="true"
+                  <ProjectTypeBadge v-if="!group.remote" :type="group.type" />
+                  <MyIcon v-else :name="brandIconOf(group.remote)" class="wb-group-remote" :label="t('omp.remoteDev.iconLabel', { backend: brandNameOf(group.remote) })" :title="t('omp.remoteDev.iconLabel', { backend: brandNameOf(group.remote) })" />
+                  <!-- 置顶标记紧跟类型标签，避免挤在项目名末尾（会话置顶同款 Top） -->
+                  <MyIcon
+                    v-if="projectsStore.isProjectPinned(group.cwd)"
+                    name="Top"
+                    class="wb-group-top"
+                    :title="t('omp.taskPin')"
                   />
                   <span class="wb-group-name">{{ group.project }}</span>
                   <!-- 已绑定专家团：项目名前的机器人图标（悬停给出团成员数） -->
@@ -2065,8 +2266,6 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                     :title="t('omp.projectExpertTeamsBadge', { n: expertTeamCountOf(group.cwd) })"
                     :aria-label="t('omp.projectExpertTeamsBadge', { n: expertTeamCountOf(group.cwd) })"
                   />
-                  <!-- 置顶标记：与折叠箭头同级的组头图标（会话置顶同款 Top） -->
-                  <MyIcon v-if="projectsStore.isProjectPinned(group.cwd)" name="Top" class="wb-group-top" :title="t('omp.taskPin')" />
                 </button>
                 <!-- 右侧读数区：三档状态计数（绿运行中 / 黄已完成 / 红失败）+ 会话总数，
                      整组顶到行尾。auto 外边距挂在这层：计数框自身的 auto 只能有一段
@@ -2100,7 +2299,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                     type="button"
                     class="wb-group-tool"
                     :aria-label="`${t('omp.openFileTree')}: ${group.project}`"
-                    @click="openFileTree(group.cwd)"
+                    @click="openFileTree(remoteWorkspaceOfGroup(group) ?? group.cwd, group.cwd)"
                   >
                     <MyIcon name="FileTree" />
                   </button>
@@ -2110,7 +2309,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                     type="button"
                     class="wb-group-add"
                     :aria-label="`${t('omp.newSessionInProject')}: ${group.project}`"
-                    @click="newSessionInProject(group.cwd)"
+                    @click="newSessionInProject(remoteWorkspaceOfGroup(group) ?? group.cwd, group.cwd)"
                   >
                     <MyIcon name="Plus" />
                   </button>
@@ -2156,7 +2355,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                 <p v-else-if="group.tasks.length === 0" class="wb-group-empty">
                   <template v-if="group.fresh">
                     {{ t('omp.projectNoSessions') }}
-                    <button type="button" class="wb-group-empty-link" @click="newSessionInProject(group.cwd)">
+                    <button type="button" class="wb-group-empty-link" @click="newSessionInProject(remoteWorkspaceOfGroup(group) ?? group.cwd, group.cwd)">
                       {{ t('omp.newSessionInProject') }}
                     </button>
                   </template>
@@ -2181,6 +2380,8 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                   :run-title="sessionRunTitle(task.id)"
                   :time-text="timeLabel(task.modified)"
                   :persona="sessionPersonaLabel(task.id)"
+                  :remote-label="task.remoteHostName || remoteIdentityOfTask(task.id)?.hostId"
+                  :remote-tip="task.remoteWorkspace || remoteIdentityOfTask(task.id)?.workspace"
                   :selectable="batchCwd === group.cwd"
                   :selected="batchSelected.has(task.id)"
                   :menu-items="sessionMenuItems(task.id)"
@@ -2197,7 +2398,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                       :current="projectsStore.sessionLabelOf(task.id)"
                       scope="session"
                       :label="item.label ?? ''"
-                      @command="(sub: MyDropdownItem) => applyLabel(task.id, sub)"
+                      @command="(sub: MyDropdownItem) => applyLabel(task, sub)"
                     />
                     <template v-else>{{ item.label }}</template>
                   </template>
@@ -2285,7 +2486,12 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                           />
                           <template v-else>{{ item.label }}</template>
                         </template>
-                        <div class="wb-tag-project-head" :title="group.cwd">
+                        <div
+                          class="wb-tag-project-head"
+                          :class="{ 'has-label': Boolean(projectsStore.projectLabelOf(group.cwd)) }"
+                          :style="projectHeadStyle(group.cwd)"
+                          :title="group.cwd"
+                        >
                           <span class="drag-grip wb-group-grip" :title="t('omp.dragToReorder')" v-bind="projectHandle" />
                           <!-- 项目子头与项目视图组头同语义：点击折叠/展开该项目下的会话。
                                右侧读数与操作入口也一一对齐（三档状态计数 + 会话总数 +
@@ -2302,14 +2508,14 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                               :name="projectsStore.isGroupCollapsed(group.cwd) ? 'ChevronRight' : 'ChevronDown'"
                               class="wb-group-caret"
                             />
-                            <ProjectTypeBadge :type="group.type" />
-                            <!-- 与项目视图组头同款：标注竖条 + 置顶图标（两个视图只是归并方式不同） -->
-                            <span
-                              v-if="projectsStore.projectLabelOf(group.cwd)"
-                              class="wb-group-label-bar"
-                              :style="{ '--label-color': labelColorVar(projectsStore.projectLabelOf(group.cwd)!) }"
-                              :title="t('omp.menuLabelColor')"
-                              aria-hidden="true"
+                            <ProjectTypeBadge v-if="!group.remote" :type="group.type" />
+                            <MyIcon v-else :name="brandIconOf(group.remote)" class="wb-group-remote" :label="t('omp.remoteDev.iconLabel', { backend: brandNameOf(group.remote) })" :title="t('omp.remoteDev.iconLabel', { backend: brandNameOf(group.remote) })" />
+                            <!-- 与项目视图组头同款：置顶图标紧跟类型标签 -->
+                            <MyIcon
+                              v-if="projectsStore.isProjectPinned(group.cwd)"
+                              name="Top"
+                              class="wb-group-top"
+                              :title="t('omp.taskPin')"
                             />
                             <span class="wb-tag-project-name">{{ group.project }}</span>
                             <MyIcon
@@ -2319,12 +2525,6 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                               role="img"
                               :title="t('omp.projectExpertTeamsBadge', { n: expertTeamCountOf(group.cwd) })"
                               :aria-label="t('omp.projectExpertTeamsBadge', { n: expertTeamCountOf(group.cwd) })"
-                            />
-                            <MyIcon
-                              v-if="projectsStore.isProjectPinned(group.cwd)"
-                              name="Top"
-                              class="wb-group-top"
-                              :title="t('omp.taskPin')"
                             />
                           </button>
                           <span class="wb-group-metrics">
@@ -2352,7 +2552,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                               type="button"
                               class="wb-group-tool"
                               :aria-label="`${t('omp.openFileTree')}: ${group.project}`"
-                              @click="openFileTree(group.cwd)"
+                              @click="openFileTree(remoteWorkspaceOfGroup(group) ?? group.cwd, group.cwd)"
                             >
                               <MyIcon name="FileTree" />
                             </button>
@@ -2362,7 +2562,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                               type="button"
                               class="wb-group-add"
                               :aria-label="`${t('omp.newSessionInProject')}: ${group.project}`"
-                              @click="newSessionInProject(group.cwd)"
+                              @click="newSessionInProject(remoteWorkspaceOfGroup(group) ?? group.cwd, group.cwd)"
                             >
                               <MyIcon name="Plus" />
                             </button>
@@ -2416,6 +2616,8 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                             :run-title="sessionRunTitle(task.id)"
                             :time-text="timeLabel(task.modified)"
                             :persona="sessionPersonaLabel(task.id)"
+                            :remote-label="task.remoteHostName || remoteIdentityOfTask(task.id)?.hostId"
+                            :remote-tip="task.remoteWorkspace || remoteIdentityOfTask(task.id)?.workspace"
                             :selectable="batchCwd === group.cwd"
                             :selected="batchSelected.has(task.id)"
                             :menu-items="sessionMenuItems(task.id)"
@@ -2432,7 +2634,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
                                 :current="projectsStore.sessionLabelOf(task.id)"
                                 scope="session"
                                 :label="item.label ?? ''"
-                                @command="(sub: MyDropdownItem) => applyLabel(task.id, sub)"
+                                @command="(sub: MyDropdownItem) => applyLabel(task, sub)"
                               />
                               <template v-else>{{ item.label }}</template>
                             </template>
@@ -2497,7 +2699,9 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
           :run-title="sessionRunTitle(entry.task.id)"
           :time-text="timeLabel(entry.task.modified)"
           :persona="sessionPersonaLabel(entry.task.id)"
-          :project-name="projectsStore.projectNameOf(entry.cwd)"
+          :project-name="projectsStore.projectNameOf(entry.task.remoteHostId ? entry.task.cwd : entry.cwd)"
+          :remote-label="entry.task.remoteHostName || remoteIdentityOfTask(entry.task.id)?.hostId"
+          :remote-tip="entry.task.remoteWorkspace || remoteIdentityOfTask(entry.task.id)?.workspace"
           :selectable="batchCwd === entry.cwd"
           :selected="batchSelected.has(entry.task.id)"
           :menu-items="sessionMenuItems(entry.task.id)"
@@ -2514,7 +2718,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
               :current="projectsStore.sessionLabelOf(entry.task.id)"
               scope="session"
               :label="item.label ?? ''"
-              @command="(sub: MyDropdownItem) => applyLabel(entry.task.id, sub)"
+              @command="(sub: MyDropdownItem) => applyLabel(entry.task, sub)"
             />
             <template v-else>{{ item.label }}</template>
           </template>
@@ -2596,6 +2800,8 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
             :categories="perfCategories"
             :top="perfTop"
             :sessions="perfSessions"
+            :daemon-units="perfDaemonUnits"
+            :daemon-available="perfDaemonAvailable"
             :session-titles="perfSessionTitles"
           />
         </template>
@@ -2852,7 +3058,10 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
      无条件加会让桌面顶排与项目栏错位。必须写在 padding 简写之后，
      否则 padding-top 被简写重置回 0。 */
   @media (max-width: 820px) {
-    height: calc(var(--chrome-top-height) + env(safe-area-inset-top, 0px));
+    flex-wrap: wrap;
+    height: auto;
+    min-height: calc(var(--chrome-top-height) + env(safe-area-inset-top, 0px));
+    padding: env(safe-area-inset-top, 0px) $space-1 $space-1;
     padding-top: env(safe-area-inset-top, 0px);
   }
   font-size: $fs-md;
@@ -3202,7 +3411,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
   line-height: 16px;
   text-align: center;
   background: var(--accent);
-  color: #fff;
+  color: var(--accent-fg);
 }
 
 .wb-kbd {
@@ -3333,6 +3542,12 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
   gap: $space-1;
   width: 100%;
   min-width: 0;
+
+  /* 与会话行同款：18% 标注色铺满组头，左侧 2px 描边补充边界。 */
+  &.has-label {
+    background: color-mix(in srgb, var(--label-color) 18%, transparent);
+    box-shadow: inset 2px 0 0 var(--label-color);
+  }
 }
 
 .wb-group-title {
@@ -3531,6 +3746,11 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
   font-size: $fs-sm;
   color: var(--text-secondary);
   cursor: context-menu;
+
+  &.has-label {
+    background: color-mix(in srgb, var(--label-color) 18%, transparent);
+    box-shadow: inset 2px 0 0 var(--label-color);
+  }
 }
 
 /* 项目子头折叠按钮：与项目视图组头同款交互，只是去掉了 600 字重
@@ -3678,21 +3898,22 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
   white-space: nowrap;
 }
 
-/* 项目颜色标注：项目名左侧 2px 竖条。与会话标注同源（--label-* 令牌），
-   只是项目这一层不放整行底色——分组头已经有玻璃底与读数区，再铺一层会糊。 */
-.wb-group-label-bar {
+/* 远程项目的应用类型图标：占位与类型徽标同级（远程项目不显示业务类型） */
+.wb-group-remote {
   flex-shrink: 0;
-  width: 2px;
-  height: 12px;
-  border-radius: $radius-full;
-  background: var(--label-color);
+  font-size: var(--font-size-metadata);
 }
 
-/* 项目置顶标记：与折叠箭头同级的小图钉（会话置顶同款 Top） */
+/* 项目置顶标记：与会话置顶同款 Top，标题字重补第二条置顶线索。 */
 .wb-group-top {
   flex-shrink: 0;
   font-size: var(--font-size-metadata);
   color: var(--accent);
+}
+
+.wb-group-head:has(.wb-group-top) .wb-group-name,
+.wb-tag-project-head:has(.wb-group-top) .wb-tag-project-name {
+  font-weight: 600;
 }
 
 /* 已绑定专家团：项目名前的机器人图标（两处项目头共用同一个类） */
@@ -3990,5 +4211,33 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
 .pd-tags-empty {
   font-size: $fs-sm;
   color: var(--text-tertiary);
+}
+
+/* 窄屏抽屉：顶排工具键改为 44px 触控目标；更窄时允许自然换行。 */
+@media (max-width: 820px) {
+  .wb-app-mark,
+  .wb-logo-flex {
+    display: none;
+  }
+
+  .wb-logo-tools {
+    width: 100%;
+    justify-content: space-between;
+    gap: 0;
+  }
+
+  .wb-logo-tools button,
+  .wb-tool-btn,
+  .wb-group-tool,
+  .wb-group-add,
+  .wb-feedback {
+    width: 44px;
+    height: 44px;
+  }
+
+  .wb-action,
+  .wb-version {
+    min-height: 44px;
+  }
 }
 </style>

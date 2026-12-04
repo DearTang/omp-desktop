@@ -30,7 +30,7 @@ node "$SKILL_DIR/scripts/package-tauri.mjs" all              # 完整流水线
 node "$SKILL_DIR/scripts/package-tauri.mjs" all --test
 ```
 
-版本号 = 当前版本号 + `-test`（如 `1.79.0` → `1.79.0-test`），经 `tauri --config`
+版本号 = 当前版本号 + `-test`（如 `2.2.1` → `2.2.1-test`），经 `tauri --config`
 覆盖注入构建进程，**不写回** `Cargo.toml` / `package.json` / `tauri.conf.json` /
 `CHANGELOG.md` / 暂存区。不提交、不推送、不打 tag、不发 Release。
 
@@ -85,15 +85,17 @@ Gitee 发布。每步开始时先报幕（保持透明）。脚本的每一步�
    - 小节已存在时只补缺失条目，不插第二个同名小节（解析器取第一个匹配）。
    - 完整性检查：`git diff --stat <baseline>..HEAD`（baseline 取暂存文件的
      `baseline:` 行）——有变更文件未被条目覆盖就补。
-4. **构建安装包** — 按所在平台构建：Windows 跑 `pnpm tauri:build`（NSIS；自带前端
-   构建，`__APP_VERSION__` 随之烤进产物），产物在
+4. **构建双端前端与安装包** — 发布前必须执行 `pnpm build:web`，一次生成共享
+   `BUILD_ID` 的 `dist/` 与 `dist-mobile/`，任一端失败即停止发布。随后按所在平台构建：
+   Windows 跑 `pnpm tauri:build`（NSIS；自带前端构建），产物在
    `G:/Rust/cargo_target/release/bundle/nsis/*-setup.exe`；Linux 跑
    `pnpm tauri:build:linux`（deb，自带前端构建），产物在
    `target/release/bundle/deb/*.deb`（实际路径以 `cargo metadata` 为准）。
    Linux 上没有 makensis，构建不出 NSIS——两端产物按渠道区分，见第 6 步。
    - **构建是否可跳过**：只有安装器比工作区里最新的一次源码改动还新，才复用已有产物。
      不能拿 `dist/version.json` 比 mtime——它和安装器同一次构建写出，比了恒成立，
-     等于永远跳过构建。
+     等于永远跳过构建。复用安装器前仍须单独执行 `pnpm build:web`，确保远程端不是旧产物；
+     发布脚本会校验两端 `semver` 与 `buildId` 一致。
    - **失败自动重试**：判定为瞬时故障（文件被占用、杀软锁、网络抖动）重试至多 3 次；
      编译错误这类真失败一次就停。Windows 上「拒绝访问 (os error 5)」多为杀软锁住
      NSIS 工具链，删掉 `%LOCALAPPDATA%\tauri\nsis-3.13` 后重跑即可。
@@ -136,5 +138,8 @@ Gitee 发布。每步开始时先报幕（保持透明）。脚本的每一步�
 
 ## 注意
 
+- **desktop-only 仅限 Rust 紧急修复**：不改前端、不涉及远程 Web 端时，可跳过双端前端构建，
+  但必须由用户明确确认这是 Rust 紧急修复；任何前端、样式、依赖或路由改动都不适用。
+  确需跳过时给发布脚本追加 `--desktop-only`，否则缺少 `dist-mobile` 会直接失败。
 - 该 tag 的 release 已存在 → 创建会报错，如实报告即可，**不要删除后重建**。
 - 本授权**仅**在显式「打包」流程内生效，不外延到其他任务。

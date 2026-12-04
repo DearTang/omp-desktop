@@ -17,6 +17,7 @@ let ptySeq = 0
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { listenChannel } from '@/api/omp/bridge'
 import { resizePty, sendPtyInput, startPty, stopPty } from '@/api/omp/commands'
+import { logError, logInfo } from '@/services/logger'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { useOmpTerminalStore } from '@/stores/modules/omp-terminal'
 import { useGlobalStore } from '@/stores/modules/global'
@@ -78,16 +79,21 @@ function decodeBase64(data: string): Uint8Array {
   return bytes
 }
 
+function logPtyError(action: string, error: unknown): void {
+  logError('terminal', 'PTY 操作失败', { tabId: props.tabId, ptyId, action, message: error instanceof Error ? error.message : String(error) })
+}
+
 function fitTerminal() {
   if (!terminal || !fitAddon || !containerRef.value) return
   try {
     fitAddon.fit()
-  } catch {
+  } catch (error) {
     // 容器尺寸为 0 时 fit 会抛错，忽略等下次
+    logPtyError('fit', error)
     return
   }
   if (running) {
-    void resizePty(ptyId, terminal.cols, terminal.rows).catch(() => undefined)
+    void resizePty(ptyId, terminal.cols, terminal.rows).catch((error) => logPtyError('resize', error))
   }
 }
 
@@ -108,7 +114,7 @@ function teardown(): void {
   unlisteners = []
   resizeObserver?.disconnect()
   resizeObserver = null
-  if (running) void stopPty(ptyId).catch(() => undefined)
+  if (running) void stopPty(ptyId).catch((error) => logPtyError('stop', error))
   running = false
   // 组件内的 running 只是给 resizePty/stopPty 兜底的局部量，外部看不见；
   // 顶栏终端按钮的运行态走 store，这里同步销账，否则卸载后按钮会一直亮着「运行中」
@@ -147,7 +153,7 @@ onMounted(async () => {
   )
 
   terminal.onData((data) => {
-    if (running) void sendPtyInput(ptyId, data).catch(() => undefined)
+    if (running) void sendPtyInput(ptyId, data).catch((error) => logPtyError('input', error))
   })
 
   resizeObserver = new ResizeObserver(() => fitTerminal())
@@ -178,6 +184,7 @@ onMounted(async () => {
   }
   unlisteners = [offOutput, offExit]
 
+  const startedAt = performance.now()
   try {
     await startPty({
       tabId: ptyId,
@@ -187,7 +194,7 @@ onMounted(async () => {
       rows: terminal.rows,
     })
     if (disposed) {
-      void stopPty(ptyId).catch(() => undefined)
+      void stopPty(ptyId).catch((error) => logPtyError('stop', error))
       return
     }
     // 进程可能已经退出了（见 exitSeen）：再登记就是一颗永远灭不掉的假绿点
@@ -196,7 +203,9 @@ onMounted(async () => {
     terminalStore.markRunning(props.tabId, props.cwd, props.ownerKey)
     terminal.focus()
     scheduleAutoRun()
+    logInfo('terminal', 'PTY 启动成功', { tabId: props.tabId, ptyId, durationMs: Math.round(performance.now() - startedAt) })
   } catch (error) {
+    logPtyError('start', error)
     terminal.write(`\r\n\x1b[31m${error instanceof Error ? error.message : 'PTY 启动失败'}\x1b[0m\r\n`)
   }
 })
@@ -210,7 +219,7 @@ function scheduleAutoRun() {
   if (autoRunTimer !== null) clearTimeout(autoRunTimer)
   autoRunTimer = setTimeout(() => {
     autoRunTimer = null
-    if (running) void sendPtyInput(ptyId, `${command}\r`).catch(() => undefined)
+    if (running) void sendPtyInput(ptyId, `${command}\r`).catch((error) => logPtyError('input', error))
   }, 800)
 }
 

@@ -92,9 +92,13 @@ async function remove(account: OmpLogoutAccount): Promise<void> {
   if (!confirmed) return
   removingId.value = account.credentialId
   try {
-    const remainingSource = await active.logoutProvider(target.id, account.credentialId)
+    const { remainingSource, signOutError } = await active.logoutProvider(target.id, account.credentialId)
     toast(t('omp.logoutSuccess'), { type: 'success' })
     emit('changed')
+    if (signOutError) {
+      // 本地凭据已删，但供应商未确认撤销：不能把「已删除」说成「已完全登出」
+      toast(`${t('omp.logoutRevokeFailed')}${signOutError}`, { type: 'warning' })
+    }
     if (remainingSource) {
       // 仍有其它凭据生效：说清楚来源，避免用户以为没删掉
       toast(t('omp.logoutRemaining', { source: remainingSource }), { type: 'warning' })

@@ -30,6 +30,7 @@ mod notify_sound;
 mod omp_bin;
 mod omp_config;
 mod omp_env;
+mod omp_session_timeline;
 mod openrouter;
 mod path_guard;
 mod perf;
@@ -42,6 +43,9 @@ mod secret_store;
 mod pty;
 mod quota;
 mod remote;
+mod remote_host;
+mod remote_fs;
+mod hermes;
 mod session_inject;
 mod session_process;
 mod session_plan;
@@ -279,6 +283,7 @@ pub fn run() {
             Ok(())
         })
         .manage(agent::AgentRegistry::default())
+        .manage(std::sync::Arc::new(hermes::HermesTunnels::default()))
         .manage(workflow::WorkflowRuntime::default())
         .manage(pty::PtyRegistry::default())
         // 桌宠右键原生菜单（pet::pet_open_menu 弹出）：选择结果转给桌宠前端处理。
@@ -338,6 +343,7 @@ pub fn run() {
                 omp_env::omp_gc_apply,
                 omp_env::omp_commit_generate,
                 apps::open_in_app,
+                apps::open_file,
                 apps::pick_directory,
                 apps::read_omp_blob,
                 apps::open_html_export,
@@ -350,6 +356,7 @@ pub fn run() {
                 clipboard_files::clipboard_file_paths,
                 usage::get_usage_stats,
                 perf::app_perf_snapshot,
+                perf::omp_daemon_units,
                 capabilities::list_capabilities,
                 capabilities::save_subagent,
                 capabilities::delete_subagent,
@@ -478,6 +485,7 @@ pub fn run() {
                 logging::app_log_settings,
                 logging::app_log_tail,
                 logging::set_log_retention,
+                logging::remote_client_log,
                 app_update::fetch_releases_page,
                 app_update::download_app_update,
                 app_update::install_app_update,
@@ -528,6 +536,25 @@ pub fn run() {
                 float::ball_leave,
                 windows_terminal::read_windows_terminal_font,
                 remote::remote_snapshot,
+                remote_host::remote_host_list,
+                remote_host::remote_host_save,
+                remote_host::remote_host_remove,
+                remote_host::remote_host_probe,
+                remote_host::remote_host_list_dirs,
+                remote_host::remote_path_resolve,
+                remote_host::remote_host_import_ssh_config,
+                remote_host::remote_host_fingerprint,
+                remote_host::remote_host_trust,
+                remote_fs::remote_file_read,
+                remote_fs::remote_file_write,
+                remote_fs::remote_search_files,
+                remote_fs::remote_git_status,
+                remote_fs::remote_git_diff,
+                remote_fs::remote_sessions_list,
+                hermes::hermes_config_get,
+                hermes::hermes_config_save,
+                hermes::hermes_gateway_attach,
+                hermes::hermes_gateway_disconnect,
                 remote::remote_update_config,
                 remote::remote_set_enabled,
                 remote::remote_refresh,
@@ -545,6 +572,7 @@ pub fn run() {
                 remote::remote_session_pull,
                 remote::session_lease_probe,
                 remote::remote_cmd_send,
+                omp_session_timeline::read_omp_session_timeline,
                 git::git_remote_url,
                 show_main_window,
                 notify_sound::play_done_sound,
@@ -563,6 +591,7 @@ pub fn run() {
                 tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
                     workflow::interrupt_all(app, app.state::<workflow::WorkflowRuntime>().inner());
                     agent::kill_all(app);
+                    hermes::kill_all(app.state::<std::sync::Arc<hermes::HermesTunnels>>().inner());
                     pty::kill_all(app);
                 }
                 _ => {}

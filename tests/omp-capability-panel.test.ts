@@ -36,6 +36,7 @@ vi.mock('@/services/omp/skill-commands', () => ({
 function mountPanel(patch: {
   commands?: { name: string; description: string; source: string }[]
   mcpMounted?: AgentStatus['mcpMounted']
+  runtimeTools?: AgentStatus['runtimeTools']
   /** 会话已产出状态帧（omp 的 sessionId 就位）：静默失败警示的前提 */
   sessionId?: string
   statuses?: AgentStatus extends never ? never : { key: string; text: string }[]
@@ -45,6 +46,7 @@ function mountPanel(patch: {
 }) {
   const state = createTranscriptState()
   state.status.mcpMounted = patch.mcpMounted ?? []
+  state.status.runtimeTools = patch.runtimeTools ?? []
   state.status.sessionId = patch.sessionId ?? ''
   return mount(CapabilityPanel, {
     props: {
@@ -90,6 +92,66 @@ describe('能力面板', () => {
     // 非 skill 来源的命令不进技能段
     expect(w.text()).not.toContain('export')
     expect(w.text()).toContain('极简编码风格约束')
+  })
+
+  it('运行时能力区从 dumpTools 展示五类底层能力状态', () => {
+    const w = mountPanel({
+      runtimeTools: [
+        { name: 'browser', description: '浏览器' },
+        { name: 'computer', description: '计算机' },
+        { name: 'web_search', description: '搜索' },
+        { name: 'memory_edit', description: '记忆' },
+        { name: 'eval', description: '工作流' },
+      ],
+    })
+    const rows = w.findAll('.runtime-row')
+    expect(rows).toHaveLength(5)
+    expect(rows.map((row) => row.text()).join(' ')).toContain('工具已挂载')
+    expect(w.text()).toContain('浏览器')
+    expect(w.text()).toContain('记忆')
+  })
+
+  it('运行时能力区在工具缺失时回落到命令可用，并只暴露只读动作', async () => {
+    const w = mountPanel({
+      commands: [
+        { name: 'browser', description: '', source: 'builtin' },
+        { name: 'memory', description: '', source: 'builtin' },
+        { name: 'workflows', description: '', source: 'extension' },
+      ],
+    })
+    expect(w.text()).toContain('命令可用')
+    expect(w.text()).toContain('未启用')
+    const actions = w.findAll('.runtime-action')
+    expect(actions).toHaveLength(3)
+    await actions[0]!.trigger('click')
+    expect(w.emitted('run-command')?.[0]).toEqual(['/browser'])
+  })
+
+  it('真实 omp 19.4.0 快照按工具 / 命令分流展示五类能力与入口', async () => {
+    const w = mountPanel({
+      runtimeTools: ['ask', 'bash', 'edit', 'eval', 'glob', 'grep', 'read', 'task', 'todo', 'wait', 'web_search', 'write'].map(
+        (name) => ({ name, description: '' }),
+      ),
+      commands: [
+        { name: 'browser', description: 'Toggle browser eval-prelude headless vs visible mode', source: 'builtin' },
+        { name: 'computer', description: 'Toggle computer use for this session', source: 'builtin' },
+        { name: 'tools', description: 'Show available tools', source: 'builtin' },
+        { name: 'memory', description: 'Manage memory', source: 'builtin' },
+        { name: 'workflows', description: 'Manage workflow runs', source: 'extension' },
+      ],
+    })
+    const rows = w.findAll('.runtime-row')
+    expect(rows.map((row) => row.find('.entry-meta').text())).toEqual([
+      '命令可用',
+      '命令可用',
+      '工具已挂载',
+      '命令可用',
+      '工具已挂载',
+    ])
+    const actions = w.findAll('.runtime-action')
+    expect(actions).toHaveLength(5)
+    await actions[4]!.trigger('click')
+    expect(w.emitted('run-command')?.[0]).toEqual(['/workflows'])
   })
 
   it('技能兜底清单（引擎未上报）要标明口径，不冒充本会话可用集合', async () => {
@@ -225,7 +287,7 @@ describe('能力面板', () => {
     await Promise.resolve()
     await Promise.resolve()
     // 默认视图（不切 tab）：运行态清单里同时有工具数与调用次数
-    const listText = w.find('.entry-list').text()
+    const listText = w.find('.mcp-usage-list').text()
     expect(listText).toContain('obsidian')
     expect(listText).toContain('2 个工具')
     expect(listText).toContain('8.1K')
@@ -412,14 +474,21 @@ describe('能力面板 · 状态条接线（源码契约）', () => {
     expect(PANE).toContain('popper-class="capability-panel-popper"')
   })
 
-  it('开关归会话显示状态，打开时补拉一次引擎状态', () => {
+  it('开关归会话显示状态，打开时补拉引擎状态与命令清单', () => {
     expect(PANE).toContain('sessionUi.value.capabilityPanelOpen')
-    expect(PANE).toMatch(/watch\(capabilityPanelVisible[\s\S]{0,200}refreshState/)
+    expect(PANE).toMatch(/watch\(capabilityPanelVisible[\s\S]{0,260}refreshState/)
+    expect(PANE).toMatch(/watch\(capabilityPanelVisible[\s\S]{0,320}refreshCommands/)
+  })
+
+  it('远程会话不挂载能力面板，避免暴露本地浏览器 / 计算机控制入口', () => {
+    const popover = PANE.match(/<MyPopover[\s\S]*?capability-panel-popper[\s\S]*?<\/MyPopover>/)?.[0] ?? ''
+    expect(popover).toContain('v-if="!props.remoteSession"')
   })
 })
 
 describe('本会话 MCP 开关 · 宿主接线（源码契约）', () => {
   const WORKBENCH = readFileSync('src/views/workbench/index.vue', 'utf8')
+  const SESSIONS = readFileSync('src/views/workbench/components/use-workbench-sessions.ts', 'utf8')
 
   /**
    * 覆盖表决定「这个会话加载哪些服务器」，但引擎只在重启 / `/mcp reload` 时
@@ -427,7 +496,7 @@ describe('本会话 MCP 开关 · 宿主接线（源码契约）', () => {
    * 待应用项，界面会长期停在目标态而进程仍是旧集合。
    */
   it('忙时先写覆盖表再登记待应用，且提示「回合结束后生效」', () => {
-    const fn = WORKBENCH.match(/async function onToggleSessionMcp[\s\S]*?\n}/)?.[0] ?? ''
+    const fn = SESSIONS.match(/async function onToggleSessionMcp[\s\S]*?\n}/)?.[0] ?? ''
     expect(fn, '应存在 onToggleSessionMcp').not.toBe('')
     const busyBlock = fn.match(/if \(isSessionBusy\(session\)\) \{[\s\S]*?\n  \}/)?.[0] ?? ''
     expect(busyBlock, '应保留忙碌分支').not.toBe('')
@@ -439,7 +508,7 @@ describe('本会话 MCP 开关 · 宿主接线（源码契约）', () => {
   })
 
   it('会话空闲后由轮询把待应用项落进引擎', () => {
-    const drain = WORKBENCH.match(/async function drainPendingMcpApply[\s\S]*?\n}/)?.[0] ?? ''
+    const drain = SESSIONS.match(/async function drainPendingMcpApply[\s\S]*?\n}/)?.[0] ?? ''
     expect(drain, '应存在 drainPendingMcpApply').not.toBe('')
     expect(drain).toContain('isSessionBusy(session)')
     expect(drain).toContain('clearMcpApplyPending(taskId)')
@@ -447,11 +516,11 @@ describe('本会话 MCP 开关 · 宿主接线（源码契约）', () => {
   })
 
   it('启动路径把解析后的允许集交给 startAgent', () => {
-    expect(WORKBENCH).toMatch(/mcpAllowed:\s*resolveSessionMcpAllowed\(/)
+    expect(SESSIONS).toMatch(/mcpAllowed:\s*options\.remoteHostId\s*\?\s*undefined\s*:\s*resolveSessionMcpAllowed\(/)
   })
 
   it('关闭会话时同批清掉待应用项', () => {
-    expect(WORKBENCH).toContain('clearMcpApplyPending(task.taskId)')
+    expect(SESSIONS).toContain('clearMcpApplyPending(task.taskId)')
   })
 
   /**
@@ -460,9 +529,9 @@ describe('本会话 MCP 开关 · 宿主接线（源码契约）', () => {
    * --resume 复活它）。自动应用路径才是该跳过的那一侧。
    */
   it('进程已退出的会话只在自动路径跳过重启', () => {
-    const fn = WORKBENCH.match(/async function restartTaskSession[\s\S]*?\n}/)?.[0] ?? ''
+    const fn = SESSIONS.match(/async function restartTaskSession[\s\S]*?\n}/)?.[0] ?? ''
     expect(fn, '应存在 restartTaskSession').not.toBe('')
-    expect(fn).toMatch(/if \(quiet && session\.state\.status\.exitCode !== null\) return 'failed'/)
+    expect(fn).toMatch(/if \(quiet && session\?\.state\.status\.exitCode !== null\) return 'failed'/)
   })
 })
 

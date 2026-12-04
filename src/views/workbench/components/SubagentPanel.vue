@@ -131,7 +131,16 @@ async function steerSubagent(): Promise<void> {
     steerText.value = ''
     toast(t('omp.subagentSteerSent'), { type: 'success' })
   } catch (error) {
-    toast(`${t('omp.subagentSteerFailed')}${error instanceof Error ? error.message : String(error)}`, { type: 'error' })
+    const message = error instanceof Error ? error.message : String(error)
+    // 引擎只接受 running/pending 的子智能体；结束时快照可能仍停在 running，
+    // 刷新一次把面板状态纠正回来，避免用户对着已经结束的项连续重试。
+    await session.refreshSubagents().catch(() => undefined)
+    toast(
+      /not running/i.test(message)
+        ? t('omp.subagentSteerFinished')
+        : `${t('omp.subagentSteerFailed')}${message}`,
+      { type: 'error' },
+    )
   } finally {
     actingId.value = ''
   }

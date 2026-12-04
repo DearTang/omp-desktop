@@ -9,7 +9,8 @@ const candidate: EvolutionCandidate = {
   days: 2,
   firstSeen: 1,
   lastSeen: 2,
-  samples: [{ cmd: 'dir | head', err: "'head' 不是内部或外部命令", ts: 1, cwd: 'F:/p' }],
+  samples: [{ cmd: 'dir | head', err: "'head' 不是内部或外部命令", ts: 1, cwd: 'F:/p', ompVersion: '18.12.2', appBuild: 'build-1' }],
+  unknownVersionIncluded: false,
 }
 
 describe('演化蒸馏输出的读侧解析', () => {
@@ -42,7 +43,26 @@ describe('演化蒸馏输出的读侧解析', () => {
     expect(suggestion!.text).toBe('Windows 无 head')
     expect(suggestion!.id).toBe(`evo-user-evolved-${candidate.fp.replace(/[^\w-]/g, '-')}`)
     expect(suggestion!.lineNo).toBe(0)
-    expect(suggestion!.evidence).toEqual([])
+    expect(suggestion!.evidence).toEqual(candidate.samples)
+    expect(suggestion!.appliedAppBuild).toBe('')
+    expect(suggestion!.appliedOmpVersion).toBe('')
+  })
+
+  it('手动证据只取当前候选最多 3 条，不采信模型伪造样本', () => {
+    const samples = [1, 2, 3, 4].map((ts) => ({
+      cmd: `cmd-${ts}`,
+      err: `err-${ts}`,
+      ts,
+      cwd: 'F:/p',
+      ompVersion: '18.12.2',
+      appBuild: 'build-1',
+    }))
+    const suggestion = toSuggestion(
+      { text: 'Windows 无 head', evidence: [{ cmd: 'forged', err: 'forged' }] },
+      { ...candidate, samples },
+    )
+    expect(suggestion!.evidence).toEqual(samples.slice(0, 3))
+    expect(suggestion!.evidence).not.toContainEqual({ cmd: 'forged', err: 'forged' })
   })
 
   it('正文为空或非对象时返回 null', () => {

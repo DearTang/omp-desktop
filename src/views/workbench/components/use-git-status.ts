@@ -9,11 +9,16 @@
  * 空跑到缓存被 LRU 淘汰。
  */
 import { onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch, type Ref } from 'vue'
+import { canInvokeCommands } from '@/api/omp/bridge'
 import { gitStatus } from '@/api/omp/commands'
+import { remoteGitStatus, type RemoteFileScope } from '@/services/omp/remote-dev'
 import {
   GIT_WORKSPACE_CHANGED_EVENT,
+  buildDirCounts,
   workspaceStatusOf,
+  type WorkspaceChange,
   type WorkspaceGitStatus,
+  toWorkspaceRelative,
 } from '@/services/omp/git-workspace'
 
 const AUTO_REFRESH_MS = 20_000
@@ -28,7 +33,7 @@ export interface WorkspaceGitStatusSource {
   refresh: () => Promise<void>
 }
 
-export function useWorkspaceGitStatus(cwd: () => string | undefined): WorkspaceGitStatusSource {
+export function useWorkspaceGitStatus(cwd: () => string | undefined, scope?: () => RemoteFileScope | undefined): WorkspaceGitStatusSource {
   const status = ref<WorkspaceGitStatus | null>(null)
   const failed = ref(false)
   /** 拉取代数：迟到的旧工作区响应必须丢弃而不是覆盖新状态 */
@@ -38,7 +43,8 @@ export function useWorkspaceGitStatus(cwd: () => string | undefined): WorkspaceG
 
   async function refresh(): Promise<void> {
     const dir = cwd()
-    if (!dir) {
+    const remote = scope?.()
+    if (!dir || (!remote && !canInvokeCommands())) {
       // 在途的旧工作区响应作废，否则迟到后会把刚清空的 status 盖回去
       generation += 1
       status.value = null
@@ -46,9 +52,34 @@ export function useWorkspaceGitStatus(cwd: () => string | undefined): WorkspaceG
     }
     const current = ++generation
     try {
-      const next = await gitStatus(dir)
+      const next: WorkspaceGitStatus = remote
+        ? await remoteGitStatus(remote).then((result) => {
+            const changes = new Map<string, WorkspaceChange>()
+            for (const change of result.changes) {
+              const path = toWorkspaceRelative(result.repoRoot, remote.workspace, change.path)
+              if (!path) continue
+              changes.set(path, {
+                path,
+                kind: change.kind as WorkspaceChange['kind'],
+                section: change.section as WorkspaceChange['section'],
+                added: 0,
+                removed: 0,
+              })
+            }
+            return {
+              isRepository: result.isRepository,
+              branch: result.branch || null,
+              detached: false,
+              ahead: 0,
+              behind: 0,
+              operation: null,
+              changes,
+              dirCounts: buildDirCounts(changes.keys()),
+            }
+          })
+        : workspaceStatusOf(await gitStatus(dir), dir)
       if (current !== generation) return
-      status.value = workspaceStatusOf(next, dir)
+      status.value = next
       failed.value = false
     } catch {
       if (current !== generation) return
@@ -56,17 +87,24 @@ export function useWorkspaceGitStatus(cwd: () => string | undefined): WorkspaceG
     }
   }
 
+  function syncTimer(): void {
+    if (timer !== null) {
+      clearInterval(timer)
+      timer = null
+    }
+    if (!running || scope?.()) return // 远程按需刷新，避免周期 SSH 连接
+    timer = setInterval(() => {
+      // 后台窗口不白跑；agent 批量写文件时轮询最吵（与 GitPanel 同口径）
+      if (!document.hidden) void refresh()
+    }, AUTO_REFRESH_MS)
+  }
+
   function start(): void {
     // 首挂时 onMounted 与 onActivated 连着各调一次：第二次直接跳过，不多拉一遍 status
     if (running) return
     running = true
     void refresh()
-    if (timer === null) {
-      timer = setInterval(() => {
-        // 后台窗口不白跑；agent 批量写文件时轮询最吵（与 GitPanel 同口径）
-        if (!document.hidden) void refresh()
-      }, AUTO_REFRESH_MS)
-    }
+    syncTimer()
   }
 
   function stop(): void {
@@ -94,10 +132,16 @@ export function useWorkspaceGitStatus(cwd: () => string | undefined): WorkspaceG
     window.removeEventListener(GIT_WORKSPACE_CHANGED_EVENT, onWorkspaceChanged)
   })
 
-  watch(cwd, () => {
-    status.value = null
-    if (running) void refresh()
-  })
+  watch(
+    () => [cwd(), scope?.()?.hostId, scope?.()?.workspace] as const,
+    () => {
+      status.value = null
+      failed.value = false
+      if (!running) return
+      void refresh()
+      syncTimer()
+    },
+  )
 
   return { status, failed, refresh }
 }

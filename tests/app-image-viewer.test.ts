@@ -6,7 +6,7 @@
  * happy-dom 不做布局：naturalWidth 用 defineProperty 桩，期望缩放按
  * window.innerWidth/Height 现场推算（别拿本机视口当常量，会随环境漂）。
  */
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { readdirSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { nextTick } from 'vue'
@@ -26,9 +26,9 @@ function readSource(relativePath: string): string {
 
 const VIEWER_PADDING = 48
 
-function mountViewer(urls: string[] = ['data:image/png;base64,a', 'data:image/png;base64,b']) {
+function mountViewer(urls: string[] = ['data:image/png;base64,a', 'data:image/png;base64,b'], opener: HTMLElement | null = null) {
   const wrapper = mount(AppImageViewer, {
-    props: { urls },
+    props: { urls, opener },
     global: { plugins: [i18n] },
     attachTo: document.body,
   })
@@ -50,13 +50,31 @@ function setImageNaturalSize(width: number, height: number): void {
   img.dispatchEvent(new Event('load'))
 }
 
-async function openWithImage(width: number, height: number): Promise<ReturnType<typeof mountViewer>> {
-  const wrapper = mountViewer()
+async function openWithImage(width: number, height: number, opener: HTMLElement | null = null) {
+  const wrapper = mountViewer(undefined, opener)
   await nextTick()
   setImageNaturalSize(width, height)
   await nextTick()
   return wrapper
 }
+
+/** happy-dom 无真实 PointerEvent 布局，固定视口和事件坐标做确定性几何验证 */
+function pointer(type: string, pointerId: number, clientX: number, clientY: number): Event {
+  const event = new MouseEvent(type, { bubbles: true, clientX, clientY })
+  Object.defineProperties(event, { pointerId: { value: pointerId }, pointerType: { value: 'touch' } })
+  return event
+}
+
+function transformOf(image: HTMLImageElement): { scale: number; x: number; y: number } {
+  const match = /translate\(-50%, -50%\) translate\(([-\d.]+)px, ([-\d.]+)px\) scale\(([-\d.]+)\)/.exec(image.style.transform)
+  if (!match) throw new Error(`无法解析 transform: ${image.style.transform}`)
+  return { x: Number(match[1]), y: Number(match[2]), scale: Number(match[3]) }
+}
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  document.body.innerHTML = ''
+})
 
 function scaleText(): string {
   return viewerEl().querySelector<HTMLElement>('.viewer-scale')?.textContent?.trim() ?? ''
@@ -135,6 +153,103 @@ describe('AppImageViewer 图片查看器', () => {
     await nextTick()
     expect(third.emitted('close')).toBeUndefined()
     third.unmount()
+  })
+
+  it('双指距离按比例缩放，两指中点保持不动；抬手不误关闭或遗留 dragging', async () => {
+    const width = 1200
+    const height = 1200
+    const wrapper = mountViewer(['data:image/png;base64,a'])
+    await nextTick()
+    setImageNaturalSize(400, 200)
+    await nextTick()
+    const stage = viewerEl()
+    const image = stage.querySelector<HTMLImageElement>('.viewer-image')!
+    vi.spyOn(stage, 'getBoundingClientRect').mockReturnValue({ left: 0, top: 0, width, height } as DOMRect)
+
+    const before = transformOf(image)
+    const initialScale = Math.min(
+      Math.max(120, window.innerWidth - VIEWER_PADDING * 2) / 400,
+      Math.max(120, window.innerHeight - VIEWER_PADDING * 2) / 200,
+    )
+    expect(before.scale).toBeCloseTo(initialScale)
+    const a = { x: width / 2 - 50, y: height / 2 }
+    const b = { x: width / 2 + 50, y: height / 2 }
+    stage.dispatchEvent(pointer('pointerdown', 1, a.x, a.y))
+    stage.dispatchEvent(pointer('pointerdown', 2, b.x, b.y))
+    // 中点移到 (500, 240)，距离从 100 变为 sqrt(200² + 80²)
+    stage.dispatchEvent(pointer('pointermove', 1, 400, 200))
+    stage.dispatchEvent(pointer('pointermove', 2, 600, 280))
+    await nextTick()
+
+    const after = transformOf(image)
+    const distanceRatio = Math.hypot(200, 80) / 100
+    expect(after.scale).toBeCloseTo(before.scale * distanceRatio)
+    // 初始中点在画布中心；缩放后图片中心 Offset 应等于新中点相对画布中心的位移
+    expect(after.x).toBeCloseTo(-100)
+    expect(after.y).toBeCloseTo(-360)
+    expect(stage.classList.contains('is-dragging')).toBe(false)
+
+    stage.dispatchEvent(pointer('pointerup', 1, 400, 200))
+    await nextTick()
+    expect(wrapper.emitted('close')).toBeUndefined()
+    expect(stage.classList.contains('is-dragging')).toBe(true)
+
+    // 剩下的单指仍能继续拖
+    stage.dispatchEvent(pointer('pointermove', 2, 620, 290))
+    await nextTick()
+    expect(stage.classList.contains('is-dragging')).toBe(true)
+    stage.dispatchEvent(pointer('pointercancel', 2, 620, 290))
+    await nextTick()
+    expect(wrapper.emitted('close')).toBeUndefined()
+    expect(stage.classList.contains('is-dragging')).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('卸载后恢复传入 opener 的焦点；opener 已断开时安全跳过', async () => {
+    const opener = document.createElement('button')
+    document.body.append(opener)
+    opener.focus()
+    expect(document.activeElement).toBe(opener)
+
+    const wrapper = await openWithImage(400, 200, opener)
+    expect(document.activeElement).toBe(viewerEl())
+    wrapper.unmount()
+    expect(document.activeElement).toBe(opener)
+
+    opener.remove()
+    const detached = await openWithImage(400, 200, opener)
+    expect(() => detached.unmount()).not.toThrow()
+    expect(document.activeElement).not.toBe(opener)
+  })
+
+  it('触屏命中区至少 44px，工具条避让底部安全区，画布禁用原生触控手势', () => {
+    const source = readSource('src/components/AppImageViewer.vue')
+    const root = /\.app-image-viewer\s*\{[^}]*\}/.exec(source)?.[0] ?? ''
+    const toolbar = /\.viewer-toolbar\s*\{[^]*?\n\}/.exec(source)?.[0] ?? ''
+    const mobile = /@media \(max-width: 820px\), \(pointer: coarse\)\s*\{([\s\S]*)\}\s*<\/style>/.exec(source)?.[1] ?? ''
+
+    expect(root).toContain('touch-action: none')
+    expect(toolbar).toMatch(/bottom: calc\([^;]*env\(safe-area-inset-bottom(?:, 0px)?\)/)
+    expect(mobile).toMatch(/\.viewer-close,\s*\.viewer-nav\s*\{[^}]*width: 44px;[^}]*height: 44px;/)
+    expect(mobile).toMatch(/\.viewer-tool\s*\{[^}]*min-width: 44px;[^}]*height: 44px;/)
+  })
+
+  it('五个调用方都把缩略图 currentTarget 存下并通过 opener 传入', () => {
+    const callers = [
+      ['src/views/workbench/index.vue', 'openWelcomeImagePreview(index, $event.currentTarget)', 'welcomePreviewTrigger'],
+      ['src/views/workbench/components/ComposerBar.vue', 'openImagePreview(index, $event.currentTarget)', 'previewTrigger'],
+      ['src/views/workbench/components/MessageRow.vue', 'openImagePreview(index, $event.currentTarget)', 'previewTrigger'],
+      ['src/views/workbench/components/ToolCard.vue', 'openImagePreview(index, $event.currentTarget)', 'previewTrigger'],
+      ['src/views/workbench/components/UiRequestDialog.vue', 'openMediaPreview(sectionIndex, mediaIndex, $event.currentTarget)', 'mediaPreviewTrigger'],
+    ] as const
+    for (const [file, click, trigger] of callers) {
+      const source = readSource(file)
+      expect(source, file).toContain(`@click="${click}"`)
+      expect(source, file).toContain(`:opener="${trigger}"`)
+    }
+    for (const file of ['src/views/workbench/index.vue', 'src/views/workbench/components/ComposerBar.vue', 'src/views/workbench/components/MessageRow.vue', 'src/views/workbench/components/ToolCard.vue', 'src/views/workbench/components/UiRequestDialog.vue']) {
+      expect(readSource(file), file).not.toContain('document.activeElement')
+    }
   })
 
   it('多图时左右按钮与方向键切换，计数随之更新', async () => {

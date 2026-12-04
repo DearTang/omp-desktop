@@ -305,14 +305,14 @@ describe('登出与子智能体控制的 RPC 载荷', () => {
     const session = new OmpSession('tab-logout2')
     const send = vi.fn().mockResolvedValue({ remainingSource: 'env' })
     ;(session as unknown as { send: unknown }).send = send
-    await expect(session.logoutProvider('anthropic', 3)).resolves.toBe('env')
+    await expect(session.logoutProvider('anthropic', 3)).resolves.toEqual({ remainingSource: 'env', signOutError: '' })
     expect(send).toHaveBeenCalledWith('logout', { providerId: 'anthropic', credentialId: 3 })
   })
 
-  it('logoutProvider 无 remainingSource 时返回空串（表示已彻底登出）', async () => {
+  it('logoutProvider 旧版无附加字段时返回空结果（表示已彻底登出）', async () => {
     const session = new OmpSession('tab-logout3')
     ;(session as unknown as { send: unknown }).send = vi.fn().mockResolvedValue({})
-    await expect(session.logoutProvider('anthropic', 1)).resolves.toBe('')
+    await expect(session.logoutProvider('anthropic', 1)).resolves.toEqual({ remainingSource: '', signOutError: '' })
   })
 
   it('cancelSubagent 用 subagentId 且返回 cancelled 布尔', async () => {

@@ -14,6 +14,12 @@ import { logWarn } from '@/services/logger'
 
 /** 远程访问总开关（页脚图标着色条件：灰=未启用，绿=已启用） */
 export const remoteEnabled = shallowRef(false)
+/** 当前是否有手机/浏览器控制器；用于桌面提示，不锁桌面输入。 */
+export const remoteControlled = shallowRef(false)
+
+export function setRemoteControlled(controlled: boolean): void {
+  remoteControlled.value = controlled
+}
 
 export function setRemoteEnabled(enabled: boolean): void {
   remoteEnabled.value = enabled
@@ -26,22 +32,31 @@ export function setRemoteEnabled(enabled: boolean): void {
  * 开关拨动后要等下一拍图标才变色——用户拨了开关却看不到页脚反馈。
  * 事件是实时的，开关一落盘图标就跟着变。
  *
- * 先取一次快照：事件只在状态「真变了」时发，光订阅的话首屏图标得等
- * 第一次状态变化才会对上（开着远程启动时会一直灰着）。
+ * 先订阅再取一次快照：事件只在状态「真变了」时发，光订阅的话首屏图标得等
+ * 第一次状态变化才会对上（开着远程启动时会一直灰着）。事件代数挡住旧快照。
  */
 export async function startRemoteEnabledSync(): Promise<() => void> {
-  try {
-    setRemoteEnabled((await remoteSnapshot()).config.enabled)
-  } catch (error) {
-    logWarn('remote', '读取远程控制开关状态失败，图标先按未启用显示', {
-      message: String(error),
-    })
-  }
-  return listenChannel('remote://status', (payload) => {
+  let generation = 0
+  // 先订阅再拉快照；快照返回时已收到的事件代数更新，旧快照不得覆盖新事件。
+  const unsubscribe = listenChannel('remote://status', (payload) => {
+    generation += 1
     // 事件载荷来自 Rust，形状不可信：用 in 做运行时收窄再读，不做内联断言
     if (!('config' in payload)) return
     const config = payload.config
     if (typeof config !== 'object' || config === null || !('enabled' in config)) return
     if (typeof config.enabled === 'boolean') setRemoteEnabled(config.enabled)
+    if ('phones' in payload && typeof payload.phones === 'number') setRemoteControlled(payload.phones > 0)
   })
+  const snapshotGeneration = generation
+  try {
+    const snapshot = await remoteSnapshot()
+    if (generation !== snapshotGeneration) return unsubscribe
+    setRemoteEnabled(snapshot.config.enabled)
+    setRemoteControlled(snapshot.phones > 0)
+  } catch (error) {
+    logWarn('remote', '读取远程控制开关状态失败，图标先按未启用显示', {
+      message: String(error),
+    })
+  }
+  return unsubscribe
 }

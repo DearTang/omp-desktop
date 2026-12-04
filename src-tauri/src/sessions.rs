@@ -814,14 +814,18 @@ fn list_jsonl_files(dir: ReadDir, out: &mut Vec<(f64, u64, PathBuf)>) {
         if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
             continue;
         }
-        let modified = entry
-            .metadata()
-            .ok()
-            .and_then(|meta| meta.modified().ok())
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map(|duration| duration.as_secs_f64())
-            .unwrap_or(0.0);
-        let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+        let mut modified = 0.0f64;
+        let mut size = 0u64;
+        if let Ok(meta) = entry.metadata() {
+            // 一次 stat 同时拿 mtime 与大小：此前调两次 metadata()，每个会话文件多一次系统调用
+            size = meta.len();
+            modified = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map(|duration| duration.as_secs_f64())
+                .unwrap_or(0.0);
+        }
         out.push((modified, size, path));
     }
 }
@@ -1325,6 +1329,9 @@ pub fn prune_subagent_sessions(root: &Path, now_secs: f64, ttl_secs: f64) -> Pru
             if !meta.is_subagent() {
                 continue;
             }
+            // 删除前先把用量搬进统计账本：巡检在应用启动时就跑，可能早于首次
+            // 统计扫描；直接删会让这批 token 永久消失（顶层旧布局的子代理转录）。
+            crate::usage::archive_subagent_usage(&path, false);
             if fs::remove_file(&path).is_ok() {
                 outcome.removed_files += 1;
             } else {
@@ -1353,6 +1360,8 @@ pub fn prune_subagent_sessions(root: &Path, now_secs: f64, ttl_secs: f64) -> Pru
                 if modified > cutoff {
                     continue;
                 }
+                // 同顶层：删除前入账，避免「巡检先于统计扫描」时丢量
+                crate::usage::archive_subagent_usage(&path, true);
                 if fs::remove_file(&path).is_ok() {
                     outcome.removed_files += 1;
                 }
@@ -1445,7 +1454,10 @@ pub fn start_subagent_prune_loop() {
 /// v3：`open_turn` 让「当前这一轮」跨增量扫描延续（见 [`OpenTurn`]）。
 /// 旧账本的 `elapsed_ms` 是错的（跨扫描的轮整段丢失：30 分钟会话只记 6 秒，平均速度
 /// 因此虚高几百倍），增量修不了历史值，同样抬版本强制重扫一遍。
-const USAGE_LEDGER_VERSION: u32 = 3;
+///
+/// v4：新增 `children`（子智能体转录的独立累计）。旧账本没有该字段，会话读数会
+/// 少掉子代理那一大块（实测占总量三到五成）；子文件没有历史游标，必须整本重扫。
+const USAGE_LEDGER_VERSION: u32 = 4;
 
 /// 单个模型在某会话里的累计用量（会话级「按模型分布」的数据源）。
 #[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
@@ -1506,6 +1518,39 @@ pub struct SessionUsage {
     /// 总量字段是「所有模型加起来的数」，看不出换模型后各自吃了多少 —— 这里补那个维度。
     #[serde(default)]
     pub by_model: Vec<ModelUsage>,
+    /// 子智能体转录的独立累计（键 = 子文件绝对路径）。
+    ///
+    /// 与顶层字段分开存：子文件被压缩 / resume 重写时只重置自己那一项，
+    /// 父会话已经累计的数值不会被一起抹掉。对外读数由 [`with_children`] 合并。
+    #[serde(default)]
+    pub children: HashMap<String, ChildUsage>,
+}
+
+/// 一个子智能体转录文件的累计（与父会话同结构的小号账本项）。
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
+pub struct ChildUsage {
+    #[serde(default)]
+    pub bytes_scanned: u64,
+    #[serde(default)]
+    pub file_size: u64,
+    #[serde(default)]
+    pub modified: f64,
+    #[serde(default)]
+    pub turns: u64,
+    #[serde(default)]
+    pub input: u64,
+    #[serde(default)]
+    pub output: u64,
+    #[serde(default)]
+    pub cache_read: u64,
+    #[serde(default)]
+    pub cache_write: u64,
+    #[serde(default)]
+    pub reasoning: u64,
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub by_model: Vec<ModelUsage>,
 }
 
 impl SessionUsage {
@@ -1518,35 +1563,74 @@ impl SessionUsage {
         self.elapsed_ms.saturating_add(open)
     }
 
-    /// 把一轮 assistant 的用量并进对应模型的分项。
-    ///
-    /// 模型标识按 omp 上报的 `message.model` 原样用（通常是 `provider/id`）。
-    /// 同一会话里模型换过多次，所以这是个列表而不是单值。
-    fn fold_model(&mut self, model: &str, tokens: &UsageTokens, total: u64) {
-        if model.is_empty() {
-            return;
-        }
-        if let Some(entry) = self.by_model.iter_mut().find(|entry| entry.model == model) {
-            entry.turns = entry.turns.saturating_add(1);
-            entry.input = entry.input.saturating_add(tokens.input);
-            entry.output = entry.output.saturating_add(tokens.output);
-            entry.reasoning = entry.reasoning.saturating_add(tokens.reasoning);
-            entry.cache_read = entry.cache_read.saturating_add(tokens.cache_read);
-            entry.cache_write = entry.cache_write.saturating_add(tokens.cache_write);
-            entry.total_tokens = entry.total_tokens.saturating_add(total);
-            return;
-        }
-        self.by_model.push(ModelUsage {
-            model: model.to_string(),
-            turns: 1,
-            input: tokens.input,
-            output: tokens.output,
-            reasoning: tokens.reasoning,
-            cache_read: tokens.cache_read,
-            cache_write: tokens.cache_write,
-            total_tokens: total,
-        });
+}
+
+/// 把一轮 assistant 的用量并进「按模型」列表。
+///
+/// 模型标识按 omp 上报的 `message.model` 原样用（通常是 `provider/id`）。
+/// 同一会话里模型换过多次，所以这是个列表而不是单值。父会话与子智能体转录共用。
+fn fold_model_into(list: &mut Vec<ModelUsage>, model: &str, tokens: &UsageTokens, total: u64) {
+    if model.is_empty() {
+        return;
     }
+    let index = match list.iter().position(|entry| entry.model == model) {
+        Some(index) => index,
+        None => {
+            list.push(ModelUsage { model: model.to_string(), ..Default::default() });
+            list.len() - 1
+        }
+    };
+    let entry = &mut list[index];
+    entry.turns = entry.turns.saturating_add(1);
+    entry.input = entry.input.saturating_add(tokens.input);
+    entry.output = entry.output.saturating_add(tokens.output);
+    entry.reasoning = entry.reasoning.saturating_add(tokens.reasoning);
+    entry.cache_read = entry.cache_read.saturating_add(tokens.cache_read);
+    entry.cache_write = entry.cache_write.saturating_add(tokens.cache_write);
+    entry.total_tokens = entry.total_tokens.saturating_add(total);
+}
+
+/// 把一份已有的模型分项合并进列表（子智能体转录 → 父会话读数）。
+fn merge_model_into(list: &mut Vec<ModelUsage>, source: &ModelUsage) {
+    if source.model.is_empty() {
+        return;
+    }
+    let index = match list.iter().position(|entry| entry.model == source.model) {
+        Some(index) => index,
+        None => {
+            list.push(ModelUsage { model: source.model.clone(), ..Default::default() });
+            list.len() - 1
+        }
+    };
+    let entry = &mut list[index];
+    entry.turns = entry.turns.saturating_add(source.turns);
+    entry.input = entry.input.saturating_add(source.input);
+    entry.output = entry.output.saturating_add(source.output);
+    entry.reasoning = entry.reasoning.saturating_add(source.reasoning);
+    entry.cache_read = entry.cache_read.saturating_add(source.cache_read);
+    entry.cache_write = entry.cache_write.saturating_add(source.cache_write);
+    entry.total_tokens = entry.total_tokens.saturating_add(source.total_tokens);
+}
+
+/// 对外读数：父会话累计 + 全部子智能体转录。
+///
+/// 账本里父子分开存（见 `SessionUsage::children`），这里只在返回副本上合并；
+/// 写入账本的仍是原始结构——子文件重写时重置自己那一项即可，不会污染父会话。
+fn with_children(usage: &SessionUsage) -> SessionUsage {
+    let mut merged = usage.clone();
+    for child in usage.children.values() {
+        merged.turns = merged.turns.saturating_add(child.turns);
+        merged.input = merged.input.saturating_add(child.input);
+        merged.output = merged.output.saturating_add(child.output);
+        merged.cache_read = merged.cache_read.saturating_add(child.cache_read);
+        merged.cache_write = merged.cache_write.saturating_add(child.cache_write);
+        merged.reasoning = merged.reasoning.saturating_add(child.reasoning);
+        merged.total_tokens = merged.total_tokens.saturating_add(child.total_tokens);
+        for entry in &child.by_model {
+            merge_model_into(&mut merged.by_model, entry);
+        }
+    }
+    merged
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -1779,8 +1863,21 @@ fn fold_usage_line(text: &str, usage: &mut SessionUsage) {
         usage.total_tokens = usage.total_tokens.saturating_add(total);
         // 同一份 tokens 再按模型分一份：口径与上面的总量完全一致，
         // 否则「按模型分布」加起来会和总计对不上。
-        usage.fold_model(&message.model, &tokens, total);
+        fold_model_into(&mut usage.by_model, &message.model, &tokens, total);
     }
+}
+
+/// 偏移是否落在行首（前一个字节是换行）。
+///
+/// 压缩重写后文件可能更大，旧的字节偏移会落在新内容中间；不校验就会把残行
+/// 静默跳过而游标照常推进，那批用量永久丢失。父会话与子智能体转录共用。
+fn at_line_boundary(file: &mut File, from: u64) -> bool {
+    use std::io::{Read as _, Seek, SeekFrom};
+    let mut previous = [0u8; 1];
+    from > 0
+        && file.seek(SeekFrom::Start(from - 1)).is_ok()
+        && file.read_exact(&mut previous).is_ok()
+        && previous[0] == b'\n'
 }
 
 /// 从 `from_offset` 起扫到文件末尾，把新增部分累加进 `usage`，并把
@@ -1811,20 +1908,17 @@ fn scan_usage_from(path: &PathBuf, usage: &mut SessionUsage) -> Result<(), Strin
     // 把 `from` 留在新内容的中间。此时 read_line 读到的首行是残行，解析失败被静默
     // 跳过，而 bytes_scanned 仍推进到 EOF——那批用量被永久吞掉。用「前一个字节是不是
     // 换行」验证起点确实落在行首，不满足就按重写处理。代价是一次单字节读。
-    if !rewritten && from > 0 && from < size {
-        use std::io::{Read as _, Seek, SeekFrom};
-        let mut previous = [0u8; 1];
-        let at_boundary = file.seek(SeekFrom::Start(from - 1)).is_ok()
-            && file.read_exact(&mut previous).is_ok()
-            && previous[0] == b'\n';
-        if !at_boundary {
-            log::info!("会话文件增量起点不在行首，按重写从头扫：{}", path.display());
-            rewritten = true;
-        }
+    if !rewritten && from > 0 && from < size && !at_line_boundary(&mut file, from) {
+        log::info!("会话文件增量起点不在行首，按重写从头扫：{}", path.display());
+        rewritten = true;
     }
     if rewritten {
         log::info!("会话文件被重写，从头重扫用量：{}", path.display());
+        // 子智能体转录的累计必须保留：它们与父文件是两份独立的账，
+        // 父文件重写只该清零父文件自己的游标与累计。
+        let children = std::mem::take(&mut usage.children);
         *usage = SessionUsage::default();
+        usage.children = children;
         from = 0;
     }
     usage.file_size = size;
@@ -1861,6 +1955,118 @@ fn scan_usage_from(path: &PathBuf, usage: &mut SessionUsage) -> Result<(), Strin
     Ok(())
 }
 
+/// 把一行子智能体转录累加进该项（不做开轮计时：用时只按父会话算）。
+fn fold_child_line(text: &str, child: &mut ChildUsage) {
+    let Ok(line) = serde_json::from_str::<UsageLine>(text) else {
+        return;
+    };
+    if line.kind != "message" {
+        return;
+    }
+    let Some(message) = line.message else {
+        return;
+    };
+    if message.role != "assistant" {
+        return;
+    }
+    child.turns = child.turns.saturating_add(1);
+    let Some(tokens) = message.usage else {
+        return;
+    };
+    child.input = child.input.saturating_add(tokens.input);
+    child.output = child.output.saturating_add(tokens.output);
+    child.cache_read = child.cache_read.saturating_add(tokens.cache_read);
+    child.cache_write = child.cache_write.saturating_add(tokens.cache_write);
+    child.reasoning = child.reasoning.saturating_add(tokens.reasoning);
+    let total = if tokens.total_tokens > 0 {
+        tokens.total_tokens
+    } else {
+        tokens.input.saturating_add(tokens.output)
+    };
+    child.total_tokens = child.total_tokens.saturating_add(total);
+    fold_model_into(&mut child.by_model, &message.model, &tokens, total);
+}
+
+/// 增量扫描一个子智能体转录文件。
+///
+/// 重写（压缩 / resume）时只重置该子文件的累计：父会话的数值不受影响，
+/// 也不会像「直接往父会话累加」那样无法回退。
+fn scan_child_from(path: &Path, child: &mut ChildUsage) -> Result<(), String> {
+    use std::io::{BufRead, BufReader, Seek, SeekFrom};
+
+    let mut file = File::open(path).map_err(|e| format!("打开子智能体转录失败：{e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("读取子智能体转录属性失败：{e}"))?;
+    let size = meta.len();
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs_f64())
+        .unwrap_or(0.0);
+    let mut from = child.bytes_scanned;
+    let mtime_changed = (modified - child.modified).abs() >= 0.001;
+    let mut rewritten = size < from || (size <= child.file_size && mtime_changed && child.file_size > 0);
+    if !rewritten && from > 0 && from < size && !at_line_boundary(&mut file, from) {
+        rewritten = true;
+    }
+    if rewritten {
+        *child = ChildUsage::default();
+        from = 0;
+    }
+    child.file_size = size;
+    child.modified = modified;
+
+    let mut reader = BufReader::new(file);
+    reader
+        .seek(SeekFrom::Start(from))
+        .map_err(|e| format!("定位子智能体转录失败：{e}"))?;
+    let mut consumed = from;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("读取子智能体转录失败：{e}"))?;
+        if read == 0 {
+            break;
+        }
+        if !line.ends_with('\n') {
+            break;
+        }
+        consumed += read as u64;
+        fold_child_line(line.trim_end_matches(['\r', '\n']), child);
+    }
+    child.bytes_scanned = consumed;
+    Ok(())
+}
+
+/// 扫描父会话同名目录里的全部子智能体转录，并进 `usage.children`。
+///
+/// 不清理已删除子文件的条目：它们已经计入父会话读数（与账本口径一致），
+/// 删掉会让总量回缩。目录不存在（普通会话）直接跳过。
+fn scan_child_sessions(parent: &Path, usage: &mut SessionUsage) {
+    let dir = parent.with_extension("");
+    let Ok(entries) = fs::read_dir(&dir) else { return };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("jsonl"))
+        .collect();
+    paths.sort();
+    for path in paths {
+        let key = ledger_key(&path);
+        let mut child = usage.children.get(&key).cloned().unwrap_or_default();
+        if let Err(error) = scan_child_from(&path, &mut child) {
+            // 单个子文件读失败（巡检同时删文件）不该让整场会话的读数失败
+            log::warn!("子智能体转录扫描失败：{}：{error}", path.display());
+            continue;
+        }
+        usage.children.insert(key, child);
+    }
+}
+
 /// 账本键：规范化路径的字符串形态。
 ///
 /// **必须剥掉 Windows verbatim 前缀（`\\?\`）**：引擎上报的 `sessionFile`
@@ -1889,10 +2095,12 @@ fn session_usage_impl(file: String) -> Result<SessionUsage, String> {
             // 新会话刚启动时 jsonl 还没落盘（引擎要等第一条消息才写文件），
             // 此时报错纯属把正常状态当故障。把账本里的旧值原样交回，统计不归零。
             let ledger = read_ledger();
-            let mut known = ledger.by_session.get(&ledger_key(&path)).cloned().unwrap_or_default();
-            known.elapsed_ms = known.total_elapsed_ms();
-            known.open_turn = None;
-            return Ok(known);
+            let known = ledger.by_session.get(&ledger_key(&path)).cloned().unwrap_or_default();
+            let mut reported = with_children(&known);
+            reported.elapsed_ms = reported.total_elapsed_ms();
+            reported.open_turn = None;
+            reported.children.clear();
+            return Ok(reported);
         }
         Err(error) => return Err(format!("定位会话文件失败：{error}")),
     };
@@ -1909,12 +2117,17 @@ fn session_usage_impl(file: String) -> Result<SessionUsage, String> {
     };
     let mut usage = stored.clone();
     scan_usage_from(&canonical, &mut usage)?;
+    // 子智能体转录与父会话同一账本条目：token / 回合 / 模型分布并入，
+    // 「本会话用时」仍只按父文件算（子代理并行跑，墙钟口径不叠加）。
+    scan_child_sessions(&canonical, &mut usage);
 
     // 账本只存「已结算」的轮；返回给界面的副本把当前轮补上——否则只有一轮的
     // 新会话在下一问到来前一直显示 0，下一问一到又整段跳出来。
-    let mut reported = usage.clone();
+    // 子智能体累计同理只在返回副本上合并，账本里父子分开存。
+    let mut reported = with_children(&usage);
     reported.elapsed_ms = usage.total_elapsed_ms();
     reported.open_turn = None;
+    reported.children.clear();
 
     // 只有「读账本 → 合并本条 → 写回」这段需要串行：账本是整份 JSON，并发时
     // 后写的会用陈旧快照覆盖别会话的条目。中毒不能直接 unwrap（一次 panic 会让
@@ -1950,9 +2163,10 @@ fn session_usage_impl(file: String) -> Result<SessionUsage, String> {
         // 本次扫描基于旧起点、写入已丢弃：返回锁内刚重读到的那份（同口径归一），
         // 不能把旧快照算出的读数交给界面——那会让状态条在并发轮询时回跳。
         if let Some(fresh) = previous {
-            let mut normalized = fresh;
+            let mut normalized = with_children(&fresh);
             normalized.elapsed_ms = normalized.total_elapsed_ms();
             normalized.open_turn = None;
+            normalized.children.clear();
             return Ok(normalized);
         }
     }
@@ -3736,6 +3950,69 @@ mod tests {
         assert!(outside.exists() && non_jsonl.exists(), "两个文件都必须原样留在原地");
 
         fs::remove_file(&outside).ok();
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// 子智能体转录（父会话同名目录里的 jsonl）并进父会话读数：
+    /// token / 回合 / 模型分布计入，用时仍只按父文件；增量扫描不重复计，
+    /// 子文件被重写时只重置自己那一项。
+    #[test]
+    fn 子智能体转录并进父会话读数且增量不重复() {
+        let root = std::env::temp_dir().join(format!(
+            "ompdesktop-child-usage-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let parent = root.join("s.jsonl");
+        write_lines(
+            &parent,
+            &[
+                msg_line("user", 1_000, 0, None),
+                msg_line_with_model("assistant", 5_000, 300, Some(5_000), "magpie/a"),
+            ],
+        );
+        let child_dir = root.join("s");
+        fs::create_dir_all(&child_dir).unwrap();
+        let child = child_dir.join("Architecture.jsonl");
+        write_lines(
+            &child,
+            &[msg_line_with_model("assistant", 2_000, 200, Some(2_000), "magpie/a")],
+        );
+
+        let mut usage = SessionUsage::default();
+        scan_usage_from(&parent, &mut usage).expect("父会话扫描");
+        scan_child_sessions(&parent, &mut usage);
+        let merged = with_children(&usage);
+        assert_eq!(merged.total_tokens, 500, "父 300 + 子代理 200");
+        assert_eq!(merged.turns, 2);
+        assert_eq!(usage.total_elapsed_ms(), 4_000, "用时只按父文件算");
+        assert_eq!(merged.by_model.len(), 1);
+        assert_eq!(merged.by_model[0].total_tokens, 500, "模型分布要把子代理并进去");
+
+        // 重复扫描：子文件游标已推进，不得重复累加
+        scan_child_sessions(&parent, &mut usage);
+        assert_eq!(with_children(&usage).total_tokens, 500);
+
+        // 追加一个子代理回合：增量计入
+        let mut text = std::fs::read_to_string(&child).unwrap();
+        text.push_str(&format!(
+            "{}\n",
+            msg_line_with_model("assistant", 4_000, 100, Some(4_000), "magpie/a")
+        ));
+        std::fs::write(&child, &text).unwrap();
+        scan_child_sessions(&parent, &mut usage);
+        assert_eq!(with_children(&usage).total_tokens, 600);
+
+        // 子文件被重写（变小）：只重置该子项，父会话累计不受影响
+        write_lines(
+            &child,
+            &[msg_line_with_model("assistant", 6_000, 50, Some(6_000), "magpie/a")],
+        );
+        scan_child_sessions(&parent, &mut usage);
+        assert_eq!(with_children(&usage).total_tokens, 350, "父 300 保留，子代理重算为 50");
+        assert_eq!(usage.total_tokens, 300, "账本里的父会话原始累计不被子文件重写影响");
+
         fs::remove_dir_all(&root).ok();
     }
 }

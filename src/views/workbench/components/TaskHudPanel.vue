@@ -897,6 +897,22 @@ const visible = computed(() => {
   align-items: baseline;
 }
 
+/* 手机 / 远程端：任务面板的计数、折叠与区块入口统一达到 44px 命中区。 */
+@media (max-width: 820px) {
+  .hud-count,
+  .todo-toggle,
+  .hud-stop {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .hud-section-head,
+  .agent-item,
+  .hud-run {
+    min-height: 44px;
+  }
+}
+
 /* 终端条目同为可点击按钮（与 .agent-item 同规格）：打开右侧详情看输出 */
 .hud-run {
   width: 100%;

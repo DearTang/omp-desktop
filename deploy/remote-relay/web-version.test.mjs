@@ -11,8 +11,11 @@ import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { execFileSync } from 'node:child_process'
+import { basename, join } from 'node:path'
+import { execFileSync, spawn } from 'node:child_process'
+import { createServer } from 'node:net'
+import { once } from 'node:events'
+import { fileURLToPath } from 'node:url'
 import { WebVersionStore } from './web-version.mjs'
 
 let root
@@ -134,6 +137,88 @@ test('activate 之后旧版文件仍可读（正在下载旧 chunk 的请求不 
   assert.equal(existsSync(join(dir, 'previous', 'index.html')), true)
   assert.equal(existsSync(join(dir, 'previous', 'assets', 'app.js')), true)
   assert.equal(existsSync(join(dir, 'current', 'assets', 'app.js')), true)
+})
+
+test('真实 HTTP：版本切换后旧 hash JS 返回原 JS 与 JS MIME，缺失资源不回退 HTML', async () => {
+  const site = join(root, 'http-site')
+  mkdirSync(join(site, 'current'), { recursive: true })
+  makeSite(join(site, 'current'), '1.0.0')
+  rmSync(join(site, 'current', 'assets', 'app.js'))
+  writeFileSync(join(site, 'current', 'assets', 'app.11111111.js'), 'window.old = true\n')
+  const store = new WebVersionStore(site)
+
+  const nextSite = join(root, 'http-site-2.0.0')
+  makeSite(nextSite, '2.0.0')
+  writeFileSync(join(nextSite, 'assets', 'app.22222222.js'), 'window.new = true\n')
+  const bundle = join(root, 'remote-web-2.0.0.tar.gz')
+  packSite(nextSite, bundle)
+  store.stage(bundle)
+  store.activate()
+
+  const relayUrl = new URL('./relay.mjs', import.meta.url)
+  const probe = createServer()
+  probe.listen(0, '127.0.0.1')
+  await once(probe, 'listening')
+  const port = probe.address().port
+  await new Promise((done) => probe.close(done))
+  const instanceId = `web-version-${process.pid}`
+  const child = spawn(process.execPath, [fileURLToPath(relayUrl)], {
+    env: {
+      ...process.env,
+      PORT: String(port),
+      HOST: '127.0.0.1',
+      PUBLIC_DIR: site,
+      DEVICES_FILE: join(site, 'devices.json'),
+      ENROLL_KEYS_FILE: join(site, 'enroll-keys.json'),
+      MODELS_CONFIG_FILE: join(site, 'models-config.json'),
+      SESSION_STORE_DIR: join(site, 'session-packs'),
+      INSTANCE_ID: instanceId,
+      LOG_LEVEL: 'silent',
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  })
+  const exited = once(child, 'exit')
+  let stderr = ''
+  child.stderr.on('data', (chunk) => { stderr += chunk })
+
+  try {
+    const base = `http://127.0.0.1:${port}`
+    let ready = false
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      try {
+        const response = await fetch(`${base}/healthz`)
+        if (response.ok && (await response.json()).instanceId === instanceId) {
+          ready = true
+          break
+        }
+      } catch {
+        /* 进程尚未监听 */
+      }
+      await new Promise((done) => setTimeout(done, 20))
+    }
+    assert.equal(ready, true, `relay 启动失败：${stderr}`)
+
+    const oldAsset = await fetch(`${base}/assets/app.11111111.js`)
+    assert.equal(oldAsset.status, 200)
+    assert.equal(oldAsset.headers.get('content-type'), 'text/javascript; charset=utf-8')
+    assert.equal(await oldAsset.text(), 'window.old = true\n')
+
+    const missingAsset = await fetch(`${base}/assets/missing.js`)
+    assert.equal(missingAsset.status, 404)
+
+    const newIndex = await fetch(`${base}/r/room-2`)
+    assert.equal(newIndex.status, 200)
+    assert.equal(newIndex.headers.get('content-type'), 'text/html; charset=utf-8')
+    assert.equal(await newIndex.text(), '<!doctype html><title>2.0.0</title>')
+
+    const secretFile = join(root, 'relay-secret.txt')
+    writeFileSync(secretFile, '禁止读取')
+    const traversal = await fetch(`${base}/%2e%2e%2f${encodeURIComponent(basename(secretFile))}`)
+    assert.notEqual(await traversal.text(), '禁止读取')
+  } finally {
+    child.kill()
+    if (child.exitCode === null && child.signalCode === null) await exited
+  }
 })
 
 test('staging 里的符号链接被拒绝（跨设备链接即逃逸）', () => {

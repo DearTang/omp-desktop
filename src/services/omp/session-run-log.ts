@@ -23,7 +23,7 @@
  * 一次（失败时刻更晚）仍要重新提示，否则真出问题的回合会被旧的红点吞掉。
  */
 import { ref } from 'vue'
-import { logInfo } from '@/services/logger'
+import { logError, logInfo } from '@/services/logger'
 import type { OmpSession } from './rpc-client'
 
 /** 失败红点的保留时长：超过 1 天的失败不再展示 */
@@ -156,7 +156,9 @@ export function markRunStarted(taskId: string, now = Date.now()): void {
 
 /** 回合失败 / 进程异常退出：记为失败并留下原因 */
 export function markRunFailed(taskId: string, code: number, reason: string, now = Date.now()): void {
-  setRecord(taskId, { status: 'failed', at: now, code, reason: summarizeReason(reason) })
+  const summary = summarizeReason(reason)
+  setRecord(taskId, { status: 'failed', at: now, code, reason: summary })
+  logError('session', '会话运行失败', { taskId, code, reason: summary, at: now })
 }
 
 /**
@@ -380,7 +382,7 @@ export function attachRunLog(session: OmpSession, taskId: string): void {
     prevTurnStart?.()
   }
 
-  session.onTurnEnd = (failed: boolean) => {
+  session.onTurnEnd = (failed: boolean, terminal?: boolean) => {
     if (failed) {
       const status = session.state.status
       // 记录时刻取**真实失败时刻**（lastFailureAt）而不是此刻：回合收尾可能比
@@ -396,7 +398,7 @@ export function attachRunLog(session: OmpSession, taskId: string): void {
       // 正常结束与用户主动打断都算「跑完了」——打断是用户要的结果，不是失败
       clearRunRecord(keyOf())
     }
-    prevTurnEnd?.(failed)
+    prevTurnEnd?.(failed, terminal)
   }
 
   session.onExit = (code) => {

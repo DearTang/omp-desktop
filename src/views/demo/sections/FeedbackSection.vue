@@ -1,26 +1,23 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import { ElMessage, ElMessageBox, ElNotification } from 'element-plus'
-import 'element-plus/es/components/message/style/css'
-import 'element-plus/es/components/message-box/style/css'
-import 'element-plus/es/components/notification/style/css'
+import { confirmDialog, MyButton, MyDialog, MyDrawer, notify, toast } from 'myui'
 
 defineOptions({ name: 'DemoFeedback' })
 
 const dialogVisible = ref(false)
 const drawerVisible = ref(false)
 
-function notify(type: 'success' | 'warning' | 'error' | 'info') {
-  ElNotification({ title: '通知', message: `这是一条 ${type} 通知`, type, duration: 3000 })
+function showToast(type: 'success' | 'warning' | 'error' | 'info') {
+  toast(type === 'success' ? '操作成功' : type === 'warning' ? '请注意' : type === 'error' ? '操作失败' : '提示信息', { type })
 }
 
-async function confirmBox() {
-  try {
-    await ElMessageBox.confirm('确定执行该操作吗？', '提示', { type: 'warning' })
-    ElMessage.success('已确认')
-  } catch {
-    // 用户取消
-  }
+function showNotify(type: 'success' | 'warning' | 'error' | 'info') {
+  notify({ title: '通知', message: `这是一条 ${type} 通知`, type, duration: 3000 })
+}
+
+async function confirmAction() {
+  const confirmed = await confirmDialog({ message: '确定执行该操作吗？', type: 'warning' })
+  if (confirmed) toast('已确认')
 }
 </script>
 
@@ -28,18 +25,18 @@ async function confirmBox() {
   <div id="demo-feedback" class="panel demo-section">
     <h2 class="demo-section-title">反馈与弹层</h2>
     <p class="demo-section-desc">
-      弹窗/下拉浮层已统一毛玻璃化（element-theme.scss），页面不要自己写 backdrop-filter；错误提示统一取 e.response?.data?.detail。
+      统一使用 MyUI 自绘 toast / notify / confirmDialog / MyDialog / MyDrawer；浮层视觉由 MyUI 令牌提供，页面不要自行添加 backdrop-filter。
     </p>
 
     <div class="demo-block">
       <p class="demo-block-title">轻提示 / 确认框 / 通知</p>
       <div class="demo-row">
-        <el-button @click="ElMessage.success('操作成功')">成功 Message</el-button>
-        <el-button @click="ElMessage.warning('请注意')">警告 Message</el-button>
-        <el-button @click="ElMessage.error('操作失败')">错误 Message</el-button>
-        <el-button @click="confirmBox">确认 MessageBox</el-button>
-        <el-button @click="notify('success')">成功通知</el-button>
-        <el-button @click="notify('warning')">警告通知</el-button>
+        <el-button @click="showToast('success')">成功 toast</el-button>
+        <el-button @click="showToast('warning')">警告 toast</el-button>
+        <el-button @click="showToast('error')">错误 toast</el-button>
+        <el-button @click="confirmAction">确认 confirmDialog</el-button>
+        <el-button @click="showNotify('success')">成功通知</el-button>
+        <el-button @click="showNotify('warning')">警告通知</el-button>
       </div>
     </div>
 
@@ -60,8 +57,8 @@ async function confirmBox() {
     <div class="demo-block">
       <p class="demo-block-title">弹窗 / 抽屉 / 骨架屏 / 空状态</p>
       <div class="demo-row">
-        <el-button type="primary" @click="dialogVisible = true">打开弹窗</el-button>
-        <el-button @click="drawerVisible = true">打开抽屉</el-button>
+        <el-button type="primary" @click="dialogVisible = true">打开 MyDialog</el-button>
+        <el-button @click="drawerVisible = true">打开 MyDrawer</el-button>
       </div>
       <div class="demo-row">
         <el-skeleton style="width: 320px" :rows="2" animated />
@@ -69,16 +66,16 @@ async function confirmBox() {
       </div>
     </div>
 
-    <el-dialog v-model="dialogVisible" title="毛玻璃弹窗" width="min(420px, calc(100vw - 24px))">
-      <p class="text-secondary">弹窗边框、背景、阴影均来自玻璃 token，暗/亮主题自动适配。</p>
+    <MyDialog v-model="dialogVisible" title="MyDialog 弹窗" width="min(420px, calc(100vw - 24px))">
+      <p class="text-secondary">弹窗边框、背景与阴影来自 MyUI 令牌，暗/亮主题自动适配。</p>
       <template #footer>
-        <el-button @click="dialogVisible = false">取消</el-button>
-        <el-button type="primary" @click="dialogVisible = false">确定</el-button>
+        <MyButton @click="dialogVisible = false">取消</MyButton>
+        <MyButton variant="primary" @click="dialogVisible = false">确定</MyButton>
       </template>
-    </el-dialog>
+    </MyDialog>
 
-    <el-drawer v-model="drawerVisible" title="抽屉" size="min(360px, calc(100vw - 24px))">
-      <p class="text-secondary">抽屉同样走统一的浮层毛玻璃视觉。</p>
-    </el-drawer>
+    <MyDrawer v-model="drawerVisible" title="MyDrawer 抽屉" size="min(360px, calc(100vw - 24px))">
+      <p class="text-secondary">抽屉同样使用 MyUI 自绘浮层与统一视觉。</p>
+    </MyDrawer>
   </div>
 </template>

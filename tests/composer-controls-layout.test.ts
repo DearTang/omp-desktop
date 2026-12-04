@@ -52,7 +52,7 @@ describe('输入栏底栏：一行放不下时收进「更多」', () => {
     // 次要项是「整组」被 v-if 掉的，不是逐个隐藏
     expect(composer).toMatch(/v-if="!controlsCollapsed[\s\S]{0,200}?ref="secondaryRef"/)
     expect(composer).toMatch(/v-if="!controlsCollapsed[\s\S]{0,200}?ref="tailRef"/)
-    expect(workbench).toMatch(/v-if="!welcomeCollapsed"[\s\S]{0,200}?ref="welcomeSecondaryRef"/)
+    expect(workbench).toMatch(/v-if="!welcomeCollapsed[^"]*"[\s\S]{0,200}?ref="welcomeSecondaryRef"/)
   })
 
   it('收纳判定按实测自然宽度算，且只用行内实测值', () => {
@@ -119,6 +119,28 @@ describe('窄视口（手机 / 远程端）顶排与安全区', () => {
     return source.slice(at, source.indexOf('}', at))
   }
 
+  it('连接横幅压过 reset 的直接子元素规则，并为刘海屏保留安全区', () => {
+    const mobile = read('src/mobile/App.vue')
+    const global = block(mobile, ':global(#app > .banner)')
+    expect(global).toMatch(/position:\s*fixed/)
+    expect(global).toMatch(/z-index:\s*3000/)
+    const banner = block(mobile, '.banner')
+    expect(banner).toMatch(/pointer-events:\s*auto/)
+    expect(banner).toMatch(/padding-top:\s*max\(\$space-2, env\(safe-area-inset-top, 0px\)\)/)
+  })
+
+  it('更新横幅压过 reset 的直接子元素规则，并为刘海屏保留安全区', () => {
+    const mobile = read('src/mobile/App.vue')
+    const global = block(mobile, ':global(#app > .update-banner)')
+    expect(global).toMatch(/position:\s*fixed/)
+    expect(global).toMatch(/z-index:\s*2999/)
+    const updateBanner = block(mobile, '.update-banner')
+    expect(updateBanner).toMatch(/pointer-events:\s*auto/)
+    expect(updateBanner).toMatch(
+      /padding-top:\s*max\(\$space-2, env\(safe-area-inset-top, 0px\)\)/,
+    )
+  })
+
   it('顶排按钮全部是纯图标，窄视口不再有文字标签要隐藏', () => {
     // 统计按钮的文字标签已删（改纯图标），顶排不再有需要整组退场的文字，
     // 因此也不该留下针对 span 的 display:none 规则——它只会误伤将来的图标。
@@ -129,13 +151,14 @@ describe('窄视口（手机 / 远程端）顶排与安全区', () => {
     )
   })
 
-  it('顶排按钮在窄视口抬到 36px，桌面保持 24px', () => {
+  it('顶排按钮在窄视口抬到 44px，桌面保持 24px', () => {
     // 24px 在手机上点不准；桌面窗口最小 960px，永远命中不到窄视口规则。
     const base = block(workbench, '.project-tool-btn')
     expect(base).toMatch(/height:\s*24px/)
     const media = workbench.slice(workbench.indexOf('@media (max-width: 820px)'))
-    expect(media).toMatch(/\.project-tool-btn\s*\{[^}]*height:\s*36px/)
-    expect(media).toMatch(/\.project-action\s*\{[^}]*width:\s*36px/)
+    expect(media).toMatch(/\.project-tool-btn\s*\{[^}]*height:\s*44px/)
+    expect(media).toMatch(/\.project-action\s*\{[^}]*width:\s*44px/)
+    expect(media).toMatch(/\.project-picker\s*\{[^}]*min-height:\s*44px/)
   })
 
   it('顶排让位给侧栏展开钮，且控件不许被压小', () => {
@@ -145,8 +168,7 @@ describe('窄视口（手机 / 远程端）顶排与安全区', () => {
     const media = workbench.slice(workbench.indexOf('@media (max-width: 820px)'))
     expect(media).toMatch(/padding-left:\s*calc\(var\(--chrome-top-height\) \+ #\{\$space-2\}\)/)
 
-    // 「新建任务」实测被从 36 压到 27（八个控件合计已接近可用宽度）：
-    // 没有 flex-shrink: 0 时它比自己的触控目标还小。
+    // 顶排控件合计已接近可用宽度：没有 flex-shrink: 0 时触控目标会被压小。
     expect(media).toMatch(/\.project-action\s*\{[^}]*flex-shrink:\s*0/)
   })
 
@@ -178,9 +200,62 @@ describe('窄视口（手机 / 远程端）顶排与安全区', () => {
     expect(logo).toContain('padding-top: env(safe-area-inset-top, 0px)')
   })
 
-  it('侧栏展开钮在窄视口抬到 32px', () => {
+  it('侧栏展开钮在窄视口抬到 44px', () => {
     expect(block(layouts, '.sidebar-toggle')).toMatch(/width:\s*var\(--control-height-sm\)/)
     const media = layouts.slice(layouts.indexOf('@media (max-width: 820px)'))
-    expect(media).toMatch(/\.sidebar-toggle\s*\{[^}]*width:\s*32px/)
+    expect(media).toMatch(/\.sidebar-toggle\s*\{[^}]*width:\s*44px/)
+    expect(media).toMatch(/\.sidebar-toggle\s*\{[^}]*height:\s*44px/)
+  })
+
+  it('输入栏工具、模式、人格与模型触发器在窄视口达到 44px', () => {
+    const media = composer.slice(composer.indexOf('@media (max-width: 820px)'))
+    expect(media).toMatch(/\.tool-btn,\s*\.composer-more-btn\s*\{[^}]*min-width:\s*44px/)
+    expect(media).toMatch(/\.mode-btn\s*\{[^}]*min-height:\s*44px/)
+    expect(media).toMatch(/\.composer-params\s+:deep\(\.picker-trigger\)[^}]*min-height:\s*44px/)
+
+    const workbenchMedia = workbench.slice(workbench.indexOf('@media (max-width: 820px)'))
+    expect(workbenchMedia).toMatch(/:deep\(\.persona-chip\)\s*\{[^}]*min-height:\s*44px/)
+    expect(workbenchMedia).toMatch(/\.welcome-params\s+:deep\(\.picker-trigger\)[^}]*min-height:\s*44px/)
+  })
+
+  it('欢迎态高频 chip、分支、运行中会话与发送键在窄视口达到 44px', () => {
+    const workbenchMedia = workbench.slice(workbench.indexOf('@media (max-width: 820px)'))
+    expect(workbenchMedia).toMatch(/\.workspace-chip,\s*\.quick-chip,\s*\.worktree-switch\s*\{[^}]*min-height:\s*44px/)
+    expect(workbenchMedia).toMatch(/\.welcome-params\s+:deep\(\.picker-trigger\),\s*\.welcome-composer-footer\s+\.welcome-send-btn\s*\{[^}]*min-width:\s*44px/)
+
+    const quickBarMedia = quickBar.slice(quickBar.indexOf('@media (max-width: 820px)'))
+    expect(quickBarMedia).toMatch(/\.qp-action\s*\{[^}]*width:\s*44px/)
+    expect(quickBarMedia).toMatch(/\.qp-chip,\s*\.qp-more,\s*\.qp-more-item\s*\{[^}]*min-height:\s*44px/)
+
+    const liveSessions = read('src/views/workbench/components/LiveSessionsPanel.vue')
+    const liveMedia = liveSessions.slice(liveSessions.indexOf('@media (max-width: 820px)'))
+    expect(liveMedia).toMatch(/\.live-sessions-trigger\s*\{[^}]*min-width:\s*44px/)
+    expect(liveMedia).toMatch(/\.live-sessions-trigger\s*\{[^}]*height:\s*44px/)
+
+    const branchPicker = read('src/views/workbench/components/GitBranchPicker.vue')
+    const branchMedia = branchPicker.slice(branchPicker.indexOf('@media (max-width: 820px)'))
+    expect(branchMedia).toMatch(/\.branch-chip,\s*\.branch-item,\s*\.branch-action\s*\{[^}]*min-height:\s*44px/)
+  })
+
+  it('会话态状态条、任务面板与发送键在窄视口达到 44px', () => {
+    const nameBar = read('src/views/workbench/components/SessionNameBar.vue')
+    const nameMedia = nameBar.slice(nameBar.indexOf('@media (max-width: 820px)'))
+    expect(nameMedia).toMatch(/\.session-name-box\s*\{[^}]*min-width:\s*44px/)
+    expect(nameMedia).toMatch(/\.session-name-box\s*\{[^}]*min-height:\s*44px/)
+
+    const pane = read('src/views/workbench/components/TranscriptPane.vue')
+    const paneMedia = pane.slice(pane.indexOf('@media (max-width: 820px)'))
+    expect(paneMedia).toMatch(/\.collapse-toggle,\s*\.context-trigger,\s*\.capability-trigger[^}]*min-height:\s*44px/)
+    expect(paneMedia).toMatch(/\.capability-trigger\s*\{[^}]*min-width:\s*44px/)
+    expect(paneMedia).toMatch(/\.float-btn\s*\{[^}]*width:\s*44px/)
+    expect(paneMedia).toMatch(/\.float-btn\s*\{[^}]*height:\s*44px/)
+
+    const hud = read('src/views/workbench/components/TaskHudPanel.vue')
+    const hudMedia = hud.slice(hud.indexOf('@media (max-width: 820px)'))
+    expect(hudMedia).toMatch(/\.hud-count,\s*\.todo-toggle,\s*\.hud-stop\s*\{[^}]*min-width:\s*44px/)
+    expect(hudMedia).toMatch(/\.hud-section-head,\s*\.agent-item,\s*\.hud-run\s*\{[^}]*min-height:\s*44px/)
+
+    const composerMedia = composer.slice(composer.indexOf('@media (max-width: 820px)'))
+    expect(composerMedia).toMatch(/\.send-btn\s*\{[^}]*min-width:\s*44px/)
   })
 })

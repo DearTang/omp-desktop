@@ -69,9 +69,34 @@ export async function ensureBlobsDir(): Promise<string> {
  * 远程端拿不到本机文件，blob 图只能让桌面端读字节（`read_omp_blob`）再拼
  * data URL。读一次缓存下来，避免同一张图在多行里反复走一趟代理。
  */
+export const REMOTE_BLOB_CACHE_MAX_BYTES = 64 * 1024 * 1024
+export const REMOTE_BLOB_CACHE_MAX_ENTRIES = 256
 const remoteBlobCache = new Map<string, string>()
-/** 在途读取：同一 hash 的并发请求合并成一次 */
+let remoteBlobCacheBytes = 0
+/** 在途读取：同一 hash 的并发请求合并成一次；pending 不参与 LRU 淘汰。 */
 const remoteBlobPending = new Map<string, Promise<string>>()
+
+function pruneRemoteBlobCache(): void {
+  while (remoteBlobCache.size > REMOTE_BLOB_CACHE_MAX_ENTRIES || remoteBlobCacheBytes > REMOTE_BLOB_CACHE_MAX_BYTES) {
+    const oldest = remoteBlobCache.keys().next().value
+    if (oldest === undefined) break
+    const url = remoteBlobCache.get(oldest)!
+    remoteBlobCache.delete(oldest)
+    remoteBlobCacheBytes -= url.length * 2
+  }
+}
+
+/** 仅供测试：清空 LRU 与字节记账。 */
+export function resetRemoteBlobCacheForTest(): void {
+  remoteBlobCache.clear()
+  remoteBlobPending.clear()
+  remoteBlobCacheBytes = 0
+}
+
+/** 仅供测试：LRU 的条数与估算字节占用。 */
+export function remoteBlobCacheStats(): { entries: number; chars: number } {
+  return { entries: remoteBlobCache.size, chars: remoteBlobCacheBytes / 2 }
+}
 
 /**
  * 远程端取 blob 的 data URL（未就绪时返回空串）。
@@ -81,14 +106,27 @@ const remoteBlobPending = new Map<string, Promise<string>>()
  */
 export async function ensureRemoteBlob(hash: string): Promise<string> {
   const cached = remoteBlobCache.get(hash)
-  if (cached) return cached
+  if (cached) {
+    remoteBlobCache.delete(hash)
+    remoteBlobCache.set(hash, cached)
+    return cached
+  }
   const pending = remoteBlobPending.get(hash)
   if (pending) return pending
   const task = (async () => {
     try {
       const base64 = await invokeCommand<string>('read_omp_blob', { hash })
+      if (base64.length * 2 > REMOTE_BLOB_CACHE_MAX_BYTES) {
+        // 调用方只从缓存取渲染 URL；超总预算时若仅返回 data URL，图仍不会显示。
+        // 宁可明确失败，也不把超大图钉进缓存或留下无效成功。
+        return ''
+      }
       const url = `data:image/png;base64,${base64}`
+      const previous = remoteBlobCache.get(hash)
+      remoteBlobCache.delete(hash)
       remoteBlobCache.set(hash, url)
+      remoteBlobCacheBytes += url.length * 2 - (previous?.length ?? 0) * 2
+      pruneRemoteBlobCache()
       return url
     } catch {
       // 读不到（文件不存在 / 越界 / 桌面端未连）就当这张图没有
@@ -118,9 +156,10 @@ export function imageSrcOf(image: ChatMessageImage, blobsDir: string, allowRemot
     // hash 只认 hex：会话文件若被塞进 ../ 等路径片段，拼出的目标会落出 blobs 目录，
     // 而 asset scope 还授权了 Pictures/Documents 等——宁可显示为空也不能越界渲染本地文件
     const hash = image.data.slice('blob:sha256:'.length)
-    if (!blobsDir || !/^[0-9a-f]+$/i.test(hash)) return ''
+    if (!/^[0-9a-f]+$/i.test(hash)) return ''
     // 远程端没有 asset 协议（convertFileSrc 在浏览器里是 undefined）：
     // blob 由命令代理取回后进缓存，这里直接命中；桌面端走 asset 协议同步可得。
+    // 必须先查缓存：远程端的 blobsDir 永远为空串，提前返回会让已取回的图也消失。
     const remote = remoteBlobCache.get(hash)
     if (remote) return remote
     if (!isTauriRuntime()) return ''

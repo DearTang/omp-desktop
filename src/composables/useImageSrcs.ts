@@ -8,7 +8,7 @@
  * 远程端（浏览器）拿不到本机文件：blob 图要经命令代理让桌面端读字节，
  * 因此取图是异步的——读到之后 `urls` 会自动补上（computed 依赖版本号）。
  */
-import { computed, onMounted, ref, type ComputedRef } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch, type ComputedRef, type Ref } from 'vue'
 import {
   blobHashesOf,
   cachedBlobsDir,
@@ -30,9 +30,11 @@ export interface UseImageSrcsOptions {
 export interface UseImageSrcs {
   /** 解析后的可渲染 URL（blob 目录未就位时 blob 引用被过滤掉） */
   urls: ComputedRef<string[]>
-  previewOpen: ReturnType<typeof ref<boolean>>
-  previewIndex: ReturnType<typeof ref<number>>
-  openImagePreview: (index: number) => void
+  previewOpen: Ref<boolean>
+  previewIndex: Ref<number>
+  /** 打开预览的缩略图，关闭后恢复焦点 */
+  previewTrigger: Ref<HTMLElement | null>
+  openImagePreview: (index: number, trigger: EventTarget | null) => void
 }
 
 /**
@@ -51,20 +53,48 @@ export function useImageSrcs(
    * computed 依赖它重算——不用给每张图单独存 ref（几十张 ToolCard 会成一片状态）。
    */
   const remoteBlobCount = ref(0)
+  const hashKey = computed(() => blobHashesOf(images()).join(','))
+  const visible = ref(false)
+  let requestedKey = ''
+
+  function ensureVisibleBlobs(): void {
+    if (isTauriRuntime() || !visible.value) return
+    const key = hashKey.value
+    // 同一批目标只自动请求一次；hash 变化或面板重新激活时允许对被淘汰项补取。
+    if (!key || key === requestedKey) return
+    requestedKey = key
+    void Promise.all(key.split(',').map((hash) => ensureRemoteBlob(hash))).then(() => {
+      remoteBlobCount.value += 1
+    })
+  }
+
   onMounted(() => {
+    visible.value = true
     if (!blobsDir.value) {
       void ensureBlobsDir().then((dir) => {
         blobsDir.value = dir
       })
     }
-    if (isTauriRuntime()) return
-    // 远程端：blob 图经命令代理取字节，取回后刷新列表
-    const hashes = blobHashesOf(images())
-    if (hashes.length === 0) return
-    void Promise.all(hashes.map((hash) => ensureRemoteBlob(hash))).then(() => {
-      remoteBlobCount.value += 1
-    })
+    ensureVisibleBlobs()
   })
+  onActivated(() => {
+    visible.value = true
+    requestedKey = ''
+    ensureVisibleBlobs()
+  })
+  onDeactivated(() => {
+    visible.value = false
+  })
+  onBeforeUnmount(() => {
+    visible.value = false
+  })
+  watch(
+    hashKey,
+    () => {
+      requestedKey = ''
+      ensureVisibleBlobs()
+    },
+  )
 
   const urls = computed(() => {
     // 依赖 remoteBlobCount：远程端取回 blob 后触发重算
@@ -75,10 +105,13 @@ export function useImageSrcs(
   /** 大图预览（AppImageViewer）：previewIndex = 多图时点击的那张 */
   const previewOpen = ref(false)
   const previewIndex = ref(0)
-  function openImagePreview(index: number): void {
+  const previewTrigger = shallowRef<HTMLElement | null>(null)
+  function openImagePreview(index: number, trigger: EventTarget | null): void {
+    if (!(trigger instanceof HTMLElement)) return
     previewIndex.value = index
+    previewTrigger.value = trigger
     previewOpen.value = true
   }
 
-  return { urls, previewOpen, previewIndex, openImagePreview }
+  return { urls, previewOpen, previewIndex, previewTrigger, openImagePreview }
 }

@@ -87,6 +87,26 @@ describe('等待回应占位（渲染）', () => {
     await wrapper.vm.$nextTick()
     expect(wrapper.find('.pending-row').exists()).toBe(false)
   })
+  it('自动恢复期间显示恢复占位，结束后收回', async () => {
+    const session = makeSession()
+    session.state.status.recoveryPhase = 'recovering'
+    session.state.status.recoveryAttempt = 1
+    const wrapper = mountPane(session)
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('.pending-row').text()).toContain('正在自动恢复')
+
+    session.state.status.recoveryPhase = 'idle'
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('.pending-row').exists()).toBe(false)
+  })
+
+  it('自动恢复失败时保留明确的失败提示', async () => {
+    const session = makeSession()
+    session.state.status.recoveryPhase = 'failed'
+    const wrapper = mountPane(session)
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('.pending-row').text()).toContain('自动恢复失败')
+  })
 })
 
 /**

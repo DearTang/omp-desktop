@@ -1,31 +1,19 @@
 # 09 · 分发与外部使用
 
-MyUI 提供两种交付形态：**应用模板（复制分发）** 与 **组件库（安装分发）**。按需求选其一即可，两者不冲突。
+MyUI 通过上游 Gitee 仓库的固定 tag 分发预构建组件库；应用壳层由消费方自行维护。
 
-## 一、应用模板（推荐用于新后台项目）
+## 一、上游分发入口
 
-复制整个框架层得到完整应用（含 AppShell/路由/认证/i18n/演示站），适合"从零起新项目"。
+MyUI 上游仓库：<https://gitee.com/argustang/my-ui>。本文以 **v1.49.3** 为准；
+消费方以该 tag 的 `package.json` 与 `node_modules/myui/package.json` 为实际契约。
+应用壳层（AppShell、路由、认证、store、i18n 与业务工具）不随组件库根包安装，由应用维护。
 
-```bash
-node .agents/skills/create-myui-app/scripts/init-myui-app.mjs \
-  --name inventory-admin --brand 库存管理 \
-  --dir F:/projects/inventory-admin \
-  --base / --api-target http://127.0.0.1:9000
-cd F:/projects/inventory-admin
-pnpm install && pnpm check
-```
+## 二、组件库安装
 
-参数、复制清单与后端适配点见 `.agents/skills/create-myui-app/`（SKILL.md 与 references/）。
-
-## 二、组件库（推荐用于已有项目引入组件）
-
-只要组件（栅格/表格/状态/图标等），不要整个应用壳时使用。
-
-### 安装（Gitee git 依赖）
+### 安装（Gitee 固定 tag）
 
 ```bash
-# 发布 tag 提交已校验的 dist/myui-lib.* 与声明文件
-pnpm add myui@git+https://gitee.com/argustang/my-ui.git#v1.9.17
+pnpm add myui@git+https://gitee.com/argustang/my-ui.git#v1.49.3
 ```
 
 或 `package.json`：
@@ -33,25 +21,28 @@ pnpm add myui@git+https://gitee.com/argustang/my-ui.git#v1.9.17
 ```json
 {
   "dependencies": {
-    "myui": "git+https://gitee.com/argustang/my-ui.git#v1.9.17"
+    "myui": "git+https://gitee.com/argustang/my-ui.git#v1.49.3"
   }
 }
 ```
 
-升级：改 tag 后 `pnpm update myui`。
+升级：改 tag 后 `pnpm update myui`。应用接入与样式链见 [README.md](./README.md)。
 
 ### 前置依赖（peerDependencies，需消费方自备）
 
 | 包 | 范围 | 说明 |
 |---|---|---|
-| `vue` | ^3.5.0 | |
-| `element-plus` | ^2.14.0 | Select options prop 等；避免消费方嵌套安装第二个 EP |
-| `@element-plus/icons-vue` | ^2.3.0 | |
-| `vue-i18n` | ^11.0.0 | 组件词条走 `myui.*` 命名空间 |
+| `vue` | ^3.5.0 | 必装 |
+| `reka-ui` | ^2.11.0 | 必装，MyUI 自绘组件运行时 |
+| `vue-i18n` | ^11.0.0 | 必装，组件词条走 `myui.*` 命名空间 |
+| `element-plus` | ^2.14.0 | **可选**（`peerDependenciesMeta`）；仅使用 EP 兼容层、`myui/element-theme` 或 EP 控件时需要 |
 
-**明确不是库依赖**：`vue-router`、`pinia`、`echarts`、`axios`、`dayjs` 等仅属于应用模板，组件库不引用、不安装（v0.3.0 起已从包 dependencies 移除；`check:lib` 含 import 白名单与产物内容级守卫，防止依赖回流）。
+升级前以 `node_modules/myui/package.json` 的 `peerDependencies` / `peerDependenciesMeta` 为准。
+`@element-plus/icons-vue` 是上游开发依赖，不是 MyUI 消费方 peer。
 
-**构建工具**：库为预构建 ESM/CSS 产物，不依赖消费端 Vite 版本——Vite 4/5/6/7/8 均可（应用模板自身使用 Vite 8）。检查工具 `pnpm peers check` 不应再出现 myui 引发的冲突。
+**明确不是库依赖**：`vue-router`、`pinia`、`echarts`、`axios`、`dayjs` 等属于应用层，组件库不引用、不安装。
+
+**构建工具**：库为预构建 ESM/CSS 产物，不依赖消费端 Vite 版本。Node 要求 `>=22.12.0`，pnpm 要求 `>=9`。
 
 ### 使用
 
@@ -60,13 +51,12 @@ import { createApp } from 'vue'
 import { createI18n } from 'vue-i18n'
 import {
   MyDataTable, MyRow, MyCol, DashboardGrid, DashboardCell,
-  MyDialog, MyDrawer, MyVideoPlayer, MySettingsPanel,
-  confirmDialog, toast, notify,
-  setupMyUII18n,
+  MyConfigProvider, MyDialog, MyDrawer, MyVideoPlayer, MySettingsPanel,
+  confirmDialog, toast, notify, setupMyUII18n,
 } from 'myui'
-import 'element-plus/theme-chalk/dark/css-vars.css' // EP 暗色变量（暗色主题时）
-import 'myui/styles'          // 设计令牌 + 12 列栅格 + 仪表盘标准尺寸网格
-import 'myui/element-theme'   // EP 变量桥 + 弹层观感（dialog/drawer/message/messagebox/notification/tooltip/popover）
+import 'element-plus/theme-chalk/dark/css-vars.css' // 可选：EP 暗色变量
+import 'myui/styles'          // 设计令牌 + 组件外观 + 12 列栅格 + 仪表盘标准尺寸网格
+import 'myui/element-theme'   // 可选：EP 变量桥与 EP 组件观感
 
 // 媒体能力使用独立子入口，不增加根包预算
 import { MyImage, MyImagePreview, MyVideoPreview, MyFilePreview, useObjectUrl } from 'myui/media'
@@ -116,15 +106,17 @@ createApp(App).use(i18n).mount('#app')
 
 壳层自绘图层（背景图层、托盘环等）统一取用 `--z-behind … --z-vault`（`myui/tokens` / `myui/styles` 内声明）；Element Plus 浮层走自身 zIndex 管理（自 2000 起），与此表互不干扰。
 
-### Overlay 稳定 API
+### Overlay 稳定 API（reka-ui 自绘）
 
-弹层能力以"薄封装 + 函数式 API"提供，状态语义与 Element Plus 一致，不做二次状态管理：
+v1.49.0 起的 `MyDialog` / `MyDrawer` 与 `confirmDialog/promptDialog/toast/notify` 是 MyUI
+基于 reka-ui 的自绘实现，不依赖 Element Plus 弹层，也不以 EP 为实现或状态来源。
+函数式 API 返回 Promise，组件通过 `v-model` 受控显隐：
 
 ```ts
 // 对话框（默认 footer：取消/确认，文案来自 myui.overlay.*；#footer 插槽可覆盖）
 // <MyDialog v-model="visible" title="删除任务" danger @confirm="onDelete" />
 
-// 抽屉（props/事件/插槽全透传 ElDrawer）
+// 自绘抽屉，props/事件/插槽由 MyUI 契约定义
 // <MyDrawer v-model="visible" title="分段详情" size="480px" />
 
 import { confirmDialog, promptDialog, toast, notify } from 'myui'
@@ -137,25 +129,32 @@ toast('任务已删除', { type: 'success', action: { label: '撤销', onClick: 
 notify({ title: '下载完成', message: 'setup.exe' })
 ```
 
-`promptDialog()` 是 Element Plus 原生单输入 prompt 的 Promise 化薄封装：确认返回文本（合法空输入为 `''`），取消/关闭返回 `null`；确认/取消/默认校验文案沿用消费方配置的 Element Plus locale。不要向命令式 MyUI API 传 EP `callback`（库会剥离它，以保证 await 永远结算）。
+`promptDialog()` 确认返回文本（合法空输入为 `''`），取消/关闭返回 `null`；文案由 MyUI overlay
+词条或 `setOverlayLabels` 配置，不依赖 Element Plus locale。命令式 API 不使用 EP `callback`，await 总会结算。
 
 `toast({ action })` 只提供**一个**文本动作按钮（如“撤销”“查看”）：默认不自动关闭（`duration: 0`）、显示关闭按钮、点击后关闭；`closeOnClick: false` 可保留 toast。它不提供队列、复制、多动作、loading/disabled 或业务重试语义；关键确认、多动作、富文本请用 `MyDialog` 或 `notify()`。
 
 ### 表单与布局的边界
 
-- **表单**：不提供统一的 `MyForm`、Schema 表单引擎或完整 Element Plus 控件镜像。高复用字段已下沉为 `MyInput/MySelect/MyCombobox/MyNumberField/MyCheckbox/MyDateRangeField` 等薄封装；长尾控件与表单容器继续直接使用 `el-form/el-upload` 等 Element Plus 组件，主题观感由 `myui/element-theme` 统一提供。
-- **应用壳（AppShell/Topbar/Sidebar）**：不随库分发，深度耦合路由/认证/store 的完整壳走应用模板（第一节）。
+- **表单**：提供 `MyForm` / `MyFormItem` 与 `FormRules` 类型，按字段规则完成校验和重置；
+  字段优先用 `MyInput/MyTextArea/MySelect/MyCombobox/MyNumberField/MyCheckbox/MyRadioGroup/MyDateRangeField`
+  等标准字段组合。Element Plus 长尾控件仍由消费方按需引入，MyUI 不镜像其完整 API。
+- **上传与原始输出**：`MyUpload` 提供选择、拖拽、粘贴、类型/大小/数量校验与文件队列，
+  默认 `auto-upload=false`，不包含网络协议、鉴权、签名、分片、重试或云存储；`MyRawOutput`
+  提供长文本/命令输出展示与溢出处理，不持有业务数据源。
+- **配置与壳层**：`MyConfigProvider` 与 `useMyUIConfig/provideMyUIConfig/resolveMyUIThemeStyle`
+  管理库级配置；AppShell/Topbar/Sidebar 不随库分发，路由、认证和 store 由应用维护。
 
 注意事项：
 
-1. **Element Plus 组件解析**：库产物中 `el-*` 已编译为对 `element-plus` 的显式导入，但组件注册、`v-loading` 指令由消费方决定——推荐消费方也配 `unplugin-vue-components + ElementPlusResolver`，并 `app.use(ElLoading)`。
-2. **主题**：库 CSS 只含 tokens（`html.dark` / `html.light` 双主题变量）；EP 暗色变量 `element-plus/theme-chalk/dark/css-vars.css` 与 `element-theme.scss` 观感层由消费方按需引入。
+1. **Element Plus 组件解析**：使用 EP 兼容组件时，消费方负责 EP 组件注册与 `v-loading` 指令；可配置 `unplugin-vue-components + ElementPlusResolver` 并 `app.use(ElLoading)`。MyUI 自绘组件不要求安装 EP。
+2. **主题**：`myui/styles` 包含 MyUI 令牌与组件外观；EP 暗色变量 `element-plus/theme-chalk/dark/css-vars.css`、`myui/element-theme` 与应用 `element-theme.scss` 由消费方按需引入。
 3. **TypeScript**：类型声明随包分发（`dist/components/MyUI/index.d.ts`），无需额外配置。
 4. **Element Plus 全量组件**（el-table 等运行时）来自消费方安装的 element-plus，库不打包。
 
 ### 媒体子入口与边界
 
-`myui/media` 独立导出 `MyImage / MyImagePreview / MyVideoPreview / MyFilePreview / useObjectUrl`，并显式加载直接使用的 Element Plus Image/Dialog 结构样式；MyUI 自有媒体样式从 `myui/media/styles` 引入。它只负责展示、受控预览、浏览器原生可渲染格式的文档预览与本地 File/Blob URL 生命周期；既有 `MyVideoPlayer / MyDanmaku` 继续保留在根入口。
+`myui/media` 独立导出 `MyImage / MyImagePreview / MyVideoPreview / MyFilePreview / useObjectUrl`，不进入根入口预算；MyUI 媒体样式必须从 `myui/media/styles` 局部引入。预览能力基于 MyUI 自绘浮层，不依赖 Element Plus Image/Dialog。它只负责展示、受控预览、浏览器原生可渲染格式的文档预览与本地 File/Blob URL 生命周期；既有 `MyVideoPlayer / MyDanmaku` 继续保留在根入口。
 
 媒体接入要求：
 
@@ -164,17 +163,22 @@ notify({ title: '下载完成', message: 'setup.exe' })
 - 弹幕和自动动画尊重 `prefers-reduced-motion`；`useObjectUrl` 在来源变化、清除和卸载时回收 Object URL，禁止持久化 Blob URL。
 - HLS、DASH、DRM、清晰度、播放列表、观看历史和埋点留给应用适配器。DRM 还涉及许可证服务与浏览器策略，不进入基础组件。
 - 文档预览仅覆盖浏览器原生可渲染的格式：PDF（`MyFilePreview` 内嵌阅读器）、图片、文本类。鉴权文本通过 `textLoader(src, signal)` 注入请求，公共组件不持有 header/token；Office/CAD 等需解析器或服务端转换的格式不进公共库：优先下载或可信服务端转换；iframe/第三方预览必须评估 CSP、sandbox、鉴权 URL、跨域与隐私。
-- 上传继续直接使用 `ElUpload`；网络 API、鉴权/签名、分片/秒传/重试、云存储、病毒扫描、图片裁剪和业务校验均由应用层实现。
+- 上传使用 `MyUpload` 管理前端队列与本地校验；网络 API、鉴权/签名、分片/秒传/重试、云存储、病毒扫描、图片裁剪和业务校验均由应用层实现。
 
 ### 库包含的组件
 
-根入口包含：`MyPageHeader / MyFilterBar / MyDataTable / MyStatCard / MyStatusTag / MyResultState / MyDialog / MyDrawer / MySignalTrack / MyNotificationBell / MyCommandPalette / MyNav / MySparkline / MyTooltip / MySkeleton / MyColorField / MyInlineEdit / MyDualRing / MyVideoPlayer / MyDanmaku / MySettingsPanel / MyPopover / MyButton / MyInput / MyTextArea / MySelect / MyCombobox / MyNumberField / MyToggle / MySlider / MyFieldShell / MyFieldRow / MySpinner / MyProgress / MyBadge / MyStatusDot / MyPanel / MySection / MyTabs / MySegmented / MyTree / MyTag / MyDescriptions / MyCheckbox / MyRadioGroup / MyDateRangeField / MyIcon / MyIconButton / MyRow / MyCol / DashboardGrid / DashboardCell` + overlay 函数式 API（`confirmDialog/promptDialog/toast/notify`）+ `iconRegistry/resolveIcon/iconNames/registerIcon` + 栅格/仪表盘尺寸工具（`buildColClasses/dashboardCellHeight` 等）+ `useDateShortcuts` + `setupMyUII18n/myuiLibMessages`。媒体入口另含 `MyImage / MyImagePreview / MyVideoPreview / MyFilePreview / useObjectUrl`。
+根入口包含页面/数据展示、自绘弹层（`MyDialog/MyDrawer` + `confirmDialog/promptDialog/toast/notify`）、
+表单（`MyForm/MyFormItem` 与标准字段）、布局与导航、状态/反馈/图标，以及
+`MyUpload/MyRawOutput/MyConfigProvider/MyVideoPlayer/MyDanmaku`。完整导出面与类型以
+`node_modules/myui/dist/components/MyUI/index.d.ts` 为准；媒体入口另含
+`MyImage / MyImagePreview / MyVideoPreview / MyFilePreview / useObjectUrl`。
+`myui/media`、`myui/table`、`myui/board`、`myui/icons`、`myui/config` 是独立子入口。
 
-> 图表边界：库运行时**不含 ECharts**（v0.3.0 依赖边界决策）。迷你趋势用 `MySparkline`（纯 SVG，令牌驱动）；重量级图表由应用模板的 `ECharts/index.vue` 承担。如未来多消费方需要库级图表封装，以 `myui/charts` 子路径 + echarts optional peer 另行评估。
+> 图表边界：库运行时**不含 ECharts**（v0.3.0 依赖边界决策）。迷你趋势用 `MySparkline`（纯 SVG，令牌驱动）；重量级图表由应用层封装承担。如未来多消费方需要库级图表封装，以 `myui/charts` 子路径 + echarts optional peer 另行评估。
 
 **React 版**：MyUI 是 Vue 组件库；React 版本属于独立交付物，需另行立项（不随本包分发）。
 
-**不含**：ECharts 封装、ErrorMessage、AppShell、统一 MyForm/Schema 表单引擎、上传协议、路由/认证（这些属于应用模板或业务应用层）。
+**不含**：ECharts 封装、ErrorMessage、AppShell、上传协议、路由/认证（这些属于应用层）。
 
 ## 三、维护者：构建与发布
 
@@ -189,16 +193,15 @@ pnpm check        # 应用 + 库全部门禁（typecheck/test/build/预算/lib�
 1. 更新 `package.json` version（SemVer：导出面破坏性变更加 major，新增组件/props 加 minor，修复加 patch）。
 2. `pnpm check` 全绿。
 3. `pnpm build:lib` 后确认 `dist/myui-lib.js/css`、`dist/myui-media.js/css`、`element-theme.css` 与声明文件都被 Git 白名单纳入。
-4. 提交并打 tag：`git tag v1.5.1 && git push origin main v1.5.1`。
+4. 提交并打 tag：`git tag vX.Y.Z && git push origin main vX.Y.Z`。
 5. 消费方把依赖 tag 指到新版本。
 
-`prepublishOnly` 已配置为 typecheck + test + build:lib + check:lib，将来若发布 npm registry，直接 `pnpm publish` 即可安全拦截。
+上游 `prepublishOnly` 为完整的 `pnpm check`；Gitee tag 分发仍以该门禁全绿为前提。
 
-## 四、两条线怎么选
+## 四、怎么选
 
-| 场景 | 用哪条 |
+| 场景 | 做法 |
 |---|---|
-| 从零起管理后台 | 应用模板（Skill 一键） |
-| 已有项目只要组件 | 组件库（git 依赖） |
-| 多项目统一升级框架壳 | 应用模板 + 定期用 Skill 重新对齐 |
-| 多项目统一组件修复 | 组件库 + 升级 tag |
+| 从零起管理后台 | 安装固定 tag 的 MyUI，再建立应用自己的壳层与业务代码 |
+| 已有项目只要组件 | 安装 MyUI 根入口，按需加载样式与媒体子入口 |
+| 多项目统一升级组件 | 统一升级固定 tag，应用壳层各自维护 |

@@ -14,7 +14,7 @@ import { mount, type VueWrapper } from '@vue/test-utils'
 import { i18n } from '@/languages'
 import { setupMyUII18n } from '@/components/MyUI'
 import AppPerfPanel from '@/layouts/components/AppPerfPanel.vue'
-import type { AppPerfSession } from '@/api/omp/types'
+import type { AppPerfDaemonUnit, AppPerfSession } from '@/api/omp/types'
 
 setupMyUII18n(i18n)
 
@@ -22,7 +22,26 @@ type PanelWrapper = VueWrapper<unknown>
 
 interface PanelProps {
   sessions?: AppPerfSession[]
+  daemonUnits?: AppPerfDaemonUnit[]
+  daemonAvailable?: boolean
   sessionTitles?: Record<string, string>
+}
+
+function daemonUnit(overrides: Partial<AppPerfDaemonUnit> = {}): AppPerfDaemonUnit {
+  return {
+    id: 'lsp-1',
+    kind: 'lsp',
+    label: 'typescript-language-server',
+    state: 'ready',
+    scopeKind: 'project',
+    scopeName: 'F:/demo',
+    pids: [1234],
+    leases: 1,
+    idleMs: 300_000,
+    idleAt: null,
+    idleOverdue: false,
+    ...overrides,
+  }
 }
 
 function session(overrides: Partial<AppPerfSession> = {}): AppPerfSession {
@@ -53,6 +72,8 @@ function mountPanel(props: PanelProps = {}): PanelWrapper {
         },
       ],
       sessions: props.sessions ?? [],
+      daemonUnits: props.daemonUnits,
+      daemonAvailable: props.daemonAvailable,
       sessionTitles: props.sessionTitles,
     },
     global: { plugins: [i18n] },
@@ -118,6 +139,34 @@ describe('资源占用面板', () => {
     )
     const wrapper = mountPanel({ sessions })
     expect(rowsAfter(wrapper, '各会话占用')).toHaveLength(10)
+  })
+
+  it('daemon 单元独立展示租约、作用域和运行状态', () => {
+    const wrapper = mountPanel({
+      daemonUnits: [daemonUnit(), daemonUnit({ id: 'mcp-1', kind: 'mcp', label: 'mcp obsidian', leases: 0 })],
+    })
+    const rows = rowsAfter(wrapper, 'omp 共享服务（不计入上方总量）')
+    expect(rows).toHaveLength(2)
+    expect(rows[0]).toContain('语言服务 · typescript-language-server')
+    expect(rows[0]).toContain('1 个租约')
+    expect(rows[0]).toContain('|ready')
+    expect(wrapper.find('.perf-panel-row--daemon .perf-panel-name').attributes('title')).toBe('F:/demo · ready')
+    expect(wrapper.find('.perf-panel-total').text()).toBe('4 GB')
+  })
+
+  it('daemon 单元超过空闲回收时限时告警，不把空闲策略重复叠加', () => {
+    const wrapper = mountPanel({
+      daemonUnits: [daemonUnit({ leases: 0, idleAt: 1, idleOverdue: true })],
+    })
+    const row = wrapper.find('.perf-panel-row--daemon')
+    expect(row.text()).toContain('已超过 omp 空闲回收时限')
+    expect(row.find('.is-overdue').exists()).toBe(true)
+  })
+
+  it('daemon 采集不可用时不展示旧单元', () => {
+    const wrapper = mountPanel({ daemonUnits: [daemonUnit()], daemonAvailable: false })
+    expect(wrapper.find('.perf-panel-row--daemon').exists()).toBe(false)
+    expect(rowsAfter(wrapper, 'omp 共享服务（不计入上方总量）')).toEqual([])
   })
 
   it('性质分解与占用最大的进程两节都在', () => {

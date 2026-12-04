@@ -24,6 +24,7 @@ const { t } = useLocale()
 const health = useOmpHealth()
 
 const appVersion = __APP_VERSION__
+const buildId = __APP_BUILD_ID__
 const buildTime = __APP_BUILD_TIME__
 
 const logDir = ref('')
@@ -40,6 +41,7 @@ const logsCopied = ref(false)
 const diagnostics = computed(() =>
   [
     `OMP Desktop ${appVersion}`,
+    `buildId: ${buildId}`,
     `build: ${buildTime}`,
     `platform: ${typeof navigator === 'undefined' ? '' : navigator.userAgent}`,
     `omp CLI: ${health.current.value || 'unknown'}`,

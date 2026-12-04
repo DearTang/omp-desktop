@@ -53,13 +53,14 @@ describe('远程命令分级', () => {
       'lookup_model_metadata',
       'probe_mcp_server',
       'query_provider_models',
+      'read_omp_session_timeline',
     ]) {
       expect(classifyRemoteCmd(cmd), cmd).toBe('read')
     }
   })
 
   it('read 显式表：不符合前缀但确实只读的命令', () => {
-    for (const cmd of ['git_status', 'git_diff', 'app_perf_snapshot', 'omp_gc_preview']) {
+    for (const cmd of ['git_status', 'git_diff', 'app_perf_snapshot', 'omp_daemon_units', 'omp_gc_preview']) {
       expect(classifyRemoteCmd(cmd), cmd).toBe('read')
     }
   })

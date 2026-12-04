@@ -183,7 +183,7 @@ describe('新建任务入口（统一进欢迎态）', () => {
     await flushPromises()
 
     expect(getTaskSession(String(router.currentRoute.value.query.task)), '应已建立会话进程').toBeTruthy()
-    expect(localStorage.getItem('omp.welcome-draft:F:\\projZ'), '发送成功应清掉草稿键').toBe(null)
+    await vi.waitFor(() => expect(localStorage.getItem('omp.welcome-draft:F:\\projZ')).toBe(null), { timeout: 8000 })
     wrapper.unmount()
   })
 

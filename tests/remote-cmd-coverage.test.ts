@@ -83,6 +83,29 @@ describe('远程命令白名单覆盖率', () => {
     ).toEqual([])
   })
 
+  it('远程开发连接与凭据命令只能桌面本地执行', () => {
+    const commands = [
+      'remote_host_list',
+      'remote_host_save',
+      'remote_host_remove',
+      'remote_host_probe',
+      'remote_host_list_dirs',
+      'remote_path_resolve',
+      'remote_host_import_ssh_config',
+      'remote_file_read',
+      'remote_file_write',
+      'remote_search_files',
+      'remote_git_status',
+      'remote_git_diff',
+      'remote_sessions_list',
+      'hermes_config_get',
+      'hermes_config_save',
+      'hermes_gateway_attach',
+      'hermes_gateway_disconnect',
+    ]
+    for (const command of commands) expect(classifyRemoteCmd(command), command).toBe('deny')
+  })
+
   /**
    * 「能读任意路径文件内容」的命令必须 deny。
    *
@@ -98,7 +121,8 @@ describe('远程命令白名单覆盖率', () => {
         `${cmd} 能读任意路径的文件内容，必须定档 deny（改档前先想清楚远程侧有没有用它）`,
       ).toBe('deny')
     }
-    // 只列文件名的那条（search_project_files）不读内容，仍是 read 档
+    // 文件树与 @ 搜索只返回文件名/路径，不读内容；远程 Web 端复用工作台界面，
+    // 文件树和项目可用性检查都调用它们，保持 read 档。
     expect(classifyRemoteCmd('search_project_files')).toBe('read')
     expect(classifyRemoteCmd('list_project_dir')).toBe('read')
   })

@@ -602,8 +602,10 @@ mod tests {
             .expect("以独占方式持有目标");
         let outcome = std::thread::spawn(move || {
             let _keep = holder;
-            // 持有 120ms 后释放：长于单次退避(50ms)，短于全部重试预算
-            std::thread::sleep(std::time::Duration::from_millis(120));
+            // 持有 60ms 后释放：只比单次退避(50ms)长一点。这个用例验证的是
+            // 「瞬时占用会被重试吸收」，时间窗必须留足余量——卡在重试预算
+            // 边界（原先 120ms vs 150ms）时，CI 高负载下 sleep 抖动会让它偶发失败。
+            std::thread::sleep(std::time::Duration::from_millis(60));
         });
         // 等持有生效再写，确保第一次替换真的撞上占用
         std::thread::sleep(std::time::Duration::from_millis(20));

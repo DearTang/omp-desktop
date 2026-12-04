@@ -21,6 +21,10 @@ const props = defineProps<{
 const { t } = useLocale()
 
 const lines = computed<DiffLine[]>(() => parseUnifiedDiff(props.diff?.patch ?? ''))
+
+function focusDiff(event: Event): void {
+  (event.currentTarget as HTMLElement).focus()
+}
 </script>
 
 <template>
@@ -39,11 +43,11 @@ const lines = computed<DiffLine[]>(() => parseUnifiedDiff(props.diff?.patch ?? '
       {{ diff.summary || t('omp.gitDiffBinary') }}
     </div>
     <div v-else class="git-diff-body">
-      <p v-if="diff?.summary" class="git-diff-note">{{ diff.summary }}</p>
-      <div class="git-diff-scroll">
+      <p v-if="diff?.summary" data-select-all-exclude class="git-diff-note">{{ diff.summary }}</p>
+      <div v-local-select-all="'.git-diff-text'" class="git-diff-scroll" tabindex="-1" @pointerdown="focusDiff">
         <div v-for="(line, index) in lines" :key="index" class="git-diff-line" :class="`is-${line.kind}`">
-          <span class="git-diff-no">{{ line.oldNo ?? '' }}</span>
-          <span class="git-diff-no">{{ line.newNo ?? '' }}</span>
+          <span class="git-diff-no" data-select-all-exclude>{{ line.oldNo ?? '' }}</span>
+          <span class="git-diff-no" data-select-all-exclude>{{ line.newNo ?? '' }}</span>
           <span class="git-diff-text">{{ line.text }}</span>
         </div>
       </div>

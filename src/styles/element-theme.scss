@@ -256,8 +256,9 @@ html .el-dialog.el-dialog {
 }
 
 // 对话框底部按钮间距与 MyDialog 对齐：EP 相邻 el-button 默认 12px，
-// MyDialog（库默认 footer 与 myui-compat 里的自定义 footer）统一 8px。
+// MyDialog（含自定义 #footer——myui v1.49.1 起两者共用 .my-dialog__footer-inner）统一 8px。
 // 存量 el-dialog 尚未迁移（见 docs/11），先在样式层调平，避免同类弹窗两种间距。
+// MyDialog 的 footer 已全部改用 MyButton（v1.49.3 集成轮），不需要 EP 相邻按钮的中和规则。
 html .el-dialog__footer .el-button + .el-button {
   margin-left: 8px;
 }
@@ -312,6 +313,13 @@ html .el-scrollbar__bar {
 // ── 浮层毛玻璃（下拉/弹出/通知）──
 // Element Plus 浮层 teleport 到 body，用 !important 覆盖 EP 内联背景
 // 统一处理所有 popper 类型：select / dropdown / popover / date-picker / cascader
+// Reka Dialog 打开时会给 body 设置 pointer-events:none;EP 浮层可能 teleport 到 body,
+// 也可能留在 Dialog 的包装节点内,两种位置都会继承 none。只恢复浮层本身,
+// 不能解除整个 body 的模态锁,否则遮罩关闭与焦点约束都会被破坏。
+html .el-popper {
+  pointer-events: auto !important;
+}
+
 html .el-popper.is-light,
 html .el-select__popper,
 html .el-select-dropdown,

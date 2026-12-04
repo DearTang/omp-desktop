@@ -52,7 +52,7 @@ watch(
 const projectOptions = computed(() => {
   const paths = new Set<string>()
   for (const group of tasksStore.groupedTasks) {
-    if (group.cwd && !projectsStore.isProjectArchived(group.cwd)) paths.add(group.cwd)
+    if (group.cwd && !group.cwd.startsWith('remote:') && !projectsStore.isProjectArchived(group.cwd)) paths.add(group.cwd)
   }
   for (const meta of Object.values(projectsStore.projects)) {
     if (meta.path && !meta.archivedAt) paths.add(meta.path)

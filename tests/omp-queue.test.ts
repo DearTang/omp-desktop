@@ -177,4 +177,63 @@ describe('会话待提交队列', () => {
       queue.replaceAttachments('q-not-exist', { images: [], attachments: [], text: 'x', summary: '' }),
     ).not.toThrow()
   })
+
+  it('重排与编辑都会使在途整合方案过期', () => {
+    const queue = useOmpQueueStore()
+    const a = queue.enqueue(queued('A'))
+    queue.enqueue(queued('B'))
+    const revision = queue.revision
+    queue.replaceItems([queue.items[1], queue.items[0]])
+    expect(queue.revision).toBeGreaterThan(revision)
+    const editedRevision = queue.revision
+    queue.updateText(a.id, { text: '新正文', preview: '新正文' })
+    expect(queue.revision).toBeGreaterThan(editedRevision)
+  })
+
+  it('整合原子替换：保留来源任务、去重附件图片、生成新 id', () => {
+    const queue = useOmpQueueStore()
+    const a = queue.enqueue({ ...queued('A', ['F:/a.ts', 'F:/shared.ts']), images: [{ id: 'img', mimeType: 'image/png', data: 'AAA' }] })
+    const b = queue.enqueue({ ...queued('B', ['F:/b.ts', 'F:/shared.ts']), images: [{ id: 'img', mimeType: 'image/png', data: 'AAA' }] })
+    queue.enqueue(queued('C'))
+    const ids = queue.items.map((item) => item.id)
+    const revision = queue.revision
+    const commit = () => {}
+    expect(queue.replaceConsolidated(revision, ids, [
+      { itemIds: [a.id, b.id], text: 'AB', preview: 'AB', summary: '2 个附件 · 1 张图片', modeCommit: commit },
+      { itemIds: [ids[2]], text: 'C', preview: 'C', summary: '' },
+    ])).toBe(true)
+    expect(queue.items.map((item) => item.preview)).toEqual(['AB', 'C'])
+    expect(queue.items[0].id).not.toBe(a.id)
+    expect(queue.items[0].attachments).toEqual(['F:/a.ts', 'F:/shared.ts', 'F:/b.ts'])
+    expect(queue.items[0].images).toHaveLength(1)
+    expect(queue.items[0].modeCommit).toBe(commit)
+  })
+
+  it('队列变化后拒绝整合覆盖，原队列完全不变', () => {
+    const queue = useOmpQueueStore()
+    const a = queue.enqueue(queued('A'))
+    const b = queue.enqueue(queued('B'))
+    const revision = queue.revision
+    const ids = queue.items.map((item) => item.id)
+    queue.remove(a.id)
+    queue.enqueue(queued('D'))
+    const before = queue.items
+    expect(queue.replaceConsolidated(revision, ids, [{ itemIds: [a.id, b.id], text: 'AB', preview: 'AB', summary: '' }])).toBe(false)
+    expect(queue.items).toBe(before)
+    expect(queue.items.map((item) => item.preview)).toEqual(['B', 'D'])
+  })
+
+  it('整合方案不能重复或遗漏来源任务', () => {
+    const queue = useOmpQueueStore()
+    const a = queue.enqueue(queued('A'))
+    const b = queue.enqueue(queued('B'))
+    const revision = queue.revision
+    expect(queue.replaceConsolidated(revision, [a.id, b.id], [
+      { itemIds: [a.id], text: 'A', preview: 'A', summary: '' },
+    ])).toBe(false)
+    expect(queue.replaceConsolidated(revision, [a.id, b.id], [
+      { itemIds: [a.id, a.id], text: 'AA', preview: 'AA', summary: '' },
+    ])).toBe(false)
+    expect(queue.items.map((item) => item.preview)).toEqual(['A', 'B'])
+  })
 })

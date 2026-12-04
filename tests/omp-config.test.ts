@@ -21,7 +21,6 @@ import {
   OMP_ROLE_STORAGE_LABEL_KEYS,
   OMP_SYMBOL_LABEL_KEYS,
   OMP_SYMBOL_PRESETS,
-  OMP_WEB_SEARCH_PROVIDERS,
 } from '@/config/ompSettings'
 
 function expectBilingual(key: string): void {
@@ -50,12 +49,6 @@ describe('omp 配置可选值', () => {
     }
   })
 
-  it('搜索 Provider 清单无重复且覆盖常用来源', () => {
-    expect(new Set(OMP_WEB_SEARCH_PROVIDERS).size).toBe(OMP_WEB_SEARCH_PROVIDERS.length)
-    expect(OMP_WEB_SEARCH_PROVIDERS).toContain('perplexity')
-    expect(OMP_WEB_SEARCH_PROVIDERS).toContain('exa')
-    expect(OMP_WEB_SEARCH_PROVIDERS).toContain('searxng')
-  })
 })
 
 describe('omp 配置读写（浏览器预览走 mock）', () => {
@@ -69,12 +62,12 @@ describe('omp 配置读写（浏览器预览走 mock）', () => {
     const next = await saveOmpConfig({
       symbolPreset: 'ascii',
       modelRoles: { default: 'anthropic/claude-sonnet-4-5', smol: 'openai/gpt-4.1-mini' },
-      webSearchOrder: ['perplexity', 'exa'],
+      webSearchEnabled: false,
     })
     expect(next.symbolPreset).toBe('ascii')
     expect(next.modelRoles.default).toBe('anthropic/claude-sonnet-4-5')
     expect(next.modelRoles.smol).toBe('openai/gpt-4.1-mini')
-    expect(next.webSearchOrder).toEqual(['perplexity', 'exa'])
+    expect(next.webSearchEnabled).toBe(false)
   })
 
   it('原始 YAML 覆盖写入后回显原文', async () => {
@@ -146,6 +139,8 @@ describe('omp 配置面板文案', () => {
       'omp.configAppearance',
       'omp.configBehavior',
       'omp.configWebSearch',
+      'omp.configWebSearchEnabled',
+      'omp.configWebSearchEnabledHint',
       'omp.configAdvanced',
       'omp.configSaveRaw',
       'omp.configRunList',

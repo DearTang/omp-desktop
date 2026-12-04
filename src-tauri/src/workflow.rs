@@ -31,6 +31,8 @@ const ACTOR_POLL: Duration = Duration::from_millis(200);
 const ACTOR_READY_TIMEOUT: Duration = Duration::from_secs(90);
 const ACTOR_TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const DEFAULT_MAX_REPAIRS: u32 = 1;
+/// 单份 journal 上限；超过后只保留一份轮转文件。
+const MAX_JOURNAL_BYTES: u64 = 4 * 1024 * 1024;
 
 static RUN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_ACTOR_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -1129,6 +1131,39 @@ fn persist_snapshot(app: &AppHandle, snapshot: &WorkflowRunSnapshot) -> Result<(
     atomic_write(&path, &bytes)
 }
 
+/// journal 超限时把旧内容移为唯一一份轮转文件，新事件写入空 journal。
+fn rotate_journal(path: &Path, length: u64) -> Result<(), String> {
+    if length <= MAX_JOURNAL_BYTES {
+        return Ok(());
+    }
+    let rotated = path.with_extension("1.jsonl");
+    let backup = path.with_extension("1.jsonl.bak");
+    // Windows rename 不覆盖目标：先移走旧轮转，再移动当前 journal。
+    // 中途失败时恢复旧轮转，避免删除旧文件后留下无法回退的数据丢失窗口。
+    if rotated.exists() {
+        if backup.exists() {
+            fs::remove_file(&backup).map_err(|error| format!("清理旧日志备份失败：{error}"))?;
+        }
+        fs::rename(&rotated, &backup).map_err(|error| format!("暂存旧轮转日志失败：{error}"))?;
+    } else if backup.exists() && !path.exists() {
+        fs::rename(&backup, &rotated).map_err(|error| format!("恢复旧轮转日志失败：{error}"))?;
+    }
+    if let Err(error) = fs::rename(path, &rotated) {
+        if backup.exists() && !rotated.exists() {
+            let _ = fs::rename(&backup, &rotated);
+        }
+        return Err(format!("轮转运行日志失败：{error}"));
+    }
+    if backup.exists() {
+        fs::remove_file(&backup).map_err(|error| format!("清理旧日志备份失败：{error}"))?;
+    }
+    log::warn!(
+        "运行日志超过 {MAX_JOURNAL_BYTES} 字节，已轮转为 {}",
+        rotated.display()
+    );
+    Ok(())
+}
+
 fn append_event(
     app: &AppHandle,
     snapshot: &mut WorkflowRunSnapshot,
@@ -1152,24 +1187,23 @@ fn append_event(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| format!("创建运行日志目录失败：{error}"))?;
     }
+    let length = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+    rotate_journal(&path, length)?;
+    let remaining_length = if length > MAX_JOURNAL_BYTES { 0 } else { length };
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .read(true)
         .open(&path)
         .map_err(|error| format!("打开运行日志失败：{error}"))?;
-    let length = file
-        .metadata()
-        .map_err(|error| format!("读取运行日志长度失败：{error}"))?
-        .len();
-    if length > 0 {
+    if remaining_length > 0 {
         file.seek(SeekFrom::End(-1))
             .map_err(|error| format!("定位运行日志尾失败：{error}"))?;
         let mut last = [0u8; 1];
         file.read_exact(&mut last)
             .map_err(|error| format!("读取运行日志尾失败：{error}"))?;
         if last[0] != b'\n' {
-            file.set_len(length - 1)
+            file.set_len(remaining_length - 1)
                 .map_err(|error| format!("截断不完整运行日志失败：{error}"))?;
         }
     }
@@ -1609,6 +1643,9 @@ fn run_actor(
             // 工作流 actor 不是用户会话：不套用桌面端的 MCP 白名单
             // （也不挂审批 overlay，见上一行）
             mcp_allowed: None,
+            remote_host_id: None,
+            remote_workspace: None,
+            remote_force: None,
         },
         AgentObservers {
             on_stdout: Some(stdout_observer),
@@ -3032,6 +3069,54 @@ mod tests {
             &outputs,
         );
         assert_eq!(prompt, "src / src / {\"ok\":true}");
+    }
+
+    #[test]
+    fn journal_rotates_over_four_mb_and_replaces_old_rotation() {
+        let dir = temp_dir("journal-rotate");
+        let journal = dir.join("journal.jsonl");
+        let rotated = dir.join("journal.1.jsonl");
+        let old = vec![b'o'; MAX_JOURNAL_BYTES as usize + 1];
+        fs::write(&journal, &old).unwrap();
+        fs::write(&rotated, b"previous rotation").unwrap();
+
+        rotate_journal(&journal, MAX_JOURNAL_BYTES + 1).unwrap();
+        assert_eq!(fs::read(&rotated).unwrap(), old);
+        assert!(!journal.exists(), "轮转后新事件应写入新的 journal");
+
+        fs::write(&journal, b"current\n").unwrap();
+        rotate_journal(&journal, MAX_JOURNAL_BYTES + 1).unwrap();
+        assert_eq!(fs::read(&rotated).unwrap(), b"current\n");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "轮转后只保留一份历史 journal");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn journal_rotation_restores_previous_when_current_rename_fails() {
+        let dir = temp_dir("journal-restore");
+        let journal = dir.join("journal.jsonl");
+        let rotated = dir.join("journal.1.jsonl");
+        fs::write(&journal, b"current\n").unwrap();
+        fs::write(&rotated, b"previous rotation\n").unwrap();
+        fs::remove_file(&journal).unwrap();
+
+        let error = rotate_journal(&journal, MAX_JOURNAL_BYTES + 1).unwrap_err();
+        assert!(error.contains("轮转运行日志失败"), "{error}");
+        assert_eq!(fs::read(&rotated).unwrap(), b"previous rotation\n");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn journal_at_limit_does_not_rotate() {
+        let dir = temp_dir("journal-limit");
+        let journal = dir.join("journal.jsonl");
+        fs::write(&journal, vec![b'x'; MAX_JOURNAL_BYTES as usize]).unwrap();
+
+        rotate_journal(&journal, MAX_JOURNAL_BYTES).unwrap();
+        assert!(journal.exists());
+        assert!(!dir.join("journal.1.jsonl").exists());
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

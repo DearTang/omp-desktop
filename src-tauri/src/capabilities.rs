@@ -2118,11 +2118,22 @@ fn probe_mcp_stdio(name: String, node: JsonValue, timeout_ms: Option<u64>) -> Re
     builder.stderr(Stdio::piped());
     #[cfg(windows)]
     builder.creation_flags(0x0800_0000);
-    let mut child = builder
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("启动失败：{e}"))?;
+    let (mut child, job) = {
+        #[cfg(windows)]
+        {
+            crate::session_process::spawn_probe_command(builder)?
+        }
+        #[cfg(not(windows))]
+        {
+            let mut child = builder
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("启动失败：{e}"))?;
+            (child, ())
+        }
+    };
 
     let initialize = initialize_request();
 
@@ -2173,16 +2184,54 @@ fn probe_mcp_stdio(name: String, node: JsonValue, timeout_ms: Option<u64>) -> Re
             let _ = tx.send(None);
         });
         let outcome = rx.recv_timeout(timeout);
-        // 必须杀整棵进程树再收线程：探活经 `cmd /C` 启动，`child.kill()` 只杀到 cmd 本身，
-        // 服务器派生的 node 孙进程会继续活着（实测 chrome-devtools / codegraph 一次探活
-        // 泄漏 3–6 个常驻进程）。taskkill /F /T 才能连根终止。
-        // reader 线程不 join——极端情况下（孙进程继承了 stdout 句柄）join 会
-        // 永久阻塞调用方；不 join 最多泄漏一个线程，探活结果照常返回。
+        #[cfg(windows)]
+        {
+            let _ = job.terminate();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Ok(None) => {
+                        log::warn!("MCP 探活根进程退出超时 server={name}，交由 Job 句柄关闭兜底");
+                        break;
+                    }
+                    Err(error) => {
+                        log::debug!("等待 MCP 探活根进程失败 server={name}: {error}");
+                        break;
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
         crate::omp_bin::kill_process_tree(&mut child);
         let _ = writer.join();
         outcome
     };
+    #[cfg(not(windows))]
     let _ = child.wait();
+    #[cfg(windows)]
+    {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match job.active_processes() {
+                Ok(0) => break,
+                Ok(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Ok(active) => {
+                    log::warn!("MCP 探活 Job 超时仍有 {active} 个进程 server={name}");
+                    break;
+                }
+                Err(error) => {
+                    log::debug!("查询 MCP 探活 Job 失败 server={name}: {error}");
+                    break;
+                }
+            }
+        }
+    }
     // stderr 线程同样不 join：有界轮询，超时就用已收到的部分（部分日志比没有强）
     for _ in 0..30 {
         if *lock(&stderr_done) {
@@ -3868,6 +3917,54 @@ process.stdin.on('data', (chunk) => {
         let Ok(result) = result else { return };
         assert!(result.ok, "握手应成功，实际：{}", result.detail);
         assert_eq!(result.detail, "fake-mcp");
+    }
+
+    /// 探活成功后也必须清掉服务器派生的后代，不能只结束握手。
+    #[cfg(windows)]
+    #[test]
+    fn stdio_probe_cleans_descendants_after_success() {
+        let script = r#"
+const { spawn } = await import('node:child_process');
+const { writeFileSync } = await import('node:fs');
+const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+writeFileSync(process.argv[2], String(child.pid));
+console.log('booting fake mcp 1.0.0');
+let buffer = '';
+process.stdin.on('data', (chunk) => {
+  buffer += chunk;
+  const line = buffer.split('\n')[0];
+  if (!line) return;
+  const request = JSON.parse(line);
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { serverInfo: { name: 'fake-mcp' } } }) + '\n');
+});
+"#;
+        let Some((dir, file)) = write_fake_mcp_server("descendant", script) else { return };
+        let pid_file = dir.join("child.pid");
+        let result = probe_mcp_stdio(
+            "fake".to_string(),
+            json!({ "command": "node", "args": [file.display().to_string(), pid_file.display().to_string()] }),
+            Some(15_000),
+        );
+        let result = result.expect("探活应成功");
+        assert!(result.ok, "握手应成功，实际：{}", result.detail);
+        let child_pid = fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok())
+            .expect("后代 PID 已写入");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let output = Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {child_pid}"), "/FO", "CSV", "/NH"])
+                .creation_flags(0x0800_0000)
+                .output()
+                .expect("查询后代进程");
+            if !String::from_utf8_lossy(&output.stdout).contains(&format!("\"{child_pid}\"")) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "探活返回后后代 {child_pid} 仍存活");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// 服务器在响应前退出时，失败详情必须带上它自己的 stderr。

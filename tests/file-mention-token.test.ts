@@ -98,6 +98,42 @@ describe('@ 文件引用补全：接受回填与键盘协议', () => {
 })
 
 describe('@ 文件引用补全：响应竞态', () => {
+  it('切换远端主机后旧主机迟到响应不得写入命中', async () => {
+    vi.useFakeTimers()
+    try {
+      mockSearch.mockReset()
+      type Hit = { path: string; isDir: boolean }
+      const resolvers: Array<(hits: Hit[]) => void> = []
+      mockSearch.mockImplementation(() => {
+        const { promise, resolve } = Promise.withResolvers<Hit[]>()
+        resolvers.push(resolve)
+        return promise
+      })
+      const draft = ref('@aa')
+      const cwd = ref('/project')
+      const cursor = ref<number | null>(3)
+      const scope = ref<{ hostId: string; workspace: string } | undefined>({ hostId: 'host-a', workspace: '/project' })
+      const mentions = useFileMentions(draft, cwd, cursor, scope)
+
+      await vi.advanceTimersByTimeAsync(200)
+      expect(mockSearch).toHaveBeenCalledTimes(1)
+      scope.value = { hostId: 'host-b', workspace: '/project' }
+      await vi.advanceTimersByTimeAsync(200)
+      expect(mockSearch).toHaveBeenCalledTimes(2)
+
+      resolvers[0]?.([{ path: 'host-a.ts', isDir: false }])
+      await vi.advanceTimersByTimeAsync(0)
+      expect(mentions.matches.value).toEqual([])
+
+      resolvers[1]?.([{ path: 'host-b.ts', isDir: false }])
+      await vi.advanceTimersByTimeAsync(0)
+      expect(mentions.matches.value).toEqual([{ path: 'host-b.ts', isDir: false }])
+    } finally {
+      vi.useRealTimers()
+      mockSearch.mockReset()
+    }
+  })
+
   it('旧 query 的迟到响应不得写入命中；新 query 的响应正常生效', async () => {
     vi.useFakeTimers()
     try {
@@ -114,7 +150,7 @@ describe('@ 文件引用补全：响应竞态', () => {
       cursorPos.value = 3
       await vi.advanceTimersByTimeAsync(200) // 冲 Vue watch 微任务 + 到期防抖：发出 'aa'（P1，挂起）
       expect(mockSearch).toHaveBeenCalledTimes(1)
-      expect(mockSearch).toHaveBeenLastCalledWith('/project', 'aa')
+      expect(mockSearch).toHaveBeenLastCalledWith('/project', 'aa', undefined)
 
       // 用户继续输入：token 变 'aab'，发出第二次查询（P2，挂起）
       draft.value = '@aab'

@@ -8,6 +8,7 @@ import {
   MAX_LIVE_SESSIONS,
   MAX_LIVE_SESSIONS_MIN,
   MAX_SESSION_SNAPSHOTS,
+  MAX_SESSION_SNAPSHOT_CHARS,
   allSessions,
   disposeAllSessions,
   getSession,
@@ -15,6 +16,7 @@ import {
   liveSessionLimitArmed,
   registerSession,
   sessionRegistryCounts,
+  sessionSnapshotTextChars,
   setUiCarrierPreferred,
 } from '@/services/omp/session-registry'
 import {
@@ -141,6 +143,34 @@ describe('会话注册表 runtime 边界', () => {
     expect(sessionRegistryCounts().snapshots).toBeLessThanOrEqual(MAX_SESSION_SNAPSHOTS)
     expect(getSession('snapshot-7')?.state.messages[0]?.text).toBe('历史 7')
     expect(getSession('snapshot-39')?.state.messages[0]?.text).toBe('历史 39')
+  })
+
+  it('snapshot 总字符超预算时优先淘汰非当前页的最旧快照', () => {
+    const sessions = Array.from({ length: 4 }, (_, index) =>
+      fakeSession(`chars-${index}`, 'x'.repeat(Math.floor(MAX_SESSION_SNAPSHOT_CHARS / 2))),
+    )
+    for (const item of sessions) registerSession(item.session)
+    setUiCarrierPreferred(sessions[1].session)
+    // 三个非当前页依次降级：总字符超预算时淘汰它们中最旧的快照，preferred 保留。
+    sessions[0].release()
+    sessions[1].release()
+    sessions[2].release()
+
+    expect(sessionSnapshotTextChars()).toBeLessThanOrEqual(MAX_SESSION_SNAPSHOT_CHARS)
+    expect(getSession('chars-0')).toBeUndefined()
+    expect(getSession('chars-1')?.state.messages[0]?.text).toHaveLength(Math.floor(MAX_SESSION_SNAPSHOT_CHARS / 2))
+    expect(getSession('chars-2')).toBeDefined()
+  })
+
+  it('只剩当前页时即使超总字符预算也不释放它', () => {
+    const current = fakeSession('chars-only-current', 'x'.repeat(MAX_SESSION_SNAPSHOT_CHARS + 1))
+    registerSession(current.session)
+    setUiCarrierPreferred(current.session)
+    current.release()
+
+    expect(sessionRegistryCounts().snapshots).toBe(1)
+    expect(sessionSnapshotTextChars()).toBe(MAX_SESSION_SNAPSHOT_CHARS + 1)
+    expect(getSession('chars-only-current')).toBe(current.session)
   })
 })
 

@@ -25,8 +25,8 @@ export function attachDoneNotice(session: OmpSession): void {
   const settings = useOmpSettingsStore()
 
   const prevTurnEnd = session.onTurnEnd
-  session.onTurnEnd = (failed: boolean) => {
-    prevTurnEnd?.(failed)
+  session.onTurnEnd = (failed: boolean, terminal?: boolean) => {
+    prevTurnEnd?.(failed, terminal)
     if (!settings.doneNoticeEnabled) return
     // 最小化到托盘时 hasFocus 同为 false，与「被其它窗口盖住」同一分支处理
     if (document.hasFocus()) return

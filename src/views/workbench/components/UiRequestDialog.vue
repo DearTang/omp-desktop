@@ -7,7 +7,7 @@
  * 正文拆成工具 chip + 逐条字段（命令/路径等独立代码块），选项做成纵向卡片并
  * 补一句作用范围说明（一次 / 本会话 / 不执行）。所有配色走 tokens.scss 的
  * CSS 变量，深浅色、强调色、字号滑杆自动跟随，没有独立外观。 */
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from 'vue'
 import { useLocale } from '@/composables/useLocale'
 import { MyButton, MyDialog, MyIcon, MyInput, MyTextArea, notify } from '@/components/MyUI'
 import { openExternalUrl, readImageFile } from '@/api/omp/commands'
@@ -65,6 +65,17 @@ function armLinger(frame: OmpUiRequest): void {
     lingerRequest.value = null
     lingerTimer = null
   }, 600)
+}
+
+function stopLingerTimer(): void {
+  if (lingerTimer === null) return
+  window.clearTimeout(lingerTimer)
+  lingerTimer = null
+}
+
+function resumeLingerTimer(): void {
+  if (!lingerRequest.value || lingerTimer !== null) return
+  armLinger(lingerRequest.value)
 }
 
 /*
@@ -352,12 +363,27 @@ function confirmMultiSelectDone(): void {
     // 兜底：omp 意外没重发 select 时清掉，避免误收卷之后别的多选问卷
     pendingMultiFinishTimer = window.setTimeout(() => {
       pendingMultiFinish.value = false
+      pendingMultiFinishTimer = null
     }, 3000)
     void props.session?.respondUi(current.id, { value: ASK_OTHER_LABEL })
     return
   }
   const done = selectDoneOption.value
   if (done) void props.session?.respondUi(current.id, { value: done.value })
+}
+
+function stopPendingMultiFinishTimer(): void {
+  if (pendingMultiFinishTimer === null) return
+  window.clearTimeout(pendingMultiFinishTimer)
+  pendingMultiFinishTimer = null
+}
+
+function resumePendingMultiFinishTimer(): void {
+  if (!pendingMultiFinish.value || pendingMultiFinishTimer !== null) return
+  pendingMultiFinishTimer = window.setTimeout(() => {
+    pendingMultiFinish.value = false
+    pendingMultiFinishTimer = null
+  }, 3000)
 }
 
 /** 该选项在 omp 侧是否已勾选（checkedIndices 对原始 options 的下标，按 label 映射回） */
@@ -376,6 +402,27 @@ const selectCustomText = ref('')
  * 二级弹窗不再出现。
  */
 const pendingCustomAnswer = ref('')
+
+const dialogSelector = '[role="dialog"], .my-dialog, .el-dialog'
+
+/** document 级键盘只归当前弹层；ask 另允许焦点丢回 body 时接管。 */
+function ownsDialogKeydown(
+  event: KeyboardEvent,
+  card: HTMLElement | null,
+  allowBodyFallback = false,
+): boolean {
+  if (!card?.isConnected) return false
+  const dialogRoot = card.closest(dialogSelector)
+  if (!dialogRoot) return false
+  const targetRoot =
+    event.target instanceof Element ? event.target.closest(dialogSelector) : null
+  if (dialogRoot === targetRoot) return true
+  return (
+    allowBodyFallback &&
+    event.target === document.body &&
+    ![...document.querySelectorAll(dialogSelector)].some((root) => root !== dialogRoot)
+  )
+}
 
 /* ---------- select：纵向选项卡片 + 方向键/回车导航 ---------- */
 
@@ -410,6 +457,7 @@ function focusActiveOption(): void {
  */
 function onSelectKeydown(event: KeyboardEvent): void {
   if (request.value?.kind !== 'select') return
+  if (!ownsDialogKeydown(event, selectGroup.value)) return
   // 输入控件（自定义回答输入框 / secret 掩码框）：方向键归光标，不劫持。
   // Esc 仍放行到下面的分支——输入框没有 Esc 语义，Esc 永远是「放弃作答」
   if ((event.target as HTMLElement | null)?.closest('input, textarea') && event.key !== 'Escape') return
@@ -670,6 +718,9 @@ const askHasNext = computed(() => askPage.value < (request.value?.questions?.len
 const askRemainingMs = ref<number | null>(null)
 let askTimer: number | null = null
 
+let askResumeMs: number | null = null
+let askResumeKey = ''
+
 /**
  * 用户已主动终止本次倒计时（点了倒计时行里的「我自己选」）。
  *
@@ -787,6 +838,8 @@ function stopAskTimer(): void {
     window.clearInterval(askTimer)
     askTimer = null
   }
+  askResumeMs = null
+  askResumeKey = ''
   askRemainingMs.value = null
 }
 
@@ -807,28 +860,33 @@ function stopAskTimerByUser(): void {
  * 起表。功能关闭、当前不是 ask、或存在无推荐项的题时都不起——
  * 后两者让倒计时根本不显示，用户不会看到一个「到点了却不执行」的计时器。
  *
- * 幂等：剩余量已有值（表在跑）时直接返回。`[askDrafts, askPage]` 的 watch 会在
+ * 幂等：表已在跑时直接返回。`[askDrafts, askPage]` 的 watch 会在
  * resetAskDrafts 之后补触发一次（Vue 的 flush pre 是微任务），靠这条挡住，
  * 不会把用户已经看过的剩余时间冲回整段。
  */
 function startAskTimer(): void {
-  if (askRemainingMs.value !== null) return
+  if (!active.value) return
+  if (askTimer !== null) return
   // 用户已主动停表（「我自己选」）：本次 ask 不再起表，否则改选回推荐项或
   // 去设置页改开关都会把倒计时召回来，等于撤销用户的明确意图。
   if (askTimerStopped.value) return
-  const current = request.value
+  const current = queuedRequest.value
   if (current?.kind !== 'ask') return
   const { enabled, minutes: rawMinutes } = askTimeoutSettings()
-  if (!enabled) return
-  if (!canAutoAnswerAll()) return
+  if (!enabled || !canAutoAnswerAll()) return
+  const currentKey = current.id
+  if (askResumeKey !== currentKey) askResumeMs = null
   const minutes = Math.min(
     Math.max(rawMinutes, ASK_TIMEOUT_MINUTES_MIN),
     ASK_TIMEOUT_MINUTES_MAX,
   )
-  askRemainingMs.value = minutes * 60_000
+  askResumeKey = currentKey
+  askRemainingMs.value = askResumeMs ?? minutes * 60_000
+  askResumeMs = null
   // 新起一张表 = 本次 ask 还没自动作答过（新请求进来时 resetAskDrafts 也会走到这）
   askAutoAnswered.value = false
   askTimer = window.setInterval(() => {
+    if (!active.value) return
     const left = (askRemainingMs.value ?? 0) - 1000
     if (left > 0) {
       askRemainingMs.value = left
@@ -901,11 +959,32 @@ watch(
   },
 )
 
-onBeforeUnmount(() => {
-  stopAskTimer()
-  if (lingerTimer !== null) window.clearTimeout(lingerTimer)
-  if (pendingMultiFinishTimer !== null) window.clearTimeout(pendingMultiFinishTimer)
+const active = ref(true)
+onDeactivated(() => {
+  active.value = false
+  pauseAskTimer()
+  stopLingerTimer()
+  stopPendingMultiFinishTimer()
 })
+onActivated(() => {
+  active.value = true
+  resumeLingerTimer()
+  resumePendingMultiFinishTimer()
+  if (queuedRequest.value?.kind === 'ask') startAskTimer()
+})
+onBeforeUnmount(() => {
+  active.value = false
+  stopAskTimer()
+  stopLingerTimer()
+  stopPendingMultiFinishTimer()
+})
+
+function pauseAskTimer(): void {
+  if (askTimer === null) return
+  window.clearInterval(askTimer)
+  askTimer = null
+  askResumeKey = queuedRequest.value?.kind === 'ask' ? queuedRequest.value.id : askResumeKey
+}
 
 /**
  * 把焦点落到第 index 个选项上。
@@ -983,21 +1062,10 @@ function askGoPage(delta: number): void {
 function onAskKeydown(event: KeyboardEvent): void {
   const question = askCurrent.value
   if (!question) return
-  // 焦点多数时候落在 .el-dialog 容器（EP focus trap 的 focus-start-el: container），
-  // 那是卡片的祖先而非后代，所以只能按「同一个 el-dialog」判定归属：按 contains 会把
-  // 正在修的「焦点在容器上按键没反应」原样漏掉。跨弹层（ask 之上又叠一个弹窗）时
-  // 目标属于另一个 dialog，这里直接放行。
-  const dialogRoot = askCard.value?.closest('.el-dialog')
-  const targetRoot = (event.target as HTMLElement | null)?.closest?.('.el-dialog')
-  if (dialogRoot !== targetRoot) {
-    // 兜底：翻页前的焦点持有者（选项按钮 / 翻页按钮）随 v-if 重渲染被销毁后，
-    // EP 的 focus trap 只能把焦点丢回 body——此后按键目标既不在卡片里、也不在
-    // 任何对话框内，上面的归属判定会放行，方向键与 Esc 一起失灵。
-    // 此时若卡片自身仍在渲染（ask 在队首），就当「焦点本该在卡片上」接管：
-    // 目标不在别的弹层里，就没有别人的键盘语义可保护。
-    if (targetRoot || !askCard.value?.isConnected) return
-    if (document.querySelector('.el-dialog')) return
-  }
+  // 焦点多数时候落在弹窗容器上，那是卡片的祖先而非后代，只能比对弹窗根。
+  // 翻页销毁焦点持有者后焦点可能丢回 body；仅在没有其他弹层时接管，
+  // 保留这条 body 兜底，但绝不串到叠在 ask 之上的弹窗。
+  if (!ownsDialogKeydown(event, askCard.value, true)) return
   const options = question.options
   const target = event.target
   if (!(target instanceof HTMLElement)) return
@@ -1053,6 +1121,13 @@ function onFormKeydown(event: KeyboardEvent): void {
   if (request.value?.kind !== 'form') return
   const target = event.target
   if (!(target instanceof HTMLElement)) return
+  if (!ownsDialogKeydown(event, formCard.value)) return
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    cancel()
+    return
+  }
   if (event.key === 'Enter') {
     // 输入控件：Enter 是输入/换行，不劫持
     if (target.closest('input, textarea, select')) return
@@ -1163,6 +1238,7 @@ const formMediaUrls = ref<Record<string, string>>({})
 const mediaPreviewOpen = ref(false)
 const mediaPreviewUrls = ref<string[]>([])
 const mediaPreviewIndex = ref(0)
+const mediaPreviewTrigger = shallowRef<HTMLElement | null>(null)
 /** 解析批次号：快速切换表单时丢弃上一批的异步结果 */
 let mediaRun = 0
 
@@ -1261,7 +1337,8 @@ function focusFormChecked(): void {
   })
 }
 
-function openMediaPreview(sectionIndex: number, mediaIndex: number): void {
+function openMediaPreview(sectionIndex: number, mediaIndex: number, trigger: EventTarget | null): void {
+  if (!(trigger instanceof HTMLElement)) return
   const media = request.value?.form?.sections[sectionIndex]?.media ?? []
   const urls: string[] = []
   let target = 0
@@ -1274,6 +1351,7 @@ function openMediaPreview(sectionIndex: number, mediaIndex: number): void {
   if (!urls.length) return
   mediaPreviewUrls.value = urls
   mediaPreviewIndex.value = target
+  mediaPreviewTrigger.value = trigger
   mediaPreviewOpen.value = true
 }
 
@@ -1597,29 +1675,35 @@ function confirmForm(): void {
     width="min(760px, calc(100vw - 48px))"
   >
     <template v-if="request">
-      <!-- 审批：结构化抬头（工具 chip + 逐条字段），替代原来的英文流水正文 -->
-      <div v-if="approval.tool" class="approval-body">
-        <div class="approval-chips">
-          <span class="approval-chip">
-            <MyIcon name="Tools" class="approval-chip-icon" />
-            <b>{{ approval.tool }}</b>
-          </span>
-          <span v-if="approval.mcp" class="approval-chip approval-chip--muted">
-            {{ t('omp.approvalMcpTool') }}
-          </span>
+      <div class="ui-request-content" :class="{ 'is-form': request.kind === 'form' }">
+        <div v-if="approval.tool" class="approval-body">
+          <div class="approval-chips">
+            <span class="approval-chip">
+              <MyIcon name="Tools" class="approval-chip-icon" />
+              <b>{{ approval.tool }}</b>
+            </span>
+            <span v-if="approval.mcp" class="approval-chip approval-chip--muted">
+              {{ t('omp.approvalMcpTool') }}
+            </span>
+          </div>
+
+          <div class="approval-context" tabindex="0">
+            <div v-for="detail in approval.details" :key="detail.key" class="approval-field">
+              <span class="approval-field-label">{{ detail.label }}</span>
+              <pre class="approval-field-value">{{ detail.text }}</pre>
+            </div>
+
+            <p v-for="(line, index) in approval.extra" :key="`extra-${index}`" class="approval-extra">
+              {{ line.text }}
+            </p>
+          </div>
         </div>
 
-        <div v-for="detail in approval.details" :key="detail.key" class="approval-field">
-          <span class="approval-field-label">{{ detail.label }}</span>
-          <pre class="approval-field-value">{{ detail.text }}</pre>
-        </div>
-
-        <p v-for="(line, index) in approval.extra" :key="`extra-${index}`" class="approval-extra">
-          {{ line.text }}
-        </p>
-      </div>
-
-      <p v-else class="ui-request-message">{{ localizedMessage }}</p>
+        <div
+          v-if="request.message && !approval.tool"
+          class="ui-request-message ui-request-message--context"
+          tabindex="0"
+        >{{ localizedMessage }}</div>
 
       <!-- 选项卡片：焦点在容器时回车提交高亮项；焦点在按钮上回车走原生 click 提交
            焦点项（@focus 同步高亮）；鼠标点击沿用「点哪答哪」。↑/↓ 与 ←/→ 都认 —
@@ -1977,7 +2061,7 @@ function confirmForm(): void {
                   type="button"
                   class="form-media-thumb"
                   :title="t('omp.messageImageZoom')"
-                  @click="openMediaPreview(sectionIndex, mediaIndex)"
+                  @click="openMediaPreview(sectionIndex, mediaIndex, $event.currentTarget)"
                 >
                   <img
                     :src="formMediaUrls[mediaKey(sectionIndex, mediaIndex)]"
@@ -2000,7 +2084,7 @@ function confirmForm(): void {
              比「交互请求（仅支持关闭）」的泛化文案多点定位信息 -->
         <p v-if="!request.form?.sections?.length" class="ui-request-message">{{ t('omp.formParseFailed') }}</p>
       </div>
-
+    </div>
     </template>
 
     <template #footer>
@@ -2083,6 +2167,7 @@ function confirmForm(): void {
       v-if="mediaPreviewOpen && mediaPreviewUrls.length"
       :urls="mediaPreviewUrls"
       :initial-index="mediaPreviewIndex"
+      :opener="mediaPreviewTrigger"
       @close="mediaPreviewOpen = false"
     />
   </MyDialog>
@@ -2090,19 +2175,52 @@ function confirmForm(): void {
 
 <style scoped lang="scss">
 /* 弹窗整体高度上限 = 应用窗口的 70%：MyDialog 自带 `top: 15dvh` 与
-   `max-height: calc(100dvh - 64px)`，内容一多，footer（确认 / 取消）和底部选项
-   会一起被推到视口外，再被 `overflow: hidden` 直接裁掉——表现就是「选项看不见」。
-   收紧整窗高度后，body 成为唯一滚动区，header 与 footer 常驻可见。 */
+   `max-height: calc(100dvh - 64px)`，内容一多，footer 会被推到视口外。收紧整窗
+   高度，header 与 footer 常驻；长说明在 approval-context / message--context
+   内滚动，不再挤走选项。长表单则整窗滚动，不能把后续字段裁掉。 */
 :global(.my-dialog.ui-request-dialog) {
   max-height: 70dvh;
 }
 
 :global(.my-dialog.ui-request-dialog .my-dialog__body.ui-request-body) {
+  display: flex;
   flex: 1 1 auto;
+  flex-direction: column;
   min-height: 0;
   max-height: none;
-  overflow-y: auto;
+  overflow: hidden;
   overscroll-behavior: contain;
+}
+
+:global(.my-dialog.ui-request-dialog:has(.ui-request-form) .my-dialog__body.ui-request-body) {
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+}
+
+.ui-request-content {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+
+  > * {
+    flex-shrink: 0;
+  }
+
+  > .approval-body,
+  > .ui-request-message--context,
+  > .ui-request-ask {
+    flex-shrink: 1;
+    min-height: 0;
+  }
+
+  &.is-form {
+    display: block;
+    flex: 0 0 auto;
+    overflow: visible;
+  }
 }
 
 .ui-request-message {
@@ -2111,6 +2229,20 @@ function confirmForm(): void {
   color: var(--text-primary);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+
+  &--context {
+    flex: 0 1 auto;
+    min-height: 0;
+    max-height: min(24dvh, 200px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding-right: $space-2;
+
+    &:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: -2px;
+    }
+  }
 
   /* 未填完的提示：说明可以照提交，不改变提交能力 */
   &--hint {
@@ -2448,7 +2580,7 @@ function confirmForm(): void {
   }
 }
 
-.ui-request-keys {
+.ui-request-form {
   display: flex;
   align-items: center;
   gap: $space-4;
@@ -2507,6 +2639,23 @@ function confirmForm(): void {
 
   &--muted {
     color: var(--text-tertiary);
+  }
+}
+
+.approval-context {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  gap: $space-3;
+  max-height: min(24dvh, 200px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: $space-2;
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
   }
 }
 
@@ -2572,8 +2721,7 @@ function confirmForm(): void {
   display: flex;
   flex-direction: column;
   gap: $space-3;
-  /* 高度交给弹窗 body 统一滚动（原先这里再套一层 62vh 滚动容器，与 body 的
-     滚动叠成两层，选项仍可能被 dialog 的 overflow:hidden 裁掉）。
+  /* 高度交给弹窗 body 统一滚动。长说明在外部独立限高，选项不被顶出视口。
      键盘操作（↑↓/Enter/Esc）需要焦点落在卡片上，但卡片本身只是内容容器：
      不画框——键盘位置由选项的高亮 / 选中底色表达。 */
   outline: none;

@@ -27,7 +27,7 @@ import { cacheHitRateOf, type UsageSummary } from './stats-summary'
 import type { SessionModelUsage } from '@/api/omp/commands'
 import type { AgentStatus, ContextBreakdown } from '@/services/omp/transcript'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   status: AgentStatus
   /**
    * 该会话启动时用的人格名（空 = 未使用人格）。
@@ -35,6 +35,10 @@ const props = defineProps<{
    * 越弱（消息历史变厚、压缩后更稀疏），到阈值时提醒一次。
    */
   persona?: string
+  /** 远端会话的上下文只读；压缩、交接与人格操作由服务器管理 */
+  readOnly?: boolean
+  /** 当前引擎是否支持 clear_context（omp 19.4.1+） */
+  clearContextSupported?: boolean
   avgSpeed?: number
   nowSpeed?: number
   /**
@@ -54,11 +58,13 @@ const props = defineProps<{
     durationMs: number
     byModel: SessionModelUsage[]
   } | null
-}>()
+}>(), { clearContextSupported: true })
 const emit = defineEmits<{
   'run-slash': [command: string]
   /** 引擎自动压缩开关翻转：RPC 由持有 session 的父组件下发 */
   'toggle-engine-compaction': [enabled: boolean]
+  /** 清空上下文但保留当前会话；父组件负责确认与 RPC */
+  'clear-context': []
 }>()
 
 const { t } = useLocale()
@@ -280,7 +286,8 @@ const hasBreakdown = computed(() => usedTokens.value > 0)
       <span class="panel-value">{{ status.sessionToolCalls }}</span>
     </div>
 
-    <!-- 上下文治理快捷操作：等价于向当前会话发送对应斜杠命令 -->
+    <!-- 上下文治理快捷操作：仅本机会话可写，远端以服务器配置为准 -->
+    <template v-if="!props.readOnly">
     <div class="panel-divider" />
 
     <!-- 引擎自身的自动压缩（omp compaction.enabled 的会话内覆盖）：
@@ -309,6 +316,11 @@ const hasBreakdown = computed(() => usedTokens.value > 0)
     </div>
 
     <div class="panel-actions">
+      <MyTooltip v-if="props.clearContextSupported" :content="t('omp.actionClearContextTip')" placement="top">
+        <MyButton size="small" variant="secondary" outline @click="emit('clear-context')">
+          {{ t('omp.actionClearContext') }}
+        </MyButton>
+      </MyTooltip>
       <MyTooltip :content="t('omp.actionCompactTip')" placement="top">
         <MyButton size="small" variant="secondary" outline @click="emit('run-slash', '/compact')">
           {{ t('omp.actionCompact') }}
@@ -320,6 +332,7 @@ const hasBreakdown = computed(() => usedTokens.value > 0)
         </MyButton>
       </MyTooltip>
     </div>
+    </template>
   </div>
 </template>
 
@@ -455,6 +468,7 @@ const hasBreakdown = computed(() => usedTokens.value > 0)
 
 .panel-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: $space-2;
 
   :deep(.el-button) {

@@ -19,6 +19,7 @@ import { describe, expect, it } from 'vitest'
 const ROOT = process.cwd()
 const GLOBAL_FILE = 'src/styles/settings-layout.scss'
 const SETTINGS_INDEX = 'src/views/settings/index.vue'
+const SETTINGS_SEARCH = 'src/services/omp/settings-search.ts'
 const MAIN = 'src/main.ts'
 
 const PRIMITIVES = [
@@ -35,6 +36,14 @@ function read(file: string): string {
 }
 
 describe('设置页布局原语（全局共享）', () => {
+  it('顶部分区搜索接入过滤 helper，并提供无匹配空态', () => {
+    const source = read(SETTINGS_INDEX)
+    expect(source).toContain('v-model="sectionKeyword"')
+    expect(source).toContain('filterSettingsGroups(groups, sectionKeyword.value)')
+    expect(source).toContain('sectionKeyword.trim() && !sectionGroups.length')
+    expect(read(SETTINGS_SEARCH)).toContain('filterSettingsGroups')
+  })
+
   it('全局样式表已被入口引入', () => {
     // main.ts 里的写法是 `@/styles/xxx`（去掉 src/ 前缀的别名）
     const alias = `@/${GLOBAL_FILE.replace(/^src\//, '')}`

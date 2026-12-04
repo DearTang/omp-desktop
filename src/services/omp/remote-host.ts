@@ -270,6 +270,11 @@ async function handleCmdRequest(frame: CmdRequestFrame): Promise<void> {
       await handleLongCmd(frame, reqId, cmd, key)
       return
     }
+    // 经 relay 发起的会话永远是本机会话；远程开发连接只能由桌面本地建立。
+    if (cmd === 'agent_start' && (frame.args?.remoteHostId != null || frame.args?.remoteWorkspace != null)) {
+      void pushToPhone({ t: 'cmd_response', reqId, ok: false, error: '远程开发会话只能在桌面端发起' })
+      return
+    }
     const result = await invokeCommand(cmd, frame.args ?? {})
     if (key) rememberReceipt(key, { ok: true, result: result ?? null })
     void pushToPhone({ t: 'cmd_response', reqId, ok: true, result: result ?? null })

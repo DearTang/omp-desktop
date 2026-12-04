@@ -17,6 +17,7 @@ import { reactive, nextTick } from 'vue'
 import { i18n } from '@/languages'
 import GoalChip from '@/views/workbench/components/GoalChip.vue'
 import UiRequestDialog from '@/views/workbench/components/UiRequestDialog.vue'
+import { MyDialog } from '@/components/MyUI'
 import { createTranscriptState } from '@/services/omp/transcript'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import type { OmpSession } from '@/services/omp/rpc-client'
@@ -112,6 +113,21 @@ function askRequest(): OmpUiRequest {
     ],
     requestedAt: Date.now(),
   }
+}
+
+/** 真实 MyDialog 上层弹层：用输入框持有焦点，模拟命令面板/搜索框。 */
+async function mountForeignDialog() {
+  const wrapper = mount(MyDialog, {
+    props: { modelValue: true, title: '命令面板' },
+    slots: { default: '<input aria-label="搜索命令" />' },
+    global: { plugins: [ElementPlus, i18n] },
+    attachTo: document.body,
+  })
+  await waitFor(() => document.querySelectorAll('[role="dialog"]').length >= 2)
+  const dialog = document.querySelectorAll<HTMLElement>('[role="dialog"]')[1]
+  const input = dialog.querySelector('input') as HTMLInputElement
+  input.focus()
+  return { wrapper, input }
 }
 
 describe('GoalChip 对话框可操作性（hide-footer 回归）', () => {
@@ -492,15 +508,15 @@ describe('UiRequestDialog ask 单选互斥（omp 拒绝双答案回归）', () =
     })
     await flush()
 
-    // 另一个对话框的容器（不属于本卡片所在 dialog）
-    const foreign = document.createElement('div')
-    foreign.className = 'el-dialog'
-    document.body.appendChild(foreign)
-    foreign.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
-    foreign.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    const foreign = await mountForeignDialog()
+    for (const key of ['ArrowDown', 'Enter', 'Escape']) {
+      foreign.input.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))
+    }
+    // ask 的 body 焦点兜底也必须让位于同屏的上层弹层。
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))
     await flush()
     expect(calls.find((c) => c.method === 'respondUi')).toBeFalsy()
-    foreign.remove()
+    foreign.wrapper.unmount()
     wrapper.unmount()
   })
 
@@ -1027,13 +1043,95 @@ describe('UiRequestDialog ask 翻页后键盘仍可用', () => {
   })
 })
 
+describe('UiRequestDialog form 键盘归属', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    document.body.innerHTML = ''
+  })
+
+  afterEach(() => {
+    document.body.innerHTML = ''
+  })
+
+  function formRequest(): OmpUiRequest {
+    return {
+      id: 'ui-form',
+      kind: 'form',
+      title: 'OMP',
+      message: '',
+      options: [],
+      form: {
+        sections: [{
+          title: '',
+          media: [],
+          fields: [{
+            name: 'choice',
+            label: '选择',
+            kind: 'choice',
+            multi: false,
+            multiline: false,
+            numeric: false,
+            other: false,
+            value: '',
+            placeholder: '',
+            required: false,
+            options: [
+              { label: '允许', value: 'yes', checked: true, disabled: false },
+              { label: '拒绝', value: 'no', checked: false, disabled: false },
+            ],
+          }],
+        }],
+      },
+      requestedAt: Date.now(),
+    }
+  }
+
+  it('当前 form 层 Esc 只发送一次 cancelled:true', async () => {
+    const { session, calls } = makeSession({ goal: null, uiRequests: [formRequest()] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await waitForInDialog('.ui-request-form .ui-request-card')
+
+    const card = document.querySelector('.ui-request-form .ui-request-card') as HTMLElement
+    const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    card.dispatchEvent(escape)
+    await nextTick()
+    expect(escape.defaultPrevented).toBe(true)
+    expect(calls).toEqual([{ method: 'respondUi', args: ['ui-form', { cancelled: true }] }])
+    wrapper.unmount()
+  })
+
+  it('上层弹层 Esc 不取消底层 form', async () => {
+    const { session, calls } = makeSession({ goal: null, uiRequests: [formRequest()] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await waitForInDialog('.ui-request-form')
+    const foreign = await mountForeignDialog()
+
+    const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    foreign.input.dispatchEvent(escape)
+    await nextTick()
+    // MyDialog/Reka 可以自行阻止 Esc 默认行为；这里只锁定底层审批不被取消。
+    expect(calls).toHaveLength(0)
+
+    foreign.wrapper.unmount()
+    wrapper.unmount()
+  })
+})
+
 /**
  * ask 超时自动作答（倒计时归零 → 按各题推荐项提交整份答案）。
  *
  * 三条契约各自对应一种失效方式，都是「界面不报错但答案错了」：
  *   1. 归零要真的发答案，且每题都带推荐项（少一题 omp 整份拒收）。
  *   2. 用户自己改过答案后不得再自动提交——那是覆盖用户的明确选择。
- *   3. 有题没有推荐项时不起表，也不能在归零时提交（omp 拒空 answers）。
+ *   3. 有题没有推荐项时不起表，也不能在归零时提交（omp 拒空答案）。
  * 另外默认关闭：超时代答是「模型替你拍板」，要用户自己选。
  */
 describe('UiRequestDialog ask 超时自动作答', () => {
@@ -1544,6 +1642,26 @@ describe('UiRequestDialog select 键盘提交（第三轮 P1：焦点项优先�
     await Promise.resolve()
     const respond = calls.find((c) => c.method === 'respondUi')
     expect(respond?.args[1]).toEqual({ value: 'no' })
+    wrapper.unmount()
+  })
+
+  it('上层命令面板内 Esc 不取消底层 select 审批', async () => {
+    const { session, calls } = makeSession({ goal: null, uiRequests: [selectRequest()] })
+    const wrapper = mount(UiRequestDialog, {
+      props: { session },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await waitForInDialog('.ui-request-options')
+    const foreign = await mountForeignDialog()
+
+    const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    foreign.input.dispatchEvent(escape)
+    await nextTick()
+    // MyDialog/Reka 可以自行阻止 Esc 默认行为；这里只锁定底层审批不被取消。
+    expect(calls).toHaveLength(0)
+
+    foreign.wrapper.unmount()
     wrapper.unmount()
   })
 
