@@ -22,3 +22,11 @@
   width: 50%;
   min-width: 160px;
 }
+
+// MyRawOutput 的滚动体默认 `overscroll-behavior: contain`：内部滚到边界后不再
+// 带动祖先。参数块常只有一行、根本不可滚，鼠标停在其上时整个会话就滚不动
+// （用户 2026-12-04 反馈）。消息流需要链式滚动，放开为默认值。
+// 双 class 与库规则的 (0,2,0) 同权重，靠本文件加载在 myui/styles 之后生效。
+.my-raw-output .my-raw-output__body {
+  overscroll-behavior: auto;
+}

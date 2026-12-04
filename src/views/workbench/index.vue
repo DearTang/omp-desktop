@@ -130,6 +130,18 @@ const {
   t,
 })
 
+/**
+ * 欢迎态粘贴：远程欢迎态不接管（附件只支持本地文件，与 ComposerBar.onPaste 的远端分支一致），
+ * 本地交给共用 handlePaste。
+ *
+ * 必须用命名函数：模板里写 `@paste="welcomeRemote ? undefined : extras.handlePaste"`
+ * 会被编译成 `$event => (三元)`——只返回函数引用、从未调用，粘贴静默失效。
+ */
+function onWelcomePaste(event: ClipboardEvent): void {
+  if (welcomeRemote.value) return
+  void extras.handlePaste(event)
+}
+
 const composerRef = ref<InstanceType<typeof ComposerBar> | null>(null)
 const { dragOver, onHtmlDragOver, onHtmlDrop } = useWorkbenchDrop({
   composerRef,
@@ -1065,7 +1077,7 @@ onMounted(() => {
             @input="syncWelcomeCursor"
             @click="syncWelcomeCursor"
             @select="syncWelcomeCursor"
-            @paste="welcomeRemote ? undefined : extras.handlePaste"
+            @paste="onWelcomePaste"
           />
 
           <div
