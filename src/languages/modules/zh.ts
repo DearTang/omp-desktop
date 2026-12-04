@@ -1610,8 +1610,6 @@ export default {
     recommendPluginsKindSecurity: '安全',
     recommendPluginSafetyNetNote:
       '执行前安全守卫：拦截 git reset --hard、rm -rf 等破坏性命令，以及读取 .env、~/.ssh 等敏感文件。纯本地规则判定，不调用模型。omp 的「完全访问」档会跳过工具审批，这一层正好补上密钥被读进上下文的缺口。',
-    recommendPluginPiMarketplaceNote:
-      'pi 包生态的搜索 / 详情 / 安全审计入口，提供 marketplace_search、marketplace_detail、marketplace_audit、marketplace_install 四个工具，数据来自 npm registry 与 pi.dev。omp 的插件市场源只接受 git 仓库，这一层补上 npm 侧的发现能力。',
     pluginLoadFailed: '读取插件信息失败',
     pluginRequired: '请填写必填项',
     pluginCommandFailed: '命令执行失败',

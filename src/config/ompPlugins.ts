@@ -17,7 +17,7 @@ export interface OmpRecommendedPlugin {
   /** 展示名（专有名词，不翻译） */
   label: string
   /** 一句话说明的 i18n key */
-  noteKey: 'omp.recommendPluginSafetyNetNote' | 'omp.recommendPluginPiMarketplaceNote'
+  noteKey: 'omp.recommendPluginSafetyNetNote'
   /** 分组：安全类要在界面上单独标注，用户装它前应知道它拦什么 */
   kind: 'security' | 'general'
 }
@@ -35,18 +35,5 @@ export const OMP_RECOMMENDED_PLUGINS: OmpRecommendedPlugin[] = [
     label: 'cc-safety-net',
     noteKey: 'omp.recommendPluginSafetyNetNote',
     kind: 'security',
-  },
-  {
-    // pi-marketplace：pi 包生态的搜索 / 审计 / 安装入口（四个工具：
-    // marketplace_search / detail / audit / install）。omp 的插件市场源
-    // 只能是 git 仓库（根带 marketplace.json），而 pi 的分发在 npm
-    // （pi install npm:xxx），两者的目录互不相通——这个插件正是把 npm
-    // 那一侧接进 omp 的桥。
-    // 已知限制：marketplace_install 内部执行 `pi install`，omp 环境没有
-    // `pi` 命令，安装那一步会失败；搜索 / 详情 / 审计可用。
-    target: 'npm:pi-marketplace',
-    label: 'pi-marketplace',
-    noteKey: 'omp.recommendPluginPiMarketplaceNote',
-    kind: 'general',
   },
 ]

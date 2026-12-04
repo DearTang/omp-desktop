@@ -1609,8 +1609,6 @@ export default {
     recommendPluginsKindSecurity: 'Security',
     recommendPluginSafetyNetNote:
       'Pre-execution guard: blocks destructive commands such as git reset --hard and rm -rf, plus reads of sensitive files like .env and ~/.ssh. Fully local rule matching, no model calls. The omp "full access" tier skips tool approvals, so this fills the gap where a key could be read into context.',
-    recommendPluginPiMarketplaceNote:
-      'Search, detail and security audit for the pi package ecosystem, via four tools: marketplace_search, marketplace_detail, marketplace_audit and marketplace_install. Data comes from the npm registry and pi.dev. omp marketplace sources only accept git repositories, so this covers the npm side of discovery.',
     pluginLoadFailed: 'Failed to read plugin info',
     pluginRequired: 'Please fill in the required field',
     pluginCommandFailed: 'Command failed',
