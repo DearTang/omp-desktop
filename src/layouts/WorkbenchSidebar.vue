@@ -3193,7 +3193,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
 .wb-version-text {
   font-family: $font-mono;
   font-size: 10px;
-  color: var(--text-disabled);
+  color: var(--text-tertiary);
 }
 
 /*
@@ -3206,7 +3206,7 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
   align-items: center;
   gap: 2px;
   padding: 0 4px;
-  color: var(--text-disabled);
+  color: var(--text-tertiary);
   font-size: 10px;
   cursor: default;
 

@@ -1,11 +1,18 @@
-import { describe, expect, it } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { describe, expect, it, vi } from 'vitest'
+import { mount, flushPromises } from '@vue/test-utils'
 import ElementPlus from 'element-plus'
 import { setupMyUII18n } from 'myui'
 import { i18n } from '@/languages'
 import TaskSidePanel from '@/views/workbench/components/TaskSidePanel.vue'
+import { openSidePanel, useSessionUi, type SidePanelKey } from '@/views/workbench/components/session-ui-state'
 import type { AgentRun, TerminalRun } from '@/views/workbench/components/task-hud'
 import type { SubagentView } from '@/services/omp/transcript'
+
+const confirmDialogMock = vi.hoisted(() => vi.fn<(...args: unknown[]) => Promise<boolean>>())
+vi.mock('@/components/MyUI', async () => {
+  const actual = await vi.importActual<Record<string, unknown>>('@/components/MyUI')
+  return { ...actual, confirmDialog: confirmDialogMock }
+})
 
 setupMyUII18n(i18n)
 
@@ -13,7 +20,10 @@ setupMyUII18n(i18n)
  * 右侧详情窗口（TaskSidePanel）的行为守护。
  *
  * 用户报的问题：任务面板里的终端条目「点了没反应、看不到内容」，子智能体详情
- * 只能挤在右上角浮层里。这一层守三件事：三 tab 能切、分组计数对、点条目能换详情。
+ * 只能挤在右上角浮层里。这一层守三件事：面板能切、分组计数对、点条目能换详情。
+ *
+ * 面板自 v2.4 起按需打开：顶栏只列已打开的（sessionUi.sideTabs），
+ * 所以用例先预设要打开哪些面板，再挂载。
  */
 
 function agent(id: string, state: AgentRun['state'], label = id): AgentRun {
@@ -30,28 +40,47 @@ function subagent(id: string, status: string): SubagentView {
 
 let seq = 0
 /** 每个用例独立 tabId：session-ui-state 按 tabId 持久化，共用会串选中态 */
-function mountPanel(agents: AgentRun[] = [], runs: TerminalRun[] = [], detached: SubagentView[] = []) {
+function mountPanel(
+  agents: AgentRun[] = [],
+  runs: TerminalRun[] = [],
+  detached: SubagentView[] = [],
+  opened: SidePanelKey[] = ['agents', 'terminal', 'files', 'git'],
+) {
+  const tabId = `tab-${(seq += 1)}`
+  const ui = useSessionUi(() => tabId).value
+  for (const key of opened) openSidePanel(ui, key)
+  // openSidePanel 会把激活设成最后一个；旧用例的「初始都不选中」保持
+  ui.sideTab = ''
   return mount(TaskSidePanel, {
-    props: { tabId: `tab-${(seq += 1)}`, agents, runs, detached },
+    props: { tabId, agents, runs, detached },
     global: { plugins: [i18n, ElementPlus] },
   })
 }
 
 describe('右侧详情窗口', () => {
-  it('四个 tab 都在（侧问已改为独立对话框，Git 由弹窗迁入副窗口），初始都不选中', () => {
-    const wrapper = mountPanel()
-    const tabs = wrapper.findAll('.side-tab')
-    expect(tabs).toHaveLength(4)
+  it('面板按需出现：默认一个都没有，打开后按固定顺序排列且初始不选中', () => {
+    const empty = mountPanel([], [], [], [])
+    expect(empty.findAll('.side-tab')).toHaveLength(0)
+    // 顶栏仍留「打开面板」与「关闭详情窗口」两枚按钮
+    expect(empty.findAll('.side-tabs > .side-tab-btn')).toHaveLength(2)
+    empty.unmount()
+
+    const full = mountPanel()
+    const tabs = full.findAll('.side-tab')
     expect(tabs.map((tab) => tab.text())).toEqual(['子agent', '终端', '项目', 'Git'])
-    expect(wrapper.find('.side-tab.is-active').exists()).toBe(false)
+    expect(full.find('.side-tab.is-active').exists()).toBe(false)
     // 侧问不在这里：它是往会话发消息的写操作，已改为居中对话框
-    expect(wrapper.text()).not.toContain('侧问')
-    wrapper.unmount()
+    expect(full.text()).not.toContain('侧问')
+    full.unmount()
   })
 
-  it('project-only（无会话宿主）：只保留项目文件与 Git 两个 tab', () => {
+  it('project-only（无会话宿主）：只显示项目文件与 Git 两个面板', () => {
+    const tabId = `tab-${(seq += 1)}`
+    const ui = useSessionUi(() => tabId).value
+    for (const key of ['agents', 'terminal', 'files', 'git'] as SidePanelKey[]) openSidePanel(ui, key)
+    ui.sideTab = ''
     const wrapper = mount(TaskSidePanel, {
-      props: { projectOnly: true, agents: [], runs: [], detached: [] },
+      props: { tabId, projectOnly: true, agents: [], runs: [], detached: [] },
       global: { plugins: [i18n, ElementPlus] },
     })
     expect(wrapper.findAll('.side-tab').map((tab) => tab.text())).toEqual(['项目', 'Git'])
@@ -89,7 +118,7 @@ describe('右侧详情窗口', () => {
     wrapper.unmount()
   })
 
-  it('点 tab 切到对应内容，再点一次收起（两个都收起即恢复全宽对话）', async () => {
+  it('点 tab 切换内容；关闭当前标签交给右邻，关掉全部后顶栏清空', async () => {
     const wrapper = mountPanel([agent('a1', 'success')], [run('r1', 'success')])
 
     await wrapper.findAll('.side-tab')[0]!.trigger('click')
@@ -99,9 +128,18 @@ describe('右侧详情窗口', () => {
     await wrapper.findAll('.side-tab')[1]!.trigger('click')
     expect(wrapper.find('.side-tab.is-active').text()).toContain('终端')
 
-    // 再点一次同一枚：收起到「无选中」，宿主据此不渲染本组件
-    await wrapper.findAll('.side-tab')[1]!.trigger('click')
-    expect(wrapper.find('.side-tab.is-active').exists()).toBe(false)
+    // 关闭当前（终端）→ 右邻「项目」接管；标签数减一
+    await wrapper.find('.side-tab.is-active .side-tab-close').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.side-tab.is-active').text()).toContain('项目')
+    expect(wrapper.findAll('.side-tab').map((tab) => tab.find('.side-tab-label').text())).toEqual(['子agent', '项目', 'Git'])
+
+    // 逐个关掉剩余三个：最后一个关掉后顶栏清空、组件不再渲染任何面板
+    for (let index = 0; index < 3; index += 1) {
+      await wrapper.find('.side-tab .side-tab-close').trigger('click')
+      await flushPromises()
+    }
+    expect(wrapper.findAll('.side-tab')).toHaveLength(0)
     expect(wrapper.find('.side-pane').exists()).toBe(false)
     wrapper.unmount()
   })
@@ -183,13 +221,35 @@ describe('右侧详情窗口', () => {
     wrapper.unmount()
   })
 
-  it('关闭按钮把 tab 清空（宿主据此恢复全宽）', async () => {
+  it('整窗关闭按钮清空所有面板（宿主据此恢复全宽）', async () => {
     const wrapper = mountPanel([agent('a1', 'success')])
     await wrapper.findAll('.side-tab')[0]!.trigger('click')
     expect(wrapper.find('.side-tab.is-active').exists()).toBe(true)
 
-    await wrapper.find('.side-tab-btn').trigger('click')
-    expect(wrapper.find('.side-tab.is-active').exists()).toBe(false)
+    const navButtons = wrapper.findAll('.side-tabs > .side-tab-btn')
+    await navButtons.at(-1)!.trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('.side-tab')).toHaveLength(0)
     wrapper.unmount()
+  })
+
+  it('关闭非当前激活的文件面板也要确认未保存草稿', async () => {
+    const tabId = `draft-tab-${(seq += 1)}`
+    const ui = useSessionUi(() => tabId).value
+    openSidePanel(ui, 'agents')
+    openSidePanel(ui, 'files')
+    ui.sideTab = 'agents'
+    ui.fileDraftDirty = true
+    const panel = mount(TaskSidePanel, {
+      props: { tabId, agents: [], runs: [], detached: [] },
+      global: { plugins: [i18n, ElementPlus] },
+    })
+
+    confirmDialogMock.mockResolvedValueOnce(false)
+    await panel.findAll('.side-tab')[1]!.find('.side-tab-close').trigger('click')
+    await flushPromises()
+    expect(confirmDialogMock).toHaveBeenCalledTimes(1)
+    expect(ui.sideTabs).toContain('files')
+    panel.unmount()
   })
 })

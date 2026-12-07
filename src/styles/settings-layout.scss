@@ -102,3 +102,20 @@
 .slider-control {
   width: 260px;
 }
+
+/*
+ * 窄屏（手机 / 窄窗口）：左标签 + 右控件的两栏会把控件与说明压成一条缝
+ * （实测 390px 宽时控件列只剩约 190px）。改成上下单栏：标签在上，控件与说明
+ * 占满整宽。断点与设置外壳的窄屏断点一致（820px，见 views/settings/index.vue）。
+ */
+@media (max-width: 820px) {
+  .field-row {
+    flex-direction: column;
+    gap: $space-1;
+  }
+
+  .field-row > .field-label {
+    width: auto;
+    padding-top: 0;
+  }
+}

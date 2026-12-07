@@ -18,7 +18,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /** 探活失败时附带的服务器 stderr 尾部上限（字符）：够看清一条诊断，不会撑爆提示气泡 */
 const STDERR_TAIL_LIMIT: usize = 1200;
@@ -168,11 +168,35 @@ pub struct CapabilitiesSnapshot {
     pub user_mcp_path: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolInfo {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub input_schema: JsonValue,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<JsonValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<JsonValue>,
+}
+
+#[derive(Serialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct McpProbeResult {
     pub ok: bool,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<String>,
+    #[serde(default)]
+    pub tools: Vec<McpToolInfo>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 // ============ 路径与配置 ============
@@ -1717,6 +1741,58 @@ pub async fn set_subagent_enabled(name: String, enabled: bool) -> Result<(), Str
 
 // ============ MCP CRUD ============
 
+/// 合并 GUI 托管的 MCP 字段，其余配置原样保留。
+/// `args`/`env` 的 None 表示“保留旧值”，Some(empty) 表示“明确清空”。
+fn merge_mcp_server_node(
+    existing: Option<&JsonValue>,
+    transport: &str,
+    command: Option<&str>,
+    args: Option<Vec<String>>,
+    url: Option<&str>,
+    env: Option<HashMap<String, String>>,
+) -> Result<JsonValue, String> {
+    if existing.is_some_and(|value| !value.is_object()) {
+        return Err("服务器配置格式异常".to_string());
+    }
+    let mut node = existing
+        .and_then(JsonValue::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if transport == "stdio" {
+        node.remove("url");
+        node.remove("type");
+        let command = command.map(str::trim).filter(|value| !value.is_empty())
+            .ok_or("stdio 服务器需要填写启动命令")?;
+        node.insert("command".to_string(), JsonValue::String(command.to_string()));
+        if let Some(args) = args {
+            if args.is_empty() {
+                node.remove("args");
+            } else {
+                node.insert("args".to_string(), JsonValue::Array(args.into_iter().map(JsonValue::String).collect()));
+            }
+        }
+    } else {
+        node.remove("command");
+        node.remove("args");
+        let url = url.map(str::trim).filter(|value| !value.is_empty())
+            .ok_or("http 服务器需要填写 URL")?;
+        node.insert("url".to_string(), JsonValue::String(url.to_string()));
+        node.insert("type".to_string(), JsonValue::String(transport.to_string()));
+    }
+    if let Some(env) = env {
+        if env.is_empty() {
+            node.remove("env");
+        } else {
+            let mut env_node = Map::new();
+            for (key, value) in env {
+                env_node.insert(key, JsonValue::String(value));
+            }
+            node.insert("env".to_string(), JsonValue::Object(env_node));
+        }
+    }
+    Ok(JsonValue::Object(node))
+}
+
 fn save_mcp_server_impl(
     name: String,
     transport: String,
@@ -1745,39 +1821,22 @@ fn save_mcp_server_impl(
     if root.get("mcpServers").map(|value| value.is_object()) != Some(true) {
         root["mcpServers"] = json!({});
     }
-    let mut node = Map::new();
-    if transport == "stdio" {
-        let command = command.as_deref().map(str::trim).filter(|value| !value.is_empty());
-        let Some(command) = command else {
-            return Err("stdio 服务器需要填写启动命令".to_string());
-        };
-        node.insert("command".to_string(), JsonValue::String(command.to_string()));
-        if let Some(args) = args.filter(|list| !list.is_empty()) {
-            node.insert(
-                "args".to_string(),
-                JsonValue::Array(args.into_iter().map(JsonValue::String).collect()),
-            );
-        }
-        if let Some(env) = env.filter(|map| !map.is_empty()) {
-            let mut env_node = Map::new();
-            for (key, value) in env {
-                env_node.insert(key, JsonValue::String(value.to_string()));
-            }
-            node.insert("env".to_string(), JsonValue::Object(env_node));
-        }
-    } else {
-        let url = url.as_deref().map(str::trim).filter(|value| !value.is_empty());
-        let Some(url) = url else {
-            return Err("http 服务器需要填写 URL".to_string());
-        };
-        node.insert("url".to_string(), JsonValue::String(url.to_string()));
-        node.insert("type".to_string(), JsonValue::String(transport));
-    }
+    let existing = root
+        .get("mcpServers")
+        .and_then(|value| value.get(&name));
+    let node = merge_mcp_server_node(
+        existing,
+        &transport,
+        command.as_deref(),
+        args,
+        url.as_deref(),
+        env,
+    )?;
     let servers = root
         .get_mut("mcpServers")
         .and_then(|value| value.as_object_mut())
         .ok_or("mcp.json 结构异常")?;
-    servers.insert(name, JsonValue::Object(node));
+    servers.insert(name, node);
     write_mcp_file(&path, &root)
 }
 
@@ -2016,10 +2075,31 @@ fn initialize_request() -> JsonValue {
     })
 }
 
-/** 从 JSON-RPC 响应里读出探活结论（stdio 单行响应与 http 响应体共用） */
+/** JSON-RPC initialize 之后的就绪通知与 tools/list 请求。 */
+fn initialized_notification() -> JsonValue {
+    json!({ "jsonrpc": "2.0", "method": "notifications/initialized", "params": {} })
+}
+
+fn tools_list_request() -> JsonValue {
+    json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} })
+}
+
+fn probe_failure(detail: String) -> McpProbeResult {
+    McpProbeResult { ok: false, detail, ..Default::default() }
+}
+
+fn rpc_error_message(parsed: &JsonValue) -> String {
+    parsed
+        .pointer("/error/message")
+        .and_then(|value| value.as_str())
+        .unwrap_or("服务器返回了错误响应")
+        .to_string()
+}
+
+/** 从 initialize 响应里读出服务器元数据；tools/list 的结果随后合并进来。 */
 fn probe_verdict(name: &str, parsed: &JsonValue) -> McpProbeResult {
     // 只认 result 字段：JSON-RPC 错误响应（{"id":1,"error":{...}}）带 id 无 result，
-    // 旧条件 `|| parsed.get("id").is_some()` 会把握手失败判成探活成功
+    // 旧条件 `|| parsed.get("id").is_some()` 会把握手失败判成探活成功。
     if parsed.get("result").is_some() {
         let server_name = parsed
             .pointer("/result/serverInfo/name")
@@ -2028,18 +2108,92 @@ fn probe_verdict(name: &str, parsed: &JsonValue) -> McpProbeResult {
             .to_string();
         McpProbeResult {
             ok: true,
-            detail: server_name,
+            detail: server_name.clone(),
+            server_name: Some(server_name),
+            server_version: parsed
+                .pointer("/result/serverInfo/version")
+                .and_then(|value| value.as_str())
+                .map(str::to_string),
+            protocol_version: parsed
+                .pointer("/result/protocolVersion")
+                .and_then(|value| value.as_str())
+                .map(str::to_string),
+            ..Default::default()
         }
     } else {
-        McpProbeResult {
-            ok: false,
-            detail: parsed
-                .pointer("/error/message")
-                .and_then(|value| value.as_str())
-                .unwrap_or("服务器返回了错误响应")
-                .to_string(),
+        probe_failure(rpc_error_message(parsed))
+    }
+}
+
+fn parse_mcp_tools(parsed: &JsonValue) -> Vec<McpToolInfo> {
+    parsed
+        .pointer("/result/tools")
+        .and_then(|value| value.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let name = item.get("name").and_then(|value| value.as_str())?.trim();
+                    if name.is_empty() {
+                        return None;
+                    }
+                    Some(McpToolInfo {
+                        name: name.to_string(),
+                        description: item
+                            .get("description")
+                            .and_then(|value| value.as_str())
+                            .map(str::to_string),
+                        input_schema: item
+                            .get("inputSchema")
+                            .cloned()
+                            .unwrap_or_else(|| json!({ "type": "object" })),
+                        annotations: item.get("annotations").cloned(),
+                        output_schema: item.get("outputSchema").cloned(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn apply_tools_list_result(probe: &mut McpProbeResult, parsed: &JsonValue) {
+    if parsed.get("result").is_some() {
+        probe.tools = parse_mcp_tools(parsed);
+    } else {
+        probe.warnings.push(format!("tools/list 失败：{}", rpc_error_message(parsed)));
+    }
+}
+
+/** 在同一个总超时内等待指定 id 的 JSON-RPC 响应，忽略其它响应与通知。 */
+fn wait_for_rpc_response(
+    rx: &mpsc::Receiver<Option<JsonValue>>,
+    id: i64,
+    deadline: Instant,
+) -> Result<Option<JsonValue>, ()> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(());
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(Some(parsed)) if parsed.get("id").and_then(|value| value.as_i64()) == Some(id) => {
+                return Ok(Some(parsed));
+            }
+            Ok(Some(_)) => continue,
+            Ok(None) => return Ok(None),
+            Err(_) => return Err(()),
         }
     }
+}
+
+/** streamable HTTP 可能回 SSE（`data: {...}`），两种形态都抽出 JSON-RPC 响应。 */
+fn parse_mcp_http_payload(body: &str) -> Option<JsonValue> {
+    body.lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .map(str::trim)
+        .chain(std::iter::once(body.trim()))
+        .filter_map(|text| serde_json::from_str::<JsonValue>(text).ok())
+        .find(|parsed| parsed.get("result").is_some() || parsed.get("error").is_some())
 }
 
 /** MCP 探活：真实发起 initialize 握手（stdio 走子进程，http/sse 走 POST）。
@@ -2136,9 +2290,11 @@ fn probe_mcp_stdio(name: String, node: JsonValue, timeout_ms: Option<u64>) -> Re
     };
 
     let initialize = initialize_request();
+    let initialized = initialized_notification();
+    let tools_list = tools_list_request();
 
     let (stderr_tail, stderr_done) = (Arc::new(Mutex::new(String::new())), Arc::new(Mutex::new(false)));
-    let result = {
+    let outcome = {
         let mut stdin = child.stdin.take().ok_or("无法写入服务器 stdin")?;
         let stdout = child.stdout.take().ok_or("无法读取服务器 stdout")?;
         if let Some(stderr) = child.stderr.take() {
@@ -2160,11 +2316,7 @@ fn probe_mcp_stdio(name: String, node: JsonValue, timeout_ms: Option<u64>) -> Re
             });
         }
         let (tx, rx) = mpsc::channel();
-        let writer = thread::spawn(move || {
-            let _ = writeln!(stdin, "{}", initialize);
-            let _ = stdin.flush();
-        });
-        // reader 线程不 join（见下方说明），句柄直接丢弃
+        // reader 线程持续转发响应：initialize 与 tools/list 各有一轮，不能拿到第一条就退出。
         thread::spawn(move || {
             let reader = BufReader::new(stdout);
             for line in reader.lines().map_while(Result::ok) {
@@ -2177,13 +2329,37 @@ fn probe_mcp_stdio(name: String, node: JsonValue, timeout_ms: Option<u64>) -> Re
                 if parsed.get("result").is_none() && parsed.get("error").is_none() {
                     continue;
                 }
-                let _ = tx.send(Some(parsed));
-                return;
+                if tx.send(Some(parsed)).is_err() {
+                    break;
+                }
             }
-            // stdout 关闭且没等到响应：进程死了，别让调用方白等到超时
+            // stdout 关闭且没等到响应：进程死了，别让调用方白等到超时。
             let _ = tx.send(None);
         });
-        let outcome = rx.recv_timeout(timeout);
+        let deadline = Instant::now() + timeout;
+        let mut probe = match writeln!(&mut stdin, "{}", initialize).and_then(|_| stdin.flush()) {
+            Ok(()) => match wait_for_rpc_response(&rx, 1, deadline) {
+                Ok(Some(parsed)) => probe_verdict(&name, &parsed),
+                Ok(None) => probe_failure("服务器在响应前退出".to_string()),
+                Err(_) => probe_failure("连接超时".to_string()),
+            },
+            Err(error) => probe_failure(format!("写入服务器 stdin 失败：{error}")),
+        };
+        if probe.ok {
+            let wrote = writeln!(&mut stdin, "{}", initialized)
+                .and_then(|_| stdin.flush())
+                .and_then(|_| writeln!(&mut stdin, "{}", tools_list))
+                .and_then(|_| stdin.flush());
+            match wrote {
+                Ok(()) => match wait_for_rpc_response(&rx, 2, deadline) {
+                    Ok(Some(parsed)) => apply_tools_list_result(&mut probe, &parsed),
+                    Ok(None) => probe.warnings.push("tools/list：服务器在响应前退出".to_string()),
+                    Err(_) => probe.warnings.push("tools/list：连接超时".to_string()),
+                },
+                Err(error) => probe.warnings.push(format!("tools/list 请求写入失败：{error}")),
+            }
+        }
+        drop(stdin);
         #[cfg(windows)]
         {
             let _ = job.terminate();
@@ -2207,8 +2383,7 @@ fn probe_mcp_stdio(name: String, node: JsonValue, timeout_ms: Option<u64>) -> Re
         }
         #[cfg(not(windows))]
         crate::omp_bin::kill_process_tree(&mut child);
-        let _ = writer.join();
-        outcome
+        probe
     };
     #[cfg(not(windows))]
     let _ = child.wait();
@@ -2250,33 +2425,27 @@ fn probe_mcp_stdio(name: String, node: JsonValue, timeout_ms: Option<u64>) -> Re
             format!("{head}\n{tail}")
         }
     };
-    match result {
-        Ok(Some(parsed)) => Ok(probe_verdict(&name, &parsed)),
-        Ok(None) => Ok(McpProbeResult {
-            ok: false,
-            detail: with_tail("服务器在响应前退出"),
-        }),
-        Err(_) => Ok(McpProbeResult {
-            ok: false,
-            detail: with_tail("连接超时"),
-        }),
+    let mut result = outcome;
+    if !result.ok && !tail.is_empty() {
+        result.detail = with_tail(&result.detail);
     }
+    Ok(result)
 }
 
-async fn probe_mcp_http(name: &str, node: &JsonValue, timeout_ms: Option<u64>) -> McpProbeResult {
-    let Some(url) = node.get("url").and_then(|value| value.as_str()).map(str::trim).filter(|value| !value.is_empty()) else {
-        return McpProbeResult {
-            ok: false,
-            detail: "服务器缺少 url".to_string(),
-        };
-    };
-    let timeout = probe_timeout(node, timeout_ms);
+async fn post_mcp_http(
+    url: &str,
+    node: &JsonValue,
+    payload: &JsonValue,
+    timeout: Duration,
+    session_id: Option<&str>,
+    protocol_version: Option<&str>,
+) -> Result<(u16, String, Option<String>), String> {
     let mut request = crate::http::client()
         .post(url)
         .timeout(timeout)
         .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .json(&initialize_request());
+        .json(payload);
     if let Some(headers) = node.get("headers").and_then(|value| value.as_object()) {
         for (key, value) in headers {
             if let Some(text) = value.as_str() {
@@ -2284,36 +2453,99 @@ async fn probe_mcp_http(name: &str, node: &JsonValue, timeout_ms: Option<u64>) -
             }
         }
     }
-    let response = match request.send().await {
-        Ok(response) => response,
-        Err(error) => {
-            return McpProbeResult {
-                ok: false,
-                detail: if error.is_timeout() {
-                    "连接超时".to_string()
-                } else {
-                    format!("请求失败：{error}")
-                },
-            }
-        }
-    };
-    let status = response.status();
-    let body = response.text().await.unwrap_or_default();
-    // streamable HTTP 可能回 SSE（`data: {...}`），两种形态都抽出 JSON 再看结果
-    let payload = body
-        .lines()
-        .filter_map(|line| line.strip_prefix("data:"))
-        .map(str::trim)
-        .chain(std::iter::once(body.trim()))
-        .filter_map(|text| serde_json::from_str::<JsonValue>(text).ok())
-        .find(|parsed| parsed.get("result").is_some() || parsed.get("error").is_some());
-    match payload {
-        Some(parsed) => probe_verdict(name, &parsed),
-        None => McpProbeResult {
-            ok: false,
-            detail: format!("HTTP {status}，响应里没有 JSON-RPC 结果"),
-        },
+    if let Some(session_id) = session_id {
+        request = request.header("Mcp-Session-Id", session_id);
     }
+    if let Some(protocol_version) = protocol_version {
+        request = request.header("MCP-Protocol-Version", protocol_version);
+    }
+    let response = request.send().await.map_err(|error| {
+        if error.is_timeout() {
+            "连接超时".to_string()
+        } else {
+            format!("请求失败：{error}")
+        }
+    })?;
+    let next_session = response
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    Ok((status, body, next_session))
+}
+
+async fn probe_mcp_http(name: &str, node: &JsonValue, timeout_ms: Option<u64>) -> McpProbeResult {
+    let Some(url) = node.get("url").and_then(|value| value.as_str()).map(str::trim).filter(|value| !value.is_empty()) else {
+        return probe_failure("服务器缺少 url".to_string());
+    };
+    let timeout = probe_timeout(node, timeout_ms);
+    // 三次请求共享一个截止时间：服务器「能连但不应答」时各等满一个超时会让探测卡 3 倍，
+    // 与 stdio 探测的总超时口径保持一致。
+    let deadline = Instant::now() + timeout;
+    let initialize_timeout = deadline.saturating_duration_since(Instant::now());
+    if initialize_timeout.is_zero() {
+        return probe_failure("连接超时".to_string());
+    }
+    let (status, body, session_id) = match post_mcp_http(
+        url,
+        node,
+        &initialize_request(),
+        initialize_timeout,
+        None,
+        None,
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(detail) => return probe_failure(detail),
+    };
+    let Some(parsed) = parse_mcp_http_payload(&body) else {
+        return probe_failure(format!("HTTP {status}，响应里没有 JSON-RPC 结果"));
+    };
+    let mut probe = probe_verdict(name, &parsed);
+    if !probe.ok {
+        return probe;
+    }
+    let protocol_version = probe.protocol_version.clone();
+    let initialized_timeout = deadline.saturating_duration_since(Instant::now());
+    if initialized_timeout.is_zero() {
+        probe.warnings.push("initialized 通知失败：连接超时".to_string());
+    } else if let Err(detail) = post_mcp_http(
+        url,
+        node,
+        &initialized_notification(),
+        initialized_timeout,
+        session_id.as_deref(),
+        protocol_version.as_deref(),
+    )
+    .await
+    {
+        probe.warnings.push(format!("initialized 通知失败：{detail}"));
+    }
+    let tools_timeout = deadline.saturating_duration_since(Instant::now());
+    if tools_timeout.is_zero() {
+        probe.warnings.push("tools/list：连接超时".to_string());
+    } else {
+        match post_mcp_http(
+            url,
+            node,
+            &tools_list_request(),
+            tools_timeout,
+            session_id.as_deref(),
+            protocol_version.as_deref(),
+        )
+        .await
+        {
+            Ok((status, body, _)) => match parse_mcp_http_payload(&body) {
+                Some(parsed) => apply_tools_list_result(&mut probe, &parsed),
+                None => probe.warnings.push(format!("tools/list：HTTP {status}，响应里没有 JSON-RPC 结果")),
+            },
+            Err(detail) => probe.warnings.push(format!("tools/list：{detail}")),
+        }
+    }
+    probe
 }
 
 // ============ 技能 CRUD ============
@@ -3604,6 +3836,40 @@ mod tests {
         assert!(mcp_target_path(Some("project"), Some("   ")).is_err());
     }
 
+    /// 保存已有服务器时只重写 GUI 托管的字段，env 与未知配置必须原样保留。
+    /// 回归背景：旧实现整段重建 node，编辑一次就会抹掉 cwd/timeout/headers/enabled，
+    /// 甚至把 env 里的密钥一起删掉。
+    #[test]
+    fn mcp_save_merges_managed_fields_and_preserves_unknown() {
+        let existing = json!({
+            "command": "old",
+            "args": ["old-arg"],
+            "env": { "SECRET": "keep" },
+            "enabled": false,
+            "cwd": "C:/work",
+            "timeout": 120_000,
+            "headers": { "Authorization": "Bearer keep" },
+            "custom": { "x": 1 }
+        });
+        let merged = merge_mcp_server_node(
+            Some(&existing),
+            "stdio",
+            Some("new"),
+            Some(vec!["-y".to_string()]),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(merged["command"], "new");
+        assert_eq!(merged["args"], json!(["-y"]));
+        assert_eq!(merged["env"]["SECRET"], "keep");
+        assert_eq!(merged["enabled"], false);
+        assert_eq!(merged["cwd"], "C:/work");
+        assert_eq!(merged["timeout"], 120_000);
+        assert_eq!(merged["headers"]["Authorization"], "Bearer keep");
+        assert_eq!(merged["custom"]["x"], 1);
+    }
+
     /// 用户级子智能体文件的 frontmatter 必须被真实解析器吃下，且字段各归其位。
     ///
     /// 这里的字段不是装饰：`tools` 白名单会**覆盖**继承（不显式列 `bash`，
@@ -3702,6 +3968,90 @@ mod tests {
         let shapeless = probe_verdict("srv", &json!({ "id": 1 }));
         assert!(!shapeless.ok);
         assert_eq!(shapeless.detail, "服务器返回了错误响应");
+    }
+
+    /// 深度检测必须在 initialize 后继续读取 tools/list，并把服务器元数据与工具契约带回前端。
+    #[test]
+    fn stdio_probe_reads_tools_after_initialize() {
+        let script = r#"
+let buffer = '';
+process.stdin.on('data', (chunk) => {
+  buffer += chunk;
+  while (buffer.includes('\n')) {
+    const index = buffer.indexOf('\n');
+    const line = buffer.slice(0, index).trim();
+    buffer = buffer.slice(index + 1);
+    if (!line) continue;
+    const request = JSON.parse(line);
+    if (request.method === 'initialize') {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: {
+        protocolVersion: '2024-11-05',
+        serverInfo: { name: 'fake-mcp', version: '1.2.3' },
+        capabilities: { tools: {} }
+      } }) + '\n');
+    } else if (request.method === 'tools/list') {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { tools: [{
+        name: 'ping',
+        description: 'Read-only ping',
+        inputSchema: { type: 'object', properties: {} },
+        annotations: { readOnlyHint: true },
+        outputSchema: { type: 'object' }
+      }] } }) + '\n');
+    }
+  }
+});
+"#;
+        let Some((dir, file)) = write_fake_mcp_server("tools", script) else { return };
+        let result = probe_mcp_stdio(
+            "fake".to_string(),
+            json!({ "command": "node", "args": [file.display().to_string()] }),
+            Some(15_000),
+        );
+        fs::remove_dir_all(&dir).ok();
+        let Ok(result) = result else { return };
+        assert!(result.ok, "握手应成功，实际：{}", result.detail);
+        assert_eq!(result.server_name.as_deref(), Some("fake-mcp"));
+        assert_eq!(result.server_version.as_deref(), Some("1.2.3"));
+        assert_eq!(result.protocol_version.as_deref(), Some("2024-11-05"));
+        assert_eq!(result.tools.len(), 1);
+        assert_eq!(result.tools[0].name, "ping");
+        assert_eq!(result.tools[0].annotations, Some(json!({ "readOnlyHint": true })));
+        assert!(result.warnings.is_empty(), "不应有警告：{:?}", result.warnings);
+    }
+
+    /// tools/list 失败不能把已经成功的 initialize 握手伪报成完全失败；警告必须保留。
+    #[test]
+    fn stdio_probe_reports_tools_list_failure_as_warning() {
+        let script = r#"
+let buffer = '';
+process.stdin.on('data', (chunk) => {
+  buffer += chunk;
+  while (buffer.includes('\n')) {
+    const index = buffer.indexOf('\n');
+    const line = buffer.slice(0, index).trim();
+    buffer = buffer.slice(index + 1);
+    if (!line) continue;
+    const request = JSON.parse(line);
+    if (request.method === 'initialize') {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { serverInfo: { name: 'fake-mcp' } } }) + '\n');
+    } else if (request.method === 'tools/list') {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, error: { code: -32601, message: 'tools unavailable' } }) + '\n');
+    }
+  }
+});
+"#;
+        let Some((dir, file)) = write_fake_mcp_server("tools-fail", script) else { return };
+        let result = probe_mcp_stdio(
+            "fake".to_string(),
+            json!({ "command": "node", "args": [file.display().to_string()] }),
+            Some(15_000),
+        );
+        fs::remove_dir_all(&dir).ok();
+        let Ok(result) = result else { return };
+        assert!(result.ok, "initialize 已成功，不应因工具清单失败变红");
+        assert_eq!(result.server_name.as_deref(), Some("fake-mcp"));
+        assert!(result.tools.is_empty());
+        assert!(result.warnings.iter().any(|warning| warning.contains("tools/list") && warning.contains("tools unavailable")));
     }
 
     /// 超时以配置为准：verbose 的服务器（obsidian 这类要扫库）给 120s，

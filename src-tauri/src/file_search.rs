@@ -186,6 +186,10 @@ pub struct FilePreview {
     /// 原文是合法 UTF-8。非 UTF-8（GBK 等）经 lossy 解出的 U+FFFD 写回去会
     /// 永久损坏文件，前端据此关闭编辑入口。
     pub utf8_valid: bool,
+    /// 读取时的内容 SHA-256（小写十六进制）。本机编辑保存时回传，
+    /// Rust 在原子写之前比对，挡住「打开后被外部修改」的覆盖。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
 }
 
 /// 相对路径 → 项目内绝对路径。
@@ -357,6 +361,13 @@ fn read_file_impl(cwd: &str, path: String) -> Result<FilePreview, String> {
     };
     // 截断文件的 utf8Valid 没有意义（前端本来就不许编辑）：前缀是全量时才算
     let utf8_valid = !truncated && std::str::from_utf8(&bytes).is_ok();
+    let revision = (!is_binary && !truncated).then(|| {
+        use sha2::{Digest as _, Sha256};
+        Sha256::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    });
     let content = if is_binary {
         String::new()
     } else {
@@ -371,17 +382,23 @@ fn read_file_impl(cwd: &str, path: String) -> Result<FilePreview, String> {
         truncated,
         is_binary,
         utf8_valid,
+        revision,
     })
 }
 
-/// 写回项目内一个**已存在**的文本文件（预览面板的 md 编辑）。
+/// 写回项目内一个**已存在**的文本文件（预览面板的文本编辑）。
 ///
 /// 与读取同一套信任边界：相对路径先挡 `..` / 盘符段，再用 canonicalize 判
 /// 真实落点在项目根内——否则 `write_project_file` 就是任意文件写入的面。
 ///
 /// 只写已存在的普通文件（不创建、不改目录）：预览面板的编辑入口只对已打开的
 /// 文件出现，新建文件是 omp 的工作，不是这里的。
-fn write_file_impl(cwd: &str, path: String, content: String) -> Result<(), String> {
+fn write_file_impl(
+    cwd: &str,
+    path: String,
+    content: String,
+    expected_revision: Option<String>,
+) -> Result<(), String> {
     let root = project_root(cwd)?;
     let target = resolve_inside(&root, &path)?;
     let meta = fs::metadata(&target).map_err(|err| format!("读取文件属性失败：{err}"))?;
@@ -392,9 +409,37 @@ fn write_file_impl(cwd: &str, path: String, content: String) -> Result<(), Strin
     if content.len() > MAX_WRITE_BYTES {
         return Err(format!("内容超过 {} MB，拒绝写入", MAX_WRITE_BYTES / 1024 / 1024));
     }
-    // shortcut: 直接覆盖，不做临时文件 + rename；本机桌面单用户场景够用，
-    // 需要抗断电/并发写时再改原子写。
-    fs::write(&target, content.as_bytes()).map_err(|err| format!("写入文件失败：{err}"))
+    verify_file_revision(&target, expected_revision.as_deref())?;
+    // 原子替换避免写一半断电留下半截文件；随后恢复原权限，临时文件按 umask
+    // 创建，不恢复会把可执行脚本（0755）降成普通文本（0644）。
+    let permissions = meta.permissions();
+    crate::file_storage::atomic_write(&target, content.as_bytes())?;
+    // 权限恢复失败不算写入失败：内容已经正确落盘，报错只会让用户以为没保存。
+    // 与 atomic_write_credential 的「收紧失败不让写入失败」同一口径。
+    if let Err(err) = fs::set_permissions(&target, permissions) {
+        log::warn!("恢复文件权限失败（内容已写入）：{err}");
+    }
+    Ok(())
+}
+
+/// 校验读取时保存的内容 revision，防止覆盖他人或 agent 的新修改。
+/// 在写入边界重读一次磁盘：只比前端传来的值等于不等于不够，攻击者/竞态
+/// 可以在两次 IO 之间改文件。这里由保存命令串行调用，比较与写入之间仍可能
+/// 有外部进程穿插，但本机编辑器场景已把窗口缩到一次命令执行内。
+pub(crate) fn verify_file_revision(target: &Path, expected: Option<&str>) -> Result<(), String> {
+    let Some(expected) = expected.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(());
+    };
+    use sha2::{Digest as _, Sha256};
+    let bytes = fs::read(target).map_err(|err| format!("读取文件校验失败：{err}"))?;
+    let actual = Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err("文件已被外部修改，请重新加载后再保存".to_string());
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -411,10 +456,15 @@ pub async fn read_project_file(cwd: String, path: String) -> Result<FilePreview,
         .map_err(|e| format!("读取项目文件任务异常：{e}"))?
 }
 
-/// 写回项目内文件（预览面板的 md 编辑保存）。
+/// 写回项目内文件（预览面板的文本编辑保存）。
 #[tauri::command]
-pub async fn write_project_file(cwd: String, path: String, content: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || write_file_impl(&cwd, path, content))
+pub async fn write_project_file(
+    cwd: String,
+    path: String,
+    content: String,
+    expected_revision: Option<String>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || write_file_impl(&cwd, path, content, expected_revision))
         .await
         .map_err(|e| format!("写入项目文件任务异常：{e}"))?
 }
@@ -752,20 +802,48 @@ mod tests {
         fs::write(outside.join("secret.txt"), "TOP-SECRET").expect("写外部文件");
 
         // 正常往返
-        write_file_impl(dir.to_str().unwrap(), "docs/a.md".to_string(), "# new".to_string())
+        write_file_impl(dir.to_str().unwrap(), "docs/a.md".to_string(), "# new".to_string(), None)
             .expect("写回");
         assert_eq!(fs::read_to_string(dir.join("docs/a.md")).unwrap(), "# new");
 
+        // 读取带 revision，保存时旧 revision 通过、外部改过后拒绝
+        let before = read_file_impl(dir.to_str().unwrap(), "docs/a.md".to_string()).expect("读取 revision");
+        write_file_impl(
+            dir.to_str().unwrap(),
+            "docs/a.md".to_string(),
+            "# conflict".to_string(),
+            before.revision.clone(),
+        )
+        .expect("revision 一致应可保存");
+        fs::write(dir.join("docs/a.md"), "external edit").expect("模拟外部修改");
+        let after = read_file_impl(dir.to_str().unwrap(), "docs/a.md".to_string()).expect("重读");
+        let err = write_file_impl(
+            dir.to_str().unwrap(),
+            "docs/a.md".to_string(),
+            "# overwrite".to_string(),
+            before.revision,
+        )
+        .expect_err("旧 revision 必须拒绝");
+        assert!(err.contains("外部修改"), "{err}");
+        assert_eq!(fs::read_to_string(dir.join("docs/a.md")).unwrap(), "external edit");
+        write_file_impl(
+            dir.to_str().unwrap(),
+            "docs/a.md".to_string(),
+            "# final".to_string(),
+            after.revision,
+        )
+        .expect("新 revision 可保存");
+
         // 越界 / 目录 / 缺失文件一律拒绝
-        assert!(write_file_impl(dir.to_str().unwrap(), "../secret.txt".to_string(), "x".to_string()).is_err());
-        assert!(write_file_impl(dir.to_str().unwrap(), "docs".to_string(), "x".to_string()).is_err());
-        assert!(write_file_impl(dir.to_str().unwrap(), "docs/new.md".to_string(), "x".to_string()).is_err());
-        assert!(write_file_impl(dir.to_str().unwrap(), "C:/Windows/system.ini".to_string(), "x".to_string()).is_err());
+        assert!(write_file_impl(dir.to_str().unwrap(), "../secret.txt".to_string(), "x".to_string(), None).is_err());
+        assert!(write_file_impl(dir.to_str().unwrap(), "docs".to_string(), "x".to_string(), None).is_err());
+        assert!(write_file_impl(dir.to_str().unwrap(), "docs/new.md".to_string(), "x".to_string(), None).is_err());
+        assert!(write_file_impl(dir.to_str().unwrap(), "C:/Windows/system.ini".to_string(), "x".to_string(), None).is_err());
         // 超限
         let big = "x".repeat(MAX_WRITE_BYTES + 1);
-        assert!(write_file_impl(dir.to_str().unwrap(), "docs/a.md".to_string(), big).is_err());
+        assert!(write_file_impl(dir.to_str().unwrap(), "docs/a.md".to_string(), big, None).is_err());
         // 失败路径不得改动原文
-        assert_eq!(fs::read_to_string(dir.join("docs/a.md")).unwrap(), "# new");
+        assert_eq!(fs::read_to_string(dir.join("docs/a.md")).unwrap(), "# final");
 
         // 指向项目外的符号链接：写穿链接同样越界
         #[cfg(unix)]
@@ -773,7 +851,7 @@ mod tests {
         #[cfg(windows)]
         std::os::windows::fs::symlink_file(outside.join("secret.txt"), dir.join("link.txt")).expect("建链接");
         assert!(
-            write_file_impl(dir.to_str().unwrap(), "link.txt".to_string(), "hacked".to_string()).is_err(),
+            write_file_impl(dir.to_str().unwrap(), "link.txt".to_string(), "hacked".to_string(), None).is_err(),
             "指向项目外的链接必须拒绝写入"
         );
         assert_eq!(fs::read_to_string(outside.join("secret.txt")).unwrap(), "TOP-SECRET");

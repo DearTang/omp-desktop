@@ -19,6 +19,8 @@ export interface OpenTask {
   connectionLost?: boolean
   /** 恢复的历史会话标题槽为空：首条消息后补命名 */
   pendingUnnamedTitle: boolean
+  /** 本会话启动费用上限（USD）；不持久化，由输入区显式设置后重开生效 */
+  maxCost?: number
 }
 
 export interface CreatedSession {
@@ -31,6 +33,8 @@ export interface CreateSessionOptions {
   taskId: string
   title: string
   resumeId?: string
+  /** 本次会话费用上限（USD）；仅当前进程生效，不持久化 */
+  maxCost?: number
   workspace: string
   remoteHostId?: string
   backend?: 'omp' | 'hermes'

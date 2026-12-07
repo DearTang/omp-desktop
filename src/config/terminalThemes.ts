@@ -127,6 +127,49 @@ export const TERMINAL_FONT_OPTIONS = [
   { value: "'Courier New', monospace", label: 'Courier New' },
 ] as const
 
+/**
+ * 画布探针：把任意 CSS 颜色（oklch / var / calc 组合）读成 rgba 通道。
+ *
+ * xterm 内部按 css 文本解析主题色，遇到带 calc() 的现代颜色函数并不保证认。
+ * auto 主题取的是设计 token（oklch + calc 的半透明表面），统一在这里归一成
+ * rgba() 再交给它，避免背景色被静默丢弃、退回黑底。
+ */
+let colorCanvas: CanvasRenderingContext2D | null | undefined
+
+function resolveRgba(color: string): [number, number, number, number] | null {
+  if (typeof document === 'undefined') return null
+  if (colorCanvas === undefined) {
+    const canvas = document.createElement('canvas')
+    canvas.width = 1
+    canvas.height = 1
+    colorCanvas = canvas.getContext('2d', { willReadFrequently: true })
+  }
+  const ctx = colorCanvas
+  if (!ctx) return null
+  try {
+    // 不能先铺不透明底再画：带 alpha 的颜色会和底混成不透明像素，透明度直接丢失。
+    // 用 fillStyle 的规范化字符串判断「这个颜色认不认得」，再清空重画取原始通道。
+    ctx.clearRect(0, 0, 1, 1)
+    ctx.fillStyle = '#010203'
+    const sentinel = ctx.fillStyle
+    ctx.fillStyle = color
+    if (ctx.fillStyle === sentinel) return null
+    ctx.fillRect(0, 0, 1, 1)
+    const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data
+    return [r, g, b, a / 255]
+  } catch {
+    return null
+  }
+}
+
+/** 颜色 → rgba()；解析失败原样返回（单测无 DOM 时走这条路） */
+function rgbaOf(color: string, alphaScale = 1): string {
+  const rgba = resolveRgba(color)
+  if (!rgba) return color
+  const [r, g, b, a] = rgba
+  return `rgba(${r}, ${g}, ${b}, ${Number((a * alphaScale).toFixed(3))})`
+}
+
 /** 归一化探针：挂在 body 上的隐藏空 span，浏览器会把任意颜色函数算成 rgb() */
 let colorProbe: HTMLElement | null = null
 
@@ -184,15 +227,23 @@ export function resolveTerminalTheme(
     return { ...palette, background: withAlpha(palette.background, bgOpacity) }
   }
   const read = (name: string, fallback: string) => styles.getPropertyValue(name).trim() || fallback
-  const background = read('--bg-base', isDark ? '#1a1a1f' : '#ffffff')
+  // 背景取会话卡片同款半透明表面（跟随界面实心度与壁纸透出），
+  // 不再用更深的 --bg-base：终端外层已是玻璃卡，再垫一层实底就成了深色双底。
+  const background = read('--surface-translucent', isDark ? 'oklch(0.19 0.014 250 / 0.55)' : 'oklch(0.985 0.012 180 / 0.55)')
   const foreground = read('--text-primary', isDark ? '#e0e0e0' : '#242424')
-  const accent = read('--el-color-primary', isDark ? '#409eff' : '#3375b9')
+  const accent = read('--accent', isDark ? '#409eff' : '#3375b9')
+  const rgba = resolveRgba(background)
   return {
-    background: withAlpha(background, bgOpacity),
-    foreground,
-    cursor: accent,
-    cursorAccent: background,
+    // 滑杆是「相对主题表面」的乘数：100% 时 auto 主题就是会话卡片那张半透明底。
+    // 这里直接复用已解析的通道，不再走一次 canvas 解析。
+    background: rgba
+      ? `rgba(${rgba[0]}, ${rgba[1]}, ${rgba[2]}, ${Number((rgba[3] * bgOpacity).toFixed(3))})`
+      : withAlpha(background, bgOpacity),
+    foreground: rgbaOf(foreground),
+    cursor: rgbaOf(accent),
+    // 光标压在自身背景上，用不透明版避免块状光标里的字符看不清
+    cursorAccent: rgba ? `rgba(${rgba[0]}, ${rgba[1]}, ${rgba[2]}, 1)` : background,
     selectionBackground: withAlpha(accent, 0.28),
-    brightBlack: read('--text-disabled', '#5c6370'),
+    brightBlack: rgbaOf(read('--text-disabled', '#5c6370')),
   }
 }

@@ -17,6 +17,12 @@ async function loadPublishTools() {
     'resolveAsset',
     'buildWebBundle',
     'uploadAttachment',
+    'buildChecksums',
+    'buildChecksumEntries',
+    'mergeChecksumEntries',
+    'signingPublicKeyB64',
+    'signChecksums',
+    'publishChecksums',
   ]) {
     assert.match(
       source,
@@ -339,6 +345,99 @@ test('上传确认分支：同名小体积附件响应丢失后必须重试，�
     assert.equal(attachmentPosts, 2)
   } finally {
     globalThis.fetch = originalFetch
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('更新清单：同 release 补传另一平台时保留旧平台条目', async () => {
+  const { buildChecksumEntries, mergeChecksumEntries } = await loadPublishTools()
+  const root = await mkdtemp(join(tmpdir(), 'ompdesktop-checksums-merge-'))
+  const exe = join(root, 'OMP Desktop_1.10.0_x64-setup.exe')
+  const deb = join(root, 'OMP Desktop_1.10.0_amd64.deb')
+  const web = join(root, 'remote-web-1.10.0.tar.gz')
+  await writeFile(exe, 'exe')
+  await writeFile(deb, 'deb')
+  await writeFile(web, 'web')
+
+  try {
+    const oldManifest = buildChecksumEntries([exe, web])
+      .map(([hash, name]) => `${hash}  ${name}`)
+      .join('\n') + '\n'
+    const merged = mergeChecksumEntries(oldManifest, [deb], new Set(['OMP Desktop_1.10.0_x64-setup.exe', 'OMP Desktop_1.10.0_amd64.deb', 'remote-web-1.10.0.tar.gz']))
+    assert.deepEqual(merged.map(([, name]) => name), [
+      'OMP Desktop_1.10.0_amd64.deb',
+      'OMP Desktop_1.10.0_x64-setup.exe',
+      'remote-web-1.10.0.tar.gz',
+    ])
+    // 已从 release 删除的附件不能再被旧清单复活
+    assert.equal(mergeChecksumEntries(oldManifest, [deb], new Set(['OMP Desktop_1.10.0_amd64.deb'])).length, 1)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('清单与签名必须显式替换，不能因同名同体积跳过', async () => {
+  const { uploadAttachment } = await loadPublishTools()
+  const root = await mkdtemp(join(tmpdir(), 'ompdesktop-attachment-replace-'))
+  const fileName = 'SHA256SUMS'
+  const filePath = join(root, fileName)
+  await writeFile(filePath, 'same-size-content')
+  const originalFetch = globalThis.fetch
+  let deleted = 0
+  let posted = 0
+  globalThis.fetch = async (url, init = {}) => {
+    const method = init.method ?? 'GET'
+    if (method === 'GET') {
+      return Response.json([{ id: 9, name: fileName, size: 17, browser_download_url: 'https://example.test/SHA256SUMS' }])
+    }
+    if (method === 'DELETE') {
+      assert.ok(url.endsWith('/attach_files/9'))
+      deleted += 1
+      return new Response(null, { status: 204 })
+    }
+    assert.equal(method, 'POST')
+    assert.ok(url.endsWith('/attach_files'))
+    posted += 1
+    return Response.json({ id: 10 })
+  }
+
+  try {
+    await uploadAttachment('test-token', 1, filePath, { replace: true })
+    assert.equal(deleted, 1)
+    assert.equal(posted, 1)
+  } finally {
+    globalThis.fetch = originalFetch
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('更新清单：哈希与 sha256sum 一致，ed25519 签名可被公钥验证', async () => {
+  const { buildChecksums, signChecksums } = await loadPublishTools()
+  const { generateKeyPairSync, verify } = await import('node:crypto')
+  const root = await mkdtemp(join(tmpdir(), 'ompdesktop-checksums-'))
+  const assetName = 'OMP Desktop_1.10.0_x64-setup.exe'
+  const assetPath = join(root, assetName)
+  const payload = Buffer.from('installer-bytes')
+  await writeFile(assetPath, payload)
+
+  try {
+    const manifest = buildChecksums([assetPath])
+    assert.match(manifest, /^[0-9a-f]{64}  OMP Desktop_1\.10\.0_x64-setup\.exe\n$/)
+
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519', {
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    })
+    const signature = signChecksums(manifest, privateKey)
+    assert.equal(
+      verify(null, Buffer.from(manifest, 'utf8'), publicKey, Buffer.from(signature, 'base64')),
+      true,
+    )
+    assert.equal(
+      verify(null, Buffer.from(`${manifest}x`, 'utf8'), publicKey, Buffer.from(signature, 'base64')),
+      false,
+    )
+  } finally {
     await rm(root, { recursive: true, force: true })
   }
 })

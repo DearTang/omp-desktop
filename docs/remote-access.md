@@ -74,9 +74,18 @@
 ```
 
 - 桌面端**只外拨**，不监听端口（本机在 NAT 后，inbound 不可用）；
-- relay 只按房间转发字节，**不解析帧**；
-- 链接形态：`https://<host>/r/<roomId>#<key>`，密钥在 fragment 里，
-  relay 与其前置反代都看不到它；
+- relay 只按房间转发字节，**不解析会话 payload**；
+- 链接形态：`https://<host>/r/<roomId>#<key>`，密钥在 fragment 里，因此不进
+  relay 与反代的访问日志、Referer；
+- **会话内容加密**：`data` 帧的正文与命令载荷是 AES-256-GCM 密文。手机端随机
+  生成内容密钥，用桌面端 RSA-2048 公钥以 OAEP-SHA256 封装后经 relay 转交，
+  桌面私钥只落本机凭据目录；relay 不接触内容密钥明文，也不解析密文；
+- **relay 仍能篡改客户端与元数据**：手机页面由 relay 托管，会话列表、标题、
+  路径与控制帧仍是明文。恶意 relay 可替换页面脚本或拒绝服务，因此仍只应部署在
+  自己控制的机器上；内容加密不等于对托管页面本身的信任豁免；
+- 「刷新二维码」按当前档位续期（`room_refresh` 带 `view_only`）：切到只读再
+  刷新，新链接才是只读的。协议 v3 强制要求内容公钥，旧版 relay 会直接拒绝，
+  不会回退明文；
 - 二次确认：6 位验证码，输错 3 次锁死房间。
 
 ### 出站连接走应用代理
@@ -124,23 +133,19 @@ roomId 与 key 都不变，手机手里的链接因此不会因一次心跳超�
 
 | 通道 | 承载 | 说明 |
 |---|---|---|
-| `data` 帧（普通 tab） | omp 的原始 NDJSON | 逐行透传，Rust 与 relay 都不解释；解析只发生在两端前端 |
-| `data` 帧（保留 tab `__cmd__`） | 命令代理 | 同样借 `data` 通道，因此 **relay 零改动、协议版本不动** |
+| `data` 帧（普通 tab） | omp NDJSON 的 AEAD 密文 | 桌面加密、手机解密；relay 原样转发，解析只发生在两端 |
+| `data` 帧（保留 tab `__cmd__`） | 命令代理密文 | 同样走 AEAD；Rust 先验签解密，再按真实房间档位执行三档策略 |
 
 保留 tab `__cmd__` 里的载荷是自己的一套小协议（`cmd_request` /
 `cmd_response` / `event_subscribe` / `event_push`）。
 
 ## 命令代理（泛化）
 
-远程端的 `invokeCommand` 经命令桥发上 `__cmd__` 通道，桌面端 Rust 拦下后
-**整帧 emit 给渲染层**（`remote://cmd-request`），由渲染层：
-
-1. 按 `remote-cmd-policy.ts` 的三档白名单判定；
-2. 本地 `invokeCommand` 执行；
-3. 结果经 `remote_cmd_send` 打回手机。
-
-执行放渲染层而不是 Rust，与 `session_open` 系列同款：200+ 个 tauri 命令
-一个都不用在 Rust 侧写路由，且天然复用 webview 的既有权限面。
+远程端的 `invokeCommand` 经命令桥发上 `__cmd__` 通道，桌面端 Rust 解密后
+**先按 `remote/cmd_policy.rs` 的三档白名单判定**。拒绝直接回 `cmd_response`，
+允许才附上 Rust 写定的 `remoteAuthorized` / `remoteLevel` / `remoteViewOnly`
+并 emit 给渲染层；渲染层只执行带授权标记的请求，结果经 `remote_cmd_send`
+打回手机。TypeScript 策略表保留作展示与契约对照，执行权威在 Rust。
 
 ### 三档白名单
 

@@ -5,7 +5,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import type { RouteLocationNormalizedLoaded, Router } from 'vue-router'
 import { useWorkbenchPanels } from '@/views/workbench/components/use-workbench-panels'
-import { useWorkbenchSessions } from '@/views/workbench/components/use-workbench-sessions'
+import { useWorkbenchSessions, restartOptionsForTask } from '@/views/workbench/components/use-workbench-sessions'
 import type { SessionOptions, WorkbenchSessions } from '@/views/workbench/components/use-workbench-sessions'
 import type { OpenTask } from '@/views/workbench/components/workbench-types'
 import { OmpSession } from '@/services/omp/rpc-client'
@@ -263,6 +263,7 @@ describe('工作台后台轮询与关闭回收', () => {
           activeTask: computed<OpenTask | null>(() => null),
           sessionUi,
           settings: useOmpSettingsStore(),
+          welcomeRemote: ref(false),
           t: ((key: string) => key) as never,
         })
         return () => h('div')
@@ -296,5 +297,52 @@ describe('工作台后台轮询与关闭回收', () => {
     expect(panels.notifiedFailures.has('tab-1')).toBe(false)
     panelsWrapper.unmount()
     wrapper.unmount()
+  })
+
+  it('切到远程欢迎态时丢弃残留的预览面板与激活项', () => {
+    let panels!: ReturnType<typeof useWorkbenchPanels>
+    const sessionUi = useSessionUi(() => '')
+    sessionUi.value.sideTabs = ['preview', 'files']
+    sessionUi.value.sideTab = 'preview'
+    const welcomeRemote = ref(true)
+    const wrapper = mount(defineComponent({
+      setup() {
+        panels = useWorkbenchPanels({
+          activeSession: computed<OmpSession | null>(() => null),
+          activeTask: computed<OpenTask | null>(() => null),
+          sessionUi,
+          settings: useOmpSettingsStore(),
+          welcomeRemote,
+          t: ((key: string) => key) as never,
+        })
+        return () => h('div')
+      },
+    }))
+    expect(panels.welcomeSideTab.value).toBe('files')
+    welcomeRemote.value = false
+    expect(panels.welcomeSideTab.value).toBe('preview')
+    wrapper.unmount()
+  })
+
+  it('重开与自动恢复共用参数映射，成本上限不会丢失', () => {
+    const task: OpenTask = {
+      taskId: 'task-1',
+      tabId: 'tab-1',
+      title: 'task',
+      workspace: 'F:/repo',
+      maxCost: 2.5,
+      backend: 'omp',
+      ready: true,
+      pendingTitle: false,
+      pendingUnnamedTitle: false,
+    }
+    expect(restartOptionsForTask(task, 'sess-1', true)).toMatchObject({
+      taskId: 'sess-1',
+      resumeId: 'sess-1',
+      workspace: 'F:/repo',
+      maxCost: 2.5,
+      restoreInterrupted: true,
+    })
+    expect(restartOptionsForTask(task, 'sess-1')).not.toHaveProperty('restoreInterrupted')
   })
 })

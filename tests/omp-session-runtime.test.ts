@@ -50,6 +50,15 @@ function emitFrame(tabId: string, frame: Record<string, unknown>): void {
 }
 
 describe('OmpSession runtime 生命周期', () => {
+  it('maxCost 原样传给 Rust 并保存在本会话对象上', async () => {
+    const session = new OmpSession('max-cost')
+    await session.start({ cwd: 'C:/work', maxCost: 0.5 })
+
+    expect(commands.startAgent).toHaveBeenCalledWith(expect.objectContaining({ tabId: 'max-cost', maxCost: 0.5 }))
+    expect(session.maxCost).toBe(0.5)
+    session.dispose()
+  })
+
   it('自然退出立即解绑 runtime，但保留 transcript 供界面回看', async () => {
     const session = new OmpSession('natural-exit')
     const onExit = vi.fn()

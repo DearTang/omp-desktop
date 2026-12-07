@@ -61,5 +61,8 @@ export function watchTerminalAppearance(settings: ReturnType<typeof useOmpSettin
       const instance = terminal()
       if (instance) apply(instance)
     },
+    // post：主题明暗是通过 <html> 的 class 落地的，pre 阶段读到的仍是上一套 CSS 变量
+    // （切到暗色却取到浅色表面色，终端背景反着变）。等 DOM 更新后再重涂。
+    { flush: 'post' },
   )
 }

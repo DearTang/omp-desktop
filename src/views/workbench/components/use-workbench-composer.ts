@@ -1,4 +1,5 @@
 import { computed, nextTick, ref, shallowRef, watch, type Ref } from 'vue'
+import { promptDialog } from '@/components/MyUI'
 import type { useRoute, useRouter } from 'vue-router'
 import type { MyDropdownItem, SelectOption } from '@/components/MyUI'
 import type { OmpCatalogModel, OmpModelInfo } from '@/api/omp/types'
@@ -58,6 +59,26 @@ export function useWorkbenchComposer(options: ComposerOptions) {
     toggleTerminal,
     t,
   } = options
+
+  /** 仅本次工作台停留期间有效，不写全局设置。 */
+  const welcomeMaxCost = ref<number | undefined>(undefined)
+  async function changeWelcomeMaxCost(): Promise<void> {
+    if (welcomeRemote.value) return
+    const input = await promptDialog({
+      title: t('omp.maxCostTitle'),
+      message: t('omp.maxCostHint'),
+      inputValue: welcomeMaxCost.value === undefined ? '' : String(welcomeMaxCost.value),
+      inputPlaceholder: t('omp.maxCostUnlimited'),
+      inputValidator: (value) => {
+        if (!value.trim()) return true
+        const amount = Number(value)
+        return Number.isFinite(amount) && amount > 0 ? true : t('omp.maxCostInvalid')
+      },
+    })
+    if (input === null) return
+    const text = input.trim()
+    welcomeMaxCost.value = text ? Number(text) : undefined
+  }
 
   const welcomeDraft = ref('')
   const welcomeDraftCwd = computed(() => welcomeRemote.value ? currentProjectPath.value : settings.activeWorkspace)
@@ -327,6 +348,12 @@ export function useWorkbenchComposer(options: ComposerOptions) {
         disabled:
           !welcomeDraft.value.trim() || creating.value || extras.optimizing.value || welcomeDraft.value.trimStart().startsWith('/'),
       },
+      {
+        key: 'max-cost',
+        label: t('omp.maxCostTitle'),
+        icon: 'Histogram',
+        badge: welcomeMaxCost.value === undefined ? t('omp.maxCostUnlimitedShort') : `$${welcomeMaxCost.value}`,
+      },
       { key: 'memories', label: t('omp.sessionRulePanelTitle'), icon: 'Collection', badge: pendingRuleCount.value || undefined },
       { key: 'goal', label: t('omp.goalTitle'), icon: 'Aim', badge: welcomeGoal.value ? 1 : undefined },
     ]
@@ -335,6 +362,8 @@ export function useWorkbenchComposer(options: ComposerOptions) {
     if (key === 'optimize') {
       if (extras.originalPrompt.value) restoreWelcomeDraft()
       else void optimizeWelcomeDraft()
+    } else if (key === 'max-cost') {
+      void changeWelcomeMaxCost()
     } else if (key === 'memories') {
       sessionUi.value.memoriesOpen = true
     } else if (key === 'goal') {
@@ -435,6 +464,8 @@ export function useWorkbenchComposer(options: ComposerOptions) {
     restoreWelcomeDraft,
     welcomeGoal,
     welcomeGoalOpen,
+    welcomeMaxCost,
+    changeWelcomeMaxCost,
     welcomeMoreItems,
     onWelcomeMoreAction,
     quickActions,

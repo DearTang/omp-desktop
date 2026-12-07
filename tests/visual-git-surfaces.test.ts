@@ -12,6 +12,7 @@ import ElementPlus from 'element-plus'
 import { setupMyUII18n } from 'myui'
 import { i18n } from '@/languages'
 import TaskSidePanel from '@/views/workbench/components/TaskSidePanel.vue'
+import { openSidePanel, useSessionUi, type SidePanelKey } from '@/views/workbench/components/session-ui-state'
 
 setupMyUII18n(i18n)
 
@@ -64,9 +65,15 @@ function gitStatusWithChanges() {
   }
 }
 
+let seq = 0
 function mountPanel() {
+  const tabId = `visual-${(seq += 1)}`
+  // 面板按需打开：先把四个面板都打开，顶部标签才齐全（索引与文案保持不变）
+  const ui = useSessionUi(() => tabId).value
+  for (const key of ['agents', 'terminal', 'files', 'git'] as SidePanelKey[]) openSidePanel(ui, key)
+  ui.sideTab = ''
   return mount(TaskSidePanel, {
-    props: { tabId: 'visual', workspace: 'F:/demo', agents: [], runs: [], detached: [] },
+    props: { tabId, workspace: 'F:/demo', agents: [], runs: [], detached: [] },
     global: { plugins: [i18n, ElementPlus] },
     attachTo: document.body,
   })

@@ -1975,10 +1975,24 @@ export interface WorkflowEvent {
   data?: unknown
 }
 
-/** MCP 探活结果（stdio initialize 握手） */
+/** MCP 工具契约（tools/list 返回）。 */
+export interface McpToolInfo {
+  name: string
+  description?: string
+  inputSchema: unknown
+  annotations?: unknown
+  outputSchema?: unknown
+}
+
+/** MCP 深度检测结果：initialize + tools/list。 */
 export interface McpProbeResult {
   ok: boolean
   detail: string
+  serverName?: string
+  serverVersion?: string
+  protocolVersion?: string
+  tools?: McpToolInfo[]
+  warnings?: string[]
 }
 
 /** 传输中的原始帧（事件 + 响应统称），字段在消费处窄化 */
@@ -2231,6 +2245,8 @@ export interface ModelsConflictInfo {
 export interface RemoteLink {
   room: string
   key: string
+  /** 手机封装内容密钥用的桌面 RSA 公钥。 */
+  publicKey: string
   url: string
 }
 

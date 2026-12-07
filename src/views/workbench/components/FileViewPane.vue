@@ -21,7 +21,7 @@ import { MyButton, MyIcon, MyAlert, confirmDialog, toast } from '@/components/My
 import { readProjectFile, writeProjectFile } from '@/services/omp/file-tree'
 import { readRemoteFile, sameRemoteScope, writeRemoteFile, type RemoteFileScope } from '@/services/omp/remote-dev'
 import { ensureFileHighlight, highlightLanguageOf, highlightLines } from '@/services/omp/file-highlight'
-import { gitDiff, gitStatus } from '@/api/omp/commands'
+import { gitDiff, gitStatus, readImageFile } from '@/api/omp/commands'
 import type { GitChangeSection, GitDiffResult } from '@/api/omp/types'
 import { escapeHtml } from '@/utils/html'
 import { inlineDiffOf } from '@/services/omp/diff-lines'
@@ -56,6 +56,8 @@ const content = ref('')
 const bytes = ref(0)
 const truncated = ref(false)
 const isBinary = ref(false)
+/** 图片预览的 data URL；空串 = 不是图片 / 读取失败 / 远程文件 */
+const imageUrl = ref('')
 const failed = ref(false)
 const loadError = ref('')
 const loading = ref(false)
@@ -64,6 +66,8 @@ const utf8Valid = ref(true)
 
 /** 编辑草稿（textarea 的值）。load 时以文件内容为基线，保存成功后才回写 content */
 const draft = ref('')
+/** 本机读取基线的内容 SHA-256；保存后更新为当前原文 */
+const localRevision = ref('')
 /** 原文件的换行风格：textarea 会把 CRLF 归一成 LF，保存时必须还原，否则整文件变 LF */
 const lineEnding = ref<'\n' | '\r\n'>('\n')
 const saving = ref(false)
@@ -71,6 +75,17 @@ const remoteRevision = ref('')
 const remoteBusy = ref(false)
 const saveError = ref('')
 let loadSeq = 0
+
+/** Web Crypto 只在安全上下文可用（Tauri 与 localhost 都满足）；失败时留空，由 Rust 继续兜底校验。 */
+async function fileRevision(text: string): Promise<string> {
+  try {
+    const bytes = new TextEncoder().encode(text)
+    const digest = await crypto.subtle.digest('SHA-256', bytes)
+    return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('')
+  } catch {
+    return ''
+  }
+}
 
 async function load(path: string): Promise<void> {
   const cwd = props.cwd
@@ -81,6 +96,29 @@ async function load(path: string): Promise<void> {
   loadError.value = ''
   saveError.value = ''
   remoteBusy.value = false
+  imageUrl.value = ''
+  // 图片走 base64 data URL：远程端读不到远端二进制，仍按原逻辑出「二进制文件」提示
+  if (imagePreview.value) {
+    try {
+      const { data, mimeType } = await readImageFile(`${cwd.replace(/[\\/]+$/, '')}/${path}`)
+      if (seq !== loadSeq) return
+      imageUrl.value = `data:${mimeType};base64,${data}`
+      content.value = ''
+      draft.value = ''
+      isBinary.value = false
+      truncated.value = false
+      utf8Valid.value = true
+      // base64 反推体积只用于头部展示（约数，含填充偏差）
+      bytes.value = Math.round((data.length * 3) / 4)
+    } catch (cause) {
+      if (seq !== loadSeq) return
+      failed.value = true
+      loadError.value = cause instanceof Error ? cause.message : String(cause)
+    } finally {
+      if (seq === loadSeq) loading.value = false
+    }
+    return
+  }
   if (props.remoteScope) {
     const scope = props.remoteScope
     try {
@@ -127,6 +165,7 @@ async function load(path: string): Promise<void> {
   // 编辑草稿以读到的内容为基线；换行风格在保存时按原文件还原
   // （textarea 的 value 恒为 LF，基线也统一成 LF，否则 CRLF 文件一打开就被判「已修改」）
   draft.value = content.value
+  localRevision.value = preview.revision ?? ''
   lineEnding.value = preview.content.includes('\r\n') ? '\r\n' : '\n'
 }
 
@@ -154,15 +193,18 @@ const repoRoot = ref('')
 let changeSeq = 0
 
 /**
- * 视图：阅读 / 源码 / 变更。
+ * 视图：阅读 / 源码 / 编辑 / 变更。
  *
- * `.md` 默认阅读（渲染后的正文），非 md 默认源码。编辑只对 md 开放，
- * 且需要文件本身可安全回写（非二进制、未截断、原文是 UTF-8）。
+ * `.md` 默认阅读（渲染后的正文），非 md 默认源码。本机与远程的文本文件
+ * 都可编辑（非二进制、未截断、原文是 UTF-8）。
  */
 const isMarkdown = computed(() => /\.(?:md|markdown)$/i.test(props.path))
+/** 图片格式与 Rust `image_files.rs` 的 MIME 白名单同口径；远程端没有读远端二进制的通道 */
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp)$/i
+const imagePreview = computed(() => IMAGE_EXT_RE.test(props.path) && !props.remoteScope)
 const view = ref<'read' | 'source' | 'edit' | 'changes'>(isMarkdown.value ? 'read' : 'source')
 const canEdit = computed(
-  () => (isMarkdown.value || !!props.remoteScope) && !isBinary.value && !truncated.value && utf8Valid.value && !failed.value && !remoteBusy.value,
+  () => !isBinary.value && !truncated.value && utf8Valid.value && !failed.value && !remoteBusy.value,
 )
 const dirty = computed(() => draft.value !== content.value)
 /** 上报草稿脏态：父级（workbench）在切文件 / 回树前据此确认，防静默丢改动 */
@@ -398,9 +440,7 @@ const editBlockedHint = computed(() => {
  *
  * 回写按原文件的换行风格还原（textarea 的 value 恒为 LF），并保持基线更新为
  * textarea 的 LF 形态——否则保存后下一次按键立刻又被判成「已修改」。
- *
- * shortcut: 本机 md 编辑不做外部冲突检测；远程文件使用内容哈希版本令牌，
- * agent 或另一台机器改过同一文件时会拒绝覆盖。
+ * 本机保存携带读取时的 revision，由 Rust 在写盘前拒绝覆盖外部修改。
  */
 async function save(): Promise<void> {
   if (!canEdit.value || !dirty.value || saving.value) return
@@ -469,20 +509,37 @@ async function save(): Promise<void> {
     }
     return
   }
-  const result = await writeProjectFile(cwd, targetPath, payload)
+  const result = await writeProjectFile(cwd, targetPath, payload, localRevision.value || undefined)
   saving.value = false
   if (!result.ok) {
-    toast(
-      t('omp.fileViewSaveFailed', {
-        reason: result.reason || t('omp.fileViewSaveUnavailable'),
-      }),
-      { type: 'error' },
-    )
+    saveError.value = result.reason
+    if (result.reason.includes('外部修改')) {
+      const reload = await confirmDialog({
+        title: t('omp.fileViewConflictTitle'),
+        message: result.reason,
+        confirmButtonText: t('omp.fileViewReload'),
+        cancelButtonText: t('common.cancel'),
+        type: 'warning',
+      })
+      if (reload && targetPath === props.path) await load(targetPath)
+    } else {
+      toast(
+        t('omp.fileViewSaveFailed', {
+          reason: result.reason || t('omp.fileViewSaveUnavailable'),
+        }),
+        { type: 'error' },
+      )
+    }
     return
   }
   if (targetPath !== props.path) return
+  const nextRevision = await fileRevision(payload)
+  // hash 计算是异步的：期间用户可能切了文件，旧文件的 revision 不能写进新文件
+  if (targetPath !== props.path) return
   content.value = normalized
+  localRevision.value = nextRevision
   bytes.value = new Blob([payload]).size
+  saveError.value = ''
   toast(t('omp.fileViewSaved'), { type: 'success' })
 }
 
@@ -520,7 +577,8 @@ const gutterWidth = computed(() => {
 })
 
 const metaText = computed(() => {
-  const parts = [t('omp.rawOutputLines', { n: lines.value.length })]
+  // 图片没有行数概念，只报体积
+  const parts = imagePreview.value ? [] : [t('omp.rawOutputLines', { n: lines.value.length })]
   if (bytes.value > 0) parts.push(formatFileSize(bytes.value))
   return parts.join(' · ')
 })
@@ -571,9 +629,9 @@ function rowAttrs(index: number) {
       <span class="file-view-path" :title="path">{{ props.remoteScope ? `${props.remoteScope.hostId}:${path}` : path }}</span>
       <span v-if="props.remoteScope" class="file-view-meta">{{ t('omp.remoteDev.sourceRemote') }}</span>
       <span class="file-view-meta">{{ metaText }}</span>
-      <!-- 视图分段：md 给「阅读 / 编辑」，其余给「源码」；有未提交变更时追加「变更」 -->
+      <!-- 视图分段：文本给「源码 / 编辑」，md 额外给「阅读」；有未提交变更时追加「变更」 -->
       <div
-        v-if="isMarkdown || !!props.remoteScope || change || changeLoading"
+        v-if="!imagePreview && (isMarkdown || !!props.remoteScope || canEdit || change || changeLoading)"
         class="file-view-tabs"
         role="group"
         :aria-label="t('omp.fileViewViewToggle')"
@@ -588,21 +646,23 @@ function rowAttrs(index: number) {
           >{{ t('omp.fileViewTabRead') }}</button>
         </template>
         <button
-          v-if="isMarkdown"
-          type="button"
-          class="file-view-tab"
-          :class="{ active: view === 'edit' }"
-          :aria-pressed="view === 'edit'"
-          @click="view = 'edit'"
-        >{{ t('omp.fileViewTabEdit') }}</button>
-        <button
-          v-else
+          v-if="!isMarkdown"
           type="button"
           class="file-view-tab"
           :class="{ active: view === 'source' }"
           :aria-pressed="view === 'source'"
           @click="view = 'source'"
         >{{ t('omp.fileViewTabSource') }}</button>
+        <button
+          type="button"
+          class="file-view-tab"
+          :class="{ active: view === 'edit' }"
+          :aria-pressed="view === 'edit'"
+          :disabled="!canEdit"
+          :title="editBlockedHint"
+          :aria-label="editBlockedHint ? `${t('omp.fileViewTabEdit')}：${editBlockedHint}` : t('omp.fileViewTabEdit')"
+          @click="view = 'edit'"
+        >{{ t('omp.fileViewTabEdit') }}</button>
         <button
           v-if="change || changeLoading"
           type="button"
@@ -638,9 +698,14 @@ function rowAttrs(index: number) {
         <MyIcon name="Close" />
       </button>
     </div>
+    <!-- 图片：本机读成 data URL 直接显示；读取中 / 失败走同一处空态 -->
+    <div v-if="imagePreview" class="file-view-image">
+      <img v-if="imageUrl" :src="imageUrl" :alt="path" />
+      <div v-else class="file-view-empty">{{ failed ? loadError || t('omp.fileViewFailed') : t('common.loading') }}</div>
+    </div>
     <!-- 阅读：md 渲染后的正文。不折叠长文——整篇文档收成一行摘要没有意义；
          链接/代码块复用消息流同一套渲染，行为与聊天正文一致。 -->
-    <div v-if="view === 'read'" class="file-view-read">
+    <div v-else-if="view === 'read'" class="file-view-read">
       <div v-if="isBinary" class="file-view-empty">{{ t('omp.fileViewBinary') }}</div>
       <div v-else-if="failed" class="file-view-empty">{{ loadError || t('omp.fileViewFailed') }}</div>
       <div v-else-if="!loading && lines.length === 0" class="file-view-empty">{{ t('omp.fileViewEmpty') }}</div>
@@ -673,7 +738,7 @@ function rowAttrs(index: number) {
         </div>
       </div>
     </template>
-    <!-- 编辑：只对可安全回写的 md 开放（非二进制 / 未截断 / UTF-8） -->
+    <!-- 编辑：非二进制 / 未截断 / UTF-8 文本都可保存，本机带 revision 防覆盖 -->
     <div v-else-if="view === 'edit'" class="file-view-edit">
       <div v-if="!canEdit" class="file-view-empty">
         {{ editBlockedHint || t('omp.fileViewFailed') }}
@@ -734,6 +799,23 @@ function rowAttrs(index: number) {
   to {
     opacity: 1;
   }
+}
+
+/* 图片预览：铺满剩余高度并居中，宽图/长图各自等比缩进可视区 */
+.file-view-image {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  overflow: auto;
+  padding: $space-2;
+}
+
+.file-view-image img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: $radius-sm;
 }
 
 .file-view-head {

@@ -13,13 +13,17 @@ import { computed, reactive, type ComputedRef } from 'vue'
 import type { PlanAnnotationDraft } from '@/services/omp/plan-annotations'
 
 /**
- * 详情副窗口的 tab：子agent / 终端 / 项目 / Git。
- * 空串 = 未打开——副窗口整体由它决定显隐（全关即 hide 回主窗口全宽）。
+ * 详情副窗口的面板键：子agent / 终端 / 项目 / Git。
+ * 空串 = 没有激活面板（整个副窗口是否显示由 `sideTabs` 决定）。
+ *
+ * 面板是**按需打开**的：顶栏只列已打开的（`sideTabs`），每个标签自带关闭；
+ * 空串只表示「当前没选中哪个」，不等于副窗口收起。
  *
  * 「侧问」不在此列：它是往会话发消息的**写操作**，已改为居中对话框
  * （见 workbench/index.vue），不放进只读的副窗口。
  */
-export type SideTab = '' | 'agents' | 'terminal' | 'files' | 'git'
+export type SideTab = '' | 'agents' | 'terminal' | 'files' | 'git' | 'preview'
+export type SidePanelKey = Exclude<SideTab, ''>
 export interface SessionUiState {
   /** 侧问对话框开关 */
   btwOpen: boolean
@@ -43,8 +47,14 @@ export interface SessionUiState {
   hudMyTerminalOpen: boolean
   /** 详情副窗口展开的子智能体详情 */
   focusedAgentId: string
-  /** 详情副窗口的当前 tab（子智能体 / 终端）；空串表示副窗口关闭 */
+  /** 详情副窗口已打开的面板（顶栏按这个顺序出标签；空 = 副窗口收起） */
+  sideTabs: SidePanelKey[]
+  /** 详情副窗口当前激活的面板；空串 = 没选中（副窗口仍可能开着） */
   sideTab: SideTab
+  /** 私网预览地址；来自最近一次 omp browser 工具结果，也可手动填写。 */
+  previewUrl: string
+  /** 最近一次 omp browser 截图的绝对路径（仅本地会话）。 */
+  previewScreenshot: string
   /** 详情副窗口展开的终端条目（TerminalRun.id） */
   focusedRunId: string
   /**
@@ -128,7 +138,10 @@ function defaults(): SessionUiState {
     // 「我的终端」默认收起：它只回答「我自己开了几个终端」，展开才有动作入口
     hudMyTerminalOpen: false,
     focusedAgentId: '',
+    sideTabs: [],
     sideTab: '',
+    previewUrl: '',
+    previewScreenshot: '',
     focusedRunId: '',
     focusedFilePath: '',
     focusedFileRoot: '',
@@ -145,6 +158,39 @@ function defaults(): SessionUiState {
 }
 
 const store = new Map<string, SessionUiState>()
+
+/**
+ * 标签条的规范顺序：标签位置固定，不随打开先后跳动（用户按固定位置找面板）。
+ * 关闭后的「右邻/左邻」也按这个顺序算，与顶栏看到的顺序一致。
+ */
+const SIDE_PANEL_ORDER: SidePanelKey[] = ['agents', 'terminal', 'files', 'git', 'preview']
+
+/**
+ * 打开（或激活）一个副窗口面板：已打开只切激活，否则按规范顺序插入。
+ *
+ * 所有入口都必须走这里。直接给 `sideTab` 赋值会得到「激活了但不在顶栏列表里」
+ * 的幽灵面板——副窗口开着却找不到关闭它的那个 ×。
+ */
+export function openSidePanel(ui: SessionUiState, tab: SidePanelKey): void {
+  if (!ui.sideTabs.includes(tab)) {
+    const rank = SIDE_PANEL_ORDER.indexOf(tab)
+    const next = ui.sideTabs.findIndex((key) => SIDE_PANEL_ORDER.indexOf(key) > rank)
+    if (next < 0) ui.sideTabs.push(tab)
+    else ui.sideTabs.splice(next, 0, tab)
+  }
+  ui.sideTab = tab
+}
+
+/**
+ * 关闭一个已打开的面板；关的是当前激活面板时，优先把激活交给右邻（没有则左邻）。
+ * 返回关闭后是否还有面板留着——false 表示宿主该把副窗口整体收起。
+ */
+export function closeSidePanel(ui: SessionUiState, tab: SidePanelKey): boolean {
+  const index = ui.sideTabs.indexOf(tab)
+  if (index >= 0) ui.sideTabs.splice(index, 1)
+  if (ui.sideTab === tab) ui.sideTab = ui.sideTabs[index] ?? ui.sideTabs[index - 1] ?? ''
+  return ui.sideTabs.length > 0
+}
 
 /** 无会话（欢迎态）与单组件挂载（测试）的占位：共享一份，不进取缔表 */
 const ORPHAN = reactive(defaults())

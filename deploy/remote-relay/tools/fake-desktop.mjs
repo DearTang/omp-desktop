@@ -5,6 +5,7 @@
  * 不是产品代码，只在手工验证时跑。
  */
 import { WebSocket } from 'ws'
+import { generateKeyPairSync, privateDecrypt, webcrypto } from 'node:crypto'
 
 // 同样 trim：CMD 的 `set X=v && node ...` 会把值设成 "v "，
 // 不 trim 会和 relay 侧对不上，握手报「密钥不匹配」且看不出原因。
@@ -21,15 +22,63 @@ const DEVICE_ID = env('DEVICE_ID', 'e2e-desktop')
  * 和真桌面端的行为一致，否则这个工具测不出「快路径」这条路径。
  */
 let deviceKey = ''
+const contentKeys = generateKeyPairSync('rsa', { modulusLength: 2048 })
+const publicKey = contentKeys.publicKey.export({ type: 'spki', format: 'pem' }).toString()
+let contentSecret = ''
+let counter = 0n
+let writeQueue = Promise.resolve()
+
+function framePayload(frame) {
+  const plain = typeof frame.payload === 'string' ? frame.payload : JSON.stringify(frame.payload)
+  if (frame.tab === '__notice__') return plain
+  return encryptFrame(plain)
+}
+
+async function encryptFrame(plain) {
+  const rawSecret = Buffer.from(contentSecret, 'base64url')
+  const key = await webcrypto.subtle.importKey('raw', Buffer.concat([rawSecret, rawSecret]), 'AES-GCM', false, ['encrypt'])
+  const prefix = Buffer.alloc(8)
+  const micros = BigInt(Date.now()) * 1000n
+  counter = micros > counter ? micros : counter + 1n
+  prefix.writeBigUInt64BE(counter)
+  const nonce = webcrypto.getRandomValues(new Uint8Array(12))
+  const sealed = await webcrypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce, additionalData: prefix, tagLength: 128 }, key, Buffer.from(plain))
+  return Buffer.concat([prefix, nonce, Buffer.from(sealed)]).toString('base64url')
+}
+
+async function decryptFrame(payload) {
+  const raw = Buffer.from(payload, 'base64url')
+  if (raw.length < 36) throw new Error('密文长度非法')
+  const prefix = raw.subarray(0, 8)
+  const nonce = raw.subarray(8, 20)
+  const sealed = raw.subarray(20)
+  const rawSecret = Buffer.from(contentSecret, 'base64url')
+  const key = await webcrypto.subtle.importKey('raw', Buffer.concat([rawSecret, rawSecret]), 'AES-GCM', false, ['decrypt'])
+  const opened = await webcrypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce, additionalData: prefix, tagLength: 128 }, key, sealed)
+  return Buffer.from(opened).toString('utf8')
+}
 
 const socket = new WebSocket(URL)
-const send = (o) => socket.send(JSON.stringify(o))
+const send = (o) => {
+  if (o.t === 'data') {
+    writeQueue = writeQueue.then(async () => {
+      if (socket.readyState !== WebSocket.OPEN) return
+      if (!contentSecret) throw new Error('内容密钥尚未建立')
+      const payload = await framePayload(o)
+      socket.send(JSON.stringify({ ...o, payload }))
+    }).catch((error) => {
+      console.error('加密下行帧失败：', error.message)
+    })
+    return
+  }
+  socket.send(JSON.stringify(o))
+}
 
 socket.on('open', () => {
   send({
     t: 'hello',
     device_id: DEVICE_ID,
-    protocol: 2,
+    protocol: 3,
     meta: 'e2e',
     ...(deviceKey ? { key: deviceKey } : { enroll: SECRET }),
   })
@@ -112,8 +161,28 @@ const PNG_1PX =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
 
 socket.on('message', (raw) => {
+  void (async () => {
   const frame = JSON.parse(raw.toString())
 
+  if (frame.t === 'secret_envelope') {
+    const secret = privateDecrypt({ key: contentKeys.privateKey, oaepHash: 'sha256' }, Buffer.from(frame.secret, 'base64'))
+    contentSecret = secret.toString('base64url')
+    counter = 0n
+    send({ t: 'secret_ready' })
+    console.log('CONTENT_SECRET_READY')
+    return
+  }
+
+  if (frame.t === 'data') {
+    let plain
+    try {
+      plain = await decryptFrame(frame.payload)
+    } catch (error) {
+      console.error('解密手机帧失败：', error.message)
+      return
+    }
+    frame.payload = plain
+  }
 
   if (frame.t === 'hello_ok') {
     if (frame.device_key) {
@@ -121,9 +190,8 @@ socket.on('message', (raw) => {
       deviceKey = frame.device_key
       console.log('DEVICE_REGISTERED（密钥不打印）')
     }
-    // 只读房间由 VIEW_ONLY=1 开启：relay 会在转发前拒掉手机的 t=data 上行，
-    // 用于验证手机端在只读链接下的降级表现（审批不可答、输入框禁用）
-    send({ t: 'room_create', view_only: env('VIEW_ONLY') === '1', code: CODE })
+    // 只读房间由 VIEW_ONLY=1 开启：relay 仍允许密文命令上行，由桌面策略判档。
+    send({ t: 'room_create', view_only: env('VIEW_ONLY') === '1', code: CODE, content_public_key: publicKey })
     return
   }
 
@@ -519,6 +587,9 @@ socket.on('message', (raw) => {
     t: 'data',
     tab: frame.tab,
     payload: JSON.stringify({ id, type: 'response', command: type, success: false, error: `未实现的命令 ${type}` }),
+  })
+  })().catch((error) => {
+    console.error('假桌面端处理失败：', error.message)
   })
 })
 

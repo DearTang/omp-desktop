@@ -50,6 +50,8 @@ export interface DraftDropPayload {
   endLine?: number
   /** 划选原文；为空即整份引用 */
   text?: string
+  /** 已是完整提示词（diff 评论），不要再补 @ 路径 */
+  rawText?: boolean
 }
 
 interface DragState {

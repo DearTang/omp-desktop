@@ -230,8 +230,14 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  border-top: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
+  /* 与工作台会话卡片同族：半透明表面 + 玻璃边 + 圆角 + 高光阴影。
+     左右下留白让它成为一张悬浮玻璃卡，而不是贴在窗口底边的实色条。 */
+  margin: 0 $space-2 $space-2;
+  border: 1px solid var(--glass-border);
+  border-radius: $radius-lg;
+  background: var(--surface-translucent);
+  box-shadow: var(--glass-highlight), var(--shadow-sm);
+  overflow: hidden;
 
   /* 拖拽时禁止面板内选中/输入干扰 */
   &.resizing {
@@ -241,7 +247,9 @@ onBeforeUnmount(() => {
 
 .dock-resizer {
   position: absolute;
-  top: -2px;
+  /* 贴着卡片上沿内侧：卡片有 overflow:hidden（圆角裁切 xterm），
+     放到边界外会被裁掉，只剩几像素热区 */
+  top: 0;
   left: 0;
   right: 0;
   height: 5px;
@@ -261,7 +269,6 @@ onBeforeUnmount(() => {
   gap: $space-2;
   height: 30px;
   padding: 0 $space-3;
-  border-bottom: 1px solid var(--border-subtle);
   font-size: $fs-xs;
   color: var(--text-tertiary);
 }
@@ -298,7 +305,7 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
   padding: 1px 6px;
   border-radius: $radius-full;
-  background: var(--bg-elevated);
+  background: var(--surface-translucent-hover);
   color: var(--success);
   font-size: 10px;
   line-height: 1.4;
@@ -313,17 +320,16 @@ onBeforeUnmount(() => {
   box-shadow: 0 0 5px currentColor;
 }
 
-/* tab 栏：与头部同一行视觉语言，横向可滚（tab 多了不挤压头部按钮） */
+/* tab 栏：胶囊 chip 与会话区快捷 chip 同族，去掉分隔线让玻璃卡整体连成一片 */
 .dock-tabs {
   flex-shrink: 0;
   display: flex;
-  align-items: stretch;
-  gap: 2px;
-  height: 26px;
-  padding: 0 $space-2;
+  align-items: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 $space-3 $space-1;
   overflow-x: auto;
   scrollbar-width: none;
-  border-bottom: 1px solid var(--border-subtle);
 
   &::-webkit-scrollbar {
     display: none;
@@ -336,29 +342,31 @@ onBeforeUnmount(() => {
   gap: 5px;
   flex-shrink: 0;
   max-width: 180px;
+  height: 22px;
   padding: 0 $space-2;
   border: none;
-  border-radius: $radius-sm $radius-sm 0 0;
+  border-radius: $radius-full;
   background: transparent;
   color: var(--text-tertiary);
   font-size: $fs-xs;
   cursor: pointer;
   user-select: none;
+  transition: background-color 0.15s ease, color 0.15s ease;
 
   &:hover {
-    background: var(--bg-elevated);
+    background: var(--surface-translucent-hover);
     color: var(--text-secondary);
   }
 
   &.is-active {
-    background: var(--bg-elevated);
+    background: var(--accent-subtle);
     color: var(--text-primary);
-    box-shadow: inset 0 -2px 0 var(--accent);
+    box-shadow: inset 0 0 0 1px var(--glass-border-strong);
   }
 
   &:focus-visible {
     outline: 2px solid var(--accent);
-    outline-offset: -2px;
+    outline-offset: 1px;
   }
 }
 
@@ -393,7 +401,7 @@ onBeforeUnmount(() => {
   cursor: pointer;
 
   &:hover {
-    background: var(--bg-base);
+    background: var(--surface-translucent-hover);
     color: var(--text-primary);
   }
 }
@@ -412,7 +420,7 @@ onBeforeUnmount(() => {
   cursor: pointer;
 
   &:hover {
-    background: var(--bg-elevated);
+    background: var(--surface-translucent-hover);
     color: var(--text-primary);
   }
 

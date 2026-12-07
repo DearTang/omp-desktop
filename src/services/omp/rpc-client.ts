@@ -58,6 +58,8 @@ export interface OmpSessionStartOptions {
   model?: string
   resume?: string
   thinking?: string
+  /** 本次会话费用上限（USD）；Rust 映射为 --max-cost，留空不限制 */
+  maxCost?: number
   /** 原样透传的 CLI flags（Rust 端只接受 -- 开头的项）；会话自动命名用 --no-session 阻止落盘 */
   cliFlags?: string[]
   /**
@@ -459,6 +461,8 @@ export class OmpSession {
   readonly mirrored: boolean
   /** 会话来源；omp 为缺省，Hermes 由适配器覆盖。 */
   readonly backend: 'omp' | 'hermes' = 'omp'
+  /** 本进程的启动费用上限（USD）；undefined = 不限制，不写全局设置 */
+  maxCost?: number
 
   /**
    * 本会话当前对话模式（会话级覆盖）：由创建方按全局默认（settings.chatMode）赋初值，
@@ -676,6 +680,7 @@ export class OmpSession {
       return
     }
     this.cwd = options.cwd
+    this.maxCost = options.maxCost
     this.remoteHostState.value = options.remoteHostId || ''
     this.remoteWorkspaceState.value = options.remoteWorkspace || ''
 
@@ -687,6 +692,7 @@ export class OmpSession {
         model: options.model || undefined,
         resume: options.resume || undefined,
         thinking: options.thinking || undefined,
+        maxCost: options.maxCost,
         cliFlags: options.cliFlags?.length ? options.cliFlags : undefined,
         extraDirs: options.extraDirs?.length ? options.extraDirs : undefined,
         excludedTools: options.excludedTools?.length ? options.excludedTools : undefined,

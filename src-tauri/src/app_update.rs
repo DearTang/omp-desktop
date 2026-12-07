@@ -5,10 +5,13 @@
 //! 所以走自研链路（与 myshell 同款）：前端查 release 拿到资产直链 → 后端 reqwest
 //! 下载 → 用户点「立即安装并重启」→ 静默安装 → 重新拉起应用。
 //!
-//! 安全边界：仅 https + **主机白名单（gitee.com 及其子域）** + **本平台的产物后缀**
-//! + 本地文件存在性 + 安装路径钉死在应用配置目录的固定文件名。
-//! **不做签名/哈希校验**——Gitee 附件没有官方摘要可对，信任来自 HTTPS 与用户在
-//! 弹窗里的显式点击（弹窗不给自动下载）。
+//! 安全边界：https + **主机白名单（gitee.com 及其子域）** + **本平台的产物后缀**
+//! + **`SHA256SUMS` 清单与 ed25519 签名校验**（见 `update_sign.rs`）+ 本地文件存在性
+//! + 安装路径钉死在应用配置目录的固定文件名。
+//!
+//! 签名校验解决的是「发布账号被接管」：主机白名单放行的正是攻击者要用的那个主机，
+//! 只有编进二进制的公钥能区分「官方发布的包」与「同一 release 里被替换的包」。
+//! 清单或签名抓不到时 fail-closed（debug 构建除外，便于本地对旧 release 调试）。
 //!
 //! 平台：同一个 tag 会同时挂多个平台的产物（Windows 的 `*-setup.exe` 与
 //! Linux 的 `*.deb`）。后缀校验必须**按运行平台**判，否则会出现两种坏结果：
@@ -16,9 +19,12 @@
 //! macOS 本项目不发产物，下载即明确报错，前端退化为「打开下载页」。
 
 use std::io::Write as _;
+use std::path::PathBuf;
 #[cfg(any(windows, target_os = "linux"))]
 use std::process::Stdio;
 use std::time::Duration;
+
+use sha2::{Digest as _, Sha256};
 
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
@@ -34,6 +40,30 @@ const PROGRESS_EVENT: &str = "app-update://progress";
 pub struct AppDownloadProgress {
     pub downloaded: u64,
     pub total: u64,
+}
+
+/// 下载中的临时文件：任何提前返回都删掉它，成功 rename 后才解除。
+struct PartialDownload {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl PartialDownload {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PartialDownload {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 /// 更新检查抓取的页面：Gitee release 列表页。
@@ -137,6 +167,85 @@ fn ensure_allowed_url(parsed: &reqwest::Url) -> Result<(), String> {
     Ok(())
 }
 
+/// 下载用的 HTTP 客户端：每一跳重定向都重新过主机白名单。
+///
+/// 只校验首跳是不够的：reqwest 默认跟随最多 10 次跳转且不暴露中间 URL，
+/// 一个 gitee.com 的链接可以 302 到任意主机，那里的 .exe 照样会被落盘并被
+/// 后续步骤静默执行。安装包、清单、签名三条 URL 共用同一套规则。
+fn download_client() -> Result<reqwest::Client, String> {
+    crate::http::client_builder()
+        .timeout(DOWNLOAD_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() > MAX_REDIRECTS {
+                return attempt.error("更新下载重定向次数过多");
+            }
+            match ensure_allowed_url(attempt.url()) {
+                Ok(()) => attempt.follow(),
+                Err(reason) => attempt.error(format!("重定向目标被拒：{reason}")),
+            }
+        }))
+        .build()
+        .map_err(|e| format!("下载客户端构建失败：{e}"))
+}
+
+/// 抓取同一 release 下的文本附件（清单 / 签名）。
+async fn fetch_update_text(url: &str) -> Result<String, String> {
+    ensure_http_url(url)?;
+    let response = download_client()?
+        .get(url.trim())
+        .send()
+        .await
+        .map_err(|e| format!("获取 {url} 失败：{e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("获取 {url} 失败：HTTP {}", response.status().as_u16()));
+    }
+    response.text().await.map_err(|e| format!("读取 {url} 失败：{e}"))
+}
+
+/// 把资产直链的最后一段换成同 release 下的另一个附件名。
+///
+/// Gitee 的附件直链是 `<release 目录>/<文件名>`，清单与签名由发布脚本挂在同一目录。
+/// 推导比让前端多传两个参数更省事，也少一处可以传错的输入。
+fn sibling_asset_url(url: &str, name: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    // 附件直链通常不带 query，但签名参数/追踪参数一旦出现，拼在扩展名后面会 404
+    let bare = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let cut = bare
+        .rfind('/')
+        .ok_or_else(|| format!("更新链接没有文件名段：{trimmed}"))?;
+    Ok(format!("{}/{name}", &bare[..cut]))
+}
+
+/// 资产文件名（URL 最后一段，去掉 query/fragment 并 percent-decode）。
+///
+/// Gitee 资产名含空格，URL 里是 `%20`；清单里存的是未编码的文件名，两边必须同形。
+fn asset_name_from_url(url: &str) -> String {
+    let path = url.trim().split(['?', '#']).next().unwrap_or(url.trim());
+    let last = path.rsplit('/').next().unwrap_or(path);
+    percent_decode(last)
+}
+
+/// 只解码 `%XX`，其余字节原样保留（资产名只需要这一种编码）。
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let high = (bytes[index + 1] as char).to_digit(16);
+            let low = (bytes[index + 2] as char).to_digit(16);
+            if let (Some(high), Some(low)) = (high, low) {
+                out.push((high * 16 + low) as u8);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// 取 Gitee release 列表页 HTML，交给前端解析 tag 与安装器直链。
 ///
 /// 为什么在 Rust 侧抓：该页没有 `Access-Control-Allow-Origin`（实测），
@@ -179,22 +288,34 @@ pub async fn download_app_update(
         return Err(format!("更新包不是本平台的安装包（需要 {expected}）"));
     }
 
-    // 每一跳重定向都要重新过白名单。只校验首跳是不够的：reqwest 默认跟随
-    // 最多 10 次跳转且不暴露中间 URL，一个 gitee.com 的链接可以 302 到
-    // 任意主机，那里的 .exe 照样会被落盘并被后续步骤静默执行。
-    let client = crate::http::client_builder()
-        .timeout(DOWNLOAD_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() > MAX_REDIRECTS {
-                return attempt.error("更新下载重定向次数过多");
+    let asset_name = asset_name_from_url(&url);
+    // 清单与签名先取：取不到就不必浪费带宽下载安装包。
+    // debug 构建允许旧 release（没有清单）继续，避免开发机被锁死；release 一律 fail-closed。
+    let manifest_bundle = match (
+        fetch_update_text(&sibling_asset_url(&url, "SHA256SUMS")?).await,
+        fetch_update_text(&sibling_asset_url(&url, "SHA256SUMS.sig")?).await,
+    ) {
+        (Ok(manifest), Ok(signature)) => Some((manifest, signature)),
+        (manifest, signature) => {
+            let manifest_error = manifest.err();
+            let signature_error = signature.err();
+            if !cfg!(debug_assertions) {
+                return Err(format!(
+                    "无法获取更新校验清单，本次更新已中止（{}；{}）",
+                    manifest_error.unwrap_or_default(),
+                    signature_error.unwrap_or_default()
+                ));
             }
-            match ensure_allowed_url(attempt.url()) {
-                Ok(()) => attempt.follow(),
-                Err(reason) => attempt.error(format!("重定向目标被拒：{reason}")),
-            }
-        }))
-        .build()
-        .map_err(|e| format!("下载客户端构建失败：{e}"))?;
+            log::warn!(
+                "调试构建跳过更新清单校验：{:?} / {:?}",
+                manifest_error,
+                signature_error
+            );
+            None
+        }
+    };
+
+    let client = download_client()?;
     let mut response = client
         .get(url.trim())
         .send()
@@ -213,7 +334,12 @@ pub async fn download_app_update(
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建下载目录失败：{e}"))?;
     }
-    let mut file = std::fs::File::create(&dest).map_err(|e| format!("创建下载文件失败：{e}"))?;
+    // 先写 .part：校验失败、网络中断或 rename 失败时由 Drop 删除，固定文件名下
+    // 不会留下半截可执行文件。
+    let part = dest.with_extension("part");
+    let mut part_guard = PartialDownload::new(part.clone());
+    let mut file = std::fs::File::create(&part).map_err(|e| format!("创建下载文件失败：{e}"))?;
+    let mut hasher = Sha256::new();
 
     // 逐块读写：同步文件写入放在 async 命令里（单块 ≤ 数十 KB，写盘开销可忽略），
     // 换来的好处是不必为 tokio::fs / futures_util 额外引依赖。
@@ -226,6 +352,7 @@ pub async fn download_app_update(
     {
         file.write_all(&chunk)
             .map_err(|e| format!("写入下载文件失败：{e}"))?;
+        hasher.update(&chunk);
         downloaded = downloaded.saturating_add(chunk.len() as u64);
         if downloaded - last_emitted >= PROGRESS_STEP {
             last_emitted = downloaded;
@@ -234,6 +361,25 @@ pub async fn download_app_update(
     }
     file.flush().map_err(|e| format!("写入下载文件失败：{e}"))?;
     drop(file);
+
+    // 先验签名再比哈希：清单本身不可信时，拿它比哈希毫无意义。
+    let actual_hash = format!("{:x}", hasher.finalize());
+    if let Some((manifest, signature)) = manifest_bundle {
+        let verified = crate::update_sign::verify_manifest_signature(&manifest, &signature).and_then(|()| {
+            crate::update_sign::verify_asset_hash(&asset_name, &actual_hash, &manifest)
+        });
+        if let Err(reason) = verified {
+            let _ = std::fs::remove_file(&part);
+            return Err(reason);
+        }
+    }
+
+    // Windows 的 rename 不覆盖已存在目标：旧包先删，失败再报错（不静默留着旧包）
+    if dest.exists() {
+        std::fs::remove_file(&dest).map_err(|e| format!("替换旧安装包失败：{e}"))?;
+    }
+    std::fs::rename(&part, &dest).map_err(|e| format!("保存安装包失败：{e}"))?;
+    part_guard.disarm();
 
     // 末尾补一发 100%：最后一坨不足节流阈值时，前端也能切到「下载完成」
     let _ = window.emit(
@@ -435,7 +581,27 @@ pub fn install_app_update(app: AppHandle, installer: String) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::ensure_http_url;
+    use super::PartialDownload;
     use reqwest::Url;
+    use std::fs;
+
+    /// 下载失败/中断时不能把半截安装包留在应用目录。
+    #[test]
+    fn partial_download_removes_file_on_drop() {
+        let path = std::env::temp_dir().join(format!(
+            "ompdesktop-partial-{}-{}.part",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::write(&path, b"partial").expect("写临时文件");
+        {
+            let _guard = PartialDownload::new(path.clone());
+        }
+        assert!(!path.exists(), "提前返回必须清理 .part");
+    }
 
     /// 联网用例：默认不跑（CI / 离线环境不该依赖 Gitee）。
     /// 手动验证：`cargo test --manifest-path src-tauri/Cargo.toml live_releases_page -- --ignored`

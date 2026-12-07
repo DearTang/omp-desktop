@@ -1,0 +1,16 @@
+/*
+ * 允许页面缩放后（index.html 不再写 user-scalable=no），iOS Safari 会在聚焦
+ * 字号小于 16px 的输入控件时把整页放大，且失焦后不缩回。这里只在触屏 WebKit 上
+ * 把输入控件的下限抬到 16px：更大的字号（含「界面字号」滑杆调大的）原样保留，
+ * 桌面浏览器与 Android 不受这条影响。
+ *
+ * 16px 是 iOS 的行为阈值而不是设计字号，所以不随 --fs-scale 缩放；写死它是为了
+ * 不让这条全局兜底被组件内的类选择器盖掉。
+ */
+@supports (-webkit-touch-callout: none) {
+  input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']),
+  textarea,
+  select {
+    font-size: max(16px, 1em) !important;
+  }
+}

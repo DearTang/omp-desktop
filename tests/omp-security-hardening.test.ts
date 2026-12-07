@@ -96,6 +96,23 @@ describe('远程地址的明文传输豁免', () => {
   })
 })
 
+describe('远程内容加密', () => {
+  it('data 帧必须加密，解密认证失败不得写会话', () => {
+    const source = read('src-tauri/src/remote/mod.rs')
+    expect(source).toContain('sync_crypto::encrypt_remote_frame')
+    expect(source).toContain('sync_crypto::decrypt_remote_frame')
+    expect(source).toContain('sync_crypto::remote_frame_counter')
+  })
+
+  it('内容私钥按凭据文件权限落盘，不出现在链接帧里', () => {
+    const source = read('src-tauri/src/remote/key_exchange.rs')
+    expect(source).toContain('atomic_write_credential')
+    const protocol = read('src-tauri/src/remote/protocol.rs')
+    expect(protocol).toContain('content_public_key')
+    expect(protocol).not.toMatch(/private_key|private_pem/)
+  })
+})
+
 describe('配额凭据不进 URL', () => {
   it('URL 模板不含 {{apiKey}} 替换', () => {
     const source = read('src-tauri/src/quota/mod.rs')

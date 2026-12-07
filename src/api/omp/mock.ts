@@ -749,6 +749,7 @@ const MOCK_CAPABILITIES: EventPayload = {
   mcpServers: [
     { name: 'example-stdio', transport: 'stdio', command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem', '.'], url: null, envKeys: [], enabled: true, source: 'user', filePath: 'C:\\Users\\you\\.omp\\agent\\mcp.json' },
     { name: 'chrome-devtools', transport: 'stdio', command: 'chrome-devtools-mcp', args: [], url: null, envKeys: [], enabled: true, source: 'user', filePath: 'C:\\Users\\you\\.omp\\agent\\mcp.json' },
+    { name: 'myshell', transport: 'stdio', command: 'E:\\Program Files\\MyShell\\myshell-mcp.exe', args: [], url: null, envKeys: [], enabled: true, source: 'user', filePath: 'C:\\Users\\you\\.omp\\agent\\mcp.json' },
   ],
   skills: [
     { name: 'demo-skill', description: '预览用技能示例（mock）', dir: 'C:\\Users\\you\\.omp\\agent\\skills\\demo-skill', source: 'user', disabled: false },
@@ -2308,7 +2309,23 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
     case 'save_tool':
       return undefined as T
     case 'probe_mcp_server':
-      return { ok: true, detail: 'mock-server（预览）' } as T
+      return {
+        ok: true,
+        detail: 'mock-server（预览）',
+        serverName: 'mock-server',
+        serverVersion: '1.0.0',
+        protocolVersion: '2024-11-05',
+        tools: [
+          {
+            name: 'mock_read',
+            description: '预览用只读工具',
+            inputSchema: { type: 'object', properties: {} },
+            annotations: { readOnlyHint: true },
+            outputSchema: { type: 'object' },
+          },
+        ],
+        warnings: [],
+      } as T
     case 'git_status':
       return {
         isRepository: true,

@@ -136,8 +136,8 @@ describe('宿主的 grid 与拖拽', () => {
     expect(PANELS).not.toMatch(/`minmax\(0, 1fr\) 5px minmax\(320px, \$\{settings\.sideWindowSplit\}fr\)`/)
   })
 
-  it('分隔条只��副窗口开着时渲染（副窗口关闭时没有可调对象）', () => {
-    const resizer = WORKBENCH.match(/<div\s+v-if="sessionUi\.sideTab"[\s\S]{0,80}class="side-resizer"/)
+  it('分隔条只在副窗口开着时渲染（副窗口关闭时没有可调对象）', () => {
+    const resizer = WORKBENCH.match(/<div\s+v-if="sessionUi\.sideTabs\.length"[\s\S]{0,80}class="side-resizer"/)
     expect(resizer).not.toBeNull()
   })
 

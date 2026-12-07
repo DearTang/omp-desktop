@@ -1,0 +1,64 @@
+# Gitee Go 流水线：全量前端测试，每周日跑一次。
+#
+# 为什么分片：347 个测试文件单跑约 11 分钟（maxWorkers=8 是按 32GB 内存调的
+# 本机最优值）。四片并行把墙钟时间压到 ~4 分钟，代价是四份 pnpm install。
+# 每周一次 × 4 片 ≈ 每月 190 分钟构建额度，可接受；不要改成每日。
+#
+# 四个 step 同处一个 stage 且都没有 dependsOn，Gitee Go 会并行执行它们。
+version: '1.0'
+name: full-tests
+displayName: 全量前端测试（分片）
+
+triggers:
+  trigger: auto
+  schedule:
+    # Quartz 六段式（秒 分 时 日 月 周）：每周日 18:00 UTC = 北京周一 02:00
+    - cron: '0 0 18 ? * 1'
+
+stages:
+  - name: shards
+    displayName: 四片并行
+    steps:
+      - step: build@nodejs
+        name: shard1
+        displayName: 全量测试 1/4
+        nodeVersion: 23.11.1
+        commands:
+          - npm install -g corepack@latest
+          - corepack enable
+          - corepack prepare pnpm@12.5.1 --activate
+          - pnpm install --frozen-lockfile || pnpm install --frozen-lockfile
+          - npx vitest run --shard=1/4
+
+      - step: build@nodejs
+        name: shard2
+        displayName: 全量测试 2/4
+        nodeVersion: 23.11.1
+        commands:
+          - npm install -g corepack@latest
+          - corepack enable
+          - corepack prepare pnpm@12.5.1 --activate
+          - pnpm install --frozen-lockfile || pnpm install --frozen-lockfile
+          - npx vitest run --shard=2/4
+
+      - step: build@nodejs
+        name: shard3
+        displayName: 全量测试 3/4
+        nodeVersion: 23.11.1
+        commands:
+          - npm install -g corepack@latest
+          - corepack enable
+          - corepack prepare pnpm@12.5.1 --activate
+          - pnpm install --frozen-lockfile || pnpm install --frozen-lockfile
+          - npx vitest run --shard=3/4
+
+      - step: build@nodejs
+        name: shard4
+        displayName: 全量测试 4/4
+        nodeVersion: 23.11.1
+        commands:
+          - npm install -g corepack@latest
+          - corepack enable
+          - corepack prepare pnpm@12.5.1 --activate
+          - pnpm install --frozen-lockfile || pnpm install --frozen-lockfile
+          - npx vitest run --shard=4/4

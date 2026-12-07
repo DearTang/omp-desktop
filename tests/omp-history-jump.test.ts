@@ -67,7 +67,7 @@ function spyScrollIntoView() {
 }
 
 async function openPanel(wrapper: ReturnType<typeof mount>) {
-  await wrapper.find('.float-tools .float-btn').trigger('click')
+  await wrapper.find('.float-tools .history-questions').trigger('click')
   // 面板开合走 v-if，且树是 await 回来的：等几拍让清单渲染完
   for (let i = 0; i < 5; i += 1) await nextTick()
 }
@@ -127,6 +127,26 @@ describe('历史问题跳转', () => {
     wrapper.unmount()
   })
 
+  it('长会话可显式切换完整渲染，切会话后恢复默认虚拟化', async () => {
+    const wrapper = mount(TranscriptPane, {
+      props: { session: makeSession(null, BIG_PAIRS) as never },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    const toggle = wrapper.find('.transcript-render-mode')
+    expect(toggle.exists()).toBe(true)
+    expect(wrapper.findAll('.message-spacer')).toHaveLength(2)
+    await toggle.trigger('click')
+    expect(wrapper.findAll('.message-spacer')).toHaveLength(0)
+    expect(wrapper.findAll('.user-block').length).toBe(BIG_PAIRS)
+    await wrapper.setProps({ session: makeSession(null, 2) as never })
+    expect(wrapper.find('.transcript-render-mode').exists()).toBe(false)
+    expect(wrapper.findAll('.message-spacer')).toHaveLength(0)
+    await wrapper.setProps({ session: makeSession(null, BIG_PAIRS) as never })
+    expect(wrapper.findAll('.message-spacer')).toHaveLength(2)
+    wrapper.unmount()
+  }, 30_000)
+
   /**
    * 显式超时 30s（默认 15s 不够）：本用例与下一条用 BIG_PAIRS=600（1200 条消息）
    * 挂真实 MyUI 组件渲染，实测单跑约 12–13s，机器负载高时逼近 15s 阈值——
@@ -176,6 +196,8 @@ describe('历史问题跳转', () => {
     await back[back.length - 1].trigger('click')
     for (let i = 0; i < 5; i += 1) await nextTick()
 
+    // 回到底部后，有限窗口必须重新包含最新一条问题。
+    expect(wrapper.findAll('.user-block').length).toBeGreaterThan(0)
     expect(wrapper.findAll('.user-block').at(-1)?.text()).toContain(`第 ${BIG_PAIRS - 1} 个问题`)
 
     wrapper.unmount()

@@ -83,8 +83,27 @@ function logPtyError(action: string, error: unknown): void {
   logError('terminal', 'PTY 操作失败', { tabId: props.tabId, ptyId, action, message: error instanceof Error ? error.message : String(error) })
 }
 
+/**
+ * 一次 ResizeObserver 可能连发多次（拖拽调高时每帧都在变），xterm 的 fit 是
+ * 重布局：合并到下一帧只跑一次，拖拽才不会发飘。
+ */
+let fitFrame: number | null = null
+
+function scheduleFit(): void {
+  if (fitFrame !== null) return
+  fitFrame = requestAnimationFrame(() => {
+    fitFrame = null
+    fitTerminal()
+  })
+}
+
+/** 上次同步给后端的行列：拖拽高度时列数常常不变，不必每次都发 resize IPC */
+let syncedCols = 0
+let syncedRows = 0
+
 function fitTerminal() {
-  if (!terminal || !fitAddon || !containerRef.value) return
+  // 隐藏 tab 的容器尺寸为 0：fit 必抛错（还会刷错误日志），也不该占后端 IPC
+  if (!terminal || !fitAddon || !containerRef.value || !props.active) return
   try {
     fitAddon.fit()
   } catch (error) {
@@ -92,9 +111,54 @@ function fitTerminal() {
     logPtyError('fit', error)
     return
   }
-  if (running) {
+  if (running && (terminal.cols !== syncedCols || terminal.rows !== syncedRows)) {
+    syncedCols = terminal.cols
+    syncedRows = terminal.rows
     void resizePty(ptyId, terminal.cols, terminal.rows).catch((error) => logPtyError('resize', error))
   }
+}
+
+/**
+ * PTY 输出合并队列：Rust 每读 8KB 就发一帧，构建 / 安装类密集输出时每秒几十上百帧。
+ * 每帧一次 terminal.write 会重复触发解析与重排；按 16ms 合并成一次写入，
+ * 单次积压超过 256KB 立即冲刷，避免后台窗口（rAF/定时器被节流）内存堆积。
+ */
+const OUTPUT_FLUSH_MS = 16
+const OUTPUT_FLUSH_BYTES = 256 * 1024
+let outputQueue: Uint8Array[] = []
+let outputBytes = 0
+let outputTimer: ReturnType<typeof setTimeout> | null = null
+
+function flushOutput(): void {
+  if (outputTimer !== null) {
+    clearTimeout(outputTimer)
+    outputTimer = null
+  }
+  if (!terminal || outputQueue.length === 0) return
+  const chunks = outputQueue
+  outputQueue = []
+  outputBytes = 0
+  if (chunks.length === 1) {
+    terminal.write(chunks[0])
+    return
+  }
+  const merged = new Uint8Array(chunks.reduce((total, chunk) => total + chunk.length, 0))
+  let offset = 0
+  for (const chunk of chunks) {
+    merged.set(chunk, offset)
+    offset += chunk.length
+  }
+  terminal.write(merged)
+}
+
+function enqueueOutput(chunk: Uint8Array): void {
+  outputQueue.push(chunk)
+  outputBytes += chunk.length
+  if (outputBytes >= OUTPUT_FLUSH_BYTES) {
+    flushOutput()
+    return
+  }
+  outputTimer ??= setTimeout(flushOutput, OUTPUT_FLUSH_MS)
 }
 
 /** 卸载标志：onMounted 里有多个 await（动态 import 秒级冷加载），期间被卸载时
@@ -107,6 +171,16 @@ function teardown(): void {
   if (autoRunTimer) {
     clearTimeout(autoRunTimer)
     autoRunTimer = null
+  }
+  if (fitFrame !== null) {
+    cancelAnimationFrame(fitFrame)
+    fitFrame = null
+  }
+  outputQueue = []
+  outputBytes = 0
+  if (outputTimer !== null) {
+    clearTimeout(outputTimer)
+    outputTimer = null
   }
   appearanceWatcher?.()
   appearanceWatcher = null
@@ -156,12 +230,12 @@ onMounted(async () => {
     if (running) void sendPtyInput(ptyId, data).catch((error) => logPtyError('input', error))
   })
 
-  resizeObserver = new ResizeObserver(() => fitTerminal())
+  resizeObserver = new ResizeObserver(() => scheduleFit())
   resizeObserver.observe(containerRef.value)
 
   const offOutput = await listenChannel('pty-output', (payload) => {
     if (payload.tabId !== ptyId || !terminal) return
-    terminal.write(decodeBase64(String(payload.data ?? '')))
+    enqueueOutput(decodeBase64(String(payload.data ?? '')))
   })
   if (disposed) {
     offOutput()
@@ -173,6 +247,8 @@ onMounted(async () => {
     exitSeen = true
     running = false
     terminalStore.markExited(props.tabId)
+    // 先把排队中的输出写进终端，退出提示才不会插在它们前面
+    flushOutput()
     exitNote.value = '\r\n\x1b[2m[进程已退出]\x1b[0m\r\n'
     terminal?.write(exitNote.value)
   })
@@ -185,13 +261,16 @@ onMounted(async () => {
   unlisteners = [offOutput, offExit]
 
   const startedAt = performance.now()
+  // 先定格启动尺寸：await 期间 fit 可能已改过 cols/rows，后端拿到的却是这里发出去的值
+  const startCols = terminal.cols
+  const startRows = terminal.rows
   try {
     await startPty({
       tabId: ptyId,
       cwd: props.cwd || undefined,
       shellPath: settings.terminalShell || undefined,
-      cols: terminal.cols,
-      rows: terminal.rows,
+      cols: startCols,
+      rows: startRows,
     })
     if (disposed) {
       void stopPty(ptyId).catch((error) => logPtyError('stop', error))
@@ -201,7 +280,11 @@ onMounted(async () => {
     if (exitSeen) return
     running = true
     terminalStore.markRunning(props.tabId, props.cwd, props.ownerKey)
-    terminal.focus()
+    // 记下 startPty 用的行列：随后的 fit 若没改变行列就不必再发 resize
+    syncedCols = startCols
+    syncedRows = startRows
+    // 只有当前活动 tab 才抢焦点：后台 tab 的 shell 起来时不该把键盘焦点从用户手里夺走
+    if (props.active) terminal.focus()
     scheduleAutoRun()
     logInfo('terminal', 'PTY 启动成功', { tabId: props.tabId, ptyId, durationMs: Math.round(performance.now() - startedAt) })
   } catch (error) {
@@ -223,11 +306,13 @@ function scheduleAutoRun() {
   }, 800)
 }
 
-// 激活时重新 fit（v-show 切换后容器尺寸变化）
+// 激活时重新 fit（v-show 切换后容器尺寸变化）；先把隐藏期间积压的输出落地
 watch(
   () => props.active,
   (active) => {
-    if (active) fitTerminal()
+    if (!active) return
+    flushOutput()
+    fitTerminal()
   },
 )
 
@@ -261,7 +346,29 @@ onBeforeUnmount(() => {
   height: 100%;
   width: 100%;
   min-height: 0;
-  padding: $space-1 0 $space-1 $space-2;
-  background: var(--bg-base);
+  /* 内边距对齐消息区（$space-4 的正文档降一档，终端是密集小字不需要那么宽） */
+  padding: $space-2 $space-3;
+  /* 背景交给 xterm 主题（auto = 会话卡片同款半透明表面），容器本身透明，
+     否则会与主题色叠成第二层暗底 */
+  background: transparent;
+
+  /* 滚动条与会话区同族细槽：默认样式在玻璃底上是一条亮灰实条 */
+  :deep(.xterm .xterm-viewport) {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-strong) transparent;
+  }
+
+  :deep(.xterm .xterm-viewport::-webkit-scrollbar) {
+    width: 6px;
+  }
+
+  :deep(.xterm .xterm-viewport::-webkit-scrollbar-thumb) {
+    border-radius: $radius-full;
+    background: var(--border-strong);
+  }
+
+  :deep(.xterm .xterm-viewport::-webkit-scrollbar-track) {
+    background: transparent;
+  }
 }
 </style>

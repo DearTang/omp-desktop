@@ -6,7 +6,8 @@
  * 2. view 档拒绝写命令，control 档放行；
  * 3. 事件订阅只对白名单通道建立监听，未知通道直接忽略。
  */
-import { describe, expect, it, vi, beforeAll } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { classifyRemoteCmd, remoteEventChannelAllowed } from '@/services/omp/remote-cmd-policy'
 
 const state = vi.hoisted(() => ({
   handlers: new Map<string, (payload: Record<string, unknown>) => void>(),
@@ -47,16 +48,26 @@ vi.mock('@/services/omp/remote-mirror', () => ({
   REMOTE_SESSION_STARTED_EVENT: 'remote://session-started',
 }))
 
+// 真实模块需在 bridge mock 与 hoisted state 就位后加载。
 const { startRemoteCmdHost } = await import('@/services/omp/remote-host')
+startRemoteCmdHost()
 
-beforeAll(() => {
-  startRemoteCmdHost()
-})
-
-function request(frame: Record<string, unknown>): void {
+function dispatch(frame: Record<string, unknown>): void {
   const handler = state.handlers.get('remote://cmd-request')
   if (!handler) throw new Error('未注册远程命令事件')
   handler(frame)
+}
+
+/** Rust authorize_command_frame 通过后才会交给渲染层的真实帧形态。 */
+function request(frame: Record<string, unknown>): void {
+  dispatch({
+    ...frame,
+    remoteAuthorized: true,
+    remoteLevel: classifyRemoteCmd(String(frame.cmd ?? '')),
+    ...(Array.isArray(frame.channels)
+      ? { channels: frame.channels.filter((channel) => remoteEventChannelAllowed(String(channel), frame.viewOnly === true)) }
+      : {}),
+  })
 }
 
 async function settle(): Promise<void> {
@@ -71,24 +82,21 @@ function sentFrames(): Array<Record<string, unknown>> {
 }
 
 describe('远程命令执行器', () => {
-  it('deny 命令不触达 invokeCommand，只回拒绝文案', async () => {
+  it('未授权命令不触达 invokeCommand，也不伪造拒绝应答', async () => {
     state.invoked.length = 0
-    request({ t: 'cmd_request', reqId: 'r1', cmd: 'read_image_file', args: { path: 'C:/x.png' }, viewOnly: false })
+    // Rust 已拒绝 deny 命令，不会再 emit；即使旧链路误发 false 标记，渲染层也丢弃。
+    dispatch({ t: 'cmd_request', reqId: 'r1', cmd: 'read_image_file', args: { path: 'C:/x.png' }, remoteAuthorized: false })
     await settle()
 
-    expect(state.invoked.some((item) => item.cmd === 'read_image_file')).toBe(false)
-    const frames = sentFrames()
-    expect(frames[0]).toMatchObject({ t: 'cmd_response', reqId: 'r1', ok: false })
-    expect(String(frames[0].error)).toContain('read_image_file')
+    expect(state.invoked).toEqual([])
   })
 
   it('view 档拒绝写命令', async () => {
     state.invoked.length = 0
-    request({ t: 'cmd_request', reqId: 'r2', cmd: 'save_omp_config', args: {}, viewOnly: true })
+    dispatch({ t: 'cmd_request', reqId: 'r2', cmd: 'save_omp_config', args: {}, viewOnly: true, remoteAuthorized: false })
     await settle()
 
-    expect(state.invoked.some((item) => item.cmd === 'save_omp_config')).toBe(false)
-    expect(sentFrames()[0]).toMatchObject({ reqId: 'r2', ok: false })
+    expect(state.invoked).toEqual([])
   })
 
   it('control 档执行并回传结果', async () => {
@@ -112,16 +120,16 @@ describe('远程命令执行器', () => {
 
   it('事件推送带原通道与载荷', async () => {
     state.invoked.length = 0
-    request({ t: 'event_subscribe', channels: ['remote://status'] })
+    request({ t: 'event_subscribe', channels: ['remote://cmd:r1'], viewOnly: true })
     await settle()
-    const handler = state.handlers.get('remote://status')
-    handler?.({ phase: 'active' })
+    const handler = state.handlers.get('remote://cmd:r1')
+    handler?.({ ok: true })
     await settle()
 
     expect(sentFrames()[0]).toMatchObject({
       t: 'event_push',
-      channel: 'remote://status',
-      payload: { phase: 'active' },
+      channel: 'remote://cmd:r1',
+      payload: { ok: true },
     })
   })
 
@@ -145,17 +153,18 @@ describe('远程命令执行器', () => {
   it('agent_start 被 view 档拒绝时不建镜像', async () => {
     state.invoked.length = 0
     state.mirrored.length = 0
-    request({
+    dispatch({
       t: 'cmd_request',
       reqId: 'r5',
       cmd: 'agent_start',
       args: { tabId: 'wb-2', cwd: 'F:/work/demo' },
       viewOnly: true,
+      remoteAuthorized: false,
     })
     await settle()
 
     expect(state.mirrored).toHaveLength(0)
-    expect(sentFrames()[0]).toMatchObject({ reqId: 'r5', ok: false })
+    expect(state.invoked).toEqual([])
   })
 
   it('agent_start 执行失败时不建镜像（没有进程可挂）', async () => {

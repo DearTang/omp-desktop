@@ -7,8 +7,9 @@
  *   2. 在桌面端与手机之间按房间转发帧
  *
  * **它不解析任何会话内容。** `data` 帧里的 `payload` 恒是 omp 的一行原始
- * NDJSON，本服务原样字符串转发，一个字节都不看。房间密钥在 URL fragment
- * （`#key`）里，浏览器根本不会把它发上来，因此服务只见 roomId。
+ * NDJSON，本服务原样字符串转发，一个字节都不看。但帧是明文经过本进程的，
+ * 房间密钥也由手机端在 WebSocket 握手里发来鉴权——**本服务是被信任的一方**，
+ * 只能部署在自己控制的机器上。
  *
  * 部署：见同目录 README.md。最小依赖只有一个 ws。
  */
@@ -34,6 +35,7 @@ import { createLogger } from './log.mjs'
 import { ModelConfigStore, MODELS_PAYLOAD_MAX_BYTES } from './models-config.mjs'
 import { SessionPackStore, SESSION_PACK_LIMIT } from './session-store.mjs'
 import { WebVersionStore, WEB_BUNDLE_LIMIT } from './web-version.mjs'
+import { loadUpdatePublicKey, verifyWebBundle } from './web-signature.mjs'
 
 const HERE = fileURLToPath(new URL('.', import.meta.url))
 
@@ -77,6 +79,12 @@ const PUBLIC_DIR = resolve(env('PUBLIC_DIR', join(HERE, 'public')))
  * 在配置里，本服务只做字符串替换。
  */
 const WEB_RELEASE_URL = env('WEB_RELEASE_URL', '')
+/**
+ * 网页包的发布公钥，与桌面端内置的同一把（见 web-signature.mjs）。
+ * 日常由仓库里的 update-pubkey.txt 提供；`WEB_UPDATE_PUBKEY_B64` 只给换密钥的
+ * 过渡期和测试用——换密钥必须同时发新版客户端。
+ */
+const WEB_UPDATE_PUBLIC_KEY = env('WEB_UPDATE_PUBKEY_B64') || loadUpdatePublicKey()
 /** 设备表。与 .env 同目录，需要 600。 */
 const DEVICES_FILE = resolve(env('DEVICES_FILE', join(HERE, 'devices.json')))
 /** 注册码表。与设备表同目录，需要 600（里面只有哈希，没有明文）。 */
@@ -187,7 +195,7 @@ const SWEEP_INTERVAL_MS = num('SWEEP_INTERVAL_MS', 5 * 60 * 1000)
  */
 const MODELS_PUSH_PER_MIN = num('MODELS_PUSH_PER_MIN', 20)
 
-const PROTOCOL_VERSION = 2
+const PROTOCOL_VERSION = 3
 
 const log = createLogger({ level: LOG_LEVEL })
 
@@ -469,9 +477,12 @@ function resolveTombstone(oldRoom) {
   return hit.room
 }
 
-function createRoom(viewOnly, code, device, ttlDays) {
+function createRoom(viewOnly, code, device, ttlDays, publicKey) {
   const room = randomToken()
   const key = randomToken()
+  if (!String(publicKey ?? '').includes('PUBLIC KEY')) {
+    throw new Error('缺少合法内容公钥')
+  }
   const now = Date.now()
   // 链接有效期档位由桌面端建议、本表白名单钳制。存毫秒而不是天数：
   // 刷新换钥（rotateKey）要按同一档续期，不能退回默认。
@@ -481,6 +492,8 @@ function createRoom(viewOnly, code, device, ttlDays) {
   const entry = {
     room,
     key,
+    /** 内容密钥交换公钥；relay 原样交给手机，自己不解密内容。 */
+    publicKey: String(publicKey),
     viewOnly: Boolean(viewOnly),
     /** 6 位数字验证码。空串 = 不需要二次确认 */
     code: String(code || '').trim(),
@@ -596,6 +609,7 @@ function admitPhone(target, socket, peer, phoneId) {
     access: target.viewOnly ? 'view' : 'control',
     tabs: target.tabs,
     phone_id: phoneId,
+    public_key: target.publicKey,
   })
   if (target.device) send(target.device, { t: 'joined', phone_id: phoneId })
   log.info('phone_joined', { room: target.room, peer, phone: phoneId, access: target.viewOnly ? 'view' : 'control' })
@@ -1036,6 +1050,19 @@ function audit(req, action, target, ok, reason = '') {
 }
 
 /**
+ * 取 release 目录下的一个小文本文件（清单 / 签名）。取不到一律回 null：
+ * 调用方按「没验签」处理，fail-closed。
+ */
+async function fetchReleaseText(url) {
+  try {
+    const response = await fetch(url)
+    return response.ok ? await response.text() : null
+  } catch {
+    return null
+  }
+}
+
+/**
  * 管理面板的请求分发。返回 false 表示「不是本函数该管的」。
  *
  * 顺序：网段（黑名单 → 白名单）→ 面板是否启用 → 会话 → 具体路由。
@@ -1404,6 +1431,18 @@ async function handleAdmin(req, res) {
     // 用 `^remote-web-(.+)\.tar\.gz$` 从文件名对账包内 version.json，加任何
     // 前缀都会让锚定失效（表现为「包名不符合」而包本身没问题）。
     const bundlePath = join(PUBLIC_DIR, expected[0])
+    const rejectUnverified = (reason) => {
+      audit(req, 'stage_web', expected[1], false, `unverified: ${reason}`)
+      json(res, 400, { error: 'unverified_bundle', reason: `网页包未通过签名校验：${reason}` })
+    }
+    // 清单与签名和包在同一个 release 目录下，先取：缺了就不必再下整个包
+    const releaseDir = url.slice(0, url.lastIndexOf('/') + 1)
+    const manifest = await fetchReleaseText(`${releaseDir}SHA256SUMS`)
+    const signature = await fetchReleaseText(`${releaseDir}SHA256SUMS.sig`)
+    if (!manifest || !signature) {
+      rejectUnverified(!manifest ? 'release 上没有 SHA256SUMS' : 'release 上没有 SHA256SUMS.sig')
+      return true
+    }
     try {
       const response = await fetch(url)
       if (!response.ok) {
@@ -1415,6 +1454,19 @@ async function handleAdmin(req, res) {
       if (buffer.length > WEB_BUNDLE_LIMIT) {
         audit(req, 'stage_web', expected[1], false, 'too_large')
         json(res, 413, { error: 'too_large', limit: WEB_BUNDLE_LIMIT })
+        return true
+      }
+      // 来源校验先于落盘，顺序与桌面端一致：先验清单签名，再比包哈希。
+      // 网页包会被推给全部手机、再经命令代理控制桌面，来路不明的包不能上线。
+      const verdict = verifyWebBundle({
+        bundle: buffer,
+        assetName: expected[0],
+        manifest,
+        signatureB64: signature,
+        publicKeyB64: WEB_UPDATE_PUBLIC_KEY,
+      })
+      if (!verdict.ok) {
+        rejectUnverified(verdict.reason)
         return true
       }
       writeFileSync(bundlePath, buffer)
@@ -1584,11 +1636,9 @@ const wss = new WebSocketServer({
   // 缓冲完**再触发 message，峰值内存翻倍——几条并发就 OOM。而 data 帧装的
   // 只是一行 omp NDJSON（或手机上行的一帧 prompt）。
   //
-  // 上限取 8 MiB 是为了容纳带图片的 prompt：手机端把图片压到长边 1600px
-  // 后仍是 base64（约原图 1.37 倍），一张高细节截图可以到 1–2 MiB。
-  // 原来的 1 MiB 会把这类消息整帧拒掉，表现为「发了但什么都没发生」。
-  // 与桌面端 `remote::protocol::MAX_PAYLOAD_BYTES` 同一口径。
-  maxPayload: 8 * 1024 * 1024,
+  // v3 的 data.payload 是密文：8 MiB 明文经 AEAD + base64url 后约 11.2 MiB。
+  // 上限取 12 MiB，与桌面端 MAX_ENCRYPTED_PAYLOAD_BYTES 同口径。
+  maxPayload: 12 * 1024 * 1024,
   // 显式关掉：perMessageDeflate 开着的话，一个高压缩比的小包能膨胀成压缩炸弹
   perMessageDeflate: false,
 })
@@ -1855,6 +1905,12 @@ wss.on('connection', (socket, request) => {
             // 计数保留——中途爆破不该靠重连洗掉。
             revived.code = String(frame.code ?? revived.code).trim()
             revived.viewOnly = Boolean(frame.view_only)
+            if (frame.content_public_key !== undefined) {
+              if (!String(frame.content_public_key).includes('PUBLIC KEY')) {
+                return send(socket, { t: 'error', code: 'bad_frame', message: '内容公钥格式不合法' })
+              }
+              revived.publicKey = String(frame.content_public_key)
+            }
             revived.device = socket
             entry = revived
             send(socket, {
@@ -1880,7 +1936,10 @@ wss.on('connection', (socket, request) => {
           if (frame.code && !isValidRoomCode(frame.code)) {
             return send(socket, { t: 'error', code: 'invalid_code', message: '房间验证码必须是 6 位数字' })
           }
-          const target = createRoom(frame.view_only, frame.code, deviceId, frame.ttl_days)
+          if (!String(frame.content_public_key ?? '').includes('PUBLIC KEY')) {
+            return send(socket, { t: 'error', code: 'bad_frame', message: '内容公钥格式不合法' })
+          }
+          const target = createRoom(frame.view_only, frame.code, deviceId, frame.ttl_days, frame.content_public_key)
           entry = target
           target.device = socket
           // 新房落地 = 桌面端确实还活着。此刻给被回收的旧房间立墓碑：
@@ -1918,6 +1977,9 @@ wss.on('connection', (socket, request) => {
           // 验证码跟着链接一起换：链接既然作废了，同一个验证码也不该继续有效
           entry.code = String(frame.code ?? entry.code).trim()
           entry.codeAttempts = 0
+          // 档位随刷新一起换：桌面端面板承诺「点刷新二维码按新档续期」。只认布尔值——
+          // 旧桌面端的刷新帧不带这个字段，Boolean(undefined) 会把只读房间错改成可控制。
+          if (typeof frame.view_only === 'boolean') entry.viewOnly = frame.view_only
           send(socket, {
             t: 'room',
             link: linkOf(entry, requestHost),
@@ -1940,6 +2002,13 @@ wss.on('connection', (socket, request) => {
         case 'data': {
           if (!entry?.phone) break // 没有手机时不转发，也就不必解析 payload
           send(entry.phone, { t: 'data', tab: frame.tab, payload: frame.payload })
+          break
+        }
+        case 'secret_ready': {
+          if (entry?.phone) {
+            send(entry.phone, { t: 'secret_ready' })
+            send(entry.phone, { t: 'index', tabs: entry.tabs })
+          }
           break
         }
         case 'models_pull': {
@@ -2141,6 +2210,13 @@ wss.on('connection', (socket, request) => {
     /* ---------------- 手机 → 房间 ---------------- */
     if (role === 'phone') {
       if (frame.t === 'ping') return send(socket, { t: 'pong' })
+      // 手机生成内容密钥并用桌面公钥封装。relay 只转交密文，自己无法解密。
+      if (frame.t === 'secret_envelope') {
+        if (!entry?.device) return fail('no_device', '桌面端已离线')
+        const secret = String(frame.secret ?? '')
+        if (!secret || secret.length > 512) return fail('bad_frame', '内容密钥密文长度非法')
+        return send(entry.device, { t: 'secret_envelope', secret })
+      }
       // 会话请求（打开历史会话 / 在项目里新建 / 切换对话模式 / 切换模型）：与 data
       // 同样受只读与桌面端在线双重约束，relay 不解析内容只做转发
       if (frame.t === 'session_open' || frame.t === 'session_create' || frame.t === 'session_mode' || frame.t === 'session_model') {
@@ -2151,11 +2227,8 @@ wss.on('connection', (socket, request) => {
       }
       if (frame.t !== 'data') return
       if (!entry) return
-      if (entry.viewOnly) {
-        // 只读房间拒收回写。注意这里**不解析** payload：判断权限不依赖会话内容，
-        // 攻击者伪造一个非法的 t 字段骗过检查也没有意义——转发前会再过一次 schema。
-        return fail('read_only', '当前链接是只读的')
-      }
+      // payload 是密文，relay 不解析；只读房间的命令请求也走 data，
+      // 由桌面 Rust 解密后按三档策略决定是否执行。
       if (!entry.device) return fail('no_device', '桌面端已离线')
       // 附上手机身份：桌面端的命令幂等收据按「哪台手机 + 哪个 reqId」建键，
       // 否则两台手机同时重连时 reqId 可能撞（reqId 只在本端连接内唯一）。
@@ -2202,7 +2275,7 @@ wss.on('connection', (socket, request) => {
  */
 function linkOf(entry, requestHost) {
   const base = env('PUBLIC_URL', `http://${requestHost || 'localhost'}`).replace(/\/+$/, '')
-  return { room: entry.room, key: entry.key, url: `${base}/r/${entry.room}#${entry.key}` }
+  return { room: entry.room, key: entry.key, publicKey: entry.publicKey, url: `${base}/r/${entry.room}#${entry.key}` }
 }
 
 server.listen(PORT, HOST, () => {

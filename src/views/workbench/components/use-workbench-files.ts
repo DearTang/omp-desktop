@@ -8,6 +8,8 @@ import { sameWorkspacePath } from '@/services/omp/worktree-owners'
 import { remoteRelativePath } from '@/services/omp/remote-projects'
 import type { NewSessionBranchChoice } from './session-branch'
 import type { SessionUiState } from './session-ui-state'
+import { openSidePanel } from './session-ui-state'
+import type { BrowserDetailsView } from '@/services/omp/transcript'
 import type { OpenTask } from './workbench-types'
 
 interface FileOptions {
@@ -40,7 +42,16 @@ export function useWorkbenchFiles(options: FileOptions) {
   /** 工具卡上的文件路径 → 展开副窗口 Git tab 并定位到该文件。 */
   function openGitAtFile(path: string): void {
     gitPreselectPath.value = path
-    sessionUi.value.sideTab = 'git'
+    openSidePanel(sessionUi.value, 'git')
+  }
+
+  /** browser 工具结果 → 预览侧窗；远程会话不把服务器 URL 当成本机服务。 */
+  function openBrowserPreview(details: BrowserDetailsView): void {
+    if (activeTask.value?.remoteHostId) return
+    sessionUi.value.previewUrl = details.url ?? sessionUi.value.previewUrl
+    const screenshot = details.screenshots?.at(-1)?.dest
+    if (screenshot) sessionUi.value.previewScreenshot = screenshot
+    openSidePanel(sessionUi.value, 'preview')
   }
 
   watch(
@@ -80,7 +91,7 @@ export function useWorkbenchFiles(options: FileOptions) {
       sessionUi.value.focusedFileRoot = ''
       sessionUi.value.focusedFileLine = 0
       sessionUi.value.focusedFileEndLine = 0
-      sessionUi.value.sideTab = 'files'
+      openSidePanel(sessionUi.value, 'files')
     })
   }
 
@@ -116,7 +127,7 @@ export function useWorkbenchFiles(options: FileOptions) {
         sessionUi.value.focusedFilePath = rel
         sessionUi.value.focusedFileLine = line
         sessionUi.value.focusedFileEndLine = endLine
-        sessionUi.value.sideTab = 'files'
+        openSidePanel(sessionUi.value, 'files')
       })
       return
     }
@@ -142,7 +153,7 @@ export function useWorkbenchFiles(options: FileOptions) {
       sessionUi.value.focusedFilePath = target.path
       sessionUi.value.focusedFileLine = line
       sessionUi.value.focusedFileEndLine = endLine
-      sessionUi.value.sideTab = 'files'
+      openSidePanel(sessionUi.value, 'files')
     })
   }
 
@@ -184,7 +195,7 @@ export function useWorkbenchFiles(options: FileOptions) {
       toast(t('omp.pickWorkspace'), { type: 'info' })
       return
     }
-    sessionUi.value.sideTab = 'git'
+    openSidePanel(sessionUi.value, 'git')
   }
 
   function onOpenGitPanel(): void {
@@ -202,7 +213,7 @@ export function useWorkbenchFiles(options: FileOptions) {
       ui.focusedFileRoot = ''
       ui.focusedFileLine = 0
       ui.focusedFileEndLine = 0
-      ui.sideTab = 'files'
+      openSidePanel(ui, 'files')
     })
   }
 
@@ -221,6 +232,7 @@ export function useWorkbenchFiles(options: FileOptions) {
   return {
     gitPreselectPath,
     openGitAtFile,
+    openBrowserPreview,
     openGitPanelSurface,
     onOpenGitPanel,
     newSessionBranch,

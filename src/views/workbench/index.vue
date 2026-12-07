@@ -4,7 +4,7 @@
  * 主工作台：欢迎态（问候 + 工作区 + 首条消息输入）/ 会话态（消息流 + 输入栏）。
  * 路由 query.task 驱动：new=新会话欢迎态；<会话id>=打开/切换任务（resume）。
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useLocale } from '@/composables/useLocale'
 import { MyAlert, MyButton, MyDialog, MyDropdown, MyIcon, MySelect, MyToggle, MyTooltip, toast } from '@/components/MyUI'
@@ -55,6 +55,7 @@ import GitBranchPicker from './components/GitBranchPicker.vue'
 import VsCodeIcon from './components/VsCodeIcon.vue'
 import { useComposerExtras } from './components/composer-extras'
 import { useSessionUi } from './components/session-ui-state'
+import { INSERT_DRAFT_EVENT, type DraftDropPayload } from './components/use-text-drag'
 
 import { remoteControlled } from '@/services/omp/remote-flag'
 import { brandIconOf } from '@/icons/brand'
@@ -211,6 +212,7 @@ const {
   restartSession,
   restartTaskSession,
   restartSessionForMemories,
+  applySessionMaxCost,
   canLiveReloadMcp,
   onToggleSessionMcp,
   ensureMcpPendingTimer,
@@ -287,12 +289,13 @@ const {
   sideWindowOpen,
   startSideResize,
   onSideResizerKeydown,
-} = useWorkbenchPanels({ activeSession, activeTask, sessionUi, settings, t })
+} = useWorkbenchPanels({ activeSession, activeTask, sessionUi, settings, welcomeRemote, t })
 
 let openRemoteFileTreeImpl: ((task: OpenTask) => void) | null = null
 const {
   gitPreselectPath,
   openGitAtFile,
+  openBrowserPreview,
   openGitPanelSurface,
   onOpenGitPanel,
   newSessionBranch,
@@ -435,6 +438,7 @@ const {
   restoreWelcomeDraft,
   welcomeGoal,
   welcomeGoalOpen,
+  welcomeMaxCost,
   welcomeMoreItems,
   onWelcomeMoreAction,
   quickActions,
@@ -478,6 +482,7 @@ const {
   activeSession,
   welcomeDraft,
   welcomeGoal,
+  welcomeMaxCost,
   creating,
   pendingSequence,
   handleSlashKeydown,
@@ -531,6 +536,16 @@ onMounted(() => {
   if (!currentProjectRemote.value) void loadSkillCommands(settings.activeWorkspace || undefined)
 })
 
+/** 欢迎态没有 ComposerBar：接收 diff 评论的完整提示词并追加到欢迎草稿。 */
+function onWelcomeDraftInsert(event: Event): void {
+  const payload = (event as CustomEvent<DraftDropPayload>).detail
+  if (!payload?.rawText || !welcomeInputRef.value) return
+  welcomeDraft.value += `${welcomeDraft.value ? '\n\n' : ''}${payload.path}`
+  welcomeInputRef.value.focus()
+}
+
+onMounted(() => window.addEventListener(INSERT_DRAFT_EVENT, onWelcomeDraftInsert))
+onBeforeUnmount(() => window.removeEventListener(INSERT_DRAFT_EVENT, onWelcomeDraftInsert))
 </script>
 
 <template>
@@ -739,6 +754,7 @@ onMounted(() => {
             :btw-open="sessionUi.btwOpen"
             @toggle-btw="openBtwTab(!sessionUi.btwOpen)"
             @open-file="openGitAtFile"
+            @open-preview="openBrowserPreview"
             @toggle-session-mcp="onToggleSessionMcp"
             @status-bar-height="statusBarHeightPx = $event"
           />
@@ -777,6 +793,7 @@ onMounted(() => {
               :rule-count="attachedRuleCount"
               :my-terminal-running="myTerminalRunning"
               :on-before-send="approvePlanByTyping"
+              :on-apply-max-cost="applySessionMaxCost"
               @sent="onComposerSent"
               @open-memories="sessionUi.memoriesOpen = true"
               @manage-models="openModelSettings"
@@ -801,7 +818,7 @@ onMounted(() => {
                role=separator 让读屏能认出这是可调分隔；tabindex 让键盘可达。
                双击复位到设置里的默认值。 -->
           <div
-            v-if="sessionUi.sideTab"
+            v-if="sessionUi.sideTabs.length"
             class="side-resizer"
             role="separator"
             tabindex="0"
@@ -815,11 +832,11 @@ onMounted(() => {
             @keydown="onSideResizerKeydown"
             @dblclick="settings.sideWindowSplit = SIDE_WINDOW_SPLIT_DEFAULT"
           />
-          <!-- 右侧详情窗口（子智能体 / 终端 两 tab）：两者全关时不渲染。
+          <!-- 右侧详情窗口（按需打开面板）：一个都没打开时不渲染。
                侧问不在这儿——它是往会话发消息的写操作，已改为居中对话框
                （见下方 MyDialog）；两个窗口同时操作同一个会话更难排查。 -->
           <TaskSidePanel
-            v-if="sessionUi.sideTab"
+            v-if="sessionUi.sideTabs.length"
             :project-only="currentProjectRemote"
             :tab-id="activeSession.tabId"
             :agents="hudAgents"

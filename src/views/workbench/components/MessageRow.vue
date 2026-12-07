@@ -7,7 +7,7 @@
  * 拆成子组件后文本变更只重渲染所在行，其余行 props 引用未变、直接跳过。
  * 行内的思考折叠、计划卡片等状态也随之内聚为本行私有。
  */
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { useLocale } from '@/composables/useLocale'
 import { MyButton, MyIcon, MyTextArea, confirmDialog } from '@/components/MyUI'
 import AppImageViewer from '@/components/AppImageViewer.vue'
@@ -21,7 +21,8 @@ import MessageMarkdown from './MessageMarkdown.vue'
 import ToolCard from './ToolCard.vue'
 import ToolGroupRow from './ToolGroupRow.vue'
 import { toolCategoryOf } from '@/services/omp/tool-category'
-import type { ToolCallView } from '@/services/omp/transcript'
+import type { BrowserDetailsView, ToolCallView } from '@/services/omp/transcript'
+import type { MessageCollapseState } from '@/services/omp/transcript-collapse'
 
 
 const props = defineProps<{
@@ -72,6 +73,8 @@ const props = defineProps<{
   hidePlanCard?: boolean
   /** 远程会话：正文路径不得调用本机默认程序 */
   remoteSession?: boolean
+  /** 虚拟滚动行卸载后保留的手动折叠选择 */
+  collapseState?: MessageCollapseState
 
 }>()
 
@@ -81,6 +84,8 @@ const emit = defineEmits<{
   'plan-annotate-send': []
   'plan-notes-change': [draft: PlanAnnotationDraft | null]
   'open-file': [path: string]
+  'open-preview': [details: BrowserDetailsView]
+  'collapse-change': [patch: MessageCollapseState]
 }>()
 
 const { t } = useLocale()
@@ -105,6 +110,13 @@ const workflowNoteLabel = computed(() => {
 
 /** 本行思考过程展开态（原先是父级的全量 Set，内聚后不再互相影响） */
 const thinkingOpen = ref(false)
+watch(() => props.collapseState?.thinkingOpen, (value) => {
+  if (value !== undefined) thinkingOpen.value = value
+}, { immediate: true })
+function toggleThinking(): void {
+  thinkingOpen.value = !thinkingOpen.value
+  emit('collapse-change', { thinkingOpen: thinkingOpen.value })
+}
 /**
  * 折叠态思考摘要：首个有内容的行剥掉 Markdown 记号后截断。
  * 对齐 opencode 的 Thought 标题行——收起时也能知道这段思考在讲什么，
@@ -316,7 +328,7 @@ async function clearNotes(): Promise<void> {
     />
   </div>
   <div v-else class="assistant-row">
-    <button v-if="props.message.thinking" type="button" class="thinking-block" :class="{ 'is-open': thinkingOpen }" @click="thinkingOpen = !thinkingOpen">
+    <button v-if="props.message.thinking" type="button" class="thinking-block" :class="{ 'is-open': thinkingOpen }" @click="toggleThinking">
       <span class="thinking-caret"><MyIcon :name="thinkingOpen ? 'ChevronDown' : 'ChevronRight'" /></span>
       <MyIcon name="Thinking" class="thinking-icon" />
       <span class="thinking-label">{{ t('omp.thinkingBlock') }}</span>
@@ -337,7 +349,9 @@ async function clearNotes(): Promise<void> {
       :annotatable="planPending"
       :noted-blocks="notedBlocks"
       :remote-session="props.remoteSession"
+      :controlled-collapsed="props.collapseState?.markdown"
       @plan-block-click="onBlockClick"
+      @collapse-change="(state: { collapsed: boolean; userToggled: boolean }) => emit('collapse-change', { markdown: state })"
     />
     <div v-if="props.message.interrupted" class="interrupted-note" role="status">
       <MyIcon name="Warning" />{{ t('omp.replyInterrupted') }}
@@ -350,15 +364,25 @@ async function clearNotes(): Promise<void> {
           :live="props.busy"
           :force="props.forceExpanded"
           :default-expanded="!props.collapsedByDefault"
+          :remote-session="props.remoteSession"
+          :controlled-expanded="props.collapseState?.tools?.[segment.tool.id]?.expanded"
           @open-file="(path: string) => emit('open-file', path)"
+          @expanded-change="(expanded: boolean) => emit('collapse-change', { tools: { [segment.tool.id]: { expanded, userToggled: true } } })"
+          @open-preview="(details: BrowserDetailsView) => emit('open-preview', details)"
         />
         <ToolGroupRow
           v-else
           :tools="segment.tools"
           :live="props.busy"
+          :remote-session="props.remoteSession"
           :force="props.forceExpanded"
           :default-expanded="!props.collapsedByDefault"
+          :controlled-expanded="props.collapseState?.tools?.[`group:${segment.key}`]?.expanded"
+          :tool-states="props.collapseState?.tools"
           @open-file="(path: string) => emit('open-file', path)"
+          @expanded-change="(expanded: boolean) => emit('collapse-change', { tools: { [`group:${segment.key}`]: { expanded, userToggled: true } } })"
+          @tool-expanded-change="(toolId: string, expanded: boolean) => emit('collapse-change', { tools: { [toolId]: { expanded, userToggled: true } } })"
+          @open-preview="(details: BrowserDetailsView) => emit('open-preview', details)"
         />
       </template>
     </div>

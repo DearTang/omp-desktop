@@ -45,6 +45,7 @@ interface WelcomeOptions {
   welcomeDraft: Ref<string>
   /** 欢迎态预选目标（可选注入：旧调用方/测试不传即视为无目标） */
   welcomeGoal?: Ref<WelcomeGoalDraft | null>
+  welcomeMaxCost?: Ref<number | undefined>
   creating: Ref<boolean>
   pendingSequence: Ref<string[]>
   handleSlashKeydown: (event: KeyboardEvent) => boolean
@@ -81,6 +82,7 @@ export function useWorkbenchWelcome(options: WelcomeOptions) {
     activeSession,
     welcomeDraft,
     welcomeGoal,
+    welcomeMaxCost,
     creating,
     pendingSequence,
     handleSlashKeydown,
@@ -243,6 +245,7 @@ export function useWorkbenchWelcome(options: WelcomeOptions) {
         hermesGatewayUrl: remoteHermesGatewayUrl,
         hermesTunnelId: remoteHermesTunnelId,
         hermesMode: Boolean(remoteHostId && hermesMode.value),
+        maxCost: welcomeMaxCost?.value,
       })
       applyGoalDraft(session, goalDraft)
       if (initBeforePrompt) {
@@ -299,6 +302,7 @@ export function useWorkbenchWelcome(options: WelcomeOptions) {
               hermesGatewayUrl: remoteHermesGatewayUrl,
               hermesTunnelId: remoteHermesTunnelId,
               hermesMode: Boolean(remoteHostId && hermesMode.value),
+              maxCost: welcomeMaxCost?.value,
             })
             applyGoalDraft(retriedSession, goalDraft)
             const retryMessage = extras.buildMessage(text, retriedSession)

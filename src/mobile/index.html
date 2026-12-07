@@ -2,11 +2,10 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <!-- viewport-fit=cover + safe-area：iPhone 刘海/底部横条，否则输入框会被遮 -->
-    <meta
-      name="viewport"
-      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
-    />
+    <!-- viewport-fit=cover + safe-area：iPhone 刘海/底部横条，否则输入框会被遮。
+         不禁用缩放（WCAG 1.4.4）：iOS 聚焦时自动放大整页的问题，改由 ios-input-zoom.scss
+         抬高输入控件的字号下限来解决 -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="theme-color" content="#111114" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />

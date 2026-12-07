@@ -1,25 +1,26 @@
 <script setup lang="ts">
 /**
- * 右侧详情窗口（ZCode 的子智能体目录模式）：对话窗口在左，右侧停一个可切换的
- * tab 窗口，子agent / 终端二选一（侧问已改为居中对话框，见 workbench/index.vue）。
+ * 右侧详情窗口：对话窗口在左，右侧停一个可切换面板的窗口（子agent / 终端 /
+ * 项目文件 / Git）。面板**按需打开**——顶栏只列已打开的，每个标签自带关闭，
+ * 「+」菜单打开其余面板；全部关掉时宿主不渲染本组件，对话窗口恢复全宽。
  * 宽度由宿主决定（workbench/index.vue 的 grid 列宽 + 可拖拽分隔条），
  * 本组件不自带宽度——见下方 .side-window 的注释。
  *
  * 与任务面板（TaskHudPanel）的分工：任务面板是**概览**（右上角浮层，计数 + 清单），
- * 这里只放**详情**——概览条上点哪枚芯片就切到哪个 tab 看内容。
- *
- * 三者全关（sideTab 为空串）时宿主不渲染本组件，对话窗口恢复全宽。
+ * 这里只放**详情**——概览条上点哪枚芯片就打开（或切到）哪个面板看内容。
  */
 import { computed } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyIcon, MyAlert, confirmDialog } from '@/components/MyUI'
+import { MyAlert, MyDropdown, MyIcon, confirmDialog } from '@/components/MyUI'
+import type { MyDropdownItem } from '@/components/MyUI'
+import BrowserPreviewPanel from './BrowserPreviewPanel.vue'
 import AgentDetailPanel from './AgentDetailPanel.vue'
 import TerminalRunPanel from './TerminalRunPanel.vue'
 import FileTreePanel from './FileTreePanel.vue'
 import GitPanel from './GitPanel.vue'
 import FileViewPane from './FileViewPane.vue'
 import RemoteGitPanel from './RemoteGitPanel.vue'
-import { useSessionUi, type SideTab } from './session-ui-state'
+import { closeSidePanel, openSidePanel, useSessionUi, type SidePanelKey } from './session-ui-state'
 import { AGENT_STATE_LABEL_KEYS, subagentStateOf, type AgentRun, type TerminalRun } from './task-hud'
 import { agentRunStateSemantics, statusCssStyle } from '@/services/omp/status-semantics'
 import type { OmpSession } from '@/services/omp/rpc-client'
@@ -117,23 +118,40 @@ const agentCount = computed(
   () => props.agents.length + detachedRunning.value.length + detachedFinished.value.length,
 )
 
-/** tab 上的角标：智能体算清单条数，终端算调用条数 */
-const TABS: Array<{ key: Exclude<SideTab, ''>; labelKey: string; icon: string }> = [
+/** 面板元数据：顶栏标签与「+」菜单共用（文案走 i18n，图标走 MyIcon 注册表） */
+const ALL_TABS: Array<{ key: SidePanelKey; labelKey: string; icon: string }> = [
   { key: 'agents', labelKey: 'omp.sideTabAgents', icon: 'Robot' },
   { key: 'terminal', labelKey: 'omp.sideTabTerminal', icon: 'Terminal' },
   { key: 'files', labelKey: 'omp.sideTabFiles', icon: 'FileTree' },
   { key: 'git', labelKey: 'omp.sideTabGit', icon: 'Share' },
+  { key: 'preview', labelKey: 'omp.sideTabPreview', icon: 'Globe' },
 ]
 
 /**
  * 无会话（欢迎态 / 新建任务）只有项目级 tab：项目文件与 Git 本就是按工作区
  * 打开的，不该被「先开会话」挡住；子智能体 / 终端属于某个会话进程，没有就无从展示。
  */
-const tabs = computed(() =>
-  props.projectOnly ? TABS.filter((tab) => tab.key === 'files' || tab.key === 'git') : TABS,
+const allowedTabs = computed(() =>
+  ALL_TABS.filter((tab) => {
+    if (tab.key === 'preview' && props.remoteScope) return false
+    return props.projectOnly ? tab.key === 'files' || tab.key === 'git' || tab.key === 'preview' : true
+  }),
 )
 
-function tabCount(key: Exclude<SideTab, ''>): number {
+/**
+ * 顶栏只列**已打开**的面板（顺序固定为面板定义顺序：标签位置不随打开先后跳动，
+ * 与 sideTabs 的插入顺序一致）。未打开的不出现——用户要的是「自己点开什么才看什么」。
+ */
+const tabs = computed(() => allowedTabs.value.filter((tab) => sessionUi.value.sideTabs.includes(tab.key)))
+
+/** 「+」菜单：还没打开的候选面板 */
+const addMenuItems = computed<MyDropdownItem[]>(() =>
+  allowedTabs.value
+    .filter((tab) => !sessionUi.value.sideTabs.includes(tab.key))
+    .map((tab) => ({ command: tab.key, label: t(tab.labelKey), name: tab.icon })),
+)
+
+function tabCount(key: SidePanelKey): number {
   if (key === 'agents') return agentCount.value
   // 只有终端 tab 显示调用条数：新增 tab（如项目文件）若落进默认分支，
   // 角标会把终端条数挂到无关 tab 上
@@ -141,41 +159,65 @@ function tabCount(key: Exclude<SideTab, ''>): number {
   return 0
 }
 
-function selectTab(tab: Exclude<SideTab, ''>): void {
-  const next = sessionUi.value.sideTab === tab ? '' : tab
-  if (sessionUi.value.sideTab === 'files' && next !== 'files' && sessionUi.value.fileDraftDirty) {
-    void confirmDialog({
+/**
+ * 切到某个面板（含「+」菜单打开新面板）。
+ * 离开项目文件且存在未保存的 md 草稿时先确认——文件面板用 v-if 渲染，
+ * 切走即卸载，草稿不会自己回来。
+ */
+async function switchTo(tab: SidePanelKey): Promise<boolean> {
+  if (sessionUi.value.sideTab === tab) return true
+  if (sessionUi.value.sideTab === 'files' && sessionUi.value.fileDraftDirty) {
+    const confirmed = await confirmDialog({
       title: t('omp.fileViewUnsavedTitle'),
       message: t('omp.fileViewUnsavedMessage'),
       confirmButtonText: t('omp.fileViewDiscard'),
       cancelButtonText: t('common.cancel'),
       type: 'warning',
-    }).then((confirmed) => {
-      if (!confirmed) return
-      sessionUi.value.fileDraftDirty = false
-      sessionUi.value.sideTab = next
     })
-    return
+    if (!confirmed) return false
+    sessionUi.value.fileDraftDirty = false
   }
-  sessionUi.value.sideTab = next
+  openSidePanel(sessionUi.value, tab)
+  return true
 }
 
-function closeTab(): void {
-  if (sessionUi.value.fileDraftDirty) {
-    void confirmDialog({
-      title: t('omp.fileViewUnsavedTitle'),
-      message: t('omp.fileViewUnsavedMessage'),
-      confirmButtonText: t('omp.fileViewDiscard'),
-      cancelButtonText: t('common.cancel'),
-      type: 'warning',
-    }).then((confirmed) => {
-      if (!confirmed) return
-      sessionUi.value.fileDraftDirty = false
-      sessionUi.value.sideTab = ''
-    })
-    return
-  }
-  sessionUi.value.sideTab = ''
+function selectTab(tab: SidePanelKey): void {
+  void switchTo(tab)
+}
+
+function onAddCommand(item: MyDropdownItem): void {
+  if (typeof item.command === 'string') void switchTo(item.command as SidePanelKey)
+}
+
+/** 关掉单个面板：它要是当前激活的，先把草稿确认掉；返回 false 表示用户取消 */
+async function confirmClosePanel(tab: SidePanelKey): Promise<boolean> {
+  // 关的是文件面板就确认，不论它是不是当前激活：关闭会卸载它，草稿不会自己回来
+  if (tab !== 'files' || !sessionUi.value.fileDraftDirty) return true
+  const confirmed = await confirmDialog({
+    title: t('omp.fileViewUnsavedTitle'),
+    message: t('omp.fileViewUnsavedMessage'),
+    confirmButtonText: t('omp.fileViewDiscard'),
+    cancelButtonText: t('common.cancel'),
+    type: 'warning',
+  })
+  if (!confirmed) return false
+  sessionUi.value.fileDraftDirty = false
+  return true
+}
+
+function closePanel(tab: SidePanelKey): void {
+  void confirmClosePanel(tab).then((confirmed) => {
+    if (confirmed) closeSidePanel(sessionUi.value, tab)
+  })
+}
+
+/** 关闭整个副窗口：面板列表一起清空（草稿确认口径同上） */
+function closeWindow(): void {
+  void confirmClosePanel('files').then((confirmed) => {
+    if (!confirmed) return
+    sessionUi.value.sideTabs = []
+    sessionUi.value.sideTab = ''
+  })
 }
 
 /** 关闭文件预览（预览组件自己的返回 / 关闭按钮）：草稿确认已在组件内做过 */
@@ -212,34 +254,51 @@ function focusRun(id: string): void {
 
 <template>
   <aside class="side-window" :aria-label="t('omp.sideWindowTitle')">
-    <!-- tab 条：点同一枚再点一次收起（三个 tab 全空即恢复全宽对话）。
-         窄窗（320px 下限）下 4 枚 tab 放不下：tab 区自己横向滚，关闭按钮留在外面常驻，
-         否则整行被挤成两行、角标掉到第二行。 -->
+    <!-- tab 条：只列**已打开**的面板，每个标签自带 × 可单独关闭；
+         右侧「+」选一个还没打开的面板加进来，最右的 × 收起整个副窗口。
+         窄窗（320px 下限）下 4 枚标签放不下：tab 区自己横向滚，
+         「+」与整窗关闭留在外面常驻。 -->
     <nav class="side-tabs">
-      <div class="side-tabs-scroll" role="tablist">
-        <button
+      <div class="side-tabs-scroll" role="tablist" :aria-label="t('omp.sideWindowTitle')">
+        <div
           v-for="tab in tabs"
           :key="tab.key"
-          type="button"
-          role="tab"
           class="side-tab"
           :class="{ 'is-active': sessionUi.sideTab === tab.key }"
+          role="tab"
+          tabindex="0"
           :aria-selected="sessionUi.sideTab === tab.key"
           @click="selectTab(tab.key)"
+          @keydown.enter.prevent="selectTab(tab.key)"
+          @keydown.space.prevent="selectTab(tab.key)"
         >
           <MyIcon :name="tab.icon" />
-          <span>{{ t(tab.labelKey) }}</span>
+          <span class="side-tab-label">{{ t(tab.labelKey) }}</span>
           <span v-if="tabCount(tab.key) > 0" class="side-tab-n">{{ tabCount(tab.key) }}</span>
-        </button>
+          <button
+            type="button"
+            class="side-tab-close"
+            :title="t('omp.sideWindowClosePanel', { name: t(tab.labelKey) })"
+            :aria-label="t('omp.sideWindowClosePanel', { name: t(tab.labelKey) })"
+            @click.stop="closePanel(tab.key)"
+          >
+            <MyIcon name="Close" />
+          </button>
+        </div>
       </div>
-      <button type="button" class="side-tab-btn" :title="t('omp.sideWindowClose')" :aria-label="t('omp.sideWindowClose')" @click="closeTab">
+      <MyDropdown v-if="addMenuItems.length" :items="addMenuItems" placement="bottom-end" @command="onAddCommand">
+        <button type="button" class="side-tab-btn" :title="t('omp.sideWindowAddTab')" :aria-label="t('omp.sideWindowAddTab')">
+          <MyIcon name="Plus" />
+        </button>
+      </MyDropdown>
+      <button type="button" class="side-tab-btn" :title="t('omp.sideWindowClose')" :aria-label="t('omp.sideWindowClose')" @click="closeWindow">
         <MyIcon name="Close" />
       </button>
     </nav>
 
     <div class="side-body">
       <!-- 子智能体：分组清单（正在运行 / 已结束），点条目换下方详情 -->
-      <div v-if="sessionUi.sideTab === 'agents'" class="side-pane" role="tabpanel">
+      <div v-if="!props.projectOnly && sessionUi.sideTab === 'agents'" class="side-pane" role="tabpanel">
         <template v-if="!focusedAgent">
           <section v-if="runningAgents.length > 0" class="side-group">
             <h3 class="side-group-title">
@@ -298,7 +357,7 @@ function focusRun(id: string): void {
       </div>
 
       <!-- 终端：同构分组，点条目看输出 -->
-      <div v-else-if="sessionUi.sideTab === 'terminal'" class="side-pane" role="tabpanel">
+      <div v-else-if="!props.projectOnly && sessionUi.sideTab === 'terminal'" class="side-pane" role="tabpanel">
         <template v-if="!focusedRun">
           <section v-if="runningRuns.length > 0" class="side-group">
             <h3 class="side-group-title">
@@ -374,6 +433,13 @@ function focusRun(id: string): void {
             :preselect-path="props.gitPreselectPath"
           />
         </KeepAlive>
+        <BrowserPreviewPanel
+          v-if="sessionUi.sideTab === 'preview' && !props.remoteScope"
+          class="side-pane"
+          :url="sessionUi.previewUrl"
+          :screenshot-path="sessionUi.previewScreenshot"
+          @update:url="sessionUi.previewUrl = $event"
+        />
     </div>
   </aside>
 </template>
@@ -444,7 +510,7 @@ function focusRun(id: string): void {
   gap: 3px;
   flex: 0 0 auto;
   white-space: nowrap;
-  padding: 2px $space-2;
+  padding: 2px 4px 2px $space-2;
   border: 1px solid transparent;
   border-radius: $radius-sm;
   background: transparent;
@@ -453,7 +519,7 @@ function focusRun(id: string): void {
   cursor: pointer;
 
   &:hover {
-    background: var(--bg-elevated);
+    background: var(--surface-translucent-hover);
     color: var(--text-primary);
   }
 
@@ -461,6 +527,37 @@ function focusRun(id: string): void {
     background: var(--accent-subtle);
     border-color: color-mix(in srgb, var(--accent) 40%, transparent);
     color: var(--accent);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+}
+
+.side-tab-label {
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 单标签关闭：常驻但低对比，hover 才提亮；14px 命中区靠父级内边距补足 */
+.side-tab-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  border: none;
+  border-radius: $radius-sm;
+  background: transparent;
+  color: var(--text-disabled);
+  cursor: pointer;
+
+  &:hover {
+    background: var(--surface-translucent-hover);
+    color: var(--text-primary);
   }
 
   &:focus-visible {
@@ -488,7 +585,7 @@ function focusRun(id: string): void {
   cursor: pointer;
 
   &:hover {
-    background: var(--bg-elevated);
+    background: var(--surface-translucent-hover);
     color: var(--text-primary);
   }
 

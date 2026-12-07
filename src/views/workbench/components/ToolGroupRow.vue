@@ -13,7 +13,8 @@ import { computed, ref } from 'vue'
 import { useLocale } from '@/composables/useLocale'
 import { MyIcon } from '@/components/MyUI'
 import { toolCategoryOf } from '@/services/omp/tool-category'
-import type { ToolCallView } from '@/services/omp/transcript'
+import type { BrowserDetailsView, ToolCallView } from '@/services/omp/transcript'
+import type { ToolCollapseState } from '@/services/omp/transcript-collapse'
 import ToolCard from './ToolCard.vue'
 
 const props = withDefaults(
@@ -21,6 +22,7 @@ const props = withDefaults(
     tools: ToolCallView[]
     /** 会话是否在流式输出（透传给组内卡片，驱动运行中时钟） */
     live?: boolean
+    remoteSession?: boolean
     /** 「全部展开 / 全部折叠」下压值；null = 本组自己的状态（与 ToolCard 同义） */
     force?: boolean | null
     /**
@@ -30,15 +32,25 @@ const props = withDefaults(
      * 「组点一次、每张卡再点一次」——两次点击才看得到输出。
      */
     defaultExpanded?: boolean
+    controlledExpanded?: boolean
+    toolStates?: Record<string, ToolCollapseState>
   }>(),
   {
     live: false,
+    remoteSession: false,
     // 显式 undefined：布尔 prop 在 withDefaults 里不写会被推断成 false，全局下压就永远生效了
     force: undefined,
     defaultExpanded: false,
+    controlledExpanded: undefined,
+    toolStates: undefined,
   },
 )
-const emit = defineEmits<{ 'open-file': [path: string] }>()
+const emit = defineEmits<{
+  'open-file': [path: string]
+  'expanded-change': [expanded: boolean]
+  'tool-expanded-change': [toolId: string, expanded: boolean]
+  'open-preview': [details: BrowserDetailsView]
+}>()
 const { t } = useLocale()
 
 // 组成员不含失败工具：MessageRow 的分组条件把 error 卡逐出组（落单红框展示），
@@ -92,6 +104,7 @@ const ownForce = ref<boolean | null | undefined>(undefined)
 /** 组默认收起——分组的意义就是降噪；组头的统计与预览已足够定位。 */
 const ownExpanded = ref(false)
 const expanded = computed(() => {
+  if (props.controlledExpanded !== undefined) return props.controlledExpanded
   const forced = ownForce.value !== undefined ? ownForce.value : props.force
   return forced ?? ownExpanded.value
 })
@@ -100,6 +113,7 @@ function toggleExpanded(): void {
   const wasExpanded = expanded.value
   ownForce.value = null
   ownExpanded.value = !wasExpanded
+  emit('expanded-change', !wasExpanded)
 }
 </script>
 
@@ -126,9 +140,13 @@ function toggleExpanded(): void {
         :key="tool.id"
         :tool="tool"
         :live="props.live"
+        :remote-session="props.remoteSession"
         :force="props.force"
         :default-expanded="props.defaultExpanded"
+        :controlled-expanded="props.toolStates?.[tool.id]?.expanded"
         @open-file="(path: string) => emit('open-file', path)"
+        @expanded-change="(expanded: boolean) => emit('tool-expanded-change', tool.id, expanded)"
+        @open-preview="(details: BrowserDetailsView) => emit('open-preview', details)"
       />
     </template>
   </div>

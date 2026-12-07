@@ -6,15 +6,18 @@
  */
 import { computed, ref } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, MyDialog, confirmDialog, toast } from '@/components/MyUI'
-import type { McpServerEntry } from '@/api/omp/types'
+import { MyButton, confirmDialog, toast } from '@/components/MyUI'
+import type { McpProbeResult, McpServerEntry } from '@/api/omp/types'
 import { deleteMcpServer, listCapabilities, probeMcpServer, saveMcpServer, setMcpEnabled } from '@/api/omp/commands'
+import type { McpServerDraft } from '@/api/omp/commands'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { useWorkspaceScopedRefresh } from '@/composables/useWorkspaceScopedRefresh'
 import { invalidateMcpDefaultSetCache } from '@/composables/useMcpDefaultSet'
 import { overlapsBuiltinBrowser } from '@/services/omp/browser-mcp-overlap'
+import McpServerFormDialog from './McpServerFormDialog.vue'
+import McpToolsDialog from './McpToolsDialog.vue'
 
-type ProbeState = { probing: boolean; ok: boolean | null; detail: string }
+type ProbeState = { probing: boolean; ok: boolean | null; detail: string; result?: McpProbeResult }
 
 const { t } = useLocale()
 const settings = useOmpSettingsStore()
@@ -25,16 +28,13 @@ const loadError = ref('')
 const keyword = ref('')
 const probes = ref(new Map<string, ProbeState>())
 
-const dialogVisible = ref(false)
-const draft = ref({
-  name: '',
-  transport: 'stdio' as 'stdio' | 'http',
-  command: '',
-  args: '',
-  url: '',
-  env: '',
-  scope: 'user' as 'user' | 'project',
-})
+const formVisible = ref(false)
+const editingEntry = ref<McpServerEntry | null>(null)
+const toolsVisible = ref(false)
+const toolsServerName = ref('')
+const toolsResult = ref<McpProbeResult | null>(null)
+const toolsLoading = ref(false)
+let toolsRequestSeq = 0
 
 const filtered = computed(() => {
   const query = keyword.value.trim().toLowerCase()
@@ -117,80 +117,33 @@ async function refresh() {
 }
 
 function openCreate() {
-  draft.value = {
-    name: '',
-    transport: 'stdio',
-    command: '',
-    args: '',
-    url: '',
-    env: '',
-    scope: canUseProjectScope.value ? 'project' : 'user',
-  }
-  dialogVisible.value = true
+  editingEntry.value = null
+  formVisible.value = true
 }
 
-async function confirmSave() {
-  const name = draft.value.name.trim()
-  if (!name) {
-    toast(t('omp.mcpRequired'), { type: 'warning' })
-    return
-  }
-  if (draft.value.transport === 'stdio' && !draft.value.command.trim()) {
-    toast(t('omp.mcpRequired'), { type: 'warning' })
-    return
-  }
-  if (draft.value.transport === 'http' && !draft.value.url.trim()) {
-    toast(t('omp.mcpRequired'), { type: 'warning' })
-    return
-  }
-  if (draft.value.scope === 'project' && !canUseProjectScope.value) {
-    toast(t('omp.mcpScopeNeedsWorkspace'), { type: 'warning' })
-    return
-  }
-  const env: Record<string, string> = {}
-  // 格式错误的行原本被 `continue` 静默丢掉：用户输入的环境变量无声消失，
-  // 界面上看不出少了东西。收集起来在保存前一次性提示。
-  const dropped: string[] = []
-  for (const line of draft.value.env.split(/\r?\n/)) {
-    const trimmed = line.trim()
-    if (!trimmed) continue
-    const eq = trimmed.indexOf('=')
-    if (eq <= 0) {
-      dropped.push(trimmed)
-      continue
-    }
-    env[trimmed.slice(0, eq).trim()] = trimmed.slice(eq + 1).trim()
-  }
-  if (dropped.length) {
-    toast(t('omp.mcpEnvInvalid', { lines: dropped.join('、') }), { type: 'warning' })
+function openEdit(entry: McpServerEntry) {
+  editingEntry.value = entry
+  formVisible.value = true
+}
+
+async function submitDraft(draft: McpServerDraft) {
+  const scope = editingEntry.value ? (editingEntry.value.source === 'project' ? 'project' : 'user') : draft.scope
+  // 写用户级时，项目作用域的同名服务器优先级更高：新建项会被完全遮蔽。
+  // 编辑已有用户级项时列表本身已去重，不会出现这种冲突。
+  if (
+    !editingEntry.value &&
+    scope === 'user' &&
+    entries.value.some((entry) => entry.name === draft.name && entry.source === 'project')
+  ) {
+    toast(t('omp.mcpShadowedByProject', { name: draft.name }), { type: 'warning' })
     return
   }
   try {
-    // 写用户级时，项目作用域（<cwd>/.omp/mcp.json）的同名服务器优先级更高：
-    // 同名时新建项会被完全遮蔽（界面提示成功但列表不可见），保存前拦截。
-    // 写项目级则是覆盖同一文件里的同名项——那是正常的编辑，放行。
-    if (
-      draft.value.scope === 'user' &&
-      entries.value.some((entry) => entry.name === name && entry.source === 'project')
-    ) {
-      toast(t('omp.mcpShadowedByProject', { name }), { type: 'warning' })
-      return
-    }
-    await saveMcpServer(
-      {
-        name,
-        transport: draft.value.transport,
-        command: draft.value.command.trim() || undefined,
-        args: draft.value.args.split(/[,\s]+/).map((arg) => arg.trim()).filter(Boolean),
-        url: draft.value.url.trim() || undefined,
-        env: Object.keys(env).length ? env : undefined,
-        scope: draft.value.scope,
-      },
-      settings.activeWorkspace || undefined,
-    )
-    dialogVisible.value = false
+    await saveMcpServer({ ...draft, scope }, settings.activeWorkspace || undefined)
+    formVisible.value = false
+    editingEntry.value = null
     toast(t('omp.mcpSaved'), { type: 'success' })
-    // 新登记的服务器同样改变默认集：不失效的话新会话还是旧名单
+    // 新登记或修改的服务器同样可能改变默认集：不失效的话新会话还是旧名单。
     invalidateMcpDefaultSetCache()
     await refresh()
   } catch (error) {
@@ -247,7 +200,7 @@ async function remove(entry: McpServerEntry) {
   }
 }
 
-/** 单次探活（无 UI 态）：自动探活与手动「测试」共用，手动那条负责 probing 指示 */
+/** 单次探活（无 UI 态）：自动探活、手动「测试」与工具清单共用。 */
 async function probeOnce(entry: McpServerEntry): Promise<ProbeState> {
   try {
     const result = await probeMcpServer(entry.name, settings.activeWorkspace || undefined)
@@ -255,6 +208,7 @@ async function probeOnce(entry: McpServerEntry): Promise<ProbeState> {
       probing: false,
       ok: result.ok,
       detail: result.detail || (result.ok ? t('omp.mcpProbeOk') : t('omp.mcpProbeFail')),
+      result,
     }
   } catch (error) {
     return { probing: false, ok: false, detail: error instanceof Error ? error.message : t('omp.mcpProbeFail') }
@@ -267,6 +221,25 @@ async function probe(entry: McpServerEntry) {
   probes.value.set(entry.name, { probing: true, ok: null, detail: t('omp.mcpProbing') })
   const result = await probeOnce(entry)
   probes.value.set(entry.name, result)
+}
+
+async function openTools(entry: McpServerEntry) {
+  const request = ++toolsRequestSeq
+  toolsServerName.value = entry.name
+  toolsResult.value = null
+  toolsVisible.value = true
+  toolsLoading.value = true
+  const state = await probeOnce(entry)
+  // 用户可能已经切到另一台服务器：迟到结果不能覆盖当前弹窗与加载态。
+  if (request !== toolsRequestSeq) return
+  probes.value.set(entry.name, state)
+  toolsResult.value = state.result ?? { ok: false, detail: state.detail, tools: [], warnings: [] }
+  toolsLoading.value = false
+}
+
+function refreshTools() {
+  const entry = entries.value.find((item) => item.name === toolsServerName.value)
+  if (entry) void openTools(entry)
 }
 </script>
 
@@ -295,7 +268,15 @@ async function probe(entry: McpServerEntry) {
       <div v-for="entry in filtered" :key="entry.source + entry.name" class="cap-row" :class="{ disabled: !entry.enabled }">
         <div class="cap-row-main">
           <div class="cap-row-title">
-            <span class="mcp-dot" :class="{ ok: probeOf(entry).ok === true, fail: probeOf(entry).ok === false }" :title="probeOf(entry).detail || t('omp.mcpNotProbed')" />
+            <span
+              class="mcp-dot"
+              :class="{
+                ok: probeOf(entry).ok === true && !(probeOf(entry).result?.warnings?.length),
+                fail: probeOf(entry).ok === false,
+                warn: probeOf(entry).ok === true && Boolean(probeOf(entry).result?.warnings?.length),
+              }"
+              :title="probeOf(entry).detail || t('omp.mcpNotProbed')"
+            />
             <span class="cap-name">{{ entry.name }}</span>
             <el-tag size="small" effect="plain" :type="entry.source === 'project' ? 'warning' : 'success'">{{ sourceLabel(entry) }}</el-tag>
             <span v-if="entry.envKeys.length" class="cap-meta">{{ t('omp.mcpEnvCount', { n: entry.envKeys.length }) }}</span>
@@ -321,10 +302,18 @@ async function probe(entry: McpServerEntry) {
           <p v-if="probeOf(entry).detail" class="cap-probe-detail" :class="{ ok: probeOf(entry).ok === true, fail: probeOf(entry).ok === false }">
             {{ probeOf(entry).detail }}
           </p>
+          <p v-if="probeOf(entry).result?.serverName" class="cap-probe-meta">
+            {{ probeOf(entry).result?.serverName }}
+            <span v-if="probeOf(entry).result?.serverVersion">v{{ probeOf(entry).result?.serverVersion }}</span>
+            <span v-if="probeOf(entry).result?.protocolVersion">· {{ probeOf(entry).result?.protocolVersion }}</span>
+            <span>· {{ t('omp.mcpToolCount', { n: probeOf(entry).result?.tools?.length ?? 0 }) }}</span>
+          </p>
+          <p v-for="warning in probeOf(entry).result?.warnings ?? []" :key="warning" class="cap-probe-warning">{{ warning }}</p>
         </div>
         <div class="cap-row-actions">
           <el-switch :model-value="entry.enabled" size="small" @change="(value: string | number | boolean) => toggle(entry, Boolean(value))" />
           <span class="cap-action-buttons">
+            <MyButton variant="secondary" size="small" @click="openEdit(entry)">{{ t('omp.mcpEdit') }}</MyButton>
             <!-- 停用的服务器 omp 根本不启动它，探活只会报一条误导性的失败：按钮停用并说明原因 -->
             <MyButton
               variant="secondary"
@@ -334,54 +323,34 @@ async function probe(entry: McpServerEntry) {
               :title="entry.enabled ? '' : t('omp.mcpProbeDisabled')"
               @click="probe(entry)"
             >{{ t('omp.mcpProbe') }}</MyButton>
+            <MyButton
+              variant="secondary"
+              size="small"
+              :loading="toolsLoading && toolsServerName === entry.name"
+              :disabled="!entry.enabled"
+              :title="entry.enabled ? t('omp.mcpToolsHint') : t('omp.mcpProbeDisabled')"
+              @click="openTools(entry)"
+            >{{ t('omp.mcpTools') }}</MyButton>
             <el-button size="small" text type="danger" @click="remove(entry)">{{ t('omp.remove') }}</el-button>
           </span>
         </div>
       </div>
     </div>
 
-    <MyDialog v-model="dialogVisible" :title="t('omp.mcpNew')" width="560px" appendToBody dismissable>
-      <el-form label-width="92px">
-        <el-form-item :label="t('omp.mcpName')" required>
-          <el-input v-model="draft.name" :placeholder="t('omp.mcpNamePlaceholder')" />
-        </el-form-item>
-        <el-form-item :label="t('omp.mcpTransport')">
-          <el-radio-group v-model="draft.transport">
-            <el-radio value="stdio">stdio</el-radio>
-            <el-radio value="http">http</el-radio>
-          </el-radio-group>
-        </el-form-item>
-        <el-form-item :label="t('omp.mcpScope')">
-          <el-radio-group v-model="draft.scope">
-            <el-radio value="user">{{ t('omp.capSourceUser') }}</el-radio>
-            <el-radio value="project" :disabled="!canUseProjectScope">{{ t('omp.capSourceProject') }}</el-radio>
-          </el-radio-group>
-          <p class="block-hint">
-            {{ draft.scope === 'project'
-              ? t('omp.mcpScopeProjectHint', { workspace: workspaceLabel })
-              : t('omp.mcpScopeUserHint') }}
-          </p>
-        </el-form-item>
-        <template v-if="draft.transport === 'stdio'">
-          <el-form-item :label="t('omp.mcpCommand')" required>
-            <el-input v-model="draft.command" :placeholder="t('omp.mcpCommandPlaceholder')" />
-          </el-form-item>
-          <el-form-item :label="t('omp.mcpArgs')">
-            <el-input v-model="draft.args" :placeholder="t('omp.mcpArgsPlaceholder')" />
-          </el-form-item>
-          <el-form-item :label="t('omp.mcpEnv')">
-            <el-input v-model="draft.env" type="textarea" :rows="3" :placeholder="t('omp.mcpEnvPlaceholder')" />
-          </el-form-item>
-        </template>
-        <el-form-item v-else :label="t('omp.mcpUrl')" required>
-          <el-input v-model="draft.url" :placeholder="t('omp.mcpUrlPlaceholder')" />
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <MyButton @click="dialogVisible = false">{{ t('common.cancel') }}</MyButton>
-        <MyButton variant="primary" @click="confirmSave">{{ t('common.confirm') }}</MyButton>
-      </template>
-    </MyDialog>
+    <McpServerFormDialog
+      v-model="formVisible"
+      :entry="editingEntry"
+      :can-use-project-scope="canUseProjectScope"
+      :workspace-label="workspaceLabel"
+      @submit="submitDraft"
+    />
+    <McpToolsDialog
+      v-model="toolsVisible"
+      :server-name="toolsServerName"
+      :result="toolsResult"
+      :loading="toolsLoading"
+      @refresh="refreshTools"
+    />
   </div>
 </template>
 
@@ -487,6 +456,10 @@ async function probe(entry: McpServerEntry) {
   &.fail {
     background: var(--danger, #f56c6c);
   }
+
+  &.warn {
+    background: var(--warning);
+  }
 }
 
 .cap-row-main {
@@ -576,6 +549,20 @@ async function probe(entry: McpServerEntry) {
   &.fail {
     color: var(--danger, #f56c6c);
   }
+}
+
+.cap-probe-meta {
+  margin: $space-1 0 0;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+}
+
+.cap-probe-warning {
+  margin: $space-1 0 0;
+  font-size: $fs-xs;
+  line-height: 1.5;
+  color: var(--warning);
+  white-space: pre-wrap;
 }
 
 .cap-row-actions {

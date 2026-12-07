@@ -872,7 +872,9 @@ function backToWorkbench() {
         clearable
         :placeholder="t('omp.settingsSearchPlaceholder')"
         :aria-label="t('omp.settingsSearchPlaceholder')"
-      />
+      >
+        <template #prefix><MyIcon name="Search" :size="14" /></template>
+      </MyInput>
     </div>
 
     <!-- 左侧分组菜单 + 右侧内容（对齐 zcode-assistant 排版：组标题 + 页标题） -->
@@ -902,8 +904,24 @@ function backToWorkbench() {
       <div class="settings-content" :class="{ 'is-model': activeKey === 'model' }">
         <header class="settings-content-head">
           <h1 class="settings-content-title">{{ activeSection?.label }}</h1>
+          <MyInput
+            v-if="sectionKeyword.trim()"
+            :model-value="sectionKeyword"
+            class="settings-search settings-search-content"
+            size="small"
+            clearable
+            :placeholder="t('omp.settingsSearchPlaceholder')"
+            :aria-label="t('omp.settingsSearchPlaceholder')"
+            @update:model-value="sectionKeyword = String($event)"
+          >
+            <template #prefix><MyIcon name="Search" :size="14" /></template>
+          </MyInput>
         </header>
-        <div class="settings-content-body" :class="{ 'is-fill': activeKey === 'model' }">
+        <div v-if="sectionKeyword.trim() && !sectionGroups.length" class="settings-search-empty-content" role="status">
+          <p>{{ t('omp.settingsSearchEmpty') }}</p>
+          <MyButton size="small" variant="secondary" @click="sectionKeyword = ''">{{ t('omp.settingsSearchClear') }}</MyButton>
+        </div>
+        <div v-else class="settings-content-body" :class="{ 'is-fill': activeKey === 'model' }">
       <template v-if="activeKey === 'basic'">
         <section class="settings-block">
           <h2 class="block-title">{{ t('omp.settingsLanguageTitle') }}</h2>
@@ -1802,6 +1820,22 @@ function backToWorkbench() {
 .settings-search {
   width: min(320px, 40vw);
   margin-left: auto;
+}
+
+.settings-search-content {
+  width: min(280px, 50%);
+  margin: $space-2 0 0;
+}
+
+.settings-search-empty-content {
+  margin: $space-5 auto;
+  padding: $space-5;
+  max-width: 420px;
+  color: var(--text-tertiary);
+  font-size: $fs-sm;
+  text-align: center;
+
+  p { margin: 0 0 $space-3; }
 }
 
 .settings-search-empty {

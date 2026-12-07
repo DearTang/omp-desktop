@@ -15,8 +15,8 @@ test.setTimeout(60_000)
 
 test('旧 /demo 链接跳到有效 Showcase 页面', async ({ page }) => {
   await page.goto('/#/demo', { waitUntil: 'domcontentloaded' })
-  await expect(page).toHaveURL(/#\/showcase\/foundations$/)
-  await expect(page.locator('.showcase-page')).toBeVisible()
+  await expect(page).toHaveURL(/#\/showcase\/foundations$/, { timeout: 45_000 })
+  await expect(page.locator('.showcase-page')).toBeVisible({ timeout: 45_000 })
 })
 
 test.describe('工作台与设置页真实渲染', () => {

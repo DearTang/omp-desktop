@@ -9,6 +9,7 @@
  * 页面刷新后从 `location` 重新解析即可，不需要另存一份。
  */
 import { extractLinkKey, initialLinkFragment } from './link-fragment'
+import { decryptRemoteFrame, encryptRemoteFrame, generateContentSecret, remoteFrameCounter, wrapContentSecret } from './remote-crypto'
 
 /** 与 Rust 侧 `remote::protocol::RemoteTab` 同形。 */
 export interface RemoteTab {
@@ -56,6 +57,7 @@ export interface SidebarSnapshot {
 }
 
 export type PhoneOutbound =
+  | { t: 'secret_envelope'; secret: string }
   | {
       t: 'hello'
       role: 'phone'
@@ -92,7 +94,10 @@ export type PhoneInbound =
        * 落进另一个桶，双执行又回来了。存 sessionStorage（按 room 分键）。
        */
       phone_id?: string
+      /** 桌面内容密钥交换公钥；手机封装随机 AES 密钥后经 relay 转交。 */
+      public_key?: string
     }
+  | { t: 'secret_ready' }
   /** 房间设了二次确认：先要验证码，此刻还没拿到任何权限 */
   | { t: 'need_code'; attemptsLeft: number }
   /** 验证码错误，附带剩余次数 */
@@ -126,11 +131,10 @@ export type AuthState = 'none' | 'need' | 'failed' | 'locked'
 /**
  * 与 Rust 侧 `protocol::PROTOCOL_VERSION` 一致。
  *
- * v2 起桌面端握手分成「设备密钥 / 注册码」两条路，但**手机这一侧没有任何变化**——
- * 它一直是 room + key 两步，变的只是对面怎么证明自己是桌面端。所以这个数字
- * 跟桌面端一起升到 2，仅此而已。
+ * v3 起 data 帧改为 AEAD 密文：手机用桌面 RSA 公钥封装随机内容密钥，
+ * 收到 secret_ready 后才进入 ready。协议不匹配直接拒绝，不降级明文。
  */
-export const PROTOCOL_VERSION = 2
+export const PROTOCOL_VERSION = 3
 
 /** 连接状态。与桌面端 RemotePhase 同一套语义，只是手机侧没有「启动中」那一档。 */
 export type LinkState = 'connecting' | 'ready' | 'reconnecting' | 'closed' | 'error'
@@ -281,6 +285,17 @@ export class RemoteTransport {
   /** 已收到终态错误（锁定 / 房间已销毁 / 链接不匹配），不再重连 */
   private terminal = false
   private link: LinkInfo | null
+  /** 本次连接的内容密钥；只存内存，刷新后由新扫码/新握手重新建立。 */
+  private contentSecret = ''
+  /** 桌面公钥已收到、密钥封装已发送、等待 secret_ready。 */
+  private wrapState: 'none' | 'sent' | 'ready' = 'none'
+  /** 已接收的最大帧计数器；拒绝重放与乱序。 */
+  private lastFrameCounter = 0n
+  /** 加密/解密都是异步的，串行处理避免密文帧乱序。 */
+  private writeQueue: Promise<void> = Promise.resolve()
+  private readQueue: Promise<void> = Promise.resolve()
+  private initialTabs: RemoteTab[] = []
+  private readyNotified = false
   /** 本次握手实际带上的验证码（记住的或手输的）。hello_ok 后落盘。 */
   private pendingCode: string | null = null
   private readonly handlers: TransportHandlers
@@ -295,6 +310,13 @@ export class RemoteTransport {
   connect(): void {
     this.closedByUser = false
     this.terminal = false
+    this.wrapState = 'none'
+    this.lastFrameCounter = 0n
+    this.contentSecret = ''
+    this.writeQueue = Promise.resolve()
+    this.readQueue = Promise.resolve()
+    this.initialTabs = []
+    this.readyNotified = false
     this.open()
   }
 
@@ -357,6 +379,13 @@ export class RemoteTransport {
   private open(): void {
     const link = this.link
     if (!link) return
+    this.wrapState = 'none'
+    this.readyNotified = false
+    this.lastFrameCounter = 0n
+    this.contentSecret = ''
+    this.writeQueue = Promise.resolve()
+    this.readQueue = Promise.resolve()
+    this.initialTabs = []
     const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:'
     const url = `${scheme}//${location.host}/ws`
 
@@ -448,22 +477,65 @@ export class RemoteTransport {
         this.handlers.onBadCode(frame.attemptsLeft, frame.message)
         break
       case 'hello_ok': {
+        const socket = this.socket
+        if (frame.public_key && socket) {
+          void this.establishSecret(frame.public_key, socket)
+        } else {
+          this.handlers.onState('error', '桌面端未提供内容加密公钥，请更新桌面端后重新扫码')
+          this.terminal = true
+        }
         // 带对的码（记住的或刚手输的）在此刻才算验证通过，落盘供下次重连
         this.saveCode(this.pendingCode ?? '')
         // 身份落盘：下次重连回带同一个值，命令的幂等桶才接得上。
         // relay 不给（旧版本）时保留旧值——那是唯一还能对上的桶。
         this.savePhoneId(frame.phone_id ?? this.rememberedPhoneId())
         this.link = { ...this.link!, access: frame.access }
-        this.handlers.onState('ready', '')
-        this.handlers.onReady({ ...this.link!, access: frame.access }, frame.tabs ?? [])
+        this.initialTabs = frame.tabs ?? []
         this.startHeartbeat()
         break
       }
+      case 'secret_ready':
+        this.wrapState = 'ready'
+        if (!this.readyNotified) {
+          this.readyNotified = true
+          this.handlers.onState('ready', '')
+          this.handlers.onReady({ ...this.link!, access: this.link!.access }, this.initialTabs)
+        }
+        break
       case 'index':
+        if (this.wrapState !== 'ready') return
         this.handlers.onIndex(frame.tabs ?? [], frame.sidebar)
         break
       case 'data':
-        this.handlers.onData(frame.tab, frame.payload)
+        if (this.wrapState !== 'ready') return
+        // 服务端公告由 relay 直接广播，不经过桌面加密；它不是会话内容。
+        if (frame.tab === '__notice__') {
+          this.handlers.onData(frame.tab, frame.payload)
+          break
+        }
+        let counter: bigint
+        try {
+          counter = remoteFrameCounter(frame.payload)
+        } catch {
+          this.handlers.onState('error', '会话密文格式错误，请重新生成二维码')
+          return
+        }
+        if (counter <= this.lastFrameCounter) {
+          this.terminal = true
+          this.handlers.onState('error', '检测到重复或乱序会话帧，请重新连接')
+          return
+        }
+        this.lastFrameCounter = counter
+        const secret = this.contentSecret
+        const socket = this.socket
+        this.readQueue = this.readQueue.then(async () => {
+          const plain = await decryptRemoteFrame(frame.payload, secret)
+          if (socket !== this.socket || this.wrapState !== 'ready') return
+          this.handlers.onData(frame.tab, plain)
+        }).catch(() => {
+          this.terminal = true
+          this.handlers.onState('error', '会话密文校验失败，请重新生成二维码')
+        })
         break
       case 'room_moved':
         // 房间搬走了：换新房号、用原密钥重连。relay 已校验过密钥匹配
@@ -485,6 +557,21 @@ export class RemoteTransport {
         break
       default:
         break
+    }
+  }
+
+  private async establishSecret(publicKey: string, socket: WebSocket): Promise<void> {
+    this.wrapState = 'sent'
+    this.contentSecret = generateContentSecret()
+    try {
+      const wrapped = await wrapContentSecret(this.contentSecret, publicKey)
+      if (socket !== this.socket) return
+      this.send({ t: 'secret_envelope', secret: wrapped })
+    } catch {
+      if (socket !== this.socket) return
+      this.handlers.onState('error', '内容密钥交换失败，请更新浏览器或桌面端后重试')
+      this.terminal = true
+      this.socket?.close()
     }
   }
 
@@ -553,9 +640,23 @@ export class RemoteTransport {
   }
 
   private send(frame: PhoneOutbound): void {
-    if (this.socket?.readyState === WebSocket.OPEN) {
-      this.socket.send(JSON.stringify(frame))
+    if (frame.t === 'data' && this.wrapState !== 'ready') return
+    if (frame.t !== 'data') {
+      if (this.socket?.readyState === WebSocket.OPEN) {
+        this.socket.send(JSON.stringify(frame))
+      }
+      return
     }
+    const socket = this.socket
+    const secret = this.contentSecret
+    this.writeQueue = this.writeQueue.then(async () => {
+      if (socket !== this.socket || socket?.readyState !== WebSocket.OPEN) return
+      const payload = await encryptRemoteFrame(frame.payload, secret)
+      if (socket !== this.socket || socket.readyState !== WebSocket.OPEN) return
+      socket.send(JSON.stringify({ t: 'data', tab: frame.tab, payload }))
+    }).catch(() => {
+      this.handlers.onState('error', '会话加密失败，请重新连接')
+    })
   }
 
   disconnect(): void {

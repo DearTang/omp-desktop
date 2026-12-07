@@ -9,8 +9,8 @@
  * - `deny`  —— 永不放行：任意文件读取、凭据整包进出、软件安装、
  *   不可逆仓库操作、桌面窗口操控、远程子系统自身（防递归代理）。
  *
- * 判定在桌面渲染层执行（`remote-host.ts`），Rust 转发的帧自带 `viewOnly`
- * 档位快照；远程端不发也不该知道这张表——它只需要把拒绝文案显示出来。
+ * 执行判定由 Rust `remote/cmd_policy.rs` 强制执行，与这里的规则逐项对照测试。
+ * 本文件保留用于展示、诊断与前端单测；远程端不需要知道这张表。
  */
 
 /** 命令分级。 */
@@ -34,6 +34,7 @@ const DENY: Record<string, true> = {
   'install_omp': true,
   'download_app_update': true,
   'install_app_update': true,
+  'open_project_preview': true,
   'autostart_set': true,
   // 任意文件/剪贴板读取：base64 回传等于把桌面磁盘内容外泄的通道
   'read_image_file': true,
@@ -390,7 +391,7 @@ const READ_EXPLICIT: Record<string, true> = {
   'fetch_releases_page': true,
 }
 
-/** 单命令分级。纯函数，供 remote-host 与测试共用。 */
+/** 单命令分级。纯函数，供展示与 Rust 一致性测试对照。 */
 export function classifyRemoteCmd(cmd: string): RemoteCmdLevel {
   if (DENY[cmd] === true) return 'deny'
   if (READ_PREFIX_WRITE[cmd] === true) return 'write'
@@ -418,13 +419,17 @@ export function remoteCmdAllowed(cmd: string, viewOnly: boolean): RemoteCmdVerdi
 }
 
 /**
- * 远程端可订阅的事件通道白名单（remote-host 的 event_subscribe 校验）。
+ * 远程端可订阅的事件通道白名单（Rust 的 event_subscribe 强制过滤）。
  *
  * `omp-frame` 特意排除：Rust 已经把会话帧走 data 通道逐帧转发，远程端
  * 的事件源直接从 data 流适配（见 mobile/cmd-bridge.ts），经事件再推一遍
- * 等于同一帧传两次。其余通道（日志/退出/远程状态/PTY 流）低频，走事件转发。
+ * 等于同一帧传两次。日志 / 退出 / PTY 流低频，走事件转发。
+ *
+ * `remote://` 下只放行长命令回执（`remote://cmd:<reqId>`）。其余都是桌面内部
+ * 事件，其中 `remote://status` 的载荷带着注册码、设备密钥与同步口令——
+ * `remote_snapshot` 命令已 deny，事件订阅不能成为它的旁路。
  */
-const EVENT_CHANNELS: readonly RegExp[] = [/^omp-(log|exit)$/, /^remote:\/\//, /^pty-(output|exit)$/]
+const EVENT_CHANNELS: readonly RegExp[] = [/^omp-(log|exit)$/, /^remote:\/\/cmd:/, /^pty-(output|exit)$/]
 
 /**
  * 只给 control 档的通道：PTY 输出是人手敲进终端的一切（命令、粘贴的密钥、

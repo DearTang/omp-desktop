@@ -8,21 +8,28 @@ import {
   SIDE_WINDOW_SPLIT_MIN,
   type useOmpSettingsStore,
 } from '@/stores/modules/omp-settings'
-import type { SessionUiState } from './session-ui-state'
+import type { SessionUiState, SideTab } from './session-ui-state'
+import { openSidePanel } from './session-ui-state'
 import type { OpenTask } from './workbench-types'
 import { AGENT_STATE_LABEL_KEYS, currentTurnTools, summarizeTools } from './task-hud'
+
+/** 欢迎态能渲染的面板：都不需要会话进程（预览可手输本机 URL 打开） */
+const WELCOME_SIDE_PANELS: Partial<Record<SideTab, true>> = { files: true, git: true, preview: true }
+/** 远程欢迎态没有本机预览：只允许项目文件与 Git。 */
+const REMOTE_WELCOME_SIDE_PANELS: Partial<Record<SideTab, true>> = { files: true, git: true }
 
 interface PanelOptions {
   activeSession: Ref<OmpSession | null>
   activeTask: Ref<OpenTask | null>
   sessionUi: Ref<SessionUiState>
   settings: ReturnType<typeof useOmpSettingsStore>
+  welcomeRemote: Ref<boolean>
   t: ReturnType<typeof import('@/composables/useLocale').useLocale>['t']
 }
 
 /** 任务 HUD、完成通知与主副窗口拖拽：只依赖会话显示状态，不拥有会话生命周期。 */
 export function useWorkbenchPanels(options: PanelOptions) {
-  const { activeSession, activeTask, sessionUi, settings, t } = options
+  const { activeSession, activeTask, sessionUi, settings, welcomeRemote, t } = options
 
   const allTools = computed(() => (activeSession.value ? activeSession.value.state.messages.flatMap((message) => message.tools) : []))
   const hudTools = computed(() => currentTurnTools(activeSession.value?.state.messages ?? []))
@@ -45,12 +52,12 @@ export function useWorkbenchPanels(options: PanelOptions) {
   function openAgentTab(id: string): void {
     sessionUi.value.focusedAgentId = id
     sessionUi.value.focusedRunId = ''
-    sessionUi.value.sideTab = 'agents'
+    openSidePanel(sessionUi.value, 'agents')
   }
   function openRunTab(id: string): void {
     sessionUi.value.focusedRunId = id
     sessionUi.value.focusedAgentId = ''
-    sessionUi.value.sideTab = 'terminal'
+    openSidePanel(sessionUi.value, 'terminal')
   }
 
   async function stopAgentRun(id: string): Promise<void> {
@@ -156,15 +163,22 @@ export function useWorkbenchPanels(options: PanelOptions) {
 
   const sessionMainRef = ref<HTMLElement>()
   const sideResizing = ref(false)
-  const sideGridStyle = computed(() => ({ gridTemplateColumns: gridColumns(!!sessionUi.value.sideTab) }))
+  const sideGridStyle = computed(() => ({ gridTemplateColumns: gridColumns(sessionUi.value.sideTabs.length > 0) }))
+  /**
+   * 欢迎态（无会话）只可能打开项目级面板：子智能体与终端属于会话进程。
+   * 预览还要求本机上下文，远端欢迎态不能保留一个没有正文的面板。
+   * 激活为空时退回列表里第一个可用面板。
+   */
   const welcomeSideTab = computed(() => {
+    const allowed = welcomeRemote.value ? REMOTE_WELCOME_SIDE_PANELS : WELCOME_SIDE_PANELS
     const tab = sessionUi.value.sideTab
-    return tab === 'files' || tab === 'git' ? tab : ''
+    if (allowed[tab]) return tab
+    const fallback = sessionUi.value.sideTabs.find((candidate) => allowed[candidate]) ?? ''
+    return allowed[fallback] ? fallback : ''
   })
   const welcomeGridStyle = computed(() => ({ gridTemplateColumns: gridColumns(!!welcomeSideTab.value) }))
-  const sideWindowOpen = computed(() =>
-    activeTask.value && activeSession.value ? !!sessionUi.value.sideTab : !!welcomeSideTab.value,
-  )
+  // 副窗口是否显示只看「有没有已打开的面板」，与当前选中哪个无关
+  const sideWindowOpen = computed(() => sessionUi.value.sideTabs.length > 0)
 
   function gridColumns(open: boolean): string {
     return open

@@ -33,6 +33,7 @@ import { acknowledgeTaskFailure, allSessions, bindTaskSession, dropTaskBinding, 
 import { formatDateTime, formatNumber } from '@/utils/format'
 import { composerStateKey, discardComposerState } from './composer-extras'
 import { discardSessionUi } from './session-ui-state'
+import { discardTranscriptCollapse } from '@/services/omp/transcript-collapse'
 import { claimPendingJump } from './pending-jump'
 import { discardTempPrompts } from './temp-prompts'
 import { useOmpQueueStore } from '@/stores/modules/omp-queue'
@@ -49,6 +50,25 @@ import type { AbnormalSessionItem } from './AbnormalSessionsDialog.vue'
 import type { CreateSessionOptions, CreatedSession, OpenTask } from './workbench-types'
 
 export type WorkbenchSessions = ReturnType<typeof buildWorkbenchSessions>
+
+/** 重开/自动恢复共用的会话启动参数：任何一处漏字段都会让用户设置静默丢失。 */
+export function restartOptionsForTask(
+  task: OpenTask,
+  sessionId: string,
+  restoreInterrupted?: boolean,
+): CreateSessionOptions {
+  return {
+    taskId: sessionId,
+    title: task.title,
+    resumeId: sessionId,
+    workspace: task.workspace,
+    maxCost: task.maxCost,
+    remoteHostId: task.remoteHostId,
+    backend: task.backend,
+    remoteWorkspace: task.remoteWorkspace,
+    ...(restoreInterrupted === undefined ? {} : { restoreInterrupted }),
+  }
+}
 
 export interface SessionOptions {
   route: ReturnType<typeof useRoute>
@@ -74,6 +94,8 @@ function buildWorkbenchSessions(options: SessionOptions) {
   const memoryLabel = computed(() => t('omp.sessionMemoryInjectLabel'))
   const guardLabel = computed(() => t('omp.sessionGuardInjectLabel'))
   const mcpDefaultSet = useMcpDefaultSet()
+  /** 当前存活标签的费用上限；仅内存保存，关闭/重开应用后不继承。 */
+  const taskMaxCosts = new Map<string, number | undefined>()
   const mcpLiveReload = ref(false)
   const previewMode = !canInvokeCommands()
   const clearContextSupported = computed(() => previewMode || compareVersions(health.current.value, OMP_CLEAR_CONTEXT_MIN_VERSION) >= 0)
@@ -610,6 +632,7 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
   // 会话内切模式时 ComposerBar 会改写该会话的 overlay 文件即时同步（见 switchApprovalTier）。
   const spawnApprovalMode = CHAT_MODE_APPROVAL_TIER[normalizeChatMode(session.chatMode ?? settings.chatMode)]
 
+  taskMaxCosts.set(tabId, options.maxCost)
   const openTask: OpenTask = {
     taskId: options.taskId,
     tabId,
@@ -626,6 +649,7 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
     // 恢复的会话若标题槽为空（调用方只能给占位名），等用户在本会话发第一条
     // 消息时补命名；omp 自己有名字的会话不置位，避免覆盖既有标题
     pendingUnnamedTitle: !!options.resumeId && !options.title.trim(),
+    maxCost: options.maxCost ?? taskMaxCosts.get(tabId),
   }
   openTasks.value.push(openTask)
   if (options.remoteHostId) {
@@ -721,6 +745,7 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
       // 远端模型目录与选择器都属于服务器，不能把本机默认模型带过去。
       model: options.remoteHostId ? undefined : spawnModel.model,
       thinking: options.remoteHostId ? undefined : spawnModel.thinking,
+      maxCost: options.maxCost ?? taskMaxCosts.get(tabId),
       excludedTools: options.remoteHostId ? undefined : settings.disabledTools,
       // 项目的附加工作区目录 → omp --add-dir（多根）。只对**新**会话下发：
       // resume 的历史会话根集由 omp 会话文件自己还原，重复下发会让同名目录
@@ -997,6 +1022,7 @@ async function restartTaskSession(
   stopTasksRefreshTimers()
   // 重开不是关闭：只清理重启后不再适用的 UI/覆盖状态，保留 PTY、草稿与待发送队列。
   discardSessionUi(task.tabId)
+  discardTranscriptCollapse(task.tabId)
   discardTempPrompts(task.tabId)
   onTaskClosed(task)
   const unlisted = sessionUnlistedMcpServers(task.taskId)
@@ -1010,13 +1036,7 @@ async function restartTaskSession(
   openTasks.value = openTasks.value.filter((item) => item.tabId !== task.tabId)
   try {
     await createSession({
-      taskId: sessionId,
-      title: task.title,
-      resumeId: sessionId,
-      workspace: task.workspace,
-      remoteHostId: task.remoteHostId,
-      backend: task.backend,
-      remoteWorkspace: task.remoteWorkspace,
+      ...restartOptionsForTask(task, sessionId),
       ...(session instanceof HermesSession || task.backend === 'hermes' ? { hermesMode: true } : {}),
     })
     if (!quiet) toast(params ? t(reasonKey, params) : t(reasonKey), { type: 'success' })
@@ -1046,13 +1066,9 @@ async function recoverStalledSession(session: OmpSession, request: RecoveryReque
       onTaskRestarted(task.tabId)
       releaseTaskResources(task, { preserveQueue: true })
       openTasks.value = openTasks.value.filter((item) => item.tabId !== task.tabId)
-      const created = await createSession({
-        taskId: sessionId,
-        title: task.title,
-        resumeId: sessionId,
-        workspace: task.workspace,
-        restoreInterrupted: !request.hadResponse,
-      })
+      const created = await createSession(
+        restartOptionsForTask(task, sessionId, !request.hadResponse),
+      )
       await created.ready
       if (request.hadResponse) {
         if (!created.session.isDisposed && !created.session.state.status.exited && !(await awaitTurnStart(created.session, () => !created.session.isDisposed))) {
@@ -1084,6 +1100,29 @@ async function recoverStalledSession(session: OmpSession, request: RecoveryReque
 }
 
 const restartSessionForMemories = (): Promise<void> => restartSession('omp.sessionMemoryRestartDone')
+
+/** 输入区设置费用上限：仅本会话生效；运行中必须先停止，不能覆盖正在进行的回合。 */
+async function applySessionMaxCost(value: number | undefined): Promise<boolean> {
+  const task = activeTask.value
+  if (!task || task.remoteHostId || task.backend === 'hermes') return false
+  if (value !== undefined && (!Number.isFinite(value) || value <= 0)) {
+    toast(t('omp.maxCostInvalid'), { type: 'warning' })
+    return false
+  }
+  const session = getTaskSession(task.taskId)
+  if (session && isSessionBusy(session)) {
+    toast(t('omp.sessionMemoryRestartBusy'), { type: 'warning' })
+    return false
+  }
+  if (!session || session.isDisposed || session.state.status.exited) {
+    toast(t('omp.maxCostSessionUnavailable'), { type: 'warning' })
+    return false
+  }
+  task.maxCost = value
+  const result = await restartTaskSession(task, 'omp.maxCostApplied')
+  if (result !== 'restarted') task.maxCost = session.maxCost
+  return result === 'restarted'
+}
 
 /** omp 侧 settings 文件轮询 500ms + debounce 200ms：留到 900ms 再发 `/mcp reload` */
 const MCP_OVERLAY_SETTLE_MS = 900
@@ -1397,6 +1436,7 @@ function closeActiveTask(): void {
 }
 
 function releaseTaskResources(task: OpenTask, options: { preserveQueue?: boolean } = {}): void {
+  taskMaxCosts.delete(task.tabId)
   // 该会话名下开的终端整批回收：终端跟会话绑定，会话关了终端不该继续跑
   // （关 tab 走 TerminalView 卸载 → stopPty，Rust 侧 Job 连根终止，dev server
   // 之类的后代一并带走）。终端里想保长任务的用户会在关闭前看到面板还在，自行取舍。
@@ -1408,6 +1448,7 @@ function releaseTaskResources(task: OpenTask, options: { preserveQueue?: boolean
   // 这里兜住关闭后台会话的情况，防快照泄漏与恢复时串稿）。快照键是 tabId。
   discardComposerState(composerStateKey(task.tabId))
   discardSessionUi(task.tabId)
+  discardTranscriptCollapse(task.tabId)
   // 临时提示词同批回收：会话已关，「仅本次有效」的条目不该留在 sessionStorage 里
   discardTempPrompts(task.tabId)
   // 待发送队列的存档桶一并丢弃：会话已关，留着就是永不回收的孤儿条目
@@ -1603,6 +1644,7 @@ watch(
     restartSession,
     restartTaskSession,
     restartSessionForMemories,
+    applySessionMaxCost,
     canLiveReloadMcp,
     onToggleSessionMcp,
     ensureMcpPendingTimer,

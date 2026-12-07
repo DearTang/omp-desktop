@@ -16,6 +16,11 @@ describe('设置分区搜索', () => {
     expect(matchesSettingsSearch(section, ' 主题 ')).toBe(true)
   })
 
+  it('保留搜索词但分区过滤为空，调用方可区分搜索无结果', () => {
+    const groups = [{ titleKey: 'general', items: [{ key: 'appearance', label: '外观' }] }]
+    expect(filterSettingsGroups(groups, '不存在')).toEqual([])
+  })
+
   it('过滤分区时移除空分组，搜索记忆只命中 OMP 配置', () => {
     const groups = [
       { titleKey: 'general', items: [{ key: 'appearance', label: '外观' }] },

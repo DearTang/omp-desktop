@@ -84,6 +84,8 @@ export interface ProjectFilePreview {
   isBinary: boolean
   /** 原文是合法 UTF-8：非 UTF-8 文本写回会损坏文件，编辑入口据此关闭 */
   utf8Valid: boolean
+  /** 读取时的内容 SHA-256；本机编辑保存时回传，挡住打开后的外部修改 */
+  revision?: string
 }
 
 
@@ -114,7 +116,7 @@ export async function readProjectFile(cwd: string, path: string): Promise<Projec
 }
 
 /**
- * 写回项目内文件（md 编辑保存）。
+ * 写回项目内文件（文本编辑保存）。expectedRevision 非空时，由 Rust 在写盘前比对。
  *
  * 与 readProjectFile 的沉默失败不同，失败必须带原因：用户刚敲完内容，
  * 「没保存上但不说为什么」比报错更糟。不可用的运行时也返回空原因，
@@ -124,10 +126,11 @@ export async function writeProjectFile(
   cwd: string,
   path: string,
   content: string,
+  expectedRevision?: string,
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
   if (!canInvokeCommands() || !cwd || !path) return { ok: false, reason: '' }
   try {
-    await invokeCommand('write_project_file', { cwd, path, content })
+    await invokeCommand('write_project_file', { cwd, path, content, expectedRevision })
     return { ok: true }
   } catch (cause) {
     return { ok: false, reason: cause instanceof Error ? cause.message : String(cause) }

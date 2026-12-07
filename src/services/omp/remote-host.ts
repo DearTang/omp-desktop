@@ -1,19 +1,16 @@
 /**
  * 桌面端的远程命令代理执行器（只在主窗口运行，main.ts 挂载）。
  *
- * 与 `src/mobile/cmd-bridge.ts` 对称。Rust 把手机端的 `__cmd__` 帧整帧
- * emit 到 `remote://cmd-request`（附 `viewOnly` 档位快照），这里负责：
+ * 与 `src/mobile/cmd-bridge.ts` 对称。Rust 强制校验手机端的 `__cmd__` 帧后，
+ * 才 emit 到 `remote://cmd-request`（附 `viewOnly` 与 `remoteAuthorized`），这里负责：
  *
- * 1. `cmd_request` —— 白名单校验（`remote-cmd-policy.ts` 三档）后本地
- *    `invokeCommand` 执行，结果经 `remote_cmd_send` 打回手机。执行放渲染层
- *    而不是 Rust，与 session_open 系列同款：200+ 个命令一个都不用在
- *    Rust 侧写路由，且天然复用 webview 的既有权限面。
- * 2. `event_subscribe` —— 对手机端订阅的通道 `listenChannel`，收到事件
- *    推下去。`omp-frame` 不在白名单里：会话帧 Rust 已走 data 通道逐帧
- *    转发，事件再推一遍等于同一帧传两次。
+ * 1. `cmd_request` —— 仅执行 Rust 已授权的帧，结果经 `remote_cmd_send` 打回手机。
+ *    执行放渲染层而不是 Rust：200+ 个命令一个都不用在 Rust 侧写路由，
+ *    且天然复用 webview 的既有权限面。
+ * 2. `event_subscribe` —— 订阅 Rust 已过滤的通道，收到事件推下去。
+ *    `omp-frame` 不在白名单里：会话帧 Rust 已走 data 通道逐帧转发。
  */
 import { invokeCommand, listenChannel } from '@/api/omp/bridge'
-import { remoteCmdAllowed, remoteEventChannelAllowed } from './remote-cmd-policy'
 import { mirrorRemoteSession } from './remote-mirror'
 import { logInfo, logWarn } from '@/services/logger'
 
@@ -26,8 +23,14 @@ interface CmdRequestFrame {
   cmd?: string
   args?: Record<string, unknown>
   channels?: string[]
-  /** Rust 转发时附的房间档位快照。 */
+  /** Rust 覆盖后的房间档位快照。 */
   viewOnly?: boolean
+  /** Rust 覆盖后的真实房间档位，与 viewOnly 同值。 */
+  remoteViewOnly?: boolean
+  /** 仅 Rust 授权的命令帧才会带 true。 */
+  remoteAuthorized?: boolean
+  /** Rust 的命令定档，渲染层只用于幂等与审计。 */
+  remoteLevel?: 'read' | 'write'
   /** Rust 转发时附的手机身份（relay 在 hello_ok 里分配，同值复用）。 */
   phoneId?: string
   /** 手机端的幂等键：同一次操作的重发之间稳定。 */
@@ -207,8 +210,9 @@ async function pushToPhone(payload: Record<string, unknown>): Promise<void> {
   }
 }
 
-function syncEventSubscriptions(channels: string[], viewOnly: boolean): void {
-  const wanted = channels.filter((channel) => remoteEventChannelAllowed(channel, viewOnly))
+function syncEventSubscriptions(channels: string[]): void {
+  // Rust 已在入站边界过滤；这里不再重复判定，避免两套策略再漂移。
+  const wanted = [...new Set(channels.filter((channel) => typeof channel === 'string'))]
   for (const channel of wanted) {
     if (subscriptions.has(channel)) continue
     let unbind = () => {}
@@ -239,18 +243,19 @@ async function handleCmdRequest(frame: CmdRequestFrame): Promise<void> {
     return
   }
   if (frame.t === 'event_subscribe') {
-    syncEventSubscriptions(frame.channels ?? [], frame.viewOnly === true)
+    syncEventSubscriptions(frame.channels ?? [])
+    return
+  }
+  // 执行授权只认 Rust 覆盖后的标记；手机伪造或旧实现漏标记都不执行。
+  if (frame.remoteAuthorized !== true) {
+    logWarn('remote', '拒绝未由 Rust 授权的远程命令', { reqId: frame.reqId, cmd: frame.cmd })
     return
   }
   const reqId = frame.reqId ?? ''
   const cmd = frame.cmd ?? ''
   if (!reqId || !cmd) return
 
-  const verdict = remoteCmdAllowed(cmd, frame.viewOnly === true)
-  if (!verdict.ok) {
-    void pushToPhone({ t: 'cmd_response', reqId, ok: false, error: verdict.reason })
-    return
-  }
+  const verdict = { ok: true as const, level: frame.remoteLevel ?? 'write' as const }
   // 幂等：同一次操作已执行过就直接回放，不再跑第二次。
   // read 档默认不建键——纯查询重放会读到旧值。但**长命令是例外**：
   // 它跑几十秒且不可逆地消耗额度，重复发起就是重复付费，宁可回放缓存。

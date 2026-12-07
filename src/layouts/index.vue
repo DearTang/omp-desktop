@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch, type Ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { MyIcon, MyTooltip } from '@/components/MyUI'
 import { useLocale } from '@/composables/useLocale'
@@ -26,6 +26,10 @@ const settings = useOmpSettingsStore()
 const paletteOpen = shallowRef(false)
 const narrowViewport = shallowRef(false)
 const drawerOpen = shallowRef(false)
+const sidebarRef = ref<HTMLElement>()
+const sidebarToggleRef = ref<HTMLElement>()
+/** 抽屉打开时焦点所在的元素；关闭后把焦点还给它。 */
+let drawerTrigger: HTMLElement | null = null
 const sidebarResizing = shallowRef(false)
 /** 拖拽期间的临时宽度：拖完才提交，避免每个 mousemove 都同步写 localStorage */
 const draftSidebarWidth = shallowRef<number | null>(null)
@@ -40,6 +44,9 @@ const immersive = computed(() => route.path.startsWith('/settings'))
 const sidebarVisible = computed(
   () => !immersive.value && !sidebarCollapsed.value && (!narrowViewport.value || drawerOpen.value),
 )
+
+/** 窄视口下抽屉正打开：此时侧栏按模态对话框对待（焦点陷阱、Esc、主区不可交互）。 */
+const drawerModal = computed(() => narrowViewport.value && drawerOpen.value)
 
 /**
  * 哪些路由自带顶排（侧栏工具行 / 项目栏 / 设置顶栏）。
@@ -97,6 +104,74 @@ function openSidebar(): void {
 function closeSidebarDrawer(): void {
   drawerOpen.value = false
 }
+
+/**
+ * 抽屉打开期间的键盘行为：Esc 关闭；Tab 留在抽屉里（焦点陷阱）。
+ *
+ * 监听挂在壳层根节点上而不是 window：弹窗传送在 body 之下，它的 Esc 不会冒泡
+ * 到这里，也就不会被抽屉抢走。
+ */
+function onDrawerKeydown(event: KeyboardEvent): void {
+  if (!drawerModal.value) return
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    closeSidebarDrawer()
+    return
+  }
+  if (event.key !== 'Tab' || !sidebarRef.value) return
+  const sidebar = sidebarRef.value
+  const focusable = [
+    ...sidebar.querySelectorAll<HTMLElement>('a, button, [tabindex]:not([tabindex="-1"])'),
+  ].filter((element) => !element.hasAttribute('disabled') && element.getClientRects().length > 0)
+  const first = focusable[0]
+  const last = focusable.at(-1)
+  // 焦点落在抽屉外（比如点过遮罩）：拉回第一个可聚焦项
+  if (!sidebar.contains(document.activeElement)) {
+    event.preventDefault()
+    ;(first ?? sidebar).focus()
+    return
+  }
+  if (event.shiftKey && (document.activeElement === first || document.activeElement === sidebar)) {
+    event.preventDefault()
+    ;(last ?? sidebar).focus()
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault()
+    ;(first ?? sidebar).focus()
+  }
+}
+
+/**
+ * 元素挂载后把焦点还给它：`target` 是模板 ref，现在就有值就立刻聚焦，否则等它出现。
+ * 不能用 rAF 等帧——窗口在后台时帧回调不触发，焦点会一直回不去。
+ */
+function focusWhenMounted(target: Ref<HTMLElement | undefined>, preferred: HTMLElement | null): void {
+  const focus = (element: HTMLElement | undefined) => (preferred?.isConnected ? preferred : element)?.focus()
+  if (target.value) {
+    focus(target.value)
+    return
+  }
+  const stop = watch(target, (element) => {
+    if (!element) return
+    stop()
+    focus(element)
+  })
+}
+
+watch([narrowViewport, drawerOpen], async ([, open], [, previousOpen]) => {
+  if (open) {
+    // 页面主体不算触发元素：点击没让按钮成为活动元素时（触屏、窗口未聚焦），
+    // 记下 body 会在关闭后把焦点「还」给 body，等于没还。
+    const active = document.activeElement
+    drawerTrigger = active instanceof HTMLElement && active !== document.body ? active : null
+    await nextTick()
+    sidebarRef.value?.focus()
+  } else if (previousOpen) {
+    // 触发按钮是 v-if 渲染的：抽屉关掉后它才回到 DOM。偶发地它比 nextTick 晚挂载
+    // （实测冷启动时发生过一次），所以等它的 ref 出现再聚焦，而不是只等一拍。
+    focusWhenMounted(sidebarToggleRef, drawerTrigger)
+    drawerTrigger = null
+  }
+})
 
 function startSidebarResize(event: MouseEvent): void {
   if (narrowViewport.value || sidebarCollapsed.value || immersive.value) return
@@ -167,14 +242,20 @@ onBeforeUnmount(() => {
   <div
     class="workbench-shell"
     :class="{ 'sidebar-collapsed': sidebarCollapsed, 'narrow-viewport': narrowViewport, immersive }"
+    @keydown="onDrawerKeydown"
   >
     <aside
       id="workbench-sidebar"
+      ref="sidebarRef"
       v-show="sidebarVisible"
       class="workbench-sidebar"
       :class="{ 'sidebar-overlay': narrowViewport }"
       :style="{ width: sidebarWidthPx }"
       :inert="!sidebarVisible"
+      :role="drawerModal ? 'dialog' : undefined"
+      :aria-modal="drawerModal ? 'true' : undefined"
+      :aria-label="drawerModal ? t('nav.openMenu') : undefined"
+      :tabindex="drawerModal ? -1 : undefined"
     >
       <WorkbenchSidebar />
     </aside>
@@ -193,6 +274,7 @@ onBeforeUnmount(() => {
       placement="right"
     >
       <button
+        ref="sidebarToggleRef"
         type="button"
         class="sidebar-toggle"
         aria-controls="workbench-sidebar"
@@ -221,7 +303,7 @@ onBeforeUnmount(() => {
       @keydown="onSidebarResizeKeydown"
     />
 
-    <main class="workbench-main" :class="{ 'has-chrome-bar': !routeOwnsTopRow }">
+    <main class="workbench-main" :class="{ 'has-chrome-bar': !routeOwnsTopRow }" :inert="drawerModal">
       <AppMain />
     </main>
 

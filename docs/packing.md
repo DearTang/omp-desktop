@@ -118,13 +118,63 @@ Gitee 发布。每步开始时先报幕（保持透明）。脚本的每一步�
      Linux 取 `*.deb`）。只发了一端时，另一端会看到「有更新 vX.Y.Z」却找不到
      可安装的包（提示「该版本没有提供安装包」）。补传另一端的产物即可修好：
      `node scripts/publish-gitee-release.mjs <版本> <notes文件> <产物路径>`
-     （release 已存在时脚本会复用它并追加附件，不会重建 tag）。
+     （release 已存在时脚本会复用它并追加附件，不会重建 tag）。补传时脚本会
+     取回并验签既有 `SHA256SUMS`，把另一平台的条目合并后重新签名并替换清单；
+     因此发布 token 需要能删除同名附件。
 7. **清空暂存区** — `RELEASE_NOTES_STAGING.md`：清空「待发布条目」（保留标题与
    baseline 结构），`baseline:` 更新为刚发布的版本。commit + push
    （`chore: clear release staging after vX.Y.Z`）。
    上一次清空若 commit 成功但 push 失败，重跑 `clear` 会补推那笔提交（暂存区已空
    也照推），不会永久卡在本地。
 8. **文档同步** — README 没有更新日志节，不镜像 changelog；确认功能特性描述仍准确。
+
+## 发布签名与完整性
+
+### 更新包：`SHA256SUMS` + ed25519
+
+客户端更新链路（`src-tauri/src/app_update.rs`）在落盘后做两关校验：**清单签名有效**
+且**安装包哈希与清单一致**。信任锚是编进二进制的公钥 `src-tauri/update_pubkey.txt`；
+私钥只在发布机，不在仓库、不进 CI 日志。
+
+1. 首次准备（只做一次）：
+
+   ```bash
+   node scripts/gen-update-key.mjs
+   # 把打印出的 base64 写进 src-tauri/update_pubkey.txt，然后提交
+   ```
+
+   私钥默认落 `~/.omp-update-key.pem`（0600）。换机器时拷这一份，不要重新生成——
+   老客户端只认已内置的那把公钥。
+
+2. 发版时发布脚本自动处理：上传完安装包与网页包后生成
+   `SHA256SUMS`（含所有已上传资产）与 `SHA256SUMS.sig`，再上传到同一个 release。
+   私钥来源优先级：`$OMP_UPDATE_SIGNING_KEY`（PEM 内容）→
+   `$OMP_UPDATE_SIGNING_KEY_FILE`（路径）→ `~/.omp-update-key.pem`。
+
+3. 没有私钥时脚本**不中断发布**，只打印警告：本次 release 缺清单，已装客户端会拒绝
+   自动更新（手动下载安装包不受影响）。出现这条警告说明发版不完整，应补齐后重发清单。
+
+4. 校验失败的行为是 fail-closed：删除已下载的临时文件、不返回安装器路径，界面显示
+   「更新包哈希与清单不符 / 签名无效」。debug 构建在清单抓取 404 时降级跳过（便于本地
+   对旧 release 调试），release 构建没有这个降级。
+
+5. 轮换公钥需要两步同时发：新版客户端内置新公钥 + 发布机换新私钥。只换私钥会让所有
+   旧客户端永久拒绝更新。
+
+### Windows 安装包：Authenticode
+
+仓库默认构建**不签名**（没有证书）。有证书时用附加配置合并：
+
+```bash
+pnpm tauri build --bundles nsis \
+  --config src-tauri/tauri.signing.conf.json
+```
+
+把 `src-tauri/tauri.signing.conf.json` 里的 `certificateThumbprint` 换成证书指纹
+（`certutil -store My` 或证书管理器里查看）。时间戳服务保证证书过期后签名仍有效。
+
+无证书时不要创建这个配置的变体：Tauri 会因找不到证书直接失败，而不是给出「未签名」
+的包。签名是发布机的一次性环境准备，不属于日常打包步骤。
 
 ## 日常积累
 

@@ -30,11 +30,14 @@
  * （它会内嵌源文件出错位置前后约十个字符的窗口，正好落在 access_token 上）。
  */
 import { execFileSync, spawnSync } from 'node:child_process'
+import { createHash, createPrivateKey, createPublicKey, sign as signEd25519 } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
-import { readFile, readdir, stat } from 'node:fs/promises'
+import { readFile, readdir, stat, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { parseManifest, verifyManifestSignature } from '../deploy/remote-relay/web-signature.mjs'
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url)
 const ROOT = resolve(dirname(SCRIPT_PATH), '..')
@@ -318,7 +321,7 @@ async function findReleaseByTag(token, tag) {
  * Gitee 的附件元数据不带摘要，所以这里不猜——同名即视为需要覆盖，
  * 让上传失败时由用户显式决定（AGENTS.md 也明确要求不要自动删改既有 release）。
  */
-async function findAttachment(token, releaseId, fileName) {
+async function listAttachments(token, releaseId) {
   try {
     const response = await fetchWithRetry(
       `${API}/releases/${releaseId}/attach_files`,
@@ -327,11 +330,29 @@ async function findAttachment(token, releaseId, fileName) {
     )
     if (!response.ok) return null
     const list = await response.json().catch(() => [])
-    if (!Array.isArray(list)) return null
-    return list.find((item) => item?.name === fileName) ?? null
+    return Array.isArray(list) ? list : null
   } catch (error) {
     console.error(`  [list-attach] 列出附件失败，继续尝试上传: ${error.message || error}`)
     return null
+  }
+}
+
+async function findAttachment(token, releaseId, fileName) {
+  const list = await listAttachments(token, releaseId)
+  return list?.find((item) => item?.name === fileName) ?? null
+}
+
+/** 删除同名附件。清单/签名的内容长度固定，不能靠「同名同体积」判断内容未变。 */
+async function deleteAttachment(token, releaseId, attachment) {
+  const response = await fetchWithRetry(
+    `${API}/releases/${releaseId}/attach_files/${attachment.id}`,
+    { method: 'DELETE', headers: { Authorization: `token ${token}` } },
+    'delete-attach',
+  )
+  // 404 表示另一并发发布已删掉它，后到的上传继续即可。
+  if (!response.ok && response.status !== 404) {
+    const body = await response.text().catch(() => '')
+    throw new Error(`删除旧附件 ${attachment.name} 失败：HTTP ${response.status} ${body}`)
   }
 }
 
@@ -346,7 +367,7 @@ function usage() {
  * （remote-web-<version>.tar.gz）。两者的上传语义完全一致（同名同体积即
  * 跳过、网络错误先查再判），复制一遍必然漂移。
  */
-export async function uploadAttachment(token, releaseId, filePath) {
+export async function uploadAttachment(token, releaseId, filePath, { replace = false } = {}) {
   const name = basename(filePath)
   const fileBuffer = await readFile(filePath)
   console.log(`=== 上传资产 ${name}（${fileBuffer.length} 字节）===`)
@@ -355,7 +376,14 @@ export async function uploadAttachment(token, releaseId, filePath) {
   // 一个 release 下挂多份同名安装包，所以「同名且体积一致」判定为上一次
   // 成功——体积不同说明是另一个构建，不能跳过（跳过了就把旧二进制留在
   // release 里还报告"完成"；Gitee 附件不支持覆盖，那种情况只能人工处理）。
-  const existing = await findAttachment(token, releaseId, name)
+  //
+  // replace 只给清单/签名：它们的文本长度固定，内容变了体积也可能一致，
+  // 必须显式删除旧附件再上传，不能复用「同名同体积」判定。
+  let existing = await findAttachment(token, releaseId, name)
+  if (existing && replace) {
+    await deleteAttachment(token, releaseId, existing)
+    existing = null
+  }
   if (existing && Number(existing.size) === fileBuffer.length) {
     console.log(`附件 ${name} 已存在且体积一致（${existing.size} 字节），跳过上传`)
     return
@@ -397,6 +425,142 @@ export async function uploadAttachment(token, releaseId, filePath) {
       await sleep(waitMs)
     }
   }
+}
+
+/**
+ * 计算发布产物的 sha256sum 清单（与 `sha256sum` 同格式：`<64 位十六进制>  <文件名>`）。
+ *
+ * 客户端（`src-tauri/src/update_sign.rs`）按「清单签名通过 + 文件名对应哈希一致」
+ * 两关校验安装包；清单里少一个文件，对应平台就无法自动更新。
+ */
+export function buildChecksumEntries(files) {
+  return files.map((file) => [
+    createHash('sha256').update(readFileSync(file)).digest('hex'),
+    basename(file),
+  ])
+}
+
+function formatChecksumEntries(entries) {
+  return entries.map(([hash, name]) => `${hash}  ${name}`).join('\n') + '\n'
+}
+
+export function buildChecksums(files) {
+  return formatChecksumEntries(buildChecksumEntries(files))
+}
+
+/**
+ * 合并同一 release 的历史清单。
+ *
+ * 同一版本的两端产物可能分两次补传；第二次只带本平台文件时，不能把另一平台
+ * 的条目从清单里删掉，否则先发的那一端再也匹配不到摘要。旧清单必须先验签，
+ * 否则会把被篡改的条目重新签成官方内容。
+ */
+export function mergeChecksumEntries(existingManifest, files, existingNames = null) {
+  const current = buildChecksumEntries(files)
+  if (!existingManifest) return current
+  const names = new Set(current.map(([, name]) => name))
+  const previous = parseManifest(existingManifest)
+    .filter(([, name]) => !names.has(name) && (!existingNames || existingNames.has(name)))
+  return [...current, ...previous].sort((left, right) => left[1].localeCompare(right[1]))
+}
+
+/** 从私钥导出与客户端内置格式相同的 32 字节 ed25519 公钥。 */
+export function signingPublicKeyB64(privateKeyPem) {
+  const der = createPublicKey(createPrivateKey(privateKeyPem)).export({ type: 'spki', format: 'der' })
+  return Buffer.from(der).subarray(-32).toString('base64')
+}
+
+/** 用 ed25519 私钥对清单原文签名，返回 base64（签名对象是清单字节，不是文件哈希）。 */
+export function signChecksums(manifestText, privateKeyPemOrKey) {
+  const key =
+    typeof privateKeyPemOrKey === 'string' ? createPrivateKey(privateKeyPemOrKey) : privateKeyPemOrKey
+  return signEd25519(null, Buffer.from(manifestText, 'utf8'), key).toString('base64')
+}
+
+/**
+ * 签名私钥来源：`$OMP_UPDATE_SIGNING_KEY`（PEM 内容）> `$OMP_UPDATE_SIGNING_KEY_FILE`
+ * > `~/.omp-update-key.pem`。都没有时返回 null——发布继续，但客户端会拒绝自动更新，
+ * 所以调用方要打印显眼警告。
+ *
+ * 私钥只存在于发布机，不进仓库、不进 CI 日志。
+ */
+export function resolveSigningKey() {
+  const inline = process.env.OMP_UPDATE_SIGNING_KEY?.trim()
+  if (inline) return inline
+  const filePath =
+    process.env.OMP_UPDATE_SIGNING_KEY_FILE?.trim() || join(homedir(), '.omp-update-key.pem')
+  if (!existsSync(filePath)) return null
+  return readFileSync(filePath, 'utf8')
+}
+
+/** 读取同一 release 上的历史清单/签名；取不到返回 null。 */
+async function fetchReleaseAssetText(token, releaseId, name) {
+  const attachment = await findAttachment(token, releaseId, name)
+  const url = attachment?.browser_download_url
+  if (!url) return null
+  try {
+    const host = new URL(url).hostname.toLowerCase()
+    const allowed = host === 'gitee.com' || host.endsWith('.gitee.com') || host.endsWith('.giteeusercontent.com')
+    if (!allowed) {
+      console.warn(`[publish] 拒绝从非 Gitee 主机读取 ${name}: ${host}`)
+      return null
+    }
+    // release 附件是公开下载地址，不要把发布 token 发给下载域名（重定向时尤其危险）。
+    const response = await fetchWithRetry(url, {}, 'fetch-release-asset')
+    if (!response.ok) return null
+    const text = await response.text()
+    return text.length <= 1024 * 1024 ? text : null
+  } catch (error) {
+    console.error(`  [fetch-release-asset] 读取 ${name} 失败: ${error.message || error}`)
+    return null
+  }
+}
+
+/** 生成并上传 `SHA256SUMS` 与 `SHA256SUMS.sig`；无私钥时跳过并告警。 */
+export async function publishChecksums(token, releaseId, files) {
+  const keyPem = resolveSigningKey()
+  if (!keyPem) {
+    console.warn(
+      '[publish] 未找到更新签名私钥（$OMP_UPDATE_SIGNING_KEY / $OMP_UPDATE_SIGNING_KEY_FILE / ~/.omp-update-key.pem）',
+    )
+    console.warn('[publish] 本次不生成 SHA256SUMS：已装客户端会拒绝自动更新（手动下载安装包不受影响）')
+    return false
+  }
+
+  const publicKeyB64 = signingPublicKeyB64(keyPem)
+  const pinnedPath = join(ROOT, 'src-tauri', 'update_pubkey.txt')
+  const pinnedKey = existsSync(pinnedPath) ? readFileSync(pinnedPath, 'utf8').trim() : ''
+  if (publicKeyB64 !== pinnedKey) {
+    throw new Error(
+      '更新签名私钥与 src-tauri/update_pubkey.txt 不匹配：签发后客户端会拒绝整个 release',
+    )
+  }
+
+  const existingManifest = await fetchReleaseAssetText(token, releaseId, 'SHA256SUMS')
+  const existingSignature = await fetchReleaseAssetText(token, releaseId, 'SHA256SUMS.sig')
+  let entries = buildChecksumEntries(files)
+  if (existingManifest && existingSignature) {
+    if (verifyManifestSignature(existingManifest, existingSignature, publicKeyB64)) {
+      const attachments = await listAttachments(token, releaseId)
+      entries = mergeChecksumEntries(
+        existingManifest,
+        files,
+        attachments ? new Set(attachments.map((item) => item.name)) : null,
+      )
+    } else {
+      console.warn('[publish] 既有 SHA256SUMS 签名无效，按本次文件重建清单')
+    }
+  }
+
+  const manifest = formatChecksumEntries(entries)
+  const dir = dirname(files[0])
+  const manifestPath = join(dir, 'SHA256SUMS')
+  const signaturePath = join(dir, 'SHA256SUMS.sig')
+  await writeFile(manifestPath, manifest, 'utf8')
+  await writeFile(signaturePath, `${signChecksums(manifest, keyPem)}\n`, 'utf8')
+  await uploadAttachment(token, releaseId, manifestPath, { replace: true })
+  await uploadAttachment(token, releaseId, signaturePath, { replace: true })
+  return true
 }
 
 /**
@@ -566,13 +730,18 @@ async function main(argv = process.argv.slice(2)) {
   console.log(`release id = ${releaseId}`)
 
   await uploadAttachment(token, releaseId, asset)
+  const publishedFiles = [asset]
 
   // 网页包（远程控制端产物）：relay 的版本管理从 release 拉它。
   if (webBundle) {
     await uploadAttachment(token, releaseId, webBundle)
+    publishedFiles.push(webBundle)
   } else {
     console.log('已显式指定 --desktop-only，跳过网页包上传（远程端版本不变）')
   }
+
+  // 清单与签名最后传：先传产物再传凭据，中途失败时不会出现「清单指向不存在的包」。
+  await publishChecksums(token, releaseId, publishedFiles)
 
   console.log(`=== 完成: https://gitee.com/${OWNER}/${REPO}/releases/tag/${tag} ===`)
 }

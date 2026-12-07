@@ -11,6 +11,8 @@
 import { describe, expect, it, afterEach, vi } from 'vitest'
 import { parseLink, PROTOCOL_VERSION, RemoteTransport, type RemoteTab, type LinkInfo, type LinkState } from '@/mobile/transport'
 import { stripLinkFragment } from '@/mobile/link-fragment'
+import { generateKeyPairSync, privateDecrypt } from 'node:crypto'
+import { decryptRemoteFrame, encryptRemoteFrame } from '@/mobile/remote-crypto'
 
 /** happy-dom 里没有真实的 location 变化能力，直接替换 */
 function withLocation(href: string): void {
@@ -33,6 +35,8 @@ function withLocation(href: string): void {
 const KEY1 = 'key1aaaaaaaaaaaaaaaaaa'
 const KEY_A = 'keyAaaaaaaaaaaaaaaaaaa'
 const KEY_SCAN = 'kSecretKey_9abcdefghij'
+const TEST_KEYS = generateKeyPairSync('rsa', { modulusLength: 2048 })
+const TEST_PUBLIC_KEY = TEST_KEYS.publicKey.export({ type: 'spki', format: 'pem' }).toString()
 
 describe('远程链接解析', () => {
   afterEach(() => {
@@ -338,7 +342,7 @@ describe('桌面端快照形状', () => {
         customCode: '',
       },
       phase: 'running',
-      link: { room: 'r1', key: 'k1', url: 'https://x/r/r1#k1' },
+      link: { room: 'r1', key: 'k1', publicKey: 'PUBLIC KEY', url: 'https://x/r/r1#k1' },
       viewOnly: false,
       code: '246813',
       phones: 0,
@@ -408,6 +412,7 @@ interface Harness {
   states: LinkState[]
   locked: string[]
   errors: string[]
+  ready: string[]
   socket: () => FakeSocket
   /** 请求帧要直接调 transport 的方法（不经 store），这里给出实例 */
   transport: RemoteTransport
@@ -417,6 +422,7 @@ function harness(): Harness {
   const states: LinkState[] = []
   const locked: string[] = []
   const errors: string[] = []
+  const ready: string[] = []
   const link: LinkInfo = { room: 'r1', key: 'k1', access: 'view' }
   const transport = new RemoteTransport(link, {
     onState: (state, detail) => {
@@ -426,7 +432,7 @@ function harness(): Harness {
     onNeedCode: () => {},
     onBadCode: () => {},
     onLocked: (message) => locked.push(message),
-    onReady: () => {},
+    onReady: (_info, tabs) => ready.push(JSON.stringify(tabs)),
     onIndex: () => {},
     onData: () => {},
     onClosed: () => {},
@@ -436,10 +442,83 @@ function harness(): Harness {
     states,
     locked,
     errors,
+    ready,
     socket: () => FakeSocket.made[FakeSocket.made.length - 1]!,
     transport,
   }
 }
+
+/** 手机与桌面的加密握手：hello_ok 带公钥，手机回封装密钥，secret_ready 后 ready。 */
+async function completeEncryptedHandshake(h: Harness): Promise<string> {
+  h.socket().emit({ t: 'hello_ok', room: 'r1', access: 'control', public_key: TEST_PUBLIC_KEY, tabs: [{ id: 't1', title: 'T', cwd: 'F:/x', status: 'idle' }] })
+  let secret = ''
+  await vi.waitFor(() => {
+    const envelope = h.socket().sent.map((raw) => JSON.parse(raw) as { t?: string; secret?: string }).find((frame) => frame.t === 'secret_envelope')
+    expect(envelope?.secret).toBeDefined()
+    const raw = privateDecrypt({ key: TEST_KEYS.privateKey, oaepHash: 'sha256' }, Buffer.from(envelope!.secret!, 'base64'))
+    secret = raw.toString('base64url')
+  })
+  h.socket().emit({ t: 'secret_ready' })
+  return secret
+}
+
+describe('远程会话加密', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+    FakeSocket.made = []
+    Reflect.deleteProperty(globalThis, 'WebSocket')
+  })
+
+  it('与 Rust 使用同一组 WebCrypto 固定密文向量', async () => {
+    const payload = 'AAAAAAAAACoBAgMEBQYHCAkKCwxGZqNbVxxWsKEw0yuI4xP7u-J-2JjYVUwmEqbi4Ju6rBDFTRovFofKwOBknzZROKQqS6JPwrrNt-oBez7LjtmosA81'
+    await expect(decryptRemoteFrame(payload, 'AAAAAAAAAAAAAAAAAAAAAA')).resolves.toBe('{"type":"message_update","data":{"delta":"你好"}}')
+  })
+
+  it('secret_ready 后才 ready，密文可解密且不含明文', async () => {
+    vi.useFakeTimers()
+    withFakeSocket()
+    withLocation('https://remote.example.com/r/r1#k1')
+    const h = harness()
+    const secret = await completeEncryptedHandshake(h)
+    expect(h.ready).toHaveLength(1)
+    expect(h.states).toContain('ready')
+
+    const plain = '{"type":"message_update","data":{"delta":"你好"}}'
+    h.transport.sendToTab('t1', plain)
+    await vi.waitFor(() => expect(h.socket().sent.length).toBeGreaterThan(1))
+    const sent = h.socket().sent.map((raw) => JSON.parse(raw) as { t: string; payload?: string })
+    const encrypted = sent.find((frame) => frame.t === 'data')!
+    expect(encrypted.payload).not.toContain('你好')
+    await expect(decryptRemoteFrame(encrypted.payload!, secret)).resolves.toBe(plain)
+  })
+
+  it('密文校验失败与重放都进入终态', async () => {
+    vi.useFakeTimers()
+    withFakeSocket()
+    withLocation('https://remote.example.com/r/r1#k1')
+    const h = harness()
+    await completeEncryptedHandshake(h)
+    const payload = await encryptRemoteFrame('{"type":"prompt"}', 'AAAAAAAAAAAAAAAAAAAAAA')
+    h.socket().emit({ t: 'data', tab: 't1', payload })
+    await vi.waitFor(() => expect(h.errors.join('')).toContain('密文校验失败'))
+    h.socket().onclose?.({ code: 4000 })
+    vi.advanceTimersByTime(60_000)
+    expect(FakeSocket.made).toHaveLength(1)
+    expect(h.states).not.toContain('reconnecting')
+  })
+
+  it('重复计数器帧被拒绝，不进入解密', async () => {
+    vi.useFakeTimers()
+    withFakeSocket()
+    withLocation('https://remote.example.com/r/r1#k1')
+    const h = harness()
+    await completeEncryptedHandshake(h)
+    const payload = await encryptRemoteFrame('{"type":"prompt"}', 'AAAAAAAAAAAAAAAAAAAAAA')
+    h.socket().emit({ t: 'data', tab: 't1', payload })
+    h.socket().emit({ t: 'data', tab: 't1', payload })
+    expect(h.errors.join('')).toContain('重复或乱序')
+  })
+})
 
 describe('终态错误后停止重连', () => {
   afterEach(() => {

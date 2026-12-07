@@ -98,21 +98,25 @@ function colorOf(index: number): string {
   return `var(${CHART_PALETTE_TOKENS[index % CHART_PALETTE_TOKENS.length]})`
 }
 
-/** 当前维度下各分项用量，环与比例条共用一份，避免两套主题各算一遍 */
-const chartValues = computed(() =>
+/** 当前维度的分项（标签 / 用量 / 占比）：比例条 tooltip、环与读屏文案共用一份 */
+const chartItems = computed(() =>
   dim.value === 'kinds'
-    ? kindItems.value.map((item) => item.value)
-    : modelItems.value.map((item) => item.value),
+    ? kindItems.value.map((item) => ({ label: item.label, value: item.value, percent: item.percent }))
+    : modelItems.value.map((item) => ({ label: item.name, value: item.value, percent: item.percent })),
 )
+
+const chartValues = computed(() => chartItems.value.map((item) => item.value))
 
 const chartTotal = computed(() => chartValues.value.reduce((sum, value) => sum + value, 0))
 
-/** 比例条（compact）：零值项不画；段宽按占比 flex-grow，2px 间隙由 CSS gap 出 */
+/** 比例条（compact）：零值项不画；段宽按占比 flex-grow，2px 间隙由 CSS gap 出。
+ *  百分比不再占明细行，悬停段上给出「分项 · 用量 · 占比」 */
 const barSegments = computed(() =>
-  chartValues.value
-    .map((value, index) => ({
+  chartItems.value
+    .map((item, index) => ({
       index,
-      share: chartTotal.value > 0 ? value / chartTotal.value : 0,
+      share: chartTotal.value > 0 ? item.value / chartTotal.value : 0,
+      title: `${item.label} ${formatTokenCount(item.value)} tokens · ${formatPercent(item.percent)}`,
     }))
     .filter((segment) => segment.share > 0),
 )
@@ -136,13 +140,11 @@ const ringSegments = computed(() => {
 })
 
 /** 环与比例条共用的读屏文案 */
-const chartLabel = computed(() => {
-  const items =
-    dim.value === 'kinds'
-      ? kindItems.value.map((item) => `${item.label} ${formatPercent(item.percent)}`)
-      : modelItems.value.map((item) => `${item.name} ${formatPercent(item.percent)}`)
-  return items.length ? items.join('，') : t('omp.todayUsageEmpty')
-})
+const chartLabel = computed(() =>
+  chartItems.value.length
+    ? chartItems.value.map((item) => `${item.label} ${formatPercent(item.percent)}`).join('，')
+    : t('omp.todayUsageEmpty'),
+)
 
 /** 只有真的能滚动时列表才是 tab 停靠点（与设置页 UsageDonut 图例同规则） */
 const listScrollable = computed(
@@ -253,15 +255,12 @@ watch(usageRefreshTick, () => void load())
           v-for="segment in barSegments"
           :key="segment.index"
           class="wb-usage-bar-seg"
+          :title="segment.title"
           :style="{ flexGrow: segment.share, background: colorOf(segment.index) }"
         />
       </div>
     </template>
-    <ul
-      class="wb-usage-list"
-      :class="{ 'is-two': dim === 'models' }"
-      :tabindex="listScrollable ? 0 : undefined"
-    >
+    <ul class="wb-usage-list" :tabindex="listScrollable ? 0 : undefined">
       <li v-if="isEmpty" class="wb-usage-empty">{{ t('omp.todayUsageEmpty') }}</li>
       <template v-else-if="dim === 'kinds'">
         <li
@@ -280,20 +279,13 @@ watch(usageRefreshTick, () => void load())
         <li
           v-for="(item, index) in modelItems"
           :key="item.key"
-          class="wb-usage-row is-two"
+          class="wb-usage-row is-model"
           :title="`${item.fullId} ${formatTokenCount(item.value)} tokens · ${formatPercent(item.percent)}`"
         >
           <span class="wb-usage-dot" :style="{ background: colorOf(index) }" />
-          <span class="wb-usage-main">
-            <span class="wb-usage-line">
-              <span class="wb-usage-name">{{ item.name }}</span>
-              <span class="wb-usage-pct">{{ formatPercent(item.percent) }}</span>
-            </span>
-            <span class="wb-usage-sub">
-              <span class="wb-usage-sub-value">{{ formatTokenCount(item.value) }}</span>
-              <span v-if="item.provider" class="wb-usage-sub-provider">· {{ item.provider }}</span>
-            </span>
-          </span>
+          <span class="wb-usage-name">{{ item.name }}</span>
+          <span v-if="item.provider" class="wb-usage-provider">{{ item.provider }}</span>
+          <span class="wb-usage-value">{{ formatTokenCount(item.value) }}</span>
         </li>
       </template>
     </ul>
@@ -317,7 +309,7 @@ watch(usageRefreshTick, () => void load())
   align-items: center;
   justify-content: space-between;
   gap: $space-2;
-  margin-bottom: 6px;
+  margin-bottom: 4px;
 }
 
 .wb-usage-label {
@@ -364,7 +356,7 @@ watch(usageRefreshTick, () => void load())
   display: flex;
   align-items: baseline;
   gap: $space-1;
-  margin-bottom: 6px;
+  margin-bottom: 4px;
   white-space: nowrap;
 }
 
@@ -394,26 +386,35 @@ watch(usageRefreshTick, () => void load())
   display: flex;
   gap: 2px;
   height: 6px;
-  margin-bottom: 6px;
+  margin-bottom: 4px;
   border-radius: $radius-full;
   background: var(--bg-elevated);
-  overflow: hidden;
+  /* 不裁剪：分段的热区要能探出这 6px 条外，否则占位太小悬停不到 */
+  overflow: visible;
 }
 
 .wb-usage-bar-seg {
+  position: relative;
   flex-basis: 0;
   flex-shrink: 1;
   min-width: 2px;
   border-radius: $radius-full;
+
+  /* 条只有 6px 高：热区上下各扩 5px，占位不变，悬停 title 才点得到 */
+  &::after {
+    content: '';
+    position: absolute;
+    inset: -5px 0;
+  }
 }
 
 /* ============================ 明细列表（两档共用） ============================ */
 
-/* 容高 = 9 个 $fs-xs（约 3 行模型行）：3 行整行可见，第 4 行起内滚动。
+/* 容高 = 3 行单行模型（行高 1.6 × $fs-xs）+ 2px 间隙：3 行整行可见，第 4 行起内滚动。
    写死 px 会在大字号下滑杆调大后切掉半行 */
 .wb-usage-list {
   min-width: 0;
-  max-height: calc($fs-xs * 9);
+  max-height: calc($fs-xs * 4.8 + 2px);
   margin: 0;
   padding: 0;
   list-style: none;
@@ -435,7 +436,7 @@ watch(usageRefreshTick, () => void load())
   display: flex;
   align-items: center;
   gap: $space-1;
-  min-height: 21px;
+  min-height: calc($fs-xs * 1.6);
   border-radius: $radius-sm;
   font-size: $fs-xs;
   transition: background $duration-base $ease-out;
@@ -470,10 +471,11 @@ watch(usageRefreshTick, () => void load())
 
 .wb-usage-value {
   color: var(--text-tertiary);
+  white-space: nowrap;
 }
 
 .wb-usage-pct {
-  width: 36px;
+  width: 34px;
   text-align: right;
   color: var(--text-secondary);
 }
@@ -484,57 +486,30 @@ watch(usageRefreshTick, () => void load())
   color: var(--text-tertiary);
 }
 
-/* 模型行：名称 + 占比一行、用量 · 供应商一行；行高随字号阶梯走，不写死 px */
-.wb-usage-row.is-two {
-  align-items: flex-start;
-  gap: 6px;
-  padding: 2px 0;
+/* 模型行：单行「点 / 模型 / 渠道 / 用量」。名称优先完整，渠道超长省略（title 有全文与占比） */
+.wb-usage-row.is-model {
+  .wb-usage-name {
+    flex: 0 1 auto;
+    max-width: 55%;
+    font-weight: 500;
+  }
 
-  .wb-usage-dot {
-    margin-top: 5px;
+  .wb-usage-value {
+    color: var(--text-secondary);
   }
 }
 
-.wb-usage-main {
+.wb-usage-provider {
   flex: 1 1 0;
   min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  line-height: 1.2;
-}
-
-.wb-usage-line {
-  display: flex;
-  align-items: baseline;
-  gap: $space-1;
-}
-
-.wb-usage-sub {
-  display: flex;
-  gap: $space-1;
-  font-family: $font-mono;
-  font-size: $fs-xs;
-  font-variant-numeric: tabular-nums;
   color: var(--text-tertiary);
-  white-space: nowrap;
-  min-width: 0;
-  overflow: hidden;
-}
-
-/* 用量常驻完整；供应商名长时由它省略 */
-.wb-usage-sub-value {
-  flex: none;
-}
-
-.wb-usage-sub-provider {
-  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* ============================ 经典档 ============================ */
-/* 严格复原旧观感：总行与标题同行、56px 环、实心分段控件、30px 两行明细、94px 列表。
+/* 严格复原旧观感：总行与标题同行、56px 环、实心分段控件、22px 单行明细、70px 列表。
    所有覆盖都挂在 .is-classic 下，避免顶回紧凑档 */
 
 .wb-usage.is-classic {
@@ -612,19 +587,13 @@ watch(usageRefreshTick, () => void load())
 
   .wb-usage-list {
     grid-column: 2;
-    height: 94px;
+    height: 70px;
     max-height: none;
   }
 
   .wb-usage-row {
     height: 22px;
     min-height: 0;
-    gap: $space-1;
-  }
-
-  .wb-usage-row.is-two {
-    height: 30px;
-    padding: 2px 0 0;
     gap: $space-1;
   }
 
@@ -637,9 +606,10 @@ watch(usageRefreshTick, () => void load())
     color: var(--text-tertiary);
   }
 
-  .wb-usage-main {
-    gap: 0;
-    line-height: 14px;
+  /* 右侧列只剩 ~150px：渠道在这里最多露出两三个字，没有信息量，
+     让位给模型名（渠道在悬停 title 里） */
+  .wb-usage-row.is-model .wb-usage-provider {
+    display: none;
   }
 }
 

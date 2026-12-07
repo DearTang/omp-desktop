@@ -112,6 +112,8 @@ export interface AgentStartOptions {
   model?: string
   resume?: string
   thinking?: string
+  /** 本次会话费用上限（USD）；留空不限制，必须为有限正数 */
+  maxCost?: number
   /** Agent 管理页禁用能力直传的 CLI flags（--no-extensions 等） */
   cliFlags?: string[]
   /**
@@ -521,7 +523,13 @@ export function openExternalUrl(url: string): Promise<void> {
   return invokeCommand('open_url', { url })
 }
 
+/** 在独立私网 WebView 中打开项目预览（仅桌面端可用）。 */
+export function openProjectPreview(url: string): Promise<void> {
+  return invokeCommand('open_project_preview', { url })
+}
+
 /** 用系统默认程序打开导出的会话 HTML（Rust 侧只放行已存在的 .html 文件） */
+
 export function openHtmlExport(path: string): Promise<void> {
   return invokeCommand('open_html_export', { path })
 }
@@ -1104,7 +1112,7 @@ export function resumeWorkflow(
 
 export interface McpServerDraft {
   name: string
-  transport: 'stdio' | 'http'
+  transport: 'stdio' | 'http' | 'sse'
   command?: string
   args?: string[]
   url?: string

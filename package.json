@@ -20,6 +20,7 @@
     "typecheck": "pnpm test:typecheck",
     "test:typecheck": "vue-tsc -b --force",
     "test:frontend": "vitest run",
+    "test:shard": "vitest run --shard",
     "test:browser": "playwright test",
     "test:scripts": "node --test scripts/version-sync.test.mjs scripts/publish-gitee-release.test.mjs scripts/build-web.test.mjs",
     "test": "pnpm test:frontend && pnpm test:scripts",

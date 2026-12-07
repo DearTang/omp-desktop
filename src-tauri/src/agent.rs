@@ -96,6 +96,16 @@ fn wants_memory_off(excluded_tools: Option<&[String]>) -> bool {
     })
 }
 
+/// 费用参数与 omp CLI 使用同一校验：有限正数，None 不传参数。
+fn push_cost_flag(args: &mut Vec<String>, value: Option<f64>, flag: &str) -> Result<(), String> {
+    let Some(value) = value else { return Ok(()) };
+    if !value.is_finite() || value <= 0.0 {
+        return Err(format!("{flag} 必须是大于 0 的有限金额（USD）"));
+    }
+    args.push(format!("{flag}={value}"));
+    Ok(())
+}
+
 pub type AgentLineObserver = Arc<dyn Fn(String) + Send + Sync>;
 pub type AgentExitObserver = Arc<dyn Fn(Option<i32>) + Send + Sync>;
 
@@ -112,6 +122,8 @@ pub struct AgentStartOptions {
     pub model: Option<String>,
     pub resume: Option<String>,
     pub thinking: Option<String>,
+    /// 本次会话的费用上限（USD）；None 表示不限制。
+    pub max_cost: Option<f64>,
     pub cli_flags: Option<Vec<String>>,
     /// 附加工作区目录（绝对路径）。逐条映射为 omp 的 `--add-dir`（可重复）。
     /// 目录不存在时整次启动失败——与 `cwd` 同一判据，早失败好过静默丢根。
@@ -466,6 +478,7 @@ pub(crate) fn start_agent_process(
     if tab_id.is_empty() {
         return Err("会话 tabId 不能为空".to_string());
     }
+    push_cost_flag(&mut Vec::new(), options.max_cost, "--max-cost")?;
     // 锁到注册表写入为止：查重与插入之间必须串行（否则并发同 tab_id 会互相覆盖），
     // 但没必要把 PATH 扫描与 CreateProcess 也圈进来——那些是纯 CPU/IO，不碰注册表。
     // 锁中毒时取回内层错误继续用：一次 spawn panic 不该让之后所有会话都启动失败
@@ -604,6 +617,7 @@ pub(crate) fn start_agent_process(
         args.push("--thinking".into());
         args.push(t.into());
     }
+    push_cost_flag(&mut args, options.max_cost, "--max-cost")?;
     // 注入文本先只算值、不拼命令行：落盘要等拿到按 tab 的写入锁之后做
     // （与 overlay 同一临界区，见下方），那时才会 push 路径参数。
     let append_prompt = options
@@ -1176,6 +1190,7 @@ pub async fn agent_start(
     model: Option<String>,
     resume: Option<String>,
     thinking: Option<String>,
+    max_cost: Option<f64>,
     cli_flags: Option<Vec<String>>,
     extra_dirs: Option<Vec<String>>,
     allowed_tools: Option<Vec<String>>,
@@ -1222,6 +1237,7 @@ pub async fn agent_start(
                 model,
                 resume,
                 thinking,
+                max_cost,
                 cli_flags,
                 extra_dirs,
                 allowed_tools,
@@ -1429,6 +1445,17 @@ mod tests {
             "EOF 测试",
         )
         .expect("启动 EOF 测试进程")
+    }
+
+    #[test]
+    fn max_cost_maps_to_cli_and_rejects_invalid_amounts() {
+        let mut args = Vec::new();
+        push_cost_flag(&mut args, Some(0.5), "--max-cost").unwrap();
+        push_cost_flag(&mut args, None, "--max-cost").unwrap();
+        assert_eq!(args, vec!["--max-cost=0.5"]);
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(push_cost_flag(&mut Vec::new(), Some(invalid), "--max-cost").is_err());
+        }
     }
 
     #[test]

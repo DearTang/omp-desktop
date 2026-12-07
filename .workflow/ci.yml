@@ -1,0 +1,85 @@
+# Gitee Go 流水线：push / PR 门禁。
+#
+# 为什么不是全量：347 个测试文件在本机 8 worker 下要 ~11 分钟，Gitee Go 的
+# 构建额度按分钟计费。push 路径只跑「类型检查 + 4 个门禁文件 + 双端构建」，
+# 全量测试在 full-tests.yml 里按周并行跑。
+#
+# 环境风险（首次运行请先看日志）：公共构建镜像的 Node 版本上限受 Gitee Go
+# 插件约束（nodeVersion 23.11.1 是 2026-12 可选的最高档），而项目 engines
+# 要求 ^22.12 / ^24 / >=26。23.x 只是「能跑」，不保证与本地 Node 24 完全一致；
+# 若装上依赖后类型检查或构建出现仅 CI 复现的异常，配置自托管主机组后再把
+# nodeVersion 换成 24。
+version: '1.0'
+name: ci
+displayName: CI 门禁
+
+triggers:
+  trigger: auto
+  push:
+    branches:
+      include:
+        - main
+  pr:
+    branches:
+      include:
+        - main
+
+stages:
+  # 第一个阶段：前端。失败即拦截，下游不再执行。
+  - name: verify
+    displayName: 前端门禁
+    steps:
+      - step: build@nodejs
+        name: frontend
+        displayName: 类型检查 · 门禁测试 · 双端构建
+        nodeVersion: 23.11.1
+        commands:
+          # corepack 按 package.json 的 packageManager 固定 pnpm 12.5.1，
+          # 避免全局 pnpm 版本漂移导致 lockfile 校验口径不一致
+          - npm install -g corepack@latest
+          - corepack enable
+          - corepack prepare pnpm@12.5.1 --activate
+          # myui 走 gitee 的 git tag 依赖，首次安装偶发网络失败时重试一次
+          - pnpm install --frozen-lockfile || pnpm install --frozen-lockfile
+          - pnpm test:typecheck
+          # 四个门禁文件本机实测 33 秒；覆盖转录预算、远程命令白名单、
+          # 设计红线与「Rust 命令表 ↔ 前端分级表」的一致性
+          - npx vitest run tests/omp-transcript.test.ts tests/omp-remote-cmd-policy.test.ts tests/design-red-lines.test.ts tests/remote-cmd-coverage.test.ts
+          - pnpm build
+          - pnpm build:mobile
+
+  # 第二个阶段：依赖审计。非阻塞（continue-on-error 在 Gitee Go 里用 `|| true`
+  # 表达），先积累两周告警噪音再决定是否提为阻塞。
+  - name: audit
+    displayName: 依赖审计
+    steps:
+      - step: build@nodejs
+        name: audit
+        displayName: pnpm audit（高危）
+        nodeVersion: 23.11.1
+        commands:
+          - npm install -g corepack@latest
+          - corepack enable
+          - corepack prepare pnpm@12.5.1 --activate
+          - pnpm install --frozen-lockfile || pnpm install --frozen-lockfile
+          - if pnpm audit --prod --audit-level=high; then echo "[audit] 无高危依赖"; else echo "[audit] 发现高危项，见上方输出（非阻塞）"; fi
+
+  # 第三个阶段：Rust 检查。公共镜像不带 Rust 工具链，所以默认手动触发，
+  # 配好自托管主机组后再把 hostGroupID 换成自己的组名并改为自动触发。
+  - name: rust
+    displayName: Rust 检查（手动）
+    trigger: manual
+    steps:
+      - step: shell@agent
+        name: rust_check
+        displayName: cargo check · 更新签名单测
+        hostGroupID: gitee-go
+        script: |
+          set -e
+          if ! command -v cargo >/dev/null 2>&1; then
+            echo "当前主机组没有 Rust 工具链，跳过 cargo check。"
+            echo "启用方式：配置自托管主机组 → 替换 hostGroupID → 把本阶段 trigger 改为 auto。"
+            exit 0
+          fi
+          cargo check --manifest-path src-tauri/Cargo.toml
+          cargo test --manifest-path src-tauri/Cargo.toml update_sign

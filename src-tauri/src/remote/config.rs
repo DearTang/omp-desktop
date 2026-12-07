@@ -43,12 +43,15 @@ pub struct RemoteConfig {
     pub code_mode: CodeMode,
     /// 用户自定义验证码（仅 code_mode = custom 时生效）。
     pub custom_code: String,
-    /// 链接有效期档位（天）。白名单 {1, 7, 15, 30}，默认 30。
+    /// 链接有效期档位（天）。白名单 {1, 7, 15, 30}，默认 7：链接失效后房间销毁，
+    /// 泄露的旧链接随之作废，默认值不该长达一个月。
     /// relay 侧同样只认这四档，越权值在两端都会被钳回默认。
     #[serde(default = "default_room_ttl_days")]
     pub room_ttl_days: u32,
-    /// 房间是否只读（手机只能看不能发）。默认 false = 可控制；
-    /// 只读是用户显式选择的安全收紧，不该是默认。
+    /// 房间是否只读（手机只能看不能发）。全新配置默认 true = 只读（最小权限）：
+    /// 新用户第一次分享出去的链接不该天然带着桌面控制权，需要手机对话时再显式关闭。
+    /// `#[serde(default)]`（缺字段 = false）保持不变：老配置里没有这个字段时
+    /// 沿用它一直以来的可控制行为，不因改默认而被切换。
     #[serde(default)]
     pub view_only: bool,
     /// 注册码编号（哪一把码）。留空 = 老版本行为，relay 逐个比对启用码。
@@ -76,7 +79,7 @@ pub struct RemoteConfig {
 
 /// room_ttl_days 的默认档。单独成函数是给 serde(default) 用。
 fn default_room_ttl_days() -> u32 {
-    30
+    7
 }
 
 /// 链接有效期的合法档位（天）。UI 下拉与 relay 白名单共用同一组值，
@@ -116,7 +119,7 @@ impl Default for RemoteConfig {
             code_mode: CodeMode::Auto,
             custom_code: String::new(),
             room_ttl_days: default_room_ttl_days(),
-            view_only: false,
+            view_only: true,
             enroll_id: String::new(),
             models_sync_enabled: false,
             models_sync_key: String::new(),
@@ -366,6 +369,19 @@ mod tests {
         let b = RemoteConfig::default();
         assert!(a.device_id.starts_with("ompdesktop-"));
         assert_ne!(a.device_id, b.device_id, "两次默认应生成不同设备 id");
+    }
+
+    /// 全新配置的两个安全默认：只读 + 7 天。已落盘的配置存的是用户的选择，
+    /// 反序列化原样读回，不受这两个默认影响。
+    #[test]
+    fn fresh_config_defaults_to_view_only_and_short_ttl() {
+        let config = RemoteConfig::default();
+        assert!(config.view_only);
+        assert_eq!(config.room_ttl_days, 7);
+        assert!(ROOM_TTL_DAY_OPTIONS.contains(&config.room_ttl_days));
+        // 老配置缺 view_only 字段：仍是可控制，不被新默认切换
+        let legacy: RemoteConfig = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.view_only);
     }
 
     #[test]

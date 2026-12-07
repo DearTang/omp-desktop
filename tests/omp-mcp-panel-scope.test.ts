@@ -14,7 +14,8 @@ import { createPinia, setActivePinia } from 'pinia'
 import { setupMyUII18n } from 'myui'
 import { i18n } from '@/languages'
 import McpPanel from '@/views/settings/components/McpPanel.vue'
-import { listCapabilities, saveMcpServer } from '@/api/omp/commands'
+import type { McpProbeResult } from '@/api/omp/types'
+import { listCapabilities, probeMcpServer, saveMcpServer } from '@/api/omp/commands'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 
 // 删除确认框不是被测对象：库自绘确认框的 DOM 行为由 myui 自己的测试覆盖，这里直接放行
@@ -37,6 +38,7 @@ vi.mock('@/api/omp/commands', () => ({
 
 const mockList = vi.mocked(listCapabilities)
 const mockSave = vi.mocked(saveMcpServer)
+const mockProbe = vi.mocked(probeMcpServer)
 
 const WORKSPACE = 'F:/work/proj'
 
@@ -161,6 +163,196 @@ describe('MCP 面板：生效范围', () => {
     )
     expect(projectRadio).toBeTruthy()
     expect(projectRadio!.querySelector('input')?.disabled).toBe(true)
+    wrapper.unmount()
+  })
+})
+
+describe('MCP 面板：编辑与工具清单', () => {
+  beforeEach(() => {
+    mockList.mockReset()
+    mockSave.mockReset()
+    mockSave.mockResolvedValue(undefined)
+    mockProbe.mockReset()
+    mockProbe.mockResolvedValue({
+      ok: true,
+      detail: 'myshell-mcp',
+      serverName: 'myshell-mcp',
+      serverVersion: '2.23.1',
+      protocolVersion: '2024-11-05',
+      tools: [
+        {
+          name: 'mock_read',
+          description: '预览用只读工具',
+          inputSchema: { type: 'object', properties: {} },
+          annotations: { readOnlyHint: true },
+          outputSchema: { type: 'object' },
+        },
+      ],
+      warnings: [],
+    })
+    mockList.mockResolvedValue({
+      mcpServers: [
+        {
+          name: 'myshell',
+          transport: 'stdio',
+          command: 'E:/Program Files/MyShell/myshell-mcp.exe',
+          args: [],
+          envKeys: ['SECRET'],
+          enabled: true,
+          source: 'user',
+          filePath: 'C:/Users/x/.omp/agent/mcp.json',
+        },
+      ],
+    } as never)
+  })
+
+  it('编辑已有服务器时锁定名称与作用域，并不回显或清空环境变量', async () => {
+    const wrapper = await mountPanel()
+    const editButton = wrapper.findAll('button').find((node) => node.text().trim() === '编辑')
+    expect(editButton).toBeDefined()
+    await editButton!.trigger('click')
+    await flushPromises()
+
+    const dialog = dialogRoot()
+    const nameInput = dialog.querySelector('input[placeholder="例如：obsidian"]') as HTMLInputElement
+    expect(nameInput.value).toBe('myshell')
+    expect(nameInput.disabled).toBe(true)
+    expect(dialog.textContent).toContain('留空保留现有环境变量')
+
+    const confirmButton = Array.from(dialog.querySelectorAll('button')).find(
+      (node) => node.textContent?.trim() === '确认',
+    )
+    expect(confirmButton).toBeDefined()
+    await (confirmButton as HTMLButtonElement).click()
+    await flushPromises()
+
+    expect(mockSave).toHaveBeenCalledTimes(1)
+    const [draft, cwd] = mockSave.mock.calls[0]
+    expect(draft).toMatchObject({
+      name: 'myshell',
+      transport: 'stdio',
+      command: 'E:/Program Files/MyShell/myshell-mcp.exe',
+      args: [],
+      scope: 'user',
+    })
+    expect(draft.env).toBeUndefined()
+    expect(cwd).toBe(WORKSPACE)
+    wrapper.unmount()
+  })
+
+  it('编辑已有服务器时保留含空格与逗号的原始参数', async () => {
+    mockList.mockResolvedValue({
+      mcpServers: [
+        {
+          name: 'complex',
+          transport: 'stdio',
+          command: 'mcp-server',
+          args: ['--config', 'C:\\My Files\\a,b.json', 'say "hi"'],
+          envKeys: [],
+          enabled: true,
+          source: 'user',
+          filePath: 'C:/Users/x/.omp/agent/mcp.json',
+        },
+      ],
+    } as never)
+    const wrapper = await mountPanel()
+    const editButton = wrapper.findAll('button').find((node) => node.text().trim() === '编辑')
+    await editButton!.trigger('click')
+    await flushPromises()
+
+    const dialog = dialogRoot()
+    const confirmButton = Array.from(dialog.querySelectorAll('button')).find(
+      (node) => node.textContent?.trim() === '确认',
+    )
+    await (confirmButton as HTMLButtonElement).click()
+    await flushPromises()
+
+    expect(mockSave.mock.calls[0]![0].args).toEqual([
+      '--config',
+      'C:\\My Files\\a,b.json',
+      'say "hi"',
+    ])
+    wrapper.unmount()
+  })
+
+  it('工具按钮展示服务器元数据、工具契约与安全注解', async () => {
+    const wrapper = await mountPanel()
+    const toolsButton = wrapper.findAll('button').find((node) => node.text().trim() === '工具')
+    expect(toolsButton).toBeDefined()
+    await toolsButton!.trigger('click')
+    await flushPromises()
+
+    const dialog = dialogRoot()
+    expect(dialog.textContent).toContain('myshell-mcp')
+    expect(dialog.textContent).toContain('2.23.1')
+    expect(dialog.textContent).toContain('mock_read')
+    expect(dialog.textContent).toContain('只读')
+    expect(dialog.textContent).toContain('输入 Schema')
+    wrapper.unmount()
+  })
+
+  it('切换工具清单时，先前服务器的迟到响应不能覆盖当前服务器', async () => {
+    const pending = new Map<string, (value: McpProbeResult) => void>()
+    mockProbe.mockImplementation((name: string) => {
+      const { promise, resolve } = Promise.withResolvers<McpProbeResult>()
+      pending.set(name, resolve)
+      return promise
+    })
+    mockList.mockResolvedValue({
+      mcpServers: ['alpha', 'beta'].map((name) => ({
+        name,
+        transport: 'stdio',
+        command: name,
+        args: [],
+        envKeys: [],
+        enabled: true,
+        source: 'user',
+        filePath: 'C:/Users/x/.omp/agent/mcp.json',
+      })),
+    } as never)
+    const wrapper = await mountPanel()
+    pending.clear()
+
+    const row = (name: string) => wrapper.findAll('.cap-row').find((item) => item.text().includes(name))!
+    const toolsButton = (name: string) =>
+      row(name).findAll('button').find((item) => item.text().trim() === '工具')!
+    await toolsButton('alpha').trigger('click')
+    await toolsButton('beta').trigger('click')
+
+    pending.get('beta')!({
+      ok: true,
+      detail: 'beta',
+      serverName: 'beta',
+      tools: [{ name: 'beta_tool', inputSchema: { type: 'object' } }],
+      warnings: [],
+    })
+    await flushPromises()
+    expect(dialogRoot().textContent).toContain('beta_tool')
+
+    pending.get('alpha')!({
+      ok: true,
+      detail: 'alpha',
+      serverName: 'alpha',
+      tools: [{ name: 'alpha_tool', inputSchema: { type: 'object' } }],
+      warnings: [],
+    })
+    await flushPromises()
+    expect(dialogRoot().textContent).toContain('beta_tool')
+    expect(dialogRoot().textContent).not.toContain('alpha_tool')
+    wrapper.unmount()
+  })
+
+  it('tools/list 警告在列表行内可见，不把握手成功伪报成完全失败', async () => {
+    mockProbe.mockResolvedValue({
+      ok: true,
+      detail: 'myshell-mcp',
+      serverName: 'myshell-mcp',
+      tools: [],
+      warnings: ['tools/list 失败：tools unavailable'],
+    })
+    const wrapper = await mountPanel()
+    await flushPromises()
+    expect(wrapper.text()).toContain('tools/list 失败：tools unavailable')
     wrapper.unmount()
   })
 })

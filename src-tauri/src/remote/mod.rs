@@ -24,10 +24,12 @@
 //! ## 关键约束：Rust 侧不解析帧
 //!
 //! `payload` 恒为 omp 的一行原始 NDJSON，本模块只做路由，不解释帧语义。
-//! 解析发生在手机端（复用 `transcript.ts`）与桌面端渲染层——全仓因此只有一份
-//! 帧语义实现，不存在 Rust 与 TS 各维护一套、慢慢分叉的问题。
+//! 会话帧解析发生在手机端（复用 `transcript.ts`）与桌面端渲染层。
+//! 命令代理是例外：授权与事件通道由 Rust 强制执行，渲染层只执行已授权帧。
 
+mod cmd_policy;
 pub mod config;
+pub mod key_exchange;
 pub mod protocol;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -42,10 +44,11 @@ use tokio::sync::{mpsc, oneshot};
 use crate::agent::{self, AgentRegistry};
 use crate::lock_util::lock;
 use crate::models_sync;
+use crate::sync_crypto;
 use config::{CodeMode, RemoteConfig, RemoteConfigPublic};
 use protocol::{
     DesktopToRelay, RelayToDesktop, RemoteLink, RemoteTab, SessionPackMeta, SidebarSnapshot,
-    MAX_PAYLOAD_BYTES, PROTOCOL_VERSION,
+    MAX_ENCRYPTED_PAYLOAD_BYTES, MAX_PAYLOAD_BYTES, PROTOCOL_VERSION,
 };
 
 /// 验证码连续输错多少次即停远程。必须与 relay 的 `MAX_CODE_ATTEMPTS` 一致，
@@ -233,6 +236,34 @@ fn needs_phone(frame: &DesktopToRelay) -> bool {
     matches!(frame, DesktopToRelay::Data { .. } | DesktopToRelay::Index { .. })
 }
 
+/// 入站 WebSocket 消息上限。
+///
+/// 手机发来的 data 帧在业务层按 `MAX_ENCRYPTED_PAYLOAD_BYTES` 校验，传输层必须
+/// 至少放行同样大小：8 MiB 明文经 AEAD + base64url 会超过 8 MiB，若这里仍按明文
+/// 上限配置，tungstenite 会在进入解析前直接断开连接。出站方向不经过该限制。
+fn websocket_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+    tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+        // 默认 64 MiB。异常或恶意的中转推一个大帧，桌面端会先把它整个
+        // 分配下来才轮到业务层校验——限制必须落在传输层，而不是解析之后。
+        max_message_size: Some(MAX_ENCRYPTED_PAYLOAD_BYTES),
+        ..Default::default()
+    }
+}
+
+/// 手机发来的、会改变桌面状态的会话请求帧（恢复历史会话 / 新建会话 / 切对话模式 /
+/// 切模型 / 改项目标签）。它们不写会话 stdin，所以不走 `on_phone_payload` 里对
+/// `Data` 帧的那道只读拦截，得在转发给渲染层之前单独判一次档位。
+fn is_session_mutation(frame: &RelayToDesktop) -> bool {
+    matches!(
+        frame,
+        RelayToDesktop::SessionOpen { .. }
+            | RelayToDesktop::SessionCreate { .. }
+            | RelayToDesktop::SessionMode { .. }
+            | RelayToDesktop::SessionModel { .. }
+            | RelayToDesktop::TagUpdate { .. }
+    )
+}
+
 /// 状态变化事件名。前端设置面板与侧栏入口都监听它。
 pub const STATUS_EVENT: &str = "remote://status";
 /// 验证码错误达上限被锁定的事件。与 STATUS_EVENT 分开是为了让它
@@ -287,6 +318,10 @@ pub struct RemoteHub {
     config: Mutex<RemoteConfig>,
     phase: Mutex<RemotePhase>,
     link: Mutex<Option<RemoteLink>>,
+    /// 手机生成、经桌面 RSA 私钥解封装的内容密钥；relay 无法解开。
+    content_secret: Mutex<String>,
+    content_public_key: String,
+    last_frame_counter: Mutex<u64>,
     view_only: Mutex<bool>,
     /// 当前房间用的验证码。本地生成、中转只做校验，所以这里就是真相来源。
     current_code: Mutex<String>,
@@ -386,6 +421,12 @@ pub enum ModelsPushResult {
 impl RemoteHub {
     pub fn new(app: AppHandle) -> Self {
         let config = config::load(&app);
+        let content_public_key = key_exchange::RemoteKeyPair::load_or_create(&app)
+            .map(|pair| pair.public_pem().to_string())
+            .unwrap_or_else(|error| {
+                log::warn!("远程内容公钥初始化失败：{error}");
+                String::new()
+            });
         Self {
             app,
             config: Mutex::new(config),
@@ -393,6 +434,9 @@ impl RemoteHub {
             // enabled 决定是否发起。这里不做「预判」——那时连 relay 都还没连上。
             phase: Mutex::new(RemotePhase::Idle),
             link: Mutex::new(None),
+            content_secret: Mutex::new(String::new()),
+            content_public_key,
+            last_frame_counter: Mutex::new(0),
             view_only: Mutex::new(true),
             current_code: Mutex::new(String::new()),
             client_version: Mutex::new(String::new()),
@@ -483,7 +527,26 @@ impl RemoteHub {
         if needs_phone(frame) && self.phones.load(Ordering::Relaxed) == 0 {
             return;
         }
-        let text = match serde_json::to_string(frame) {
+        let text = match frame {
+            DesktopToRelay::Data { tab, payload } => {
+                let secret = lock(&self.content_secret).clone();
+                if secret.is_empty() {
+                    return;
+                }
+                match sync_crypto::encrypt_remote_frame(payload.as_bytes(), &secret) {
+                    Ok(encrypted) => serde_json::to_string(&DesktopToRelay::Data {
+                        tab: tab.clone(),
+                        payload: encrypted,
+                    }),
+                    Err(error) => {
+                        log::warn!("远程会话帧加密失败，丢弃：{error}");
+                        return;
+                    }
+                }
+            }
+            other => serde_json::to_string(&other),
+        };
+        let text = match text {
             Ok(text) => text,
             Err(error) => {
                 log::warn!("远程帧序列化失败：{error}");
@@ -539,12 +602,43 @@ impl RemoteHub {
     /// 未知 tab 直接拒绝：房间密钥泄露后，攻击者能对任意 tabId 灌帧，
     /// 这里必须挡在写入之前（写进去就等于在别人的会话里发消息）。
     fn on_phone_payload(&self, tab_id: &str, payload: &str, phone_id: Option<&str>) {
-        if payload.len() > MAX_PAYLOAD_BYTES {
-            log::warn!("远程上行帧超限 {tab_id}：{} 字节，拒绝", payload.len());
+        if payload.len() > MAX_ENCRYPTED_PAYLOAD_BYTES {
+            log::warn!("远程上行密文超限 {tab_id}：{} 字节，拒绝", payload.len());
             return;
         }
-        // 命令代理帧不进会话 stdin，也不受只读房间拦截——view 档要放行只读
-        // 命令（如读取模型列表/会话索引），档位 + 白名单的校验在渲染层做。
+        let counter = match sync_crypto::remote_frame_counter(payload) {
+            Ok(counter) => counter,
+            Err(error) => {
+                log::warn!("远程上行帧计数器非法，拒绝：{error}");
+                return;
+            }
+        };
+        let secret = lock(&self.content_secret).clone();
+        let decoded = match sync_crypto::decrypt_remote_frame(payload, &secret) {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                log::warn!("远程上行帧认证失败 {tab_id}，拒绝：{error}");
+                return;
+            }
+        };
+        {
+            let mut last = lock(&self.last_frame_counter);
+            if counter <= *last {
+                log::warn!("远程上行帧重复或乱序，拒绝");
+                return;
+            }
+            *last = counter;
+        }
+        if decoded.len() > MAX_PAYLOAD_BYTES {
+            log::warn!("远程上行明文超限 {tab_id}：{} 字节，拒绝", decoded.len());
+            return;
+        }
+        let Ok(decoded) = String::from_utf8(decoded) else {
+            log::warn!("远程上行帧不是 UTF-8，拒绝");
+            return;
+        };
+        let payload = decoded.as_str();
+        // 命令代理帧不进会话 stdin，但由 Rust 按真实档位校验命令与事件通道。
         if tab_id == REMOTE_CMD_TAB {
             self.on_phone_cmd(payload, phone_id);
             return;
@@ -592,10 +686,8 @@ impl RemoteHub {
 
     /// 手机发来一条命令代理帧（`cmd_handshake` / `cmd_request` / `event_subscribe`）。
     ///
-    /// 与 session_open 系列同款：整帧 emit 给渲染层，由它校验白名单并调用
-    /// invokeCommand 执行。附上房间档位快照（viewOnly）——view 档放行只读
-    /// 命令、control 档才放行写与动作，判定的唯一真源是这里的 view_only。
-    ///
+    /// Rust 按真实 view_only 校验，并覆盖手机附带的档位与授权字段。拒绝直接
+    /// 回 cmd_response；允许才 emit 渲染层执行，渲染层必须检查 remoteAuthorized。
     /// `phone_id` 一并附上：渲染层的幂等收据按「手机 + reqId」建键。
     fn on_phone_cmd(&self, payload: &str, phone_id: Option<&str>) {
         let Ok(mut frame) = serde_json::from_str::<serde_json::Value>(payload) else {
@@ -606,14 +698,22 @@ impl RemoteHub {
             log::warn!("远程命令帧不是 JSON 对象，丢弃");
             return;
         };
-        map.insert(
-            "viewOnly".to_string(),
-            serde_json::json!(*lock(&self.view_only)),
-        );
         // 缺省时不插这个键（而不是插空串）：渲染层据此区分「旧 relay 不带身份」
         // 与「带了但为空」——前者退化成单命名空间，后者按空命名空间处理。
         if let Some(phone) = phone_id.filter(|value| !value.is_empty()) {
             map.insert("phoneId".to_string(), serde_json::json!(phone));
+        }
+        if !cmd_policy::authorize_command_frame(&mut frame, *lock(&self.view_only)) {
+            if let Some(response) = frame.get("remoteDeniedResponse") {
+                let payload = serde_json::to_string(response)
+                    .unwrap_or_else(|_| "{\"t\":\"cmd_response\",\"ok\":false}".to_string());
+                self.send(&DesktopToRelay::Data {
+                    tab: REMOTE_CMD_TAB.to_string(),
+                    payload,
+                });
+            }
+            log::warn!("远程命令被 Rust 策略拒绝");
+            return;
         }
         if frame.get("t").and_then(|value| value.as_str()) == Some("cmd_handshake") {
             let version = frame
@@ -1030,9 +1130,17 @@ impl RemoteHub {
     /// 刷新二维码：换一把新密钥，旧地址立即作废。
     /// 验证码一并换新——链接既然作废，同一个码不该继续有效。
     pub fn refresh(self: &Arc<Self>) {
-        let code = lock(&self.config).effective_code();
+        let (code, view_only) = {
+            let config = lock(&self.config);
+            (config.effective_code(), config.view_only)
+        };
         *lock(&self.current_code) = code.clone();
-        self.send(&DesktopToRelay::RoomRefresh { code });
+        // 刷新即按新档位生效：旧链接在 relay 换钥后立即断开，本地不能在新房间
+        // 就绪前继续用旧档位放行会话请求。
+        *lock(&self.view_only) = view_only;
+        // 刷新链接作废旧手机连接；新手机重新扫码后用公钥封装新的内容密钥。
+        self.send(&DesktopToRelay::RoomRefresh { code, view_only });
+        *lock(&self.content_secret) = String::new();
         *lock(&self.link) = None;
         *lock(&self.link_expires_at) = 0;
         // 刷新期间不应继续展示旧地址
@@ -1371,13 +1479,7 @@ impl RemoteHub {
 
         let (host, port) = relay_endpoint(&url)?;
 
-        let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
-            // 默认 64 MiB。异常或恶意的中转推一个大帧，桌面端会先把它整个
-            // 分配下来才轮到 MAX_PAYLOAD_BYTES 那一关生效——限制必须落在
-            // 传输层，而不是解析之后。
-            max_message_size: Some(MAX_PAYLOAD_BYTES),
-            ..Default::default()
-        };
+        let config = websocket_config();
         // 连接超时：目标（或代理）不可达时 TCP connect 会挂到系统级超时
         // （Windows 上约两分钟），这期间既进不了 select! 也感知不到 stop()，
         // 退避形同虚设。上限同时罩住隧道建立、TLS 与 WebSocket 握手三段。
@@ -1483,6 +1585,12 @@ impl RemoteHub {
                             continue;
                         }
                     };
+                    // 只读房间的桌面端兜底：relay 那边也拦，但真正起会话的是这台机器，
+                    // 中转漏检或被绕过时不能让一条只读链接在桌面上新建会话。
+                    if *lock(&self.view_only) && is_session_mutation(&frame) {
+                        log::warn!("只读房间收到会话请求帧，拒绝");
+                        continue;
+                    }
                     match frame {
                         RelayToDesktop::HelloOk { device_id: assigned, device_key, key_expires_at, .. } => {
                             handshake_done = true;
@@ -1526,9 +1634,31 @@ impl RemoteHub {
                             // 防御：空码复用等于把二次确认静默关掉
                             let code = if existing.trim().is_empty() { fresh_code } else { existing };
                             *lock(&self.current_code) = code.clone();
-                            self.send(&DesktopToRelay::RoomCreate { view_only, code, ttl_days });
+                            let public_key = (!self.content_public_key.is_empty()).then(|| self.content_public_key.clone());
+                            self.send(&DesktopToRelay::RoomCreate { view_only, code, ttl_days, content_public_key: public_key });
+                        }
+                        RelayToDesktop::SecretEnvelope { secret } => {
+                            match key_exchange::RemoteKeyPair::load_or_create(&self.app) {
+                                Ok(pair) => match pair.unwrap_secret(&secret) {
+                                    Ok(opened) => {
+                                        *lock(&self.content_secret) = opened;
+                                        *lock(&self.last_frame_counter) = 0;
+                                        self.send(&DesktopToRelay::SecretReady);
+                                        log::info!("远程内容密钥已建立");
+                                    }
+                                    Err(error) => log::warn!("远程内容密钥解封装失败：{error}"),
+                                },
+                                Err(error) => log::warn!("远程内容密钥读取失败：{error}"),
+                            }
                         }
                         RelayToDesktop::Room { link, view_only: room_view_only, expires_at } => {
+                            // relay 若替换内容公钥，就能解开手机封装的内容密钥。
+                            // 桌面端必须核对回传公钥与本机生成值完全一致，否则拒绝建房。
+                            if link.public_key != self.content_public_key {
+                                self.running.store(false, Ordering::SeqCst);
+                                self.set_phase(RemotePhase::Error, "中转返回的内容加密公钥与本机不一致，已停止远程");
+                                break Err("远程内容公钥校验失败".into());
+                            }
                             *lock(&self.view_only) = room_view_only;
                             *lock(&self.link) = Some(link.clone());
                             *lock(&self.link_expires_at) = expires_at;
@@ -2214,8 +2344,8 @@ mod tests {
         for frame in [
             DesktopToRelay::RoomDestroy,
             DesktopToRelay::Ping,
-            DesktopToRelay::RoomRefresh { code: "123456".into() },
-            DesktopToRelay::RoomCreate { view_only: false, code: String::new(), ttl_days: 30 },
+            DesktopToRelay::RoomRefresh { code: "123456".into(), view_only: false },
+            DesktopToRelay::RoomCreate { view_only: false, code: String::new(), ttl_days: 30, content_public_key: None },
         ] {
             assert!(!needs_phone(&frame), "建链帧被门槛挡住，手机将永远连不上");
         }
@@ -2229,5 +2359,43 @@ mod tests {
             meta: String::new(),
         };
         assert!(!needs_phone(&hello));
+    }
+
+    /// 入站传输层上限必须覆盖 AEAD + base64url 后的最大明文帧。
+    #[test]
+    fn websocket_limit_covers_encrypted_payload() {
+        let config = websocket_config();
+        assert_eq!(config.max_message_size, Some(MAX_ENCRYPTED_PAYLOAD_BYTES));
+        assert!(
+            config.max_message_size.unwrap() > MAX_PAYLOAD_BYTES,
+            "加密帧比明文大，传输层不能仍按明文上限截断"
+        );
+    }
+
+    /// 只读兜底必须恰好覆盖五类会话请求帧，且不能误伤 `Data` 与 `Pong`：
+    /// `Data` 有自己的拦截，`Pong` 是心跳，挡了连接会被判死。
+    #[test]
+    fn session_mutation_covers_exactly_the_request_frames() {
+        assert!(is_session_mutation(&RelayToDesktop::SessionOpen { session_id: "s".into() }));
+        assert!(is_session_mutation(&RelayToDesktop::SessionCreate { cwd: "c".into() }));
+        assert!(is_session_mutation(&RelayToDesktop::SessionMode {
+            session_id: "s".into(),
+            mode: "edit".into()
+        }));
+        assert!(is_session_mutation(&RelayToDesktop::SessionModel {
+            session_id: "s".into(),
+            selector: "m".into()
+        }));
+        assert!(is_session_mutation(&RelayToDesktop::TagUpdate {
+            cwd: "c".into(),
+            tags: Vec::new()
+        }));
+
+        assert!(!is_session_mutation(&RelayToDesktop::Data {
+            tab: "t".into(),
+            payload: "{}".into(),
+            phone_id: None
+        }));
+        assert!(!is_session_mutation(&RelayToDesktop::Pong));
     }
 }

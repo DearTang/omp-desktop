@@ -12,7 +12,7 @@
  * 整条回答被顶出视野且无从收起。代码块有折叠，正文此前没有，是同一类噪音的漏网路径。
  */
 import { computed, ref, watch, onBeforeUnmount } from 'vue'
-import { openExternalUrl, openFile } from '@/api/omp/commands'
+import { openExternalUrl, openInApp } from '@/api/omp/commands'
 import { toast, MyIcon } from '@/components/MyUI'
 import { useI18n } from 'vue-i18n'
 import { renderMarkdown, isSvgChartSegment, type MarkdownSegment } from '@/services/omp/markdown'
@@ -37,6 +37,8 @@ const props = withDefaults(
     foldLongText?: boolean
     /** 远程会话：禁止把服务器路径交给本机默认程序打开 */
     remoteSession?: boolean
+    /** 虚拟滚动恢复的手动折叠选择 */
+    controlledCollapsed?: { collapsed: boolean; userToggled: boolean }
   }>(),
   {
     debounceMs: 120,
@@ -52,7 +54,10 @@ const props = withDefaults(
   },
 )
 
-const emit = defineEmits<{ 'plan-block-click': [block: number, excerpt: string] }>()
+const emit = defineEmits<{
+  'plan-block-click': [block: number, excerpt: string]
+  'collapse-change': [state: { collapsed: boolean; userToggled: boolean }]
+}>()
 
 const segments = ref<MarkdownSegment[]>([])
 
@@ -83,6 +88,11 @@ const LONG_TEXT_CHARS = 3000
  */
 const collapsed = ref(false)
 const userToggled = ref(false)
+watch(() => props.controlledCollapsed, (state) => {
+  if (!state) return
+  collapsed.value = state.collapsed
+  userToggled.value = state.userToggled
+}, { immediate: true })
 const isLong = computed(() => props.foldLongText && props.text.length > LONG_TEXT_CHARS)
 
 /**
@@ -154,6 +164,7 @@ function toggleCollapsed(): void {
   ownForce.value = null
   userToggled.value = true
   collapsed.value = !wasCollapsed
+  emit('collapse-change', { collapsed: collapsed.value, userToggled: true })
 }
 
 let timer: ReturnType<typeof setTimeout> | null = null
@@ -221,9 +232,10 @@ onBeforeUnmount(() => {
  * - `<a href>`：webview 里 target=_blank 不会唤起系统浏览器，统一改走 Rust
  *   open_url（http/https 白名单 → 默认浏览器）；
  * - `<a data-open-path>`：markdown.ts 识别出的明确路径 → **Ctrl/Cmd + 左键**才
- *   用系统默认程序打开文件本身（图片 → 默认看图程序，.html → 默认浏览器，
- *   目录 → 文件管理器）。正文里路径密度远高于链接，单击即开会把选字、滚动时
- *   的误触变成弹窗（用户 2026-10-27 要求改为组合键）。
+ *   在系统文件管理器里打开所在文件夹（文件被选中，目录直接打开）。正文里路径
+ *   密度远高于链接，单击即开会把选字、滚动时的误触变成弹窗（用户 2026-10-27
+ *   要求改为组合键）。不再用默认程序打开文件本身：点路径的意图是「找到它」，
+ *   不是「运行它」。
  * - `[data-plan-block]`（可批注的计划正文）：点块 → 通知宿主加一条批注。
  */
 function onContentClick(event: MouseEvent) {
@@ -253,7 +265,7 @@ function onContentClick(event: MouseEvent) {
     toast(t('omp.remoteDev.openWithLocalOnly'), { type: 'info' })
     return
   }
-  void openFile(path!).catch((error: unknown) => {
+  void openInApp('explorer', path!).catch((error: unknown) => {
     toast(error instanceof Error ? error.message : t('omp.openFailed'), { type: 'warning' })
   })
 }

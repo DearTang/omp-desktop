@@ -20,6 +20,8 @@ import {
   MySelect,
   MyToggle,
   MyTooltip,
+  confirmDialog,
+  promptDialog,
   toast,
   isImeKeyEvent,
 } from '@/components/MyUI'
@@ -125,6 +127,8 @@ const props = defineProps<{
    * 属于工作台的状态，输入框不该知道它们的存在。异步是因为恢复要写 overlay。
    */
   onBeforeSend?: (text: string) => Promise<boolean> | boolean
+  /** 应用本会话费用上限（undefined = 不限制）；由宿主重开会话使其生效 */
+  onApplyMaxCost?: (value: number | undefined) => Promise<boolean>
 }>()
 
 interface ComposerSendContext {
@@ -810,6 +814,13 @@ const moreItems = computed<ComposerMoreItem[]>(() => {
     },
     { key: 'memories', label: t('omp.sessionRulePanelTitle'), icon: 'Collection', badge: attachedRuleCount.value || undefined },
     { key: 'save-flow', label: t('omp.flowSaveCurrent'), icon: 'Star' },
+    {
+      key: 'max-cost',
+      label: t('omp.maxCostTitle'),
+      icon: 'Histogram',
+      badge: props.session?.maxCost === undefined ? t('omp.maxCostUnlimitedShort') : `$${props.session.maxCost}`,
+      disabled: !props.session || !props.onApplyMaxCost || hasLiveWork(props.session),
+    },
     { key: 'goal', label: t('omp.goalTitle'), icon: 'Aim' },
   ]
   if (thinkingOptions.value.length) {
@@ -836,6 +847,8 @@ function onMoreAction(key: string): void {
     emit('open-memories')
   } else if (key === 'save-flow') {
     emit('save-flow')
+  } else if (key === 'max-cost') {
+    void changeMaxCost()
   } else if (key === 'goal') {
     goalOpen.value = true
   }
@@ -844,6 +857,33 @@ function onMoreAction(key: string): void {
 function onMoreToggle(key: string, value: boolean): void {
   if (key === 'fast') fastValue.value = value
   else if (key === 'slow') slowValue.value = value
+}
+
+/** 费用上限是启动参数：确认后由宿主重开本会话，不在运行中的进程上伪造热设置。 */
+async function changeMaxCost(): Promise<void> {
+  if (!props.session || remoteSession.value || !props.onApplyMaxCost) return
+  const input = await promptDialog({
+    title: t('omp.maxCostTitle'),
+    message: t('omp.maxCostHint'),
+    inputValue: props.session.maxCost === undefined ? '' : String(props.session.maxCost),
+    inputPlaceholder: t('omp.maxCostUnlimited'),
+    inputValidator: (value) => {
+      if (!value.trim()) return true
+      const amount = Number(value)
+      return Number.isFinite(amount) && amount > 0 ? true : t('omp.maxCostInvalid')
+    },
+  })
+  if (input === null) return
+  const text = input.trim()
+  const value = text ? Number(text) : undefined
+  const confirmed = await confirmDialog({
+    title: t('omp.maxCostTitle'),
+    message: value === undefined ? t('omp.maxCostRestartUnlimited') : t('omp.maxCostRestartConfirm', { amount: value }),
+    type: 'warning',
+    confirmButtonText: t('common.confirm'),
+  })
+  if (!confirmed) return
+  await props.onApplyMaxCost(value)
 }
 
 /** 弹层里的分段单选（思考档位）：与行内下拉同一个写入口 */
@@ -1837,9 +1877,11 @@ async function fillDraft(text: string, options: { overwrite?: boolean } = {}): P
 function onInsertDraft(event: Event): void {
   const payload = (event as CustomEvent<DraftDropPayload>).detail
   if (!payload?.path) return
-  const text = payload.startLine && payload.endLine
-    ? buildSelectionMention(payload.path, payload.startLine, payload.endLine, payload.text ?? '', highlightLanguageOf(payload.path))
-    : buildFileMention(payload.path)
+  const text = payload.rawText
+    ? payload.path
+    : payload.startLine && payload.endLine
+      ? buildSelectionMention(payload.path, payload.startLine, payload.endLine, payload.text ?? '', highlightLanguageOf(payload.path))
+      : buildFileMention(payload.path)
   const at = Math.min(Math.max(0, cursorPos.value ?? draft.value.length), draft.value.length)
   draft.value = `${draft.value.slice(0, at)}${text}${draft.value.slice(at)}`
   void nextTick(() => {

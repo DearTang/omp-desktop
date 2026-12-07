@@ -8,18 +8,21 @@
  */
 import { test, before, after, describe } from 'node:test'
 import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
 import { spawn, execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
-import { createHash } from 'node:crypto'
+import { createHash, generateKeyPairSync, sign, publicEncrypt, randomBytes } from 'node:crypto'
 import { EnrollKeyTable, hashKey } from './enroll-keys.mjs'
 import { WebVersionStore } from './web-version.mjs'
 import { WebSocket } from 'ws'
 
 const HERE = fileURLToPath(new URL('.', import.meta.url))
 const SECRET = 'test-enroll-key'
+const CONTENT_KEYS = generateKeyPairSync('rsa', { modulusLength: 2048 })
+const CONTENT_PUBLIC_KEY = CONTENT_KEYS.publicKey.export({ type: 'spki', format: 'pem' }).toString()
 /**
  * 端口基址：按进程 PID 派生，避免「上一次测试运行遗留的 relay 进程」与本次
  * 撞同一批端口（撞上时新实例绑定失败，而探活会打到旧实例上，断言就跑在旧状态上）。
@@ -77,6 +80,12 @@ async function startRelay(port, overrides = {}) {
       PUBLIC_DIR: join(HERE, 'public'),
       DEVICES_FILE: devicesFile,
       ENROLL_KEYS_FILE: keysFile,
+      // 模型配置桶表与会话包目录同样按实例隔离：默认路径是仓库目录下的真实文件，
+      // 推送类用例不隔离就会把假密文一路累积进去（实测每跑一次多出十几个桶）。
+      // 文件名带 pid：不同次运行绝不共用，同一次运行内同端口的实例照旧共享（跨用例累加的
+      // revision 断言依赖这一点）。
+      MODELS_CONFIG_FILE: join(tmpdir(), `omp-relay-models-${port}-${process.pid}.json`),
+      SESSION_STORE_DIR: join(tmpdir(), `omp-relay-packs-${port}-${process.pid}`),
       LOG_LEVEL: 'silent',
       INSTANCE_ID: instanceId,
       ...overrides,
@@ -378,7 +387,7 @@ let deviceSeq = 0
 async function connectDevice({ deviceId, port = PORT } = {}) {
   const id = deviceId ?? `dev-t${(deviceSeq += 1)}`
   const known = enrolled.get(port)?.get(id)
-  const frame = { t: 'hello', device_id: id, protocol: 2, meta: 'test' }
+  const frame = { t: 'hello', device_id: id, protocol: 3, meta: 'test' }
   if (known) frame.key = known
   else frame.enroll = SECRET
   const { conn, reply } = await handshake(frame, port)
@@ -391,7 +400,7 @@ async function connectDevice({ deviceId, port = PORT } = {}) {
 
 /** 开一个房间；code 省略即「不需要二次确认」 */
 async function openRoom(device, { code, viewOnly = false } = {}) {
-  device.send({ t: 'room_create', view_only: viewOnly, ...(code ? { code } : {}) })
+  device.send({ t: 'room_create', view_only: viewOnly, content_public_key: CONTENT_PUBLIC_KEY, ...(code ? { code } : {}) })
   const frame = await device.wait(isRoom)
   return frame.link
 }
@@ -408,7 +417,7 @@ async function connectPhone(room, key, { code, port = PORT } = {}) {
     role: 'phone',
     room,
     key,
-    protocol: 2,
+    protocol: 3,
     ...(code ? { code } : {}),
   })
   return phone
@@ -420,7 +429,7 @@ test('未注册设备拿注册码换一枚属于自己的设备密钥', async ()
   const { conn, reply } = await handshake({
     t: 'hello',
     device_id: 'dev-new',
-    protocol: 2,
+    protocol: 3,
     enroll: SECRET,
     meta: 'test',
   })
@@ -438,7 +447,7 @@ test('注册码错误被拒', async () => {
   const { reply } = await handshake({
     t: 'hello',
     device_id: 'dev-bad-enroll',
-    protocol: 2,
+    protocol: 3,
     enroll: 'not-the-key',
     meta: '',
   })
@@ -487,7 +496,7 @@ describe('注册码按人分配', () => {
 
   test('带 enroll_id 时只认那把码，换一把就注册不了', async () => {
     const wrong = await handshake(
-      { t: 'hello', device_id: 'm-1', protocol: 2, enroll: bob.secret, enroll_id: 'omp-does-not-exist', meta: '' },
+      { t: 'hello', device_id: 'm-1', protocol: 3, enroll: bob.secret, enroll_id: 'omp-does-not-exist', meta: '' },
       PORT + 15,
     )
     assert.equal(wrong.reply.t, 'error')
@@ -495,7 +504,7 @@ describe('注册码按人分配', () => {
     wrong.conn.socket.close()
 
     const right = await handshake(
-      { t: 'hello', device_id: 'm-1', protocol: 2, enroll: bob.secret, enroll_id: bob.id, meta: '' },
+      { t: 'hello', device_id: 'm-1', protocol: 3, enroll: bob.secret, enroll_id: bob.id, meta: '' },
       PORT + 15,
     )
     assert.equal(right.reply.t, 'hello_ok')
@@ -504,7 +513,7 @@ describe('注册码按人分配', () => {
 
   test('编号存在但明文输错：mismatch，不是 not_found', async () => {
     const { conn, reply } = await handshake(
-      { t: 'hello', device_id: 'm-2', protocol: 2, enroll: 'wrong-secret', enroll_id: bob.id, meta: '' },
+      { t: 'hello', device_id: 'm-2', protocol: 3, enroll: 'wrong-secret', enroll_id: bob.id, meta: '' },
       PORT + 15,
     )
     assert.equal(reply.code, 'bad_enroll')
@@ -519,7 +528,7 @@ describe('注册码按人分配', () => {
   test('明文属于另一把启用中的码：带编号拒，不带编号的老客户端过', async () => {
     const scoped = await handshake(
       // SECRET 是张三那把码的明文，却报李四的编号
-      { t: 'hello', device_id: 'm-2b', protocol: 2, enroll: SECRET, enroll_id: bob.id, meta: '' },
+      { t: 'hello', device_id: 'm-2b', protocol: 3, enroll: SECRET, enroll_id: bob.id, meta: '' },
       PORT + 15,
     )
     assert.equal(scoped.reply.t, 'error')
@@ -527,7 +536,7 @@ describe('注册码按人分配', () => {
     scoped.conn.socket.close()
 
     const legacy = await handshake(
-      { t: 'hello', device_id: 'm-2c', protocol: 2, enroll: SECRET, meta: '' },
+      { t: 'hello', device_id: 'm-2c', protocol: 3, enroll: SECRET, meta: '' },
       PORT + 15,
     )
     assert.equal(legacy.reply.t, 'hello_ok')
@@ -566,7 +575,7 @@ describe('注册码按人分配', () => {
       },
       async (port, created) => {
         const { conn, reply } = await handshake(
-          { t: 'hello', device_id: 'm-3', protocol: 2, enroll: created.secret, enroll_id: created.id, meta: '' },
+          { t: 'hello', device_id: 'm-3', protocol: 3, enroll: created.secret, enroll_id: created.id, meta: '' },
           port,
         )
         assert.equal(reply.code, 'enroll_code_disabled')
@@ -581,14 +590,14 @@ describe('注册码按人分配', () => {
       async (port, limited) => {
         for (const id of ['lim-1', 'lim-2']) {
           const ok = await handshake(
-            { t: 'hello', device_id: id, protocol: 2, enroll: limited.secret, enroll_id: limited.id, meta: '' },
+            { t: 'hello', device_id: id, protocol: 3, enroll: limited.secret, enroll_id: limited.id, meta: '' },
             port,
           )
           assert.equal(ok.reply.t, 'hello_ok', `第 ${id} 台应当注册成功`)
           ok.conn.socket.close()
         }
         const over = await handshake(
-          { t: 'hello', device_id: 'lim-3', protocol: 2, enroll: limited.secret, enroll_id: limited.id, meta: '' },
+          { t: 'hello', device_id: 'lim-3', protocol: 3, enroll: limited.secret, enroll_id: limited.id, meta: '' },
           port,
         )
         assert.equal(over.reply.code, 'enroll_code_full')
@@ -600,7 +609,7 @@ describe('注册码按人分配', () => {
   test('老客户端不带 enroll_id：仍能在启用码里逐个比对通过', async () => {
     // 这是迁移不炸的关键：老版本桌面端完全不知道 enroll_id 是什么
     const legacy = await handshake(
-      { t: 'hello', device_id: 'legacy-1', protocol: 2, enroll: SECRET, meta: '' },
+      { t: 'hello', device_id: 'legacy-1', protocol: 3, enroll: SECRET, meta: '' },
       PORT + 15,
     )
     assert.equal(legacy.reply.t, 'hello_ok')
@@ -612,7 +621,7 @@ describe('注册码按人分配', () => {
       (seed) => seed.create('临时'),
       async (port, temp) => {
         const first = await handshake(
-          { t: 'hello', device_id: 'tmp-1', protocol: 2, enroll: temp.secret, enroll_id: temp.id, meta: '' },
+          { t: 'hello', device_id: 'tmp-1', protocol: 3, enroll: temp.secret, enroll_id: temp.id, meta: '' },
           port,
         )
         assert.equal(first.reply.t, 'hello_ok')
@@ -621,7 +630,7 @@ describe('注册码按人分配', () => {
 
         // 吊销只挡新设备：已注册那台拿自己的设备密钥回来
         const back = await handshake(
-          { t: 'hello', device_id: 'tmp-1', protocol: 2, key: issuedKey, meta: '' },
+          { t: 'hello', device_id: 'tmp-1', protocol: 3, key: issuedKey, meta: '' },
           port,
         )
         assert.equal(back.reply.t, 'hello_ok')
@@ -638,7 +647,7 @@ describe('注册码按人分配', () => {
         })
         try {
           const fresh = await handshake(
-            { t: 'hello', device_id: 'tmp-2', protocol: 2, enroll: temp.secret, enroll_id: temp.id, meta: '' },
+            { t: 'hello', device_id: 'tmp-2', protocol: 3, enroll: temp.secret, enroll_id: temp.id, meta: '' },
             PORT + 17,
           )
           assert.equal(fresh.reply.code, 'enroll_code_not_found')
@@ -1045,11 +1054,11 @@ describe('管理面板', () => {
 })
 
 test('已注册设备用设备密钥走快路径，不再需要注册码', async () => {
-  const first = await handshake({ t: 'hello', device_id: 'dev-fast', protocol: 2, enroll: SECRET, meta: '' })
+  const first = await handshake({ t: 'hello', device_id: 'dev-fast', protocol: 3, enroll: SECRET, meta: '' })
   const key = first.reply.device_key
   first.conn.socket.close()
 
-  const { reply } = await handshake({ t: 'hello', device_id: 'dev-fast', protocol: 2, key, meta: '' })
+  const { reply } = await handshake({ t: 'hello', device_id: 'dev-fast', protocol: 3, key, meta: '' })
   assert.equal(reply.t, 'hello_ok')
   // 走快路径就不再签发新密钥，否则每次连接都轮换等于没有快路径
   assert.equal(reply.device_key, undefined)
@@ -1059,13 +1068,13 @@ test('已注册设备用设备密钥走快路径，不再需要注册码', async
 test('设备密钥不能跨设备使用：A 的密钥打不开 B 的身份', async () => {
   // 这是分层的核心目的。共用一把密钥时这条完全成立不了：
   // 拿到任意一台的凭据就能冒充任意另一台。
-  const a = await handshake({ t: 'hello', device_id: 'dev-a', protocol: 2, enroll: SECRET, meta: '' })
+  const a = await handshake({ t: 'hello', device_id: 'dev-a', protocol: 3, enroll: SECRET, meta: '' })
   a.conn.socket.close()
 
   const { reply } = await handshake({
     t: 'hello',
     device_id: 'dev-b',
-    protocol: 2,
+    protocol: 3,
     key: a.reply.device_key,
     meta: '',
   })
@@ -1074,22 +1083,22 @@ test('设备密钥不能跨设备使用：A 的密钥打不开 B 的身份', asy
 })
 
 test('注册码错误不影响已注册设备的密钥', async () => {
-  const a = await handshake({ t: 'hello', device_id: 'dev-c', protocol: 2, enroll: SECRET, meta: '' })
+  const a = await handshake({ t: 'hello', device_id: 'dev-c', protocol: 3, enroll: SECRET, meta: '' })
   const key = a.reply.device_key
   a.conn.socket.close()
 
-  const { reply } = await handshake({ t: 'hello', device_id: 'dev-c', protocol: 2, key, meta: '' })
+  const { reply } = await handshake({ t: 'hello', device_id: 'dev-c', protocol: 3, key, meta: '' })
   assert.equal(reply.t, 'hello_ok')
 })
 
 test('已注册设备给错设备密钥被拒', async () => {
-  const a = await handshake({ t: 'hello', device_id: 'dev-d', protocol: 2, enroll: SECRET, meta: '' })
+  const a = await handshake({ t: 'hello', device_id: 'dev-d', protocol: 3, enroll: SECRET, meta: '' })
   a.conn.socket.close()
 
   const { reply } = await handshake({
     t: 'hello',
     device_id: 'dev-d',
-    protocol: 2,
+    protocol: 3,
     key: a.reply.device_key.slice(0, -2) + 'xy',
     meta: '',
   })
@@ -1098,7 +1107,7 @@ test('已注册设备给错设备密钥被拒', async () => {
 })
 
 test('没带注册码就说请先填写，不静默放行', async () => {
-  const { reply } = await handshake({ t: 'hello', device_id: 'dev-no-enroll', protocol: 2, meta: '' })
+  const { reply } = await handshake({ t: 'hello', device_id: 'dev-no-enroll', protocol: 3, meta: '' })
   assert.equal(reply.t, 'error')
   assert.equal(reply.code, 'enroll_required')
 })
@@ -1134,12 +1143,12 @@ test('关闭注册后新设备进不来，已注册设备照常', async () => {
     CONNECT_PER_MIN: '5000',
   })
   try {
-    const stranger = await handshake({ t: 'hello', device_id: 'dev-x', protocol: 2, enroll: 'anything', meta: '' }, PORT + 1)
+    const stranger = await handshake({ t: 'hello', device_id: 'dev-x', protocol: 3, enroll: 'anything', meta: '' }, PORT + 1)
     assert.equal(stranger.reply.t, 'error')
     assert.equal(stranger.reply.code, 'unknown_device')
 
     // 预置在表里的那台不受影响
-    const known = await handshake({ t: 'hello', device_id: 'dev-closed', protocol: 2, key: knownKey, meta: '' }, PORT + 1)
+    const known = await handshake({ t: 'hello', device_id: 'dev-closed', protocol: 3, key: knownKey, meta: '' }, PORT + 1)
     assert.equal(known.reply.t, 'hello_ok')
   } finally {
     closed.proc.stdin?.end(); closed.proc.killRelay?.()
@@ -1154,18 +1163,18 @@ test('设备密钥过期后被拒，客户端据此重新注册', async () => {
     CONNECT_PER_MIN: '5000',
   })
   try {
-    const first = await handshake({ t: 'hello', device_id: 'dev-ttl', protocol: 2, enroll: SECRET, meta: '' }, PORT + 2)
+    const first = await handshake({ t: 'hello', device_id: 'dev-ttl', protocol: 3, enroll: SECRET, meta: '' }, PORT + 2)
     const key = first.reply.device_key
     first.conn.socket.close()
 
     await new Promise((r) => setTimeout(r, 1600))
 
-    const expired = await handshake({ t: 'hello', device_id: 'dev-ttl', protocol: 2, key, meta: '' }, PORT + 2)
+    const expired = await handshake({ t: 'hello', device_id: 'dev-ttl', protocol: 3, key, meta: '' }, PORT + 2)
     assert.equal(expired.reply.t, 'error')
     assert.equal(expired.reply.code, 'key_expired', '过期要单独报错，客户端才知道该重新注册而不是提示密钥错了')
 
     // 重新注册能恢复
-    const re = await handshake({ t: 'hello', device_id: 'dev-ttl', protocol: 2, enroll: SECRET, meta: '' }, PORT + 2)
+    const re = await handshake({ t: 'hello', device_id: 'dev-ttl', protocol: 3, enroll: SECRET, meta: '' }, PORT + 2)
     assert.equal(re.reply.t, 'hello_ok')
     assert.ok(re.reply.device_key)
     assert.notEqual(re.reply.device_key, key, '重新注册必须换一枚新密钥')
@@ -1212,7 +1221,7 @@ test('房间往返：设备开房 → 手机凭密钥接入 → 双向转发', a
 
 test('手机密钥错误时拒绝接入', async () => {
   const device = await connectDevice()
-  device.send({ t: 'room_create', view_only: false })
+  device.send({ t: 'room_create', view_only: false, content_public_key: CONTENT_PUBLIC_KEY })
   const { room, key } = (await device.wait(isRoom)).link
 
   const phone = await connectPhone(room, 'wrong-key')
@@ -1228,7 +1237,7 @@ test('房间链接不含空白字符（环境变量尾随空格会毁掉扫码�
   // 带空格的地址在浏览器里表现为「域名解析到 127.0.0.1 然后卡住」，
   // 手机上就是一个扫出来打不开的二维码，排查起来毫无线索。
   const device = await connectDevice()
-  device.send({ t: 'room_create', view_only: false })
+  device.send({ t: 'room_create', view_only: false, content_public_key: CONTENT_PUBLIC_KEY })
   const { url, room, key } = (await device.wait(isRoom)).link
 
   assert.ok(!/\s/.test(url), `链接里不该有空白：${JSON.stringify(url)}`)
@@ -1244,17 +1253,41 @@ test('未知房间被拒', async () => {
   phone.socket.close()
 })
 
-test('只读房间拒绝手机回写', async () => {
+test('只读房间允许密文上行，由桌面端按策略判档', async () => {
   const device = await connectDevice()
-  device.send({ t: 'room_create', view_only: true })
+  device.send({ t: 'room_create', view_only: true, content_public_key: CONTENT_PUBLIC_KEY })
   const { room, key } = (await device.wait(isRoom)).link
 
   const phone = await connectPhone(room, key)
   assert.equal((await phone.wait(isHelloOk)).access, 'view')
 
-  phone.send({ t: 'data', tab: 't1', payload: '{"type":"prompt","message":"x"}' })
-  const error = await phone.wait((f) => f.t === 'error')
-  assert.equal(error.code, 'read_only')
+  phone.send({ t: 'data', tab: '__cmd__', payload: 'encrypted-command-frame' })
+  const forwarded = await device.wait((f) => f.t === 'data' && f.tab === '__cmd__')
+  assert.equal(forwarded.payload, 'encrypted-command-frame', 'relay 不得解密或改写命令密文')
+
+  device.socket.close()
+  phone.socket.close()
+})
+
+test('内容密钥只经 RSA 密文转交，relay 不接触明文', async () => {
+  const device = await connectDevice()
+  const link = await openRoom(device)
+  assert.equal(link.publicKey, CONTENT_PUBLIC_KEY)
+  assert.equal(JSON.stringify(link).includes('PRIVATE KEY'), false)
+
+  const phone = await connectPhone(link.room, link.key)
+  const hello = await phone.wait(isHelloOk)
+  assert.equal(hello.public_key, CONTENT_PUBLIC_KEY)
+
+  const secret = randomBytes(16).toString('base64url')
+  const wrapped = publicEncrypt({ key: CONTENT_KEYS.publicKey, oaepHash: 'sha256' }, Buffer.from(secret, 'base64url')).toString('base64')
+  phone.send({ t: 'secret_envelope', secret: wrapped })
+  const envelope = await device.wait((f) => f.t === 'secret_envelope')
+  assert.equal(envelope.secret, wrapped)
+  assert.equal(envelope.secret.includes(secret), false)
+
+  device.send({ t: 'secret_ready' })
+  assert.equal((await phone.wait((f) => f.t === 'secret_ready')).t, 'secret_ready')
 
   device.socket.close()
   phone.socket.close()
@@ -1266,7 +1299,7 @@ test('只读房间拒绝手机回写', async () => {
 
 test('可控制房间把会话请求原样转给桌面端', async () => {
   const device = await connectDevice()
-  device.send({ t: 'room_create', view_only: false })
+  device.send({ t: 'room_create', view_only: false, content_public_key: CONTENT_PUBLIC_KEY })
   const { room, key } = (await device.wait(isRoom)).link
 
   const phone = await connectPhone(room, key)
@@ -1298,7 +1331,7 @@ test('可控制房间把会话请求原样转给桌面端', async () => {
 
 test('只读房间拒绝会话请求', async () => {
   const device = await connectDevice()
-  device.send({ t: 'room_create', view_only: true })
+  device.send({ t: 'room_create', view_only: true, content_public_key: CONTENT_PUBLIC_KEY })
   const { room, key } = (await device.wait(isRoom)).link
 
   const phone = await connectPhone(room, key)
@@ -1331,7 +1364,7 @@ test('只读房间拒绝会话请求', async () => {
 
 test('链接有效期按桌面端选的档位生效，刷新换钥沿用同一档', async () => {
   const device = await connectDevice()
-  device.send({ t: 'room_create', view_only: false, code: '246813', ttl_days: 30 })
+  device.send({ t: 'room_create', view_only: false, content_public_key: CONTENT_PUBLIC_KEY, code: '246813', ttl_days: 30 })
   const room = await device.wait(isRoom)
   const days = (room.expires_at - Date.now()) / (24 * 60 * 60 * 1000)
   assert.ok(days > 29 && days < 31, `期望 30 天，实际 ${days}`)
@@ -1344,10 +1377,43 @@ test('链接有效期按桌面端选的档位生效，刷新换钥沿用同一�
   device.socket.close()
 })
 
+test('刷新二维码按桌面端当前档位续期：切到只读后新链接只能看', async () => {
+  const device = await connectDevice()
+  device.send({ t: 'room_create', view_only: false, content_public_key: CONTENT_PUBLIC_KEY, code: '246813' })
+  const first = (await device.wait(isRoom)).link
+
+  // 桌面端把档位切到只读，再点「刷新二维码」
+  device.send({ t: 'room_refresh', code: '246813', view_only: true })
+  const rotated = await device.waitNth(isRoom, 2)
+  assert.equal(rotated.view_only, true, '刷新后的房间帧必须回报只读')
+  assert.notEqual(rotated.link.key, first.key, '刷新必须换钥')
+
+  const phone = await connectPhone(rotated.link.room, rotated.link.key, { code: '246813' })
+  assert.equal((await phone.wait(isHelloOk)).access, 'view', '新链接必须是只读档')
+  phone.send({ t: 'session_open', sessionId: 'wb-123' })
+  const error = await phone.wait((f) => f.t === 'error')
+  assert.equal(error.code, 'read_only')
+
+  device.socket.close()
+  phone.socket.close()
+})
+
+test('旧桌面端的刷新帧不带档位：房间沿用原档位，不被改成可控制', async () => {
+  const device = await connectDevice()
+  device.send({ t: 'room_create', view_only: true, content_public_key: CONTENT_PUBLIC_KEY, code: '246813' })
+  await device.wait(isRoom)
+
+  device.send({ t: 'room_refresh', code: '246813' })
+  const rotated = await device.waitNth(isRoom, 2)
+  assert.equal(rotated.view_only, true, '不带 view_only 的刷新必须保持只读')
+
+  device.socket.close()
+})
+
 test('有效期档位不在白名单内：回落默认而不是放行', async () => {
   // 客户端传来的 TTL 只是建议：部署侧的上限不能被绕过
   const device = await connectDevice()
-  device.send({ t: 'room_create', view_only: false, ttl_days: 365 })
+  device.send({ t: 'room_create', view_only: false, content_public_key: CONTENT_PUBLIC_KEY, ttl_days: 365 })
   const room = await device.wait(isRoom)
   const days = (room.expires_at - Date.now()) / (24 * 60 * 60 * 1000)
   assert.ok(days < 1, `越权档位必须回落默认（默认 8 小时），实际 ${days} 天`)
@@ -1357,7 +1423,7 @@ test('有效期档位不在白名单内：回落默认而不是放行', async ()
 
 test('手机带对验证码的 hello 直接通过两步握手', async () => {
   const device = await connectDevice()
-  device.send({ t: 'room_create', view_only: false, code: '246813' })
+  device.send({ t: 'room_create', view_only: false, content_public_key: CONTENT_PUBLIC_KEY, code: '246813' })
   const { room, key } = (await device.wait(isRoom)).link
 
   // 这就是手机端「记住验证码 → 重连免重输」走的路径：hello 自带 code
@@ -1371,7 +1437,7 @@ test('手机带对验证码的 hello 直接通过两步握手', async () => {
 
 test('手机带错验证码的 hello 走 bad_code 而不是静默放行', async () => {
   const device = await connectDevice()
-  device.send({ t: 'room_create', view_only: false, code: '246813' })
+  device.send({ t: 'room_create', view_only: false, content_public_key: CONTENT_PUBLIC_KEY, code: '246813' })
   const { room, key } = (await device.wait(isRoom)).link
 
   const phone = await connectPhone(room, key, { code: '000000' })
@@ -1384,7 +1450,7 @@ test('手机带错验证码的 hello 走 bad_code 而不是静默放行', async 
 
 test('刷新二维码换密钥：旧地址立即失效', async () => {
   const device = await connectDevice()
-  device.send({ t: 'room_create', view_only: false })
+  device.send({ t: 'room_create', view_only: false, content_public_key: CONTENT_PUBLIC_KEY })
   const first = (await device.wait(isRoom)).link
 
   device.send({ t: 'room_refresh' })
@@ -1426,7 +1492,7 @@ test('房间被回收后桌面端重建：旧房间号被重定向到新房', as
   before.socket.close()
 
   // 桌面端重建：新房落地才立墓碑
-  device.send({ t: 'room_create', view_only: false })
+  device.send({ t: 'room_create', view_only: false, content_public_key: CONTENT_PUBLIC_KEY })
   const second = await device.waitNth(isRoom, 2)
   assert.notEqual(second.link.room, first.room, '重建必须是新房间号')
 
@@ -1459,7 +1525,7 @@ test('墓碑只在桌面端真的重建后才生效：主动关闭不重定向',
 
 test('会话列表索引原样转发给手机', async () => {
   const device = await connectDevice()
-  device.send({ t: 'room_create', view_only: false })
+  device.send({ t: 'room_create', view_only: false, content_public_key: CONTENT_PUBLIC_KEY })
   const { room, key } = (await device.wait(isRoom)).link
   const phone = await connectPhone(room, key)
   await phone.wait(isHelloOk)
@@ -1475,7 +1541,7 @@ test('会话列表索引原样转发给手机', async () => {
 
 test('桌面端断线保留房间：手机不掉线、重连免换链接', async () => {
   const device = await connectDevice({ deviceId: 'dev-keep' })
-  device.send({ t: 'room_create', view_only: false })
+  device.send({ t: 'room_create', view_only: false, content_public_key: CONTENT_PUBLIC_KEY })
   const { room, key } = (await device.wait(isRoom)).link
   const phone = await connectPhone(room, key)
   await phone.wait(isHelloOk)
@@ -1498,7 +1564,7 @@ test('桌面端断线保留房间：手机不掉线、重连免换链接', async
 
   // 桌面端重连 room_create 拿回的是同一个房间（roomId 与 key 都不变）
   const back = await connectDevice({ deviceId: 'dev-keep' })
-  back.send({ t: 'room_create', view_only: false })
+  back.send({ t: 'room_create', view_only: false, content_public_key: CONTENT_PUBLIC_KEY })
   const revived = (await back.wait(isRoom)).link
   assert.equal(revived.room, room, '重连必须复用原房间，链接不变')
   assert.equal(revived.key, key, '重连不换钥')
@@ -1507,7 +1573,7 @@ test('桌面端断线保留房间：手机不掉线、重连免换链接', async
 
 test('桌面端断线期间手机保持在线，重连后数据继续转发', async () => {
   const device = await connectDevice({ deviceId: 'dev-resume' })
-  device.send({ t: 'room_create', view_only: false })
+  device.send({ t: 'room_create', view_only: false, content_public_key: CONTENT_PUBLIC_KEY })
   const { room, key } = (await device.wait(isRoom)).link
   const phone = await connectPhone(room, key)
   await phone.wait(isHelloOk)
@@ -1515,7 +1581,7 @@ test('桌面端断线期间手机保持在线，重连后数据继续转发', as
 
   // 手机连接没有被断掉：桌面回来后同一房间恢复下发
   const back = await connectDevice({ deviceId: 'dev-resume' })
-  back.send({ t: 'room_create', view_only: false })
+  back.send({ t: 'room_create', view_only: false, content_public_key: CONTENT_PUBLIC_KEY })
   await back.wait(isRoom)
   back.send({ t: 'data', tab: 't1', payload: '"ping"' })
   const got = await phone.wait((f) => f.t === 'data' && f.payload === '"ping"')
@@ -1726,7 +1792,7 @@ test('房间帧带到期时间，刷新后往后推', async () => {
   const quick = await startRelay(PORT + 4, { ROOM_TTL_MS: '3600000', CONNECT_PER_MIN: '5000' })
   try {
     const device = await connectDevice({ deviceId: 'dev-exp2', port: PORT + 4 })
-    device.send({ t: 'room_create', view_only: false })
+    device.send({ t: 'room_create', view_only: false, content_public_key: CONTENT_PUBLIC_KEY })
     const first = await device.wait(isRoom)
     assert.ok(first.expires_at > Date.now(), '建房帧必须带到期时间，否则桌面端没法提前提醒')
 
@@ -1780,7 +1846,7 @@ test('房间全都在用时拒绝新建，而不是硬踢一间', async () => {
     const phone = await connectPhone(room, key, { port: PORT + 6 })
     await phone.wait(isHelloOk)
 
-    b.send({ t: 'room_create', view_only: false })
+    b.send({ t: 'room_create', view_only: false, content_public_key: CONTENT_PUBLIC_KEY })
     const err = await b.wait((f) => f.t === 'error')
     assert.equal(err.code, 'too_many_rooms')
 
@@ -1797,12 +1863,12 @@ test('建房过于频繁被限流', async () => {
   const tight = await startRelay(PORT + 7, { ROOM_CREATE_PER_MIN: '3', CONNECT_PER_MIN: '5000', MAX_ROOMS: '64' })
   try {
     const device = await connectDevice({ deviceId: 'dev-rl', port: PORT + 7 })
-    for (let i = 0; i < 3; i += 1) device.send({ t: 'room_create', view_only: false })
+    for (let i = 0; i < 3; i += 1) device.send({ t: 'room_create', view_only: false, content_public_key: CONTENT_PUBLIC_KEY })
     await device.waitNth(isRoom, 3).catch((error) => {
       throw new Error(`${error.message}｜实收帧：${device.frames.map((f) => f.t).join(',')}`)
     })
 
-    device.send({ t: 'room_create', view_only: false })
+    device.send({ t: 'room_create', view_only: false, content_public_key: CONTENT_PUBLIC_KEY })
     const err = await device.wait((f) => f.t === 'error')
     assert.equal(err.code, 'rate_limited')
     device.socket.close()
@@ -1853,7 +1919,7 @@ test('建连过于频繁被限流', async () => {
   try {
     let limited = null
     for (let i = 0; i < 6 && !limited; i += 1) {
-      const { reply } = await handshake({ t: 'hello', role: 'phone', room: 'nope', key: 'nope', protocol: 2 }, PORT + 9)
+      const { reply } = await handshake({ t: 'hello', role: 'phone', room: 'nope', key: 'nope', protocol: 3 }, PORT + 9)
       if (reply.t === 'error' && reply.code === 'rate_limited') limited = reply
     }
     assert.ok(limited, '连续建连超过阈值后必须被限流')
@@ -2031,12 +2097,12 @@ test('房间验证码必须是 6 位数字，1 位码会被拒', async () => {
   // 空串则整个房间**没有任何第二因子**——而界面上还亮着验证码。
   const device = await connectDevice({ deviceId: 'dev-code-shape' })
 
-  device.send({ t: 'room_create', view_only: false, code: '1' })
+  device.send({ t: 'room_create', view_only: false, content_public_key: CONTENT_PUBLIC_KEY, code: '1' })
   const bad = await device.wait((f) => f.t === 'error' || f.t === 'room')
   assert.equal(bad.t, 'error', '1 位验证码应被拒')
   assert.equal(bad.code, 'invalid_code')
 
-  device.send({ t: 'room_create', view_only: false, code: '246813' })
+  device.send({ t: 'room_create', view_only: false, content_public_key: CONTENT_PUBLIC_KEY, code: '246813' })
   const good = await device.wait((f) => f.t === 'error' || f.t === 'room')
   assert.equal(good.t, 'room', '6 位数字应放行')
 
@@ -2099,11 +2165,11 @@ test('设备标识为空或超长时拒绝', async () => {
   // 空串更早就被 `if (frame.role === 'device' || frame.device_id)` 判成非桌面端，
   // 落到 unknown_role；超长的则会走进设备分支被 bad_device_id 拦下。
   // 两条都拒，代码不同但语义一致，所以只断言「被拒」。
-  const empty = await handshake({ t: 'hello', device_id: '', protocol: 2, enroll: SECRET, meta: '' })
+  const empty = await handshake({ t: 'hello', device_id: '', protocol: 3, enroll: SECRET, meta: '' })
   assert.equal(empty.reply.t, 'error')
   assert.equal(empty.reply.code, 'unknown_role')
 
-  const long = await handshake({ t: 'hello', device_id: 'd'.repeat(200), protocol: 2, enroll: SECRET, meta: '' })
+  const long = await handshake({ t: 'hello', device_id: 'd'.repeat(200), protocol: 3, enroll: SECRET, meta: '' })
   assert.equal(long.reply.t, 'error')
   assert.equal(long.reply.code, 'bad_device_id')
 })
@@ -2115,7 +2181,7 @@ test('注册尝试过于频繁被限流', async () => {
     let limited = null
     for (let i = 0; i < 5 && !limited; i += 1) {
       const { reply } = await handshake(
-        { t: 'hello', device_id: `dev-enroll-${i}`, protocol: 2, enroll: 'guess', meta: '' },
+        { t: 'hello', device_id: `dev-enroll-${i}`, protocol: 3, enroll: 'guess', meta: '' },
         PORT + 12,
       )
       if (reply.t === 'error' && reply.code === 'rate_limited') limited = reply
@@ -2131,10 +2197,10 @@ test('设备数量达上限后拒绝新设备', async () => {
   const tiny = await startRelay(PORT + 13, { MAX_DEVICES: '2', CONNECT_PER_MIN: '5000', ENROLL_ATTEMPT_PER_MIN: '5000' })
   try {
     for (const id of ['dev-cap-1', 'dev-cap-2']) {
-      const { reply } = await handshake({ t: 'hello', device_id: id, protocol: 2, enroll: SECRET, meta: '' }, PORT + 13)
+      const { reply } = await handshake({ t: 'hello', device_id: id, protocol: 3, enroll: SECRET, meta: '' }, PORT + 13)
       assert.equal(reply.t, 'hello_ok', `${id} 应注册成功`)
     }
-    const extra = await handshake({ t: 'hello', device_id: 'dev-cap-3', protocol: 2, enroll: SECRET, meta: '' }, PORT + 13)
+    const extra = await handshake({ t: 'hello', device_id: 'dev-cap-3', protocol: 3, enroll: SECRET, meta: '' }, PORT + 13)
     assert.equal(extra.reply.t, 'error')
     assert.equal(extra.reply.code, 'too_many_devices')
   } finally {
@@ -2425,11 +2491,11 @@ describe('按注册码分桶', () => {
     try {
       const a = await connect(port)
       await a.open()
-      a.send({ t: 'hello', device_id: 'dev-a', protocol: 2, enroll: codeA, meta: 'test' })
+      a.send({ t: 'hello', device_id: 'dev-a', protocol: 3, enroll: codeA, meta: 'test' })
       await a.wait((f) => f.t === 'hello_ok')
       const b = await connect(port)
       await b.open()
-      b.send({ t: 'hello', device_id: 'dev-b', protocol: 2, enroll: codeB, meta: 'test' })
+      b.send({ t: 'hello', device_id: 'dev-b', protocol: 3, enroll: codeB, meta: 'test' })
       await b.wait((f) => f.t === 'hello_ok')
 
       // A 推送：B 不该收到广播（不同桶）
@@ -2478,11 +2544,11 @@ describe('按注册码分桶', () => {
     try {
       const a = await connect(port)
       await a.open()
-      a.send({ t: 'hello', device_id: 'dev-a2', protocol: 2, enroll: code, meta: 'test' })
+      a.send({ t: 'hello', device_id: 'dev-a2', protocol: 3, enroll: code, meta: 'test' })
       await a.wait((f) => f.t === 'hello_ok')
       const b = await connect(port)
       await b.open()
-      b.send({ t: 'hello', device_id: 'dev-b2', protocol: 2, enroll: code, meta: 'test' })
+      b.send({ t: 'hello', device_id: 'dev-b2', protocol: 3, enroll: code, meta: 'test' })
       await b.wait((f) => f.t === 'hello_ok')
 
       a.send({ t: 'models_push', base_revision: 0, force: false, payload: 'shared-config' })
@@ -2621,12 +2687,12 @@ test('会话包按注册码分桶：另一把码下的设备看不到也取不�
   try {
     const a = await connect(port)
     await a.open()
-    a.send({ t: 'hello', device_id: 'dev-code-a', protocol: 2, enroll: codeA.secret, enroll_id: codeA.id, meta: 'test' })
+    a.send({ t: 'hello', device_id: 'dev-code-a', protocol: 3, enroll: codeA.secret, enroll_id: codeA.id, meta: 'test' })
     await a.wait((f) => f.t === 'hello_ok')
 
     const b = await connect(port)
     await b.open()
-    b.send({ t: 'hello', device_id: 'dev-code-b', protocol: 2, enroll: codeB.secret, enroll_id: codeB.id, meta: 'test' })
+    b.send({ t: 'hello', device_id: 'dev-code-b', protocol: 3, enroll: codeB.secret, enroll_id: codeB.id, meta: 'test' })
     await b.wait((f) => f.t === 'hello_ok')
 
     const payload = fakeCipher(600)
@@ -3080,5 +3146,128 @@ describe('网页版本管理面板接口', () => {
     } finally {
       rmSync(site, { recursive: true, force: true })
     }
+  })
+})
+
+describe('网页包上线前验签', () => {
+  const ADMIN_PASSWORD = 'web-sign-secret'
+  const VERSION = '2.0.0'
+  const ASSET = `remote-web-${VERSION}.tar.gz`
+  /** 假 release 的「文件名 → 内容」表；用例按需增删包体、清单与签名。 */
+  const files = new Map()
+  let releaseServer
+  let relay
+  let base
+  let cookie
+  let privateKey
+  let publicKeyB64
+  let bundle
+
+  before(async () => {
+    const pair = generateKeyPairSync('ed25519')
+    privateKey = pair.privateKey
+    publicKeyB64 = Buffer.from(pair.publicKey.export({ format: 'jwk' }).x, 'base64url').toString('base64')
+
+    // 真实的 tar.gz：解包后 version.json 的 semver 必须与包名对得上
+    const site = mkdtempSync(join(tmpdir(), 'omp-relay-sign-src-'))
+    const tarball = join(mkdtempSync(join(tmpdir(), 'omp-relay-sign-tgz-')), ASSET)
+    writeFileSync(join(site, 'version.json'), JSON.stringify({ semver: VERSION }))
+    writeFileSync(join(site, 'index.html'), `<h1>${VERSION}</h1>`)
+    execFileSync('tar', ['-czf', tarball, '-C', site, '.'])
+    bundle = readFileSync(tarball)
+    rmSync(site, { recursive: true, force: true })
+    files.set(ASSET, bundle)
+
+    releaseServer = createServer((req, res) => {
+      const content = files.get(String(req.url).split('/').pop())
+      if (!content) {
+        res.writeHead(404).end()
+        return
+      }
+      res.end(content)
+    })
+    await new Promise((resolve) => releaseServer.listen(0, '127.0.0.1', resolve))
+
+    const publicDir = mkdtempSync(join(tmpdir(), 'omp-relay-sign-web-'))
+    mkdirSync(join(publicDir, 'current'), { recursive: true })
+    writeFileSync(join(publicDir, 'current', 'version.json'), JSON.stringify({ semver: '1.0.0' }))
+    writeFileSync(join(publicDir, 'current', 'index.html'), '<h1>1.0.0</h1>')
+
+    relay = await startRelay(PORT + 28, {
+      DEVICE_SECRET: '',
+      ENROLL_KEYS_FILE: join(tmpdir(), `omp-relay-sign-keys-${process.pid}.json`),
+      DEVICES_FILE: join(tmpdir(), `omp-relay-sign-dev-${process.pid}.json`),
+      ADMIN_PASSWORD_HASH: hashKey(ADMIN_PASSWORD),
+      ADMIN_ALLOW_CIDR: '127.0.0.0/8',
+      PUBLIC_DIR: publicDir,
+      WEB_RELEASE_URL: `http://127.0.0.1:${releaseServer.address().port}/releases/download/v{version}/remote-web-{version}.tar.gz`,
+      // 测试密钥：真公钥的私钥不在仓库里，成功路径只能用临时密钥对来验
+      WEB_UPDATE_PUBKEY_B64: publicKeyB64,
+      CONNECT_PER_MIN: '5000',
+      TRUST_PROXY: '1',
+    })
+    base = `http://127.0.0.1:${PORT + 28}`
+    const login = await fetch(`${base}/admin/api/login`, {
+      method: 'POST',
+      headers: { 'x-real-ip': '127.0.0.1', 'content-type': 'application/json' },
+      body: JSON.stringify({ password: ADMIN_PASSWORD }),
+    })
+    cookie = login.headers.get('set-cookie').split(';')[0]
+  })
+
+  after(() => {
+    relay.proc.stdin?.end(); relay.proc.killRelay?.()
+    releaseServer.close()
+  })
+
+  const auth = () => ({ cookie, 'x-real-ip': '127.0.0.1' })
+  const stage = () =>
+    fetch(`${base}/admin/api/web-version/stage`, {
+      method: 'POST',
+      headers: { ...auth(), 'content-type': 'application/json' },
+      body: JSON.stringify({ version: VERSION }),
+    })
+  const stagedVersion = async () =>
+    (await (await fetch(`${base}/admin/api/web-version`, { headers: auth() })).json()).staged?.version ?? null
+  /** 写出带签名的清单：条目按传入的文件表计算哈希，格式同发布脚本。 */
+  const publishManifest = (entries) => {
+    const manifest = entries.map(([name, bytes]) => `${createHash('sha256').update(bytes).digest('hex')}  ${name}`).join('\n') + '\n'
+    files.set('SHA256SUMS', manifest)
+    files.set('SHA256SUMS.sig', `${sign(null, Buffer.from(manifest, 'utf8'), privateKey).toString('base64')}\n`)
+  }
+
+  test('release 上没有签名清单：拒绝，且什么都不暂存', async () => {
+    const res = await stage()
+    assert.equal(res.status, 400)
+    assert.equal((await res.json()).error, 'unverified_bundle')
+    assert.equal(await stagedVersion(), null)
+  })
+
+  test('清单有效但包被替换：拒绝', async () => {
+    publishManifest([[ASSET, bundle]])
+    files.set(ASSET, Buffer.concat([bundle, Buffer.from('tampered')]))
+    const res = await stage()
+    assert.equal(res.status, 400)
+    assert.match((await res.json()).reason, /哈希/)
+  })
+
+  test('签名不是我们的密钥：拒绝', async () => {
+    const { privateKey: stranger } = generateKeyPairSync('ed25519')
+    files.set(
+      'SHA256SUMS.sig',
+      `${sign(null, Buffer.from(files.get('SHA256SUMS'), 'utf8'), stranger).toString('base64')}\n`,
+    )
+    const res = await stage()
+    assert.equal(res.status, 400)
+    assert.match((await res.json()).reason, /签名无效/)
+  })
+
+  test('签名有效且哈希一致：放行并暂存', async () => {
+    files.set(ASSET, bundle)
+    publishManifest([[ASSET, bundle]])
+    const res = await stage()
+    assert.equal(res.status, 200)
+    assert.equal((await res.json()).staged.version, VERSION)
+    assert.equal(await stagedVersion(), VERSION)
   })
 })

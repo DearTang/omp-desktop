@@ -9,7 +9,8 @@ import { useNow } from '@/composables/useNow'
 import { useViewActive } from '@/composables/useViewActive'
 import { MyIcon, MyTooltip } from '@/components/MyUI'
 import AppImageViewer from '@/components/AppImageViewer.vue'
-import type { ToolCallView } from '@/services/omp/transcript'
+import type { BrowserDetailsView, ToolCallView } from '@/services/omp/transcript'
+import type { ToolCollapseState } from '@/services/omp/transcript-collapse'
 import { useImageSrcs } from '@/composables/useImageSrcs'
 import { statusCssStyle, toolStatusSemantics } from '@/services/omp/status-semantics'
 import TranscriptRawOutput from './TranscriptRawOutput.vue'
@@ -34,6 +35,9 @@ const props = withDefaults(
      * 单向 prop：值由消息流持有，本卡脱离全局控制时不回写（见 ownForce）。
      */
     force?: boolean | null
+    remoteSession?: boolean
+    /** 虚拟滚动恢复的用户选择；存在时优先于全局 force 与默认折叠 */
+    controlledExpanded?: boolean
   }>(),
   {
     // 两个都必须显式写：Boolean 类型的可选 prop，Vue 在 withDefaults 里会按
@@ -42,9 +46,11 @@ const props = withDefaults(
     //（`?? ownExpanded` 走不到，因为 force 恒是 false 而不是空）。
     defaultExpanded: false,
     force: undefined,
+    controlledExpanded: undefined,
+    remoteSession: false,
   },
 )
-const emit = defineEmits<{ 'open-file': [path: string] }>()
+const emit = defineEmits<{ 'open-file': [path: string]; 'expanded-change': [expanded: boolean]; 'open-preview': [details: BrowserDetailsView] }>()
 const { t } = useLocale()
 
 /** 视图激活态：切走的视图被 keep-alive 缓存，卡片不该继续每秒跳动 */
@@ -67,6 +73,7 @@ const ownForce = ref<boolean | null | undefined>(undefined)
 /** 自身状态的初值取自 defaultExpanded（老轮次默认收起来），只读一次 */
 const ownExpanded = ref(props.defaultExpanded)
 const expanded = computed(() => {
+  if (props.controlledExpanded !== undefined) return props.controlledExpanded
   const forced = ownForce.value !== undefined ? ownForce.value : props.force
   return forced ?? ownExpanded.value
 })
@@ -81,6 +88,7 @@ function toggleExpanded(): void {
   const wasExpanded = expanded.value
   ownForce.value = null
   ownExpanded.value = !wasExpanded
+  emit('expanded-change', !wasExpanded)
 }
 
 /* ---------- 工具结果图片（read/inspect_image 读图、bash 终端图形、generate_image） ---------- */
@@ -477,6 +485,16 @@ const stateLabel = computed(() => {
       @click="emit('open-file', filePath)"
     >
       <MyIcon name="Share" />
+    </button>
+    <button
+      v-if="props.tool.browserDetails && !props.remoteSession"
+      type="button"
+      class="tool-open"
+      :title="t('omp.browserPreviewOpen')"
+      :aria-label="t('omp.browserPreviewOpen')"
+      @click="emit('open-preview', props.tool.browserDetails)"
+    >
+      <MyIcon name="Globe" />
     </button>
     <div v-if="expanded" class="tool-body">
       <template v-if="askPairs">

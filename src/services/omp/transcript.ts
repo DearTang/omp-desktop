@@ -174,6 +174,34 @@ function trimToLimit<T>(list: T[], limit: number): number {
   return removed
 }
 
+export interface BrowserScreenshotView {
+  dest: string
+  mimeType?: string
+  bytes?: number
+}
+
+export interface BrowserDetailsView {
+  url?: string
+  screenshots?: BrowserScreenshotView[]
+}
+
+export function parseBrowserDetails(value: unknown): BrowserDetailsView | undefined {
+  if (!isRecord(value)) return undefined
+  const screenshots = Array.isArray(value.screenshots)
+    ? value.screenshots.flatMap((item) => {
+        if (!isRecord(item) || typeof item.dest !== 'string' || !item.dest) return []
+        return [{
+          dest: item.dest,
+          ...(typeof item.mimeType === 'string' ? { mimeType: item.mimeType } : {}),
+          ...(typeof item.bytes === 'number' ? { bytes: item.bytes } : {}),
+        }]
+      })
+    : undefined
+  const url = typeof value.url === 'string' ? value.url : undefined
+  if (!url && !screenshots?.length) return undefined
+  return { ...(url ? { url } : {}), ...(screenshots?.length ? { screenshots } : {}) }
+}
+
 export interface ToolCallView {
   id: string
   name: string
@@ -202,6 +230,8 @@ export interface ToolCallView {
    * 成一段 JSON 塞进 output，用户在工具卡片里看到的是一坨 base64/引用而不是图片。
    */
   images?: ChatMessageImage[]
+  /** omp 内建 browser 的 URL 与最近截图（只从 browser 工具结果提取） */
+  browserDetails?: BrowserDetailsView
   /**
    * 工具输出被 omp 裁剪的元数据（18.16 Unreleased 起出现在
    * `tool_execution_end.result.details.meta.truncation`）。
@@ -2455,6 +2485,11 @@ function applyToolEventGroup(state: TranscriptState, frame: RawFrame, type: stri
   // 图片部分单独收（read/inspect_image 读图、bash 提取终端图形、generate_image 生成图）
   const images = toolResultImages(result)
         if (images.length) tool.images = images
+        if (tool.name.toLowerCase() === 'browser') {
+          const browser = parseBrowserDetails(isRecord(result) ? result.details : undefined)
+          if (browser) tool.browserDetails = browser
+          else delete tool.browserDetails
+        }
         tool.status = toolTerminalStatus(
           bool(frame, 'success'),
           bool(frame, 'isError'),
@@ -2466,6 +2501,11 @@ function applyToolEventGroup(state: TranscriptState, frame: RawFrame, type: stri
         const truncation = parseToolTruncation(isRecord(result) ? result.details : undefined)
         if (truncation) tool.truncation = truncation
         else delete tool.truncation
+        if (tool.name.toLowerCase() === 'browser') {
+          const browser = parseBrowserDetails(isRecord(result) ? result.details : undefined)
+          if (browser) tool.browserDetails = browser
+          else delete tool.browserDetails
+        }
         // 结束时刻（客户端时钟）：轮计时证据之一（被打断的轮里它常晚于最后一条消息的 completedAt）
         tool.endedAt = Date.now()
         tool.lastActivityAt = tool.endedAt

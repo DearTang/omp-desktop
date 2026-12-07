@@ -122,9 +122,23 @@ describe('远程事件通道白名单', () => {
     expect(remoteEventChannelAllowed('omp-frame')).toBe(false)
   })
 
-  it('日志 / 退出 / 远程状态 / PTY 流放行', () => {
-    for (const channel of ['omp-log', 'omp-exit', 'remote://status', 'pty-output', 'pty-exit']) {
+  it('日志 / 退出 / 长命令回执 / PTY 流放行', () => {
+    for (const channel of ['omp-log', 'omp-exit', 'remote://cmd:req-1', 'pty-output', 'pty-exit']) {
       expect(remoteEventChannelAllowed(channel), channel).toBe(true)
+    }
+  })
+
+  it('桌面内部的远程事件不放行：状态帧带着注册码与同步口令', () => {
+    for (const channel of [
+      'remote://status',
+      'remote://lockout',
+      'remote://session-request',
+      'remote://cmd-request',
+      'remote://models-updated',
+      'remote://session-started',
+      'remote://',
+    ]) {
+      expect(remoteEventChannelAllowed(channel), channel).toBe(false)
     }
   })
 
@@ -134,8 +148,8 @@ describe('远程事件通道白名单', () => {
     for (const channel of ['pty-output', 'pty-exit']) {
       expect(remoteEventChannelAllowed(channel, true), channel).toBe(false)
     }
-    // 日志与状态是只读房间的必需信息，收紧 PTY 不连带误伤它们
-    for (const channel of ['omp-log', 'omp-exit', 'remote://status']) {
+    // 日志与长命令回执是只读房间的必需信息，收紧 PTY 不连带误伤它们
+    for (const channel of ['omp-log', 'omp-exit', 'remote://cmd:req-1']) {
       expect(remoteEventChannelAllowed(channel, true), channel).toBe(true)
     }
   })

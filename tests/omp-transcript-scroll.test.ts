@@ -318,6 +318,58 @@ describe('消息流贴底跟随', () => {
 
     wrapper.unmount()
   })
+
+  it('新消息不重置「完整渲染」，切回虚拟化时保留阅读位置', async () => {
+    const session = makeSession()
+    const push = (count: number) => {
+      for (let i = 0; i < count; i += 1) {
+        const n = session.state.messages.length
+        session.state.messages.push({
+          id: `m-${n}`,
+          role: 'assistant',
+          text: '回答',
+          thinking: '',
+          tools: [],
+          streaming: false,
+          timestamp: 0,
+        })
+      }
+    }
+    push(130)
+    const wrapper = mountPane(session)
+    await nextTick()
+
+    const el = wrapper.find('.message-list').element as HTMLElement
+    const geo = fakeScroll(el, 500)
+    geo.grow(2000)
+    geo.scrollToBottom()
+    el.dispatchEvent(new Event('scroll'))
+    await nextTick()
+
+    // 用户上翻一屏：脱离跟随
+    el.dispatchEvent(new Event('wheel'))
+    geo.setTop(700)
+    el.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    expect(hasBackToBottom(wrapper)).toBe(true)
+
+    const toggle = wrapper.find('.transcript-render-mode')
+    await toggle.trigger('click')
+    await nextTick()
+    expect(toggle.attributes('aria-pressed')).toBe('true')
+
+    // 新消息到达：用户的「完整渲染」选择不能被行数 watch 重置
+    push(1)
+    await nextTick()
+    expect(wrapper.find('.transcript-render-mode').attributes('aria-pressed')).toBe('true')
+
+    // 关掉完整渲染：停在用户正在读的位置，不强制拽回底部
+    await wrapper.find('.transcript-render-mode').trigger('click')
+    await nextTick()
+    expect(geo.getTop()).toBe(700)
+
+    wrapper.unmount()
+  })
 })
 
 describe('消息流排版与 ZCode 的对齐口径', () => {

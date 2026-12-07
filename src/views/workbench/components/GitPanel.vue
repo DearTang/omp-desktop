@@ -1119,6 +1119,8 @@ watch(
                   :loading="diffLoadingKey === diffKey(change.section, change.path)"
                   :diff="diffs[diffKey(change.section, change.path)] ?? null"
                   :error="diffErrors[diffKey(change.section, change.path)] ?? ''"
+                  :workspace="workspace"
+                  :section="change.section"
                 />
               </div>
             </section>
@@ -1160,6 +1162,8 @@ watch(
                   :loading="diffLoadingKey === diffKey('branch', change.path)"
                   :diff="diffs[diffKey('branch', change.path)] ?? null"
                   :error="diffErrors[diffKey('branch', change.path)] ?? ''"
+                  :workspace="workspace"
+                  section="branch"
                 />
               </div>
             </section>

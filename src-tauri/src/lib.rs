@@ -40,6 +40,7 @@ mod prompt_index;
 mod proxy;
 mod redact;
 mod secret_store;
+mod project_preview;
 mod pty;
 mod quota;
 mod remote;
@@ -60,6 +61,7 @@ mod sync_crypto;
 pub mod system;
 mod transcript_output;
 mod tray;
+mod update_sign;
 mod usage;
 mod visibility;
 mod wallpaper;
@@ -302,6 +304,7 @@ pub fn run() {
                 agent::agent_start,
                 agent::agent_send,
                 agent::agent_stop,
+                project_preview::open_project_preview,
                 approval_overlay::set_approval_overlay,
                 approval_overlay::set_plan_pending,
                 approval_overlay::set_session_mcp_allowed,

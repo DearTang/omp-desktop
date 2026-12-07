@@ -1623,6 +1623,7 @@ fn run_actor(
             model: policy.model.clone(),
             resume: None,
             thinking: policy.thinking.clone(),
+            max_cost: None,
             cli_flags: None,
             // 工作流 actor 不继承项目的附加工作区目录：它的权限模型是
             // 「cwd + 工具白名单」收紧过的，多根会让边界说不清

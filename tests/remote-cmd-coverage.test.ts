@@ -98,6 +98,7 @@ describe('远程命令白名单覆盖率', () => {
       'remote_git_status',
       'remote_git_diff',
       'remote_sessions_list',
+      'open_project_preview',
       'hermes_config_get',
       'hermes_config_save',
       'hermes_gateway_attach',

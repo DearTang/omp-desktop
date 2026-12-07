@@ -180,6 +180,17 @@ mod tests {
     }
 
     #[test]
+    fn external_content_windows_cannot_call_app_commands() {
+        for label in ["login-capture-zhipu", "project-preview"] {
+            for command in ["read_models_config", "agent_start", "pty_start", "open_login_capture"] {
+                let error = authorize_command(command, label)
+                    .expect_err("external content must never inherit main-window commands");
+                assert!(error.contains("权限拒绝"), "{error}");
+            }
+        }
+    }
+
+    #[test]
     fn unknown_window_labels_are_denied_by_default() {
         for command in ["agent_start", "pty_start", "last_quota", "show_main_window"] {
             let error = authorize_command(command, "future-auxiliary")

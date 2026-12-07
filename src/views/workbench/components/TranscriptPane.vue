@@ -9,7 +9,10 @@
  * 地方站。顶栏名称框的单击在本组件里体现为状态条的展开/收起。
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { buildRowOffsets, computeVisibleRange, updateRowHeight, type VisibleRange } from '@/services/omp/transcript-viewport'
+import { patchMessageCollapse, readMessageCollapse, type MessageCollapsePatch } from '@/services/omp/transcript-collapse'
 import { useSessionUi } from './session-ui-state'
+import type { BrowserDetailsView } from '@/services/omp/transcript'
 import { pendingJumpOf, takePendingJump } from './pending-jump'
 import { useLocale } from '@/composables/useLocale'
 import { MyButton, MyIcon, MyPopover, MyResultState, MyTag, MyTooltip, confirmDialog, toast } from '@/components/MyUI'
@@ -33,6 +36,14 @@ import CapabilityPanel from './CapabilityPanel.vue'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import MessageRow from './MessageRow.vue'
 import QuestionHistoryPanel from './QuestionHistoryPanel.vue'
+
+const VIRTUALIZE_AFTER = 120
+const VIRTUAL_OVERSCAN_PX = 480
+const VIRTUAL_FALLBACK_HEIGHT = 112
+/** 与 .message-content 的 $space-4 一致；测高必须把行间 gap 计入前缀。 */
+const VIRTUAL_ROW_GAP_PX = 16
+/** 容器高度；未挂载时由 WINDOW_MIN 兜底。 */
+const viewportHeight = ref(0)
 
 /** 用量账本轮询间隔：Rust 侧只读新增字节，开销很小。空闲 30s 足够；
  *  回合进行中缩短到 3s——账本里的当前轮耗时要跟着流式消息往前走，
@@ -74,6 +85,8 @@ const emit = defineEmits<{
   'toggle-btw': []
   /** 工具卡上的文件路径：父组件打开 Git 面板并定位到该文件 */
   'open-file': [path: string]
+  /** browser 工具给出 URL/截图：父组件打开私网预览侧窗 */
+  'open-preview': [details: BrowserDetailsView]
   /** 能力面板里翻转某 MCP 服务器的「本会话」开关；宿主写覆盖表并重启会话。
    *  第三参 `unlisted`：该服务器全局停用，宿主要先写 enabledServers 名单解禁 */
   'toggle-session-mcp': [name: string, allowed: boolean, unlisted: boolean]
@@ -267,80 +280,139 @@ const messageRows = computed(() => {
   }))
 })
 
-/* ---------- 渲染窗口化：只渲染 N 条 ----------
- * 长会话（历史一次最多 1600 条）全量渲染代价随条数线性走：打开瞬间上千次
- * markdown 解析、数万 DOM 节点。默认只渲染最近若干条，向上翻时
- * 「加载更早」按页补（保持滚动位置）。
- *
- * 窗口是**带偏移的切片**而不是「末尾 N 条」：跳到靠前的问题时要把目标挪进
- * 窗口，而不是把「目标到末尾」整段渲染出来——长会话里那是上千行，markdown
- * 解析与代码高亮会把主线程堵死，而 scrollIntoView 排在渲染之后的 nextTick 里，
- * 表现就是「点了问题没反应」。
- *
- * 窗口大小按**容器高度**自适应：一条消息的高度随内容变化很大（工具卡几十行、
- * 纯文本一两行），固定 80 条在窄窗口下溢出一屏、在宽窗口下又填不满。
- * 估算是「按最小行高算能放几行 + 余量」——宁可多渲染几条（多渲染只是浪费，
- * 少渲染会让用户看到空白），也不能少到装不满视口。 */
-const WINDOW_MIN = 40
-const WINDOW_MAX = 400
-/** 估算一条消息的最小高度（px）：纯文本行 + 内边距 */
-const ROW_MIN_HEIGHT = 48
-/** 一屏的行数余量：多渲染这些行，避免容器高度变化时立刻露出空白 */
-const WINDOW_ROWS_SLACK = 1.5
-
-/** 容器高度（px）；未挂载时为 0，由 WINDOW_MIN 兜底 */
-const viewportHeight = ref(0)
-
-/** 窗口条数：按容器高度估算，并夹在 [WINDOW_MIN, WINDOW_MAX] */
-const windowSize = computed(() => {
-  if (viewportHeight.value <= 0) return WINDOW_MIN
-  const rows = Math.ceil((viewportHeight.value * WINDOW_ROWS_SLACK) / ROW_MIN_HEIGHT)
-  return Math.min(WINDOW_MAX, Math.max(WINDOW_MIN, rows))
+/* ---------- 视口虚拟化：短会话完整渲染，长会话只挂载视口附近 ----------
+ * 行高由 ResizeObserver 实测，前缀和供二分与上下占位。短会话不启用，
+ * 避免为几十条消息引入测量抖动。 */
+const renderAllMessages = ref(false)
+const virtualEnabled = computed(() => !renderAllMessages.value && messageRows.value.length > VIRTUALIZE_AFTER)
+const measuredHeights = ref<number[]>([])
+const rowOffsets = shallowRef(buildRowOffsets([]).offsets)
+const collapseStateVersion = ref(0)
+function collapseStateFor(messageId: string) {
+  void collapseStateVersion.value
+  return readMessageCollapse(props.session.tabId, messageId)
+}
+const visibleRange = ref<VisibleRange>({ start: 0, end: 0, visibleStart: 0, visibleEnd: 0 })
+const windowSize = computed(() => viewportHeight.value <= 0 ? 20 : Math.max(1, Math.ceil(viewportHeight.value / VIRTUAL_FALLBACK_HEIGHT)))
+const renderedRows = computed(() => {
+  if (!virtualEnabled.value) return messageRows.value
+  const offsets = rowOffsets.value
+  if (offsets.length <= 1) {
+    const start = Math.max(0, messageRows.value.length - windowSize.value)
+    return messageRows.value.slice(start)
+  }
+  return messageRows.value.slice(visibleRange.value.start, visibleRange.value.end)
+})
+const topSpacerHeight = computed(() => virtualEnabled.value ? (rowOffsets.value[visibleRange.value.start] ?? 0) : 0)
+const bottomSpacerHeight = computed(() => {
+  if (!virtualEnabled.value) return 0
+  const offsets = rowOffsets.value
+  return Math.max(0, (offsets.at(-1) ?? 0) - (offsets[visibleRange.value.end] ?? 0))
 })
 
-const renderCount = ref(WINDOW_MIN)
-/** 窗口起点：null = 贴着末尾（跟随新消息）；定位到历史位置时为具体下标 */
-const windowStart = ref<number | null>(null)
+let scrollFrame = 0
+let jumpTimer = 0
+const rowObservers = new Map<string, ResizeObserver>()
 
-/** 窗口起点（越界收敛回合法范围；null 表示始终贴末尾） */
-const windowStartIndex = computed(() => {
-  const tail = Math.max(0, messageRows.value.length - renderCount.value)
-  return windowStart.value === null ? tail : Math.min(windowStart.value, tail)
-})
+/** 重建虚拟行占位与高度表；不动用户的渲染模式选择（那是 resetVirtualRows 的职责） */
+function rebuildRowPlaceholders(): void {
+  for (const observer of rowObservers.values()) observer.disconnect()
+  rowObservers.clear()
+  measuredHeights.value = messageRows.value.map(() => VIRTUAL_FALLBACK_HEIGHT)
+  rowOffsets.value = buildRowOffsets(measuredHeights.value, VIRTUAL_FALLBACK_HEIGHT).offsets
+}
 
-const visibleRows = computed(() => {
-  const start = windowStartIndex.value
-  return messageRows.value.slice(start, start + renderCount.value)
-})
+function resetVirtualRows(): void {
+  renderAllMessages.value = false
+  rebuildRowPlaceholders()
+  const start = virtualEnabled.value ? Math.max(0, messageRows.value.length - windowSize.value) : 0
+  visibleRange.value = { start, end: messageRows.value.length, visibleStart: start, visibleEnd: Math.max(start, messageRows.value.length - 1) }
+}
 
-/** 窗口外更早的未渲染条数（「加载更早」按钮的角标） */
-const hiddenCount = computed(() => windowStartIndex.value)
+function refreshVisibleRange(): void {
+  if (!virtualEnabled.value || !containerRef.value) return
+  visibleRange.value = computeVisibleRange(
+    rowOffsets.value,
+    containerRef.value.scrollTop,
+    containerRef.value.clientHeight,
+    VIRTUAL_OVERSCAN_PX,
+  )
+}
 
-function loadEarlier(): void {
-  const el = containerRef.value
-  // 前插内容会撑高 scrollHeight：记下「距底距离」，渲染后还原，视口不跳
-  const bottomDistance = el ? el.scrollHeight - el.scrollTop : 0
-  const step = windowSize.value
-  renderCount.value += step
-  // 已定位到历史位置时窗口要同步上移，否则新补出来的更早消息落在窗口外
-  if (windowStart.value !== null) windowStart.value = Math.max(0, windowStart.value - step)
-  void nextTick(() => {
-    if (el) el.scrollTop = el.scrollHeight - bottomDistance
+function scheduleVisibleRange(): void {
+  if (scrollFrame) return
+  scrollFrame = requestAnimationFrame(() => {
+    scrollFrame = 0
+    refreshVisibleRange()
   })
 }
+
+function measureRow(messageId: string, el: unknown): void {
+  const element = el && typeof el === 'object' && '$el' in el ? (el as { $el: unknown }).$el : el
+  const previous = rowObservers.get(messageId)
+  if (!(element instanceof HTMLElement) || !virtualEnabled.value) {
+    previous?.disconnect()
+    rowObservers.delete(messageId)
+    return
+  }
+  if (previous) {
+    const previousElement = (previous as ResizeObserver & { __element?: HTMLElement }).__element
+    if (previousElement === element) return
+    previous.disconnect()
+  }
+  const observer = new ResizeObserver(() => {
+    const height = element.getBoundingClientRect().height + VIRTUAL_ROW_GAP_PX
+    if (!virtualEnabled.value || !Number.isFinite(height) || height <= 0) return
+    const currentIndex = messageRows.value.findIndex((row) => row.message.id === messageId)
+    if (currentIndex < 0) return
+    const container = containerRef.value
+    const previousHeight = measuredHeights.value[currentIndex] ?? VIRTUAL_FALLBACK_HEIGHT
+    measuredHeights.value[currentIndex] = height
+    if (!updateRowHeight(rowOffsets.value, currentIndex, height, VIRTUAL_FALLBACK_HEIGHT)) return
+    // Float64Array 是原地更新，浅复制一次让占位高度的 computed 失效。
+    rowOffsets.value = rowOffsets.value.slice()
+    // 视口上方的行变高/变矮时，保持读者正在看的内容不动；贴底时由 RO 补滚。
+    if (container && !pinned.value && currentIndex < visibleRange.value.visibleStart) {
+      container.scrollTop += height - previousHeight
+    }
+    refreshVisibleRange()
+  })
+  ;(observer as ResizeObserver & { __element?: HTMLElement }).__element = element
+  observer.observe(element)
+  rowObservers.set(messageId, observer)
+}
+
+watch(
+  () => messageRows.value.length,
+  () => {
+    if (!virtualEnabled.value) {
+      // 完整渲染挡不住新消息：只重建占位，不能复用 resetVirtualRows——
+      // 它会关掉用户选的「完整渲染」，新消息一到开关就回弹。
+      rebuildRowPlaceholders()
+      return
+    }
+    const previous = measuredHeights.value
+    measuredHeights.value = messageRows.value.map((_, index) => previous[index] ?? VIRTUAL_FALLBACK_HEIGHT)
+    rowOffsets.value = buildRowOffsets(measuredHeights.value, VIRTUAL_FALLBACK_HEIGHT).offsets
+    refreshVisibleRange()
+    if (pinned.value) void nextTick(() => scrollToBottom())
+  },
+)
 
 // 同一组件实例被切到别的会话复用时，窗口回默认值；跟随状态一并复位——
 // 切会话不是「用户往上翻」，新会话应当直接停在最新行。
 // 主动滚一次而不是等 ResizeObserver：新旧会话渲染窗口高度恰好相同时 RO 不会触发。
 watch(() => props.session, () => {
-  renderCount.value = windowSize.value
-  windowStart.value = null
+  resetVirtualRows()
   pinned.value = true
   lastScrollTop = 0
   userScrollAt = 0
   programJump = false
   pointerHeld = false
-  void nextTick(() => scrollToBottom())
+  void nextTick(() => {
+    scrollToBottom()
+    refreshVisibleRange()
+  })
 })
 
 /**
@@ -625,6 +697,11 @@ function onKeydown(event: KeyboardEvent): void {
 }
 
 onMounted(() => {
+  resetVirtualRows()
+  void nextTick(() => {
+    scrollToBottom()
+    refreshVisibleRange()
+  })
   resizeObserver = new ResizeObserver(() => {
     // 按住指针（多半在拖滚动条）不补滚：RO 把视口压回底部就与拖动打架
     if (pinned.value && !pointerHeld) scrollToBottom()
@@ -641,10 +718,12 @@ onMounted(() => {
     const el = containerRef.value
     if (!el) return
     viewportHeight.value = el.clientHeight
+    refreshVisibleRange()
   })
   if (containerRef.value) {
     viewportObserver.observe(containerRef.value)
     viewportHeight.value = containerRef.value.clientHeight
+    refreshVisibleRange()
   }
   statusBarObserver = new ResizeObserver(() => {
     emitStatusBarHeight()
@@ -656,13 +735,23 @@ onMounted(() => {
   void adjustStatusHide()
 })
 
-// 视口变高时把窗口补到新的估算值：否则拉高窗口后下半屏是空白。
-// 视口变矮**不**缩窗口——已渲染的内容留着，缩窗口会让滚动位置跳。
-watch(windowSize, (size) => {
-  if (size > renderCount.value) renderCount.value = size
+watch(renderAllMessages, (renderAll) => {
+  if (renderAll) return
+  // 关掉完整渲染：贴底时继续跟随，否则留在用户正在读的位置
+  void nextTick(() => {
+    if (pinned.value) scrollToBottom()
+    else refreshVisibleRange()
+  })
 })
 
+// 视口高度变化只影响可见范围，不重建已测得的行高。
+watch(windowSize, () => refreshVisibleRange())
+
 onBeforeUnmount(() => {
+  window.clearTimeout(jumpTimer)
+  if (scrollFrame) cancelAnimationFrame(scrollFrame)
+  for (const observer of rowObservers.values()) observer.disconnect()
+  rowObservers.clear()
   window.removeEventListener('pointerup', releasePointer)
   window.removeEventListener('pointercancel', releasePointer)
   window.removeEventListener('blur', releasePointer)
@@ -680,11 +769,23 @@ function scrollToBottom() {
   // 语义自洽：回到底部就是重新跟随，不依赖浏览器补派发的那个 scroll 事件。
   // 也不必同步 lastScrollTop —— scrollTop 恒 ≤ max，而 lastScrollTop 是历史
   // scrollTop，补滚只会把视口往下推，那条滞后事件的 movedUp 恒为 false。
-  // 窗口也一并回到末尾：跳转把窗口挪到了历史位置，不复位就回不到最新行。
-  windowStart.value = null
+  // 跳转/跟随回到底部：先恢复末尾窗口，再等 DOM 与占位更新后滚到底。
+  if (virtualEnabled.value) {
+    const tail = Math.max(0, messageRows.value.length - windowSize.value)
+    visibleRange.value = {
+      start: tail,
+      end: messageRows.value.length,
+      visibleStart: Math.max(0, messageRows.value.length - 1),
+      visibleEnd: Math.max(0, messageRows.value.length - 1),
+    }
+  }
   pinned.value = true
   programJump = false
-  el.scrollTop = el.scrollHeight
+  void nextTick(() => {
+    if (!el.isConnected) return
+    el.scrollTop = el.scrollHeight
+    scheduleVisibleRange()
+  })
 }
 
 function onScroll() {
@@ -695,6 +796,7 @@ function onScroll() {
   const gap = el.scrollHeight - top - el.clientHeight
   const movedUp = top < lastScrollTop - 1
   lastScrollTop = top
+  scheduleVisibleRange()
   // 按住指针 = 正在拖滚动条/选文本：这段时间的 scroll 一律算用户意图，
   // 不能按「程序化偏离」压回底部（否则拖动位移每次都被抹掉，表现为乱跳）
   const userScrolling = pointerHeld || now - userScrollAt <= USER_SCROLL_TTL
@@ -741,22 +843,25 @@ function toggleHistory(): void {
 /** 面板请求跳转到某条消息（面板已自行关闭，这里只管滚） */
 function jumpToMessage(messageId: string): void {
   sessionUi.value.historyOpen = false
-  // 目标问题在渲染窗口外：把窗口挪到它上面（等 nextTick 渲染出锚点再滚）。
-  // 窗口大小保持不变——原来按「目标到末尾」的长度扩窗，长会话里一跳就是上千行
-  // 全量重渲染，markdown 解析把主线程堵住，滚动指令迟迟排不上队（等于点了没反应）。
+  // 目标在视口外：先渲染它附近的有限窗口，等 nextTick 出现锚点再滚。
+  // 不能渲染「目标到末尾」——长会话一次就是上千行，markdown 会堵死主线程。
   const index = messages.value.findIndex((message) => message.id === messageId)
-  if (index >= 0) {
-    const start = windowStartIndex.value
-    if (index < start || index >= start + renderCount.value) {
-      windowStart.value = Math.max(0, index - Math.floor(windowSize.value / 3))
+  if (index >= 0 && virtualEnabled.value) {
+    const center = Math.max(0, index - Math.floor(windowSize.value / 3))
+    visibleRange.value = {
+      start: center,
+      end: Math.min(messageRows.value.length, center + windowSize.value * 2),
+      visibleStart: index,
+      visibleEnd: index,
     }
   }
-  // 同步置位：smooth 动画途中会有几十个 scroll 事件，落点若贴着底部会被
-  // 「用户自己滚回底」判据重新吸住，刚跳过去的位置立刻被流式输出带走
   pinned.value = false
   programJump = true
+  window.clearTimeout(jumpTimer)
   void nextTick(() => {
-    questionRefs.get(messageId)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    const target = questionRefs.get(messageId)
+    if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    jumpTimer = window.setTimeout(() => { programJump = false }, 700)
   })
 }
 
@@ -1485,7 +1590,7 @@ watch(
       @touchmove.passive="markUserScroll"
       @keydown="onKeydown"
     >
-      <div ref="contentRef" class="message-content">
+      <div ref="contentRef" class="message-content" :class="{ 'is-virtual': virtualEnabled }">
         <!-- 空态分三种：进程冷启动中 / 历史还在翻页（切会话、恢复长会话的常见瞬间）
              都说明「内容在路上」，直接显示「发送第一条消息开始会话」会让用户以为消息真没了；
              只有确实加载完且无历史时才是真空态。 -->
@@ -1506,17 +1611,15 @@ watch(
             {{ historyBusy ? t('omp.historyLoading', { loaded: historyProgress.loaded, total: historyProgress.total }) : t('omp.sessionStarting') }}
           </span>
         </div>
-      <!-- 窗口化：窗口外还有更早的消息时，顶部给「加载更早」入口 -->
-      <button v-if="hiddenCount > 0" type="button" class="load-earlier" @click="loadEarlier">
-        {{ t('omp.loadEarlier', { n: Math.min(hiddenCount, windowSize) }) }}
-      </button>
       <!-- 行渲染在 MessageRow 内完成：流式分片只重渲染所在行，不再全列表 diff。
            key 必须带会话身份：历史消息 id 由 mergeHistoryPage 合成 `hist-<序号>`，
            两个会话必然重名——只按 id 做 key 时 Vue 会跨会话复用行实例，
            上一个会话的正文/markdown 渲染结果会短暂挂在新会话的行上。 -->
+      <div v-if="virtualEnabled" aria-hidden="true" class="message-spacer" :style="{ height: `${topSpacerHeight}px` }" />
       <MessageRow
-        v-for="row in visibleRows"
+        v-for="row in renderedRows"
         :key="`${props.session.tabId}:${row.message.id}`"
+        :ref="(el: unknown) => measureRow(row.message.id, el)"
         :message="row.message"
         :summary="row.summary"
         :busy="status.streaming === true || awaitingResponse"
@@ -1526,6 +1629,7 @@ watch(
         :collapsed-by-default="row.collapsedByDefault"
         :hide-tools="sessionUi.proseOnly"
         :remote-session="props.remoteSession"
+        :collapse-state="collapseStateFor(row.message.id)"
         :plan-notes="sessionUi.planNotes[row.message.id] ?? null"
         plan-annotatable
 
@@ -1534,8 +1638,13 @@ watch(
         @plan-notes-change="(draft: PlanAnnotationDraft | null) => emit('plan-notes-change', row.message.id, draft)"
         @plan-annotate-send="emit('plan-annotate-send', row.message.id)"
         @open-file="(path: string) => emit('open-file', path)"
-
+        @open-preview="(details: BrowserDetailsView) => emit('open-preview', details)"
+        @collapse-change="(patch: MessageCollapsePatch) => {
+          patchMessageCollapse(props.session.tabId, row.message.id, patch)
+          collapseStateVersion += 1
+        }"
       />
+      <div v-if="virtualEnabled" aria-hidden="true" class="message-spacer" :style="{ height: `${bottomSpacerHeight}px` }" />
 
       <!-- 提问已发出、omp 还没有任何回应：先给出「思考中」占位并滚动到位，
            否则用户消息下面一片空白，看不出任务到底有没有在跑。
@@ -1551,10 +1660,22 @@ watch(
 
     <!-- 悬浮工具：历史问题 / 回到底部（贴底时隐藏回底按钮） -->
     <div class="float-tools">
+      <MyTooltip v-if="messageRows.length > VIRTUALIZE_AFTER" :content="t('omp.transcriptRenderModeTip')" placement="left">
+        <button
+          type="button"
+          class="float-btn transcript-render-mode"
+          :class="{ active: renderAllMessages }"
+          :aria-label="t('omp.transcriptRenderMode')"
+          :aria-pressed="renderAllMessages"
+          @click="renderAllMessages = !renderAllMessages"
+        >
+          <MyIcon :name="renderAllMessages ? 'List' : 'View'" />
+        </button>
+      </MyTooltip>
       <MyTooltip v-if="!props.remoteSession" :content="t('omp.historyQuestions')" placement="left">
         <button
           type="button"
-          class="float-btn"
+          class="float-btn history-questions"
           :class="{ active: sessionUi.historyOpen }"
           :aria-label="t('omp.historyQuestions')"
           @click="toggleHistory"
@@ -2133,6 +2254,15 @@ watch(
   display: flex;
   flex-direction: column;
   gap: $space-4;
+}
+.message-content.is-virtual {
+  gap: 0;
+  > * { margin-bottom: $space-4; }
+  > .message-spacer { margin-bottom: 0; }
+}
+.message-spacer {
+  flex: none;
+  pointer-events: none;
 }
 
 /* 历史加载中的占位：会话刚切进来、历史还在翻页时的过程态（贴中、弱化） */

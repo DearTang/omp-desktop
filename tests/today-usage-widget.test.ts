@@ -127,16 +127,20 @@ describe('今日用量 · 展示', () => {
     wrapper.unmount()
   })
 
-  it('默认展示模型档：模型行只显示最后一个斜杠之后的短名，副行是「用量 · 供应商展示名」', async () => {
+  it('默认展示模型档：单行放短名 / 渠道 / 用量，占比进悬停提示', async () => {
     // 不点切换：默认就是模型档
     const wrapper = await mountWidget()
 
-    const row = wrapper.get('.wb-usage-row').text()
-    expect(row).toContain('glm-5.4')
-    expect(row).not.toContain('auto/')
-    // 副行两个 span 靠 CSS 间距分开，.text() 不带空格，分别断言
-    expect(wrapper.get('.wb-usage-sub-value').text()).toBe('120K')
-    expect(wrapper.get('.wb-usage-sub-provider').text()).toBe(`· ${providerDisplayName('zhipu-coding-plan')}`)
+    const row = wrapper.get('.wb-usage-row')
+    expect(row.text()).toContain('glm-5.4')
+    expect(row.text()).not.toContain('auto/')
+    expect(wrapper.get('.wb-usage-provider').text()).toBe(providerDisplayName('zhipu-coding-plan'))
+    // 用量是明细行的重点读数，行内不再放百分比
+    expect(wrapper.get('.wb-usage-value').text()).toBe('120K')
+    expect(wrapper.find('.wb-usage-pct').exists()).toBe(false)
+    expect(row.attributes('title')).toContain('100%')
+    // 占比改由比例条分段悬停给出：分项 · 用量 · 占比
+    expect(wrapper.get('.wb-usage-bar-seg').attributes('title')).toBe('glm-5.4 120K tokens · 100%')
     wrapper.unmount()
   })
 

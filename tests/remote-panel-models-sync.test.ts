@@ -64,7 +64,7 @@ function snapshot(over: Partial<RemoteSnapshot['config']> = {}): RemoteSnapshot 
       ...over,
     },
     phase: 'running',
-    link: { room: 'r1', key: 'k1', url: 'https://remote.example.com/r/r1#k1' },
+    link: { room: 'r1', key: 'k1', publicKey: 'PUBLIC KEY', url: 'https://remote.example.com/r/r1#k1' },
     linkExpiresAt: 0,
     viewOnly: false,
     code: '',

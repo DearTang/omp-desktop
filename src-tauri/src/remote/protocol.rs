@@ -19,12 +19,14 @@ use serde::{Deserialize, Serialize};
 ///   - `key`  = 本机在 relay 侧注册的设备密钥（每台独有、会过期）
 ///   - `enroll` = 注册码，只在设备密钥缺失/过期时用来换一把新的
 /// 换过之后 `enroll` 永远不再上网线。
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// 单个 omp 帧的字节上限。omp RPC v2 的逻辑帧上限是 64 MiB（见 rpc-client.ts
 /// 的 RPC_MAX_CHUNK_BYTES），但真正走网络的单帧超过 8 MiB 就没有实用价值，
 /// 且会让弱网手机端内存爆掉。超限直接丢弃并告警，不做分片。
 pub const MAX_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
+/// AEAD + base64url 膨胀后的网络上限；relay 与桌面端必须一致。
+pub const MAX_ENCRYPTED_PAYLOAD_BYTES: usize = 12 * 1024 * 1024;
 
 /// 会话包单个分片的密文上限（base64 前）。
 ///
@@ -67,15 +69,19 @@ pub struct SessionPackMeta {
     pub updated_by: String,
 }
 
-/// 房间密钥放 URL fragment（`#key`）而非 query：浏览器不会把 fragment 发给服务器，
-/// 密钥因此不进 relay 访问日志、不进 Referer。relay 只见到 roomId。
+/// `key` 用于 relay 鉴权；内容密钥由手机随机生成，用 `public_key` 封装后
+/// 经 relay 转交桌面私钥。relay 不接触内容密钥明文。
 /// 链接形态：`https://<host>/r/<roomId>#<key>`
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct RemoteLink {
     /// 房间标识（公开，进 URL 路径）
     pub room: String,
-    /// 房间密钥（私密，进 URL fragment）
+    /// 房间鉴权令牌（私密，进 URL fragment，握手交给 relay）
     pub key: String,
+    /// 内容密钥交换用公钥。手机扫码后据此封装随机内容密钥。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub public_key: String,
     /// 手机可直接打开的完整地址
     pub url: String,
 }
@@ -208,14 +214,23 @@ pub enum DesktopToRelay {
         code: String,
         #[serde(default)]
         ttl_days: u32,
+        /// 手机封装内容密钥用的 RSA 公钥；relay 原样放进房间链接。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content_public_key: Option<String>,
     },
     /// 换一把新密钥并作废旧地址：已连的手机立刻断开（对应桌面端「刷新二维码」）。
     /// 验证码一并更换——链接既然作废，同一个验证码也不该继续有效。
-    RoomRefresh { code: String },
+    /// `view_only` 是桌面端当前的档位：刷新后的链接按它定档，「切到只读再刷新」
+    /// 拿到的才是只读链接。旧桌面端的帧不带这个字段，relay 沿用房间原档位。
+    RoomRefresh { code: String, view_only: bool },
     /// 关闭开关：销毁房间并断连。
     RoomDestroy,
     /// 转发一行 omp 帧。relay 不解析内容。
-    Data { tab: String, payload: String },
+    Data {
+        tab: String,
+        /// 会话内容的 AEAD 密文；relay 原样转发，不解析。
+        payload: String,
+    },
     /// 会话列表快照。
     ///
     /// `sidebar` 是侧栏外观账本（项目顺序 / 归档 / 置顶 / 改名 / 失败水位线），
@@ -226,6 +241,8 @@ pub enum DesktopToRelay {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sidebar: Option<SidebarSnapshot>,
     },
+    /// 内容密钥已解封装，手机可以开始收发密文。
+    SecretReady,
     /// 拉取共享模型配置。应答是 `models_state`。
     ///
     /// 桶由 relay 按本设备的注册码分组决定，客户端不指定、也无法指定——
@@ -298,7 +315,9 @@ pub enum RelayToDesktop {
     },
     /// 房间就绪，`url` 是手机扫码用的完整地址（含 fragment）。
     Room { link: RemoteLink, view_only: bool, expires_at: i64 },
-    /// 房间没了：桌面端开了新房间、被顶掉，或 relay 重启。
+    /// 手机已用公钥封装内容密钥，密文随本帧交给桌面端。
+    SecretEnvelope { secret: String },
+    /// 房间没了：桌面端开了新房间、被顶掉、或 relay 重启。
     RoomClosed { reason: String },
     /// 有手机接入。
     Joined { phone_id: String },
@@ -404,7 +423,8 @@ mod tests {
     /// 这里钉住「序列化出 snake_case 的 t」。
     #[test]
     fn wire_tag_is_snake_case() {
-        let json = serde_json::to_string(&DesktopToRelay::RoomRefresh { code: "123456".into() }).unwrap();
+        let json = serde_json::to_string(&DesktopToRelay::RoomRefresh { code: "123456".into(), view_only: false })
+            .unwrap();
         assert!(json.contains(r#""t":"room_refresh""#), "{json}");
         let json = serde_json::to_string(&DesktopToRelay::RoomDestroy).unwrap();
         assert_eq!(json, r#"{"t":"room_destroy"}"#);
@@ -418,10 +438,25 @@ mod tests {
             view_only: false,
             code: "246813".into(),
             ttl_days: 30,
+            content_public_key: Some("PUBLIC KEY".into()),
         })
         .unwrap();
         assert!(json.contains(r#""code":"246813""#), "{json}");
         assert!(json.contains(r#""view_only":false"#), "{json}");
+        assert!(json.contains(r#""content_public_key":"PUBLIC KEY""#), "{json}");
+    }
+
+    /// 刷新帧必须带档位：relay 以它覆盖房间档位。缺了这个字段，用户切到只读后
+    /// 刷新出来的仍是可控制链接——分享出去等于把桌面交了出去。
+    #[test]
+    fn room_refresh_carries_view_only() {
+        let json = serde_json::to_string(&DesktopToRelay::RoomRefresh {
+            code: "246813".into(),
+            view_only: true,
+        })
+        .unwrap();
+        assert!(json.contains(r#""t":"room_refresh""#), "{json}");
+        assert!(json.contains(r#""view_only":true"#), "{json}");
     }
 
     /// 锁定帧的 snake_case 判别值要固定：relay 与前端都按这个字面量判断。
@@ -767,7 +802,7 @@ mod tests {
     /// 用户只会在扫码之后才发现链接已经死了。
     #[test]
     fn room_frame_carries_expiry() {
-        let json = serde_json::to_string(&DesktopToRelay::RoomRefresh { code: "1".into() }).unwrap();
+        let json = serde_json::to_string(&DesktopToRelay::RoomRefresh { code: "1".into(), view_only: false }).unwrap();
         assert!(json.contains(r#""t":"room_refresh""#), "{json}");
         let back: RelayToDesktop = serde_json::from_str(
             r#"{"t":"room","link":{"room":"r","key":"k","url":"u"},"view_only":false,"expires_at":999}"#,
@@ -779,10 +814,10 @@ mod tests {
         }
     }
 
-    /// 协议版本是 2。v1 是共享密钥 + 房间永不过期，与现在的 relay 不兼容。
+    /// 协议版本 3 起 data 帧为 AEAD 密文，鉴权密钥与内容密钥分离。
     #[test]
-    fn protocol_version_is_two() {
-        assert_eq!(PROTOCOL_VERSION, 2);
+    fn protocol_version_is_three() {
+        assert_eq!(PROTOCOL_VERSION, 3);
     }
 
     /// 会话同步帧的判别值必须与 relay 侧的字面量一致。

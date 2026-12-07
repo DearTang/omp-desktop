@@ -96,9 +96,9 @@ const enrolled = (() => {
   const device = phone(ROOM, KEY)
   return device.opened.then(() => {
     if (ENROLL) {
-      device.send({ t: 'hello', device_id: 'probe-desktop', protocol: 2, enroll: ENROLL, meta: 'probe' })
+      device.send({ t: 'hello', device_id: 'probe-desktop', protocol: 3, enroll: ENROLL, meta: 'probe' })
     } else {
-      device.send({ t: 'hello', device_id: 'probe-desktop', protocol: 2, key: DEVICE_KEY, meta: 'probe' })
+      device.send({ t: 'hello', device_id: 'probe-desktop', protocol: 3, key: DEVICE_KEY, meta: 'probe' })
     }
     return device.wait((f) => f.t === 'hello_ok' || f.t === 'error').then((reply) => ({ device, reply }))
   })
@@ -145,7 +145,7 @@ if (entry) {
 
 /* ---------- 2. 验证码两步握手 ---------- */
 
-const hello = (p) => p.send({ t: 'hello', role: 'phone', room: ROOM, key: KEY, protocol: 2 })
+const hello = (p) => p.send({ t: 'hello', role: 'phone', room: ROOM, key: KEY, protocol: 3 })
 
 const good = phone(ROOM, KEY)
 await good.opened

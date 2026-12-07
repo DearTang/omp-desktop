@@ -136,6 +136,18 @@ describe('⑤批量折叠的 force 下压', () => {
     expect(mountTool({ force: false, defaultExpanded: true }).find('.tool-body').exists()).toBe(false)
   })
 
+  it('虚拟化后重新挂载仍保留用户的手动选择', () => {
+    const w = mountTool({})
+    expect(w.find('.tool-body').exists()).toBe(false)
+    return w.find('.tool-head').trigger('click').then(() => {
+      expect(w.emitted('expanded-change')?.at(-1)).toEqual([true])
+      w.unmount()
+      const restored = mountTool({ controlledExpanded: true })
+      expect(restored.find('.tool-body').exists()).toBe(true)
+      restored.unmount()
+    })
+  })
+
   it('force 覆盖下手动切换能脱离全局控制（先置空再翻自己的状态）', async () => {
     const w = mountTool({ force: true })
     await flushPromises()

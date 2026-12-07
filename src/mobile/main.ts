@@ -35,6 +35,8 @@ import '@/styles/utilities.scss'
 import '@/styles/settings-layout.scss'
 import '@/styles/layout/grid.scss'
 import '@/styles/layout/dashboard.scss'
+// 仅触屏 WebKit 生效：允许页面缩放后，把输入控件的字号下限抬到 iOS 不再自动放大的档位
+import './ios-input-zoom.scss'
 import App from './App.vue'
 import { remote } from './store'
 import { installRemoteCmdBridge } from './cmd-bridge'

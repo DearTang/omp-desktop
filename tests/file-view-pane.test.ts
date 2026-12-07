@@ -14,7 +14,7 @@
  * 4. 「返回」按钮常驻（合并后它是唯一的回目录入口），点它 emit close。
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { mount, flushPromises } from '@vue/test-utils'
+import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import ElementPlus from 'element-plus'
 import { setupMyUII18n } from 'myui'
@@ -42,6 +42,7 @@ const PREVIEW: ProjectFilePreview = {
   truncated: false,
   isBinary: false,
   utf8Valid: true,
+  revision: 'preview-revision',
 }
 
 vi.mock('@/services/omp/file-tree', () => ({
@@ -49,7 +50,11 @@ vi.mock('@/services/omp/file-tree', () => ({
   writeProjectFile: vi.fn(async () => ({ ok: true })),
 }))
 
-const mocks = vi.hoisted(() => ({ gitStatus: vi.fn(), gitDiff: vi.fn() }))
+const mocks = vi.hoisted(() => ({
+  gitStatus: vi.fn(),
+  gitDiff: vi.fn(),
+  readImageFile: vi.fn(async () => ({ data: 'aGk=', mimeType: 'image/png' })),
+}))
 
 // 变更页查询走真实 IPC 会在测试环境里 unhandled reject；一律 mock
 vi.mock('@/api/omp/commands', () => mocks)
@@ -92,6 +97,13 @@ function mountPane(path = 'bd/sub.css', extra: Record<string, unknown> = {}) {
     props: { cwd: 'F:/demo', path, ...extra },
     global: { plugins: [i18n, ElementPlus] },
   })
+}
+
+/** 按标签文字定位，避免新增「编辑」分段后旧测试误点相邻按钮。 */
+function tabByText(wrapper: VueWrapper, text: string) {
+  const tab = wrapper.findAll('.file-view-tab').find((item) => item.text() === text)
+  if (!tab) throw new Error(`缺少分段：${text}`)
+  return tab
 }
 
 describe('文件预览面板', () => {
@@ -145,22 +157,44 @@ describe('文件预览面板', () => {
   })
 
   it('二进制文件给空态说明，不渲染正文', async () => {
+    // .ico 不在图片预览白名单内，仍按二进制文件走文本读取
     vi.mocked(readProjectFile).mockResolvedValueOnce({ ...PREVIEW, isBinary: true, content: '' })
-    const wrapper = mountPane('img/logo.png')
+    const wrapper = mountPane('img/logo.ico')
     await flushPromises()
     expect(wrapper.find('.file-view-empty').text()).toContain('二进制文件')
     expect(wrapper.find('.file-view-body').exists()).toBe(false)
     wrapper.unmount()
   })
 
-  it('远程非 Markdown 文件只有源码按钮，不提供阅读/编辑', async () => {
+  it('图片文件走 read_image_file 渲染 data URL，不再落「二进制文件」空态', async () => {
+    const wrapper = mountPane('img/logo.png')
+    await flushPromises()
+    expect(mocks.readImageFile).toHaveBeenCalledWith('F:/demo/img/logo.png')
+    const img = wrapper.find('.file-view-image img')
+    expect(img.exists()).toBe(true)
+    expect(img.attributes('src')).toBe('data:image/png;base64,aGk=')
+    expect(wrapper.find('.file-view-empty').exists()).toBe(false)
+    // 图片没有源码 / 编辑 / 变更视图，分段条整块不渲染
+    expect(wrapper.find('.file-view-tabs').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('图片读取失败给出原因（格式 / 体积上限由 Rust 侧报错）', async () => {
+    mocks.readImageFile.mockRejectedValueOnce(new Error('图片过大（20.0 MB，上限 16 MB）'))
+    const wrapper = mountPane('img/huge.png')
+    await flushPromises()
+    expect(wrapper.find('.file-view-image .file-view-empty').text()).toContain('图片过大')
+    wrapper.unmount()
+  })
+
+  it('远程文本文件提供源码与编辑，保存继续走 revision 令牌', async () => {
     vi.mocked(readRemoteFile).mockResolvedValueOnce({ ...PREVIEW, content: 'const x = 1', revision: 'rev-a', mtimeMs: 0 })
     const wrapper = mountPane('src/a.ts', {
       remoteScope: { hostId: 'host-a', workspace: '/srv/app' },
     })
     await flushPromises()
     const tabs = wrapper.findAll('.file-view-tab').map((tab) => tab.text())
-    expect(tabs).toEqual(['源码'])
+    expect(tabs).toEqual(['源码', '编辑'])
     expect(wrapper.find('.file-view-text').text()).toContain('const x = 1')
     wrapper.unmount()
   })
@@ -206,7 +240,7 @@ describe('文件预览面板', () => {
     const wrapper = mountPane('a.ts')
     await flushPromises()
     // a.ts 的变更页开始加载，请求挂起
-    await wrapper.findAll('.file-view-tab')[1]!.trigger('click')
+    await tabByText(wrapper, '变更').trigger('click')
     await flushPromises()
     expect(mocks.gitDiff).toHaveBeenCalledTimes(1)
 
@@ -216,7 +250,7 @@ describe('文件预览面板', () => {
     pendingA.resolve(patchOf('a.ts', '+from-a'))
     await flushPromises()
 
-    await wrapper.findAll('.file-view-tab')[1]!.trigger('click')
+    await tabByText(wrapper, '变更').trigger('click')
     await flushPromises()
 
     expect(mocks.gitDiff).toHaveBeenLastCalledWith('F:/demo', 'b.ts', 'unstaged')
@@ -261,7 +295,7 @@ describe('文件预览面板', () => {
     const wrapper = mountPane('c.ts')
     await flushPromises()
 
-    await wrapper.findAll('.file-view-tab')[1]!.trigger('click')
+    await tabByText(wrapper, '变更').trigger('click')
     await flushPromises()
 
     expect(mocks.gitDiff).toHaveBeenCalledWith('F:/demo', 'c.ts', 'unstaged')
@@ -338,8 +372,7 @@ describe('文件预览面板', () => {
       const wrapper = mountPane()
       await flushPromises()
       // 有变更才有第二个分段：切到变更页
-      const tabs = wrapper.findAll('.file-view-tab')
-      await tabs[tabs.length - 1]!.trigger('click')
+      await tabByText(wrapper, '变更').trigger('click')
       await flushPromises()
       expect(wrapper.find('.file-view-diff').exists()).toBe(true)
 
@@ -373,7 +406,7 @@ describe('文件预览面板', () => {
     const wrapper = mountPane('README.md')
     await flushPromises()
 
-    await wrapper.findAll('.file-view-tab')[1]!.trigger('click')
+    await tabByText(wrapper, '编辑').trigger('click')
     const textarea = wrapper.find('textarea')
     expect((textarea.element as HTMLTextAreaElement).value).toBe('# 旧标题')
     expect((wrapper.find('.file-view-save').element as HTMLButtonElement).disabled).toBe(true)
@@ -383,9 +416,23 @@ describe('文件预览面板', () => {
     await wrapper.find('.file-view-save').trigger('click')
     await flushPromises()
 
-    expect(vi.mocked(writeProjectFile)).toHaveBeenCalledWith('F:/demo', 'README.md', '# 新标题\n第二行')
+    expect(vi.mocked(writeProjectFile)).toHaveBeenCalledWith('F:/demo', 'README.md', '# 新标题\n第二行', 'preview-revision')
     // 草稿脏态要上报给父级：切文件 / 回树时父级据此弹「丢弃草稿」确认
     expect(wrapper.emitted('dirty-change')?.at(-1)).toEqual([false])
+    wrapper.unmount()
+  })
+
+  it('本机非 Markdown 文本可编辑，保存携带读取 revision', async () => {
+    vi.mocked(readProjectFile).mockResolvedValueOnce({ ...PREVIEW, path: 'src/a.ts', content: 'const x = 1' })
+    const wrapper = mountPane('src/a.ts')
+    await flushPromises()
+    const tabs = wrapper.findAll('.file-view-tab').map((tab) => tab.text())
+    expect(tabs).toEqual(['源码', '编辑'])
+    await tabByText(wrapper, '编辑').trigger('click')
+    await wrapper.find('textarea').setValue('const x = 2')
+    await wrapper.find('.file-view-save').trigger('click')
+    await flushPromises()
+    expect(vi.mocked(writeProjectFile)).toHaveBeenCalledWith('F:/demo', 'src/a.ts', 'const x = 2', 'preview-revision')
     wrapper.unmount()
   })
 
@@ -399,9 +446,11 @@ describe('文件预览面板', () => {
     const wrapper = mountPane('README.md')
     await flushPromises()
 
-    await wrapper.findAll('.file-view-tab')[1]!.trigger('click')
-    expect(wrapper.find('textarea').exists()).toBe(false)
-    expect(wrapper.find('.file-view-empty').text()).toContain('非 UTF-8')
+    const tabs = wrapper.findAll('.file-view-tab')
+    expect(tabs.map((tab) => tab.text())).toEqual(['阅读', '编辑'])
+    expect((tabs[1]!.element as HTMLButtonElement).disabled).toBe(true)
+    expect(tabs[1]!.attributes('title')).toContain('非 UTF-8')
+    expect(tabs[1]!.attributes('aria-label')).toContain('非 UTF-8')
     wrapper.unmount()
   })
 })

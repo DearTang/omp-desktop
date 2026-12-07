@@ -692,7 +692,7 @@ onUnmounted(() => {
           </el-select>
           <span class="inline-label">{{ t('omp.remoteViewOnly') }}</span>
           <MyToggle
-            :model-value="snapshot?.config.viewOnly ?? false"
+            :model-value="snapshot?.config.viewOnly ?? true"
             :disabled="busy"
             @update:model-value="(value) => saveViewOnly(value === true)"
           />
