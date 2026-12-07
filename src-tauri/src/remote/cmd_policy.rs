@@ -26,6 +26,8 @@ const DENY: &[&str] = &[
     "update_omp", "install_omp", "download_app_update", "install_app_update",
     "open_project_preview", "autostart_set", "read_image_file", "clipboard_file_paths",
     "read_project_file", "write_project_file", "save_export_file", "http_fetch_text",
+    // 会话文件尾部探测：任意路径只读侧信道，远程端由桌面下发状态，无需本地探测
+    "get_session_tail_state",
     "probe_model_health", "export_models_config", "import_models_config",
     "import_provider_config", "quota_script_vars", "quota_query_test",
     "quota_auth_session_status", "quota_auth_session_clear", "git_push", "git_discard",

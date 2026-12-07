@@ -2181,6 +2181,83 @@ pub async fn session_usage(file: String) -> Result<SessionUsage, String> {
         .map_err(|e| format!("会话用量统计失败：{e}"))?
 }
 
+/// 会话尾部窗口：从末尾向前读，找最后一条完整 message 行。
+const TAIL_WINDOW_MIN: usize = 4 * 1024;
+/// 单条 toolResult 可能很长；不足一条 message 时翻倍到此上限。
+const TAIL_WINDOW_MAX: usize = 1024 * 1024;
+
+/// 启动兜底：判断会话文件里上一次回合是否没跑完。
+///
+/// 运行记录（前端 localStorage）可能因应用被强杀 / 更新安装而丢失，这时以会话
+/// 文件为第二判据：正常收尾的会话最后一条 message 是 assistant + 终态
+/// `stopReason`（stop / aborted / error / length / …），被强杀的停在
+/// toolResult / toolUse（或用户消息还没等到回复）。
+///
+/// 返回 `Some(true)` = 未完成，`Some(false)` = 已收尾，`None` = 窗口内没有
+/// 可解析的 message（调用方按「无法判定」跳过，宁可漏报不误报）。
+#[tauri::command]
+pub async fn get_session_tail_state(file: String) -> Result<Option<bool>, String> {
+    tauri::async_runtime::spawn_blocking(move || session_tail_incomplete(std::path::Path::new(&file)))
+        .await
+        .map_err(|e| format!("会话尾部探测失败：{e}"))
+}
+
+/// 读会话文件尾部，取最后一条完整 `type=message` 行判定回合状态。
+///
+/// 起点不在 0 时首段可能截断半行：丢掉它再往前找，避免把残缺 JSON 当成
+/// 损坏文件。窗口内读不到任何 message 就翻倍重试，直到 [`TAIL_WINDOW_MAX`]。
+fn session_tail_incomplete(path: &std::path::Path) -> Option<bool> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let size = fs::metadata(path).ok()?.len() as usize;
+    let mut window = TAIL_WINDOW_MIN;
+    loop {
+        let from = size.saturating_sub(window);
+        let mut buf = vec![0u8; size - from];
+        let mut file = File::open(path).ok()?;
+        file.seek(SeekFrom::Start(from as u64)).ok()?;
+        file.read_exact(&mut buf).ok()?;
+        let text = String::from_utf8_lossy(&buf);
+        let mut lines: Vec<&str> = text.split('\n').collect();
+        if from > 0 {
+            lines.remove(0);
+        }
+        for line in lines.into_iter().rev() {
+            let line = line.trim();
+            // 快速过滤：绝大多数行是 custom / tool 事件，不做 JSON 解析。
+            // 只认带 message 对象的行（类型判定在下面按 type 字段做，兼容 JSON 空格差异）
+            if line.is_empty() || !line.contains("\"message\":") {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if value.get("type").and_then(|v| v.as_str()) != Some("message") {
+                continue;
+            }
+            let role = value["message"]["role"].as_str().unwrap_or("");
+            return Some(match role {
+                // 工具结果写入了但模型没继续；用户消息还没等到回复
+                "toolResult" | "user" => true,
+                "assistant" => {
+                    let stop = value["message"]["stopReason"].as_str().unwrap_or("");
+                    // 终态列表外的（含 toolUse / 缺字段）都算中途停下
+                    !matches!(
+                        stop,
+                        "stop" | "aborted" | "error" | "length" | "content_filter" | "max_tokens"
+                    )
+                }
+                // 未知角色：这条不是回合边界，继续往前找
+                _ => continue,
+            });
+        }
+        if from == 0 || window >= TAIL_WINDOW_MAX {
+            return None;
+        }
+        window = (window * 2).min(TAIL_WINDOW_MAX);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4014,6 +4091,87 @@ mod tests {
         assert_eq!(usage.total_tokens, 300, "账本里的父会话原始累计不被子文件重写影响");
 
         fs::remove_dir_all(&root).ok();
+    }
+
+    /// 一行最小 message（真实 jsonl 里 role/stopReason 都在 message 下）
+    fn message_line(role: &str, stop: &str) -> String {
+        let stop_field = if stop.is_empty() {
+            String::new()
+        } else {
+            format!(",\"stopReason\":\"{stop}\"")
+        };
+        format!(
+            "{{\"type\":\"message\",\"message\":{{\"role\":\"{role}\",\"content\":[]{stop_field}}}}}"
+        )
+    }
+
+    #[test]
+    fn session_tail_state_distinguishes_unfinished_turns() {
+        let dir = std::env::temp_dir().join("omp-session-tail");
+        let _ = fs::create_dir_all(&dir);
+
+        let running = dir.join("running.jsonl");
+        write_text_file(
+            &running,
+            &format!(
+                "{}\n{}\n{}\n",
+                message_line("user", ""),
+                message_line("assistant", "toolUse"),
+                message_line("toolResult", "")
+            ),
+        );
+        assert_eq!(
+            session_tail_incomplete(&running),
+            Some(true),
+            "停在 toolResult = 上次回合没跑完"
+        );
+
+        let done = dir.join("done.jsonl");
+        write_text_file(
+            &done,
+            &format!("{}\n{}\n", message_line("user", ""), message_line("assistant", "stop")),
+        );
+        assert_eq!(session_tail_incomplete(&done), Some(false), "正常收尾不能判异常");
+
+        let aborted = dir.join("aborted.jsonl");
+        write_text_file(&aborted, &format!("{}\n", message_line("assistant", "aborted")));
+        assert_eq!(
+            session_tail_incomplete(&aborted),
+            Some(false),
+            "用户打断是用户要的结果，不算失败"
+        );
+
+        let empty = dir.join("empty.jsonl");
+        write_text_file(&empty, "");
+        assert_eq!(session_tail_incomplete(&empty), None, "空文件无法判定");
+
+        let events = dir.join("events.jsonl");
+        write_text_file(
+            &events,
+            "{\"type\":\"custom\",\"customType\":\"session_exit\"}\n",
+        );
+        assert_eq!(session_tail_incomplete(&events), None, "只有事件行时无法判定");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn session_tail_state_reads_message_longer_than_first_window() {
+        let dir = std::env::temp_dir().join("omp-session-tail-long");
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("long.jsonl");
+        // 单条 toolResult 远超起始 4KiB 窗口：首轮只会读到残缺尾行，
+        // 必须放大窗口后仍能解析出「未完成」
+        let long = format!(
+            "{{\"type\":\"message\",\"message\":{{\"role\":\"toolResult\",\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}]}}}}",
+            "x".repeat(20_000)
+        );
+        write_text_file(
+            &path,
+            &format!("{}\n{}\n", message_line("assistant", "stop"), long),
+        );
+        assert_eq!(session_tail_incomplete(&path), Some(true));
+        fs::remove_dir_all(&dir).ok();
     }
 }
 

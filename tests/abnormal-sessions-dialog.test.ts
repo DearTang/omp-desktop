@@ -175,10 +175,13 @@ describe('启动「打开哪个会话？」弹窗', () => {
     wrapper.unmount()
   })
 
-  it('启动恢复只在有异常记录时触发，不再补最近会话', () => {
+  it('启动弹窗同时列出异常会话与最近会话，且只有异常会话发「继续」', () => {
     const sessions = readFileSync('src/views/workbench/components/use-workbench-sessions.ts', 'utf8')
-    expect(sessions).toMatch(/const failures = failedRunRecords\(\)\s*\n\s*if \(!failures\.length\) return/)
-    expect(sessions).not.toContain('RECENT_SESSION_PICK_LIMIT')
-    expect(sessions).not.toMatch(/const recent = \[\.\.\.tasksStore\.tasks\]/)
+    expect(sessions).toContain('const RECENT_SESSION_PICK_LIMIT = 5')
+    expect(sessions).toMatch(/const recent = \[\.\.\.tasksStore\.tasks\]/)
+    // 无异常也要弹：不能再以「没有失败记录」提前返回
+    expect(sessions).not.toMatch(/if \(!failures\.length\) return/)
+    // 普通会话只打开、不发消息，否则会打断用户
+    expect(sessions).toMatch(/if \(item\.abnormal\) \{\s*\n\s*await session\.prompt/)
   })
 })

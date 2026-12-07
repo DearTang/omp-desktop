@@ -8,7 +8,7 @@
 import { reactive, ref } from 'vue'
 import { i18n } from '@/languages'
 import { notify, toast } from '@/components/MyUI'
-import { logError, logWarn } from '@/services/logger'
+import { logError, logInfo, logWarn } from '@/services/logger'
 import { listenChannel, parseFrame } from '@/api/omp/bridge'
 import { sendAgentInput, setApprovalOverlay, startAgent, stopAgent } from '@/api/omp/commands'
 import type { OmpGoalState, OmpImageContent, OmpLoginProvider, OmpLogoutAccount, RawFrame } from '@/api/omp/types'
@@ -108,9 +108,13 @@ interface PendingRequest {
   reject: (error: Error) => void
   timer: ReturnType<typeof setTimeout>
   type: string
+  /** 发出时刻：超时判定与慢请求统计都要它（原先只用于超时，无从判断等了多久） */
+  sentAt: number
 }
 
 const DEFAULT_TIMEOUT_MS = 180_000
+/** 慢 RPC 阈值：超过它记一条 info，用于发现引擎侧慢性卡顿（UI 卡死另有窗口错误日志） */
+const SLOW_RPC_MS = 5_000
 /** UI 应答（extension_ui_response）的短超时：omp 对部分方法不回帧，等太久没有意义 */
 const UI_RESPONSE_TIMEOUT_MS = 8_000
 /**
@@ -1169,6 +1173,12 @@ export class OmpSession {
     clearTimeout(request.timer)
     const outcome = responseOutcome(frame)
     if (outcome.ok) {
+      // 慢响应：超过阈值记一条 info。失败/超时已有 error，这里只补「成功但慢」，
+      // 它往往是 UI 线程被布局阻塞或引擎侧排队的第一手证据
+      const elapsedMs = Date.now() - request.sentAt
+      if (elapsedMs >= SLOW_RPC_MS) {
+        logInfo('session', '慢 RPC 响应', { tabId: this.tabId, requestType: request.type, requestId: id, elapsedMs })
+      }
       request.resolve(outcome.payload)
     } else {
       const code = typeof frame.code === 'string' ? frame.code : 'request_failed'
@@ -1189,13 +1199,27 @@ export class OmpSession {
     // pending 键必须与实际发出的帧 id 同源——此前信封 id 被 payload 展开覆盖，
     // 导致响应帧永远配不上 pending、每个应答都挂满超时
     const id = typeof payload.id === 'string' ? payload.id : `ui-${this.seq++}`
+    const sentAt = Date.now()
     const promise = new Promise<Record<string, unknown>>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id)
-        logError('session', 'RPC 请求超时', { tabId: this.tabId, requestType: type, requestId: id, code: 'timeout' })
+        // 超时有三类成因，仅凭 requestType 分不出：UI 线程卡死（帧到了但没被处理）、
+        // 引擎卡死（长时间无任何帧）、进程已退出。带上这三项才能直接从日志定性。
+        const lastFrameAt = this.state.lastFrameAt
+        logError('session', 'RPC 请求超时', {
+          tabId: this.tabId,
+          requestType: type,
+          requestId: id,
+          code: 'timeout',
+          waitedMs: Date.now() - sentAt,
+          sinceLastFrameMs: lastFrameAt > 0 ? Date.now() - lastFrameAt : -1,
+          exited: this.state.status.exited,
+          messageCount: this.state.messages.length,
+          pendingCount: this.pending.size,
+        })
         reject(new Error(`命令 ${type} 超时`))
       }, timeoutMs)
-      this.pending.set(id, { resolve, reject, timer, type })
+      this.pending.set(id, { resolve, reject, timer, type, sentAt })
     })
     try {
       await sendAgentInput(this.tabId, JSON.stringify({ id, type, ...payload }))

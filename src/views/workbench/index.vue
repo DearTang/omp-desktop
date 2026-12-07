@@ -12,6 +12,8 @@ import type { MyDropdownItem } from '@/components/MyUI'
 import ComposerTextarea from './components/ComposerTextarea.vue'
 
 import { canInvokeCommands, isTauriRuntime } from '@/api/omp/bridge'
+import { registerLogContext } from '@/services/logger'
+import { viewDiagnostics } from '@/services/omp/view-diagnostics'
 import { loadSkillCommands } from '@/services/omp/skill-commands'
 import {
   SIDE_WINDOW_SPLIT_DEFAULT,
@@ -250,6 +252,28 @@ const canCreateRemoteProject = isTauriRuntime() || previewMode
 
 /** 归属各会话自己的显示状态（session-ui-state）：组件级 ref 切会话会串 */
 const sessionUi = useSessionUi(() => activeSession.value?.tabId)
+
+/**
+ * 日志上下文：warn/error 落盘时自动带上「当前会话 + 消息流状态」。
+ *
+ * 没有它时窗口错误只剩 `ResizeObserver loop` 与文件行号，无法判断是哪个会话、
+ * 多少条消息、是否虚拟化、滚到哪——排障只能靠用户复述。
+ * 读取全部 O(1)：消息数是数组长度，滚动状态来自 TranscriptPane 写出的普通对象。
+ */
+registerLogContext(() => {
+  const session = activeSession.value
+  const view = { ...viewDiagnostics }
+  if (!session) return view
+  return {
+    activeTab: session.tabId,
+    sessionId: session.state.status.sessionId || undefined,
+    messages: session.state.messages.length,
+    streaming: session.state.status.streaming,
+    awaiting: session.state.status.awaitingResponse,
+    ...view,
+  }
+})
+onBeforeUnmount(() => registerLogContext(null))
 
 const { runPlanConfirm, onPlanNotesChange, runPlanAnnotate, approvePlanByTyping } = useWorkbenchPlan({
   state: planState,

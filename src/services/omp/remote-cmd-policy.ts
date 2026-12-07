@@ -46,6 +46,9 @@ const DENY: Record<string, true> = {
   // 项目文件写回：与 read_project_file 同一套路径参数（cwd + path 都由远程端给），
   // 远程端没有编辑器界面，放行等于开放任意文件写入，必须 deny。
   'write_project_file': true,
+  // 会话文件尾部探测：路径由调用方给，返回「文件是否存在 + 最后一条消息形态」，
+  // 是任意路径只读侧信道；远程端的未完成会话状态由桌面端下发，无需本地探测。
+  'get_session_tail_state': true,
   // 保存导出文件（图表 SVG/PNG）：路径来自桌面保存对话框，远程端无法安全给落点
   'save_export_file': true,
   // 通用 HTTP 抓取：借桌面端探内网的 SSRF 面

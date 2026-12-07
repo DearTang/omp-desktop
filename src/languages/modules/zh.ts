@@ -533,7 +533,7 @@ export default {
     projectDirsSaved: '已保存',
     /* ---------- 启动时的「打开哪个会话？」（异常会话继续 + 最近会话，同一弹窗） ---------- */
     abnormalTitle: '打开哪个会话？',
-    abnormalHint: '上次未正常结束的会话会列在这里；默认全选，打开后会各发一条「继续」接着跑。',
+    abnormalHint: '上次未正常结束的会话置顶（默认全选，打开后会各发一条「继续」接着跑）；其余是最近的会话，打开即可、不会发送消息。',
     abnormalSelectAll: '全选',
     abnormalSelectNone: '全部取消',
     abnormalSelectedCount: '已选 {n} 个',
@@ -552,8 +552,8 @@ export default {
     autoRecoveryFailedShort: '自动恢复失败；可手动重开会话后继续',
     /** 设置 → 常规：启动弹窗总开关 */
     startupPickerLabel: '启动时',
-    startupPickerToggle: '有异常会话时询问恢复',
-    startupPickerHint: '开启后仅在检测到上次未正常结束的会话时弹出恢复清单；普通启动直接进欢迎态。关闭后完全不提示。',
+    startupPickerToggle: '启动时询问打开哪个会话',
+    startupPickerHint: '开启后每次启动会列出最近会话与上次未正常结束的会话，让您挑要打开哪些；关闭则直接进入欢迎页。',
     tasks: '任务',
     paletteActions: '操作',
     paletteAll: '全部',

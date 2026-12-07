@@ -336,6 +336,7 @@ pub fn run() {
                 sessions::delete_sessions,
                 sessions::copy_session,
                 sessions::session_usage,
+                sessions::get_session_tail_state,
                 prompt_index::list_session_prompts,
                 transcript_output::save_transcript_output,
                 info::get_omp_info,

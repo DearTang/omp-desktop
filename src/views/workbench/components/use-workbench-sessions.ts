@@ -40,7 +40,7 @@ import { useOmpQueueStore } from '@/stores/modules/omp-queue'
 import { startAutoCompact, stopAutoCompact } from '@/composables/useAutoCompact'
 import { attachAutoRetry } from '@/services/omp/auto-retry'
 import { attachDoneNotice } from '@/services/omp/done-notice'
-import { attachRunLog, failedRunRecords, INTERRUPTED_REASON, reconcileOnStart, rekeyRunLog } from '@/services/omp/session-run-log'
+import { attachRunLog, failedRunRecords, INTERRUPTED_REASON, reconcileOnStart, reconcileUnfinishedSessions, rekeyRunLog } from '@/services/omp/session-run-log'
 import { SessionRecovery, awaitTurnStart, type RecoveryRequest } from '@/services/omp/session-recovery'
 import { claimPendingSessionMemories, rekeySessionMemories, sessionMemoryPromptFor } from '@/services/omp/session-memories'
 import { logError, logInfo, logWarn } from '@/services/logger'
@@ -142,6 +142,7 @@ function buildWorkbenchSessions(options: SessionOptions) {
   async function openHistoryTask(meta: SessionMeta): Promise<void> {
     const existing = openTasks.value.find((task) => task.taskId === meta.id)
     if (existing) {
+      logInfo('session', '切换已打开的历史会话', { taskId: meta.id, tabId: existing.tabId })
       void router.push({ path: '/workbench', query: { task: meta.id, cwd: meta.cwd, t: String(Date.now()) } })
       return
     }
@@ -156,6 +157,7 @@ function buildWorkbenchSessions(options: SessionOptions) {
       startFailedToast(error)
       return
     }
+    logInfo('session', '打开历史会话', { taskId: meta.id, cwd: meta.cwd, title: meta.title || undefined })
     void router.push({ path: '/workbench', query: { task: meta.id, cwd: meta.cwd, t: String(Date.now()) } })
   }
 
@@ -1328,12 +1330,15 @@ async function applySessionMcpChange(
 
 
 /**
- * 启动时只在有异常会话时弹恢复清单；普通启动直接进欢迎态。
+ * 启动时的「打开哪个会话？」清单：异常会话 + 最近会话，同一弹窗。
  *
- * 异常来自持久化运行记录（侧栏红点同源：失败 + 未过期 + 未看过）。依据运行记录
- * 判定，而不是会话文件内容——「异常」指上一次回合没跑完。会话文件已消失 / 已归档 /
- * 子代理的条目不列：点「打开」必然失败的动作不该出现在选择列表里。
+ * 异常段来自持久化运行记录（侧栏红点同源：失败 + 未过期 + 未看过），置顶且不受
+ * 数量限制；普通段按最后活跃时间倒序补足 `RECENT_SESSION_PICK_LIMIT` 个。
+ * 依据运行记录判定，而不是会话文件内容——「异常」指上一次回合没跑完。会话文件
+ * 已消失 / 已归档 / 子代理的条目不列：点「打开」必然失败的动作不该出现在列表里。
  */
+const RECENT_SESSION_PICK_LIMIT = 5
+
 const abnormalItems = ref<AbnormalSessionItem[]>([])
 const abnormalOpen = ref(false)
 
@@ -1341,8 +1346,6 @@ async function promptAbnormalSessions(): Promise<void> {
   if (!settings.startupSessionPickerEnabled) return
   // 记录收成最终态（幂等；侧栏也调，谁先挂载谁生效）
   reconcileOnStart()
-  const failures = failedRunRecords()
-  if (!failures.length) return
   // 标题 / cwd 来自会话列表：冷启动时扫描可能还没回来，等它 settle 再列。
   // 拿不到列表就不弹——没有 cwd 的会话起不来，弹了只会让人点出一个错误。
   await tasksStore.loadTasks(true).catch(() => undefined)
@@ -1350,8 +1353,17 @@ async function promptAbnormalSessions(): Promise<void> {
   while (!tasksStore.tasks.length && (tasksStore.loading || tasksStore.refreshing) && Date.now() < deadline) {
     await new Promise((resolve) => window.setTimeout(resolve, 120))
   }
+  // 运行记录可能随强杀 / 更新安装一起丢：拿会话文件尾部补判「上次没跑完」，
+  // 必须在读 failedRunRecords 之前完成，补出来的失败才会进这次清单
+  await reconcileUnfinishedSessions(
+    tasksStore.tasks
+      .filter((task) => !projectsStore.isSessionArchived(task.id))
+      .map((task) => ({ id: task.id, file: task.file, modified: task.modified })),
+  ).catch(() => undefined)
+  const failures = failedRunRecords()
   const known = new Map(tasksStore.tasks.map((task) => [task.id, task]))
   const items: AbnormalSessionItem[] = []
+  const seen = new Set<string>()
   for (const { taskId, record } of failures) {
     const task = known.get(taskId)
     if (!task || projectsStore.isSessionArchived(taskId)) continue
@@ -1362,6 +1374,23 @@ async function promptAbnormalSessions(): Promise<void> {
       reason: record.reason === INTERRUPTED_REASON ? t('omp.sessionRunInterrupted') : record.reason,
       code: record.code,
       abnormal: true,
+      modified: task.modified,
+    })
+    seen.add(taskId)
+  }
+  // 普通段：最近会话按时间倒序补足（已在异常段出现过的不重复列）
+  const recent = [...tasksStore.tasks]
+    .filter((task) => !seen.has(task.id) && !projectsStore.isSessionArchived(task.id))
+    .sort((a, b) => b.modified - a.modified)
+    .slice(0, RECENT_SESSION_PICK_LIMIT)
+  for (const task of recent) {
+    items.push({
+      id: task.id,
+      title: projectsStore.sessionTitleOf(task.id, task.title || t('omp.unnamedSession')),
+      project: projectNameOf(task.cwd),
+      reason: '',
+      code: 0,
+      abnormal: false,
       modified: task.modified,
     })
   }
@@ -1403,8 +1432,11 @@ async function continueAbnormalSessions(ids: string[]): Promise<void> {
         session = created.session
       }
       if (session.isDisposed || session.state.status.exited) throw new Error(t('omp.startFailed'))
-      await session.prompt(t('omp.abnormalContinuePrompt'))
-      // 回合一开始 markRunStarted 就覆盖了失败记录，侧栏红点随之消失，无需额外记账
+      // 只有异常会话发「继续」接着跑；普通会话只打开，发消息会打断用户
+      if (item.abnormal) {
+        await session.prompt(t('omp.abnormalContinuePrompt'))
+        // 回合一开始 markRunStarted 就覆盖了失败记录，侧栏红点随之消失，无需额外记账
+      }
       firstOpened ||= item.id
     } catch (error) {
       const detail = error instanceof Error ? error.message.trim() : ''
@@ -1477,6 +1509,7 @@ function releaseTaskResources(task: OpenTask, options: { preserveQueue?: boolean
 function closeTask(taskId: string) {
   const task = openTasks.value.find((item) => item.taskId === taskId)
   if (task) {
+    logInfo('session', '关闭会话标签', { taskId, tabId: task.tabId, title: task.title })
     // 主动关闭标签 = 一并结束后台进程（释放内存）；会话记录保留，可从侧栏再次恢复
     killTaskSession(taskId)
     stopTasksRefreshTimers()

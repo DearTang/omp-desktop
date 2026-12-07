@@ -527,7 +527,7 @@ export default {
     projectDirsSaved: 'Saved',
     /* ---------- Startup "which session to open?" (abnormal continue + recent sessions, one dialog) ---------- */
     abnormalTitle: 'Open which session?',
-    abnormalHint: 'Sessions that ended abnormally are listed here. All are checked by default; each one gets a "continue" message when opened.',
+    abnormalHint: 'Sessions that ended abnormally are listed first (all checked by default; each one gets a "continue" message when opened). The rest are your recent sessions — opening them sends nothing.',
     abnormalSelectAll: 'Select all',
     abnormalSelectNone: 'Clear all',
     abnormalSelectedCount: '{n} selected',
@@ -546,8 +546,8 @@ export default {
     autoRecoveryFailedShort: 'Automatic recovery failed; reopen the session manually to continue',
     /** Settings > General: startup dialog master switch */
     startupPickerLabel: 'On startup',
-    startupPickerToggle: 'Ask to restore abnormal sessions on startup',
-    startupPickerHint: 'When on, the restore picker appears only if a previous session ended abnormally. Normal launches go straight to the welcome page; turning this off disables the prompt entirely.',
+    startupPickerToggle: 'Ask which session to open on startup',
+    startupPickerHint: 'When on, every launch lists your recent sessions and any that ended abnormally so you can pick which to open; when off, the app opens straight to the welcome page.',
     tasks: 'Tasks',
     paletteActions: 'Actions',
     paletteAll: 'All',

@@ -412,6 +412,16 @@ export function sessionUsage(file: string): Promise<SessionUsage> {
   return invokeCommand<SessionUsage>('session_usage', { file })
 }
 
+/**
+ * 会话文件尾部状态：上一次回合是否没跑完（启动兜底判据）。
+ *
+ * `true` = 停在 toolResult / toolUse 等中途；`false` = assistant 已终态收尾；
+ * `null` = 窗口内没有可解析的 message（调用方跳过，不误报）。
+ */
+export function getSessionTailState(file: string): Promise<boolean | null> {
+  return invokeCommand<boolean | null>('get_session_tail_state', { file })
+}
+
 export function getOmpInfo(): Promise<OmpInfo> {
   return invokeCommand<OmpInfo>('get_omp_info')
 }

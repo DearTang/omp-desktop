@@ -56,7 +56,7 @@ import {
   remoteIdentityOfTask,
   type TaskRunState,
 } from '@/services/omp/session-registry'
-import { getRunRecord, INTERRUPTED_REASON, pruneExpired, reconcileOnStart } from '@/services/omp/session-run-log'
+import { getRunRecord, INTERRUPTED_REASON, pruneExpired, reconcileOnStart, reconcileUnfinishedSessions } from '@/services/omp/session-run-log'
 import { adoptNewProjects, buildTagGroups, flattenByTime, mergeProjectOrder, mergeRegisteredProjects, orderProjects, UNTAGGED_KEY } from '@/services/omp/sidebar-order'
 import { isLabelColor, labelColorVar, type LabelColor } from '@/services/omp/sidebar-labels'
 import { nextCopyName } from '@/services/omp/session-copy-names'
@@ -528,7 +528,14 @@ onMounted(() => {
   // 提示不在这里：启动时的「异常会话」弹窗在工作台统一出（侧栏只是把记录收成最终态），
   // 同一信息不能有两处呈现。
   reconcileOnStart()
-  void tasksStore.loadTasks()
+  void tasksStore.loadTasks().then(() => {
+    // 运行记录可能随强杀 / 更新安装丢失：用会话文件尾部补判，让红点不依赖单份落盘
+    void reconcileUnfinishedSessions(
+      tasksStore.tasks
+        .filter((task) => !projectsStore.isSessionArchived(task.id))
+        .map((task) => ({ id: task.id, file: task.file, modified: task.modified })),
+    )
+  })
   void projectsStore.purgeExpired()
   // 自动归档闲置会话（设置→基础→回收站可配置周期）：归档后 visibleGroups 响应式收敛
   void projectsStore.autoArchiveIdleSessions().then((count) => {

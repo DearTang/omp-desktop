@@ -30,7 +30,8 @@ import { useSticky } from '@/composables/useSticky'
 import { useViewActive } from '@/composables/useViewActive'
 import { averageTokensPerSecond, computeTurnSummaries, findPendingPlanId, formatDurationLong, sumTurnDuration, type TurnSummary } from '@/services/omp/turn-stats'
 import { sessionUsage, type SessionUsage } from '@/api/omp/commands'
-import { logWarn } from '@/services/logger'
+import { logInfo, logWarn } from '@/services/logger'
+import { updateViewDiagnostics } from '@/services/omp/view-diagnostics'
 import ContextPanel from './ContextPanel.vue'
 import CapabilityPanel from './CapabilityPanel.vue'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
@@ -311,11 +312,27 @@ const bottomSpacerHeight = computed(() => {
 })
 
 let scrollFrame = 0
+let rowHeightFrame = 0
 let jumpTimer = 0
 const rowObservers = new Map<string, ResizeObserver>()
+/**
+ * 行 ref handler 按消息 id 缓存：模板里的内联箭头每次渲染都是一个新引用，
+ * Vue 替换函数 ref 时会先用 null 调旧函数、再用元素调新函数——等于每次
+ * TranscriptPane 重渲染（useNow 每秒一跳、每条新消息、每次窗口更新）都把
+ * 整窗的 ResizeObserver 拆了重建，并各触发一次初始回调去强制同步布局。
+ * 身份稳定后 setRef 只在行挂载/卸载时调用。
+ */
+const rowRefHandlers = new Map<string, (el: unknown) => void>()
+/** 本帧登记的行高脏值：RO 回调只记录，rAF 统一写回（见 flushRowHeights） */
+const pendingRowHeights = new Map<string, number>()
 
 /** 重建虚拟行占位与高度表；不动用户的渲染模式选择（那是 resetVirtualRows 的职责） */
 function rebuildRowPlaceholders(): void {
+  if (rowHeightFrame) {
+    cancelAnimationFrame(rowHeightFrame)
+    rowHeightFrame = 0
+  }
+  pendingRowHeights.clear()
   for (const observer of rowObservers.values()) observer.disconnect()
   rowObservers.clear()
   measuredHeights.value = messageRows.value.map(() => VIRTUAL_FALLBACK_HEIGHT)
@@ -324,6 +341,8 @@ function rebuildRowPlaceholders(): void {
 
 function resetVirtualRows(): void {
   renderAllMessages.value = false
+  // 切会话/重置后行实例全部重建（key 带 tabId），旧 handler 闭包不再有对应行
+  rowRefHandlers.clear()
   rebuildRowPlaceholders()
   const start = virtualEnabled.value ? Math.max(0, messageRows.value.length - windowSize.value) : 0
   visibleRange.value = { start, end: messageRows.value.length, visibleStart: start, visibleEnd: Math.max(start, messageRows.value.length - 1) }
@@ -337,6 +356,19 @@ function refreshVisibleRange(): void {
     containerRef.value.clientHeight,
     VIRTUAL_OVERSCAN_PX,
   )
+  syncViewDiagnostics()
+}
+
+/** 把滚动 / 虚拟化现状同步给日志上下文（普通对象，不走响应式） */
+function syncViewDiagnostics(): void {
+  const el = containerRef.value
+  updateViewDiagnostics({
+    virtualized: virtualEnabled.value,
+    pinned: pinned.value,
+    scrollTop: el?.scrollTop ?? 0,
+    scrollHeight: el?.scrollHeight ?? 0,
+    messageRows: messageRows.value.length,
+  })
 }
 
 function scheduleVisibleRange(): void {
@@ -347,10 +379,37 @@ function scheduleVisibleRange(): void {
   })
 }
 
+/** 取某条消息的稳定 ref handler（同一 id 每次渲染返回同一引用，见 rowRefHandlers 注释） */
+function rowRefFor(messageId: string): (el: unknown) => void {
+  let handler = rowRefHandlers.get(messageId)
+  if (!handler) {
+    handler = (el: unknown) => measureRow(messageId, el)
+    rowRefHandlers.set(messageId, handler)
+  }
+  return handler
+}
+
+/**
+ * 从 Vue 组件实例取行根元素。
+ *
+ * MessageRow 是多根组件（v-if 分支）：Vue 对 fragment 的 `$el` 给的是起始锚点
+ * （Text/Comment），不是元素。直接拿它做 `instanceof HTMLElement` 会永远失败，
+ * 行高也就永远测不到（spacer 全按估算值算，长列表滚动位置会漂）。锚点的下一个
+ * 兄弟才是当前分支的真实根节点。
+ */
+function rowElementOf(el: unknown): HTMLElement | null {
+  if (el instanceof HTMLElement) return el
+  if (!el || typeof el !== 'object' || !('$el' in el)) return null
+  const first = (el as { $el: unknown }).$el
+  if (first instanceof HTMLElement) return first
+  const next = first instanceof Node ? first.nextSibling : null
+  return next instanceof HTMLElement ? next : null
+}
+
 function measureRow(messageId: string, el: unknown): void {
-  const element = el && typeof el === 'object' && '$el' in el ? (el as { $el: unknown }).$el : el
+  const element = rowElementOf(el)
   const previous = rowObservers.get(messageId)
-  if (!(element instanceof HTMLElement) || !virtualEnabled.value) {
+  if (!element || !virtualEnabled.value) {
     previous?.disconnect()
     rowObservers.delete(messageId)
     return
@@ -363,28 +422,70 @@ function measureRow(messageId: string, el: unknown): void {
   const observer = new ResizeObserver(() => {
     const height = element.getBoundingClientRect().height + VIRTUAL_ROW_GAP_PX
     if (!virtualEnabled.value || !Number.isFinite(height) || height <= 0) return
-    const currentIndex = messageRows.value.findIndex((row) => row.message.id === messageId)
-    if (currentIndex < 0) return
-    const container = containerRef.value
-    const previousHeight = measuredHeights.value[currentIndex] ?? VIRTUAL_FALLBACK_HEIGHT
-    measuredHeights.value[currentIndex] = height
-    if (!updateRowHeight(rowOffsets.value, currentIndex, height, VIRTUAL_FALLBACK_HEIGHT)) return
-    // Float64Array 是原地更新，浅复制一次让占位高度的 computed 失效。
-    rowOffsets.value = rowOffsets.value.slice()
-    // 视口上方的行变高/变矮时，保持读者正在看的内容不动；贴底时由 RO 补滚。
-    if (container && !pinned.value && currentIndex < visibleRange.value.visibleStart) {
-      container.scrollTop += height - previousHeight
-    }
-    refreshVisibleRange()
+    // 回调里只登记脏值、只读布局：在这里同步改 spacer/offsets 会改变布局，
+    // 同一帧内再次产生观察通知——长会话贴底时 Chrome 的
+    // "ResizeObserver loop completed with undelivered notifications" 正是这么来的。
+    pendingRowHeights.set(messageId, height)
+    if (!rowHeightFrame) rowHeightFrame = requestAnimationFrame(flushRowHeights)
   })
   ;(observer as ResizeObserver & { __element?: HTMLElement }).__element = element
   observer.observe(element)
   rowObservers.set(messageId, observer)
 }
 
+/** 把本帧测到的行高一次性写回：只复制一次 offsets、只刷新一次窗口 */
+function flushRowHeights(): void {
+  rowHeightFrame = 0
+  if (!virtualEnabled.value) {
+    pendingRowHeights.clear()
+    return
+  }
+  const container = containerRef.value
+  let changed = false
+  let scrollCompensation = 0
+  for (const [messageId, height] of pendingRowHeights) {
+    const currentIndex = messageRows.value.findIndex((row) => row.message.id === messageId)
+    if (currentIndex < 0) continue
+    const previousHeight = measuredHeights.value[currentIndex] ?? VIRTUAL_FALLBACK_HEIGHT
+    measuredHeights.value[currentIndex] = height
+    if (!updateRowHeight(rowOffsets.value, currentIndex, height, VIRTUAL_FALLBACK_HEIGHT)) continue
+    changed = true
+    // 视口上方的行变高/变矮时，保持读者正在看的内容不动；贴底时由 content RO 补滚。
+    if (container && !pinned.value && currentIndex < visibleRange.value.visibleStart) {
+      scrollCompensation += height - previousHeight
+    }
+  }
+  pendingRowHeights.clear()
+  if (!changed) return
+  // Float64Array 是原地更新，浅复制一次让占位高度的 computed 失效。
+  rowOffsets.value = rowOffsets.value.slice()
+  if (container && scrollCompensation !== 0) container.scrollTop += scrollCompensation
+  refreshVisibleRange()
+}
+
+// 渲染模式在「完整渲染 / 虚拟窗口」之间切换时，当前行实例可能被 Vue 复用：
+// handler 不变就不会重新走 measureRow，必须换一批 handler 逼 Vue 重设 ref——
+// 关掉虚拟化要断开观察器，打开要重新为可见行建立观察。
+// immediate：首帧就要把「这条会话从一开始就是虚拟化的」记下来，否则只有用户
+// 中途跨过 120 条阈值时才有日志，长会话直接打开时反而没有。
+watch(virtualEnabled, (enabled) => {
+  rowRefHandlers.clear()
+  syncViewDiagnostics()
+  if (enabled) {
+    logInfo('transcript', '虚拟滚动开启', {
+      tabId: props.session.tabId,
+      messages: messageRows.value.length,
+      windowSize: windowSize.value,
+    })
+  }
+}, { immediate: true })
+
 watch(
   () => messageRows.value.length,
   () => {
+    // 长度变化意味着索引映射可能整体位移（头部裁剪 / 追加），本帧未落盘的脏值作废
+    pendingRowHeights.clear()
+    syncViewDiagnostics()
     if (!virtualEnabled.value) {
       // 完整渲染挡不住新消息：只重建占位，不能复用 resetVirtualRows——
       // 它会关掉用户选的「完整渲染」，新消息一到开关就回弹。
@@ -750,6 +851,10 @@ watch(windowSize, () => refreshVisibleRange())
 onBeforeUnmount(() => {
   window.clearTimeout(jumpTimer)
   if (scrollFrame) cancelAnimationFrame(scrollFrame)
+  if (rowHeightFrame) cancelAnimationFrame(rowHeightFrame)
+  rowHeightFrame = 0
+  pendingRowHeights.clear()
+  rowRefHandlers.clear()
   for (const observer of rowObservers.values()) observer.disconnect()
   rowObservers.clear()
   window.removeEventListener('pointerup', releasePointer)
@@ -770,7 +875,10 @@ function scrollToBottom() {
   // 也不必同步 lastScrollTop —— scrollTop 恒 ≤ max，而 lastScrollTop 是历史
   // scrollTop，补滚只会把视口往下推，那条滞后事件的 movedUp 恒为 false。
   // 跳转/跟随回到底部：先恢复末尾窗口，再等 DOM 与占位更新后滚到底。
-  if (virtualEnabled.value) {
+  // 只在末尾行尚未挂载时改窗口——贴底状态下 refreshVisibleRange 已按滚动位置
+  // 算好窗口（含 overscan），每次再压回 windowSize 行会让两份窗口声明来回打架：
+  // 行集合每帧变 → 行高实测/spacer 高度变 → content RO 再触发 → 死循环。
+  if (virtualEnabled.value && visibleRange.value.end < messageRows.value.length) {
     const tail = Math.max(0, messageRows.value.length - windowSize.value)
     visibleRange.value = {
       start: tail,
@@ -787,6 +895,15 @@ function scrollToBottom() {
     scheduleVisibleRange()
   })
 }
+
+/**
+ * 贴底纠偏频率：`pinned` 时每次 scroll 都把视口压回底部是正常行为；但内容高度
+ * 每帧都在变（虚拟行测量、spacer 重排）时，它会退化成每帧一次的滚动风暴——
+ * 用户看到的就是整屏闪。这里按秒计数并节流上报，作为这类问题的直接指标。
+ */
+let correctionSecond = -1
+let correctionCount = 0
+let lastCorrectionLogAt = 0
 
 function onScroll() {
   const el = containerRef.value
@@ -805,15 +922,39 @@ function onScroll() {
     if (userScrolling) {
       // 用户正在滚：不跟也不拽，位移留给下一次输入判定（小于 1px 的慢速拖动靠这里累积）
       if (movedUp) pinned.value = gap <= PIN_GAP
+      syncViewDiagnostics()
       return
     }
     // 非用户触发的偏离（新内容顶高、焦点滚动）一律按最新高度压回底部。
     // 已到底时 gap≈0，不会再触发下一次 scroll，不会成环。
-    if (gap > 1) el.scrollTop = el.scrollHeight
+    if (gap > 1) {
+      const second = Math.floor(now / 1000)
+      if (second !== correctionSecond) {
+        correctionSecond = second
+        correctionCount = 0
+      }
+      correctionCount += 1
+      if (correctionCount > 5 && now - lastCorrectionLogAt >= 10_000) {
+        lastCorrectionLogAt = now
+        logWarn('transcript', '贴底纠偏频率异常', {
+          perSecond: correctionCount,
+          gap,
+          scrollTop: top,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+          pinned: pinned.value,
+          virtualized: virtualEnabled.value,
+          messages: messageRows.value.length,
+        })
+      }
+      el.scrollTop = el.scrollHeight
+    }
+    syncViewDiagnostics()
     return
   }
   // 已脱离跟随：用户自己滚回底部才算重新跟随；跳转过程中不抢
   if (gap <= PIN_GAP && !programJump) pinned.value = true
+  syncViewDiagnostics()
 }
 
 /* ---------- 悬浮工具：历史问题跳转 / 回到底部 ---------- */
@@ -1074,7 +1215,18 @@ const usageLimitChip = computed(() => {
 async function loadFullHistory(): Promise<void> {
   // 失败详情落在 session.historyProgress.error 上由提示条展示；
   // 这里吞掉拒绝，避免重复处理与游离的未处理 Promise
+  const startedAt = Date.now()
+  const before = props.session.historyProgress?.value
   await props.session.loadFullHistory().catch(() => undefined)
+  const after = props.session.historyProgress?.value
+  logInfo('transcript', '加载完整历史', {
+    tabId: props.session.tabId,
+    elapsedMs: Date.now() - startedAt,
+    loadedBefore: before?.loaded ?? 0,
+    loadedAfter: after?.loaded ?? 0,
+    total: after?.total ?? 0,
+    error: after?.error || undefined,
+  })
 }
 
 /* ---------- 搜索里点「历史提问」进来的定位 ----------
@@ -1619,7 +1771,7 @@ watch(
       <MessageRow
         v-for="row in renderedRows"
         :key="`${props.session.tabId}:${row.message.id}`"
-        :ref="(el: unknown) => measureRow(row.message.id, el)"
+        :ref="rowRefFor(row.message.id)"
         :message="row.message"
         :summary="row.summary"
         :busy="status.streaming === true || awaitingResponse"

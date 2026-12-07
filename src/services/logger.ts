@@ -32,6 +32,32 @@ const MAX_ARG_CHARS = 2000
 const MAX_LINE_CHARS = 2000
 const REMOTE_THROTTLE_MS = 10_000
 const FAILURE_REPORT_INTERVAL = 100
+/**
+ * 同类 warn/error 聚合窗口：窗口内的重复条目只计数，窗口结束后补一条汇总。
+ *
+ * 没有它时一次 ResizeObserver 反馈环三分钟就能写掉近千条同文日志——单文件
+ * 512KB 轮转，真正有用的上下文会被整段挤掉。首条仍完整落盘（带当时的视图
+ * 上下文），汇总条只补次数与首末时刻。
+ */
+const AGGREGATE_WINDOW_MS = 30_000
+/** 聚合键上限：错误种类爆炸时按最旧淘汰，内存不随故障扩散 */
+const AGGREGATE_MAX_KEYS = 64
+
+/** 由工作台注册的视图上下文（当前会话 / 消息数 / 虚拟化 / 滚动位置） */
+export type LogContextProvider = () => Record<string, unknown> | null | undefined
+
+interface AggregateEntry {
+  level: LogLevel
+  scope: string
+  message: string
+  count: number
+  firstAt: number
+  lastAt: number
+}
+
+const aggregates = new Map<string, AggregateEntry>()
+let aggregateTimer: ReturnType<typeof setTimeout> | null = null
+let contextProvider: LogContextProvider | null = null
 const RESOURCE_TAGS: Record<string, true> = {
   LINK: true, STYLE: true, SCRIPT: true, IMG: true, FONT: true, SOURCE: true,
   VIDEO: true, AUDIO: true, IFRAME: true, OBJECT: true, EMBED: true,
@@ -265,7 +291,125 @@ async function drainRemote(): Promise<void> {
   }
 }
 
+/** 视图上下文只补调用方没写的字段，绝不覆盖真实的 requestId / tabId */
+function withViewContext(extra: unknown): unknown {
+  if (!contextProvider) return extra
+  let context: Record<string, unknown> | null | undefined
+  try {
+    context = contextProvider()
+  } catch {
+    // 上下文读取失败不能连累日志本身：退化成原样落盘
+    return extra
+  }
+  if (!context || Object.keys(context).length === 0) return extra
+  if (extra && typeof extra === 'object' && !Array.isArray(extra)) {
+    return { ...context, ...(extra as Record<string, unknown>) }
+  }
+  if (extra === undefined || extra === null) return context
+  return { view: context, detail: extra }
+}
+
+function aggregateKey(level: LogLevel, scope: string, message: string): string {
+  return `${level}\u0000${scope}\u0000${message}`
+}
+
+/** 淘汰最久未出现的聚合键：内存保护优先，丢掉的那几次数不再补汇总 */
+function evictOldestAggregate(): void {
+  let oldestKey = ''
+  let oldestAt = Number.POSITIVE_INFINITY
+  for (const [key, entry] of aggregates) {
+    if (entry.lastAt < oldestAt) {
+      oldestAt = entry.lastAt
+      oldestKey = key
+    }
+  }
+  if (oldestKey) aggregates.delete(oldestKey)
+}
+
+/**
+ * 窗口内重复的 warn/error 只计数，返回 true 表示本次不落盘。
+ * 窗口到期后的第一条按新窗口的首条处理，并当场结算旧窗口。
+ */
+function suppressAggregate(level: LogLevel, scope: string, message: string): boolean {
+  const key = aggregateKey(level, scope, message)
+  const now = Date.now()
+  const entry = aggregates.get(key)
+  if (!entry) {
+    if (aggregates.size >= AGGREGATE_MAX_KEYS) evictOldestAggregate()
+    aggregates.set(key, { level, scope, message, count: 1, firstAt: now, lastAt: now })
+    scheduleAggregateSweep()
+    return false
+  }
+  if (now - entry.firstAt < AGGREGATE_WINDOW_MS) {
+    entry.count += 1
+    entry.lastAt = now
+    return true
+  }
+  flushAggregate(key, entry, now)
+  if (aggregates.size >= AGGREGATE_MAX_KEYS) evictOldestAggregate()
+  aggregates.set(key, { level, scope, message, count: 1, firstAt: now, lastAt: now })
+  scheduleAggregateSweep()
+  return false
+}
+
+/** 结算一个聚合窗口：只有重复过（count > 1）才补汇总，首条已单独落盘 */
+function flushAggregate(key: string, entry: AggregateEntry, now: number): void {
+  aggregates.delete(key)
+  if (entry.count <= 1) return
+  output(entry.level, entry.scope, `同类日志聚合：${entry.message}`, {
+    aggregate: {
+      count: entry.count,
+      windowMs: now - entry.firstAt,
+      firstAt: new Date(entry.firstAt).toISOString(),
+      lastAt: new Date(entry.lastAt).toISOString(),
+    },
+  })
+}
+
+function sweepAggregates(now: number): void {
+  for (const [key, entry] of aggregates) {
+    if (now - entry.lastAt >= AGGREGATE_WINDOW_MS) flushAggregate(key, entry, now)
+  }
+  if (aggregates.size > 0) scheduleAggregateSweep()
+}
+
+/** 按需启动巡检：没有聚合条目时不常驻定时器，模块在测试里被反复加载也不会留下空转 */
+function scheduleAggregateSweep(): void {
+  if (aggregateTimer !== null) return
+  aggregateTimer = setTimeout(() => {
+    aggregateTimer = null
+    sweepAggregates(Date.now())
+  }, AGGREGATE_WINDOW_MS + 500)
+}
+
+/** 注册视图上下文提供者（工作台挂载时注册、卸载时传 null） */
+export function registerLogContext(provider: LogContextProvider | null): void {
+  contextProvider = provider
+}
+
+/** 仅供测试：结算已过窗口的聚合条目，不依赖真实定时器 */
+export function flushLogAggregatesForTest(now = Date.now()): void {
+  sweepAggregates(now)
+}
+
+/** 仅供测试：清空聚合状态与上下文注册 */
+export function resetLogAggregatesForTest(): void {
+  aggregates.clear()
+  if (aggregateTimer !== null) {
+    clearTimeout(aggregateTimer)
+    aggregateTimer = null
+  }
+  contextProvider = null
+}
+
 function emit(level: LogLevel, scope: string, message: string, extra?: unknown): void {
+  if ((level === 'warn' || level === 'error') && suppressAggregate(level, scope, message)) return
+  const enriched = level === 'warn' || level === 'error' ? withViewContext(extra) : extra
+  output(level, scope, message, enriched)
+}
+
+/** 实际输出（聚合汇总也走这里，不再经过聚合判断） */
+function output(level: LogLevel, scope: string, message: string, extra?: unknown): void {
   const text = formatLine(scope, message, extra)
   if (isTauriRuntime()) {
     void write({ level, scope, text })

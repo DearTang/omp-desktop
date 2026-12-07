@@ -23,6 +23,8 @@
  * 一次（失败时刻更晚）仍要重新提示，否则真出问题的回合会被旧的红点吞掉。
  */
 import { ref } from 'vue'
+import { getSessionTailState } from '@/api/omp/commands'
+import { isTauriRuntime } from '@/api/omp/bridge'
 import { logError, logInfo } from '@/services/logger'
 import type { OmpSession } from './rpc-client'
 
@@ -31,6 +33,7 @@ export const FAILURE_TTL_MS = 86_400_000
 
 const STORAGE_KEY = 'ompdesktop-session-runs'
 const HANDLED_KEY = 'ompdesktop-session-handled'
+const STOPS_KEY = 'ompdesktop-session-stops'
 
 /** 异常关闭的哨兵原因：展示时按语言取词条，不把某种语言写进持久化数据 */
 export const INTERRUPTED_REASON = '@interrupted'
@@ -59,6 +62,16 @@ const records = ref<Record<string, SessionRunRecord>>({})
  * （时刻更晚）重新提示。
  */
 const handledFailures = ref<Record<string, number>>({})
+
+/**
+ * 用户主动停止的水位线：taskId → 停止时刻。
+ *
+ * 主动停止会删掉 running 记录（用户要的停止，不算失败），但会话文件会停在
+ * 任意位置（常在 toolResult），启动时的文件兜底无法区分「被强杀」与「用户
+ * 刚停止」。这里记下停止时刻，兜底探测遇到「停止时刻 ≥ 文件 mtime」直接用
+ * 户主动结束处理，避免把用户自己停掉的会话标成异常。
+ */
+const userStops = ref<Record<string, number>>({})
 
 /** 失败原因摘要长度上限：侧栏提示是一行文字，不存整段报错 */
 const REASON_MAX = 160
@@ -134,8 +147,33 @@ function persistHandled(): void {
   }
 }
 
+function loadUserStops(): void {
+  try {
+    const raw = localStorage.getItem(STOPS_KEY)
+    if (!raw) return
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object') return
+    const next: Record<string, number> = {}
+    for (const [taskId, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === 'number' && Number.isFinite(value)) next[taskId] = value
+    }
+    userStops.value = next
+  } catch {
+    // 隐私模式 / 存储被禁：退回内存态
+  }
+}
+
+function persistUserStops(): void {
+  try {
+    localStorage.setItem(STOPS_KEY, JSON.stringify(userStops.value))
+  } catch {
+    // 写入失败不影响会话本身
+  }
+}
+
 loadFromStorage()
 loadHandled()
+loadUserStops()
 
 /* ---------- 读写 ---------- */
 
@@ -182,6 +220,11 @@ export function clearRunningRecord(taskId: string): void {
   if (!record || record.status !== 'running') return
   delete records.value[taskId]
   persist()
+  // 记下「这是用户主动结束的」：会话文件可能停在 toolResult，启动兜底靠这个
+  // 水位线把它和「被强杀」区分开
+  const now = Date.now()
+  userStops.value[taskId] = Math.max(userStops.value[taskId] ?? 0, now)
+  persistUserStops()
 }
 
 /**
@@ -296,6 +339,65 @@ export function reconcileOnStart(now = Date.now()): string[] {
   return interrupted
 }
 
+/** 已探测过的会话文件（两处启动调用共享，避免重复读同一文件）。 */
+const tailProbedFiles = new Set<string>()
+
+export interface TailProbeCandidate {
+  id: string
+  /** 会话文件绝对路径（`SessionMeta.file`） */
+  file: string
+  /** 文件 mtime（秒级 epoch，`SessionMeta.modified`） */
+  modified: number
+}
+
+/**
+ * 启动兜底：运行记录（localStorage）可能因应用被强杀 / 更新安装而丢失，
+ * 这时用会话文件判断「上次回合没跑完」。
+ *
+ * omp 正常收尾的会话最后一条 message 是 assistant + 终态 stopReason；被强杀
+ * 的停在 toolResult / toolUse。判定在 Rust 侧做（只读文件尾部）。
+ *
+ * 只探测本次启动**没有运行记录**的会话，最多 `maxItems` 个（按修改时间倒序）；
+ * 文件在桌面本机，远程端（浏览器里跑同一份 SPA）跳过。归档过滤交给调用方。
+ * 并发调用按文件去重：没有候选时不会白白占位，后到的调用仍能补探测。
+ */
+export async function reconcileUnfinishedSessions(
+  candidates: TailProbeCandidate[],
+  maxItems = 10,
+): Promise<void> {
+  if (!isTauriRuntime()) return
+  const targets = candidates
+    .filter((item) => {
+      if (!item.file || tailProbedFiles.has(item.file)) return false
+      const mtimeMs = Math.round(item.modified * 1000)
+      const record = records.value[item.id]
+      // 进行中残留会在 reconcileOnStart 里改判成失败，不需要文件兜底
+      if (record?.status === 'running') return false
+      // 已有覆盖这份文件的失败记录（记录时刻不早于最后写入）= 这次已经记过；
+      // 早于 mtime 说明文件在之后又被写过（上一回合可能没跑完），仍需探测
+      if (record?.status === 'failed' && record.at >= mtimeMs) return false
+      // 用户自己停掉的（停止时刻不早于文件最后写入）不算异常
+      const stoppedAt = userStops.value[item.id] ?? 0
+      return stoppedAt < mtimeMs
+    })
+    .sort((a, b) => b.modified - a.modified)
+    .slice(0, maxItems)
+  for (const item of targets) {
+    if (tailProbedFiles.has(item.file)) continue
+    tailProbedFiles.add(item.file)
+    try {
+      const incomplete = await getSessionTailState(item.file)
+      if (incomplete !== true) continue
+      // 失败时刻取文件 mtime：与「已查看」水位线比较的是用户真正看到它的时刻
+      const at = Math.round(item.modified * 1000) || Date.now()
+      logInfo('session', '文件兜底识别到上次未跑完的回合', { taskId: item.id, file: item.file })
+      markRunFailed(item.id, 0, INTERRUPTED_REASON, at)
+    } catch {
+      // 单个文件读不到不阻塞启动；其余候选继续
+    }
+  }
+}
+
 /**
  * 运行期过期清理：删掉超过保留期的失败记录。
  * 应用长时间开着时由侧栏定时调用（启动那次已由 reconcileOnStart 处理），
@@ -321,6 +423,15 @@ export function pruneExpired(now = Date.now()): number {
     persist()
     persistHandled()
   }
+  // 主动停止水位线也按保留期清理：它只用于启动兜底，过期后与记录同时失效
+  let stopsChanged = false
+  for (const [taskId, at] of Object.entries(userStops.value)) {
+    if (now - at >= FAILURE_TTL_MS) {
+      delete userStops.value[taskId]
+      stopsChanged = true
+    }
+  }
+  if (stopsChanged) persistUserStops()
   return removed
 }
 
@@ -358,6 +469,13 @@ export function rekeyRunLog(session: object, nextId: string): void {
     // 旧键成为永久孤儿。
     delete handledFailures.value[key.id]
     persistHandled()
+  }
+  // 主动停止水位线同理：迁移后兜底探测才能认出「这条是用户自己停的」
+  const stoppedAt = userStops.value[key.id]
+  if (stoppedAt !== undefined) {
+    userStops.value[nextId] = Math.max(userStops.value[nextId] ?? 0, stoppedAt)
+    delete userStops.value[key.id]
+    persistUserStops()
   }
   key.id = nextId
 }
@@ -424,9 +542,12 @@ export function attachRunLog(session: OmpSession, taskId: string): void {
 export function resetRunLogForTest(): void {
   records.value = {}
   handledFailures.value = {}
+  userStops.value = {}
+  tailProbedFiles.clear()
   try {
     localStorage.removeItem(STORAGE_KEY)
     localStorage.removeItem(HANDLED_KEY)
+    localStorage.removeItem(STOPS_KEY)
   } catch {
     // 无存储环境（纯 node）时忽略
   }
