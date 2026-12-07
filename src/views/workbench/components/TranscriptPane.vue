@@ -263,16 +263,26 @@ const turnSummaries = computed<TurnSummary[]>(() =>
   computeTurnSummaries(messages.value, now.value, { live: isLiveTurn.value }),
 )
 
+/**
+ * 结构摘要：不依赖 `now`，只回答「轮次边界、锚点、token、完成时长」。
+ *
+ * `messageRows` 由它驱动。之前 messageRows 依赖每秒一跳的 now，流式期间整个
+ * 消息列表（长会话 120+ 行）每秒重算一次 + 父组件重渲染一次，纯属浪费。
+ * 进行中那一轮的实时耗时改由 MessageRow 按 summary.startAt/endAt 自行计算。
+ */
+const turnStructure = computed<TurnSummary[]>(() =>
+  computeTurnSummaries(messages.value, 0, { live: isLiveTurn.value }),
+)
 
 /** 消息 → 该消息结尾的小结（一轮的最后一条消息才是挂点）；渲染时按行取用 */
 const messageRows = computed(() => {
   const byAnchor = new Map<string, TurnSummary>()
-  for (const turn of turnSummaries.value) byAnchor.set(turn.anchorId, turn)
+  for (const turn of turnStructure.value) byAnchor.set(turn.anchorId, turn)
   // 老轮次默认折叠：本轮之外（且不正在跑）的助手消息一律收起来。
   // 判据是「是不是最新一轮」而不是滚动位置——按滚动位置折叠会在用户往回翻时
   // 把他正在读的内容收走，那比不折叠更糟。最新一轮永远展开：它才是当前上下文。
-  const lastTurnAnchor = turnSummaries.value.length
-    ? turnSummaries.value[turnSummaries.value.length - 1].anchorId
+  const lastTurnAnchor = turnStructure.value.length
+    ? turnStructure.value[turnStructure.value.length - 1].anchorId
     : ''
   return messages.value.map((message) => ({
     message,
@@ -286,7 +296,19 @@ const messageRows = computed(() => {
  * 避免为几十条消息引入测量抖动。 */
 const renderAllMessages = ref(false)
 const virtualEnabled = computed(() => !renderAllMessages.value && messageRows.value.length > VIRTUALIZE_AFTER)
-const measuredHeights = ref<number[]>([])
+/**
+ * 行高按消息 id 缓存，不按索引。
+ *
+ * 消息数组会从头部整轮裁剪（enforceTextBudget）、中途追加（历史合并 / 实时帧），
+ * 索引随时整体位移；按索引存高度会在裁剪后让 spacer 与实际行错位，表现为打开
+ * 长会话后滚动位置漂移。id 稳定，只要该行还在，已测高度就仍然有效。
+ */
+const measuredHeights = new Map<string, number>()
+
+/** 按当前消息顺序展开一份高度表，未测过的行用估算值 */
+function heightsForRows(): number[] {
+  return messageRows.value.map((row) => measuredHeights.get(row.message.id) ?? VIRTUAL_FALLBACK_HEIGHT)
+}
 const rowOffsets = shallowRef(buildRowOffsets([]).offsets)
 const collapseStateVersion = ref(0)
 function collapseStateFor(messageId: string) {
@@ -335,8 +357,8 @@ function rebuildRowPlaceholders(): void {
   pendingRowHeights.clear()
   for (const observer of rowObservers.values()) observer.disconnect()
   rowObservers.clear()
-  measuredHeights.value = messageRows.value.map(() => VIRTUAL_FALLBACK_HEIGHT)
-  rowOffsets.value = buildRowOffsets(measuredHeights.value, VIRTUAL_FALLBACK_HEIGHT).offsets
+  measuredHeights.clear()
+  rowOffsets.value = buildRowOffsets(heightsForRows(), VIRTUAL_FALLBACK_HEIGHT).offsets
 }
 
 function resetVirtualRows(): void {
@@ -350,12 +372,40 @@ function resetVirtualRows(): void {
 
 function refreshVisibleRange(): void {
   if (!virtualEnabled.value || !containerRef.value) return
-  visibleRange.value = computeVisibleRange(
+  const el = containerRef.value
+  // 没有布局（首帧未挂载完 / happy-dom 测试）时算出的窗口没有意义：
+  // computeVisibleRange 会按 scrollTop=0 得到开头窗口，把 scrollToBottom 刚设的
+  // 末尾窗口覆盖掉。保留现有窗口，等真实布局到达后再重算。
+  if (el.clientHeight <= 0) return
+  const range = computeVisibleRange(
     rowOffsets.value,
-    containerRef.value.scrollTop,
-    containerRef.value.clientHeight,
+    el.scrollTop,
+    el.clientHeight,
     VIRTUAL_OVERSCAN_PX,
   )
+  // 贴底时强制窗口包含最后一行：行高估算>实际时前缀和会偏大，二分可能把 end
+  // 算到最后一行之前；那样 scrollToBottom 的「末尾未挂载」判据永远成立，每次
+  // 内容长高都重置窗口 → 行反复挂载/卸载 → spacer 高度变 → content RO 再触发，
+  // 就是长会话贴底闪的来源。底部判定与 onScroll 同一口径（PIN_GAP）。
+  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= PIN_GAP
+  if (atBottom) {
+    const count = messageRows.value.length
+    const current = visibleRange.value
+    const start = Math.max(range.start, count - windowSize.value * 3)
+    // 迟滞：贴底时上方行实测高度变化会让二分算出的 start 轻微漂移；
+    // 每帧都按新 start 重建窗口 = 每帧挂载/卸载行（测高 → spacer → RO 互喂）。
+    // 只有跨过 3 行、或末尾行还没挂上时才更新窗口。
+    if (current.end === count && Math.abs(start - current.start) < 3) return
+    visibleRange.value = {
+      start: Math.min(start, Math.max(0, count - 1)),
+      end: count,
+      visibleStart: Math.max(0, count - 1),
+      visibleEnd: Math.max(0, count - 1),
+    }
+    syncViewDiagnostics()
+    return
+  }
+  visibleRange.value = range
   syncViewDiagnostics()
 }
 
@@ -446,8 +496,8 @@ function flushRowHeights(): void {
   for (const [messageId, height] of pendingRowHeights) {
     const currentIndex = messageRows.value.findIndex((row) => row.message.id === messageId)
     if (currentIndex < 0) continue
-    const previousHeight = measuredHeights.value[currentIndex] ?? VIRTUAL_FALLBACK_HEIGHT
-    measuredHeights.value[currentIndex] = height
+    const previousHeight = measuredHeights.get(messageId) ?? VIRTUAL_FALLBACK_HEIGHT
+    measuredHeights.set(messageId, height)
     if (!updateRowHeight(rowOffsets.value, currentIndex, height, VIRTUAL_FALLBACK_HEIGHT)) continue
     changed = true
     // 视口上方的行变高/变矮时，保持读者正在看的内容不动；贴底时由 content RO 补滚。
@@ -460,7 +510,8 @@ function flushRowHeights(): void {
   // Float64Array 是原地更新，浅复制一次让占位高度的 computed 失效。
   rowOffsets.value = rowOffsets.value.slice()
   if (container && scrollCompensation !== 0) container.scrollTop += scrollCompensation
-  refreshVisibleRange()
+  // 贴底时窗口由 content RO 的补滚路径统一处理，这里再 refresh 会与它每帧互喂
+  if (!pinned.value) refreshVisibleRange()
 }
 
 // 渲染模式在「完整渲染 / 虚拟窗口」之间切换时，当前行实例可能被 Vue 复用：
@@ -492,9 +543,8 @@ watch(
       rebuildRowPlaceholders()
       return
     }
-    const previous = measuredHeights.value
-    measuredHeights.value = messageRows.value.map((_, index) => previous[index] ?? VIRTUAL_FALLBACK_HEIGHT)
-    rowOffsets.value = buildRowOffsets(measuredHeights.value, VIRTUAL_FALLBACK_HEIGHT).offsets
+    // 按 id 重新展开：头部裁剪后索引整体前移，只要 id 还在，已测高度就仍有效
+    rowOffsets.value = buildRowOffsets(heightsForRows(), VIRTUAL_FALLBACK_HEIGHT).offsets
     refreshVisibleRange()
     if (pinned.value) void nextTick(() => scrollToBottom())
   },
@@ -892,7 +942,9 @@ function scrollToBottom() {
   void nextTick(() => {
     if (!el.isConnected) return
     el.scrollTop = el.scrollHeight
-    scheduleVisibleRange()
+    // 同一拍里刷新窗口：再排一个 rAF 会让「滚到底」与「窗口定位」跨帧，
+    // 长列表在两个帧之间露出 spacer 空白（用户看到的一次跳动）。
+    refreshVisibleRange()
   })
 }
 
@@ -947,6 +999,8 @@ function onScroll() {
           messages: messageRows.value.length,
         })
       }
+      // 同步压回底部：scroll 回调本身已在一帧内，同帧多次赋值由浏览器合并；
+      // 曾试过排到 rAF，代价是贴底晚一帧、且与「滚动事件即补滚」的既有契约冲突。
       el.scrollTop = el.scrollHeight
     }
     syncViewDiagnostics()
@@ -1227,6 +1281,13 @@ async function loadFullHistory(): Promise<void> {
     total: after?.total ?? 0,
     error: after?.error || undefined,
   })
+  // 历史分页会批量插入消息（也可能从头部整轮裁剪）：按 id 重建高度表，等一帧
+  // 让新行挂载并测高后再贴底。否则会先按旧高度滚到底、再被实测量顶一次。
+  rowOffsets.value = buildRowOffsets(heightsForRows(), VIRTUAL_FALLBACK_HEIGHT).offsets
+  if (pinned.value) {
+    await nextTick()
+    scrollToBottom()
+  }
 }
 
 /* ---------- 搜索里点「历史提问」进来的定位 ----------

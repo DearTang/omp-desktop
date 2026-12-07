@@ -9,6 +9,7 @@
  */
 import { computed, nextTick, ref, watch } from 'vue'
 import { useLocale } from '@/composables/useLocale'
+import { useNow } from '@/composables/useNow'
 import { MyButton, MyIcon, MyTextArea, confirmDialog } from '@/components/MyUI'
 import AppImageViewer from '@/components/AppImageViewer.vue'
 import { formatTokenCount } from '@/utils/format'
@@ -89,6 +90,22 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useLocale()
+
+/**
+ * 进行中那一轮的小结耗时由行内自算。
+ *
+ * 父组件的结构摘要刻意不读每秒一跳的 `now`（否则整张消息列表每秒重算），
+ * 所以 running 轮的 `durationMs` 只到最后一个证据时刻；这里用行内时钟把
+ * 「实时累计」补回来。完成轮直接读 durationMs，不启动定时器。
+ */
+const summaryNow = useNow(1000, () => props.summary?.running === true, 0)
+const summaryElapsedMs = computed(() => {
+  const summary = props.summary
+  if (!summary) return 0
+  return summary.running
+    ? Math.max(0, Math.max(summary.endAt, summaryNow.value) - summary.startAt)
+    : summary.durationMs
+})
 
 /**
  * 用户气泡正文：剥掉模式指令，再剥掉误粘进来的技能展开正文。
@@ -476,7 +493,7 @@ async function clearNotes(): Promise<void> {
     </span>
     <span class="turn-chip">
       <MyIcon name="Clock" class="turn-chip-icon" />
-      {{ t('omp.turnElapsed', { time: formatDurationLong(props.summary.durationMs, t) }) }}
+      {{ t('omp.turnElapsed', { time: formatDurationLong(summaryElapsedMs, t) }) }}
     </span>
   </div>
 </template>
