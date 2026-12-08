@@ -36,6 +36,10 @@ const DENY: Record<string, true> = {
   'install_app_update': true,
   'open_project_preview': true,
   'autostart_set': true,
+  // 迁移 omp 配置目录：会搬动用户整个 ~/.omp 并改文件系统联接，远程端无权触发
+  'migrate_omp_config_dir': true,
+  // origin.txt 由前端往返，备份目录一旦可写就会把备份内容复制到任意绝对路径。
+  'skill_repair_rollback': true,
   // 任意文件/剪贴板读取：base64 回传等于把桌面磁盘内容外泄的通道
   'read_image_file': true,
   'clipboard_file_paths': true,
@@ -279,7 +283,11 @@ const WRITE_EXPLICIT: Record<string, true> = {
   'skill_security_release': true,
   'skill_security_repair_prompt': true,
   'skill_repair_run': true,
-  'skill_repair_rollback': true,
+  // 市场：AI 深度审查起 omp 扫描会话，安装落盘 / 写 mcp.json，来源设置写密钥文件
+  'market_skill_deep_scan': true,
+  'market_skill_install': true,
+  'market_mcp_install': true,
+  'market_sources_set': true,
   'skill_catalog_set_patch': true,
   // npm 描述翻译：会起 omp 会话烧模型额度，并写翻译缓存
   'npm_descriptions_translate': true,
@@ -392,6 +400,12 @@ const READ_EXPLICIT: Record<string, true> = {
   // 登录器预设 id 列表：不含任何凭据，只是「支持哪几种登录形态」
   'quota_auth_flows': true,
   'fetch_releases_page': true,
+  // 市场检索与预览：预览只在 app data 的暂存区写文件，不落技能目录，也不接受外部路径
+  'market_skill_search': true,
+  'market_skill_preview': true,
+  'market_mcp_search': true,
+  'market_mcp_preview': true,
+  'market_sources_get': true,
 }
 
 /** 单命令分级。纯函数，供展示与 Rust 一致性测试对照。 */

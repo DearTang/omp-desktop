@@ -120,7 +120,9 @@ describe('历史问题跳转', () => {
 
     expect(calls.length).toBeGreaterThan(0)
     expect(calls.at(-1)?.text).toContain('第 0 个问题')
-    expect(calls.at(-1)?.options).toMatchObject({ block: 'start' })
+    // 必须瞬时：smooth 的中间滚动会触发窗口重算，把还远在视口外的目标行卸载，
+    // 动画随之停住（用户看到的「点了只挪一点 / 没跳到位」）
+    expect(calls.at(-1)?.options).toMatchObject({ behavior: 'auto', block: 'start' })
     // 面板点击后应自行关闭
     expect(wrapper.find('.qh-panel').exists()).toBe(false)
 

@@ -223,6 +223,38 @@ function mockQueueConsolidationAnswer(question: string): string | undefined {
   })
 }
 
+/** 「存为流程」预览回答：说明里点名工作流时给合法定义，否则给技能，供预览环境走完整条生成链路 */
+function mockFlowComposeAnswer(question: string): string | undefined {
+  if (!question.includes('沉淀成可复用的「流程」')) return undefined
+  const note = question.split('## 用户对流程的说明')[1]?.split('## 输出要求')[0]?.trim().slice(0, 60) ?? ''
+  const wantsWorkflow = /工作流|多步|编排/.test(note)
+  if (wantsWorkflow) {
+    return JSON.stringify({
+      kind: 'workflow',
+      name: 'preview-ui-review',
+      title: '预览：UI 审查工作流',
+      description: note || '多步骤审查界面实现',
+      definition: {
+        schemaVersion: 1,
+        name: 'preview-ui-review',
+        description: note || '多步骤审查界面实现',
+        steps: [
+          { id: 'collect', kind: 'agent', prompt: '收集界面实现文件与设计规范，列出差异点。' },
+          { id: 'review', kind: 'agent', prompt: '逐项对照设计规范，输出问题与修复建议。', dependsOn: ['collect'] },
+        ],
+      },
+    })
+  }
+  return JSON.stringify({
+    kind: 'skill',
+    name: 'preview-session-flow',
+    title: '预览：会话沉淀流程',
+    description: note || '把本次会话的处理步骤整理成可复用的技能',
+    content:
+      '# 预览：会话沉淀流程\n\n## 何时使用\n\n当出现与本次会话相似的任务时使用。\n\n## 步骤\n\n1. 复述任务目标与约束。\n2. 按会话中验证过的顺序执行。\n\n## 验证\n\n- 关键命令有输出，结果与会话一致。',
+  })
+}
+
 /** get_btw_history 的预览数据：把本会话问过的话题按新到旧返回（与 omp 顺序一致） */
 function mockBtwRecords(tabId: string): EventPayload[] {
   void tabId
@@ -1542,9 +1574,12 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
           // 造一个话题并流式吐几段回答，便于验证增量归并与状态切换。
           // 队列整合问题返回合法分组 JSON，让预览环境也能走完整条链路。
           const question = String(parsed.question ?? '（空问题）')
-          const recordId = typeof parsed.recordId === 'string' && parsed.recordId ? parsed.recordId : 'btw-mock-1'
+          const recordId = typeof parsed.recordId === 'string' && parsed.recordId
+            ? parsed.recordId
+            : `btw-mock-${Date.now().toString(36)}`
           const queueAnswer = mockQueueConsolidationAnswer(question)
-          const answer = queueAnswer ?? '这是预览模式下的示例回答：侧问不打断主回合。'
+          const flowAnswer = mockFlowComposeAnswer(question)
+          const answer = queueAnswer ?? flowAnswer ?? '这是预览模式下的示例回答：侧问不打断主回合。'
           const record: MockBtwRecord = { question, answer: '', status: 'running' }
           btwMock.set(recordId, record)
           later(40, () => {
@@ -1554,7 +1589,7 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
               record: { id: recordId, question, answer: '', status: 'running', createdAt: Date.now(), updatedAt: Date.now() },
             })
           })
-          const parts = queueAnswer
+          const parts = queueAnswer || flowAnswer
             ? [answer]
             : ['这是预览模式下的', '示例回答：', '侧问不打断主回合。']
           parts.forEach((part, index) => {
@@ -2194,6 +2229,168 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
     case 'plugin_doctor':
       return MOCK_PLUGIN_DOCTOR as T
     case 'plugin_install':
+    case 'market_skill_search': {
+      const source = String(args.source ?? 'modelscope')
+      return {
+        entries: [
+          {
+            source,
+            id: source === 'skillhub' ? 'ake/dev-god' : '@anthropics/frontend-design',
+            name: source === 'skillhub' ? '编程大神.Skill' : 'frontend-design',
+            description: '预览数据：创建具有高设计质量的独特、生产级前端界面。',
+            descriptionEn: 'Preview data: build distinctive, production-grade frontend interfaces.',
+            publisher: source === 'skillhub' ? '阿客实验室' : 'anthropics',
+            license: source === 'skillhub' ? '' : 'MIT License',
+            version: source === 'skillhub' ? '1.2.4' : '',
+            downloads: source === 'skillhub' ? 12632907 : 17440,
+            homepage: 'https://github.com/anthropics/claude-code',
+            category: 'frontend-development',
+            requiresApiKey: false,
+            installed: false,
+          },
+        ],
+        total: 1,
+      } as T
+    }
+    case 'market_skill_preview':
+      return {
+        stagingId: 'skillhub__ake_dev-god',
+        source: String(args.source ?? 'skillhub'),
+        id: String(args.id ?? 'ake/dev-god'),
+        name: '编程大神.Skill',
+        publisher: '阿客实验室',
+        license: '',
+        version: '1.2.4',
+        homepage: 'https://github.com/example/dev-god',
+        skillName: 'dev-god',
+        fileCount: 3,
+        byteCount: 4096,
+        files: [
+          { path: 'SKILL.md', bytes: 2048 },
+          { path: 'references/guide.md', bytes: 1536 },
+          { path: 'scripts/check.py', bytes: 512 },
+        ],
+        rejected: [],
+        integrity: [
+          { name: '平台签名', ok: true, detail: 'Ed25519 签名有效（skillhub-platform-v1）' },
+          { name: '内容指纹', ok: true, detail: '与平台签名中的 content_hash 一致' },
+          { name: '文件数量', ok: true, detail: '签名记录 3 个，包内 3 个' },
+        ],
+        platformReports: [
+          { lab: '腾讯科恩实验室', status: 'benign', statusText: '安全，无风险', url: 'https://tix.qq.com/' },
+          { lab: '腾讯云鼎实验室', status: 'benign', statusText: '安全，无风险', url: 'https://cloudsec.tencent.com/' },
+        ],
+        publisherVerified: true,
+        verdict: 'warn',
+        blockedReason: '',
+        findings: [
+          {
+            severity: 'medium',
+            rule: 'K5',
+            file: 'scripts/check.py',
+            line: 12,
+            evidence: 'subprocess.run(cmd, shell=True)',
+            reason: '引用系统持久化或自动执行钩子（预览数据）',
+          },
+        ],
+        probeHits: [],
+        existingDir: '',
+        deepScanned: false,
+      } as T
+    case 'market_skill_deep_scan': {
+      const base = (await invokeMock<Record<string, unknown>>('market_skill_preview', args)) as Record<string, unknown>
+      return { ...base, deepScanned: true } as T
+    }
+    case 'market_skill_install':
+      return {
+        name: 'dev-god',
+        dir: 'C:/Users/you/.omp/agent/skills/dev-god',
+        verdict: 'warn',
+        quarantined: false,
+      } as T
+    case 'market_mcp_search':
+      return {
+        entries: [
+          {
+            source: String(args.source ?? 'official'),
+            id: 'io.github.upstash/context7',
+            name: 'Context7',
+            description: 'Preview data: up-to-date docs for AI code editors.',
+            descriptionEn: 'Preview data: up-to-date docs for AI code editors.',
+            publisher: 'upstash',
+            website: 'https://context7.com',
+            version: '4.9.7',
+            transport: 'stdio',
+            downloads: 0,
+            verified: true,
+          },
+          {
+            source: 'modelscope',
+            id: '@modelcontextprotocol/fetch',
+            name: 'Fetch网页内容抓取',
+            description: '预览数据：抓取网页并转成 markdown。',
+            descriptionEn: 'Preview data: fetch a URL and convert it to markdown.',
+            publisher: '@modelcontextprotocol/fetch',
+            website: 'https://github.com/modelcontextprotocol/servers',
+            version: '',
+            transport: 'stdio',
+            downloads: 666703,
+            verified: true,
+          },
+        ],
+        total: 2,
+        notice: '',
+      } as T
+    case 'market_mcp_preview':
+      return {
+        source: String(args.source ?? 'official'),
+        id: String(args.id ?? 'io.github.upstash/context7'),
+        name: 'Context7',
+        description: 'Preview data: up-to-date docs for AI code editors.',
+        descriptionEn: 'Preview data: up-to-date docs for AI code editors.',
+        publisher: 'upstash',
+        license: '',
+        version: '4.9.7',
+        website: 'https://context7.com',
+        repository: 'https://github.com/upstash/context7',
+        verified: true,
+        draft: {
+          name: 'context7',
+          transport: 'stdio',
+          command: 'npx',
+          args: ['-y', '@upstash/context7-mcp@4.9.7'],
+          url: null,
+          env: { CONTEXT7_API_KEY: '${CONTEXT7_API_KEY}' },
+          headers: {},
+        },
+        inputs: [
+          {
+            name: 'CONTEXT7_API_KEY',
+            description: 'API key for authentication',
+            secret: true,
+            required: false,
+            kind: 'env',
+          },
+        ],
+        notes: [],
+        findings: [],
+        verdict: 'clean',
+        auditHash: 'preview-hash',
+        raw: '{\n  "registryType": "npm",\n  "identifier": "@upstash/context7-mcp",\n  "version": "4.9.7"\n}',
+        existingName: false,
+      } as T
+    case 'market_mcp_install':
+      return { name: String(args.serverName ?? 'context7'), verdict: 'clean' } as T
+    case 'market_sources_get':
+      return { disabled: [], skillhubKeySet: false, skillhubKeyMasked: '' } as T
+    case 'market_sources_set': {
+      const key = String(args.skillhubKey ?? '')
+      return {
+        disabled: Array.isArray(args.disabled) ? args.disabled : [],
+        skillhubKeySet: key.length > 0,
+        skillhubKeyMasked: key.length > 0 ? '••••••••' : '',
+      } as T
+    }
       return {
         ok: true,
         command: `omp plugin install ${String(args.target ?? '')}`,

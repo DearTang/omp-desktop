@@ -29,6 +29,7 @@
 | [14-myui-next-actions.md](./14-myui-next-actions.md) | MyUI 独立审计结论与下一步操作：问题分级、升级策略、浏览器验收与回滚清单 |
 | [dynamic-workflows.md](./dynamic-workflows.md) | 动态工作流：DAG 编译成脚本、运行记录与产物、内置技能与排障（ompDesktop） |
 | [flow-library.md](./flow-library.md) | 流程库：可复用任务的编目、运行链路、沉淀与回滚（ompDesktop） |
+| [market.md](./market.md) | 技能与 MCP 市场：数据源评估与合规边界、安装审计链路、来源管理（ompDesktop） |
 | [quota-extractor.md](./quota-extractor.md) | 配额提取脚本：安全模型（boa 沙箱边界与知情同意）、脚本 API、四家默认脚本与存量迁移（ompDesktop） |
 | [remote-access.md](./remote-access.md) | 远程访问（手机/浏览器 → 桌面端）：拓扑、命令代理、三档白名单、构建部署 |
 | [packing.md](./packing.md) | 打包发布流水线：触发词、确认门、令牌位置、步骤 |

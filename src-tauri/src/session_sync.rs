@@ -131,6 +131,12 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// 会话文件是否真在会话目录树内。两侧都是 canonicalize 的结果，按路径组件比较：
+/// 字符串前缀会让 `sessions-bak/` 这种同前缀的兄弟目录混进来。
+fn inside_sessions_dir(root: &Path, source: &Path) -> bool {
+    matches!(source.strip_prefix(root), Ok(relative) if !relative.as_os_str().is_empty())
+}
+
 /// 打包会话并加密。`session_file` 必须是本机 sessions 目录下的 `.jsonl`。
 pub fn pack_session(session_file: &str, passphrase: &str, staging: &Path) -> Result<PackedSession, String> {
     let source = PathBuf::from(session_file.trim());
@@ -142,17 +148,7 @@ pub fn pack_session(session_file: &str, passphrase: &str, staging: &Path) -> Res
     // 目录树下的 .jsonl 会话文件。
     let root = crate::sessions::agent_sessions_dir().ok_or("无法定位用户主目录")?;
     let inside = match (root.canonicalize(), source.canonicalize()) {
-        (Ok(root), Ok(source)) => {
-            #[cfg(target_os = "windows")]
-            {
-                // canonicalize 不统一盘符与目录名的大小写，Windows 路径比较需忽略大小写
-                source.to_string_lossy().to_lowercase().starts_with(&root.to_string_lossy().to_lowercase())
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                source.starts_with(root)
-            }
-        }
+        (Ok(root), Ok(source)) => inside_sessions_dir(&root, &source),
         _ => false,
     };
     if !inside || source.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
@@ -335,5 +331,18 @@ mod tests {
     #[test]
     fn empty_lease_list_short_circuits() {
         assert_eq!(leased_sessions(&[]).unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn sessions_dir_check_is_component_based() {
+        let root = Path::new(r"C:\omp\agent\sessions");
+        assert!(inside_sessions_dir(root, &root.join("a.jsonl")));
+        assert!(inside_sessions_dir(
+            Path::new("/omp/sessions"),
+            Path::new("/omp/sessions/sub/b.jsonl")
+        ));
+        // 同前缀的兄弟目录、目录本身都不算
+        assert!(!inside_sessions_dir(root, Path::new(r"C:\omp\agent\sessions-bak\a.jsonl")));
+        assert!(!inside_sessions_dir(root, root));
     }
 }

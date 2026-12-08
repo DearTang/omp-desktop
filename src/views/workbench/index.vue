@@ -53,6 +53,7 @@ import SessionMemoriesPanel from './components/SessionMemoriesPanel.vue'
 import SubagentPanel from './components/SubagentPanel.vue'
 import BtwPanel from './components/BtwPanel.vue'
 import WorkflowPanel from './components/WorkflowPanel.vue'
+import FlowComposeDialog from './components/FlowComposeDialog.vue'
 import GitBranchPicker from './components/GitBranchPicker.vue'
 import VsCodeIcon from './components/VsCodeIcon.vue'
 import { useComposerExtras } from './components/composer-extras'
@@ -191,6 +192,8 @@ const statusBarHeightPx = ref(36)
 
 /** 计划/上下文等绕过 ComposerBar 的用户动作共用一把发送锁 */
 const sessionCommandPending = ref(false)
+/** 「存为流程」弹窗：读取当前会话的实际处理内容生成待审核草稿 */
+const flowComposeOpen = ref(false)
 const planState = createWorkbenchPlanState()
 
 const {
@@ -349,7 +352,6 @@ const {
   openLiveSession,
   toggleTerminal,
   openMyTerminal,
-  onSaveFlow,
   openWithItems,
   onOpenWithCommand,
   projectOptions,
@@ -734,6 +736,7 @@ onBeforeUnmount(() => window.removeEventListener(INSERT_DRAFT_EVENT, onWelcomeDr
         :workspace="currentProjectPath"
         :session-tab-id="activeSession?.tabId"
       />
+      <FlowComposeDialog v-model="flowComposeOpen" :session="activeSession ?? null" />
 
     <!-- 会话态：头部已并入消息流状态条（会话名称交互 + 详情面板），不再单独占一行 -->
     <template v-if="activeTask && activeSession">
@@ -822,7 +825,7 @@ onBeforeUnmount(() => window.removeEventListener(INSERT_DRAFT_EVENT, onWelcomeDr
               @open-memories="sessionUi.memoriesOpen = true"
               @manage-models="openModelSettings"
               @open-terminal="openMyTerminal"
-              @save-flow="onSaveFlow"
+              @save-flow="flowComposeOpen = true"
             >
               <!-- 快捷提示词收进输入卡顶部（embedded：去自带内边距，间距由卡片 gap 承担）。
                    必须走 #prompts 具名插槽——直接当子元素会落进默认插槽，ComposerBar 不渲染默认插槽 -->

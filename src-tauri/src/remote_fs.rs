@@ -638,6 +638,15 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output, Stdio};
 
+    /// 钩子会通过 GIT_INDEX_FILE 指向主仓库索引；临时仓库测试不能继承它。
+    fn isolated_test_command(program: &str) -> Command {
+        let mut command = Command::new(program);
+        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"] {
+            command.env_remove(name);
+        }
+        command
+    }
+
     struct WriteFixture {
         home: PathBuf,
         workspace: PathBuf,
@@ -677,7 +686,7 @@ mod tests {
 
         fn run_at(&self, rel: &str, expected_revision: &str, content: &[u8]) -> Output {
             let script = write_remote_atomic_script(expected_revision, &self.setup(), &shell_quote(rel));
-            let mut child = Command::new("sh")
+            let mut child = isolated_test_command("sh")
                 .arg("-c")
                 .arg(script)
                 .env("HOME", Self::forward(&self.home))
@@ -728,11 +737,11 @@ mod tests {
         ));
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("new.txt"), b"hello\n").unwrap();
-        let git = Command::new("git").args(["init", "-q"]).current_dir(&root).status().unwrap();
+        let git = isolated_test_command("git").args(["init", "-q"]).current_dir(&root).status().unwrap();
         assert!(git.success());
 
         let script = remote_git_diff_script(&WriteFixture::forward(&root), "new.txt", 4096);
-        let output = Command::new("sh").arg("-c").arg(script).output().unwrap();
+        let output = isolated_test_command("sh").arg("-c").arg(script).output().unwrap();
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         assert!(text.contains("TRUNCATED\t0"), "{text}");
@@ -753,9 +762,9 @@ mod tests {
         let sub = root.join("packages").join("app");
         fs::create_dir_all(&sub).unwrap();
         fs::write(sub.join("a.ts"), b"one\n").unwrap();
-        let git = Command::new("git").args(["init", "-q"]).current_dir(&root).status().unwrap();
+        let git = isolated_test_command("git").args(["init", "-q"]).current_dir(&root).status().unwrap();
         assert!(git.success());
-        let add = Command::new("git")
+        let add = isolated_test_command("git")
             .args(["add", "-A"])
             .current_dir(&root)
             .status()
@@ -765,7 +774,7 @@ mod tests {
 
         // 前端口径：仓库根相对路径 = packages/app/a.ts
         let script = remote_git_diff_script(&WriteFixture::forward(&sub), "packages/app/a.ts", 4096);
-        let output = Command::new("sh").arg("-c").arg(script).output().unwrap();
+        let output = isolated_test_command("sh").arg("-c").arg(script).output().unwrap();
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         assert!(text.contains("packages/app/a.ts"), "{text}");

@@ -25,6 +25,15 @@ import type {
   GitStatus,
   McpProbeResult,
   MarketplacePluginEntry,
+  MarketSources,
+  McpMarketInstallOutcome,
+  McpMarketPage,
+  McpMarketPreview,
+  McpMarketSource,
+  SkillMarketInstallOutcome,
+  SkillMarketPage,
+  SkillMarketPreview,
+  SkillMarketSource,
   ModelsPullReport,
   ModelsPushReport,
   PluginCommandResult,
@@ -49,6 +58,8 @@ import type {
   ContextBackupEntry,
   OmpCustomProvider,
   OmpInfo,
+  OmpConfigDirStatus,
+  OmpMigrationOutcome,
   OmpInstallStatus,
   OmpModelsConfig,
   OmpUpdateResult,
@@ -424,6 +435,16 @@ export function getSessionTailState(file: string): Promise<boolean | null> {
 
 export function getOmpInfo(): Promise<OmpInfo> {
   return invokeCommand<OmpInfo>('get_omp_info')
+}
+
+/** `~/.omp` 状态：是否存在、是否已迁移成目录联接、联接到哪里 */
+export function getOmpConfigDirStatus(): Promise<OmpConfigDirStatus> {
+  return invokeCommand<OmpConfigDirStatus>('get_omp_config_dir_status')
+}
+
+/** 把 `~/.omp` 搬到 target 并建立目录联接（阻塞到迁移完成，数据量大时分钟级） */
+export function migrateOmpConfigDir(target: string): Promise<OmpMigrationOutcome> {
+  return invokeCommand<OmpMigrationOutcome>('migrate_omp_config_dir', { target })
 }
 
 /** 检查本机 omp 的安装状态（版本 / 路径 / 渠道），未安装时 error 给出原因 */
@@ -1127,6 +1148,8 @@ export interface McpServerDraft {
   args?: string[]
   url?: string
   env?: Record<string, string>
+  /** 远程请求头：值支持 `${VAR}` 占位，由 omp 在加载时展开 */
+  headers?: Record<string, string>
   /** 写入层级：`project` 写 `<cwd>/.omp/mcp.json`（只有该项目起它的进程），其余写用户级 */
   scope?: 'user' | 'project'
 }
@@ -2272,4 +2295,96 @@ export function remoteSessionPull(sessionId: string, cwd: string): Promise<Sessi
 /** 查询哪些会话正被运行中的 omp 持有（自动同步据此跳过正在写的会话）。 */
 export function sessionLeaseProbe(sessionIds: string[]): Promise<string[]> {
   return invokeCommand<string[]>('session_lease_probe', { sessionIds })
+}
+
+// ============ 技能 / MCP 市场 ============
+//
+// 命令只接受来源 + 条目标识；下载地址与配置归一化都在 Rust 侧完成。技能预览会
+// 在 app data 的暂存区写文件，但不落到技能目录——安装是单独的一步。
+
+/** 技能市场检索：`query` 为空时按来源的默认榜单 */
+export function searchSkillMarket(source: SkillMarketSource, query: string, page = 1): Promise<SkillMarketPage> {
+  return invokeCommand<SkillMarketPage>('market_skill_search', { source, query, page })
+}
+
+/** 下载到暂存区并审计；返回预览（不落技能目录） */
+export function previewSkillMarketEntry(
+  source: SkillMarketSource,
+  id: string,
+  scope: PluginScope,
+  cwd?: string,
+): Promise<SkillMarketPreview> {
+  return invokeCommand<SkillMarketPreview>('market_skill_preview', { source, id, scope, cwd: cwd || null })
+}
+
+/** 可选的 AI 深度审查：起一次性 omp 扫描会话，只追加 findings（不降级规则层结论） */
+export function deepScanSkillMarketEntry(
+  stagingId: string,
+  scope: PluginScope,
+  cwd?: string,
+  model?: string,
+): Promise<SkillMarketPreview> {
+  return invokeCommand<SkillMarketPreview>('market_skill_deep_scan', {
+    stagingId,
+    scope,
+    cwd: cwd || null,
+    model: model || null,
+  })
+}
+
+/** 安装暂存区里的技能；risky 需 `acceptRisky`，同名覆盖需 `force`（先备份） */
+export function installSkillMarketEntry(
+  stagingId: string,
+  scope: PluginScope,
+  cwd: string | undefined,
+  acceptRisky: boolean,
+  force: boolean,
+): Promise<SkillMarketInstallOutcome> {
+  return invokeCommand<SkillMarketInstallOutcome>('market_skill_install', {
+    stagingId,
+    scope,
+    cwd: cwd || null,
+    acceptRisky,
+    force,
+  })
+}
+
+export function searchMcpMarket(source: McpMarketSource, query: string, page = 1): Promise<McpMarketPage> {
+  return invokeCommand<McpMarketPage>('market_mcp_search', { source, query, page })
+}
+
+export function previewMcpMarketEntry(source: McpMarketSource, id: string, cwd?: string): Promise<McpMarketPreview> {
+  return invokeCommand<McpMarketPreview>('market_mcp_preview', { source, id, cwd: cwd || null })
+}
+
+/** 安装 MCP：`expectedHash` 来自预览，配置在预览之后变了会被拒绝 */
+export function installMcpMarketEntry(
+  source: McpMarketSource,
+  id: string,
+  expectedHash: string,
+  scope: 'user' | 'project',
+  cwd: string | undefined,
+  acceptRisky: boolean,
+  serverName: string,
+  inputs: Record<string, string>,
+): Promise<McpMarketInstallOutcome> {
+  return invokeCommand<McpMarketInstallOutcome>('market_mcp_install', {
+    source,
+    id,
+    expectedHash,
+    scope,
+    cwd: cwd || null,
+    acceptRisky,
+    serverName,
+    inputs,
+  })
+}
+
+export function getMarketSources(): Promise<MarketSources> {
+  return invokeCommand<MarketSources>('market_sources_get')
+}
+
+/** `skillhubKey` 省略 = 不改；空串 = 清除 */
+export function setMarketSources(disabled: string[], skillhubKey?: string): Promise<MarketSources> {
+  return invokeCommand<MarketSources>('market_sources_set', { disabled, skillhubKey: skillhubKey ?? null })
 }

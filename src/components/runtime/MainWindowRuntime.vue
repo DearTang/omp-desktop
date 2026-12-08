@@ -4,7 +4,17 @@ import { useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/modules/auth'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { isTauriRuntime } from '@/api/omp/bridge'
-import { toast } from '@/components/MyUI'
+import { pickFolder } from '@/api/omp/commands'
+import { confirmDialog, toast } from '@/components/MyUI'
+import {
+  configMigrationBusy,
+  configMigrationProgress,
+  inspectConfigMigration,
+  markConfigMigrationDismissed,
+  markConfigMigrationNotified,
+  migrateConfigDir,
+  skippedLinksSummary,
+} from '@/services/omp/config-dir-migration'
 import { useLocale } from '@/composables/useLocale'
 import { useOmpHealth } from '@/composables/useOmpHealth'
 import { usePluginUpdates } from '@/composables/usePluginUpdates'
@@ -60,6 +70,115 @@ function run(scope: string, task: Promise<unknown>): void {
   void task.catch((error) => {
     if (!disposed) reportFailure(scope, error)
   })
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let value = bytes
+  let unit = 0
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024
+    unit += 1
+  }
+  return `${value >= 10 || unit === 0 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`
+}
+
+/** 迁移阶段文案：复制阶段带已复制 / 总量，其余只显示阶段 */
+const configMigrationText = computed(() => {
+  const progress = configMigrationProgress.value
+  switch (progress?.phase) {
+    case 'copying':
+      return t('omp.configDirPhaseCopying', {
+        copied: formatBytes(progress.copiedBytes),
+        total: formatBytes(progress.totalBytes),
+      })
+    case 'linking':
+      return t('omp.configDirPhaseLinking')
+    case 'verifying':
+      return t('omp.configDirPhaseVerifying')
+    case 'cleaning':
+      return t('omp.configDirPhaseCleaning')
+    case 'scanning':
+      return t('omp.configDirPhaseScanning')
+    default:
+      return t('omp.configDirMigratingTitle')
+  }
+})
+
+/** 复制阶段按字节算百分比；后续切换/校验/清理阶段保持满格，直到遮罩消失 */
+const configMigrationPercent = computed(() => {
+  const progress = configMigrationProgress.value
+  if (!progress || progress.totalBytes <= 0) return null
+  if (progress.phase === 'copying') {
+    return Math.min(100, Math.round((progress.copiedBytes / progress.totalBytes) * 100))
+  }
+  if (progress.phase === 'linking' || progress.phase === 'verifying' || progress.phase === 'cleaning') {
+    return 100
+  }
+  return null
+})
+
+/**
+ * 首启建议迁移 omp 配置目录（只问一次，拒绝后不再自动问）。
+ *
+ * 延后 1.5s 再弹：启动瞬间健康检测、模型预热等多个异步任务都在跑，立刻弹
+ * 模态会盖住首帧。已迁移过只给一次成功提示；没配置目录（未装 omp）不打扰。
+ */
+async function maybePromptConfigMigration(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 1500))
+  if (disposed) return
+  const inspected = await inspectConfigMigration()
+  if (disposed || !inspected) return
+  if (inspected.decision === 'notice') {
+    markConfigMigrationNotified()
+    toast(t('omp.configDirMigratedNotice', { dir: inspected.status.target ?? '' }), {
+      type: 'success',
+    })
+    return
+  }
+  if (inspected.decision !== 'prompt') return
+  const confirmed = await confirmDialog({
+    title: t('omp.configDirPromptTitle'),
+    message: t('omp.configDirPromptBody', { path: inspected.status.ompDir }),
+    confirmButtonText: t('omp.configDirMigrateNow'),
+    cancelButtonText: t('omp.configDirLater'),
+  })
+  if (disposed) return
+  if (!confirmed) {
+    markConfigMigrationDismissed()
+    return
+  }
+  const target = await pickFolder(t('omp.configDirPickTitle'))
+  if (disposed) return
+  if (!target) {
+    // 确认过又放弃选目录：同样视为「问过了」，设置页仍可随时迁移
+    markConfigMigrationDismissed()
+    return
+  }
+  await runConfigMigration(target)
+}
+
+/** 执行迁移：设置页另有手动入口，两处共用同一套结果提示（遮罩由 service 状态驱动） */
+async function runConfigMigration(target: string): Promise<void> {
+  try {
+    const outcome = await migrateConfigDir(target)
+    markConfigMigrationNotified()
+    toast(t('omp.configDirDone', { dir: outcome.target }), { type: 'success' })
+    if (outcome.backupLeft) {
+      toast(t('omp.configDirBackupLeft', { path: outcome.backupLeft }), { type: 'warning' })
+    }
+    const skipped = skippedLinksSummary(outcome.skippedLinks)
+    if (skipped) {
+      toast(t('omp.configDirLinksSkipped', skipped), { type: 'warning' })
+    }
+  } catch (error) {
+    toast(t('omp.configDirFailed', { reason: errorText(error) }), { type: 'error' })
+  }
 }
 
 function addRuntimeDisposer(dispose: () => void): void {
@@ -285,6 +404,7 @@ onMounted(() => {
   if (isTauriRuntime()) {
     run('tauri-listeners', installTauriListeners())
     run('aux-window-restore', restoreAuxiliaryWindows())
+    run('omp-config-dir', maybePromptConfigMigration())
   }
   if (settingsStore.terminalFontAuto) run('terminal-font', detectTerminalFont())
   run('model-catalog-preheat', preheatModelCatalog())
@@ -324,4 +444,75 @@ onBeforeUnmount(() => {
   </Teleport>
   <UiRequestDialog :session="uiCarrierSession" />
   <OmpInstallGuideDialog v-model="guideOpen" />
+  <!-- 迁移中全屏遮罩：阻塞交互，明确告诉用户别关应用 -->
+  <Teleport to="body">
+    <div v-if="configMigrationBusy" class="omp-config-migrating-mask" role="status" aria-live="assertive">
+      <div class="omp-config-migrating-card">
+        <p class="title">{{ t('omp.configDirMigratingTitle') }}</p>
+        <p class="hint">{{ configMigrationText }}</p>
+        <div
+          v-if="configMigrationPercent !== null"
+          class="progress"
+          role="progressbar"
+          aria-valuemin="0"
+          aria-valuemax="100"
+          :aria-valuenow="configMigrationPercent"
+        >
+          <span :style="{ width: `${configMigrationPercent}%` }" />
+        </div>
+        <p class="hint">{{ t('omp.configDirMigratingHint') }}</p>
+      </div>
+    </div>
+  </Teleport>
 </template>
+
+<style scoped lang="scss">
+.omp-config-migrating-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 4000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: oklch(0.1 0.01 250 / 0.55);
+}
+
+.omp-config-migrating-card {
+  min-width: 320px;
+  max-width: 420px;
+  padding: 24px 28px;
+  border: 1px solid var(--glass-border);
+  border-radius: $radius-lg;
+  background: var(--bg-surface);
+  box-shadow: 0 18px 48px oklch(0 0 0 / 0.35);
+  text-align: center;
+
+  .title {
+    margin: 0 0 8px;
+    font-size: $fs-md;
+    color: var(--text-primary);
+  }
+
+  .hint {
+    margin: 0;
+    font-size: $fs-sm;
+    line-height: 1.6;
+    color: var(--text-secondary);
+  }
+
+  .progress {
+    height: 6px;
+    margin: 14px 0 10px;
+    border-radius: $radius-full;
+    background: var(--border-subtle);
+    overflow: hidden;
+
+    span {
+      display: block;
+      height: 100%;
+      background: var(--accent);
+      transition: width 0.3s ease;
+    }
+  }
+}
+</style>

@@ -67,7 +67,6 @@ import { isTauriRuntime , canInvokeCommands } from '@/api/omp/bridge'
 import { requestUsageRefresh } from '@/services/omp/usage-refresh'
 import { workflowCenterOpen } from '@/services/omp/workflow-center'
 import { scheduleManagerOpen } from '@/services/omp/schedule-manager'
-import { flowLibraryOpenRequest } from '@/services/omp/flow-library-request'
 import { copySession, openInApp, pickFolder } from '@/api/omp/commands'
 import { forgetWorkspaceAliasSource, rekeyWorkspacePath } from '@/services/omp/workspace-aliases'
 import { isWorktreeWorkspace } from '@/services/omp/worktree-owners'
@@ -514,8 +513,6 @@ let pruneTimer: number | null = null
 /** 列表自动刷新周期：会话文件由外部进程持续改写，UI 侧没有事件源，只能定轮扫描 */
 const LIST_REFRESH_MS = 60_000
 let listRefreshTimer: number | null = null
-/** 启动后延迟算沉淀候选的一次性定时器（卸载时清掉，避免已卸载组件继续拉文件） */
-let suggestionsTimer: number | null = null
 
 /** Esc 退出批量归档选择态（与各输入框的 Esc 行为不冲突：输入事件不会冒泡到 window 后误伤） */
 function onGlobalKeydown(event: KeyboardEvent): void {
@@ -545,14 +542,6 @@ onMounted(() => {
   pruneTimer = window.setInterval(() => pruneExpired(), PRUNE_INTERVAL_MS)
   // 列表每分钟自动刷新一次（不强制：命中 30s 节流时自然跳过，冲突时 store 自行排队补跑）
   listRefreshTimer = window.setInterval(() => void tasksStore.loadTasks(), LIST_REFRESH_MS)
-  // 流程库提醒：启动后延迟算一次沉淀候选（24h 内不重算）。候选只进面板列表，
-  // 侧栏只按数量显示徽标，不弹窗、不通知。
-  suggestionsTimer = window.setTimeout(() => {
-    suggestionsTimer = null
-    if (!canInvokeCommands() && !import.meta.env.DEV) return
-    if (flowStore.lastScanAt && Date.now() - flowStore.lastScanAt < 24 * 60 * 60 * 1000) return
-    void flowStore.refreshSuggestions().catch(() => undefined)
-  }, 3000)
 })
 
 onBeforeUnmount(() => {
@@ -561,8 +550,6 @@ onBeforeUnmount(() => {
   pruneTimer = null
   if (listRefreshTimer !== null) window.clearInterval(listRefreshTimer)
   listRefreshTimer = null
-  if (suggestionsTimer !== null) window.clearTimeout(suggestionsTimer)
-  suggestionsTimer = null
 })
 
 function newTask() {
@@ -956,12 +943,7 @@ watch(scheduleManagerOpen, (open) => {
   scheduleManagerOpen.value = false
 })
 
-/** 会话输入栏「存为流程」：打开流程库（面板会取走预填信息） */
-watch(flowLibraryOpenRequest, (open) => {
-  if (!open) return
-  flowLibraryOpen.value = true
-  flowLibraryOpenRequest.value = false
-})
+/** 会话输入栏「存为流程」已移到工作台的弹窗（FlowComposeDialog），侧栏不再持有入口 */
 
 function openSettings() {
   void router.push({ path: '/settings' })
@@ -3000,9 +2982,10 @@ async function archiveSession(task: { id: string; title: string; cwd: string; fi
 
     <RecycleBinDialog v-model="recycleVisible" />
 
-    <!-- 流程库：可复用任务的统一入口（原 Agent 管理按钮位置） -->
+    <!-- 流程库：可复用任务的统一入口（原 Agent 管理按钮位置）。常驻挂载：
+         打开编辑器时要把流程库对话框收起（避免两层弹窗透叠），而侧栏的 v-if
+         会连带卸载同级编辑器，所以可见性只由 v-model 控制。 -->
     <FlowLibraryDialog
-      v-if="flowLibraryOpen"
       v-model="flowLibraryOpen"
       :workspace="settings.activeWorkspace"
     />

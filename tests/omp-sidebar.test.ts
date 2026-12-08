@@ -287,6 +287,26 @@ describe('运行中的会话不被「显示更多」藏起来', () => {
     sessionRegistry.bindTaskSession(taskId, tabId)
   }
 
+  /** 父回合已结束（streaming=false）、只有 detached 子智能体还在跑的会话 */
+  function bindDetachedTask(taskId: string): void {
+    const tabId = `tab-${taskId}`
+    const state = reactive(createTranscriptState())
+    state.subagents.push({ id: 'sub', index: 0, agent: 'scout', status: 'running', detached: true, lastUpdate: Date.now() })
+    let disposed = false
+    sessionRegistry.registerSession({
+      tabId,
+      state,
+      get isDisposed() {
+        return disposed
+      },
+      onRuntimeRelease: undefined,
+      dispose: () => {
+        disposed = true
+      },
+    } as unknown as OmpSession)
+    sessionRegistry.bindTaskSession(taskId, tabId)
+  }
+
   function seedProject(count: number) {
     seedTasks(
       Array.from({ length: count }, (_, index) => ({
@@ -333,6 +353,24 @@ describe('运行中的会话不被「显示更多」藏起来', () => {
     const rows = wrapper.findAll('.wb-timeline .wb-task')
     expect(rows).toHaveLength(7)
     expect(rows.map((row) => row.text()).some((text) => text.includes('会话 10'))).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('挂载后才转活跃、且只剩子智能体在跑的会话同样直接可见', async () => {
+    seedProject(12)
+    const { wrapper } = await mountSidebar()
+    expect(wrapper.findAll('.wb-group-panel .wb-task')).toHaveLength(6)
+
+    // s10 排在第 11 位：父回合已结束、只有 detached 子智能体还在跑。
+    // 旧口径只认 streaming，把它判成「已完成」折进「显示更多」——用户以为它没在跑。
+    bindDetachedTask('s10')
+    await flushPromises()
+
+    const rows = wrapper.findAll('.wb-group-panel .wb-task')
+    expect(rows).toHaveLength(7)
+    expect(rows.map((row) => row.text()).some((text) => text.includes('会话 10'))).toBe(true)
+    // 状态点与项目头徽标同口径：这一行计入「运行中」
+    expect(wrapper.find('.wb-group-state.is-running').text()).toContain('1')
     wrapper.unmount()
   })
 

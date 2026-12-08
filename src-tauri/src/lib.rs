@@ -23,12 +23,14 @@ mod info;
 mod lock_util;
 mod log_export;
 mod logging;
+mod market;
 mod minimax_code_auth;
 mod models;
 mod models_sync;
 mod notify_sound;
 mod omp_bin;
 mod omp_config;
+mod omp_config_dir;
 mod omp_env;
 mod omp_session_timeline;
 mod openrouter;
@@ -205,6 +207,9 @@ pub fn run() {
                     log::error!("{finding}");
                 }
             }
+            // omp 配置目录迁移自愈：必须早于任何写 ~/.omp 的初始化（内置技能等），
+            // 否则上次迁移被强杀留下的「源目录改名、联接未建」会被补建成空配置。
+            omp_config_dir::recover_interrupted_migration(app.handle());
             // 开机自启动：修正失效/不规范的启动项（应用更新、目录搬迁后自动纠正），
             // 并把当前登记状态写进日志，便于排查「自启动没生效」
             system::bootstrap(app.handle());
@@ -340,6 +345,8 @@ pub fn run() {
                 prompt_index::list_session_prompts,
                 transcript_output::save_transcript_output,
                 info::get_omp_info,
+                omp_config_dir::get_omp_config_dir_status,
+                omp_config_dir::migrate_omp_config_dir,
                 omp_env::check_omp_install,
                 omp_env::update_omp,
                 omp_env::install_omp,
@@ -452,6 +459,15 @@ pub fn run() {
                 skill_security::plugin_source_verify,
                 skill_security::skill_repair_run,
                 skill_security::skill_repair_rollback,
+                market::market_skill_search,
+                market::market_skill_preview,
+                market::market_skill_deep_scan,
+                market::market_skill_install,
+                market::market_mcp_search,
+                market::market_mcp_preview,
+                market::market_mcp_install,
+                market::market_sources_get,
+                market::market_sources_set,
                 npm_i18n::npm_descriptions_translate,
                 npm_i18n::npm_translations_get,
                 skill_catalog::skill_catalog_get_patch,

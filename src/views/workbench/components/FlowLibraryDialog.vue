@@ -20,9 +20,9 @@ import {
 } from '@/components/MyUI'
 import { useLocale } from '@/composables/useLocale'
 import { deleteResource, deleteSkill } from '@/api/omp/commands'
-import { useOmpFlowLibraryStore, type FlowEntry, type FlowSuggestionItem } from '@/stores/modules/omp-flow-library'
+import { useOmpFlowLibraryStore, type FlowDraftItem, type FlowEntry } from '@/stores/modules/omp-flow-library'
 import { flowMatchScore } from '@/services/omp/flow-search'
-import { takeFlowCompose } from '@/services/omp/flow-library-request'
+import { requestWorkflowCompose } from '@/services/omp/workflow-compose'
 import { formatRelativeTime } from '@/utils/format'
 import { workflowCenterFocus, workflowCenterOpen } from '@/services/omp/workflow-center'
 import { scheduleManagerOpen } from '@/services/omp/schedule-manager'
@@ -101,8 +101,6 @@ async function refresh(): Promise<void> {
   } finally {
     loading.value = false
   }
-  // 候选是额外信息，失败不影响列表
-  void store.refreshSuggestions()
 }
 
 watch(
@@ -110,21 +108,17 @@ watch(
   (open) => {
     if (!open) return
     void refresh()
-    // 会话输入栏「存为流程」：打开即进编辑器，正文由用户补
-    const compose = takeFlowCompose()
-    if (!compose) return
-    const title = compose.title.slice(0, 40) || t('omp.flowUnnamed')
-    editorEntry.value = null
-    editorDraft.value = {
-      name: `task-${Date.now().toString(36)}`,
-      title,
-      description: compose.description,
-      content: t('omp.flowDraftContent', { title }),
-    }
-    editorOpen.value = true
   },
   { immediate: true },
 )
+
+/**
+ * 编辑器是独立弹窗，叠在流程库上时两层文字互相透底（两版 MyDialog 都没有遮罩）。
+ * 打开编辑器就收起流程库，保存或取消关闭编辑器后再恢复，用户只看得到一层表单。
+ */
+watch(editorOpen, (open) => {
+  visible.value = !open
+})
 
 function runText(entry: FlowEntry, args: string): string {
   const prefix = entry.kind === 'skill' ? `/skill:${entry.name}` : `/${entry.name}`
@@ -175,6 +169,7 @@ async function runEntry(entry: FlowEntry, mode: 'send' | 'prefill' = 'send'): Pr
 }
 
 function openCreate(): void {
+  reviewingDraftId.value = ''
   editorEntry.value = null
   editorDraft.value = null
   editorOpen.value = true
@@ -188,6 +183,7 @@ function openEdit(entry: FlowEntry): void {
     return
   }
   if (entry.kind === 'skill') {
+    reviewingDraftId.value = ''
     editorEntry.value = entry
     editorDraft.value = null
     editorOpen.value = true
@@ -211,6 +207,9 @@ function openEdit(entry: FlowEntry): void {
 
 async function onSaved(payload: { name: string; title: string; tags: string; scope: 'user' | 'project' }): Promise<void> {
   const editedId = editorEntry.value?.id
+  const reviewedId = reviewingDraftId.value
+  reviewingDraftId.value = ''
+  if (reviewedId) store.removeDraft(reviewedId)
   await refresh()
   // 编辑时按 id 定位（同名 user/project 技能并存时 name 不够）；新建时按作用域 + 名称匹配
   const entry = editedId
@@ -287,27 +286,38 @@ async function onEditorDismiss(): Promise<void> {
   editorEntry.value = null
 }
 
-function draftFromSuggestion(item: FlowSuggestionItem): void {
-  const title = item.sample.slice(0, 30) || t('omp.flowUnnamed')
-  editorEntry.value = null
-  editorDraft.value = {
-    name: `task-${Date.now().toString(36)}`,
-    title,
-    description: item.sample.slice(0, 120),
-    content: t('omp.flowDraftContent', { title }),
-  }
-  editorOpen.value = true
-}
+/* ---------- 待审核草稿（「存为流程」生成） ---------- */
 
-function handleSuggestion(item: FlowSuggestionItem): void {
-  if (item.kind === 'workflow') {
-    // 候选来自脚本运行记录（没有保存的 DAG）：不带名字打开会停在空的「工作流」页
-    workflowCenterFocus.value = item.name ?? ''
+/** 正在审核的草稿 id：保存成功后从待审核列表移除 */
+const reviewingDraftId = ref('')
+
+function reviewDraft(draft: FlowDraftItem): void {
+  if (draft.kind === 'workflow' && draft.definition) {
+    requestWorkflowCompose({ draftId: draft.id, definition: draft.definition })
     workflowCenterOpen.value = true
     visible.value = false
     return
   }
-  draftFromSuggestion(item)
+  reviewingDraftId.value = draft.id
+  editorEntry.value = null
+  editorDraft.value = {
+    name: draft.name,
+    title: draft.title,
+    description: draft.description,
+    content: draft.content ?? '',
+  }
+  editorOpen.value = true
+}
+
+async function discardDraft(draft: FlowDraftItem): Promise<void> {
+  const confirmed = await confirmDialog({
+    title: t('omp.flowPendingDiscardTitle'),
+    message: t('omp.flowPendingDiscardConfirm', { name: draft.title }),
+    confirmButtonText: t('omp.flowPendingDiscard'),
+  })
+  if (!confirmed) return
+  store.removeDraft(draft.id)
+  toast(t('omp.flowPendingDiscarded'), { type: 'success' })
 }
 
 defineOptions({ name: 'FlowLibraryDialog' })
@@ -346,22 +356,25 @@ defineOptions({ name: 'FlowLibraryDialog' })
 
       <p v-if="error" class="flow-error" role="alert">{{ error }}</p>
 
-      <!-- 待确认：只列候选，不弹窗；忽略后不再出现 -->
-      <section v-if="store.suggestions.length" class="flow-suggestions">
+      <!-- 待审核：由会话生成、尚未落盘的流程草稿；审核保存后才进入正式列表 -->
+      <section v-if="store.pendingDrafts.length" class="flow-suggestions">
         <div class="section-title">
-          {{ t('omp.flowSuggestions') }}
-          <span class="section-count">{{ store.suggestions.length }}</span>
+          {{ t('omp.flowPendingTitle') }}
+          <span class="section-count">{{ store.pendingDrafts.length }}</span>
         </div>
-        <div v-for="item in store.suggestions" :key="item.id" class="suggestion-row">
+        <div v-for="draft in store.pendingDrafts" :key="draft.id" class="suggestion-row">
           <div class="suggestion-main">
-            <span class="suggestion-title" :title="item.sample">{{ item.title }}</span>
-            <span class="suggestion-detail">{{ item.detail }}</span>
+            <span class="suggestion-title" :title="draft.description">{{ draft.title }}</span>
+            <span class="suggestion-detail">
+              {{ draft.kind === 'skill' ? t('omp.flowTypeSkill') : t('omp.flowTypeWorkflow') }}
+              · {{ t('omp.flowPendingFrom', { instruction: draft.instruction.slice(0, 80) }) }}
+            </span>
           </div>
-          <MyButton variant="ghost-primary" size="small" @click="handleSuggestion(item)">
-            {{ item.kind === 'workflow' ? t('omp.flowOpenWorkflow') : t('omp.flowCreateDraft') }}
+          <MyButton variant="ghost-primary" size="small" @click="reviewDraft(draft)">
+            {{ t('omp.flowPendingReview') }}
           </MyButton>
-          <MyButton variant="ghost" size="small" @click="store.ignoreSuggestion(item.fingerprint)">
-            {{ t('omp.flowIgnore') }}
+          <MyButton variant="ghost" size="small" @click="discardDraft(draft)">
+            {{ t('omp.flowPendingDiscard') }}
           </MyButton>
         </div>
       </section>

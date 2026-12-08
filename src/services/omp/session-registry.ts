@@ -691,7 +691,7 @@ export function isTaskAwaitingInput(taskId: string): boolean {
 
 /**
  * 会话最近一次运行的结果（侧栏行首状态点）：
- * - running：正在生成回复（橙点）；
+ * - running：会话此刻仍在干活（橙点）——流式输出、等首个回应、工具 / 子智能体在跑、恢复中、后台在途；
  * - failed：最近一个回合失败，或进程异常退出（红点）；
  * - done：进程存活但当前空闲，上一个回合正常结束（蓝点）；
  * - stopped：没有后台进程，或还没跑过任何回合（侧栏不展示状态点）。
@@ -711,20 +711,13 @@ export function taskRunState(taskId: string): TaskRunState {
   if (!session || session.isDisposed) return 'stopped'
   const status = session.state.status
   if (status.exitCode !== null) return status.exitCode === 0 ? 'stopped' : 'failed'
-  if (status.streaming) return 'running'
+  if (status.streaming || status.awaitingResponse) return 'running'
   if (status.lastRunFailed) return 'failed'
-  // 后台在途与 streaming 归为同一个「运行中」：agent 让出回合等子代理时 streaming
-  // 已是 false，但活还没干完——只认 streaming 会把那 17 分钟显示成「已完成」
-  // （实测 duration="17m31s" 的子代理等待期），那是个假信号。
+  // 其余「活还没干完」的证据（后台在途、工具 / 子智能体仍在跑、恢复中）与界面各处
+  // 同源，统一走 hasLiveWork：只认 streaming 会把只剩 detached 子代理的会话显示成
+  // 「已完成」（实测 17m31s 的等待期），侧栏还会把它折进「显示更多」——那是个假信号。
   // 放在 lastRunFailed 之后：「上一轮失败了」是用户要看到的结果，不该被后台在途盖掉。
-  //
-  // 必须带帧流静默上界：这个位只有三处写入源（get_state 快照 / session_settled /
-  // prompt_result），清它靠的是 agent_start。后台任务自然跑完而 omp 不再发帧时
-  // 它会恒为 true，经 isTaskBusy 把归档与项目清理一起永久堵死。
-  // 判据同样是「帧流还在不在动」——后台任务完成时本来就会发帧。
-  if (status.hasPendingAsyncWork && !isStaleBusy(session.state.lastFrameAt, Date.now())) {
-    return 'running'
-  }
+  if (hasLiveWork(session)) return 'running'
   return hasRunHistory(session) ? 'done' : 'stopped'
 }
 
@@ -930,7 +923,7 @@ export function hasLiveWork(session: OmpSession | null | undefined): boolean {
   // 异步忙信号（hasPendingAsyncWork），指示器提前熄灭（ocr 第三轮审计）。
   const now = Date.now()
   for (const message of session.state.messages ?? []) {
-    for (const tool of message.tools) {
+    for (const tool of message.tools ?? []) {
       if (tool.status !== 'running') continue
       const anchor = tool.startedAt ?? tool.lastActivityAt ?? session.state.lastFrameAt
       // 三个锚点全缺（fresh state 的 lastFrameAt 初值 0）时按「仍忙」处理：
@@ -993,9 +986,14 @@ function hasPendingUiRequest(session: OmpSession): boolean {
   })
 }
 
-/** 按 taskId 判忙（归档等既有调用方）：running 已由 taskRunState 覆盖，其余走会话级判定 */
+/**
+ * 按 taskId 判忙（归档 / 空闲回收等破坏性操作的拦截口径）。
+ *
+ * 只走 isSessionBusy、不借用 taskRunState：后者是**展示**口径（hasLiveWork 的子智能体
+ * 分支不带静默上界，丢帧的幽灵条目会让状态点一直亮），拿来判忙会把归档与回收
+ * 一起永久堵死——判忙的每条判据都必须带存活上界。
+ */
 export function isTaskBusy(taskId: string): boolean {
-  if (taskRunState(taskId) === 'running') return true
   return isSessionBusy(getTaskSession(taskId))
 }
 

@@ -32,6 +32,8 @@ import WorkflowGraphEditor from './WorkflowGraphEditor.vue'
 import { analyzeWorkflowDefinition } from '@/services/omp/workflow-definition'
 import { compileWorkflowToScript } from '@/services/omp/workflow-compile'
 import { workflowCenterFocus } from '@/services/omp/workflow-center'
+import { takeWorkflowCompose, workflowComposeRequest } from '@/services/omp/workflow-compose'
+import { useOmpFlowLibraryStore } from '@/stores/modules/omp-flow-library'
 import { outputLanguageAppendPrompt } from '@/config/ompSettings'
 import { composePersonaPrompt } from '@/stores/modules/omp-personas'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
@@ -43,6 +45,7 @@ const { t } = useLocale()
 const settings = useOmpSettingsStore()
 
 const open = computed(() => props.modelValue)
+const flowStore = useOmpFlowLibraryStore()
 const tab = ref<'saved' | 'runs'>('saved')
 const loading = ref(false)
 const error = ref('')
@@ -73,6 +76,8 @@ const editorSession = ref(0)
 const parameterValues = ref<Record<string, string>>({})
 let generation = 0
 let listenerGeneration = 0
+/** 正在审核的待审核草稿 id：保存成功后从流程库移除 */
+const composeDraftId = ref('')
 let unlisten: (() => void) | null = null
 let refreshTimer: ReturnType<typeof setTimeout> | null = null
 let scriptPollTimer: ReturnType<typeof setTimeout> | null = null
@@ -282,6 +287,7 @@ function cloneSteps(steps: WorkflowStepDefinition[]): WorkflowStepDefinition[] {
 }
 
 function openCreate(): void {
+  composeDraftId.value = ''
   editorError.value = ''
   editorMode.value = 'graph'
   editorDraft.value = { name: '', description: '' }
@@ -293,6 +299,7 @@ function openCreate(): void {
 
 function openEdit(entry: WorkflowSavedEntry): void {
   if (!entry.definition) return
+  composeDraftId.value = ''
   editorError.value = ''
   editorMode.value = 'graph'
   editorDraft.value = { name: entry.definition.name, description: entry.definition.description ?? '' }
@@ -360,6 +367,10 @@ async function submitEditor(): Promise<void> {
     }
     const entry = await saveWorkflow(props.workspace, definition)
     editorOpen.value = false
+    if (composeDraftId.value) {
+      flowStore.removeDraft(composeDraftId.value)
+      composeDraftId.value = ''
+    }
     selectedSavedId.value = entry.id
     toast(t('omp.workflowSavedToast'), { type: 'success' })
     await refresh()
@@ -529,13 +540,36 @@ async function showArtifact(path: string): Promise<void> {
   }
 }
 
+/**
+ * 待审核工作流：流程库点「审核」时把定义送进来，直接开编辑器并预填。
+ * 消费一次即清空；保存成功后由 submitEditor 移除对应草稿。
+ */
+watch(
+  workflowComposeRequest,
+  (payload) => {
+    if (!payload) return
+    const request = takeWorkflowCompose()
+    if (!request) return
+    composeDraftId.value = request.draftId
+    const definition = request.definition
+    editorError.value = ''
+    editorMode.value = 'graph'
+    editorDraft.value = { name: definition.name, description: definition.description ?? '' }
+    editorSteps.value = cloneSteps(definition.steps)
+    editorJson.value = ''
+    editorSession.value += 1
+    editorOpen.value = true
+  },
+  { immediate: true },
+)
+
 watch(
   open,
   (visible) => {
     if (visible) {
       const currentListener = ++listenerGeneration
-      // 流程库的「重复工作流」候选跳转时带着名字：落到运行记录页并选中其最近一次
-      // 脚本运行；不带名字（侧栏入口）照常进「工作流」页
+      // 流程库跳转时带着工作流名：落到运行记录页并选中其最近一次脚本运行；
+      // 不带名字（侧栏入口）照常进「工作流」页
       const focusName = workflowCenterFocus.value
       workflowCenterFocus.value = ''
       tab.value = focusName ? 'runs' : 'saved'

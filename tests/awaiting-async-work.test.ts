@@ -118,6 +118,11 @@ describe('taskRunState 不把「等后台」误报成已完成', () => {
     expect(taskRunState('task-1')).toBe('running')
   })
 
+  it('等首个回应（awaitingResponse）同样算运行中：问题已发出，回合还没起来', () => {
+    register({ awaitingResponse: true })
+    expect(taskRunState('task-1')).toBe('running')
+  })
+
   it('核心回归：agent 让出回合但后台仍有活干 → 运行中，不是「已完成」', () => {
     // 这正是那 17 分钟：streaming 已 false，hasPendingAsyncWork 为真
     register({ streaming: false, hasPendingAsyncWork: true })
@@ -186,6 +191,8 @@ describe('子智能体 running 的静默上界', () => {
   it('子代理在跑且帧流活跃 → 忙（detached 长任务不被腰斩）', () => {
     register([{ id: 'a', index: 0, agent: 'x', status: 'running', detached: true }], Date.now())
     expect(isTaskBusy('task-1')).toBe(true)
+    // 侧栏状态点同口径：父回合虽已结束，活没干完就不显示「已完成」
+    expect(taskRunState('task-1')).toBe('running')
   })
 
   it('回归：帧流静默超时后不再算忙', () => {

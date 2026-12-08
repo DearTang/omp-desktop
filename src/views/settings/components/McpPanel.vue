@@ -6,7 +6,7 @@
  */
 import { computed, ref } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, confirmDialog, toast } from '@/components/MyUI'
+import { MyButton, MySegmented, confirmDialog, toast } from '@/components/MyUI'
 import type { McpProbeResult, McpServerEntry } from '@/api/omp/types'
 import { deleteMcpServer, listCapabilities, probeMcpServer, saveMcpServer, setMcpEnabled } from '@/api/omp/commands'
 import type { McpServerDraft } from '@/api/omp/commands'
@@ -16,6 +16,7 @@ import { invalidateMcpDefaultSetCache } from '@/composables/useMcpDefaultSet'
 import { overlapsBuiltinBrowser } from '@/services/omp/browser-mcp-overlap'
 import McpServerFormDialog from './McpServerFormDialog.vue'
 import McpToolsDialog from './McpToolsDialog.vue'
+import McpMarketPanel from './McpMarketPanel.vue'
 
 type ProbeState = { probing: boolean; ok: boolean | null; detail: string; result?: McpProbeResult }
 
@@ -26,6 +27,13 @@ const entries = ref<McpServerEntry[]>([])
 const loading = ref(false)
 const loadError = ref('')
 const keyword = ref('')
+
+/** 面板视图：已安装清单 / 市场 */
+const view = ref<'installed' | 'market'>('installed')
+const viewOptions = computed(() => [
+  { label: t('omp.marketTabInstalled'), value: 'installed' },
+  { label: t('omp.marketTabBrowse'), value: 'market' },
+])
 const probes = ref(new Map<string, ProbeState>())
 
 const formVisible = ref(false)
@@ -248,15 +256,23 @@ function refreshTools() {
     <div class="cap-head">
       <div class="cap-head-main">
         <h3 class="cap-title">{{ t('omp.settingsMcp') }}</h3>
+        <MySegmented v-model="view" :options="viewOptions" size="small" />
         <span class="cap-count">{{ t('omp.mcpInstalled', { n: entries.length }) }}</span>
       </div>
-      <div class="cap-head-tools">
+      <div v-if="view === 'installed'" class="cap-head-tools">
         <el-input v-model="keyword" :placeholder="t('omp.capSearchPlaceholder')" clearable size="small" class="cap-search" />
         <MyButton variant="secondary" size="small" :loading="loading" @click="refresh">{{ t('omp.capRefresh') }}</MyButton>
         <MyButton size="small" @click="openCreate">{{ t('omp.mcpNew') }}</MyButton>
       </div>
     </div>
 
+    <McpMarketPanel
+      v-if="view === 'market'"
+      :cwd="settings.activeWorkspace || undefined"
+      :can-use-project-scope="canUseProjectScope"
+      @installed="refresh"
+    />
+    <template v-else>
     <p v-if="loadError" class="cap-error">{{ loadError }}</p>
 
     <div v-if="filtered.length === 0 && !loading" class="cap-empty">
@@ -336,6 +352,7 @@ function refreshTools() {
         </div>
       </div>
     </div>
+    </template>
 
     <McpServerFormDialog
       v-model="formVisible"

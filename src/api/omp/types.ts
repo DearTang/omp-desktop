@@ -2456,3 +2456,197 @@ export interface EvolutionSuggestionsFile {
   /** 被拒绝的指纹：永久不再提议 */
   rejectedFps: string[]
 }
+
+/** `~/.omp` 配置目录状态：`isLinked` 为真表示已迁移为目录联接 */
+export interface OmpConfigDirStatus {
+  ompDir: string
+  exists: boolean
+  isLinked: boolean
+  /** 联接目标（真实路径）；未联接时为 null */
+  target: string | null
+}
+
+/** 配置目录迁移结果 */
+export interface OmpMigrationOutcome {
+  target: string
+  /** 旧副本没删干净时的残留路径（不影响使用，仅提示） */
+  backupLeft: string | null
+  /** 没有随迁移搬动的链接（符号链接 / 目录联接，相对配置目录的路径）；没有则为空数组 */
+  skippedLinks: string[]
+}
+
+/** 配置目录迁移进度：`totalBytes` 为 0 的阶段（统计/建联/校验）只显示阶段文案 */
+export interface OmpConfigMigrationProgress {
+  phase: 'scanning' | 'copying' | 'linking' | 'verifying' | 'cleaning'
+  copiedBytes: number
+  totalBytes: number
+}
+
+// ============ 技能 / MCP 市场（Rust market.rs） ============
+//
+// 命令只接受来源 + 条目标识，下载地址与配置归一化都在 Rust 侧完成；这里只有
+// 展示用的形状。安装前的审计链路见 docs/market.md。
+
+export type SkillMarketSource = 'modelscope' | 'skillhub'
+export type McpMarketSource = 'official' | 'modelscope'
+
+/** 技能市场条目 */
+export interface SkillMarketEntry {
+  source: string
+  id: string
+  name: string
+  description: string
+  descriptionEn: string
+  publisher: string
+  /** 源站给出的许可证；常为空（平台没有该字段，或发布者没填） */
+  license: string
+  /** skillhub 有版本号；魔搭按 commit 下载，这里为空 */
+  version: string
+  downloads: number
+  homepage: string
+  category: string
+  requiresApiKey: boolean
+  installed: boolean
+}
+
+export interface SkillMarketPage {
+  entries: SkillMarketEntry[]
+  total: number
+}
+
+/** 平台安全报告（skillhub 科恩 / 云鼎） */
+export interface MarketPlatformReport {
+  lab: string
+  status: 'benign' | 'suspicious' | 'malicious' | 'scanning' | string
+  statusText: string
+  url: string
+}
+
+/** 完整性校验的一项（平台签名 / 内容指纹 / 逐文件对账） */
+export interface MarketIntegrityCheck {
+  name: string
+  ok: boolean
+  detail: string
+}
+
+export interface MarketStagedFile {
+  path: string
+  bytes: number
+}
+
+/** 技能安装预览：审计结论 + 将落盘的内容 */
+export interface SkillMarketPreview {
+  stagingId: string
+  source: string
+  id: string
+  name: string
+  publisher: string
+  license: string
+  version: string
+  homepage: string
+  /** 安装后的技能目录名 */
+  skillName: string
+  fileCount: number
+  byteCount: number
+  files: MarketStagedFile[]
+  /** 解压时拒绝落盘的条目 */
+  rejected: string[]
+  integrity: MarketIntegrityCheck[]
+  platformReports: MarketPlatformReport[]
+  publisherVerified: boolean
+  verdict: 'clean' | 'warn' | 'risky' | 'blocked' | string
+  blockedReason: string
+  findings: SkillSecurityFinding[]
+  probeHits: string[]
+  /** 非空 = 该位置已有同名技能（覆盖前会备份） */
+  existingDir: string
+  deepScanned: boolean
+}
+
+export interface SkillMarketInstallOutcome {
+  name: string
+  dir: string
+  verdict: string
+  quarantined: boolean
+}
+
+/** MCP 市场条目 */
+export interface McpMarketEntry {
+  source: string
+  id: string
+  name: string
+  description: string
+  descriptionEn: string
+  publisher: string
+  website: string
+  version: string
+  /** stdio | remote | mixed | unsupported | 空串（列表阶段未知） */
+  transport: string
+  downloads: number
+  /** 官方注册表状态为 active */
+  verified: boolean
+}
+
+export interface McpMarketPage {
+  entries: McpMarketEntry[]
+  total: number
+  /** official-min-chars：官方注册表按名称搜索，至少 3 个字符 */
+  notice: string
+}
+
+/** 归一化后的 MCP 配置（安装时写入 mcp.json） */
+export interface McpMarketDraft {
+  name: string
+  transport: 'stdio' | 'http' | 'sse' | string
+  command?: string | null
+  args: string[]
+  url?: string | null
+  env: Record<string, string>
+  headers: Record<string, string>
+}
+
+export interface McpMarketInput {
+  /** 变量名；header 类输入是规范化后的环境变量名 */
+  name: string
+  description: string
+  secret: boolean
+  required: boolean
+  kind: 'env' | 'header'
+}
+
+export interface McpMarketPreview {
+  source: string
+  id: string
+  name: string
+  description: string
+  descriptionEn: string
+  publisher: string
+  license: string
+  version: string
+  website: string
+  repository: string
+  verified: boolean
+  draft: McpMarketDraft
+  inputs: McpMarketInput[]
+  notes: string[]
+  findings: SkillSecurityFinding[]
+  verdict: 'clean' | 'warn' | 'risky' | string
+  /** 安装时回传；来源配置变了会被拒绝 */
+  auditHash: string
+  /** 来源给出的原始配置（展示用） */
+  raw: string
+  /** 建议的服务器名与已登记服务器重名 */
+  existingName: boolean
+}
+
+export interface McpMarketInstallOutcome {
+  name: string
+  verdict: string
+}
+
+/** 市场来源设置：停用名单 + SkillHub 密钥状态（不回显密钥） */
+export interface MarketSources {
+  disabled: string[]
+  skillhubKeySet: boolean
+  skillhubKeyMasked: string
+}

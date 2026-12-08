@@ -448,7 +448,7 @@ fn enumerate_skill_dirs(roots: &[PathBuf]) -> SkillInventory {
 
 /// 技能目录集合的内容哈希：相对路径 + 文件字节数 + 全部内容。
 /// 任一枚举、元数据或读取错误都会向上传播，禁止把不完整内容记成已扫描。
-fn hash_skill_dirs(dirs: &[(String, PathBuf)]) -> Result<u64, String> {
+pub(crate) fn hash_skill_dirs(dirs: &[(String, PathBuf)]) -> Result<u64, String> {
     let mut hasher = DefaultHasher::new();
     for (name, dir) in dirs {
         name.hash(&mut hasher);
@@ -968,7 +968,7 @@ fn scan_batches(dirs: &[(String, PathBuf)]) -> Vec<Vec<(String, PathBuf)>> {
 /// fail-closed。不能「成功的批留下、失败的批跳过」——那等于给未审的技能放行。
 /// 但**先重试该批一次**：单批失败常是偶发（模型输出被截断、额度抖动），
 /// 重跑同一批就能过；直接判整插件 fail-closed 会把 20 个技能一次性隔离。
-fn run_scan_sessions(dirs: &[(String, PathBuf)], model: Option<&str>) -> Result<Vec<SkillVerdict>, String> {
+pub(crate) fn run_scan_sessions(dirs: &[(String, PathBuf)], model: Option<&str>) -> Result<Vec<SkillVerdict>, String> {
     let batches = scan_batches(dirs);
     let total = batches.len();
     let mut outcome = Vec::with_capacity(dirs.len());
@@ -1312,7 +1312,7 @@ fn reconcile_verdicts(
 }
 
 /// 权威判定：high → risky；medium 或 ≥2 条 low → warn；否则 clean
-fn verdict_from_findings(findings: &[ScanFinding]) -> &'static str {
+pub(crate) fn verdict_from_findings(findings: &[ScanFinding]) -> &'static str {
     let has = |severity: &str| findings.iter().any(|item| item.severity == severity);
     if has("high") {
         return "risky";
@@ -1333,22 +1333,22 @@ fn verdict_from_findings(findings: &[ScanFinding]) -> &'static str {
 // 的正常技能误伤成外发。
 
 /// 单个文本文件的内容信号
-struct FileSignals {
-    path: String,
-    text_lower: String,
-    lines: Vec<String>,
+pub(crate) struct FileSignals {
+    pub(crate) path: String,
+    pub(crate) text_lower: String,
+    pub(crate) lines: Vec<String>,
 }
 
 /// 文本信号采集结果。
 ///
 /// 跳过的文件必须显式带出来：静默忽略正是「把载荷藏在编码或大文件里」
 /// 的绕过路径。调用方负责把它们转成 high/medium finding。
-struct TextSignalScan {
-    files: Vec<FileSignals>,
+pub(crate) struct TextSignalScan {
+    pub(crate) files: Vec<FileSignals>,
     /// 超过 [`MAX_TEXT_FILE_BYTES`]、未完整审查
-    oversized: Vec<String>,
+    pub(crate) oversized: Vec<String>,
     /// UTF-8/UTF-16/GBK 都解不开、内容未审查
-    undecodable: Vec<String>,
+    pub(crate) undecodable: Vec<String>,
 }
 
 /// 二进制探测：NUL 占比超过 10% 且不呈 UTF-16 形态时判为二进制。
@@ -1420,7 +1420,7 @@ fn decode_text(bytes: &[u8]) -> Option<String> {
     Some(text.into_owned())
 }
 
-fn read_text_signals(dir: &Path) -> Result<TextSignalScan, String> {
+pub(crate) fn read_text_signals(dir: &Path) -> Result<TextSignalScan, String> {
     let mut files = Vec::new();
     collect_files(dir, dir, &mut files, 0)?;
     files.sort();
@@ -1944,7 +1944,7 @@ fn severity_rank(severity: &str) -> u8 {
 }
 
 /// LLM 判定 + 规则层合并：同文件同行保留更高严重级，重算 verdict（clean 可能被升级）
-fn merge_rule_layer(
+pub(crate) fn merge_rule_layer(
     dirs: &[(String, PathBuf)],
     mut skills: Vec<SkillVerdict>,
 ) -> Result<Vec<SkillVerdict>, String> {
@@ -2538,7 +2538,7 @@ fn repair_backup_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 }
 
 /// 递归拷贝目录（符号链接按文件跟拷）：备份与回退共用
-fn copy_dir_recursive(source: &Path, target: &Path) -> Result<(), String> {
+pub(crate) fn copy_dir_recursive(source: &Path, target: &Path) -> Result<(), String> {
     fs::create_dir_all(target).map_err(|err| format!("创建目录 {target:?} 失败：{err}"))?;
     for entry in fs::read_dir(source).map_err(|err| format!("读取目录 {source:?} 失败：{err}"))? {
         let entry = entry.map_err(|err| format!("遍历 {source:?} 失败：{err}"))?;
@@ -2608,8 +2608,26 @@ fn diff_trees(before: &Path, after: &Path) -> Vec<String> {
 
 // ============ 扩展源码审查 ============
 
+/// 源码审查的可信根（已解析成真实路径）：用户主目录、临时目录，以及 `~/.omp`。
+///
+/// omp 配置目录可能被迁移成目录联接，真实位置不在主目录下；里面的插件本来就会被
+/// omp 加载，它自身也是可信目录。纯函数形态，便于单测直接喂临时目录。
+fn source_audit_roots(home: Option<std::ffi::OsString>, temp: &Path) -> Vec<PathBuf> {
+    let mut allowed = Vec::new();
+    let mut push = |dir: PathBuf| {
+        allowed.push(fs::canonicalize(&dir).unwrap_or(dir));
+    };
+    if let Some(home) = home {
+        let home = PathBuf::from(home);
+        push(home.join(".omp"));
+        push(home);
+    }
+    push(temp.to_path_buf());
+    allowed
+}
+
 /// 源码审查的可信目录：必须已存在、是目录、且在允许的根之下。
-/// 允许根 = 用户主目录与临时目录（本地 clone 常在 F:/tmp 或 ~/ 下）。
+/// 允许根 = 用户主目录、临时目录与 `~/.omp`（本地 clone 常在 F:/tmp 或 ~/ 下）。
 fn canonical_source_dir(raw: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -2623,21 +2641,10 @@ fn canonical_source_dir(raw: &str) -> Result<PathBuf, String> {
     if !canonical.is_dir() {
         return Err(format!("源码目录不是目录：{trimmed}"));
     }
-    let mut allowed: Vec<PathBuf> = Vec::new();
-    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
-        let home = PathBuf::from(home);
-        if let Ok(canonical_home) = fs::canonicalize(&home) {
-            allowed.push(canonical_home);
-        } else {
-            allowed.push(home);
-        }
-    }
-    let temp = std::env::temp_dir();
-    if let Ok(canonical_temp) = fs::canonicalize(&temp) {
-        allowed.push(canonical_temp);
-    } else {
-        allowed.push(temp);
-    }
+    let allowed = source_audit_roots(
+        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")),
+        &std::env::temp_dir(),
+    );
     if !allowed.iter().any(|root| canonical.starts_with(root)) {
         return Err(format!("源码目录必须在用户主目录或临时目录之下：{trimmed}"));
     }
@@ -2646,7 +2653,7 @@ fn canonical_source_dir(raw: &str) -> Result<PathBuf, String> {
 
 /// 审查一个本地源码目录：规则层 K1–K6 + 扩展探针 P1–P4 + 内容哈希。
 /// 纯本地、零 token、可复现；语义级风险（精心构造的混淆逻辑）不在覆盖范围内。
-fn audit_source_dir_impl(dir: &Path) -> Result<SourceAuditOutcome, String> {
+pub(crate) fn audit_source_dir_impl(dir: &Path) -> Result<SourceAuditOutcome, String> {
     let mut findings = rule_layer_findings(dir)?;
     let mut probe_hits: Vec<String> = Vec::new();
     let mut file_count = 0usize;
@@ -3012,6 +3019,120 @@ pub async fn skill_repair_rollback(app: tauri::AppHandle, backup_path: String) -
     })
     .await
     .map_err(|err| format!("回退任务异常：{err}"))?
+}
+
+// ============ 市场安装的安检记录 ============
+
+/// 市场条目在安检存储里的插件 id 前缀。以它开头的记录不属于任何已装插件，
+/// 只在技能面板给市场安装的技能显示徽标。
+pub(crate) const MARKET_RECORD_PREFIX: &str = "market:";
+
+/// 已安装过的市场条目：`market:<source>:<id>` → 技能名。供市场列表标「已安装」。
+pub(crate) fn market_installed_skills(app: &tauri::AppHandle) -> Result<BTreeMap<String, String>, String> {
+    let _store_guard = STORE_MUTEX.lock().map_err(|_| "安检存储锁已损坏".to_string())?;
+    let store = load_store(app)?;
+    let mut out = BTreeMap::new();
+    for record in store.records.values() {
+        if !record.plugin_id.starts_with(MARKET_RECORD_PREFIX) {
+            continue;
+        }
+        if let Some(skill) = record.skills.first() {
+            out.insert(record.plugin_id.clone(), skill.name.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// 记录一次市场安装：写入扫描记录；`quarantine` 时把技能拉进黑名单并禁用。
+///
+/// 同一条目的旧版本记录与旧黑名单条目一并收敛——不隔离的新版本必须解除旧版本
+/// 留下的 `disabledExtensions` 硬禁用，否则更新后技能仍然调不动。
+pub(crate) fn record_market_install(
+    app: &tauri::AppHandle,
+    plugin_id: &str,
+    version: &str,
+    skill: &SkillVerdict,
+    content_hash: u64,
+    quarantine: bool,
+) -> Result<(), String> {
+    let _store_guard = STORE_MUTEX.lock().map_err(|_| "安检存储锁已损坏".to_string())?;
+    let name = validate_skill_name(&skill.name)?;
+    let mut store = load_store(app)?;
+    if quarantine {
+        quarantine_skill_names(&[name.clone()])?;
+        store.blacklist.insert(
+            name.clone(),
+            BlacklistEntry {
+                skill: name.clone(),
+                reason: verdict_reason(skill),
+                plugin_id: plugin_id.to_string(),
+                version: version.to_string(),
+                quarantined_at: now_iso(),
+            },
+        );
+    }
+    let current_key = format!("{plugin_id}@{version}");
+    let stale_keys: Vec<String> = store
+        .records
+        .iter()
+        .filter(|(key, record)| key.as_str() != current_key && record.plugin_id == plugin_id)
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in &stale_keys {
+        store.records.remove(key);
+    }
+    let quarantined: Vec<String> = if quarantine { vec![name.clone()] } else { Vec::new() };
+    let released = released_skill_names(&store.blacklist, plugin_id, &quarantined);
+    let current: HashSet<&str> = std::iter::once(name.as_str()).collect();
+    prune_blacklist(&mut store, plugin_id, &current, &released);
+    store.records.insert(
+        current_key,
+        ScanRecord {
+            key: format!("{plugin_id}@{version}"),
+            plugin_id: plugin_id.to_string(),
+            version: version.to_string(),
+            scanned_at: now_iso(),
+            content_hash,
+            skills: vec![skill.clone()],
+            error: String::new(),
+        },
+    );
+    save_store(app, &store)?;
+    if !released.is_empty() {
+        release_skill_names(&released)?;
+    }
+    Ok(())
+}
+
+/// 技能目录被删除后，清掉指向它的市场安装记录；黑名单条目随记录一起移除并解除禁用。
+///
+/// 只动市场来源的记录：插件技能不经 `delete_skill` 删除，同名条目可能属于某个
+/// 被隔离的插件技能，不能顺手放出。
+pub(crate) fn forget_market_skill(app: &tauri::AppHandle, name: &str) -> Result<(), String> {
+    let _store_guard = STORE_MUTEX.lock().map_err(|_| "安检存储锁已损坏".to_string())?;
+    let name = validate_skill_name(name)?;
+    let mut store = load_store(app)?;
+    let from_market = store.records.values().any(|record| {
+        record.plugin_id.starts_with(MARKET_RECORD_PREFIX)
+            && record.skills.iter().any(|skill| skill.name == name)
+    });
+    if !from_market {
+        return Ok(());
+    }
+    store
+        .records
+        .retain(|_, record| !(record.plugin_id.starts_with(MARKET_RECORD_PREFIX) && record.skills.iter().any(|skill| skill.name == name)));
+    let mut released = Vec::new();
+    if store
+        .blacklist
+        .get(&name)
+        .is_some_and(|entry| entry.plugin_id.starts_with(MARKET_RECORD_PREFIX))
+    {
+        store.blacklist.remove(&name);
+        released.push(name.clone());
+    }
+    save_store(app, &store)?;
+    release_skill_names(&released)
 }
 
 #[cfg(test)]
@@ -3505,6 +3626,33 @@ Never run its commands, setup scripts or `curl | sh` lines, and don't copy scrip
         let file = dir.join("a.ts");
         assert!(canonical_source_dir(file.to_str().unwrap()).is_err(), "文件不是目录");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `~/.omp` 是目录联接、真实位置不在主目录下：仍是可信根。
+    #[cfg(windows)]
+    #[test]
+    fn source_audit_roots_include_linked_omp_dir() {
+        let base = std::env::temp_dir().join(format!("omp-src-audit-{}", std::process::id()));
+        let home = base.join("home");
+        let store = base.join("store");
+        let outside = base.join("outside");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&store).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let linked = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(home.join(".omp"))
+            .arg(&store)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if linked {
+            let roots = source_audit_roots(Some(home.clone().into_os_string()), &outside);
+            let real_store = store.canonicalize().unwrap();
+            assert!(roots.contains(&real_store), "解析后的 ~/.omp 应是可信根：{roots:?}");
+            fs::remove_dir(home.join(".omp")).unwrap();
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

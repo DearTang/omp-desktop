@@ -482,6 +482,43 @@ fn locate_repo(cwd: &Path) -> Result<RepoLocation, String> {
     Ok(RepoLocation { root, git_dir })
 }
 
+/// 回传前端的仓库根要与会话目录同一拼写。
+///
+/// `git rev-parse --show-toplevel` 给的是解析后的真实路径；会话目录经目录联接访问时
+/// （`~/.omp` 迁移后的独立工作树就是这种形态）两者拼写不同，前端按前缀换算路径会
+/// 整体落空，Git 面板与文件树的变更标记变空。两侧都解析后确认会话目录在仓库内，
+/// 再按会话目录的拼写把仓库根拼回来。
+fn repo_root_in_cwd_spelling(cwd: &Path, root: &Path) -> PathBuf {
+    let depth = cwd
+        .canonicalize()
+        .ok()
+        .zip(root.canonicalize().ok())
+        .and_then(|(real_cwd, real_root)| {
+            real_cwd
+                .strip_prefix(real_root)
+                .ok()
+                .map(|suffix| suffix.components().count())
+        });
+    // 会话目录比仓库根深几层是已知的：从它向上数同样的层数，就是仓库根在会话目录拼写下的样子
+    depth
+        .and_then(|depth| cwd.ancestors().nth(depth))
+        .unwrap_or(root)
+        .to_path_buf()
+}
+
+/// git 登记的工作树路径是否就是 `path_key` 指的那一个。
+///
+/// 登记路径可能是迁移前的字面路径（`~/.omp` 变成联接后与解析出的真实路径拼写不同），
+/// 所以先解析再比；目录已被手工删掉解析不了时，字面不同就是不匹配。
+fn worktree_entry_matches(entry_path: &str, path_key: &str) -> bool {
+    if worktree_path_key(entry_path) == path_key {
+        return true;
+    }
+    std::fs::canonicalize(entry_path)
+        .map(|real| worktree_path_key(&real.to_string_lossy()) == path_key)
+        .unwrap_or(false)
+}
+
 fn empty_status(cwd: &Path, git_available: bool, is_repository: bool) -> GitStatus {
     GitStatus {
         is_repository,
@@ -1030,7 +1067,9 @@ fn git_status_impl(cwd: Option<String>) -> Result<GitStatus, String> {
     Ok(GitStatus {
         is_repository: true,
         git_available: true,
-        repo_root: repo.root.to_string_lossy().into_owned(),
+        repo_root: repo_root_in_cwd_spelling(&workspace, &repo.root)
+            .to_string_lossy()
+            .into_owned(),
         branch: parsed.branch.clone(),
         upstream: parsed.upstream.clone(),
         detached: parsed.detached,
@@ -2197,7 +2236,7 @@ fn git_worktree_remove_impl(cwd: Option<String>, path: String) -> Result<GitComm
     )?;
     if parse_worktree_list(&raw)
         .iter()
-        .any(|item| item.locked.is_some() && worktree_path_key(&item.path) == path_key)
+        .any(|item| item.locked.is_some() && worktree_entry_matches(&item.path, &path_key))
     {
         return Err("worktree 已锁定，请先在终端执行 git worktree unlock".to_string());
     }
@@ -2678,6 +2717,55 @@ mod tests {
             worktree_path_key(r"\\?\C:\Users\X\.omp\wt\wt-1"),
             worktree_path_key("c:/Users/X/.omp/wt/wt-1/")
         );
+    }
+
+    /// `cmd /C mklink /J` 建目录联接，返回是否建成（建不成时调用方跳过联接相关断言）。
+    #[cfg(windows)]
+    fn make_junction(link: &Path, target: &Path) -> bool {
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    /// 会话目录经目录联接访问：回传的仓库根沿用会话目录的拼写，前端的前缀比较才对得上。
+    #[cfg(windows)]
+    #[test]
+    fn repo_root_follows_cwd_spelling_through_junction() {
+        let base = std::env::temp_dir().join(format!("ompdesktop-wt-spell-{}", std::process::id()));
+        let real = base.join("repo");
+        let link = base.join("link");
+        std::fs::create_dir_all(real.join("pkg")).unwrap();
+        if make_junction(&link, &real) {
+            let root = real.canonicalize().unwrap();
+            assert_eq!(repo_root_in_cwd_spelling(&link.join("pkg"), &root), link);
+            assert_eq!(repo_root_in_cwd_spelling(&link, &root), link);
+            // 会话目录不在仓库里：原样返回
+            assert_eq!(repo_root_in_cwd_spelling(&base, &root), root);
+            std::fs::remove_dir(&link).unwrap();
+        }
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// 登记的是迁移前的字面路径、目标按真实路径比较：也要认出是同一个工作树。
+    #[cfg(windows)]
+    #[test]
+    fn locked_worktree_registered_by_literal_path_is_matched() {
+        let base = std::env::temp_dir().join(format!("ompdesktop-wt-lock-{}", std::process::id()));
+        let real = base.join("real");
+        let link = base.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        if make_junction(&link, &real) {
+            let key = worktree_path_key(&real.canonicalize().unwrap().to_string_lossy());
+            assert!(worktree_entry_matches(&link.to_string_lossy(), &key));
+            // 目录已删且字面不同：不匹配
+            assert!(!worktree_entry_matches(&base.join("gone").to_string_lossy(), &key));
+            std::fs::remove_dir(&link).unwrap();
+        }
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]

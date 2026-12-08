@@ -9,11 +9,12 @@
  */
 import { computed, ref } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, MyDialog, MyTooltip, confirmDialog, toast } from '@/components/MyUI'
+import { MyButton, MyDialog, MySegmented, MyTag, MyTooltip, confirmDialog, toast } from '@/components/MyUI'
 import type { SkillEntry } from '@/api/omp/types'
-import { deleteSkill, listCapabilities, saveSkill, setSkillEnabled } from '@/api/omp/commands'
+import { deleteSkill, listCapabilities, saveSkill, setSkillEnabled, skillSecurityState } from '@/api/omp/commands'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { useWorkspaceScopedRefresh } from '@/composables/useWorkspaceScopedRefresh'
+import SkillMarketPanel from './SkillMarketPanel.vue'
 
 const { t } = useLocale()
 const settings = useOmpSettingsStore()
@@ -25,6 +26,15 @@ const loading = ref(false)
 const saving = ref(false)
 const loadError = ref('')
 const keyword = ref('')
+
+/** 面板视图：已安装清单 / 市场。市场只做检索与安装，安装后回到清单。 */
+const view = ref<'installed' | 'market'>('installed')
+const viewOptions = computed(() => [
+  { label: t('omp.marketTabInstalled'), value: 'installed' },
+  { label: t('omp.marketTabBrowse'), value: 'market' },
+])
+/** 安检记录条数（隔离 / 待审）；只做提示徽标，读不到不影响清单。 */
+const securityRecordCount = ref(0)
 
 const dialogVisible = ref(false)
 const draft = ref({ name: '', description: '', content: '' })
@@ -75,6 +85,11 @@ async function refresh() {
     if (current !== generation()) return // 已被工作区切换后的请求取代，丢弃迟到结果
     entries.value = snapshot.skills
     pluginSummaries.value = snapshot.pluginSkillSummaries ?? {}
+    void skillSecurityState()
+      .then((state) => {
+        if (current === generation()) securityRecordCount.value = state.blacklist.length
+      })
+      .catch(() => {})
   } catch (error) {
     if (current !== generation()) return
     loadError.value = error instanceof Error ? error.message : t('omp.capLoadFailed')
@@ -192,9 +207,11 @@ async function remove(entry: SkillEntry) {
     <div class="cap-head">
       <div class="cap-head-main">
         <h3 class="cap-title">{{ t('omp.settingsSkills') }}</h3>
+        <MySegmented v-model="view" :options="viewOptions" size="small" />
         <span class="cap-count">{{ t('omp.skillInstalled', { n: entries.length }) }}</span>
+        <MyTag v-if="securityRecordCount" size="small" type="warning">{{ t('omp.skillSecurityBadge', { n: securityRecordCount }) }}</MyTag>
       </div>
-      <div class="cap-head-tools">
+      <div v-if="view === 'installed'" class="cap-head-tools">
         <el-input
           v-model="keyword"
           :placeholder="t('omp.capSearchPlaceholder')"
@@ -208,6 +225,12 @@ async function remove(entry: SkillEntry) {
       </div>
     </div>
 
+    <SkillMarketPanel
+      v-if="view === 'market'"
+      :cwd="settings.activeWorkspace || undefined"
+      @installed="refresh"
+    />
+    <template v-else>
     <p v-if="loadError" class="cap-error" role="alert">{{ loadError }}</p>
 
     <p v-else class="cap-hint">{{ t('omp.skillBuiltinHint') }}</p>
@@ -268,6 +291,7 @@ async function remove(entry: SkillEntry) {
         </div>
       </div>
     </div>
+    </template>
 
     <MyDialog v-model="dialogVisible" :title="t('omp.skillNew')" width="560px" appendToBody dismissable>
       <el-form label-width="92px">

@@ -10,8 +10,8 @@
  */
 import { defineStore } from 'pinia'
 import piniaPersistConfig from '@/stores/helper/persist'
-import { listCapabilities, listSavedWorkflows, listSessionPrompts, listWorkflowScriptRuns } from '@/api/omp/commands'
-import { buildPromptSuggestions, buildWorkflowSuggestions } from '@/services/omp/flow-suggestions'
+import { listCapabilities, listSavedWorkflows } from '@/api/omp/commands'
+import type { WorkflowDefinition } from '@/api/omp/types'
 import { useOmpSchedulesStore } from './omp-schedules'
 
 export type FlowKind = 'skill' | 'command' | 'workflow' | 'schedule'
@@ -45,18 +45,26 @@ export interface FlowEntry {
   disabled: boolean
 }
 
-/** 待确认候选 */
-export interface FlowSuggestionItem {
+/**
+ * 待审核草稿：由「存为流程」从当前会话生成，尚未落盘。
+ *
+ * 不直接写技能目录：技能描述会进模型系统提示，未审核内容不能先影响后续会话。
+ * 审核保存后由编辑器调用 save_skill / workflow_save_saved，再从这里移除。
+ */
+export interface FlowDraftItem {
   id: string
-  kind: 'prompt' | 'workflow'
+  kind: 'skill' | 'workflow'
+  name: string
   title: string
-  detail: string
-  count: number
-  fingerprint: string
-  sample: string
-  /** 工作流候选的定义名 */
-  name?: string
-  lastAt: number
+  description: string
+  /** 技能正文（kind=skill） */
+  content?: string
+  /** 工作流定义（kind=workflow） */
+  definition?: WorkflowDefinition
+  /** 生成依据：会话 id 与用户填写的用途说明 */
+  sessionId: string
+  instruction: string
+  createdAt: number
 }
 
 /** 运行请求：面板写入，工作台消费。不持久化，避免重启后误发。 */
@@ -77,10 +85,8 @@ interface FlowLibraryState {
   entries: FlowEntry[]
   /** 用户从库中移出的原生条目（避免下次扫描又自动加回来） */
   dismissed: string[]
-  /** 已忽略的沉淀候选指纹 */
-  ignoredSuggestions: string[]
-  suggestions: FlowSuggestionItem[]
-  lastScanAt: number
+  /** 待审核草稿（新到旧） */
+  pendingDrafts: FlowDraftItem[]
   runRequest: FlowRunRequest | null
 }
 
@@ -88,16 +94,14 @@ export const useOmpFlowLibraryStore = defineStore('ompdesktop-flow-library', {
   state: (): FlowLibraryState => ({
     entries: [],
     dismissed: [],
-    ignoredSuggestions: [],
-    suggestions: [],
-    lastScanAt: 0,
+    pendingDrafts: [],
     runRequest: null,
   }),
 
   getters: {
-    /** 待确认候选数（侧栏入口的提醒徽标） */
+    /** 待审核草稿数（侧栏入口的提醒徽标） */
     pendingCount(state): number {
-      return state.suggestions.length
+      return state.pendingDrafts.length
     },
   },
 
@@ -245,47 +249,16 @@ export const useOmpFlowLibraryStore = defineStore('ompdesktop-flow-library', {
       else if (!this.dismissed.includes(entry.id)) this.entries.push(entry)
     },
 
-    /** 计算沉淀候选（只读，不写盘） */
-    async refreshSuggestions(): Promise<void> {
-      const [prompts, runs] = await Promise.all([
-        listSessionPrompts().catch(() => []),
-        listWorkflowScriptRuns().catch(() => []),
-      ])
-      const ignored = new Set(this.ignoredSuggestions)
-      const promptItems: FlowSuggestionItem[] = buildPromptSuggestions(prompts)
-        .filter((item) => !ignored.has(item.fingerprint))
-        .map((item) => ({
-          id: item.fingerprint,
-          kind: 'prompt',
-          title: item.sample.slice(0, 40) || item.fingerprint,
-          detail: `重复 ${item.count} 次 · ${item.days} 天 · ${item.sessions} 个会话`,
-          count: item.count,
-          fingerprint: item.fingerprint,
-          sample: item.sample,
-          lastAt: item.lastAt,
-        }))
-      const workflowItems: FlowSuggestionItem[] = buildWorkflowSuggestions(
-        runs.map((run) => ({ workflowName: run.workflowName, updatedAt: run.updatedAt })),
-      )
-        .filter((item) => !ignored.has(item.fingerprint))
-        .map((item) => ({
-          id: item.fingerprint,
-          kind: 'workflow',
-          title: item.name,
-          detail: `已手动运行 ${item.count} 次`,
-          count: item.count,
-          fingerprint: item.fingerprint,
-          sample: '',
-          name: item.name,
-          lastAt: item.lastAt,
-        }))
-      this.suggestions = [...promptItems, ...workflowItems]
-      this.lastScanAt = Date.now()
+    /** 存入一份待审核草稿（新到旧），返回其 id */
+    addDraft(draft: Omit<FlowDraftItem, 'id' | 'createdAt'>): string {
+      const id = `draft-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+      this.pendingDrafts.unshift({ ...draft, id, createdAt: Date.now() })
+      return id
     },
 
-    ignoreSuggestion(fingerprint: string): void {
-      if (!this.ignoredSuggestions.includes(fingerprint)) this.ignoredSuggestions.push(fingerprint)
-      this.suggestions = this.suggestions.filter((item) => item.fingerprint !== fingerprint)
+    /** 审核保存完成或用户丢弃 */
+    removeDraft(id: string): void {
+      this.pendingDrafts = this.pendingDrafts.filter((item) => item.id !== id)
     },
 
     requestRun(request: FlowRunRequest): void {
@@ -302,6 +275,6 @@ export const useOmpFlowLibraryStore = defineStore('ompdesktop-flow-library', {
 
   persist: {
     ...piniaPersistConfig('ompdesktop-flow-library'),
-    pick: ['entries', 'dismissed', 'ignoredSuggestions', 'lastScanAt'],
+    pick: ['entries', 'dismissed', 'pendingDrafts'],
   },
 })

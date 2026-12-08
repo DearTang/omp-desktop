@@ -5,8 +5,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-#[cfg(windows)]
-use std::os::windows::fs::MetadataExt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -584,18 +582,12 @@ fn safe_filename(value: &str, label: &str) -> Result<String, String> {
     Ok(format!("{value}.json"))
 }
 
+/// symlink 与目录联接（mount point）在 Windows 上都判成 symlink；云同步盘的占位目录
+/// 虽然也带 reparse 属性，但不是链接，不在此列。
 fn path_is_link_like(path: &Path) -> bool {
-    let Ok(metadata) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    #[cfg(windows)]
-    {
-        metadata.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    {
-        metadata.file_type().is_symlink()
-    }
+    fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false)
 }
 
 fn ensure_no_follow_root(base: &Path, components: &[&str]) -> Result<PathBuf, String> {
@@ -635,9 +627,18 @@ fn ensure_project_workflow_root(workspace: &Path) -> Result<PathBuf, String> {
     ensure_no_follow_root(workspace, &[".omp", "workflows"])
 }
 
+/// `~/.omp` 本身允许是目录联接：设置页「迁移配置目录」就是用 junction 把它挂到
+/// 别的盘（见 `omp_config_dir.rs`）。联接之后的真实目录仍逐层拒绝 symlink/junction。
 fn ensure_user_workflow_root() -> Result<PathBuf, String> {
-    let home = user_home()?;
-    ensure_no_follow_root(&home, &[".omp", "agent", "workflows"])
+    user_workflow_root_in(&user_home()?)
+}
+
+/// 纯函数形态：便于单测直接喂临时目录，不用改进程级环境变量（影响并行测试的其他线程）。
+fn user_workflow_root_in(home: &Path) -> Result<PathBuf, String> {
+    let omp = home.join(".omp");
+    // 目录已存在时 AlreadyExists 无害；其余创建失败交给随后的解析报错
+    fs::create_dir(&omp).ok();
+    ensure_no_follow_root(&omp, &["agent", "workflows"])
 }
 
 fn ensure_contained(root: &Path, candidate: &Path) -> Result<(), String> {
@@ -1284,10 +1285,37 @@ fn definition_from_path(path: &Path) -> Result<SavedWorkflow, String> {
         source: scope.to_string(),
         id,
         scope: scope.to_string(),
-        path: path.to_string_lossy().to_string(),
+        path: crate::omp_config_dir::display_path(path),
         readable: true,
         definition,
         error: None,
+    })
+}
+
+/// 不可读条目的外壳：`definition` 只是占位（越界的内容按规则不能读），列表靠它的 name 排序。
+fn unreadable_saved(path: &Path, scope: &str, error: String) -> Option<SavedWorkflow> {
+    let id = path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .filter(|value| safe_id(value, "工作流文件 ID").is_ok())?
+        .to_string();
+    Some(SavedWorkflow {
+        id: id.clone(),
+        scope: scope.to_string(),
+        source: scope.to_string(),
+        name: id.clone(),
+        description: String::new(),
+        path: crate::omp_config_dir::display_path(path),
+        readable: false,
+        definition: WorkflowDefinition {
+            id: None,
+            schema_version: 1,
+            name: id,
+            description: String::new(),
+            parameters: default_parameters(),
+            steps: Vec::new(),
+        },
+        error: Some(error),
     })
 }
 
@@ -1299,8 +1327,12 @@ fn list_definitions_in(root: &Path, scope: &str) -> Vec<SavedWorkflow> {
         .flatten()
         .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("json"))
         .filter_map(|entry| {
-            ensure_contained(root, &entry.path()).ok()?;
-            let mut saved = definition_from_path(&entry.path()).ok()?;
+            let path = entry.path();
+            // 越界的定义（如 `.json` 是指向目录外的链接）不能悄悄消失：列出来并标明原因
+            let mut saved = match ensure_contained(root, &path) {
+                Ok(()) => definition_from_path(&path).ok()?,
+                Err(error) => unreadable_saved(&path, scope, error)?,
+            };
             saved.scope = scope.to_string();
             saved.source = scope.to_string();
             Some(saved)
@@ -2351,6 +2383,26 @@ pub async fn workflow_list_saved(
         .map_err(|error| format!("工作流列举任务异常：{error}"))?
 }
 
+/// 把项目级定义并入列表（同 id 覆盖用户级）。项目级目录不可用时按「没有项目级定义」
+/// 处理：工作区的 `.omp` 是链接等情况下项目级会被拒绝，不该连带用户级定义一起消失。
+/// 保存与删除不在此列——那是用户明确选了项目级，失败就该报错。
+fn merge_project_definitions(result: &mut Vec<SavedWorkflow>, workspace: &Path) {
+    let project_root = match ensure_project_workflow_root(workspace) {
+        Ok(root) => root,
+        Err(error) => {
+            log::warn!("跳过项目级工作流目录：{error}");
+            return;
+        }
+    };
+    for definition in list_definitions_in(&project_root, "project") {
+        if let Some(index) = result.iter().position(|item| item.id == definition.id) {
+            result[index] = definition;
+        } else {
+            result.push(definition);
+        }
+    }
+}
+
 fn list_saved_impl(_app: AppHandle, cwd: Option<String>) -> Result<Vec<SavedWorkflow>, String> {
     let workspace = cwd
         .as_deref()
@@ -2361,14 +2413,7 @@ fn list_saved_impl(_app: AppHandle, cwd: Option<String>) -> Result<Vec<SavedWork
     let user_root = ensure_user_workflow_root()?;
     let mut result = list_definitions_in(&user_root, "user");
     if let Some(workspace) = workspace {
-        let project_root = ensure_project_workflow_root(&workspace)?;
-        for definition in list_definitions_in(&project_root, "project") {
-            if let Some(index) = result.iter().position(|item| item.id == definition.id) {
-                result[index] = definition;
-            } else {
-                result.push(definition);
-            }
-        }
+        merge_project_definitions(&mut result, &workspace);
     }
     result.sort_by(|left, right| left.definition.name.cmp(&right.definition.name));
     Ok(result)
@@ -2388,14 +2433,16 @@ pub async fn workflow_get_saved(
 fn get_saved_impl(app: AppHandle, cwd: String, id: String) -> Result<SavedWorkflow, String> {
     let workspace = validate_workspace(&cwd)?;
     let id = safe_id(&id, "id")?;
-    let project_root = ensure_project_workflow_root(&workspace)?;
-    let project = project_root.join(format!("{id}.json"));
-    if project.is_file() {
-        ensure_contained(&project_root, &project)?;
-        let mut result = definition_from_path(&project)?;
-        result.scope = "project".into();
-        result.source = "project".into();
-        return Ok(result);
+    // 项目级目录不可用时退回用户级，不连带读不了
+    if let Ok(project_root) = ensure_project_workflow_root(&workspace) {
+        let project = project_root.join(format!("{id}.json"));
+        if project.is_file() {
+            ensure_contained(&project_root, &project)?;
+            let mut result = definition_from_path(&project)?;
+            result.scope = "project".into();
+            result.source = "project".into();
+            return Ok(result);
+        }
     }
     let user_root = ensure_user_workflow_root()?;
     let user = user_root.join(format!("{id}.json"));
@@ -3242,6 +3289,53 @@ mod tests {
         fs::remove_dir_all(workspace).ok();
     }
 
+    /// `cmd /C mklink /J` 建目录联接，返回是否建成（建不成时调用方跳过联接相关断言）。
+    #[cfg(windows)]
+    fn make_junction(link: &Path, target: &Path) -> bool {
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    /// `~/.omp` 是目录联接（设置页「迁移配置目录」的产物）时用户级工作流目录照常可用，
+    /// 落在联接指向的真实目录；联接之后的层级仍是链接则继续拒绝。
+    #[test]
+    fn user_workflow_root_allows_junctioned_omp_dir() {
+        let home = temp_dir("user-home");
+        let omp = home.join(".omp");
+        // `.omp` 不存在时照旧逐级创建
+        let root = user_workflow_root_in(&home).unwrap();
+        assert!(omp.is_dir());
+        assert_eq!(root, omp.join("agent").join("workflows").canonicalize().unwrap());
+
+        #[cfg(windows)]
+        {
+            let real = temp_dir("user-omp-real");
+            let outside = temp_dir("user-agent-outside");
+            fs::remove_dir_all(&omp).unwrap();
+            assert!(make_junction(&omp, &real));
+            let root = user_workflow_root_in(&home).unwrap();
+            let real = real.canonicalize().unwrap();
+            assert!(root.starts_with(&real), "应落在联接指向的真实目录：{}", root.display());
+
+            // 联接之后的 `agent` 仍是链接：必须拒绝
+            fs::remove_dir_all(&root).unwrap();
+            fs::remove_dir(real.join("agent")).unwrap();
+            assert!(make_junction(&real.join("agent"), &outside));
+            assert!(user_workflow_root_in(&home).is_err());
+
+            fs::remove_dir(real.join("agent")).ok();
+            fs::remove_dir(&omp).ok();
+            fs::remove_dir_all(real).ok();
+            fs::remove_dir_all(outside).ok();
+        }
+        fs::remove_dir_all(home).ok();
+    }
+
     #[test]
     fn project_workflow_root_rejects_junction_escape() {
         let workspace = temp_dir("workflow-root");
@@ -3254,17 +3348,83 @@ mod tests {
         #[cfg(windows)]
         {
             fs::remove_dir(&root).unwrap();
-            let status = std::process::Command::new("cmd")
-                .args(["/C", "mklink", "/J"])
-                .arg(&root)
-                .arg(&outside)
-                .status()
-                .unwrap();
-            if status.success() {
+            if make_junction(&root, &outside) {
                 assert!(ensure_project_workflow_root(&workspace).is_err());
                 fs::remove_dir(&root).ok();
             }
         }
+        fs::remove_dir_all(workspace).ok();
+        fs::remove_dir_all(outside).ok();
+    }
+
+    /// 工作区的 `.omp/workflows` 是目录联接：项目级仍被拒绝，但已有的定义不受牵连。
+    #[cfg(windows)]
+    #[test]
+    fn junctioned_project_root_keeps_existing_definitions() {
+        let workspace = temp_dir("wf-junction");
+        let outside = temp_dir("wf-outside");
+        let omp = workspace.join(".omp");
+        fs::create_dir_all(&omp).unwrap();
+        let root = omp.join("workflows");
+        ensure_project_workflow_root(&workspace).unwrap();
+        let seed = outside.join("seed.json");
+        fs::write(
+            &seed,
+            definition_json(json!([{"id":"a","kind":"report","dependsOn":[]}])).to_string(),
+        )
+        .unwrap();
+        let mut result = vec![definition_from_path(&seed).unwrap()];
+        fs::remove_dir(&root).unwrap();
+        assert!(make_junction(&root, &outside));
+
+        merge_project_definitions(&mut result, &workspace);
+
+        assert!(ensure_project_workflow_root(&workspace).is_err(), "项目级目录仍应被拒绝");
+        assert_eq!(result.len(), 1, "项目级不可用不能清掉已有定义");
+
+        fs::remove_dir(&root).ok();
+        fs::remove_dir_all(workspace).ok();
+        fs::remove_dir_all(outside).ok();
+    }
+
+    #[test]
+    fn definition_path_is_returned_without_verbatim_prefix() {
+        let workspace = temp_dir("wf-display");
+        let root = ensure_project_workflow_root(&workspace).unwrap();
+        fs::write(
+            root.join("demo.json"),
+            definition_json(json!([{"id":"demo","kind":"report","dependsOn":[]}])).to_string(),
+        )
+        .unwrap();
+
+        let listed = list_definitions_in(&root, "project");
+
+        assert_eq!(listed.len(), 1);
+        assert!(!listed[0].path.starts_with(r"\\?\"), "{}", listed[0].path);
+        assert!(Path::new(&listed[0].path).is_file(), "去掉前缀后仍指向同一个文件");
+        fs::remove_dir_all(workspace).ok();
+    }
+
+    /// `.json` 是指向目录外的目录联接：不能悄悄从列表里消失，要标明原因。
+    #[cfg(windows)]
+    #[test]
+    fn escaping_definition_is_listed_as_unreadable() {
+        let workspace = temp_dir("wf-escape");
+        let outside = temp_dir("wf-escape-out");
+        let root = ensure_project_workflow_root(&workspace).unwrap();
+        assert!(make_junction(&root.join("evil.json"), &outside));
+
+        let listed = list_definitions_in(&root, "project");
+
+        assert_eq!(listed.len(), 1, "越界定义必须出现在列表里");
+        assert!(!listed[0].readable);
+        assert!(
+            listed[0].error.as_deref().unwrap_or_default().contains("边界"),
+            "{:?}",
+            listed[0].error
+        );
+
+        fs::remove_dir(root.join("evil.json")).ok();
         fs::remove_dir_all(workspace).ok();
         fs::remove_dir_all(outside).ok();
     }

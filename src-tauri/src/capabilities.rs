@@ -1742,7 +1742,7 @@ pub async fn set_subagent_enabled(name: String, enabled: bool) -> Result<(), Str
 // ============ MCP CRUD ============
 
 /// 合并 GUI 托管的 MCP 字段，其余配置原样保留。
-/// `args`/`env` 的 None 表示“保留旧值”，Some(empty) 表示“明确清空”。
+/// `args`/`env`/`headers` 的 None 表示"保留旧值"，Some(empty) 表示"明确清空"。
 fn merge_mcp_server_node(
     existing: Option<&JsonValue>,
     transport: &str,
@@ -1750,6 +1750,7 @@ fn merge_mcp_server_node(
     args: Option<Vec<String>>,
     url: Option<&str>,
     env: Option<HashMap<String, String>>,
+    headers: Option<HashMap<String, String>>,
 ) -> Result<JsonValue, String> {
     if existing.is_some_and(|value| !value.is_object()) {
         return Err("服务器配置格式异常".to_string());
@@ -1790,16 +1791,34 @@ fn merge_mcp_server_node(
             node.insert("env".to_string(), JsonValue::Object(env_node));
         }
     }
+    // 请求头只对远程服务器有意义：市场安装的条目会把需要认证的远程端点连同
+    // `Authorization: Bearer ${VAR}` 这类占位一起写进来（值由 omp 在加载时展开）。
+    if transport != "stdio" {
+        match headers {
+            Some(values) if values.is_empty() => {
+                node.remove("headers");
+            }
+            Some(values) => {
+                let mut headers_node = Map::new();
+                for (key, value) in values {
+                    headers_node.insert(key, JsonValue::String(value));
+                }
+                node.insert("headers".to_string(), JsonValue::Object(headers_node));
+            }
+            None => {}
+        }
+    }
     Ok(JsonValue::Object(node))
 }
 
-fn save_mcp_server_impl(
+pub(crate) fn save_mcp_server_impl(
     name: String,
     transport: String,
     command: Option<String>,
     args: Option<Vec<String>>,
     url: Option<String>,
     env: Option<std::collections::HashMap<String, String>>,
+    headers: Option<std::collections::HashMap<String, String>>,
     scope: Option<String>,
     cwd: Option<String>,
 ) -> Result<(), String> {
@@ -1831,6 +1850,7 @@ fn save_mcp_server_impl(
         args,
         url.as_deref(),
         env,
+        headers,
     )?;
     let servers = root
         .get_mut("mcpServers")
@@ -1866,11 +1886,12 @@ pub async fn save_mcp_server(
     args: Option<Vec<String>>,
     url: Option<String>,
     env: Option<std::collections::HashMap<String, String>>,
+    headers: Option<std::collections::HashMap<String, String>>,
     scope: Option<String>,
     cwd: Option<String>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        save_mcp_server_impl(name, transport, command, args, url, env, scope, cwd)
+        save_mcp_server_impl(name, transport, command, args, url, env, headers, scope, cwd)
     })
     .await
     .map_err(|e| format!("MCP 操作任务失败：{e}"))?
@@ -2767,7 +2788,7 @@ fn dir_bytes(path: &Path) -> u64 {
 
 /// 覆盖前把整个技能目录快照到 `.ompdesktop/skill-backups/<name>/<stamp>/`。
 /// 失败返回 Err，由调用方决定是否阻断：保存正文时不阻断，恢复/写附件时阻断。
-fn backup_skill_dir(skill_dir: &Path) -> Result<(), String> {
+pub(crate) fn backup_skill_dir(skill_dir: &Path) -> Result<(), String> {
     let root = skill_backup_root().ok_or("无法定位用户主目录")?;
     let Some(name) = skill_dir.file_name().and_then(|value| value.to_str()) else {
         return Err("技能目录名无效".to_string());
@@ -3061,10 +3082,23 @@ fn delete_skill_impl(dir: String, cwd: Option<String>) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn delete_skill(dir: String, cwd: Option<String>) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || delete_skill_impl(dir, cwd))
-        .await
-        .map_err(|e| format!("技能操作任务失败：{e}"))?
+pub async fn delete_skill(app: tauri::AppHandle, dir: String, cwd: Option<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let name = Path::new(dir.trim())
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_string();
+        delete_skill_impl(dir, cwd)?;
+        // 市场安装的技能删掉后，安检记录与黑名单条目不能留在界面上指向一个
+        // 不存在的技能。失败不阻断：目录已经删了，残留条目可在安全页手动放出。
+        if let Err(error) = crate::skill_security::forget_market_skill(&app, &name) {
+            log::warn!("清理技能安检记录失败：{name}：{error}");
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("技能操作任务失败：{e}"))?
 }
 
 fn set_skill_enabled_impl(name: String, enabled: bool) -> Result<(), String> {
@@ -3125,7 +3159,7 @@ pub(crate) fn validate_skill_name(value: &str) -> Result<String, String> {
 }
 
 /// 资源写入目标目录：scope = user（默认，~/.omp/agent）或 project（<cwd>/.omp）
-fn resource_target_dir(scope: Option<&str>, cwd: Option<&str>, subpath: &[&str]) -> Result<PathBuf, String> {
+pub(crate) fn resource_target_dir(scope: Option<&str>, cwd: Option<&str>, subpath: &[&str]) -> Result<PathBuf, String> {
     let base = match scope.map(str::trim).unwrap_or("user") {
         "project" => {
             // 与 context_files::project_root 同口径：命令参数对前端不可信，
@@ -3856,6 +3890,7 @@ mod tests {
             "stdio",
             Some("new"),
             Some(vec!["-y".to_string()]),
+            None,
             None,
             None,
         )

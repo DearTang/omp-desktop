@@ -71,6 +71,10 @@ describe('远程命令白名单覆盖率', () => {
     ).toEqual([])
   })
 
+  it('可从备份元数据恢复任意路径的命令必须 deny', () => {
+    expect(classifyRemoteCmd('skill_repair_rollback')).toBe('deny')
+  })
+
   it('白名单里的命令名都真实存在（防改名后留死条目）', () => {
     const commands = new Set(rustCommands())
     const policy = read('src/services/omp/remote-cmd-policy.ts')

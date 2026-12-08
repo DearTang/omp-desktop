@@ -12,7 +12,6 @@ import type { useOmpPromptsStore } from '@/stores/modules/omp-prompts'
 import { isWorktreeWorkspace, worktreeOwnerOf } from '@/services/omp/worktree-owners'
 import { OMP_OPEN_TARGETS, OPEN_TARGET_LABEL_KEYS, type OmpOpenTarget } from '@/config/ompOpen'
 import { useBusinessTypeLabel } from '@/composables/useBusinessTypeLabel'
-import { requestFlowCompose } from '@/services/omp/flow-library-request'
 import type { RemoteFileScope, RemoteHost } from '@/services/omp/remote-dev'
 import { parseRemoteProjectKey, sameRemotePath } from '@/services/omp/remote-projects'
 import { useWorkspaceGitStatus } from './use-git-status'
@@ -190,14 +189,7 @@ function openMyTerminal() {
   if (!terminalStore.open) terminalStore.toggle(terminalOwnerKey.value, currentProjectPath.value)
 }
 
-/** 「存为流程」：把当前会话标题带进流程库新建草稿，正文由用户在编辑器里补 */
-function onSaveFlow(): void {
-  const title = activeTask.value?.title || t('omp.flowUnnamed')
-  requestFlowCompose({
-    title,
-    description: t('omp.flowCaptureDesc', { title }),
-  })
-}
+/** 「存为流程」入口已移到工作台的新弹窗（读取当前会话并生成待审核草稿），这里不再持有 */
 
 /**
  * 打开方式下拉：用系统文件管理器或 VS Code 打开当前项目。
@@ -369,7 +361,6 @@ function onRemoteProjectSaved(key: string): void {
     openLiveSession,
     toggleTerminal,
     openMyTerminal,
-    onSaveFlow,
     openWithItems,
     onOpenWithCommand,
     projectOptions,

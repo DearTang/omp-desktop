@@ -9,12 +9,13 @@ import { useLocale } from '@/composables/useLocale'
 import { MyButton, MyIcon, MyInput, MySegmented, MySelect, MySlider, MyToggle } from '@/components/MyUI'
 import type { SettingsSection } from '@/components/MyUI'
 import { setLocale, getStoredLocale } from '@/languages'
-import { autostartEnabled, autostartSet, pickFolder } from '@/api/omp/commands'
+import { autostartEnabled, autostartSet, getOmpConfigDirStatus, pickFolder } from '@/api/omp/commands'
 import { appLogDir, appLogSettings, setLogRetention } from '@/api/omp/commands'
 import { appRestart, proxySettingsGet, proxySettingsSet, proxyTestConnection } from '@/api/omp/commands'
-import type { ProxySettings } from '@/api/omp/types'
+import type { OmpConfigDirStatus, ProxySettings } from '@/api/omp/types'
 import { canInvokeCommands, isTauriRuntime } from '@/api/omp/bridge'
 import { confirmDialog, toast } from '@/components/MyUI'
+import { configMigrationBusy, migrateConfigDir, skippedLinksSummary } from '@/services/omp/config-dir-migration'
 import { openExternalUrl } from '@/utils/external-url'
 import { logError } from '@/services/logger'
 import {
@@ -429,6 +430,51 @@ async function toggleAutostart(value: string | number | boolean): Promise<void> 
   }
 }
 
+/* ---------- omp 配置目录（迁移到其他磁盘，释放系统盘空间） ---------- */
+
+const configDirStatus = ref<OmpConfigDirStatus | null>(null)
+
+async function loadConfigDirStatus(): Promise<void> {
+  if (!isTauriRuntime()) return
+  configDirStatus.value = await getOmpConfigDirStatus().catch(() => null)
+}
+
+/**
+ * 迁移 / 更换 omp 配置目录地址：已迁移过的也能再换（复制到新目标后重建
+ * 联接、删除旧目标）。迁移遮罩与按钮 loading 共用 service 的状态。
+ */
+async function migrateConfigDirFromSettings(): Promise<void> {
+  if (!isTauriRuntime() || configMigrationBusy.value) return
+  const confirmed = await confirmDialog({
+    title: t('omp.configDirPromptTitle'),
+    message: t('omp.configDirPromptBody', { path: configDirStatus.value?.ompDir ?? '~/.omp' }),
+    confirmButtonText: t('omp.configDirMigrateNow'),
+    cancelButtonText: t('common.cancel'),
+  })
+  if (!confirmed) return
+  const target = await pickFolder(t('omp.configDirPickTitle'))
+  if (!target) return
+  try {
+    const outcome = await migrateConfigDir(target)
+    toast(t('omp.configDirDone', { dir: outcome.target }), { type: 'success' })
+    if (outcome.backupLeft) {
+      toast(t('omp.configDirBackupLeft', { path: outcome.backupLeft }), { type: 'warning' })
+    }
+    const skipped = skippedLinksSummary(outcome.skippedLinks)
+    if (skipped) {
+      toast(t('omp.configDirLinksSkipped', skipped), { type: 'warning' })
+    }
+    await loadConfigDirStatus()
+  } catch (error) {
+    toast(
+      t('omp.configDirFailed', {
+        reason: error instanceof Error ? error.message : String(error),
+      }),
+      { type: 'error' },
+    )
+  }
+}
+
 /** 悬浮球开关：Rust 侧懒创建/隐藏窗口；窗口内的隐藏按钮同步回写开关 */
 async function toggleFloatBall(value: string | number | boolean): Promise<void> {
   const enable = Boolean(value)
@@ -493,6 +539,7 @@ onMounted(() => {
         autostartOn.value = enabled
       })
       .catch(() => undefined)
+    void loadConfigDirStatus()
   }
 })
 
@@ -999,6 +1046,31 @@ function backToWorkbench() {
             </div>
           </div>
           <p class="block-hint">{{ t('omp.autostartHint') }}</p>
+        </section>
+
+        <!-- omp 配置目录：放在「基础」系统级设置里，迁移后仍可随时更换地址 -->
+        <section class="settings-block">
+          <h2 class="block-title">{{ t('omp.configDirTitle') }}</h2>
+          <div class="field-row">
+            <span class="field-label">{{ t('omp.configDirLabel') }}</span>
+            <div class="field-control">
+              <span v-if="!configDirStatus" class="field-hint">…</span>
+              <span v-else-if="configDirStatus.isLinked" class="field-hint">
+                {{ t('omp.configDirLinked', { path: configDirStatus.ompDir, target: configDirStatus.target ?? '' }) }}
+              </span>
+              <span v-else class="field-hint">{{ t('omp.configDirLocal', { path: configDirStatus.ompDir }) }}</span>
+              <MyButton
+                size="small"
+                variant="secondary"
+                :loading="configMigrationBusy"
+                :disabled="!isTauriRuntime() || configMigrationBusy || !configDirStatus?.exists"
+                @click="migrateConfigDirFromSettings"
+              >
+                {{ configDirStatus?.isLinked ? t('omp.configDirRelocate') : t('omp.configDirMigrate') }}
+              </MyButton>
+            </div>
+          </div>
+          <p class="block-hint">{{ t('omp.configDirHint') }}</p>
         </section>
 
         <section class="settings-block">

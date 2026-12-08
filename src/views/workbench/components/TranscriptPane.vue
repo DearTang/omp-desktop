@@ -1055,7 +1055,13 @@ function jumpToMessage(messageId: string): void {
   window.clearTimeout(jumpTimer)
   void nextTick(() => {
     const target = questionRefs.get(messageId)
-    if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    if (target) {
+      // 必须瞬时定位：smooth 动画期间 onScroll 会按中间 scrollTop 重算渲染窗口，
+      // 目标行（还远在视口外）随之被卸载，平滑动画就地停住——「点了只挪一点」。
+      target.scrollIntoView({ behavior: 'auto', block: 'start' })
+      // 同帧按新 scrollTop 定窗口，不等 scroll 事件那一帧
+      refreshVisibleRange()
+    }
     jumpTimer = window.setTimeout(() => { programJump = false }, 700)
   })
 }

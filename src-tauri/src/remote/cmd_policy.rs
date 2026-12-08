@@ -24,7 +24,7 @@ impl RemoteCmdLevel {
 // 会读取 TS 源比对三张命令表，避免两端静默漂移。
 const DENY: &[&str] = &[
     "update_omp", "install_omp", "download_app_update", "install_app_update",
-    "open_project_preview", "autostart_set", "read_image_file", "clipboard_file_paths",
+    "open_project_preview", "autostart_set", "migrate_omp_config_dir", "skill_repair_rollback", "read_image_file", "clipboard_file_paths",
     "read_project_file", "write_project_file", "save_export_file", "http_fetch_text",
     // 会话文件尾部探测：任意路径只读侧信道，远程端由桌面下发状态，无需本地探测
     "get_session_tail_state",
@@ -83,7 +83,8 @@ const WRITE_EXPLICIT: &[&str] = &[
     "plugin_set_enabled", "plugin_upgrade", "plugin_marketplace_add",
     "plugin_marketplace_remove", "plugin_marketplace_update", "skill_security_scan_plugin",
     "skill_security_release", "skill_security_repair_prompt", "skill_repair_run",
-    "skill_repair_rollback", "skill_catalog_set_patch", "npm_descriptions_translate",
+    "skill_catalog_set_patch", "npm_descriptions_translate",
+    "market_skill_deep_scan", "market_skill_install", "market_mcp_install", "market_sources_set",
     "plugin_source_audit", "plugin_source_verify", "project_stack_analyze",
     "save_models_provider", "delete_models_provider", "save_omp_config",
     "write_omp_config_raw", "save_omp_config_entries", "proxy_settings_set",
@@ -109,6 +110,7 @@ const READ_EXPLICIT: &[&str] = &[
     "skill_security_state", "search_project_files", "list_project_dir", "skill_list_files",
     "read_capability_file", "skill_catalog_get_patch", "npm_translations_get",
     "quota_auth_flows", "fetch_releases_page",
+    "market_skill_search", "market_skill_preview", "market_mcp_search", "market_mcp_preview", "market_sources_get",
 ];
 
 const READ_PREFIXES: &[&str] = &["get_", "list_", "read_", "check_", "lookup_", "probe_", "query_"];
