@@ -26,6 +26,38 @@ import { stripModeDirective, stripSkillExpansion } from '@/config/ompPrompts'
 import { i18n } from '@/languages'
 import { logWarn } from '../logger'
 import { explainError } from './error-explain'
+
+/** 会话文件变更账本不随消息保留窗口裁剪；只收文件修改工具的轻量终态记录。 */
+const FILE_CHANGE_TOOL = /^(?:write|write_file|edit|edit_file|apply_patch|str_replace|str_replace_editor|replace)$/i
+const MAX_FILE_CHANGE_RECORDS = 2048
+
+/** 文件修改工具名单；会话变更清单与转录账本共用，避免两处分类漂移。 */
+export function isFileChangeTool(name: string): boolean {
+  return FILE_CHANGE_TOOL.test(name)
+}
+
+function recordFileChange(state: TranscriptState, tool: ToolCallView): void {
+  if (!isFileChangeTool(tool.name) || tool.status === 'running') return
+  // 账本只留定位与状态，不把完整输出/图片继续钉在内存里。
+  const snapshot: ToolCallView = {
+    id: tool.id,
+    name: tool.name,
+    argsText: tool.argsText,
+    output: '',
+    status: tool.status,
+    startedAt: tool.startedAt,
+    endedAt: tool.endedAt,
+    lastActivityAt: tool.lastActivityAt,
+  }
+  const index = state.fileChanges.findIndex((item) => item.id === tool.id)
+  if (index < 0) {
+    state.fileChanges.push(snapshot)
+    // shortcut: 只保留最近 2048 次修改调用，防止超长会话账本无限增长。
+    if (state.fileChanges.length > MAX_FILE_CHANGE_RECORDS) state.fileChanges.shift()
+  } else {
+    state.fileChanges[index] = snapshot
+  }
+}
 /** omp 需要用户关注的异步事件（会话落盘被抢占等）→ 宿主弹通知。
  *  这里只暴露一个可注入的钩子：transcript 是纯解析层，被 model-catalog 等
  *  纯逻辑模块间接引入；直接 import MyUI 会把整个 UI 组件库拖进这些模块的
@@ -642,6 +674,8 @@ export function parseUsageLimit(raw: unknown): OmpUsageLimit | null {
 
 export interface TranscriptState {
   messages: ChatMessage[]
+  /** 已执行的文件修改工具；独立于 messages，重开会话仍可恢复完整清单。 */
+  fileChanges: ToolCallView[]
   /** 当前计划任务（get_state.todoPhases：AI 的多阶段任务清单） */
   todos: TodoPhaseView[]
   status: AgentStatus
@@ -701,6 +735,7 @@ export interface TranscriptState {
 export function createTranscriptState(): TranscriptState {
   return {
     messages: [],
+    fileChanges: [],
     todos: [],
     status: {
       model: '',
@@ -2016,6 +2051,7 @@ export function mergeHistoryPage(
         const endedAt = timestampOf(raw)
         tool.endedAt = endedAt ?? tool.endedAt
         tool.status = bool(raw, 'isError') ? 'error' : 'success'
+        recordFileChange(state, tool)
         // 给恢复出来的条目补**起始**锚点：没有它，hasRunningTool 只能靠会话
         // lastFrameAt 兜底（无关帧也能给它续命），极端情况下两个锚点都缺就判「不忙」
         // ——恢复会话的工具从此在存活上界里没有自己的位置。
@@ -2064,6 +2100,8 @@ export function mergeHistoryPage(
     for (const tool of message.tools) {
       tool.startedAt ??= timestamp ?? Date.now()
       tool.lastActivityAt ??= tool.startedAt
+      tool.endedAt ??= completedAt ?? timestamp
+      recordFileChange(state, tool)
     }
     const usage = sub(raw, 'usage')
     const tokens = usageTotalOf(usage)
@@ -2509,6 +2547,7 @@ function applyToolEventGroup(state: TranscriptState, frame: RawFrame, type: stri
         // 结束时刻（客户端时钟）：轮计时证据之一（被打断的轮里它常晚于最后一条消息的 completedAt）
         tool.endedAt = Date.now()
         tool.lastActivityAt = tool.endedAt
+        recordFileChange(state, tool)
       }
       break
     }

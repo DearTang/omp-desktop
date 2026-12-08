@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
+import { isTauriRuntime, listenChannel } from '@/api/omp/bridge'
 import { useLocale } from '@/composables/useLocale'
 import {
   MyButton,
@@ -25,6 +26,7 @@ import {
   gitDiscard,
   gitFetch,
   gitInit,
+  installPortableGit,
   gitLog,
   gitOperation,
   gitPull,
@@ -34,6 +36,7 @@ import {
   gitSwitchBranch,
   ompCommitGenerate,
 } from '@/api/omp/commands'
+import type { GitInstallProgress } from '@/api/omp/commands'
 import type {
   GitBranchEntry,
   GitChangeSection,
@@ -79,6 +82,8 @@ const pulling = ref(false)
 const pushing = ref(false)
 const fetching = ref(false)
 const initializing = ref(false)
+const installingGit = ref(false)
+const gitInstallProgress = ref<GitInstallProgress | null>(null)
 const busyPath = ref('')
 const branchFilter = ref('')
 const deletingBranch = ref('')
@@ -515,6 +520,54 @@ async function initializeRepo(): Promise<void> {
   } finally {
     initializing.value = false
   }
+}
+
+/** 下载、校验并启用应用私有 Git；只允许桌面端，不修改系统 PATH。 */
+async function installGit(): Promise<void> {
+  if (installingGit.value) return
+  installingGit.value = true
+  gitInstallProgress.value = { phase: 'downloading', downloaded: 0, total: 0 }
+  let unlisten: (() => void) | undefined
+  try {
+    unlisten = await listenChannel('git-install-progress', (payload) => {
+      if (!payload || typeof payload !== 'object') return
+      const value = payload as Partial<GitInstallProgress>
+      if (!value.phase || !(value.phase in gitInstallPhaseKey)) return
+      gitInstallProgress.value = {
+        phase: value.phase,
+        downloaded: typeof value.downloaded === 'number' ? value.downloaded : 0,
+        total: typeof value.total === 'number' ? value.total : 0,
+      }
+    })
+    await installPortableGit()
+    notifyGitChanged()
+    toast(t('omp.gitInstallSuccess'))
+    await refresh(true)
+  } catch (cause) {
+    fail(cause)
+  } finally {
+    unlisten?.()
+    installingGit.value = false
+  }
+}
+
+const gitInstallPhaseKey: Record<GitInstallProgress['phase'], string> = {
+  downloading: 'omp.gitInstallPhaseDownloading',
+  verifying: 'omp.gitInstallPhaseVerifying',
+  extracting: 'omp.gitInstallPhaseExtracting',
+  starting: 'omp.gitInstallPhaseStarting',
+  done: 'omp.gitInstallDone',
+}
+
+function gitInstallText(): string {
+  const progress = gitInstallProgress.value
+  if (!progress) return t('omp.gitInstalling')
+  if (progress.phase === 'downloading' && progress.total > 0) {
+    const downloaded = (progress.downloaded / 1024 / 1024).toFixed(1)
+    const total = (progress.total / 1024 / 1024).toFixed(1)
+    return `${t(gitInstallPhaseKey[progress.phase])} ${downloaded} / ${total} MiB`
+  }
+  return t(gitInstallPhaseKey[progress.phase])
 }
 
 /**
@@ -1039,7 +1092,13 @@ watch(
       <div v-else-if="error" class="git-state is-error">{{ error }}</div>
       <div v-else-if="loading && !status" class="git-state">{{ t('omp.gitLoading') }}</div>
       <div v-else-if="status && !status.gitAvailable" class="git-state is-error">
-        {{ t('omp.gitUnavailable') }}
+        <p>{{ t('omp.gitUnavailable') }}</p>
+        <template v-if="isTauriRuntime()">
+          <p class="git-empty-text">{{ t('omp.gitInstallOfficial') }}</p>
+          <MyButton size="small" variant="primary" :loading="installingGit" @click="installGit">
+            {{ installingGit ? gitInstallText() : t('omp.gitInstallPortable') }}
+          </MyButton>
+        </template>
       </div>
       <div v-else-if="status && !status.isRepository" class="git-state git-empty">
         <p class="git-empty-text">{{ t('omp.gitNotRepository') }}</p>

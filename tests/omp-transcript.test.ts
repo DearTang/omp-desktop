@@ -159,9 +159,34 @@ describe('RPC 错误日志', () => {
       tabId: 'tab-rpc-timeout', requestType: 'get_messages_page', requestId: 'ui-0',
       code: 'session_busy', message: 'bad request',
     })
-    expect(logged).toHaveBeenCalledWith('session', 'RPC 请求超时', {
+    expect(logged).toHaveBeenCalledWith('session', 'RPC 请求超时', expect.objectContaining({
       tabId: 'tab-rpc-timeout', requestType: 'get_state', requestId: 'ui-1', code: 'timeout',
-    })
+    }))
+  })
+})
+
+describe('会话文件变更账本', () => {
+  it('实时编辑终态入账，且不保留完整工具输出', () => {
+    const state = createTranscriptState()
+    applyFrame(state, frame('tool_execution_start', { toolCallId: 'w1', toolName: 'write', args: { path: 'a.ts' }, messageId: 'a1' }))
+    expect(state.fileChanges).toEqual([])
+    applyFrame(state, frame('tool_execution_end', { toolCallId: 'w1', toolName: 'write', isError: false, result: { content: [{ type: 'text', text: 'very large output' }] } }))
+    expect(state.fileChanges).toHaveLength(1)
+    expect(state.fileChanges[0]).toMatchObject({ id: 'w1', name: 'write', status: 'success', output: '' })
+    expect(state.fileChanges[0]!.argsText).toContain('a.ts')
+  })
+
+  it('历史工具结果回挂后更新同一条账本，消息裁剪不丢清单', () => {
+    const state = createTranscriptState()
+    mergeHistoryPage(state, [{
+      role: 'assistant', timestamp: 100,
+      content: [{ type: 'toolCall', id: 'e1', name: 'edit', arguments: { path: 'a.ts' } }],
+    }])
+    mergeHistoryPage(state, [{ role: 'toolResult', toolCallId: 'e1', timestamp: 200, content: 'done' }])
+    expect(state.fileChanges).toHaveLength(1)
+    expect(state.fileChanges[0]).toMatchObject({ id: 'e1', status: 'success', endedAt: 200_000 })
+    state.messages = []
+    expect(state.fileChanges).toHaveLength(1)
   })
 })
 

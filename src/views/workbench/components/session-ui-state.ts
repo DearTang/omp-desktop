@@ -22,7 +22,7 @@ import type { PlanAnnotationDraft } from '@/services/omp/plan-annotations'
  * 「侧问」不在此列：它是往会话发消息的**写操作**，已改为居中对话框
  * （见 workbench/index.vue），不放进只读的副窗口。
  */
-export type SideTab = '' | 'agents' | 'terminal' | 'files' | 'git' | 'preview'
+export type SideTab = '' | 'agents' | 'terminal' | 'files' | 'changes' | 'git' | 'preview'
 export type SidePanelKey = Exclude<SideTab, ''>
 export interface SessionUiState {
   /** 侧问对话框开关 */
@@ -163,7 +163,7 @@ const store = new Map<string, SessionUiState>()
  * 标签条的规范顺序：标签位置固定，不随打开先后跳动（用户按固定位置找面板）。
  * 关闭后的「右邻/左邻」也按这个顺序算，与顶栏看到的顺序一致。
  */
-const SIDE_PANEL_ORDER: SidePanelKey[] = ['agents', 'terminal', 'files', 'git', 'preview']
+const SIDE_PANEL_ORDER: SidePanelKey[] = ['agents', 'terminal', 'files', 'changes', 'git', 'preview']
 
 /**
  * 打开（或激活）一个副窗口面板：已打开只切激活，否则按规范顺序插入。

@@ -483,6 +483,33 @@ function scriptedAnswer(tabId: string, promptId: unknown, message: string, noSes
     later(900, () => frame(tabId, { type: 'agent_end', isTerminal: true }))
     return
   }
+  // 会话变更剧本：发两条真实形态的文件工具终态，供「本会话」面板肉眼验收。
+  if (message.includes('会话变更')) {
+    frame(tabId, { type: 'agent_start' })
+    const messageId = `m-changes-${Date.now()}`
+    frame(tabId, { type: 'message_start', message: { id: messageId, role: 'assistant' } })
+    const edits = [
+      { id: 'mock-edit-1', name: 'edit', args: { file_path: 'src/api/omp/commands.ts', old_string: 'old', new_string: 'new' } },
+      { id: 'mock-edit-2', name: 'edit', args: { file_path: 'src/api/omp/commands.ts', old_string: 'before', new_string: 'after' } },
+      { id: 'mock-write-1', name: 'write', args: { path: 'docs/session-changes.md', content: '# Session changes\n' } },
+    ]
+    for (const [index, edit] of edits.entries()) {
+      later(150 + index * 120, () => {
+        frame(tabId, { type: 'tool_execution_start', toolCallId: edit.id, toolName: edit.name, args: edit.args, messageId })
+        frame(tabId, {
+          type: 'tool_execution_end', toolCallId: edit.id, toolName: edit.name, isError: false, messageId,
+          result: { content: [{ type: 'text', text: edit.name === 'write' ? 'Wrote docs/session-changes.md' : 'Edited src/api/omp/commands.ts' }] },
+        })
+      })
+    }
+    later(150 + edits.length * 120, () => {
+      frame(tabId, {
+        type: 'message_end', message: { id: messageId, role: 'assistant', stopReason: 'stop', content: edits.map((edit) => ({ type: 'toolCall', ...edit })) },
+      })
+      frame(tabId, { type: 'agent_end', isTerminal: true })
+    })
+    return
+  }
   // 路径护栏剧本：消息点名「护栏」→ 发一条护栏扩展的 select 确认框（四个放行
   // 范围，宽范围项带 ⚠）。真实弹窗只有写到项目外路径才出现，浏览器预览靠这条
   // 链路肉眼验：范围说明、⚠ 项常驻标红（UiRequestDialog 的 is-warning）。
@@ -1904,6 +1931,16 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
     case 'open_url':
       // 预览模式不真的开浏览器：静默成功
       return undefined as T
+    case 'read_project_file': {
+      // 预览模式给真实形状的文本，文件树与本会话变更共用的预览才能走通。
+      const path = String(args.path ?? '')
+      const content = `// 预览文件：${path}\nexport const preview = true\n`
+      return { path, content, bytes: content.length, lines: 2, truncated: false, isBinary: false, utf8Valid: true } as T
+    }
+    case 'list_project_dir':
+      return [] as T
+    case 'write_project_file':
+      return { ok: true } as T
     case 'read_image_file':
       // 预览模式没有真实文件系统：给一段占位 base64，输入栏仍能挂出缩略图与预览
       return ['cHJldmlldy1tb2NrLWltYWdl', 'image/png'] as unknown as T
@@ -2643,6 +2680,9 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
     case 'git_checkout_remote_branch':
     case 'git_branch_delete':
     case 'git_init':
+      return { ok: true, output: '（预览模式）', exitCode: 0 } as T
+    case 'install_portable_git':
+      return { path: 'F:/demo/portable-git/cmd/git.exe', version: 'git version 2.56.1.windows.2' } as T
     case 'git_fetch':
     case 'git_discard':
     case 'git_pull':

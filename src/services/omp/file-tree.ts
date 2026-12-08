@@ -97,7 +97,7 @@ export interface ProjectFilePreview {
  * null 是「不知道」，节点保持展开态并显示为空，不假装成功。
  */
 export async function listProjectDir(cwd: string, dir: string): Promise<ProjectDirEntry[] | null> {
-  if (!canInvokeCommands() || !cwd) return null
+  if (!cwd) return null
   try {
     return await invokeCommand<ProjectDirEntry[]>('list_project_dir', { cwd, dir })
   } catch {
@@ -107,7 +107,7 @@ export async function listProjectDir(cwd: string, dir: string): Promise<ProjectD
 
 /** 读一个文件为预览文本；同样以 null 表达「没拿到」 */
 export async function readProjectFile(cwd: string, path: string): Promise<ProjectFilePreview | null> {
-  if (!canInvokeCommands() || !cwd || !path) return null
+  if (!cwd || !path) return null
   try {
     return await invokeCommand<ProjectFilePreview>('read_project_file', { cwd, path })
   } catch {
@@ -128,7 +128,7 @@ export async function writeProjectFile(
   content: string,
   expectedRevision?: string,
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
-  if (!canInvokeCommands() || !cwd || !path) return { ok: false, reason: '' }
+  if (!cwd || !path) return { ok: false, reason: '' }
   try {
     await invokeCommand('write_project_file', { cwd, path, content, expectedRevision })
     return { ok: true }

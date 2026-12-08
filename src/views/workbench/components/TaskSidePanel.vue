@@ -19,6 +19,7 @@ import TerminalRunPanel from './TerminalRunPanel.vue'
 import FileTreePanel from './FileTreePanel.vue'
 import GitPanel from './GitPanel.vue'
 import FileViewPane from './FileViewPane.vue'
+import SessionChangesPanel from './SessionChangesPanel.vue'
 import RemoteGitPanel from './RemoteGitPanel.vue'
 import { closeSidePanel, openSidePanel, useSessionUi, type SidePanelKey } from './session-ui-state'
 import { AGENT_STATE_LABEL_KEYS, subagentStateOf, type AgentRun, type TerminalRun } from './task-hud'
@@ -123,6 +124,7 @@ const ALL_TABS: Array<{ key: SidePanelKey; labelKey: string; icon: string }> = [
   { key: 'agents', labelKey: 'omp.sideTabAgents', icon: 'Robot' },
   { key: 'terminal', labelKey: 'omp.sideTabTerminal', icon: 'Terminal' },
   { key: 'files', labelKey: 'omp.sideTabFiles', icon: 'FileTree' },
+  { key: 'changes', labelKey: 'omp.sideTabChanges', icon: 'EditPen' },
   { key: 'git', labelKey: 'omp.sideTabGit', icon: 'Share' },
   { key: 'preview', labelKey: 'omp.sideTabPreview', icon: 'Globe' },
 ]
@@ -166,7 +168,7 @@ function tabCount(key: SidePanelKey): number {
  */
 async function switchTo(tab: SidePanelKey): Promise<boolean> {
   if (sessionUi.value.sideTab === tab) return true
-  if (sessionUi.value.sideTab === 'files' && sessionUi.value.fileDraftDirty) {
+  if ((sessionUi.value.sideTab === 'files' || sessionUi.value.sideTab === 'changes') && sessionUi.value.fileDraftDirty) {
     const confirmed = await confirmDialog({
       title: t('omp.fileViewUnsavedTitle'),
       message: t('omp.fileViewUnsavedMessage'),
@@ -191,8 +193,8 @@ function onAddCommand(item: MyDropdownItem): void {
 
 /** 关掉单个面板：它要是当前激活的，先把草稿确认掉；返回 false 表示用户取消 */
 async function confirmClosePanel(tab: SidePanelKey): Promise<boolean> {
-  // 关的是文件面板就确认，不论它是不是当前激活：关闭会卸载它，草稿不会自己回来
-  if (tab !== 'files' || !sessionUi.value.fileDraftDirty) return true
+  // 文件面板与本会话预览都确认，不论它是不是当前激活：关闭会卸载，草稿不会自己回来。
+  if ((tab !== 'files' && tab !== 'changes') || !sessionUi.value.fileDraftDirty) return true
   const confirmed = await confirmDialog({
     title: t('omp.fileViewUnsavedTitle'),
     message: t('omp.fileViewUnsavedMessage'),
@@ -417,6 +419,16 @@ function focusRun(id: string): void {
           @close="closeFilePreview"
         />
         <p v-else class="side-empty">{{ t('omp.fileTreeNeedWorkspace') }}</p>
+      </div>
+
+      <!-- 本会话变更：工具执行记录驱动，不依赖 Git；预览仍复用同一文件面板。 -->
+      <div v-else-if="!props.projectOnly && sessionUi.sideTab === 'changes'" class="side-pane" role="tabpanel">
+        <SessionChangesPanel
+          :session="props.session ?? null"
+          :workspace="props.workspace"
+          :remote-scope="props.remoteScope"
+          @dirty-change="sessionUi.fileDraftDirty = $event"
+        />
       </div>
 
       <!-- Git：管理态（变更 / 分支 / 历史）。独立于上面的 v-if 链：

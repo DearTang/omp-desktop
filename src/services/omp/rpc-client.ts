@@ -449,6 +449,8 @@ function decodeBase64Bytes(data: string): Uint8Array {
 export class OmpSession {
   readonly tabId: string
   readonly state: TranscriptState = reactive(createTranscriptState())
+  /** 本会话启动时确定的文件修改根目录；用于把工具路径归一为可预览位置。 */
+  fileChangeRoots: Array<{ path: string }> = []
 
   /**
    * 远程镜像会话（桌面端旁观手机/浏览器端经命令代理起的会话）。
@@ -684,6 +686,7 @@ export class OmpSession {
       return
     }
     this.cwd = options.cwd
+    this.fileChangeRoots = [options.cwd, ...(options.extraDirs ?? [])].map((path) => ({ path }))
     this.maxCost = options.maxCost
     this.remoteHostState.value = options.remoteHostId || ''
     this.remoteWorkspaceState.value = options.remoteWorkspace || ''
@@ -1784,6 +1787,8 @@ export class OmpSession {
       // 迟到的一次性提交会把整份旧会话内容灌进新会话（此前被 pty-exit 同型 bug 咬过，
       // 这里补的是同一类守卫）。
       if (this.disposed || this.historyGen !== gen) return
+      // 保留账本：翻页期间新到达的实时工具帧不一定在历史快照里。
+      // mergeHistoryPage 按 toolCallId 覆盖同一条，不会重复计数。
       mergeHistoryPage(this.state, pendingPages.flat())
       const retained = retainAll
         ? this.state.messages.length
@@ -1838,12 +1843,15 @@ export class OmpSession {
     // historyTurns 已被 loadHistory 首行清空，这里只备份 messages：
     // 备份 turns 会让回滚塞回一份「更早历史」索引，与放开保留窗口的语义相反
     const previous = this.state.messages
+    const previousChanges = this.state.fileChanges
     this.state.messages = []
+    this.state.fileChanges = []
     try {
       await this.loadHistory({ retainAll: true })
     } catch (error) {
       if (this.historyGen === gen && !this.disposed) {
         this.state.messages = previous
+        this.state.fileChanges = previousChanges
       }
       throw error
     }
@@ -2010,12 +2018,15 @@ export class OmpSession {
     if (this.disposed) return
     const gen = ++this.historyGen
     const previous = this.state.messages
+    const previousChanges = this.state.fileChanges
     this.state.messages = []
+    this.state.fileChanges = []
     try {
       await this.loadHistory()
     } catch (error) {
       if (this.historyGen === gen && !this.disposed) {
         this.state.messages = previous
+        this.state.fileChanges = previousChanges
       }
       throw error
     }

@@ -1543,6 +1543,22 @@ export function gitBranchDelete(
   return invokeCommand<GitCommandOutput>('git_branch_delete', { cwd: cwd || null, name, force })
 }
 
+export interface PortableGitInstall {
+  path: string
+  version: string
+}
+
+export interface GitInstallProgress {
+  phase: 'downloading' | 'verifying' | 'extracting' | 'starting' | 'done'
+  downloaded: number
+  total: number
+}
+
+/** 桌面端专用：下载并校验官方 MinGit；远程端不得调用。 */
+export function installPortableGit(): Promise<PortableGitInstall> {
+  return invokeCommand<PortableGitInstall>('install_portable_git')
+}
+
 /** 非 git 项目初始化仓库（已是仓库时 Rust 侧直接返回成功） */
 export function gitInit(cwd?: string): Promise<GitCommandOutput> {
   return invokeCommand<GitCommandOutput>('git_init', { cwd: cwd || null })

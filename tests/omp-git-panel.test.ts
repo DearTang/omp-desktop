@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   gitCheckoutRemoteBranch: vi.fn(),
   gitBranchDelete: vi.fn(),
   gitInit: vi.fn(),
+  installPortableGit: vi.fn(),
   gitFetch: vi.fn(),
   gitPull: vi.fn(),
   gitPush: vi.fn(),
@@ -89,6 +90,7 @@ beforeEach(() => {
   mocks.gitStatus.mockResolvedValue(status())
   mocks.gitBranches.mockResolvedValue([])
   mocks.gitLog.mockResolvedValue({ commits: [], hasMore: false })
+  mocks.installPortableGit.mockResolvedValue({ path: 'F:/demo/git.exe', version: '2.56.1.2' })
   for (const name of [
     'gitStage',
     'gitCommit',
@@ -266,6 +268,16 @@ describe('GitPanel', () => {
     mountPanel()
     await flushPromises()
     expect(document.body.textContent).toContain('不在 Git 仓库中')
+    expect(toastText()).not.toContain('动作失败')
+  })
+
+  it('没有 Git 时显示便携安装说明，不把空态当成仓库错误', async () => {
+    mocks.gitStatus.mockResolvedValue(status({ isRepository: false, gitAvailable: false }))
+    mountPanel()
+    await flushPromises()
+    expect(document.body.textContent).toContain('未找到 git')
+    expect(document.body.textContent).toContain('无需修改系统 PATH')
+    expect(document.body.textContent).not.toContain('不在 Git 仓库中')
     expect(toastText()).not.toContain('动作失败')
   })
 

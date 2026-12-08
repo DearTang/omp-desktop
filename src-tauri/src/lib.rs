@@ -17,6 +17,7 @@ mod file_search;
 mod file_storage;
 mod float;
 mod git;
+mod git_install;
 mod http;
 mod image_files;
 mod info;
@@ -431,6 +432,7 @@ pub fn run() {
                 git::git_push,
                 git::git_fetch,
                 git::git_init,
+                git_install::install_portable_git,
                 git::git_branch_delete,
                 git::git_worktree_list,
                 git::git_worktree_create,

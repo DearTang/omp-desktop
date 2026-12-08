@@ -70,7 +70,7 @@ function mountPanel() {
   const tabId = `visual-${(seq += 1)}`
   // 面板按需打开：先把四个面板都打开，顶部标签才齐全（索引与文案保持不变）
   const ui = useSessionUi(() => tabId).value
-  for (const key of ['agents', 'terminal', 'files', 'git'] as SidePanelKey[]) openSidePanel(ui, key)
+  for (const key of ['agents', 'terminal', 'files', 'changes', 'git'] as SidePanelKey[]) openSidePanel(ui, key)
   ui.sideTab = ''
   return mount(TaskSidePanel, {
     props: { tabId, workspace: 'F:/demo', agents: [], runs: [], detached: [] },
@@ -103,7 +103,7 @@ describe('视觉确认 · 副窗口 git 表面', () => {
     await pickTab(wrapper, 2)
 
     const texts = wrapper.findAll('.side-tab').map((t) => t.text())
-    expect(texts).toEqual(['子agent', '终端', '项目', 'Git'])
+    expect(texts).toEqual(['子agent', '终端', '项目', '本会话', 'Git'])
 
     // 分支条：分支名 + 领先/落后徽标
     const branch = wrapper.find('.file-tree-branch-btn')
@@ -133,7 +133,7 @@ describe('视觉确认 · 副窗口 git 表面', () => {
     expect(fileName.element.nextElementSibling).toBe(fileBadge.element)
 
     // Git tab：面板 + 变更分组 + 分支 pill
-    await pickTab(wrapper, 3)
+    await pickTab(wrapper, 4)
     const panel = document.querySelector('.git-panel')
     expect(panel).not.toBeNull()
     expect(panel?.textContent).toContain('feature/visual-check')

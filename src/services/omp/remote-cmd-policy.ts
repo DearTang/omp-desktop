@@ -30,6 +30,7 @@ export type RemoteCmdVerdict =
 /** 永不放行的命令。理由按组写在各行注释里，审查时按组过。 */
 const DENY: Record<string, true> = {
   // 软件安装与自更新：远程触发会在桌面端落盘执行安装包
+  'install_portable_git': true,
   'update_omp': true,
   'install_omp': true,
   'download_app_update': true,

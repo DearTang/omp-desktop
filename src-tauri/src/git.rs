@@ -15,7 +15,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -222,46 +222,75 @@ fn truncate_chars(value: String, cap: usize) -> String {
 ///
 /// 不额外 spawn `git --version` 探测：直接在 PATH 的每个目录里找文件，
 /// 省掉每个候选一次进程创建（最坏 3 次 × 3s 超时）。
+static GIT_BINARY: LazyLock<RwLock<Option<String>>> = LazyLock::new(|| RwLock::new(None));
+
+/// 便携 Git 安装成功后登记；失败不缓存，下一次查询可重试。
+pub(crate) fn register_portable_git(path: String) {
+    if let Ok(mut cached) = GIT_BINARY.write() {
+        *cached = Some(path);
+    }
+}
+
 fn resolve_git_binary() -> Option<String> {
-    static CACHE: OnceLock<Option<String>> = OnceLock::new();
-    CACHE
-        .get_or_init(|| {
-            if let Some(configured) = std::env::var_os("OMP_DESKTOP_GIT") {
-                let path = PathBuf::from(&configured);
-                if path.is_file() {
-                    return Some(path.to_string_lossy().into_owned());
-                }
+    if let Ok(cached) = GIT_BINARY.read() {
+        if let Some(path) = cached.as_ref() {
+            return Some(path.clone());
+        }
+    }
+    let discovered = (|| {
+        if let Some(configured) = std::env::var_os("OMP_DESKTOP_GIT") {
+            let path = PathBuf::from(&configured);
+            if path.is_file() {
+                return Some(path.to_string_lossy().into_owned());
             }
-            if let Some(path_value) = std::env::var_os("PATH") {
-                for directory in std::env::split_paths(&path_value) {
-                    // Windows 上 git 恒为真二进制；POSIX 安装同名无扩展名
-                    for name in ["git.exe", "git"] {
-                        let candidate = directory.join(name);
-                        if candidate.is_file() {
-                            return Some(candidate.to_string_lossy().into_owned());
-                        }
+        }
+        if let Some(path_value) = std::env::var_os("PATH") {
+            for directory in std::env::split_paths(&path_value) {
+                // Windows 上 git 恒为真二进制；POSIX 安装同名无扩展名
+                for name in ["git.exe", "git"] {
+                    let candidate = directory.join(name);
+                    if candidate.is_file() {
+                        return Some(candidate.to_string_lossy().into_owned());
                     }
                 }
             }
-            // PATH 里没有（例如 git 装在自定义目录后 PATH 被会话环境覆盖）
-            let mut extras: Vec<PathBuf> = Vec::new();
-            for key in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
-                if let Some(base) = std::env::var_os(key) {
-                    let root = PathBuf::from(base).join("Git");
-                    extras.push(root.join("cmd").join("git.exe"));
-                    extras.push(root.join("bin").join("git.exe"));
-                }
+        }
+        // PATH 里没有（例如 git 装在自定义目录后 PATH 被会话环境覆盖）
+        let mut extras: Vec<PathBuf> = Vec::new();
+        for key in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+            if let Some(base) = std::env::var_os(key) {
+                let root = PathBuf::from(base).join("Git");
+                extras.push(root.join("cmd").join("git.exe"));
+                extras.push(root.join("bin").join("git.exe"));
             }
-            extras
-                .into_iter()
-                .find(|candidate| candidate.is_file())
-                .map(|found| found.to_string_lossy().into_owned())
-        })
-        .clone()
+        }
+        // 应用私有运行时只作兜底，不覆盖用户 PATH 或显式配置的 Git。
+        if let Ok(config) = std::env::var("APPDATA") {
+            let portable = Path::new(&config)
+                .join("com.argustang.ompdesktop")
+                .join("portable-git")
+                .join("2.56.1.2")
+                .join("cmd")
+                .join("git.exe");
+            if portable.is_file() {
+                return Some(portable.to_string_lossy().into_owned());
+            }
+        }
+        extras
+            .into_iter()
+            .find(|candidate| candidate.is_file())
+            .map(|found| found.to_string_lossy().into_owned())
+    })();
+    if discovered.is_some() {
+        if let Ok(mut cached) = GIT_BINARY.write() {
+            *cached = discovered.clone();
+        }
+    }
+    discovered
 }
 
 fn git_command() -> Result<Command, String> {
-    let binary = resolve_git_binary().ok_or("未找到 git，请先安装 Git for Windows 并加入 PATH")?;
+    let binary = resolve_git_binary().ok_or("未找到 git，请在 Git 面板安装便携 Git，或安装 Git for Windows 并加入 PATH")?;
     let mut command = Command::new(binary);
     // GUI 进程拉起控制台子进程会闪黑窗，与 spawn_omp 同一口径压制
     #[cfg(target_os = "windows")]

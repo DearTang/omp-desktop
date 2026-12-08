@@ -32,7 +32,7 @@ const DENY: &[&str] = &[
     "import_provider_config", "quota_script_vars", "quota_query_test",
     "quota_auth_session_status", "quota_auth_session_clear", "git_push", "git_discard",
     "open_html_export", "open_file", "show_main_window", "play_done_sound", "app_restart",
-    "float_ball_set", "float_open_menu", "show_float_panel", "hide_float_panel",
+    "install_portable_git", "float_ball_set", "float_open_menu", "show_float_panel", "hide_float_panel",
     "close_float_panel", "float_panel_reposition", "toggle_float_panel_pin",
     "float_panel_pinned", "last_quota", "ball_enter", "ball_leave", "pet_set",
     "pet_open_menu", "pet_sheet_fetch", "pet_cache_load", "pet_manifest", "pet_cache_list",
