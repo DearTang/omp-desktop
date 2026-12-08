@@ -147,7 +147,23 @@ fn emit_progress(window: &WebviewWindow, phase: &'static str, downloaded: u64, t
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 fn register_installed(target: &Path) {
-    crate::git::register_portable_git(target.to_string_lossy().into_owned());
+    crate::git::register_portable_git(target.join("cmd").join("git.exe").to_string_lossy().into_owned());
+}
+
+fn verify_digest(actual: &[u8], expected: &str) -> Result<(), String> {
+    let expected = expected.trim();
+    if expected.len() != 64 || !expected.is_ascii() || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("便携 Git 内置 SHA-256 校验值无效".to_string());
+    }
+    let mut digest = String::with_capacity(actual.len() * 2);
+    for byte in actual {
+        use std::fmt::Write as _;
+        let _ = write!(digest, "{byte:02x}");
+    }
+    if !digest.eq_ignore_ascii_case(expected) {
+        return Err("便携 Git 安装包 SHA-256 校验失败，已中止安装".to_string());
+    }
+    Ok(())
 }
 
 /// A .part download is never exposed as an archive or executable.
@@ -591,10 +607,21 @@ mod tests {
 
     #[test]
     fn digest_mismatch_is_rejected() {
-        let bytes = b"tampered archive";
         let mut hasher = Sha256::new();
-        hasher.update(bytes);
-        let actual = format!("{:x}", hasher.finalize());
-        assert_ne!(actual, SHA256);
+        hasher.update(b"tampered archive");
+        assert!(verify_digest(&hasher.finalize(), SHA256).is_err());
+        let empty = Sha256::new().finalize();
+        assert!(verify_digest(&empty, SHA256).is_err());
+        assert!(verify_digest(&empty, "not-a-sha256").is_err());
+    }
+
+    #[test]
+    fn digest_match_is_accepted() {
+        let mut hasher = Sha256::new();
+        hasher.update(b"known bytes");
+        let actual = hasher.finalize();
+        let expected = format!("{:x}", actual);
+        verify_digest(&actual, &expected).unwrap();
+        verify_digest(&actual, expected.to_ascii_uppercase().as_str()).unwrap();
     }
 }
