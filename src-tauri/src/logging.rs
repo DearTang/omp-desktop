@@ -62,7 +62,8 @@ static RETENTION_DAYS: AtomicU64 = AtomicU64::new(DEFAULT_RETENTION_DAYS);
 static PANIC_HOOK_ACTIVE: AtomicU64 = AtomicU64::new(0);
 
 /// 远程日志去重窗口：相同级别、上下文与消息前缀十秒内只记一次。
-static REMOTE_LOG_SEEN: Mutex<Option<HashMap<(String, String, String), Instant>>> = Mutex::new(None);
+static REMOTE_LOG_SEEN: Mutex<Option<HashMap<(String, String, String), Instant>>> =
+    Mutex::new(None);
 
 fn allow_remote_log(level: &str, message: &str, context: &str) -> bool {
     let prefix: String = message.chars().take(160).collect();
@@ -81,18 +82,24 @@ fn allow_remote_log(level: &str, message: &str, context: &str) -> bool {
 }
 
 /// 单个客户端每分钟最多 120 条；全部客户端合计每分钟最多 600 条。
-static REMOTE_LOG_RATE: LazyLock<Mutex<HashMap<String, (Instant, u32)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-static REMOTE_LOG_TOTAL: LazyLock<Mutex<(Instant, u32)>> = LazyLock::new(|| Mutex::new((Instant::now(), 0)));
+static REMOTE_LOG_RATE: LazyLock<Mutex<HashMap<String, (Instant, u32)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static REMOTE_LOG_TOTAL: LazyLock<Mutex<(Instant, u32)>> =
+    LazyLock::new(|| Mutex::new((Instant::now(), 0)));
 
 fn allow_remote_rate(instance: &str) -> bool {
     let now = Instant::now();
-    let mut rate = REMOTE_LOG_RATE.lock().unwrap_or_else(|error| error.into_inner());
+    let mut rate = REMOTE_LOG_RATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     rate.retain(|_, (at, _)| now.duration_since(*at) < Duration::from_secs(60));
     let entry = rate.entry(instance.to_string()).or_insert_with(|| (now, 0));
     if entry.1 >= 120 {
         return false;
     }
-    let mut total = REMOTE_LOG_TOTAL.lock().unwrap_or_else(|error| error.into_inner());
+    let mut total = REMOTE_LOG_TOTAL
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     if total.0.elapsed() >= Duration::from_secs(60) {
         *total = (now, 1);
         entry.1 += 1;
@@ -531,7 +538,13 @@ fn scrub_context(value: &serde_json::Value) -> serde_json::Value {
                 .map(|(key, value)| {
                     let normalized = key.to_ascii_lowercase().replace(['-', '_'], "");
                     let sensitive = [
-                        "password", "passwd", "token", "secret", "apikey", "authorization", "credential",
+                        "password",
+                        "passwd",
+                        "token",
+                        "secret",
+                        "apikey",
+                        "authorization",
+                        "credential",
                     ]
                     .iter()
                     .any(|needle| normalized.contains(needle));
@@ -806,16 +819,24 @@ mod tests {
         let rate_instance = format!("rate-{unique}");
         for index in 0..120 {
             assert!(
-                remote_log_text("warn", format!("{unique}-{index}"), Some(json!({"instance": rate_instance})))
-                    .unwrap()
-                    .is_some(),
+                remote_log_text(
+                    "warn",
+                    format!("{unique}-{index}"),
+                    Some(json!({"instance": rate_instance}))
+                )
+                .unwrap()
+                .is_some(),
                 "前 120 条应允许"
             );
         }
         assert!(
-            remote_log_text("warn", format!("{unique}-overflow"), Some(json!({"instance": rate_instance})))
-                .unwrap()
-                .is_none(),
+            remote_log_text(
+                "warn",
+                format!("{unique}-overflow"),
+                Some(json!({"instance": rate_instance}))
+            )
+            .unwrap()
+            .is_none(),
             "单客户端每分钟第 121 条必须被限流"
         );
         assert!(

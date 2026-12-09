@@ -129,7 +129,11 @@ pub(crate) fn open_in_file_manager(path: &str) -> Result<(), String> {
         }
         // Linux 无统一的「定位文件」入口，文件退化为打开父目录
         let dir = if target.is_file() {
-            target.parent().unwrap_or(target).to_string_lossy().into_owned()
+            target
+                .parent()
+                .unwrap_or(target)
+                .to_string_lossy()
+                .into_owned()
         } else {
             path.to_string()
         };
@@ -150,10 +154,10 @@ pub(crate) fn open_in_file_manager(path: &str) -> Result<(), String> {
 /// （`F:/a/b.md` 直接返回 NULL → E_FAIL）。
 #[cfg(target_os = "windows")]
 fn reveal_in_explorer(path: &str) -> Result<(), String> {
-    use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
-    use windows_sys::Win32::UI::Shell::{
-        ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems,
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
     };
+    use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
 
     // Explorer 的「在文件夹中显示」要 STA；已被本线程初始化成 MTA 时
     // （RPC_E_CHANGED_MODE）照样能调，只是不需要配对 CoUninitialize。
@@ -274,11 +278,57 @@ pub fn open_url(url: String) -> Result<(), String> {
 /// 正文路径可能来自 AI 输出或外部粘贴，Ctrl+点击的意图是查看文件；对这类
 /// 扩展名 ShellExecute 等价于运行，必须在命令层拒绝（前端不提供绕过开关）。
 const EXECUTABLE_EXTS: &[&str] = &[
-    "exe", "com", "bat", "cmd", "msi", "msp", "ps1", "psm1", "psd1", "ps1xml", "pssc",
-    "psc1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "cpl", "scr", "pif", "reg",
-    "lnk", "url", "inf", "jar", "msix", "appx", "msixbundle", "appxbundle", "appref-ms",
-    "application", "desktop", "py", "pyw", "sh", "bash", "zsh", "ksh", "csh", "tcsh", "pl",
-    "rb", "php", "lua", "tcl", "msc", "scf", "diagcab", "vsix",
+    "exe",
+    "com",
+    "bat",
+    "cmd",
+    "msi",
+    "msp",
+    "ps1",
+    "psm1",
+    "psd1",
+    "ps1xml",
+    "pssc",
+    "psc1",
+    "vbs",
+    "vbe",
+    "js",
+    "jse",
+    "wsf",
+    "wsh",
+    "hta",
+    "cpl",
+    "scr",
+    "pif",
+    "reg",
+    "lnk",
+    "url",
+    "inf",
+    "jar",
+    "msix",
+    "appx",
+    "msixbundle",
+    "appxbundle",
+    "appref-ms",
+    "application",
+    "desktop",
+    "py",
+    "pyw",
+    "sh",
+    "bash",
+    "zsh",
+    "ksh",
+    "csh",
+    "tcsh",
+    "pl",
+    "rb",
+    "php",
+    "lua",
+    "tcl",
+    "msc",
+    "scf",
+    "diagcab",
+    "vsix",
 ];
 
 fn is_executable_path(path: &std::path::Path) -> bool {
@@ -339,7 +389,10 @@ fn shell_open_file(path: &str) -> Result<(), String> {
     };
     // Win32 历史约定：返回值 > 32 才是成功，<= 32 是错误码
     if result as isize <= 32 {
-        return Err(format!("打开文件失败：ShellExecute 返回 {}（{path}）", result as isize));
+        return Err(format!(
+            "打开文件失败：ShellExecute 返回 {}（{path}）",
+            result as isize
+        ));
     }
     Ok(())
 }
@@ -491,7 +544,10 @@ pub async fn open_in_app(target: String, path: String) -> Result<(), String> {
 /// 只在 Tauri webview 里成立。工作区/项目目录这类路径语义又必须在桌面端
 /// 解析，所以把选择动作放回 Rust：远程端点「选择文件夹」时由桌面弹框。
 #[tauri::command]
-pub async fn pick_directory(app: tauri::AppHandle, title: Option<String>) -> Result<Option<String>, String> {
+pub async fn pick_directory(
+    app: tauri::AppHandle,
+    title: Option<String>,
+) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
     let (tx, rx) = tokio::sync::oneshot::channel();
     let mut builder = app.dialog().file().set_title(title.unwrap_or_default());
@@ -556,8 +612,16 @@ fn base64_encode(bytes: &[u8]) -> String {
         let triple = (b0 << 16) | (b1 << 8) | b2;
         out.push(ALPHABET[(triple >> 18) as usize & 63] as char);
         out.push(ALPHABET[(triple >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 { ALPHABET[(triple >> 6) as usize & 63] as char } else { '=' });
-        out.push(if chunk.len() > 2 { ALPHABET[triple as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(triple >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[triple as usize & 63] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -599,8 +663,16 @@ mod tests {
         let state = Mutex::new(None);
         let t0 = Instant::now();
         assert!(!is_duplicate_dir_open(&state, r"f:\a\b", t0));
-        assert!(is_duplicate_dir_open(&state, r"f:\a\b", t0 + Duration::from_millis(80)));
-        assert!(is_duplicate_dir_open(&state, r"f:\a\b", t0 + DIR_DEDUPE_WINDOW - Duration::from_millis(1)));
+        assert!(is_duplicate_dir_open(
+            &state,
+            r"f:\a\b",
+            t0 + Duration::from_millis(80)
+        ));
+        assert!(is_duplicate_dir_open(
+            &state,
+            r"f:\a\b",
+            t0 + DIR_DEDUPE_WINDOW - Duration::from_millis(1)
+        ));
     }
 
     #[test]
@@ -609,9 +681,17 @@ mod tests {
         let t0 = Instant::now();
         assert!(!is_duplicate_dir_open(&state, r"f:\a", t0));
         // 换目录：必须真的打开
-        assert!(!is_duplicate_dir_open(&state, r"f:\b", t0 + Duration::from_millis(50)));
+        assert!(!is_duplicate_dir_open(
+            &state,
+            r"f:\b",
+            t0 + Duration::from_millis(50)
+        ));
         // 回到刚才那个目录但已过窗：也重新打开（窗口从 t0+50ms 那次计算）
-        assert!(!is_duplicate_dir_open(&state, r"f:\b", t0 + DIR_DEDUPE_WINDOW + Duration::from_millis(100)));
+        assert!(!is_duplicate_dir_open(
+            &state,
+            r"f:\b",
+            t0 + DIR_DEDUPE_WINDOW + Duration::from_millis(100)
+        ));
     }
 
     #[test]
@@ -636,9 +716,19 @@ mod tests {
             assert!(is_executable_path(Path::new(name)), "{name} 应被拒绝");
         }
         #[cfg(windows)]
-        assert!(is_executable_path(Path::new("setup.exe:stream")), "数据流名应被拒绝");
+        assert!(
+            is_executable_path(Path::new("setup.exe:stream")),
+            "数据流名应被拒绝"
+        );
         // 查看类文件照常放行；无扩展名的普通文件（Makefile）不在此列
-        for name in ["photo.PNG", "README.md", "main.rs", "page.html", "archive.tar.gz", "Makefile"] {
+        for name in [
+            "photo.PNG",
+            "README.md",
+            "main.rs",
+            "page.html",
+            "archive.tar.gz",
+            "Makefile",
+        ] {
             assert!(!is_executable_path(Path::new(name)), "{name} 应放行");
         }
     }
@@ -663,7 +753,10 @@ mod tests {
         let target = path.to_string_lossy().to_string();
         let huge = "A".repeat(64 * 1024 * 1024 / 3 * 4 + 9);
         let error = save_export_file_impl(&target, &huge).unwrap_err();
-        assert!(error.contains("超过 64 MB"), "超限输入应在解码前被拒：{error}");
+        assert!(
+            error.contains("超过 64 MB"),
+            "超限输入应在解码前被拒：{error}"
+        );
         assert!(!path.exists(), "被拒的导出不得落盘");
     }
 }

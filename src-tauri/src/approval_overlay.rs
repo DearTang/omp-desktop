@@ -14,8 +14,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use tauri::Manager;
 use crate::lock_util::lock;
+use tauri::Manager;
 
 /// 桌面端默认的单会话子智能体并发上限。
 ///
@@ -118,11 +118,13 @@ fn sanitize_chars(tab_id: &str) -> String {
 /// 未经 sanitize 的原始串。
 fn is_windows_reserved_name(name: &str) -> bool {
     const RESERVED: [&str; 22] = [
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-        "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
     let stem = name.split('.').next().unwrap_or(name);
-    RESERVED.iter().any(|reserved| stem.eq_ignore_ascii_case(reserved))
+    RESERVED
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
 }
 
 fn overlay_path(app: &tauri::AppHandle, tab_id: &str) -> Result<PathBuf, String> {
@@ -489,7 +491,10 @@ pub(crate) fn render_overlay(
 /// 换行必须换成空格：双引号 YAML 标量里的裸换行会被折叠成空格，值静默变形后
 /// 该 MCP 实际没被禁用（仍会 spawn 进程）——与 `capabilities.rs` 的同名函数同口径。
 fn yaml_quote(value: &str) -> String {
-    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', " ");
+    let escaped = value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', " ");
     format!("\"{escaped}\"")
 }
 
@@ -647,8 +652,15 @@ pub async fn set_plan_pending(
         let concurrency = task_max_concurrency_in_file(&path);
         crate::file_storage::atomic_write(
             &path,
-            render_overlay(mode.as_deref(), memory_off, pending, &agents, &disabled, concurrency)
-                .as_bytes(),
+            render_overlay(
+                mode.as_deref(),
+                memory_off,
+                pending,
+                &agents,
+                &disabled,
+                concurrency,
+            )
+            .as_bytes(),
         )
         .map_err(|error| format!("写入计划待确认状态失败：{error}"))
     })
@@ -693,8 +705,15 @@ pub async fn set_session_mcp_allowed(
         let concurrency = task_max_concurrency_in_file(&path);
         crate::file_storage::atomic_write(
             &path,
-            render_overlay(mode.as_deref(), memory_off, pending, &agents, &disabled, concurrency)
-                .as_bytes(),
+            render_overlay(
+                mode.as_deref(),
+                memory_off,
+                pending,
+                &agents,
+                &disabled,
+                concurrency,
+            )
+            .as_bytes(),
         )
         .map_err(|error| format!("写入会话 MCP 名单失败：{error}"))
     })
@@ -937,7 +956,14 @@ mod tests {
         disabled_agents: &[String],
         disabled_extensions: &[String],
     ) -> String {
-        render_overlay_full(mode, memory_off, plan_pending, disabled_agents, disabled_extensions, None)
+        render_overlay_full(
+            mode,
+            memory_off,
+            plan_pending,
+            disabled_agents,
+            disabled_extensions,
+            None,
+        )
     }
 
     /// overlay 内容必须同时表达「审批档位」与「记忆禁用」两个键，且互不覆盖。
@@ -957,12 +983,18 @@ mod tests {
         // 只有档位：不该凭空多出 memory 段（overlay 层会盖住用户的全局记忆配置）
         let only_mode = render_overlay(Some("write"), false, false, &[], &[]);
         assert!(only_mode.contains("approvalMode: write"));
-        assert!(!only_mode.contains("memory:"), "不该写 memory 段：{only_mode}");
+        assert!(
+            !only_mode.contains("memory:"),
+            "不该写 memory 段：{only_mode}"
+        );
 
         // 只有记忆禁用：不该凭空多出 tools 段（会盖住用户自己的审批档位）
         let only_memory = render_overlay(None, true, false, &[], &[]);
         assert!(only_memory.contains("backend: off"));
-        assert!(!only_memory.contains("tools:"), "不该写 tools 段：{only_memory}");
+        assert!(
+            !only_memory.contains("tools:"),
+            "不该写 tools 段：{only_memory}"
+        );
 
         // 全空：overlay 内容为空串（调用方不该在这种情况下建 overlay）
         assert_eq!(render_overlay(None, false, false, &[], &[]), "");
@@ -979,7 +1011,10 @@ mod tests {
         let all = render_overlay(Some("write"), true, true, &[], &[]);
         assert!(all.contains("approvalMode: write"), "档位不该被挤掉：{all}");
         assert!(all.contains("backend: off"), "记忆禁用不该被挤掉：{all}");
-        assert!(all.contains("todo:\n  reminders: false\n"), "应有计划待确认键：{all}");
+        assert!(
+            all.contains("todo:\n  reminders: false\n"),
+            "应有计划待确认键：{all}"
+        );
         // 三个顶层段互不粘连：todo 段前后都必须是行首的顶层键
         assert!(all.contains("\ntodo:\n"), "todo 段应独立成段：{all}");
         assert!(all.contains("reminders: false\n"), "键值形态应固定：{all}");
@@ -987,8 +1022,14 @@ mod tests {
         // 只有计划待确认：不带别的段（不覆盖用户的档位与记忆配置）
         let only_plan = render_overlay(None, false, true, &[], &[]);
         assert_eq!(only_plan, "todo:\n  reminders: false\n");
-        assert!(!only_plan.contains("tools:"), "不该写 tools 段：{only_plan}");
-        assert!(!only_plan.contains("memory:"), "不该写 memory 段：{only_plan}");
+        assert!(
+            !only_plan.contains("tools:"),
+            "不该写 tools 段：{only_plan}"
+        );
+        assert!(
+            !only_plan.contains("memory:"),
+            "不该写 memory 段：{only_plan}"
+        );
     }
 
     /// 校验值与落盘值必须是同一个：原先校验 trim、落盘写原文，带空白的 mode
@@ -1008,7 +1049,9 @@ mod tests {
             let line = format!("tools:\n  approvalMode: {normalized}\n");
             assert_eq!(line.matches('\n').count(), 2, "{raw:?} 归一后应是两行");
             assert!(
-                line.lines().nth(1).is_some_and(|value| value.trim() == format!("approvalMode: {expected}")),
+                line.lines()
+                    .nth(1)
+                    .is_some_and(|value| value.trim() == format!("approvalMode: {expected}")),
                 "{raw:?} 应落到 approvalMode 键上"
             );
         }
@@ -1043,18 +1086,33 @@ mod tests {
         );
         assert!(all.contains("approvalMode: write"), "档位应保留：{all}");
         assert!(all.contains("backend: off"), "记忆禁用应保留：{all}");
-        assert!(all.contains("\ndisabledExtensions:\n"), "段应独立成段：{all}");
+        assert!(
+            all.contains("\ndisabledExtensions:\n"),
+            "段应独立成段：{all}"
+        );
 
         // 空列表：整段不出现（不是空数组）
-        for empty in [render_overlay(None, false, false, &[], &[]), render_overlay(Some("yolo"), false, false, &[], &[])] {
-            assert!(!empty.contains("disabledExtensions"), "空列表不该写段：{empty}");
+        for empty in [
+            render_overlay(None, false, false, &[], &[]),
+            render_overlay(Some("yolo"), false, false, &[], &[]),
+        ] {
+            assert!(
+                !empty.contains("disabledExtensions"),
+                "空列表不该写段：{empty}"
+            );
         }
     }
 
     /// 条目含引号/反斜杠时序列项仍是合法 YAML（否则 `--config` 严格加载整份失败）。
     #[test]
     fn disabled_extensions_entries_are_quoted() {
-        let rendered = render_overlay(None, false, false, &[], &["a\"b".to_string(), "c\\d".to_string()]);
+        let rendered = render_overlay(
+            None,
+            false,
+            false,
+            &[],
+            &["a\"b".to_string(), "c\\d".to_string()],
+        );
         let parsed: serde_yaml::Value = serde_yaml::from_str(&rendered).expect("渲染结果应可解析");
         let items = parsed
             .get("disabledExtensions")
@@ -1079,7 +1137,11 @@ mod tests {
             .expect("应有序列");
         let values: Vec<&str> = items.iter().filter_map(|item| item.as_str()).collect();
         // 换行折叠成空格是可接受的结果（不再是裸换行跨行）；关键是值仍是一个标量
-        assert_eq!(values, vec!["mcp:a b"], "换行应折叠进同一个标量：{rendered}");
+        assert_eq!(
+            values,
+            vec!["mcp:a b"],
+            "换行应折叠进同一个标量：{rendered}"
+        );
     }
 
     /// 两条「读-改-写」路径都必须把 `disabledExtensions` 原样带回去。
@@ -1089,11 +1151,16 @@ mod tests {
     /// 界面开关还显示「已禁用」。
     #[test]
     fn disabled_extensions_survive_both_rewrite_paths() {
-        let dir = std::env::temp_dir().join(format!("omp-overlay-test-disabled-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("omp-overlay-test-disabled-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("建临时目录");
         let path = dir.join("wb-test.yml");
         let disabled = vec!["mcp:dbx".to_string(), "skill:docx".to_string()];
-        std::fs::write(&path, render_overlay(Some("yolo"), true, true, &[], &disabled)).expect("写 overlay");
+        std::fs::write(
+            &path,
+            render_overlay(Some("yolo"), true, true, &[], &disabled),
+        )
+        .expect("写 overlay");
         assert_eq!(
             super::disabled_extensions_in_file(&path),
             disabled,
@@ -1131,8 +1198,12 @@ mod tests {
         );
 
         // 边界：没有该段（未使用会话级禁用）读回空列表；手改的无引号形态也认
-        std::fs::write(&path, render_overlay(Some("write"), false, false, &[], &[])).expect("写 overlay");
-        assert!(super::disabled_extensions_in_file(&path).is_empty(), "无段时应为空");
+        std::fs::write(&path, render_overlay(Some("write"), false, false, &[], &[]))
+            .expect("写 overlay");
+        assert!(
+            super::disabled_extensions_in_file(&path).is_empty(),
+            "无段时应为空"
+        );
         std::fs::write(&path, "disabledExtensions:\n- mcp:dbx\n").expect("写 overlay");
         assert_eq!(
             super::disabled_extensions_in_file(&path),
@@ -1168,7 +1239,13 @@ mod tests {
     /// 会把全局/项目层本来就禁用的角色在这个会话里全部放出来。
     #[test]
     fn disabled_agents_section_only_renders_when_non_empty() {
-        let with = render_overlay(None, false, false, &["team-due-diligence-lead".to_string()], &[]);
+        let with = render_overlay(
+            None,
+            false,
+            false,
+            &["team-due-diligence-lead".to_string()],
+            &[],
+        );
         assert_eq!(
             with,
             "task:\n  disabledAgents:\n    - \"team-due-diligence-lead\"\n"
@@ -1192,8 +1269,14 @@ mod tests {
         );
         assert!(all.contains("approvalMode: write"), "档位应保留：{all}");
         assert!(all.contains("reminders: false"), "计划闸门应保留：{all}");
-        assert!(all.contains("\ntask:\n  disabledAgents:\n"), "段应独立成段：{all}");
-        assert!(all.contains("\ndisabledExtensions:\n"), "MCP 段应保留：{all}");
+        assert!(
+            all.contains("\ntask:\n  disabledAgents:\n"),
+            "段应独立成段：{all}"
+        );
+        assert!(
+            all.contains("\ndisabledExtensions:\n"),
+            "MCP 段应保留：{all}"
+        );
 
         // 空列表：整段不出现
         for empty in [
@@ -1214,11 +1297,18 @@ mod tests {
             "team-marketing-lead".to_string(),
             "team-marketing-copy".to_string(),
         ];
-        let allowed = vec!["team-due-diligence-lead".to_string(), " team-due-diligence-legal ".to_string()];
+        let allowed = vec![
+            "team-due-diligence-lead".to_string(),
+            " team-due-diligence-legal ".to_string(),
+        ];
         let merged = super::merge_disabled_agents(base, &installed, &allowed);
         assert_eq!(
             merged,
-            vec!["team-legacy-lead", "team-marketing-copy", "team-marketing-lead"],
+            vec![
+                "team-legacy-lead",
+                "team-marketing-copy",
+                "team-marketing-lead"
+            ],
             "允许集内的一律解禁，其余照禁，基础层保留"
         );
     }
@@ -1229,15 +1319,24 @@ mod tests {
     /// 整份重写只保留别的键 → 项目团限制在会话中途静默解除，所有团又都可用。
     #[test]
     fn disabled_agents_survive_all_rewrite_paths() {
-        let dir = std::env::temp_dir().join(format!("omp-overlay-test-agents-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("omp-overlay-test-agents-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("建临时目录");
         let path = dir.join("wb-test.yml");
         let agents = vec![
             "team-marketing-copy".to_string(),
             "team-marketing-lead".to_string(),
         ];
-        std::fs::write(&path, render_overlay(Some("yolo"), true, true, &agents, &[])).expect("写 overlay");
-        assert_eq!(super::disabled_agents_in_file(&path), agents, "应能原样读回");
+        std::fs::write(
+            &path,
+            render_overlay(Some("yolo"), true, true, &agents, &[]),
+        )
+        .expect("写 overlay");
+        assert_eq!(
+            super::disabled_agents_in_file(&path),
+            agents,
+            "应能原样读回"
+        );
 
         // 热切档路径（set_approval_overlay 的读-改-写）
         let memory_off = super::memory_off_in_file(&path);
@@ -1246,10 +1345,20 @@ mod tests {
         let read_back = super::disabled_agents_in_file(&path);
         std::fs::write(
             &path,
-            render_overlay(Some("write"), memory_off, plan_pending, &read_back, &disabled),
+            render_overlay(
+                Some("write"),
+                memory_off,
+                plan_pending,
+                &read_back,
+                &disabled,
+            ),
         )
         .expect("重写 overlay");
-        assert_eq!(super::disabled_agents_in_file(&path), agents, "切档后不应丢失");
+        assert_eq!(
+            super::disabled_agents_in_file(&path),
+            agents,
+            "切档后不应丢失"
+        );
 
         // 计划闸门路径
         let memory_off = super::memory_off_in_file(&path);
@@ -1260,11 +1369,19 @@ mod tests {
             render_overlay(mode.as_deref(), memory_off, true, &read_back, &[]),
         )
         .expect("重写 overlay");
-        assert_eq!(super::disabled_agents_in_file(&path), agents, "计划闸门重写后不应丢失");
+        assert_eq!(
+            super::disabled_agents_in_file(&path),
+            agents,
+            "计划闸门重写后不应丢失"
+        );
 
         // 边界：无该段 → 空；手改的无引号形态也认
-        std::fs::write(&path, render_overlay(Some("write"), false, false, &[], &[])).expect("写 overlay");
-        assert!(super::disabled_agents_in_file(&path).is_empty(), "无段时应为空");
+        std::fs::write(&path, render_overlay(Some("write"), false, false, &[], &[]))
+            .expect("写 overlay");
+        assert!(
+            super::disabled_agents_in_file(&path).is_empty(),
+            "无段时应为空"
+        );
         std::fs::write(&path, "task:\n  disabledAgents:\n  - team-x-lead\n").expect("写 overlay");
         assert_eq!(
             super::disabled_agents_in_file(&path),
@@ -1282,13 +1399,18 @@ mod tests {
     /// 白名单反算：全部已登记 − 允许集，其余全部禁掉。
     #[test]
     fn mcp_disabled_entries_block_everything_not_allowed() {
-        let servers = vec!["dbx".to_string(), "mem0".to_string(), "obsidian".to_string()];
+        let servers = vec![
+            "dbx".to_string(),
+            "mem0".to_string(),
+            "obsidian".to_string(),
+        ];
         // 空白名单 = 默认全禁（「一个 MCP 都不启动」的默认态）
         let mut all = super::mcp_disabled_entries(&servers, &[]);
         all.sort();
         assert_eq!(all, vec!["mcp:dbx", "mcp:mem0", "mcp:obsidian"]);
         // 允许集里的解禁，其余照禁；空白名与前后空白都归一
-        let mut some = super::mcp_disabled_entries(&servers, &[" mem0 ".to_string(), String::new()]);
+        let mut some =
+            super::mcp_disabled_entries(&servers, &[" mem0 ".to_string(), String::new()]);
         some.sort();
         assert_eq!(some, vec!["mcp:dbx", "mcp:obsidian"]);
     }
@@ -1306,7 +1428,8 @@ mod tests {
             "skill:xlsx".to_string(),
         ];
         let servers = vec!["dbx".to_string(), "mem0".to_string(), "legacy".to_string()];
-        let merged = super::merge_disabled_extensions(base.clone(), &servers, &["mem0".to_string()]);
+        let merged =
+            super::merge_disabled_extensions(base.clone(), &servers, &["mem0".to_string()]);
         assert_eq!(
             merged,
             vec!["mcp:dbx", "mcp:legacy", "skill:docx", "skill:xlsx"],
@@ -1327,8 +1450,16 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("建临时目录");
         let global = dir.join("config.yml");
         let project = dir.join("project.yml");
-        std::fs::write(&global, "disabledExtensions:\n  - skill:docx\n  - skill:xlsx\n").expect("写全局");
-        std::fs::write(&project, "disabledExtensions:\n  - skill:docx\n  - mcp:legacy\n").expect("写项目");
+        std::fs::write(
+            &global,
+            "disabledExtensions:\n  - skill:docx\n  - skill:xlsx\n",
+        )
+        .expect("写全局");
+        std::fs::write(
+            &project,
+            "disabledExtensions:\n  - skill:docx\n  - mcp:legacy\n",
+        )
+        .expect("写项目");
 
         let merged = super::read_disabled_extensions_from(&[global, project]);
         assert_eq!(
@@ -1345,7 +1476,11 @@ mod tests {
             broken,
             dir.join("project.yml"),
         ]);
-        assert_eq!(merged, vec!["skill:docx", "mcp:legacy"], "坏与缺的层应被跳过");
+        assert_eq!(
+            merged,
+            vec!["skill:docx", "mcp:legacy"],
+            "坏与缺的层应被跳过"
+        );
 
         // 非序列值（形如 `disabledExtensions: on`）也按空处理，不 panic
         let odd = dir.join("odd.yml");
@@ -1427,7 +1562,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("omp-overlay-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("建临时目录");
         let path = dir.join("wb-test.yml");
-        std::fs::write(&path, render_overlay(Some("yolo"), true, false, &[], &[])).expect("写 overlay");
+        std::fs::write(&path, render_overlay(Some("yolo"), true, false, &[], &[]))
+            .expect("写 overlay");
 
         assert!(
             super::memory_off_in_file(&path),
@@ -1436,14 +1572,19 @@ mod tests {
 
         // 模拟热切档：读-改-写后记忆标记仍在
         let memory_off = super::memory_off_in_file(&path);
-        std::fs::write(&path, render_overlay(Some("write"), memory_off, false, &[], &[])).expect("重写 overlay");
+        std::fs::write(
+            &path,
+            render_overlay(Some("write"), memory_off, false, &[], &[]),
+        )
+        .expect("重写 overlay");
         assert!(
             super::memory_off_in_file(&path),
             "切档后记忆禁用标记不应丢失"
         );
 
         // 没有记忆段的文件读出来是 false（而不是误判 true）
-        std::fs::write(&path, render_overlay(Some("write"), false, false, &[], &[])).expect("重写 overlay");
+        std::fs::write(&path, render_overlay(Some("write"), false, false, &[], &[]))
+            .expect("重写 overlay");
         assert!(
             !super::memory_off_in_file(&path),
             "没写 memory 段时不应认成禁用"
@@ -1462,11 +1603,16 @@ mod tests {
     /// 引擎的自动续跑提醒立刻复活，等于闸门被一次普通切档悄悄拆掉。
     #[test]
     fn plan_pending_survives_approval_mode_rewrite() {
-        let dir = std::env::temp_dir().join(format!("omp-overlay-test-plan-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("omp-overlay-test-plan-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("建临时目录");
         let path = dir.join("wb-test.yml");
         // 起步：档位 + 记忆禁用 + 计划待确认三键齐备
-        std::fs::write(&path, render_overlay(Some("always-ask"), true, true, &[], &[])).expect("写 overlay");
+        std::fs::write(
+            &path,
+            render_overlay(Some("always-ask"), true, true, &[], &[]),
+        )
+        .expect("写 overlay");
         assert!(super::plan_pending_in_file(&path), "应认回计划待确认");
         assert!(super::memory_off_in_file(&path), "记忆禁用应在");
         assert_eq!(
@@ -1478,15 +1624,25 @@ mod tests {
         // 热切档：读-改-写后 todo 段还在（这正是 set_approval_overlay 的行为）
         let memory_off = super::memory_off_in_file(&path);
         let plan_pending = super::plan_pending_in_file(&path);
-        std::fs::write(&path, render_overlay(Some("write"), memory_off, plan_pending, &[], &[]))
-            .expect("重写 overlay");
-        assert!(super::plan_pending_in_file(&path), "切档后计划待确认不应丢失");
+        std::fs::write(
+            &path,
+            render_overlay(Some("write"), memory_off, plan_pending, &[], &[]),
+        )
+        .expect("重写 overlay");
+        assert!(
+            super::plan_pending_in_file(&path),
+            "切档后计划待确认不应丢失"
+        );
         assert!(super::memory_off_in_file(&path), "切档后记忆禁用不应丢失");
 
         // 批准计划：只翻 todo 段，档位与记忆禁用原样保留
         let memory_off = super::memory_off_in_file(&path);
         let mode = super::approval_mode_in_file(&path);
-        std::fs::write(&path, render_overlay(mode.as_deref(), memory_off, false, &[], &[])).expect("重写 overlay");
+        std::fs::write(
+            &path,
+            render_overlay(mode.as_deref(), memory_off, false, &[], &[]),
+        )
+        .expect("重写 overlay");
         assert!(!super::plan_pending_in_file(&path), "批准后提醒应恢复");
         assert_eq!(
             super::approval_mode_in_file(&path).as_deref(),
@@ -1497,9 +1653,15 @@ mod tests {
 
         // 段解析的边界：todo 段写成别的值、或段不存在时按 false（提醒开着）
         std::fs::write(&path, "todo:\n  reminders: true\n").expect("写 overlay");
-        assert!(!super::plan_pending_in_file(&path), "reminders: true 不算待确认");
+        assert!(
+            !super::plan_pending_in_file(&path),
+            "reminders: true 不算待确认"
+        );
         std::fs::write(&path, "tools:\n  approvalMode: write\n").expect("写 overlay");
-        assert!(!super::plan_pending_in_file(&path), "没有 todo 段不算待确认");
+        assert!(
+            !super::plan_pending_in_file(&path),
+            "没有 todo 段不算待确认"
+        );
         assert_eq!(
             super::approval_mode_in_file(&path).as_deref(),
             Some("write"),
@@ -1528,7 +1690,11 @@ mod tests {
 
         let agents = vec!["team-marketing-lead".to_string()];
         let both = render_overlay_full(None, false, false, &agents, &[], Some(5));
-        assert_eq!(both.matches("task:").count(), 1, "task 段只能出现一次：{both}");
+        assert_eq!(
+            both.matches("task:").count(),
+            1,
+            "task 段只能出现一次：{both}"
+        );
         let parsed: serde_yaml::Value = serde_yaml::from_str(&both).expect("渲染结果应可解析");
         assert_eq!(
             parsed
@@ -1569,7 +1735,11 @@ mod tests {
             render_overlay_full(Some("yolo"), true, true, &agents, &[], Some(5)),
         )
         .expect("写 overlay");
-        assert_eq!(super::task_max_concurrency_in_file(&path), Some(5), "应能读回");
+        assert_eq!(
+            super::task_max_concurrency_in_file(&path),
+            Some(5),
+            "应能读回"
+        );
 
         // 热切档路径（set_approval_overlay 的读-改-写）
         let memory_off = super::memory_off_in_file(&path);
@@ -1594,14 +1764,15 @@ mod tests {
             Some(5),
             "切档后不应丢失"
         );
-        assert_eq!(super::disabled_agents_in_file(&path), agents, "团限制也不应丢失");
+        assert_eq!(
+            super::disabled_agents_in_file(&path),
+            agents,
+            "团限制也不应丢失"
+        );
 
         // 无该段 → None：用户显式配置过的会话本就不注入，重写后也不该凭空补上
-        std::fs::write(
-            &path,
-            "task:\n  disabledAgents:\n    - \"team-a-lead\"\n",
-        )
-        .expect("写 overlay");
+        std::fs::write(&path, "task:\n  disabledAgents:\n    - \"team-a-lead\"\n")
+            .expect("写 overlay");
         assert_eq!(super::task_max_concurrency_in_file(&path), None);
         assert_eq!(
             super::disabled_agents_in_file(&path),
@@ -1619,10 +1790,8 @@ mod tests {
     /// 用户配置里显式设置过就返回该值（会话侧据此不注入默认 5，不遮蔽用户配置）。
     #[test]
     fn configured_task_max_concurrency_reads_user_layers() {
-        let dir = std::env::temp_dir().join(format!(
-            "omp-overlay-test-config-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("omp-overlay-test-config-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("建临时目录");
         let global = dir.join("config.yml");
         let project = dir.join("project.yml");

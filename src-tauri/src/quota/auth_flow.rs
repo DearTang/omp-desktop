@@ -264,7 +264,8 @@ async fn login(
                 .map_err(|error| format!("加密公钥响应不是合法 JSON：{error}"))?;
             let pem = text_at(&key_body, &path_or(&flow.key_path, "data.public_key"))
                 .ok_or_else(|| "加密公钥响应里没有 public_key 字段".to_string())?;
-            let kid = text_at(&key_body, &path_or(&flow.key_id_path, "data.kid")).unwrap_or_default();
+            let kid =
+                text_at(&key_body, &path_or(&flow.key_id_path, "data.kid")).unwrap_or_default();
             let encrypted = rsa_encrypt_password(&pem, password)?;
             // 站点要的字段名由 login_body 模板决定（这个分支用
             // `password_encrypted` + `encryption_key_id`）；占位符名是引擎内部的
@@ -292,18 +293,26 @@ async fn login(
         .await
         .map_err(|error| format!("读取登录响应失败：{error}"))?;
     if !status.is_success() {
-        return Err(format!("登录接口返回 HTTP {status}：{}", crate::redact::scrub(&text)));
+        return Err(format!(
+            "登录接口返回 HTTP {status}：{}",
+            crate::redact::scrub(&text)
+        ));
     }
     let parsed: Value =
         serde_json::from_str(&text).map_err(|error| format!("登录响应不是合法 JSON：{error}"))?;
     if parsed.get("success").and_then(Value::as_bool) == Some(false) {
-        let message = parsed.get("message").and_then(Value::as_str).unwrap_or("未知原因");
+        let message = parsed
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("未知原因");
         return Err(format!("登录被拒：{message}"));
     }
 
     let value = extract_session(flow, &parsed, &headers)?;
     if value.trim().is_empty() {
-        return Err(format!("登录响应里取不到会话（密码字段 {password_field} 已提交）"));
+        return Err(format!(
+            "登录响应里取不到会话（密码字段 {password_field} 已提交）"
+        ));
     }
     let expires_at = extract_expiry(flow, &parsed, &headers, now_unix());
     let mut extra = BTreeMap::new();
@@ -312,7 +321,11 @@ async fn login(
             extra.insert(var_name.clone(), found);
         }
     }
-    Ok(Session { value, expires_at, extra_vars: extra })
+    Ok(Session {
+        value,
+        expires_at,
+        extra_vars: extra,
+    })
 }
 
 /// 从登录响应里取出会话值。
@@ -394,16 +407,16 @@ fn extract_expiry(
 /// 但中转站普遍发的是 pkcs1；两个形态都认）。
 fn rsa_encrypt_password(pem: &str, password: &str) -> Result<String, String> {
     use pkcs1::DecodeRsaPublicKey;
-    let public = rsa::RsaPublicKey::from_pkcs1_pem(pem)
+    let public = rsa::PublicKey::from_pkcs1_pem(pem)
         .or_else(|_| {
             use pkcs8::DecodePublicKey;
-            rsa::RsaPublicKey::from_public_key_pem(pem)
+            rsa::PublicKey::from_public_key_pem(pem)
         })
         .map_err(|error| format!("解析 RSA 公钥失败：{error}"))?;
     // 空 label：站点前端用的就是无 label 的 OAEP（浏览器 WebCrypto 同样）
-    let padding = rsa::Oaep::new_with_label::<sha2::Sha256, &str>("");
+    let padding = rsa::Oaep::<sha2::Sha256>::new();
     let encrypted = public
-        .encrypt(&mut rand::thread_rng(), padding, password.as_bytes())
+        .encrypt(&mut rand::rng(), padding, password.as_bytes())
         .map_err(|error| format!("密码加密失败：{error}"))?;
     Ok(base64::engine::general_purpose::STANDARD.encode(encrypted))
 }
@@ -547,7 +560,10 @@ pub fn clear_session(profile: &str) {
 /// 全部内置登录器预设 id（设置页下拉）。
 #[tauri::command]
 pub fn quota_auth_flows() -> Vec<String> {
-    super::auth_presets::all().iter().map(|id| id.to_string()).collect()
+    super::auth_presets::all()
+        .iter()
+        .map(|id| id.to_string())
+        .collect()
 }
 
 /// 这条源的登录态状态：未配置 / 未登录 / 有效（剩余多久）/ 已过期。
@@ -640,7 +656,10 @@ mod tests {
     /// 没配 Max-Age 时过期时刻给 0，按「不过期」处理（由 401 兜底）。
     #[test]
     fn missing_expiry_means_never_expires() {
-        let flow = AuthFlow { expiry_from_max_age: false, ..flow() };
+        let flow = AuthFlow {
+            expiry_from_max_age: false,
+            ..flow()
+        };
         let headers = reqwest::header::HeaderMap::new();
         assert_eq!(extract_expiry(&flow, &Value::Null, &headers, 100), 0);
     }
@@ -672,20 +691,39 @@ mod tests {
         };
         let headers = reqwest::header::HeaderMap::new();
         let body = serde_json::json!({ "data": { "expires_in": 3600 } });
-        assert_eq!(extract_expiry(&flow, &body, &headers, 1_800_000_000), 1_800_003_600);
+        assert_eq!(
+            extract_expiry(&flow, &body, &headers, 1_800_000_000),
+            1_800_003_600
+        );
     }
 
     /// 提前续期边界：剩 5 分钟内该重登，超过 5 分钟不动。
     #[test]
     fn renew_margin_is_five_minutes() {
         let now = 1_800_000_000;
-        let fresh = Session { value: "v".into(), expires_at: now + RENEW_MARGIN_SEC + 60, ..Default::default() };
+        let fresh = Session {
+            value: "v".into(),
+            expires_at: now + RENEW_MARGIN_SEC + 60,
+            ..Default::default()
+        };
         assert!(!needs_renew(&fresh, now), "还有 6 分钟不该重登");
-        let stale = Session { value: "v".into(), expires_at: now + RENEW_MARGIN_SEC - 60, ..Default::default() };
+        let stale = Session {
+            value: "v".into(),
+            expires_at: now + RENEW_MARGIN_SEC - 60,
+            ..Default::default()
+        };
         assert!(needs_renew(&stale, now), "只剩 4 分钟该重登");
-        let dead = Session { value: "v".into(), expires_at: now - 1, ..Default::default() };
+        let dead = Session {
+            value: "v".into(),
+            expires_at: now - 1,
+            ..Default::default()
+        };
         assert!(needs_renew(&dead, now), "已过期该重登");
-        let empty = Session { value: String::new(), expires_at: now + 86_400, ..Default::default() };
+        let empty = Session {
+            value: String::new(),
+            expires_at: now + 86_400,
+            ..Default::default()
+        };
         assert!(needs_renew(&empty, now), "空会话一律重登");
     }
 
@@ -695,19 +733,36 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("omp-quota-session-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("quota-sessions.json");
-        let a = Session { value: "a-value".into(), expires_at: 100, ..Default::default() };
-        let b = Session { value: "b-value".into(), expires_at: 200, ..Default::default() };
+        let a = Session {
+            value: "a-value".into(),
+            expires_at: 100,
+            ..Default::default()
+        };
+        let b = Session {
+            value: "b-value".into(),
+            expires_at: 200,
+            ..Default::default()
+        };
         save_session_at(&path, "profile-a", &a);
         save_session_at(&path, "profile-b", &b);
-        assert_eq!(load_session_from(&path, "profile-a").map(|s| s.value), Some("a-value".into()));
-        assert_eq!(load_session_from(&path, "profile-b").map(|s| s.value), Some("b-value".into()));
+        assert_eq!(
+            load_session_from(&path, "profile-a").map(|s| s.value),
+            Some("a-value".into())
+        );
+        assert_eq!(
+            load_session_from(&path, "profile-b").map(|s| s.value),
+            Some("b-value".into())
+        );
         // 清一个不影响另一个
         let mut store: BTreeMap<String, Session> =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         store.remove("profile-a");
         std::fs::write(&path, serde_json::to_string_pretty(&store).unwrap()).unwrap();
         assert_eq!(load_session_from(&path, "profile-a"), None);
-        assert_eq!(load_session_from(&path, "profile-b").map(|s| s.value), Some("b-value".into()));
+        assert_eq!(
+            load_session_from(&path, "profile-b").map(|s| s.value),
+            Some("b-value".into())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -729,16 +784,12 @@ mod tests {
 
     /// 请求头里 `Content-Length` 的值（没有则 None）——上面循环读完整请求体用。
     fn content_length(request: &str) -> Option<usize> {
-        request
-            .split("\r\n\r\n")
-            .next()?
-            .lines()
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.trim()
-                    .eq_ignore_ascii_case("content-length")
-                    .then(|| value.trim().parse::<usize>().ok())?
-            })
+        request.split("\r\n\r\n").next()?.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())?
+        })
     }
 
     async fn spawn_relay() -> String {
@@ -748,7 +799,9 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             loop {
-                let Ok((mut stream, _)) = listener.accept().await else { break };
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
                 tokio::spawn(async move {
                     // 循环读到请求体完整：登录断言要看 body 里的字段名，header
                     // 与 body 可能分两次到达，只读首段会让断言偶发假红。
@@ -834,7 +887,6 @@ mod tests {
         format!("http://127.0.0.1:{}", addr.port())
     }
 
-
     /// **本次功能的主验证**：完整跑一遍「填账号密码 → 自动登录 → 拿到会话 →
     /// 带 Cookie + New-Api-User 查 self → 余额按 500 折算成元」。
     ///
@@ -859,9 +911,15 @@ mod tests {
             .await
             .expect("应能登录成功");
         assert_eq!(session.value, "e2e-session-value", "会话值来自 Set-Cookie");
-        assert_eq!(session.extra_vars.get("userId").map(String::as_str), Some("267"));
+        assert_eq!(
+            session.extra_vars.get("userId").map(String::as_str),
+            Some("267")
+        );
         // 过期时刻 = 登录时刻 + 86400（Max-Age）
-        assert!(session.expires_at > now_unix() + 80_000, "应按 Max-Age 记 24 小时");
+        assert!(
+            session.expires_at > now_unix() + 80_000,
+            "应按 Max-Age 记 24 小时"
+        );
 
         // 第二次：命中缓存，不再打登录接口
         let cached = ensure_session(&flow, &profile, "e2e-user", "e2e-password", &base, false)
@@ -895,7 +953,8 @@ mod tests {
         // 默认脚本（账号密码模式）声明了 self + status 两个接口：
         // HTTP 层用 fetch_one 逐个验证，再把两路响应按真实链路（run_declarative
         // 的合并规则）拼成 { self, status } 喂给脚本。
-        let script = super::super::scripts::default_script(&source.preset, &source).expect("应有默认脚本");
+        let script =
+            super::super::scripts::default_script(&source.preset, &source).expect("应有默认脚本");
         let declared = super::super::parse_declared_requests(&script).expect("声明块可解析");
         assert_eq!(declared.len(), 2, "账号密码模式应声明 self 与 status");
         let request: DeclaredRequest = serde_json::from_str(&format!(

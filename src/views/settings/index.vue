@@ -90,6 +90,7 @@ import UsagePanel from './components/UsagePanel.vue'
 import ProjectsPanel from './components/ProjectsPanel.vue'
 import AboutUpdateSection from '@/views/workbench/components/AboutUpdateSection.vue'
 import OmpGcPanel from './components/OmpGcPanel.vue'
+import TelemetrySettings from './components/TelemetrySettings.vue'
 
 defineOptions({ name: 'OmpSettings' })
 
@@ -558,7 +559,7 @@ watch(
 type SearchableSettingsSection = SettingsSection & { searchTerms?: string[] }
 
 const sections = computed<SearchableSettingsSection[]>(() => [
-  { key: 'basic', label: t('omp.settingsBasic'), icon: 'FolderOpened' },
+  { key: 'basic', label: t('omp.settingsBasic'), icon: 'FolderOpened', searchTerms: [t('omp.telemetryTitle'), t('omp.telemetryToggle'), 'telemetry'] },
   // 项目管理：集中登记 / 编辑 / 归档项目（侧栏只显示有会话或被登记的项目）
   { key: 'projects', label: t('omp.settingsProjects'), icon: 'Collection' },
   { key: 'appearance', label: t('omp.settingsAppearance'), icon: 'Brush' },
@@ -970,6 +971,7 @@ function backToWorkbench() {
         </div>
         <div v-else class="settings-content-body" :class="{ 'is-fill': activeKey === 'model' }">
       <template v-if="activeKey === 'basic'">
+        <TelemetrySettings />
         <section class="settings-block">
           <h2 class="block-title">{{ t('omp.settingsLanguageTitle') }}</h2>
           <div class="field-row">

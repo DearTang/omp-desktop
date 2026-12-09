@@ -7,12 +7,16 @@ const bridge = vi.hoisted(() => ({
   invokeCommand: vi.fn<(cmd: string, args?: Record<string, unknown>) => Promise<void>>(),
 }))
 
+
 vi.mock('@/api/omp/bridge', () => ({
   isTauriRuntime: () => bridge.tauri,
   canInvokeCommands: () => bridge.bridged,
   getTauriWindowLabel: () => bridge.label,
   invokeCommand: bridge.invokeCommand,
 }))
+
+// 错误上报属于独立服务；本测试只验证日志行为，不启动网络调用。
+vi.mock('@/services/omp/telemetry-errors', () => ({ reportTelemetryError: vi.fn() }))
 
 const plugin = vi.hoisted(() => ({
   debug: vi.fn<(line: string) => Promise<void>>(),
@@ -107,7 +111,7 @@ describe('logger 元数据与全局错误采集', () => {
   })
 
   it('资源错误记录 tag 与 URL，脚本异常保留 stack，CSP 违规单独采集', async () => {
-    const { installLogger } = await import('@/services/logger')
+    const { installLogger, flushLogWritesForTest } = await import('@/services/logger')
     installLogger()
 
     const resourceEvent = new Event('error')
@@ -131,6 +135,19 @@ describe('logger 元数据与全局错误采集', () => {
     expect(errorLogs[2]).toContain('[csp] 内容安全策略违规')
     expect(errorLogs[2]).toContain('script-src')
     expect(errorLogs[2]).toContain('blocked.example')
+    await flushLogWritesForTest()
+  })
+
+  it('ResizeObserver 循环告警不落盘：它是浏览器良性提示', async () => {
+    const { installLogger, flushLogWritesForTest } = await import('@/services/logger')
+    installLogger()
+
+    window.dispatchEvent(new ErrorEvent('error', {
+      message: 'ResizeObserver loop completed with undelivered notifications.',
+    }))
+    await flushLogWritesForTest()
+
+    expect(nativeError).not.toHaveBeenCalled()
   })
 
   it('console.log/info 不被接管', async () => {

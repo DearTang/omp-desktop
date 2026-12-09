@@ -18,7 +18,10 @@
 
 /// 从宽字符缓冲区取字符串：截到第一个 NUL，非法 UTF-16 返回 None。
 fn wide_to_path(wide: &[u16]) -> Option<String> {
-    let end = wide.iter().position(|&unit| unit == 0).unwrap_or(wide.len());
+    let end = wide
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(wide.len());
     let text = String::from_utf16(&wide[..end]).ok()?;
     let text = text.trim();
     if text.is_empty() {

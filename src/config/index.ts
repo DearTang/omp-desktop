@@ -6,7 +6,9 @@ export const FLOAT_BALL_URL = '/float-ball'
 export const FLOAT_PANEL_URL = '/float-panel'
 /** 桌宠（独立小窗）：不进白名单的话，未登录时 120×150 的置顶小窗里会渲染登录页 */
 export const DESKTOP_PET_URL = '/desktop-pet'
+/** 桌面操作提示（独立小窗）：CUA 动作执行时显示会话与目标 */
+export const DESKTOP_ACTIVITY_URL = '/desktop-activity'
 /** 无需登录的路由白名单 */
-export const ROUTER_WHITE_LIST = [LOGIN_URL, FLOAT_BALL_URL, FLOAT_PANEL_URL, DESKTOP_PET_URL]
+export const ROUTER_WHITE_LIST = [LOGIN_URL, FLOAT_BALL_URL, FLOAT_PANEL_URL, DESKTOP_PET_URL, DESKTOP_ACTIVITY_URL]
 export const DEFAULT_PRIMARY = '#409EFF'
 export const INACTIVITY_LIMIT_MS = 60 * 60 * 1000

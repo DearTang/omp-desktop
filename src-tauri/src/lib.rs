@@ -1,23 +1,27 @@
 use tauri::{Emitter, Manager};
 
+mod account_tokens;
 mod agent;
 mod app_update;
-mod apps;
-mod account_tokens;
 mod approval_overlay;
+mod apps;
 mod auth_capture;
 mod builtin_skills;
 mod capabilities;
+mod cc_safety_net;
 mod clipboard_files;
 mod context_files;
 mod crash_marker;
-mod evolution;
+mod desktop_activity;
+mod desktop_sessions;
 mod engine_caps;
+mod evolution;
 mod file_search;
 mod file_storage;
 mod float;
 mod git;
 mod git_install;
+mod hermes;
 mod http;
 mod image_files;
 mod info;
@@ -29,6 +33,7 @@ mod minimax_code_auth;
 mod models;
 mod models_sync;
 mod notify_sound;
+mod npm_i18n;
 mod omp_bin;
 mod omp_config;
 mod omp_config_dir;
@@ -39,29 +44,28 @@ mod path_guard;
 mod perf;
 mod pet;
 mod plugins;
+mod project_preview;
 mod prompt_index;
 mod proxy;
-mod redact;
-mod secret_store;
-mod project_preview;
 mod pty;
 mod quota;
+mod redact;
 mod remote;
-mod remote_host;
 mod remote_fs;
-mod hermes;
+mod remote_host;
+mod secret_store;
 mod session_inject;
-mod session_process;
 mod session_plan;
+mod session_process;
 mod session_sync;
 mod sessions;
-mod desktop_sessions;
 mod skill_catalog;
 mod skill_rules;
 mod skill_security;
-mod npm_i18n;
 mod sync_crypto;
 pub mod system;
+mod telemetry;
+mod telemetry_tls;
 mod transcript_output;
 mod tray;
 mod update_sign;
@@ -203,11 +207,15 @@ pub fn run() {
             // 异常退出取证：写本次的存活标记，并检查上次是否非正常结束。
             // 必须放在 setup 最前面 —— 它要在日志插件接管后第一时间把
             // 「上次是被强杀的」这条关键证据落进 app.log，否则下次再发生仍然无痕。
-            if let Ok(log_dir) = app.path().app_log_dir() {
-                for finding in crash_marker::mark_started(&log_dir) {
+            let crash_findings = if let Ok(log_dir) = app.path().app_log_dir() {
+                let findings = crash_marker::mark_started(&log_dir);
+                for finding in &findings {
                     log::error!("{finding}");
                 }
-            }
+                findings
+            } else {
+                Vec::new()
+            };
             // omp 配置目录迁移自愈：必须早于任何写 ~/.omp 的初始化（内置技能等），
             // 否则上次迁移被强杀留下的「源目录改名、联接未建」会被补建成空配置。
             omp_config_dir::recover_interrupted_migration(app.handle());
@@ -237,7 +245,10 @@ pub fn run() {
             let auto_start = hub.snapshot().config.enabled;
             app.manage(hub);
             if auto_start {
-                let hub = app.state::<std::sync::Arc<remote::RemoteHub>>().inner().clone();
+                let hub = app
+                    .state::<std::sync::Arc<remote::RemoteHub>>()
+                    .inner()
+                    .clone();
                 hub.start();
             }
             if let Err(error) = workflow::initialize(app.handle()) {
@@ -259,9 +270,7 @@ pub fn run() {
                     })
                     .unwrap_or(true);
                 if !fits {
-                    log::info!(
-                        "屏幕小于 {MAIN_WINDOW_WIDTH}×{MAIN_WINDOW_HEIGHT}：窗口最大化铺满"
-                    );
+                    log::info!("屏幕小于 {MAIN_WINDOW_WIDTH}×{MAIN_WINDOW_HEIGHT}：窗口最大化铺满");
                     let _ = window.maximize();
                 }
             }
@@ -271,6 +280,8 @@ pub fn run() {
             // 网络代理：读配置 + （SOCKS 时）起本地 HTTP→SOCKS5 桥。
             // 必须在任何会话启动之前装载：agent_start 直接读进程内快照解析代理地址。
             proxy::install(app.handle());
+            // 遥测：必须在代理就绪后启动；崩溃取证已在 setup 开头完成，不重复扫描标记。
+            telemetry::initialize(app.handle(), crash_findings.len());
             // OpenRouter 模型目录：每日启动拉取一次（今日已拉过则跳过，失败只记日志）。
             // 供应商接口只回模型 id，上下文/输出/模态要靠它补全，否则只能填默认值。
             openrouter::spawn_daily_fetch(app.handle().clone());
@@ -281,13 +292,15 @@ pub fn run() {
             // minimax 线值修复：omp 内置规则把 m2/m3 的 low/medium/high 映射成
             // 线值 "adaptive"，MiniMax API 拒收（每个请求 400）。历史配置在保存
             // 路径的防护生效之前就已落盘，这里启动补一次（幂等，只动受影响条目）。
-            tauri::async_runtime::spawn_blocking(|| match models::heal_minimax_effort_map_on_disk() {
-                Ok(changed) if changed > 0 => {
-                    log::info!("models.yml minimax 思考档位修复：已补 {changed} 处");
-                }
-                Ok(_) => {}
-                Err(error) => log::warn!("models.yml minimax 思考档位修复失败：{error}"),
-            });
+            tauri::async_runtime::spawn_blocking(
+                || match models::heal_minimax_effort_map_on_disk() {
+                    Ok(changed) if changed > 0 => {
+                        log::info!("models.yml minimax 思考档位修复：已补 {changed} 处");
+                    }
+                    Ok(_) => {}
+                    Err(error) => log::warn!("models.yml minimax 思考档位修复失败：{error}"),
+                },
+            );
             Ok(())
         })
         .manage(agent::AgentRegistry::default())
@@ -422,6 +435,12 @@ pub fn run() {
                 git::git_commit_files,
                 git::git_stage,
                 git::git_discard,
+                git::git_checkpoint_snapshot,
+                git::git_checkpoint_preview,
+                git::git_checkpoint_rewind,
+                git::git_checkpoint_chain,
+                git::git_checkpoint_record_rewind,
+                git::git_checkpoint_drop_rewind,
                 git::git_diff,
                 git::git_branch_changes,
                 git::git_commit,
@@ -454,6 +473,9 @@ pub fn run() {
                 plugins::plugin_doctor,
                 plugins::plugin_check_updates,
                 skill_security::skill_security_state,
+                cc_safety_net::cc_safety_net_state,
+                cc_safety_net::cc_safety_net_open_gui,
+                cc_safety_net::cc_safety_net_create_proposal,
                 skill_security::skill_security_scan_plugin,
                 skill_security::skill_security_release,
                 skill_security::skill_security_repair_prompt,
@@ -503,6 +525,10 @@ pub fn run() {
                 proxy::proxy_settings_set,
                 proxy::proxy_test_connection,
                 http::http_fetch_text,
+                telemetry::telemetry_get,
+                telemetry::telemetry_set,
+                telemetry::telemetry_acknowledge,
+                telemetry::telemetry_record_error,
                 logging::app_log_dir,
                 logging::app_log_settings,
                 logging::app_log_tail,
@@ -537,6 +563,9 @@ pub fn run() {
                 auth_capture::login_capture_profiles_get,
                 auth_capture::login_capture_profiles_set,
                 broadcast_quota,
+                desktop_activity::desktop_activity_show,
+                desktop_activity::desktop_activity_latest,
+                desktop_activity::desktop_activity_hide,
                 float::float_ball_set,
                 pet::pet_set,
                 pet::pet_open_menu,
@@ -623,6 +652,7 @@ pub fn run() {
             // 被强杀 / 崩溃时这里根本不会执行 —— 标记残留，下次启动据此报异常退出。
             // 用引用匹配：RunEvent 只 derive 了 Debug，匹配会把它移走。
             if matches!(&event, tauri::RunEvent::Exit) {
+                telemetry::shutdown();
                 if let Ok(log_dir) = app.path().app_log_dir() {
                     crash_marker::mark_clean_exit(&log_dir);
                 }

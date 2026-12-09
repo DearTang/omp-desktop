@@ -116,7 +116,11 @@ pub async fn http_fetch_text(
             .min(MAX_TIMEOUT_MS),
     );
     let mut request = crate::http::client().get(&url).timeout(timeout);
-    if let Some(accept) = accept.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+    if let Some(accept) = accept
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
         request = request.header(reqwest::header::ACCEPT, accept);
     }
     let response = request
@@ -129,7 +133,11 @@ pub async fn http_fetch_text(
     // 分块累加并卡上限：content_length 可缺省（分块编码），不能只信它
     let mut body = Vec::new();
     let mut response = response;
-    while let Some(chunk) = response.chunk().await.map_err(|error| format!("读取响应失败：{error}"))? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| format!("读取响应失败：{error}"))?
+    {
         body.extend_from_slice(&chunk);
         if body.len() as u64 > MAX_BODY_BYTES {
             return Err("响应体超出大小上限".to_string());
@@ -157,7 +165,9 @@ mod tests {
                 let request = String::from_utf8_lossy(&buffer[..read]).to_string();
                 let _ = tx.send(request);
                 let _ = stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
                     .await;
             }
         });
@@ -182,10 +192,17 @@ mod tests {
         // 先还原再断言：断言失败时 panic 会跳过收尾，把假代理留给同进程其它用例
         //（cargo test 默认多线程并行，别的用例此时取客户端会拿到这个连不上的代理）
         crate::proxy::store(&crate::proxy::ProxySettings::default());
-        assert!(response.is_ok(), "回环目标应直连，实际：{:?}", response.err());
+        assert!(
+            response.is_ok(),
+            "回环目标应直连，实际：{:?}",
+            response.err()
+        );
         let request = seen.await.expect("本地服务应收到请求");
         // 直连的请求行是原始形式；经代理会是绝对形式 `GET http://...`
-        assert!(request.starts_with("GET /"), "请求行应为原始形式：{request}");
+        assert!(
+            request.starts_with("GET /"),
+            "请求行应为原始形式：{request}"
+        );
     }
 
     /// 代理地址非法时按直连构建并留痕，不能 panic（构建失败会连带请求路径一起挂）
@@ -198,7 +215,11 @@ mod tests {
     /// 命令只放行 http/https：file:// 等 scheme 会把它变成任意文件读取器
     #[tokio::test]
     async fn fetch_text_rejects_non_http_schemes() {
-        for url in ["file:///C:/Windows/win.ini", "ftp://example.com/x", "data:text/plain,hi"] {
+        for url in [
+            "file:///C:/Windows/win.ini",
+            "ftp://example.com/x",
+            "data:text/plain,hi",
+        ] {
             let error = http_fetch_text(url.to_string(), None, None)
                 .await
                 .expect_err("非 http(s) 应被拒");

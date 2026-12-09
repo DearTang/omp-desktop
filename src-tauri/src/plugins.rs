@@ -35,7 +35,10 @@ const OUTPUT_LIMIT: usize = 4000;
 const ARG_LIMIT: usize = 512;
 
 /// 市场目录清单的相对路径，按优先级尝试（omp 命名空间优先，Claude Code 兼容回退）
-const CATALOG_RELATIVE_PATHS: [&str; 2] = [".omp-plugin/marketplace.json", ".claude-plugin/marketplace.json"];
+const CATALOG_RELATIVE_PATHS: [&str; 2] = [
+    ".omp-plugin/marketplace.json",
+    ".claude-plugin/marketplace.json",
+];
 
 // ============ 数据模型 ============
 
@@ -197,7 +200,10 @@ fn plugins_dir() -> Option<PathBuf> {
 /// 展开路径开头的 `~`（marketplaces.json 里 catalogPath 可能带波浪号）
 fn expand_tilde(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
         if let Some(home) = home_dir() {
             return home.join(rest);
         }
@@ -255,7 +261,10 @@ fn display_command(args: &[String]) -> String {
 /// 调用方按语义选流：解析结构化输出（JSON / dry-run 清单）只认 stdout——
 /// stderr 里固定有 `Warning: MCP server … failed to connect` 之类的告警，
 /// 混进来会毁掉解析边界（skill_security 的 `EOF while parsing a list` 同类）。
-fn run_omp_split(args: &[String], timeout: Duration) -> Result<(Option<i32>, String, String), String> {
+fn run_omp_split(
+    args: &[String],
+    timeout: Duration,
+) -> Result<(Option<i32>, String, String), String> {
     if args.is_empty() {
         return Err("插件命令为空".to_string());
     }
@@ -300,7 +309,10 @@ fn run_omp_split(args: &[String], timeout: Duration) -> Result<(Option<i32>, Str
                     // 树杀：child 是 cmd /C 包装进程，kill() 只杀 cmd，
                     // npm install/node 等孙进程会继续写盘（「已终止」不能是假的）
                     crate::omp_bin::kill_process_tree(&mut child);
-                    return Err(format!("omp 插件命令超时（超过 {} 秒），已终止", timeout.as_secs()));
+                    return Err(format!(
+                        "omp 插件命令超时（超过 {} 秒），已终止",
+                        timeout.as_secs()
+                    ));
                 }
                 std::thread::sleep(Duration::from_millis(120));
             }
@@ -308,8 +320,12 @@ fn run_omp_split(args: &[String], timeout: Duration) -> Result<(Option<i32>, Str
         }
     };
 
-    let stdout = stdout_handle.and_then(|handle| handle.join().ok()).unwrap_or_default();
-    let stderr = stderr_handle.and_then(|handle| handle.join().ok()).unwrap_or_default();
+    let stdout = stdout_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
     Ok((status.code(), stdout, stderr))
 }
 
@@ -455,12 +471,22 @@ fn json_string_list(value: &JsonValue, key: &str) -> Vec<String> {
     value
         .get(key)
         .and_then(|node| node.as_array())
-        .map(|items| items.iter().filter_map(|item| item.as_str()).map(str::to_string).collect())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str())
+                .map(str::to_string)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
 fn json_array_len(value: &JsonValue, key: &str) -> usize {
-    value.get(key).and_then(|node| node.as_array()).map(|items| items.len()).unwrap_or(0)
+    value
+        .get(key)
+        .and_then(|node| node.as_array())
+        .map(|items| items.len())
+        .unwrap_or(0)
 }
 
 /// manifest.skills 只接受规范相对路径。字符串层面的盘符 / UNC 校验不能依赖
@@ -472,7 +498,10 @@ fn manifest_skill_relative_path(raw: &str) -> Result<PathBuf, String> {
     }
     let normalized = trimmed.replace('\\', "/");
     let looks_drive_qualified = normalized.as_bytes().get(1) == Some(&b':')
-        && normalized.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
+        && normalized
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic);
     if normalized.starts_with('/') || looks_drive_qualified {
         return Err(format!("manifest skills 路径必须为相对路径：{trimmed}"));
     }
@@ -512,8 +541,8 @@ fn resolve_manifest_skill_roots(base: &str, manifest: &JsonValue) -> Result<Vec<
     if !base_path.is_absolute() {
         return Err(format!("插件根目录必须是绝对路径：{base}"));
     }
-    let canonical_base = fs::canonicalize(base_path)
-        .map_err(|err| format!("无法验证插件根目录 {base}：{err}"))?;
+    let canonical_base =
+        fs::canonicalize(base_path).map_err(|err| format!("无法验证插件根目录 {base}：{err}"))?;
     if !canonical_base.is_dir() {
         return Err(format!("插件根目录不是目录：{base}"));
     }
@@ -567,7 +596,10 @@ fn parse_npm_entry(value: &JsonValue) -> PluginNpmEntry {
         path: base,
         description: field(&manifest, "description"),
         // 字段缺失时按启用处理（omp 只在显式禁用时写 enabled: false）
-        enabled: value.get("enabled").and_then(|node| node.as_bool()).unwrap_or(true),
+        enabled: value
+            .get("enabled")
+            .and_then(|node| node.as_bool())
+            .unwrap_or(true),
         enabled_features: json_string_list(value, "enabledFeatures"),
         available_features,
         extension_count: json_array_len(&manifest, "extensions"),
@@ -593,8 +625,14 @@ fn parse_marketplace_installed(value: &JsonValue) -> PluginMarketplaceInstalled 
         marketplace,
         scope: field(value, "scope"),
         version: field(&entry, "version"),
-        enabled: entry.get("enabled").and_then(|node| node.as_bool()).unwrap_or(true),
-        shadowed: value.get("shadowedBy").map(|node| !node.is_null()).unwrap_or(false),
+        enabled: entry
+            .get("enabled")
+            .and_then(|node| node.as_bool())
+            .unwrap_or(true),
+        shadowed: value
+            .get("shadowedBy")
+            .map(|node| !node.is_null())
+            .unwrap_or(false),
         install_path: field(&entry, "installPath"),
         scan_error: String::new(),
     }
@@ -658,9 +696,10 @@ fn read_marketplace_sources() -> Result<Vec<PluginMarketplaceSource>, String> {
     let mut sources = Vec::new();
     if let Some(path) = marketplaces_registry_path() {
         if path.is_file() {
-            let text = fs::read_to_string(&path).map_err(|err| format!("读取 marketplaces.json 失败：{err}"))?;
-            let value: JsonValue =
-                serde_json::from_str(&text).map_err(|err| format!("解析 marketplaces.json 失败：{err}"))?;
+            let text = fs::read_to_string(&path)
+                .map_err(|err| format!("读取 marketplaces.json 失败：{err}"))?;
+            let value: JsonValue = serde_json::from_str(&text)
+                .map_err(|err| format!("解析 marketplaces.json 失败：{err}"))?;
             if let Some(items) = value.get("marketplaces").and_then(|node| node.as_array()) {
                 for item in items {
                     sources.push(PluginMarketplaceSource {
@@ -708,7 +747,10 @@ fn resolve_catalog_path(source: &PluginMarketplaceSource) -> Option<PathBuf> {
             return Some(candidate);
         }
     }
-    let cache_root = plugins_dir()?.join("cache").join("marketplaces").join(&source.name);
+    let cache_root = plugins_dir()?
+        .join("cache")
+        .join("marketplaces")
+        .join(&source.name);
     for relative in CATALOG_RELATIVE_PATHS {
         let candidate = cache_root.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR));
         if candidate.is_file() {
@@ -742,7 +784,8 @@ fn read_catalog(
     let path = resolve_catalog_path(source)
         .ok_or_else(|| format!("未找到市场「{}」的目录清单，可尝试刷新该市场", source.name))?;
     let text = fs::read_to_string(&path).map_err(|err| format!("读取目录清单失败：{err}"))?;
-    let value: JsonValue = serde_json::from_str(&text).map_err(|err| format!("解析目录清单失败：{err}"))?;
+    let value: JsonValue =
+        serde_json::from_str(&text).map_err(|err| format!("解析目录清单失败：{err}"))?;
     let items = value
         .get("plugins")
         .and_then(|node| node.as_array())
@@ -770,14 +813,18 @@ fn read_catalog(
         .collect())
 }
 
-fn list_marketplace_plugins_impl(marketplace: Option<&str>) -> Result<Vec<MarketplacePluginEntry>, String> {
+fn list_marketplace_plugins_impl(
+    marketplace: Option<&str>,
+) -> Result<Vec<MarketplacePluginEntry>, String> {
     let sources = read_marketplace_sources()?;
     let requested = marketplace.map(str::trim).filter(|item| !item.is_empty());
 
     let selected: Vec<&PluginMarketplaceSource> = match requested {
         Some(name) => {
-            let matched: Vec<&PluginMarketplaceSource> =
-                sources.iter().filter(|source| source.name == name).collect();
+            let matched: Vec<&PluginMarketplaceSource> = sources
+                .iter()
+                .filter(|source| source.name == name)
+                .collect();
             if matched.is_empty() {
                 return Err(format!("未找到市场「{name}」，请先在市场管理中刷新或添加"));
             }
@@ -818,14 +865,22 @@ pub async fn list_plugin_marketplaces() -> Result<Vec<PluginMarketplaceSource>, 
 }
 
 #[tauri::command]
-pub async fn list_marketplace_plugins(marketplace: Option<String>) -> Result<Vec<MarketplacePluginEntry>, String> {
-    tauri::async_runtime::spawn_blocking(move || list_marketplace_plugins_impl(marketplace.as_deref()))
-        .await
-        .map_err(|err| format!("市场插件任务异常：{err}"))?
+pub async fn list_marketplace_plugins(
+    marketplace: Option<String>,
+) -> Result<Vec<MarketplacePluginEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        list_marketplace_plugins_impl(marketplace.as_deref())
+    })
+    .await
+    .map_err(|err| format!("市场插件任务异常：{err}"))?
 }
 
 #[tauri::command]
-pub async fn plugin_install(target: String, scope: Option<String>, force: bool) -> Result<PluginCommandResult, String> {
+pub async fn plugin_install(
+    target: String,
+    scope: Option<String>,
+    force: bool,
+) -> Result<PluginCommandResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let target = validate_arg("安装目标", &target)?;
         let scope = normalize_scope(scope.as_deref())?;
@@ -844,7 +899,10 @@ pub async fn plugin_install(target: String, scope: Option<String>, force: bool) 
 }
 
 #[tauri::command]
-pub async fn plugin_uninstall(name: String, scope: Option<String>) -> Result<PluginCommandResult, String> {
+pub async fn plugin_uninstall(
+    name: String,
+    scope: Option<String>,
+) -> Result<PluginCommandResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let name = validate_arg("插件名", &name)?;
         let scope = normalize_scope(scope.as_deref())?;
@@ -885,10 +943,17 @@ pub async fn plugin_set_enabled(
 }
 
 #[tauri::command]
-pub async fn plugin_upgrade(name: Option<String>, scope: Option<String>) -> Result<PluginCommandResult, String> {
+pub async fn plugin_upgrade(
+    name: Option<String>,
+    scope: Option<String>,
+) -> Result<PluginCommandResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let mut args = vec![arg("plugin"), arg("upgrade")];
-        if let Some(raw) = name.as_deref().map(str::trim).filter(|item| !item.is_empty()) {
+        if let Some(raw) = name
+            .as_deref()
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+        {
             args.push(validate_arg("插件名", raw)?);
         }
         let scope = normalize_scope(scope.as_deref())?;
@@ -938,7 +1003,10 @@ pub async fn plugin_features(
         // supported:false，界面上只是开关消失，不会报错）。
         let mut args = vec![arg("plugin"), arg("features"), name, arg("--json")];
         // 能力名进命令行，与插件名同款校验（拒绝 NUL/换行注入）
-        for (flag, list) in [("--enable", enable.as_deref()), ("--disable", disable.as_deref())] {
+        for (flag, list) in [
+            ("--enable", enable.as_deref()),
+            ("--disable", disable.as_deref()),
+        ] {
             let Some(items) = list else { continue };
             let joined = items
                 .iter()
@@ -954,8 +1022,12 @@ pub async fn plugin_features(
         let value = run_omp_json(&args, MUTATE_TIMEOUT)?;
         Ok(PluginFeaturesResult {
             plugin: field(&value, "plugin"),
-            enabled_features: json_string_array(value.get("enabledFeatures").unwrap_or(&JsonValue::Null)),
-            available_features: json_string_array(value.get("availableFeatures").unwrap_or(&JsonValue::Null)),
+            enabled_features: json_string_array(
+                value.get("enabledFeatures").unwrap_or(&JsonValue::Null),
+            ),
+            available_features: json_string_array(
+                value.get("availableFeatures").unwrap_or(&JsonValue::Null),
+            ),
         })
     })
     .await
@@ -983,10 +1055,16 @@ pub async fn plugin_marketplace_remove(name: String) -> Result<PluginCommandResu
 }
 
 #[tauri::command]
-pub async fn plugin_marketplace_update(name: Option<String>) -> Result<PluginCommandResult, String> {
+pub async fn plugin_marketplace_update(
+    name: Option<String>,
+) -> Result<PluginCommandResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let mut args = vec![arg("plugin"), arg("marketplace"), arg("update")];
-        if let Some(raw) = name.as_deref().map(str::trim).filter(|item| !item.is_empty()) {
+        if let Some(raw) = name
+            .as_deref()
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+        {
             args.push(validate_arg("市场名", raw)?);
         }
         run_mutation(args)
@@ -1019,7 +1097,11 @@ fn parse_dry_run_upgrades(output: &str) -> Vec<PluginUpdateEntry> {
             continue;
         };
         // 去掉 ` (scope)` 尾巴；无 scope 的形态整段保留
-        let id = id.split_once(" (").map(|(head, _)| head).unwrap_or(id).trim();
+        let id = id
+            .split_once(" (")
+            .map(|(head, _)| head)
+            .unwrap_or(id)
+            .trim();
         let Some((from, to)) = versions.split_once("->") else {
             continue;
         };
@@ -1030,7 +1112,11 @@ fn parse_dry_run_upgrades(output: &str) -> Vec<PluginUpdateEntry> {
         }
         // name 取最后一个 `@` 之前的部分：插件名可能自带 `@`（npm scope 包），
         // 分隔符是「插件名与 marketplace 之间」的那个 @
-        let name = id.rsplit_once('@').map(|(head, _)| head).filter(|head| !head.is_empty()).unwrap_or(id);
+        let name = id
+            .rsplit_once('@')
+            .map(|(head, _)| head)
+            .filter(|head| !head.is_empty())
+            .unwrap_or(id);
         out.push(PluginUpdateEntry {
             id: id.to_string(),
             name: name.to_string(),
@@ -1111,7 +1197,10 @@ pub async fn plugin_doctor(fix: bool) -> Result<Vec<PluginDoctorCheck>, String> 
                 name: field(item, "name"),
                 status: field(item, "status"),
                 message: field(item, "message"),
-                fixed: item.get("fixed").and_then(|node| node.as_bool()).unwrap_or(false),
+                fixed: item
+                    .get("fixed")
+                    .and_then(|node| node.as_bool())
+                    .unwrap_or(false),
             })
             .collect())
     })
@@ -1234,7 +1323,8 @@ mod tests {
     #[test]
     fn parse_dry_run_upgrades_reads_pending_updates() {
         // 实测 omp 的 dry-run 输出形态（2026-10-30，omp 18.14.0）
-        let output = "[dry-run] Would upgrade mattpocock-skills@mattpocock (user): 1.3.1 -> 1.3.2\n\
+        let output =
+            "[dry-run] Would upgrade mattpocock-skills@mattpocock (user): 1.3.1 -> 1.3.2\n\
 [dry-run] Would upgrade ponytail@ponytail (user): 5.3.2 -> 5.3.3\n";
         let updates = parse_dry_run_upgrades(output);
         assert_eq!(updates.len(), 2);
@@ -1252,7 +1342,8 @@ mod tests {
     fn parse_dry_run_upgrades_splits_name_at_last_at_sign() {
         // 插件名自带 @（npm scope 包）：name 必须取完整 scope 名，
         // 不能按首个 @ 切成 "@anthropic"
-        let output = "[dry-run] Would upgrade @anthropic/claude-plugins@anthropic (user): 1.0.0 -> 1.1.0\n";
+        let output =
+            "[dry-run] Would upgrade @anthropic/claude-plugins@anthropic (user): 1.0.0 -> 1.1.0\n";
         let updates = parse_dry_run_upgrades(output);
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].id, "@anthropic/claude-plugins@anthropic");

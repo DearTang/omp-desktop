@@ -38,6 +38,10 @@ const sending = ref(false)
 const listRef = ref<HTMLElement | null>(null)
 /** 待提问的附件路径（粘贴 / 选择）：图片也走这里——omp RPC btw 只收 question 文本，没有多模态 images 字段 */
 const attachments = ref<string[]>([])
+/** 本次提问是否让 omp 起草可注入主会话的指令（btw.inject） */
+const injectDraft = ref(false)
+/** 正在发送注入指令的话题 id（防重复点击） */
+const injectingId = ref('')
 
 /** 面板打开时补拉历史：会话恢复后 state.btw 是空的 */
 watch(open, (visible) => {
@@ -145,7 +149,7 @@ async function send(): Promise<void> {
     const question = attachments.value.length
       ? `${body}\n\n${t('omp.attachLabel')}\n${attachments.value.map((path) => `- ${path}`).join('\n')}`
       : body
-    await session.btw(question, activeId.value || undefined)
+    await session.btw(question, activeId.value || undefined, injectDraft.value || undefined)
     draft.value = ''
     attachments.value = []
     // 提问后立刻补一次历史：btw_record 首帧带来的问题文本要先显示出来
@@ -215,6 +219,22 @@ function onDraftKeydown(event: KeyboardEvent): void {
   if (event.shiftKey) return
   event.preventDefault()
   void send()
+}
+
+/** 把侧问回答里的可注入指令发给主会话（omp 的 btw inject 语义：steering 消息） */
+async function injectToMain(record: BtwRecordView): Promise<void> {
+  const session = props.session
+  const text = record.inject?.trim()
+  if (!session || !text || injectingId.value) return
+  injectingId.value = record.id
+  try {
+    await session.steer(text)
+    toast(t('omp.btwInjected'), { type: 'success' })
+  } catch (error) {
+    toast(`${t('omp.btwInjectFailed')}${error instanceof Error ? error.message : String(error)}`, { type: 'error' })
+  } finally {
+    injectingId.value = ''
+  }
 }
 
 async function cancel(recordId?: string): Promise<void> {
@@ -334,6 +354,22 @@ onBeforeUnmount(() => {
             </MyButton>
           </div>
           <div v-if="record.error" class="btw-error">{{ record.error }}</div>
+          <!-- 可注入指令：omp 从回答里解析出的 steering prompt，一键交给主会话 -->
+          <div v-if="record.inject" class="btw-inject">
+            <div class="btw-inject-head">
+              <span class="btw-inject-title">{{ t('omp.btwInjectTitle') }}</span>
+              <MyButton
+                size="small"
+                variant="secondary"
+                outline
+                :loading="injectingId === record.id"
+                @click="injectToMain(record)"
+              >
+                {{ t('omp.btwInject') }}
+              </MyButton>
+            </div>
+            <div class="btw-inject-text">{{ record.inject }}</div>
+          </div>
         </div>
       </div>
 
@@ -366,6 +402,12 @@ onBeforeUnmount(() => {
               </button>
             </span>
           </div>
+          <!-- 本次提问附带一段可注入主会话的指令（omp btw.inject，19.4.3+）。
+               独占一行：窄面板里和附件/发送按钮挤一行会把发送键压扁。 -->
+          <label class="btw-inject-toggle">
+            <input v-model="injectDraft" type="checkbox" :disabled="busy || sending" />
+            <span>{{ t('omp.btwInjectDraft') }}</span>
+          </label>
           <div class="btw-compose-bar">
             <MyTooltip :content="t('omp.attachFiles')" placement="top">
               <button type="button" class="btw-attach-btn" :disabled="busy || sending" :aria-label="t('omp.attachFiles')" @click="attach">
@@ -535,6 +577,51 @@ onBeforeUnmount(() => {
   font-size: $fs-xs;
   color: var(--danger);
   overflow-wrap: anywhere;
+}
+
+/* 可注入指令卡片：与输入面同语言的内嵌描边块 */
+.btw-inject {
+  display: flex;
+  flex-direction: column;
+  gap: $space-1;
+  padding: $space-2;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-md;
+  background: var(--surface-translucent);
+}
+
+.btw-inject-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $space-2;
+}
+
+.btw-inject-title {
+  font-size: $fs-xs;
+  color: var(--text-secondary);
+}
+
+.btw-inject-text {
+  font-size: $fs-xs;
+  line-height: 1.5;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.btw-inject-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: $space-1;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+  cursor: pointer;
+  user-select: none;
+
+  input {
+    accent-color: var(--accent);
+  }
 }
 
 /* 输入面：textarea 与发送键收进同一块操作面。内嵌描边框（与主输入卡的输入层

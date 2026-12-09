@@ -424,7 +424,12 @@ const MARKETPLACE_AUTO_UPDATES: [&str; 3] = ["off", "notify", "auto"];
 /// 再落盘。这两个键都是 omp 的 enum，写进清单外的值会让 omp 启动即退
 ///（config.yml 是严格加载），而用户看到的是「一开会话就退出」这种没法自证的故障。
 /// 空串 = 删键（回退引擎默认），与 `set_string` 一致。
-fn set_enum_string(root: &mut Value, path: &[&str], value: &str, allowed: &[&str]) -> Result<(), String> {
+fn set_enum_string(
+    root: &mut Value,
+    path: &[&str],
+    value: &str,
+    allowed: &[&str],
+) -> Result<(), String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return remove_at(root, path);
@@ -453,7 +458,9 @@ fn set_string_list(root: &mut Value, path: &[&str], list: &[String]) -> Result<(
     set_at(
         root,
         path,
-        Some(Value::Sequence(items.into_iter().map(Value::String).collect())),
+        Some(Value::Sequence(
+            items.into_iter().map(Value::String).collect(),
+        )),
     )
 }
 
@@ -527,7 +534,10 @@ pub async fn read_omp_config(cwd: Option<String>) -> Result<OmpConfigSnapshot, S
 }
 
 /// 只写表单覆盖的键，其余键（hooks / tui / 工具开关等）原样保留
-fn save_omp_config_impl(patch: OmpConfigPatch, cwd: Option<String>) -> Result<OmpConfigSnapshot, String> {
+fn save_omp_config_impl(
+    patch: OmpConfigPatch,
+    cwd: Option<String>,
+) -> Result<OmpConfigSnapshot, String> {
     let mut root = read_root()?;
 
     // modelRoles 整表替换：先清空，再写入非空角色（前端提交的就是完整角色表）
@@ -560,7 +570,12 @@ fn save_omp_config_impl(patch: OmpConfigPatch, cwd: Option<String>) -> Result<Om
         set_string(&mut root, &["tools", "approvalMode"], value)?;
     }
     if let Some(value) = patch.marketplace_auto_update.as_deref() {
-        set_enum_string(&mut root, &["marketplace", "autoUpdate"], value, &MARKETPLACE_AUTO_UPDATES)?;
+        set_enum_string(
+            &mut root,
+            &["marketplace", "autoUpdate"],
+            value,
+            &MARKETPLACE_AUTO_UPDATES,
+        )?;
     }
     if let Some(value) = patch.startup_quiet {
         set_at(&mut root, &["startup", "quiet"], Some(Value::Bool(value)))?;
@@ -573,7 +588,11 @@ fn save_omp_config_impl(patch: OmpConfigPatch, cwd: Option<String>) -> Result<Om
         )?;
     }
     if let Some(value) = patch.web_search_enabled {
-        set_at(&mut root, &["web_search", "enabled"], Some(Value::Bool(value)))?;
+        set_at(
+            &mut root,
+            &["web_search", "enabled"],
+            Some(Value::Bool(value)),
+        )?;
     }
     if let Some(list) = patch.enabled_models.as_ref() {
         set_string_list(&mut root, &["enabledModels"], list)?;
@@ -586,14 +605,23 @@ fn save_omp_config_impl(patch: OmpConfigPatch, cwd: Option<String>) -> Result<Om
         }
     }
     if let Some(value) = patch.task_per_call_model.as_deref() {
-        set_enum_string(&mut root, &["task", "perCallModel"], value, &TASK_PER_CALL_MODES)?;
+        set_enum_string(
+            &mut root,
+            &["task", "perCallModel"],
+            value,
+            &TASK_PER_CALL_MODES,
+        )?;
     }
     if let Some(value) = patch.task_max_effort.as_deref() {
         set_enum_string(&mut root, &["task", "maxEffort"], value, &TASK_MAX_EFFORTS)?;
     }
     // 三态：None = 不修改；Some(None) = 删键（回退 omp 默认 false）；Some(Some(v)) = 写入
     if let Some(flag) = patch.hindsight_global_scope {
-        set_at(&mut root, &["hindsight", "globalScope"], flag.map(Value::Bool))?;
+        set_at(
+            &mut root,
+            &["hindsight", "globalScope"],
+            flag.map(Value::Bool),
+        )?;
     }
     if let Some(flag) = patch.btw_inject {
         set_at(&mut root, &["btw", "inject"], flag.map(Value::Bool))?;
@@ -615,14 +643,18 @@ fn save_omp_config_impl(patch: OmpConfigPatch, cwd: Option<String>) -> Result<Om
 }
 
 #[tauri::command]
-pub async fn save_omp_config(patch: OmpConfigPatch, cwd: Option<String>) -> Result<OmpConfigSnapshot, String> {
+pub async fn save_omp_config(
+    patch: OmpConfigPatch,
+    cwd: Option<String>,
+) -> Result<OmpConfigSnapshot, String> {
     tauri::async_runtime::spawn_blocking(move || save_omp_config_impl(patch, cwd))
         .await
         .map_err(|e| format!("配置保存任务失败：{e}"))?
 }
 
 /// raw 覆盖写冲突错误：前端按「内容已被外部修改，请重新读取」处理（重新读盘而非覆盖）。
-pub(crate) const CONFLICT_RAW_WRITE: &str = "__CONFIG_CONFLICT__ 配置已被外部修改，请重新读取后再保存";
+pub(crate) const CONFLICT_RAW_WRITE: &str =
+    "__CONFIG_CONFLICT__ 配置已被外部修改，请重新读取后再保存";
 
 /// 整份覆盖前的乐观并发闸门：基线为空串（打开时文件不存在）时放行，否则指纹必须与磁盘一致。
 fn ensure_no_raw_write_conflict(path: &Path, base_revision: &str) -> Result<(), String> {
@@ -717,10 +749,21 @@ fn wait_with_timeout(mut child: std::process::Child) -> Result<std::process::Out
         })
     });
     loop {
-        if let Some(status) = child.try_wait().map_err(|e| format!("等待 omp 失败：{e}"))? {
-            let stdout = stdout_handle.and_then(|handle| handle.join().ok()).unwrap_or_default();
-            let stderr = stderr_handle.and_then(|handle| handle.join().ok()).unwrap_or_default();
-            return Ok(std::process::Output { status, stdout, stderr });
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| format!("等待 omp 失败：{e}"))?
+        {
+            let stdout = stdout_handle
+                .and_then(|handle| handle.join().ok())
+                .unwrap_or_default();
+            let stderr = stderr_handle
+                .and_then(|handle| handle.join().ok())
+                .unwrap_or_default();
+            return Ok(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            });
         }
         if Instant::now() >= deadline {
             crate::omp_bin::kill_process_tree(&mut child);
@@ -783,7 +826,9 @@ fn parse_config_list(text: &str) -> Vec<OmpConfigEntry> {
         }
         // 末尾的 `(...)` 是类型或枚举取值
         let (value, meta) = match rest.rfind(" (") {
-            Some(index) if rest.ends_with(')') => (&rest[..index], &rest[index + 2..rest.len() - 1]),
+            Some(index) if rest.ends_with(')') => {
+                (&rest[..index], &rest[index + 2..rest.len() - 1])
+            }
             _ => (rest, ""),
         };
         let value = value.trim();
@@ -844,16 +889,21 @@ fn parse_entry_value(entry: &OmpConfigEntryPatch) -> Result<Option<Value>, Strin
         "boolean" => match raw.to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" | "on" => Ok(Some(Value::Bool(true))),
             "false" | "0" | "no" | "off" => Ok(Some(Value::Bool(false))),
-            other => Err(format!("{}：布尔值只能是 true / false（收到 {other}）", entry.key)),
+            other => Err(format!(
+                "{}：布尔值只能是 true / false（收到 {other}）",
+                entry.key
+            )),
         },
-        "number" => if let Ok(int) = raw.parse::<i64>() {
-            Ok(Some(Value::Number(int.into())))
-        } else {
-            let float: f64 = raw
-                .parse()
-                .map_err(|_| format!("{}：不是合法数字（收到 {raw}）", entry.key))?;
-            Ok(Some(Value::Number(float.into())))
-        },
+        "number" => {
+            if let Ok(int) = raw.parse::<i64>() {
+                Ok(Some(Value::Number(int.into())))
+            } else {
+                let float: f64 = raw
+                    .parse()
+                    .map_err(|_| format!("{}：不是合法数字（收到 {raw}）", entry.key))?;
+                Ok(Some(Value::Number(float.into())))
+            }
+        }
         // JSON 是 YAML 的子集，数组 / 记录统一交给 serde_yaml 解析后再校验形状
         "array" => {
             let value: Value = serde_yaml::from_str(raw)
@@ -896,7 +946,12 @@ fn list_omp_config_entries_impl(cwd: Option<String>) -> Result<Vec<OmpConfigEntr
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let child = command.spawn().map_err(|e| format!("启动 omp 失败：{e}{}", crate::omp_env::spawn_enoent_hint(&e)))?;
+    let child = command.spawn().map_err(|e| {
+        format!(
+            "启动 omp 失败：{e}{}",
+            crate::omp_env::spawn_enoent_hint(&e)
+        )
+    })?;
     let output = wait_with_timeout(child)?;
     if !output.status.success() {
         let err = crate::omp_bin::decode_child_output(&output.stderr);
@@ -916,7 +971,11 @@ fn save_omp_config_entries_impl(
 ) -> Result<OmpConfigSnapshot, String> {
     let mut root = read_root()?;
     for entry in entries {
-        let path: Vec<&str> = entry.key.split('.').filter(|part| !part.is_empty()).collect();
+        let path: Vec<&str> = entry
+            .key
+            .split('.')
+            .filter(|part| !part.is_empty())
+            .collect();
         if path.is_empty() {
             continue;
         }
@@ -963,9 +1022,15 @@ mod tests {
         set_at(&mut root, &["startup", "quiet"], Some(Value::Bool(true))).unwrap();
 
         let text = render(&root);
-        assert!(text.contains("symbolPreset: nerd"), "未涉及的表单键应保留：{text}");
+        assert!(
+            text.contains("symbolPreset: nerd"),
+            "未涉及的表单键应保留：{text}"
+        );
         assert!(text.contains("titanium"), "应写入 theme.dark：{text}");
-        assert!(text.contains("backend: local"), "应写入 memory.backend：{text}");
+        assert!(
+            text.contains("backend: local"),
+            "应写入 memory.backend：{text}"
+        );
         assert!(text.contains("quiet: true"), "应写入 startup.quiet：{text}");
         assert_eq!(string_at(&root, &["modelRoles", "default"]), "a/b");
     }
@@ -995,7 +1060,10 @@ mod tests {
         assert!(error.contains("plugins"), "错误信息要指明是哪一段：{error}");
         // 原文必须原样还在
         let text = render(&root);
-        assert!(text.contains("a") && text.contains("c"), "列表内容被改动了：{text}");
+        assert!(
+            text.contains("a") && text.contains("c"),
+            "列表内容被改动了：{text}"
+        );
     }
 
     #[test]
@@ -1015,7 +1083,10 @@ mod tests {
 
         set_string_list(&mut root, &["statusLine", "leftSegments"], &[]).unwrap();
         assert!(string_list_at(&root, &["statusLine", "leftSegments"]).is_empty());
-        assert!(!render(&root).contains("statusLine"), "空列表应连带清理父映射");
+        assert!(
+            !render(&root).contains("statusLine"),
+            "空列表应连带清理父映射"
+        );
     }
 
     #[test]
@@ -1075,7 +1146,10 @@ mod tests {
         assert!(dark.set && !dark.redacted);
 
         assert_eq!(find("symbolPreset").kind, "enum");
-        assert_eq!(find("symbolPreset").options, vec!["unicode", "nerd", "ascii"]);
+        assert_eq!(
+            find("symbolPreset").options,
+            vec!["unicode", "nerd", "ascii"]
+        );
 
         assert_eq!(find("colorBlindMode").kind, "boolean");
         assert_eq!(find("colorBlindMode").value, "false");
@@ -1132,7 +1206,10 @@ mod tests {
         assert!(!is_redacted_mask(&replaced), "用户填的新值不是掩码");
 
         // 没标 redacted 的旧调用方保持原行为
-        let legacy = OmpConfigEntryPatch { redacted: false, ..masked };
+        let legacy = OmpConfigEntryPatch {
+            redacted: false,
+            ..masked
+        };
         assert!(!is_redacted_mask(&legacy));
     }
 
@@ -1157,8 +1234,14 @@ mod tests {
         assert!(parse_entry_value(&patch("a.b", "array", Some("{}"))).is_err());
         assert!(parse_entry_value(&patch("a.b", "boolean", Some("maybe"))).is_err());
         // 空串 / None = 删除该键
-        assert_eq!(parse_entry_value(&patch("a.b", "string", Some("  "))).unwrap(), None);
-        assert_eq!(parse_entry_value(&patch("a.b", "string", None)).unwrap(), None);
+        assert_eq!(
+            parse_entry_value(&patch("a.b", "string", Some("  "))).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_entry_value(&patch("a.b", "string", None)).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -1168,10 +1251,18 @@ mod tests {
         set_at(
             &mut root,
             &path,
-            parse_entry_value(&patch("statusLine.leftSegments", "array", Some("[\"model\"]"))).unwrap(),
+            parse_entry_value(&patch(
+                "statusLine.leftSegments",
+                "array",
+                Some("[\"model\"]"),
+            ))
+            .unwrap(),
         )
         .unwrap();
-        assert_eq!(string_list_at(&root, &["statusLine", "leftSegments"]), vec!["model"]);
+        assert_eq!(
+            string_list_at(&root, &["statusLine", "leftSegments"]),
+            vec!["model"]
+        );
         assert_eq!(string_at(&root, &["theme", "dark"]), "titanium");
     }
 
@@ -1182,7 +1273,12 @@ mod tests {
 
         let mut root = parse("{}\n");
         if let Some(value) = patch.web_search_enabled {
-            set_at(&mut root, &["web_search", "enabled"], Some(Value::Bool(value))).unwrap();
+            set_at(
+                &mut root,
+                &["web_search", "enabled"],
+                Some(Value::Bool(value)),
+            )
+            .unwrap();
         }
         assert_eq!(bool_at(&root, &["web_search", "enabled"]), Some(false));
         assert!(render(&root).contains("web_search:"));
@@ -1252,7 +1348,8 @@ mod tests {
             "显式 null = 删键回退默认"
         );
         let value: OmpConfigPatch =
-            serde_json::from_str(r#"{"btwInject": true, "composerPredictionAlternatives": false}"#).unwrap();
+            serde_json::from_str(r#"{"btwInject": true, "composerPredictionAlternatives": false}"#)
+                .unwrap();
         assert_eq!(value.btw_inject, Some(Some(true)));
         assert_eq!(value.composer_prediction_alternatives, Some(Some(false)));
 
@@ -1284,7 +1381,10 @@ mod tests {
         let root = parse("task:\n  maxConcurrency: 8\n");
         assert_eq!(bool_at(&root, &["hindsight", "globalScope"]), None);
         assert_eq!(bool_at(&root, &["btw", "inject"]), None);
-        assert_eq!(bool_at(&root, &["composer", "predictionAlternatives"]), None);
+        assert_eq!(
+            bool_at(&root, &["composer", "predictionAlternatives"]),
+            None
+        );
 
         // 显式 false：必须是 Some(false)
         let root = parse("hindsight:\n  globalScope: false\nbtw:\n  inject: false\ncomposer:\n  predictionAlternatives: false\n");
@@ -1310,7 +1410,11 @@ mod tests {
 
         set_at(&mut root, &["update", "auto"], Some(Value::Bool(true))).unwrap();
         assert_eq!(bool_at(&root, &["update", "auto"]), Some(true));
-        assert_eq!(string_at(&root, &["symbolPreset"]), "nerd", "未涉及的键不受影响");
+        assert_eq!(
+            string_at(&root, &["symbolPreset"]),
+            "nerd",
+            "未涉及的键不受影响"
+        );
 
         // 翻成 false 仍要能读出来（不能与「未设置」混淆）
         set_at(&mut root, &["update", "auto"], Some(Value::Bool(false))).unwrap();
@@ -1319,12 +1423,20 @@ mod tests {
         // 删键：键与空的父映射 update 一并清掉
         remove_at(&mut root, &["update", "auto"]).unwrap();
         assert_eq!(bool_at(&root, &["update", "auto"]), None);
-        assert!(!render(&root).contains("update"), "应连带清掉空的 update 段");
+        assert!(
+            !render(&root).contains("update"),
+            "应连带清掉空的 update 段"
+        );
 
         let absent: OmpConfigPatch = serde_json::from_str("{}").unwrap();
         assert!(absent.update_auto.is_none(), "字段缺失 = 不修改");
-        let explicit_null: OmpConfigPatch = serde_json::from_str(r#"{"updateAuto": null}"#).unwrap();
-        assert_eq!(explicit_null.update_auto, Some(None), "显式 null = 删键回退默认");
+        let explicit_null: OmpConfigPatch =
+            serde_json::from_str(r#"{"updateAuto": null}"#).unwrap();
+        assert_eq!(
+            explicit_null.update_auto,
+            Some(None),
+            "显式 null = 删键回退默认"
+        );
         let value: OmpConfigPatch = serde_json::from_str(r#"{"updateAuto": true}"#).unwrap();
         assert_eq!(value.update_auto, Some(Some(true)));
     }
@@ -1339,20 +1451,43 @@ mod tests {
         let mut root = parse("task:\n  maxConcurrency: 8\n");
 
         // 合法值：照写
-        set_enum_string(&mut root, &["task", "perCallModel"], "eval", &TASK_PER_CALL_MODES).unwrap();
+        set_enum_string(
+            &mut root,
+            &["task", "perCallModel"],
+            "eval",
+            &TASK_PER_CALL_MODES,
+        )
+        .unwrap();
         assert_eq!(string_at(&root, &["task", "perCallModel"]), "eval");
-        set_enum_string(&mut root, &["task", "maxEffort"], "xhigh", &TASK_MAX_EFFORTS).unwrap();
+        set_enum_string(
+            &mut root,
+            &["task", "maxEffort"],
+            "xhigh",
+            &TASK_MAX_EFFORTS,
+        )
+        .unwrap();
         assert_eq!(string_at(&root, &["task", "maxEffort"]), "xhigh");
 
         // marketplace.autoUpdate 同样受值域约束：写进 notify/off/auto 之外的值
         // 会让 omp 启动即退（config.yml 严格加载）
         for good in MARKETPLACE_AUTO_UPDATES {
-            set_enum_string(&mut root, &["marketplace", "autoUpdate"], good, &MARKETPLACE_AUTO_UPDATES).unwrap();
+            set_enum_string(
+                &mut root,
+                &["marketplace", "autoUpdate"],
+                good,
+                &MARKETPLACE_AUTO_UPDATES,
+            )
+            .unwrap();
             assert_eq!(string_at(&root, &["marketplace", "autoUpdate"]), good);
         }
         for bad in ["never", "NOTIFY", "auto;rm", "off auto"] {
-            let error = set_enum_string(&mut root, &["marketplace", "autoUpdate"], bad, &MARKETPLACE_AUTO_UPDATES)
-                .expect_err(&format!("{bad} 必须被拒"));
+            let error = set_enum_string(
+                &mut root,
+                &["marketplace", "autoUpdate"],
+                bad,
+                &MARKETPLACE_AUTO_UPDATES,
+            )
+            .expect_err(&format!("{bad} 必须被拒"));
             assert!(
                 error.contains("marketplace.autoUpdate") && error.contains(bad.trim()),
                 "错误信息要点名键与收到的值：{error}"
@@ -1366,8 +1501,13 @@ mod tests {
 
         // 清单外的值：拒绝且不留下半写状态
         for bad in ["always", "ultra", "OFF", "on;rm", "eval on"] {
-            let error = set_enum_string(&mut root, &["task", "perCallModel"], bad, &TASK_PER_CALL_MODES)
-                .expect_err(&format!("{bad} 必须被拒"));
+            let error = set_enum_string(
+                &mut root,
+                &["task", "perCallModel"],
+                bad,
+                &TASK_PER_CALL_MODES,
+            )
+            .expect_err(&format!("{bad} 必须被拒"));
             assert!(
                 error.contains("task.perCallModel") && error.contains(bad.trim()),
                 "错误信息要点名键与收到的值：{error}"
@@ -1380,13 +1520,31 @@ mod tests {
         }
 
         // 带空白的合法值：trim 后照写（与 set_string 一致）
-        set_enum_string(&mut root, &["task", "perCallModel"], "  on  ", &TASK_PER_CALL_MODES).unwrap();
+        set_enum_string(
+            &mut root,
+            &["task", "perCallModel"],
+            "  on  ",
+            &TASK_PER_CALL_MODES,
+        )
+        .unwrap();
         assert_eq!(string_at(&root, &["task", "perCallModel"]), "on");
 
         // 空串 = 删键（回退引擎默认），与 set_string 一致
-        set_enum_string(&mut root, &["task", "perCallModel"], "  ", &TASK_PER_CALL_MODES).unwrap();
+        set_enum_string(
+            &mut root,
+            &["task", "perCallModel"],
+            "  ",
+            &TASK_PER_CALL_MODES,
+        )
+        .unwrap();
         assert_eq!(string_at(&root, &["task", "perCallModel"]), "");
-        set_enum_string(&mut root, &["marketplace", "autoUpdate"], "  ", &MARKETPLACE_AUTO_UPDATES).unwrap();
+        set_enum_string(
+            &mut root,
+            &["marketplace", "autoUpdate"],
+            "  ",
+            &MARKETPLACE_AUTO_UPDATES,
+        )
+        .unwrap();
         assert_eq!(string_at(&root, &["marketplace", "autoUpdate"]), "");
         // 未涉及的键不受影响
         assert_eq!(string_at(&root, &["task", "maxEffort"]), "xhigh");

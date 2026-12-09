@@ -161,7 +161,10 @@ pub struct ProxyState(Arc<Mutex<ProxyRuntime>>);
 
 impl ProxyState {
     fn snapshot(&self) -> ProxyRuntime {
-        self.0.lock().map(|runtime| runtime.clone()).unwrap_or_default()
+        self.0
+            .lock()
+            .map(|runtime| runtime.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -184,7 +187,9 @@ fn load_persist(app: &tauri::AppHandle) -> ProxyPersist {
 
 fn save_persist(app: &tauri::AppHandle, persist: &ProxyPersist) {
     let Ok(path) = persist_path(app) else { return };
-    let Ok(bytes) = serde_json::to_vec_pretty(persist) else { return };
+    let Ok(bytes) = serde_json::to_vec_pretty(persist) else {
+        return;
+    };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -200,17 +205,17 @@ fn save_persist(app: &tauri::AppHandle, persist: &ProxyPersist) {
 
 fn random_token() -> String {
     // 32 位十六进制；令牌只挡本机误用/蹭用，不承担跨网络安全职责
-    use rand::RngCore;
+    use rand::Rng;
     let mut bytes = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// RFC4122 v4（rand 字节 + 版本/变体位）；引入 uuid crate 只为这一个格式不划算。
 fn request_uuid() -> String {
-    use rand::RngCore;
+    use rand::Rng;
     let mut bytes = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -227,13 +232,13 @@ fn request_uuid() -> String {
 /// RFC9562 v7（48 bit 毫秒时间戳 + 随机，可排序）。官方 `x-query-id` 用 v7 形态
 /// （真实流量实证，`01a12b2c-…` 版本位 7）；request/trace/session 三个仍是 v4。
 fn request_uuid_v7() -> String {
-    use rand::RngCore;
+    use rand::Rng;
     let ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|since| since.as_millis() as u64)
         .unwrap_or(0);
     let mut bytes = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     bytes[0] = (ms >> 40) as u8;
     bytes[1] = (ms >> 32) as u8;
     bytes[2] = (ms >> 24) as u8;
@@ -324,7 +329,9 @@ pub fn spawn(app: tauri::AppHandle) {
         crate::account_tokens::install_tokens_path(dir.join("account-tokens.json"));
         crate::minimax_code_auth::install_store_path(dir.join("minimax-code-auth.json"));
         // 配额登录器的会话缓存（账号密码换来的 Cookie / token）
-        crate::quota::auth_flow::install_sessions_path(dir.join(crate::quota::auth_flow::SESSIONS_FILE));
+        crate::quota::auth_flow::install_sessions_path(
+            dir.join(crate::quota::auth_flow::SESSIONS_FILE),
+        );
         // 账号档案映射：两条通道的凭据桶键都按「供应商 → 档案」解析，
         // 与设置页的登录态探针、悬浮窗的重置查询共用同一份配额配置。
         crate::quota::install_sources_path(dir.join("quota-sources.json"));
@@ -361,12 +368,16 @@ pub fn spawn(app: tauri::AppHandle) {
     // 「connection refused」（见 sync_providers 注释）。没有需要改的就不写盘。
     if port != 0 {
         let token_for_sync = token.clone();
-        tauri::async_runtime::spawn_blocking(move || match sync_models_yml_endpoint(port, &token_for_sync) {
-            Ok(changed) if changed > 0 => {
-                log::info!("zcode-proxy 端点已对齐到 127.0.0.1:{port}（models.yml {changed} 处）");
+        tauri::async_runtime::spawn_blocking(move || {
+            match sync_models_yml_endpoint(port, &token_for_sync) {
+                Ok(changed) if changed > 0 => {
+                    log::info!(
+                        "zcode-proxy 端点已对齐到 127.0.0.1:{port}（models.yml {changed} 处）"
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => log::warn!("zcode-proxy models.yml 端点对齐失败：{error}"),
             }
-            Ok(_) => {}
-            Err(error) => log::warn!("zcode-proxy models.yml 端点对齐失败：{error}"),
         });
     }
     app.manage(ProxyState(Arc::new(Mutex::new(ProxyRuntime {
@@ -428,8 +439,12 @@ fn parse_proxy_url(base_url: &str) -> Option<(u16, String, String)> {
         return None;
     }
     let channel = segments[1];
-    if ![PROVIDER_CHANNEL_SEGMENT, PLAN_CHANNEL_SEGMENT, MINIMAX_CODE_CHANNEL_SEGMENT]
-        .contains(&channel)
+    if ![
+        PROVIDER_CHANNEL_SEGMENT,
+        PLAN_CHANNEL_SEGMENT,
+        MINIMAX_CODE_CHANNEL_SEGMENT,
+    ]
+    .contains(&channel)
     {
         return None;
     }
@@ -440,7 +455,9 @@ fn parse_proxy_url(base_url: &str) -> Option<(u16, String, String)> {
 /// 非转发器 URL 返回 None。
 fn rewrite_proxy_port(base_url: &str, new_port: u16) -> Option<String> {
     let (_, provider_id, channel) = parse_proxy_url(base_url)?;
-    Some(format!("http://127.0.0.1:{new_port}/{provider_id}/{channel}"))
+    Some(format!(
+        "http://127.0.0.1:{new_port}/{provider_id}/{channel}"
+    ))
 }
 
 /// 本机回环端口上是否**有一个本应用的转发器**在服务。
@@ -510,9 +527,15 @@ fn sync_providers(
     let headers_key = crate::models::key("headers");
     let mut changed = 0usize;
     for (_id, node) in providers.iter_mut() {
-        let Some(map) = node.as_mapping_mut() else { continue };
-        let Some(base_url) = map.get(&base_key).and_then(|value| value.as_str()) else { continue };
-        let Some((configured_port, _, _)) = parse_proxy_url(base_url) else { continue };
+        let Some(map) = node.as_mapping_mut() else {
+            continue;
+        };
+        let Some(base_url) = map.get(&base_key).and_then(|value| value.as_str()) else {
+            continue;
+        };
+        let Some((configured_port, _, _)) = parse_proxy_url(base_url) else {
+            continue;
+        };
         // 令牌头是「这个供应商走本机转发器」的标记：没有它的（远端直连 fallback、
         // 用户自己的本地服务）一律不碰
         let Some(token_key) = map
@@ -521,7 +544,11 @@ fn sync_providers(
             .and_then(|headers| {
                 headers
                     .keys()
-                    .find(|name| name.as_str().map(|name| name.eq_ignore_ascii_case(TOKEN_HEADER)).unwrap_or(false))
+                    .find(|name| {
+                        name.as_str()
+                            .map(|name| name.eq_ignore_ascii_case(TOKEN_HEADER))
+                            .unwrap_or(false)
+                    })
                     .cloned()
             })
         else {
@@ -538,7 +565,10 @@ fn sync_providers(
                 dirty = true;
             }
         }
-        if let Some(headers) = map.get_mut(&headers_key).and_then(|value| value.as_mapping_mut()) {
+        if let Some(headers) = map
+            .get_mut(&headers_key)
+            .and_then(|value| value.as_mapping_mut())
+        {
             if headers.get(&token_key).and_then(|value| value.as_str()) != Some(token) {
                 headers.insert(token_key, serde_yaml::Value::String(token.to_string()));
                 dirty = true;
@@ -579,7 +609,9 @@ fn sync_models_yml_endpoint(port: u16, token: &str) -> Result<usize, String> {
 /// 起会话前调用：omp 只在进程启动时读 models.yml，配置错在这里就是整整一轮
 /// 「connection refused」。一次小文件读 + 偶尔一次探活，不必省。
 pub fn sync_models_yml_before_session(app: &tauri::AppHandle) {
-    let Some(state) = app.try_state::<ProxyState>() else { return };
+    let Some(state) = app.try_state::<ProxyState>() else {
+        return;
+    };
     let runtime = state.snapshot();
     if runtime.port == 0 {
         return;
@@ -669,7 +701,10 @@ fn build_upstream_headers(
 ) -> HeaderMap {
     let mut headers = HeaderMap::new();
     for (name, value) in inbound.iter() {
-        if DROP_INBOUND_HEADERS.iter().any(|drop| name.as_str().eq_ignore_ascii_case(drop)) {
+        if DROP_INBOUND_HEADERS
+            .iter()
+            .any(|drop| name.as_str().eq_ignore_ascii_case(drop))
+        {
             continue;
         }
         headers.insert(name.clone(), value.clone());
@@ -684,11 +719,17 @@ fn build_upstream_headers(
         headers.insert("accept-encoding", value);
     }
     if !headers.contains_key("anthropic-version") {
-        headers.insert("anthropic-version", HeaderValue::from_static(ANTHROPIC_VERSION));
+        headers.insert(
+            "anthropic-version",
+            HeaderValue::from_static(ANTHROPIC_VERSION),
+        );
     }
     // 官方客户端恒带的 beta 开关；入站自带则以入站为准（透传逻辑在上面临）
     if !headers.contains_key("anthropic-beta") {
-        headers.insert("anthropic-beta", HeaderValue::from_static(PARITY_ANTHROPIC_BETA));
+        headers.insert(
+            "anthropic-beta",
+            HeaderValue::from_static(PARITY_ANTHROPIC_BETA),
+        );
     }
     for (name, value) in PARITY_IDENTITY_HEADERS {
         if let (Ok(name), Ok(value)) = (
@@ -723,7 +764,8 @@ fn build_upstream_headers(
     match auth {
         UpstreamAuth::ApiKey(api_key) => {
             if let Ok(value) = HeaderValue::from_str(api_key) {
-                let bearer = HeaderValue::from_str(&format!("Bearer {api_key}")).unwrap_or(value.clone());
+                let bearer =
+                    HeaderValue::from_str(&format!("Bearer {api_key}")).unwrap_or(value.clone());
                 headers.insert("x-api-key", value);
                 headers.insert("authorization", bearer);
             }
@@ -740,9 +782,13 @@ fn build_upstream_headers(
 /// 注入客户端必带的 `metadata.user_id`（bundle `E2e`→`UIo`；值为「JSON 的
 /// 字符串」：device_id 是设备指纹、account_uuid 恒空、session_id 是剥掉前缀的
 /// 会话 ID）。providerKind=anthropic 时两条通道都发。已有则不覆盖。
-fn inject_metadata_user_id<'a>(body: &'a [u8], device_mid: &str, session_id: &str) -> Result<std::borrow::Cow<'a, [u8]>, String> {
-    let mut json: serde_json::Value = serde_json::from_slice(body)
-        .map_err(|error| format!("请求体不是合法 JSON：{error}"))?;
+fn inject_metadata_user_id<'a>(
+    body: &'a [u8],
+    device_mid: &str,
+    session_id: &str,
+) -> Result<std::borrow::Cow<'a, [u8]>, String> {
+    let mut json: serde_json::Value =
+        serde_json::from_slice(body).map_err(|error| format!("请求体不是合法 JSON：{error}"))?;
     let Some(object) = json.as_object_mut() else {
         return Ok(std::borrow::Cow::Borrowed(body));
     };
@@ -755,15 +801,16 @@ fn inject_metadata_user_id<'a>(body: &'a [u8], device_mid: &str, session_id: &st
     metadata["user_id"] = serde_json::Value::String(
         serde_json::json!({ "device_id": device_mid, "account_uuid": "", "session_id": session_id }).to_string(),
     );
-    let serialized = serde_json::to_vec(&json).map_err(|error| format!("请求体序列化失败：{error}"))?;
+    let serialized =
+        serde_json::to_vec(&json).map_err(|error| format!("请求体序列化失败：{error}"))?;
     Ok(std::borrow::Cow::Owned(serialized))
 }
 
 /// `max_tokens` 钳制到上游合法区间 [1, 131072]（超限 400 code 1210；客户端
 /// 的 auto-compact 续传可能带更大的值）。幂等：已在区间内则原样返回。
 fn clamp_max_tokens(body: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, String> {
-    let mut json: serde_json::Value = serde_json::from_slice(body)
-        .map_err(|error| format!("请求体不是合法 JSON：{error}"))?;
+    let mut json: serde_json::Value =
+        serde_json::from_slice(body).map_err(|error| format!("请求体不是合法 JSON：{error}"))?;
     let Some(object) = json.as_object_mut() else {
         return Ok(std::borrow::Cow::Borrowed(body));
     };
@@ -777,7 +824,8 @@ fn clamp_max_tokens(body: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, String> {
         "max_tokens".to_string(),
         serde_json::Value::Number(raw.clamp(1, MAX_TOKENS_LIMIT).into()),
     );
-    let serialized = serde_json::to_vec(&json).map_err(|error| format!("请求体序列化失败：{error}"))?;
+    let serialized =
+        serde_json::to_vec(&json).map_err(|error| format!("请求体序列化失败：{error}"))?;
     Ok(std::borrow::Cow::Owned(serialized))
 }
 
@@ -788,21 +836,29 @@ fn clamp_max_tokens(body: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, String> {
 /// 顶层 `system` 不动（官方身份块自带自己的标记）。Anthropic API 对低于缓存
 /// 门槛的请求静默忽略该标记，无条件标记是安全的。幂等。
 fn apply_cache_control(body: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, String> {
-    let mut json: serde_json::Value = serde_json::from_slice(body)
-        .map_err(|error| format!("请求体不是合法 JSON：{error}"))?;
+    let mut json: serde_json::Value =
+        serde_json::from_slice(body).map_err(|error| format!("请求体不是合法 JSON：{error}"))?;
     let Some(object) = json.as_object_mut() else {
         return Ok(std::borrow::Cow::Borrowed(body));
     };
-    let Some(messages) = object.get_mut("messages").and_then(|value| value.as_array_mut()) else {
+    let Some(messages) = object
+        .get_mut("messages")
+        .and_then(|value| value.as_array_mut())
+    else {
         return Ok(std::borrow::Cow::Borrowed(body));
     };
     let mut cleaned = false;
     for message in messages.iter_mut() {
-        let Some(map) = message.as_object_mut() else { continue };
+        let Some(map) = message.as_object_mut() else {
+            continue;
+        };
         if map.get("role").and_then(serde_json::Value::as_str) == Some("system") {
             continue;
         }
-        let Some(blocks) = map.get_mut("content").and_then(|value| value.as_array_mut()) else {
+        let Some(blocks) = map
+            .get_mut("content")
+            .and_then(|value| value.as_array_mut())
+        else {
             continue;
         };
         for block in blocks.iter_mut() {
@@ -815,7 +871,9 @@ fn apply_cache_control(body: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, String
     }
     let mut marked = false;
     for message in messages.iter_mut().rev() {
-        let Some(map) = message.as_object_mut() else { continue };
+        let Some(map) = message.as_object_mut() else {
+            continue;
+        };
         if map.get("role").and_then(serde_json::Value::as_str) == Some("system") {
             continue;
         }
@@ -843,7 +901,8 @@ fn apply_cache_control(body: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, String
     if !cleaned && !marked {
         return Ok(std::borrow::Cow::Borrowed(body));
     }
-    let serialized = serde_json::to_vec(&json).map_err(|error| format!("请求体序列化失败：{error}"))?;
+    let serialized =
+        serde_json::to_vec(&json).map_err(|error| format!("请求体序列化失败：{error}"))?;
     Ok(std::borrow::Cow::Owned(serialized))
 }
 
@@ -911,8 +970,8 @@ fn normalize_user_system(system: Option<&serde_json::Value>) -> Vec<serde_json::
 /// 只在 `zcode-plan` 路径调用；ultra 路径不审查，注入反而改变上游可见的 prompt，
 /// 故不碰。
 fn inject_official_system(body: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, String> {
-    let mut json: serde_json::Value = serde_json::from_slice(body)
-        .map_err(|error| format!("请求体不是合法 JSON：{error}"))?;
+    let mut json: serde_json::Value =
+        serde_json::from_slice(body).map_err(|error| format!("请求体不是合法 JSON：{error}"))?;
     let Some(object) = json.as_object_mut() else {
         return Ok(std::borrow::Cow::Borrowed(body));
     };
@@ -924,7 +983,10 @@ fn inject_official_system(body: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, Str
             }
         }
     }
-    let model = object.get("model").and_then(serde_json::Value::as_str).map(str::to_string);
+    let model = object
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
     let user_system = normalize_user_system(object.get("system"));
     let ephemeral = serde_json::json!({ "type": "ephemeral" });
     let mut blocks = vec![
@@ -942,7 +1004,8 @@ fn inject_official_system(body: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, Str
     }
     blocks.extend(user_system);
     object.insert("system".to_string(), serde_json::Value::Array(blocks));
-    let serialized = serde_json::to_vec(&json).map_err(|error| format!("请求体序列化失败：{error}"))?;
+    let serialized =
+        serde_json::to_vec(&json).map_err(|error| format!("请求体序列化失败：{error}"))?;
     Ok(std::borrow::Cow::Owned(serialized))
 }
 
@@ -952,7 +1015,12 @@ fn inject_official_system(body: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, Str
 /// - zcode-plan：再前置官方 system 身份块（否则 3012）
 ///
 /// 返回 owned 字节：调用方紧接着就要把 body 交给 reqwest，借来的 Cow 反而多一次拷贝。
-fn transform_body(body: &[u8], plan_channel: bool, device_mid: &str, session_id: &str) -> Result<Vec<u8>, String> {
+fn transform_body(
+    body: &[u8],
+    plan_channel: bool,
+    device_mid: &str,
+    session_id: &str,
+) -> Result<Vec<u8>, String> {
     let clamped = clamp_max_tokens(body)?;
     let with_user_id = inject_metadata_user_id(&clamped, device_mid, session_id)?;
     let with_cache = apply_cache_control(&with_user_id)?;
@@ -1038,17 +1106,26 @@ fn build_minimax_headers(
         headers.insert("accept-encoding", value);
     }
     if !headers.contains_key("anthropic-version") {
-        headers.insert("anthropic-version", HeaderValue::from_static(ANTHROPIC_VERSION));
+        headers.insert(
+            "anthropic-version",
+            HeaderValue::from_static(ANTHROPIC_VERSION),
+        );
     }
     // 上游只认 Bearer OAuth token；x-api-key 会 401（实测）
     if let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}")) {
         headers.insert("authorization", value);
     }
-    headers.insert("user-agent", HeaderValue::from_static(MINIMAX_CODE_USER_AGENT));
+    headers.insert(
+        "user-agent",
+        HeaderValue::from_static(MINIMAX_CODE_USER_AGENT),
+    );
     if let Ok(value) = HeaderValue::from_str(session_id) {
         headers.insert("x-mavis-session-id", value);
     }
-    headers.insert("x-mavis-agent-id", HeaderValue::from_static(MINIMAX_CODE_AGENT_ID));
+    headers.insert(
+        "x-mavis-agent-id",
+        HeaderValue::from_static(MINIMAX_CODE_AGENT_ID),
+    );
     if let Ok(value) = HeaderValue::from_str(&timezone_offset.to_string()) {
         headers.insert("x-mavis-timezone-offset", value);
     }
@@ -1245,7 +1322,9 @@ async fn forward(
             .and_then(|value| value.to_str().ok())
             .and_then(|value| {
                 let (scheme, token) = value.split_once(' ')?;
-                scheme.eq_ignore_ascii_case("bearer").then_some(token.trim())
+                scheme
+                    .eq_ignore_ascii_case("bearer")
+                    .then_some(token.trim())
             })
             .filter(|value| !value.is_empty());
         let Some(api_key) = header_key.or(bearer_key) else {
@@ -1279,7 +1358,11 @@ async fn forward(
     // 会话标识（裸 UUID）：Coding Plan 通道同时进 x-session-id 头、签名消息与
     // metadata.user_id；zcode-plan 通道不产生会话头（官方 start-plan 形态）。
     let session_id = request_uuid();
-    let session_ref: &str = if plan_channel { "" } else { session_id.as_str() };
+    let session_ref: &str = if plan_channel {
+        ""
+    } else {
+        session_id.as_str()
+    };
 
     let body = match transform_body(&body, plan_channel, &runtime.device_mid, session_ref) {
         Ok(body) => body,
@@ -1288,7 +1371,11 @@ async fn forward(
     // Bytes 的 clone 是引用计数：401 VERIFY 重试梯里可以零拷贝地重发同一份体
     let transformed = Bytes::from(body);
 
-    let upstream_base = if plan_channel { PLAN_UPSTREAM_BASE } else { CODING_UPSTREAM_BASE };
+    let upstream_base = if plan_channel {
+        PLAN_UPSTREAM_BASE
+    } else {
+        CODING_UPSTREAM_BASE
+    };
     let upstream_url = format!("{upstream_base}/{rest}");
     let started = std::time::Instant::now();
 
@@ -1300,7 +1387,11 @@ async fn forward(
             &headers,
             &auth,
             plan_channel,
-            if plan_channel { None } else { Some(session_id.as_str()) },
+            if plan_channel {
+                None
+            } else {
+                Some(session_id.as_str())
+            },
         );
         if let Some(api_key) = api_key {
             // Coding Plan 主通道：V4 客户端签名（150% 配额活动的客户端判定凭据）
@@ -1313,9 +1404,10 @@ async fn forward(
             .await
             {
                 for (name, value) in extra {
-                    if let (Ok(name), Ok(value)) =
-                        (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(&value))
-                    {
+                    if let (Ok(name), Ok(value)) = (
+                        HeaderName::from_bytes(name.as_bytes()),
+                        HeaderValue::from_str(&value),
+                    ) {
                         upstream_headers.insert(name, value);
                     }
                 }
@@ -1338,7 +1430,9 @@ async fn forward(
                     .into_response();
             }
         };
-        let Some(api_key) = api_key else { break response };
+        let Some(api_key) = api_key else {
+            break response;
+        };
         if verify_rejections >= 2 || response.status() != StatusCode::UNAUTHORIZED {
             break response;
         }
@@ -1352,7 +1446,9 @@ async fn forward(
             log::warn!("zcode-proxy {provider_id}: 401 VERIFY 签名被拒，重握手后重试");
             crate::zcode_signing::invalidate(CODING_UPSTREAM_ORIGIN, api_key);
         } else {
-            log::warn!("zcode-proxy {provider_id}: 401 VERIFY 连续两次，本凭据旁路签名（未签名直发）");
+            log::warn!(
+                "zcode-proxy {provider_id}: 401 VERIFY 连续两次，本凭据旁路签名（未签名直发）"
+            );
             crate::zcode_signing::set_bypass(CODING_UPSTREAM_ORIGIN, api_key);
         }
     };
@@ -1408,7 +1504,10 @@ pub async fn zcode_proxy_info(state: tauri::State<'_, ProxyState>) -> Result<Pro
     if runtime.port == 0 {
         return Err("转发器未启动".into());
     }
-    Ok(ProxyInfo { port: runtime.port, token: runtime.token })
+    Ok(ProxyInfo {
+        port: runtime.port,
+        token: runtime.token,
+    })
 }
 
 /* ---------- 测试 ---------- */
@@ -1443,9 +1542,17 @@ mod tests {
             ("x-device-mid", "spoofed-mid"),
         ]);
         let session = "11111111-2222-4333-8444-555555555555";
-        let built = build_upstream_headers(&inbound, &UpstreamAuth::ApiKey("id.secret"), false, Some(session));
+        let built = build_upstream_headers(
+            &inbound,
+            &UpstreamAuth::ApiKey("id.secret"),
+            false,
+            Some(session),
+        );
         // 双鉴权头同值（bundle ebo）
-        assert_eq!(built.get("x-api-key").and_then(|v| v.to_str().ok()), Some("id.secret"));
+        assert_eq!(
+            built.get("x-api-key").and_then(|v| v.to_str().ok()),
+            Some("id.secret")
+        );
         assert_eq!(
             built.get("authorization").and_then(|v| v.to_str().ok()),
             Some("Bearer id.secret")
@@ -1464,7 +1571,10 @@ mod tests {
             );
         }
         // LLM 平面不带 X-Device-Mid（那是控制平面的头；设备指纹在 metadata JSON 里）
-        assert!(built.get("x-device-mid").is_none(), "LLM 请求不得携带 x-device-mid");
+        assert!(
+            built.get("x-device-mid").is_none(),
+            "LLM 请求不得携带 x-device-mid"
+        );
         // attribution：全部是裸 UUID（官方剥掉 sess_/query_ 前缀后再发）
         for name in ["x-request-id", "x-zcode-trace-id", "x-query-id"] {
             let value = built.get(name).and_then(|v| v.to_str().ok()).expect(name);
@@ -1476,7 +1586,9 @@ mod tests {
             "x-session-id 必须与签名 / metadata 共用同一会话值"
         );
         assert_eq!(
-            built.get("x-zcode-session-type").and_then(|v| v.to_str().ok()),
+            built
+                .get("x-zcode-session-type")
+                .and_then(|v| v.to_str().ok()),
             Some("main")
         );
         // 令牌头不外泄；透传头保留；入站的旧鉴权被改写而不是叠加
@@ -1494,14 +1606,25 @@ mod tests {
         assert!(built.get("x-client-sig").is_none());
 
         // 无入站 beta 时注入官方恒带值（真实流量实证）
-        let bare = header_map(&[("content-type", "application/json"), ("x-api-key", "id.secret")]);
-        let built = build_upstream_headers(&bare, &UpstreamAuth::ApiKey("id.secret"), false, Some(session));
+        let bare = header_map(&[
+            ("content-type", "application/json"),
+            ("x-api-key", "id.secret"),
+        ]);
+        let built = build_upstream_headers(
+            &bare,
+            &UpstreamAuth::ApiKey("id.secret"),
+            false,
+            Some(session),
+        );
         assert_eq!(
             built.get("anthropic-beta").and_then(|v| v.to_str().ok()),
             Some(PARITY_ANTHROPIC_BETA)
         );
         // query 头是 v7 形态（版本位 7）
-        let query = built.get("x-query-id").and_then(|v| v.to_str().ok()).expect("x-query-id");
+        let query = built
+            .get("x-query-id")
+            .and_then(|v| v.to_str().ok())
+            .expect("x-query-id");
         assert_eq!(query.len(), 36);
         assert!(query.starts_with(|c: char| c.is_ascii_hexdigit()));
         assert_eq!(&query[14..15], "7", "x-query-id 应为 UUIDv7（官方形态）");
@@ -1526,9 +1649,18 @@ mod tests {
             built.get("authorization").and_then(|v| v.to_str().ok()),
             Some("Bearer jwt-abc.def.ghi")
         );
-        assert!(built.get("x-api-key").is_none(), "zcode-plan 通道不得携带 x-api-key");
-        assert!(built.get("x-query-id").is_none(), "start-plan 不发 x-query-id");
-        assert!(built.get("x-session-id").is_none(), "start-plan 不发 x-session-id");
+        assert!(
+            built.get("x-api-key").is_none(),
+            "zcode-plan 通道不得携带 x-api-key"
+        );
+        assert!(
+            built.get("x-query-id").is_none(),
+            "start-plan 不发 x-query-id"
+        );
+        assert!(
+            built.get("x-session-id").is_none(),
+            "start-plan 不发 x-session-id"
+        );
         for name in ["x-request-id", "x-zcode-trace-id", "x-zcode-session-type"] {
             assert!(built.get(name).is_some(), "start-plan 必须带 {name}");
         }
@@ -1591,7 +1723,8 @@ mod tests {
         assert_eq!(parsed["session_id"], "session-uuid");
 
         // 已有 user_id 不覆盖；metadata 非对象不动
-        let kept = inject_metadata_user_id(br#"{"metadata":{"user_id":"keep"}}"#, "d", "s").unwrap();
+        let kept =
+            inject_metadata_user_id(br#"{"metadata":{"user_id":"keep"}}"#, "d", "s").unwrap();
         let json: serde_json::Value = serde_json::from_slice(&kept).unwrap();
         assert_eq!(json["metadata"]["user_id"], "keep");
         let untouched = inject_metadata_user_id(br#"{"metadata":5}"#, "d", "s").unwrap();
@@ -1616,7 +1749,10 @@ mod tests {
             br#"{"model":"m","max_tokens":"big"}"#.as_slice(),
         ] {
             let kept = clamp_max_tokens(body).unwrap();
-            assert!(matches!(kept, std::borrow::Cow::Borrowed(_)), "不应改动 {body:?}");
+            assert!(
+                matches!(kept, std::borrow::Cow::Borrowed(_)),
+                "不应改动 {body:?}"
+            );
         }
     }
 
@@ -1643,7 +1779,10 @@ mod tests {
         assert_eq!(json2, json);
 
         // 空消息 / 无 messages：原样
-        for body in [br#"{"model":"m"}"#.as_slice(), br#"{"model":"m","messages":[]}"#.as_slice()] {
+        for body in [
+            br#"{"model":"m"}"#.as_slice(),
+            br#"{"model":"m","messages":[]}"#.as_slice(),
+        ] {
             let kept = apply_cache_control(body).unwrap();
             assert!(matches!(kept, std::borrow::Cow::Borrowed(_)));
         }
@@ -1670,8 +1809,14 @@ mod tests {
             split_provider_path("/openRouter/anthropic/v1/messages"),
             Some(("openRouter", Channel::Anthropic, "v1/messages"))
         );
-        assert_eq!(split_provider_path("/plan/anthropic"), Some(("plan", Channel::Anthropic, "")));
-        assert_eq!(split_provider_path("/plan/zcode-plan"), Some(("plan", Channel::Plan, "")));
+        assert_eq!(
+            split_provider_path("/plan/anthropic"),
+            Some(("plan", Channel::Anthropic, ""))
+        );
+        assert_eq!(
+            split_provider_path("/plan/zcode-plan"),
+            Some(("plan", Channel::Plan, ""))
+        );
         // 未知通道 / 缺 provider 段一律拒绝
         assert_eq!(split_provider_path("/other/v1/messages"), None);
         assert_eq!(split_provider_path("/anthropic/v1/messages"), None);
@@ -1697,14 +1842,19 @@ mod tests {
             Some("Bearer mmoat_test"),
             "鉴权必须换成客户端 OAuth token"
         );
-        assert!(built.get("x-api-key").is_none(), "MiniMax Code 通道不得带 x-api-key");
+        assert!(
+            built.get("x-api-key").is_none(),
+            "MiniMax Code 通道不得带 x-api-key"
+        );
         assert!(built.get(TOKEN_HEADER).is_none(), "转发器令牌不得外泄");
         assert_eq!(
             built.get("user-agent").and_then(|v| v.to_str().ok()),
             Some(MINIMAX_CODE_USER_AGENT)
         );
         assert_eq!(
-            built.get("x-mavis-session-id").and_then(|v| v.to_str().ok()),
+            built
+                .get("x-mavis-session-id")
+                .and_then(|v| v.to_str().ok()),
             Some("session-uuid"),
             "入站伪造的会话头必须被覆盖"
         );
@@ -1713,7 +1863,9 @@ mod tests {
             Some(MINIMAX_CODE_AGENT_ID)
         );
         assert_eq!(
-            built.get("x-mavis-timezone-offset").and_then(|v| v.to_str().ok()),
+            built
+                .get("x-mavis-timezone-offset")
+                .and_then(|v| v.to_str().ok()),
             Some("28800")
         );
         assert_eq!(
@@ -1734,7 +1886,10 @@ mod tests {
             rewrite_proxy_port("http://127.0.0.1:48770/minimax/minimax-code", 48771).as_deref(),
             Some("http://127.0.0.1:48771/minimax/minimax-code")
         );
-        assert_eq!(rewrite_proxy_port("http://127.0.0.1:48770/minimax/unknown", 48771), None);
+        assert_eq!(
+            rewrite_proxy_port("http://127.0.0.1:48770/minimax/unknown", 48771),
+            None
+        );
     }
 
     /// system 注入是拆 3012 门的唯一手段，必须幂等且不吞客户端原有 system。
@@ -1754,10 +1909,9 @@ mod tests {
         }
 
         // 客户端原有 system（字符串形态）保留在官方块之后
-        let with_user = inject_official_system(
-            br#"{"model":"GLM-5.3","system":"You are omp.","messages":[]}"#,
-        )
-        .unwrap();
+        let with_user =
+            inject_official_system(br#"{"model":"GLM-5.3","system":"You are omp.","messages":[]}"#)
+                .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&with_user).unwrap();
         let system = json["system"].as_array().unwrap();
         assert_eq!(system.len(), 5);
@@ -1787,8 +1941,14 @@ mod tests {
 
         let coding = transform_body(body, false, "device-mid", "session-uuid").unwrap();
         let json: serde_json::Value = serde_json::from_slice(&coding).unwrap();
-        assert!(json.get("system").is_none(), "Coding Plan 主通道不得注入 system");
-        assert!(json["metadata"]["user_id"].is_string(), "user_id 两条通道都要补");
+        assert!(
+            json.get("system").is_none(),
+            "Coding Plan 主通道不得注入 system"
+        );
+        assert!(
+            json["metadata"]["user_id"].is_string(),
+            "user_id 两条通道都要补"
+        );
         assert_eq!(json["max_tokens"], 131_072, "超限 max_tokens 必须钳制");
 
         let plan = transform_body(body, true, "device-mid", "").unwrap();
@@ -1821,12 +1981,14 @@ mod tests {
     #[test]
     fn proxy_port_rewrite_matches_only_proxied_urls() {
         assert_eq!(
-            rewrite_proxy_port("http://127.0.0.1:48770/zhipu-coding-plan/anthropic", 48771).as_deref(),
+            rewrite_proxy_port("http://127.0.0.1:48770/zhipu-coding-plan/anthropic", 48771)
+                .as_deref(),
             Some("http://127.0.0.1:48771/zhipu-coding-plan/anthropic")
         );
         // 套餐通道同样跟随端口漂移（通道段必须保留，否则退回 ultra）
         assert_eq!(
-            rewrite_proxy_port("http://127.0.0.1:48770/zhipu-coding-plan/zcode-plan", 48771).as_deref(),
+            rewrite_proxy_port("http://127.0.0.1:48770/zhipu-coding-plan/zcode-plan", 48771)
+                .as_deref(),
             Some("http://127.0.0.1:48771/zhipu-coding-plan/zcode-plan")
         );
         assert_eq!(
@@ -1838,7 +2000,10 @@ mod tests {
             rewrite_proxy_port("https://zcode.z.ai/api/v1/ultra/anthropic", 48771),
             None
         );
-        assert_eq!(rewrite_proxy_port("http://127.0.0.1:48770/other", 48771), None);
+        assert_eq!(
+            rewrite_proxy_port("http://127.0.0.1:48770/other", 48771),
+            None
+        );
         assert_eq!(
             rewrite_proxy_port("http://10.1.2.3:48770/plan/anthropic", 48771),
             None
@@ -1891,16 +2056,26 @@ no-token:
             Some("http://127.0.0.1:25496/zhipu-coding-plan/anthropic")
         );
         assert_eq!(
-            plan.get("headers").and_then(|v| v.get("x-zcode-proxy-token")).and_then(|v| v.as_str()),
+            plan.get("headers")
+                .and_then(|v| v.get("x-zcode-proxy-token"))
+                .and_then(|v| v.as_str()),
             Some("live-token")
         );
         // 远端直连与没有令牌头的本地服务不属于本转发器：一个字都不碰
         assert_eq!(
-            providers.get("remote").unwrap().get("baseUrl").and_then(|v| v.as_str()),
+            providers
+                .get("remote")
+                .unwrap()
+                .get("baseUrl")
+                .and_then(|v| v.as_str()),
             Some("https://zcode.z.ai/api/v1/ultra/anthropic")
         );
         assert_eq!(
-            providers.get("no-token").unwrap().get("baseUrl").and_then(|v| v.as_str()),
+            providers
+                .get("no-token")
+                .unwrap()
+                .get("baseUrl")
+                .and_then(|v| v.as_str()),
             Some("http://127.0.0.1:48770/local/anthropic")
         );
 
@@ -1913,7 +2088,12 @@ no-token:
         let changed = sync_providers(&mut siblings, 25496, "live-token", |port| port == 48770);
         assert_eq!(changed, 0, "端口上另有实例在服务时不得抢占");
         assert_eq!(
-            siblings.get("zhipu-coding-plan").unwrap().get("headers").and_then(|v| v.get("x-zcode-proxy-token")).and_then(|v| v.as_str()),
+            siblings
+                .get("zhipu-coding-plan")
+                .unwrap()
+                .get("headers")
+                .and_then(|v| v.get("x-zcode-proxy-token"))
+                .and_then(|v| v.as_str()),
             Some("old-token")
         );
 
@@ -1934,7 +2114,12 @@ zhipu-coding-plan:
         let changed = sync_providers(&mut stale_token, 25496, "live-token", |_| false);
         assert_eq!(changed, 1, "只有令牌过期的那一条才该改");
         assert_eq!(
-            stale_token.get("zhipu-coding-plan").unwrap().get("headers").and_then(|v| v.get("x-zcode-proxy-token")).and_then(|v| v.as_str()),
+            stale_token
+                .get("zhipu-coding-plan")
+                .unwrap()
+                .get("headers")
+                .and_then(|v| v.get("x-zcode-proxy-token"))
+                .and_then(|v| v.as_str()),
             Some("live-token")
         );
     }
@@ -2018,7 +2203,10 @@ zhipu-coding-plan:
             text.contains("baseUrl: http://127.0.0.1:25496/zhipu-coding-plan/anthropic"),
             "死端口应被改写到本次端口：{text}"
         );
-        assert!(text.contains("x-zcode-proxy-token: live-token"), "令牌应一并同步：{text}");
+        assert!(
+            text.contains("x-zcode-proxy-token: live-token"),
+            "令牌应一并同步：{text}"
+        );
         assert!(
             text.contains("baseUrl: https://zcode.z.ai/api/v1/ultra/anthropic"),
             "远端直连不许动：{text}"
@@ -2034,10 +2222,7 @@ zhipu-coding-plan:
         listener
             .set_nonblocking(true)
             .expect("listener 应支持非阻塞模式");
-        assert!(
-            listener.local_addr().is_ok(),
-            "listener 应绑定到有效地址"
-        );
+        assert!(listener.local_addr().is_ok(), "listener 应绑定到有效地址");
     }
 
     /// 真实端到端：起服务 → 真请求 → 断言有响应。
@@ -2068,7 +2253,12 @@ zhipu-coding-plan:
             // 测试客户端一律 no_proxy：reqwest 0.12 起默认探测 Windows 系统代理
             // （WinINET），本机开系统代理时 127.0.0.1 会被发给代理外拨，直接
             // dns error（回归：ocr 第三轮审计期间复现的环境性失败）。
-            let local_client = || reqwest::Client::builder().no_proxy().build().expect("构建测试客户端失败");
+            let local_client = || {
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .build()
+                    .expect("构建测试客户端失败")
+            };
 
             // /health：不需要令牌，必须立刻有响应
             let health = local_client()
@@ -2081,7 +2271,9 @@ zhipu-coding-plan:
 
             // models 探针：GET 空目录桩
             let probe = local_client()
-                .get(format!("http://127.0.0.1:{port}/zhipu-coding-plan/anthropic/models"))
+                .get(format!(
+                    "http://127.0.0.1:{port}/zhipu-coding-plan/anthropic/models"
+                ))
                 .timeout(std::time::Duration::from_secs(5))
                 .send()
                 .await
@@ -2091,7 +2283,9 @@ zhipu-coding-plan:
 
             // 无令牌的 POST 必须被 403 挡住（不烧套餐）
             let blocked = local_client()
-                .post(format!("http://127.0.0.1:{port}/zhipu-coding-plan/anthropic/v1/messages"))
+                .post(format!(
+                    "http://127.0.0.1:{port}/zhipu-coding-plan/anthropic/v1/messages"
+                ))
                 .timeout(std::time::Duration::from_secs(5))
                 .body("{}")
                 .send()
@@ -2102,15 +2296,23 @@ zhipu-coding-plan:
             // MiniMax Code 通道的路由必须存在：无令牌 → 403（而不是 404），
             // models 探针 → 200。两者都不外拨上游（无令牌在校验处就返回）。
             let minimax_blocked = local_client()
-                .post(format!("http://127.0.0.1:{port}/minimax/minimax-code/v1/messages"))
+                .post(format!(
+                    "http://127.0.0.1:{port}/minimax/minimax-code/v1/messages"
+                ))
                 .timeout(std::time::Duration::from_secs(5))
                 .body("{}")
                 .send()
                 .await
                 .expect("MiniMax Code 路由应有响应");
-            assert_eq!(minimax_blocked.status(), 403, "minimax-code 通道应已路由（非 404）");
+            assert_eq!(
+                minimax_blocked.status(),
+                403,
+                "minimax-code 通道应已路由（非 404）"
+            );
             let minimax_probe = local_client()
-                .get(format!("http://127.0.0.1:{port}/minimax/minimax-code/models"))
+                .get(format!(
+                    "http://127.0.0.1:{port}/minimax/minimax-code/models"
+                ))
                 .timeout(std::time::Duration::from_secs(5))
                 .send()
                 .await
@@ -2120,7 +2322,9 @@ zhipu-coding-plan:
             // 未登录（测试进程从不装凭据路径）→ 401 且给出可操作的重新登录提示，
             // 不是上游原文。这条是用户实际会撞到的失败形态，必须能看懂。
             let not_signed_in = local_client()
-                .post(format!("http://127.0.0.1:{port}/minimax/minimax-code/v1/messages"))
+                .post(format!(
+                    "http://127.0.0.1:{port}/minimax/minimax-code/v1/messages"
+                ))
                 .timeout(std::time::Duration::from_secs(5))
                 .header(TOKEN_HEADER, "test-token")
                 .body("{}")
@@ -2129,14 +2333,20 @@ zhipu-coding-plan:
                 .expect("未登录的 MiniMax Code 请求应有响应");
             assert_eq!(not_signed_in.status(), 401, "未登录应回 401 而非外拨上游");
             assert!(
-                not_signed_in.text().await.unwrap_or_default().contains("MiniMax"),
+                not_signed_in
+                    .text()
+                    .await
+                    .unwrap_or_default()
+                    .contains("MiniMax"),
                 "401 正文应说明去登录 MiniMax Code"
             );
 
             // plan 通道：本机没有 ZCode 登录态（runtime.app = None）→ 401 引导，
             // 不外拨上游。令牌合法但不带 x-api-key 也应走到这里（plan 鉴权走 JWT）。
             let no_jwt = local_client()
-                .post(format!("http://127.0.0.1:{port}/zhipu-coding-plan/zcode-plan/v1/messages"))
+                .post(format!(
+                    "http://127.0.0.1:{port}/zhipu-coding-plan/zcode-plan/v1/messages"
+                ))
                 .timeout(std::time::Duration::from_secs(5))
                 .header(TOKEN_HEADER, "test-token")
                 .body("{}")
@@ -2152,7 +2362,9 @@ zhipu-coding-plan:
             let big = "x".repeat(3 * 1024 * 1024);
             let big_body = format!(r#"{{"pad":"{big}"}}"#);
             let oversized = local_client()
-                .post(format!("http://127.0.0.1:{port}/zhipu-coding-plan/anthropic/v1/messages"))
+                .post(format!(
+                    "http://127.0.0.1:{port}/zhipu-coding-plan/anthropic/v1/messages"
+                ))
                 .timeout(std::time::Duration::from_secs(15))
                 .header("content-type", "application/json")
                 .body(big_body)

@@ -9,6 +9,7 @@
  *   资源加载错误和 CSP 违规（main.ts 创建 app 前调用）。
  */
 import { canInvokeCommands, getTauriWindowLabel, invokeCommand, isTauriRuntime } from '@/api/omp/bridge'
+import { reportTelemetryError } from '@/services/omp/telemetry-errors'
 
 type LogLevel = 'debug' | 'info' | 'warn' | 'error'
 
@@ -403,6 +404,7 @@ export function resetLogAggregatesForTest(): void {
 }
 
 function emit(level: LogLevel, scope: string, message: string, extra?: unknown): void {
+  if (level === 'error') reportTelemetryError(scope, extra)
   if ((level === 'warn' || level === 'error') && suppressAggregate(level, scope, message)) return
   const enriched = level === 'warn' || level === 'error' ? withViewContext(extra) : extra
   output(level, scope, message, enriched)
@@ -476,6 +478,9 @@ export function installLogger(): void {
   }
 
   window.addEventListener('error', (event) => {
+    // ResizeObserver 的循环告警是浏览器良性提示：布局稳定后会自行收敛，不是应用故障。
+    // 落盘或上报只会淹没真错误（2026-12 取证：一周 6.5 万条，占 ERROR 总量 95%）
+    if (typeof event.message === 'string' && event.message.startsWith('ResizeObserver loop')) return
     const resource = resourceName(event.target)
     if (resource) {
       emit('error', 'resource', `资源加载失败：${resource}`)
@@ -488,7 +493,11 @@ export function installLogger(): void {
     })
   })
   window.addEventListener('unhandledrejection', (event) => {
-    emit('error', 'promise', `未处理的 Promise 拒绝：${argToString(event.reason)}`)
+    const reason = event.reason
+    // 带上堆栈：只有一行文案时无法定位是谁漏了 catch（现存「会话已关闭」即如此）
+    emit('error', 'promise', `未处理的 Promise 拒绝：${argToString(reason)}`, {
+      ...(reason instanceof Error && reason.stack ? { stack: reason.stack } : {}),
+    })
   })
   window.addEventListener('securitypolicyviolation', (event) => {
     emit('error', 'csp', '内容安全策略违规', {

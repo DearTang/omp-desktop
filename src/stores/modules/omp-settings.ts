@@ -366,6 +366,11 @@ export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
      */
     autoRetryEnabled: false,
     /**
+     * 空回合自动催促（默认开启）：回合以「正常完成」收尾、却只有思考没有正文和
+     * 工具调用时，自动发一条「继续」。上限 1 次，避免长上下文下模型持续退化时反复烧钱。
+     */
+    emptyTurnResumeEnabled: true,
+    /**
      * 所有重试都失败后自动降级模型（默认关闭）。
      *
      * 降级候选来源由 `modelFallbackMode` 决定：常用模型偏好，或用户自定义链。

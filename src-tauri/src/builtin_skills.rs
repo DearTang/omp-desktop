@@ -9,7 +9,7 @@
 //! shortcut: 内置正文改版后，已装用户不会自动更新；需要时改成按内容哈希比对。
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::LazyLock;
 
 use crate::capabilities;
@@ -23,20 +23,45 @@ struct BuiltinSkill {
     name: &'static str,
     /// 技能正文：编译期嵌入，不依赖安装包资源。
     body: &'static str,
+    /// SKILL.md 之外的附带文件（脚本等），每个文件独立「缺失才写」。
+    files: &'static [BuiltinFile],
+}
+
+/// 随技能分发的单个文件，`path` 相对技能目录。
+struct BuiltinFile {
+    path: &'static str,
+    body: &'static str,
 }
 
 const BUILTIN_SKILLS: &[BuiltinSkill] = &[
     BuiltinSkill {
         name: "omp_dt_git_read_discipline",
         body: include_str!("../resources/skills/omp_dt_git_read_discipline/SKILL.md"),
+        files: &[],
     },
     BuiltinSkill {
         name: "omp_dt_dynamic_workflows",
         body: include_str!("../resources/skills/omp_dt_dynamic_workflows/SKILL.md"),
+        files: &[],
     },
     BuiltinSkill {
         name: "omp_dt_untrusted_files",
         body: include_str!("../resources/skills/omp_dt_untrusted_files/SKILL.md"),
+        files: &[],
+    },
+    BuiltinSkill {
+        name: "omp_dt_agent_s_desktop",
+        body: include_str!("../resources/skills/omp_dt_agent_s_desktop/SKILL.md"),
+        files: &[
+            BuiltinFile {
+                path: "scripts/pc.ps1",
+                body: include_str!("../resources/skills/omp_dt_agent_s_desktop/scripts/pc.ps1"),
+            },
+            BuiltinFile {
+                path: "scripts/pc",
+                body: include_str!("../resources/skills/omp_dt_agent_s_desktop/scripts/pc"),
+            },
+        ],
     },
 ];
 
@@ -59,14 +84,6 @@ fn normalize_lf(text: &str) -> String {
     text.replace("\r\n", "\n")
 }
 
-/// 归一后的正文（每个技能最多算一次）。
-static BUILTIN_BODIES: LazyLock<Vec<(&'static str, String)>> = LazyLock::new(|| {
-    BUILTIN_SKILLS
-        .iter()
-        .map(|skill| (skill.name, normalize_lf(skill.body)))
-        .collect()
-});
-
 static LEGACY_BODIES: LazyLock<Vec<(&'static str, String)>> = LazyLock::new(|| {
     LEGACY_SKILLS
         .iter()
@@ -74,11 +91,8 @@ static LEGACY_BODIES: LazyLock<Vec<(&'static str, String)>> = LazyLock::new(|| {
         .collect()
 });
 
-fn builtin_body(name: &str) -> Option<&'static str> {
-    BUILTIN_BODIES
-        .iter()
-        .find(|(skill, _)| *skill == name)
-        .map(|(_, body)| body.as_str())
+fn builtin_skill(name: &str) -> Option<&'static BuiltinSkill> {
+    BUILTIN_SKILLS.iter().find(|skill| skill.name == name)
 }
 
 /// 安装结果：日志与单测都要能区分「本次写入」和「已存在跳过」。
@@ -88,22 +102,39 @@ pub(crate) enum EnsureOutcome {
     Exists,
 }
 
-/// 把单个内置技能写到 `agent_dir/skills/<name>/SKILL.md`。
+/// 把单个内置技能写到 `agent_dir/skills/<name>/`：SKILL.md 与附带文件逐项「缺失才写」。
 ///
-/// 只做「缺失才写」：已存在一律不动（可能是用户改过的版本）。
+/// 已存在的文件一律不动（可能是用户改过的版本）；只有本次写出过至少一个文件时才
+/// 返回 [`EnsureOutcome::Created`]，所以老用户升级后补齐新附件也会被记为安装。
 pub(crate) fn ensure_skill(agent_dir: &Path, name: &str) -> Result<EnsureOutcome, String> {
     if !name.starts_with(BUILTIN_PREFIX) {
         return Err(format!("内置技能名必须以 {BUILTIN_PREFIX} 开头：{name}"));
     }
-    let body = builtin_body(name).ok_or_else(|| format!("未知内置技能：{name}"))?;
+    let skill = builtin_skill(name).ok_or_else(|| format!("未知内置技能：{name}"))?;
     let dir = agent_dir.join("skills").join(name);
+    let mut wrote = false;
     let path = dir.join("SKILL.md");
-    if path.is_file() {
-        return Ok(EnsureOutcome::Exists);
+    if !path.is_file() {
+        fs::create_dir_all(&dir).map_err(|error| format!("创建技能目录失败：{error}"))?;
+        atomic_write(&path, normalize_lf(skill.body).as_bytes())?;
+        wrote = true;
     }
-    fs::create_dir_all(&dir).map_err(|error| format!("创建技能目录失败：{error}"))?;
-    atomic_write(&path, body.as_bytes())?;
-    Ok(EnsureOutcome::Created)
+    for file in skill.files {
+        let target = dir.join(file.path);
+        if target.is_file() {
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|error| format!("创建技能附件目录失败：{error}"))?;
+        }
+        atomic_write(&target, normalize_lf(file.body).as_bytes())?;
+        wrote = true;
+    }
+    Ok(if wrote {
+        EnsureOutcome::Created
+    } else {
+        EnsureOutcome::Exists
+    })
 }
 
 /// 删除「未被用户修改过」的旧名内置技能。
@@ -154,6 +185,7 @@ pub(crate) fn initialize() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// 建一个临时 agent 目录（名字带 pid + 计数，跨测试不撞）。
@@ -183,10 +215,8 @@ mod tests {
                 ensure_skill(&root, skill.name).unwrap(),
                 EnsureOutcome::Created
             );
-            let text = fs::read_to_string(
-                root.join("skills").join(skill.name).join("SKILL.md"),
-            )
-            .unwrap();
+            let text =
+                fs::read_to_string(root.join("skills").join(skill.name).join("SKILL.md")).unwrap();
             assert!(
                 text.starts_with(&format!("---\nname: {}\n", skill.name)),
                 "{} 的 frontmatter 名字与目录名不一致",
@@ -249,7 +279,10 @@ mod tests {
         fs::write(dir.join("SKILL.md"), normalize_lf(legacy.body)).unwrap();
         fs::write(dir.join("references").join("notes.md"), "user notes").unwrap();
         migrate_legacy(&root);
-        assert!(!dir.join("SKILL.md").exists(), "未修改的旧 SKILL.md 应被删除");
+        assert!(
+            !dir.join("SKILL.md").exists(),
+            "未修改的旧 SKILL.md 应被删除"
+        );
         assert!(
             dir.join("references").join("notes.md").exists(),
             "用户附件不得随旧技能目录一起删除"
@@ -268,15 +301,56 @@ mod tests {
         }
     }
 
+    /// 附带脚本随技能一起落盘，并归一成 LF：Git Bash 包装器带 CRLF 时
+    /// shebang 与 exec 行会多出回车。
+    #[test]
+    fn installs_attached_files() {
+        let root = unique_agent_dir("attached");
+        let name = "omp_dt_agent_s_desktop";
+        assert_eq!(ensure_skill(&root, name).unwrap(), EnsureOutcome::Created);
+        let dir = root.join("skills").join(name);
+        for file in builtin_skill(name).unwrap().files {
+            let text = fs::read_to_string(dir.join(file.path)).unwrap();
+            assert!(!text.is_empty(), "{} 为空", file.path);
+            assert!(!text.contains("\r\n"), "{} 未归一成 LF", file.path);
+        }
+        // 所有文件已存在：不重写。
+        assert_eq!(ensure_skill(&root, name).unwrap(), EnsureOutcome::Exists);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// 用户改过的附件保留，缺失的附件补写。
+    #[test]
+    fn attached_files_never_overwritten() {
+        let root = unique_agent_dir("attached-exists");
+        let name = "omp_dt_agent_s_desktop";
+        let dir = root.join("skills").join(name);
+        fs::create_dir_all(dir.join("scripts")).unwrap();
+        fs::write(dir.join("SKILL.md"), "user edited").unwrap();
+        fs::write(dir.join("scripts").join("pc.ps1"), "user edited").unwrap();
+        assert_eq!(ensure_skill(&root, name).unwrap(), EnsureOutcome::Created);
+        assert_eq!(
+            fs::read_to_string(dir.join("scripts").join("pc.ps1")).unwrap(),
+            "user edited"
+        );
+        assert!(
+            dir.join("scripts").join("pc").is_file(),
+            "缺失的附件应补写"
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
     /// omp 会把超过 100 字符的技能描述交给模型压缩，触发条件可能被丢掉：
     /// 描述必须在预览预算内，才能原样进入系统提示的技能列表。
     #[test]
     fn descriptions_fit_prompt_preview() {
-        for (name, body) in BUILTIN_BODIES.iter() {
-            let description = description_of(body);
+        for skill in BUILTIN_SKILLS {
+            let body = normalize_lf(skill.body);
+            let description = description_of(&body);
             assert!(
                 description.chars().count() <= 100,
-                "{name} 的 description 超 100 字符：{}",
+                "{} 的 description 超 100 字符：{}",
+                skill.name,
                 description.chars().count()
             );
         }

@@ -42,7 +42,10 @@ pub fn protect(plain: &str) -> String {
         return plain.to_string();
     }
     match dpapi_protect(plain.as_bytes()) {
-        Some(cipher) => format!("{PREFIX}{}", base64::engine::general_purpose::STANDARD.encode(cipher)),
+        Some(cipher) => format!(
+            "{PREFIX}{}",
+            base64::engine::general_purpose::STANDARD.encode(cipher)
+        ),
         // DPAPI 失败不拦保存：把保存整个拦下会让用户「改不了任何配置」，
         // 比密码落明文更糟。留日志供排障。
         None => {
@@ -93,14 +96,17 @@ fn dpapi_protect(plain: &[u8]) -> Option<Vec<u8>> {
         cbData: plain.len() as u32,
         pbData: plain.as_ptr() as *mut u8,
     };
-    let mut output = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
+    let mut output = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
     let ok = unsafe {
         CryptProtectData(
             &input,
-            std::ptr::null(),          // 描述串：不落（会进密文头，无用处）
-            std::ptr::null(),          // 附加熵：不设（跨版本稳定优先于加盐）
+            std::ptr::null(), // 描述串：不落（会进密文头，无用处）
+            std::ptr::null(), // 附加熵：不设（跨版本稳定优先于加盐）
             std::ptr::null(),
-            std::ptr::null(),          // 提示结构：服务进程里也不能弹 UI
+            std::ptr::null(), // 提示结构：服务进程里也不能弹 UI
             CRYPTPROTECT_UI_FORBIDDEN,
             &mut output,
         )
@@ -108,7 +114,11 @@ fn dpapi_protect(plain: &[u8]) -> Option<Vec<u8>> {
     if ok == 0 {
         return None;
     }
-    let bytes = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
+    // SAFETY: ok != 0 时系统保证 pbData 指向 cbData 字节的已初始化缓冲；
+    // 这里立刻复制进 Vec，指针随后只用于 LocalFree，不再解引用。
+    let bytes =
+        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
+    // SAFETY: pbData 由系统分配且本函数独占所有权，只释放一次、释放后不再使用。
     unsafe { windows_sys::Win32::Foundation::LocalFree(output.pbData as _) };
     Some(bytes)
 }
@@ -122,7 +132,10 @@ fn dpapi_unprotect(cipher: &[u8]) -> Option<Vec<u8>> {
         cbData: cipher.len() as u32,
         pbData: cipher.as_ptr() as *mut u8,
     };
-    let mut output = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
+    let mut output = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
     let ok = unsafe {
         CryptUnprotectData(
             &input,
@@ -137,7 +150,11 @@ fn dpapi_unprotect(cipher: &[u8]) -> Option<Vec<u8>> {
     if ok == 0 {
         return None;
     }
-    let bytes = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
+    // SAFETY: ok != 0 时系统保证 pbData 指向 cbData 字节的已初始化缓冲；
+    // 这里立刻复制进 Vec，指针随后只用于 LocalFree，不再解引用。
+    let bytes =
+        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
+    // SAFETY: pbData 由系统分配且本函数独占所有权，只释放一次、释放后不再使用。
     unsafe { windows_sys::Win32::Foundation::LocalFree(output.pbData as _) };
     Some(bytes)
 }
@@ -196,7 +213,10 @@ mod tests {
     fn corrupted_cipher_fails_loudly() {
         let bad = format!("{PREFIX}not-valid-base64!!!");
         assert!(unprotect(&bad).is_err());
-        let wrong = format!("{PREFIX}{}", base64::engine::general_purpose::STANDARD.encode([1u8, 2, 3]));
+        let wrong = format!(
+            "{PREFIX}{}",
+            base64::engine::general_purpose::STANDARD.encode([1u8, 2, 3])
+        );
         // 非 Windows 上没有 DPAPI，解密必然失败 → Err；Windows 上这串
         // 不是合法密文，同样 Err。两个平台锁同一契约。
         assert!(unprotect(&wrong).is_err());

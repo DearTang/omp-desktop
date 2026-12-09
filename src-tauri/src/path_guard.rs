@@ -57,13 +57,13 @@ pub fn extension_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 /// 启动都会重新 import（带 ?mtime 去缓存），所以内容一改就生效，不必重启 omp。
 pub fn ensure_extension(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let path = extension_path(app)?;
-    let dir = path
-        .parent()
-        .ok_or("扩展脚本路径缺少父目录")?
-        .to_path_buf();
+    let dir = path.parent().ok_or("扩展脚本路径缺少父目录")?.to_path_buf();
     fs::create_dir_all(&dir).map_err(|err| format!("创建扩展脚本目录失败：{err}"))?;
     // 内容一致就不写，省掉每次启动的一次写盘
-    if fs::read_to_string(&path).map(|old| old == extension_source()).unwrap_or(false) {
+    if fs::read_to_string(&path)
+        .map(|old| old == extension_source())
+        .unwrap_or(false)
+    {
         return Ok(path);
     }
     atomic_write(&path, extension_source().as_bytes())

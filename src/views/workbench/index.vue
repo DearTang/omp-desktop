@@ -5,6 +5,7 @@
  * 路由 query.task 驱动：new=新会话欢迎态；<会话id>=打开/切换任务（resume）。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useTelemetry } from '@/composables/useTelemetry'
 import { useRoute, useRouter } from 'vue-router'
 import { useLocale } from '@/composables/useLocale'
 import { MyAlert, MyButton, MyDialog, MyDropdown, MyIcon, MySelect, MyToggle, MyTooltip, toast } from '@/components/MyUI'
@@ -31,6 +32,7 @@ import { useOmpHealth } from '@/composables/useOmpHealth'
 
 import AppImageViewer from '@/components/AppImageViewer.vue'
 import ComposerBar from './components/ComposerBar.vue'
+import { useSessionChanges, type SessionChangesView } from './composables/use-session-changes'
 import GoalChip from './components/GoalChip.vue'
 import ModelPicker from './components/ModelPicker.vue'
 import PersonaChip from './components/PersonaChip.vue'
@@ -77,6 +79,8 @@ import { useWorkbenchWelcome } from './components/use-workbench-welcome'
 import type { OpenTask } from './components/workbench-types'
 
 defineOptions({ name: 'WorkbenchHome' })
+
+const telemetry = useTelemetry()
 
 /** 会话自动命名：首条消息先用模型总结成标题（≤AUTO_TITLE_LENGTH 字），失败回落到截取式命名 */
 
@@ -255,6 +259,20 @@ const canCreateRemoteProject = isTauriRuntime() || previewMode
 
 /** 归属各会话自己的显示状态（session-ui-state）：组件级 ref 切会话会串 */
 const sessionUi = useSessionUi(() => activeSession.value?.tabId)
+const sessionChangesSource = useSessionChanges(
+  activeSession,
+  computed(() => activeTask.value?.workspace ?? activeSession.value?.cwd),
+  activeRemoteScope,
+)
+const sessionChanges = computed<SessionChangesView>(() => ({
+  changes: sessionChangesSource.changes.value,
+  gitChanges: sessionChangesSource.gitChanges.value,
+  statsAvailable: sessionChangesSource.statsAvailable.value,
+  loading: sessionChangesSource.loading.value,
+  partial: sessionChangesSource.partial.value,
+  refresh: sessionChangesSource.refresh,
+  rewind: sessionChangesSource.rewind,
+}))
 
 /**
  * 日志上下文：warn/error 落盘时自动带上「当前会话 + 消息流状态」。
@@ -322,6 +340,7 @@ let openRemoteFileTreeImpl: ((task: OpenTask) => void) | null = null
 const {
   gitPreselectPath,
   openGitAtFile,
+  openSessionChange,
   openBrowserPreview,
   openGitPanelSurface,
   onOpenGitPanel,
@@ -555,10 +574,25 @@ watch(
   { immediate: true },
 )
 
+// 首次遥测说明是阻塞式隐私决策，完成前不弹启动会话选择框；读取失败也不阻断启动。
+let startupSessionsPrompted = false
+function promptStartupSessionsOnce(): void {
+  if (startupSessionsPrompted) return
+  startupSessionsPrompted = true
+  void promptAbnormalSessions()
+}
+watch(
+  () => [telemetry.ready.value, telemetry.status.value?.consentRequired] as const,
+  ([ready, required]) => {
+    if (ready && required !== true) promptStartupSessionsOnce()
+  },
+  { immediate: true },
+)
+
 onMounted(() => {
   void settings.ensureProviders()
   void tasksStore.loadTasks()
-  void promptAbnormalSessions()
+  void telemetry.load()
   if (!currentProjectRemote.value) void loadSkillCommands(settings.activeWorkspace || undefined)
 })
 
@@ -814,6 +848,7 @@ onBeforeUnmount(() => window.removeEventListener(INSERT_DRAFT_EVENT, onWelcomeDr
               :session="activeSession"
               :task-id="activeTask.taskId"
               :remote-scope="activeRemoteScope"
+              :session-changes="sessionChanges"
               :ready="activeTask.ready"
               :menu-ceiling="projectBarEl"
               :pending-sequence="pendingSequence"
@@ -825,6 +860,8 @@ onBeforeUnmount(() => window.removeEventListener(INSERT_DRAFT_EVENT, onWelcomeDr
               @open-memories="sessionUi.memoriesOpen = true"
               @manage-models="openModelSettings"
               @open-terminal="openMyTerminal"
+              @open-session-changes="openSessionChange('', '')"
+              @open-session-change="openSessionChange"
               @save-flow="flowComposeOpen = true"
             >
               <!-- 快捷提示词收进输入卡顶部（embedded：去自带内边距，间距由卡片 gap 承担）。
@@ -872,6 +909,7 @@ onBeforeUnmount(() => window.removeEventListener(INSERT_DRAFT_EVENT, onWelcomeDr
             :session="activeSession"
             :workspace="activeTask.workspace"
             :remote-scope="activeRemoteScope"
+            :changes="sessionChanges"
             :git-preselect-path="gitPreselectPath"
             @open-subagents="sessionUi.subagentsOpen = true"
           />

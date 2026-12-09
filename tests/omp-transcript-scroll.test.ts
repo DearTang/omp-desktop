@@ -164,6 +164,9 @@ describe('消息流贴底跟随', () => {
     // 补滚把 scrollTop 推到新的最大值；事件到达时内容又长了，视口已在底部之上
     geo.grow(500)
     fireResize()
+    // 补滚在 RO 回调的 nextTick 里落盘：先等一拍再取 scrollTop，
+    // 否则读到的是补滚前的旧值（2000），断言会拿它和补滚后的底边比。
+    await nextTick()
     const afterAuto = geo.getTop()
     geo.grow(500)
     el.dispatchEvent(new Event('scroll'))

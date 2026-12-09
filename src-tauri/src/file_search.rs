@@ -121,7 +121,11 @@ fn search_impl(cwd: &str, query: &str) -> Result<Vec<FileSearchHit>, String> {
             };
             let is_dir = file_type.is_dir();
             // 重目录整体丢弃：既不进结果也不展开（omp 工作区发现默认遵守 .gitignore）
-            if is_dir && SKIPPED_DIRS.iter().any(|skipped| skipped.eq_ignore_ascii_case(&name)) {
+            if is_dir
+                && SKIPPED_DIRS
+                    .iter()
+                    .any(|skipped| skipped.eq_ignore_ascii_case(&name))
+            {
                 continue;
             }
             let rel = if prefix.is_empty() {
@@ -130,7 +134,13 @@ fn search_impl(cwd: &str, query: &str) -> Result<Vec<FileSearchHit>, String> {
                 format!("{prefix}/{name}")
             };
             if let Some(rank) = match_query(&query, &rel) {
-                hits.push((rank, FileSearchHit { path: rel.clone(), is_dir }));
+                hits.push((
+                    rank,
+                    FileSearchHit {
+                        path: rel.clone(),
+                        is_dir,
+                    },
+                ));
             }
             if is_dir && prefix.matches('/').count() + 1 < MAX_DEPTH {
                 stack.push((entry.path(), rel));
@@ -138,8 +148,16 @@ fn search_impl(cwd: &str, query: &str) -> Result<Vec<FileSearchHit>, String> {
         }
     }
 
-    hits.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.path.len().cmp(&b.1.path.len())).then(a.1.path.cmp(&b.1.path)));
-    Ok(hits.into_iter().take(MAX_HITS).map(|(_, hit)| hit).collect())
+    hits.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(a.1.path.len().cmp(&b.1.path.len()))
+            .then(a.1.path.cmp(&b.1.path))
+    });
+    Ok(hits
+        .into_iter()
+        .take(MAX_HITS)
+        .map(|(_, hit)| hit)
+        .collect())
 }
 
 /// 目录树子项上限：超大目录截断（丢尾部、不报错），树永远不会卡死。
@@ -295,9 +313,15 @@ fn list_dir_impl(cwd: &str, dir: String) -> Result<Vec<DirEntryHit>, String> {
     for entry in entries.take(MAX_DIR_ENTRIES) {
         let Ok(entry) = entry else { continue };
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Ok(file_type) = entry.file_type() else { continue };
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
         let is_dir = file_type.is_dir();
-        if is_dir && SKIPPED_DIRS.iter().any(|skipped| skipped.eq_ignore_ascii_case(&name)) {
+        if is_dir
+            && SKIPPED_DIRS
+                .iter()
+                .any(|skipped| skipped.eq_ignore_ascii_case(&name))
+        {
             continue;
         }
         let path = if prefix.is_empty() {
@@ -353,7 +377,9 @@ fn read_file_impl(cwd: &str, path: String) -> Result<FilePreview, String> {
     let is_binary = if truncated {
         let mut tail = Vec::new();
         let _ = file
-            .seek(SeekFrom::End(-(BINARY_TAIL_BYTES as i64).min(meta.len() as i64)))
+            .seek(SeekFrom::End(
+                -(BINARY_TAIL_BYTES as i64).min(meta.len() as i64),
+            ))
             .and_then(|_| file.take(BINARY_TAIL_BYTES).read_to_end(&mut tail));
         bytes.contains(&0) || tail.contains(&0)
     } else {
@@ -373,7 +399,11 @@ fn read_file_impl(cwd: &str, path: String) -> Result<FilePreview, String> {
     } else {
         String::from_utf8_lossy(&bytes).into_owned()
     };
-    let lines = if is_binary { 0 } else { content.lines().count() as u64 };
+    let lines = if is_binary {
+        0
+    } else {
+        content.lines().count() as u64
+    };
     Ok(FilePreview {
         path: rel,
         content,
@@ -407,7 +437,10 @@ fn write_file_impl(
     }
     ensure_inside_real_root(&root, &target)?;
     if content.len() > MAX_WRITE_BYTES {
-        return Err(format!("内容超过 {} MB，拒绝写入", MAX_WRITE_BYTES / 1024 / 1024));
+        return Err(format!(
+            "内容超过 {} MB，拒绝写入",
+            MAX_WRITE_BYTES / 1024 / 1024
+        ));
     }
     verify_file_revision(&target, expected_revision.as_deref())?;
     // 原子替换避免写一半断电留下半截文件；随后恢复原权限，临时文件按 umask
@@ -464,13 +497,18 @@ pub async fn write_project_file(
     content: String,
     expected_revision: Option<String>,
 ) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || write_file_impl(&cwd, path, content, expected_revision))
-        .await
-        .map_err(|e| format!("写入项目文件任务异常：{e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        write_file_impl(&cwd, path, content, expected_revision)
+    })
+    .await
+    .map_err(|e| format!("写入项目文件任务异常：{e}"))?
 }
 
 #[tauri::command]
-pub async fn search_project_files(cwd: String, query: String) -> Result<Vec<FileSearchHit>, String> {
+pub async fn search_project_files(
+    cwd: String,
+    query: String,
+) -> Result<Vec<FileSearchHit>, String> {
     tauri::async_runtime::spawn_blocking(move || search_impl(&cwd, &query))
         .await
         .map_err(|e| format!("搜索项目文件任务异常：{e}"))?
@@ -484,7 +522,10 @@ mod tests {
     fn substring_and_subsequence_match_with_rank() {
         // 契约：query 已由 search_impl 预先小写；这里直接给小写形态
         assert_eq!(match_query("123", "src/a123.vue"), Some((0, 5)));
-        assert_eq!(match_query("cbar", "src/ComposerBar.vue").map(|(t, _)| t), Some(1));
+        assert_eq!(
+            match_query("cbar", "src/ComposerBar.vue").map(|(t, _)| t),
+            Some(1)
+        );
         // 大小写不敏感由路径侧 to_lowercase 保证（'C' 折叠后命中）
         assert_eq!(match_query("com", "src/ComposerBar.vue"), Some((0, 4)));
         // 无命中 / 空查询
@@ -495,9 +536,11 @@ mod tests {
     #[test]
     fn search_is_case_insensitive_via_query_folding() {
         // search_impl 层把 query 折叠为小写：大写输入与路径混合大小写都能命中
-        let hits = search_impl("F:/personalProject/ompDesktop", "CBar")
-            .expect("真实仓库搜索");
-        assert!(hits.iter().any(|hit| hit.path.contains("ComposerBar")), "{hits:?}");
+        let hits = search_impl("F:/personalProject/ompDesktop", "CBar").expect("真实仓库搜索");
+        assert!(
+            hits.iter().any(|hit| hit.path.contains("ComposerBar")),
+            "{hits:?}"
+        );
     }
 
     /// 真实仓库规模的性能基准（--ignored 手动跑）：单次全仓搜索的耗时参考。
@@ -506,10 +549,18 @@ mod tests {
     fn bench_real_repo() {
         let start = std::time::Instant::now();
         let hits = search_impl("F:/personalProject/ompDesktop", "composer").expect("搜索");
-        println!("首次（冷缓存）：{} ms，{} 条命中", start.elapsed().as_millis(), hits.len());
+        println!(
+            "首次（冷缓存）：{} ms，{} 条命中",
+            start.elapsed().as_millis(),
+            hits.len()
+        );
         let start = std::time::Instant::now();
         let hits = search_impl("F:/personalProject/ompDesktop", "vue").expect("搜索");
-        println!("二次（热缓存）：{} ms，{} 条命中", start.elapsed().as_millis(), hits.len());
+        println!(
+            "二次（热缓存）：{} ms，{} 条命中",
+            start.elapsed().as_millis(),
+            hits.len()
+        );
     }
 
     #[test]
@@ -526,7 +577,10 @@ mod tests {
         let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
         assert!(paths.contains(&"src/a123.vue"));
         assert!(paths.contains(&"src/views/b123.vue"));
-        assert!(!paths.iter().any(|p| p.contains("node_modules")), "重目录应被跳过：{paths:?}");
+        assert!(
+            !paths.iter().any(|p| p.contains("node_modules")),
+            "重目录应被跳过：{paths:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -600,7 +654,13 @@ mod tests {
             return;
         }
         let outside_text = fs::read_to_string(&outside).unwrap_or_default();
-        let marker: String = outside_text.lines().next().unwrap_or("").chars().take(20).collect();
+        let marker: String = outside_text
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(20)
+            .collect();
 
         // 第一层：resolve_inside 必须**当场拒绝**带盘符的段。
         // 这是根因那一层——解析出来的路径落在项目外才是漏洞本身；
@@ -646,9 +706,11 @@ mod tests {
         fs::write(outside.join("secret.txt"), "TOP-SECRET").expect("写外部文件");
 
         #[cfg(unix)]
-        std::os::unix::fs::symlink(outside.join("secret.txt"), dir.join("link.txt")).expect("建链接");
+        std::os::unix::fs::symlink(outside.join("secret.txt"), dir.join("link.txt"))
+            .expect("建链接");
         #[cfg(windows)]
-        std::os::windows::fs::symlink_file(outside.join("secret.txt"), dir.join("link.txt")).expect("建链接");
+        std::os::windows::fs::symlink_file(outside.join("secret.txt"), dir.join("link.txt"))
+            .expect("建链接");
 
         // 链接指向项目外：必须拒绝（canonicalize 解析出真实落点在根外）
         assert!(
@@ -678,7 +740,8 @@ mod tests {
             .expect("项目内的链接应可读");
         assert_eq!(preview.content, "IN-PROJECT");
 
-        let entries = list_dir_impl(dir.to_str().unwrap(), "linkdir".to_string()).expect("项目内的链接目录应可展开");
+        let entries = list_dir_impl(dir.to_str().unwrap(), "linkdir".to_string())
+            .expect("项目内的链接目录应可展开");
         assert!(
             entries.iter().any(|item| item.name == "inner.txt"),
             "项目内的链接目录应能列出内容：{entries:?}"
@@ -693,7 +756,8 @@ mod tests {
     #[test]
     fn symlink_directory_is_not_listed() {
         let dir = std::env::temp_dir().join(format!("fs_test_linkdir_{}", std::process::id()));
-        let outside = std::env::temp_dir().join(format!("fs_test_linkdir_out_{}", std::process::id()));
+        let outside =
+            std::env::temp_dir().join(format!("fs_test_linkdir_out_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&outside);
         fs::create_dir_all(&dir).expect("建目录");
@@ -713,7 +777,9 @@ mod tests {
         // 列项目根本身时，链接条目可以出现（名字在项目内），但它不该被当目录展开
         let root_entries = list_dir_impl(dir.to_str().unwrap(), String::new()).expect("列根");
         assert!(
-            root_entries.iter().all(|item| !item.path.contains("secret")),
+            root_entries
+                .iter()
+                .all(|item| !item.path.contains("secret")),
             "项目根列表里不得出现外部文件名：{root_entries:?}"
         );
 
@@ -729,7 +795,8 @@ mod tests {
     #[test]
     fn symlink_in_the_middle_of_path_is_not_read() {
         let dir = std::env::temp_dir().join(format!("fs_test_midlink_{}", std::process::id()));
-        let outside = std::env::temp_dir().join(format!("fs_test_midlink_out_{}", std::process::id()));
+        let outside =
+            std::env::temp_dir().join(format!("fs_test_midlink_out_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&outside);
         fs::create_dir_all(&dir).expect("建目录");
@@ -778,7 +845,8 @@ mod tests {
         assert!(!gbk.is_binary, "无 NUL 的 GBK 文本不算二进制");
         assert!(!gbk.utf8_valid, "非 UTF-8 文本必须标为不可编辑");
 
-        let binary = read_file_impl(dir.to_str().unwrap(), "bin.dat".to_string()).expect("读二进制");
+        let binary =
+            read_file_impl(dir.to_str().unwrap(), "bin.dat".to_string()).expect("读二进制");
         assert!(binary.is_binary);
         assert_eq!(binary.content, "");
         assert_eq!(binary.lines, 0);
@@ -793,7 +861,8 @@ mod tests {
     #[test]
     fn write_file_roundtrip_and_boundaries() {
         let dir = std::env::temp_dir().join(format!("fs_test_write_{}", std::process::id()));
-        let outside = std::env::temp_dir().join(format!("fs_test_write_out_{}", std::process::id()));
+        let outside =
+            std::env::temp_dir().join(format!("fs_test_write_out_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&outside);
         fs::create_dir_all(dir.join("docs")).expect("建目录");
@@ -802,12 +871,18 @@ mod tests {
         fs::write(outside.join("secret.txt"), "TOP-SECRET").expect("写外部文件");
 
         // 正常往返
-        write_file_impl(dir.to_str().unwrap(), "docs/a.md".to_string(), "# new".to_string(), None)
-            .expect("写回");
+        write_file_impl(
+            dir.to_str().unwrap(),
+            "docs/a.md".to_string(),
+            "# new".to_string(),
+            None,
+        )
+        .expect("写回");
         assert_eq!(fs::read_to_string(dir.join("docs/a.md")).unwrap(), "# new");
 
         // 读取带 revision，保存时旧 revision 通过、外部改过后拒绝
-        let before = read_file_impl(dir.to_str().unwrap(), "docs/a.md".to_string()).expect("读取 revision");
+        let before =
+            read_file_impl(dir.to_str().unwrap(), "docs/a.md".to_string()).expect("读取 revision");
         write_file_impl(
             dir.to_str().unwrap(),
             "docs/a.md".to_string(),
@@ -825,7 +900,10 @@ mod tests {
         )
         .expect_err("旧 revision 必须拒绝");
         assert!(err.contains("外部修改"), "{err}");
-        assert_eq!(fs::read_to_string(dir.join("docs/a.md")).unwrap(), "external edit");
+        assert_eq!(
+            fs::read_to_string(dir.join("docs/a.md")).unwrap(),
+            "external edit"
+        );
         write_file_impl(
             dir.to_str().unwrap(),
             "docs/a.md".to_string(),
@@ -835,26 +913,66 @@ mod tests {
         .expect("新 revision 可保存");
 
         // 越界 / 目录 / 缺失文件一律拒绝
-        assert!(write_file_impl(dir.to_str().unwrap(), "../secret.txt".to_string(), "x".to_string(), None).is_err());
-        assert!(write_file_impl(dir.to_str().unwrap(), "docs".to_string(), "x".to_string(), None).is_err());
-        assert!(write_file_impl(dir.to_str().unwrap(), "docs/new.md".to_string(), "x".to_string(), None).is_err());
-        assert!(write_file_impl(dir.to_str().unwrap(), "C:/Windows/system.ini".to_string(), "x".to_string(), None).is_err());
+        assert!(write_file_impl(
+            dir.to_str().unwrap(),
+            "../secret.txt".to_string(),
+            "x".to_string(),
+            None
+        )
+        .is_err());
+        assert!(write_file_impl(
+            dir.to_str().unwrap(),
+            "docs".to_string(),
+            "x".to_string(),
+            None
+        )
+        .is_err());
+        assert!(write_file_impl(
+            dir.to_str().unwrap(),
+            "docs/new.md".to_string(),
+            "x".to_string(),
+            None
+        )
+        .is_err());
+        assert!(write_file_impl(
+            dir.to_str().unwrap(),
+            "C:/Windows/system.ini".to_string(),
+            "x".to_string(),
+            None
+        )
+        .is_err());
         // 超限
         let big = "x".repeat(MAX_WRITE_BYTES + 1);
-        assert!(write_file_impl(dir.to_str().unwrap(), "docs/a.md".to_string(), big, None).is_err());
+        assert!(
+            write_file_impl(dir.to_str().unwrap(), "docs/a.md".to_string(), big, None).is_err()
+        );
         // 失败路径不得改动原文
-        assert_eq!(fs::read_to_string(dir.join("docs/a.md")).unwrap(), "# final");
+        assert_eq!(
+            fs::read_to_string(dir.join("docs/a.md")).unwrap(),
+            "# final"
+        );
 
         // 指向项目外的符号链接：写穿链接同样越界
         #[cfg(unix)]
-        std::os::unix::fs::symlink(outside.join("secret.txt"), dir.join("link.txt")).expect("建链接");
+        std::os::unix::fs::symlink(outside.join("secret.txt"), dir.join("link.txt"))
+            .expect("建链接");
         #[cfg(windows)]
-        std::os::windows::fs::symlink_file(outside.join("secret.txt"), dir.join("link.txt")).expect("建链接");
+        std::os::windows::fs::symlink_file(outside.join("secret.txt"), dir.join("link.txt"))
+            .expect("建链接");
         assert!(
-            write_file_impl(dir.to_str().unwrap(), "link.txt".to_string(), "hacked".to_string(), None).is_err(),
+            write_file_impl(
+                dir.to_str().unwrap(),
+                "link.txt".to_string(),
+                "hacked".to_string(),
+                None
+            )
+            .is_err(),
             "指向项目外的链接必须拒绝写入"
         );
-        assert_eq!(fs::read_to_string(outside.join("secret.txt")).unwrap(), "TOP-SECRET");
+        assert_eq!(
+            fs::read_to_string(outside.join("secret.txt")).unwrap(),
+            "TOP-SECRET"
+        );
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&outside);
@@ -865,9 +983,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fs_test_big_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("建目录");
-        fs::write(dir.join("big.txt"), vec![b'x'; (MAX_PREVIEW_BYTES + 10) as usize]).expect("写大文件");
+        fs::write(
+            dir.join("big.txt"),
+            vec![b'x'; (MAX_PREVIEW_BYTES + 10) as usize],
+        )
+        .expect("写大文件");
 
-        let preview = read_file_impl(dir.to_str().unwrap(), "big.txt".to_string()).expect("读大文件");
+        let preview =
+            read_file_impl(dir.to_str().unwrap(), "big.txt".to_string()).expect("读大文件");
         assert!(preview.truncated);
         assert_eq!(preview.bytes, MAX_PREVIEW_BYTES + 10);
         // 只读上限字节：超限文件的 content 不得带上全量（修前是 fs::read 全读进来）
@@ -891,7 +1014,8 @@ mod tests {
         data.extend_from_slice(b"tail-after-nul");
         fs::write(dir.join("big.bin"), &data).expect("写大二进制");
 
-        let preview = read_file_impl(dir.to_str().unwrap(), "big.bin".to_string()).expect("读大二进制");
+        let preview =
+            read_file_impl(dir.to_str().unwrap(), "big.bin".to_string()).expect("读大二进制");
         assert!(preview.truncated);
         assert!(
             preview.is_binary,

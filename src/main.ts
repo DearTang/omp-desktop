@@ -53,7 +53,7 @@ import '@/styles/float.css'
 
 // 桌宠窗口（desktop-pet）与悬浮球同机制：按窗口标签落到专属路由 + 透明窗口 class
 const windowLabel = getTauriWindowLabel()
-if (windowLabel === 'float-ball' || windowLabel === 'float-panel' || windowLabel === 'desktop-pet') {
+if (windowLabel === 'float-ball' || windowLabel === 'float-panel' || windowLabel === 'desktop-pet' || windowLabel === 'desktop-activity') {
   window.location.hash = `#/${windowLabel}`
   // 窗口级 class：float.css 用它锁死透明窗口尺寸与背景
   document.documentElement.classList.add(`omp-${windowLabel}`)

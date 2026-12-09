@@ -118,7 +118,9 @@ fn export_to(
 ) -> Result<ExportResult, String> {
     let (app_files, app_dropped) = within_budget(recent_files(app_dir, since), MAX_APP_BYTES);
     let (cli_files, cli_dropped) = within_budget(
-        cli_dir.map(|dir| recent_files(dir, since)).unwrap_or_default(),
+        cli_dir
+            .map(|dir| recent_files(dir, since))
+            .unwrap_or_default(),
         MAX_CLI_BYTES,
     );
     if app_files.is_empty() && cli_files.is_empty() {
@@ -140,7 +142,10 @@ fn export_to(
         &detected_builds,
     );
     let (files, bytes) = write_bundle(&zip_path, &app_files, &cli_files, &about)?;
-    log::info!("日志导出完成：{}（{files} 个文件，{bytes} 字节）", zip_path.display());
+    log::info!(
+        "日志导出完成：{}（{files} 个文件，{bytes} 字节）",
+        zip_path.display()
+    );
     Ok(ExportResult {
         ok: true,
         path: zip_path.to_string_lossy().into_owned(),
@@ -270,13 +275,17 @@ fn write_bundle(
         .map_err(|error| format!("写入压缩包失败：{error}"))?;
     zip.write_all(about.as_bytes())
         .map_err(|error| format!("写入压缩包失败：{error}"))?;
-    let file = zip.finish().map_err(|error| format!("完成压缩包失败：{error}"))?;
+    let file = zip
+        .finish()
+        .map_err(|error| format!("完成压缩包失败：{error}"))?;
     let bytes = file.metadata().map(|meta| meta.len()).unwrap_or(0);
     Ok((count, bytes))
 }
 
 /// 从纳入包内的应用日志逐行提取版本与构建标识，按文件汇总。
-fn detected_app_builds(app_files: &[(PathBuf, u64)]) -> BTreeMap<String, BTreeSet<(String, String)>> {
+fn detected_app_builds(
+    app_files: &[(PathBuf, u64)],
+) -> BTreeMap<String, BTreeSet<(String, String)>> {
     let mut builds = BTreeMap::new();
     for (path, _) in app_files {
         let Ok(bytes) = std::fs::read(path) else {
@@ -459,11 +468,16 @@ mod tests {
         let dir = cli_log_dir().expect("本机应有 ~/.omp/logs");
         let since = SystemTime::now() - Duration::from_secs(LOOKBACK_DAYS * 86_400);
         let (files, _dropped) = within_budget(recent_files(&dir, since), MAX_CLI_BYTES);
-        assert!(!files.is_empty(), "近 {LOOKBACK_DAYS} 天应有 CLI 日志：{}", dir.display());
+        assert!(
+            !files.is_empty(),
+            "近 {LOOKBACK_DAYS} 天应有 CLI 日志：{}",
+            dir.display()
+        );
         println!("真实 CLI 日志 {} 个文件", files.len());
         let out = temp_dir("real");
         let zip_path = out.join("real.zip");
-        let (count, bytes) = write_bundle(&zip_path, &[], &files, "about").expect("真实日志应能打包");
+        let (count, bytes) =
+            write_bundle(&zip_path, &[], &files, "about").expect("真实日志应能打包");
         println!("入包 {count} 个，zip {bytes} 字节");
         assert_eq!(count, files.len(), "预算内的文件应全部入包");
         assert!(bytes > 0);
@@ -482,19 +496,30 @@ mod tests {
         let app_dir = Path::new(&local)
             .join("com.argustang.ompdesktop")
             .join("logs");
-        assert!(app_dir.is_dir(), "应用日志目录不存在：{}", app_dir.display());
+        assert!(
+            app_dir.is_dir(),
+            "应用日志目录不存在：{}",
+            app_dir.display()
+        );
         let cli_dir = cli_log_dir().expect("本机应有 ~/.omp/logs");
         let out = temp_dir("real-e2e");
         let since = SystemTime::now() - Duration::from_secs(LOOKBACK_DAYS * 86_400);
-        let result = export_to(&app_dir, Some(&cli_dir), &out, since, "omp 版本：test").expect("导出应成功");
+        let result =
+            export_to(&app_dir, Some(&cli_dir), &out, since, "omp 版本：test").expect("导出应成功");
         println!("导出 {} 个文件 → {}", result.files, result.path);
         assert!(result.files > 0);
         let mut archive = zip::ZipArchive::new(File::open(&result.path).unwrap()).unwrap();
         let names: Vec<String> = (0..archive.len())
-            .map(|index| archive.by_index(index).unwrap().name().to_string())
+            .map(|index| archive.by_index(index).unwrap().name().unwrap().to_string())
             .collect();
-        assert!(names.iter().any(|name| name.starts_with("logs/")), "应含应用日志");
-        assert!(names.iter().any(|name| name.starts_with("omp-logs/")), "应含 CLI 日志");
+        assert!(
+            names.iter().any(|name| name.starts_with("logs/")),
+            "应含应用日志"
+        );
+        assert!(
+            names.iter().any(|name| name.starts_with("omp-logs/")),
+            "应含 CLI 日志"
+        );
         assert!(names.iter().any(|name| name == "about.txt"));
         fs::remove_dir_all(&out).ok();
     }
@@ -517,10 +542,15 @@ mod tests {
         );
         touch(&cli_dir.join("omp.log"), 60, b"cli body\n");
         // 时间窗外的文件不该进来
-        touch(&app_dir.join("ancient.log"), LOOKBACK_DAYS * 86_400 + 600, b"old\n");
+        touch(
+            &app_dir.join("ancient.log"),
+            LOOKBACK_DAYS * 86_400 + 600,
+            b"old\n",
+        );
 
         let since = SystemTime::now() - Duration::from_secs(LOOKBACK_DAYS * 86_400);
-        let result = export_to(&app_dir, Some(&cli_dir), &out_dir, since, "omp 版本：test").expect("导出应成功");
+        let result = export_to(&app_dir, Some(&cli_dir), &out_dir, since, "omp 版本：test")
+            .expect("导出应成功");
         assert!(result.ok);
         assert_eq!(result.files, 2, "只应有 app.log 与 omp.log");
         assert!(result.path.ends_with(".zip"));
@@ -529,7 +559,10 @@ mod tests {
         let mut archive = zip::ZipArchive::new(File::open(&result.path).unwrap()).unwrap();
         assert!(archive.by_name("logs/app.log").is_ok());
         assert!(archive.by_name("omp-logs/omp.log").is_ok());
-        assert!(archive.by_name("logs/ancient.log").is_err(), "时间窗外不应入包");
+        assert!(
+            archive.by_name("logs/ancient.log").is_err(),
+            "时间窗外不应入包"
+        );
         let mut about = String::new();
         archive
             .by_name("about.txt")
@@ -563,11 +596,8 @@ mod tests {
         fs::write(&rotated, "[2026-12-03 10:00:00.000][v:2.0.0][b:bbb] old\n").unwrap();
         fs::write(&plain, "legacy log\n").unwrap();
 
-        let builds = detected_app_builds(&[
-            (app.clone(), 1),
-            (rotated.clone(), 1),
-            (plain.clone(), 1),
-        ]);
+        let builds =
+            detected_app_builds(&[(app.clone(), 1), (rotated.clone(), 1), (plain.clone(), 1)]);
         assert_eq!(builds.len(), 2, "{builds:?}");
         assert_eq!(
             builds["app.log"],
@@ -579,7 +609,10 @@ mod tests {
         assert_eq!(builds["app-rotated.log"].len(), 1);
 
         let about = about_text(&dir, None, 3, 0, "", &builds);
-        assert!(about.contains("app-rotated.log：[v:2.0.0][b:bbb]"), "{about}");
+        assert!(
+            about.contains("app-rotated.log：[v:2.0.0][b:bbb]"),
+            "{about}"
+        );
         assert!(
             about.contains("[v:1.0.0][b:aaa], [v:2.0.0][b:bbb]"),
             "{about}"
@@ -594,7 +627,8 @@ mod tests {
         let root = temp_dir("empty");
         let out_dir = root.join("out");
         let since = SystemTime::now() - Duration::from_secs(LOOKBACK_DAYS * 86_400);
-        let error = export_to(&root.join("missing"), None, &out_dir, since, "").expect_err("应报错");
+        let error =
+            export_to(&root.join("missing"), None, &out_dir, since, "").expect_err("应报错");
         assert!(error.contains("没有可导出的日志"), "{error}");
         assert!(!out_dir.exists(), "失败时不应留下目录或半成品");
         fs::remove_dir_all(&root).ok();
@@ -619,7 +653,7 @@ mod tests {
 
         let mut archive = zip::ZipArchive::new(File::open(&zip_path).unwrap()).unwrap();
         let names: Vec<String> = (0..archive.len())
-            .map(|index| archive.by_index(index).unwrap().name().to_string())
+            .map(|index| archive.by_index(index).unwrap().name().unwrap().to_string())
             .collect();
         assert_eq!(
             names,

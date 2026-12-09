@@ -222,7 +222,10 @@ pub enum DesktopToRelay {
     /// 验证码一并更换——链接既然作废，同一个验证码也不该继续有效。
     /// `view_only` 是桌面端当前的档位：刷新后的链接按它定档，「切到只读再刷新」
     /// 拿到的才是只读链接。旧桌面端的帧不带这个字段，relay 沿用房间原档位。
-    RoomRefresh { code: String, view_only: bool },
+    RoomRefresh {
+        code: String,
+        view_only: bool,
+    },
     /// 关闭开关：销毁房间并断连。
     RoomDestroy,
     /// 转发一行 omp 帧。relay 不解析内容。
@@ -289,7 +292,9 @@ pub enum DesktopToRelay {
         chunk: String,
     },
     /// 拉取一个会话包的密文。应答是若干 `session_chunk` + 最后一个 `session_done`。
-    SessionFetch { session_id: String },
+    SessionFetch {
+        session_id: String,
+    },
     Ping,
 }
 
@@ -314,15 +319,27 @@ pub enum RelayToDesktop {
         key_expires_at: i64,
     },
     /// 房间就绪，`url` 是手机扫码用的完整地址（含 fragment）。
-    Room { link: RemoteLink, view_only: bool, expires_at: i64 },
+    Room {
+        link: RemoteLink,
+        view_only: bool,
+        expires_at: i64,
+    },
     /// 手机已用公钥封装内容密钥，密文随本帧交给桌面端。
-    SecretEnvelope { secret: String },
+    SecretEnvelope {
+        secret: String,
+    },
     /// 房间没了：桌面端开了新房间、被顶掉、或 relay 重启。
-    RoomClosed { reason: String },
+    RoomClosed {
+        reason: String,
+    },
     /// 有手机接入。
-    Joined { phone_id: String },
+    Joined {
+        phone_id: String,
+    },
     /// 手机断开。
-    Left { phone_id: String },
+    Left {
+        phone_id: String,
+    },
     /// 手机发来的一行 NDJSON，转进对应 tab 的 stdin。
     ///
     /// `phone_id` 是 relay 给这台手机分配的稳定身份（`hello_ok` 里同一个值）。
@@ -344,7 +361,9 @@ pub enum RelayToDesktop {
         session_id: String,
     },
     /// 手机请求在某项目下新建会话。同样由渲染层执行。
-    SessionCreate { cwd: String },
+    SessionCreate {
+        cwd: String,
+    },
     /// 手机请求切换某会话的对话模式（plan / confirm / edit / full）。
     /// 模式是渲染层概念（提示词指令 + 引擎审批档位），Rust 只转发。
     SessionMode {
@@ -361,7 +380,10 @@ pub enum RelayToDesktop {
     },
     /// 手机请求更新某项目的标签。与 session_open 同型：Rust 只转发，
     /// 渲染层写 projects store 后由索引轮询把新标签推回手机。
-    TagUpdate { cwd: String, tags: Vec<String> },
+    TagUpdate {
+        cwd: String,
+        tags: Vec<String>,
+    },
     /// 共享模型配置的当前状态（`models_pull` 的应答）。
     ///
     /// `payload` 是**密文**：桌面端加密后的一段 base64，Rust 与 relay 都不解析。
@@ -374,7 +396,10 @@ pub enum RelayToDesktop {
     },
     /// 推送成功。`revision` 是新版本号，桌面端据此更新本地记账
     /// （下一次推送的 `base_revision` 就是它）。
-    ModelsPushed { revision: i64, at: i64 },
+    ModelsPushed {
+        revision: i64,
+        at: i64,
+    },
     /// 乐观锁冲突：桶已被其他设备更新，**未覆盖**。桌面端弹确认框，
     /// 用户确认后带 `force` 重推。
     ModelsConflict {
@@ -384,9 +409,14 @@ pub enum RelayToDesktop {
     },
     /// 同桶内其他设备刚推送了配置。只带「有更新」，不带内容——
     /// 收到帧的机器自己发 `models_pull` 去拉。
-    ModelsUpdated { at: i64, by: String },
+    ModelsUpdated {
+        at: i64,
+        by: String,
+    },
     /// 本组已同步的会话包清单（`session_list` 的应答）。
-    SessionIndex { items: Vec<SessionPackMeta> },
+    SessionIndex {
+        items: Vec<SessionPackMeta>,
+    },
     /// 推送被接受。`revision` 是该会话包的新版本号，`at` 是服务端时间。
     SessionPushed {
         session_id: String,
@@ -409,9 +439,15 @@ pub enum RelayToDesktop {
         bytes: usize,
     },
     /// 协议/鉴权/参数错误，`code` 用于前端选文案。
-    Error { code: String, message: String },
+    Error {
+        code: String,
+        message: String,
+    },
     /// 验证码连续输错达上限，relay 已销毁房间。桌面端据此停掉远程并提醒。
-    SecurityLockout { reason: String, attempts: u32 },
+    SecurityLockout {
+        reason: String,
+        attempts: u32,
+    },
     Pong,
 }
 
@@ -423,8 +459,11 @@ mod tests {
     /// 这里钉住「序列化出 snake_case 的 t」。
     #[test]
     fn wire_tag_is_snake_case() {
-        let json = serde_json::to_string(&DesktopToRelay::RoomRefresh { code: "123456".into(), view_only: false })
-            .unwrap();
+        let json = serde_json::to_string(&DesktopToRelay::RoomRefresh {
+            code: "123456".into(),
+            view_only: false,
+        })
+        .unwrap();
         assert!(json.contains(r#""t":"room_refresh""#), "{json}");
         let json = serde_json::to_string(&DesktopToRelay::RoomDestroy).unwrap();
         assert_eq!(json, r#"{"t":"room_destroy"}"#);
@@ -443,7 +482,10 @@ mod tests {
         .unwrap();
         assert!(json.contains(r#""code":"246813""#), "{json}");
         assert!(json.contains(r#""view_only":false"#), "{json}");
-        assert!(json.contains(r#""content_public_key":"PUBLIC KEY""#), "{json}");
+        assert!(
+            json.contains(r#""content_public_key":"PUBLIC KEY""#),
+            "{json}"
+        );
     }
 
     /// 刷新帧必须带档位：relay 以它覆盖房间档位。缺了这个字段，用户切到只读后
@@ -627,12 +669,24 @@ mod tests {
             }),
         };
         let json = serde_json::to_string(&frame).unwrap();
-        assert!(json.contains(r#""sidebar":{"activeWorkspace":"F:/work/omp""#), "{json}");
-        assert!(json.contains(r#""projectOrder":["F:/work/omp","F:/work/pet"]"#), "{json}");
+        assert!(
+            json.contains(r#""sidebar":{"activeWorkspace":"F:/work/omp""#),
+            "{json}"
+        );
+        assert!(
+            json.contains(r#""projectOrder":["F:/work/omp","F:/work/pet"]"#),
+            "{json}"
+        );
         assert!(json.contains(r#""pinnedSessionIds":["s1"]"#), "{json}");
         assert!(json.contains(r#""archivedSessionIds":["s9"]"#), "{json}");
-        assert!(json.contains(r#""sessionNames":{"s1":"MySQL 连接频繁失效"}"#), "{json}");
-        assert!(json.contains(r#""handledFailures":{"s2":1700000000000}"#), "{json}");
+        assert!(
+            json.contains(r#""sessionNames":{"s1":"MySQL 连接频繁失效"}"#),
+            "{json}"
+        );
+        assert!(
+            json.contains(r#""handledFailures":{"s2":1700000000000}"#),
+            "{json}"
+        );
 
         let back: DesktopToRelay = serde_json::from_str(&json).unwrap();
         match back {
@@ -695,7 +749,8 @@ mod tests {
     #[test]
     fn session_mode_frame_shape() {
         let frame: RelayToDesktop =
-            serde_json::from_str(r#"{"t":"session_mode","session_id":"s1","mode":"plan"}"#).unwrap();
+            serde_json::from_str(r#"{"t":"session_mode","session_id":"s1","mode":"plan"}"#)
+                .unwrap();
         match frame {
             RelayToDesktop::SessionMode { session_id, mode } => {
                 assert_eq!(session_id, "s1");
@@ -726,9 +781,13 @@ mod tests {
             other => panic!("不应变成 {other:?}"),
         }
         let model: RelayToDesktop =
-            serde_json::from_str(r#"{"t":"session_model","sessionId":"s1","selector":"p/m"}"#).unwrap();
+            serde_json::from_str(r#"{"t":"session_model","sessionId":"s1","selector":"p/m"}"#)
+                .unwrap();
         match model {
-            RelayToDesktop::SessionModel { session_id, selector } => {
+            RelayToDesktop::SessionModel {
+                session_id,
+                selector,
+            } => {
                 assert_eq!(session_id, "s1");
                 assert_eq!(selector, "p/m");
             }
@@ -780,7 +839,11 @@ mod tests {
         )
         .unwrap();
         match fresh {
-            RelayToDesktop::HelloOk { device_key, key_expires_at, .. } => {
+            RelayToDesktop::HelloOk {
+                device_key,
+                key_expires_at,
+                ..
+            } => {
                 assert_eq!(device_key.as_deref(), Some("K"));
                 assert_eq!(key_expires_at, 123);
             }
@@ -790,7 +853,11 @@ mod tests {
         let reused: RelayToDesktop =
             serde_json::from_str(r#"{"t":"hello_ok","device_id":"d1","enrolled":true}"#).unwrap();
         match reused {
-            RelayToDesktop::HelloOk { device_key, key_expires_at, .. } => {
+            RelayToDesktop::HelloOk {
+                device_key,
+                key_expires_at,
+                ..
+            } => {
                 assert_eq!(device_key, None);
                 assert_eq!(key_expires_at, 0);
             }
@@ -802,7 +869,11 @@ mod tests {
     /// 用户只会在扫码之后才发现链接已经死了。
     #[test]
     fn room_frame_carries_expiry() {
-        let json = serde_json::to_string(&DesktopToRelay::RoomRefresh { code: "1".into(), view_only: false }).unwrap();
+        let json = serde_json::to_string(&DesktopToRelay::RoomRefresh {
+            code: "1".into(),
+            view_only: false,
+        })
+        .unwrap();
         assert!(json.contains(r#""t":"room_refresh""#), "{json}");
         let back: RelayToDesktop = serde_json::from_str(
             r#"{"t":"room","link":{"room":"r","key":"k","url":"u"},"view_only":false,"expires_at":999}"#,
@@ -914,17 +985,17 @@ mod tests {
         assert!(state.contains(r#""t":"models_state""#), "{state}");
         assert!(state.contains(r#""revision":3"#), "{state}");
 
-        let pushed = serde_json::to_string(&RelayToDesktop::ModelsPushed { revision: 4, at: 5 }).unwrap();
+        let pushed =
+            serde_json::to_string(&RelayToDesktop::ModelsPushed { revision: 4, at: 5 }).unwrap();
         assert!(pushed.contains(r#""t":"models_pushed""#), "{pushed}");
         assert!(pushed.contains(r#""revision":4"#), "{pushed}");
 
-        let conflict =
-            serde_json::to_string(&RelayToDesktop::ModelsConflict {
-                revision: 9,
-                updated_at: 10,
-                updated_by: "d2".into(),
-            })
-            .unwrap();
+        let conflict = serde_json::to_string(&RelayToDesktop::ModelsConflict {
+            revision: 9,
+            updated_at: 10,
+            updated_by: "d2".into(),
+        })
+        .unwrap();
         assert!(conflict.contains(r#""t":"models_conflict""#), "{conflict}");
         assert!(conflict.contains(r#""revision":9"#), "{conflict}");
 
@@ -948,7 +1019,12 @@ mod tests {
         )
         .unwrap();
         match state {
-            RelayToDesktop::ModelsState { revision, payload, updated_at, updated_by } => {
+            RelayToDesktop::ModelsState {
+                revision,
+                payload,
+                updated_at,
+                updated_by,
+            } => {
                 assert_eq!(revision, 2);
                 assert_eq!(payload, "abc");
                 assert_eq!(updated_at, 100);
@@ -962,7 +1038,11 @@ mod tests {
         )
         .unwrap();
         match conflict {
-            RelayToDesktop::ModelsConflict { revision, updated_at, updated_by } => {
+            RelayToDesktop::ModelsConflict {
+                revision,
+                updated_at,
+                updated_by,
+            } => {
                 assert_eq!(revision, 8);
                 assert_eq!(updated_at, 200);
                 assert_eq!(updated_by, "d9");

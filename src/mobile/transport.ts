@@ -589,9 +589,9 @@ export class RemoteTransport {
     }
   }
 
-  /** 往指定会话下发一行 omp NDJSON。断连时静默丢弃：界面会走重连补齐。 */
-  sendToTab(tab: string, payload: string): void {
-    this.send({ t: 'data', tab, payload })
+  /** 往指定会话下发一行 omp NDJSON。返回是否进入发送队列；断线/未握手为 false。 */
+  sendToTab(tab: string, payload: string): boolean {
+    return this.send({ t: 'data', tab, payload })
   }
 
   /**
@@ -639,15 +639,17 @@ export class RemoteTransport {
     this.send({ t: 'auth', code: code.trim() })
   }
 
-  private send(frame: PhoneOutbound): void {
-    if (frame.t === 'data' && this.wrapState !== 'ready') return
+  private send(frame: PhoneOutbound): boolean {
+    if (frame.t === 'data' && this.wrapState !== 'ready') return false
     if (frame.t !== 'data') {
       if (this.socket?.readyState === WebSocket.OPEN) {
         this.socket.send(JSON.stringify(frame))
+        return true
       }
-      return
+      return false
     }
     const socket = this.socket
+    if (socket?.readyState !== WebSocket.OPEN) return false
     const secret = this.contentSecret
     this.writeQueue = this.writeQueue.then(async () => {
       if (socket !== this.socket || socket?.readyState !== WebSocket.OPEN) return
@@ -657,6 +659,7 @@ export class RemoteTransport {
     }).catch(() => {
       this.handlers.onState('error', '会话加密失败，请重新连接')
     })
+    return true
   }
 
   disconnect(): void {

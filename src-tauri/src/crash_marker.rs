@@ -62,8 +62,15 @@ fn marker_content() -> String {
 /// 标记文件的 (写入时刻, 进程创建时刻)；都取不到时返回 (0, None)
 fn parse_marker(text: &str) -> (u64, Option<u64>) {
     let mut lines = text.lines();
-    let epoch = lines.next().unwrap_or("").trim().parse::<u64>().unwrap_or(0);
-    let created = lines.next().and_then(|line| line.trim().parse::<u64>().ok());
+    let epoch = lines
+        .next()
+        .unwrap_or("")
+        .trim()
+        .parse::<u64>()
+        .unwrap_or(0);
+    let created = lines
+        .next()
+        .and_then(|line| line.trim().parse::<u64>().ok());
     (epoch, created)
 }
 
@@ -86,9 +93,7 @@ fn other_markers(dir: &Path) -> Vec<PathBuf> {
         .map(|entry| entry.path())
         .filter(|path| {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            name.starts_with(MARKER_PREFIX)
-                && name.ends_with(MARKER_SUFFIX)
-                && path != &mine
+            name.starts_with(MARKER_PREFIX) && name.ends_with(MARKER_SUFFIX) && path != &mine
         })
         .collect()
 }
@@ -96,7 +101,9 @@ fn other_markers(dir: &Path) -> Vec<PathBuf> {
 /// 从文件名里取出 pid
 fn pid_from_name(path: &Path) -> Option<u32> {
     let name = path.file_name()?.to_str()?;
-    let digits = name.strip_prefix(MARKER_PREFIX)?.strip_suffix(MARKER_SUFFIX)?;
+    let digits = name
+        .strip_prefix(MARKER_PREFIX)?
+        .strip_suffix(MARKER_SUFFIX)?;
     digits.parse().ok()
 }
 
@@ -183,7 +190,9 @@ fn process_creation_millis(pid: u32) -> Option<u64> {
     // FILETIME 是「1601-01-01 起的 100ns 数」→ Unix 毫秒
     let ticks = ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64;
     const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
-    ticks.checked_sub(EPOCH_DIFF_100NS).map(|since| since / 10_000)
+    ticks
+        .checked_sub(EPOCH_DIFF_100NS)
+        .map(|since| since / 10_000)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -496,10 +505,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_millis())
             .unwrap_or(0);
-        let _ = std::fs::write(
-            &path,
-            format!("{epoch}\n{}", created.saturating_sub(1)),
-        );
+        let _ = std::fs::write(&path, format!("{epoch}\n{}", created.saturating_sub(1)));
 
         let findings = collect_leftovers(&dir);
 
@@ -557,7 +563,10 @@ mod tests {
         assert!(!marker_path(&dir).exists(), "正常退出后标记应被删除");
 
         // 第二次启动：没有残留，仍不该报异常
-        assert!(mark_started(&dir).is_empty(), "正常退出后重启不该报异常退出");
+        assert!(
+            mark_started(&dir).is_empty(),
+            "正常退出后重启不该报异常退出"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

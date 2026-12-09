@@ -21,7 +21,9 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::minimax_reset::{load_credentials, read_json, gateway_headers, GATEWAY_ORIGIN, GATEWAY_TIMEOUT_SEC};
+use super::minimax_reset::{
+    gateway_headers, load_credentials, read_json, GATEWAY_ORIGIN, GATEWAY_TIMEOUT_SEC,
+};
 
 /// 与重置券同一网关、同一套抓取的登录态；两个常量都取自 minimax_reset 以免两处漂移。
 const CREDIT_ORIGIN: &str = GATEWAY_ORIGIN;
@@ -197,7 +199,11 @@ fn read_op_credits(body: &Value) -> Option<OpCredits> {
             .get("free_remaining_amount")
             .or_else(|| summary.get("free_credit")),
     )?;
-    Some(OpCredits { total, purchased, free })
+    Some(OpCredits {
+        total,
+        purchased,
+        free,
+    })
 }
 
 /// 拉 MiniMax Code 账户积分池。
@@ -221,7 +227,10 @@ async fn fetch_op_credits(provider_id: &str) -> (bool, Option<OpCredits>) {
     };
     let response = crate::http::client()
         .post(format!("{origin}{MEMBERSHIP_PATH}"))
-        .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", auth.token))
+        .header(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {}", auth.token),
+        )
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .timeout(Duration::from_secs(TIMEOUT_SEC))
         .body("{}")
@@ -356,7 +365,10 @@ mod tests {
 
     /// read_credit 只解析响应体，账号标识单独从凭据取，测试用空凭据即可。
     fn parse(body: Value) -> CreditStatus {
-        read_credit(&body, &super::super::minimax_reset::MinimaxCredentials::default())
+        read_credit(
+            &body,
+            &super::super::minimax_reset::MinimaxCredentials::default(),
+        )
     }
 
     #[test]
@@ -446,14 +458,26 @@ mod tests {
     #[test]
     fn fallback_echo_falls_back_to_requested_value() {
         let body = json!({"base_resp": {"status_code": 0, "status_msg": "success"}});
-        assert!(read_fallback_echo(&body, true), "缺字段时应回落到请求值 true");
-        assert!(!read_fallback_echo(&body, false), "缺字段时应回落到请求值 false");
+        assert!(
+            read_fallback_echo(&body, true),
+            "缺字段时应回落到请求值 true"
+        );
+        assert!(
+            !read_fallback_echo(&body, false),
+            "缺字段时应回落到请求值 false"
+        );
         // 字段存在但不是 bool（序列化漂移）同样回落
         let drifted = json!({"token_plan_credit_fallback_enabled": "true"});
-        assert!(read_fallback_echo(&drifted, true), "非 bool 时应回落到请求值 true");
+        assert!(
+            read_fallback_echo(&drifted, true),
+            "非 bool 时应回落到请求值 true"
+        );
         // 回读值本身有效时必须以它为准（请求 true、服务端回 false → false）
         let echoed = json!({"token_plan_credit_fallback_enabled": false});
-        assert!(!read_fallback_echo(&echoed, true), "有效回读值应优先于请求值");
+        assert!(
+            !read_fallback_echo(&echoed, true),
+            "有效回读值应优先于请求值"
+        );
     }
 
     /// 账户积分池：服务端给字符串小数，取整数部分（与 MiniMax Code 的显示一致）。
@@ -469,7 +493,11 @@ mod tests {
         });
         assert_eq!(
             read_op_credits(&body),
-            Some(OpCredits { total: 20903, purchased: 8531, free: 12371 })
+            Some(OpCredits {
+                total: 20903,
+                purchased: 8531,
+                free: 12371
+            })
         );
     }
 
@@ -485,7 +513,11 @@ mod tests {
         });
         assert_eq!(
             read_op_credits(&body),
-            Some(OpCredits { total: 1200, purchased: 800, free: 400 })
+            Some(OpCredits {
+                total: 1200,
+                purchased: 800,
+                free: 400
+            })
         );
     }
 
@@ -514,7 +546,11 @@ mod tests {
         });
         assert_eq!(
             read_op_credits(&body),
-            Some(OpCredits { total: 8531, purchased: 8531, free: 0 })
+            Some(OpCredits {
+                total: 8531,
+                purchased: 8531,
+                free: 0
+            })
         );
     }
 
@@ -530,7 +566,11 @@ mod tests {
         });
         assert_eq!(
             read_op_credits(&body),
-            Some(OpCredits { total: 1000, purchased: 1200, free: 0 })
+            Some(OpCredits {
+                total: 1000,
+                purchased: 1200,
+                free: 0
+            })
         );
     }
 
@@ -538,11 +578,23 @@ mod tests {
     /// 两路凭据独立，这是「积分只显示一部分」的主因。
     #[test]
     fn session_failure_keeps_code_credit_pool() {
-        let pool = OpCredits { total: 20903, purchased: 8531, free: 12371 };
-        let status = compose_status(Err("尚未获取 minimax 的 MiniMax 登录信息".into()), true, Some(pool.clone()));
+        let pool = OpCredits {
+            total: 20903,
+            purchased: 8531,
+            free: 12371,
+        };
+        let status = compose_status(
+            Err("尚未获取 minimax 的 MiniMax 登录信息".into()),
+            true,
+            Some(pool.clone()),
+        );
         assert!(!status.session_authed, "会话缺失必须如实标记");
         assert!(status.session_error.contains("MiniMax 登录信息"));
-        assert_eq!(status.op_credits, Some(pool), "积分池不得被会话失败连带清掉");
+        assert_eq!(
+            status.op_credits,
+            Some(pool),
+            "积分池不得被会话失败连带清掉"
+        );
         assert!(status.code_authed);
         assert_eq!(status.remaining_credits, 0);
     }

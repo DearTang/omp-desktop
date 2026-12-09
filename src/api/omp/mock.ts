@@ -50,6 +50,9 @@ function response(tabId: string, id: unknown, ok: boolean, payload?: EventPayloa
 /** 预览用房间。开房成功后是它，关掉远程后置 null。 */
 const MOCK_ROOM: EventPayload = { room: 'r1', key: 'k1', url: 'https://relay.example.com/r/r1#k1' }
 
+/** 浏览器预览首次启动即显示说明，选择保存在当前页面会话内。 */
+const mockTelemetry = { enabled: true, consentRequired: true, pending: 0 }
+
 /**
  * 远程控制的预览快照。字段名与 Rust 侧 `RemoteSnapshot` 一致——
  * 注册码 / 自定义验证码是明文回显的（用户自己填的，界面要能核对），
@@ -1470,6 +1473,12 @@ function mockQuotaQueryTest(args: EventPayload): EventPayload {
 export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promise<T> {
   const tabId = String(args.tabId ?? '')
   switch (cmd) {
+    case 'desktop_activity_latest':
+      // 浏览器预览没有真实浮窗：返回一条示例，用于核对提示卡样式
+      return { session: '预览会话 · 桌面操作', action: '点击', target: 'ref 42（保存按钮）' } as unknown as T
+    case 'desktop_activity_show':
+    case 'desktop_activity_hide':
+      return null as unknown as T
     case 'agent_start': {
       const remote = args.remoteHostId != null
       remoteTabs.set(tabId, remote)
@@ -1638,6 +1647,9 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
                 status: 'complete',
                 createdAt: Date.now(),
                 updatedAt: Date.now(),
+                ...(parsed.inject === true
+                  ? { inject: '预览：这是从侧问回答里提取的可注入指令。' }
+                  : {}),
               },
             })
           })
@@ -1803,9 +1815,9 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
         available: true,
         daemonPid: 24320,
         units: [
-          { id: 'lsp-1', kind: 'lsp', label: 'typescript-language-server', state: 'ready', scopeKind: 'project', scopeName: 'F:/demo', pids: [20344], leases: 1, idleMs: 300000, idleAt: null, idleOverdue: false },
-          { id: 'mcp-1', kind: 'mcp', label: 'mcp obsidian', state: 'ready', scopeKind: 'project', scopeName: 'G:/vault', pids: [45288], leases: 0, idleMs: 300000, idleAt: 1, idleOverdue: true },
-          { id: 'browser-1', kind: 'proc', label: 'Shared headless Chromium', state: 'ready', scopeKind: 'project', scopeName: 'F:/demo', pids: [40296], leases: 0, idleMs: 3000, idleAt: null, idleOverdue: false },
+          { id: 'lsp-1', kind: 'lsp', label: 'typescript-language-server', state: 'ready', scopeKind: 'project', scopeName: 'F:/demo', pids: [20344], workingSetBytes: 96 * 1024 * 1024, leases: 1, idleMs: 300000, idleAt: null, idleOverdue: false },
+          { id: 'mcp-1', kind: 'mcp', label: 'mcp obsidian', state: 'ready', scopeKind: 'project', scopeName: 'G:/vault', pids: [45288], workingSetBytes: 128 * 1024 * 1024, leases: 0, idleMs: 300000, idleAt: 1, idleOverdue: true },
+          { id: 'browser-1', kind: 'proc', label: 'Shared headless Chromium', state: 'ready', scopeKind: 'project', scopeName: 'F:/demo', pids: [40296], workingSetBytes: 412 * 1024 * 1024, leases: 0, idleMs: 3000, idleAt: null, idleOverdue: false },
         ],
       } as T
     }
@@ -2001,6 +2013,29 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
     }
     case 'install_app_update':
       // 预览模式不落盘、不退出应用：直接按成功回执（真实安装必然退出进程）
+      return undefined as T
+    case 'telemetry_get':
+      return {
+        enabled: mockTelemetry.enabled,
+        consentRequired: mockTelemetry.consentRequired,
+        configured: false,
+        locked: false,
+        installationId: '0123456789abcdef0123456789abcdef',
+        pending: mockTelemetry.pending,
+        lastSentAt: 0,
+        lastError: '',
+      } as T
+    case 'telemetry_set':
+      mockTelemetry.consentRequired = false
+      mockTelemetry.enabled = Boolean(args.enabled)
+      mockTelemetry.pending = 0
+      return await invokeMock<T>('telemetry_get')
+    case 'telemetry_acknowledge':
+      mockTelemetry.consentRequired = false
+      mockTelemetry.enabled = Boolean(args.enabled)
+      mockTelemetry.pending = 0
+      return await invokeMock<T>('telemetry_get')
+    case 'telemetry_record_error':
       return undefined as T
     case 'app_log_dir':
       return 'C:\\Users\\you\\AppData\\Local\\com.argustang.ompdesktop\\logs' as T
@@ -2462,6 +2497,29 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
         exitCode: 0,
         error: '',
       } as T
+    case 'cc_safety_net_state':
+      return {
+        installed: true,
+        version: '2.9.2',
+        level: 'standard',
+        policyPath: '~/.cc-safety-net/policy.json',
+        executablePath: 'C:/Users/you/.omp/plugins/node_modules/.bin/cc-safety-net.exe',
+        keyConfigured: true,
+        signingKeyPath: 'C:\\Users\\you\\.omp-update-key.pem',
+        probeAllowed: false,
+        exactAllowPath: false,
+        ruleId: 'secret.ext.pem',
+        reason: 'Access to a sensitive path is not allowed.',
+        detail: '发布签名私钥仍受 secret.ext.pem 保护。',
+      } as T
+    case 'cc_safety_net_open_gui':
+      return undefined as T
+    case 'cc_safety_net_create_proposal':
+      return {
+        proposalPath: 'C:\\Users\\you\\AppData\\Local\\com.argustang.ompdesktop\\cc-safety-net\\ompdesktop-policy-proposal.json',
+        applyCommand: 'cc-safety-net policy apply "C:/Users/you/AppData/Local/com.argustang.ompdesktop/cc-safety-net/ompdesktop-policy-proposal.json" --global',
+        checkOutput: 'Changes (1):\nsecret_protection.allow_paths: (unset) -> ["C:/Users/you/.omp-update-key.pem"]',
+      } as T
     case 'skill_security_state':
       return {
         records: [],
@@ -2690,6 +2748,27 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
       return { ok: true, output: '（预览模式）', exitCode: 0 } as T
     case 'git_operation':
       return { ok: true, output: '（预览模式）', exitCode: 0 } as T
+    case 'git_checkpoint_snapshot':
+      return `refs/omp/checkpoints/${String(args.name ?? 'session/baseline')}` as T
+    case 'git_checkpoint_chain':
+      return {
+        sessionKey: String(args.session ?? 'session'),
+        entries: [
+          { name: `${String(args.session ?? 'session')}/baseline`, refName: `refs/omp/checkpoints/${String(args.session ?? 'session')}/baseline`, treeOid: 'baseline', createdAt: Date.now() * 1_000_000, kind: 'baseline', files: [] },
+          { name: `${String(args.session ?? 'session')}/after`, refName: `refs/omp/checkpoints/${String(args.session ?? 'session')}/after`, treeOid: 'after', createdAt: Date.now() * 1_000_000, kind: 'after', files: [] },
+        ],
+        history: [],
+      } as T
+    case 'git_checkpoint_record_rewind':
+    case 'git_checkpoint_drop_rewind':
+      return { ok: true, output: '（预览模式）', exitCode: 0 } as T
+    case 'git_checkpoint_preview':
+      return (Array.isArray(args.paths) ? args.paths : []).map((path) => ({
+        path: String(path),
+        state: 'safe',
+      })) as T
+    case 'git_checkpoint_rewind':
+      return { ok: true, output: '（预览模式）', files: [] } as T
     case 'git_worktree_list': {
       const list = [
         {

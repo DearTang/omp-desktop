@@ -60,7 +60,10 @@ static PTY_START_LOCK: Mutex<()> = Mutex::new(());
 /// spawn 之后的任何早退都必须终止子进程：Rust 的 Child 不带 kill-on-drop，
 /// 直接 drop 会留下一个没人管的 shell 进程。守卫里同时带上 Job，让早退也走
 /// 整树终止（Job 兜住 shell 的后代，KillOnDrop 只杀 shell 本身）。
-struct KillOnDrop(Option<Box<dyn portable_pty::Child + Send + Sync>>, Option<SessionJob>);
+struct KillOnDrop(
+    Option<Box<dyn portable_pty::Child + Send + Sync>>,
+    Option<SessionJob>,
+);
 
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
@@ -117,7 +120,10 @@ fn terminate_session_before(session: &PtySession, deadline: std::time::Instant) 
     }
     let _ = lock(&session.child).kill();
     loop {
-        let exited = lock(&session.child).try_wait().map(|status| status.is_some()).unwrap_or(true);
+        let exited = lock(&session.child)
+            .try_wait()
+            .map(|status| status.is_some())
+            .unwrap_or(true);
         let job_empty = match &session.job {
             Some(job) => match job.active_processes() {
                 Ok(active) => active == 0,
@@ -208,26 +214,30 @@ fn pty_start_impl(
         .unwrap_or_else(|| default_shell().to_string());
     log::info!(
         "终端启动 tab={tab_id} shell={shell} cwd={}",
-        cwd.as_deref().map(str::trim).filter(|v| !v.is_empty()).unwrap_or("-")
+        cwd.as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("-")
     );
 
     let mut command = CommandBuilder::new(&shell);
     for arg in shell_args(&shell) {
         command.arg(arg);
     }
-    if let Some(dir) = cwd.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+    if let Some(dir) = cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
         if Path::new(dir).is_dir() {
             command.cwd(dir);
         }
     }
 
-    let child = pair
-        .slave
-        .spawn_command(command)
-        .map_err(|e| {
-            log::error!("启动 shell 失败 tab={tab_id} shell={shell}: {e}");
-            format!("启动 shell 失败：{e}")
-        })?;
+    let child = pair.slave.spawn_command(command).map_err(|e| {
+        log::error!("启动 shell 失败 tab={tab_id} shell={shell}: {e}");
+        format!("启动 shell 失败：{e}")
+    })?;
     drop(pair.slave);
     // 越早挂 Job 越好：挂上之前 shell 已经能派生后代（例如 profile 里的启动命令），
     // 那部分若漏挂在 Job 外，退出时就收不回来了。
@@ -235,22 +245,17 @@ fn pty_start_impl(
     // 取读写端的任何一步失败都会走 ? 早退，先挂上 kill-on-drop 兜住子进程
     let mut guard = KillOnDrop(Some(child), job);
 
-    let reader = pair
-        .master
-        .try_clone_reader()
-        .map_err(|e| {
-            log::error!("读取终端失败 tab={tab_id}: {e}");
-            format!("读取终端失败：{e}")
-        })?;
-    let writer = pair
-        .master
-        .take_writer()
-        .map_err(|e| {
-            log::error!("写入终端失败 tab={tab_id}: {e}");
-            format!("写入终端失败：{e}")
-        })?;
+    let reader = pair.master.try_clone_reader().map_err(|e| {
+        log::error!("读取终端失败 tab={tab_id}: {e}");
+        format!("读取终端失败：{e}")
+    })?;
+    let writer = pair.master.take_writer().map_err(|e| {
+        log::error!("写入终端失败 tab={tab_id}: {e}");
+        format!("写入终端失败：{e}")
+    })?;
 
-    let master: Arc<Mutex<Box<dyn portable_pty::MasterPty + Send>>> = Arc::new(Mutex::new(pair.master));
+    let master: Arc<Mutex<Box<dyn portable_pty::MasterPty + Send>>> =
+        Arc::new(Mutex::new(pair.master));
 
     // 读线程只负责把输出搬完；退出事件由 watcher 线程发（见下），避免同一次退出前端收到两条
     let output_app = app.clone();
@@ -489,7 +494,10 @@ mod tests {
         let session = spawn_session("ping -n 30 127.0.0.1 >NUL");
         assert!(terminate_session(&session));
         assert_eq!(
-            session.job.as_ref().and_then(|job| job.active_processes().ok()),
+            session
+                .job
+                .as_ref()
+                .and_then(|job| job.active_processes().ok()),
             Some(0)
         );
     }

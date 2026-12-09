@@ -113,27 +113,29 @@ fn newapi_request(source: &QuotaSource) -> HttpRequestSpec {
             format!("{}/api/user/self", base_url.trim_end_matches('/'))
         },
         headers,
-        auth_header: if cookie_session { "none".into() } else { "bearer".into() },
+        auth_header: if cookie_session {
+            "none".into()
+        } else {
+            "bearer".into()
+        },
         timeout_sec: 10,
         plan_name: vec!["data.group".into(), "data.plan_name".into()],
         account_label: vec!["data.username".into(), "data.email".into()],
-        metrics: vec![
-            MetricSpec {
-                key: "balance".into(),
-                kind: "amount".into(),
-                window: "none".into(),
-                unit: "USD".into(),
-                remaining: PathSpec {
-                    paths: vec!["data.quota".into(), "data.balance".into()],
-                    scale,
-                },
-                used: PathSpec {
-                    paths: vec!["data.used_quota".into()],
-                    scale,
-                },
-                ..Default::default()
+        metrics: vec![MetricSpec {
+            key: "balance".into(),
+            kind: "amount".into(),
+            window: "none".into(),
+            unit: "USD".into(),
+            remaining: PathSpec {
+                paths: vec!["data.quota".into(), "data.balance".into()],
+                scale,
             },
-        ],
+            used: PathSpec {
+                paths: vec!["data.used_quota".into()],
+                scale,
+            },
+            ..Default::default()
+        }],
         // 中转站的周用量是**参考档**：它不是这个站的主配额（主配额是余额），
         // 打满也不构成「这家不能用了」。放补充指标，悬浮球与自动切换都不受影响。
         supplements: vec![MetricSpec {
@@ -142,7 +144,10 @@ fn newapi_request(source: &QuotaSource) -> HttpRequestSpec {
             window: "week".into(),
             unit: "%".into(),
             used_percent: PathSpec {
-                paths: vec!["data.week_usage_percent".into(), "data.week_percentage".into()],
+                paths: vec![
+                    "data.week_usage_percent".into(),
+                    "data.week_percentage".into(),
+                ],
                 scale: None,
             },
             resets_at: PathSpec {
@@ -189,7 +194,17 @@ fn jwt_account_label(api_key: &str) -> String {
 /// - `TOKENS_LIMIT` + unit=3 + number=5 → 每 5 小时 token 窗；
 /// - `TOKENS_LIMIT` + unit=6 → 每周 token 窗；
 /// - `TIME_LIMIT` → 月度工具（MCP）调用次数。
-fn limit_slot(ltype: &str, unit: Option<i64>, number: Option<i64>) -> (&'static str, &'static str, &'static str, &'static str, &'static str) {
+fn limit_slot(
+    ltype: &str,
+    unit: Option<i64>,
+    number: Option<i64>,
+) -> (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+) {
     match (ltype, unit, number) {
         ("TIME_LIMIT", _, _) => ("month", "count", "次", "month", "工具调用"),
         ("TOKENS_LIMIT", Some(3), Some(5)) | ("TOKENS_LIMIT", Some(3), None) => {
@@ -206,7 +221,10 @@ fn limit_slot(ltype: &str, unit: Option<i64>, number: Option<i64>) -> (&'static 
 /// `baseUrl` 留空时按站点取默认值，填了就用它（自建网关 / 联调用）。
 ///
 /// 返回 `(快照, 原始响应)`：第二项供自定义提取脚本重解析用（见 [`super::query`]）。
-pub async fn query_zhipu(source: &QuotaSource, credential: &str) -> Result<(QuotaSnapshot, Value), String> {
+pub async fn query_zhipu(
+    source: &QuotaSource,
+    credential: &str,
+) -> Result<(QuotaSnapshot, Value), String> {
     let api_key = credential.trim();
     if api_key.is_empty() {
         return Err("请先填写 API Key".into());
@@ -422,11 +440,15 @@ fn minimax_window(
 /// 两个窗口各自按状态门控：只有 3（不限量）不展示，2（已耗尽）必须保留——
 /// 无周限额的套餐该字段为 3 且 remaining 恒 100，展示出来就是一条假数据。
 fn minimax_metrics(body: &Value) -> Vec<QuotaMetric> {
-    let Some(item) = body.get("model_remains").and_then(Value::as_array).and_then(|items| {
-        items
-            .iter()
-            .find(|item| item.get("model_name").and_then(Value::as_str) == Some("general"))
-    }) else {
+    let Some(item) = body
+        .get("model_remains")
+        .and_then(Value::as_array)
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|item| item.get("model_name").and_then(Value::as_str) == Some("general"))
+        })
+    else {
         return Vec::new();
     };
     let mut metrics = Vec::new();
@@ -463,11 +485,15 @@ fn minimax_metrics(body: &Value) -> Vec<QuotaMetric> {
 ///
 /// 门控与百分比兜底同 Key 通道：只有 3（不限量）不展示，2（已耗尽）保留并落到 100%。
 fn minimax_console_metrics(body: &Value) -> Vec<QuotaMetric> {
-    let Some(item) = body.get("model_remains").and_then(Value::as_array).and_then(|items| {
-        items
-            .iter()
-            .find(|item| item.get("model_name").and_then(Value::as_str) == Some("general"))
-    }) else {
+    let Some(item) = body
+        .get("model_remains")
+        .and_then(Value::as_array)
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|item| item.get("model_name").and_then(Value::as_str) == Some("general"))
+        })
+    else {
         return Vec::new();
     };
     let mut metrics = Vec::new();
@@ -499,12 +525,7 @@ fn minimax_console_metrics(body: &Value) -> Vec<QuotaMetric> {
 fn loose_percent(item: &Value, field: &str) -> Option<f64> {
     match item.get(field) {
         Some(Value::Number(number)) => number.as_f64(),
-        Some(Value::String(text)) => text
-            .trim()
-            .trim_end_matches('%')
-            .trim()
-            .parse::<f64>()
-            .ok(),
+        Some(Value::String(text)) => text.trim().trim_end_matches('%').trim().parse::<f64>().ok(),
         _ => None,
     }
 }
@@ -643,7 +664,11 @@ fn minimax_key_error(code: i64, msg: &str) -> String {
 /// `1004 cookie is missing, log in again` —— 文案是服务端误导性的通用话术），
 /// 不能照抄会话通道的判据说「请去登录控制台」：用户会去查一个根本没问题的
 /// 登录态。
-async fn query_minimax_by_key(source: &QuotaSource, root: &str, api_key: &str) -> Result<(QuotaSnapshot, Value), String> {
+async fn query_minimax_by_key(
+    source: &QuotaSource,
+    root: &str,
+    api_key: &str,
+) -> Result<(QuotaSnapshot, Value), String> {
     if api_key.is_empty() {
         return Err("请先填写 API Key".into());
     }
@@ -766,7 +791,10 @@ async fn query_minimax_by_session(
             snapshot.metrics.push(credit_metric(&credit));
         }
         if let Some(object) = raw.as_object_mut() {
-            object.insert("credit".into(), serde_json::to_value(&credit).unwrap_or(Value::Null));
+            object.insert(
+                "credit".into(),
+                serde_json::to_value(&credit).unwrap_or(Value::Null),
+            );
         }
     }
     Ok((snapshot, raw))
@@ -820,7 +848,10 @@ mod tests {
     fn jwt_label_reads_email_then_user_id() {
         let encode = |raw: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
         assert_eq!(
-            jwt_account_label(&format!("h.{}.s", encode(br#"{"email":"a@b.c","user_id":"7"}"#))),
+            jwt_account_label(&format!(
+                "h.{}.s",
+                encode(br#"{"email":"a@b.c","user_id":"7"}"#)
+            )),
             "a@b.c"
         );
         assert_eq!(
@@ -843,7 +874,10 @@ mod tests {
         let mut source = QuotaSource::default();
         assert_eq!(newapi_request(&source).url, "{{baseUrl}}/api/user/self");
         source.base_url = "https://relay.example.com/".into();
-        assert_eq!(newapi_request(&source).url, "https://relay.example.com/api/user/self");
+        assert_eq!(
+            newapi_request(&source).url,
+            "https://relay.example.com/api/user/self"
+        );
     }
 
     #[test]
@@ -857,7 +891,10 @@ mod tests {
         );
         source.extra_vars.insert("userId".into(), "42".into());
         assert_eq!(
-            newapi_request(&source).headers.get("New-Api-User").map(String::as_str),
+            newapi_request(&source)
+                .headers
+                .get("New-Api-User")
+                .map(String::as_str),
             Some("{{userId}}")
         );
     }
@@ -873,8 +910,14 @@ mod tests {
             ..Default::default()
         };
         let spec = newapi_request(&source);
-        assert_eq!(spec.headers.get("Cookie").map(String::as_str), Some("{{token}}"));
-        assert_eq!(spec.auth_header, "none", "登录器会话不许再注入 Authorization");
+        assert_eq!(
+            spec.headers.get("Cookie").map(String::as_str),
+            Some("{{token}}")
+        );
+        assert_eq!(
+            spec.auth_header, "none",
+            "登录器会话不许再注入 Authorization"
+        );
         assert_eq!(
             spec.headers.get("New-Api-User").map(String::as_str),
             Some("{{userId}}"),
@@ -884,7 +927,9 @@ mod tests {
         // token 版不受影响：仍是 Bearer、没有 Cookie 头
         let token_source = QuotaSource {
             preset: PRESET_NEWAPI.into(),
-            extra_vars: [("userId".to_string(), "42".to_string())].into_iter().collect(),
+            extra_vars: [("userId".to_string(), "42".to_string())]
+                .into_iter()
+                .collect(),
             ..Default::default()
         };
         let token_spec = newapi_request(&token_source);
@@ -903,8 +948,14 @@ mod tests {
             ..Default::default()
         };
         let spec = newapi_request(&source);
-        assert_eq!(spec.auth_header, "bearer", "Bearer 型登录器仍走 Authorization");
-        assert!(!spec.headers.contains_key("Cookie"), "裸 token 不进 Cookie 头");
+        assert_eq!(
+            spec.auth_header, "bearer",
+            "Bearer 型登录器仍走 Authorization"
+        );
+        assert!(
+            !spec.headers.contains_key("Cookie"),
+            "裸 token 不进 Cookie 头"
+        );
         assert_eq!(
             spec.headers.get("New-Api-User").map(String::as_str),
             Some("{{userId}}"),
@@ -921,7 +972,10 @@ mod tests {
             base_url: "https://relay.example.com".into(),
             ..Default::default()
         };
-        assert_eq!(resolve_request(&source).url, "https://relay.example.com/api/user/self");
+        assert_eq!(
+            resolve_request(&source).url,
+            "https://relay.example.com/api/user/self"
+        );
     }
 
     #[test]
@@ -990,8 +1044,15 @@ mod tests {
         let metrics = minimax_console_metrics(&body);
         assert_eq!(metrics.len(), 2, "5 小时 + 周");
         assert_eq!(metrics[0].key, "fiveHour");
-        assert_eq!(metrics[0].used_percent, Some(10.0), "会话端点已是已用语义，直接取");
-        assert!(!metrics[0].resets_at.is_empty(), "end_time 要能解析成重置时刻");
+        assert_eq!(
+            metrics[0].used_percent,
+            Some(10.0),
+            "会话端点已是已用语义，直接取"
+        );
+        assert!(
+            !metrics[0].resets_at.is_empty(),
+            "end_time 要能解析成重置时刻"
+        );
         assert_eq!(metrics[1].key, "week");
         assert_eq!(metrics[1].used_percent, Some(92.0));
         assert!(!metrics[1].resets_at.is_empty());
@@ -1019,7 +1080,10 @@ mod tests {
         assert_eq!(metrics[0].key, "week");
 
         // 旧端点的字段名在这里是普通缺失，不解析出任何档
-        assert!(minimax_console_metrics(&json!({ "model_remains": [minimax_general(json!({}))] })).is_empty());
+        assert!(
+            minimax_console_metrics(&json!({ "model_remains": [minimax_general(json!({}))] }))
+                .is_empty()
+        );
         assert!(minimax_console_metrics(&json!({ "quotas": [] })).is_empty());
         assert!(minimax_console_metrics(&json!({})).is_empty());
     }
@@ -1052,7 +1116,10 @@ mod tests {
     fn key_channel_1004_is_reported_as_key_problem() {
         let msg = minimax_key_error(1004, "cookie is missing, log in again");
         assert!(msg.contains("该 Key 无效"), "Key 通道文案：{msg}");
-        assert!(!msg.contains("登录"), "Key 通道不该把用户引去登录控制台：{msg}");
+        assert!(
+            !msg.contains("登录"),
+            "Key 通道不该把用户引去登录控制台：{msg}"
+        );
         // 其它码照旧
         assert!(minimax_key_error(1016, "invalid api key").contains("1016"));
     }
@@ -1088,10 +1155,18 @@ mod tests {
         assert_eq!(metrics[0].used_percent, Some(60.0));
         assert_eq!(metrics[0].kind, "percent");
         assert_eq!(metrics[0].total, Some(100.0));
-        assert!(metrics[0].resets_at.starts_with("2025-09-27T"), "end_time 毫秒时间戳 {}", metrics[0].resets_at);
+        assert!(
+            metrics[0].resets_at.starts_with("2025-09-27T"),
+            "end_time 毫秒时间戳 {}",
+            metrics[0].resets_at
+        );
         assert_eq!(metrics[1].key, "week");
         assert_eq!(metrics[1].used_percent, Some(24.5));
-        assert!(metrics[1].resets_at.starts_with("2025-10-04T"), "weekly_end_time 毫秒时间戳 {}", metrics[1].resets_at);
+        assert!(
+            metrics[1].resets_at.starts_with("2025-10-04T"),
+            "weekly_end_time 毫秒时间戳 {}",
+            metrics[1].resets_at
+        );
     }
 
     #[test]
@@ -1104,7 +1179,11 @@ mod tests {
         });
         let metrics = minimax_metrics(&body);
         assert_eq!(metrics.len(), 2);
-        assert_eq!(metrics[0].used_percent, Some(70.0), "取的是 general 档而非 video");
+        assert_eq!(
+            metrics[0].used_percent,
+            Some(70.0),
+            "取的是 general 档而非 video"
+        );
     }
 
     #[test]
@@ -1215,7 +1294,11 @@ mod tests {
             "model_remains": [minimax_general(json!({ "current_interval_remaining_percent": -5.0 }))],
         });
         let metrics = minimax_metrics(&body);
-        assert_eq!(metrics[0].used_percent, Some(105.0), "超额用量透传，与智谱口径一致不做裁剪");
+        assert_eq!(
+            metrics[0].used_percent,
+            Some(105.0),
+            "超额用量透传，与智谱口径一致不做裁剪"
+        );
     }
 
     /// 积分余额合成 metric：三个绝对量都要带上，usedPercent 留给 normalize 推。
@@ -1236,8 +1319,14 @@ mod tests {
         assert_eq!(metric.used, Some(250.0));
         assert_eq!(metric.total, Some(1000.0));
         assert_eq!(metric.remaining, Some(750.0));
-        assert!(metric.used_percent.is_none(), "占比由 normalize 统一推，不在这里算");
-        assert!(metric.label.is_empty(), "label 留空 = 前端按 kind 推导，中文不写死在 Rust");
+        assert!(
+            metric.used_percent.is_none(),
+            "占比由 normalize 统一推，不在这里算"
+        );
+        assert!(
+            metric.label.is_empty(),
+            "label 留空 = 前端按 kind 推导，中文不写死在 Rust"
+        );
         assert_eq!(metric.unit, "积分");
     }
 

@@ -406,9 +406,17 @@ function extract(response) {
 /// Cookie 头都归它管），这里的地址块是**说明性**的：让脚本自解释。
 fn step_script(international: bool) -> String {
     let (site, api, console) = if international {
-        ("国际站", "https://api.stepfun.ai", "https://platform.stepfun.ai")
+        (
+            "国际站",
+            "https://api.stepfun.ai",
+            "https://platform.stepfun.ai",
+        )
     } else {
-        ("国内站", "https://api.stepfun.com", "https://platform.stepfun.com")
+        (
+            "国内站",
+            "https://api.stepfun.com",
+            "https://platform.stepfun.com",
+        )
     };
     format!(
         r#"// StepFun（阶跃星辰）Step Plan · {site}
@@ -672,9 +680,8 @@ mod tests {
                 "{preset} 的脚本缺 extract 入口"
             );
             // 空响应也要能跑（不抛）——用户保存前的试查询可能拿不到数据
-            run_extractor(&script, &json!({})).unwrap_or_else(|error| {
-                panic!("{preset} 的默认脚本在空响应下应能跑通：{error}")
-            });
+            run_extractor(&script, &json!({}))
+                .unwrap_or_else(|error| panic!("{preset} 的默认脚本在空响应下应能跑通：{error}"));
         }
     }
 
@@ -777,13 +784,20 @@ mod tests {
         assert_eq!(out.plan_name, "Plus");
         // 速率字段全 0 → 不产出 fiveHour / week 两档；订阅侧只剩 credits 一档
         assert_eq!(
-            out.metrics.iter().filter(|m| m.window == "month" || m.window == "fiveHour" || m.window == "week").count(),
+            out.metrics
+                .iter()
+                .filter(|m| m.window == "month" || m.window == "fiveHour" || m.window == "week")
+                .count(),
             1,
             "速率字段全 0 不构成窗口"
         );
         assert_eq!(out.metrics[0].key, "credits");
         assert_eq!(out.metrics[0].kind, "percent", "主档只讲占比");
-        assert_eq!(out.metrics[0].used_percent, Some(1.7950000000000002), "两桶汇总后的已用占比");
+        assert_eq!(
+            out.metrics[0].used_percent,
+            Some(1.7950000000000002),
+            "两桶汇总后的已用占比"
+        );
         // 绝对量进补充指标：已用 / 可用两档，标签说明口径
         assert_eq!(out.supplements.len(), 2, "已用积分 + 可用积分");
         assert_eq!(out.supplements[0].key, "creditsUsed");
@@ -806,7 +820,11 @@ mod tests {
         let out = run_extractor(&script, &coding).expect("Coding Plan 应提取成功");
         assert_eq!(out.metrics.len(), 2);
         assert_eq!(out.metrics[0].key, "fiveHour");
-        assert_eq!(out.metrics[0].used_percent, Some(25.0), "剩余 0.75 → 已用 25%");
+        assert_eq!(
+            out.metrics[0].used_percent,
+            Some(25.0),
+            "剩余 0.75 → 已用 25%"
+        );
         assert_eq!(out.metrics[1].key, "week");
         assert_eq!(out.metrics[1].used_percent, Some(50.0));
 
@@ -824,7 +842,11 @@ mod tests {
         assert_eq!(out.metrics.len(), 1);
         assert_eq!(out.metrics[0].key, "credits");
         assert_eq!(out.metrics[0].kind, "percent");
-        assert_eq!(out.metrics[0].used_percent, Some(50.0), "剩余 0.5 → 已用 50%");
+        assert_eq!(
+            out.metrics[0].used_percent,
+            Some(50.0),
+            "剩余 0.5 → 已用 50%"
+        );
         assert!(out.supplements.is_empty(), "桶不可信时不给绝对量");
 
         // Pro 档实测形状：订阅重置时刻给 0，真正有值的是桶上的 expire_at。
@@ -850,9 +872,21 @@ mod tests {
         assert_eq!(out.metrics[0].kind, "percent");
         assert_eq!(out.metrics[0].used_percent, Some(14.447267912500001));
         let expected = super::super::extract::timestamp_to_rfc3339(&json!(1796459196));
-        assert_eq!(out.metrics[0].resets_at, expected.unwrap(), "回退到桶的 expire_at");
-        assert_eq!(out.supplements[0].remaining, Some(1_155_781_433.0), "已用积分");
-        assert_eq!(out.supplements[1].remaining, Some(6_844_218_567.0), "可用积分");
+        assert_eq!(
+            out.metrics[0].resets_at,
+            expected.unwrap(),
+            "回退到桶的 expire_at"
+        );
+        assert_eq!(
+            out.supplements[0].remaining,
+            Some(1_155_781_433.0),
+            "已用积分"
+        );
+        assert_eq!(
+            out.supplements[1].remaining,
+            Some(6_844_218_567.0),
+            "可用积分"
+        );
     }
 
     /// 国际站脚本：头部写**自己站点的**真实地址（此前地址全在 Rust 里，
@@ -865,7 +899,10 @@ mod tests {
         assert!(cn.contains("api.stepfun.com"), "国内站脚本写国内站地址");
         assert!(!cn.contains("api.stepfun.ai"), "国内站脚本不带国际站地址");
         assert!(intl.contains("api.stepfun.ai"), "国际站脚本写国际站地址");
-        assert!(!intl.contains("api.stepfun.com"), "国际站脚本不带国内站地址");
+        assert!(
+            !intl.contains("api.stepfun.com"),
+            "国际站脚本不带国内站地址"
+        );
 
         // 同一份响应，两份脚本解出同样的档位（站点只影响地址，不影响口径）
         let coding = json!({
@@ -879,8 +916,14 @@ mod tests {
         let from_intl = run_extractor(&intl, &coding).expect("国际站应提取成功");
         assert_eq!(from_cn.metrics.len(), from_intl.metrics.len());
         assert_eq!(from_cn.metrics[0].key, from_intl.metrics[0].key);
-        assert_eq!(from_cn.metrics[0].used_percent, from_intl.metrics[0].used_percent);
-        assert_eq!(from_cn.metrics[1].used_percent, from_intl.metrics[1].used_percent);
+        assert_eq!(
+            from_cn.metrics[0].used_percent,
+            from_intl.metrics[0].used_percent
+        );
+        assert_eq!(
+            from_cn.metrics[1].used_percent,
+            from_intl.metrics[1].used_percent
+        );
     }
 
     /// New API 默认脚本：500000 折算 + 周用量进 supplements。
@@ -902,7 +945,11 @@ mod tests {
         assert_eq!(out.account_label, "alice");
         assert_eq!(out.metrics.len(), 1);
         assert_eq!(out.metrics[0].kind, "amount");
-        assert_eq!(out.metrics[0].remaining, Some(12.5), "6250000 × 0.000002 = 12.5");
+        assert_eq!(
+            out.metrics[0].remaining,
+            Some(12.5),
+            "6250000 × 0.000002 = 12.5"
+        );
         assert_eq!(out.metrics[0].used, Some(2.5));
         assert_eq!(out.supplements.len(), 1, "周用量是参考档");
         assert_eq!(out.supplements[0].used_percent, Some(30.0));
@@ -957,7 +1004,11 @@ mod tests {
             "status": { "success": true, "data": { "quota_per_unit": 1000, "quota_display_type": "USD" } }
         });
         let out = run_extractor(&script, &response).expect("脚本应能跑");
-        assert_eq!(out.metrics[0].remaining, Some(1000.0), "应按站点自述的 1000 折算");
+        assert_eq!(
+            out.metrics[0].remaining,
+            Some(1000.0),
+            "应按站点自述的 1000 折算"
+        );
         assert_eq!(out.metrics[0].unit, "USD");
 
         // status 接口挂掉时回落默认 500000，不能整条查询失败
@@ -966,9 +1017,12 @@ mod tests {
             "$errors": { "status": "配额接口返回 HTTP 500" }
         });
         let out = run_extractor(&script, &response).expect("缺 status 也要能跑");
-        assert_eq!(out.metrics[0].remaining, Some(1.0), "缺 status 时回落 500000");
+        assert_eq!(
+            out.metrics[0].remaining,
+            Some(1.0),
+            "缺 status 时回落 500000"
+        );
     }
-
 
     /// 老声明式配置迁移：路径与 scale 都要译进脚本。
     #[test]
@@ -988,8 +1042,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let script = migrate_request_to_script(&request)
-            .expect("有 metrics 就应迁移");
+        let script = migrate_request_to_script(&request).expect("有 metrics 就应迁移");
         assert!(script.contains("function extract(response)"));
         assert!(script.contains("data.quota"), "原路径要保留：{script}");
         assert!(script.contains("0.000002"), "scale 要译成乘法：{script}");

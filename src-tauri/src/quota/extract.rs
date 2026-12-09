@@ -48,8 +48,12 @@ pub fn as_text(value: &Value) -> Option<String> {
 /// `scale` 是单位换算（New API 的 quota 是 500000 一单位，得乘 0.000002 才是金额）。
 pub fn number_at(root: &Value, spec: &PathSpec) -> Option<f64> {
     for path in &spec.paths {
-        let Some(node) = value_at(root, path) else { continue };
-        let Some(number) = as_number(node) else { continue };
+        let Some(node) = value_at(root, path) else {
+            continue;
+        };
+        let Some(number) = as_number(node) else {
+            continue;
+        };
         let scaled = number * spec.scale.unwrap_or(1.0);
         if scaled.is_finite() {
             return Some(scaled);
@@ -60,7 +64,9 @@ pub fn number_at(root: &Value, spec: &PathSpec) -> Option<f64> {
 
 pub fn text_at(root: &Value, paths: &[String]) -> Option<String> {
     for path in paths {
-        let Some(node) = value_at(root, path) else { continue };
+        let Some(node) = value_at(root, path) else {
+            continue;
+        };
         if let Some(text) = as_text(node) {
             return Some(text);
         }
@@ -212,14 +218,20 @@ mod tests {
             value_at(&root, "data.limits.0.type").and_then(Value::as_str),
             Some("TIME_LIMIT")
         );
-        assert_eq!(number_at(&root, &spec(&["data.limits.0.usage"], None)), Some(100.0));
+        assert_eq!(
+            number_at(&root, &spec(&["data.limits.0.usage"], None)),
+            Some(100.0)
+        );
     }
 
     #[test]
     fn missing_path_and_wrong_shape_return_none() {
         let root = json!({ "data": { "n": 1 }, "list": [1, 2] });
         assert!(value_at(&root, "data.missing").is_none());
-        assert!(value_at(&root, "data.0").is_none(), "对象上的纯数字段不是下标");
+        assert!(
+            value_at(&root, "data.0").is_none(),
+            "对象上的纯数字段不是下标"
+        );
         assert!(value_at(&root, "list.9").is_none());
         assert!(value_at(&root, "data.n.deeper").is_none(), "标量后不再下钻");
         assert!(value_at(&root, "").is_some(), "空路径指根节点，不 panic");
@@ -239,13 +251,20 @@ mod tests {
     fn scale_converts_raw_units() {
         // New API：quota 500000 = 1 美元
         let root = json!({ "data": { "quota": 2_500_000 } });
-        assert_eq!(number_at(&root, &spec(&["data.quota"], Some(0.000002))), Some(5.0));
+        assert_eq!(
+            number_at(&root, &spec(&["data.quota"], Some(0.000002))),
+            Some(5.0)
+        );
     }
 
     #[test]
     fn booleans_are_not_numbers() {
         let root = json!({ "ok": true, "n": 7 });
-        assert_eq!(number_at(&root, &spec(&["ok", "n"], None)), Some(7.0), "true 不能当 1 参与配额计算");
+        assert_eq!(
+            number_at(&root, &spec(&["ok", "n"], None)),
+            Some(7.0),
+            "true 不能当 1 参与配额计算"
+        );
     }
 
     #[test]
@@ -292,14 +311,17 @@ mod tests {
     #[test]
     fn normalize_keeps_absolute_row_but_drops_fully_empty_one() {
         let mut snapshot = snapshot_of(vec![
-            metric("count", "fiveHour", None, None),   // 上游字段改名 → 整行空
+            metric("count", "fiveHour", None, None), // 上游字段改名 → 整行空
             metric("count", "week", Some(3.0), Some(0.0)), // total=0 占位：推不出占比，但绝对量还能显示
         ]);
         normalize(&mut snapshot);
         assert_eq!(snapshot.metrics.len(), 1);
         assert_eq!(snapshot.metrics[0].used, Some(3.0));
         assert_eq!(snapshot.metrics[0].used_percent, None);
-        assert_eq!(snapshot.metrics[0].remaining, None, "total=0 不做 total-used");
+        assert_eq!(
+            snapshot.metrics[0].remaining, None,
+            "total=0 不做 total-used"
+        );
     }
 
     #[test]
@@ -307,6 +329,10 @@ mod tests {
         let mut snapshot = snapshot_of(vec![metric("percent", "month", Some(150.0), Some(100.0))]);
         normalize(&mut snapshot);
         assert_eq!(snapshot.metrics[0].unit, "%");
-        assert_eq!(snapshot.metrics[0].used_percent, Some(100.0), "占比夹到 100");
+        assert_eq!(
+            snapshot.metrics[0].used_percent,
+            Some(100.0),
+            "占比夹到 100"
+        );
     }
 }

@@ -213,6 +213,14 @@ onMounted(async () => {
         </div>
       </div>
 
+      <div class="field-row">
+        <span class="field-label">{{ t('omp.emptyTurnToggle') }}</span>
+        <div class="field-control">
+          <MyToggle v-model="settings.emptyTurnResumeEnabled" />
+        </div>
+      </div>
+      <p class="field-hint">{{ t('omp.emptyTurnToggleHint') }}</p>
+
       <template v-if="settings.autoRetryEnabled">
         <div class="field-row">
           <span class="field-label">{{ t('omp.autoRetryCodesLabel') }}</span>
@@ -429,6 +437,12 @@ onMounted(async () => {
 }
 
 .code-empty {
+  margin: 0;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+}
+
+.field-hint {
   margin: 0;
   font-size: $fs-xs;
   color: var(--text-tertiary);

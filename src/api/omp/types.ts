@@ -509,6 +509,34 @@ export interface ProxySettings {
   password: string
 }
 
+/** 遥测本地状态。installationId 作为随机去重标识随事件体经 TLS 上报，不含用户名或硬件序列号。 */
+export interface TelemetryStatus {
+  enabled: boolean
+  /** 首次说明尚未确认；旧状态缺字段也按 true 处理。 */
+  consentRequired: boolean
+  configured: boolean
+  locked: boolean
+  installationId: string
+  pending: number
+  lastSentAt: number
+  lastError: string
+}
+
+export type TelemetryErrorCode =
+  | 'UNCLASSIFIED' | 'IPC' | 'NETWORK' | 'RENDER' | 'RESOURCE' | 'CSP' | 'VUE'
+  | 'UPDATE' | 'TELEMETRY_TRANSPORT' | 'TELEMETRY_HTTP' | 'TELEMETRY_RESPONSE' | 'TELEMETRY_STATE'
+export type TelemetryErrorScope = 'app' | 'window' | 'logger' | 'appupdate' | 'telemetry' | 'ipc' | 'ui' | 'unknown'
+export type TelemetryErrorStage = 'startup' | 'runtime' | 'update' | 'flush' | 'ipc' | 'render'
+
+/** 只传分类，不传 message、stack、路径或 URL。 */
+export interface TelemetryErrorInput {
+  code: TelemetryErrorCode
+  scope: TelemetryErrorScope
+  stage: TelemetryErrorStage
+  httpStatus?: number
+  retryable?: boolean
+}
+
 /** 代理连通性测试结果（Rust proxy_test_connection） */
 export interface ProxyTestResult {
   ok: boolean
@@ -1409,6 +1437,8 @@ export interface AppPerfDaemonUnit {
   scopeKind: 'project' | 'session' | 'global' | string
   scopeName: string
   pids: number[]
+  /** 该单元 pids 的工作集合计（读不到时为 0） */
+  workingSetBytes: number
   leases: number
   idleMs: number | null
   idleAt: number | null
@@ -1448,6 +1478,10 @@ export interface SubagentEntry {
   /** 工具白名单（空 = 继承全部工具） */
   tools: string[]
   model?: string
+  /** `mcp:` 白名单（omp 19.4.9+）："none" = 全部禁用，CSV = 名单，空 = 继承 */
+  mcp?: string
+  /** `skills:` 白名单（omp 19.4.7+）：同上 */
+  skills?: string
   spawns?: string
   thinkingLevel?: string
   systemPrompt: string
@@ -1750,6 +1784,29 @@ export interface PluginSecurityStatus {
   skillCount: number
   quarantinedSkills: string[]
   scannedAt: string
+}
+
+/** CC Safety Net 本机状态；只探测签名路径，不读取私钥内容 */
+export interface CcSafetyNetState {
+  installed: boolean
+  version: string | null
+  level: string | null
+  policyPath: string | null
+  executablePath: string | null
+  keyConfigured: boolean
+  signingKeyPath: string | null
+  probeAllowed: boolean
+  exactAllowPath: boolean
+  ruleId: string | null
+  reason: string | null
+  detail: string
+}
+
+/** 最小授权提案；应用只生成与校验，确认写入仍由用户在终端完成 */
+export interface CcSafetyNetProposal {
+  proposalPath: string
+  applyCommand: string
+  checkOutput: string
 }
 
 /** 安检面板全量状态（records 供黑名单详情回看 findings） */

@@ -100,20 +100,25 @@ const processRows = computed(() =>
 const daemonUnitRows = computed(() =>
   (props.daemonAvailable === false ? [] : props.daemonUnits ?? [])
     .slice(0, MAX_DAEMON_UNIT_ROWS)
-    .map((unit) => ({
-      key: `${unit.id}:${unit.kind}`,
-      name: `${t(DAEMON_UNIT_LABEL_KEY[unit.kind] ?? 'omp.perfDaemonKind.other')} · ${unit.label || unit.kind}`,
-      scope: unit.scopeName || unit.scopeKind,
-      detail: unit.leases > 0
+    .map((unit) => {
+      const lease = unit.leases > 0
         ? t('omp.perfDaemonLeases', { n: unit.leases })
         : unit.idleMs === null
           ? t('omp.perfDaemonPersistent')
           : unit.idleOverdue
             ? t('omp.perfDaemonOverdue')
-            : t('omp.perfDaemonIdle', { ms: unit.idleMs }),
-      state: unit.state,
-      overdue: unit.idleOverdue,
-    })),
+            : t('omp.perfDaemonIdle', { ms: unit.idleMs })
+      // 单元进程不在桌面进程树里（daemon 已 breakaway），内存只能按 pids 单独汇总。
+      const sizeText = unit.workingSetBytes > 0 ? formatUsage(unit.workingSetBytes) : ''
+      return {
+        key: `${unit.id}:${unit.kind}`,
+        name: `${t(DAEMON_UNIT_LABEL_KEY[unit.kind] ?? 'omp.perfDaemonKind.other')} · ${unit.label || unit.kind}`,
+        scope: unit.scopeName || unit.scopeKind,
+        detail: sizeText ? `${lease} · ${sizeText}` : lease,
+        state: unit.state,
+        overdue: unit.idleOverdue,
+      }
+    }),
 )
 
 const sessionRows = computed(() =>

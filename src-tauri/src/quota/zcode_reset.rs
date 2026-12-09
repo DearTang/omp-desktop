@@ -117,7 +117,10 @@ fn timestamp_ms_to_rfc3339(value: i64) -> String {
 /// ZCode 的请求头（asar `createCodingPlanResetHeaders`）。
 /// 凭据含非法头字符时在这里直接报错：静默丢掉鉴权头会把「凭据损坏」
 /// 伪装成「登录态过期」（401），把用户引向完全错误的排查方向。
-fn reset_headers(creds: &ZcodeCredentials, json_body: bool) -> Result<reqwest::header::HeaderMap, String> {
+fn reset_headers(
+    creds: &ZcodeCredentials,
+    json_body: bool,
+) -> Result<reqwest::header::HeaderMap, String> {
     let mut headers = reqwest::header::HeaderMap::new();
     let auth = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", creds.jwt))
         .map_err(|_| "登录凭据包含非法字符，请重新登录抓取 ZCode 账号".to_string())?;
@@ -190,7 +193,10 @@ async fn read_json(response: reqwest::Response, what: &str) -> Result<Value, Str
         serde_json::from_str(&text).map_err(|error| format!("{what}响应不是合法 JSON：{error}"))?;
     let code = body.get("code").and_then(Value::as_i64).unwrap_or(0);
     if code != 0 {
-        return Err(business_error(code, body.get("msg").and_then(Value::as_str).unwrap_or("")));
+        return Err(business_error(
+            code,
+            body.get("msg").and_then(Value::as_str).unwrap_or(""),
+        ));
     }
     Ok(body.get("data").cloned().unwrap_or(Value::Null))
 }
@@ -226,7 +232,12 @@ fn read_window(data: &Value, slot: &str, now_ms: i64) -> ResetWindow {
         .map(timestamp_ms_to_rfc3339)
         .unwrap_or_default();
     ResetWindow {
-        reset_type: if slot == "five_hour" { "fiveHour" } else { "week" }.into(),
+        reset_type: if slot == "five_hour" {
+            "fiveHour"
+        } else {
+            "week"
+        }
+        .into(),
         available,
         expires_at,
         last_used_at,
@@ -284,9 +295,13 @@ pub(crate) fn jwt_account_label(jwt: &str) -> String {
         .decode(parts[1])
         .ok()
         .and_then(|bytes| String::from_utf8(bytes).ok());
-    let Some(payload) = decoded else { return String::new() };
+    let Some(payload) = decoded else {
+        return String::new();
+    };
     let parsed: Option<Value> = serde_json::from_str(&payload).ok();
-    let Some(node) = parsed else { return String::new() };
+    let Some(node) = parsed else {
+        return String::new();
+    };
     for field in ["email", "user_id", "sub"] {
         if let Some(value) = node.get(field).and_then(Value::as_str) {
             if !value.trim().is_empty() {
@@ -344,10 +359,7 @@ pub async fn use_reset(
         .await
         .map_err(|error| format!("连接 ZCode 网关失败：{error}"))?;
     let data = read_json(response, "重置").await?;
-    let used = data
-        .get("used")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let used = data.get("used").and_then(Value::as_bool).unwrap_or(false);
 
     // 执行后立刻回读一次，让前端拿到扣减后的真实剩余数
     let remaining = match fetch_status(app, profile).await {
@@ -484,14 +496,20 @@ mod tests {
         assert!(business_error(3001, "parameter error").contains("参数"));
         assert!(business_error(401, "").contains("登录态已失效"));
         assert!(business_error(9999, "").contains("9999"));
-        assert!(business_error(9999, "  ").contains("9999"), "空 msg 不该拼出多余分隔");
+        assert!(
+            business_error(9999, "  ").contains("9999"),
+            "空 msg 不该拼出多余分隔"
+        );
     }
 
     #[test]
     fn jwt_account_label_reads_email_then_user_id() {
         let encode = |raw: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
         assert_eq!(
-            jwt_account_label(&format!("h.{}.s", encode(br#"{"email":"a@b.c","user_id":"7"}"#))),
+            jwt_account_label(&format!(
+                "h.{}.s",
+                encode(br#"{"email":"a@b.c","user_id":"7"}"#)
+            )),
             "a@b.c"
         );
         assert_eq!(
@@ -507,12 +525,18 @@ mod tests {
     fn jwt_account_label_falls_back_to_nested_user_id() {
         let encode = |raw: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
         assert_eq!(
-            jwt_account_label(&format!("h.{}.s", encode(br#"{"user":{"id":"490925521416826881"}}"#))),
+            jwt_account_label(&format!(
+                "h.{}.s",
+                encode(br#"{"user":{"id":"490925521416826881"}}"#)
+            )),
             "490925521416826881"
         );
         // 顶层字段优先于嵌套
         assert_eq!(
-            jwt_account_label(&format!("h.{}.s", encode(br#"{"email":"a@b.c","user":{"id":"9"}}"#))),
+            jwt_account_label(&format!(
+                "h.{}.s",
+                encode(br#"{"email":"a@b.c","user":{"id":"9"}}"#)
+            )),
             "a@b.c"
         );
         // 嵌套里没有 id 时不返回空串以外的东西
@@ -526,7 +550,10 @@ mod tests {
     fn idempotency_keys_are_unique_and_within_server_limit() {
         let a = zcode_reset_idempotency_key();
         let b = zcode_reset_idempotency_key();
-        assert_ne!(a, b, "两次点击必须拿到不同的幂等键，否则第二次会被服务端当重放");
+        assert_ne!(
+            a, b,
+            "两次点击必须拿到不同的幂等键，否则第二次会被服务端当重放"
+        );
         assert!(a.len() <= MAX_IDEMPOTENCY_KEY, "超长会被 ZCode 直接拒绝");
     }
 
@@ -578,7 +605,9 @@ mod tests {
         };
         let headers = reset_headers(&good, true).unwrap();
         assert_eq!(
-            headers.get(reqwest::header::AUTHORIZATION).and_then(|value| value.to_str().ok()),
+            headers
+                .get(reqwest::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok()),
             Some("Bearer eyJhbGci.payload.sig")
         );
         assert!(headers.contains_key("X-Bigmodel-Authorization"));

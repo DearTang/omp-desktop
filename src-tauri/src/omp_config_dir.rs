@@ -44,7 +44,10 @@ fn omp_root() -> Result<PathBuf, String> {
 }
 
 fn backup_path(root: &Path) -> PathBuf {
-    let mut name = root.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    let mut name = root
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
     name.push(BACKUP_SUFFIX);
     root.with_file_name(name)
 }
@@ -91,7 +94,12 @@ fn resolve_or_none(path: &Path) -> Option<PathBuf> {
     loop {
         match current.canonicalize() {
             Ok(real) => {
-                return Some(pending.iter().rev().fold(real, |resolved, part| resolved.join(part)));
+                return Some(
+                    pending
+                        .iter()
+                        .rev()
+                        .fold(real, |resolved, part| resolved.join(part)),
+                );
             }
             Err(_) => {
                 pending.push(current.file_name()?.to_os_string());
@@ -220,10 +228,13 @@ fn marker_path(app: &tauri::AppHandle) -> Option<PathBuf> {
 fn write_marker(app: &tauri::AppHandle, marker: &MigrationMarker) -> Result<(), String> {
     let path = marker_path(app).ok_or("无法定位配置迁移标记目录")?;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| format!("创建配置迁移标记目录失败：{error}"))?;
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("创建配置迁移标记目录失败：{error}"))?;
     }
-    let text = serde_json::to_string(marker).map_err(|error| format!("序列化配置迁移标记失败：{error}"))?;
-    crate::file_storage::atomic_write(&path, text.as_bytes()).map_err(|error| format!("写入配置迁移标记失败：{error}"))
+    let text = serde_json::to_string(marker)
+        .map_err(|error| format!("序列化配置迁移标记失败：{error}"))?;
+    crate::file_storage::atomic_write(&path, text.as_bytes())
+        .map_err(|error| format!("写入配置迁移标记失败：{error}"))
 }
 
 fn clear_marker(app: &tauri::AppHandle) {
@@ -265,9 +276,15 @@ fn recover_impl(marker: &MigrationMarker) -> Result<(), String> {
     if is_reparse_link(&src) {
         match std::fs::canonicalize(&src) {
             // 标记里存的是用户输入的字面路径，目标本身可能是联接或映射盘符：先解析再比
-            Ok(resolved) if same(&resolved, &std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone())) => {
+            Ok(resolved)
+                if same(
+                    &resolved,
+                    &std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone()),
+                ) =>
+            {
                 let stale = if marker.linked { &fallback } else { &backup };
-                if marker.verified && stale.exists() && !same(stale, &src) && !same(stale, &target) {
+                if marker.verified && stale.exists() && !same(stale, &src) && !same(stale, &target)
+                {
                     let _ = std::fs::remove_dir_all(stale);
                 }
             }
@@ -292,7 +309,9 @@ fn recover_impl(marker: &MigrationMarker) -> Result<(), String> {
 
 /// 启动自愈：迁移被强杀/断电打断时把目录恢复成可用状态。
 pub fn recover_interrupted_migration(app: &tauri::AppHandle) {
-    let Some(marker) = read_marker(app) else { return };
+    let Some(marker) = read_marker(app) else {
+        return;
+    };
     if let Err(error) = recover_impl(&marker) {
         // 恢复不了就保留标记，下次启动再试
         log::error!("omp 配置目录迁移中断恢复失败：{error}");
@@ -322,7 +341,9 @@ fn copy_tree(src: &Path, target: &Path) -> Result<(), String> {
                     "/E", "/R:1", "/W:1", "/NFL", "/NDL", "/NJH", "/NJS", "/NP", "/XJ",
                 ])
                 .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-            command.output().map_err(|error| format!("无法启动 robocopy：{error}"))?
+            command
+                .output()
+                .map_err(|error| format!("无法启动 robocopy：{error}"))?
         };
         let code = output.status.code().unwrap_or(-1);
         // robocopy 0~7 都是成功（含「目标已有同名文件」等），8 起为失败
@@ -382,7 +403,8 @@ fn link_dir(link: &Path, target: &Path) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        std::os::unix::fs::symlink(target, link).map_err(|error| format!("创建符号链接失败：{error}"))
+        std::os::unix::fs::symlink(target, link)
+            .map_err(|error| format!("创建符号链接失败：{error}"))
     }
 }
 
@@ -392,10 +414,14 @@ fn link_dir(link: &Path, target: &Path) -> Result<(), String> {
 /// 这些链接就没了，必须回传给用户。返回 `(字节数, 链接相对路径)`。
 fn scan_tree(root: &Path) -> (u64, Vec<String>) {
     fn walk(root: &Path, dir: &Path, bytes: &mut u64, links: &mut Vec<String>) {
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
-            let Ok(meta) = path.symlink_metadata() else { continue };
+            let Ok(meta) = path.symlink_metadata() else {
+                continue;
+            };
             if meta.file_type().is_symlink() {
                 links.push(display_path(path.strip_prefix(root).unwrap_or(&path)));
                 continue;
@@ -610,7 +636,9 @@ fn migrate_tree_steps(
     if linked {
         // 删联接本身（不动旧内容），随后建立指向新目标的联接
         if let Err(error) = std::fs::remove_dir(src) {
-            return Err(format!("无法移除旧的目录联接（可能有程序正在使用）：{error}"));
+            return Err(format!(
+                "无法移除旧的目录联接（可能有程序正在使用）：{error}"
+            ));
         }
     } else {
         if backup.exists() {
@@ -646,7 +674,12 @@ fn migrate_tree_steps(
         total_bytes,
     });
     // 旧内容/备份删不掉不影响使用（数据已在新目标），只提示残留
-    Ok((std::fs::remove_dir_all(stale).is_err().then(|| stale.to_path_buf()), skipped_links))
+    Ok((
+        std::fs::remove_dir_all(stale)
+            .is_err()
+            .then(|| stale.to_path_buf()),
+        skipped_links,
+    ))
 }
 
 fn migrate_impl(app: &tauri::AppHandle, target: &str) -> Result<MigrationOutcome, String> {
@@ -707,8 +740,8 @@ fn migrate_impl(app: &tauri::AppHandle, target: &str) -> Result<MigrationOutcome
     }
     // 图片 blob 的授权模式只在应用启动时登记一次：迁移后请求路径解析到新位置，
     // 不补一条的话，会话里的图片在重启前全部会被拒
-    if let Err(error) =
-        tauri::Manager::asset_protocol_scope(app).allow_directory(src.join("agent").join("blobs"), true)
+    if let Err(error) = tauri::Manager::asset_protocol_scope(app)
+        .allow_directory(src.join("agent").join("blobs"), true)
     {
         log::warn!("迁移后追加图片目录授权失败（重启后恢复）：{error}");
     }
@@ -891,7 +924,13 @@ mod tests {
         std::fs::remove_dir_all(base).ok();
     }
 
-    fn marker_for(src: &Path, target: &Path, backup: &Path, fallback: &Path, linked: bool) -> MigrationMarker {
+    fn marker_for(
+        src: &Path,
+        target: &Path,
+        backup: &Path,
+        fallback: &Path,
+        linked: bool,
+    ) -> MigrationMarker {
         MigrationMarker {
             source: display_path(src),
             target: display_path(target),
@@ -911,7 +950,10 @@ mod tests {
         let store = base.join("store");
         std::fs::create_dir_all(store.join("agent")).unwrap();
         let verbatim = std::fs::canonicalize(&store).unwrap();
-        assert!(verbatim.to_string_lossy().starts_with(r"\\?\"), "canonicalize 应带 verbatim 前缀");
+        assert!(
+            verbatim.to_string_lossy().starts_with(r"\\?\"),
+            "canonicalize 应带 verbatim 前缀"
+        );
         let error = validate_target(&verbatim, &store.join("nested")).unwrap_err();
         assert!(error.contains("配置目录内"), "{error}");
         std::fs::remove_dir_all(base).ok();
@@ -931,7 +973,10 @@ mod tests {
         let mut marker = marker_for(&src, &target, &backup, &src, false);
         marker.verified = false;
         recover_impl(&marker).unwrap();
-        assert!(backup.join("original.txt").is_file(), "未完成校验时必须保留唯一旧副本");
+        assert!(
+            backup.join("original.txt").is_file(),
+            "未完成校验时必须保留唯一旧副本"
+        );
         fs::remove_dir(&src).unwrap();
         fs::remove_dir_all(&target).ok();
         fs::remove_dir_all(&backup).ok();
@@ -1128,11 +1173,20 @@ mod tests {
         assert!(left.is_none());
         assert_eq!(
             skipped,
-            vec![Path::new("agent").join("blobs").to_string_lossy().to_string()]
+            vec![Path::new("agent")
+                .join("blobs")
+                .to_string_lossy()
+                .to_string()]
         );
-        assert!(!target.join("agent").join("blobs").exists(), "链接不应被复制");
+        assert!(
+            !target.join("agent").join("blobs").exists(),
+            "链接不应被复制"
+        );
         assert!(outside.is_dir(), "链接指向的内容必须原样保留");
-        assert!(!src.join("agent").join("blobs").exists(), "迁移后该链接不复存在");
+        assert!(
+            !src.join("agent").join("blobs").exists(),
+            "迁移后该链接不复存在"
+        );
 
         std::fs::remove_dir(&src).unwrap();
         std::fs::remove_dir_all(&target).ok();

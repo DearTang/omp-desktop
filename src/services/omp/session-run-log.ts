@@ -25,7 +25,7 @@
 import { ref } from 'vue'
 import { getSessionTailState } from '@/api/omp/commands'
 import { isTauriRuntime } from '@/api/omp/bridge'
-import { logError, logInfo } from '@/services/logger'
+import { logError, logInfo, logWarn } from '@/services/logger'
 import type { OmpSession } from './rpc-client'
 
 /** 失败红点的保留时长：超过 1 天的失败不再展示 */
@@ -196,7 +196,10 @@ export function markRunStarted(taskId: string, now = Date.now()): void {
 export function markRunFailed(taskId: string, code: number, reason: string, now = Date.now()): void {
   const summary = summarizeReason(reason)
   setRecord(taskId, { status: 'failed', at: now, code, reason: summary })
-  logError('session', '会话运行失败', { taskId, code, reason: summary, at: now })
+  // 「上次没跑完」的兜底识别复用同一个原因常量，属预期（用户自己关掉应用或停掉会话）；
+  // 真实失败（回合报错 / 进程异常退出）仍按 error 落盘
+  const log = summary === INTERRUPTED_REASON ? logWarn : logError
+  log('session', '会话运行失败', { taskId, code, reason: summary, at: now })
 }
 
 /**

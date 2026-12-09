@@ -163,13 +163,25 @@ export function firstLine(text: string): string {
   return text.split('\n').map((line) => line.trim()).find(Boolean) ?? ''
 }
 
-/** 跳过源码帧后的首个非空行：回落路径也不能把运行时源码当退出原因。 */
+/**
+ * hook / 扩展用 console.error 打的信息行（如 `[mem0-bridge] recall 注入 4 条`）。
+ *
+ * omp 的 stdout 是 RPC 协议通道，扩展只能往 stderr 打日志，所以 stderr 里混着
+ * 这类**与退出原因无关**的状态行。omp 在 stderr 没有任何错误时也会退出（例如
+ * RPC 输出 spool 超过 128MiB 上限后 process.exit(1)），此时把它们当成退出原因
+ * 展示，用户看到的是「会话进程已退出（code 1）：[mem0-bridge] recall 注入 4 条」。
+ */
+const HOOK_LOG_LINE = /^\[[a-z0-9][a-z0-9._-]*\]\s/i
+const HOOK_ERROR_MARKER = /\w*(?:error|exception)\b|\b(?:warn|failed|failure|fatal|panic|timeout|refused|denied|econn[a-z]+)\b|rejection|错误|失败|异常|拒绝|超时/i
+
+
+/** 跳过源码帧与 hook 信息行后的首个非空行：回落路径也不能把运行时源码当退出原因。 */
 function firstMeaningfulLine(stderr: string): string {
   return (
     stderr
       .split('\n')
       .map((line) => line.trim())
-      .find((line) => line && !SOURCE_FRAME.test(line)) ?? ''
+      .find((line) => line && !SOURCE_FRAME.test(line) && (!HOOK_LOG_LINE.test(line) || HOOK_ERROR_MARKER.test(line))) ?? ''
   )
 }
 
@@ -183,6 +195,8 @@ function firstMeaningfulLine(stderr: string): string {
  *
  * 回落也不回到裸首行：源码帧一律跳过，否则换个 omp 版本把错误行改成不带
  * `error:` 前缀的形态时，用户看到的又是一段 JS。
+ *
+ * 只剩 hook 信息行时返回空串（调用方回落通用文案）：那些行说不了进程为什么死。
  */
 export function errorLine(stderr: string): string {
   const lines = stderr.split('\n').map((line) => line.trim())

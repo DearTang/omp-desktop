@@ -45,6 +45,19 @@ export function useWorkbenchFiles(options: FileOptions) {
     openSidePanel(sessionUi.value, 'git')
   }
 
+  /** 胶囊/tips → 本会话变更；指定文件时直接打开该文件的差异视图。 */
+  async function openSessionChange(root: string, path: string): Promise<void> {
+    const ui = sessionUi.value
+    const tabId = activeSession.value?.tabId
+    if (!await confirmDiscardFileDraft()) return
+    // 确认框期间可能切会话；旧请求不能落到新会话的副窗口。
+    if (activeSession.value?.tabId !== tabId || sessionUi.value !== ui) return
+    ui.fileDraftDirty = false
+    ui.changeRequest += 1
+    ui.changePreselect = path ? { root, path, request: ui.changeRequest } : null
+    openSidePanel(ui, 'changes')
+  }
+
   /** browser 工具结果 → 预览侧窗；远程会话不把服务器 URL 当成本机服务。 */
   function openBrowserPreview(details: BrowserDetailsView): void {
     if (activeTask.value?.remoteHostId) return
@@ -232,6 +245,7 @@ export function useWorkbenchFiles(options: FileOptions) {
   return {
     gitPreselectPath,
     openGitAtFile,
+    openSessionChange,
     openBrowserPreview,
     openGitPanelSurface,
     onOpenGitPanel,

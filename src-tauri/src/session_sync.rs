@@ -56,7 +56,12 @@ fn run_omp_capture(args: &[&str], cwd: Option<&str>, timeout: Duration) -> Resul
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| format!("启动 omp 失败：{error}{}", crate::omp_env::spawn_enoent_hint(&error)))?;
+        .map_err(|error| {
+            format!(
+                "启动 omp 失败：{error}{}",
+                crate::omp_env::spawn_enoent_hint(&error)
+            )
+        })?;
 
     use std::io::Read;
     let stdout_handle = child.stdout.take().map(|mut pipe| {
@@ -78,12 +83,20 @@ fn run_omp_capture(args: &[&str], cwd: Option<&str>, timeout: Duration) -> Resul
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let stdout = stdout_handle.and_then(|handle| handle.join().ok()).unwrap_or_default();
-                let stderr = stderr_handle.and_then(|handle| handle.join().ok()).unwrap_or_default();
+                let stdout = stdout_handle
+                    .and_then(|handle| handle.join().ok())
+                    .unwrap_or_default();
+                let stderr = stderr_handle
+                    .and_then(|handle| handle.join().ok())
+                    .unwrap_or_default();
                 let out = crate::omp_bin::decode_child_output(&stdout);
                 let err = crate::omp_bin::decode_child_output(&stderr);
                 if !status.success() {
-                    let detail = if err.trim().is_empty() { out.trim().to_string() } else { err.trim().to_string() };
+                    let detail = if err.trim().is_empty() {
+                        out.trim().to_string()
+                    } else {
+                        err.trim().to_string()
+                    };
                     return Err(if detail.is_empty() {
                         format!("omp {} 退出码 {:?}", args.join(" "), status.code())
                     } else {
@@ -138,7 +151,11 @@ fn inside_sessions_dir(root: &Path, source: &Path) -> bool {
 }
 
 /// 打包会话并加密。`session_file` 必须是本机 sessions 目录下的 `.jsonl`。
-pub fn pack_session(session_file: &str, passphrase: &str, staging: &Path) -> Result<PackedSession, String> {
+pub fn pack_session(
+    session_file: &str,
+    passphrase: &str,
+    staging: &Path,
+) -> Result<PackedSession, String> {
     let source = PathBuf::from(session_file.trim());
     if !source.is_file() {
         return Err(format!("会话文件不存在：{}", source.display()));
@@ -156,7 +173,12 @@ pub fn pack_session(session_file: &str, passphrase: &str, staging: &Path) -> Res
     }
     let archive = staging.join(format!("{}.tar", uuid_like()));
     let result = run_omp_capture(
-        &["session", "pack", &source.to_string_lossy(), &archive.to_string_lossy()],
+        &[
+            "session",
+            "pack",
+            &source.to_string_lossy(),
+            &archive.to_string_lossy(),
+        ],
         source.parent().and_then(|dir| dir.to_str()),
         PACK_TIMEOUT,
     );
@@ -234,7 +256,13 @@ pub fn unpack_session(
         .map_err(|error| format!("写入临时会话包失败：{error}"))?;
 
     let result = run_omp_capture(
-        &["session", "unpack", &archive.to_string_lossy(), "--cwd", &target.to_string_lossy()],
+        &[
+            "session",
+            "unpack",
+            &archive.to_string_lossy(),
+            "--cwd",
+            &target.to_string_lossy(),
+        ],
         Some(&target.to_string_lossy()),
         UNPACK_TIMEOUT,
     );
@@ -243,7 +271,13 @@ pub fn unpack_session(
     // omp 把会话文件路径打在 stdout 的唯一一行；stderr 是给人看的说明
     // （「Replaced the local copy…」/「Unpacked as a fork…」）。
     let stdout = result?;
-    let session_file = stdout.lines().map(str::trim).filter(|line| !line.is_empty()).next_back().unwrap_or("").to_string();
+    let session_file = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .next_back()
+        .unwrap_or("")
+        .to_string();
     if session_file.is_empty() {
         return Err("omp session unpack 没有返回落地路径".into());
     }
@@ -263,12 +297,16 @@ pub fn leased_sessions(ids: &[String]) -> Result<Vec<String>, String> {
         args.push(id.as_str());
     }
     let text = run_omp_capture(&args, None, LEASE_TIMEOUT)?;
-    let value: serde_json::Value =
-        serde_json::from_str(text.trim()).map_err(|error| format!("解析 omp session lease 输出失败：{error}"))?;
+    let value: serde_json::Value = serde_json::from_str(text.trim())
+        .map_err(|error| format!("解析 omp session lease 输出失败：{error}"))?;
     Ok(value
         .get("held")
         .and_then(|held| held.as_array())
-        .map(|list| list.iter().filter_map(|item| item.as_str().map(str::to_string)).collect())
+        .map(|list| {
+            list.iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
         .unwrap_or_default())
 }
 
@@ -280,9 +318,9 @@ pub fn leased_sessions(ids: &[String]) -> Result<Vec<String>, String> {
 
 /// 极简唯一名。只用于临时文件，不参与任何持久化语义。
 fn uuid_like() -> String {
-    use rand::RngCore;
+    use rand::Rng;
     let mut bytes = [0u8; 8];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     let mut out = String::with_capacity(16);
     for byte in bytes {
         out.push_str(&format!("{byte:02x}"));
@@ -324,7 +362,8 @@ mod tests {
     #[test]
     fn unpack_rejects_missing_target_dir() {
         let staging = std::env::temp_dir();
-        let error = unpack_session("", "k", "C:/definitely/missing-project", &staging, "").unwrap_err();
+        let error =
+            unpack_session("", "k", "C:/definitely/missing-project", &staging, "").unwrap_err();
         assert!(error.contains("不存在"), "{error}");
     }
 
@@ -342,7 +381,10 @@ mod tests {
             Path::new("/omp/sessions/sub/b.jsonl")
         ));
         // 同前缀的兄弟目录、目录本身都不算
-        assert!(!inside_sessions_dir(root, Path::new(r"C:\omp\agent\sessions-bak\a.jsonl")));
+        assert!(!inside_sessions_dir(
+            root,
+            Path::new(r"C:\omp\agent\sessions-bak\a.jsonl")
+        ));
         assert!(!inside_sessions_dir(root, root));
     }
 }

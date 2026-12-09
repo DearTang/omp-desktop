@@ -50,7 +50,10 @@ pub(crate) fn content_revision(path: &Path) -> String {
 pub(crate) fn digest_of(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(bytes);
-    digest[..8].iter().map(|byte| format!("{byte:02x}")).collect()
+    digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn create_temp_file(dir: &Path, target_name: &str) -> Result<(PathBuf, File), String> {
@@ -167,7 +170,10 @@ pub(crate) fn backup_before_write(path: &Path, keep: usize) {
     let Some(dir) = path.parent() else {
         return;
     };
-    let Some(name) = path.file_name().map(|name| name.to_string_lossy().to_string()) else {
+    let Some(name) = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+    else {
         return;
     };
 
@@ -268,7 +274,9 @@ pub(crate) fn snapshot_of(path: &Path, keep: usize) -> Result<String, String> {
         .file_name()
         .map(|value| value.to_string_lossy().to_string())
         .ok_or("备份失败：路径没有文件名")?;
-    let stamp = chrono::Local::now().format(SNAPSHOT_STAMP_FORMAT).to_string();
+    let stamp = chrono::Local::now()
+        .format(SNAPSHOT_STAMP_FORMAT)
+        .to_string();
     let base = format!("{}{stamp}", snapshot_prefix(&name));
     let mut backup_name = base.clone();
     let mut attempt = 2;
@@ -290,7 +298,10 @@ pub(crate) fn list_snapshots(path: &Path) -> Vec<SnapshotEntry> {
     let Some(dir) = path.parent() else {
         return Vec::new();
     };
-    let Some(name) = path.file_name().map(|value| value.to_string_lossy().to_string()) else {
+    let Some(name) = path
+        .file_name()
+        .map(|value| value.to_string_lossy().to_string())
+    else {
         return Vec::new();
     };
     let prefix = snapshot_prefix(&name);
@@ -330,7 +341,11 @@ pub(crate) fn read_snapshot(path: &Path, backup_name: &str) -> Result<String, St
 }
 
 /// 回滚到某份快照：先把当前内容再存一份快照，避免「回滚回滚」丢东西。
-pub(crate) fn restore_snapshot(path: &Path, backup_name: &str, keep: usize) -> Result<String, String> {
+pub(crate) fn restore_snapshot(
+    path: &Path,
+    backup_name: &str,
+    keep: usize,
+) -> Result<String, String> {
     let dir = path.parent().ok_or("路径没有父目录")?;
     let name = safe_backup_name(backup_name)?;
     let target = dir.join(&name);
@@ -385,7 +400,11 @@ fn replace_file(source: &Path, target: &Path) -> std::io::Result<()> {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn MoveFileExW(existing_file_name: *const u16, new_file_name: *const u16, flags: u32) -> i32;
+        fn MoveFileExW(
+            existing_file_name: *const u16,
+            new_file_name: *const u16,
+            flags: u32,
+        ) -> i32;
     }
 
     let wide = |path: &Path| {
@@ -494,10 +513,7 @@ mod tests {
             // 同日戳会互相覆盖，故先备份再把已有备份改成更早的日期
             backup_before_write(&target, 3);
             let existing = dated_backups(&dir, "config.yml");
-            let oldest = existing
-                .first()
-                .expect("至少应有一份备份")
-                .clone();
+            let oldest = existing.first().expect("至少应有一份备份").clone();
             let renamed = dir.join(format!("config.yml.bak-2020-01-{:02}", index));
             fs::rename(oldest, renamed).unwrap();
         }
@@ -579,7 +595,10 @@ mod tests {
 
         assert!(is_transient_replace_error(&sharing), "共享冲突(32)要重试");
         assert!(is_transient_replace_error(&access), "拒绝访问(5)要重试");
-        assert!(is_transient_replace_error(&denied), "PermissionDenied 要重试");
+        assert!(
+            is_transient_replace_error(&denied),
+            "PermissionDenied 要重试"
+        );
         assert!(!is_transient_replace_error(&full), "磁盘满不该重试");
         assert!(!is_transient_replace_error(&not_found), "路径缺失不该重试");
     }

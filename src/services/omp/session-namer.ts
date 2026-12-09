@@ -65,8 +65,17 @@ export async function nameSessionTitle(raw: string, options: SessionNamerOptions
       model: options.model,
       timeoutMs: NAME_TIMEOUT_MS,
       prefix: 'name',
+      // 只采用终态回合的完整回答：中途「首次静止」可能是 1 个字符的残片（实测标题落成 "o"）
+      awaitTurnEnd: true,
+      // 命名不需要任何工具：白名单只留 read，触发 oneshot 的 restricted 路径（--no-tools，
+      // 禁 MCP/扩展/记忆；ask 不在名单内，模型不会反过来向用户提问）
+      allowedTools: ['read'],
+      // 不带项目上下文/规则/技能/扩展：否则模型会被 AGENTS.md 与插件指令带跑，答非所问
+      cliFlags: ['--no-context-files', '--no-rules', '--no-skills', '--no-extensions', '--no-lsp'],
     })
     const title = sanitizeTitle(answer)
+    // 单字符残片（如首帧 "o"）不是标题：宁可回落截取式命名，也不把无语义字母写进会话文件
+    if (Array.from(title).length < 2) return ''
     // 超长说明模型没守住约束：按字符截断，别把整个标题判废（截断后通常仍是有效概括）
     return Array.from(title).slice(0, AUTO_TITLE_LENGTH).join('')
   } catch {

@@ -238,7 +238,16 @@ async function startRelayViaShell(port, dir, hashFile, allowCidr = '127.0.0.0/8'
  * 用默认的 60 次/分钟会把整片测试自己限掉。
  */
 before(async () => {
+  // relay 对**所有**注册路径都执行单码台数上限（含不带 enroll_id 的老客户端）；
+  // 默认导入的码只有 3 台，整份测试会在第四台设备上全红。预置一把大上限的码。
+  const keysFile = join(tmpdir(), `omp-relay-main-keys-${process.pid}.json`)
+  rmSync(keysFile, { force: true })
+  const table = new EnrollKeyTable(keysFile, () => {})
+  const mainKey = table.importExisting('主实例', hashKey(SECRET))
+  table.update(mainKey, { maxDevices: 64 })
   child = await startRelay(PORT, {
+    DEVICE_SECRET: '',
+    ENROLL_KEYS_FILE: keysFile,
     CONNECT_PER_MIN: '5000',
     ROOM_CREATE_PER_MIN: '5000',
     CODE_ATTEMPT_PER_MIN: '5000',
@@ -3269,5 +3278,288 @@ describe('网页包上线前验签', () => {
     assert.equal(res.status, 200)
     assert.equal((await res.json()).staged.version, VERSION)
     assert.equal(await stagedVersion(), VERSION)
+  })
+})
+
+/* ---------------- 连接加固（红队第一轮） ---------------- */
+
+describe('连接加固', () => {
+  test('未完成 hello 的连接在握手超时后关闭', async () => {
+    const port = PORT + 31
+    const keys = join(tmpdir(), `omp-relay-hs-keys-${process.pid}.json`)
+    const devs = join(tmpdir(), `omp-relay-hs-dev-${process.pid}.json`)
+    const instance = await startRelay(port, {
+      DEVICE_SECRET: '',
+      ENROLL_KEYS_FILE: keys,
+      DEVICES_FILE: devs,
+      HANDSHAKE_TIMEOUT_MS: '120',
+      CONNECT_PER_MIN: '5000',
+    })
+    try {
+      const conn = connect(port)
+      const closed = new Promise((resolve) => conn.socket.once('close', (code, reason) => resolve({ code, reason: String(reason) })))
+      await conn.open()
+      const result = await closed
+      assert.equal(result.code, 4408, '只连不发的连接必须被握手超时踢掉')
+    } finally {
+      instance.proc.stdin?.end()
+      instance.proc.killRelay?.()
+      rmSync(keys, { force: true })
+      rmSync(devs, { force: true })
+    }
+  })
+
+  test('同设备新连接接管：旧 socket 被关闭（4004）', async () => {
+    const port = PORT + 32
+    const keys = join(tmpdir(), `omp-relay-take-keys-${process.pid}.json`)
+    const devs = join(tmpdir(), `omp-relay-take-dev-${process.pid}.json`)
+    const instance = await startRelay(port, {
+      DEVICE_SECRET: SECRET,
+      ENROLL_KEYS_FILE: keys,
+      DEVICES_FILE: devs,
+      CONNECT_PER_MIN: '5000',
+    })
+    try {
+      const deviceId = `dev-takeover-${process.pid}`
+      const first = await connectDevice({ port, deviceId })
+      const firstClosed = new Promise((resolve) => first.socket.once('close', (code) => resolve(code)))
+      const second = await connectDevice({ port, deviceId })
+      assert.equal(second.socket.readyState, 1)
+      assert.equal(await firstClosed, 4004, '旧连接应被新连接以 4004 接管关闭')
+    } finally {
+      instance.proc.stdin?.end()
+      instance.proc.killRelay?.()
+      rmSync(keys, { force: true })
+      rmSync(devs, { force: true })
+    }
+  })
+
+  test('超长握手字段被拒（不再分配 12 MiB 字符串）', async () => {
+    const { reply } = await handshake({ t: 'hello', role: 'phone', room: 'A'.repeat(65), key: 'x', protocol: 3 })
+    assert.equal(reply.t, 'error')
+    assert.equal(reply.code, 'bad_frame')
+  })
+
+  test('X-Forwarded-For 只采信最后一跳：第一段伪造不能改来源', async () => {
+    const port = PORT + 33
+    const keys = join(tmpdir(), `omp-relay-xff-keys-${process.pid}.json`)
+    const devs = join(tmpdir(), `omp-relay-xff-dev-${process.pid}.json`)
+    const instance = await startRelay(port, {
+      DEVICE_SECRET: '',
+      ENROLL_KEYS_FILE: keys,
+      DEVICES_FILE: devs,
+      ADMIN_PASSWORD_HASH: hashKey('xff-secret-2026'),
+      ADMIN_ALLOW_CIDR: '192.168.1.0/24',
+      TRUST_PROXY: '1',
+      CONNECT_PER_MIN: '5000',
+    })
+    try {
+      const base = `http://127.0.0.1:${port}/admin/api/codes`
+      const forged = await fetch(base, { headers: { 'x-forwarded-for': '192.168.1.50, 10.0.0.9' } })
+      assert.equal(forged.status, 404, '第一段在白名单、最后一跳不在 → 必须 404')
+      const real = await fetch(base, { headers: { 'x-forwarded-for': '10.0.0.9, 192.168.1.50' } })
+      assert.equal(real.status, 401, '最后一跳在白名单 → 允许进入登录流程')
+    } finally {
+      instance.proc.stdin?.end()
+      instance.proc.killRelay?.()
+      rmSync(keys, { force: true })
+      rmSync(devs, { force: true })
+    }
+  })
+
+  test('握手帧原始大小受限：未认证阶段 8 KiB 以上直接拒绝', async () => {
+    const { reply } = await handshake({
+      t: 'hello',
+      role: 'phone',
+      room: 'A'.repeat(64),
+      key: 'x',
+      protocol: 3,
+      meta: 'm'.repeat(9000),
+    })
+    assert.equal(reply.t, 'error')
+    assert.equal(reply.code, 'bad_frame')
+  })
+
+  test('轮换 enroll_id 不能绕过注册限流（同来源总额）', async () => {
+    const port = PORT + 34
+    const keys = join(tmpdir(), `omp-relay-enrollpeer-keys-${process.pid}.json`)
+    const devs = join(tmpdir(), `omp-relay-enrollpeer-dev-${process.pid}.json`)
+    const instance = await startRelay(port, {
+      DEVICE_SECRET: SECRET,
+      ENROLL_KEYS_FILE: keys,
+      DEVICES_FILE: devs,
+      ENROLL_ATTEMPT_PER_MIN: '2',
+      CONNECT_PER_MIN: '5000',
+    })
+    try {
+      let limited = null
+      for (let i = 0; i < 6 && !limited; i += 1) {
+        const { reply } = await handshake(
+          { t: 'hello', device_id: `dev-rot-${i}`, protocol: 3, enroll: 'guess', enroll_id: `omp-rot-${i}` },
+          port,
+        )
+        if (reply.t === 'error' && reply.code === 'rate_limited') limited = reply
+      }
+      assert.ok(limited, '每次换 enroll_id 也必须撞上同来源总额')
+    } finally {
+      instance.proc.stdin?.end()
+      instance.proc.killRelay?.()
+      rmSync(keys, { force: true })
+      rmSync(devs, { force: true })
+    }
+  })
+
+  test('并发注册不能突破单码台数上限', async () => {
+    const port = PORT + 35
+    const keys = join(tmpdir(), `omp-relay-race-keys-${process.pid}.json`)
+    const devs = join(tmpdir(), `omp-relay-race-dev-${process.pid}.json`)
+    rmSync(keys, { force: true })
+    rmSync(devs, { force: true })
+    const table = new EnrollKeyTable(keys, () => {})
+    const enrollId = table.importExisting('race', hashKey(SECRET))
+    table.update(enrollId, { maxDevices: 1 })
+    const instance = await startRelay(port, {
+      DEVICE_SECRET: '',
+      ENROLL_KEYS_FILE: keys,
+      DEVICES_FILE: devs,
+      CONNECT_PER_MIN: '5000',
+      ENROLL_ATTEMPT_PER_MIN: '5000',
+    })
+    try {
+      const replies = await Promise.all([
+        handshake({ t: 'hello', device_id: 'race-a', protocol: 3, enroll: SECRET, enroll_id: enrollId }, port),
+        handshake({ t: 'hello', device_id: 'race-b', protocol: 3, enroll: SECRET, enroll_id: enrollId }, port),
+      ])
+      const ok = replies.filter((r) => r.reply.t === 'hello_ok').length
+      assert.equal(ok, 1, '同一把 maxDevices=1 的码并发注册只能成功一台')
+    } finally {
+      instance.proc.stdin?.end()
+      instance.proc.killRelay?.()
+      rmSync(keys, { force: true })
+      rmSync(devs, { force: true })
+    }
+  })
+
+  test('不带 enroll_id 的老客户端同样受单码台数上限约束', async () => {
+    const port = PORT + 36
+    // 不预置码表：走 DEVICE_SECRET 导入的默认码（maxDevices=3）
+    const instance = await startRelay(port, { CONNECT_PER_MIN: '5000', ENROLL_ATTEMPT_PER_MIN: '5000' })
+    try {
+      const replies = []
+      for (const id of ['old-1', 'old-2', 'old-3', 'old-4']) {
+        const { reply } = await handshake({ t: 'hello', device_id: id, protocol: 3, enroll: SECRET, meta: '' }, port)
+        replies.push(reply)
+      }
+      assert.deepEqual(
+        replies.slice(0, 3).map((r) => r.t),
+        ['hello_ok', 'hello_ok', 'hello_ok'],
+      )
+      assert.equal(replies[3].code, 'enroll_code_full', '第四台必须被单码上限拒绝，哪怕请求不带 enroll_id')
+    } finally {
+      instance.proc.stdin?.end()
+      instance.proc.killRelay?.()
+    }
+  })
+
+  test('刷新验证码非法时不作废旧链接与已连接手机', async () => {
+    const port = PORT + 38
+    const keys = join(tmpdir(), `omp-relay-refresh-keys-${process.pid}.json`)
+    const devs = join(tmpdir(), `omp-relay-refresh-dev-${process.pid}.json`)
+    const instance = await startRelay(port, {
+      DEVICE_SECRET: SECRET,
+      ENROLL_KEYS_FILE: keys,
+      DEVICES_FILE: devs,
+      CONNECT_PER_MIN: '5000',
+    })
+    try {
+      const device = await connectDevice({ port })
+      const { room, key } = await openRoom(device, { code: '246813' })
+      const phone = await connectPhone(room, key, { code: '246813', port })
+      await phone.wait(isHelloOk)
+      device.send({ t: 'room_refresh', code: 'bad' })
+      const rejected = await device.wait((frame) => frame.t === 'error')
+      assert.equal(rejected.code, 'invalid_code')
+      device.send({ t: 'ping' })
+      await device.waitNth((frame) => frame.t === 'pong', 1)
+
+      // 旧密钥与旧验证码都必须仍然有效；已接入的手机也不能被刷新请求踢掉。
+      const again = await connectPhone(room, key, { code: '246813', port })
+      assert.equal((await again.wait(isHelloOk)).access, 'control')
+      phone.socket.close()
+      again.socket.close()
+      device.socket.close()
+    } finally {
+      instance.proc.stdin?.end()
+      instance.proc.killRelay?.()
+      rmSync(keys, { force: true })
+      rmSync(devs, { force: true })
+    }
+  })
+
+  test('等待验证码的连接仍计入同来源未认证上限', async () => {
+    const port = PORT + 39
+    const keys = join(tmpdir(), `omp-relay-pending-keys-${process.pid}.json`)
+    const devs = join(tmpdir(), `omp-relay-pending-dev-${process.pid}.json`)
+    const instance = await startRelay(port, {
+      DEVICE_SECRET: SECRET,
+      ENROLL_KEYS_FILE: keys,
+      DEVICES_FILE: devs,
+      CONNECT_PER_MIN: '5000',
+    })
+    const pending = []
+    try {
+      const device = await connectDevice({ port })
+      const { room, key } = await openRoom(device, { code: '246813' })
+      for (let index = 0; index < 8; index += 1) {
+        const phone = await connectPhone(room, key, { port })
+        await phone.wait((frame) => frame.t === 'need_code')
+        pending.push(phone)
+      }
+      const excess = await connectPhone(room, key, { port })
+      const rejected = await excess.wait((frame) => frame.t === 'error')
+      assert.equal(rejected.code, 'rate_limited')
+      for (const phone of pending) phone.socket.close()
+      device.socket.close()
+    } finally {
+      for (const phone of pending) phone.socket.close()
+      instance.proc.stdin?.end()
+      instance.proc.killRelay?.()
+      rmSync(keys, { force: true })
+      rmSync(devs, { force: true })
+    }
+  })
+
+  test('TRUST_PROXY=1 对 IPv6 回环来源同样采信代理头', async () => {
+    const port = PORT + 37
+    const keys = join(tmpdir(), `omp-relay-v6-keys-${process.pid}.json`)
+    const devs = join(tmpdir(), `omp-relay-v6-dev-${process.pid}.json`)
+    let instance
+    try {
+      instance = await startRelay(port, {
+        HOST: '::',
+        DEVICE_SECRET: '',
+        ENROLL_KEYS_FILE: keys,
+        DEVICES_FILE: devs,
+        ADMIN_PASSWORD_HASH: hashKey('v6-secret-2026'),
+        ADMIN_ALLOW_CIDR: '192.168.1.0/24',
+        TRUST_PROXY: '1',
+        CONNECT_PER_MIN: '5000',
+      })
+    } catch (error) {
+      // 本机没有 IPv6 栈（或未开双栈）：跳过，不把环境缺失算成回归。
+      if (/EADDRNOTAVAIL|EAFNOSUPPORT|启动超时/i.test(String(error?.message ?? error))) return
+      throw error
+    }
+    try {
+      const res = await fetch(`http://[::1]:${port}/admin/api/codes`, {
+        headers: { 'x-forwarded-for': '192.168.1.50' },
+      })
+      assert.equal(res.status, 401, 'IPv6 回环来源也要采信白名单内的最后一跳')
+    } finally {
+      instance.proc.stdin?.end()
+      instance.proc.killRelay?.()
+      rmSync(keys, { force: true })
+      rmSync(devs, { force: true })
+    }
   })
 })

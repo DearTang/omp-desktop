@@ -58,6 +58,15 @@ const DENY: Record<string, true> = {
   'save_export_file': true,
   // 通用 HTTP 抓取：借桌面端探内网的 SSRF 面
   'http_fetch_text': true,
+  // CC Safety Net：打开本机 GUI、读取本机策略与生成授权提案均无远程用途
+  'cc_safety_net_state': true,
+  'cc_safety_net_open_gui': true,
+  'cc_safety_net_create_proposal': true,
+  // 遥测开关与状态仅桌面本地可用，远程端不能读取安装标识或修改隐私设置
+  'telemetry_get': true,
+  'telemetry_set': true,
+  'telemetry_acknowledge': true,
+  'telemetry_record_error': true,
   // 模型可用性探测：会真的向供应商发一次最小 completion（消耗额度），
   // 且只服务于桌面端会话的自动恢复；远程端不该触发。
   'probe_model_health': true,
@@ -77,6 +86,13 @@ const DENY: Record<string, true> = {
   // 不可逆仓库操作
   'git_push': true,
   'git_discard': true,
+  // 会话检查点会写仓库 ref / 直接改工作区文件，只允许桌面本地执行
+  'git_checkpoint_snapshot': true,
+  'git_checkpoint_preview': true,
+  'git_checkpoint_rewind': true,
+  'git_checkpoint_chain': true,
+  'git_checkpoint_record_rewind': true,
+  'git_checkpoint_drop_rewind': true,
   // 桌面窗口 / 小窗 / 桌宠 / 提示音：远程端没有这些界面，操控无意义
   'open_html_export': true,
   // 用系统默认关联程序打开本机文件：远程端点完看不到任何结果，且默认
@@ -105,6 +121,10 @@ const DENY: Record<string, true> = {
   'pet_cache_list': true,
   'pet_cache_remove': true,
   'pet_cache_import': true,
+  // 桌面操作提示小窗：只存在于桌面端，远程端没有本地桌面
+  'desktop_activity_show': true,
+  'desktop_activity_latest': true,
+  'desktop_activity_hide': true,
   // 远程子系统自身：改桌面端的远程配置、或经代理再发代理帧（回环）
   'remote_snapshot': true,
   'remote_update_config': true,

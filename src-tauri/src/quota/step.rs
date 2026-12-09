@@ -96,11 +96,21 @@ fn endpoints(source: &QuotaSource, international: bool) -> StepEndpoints {
             host_appid,
             // 账号中心与控制台同站：续期请求必须打在同一站的账号中心，
             // 否则续出来的 token 不属于这个站的会话（两站不互通）。
-            if host_appid == INTL_APPID { INTL_PASSPORT } else { CN_PASSPORT }.to_string(),
+            if host_appid == INTL_APPID {
+                INTL_PASSPORT
+            } else {
+                CN_PASSPORT
+            }
+            .to_string(),
         ),
         None => (console.to_string(), appid, passport.to_string()),
     };
-    StepEndpoints { console, api, passport, appid }
+    StepEndpoints {
+        console,
+        api,
+        passport,
+        appid,
+    }
 }
 
 /// API 主机 → 同站（控制台域名, appid）。认不出（自建网关 / 中转）返回 None，
@@ -204,8 +214,14 @@ fn parse_refresh(body: &Value) -> Option<String> {
 ///
 /// **设备段不续期**：刷新响应里的 refresh 段与请求时一致（`exp` 不滑动），
 /// 所以本接口消除的是「每 30 分钟重登」，消不掉「30 天」这个上限。
-async fn refresh_session(endpoints: &StepEndpoints, session: &ConsoleSession) -> Result<String, String> {
-    let url = format!("{}/passport/proto.api.passport.v1.PassportService/RefreshToken", endpoints.passport);
+async fn refresh_session(
+    endpoints: &StepEndpoints,
+    session: &ConsoleSession,
+) -> Result<String, String> {
+    let url = format!(
+        "{}/passport/proto.api.passport.v1.PassportService/RefreshToken",
+        endpoints.passport
+    );
     let request = with_console_headers(
         crate::http::client()
             .post(&url)
@@ -226,9 +242,10 @@ async fn refresh_session(endpoints: &StepEndpoints, session: &ConsoleSession) ->
     if !status.is_success() {
         return Err(format!("StepFun 会话续期失败：HTTP {status} {text}"));
     }
-    let body: Value =
-        serde_json::from_str(&text).map_err(|error| format!("StepFun 续期响应不是合法 JSON：{error}"))?;
-    parse_refresh(&body).ok_or_else(|| "StepFun 续期响应里没有 accessToken / refreshToken".to_string())
+    let body: Value = serde_json::from_str(&text)
+        .map_err(|error| format!("StepFun 续期响应不是合法 JSON：{error}"))?;
+    parse_refresh(&body)
+        .ok_or_else(|| "StepFun 续期响应里没有 accessToken / refreshToken".to_string())
 }
 
 /// 取出可直接用于查询的会话：过期则先续期，续期成果落盘。
@@ -283,10 +300,15 @@ async fn usable_console_session(
         log::warn!("[StepFun 续期] {profile} 续期返回的会话段已过期，沿用原会话");
         return Some(session);
     }
-    if let Err(error) = crate::auth_capture::save_captured_field(app, profile, "Oasis-Token", &refreshed) {
+    if let Err(error) =
+        crate::auth_capture::save_captured_field(app, profile, "Oasis-Token", &refreshed)
+    {
         log::warn!("[StepFun 续期] {profile} 新会话落盘失败（本次查询仍用新会话）：{error}");
     }
-    Some(ConsoleSession { token: refreshed, webid: session.webid })
+    Some(ConsoleSession {
+        token: refreshed,
+        webid: session.webid,
+    })
 }
 
 /* ---------- 主入口 ---------- */
@@ -311,7 +333,10 @@ pub async fn query_step(
     snapshot.base_url = endpoints.api.clone();
 
     let want_console = matches!(source.credential.as_str(), "accountToken" | "both");
-    let want_balance = matches!(source.credential.as_str(), "providerKey" | "custom" | "both");
+    let want_balance = matches!(
+        source.credential.as_str(),
+        "providerKey" | "custom" | "both"
+    );
 
     // 双通道时两条各自失败的原因都先攒着：只有**两边都没数据**才报错。
     // 反过来（一边失败就把 error 写进快照）会让「只想要余额」的用户在
@@ -335,7 +360,11 @@ pub async fn query_step(
                 // 用户以为配置错了，实际是没登录控制台
                 Err(error) => console_error = error,
             },
-            None => console_error = "尚未获取 StepFun 控制台登录态，请先在「凭据 → 登录抓取」里登录阶跃星辰账号".into(),
+            None => {
+                console_error =
+                    "尚未获取 StepFun 控制台登录态，请先在「凭据 → 登录抓取」里登录阶跃星辰账号"
+                        .into()
+            }
         }
     }
 
@@ -401,7 +430,12 @@ fn failure_reason(console_error: &str, balance_error: &str) -> String {
 /// 只配了一条通道（`want_console`/`want_balance` 只有一个为真）时，
 /// 那条通道的错误已经在上面升级成 `Err` 了，这里不该再复述；
 /// 只有双通道才会出现「一栏有数据、另一栏失败」。
-fn side_error(want_console: bool, want_balance: bool, console_error: &str, balance_error: &str) -> String {
+fn side_error(
+    want_console: bool,
+    want_balance: bool,
+    console_error: &str,
+    balance_error: &str,
+) -> String {
     if want_console && want_balance {
         if !console_error.is_empty() {
             return console_error.to_string();
@@ -446,7 +480,11 @@ fn console_cookie(session: &ConsoleSession) -> Result<String, String> {
     Ok(if session.webid.trim().is_empty() {
         format!("Oasis-Token={}", session.token)
     } else {
-        format!("Oasis-Token={}; Oasis-Webid={}", session.token, session.webid.trim())
+        format!(
+            "Oasis-Token={}; Oasis-Webid={}",
+            session.token,
+            session.webid.trim()
+        )
     })
 }
 
@@ -487,7 +525,10 @@ async fn post_console(
     session: &ConsoleSession,
     method: &str,
 ) -> Result<Value, String> {
-    let url = format!("{}/api/step.openapi.devcenter.Dashboard/{method}", endpoints.console);
+    let url = format!(
+        "{}/api/step.openapi.devcenter.Dashboard/{method}",
+        endpoints.console
+    );
     let request = with_console_headers(
         crate::http::client()
             .post(&url)
@@ -508,7 +549,8 @@ async fn post_console(
     if status.as_u16() == 401 || status.as_u16() == 403 {
         return Err(console_auth_error(&text));
     }
-    let body: Value = serde_json::from_str(&text).map_err(|error| format!("StepFun 控制台响应不是合法 JSON：{error}"))?;
+    let body: Value = serde_json::from_str(&text)
+        .map_err(|error| format!("StepFun 控制台响应不是合法 JSON：{error}"))?;
     // 服务端在 HTTP 200 里也会用 status/desc 表达拒绝（auth failed 即此形态）
     if body.get("status").and_then(Value::as_i64).unwrap_or(1) != 1 {
         let desc = body
@@ -516,7 +558,8 @@ async fn post_console(
             .or_else(|| body.get("message"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        if desc.to_ascii_lowercase().contains("auth") || desc.to_ascii_lowercase().contains("token") {
+        if desc.to_ascii_lowercase().contains("auth") || desc.to_ascii_lowercase().contains("token")
+        {
             return Err(console_auth_error(desc));
         }
         return Err(format!("StepFun 控制台返回错误：{desc}"));
@@ -564,10 +607,22 @@ fn console_auth_error(server_message: &str) -> String {
 fn parse_plan_metrics(body: &Value) -> Result<(Vec<QuotaMetric>, Vec<QuotaMetric>), String> {
     let mut metrics = Vec::new();
     let mut supplements = Vec::new();
-    if let Some(metric) = coding_window(body, "fiveHour", "fiveHour", "five_hour_usage_left_rate", "five_hour_usage_reset_time") {
+    if let Some(metric) = coding_window(
+        body,
+        "fiveHour",
+        "fiveHour",
+        "five_hour_usage_left_rate",
+        "five_hour_usage_reset_time",
+    ) {
         metrics.push(metric);
     }
-    if let Some(metric) = coding_window(body, "week", "week", "weekly_usage_left_rate", "weekly_usage_reset_time") {
+    if let Some(metric) = coding_window(
+        body,
+        "week",
+        "week",
+        "weekly_usage_left_rate",
+        "weekly_usage_reset_time",
+    ) {
         metrics.push(metric);
     }
     if metrics.is_empty() {
@@ -576,7 +631,9 @@ fn parse_plan_metrics(body: &Value) -> Result<(Vec<QuotaMetric>, Vec<QuotaMetric
         supplements = plan_supplements;
     }
     if metrics.is_empty() {
-        return Err("StepFun 账号下没有可显示的订阅额度（未订阅 Step Plan，或响应里没有额度字段）".into());
+        return Err(
+            "StepFun 账号下没有可显示的订阅额度（未订阅 Step Plan，或响应里没有额度字段）".into(),
+        );
     }
     Ok((metrics, supplements))
 }
@@ -590,7 +647,13 @@ fn parse_plan_metrics(body: &Value) -> Result<(Vec<QuotaMetric>, Vec<QuotaMetric
 ///
 /// `key` 与 `window` 分开传：key 是快照内唯一标识，window 决定排序与口径，
 /// 从 key 反推 window 会让「换个 key 名就悄悄改时间窗语义」。
-fn coding_window(body: &Value, key: &str, window: &str, left_field: &str, reset_field: &str) -> Option<QuotaMetric> {
+fn coding_window(
+    body: &Value,
+    key: &str,
+    window: &str,
+    left_field: &str,
+    reset_field: &str,
+) -> Option<QuotaMetric> {
     let resets_at = body
         .get(reset_field)
         .filter(|value| as_number(value).is_some_and(|stamp| stamp > 0.0))
@@ -757,7 +820,10 @@ fn parse_plan_name(body: &Value) -> Option<String> {
 ///
 /// 返回 `(metrics, 原始响应)`：第二项供自定义提取脚本重解析用
 /// （见 [`super::super::query`]）。
-async fn query_account_balance(endpoints: &StepEndpoints, api_key: &str) -> Result<(Vec<QuotaMetric>, Value), String> {
+async fn query_account_balance(
+    endpoints: &StepEndpoints,
+    api_key: &str,
+) -> Result<(Vec<QuotaMetric>, Value), String> {
     let response = crate::http::client()
         .get(format!("{}/v1/accounts", endpoints.api))
         .timeout(Duration::from_secs(TIMEOUT_SEC))
@@ -774,8 +840,8 @@ async fn query_account_balance(endpoints: &StepEndpoints, api_key: &str) -> Resu
     if !status.is_success() {
         return Err(format!("StepFun 账户接口返回 HTTP {status}"));
     }
-    let body: Value =
-        serde_json::from_str(&text).map_err(|error| format!("StepFun 账户响应不是合法 JSON：{error}"))?;
+    let body: Value = serde_json::from_str(&text)
+        .map_err(|error| format!("StepFun 账户响应不是合法 JSON：{error}"))?;
     let metrics = parse_balance(&body)?;
     Ok((metrics, body))
 }
@@ -789,7 +855,9 @@ fn parse_balance(body: &Value) -> Result<Vec<QuotaMetric>, String> {
         ("cash", "total_cash_balance"),
         ("voucher", "total_voucher_balance"),
     ] {
-        let Some(value) = account.get(field).and_then(as_number) else { continue };
+        let Some(value) = account.get(field).and_then(as_number) else {
+            continue;
+        };
         metrics.push(QuotaMetric {
             key: key.into(),
             kind: "amount".into(),
@@ -846,8 +914,8 @@ async fn query_plan_usage(
     if !status.is_success() {
         return Err(format!("StepFun 套餐用量接口返回 HTTP {status}"));
     }
-    let body: Value =
-        serde_json::from_str(&text).map_err(|error| format!("StepFun 套餐用量响应不是合法 JSON：{error}"))?;
+    let body: Value = serde_json::from_str(&text)
+        .map_err(|error| format!("StepFun 套餐用量响应不是合法 JSON：{error}"))?;
     // 补充档（加油包等附加池）一并返回：`QuotaSnapshot` 的 `metrics` 与
     // `supplements` 是两个独立数组，前端据此区分主档与参考档——与
     // `query_plan`（控制台通道）同口径。
@@ -875,22 +943,32 @@ fn parse_plan_usage(body: &Value) -> Result<(Vec<QuotaMetric>, Vec<QuotaMetric>)
         .and_then(|quota| quota.get("credit_buckets"))
         .and_then(Value::as_array);
     let Some(buckets) = buckets else {
-        return Err("StepFun 账号下没有套餐额度（未订阅 Step Plan，或响应里没有 credit_buckets）".into());
+        return Err(
+            "StepFun 账号下没有套餐额度（未订阅 Step Plan，或响应里没有 credit_buckets）".into(),
+        );
     };
     let mut metrics = Vec::new();
     let mut supplements = Vec::new();
     for (index, bucket) in buckets.iter().enumerate() {
-        let bucket_type = bucket.get("type").and_then(Value::as_str).unwrap_or("bucket");
+        let bucket_type = bucket
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("bucket");
         let total = bucket.get("total").and_then(as_number);
         let remaining = bucket.get("remaining").and_then(as_number);
         // 两数缺一就不是可用档：半截数据画出来的环比没有更误导
-        let (Some(total), Some(remaining)) = (total, remaining) else { continue };
+        let (Some(total), Some(remaining)) = (total, remaining) else {
+            continue;
+        };
         if total <= 0.0 {
             continue;
         }
         // 桶类型做键：同一响应里 subscription 与 topup 各一档，同名会撞键
         // （快照内 key 必须唯一，前端按它索引）
-        let key = if metrics.iter().any(|metric: &QuotaMetric| metric.key == bucket_type) {
+        let key = if metrics
+            .iter()
+            .any(|metric: &QuotaMetric| metric.key == bucket_type)
+        {
             format!("{bucket_type}-{index}")
         } else {
             bucket_type.to_string()
@@ -980,7 +1058,8 @@ mod tests {
 
     #[test]
     fn coding_plan_inverts_left_rate_and_keeps_reset() {
-        let (metrics, supplements) = parse_plan_metrics(&coding_plan_body()).expect("Coding Plan 应解析出两档");
+        let (metrics, supplements) =
+            parse_plan_metrics(&coding_plan_body()).expect("Coding Plan 应解析出两档");
         assert_eq!(metrics.len(), 2);
         assert!(supplements.is_empty(), "Coding Plan 没有积分补充档");
         assert_eq!(metrics[0].key, "fiveHour");
@@ -995,7 +1074,8 @@ mod tests {
 
     #[test]
     fn token_plan_sums_buckets_and_ignores_zero_rate_windows() {
-        let (metrics, supplements) = parse_plan_metrics(&token_plan_body()).expect("Token Plan 应解析出一档");
+        let (metrics, supplements) =
+            parse_plan_metrics(&token_plan_body()).expect("Token Plan 应解析出一档");
         assert_eq!(metrics.len(), 1, "速率字段为 0 不构成窗口");
         let metric = &metrics[0];
         assert_eq!(metric.key, "credits");
@@ -1064,7 +1144,10 @@ mod tests {
         let status = json!({ "status": 1, "subscription": { "name": " Plus " } });
         assert_eq!(parse_plan_name(&status).as_deref(), Some("Plus"));
         assert_eq!(parse_plan_name(&json!({ "status": 1 })), None);
-        assert_eq!(parse_plan_name(&json!({ "status": 1, "subscription": { "name": "  " } })), None);
+        assert_eq!(
+            parse_plan_name(&json!({ "status": 1, "subscription": { "name": "  " } })),
+            None
+        );
     }
 
     /// webid 缺失时不能发空值：控制台拿空串与 token 的 device_id 比对，
@@ -1081,7 +1164,10 @@ mod tests {
             token: "abc".into(),
             webid: " device-1 ".into(),
         };
-        assert_eq!(console_cookie(&both).unwrap(), "Oasis-Token=abc; Oasis-Webid=device-1");
+        assert_eq!(
+            console_cookie(&both).unwrap(),
+            "Oasis-Token=abc; Oasis-Webid=device-1"
+        );
 
         // 分号会截断整条 Cookie 头，控制字符是头注入面：都必须拒
         for bad in ["a;b", "a,b", "a\nb", "a\r\nX: y"] {
@@ -1113,7 +1199,10 @@ mod tests {
         assert_eq!(side_error(true, true, "登录态已失效", ""), "登录态已失效");
         assert_eq!(side_error(true, true, "", "HTTP 429"), "HTTP 429");
         // 登录态失败优先：它是订阅额度的唯一入口
-        assert_eq!(side_error(true, true, "登录态已失效", "HTTP 429"), "登录态已失效");
+        assert_eq!(
+            side_error(true, true, "登录态已失效", "HTTP 429"),
+            "登录态已失效"
+        );
     }
 
     /// 两边都没数据时：登录态问题优先报（订阅额度只在它下面可见），
@@ -1122,7 +1211,10 @@ mod tests {
     fn failure_reason_prefers_console_error() {
         assert_eq!(failure_reason("登录态已失效", "HTTP 401"), "登录态已失效");
         assert_eq!(failure_reason("", "请先填写 API Key"), "请先填写 API Key");
-        assert_eq!(failure_reason("", ""), "未取到任何用量数据：请检查登录态或 API Key");
+        assert_eq!(
+            failure_reason("", ""),
+            "未取到任何用量数据：请检查登录态或 API Key"
+        );
     }
 
     #[test]
@@ -1149,7 +1241,9 @@ mod tests {
     /// 用户引向反复无效操作。
     #[test]
     fn console_auth_error_separates_never_logged_in_from_expired() {
-        let never = console_auth_error(r#"{"code":"unauthenticated","message":"auth failed: not a logined oasis account"}"#);
+        let never = console_auth_error(
+            r#"{"code":"unauthenticated","message":"auth failed: not a logined oasis account"}"#,
+        );
         assert!(never.contains("尚未获取有效"), "{never}");
         assert!(never.contains("设备令牌"), "{never}");
 
@@ -1193,7 +1287,10 @@ mod tests {
         assert_eq!(endpoints(&source, true).api, "https://api.stepfun.ai");
 
         // baseUrl 为空：preset 是唯一的站点表态，原样沿用
-        assert_eq!(endpoints(&QuotaSource::default(), true).console, INTL_CONSOLE);
+        assert_eq!(
+            endpoints(&QuotaSource::default(), true).console,
+            INTL_CONSOLE
+        );
 
         // 自建网关 / 中转：认不出域名，沿用 preset 选定站点（不猜）
         let source = QuotaSource {
@@ -1201,7 +1298,10 @@ mod tests {
             ..QuotaSource::default()
         };
         assert_eq!(endpoints(&source, false).console, CN_CONSOLE);
-        assert_eq!(endpoints(&source, false).api, "https://relay.example.com/v1");
+        assert_eq!(
+            endpoints(&source, false).api,
+            "https://relay.example.com/v1"
+        );
     }
 
     /// 域名判定要认端口 / 路径 / 用户信息段，大小写不敏感：
@@ -1243,9 +1343,15 @@ mod tests {
     #[test]
     fn passport_domain_follows_the_site() {
         // 国内 preset：账号中心走国内站
-        assert_eq!(endpoints(&QuotaSource::default(), false).passport, CN_PASSPORT);
+        assert_eq!(
+            endpoints(&QuotaSource::default(), false).passport,
+            CN_PASSPORT
+        );
         // 国际 preset：账号中心走国际站
-        assert_eq!(endpoints(&QuotaSource::default(), true).passport, INTL_PASSPORT);
+        assert_eq!(
+            endpoints(&QuotaSource::default(), true).passport,
+            INTL_PASSPORT
+        );
 
         // 半错状态：国际 preset + 国内 API 域名 → 控制台、账号中心都跟国内走
         let mixed = QuotaSource {
@@ -1263,10 +1369,19 @@ mod tests {
     fn needs_refresh_uses_the_access_exp_with_margin() {
         let now = 1_793_700_000;
         assert!(needs_refresh(&combined_token(now - 1), now), "已过期必须续");
-        assert!(needs_refresh(&combined_token(now + 60), now), "60 秒内到期也要续");
-        assert!(!needs_refresh(&combined_token(now + REFRESH_MARGIN_SEC + 1), now), "刚过余量不刷");
+        assert!(
+            needs_refresh(&combined_token(now + 60), now),
+            "60 秒内到期也要续"
+        );
+        assert!(
+            !needs_refresh(&combined_token(now + REFRESH_MARGIN_SEC + 1), now),
+            "刚过余量不刷"
+        );
         // 余量边界：等于余量即刷（请求在途期间正好到期）
-        assert!(needs_refresh(&combined_token(now + REFRESH_MARGIN_SEC), now));
+        assert!(needs_refresh(
+            &combined_token(now + REFRESH_MARGIN_SEC),
+            now
+        ));
         // 读不出 exp 的形态一律不刷
         assert!(!needs_refresh("not-a-jwt", now));
         assert!(!needs_refresh("", now));
@@ -1280,16 +1395,35 @@ mod tests {
         let access = "access-raw";
         let refresh = "refresh-raw";
         let body = json!({ "accessToken": { "raw": access }, "refreshToken": { "raw": refresh } });
-        assert_eq!(parse_refresh(&body).as_deref(), Some("access-raw...refresh-raw"));
+        assert_eq!(
+            parse_refresh(&body).as_deref(),
+            Some("access-raw...refresh-raw")
+        );
 
         // 空白值视作缺失
-        assert_eq!(parse_refresh(&json!({ "accessToken": { "raw": "  " }, "refreshToken": { "raw": refresh } })), None);
+        assert_eq!(
+            parse_refresh(
+                &json!({ "accessToken": { "raw": "  " }, "refreshToken": { "raw": refresh } })
+            ),
+            None
+        );
         // 三种残缺
-        assert_eq!(parse_refresh(&json!({ "accessToken": { "raw": access } })), None);
-        assert_eq!(parse_refresh(&json!({ "refreshToken": { "raw": refresh } })), None);
+        assert_eq!(
+            parse_refresh(&json!({ "accessToken": { "raw": access } })),
+            None
+        );
+        assert_eq!(
+            parse_refresh(&json!({ "refreshToken": { "raw": refresh } })),
+            None
+        );
         assert_eq!(parse_refresh(&json!({})), None);
         // 形状不对（raw 不是字符串）
-        assert_eq!(parse_refresh(&json!({ "accessToken": { "raw": 1 }, "refreshToken": { "raw": refresh } })), None);
+        assert_eq!(
+            parse_refresh(
+                &json!({ "accessToken": { "raw": 1 }, "refreshToken": { "raw": refresh } })
+            ),
+            None
+        );
     }
 
     /// 续期成果的换号闸门：设备段满 30 天后服务端**不报错**，静默签发匿名 token。
@@ -1319,7 +1453,10 @@ mod tests {
     fn refreshed_expiry_gate_rejects_only_what_it_can_read_as_expired() {
         let now = 1_793_700_000;
         // 明确在过去：拒
-        assert!(crate::auth_capture::session_exp_unix(&combined_token(now - 1)).is_some_and(|exp| exp <= now));
+        assert!(
+            crate::auth_capture::session_exp_unix(&combined_token(now - 1))
+                .is_some_and(|exp| exp <= now)
+        );
         // 读不出 exp：这道闸不表态（交给账号闸与匿名闸）
         assert!(
             crate::auth_capture::session_exp_unix("garbage...also-garbage").is_none(),
@@ -1391,7 +1528,10 @@ mod tests {
         assert_eq!(metric.total, Some(1_600_000_000.0));
         assert_eq!(metric.remaining, Some(983_000_000.0));
         assert_eq!(metric.used, Some(617_000_000.0));
-        assert!(metric.resets_at.is_empty(), "resets_at_ms 为 null 时不该有重置时刻");
+        assert!(
+            metric.resets_at.is_empty(),
+            "resets_at_ms 为 null 时不该有重置时刻"
+        );
     }
 
     /// 服务端没给 `used_percent` 时自己算：老版本端点可能只给 total/remaining。
@@ -1400,7 +1540,11 @@ mod tests {
         let mut body = plan_usage_body();
         body["quota"]["credit_buckets"][0]["used_percent"] = Value::Null;
         let (metrics, _) = parse_plan_usage(&body).expect("缺 used_percent 也应能解析");
-        assert_eq!(metrics[0].used_percent, Some(38.5625), "应算出 (1600M-983M)/1600M");
+        assert_eq!(
+            metrics[0].used_percent,
+            Some(38.5625),
+            "应算出 (1600M-983M)/1600M"
+        );
     }
 
     /// 加油包等附加池进补充档：它与订阅池的到期时刻通常不同，混成一个数
@@ -1456,6 +1600,9 @@ mod tests {
         let mut body = plan_usage_body();
         body["quota"]["credit_buckets"][0]["remaining"] = Value::Null;
         let error = parse_plan_usage(&body).expect_err("唯一的桶不完整应报错");
-        assert!(error.contains("缺少 total/remaining"), "错误应指向字段缺失：{error}");
+        assert!(
+            error.contains("缺少 total/remaining"),
+            "错误应指向字段缺失：{error}"
+        );
     }
 }

@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 
 use base64::Engine as _;
-use rand::{Rng, RngCore};
+use rand::{Rng, RngExt};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime};
 
@@ -89,7 +89,11 @@ pub const ROOM_TTL_DAY_OPTIONS: &[u32] = &[1, 7, 15, 30];
 /// 校验有效期档位；非法值返回默认档而不是报错——
 /// 老配置/手改 JSON 里的怪值不该让整个远程控制起不来。
 pub fn normalize_room_ttl_days(raw: u32) -> u32 {
-    if ROOM_TTL_DAY_OPTIONS.contains(&raw) { raw } else { default_room_ttl_days() }
+    if ROOM_TTL_DAY_OPTIONS.contains(&raw) {
+        raw
+    } else {
+        default_room_ttl_days()
+    }
 }
 
 /// 6 位数字验证码的生成方式。
@@ -142,9 +146,9 @@ pub const CODE_LEN: usize = 6;
 /// 且 10^6 空间配合 3 次锁定已经够用。
 pub fn generate_code() -> String {
     let mut digits = Vec::with_capacity(CODE_LEN);
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     for _ in 0..CODE_LEN {
-        digits.push(b'0' + rng.gen_range(0..10) as u8);
+        digits.push(b'0' + rng.random_range(0..10) as u8);
     }
     String::from_utf8(digits).expect("ASCII 数字必定是合法 UTF-8")
 }
@@ -297,7 +301,7 @@ impl RemoteConfig {
 /// 且同等熵下短 4 个字符，二维码密度也更好。
 pub fn random_token() -> String {
     let mut bytes = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
@@ -349,10 +353,10 @@ pub fn load<R: Runtime>(app: &AppHandle<R>) -> RemoteConfig {
 pub fn save<R: Runtime>(app: &AppHandle<R>, config: &RemoteConfig) -> Result<(), String> {
     let path = settings_path(app)?;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("创建配置目录失败：{error}"))?;
+        std::fs::create_dir_all(parent).map_err(|error| format!("创建配置目录失败：{error}"))?;
     }
-    let bytes = serde_json::to_vec_pretty(config).map_err(|error| format!("序列化失败：{error}"))?;
+    let bytes =
+        serde_json::to_vec_pretty(config).map_err(|error| format!("序列化失败：{error}"))?;
     // 含注册码与设备密钥：落盘后收紧权限（Unix 0600）。
     // 与 network-proxy.json / quota-sources.json 同一口径——这三个文件里存的都是
     // 能直接当凭据用的东西，不能因为「顺手用了普通 atomic_write」就少一道。
@@ -541,7 +545,8 @@ mod tests {
     /// 没有这一条，升级后应用会因一个坏 JSON 起不来。
     #[test]
     fn legacy_config_without_device_key_still_loads() {
-        let legacy = r#"{"relayUrl":"wss://x/ws","deviceId":"d1","deviceSecret":"s","enabled":true}"#;
+        let legacy =
+            r#"{"relayUrl":"wss://x/ws","deviceId":"d1","deviceSecret":"s","enabled":true}"#;
         let config: RemoteConfig = serde_json::from_str(legacy).unwrap();
         assert_eq!(config.relay_url, "wss://x/ws");
         assert!(!config.has_device_key());

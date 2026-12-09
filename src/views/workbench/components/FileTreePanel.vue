@@ -634,8 +634,9 @@ function messageText(cause: unknown): string {
   padding: 2px $space-2;
   border: 1px solid var(--glass-border);
   border-radius: $radius-sm;
-  /* 与输入卡内槽同族玻璃底（--glass-bg-float + 玻璃边），不叠第二层
-     backdrop-filter：副窗口外层已 blur(24px)，双层只会偏色出脏边。 */
+  /* 与输入卡内槽同族玻璃底（--glass-bg-float + 玻璃边），不叠 backdrop-filter：
+     副窗口外层已是那层半透明玻璃底（与主窗口卡片同源、无模糊），
+     再叠只会偏色出脏边。 */
   background: var(--glass-bg-float);
   flex-shrink: 0;
 }

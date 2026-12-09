@@ -446,10 +446,7 @@ pub(crate) fn first_line_limited(text: &str) -> String {
 /// 「只留错误首行」的语义成立——整段压成一行会让后续行混进签名，
 /// 而且截断发生在遮罩之后，不会把凭据切成逃过前缀判定的残片。
 pub(crate) fn redact(text: &str) -> String {
-    text.lines()
-        .map(redact_line)
-        .collect::<Vec<_>>()
-        .join("\n")
+    text.lines().map(redact_line).collect::<Vec<_>>().join("\n")
 }
 
 fn redact_line(text: &str) -> String {
@@ -468,7 +465,10 @@ fn redact_line(text: &str) -> String {
             continue;
         }
         match redact_token(token) {
-            TokenCheck::Masked { text: masked, continues } => {
+            TokenCheck::Masked {
+                text: masked,
+                continues,
+            } => {
                 masking = continues;
                 out.push(masked);
             }
@@ -488,8 +488,10 @@ enum TokenCheck {
 
 /// shell 分隔符：出现即结束当前的遮罩态（`token=x; echo hi` 不该糊掉后半句）
 fn is_shell_separator(token: &str) -> bool {
-    matches!(token.trim(), ";" | "&&" | "||" | "&" | "|" | "\n" | "(" | ")" | "{")
-        || token.starts_with(';')
+    matches!(
+        token.trim(),
+        ";" | "&&" | "||" | "&" | "|" | "\n" | "(" | ")" | "{"
+    ) || token.starts_with(';')
 }
 
 /// 遮罩后的统一占位符（与 `redact::MASK` 同形，便于统一 grep）
@@ -513,10 +515,16 @@ fn redact_token(token: &str) -> TokenCheck {
     if let Some((key, value)) = token.split_once(['=', ':']) {
         let separator = token[key.len()..].chars().next().unwrap_or('=');
         if looks_secret(value) {
-            return TokenCheck::masked(format!("{key}{separator}{MASK}"), !is_shell_separator(token));
+            return TokenCheck::masked(
+                format!("{key}{separator}{MASK}"),
+                !is_shell_separator(token),
+            );
         }
         if looks_assignment(key) && value.chars().count() >= MIN_ASSIGNMENT_VALUE {
-            return TokenCheck::masked(format!("{key}{separator}{MASK}"), !is_shell_separator(token));
+            return TokenCheck::masked(
+                format!("{key}{separator}{MASK}"),
+                !is_shell_separator(token),
+            );
         }
         // `Authorization: Bearer <token>` 的分隔符在下一个 token（中间是空格）：
         // 值此刻为空，先写下占位符再进入遮罩态，让后续 token 全部丢弃
@@ -607,15 +615,26 @@ pub(crate) fn parse_session_text(
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        let kind = value.get("type").and_then(Value::as_str).unwrap_or_default();
+        let kind = value
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
 
         if kind == "custom" {
             if value.get("customType").and_then(Value::as_str) != Some("tool_execution_start") {
                 continue;
             }
-            let Some(data) = value.get("data") else { continue };
-            let call_id = data.get("toolCallId").and_then(Value::as_str).unwrap_or_default();
-            let tool = data.get("toolName").and_then(Value::as_str).unwrap_or_default();
+            let Some(data) = value.get("data") else {
+                continue;
+            };
+            let call_id = data
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let tool = data
+                .get("toolName")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             let command = data
                 .get("args")
                 .and_then(|args| args.get("command"))
@@ -630,7 +649,9 @@ pub(crate) fn parse_session_text(
         if kind != "message" {
             continue;
         }
-        let Some(message) = value.get("message") else { continue };
+        let Some(message) = value.get("message") else {
+            continue;
+        };
         if message.get("role").and_then(Value::as_str) != Some("toolResult") {
             continue;
         }
@@ -707,7 +728,8 @@ fn current_omp_version_from(text: &str) -> String {
                     .split(['.', '-', '_'])
                     .take(3)
                     .filter(|part| !part.is_empty())
-                    .count() == 3
+                    .count()
+                    == 3
                 && token
                     .split(['.', '-', '_'])
                     .take(3)
@@ -876,10 +898,20 @@ fn applied_fps(items: &[Suggestion]) -> Vec<String> {
 
 /// 同指纹、同应用 omp 版本的原始记录；基线固定 7 天，观察期最多 7 天且只计已过去部分。
 fn rule_impact(item: &Suggestion, records: &[FailureRecord], last_scan_at: i64) -> RuleImpact {
-    rule_impact_at(item, records, chrono::Utc::now().timestamp_millis(), last_scan_at)
+    rule_impact_at(
+        item,
+        records,
+        chrono::Utc::now().timestamp_millis(),
+        last_scan_at,
+    )
 }
 
-fn rule_impact_at(item: &Suggestion, records: &[FailureRecord], now: i64, last_scan_at: i64) -> RuleImpact {
+fn rule_impact_at(
+    item: &Suggestion,
+    records: &[FailureRecord],
+    now: i64,
+    last_scan_at: i64,
+) -> RuleImpact {
     const WINDOW_MS: i64 = 7 * 86_400_000;
     let matched = |record: &FailureRecord| {
         record.fp == item.fp
@@ -887,11 +919,7 @@ fn rule_impact_at(item: &Suggestion, records: &[FailureRecord], now: i64, last_s
             && (item.applied_omp_version.is_empty()
                 || record.omp_version == item.applied_omp_version)
     };
-    let before_days = if item.applied_at <= 0 {
-        0
-    } else {
-        7
-    };
+    let before_days = if item.applied_at <= 0 { 0 } else { 7 };
     let observed_through = now.min(last_scan_at);
     let after_days = if item.applied_at <= 0
         || item.applied_omp_version.is_empty()
@@ -909,10 +937,7 @@ fn rule_impact_at(item: &Suggestion, records: &[FailureRecord], now: i64, last_s
     };
     let before_count = records
         .iter()
-        .filter(|record| {
-            matched(record)
-                && record.ts >= item.applied_at.saturating_sub(WINDOW_MS)
-        })
+        .filter(|record| matched(record) && record.ts >= item.applied_at.saturating_sub(WINDOW_MS))
         .count();
     let after_count = records
         .iter()
@@ -1067,10 +1092,14 @@ pub(crate) fn over_budget(scope: &str, content: &str) -> Option<String> {
     let lines = content.lines().count();
     let bytes = content.len();
     if lines > max_lines {
-        return Some(format!("{lines} 行，超过上限 {max_lines} 行，请先清理旧规则"));
+        return Some(format!(
+            "{lines} 行，超过上限 {max_lines} 行，请先清理旧规则"
+        ));
     }
     if bytes > max_bytes {
-        return Some(format!("{bytes} 字节，超过上限 {max_bytes} 字节，请先清理旧规则"));
+        return Some(format!(
+            "{bytes} 字节，超过上限 {max_bytes} 字节，请先清理旧规则"
+        ));
     }
     None
 }
@@ -1157,7 +1186,8 @@ fn read_state(app: &tauri::AppHandle) -> EvolutionState {
 fn write_state(app: &tauri::AppHandle, state: &EvolutionState) -> Result<(), String> {
     let path = state_path(app)?;
     backup_before_write(&path, 5);
-    let text = serde_json::to_string_pretty(state).map_err(|err| format!("序列化状态失败：{err}"))?;
+    let text =
+        serde_json::to_string_pretty(state).map_err(|err| format!("序列化状态失败：{err}"))?;
     atomic_write(&path, text.as_bytes())
 }
 
@@ -1435,7 +1465,10 @@ pub async fn evolution_set_enabled(app: tauri::AppHandle, enabled: bool) -> Resu
 
 /// 自动写入开关：默认关闭，首次开启由前端 confirmDialog 明示风险。
 #[tauri::command]
-pub async fn evolution_set_auto_enabled(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+pub async fn evolution_set_auto_enabled(
+    app: tauri::AppHandle,
+    enabled: bool,
+) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = lock_store();
         let mut state = read_state(&app);
@@ -1620,11 +1653,8 @@ fn remove_applied_rule(item: &Suggestion, cwd: Option<&str>) -> Result<(), Strin
         // 拆分前的历史条目写在手写文件里，自动动它就是改用户正文——拒绝并说明
         return Err("这条规则是文件拆分前写入手写 AGENTS.md 的，请手动清理".to_string());
     }
-    let entry = crate::context_files::load_entry(
-        crate::context_files::EVOLVED_KIND,
-        &item.scope,
-        cwd,
-    )?;
+    let entry =
+        crate::context_files::load_entry(crate::context_files::EVOLVED_KIND, &item.scope, cwd)?;
     // 文件不存在或已空：规则本来就不在生效，无需清理
     if !entry.exists || entry.content.trim().is_empty() {
         return Ok(());
@@ -1728,9 +1758,11 @@ pub async fn evolution_enable(
 /// 自动路径的扫描：只看最近 7 天，且用更严的阈值（无人审核兜底）。
 #[tauri::command]
 pub async fn evolution_auto_scan(app: tauri::AppHandle) -> Result<ScanResult, String> {
-    tauri::async_runtime::spawn_blocking(move || scan_impl_with(&app, AUTO_SESSION_AGE_DAYS, &AUTO_THRESHOLDS))
-        .await
-        .map_err(|err| format!("自动扫描任务异常：{err}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        scan_impl_with(&app, AUTO_SESSION_AGE_DAYS, &AUTO_THRESHOLDS)
+    })
+    .await
+    .map_err(|err| format!("自动扫描任务异常：{err}"))?
 }
 
 /// 自动应用的结果：写了几条、被拒几条（带原因）
@@ -1781,7 +1813,11 @@ pub async fn evolution_auto_apply(
             item.kind = crate::context_files::EVOLVED_KIND.to_string();
             item.status = "proposed".to_string();
             item.created_at = chrono::Utc::now().timestamp_millis();
-            item.scope = if item.scope == "project" { "project".into() } else { "user".into() };
+            item.scope = if item.scope == "project" {
+                "project".into()
+            } else {
+                "user".into()
+            };
             item.id = format!(
                 "evo-{}-{}-{}",
                 item.scope,
@@ -1856,10 +1892,7 @@ pub async fn evolution_auto_apply(
 
         write_suggestions(&app, &file)?;
         state.last_auto_run_date = today();
-        state.last_auto_summary = format!(
-            "自动写入 {applied} 条，{} 条未通过校验",
-            rejected.len()
-        );
+        state.last_auto_summary = format!("自动写入 {applied} 条，{} 条未通过校验", rejected.len());
         state.last_auto_error = if applied == 0 && !rejected.is_empty() {
             rejected.join("；")
         } else {
@@ -1890,8 +1923,8 @@ pub async fn evolution_list_suggestions(app: tauri::AppHandle) -> Result<Suggest
         }
         Ok(file)
     })
-        .await
-        .map_err(|err| format!("读取演化建议任务异常：{err}"))?
+    .await
+    .map_err(|err| format!("读取演化建议任务异常：{err}"))?
 }
 
 /// 保存蒸馏产物：逐条校验（字段、长度、禁用词、指纹存在、去重），不合格的丢弃。
@@ -1925,7 +1958,11 @@ pub async fn evolution_save_suggestions(
         for mut item in items {
             item.status = "proposed".to_string();
             item.created_at = chrono::Utc::now().timestamp_millis();
-            item.scope = if item.scope == "project" { "project".into() } else { "user".into() };
+            item.scope = if item.scope == "project" {
+                "project".into()
+            } else {
+                "user".into()
+            };
             // 目标类型由后端定死：模型的输出不可信，写错类型就会覆盖用户手写正文
             item.kind = crate::context_files::EVOLVED_KIND.to_string();
             // id 由「来源指纹 + 作用域 + 类型」唯一决定：同一条证据可能同时产出
@@ -2178,7 +2215,11 @@ mod tests {
         let c = fingerprint("cat src/x.ts | head -5");
         assert_eq!(a, b, "首 token 不同但骨架相同应归并");
         assert_eq!(a, c, "带路径与数字的同类用法应归并");
-        assert_ne!(a, fingerprint("dir | findstr head"), "不同操作符骨架不能归并");
+        assert_ne!(
+            a,
+            fingerprint("dir | findstr head"),
+            "不同操作符骨架不能归并"
+        );
     }
 
     #[test]
@@ -2187,7 +2228,10 @@ mod tests {
         let two = fingerprint("node scripts/test.mjs --port 8080");
         assert_eq!(one, two, "不同脚本与端口应归并（无操作符时按整条归一）");
         // 无操作符时不同命令本身就是不同用法，不能归并
-        assert_ne!(fingerprint("node scripts/build.mjs"), fingerprint("pnpm install"));
+        assert_ne!(
+            fingerprint("node scripts/build.mjs"),
+            fingerprint("pnpm install")
+        );
     }
 
     #[test]
@@ -2224,7 +2268,11 @@ mod tests {
         assert_eq!(redact("normal text"), "normal text");
         assert_eq!(redact("sk-sh"), "sk-sh", "太短不判为凭据");
         assert_eq!(redact("token=a"), "token=a", "示例值不该被糊掉");
-        assert_eq!(redact("sk-abcdefghijklmnop"), "<redacted>", "裸凭据整 token 遮罩");
+        assert_eq!(
+            redact("sk-abcdefghijklmnop"),
+            "<redacted>",
+            "裸凭据整 token 遮罩"
+        );
     }
 
     #[test]
@@ -2246,7 +2294,10 @@ mod tests {
             "遮罩不能把多行压成一行：{sanitized:?}"
         );
         assert_eq!(first_line_limited(&sanitized), "error: command failed");
-        assert!(!sanitized.contains("abcdefghijklmn"), "凭据仍要遮住：{sanitized}");
+        assert!(
+            !sanitized.contains("abcdefghijklmn"),
+            "凭据仍要遮住：{sanitized}"
+        );
     }
 
     /// 引号包裹的键值形态：`curl -H "Authorization: Bearer …"` 里的键名带引号，
@@ -2254,7 +2305,10 @@ mod tests {
     #[test]
     fn redact_masks_quoted_credentials() {
         let header = redact(r#"-H "Authorization: Bearer abcdefghijklmn""#);
-        assert!(!header.contains("abcdefghijklmn"), "引号内的凭据必须遮住：{header}");
+        assert!(
+            !header.contains("abcdefghijklmn"),
+            "引号内的凭据必须遮住：{header}"
+        );
         assert!(header.contains("<redacted>"), "{header}");
         assert_eq!(redact(r#"secret="abcdefgh""#), "secret=<redacted>");
     }
@@ -2263,7 +2317,11 @@ mod tests {
     fn aggregate_requires_three_signals() {
         let day = 86_400_000i64;
         // 同一会话 3 次：跨会话不满足
-        let same_session = vec![record(0, "a", "f1"), record(0, "a", "f1"), record(0, "a", "f1")];
+        let same_session = vec![
+            record(0, "a", "f1"),
+            record(0, "a", "f1"),
+            record(0, "a", "f1"),
+        ];
         assert!(aggregate_with(&same_session, &[], &MANUAL_THRESHOLDS).is_empty());
 
         // 两个会话但同一天：跨天不满足
@@ -2315,15 +2373,27 @@ mod tests {
             aggregate_filtered(&records, &[], &MANUAL_THRESHOLDS, "18.12.2", &[]);
         assert!(!unknown);
         assert!(candidates.iter().all(|item| item.fp != "f3"));
-        assert_eq!(candidates.iter().find(|item| item.fp == "f1").unwrap().occurrences, 3);
+        assert_eq!(
+            candidates
+                .iter()
+                .find(|item| item.fp == "f1")
+                .unwrap()
+                .occurrences,
+            3
+        );
 
         // 已应用指纹不再进入候选，但记录本身没有被删除或改写。
         let mut records = records;
         records.push(record_version(0, "a", "f4", "18.12.2"));
         records.push(record_version(day, "a", "f4", "18.12.2"));
         records.push(record_version(2 * day, "b", "f4", "18.12.2"));
-        let (candidates, _) =
-            aggregate_filtered(&records, &[], &MANUAL_THRESHOLDS, "18.12.2", &["f4".to_string()]);
+        let (candidates, _) = aggregate_filtered(
+            &records,
+            &[],
+            &MANUAL_THRESHOLDS,
+            "18.12.2",
+            &["f4".to_string()],
+        );
         assert!(candidates.iter().all(|item| item.fp != "f4"));
         assert_eq!(records.iter().filter(|record| record.fp == "f4").count(), 3);
     }
@@ -2353,7 +2423,12 @@ mod tests {
         let (candidates, unknown) = aggregate_filtered(&records, &[], &MANUAL_THRESHOLDS, "", &[]);
         assert!(unknown);
         assert_eq!(candidates.len(), 2);
-        assert!(candidates.iter().all(|item| item.unknown_version_included || item.fp == "f2"), "{candidates:?}");
+        assert!(
+            candidates
+                .iter()
+                .all(|item| item.unknown_version_included || item.fp == "f2"),
+            "{candidates:?}"
+        );
     }
 
     #[test]
@@ -2387,7 +2462,10 @@ mod tests {
         assert_eq!(impact.after_days, 7);
         assert!((impact.before_per_day - 4.0 / 7.0).abs() < 1e-9);
         assert!((impact.after_per_day - 2.0 / 7.0).abs() < 1e-9);
-        assert!((impact.change_percent.unwrap() - 50.0).abs() < 1e-9, "{impact:?}");
+        assert!(
+            (impact.change_percent.unwrap() - 50.0).abs() < 1e-9,
+            "{impact:?}"
+        );
 
         // 未满 7 天：保留原始计数/日均，但不给出变化百分比。
         let partial = rule_impact_at(&item, &records, applied_at + 3 * day, applied_at + 3 * day);
@@ -2397,7 +2475,12 @@ mod tests {
         assert!((partial.after_per_day - 0.5).abs() < 1e-9);
 
         // 基线为 0：无法计算下降比例。
-        let zero = rule_impact_at(&item, &[record(applied_at + day, "a", "f1")], now, applied_at + 7 * day);
+        let zero = rule_impact_at(
+            &item,
+            &[record(applied_at + day, "a", "f1")],
+            now,
+            applied_at + 7 * day,
+        );
         assert_eq!(zero.before_count, 0);
         assert_eq!(zero.change_percent, None);
 
@@ -2418,8 +2501,14 @@ mod tests {
 
     #[test]
     fn version_probe_accepts_only_semantic_version_tokens() {
-        assert_eq!(current_omp_version_from("omp 18.12.2（退出码 0）"), "18.12.2");
-        assert_eq!(current_omp_version_from("omp/19.3.0-beta.1"), "19.3.0-beta.1");
+        assert_eq!(
+            current_omp_version_from("omp 18.12.2（退出码 0）"),
+            "18.12.2"
+        );
+        assert_eq!(
+            current_omp_version_from("omp/19.3.0-beta.1"),
+            "19.3.0-beta.1"
+        );
         assert_eq!(current_omp_version_from("探测失败：cli.js: 拒绝访问"), "");
         assert_eq!(current_omp_version_from(""), "");
     }
@@ -2435,7 +2524,8 @@ mod tests {
         ]
         .join("\n");
 
-        let records = parse_session_text(&text, "/x/2026-01-01T00-00-00-000Z_abc.jsonl", 0, "F:/proj");
+        let records =
+            parse_session_text(&text, "/x/2026-01-01T00-00-00-000Z_abc.jsonl", 0, "F:/proj");
         assert_eq!(records.len(), 1, "只收失败且能配到命令的条目");
         assert!(records[0].omp_version.is_empty());
         assert_eq!(records[0].app_build, crate::logging::app_build_id());
@@ -2458,7 +2548,9 @@ mod tests {
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].omp_version, "18.12.2", "当前行版本优先");
         assert_eq!(records[1].omp_version, "18.11.0", "缺行版本时回落会话头");
-        assert!(records.iter().all(|record| record.app_build == crate::logging::app_build_id()));
+        assert!(records
+            .iter()
+            .all(|record| record.app_build == crate::logging::app_build_id()));
     }
 
     #[test]
@@ -2475,7 +2567,10 @@ mod tests {
     fn insert_rule_after_anchor() {
         let content = "# T\n\n## Shell\n\n- a\n\n## Other\n\n- b\n";
         let next = insert_rule(content, "## Shell", "Windows 无 head");
-        assert!(next.contains("- a\n- Windows 无 head\n\n## Other"), "插在该小节末尾：{next}");
+        assert!(
+            next.contains("- a\n- Windows 无 head\n\n## Other"),
+            "插在该小节末尾：{next}"
+        );
     }
 
     #[test]
@@ -2504,7 +2599,10 @@ mod tests {
     fn insert_rule_allows_similar_but_distinct_rules() {
         let content = "## Shell\n\n- Windows 无 head\n";
         let next = insert_rule(content, "## Shell", "Windows 无 tail");
-        assert!(next.contains("- Windows 无 tail"), "不同规则仍要写入：{next}");
+        assert!(
+            next.contains("- Windows 无 tail"),
+            "不同规则仍要写入：{next}"
+        );
         assert!(next.contains("- Windows 无 head"));
     }
 
@@ -2537,12 +2635,7 @@ mod tests {
             let key = path.to_string_lossy().to_string();
             let stamp = super::stamp_of(&path).unwrap_or_default();
             let cwd = super::session_cwd(&text, "");
-            records.extend(super::parse_session_text(
-                &text,
-                &key,
-                stamp.mtime_ms,
-                &cwd,
-            ));
+            records.extend(super::parse_session_text(&text, &key, stamp.mtime_ms, &cwd));
         }
         println!("files={} records={}", files.len(), records.len());
         let candidates = aggregate_with(&records, &[], &MANUAL_THRESHOLDS);
@@ -2558,7 +2651,11 @@ mod tests {
         }
         // 脱敏抽检：记录里不该出现前缀形态的明文凭据
         for record in &records {
-            for token in record.cmd.split_whitespace().chain(record.err.split_whitespace()) {
+            for token in record
+                .cmd
+                .split_whitespace()
+                .chain(record.err.split_whitespace())
+            {
                 assert!(!looks_secret(token), "未脱敏的凭据形态：{token}");
             }
         }

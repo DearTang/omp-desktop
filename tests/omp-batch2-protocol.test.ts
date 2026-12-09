@@ -179,6 +179,12 @@ describe('btw 侧问帧归并', () => {
     expect(parsed?.status).toBe('unknown')
   })
 
+  it('inject 字段透传（omp 19.4.3+ 侧问可注入主会话）', () => {
+    const parsed = parseBtwRecord({ id: 'r5', status: 'complete', inject: '继续把测试跑完' })
+    expect(parsed?.inject).toBe('继续把测试跑完')
+    expect(parseBtwRecord({ id: 'r6', status: 'complete' })?.inject).toBeUndefined()
+  })
+
   it('followUps 被解析为追问轮次', () => {
     const parsed = parseBtwRecord({
       id: 'r4',

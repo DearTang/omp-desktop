@@ -32,7 +32,11 @@ pub(crate) fn verify_manifest_signature(manifest: &str, signature_b64: &str) -> 
 /// `asset_name` 取下载 URL 的最后一段（已 percent-decode）。清单里同一个文件名
 /// 可能出现多次，取第一条；名字对不上时按「本平台后缀唯一项」兜底——Gitee 上的
 /// 资产名可能被重命名过（空格/下划线），而清单是发布时生成的。
-pub(crate) fn verify_asset_hash(asset_name: &str, actual_hex: &str, manifest: &str) -> Result<(), String> {
+pub(crate) fn verify_asset_hash(
+    asset_name: &str,
+    actual_hex: &str,
+    manifest: &str,
+) -> Result<(), String> {
     let entries = parse_manifest(manifest);
     if entries.is_empty() {
         return Err("更新清单为空或格式不可识别，本次更新已中止".to_string());
@@ -72,7 +76,8 @@ pub(crate) fn verify_signature_with_key(
     let key_array: [u8; 32] = key_bytes
         .try_into()
         .map_err(|_| "内置更新公钥长度不是 32 字节".to_string())?;
-    let key = VerifyingKey::from_bytes(&key_array).map_err(|error| format!("内置更新公钥无效：{error}"))?;
+    let key = VerifyingKey::from_bytes(&key_array)
+        .map_err(|error| format!("内置更新公钥无效：{error}"))?;
 
     let sig_bytes = base64::engine::general_purpose::STANDARD
         .decode(signature_b64.trim())
@@ -100,7 +105,9 @@ fn parse_manifest(manifest: &str) -> Vec<(String, String)> {
             if !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 return None;
             }
-            let name = trimmed[64..].trim_start_matches(char::is_whitespace).trim_start_matches('*');
+            let name = trimmed[64..]
+                .trim_start_matches(char::is_whitespace)
+                .trim_start_matches('*');
             if name.is_empty() {
                 return None;
             }
@@ -159,15 +166,23 @@ mod tests {
         let (public_key, signature) = sign(&manifest);
 
         verify_signature_with_key(&public_key, &manifest, &signature).expect("签名应通过");
-        verify_asset_hash("OMP Desktop_2.3.1_x64-setup.exe", &sha256_hex(payload), &manifest)
-            .expect("哈希应通过");
+        verify_asset_hash(
+            "OMP Desktop_2.3.1_x64-setup.exe",
+            &sha256_hex(payload),
+            &manifest,
+        )
+        .expect("哈希应通过");
     }
 
     #[test]
     fn rejects_tampered_payload() {
         let manifest = manifest_for("OMP Desktop_2.3.1_x64-setup.exe", b"good");
-        verify_asset_hash("OMP Desktop_2.3.1_x64-setup.exe", &sha256_hex(b"evil"), &manifest)
-            .expect_err("被篡改的安装包必须拒绝");
+        verify_asset_hash(
+            "OMP Desktop_2.3.1_x64-setup.exe",
+            &sha256_hex(b"evil"),
+            &manifest,
+        )
+        .expect_err("被篡改的安装包必须拒绝");
     }
 
     #[test]

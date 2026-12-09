@@ -61,9 +61,7 @@ fn validate_patch(patch: &JsonValue) -> Result<(), String> {
         }
     }
     if let Some(hidden) = obj.get("hidden") {
-        let list = hidden
-            .as_array()
-            .ok_or("hidden 必须是字符串数组")?;
+        let list = hidden.as_array().ok_or("hidden 必须是字符串数组")?;
         if list.len() > MAX_ENTRIES {
             return Err("hidden 条目过多".to_string());
         }
@@ -74,9 +72,7 @@ fn validate_patch(patch: &JsonValue) -> Result<(), String> {
         }
     }
     if let Some(modified) = obj.get("modified") {
-        let map = modified
-            .as_object()
-            .ok_or("modified 必须是对象")?;
+        let map = modified.as_object().ok_or("modified 必须是对象")?;
         if map.len() > MAX_ENTRIES {
             return Err("modified 条目过多".to_string());
         }
@@ -93,9 +89,7 @@ fn validate_patch(patch: &JsonValue) -> Result<(), String> {
                 }
             }
             if let Some(categories) = fields.get("categories") {
-                let list = categories
-                    .as_array()
-                    .ok_or("categories 必须是字符串数组")?;
+                let list = categories.as_array().ok_or("categories 必须是字符串数组")?;
                 if list.len() > 20 {
                     return Err("categories 过多".to_string());
                 }
@@ -108,30 +102,39 @@ fn validate_patch(patch: &JsonValue) -> Result<(), String> {
             if let Some(summary) = fields.get("summary") {
                 // 与 custom 条目同一长度上限：patch 是整份写回 app data 的，
                 // 不设界就能把存储文件撑到任意大
-                if summary.as_str().map(|text| text.chars().count() <= MAX_TEXT) != Some(true) {
+                if summary
+                    .as_str()
+                    .map(|text| text.chars().count() <= MAX_TEXT)
+                    != Some(true)
+                {
                     return Err("summary 必须是长度受限的字符串".to_string());
                 }
             }
         }
     }
     if let Some(custom) = obj.get("custom") {
-        let list = custom
-            .as_array()
-            .ok_or("custom 必须是数组")?;
+        let list = custom.as_array().ok_or("custom 必须是数组")?;
         if list.len() > MAX_ENTRIES {
             return Err("custom 条目过多".to_string());
         }
         for item in list {
-            let entry = item
-                .as_object()
-                .ok_or("custom 条目必须是对象")?;
+            let entry = item.as_object().ok_or("custom 条目必须是对象")?;
             if !entry.get("id").map(is_bounded_string).unwrap_or(false) {
                 return Err("custom 条目缺少合法 id".to_string());
             }
-            if !entry.get("installTarget").map(is_bounded_string).unwrap_or(false) {
+            if !entry
+                .get("installTarget")
+                .map(is_bounded_string)
+                .unwrap_or(false)
+            {
                 return Err("custom 条目缺少合法 installTarget".to_string());
             }
-            if !entry.get("summary").and_then(|v| v.as_str()).map(|s| s.chars().count() <= MAX_TEXT).unwrap_or(false) {
+            if !entry
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .map(|s| s.chars().count() <= MAX_TEXT)
+                .unwrap_or(false)
+            {
                 return Err("custom 条目缺少合法 summary".to_string());
             }
             let categories = entry
@@ -166,12 +169,17 @@ pub async fn skill_catalog_get_patch(app: tauri::AppHandle) -> Result<JsonValue,
 }
 
 #[tauri::command]
-pub async fn skill_catalog_set_patch(app: tauri::AppHandle, patch: JsonValue) -> Result<(), String> {
+pub async fn skill_catalog_set_patch(
+    app: tauri::AppHandle,
+    patch: JsonValue,
+) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         validate_patch(&patch)?;
         let path = store_path(&app)?;
-        let text = serde_json::to_string_pretty(&patch).map_err(|err| format!("序列化推荐清单失败：{err}"))?;
-        atomic_write(&path, (text + "\n").as_bytes()).map_err(|err| format!("写入推荐清单失败：{err}"))
+        let text = serde_json::to_string_pretty(&patch)
+            .map_err(|err| format!("序列化推荐清单失败：{err}"))?;
+        atomic_write(&path, (text + "\n").as_bytes())
+            .map_err(|err| format!("写入推荐清单失败：{err}"))
     })
     .await
     .map_err(|err| format!("保存推荐清单任务异常：{err}"))?
@@ -180,7 +188,9 @@ pub async fn skill_catalog_set_patch(app: tauri::AppHandle, patch: JsonValue) ->
 // ============ 项目指纹 ============
 
 fn read_trimmed(path: &Path) -> Option<String> {
-    fs::read_to_string(path).ok().map(|text| text.trim().to_string())
+    fs::read_to_string(path)
+        .ok()
+        .map(|text| text.trim().to_string())
 }
 
 /// package.json 的依赖键（dependencies + devDependencies + optionalDependencies）
@@ -199,7 +209,14 @@ fn package_json_deps(text: &str) -> Vec<String> {
 
 /// TOML 段落里的非包名键（pyproject 元数据 / poetry 版本约束）
 const TOML_META_KEYS: [&str; 8] = [
-    "name", "version", "description", "requires-python", "license", "readme", "authors", "python",
+    "name",
+    "version",
+    "description",
+    "requires-python",
+    "license",
+    "readme",
+    "authors",
+    "python",
 ];
 
 /// 从列表值文本（`[ "a>=1", "b" ]`）里提取引号内的包名
@@ -303,7 +320,10 @@ fn go_mod_packages(text: &str) -> Vec<String> {
             continue;
         }
         if in_require || trimmed.starts_with("require ") {
-            let parts = trimmed.trim_start_matches("require").split_whitespace().collect::<Vec<_>>();
+            let parts = trimmed
+                .trim_start_matches("require")
+                .split_whitespace()
+                .collect::<Vec<_>>();
             if let Some(module) = parts.first() {
                 let name = module.rsplit('/').next().unwrap_or(module).to_lowercase();
                 if !name.is_empty() {
@@ -454,9 +474,15 @@ mod tests {
     fn pyproject_pep621_list_extracts_packages() {
         let text = "[project]\nname = \"demo\"\ndependencies = [\n    \"requests>=2.0\",\n    \"pydantic~=2\",\n]\n[tool.poetry.dependencies]\npython = \"^3.11\"\nflask = \"^3\"\n";
         let packages = toml_table_keys(text, "project");
-        assert!(packages.contains(&"requests".to_string()), "应提取列表条目：{packages:?}");
+        assert!(
+            packages.contains(&"requests".to_string()),
+            "应提取列表条目：{packages:?}"
+        );
         assert!(packages.contains(&"pydantic".to_string()));
-        assert!(!packages.contains(&"dependencies".to_string()), "不应把字段名当包名");
+        assert!(
+            !packages.contains(&"dependencies".to_string()),
+            "不应把字段名当包名"
+        );
         let poetry = toml_table_keys(text, "tool.poetry.dependencies");
         assert!(poetry.contains(&"flask".to_string()));
     }

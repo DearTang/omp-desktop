@@ -40,7 +40,13 @@ fn safe_session_id(session_id: &str) -> Result<String, String> {
     }
     let sanitized: String = trimmed
         .chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' { ch } else { '_' })
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
         .collect();
     // Windows 保留设备名（CON/NUL/COM1…）作文件名会写入失败，加前缀绕开
     let stem = sanitized.split('.').next().unwrap_or(&sanitized);
@@ -53,7 +59,11 @@ fn safe_session_id(session_id: &str) -> Result<String, String> {
             && upper.len() == 4
             && upper.as_bytes()[3].is_ascii_digit()
     };
-    Ok(if reserved { format!("_{sanitized}") } else { sanitized })
+    Ok(if reserved {
+        format!("_{sanitized}")
+    } else {
+        sanitized
+    })
 }
 
 fn plan_path(app: &tauri::AppHandle, session_id: &str) -> Result<PathBuf, String> {
@@ -86,7 +96,10 @@ pub async fn save_session_plan(
 
 /// 读回某会话的计划正文；不存在返回空串（不是错误——绝大多数会话没有计划）。
 #[tauri::command]
-pub async fn load_session_plan(app: tauri::AppHandle, session_id: String) -> Result<String, String> {
+pub async fn load_session_plan(
+    app: tauri::AppHandle,
+    session_id: String,
+) -> Result<String, String> {
     let path = plan_path(&app, &session_id)?;
     blocking(move || match std::fs::read_to_string(&path) {
         Ok(content) => Ok(content),
@@ -143,7 +156,10 @@ mod tests {
     #[test]
     fn session_id_is_sanitized_against_traversal() {
         assert_eq!(safe_session_id("abc-123_x").unwrap(), "abc-123_x");
-        assert_eq!(safe_session_id("../../etc/passwd").unwrap(), "______etc_passwd");
+        assert_eq!(
+            safe_session_id("../../etc/passwd").unwrap(),
+            "______etc_passwd"
+        );
         assert_eq!(safe_session_id("a:b/c\\d").unwrap(), "a_b_c_d");
     }
 
@@ -174,10 +190,16 @@ mod tests {
         let path = dir.join("session.md");
         // 目录不存在时自己建（save_session_plan 不再单独 create_dir_all）
         write_plan_file(&path, "## 实施计划\n1. 加表").unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "## 实施计划\n1. 加表");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "## 实施计划\n1. 加表"
+        );
         // 整份覆盖，不追加
         write_plan_file(&path, "## 实施计划\n2. 改接口").unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "## 实施计划\n2. 改接口");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "## 实施计划\n2. 改接口"
+        );
         // 删两次都算成功（第二次走 NotFound 分支）
         remove_plan_file(&path).unwrap();
         remove_plan_file(&path).unwrap();

@@ -55,9 +55,7 @@ fn pick_powershell_profile<'a>(value: &'a serde_json::Value) -> Option<&'a serde
         .get("profiles")
         .and_then(|p| p.get("list"))?
         .as_array()?;
-    let default_id = value
-        .get("defaultProfile")
-        .and_then(|v| v.as_str());
+    let default_id = value.get("defaultProfile").and_then(|v| v.as_str());
     if let Some(id) = default_id {
         if let Some(profile) = list
             .iter()
@@ -84,14 +82,12 @@ pub async fn read_windows_terminal_font() -> Result<Option<WindowsTerminalFont>,
 
         // 1) profile 自身没设字体时回退 profiles.defaults.font
         let profile = pick_powershell_profile(&value);
-        let resolved = profile
-            .and_then(extract_font)
-            .or_else(|| {
-                value
-                    .get("profiles")
-                    .and_then(|p| p.get("defaults"))
-                    .and_then(extract_font)
-            });
+        let resolved = profile.and_then(extract_font).or_else(|| {
+            value
+                .get("profiles")
+                .and_then(|p| p.get("defaults"))
+                .and_then(extract_font)
+        });
 
         let (face, size) = match resolved {
             Some(found) => found,
@@ -102,11 +98,7 @@ pub async fn read_windows_terminal_font() -> Result<Option<WindowsTerminalFont>,
             .map(str::to_string)
             .unwrap_or_else(|| "Windows Terminal".to_string());
 
-        Ok(Some(WindowsTerminalFont {
-            face,
-            size,
-            source,
-        }))
+        Ok(Some(WindowsTerminalFont { face, size, source }))
     })
     .await
     .map_err(|err| format!("读取 Windows Terminal 字体任务异常：{err}"))?

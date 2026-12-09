@@ -138,7 +138,13 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 fn index_path() -> Option<PathBuf> {
-    Some(home_dir()?.join(".omp").join("agent").join(".ompdesktop").join("prompts-index.json"))
+    Some(
+        home_dir()?
+            .join(".omp")
+            .join("agent")
+            .join(".ompdesktop")
+            .join("prompts-index.json"),
+    )
 }
 
 fn now_secs() -> f64 {
@@ -157,7 +163,9 @@ fn load_index() -> Option<PromptIndex> {
 
 fn write_index(index: &PromptIndex) {
     let Some(path) = index_path() else { return };
-    let Ok(text) = serde_json::to_string(index) else { return };
+    let Ok(text) = serde_json::to_string(index) else {
+        return;
+    };
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -170,12 +178,16 @@ fn write_index(index: &PromptIndex) {
 /// 桶根一层的全部会话文件 + `(mtime, size)`
 fn collect_files(root: &Path) -> Vec<(PathBuf, f64, u64)> {
     let mut out = Vec::new();
-    let Ok(buckets) = fs::read_dir(root) else { return out };
+    let Ok(buckets) = fs::read_dir(root) else {
+        return out;
+    };
     for bucket in buckets.flatten() {
         if !bucket.path().is_dir() {
             continue;
         }
-        let Ok(entries) = fs::read_dir(bucket.path()) else { continue };
+        let Ok(entries) = fs::read_dir(bucket.path()) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
@@ -239,7 +251,9 @@ fn parse_file(path: &Path, mtime: f64, size: u64) -> Option<FileEntry> {
         if !(looks_user || looks_header || looks_title) {
             continue;
         }
-        let Ok(parsed) = serde_json::from_str::<SessionLine>(line) else { continue };
+        let Ok(parsed) = serde_json::from_str::<SessionLine>(line) else {
+            continue;
+        };
         match parsed.kind.as_str() {
             "session" => {
                 if entry.session_id.is_empty() {
@@ -255,7 +269,9 @@ fn parse_file(path: &Path, mtime: f64, size: u64) -> Option<FileEntry> {
                 }
             }
             "message" => {
-                let Some(message) = parsed.message else { continue };
+                let Some(message) = parsed.message else {
+                    continue;
+                };
                 if message.role != "user" {
                     continue;
                 }
@@ -313,10 +329,9 @@ fn build_index() -> Result<PromptIndex, String> {
                     let mut out = Vec::new();
                     for (path, mtime, size) in slice {
                         let key = path.to_string_lossy().to_string();
-                        if let Some(hit) = previous
-                            .get(&key)
-                            .filter(|entry| (entry.mtime - *mtime).abs() < 0.001 && entry.size == *size)
-                        {
+                        if let Some(hit) = previous.get(&key).filter(|entry| {
+                            (entry.mtime - *mtime).abs() < 0.001 && entry.size == *size
+                        }) {
                             out.push((key, hit.clone()));
                             continue;
                         }
@@ -392,7 +407,11 @@ fn family_root(
         };
         // 成环（异常数据）：取环上字典序最小者，保证任何入口收敛到同一根
         if chain.iter().any(|seen| seen == parent) || chain.len() > 64 {
-            root = chain.iter().min().cloned().unwrap_or_else(|| id.to_string());
+            root = chain
+                .iter()
+                .min()
+                .cloned()
+                .unwrap_or_else(|| id.to_string());
             break;
         }
         chain.push(parent.clone());
@@ -459,7 +478,11 @@ pub fn start_warmup() {
         Ok(index) => log::info!(
             "提问索引就绪：{} 个会话文件，{} 条提问",
             index.files.len(),
-            index.files.values().map(|entry| entry.prompts.len()).sum::<usize>()
+            index
+                .files
+                .values()
+                .map(|entry| entry.prompts.len())
+                .sum::<usize>()
         ),
         Err(error) => log::warn!("提问索引构建失败：{error}"),
     });
@@ -559,7 +582,10 @@ mod tests {
         let path = write_session(
             &dir,
             "2026-11-01T00-00-00-000Z_ccc.jsonl",
-            &[header("ccc", "F:/demo"), user_line("u1", "2026-11-01T00:00:01.000Z", &long)],
+            &[
+                header("ccc", "F:/demo"),
+                user_line("u1", "2026-11-01T00:00:01.000Z", &long),
+            ],
         );
         let entry = parse_file(&path, 1.0, 10).expect("解析会话");
         assert_eq!(entry.prompts[0].text.chars().count(), MAX_PROMPT_CHARS);

@@ -10,7 +10,10 @@ static OPEN_LOCK: Mutex<()> = Mutex::new(());
 
 fn private_preview_url(raw: &str) -> Result<Url, String> {
     let url = Url::parse(raw.trim()).map_err(|_| "预览地址无效".to_string())?;
-    if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
         return Err("预览只允许无凭据的 HTTP(S) 地址".to_string());
     }
     let allowed = match url.host() {
@@ -28,9 +31,15 @@ fn private_preview_url(raw: &str) -> Result<Url, String> {
 fn navigate_or_create(app: &AppHandle, raw: &str) -> Result<(), String> {
     let url = private_preview_url(raw)?;
     if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
-        window.navigate(url.clone()).map_err(|error| format!("切换预览失败：{error}"))?;
-        window.show().map_err(|error| format!("显示预览失败：{error}"))?;
-        window.set_focus().map_err(|error| format!("聚焦预览失败：{error}"))?;
+        window
+            .navigate(url.clone())
+            .map_err(|error| format!("切换预览失败：{error}"))?;
+        window
+            .show()
+            .map_err(|error| format!("显示预览失败：{error}"))?;
+        window
+            .set_focus()
+            .map_err(|error| format!("聚焦预览失败：{error}"))?;
         return Ok(());
     }
     WebviewWindowBuilder::new(app, WINDOW_LABEL, WebviewUrl::External(url))
@@ -43,9 +52,15 @@ fn navigate_or_create(app: &AppHandle, raw: &str) -> Result<(), String> {
         .on_navigation(move |next| private_preview_url(next.as_str()).is_ok())
         .build()
         .map_err(|error| format!("创建预览窗口失败：{error}"))?;
-    let window = app.get_webview_window(WINDOW_LABEL).ok_or("预览窗口创建后不存在")?;
-    window.show().map_err(|error| format!("显示预览失败：{error}"))?;
-    window.set_focus().map_err(|error| format!("聚焦预览失败：{error}"))?;
+    let window = app
+        .get_webview_window(WINDOW_LABEL)
+        .ok_or("预览窗口创建后不存在")?;
+    window
+        .show()
+        .map_err(|error| format!("显示预览失败：{error}"))?;
+    window
+        .set_focus()
+        .map_err(|error| format!("聚焦预览失败：{error}"))?;
     Ok(())
 }
 
@@ -65,7 +80,12 @@ mod tests {
 
     #[test]
     fn accepts_only_loopback_and_private_http() {
-        for url in ["http://127.0.0.1:5173", "https://localhost:3000", "http://10.1.2.3:8080", "http://192.168.1.2"] {
+        for url in [
+            "http://127.0.0.1:5173",
+            "https://localhost:3000",
+            "http://10.1.2.3:8080",
+            "http://192.168.1.2",
+        ] {
             assert!(private_preview_url(url).is_ok(), "{url}");
         }
         assert!(private_preview_url("http://[::1]:5173").is_ok());

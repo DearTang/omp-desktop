@@ -242,7 +242,11 @@ pub(crate) fn ensure_import(scope: &str, cwd: Option<&str>) -> Result<bool, Stri
         scope,
         next,
         cwd,
-        if entry.exists { Some(entry.revision.clone()) } else { None },
+        if entry.exists {
+            Some(entry.revision.clone())
+        } else {
+            None
+        },
     )?;
     Ok(true)
 }
@@ -311,7 +315,11 @@ fn save_context_file_locked(
     // 乐观并发：调用方若带基线（设置页打开时读到的指纹、或演化链路写入前的现状），
     // 磁盘必须仍是那一份。后台演化与设置页编辑器是两路写入方，没有这道校验时
     // 后写者会静默吞掉前者。
-    if let Some(base) = base_revision.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+    if let Some(base) = base_revision
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
         if current_revision != base {
             return Err(format!(
                 "{CONFLICT_MARKER}磁盘内容已变化（设置页编辑器或演化建议写入过），请重新加载后再保存"
@@ -562,7 +570,10 @@ mod tests {
             .expect("基线过期必须拒绝");
         assert!(err.starts_with(CONFLICT_MARKER), "错误要带稳定前缀：{err}");
         // 拒绝时绝不落盘：磁盘仍是别人写的那份
-        assert_eq!(fs::read_to_string(&first.path).unwrap(), "v2 from elsewhere\n");
+        assert_eq!(
+            fs::read_to_string(&first.path).unwrap(),
+            "v2 from elsewhere\n"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -575,7 +586,11 @@ mod tests {
         // 每次落盘都会带上导入行，所以比较的是「正文在、导入行唯一」
         let text = fs::read_to_string(&second.path).unwrap();
         assert!(text.contains("v2"), "正文应写进去：{text}");
-        assert_eq!(text.matches("@AGENTS.evolved.md").count(), 1, "导入行只能有一行：{text}");
+        assert_eq!(
+            text.matches("@AGENTS.evolved.md").count(),
+            1,
+            "导入行只能有一行：{text}"
+        );
         assert_ne!(second.revision, first.revision, "内容变了指纹必须变");
 
         // 空基线按「无基线」处理（首次创建不做冲突判定）
@@ -609,7 +624,10 @@ mod tests {
         }
         assert_eq!(succeeded, 1, "同一基线只允许一个写入方通过");
         let final_text = fs::read_to_string(&path).unwrap();
-        assert!(final_text.starts_with("writer-"), "落盘的是胜出者的内容：{final_text}");
+        assert!(
+            final_text.starts_with("writer-"),
+            "落盘的是胜出者的内容：{final_text}"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -629,14 +647,21 @@ mod tests {
         // 第二次调用必须无操作：多一行重复导入会让 omp 重复加载同一文件
         assert!(!ensure_import("project", Some(&cwd)).expect("重复调用不该失败"));
         let again = fs::read_to_string(&path).unwrap();
-        assert_eq!(again.matches("@AGENTS.evolved.md").count(), 1, "导入行只能有一行：{again}");
+        assert_eq!(
+            again.matches("@AGENTS.evolved.md").count(),
+            1,
+            "导入行只能有一行：{again}"
+        );
 
         // 手写文件不存在时也要能建出带导入行的文件
         let empty = temp_project("import-empty");
         let empty_cwd = empty.to_string_lossy().into_owned();
         assert!(ensure_import("project", Some(&empty_cwd)).expect("应创建 AGENTS.md"));
         let created = empty.join(".omp").join("AGENTS.md");
-        assert_eq!(fs::read_to_string(&created).unwrap().trim(), "@AGENTS.evolved.md");
+        assert_eq!(
+            fs::read_to_string(&created).unwrap().trim(),
+            "@AGENTS.evolved.md"
+        );
 
         fs::remove_dir_all(dir).unwrap();
         fs::remove_dir_all(empty).unwrap();
@@ -656,10 +681,14 @@ mod tests {
         assert_eq!(created.path, path.to_string_lossy().into_owned());
 
         // 覆盖时用户（或模型）删掉了导入行：仍要补回，且不重复
-        let overwritten = save(&dir, "# 改写后的正文\n", Some(&created.revision))
-            .expect("覆盖应成功");
+        let overwritten =
+            save(&dir, "# 改写后的正文\n", Some(&created.revision)).expect("覆盖应成功");
         let text = fs::read_to_string(&overwritten.path).unwrap();
-        assert_eq!(text.matches("@AGENTS.evolved.md").count(), 1, "不能补出第二行：{text}");
+        assert_eq!(
+            text.matches("@AGENTS.evolved.md").count(),
+            1,
+            "不能补出第二行：{text}"
+        );
         assert!(text.contains("# 改写后的正文"), "用户正文不能被改：{text}");
 
         // 已有导入行时一个字符都不能动：用户调整过位置/写法也不重排
@@ -669,7 +698,10 @@ mod tests {
             Some(&overwritten.revision),
         )
         .expect("覆盖应成功");
-        assert_eq!(fs::read_to_string(&kept.path).unwrap(), "@AGENTS.evolved.md\n\n# 导入行放在最上面\n");
+        assert_eq!(
+            fs::read_to_string(&kept.path).unwrap(),
+            "@AGENTS.evolved.md\n\n# 导入行放在最上面\n"
+        );
 
         fs::remove_dir_all(dir).unwrap();
     }
@@ -695,14 +727,19 @@ mod tests {
         let old = crate::file_storage::snapshot_of(&path, 20).expect("应能创建快照");
         fs::write(&path, "# 新正文\n\n@AGENTS.evolved.md\n").unwrap();
 
-        let entry = restore_context_backup_impl("agents", "project", &old, Some(dir.to_str().unwrap()))
-            .expect("回滚应成功");
+        let entry =
+            restore_context_backup_impl("agents", "project", &old, Some(dir.to_str().unwrap()))
+                .expect("回滚应成功");
         assert!(
             has_import(&entry.content),
             "回滚到旧快照后导入行必须补回：{:?}",
             entry.content
         );
-        assert!(entry.content.contains("# 旧正文"), "快照正文不能被丢：{:?}", entry.content);
+        assert!(
+            entry.content.contains("# 旧正文"),
+            "快照正文不能被丢：{:?}",
+            entry.content
+        );
 
         fs::remove_dir_all(dir).unwrap();
     }
@@ -730,7 +767,9 @@ mod tests {
         let after = crate::file_storage::list_snapshots(&path);
         assert_eq!(after.len(), 2, "回滚前也要留一份，能反悔回来：{after:?}");
         assert!(
-            after.iter().any(|entry| crate::file_storage::read_snapshot(&path, &entry.name).unwrap() == "v2\n"),
+            after.iter().any(
+                |entry| crate::file_storage::read_snapshot(&path, &entry.name).unwrap() == "v2\n"
+            ),
             "回滚应保留回滚前的内容"
         );
 

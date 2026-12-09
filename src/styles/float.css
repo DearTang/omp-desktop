@@ -612,3 +612,19 @@ html.omp-float-panel body {
   transform: translateX(14px);
   background: var(--accent-fg);
 }
+
+/* ===== 桌面操作提示窗口 ===== */
+html.omp-desktop-activity,
+html.omp-desktop-activity body,
+html.omp-desktop-activity #app {
+  background: transparent !important;
+  overflow: hidden;
+  width: 340px !important;
+  height: 112px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+html.omp-desktop-activity body {
+  background-color: rgba(0, 0, 0, 0.006) !important;
+  transition: none !important;
+}

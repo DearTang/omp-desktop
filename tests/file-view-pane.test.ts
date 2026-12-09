@@ -21,12 +21,14 @@ import { setupMyUII18n } from 'myui'
 import { i18n } from '@/languages'
 import FileViewPane from '@/views/workbench/components/FileViewPane.vue'
 import { readProjectFile, writeProjectFile, type ProjectFilePreview } from '@/services/omp/file-tree'
-import { readRemoteFile } from '@/services/omp/remote-dev'
+import { readRemoteFile, remoteGitDiff, remoteGitStatus } from '@/services/omp/remote-dev'
 import type { RemoteFilePreview } from '@/services/omp/remote-dev'
 import type { GitDiffResult, GitFileChange, GitStatus } from '@/api/omp/types'
 
 vi.mock('@/services/omp/remote-dev', () => ({
   readRemoteFile: vi.fn(),
+  remoteGitStatus: vi.fn(),
+  remoteGitDiff: vi.fn(),
   writeRemoteFile: vi.fn(),
   sameRemoteScope: (left?: { hostId: string; workspace: string }, right?: { hostId: string; workspace: string }) =>
     left?.hostId === right?.hostId && left?.workspace === right?.workspace,
@@ -90,6 +92,8 @@ beforeEach(() => {
   // 默认无变更：既有用例只看源码预览这一面（分段控件不渲染）
   mocks.gitStatus.mockResolvedValue(statusOf([]))
   mocks.gitDiff.mockReset()
+  vi.mocked(remoteGitStatus).mockReset()
+  vi.mocked(remoteGitDiff).mockReset()
 })
 
 function mountPane(path = 'bd/sub.css', extra: Record<string, unknown> = {}) {
@@ -285,6 +289,40 @@ describe('文件预览面板', () => {
     expect(lines[2]!.classes()).toContain('is-add')
     expect(lines[0]!.classes()).toContain('is-ctx')
     wrapper.unmount()
+  })
+
+  it('会话变更入口默认打开变更页，无差异时回退源码', async () => {
+    mocks.gitStatus.mockResolvedValue(statusOf([{ path: 'src/a.ts', kind: 'modified', section: 'unstaged', added: 1, removed: 1 }]))
+    mocks.gitDiff.mockResolvedValue(patchOf('src/a.ts', '+new'))
+    const changed = mountPane('src/a.ts', { initialView: 'changes' })
+    await flushPromises()
+    await flushPromises()
+    expect(changed.find('.file-view-tab.active').text()).toBe('变更')
+    expect(changed.find('.file-view-diff').text()).toContain('+new')
+
+    mocks.gitStatus.mockResolvedValue(statusOf([]))
+    const unchanged = mountPane('same.ts', { initialView: 'changes' })
+    await flushPromises()
+    expect(unchanged.find('.file-view-tab.active').text()).toBe('源码')
+  })
+
+  it('远程会话用远端 Git 状态与差异，不回落到本机命令', async () => {
+    const scope = { hostId: 'host-a', workspace: '/srv/app' }
+    vi.mocked(readRemoteFile).mockResolvedValue({ ...PREVIEW, content: 'remote', revision: 'r1', mtimeMs: 0 })
+    vi.mocked(remoteGitStatus).mockResolvedValue({
+      repoRoot: '/srv/app', isRepository: true, branch: 'main',
+      changes: [{ path: 'src/a.ts', kind: 'modified', section: 'unstaged' }],
+    })
+    vi.mocked(remoteGitDiff).mockResolvedValue({ path: 'src/a.ts', patch: '--- a/src/a.ts\n+++ b/src/a.ts\n@@\n-old\n+remote', truncated: false })
+    const wrapper = mountPane('src/a.ts', { remoteScope: scope, initialView: 'changes' })
+    await flushPromises()
+    await flushPromises()
+    expect(readRemoteFile).toHaveBeenCalledWith(scope, 'src/a.ts')
+    expect(remoteGitStatus).toHaveBeenCalledWith(scope)
+    expect(remoteGitDiff).toHaveBeenCalledWith(scope, 'src/a.ts')
+    expect(wrapper.find('.file-view-tab.active').text()).toBe('变更')
+    expect(wrapper.find('.file-view-diff').text()).toContain('+remote')
+    expect(mocks.gitStatus).not.toHaveBeenCalled()
   })
 
   it('冲突文件按未暂存段看 diff（git_diff 不认 conflicted 段）', async () => {

@@ -4,6 +4,7 @@ import { useLocale } from '@/composables/useLocale'
 import { MyIcon, MyInput, MyButton } from '@/components/MyUI'
 import { canInvokeCommands, isTauriRuntime } from '@/api/omp/bridge'
 import { openProjectPreview, readImageFile } from '@/api/omp/commands'
+import { isPrivatePreviewUrl } from '@/utils/preview-url'
 import AppImageViewer from '@/components/AppImageViewer.vue'
 
 const props = defineProps<{
@@ -27,7 +28,7 @@ function enlarge(event: MouseEvent): void {
   viewerOpen.value = true
 }
 
-const canOpen = computed(() => /^https?:\/\//i.test(draftUrl.value.trim()) && desktop)
+const canOpen = computed(() => desktop && isPrivatePreviewUrl(draftUrl.value))
 
 async function loadScreenshot(): Promise<void> {
   const current = ++generation

@@ -80,7 +80,11 @@ fn detect_npm_registry() -> String {
     #[cfg(target_os = "windows")]
     let mut cmd = {
         let mut cmd = Command::new("cmd");
-        cmd.arg("/C").arg("npm").arg("config").arg("get").arg("registry");
+        cmd.arg("/C")
+            .arg("npm")
+            .arg("config")
+            .arg("get")
+            .arg("registry");
         // npm 与 omp 同在 nvm / bun 全局目录，GUI 会话 PATH 上没有：与 where_hits
         // 同一处理，否则探测静默回落官方源，镜像同步滞后会让「检查认为可装」的
         // 版本在安装侧解析不到配套原生二进制（optional 依赖 404 被静默跳过）。
@@ -96,13 +100,21 @@ fn detect_npm_registry() -> String {
         cmd
     };
     hide_window(&mut cmd);
-    let child = match cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
+    let child = match cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
         Ok(child) => child,
         Err(_) => return NPM_OFFICIAL_REGISTRY.to_string(),
     };
     match wait_with_timeout(child) {
         Ok(output) => {
-            let value = String::from_utf8_lossy(&output.stdout).trim().trim_end_matches('/').to_string();
+            let value = String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .trim_end_matches('/')
+                .to_string();
             if value.starts_with("http://") || value.starts_with("https://") {
                 value
             } else {
@@ -185,8 +197,14 @@ fn is_executable_file(path: &Path) -> bool {
 fn pick_executable_hit(hits: &[String]) -> Option<String> {
     hits.iter()
         .find(|path| path.to_ascii_lowercase().ends_with(".cmd"))
-        .or_else(|| hits.iter().find(|path| path.to_ascii_lowercase().ends_with(".exe")))
-        .or_else(|| hits.iter().find(|path| !path.to_ascii_lowercase().ends_with(".bat")))
+        .or_else(|| {
+            hits.iter()
+                .find(|path| path.to_ascii_lowercase().ends_with(".exe"))
+        })
+        .or_else(|| {
+            hits.iter()
+                .find(|path| !path.to_ascii_lowercase().ends_with(".bat"))
+        })
         .cloned()
         .or_else(|| hits.first().cloned())
 }
@@ -220,7 +238,11 @@ fn locate_omp() -> Option<String> {
     }
     let mut cmd = Command::new("sh");
     cmd.arg("-c").arg("command -v omp");
-    let out = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).output().ok()?;
+    let out = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
     let hit = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if !hit.is_empty() {
         return Some(hit);
@@ -234,10 +256,7 @@ fn locate_omp() -> Option<String> {
         let candidate = dir.join("omp");
         if is_executable_file(&candidate) {
             extend_path_override_unix(&dir);
-            log::info!(
-                "omp 不在 PATH 上，已把 {} 并入应用内 PATH",
-                dir.display()
-            );
+            log::info!("omp 不在 PATH 上，已把 {} 并入应用内 PATH", dir.display());
             return Some(candidate.to_string_lossy().to_string());
         }
     }
@@ -310,7 +329,10 @@ fn nvm_version_key(dir: &Path) -> Vec<u64> {
 #[cfg(not(target_os = "windows"))]
 fn omp_install_corruption_in(bin_dirs: &[PathBuf], home: Option<&Path>) -> Option<PathBuf> {
     // bin 入口在任何候选目录里都找不到，才谈得上「损坏」（在 = 没坏）
-    if bin_dirs.iter().any(|dir| is_executable_file(&dir.join("omp"))) {
+    if bin_dirs
+        .iter()
+        .any(|dir| is_executable_file(&dir.join("omp")))
+    {
         return None;
     }
     let mut package_dirs: Vec<PathBuf> = bin_dirs
@@ -454,7 +476,10 @@ fn infer_channel(path: &str) -> &'static str {
     {
         return "npm";
     }
-    if lower.contains("/programs/omp/") || lower.contains("/usr/local/bin/omp") || lower.contains("/.local/bin/omp") {
+    if lower.contains("/programs/omp/")
+        || lower.contains("/usr/local/bin/omp")
+        || lower.contains("/.local/bin/omp")
+    {
         return "script";
     }
     "unknown"
@@ -535,7 +560,11 @@ fn wait_with_timeout_for(
             if let Some(mut err) = child.stderr.take() {
                 let _ = err.read_to_end(&mut stderr);
             }
-            return Ok(std::process::Output { status, stdout, stderr });
+            return Ok(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            });
         }
         if std::time::Instant::now() >= deadline {
             // 树杀：child 是 cmd /C 包装进程，kill() 只杀 cmd，npm/node 孙进程会继续跑；
@@ -554,7 +583,12 @@ fn wait_with_timeout(child: std::process::Child) -> std::io::Result<std::process
     wait_with_timeout_for(child, VERSION_TIMEOUT)
 }
 
-fn not_installed(path: String, arch: &str, npm_registry: String, error: String) -> OmpInstallStatus {
+fn not_installed(
+    path: String,
+    arch: &str,
+    npm_registry: String,
+    error: String,
+) -> OmpInstallStatus {
     // bun 来源要在 path 被 move 之前算：它要读 omp 同目录下那份 bun.exe
     let bun_source = bun_source_key(&bun_source_of(&path));
     // 装坏了（更新中断残局）要和「从没装过」分开说：修复动作是重装不是装
@@ -644,9 +678,13 @@ fn check_omp_install_impl() -> OmpInstallStatus {
         Err(err) => return not_installed(path, arch, npm_registry, format!("{err}")),
     };
 
-    let raw = crate::omp_bin::decode_child_output(&output.stdout).trim().to_string();
+    let raw = crate::omp_bin::decode_child_output(&output.stdout)
+        .trim()
+        .to_string();
     if raw.is_empty() {
-        let stderr = crate::omp_bin::decode_child_output(&output.stderr).trim().to_string();
+        let stderr = crate::omp_bin::decode_child_output(&output.stderr)
+            .trim()
+            .to_string();
         let reason = if stderr.is_empty() {
             format!("omp --version 退出码 {:?}", output.status.code())
         } else {
@@ -827,8 +865,18 @@ fn update_argv(channel: &str, pinned: Option<&str>) -> Option<Vec<String>> {
             agent_spec("@oh-my-pi/pi-coding-agent@latest"),
         ]),
         "brew" => Some(vec![word("brew"), word("upgrade"), word("omp")]),
-        "nix" => Some(vec![word("nix"), word("profile"), word("upgrade"), word("omp")]),
-        "mise" => Some(vec![word("mise"), word("use"), word("-g"), word("github:can1357/oh-my-pi@latest")]),
+        "nix" => Some(vec![
+            word("nix"),
+            word("profile"),
+            word("upgrade"),
+            word("omp"),
+        ]),
+        "mise" => Some(vec![
+            word("mise"),
+            word("use"),
+            word("-g"),
+            word("github:can1357/oh-my-pi@latest"),
+        ]),
         _ => None,
     }
 }
@@ -863,8 +911,12 @@ fn probe_version_with_timeout(timeout: Duration) -> (String, String, String) {
     };
     match wait_with_timeout_for(child, timeout) {
         Ok(output) => {
-            let stdout = crate::omp_bin::decode_child_output(&output.stdout).trim().to_string();
-            let stderr = crate::omp_bin::decode_child_output(&output.stderr).trim().to_string();
+            let stdout = crate::omp_bin::decode_child_output(&output.stdout)
+                .trim()
+                .to_string();
+            let stderr = crate::omp_bin::decode_child_output(&output.stderr)
+                .trim()
+                .to_string();
             let mut raw = stdout.clone();
             if !stderr.is_empty() {
                 if !raw.is_empty() {
@@ -897,7 +949,11 @@ fn probe_detail(raw: &str) -> String {
     let found = lines
         .iter()
         .find(|line| line.to_ascii_lowercase().starts_with("error"))
-        .or_else(|| lines.iter().find(|line| line.to_ascii_lowercase().contains("error:")))
+        .or_else(|| {
+            lines
+                .iter()
+                .find(|line| line.to_ascii_lowercase().contains("error:"))
+        })
         .or_else(|| lines.iter().find(|line| !line.is_empty()))
         .copied()
         .unwrap_or("");
@@ -918,7 +974,8 @@ fn probe_health() -> (String, String, String) {
     if !version.is_empty() {
         return (version, raw, String::new());
     }
-    let (retry_version, retry_raw, retry_failure) = probe_version_with_timeout(HEALTH_PROBE_TIMEOUT);
+    let (retry_version, retry_raw, retry_failure) =
+        probe_version_with_timeout(HEALTH_PROBE_TIMEOUT);
     if !retry_version.is_empty() {
         return (retry_version, retry_raw, String::new());
     }
@@ -926,7 +983,15 @@ fn probe_health() -> (String, String, String) {
     if raw.is_empty() && !retry_raw.is_empty() {
         (retry_version, retry_raw, retry_failure)
     } else {
-        (version, raw, if failure.is_empty() { retry_failure } else { failure })
+        (
+            version,
+            raw,
+            if failure.is_empty() {
+                retry_failure
+            } else {
+                failure
+            },
+        )
     }
 }
 
@@ -1110,7 +1175,10 @@ fn run_quiet(
                     // child 是 cmd /C 包装进程：kill() 只杀 cmd，npm/node 孙进程会继续
                     // 在后台安装（「已终止」是假的）；必须树杀，树死后读管道线程也随之退出
                     crate::omp_bin::kill_process_tree(&mut child);
-                    return Err(format!("{label}超时（超过 {} 秒），已终止", timeout.as_secs()));
+                    return Err(format!(
+                        "{label}超时（超过 {} 秒），已终止",
+                        timeout.as_secs()
+                    ));
                 }
                 std::thread::sleep(Duration::from_millis(120));
             }
@@ -1118,7 +1186,9 @@ fn run_quiet(
         }
     };
 
-    let mut text = stdout_handle.and_then(|handle| handle.join().ok()).unwrap_or_default();
+    let mut text = stdout_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
     if let Some(stderr) = stderr_handle.and_then(|handle| handle.join().ok()) {
         let trimmed = stderr.trim();
         if !trimmed.is_empty() {
@@ -1190,15 +1260,23 @@ fn pick_error_line(output: &str) -> String {
 
 fn run_update(channel: &str, target_version: Option<&str>) -> Result<OmpUpdateResult, String> {
     let channel = channel.trim().to_ascii_lowercase();
-    let channel = if channel.is_empty() { "unknown".to_string() } else { channel };
+    let channel = if channel.is_empty() {
+        "unknown".to_string()
+    } else {
+        channel
+    };
 
     if cfg!(target_os = "windows") && matches!(channel.as_str(), "brew" | "nix") {
-        return Err("Homebrew / Nix 渠道在 Windows 上不可用，请改选官方安装脚本 / Bun / npm".to_string());
+        return Err(
+            "Homebrew / Nix 渠道在 Windows 上不可用，请改选官方安装脚本 / Bun / npm".to_string(),
+        );
     }
 
     // 前端传来的目标版本只在「纯数字 + 点」时采信：它会被拼进命令行，非法值宁可
     // 退回渠道默认（@latest / update），也不冒命令注入的风险（另有健康检查兜底）
-    let mut pinned = target_version.map(str::trim).filter(|version| !version.is_empty());
+    let mut pinned = target_version
+        .map(str::trim)
+        .filter(|version| !version.is_empty());
     if let Some(invalid) = pinned {
         if invalid.is_empty() || !invalid.chars().all(|c| c.is_ascii_digit() || c == '.') {
             log::warn!("忽略非法的 omp 更新目标版本：{invalid:?}");
@@ -1206,7 +1284,8 @@ fn run_update(channel: &str, target_version: Option<&str>) -> Result<OmpUpdateRe
         }
     }
 
-    let argv = update_argv(&channel, pinned).ok_or_else(|| format!("未支持的安装渠道：{channel}"))?;
+    let argv =
+        update_argv(&channel, pinned).ok_or_else(|| format!("未支持的安装渠道：{channel}"))?;
     log::info!("omp 更新开始：channel={channel} command={}", argv.join(" "));
 
     // 托管安装：更新归第三方管理器（Tern 之类），桌面端的更新命令对它永远无效
@@ -1273,7 +1352,8 @@ fn run_update(channel: &str, target_version: Option<&str>) -> Result<OmpUpdateRe
                             );
                         } else {
                             version_after = restored;
-                            rollback_note = format!("{label}（{detail}），已自动回滚到 {version_before}");
+                            rollback_note =
+                                format!("{label}（{detail}），已自动回滚到 {version_before}");
                         }
                     }
                     _ => {
@@ -1284,9 +1364,7 @@ fn run_update(channel: &str, target_version: Option<&str>) -> Result<OmpUpdateRe
                 }
             }
             None => {
-                rollback_note = format!(
-                    "{label}（{detail}），请手动重装 omp 或更换安装渠道"
-                );
+                rollback_note = format!("{label}（{detail}），请手动重装 omp 或更换安装渠道");
             }
         }
     }
@@ -1333,7 +1411,10 @@ fn run_update(channel: &str, target_version: Option<&str>) -> Result<OmpUpdateRe
 /// 后台静默更新 omp：阻塞命令放到线程池，IPC 立即返回，不弹终端也不阻塞 UI。
 /// `target_version` 为前端检查时验证过二进制对齐的版本号，空/非法时退回渠道默认。
 #[tauri::command]
-pub async fn update_omp(channel: String, target_version: Option<String>) -> Result<OmpUpdateResult, String> {
+pub async fn update_omp(
+    channel: String,
+    target_version: Option<String>,
+) -> Result<OmpUpdateResult, String> {
     tauri::async_runtime::spawn_blocking(move || run_update(&channel, target_version.as_deref()))
         .await
         .unwrap_or_else(|err| Err(format!("更新任务异常：{err}")))
@@ -1425,7 +1506,8 @@ impl PreflightReport {
 /// 注入（与真正执行时注入的一致），没有时不碰环境——子进程继承什么，探测
 /// 就继承什么（企业机 HKLM 预置代理那条路因此同样被验证到）。
 fn probe_install_endpoint(url: &str, proxy: Option<&str>) -> bool {
-    let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+    let system_root =
+        std::env::var_os("SystemRoot").unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
     let curl = Path::new(&system_root).join("System32").join("curl.exe");
     let mut cmd = Command::new(&curl);
     cmd.arg("-s")
@@ -1495,7 +1577,9 @@ fn install_chain(
         prelude.push_str(&format!("$env:PATH='{escaped};'+$env:PATH;"));
     }
     if registry_env {
-        prelude.push_str(&format!("$env:BUN_CONFIG_REGISTRY='{NPM_MIRROR_REGISTRY}';"));
+        prelude.push_str(&format!(
+            "$env:BUN_CONFIG_REGISTRY='{NPM_MIRROR_REGISTRY}';"
+        ));
     }
     prelude.push_str(&ps_proxy_env_prefix(proxy));
     let omp_official = vec![
@@ -1633,9 +1717,9 @@ fn pick_fetcher(bun_exe: &Path) -> BunFetcher {
 /// 只看能否找到：npm 存在但坏掉时由命令自身的退出码兜底，不必在这里预判。
 #[cfg(target_os = "windows")]
 fn npm_available() -> bool {
-    where_hits("npm")
-        .iter()
-        .any(|hit| hit.to_ascii_lowercase().ends_with(".cmd") || hit.to_ascii_lowercase().ends_with(".exe"))
+    where_hits("npm").iter().any(|hit| {
+        hit.to_ascii_lowercase().ends_with(".cmd") || hit.to_ascii_lowercase().ends_with(".exe")
+    })
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1668,7 +1752,8 @@ fn parse_bun_version(text: &str) -> Option<(u64, u64, u64)> {
 fn bun_version_of(bun_exe: &Path) -> Option<(u64, u64, u64)> {
     let argv = [bun_exe.to_string_lossy().to_string()];
     let argv_ref: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let (code, output) = run_quiet(&argv_ref, Duration::from_secs(15), None, "探测 bun 版本").ok()?;
+    let (code, output) =
+        run_quiet(&argv_ref, Duration::from_secs(15), None, "探测 bun 版本").ok()?;
     if code != Some(0) {
         return None;
     }
@@ -1851,8 +1936,12 @@ fn run_bun_upgrade(plan: &BunUpgradePlan, label: &str) -> Result<(Option<i32>, S
     let _ = std::fs::remove_dir_all(&plan.staging);
     // bun 渠道要在 staging 里跑，先建出来；npm 渠道由 --prefix 自己建
     if matches!(plan.fetcher, BunFetcher::Bun(_)) {
-        std::fs::create_dir_all(&plan.staging)
-            .map_err(|err| format!("{label}失败：无法创建暂存目录 {}：{err}", plan.staging.display()))?;
+        std::fs::create_dir_all(&plan.staging).map_err(|err| {
+            format!(
+                "{label}失败：无法创建暂存目录 {}：{err}",
+                plan.staging.display()
+            )
+        })?;
     }
     let argv = plan.fetch_argv();
     let argv_ref: Vec<&str> = argv.iter().map(String::as_str).collect();
@@ -1896,7 +1985,10 @@ fn run_bun_upgrade(plan: &BunUpgradePlan, label: &str) -> Result<(Option<i32>, S
                 }
                 Err(err) => {
                     last_err = err.to_string();
-                    log::warn!("覆盖 bun 第 {attempt} 次失败（{}）：{last_err}", target.display());
+                    log::warn!(
+                        "覆盖 bun 第 {attempt} 次失败（{}）：{last_err}",
+                        target.display()
+                    );
                     if attempt < BUN_COPY_ATTEMPTS {
                         std::thread::sleep(BUN_COPY_RETRY_DELAY);
                     }
@@ -1969,7 +2061,11 @@ const BUN_COPY_RETRY_DELAY: Duration = Duration::from_millis(800);
 fn resolve_bun_entry(entry: &Path) -> Option<PathBuf> {
     let lower = entry.to_string_lossy().to_ascii_lowercase();
     if lower.ends_with(".exe") {
-        return if entry.is_file() { Some(entry.to_path_buf()) } else { None };
+        return if entry.is_file() {
+            Some(entry.to_path_buf())
+        } else {
+            None
+        };
     }
     // shim（.cmd / 无扩展名壳）：转发到同目录 node_modules 里的真实二进制
     let nested = entry
@@ -1977,7 +2073,11 @@ fn resolve_bun_entry(entry: &Path) -> Option<PathBuf> {
         .join(BUN_PACKAGE_DIR)
         .join("bin")
         .join("bun.exe");
-    if nested.is_file() { Some(nested) } else { None }
+    if nested.is_file() {
+        Some(nested)
+    } else {
+        None
+    }
 }
 
 /// omp 实际会用的那份 bun 的来源。
@@ -2043,7 +2143,10 @@ fn classify_bun_dir(dir: &Path) -> BunSource {
     if dir.join(BUN_PACKAGE_DIR).join("package.json").is_file() {
         return BunSource::NpmGlobal;
     }
-    let lower = dir.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    let lower = dir
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
     if lower.contains("/.bun/") {
         return BunSource::Standalone;
     }
@@ -2112,11 +2215,16 @@ fn registry_query_path(key: &str) -> Option<String> {
 /// 读取失败返回 Err，调用方据此降级为「重启应用生效」，不阻塞安装结果本身。
 #[cfg(target_os = "windows")]
 fn refresh_path_from_registry() -> Result<(), String> {
-    let machine = registry_query_path(r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment")
-        .ok_or("读取系统 PATH 失败")?;
+    let machine =
+        registry_query_path(r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment")
+            .ok_or("读取系统 PATH 失败")?;
     let user = registry_query_path(r"HKCU\Environment").ok_or("读取用户 PATH 失败")?;
     // Machine 在前 User 在后，与 Windows 登录时的组合顺序一致
-    let merged = format!("{};{}", expand_percent_vars(&machine), expand_percent_vars(&user));
+    let merged = format!(
+        "{};{}",
+        expand_percent_vars(&machine),
+        expand_percent_vars(&user)
+    );
     crate::omp_bin::set_path_override(Some(merged));
     Ok(())
 }
@@ -2140,7 +2248,11 @@ const INSTALL_RETRY_DELAY: Duration = Duration::from_secs(5);
 /// 执行一条安装命令，失败时按 `attempts` 重试（重试之间等 `delay`）。
 ///
 /// 抽成闭包形式是为了能单测重试次数，不必真跑一条会失败的安装命令。
-fn run_with_retry<F>(mut step: F, attempts: u32, delay: Duration) -> Result<(Option<i32>, String), String>
+fn run_with_retry<F>(
+    mut step: F,
+    attempts: u32,
+    delay: Duration,
+) -> Result<(Option<i32>, String), String>
 where
     F: FnMut() -> Result<(Option<i32>, String), String>,
 {
@@ -2151,7 +2263,10 @@ where
         if code == Some(0) || attempt >= attempts {
             return Ok((code, output));
         }
-        log::warn!("安装命令第 {attempt} 次失败（退出码 {code:?}），{} 秒后重试", delay.as_secs());
+        log::warn!(
+            "安装命令第 {attempt} 次失败（退出码 {code:?}），{} 秒后重试",
+            delay.as_secs()
+        );
         if !delay.is_zero() {
             std::thread::sleep(delay);
         }
@@ -2200,7 +2315,11 @@ fn run_install(mode: &str) -> Result<OmpInstallResult, String> {
     }
     match &bun {
         Some((targets, source)) => {
-            let list = targets.iter().map(|t| t.display().to_string()).collect::<Vec<_>>().join("、");
+            let list = targets
+                .iter()
+                .map(|t| t.display().to_string())
+                .collect::<Vec<_>>()
+                .join("、");
             log::info!("omp {mode} 开始：bun 来源={source:?} bun=[{list}] omp={omp_path}")
         }
         None => log::info!("omp {mode} 开始：PATH 上没有 bun，交给官方脚本自行安装 omp={omp_path}"),
@@ -2219,24 +2338,38 @@ fn run_install(mode: &str) -> Result<OmpInstallResult, String> {
     // 镜像不通时跳过 bun 引导：它只能从镜像取包，跑了也必然失败，而 curl 在
     // 被墙网络上每个 Attempt 要挂满 20+ 秒（best_effort 也得干等）。预检已确认
     // 此时没有 bun 且独立二进制通道可达，官方脚本会自己走兜底。
-    let bun_bootstrap = if preflight.mirror { bun_bootstrap } else { None };
+    let bun_bootstrap = if preflight.mirror {
+        bun_bootstrap
+    } else {
+        None
+    };
     // 给 omp 脚本注入的 PATH 前置目录：引导装的 bun 在 ~/.bun/bin（尚不在 PATH）；
     // 已有 bun 时用它实际所在目录（可能只在 omp 同目录、不在 PATH 上）
     let bun_dir_for_path = if bun_bootstrap.is_some() {
         Some(bun_bootstrap_dir())
     } else {
-        bun.as_ref().and_then(|(targets, _)| targets[0].parent().map(Path::to_path_buf))
+        bun.as_ref()
+            .and_then(|(targets, _)| targets[0].parent().map(Path::to_path_buf))
     };
     let chain = install_chain(
         &mode,
-        bun_dir_for_path.as_deref().map(|p| p.to_string_lossy().into_owned()).as_deref(),
+        bun_dir_for_path
+            .as_deref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .as_deref(),
         true,
         proxy.as_deref(),
     )
     .ok_or_else(|| format!("未支持的安装模式：{mode}"))?;
     let command_line = [
-        bun_plan.as_ref().map(BunUpgradePlan::display).unwrap_or_default(),
-        bun_bootstrap.as_ref().map(|argv| argv.join(" ")).unwrap_or_default(),
+        bun_plan
+            .as_ref()
+            .map(BunUpgradePlan::display)
+            .unwrap_or_default(),
+        bun_bootstrap
+            .as_ref()
+            .map(|argv| argv.join(" "))
+            .unwrap_or_default(),
     ]
     .into_iter()
     .filter(|step| !step.is_empty())
@@ -2259,7 +2392,11 @@ fn run_install(mode: &str) -> Result<OmpInstallResult, String> {
     if let Some(argv) = &bun_bootstrap {
         steps.push(("安装 bun", argv.clone(), true, BUN_UPGRADE_TIMEOUT));
     }
-    steps.extend(chain.iter().map(|argv| ("安装 omp", argv.clone(), false, INSTALL_TIMEOUT)));
+    steps.extend(
+        chain
+            .iter()
+            .map(|argv| ("安装 omp", argv.clone(), false, INSTALL_TIMEOUT)),
+    );
 
     let mut combined = String::new();
     let mut exit_code: Option<i32> = None;
@@ -2413,7 +2550,14 @@ fn gc_argv(apply: bool, flags: &[String]) -> Result<Vec<String>, String> {
     // 带取值的那些（--agent-dir=… / --cold-archive-after-days=… 等）一律不开前端通道：
     // 路径类拼进命令行就是注入面，保留策略类则与本应用自己的留存概念打架，
     // 两个策略源分庭抗礼更糟。不给比给错好。
-    const ALLOWED: [&str; 6] = ["--blobs", "--archive", "--wal", "--stale", "--compress", "--strip"];
+    const ALLOWED: [&str; 6] = [
+        "--blobs",
+        "--archive",
+        "--wal",
+        "--stale",
+        "--compress",
+        "--strip",
+    ];
     let mut argv = vec!["omp".to_string(), "gc".to_string()];
     for flag in flags {
         let trimmed = flag.trim();
@@ -2535,10 +2679,17 @@ fn commit_argv(model: Option<&str>) -> Vec<String> {
     argv
 }
 
-fn run_commit_generate(cwd: Option<String>, model: Option<String>) -> Result<OmpCommitMessage, String> {
+fn run_commit_generate(
+    cwd: Option<String>,
+    model: Option<String>,
+) -> Result<OmpCommitMessage, String> {
     let argv = commit_argv(model.as_deref());
     let argv_ref: Vec<&str> = argv.iter().map(String::as_str).collect();
-    log::info!("omp commit --dry-run 开始：cwd={:?} args={}", cwd, argv.join(" "));
+    log::info!(
+        "omp commit --dry-run 开始：cwd={:?} args={}",
+        cwd,
+        argv.join(" ")
+    );
     let (exit_code, output) = run_quiet(&argv_ref, COMMIT_TIMEOUT, cwd.as_deref(), "生成提交信息")?;
     let ok = exit_code == Some(0);
     if ok {
@@ -2677,11 +2828,15 @@ mod tests {
         // 「装完了但没找到」这条分支只取真正的错误行：
         // 脚本成功输出的末尾客套话不能当成失败原因
         assert_eq!(
-            last_error_line("Installing via bun...\n[OK] Installed omp via bun\nRun 'omp' to get started!"),
+            last_error_line(
+                "Installing via bun...\n[OK] Installed omp via bun\nRun 'omp' to get started!"
+            ),
             ""
         );
         assert_eq!(
-            last_error_line("Installing via bun...\nerror: something broke\nRun 'omp' to get started!"),
+            last_error_line(
+                "Installing via bun...\nerror: something broke\nRun 'omp' to get started!"
+            ),
             "error: something broke"
         );
     }
@@ -2714,9 +2869,13 @@ mod tests {
     fn 官方脚本注入_bun_目录与镜像环境变量() {
         // 引导装的 bun 在 ~/.bun/bin（尚不在 PATH）：不注入的话脚本
         // `Get-Command bun` 找不到它，只能退回下 244MB 独立 omp.exe
-        let chain = install_chain("install", Some(r"C:\Users\x\.bun\bin"), true, None).expect("有链");
+        let chain =
+            install_chain("install", Some(r"C:\Users\x\.bun\bin"), true, None).expect("有链");
         let cmd = chain[0].last().unwrap();
-        assert!(cmd.contains("$env:PATH='C:\\Users\\x\\.bun\\bin;'+$env:PATH;"), "注入 PATH 前置：{cmd}");
+        assert!(
+            cmd.contains("$env:PATH='C:\\Users\\x\\.bun\\bin;'+$env:PATH;"),
+            "注入 PATH 前置：{cmd}"
+        );
         // 脚本内部的 `bun install -g omp` 读 bun 自己的 registry（默认官方源，
         // omp 全量 2 分钟档）；注入 BUN_CONFIG_REGISTRY 走镜像（34 秒档）
         assert!(
@@ -2727,7 +2886,10 @@ mod tests {
 
         // 不需要时不注入：前缀为空，保持脚本原样（比对也更干净）
         let plain = install_chain("install", None, false, None).expect("有链");
-        assert_eq!(plain[0].last().map(String::as_str), Some("irm https://omp.sh/install.ps1 | iex"));
+        assert_eq!(
+            plain[0].last().map(String::as_str),
+            Some("irm https://omp.sh/install.ps1 | iex")
+        );
     }
 
     #[test]
@@ -2750,9 +2912,15 @@ mod tests {
         assert_eq!(argv[3], BUN_NPM_SPEC);
         // 必须显式指定镜像：实测镜像 19.7MB/s vs 官方 429KB/s（差 46 倍），
         // 「bun add」走镜像 4 秒、走官方源 30 秒；没配 .npmrc 的机器很常见
-        let registry_at = argv.iter().position(|arg| arg == "--registry").expect("带 --registry");
+        let registry_at = argv
+            .iter()
+            .position(|arg| arg == "--registry")
+            .expect("带 --registry");
         assert_eq!(argv[registry_at + 1], NPM_MIRROR_REGISTRY);
-        let prefix_at = argv.iter().position(|arg| arg == "--prefix").expect("带 --prefix");
+        let prefix_at = argv
+            .iter()
+            .position(|arg| arg == "--prefix")
+            .expect("带 --prefix");
         // 暂存目录必须与每个目标都不同：npm 装到 prefix 根部不会产出裸 bun.exe
         for target in &targets {
             assert_ne!(PathBuf::from(&argv[prefix_at + 1]), *target);
@@ -2780,10 +2948,15 @@ mod tests {
         assert_eq!(argv[1], "add");
         assert_eq!(argv[2], BUN_NPM_SPEC);
         // `bun add` 装到当前目录，所以必须在暂存目录里跑（与 npm 的 --prefix 等价）
-        assert_eq!(plan.fetch_cwd(), Some(plan.staging.to_string_lossy().to_string()));
+        assert_eq!(
+            plan.fetch_cwd(),
+            Some(plan.staging.to_string_lossy().to_string())
+        );
         assert_ne!(plan.staging, bun_exe.parent().unwrap());
         // 文案要把「在哪个目录里跑」写出来：bun 渠道的工作目录不进 argv
-        assert!(plan.display().contains(&plan.staging.to_string_lossy().to_string()));
+        assert!(plan
+            .display()
+            .contains(&plan.staging.to_string_lossy().to_string()));
         assert!(plan.display().contains("bun.exe"));
     }
 
@@ -2807,16 +2980,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("node_modules").join("bun").join("bin")).expect("建目录");
         // 真实二进制在嵌套路径
-        std::fs::write(dir.join("node_modules").join("bun").join("bin").join("bun.exe"), b"stub").expect("写 bun.exe");
+        std::fs::write(
+            dir.join("node_modules")
+                .join("bun")
+                .join("bin")
+                .join("bun.exe"),
+            b"stub",
+        )
+        .expect("写 bun.exe");
         // shim 只是个壳
         std::fs::write(dir.join("bun.cmd"), "@echo off").expect("写 bun.cmd");
 
         // shim 解析到嵌套的真实二进制
         let resolved = resolve_bun_entry(&dir.join("bun.cmd")).expect("shim 应解析出真实二进制");
-        assert_eq!(resolved, dir.join("node_modules").join("bun").join("bin").join("bun.exe"));
+        assert_eq!(
+            resolved,
+            dir.join("node_modules")
+                .join("bun")
+                .join("bin")
+                .join("bun.exe")
+        );
         // 裸 exe 原样返回
-        assert_eq!(resolve_bun_entry(&dir.join("node_modules").join("bun").join("bin").join("bun.exe")),
-            Some(dir.join("node_modules").join("bun").join("bin").join("bun.exe")));
+        assert_eq!(
+            resolve_bun_entry(
+                &dir.join("node_modules")
+                    .join("bun")
+                    .join("bin")
+                    .join("bun.exe")
+            ),
+            Some(
+                dir.join("node_modules")
+                    .join("bun")
+                    .join("bin")
+                    .join("bun.exe")
+            )
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2830,11 +3028,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("node_modules").join("bun").join("bin")).expect("建目录");
         std::fs::write(dir.join("bun.exe"), b"bare").expect("写根部裸 exe");
-        let nested = dir.join("node_modules").join("bun").join("bin").join("bun.exe");
+        let nested = dir
+            .join("node_modules")
+            .join("bun")
+            .join("bin")
+            .join("bun.exe");
         std::fs::write(&nested, b"nested").expect("写嵌套 exe");
 
         // 根部裸 exe 直接可解析；shim 解析也指向嵌套那份——两份都在 PATH 视野内
-        assert_eq!(resolve_bun_entry(&dir.join("bun.exe")), Some(dir.join("bun.exe")));
+        assert_eq!(
+            resolve_bun_entry(&dir.join("bun.exe")),
+            Some(dir.join("bun.exe"))
+        );
         assert_eq!(resolve_bun_entry(&dir.join("bun.cmd")), Some(nested));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2898,8 +3103,14 @@ mod tests {
         // 新终端找不到命令；健康检查在 PATH 覆盖未注入的窗口误判「未安装」，
         // 引导框反复弹出（2026-10-29 实测）。且要按注册表原类型写回，
         // SetEnvironmentVariable 会把 REG_EXPAND_SZ 烘焙成 REG_SZ
-        assert!(script.contains("CurrentUser.OpenSubKey('Environment'"), "写用户 PATH：{script}");
-        assert!(script.contains("GetValueKind('Path')"), "按原类型写回：{script}");
+        assert!(
+            script.contains("CurrentUser.OpenSubKey('Environment'"),
+            "写用户 PATH：{script}"
+        );
+        assert!(
+            script.contains("GetValueKind('Path')"),
+            "按原类型写回：{script}"
+        );
         // 装完自证版本号，坏包不会静默过
         assert!(script.contains("--version"));
         // 全程单引号：-Command 经 cmd /C 转发，内嵌双引号会被吃掉
@@ -2917,16 +3128,27 @@ mod tests {
         assert_eq!(ps_proxy_env_prefix(Some("  ")), "");
         // 配了：三个变量按序注入，curl / bun / node 都只认这套大小写
         let prefix = ps_proxy_env_prefix(Some("http://172.19.109.247:3128"));
-        assert!(prefix.starts_with("$env:HTTP_PROXY='http://172.19.109.247:3128';"), "{prefix}");
-        assert!(prefix.contains("$env:HTTPS_PROXY='http://172.19.109.247:3128';"), "{prefix}");
-        assert!(prefix.contains("$env:NO_PROXY='localhost,127.0.0.1';"), "{prefix}");
+        assert!(
+            prefix.starts_with("$env:HTTP_PROXY='http://172.19.109.247:3128';"),
+            "{prefix}"
+        );
+        assert!(
+            prefix.contains("$env:HTTPS_PROXY='http://172.19.109.247:3128';"),
+            "{prefix}"
+        );
+        assert!(
+            prefix.contains("$env:NO_PROXY='localhost,127.0.0.1';"),
+            "{prefix}"
+        );
         // 单引号 PS 字符串：URL 里出现单引号必须翻倍，否则脚本语法断裂
         assert_eq!(
             ps_proxy_env_prefix(Some("http://a'b:3128")),
             "$env:HTTP_PROXY='http://a''b:3128';$env:HTTPS_PROXY='http://a''b:3128';$env:NO_PROXY='localhost,127.0.0.1';"
         );
         // SOCKS 场景 effective_url 给的是本地桥地址，同样原样注入
-        assert!(ps_proxy_env_prefix(Some("http://token:@127.0.0.1:48770")).contains("127.0.0.1:48770"));
+        assert!(
+            ps_proxy_env_prefix(Some("http://token:@127.0.0.1:48770")).contains("127.0.0.1:48770")
+        );
     }
 
     #[test]
@@ -2936,10 +3158,19 @@ mod tests {
         // 且脚本内部起的 bun install 与下载都读得到
         let chain = install_chain("install", None, true, proxy).expect("有链");
         let cmd = chain[0].last().unwrap();
-        assert!(cmd.contains("$env:HTTP_PROXY='http://172.19.109.247:3128';"), "{cmd}");
-        assert!(cmd.contains("$env:HTTPS_PROXY='http://172.19.109.247:3128';"), "{cmd}");
+        assert!(
+            cmd.contains("$env:HTTP_PROXY='http://172.19.109.247:3128';"),
+            "{cmd}"
+        );
+        assert!(
+            cmd.contains("$env:HTTPS_PROXY='http://172.19.109.247:3128';"),
+            "{cmd}"
+        );
         // 不破坏既有注入：镜像与 PATH 前置照旧
-        assert!(cmd.contains("$env:BUN_CONFIG_REGISTRY='https://registry.npmmirror.com';"), "{cmd}");
+        assert!(
+            cmd.contains("$env:BUN_CONFIG_REGISTRY='https://registry.npmmirror.com';"),
+            "{cmd}"
+        );
         assert!(cmd.contains("irm https://omp.sh/install.ps1 | iex"));
         // 没配代理时脚本保持原样（不含任何代理注入）
         let plain = install_chain("install", None, true, None).expect("有链");
@@ -2948,7 +3179,10 @@ mod tests {
         // bun 引导：代理段前置，curl 取 tarball 才走得了代理
         let argv = bun_bootstrap_argv(true, proxy).expect("bun 缺失 => 引导");
         let script = argv.last().unwrap();
-        assert!(script.starts_with("$env:HTTP_PROXY='http://172.19.109.247:3128';"), "{script}");
+        assert!(
+            script.starts_with("$env:HTTP_PROXY='http://172.19.109.247:3128';"),
+            "{script}"
+        );
         // 引导本体不受影响：镜像元数据、System32 curl/tar、写用户 PATH 都在
         assert!(script.contains("registry.npmmirror.com/@oven/bun-windows-x64/latest"));
         assert!(script.contains("System32\\curl.exe"));
@@ -2960,7 +3194,11 @@ mod tests {
     #[test]
     fn 预检判定_三条路全断才不必再试() {
         // 全部可达：正常安装（bun 快通道）
-        let ok = PreflightReport { mirror: true, script: true, build: true };
+        let ok = PreflightReport {
+            mirror: true,
+            script: true,
+            build: true,
+        };
         assert!(!ok.hopeless(false));
         assert!(!ok.hopeless(true));
         // 用户实测的那晚：内网整体阻断，三个目标全挂 —— 必须判「不必再试」，
@@ -2969,16 +3207,28 @@ mod tests {
         assert!(all_dead.hopeless(false));
         assert!(all_dead.hopeless(true));
         // 拿不到官方脚本 = 两条路都没有入口，镜像通不通都白搭
-        let no_script = PreflightReport { mirror: true, script: false, build: true };
+        let no_script = PreflightReport {
+            mirror: true,
+            script: false,
+            build: true,
+        };
         assert!(no_script.hopeless(false));
         // 镜像不通但没有 bun：还有独立二进制通道可走，放行
-        let no_mirror = PreflightReport { mirror: false, script: true, build: true };
+        let no_mirror = PreflightReport {
+            mirror: false,
+            script: true,
+            build: true,
+        };
         assert!(!no_mirror.hopeless(false));
         // 镜像不通且已有 bun：脚本只会走 Install-ViaBun（镜像下载），不会退
         // 独立二进制；升 bun 同样只走镜像 —— 两条路都堵死，判不必再试
         assert!(no_mirror.hopeless(true));
         // 镜像与构建 API 双不通：没有 bun 也无载荷来源
-        let no_payload = PreflightReport { mirror: false, script: true, build: false };
+        let no_payload = PreflightReport {
+            mirror: false,
+            script: true,
+            build: false,
+        };
         assert!(no_payload.hopeless(false));
     }
 
@@ -2993,7 +3243,8 @@ mod tests {
         // npm 全局安装的 bun：prefix 下有 bun 自己的包目录（bun.cmd shim 转发到
         // node_modules/bun/bin/bun.exe）
         std::fs::create_dir_all(dir.join(BUN_PACKAGE_DIR)).expect("create bun package dir");
-        std::fs::write(dir.join(BUN_PACKAGE_DIR).join("package.json"), "{}").expect("write bun package.json");
+        std::fs::write(dir.join(BUN_PACKAGE_DIR).join("package.json"), "{}")
+            .expect("write bun package.json");
 
         let hit = detect_bun_exe(&dir.join("omp.cmd").to_string_lossy()).expect("定位到 bun");
         assert_eq!(hit.1, BunSource::NpmGlobal);
@@ -3022,7 +3273,8 @@ mod tests {
         let dir = std::env::temp_dir().join("omp_env_test_bun_only_pkg");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(BUN_PACKAGE_DIR)).expect("create bun package dir");
-        std::fs::write(dir.join(BUN_PACKAGE_DIR).join("package.json"), "{}").expect("write package.json");
+        std::fs::write(dir.join(BUN_PACKAGE_DIR).join("package.json"), "{}")
+            .expect("write package.json");
         assert_eq!(classify_bun_dir(&dir), BunSource::NpmGlobal);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -3039,15 +3291,24 @@ mod tests {
             "G:\\npmRepo\\omp.cmd".to_string(),
             "C:\\Users\\x\\.nvmd\\bin\\omp.exe".to_string(),
         ];
-        assert_eq!(pick_executable_hit(&hits), Some("G:\\npmRepo\\omp.cmd".to_string()));
+        assert_eq!(
+            pick_executable_hit(&hits),
+            Some("G:\\npmRepo\\omp.cmd".to_string())
+        );
 
         // 只有 .exe 时取 .exe
         let exe_only = vec!["C:\\Users\\x\\.nvmd\\bin\\omp.exe".to_string()];
-        assert_eq!(pick_executable_hit(&exe_only), Some("C:\\Users\\x\\.nvmd\\bin\\omp.exe".to_string()));
+        assert_eq!(
+            pick_executable_hit(&exe_only),
+            Some("C:\\Users\\x\\.nvmd\\bin\\omp.exe".to_string())
+        );
 
         // 全是壳时回落到首行，总比没有强
         let shells = vec!["G:\\npmRepo\\omp".to_string()];
-        assert_eq!(pick_executable_hit(&shells), Some("G:\\npmRepo\\omp".to_string()));
+        assert_eq!(
+            pick_executable_hit(&shells),
+            Some("G:\\npmRepo\\omp".to_string())
+        );
 
         assert_eq!(pick_executable_hit(&[]), None);
     }
@@ -3085,9 +3346,15 @@ mod tests {
     #[test]
     fn 百分号变量_展开已知_保留未知() {
         std::env::set_var("OMP_TEST_VAR", "C:\\somewhere");
-        assert_eq!(expand_percent_vars("%OMP_TEST_VAR%\\bin"), "C:\\somewhere\\bin");
+        assert_eq!(
+            expand_percent_vars("%OMP_TEST_VAR%\\bin"),
+            "C:\\somewhere\\bin"
+        );
         // 未知名保留原样；孤立 % 也不吞内容
-        assert_eq!(expand_percent_vars("%NO_SUCH_VAR_XYZ%\\x"), "%NO_SUCH_VAR_XYZ%\\x");
+        assert_eq!(
+            expand_percent_vars("%NO_SUCH_VAR_XYZ%\\x"),
+            "%NO_SUCH_VAR_XYZ%\\x"
+        );
         assert_eq!(expand_percent_vars("100% 剩余"), "100% 剩余");
     }
 
@@ -3143,7 +3410,10 @@ mod tests {
             "Tern"
         );
         // omp 自己的正常输出没有这句
-        assert_eq!(omp_managed_by("Current version: 19.1.0\nAlready up to date"), "");
+        assert_eq!(
+            omp_managed_by("Current version: 19.1.0\nAlready up to date"),
+            ""
+        );
     }
 
     #[test]
@@ -3163,7 +3433,10 @@ mod tests {
         // 缺任一半都说明不是托管提示，宁可漏判也不误判（误判会拦住正常更新）
         assert_eq!(omp_managed_by("omp/19.1.0"), "");
         assert_eq!(omp_managed_by("Already up to date"), "");
-        assert_eq!(omp_managed_by("Current version: 19.1.0\nAlready up to date"), "");
+        assert_eq!(
+            omp_managed_by("Current version: 19.1.0\nAlready up to date"),
+            ""
+        );
         // 只有前半句
         assert_eq!(
             omp_managed_by("/opt/x/bin/omp is installed and kept up to date by Foo"),
@@ -3184,18 +3457,30 @@ mod tests {
     #[test]
     fn npm_渠道映射到_npm_install() {
         let argv = update_argv("npm", None).expect("npm channel supported");
-        assert_eq!(argv, vec!["npm", "install", "-g", "@oh-my-pi/pi-coding-agent@latest"]);
+        assert_eq!(
+            argv,
+            vec!["npm", "install", "-g", "@oh-my-pi/pi-coding-agent@latest"]
+        );
     }
 
     #[test]
     fn 带目标版本时钉版本安装() {
         let argv = update_argv("npm", Some("18.4.6")).expect("npm channel supported");
-        assert_eq!(argv, vec!["npm", "install", "-g", "@oh-my-pi/pi-coding-agent@18.4.6"]);
+        assert_eq!(
+            argv,
+            vec!["npm", "install", "-g", "@oh-my-pi/pi-coding-agent@18.4.6"]
+        );
         // bun 的 update 不支持钉版本，有目标版本时切到 add
         let argv = update_argv("bun", Some("18.4.6")).expect("bun channel supported");
-        assert_eq!(argv, vec!["bun", "add", "-g", "@oh-my-pi/pi-coding-agent@18.4.6"]);
+        assert_eq!(
+            argv,
+            vec!["bun", "add", "-g", "@oh-my-pi/pi-coding-agent@18.4.6"]
+        );
         let argv = update_argv("bun", None).expect("bun channel supported");
-        assert_eq!(argv, vec!["bun", "update", "-g", "@oh-my-pi/pi-coding-agent"]);
+        assert_eq!(
+            argv,
+            vec!["bun", "update", "-g", "@oh-my-pi/pi-coding-agent"]
+        );
     }
 
     #[test]
@@ -3241,7 +3526,10 @@ mod tests {
     #[test]
     fn 健康检查失败原因永不为空() {
         // omp 自己吐了可读错误 → 用它
-        assert!(health_failure_detail("error: boom", "omp --version 超过 30 秒未返回").starts_with("error: boom"));
+        assert!(
+            health_failure_detail("error: boom", "omp --version 超过 30 秒未返回")
+                .starts_with("error: boom")
+        );
         // 无输出但探测层知道原因（超时/启动失败）→ 用探测原因，不能留空
         assert_eq!(
             health_failure_detail("", "omp --version 超过 30 秒未返回"),
@@ -3254,7 +3542,10 @@ mod tests {
     #[test]
     fn 无输出时不断言无法启动() {
         // 有可读错误 → 敢说「无法启动」
-        assert_eq!(health_failure_label("error: Failed to load pi_natives"), "更新后 omp 无法启动");
+        assert_eq!(
+            health_failure_label("error: Failed to load pi_natives"),
+            "更新后 omp 无法启动"
+        );
         // 一个字都没输出（典型是探测超时）→ 只报健康检查未通过，别过度断言
         assert_eq!(health_failure_label(""), "更新后 omp 健康检查未通过");
     }
@@ -3291,13 +3582,24 @@ mod tests {
     fn gc_拒绝白名单外的开关与一切取值形态() {
         // 防命令注入的边界：前端只能挑固定枚举的布尔开关，任何别的一律拒
         for bad in ["--exec", "-rf", "&& del", "--apply"] {
-            assert!(gc_argv(false, &[bad.to_string()]).is_err(), "不该放行 {bad}");
+            assert!(
+                gc_argv(false, &[bad.to_string()]).is_err(),
+                "不该放行 {bad}"
+            );
         }
         // omp gc 确实有这些取值开关，但**故意不开前端通道**：路径类是注入面，
         // 留存策略类与本应用自己的留存概念冲突（两个策略源打架）。
         // 即便名字在白名单里，带 `=` 的形态也拒 —— 防止将来有人加了取值开关却忘了改这里。
-        for bad in ["--agent-dir=C:\\x", "--retain-newest-global=10", "--compress-after-days=7", "--strip-after-days=7"] {
-            assert!(gc_argv(false, &[bad.to_string()]).is_err(), "不该放行 {bad}");
+        for bad in [
+            "--agent-dir=C:\\x",
+            "--retain-newest-global=10",
+            "--compress-after-days=7",
+            "--strip-after-days=7",
+        ] {
+            assert!(
+                gc_argv(false, &[bad.to_string()]).is_err(),
+                "不该放行 {bad}"
+            );
         }
     }
 
@@ -3318,7 +3620,17 @@ mod tests {
         .expect("全选");
         assert_eq!(
             argv,
-            vec!["omp", "gc", "--blobs", "--archive", "--wal", "--stale", "--compress", "--strip", "--apply"]
+            vec![
+                "omp",
+                "gc",
+                "--blobs",
+                "--archive",
+                "--wal",
+                "--stale",
+                "--compress",
+                "--strip",
+                "--apply"
+            ]
         );
     }
 
@@ -3328,23 +3640,44 @@ mod tests {
     fn commit_恒带_dry_run_且不带_push() {
         let argv = commit_argv(None);
         // --dry-run 是硬约束：不带它 omp 会改 CHANGELOG 并真的提交
-        assert_eq!(argv, vec!["omp".to_string(), "commit".to_string(), "--dry-run".to_string()]);
+        assert_eq!(
+            argv,
+            vec![
+                "omp".to_string(),
+                "commit".to_string(),
+                "--dry-run".to_string()
+            ]
+        );
         // 更不能带 --push：GUI 侧只填文本框，推送由用户在面板里点
         assert!(!argv.iter().any(|item| item == "--push"));
-        assert!(!argv.iter().any(|item| item == "--no-changelog" || item == "--legacy"));
+        assert!(!argv
+            .iter()
+            .any(|item| item == "--no-changelog" || item == "--legacy"));
     }
 
     #[test]
     fn commit_放行合法模型名_拒绝注入形态() {
         assert_eq!(
             commit_argv(Some("zhipu-coding-plan/glm-5.3-flash:high")),
-            vec!["omp", "commit", "--dry-run", "--model", "zhipu-coding-plan/glm-5.3-flash:high"]
+            vec![
+                "omp",
+                "commit",
+                "--dry-run",
+                "--model",
+                "zhipu-coding-plan/glm-5.3-flash:high"
+            ]
         );
         // cmd /C 的注入面：一个模型名里带 & | " 空格就足以在 Windows 上拼出第二条命令。
         // 非法值不报错而是**静默丢弃**（退回 omp 全局默认模型），GUI 才不会因
         // 一个非法模型名整条功能不可用。
-        for bad in ["a & calc", "a | calc", "a\"b", "a b", "a;b", "a`b", "a%PATH%b"] {
-            assert_eq!(commit_argv(Some(bad)), vec!["omp", "commit", "--dry-run"], "不该放行 {bad}");
+        for bad in [
+            "a & calc", "a | calc", "a\"b", "a b", "a;b", "a`b", "a%PATH%b",
+        ] {
+            assert_eq!(
+                commit_argv(Some(bad)),
+                vec!["omp", "commit", "--dry-run"],
+                "不该放行 {bad}"
+            );
         }
         // 空/纯空白等价于不传
         assert_eq!(commit_argv(Some("  ")), vec!["omp", "commit", "--dry-run"]);
@@ -3363,14 +3696,22 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn run_quiet_keeps_program_name_unquoted() {
-        let (code, output) = run_quiet(&["echo", "guard-probe"], Duration::from_secs(20), None, "测试")
-            .expect("echo 应能启动");
+        let (code, output) = run_quiet(
+            &["echo", "guard-probe"],
+            Duration::from_secs(20),
+            None,
+            "测试",
+        )
+        .expect("echo 应能启动");
         assert_eq!(
             code,
             Some(0),
             "程序名被整体加引号时 cmd 找不到该命令（退出码 1）"
         );
-        assert!(output.contains("guard-probe"), "命令应真的执行并输出：{output}");
+        assert!(
+            output.contains("guard-probe"),
+            "命令应真的执行并输出：{output}"
+        );
     }
 
     /* ---------- 类 Unix：PATH 兜底定位（GUI 会话不加载 shell 启动文件） ---------- */
@@ -3390,9 +3731,24 @@ mod tests {
         let nvm_bins: Vec<&PathBuf> = dirs.iter().filter(|d| d.starts_with(&nvm)).collect();
         assert_eq!(nvm_bins.len(), 3, "三个 nvm 版本目录都应入选");
         // 点分数字段比大小：字符串比会把 v9 排到 v18/v24 之后
-        assert_eq!(nvm_bins[0], &nvm.join("versions").join("node").join("v24.18.0").join("bin"));
-        assert_eq!(nvm_bins[1], &nvm.join("versions").join("node").join("v18.20.4").join("bin"));
-        assert_eq!(nvm_bins[2], &nvm.join("versions").join("node").join("v9.9.9").join("bin"));
+        assert_eq!(
+            nvm_bins[0],
+            &nvm.join("versions")
+                .join("node")
+                .join("v24.18.0")
+                .join("bin")
+        );
+        assert_eq!(
+            nvm_bins[1],
+            &nvm.join("versions")
+                .join("node")
+                .join("v18.20.4")
+                .join("bin")
+        );
+        assert_eq!(
+            nvm_bins[2],
+            &nvm.join("versions").join("node").join("v9.9.9").join("bin")
+        );
         // 其余已知目录按序兜底
         assert!(dirs.contains(&home.join(".bun").join("bin")));
         assert!(dirs.contains(&home.join(".npm-global").join("bin")));
@@ -3565,14 +3921,18 @@ mod tests {
         std::fs::create_dir_all(&bin).expect("建 bin 目录");
 
         // bin 里没有 omp：包在 → 损坏，返回包目录
-        assert_eq!(omp_install_corruption_in(&[bin.clone()], None), Some(package.clone()));
+        assert_eq!(
+            omp_install_corruption_in(&[bin.clone()], None),
+            Some(package.clone())
+        );
 
         // bin 里放上可执行 omp：不坏
         let omp = bin.join("omp");
         std::fs::write(&omp, "#!/bin/sh\n").expect("写 omp");
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&omp, std::fs::Permissions::from_mode(0o755)).expect("加执行位");
+            std::fs::set_permissions(&omp, std::fs::Permissions::from_mode(0o755))
+                .expect("加执行位");
         }
         assert_eq!(omp_install_corruption_in(&[bin.clone()], None), None);
 
@@ -3618,7 +3978,10 @@ mod tests {
     #[test]
     fn spawn_enoent_提示_只对_NotFound_生效() {
         // 其它错误（权限等）不猜「装坏了」；NotFound 也要真的损坏才给提示
-        assert!(spawn_enoent_hint(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)).is_empty());
+        assert!(
+            spawn_enoent_hint(&std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                .is_empty()
+        );
         // 本机 omp 装好的情况下NotFound也不该给提示（没有损坏现场）
         assert!(spawn_enoent_hint(&std::io::Error::from(std::io::ErrorKind::NotFound)).is_empty());
     }

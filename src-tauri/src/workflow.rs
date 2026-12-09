@@ -12,9 +12,6 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
-use tauri::{AppHandle, Emitter, Manager};
 use crate::agent::{
     self, send_agent_line, start_agent_process, stop_agent_process, AgentObservers, AgentRegistry,
     AgentStartOptions, WORKFLOW_ACTOR_PREFIX,
@@ -22,6 +19,9 @@ use crate::agent::{
 use crate::capabilities::resolve_subagent;
 use crate::file_storage::atomic_write;
 use crate::lock_util::lock;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use tauri::{AppHandle, Emitter, Manager};
 
 pub const WORKFLOW_SCHEMA_VERSION: u64 = 1;
 const MAX_CONCURRENT_ACTORS: usize = 4;
@@ -1190,7 +1190,11 @@ fn append_event(
     }
     let length = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
     rotate_journal(&path, length)?;
-    let remaining_length = if length > MAX_JOURNAL_BYTES { 0 } else { length };
+    let remaining_length = if length > MAX_JOURNAL_BYTES {
+        0
+    } else {
+        length
+    };
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -1964,11 +1968,9 @@ fn execute_non_agent(
         "artifact" => {
             let content = if let Some(content) = &step.content {
                 content.as_bytes().to_vec()
-            } else if let Some(value) = first_declared_dependency_output(
-                &snapshot.definition,
-                &outputs,
-                step,
-            ) {
+            } else if let Some(value) =
+                first_declared_dependency_output(&snapshot.definition, &outputs, step)
+            {
                 match value {
                     Value::String(text) => text.as_bytes().to_vec(),
                     other => serde_json::to_vec_pretty(other).unwrap_or_default(),
@@ -2243,7 +2245,8 @@ fn run_scheduler(
             match payload {
                 Ok(result) => {
                     if result.step_id != step_id {
-                        let error = format!("actor 结果串线：期望 {step_id}，收到 {}", result.step_id);
+                        let error =
+                            format!("actor 结果串线：期望 {step_id}，收到 {}", result.step_id);
                         set_step_status(&mut snapshot, &step_id, "failed", Some(error.clone()));
                         snapshot.error = Some(error.clone());
                         record!(
@@ -2827,9 +2830,11 @@ pub async fn workflow_start(
     args: Value,
     runtime_options: Option<WorkflowRuntimeOptions>,
 ) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || start_impl(app, cwd, definition_id, args, runtime_options))
-        .await
-        .map_err(|error| format!("工作流启动任务异常：{error}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        start_impl(app, cwd, definition_id, args, runtime_options)
+    })
+    .await
+    .map_err(|error| format!("工作流启动任务异常：{error}"))?
 }
 
 fn start_impl(
@@ -2855,7 +2860,10 @@ fn start_impl(
 }
 
 #[tauri::command]
-pub async fn workflow_list_runs(app: AppHandle, cwd: Option<String>) -> Result<Vec<WorkflowRunSnapshot>, String> {
+pub async fn workflow_list_runs(
+    app: AppHandle,
+    cwd: Option<String>,
+) -> Result<Vec<WorkflowRunSnapshot>, String> {
     tauri::async_runtime::spawn_blocking(move || list_runs_impl(app, cwd))
         .await
         .map_err(|error| format!("工作流运行记录列举任务异常：{error}"))?
@@ -2898,11 +2906,7 @@ pub async fn workflow_get_run(
 }
 
 #[tauri::command]
-pub async fn workflow_stop(
-    app: AppHandle,
-    cwd: String,
-    run_id: String,
-) -> Result<(), String> {
+pub async fn workflow_stop(app: AppHandle, cwd: String, run_id: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         read_owned_snapshot(&app, &cwd, &run_id)?;
         let control = app
@@ -3135,7 +3139,11 @@ mod tests {
         fs::write(&journal, b"current\n").unwrap();
         rotate_journal(&journal, MAX_JOURNAL_BYTES + 1).unwrap();
         assert_eq!(fs::read(&rotated).unwrap(), b"current\n");
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "轮转后只保留一份历史 journal");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "轮转后只保留一份历史 journal"
+        );
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -3200,10 +3208,36 @@ mod tests {
     fn default_workflow_tools_are_all_registrable() {
         // 名字必须都在 omp 的内置目录里（不在目录里的直接判 Unknown）
         const BUILTIN: &[&str] = &[
-            "read", "bash", "edit", "ast_grep", "ast_edit", "ask", "debug", "ida", "eval",
-            "github", "glob", "grep", "find", "lsp", "checkpoint", "rewind", "context_notes",
-            "new_context", "security_scan", "task", "wait", "todo", "web_search", "write",
-            "memory_edit", "retain", "recall", "reflect", "learn", "manage_skill",
+            "read",
+            "bash",
+            "edit",
+            "ast_grep",
+            "ast_edit",
+            "ask",
+            "debug",
+            "ida",
+            "eval",
+            "github",
+            "glob",
+            "grep",
+            "find",
+            "lsp",
+            "checkpoint",
+            "rewind",
+            "context_notes",
+            "new_context",
+            "security_scan",
+            "task",
+            "wait",
+            "todo",
+            "web_search",
+            "write",
+            "memory_edit",
+            "retain",
+            "recall",
+            "reflect",
+            "learn",
+            "manage_skill",
         ];
         for tool in WORKFLOW_DEFAULT_TOOLS {
             assert!(
@@ -3310,7 +3344,10 @@ mod tests {
         // `.omp` 不存在时照旧逐级创建
         let root = user_workflow_root_in(&home).unwrap();
         assert!(omp.is_dir());
-        assert_eq!(root, omp.join("agent").join("workflows").canonicalize().unwrap());
+        assert_eq!(
+            root,
+            omp.join("agent").join("workflows").canonicalize().unwrap()
+        );
 
         #[cfg(windows)]
         {
@@ -3320,7 +3357,11 @@ mod tests {
             assert!(make_junction(&omp, &real));
             let root = user_workflow_root_in(&home).unwrap();
             let real = real.canonicalize().unwrap();
-            assert!(root.starts_with(&real), "应落在联接指向的真实目录：{}", root.display());
+            assert!(
+                root.starts_with(&real),
+                "应落在联接指向的真实目录：{}",
+                root.display()
+            );
 
             // 联接之后的 `agent` 仍是链接：必须拒绝
             fs::remove_dir_all(&root).unwrap();
@@ -3379,7 +3420,10 @@ mod tests {
 
         merge_project_definitions(&mut result, &workspace);
 
-        assert!(ensure_project_workflow_root(&workspace).is_err(), "项目级目录仍应被拒绝");
+        assert!(
+            ensure_project_workflow_root(&workspace).is_err(),
+            "项目级目录仍应被拒绝"
+        );
         assert_eq!(result.len(), 1, "项目级不可用不能清掉已有定义");
 
         fs::remove_dir(&root).ok();
@@ -3401,7 +3445,10 @@ mod tests {
 
         assert_eq!(listed.len(), 1);
         assert!(!listed[0].path.starts_with(r"\\?\"), "{}", listed[0].path);
-        assert!(Path::new(&listed[0].path).is_file(), "去掉前缀后仍指向同一个文件");
+        assert!(
+            Path::new(&listed[0].path).is_file(),
+            "去掉前缀后仍指向同一个文件"
+        );
         fs::remove_dir_all(workspace).ok();
     }
 
@@ -3419,7 +3466,11 @@ mod tests {
         assert_eq!(listed.len(), 1, "越界定义必须出现在列表里");
         assert!(!listed[0].readable);
         assert!(
-            listed[0].error.as_deref().unwrap_or_default().contains("边界"),
+            listed[0]
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("边界"),
             "{:?}",
             listed[0].error
         );
@@ -3433,11 +3484,15 @@ mod tests {
     fn pending_script_is_written_inside_its_staging_dir() {
         let dir = temp_dir("pending-script");
         let cwd = dir.to_string_lossy().to_string();
-        let relative = write_pending_script_impl(&cwd, "wf-demo-1", "export const meta = {};").unwrap();
+        let relative =
+            write_pending_script_impl(&cwd, "wf-demo-1", "export const meta = {};").unwrap();
         assert_eq!(relative, ".pi/workflows/pending/wf-demo-1.js");
         let written = dir.join(&relative);
         assert!(written.is_file());
-        assert_eq!(fs::read_to_string(&written).unwrap(), "export const meta = {};");
+        assert_eq!(
+            fs::read_to_string(&written).unwrap(),
+            "export const meta = {};"
+        );
         // 路径穿越与非法字符必须在写入前被拒绝
         assert!(write_pending_script_impl(&cwd, "../escape", "x").is_err());
         fs::remove_dir_all(&dir).ok();
@@ -3454,7 +3509,8 @@ mod tests {
         for index in 0..60 {
             fs::write(pending.join(format!("old-{index}.js")), "x").unwrap();
         }
-        let relative = write_pending_script_impl(&cwd, "wf-fresh", "export const meta = {};").unwrap();
+        let relative =
+            write_pending_script_impl(&cwd, "wf-fresh", "export const meta = {};").unwrap();
         let count = fs::read_dir(&pending).unwrap().count();
         assert!(count <= 51, "pending 目录应有上限，实际 {count} 个文件");
         assert!(dir.join(&relative).is_file(), "刚写入的脚本不能被清理");

@@ -204,6 +204,14 @@ describe('AboutUpdateSection 实际渲染', () => {
     wrapper.unmount()
   })
 
+  it('关于区块不再重复遥测开关与状态', () => {
+    const wrapper = mountSection()
+    expect(wrapper.find('.about-telemetry').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('匿名使用统计')
+    expect(wrapper.text()).not.toContain('待发送')
+    wrapper.unmount()
+  })
+
   it('omp 后台自动更新开关随 CLI 行渲染，点一下写 omp 配置', async () => {
     healthStatus.value = 'latest'
     const wrapper = mountSection()

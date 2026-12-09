@@ -130,6 +130,8 @@ pub struct DaemonUnitSnapshot {
     pub scope_kind: String,
     pub scope_name: String,
     pub pids: Vec<u32>,
+    /// 该单元 pids 的工作集合计（字节）。读不到的进程按 0 计，非 Windows 为 0。
+    pub working_set_bytes: u64,
     pub leases: u32,
     pub idle_ms: Option<u64>,
     pub idle_at: Option<u64>,
@@ -229,6 +231,7 @@ fn daemon_snapshot_from_probe(probe: DaemonProbeSnapshot, now: u64) -> DaemonUni
             scope_kind: scope_kind.to_string(),
             scope_name,
             pids: unit.pids,
+            working_set_bytes: 0,
             leases: unit.leases,
             idle_ms,
             idle_overdue: idle_overdue(unit.leases, idle_ms, unit.idle_at, now),
@@ -331,7 +334,11 @@ pub async fn omp_daemon_units(app: AppHandle) -> Result<DaemonUnitsSnapshot, Str
                     .map_err(|error| format!("写入 omp daemon 探针失败：{error}"))?;
             }
             let probe = read_daemon_probe(&launch.program, &path, &client_module)?;
-            Ok(daemon_snapshot_from_probe(probe, unix_ms()))
+            let mut snapshot = daemon_snapshot_from_probe(probe, unix_ms());
+            for unit in &mut snapshot.units {
+                unit.working_set_bytes = platform::pids_working_set(&unit.pids);
+            }
+            Ok(snapshot)
         }
     })
     .await
@@ -633,6 +640,15 @@ mod platform {
             CloseHandle(handle);
             Some((cpu_time, commit_bytes, working_set_bytes))
         }
+    }
+
+    /// 一组 pid 的工作集合计。单元里的进程可能已退出或读不到内存，按 0 计，
+    /// 不因此丢掉整个单元的内存读数。
+    pub(super) fn pids_working_set(pids: &[u32]) -> u64 {
+        pids.iter()
+            .filter_map(|pid| read_proc(*pid))
+            .map(|(_, _, working_set)| working_set)
+            .sum()
     }
 
     /// 已知 MCP 服务的**包名标记**。

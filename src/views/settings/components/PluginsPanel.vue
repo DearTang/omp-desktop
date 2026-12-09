@@ -63,6 +63,7 @@ import {
 } from '@/api/omp/commands'
 import MarketplaceSourcesDialog from './MarketplaceSourcesDialog.vue'
 import PluginDetailDialog from './PluginDetailDialog.vue'
+import CcSafetyNetPanel from './CcSafetyNetPanel.vue'
 import { OMP_RECOMMENDED_MARKETPLACES } from '@/config/ompMarketplaces'
 import { OMP_RECOMMENDED_PLUGINS } from '@/config/ompPlugins'
 import { addMissingRecommended, disabledMarketNames, setMarketDisabled } from '@/services/omp/plugin-markets'
@@ -2600,6 +2601,7 @@ function openInstall(): void {
 
     <!-- 安全扫描 -->
     <template v-else>
+      <CcSafetyNetPanel />
       <div class="market-bar">
         <MyButton
           variant="secondary"

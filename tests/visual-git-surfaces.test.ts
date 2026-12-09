@@ -73,7 +73,22 @@ function mountPanel() {
   for (const key of ['agents', 'terminal', 'files', 'changes', 'git'] as SidePanelKey[]) openSidePanel(ui, key)
   ui.sideTab = ''
   return mount(TaskSidePanel, {
-    props: { tabId, workspace: 'F:/demo', agents: [], runs: [], detached: [] },
+    props: {
+      tabId, workspace: 'F:/demo', agents: [], runs: [], detached: [],
+      changes: {
+        changes: { changes: [], unmatched: 0 }, gitChanges: new Map(),
+        statsAvailable: true, loading: false, partial: false, refresh: async () => {},
+        rewind: {
+          supported: false, locked: false, busy: false, rewound: new Set<string>(),
+          canReapply: false,
+          nodes: [],
+          history: [],
+          preview: async () => [],
+          apply: async () => ({ ok: false, output: '', files: [] }),
+          reapply: async () => ({ ok: false, output: '', files: [] }),
+        },
+      },
+    },
     global: { plugins: [i18n, ElementPlus] },
     attachTo: document.body,
   })
@@ -88,7 +103,7 @@ async function pickTab(wrapper: ReturnType<typeof mountPanel>, index: number) {
 }
 
 describe('视觉确认 · 副窗口 git 表面', () => {
-  it('四个 tab 都在；项目文件 tab 有分支条 + 树节点 git 标记 + 目录角标', async () => {
+  it('会话变更标签与项目文件、Git 共存；项目文件保留树标记与目录角标', async () => {
     mocks.gitStatus.mockResolvedValue(gitStatusWithChanges())
     mocks.gitBranches.mockResolvedValue([
       { name: 'feature/visual-check', kind: 'local', isCurrent: true, upstream: 'origin/feature/visual-check', commit: 'a'.repeat(40), timestamp: 1, ahead: 1, behind: 0 },

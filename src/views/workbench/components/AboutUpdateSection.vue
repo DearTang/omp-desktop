@@ -33,7 +33,6 @@ const { t } = useLocale()
 const health = useOmpHealth()
 const update = useAppUpdateStore()
 const autoUpdate = useOmpAutoUpdate()
-
 const appVersion = __APP_VERSION__
 const buildTime = __APP_BUILD_TIME__
 

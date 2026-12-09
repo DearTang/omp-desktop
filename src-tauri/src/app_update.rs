@@ -145,7 +145,10 @@ fn is_platform_asset_url(url: &str) -> bool {
 /// https 链接（被劫持的 API 响应、恶意 release 说明里的链接），那条链接指向的
 /// 任何主机只要以 `.exe` 结尾就会被下载并静默执行。主机白名单把这件事钉死。
 fn ensure_http_url(url: &str) -> Result<(), String> {
-    ensure_allowed_url(&reqwest::Url::parse(url.trim()).map_err(|error| format!("更新链接不是合法 URL：{error}"))?)
+    ensure_allowed_url(
+        &reqwest::Url::parse(url.trim())
+            .map_err(|error| format!("更新链接不是合法 URL：{error}"))?,
+    )
 }
 
 /// 从已解析的 URL 上取主机名并判定白名单
@@ -197,9 +200,15 @@ async fn fetch_update_text(url: &str) -> Result<String, String> {
         .await
         .map_err(|e| format!("获取 {url} 失败：{e}"))?;
     if !response.status().is_success() {
-        return Err(format!("获取 {url} 失败：HTTP {}", response.status().as_u16()));
+        return Err(format!(
+            "获取 {url} 失败：HTTP {}",
+            response.status().as_u16()
+        ));
     }
-    response.text().await.map_err(|e| format!("读取 {url} 失败：{e}"))
+    response
+        .text()
+        .await
+        .map_err(|e| format!("读取 {url} 失败：{e}"))
 }
 
 /// 把资产直链的最后一段换成同 release 下的另一个附件名。
@@ -252,6 +261,20 @@ fn percent_decode(input: &str) -> String {
 /// webview 里直接 fetch 会被 CORS 挡下；reqwest 不受同源策略约束。
 #[tauri::command]
 pub async fn fetch_releases_page() -> Result<String, String> {
+    crate::telemetry::update_check();
+    let result = fetch_releases_page_inner().await;
+    crate::telemetry::update_result(
+        if result.is_ok() { "ok" } else { "failed" },
+        if result.is_ok() {
+            ""
+        } else {
+            "network_or_http"
+        },
+    );
+    result
+}
+
+async fn fetch_releases_page_inner() -> Result<String, String> {
     let response = crate::http::client()
         .get(RELEASES_PAGE)
         .timeout(PAGE_TIMEOUT)
@@ -260,7 +283,10 @@ pub async fn fetch_releases_page() -> Result<String, String> {
         .await
         .map_err(|e| format!("获取发布页失败：{e}"))?;
     if !response.status().is_success() {
-        return Err(format!("获取发布页失败：HTTP {}", response.status().as_u16()));
+        return Err(format!(
+            "获取发布页失败：HTTP {}",
+            response.status().as_u16()
+        ));
     }
     response
         .text()
@@ -274,6 +300,27 @@ pub async fn fetch_releases_page() -> Result<String, String> {
 /// 不存在或在网络盘上（myshell 踩过），配置目录一定可写且随应用生命周期存在。
 #[tauri::command]
 pub async fn download_app_update(
+    app: AppHandle,
+    window: WebviewWindow,
+    url: String,
+) -> Result<String, String> {
+    let result = download_app_update_inner(app, window, url).await;
+    crate::telemetry::update_result(
+        if result.is_ok() {
+            "downloaded"
+        } else {
+            "failed"
+        },
+        if result.is_ok() {
+            ""
+        } else {
+            "download_or_verification"
+        },
+    );
+    result
+}
+
+async fn download_app_update_inner(
     app: AppHandle,
     window: WebviewWindow,
     url: String,
@@ -363,11 +410,16 @@ pub async fn download_app_update(
     drop(file);
 
     // 先验签名再比哈希：清单本身不可信时，拿它比哈希毫无意义。
-    let actual_hash = format!("{:x}", hasher.finalize());
+    let actual_hash: String = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     if let Some((manifest, signature)) = manifest_bundle {
-        let verified = crate::update_sign::verify_manifest_signature(&manifest, &signature).and_then(|()| {
-            crate::update_sign::verify_asset_hash(&asset_name, &actual_hash, &manifest)
-        });
+        let verified = crate::update_sign::verify_manifest_signature(&manifest, &signature)
+            .and_then(|()| {
+                crate::update_sign::verify_asset_hash(&asset_name, &actual_hash, &manifest)
+            });
         if let Err(reason) = verified {
             let _ = std::fs::remove_file(&part);
             return Err(reason);
@@ -493,10 +545,10 @@ pub fn install_app_update(app: AppHandle, installer: String) -> Result<(), Strin
         .app_config_dir()
         .map_err(|e| format!("获取应用目录失败：{e}"))?
         .join(platform_asset_file_name());
-    let installer = std::fs::canonicalize(&installer)
-        .map_err(|_| "安装包不存在（请重新下载）".to_string())?;
-    let expected = std::fs::canonicalize(&expected)
-        .map_err(|_| "安装包不存在（请重新下载）".to_string())?;
+    let installer =
+        std::fs::canonicalize(&installer).map_err(|_| "安装包不存在（请重新下载）".to_string())?;
+    let expected =
+        std::fs::canonicalize(&expected).map_err(|_| "安装包不存在（请重新下载）".to_string())?;
     if installer != expected {
         return Err("安装包路径无效（仅支持应用下载的更新包）".to_string());
     }
@@ -520,7 +572,10 @@ pub fn install_app_update(app: AppHandle, installer: String) -> Result<(), Strin
         if let Some(parent) = script.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("创建脚本目录失败：{e}"))?;
         }
-        std::fs::write(&script, APPLY_SCRIPT).map_err(|e| format!("写入重启脚本失败：{e}"))?;
+        std::fs::write(&script, APPLY_SCRIPT).map_err(|e| {
+            crate::telemetry::update_result("failed", "write_script");
+            format!("写入重启脚本失败：{e}")
+        })?;
 
         let exe = std::env::current_exe().map_err(|e| format!("获取应用路径失败：{e}"))?;
         std::process::Command::new("cmd")
@@ -534,7 +589,11 @@ pub fn install_app_update(app: AppHandle, installer: String) -> Result<(), Strin
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
             .spawn()
-            .map_err(|e| format!("启动更新脚本失败：{e}"))?;
+            .map_err(|e| {
+                crate::telemetry::update_result("failed", "spawn_script");
+                format!("启动更新脚本失败：{e}")
+            })?;
+        crate::telemetry::update_result("scheduled", "");
     }
     #[cfg(target_os = "linux")]
     {
@@ -546,8 +605,10 @@ pub fn install_app_update(app: AppHandle, installer: String) -> Result<(), Strin
         if let Some(parent) = script.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("创建脚本目录失败：{e}"))?;
         }
-        std::fs::write(&script, LINUX_APPLY_SCRIPT)
-            .map_err(|e| format!("写入重启脚本失败：{e}"))?;
+        std::fs::write(&script, LINUX_APPLY_SCRIPT).map_err(|e| {
+            crate::telemetry::update_result("failed", "write_script");
+            format!("写入重启脚本失败：{e}")
+        })?;
 
         let exe = std::env::current_exe().map_err(|e| format!("获取应用路径失败：{e}"))?;
         // setsid：脱离当前会话，父进程退出后脚本继续跑
@@ -561,11 +622,16 @@ pub fn install_app_update(app: AppHandle, installer: String) -> Result<(), Strin
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("启动更新脚本失败：{e}"))?;
+            .map_err(|e| {
+                crate::telemetry::update_result("failed", "spawn_script");
+                format!("启动更新脚本失败：{e}")
+            })?;
+        crate::telemetry::update_result("scheduled", "");
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let _ = (app, installer);
+        crate::telemetry::update_result("failed", "unsupported_platform");
         return Err("当前平台暂不支持应用内自动安装，请前往下载页".to_string());
     }
 
@@ -573,7 +639,10 @@ pub fn install_app_update(app: AppHandle, installer: String) -> Result<(), Strin
     #[cfg(windows)]
     log::info!("更新安装脚本已拉起（安装器：{installer_cmd}），应用即将退出");
     #[cfg(target_os = "linux")]
-    log::info!("更新安装脚本已拉起（安装包：{}），应用即将退出", expected.display());
+    log::info!(
+        "更新安装脚本已拉起（安装包：{}），应用即将退出",
+        expected.display()
+    );
     app.exit(0);
     Ok(())
 }
@@ -608,7 +677,9 @@ mod tests {
     #[tokio::test]
     #[ignore = "需要网络：验证 Gitee release 列表页仍匿名可读、且含安装器直链"]
     async fn live_releases_page_is_reachable_without_token() {
-        let html = super::fetch_releases_page().await.expect("匿名抓取 release 列表页应成功");
+        let html = super::fetch_releases_page()
+            .await
+            .expect("匿名抓取 release 列表页应成功");
         assert!(
             html.contains("release-tag-item"),
             "页面结构变了：找不到 release 块标记（解析器需同步调整）"
@@ -642,7 +713,10 @@ mod tests {
             "https://xgitee.com/setup.exe",
         ] {
             let error = ensure_http_url(url).unwrap_err();
-            assert!(error.contains("白名单"), "应被主机白名单拦下：{url} -> {error}");
+            assert!(
+                error.contains("白名单"),
+                "应被主机白名单拦下：{url} -> {error}"
+            );
         }
     }
 
@@ -665,7 +739,9 @@ mod tests {
             &Url::parse("https://attachments.gitee.com/download/x/setup.exe").unwrap()
         )
         .is_ok());
-        assert!(ensure_allowed_url(&Url::parse("https://evil.example/setup.exe").unwrap()).is_err());
+        assert!(
+            ensure_allowed_url(&Url::parse("https://evil.example/setup.exe").unwrap()).is_err()
+        );
         // http 降级也必须被拒
         assert!(ensure_allowed_url(&Url::parse("http://gitee.com/setup.exe").unwrap()).is_err());
     }
@@ -687,7 +763,9 @@ mod tests {
         );
 
         for suffix in suffixes {
-            let url = format!("https://gitee.com/argustang/omp-desktop/releases/download/v1.2.3/pkg{suffix}");
+            let url = format!(
+                "https://gitee.com/argustang/omp-desktop/releases/download/v1.2.3/pkg{suffix}"
+            );
             assert!(
                 is_platform_asset_url(&url),
                 "本平台产物应被接受：{url}（后缀 {suffix}）"
@@ -695,9 +773,14 @@ mod tests {
         }
 
         // 另一平台的产物必须被拒
-        let foreign = if suffixes.contains(&".exe") { ".deb" } else { ".exe" };
-        let foreign_url =
-            format!("https://gitee.com/argustang/omp-desktop/releases/download/v1.2.3/pkg{foreign}");
+        let foreign = if suffixes.contains(&".exe") {
+            ".deb"
+        } else {
+            ".exe"
+        };
+        let foreign_url = format!(
+            "https://gitee.com/argustang/omp-desktop/releases/download/v1.2.3/pkg{foreign}"
+        );
         assert!(
             !is_platform_asset_url(&foreign_url),
             "别的平台的产物必须被拒：{foreign_url}"

@@ -48,7 +48,7 @@ export function getTauriWindowLabel(): string {
   return metadata?.currentWindow?.label ?? metadata?.currentWebview?.windowLabel ?? ''
 }
 
-const AUX_WINDOW_LABELS = new Set(['float-ball', 'float-panel', 'desktop-pet'])
+const AUX_WINDOW_LABELS = new Set(['float-ball', 'float-panel', 'desktop-pet', 'desktop-activity'])
 
 /** 是否辅助小窗（悬浮球 / 悬浮面板 / 桌宠）：同步读取窗口标签，不依赖路由解析完成 */
 export function isAuxWindow(): boolean {
@@ -115,12 +115,18 @@ export function isExpectedFailure(cmd: string, message: string): boolean {
   return EXPECTED_FAILURE_PATTERNS.some((pattern) => pattern.test(message))
 }
 
-/** 会返回「未配置/未登录」这类预期性失败的命令（轮询或状态查询，失败不影响其它功能） */
+/** 会返回「未配置/未登录/环境不满足」这类预期性失败的命令（轮询或状态查询，失败不影响其它功能） */
 export const EXPECTED_FAILURE_COMMANDS: Record<string, true> = {
   quota_query_test: true,
   quota_refresh_all: true,
   minimax_reset_status: true,
   zcode_reset_status: true,
+  // 非 git 目录 / 未安装 git 是项目状态，面板按空态降级，不是故障
+  git_status: true,
+  git_branches: true,
+  git_worktree_list: true,
+  // daemon 探针是可选增强：daemon 没运行或正忙时读不到，性能面板自行降级
+  omp_daemon_units: true,
 }
 
 /** 预期性失败的文案特征（Rust 侧同源文案，见 quota/mod.rs、minimax_reset.rs、zcode_reset.rs）。
@@ -138,6 +144,10 @@ export const EXPECTED_FAILURE_PATTERNS = [
   // Rust 侧文案是「查询地址不是合法的 URL：…（relative URL without a base）」
   /不是合法的 URL/,
   /只支持 http\/https/,
+  // 非 git 项目：git_status / git_branches / git_worktree_list 的原生文案
+  /not a git repository/,
+  // omp daemon 探针超时：daemon 未运行或正忙，可选增强项降级
+  /读取 omp daemon 探针超时/,
 ]
 
 /** 预期性失败的限流窗：同一命令 + 同一文案在此窗口内只落一条 */
@@ -162,7 +172,7 @@ export function resetExpectedFailureThrottleForTests(): void {
 
 function logExpectedFailure(cmd: string, message: string): void {
   if (shouldLogExpectedFailure(cmd, message, Date.now())) {
-    logWarn('invoke', `命令 ${cmd} 返回预期性失败（未配置/未登录）`, { message })
+    logWarn('invoke', `命令 ${cmd} 返回预期性失败（未配置 / 未登录 / 环境不满足）`, { message })
   }
 }
 

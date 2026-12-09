@@ -86,11 +86,17 @@ pub async fn install_portable_git(
             .await
             .map_err(|error| format!("下载便携 Git 失败：{error}"))?;
         if !response.status().is_success() {
-            return Err(format!("下载便携 Git 失败：HTTP {}", response.status().as_u16()));
+            return Err(format!(
+                "下载便携 Git 失败：HTTP {}",
+                response.status().as_u16()
+            ));
         }
         let total = response.content_length().unwrap_or(0);
         if total > DOWNLOAD_LIMIT {
-            return Err(format!("便携 Git 安装包超过 {} MiB 上限", DOWNLOAD_LIMIT / 1024 / 1024));
+            return Err(format!(
+                "便携 Git 安装包超过 {} MiB 上限",
+                DOWNLOAD_LIMIT / 1024 / 1024
+            ));
         }
 
         let archive_path = root.join(format!("{VERSION}.zip.part"));
@@ -110,7 +116,10 @@ pub async fn install_portable_git(
                 .checked_add(chunk.len() as u64)
                 .ok_or_else(|| "便携 Git 下载大小无效".to_string())?;
             if downloaded > DOWNLOAD_LIMIT {
-                return Err(format!("便携 Git 安装包超过 {} MiB 上限", DOWNLOAD_LIMIT / 1024 / 1024));
+                return Err(format!(
+                    "便携 Git 安装包超过 {} MiB 上限",
+                    DOWNLOAD_LIMIT / 1024 / 1024
+                ));
             }
             file.write_all(&chunk)
                 .map_err(|error| format!("写入便携 Git 下载文件失败：{error}"))?;
@@ -120,7 +129,8 @@ pub async fn install_portable_git(
                 emit_progress(&window, "downloading", downloaded, total);
             }
         }
-        file.flush().map_err(|error| format!("保存便携 Git 下载文件失败：{error}"))?;
+        file.flush()
+            .map_err(|error| format!("保存便携 Git 下载文件失败：{error}"))?;
         drop(file);
 
         emit_progress(&window, "verifying", downloaded, total);
@@ -142,17 +152,33 @@ pub async fn install_portable_git(
 }
 
 fn emit_progress(window: &WebviewWindow, phase: &'static str, downloaded: u64, total: u64) {
-    let _ = window.emit(PROGRESS_EVENT, GitInstallProgress { phase, downloaded, total });
+    let _ = window.emit(
+        PROGRESS_EVENT,
+        GitInstallProgress {
+            phase,
+            downloaded,
+            total,
+        },
+    );
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 fn register_installed(target: &Path) {
-    crate::git::register_portable_git(target.join("cmd").join("git.exe").to_string_lossy().into_owned());
+    crate::git::register_portable_git(
+        target
+            .join("cmd")
+            .join("git.exe")
+            .to_string_lossy()
+            .into_owned(),
+    );
 }
 
 fn verify_digest(actual: &[u8], expected: &str) -> Result<(), String> {
     let expected = expected.trim();
-    if expected.len() != 64 || !expected.is_ascii() || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if expected.len() != 64
+        || !expected.is_ascii()
+        || !expected.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
         return Err("便携 Git 内置 SHA-256 校验值无效".to_string());
     }
     let mut digest = String::with_capacity(actual.len() * 2);
@@ -196,7 +222,10 @@ fn existing_install(target: &Path) -> Option<PortableGitInstall> {
         return None;
     }
     let version = git_version(&git).ok()?;
-    Some(PortableGitInstall { path: git.to_string_lossy().to_string(), version })
+    Some(PortableGitInstall {
+        path: git.to_string_lossy().to_string(),
+        version,
+    })
 }
 
 /// Reject Windows and POSIX absolute paths, traversal, alternate streams and
@@ -205,7 +234,10 @@ fn safe_relative_path(raw: &str) -> Result<PathBuf, String> {
     if raw.is_empty() || raw.len() > MAX_NAME_BYTES {
         return Err("便携 Git 安装包含非法条目名".to_string());
     }
-    if raw.chars().any(|ch| ch.is_control() || ch == '\\' || ch == ':') {
+    if raw
+        .chars()
+        .any(|ch| ch.is_control() || ch == '\\' || ch == ':')
+    {
         return Err(format!("便携 Git 安装包含非法路径：{raw:?}"));
     }
     if raw.starts_with('/') || raw.starts_with("//") {
@@ -222,7 +254,10 @@ fn safe_relative_path(raw: &str) -> Result<PathBuf, String> {
     if relative.as_os_str().is_empty() {
         return Err("便携 Git 安装包含空路径".to_string());
     }
-    if relative.components().any(|part| !matches!(part, Component::Normal(_))) {
+    if relative
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_)))
+    {
         return Err(format!("便携 Git 安装包含非法路径：{raw:?}"));
     }
     if relative.components().count() > MAX_DEPTH {
@@ -235,11 +270,18 @@ fn is_symlink(mode: Option<u32>) -> bool {
     mode.is_some_and(|mode| mode & 0o170000 == 0o120000)
 }
 
-fn copy_limited(source: &mut impl Read, destination: &mut fs::File, remaining: u64, label: &str) -> Result<(), String> {
+fn copy_limited(
+    source: &mut impl Read,
+    destination: &mut fs::File,
+    remaining: u64,
+    label: &str,
+) -> Result<(), String> {
     let mut buffer = [0_u8; 64 * 1024];
     let mut written = 0_u64;
     loop {
-        let read = source.read(&mut buffer).map_err(|error| format!("读取 {label} 失败：{error}"))?;
+        let read = source
+            .read(&mut buffer)
+            .map_err(|error| format!("读取 {label} 失败：{error}"))?;
         if read == 0 {
             break;
         }
@@ -249,13 +291,16 @@ fn copy_limited(source: &mut impl Read, destination: &mut fs::File, remaining: u
         if written > remaining {
             return Err("便携 Git 安装包解压体积超过上限".to_string());
         }
-        destination.write_all(&buffer[..read]).map_err(|error| format!("写入 {label} 失败：{error}"))?;
+        destination
+            .write_all(&buffer[..read])
+            .map_err(|error| format!("写入 {label} 失败：{error}"))?;
     }
     Ok(())
 }
 
 fn extract_archive(archive_path: &Path, staging: &Path) -> Result<(), String> {
-    let archive_file = fs::File::open(archive_path).map_err(|error| format!("打开便携 Git 安装包失败：{error}"))?;
+    let archive_file = fs::File::open(archive_path)
+        .map_err(|error| format!("打开便携 Git 安装包失败：{error}"))?;
     let mut archive = zip::ZipArchive::new(archive_file)
         .map_err(|error| format!("便携 Git 安装包不是有效 ZIP：{error}"))?;
     if archive.len() > MAX_ENTRIES {
@@ -267,8 +312,14 @@ fn extract_archive(archive_path: &Path, staging: &Path) -> Result<(), String> {
     let mut files = Vec::with_capacity(archive.len());
     let mut total = 0_u64;
     for index in 0..archive.len() {
-        let file = archive.by_index(index).map_err(|error| format!("读取安装包条目失败：{error}"))?;
-        let raw = file.name();
+        let file = archive
+            .by_index(index)
+            .map_err(|error| format!("读取安装包条目失败：{error}"))?;
+        // zip 9 起条目名可能不是合法 UTF-8：解码失败直接拒绝，再走同一套路径校验。
+        let raw = file
+            .name()
+            .map_err(|error| format!("读取安装包条目名失败：{error}"))?;
+        let raw = raw.as_ref();
         let relative = safe_relative_path(raw)?;
         let directory = file.is_dir() || raw.ends_with('/');
         if is_symlink(file.unix_mode()) {
@@ -281,17 +332,23 @@ fn extract_archive(archive_path: &Path, staging: &Path) -> Result<(), String> {
             .checked_add(file.size())
             .ok_or_else(|| "便携 Git 安装包解压体积无效".to_string())?;
         if total > MAX_EXTRACT_BYTES {
-            return Err(format!("便携 Git 安装包解压体积超过 {} MiB 上限", MAX_EXTRACT_BYTES / 1024 / 1024));
+            return Err(format!(
+                "便携 Git 安装包解压体积超过 {} MiB 上限",
+                MAX_EXTRACT_BYTES / 1024 / 1024
+            ));
         }
         files.push((index, relative, file.size()));
     }
 
     let mut written_total = 0_u64;
     for (index, relative, size) in files {
-        let mut source = archive.by_index(index).map_err(|error| format!("读取安装包条目失败：{error}"))?;
+        let mut source = archive
+            .by_index(index)
+            .map_err(|error| format!("读取安装包条目失败：{error}"))?;
         let destination = staging.join(&relative);
         if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent).map_err(|error| format!("创建便携 Git 解压目录失败：{error}"))?;
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("创建便携 Git 解压目录失败：{error}"))?;
         }
         let mut output = fs::File::create(&destination)
             .map_err(|error| format!("创建便携 Git 文件失败：{error}"))?;
@@ -300,9 +357,16 @@ fn extract_archive(archive_path: &Path, staging: &Path) -> Result<(), String> {
         let remaining = MAX_EXTRACT_BYTES.saturating_sub(written_total);
         let cap = size.min(remaining);
         copy_limited(&mut source, &mut output, cap, &relative.to_string_lossy())?;
-        output.flush().map_err(|error| format!("保存便携 Git 文件失败：{error}"))?;
+        output
+            .flush()
+            .map_err(|error| format!("保存便携 Git 文件失败：{error}"))?;
         written_total = written_total
-            .checked_add(output.metadata().map_err(|error| format!("读取便携 Git 文件大小失败：{error}"))?.len())
+            .checked_add(
+                output
+                    .metadata()
+                    .map_err(|error| format!("读取便携 Git 文件大小失败：{error}"))?
+                    .len(),
+            )
             .ok_or_else(|| "便携 Git 安装包解压体积无效".to_string())?;
     }
     Ok(())
@@ -313,7 +377,11 @@ fn unique_sibling(target: &Path, tag: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|value| value.as_nanos())
         .unwrap_or_default();
-    target.with_file_name(format!(".{}.{tag}-{}-{nonce}", target.file_name().unwrap_or_default().to_string_lossy(), std::process::id()))
+    target.with_file_name(format!(
+        ".{}.{tag}-{}-{nonce}",
+        target.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id()
+    ))
 }
 
 fn extract_and_replace(
@@ -321,7 +389,9 @@ fn extract_and_replace(
     target: &Path,
     window: &WebviewWindow,
 ) -> Result<PortableGitInstall, String> {
-    let _parent = target.parent().ok_or_else(|| "便携 Git 安装路径无效".to_string())?;
+    let _parent = target
+        .parent()
+        .ok_or_else(|| "便携 Git 安装路径无效".to_string())?;
     let staging = unique_sibling(target, "new");
     fs::create_dir(&staging).map_err(|error| format!("创建便携 Git 暂存目录失败：{error}"))?;
     let mut keep_staging = true;
@@ -336,11 +406,13 @@ fn extract_and_replace(
         let retired = unique_sibling(target, "old");
         let had_old = target.exists();
         if had_old {
-            fs::rename(target, &retired).map_err(|error| format!("移走旧便携 Git 失败：{error}"))?;
+            fs::rename(target, &retired)
+                .map_err(|error| format!("移走旧便携 Git 失败：{error}"))?;
         }
         if let Err(error) = fs::rename(&staging, target) {
             let rollback = if had_old {
-                fs::rename(&retired, target).map_err(|rollback| format!("；恢复旧版本失败：{rollback}"))
+                fs::rename(&retired, target)
+                    .map_err(|rollback| format!("；恢复旧版本失败：{rollback}"))
             } else {
                 Ok(())
             };
@@ -352,17 +424,21 @@ fn extract_and_replace(
         keep_staging = false;
         match git_version(&target.join("cmd").join("git.exe")) {
             Ok(version) => Ok(PortableGitInstall {
-                path: target.join("cmd").join("git.exe").to_string_lossy().to_string(),
+                path: target
+                    .join("cmd")
+                    .join("git.exe")
+                    .to_string_lossy()
+                    .to_string(),
                 version,
             }),
             Err(error) => {
                 // A broken replacement must not strand the user without Git.
                 let broken = unique_sibling(target, "broken");
-                fs::rename(target, &broken).map_err(|move_error| {
-                    format!("{error}；移走损坏版本失败：{move_error}")
-                })?;
+                fs::rename(target, &broken)
+                    .map_err(|move_error| format!("{error}；移走损坏版本失败：{move_error}"))?;
                 let rollback = if had_old {
-                    fs::rename(&retired, target).map_err(|restore| format!("；恢复旧版本失败：{restore}"))
+                    fs::rename(&retired, target)
+                        .map_err(|restore| format!("；恢复旧版本失败：{restore}"))
                 } else {
                     Ok(())
                 };
@@ -376,7 +452,10 @@ fn extract_and_replace(
         let _ = fs::remove_dir_all(&staging);
     }
     if let Some(parent) = target.parent() {
-        remove_private_retired(parent, &target.file_name().unwrap_or_default().to_string_lossy());
+        remove_private_retired(
+            parent,
+            &target.file_name().unwrap_or_default().to_string_lossy(),
+        );
     }
     result
 }
@@ -384,16 +463,23 @@ fn extract_and_replace(
 /// Only touch entries this module created next to the versioned target.
 /// Never follow links or recurse into arbitrary paths supplied by callers.
 fn remove_private_retired(parent: &Path, target_name: &str) {
-    let Ok(entries) = fs::read_dir(parent) else { return };
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
     let prefix = format!(".{target_name}.old-");
     let broken_prefix = format!(".{target_name}.broken-");
     let new_prefix = format!(".{target_name}.new-");
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !(name.starts_with(&prefix) || name.starts_with(&broken_prefix) || name.starts_with(&new_prefix)) {
+        if !(name.starts_with(&prefix)
+            || name.starts_with(&broken_prefix)
+            || name.starts_with(&new_prefix))
+        {
             continue;
         }
-        let Ok(metadata) = entry.metadata() else { continue };
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
         if metadata.file_type().is_symlink() {
             let _ = fs::remove_file(entry.path());
         } else if metadata.is_dir() {
@@ -406,32 +492,48 @@ fn remove_private_retired(parent: &Path, target_name: &str) {
 /// captured output. Windows console applications must not flash a window.
 fn git_version(git: &Path) -> Result<String, String> {
     let mut command = Command::new(git);
-    command.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let mut child = command.spawn().map_err(|error| format!("启动便携 Git 失败：{error}"))?;
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("启动便携 Git 失败：{error}"))?;
     let deadline = std::time::Instant::now() + GIT_TIMEOUT;
     let status = loop {
-        if let Some(status) = child.try_wait().map_err(|error| format!("等待便携 Git 失败：{error}"))? {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|error| format!("等待便携 Git 失败：{error}"))?
+        {
             break status;
         }
         if std::time::Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(format!("便携 Git --version 超过 {} 秒未返回", GIT_TIMEOUT.as_secs()));
+            return Err(format!(
+                "便携 Git --version 超过 {} 秒未返回",
+                GIT_TIMEOUT.as_secs()
+            ));
         }
         std::thread::sleep(Duration::from_millis(50));
     };
     let mut output = Vec::new();
     if let Some(stdout) = child.stdout.take() {
-        stdout.take(MAX_GIT_OUTPUT as u64 + 1).read_to_end(&mut output)
+        stdout
+            .take(MAX_GIT_OUTPUT as u64 + 1)
+            .read_to_end(&mut output)
             .map_err(|error| format!("读取便携 Git 版本失败：{error}"))?;
     }
     if let Some(stderr) = child.stderr.take() {
-        let _ = stderr.take(MAX_GIT_OUTPUT as u64 + 1).read_to_end(&mut Vec::new());
+        let _ = stderr
+            .take(MAX_GIT_OUTPUT as u64 + 1)
+            .read_to_end(&mut Vec::new());
     }
     if !status.success() {
         return Err("便携 Git --version 执行失败".to_string());
@@ -440,7 +542,11 @@ fn git_version(git: &Path) -> Result<String, String> {
         return Err("便携 Git 版本输出过长".to_string());
     }
     let text = String::from_utf8_lossy(&output);
-    let version = text.trim().strip_prefix("git version ").unwrap_or("").trim();
+    let version = text
+        .trim()
+        .strip_prefix("git version ")
+        .unwrap_or("")
+        .trim();
     if version.is_empty() {
         return Err("便携 Git 版本输出无效".to_string());
     }
@@ -462,7 +568,12 @@ mod tests {
         }
         let central_offset = output.len() as u32;
         output.extend_from_slice(&central);
-        end_record(&mut output, central.len() as u32, central_offset, entries.len() as u16);
+        end_record(
+            &mut output,
+            central.len() as u32,
+            central_offset,
+            entries.len() as u16,
+        );
         output
     }
 
@@ -493,7 +604,14 @@ mod tests {
         output.extend_from_slice(contents);
     }
 
-    fn central_header(output: &mut Vec<u8>, name: &str, contents: &[u8], crc: u32, offset: u32, mode: u32) {
+    fn central_header(
+        output: &mut Vec<u8>,
+        name: &str,
+        contents: &[u8],
+        crc: u32,
+        offset: u32,
+        mode: u32,
+    ) {
         output.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
         output.extend_from_slice(&0x0314_u16.to_le_bytes()); // Unix, ZIP 2.0
         output.extend_from_slice(&20_u16.to_le_bytes());
@@ -526,16 +644,28 @@ mod tests {
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let path = std::env::temp_dir().join(format!("omp-git-install-{tag}-{}-{nonce}", std::process::id()));
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "omp-git-install-{tag}-{}-{nonce}",
+            std::process::id()
+        ));
         fs::create_dir(&path).unwrap();
         path
     }
 
     #[test]
     fn safe_relative_path_accepts_normal_entries() {
-        assert_eq!(safe_relative_path("cmd/git.exe").unwrap(), PathBuf::from("cmd/git.exe"));
-        assert_eq!(safe_relative_path("mingw64/bin/git-core/git.exe").unwrap(), PathBuf::from("mingw64/bin/git-core/git.exe"));
+        assert_eq!(
+            safe_relative_path("cmd/git.exe").unwrap(),
+            PathBuf::from("cmd/git.exe")
+        );
+        assert_eq!(
+            safe_relative_path("mingw64/bin/git-core/git.exe").unwrap(),
+            PathBuf::from("mingw64/bin/git-core/git.exe")
+        );
     }
 
     #[test]
@@ -568,8 +698,20 @@ mod tests {
         let zip_path = root.join("archive.zip");
         let mut output = Vec::new();
         let mut central = Vec::new();
-        local_header(&mut output, "cmd/git.exe", b"/outside/git.exe", crc32(b"/outside/git.exe"));
-        central_header(&mut central, "cmd/git.exe", b"/outside/git.exe", crc32(b"/outside/git.exe"), 0, 0o120777);
+        local_header(
+            &mut output,
+            "cmd/git.exe",
+            b"/outside/git.exe",
+            crc32(b"/outside/git.exe"),
+        );
+        central_header(
+            &mut central,
+            "cmd/git.exe",
+            b"/outside/git.exe",
+            crc32(b"/outside/git.exe"),
+            0,
+            0o120777,
+        );
         let central_offset = output.len() as u32;
         output.extend_from_slice(&central);
         end_record(&mut output, central.len() as u32, central_offset, 1);
@@ -586,11 +728,21 @@ mod tests {
     fn extracts_normal_archive() {
         let root = temp_dir("extract-ok");
         let zip_path = root.join("archive.zip");
-        fs::write(&zip_path, archive(&[("cmd/git.exe", b"git-binary"), ("mingw64/share/file", b"data")])).unwrap();
+        fs::write(
+            &zip_path,
+            archive(&[
+                ("cmd/git.exe", b"git-binary"),
+                ("mingw64/share/file", b"data"),
+            ]),
+        )
+        .unwrap();
         let destination = root.join("staging");
         fs::create_dir(&destination).unwrap();
         extract_archive(&zip_path, &destination).unwrap();
-        assert_eq!(fs::read(destination.join("cmd/git.exe")).unwrap(), b"git-binary");
+        assert_eq!(
+            fs::read(destination.join("cmd/git.exe")).unwrap(),
+            b"git-binary"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -620,7 +772,7 @@ mod tests {
         let mut hasher = Sha256::new();
         hasher.update(b"known bytes");
         let actual = hasher.finalize();
-        let expected = format!("{:x}", actual);
+        let expected: String = actual.iter().map(|byte| format!("{byte:02x}")).collect();
         verify_digest(&actual, &expected).unwrap();
         verify_digest(&actual, expected.to_ascii_uppercase().as_str()).unwrap();
     }

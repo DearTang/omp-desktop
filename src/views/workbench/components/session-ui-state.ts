@@ -79,6 +79,9 @@ export interface SessionUiState {
   focusedFileLine: number
   /** 文件预览要定位的结束行（1 基）；0 或小于起始行时按单行处理 */
   focusedFileEndLine: number
+  /** 胶囊/tips 指定的会话变更文件与请求代数；每次点击都触发一次定位。 */
+  changePreselect: { root: string; path: string; request: number } | null
+  changeRequest: number
   /**
    * 项目文件预览里有未保存的 md 草稿。
    *
@@ -147,6 +150,8 @@ function defaults(): SessionUiState {
     focusedFileRoot: '',
     focusedFileLine: 0,
     focusedFileEndLine: 0,
+    changePreselect: null,
+    changeRequest: 0,
     fileDraftDirty: false,
     selectedSubagentId: '',
     forceExpanded: null,

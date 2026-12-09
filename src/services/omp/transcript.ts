@@ -234,6 +234,43 @@ export function parseBrowserDetails(value: unknown): BrowserDetailsView | undefi
   return { ...(url ? { url } : {}), ...(screenshots?.length ? { screenshots } : {}) }
 }
 
+/**
+ * 从一次工具结果里取浏览器信息（URL / 截图）。
+ *
+ * omp 19.x 把 browser 放进 eval 的 prelude：工具名是 `eval`，URL 只出现在
+ * `details.cells[].statusEvents` 里 `op === 'browser'` 的描述行
+ * （`browser.open` 拼的 `open <tab> <url>`），`screenshots` 留在单元格内部，
+ * 不再进工具结果的 details。旧版本（独立 browser 工具）直接给
+ * `details.url / details.screenshots`。
+ *
+ * status 里的 URL 已被 omp 主动省略 query 与 fragment，够预览定位，不还原。
+ */
+export function parseBrowserDetailsFromTool(
+  toolName: string,
+  details: unknown,
+): BrowserDetailsView | undefined {
+  const name = toolName.toLowerCase()
+  // 只认浏览器来源：其他工具的 details 里也可能有 url（例如 read 的 URL 阅读），
+  // 放宽会把这些结果误画成「预览」入口。
+  if (name !== 'browser' && name !== 'eval') return undefined
+  const direct = parseBrowserDetails(details)
+  if (direct) return direct
+  if (name !== 'eval' || !isRecord(details)) return undefined
+  const cells = Array.isArray(details.cells) ? details.cells : []
+  let url: string | undefined
+  for (const cell of cells) {
+    if (!isRecord(cell) || !Array.isArray(cell.statusEvents)) continue
+    for (const event of cell.statusEvents) {
+      if (!isRecord(event) || event.op !== 'browser') continue
+      const match = /(?:^|\s)open\s+.*?(https?:\/\/\S+)\s*$/.exec(
+        typeof event.detail === 'string' ? event.detail : '',
+      )
+      if (match) url = match[1]
+    }
+  }
+  return url ? { url } : undefined
+}
+
 export interface ToolCallView {
   id: string
   name: string
@@ -2523,11 +2560,12 @@ function applyToolEventGroup(state: TranscriptState, frame: RawFrame, type: stri
   // 图片部分单独收（read/inspect_image 读图、bash 提取终端图形、generate_image 生成图）
   const images = toolResultImages(result)
         if (images.length) tool.images = images
-        if (tool.name.toLowerCase() === 'browser') {
-          const browser = parseBrowserDetails(isRecord(result) ? result.details : undefined)
-          if (browser) tool.browserDetails = browser
-          else delete tool.browserDetails
-        }
+        const browser = parseBrowserDetailsFromTool(
+          tool.name,
+          isRecord(result) ? result.details : undefined,
+        )
+        if (browser) tool.browserDetails = browser
+        else delete tool.browserDetails
         tool.status = toolTerminalStatus(
           bool(frame, 'success'),
           bool(frame, 'isError'),
@@ -2539,11 +2577,6 @@ function applyToolEventGroup(state: TranscriptState, frame: RawFrame, type: stri
         const truncation = parseToolTruncation(isRecord(result) ? result.details : undefined)
         if (truncation) tool.truncation = truncation
         else delete tool.truncation
-        if (tool.name.toLowerCase() === 'browser') {
-          const browser = parseBrowserDetails(isRecord(result) ? result.details : undefined)
-          if (browser) tool.browserDetails = browser
-          else delete tool.browserDetails
-        }
         // 结束时刻（客户端时钟）：轮计时证据之一（被打断的轮里它常晚于最后一条消息的 completedAt）
         tool.endedAt = Date.now()
         tool.lastActivityAt = tool.endedAt
@@ -3623,6 +3656,8 @@ export interface BtwRecordView {
   createdAt: number
   updatedAt: number
   error?: string
+  /** 侧问回答里解析出的可注入指令（`btw.inject` 开启时由 omp 提取） */
+  inject?: string
   /** 追问轮次（record 自身是首轮，这里不含首轮） */
   followUps: Array<{ question: string; answer: string; status: BtwStatus }>
 }
@@ -3655,6 +3690,7 @@ export function parseBtwRecord(raw: unknown): BtwRecordView | null {
     createdAt: num(raw, 'createdAt') ?? 0,
     updatedAt: num(raw, 'updatedAt') ?? 0,
     error: str(raw, 'error') || undefined,
+    inject: str(raw, 'inject') || undefined,
     followUps,
   }
 }

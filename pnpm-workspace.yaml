@@ -2,3 +2,9 @@ allowBuilds:
   # 当前 Vite/Vitest 在 Windows 无原生 watcher 也可运行；禁用其安装脚本，避免未审计构建。
   '@parcel/watcher': false
   vue-demi: true
+
+# 传递依赖的安全修复（dev-only 链路 @vue/test-utils > js-beautify）：
+# 上游 js-beautify 仍只声明 glob ^13 / minimatch 旧版，由 pnpm 强制到已修复版本。
+overrides:
+  glob@>=9.0.0 <14.0.6: ^14.0.6
+  minimatch@>=7.4.0 <11.0.8: ^11.0.8

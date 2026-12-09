@@ -95,11 +95,7 @@ fn inject_file_name(tab_id: &str) -> String {
 /// （与 `approval_overlay::write` 同一把锁、同一临界区：启动路径的
 /// 「写文件 → spawn → 注册表 insert」整段都要在锁内，理由见该函数文档）。
 /// 本函数不自己取锁——内部再取同一把 `std::sync::Mutex` 就是自死锁。
-pub(crate) fn write(
-    app: &tauri::AppHandle,
-    tab_id: &str,
-    text: &str,
-) -> Result<PathBuf, String> {
+pub(crate) fn write(app: &tauri::AppHandle, tab_id: &str, text: &str) -> Result<PathBuf, String> {
     let path = inject_path(app, tab_id)?;
     atomic_write(&path, text.as_bytes())?;
     Ok(path)
@@ -135,7 +131,10 @@ mod tests {
     /// 保留设备名各打一枪，规则漂移会直接体现在文件名上。
     #[test]
     fn inject_file_name_sanitizes_tab_id() {
-        assert_eq!(inject_file_name("wb-1793268915438-r9dbiq"), "wb-1793268915438-r9dbiq.txt");
+        assert_eq!(
+            inject_file_name("wb-1793268915438-r9dbiq"),
+            "wb-1793268915438-r9dbiq.txt"
+        );
         // 路径穿越字符全换成 `_`（`.`, `/`, `\` 都在内）
         assert_eq!(inject_file_name("../../etc/passwd"), "______etc_passwd.txt");
         // Windows 保留设备名加 `_` 前缀（否则写入失败在无关的错误上）

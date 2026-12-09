@@ -13,13 +13,22 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_yaml::{Mapping, Value};
 
-use crate::omp_bin::spawn_omp;
 use crate::lock_util::lock;
+use crate::omp_bin::spawn_omp;
 
 const MODELS_TIMEOUT: Duration = Duration::from_secs(40);
 
 /// 桌面端管理的供应商键（其余键原样保留）
-const MANAGED_PROVIDER_KEYS: [&str; 8] = ["alias", "baseUrl", "apiKey", "api", "authHeader", "auth", "headers", "models"];
+const MANAGED_PROVIDER_KEYS: [&str; 8] = [
+    "alias",
+    "baseUrl",
+    "apiKey",
+    "api",
+    "authHeader",
+    "auth",
+    "headers",
+    "models",
+];
 
 /// 桌面端管理的模型键
 const MANAGED_MODEL_KEYS: [&str; 10] = [
@@ -199,7 +208,8 @@ pub(crate) fn read_root() -> Result<Value, String> {
     let Some(path) = existing_models_path() else {
         return Ok(Value::Mapping(Mapping::new()));
     };
-    let text = fs::read_to_string(&path).map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
+    let text =
+        fs::read_to_string(&path).map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
     if text.trim().is_empty() {
         return Ok(Value::Mapping(Mapping::new()));
     }
@@ -262,11 +272,19 @@ fn parse_model(item: &Value) -> Option<CustomModelEntry> {
     let input = map
         .get(key("input"))
         .and_then(|value| value.as_sequence())
-        .map(|seq| seq.iter().filter_map(|item| item.as_str().map(str::to_string)).collect())
+        .map(|seq| {
+            seq.iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
         .unwrap_or_default();
     // alias 缺省 = id：老配置无 alias 字段时（serde default 给空串）兜底，保证下游永远拿到非空别名
     let alias_raw = as_str(map.get(key("alias")));
-    let alias = if alias_raw.trim().is_empty() { id.clone() } else { alias_raw };
+    let alias = if alias_raw.trim().is_empty() {
+        id.clone()
+    } else {
+        alias_raw
+    };
     Some(CustomModelEntry {
         id,
         alias,
@@ -275,32 +293,49 @@ fn parse_model(item: &Value) -> Option<CustomModelEntry> {
         max_tokens: as_u64(map.get(key("maxTokens"))),
         reasoning: as_bool(map.get(key("reasoning"))),
         // models.yml 是 yaml 树、结构体给前端的是 JSON：跨格式转一次，非法形状当没有
-        thinking: map.get(key("thinking")).and_then(|value| serde_json::to_value(value).ok()),
+        thinking: map
+            .get(key("thinking"))
+            .and_then(|value| serde_json::to_value(value).ok()),
         input,
         supports_tools: as_bool(map.get(key("supportsTools"))),
         api: {
             let raw = as_str(map.get(key("api")));
             let trimmed = raw.trim();
-            if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
         },
     })
 }
 
 pub(crate) fn parse_providers(root: &Value) -> Vec<CustomProviderEntry> {
     let mut out = Vec::new();
-    let Some(providers) = root.get(key("providers")).and_then(|value| value.as_mapping()) else {
+    let Some(providers) = root
+        .get(key("providers"))
+        .and_then(|value| value.as_mapping())
+    else {
         return out;
     };
     for (entry_key, entry_value) in providers {
-        let Some(id) = entry_key.as_str() else { continue };
-        let Some(map) = entry_value.as_mapping() else { continue };
+        let Some(id) = entry_key.as_str() else {
+            continue;
+        };
+        let Some(map) = entry_value.as_mapping() else {
+            continue;
+        };
         let models = map
             .get(key("models"))
             .and_then(|value| value.as_sequence())
             .map(|seq| seq.iter().filter_map(parse_model).collect())
             .unwrap_or_default();
         let alias_raw = as_str(map.get(key("alias")));
-        let alias = if alias_raw.trim().is_empty() { id.to_string() } else { alias_raw };
+        let alias = if alias_raw.trim().is_empty() {
+            id.to_string()
+        } else {
+            alias_raw
+        };
         out.push(CustomProviderEntry {
             id: id.to_string(),
             alias,
@@ -321,7 +356,10 @@ pub(crate) fn parse_providers(root: &Value) -> Vec<CustomProviderEntry> {
                     headers
                         .iter()
                         .filter_map(|(entry_key, entry_value)| {
-                            Some((entry_key.as_str()?.to_string(), entry_value.as_str()?.to_string()))
+                            Some((
+                                entry_key.as_str()?.to_string(),
+                                entry_value.as_str()?.to_string(),
+                            ))
                         })
                         .collect()
                 })
@@ -346,13 +384,19 @@ pub fn provider_credential(provider_id: &str) -> Option<(String, String)> {
         return None;
     }
     let root = read_root().ok()?;
-    let provider = parse_providers(&root).into_iter().find(|item| item.id == id)?;
+    let provider = parse_providers(&root)
+        .into_iter()
+        .find(|item| item.id == id)?;
     Some((provider.base_url, provider.api_key))
 }
 
 /* ---------- 写入 ---------- */
 
-fn model_to_mapping(provider_id: &str, model: &CustomModelEntry, existing: Option<&Mapping>) -> Mapping {
+fn model_to_mapping(
+    provider_id: &str,
+    model: &CustomModelEntry,
+    existing: Option<&Mapping>,
+) -> Mapping {
     let mut map = match existing {
         Some(map) => map
             .iter()
@@ -369,12 +413,22 @@ fn model_to_mapping(provider_id: &str, model: &CustomModelEntry, existing: Optio
     map.insert(key("id"), Value::String(model.id.clone()));
     // alias 落盘：缺省 = id，保证文件里永远有别名
     let alias = model.alias.trim();
-    map.insert(key("alias"), Value::String(if alias.is_empty() { model.id.clone() } else { alias.to_string() }));
+    map.insert(
+        key("alias"),
+        Value::String(if alias.is_empty() {
+            model.id.clone()
+        } else {
+            alias.to_string()
+        }),
+    );
     if !model.name.trim().is_empty() {
         map.insert(key("name"), Value::String(model.name.trim().to_string()));
     }
     if model.context_window > 0 {
-        map.insert(key("contextWindow"), Value::Number(model.context_window.into()));
+        map.insert(
+            key("contextWindow"),
+            Value::Number(model.context_window.into()),
+        );
     }
     if model.max_tokens > 0 {
         map.insert(key("maxTokens"), Value::Number(model.max_tokens.into()));
@@ -391,14 +445,25 @@ fn model_to_mapping(provider_id: &str, model: &CustomModelEntry, existing: Optio
     if !model.input.is_empty() {
         map.insert(
             key("input"),
-            Value::Sequence(model.input.iter().map(|item| Value::String(item.clone())).collect()),
+            Value::Sequence(
+                model
+                    .input
+                    .iter()
+                    .map(|item| Value::String(item.clone()))
+                    .collect(),
+            ),
         );
     }
     if model.supports_tools {
         map.insert(key("supportsTools"), Value::Bool(true));
     }
     // 模型级协议：非对话类型（生图 / 语音 / 向量）全靠它，空值不写
-    if let Some(api) = model.api.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+    if let Some(api) = model
+        .api
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
         map.insert(key("api"), Value::String(api.to_string()));
     }
     ensure_dsml_think_guard(&model.id, &mut map);
@@ -496,7 +561,9 @@ fn heal_minimax_effort_map(root: &mut Value) -> usize {
             continue;
         };
         for model in models.iter_mut() {
-            let Some(map) = model.as_mapping_mut() else { continue };
+            let Some(map) = model.as_mapping_mut() else {
+                continue;
+            };
             let id = as_str(map.get(key("id")));
             if id.is_empty() {
                 continue;
@@ -548,7 +615,14 @@ fn provider_to_mapping(provider: &CustomProviderEntry, existing: Option<&Mapping
     }
     // alias 落盘：缺省 = id
     let alias = provider.alias.trim();
-    map.insert(key("alias"), Value::String(if alias.is_empty() { provider.id.clone() } else { alias.to_string() }));
+    map.insert(
+        key("alias"),
+        Value::String(if alias.is_empty() {
+            provider.id.clone()
+        } else {
+            alias.to_string()
+        }),
+    );
     let api_key = provider.api_key.trim();
     if !api_key.is_empty() {
         map.insert(key("apiKey"), Value::String(api_key.to_string()));
@@ -654,7 +728,11 @@ fn save_models_provider_impl(provider: CustomProviderEntry) -> Result<(), String
         }
         let root_map = root.as_mapping_mut().ok_or("models.yml 根节点必须是映射")?;
         let providers_key = key("providers");
-        if !root_map.get(&providers_key).map(Value::is_mapping).unwrap_or(false) {
+        if !root_map
+            .get(&providers_key)
+            .map(Value::is_mapping)
+            .unwrap_or(false)
+        {
             root_map.insert(providers_key.clone(), Value::Mapping(Mapping::new()));
         }
         let providers = root_map
@@ -684,7 +762,10 @@ fn delete_models_provider_impl(id: String) -> Result<(), String> {
     let id = trimmed.to_string();
     with_models_write(move || {
         let mut root = read_root()?;
-        if let Some(providers) = root.get_mut(key("providers")).and_then(Value::as_mapping_mut) {
+        if let Some(providers) = root
+            .get_mut(key("providers"))
+            .and_then(Value::as_mapping_mut)
+        {
             providers.remove(key(&id));
         }
         write_root(&root)
@@ -711,11 +792,28 @@ fn list_omp_models_impl(cwd: Option<String>) -> Result<Vec<OmpCatalogModel>, Str
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()        .map_err(|e| format!("启动 omp 失败：{e}{}", crate::omp_env::spawn_enoent_hint(&e)))?;
+        .spawn()
+        .map_err(|e| {
+            format!(
+                "启动 omp 失败：{e}{}",
+                crate::omp_env::spawn_enoent_hint(&e)
+            )
+        })?;
     let output = wait_with_timeout(child)?;
     if !output.status.success() {
         let err = crate::omp_bin::decode_child_output(&output.stderr);
-        return Err(format!("omp models 执行失败：{}", err.trim()));
+        let detail = err.trim();
+        if !detail.is_empty() {
+            return Err(format!("omp models 执行失败：{detail}"));
+        }
+        // stderr 为空说明进程被信号/控制事件终止（Windows 常见 0x40010004），
+        // 只有退出码能定性——空文案会让这条失败无法排查
+        let status = output
+            .status
+            .code()
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| format!("{:?}", output.status));
+        return Err(format!("omp models 执行失败（退出码 {status}，无 stderr）"));
     }
     let text = crate::omp_bin::decode_child_output(&output.stdout);
     let json: serde_json::Value =
@@ -731,7 +829,11 @@ fn list_omp_models_impl(cwd: Option<String>) -> Result<Vec<OmpCatalogModel>, Str
         .iter()
         .filter_map(|item| {
             let id = item.get("id").and_then(|value| value.as_str())?.to_string();
-            let provider = item.get("provider").and_then(|value| value.as_str()).unwrap_or_default().to_string();
+            let provider = item
+                .get("provider")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_string();
             let selector = item
                 .get("selector")
                 .and_then(|value| value.as_str())
@@ -740,7 +842,11 @@ fn list_omp_models_impl(cwd: Option<String>) -> Result<Vec<OmpCatalogModel>, Str
             let input = item
                 .get("input")
                 .and_then(|value| value.as_array())
-                .map(|seq| seq.iter().filter_map(|entry| entry.as_str().map(str::to_string)).collect())
+                .map(|seq| {
+                    seq.iter()
+                        .filter_map(|entry| entry.as_str().map(str::to_string))
+                        .collect()
+                })
                 .unwrap_or_default();
             Some(OmpCatalogModel {
                 provider,
@@ -754,10 +860,23 @@ fn list_omp_models_impl(cwd: Option<String>) -> Result<Vec<OmpCatalogModel>, Str
                     .to_string(),
                 id,
                 selector,
-                name: item.get("name").and_then(|value| value.as_str()).unwrap_or_default().to_string(),
-                context_window: item.get("contextWindow").and_then(|value| value.as_u64()).unwrap_or(0),
-                max_tokens: item.get("maxTokens").and_then(|value| value.as_u64()).unwrap_or(0),
-                reasoning: item.get("reasoning").and_then(|value| value.as_bool()).unwrap_or(false),
+                name: item
+                    .get("name")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                context_window: item
+                    .get("contextWindow")
+                    .and_then(|value| value.as_u64())
+                    .unwrap_or(0),
+                max_tokens: item
+                    .get("maxTokens")
+                    .and_then(|value| value.as_u64())
+                    .unwrap_or(0),
+                reasoning: item
+                    .get("reasoning")
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false),
                 input,
                 // 思考等级：CLI 输出可能是数组也可能是对象，原样带走
                 thinking: item
@@ -810,9 +929,17 @@ fn wait_with_timeout(mut child: std::process::Child) -> Result<std::process::Out
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let stdout = stdout_handle.and_then(|handle| handle.join().ok()).unwrap_or_default();
-                let stderr = stderr_handle.and_then(|handle| handle.join().ok()).unwrap_or_default();
-                return Ok(std::process::Output { status, stdout, stderr });
+                let stdout = stdout_handle
+                    .and_then(|handle| handle.join().ok())
+                    .unwrap_or_default();
+                let stderr = stderr_handle
+                    .and_then(|handle| handle.join().ok())
+                    .unwrap_or_default();
+                return Ok(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
             }
             Ok(None) => {}
             Err(err) => return Err(format!("等待 omp 结束失败：{err}")),
@@ -852,7 +979,11 @@ pub async fn test_provider_connection(
         .build()
         .map_err(|e| format!("构建 HTTP 客户端失败：{e}"))?;
     let mut request = client.get(format!("{base}/models"));
-    if let Some(key) = api_key.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+    if let Some(key) = api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
         request = request.bearer_auth(key);
         if base.to_lowercase().contains("anthropic") {
             request = request
@@ -954,7 +1085,9 @@ pub async fn probe_model_health(selector: String) -> Result<ProbeModelHealthResu
         .into_iter()
         .find(|item| item.id == provider_id)
     else {
-        return Ok(unsupported("供应商不在 models.yml（可能是内置 OAuth 供应商）"));
+        return Ok(unsupported(
+            "供应商不在 models.yml（可能是内置 OAuth 供应商）",
+        ));
     };
     if provider.auth.as_deref() == Some("oauth") {
         return Ok(unsupported("OAuth 供应商无法用 API Key 探测"));
@@ -990,22 +1123,26 @@ pub async fn probe_model_health(selector: String) -> Result<ProbeModelHealthResu
                 .send()
                 .await
         }
-        "openai-completions" => client
-            .post(join_api_path(&provider.base_url, "/chat/completions"))
-            .bearer_auth(api_key)
-            .json(&serde_json::json!({
-                "model": model_id,
-                "max_tokens": 1,
-                "stream": false,
-                "messages": [{ "role": "user", "content": "ping" }]
-            }))
-            .send()
-            .await,
-        _ => client
-            .get(join_api_path(&provider.base_url, "/models"))
-            .bearer_auth(api_key)
-            .send()
-            .await,
+        "openai-completions" => {
+            client
+                .post(join_api_path(&provider.base_url, "/chat/completions"))
+                .bearer_auth(api_key)
+                .json(&serde_json::json!({
+                    "model": model_id,
+                    "max_tokens": 1,
+                    "stream": false,
+                    "messages": [{ "role": "user", "content": "ping" }]
+                }))
+                .send()
+                .await
+        }
+        _ => {
+            client
+                .get(join_api_path(&provider.base_url, "/models"))
+                .bearer_auth(api_key)
+                .send()
+                .await
+        }
     };
     let latency_ms = started.elapsed().as_millis() as u64;
     Ok(match response {
@@ -1050,8 +1187,18 @@ fn collect_model_ids(payload: &Value) -> Vec<String> {
         let id = entry
             .as_str()
             .map(str::to_string)
-            .or_else(|| entry.get(key("id")).and_then(|value| value.as_str()).map(str::to_string))
-            .or_else(|| entry.get(key("name")).and_then(|value| value.as_str()).map(str::to_string));
+            .or_else(|| {
+                entry
+                    .get(key("id"))
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                entry
+                    .get(key("name"))
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string)
+            });
         if let Some(id) = id {
             let trimmed = id.trim();
             if !trimmed.is_empty() {
@@ -1093,8 +1240,13 @@ pub async fn list_provider_models(
         .map_err(|e| format!("构建 HTTP 客户端失败：{e}"))?;
 
     let mut request = client.get(format!("{base}/models"));
-    let anthropic = api.as_deref() == Some("anthropic-messages") || base.to_lowercase().contains("anthropic");
-    if let Some(key) = api_key.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+    let anthropic =
+        api.as_deref() == Some("anthropic-messages") || base.to_lowercase().contains("anthropic");
+    if let Some(key) = api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
         request = request.bearer_auth(key);
         if anthropic {
             request = request
@@ -1113,7 +1265,10 @@ pub async fn list_provider_models(
             image_models: Vec::new(),
         });
     }
-    let payload: Value = response.json().await.map_err(|e| format!("解析响应失败：{e}"))?;
+    let payload: Value = response
+        .json()
+        .await
+        .map_err(|e| format!("解析响应失败：{e}"))?;
     let mut models = collect_model_ids(&payload);
 
     // 生图模型不在 `/models` 里：OpenRouter 的 71 个生图模型只有 10 个同时出现在
@@ -1138,10 +1293,19 @@ pub async fn list_provider_models(
     let message = if image_models.is_empty() {
         format!("{} 个模型", models.len())
     } else {
-        format!("{} 个模型（含 {} 个生图）", models.len(), image_models.len())
+        format!(
+            "{} 个模型（含 {} 个生图）",
+            models.len(),
+            image_models.len()
+        )
     };
     log::info!("拉取供应商模型 base={base} → {message}");
-    Ok(ProviderModelsResult { ok: true, message, models, image_models })
+    Ok(ProviderModelsResult {
+        ok: true,
+        message,
+        models,
+        image_models,
+    })
 }
 
 /// OpenRouter 生图模型清单：`GET {base}/images/models`（只在该供应商上尝试）。
@@ -1160,7 +1324,10 @@ async fn fetch_openrouter_image_models(
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status().as_u16()));
     }
-    let payload: Value = response.json().await.map_err(|e| format!("解析响应失败：{e}"))?;
+    let payload: Value = response
+        .json()
+        .await
+        .map_err(|e| format!("解析响应失败：{e}"))?;
     Ok(collect_model_ids(&payload))
 }
 
@@ -1280,7 +1447,14 @@ fn strip_jsonc_comments(text: &str) -> String {
 
 /// 强语义 URL 键（命中即认定为 baseUrl）；弱语义 "url" 单列，只作回退
 const STRONG_URL_MARKS: [&str; 4] = ["baseurl", "base_url", "apibase", "endpoint"];
-const KEY_MARKS: [&str; 6] = ["apikey", "api_key", "authtoken", "auth_token", "token", "key"];
+const KEY_MARKS: [&str; 6] = [
+    "apikey",
+    "api_key",
+    "authtoken",
+    "auth_token",
+    "token",
+    "key",
+];
 
 fn looks_like_url(text: &str) -> bool {
     text.starts_with("http://") || text.starts_with("https://")
@@ -1328,7 +1502,8 @@ fn extract_env_pair(map: &serde_json::Map<String, serde_json::Value>) -> (String
         let upper = key.to_uppercase();
         if base_url.is_empty() && upper.contains("BASE_URL") && looks_like_url(text) {
             base_url = text.to_string();
-        } else if api_key.is_empty() && (upper.contains("AUTH_TOKEN") || upper.contains("API_KEY")) {
+        } else if api_key.is_empty() && (upper.contains("AUTH_TOKEN") || upper.contains("API_KEY"))
+        {
             api_key = text.to_string();
         }
     }
@@ -1366,7 +1541,12 @@ fn collect_json_models(value: &serde_json::Value, out: &mut Vec<String>) {
 
 /// 递归启发式提取：对象里带 url/key 字段（或 models 节点）即视为一个供应商候选；
 /// 子对象键名作为下一层 owner（provider 嵌套映射能按供应商标识分组）。
-fn extract_json_providers(value: &serde_json::Value, owner: &str, out: &mut Vec<ImportedProvider>, depth: usize) {
+fn extract_json_providers(
+    value: &serde_json::Value,
+    owner: &str,
+    out: &mut Vec<ImportedProvider>,
+    depth: usize,
+) {
     if depth > 8 {
         return;
     }
@@ -1374,15 +1554,27 @@ fn extract_json_providers(value: &serde_json::Value, owner: &str, out: &mut Vec<
         serde_json::Value::Object(map) => {
             let (direct_url, direct_key) = extract_pair(map);
             let (env_url, env_key) = extract_env_pair(map);
-            let base_url = if direct_url.is_empty() { env_url } else { direct_url };
-            let api_key = if direct_key.is_empty() { env_key } else { direct_key };
+            let base_url = if direct_url.is_empty() {
+                env_url
+            } else {
+                direct_url
+            };
+            let api_key = if direct_key.is_empty() {
+                env_key
+            } else {
+                direct_key
+            };
             let mut models: Vec<String> = Vec::new();
             if let Some(models_node) = map.get("models") {
                 collect_json_models(models_node, &mut models);
             }
             if !base_url.is_empty() || !api_key.is_empty() || !models.is_empty() {
                 out.push(ImportedProvider {
-                    id: if owner.is_empty() { "imported".to_string() } else { owner.to_string() },
+                    id: if owner.is_empty() {
+                        "imported".to_string()
+                    } else {
+                        owner.to_string()
+                    },
                     base_url,
                     api_key,
                     models,
@@ -1391,7 +1583,8 @@ fn extract_json_providers(value: &serde_json::Value, owner: &str, out: &mut Vec<
             for (key, child) in map {
                 let child_owner = match key.as_str() {
                     // 透明容器：不改变归属名
-                    "env" | "options" | "config" | "settings" | "provider" | "providers" | "npm" => owner.to_string(),
+                    "env" | "options" | "config" | "settings" | "provider" | "providers"
+                    | "npm" => owner.to_string(),
                     _ => {
                         if owner.is_empty() || owner == "imported" {
                             key.clone()
@@ -1418,9 +1611,17 @@ fn extract_json_providers(value: &serde_json::Value, owner: &str, out: &mut Vec<
 }
 
 fn dedup_imported(mut providers: Vec<ImportedProvider>) -> Vec<ImportedProvider> {
-    providers.retain(|provider| !provider.base_url.is_empty() || !provider.api_key.is_empty() || !provider.models.is_empty());
+    providers.retain(|provider| {
+        !provider.base_url.is_empty() || !provider.api_key.is_empty() || !provider.models.is_empty()
+    });
     let mut seen = std::collections::HashSet::new();
-    providers.retain(|provider| seen.insert((provider.id.clone(), provider.base_url.clone(), provider.api_key.clone())));
+    providers.retain(|provider| {
+        seen.insert((
+            provider.id.clone(),
+            provider.base_url.clone(),
+            provider.api_key.clone(),
+        ))
+    });
     // id 冲突加序号：先固定 base 再逐个试候选（不能用 while used.insert 递增，
     // 那样每轮插入的都是新 key、永远成功，会无限循环）
     let mut used = std::collections::HashSet::new();
@@ -1452,7 +1653,11 @@ pub async fn import_provider_config(
     source: String,
     path: Option<String>,
 ) -> Result<Vec<ImportedProvider>, String> {
-    let candidates: Vec<PathBuf> = match path.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+    let candidates: Vec<PathBuf> = match path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
         Some(picked) => vec![PathBuf::from(picked)],
         None => default_tool_config_paths(&source),
     };
@@ -1461,9 +1666,13 @@ pub async fn import_provider_config(
         .find(|candidate| candidate.is_file())
         .ok_or("未找到该工具的配置文件，请改用「选择文件」导入")?;
     let text = fs::read_to_string(file).map_err(|e| format!("读取配置文件失败：{e}"))?;
-    let looks_yaml = matches!(file.extension().and_then(|ext| ext.to_str()), Some("yml") | Some("yaml"));
+    let looks_yaml = matches!(
+        file.extension().and_then(|ext| ext.to_str()),
+        Some("yml") | Some("yaml")
+    );
     let json_root: serde_json::Value = if looks_yaml {
-        let yaml: Value = serde_yaml::from_str(&text).map_err(|e| format!("解析 YAML 失败：{e}"))?;
+        let yaml: Value =
+            serde_yaml::from_str(&text).map_err(|e| format!("解析 YAML 失败：{e}"))?;
         serde_json::to_value(&yaml).map_err(|e| format!("转换 YAML 失败：{e}"))?
     } else {
         let cleaned = strip_jsonc_comments(&text);
@@ -1475,7 +1684,11 @@ pub async fn import_provider_config(
     if providers.is_empty() {
         return Err("配置文件里没找到可识别的供应商信息（baseUrl / API Key / 模型清单）".into());
     }
-    log::info!("从 {source} 导入供应商配置（{}）：{} 个候选", file.display(), providers.len());
+    log::info!(
+        "从 {source} 导入供应商配置（{}）：{} 个候选",
+        file.display(),
+        providers.len()
+    );
     Ok(providers)
 }
 
@@ -1498,7 +1711,9 @@ fn export_models_config_impl(path: String) -> Result<(), String> {
     validate_config_file_path(&path, "导出目标")?;
     let source = models_path().ok_or("无法定位用户主目录")?;
     if source.exists() {
-        std::fs::copy(&source, &path).map(|_| ()).map_err(|e| format!("导出失败：{e}"))?;
+        std::fs::copy(&source, &path)
+            .map(|_| ())
+            .map_err(|e| format!("导出失败：{e}"))?;
     } else {
         std::fs::write(&path, "providers: {}\n").map_err(|e| format!("导出失败：{e}"))?;
     }
@@ -1540,7 +1755,9 @@ fn import_models_config_impl(path: String) -> Result<ImportSummary, String> {
             continue;
         };
         for model in models.iter_mut() {
-            let Some(map) = model.as_mapping_mut() else { continue };
+            let Some(map) = model.as_mapping_mut() else {
+                continue;
+            };
             let id = as_str(map.get(key("id")));
             if !id.is_empty() {
                 ensure_minimax_effort_guard(&provider_id, &id, map);
@@ -1555,7 +1772,11 @@ fn import_models_config_impl(path: String) -> Result<ImportSummary, String> {
         }
         let root_map = root.as_mapping_mut().ok_or("根节点必须是映射")?;
         let providers_key = key("providers");
-        if !root_map.get(&providers_key).map(Value::is_mapping).unwrap_or(false) {
+        if !root_map
+            .get(&providers_key)
+            .map(Value::is_mapping)
+            .unwrap_or(false)
+        {
             root_map.insert(providers_key.clone(), Value::Mapping(Mapping::new()));
         }
         let providers = root_map
@@ -1577,7 +1798,10 @@ fn import_models_config_impl(path: String) -> Result<ImportSummary, String> {
         Ok(count)
     })?;
     log::info!("模型配置导入完成：{count} 个供应商（{path}）");
-    Ok(ImportSummary { imported: count, file: path })
+    Ok(ImportSummary {
+        imported: count,
+        file: path,
+    })
 }
 
 #[tauri::command]
@@ -1634,7 +1858,10 @@ providers:
         );
 
         let rendered = provider_to_mapping(provider, None);
-        let headers = rendered.get(key("headers")).and_then(Value::as_mapping).unwrap();
+        let headers = rendered
+            .get(key("headers"))
+            .and_then(Value::as_mapping)
+            .unwrap();
         assert_eq!(
             headers.get(key("http-referer")).and_then(Value::as_str),
             Some("https://zcode.z.ai")
@@ -1695,15 +1922,31 @@ providers:
         );
 
         // 无 key 且未显式声明：回落到 none（omp 需要它才不拒该供应商）
-        let anon = CustomProviderEntry { api_key: String::new(), auth: None, ..provider };
+        let anon = CustomProviderEntry {
+            api_key: String::new(),
+            auth: None,
+            ..provider
+        };
         let rendered = provider_to_mapping(&anon, None);
-        assert_eq!(rendered.get(key("auth")).and_then(Value::as_str), Some("none"));
+        assert_eq!(
+            rendered.get(key("auth")).and_then(Value::as_str),
+            Some("none")
+        );
 
         // 有 key 且未显式声明：不写 auth，交给 omp 按协议默认推导
-        let derived = CustomProviderEntry { auth: None, ..anon.clone() };
-        let derived = CustomProviderEntry { api_key: "k".into(), ..derived };
+        let derived = CustomProviderEntry {
+            auth: None,
+            ..anon.clone()
+        };
+        let derived = CustomProviderEntry {
+            api_key: "k".into(),
+            ..derived
+        };
         let rendered = provider_to_mapping(&derived, None);
-        assert!(rendered.get(key("auth")).is_none(), "不该凭空写一个 auth 出来");
+        assert!(
+            rendered.get(key("auth")).is_none(),
+            "不该凭空写一个 auth 出来"
+        );
     }
 
     /// deepseek 系模型写入时自动带上 think 防护 compat（删了重加也不丢）；
@@ -1725,20 +1968,27 @@ providers:
             .and_then(Value::as_mapping)
             .expect("deepseek 模型应自动获得 compat");
         assert_eq!(
-            compat.get(key("streamMarkupHealingPattern")).and_then(Value::as_str),
+            compat
+                .get(key("streamMarkupHealingPattern"))
+                .and_then(Value::as_str),
             Some("thinking")
         );
 
         // 旧条目手写了 dsml：保留用户选择
         let mut old_compat = Mapping::new();
-        old_compat.insert(key("streamMarkupHealingPattern"), Value::String("dsml".into()));
+        old_compat.insert(
+            key("streamMarkupHealingPattern"),
+            Value::String("dsml".into()),
+        );
         let mut existing = Mapping::new();
         existing.insert(key("id"), Value::String("deepseek-v4.1-flash".into()));
         existing.insert(key("compat"), Value::Mapping(old_compat));
         let map = model_to_mapping("wu-gateway", &model, Some(&existing));
         let compat = map.get(key("compat")).and_then(Value::as_mapping).unwrap();
         assert_eq!(
-            compat.get(key("streamMarkupHealingPattern")).and_then(Value::as_str),
+            compat
+                .get(key("streamMarkupHealingPattern"))
+                .and_then(Value::as_str),
             Some("dsml"),
             "显式指定的 pattern 不能被覆盖"
         );
@@ -1751,9 +2001,14 @@ providers:
         existing.insert(key("compat"), Value::Mapping(old_compat));
         let map = model_to_mapping("wu-gateway", &model, Some(&existing));
         let compat = map.get(key("compat")).and_then(Value::as_mapping).unwrap();
-        assert_eq!(compat.get(key("extraBody")).and_then(Value::as_str), Some("x"));
         assert_eq!(
-            compat.get(key("streamMarkupHealingPattern")).and_then(Value::as_str),
+            compat.get(key("extraBody")).and_then(Value::as_str),
+            Some("x")
+        );
+        assert_eq!(
+            compat
+                .get(key("streamMarkupHealingPattern"))
+                .and_then(Value::as_str),
             Some("thinking")
         );
 
@@ -1764,7 +2019,10 @@ providers:
             ..Default::default()
         };
         let map = model_to_mapping("wu-gateway", &other, None);
-        assert!(map.get(key("compat")).is_none(), "非 deepseek 模型不应被注入 compat");
+        assert!(
+            map.get(key("compat")).is_none(),
+            "非 deepseek 模型不应被注入 compat"
+        );
 
         // id 大小写不敏感（DeepSeek-V4 之类写法）
         let cased = CustomModelEntry {
@@ -1826,7 +2084,10 @@ providers:
             .and_then(|compat| compat.get(key("reasoningEffortMap")))
             .and_then(Value::as_mapping)
             .expect("M3.1 命中 m3 家族片段，同样补映射（恒等，无副作用）");
-        assert_eq!(effort.get(key("high")).and_then(Value::as_str), Some("high"));
+        assert_eq!(
+            effort.get(key("high")).and_then(Value::as_str),
+            Some("high")
+        );
 
         // 非 minimax 模型不受影响
         let glm = CustomModelEntry {
@@ -1885,7 +2146,10 @@ providers:
         let changed = heal_minimax_effort_map(&mut root);
         assert_eq!(changed, 2, "只补 minimax 官方供应商下的两条");
 
-        let providers = root.get(key("providers")).and_then(Value::as_mapping).unwrap();
+        let providers = root
+            .get(key("providers"))
+            .and_then(Value::as_mapping)
+            .unwrap();
         let minimax_models = providers
             .get(key("minimax"))
             .and_then(|node| node.get(key("models")))
@@ -1898,7 +2162,10 @@ providers:
                 .and_then(|compat| compat.get(key("reasoningEffortMap")))
                 .and_then(Value::as_mapping)
                 .expect("历史条目应被补上映射");
-            assert_eq!(effort.get(key("high")).and_then(Value::as_str), Some("high"));
+            assert_eq!(
+                effort.get(key("high")).and_then(Value::as_str),
+                Some("high")
+            );
         }
 
         let gateway_models = providers
@@ -1943,7 +2210,9 @@ wu-gateway:
                 continue;
             };
             for model in models.iter_mut() {
-                let Some(map) = model.as_mapping_mut() else { continue };
+                let Some(map) = model.as_mapping_mut() else {
+                    continue;
+                };
                 let id = as_str(map.get(key("id")));
                 if !id.is_empty() {
                     ensure_minimax_effort_guard(&provider_id, &id, map);
@@ -1951,8 +2220,14 @@ wu-gateway:
             }
         }
 
-        let minimax = imported.get(key("minimax")).and_then(Value::as_mapping).unwrap();
-        let model = minimax.get(key("models")).and_then(Value::as_sequence).unwrap()[0]
+        let minimax = imported
+            .get(key("minimax"))
+            .and_then(Value::as_mapping)
+            .unwrap();
+        let model = minimax
+            .get(key("models"))
+            .and_then(Value::as_sequence)
+            .unwrap()[0]
             .as_mapping()
             .unwrap();
         let effort = model
@@ -1961,13 +2236,25 @@ wu-gateway:
             .and_then(|compat| compat.get(key("reasoningEffortMap")))
             .and_then(Value::as_mapping)
             .expect("导入的 minimax M3 应被补上映射");
-        assert_eq!(effort.get(key("high")).and_then(Value::as_str), Some("high"));
+        assert_eq!(
+            effort.get(key("high")).and_then(Value::as_str),
+            Some("high")
+        );
 
-        let gateway = imported.get(key("wu-gateway")).and_then(Value::as_mapping).unwrap();
-        let gateway_model = gateway.get(key("models")).and_then(Value::as_sequence).unwrap()[0]
+        let gateway = imported
+            .get(key("wu-gateway"))
+            .and_then(Value::as_mapping)
+            .unwrap();
+        let gateway_model = gateway
+            .get(key("models"))
+            .and_then(Value::as_sequence)
+            .unwrap()[0]
             .as_mapping()
             .unwrap();
-        assert!(gateway_model.get(key("compat")).is_none(), "网关下的同名模型不动");
+        assert!(
+            gateway_model.get(key("compat")).is_none(),
+            "网关下的同名模型不动"
+        );
     }
 
     /// 开关关掉后的回写：原有 headers 键要被移除，thinking 要从模型上消失
@@ -2045,18 +2332,30 @@ providers:
 
         // 原样回写：api 必须在 MANAGED_MODEL_KEYS 里，否则会被当作未知键重复插入
         let rendered = provider_to_mapping(&provider, Some(&existing));
-        let model = rendered.get(key("models")).and_then(Value::as_sequence).unwrap()[0]
+        let model = rendered
+            .get(key("models"))
+            .and_then(Value::as_sequence)
+            .unwrap()[0]
             .as_mapping()
             .unwrap();
-        assert_eq!(model.get(key("api")).and_then(Value::as_str), Some("openrouter-images"));
+        assert_eq!(
+            model.get(key("api")).and_then(Value::as_str),
+            Some("openrouter-images")
+        );
 
         // 改成对话模型（清空 api）后，文件里的 api 必须消失，否则 omp 仍按生图协议走
         provider.models[0].api = None;
         let rendered = provider_to_mapping(&provider, Some(&existing));
-        let model = rendered.get(key("models")).and_then(Value::as_sequence).unwrap()[0]
+        let model = rendered
+            .get(key("models"))
+            .and_then(Value::as_sequence)
+            .unwrap()[0]
             .as_mapping()
             .unwrap();
-        assert!(model.get(key("api")).is_none(), "清空后残留 api 会让模型仍是生图类型");
+        assert!(
+            model.get(key("api")).is_none(),
+            "清空后残留 api 会让模型仍是生图类型"
+        );
     }
 }
 

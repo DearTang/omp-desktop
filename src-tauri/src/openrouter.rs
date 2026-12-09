@@ -120,7 +120,10 @@ fn parse_catalog(payload: &Value, saved_at: i64) -> Result<Catalog, String> {
             if name.is_empty() {
                 return None;
             }
-            let context_length = item.get("context_length").and_then(Value::as_u64).unwrap_or(0);
+            let context_length = item
+                .get("context_length")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
             if context_length == 0 {
                 return None;
             }
@@ -236,7 +239,8 @@ pub fn fuzzy_output(catalog: &[CatalogEntry], model_id: &str) -> Option<u64> {
 
 /// 模糊匹配输入模态是否含图片
 pub fn fuzzy_images(catalog: &[CatalogEntry], model_id: &str) -> Option<bool> {
-    find_entry(catalog, model_id).map(|entry| entry.input_modalities.iter().any(|item| item == "image"))
+    find_entry(catalog, model_id)
+        .map(|entry| entry.input_modalities.iter().any(|item| item == "image"))
 }
 
 /// 模糊匹配推理能力
@@ -255,14 +259,13 @@ pub fn fuzzy_output_modalities(catalog: &[CatalogEntry], model_id: &str) -> Opti
 
 /// 拉取目录（未过期则直接返回缓存）：成功全量替换，失败沿用上一次目录。
 /// 返回当前生效的目录（可能来自缓存，也可能是 None = 从未成功拉过）。
-pub async fn fetch_catalog(
-    app: &tauri::AppHandle,
-    force: bool,
-) -> Result<Option<Catalog>, String> {
+pub async fn fetch_catalog(app: &tauri::AppHandle, force: bool) -> Result<Option<Catalog>, String> {
     let cached = read_catalog(app);
     if !force {
         if let Some(catalog) = &cached {
-            if now_ms().saturating_sub(catalog.saved_at) < CATALOG_TTL_MS && !catalog.models.is_empty() {
+            if now_ms().saturating_sub(catalog.saved_at) < CATALOG_TTL_MS
+                && !catalog.models.is_empty()
+            {
                 return Ok(Some(catalog.clone()));
             }
         }
@@ -275,12 +278,16 @@ pub async fn fetch_catalog(
     let response = client.get(CATALOG_URL).send().await;
     let catalog = match response {
         Ok(resp) if resp.status().is_success() => {
-            let payload: Value = resp.json().await.map_err(|e| format!("解析响应失败：{e}"))?;
+            let payload: Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("解析响应失败：{e}"))?;
             let parsed = parse_catalog(&payload, now_ms())?;
             log::info!("OpenRouter 模型目录已更新：{} 条", parsed.models.len());
             let app2 = app.clone();
             let to_write = parsed.clone();
-            let _ = tauri::async_runtime::spawn_blocking(move || write_catalog(&app2, &to_write)).await;
+            let _ =
+                tauri::async_runtime::spawn_blocking(move || write_catalog(&app2, &to_write)).await;
             parsed
         }
         Ok(resp) => {
@@ -343,7 +350,12 @@ pub async fn openrouter_catalog_status(
             count: catalog.models.len(),
             saved_at: catalog.saved_at,
         },
-        None => CatalogSnapshot { fetched: false, saved_at: 0, count: 0, stale: true },
+        None => CatalogSnapshot {
+            fetched: false,
+            saved_at: 0,
+            count: 0,
+            stale: true,
+        },
     })
 }
 
@@ -378,7 +390,11 @@ pub async fn lookup_model_metadata(
 ) -> Result<ModelMetadataResult, String> {
     let catalog = fetch_catalog(&app, false).await?;
     let Some(catalog) = catalog else {
-        return Ok(ModelMetadataResult { fetched: false, saved_at: 0, models: Vec::new() });
+        return Ok(ModelMetadataResult {
+            fetched: false,
+            saved_at: 0,
+            models: Vec::new(),
+        });
     };
     let entries = catalog.models.as_slice();
     let models = ids
@@ -395,7 +411,11 @@ pub async fn lookup_model_metadata(
             (id, metadata)
         })
         .collect();
-    Ok(ModelMetadataResult { fetched: true, saved_at: catalog.saved_at, models })
+    Ok(ModelMetadataResult {
+        fetched: true,
+        saved_at: catalog.saved_at,
+        models,
+    })
 }
 
 #[cfg(test)]
@@ -420,13 +440,21 @@ mod tests {
         let catalog = vec![
             entry("glm-4.6", 200_000, 131_072, "2026-07-01T00:00:00Z"),
             entry("qwen3.8-27b", 262_144, 8_192, "2026-08-14T17:00:00Z"),
-            entry("qwen3.8-27b-20260801", 131_072, 4_096, "2026-08-01T00:00:00Z"),
+            entry(
+                "qwen3.8-27b-20260801",
+                131_072,
+                4_096,
+                "2026-08-01T00:00:00Z",
+            ),
         ];
         // 大小写不敏感 + 前缀段忽略（"Qwen/Qwen3.8-27B" → qwen3.8-27b）
         assert_eq!(fuzzy_context(&catalog, "Qwen/Qwen3.8-27B"), Some(262_144));
         assert_eq!(fuzzy_output(&catalog, "Qwen/Qwen3.8-27B"), Some(8_192));
         // id 含目录名（带后缀）→ 取最长的那个目录名（越具体越准）
-        assert_eq!(fuzzy_context(&catalog, "qwen3.8-27b-instruct"), Some(262_144));
+        assert_eq!(
+            fuzzy_context(&catalog, "qwen3.8-27b-instruct"),
+            Some(262_144)
+        );
         // 目录名含 id → 取最短的那个（最接近）
         assert_eq!(fuzzy_context(&catalog, "glm-4.6"), Some(200_000));
         // 未收录
@@ -443,21 +471,33 @@ mod tests {
             entry("glm-5.3-flash", 1_048_576, 131_072, "2026-08-01T00:00:00Z"),
         ];
         // 精确同名必须命中自己，而不是 flashx
-        assert_eq!(find_entry(&catalog, "glm-5.3-flash").map(|e| e.name.as_str()), Some("glm-5.3-flash"));
-        assert_eq!(find_entry(&catalog, "glm-5.3-flashx").map(|e| e.name.as_str()), Some("glm-5.3-flashx"));
+        assert_eq!(
+            find_entry(&catalog, "glm-5.3-flash").map(|e| e.name.as_str()),
+            Some("glm-5.3-flash")
+        );
+        assert_eq!(
+            find_entry(&catalog, "glm-5.3-flashx").map(|e| e.name.as_str()),
+            Some("glm-5.3-flashx")
+        );
 
         let codex = vec![
             entry("gpt-5.2-codex", 400_000, 128_000, "2026-09-01T00:00:00Z"),
             entry("gpt-5.2", 400_000, 128_000, "2026-08-01T00:00:00Z"),
         ];
-        assert_eq!(find_entry(&codex, "gpt-5.2").map(|e| e.name.as_str()), Some("gpt-5.2"));
+        assert_eq!(
+            find_entry(&codex, "gpt-5.2").map(|e| e.name.as_str()),
+            Some("gpt-5.2")
+        );
 
         // 没有精确同名时，取 id 里出现的**最长**目录名（最具体）
         let variants = vec![
             entry("gpt-5.2", 100, 10, "2026-09-01T00:00:00Z"),
             entry("gpt-5.2-codex", 200, 20, "2026-08-01T00:00:00Z"),
         ];
-        assert_eq!(fuzzy_context(&variants, "openai/gpt-5.2-codex-high"), Some(200));
+        assert_eq!(
+            fuzzy_context(&variants, "openai/gpt-5.2-codex-high"),
+            Some(200)
+        );
     }
 
     #[test]
@@ -521,7 +561,10 @@ mod tests {
         assert_eq!(catalog.models[0].name, "deepseek-v4.1-flash");
         // 别名被丢掉后，`deepseek-flash` 这类模糊 id 不再命中虚高条目
         assert_eq!(fuzzy_output(&catalog.models, "deepseek-flash"), None);
-        assert_eq!(fuzzy_output(&catalog.models, "deepseek-v4.1-flash"), Some(131_072));
+        assert_eq!(
+            fuzzy_output(&catalog.models, "deepseek-v4.1-flash"),
+            Some(131_072)
+        );
     }
 
     #[test]
@@ -534,7 +577,12 @@ mod tests {
 
     #[test]
     fn fuzzy_images_reports_modality() {
-        let mut catalog = vec![entry("vision-model", 200_000, 8_192, "2026-08-01T00:00:00Z")];
+        let mut catalog = vec![entry(
+            "vision-model",
+            200_000,
+            8_192,
+            "2026-08-01T00:00:00Z",
+        )];
         catalog[0].input_modalities = vec!["text".into(), "image".into()];
         assert_eq!(fuzzy_images(&catalog, "vision-model"), Some(true));
         assert_eq!(fuzzy_images(&catalog, "text-only"), None);
@@ -551,8 +599,14 @@ mod tests {
         catalog[0].output_modalities = vec!["text".into()];
         catalog[1].input_modalities = vec!["text".into()];
         catalog[1].output_modalities = vec!["image".into()];
-        assert_eq!(fuzzy_output_modalities(&catalog, "vision-model"), Some(vec!["text".to_string()]));
-        assert_eq!(fuzzy_output_modalities(&catalog, "image-model"), Some(vec!["image".to_string()]));
+        assert_eq!(
+            fuzzy_output_modalities(&catalog, "vision-model"),
+            Some(vec!["text".to_string()])
+        );
+        assert_eq!(
+            fuzzy_output_modalities(&catalog, "image-model"),
+            Some(vec!["image".to_string()])
+        );
         // 旧缓存没有该字段 → None（调用方回落「不自动判定」）
         assert_eq!(fuzzy_output_modalities(&catalog, "no-such-model"), None);
     }

@@ -296,10 +296,17 @@ pub fn mark_launch() {
     }
     let path = dir.join("launch.log");
     // 纯排查用途，不做长期保留：超过 64KB 直接重写
-    if std::fs::metadata(&path).map(|meta| meta.len() > 64 * 1024).unwrap_or(false) {
+    if std::fs::metadata(&path)
+        .map(|meta| meta.len() > 64 * 1024)
+        .unwrap_or(false)
+    {
         let _ = std::fs::remove_file(&path);
     }
-    let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else {
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    else {
         return;
     };
     let epoch_ms = std::time::SystemTime::now()
@@ -328,6 +335,9 @@ mod tests {
     #[test]
     fn autostart_command_quotes_path_with_spaces() {
         let command = autostart_command(Path::new(r"E:\Program Files\OMP Desktop\ompdesktop.exe"));
-        assert_eq!(command, "\"E:\\Program Files\\OMP Desktop\\ompdesktop.exe\" --autostart");
+        assert_eq!(
+            command,
+            "\"E:\\Program Files\\OMP Desktop\\ompdesktop.exe\" --autostart"
+        );
     }
 }

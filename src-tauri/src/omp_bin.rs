@@ -500,16 +500,15 @@ pub fn decode_child_output(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        apply_path_override, decode_child_output, effective_path, path_override_lock,
-        set_path_override,
-    };
     #[cfg(target_os = "windows")]
     use super::{
         apply_omp_path, extend_path_override, is_managed_omp_dir, omp_entry_candidates,
         omp_exe_in_dir, omp_install_dirs, omp_session_command_line, resolve_omp_direct_launch,
     };
-
+    use super::{
+        apply_path_override, decode_child_output, effective_path, path_override_lock,
+        set_path_override,
+    };
 
     /// 建一个「bun 全局安装」布局：shim 在 <root>/.bun/bin，包在
     /// <root>/.bun/install/global/node_modules 下（shim 与包不在同一目录树）。
@@ -544,7 +543,10 @@ mod tests {
         let candidates = omp_entry_candidates(&bin);
         assert_eq!(candidates.len(), 2);
         assert!(!candidates[0].is_file(), "shim 同目录下没有 node_modules");
-        assert!(candidates[1].is_file(), "入口在 install/global/node_modules 下");
+        assert!(
+            candidates[1].is_file(),
+            "入口在 install/global/node_modules 下"
+        );
         assert!(candidates[1].to_string_lossy().contains("install"));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -605,9 +607,15 @@ mod tests {
 
     #[test]
     fn decodes_utf8_output_untouched() {
-        assert_eq!(decode_child_output("omp 18.1.20\n".as_bytes()), "omp 18.1.20\n");
+        assert_eq!(
+            decode_child_output("omp 18.1.20\n".as_bytes()),
+            "omp 18.1.20\n"
+        );
         // 合法 UTF-8 中文（omp 自身输出）不走 GBK 分支
-        assert_eq!(decode_child_output("错误：模型不存在".as_bytes()), "错误：模型不存在");
+        assert_eq!(
+            decode_child_output("错误：模型不存在".as_bytes()),
+            "错误：模型不存在"
+        );
     }
 
     // Windows-only：被测行为（GBK 回落 / \\?\ 前缀剥离）按平台编译
@@ -699,7 +707,9 @@ mod tests {
         let root = std::env::temp_dir().join("omp_bin_test_managed_first");
         let _ = std::fs::remove_dir_all(&root);
         let managed = make_tern_dir(&root).to_string_lossy().to_string();
-        let other = make_omp_dir(&root, "bun-global").to_string_lossy().to_string();
+        let other = make_omp_dir(&root, "bun-global")
+            .to_string_lossy()
+            .to_string();
         let before = effective_path();
         set_path_override(Some(format!("{managed};{other}")));
 
@@ -709,7 +719,10 @@ mod tests {
         // bun 全局 bin 追加到尾部，那是另一条独立链路，与这里的排序无关。
         let at = |target: &str| dirs.iter().position(|d| d == target);
         let (managed_at, other_at) = (at(&managed), at(&other));
-        assert!(other_at.is_some() && managed_at.is_some(), "两个目录都应被收录");
+        assert!(
+            other_at.is_some() && managed_at.is_some(),
+            "两个目录都应被收录"
+        );
         assert!(
             other_at < managed_at,
             "非托管安装应排在托管安装之前：managed={managed_at:?} other={other_at:?}"
@@ -750,8 +763,12 @@ mod tests {
         let _guard = path_override_lock();
         let root = std::env::temp_dir().join("omp_bin_test_none_managed");
         let _ = std::fs::remove_dir_all(&root);
-        let first = make_omp_dir(&root, "npm-global").to_string_lossy().to_string();
-        let second = make_omp_dir(&root, "bun-global").to_string_lossy().to_string();
+        let first = make_omp_dir(&root, "npm-global")
+            .to_string_lossy()
+            .to_string();
+        let second = make_omp_dir(&root, "bun-global")
+            .to_string_lossy()
+            .to_string();
         let before = effective_path();
         set_path_override(Some(format!("{first};{second}")));
 
@@ -759,7 +776,10 @@ mod tests {
 
         // 同样只断言相对顺序：本机真实的 bun 全局 bin 可能被追加到尾部
         let at = |target: &str| dirs.iter().position(|d| d == target);
-        assert!(at(&first) < at(&second), "原 PATH 顺序应保持：{first} 在 {second} 前");
+        assert!(
+            at(&first) < at(&second),
+            "原 PATH 顺序应保持：{first} 在 {second} 前"
+        );
 
         set_path_override(before.map(|p| p.to_string_lossy().to_string()));
         let _ = std::fs::remove_dir_all(&root);
@@ -770,7 +790,9 @@ mod tests {
     fn 托管目录判定只认_tern_布局() {
         // 保守匹配：认不出的按非托管处理。误判会让桌面端跳过一份本来可用的安装，
         // 比漏判（维持现状）糟，所以这里把边界钉住。
-        assert!(is_managed_omp_dir("C:\\Users\\x\\AppData\\Local\\Tern\\omp\\bin"));
+        assert!(is_managed_omp_dir(
+            "C:\\Users\\x\\AppData\\Local\\Tern\\omp\\bin"
+        ));
         assert!(is_managed_omp_dir("c:/users/x/appdata/local/tern/omp/bin"));
         assert!(!is_managed_omp_dir("C:\\Users\\x\\.bun\\bin"));
         assert!(!is_managed_omp_dir("G:\\npmRepo"));
@@ -788,11 +810,20 @@ mod tests {
         let second = "Z:\\omp-extend-b\\bin";
         set_path_override(None);
         extend_path_override(first);
-        let after_first = effective_path().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-        assert!(after_first.split(';').any(|part| part == first), "第一个目录应被并入");
+        let after_first = effective_path()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        assert!(
+            after_first.split(';').any(|part| part == first),
+            "第一个目录应被并入"
+        );
         // 进程 PATH 的既有条目不能被覆盖值冲掉（var -> var_os 的回归点）
         let inherited = std::env::var_os("PATH")
-            .map(|p| std::env::split_paths(&p).next().map(|d| d.to_string_lossy().to_string()))
+            .map(|p| {
+                std::env::split_paths(&p)
+                    .next()
+                    .map(|d| d.to_string_lossy().to_string())
+            })
             .flatten()
             .unwrap_or_default();
         if !inherited.is_empty() {
@@ -803,12 +834,22 @@ mod tests {
         }
 
         extend_path_override(second);
-        let after_second = effective_path().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-        assert!(after_second.split(';').any(|part| part == first), "先前并入的目录应保留");
-        assert!(after_second.split(';').any(|part| part == second), "新目录应并入");
+        let after_second = effective_path()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        assert!(
+            after_second.split(';').any(|part| part == first),
+            "先前并入的目录应保留"
+        );
+        assert!(
+            after_second.split(';').any(|part| part == second),
+            "新目录应并入"
+        );
         // 重复并入同一目录不应产生第二条
         extend_path_override(first);
-        let deduped = effective_path().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+        let deduped = effective_path()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
         assert_eq!(deduped.split(';').filter(|part| *part == first).count(), 1);
 
         set_path_override(before.map(|p| p.to_string_lossy().to_string()));

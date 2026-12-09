@@ -91,11 +91,7 @@ pub fn read_captured_credential_installed(provider_id: &str, key: &str) -> Optio
     read_credential_from(path, provider_id, key)
 }
 
-fn read_credential_from(
-    path: &std::path::Path,
-    provider_id: &str,
-    key: &str,
-) -> Option<String> {
+fn read_credential_from(path: &std::path::Path, provider_id: &str, key: &str) -> Option<String> {
     let saved = load_saved_from(path)?;
     let item = saved.get(provider_id)?;
     if let Some(value) = item
@@ -133,7 +129,10 @@ mod tests {
     #[test]
     fn credential_key_handles_two_and_multi_segment_sources() {
         // 两段：JWT 那把，必须能取出
-        assert_eq!(credential_key("localStorage:zcodejwttoken").as_deref(), Some("zcodejwttoken"));
+        assert_eq!(
+            credential_key("localStorage:zcodejwttoken").as_deref(),
+            Some("zcodejwttoken")
+        );
         // 四段：键名自身含冒号，必须完整保留（下游按全名取用）
         assert_eq!(
             credential_key("localStorage:oauth:bigmodel:access_token").as_deref(),
@@ -143,9 +142,15 @@ mod tests {
             credential_key("cookie:oauth:zai:access_token").as_deref(),
             Some("oauth:zai:access_token")
         );
-        assert_eq!(credential_key("cookie:bigmodel_token").as_deref(), Some("bigmodel_token"));
+        assert_eq!(
+            credential_key("cookie:bigmodel_token").as_deref(),
+            Some("bigmodel_token")
+        );
         // HttpOnly Cookie 罐通道：字段名同样要能被下游按原名取到
-        assert_eq!(credential_key("cookiejar:_token").as_deref(), Some("_token"));
+        assert_eq!(
+            credential_key("cookiejar:_token").as_deref(),
+            Some("_token")
+        );
         assert_eq!(
             credential_key("cookiejar:oauth:zai:access_token").as_deref(),
             Some("oauth:zai:access_token")

@@ -154,7 +154,10 @@ fn timestamp_ms_to_rfc3339(value: i64) -> String {
 ///
 /// 凭据含非法头字符时在这里直接报错：静默丢掉鉴权头会把「凭据损坏」
 /// 伪装成「登录态过期」（1004），把用户引向完全错误的排查方向。
-pub fn gateway_headers(creds: &MinimaxCredentials, json_body: bool) -> Result<reqwest::header::HeaderMap, String> {
+pub fn gateway_headers(
+    creds: &MinimaxCredentials,
+    json_body: bool,
+) -> Result<reqwest::header::HeaderMap, String> {
     let mut headers = reqwest::header::HeaderMap::new();
     // access_token 缺失时**不发** Authorization（而不是塞空串）：空头会被
     // 服务端当成一次无凭据的请求，错误码从「登录态失效」退化成更含糊的一档。
@@ -241,7 +244,11 @@ fn read_cards(body: &Value, now_ms: i64) -> (Vec<ResetCard>, i64) {
     let mut active: Vec<ResetCard> = cards
         .iter()
         .filter_map(|item| {
-            let card_id = item.get("card_id").and_then(Value::as_str)?.trim().to_string();
+            let card_id = item
+                .get("card_id")
+                .and_then(Value::as_str)?
+                .trim()
+                .to_string();
             if card_id.is_empty() {
                 return None;
             }
@@ -444,7 +451,10 @@ mod tests {
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].card_id, "15682");
         assert_eq!(cards[0].source_type, "mcode_signin", "来源标签要原样透传");
-        assert_eq!(cards[0].out_biz_no, "2108720480931324444:2", "幂等键不是 card_id");
+        assert_eq!(
+            cards[0].out_biz_no, "2108720480931324444:2",
+            "幂等键不是 card_id"
+        );
     }
 
     #[test]
@@ -495,7 +505,10 @@ mod tests {
     #[test]
     fn outcome_applied_counts_replay_as_success() {
         assert!(outcome_applied("SUCCESS"));
-        assert!(outcome_applied("REPLAYED"), "幂等重放代表效果已发生，算成功");
+        assert!(
+            outcome_applied("REPLAYED"),
+            "幂等重放代表效果已发生，算成功"
+        );
         assert!(!outcome_applied("EXPIRED"));
         assert!(!outcome_applied("NOT_FOUND"));
         assert!(!outcome_applied("LOCK_BUSY"));
@@ -535,7 +548,10 @@ mod tests {
             session_cookie: "session-value".into(),
         };
         let headers = gateway_headers(&creds, false).expect("仅 Cookie 也应可用");
-        assert_eq!(headers.get(reqwest::header::COOKIE).unwrap(), "_token=session-value");
+        assert_eq!(
+            headers.get(reqwest::header::COOKIE).unwrap(),
+            "_token=session-value"
+        );
         assert!(
             !headers.contains_key(reqwest::header::AUTHORIZATION),
             "空 access_token 不该产生空 Authorization 头"
@@ -546,7 +562,10 @@ mod tests {
             session_cookie: "abc".into(),
         };
         assert_eq!(
-            gateway_headers(&padded, false).unwrap().get(reqwest::header::AUTHORIZATION).unwrap(),
+            gateway_headers(&padded, false)
+                .unwrap()
+                .get(reqwest::header::AUTHORIZATION)
+                .unwrap(),
             "tok",
             "带空白的 token 应先 trim 再校验"
         );

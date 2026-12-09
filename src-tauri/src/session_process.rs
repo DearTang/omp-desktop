@@ -34,10 +34,10 @@ use windows_sys::Win32::System::JobObjects::{
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
-#[cfg(windows)]
-use crate::omp_bin::{omp_session_command_line, resolve_omp_direct_launch, OmpLaunch};
 #[cfg(not(windows))]
 use crate::omp_bin::spawn_omp;
+#[cfg(windows)]
+use crate::omp_bin::{omp_session_command_line, resolve_omp_direct_launch, OmpLaunch};
 use crate::remote_host::{remote_shell_script, shell_quote, ssh_command, RemoteHost};
 
 #[derive(Debug, Clone, Copy)]
@@ -116,15 +116,9 @@ impl SessionJob {
     }
 
     /// 接受 portable-pty 等只暴露裸句柄的子进程。
-    pub(crate) fn attach_handle(
-        &self,
-        handle: std::os::windows::io::RawHandle,
-    ) -> io::Result<()> {
+    pub(crate) fn attach_handle(&self, handle: std::os::windows::io::RawHandle) -> io::Result<()> {
         let ok = unsafe {
-            AssignProcessToJobObject(
-                self.handle.as_raw_handle() as HANDLE,
-                handle as HANDLE,
-            )
+            AssignProcessToJobObject(self.handle.as_raw_handle() as HANDLE, handle as HANDLE)
         };
         if ok == 0 {
             return Err(io::Error::last_os_error());
@@ -291,7 +285,11 @@ pub fn spawn_remote_omp_session(
     spawn_session_command(command, "远程 omp")
 }
 
-fn remote_session_script(command_line: &[String], workspace: &str, lease_dir: Option<&str>) -> String {
+fn remote_session_script(
+    command_line: &[String],
+    workspace: &str,
+    lease_dir: Option<&str>,
+) -> String {
     let quoted_args = command_line
         .iter()
         .map(|arg| shell_quote(arg))
@@ -328,12 +326,18 @@ fn remote_session_script(command_line: &[String], workspace: &str, lease_dir: Op
             dir = shell_quote(dir),
             release_commands = format!("{}\n{}", crate::remote_host::lease_guard_script(), crate::remote_host::release_session_commands()),
             tree = crate::remote_host::terminate_process_tree_script(),
-        )
+        );
     }
-    format!("{}\ncd \"$_omp_path\" || exit 4\n{quoted_args}", crate::remote_host::remote_path_setup(workspace))
+    format!(
+        "{}\ncd \"$_omp_path\" || exit 4\n{quoted_args}",
+        crate::remote_host::remote_path_setup(workspace)
+    )
 }
 
-pub(crate) fn spawn_session_command(mut command: std::process::Command, label: &str) -> Result<SessionSpawn, String> {
+pub(crate) fn spawn_session_command(
+    mut command: std::process::Command,
+    label: &str,
+) -> Result<SessionSpawn, String> {
     // Windows 统一加 CREATE_NO_WINDOW：GUI 进程拉起控制台子进程会弹黑窗。
     #[cfg(windows)]
     command.creation_flags(CREATE_NO_WINDOW);
@@ -388,7 +392,9 @@ pub(crate) fn spawn_session_command(mut command: std::process::Command, label: &
 }
 
 /// 探活子进程使用与真实会话相同的 Job 生命周期，返回仍持有的 Job。
-pub(crate) fn spawn_probe_command(mut command: std::process::Command) -> Result<(Child, SessionJob), String> {
+pub(crate) fn spawn_probe_command(
+    mut command: std::process::Command,
+) -> Result<(Child, SessionJob), String> {
     #[cfg(windows)]
     command.creation_flags(CREATE_NO_WINDOW);
     let mut child = command
@@ -608,8 +614,12 @@ mod remote_shell_tests {
 
     #[test]
     fn remote_managed_shell_terminates_child_and_releases_lease_on_term() {
-        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let home = std::env::temp_dir().join(format!("omp-remote-shell-{}-{nonce}", std::process::id()));
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let home =
+            std::env::temp_dir().join(format!("omp-remote-shell-{}-{nonce}", std::process::id()));
         let workspace = home.join("workspace");
         fs::create_dir_all(&workspace).unwrap();
         let lock = home.join("lease.lock");
@@ -618,7 +628,14 @@ mod remote_shell_tests {
         fs::write(lock.join("owner.json"), r#"{"deviceId":"audit"}"#).unwrap();
         let marker = home.join("child.pid");
         let fake_omp = home.join("omp");
-        fs::write(&fake_omp, format!("#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nsleep 30\n", marker.display())).unwrap();
+        fs::write(
+            &fake_omp,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nsleep 30\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&fake_omp, fs::Permissions::from_mode(0o755)).unwrap();
         let old_path = std::env::var_os("PATH").unwrap_or_default();
@@ -630,24 +647,41 @@ mod remote_shell_tests {
             lock.to_str(),
         );
         let mut shell = Command::new("sh")
-            .arg("-c").arg(&script)
-            .env("HOME", &home).env("PATH", std::env::join_paths(paths).unwrap())
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-            .spawn().unwrap();
+            .arg("-c")
+            .arg(&script)
+            .env("HOME", &home)
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !marker.exists() {
             assert!(std::time::Instant::now() < deadline, "子进程未启动");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let child_pid: i32 = fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
-        Command::new("sh").arg("-c").arg(format!("kill -TERM {}", shell.id())).status().unwrap();
+        Command::new("sh")
+            .arg("-c")
+            .arg(format!("kill -TERM {}", shell.id()))
+            .status()
+            .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while lock.exists() {
-            assert!(std::time::Instant::now() < deadline, "托管 shell 未释放租约");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "托管 shell 未释放租约"
+            );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let _ = shell.wait();
-        let alive = Command::new("sh").arg("-c").arg(format!("kill -0 {child_pid} 2>/dev/null")).status().unwrap().success();
+        let alive = Command::new("sh")
+            .arg("-c")
+            .arg(format!("kill -0 {child_pid} 2>/dev/null"))
+            .status()
+            .unwrap()
+            .success();
         assert!(!alive, "远端 omp 子进程仍存活");
         let _ = fs::remove_dir_all(home);
     }
@@ -706,10 +740,7 @@ mod tests {
         let long = "y".repeat(40000);
         let args = vec!["--mode", "rpc-ui", "--append-system-prompt", long.as_str()];
         let error = build_direct_command(&launch, &args, None).expect_err("超长命令行应被预检拦下");
-        assert!(
-            error.contains("32767"),
-            "错误应点名直启路径上限：{error}"
-        );
+        assert!(error.contains("32767"), "错误应点名直启路径上限：{error}");
         assert!(build_direct_command(&launch, &["--mode", "rpc-ui"], None).is_ok());
     }
 
@@ -727,7 +758,10 @@ mod tests {
             long.as_str(),
             "--no-title",
         ]);
-        assert!(summary.contains("--mode=rpc-ui"), "成对参数应记值：{summary}");
+        assert!(
+            summary.contains("--mode=rpc-ui"),
+            "成对参数应记值：{summary}"
+        );
         assert!(
             summary.contains(r"--cwd=E:\a_conversation"),
             "短值应全文预览：{summary}"
@@ -736,7 +770,10 @@ mod tests {
             summary.contains("--append-system-prompt=…(100)"),
             "长值只记长度：{summary}"
         );
-        assert!(summary.contains(" --no-title"), "无值 flag 单独记：{summary}");
+        assert!(
+            summary.contains(" --no-title"),
+            "无值 flag 单独记：{summary}"
+        );
     }
 
     /// 起一个走 cmd 的受管进程树（cmd 是根，被测的子进程是它的后代）。
@@ -801,7 +838,11 @@ mod tests {
 
     #[test]
     fn remote_session_script_signals_the_whole_process_tree() {
-        let script = remote_session_script(&["omp".into(), "--mode".into(), "rpc-ui".into()], "/srv/app", Some("/locks/app.lock"));
+        let script = remote_session_script(
+            &["omp".into(), "--mode".into(), "rpc-ui".into()],
+            "/srv/app",
+            Some("/locks/app.lock"),
+        );
         assert!(script.contains("_omp_signal_tree \"$child\" TERM"));
         assert!(script.contains("_omp_signal_tree \"$child\" KILL"));
         assert!(script.contains("ps -eo pid=,ppid="));
@@ -821,7 +862,9 @@ mod tests {
             assert!(
                 !seen.iter().any(|(key, _)| key.eq_ignore_ascii_case(name)),
                 "代理未启用时子进程仍继承了 {name}（值：{:?}）",
-                seen.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, v)| v)
+                seen.iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v)
             );
         }
     }

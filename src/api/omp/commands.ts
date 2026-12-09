@@ -50,6 +50,8 @@ import type {
   SkillScanOutcome,
   SkillSecurityState,
   OmpCatalogModel,
+  CcSafetyNetState,
+  CcSafetyNetProposal,
   OmpConfigEntry,
   OmpConfigEntryPatch,
   OmpConfigPatch,
@@ -96,6 +98,8 @@ import type {
   ProviderModelsResult,
   ProxySettings,
   ProxyTestResult,
+  TelemetryStatus,
+  TelemetryErrorInput,
   RemoteCodeMode,
   RemoteSnapshot,
   RemoteTab,
@@ -633,6 +637,25 @@ export function installAppUpdate(installer: string): Promise<void> {
   return invokeCommand('install_app_update', { installer })
 }
 
+/** 遥测本地状态；浏览器预览由 mock 返回，不联网。 */
+export function telemetryGet(): Promise<TelemetryStatus> {
+  return invokeCommand<TelemetryStatus>('telemetry_get')
+}
+
+/** 开关遥测；关闭后清空待发送队列，不删除服务端已有统计。 */
+export function telemetrySet(enabled: boolean): Promise<TelemetryStatus> {
+  return invokeCommand<TelemetryStatus>('telemetry_set', { enabled })
+}
+
+/** 首次说明的唯一确认入口；关闭会清空本地待发送队列。 */
+export function telemetryAcknowledge(enabled: boolean): Promise<TelemetryStatus> {
+  return invokeCommand<TelemetryStatus>('telemetry_acknowledge', { enabled })
+}
+
+export function telemetryRecordError(input: TelemetryErrorInput): Promise<void> {
+  return invokeCommand<void>('telemetry_record_error', { input })
+}
+
 /** 应用日志目录绝对路径（反馈弹窗展示 + 一键打开） */
 export function appLogDir(): Promise<string> {
   return invokeCommand<string>('app_log_dir')
@@ -918,6 +941,23 @@ export function checkPluginUpdates(): Promise<PluginUpdateCheck> {
   return invokeCommand<PluginUpdateCheck>('plugin_check_updates')
 }
 
+// ============ CC Safety Net（本机执行前守卫） ============
+
+/** 探测本机守卫与发布签名授权状态；不读取私钥内容 */
+export function ccSafetyNetState(): Promise<CcSafetyNetState> {
+  return invokeCommand<CcSafetyNetState>('cc_safety_net_state')
+}
+
+/** 打开官方本地管理界面 */
+export function ccSafetyNetOpenGui(): Promise<void> {
+  return invokeCommand('cc_safety_net_open_gui')
+}
+
+/** 生成并校验仅放行更新签名私钥的用户级授权提案 */
+export function ccSafetyNetCreateProposal(): Promise<CcSafetyNetProposal> {
+  return invokeCommand<CcSafetyNetProposal>('cc_safety_net_create_proposal')
+}
+
 // ============ 技能安全扫描（严格策略：新装/升级必扫，黑名单禁用） ============
 
 /** 安检面板状态：扫描记录 + 黑名单 + 已装插件的聚合状态 */
@@ -1054,6 +1094,10 @@ export interface SubagentDraft {
   tools?: string[]
   model?: string
   thinkingLevel?: string
+  /** MCP 白名单（"none" = 全部禁用，CSV = 名单）；缺省 = 继承 */
+  mcp?: string
+  /** 技能白名单（"none" = 全部禁用，CSV = 名单）；缺省 = 继承 */
+  skills?: string
   /** 再派发白名单（"" = 不许、"*" = 任意、否则 CSV 名单）；缺省不写该行 */
   spawns?: string
   systemPrompt: string
@@ -1650,6 +1694,99 @@ export function gitOperation(
 /** 丢弃改动：untracked=false 还原已跟踪文件到 HEAD，untracked=true 直接删文件 */
 export function gitDiscard(cwd: string | undefined, paths: string[], untracked: boolean): Promise<GitCommandOutput> {
   return invokeCommand<GitCommandOutput>('git_discard', { cwd: cwd || null, paths, untracked })
+}
+
+/** safe 内容与会话最后快照一致；modified 被其他改动改过；new 会话新建（撤销即删）；deleted 会话删除（撤销即恢复） */
+export interface CheckpointFilePreview {
+  path: string
+  state: 'safe' | 'modified' | 'new' | 'deleted' | 'type-mismatch' | 'read-failed' | 'missing-in-worktree' | 'ignored'
+  reason?: string
+  action?: 'restore' | 'delete'
+}
+
+export interface CheckpointRewindResult {
+  ok: boolean
+  output: string
+  files: CheckpointFilePreview[]
+}
+
+  /** 会话检查点：把当前工作区快照到 `refs/omp/checkpoints/<session>/<node>`（tree 对象，不写提交历史）。 */
+export interface CheckpointNode {
+  name: string
+  refName: string
+  treeOid: string
+  createdAt: number
+  kind: string
+  files: string[]
+}
+
+export interface CheckpointHistoryEntry {
+  redoRef: string
+  targetRef: string
+  verifyRef: string
+  paths: string[]
+  createdAt: number
+}
+
+export interface CheckpointChain {
+  sessionKey: string
+  entries: CheckpointNode[]
+  history: CheckpointHistoryEntry[]
+}
+
+export function gitCheckpointSnapshot(cwd: string | undefined, name: string, kind = 'change'): Promise<string> {
+  return invokeCommand<string>('git_checkpoint_snapshot', { cwd: cwd || null, name, kind })
+}
+
+export function gitCheckpointChain(cwd: string | undefined, session: string): Promise<CheckpointChain> {
+  return invokeCommand<CheckpointChain>('git_checkpoint_chain', { cwd: cwd || null, session })
+}
+
+export function gitCheckpointRecordRewind(
+  cwd: string | undefined,
+  session: string,
+  redoRef: string,
+  targetRef: string,
+  verifyRef: string,
+  paths: string[],
+): Promise<GitCommandOutput> {
+  return invokeCommand<GitCommandOutput>('git_checkpoint_record_rewind', {
+    cwd: cwd || null, session, redoRef, targetRef, verifyRef, paths,
+  })
+}
+
+export function gitCheckpointDropRewind(cwd: string | undefined, session: string, redoRef: string, paths?: string[]): Promise<GitCommandOutput> {
+  return invokeCommand<GitCommandOutput>('git_checkpoint_drop_rewind', { cwd: cwd || null, session, redoRef, paths: paths ?? null })
+}
+
+/** 撤销前预检：逐文件比较当前内容与会话最后快照，不写文件 */
+export function gitCheckpointPreview(
+  cwd: string | undefined,
+  verifyRef: string,
+  paths: string[],
+): Promise<CheckpointFilePreview[]> {
+  return invokeCommand<CheckpointFilePreview[]>('git_checkpoint_preview', {
+    cwd: cwd || null,
+    verifyRef,
+    paths,
+  })
+}
+
+/** 把文件恢复到 targetRef（dryRun 只预检不写；verifyRef 用于安全校验） */
+export function gitCheckpointRewind(
+  cwd: string | undefined,
+  targetRef: string,
+  verifyRef: string | null,
+  paths: string[],
+  dryRun: boolean,
+): Promise<CheckpointRewindResult> {
+  return invokeCommand<CheckpointRewindResult>('git_checkpoint_rewind', {
+    cwd: cwd || null,
+    targetRef,
+    verifyRef,
+    paths,
+    dryRun,
+  })
 }
 
 /**

@@ -24,7 +24,7 @@
 use aes_gcm::aead::{generic_array::GenericArray, Aead, KeyInit};
 use aes_gcm::Aes256Gcm;
 use base64::Engine as _;
-use rand::RngCore;
+use rand::Rng;
 
 /// scrypt 参数。与 relay 的 `enroll-keys.mjs` 对齐（同族同参）。
 ///
@@ -70,12 +70,13 @@ pub(crate) fn b64_decode(text: &str) -> Result<Vec<u8>, String> {
 /// 任意字节 → 一段自包含的 base64 密文。
 pub fn encrypt_bytes(plain: &[u8], passphrase: &str) -> Result<String, String> {
     let mut salt = [0u8; SALT_BYTES];
-    rand::thread_rng().fill_bytes(&mut salt);
+    rand::rng().fill_bytes(&mut salt);
     let mut nonce = [0u8; NONCE_BYTES];
-    rand::thread_rng().fill_bytes(&mut nonce);
+    rand::rng().fill_bytes(&mut nonce);
 
     let key = derive_key(passphrase, &salt)?;
-    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|error| format!("AES 密钥导入失败：{error}"))?;
+    let cipher =
+        Aes256Gcm::new_from_slice(&key).map_err(|error| format!("AES 密钥导入失败：{error}"))?;
     let sealed = cipher
         .encrypt(GenericArray::from_slice(&nonce), plain)
         .map_err(|_| "加密失败".to_string())?;
@@ -97,7 +98,8 @@ pub fn decrypt_bytes(payload: &str, passphrase: &str) -> Result<Vec<u8>, String>
     let (nonce, sealed) = rest.split_at(NONCE_BYTES);
 
     let key = derive_key(passphrase, salt)?;
-    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|error| format!("AES 密钥导入失败：{error}"))?;
+    let cipher =
+        Aes256Gcm::new_from_slice(&key).map_err(|error| format!("AES 密钥导入失败：{error}"))?;
     cipher
         .decrypt(GenericArray::from_slice(nonce), sealed)
         .map_err(|_| DECRYPT_FAILED.to_string())
@@ -111,7 +113,7 @@ pub fn encrypt_remote_frame(plain: &[u8], secret: &str) -> Result<String, String
     let key = remote_key(secret)?;
     let counter = remote_counter();
     let mut nonce = [0u8; NONCE_BYTES];
-    rand::thread_rng().fill_bytes(&mut nonce);
+    rand::rng().fill_bytes(&mut nonce);
     seal_remote_frame(plain, &key, &counter, &nonce)
 }
 
@@ -174,7 +176,8 @@ pub(crate) fn seal_remote_frame(
     if counter.len() != FRAME_COUNTER_BYTES || nonce.len() != NONCE_BYTES {
         return Err("远程帧计数器或 nonce 长度非法".into());
     }
-    let cipher = Aes256Gcm::new_from_slice(key).map_err(|error| format!("AES 密钥导入失败：{error}"))?;
+    let cipher =
+        Aes256Gcm::new_from_slice(key).map_err(|error| format!("AES 密钥导入失败：{error}"))?;
     let sealed = <Aes256Gcm as aes_gcm::aead::Aead>::encrypt(
         &cipher,
         GenericArray::from_slice(nonce),
@@ -200,7 +203,8 @@ pub(crate) fn open_remote_frame(
     if counter.len() != FRAME_COUNTER_BYTES || nonce.len() != NONCE_BYTES {
         return Err(DECRYPT_FAILED.into());
     }
-    let cipher = Aes256Gcm::new_from_slice(key).map_err(|error| format!("AES 密钥导入失败：{error}"))?;
+    let cipher =
+        Aes256Gcm::new_from_slice(key).map_err(|error| format!("AES 密钥导入失败：{error}"))?;
     <Aes256Gcm as aes_gcm::aead::Aead>::decrypt(
         &cipher,
         GenericArray::from_slice(nonce),
@@ -224,13 +228,19 @@ mod tests {
     fn round_trip_is_byte_exact() {
         let plain = sample();
         let payload = encrypt_bytes(&plain, "correct horse battery staple").unwrap();
-        assert_eq!(decrypt_bytes(&payload, "correct horse battery staple").unwrap(), plain);
+        assert_eq!(
+            decrypt_bytes(&payload, "correct horse battery staple").unwrap(),
+            plain
+        );
     }
 
     #[test]
     fn wrong_passphrase_is_rejected() {
         let payload = encrypt_bytes(&sample(), "passphrase-a").unwrap();
-        assert_eq!(decrypt_bytes(&payload, "passphrase-b").unwrap_err(), DECRYPT_FAILED);
+        assert_eq!(
+            decrypt_bytes(&payload, "passphrase-b").unwrap_err(),
+            DECRYPT_FAILED
+        );
     }
 
     #[test]
@@ -245,7 +255,10 @@ mod tests {
         let a = encrypt_bytes(&sample(), "same").unwrap();
         let b = encrypt_bytes(&sample(), "same").unwrap();
         assert_ne!(a, b, "两次加密结果相同说明 salt/nonce 没随机化");
-        assert_eq!(decrypt_bytes(&a, "same").unwrap(), decrypt_bytes(&b, "same").unwrap());
+        assert_eq!(
+            decrypt_bytes(&a, "same").unwrap(),
+            decrypt_bytes(&b, "same").unwrap()
+        );
     }
 
     #[test]
@@ -254,7 +267,10 @@ mod tests {
         let mut raw = b64_decode(&payload).unwrap();
         let last = raw.len() - 1;
         raw[last] ^= 0xff;
-        assert_eq!(decrypt_bytes(&b64_encode(&raw), "k").unwrap_err(), DECRYPT_FAILED);
+        assert_eq!(
+            decrypt_bytes(&b64_encode(&raw), "k").unwrap_err(),
+            DECRYPT_FAILED
+        );
     }
 
     #[test]
@@ -271,7 +287,10 @@ mod tests {
         // 由浏览器 WebCrypto 对同一明文、密钥、计数器与 nonce 生成。
         let payload = "AAAAAAAAACoBAgMEBQYHCAkKCwxGZqNbVxxWsKEw0yuI4xP7u-J-2JjYVUwmEqbi4Ju6rBDFTRovFofKwOBknzZROKQqS6JPwrrNt-oBez7LjtmosA81";
         let plain = decrypt_remote_frame(payload, "AAAAAAAAAAAAAAAAAAAAAA").unwrap();
-        assert_eq!(String::from_utf8(plain).unwrap(), "{\"type\":\"message_update\",\"data\":{\"delta\":\"你好\"}}");
+        assert_eq!(
+            String::from_utf8(plain).unwrap(),
+            "{\"type\":\"message_update\",\"data\":{\"delta\":\"你好\"}}"
+        );
     }
 
     #[test]
@@ -307,7 +326,10 @@ mod tests {
         let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(&payload)
             .unwrap();
-        assert_eq!(open_remote_frame(&raw[20..], &key, &raw[..8], &nonce).unwrap(), b"hello");
+        assert_eq!(
+            open_remote_frame(&raw[20..], &key, &raw[..8], &nonce).unwrap(),
+            b"hello"
+        );
         let changed = [3u8; FRAME_COUNTER_BYTES];
         assert!(open_remote_frame(&raw[20..], &key, &changed, &nonce).is_err());
     }

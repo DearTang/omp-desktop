@@ -3,8 +3,12 @@
 //! relay 只看见 RSA 公钥与密文，不参与内容解密。私钥只落桌面凭据目录。
 
 use base64::Engine as _;
-use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey, LineEnding};
-use rsa::{Oaep, RsaPrivateKey, RsaPublicKey};
+use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey, LineEnding};
+#[cfg(test)]
+use rsa::pkcs8::DecodePublicKey;
+#[cfg(test)]
+use rsa::PublicKey;
+use rsa::{Oaep, RsaPrivateKey};
 use sha2::Sha256;
 use tauri::{AppHandle, Manager};
 
@@ -42,7 +46,7 @@ impl RemoteKeyPair {
     }
 
     fn generate() -> Result<Self, String> {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let private = RsaPrivateKey::new(&mut rng, KEY_BITS)
             .map_err(|error| format!("生成远程 RSA 密钥失败：{error}"))?;
         let public = private.to_public_key();
@@ -54,7 +58,10 @@ impl RemoteKeyPair {
             .to_public_key_pem(LineEnding::LF)
             .map_err(|error| format!("序列化远程公钥失败：{error}"))?
             .to_string();
-        Ok(Self { private_pem, public_pem })
+        Ok(Self {
+            private_pem,
+            public_pem,
+        })
     }
 
     fn from_private_pem(pem: &str) -> Result<Self, String> {
@@ -65,7 +72,10 @@ impl RemoteKeyPair {
             .to_public_key_pem(LineEnding::LF)
             .map_err(|error| format!("派生远程公钥失败：{error}"))?
             .to_string();
-        Ok(Self { private_pem: pem.to_string(), public_pem })
+        Ok(Self {
+            private_pem: pem.to_string(),
+            public_pem,
+        })
     }
 
     pub fn public_pem(&self) -> &str {
@@ -80,7 +90,7 @@ impl RemoteKeyPair {
             .decode(encrypted_b64.trim())
             .map_err(|error| format!("内容密钥密文非法：{error}"))?;
         let raw = private
-            .decrypt(Oaep::new::<Sha256>(), &sealed)
+            .decrypt(Oaep::<Sha256>::new(), &sealed)
             .map_err(|_| "内容密钥解封装失败".to_string())?;
         if raw.len() != 16 {
             return Err("内容密钥长度非法".into());
@@ -97,21 +107,28 @@ mod tests {
     fn wrapped_secret_round_trip() {
         let pair = RemoteKeyPair::generate().unwrap();
         let secret = [7u8; 16];
-        let public = RsaPublicKey::from_public_key_pem(pair.public_pem()).unwrap();
-        let mut rng = rand::thread_rng();
-        let sealed = public.encrypt(&mut rng, Oaep::new::<Sha256>(), &secret).unwrap();
+        let public = PublicKey::from_public_key_pem(pair.public_pem()).unwrap();
+        let mut rng = rand::rng();
+        let sealed = public
+            .encrypt(&mut rng, Oaep::<Sha256>::new(), &secret)
+            .unwrap();
         let encoded = base64::engine::general_purpose::STANDARD.encode(sealed);
         let opened = pair.unwrap_secret(&encoded).unwrap();
-        assert_eq!(opened, base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret));
+        assert_eq!(
+            opened,
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret)
+        );
     }
 
     #[test]
     fn wrong_key_cannot_unwrap() {
         let pair = RemoteKeyPair::generate().unwrap();
         let other = RemoteKeyPair::generate().unwrap();
-        let public = RsaPublicKey::from_public_key_pem(pair.public_pem()).unwrap();
-        let mut rng = rand::thread_rng();
-        let sealed = public.encrypt(&mut rng, Oaep::new::<Sha256>(), &[1u8; 16]).unwrap();
+        let public = PublicKey::from_public_key_pem(pair.public_pem()).unwrap();
+        let mut rng = rand::rng();
+        let sealed = public
+            .encrypt(&mut rng, Oaep::<Sha256>::new(), &[1u8; 16])
+            .unwrap();
         let encoded = base64::engine::general_purpose::STANDARD.encode(sealed);
         assert!(other.unwrap_secret(&encoded).is_err());
     }

@@ -155,6 +155,12 @@ const ADMIN_SESSION_MS = num('ADMIN_SESSION_HOURS', 24) * 60 * 60 * 1000
 /** 每 IP 每 15 分钟允许的登录尝试次数。 */
 const ADMIN_LOGIN_LIMIT = num('ADMIN_LOGIN_LIMIT', 5)
 /**
+ * 面板 cookie 是否加 Secure。默认只在请求本身是 HTTPS（直连 TLS 或反代
+ * 明确告知 `X-Forwarded-Proto: https`）时加：内网直连是明文 HTTP，
+ * 无条件加 Secure 会让登录当场失效。反代不透传该头时可显式设 1。
+ */
+const ADMIN_COOKIE_SECURE = /^(1|true|yes|on)$/i.test(env('ADMIN_COOKIE_SECURE', ''))
+/**
  * 房间的**绝对**存活上限，到点一律销毁。
  *
  * 之前只有「没有手机接入时才回收」的条件，意味着一间只要手机一直挂着，
@@ -176,6 +182,15 @@ const LOG_LEVEL = env('LOG_LEVEL', 'info')
 const MAX_ROOMS = num('MAX_ROOMS', 16)
 const ROOM_CREATE_PER_MIN = num('ROOM_CREATE_PER_MIN', 10)
 const CONNECT_PER_MIN = num('CONNECT_PER_MIN', 60)
+/**
+ * 未认证连接的上界。
+ *
+ * 60/min/IP 只限制**新建速率**：一条连上却始终不发 hello 的 socket 会一直
+ * 占着句柄与缓冲，15 分钟后仍能挂着。IPv6 换地址就能绕过单 IP 的速率限制。
+ * 因此再加两道：未认证 15 秒超时，且同一来源最多同时挂 8 条未认证连接。
+ */
+const HANDSHAKE_TIMEOUT_MS = num('HANDSHAKE_TIMEOUT_MS', 15_000)
+const MAX_PENDING_PER_PEER = num('MAX_PENDING_PER_PEER', 8)
 const CODE_ATTEMPT_PER_MIN = num('CODE_ATTEMPT_PER_MIN', 20)
 /** 每 IP 每分钟注册尝试。注册码校验走 scrypt，是唯一会占住主线程的鉴权分支。 */
 const ENROLL_ATTEMPT_PER_MIN = num('ENROLL_ATTEMPT_PER_MIN', 5)
@@ -263,11 +278,20 @@ if (webVersions.legacy) {
 }
 
 /** 限流器。拒绝时也记账，否则攻击者可以无限重试而不消耗任何配额。 */
+/** 未认证连接的来源计数：鉴权成功或连接关闭时释放。 */
+const pendingByPeer = new Map()
 const connectLimiter = new SlidingWindow(CONNECT_PER_MIN, 60_000)
 const roomCreateLimiter = new SlidingWindow(ROOM_CREATE_PER_MIN, 60_000)
 const codeLimiter = new SlidingWindow(CODE_ATTEMPT_PER_MIN, 60_000)
 /** 注册码校验要跑一次 scrypt（同步，约 10ms），不限流就能拿它占住事件循环。 */
 const enrollLimiter = new SlidingWindow(ENROLL_ATTEMPT_PER_MIN, 60_000)
+/**
+ * 同一来源跨注册码的总配额。
+ *
+ * 按 `peer|enrollId` 分桶是为了「一个人输错不拖累全服」，但换一个
+ * enrollId 就是新桶——不加这条，轮换编号就能把 scrypt 的调用次数变成无限。
+ */
+const enrollPeerLimiter = new SlidingWindow(ENROLL_ATTEMPT_PER_MIN, 60_000)
 /** 共享模型配置推送。按设备 id 记，见 MODELS_PUSH_PER_MIN 的说明。 */
 const modelsPushLimiter = new SlidingWindow(MODELS_PUSH_PER_MIN, 60_000)
 /** 会话包分片推送。按设备 id 记：一个 64 MiB 包会有几十片。 */
@@ -562,8 +586,39 @@ function rotateKey(entry) {
   return entry
 }
 
+/**
+ * tab 名与 tabs 列表的边界。
+ *
+ * `data.tab` 是字符串；`index.tabs` 是对象数组（id/title/cwd/…），
+ * 因此列表只做数量与整体体积的上界，不改元素结构——桌面端与手机端
+ * 的口径必须完全一致，relay 一旦「清洗」字段就会漏数据。
+ */
+const isValidTab = (value) => typeof value === 'string' && value.length <= 128
+const MAX_TABS = 64
+const MAX_TABS_BYTES = 256 * 1024
+const cleanTabs = (value) => {
+  if (!Array.isArray(value)) return []
+  const out = value.slice(0, MAX_TABS)
+  try {
+    if (Buffer.byteLength(JSON.stringify(out), 'utf8') > MAX_TABS_BYTES) return []
+  } catch {
+    return []
+  }
+  return out
+}
+
 function send(socket, payload) {
   if (!socket || socket.readyState !== 1) return
+  // 慢消费者：对端不收，ws 就替它把帧堆在内存里。超过 32 MiB 直接断开，
+  // 否则一条慢连接可以把服务端内存吃光（转发的是 12 MiB 级别的 data 帧）。
+  if (socket.bufferedAmount > 32 * 1024 * 1024) {
+    try {
+      socket.close(1013, 'slow_consumer')
+    } catch {
+      /* 已在关闭流程里，忽略 */
+    }
+    return
+  }
   socket.send(JSON.stringify(payload))
 }
 
@@ -786,6 +841,10 @@ const SECURITY_HEADERS = {
   'x-content-type-options': 'nosniff',
   'x-frame-options': 'DENY',
   'referrer-policy': 'no-referrer',
+  // HSTS 只在 HTTPS 响应上被浏览器采纳（HTTP 上忽略），所以内网明文访问面板
+  // 不受影响；经反代出来的公网页面则拿到「此后一律走 TLS」。不加
+  // includeSubDomains：同一域下别的子域未必有 HTTPS。
+  'strict-transport-security': 'max-age=15552000',
 }
 
 /**
@@ -872,7 +931,10 @@ function resolveStatic(urlPath) {
  * 开这个开关的责任在部署者：反代必须覆盖式地设置
  * `proxy_set_header X-Real-IP $remote_addr;`（README 的示例已按此写）。
  */
-const TRUST_PROXY = /^(1|true|yes|on)$/i.test(env('TRUST_PROXY', ''))
+const TRUST_PROXY_MODE = env('TRUST_PROXY', '').toLowerCase()
+const TRUST_PROXY = /^(1|true|yes|on|any)$/.test(TRUST_PROXY_MODE)
+/** `any` 跳过「来源必须是内网/回环」的检查——只有反代本身在公网时才需要。 */
+const TRUST_PROXY_ANY = TRUST_PROXY_MODE === 'any'
 
 /**
  * 取真实客户端 IP。
@@ -883,10 +945,21 @@ const TRUST_PROXY = /^(1|true|yes|on)$/i.test(env('TRUST_PROXY', ''))
 function clientIp(req) {
   const socketIp = String(req.socket?.remoteAddress ?? '')
   if (!TRUST_PROXY) return socketIp
+  // 纵深防御：只有**内网/回环**来源才允许携带可信代理头。反代就在这些
+  // 网段里；如果 8787 被公网直连（防火墙配错），来源是公网地址，头一律
+  // 不算数——否则一个 `X-Real-IP: 192.168.1.5` 就能绕过面板白名单。
+  if (!TRUST_PROXY_ANY && !isPrivatePeer(socketIp)) return socketIp
   const real = String(req.headers['x-real-ip'] ?? '').trim()
-  if (real) return real
+  if (real) return real.slice(0, 64)
+  // X-Forwarded-For 是「客户端自报, 代理1, 代理2 …」的追加链：最左一段是
+  // 访客自己填的，只有**最后一跳**是最近一台代理写进来的。取第一跳等于
+  // 让访客自己声明来源 IP——网段白名单与按 IP 限流全部失效。
   const forwarded = String(req.headers['x-forwarded-for'] ?? '').trim()
-  if (forwarded) return forwarded.split(',')[0].trim()
+  if (forwarded) {
+    const hops = forwarded.split(',')
+    const last = String(hops[hops.length - 1] ?? '').trim()
+    if (last) return last.slice(0, 64)
+  }
   return socketIp
 }
 
@@ -903,6 +976,25 @@ function ipToNumber(ip) {
   const [a, b, c, d] = match.slice(1, 5).map((part) => Number(part))
   if ([a, b, c, d].some((part) => part > 255)) return 0
   return ((a << 24) >>> 0) + (b << 16) + (c << 8) + d
+}
+
+/** 回环 / RFC1918 / IPv6 回环与内网段。TRUST_PROXY 只对这些来源采信代理头（`any` 例外）。 */
+function isPrivatePeer(ip) {
+  const text = String(ip ?? '').toLowerCase()
+  // IPv6 没有 ipToNumber 的口径：回环 ::1、ULA fc00::/7、link-local fe80::/10
+  // 都是内网来源。不认的话，反代监听 ::1 时所有代理头被丢，白名单与限流
+  // 全部退化成「同一个来源」。
+  if (text === '::1') return true
+  if (/^f[cd][0-9a-f]{0,2}:/.test(text) || /^fe[89ab][0-9a-f]{0,2}:/.test(text)) return true
+  const value = ipToNumber(text)
+  if (!value) return false
+  const inNet = (base, mask) => ((value & mask) >>> 0) === base
+  return (
+    inNet(0x7f000000, 0xff000000) ||
+    inNet(0x0a000000, 0xff000000) ||
+    inNet(0xac100000, 0xfff00000) ||
+    inNet(0xc0a80000, 0xffff0000)
+  )
 }
 
 /** '192.168.0.0/16' → { base, mask }。配置写错时整段白名单失效（拒绝优先）。 */
@@ -1140,11 +1232,17 @@ async function handleAdmin(req, res) {
     adminSessions.set(token, Date.now() + ADMIN_SESSION_MS)
     audit(req, 'login', '', true)
     const maxAge = Math.floor(ADMIN_SESSION_MS / 1000)
+    // 只在真正走 HTTPS 时加 Secure：内网直连是明文 HTTP，无条件加会让
+    // 管理员登录后浏览器直接丢弃 cookie。
+    const secure =
+      ADMIN_COOKIE_SECURE ||
+      Boolean(req.socket?.encrypted) ||
+      /^https$/i.test(String(req.headers['x-forwarded-proto'] ?? '').trim())
     json(
       res,
       200,
       { ok: true, expiresIn: maxAge },
-      { 'set-cookie': `omp_admin=${token}; HttpOnly; SameSite=Strict; Path=/admin; Max-Age=${maxAge}` },
+      { 'set-cookie': `omp_admin=${token}; HttpOnly; SameSite=Strict; Path=/admin; Max-Age=${maxAge}${secure ? '; Secure' : ''}` },
     )
     return true
   }
@@ -1545,6 +1643,13 @@ const server = createServer(async (req, res) => {
     json(res, 404, { error: 'not_found' })
     return
   }
+  // 静态与健康检查只接受只读方法。此前 TRACE/OPTIONS 也会落进静态分支
+  // 回 200 index.html——虽不回显请求，但没必要给非只读方法留入口。
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.writeHead(405, { allow: 'GET, HEAD', ...SECURITY_HEADERS })
+    res.end()
+    return
+  }
   // 健康检查：给反代做探活用。
   // **只回 ok**：房间数/设备数/「当前能否注册」都是运营信息，尤其
   // enrollmentOpen 直接告诉攻击者「现在能拿新设备密钥」，这类情报不该
@@ -1668,6 +1773,41 @@ wss.on('connection', (socket, request) => {
   }
   log.debug('connect', { peer })
 
+  // 未认证连接的两道上界（见 HANDSHAKE_TIMEOUT_MS 的说明）：超时关闭 +
+  // 同来源并发上限。只作用于「还没完成 hello」的连接；鉴权成功即释放，
+  // 不影响已建立的长连接。
+  const pendingNow = (pendingByPeer.get(peer) ?? 0) + 1
+  if (pendingNow > MAX_PENDING_PER_PEER) {
+    log.warn('rate_limited', { peer, gate: 'pending', count: pendingNow, limit: MAX_PENDING_PER_PEER })
+    send(socket, { t: 'error', code: 'rate_limited', message: '未认证连接过多，请稍后再试' })
+    socket.close(4029, 'rate_limited')
+    return
+  }
+  pendingByPeer.set(peer, pendingNow)
+  let pendingReleased = false
+  const releasePending = () => {
+    if (pendingReleased) return
+    pendingReleased = true
+    const left = (pendingByPeer.get(peer) ?? 1) - 1
+    if (left > 0) pendingByPeer.set(peer, left)
+    else pendingByPeer.delete(peer)
+  }
+  const handshakeTimer = setTimeout(() => {
+    if (role) return
+    log.warn('handshake_timeout', { peer })
+    try {
+      socket.close(4408, 'handshake_timeout')
+    } catch {
+      /* 已断开 */
+    }
+  }, HANDSHAKE_TIMEOUT_MS)
+  handshakeTimer.unref?.()
+  /** 鉴权通过：从「未认证」配额里退出，并停掉握手超时。 */
+  const authenticated = () => {
+    releasePending()
+    clearTimeout(handshakeTimer)
+  }
+
   /**
    * 握手失败一定要落日志：客户端只看到 socket 关闭，
    * 服务端不记的话排查时两边对不上，只能靠猜。
@@ -1675,6 +1815,7 @@ wss.on('connection', (socket, request) => {
    * 鉴权类失败额外喂给聚合计数器——单个 IP 反复失败本身就是要报警的事件。
    */
   const fail = (code, message, detail = {}) => {
+    releasePending()
     log.warn('handshake_rejected', { peer, code, reason: message, ...detail })
     if (code === 'bad_secret' || code === 'unknown_device' || code === 'key_expired' || code === 'bad_enroll') {
       if (failureCounter.hit(peer)) {
@@ -1700,6 +1841,10 @@ wss.on('connection', (socket, request) => {
   })
 
   async function handleMessage(raw) {
+    // 未认证阶段只该收到 hello（几百字节）。在 JSON.parse 之前按原始
+    // 字节数拒绝：一条 12 MiB 的 hello 会先被完整解析成对象，后面再
+    // 检查字段就已经白花了一次解析与内存。
+    if (!role && raw.length > 8 * 1024) return fail('bad_frame', '握手帧过大')
     let frame
     try {
       frame = JSON.parse(raw.toString())
@@ -1710,6 +1855,16 @@ wss.on('connection', (socket, request) => {
     /* ---------------- 握手 ---------------- */
     if (!role) {
       if (frame?.t !== 'hello') return fail('hello_required', '首帧必须是 hello')
+
+      // 未认证字段的长度上界：room/key/enroll 会进 Map 或 Buffer，一条
+      // 12 MiB 的字符串在这里就是一次白给的内存分配（ws 已按帧限 12 MiB）。
+      if (
+        String(frame.room ?? '').length > 64 ||
+        String(frame.key ?? '').length > 128 ||
+        String(frame.enroll ?? '').length > 256
+      ) {
+        return fail('bad_frame', '握手字段超长')
+      }
 
       if (frame.role === 'device' || frame.device_id) {
         if (frame.protocol !== PROTOCOL_VERSION) {
@@ -1729,6 +1884,18 @@ wss.on('connection', (socket, request) => {
           if (verdict === 'ok') {
             const record = registry.get(deviceId)
             role = 'device'
+            authenticated()
+            // 同设备只保留最新一条连接：旧 socket 不关的话它仍带着
+            // role=device，能继续发 data / room_create——一条「已重连」的
+            // 旧连接就成了不用再握手的旁路。与手机端顶号同语义。
+            const previousDevice = deviceSockets.get(deviceId)
+            if (previousDevice && previousDevice !== socket) {
+              try {
+                previousDevice.close(4004, '被新连接接管')
+              } catch {
+                /* 已在关闭流程里，忽略 */
+              }
+            }
             // 登记在线表：共享模型配置的广播靠它找人（与房间无关）
             deviceSockets.set(deviceId, socket)
             send(socket, {
@@ -1768,6 +1935,11 @@ wss.on('connection', (socket, request) => {
         // 卡死；而换 IP（或直连）就能绕过。按码分桶之后，爆破某一把码的
         // 代价与其它码互不干扰。
         const enrollId = String(frame.enroll_id ?? '')
+        const peerGate = enrollPeerLimiter.hit(peer)
+        if (!peerGate.allowed) {
+          log.warn('rate_limited', { peer, device: deviceId, gate: 'enroll_peer', count: peerGate.count, limit: ENROLL_ATTEMPT_PER_MIN })
+          return fail('rate_limited', '注册尝试过于频繁，请稍后再试', { device: deviceId })
+        }
         const enrollGate = enrollLimiter.hit(`${peer}|${enrollId}`)
         if (!enrollGate.allowed) {
           log.warn('rate_limited', { peer, device: deviceId, gate: 'enroll', count: enrollGate.count, limit: ENROLL_ATTEMPT_PER_MIN })
@@ -1796,9 +1968,29 @@ wss.on('connection', (socket, request) => {
           // 不限的话，持有注册码的一方可以无限追加条目
           return fail('too_many_devices', `设备数量已达上限（${MAX_DEVICES}）`, { device: deviceId })
         }
+        // verifyAsync 里的台数是 **await 之前**的快照：两台设备并发注册时
+        // 会拿到同一个旧值，各自 enroll 之后就突破单码上限。落盘前再同步
+        // 查一次——从 await 返回到这里没有新的 await，计数不会被插队。
+        //
+        // 不带 enroll_id 的老客户端也在这里收紧：兼容路径按空桶计数（见
+        // verifyAsync），verify 永远不报 full；而 verdict.id 就是它实际
+        // 匹配到的那把码，按真实台数判，「一把码一个上限」才对老客户端成立。
+        const enrollRecord = enrollTable.byId(verdict.id)
+        if (enrollRecord && registry.countByEnrollId(verdict.id) >= enrollRecord.maxDevices) {
+          return fail('enroll_code_full', '该注册码的设备数已达上限', { device: deviceId })
+        }
         const issued = registry.enroll(deviceId, frame.meta || peer, Date.now(), verdict.id)
         enrollTable.markUsed(verdict.id)
         role = 'device'
+        authenticated()
+        const previousDevice = deviceSockets.get(deviceId)
+        if (previousDevice && previousDevice !== socket) {
+          try {
+            previousDevice.close(4004, '被新连接接管')
+          } catch {
+            /* 已在关闭流程里，忽略 */
+          }
+        }
         // 登记在线表：共享模型配置的广播靠它找人（与房间无关）
         deviceSockets.set(deviceId, socket)
         send(socket, {
@@ -1850,19 +2042,24 @@ wss.on('connection', (socket, request) => {
         }
         if (target.code) {
           // 两步握手：先不授予任何权限，等验证码。
-          // 这样「拿到链接」本身不构成访问，必须再知道手机上显示的那 6 位。
+          // 这样「拿到链接」本身不构成访问，必须再知道手机上显示的 6 位。
           if (frame.code === undefined) {
             role = 'phone_pending'
             entry = target
+            // 已拿到房间密钥，不再受 15 秒握手超时；但验证码仍未通过，
+            // 必须继续占用未认证连接配额，避免无限挂起绕过同来源上限。
+            clearTimeout(handshakeTimer)
             return send(socket, {
               t: 'need_code',
               attemptsLeft: Math.max(0, MAX_CODE_ATTEMPTS - target.codeAttempts),
             })
           }
+          if (String(frame.code).length > 8) return fail('bad_frame', '验证码长度非法')
           if (!checkCode(target, socket, frame.code, peer)) return
         }
         role = 'phone'
         entry = target
+        authenticated()
         admitPhone(target, socket, peer, phoneId)
         return
       }
@@ -1969,11 +2166,11 @@ wss.on('connection', (socket, request) => {
             entry = null
             return send(socket, { t: 'error', code: 'no_room', message: '房间已失效，请重新开启远程控制' })
           }
-          rotateKey(entry)
-          // 与建房同一条规矩：给了就必须合法，否则「刷新」会把一个坏码带进新房
+          // 先校验再换钥：非法请求不能作废当前链接或踢掉已接入手机。
           if (frame.code && !isValidRoomCode(frame.code)) {
             return send(socket, { t: 'error', code: 'invalid_code', message: '房间验证码必须是 6 位数字' })
           }
+          rotateKey(entry)
           // 验证码跟着链接一起换：链接既然作废了，同一个验证码也不该继续有效
           entry.code = String(frame.code ?? entry.code).trim()
           entry.codeAttempts = 0
@@ -1995,12 +2192,13 @@ wss.on('connection', (socket, request) => {
         }
         case 'index': {
           if (!entry) break
-          entry.tabs = Array.isArray(frame.tabs) ? frame.tabs : []
+          entry.tabs = cleanTabs(frame.tabs)
           if (entry.phone) send(entry.phone, { t: 'index', tabs: entry.tabs })
           break
         }
         case 'data': {
           if (!entry?.phone) break // 没有手机时不转发，也就不必解析 payload
+          if (!isValidTab(frame.tab)) return send(socket, { t: 'error', code: 'bad_frame', message: 'tab 名称不合法' })
           send(entry.phone, { t: 'data', tab: frame.tab, payload: frame.payload })
           break
         }
@@ -2201,6 +2399,7 @@ wss.on('connection', (socket, request) => {
       }
       if (!checkCode(entry, socket, frame.code, peer)) return
       entry.codeAttempts = 0
+      authenticated()
       role = 'phone'
       // 身份在 hello 阶段已登记（auth 帧不带 phone_id），这里直接取
       admitPhone(entry, socket, peer, phoneIds.get(socket) ?? phoneIdFor(socket, {}))
@@ -2227,6 +2426,7 @@ wss.on('connection', (socket, request) => {
       }
       if (frame.t !== 'data') return
       if (!entry) return
+      if (!isValidTab(frame.tab)) return fail('bad_frame', 'tab 名称不合法')
       // payload 是密文，relay 不解析；只读房间的命令请求也走 data，
       // 由桌面 Rust 解密后按三档策略决定是否执行。
       if (!entry.device) return fail('no_device', '桌面端已离线')
@@ -2239,6 +2439,9 @@ wss.on('connection', (socket, request) => {
   }
 
   socket.on('close', () => {
+    // 未完成认证就断开：把来源的未认证计数还回去，并停掉握手超时。
+    releasePending()
+    clearTimeout(handshakeTimer)
     // 摘在线表：只删自己这一条。同设备重连（新 socket 已登记）时不能删，
     // 否则广播会漏掉正在用的那台机器——表现是「推送成功但别的电脑没反应」。
     if (role === 'device' && deviceSockets.get(deviceId) === socket) {
@@ -2278,6 +2481,10 @@ function linkOf(entry, requestHost) {
   return { room: entry.room, key: entry.key, publicKey: entry.publicKey, url: `${base}/r/${entry.room}#${entry.key}` }
 }
 
+// 慢速 HTTP（slowloris）：Node 默认要等 60s 才放弃一个没发完的请求头。
+// 本服务没有走 HTTP 的大上传（会话包走 WS），请求都很短，收紧到 20s/60s。
+server.headersTimeout = 20_000
+server.requestTimeout = 60_000
 server.listen(PORT, HOST, () => {
   log.info('started', { version: PROTOCOL_VERSION, reason: `http://${HOST}:${PORT}` })
   log.info('started', { reason: `房间上限 ${MAX_ROOMS}，设备 ${registry.count()} 台，注册${registry.enrollmentOpen() ? '开放' : '已关闭'}` })

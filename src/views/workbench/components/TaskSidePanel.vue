@@ -44,6 +44,8 @@ const props = defineProps<{
    */
   workspace?: string
   remoteScope?: RemoteFileScope
+  /** 胶囊与副窗口共用的会话变更统计。 */
+  changes?: import('@/views/workbench/composables/use-session-changes').SessionChangesView
   /** Git tab 打开时要定位的文件（工具卡路径按钮写入，GitPanel 消费后自持） */
   gitPreselectPath?: string
   /** 仅项目级 tab（项目文件 / Git）：无会话宿主（欢迎态）用，子智能体与终端不渲染 */
@@ -136,6 +138,7 @@ const ALL_TABS: Array<{ key: SidePanelKey; labelKey: string; icon: string }> = [
 const allowedTabs = computed(() =>
   ALL_TABS.filter((tab) => {
     if (tab.key === 'preview' && props.remoteScope) return false
+    if (tab.key === 'changes') return !!props.changes
     return props.projectOnly ? tab.key === 'files' || tab.key === 'git' || tab.key === 'preview' : true
   }),
 )
@@ -168,7 +171,7 @@ function tabCount(key: SidePanelKey): number {
  */
 async function switchTo(tab: SidePanelKey): Promise<boolean> {
   if (sessionUi.value.sideTab === tab) return true
-  if ((sessionUi.value.sideTab === 'files' || sessionUi.value.sideTab === 'changes') && sessionUi.value.fileDraftDirty) {
+  if (['files', 'changes'].includes(sessionUi.value.sideTab) && sessionUi.value.fileDraftDirty) {
     const confirmed = await confirmDialog({
       title: t('omp.fileViewUnsavedTitle'),
       message: t('omp.fileViewUnsavedMessage'),
@@ -194,7 +197,7 @@ function onAddCommand(item: MyDropdownItem): void {
 /** 关掉单个面板：它要是当前激活的，先把草稿确认掉；返回 false 表示用户取消 */
 async function confirmClosePanel(tab: SidePanelKey): Promise<boolean> {
   // 文件面板与本会话预览都确认，不论它是不是当前激活：关闭会卸载，草稿不会自己回来。
-  if ((tab !== 'files' && tab !== 'changes') || !sessionUi.value.fileDraftDirty) return true
+  if (!['files', 'changes'].includes(tab) || !sessionUi.value.fileDraftDirty) return true
   const confirmed = await confirmDialog({
     title: t('omp.fileViewUnsavedTitle'),
     message: t('omp.fileViewUnsavedMessage'),
@@ -215,7 +218,8 @@ function closePanel(tab: SidePanelKey): void {
 
 /** 关闭整个副窗口：面板列表一起清空（草稿确认口径同上） */
 function closeWindow(): void {
-  void confirmClosePanel('files').then((confirmed) => {
+  // 草稿可能在任何 files/changes 面板里：按已开面板传参，别让「当前激活的是 git」绕过确认。
+  void confirmClosePanel(sessionUi.value.sideTabs.includes('changes') ? 'changes' : 'files').then((confirmed) => {
     if (!confirmed) return
     sessionUi.value.sideTabs = []
     sessionUi.value.sideTab = ''
@@ -422,12 +426,17 @@ function focusRun(id: string): void {
       </div>
 
       <!-- 本会话变更：工具执行记录驱动，不依赖 Git；预览仍复用同一文件面板。 -->
-      <div v-else-if="!props.projectOnly && sessionUi.sideTab === 'changes'" class="side-pane" role="tabpanel">
+      <div v-else-if="sessionUi.sideTab === 'changes'" class="side-pane" role="tabpanel">
         <SessionChangesPanel
+          v-if="props.changes"
           :session="props.session ?? null"
           :workspace="props.workspace"
           :remote-scope="props.remoteScope"
+          :changes="props.changes"
+          :preselect="sessionUi.changePreselect"
+          :request="sessionUi.changeRequest"
           @dirty-change="sessionUi.fileDraftDirty = $event"
+          @consume-preselect="sessionUi.changePreselect = null"
         />
       </div>
 
@@ -468,6 +477,11 @@ function focusRun(id: string): void {
  * （--glass-bg-popup）：它是常驻界面，该跟主框、侧栏一起受「界面实心度」
  * 滑杆控制；此前用 popup 族会跟着弹窗实心度走，两边调滑杆时各变各的。
  *
+ * **不加 backdrop-filter**：主窗口卡片（workbench/index.vue 的 .session-stream）
+ * 是「半透明底直接透出壁纸」的透出态，副窗口再糊一层磨砂就与主窗口不成套
+ * （用户 2026-12-09 报「主副窗口背景不统一」）。要玻璃感就调界面实心度，
+ * 模糊只保留在顶栏状态卡与底部输入栏两条浮卡上。
+ *
  * 宽度完全交给宿主（workbench/index.vue 的 grid 列宽 + 分隔条拖拽）决定。
  * 此前这里写死 `width: 40%` + `max-width: 520px`：窄窗口下上限先命中，
  * 比例从未真正生效，副窗口被硬顶在 520px —— 看上去「跟主窗口差不多宽」。
@@ -484,7 +498,6 @@ function focusRun(id: string): void {
   border: 1px solid var(--glass-border);
   border-radius: $radius-lg;
   background: var(--surface-translucent);
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   box-shadow: var(--glass-highlight), var(--shadow-sm);
   font-size: $fs-xs;
   transition: background $duration-base $ease-out, border-color $duration-base $ease-out;

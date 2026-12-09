@@ -16,10 +16,10 @@ mod adapters;
 pub mod auth_flow;
 mod auth_presets;
 mod extract;
-mod script;
-mod scripts;
 pub mod minimax_credit;
 pub mod minimax_reset;
+mod script;
+mod scripts;
 pub mod step;
 pub mod zai_oauth;
 pub mod zcode_reset;
@@ -31,8 +31,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{Emitter, Manager};
 
-use extract::{normalize, number_at, text_at, timestamp_to_rfc3339};
 use crate::lock_util::lock;
+use extract::{normalize, number_at, text_at, timestamp_to_rfc3339};
 
 /// 声明式 HTTP 超时夹取范围（秒）：下限免得立刻超时，上限免得一个源把轮询挂住
 const TIMEOUT_BOUNDS: (u64, u64) = (1, 60);
@@ -520,7 +520,6 @@ pub fn account_profile_for_provider_installed(provider_id: &str) -> String {
     }
 }
 
-
 /* ---------- 模板变量 ---------- */
 
 /// `{{apiKey}} / {{baseUrl}} / {{providerId}}` + `extraVars` 与登录器变量的替换。
@@ -629,7 +628,9 @@ fn parse_declared_requests(script: &str) -> Result<Vec<DeclaredRequest>, String>
             continue;
         }
         // 块在第一个非 `// ` 前缀的行结束：JSON 之后的代码就是提取逻辑
-        let Some(payload) = line.strip_prefix("//") else { break };
+        let Some(payload) = line.strip_prefix("//") else {
+            break;
+        };
         let payload = payload.trim();
         if payload.is_empty() {
             continue;
@@ -639,7 +640,9 @@ fn parse_declared_requests(script: &str) -> Result<Vec<DeclaredRequest>, String>
             .map_err(|error| format!("脚本第 {line_no} 行的接口声明不是合法 JSON：{error}"))?;
         let name = request.name.trim();
         if name.is_empty() {
-            return Err(format!("脚本第 {line_no} 行的接口声明缺少 name（响应合并对象用它做键）"));
+            return Err(format!(
+                "脚本第 {line_no} 行的接口声明缺少 name（响应合并对象用它做键）"
+            ));
         }
         if name == ERRORS_KEY {
             return Err(format!(
@@ -647,7 +650,9 @@ fn parse_declared_requests(script: &str) -> Result<Vec<DeclaredRequest>, String>
             ));
         }
         if requests.iter().any(|item| item.name.trim() == name) {
-            return Err(format!("脚本第 {line_no} 行的接口名「{name}」重复：每个接口的名字要唯一"));
+            return Err(format!(
+                "脚本第 {line_no} 行的接口名「{name}」重复：每个接口的名字要唯一"
+            ));
         }
         if request.url.trim().is_empty() {
             return Err(format!("脚本第 {line_no} 行的接口「{name}」没有 url"));
@@ -756,14 +761,18 @@ async fn run_single_declarative(
         snapshot.account_label = account;
     }
     for (index, metric_spec) in spec.metrics.iter().enumerate() {
-        snapshot.metrics.push(extract_metric(&root, metric_spec, index));
+        snapshot
+            .metrics
+            .push(extract_metric(&root, metric_spec, index));
     }
     // 补充指标走同一条解析链路（`extract_metric` 本就是纯函数），
     // 不另写一套取值逻辑——两套必然漂移。
     // key 命名空间与主配额分开：补充指标的 key 允许与主配额重名
     // （如两家都有 "week"），快照内唯一性只在其所属数组内要求。
     for (index, metric_spec) in spec.supplements.iter().enumerate() {
-        snapshot.supplements.push(extract_metric(&root, metric_spec, index));
+        snapshot
+            .supplements
+            .push(extract_metric(&root, metric_spec, index));
     }
     Ok((snapshot, root))
 }
@@ -847,7 +856,9 @@ async fn fetch_one(
         "POST" => reqwest::Method::POST,
         other => return Err(format!("{where_}不支持的请求方法：{other}")),
     };
-    let timeout = request.timeout_sec.clamp(TIMEOUT_BOUNDS.0, TIMEOUT_BOUNDS.1);
+    let timeout = request
+        .timeout_sec
+        .clamp(TIMEOUT_BOUNDS.0, TIMEOUT_BOUNDS.1);
     let mut builder = crate::http::client()
         .request(method, &url)
         .timeout(Duration::from_secs(timeout));
@@ -866,10 +877,18 @@ async fn fetch_one(
     }
     // 校验已在 validate_request 做过，这里只管拼装
     for (name, value) in &request.headers {
-        builder = builder.header(name.as_str(), render_template(value, source, credential, login_vars));
+        builder = builder.header(
+            name.as_str(),
+            render_template(value, source, credential, login_vars),
+        );
     }
     if !request.body.trim().is_empty() {
-        builder = builder.body(render_template(&request.body, source, credential, login_vars));
+        builder = builder.body(render_template(
+            &request.body,
+            source,
+            credential,
+            login_vars,
+        ));
     }
 
     let response = builder
@@ -890,7 +909,10 @@ async fn fetch_one(
         // 截断到 200 字符：错误串一路显示到悬浮面板，整页 HTML 会刷屏。
         if matches!(status.as_u16(), 401 | 403) {
             let snippet: String = text.chars().take(200).collect();
-            return Err(format!("配额接口返回 HTTP {status}：{}", crate::redact::scrub(&snippet)));
+            return Err(format!(
+                "配额接口返回 HTTP {status}：{}",
+                crate::redact::scrub(&snippet)
+            ));
         }
         return Err(format!("配额接口返回 HTTP {status}"));
     }
@@ -958,10 +980,15 @@ fn apply_script_output(snapshot: &mut QuotaSnapshot, out: script::ScriptOutput) 
 ///
 /// 只要快照、不要调试信息的调用方（轮询 / 托盘）用这个；设置页「试查询」走
 /// [`query_traced`]，多拿一份原始响应与脚本日志。
-pub async fn query(source: &QuotaSource, app: Option<&tauri::AppHandle>) -> Result<QuotaSnapshot, String> {
+pub async fn query(
+    source: &QuotaSource,
+    app: Option<&tauri::AppHandle>,
+) -> Result<QuotaSnapshot, String> {
     // 轮询 / 托盘不要请求预览：preview_requests 要 clone 整份脚本、解析声明块、
     // 渲染模板再 collect，一轮全做完了又被这里丢掉——30 秒一轮 × 每个启用源。
-    query_traced_inner(source, app, false).await.map(|trace| trace.snapshot)
+    query_traced_inner(source, app, false)
+        .await
+        .map(|trace| trace.snapshot)
 }
 
 /// 同 [`query`]，另带脚本调试信息（原始响应、日志、结构化错误、请求预览）。
@@ -1013,8 +1040,18 @@ async fn query_traced_inner(
     // 这里**只读**、不写回 `source.international`：`query_traced_inner` 拿的是不可变引用，
     // 且那个字段现在只是 preset 的派生缓存（设置页 `applyPreset` 已同步），
     // 唯一真相源是 preset。适配器内部按需反推即可。
-    let step_site = adapters::is_step_preset(&source.preset).then(|| adapters::step_international(&source.preset));
-    let (mut snapshot, raw) = run_query_with_reauth(source, app, &credential, &script, &login_vars, &profile, step_site).await?;
+    let step_site = adapters::is_step_preset(&source.preset)
+        .then(|| adapters::step_international(&source.preset));
+    let (mut snapshot, raw) = run_query_with_reauth(
+        source,
+        app,
+        &credential,
+        &script,
+        &login_vars,
+        &profile,
+        step_site,
+    )
+    .await?;
     let mut logs = Vec::new();
     let mut script_error = None;
     if !script.trim().is_empty() {
@@ -1042,7 +1079,9 @@ async fn query_traced_inner(
     }
     // 快照带上档案：前端要按它调账号级取数命令（券 / 积分 / 重置次数）
     snapshot.account_profile = profile.clone();
-    snapshot.capture_template = capture_template_profile(&source.preset).unwrap_or_default().to_string();
+    snapshot.capture_template = capture_template_profile(&source.preset)
+        .unwrap_or_default()
+        .to_string();
     normalize(&mut snapshot);
     Ok(QuotaQueryTrace {
         snapshot,
@@ -1097,13 +1136,19 @@ async fn run_query_with_reauth(
     profile: &str,
     step_site: Option<bool>,
 ) -> Result<(QuotaSnapshot, Value), String> {
-    let result = run_query_once(source, app, credential, script, login_vars, profile, step_site).await;
+    let result = run_query_once(
+        source, app, credential, script, login_vars, profile, step_site,
+    )
+    .await;
     let uses_auth_flow = !source.auth_flow.trim().is_empty();
     let unauthorized = matches!(&result, Err(error) if is_unauthorized(error));
     if !uses_auth_flow || !unauthorized {
         return result;
     }
-    log::info!("[配额登录器] {} 会话失效，强制重登后重试", source.provider_id);
+    log::info!(
+        "[配额登录器] {} 会话失效，强制重登后重试",
+        source.provider_id
+    );
     auth_flow::clear_session(profile);
     let renewed = match auth_flow_session(source, app, true).await {
         Ok(value) => value,
@@ -1114,7 +1159,17 @@ async fn run_query_with_reauth(
     };
     // 重登后 extra vars 可能变（换了账号），一并刷新
     let renewed_vars = auth_flow_extra_vars(source);
-    match run_query_once(source, app, &renewed, script, &renewed_vars, profile, step_site).await {
+    match run_query_once(
+        source,
+        app,
+        &renewed,
+        script,
+        &renewed_vars,
+        profile,
+        step_site,
+    )
+    .await
+    {
         Ok(value) => Ok(value),
         Err(error) => Err(format!("登录态已失效，重新登录后仍查询失败：{error}")),
     }
@@ -1237,7 +1292,9 @@ async fn resolve_credential(source: &QuotaSource, app: Option<&tauri::AppHandle>
     // （不在这里 escalate：凭据取不到与查询失败是两件事，混在一起会让
     //  「密码错了」与「网络不通」共用一句文案）
     if !source.auth_flow.trim().is_empty() {
-        return auth_flow_session(source, app, false).await.unwrap_or_default();
+        return auth_flow_session(source, app, false)
+            .await
+            .unwrap_or_default();
     }
     if source.credential == "accountToken" {
         // 登录抓取的官网 token：按**账号档案**从应用私有目录取
@@ -1272,8 +1329,7 @@ async fn auth_flow_session(
 ) -> Result<String, String> {
     use auth_flow::{SessionInject, SessionSource};
     let preset = source.auth_flow.trim();
-    let flow = auth_presets::flow(preset)
-        .ok_or_else(|| format!("未知登录器预设：{preset}"))?;
+    let flow = auth_presets::flow(preset).ok_or_else(|| format!("未知登录器预设：{preset}"))?;
     if source.account_username.trim().is_empty() || source.account_password.trim().is_empty() {
         return Err("未填写账号或密码".into());
     }
@@ -1312,7 +1368,6 @@ fn auth_flow_extra_vars(source: &QuotaSource) -> BTreeMap<String, String> {
         .map(|session| session.extra_vars)
         .unwrap_or_default()
 }
-
 
 /// 按查询模板给出默认端点根地址（源里 `baseUrl` 为空时用）。
 ///
@@ -1698,7 +1753,12 @@ pub async fn quota_script_vars(
             value: value.clone(),
             origin: "extra".into(),
             secret: false,
-            note: if value.trim().is_empty() { "值为空" } else { "" }.to_string(),
+            note: if value.trim().is_empty() {
+                "值为空"
+            } else {
+                ""
+            }
+            .to_string(),
         });
     }
     // `preset` 参数只用于让前端能按模板提示：脚本与请求预览都从 `source` 推导，
@@ -1763,7 +1823,9 @@ pub async fn quota_login_profile(
     let profile = login_profile_of(&source, bound);
     Ok(QuotaLoginProfile {
         profile,
-        template: capture_template_profile(&source.preset).unwrap_or_default().to_string(),
+        template: capture_template_profile(&source.preset)
+            .unwrap_or_default()
+            .to_string(),
     })
 }
 
@@ -1787,7 +1849,10 @@ pub async fn quota_refresh_all(app: tauri::AppHandle) -> Result<(), String> {
         .await
         .map_err(|error| format!("读取配额配置任务异常：{error}"))?
         .map_err(|error| format!("读取配额配置失败：{error}"))?;
-    let enabled: Vec<QuotaSource> = sources.into_iter().filter(|source| source.enabled).collect();
+    let enabled: Vec<QuotaSource> = sources
+        .into_iter()
+        .filter(|source| source.enabled)
+        .collect();
     if enabled.is_empty() {
         return Ok(());
     }
@@ -1817,16 +1882,21 @@ pub async fn quota_refresh_all(app: tauri::AppHandle) -> Result<(), String> {
                 };
                 failed.error = error;
                 failed.account_profile = account_profile_of(source);
-                failed.capture_template = capture_template_profile(&source.preset).unwrap_or_default().to_string();
+                failed.capture_template = capture_template_profile(&source.preset)
+                    .unwrap_or_default()
+                    .to_string();
                 snapshots.push(failed);
             }
         }
     }
     // primary 沿用上次广播值（它来自主窗口的默认模型选择，Rust 不掌握）
     let last = crate::tray::last_quota();
-    let primary = last
-        .as_ref()
-        .and_then(|payload| payload.get("primary").and_then(Value::as_str).map(str::to_string));
+    let primary = last.as_ref().and_then(|payload| {
+        payload
+            .get("primary")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    });
     // 展示口径同样沿用上次广播：缺了它 DisplayMode 会兜底成「已用」，
     // 于是用户选了「剩余量」却在这条刷新路径上被悄悄翻回去（托盘文案与颜色都跟着变）。
     let display_mode = last
@@ -1887,10 +1957,19 @@ mod tests {
             preset: adapters::PRESET_NEWAPI_ACCOUNT.into(),
             ..Default::default()
         }];
-        assert!(migrate_newapi_account_preset(&mut sources), "废弃预设应被改写");
+        assert!(
+            migrate_newapi_account_preset(&mut sources),
+            "废弃预设应被改写"
+        );
         assert_eq!(sources[0].preset, adapters::PRESET_NEWAPI);
-        assert_eq!(sources[0].auth_flow, crate::quota::auth_presets::NEWAPI_ENCRYPTED);
-        assert!(!migrate_newapi_account_preset(&mut sources), "迁过一次不再改写");
+        assert_eq!(
+            sources[0].auth_flow,
+            crate::quota::auth_presets::NEWAPI_ENCRYPTED
+        );
+        assert!(
+            !migrate_newapi_account_preset(&mut sources),
+            "迁过一次不再改写"
+        );
         // 用户手填过别的登录器预设时不覆盖
         let mut manual = vec![QuotaSource {
             preset: adapters::PRESET_NEWAPI_ACCOUNT.into(),
@@ -1912,7 +1991,10 @@ mod tests {
             ..Default::default()
         }];
         assert!(migrate_newapi_account_preset(&mut with_default));
-        assert_eq!(with_default[0].extractor, "", "旧默认脚本应被清空，让自适应版接管");
+        assert_eq!(
+            with_default[0].extractor, "",
+            "旧默认脚本应被清空，让自适应版接管"
+        );
         let mut hand_edited = vec![QuotaSource {
             preset: adapters::PRESET_NEWAPI_ACCOUNT.into(),
             extractor: "// 手改\nfunction extract(r){return{metrics:[]}}".into(),
@@ -1931,7 +2013,10 @@ mod tests {
                 account_password: stored,
                 ..Default::default()
             }];
-            assert!(!decrypt_source_passwords(&mut sources), "密文不该再触发落盘");
+            assert!(
+                !decrypt_source_passwords(&mut sources),
+                "密文不该再触发落盘"
+            );
             assert_eq!(sources[0].account_password, "plain-secret");
         }
     }
@@ -1943,7 +2028,6 @@ mod tests {
         assert!(!decrypt_source_passwords(&mut sources));
         assert_eq!(sources[0].account_password, "");
     }
-
 
     #[test]
     fn source_defaults_disable_itself() {
@@ -1984,12 +2068,23 @@ mod tests {
         }]"#;
         let parsed: Vec<QuotaSource> = serde_json::from_str(json).unwrap();
         assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].extra_vars.get("userId").map(String::as_str), Some("42"));
+        assert_eq!(
+            parsed[0].extra_vars.get("userId").map(String::as_str),
+            Some("42")
+        );
         assert_eq!(parsed[0].request.metrics[0].remaining.scale, Some(0.000002));
         // 写回磁盘的形状必须还能读回来（配置是长期资产，不能只在内存里活一轮）
-        let back: Vec<QuotaSource> = serde_json::from_str(&serde_json::to_string(&parsed).unwrap()).unwrap();
+        let back: Vec<QuotaSource> =
+            serde_json::from_str(&serde_json::to_string(&parsed).unwrap()).unwrap();
         assert_eq!(back[0].provider_id, "relay");
-        assert_eq!(back[0].request.headers.get("New-Api-User").map(String::as_str), Some("{{userId}}"));
+        assert_eq!(
+            back[0]
+                .request
+                .headers
+                .get("New-Api-User")
+                .map(String::as_str),
+            Some("{{userId}}")
+        );
     }
 
     /// 外部落盘的真实配置全字段形状（含 null scale / 空 headers 的显式写法）：
@@ -2024,7 +2119,10 @@ mod tests {
         assert!(parsed.iter().all(|source| source.enabled));
         let openrouter = &parsed[1];
         assert_eq!(openrouter.request.url, "{{baseUrl}}/credits");
-        assert_eq!(openrouter.request.metrics[0].used.paths, ["data.total_usage"]);
+        assert_eq!(
+            openrouter.request.metrics[0].used.paths,
+            ["data.total_usage"]
+        );
         assert_eq!(openrouter.request.metrics[0].remaining.scale, None);
     }
 
@@ -2036,12 +2134,23 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            render_template("{{baseUrl}}/api/x?id={{providerId}}", &source, "K", &Default::default()),
+            render_template(
+                "{{baseUrl}}/api/x?id={{providerId}}",
+                &source,
+                "K",
+                &Default::default()
+            ),
             "https://example.com/api/x?id=my-provider"
         );
-        assert_eq!(render_template("Bearer {{apiKey}}", &source, "K", &Default::default()), "Bearer K");
+        assert_eq!(
+            render_template("Bearer {{apiKey}}", &source, "K", &Default::default()),
+            "Bearer K"
+        );
         source.extra_vars.insert("userId".into(), "42".into());
-        assert_eq!(render_template("u={{userId}}", &source, "K", &Default::default()), "u=42");
+        assert_eq!(
+            render_template("u={{userId}}", &source, "K", &Default::default()),
+            "u=42"
+        );
     }
 
     #[test]
@@ -2138,9 +2247,15 @@ mod tests {
         assign_account_profiles(&mut sources);
         // 换顺序后重算：已分配的档案不许易主
         sources.reverse();
-        assert!(!assign_account_profiles(&mut sources), "已分配的档案不该被重算改掉");
+        assert!(
+            !assign_account_profiles(&mut sources),
+            "已分配的档案不该被重算改掉"
+        );
         // 换顺序后两个档案各归各家：先拿到内置档案的那个保住它，另一个保住 provider id
-        let zhipu_wu = sources.iter().find(|s| s.provider_id == "zhipu-wu").unwrap();
+        let zhipu_wu = sources
+            .iter()
+            .find(|s| s.provider_id == "zhipu-wu")
+            .unwrap();
         assert_eq!(zhipu_wu.account_profile, "zcode");
         let zhipu_plan = sources
             .iter()
@@ -2184,7 +2299,9 @@ mod tests {
         ]"#;
         let mut sources: Vec<QuotaSource> = serde_json::from_str(json).unwrap();
         // 存量文件没有这个字段：解析出来必须是空串，交给分配逻辑兜底
-        assert!(sources.iter().all(|source| source.account_profile.is_empty()));
+        assert!(sources
+            .iter()
+            .all(|source| source.account_profile.is_empty()));
         assign_account_profiles(&mut sources);
         let profile_of = |id: &str| {
             sources
@@ -2223,7 +2340,10 @@ mod tests {
         );
         // 再分配一次不该有任何变化（读配置每次都会调它）
         let mut again = round_trip;
-        assert!(!assign_account_profiles(&mut again), "第二次读取不该改动已有档案");
+        assert!(
+            !assign_account_profiles(&mut again),
+            "第二次读取不该改动已有档案"
+        );
     }
 
     /// 现代配置（已有源绑了档案）里新加的源**一律用自己的 provider id**：
@@ -2256,10 +2376,7 @@ mod tests {
     /// 这是模型页徽标与转发器取 JWT 的共同入口，两头必须一致。
     #[test]
     fn provider_profile_resolution_maps_registry_and_falls_back() {
-        let dir = std::env::temp_dir().join(format!(
-            "ompdesktop-profile-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("ompdesktop-profile-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("quota-sources.json");
         let json = r#"[
@@ -2275,7 +2392,10 @@ mod tests {
         assert_eq!(resolve_profile_at(&path, "zhipu-coding-plan"), "zcode");
         assert_eq!(resolve_profile_at(&path, "zhipu-wu"), "zhipu-wu");
         // 绑定查询要能区分「配置里有这条源」与「没有」：前者即使绑到自己也要如实返回
-        assert_eq!(bound_profile_at(&path, "zhipu-wu"), Some("zhipu-wu".to_string()));
+        assert_eq!(
+            bound_profile_at(&path, "zhipu-wu"),
+            Some("zhipu-wu".to_string())
+        );
         assert_eq!(bound_profile_at(&path, "openrouter"), None);
         // 显式绑到别的名字：解析结果必须听配置的，不按 id 猜
         assert_eq!(resolve_profile_at(&path, "minimax"), "minimax-wu");
@@ -2325,7 +2445,10 @@ mod tests {
             account_profile: "custom".into(),
             ..second.clone()
         };
-        assert_eq!(login_profile_of(&explicit, Some("zhipu-wu".into())), "custom");
+        assert_eq!(
+            login_profile_of(&explicit, Some("zhipu-wu".into())),
+            "custom"
+        );
         // 配置里有源但档案为空（理论上分配时已填）：用自己的 provider id
         assert_eq!(login_profile_of(&second, Some(String::new())), "zhipu-wu");
     }
@@ -2352,9 +2475,11 @@ function extract(response) { return { metrics: [] } }
     /// 没有声明块 = 空清单（调用方据此回落单请求老路径）。
     #[test]
     fn declared_requests_absent_yields_empty() {
-        assert!(parse_declared_requests("function extract(r) { return { metrics: [] } }")
-            .unwrap()
-            .is_empty());
+        assert!(
+            parse_declared_requests("function extract(r) { return { metrics: [] } }")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// 坏 JSON 报第几行：声明块在脚本最顶部，不带行号用户得逐行对。
@@ -2369,7 +2494,8 @@ function extract(response) { return { metrics: [] } }
     /// name 缺失 / 重复 / 撞保留键都要说清是哪个名字。
     #[test]
     fn declared_requests_reject_bad_names() {
-        let missing = parse_declared_requests("// @quota-requests\n// {\"url\":\"/a\"}\n").expect_err("缺 name");
+        let missing = parse_declared_requests("// @quota-requests\n// {\"url\":\"/a\"}\n")
+            .expect_err("缺 name");
         assert!(missing.contains("name"), "{missing}");
 
         let dup = parse_declared_requests(
@@ -2382,9 +2508,13 @@ function extract(response) { return { metrics: [] } }
             "// @quota-requests\n// {\"name\":\"$errors\",\"url\":\"/a\"}\n",
         )
         .expect_err("保留键");
-        assert!(reserved.contains("$errors") && reserved.contains("保留"), "{reserved}");
+        assert!(
+            reserved.contains("$errors") && reserved.contains("保留"),
+            "{reserved}"
+        );
 
-        let no_url = parse_declared_requests("// @quota-requests\n// {\"name\":\"a\"}\n").expect_err("缺 url");
+        let no_url = parse_declared_requests("// @quota-requests\n// {\"name\":\"a\"}\n")
+            .expect_err("缺 url");
         assert!(no_url.contains("url"), "{no_url}");
     }
 
@@ -2393,9 +2523,19 @@ function extract(response) { return { metrics: [] } }
     #[test]
     fn token_placeholder_renders_same_credential() {
         let source = QuotaSource::default();
-        let header = render_template("Authorization: Bearer {{token}}", &source, "sk-secret", &Default::default());
+        let header = render_template(
+            "Authorization: Bearer {{token}}",
+            &source,
+            "sk-secret",
+            &Default::default(),
+        );
         assert_eq!(header, "Authorization: Bearer sk-secret");
-        let key = render_template("X-Api-Key: {{apiKey}}", &source, "sk-secret", &Default::default());
+        let key = render_template(
+            "X-Api-Key: {{apiKey}}",
+            &source,
+            "sk-secret",
+            &Default::default(),
+        );
         assert_eq!(key, "X-Api-Key: sk-secret");
     }
 
@@ -2412,7 +2552,10 @@ function extract(response) { return { metrics: [] } }
             let error = fetch_one(&source, &request, "sk-secret", &Default::default())
                 .await
                 .expect_err("凭据进 URL 必须被拒");
-            assert!(error.contains("接口「balance」"), "要带上是哪个接口：{error}");
+            assert!(
+                error.contains("接口「balance」"),
+                "要带上是哪个接口：{error}"
+            );
             assert!(error.contains(placeholder), "{error}");
         }
     }
@@ -2426,7 +2569,9 @@ function extract(response) { return { metrics: [] } }
             url: "  ".into(),
             ..Default::default()
         };
-        let error = fetch_one(&source, &empty, "k", &Default::default()).await.expect_err("空 URL");
+        let error = fetch_one(&source, &empty, "k", &Default::default())
+            .await
+            .expect_err("空 URL");
         assert!(error.contains("未配置查询地址"), "{error}");
 
         let bad = DeclaredRequest {
@@ -2435,7 +2580,9 @@ function extract(response) { return { metrics: [] } }
             method: "DELETE".into(),
             ..Default::default()
         };
-        let error = fetch_one(&source, &bad, "k", &Default::default()).await.expect_err("坏方法");
+        let error = fetch_one(&source, &bad, "k", &Default::default())
+            .await
+            .expect_err("坏方法");
         assert!(error.contains("DELETE"), "{error}");
     }
 
@@ -2459,7 +2606,9 @@ function extract(response) { return { metrics: [] } }
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             loop {
-                let Ok((mut stream, _)) = listener.accept().await else { break };
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
                 tokio::spawn(async move {
                     let mut buffer = [0u8; 2048];
                     let read = stream.read(&mut buffer).await.unwrap_or(0);
@@ -2514,7 +2663,10 @@ function extract(response) { return { metrics: [] } }
         assert_eq!(previews.len(), 2);
         // baseUrl 尾斜杠要去掉：留着会出现 //api
         assert_eq!(previews[0].url, "https://relay.example.com/api/self");
-        assert_eq!(previews[0].headers.get("X-User").map(String::as_str), Some("42"));
+        assert_eq!(
+            previews[0].headers.get("X-User").map(String::as_str),
+            Some("42")
+        );
         assert_eq!(previews[0].method, "GET", "没写 method 兜底成 GET");
         assert_eq!(previews[1].method, "POST");
         assert_eq!(previews[1].body, r#"{"k":"42"}"#);
@@ -2534,7 +2686,11 @@ function extract(response) { return { metrics: [] } }
         .to_string();
         let previews = preview_requests(&source, "sk-secret", &Default::default());
         assert_eq!(previews.len(), 1);
-        assert!(previews[0].error.contains("不能放"), "{}", previews[0].error);
+        assert!(
+            previews[0].error.contains("不能放"),
+            "{}",
+            previews[0].error
+        );
     }
 
     /// 单请求模式（脚本里删掉了声明块）也有一条预览，取「通用配置」那个地址。
@@ -2634,7 +2790,10 @@ function extract(response) { return { metrics: [] } }
         merged.insert(ERRORS_KEY.to_string(), Value::Object(errors));
         let value = Value::Object(merged);
         assert_eq!(value["balance"]["quota"], 500000, "成功的接口要保留");
-        assert_eq!(value[ERRORS_KEY]["usage"], "配额接口返回 HTTP 404 Not Found");
+        assert_eq!(
+            value[ERRORS_KEY]["usage"],
+            "配额接口返回 HTTP 404 Not Found"
+        );
     }
 
     /// 凭据只进请求头：`Authorization` 显式写了就不再自动注入，
@@ -2652,7 +2811,9 @@ function extract(response) { return { metrics: [] } }
                 let read = stream.read(&mut buffer).await.unwrap_or(0);
                 let _ = tx.send(String::from_utf8_lossy(&buffer[..read]).to_string());
                 let _ = stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
                     .await;
             }
         });
@@ -2665,11 +2826,14 @@ function extract(response) { return { metrics: [] } }
                 .collect(),
             ..Default::default()
         };
-        fetch_one(&source, &request, "sk-secret", &Default::default()).await.expect("应成功");
+        fetch_one(&source, &request, "sk-secret", &Default::default())
+            .await
+            .expect("应成功");
         let seen = rx.await.expect("服务端应收到请求");
         // 头名由 reqwest 归一成小写，凭据值必须原样出现在头里
         assert!(
-            seen.to_ascii_lowercase().contains("authorization: bearer sk-secret"),
+            seen.to_ascii_lowercase()
+                .contains("authorization: bearer sk-secret"),
             "{seen}"
         );
         assert!(!seen.contains("sk-secret/"), "凭据不能出现在请求行：{seen}");
@@ -2801,21 +2965,41 @@ function extract(response) { return { metrics: [] } }
     /// 两份默认脚本：地址各写各自站点，提取逻辑完全一致。
     #[test]
     fn step_default_scripts_differ_only_by_site_address() {
-        let cn = crate::quota::scripts::default_script(adapters::PRESET_STEP, &QuotaSource::default())
-            .expect("国内站应能生成");
-        let intl = crate::quota::scripts::default_script(adapters::PRESET_STEP_INTL, &QuotaSource::default())
-            .expect("国际站应能生成");
-        assert!(cn.contains("api.stepfun.com"), "国内站脚本要写国内域名：{cn}");
+        let cn =
+            crate::quota::scripts::default_script(adapters::PRESET_STEP, &QuotaSource::default())
+                .expect("国内站应能生成");
+        let intl = crate::quota::scripts::default_script(
+            adapters::PRESET_STEP_INTL,
+            &QuotaSource::default(),
+        )
+        .expect("国际站应能生成");
+        assert!(
+            cn.contains("api.stepfun.com"),
+            "国内站脚本要写国内域名：{cn}"
+        );
         assert!(!cn.contains("api.stepfun.ai"), "国内站脚本不该出现国际域名");
         assert!(intl.contains("api.stepfun.ai"), "国际站脚本要写国际域名");
-        assert!(!intl.contains("api.stepfun.com"), "国际站脚本不该出现国内域名");
-        assert!(cn.contains("国内站") && intl.contains("国际站"), "头部要说明站点");
+        assert!(
+            !intl.contains("api.stepfun.com"),
+            "国际站脚本不该出现国内域名"
+        );
+        assert!(
+            cn.contains("国内站") && intl.contains("国际站"),
+            "头部要说明站点"
+        );
         // 提取逻辑一致：去掉头部注释后两份脚本应完全相同
-        let body = |script: &str| script.split("function extract").nth(1).unwrap_or("").to_string();
+        let body = |script: &str| {
+            script
+                .split("function extract")
+                .nth(1)
+                .unwrap_or("")
+                .to_string()
+        };
         assert_eq!(body(&cn), body(&intl), "两站提取逻辑必须一致");
         // 两份都要真能跑
         crate::quota::script::run_extractor(&cn, &serde_json::json!({})).expect("国内站脚本应能跑");
-        crate::quota::script::run_extractor(&intl, &serde_json::json!({})).expect("国际站脚本应能跑");
+        crate::quota::script::run_extractor(&intl, &serde_json::json!({}))
+            .expect("国际站脚本应能跑");
     }
 
     /// **本次修复的回归**：Base URL 没填时，渲染出的 `/api/user/self` 是相对路径，
@@ -2832,11 +3016,21 @@ function extract(response) { return { metrics: [] } }
             url: "{{baseUrl}}/api/user/self".into(),
             ..Default::default()
         };
-        let error = validate_request(&source, &request, &Default::default()).expect_err("相对 URL 必须被拒");
-        assert!(error.contains("不是合法的 URL"), "要说清是 URL 不合法：{error}");
-        assert!(error.contains("/api/user/self"), "要带上渲染出的原串：{error}");
+        let error = validate_request(&source, &request, &Default::default())
+            .expect_err("相对 URL 必须被拒");
+        assert!(
+            error.contains("不是合法的 URL"),
+            "要说清是 URL 不合法：{error}"
+        );
+        assert!(
+            error.contains("/api/user/self"),
+            "要带上渲染出的原串：{error}"
+        );
         assert!(error.contains("Base URL"), "要提示去填 Base URL：{error}");
-        assert!(error.contains("接口「self」"), "多接口时要点名是哪个：{error}");
+        assert!(
+            error.contains("接口「self」"),
+            "多接口时要点名是哪个：{error}"
+        );
     }
 
     /// 协议不是 http/https 时同样提前拒：reqwest 那条路径也只有 "builder error"。
@@ -2850,8 +3044,12 @@ function extract(response) { return { metrics: [] } }
             url: "{{baseUrl}}/api/user/self".into(),
             ..Default::default()
         };
-        let error = validate_request(&source, &request, &Default::default()).expect_err("ftp 必须被拒");
-        assert!(error.contains("只支持 http/https"), "要说明协议不支持：{error}");
+        let error =
+            validate_request(&source, &request, &Default::default()).expect_err("ftp 必须被拒");
+        assert!(
+            error.contains("只支持 http/https"),
+            "要说明协议不支持：{error}"
+        );
     }
 
     /// 合法配置必须放行：中转站的 `New-Api-User` 连字符头名与 Cookie 值都要能过。
@@ -2865,14 +3063,18 @@ function extract(response) { return { metrics: [] } }
             name: "self".into(),
             url: "{{baseUrl}}/api/user/self".into(),
             headers: [
-                ("Cookie".to_string(), "session=MTc5NTA1MjkwMHxE==".to_string()),
+                (
+                    "Cookie".to_string(),
+                    "session=MTc5NTA1MjkwMHxE==".to_string(),
+                ),
                 ("New-Api-User".to_string(), "267".to_string()),
             ]
             .into_iter()
             .collect(),
             ..Default::default()
         };
-        validate_request(&source, &request, &Default::default()).expect("中转站的 Cookie + New-Api-User 组合必须放行");
+        validate_request(&source, &request, &Default::default())
+            .expect("中转站的 Cookie + New-Api-User 组合必须放行");
     }
 
     /// header 值含控制字符时提前拒：reqwest 同样只给 "builder error"。
@@ -2884,10 +3086,13 @@ function extract(response) { return { metrics: [] } }
         };
         let request = DeclaredRequest {
             url: "{{baseUrl}}/api/user/self".into(),
-            headers: [("X-Bad".to_string(), "abc\u{1}def".to_string())].into_iter().collect(),
+            headers: [("X-Bad".to_string(), "abc\u{1}def".to_string())]
+                .into_iter()
+                .collect(),
             ..Default::default()
         };
-        let error = validate_request(&source, &request, &Default::default()).expect_err("控制字符必须被拒");
+        let error =
+            validate_request(&source, &request, &Default::default()).expect_err("控制字符必须被拒");
         assert!(error.contains("X-Bad"), "要点名是哪个头：{error}");
         assert!(error.contains("非法字符"), "要说明原因：{error}");
     }
@@ -2903,7 +3108,8 @@ function extract(response) { return { metrics: [] } }
             url: "{{baseUrl}}/api/user/self?token={{token}}".into(),
             ..Default::default()
         };
-        let error = validate_request(&source, &request, &Default::default()).expect_err("凭据进 URL 必须被拒");
+        let error = validate_request(&source, &request, &Default::default())
+            .expect_err("凭据进 URL 必须被拒");
         assert!(error.contains("不能放 {{token}}"), "要沿用原话术：{error}");
     }
 }

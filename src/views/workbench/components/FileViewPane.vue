@@ -19,7 +19,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useLocale } from '@/composables/useLocale'
 import { MyButton, MyIcon, MyAlert, confirmDialog, toast } from '@/components/MyUI'
 import { readProjectFile, writeProjectFile } from '@/services/omp/file-tree'
-import { readRemoteFile, sameRemoteScope, writeRemoteFile, type RemoteFileScope } from '@/services/omp/remote-dev'
+import { readRemoteFile, remoteGitDiff, remoteGitStatus, sameRemoteScope, writeRemoteFile, type RemoteFileScope } from '@/services/omp/remote-dev'
 import { ensureFileHighlight, highlightLanguageOf, highlightLines } from '@/services/omp/file-highlight'
 import { gitDiff, gitStatus, readImageFile } from '@/api/omp/commands'
 import type { GitChangeSection, GitDiffResult } from '@/api/omp/types'
@@ -46,6 +46,8 @@ const props = defineProps<{
   targetLine?: number
   /** 要定位的结束行（1 基）；小于起始行或未给时按单行处理 */
   targetEndLine?: number
+  /** 从会话变更入口打开时优先展示差异；没有差异仍显示文件内容。 */
+  initialView?: 'source' | 'changes'
 }>()
 
 const emit = defineEmits<{ close: []; 'dirty-change': [dirty: boolean] }>()
@@ -216,10 +218,14 @@ const diffLoading = ref(false)
 let diffSeq = 0
 /** 变更页实际展示的段（多段时按优先序试，第一个有内容的胜出） */
 const diffSection = ref<GitChangeSection>('unstaged')
+/** 入口只消费一次：后续手动切页不被重新初始化覆盖。 */
+let initialViewPending = props.initialView === 'changes'
+
 watch(
   () => [props.cwd, props.path, props.remoteScope?.hostId, props.remoteScope?.workspace] as const,
   ([cwd, path]) => {
     if (cwd && path) {
+      initialViewPending = props.initialView === 'changes'
       void load(path)
       void loadChange()
     }
@@ -252,6 +258,7 @@ async function loadChange(): Promise<void> {
   repoRoot.value = ''
   if (!cwd || props.remoteScope) {
     changeLoading.value = false
+    if (props.remoteScope) void loadRemoteDiff()
     return
   }
   try {
@@ -262,11 +269,15 @@ async function loadChange(): Promise<void> {
       ? (workspaceStatusOf(status, cwd).changes.get(props.path) ?? null)
       : null
     // 有变更就直接拉 diff：源码视图要叠行级标记，不能等用户点「变更」才发请求
-    if (change.value) void loadDiff()
+    if (change.value) void loadDiff().then(() => {
+      if (seq === changeSeq) applyInitialView()
+    })
+    else applyInitialView()
   } catch {
     // 查不到变更只是不显示变更页，不打断源码预览
     if (seq !== changeSeq) return
     change.value = null
+    applyInitialView()
   } finally {
     if (seq === changeSeq) changeLoading.value = false
   }
@@ -306,6 +317,47 @@ async function loadDiff(): Promise<void> {
     diffSection.value = first
   } catch (cause) {
     if (seq === diffSeq) diffError.value = cause instanceof Error ? cause.message : String(cause)
+  } finally {
+    if (seq === diffSeq) diffLoading.value = false
+  }
+}
+
+function applyInitialView(): void {
+  if (!initialViewPending) return
+  initialViewPending = false
+  if (change.value || diff.value) view.value = 'changes'
+  else view.value = isMarkdown.value ? 'read' : 'source'
+}
+
+async function loadRemoteDiff(): Promise<void> {
+  const scope = props.remoteScope
+  if (!scope) return
+  const seq = ++diffSeq
+  diff.value = null
+  diffLoading.value = true
+  diffError.value = ''
+  try {
+    const status = await remoteGitStatus(scope)
+    if (seq !== diffSeq || !sameRemoteScope(scope, props.remoteScope)) return
+    const path = toRepoRelativePath(status.repoRoot, scope.workspace, props.path)
+    const result = await remoteGitDiff(scope, path)
+    if (seq !== diffSeq || !sameRemoteScope(scope, props.remoteScope)) return
+    // 与本地 diff 共用 GitDiffView；远程命令已输出 unified diff / untracked patch。
+    diff.value = {
+      path,
+      availability: result.patch ? 'patch' : 'empty',
+      patch: result.patch,
+      added: 0,
+      removed: 0,
+      summary: result.truncated ? t('omp.fileViewTruncated') : '',
+    }
+    if (result.patch) change.value = { path: props.path, kind: 'modified', section: 'unstaged', added: 0, removed: 0 }
+    applyInitialView()
+  } catch (cause) {
+    if (seq === diffSeq && sameRemoteScope(scope, props.remoteScope)) {
+      diffError.value = cause instanceof Error ? cause.message : String(cause)
+      applyInitialView()
+    }
   } finally {
     if (seq === diffSeq) diffLoading.value = false
   }
@@ -764,6 +816,7 @@ function rowAttrs(index: number) {
         </MyButton>
       </div>
       <GitDiffView v-else :loading="diffLoading && !diff" :diff="diff" :error="diffError" />
+      <p v-if="diff?.availability === 'empty' && diff?.summary" class="file-view-note">{{ diff.summary }}</p>
     </div>
 
     <MyAlert v-if="saveError" tone="warning" compact>{{ saveError }}</MyAlert>
@@ -776,8 +829,8 @@ function rowAttrs(index: number) {
    副窗口已经是一层玻璃框，预览再套一层就是「框里再套一个框」，
    内容被一圈重复的边线压得很闷。内容直接铺在副窗口底色上，
    与文件树去框后的形态一致。
-   刻意**不叠第二层 backdrop-filter**：父层 .side-window 已经 blur(24px)，
-   双层半透明叠加只会偏色、出一圈脏边（见 element-theme.scss 的同款注释）。 */
+   刻意**不叠 backdrop-filter**：父层 .side-window 已是那层半透明玻璃底
+   （与主窗口卡片同一族，无模糊），双层叠加只会偏色、出一圈脏边。 */
 .file-view {
   display: flex;
   flex-direction: column;
@@ -822,8 +875,8 @@ function rowAttrs(index: number) {
   display: flex;
   align-items: center;
   gap: $space-1;
-  min-height: 22px;
-  padding: 0 $space-1 $space-1;
+  min-height: 30px;
+  padding: $space-1;
   border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
 }
@@ -835,6 +888,9 @@ function rowAttrs(index: number) {
 }
 
 .file-view-path {
+  /* 吃掉剩余宽度：阅读/编辑/变更分段与保存、关闭键由它推到最右，
+     位置不随文件名长度变化；窄窗口下路径自己省略 */
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1092,6 +1148,12 @@ function rowAttrs(index: number) {
   flex: 1 1 auto;
   min-height: 0;
   overflow: auto;
+}
+
+/* 文件预览里的变更页铺满面板：GitDiffView 的 420px 上限是给 Git 面板卡片用的，
+   这里解除，滚动交给外层 .file-view-diff（否则 diff 只显示半截） */
+.file-view-diff :deep(.git-diff-scroll) {
+  max-height: none;
 }
 
 .file-view-diff-tag {

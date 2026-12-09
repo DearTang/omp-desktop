@@ -194,13 +194,22 @@ async fn fetch_json(
     headers: reqwest::header::HeaderMap,
     body: Option<String>,
 ) -> Result<Value, String> {
-    let mut request = client().request(method, url).headers(headers).timeout(Duration::from_secs(TIMEOUT_SEC));
+    let mut request = client()
+        .request(method, url)
+        .headers(headers)
+        .timeout(Duration::from_secs(TIMEOUT_SEC));
     if let Some(body) = body {
         request = request.body(body);
     }
-    let response = request.send().await.map_err(|error| format!("连接失败：{error}"))?;
+    let response = request
+        .send()
+        .await
+        .map_err(|error| format!("连接失败：{error}"))?;
     let status = response.status();
-    let text = response.text().await.map_err(|error| format!("响应读取失败：{error}"))?;
+    let text = response
+        .text()
+        .await
+        .map_err(|error| format!("响应读取失败：{error}"))?;
     let parsed: Value = serde_json::from_str(&text)
         .map_err(|error| format!("响应不是合法 JSON（HTTP {status}）：{error}"))?;
     if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -215,7 +224,10 @@ async fn fetch_json(
 /// 而 `bigmodel.cn` 的业务面（getCustomerInfo / api_keys）用 `code == 200`
 /// （2026-10-12 实测）。缺字段按未完成授权处理——不算失败。
 fn business_code_ok(body: &Value) -> bool {
-    matches!(body.get("code").and_then(Value::as_i64), Some(0 | 200) | None)
+    matches!(
+        body.get("code").and_then(Value::as_i64),
+        Some(0 | 200) | None
+    )
 }
 
 /* ---------- 步骤 1：发起授权 ---------- */
@@ -266,12 +278,24 @@ pub async fn start(provider: OauthProvider, profile: &str) -> Result<ZaiOauthSta
     if !business_code_ok(&body) {
         return Err(format!(
             "发起授权失败：{}",
-            body.get("msg").and_then(Value::as_str).unwrap_or("上游未说明原因")
+            body.get("msg")
+                .and_then(Value::as_str)
+                .unwrap_or("上游未说明原因")
         ));
     }
     let data = body.get("data").cloned().unwrap_or(Value::Null);
-    let flow_id = data.get("flow_id").and_then(Value::as_str).unwrap_or("").trim().to_string();
-    let authorize_url = data.get("authorize_url").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let flow_id = data
+        .get("flow_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let authorize_url = data
+        .get("authorize_url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
     if flow_id.is_empty() || authorize_url.is_empty() {
         return Err("上游返回的授权流程数据不完整（缺少 flow_id 或 authorize_url）".into());
     }
@@ -289,8 +313,8 @@ pub async fn start(provider: OauthProvider, profile: &str) -> Result<ZaiOauthSta
 
 /// 随机字节源：优先系统源，缺失时退回时间+地址混合（仅用于生成一次性 poll 凭证）
 fn fill_random(buffer: &mut [u8]) {
-    use rand::RngCore;
-    let mut rng = rand::thread_rng();
+    use rand::TryRng;
+    let mut rng = rand::rng();
     if rng.try_fill_bytes(buffer).is_err() {
         // 退化路径不会让流程不可用，只是熵源弱一些；poll_token 只用于把轮询绑到本次流程
         let seed = std::time::SystemTime::now()
@@ -411,9 +435,10 @@ pub async fn poll(app: tauri::AppHandle) -> ZaiOauthPoll {
     let access_token = ["bigmodel", "zai"]
         .iter()
         .find_map(|provider| {
-            ["access_token", "accessToken"]
-                .iter()
-                .find_map(|key| data.pointer(&format!("/{provider}/{key}")).and_then(Value::as_str))
+            ["access_token", "accessToken"].iter().find_map(|key| {
+                data.pointer(&format!("/{provider}/{key}"))
+                    .and_then(Value::as_str)
+            })
         })
         .or_else(|| {
             ["access_token", "accessToken"]
@@ -474,7 +499,11 @@ async fn finish(
         Vec::new()
     });
 
-    Ok(Settled { api_key, account: account_label(poll_data, jwt), plans })
+    Ok(Settled {
+        api_key,
+        account: account_label(poll_data, jwt),
+        plans,
+    })
 }
 
 /* ---------- 步骤 3：兑换 API Key（api.z.ai 四跳） ---------- */
@@ -484,7 +513,10 @@ async fn finish(
 /// `provider` 决定业务面域名：国际站（zai）走 `api.z.ai`，国内站（bigmodel）走
 /// `bigmodel.cn`。路径两边一致，域名不能混——拿 bigmodel 的 token 打 `api.z.ai`
 /// 会得到「Z.ai user information is invalid」（2026-10-12 实测）。
-pub async fn exchange_api_key(provider: OauthProvider, access_token: &str) -> Result<String, String> {
+pub async fn exchange_api_key(
+    provider: OauthProvider,
+    access_token: &str,
+) -> Result<String, String> {
     let token = access_token.trim();
     if token.is_empty() {
         return Err("上游未返回访问凭据，无法兑换 API Key".into());
@@ -515,12 +547,19 @@ pub async fn exchange_api_key(provider: OauthProvider, access_token: &str) -> Re
         if !business_code_ok(&login) {
             return Err(format!(
                 "业务凭证兑换失败：{}",
-                login.get("msg").and_then(Value::as_str).unwrap_or("上游未说明原因")
+                login
+                    .get("msg")
+                    .and_then(Value::as_str)
+                    .unwrap_or("上游未说明原因")
             ));
         }
         ["access_token", "accessToken"]
             .iter()
-            .find_map(|key| login.pointer(&format!("/data/{key}")).and_then(Value::as_str))
+            .find_map(|key| {
+                login
+                    .pointer(&format!("/data/{key}"))
+                    .and_then(Value::as_str)
+            })
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .ok_or_else(|| "业务凭证响应里没有 access_token".to_string())?
@@ -529,14 +568,18 @@ pub async fn exchange_api_key(provider: OauthProvider, access_token: &str) -> Re
 
     // ② 机构 → 项目
     let (org_id, project_id) = resolve_org_project(base, &biz_token).await?;
-    let keys_url = format!("{base}/api/biz/v1/organization/{org_id}/projects/{project_id}/api_keys");
+    let keys_url =
+        format!("{base}/api/biz/v1/organization/{org_id}/projects/{project_id}/api_keys");
 
     // ③ 找（或建）名为 zcode-api-key 的 key
     let listed = fetch_json(reqwest::Method::GET, &keys_url, bearer(&biz_token), None).await?;
     if !business_code_ok(&listed) {
         return Err(format!(
             "读取 API Key 列表失败：{}",
-            listed.get("msg").and_then(Value::as_str).unwrap_or("上游未说明原因")
+            listed
+                .get("msg")
+                .and_then(Value::as_str)
+                .unwrap_or("上游未说明原因")
         ));
     }
     let api_key_id = match pick_zcode_key(&listed) {
@@ -556,7 +599,10 @@ pub async fn exchange_api_key(provider: OauthProvider, access_token: &str) -> Re
     if !business_code_ok(&copied) {
         return Err(format!(
             "解密 API Key 失败：{}",
-            copied.get("msg").and_then(Value::as_str).unwrap_or("上游未说明原因")
+            copied
+                .get("msg")
+                .and_then(Value::as_str)
+                .unwrap_or("上游未说明原因")
         ));
     }
     let secret = copied
@@ -582,10 +628,14 @@ async fn resolve_org_project(base: &str, biz_token: &str) -> Result<(String, Str
     if !business_code_ok(&info) {
         return Err(format!(
             "读取账号机构信息失败：{}",
-            info.get("msg").and_then(Value::as_str).unwrap_or("上游未说明原因")
+            info.get("msg")
+                .and_then(Value::as_str)
+                .unwrap_or("上游未说明原因")
         ));
     }
-    let orgs = info.pointer("/data/organizations").and_then(Value::as_array);
+    let orgs = info
+        .pointer("/data/organizations")
+        .and_then(Value::as_array);
     let org = pick_named(orgs, &["organizationName", "organization_name"], "默认机构")
         .or_else(|| first_object(orgs))
         .ok_or_else(|| "该 z.ai 账号下没有可用机构".to_string())?;
@@ -615,7 +665,11 @@ async fn resolve_org_project(base: &str, biz_token: &str) -> Result<(String, Str
 }
 
 /// 从列表里挑名字命中 `keyword` 的项（`默认机构` / `默认项目` 这类中文名是上游约定）
-fn pick_named<'a>(items: Option<&'a Vec<Value>>, name_keys: &[&str], keyword: &str) -> Option<&'a Value> {
+fn pick_named<'a>(
+    items: Option<&'a Vec<Value>>,
+    name_keys: &[&str],
+    keyword: &str,
+) -> Option<&'a Value> {
     items?.iter().find(|item| {
         name_keys
             .iter()
@@ -661,7 +715,10 @@ async fn create_zcode_key(keys_url: &str, biz_token: &str) -> Result<String, Str
     if !business_code_ok(&created) {
         return Err(format!(
             "该账号下没有名为 {ZCODE_KEY_NAME} 的 Key，且自动创建失败：{}",
-            created.get("msg").and_then(Value::as_str).unwrap_or("上游未说明原因")
+            created
+                .get("msg")
+                .and_then(Value::as_str)
+                .unwrap_or("上游未说明原因")
         ));
     }
     created
@@ -706,7 +763,9 @@ pub async fn preview_plans(jwt: &str) -> Result<Vec<ZaiPlan>, String> {
     if !business_code_ok(&body) {
         return Err(format!(
             "套餐查询失败：{}",
-            body.get("msg").and_then(Value::as_str).unwrap_or("上游未说明原因")
+            body.get("msg")
+                .and_then(Value::as_str)
+                .unwrap_or("上游未说明原因")
         ));
     }
     Ok(parse_plans(&body))
@@ -768,7 +827,12 @@ fn parse_plan(raw: &Value) -> Option<ZaiPlan> {
         .unwrap_or_default();
     Some(ZaiPlan {
         plan_id: plan_id.to_string(),
-        name: raw.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("").to_string(),
+        name: raw
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string(),
         description: raw
             .get("description")
             .and_then(Value::as_str)
@@ -817,7 +881,11 @@ fn device_mid() -> String {
 fn account_label(poll_data: &Value, jwt: &str) -> String {
     let from_poll = ["email", "user"]
         .iter()
-        .find_map(|key| poll_data.pointer(&format!("/{key}/email")).and_then(Value::as_str))
+        .find_map(|key| {
+            poll_data
+                .pointer(&format!("/{key}/email"))
+                .and_then(Value::as_str)
+        })
         .or_else(|| poll_data.get("email").and_then(Value::as_str));
     if let Some(value) = from_poll.map(str::trim).filter(|value| !value.is_empty()) {
         return value.to_string();
@@ -872,9 +940,12 @@ fn persist_session(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
             Err(error) => return Err(format!("读取凭据文件失败：{error}")),
         };
-        all.insert(profile.to_string(), serde_json::to_value(&credential).unwrap_or_default());
-        let text =
-            serde_json::to_string_pretty(&all).map_err(|error| format!("序列化凭据失败：{error}"))?;
+        all.insert(
+            profile.to_string(),
+            serde_json::to_value(&credential).unwrap_or_default(),
+        );
+        let text = serde_json::to_string_pretty(&all)
+            .map_err(|error| format!("序列化凭据失败：{error}"))?;
         crate::file_storage::atomic_write_credential(&path, text.as_bytes())
     })();
 
@@ -945,17 +1016,28 @@ pub struct ZaiAuthStatus {
 pub async fn auth_status(app: tauri::AppHandle, provider_id: &str) -> ZaiAuthStatus {
     let profile = super::account_profile_for_provider(&app, provider_id);
     if profile.is_empty() {
-        return ZaiAuthStatus { state: "none".into(), ..Default::default() };
+        return ZaiAuthStatus {
+            state: "none".into(),
+            ..Default::default()
+        };
     }
     let jwt = crate::auth_capture::read_captured_credential(&app, &profile, "zcodejwttoken")
         .unwrap_or_default();
     if jwt.trim().is_empty() {
-        return ZaiAuthStatus { state: "none".into(), ..Default::default() };
+        return ZaiAuthStatus {
+            state: "none".into(),
+            ..Default::default()
+        };
     }
 
     let captured_at = crate::auth_capture::account_token_status(app.clone())
         .ok()
-        .and_then(|status| status.get(&profile).and_then(|item| item.get("capturedAt")).cloned())
+        .and_then(|status| {
+            status
+                .get(&profile)
+                .and_then(|item| item.get("capturedAt"))
+                .cloned()
+        })
         .and_then(|value| value.as_str().map(str::to_string))
         .unwrap_or_default();
 
@@ -983,7 +1065,10 @@ pub async fn auth_status(app: tauri::AppHandle, provider_id: &str) -> ZaiAuthSta
         Ok(body) if business_code_ok(&body) => {
             // 探活成功：账号标识从 JWT 取，套餐数顺带查一次（失败不影响状态判定）
             let account = super::zcode_reset::jwt_account_label(&jwt);
-            let plans = preview_plans(&jwt).await.map(|list| list.len()).unwrap_or(0);
+            let plans = preview_plans(&jwt)
+                .await
+                .map(|list| list.len())
+                .unwrap_or(0);
             ZaiAuthStatus {
                 state: "valid".into(),
                 account,
@@ -1077,7 +1162,10 @@ mod tests {
             Some("plain".to_string())
         );
         // 没有同名 key → None（调用方转去创建）
-        assert_eq!(pick_zcode_key(&json!({ "data": [{ "name": "nope" }] })), None);
+        assert_eq!(
+            pick_zcode_key(&json!({ "data": [{ "name": "nope" }] })),
+            None
+        );
         assert_eq!(pick_zcode_key(&json!({})), None);
     }
 
@@ -1106,7 +1194,10 @@ mod tests {
         // zcode.z.ai 的 OAuth/billing 面用 0，bigmodel.cn 的业务面用 200
         assert!(business_code_ok(&json!({ "code": 0 })));
         assert!(business_code_ok(&json!({ "code": 200 })));
-        assert!(business_code_ok(&json!({})), "上游未完成授权时不带 code，不是失败");
+        assert!(
+            business_code_ok(&json!({})),
+            "上游未完成授权时不带 code，不是失败"
+        );
         assert!(!business_code_ok(&json!({ "code": 3301 })));
         assert!(!business_code_ok(&json!({ "code": 500 })));
     }
@@ -1131,10 +1222,7 @@ mod tests {
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
         };
         // JWT 里的 email 优先于 user_id
-        let jwt = format!(
-            "h.{}.s",
-            encode(br#"{"email":"a@b.c","user_id":"7"}"#)
-        );
+        let jwt = format!("h.{}.s", encode(br#"{"email":"a@b.c","user_id":"7"}"#));
         assert_eq!(account_label(&json!({}), &jwt), "a@b.c");
         // 只有 user_id 时用它
         let jwt = format!("h.{}.s", encode(br#"{"user_id":"7"}"#));
@@ -1151,9 +1239,16 @@ mod tests {
     #[test]
     fn device_mid_is_uuid_v4_and_stable_within_process() {
         let first = device_mid();
-        assert_eq!(first, device_mid(), "同进程内必须稳定（上游按它去重激活上报）");
+        assert_eq!(
+            first,
+            device_mid(),
+            "同进程内必须稳定（上游按它去重激活上报）"
+        );
         let parts: Vec<&str> = first.split('-').collect();
-        assert_eq!(parts.iter().map(|p| p.len()).collect::<Vec<_>>(), vec![8, 4, 4, 4, 12]);
+        assert_eq!(
+            parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+            vec![8, 4, 4, 4, 12]
+        );
         assert!(parts[2].starts_with('4'));
         assert!(matches!(&parts[3][0..1], "8" | "9" | "a" | "b"));
     }
@@ -1174,12 +1269,21 @@ mod tests {
     fn provider_defaults_to_bigmodel_and_rejects_unknown() {
         assert_eq!(parse_provider(None).unwrap(), OauthProvider::Bigmodel);
         assert_eq!(parse_provider(Some("")).unwrap(), OauthProvider::Bigmodel);
-        assert_eq!(parse_provider(Some("bigmodel")).unwrap(), OauthProvider::Bigmodel);
+        assert_eq!(
+            parse_provider(Some("bigmodel")).unwrap(),
+            OauthProvider::Bigmodel
+        );
         assert_eq!(parse_provider(Some("cn")).unwrap(), OauthProvider::Bigmodel);
-        assert_eq!(parse_provider(Some("domestic")).unwrap(), OauthProvider::Bigmodel);
+        assert_eq!(
+            parse_provider(Some("domestic")).unwrap(),
+            OauthProvider::Bigmodel
+        );
         assert_eq!(parse_provider(Some("zai")).unwrap(), OauthProvider::Zai);
         assert_eq!(parse_provider(Some("intl")).unwrap(), OauthProvider::Zai);
-        assert_eq!(parse_provider(Some("international")).unwrap(), OauthProvider::Zai);
+        assert_eq!(
+            parse_provider(Some("international")).unwrap(),
+            OauthProvider::Zai
+        );
         let error = parse_provider(Some("mars")).unwrap_err();
         assert!(error.contains("未知的登录站点"), "got {error}");
     }
@@ -1214,7 +1318,10 @@ mod tests {
             });
         }
         // 闸合上时，poll 读到的状态必须是 inflight（这是挡重入的那一位）
-        let inflight = lock_flow().as_ref().map(|state| state.inflight).unwrap_or(false);
+        let inflight = lock_flow()
+            .as_ref()
+            .map(|state| state.inflight)
+            .unwrap_or(false);
         assert!(inflight, "闸未生效：重叠的第二次 poll 会重复跑换 key 四跳");
 
         // 解锁后同一状态可再进

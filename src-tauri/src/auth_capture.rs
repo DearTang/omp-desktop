@@ -90,7 +90,11 @@ fn jwt_payload(segment: &str) -> Option<Value> {
     let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload_part)
         .ok()
-        .or_else(|| base64::engine::general_purpose::STANDARD.decode(payload_part).ok())?;
+        .or_else(|| {
+            base64::engine::general_purpose::STANDARD
+                .decode(payload_part)
+                .ok()
+        })?;
     serde_json::from_str::<Value>(&String::from_utf8(decoded).ok()?).ok()
 }
 
@@ -120,10 +124,12 @@ pub fn is_anonymous_device_token(token: &str) -> bool {
 /// 判成「还能用」。单段 JWT 只有一段，`nth(0)` 自然落在它身上。
 pub(crate) fn session_exp_unix(token: &str) -> Option<i64> {
     let payload = jwt_payload(token.split("...").next()?)?;
-    payload
-        .get("exp")
-        .and_then(Value::as_i64)
-        .or_else(|| payload.get("exp").and_then(Value::as_str).and_then(|raw| raw.trim().parse().ok()))
+    payload.get("exp").and_then(Value::as_i64).or_else(|| {
+        payload
+            .get("exp")
+            .and_then(Value::as_str)
+            .and_then(|raw| raw.trim().parse().ok())
+    })
 }
 
 /// 会话段的 `oasis_id`（账号标识）。JSON 里可能是数字或字符串，两种都认。
@@ -322,13 +328,15 @@ fn save_profiles(app: &tauri::AppHandle, profiles: &[LoginCaptureProfile]) -> Re
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| format!("创建配置目录失败：{error}"))?;
     }
-    let text =
-        serde_json::to_string_pretty(profiles).map_err(|error| format!("序列化捕获档案失败：{error}"))?;
+    let text = serde_json::to_string_pretty(profiles)
+        .map_err(|error| format!("序列化捕获档案失败：{error}"))?;
     crate::file_storage::atomic_write(&path, text.as_bytes())
 }
 
 #[tauri::command]
-pub fn login_capture_profiles_get(app: tauri::AppHandle) -> Result<Vec<LoginCaptureProfile>, String> {
+pub fn login_capture_profiles_get(
+    app: tauri::AppHandle,
+) -> Result<Vec<LoginCaptureProfile>, String> {
     load_profiles(&app)
 }
 
@@ -398,10 +406,59 @@ fn account_label_of(item: &Value) -> String {
 /// 供配额查询复用：按供应商读已捕获的登录 token 明文（转发到读取层，旧调用点不变）
 pub use crate::account_tokens::read_captured_token;
 
+/// 登录抓取允许采集的 host：登录页与网关域的精确域名及其父域。
+///
+/// 登录窗口会随用户点击导航到任意第三方页面；探针若照常扫描，对方只要往
+/// localStorage 种一个 JWT（`detect_jwt` 档案）就能借探针的合法 nonce 回传，
+/// nonce 本身拦不住。采集范围因此限定在档案登录域与已知网关域。
+fn capture_allowed_hosts(login: &tauri::Url) -> Vec<String> {
+    let mut hosts: Vec<String> = Vec::new();
+    let mut push = |url: &tauri::Url| {
+        let Some(host) = url.host_str() else { return };
+        let host = host.trim().to_ascii_lowercase();
+        if host.is_empty() || hosts.contains(&host) {
+            return;
+        }
+        hosts.push(host.clone());
+        if let Some(parent) = registrable_parent(&host) {
+            if !hosts.contains(&parent) {
+                hosts.push(parent);
+            }
+        }
+    };
+    push(login);
+    if let Ok(gateway) = tauri::Url::parse(crate::quota::minimax_reset::GATEWAY_ORIGIN) {
+        push(&gateway);
+    }
+    hosts
+}
+
+fn registrable_parent(host: &str) -> Option<String> {
+    let labels = host.split('.').collect::<Vec<_>>();
+    if labels.len() < 3 {
+        return None;
+    }
+    let suffix = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    // 公共后缀下的站点不能按最后两段放行，否则同后缀的任何页面都算登录域。
+    const SHARED_SUFFIXES: &[&str] = &[
+        "co.uk", "org.uk", "ac.uk", "com.cn", "net.cn", "org.cn", "github.io",
+        "pages.dev", "vercel.app", "workers.dev",
+    ];
+    (!SHARED_SUFFIXES.contains(&suffix.as_str())).then_some(suffix)
+}
+
+fn host_allowed(host: &str, allowed: &[String]) -> bool {
+    let host = host.trim().to_ascii_lowercase();
+    allowed
+        .iter()
+        .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+}
+
 /// 注入到登录页的扫描脚本：按配置的字段名取回 token，未命中且开启通用探测时
 /// 兜底找 JWT / Bearer 形态。长 token 优先走导航通道（容量大），标题仅兜底。
-fn probe_script(profile: &LoginCaptureProfile) -> String {
+fn probe_script(profile: &LoginCaptureProfile, nonce: &str, allowed_hosts: &[String]) -> String {
     let keys_json = serde_json::to_string(&profile.token_keys).unwrap_or_else(|_| "[]".into());
+    let hosts_json = serde_json::to_string(allowed_hosts).unwrap_or_else(|_| "[]".into());
     let min_length = profile.min_length.clamp(8, 4096);
     format!(
         r#"(function () {{
@@ -410,16 +467,20 @@ fn probe_script(profile: &LoginCaptureProfile) -> String {
   var TOKEN_PREFIX = '{token_prefix}';
   var DIAG_PREFIX = '{diag_prefix}';
   var MARKER = '{marker}';
+  var NONCE = '{nonce}';
   var KEYS = {keys_json};
+  var ALLOWED_HOSTS = {hosts_json};
   var DETECT = {detect};
   var MIN_LEN = {min_length};
+  var encode = encodeURIComponent;
+  var stringify = JSON.stringify;
   // 主通道：导航到同源标记 URL（Rust on_navigation 拦截，不会真的发出请求）
   var send = function (kind, data) {{
     try {{
-      location.href = location.origin + '/' + MARKER + '?kind=' + kind + '&d=' + encodeURIComponent(JSON.stringify(data));
+      location.href = location.origin + '/' + MARKER + '?n=' + encode(NONCE) + '&kind=' + kind + '&d=' + encode(stringify(data));
     }} catch (e) {{
       // 兜底通道：标题（长度受限，可能被截断）
-      document.title = (kind === 'diag' ? DIAG_PREFIX : TOKEN_PREFIX) + encodeURIComponent(JSON.stringify(data));
+      document.title = (kind === 'diag' ? DIAG_PREFIX : TOKEN_PREFIX) + NONCE + '::' + encode(stringify(data));
     }}
   }};
   var matchesKey = function (name) {{
@@ -439,7 +500,18 @@ fn probe_script(profile: &LoginCaptureProfile) -> String {
   var stripBearer = function (v) {{ return v.replace(/^Bearer\s+/i, ''); }};
   var rounds = 0;
   var diagSent = false;
+  var hostOk = function () {{
+    var h = (location.hostname || '').toLowerCase();
+    for (var i = 0; i < ALLOWED_HOSTS.length; i++) {{
+      var d = ALLOWED_HOSTS[i];
+      if (h === d || h.slice(-(d.length + 1)) === '.' + d) return true;
+    }}
+    return false;
+  }};
   var scan = function () {{
+    // 第三方页面（登录窗口会跟着用户点击导航）没有采集价值：页面自己种一个
+    // JWT 就能借探针的合法 nonce 回传，nonce 拦不住。
+    if (!hostOk()) {{ setTimeout(scan, 800); return; }}
     var found = [];
     try {{
       // 1) 配置字段优先：localStorage 与 cookie 各自按字段名取
@@ -505,13 +577,15 @@ fn probe_script(profile: &LoginCaptureProfile) -> String {
     setTimeout(scan, 800);
   }};
   scan();
-}})();"#
-    , token_prefix = TITLE_PREFIX,
-      diag_prefix = DIAG_PREFIX,
-      marker = CAPTURE_MARKER,
-      keys_json = keys_json,
-      detect = profile.detect_jwt,
-      min_length = min_length
+}})();"#,
+        token_prefix = TITLE_PREFIX,
+        diag_prefix = DIAG_PREFIX,
+        marker = CAPTURE_MARKER,
+        nonce = nonce,
+        keys_json = keys_json,
+        hosts_json = hosts_json,
+        detect = profile.detect_jwt,
+        min_length = min_length
     )
 }
 
@@ -661,7 +735,11 @@ fn open_and_watch(
     std::fs::create_dir_all(&data_dir)
         .map_err(|error| format!("创建登录窗口数据目录失败：{error}"))?;
 
-    let probe = probe_script(&profile);
+    // 捕获标记必须带本窗口的一次性 nonce：登录窗口会导航到任意页面（含用户点开的
+    // 第三方链接），没有 nonce 时该页可伪造 token 写入 account-tokens.json。
+    let capture_nonce = format!("{:016x}{:016x}", rand::random::<u64>(), rand::random::<u64>());
+    let allowed_hosts = capture_allowed_hosts(&login_url);
+    let probe = probe_script(&profile, &capture_nonce, &allowed_hosts);
     // Cookie 罐按 URL 查询（WebView2 需要完整 URL），且**登录常被重定向到另一个
     // 站点**：档案写的是 platform.minimaxi.com，实测登录后停在 platform.minimax.cn。
     // 只查档案域名会漏掉后者，所以运行时还要查窗口当前页 URL。
@@ -676,6 +754,7 @@ fn open_and_watch(
     // 主回传通道：脚本导航到标记 URL（query 带 kind/d），这里拦截并终止导航
     let nav_app = app.clone();
     let nav_provider_id = profile.provider_id.clone();
+    let nav_nonce = capture_nonce.clone();
     let window = WebviewWindowBuilder::new(&app, &window_label, WebviewUrl::External(login_url))
         .title(&profile.window_title)
         .inner_size(WINDOW_SIZE.0, WINDOW_SIZE.1)
@@ -687,6 +766,15 @@ fn open_and_watch(
         .on_navigation(move |url| {
             if !url.path().contains(CAPTURE_MARKER) {
                 return true;
+            }
+            let nonce = url
+                .query_pairs()
+                .find(|(key, _)| key == "n")
+                .map(|(_, value)| value.to_string())
+                .unwrap_or_default();
+            if nonce != nav_nonce {
+                log::warn!("[登录抓取] 忽略缺少正确 nonce 的捕获标记：{url}");
+                return false;
             }
             let kind = url
                 .query_pairs()
@@ -710,7 +798,11 @@ fn open_and_watch(
             return Err(format!("创建登录窗口失败：{error}"));
         }
     };
-    log::info!("登录抓取窗口已打开：{}（{}）", profile.label, profile.provider_id);
+    log::info!(
+        "登录抓取窗口已打开：{}（{}）",
+        profile.label,
+        profile.provider_id
+    );
 
     // 窗口销毁后回收一次性目录：WebView2 子进程还会占用一会儿，延迟再删；
     // 删不掉也无害——下次启动的 initialize 会统一回收。
@@ -734,6 +826,8 @@ fn open_and_watch(
     // 兜底通道：标题轮询（title 通道可能被长度截断，解码失败必须留痕）
     let watcher = app.clone();
     let watcher_profile = profile.clone();
+    let watcher_nonce = capture_nonce.clone();
+    let watcher_allowed_hosts = allowed_hosts.clone();
     let probe_for_eval = probe.clone();
     tauri::async_runtime::spawn(async move {
         let mut jar_names_logged = false;
@@ -766,7 +860,8 @@ fn open_and_watch(
                 .iter()
                 .any(|key| key.trim() == KEY_MINIMAX_SESSION_COOKIE)
             {
-                if let Ok(gateway) = tauri::Url::parse(crate::quota::minimax_reset::GATEWAY_ORIGIN) {
+                if let Ok(gateway) = tauri::Url::parse(crate::quota::minimax_reset::GATEWAY_ORIGIN)
+                {
                     urls.push(gateway);
                 }
             }
@@ -774,7 +869,11 @@ fn open_and_watch(
                 urls.push(cookie_url.clone());
             }
             if let Ok(current) = window.url() {
-                if !urls.contains(&current) {
+                // 只读登录域/网关域的 Cookie：第三方页面的同名 Cookie 同样是伪造通道。
+                let allowed = current
+                    .host_str()
+                    .is_some_and(|host| host_allowed(host, &watcher_allowed_hosts));
+                if allowed && !urls.contains(&current) {
                     urls.push(current);
                 }
             }
@@ -831,7 +930,7 @@ fn open_and_watch(
                 }
             }
 
-            if let Some(encoded) = title.strip_prefix(DIAG_PREFIX) {
+            if let Some(encoded) = title_payload(&title, DIAG_PREFIX, &watcher_nonce) {
                 if !diag_logged {
                     diag_logged = true;
                     match urlencoding_decode(encoded) {
@@ -848,7 +947,7 @@ fn open_and_watch(
                 }
                 continue;
             }
-            if let Some(encoded) = title.strip_prefix(TITLE_PREFIX) {
+            if let Some(encoded) = title_payload(&title, TITLE_PREFIX, &watcher_nonce) {
                 log::info!(
                     "[登录抓取·标题通道] {} 收到候选回传（编码长度 {}）",
                     watcher_profile.label,
@@ -945,7 +1044,10 @@ fn read_cookie_jar(
     let cookies = match window.cookies_for_url(url.clone()) {
         Ok(cookies) => cookies,
         Err(error) => {
-            log::warn!("[登录抓取·Cookie 罐] {} 读取失败（{url}）：{error}", profile.label);
+            log::warn!(
+                "[登录抓取·Cookie 罐] {} 读取失败（{url}）：{error}",
+                profile.label
+            );
             return (Vec::new(), Vec::new());
         }
     };
@@ -986,19 +1088,31 @@ fn read_cookie_jar(
 ///
 /// 判据覆盖 extras：StepFun 的主 token 是 `Oasis-Webid`（40 位 hex，本身不是
 /// JWT），真正参与鉴权的 `Oasis-Token` 挂在 extras 里，只查主 token 会漏放。
-fn finish_capture(app: &tauri::AppHandle, provider_id: &str, candidates: &[CapturedCredential]) -> bool {
+fn finish_capture(
+    app: &tauri::AppHandle,
+    provider_id: &str,
+    candidates: &[CapturedCredential],
+) -> bool {
     let mut chosen = candidates[0].clone();
     // 其余候选按来源字段名归档：首个候选之外的 token 在这里仍可取用，
     // 需要同时用多把凭据的下游（配额重置）不用再开一套捕获流程。
     for item in candidates.iter().skip(1) {
-        let Some(key) = credential_key(&item.source) else { continue };
-        chosen.extras.entry(key).or_insert_with(|| item.token.clone());
+        let Some(key) = credential_key(&item.source) else {
+            continue;
+        };
+        chosen
+            .extras
+            .entry(key)
+            .or_insert_with(|| item.token.clone());
     }
     // 登录前 `RegisterDevice` 颁发的设备令牌：落盘只会让下游拿到一把
     // 服务端必然拒绝的会话（StepFun 实测恒定 401 not a logined oasis account）。
     let mut anonymous = is_anonymous_device_token(&chosen.token);
     if !anonymous {
-        anonymous = chosen.extras.values().any(|value| is_anonymous_device_token(value));
+        anonymous = chosen
+            .extras
+            .values()
+            .any(|value| is_anonymous_device_token(value));
     }
     if anonymous {
         log::info!(
@@ -1037,7 +1151,11 @@ fn finish_capture(app: &tauri::AppHandle, provider_id: &str, candidates: &[Captu
     );
     for (index, item) in candidates.iter().enumerate() {
         // 全部候选留痕：各家 token 存放位置无文档，第一手观察都在日志里
-        log::info!("候选[{index}] source={} length={}", item.source, item.token.len());
+        log::info!(
+            "候选[{index}] source={} length={}",
+            item.source,
+            item.token.len()
+        );
     }
     let _ = app.emit(
         "auth://token-captured",
@@ -1064,7 +1182,9 @@ pub use crate::account_tokens::read_captured_credential;
 fn load_all_credentials(path: &std::path::Path) -> Result<BTreeMap<String, Value>, String> {
     match std::fs::read_to_string(path) {
         Ok(text) if text.trim().is_empty() => Ok(BTreeMap::new()),
-        Ok(text) => serde_json::from_str(&text).map_err(|error| format!("解析凭据文件失败：{error}")),
+        Ok(text) => {
+            serde_json::from_str(&text).map_err(|error| format!("解析凭据文件失败：{error}"))
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
         Err(error) => Err(format!("读取凭据文件失败：{error}")),
     }
@@ -1114,7 +1234,9 @@ fn write_credential_field(
         .entry(provider_id.to_string())
         .or_insert_with(|| serde_json::json!({}));
     let Some(entry) = entry.as_object_mut() else {
-        return Err(format!("凭据档案 {provider_id} 不是对象，无法更新字段 {key}"));
+        return Err(format!(
+            "凭据档案 {provider_id} 不是对象，无法更新字段 {key}"
+        ));
     };
     let source_is_key = entry
         .get("source")
@@ -1130,7 +1252,8 @@ fn write_credential_field(
     if source_is_key {
         entry.insert("token".to_string(), Value::String(value.to_string()));
     }
-    let text = serde_json::to_string_pretty(&all).map_err(|error| format!("序列化凭据失败：{error}"))?;
+    let text =
+        serde_json::to_string_pretty(&all).map_err(|error| format!("序列化凭据失败：{error}"))?;
     // 凭据文件：落盘后收紧权限（见 atomic_write_credential 的说明）
     crate::file_storage::atomic_write_credential(path, text.as_bytes())
 }
@@ -1139,14 +1262,31 @@ fn write_credential_field(
 fn sanitize_label(provider_id: &str) -> String {
     let cleaned: String = provider_id
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
-    if cleaned.is_empty() { "default".to_string() } else { cleaned }
+    if cleaned.is_empty() {
+        "default".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn title_payload<'a>(title: &'a str, prefix: &str, nonce: &str) -> Option<&'a str> {
+    title
+        .strip_prefix(prefix)
+        .and_then(|payload| payload.strip_prefix(&format!("{nonce}::")))
 }
 
 /// 标题里的 urlencode JSON → 候选列表
 fn decode_candidates(encoded: &str) -> Result<Vec<CapturedCredential>, String> {
-    let decoded = urlencoding_decode(encoded).ok_or_else(|| "载荷不是合法的 urlencode".to_string())?;
+    let decoded =
+        urlencoding_decode(encoded).ok_or_else(|| "载荷不是合法的 urlencode".to_string())?;
     let items: Vec<Value> = serde_json::from_str(&decoded).map_err(|error| format!("{error}"))?;
     let now = chrono_like_now();
     Ok(items
@@ -1158,7 +1298,11 @@ fn decode_candidates(encoded: &str) -> Result<Vec<CapturedCredential>, String> {
             }
             Some(CapturedCredential {
                 token,
-                source: item.get("source").and_then(Value::as_str).unwrap_or("").to_string(),
+                source: item
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
                 captured_at: now.clone(),
                 extras: BTreeMap::new(),
             })
@@ -1177,7 +1321,10 @@ fn save_credential(
         std::fs::create_dir_all(parent).map_err(|error| format!("创建配置目录失败：{error}"))?;
     }
     let mut all = load_all_credentials(&path)?;
-    all.insert(provider_id.to_string(), serde_json::to_value(credential).unwrap_or_default());
+    all.insert(
+        provider_id.to_string(),
+        serde_json::to_value(credential).unwrap_or_default(),
+    );
     let text =
         serde_json::to_string_pretty(&all).map_err(|error| format!("序列化凭据失败：{error}"))?;
     // 凭据文件：落盘后收紧权限（见 atomic_write_credential 的说明）
@@ -1259,6 +1406,46 @@ mod tests {
     }
 
     #[test]
+    fn title_fallback_binds_nonce_and_captures_intrinsics() {
+        let profile = LoginCaptureProfile::default();
+        let script = probe_script(&profile, "test-nonce", &[]);
+        assert!(script.contains("var encode = encodeURIComponent;"));
+        assert!(script.contains("var stringify = JSON.stringify;"));
+        assert!(script.contains("+ NONCE + '::' + encode(stringify(data))"));
+        assert!(!script.contains("TOKEN_PREFIX) + encode(stringify(data))"));
+        // 第三方页面没有采集价值：脚本必须自带 host 守卫
+        assert!(script.contains("var ALLOWED_HOSTS = [];"));
+        assert!(script.contains("if (!hostOk())"));
+    }
+
+    /// 登录域与网关域放行；相似后缀的第三方域不能借父域匹配混进来。
+    #[test]
+    fn capture_hosts_cover_login_and_gateway_domains() {
+        let login = tauri::Url::parse("https://platform.minimaxi.com/console/usage").unwrap();
+        let hosts = capture_allowed_hosts(&login);
+        assert!(host_allowed("platform.minimaxi.com", &hosts));
+        assert!(host_allowed("www.minimaxi.com", &hosts));
+        assert!(host_allowed("www.minimax.cn", &hosts), "网关域必须允许");
+        assert!(!host_allowed("evil.com", &hosts));
+        assert!(!host_allowed("minimaxi.com.evil.com", &hosts));
+        assert!(!host_allowed("minimaxi.com.cn", &hosts));
+        // 公共后缀下的站点只认完整 host，不能按最后两段放行
+        assert_eq!(registrable_parent("foo.github.io"), None);
+        let github =
+            capture_allowed_hosts(&tauri::Url::parse("https://foo.github.io/login").unwrap());
+        assert!(host_allowed("foo.github.io", &github));
+        assert!(!host_allowed("bar.github.io", &github), "公共后缀不能按父域放行");
+    }
+
+    #[test]
+    fn title_payload_rejects_missing_or_wrong_nonce() {
+        assert_eq!(title_payload("ZTOKEN::abc::payload", TITLE_PREFIX, "abc"), Some("payload"));
+        assert_eq!(title_payload("ZTOKEN::payload", TITLE_PREFIX, "abc"), None);
+        assert_eq!(title_payload("ZTOKEN::wrong::payload", TITLE_PREFIX, "abc"), None);
+        assert_eq!(title_payload("ZDIAG::abc::keys", DIAG_PREFIX, "abc"), Some("keys"));
+    }
+
+    #[test]
     fn decodes_urlencoded_candidates() {
         let json = r#"[{"source":"cookie:bigmodel_token","value":"a.b.c"}]"#;
         let candidates = decode_candidates(&encoded(json)).unwrap();
@@ -1301,7 +1488,10 @@ mod tests {
             .file_name()
             .and_then(|value| value.to_str())
             .unwrap_or_default();
-        assert!(name.starts_with("minimax-"), "目录名应带 provider 前缀：{name}");
+        assert!(
+            name.starts_with("minimax-"),
+            "目录名应带 provider 前缀：{name}"
+        );
     }
 
     #[test]
@@ -1312,7 +1502,10 @@ mod tests {
             .find(|profile| profile.provider_id == "zhipu")
             .expect("内置档案应含智谱");
         assert!(zhipu.login_url.starts_with("https://bigmodel.cn/"));
-        assert!(zhipu.token_keys.iter().any(|key| key == "bigmodel_token_production"));
+        assert!(zhipu
+            .token_keys
+            .iter()
+            .any(|key| key == "bigmodel_token_production"));
         assert!(zhipu.detect_jwt, "通用探测兜底应默认开启");
     }
 
@@ -1330,7 +1523,10 @@ mod tests {
             "oauth:bigmodel:access_token",
             "oauth:zai:access_token",
         ] {
-            assert!(zcode.token_keys.iter().any(|item| item == key), "缺字段 {key}");
+            assert!(
+                zcode.token_keys.iter().any(|item| item == key),
+                "缺字段 {key}"
+            );
         }
         assert!(!zcode.detect_jwt);
     }
@@ -1344,7 +1540,9 @@ mod tests {
             .into_iter()
             .find(|profile| profile.provider_id == MINIMAX_PROFILE_ID)
             .expect("内置档案应含 minimax");
-        assert!(minimax.login_url.starts_with("https://platform.minimaxi.com/"));
+        assert!(minimax
+            .login_url
+            .starts_with("https://platform.minimaxi.com/"));
         for key in [KEY_MINIMAX_ACCESS_TOKEN, KEY_MINIMAX_SESSION_COOKIE] {
             assert!(
                 minimax.token_keys.iter().any(|item| item == key),
@@ -1364,9 +1562,15 @@ mod tests {
             .expect("内置档案应含 stepfun");
         assert!(step.login_url.starts_with("https://platform.stepfun.com/"));
         for key in ["Oasis-Token", "Oasis-Webid"] {
-            assert!(step.token_keys.iter().any(|item| item == key), "缺字段 {key}");
+            assert!(
+                step.token_keys.iter().any(|item| item == key),
+                "缺字段 {key}"
+            );
         }
-        assert!(!step.detect_jwt, "会话 Cookie 不是 JWT，通用探测只会捞出无关令牌");
+        assert!(
+            !step.detect_jwt,
+            "会话 Cookie 不是 JWT，通用探测只会捞出无关令牌"
+        );
     }
 
     /// 老用户的档案文件是在后加 MiniMax 之前初始化的，里面没有这条；不补的话
@@ -1374,19 +1578,26 @@ mod tests {
     #[test]
     fn merge_backfills_missing_builtin_without_touching_existing_entries() {
         // 复刻真实老用户档案：zhipu + zcode，且 zcode 是用户改过登录地址的版本
-        let existing = vec![LoginCaptureProfile {
-            provider_id: "zhipu".into(),
-            ..LoginCaptureProfile::default()
-        }, LoginCaptureProfile {
-            provider_id: "zcode".into(),
-            login_url: "https://my.corp.example/zcode".into(),
-            ..LoginCaptureProfile::default()
-        }];
+        let existing = vec![
+            LoginCaptureProfile {
+                provider_id: "zhipu".into(),
+                ..LoginCaptureProfile::default()
+            },
+            LoginCaptureProfile {
+                provider_id: "zcode".into(),
+                login_url: "https://my.corp.example/zcode".into(),
+                ..LoginCaptureProfile::default()
+            },
+        ];
         let (merged, changed) = merge_missing_builtin_profiles(existing);
         assert!(changed, "缺内置档案时必须要求回写");
         assert_eq!(merged.len(), 4);
-        assert!(merged.iter().any(|item| item.provider_id == MINIMAX_PROFILE_ID));
-        assert!(merged.iter().any(|item| item.provider_id == STEP_PROFILE_ID));
+        assert!(merged
+            .iter()
+            .any(|item| item.provider_id == MINIMAX_PROFILE_ID));
+        assert!(merged
+            .iter()
+            .any(|item| item.provider_id == STEP_PROFILE_ID));
         // 用户改过的内容不能被内置档案覆盖
         assert_eq!(
             merged
@@ -1426,8 +1637,16 @@ mod tests {
             .iter()
             .any(|key| key == KEY_MINIMAX_SESSION_COOKIE));
         // 标题要能区分两个账号：同一家两个档案长得一样时用户不知道在登哪个
-        assert!(derived.label.contains("minimax-wu"), "标签：{}", derived.label);
-        assert!(derived.window_title.contains("minimax-wu"), "标题：{}", derived.window_title);
+        assert!(
+            derived.label.contains("minimax-wu"),
+            "标签：{}",
+            derived.label
+        );
+        assert!(
+            derived.window_title.contains("minimax-wu"),
+            "标题：{}",
+            derived.window_title
+        );
     }
 
     #[test]
@@ -1441,11 +1660,14 @@ mod tests {
             min_length: 32,
             window_title: "登录示例".into(),
         };
-        let script = probe_script(&profile);
+        let script = probe_script(&profile, "test-nonce", &[]);
         assert!(script.contains("demo_token"));
         assert!(script.contains("var DETECT = false"));
         assert!(script.contains("var MIN_LEN = 32"));
         assert!(script.contains(CAPTURE_MARKER));
+        // 捕获标记必须携带本窗口 nonce，否则任意页面都能伪造 token 载荷
+        assert!(script.contains("var NONCE = 'test-nonce'"));
+        assert!(script.contains("?n="));
     }
 
     /// Cookie 罐通道的匹配规则必须与注入脚本的 `matchesKey` 等价，
@@ -1457,7 +1679,10 @@ mod tests {
         assert!(cookie_key_matches("bigmodel_token", "bigmodel_token"));
         // ≥8 字符才允许包含匹配
         assert!(cookie_key_matches("x_bigmodel_token_y", "bigmodel_token"));
-        assert!(!cookie_key_matches("_token_extra", "_token"), "短名不做包含匹配");
+        assert!(
+            !cookie_key_matches("_token_extra", "_token"),
+            "短名不做包含匹配"
+        );
         assert!(!cookie_key_matches("_oauth_state", "_token"));
         // 前缀通配
         assert!(cookie_key_matches("dev_access_token", "dev_access_*"));
@@ -1489,7 +1714,9 @@ mod tests {
 
         // 非 JWT（Oasis-Webid 是 40 位 hex）一律放行：判据必须松，
         // 不能把正常凭据拦在门外
-        assert!(!is_anonymous_device_token("790ca8c4028a26a0d39082e076ffc81c48f0bf07"));
+        assert!(!is_anonymous_device_token(
+            "790ca8c4028a26a0d39082e076ffc81c48f0bf07"
+        ));
         assert!(!is_anonymous_device_token(""));
     }
 
@@ -1511,7 +1738,10 @@ mod tests {
             .iter()
             .find(|item| item.provider_id == STEP_PROFILE_ID)
             .expect("stepfun 档案应存在");
-        assert_eq!(step.login_url, "https://platform.stepfun.com/account-overview");
+        assert_eq!(
+            step.login_url,
+            "https://platform.stepfun.com/account-overview"
+        );
 
         // 基线：全部内置档案齐备，此时任何 changed 都只能来自 URL 纠正
         let (complete, _) = merge_missing_builtin_profiles(Vec::new());
@@ -1565,9 +1795,9 @@ mod tests {
     /// 会话段 30 分钟、设备段 30 天。两个判定函数都要看**会话段**——
     /// 看设备段的话，「早该续期的会话」会被判成「还能用」。
     fn stepfun_combined_token(access_exp: i64, refresh_exp: i64) -> String {
-        let access = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
-            format!(r#"{{"activated":true,"age":2,"exp":{access_exp},"oasis_id":414237658749448192}}"#),
-        );
+        let access = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!(
+            r#"{{"activated":true,"age":2,"exp":{access_exp},"oasis_id":414237658749448192}}"#
+        ));
         let refresh = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
             format!(
                 r#"{{"app_id":10300,"device_id":"790ca8c4","exp":{refresh_exp},"oasis_id":414237658749448192,"platform":"web"}}"#
@@ -1580,7 +1810,10 @@ mod tests {
     fn session_exp_and_oasis_id_read_the_access_half_only() {
         let token = stepfun_combined_token(1_793_680_191, 1_796_270_391);
         assert_eq!(session_exp_unix(&token), Some(1_793_680_191));
-        assert_eq!(token_oasis_id(&token).as_deref(), Some("414237658749448192"));
+        assert_eq!(
+            token_oasis_id(&token).as_deref(),
+            Some("414237658749448192")
+        );
 
         // 设备段换个 exp 不该影响会话段读数（两个半段都带 exp，容易读错）
         let other = stepfun_combined_token(1_793_680_191, 1);
@@ -1592,13 +1825,25 @@ mod tests {
     #[test]
     fn expired_judgement_only_trusts_the_compound_shape() {
         let now = 1_793_700_000;
-        assert!(is_expired_session_token(&stepfun_combined_token(now - 1, now + 86_400), now));
-        assert!(!is_expired_session_token(&stepfun_combined_token(now + 60, now + 86_400), now));
+        assert!(is_expired_session_token(
+            &stepfun_combined_token(now - 1, now + 86_400),
+            now
+        ));
+        assert!(!is_expired_session_token(
+            &stepfun_combined_token(now + 60, now + 86_400),
+            now
+        ));
         // 设备段已过期但会话段有效：会话段说了算（设备段失效靠 oasis_id 换号那道闸）
-        assert!(!is_expired_session_token(&stepfun_combined_token(now + 60, now - 1), now));
+        assert!(!is_expired_session_token(
+            &stepfun_combined_token(now + 60, now - 1),
+            now
+        ));
 
         let single = "h.eyJleHAiOjE3OTM2ODAxOTF9.s";
-        assert!(!is_expired_session_token(single, now), "单段 JWT 不按复合形态判");
+        assert!(
+            !is_expired_session_token(single, now),
+            "单段 JWT 不按复合形态判"
+        );
         assert!(!is_expired_session_token("not-a-jwt", now));
         assert!(!is_expired_session_token("", now));
         // 复合形态但第一段不是 JWT：解不出 exp，放行
@@ -1610,7 +1855,10 @@ mod tests {
     #[test]
     fn oasis_id_accepts_string_and_number_forms() {
         let numeric = "h.eyJvYXNpc19pZCI6NDE0MjM3NjU4NzQ5NDQ4MTkyfQ.s";
-        assert_eq!(token_oasis_id(numeric).as_deref(), Some("414237658749448192"));
+        assert_eq!(
+            token_oasis_id(numeric).as_deref(),
+            Some("414237658749448192")
+        );
         let stringy = "h.eyJvYXNpc19pZCI6ImFiYy0xMjMifQ.s";
         assert_eq!(token_oasis_id(stringy).as_deref(), Some("abc-123"));
         assert_eq!(token_oasis_id("h.eyJ9.s"), None);
@@ -1640,8 +1888,13 @@ mod tests {
         )
         .expect("写初始凭据");
 
-        write_credential_field(&path, "stepfun", "Oasis-Token", " new-access...new-refresh ")
-            .expect("更新 Oasis-Token 应成功");
+        write_credential_field(
+            &path,
+            "stepfun",
+            "Oasis-Token",
+            " new-access...new-refresh ",
+        )
+        .expect("更新 Oasis-Token 应成功");
 
         let saved: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("读回")).expect("解析凭据");
@@ -1649,14 +1902,21 @@ mod tests {
         // 目标字段更新（顺带去掉了首尾空白）
         assert_eq!(step["extras"]["Oasis-Token"], "new-access...new-refresh");
         // 其余字段原样
-        assert_eq!(step["extras"]["Oasis-Webid"], "old-webid", "同批抓到的字段不被抹掉");
+        assert_eq!(
+            step["extras"]["Oasis-Webid"], "old-webid",
+            "同批抓到的字段不被抹掉"
+        );
         assert_eq!(step["token"], "old-webid", "主 token 不是目标字段时不改");
-        assert_eq!(step["capturedAt"], "2026-11-03T07:39:25.841Z", "登录时刻不随续期改写");
+        assert_eq!(
+            step["capturedAt"], "2026-11-03T07:39:25.841Z",
+            "登录时刻不随续期改写"
+        );
         assert_eq!(saved["minimax"]["token"], "keep-me", "别家档案不被碰");
 
         // 目标字段正是主 token 自身（source 的字段名命中）时，token 跟着改：
         // 读取层先查 extras 再退回主 token，只改一边会让新旧两份都可读
-        write_credential_field(&path, "stepfun", "Oasis-Webid", "new-webid").expect("更新主 token 字段应成功");
+        write_credential_field(&path, "stepfun", "Oasis-Webid", "new-webid")
+            .expect("更新主 token 字段应成功");
         let saved: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("读回")).expect("解析凭据");
         assert_eq!(saved["stepfun"]["token"], "new-webid");

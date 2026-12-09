@@ -37,9 +37,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::Engine;
 use ed25519_dalek::{Signer, SigningKey};
-use hmac::{Hmac, Mac};
 use hkdf::Hkdf;
-use rand::RngCore;
+use hmac::{Hmac, KeyInit, Mac};
+use rand::Rng;
 use sha2::{Digest, Sha256};
 
 /// 握手端点（拼接在供应商 origin 之后）。
@@ -121,7 +121,7 @@ fn hkdf_sha256(secret: &str, info: &[u8]) -> Result<[u8; 32], String> {
 
 fn random_hex(byte_count: usize) -> String {
     let mut bytes = vec![0u8; byte_count];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -146,9 +146,15 @@ pub fn parse_credential(credential: &str) -> Option<(String, String)> {
 }
 
 /// 握手签名：`get_sign_key\n{id}\n{ts}\n{nonce}` 的 HMAC-SHA256（base64）。
-fn handshake_signature(secret: &str, api_key_id: &str, ts: &str, nonce: &str) -> Result<String, String> {
+fn handshake_signature(
+    secret: &str,
+    api_key_id: &str,
+    ts: &str,
+    nonce: &str,
+) -> Result<String, String> {
     let bits = hkdf_sha256(secret, KDF_INFO_HMAC)?;
-    let mut mac = HmacSha256::new_from_slice(&bits).map_err(|error| format!("HMAC 密钥导入失败：{error}"))?;
+    let mut mac =
+        HmacSha256::new_from_slice(&bits).map_err(|error| format!("HMAC 密钥导入失败：{error}"))?;
     mac.update(format!("{HANDSHAKE_METHOD}\n{api_key_id}\n{ts}\n{nonce}").as_bytes());
     Ok(b64(&mac.finalize().into_bytes()))
 }
@@ -160,7 +166,11 @@ const ED25519_PKCS8_PREFIX: [u8; 16] = [
 ];
 
 /// 解密 `privateCipher` → Ed25519 签名私钥（pkcs8）。
-fn decrypt_signing_key(api_key_id: &str, secret: &str, private_cipher: &str) -> Result<SigningKey, String> {
+fn decrypt_signing_key(
+    api_key_id: &str,
+    secret: &str,
+    private_cipher: &str,
+) -> Result<SigningKey, String> {
     use aes_gcm::aead::{generic_array::GenericArray, Aead, KeyInit, Payload};
     use aes_gcm::Aes256Gcm;
     let cipher_bytes = base64::engine::general_purpose::STANDARD
@@ -171,7 +181,8 @@ fn decrypt_signing_key(api_key_id: &str, secret: &str, private_cipher: &str) -> 
         return Err("privateCipher 过短".into());
     }
     let aes_bits = hkdf_sha256(secret, KDF_INFO_ED25519)?;
-    let cipher = Aes256Gcm::new_from_slice(&aes_bits).map_err(|error| format!("AES 密钥导入失败：{error}"))?;
+    let cipher = Aes256Gcm::new_from_slice(&aes_bits)
+        .map_err(|error| format!("AES 密钥导入失败：{error}"))?;
     let nonce = GenericArray::from_slice(&cipher_bytes[..12]);
     let plain = cipher
         .decrypt(
@@ -196,7 +207,14 @@ fn decrypt_signing_key(api_key_id: &str, secret: &str, private_cipher: &str) -> 
 }
 
 /// 业务签名：`{id}\n{ts}\n{version}\n{sessionId}\n{nonce}` 的 Ed25519（base64）。
-fn business_signature(key: &SigningKey, api_key_id: &str, ts: &str, version: &str, session_id: &str, nonce: &str) -> String {
+fn business_signature(
+    key: &SigningKey,
+    api_key_id: &str,
+    ts: &str,
+    version: &str,
+    session_id: &str,
+    nonce: &str,
+) -> String {
     let message = format!("{api_key_id}\n{ts}\n{version}\n{session_id}\n{nonce}");
     b64(&key.sign(message.as_bytes()).to_bytes())
 }
@@ -206,7 +224,10 @@ fn business_signature(key: &SigningKey, api_key_id: &str, ts: &str, version: &st
 fn solve_proof_of_work(api_key_id: &str, session_id: &str, ts: &str) -> String {
     let seed_input = format!("{api_key_id}\n{APP_ID}\n{session_id}\n{ts}");
     let seed_digest = Sha256::digest(seed_input.as_bytes());
-    let seed: String = seed_digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let seed: String = seed_digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
     let seed = &seed[..32];
     let nonce = random_hex(POW_NONCE_BYTES);
     for counter in 0u32..=u32::MAX {
@@ -230,7 +251,12 @@ fn signing_client() -> reqwest::Client {
     crate::http::client_connect_timeout(10)
 }
 
-async fn perform_handshake(origin: &str, api_key_id: &str, secret: &str, credential: &str) -> Result<SigningKey, String> {
+async fn perform_handshake(
+    origin: &str,
+    api_key_id: &str,
+    secret: &str,
+    credential: &str,
+) -> Result<SigningKey, String> {
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|since| since.as_millis().to_string())
@@ -249,7 +275,10 @@ async fn perform_handshake(origin: &str, api_key_id: &str, secret: &str, credent
     if response.status() != reqwest::StatusCode::OK {
         return Err(format!("握手 HTTP {}", response.status()));
     }
-    let envelope: serde_json::Value = response.json().await.map_err(|error| format!("握手响应解析失败：{error}"))?;
+    let envelope: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|error| format!("握手响应解析失败：{error}"))?;
     if envelope.get("code").and_then(serde_json::Value::as_i64) != Some(200) {
         return Err(format!(
             "握手业务码非 200（code={:?} msg={:?}）",
@@ -361,7 +390,13 @@ mod tests {
     fn handshake_signature_matches_reference_vector() {
         // 参考向量由 Node WebCrypto 按 bundle 同款算法生成：
         // secret="s3cret", id="keyid001", ts="1791710996000", nonce=32 个 hex 字符
-        let sig = handshake_signature("s3cret", "keyid001", "1791710996000", "0123456789abcdef0123456789abcdef").unwrap();
+        let sig = handshake_signature(
+            "s3cret",
+            "keyid001",
+            "1791710996000",
+            "0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
         assert_eq!(sig, "Gr0PluMRIuRgUYJNbaANNcC4DJolzudFx//AKX19WnE=");
         // KDF 双 info 的向量也钉住（防止 salt/info 常量被无意改动）
         assert_eq!(
@@ -406,7 +441,7 @@ mod tests {
         let aes_bits = hkdf_sha256(secret, KDF_INFO_ED25519).unwrap();
         let cipher = Aes256Gcm::new_from_slice(&aes_bits).unwrap();
         let mut iv = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut iv);
+        rand::rng().fill_bytes(&mut iv);
         let sealed = cipher
             .encrypt(
                 GenericArray::from_slice(&iv),
@@ -421,7 +456,8 @@ mod tests {
         let private_cipher = b64(&envelope);
 
         let decrypted = decrypt_signing_key(api_key_id, secret, &private_cipher).unwrap();
-        let message = "rid000001\n1791710996000\n3.14.5\nsess-uuid\n0123456789abcdef0123456789abcdef";
+        let message =
+            "rid000001\n1791710996000\n3.14.5\nsess-uuid\n0123456789abcdef0123456789abcdef";
         assert_eq!(
             decrypted.sign(message.as_bytes()).to_bytes(),
             key.sign(message.as_bytes()).to_bytes()
@@ -449,7 +485,9 @@ mod tests {
 
     #[test]
     fn verify_rejection_detection() {
-        assert!(is_verify_rejection(r#"{"error":{"reason":"VERIFY_SIGNATURE_INVALID"}}"#));
+        assert!(is_verify_rejection(
+            r#"{"error":{"reason":"VERIFY_SIGNATURE_INVALID"}}"#
+        ));
         assert!(is_verify_rejection(r#"{"msg":"VERIFY_APIKEY_EXPIRED"}"#));
         assert!(!is_verify_rejection(r#"{"msg":"invalid api key"}"#));
         assert!(!is_verify_rejection(""));

@@ -1,0 +1,6 @@
+#!/bin/bash
+# Source: Agent S (simular-ai/Agent-S), app/windows/scripts/pc-tools/pc
+# License: Apache License 2.0 (https://github.com/simular-ai/Agent-S/blob/main/LICENSE)
+# The agent's way to use this PC's apps (Git Bash). See pc.ps1.
+here="$(cd "$(dirname "$0")" && (pwd -W 2>/dev/null || pwd))"
+exec powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$here/pc.ps1" "$@"

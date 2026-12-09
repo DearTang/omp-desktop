@@ -90,7 +90,11 @@ fn relay_endpoint(url: &str) -> Result<(String, u16), String> {
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     // userinfo（`wss://user:pass@host`）不属于连接目标
     let authority = authority.rsplit('@').next().unwrap_or(authority);
-    let default_port = if scheme.eq_ignore_ascii_case("wss") { 443 } else { 80 };
+    let default_port = if scheme.eq_ignore_ascii_case("wss") {
+        443
+    } else {
+        80
+    };
 
     let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
         // IPv6 字面量：`[::1]:8443`
@@ -219,9 +223,7 @@ fn fatal_handshake_error(code: &str, message: &str, failures: u32) -> Option<Str
         return Some(message.to_string());
     }
     if failures >= MAX_HANDSHAKE_FAILURES {
-        return Some(format!(
-            "连续 {failures} 次握手失败，已停止重试：{message}"
-        ));
+        return Some(format!("连续 {failures} 次握手失败，已停止重试：{message}"));
     }
     None
 }
@@ -233,7 +235,10 @@ fn fatal_handshake_error(code: &str, message: &str, failures: u32) -> Option<Str
 /// 握手、开房、刷新、销毁、心跳一律不设门槛——它们决定的是链接本身
 /// 能不能建出来，门槛加在这里会表现为「扫了码永远连不上」。
 fn needs_phone(frame: &DesktopToRelay) -> bool {
-    matches!(frame, DesktopToRelay::Data { .. } | DesktopToRelay::Index { .. })
+    matches!(
+        frame,
+        DesktopToRelay::Data { .. } | DesktopToRelay::Index { .. }
+    )
 }
 
 /// 入站 WebSocket 消息上限。
@@ -801,7 +806,12 @@ impl RemoteHub {
     ///
     /// `base_revision` 是乐观锁的基准（调用方从本地记账取，首次为 0）；
     /// `force` 是用户在冲突确认框里按过「仍要覆盖」后的重推。
-    pub async fn push_models(&self, base_revision: i64, force: bool, payload: String) -> Result<ModelsPushResult, String> {
+    pub async fn push_models(
+        &self,
+        base_revision: i64,
+        force: bool,
+        payload: String,
+    ) -> Result<ModelsPushResult, String> {
         self.models_sync_prerequisite()?;
         let (tx, rx) = oneshot::channel();
         {
@@ -930,7 +940,11 @@ impl RemoteHub {
     ///
     /// 分片按顺序逐片 `send`（同一条出站队列 = 同一条有序 WS 连接），不做并发：
     /// 乱序到达会让 relay 组装出错。
-    pub async fn push_session(&self, meta: SessionPackMeta, payload: String) -> Result<i64, String> {
+    pub async fn push_session(
+        &self,
+        meta: SessionPackMeta,
+        payload: String,
+    ) -> Result<i64, String> {
         self.session_sync_prerequisite()?;
         let (tx, rx) = oneshot::channel();
         {
@@ -1069,8 +1083,7 @@ impl RemoteHub {
     fn set_sink(&self, sender: Option<mpsc::Sender<String>>) {
         let installed = sender.is_some();
         *lock(&self.sink) = sender;
-        self.active
-            .store(installed, Ordering::Relaxed);
+        self.active.store(installed, Ordering::Relaxed);
     }
 
     /// 开启：起一个后台任务连 relay 并申请房间。重复调用是幂等的。
@@ -1196,11 +1209,16 @@ impl RemoteHub {
     }
 
     /// 验证码方式切换。自定义码非法时直接报错，不静默改配置。
-    pub fn set_code_mode(self: &Arc<Self>, mode: CodeMode, custom: Option<String>) -> Result<(), String> {
+    pub fn set_code_mode(
+        self: &Arc<Self>,
+        mode: CodeMode,
+        custom: Option<String>,
+    ) -> Result<(), String> {
         {
             let mut config = lock(&self.config);
             if let Some(code) = custom {
-                let normalized = config::validate_custom_code(&code).map_err(reason_code_message)?;
+                let normalized =
+                    config::validate_custom_code(&code).map_err(reason_code_message)?;
                 config.custom_code = normalized;
             }
             config.code_mode = mode;
@@ -1484,24 +1502,16 @@ impl RemoteHub {
         // （Windows 上约两分钟），这期间既进不了 select! 也感知不到 stop()，
         // 退避形同虚设。上限同时罩住隧道建立、TLS 与 WebSocket 握手三段。
         // 帧大小上限走 WebSocketConfig，Nagle 由 `proxy::connect_tunnel` 关掉。
-        let (stream, _) = tokio::time::timeout(
-            Duration::from_secs(15),
-            async {
-                // TCP 由 `proxy::connect_tunnel` 建（代理启用时经 HTTP CONNECT /
-                // SOCKS5 隧道），WebSocket 与 TLS 握手在它给出的流上完成。
-                // 直接交给 `connect_async*` 的话它会自己 `TcpStream::connect`，
-                // 完全绕过设置页的应用代理。
-                let socket = crate::proxy::connect_tunnel(&host, port).await?;
-                tokio_tungstenite::client_async_tls_with_config(
-                    &url,
-                    socket,
-                    Some(config),
-                    None,
-                )
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(15), async {
+            // TCP 由 `proxy::connect_tunnel` 建（代理启用时经 HTTP CONNECT /
+            // SOCKS5 隧道），WebSocket 与 TLS 握手在它给出的流上完成。
+            // 直接交给 `connect_async*` 的话它会自己 `TcpStream::connect`，
+            // 完全绕过设置页的应用代理。
+            let socket = crate::proxy::connect_tunnel(&host, port).await?;
+            tokio_tungstenite::client_async_tls_with_config(&url, socket, Some(config), None)
                 .await
                 .map_err(|error| std::io::Error::other(error.to_string()))
-            },
-        )
+        })
         .await
         .map_err(|_| "连接远程服务超时（15 秒）".to_string())?
         .map_err(|error| format!("连接远程服务失败：{error}"))?;
@@ -1517,7 +1527,11 @@ impl RemoteHub {
             let config = lock(&self.config);
             let device_key = config.device_key.trim().to_string();
             (
-                if device_key.is_empty() { None } else { Some(device_key) },
+                if device_key.is_empty() {
+                    None
+                } else {
+                    Some(device_key)
+                },
                 if config.has_device_key() {
                     None
                 } else {
@@ -1866,7 +1880,13 @@ pub fn remote_update_config(
     view_only: Option<bool>,
     enroll_id: Option<String>,
 ) -> Result<RemoteSnapshot, String> {
-    hub.update_config(relay_url, device_secret, room_ttl_days, view_only, enroll_id)?;
+    hub.update_config(
+        relay_url,
+        device_secret,
+        room_ttl_days,
+        view_only,
+        enroll_id,
+    )?;
     Ok(hub.snapshot())
 }
 
@@ -2302,8 +2322,8 @@ mod tests {
     /// 协议版本不匹配重试无意义：第一次就必须停用。
     #[test]
     fn bad_protocol_is_fatal_on_first_failure() {
-        let fatal = fatal_handshake_error("bad_protocol", "版本不一致", 1)
-            .expect("版本不匹配不该重试");
+        let fatal =
+            fatal_handshake_error("bad_protocol", "版本不一致", 1).expect("版本不匹配不该重试");
         assert_eq!(fatal, "版本不一致", "沿用 relay 原文案，不另造说法");
     }
 
@@ -2335,7 +2355,10 @@ mod tests {
     /// 永远停在「等待手机」，而且桌面端看不出任何异常。
     #[test]
     fn only_content_frames_need_a_phone() {
-        assert!(needs_phone(&DesktopToRelay::Data { tab: "t".into(), payload: "{}".into() }));
+        assert!(needs_phone(&DesktopToRelay::Data {
+            tab: "t".into(),
+            payload: "{}".into()
+        }));
         assert!(needs_phone(&DesktopToRelay::Index {
             tabs: Vec::new(),
             sidebar: None,
@@ -2344,8 +2367,16 @@ mod tests {
         for frame in [
             DesktopToRelay::RoomDestroy,
             DesktopToRelay::Ping,
-            DesktopToRelay::RoomRefresh { code: "123456".into(), view_only: false },
-            DesktopToRelay::RoomCreate { view_only: false, code: String::new(), ttl_days: 30, content_public_key: None },
+            DesktopToRelay::RoomRefresh {
+                code: "123456".into(),
+                view_only: false,
+            },
+            DesktopToRelay::RoomCreate {
+                view_only: false,
+                code: String::new(),
+                ttl_days: 30,
+                content_public_key: None,
+            },
         ] {
             assert!(!needs_phone(&frame), "建链帧被门槛挡住，手机将永远连不上");
         }
@@ -2376,8 +2407,12 @@ mod tests {
     /// `Data` 有自己的拦截，`Pong` 是心跳，挡了连接会被判死。
     #[test]
     fn session_mutation_covers_exactly_the_request_frames() {
-        assert!(is_session_mutation(&RelayToDesktop::SessionOpen { session_id: "s".into() }));
-        assert!(is_session_mutation(&RelayToDesktop::SessionCreate { cwd: "c".into() }));
+        assert!(is_session_mutation(&RelayToDesktop::SessionOpen {
+            session_id: "s".into()
+        }));
+        assert!(is_session_mutation(&RelayToDesktop::SessionCreate {
+            cwd: "c".into()
+        }));
         assert!(is_session_mutation(&RelayToDesktop::SessionMode {
             session_id: "s".into(),
             mode: "edit".into()

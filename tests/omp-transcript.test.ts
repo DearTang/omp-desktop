@@ -81,6 +81,7 @@ function treeNode(
 describe('RPC 错误日志', () => {
   it('事件错误带会话/工具身份，重放同一终态不重复记录', () => {
     const logged = vi.spyOn(logger, 'logError').mockImplementation(() => undefined)
+    const warned = vi.spyOn(logger, 'logWarn').mockImplementation(() => undefined)
     const session = new TestSession('tab-rpc-log')
     session.state.status.sessionId = 'session-1'
     const tool = frame('tool_execution_end', {
@@ -91,12 +92,14 @@ describe('RPC 错误日志', () => {
     session.feed(frame('extension_error', { eventId: 'ext-1', error: { message: 'extension failed' } }))
     session.feed(frame('prompt_result', { turnId: 'turn-1', status: 'error', error: { message: 'provider failed', code: 'rate_limit' } }))
 
-    expect(logged).toHaveBeenCalledTimes(3)
-    expect(logged).toHaveBeenNthCalledWith(1, 'session', '会话事件错误', {
+    // 工具非零退出属会话内预期事件，记 warn；provider / 扩展错误才是应用故障
+    expect(warned).toHaveBeenCalledTimes(1)
+    expect(warned).toHaveBeenNthCalledWith(1, 'session', '会话事件错误', {
       tabId: 'tab-rpc-log', sessionId: 'session-1', toolCallId: 'call-1', toolName: 'bash',
       requestType: 'tool_execution_end', code: 'tool_execution_end', message: 'exit 1',
     })
-    expect(logged).toHaveBeenNthCalledWith(3, 'session', '会话事件错误', expect.objectContaining({
+    expect(logged).toHaveBeenCalledTimes(2)
+    expect(logged).toHaveBeenNthCalledWith(2, 'session', '会话事件错误', expect.objectContaining({
       tabId: 'tab-rpc-log', sessionId: 'session-1', requestType: 'prompt_result',
       code: 'rate_limit', message: 'provider failed',
     }))
@@ -104,6 +107,7 @@ describe('RPC 错误日志', () => {
 
   it('工具终态三种失败信号都记录，无身份错误不按摘要吞并', () => {
     const logged = vi.spyOn(logger, 'logError').mockImplementation(() => undefined)
+    const warned = vi.spyOn(logger, 'logWarn').mockImplementation(() => undefined)
     const session = new TestSession('tab-rpc-log')
     for (const failure of [{ success: false }, { isError: true }, { status: 'error' }]) {
       session.feed(frame('tool_execution_end', { toolCallId: `call-${JSON.stringify(failure)}`, ...failure }))
@@ -112,13 +116,29 @@ describe('RPC 错误日志', () => {
     session.feed(frame('extension_error', { error: 'same failure' }))
     session.feed(frame('extension_error', { error: 'same failure' }))
 
-    const eventErrors = () => logged.mock.calls.filter(([, , extra]) => (
-      typeof extra === 'object' && extra !== null && 'requestType' in extra && extra.requestType !== 'tool_call'
-    ))
-    expect(eventErrors().filter(([, , extra]) => (
+    // 四个工具终态都记 warn（含无 identity 的那条，按序号生成身份不吞并）
+    expect(warned).toHaveBeenCalledTimes(4)
+    // 同一摘要的两条扩展错误各记一条 error：去重只认事件身份，不认错误摘要
+    expect(logged.mock.calls.filter(([, , extra]) => (
       typeof extra === 'object' && extra !== null && 'message' in extra && extra.message === 'same failure'
     ))).toHaveLength(2)
-    expect(eventErrors()).toHaveLength(6)
+  })
+
+  it('UI 应答是单向下发：不建 pending、不落超时', async () => {
+    vi.useFakeTimers()
+    const logged = vi.spyOn(logger, 'logError').mockImplementation(() => undefined)
+    const sent = vi.spyOn(commands, 'sendAgentInput').mockResolvedValue(undefined)
+    const session = new TestSession('tab-ui-ack')
+    session.ready()
+
+    await session.respondUi('ui-ask-1', { confirmed: true })
+    expect(sent).toHaveBeenCalledWith('tab-ui-ack', JSON.stringify({
+      id: 'ui-ask-1', type: 'extension_ui_response', confirmed: true,
+    }))
+
+    // omp 从不回这一帧；若建了 pending，这里会冒出一条 8 秒超时的 ERROR
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(logged).not.toHaveBeenCalledWith('session', 'RPC 请求超时', expect.anything())
   })
 
   it('stdin 失败立即记录请求身份，并清理定时器', async () => {

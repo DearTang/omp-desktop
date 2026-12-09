@@ -49,9 +49,9 @@ fn tail_trim_boundary(sink: &str, limit: usize) -> usize {
 
 use crate::file_storage::{atomic_write, config_path_in};
 
+use crate::lock_util::lock;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
-use crate::lock_util::lock;
 
 // ============ 数据模型 ============
 
@@ -63,6 +63,10 @@ pub struct SubagentEntry {
     pub tools: Vec<String>,
     pub model: Option<String>,
     pub spawns: Option<String>,
+    /// `mcp:` 白名单（omp 19.4.9+）：`"none"` = 一个都不给，CSV = 名单，None = 继承。
+    pub mcp: Option<String>,
+    /// `skills:` 白名单（omp 19.4.7+）：`"none"` = 一个都不给，CSV = 名单，None = 继承。
+    pub skills: Option<String>,
     pub thinking_level: Option<String>,
     pub system_prompt: String,
     pub source: String,
@@ -262,15 +266,20 @@ pub(crate) fn config_string_list(config: &serde_yaml::Value, keys: &[&str]) -> V
 }
 
 /// 写回 config.yml 中 `a.b: [..]`（空列表则移除该键；父映射随之清空时一并移除，避免残留 `task: {}`）
-pub(crate) fn set_config_string_list(config: &mut serde_yaml::Value, keys: &[&str], list: Vec<String>) -> Result<(), String> {
+pub(crate) fn set_config_string_list(
+    config: &mut serde_yaml::Value,
+    keys: &[&str],
+    list: Vec<String>,
+) -> Result<(), String> {
     let list = sorted_unique(list);
     let (last, parents) = keys.split_last().ok_or("配置键为空")?;
     let mut node = &mut *config;
     for key in parents {
         if node.get(*key).map(|child| child.is_mapping()) != Some(true) {
-            node.as_mapping_mut()
-                .ok_or("config.yml 结构异常")?
-                .insert(serde_yaml::Value::String((*key).to_string()), serde_yaml::Value::Mapping(serde_yaml::Mapping::new()));
+            node.as_mapping_mut().ok_or("config.yml 结构异常")?.insert(
+                serde_yaml::Value::String((*key).to_string()),
+                serde_yaml::Value::Mapping(serde_yaml::Mapping::new()),
+            );
         }
         node = node.get_mut(*key).ok_or("config.yml 结构异常")?;
     }
@@ -281,7 +290,9 @@ pub(crate) fn set_config_string_list(config: &mut serde_yaml::Value, keys: &[&st
             mapping.remove(&key);
             !parents.is_empty() && mapping.is_empty()
         } else {
-            let sequence = serde_yaml::Value::Sequence(list.into_iter().map(serde_yaml::Value::String).collect());
+            let sequence = serde_yaml::Value::Sequence(
+                list.into_iter().map(serde_yaml::Value::String).collect(),
+            );
             mapping.insert(key, sequence);
             return Ok(());
         }
@@ -298,7 +309,10 @@ pub(crate) fn set_config_string_list(config: &mut serde_yaml::Value, keys: &[&st
 
 fn sorted_unique(list: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
-    let mut out: Vec<String> = list.into_iter().filter(|item| seen.insert(item.clone())).collect();
+    let mut out: Vec<String> = list
+        .into_iter()
+        .filter(|item| seen.insert(item.clone()))
+        .collect();
     out.sort();
     out
 }
@@ -336,7 +350,10 @@ fn parse_frontmatter(content: &str) -> (serde_yaml::Value, String) {
         consumed += line.len() + 1;
     }
     let parsed = serde_yaml::from_str::<serde_yaml::Value>(&yaml_lines.join("\n")).unwrap_or(empty);
-    let body = text[body_start..].trim_start_matches('\n').trim().to_string();
+    let body = text[body_start..]
+        .trim_start_matches('\n')
+        .trim()
+        .to_string();
     (parsed, body)
 }
 
@@ -373,6 +390,43 @@ impl NonEmpty for String {
     }
 }
 
+/// Agent 白名单字段（`mcp:` / `skills:`）的统一表达。
+///
+/// 返回 None = 未设置（继承父会话）；`"none"` = 显式一个都不给；其余 = CSV 名单。
+/// 与 omp 的解析口径对齐：`false`/`none`/空列表都表示「禁用全部」，`true` 表示继承。
+fn yaml_allow_list(value: &serde_yaml::Value, key: &str) -> Option<String> {
+    let node = value.get(key)?;
+    match node {
+        serde_yaml::Value::Sequence(items) => {
+            let names = items
+                .iter()
+                .filter_map(|item| item.as_str())
+                .flat_map(|text| text.split(','))
+                .map(str::trim)
+                .filter(|piece| !piece.is_empty())
+                .collect::<Vec<_>>();
+            Some(if names.is_empty() {
+                "none".to_string()
+            } else {
+                names.join(",")
+            })
+        }
+        serde_yaml::Value::String(text) => {
+            let text = text.trim();
+            Some(if text.is_empty()
+                || text.eq_ignore_ascii_case("none")
+                || text.eq_ignore_ascii_case("false")
+            {
+                "none".to_string()
+            } else {
+                text.to_string()
+            })
+        }
+        serde_yaml::Value::Bool(false) => Some("none".to_string()),
+        _ => None,
+    }
+}
+
 /** frontmatter 工具清单：`tools: [a, b]` / 块序列 / `tools: a, b, c` 均可 */
 fn yaml_tools(value: &serde_yaml::Value) -> Vec<String> {
     let Some(node) = value.get("tools") else {
@@ -399,12 +453,18 @@ fn yaml_tools(value: &serde_yaml::Value) -> Vec<String> {
 
 /** 内置子智能体（omp v18 内嵌定义，agents-hub 同源） */
 fn bundled_subagents() -> Vec<SubagentEntry> {
-    let entry = |name: &str, description: &str, tools: &[&str], model: Option<&str>, spawns: Option<&str>| SubagentEntry {
+    let entry = |name: &str,
+                 description: &str,
+                 tools: &[&str],
+                 model: Option<&str>,
+                 spawns: Option<&str>| SubagentEntry {
         name: name.to_string(),
         description: description.to_string(),
         tools: tools.iter().map(|tool| tool.to_string()).collect(),
         model: model.map(str::to_string),
         spawns: spawns.map(str::to_string),
+        mcp: None,
+        skills: None,
         thinking_level: None,
         system_prompt: String::new(),
         source: "bundled".to_string(),
@@ -467,6 +527,8 @@ fn load_agent_file(path: &Path, source: &str) -> Option<SubagentEntry> {
         tools: yaml_tools(&front),
         model: yaml_string(&front, &["model"]),
         spawns: yaml_string(&front, &["spawns"]),
+        mcp: yaml_allow_list(&front, "mcp"),
+        skills: yaml_allow_list(&front, "skills"),
         thinking_level: yaml_string(&front, &["thinkingLevel"])
             .or_else(|| yaml_string(&front, &["thinking-level"])),
         system_prompt: body,
@@ -485,7 +547,9 @@ fn load_agents_from_dir(dir: &Path, source: &str) -> Vec<SubagentEntry> {
     let mut files: Vec<PathBuf> = entries
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("md"))
+        .filter(|path| {
+            path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("md")
+        })
         .collect();
     files.sort();
     files
@@ -498,7 +562,12 @@ pub(crate) fn resolve_subagent(cwd: &Path, name: &str) -> Result<SubagentEntry, 
     validate_entry_name("子智能体名", name)?;
     let sources = [
         (cwd.join(".omp").join("agents"), "project"),
-        (agent_dir().ok_or_else(|| "无法定位用户级 Agent 目录".to_string())?.join("agents"), "user"),
+        (
+            agent_dir()
+                .ok_or_else(|| "无法定位用户级 Agent 目录".to_string())?
+                .join("agents"),
+            "user",
+        ),
     ];
     let disabled = config_string_list(&read_config_yaml()?, &["task", "disabledAgents"]);
     for (dir, source) in sources {
@@ -513,7 +582,10 @@ pub(crate) fn resolve_subagent(cwd: &Path, name: &str) -> Result<SubagentEntry, 
             return Ok(entry);
         }
     }
-    if let Some(mut entry) = bundled_subagents().into_iter().find(|entry| entry.name == name) {
+    if let Some(mut entry) = bundled_subagents()
+        .into_iter()
+        .find(|entry| entry.name == name)
+    {
         entry.disabled = disabled.iter().any(|disabled_name| disabled_name == name);
         if entry.disabled {
             return Err(format!("子智能体 {name} 已被禁用"));
@@ -536,18 +608,15 @@ fn find_agent_file(name: &str) -> Option<PathBuf> {
     }
     // 文件名与 name 不一致时兜底扫描 frontmatter
     let entries = fs::read_dir(dir).ok()?;
-    entries
-        .flatten()
-        .map(|entry| entry.path())
-        .find(|path| {
-            path.extension().and_then(|ext| ext.to_str()) == Some("md")
-                && fs::read_to_string(path)
-                    .map(|content| {
-                        let (front, _) = parse_frontmatter(&content);
-                        yaml_string(&front, &["name"]).as_deref() == Some(name)
-                    })
-                    .unwrap_or(false)
-        })
+    entries.flatten().map(|entry| entry.path()).find(|path| {
+        path.extension().and_then(|ext| ext.to_str()) == Some("md")
+            && fs::read_to_string(path)
+                .map(|content| {
+                    let (front, _) = parse_frontmatter(&content);
+                    yaml_string(&front, &["name"]).as_deref() == Some(name)
+                })
+                .unwrap_or(false)
+    })
 }
 
 // ============ MCP ============
@@ -579,14 +648,29 @@ fn load_mcp_from_file(path: &Path, source: &str) -> Vec<McpServerEntry> {
     servers
         .iter()
         .map(|(name, config)| {
-            let command = config.get("command").and_then(|value| value.as_str()).map(str::to_string);
-            let url = config.get("url").and_then(|value| value.as_str()).map(str::to_string);
+            let command = config
+                .get("command")
+                .and_then(|value| value.as_str())
+                .map(str::to_string);
+            let url = config
+                .get("url")
+                .and_then(|value| value.as_str())
+                .map(str::to_string);
             let transport = config
                 .get("type")
                 .and_then(|value| value.as_str())
                 .map(str::to_string)
-                .unwrap_or_else(|| if url.is_some() { "http".to_string() } else { "stdio".to_string() });
-            let enabled = config.get("enabled").and_then(|value| value.as_bool()).unwrap_or(true);
+                .unwrap_or_else(|| {
+                    if url.is_some() {
+                        "http".to_string()
+                    } else {
+                        "stdio".to_string()
+                    }
+                });
+            let enabled = config
+                .get("enabled")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(true);
             let args = config
                 .get("args")
                 .and_then(|value| value.as_array())
@@ -632,7 +716,10 @@ fn find_mcp_definition(cwd: Option<&str>, name: &str) -> Option<(PathBuf, JsonVa
             .map(|map| map.contains_key(name))
             .unwrap_or(false)
         {
-            if let Some(servers) = root.get_mut("mcpServers").and_then(|value| value.as_object_mut()) {
+            if let Some(servers) = root
+                .get_mut("mcpServers")
+                .and_then(|value| value.as_object_mut())
+            {
                 if let Some(node) = servers.get_mut(name) {
                     return Some((path, node.take()));
                 }
@@ -675,7 +762,8 @@ fn write_mcp_file(path: &Path, root: &JsonValue) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建 MCP 配置目录失败：{e}"))?;
     }
-    let text = serde_json::to_string_pretty(root).map_err(|e| format!("序列化 mcp.json 失败：{e}"))?;
+    let text =
+        serde_json::to_string_pretty(root).map_err(|e| format!("序列化 mcp.json 失败：{e}"))?;
     // 原子写：mcp.json 里存着各家的 API Key，截断一次就等于把整份配置丢掉。
     // 同 crate 的 file_storage::atomic_write 已在别处（save_skill）使用。
     crate::file_storage::atomic_write(path, (text + "\n").as_bytes())
@@ -687,7 +775,10 @@ fn write_mcp_file(path: &Path, root: &JsonValue) -> Result<(), String> {
 fn skill_scan_dirs(cwd: Option<&str>) -> Vec<(PathBuf, String)> {
     let mut dirs = Vec::new();
     if let Some(cwd) = cwd.filter(|value| !value.trim().is_empty()) {
-        dirs.push((Path::new(cwd).join(".omp").join("skills"), "project".to_string()));
+        dirs.push((
+            Path::new(cwd).join(".omp").join("skills"),
+            "project".to_string(),
+        ));
     }
     if let Some(agent) = agent_dir() {
         dirs.push((agent.join("skills"), "user".to_string()));
@@ -722,7 +813,8 @@ fn load_skills_from_dir(
         let (front, _) = parse_frontmatter(&content);
         let name = yaml_string(&front, &["name"])
             .or_else(|| {
-                path.file_stem().map(|stem| stem.to_string_lossy().to_string())
+                path.file_stem()
+                    .map(|stem| stem.to_string_lossy().to_string())
             })
             .unwrap_or_default();
         let Ok(name) = validate_skill_name(&name) else {
@@ -745,9 +837,15 @@ fn load_skills_from_dir(
             disabled: false,
             hidden,
             shadowed_by: String::new(),
-            plugin_id: plugin.map(|item| item.plugin_id.clone()).unwrap_or_default(),
-            plugin_name: plugin.map(|item| item.plugin_name.clone()).unwrap_or_default(),
-            plugin_version: plugin.map(|item| item.plugin_version.clone()).unwrap_or_default(),
+            plugin_id: plugin
+                .map(|item| item.plugin_id.clone())
+                .unwrap_or_default(),
+            plugin_name: plugin
+                .map(|item| item.plugin_name.clone())
+                .unwrap_or_default(),
+            plugin_version: plugin
+                .map(|item| item.plugin_version.clone())
+                .unwrap_or_default(),
             mtime_ms: file_mtime_ms(skill_md),
         });
     };
@@ -828,7 +926,12 @@ fn read_installed_plugins(plugins_dir: &Path) -> Vec<(String, String, String, St
         if name.is_empty() {
             continue;
         }
-        out.push((key.clone(), name.to_string(), entry.version, entry.install_path));
+        out.push((
+            key.clone(),
+            name.to_string(),
+            entry.version,
+            entry.install_path,
+        ));
     }
     out
 }
@@ -857,7 +960,9 @@ fn disabled_plugin_names(plugins_dir: &Path) -> HashSet<String> {
         .and_then(JsonValue::as_object)
         .map(|map| {
             map.iter()
-                .filter(|(_, value)| value.get("enabled").and_then(JsonValue::as_bool) == Some(false))
+                .filter(|(_, value)| {
+                    value.get("enabled").and_then(JsonValue::as_bool) == Some(false)
+                })
                 .map(|(name, _)| name.clone())
                 .collect()
         })
@@ -1171,7 +1276,8 @@ fn plugin_agent_entries(plugins_dir: &Path) -> Vec<SubagentEntry> {
             // 文件只收 `.md`（与 load_agents_from_dir 同口径）。
             if real.is_dir() {
                 roots.push(real);
-            } else if real.is_file() && real.extension().and_then(|ext| ext.to_str()) == Some("md") {
+            } else if real.is_file() && real.extension().and_then(|ext| ext.to_str()) == Some("md")
+            {
                 roots.push(real);
             }
         }
@@ -1242,7 +1348,10 @@ fn scan_commands(dirs: &[(PathBuf, String)], disabled: &[String]) -> Vec<Resourc
             if !path.is_file() || path.extension().and_then(|ext| ext.to_str()) != Some("md") {
                 continue;
             }
-            let Some(stem) = path.file_stem().map(|stem| stem.to_string_lossy().to_string()) else {
+            let Some(stem) = path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().to_string())
+            else {
                 continue;
             };
             if stem.is_empty() || stem.starts_with('.') {
@@ -1285,7 +1394,10 @@ fn scan_hooks(dirs: &[(PathBuf, String)], disabled: &[String]) -> Vec<ResourceEn
                 if !path.is_file() {
                     continue;
                 }
-                let Some(file_name) = path.file_name().map(|name| name.to_string_lossy().to_string()) else {
+                let Some(file_name) = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                else {
                     continue;
                 };
                 if file_name.starts_with('.') {
@@ -1320,7 +1432,10 @@ const TOOL_FILE_EXTENSIONS: [&str; 7] = ["json", "md", "ts", "js", "sh", "bash",
 
 /// 从工具文件解析 (name, description, kind)
 fn read_tool_file(path: &Path, file_name: &str) -> Option<(String, String, &'static str)> {
-    let ext = path.extension().and_then(|item| item.to_str())?.to_ascii_lowercase();
+    let ext = path
+        .extension()
+        .and_then(|item| item.to_str())?
+        .to_ascii_lowercase();
     if !TOOL_FILE_EXTENSIONS.contains(&ext.as_str()) {
         return None;
     }
@@ -1369,7 +1484,10 @@ fn scan_tools(dirs: &[(PathBuf, String)], disabled: &[String]) -> Vec<ResourceEn
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            let Some(file_name) = path.file_name().map(|name| name.to_string_lossy().to_string()) else {
+            let Some(file_name) = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+            else {
                 continue;
             };
             if file_name.starts_with('.') {
@@ -1377,13 +1495,19 @@ fn scan_tools(dirs: &[(PathBuf, String)], disabled: &[String]) -> Vec<ResourceEn
             }
 
             let resolved = if path.is_file() {
-                read_tool_file(&path, &file_name)
-                    .map(|(name, description, kind)| (name, description, kind.to_string(), path.clone()))
+                read_tool_file(&path, &file_name).map(|(name, description, kind)| {
+                    (name, description, kind.to_string(), path.clone())
+                })
             } else if path.is_dir() {
                 let index = path.join("index.ts");
-                index
-                    .is_file()
-                    .then(|| (file_name.clone(), format!("{file_name} custom tool"), "dir".to_string(), index))
+                index.is_file().then(|| {
+                    (
+                        file_name.clone(),
+                        format!("{file_name} custom tool"),
+                        "dir".to_string(),
+                        index,
+                    )
+                })
             } else {
                 None
             };
@@ -1449,7 +1573,10 @@ fn list_capabilities_impl_pure(cwd: Option<String>) -> Result<CapabilitiesSnapsh
         let plugins_dir = home.join(".omp").join("plugins");
         for mut plugin_agent in plugin_agent_entries(&plugins_dir) {
             if !seen.insert(plugin_agent.name.clone()) {
-                if let Some(existing) = subagents.iter_mut().find(|item| item.name == plugin_agent.name) {
+                if let Some(existing) = subagents
+                    .iter_mut()
+                    .find(|item| item.name == plugin_agent.name)
+                {
                     if !existing.plugin_name.is_empty() {
                         existing.plugin_name.push_str(", ");
                     }
@@ -1457,7 +1584,9 @@ fn list_capabilities_impl_pure(cwd: Option<String>) -> Result<CapabilitiesSnapsh
                 }
                 continue;
             }
-            plugin_agent.disabled = disabled_agents.iter().any(|name| name == &plugin_agent.name);
+            plugin_agent.disabled = disabled_agents
+                .iter()
+                .any(|name| name == &plugin_agent.name);
             subagents.push(plugin_agent);
         }
     }
@@ -1567,7 +1696,10 @@ fn list_capabilities_impl_pure(cwd: Option<String>) -> Result<CapabilitiesSnapsh
 /// 能力快照要遍历子智能体/MCP/技能多个目录并读文件：异步 + spawn_blocking，
 /// 启动期（斜杠命令兜底会拉一次）不再占用主线程。
 #[tauri::command]
-pub async fn list_capabilities(app: tauri::AppHandle, cwd: Option<String>) -> Result<CapabilitiesSnapshot, String> {
+pub async fn list_capabilities(
+    app: tauri::AppHandle,
+    cwd: Option<String>,
+) -> Result<CapabilitiesSnapshot, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let mut snapshot = list_capabilities_impl_pure(cwd)?;
         snapshot.plugin_skill_summaries = plugin_skill_summaries(&app);
@@ -1605,7 +1737,11 @@ fn plugin_skill_summaries_from_text(text: &str) -> BTreeMap<String, String> {
     if let Some(records) = root.get("records").and_then(JsonValue::as_object) {
         for record in records.values() {
             // 失败记录整条跳过：它的 skills[].summary 是隔离说明
-            if record.get("error").and_then(JsonValue::as_str).is_some_and(|value| !value.trim().is_empty()) {
+            if record
+                .get("error")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|value| !value.trim().is_empty())
+            {
                 continue;
             }
             let Some(skills) = record.get("skills").and_then(JsonValue::as_array) else {
@@ -1624,7 +1760,8 @@ fn plugin_skill_summaries_from_text(text: &str) -> BTreeMap<String, String> {
                 }
                 // 同名技能可能来自多个插件（claude-api / frontend-design / mcp-builder 就是）：
                 // 先到先得，不覆盖——任一插件的摘要都能说明安全属性，无需争胜负。
-                out.entry(name.to_string()).or_insert_with(|| trimmed.to_string());
+                out.entry(name.to_string())
+                    .or_insert_with(|| trimmed.to_string());
             }
         }
     }
@@ -1638,8 +1775,35 @@ fn plugin_skill_summaries_from_text(text: &str) -> BTreeMap<String, String> {
 // 都不该卡住窗口。
 
 fn yaml_quote(value: &str) -> String {
-    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', " ");
+    let escaped = value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', " ");
     format!("\"{escaped}\"")
+}
+
+/// 子智能体白名单的 frontmatter 块。
+///
+/// CSV 全是空白（如只输入 `","`）时不能写成裸键 `mcp:`：YAML 里它是 null，
+/// 读侧会把「用户想全禁」误读成「继承」。空名单统一落到禁令形态。
+fn allow_list_block(key: &str, value: &str, none_form: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let names = value
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>();
+    if value.eq_ignore_ascii_case("none") || names.is_empty() {
+        return Some(format!("{key}: {none_form}\n"));
+    }
+    let mut block = format!("{key}:\n");
+    for name in names {
+        block.push_str(&format!("  - {}\n", yaml_quote(name)));
+    }
+    Some(block)
 }
 
 fn save_subagent_impl(
@@ -1649,13 +1813,18 @@ fn save_subagent_impl(
     model: Option<String>,
     thinking_level: Option<String>,
     spawns: Option<String>,
+    mcp: Option<String>,
+    skills: Option<String>,
     system_prompt: String,
 ) -> Result<(), String> {
     let name = name.trim().to_string();
     if name.is_empty() {
         return Err("子智能体名称不能为空".into());
     }
-    if ['/', '\\', ':', '*', '?', '"', '<', '>', '|'].iter().any(|ch| name.contains(*ch)) {
+    if ['/', '\\', ':', '*', '?', '"', '<', '>', '|']
+        .iter()
+        .any(|ch| name.contains(*ch))
+    {
         return Err("名称包含非法字符".into());
     }
     let target_dir = agent_dir().ok_or("无法定位用户主目录")?.join("agents");
@@ -1663,23 +1832,46 @@ fn save_subagent_impl(
 
     let mut front = String::from("---\n");
     front.push_str(&format!("name: {}\n", yaml_quote(&name)));
-    front.push_str(&format!("description: {}\n", yaml_quote(description.trim())));
+    front.push_str(&format!(
+        "description: {}\n",
+        yaml_quote(description.trim())
+    ));
     if let Some(tools) = tools.as_deref().filter(|list| !list.is_empty()) {
         front.push_str("tools:\n");
         for tool in tools {
             front.push_str(&format!("  - {}\n", yaml_quote(tool.trim())));
         }
     }
-    if let Some(model) = model.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+    if let Some(model) = model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
         front.push_str(&format!("model: {}\n", yaml_quote(model)));
     }
-    if let Some(thinking) = thinking_level.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+    if let Some(thinking) = thinking_level
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
         front.push_str(&format!("thinkingLevel: {}\n", yaml_quote(thinking)));
     }
     // spawns 决定该子智能体能再派发哪些子智能体（"" = 不许、"*" = 任意、否则 CSV 名单），
     // 专家团主理人靠它「只派发本团成员」
-    if let Some(spawns) = spawns.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+    if let Some(spawns) = spawns
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
         front.push_str(&format!("spawns: {}\n", yaml_quote(spawns)));
+    }
+    // mcp / skills 白名单（omp 19.4.9 / 19.4.7）："none" 写成 omp 认的禁用形态，
+    // 其余按 CSV 拆成 YAML 列表；空串 = 继承，不写这一行。
+    if let Some(block) = allow_list_block("mcp", mcp.as_deref().unwrap_or(""), "none") {
+        front.push_str(&block);
+    }
+    if let Some(block) = allow_list_block("skills", skills.as_deref().unwrap_or(""), "[]") {
+        front.push_str(&block);
     }
     front.push_str("---\n\n");
 
@@ -1698,10 +1890,22 @@ pub async fn save_subagent(
     model: Option<String>,
     thinking_level: Option<String>,
     spawns: Option<String>,
+    mcp: Option<String>,
+    skills: Option<String>,
     system_prompt: String,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        save_subagent_impl(name, description, tools, model, thinking_level, spawns, system_prompt)
+        save_subagent_impl(
+            name,
+            description,
+            tools,
+            model,
+            thinking_level,
+            spawns,
+            mcp,
+            skills,
+            system_prompt,
+        )
     })
     .await
     .map_err(|e| format!("子智能体操作任务失败：{e}"))?
@@ -1762,20 +1966,30 @@ fn merge_mcp_server_node(
     if transport == "stdio" {
         node.remove("url");
         node.remove("type");
-        let command = command.map(str::trim).filter(|value| !value.is_empty())
+        let command = command
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
             .ok_or("stdio 服务器需要填写启动命令")?;
-        node.insert("command".to_string(), JsonValue::String(command.to_string()));
+        node.insert(
+            "command".to_string(),
+            JsonValue::String(command.to_string()),
+        );
         if let Some(args) = args {
             if args.is_empty() {
                 node.remove("args");
             } else {
-                node.insert("args".to_string(), JsonValue::Array(args.into_iter().map(JsonValue::String).collect()));
+                node.insert(
+                    "args".to_string(),
+                    JsonValue::Array(args.into_iter().map(JsonValue::String).collect()),
+                );
             }
         }
     } else {
         node.remove("command");
         node.remove("args");
-        let url = url.map(str::trim).filter(|value| !value.is_empty())
+        let url = url
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
             .ok_or("http 服务器需要填写 URL")?;
         node.insert("url".to_string(), JsonValue::String(url.to_string()));
         node.insert("type".to_string(), JsonValue::String(transport.to_string()));
@@ -1832,17 +2046,14 @@ pub(crate) fn save_mcp_server_impl(
     // 整份文件替换成 {"mcpServers":{}}——所有 server 定义连同 env 里的密钥
     // 一次性丢失，且没有任何报错。参考同文件 set_mcp_enabled 的口径。
     let mut root: JsonValue = match fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).map_err(|err| {
-            format!("解析 mcp.json 失败，已放弃写入以免覆盖现有配置：{err}")
-        })?,
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|err| format!("解析 mcp.json 失败，已放弃写入以免覆盖现有配置：{err}"))?,
         Err(_) => json!({ "mcpServers": {} }),
     };
     if root.get("mcpServers").map(|value| value.is_object()) != Some(true) {
         root["mcpServers"] = json!({});
     }
-    let existing = root
-        .get("mcpServers")
-        .and_then(|value| value.get(&name));
+    let existing = root.get("mcpServers").and_then(|value| value.get(&name));
     let node = merge_mcp_server_node(
         existing,
         &transport,
@@ -1891,7 +2102,9 @@ pub async fn save_mcp_server(
     cwd: Option<String>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        save_mcp_server_impl(name, transport, command, args, url, env, headers, scope, cwd)
+        save_mcp_server_impl(
+            name, transport, command, args, url, env, headers, scope, cwd,
+        )
     })
     .await
     .map_err(|e| format!("MCP 操作任务失败：{e}"))?
@@ -1906,7 +2119,10 @@ fn delete_mcp_server_impl(name: String, cwd: Option<String>) -> Result<(), Strin
         let Ok(mut root) = serde_json::from_str::<JsonValue>(&text) else {
             continue;
         };
-        if let Some(servers) = root.get_mut("mcpServers").and_then(|value| value.as_object_mut()) {
+        if let Some(servers) = root
+            .get_mut("mcpServers")
+            .and_then(|value| value.as_object_mut())
+        {
             if servers.remove(&name).is_some() {
                 write_mcp_file(&path, &root)?;
                 removed = true;
@@ -1928,7 +2144,8 @@ pub async fn delete_mcp_server(name: String, cwd: Option<String>) -> Result<(), 
 }
 
 fn set_mcp_enabled_impl(name: String, enabled: bool, cwd: Option<String>) -> Result<(), String> {
-    let (path, mut node) = find_mcp_definition(cwd.as_deref(), &name).ok_or("未找到该 MCP 服务器")?;
+    let (path, mut node) =
+        find_mcp_definition(cwd.as_deref(), &name).ok_or("未找到该 MCP 服务器")?;
     let obj = node.as_object_mut().ok_or("服务器配置格式异常")?;
     if enabled {
         obj.remove("enabled");
@@ -1947,7 +2164,11 @@ fn set_mcp_enabled_impl(name: String, enabled: bool, cwd: Option<String>) -> Res
 }
 
 #[tauri::command]
-pub async fn set_mcp_enabled(name: String, enabled: bool, cwd: Option<String>) -> Result<(), String> {
+pub async fn set_mcp_enabled(
+    name: String,
+    enabled: bool,
+    cwd: Option<String>,
+) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || set_mcp_enabled_impl(name, enabled, cwd))
         .await
         .map_err(|e| format!("MCP 操作任务失败：{e}"))?
@@ -2013,7 +2234,8 @@ fn set_mcp_session_override_impl(name: String, enabled: bool) -> Result<(), Stri
     if list.is_empty() {
         root.as_object_mut().map(|obj| obj.remove("enabledServers"));
     } else {
-        root["enabledServers"] = JsonValue::Array(list.into_iter().map(JsonValue::String).collect());
+        root["enabledServers"] =
+            JsonValue::Array(list.into_iter().map(JsonValue::String).collect());
     }
     write_mcp_file(&user_path, &root)
 }
@@ -2106,7 +2328,11 @@ fn tools_list_request() -> JsonValue {
 }
 
 fn probe_failure(detail: String) -> McpProbeResult {
-    McpProbeResult { ok: false, detail, ..Default::default() }
+    McpProbeResult {
+        ok: false,
+        detail,
+        ..Default::default()
+    }
 }
 
 fn rpc_error_message(parsed: &JsonValue) -> String {
@@ -2181,7 +2407,9 @@ fn apply_tools_list_result(probe: &mut McpProbeResult, parsed: &JsonValue) {
     if parsed.get("result").is_some() {
         probe.tools = parse_mcp_tools(parsed);
     } else {
-        probe.warnings.push(format!("tools/list 失败：{}", rpc_error_message(parsed)));
+        probe
+            .warnings
+            .push(format!("tools/list 失败：{}", rpc_error_message(parsed)));
     }
 }
 
@@ -2221,17 +2449,27 @@ fn parse_mcp_http_payload(body: &str) -> Option<JsonValue> {
  * stdio 含子进程 spawn 与最长 20s 的等待，不能占用主线程；http 是 async 请求，
  * 直接在命令里 await（spawn_blocking 里没有 tokio 上下文）。 */
 #[tauri::command]
-pub async fn probe_mcp_server(name: String, cwd: Option<String>, timeout_ms: Option<u64>) -> Result<McpProbeResult, String> {
+pub async fn probe_mcp_server(
+    name: String,
+    cwd: Option<String>,
+    timeout_ms: Option<u64>,
+) -> Result<McpProbeResult, String> {
     let (_, node) = find_mcp_definition(cwd.as_deref(), &name).ok_or("未找到该 MCP 服务器")?;
     if mcp_transport(&node) == "stdio" {
-        return tauri::async_runtime::spawn_blocking(move || probe_mcp_stdio(name, node, timeout_ms))
-            .await
-            .map_err(|e| format!("探活任务失败：{e}"))?;
+        return tauri::async_runtime::spawn_blocking(move || {
+            probe_mcp_stdio(name, node, timeout_ms)
+        })
+        .await
+        .map_err(|e| format!("探活任务失败：{e}"))?;
     }
     Ok(probe_mcp_http(&name, &node, timeout_ms).await)
 }
 
-fn probe_mcp_stdio(name: String, node: JsonValue, timeout_ms: Option<u64>) -> Result<McpProbeResult, String> {
+fn probe_mcp_stdio(
+    name: String,
+    node: JsonValue,
+    timeout_ms: Option<u64>,
+) -> Result<McpProbeResult, String> {
     let timeout = probe_timeout(&node, timeout_ms);
     let command = node
         .get("command")
@@ -2241,7 +2479,12 @@ fn probe_mcp_stdio(name: String, node: JsonValue, timeout_ms: Option<u64>) -> Re
     let args: Vec<String> = node
         .get("args")
         .and_then(|value| value.as_array())
-        .map(|items| items.iter().filter_map(|item| item.as_str().map(str::to_string)).collect())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
         .unwrap_or_default();
     // 配置里的 cwd / env 必须原样带给探活进程：obsidian 这类服务器靠 cwd 定位库目录，
     // env 里装的是 token / 路径。漏传时服务器按裸命令起必挂，探活结果就是假红。
@@ -2256,7 +2499,9 @@ fn probe_mcp_stdio(name: String, node: JsonValue, timeout_ms: Option<u64>) -> Re
         .and_then(|value| value.as_object())
         .map(|map| {
             map.iter()
-                .filter_map(|(key, value)| value.as_str().map(|text| (key.clone(), text.to_string())))
+                .filter_map(|(key, value)| {
+                    value.as_str().map(|text| (key.clone(), text.to_string()))
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -2314,7 +2559,10 @@ fn probe_mcp_stdio(name: String, node: JsonValue, timeout_ms: Option<u64>) -> Re
     let initialized = initialized_notification();
     let tools_list = tools_list_request();
 
-    let (stderr_tail, stderr_done) = (Arc::new(Mutex::new(String::new())), Arc::new(Mutex::new(false)));
+    let (stderr_tail, stderr_done) = (
+        Arc::new(Mutex::new(String::new())),
+        Arc::new(Mutex::new(false)),
+    );
     let outcome = {
         let mut stdin = child.stdin.take().ok_or("无法写入服务器 stdin")?;
         let stdout = child.stdout.take().ok_or("无法读取服务器 stdout")?;
@@ -2346,7 +2594,9 @@ fn probe_mcp_stdio(name: String, node: JsonValue, timeout_ms: Option<u64>) -> Re
                 }
                 // 服务器启动横幅（npm 日志、Bun 警告）会先于 JSON-RPC 响应出现在 stdout；
                 // 只把真正的响应交出去，否则会把横幅误判成「响应不是 JSON」。
-                let Ok(parsed) = serde_json::from_str::<JsonValue>(line.trim()) else { continue };
+                let Ok(parsed) = serde_json::from_str::<JsonValue>(line.trim()) else {
+                    continue;
+                };
                 if parsed.get("result").is_none() && parsed.get("error").is_none() {
                     continue;
                 }
@@ -2374,10 +2624,14 @@ fn probe_mcp_stdio(name: String, node: JsonValue, timeout_ms: Option<u64>) -> Re
             match wrote {
                 Ok(()) => match wait_for_rpc_response(&rx, 2, deadline) {
                     Ok(Some(parsed)) => apply_tools_list_result(&mut probe, &parsed),
-                    Ok(None) => probe.warnings.push("tools/list：服务器在响应前退出".to_string()),
+                    Ok(None) => probe
+                        .warnings
+                        .push("tools/list：服务器在响应前退出".to_string()),
                     Err(_) => probe.warnings.push("tools/list：连接超时".to_string()),
                 },
-                Err(error) => probe.warnings.push(format!("tools/list 请求写入失败：{error}")),
+                Err(error) => probe
+                    .warnings
+                    .push(format!("tools/list 请求写入失败：{error}")),
             }
         }
         drop(stdin);
@@ -2464,7 +2718,10 @@ async fn post_mcp_http(
     let mut request = crate::http::client()
         .post(url)
         .timeout(timeout)
-        .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
+        .header(
+            reqwest::header::ACCEPT,
+            "application/json, text/event-stream",
+        )
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .json(payload);
     if let Some(headers) = node.get("headers").and_then(|value| value.as_object()) {
@@ -2498,7 +2755,12 @@ async fn post_mcp_http(
 }
 
 async fn probe_mcp_http(name: &str, node: &JsonValue, timeout_ms: Option<u64>) -> McpProbeResult {
-    let Some(url) = node.get("url").and_then(|value| value.as_str()).map(str::trim).filter(|value| !value.is_empty()) else {
+    let Some(url) = node
+        .get("url")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
         return probe_failure("服务器缺少 url".to_string());
     };
     let timeout = probe_timeout(node, timeout_ms);
@@ -2532,7 +2794,9 @@ async fn probe_mcp_http(name: &str, node: &JsonValue, timeout_ms: Option<u64>) -
     let protocol_version = probe.protocol_version.clone();
     let initialized_timeout = deadline.saturating_duration_since(Instant::now());
     if initialized_timeout.is_zero() {
-        probe.warnings.push("initialized 通知失败：连接超时".to_string());
+        probe
+            .warnings
+            .push("initialized 通知失败：连接超时".to_string());
     } else if let Err(detail) = post_mcp_http(
         url,
         node,
@@ -2543,7 +2807,9 @@ async fn probe_mcp_http(name: &str, node: &JsonValue, timeout_ms: Option<u64>) -
     )
     .await
     {
-        probe.warnings.push(format!("initialized 通知失败：{detail}"));
+        probe
+            .warnings
+            .push(format!("initialized 通知失败：{detail}"));
     }
     let tools_timeout = deadline.saturating_duration_since(Instant::now());
     if tools_timeout.is_zero() {
@@ -2561,7 +2827,9 @@ async fn probe_mcp_http(name: &str, node: &JsonValue, timeout_ms: Option<u64>) -
         {
             Ok((status, body, _)) => match parse_mcp_http_payload(&body) {
                 Some(parsed) => apply_tools_list_result(&mut probe, &parsed),
-                None => probe.warnings.push(format!("tools/list：HTTP {status}，响应里没有 JSON-RPC 结果")),
+                None => probe.warnings.push(format!(
+                    "tools/list：HTTP {status}，响应里没有 JSON-RPC 结果"
+                )),
             },
             Err(detail) => probe.warnings.push(format!("tools/list：{detail}")),
         }
@@ -2575,11 +2843,7 @@ async fn probe_mcp_http(name: &str, node: &JsonValue, timeout_ms: Option<u64>) -
 const MANAGED_SKILL_KEYS: [&str; 2] = ["name", "description"];
 /// 「仅手动调用」的三种等价写法：hidden 明确指定时统一重写成 hide；
 /// 未指定（None）时原样保留——调用方可能只是没管这个字段。
-const HIDDEN_SKILL_KEYS: [&str; 3] = [
-    "hide",
-    "disable-model-invocation",
-    "disableModelInvocation",
-];
+const HIDDEN_SKILL_KEYS: [&str; 3] = ["hide", "disable-model-invocation", "disableModelInvocation"];
 
 /** 旧 frontmatter 字段写回：标量单行；序列/映射用块缩进。
  *  直接拼在 `key: ` 后面会破坏 YAML——第二行顶格后整份 frontmatter 解析失败，
@@ -2634,7 +2898,10 @@ fn build_skill_frontmatter(
         }
     }
     front.push_str(&format!("name: {}\n", yaml_quote(name)));
-    front.push_str(&format!("description: {}\n", yaml_quote(description.trim())));
+    front.push_str(&format!(
+        "description: {}\n",
+        yaml_quote(description.trim())
+    ));
     if hidden == Some(true) {
         front.push_str("hide: true\n");
     }
@@ -2669,7 +2936,10 @@ fn save_skill_impl(
             }
             workspace.join(".omp").join("skills").join(&name)
         }
-        _ => agent_dir().ok_or("无法定位用户主目录")?.join("skills").join(&name),
+        _ => agent_dir()
+            .ok_or("无法定位用户主目录")?
+            .join("skills")
+            .join(&name),
     };
     fs::create_dir_all(&dir).map_err(|e| format!("创建技能目录失败：{e}"))?;
     let skill_md = dir.join("SKILL.md");
@@ -2901,7 +3171,10 @@ fn validate_backup_id(value: &str) -> Result<(), String> {
 
 /// 技能目录文件清单 + 可回滚备份（流程库详情页）
 #[tauri::command]
-pub async fn skill_list_files(name: String, cwd: Option<String>) -> Result<SkillFilesSnapshot, String> {
+pub async fn skill_list_files(
+    name: String,
+    cwd: Option<String>,
+) -> Result<SkillFilesSnapshot, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let name = validate_skill_name(&name)?;
         let dir = find_skill_dir(&name, cwd.as_deref());
@@ -3022,8 +3295,8 @@ pub async fn skill_restore_backup(
 #[tauri::command]
 pub async fn read_capability_file(path: String, cwd: Option<String>) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let target = fs::canonicalize(path.trim())
-            .map_err(|e| format!("文件不存在或不可访问：{e}"))?;
+        let target =
+            fs::canonicalize(path.trim()).map_err(|e| format!("文件不存在或不可访问：{e}"))?;
         let mut allowed: Vec<PathBuf> = Vec::new();
         for (root, _) in skill_scan_dirs(cwd.as_deref()) {
             if let Ok(canonical) = fs::canonicalize(&root) {
@@ -3060,16 +3333,19 @@ pub async fn read_capability_file(path: String, cwd: Option<String>) -> Result<S
 }
 
 fn delete_skill_impl(dir: String, cwd: Option<String>) -> Result<(), String> {
-    let path = fs::canonicalize(PathBuf::from(dir.trim())).map_err(|e| format!("目标不存在或不可访问：{e}"))?;
+    let path = fs::canonicalize(PathBuf::from(dir.trim()))
+        .map_err(|e| format!("目标不存在或不可访问：{e}"))?;
     // 必须带上 cwd：skill_scan_dirs(None) 只含用户级目录，项目级技能
     // （<cwd>/.omp/skills/x）永远匹配不上，前端 SkillsPanel 对 project
     // 来源的条目同样调 deleteSkill，于是项目技能一点就删不掉。
-    let is_allowed = skill_scan_dirs(cwd.as_deref()).into_iter().any(|(root, _)| {
-        fs::canonicalize(root)
-            .ok()
-            .and_then(|canonical| path.parent().map(|parent| parent == canonical))
-            .unwrap_or(false)
-    });
+    let is_allowed = skill_scan_dirs(cwd.as_deref())
+        .into_iter()
+        .any(|(root, _)| {
+            fs::canonicalize(root)
+                .ok()
+                .and_then(|canonical| path.parent().map(|parent| parent == canonical))
+                .unwrap_or(false)
+        });
     if !is_allowed {
         return Err("仅支持删除一级扫描目录下的技能".to_string());
     }
@@ -3082,7 +3358,11 @@ fn delete_skill_impl(dir: String, cwd: Option<String>) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn delete_skill(app: tauri::AppHandle, dir: String, cwd: Option<String>) -> Result<(), String> {
+pub async fn delete_skill(
+    app: tauri::AppHandle,
+    dir: String,
+    cwd: Option<String>,
+) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let name = Path::new(dir.trim())
             .file_name()
@@ -3132,7 +3412,10 @@ fn validate_entry_name(label: &str, value: &str) -> Result<String, String> {
     if trimmed.starts_with('.') {
         return Err(format!("{label}不能以点开头"));
     }
-    if ['/', '\\', ':', '*', '?', '"', '<', '>', '|'].iter().any(|ch| trimmed.contains(*ch)) {
+    if ['/', '\\', ':', '*', '?', '"', '<', '>', '|']
+        .iter()
+        .any(|ch| trimmed.contains(*ch))
+    {
         return Err(format!("{label}包含非法字符"));
     }
     Ok(trimmed.to_string())
@@ -3159,7 +3442,11 @@ pub(crate) fn validate_skill_name(value: &str) -> Result<String, String> {
 }
 
 /// 资源写入目标目录：scope = user（默认，~/.omp/agent）或 project（<cwd>/.omp）
-pub(crate) fn resource_target_dir(scope: Option<&str>, cwd: Option<&str>, subpath: &[&str]) -> Result<PathBuf, String> {
+pub(crate) fn resource_target_dir(
+    scope: Option<&str>,
+    cwd: Option<&str>,
+    subpath: &[&str],
+) -> Result<PathBuf, String> {
     let base = match scope.map(str::trim).unwrap_or("user") {
         "project" => {
             // 与 context_files::project_root 同口径：命令参数对前端不可信，
@@ -3230,7 +3517,10 @@ fn delete_resource_impl(path: String, cwd: Option<String>) -> Result<(), String>
         .filter_map(|root| fs::canonicalize(root).ok())
         .collect();
     let parent = target.parent().map(Path::to_path_buf);
-    let grandparent = parent.as_ref().and_then(|item| item.parent()).map(Path::to_path_buf);
+    let grandparent = parent
+        .as_ref()
+        .and_then(|item| item.parent())
+        .map(Path::to_path_buf);
 
     if parent
         .as_ref()
@@ -3275,9 +3565,15 @@ fn save_command_impl(
     fs::create_dir_all(&dir).map_err(|e| format!("创建命令目录失败：{e}"))?;
 
     let mut front = String::from("---\n");
-    front.push_str(&format!("description: {}\n", yaml_quote(description.trim())));
+    front.push_str(&format!(
+        "description: {}\n",
+        yaml_quote(description.trim())
+    ));
     if !argument_hint.trim().is_empty() {
-        front.push_str(&format!("argumentHint: {}\n", yaml_quote(argument_hint.trim())));
+        front.push_str(&format!(
+            "argumentHint: {}\n",
+            yaml_quote(argument_hint.trim())
+        ));
     }
     front.push_str("---\n\n");
 
@@ -3332,9 +3628,11 @@ pub async fn save_hook(
     scope: Option<String>,
     cwd: Option<String>,
 ) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || save_hook_impl(hook_type, tool, content, scope, cwd))
-        .await
-        .map_err(|e| format!("资源操作任务失败：{e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        save_hook_impl(hook_type, tool, content, scope, cwd)
+    })
+    .await
+    .map_err(|e| format!("资源操作任务失败：{e}"))?
 }
 
 fn save_tool_impl(
@@ -3353,7 +3651,10 @@ fn save_tool_impl(
         "md" => {
             let mut front = String::from("---\n");
             front.push_str(&format!("name: {}\n", yaml_quote(&name)));
-            front.push_str(&format!("description: {}\n", yaml_quote(description.trim())));
+            front.push_str(&format!(
+                "description: {}\n",
+                yaml_quote(description.trim())
+            ));
             front.push_str("---\n\n");
             crate::file_storage::atomic_write(
                 &dir.join(format!("{name}.md")),
@@ -3363,13 +3664,15 @@ fn save_tool_impl(
         }
         "script" => {
             crate::file_storage::atomic_write(&dir.join(format!("{name}.ts")), content.as_bytes())
-        .map_err(|e| format!("写入工具脚本失败：{e}"))
+                .map_err(|e| format!("写入工具脚本失败：{e}"))
         }
         _ => {
             let body = json!({ "name": name, "description": description.trim() });
             crate::file_storage::atomic_write(
                 &dir.join(format!("{name}.json")),
-                serde_json::to_string_pretty(&body).unwrap_or_default().as_bytes(),
+                serde_json::to_string_pretty(&body)
+                    .unwrap_or_default()
+                    .as_bytes(),
             )
             .map_err(|e| format!("写入工具定义失败：{e}"))
         }
@@ -3396,6 +3699,59 @@ pub async fn save_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// agent 的 `mcp:` / `skills:` 三种形态：缺失 = 继承、空/none/false = 全禁、列表/CSV = 名单。
+    /// omp 的解析口径是 `true`/`*` = 继承，空列表与 `none` = 一个不给；写反了会让
+    /// 子代理要么看到全部 MCP（安全边界失效），要么一个技能都加载不到。
+    #[test]
+    fn yaml_allow_list_reads_agent_scopes() {
+        let parse = |text: &str| {
+            let (front, _) = parse_frontmatter(text);
+            (
+                yaml_allow_list(&front, "mcp"),
+                yaml_allow_list(&front, "skills"),
+            )
+        };
+        assert_eq!(parse("---\nname: a\n---\n"), (None, None));
+        assert_eq!(
+            parse("---\nmcp: none\nskills: []\n---\n"),
+            (Some("none".to_string()), Some("none".to_string()))
+        );
+        assert_eq!(
+            parse("---\nmcp: [dbx, playwright]\nskills: git-*,docker\n---\n"),
+            (
+                Some("dbx,playwright".to_string()),
+                Some("git-*,docker".to_string())
+            )
+        );
+    }
+
+    /// 白名单 CSV 全是空白时不能落成 YAML null（读侧会当成「继承」而不是「全禁」）。
+    #[test]
+    fn allow_list_block_never_writes_null() {
+        assert_eq!(allow_list_block("mcp", "", "none"), None);
+        assert_eq!(allow_list_block("mcp", "  ", "none"), None);
+        assert_eq!(
+            allow_list_block("mcp", "none", "none").as_deref(),
+            Some("mcp: none\n")
+        );
+        assert_eq!(
+            allow_list_block("mcp", " , ,", "none").as_deref(),
+            Some("mcp: none\n")
+        );
+        assert_eq!(
+            allow_list_block("skills", ",", "[]").as_deref(),
+            Some("skills: []\n")
+        );
+        assert_eq!(
+            allow_list_block("mcp", " dbx , playwright ", "none").as_deref(),
+            Some("mcp:\n  - \"dbx\"\n  - \"playwright\"\n")
+        );
+        // 写出的块必须能被读侧解析回同一语义，否则「保存再打开」会变样。
+        let written = allow_list_block("mcp", " , ", "none").unwrap();
+        let yaml = serde_yaml::from_str::<serde_yaml::Value>(&written).unwrap();
+        assert_eq!(yaml_allow_list(&yaml, "mcp"), Some("none".to_string()));
+    }
 
     /// 建一个临时目录（名字带 pid + 计数，跨测试不撞）。
     fn unique_test_dir(tag: &str) -> PathBuf {
@@ -3429,7 +3785,10 @@ mod tests {
     fn plugin_skill_entries_covers_all_manifest_shapes() {
         let plugins = unique_test_dir("shapes");
         // 数组声明（mattpocock 形态）：每一项是一个技能目录
-        let array_base = plugins.join("cache").join("plugins").join("mkt___array___1.0.0");
+        let array_base = plugins
+            .join("cache")
+            .join("plugins")
+            .join("mkt___array___1.0.0");
         fs::create_dir_all(array_base.join(".claude-plugin")).unwrap();
         fs::write(
             array_base.join(".claude-plugin").join("plugin.json"),
@@ -3448,7 +3807,10 @@ mod tests {
         write_skill(&array_base.join("skills").join("c"), "gamma");
 
         // 单字符串声明（ponytail 形态："." = 插件根本身就是技能根）
-        let str_base = plugins.join("cache").join("plugins").join("mkt___str___2.0.0");
+        let str_base = plugins
+            .join("cache")
+            .join("plugins")
+            .join("mkt___str___2.0.0");
         fs::create_dir_all(str_base.join(".claude-plugin")).unwrap();
         fs::write(
             str_base.join(".claude-plugin").join("plugin.json"),
@@ -3458,7 +3820,10 @@ mod tests {
         write_skill(&str_base, "delta");
 
         // 无 skills 键（回落插件根下的 skills/）
-        let fallback_base = plugins.join("cache").join("plugins").join("mkt___fallback___3.0.0");
+        let fallback_base = plugins
+            .join("cache")
+            .join("plugins")
+            .join("mkt___fallback___3.0.0");
         fs::create_dir_all(fallback_base.join(".claude-plugin")).unwrap();
         fs::write(
             fallback_base.join(".claude-plugin").join("plugin.json"),
@@ -3485,7 +3850,11 @@ mod tests {
 
         let entries = plugin_skill_entries(&plugins);
         let names: Vec<&str> = entries.iter().map(|item| item.name.as_str()).collect();
-        assert_eq!(names, vec!["alpha", "beta", "epsilon"], "数组/回落路径要进来，禁用插件与未声明目录不进");
+        assert_eq!(
+            names,
+            vec!["alpha", "beta", "epsilon"],
+            "数组/回落路径要进来，禁用插件与未声明目录不进"
+        );
 
         let alpha = entries.iter().find(|item| item.name == "alpha").unwrap();
         assert_eq!(alpha.source, "plugin");
@@ -3515,7 +3884,10 @@ mod tests {
 
         // 1. 目录形态：manifest 声明 ./agents；同时重复列出一个目录内文件，
         //    模拟「目录 + 额外文件」的声明方式——同一 agent 不能被收两遍。
-        let dir_base = plugins.join("cache").join("plugins").join("mkt___diragent___1.0.0");
+        let dir_base = plugins
+            .join("cache")
+            .join("plugins")
+            .join("mkt___diragent___1.0.0");
         fs::create_dir_all(dir_base.join(".claude-plugin")).unwrap();
         fs::write(
             dir_base.join(".claude-plugin").join("plugin.json"),
@@ -3525,7 +3897,10 @@ mod tests {
         write_agent(&dir_base.join("agents").join("a1.md"), "a1");
 
         // 2. 文件形态（VoltAgent）：manifest 逐个列 md 文件
-        let file_base = plugins.join("cache").join("plugins").join("mkt___fileagent___2.0.0");
+        let file_base = plugins
+            .join("cache")
+            .join("plugins")
+            .join("mkt___fileagent___2.0.0");
         fs::create_dir_all(file_base.join(".claude-plugin")).unwrap();
         fs::write(
             file_base.join(".claude-plugin").join("plugin.json"),
@@ -3536,7 +3911,10 @@ mod tests {
         write_agent(&file_base.join("b2.md"), "b2");
 
         // 3. 缺省回落：没有 agents 键 → 扫插件根 agents/
-        let fallback_base = plugins.join("cache").join("plugins").join("mkt___fallback___3.0.0");
+        let fallback_base = plugins
+            .join("cache")
+            .join("plugins")
+            .join("mkt___fallback___3.0.0");
         fs::create_dir_all(fallback_base.join(".claude-plugin")).unwrap();
         fs::write(
             fallback_base.join(".claude-plugin").join("plugin.json"),
@@ -3546,7 +3924,10 @@ mod tests {
         write_agent(&fallback_base.join("agents").join("c1.md"), "c1");
 
         // 4. 被禁用的插件：agent 不该出现
-        let off_base = plugins.join("cache").join("plugins").join("mkt___off___4.0.0");
+        let off_base = plugins
+            .join("cache")
+            .join("plugins")
+            .join("mkt___off___4.0.0");
         fs::create_dir_all(off_base.join(".claude-plugin")).unwrap();
         fs::write(
             off_base.join(".claude-plugin").join("plugin.json"),
@@ -3574,7 +3955,11 @@ mod tests {
         let entries = plugin_agent_entries(&plugins);
         let mut names: Vec<&str> = entries.iter().map(|item| item.name.as_str()).collect();
         names.sort();
-        assert_eq!(names, vec!["a1", "b1", "b2", "c1"], "目录/文件/回落都要进来，禁用的不进");
+        assert_eq!(
+            names,
+            vec!["a1", "b1", "b2", "c1"],
+            "目录/文件/回落都要进来，禁用的不进"
+        );
 
         let a1 = entries.iter().find(|item| item.name == "a1").unwrap();
         assert_eq!(a1.source, "plugin");
@@ -3592,14 +3977,19 @@ mod tests {
     #[test]
     fn plugin_agent_declarations_cannot_escape_plugin_dir() {
         let plugins = unique_test_dir("agent-escape");
-        let base = plugins.join("cache").join("plugins").join("mkt___escape___1.0.0");
+        let base = plugins
+            .join("cache")
+            .join("plugins")
+            .join("mkt___escape___1.0.0");
         fs::create_dir_all(base.join(".claude-plugin")).unwrap();
         fs::create_dir_all(base.join("agents")).unwrap();
         let write_agent = |path: &Path, name: &str| {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(
                 path,
-                format!("---\nname: {name}\ndescription: desc of {name}\ntools: [read]\n---\n\nbody\n"),
+                format!(
+                    "---\nname: {name}\ndescription: desc of {name}\ntools: [read]\n---\n\nbody\n"
+                ),
             )
             .unwrap();
         };
@@ -3640,7 +4030,10 @@ mod tests {
     fn disabled_plugin_matches_across_namespaces() {
         let plugins = unique_test_dir("disabled-ns");
         // 缓存目录名是 `<marketplace>___<name>___<version>`，注册表键是 `<name>@<marketplace>`
-        let base = plugins.join("cache").join("plugins").join("mkt___ponytail___5.3.3");
+        let base = plugins
+            .join("cache")
+            .join("plugins")
+            .join("mkt___ponytail___5.3.3");
         fs::create_dir_all(base.join(".claude-plugin")).unwrap();
         fs::write(
             base.join(".claude-plugin").join("plugin.json"),
@@ -3683,7 +4076,10 @@ mod tests {
         assert!(
             entries.is_empty(),
             "锁里禁用的插件，其技能不该进清单（实际进了 {:?}）",
-            entries.iter().map(|item| item.name.as_str()).collect::<Vec<_>>()
+            entries
+                .iter()
+                .map(|item| item.name.as_str())
+                .collect::<Vec<_>>()
         );
 
         fs::remove_dir_all(&plugins).ok();
@@ -3704,7 +4100,11 @@ mod tests {
         }
         let picked = plugin_cache_dir(&plugins, "demo@mkt", "IRRELEVANT");
         let picked_name = picked
-            .and_then(|path| path.file_name().and_then(|name| name.to_str()).map(String::from))
+            .and_then(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .map(String::from)
+            })
             .unwrap_or_default();
         assert_eq!(
             picked_name, "mkt___demo___2.5.0",
@@ -3724,7 +4124,11 @@ mod tests {
         assert!(plugin_skill_entries(&broken).is_empty(), "坏 JSON 也是空");
 
         let no_plugins = unique_test_dir("noplugins");
-        fs::write(no_plugins.join("installed_plugins.json"), r#"{"version":2,"plugins":{}}"#).unwrap();
+        fs::write(
+            no_plugins.join("installed_plugins.json"),
+            r#"{"version":2,"plugins":{}}"#,
+        )
+        .unwrap();
         assert!(plugin_skill_entries(&no_plugins).is_empty());
 
         // installPath 与缓存目录都不存在：跳过该插件而不是报错
@@ -3734,7 +4138,10 @@ mod tests {
             r#"{"plugins":{"ghost@mkt":[{"installPath":"C:/nope/missing","version":"1.0.0"}]}}"#,
         )
         .unwrap();
-        assert!(plugin_skill_entries(&ghost).is_empty(), "安装目录不存在时跳过");
+        assert!(
+            plugin_skill_entries(&ghost).is_empty(),
+            "安装目录不存在时跳过"
+        );
 
         fs::remove_dir_all(&empty).ok();
         fs::remove_dir_all(&broken).ok();
@@ -3747,7 +4154,8 @@ mod tests {
     #[test]
     fn plugin_skill_roots_rejects_escaping_paths() {
         let base = unique_test_dir("escape");
-        let manifest: JsonValue = serde_json::from_str(r#"{"skills":["../outside","./skills/ok"]}"#).unwrap();
+        let manifest: JsonValue =
+            serde_json::from_str(r#"{"skills":["../outside","./skills/ok"]}"#).unwrap();
         let roots = plugin_skill_roots(&base, &manifest);
         // ../outside 不存在 → 被 is_dir 过滤；./skills/ok 也不存在 → 同样过滤
         assert!(roots.is_empty(), "不存在的目录一律不进枚举：{roots:?}");
@@ -3769,7 +4177,10 @@ mod tests {
         }}"#;
         let out = plugin_skill_summaries_from_text(ok);
         assert_eq!(out.len(), 2, "失败记录的条目必须整条跳过");
-        assert_eq!(out.get("ponytail").map(String::as_str), Some("纯提示词行为规范，无网络、无执行"));
+        assert_eq!(
+            out.get("ponytail").map(String::as_str),
+            Some("纯提示词行为规范，无网络、无执行")
+        );
         assert!(out.get("docx").is_none(), "隔离说明不是描述");
 
         // 同名技能：先到先得不覆盖（claude-api / frontend-design / mcp-builder 就是三名）
@@ -3777,7 +4188,12 @@ mod tests {
             "a@m@1":{"error":"","skills":[{"name":"dup","summary":"来自 A"}]},
             "b@m@1":{"error":"","skills":[{"name":"dup","summary":"来自 B"}]}
         }}"#;
-        assert_eq!(plugin_skill_summaries_from_text(dup).get("dup").map(String::as_str), Some("来自 A"));
+        assert_eq!(
+            plugin_skill_summaries_from_text(dup)
+                .get("dup")
+                .map(String::as_str),
+            Some("来自 A")
+        );
 
         // 空 summary 与缺字段都不进表
         let sparse = r#"{"records":{"a@m@1":{"error":"","skills":[
@@ -3936,10 +4352,16 @@ mod tests {
         let entry = &entries[0];
 
         assert_eq!(entry.name, "code-reviewer");
-        assert_eq!(entry.description, "Batch parallel code review of a change set.");
+        assert_eq!(
+            entry.description,
+            "Batch parallel code review of a change set."
+        );
         // 块序列形式的 tools 必须完整读出，缺一项等于该工具在该子智能体里不存在
         assert_eq!(entry.tools, vec!["read", "grep", "bash"]);
-        assert!(entry.tools.contains(&"bash".to_string()), "缺 bash 就跑不了外部 CLI");
+        assert!(
+            entry.tools.contains(&"bash".to_string()),
+            "缺 bash 就跑不了外部 CLI"
+        );
         assert_eq!(entry.spawns.as_deref(), Some("*"));
         assert_eq!(entry.model.as_deref(), Some("@slow"));
         assert_eq!(entry.source, "user");
@@ -3968,26 +4390,49 @@ mod tests {
             Err(_) => return,
         };
 
-        let Some(entry) = snapshot.subagents.iter().find(|item| item.name == "code-reviewer") else {
+        let Some(entry) = snapshot
+            .subagents
+            .iter()
+            .find(|item| item.name == "code-reviewer")
+        else {
             // 文件不存在（本机未安装）不是失败；存在却没进快照才是
             let installed = agent_dir()
                 .map(|dir| dir.join("agents").join("code-reviewer.md").is_file())
                 .unwrap_or(false);
-            assert!(!installed, "code-reviewer.md 已安装却没出现在子智能体清单里");
+            assert!(
+                !installed,
+                "code-reviewer.md 已安装却没出现在子智能体清单里"
+            );
             return;
         };
 
         assert_eq!(entry.source, "user");
-        assert!(entry.tools.contains(&"bash".to_string()), "缺 bash 就跑不了 ocr delegate");
-        assert_eq!(entry.spawns.as_deref(), Some("*"), "缺 spawns 就无法批量派发审查子智能体");
-        assert!(!entry.description.trim().is_empty(), "description 是模型选择派发的唯一依据");
-        assert!(entry.system_prompt.contains("delegate preview"), "system prompt 应是审查工作流");
+        assert!(
+            entry.tools.contains(&"bash".to_string()),
+            "缺 bash 就跑不了 ocr delegate"
+        );
+        assert_eq!(
+            entry.spawns.as_deref(),
+            Some("*"),
+            "缺 spawns 就无法批量派发审查子智能体"
+        );
+        assert!(
+            !entry.description.trim().is_empty(),
+            "description 是模型选择派发的唯一依据"
+        );
+        assert!(
+            entry.system_prompt.contains("delegate preview"),
+            "system prompt 应是审查工作流"
+        );
     }
 
     /// 探活的成功判定只认 `result`：错误响应同样带 id，按 id 判会把失败报成绿点。
     #[test]
     fn probe_verdict_only_accepts_jsonrpc_result() {
-        let ok = probe_verdict("srv", &json!({ "id": 1, "result": { "serverInfo": { "name": "obsidian-mcp" } } }));
+        let ok = probe_verdict(
+            "srv",
+            &json!({ "id": 1, "result": { "serverInfo": { "name": "obsidian-mcp" } } }),
+        );
         assert!(ok.ok);
         assert_eq!(ok.detail, "obsidian-mcp");
 
@@ -3996,7 +4441,10 @@ mod tests {
         assert!(bare.ok);
         assert_eq!(bare.detail, "srv");
 
-        let denied = probe_verdict("srv", &json!({ "id": 1, "error": { "code": -32603, "message": "vault locked" } }));
+        let denied = probe_verdict(
+            "srv",
+            &json!({ "id": 1, "error": { "code": -32603, "message": "vault locked" } }),
+        );
         assert!(!denied.ok);
         assert_eq!(denied.detail, "vault locked");
 
@@ -4036,7 +4484,9 @@ process.stdin.on('data', (chunk) => {
   }
 });
 "#;
-        let Some((dir, file)) = write_fake_mcp_server("tools", script) else { return };
+        let Some((dir, file)) = write_fake_mcp_server("tools", script) else {
+            return;
+        };
         let result = probe_mcp_stdio(
             "fake".to_string(),
             json!({ "command": "node", "args": [file.display().to_string()] }),
@@ -4050,8 +4500,15 @@ process.stdin.on('data', (chunk) => {
         assert_eq!(result.protocol_version.as_deref(), Some("2024-11-05"));
         assert_eq!(result.tools.len(), 1);
         assert_eq!(result.tools[0].name, "ping");
-        assert_eq!(result.tools[0].annotations, Some(json!({ "readOnlyHint": true })));
-        assert!(result.warnings.is_empty(), "不应有警告：{:?}", result.warnings);
+        assert_eq!(
+            result.tools[0].annotations,
+            Some(json!({ "readOnlyHint": true }))
+        );
+        assert!(
+            result.warnings.is_empty(),
+            "不应有警告：{:?}",
+            result.warnings
+        );
     }
 
     /// tools/list 失败不能把已经成功的 initialize 握手伪报成完全失败；警告必须保留。
@@ -4075,7 +4532,9 @@ process.stdin.on('data', (chunk) => {
   }
 });
 "#;
-        let Some((dir, file)) = write_fake_mcp_server("tools-fail", script) else { return };
+        let Some((dir, file)) = write_fake_mcp_server("tools-fail", script) else {
+            return;
+        };
         let result = probe_mcp_stdio(
             "fake".to_string(),
             json!({ "command": "node", "args": [file.display().to_string()] }),
@@ -4086,7 +4545,13 @@ process.stdin.on('data', (chunk) => {
         assert!(result.ok, "initialize 已成功，不应因工具清单失败变红");
         assert_eq!(result.server_name.as_deref(), Some("fake-mcp"));
         assert!(result.tools.is_empty());
-        assert!(result.warnings.iter().any(|warning| warning.contains("tools/list") && warning.contains("tools unavailable")));
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("tools/list")
+                    && warning.contains("tools unavailable"))
+        );
     }
 
     /// 超时以配置为准：verbose 的服务器（obsidian 这类要扫库）给 120s，
@@ -4094,11 +4559,23 @@ process.stdin.on('data', (chunk) => {
     #[test]
     fn probe_timeout_prefers_config_then_clamps() {
         let configured = json!({ "command": "x", "timeout": 120_000 });
-        assert_eq!(probe_timeout(&configured, None), Duration::from_millis(20_000));
-        assert_eq!(probe_timeout(&configured, Some(3_000)), Duration::from_millis(3_000));
+        assert_eq!(
+            probe_timeout(&configured, None),
+            Duration::from_millis(20_000)
+        );
+        assert_eq!(
+            probe_timeout(&configured, Some(3_000)),
+            Duration::from_millis(3_000)
+        );
         // 没有配置也没有入参时兜底 6s；配置成 0 会被夹到下限
-        assert_eq!(probe_timeout(&json!({}), None), Duration::from_millis(6_000));
-        assert_eq!(probe_timeout(&json!({ "timeout": 0 }), None), Duration::from_millis(1_000));
+        assert_eq!(
+            probe_timeout(&json!({}), None),
+            Duration::from_millis(6_000)
+        );
+        assert_eq!(
+            probe_timeout(&json!({ "timeout": 0 }), None),
+            Duration::from_millis(1_000)
+        );
     }
 
     /// 回归：stderr 尾部裁剪必须落在字符边界上。
@@ -4113,11 +4590,20 @@ process.stdin.on('data', (chunk) => {
         // "中文a" 一个周期 7 字节，边界在周期内 0/3/6，其余位置都在字符中间。
         let sink = "中文a".repeat(400);
         let cut = sink.len() - STDERR_TAIL_LIMIT;
-        assert!(!sink.is_char_boundary(cut), "夹具必须命中非字符边界，否则测不出问题");
+        assert!(
+            !sink.is_char_boundary(cut),
+            "夹具必须命中非字符边界，否则测不出问题"
+        );
 
         let boundary = tail_trim_boundary(&sink, STDERR_TAIL_LIMIT);
-        assert!(sink.is_char_boundary(boundary), "裁剪点必须落在字符边界：{boundary}");
-        assert!(sink.len() - boundary <= STDERR_TAIL_LIMIT, "裁剪后必须不超上限");
+        assert!(
+            sink.is_char_boundary(boundary),
+            "裁剪点必须落在字符边界：{boundary}"
+        );
+        assert!(
+            sink.len() - boundary <= STDERR_TAIL_LIMIT,
+            "裁剪后必须不超上限"
+        );
         assert!(!sink[boundary..].is_empty());
 
         // 有换行时优先裁到换行之后（丢弃整行残片）
@@ -4130,7 +4616,10 @@ process.stdin.on('data', (chunk) => {
         let boundary = tail_trim_boundary(&long_line, STDERR_TAIL_LIMIT);
         assert!(boundary < long_line.len(), "超长单行不能被整段丢弃");
         assert!(!long_line[boundary..].trim().is_empty());
-        assert!(long_line.len() - boundary <= STDERR_TAIL_LIMIT + 4, "尾部应控制在限额附近");
+        assert!(
+            long_line.len() - boundary <= STDERR_TAIL_LIMIT + 4,
+            "尾部应控制在限额附近"
+        );
 
         // 未超上限时不动
         assert_eq!(tail_trim_boundary("短", STDERR_TAIL_LIMIT), 0);
@@ -4140,9 +4629,15 @@ process.stdin.on('data', (chunk) => {
     #[test]
     fn mcp_transport_follows_type_then_url() {
         assert_eq!(mcp_transport(&json!({ "command": "x" })), "stdio");
-        assert_eq!(mcp_transport(&json!({ "url": "https://example.com/mcp" })), "http");
+        assert_eq!(
+            mcp_transport(&json!({ "url": "https://example.com/mcp" })),
+            "http"
+        );
         // 显式 type 覆盖推断：带 url 但声明 sse 的服务器不该走 http 分支的默认假设
-        assert_eq!(mcp_transport(&json!({ "type": "sse", "url": "https://example.com/sse" })), "sse");
+        assert_eq!(
+            mcp_transport(&json!({ "type": "sse", "url": "https://example.com/sse" })),
+            "sse"
+        );
     }
 
     /// 会话级解禁名单必须按名增删：覆盖写会让另一个会话的解禁项静默丢失。
@@ -4163,7 +4658,10 @@ process.stdin.on('data', (chunk) => {
         assert_eq!(after, vec!["mem0".to_string()]);
 
         // 移除不存在的名字是无害空操作，不是错误
-        assert_eq!(apply_mcp_session_override(after.clone(), "ghost", false), after);
+        assert_eq!(
+            apply_mcp_session_override(after.clone(), "ghost", false),
+            after
+        );
 
         // 名单空 = 上层删除整个键；重复加入不产生重复项
         let dup = apply_mcp_session_override(after.clone(), "mem0", true);
@@ -4217,7 +4715,10 @@ process.stdin.on('data', (chunk) => {
         // enabled:false 不被改写：用户的登记状态是持久事实，解禁只走名单
         assert_eq!(root["mcpServers"]["dbx"]["enabled"], json!(false));
         // 别的服务器（含密钥）一个字节都不能动
-        assert_eq!(root["mcpServers"]["mem0"]["env"]["MEM0_API_KEY"], json!("sk-secret"));
+        assert_eq!(
+            root["mcpServers"]["mem0"]["env"]["MEM0_API_KEY"],
+            json!("sk-secret")
+        );
 
         // 关掉时名单整键移除（空名单不落一个空数组）
         set_mcp_session_override_impl("dbx".to_string(), false).unwrap();
@@ -4246,8 +4747,14 @@ process.stdin.on('data', (chunk) => {
         let mut plain = Command::new("cmd");
         push_cmd_program(&mut plain, "node").unwrap();
         let rendered = format!("{:?}", plain);
-        assert!(rendered.contains("node"), "命令名应原样进入命令行：{rendered}");
-        assert!(!rendered.contains("\"node\""), "命令名不得加引号：{rendered}");
+        assert!(
+            rendered.contains("node"),
+            "命令名应原样进入命令行：{rendered}"
+        );
+        assert!(
+            !rendered.contains("\"node\""),
+            "命令名不得加引号：{rendered}"
+        );
 
         let mut spaced = Command::new("cmd");
         push_cmd_program(&mut spaced, "C:\\Program Files\\node.exe").unwrap();
@@ -4260,7 +4767,10 @@ process.stdin.on('data', (chunk) => {
         // 元字符必须拒绝，否则用户配置的命令名可以注入第二条命令
         for hostile in ["node & calc", "node|calc", "node^&calc", "%PATH%"] {
             let mut cmd = Command::new("cmd");
-            assert!(push_cmd_program(&mut cmd, hostile).is_err(), "应拒绝：{hostile}");
+            assert!(
+                push_cmd_program(&mut cmd, hostile).is_err(),
+                "应拒绝：{hostile}"
+            );
         }
     }
 
@@ -4291,7 +4801,9 @@ process.stdin.on('data', (chunk) => {
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { serverInfo: { name: 'fake-mcp' } } }) + '\n');
 });
 "#;
-        let Some((dir, file)) = write_fake_mcp_server("ok", script) else { return };
+        let Some((dir, file)) = write_fake_mcp_server("ok", script) else {
+            return;
+        };
         let result = probe_mcp_stdio(
             "fake".to_string(),
             json!({ "command": "node", "args": [file.display().to_string()] }),
@@ -4323,7 +4835,9 @@ process.stdin.on('data', (chunk) => {
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { serverInfo: { name: 'fake-mcp' } } }) + '\n');
 });
 "#;
-        let Some((dir, file)) = write_fake_mcp_server("descendant", script) else { return };
+        let Some((dir, file)) = write_fake_mcp_server("descendant", script) else {
+            return;
+        };
         let pid_file = dir.join("child.pid");
         let result = probe_mcp_stdio(
             "fake".to_string(),
@@ -4346,7 +4860,10 @@ process.stdin.on('data', (chunk) => {
             if !String::from_utf8_lossy(&output.stdout).contains(&format!("\"{child_pid}\"")) {
                 break;
             }
-            assert!(std::time::Instant::now() < deadline, "探活返回后后代 {child_pid} 仍存活");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "探活返回后后代 {child_pid} 仍存活"
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
         let _ = fs::remove_dir_all(&dir);
@@ -4358,8 +4875,11 @@ process.stdin.on('data', (chunk) => {
     /// 旧实现把 stderr 直接丢进 null，界面上只剩一句「连接超时」，与实际原因无关。
     #[test]
     fn stdio_probe_reports_server_stderr_on_early_exit() {
-        let script = "process.stderr.write('vault is locked by another process\\n'); process.exit(1);\n";
-        let Some((dir, file)) = write_fake_mcp_server("fail", script) else { return };
+        let script =
+            "process.stderr.write('vault is locked by another process\\n'); process.exit(1);\n";
+        let Some((dir, file)) = write_fake_mcp_server("fail", script) else {
+            return;
+        };
         let result = probe_mcp_stdio(
             "fake".to_string(),
             json!({ "command": "node", "args": [file.display().to_string()] }),
@@ -4384,7 +4904,10 @@ process.stdin.on('data', (chunk) => {
         assert!(front.contains("origin: \"ecc\""), "frontmatter：{front}");
         assert!(front.contains("version: \"1.2.0\""), "frontmatter：{front}");
         assert!(front.contains("name: \"demo\""), "frontmatter：{front}");
-        assert!(front.contains("description: \"新描述\""), "frontmatter：{front}");
+        assert!(
+            front.contains("description: \"新描述\""),
+            "frontmatter：{front}"
+        );
         assert!(front.contains("hide: true"), "frontmatter：{front}");
         assert!(!front.contains("旧描述"), "frontmatter：{front}");
         // 序列字段必须仍是合法 YAML：修前直接拼在 `key: ` 后，第二行顶格，
@@ -4420,10 +4943,16 @@ process.stdin.on('data', (chunk) => {
             !canceled.contains("disable-model-invocation"),
             "Some(false) 应删除旧标记：{canceled}"
         );
-        assert!(!canceled.contains("hide:"), "Some(false) 不应写 hide：{canceled}");
+        assert!(
+            !canceled.contains("hide:"),
+            "Some(false) 不应写 hide：{canceled}"
+        );
 
         let normalized = build_skill_frontmatter(Some(old_disable), "demo", "新描述", Some(true));
-        assert!(normalized.contains("hide: true"), "Some(true) 应写 hide：{normalized}");
+        assert!(
+            normalized.contains("hide: true"),
+            "Some(true) 应写 hide：{normalized}"
+        );
         assert!(
             !normalized.contains("disable-model-invocation"),
             "Some(true) 应清掉旧写法：{normalized}"
@@ -4466,18 +4995,21 @@ process.stdin.on('data', (chunk) => {
         assert!(save(None).is_err(), "缺 cwd 必须拒绝");
         assert!(save(Some("  ")).is_err(), "空 cwd 必须拒绝");
         assert!(save(Some("relative/dir")).is_err(), "相对路径必须拒绝");
-        let missing = std::env::temp_dir().join(format!("ompdesktop-missing-{}", std::process::id()));
+        let missing =
+            std::env::temp_dir().join(format!("ompdesktop-missing-{}", std::process::id()));
         assert!(
             save(Some(&missing.to_string_lossy())).is_err(),
             "不存在的目录必须拒绝"
         );
 
         // 正常路径仍能写入，证明校验没有误伤
-        let workspace = std::env::temp_dir().join(format!("ompdesktop-skill-{}", std::process::id()));
+        let workspace =
+            std::env::temp_dir().join(format!("ompdesktop-skill-{}", std::process::id()));
         let _ = fs::remove_dir_all(&workspace);
         fs::create_dir_all(&workspace).expect("建工作区");
         assert!(save(Some(&workspace.to_string_lossy())).is_ok());
-        let written = fs::read_to_string(workspace.join(".omp/skills/demo/SKILL.md")).expect("读回 SKILL.md");
+        let written =
+            fs::read_to_string(workspace.join(".omp/skills/demo/SKILL.md")).expect("读回 SKILL.md");
         assert!(written.contains("name: \"demo\""), "SKILL.md：{written}");
         let _ = fs::remove_dir_all(&workspace);
     }

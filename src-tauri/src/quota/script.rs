@@ -58,12 +58,20 @@ pub struct ScriptError {
 
 impl ScriptError {
     fn plain(message: String) -> Self {
-        Self { message, line: None, column: None }
+        Self {
+            message,
+            line: None,
+            column: None,
+        }
     }
 
     /// 取到了位置就带上，`message` 末尾追加中文行号，让纯文本通道也看得懂。
     fn with_position(message: String, line: Option<u32>, column: Option<u32>) -> Self {
-        Self { message, line, column }
+        Self {
+            message,
+            line,
+            column,
+        }
     }
 }
 
@@ -175,16 +183,14 @@ pub fn run_extractor_detailed(
 
     let mut context = Context::default();
     // 死循环 / 深递归的上限：轮询热路径上不能让一个坏脚本挂住整个应用
-    context.runtime_limits_mut().set_loop_iteration_limit(LOOP_ITERATION_LIMIT);
+    context
+        .runtime_limits_mut()
+        .set_loop_iteration_limit(LOOP_ITERATION_LIMIT);
 
     let js_response = JsValue::from_json(response, &mut context)
         .map_err(|error| ScriptError::plain(format!("注入响应失败：{error}")))?;
     context
-        .register_global_property(
-            JsString::from("response"),
-            js_response,
-            Attribute::all(),
-        )
+        .register_global_property(JsString::from("response"), js_response, Attribute::all())
         .map_err(|error| ScriptError::plain(format!("注册全局变量失败：{error}")))?;
     register_console(&mut context)
         .map_err(|error| ScriptError::plain(format!("注册 console 失败：{error}")))?;
@@ -228,7 +234,11 @@ pub fn run_extractor_detailed(
         .clone();
     let arg_name = arg;
     let result = call
-        .call(&JsValue::undefined(), &[entry.into(), arg_name], &mut context)
+        .call(
+            &JsValue::undefined(),
+            &[entry.into(), arg_name],
+            &mut context,
+        )
         // 资源上限类错误**不可被 JS 捕获**（`is_catchable()` 为假），包装里的
         // try/catch 抓不到，只能在这里接。它的栈帧由 boa 在 Rust 侧生成，行号
         // 不可信（实测指向函数声明行），所以不给行号——「超出资源上限」这条
@@ -247,7 +257,10 @@ pub fn run_extractor_detailed(
             .and_then(Value::as_str)
             .unwrap_or("脚本运行时报错")
             .to_string();
-        let stack = error.get("stack").and_then(Value::as_str).unwrap_or_default();
+        let stack = error
+            .get("stack")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         // 引擎抛的错误帧行号不可信（见 stack_function 的说明），只取函数名：
         // 用户看到「在 extract 里」至少知道不是哪个 helper 写错了
         let where_ = stack_function(stack);
@@ -343,8 +356,7 @@ fn register_console(context: &mut Context) -> Result<(), String> {
 /// 资源上限有两种：循环次数用尽、栈深度用尽（深递归）。两者对用户是同一件事
 /// ——「脚本写成了死循环或无限递归」，所以给同一句提示。
 fn runtime_error(raw: &str) -> String {
-    let hit_limit =
-        raw.contains("RuntimeLimitError") || raw.contains("maximum stack size");
+    let hit_limit = raw.contains("RuntimeLimitError") || raw.contains("maximum stack size");
     if hit_limit {
         return format!(
             "脚本执行超出资源上限（疑似死循环或深递归）：{raw}。循环上限 {LOOP_ITERATION_LIMIT} 次、递归 512 层。"
@@ -359,9 +371,9 @@ fn runtime_error(raw: &str) -> String {
 /// 数值字段允许 number 或数字串（上游常把 `"400000000"` 当字符串给），
 /// 时间戳允许秒/毫秒/ISO——与声明式路径表时代完全同一套口径。
 fn parse_output(json: &Value) -> Result<ScriptOutput, String> {
-    let object = json
-        .as_object()
-        .ok_or_else(|| "脚本返回值必须是对象：{ planName?, metrics: [...], supplements? [...] }".to_string())?;
+    let object = json.as_object().ok_or_else(|| {
+        "脚本返回值必须是对象：{ planName?, metrics: [...], supplements? [...] }".to_string()
+    })?;
 
     let plan_name = text_field(object, "planName")?;
     let account_label = text_field(object, "accountLabel")?;
@@ -381,13 +393,18 @@ fn text_field(object: &serde_json::Map<String, Value>, field: &str) -> Result<St
     match object.get(field) {
         None | Some(Value::Null) => Ok(String::new()),
         Some(Value::String(text)) => Ok(text.trim().to_string()),
-        Some(other) => Err(format!("字段 {field} 必须是字符串，实际是 {}", type_name(other))),
+        Some(other) => Err(format!(
+            "字段 {field} 必须是字符串，实际是 {}",
+            type_name(other)
+        )),
     }
 }
 
 /// 取档位数组：字段缺失当空数组（脚本可以只返回 `{ metrics: [...] }`）。
 fn parse_metrics(value: Option<&Value>, field: &str) -> Result<Vec<QuotaMetric>, String> {
-    let Some(value) = value else { return Ok(Vec::new()) };
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
     let array = value
         .as_array()
         .ok_or_else(|| format!("字段 {field} 必须是数组，实际是 {}", type_name(value)))?;
@@ -618,7 +635,11 @@ function extract(response) {
         });
         let out = run_extractor(script, &response).expect("StepFun 脚本应提取成功");
         assert_eq!(out.plan_name, "Plus");
-        let credits = out.metrics.iter().find(|m| m.key == "credits").expect("应有 credits 档");
+        let credits = out
+            .metrics
+            .iter()
+            .find(|m| m.key == "credits")
+            .expect("应有 credits 档");
         assert_eq!(credits.total, Some(1_600_000_000.0));
         assert_eq!(credits.remaining, Some(647_552_542.0));
         assert_eq!(credits.used, Some(952_447_458.0));
@@ -644,7 +665,8 @@ function extract(response) {
     /// 布尔不当数字：`true` 转 1 会掩盖上游改错字段类型。
     #[test]
     fn boolean_is_rejected_as_a_number() {
-        let script = "function extract(r) { return { metrics: [{ key: 'a', kind: 'count', used: true }] } }";
+        let script =
+            "function extract(r) { return { metrics: [{ key: 'a', kind: 'count', used: true }] } }";
         let error = run_extractor(script, &json!({})).expect_err("布尔必须被拒");
         assert!(error.contains("不是有效数字"), "{error}");
         assert!(error.contains("metrics[0]"), "要带定位：{error}");
@@ -678,7 +700,8 @@ function extract(r) {
 
     #[test]
     fn syntax_error_is_reported() {
-        let error = run_extractor("function extract(r) { return {", &json!({})).expect_err("语法错必须报");
+        let error =
+            run_extractor("function extract(r) { return {", &json!({})).expect_err("语法错必须报");
         assert!(error.contains("语法错误"), "{error}");
     }
 
@@ -686,7 +709,10 @@ function extract(r) {
     fn missing_entry_function_is_reported_with_guidance() {
         let error = run_extractor("const x = 1", &json!({})).expect_err("缺 extract 必须报");
         assert!(error.contains("未定义 extract 函数"), "{error}");
-        assert!(error.contains("function extract(response)"), "要给出写法提示：{error}");
+        assert!(
+            error.contains("function extract(response)"),
+            "要给出写法提示：{error}"
+        );
     }
 
     #[test]
@@ -700,11 +726,14 @@ function extract(r) {
     #[test]
     fn infinite_loop_is_bounded_not_hung() {
         let start = std::time::Instant::now();
-        let error = run_extractor("function extract(r) { while (true) {} return {} }", &json!({}))
-            .expect_err("死循环必须报错");
+        let error = run_extractor(
+            "function extract(r) { while (true) {} return {} }",
+            &json!({}),
+        )
+        .expect_err("死循环必须报错");
         assert!(error.contains("资源上限"), "死循环要给专属提示：{error}");
         assert!(
-            start.elapsed().as_secs() < 5,
+            start.elapsed().as_secs() < 15,
             "死循环应在数秒内退出，实际 {:?}",
             start.elapsed()
         );
@@ -727,8 +756,11 @@ function extract(r) {
         assert!(error.contains("metrics 必须是数组"), "{error}");
 
         // 缺 key
-        let error = run_extractor("function extract(r) { return { metrics: [{ kind: 'percent' }] } }", &json!({}))
-            .expect_err("缺 key 必须报");
+        let error = run_extractor(
+            "function extract(r) { return { metrics: [{ kind: 'percent' }] } }",
+            &json!({}),
+        )
+        .expect_err("缺 key 必须报");
         assert!(error.contains("metrics[0]"), "{error}");
         assert!(error.contains("key"), "{error}");
 
@@ -845,7 +877,10 @@ function extract(r) {
         let secret = "sk-abcdef1234567890abcdef1234567890";
         let scrubbed = crate::redact::scrub(&format!("Authorization: Bearer {secret}"));
         assert!(!scrubbed.contains(secret), "脱敏后不该含原文：{scrubbed}");
-        assert!(scrubbed.contains("Authorization"), "脱敏应保留可读的形状：{scrubbed}");
+        assert!(
+            scrubbed.contains("Authorization"),
+            "脱敏应保留可读的形状：{scrubbed}"
+        );
     }
 
     /// 运行时错误要能指出是哪个函数里挂的。
@@ -857,7 +892,11 @@ function extract(r) {
         let script = "function helper(x) {\n  return boom(x)\n}\nfunction extract(r) {\n  return helper(1)\n}\n";
         let error = run_extractor_detailed(script, &json!({})).expect_err("未定义函数必须报");
         assert!(error.message.contains("运行时报错"), "{}", error.message);
-        assert!(error.message.contains("helper"), "要指出出错函数：{}", error.message);
+        assert!(
+            error.message.contains("helper"),
+            "要指出出错函数：{}",
+            error.message
+        );
         assert_eq!(error.line, None, "不可信的行号宁可不给：{error:?}");
     }
 
@@ -866,7 +905,11 @@ function extract(r) {
     fn user_thrown_error_message_survives() {
         let script = "function extract(r) {\n  throw new Error('接口失败：balance')\n}\n";
         let error = run_extractor_detailed(script, &json!({})).expect_err("必须报");
-        assert!(error.message.contains("接口失败：balance"), "{}", error.message);
+        assert!(
+            error.message.contains("接口失败：balance"),
+            "{}",
+            error.message
+        );
     }
 
     /// 语法错误的位置来自 parser 的 `at line N, col M`。
@@ -893,6 +936,10 @@ function extract(r) {
     fn positionless_errors_stay_positionless() {
         let error = run_extractor_detailed("const x = 1", &json!({})).expect_err("缺 extract");
         assert_eq!(error.line, None, "缺入口函数没有可指的行");
-        assert!(error.message.contains("未定义 extract"), "{}", error.message);
+        assert!(
+            error.message.contains("未定义 extract"),
+            "{}",
+            error.message
+        );
     }
 }

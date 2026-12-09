@@ -114,6 +114,12 @@ export const staticRouter: RouteRecordRaw[] = [
     meta: { title: '桌宠' },
   },
   {
+    path: '/desktop-activity',
+    name: 'DesktopActivity',
+    component: () => import('@/views/desktop-activity/index.vue'),
+    meta: { title: '桌面操作提示' },
+  },
+  {
     path: '/layout',
     name: 'layout',
     component: () => import('@/layouts/index.vue'),

@@ -12,13 +12,13 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::omp_bin::kill_process_tree;
 
@@ -290,7 +290,8 @@ fn resolve_git_binary() -> Option<String> {
 }
 
 fn git_command() -> Result<Command, String> {
-    let binary = resolve_git_binary().ok_or("未找到 git，请在 Git 面板安装便携 Git，或安装 Git for Windows 并加入 PATH")?;
+    let binary = resolve_git_binary()
+        .ok_or("未找到 git，请在 Git 面板安装便携 Git，或安装 Git for Windows 并加入 PATH")?;
     let mut command = Command::new(binary);
     // GUI 进程拉起控制台子进程会闪黑窗，与 spawn_omp 同一口径压制
     #[cfg(target_os = "windows")]
@@ -333,10 +334,24 @@ fn read_capped<R: Read>(mut pipe: R, cap: usize, capped: Arc<AtomicBool>) -> (Ve
 }
 
 fn run_git(args: &[String], cwd: &Path, timeout: Duration) -> Result<GitOutput, String> {
+    run_git_env(args, cwd, timeout, &[])
+}
+
+fn run_git_env(
+    args: &[String],
+    cwd: &Path,
+    timeout: Duration,
+    envs: &[(&str, &str)],
+) -> Result<GitOutput, String> {
     if args.is_empty() {
         return Err("git 命令为空".to_string());
     }
     let mut command = git_command()?;
+    // git_command 已清掉继承来的 GIT_* 变量；这里设置的是本命令显式需要的
+    // （检查点用独立 index），因此必须放在清除之后。
+    for (key, value) in envs {
+        command.env(key, value);
+    }
     let mut child = command
         .args(args)
         .current_dir(cwd)
@@ -362,7 +377,10 @@ fn run_git(args: &[String], cwd: &Path, timeout: Duration) -> Result<GitOutput, 
     let status = loop {
         if capped.load(Ordering::Relaxed) {
             kill_process_tree(&mut child);
-            return Err(format!("git 输出超过 {} MB 上限，已终止", MAX_STDOUT_BYTES / 1024 / 1024));
+            return Err(format!(
+                "git 输出超过 {} MB 上限，已终止",
+                MAX_STDOUT_BYTES / 1024 / 1024
+            ));
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -370,7 +388,10 @@ fn run_git(args: &[String], cwd: &Path, timeout: Duration) -> Result<GitOutput, 
                 if Instant::now() >= deadline {
                     // 树杀：git 可能已经 fork 出 gpg / ssh / hook 子进程
                     kill_process_tree(&mut child);
-                    return Err(format!("git 命令超时（超过 {} 秒），已终止", timeout.as_secs()));
+                    return Err(format!(
+                        "git 命令超时（超过 {} 秒），已终止",
+                        timeout.as_secs()
+                    ));
                 }
                 // 10ms 而不是 60ms：线程空转代价远小于每个命令白等 60ms 的固定延迟，
                 // status 一次连发 4 个 git 进程时这段延迟会叠加到两百毫秒以上。
@@ -392,7 +413,10 @@ fn run_git(args: &[String], cwd: &Path, timeout: Duration) -> Result<GitOutput, 
         // git 的路径与提交信息在 Windows 上也走 UTF-8（-z 不做引号转义）
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr: truncate_chars(
-            String::from_utf8_lossy(&stderr).into_owned().trim().to_string(),
+            String::from_utf8_lossy(&stderr)
+                .into_owned()
+                .trim()
+                .to_string(),
             MAX_STDERR_CHARS,
         ),
         truncated: out_truncated || err_truncated,
@@ -424,7 +448,11 @@ fn git_failure(args: &[String], output: &GitOutput) -> String {
 }
 
 /// 写操作结果：失败也返回 Ok，把 git 报错原样交给前端展示
-fn run_git_mutation(args: &[String], cwd: &Path, timeout: Duration) -> Result<GitCommandOutput, String> {
+fn run_git_mutation(
+    args: &[String],
+    cwd: &Path,
+    timeout: Duration,
+) -> Result<GitCommandOutput, String> {
     log::info!("git 命令：{}（cwd={}）", args.join(" "), cwd.display());
     match run_git(args, cwd, timeout) {
         Ok(output) => {
@@ -651,7 +679,9 @@ fn parse_status(raw: &str) -> RawStatus {
         let Some((tag, rest)) = field.split_once(' ') else {
             continue;
         };
-        let Some(tag) = tag.chars().next() else { continue };
+        let Some(tag) = tag.chars().next() else {
+            continue;
+        };
         // XY 是紧跟记录类型之后的定长两列（".M" / "MM" / "R."），
         // 必须从 rest 取——类型标记本身只有 "1"/"2"/"u"/"?" 一个字符
         let xy: String = rest.chars().take(2).collect();
@@ -767,7 +797,11 @@ fn section_kind(entry: &RawEntry) -> Vec<(&'static str, &'static str)> {
     out
 }
 
-fn build_changes(raw: &RawStatus, staged_stats: &HashMap<String, (i64, i64)>, unstaged_stats: &HashMap<String, (i64, i64)>) -> Vec<GitFileChange> {
+fn build_changes(
+    raw: &RawStatus,
+    staged_stats: &HashMap<String, (i64, i64)>,
+    unstaged_stats: &HashMap<String, (i64, i64)>,
+) -> Vec<GitFileChange> {
     let mut changes = Vec::new();
     for entry in &raw.entries {
         for (section, kind) in section_kind(entry) {
@@ -911,7 +945,11 @@ fn parse_for_each_ref(raw: &str) -> Vec<GitBranchEntry> {
                 "local"
             };
             // 远程分支只用于「检出为本地分支」，没有可比较的上游，统一给 0
-            let (ahead, behind) = if kind == "remote" { (0, 0) } else { (ahead, behind) };
+            let (ahead, behind) = if kind == "remote" {
+                (0, 0)
+            } else {
+                (ahead, behind)
+            };
             Some(GitBranchEntry {
                 is_current: head == "*",
                 upstream,
@@ -949,8 +987,8 @@ fn parse_for_each_ref(raw: &str) -> Vec<GitBranchEntry> {
  * 在 Windows 上可能是短路径或带 `\\?\` 前缀，与 join 后的结果逐字比会误判。
  */
 fn resolve_inside_repo(base: &Path, relative: &str) -> Result<PathBuf, String> {
-    let base_real = std::fs::canonicalize(base)
-        .map_err(|err| format!("无法解析仓库根目录：{err}"))?;
+    let base_real =
+        std::fs::canonicalize(base).map_err(|err| format!("无法解析仓库根目录：{err}"))?;
     let target_real = std::fs::canonicalize(base_real.join(relative))
         .map_err(|err| format!("无法解析文件（可能已被删除）：{err}"))?;
     if !target_real.starts_with(&base_real) {
@@ -977,11 +1015,11 @@ fn repo_relative_paths(paths: &[String]) -> Result<Vec<String>, String> {
         if trimmed.starts_with('-') {
             return Err(format!("文件路径不能以 - 开头：{trimmed}"));
         }
-        if Path::new(trimmed).is_absolute() {
-            return Err(format!("文件路径必须是仓库内相对路径：{trimmed}"));
+        if Path::new(trimmed).components().any(|part| !matches!(part, Component::Normal(_))) {
+            return Err(format!("文件路径必须是规范化的仓库内相对路径：{trimmed}"));
         }
         let normalized = trimmed.replace('\\', "/");
-        if normalized.split('/').any(|segment| segment == "..") {
+        if normalized.split('/').any(|segment| matches!(segment, "." | "..")) {
             return Err(format!("文件路径不能超出仓库范围：{trimmed}"));
         }
         if !out.contains(&normalized) {
@@ -1044,7 +1082,14 @@ fn git_status_impl(cwd: Option<String>) -> Result<GitStatus, String> {
         });
         let staged = scope.spawn(|| {
             run_git_text(
-                &args_of(&["diff", "--cached", "--numstat", "-z", "--find-renames", "--"]),
+                &args_of(&[
+                    "diff",
+                    "--cached",
+                    "--numstat",
+                    "-z",
+                    "--find-renames",
+                    "--",
+                ]),
                 &repo.root,
                 READ_TIMEOUT,
             )
@@ -1057,10 +1102,16 @@ fn git_status_impl(cwd: Option<String>) -> Result<GitStatus, String> {
             )
         });
         let identity = scope.spawn(|| {
-            run_git_text(&args_of(&["config", "--get", "user.email"]), &repo.root, READ_TIMEOUT)
+            run_git_text(
+                &args_of(&["config", "--get", "user.email"]),
+                &repo.root,
+                READ_TIMEOUT,
+            )
         });
         (
-            status.join().unwrap_or_else(|_| Err("读取 git 状态线程异常".to_string())),
+            status
+                .join()
+                .unwrap_or_else(|_| Err("读取 git 状态线程异常".to_string())),
             staged.join().unwrap_or_else(|_| Err(String::new())),
             unstaged.join().unwrap_or_else(|_| Err(String::new())),
             identity.join().unwrap_or_else(|_| Err(String::new())),
@@ -1069,9 +1120,15 @@ fn git_status_impl(cwd: Option<String>) -> Result<GitStatus, String> {
 
     let raw_status = raw_status?;
     let parsed = parse_status(&raw_status);
-    let staged_stats = staged_raw.map(|raw| parse_numstat(&raw)).unwrap_or_default();
-    let unstaged_stats = unstaged_raw.map(|raw| parse_numstat(&raw)).unwrap_or_default();
-    let identity_configured = identity_raw.map(|value| !value.trim().is_empty()).unwrap_or(false);
+    let staged_stats = staged_raw
+        .map(|raw| parse_numstat(&raw))
+        .unwrap_or_default();
+    let unstaged_stats = unstaged_raw
+        .map(|raw| parse_numstat(&raw))
+        .unwrap_or_default();
+    let identity_configured = identity_raw
+        .map(|value| !value.trim().is_empty())
+        .unwrap_or(false);
 
     let operation = current_operation(&repo.git_dir).map(str::to_string);
 
@@ -1120,7 +1177,10 @@ pub async fn git_status(cwd: Option<String>) -> Result<GitStatus, String> {
 /// include_remote=true 时一并列出 `refs/remotes/*`（`origin/HEAD` 之类的符号引用已过滤）。
 /// 每个本地分支带相对上游的 ahead/behind：整份列表由一次 `for-each-ref`
 /// 用 `%(upstream:track)` 算出，UI 不必逐分支再发查询。
-fn git_branches_impl(cwd: Option<String>, include_remote: bool) -> Result<Vec<GitBranchEntry>, String> {
+fn git_branches_impl(
+    cwd: Option<String>,
+    include_remote: bool,
+) -> Result<Vec<GitBranchEntry>, String> {
     let workspace = project_root(cwd.as_deref())?;
     let repo = locate_repo(&workspace)?;
     let mut args = args_of(&["for-each-ref", "refs/heads"]);
@@ -1143,14 +1203,21 @@ fn git_branches_impl(cwd: Option<String>, include_remote: bool) -> Result<Vec<Gi
 }
 
 #[tauri::command]
-pub async fn git_branches(cwd: Option<String>, include_remote: Option<bool>) -> Result<Vec<GitBranchEntry>, String> {
+pub async fn git_branches(
+    cwd: Option<String>,
+    include_remote: Option<bool>,
+) -> Result<Vec<GitBranchEntry>, String> {
     let include_remote = include_remote.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || git_branches_impl(cwd, include_remote))
         .await
         .map_err(|e| format!("读取 git 分支任务异常：{e}"))?
 }
 
-fn git_log_impl(cwd: Option<String>, skip: Option<usize>, limit: Option<usize>) -> Result<GitLogPage, String> {
+fn git_log_impl(
+    cwd: Option<String>,
+    skip: Option<usize>,
+    limit: Option<usize>,
+) -> Result<GitLogPage, String> {
     let workspace = project_root(cwd.as_deref())?;
     let repo = locate_repo(&workspace)?;
     let skip = skip.unwrap_or(0);
@@ -1196,7 +1263,11 @@ pub async fn git_log(
         .map_err(|e| format!("读取提交历史任务异常：{e}"))?
 }
 
-fn git_stage_impl(cwd: Option<String>, paths: Vec<String>, staged: bool) -> Result<GitCommandOutput, String> {
+fn git_stage_impl(
+    cwd: Option<String>,
+    paths: Vec<String>,
+    staged: bool,
+) -> Result<GitCommandOutput, String> {
     let workspace = project_root(cwd.as_deref())?;
     let repo = locate_repo(&workspace)?;
     let paths = repo_relative_paths(&paths)?;
@@ -1282,7 +1353,10 @@ fn git_switch_branch_impl(cwd: Option<String>, name: String) -> Result<GitComman
 }
 
 #[tauri::command]
-pub async fn git_switch_branch(cwd: Option<String>, name: String) -> Result<GitCommandOutput, String> {
+pub async fn git_switch_branch(
+    cwd: Option<String>,
+    name: String,
+) -> Result<GitCommandOutput, String> {
     tauri::async_runtime::spawn_blocking(move || git_switch_branch_impl(cwd, name))
         .await
         .map_err(|e| format!("git 切换分支任务异常：{e}"))?
@@ -1292,7 +1366,10 @@ pub async fn git_switch_branch(cwd: Option<String>, name: String) -> Result<GitC
 ///
 /// 本地已有同名分支时直接拒绝，而不是悄悄 `git switch feat`：同名不等于同历史，
 /// 用户点的是远程那一行，结果落在另一条历史上是最难排查的一类「看起来没反应」。
-fn git_checkout_remote_branch_impl(cwd: Option<String>, name: String) -> Result<GitCommandOutput, String> {
+fn git_checkout_remote_branch_impl(
+    cwd: Option<String>,
+    name: String,
+) -> Result<GitCommandOutput, String> {
     let workspace = project_root(cwd.as_deref())?;
     let repo = locate_repo(&workspace)?;
     let name = check_ref_name(&name, "远程分支名")?;
@@ -1307,9 +1384,13 @@ fn git_checkout_remote_branch_impl(cwd: Option<String>, name: String) -> Result<
     let branch = check_ref_name(branch, "本地分支名")?;
     let track = format!("{remote}/{branch}");
     let local_ref = format!("refs/heads/{branch}");
-    let local_exists = run_git(&args_of(&["rev-parse", "--verify", "--quiet", &local_ref]), &repo.root, READ_TIMEOUT)
-        .map(|out| out.code == Some(0))
-        .unwrap_or(false);
+    let local_exists = run_git(
+        &args_of(&["rev-parse", "--verify", "--quiet", &local_ref]),
+        &repo.root,
+        READ_TIMEOUT,
+    )
+    .map(|out| out.code == Some(0))
+    .unwrap_or(false);
     if local_exists {
         return Err(format!("本地已存在分支 {branch}，请直接从本地分支切换"));
     }
@@ -1321,27 +1402,42 @@ fn git_checkout_remote_branch_impl(cwd: Option<String>, name: String) -> Result<
 }
 
 #[tauri::command]
-pub async fn git_checkout_remote_branch(cwd: Option<String>, name: String) -> Result<GitCommandOutput, String> {
+pub async fn git_checkout_remote_branch(
+    cwd: Option<String>,
+    name: String,
+) -> Result<GitCommandOutput, String> {
     tauri::async_runtime::spawn_blocking(move || git_checkout_remote_branch_impl(cwd, name))
         .await
         .map_err(|e| format!("git 检出远程分支任务异常：{e}"))?
 }
 
-fn git_branch_delete_impl(cwd: Option<String>, name: String, force: bool) -> Result<GitCommandOutput, String> {
+fn git_branch_delete_impl(
+    cwd: Option<String>,
+    name: String,
+    force: bool,
+) -> Result<GitCommandOutput, String> {
     let workspace = project_root(cwd.as_deref())?;
     let repo = locate_repo(&workspace)?;
     let name = check_ref_name(&name, "分支名")?;
     // 当前分支不能删：`git branch -d` 自己也会拒绝，但前端要能拿到明确原因，
     // 而不是一句从英文报错里猜出来的「not fully merged」。
-    let current = run_git_text(&args_of(&["rev-parse", "--abbrev-ref", "HEAD"]), &repo.root, READ_TIMEOUT)
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    let current = run_git_text(
+        &args_of(&["rev-parse", "--abbrev-ref", "HEAD"]),
+        &repo.root,
+        READ_TIMEOUT,
+    )
+    .unwrap_or_default()
+    .trim()
+    .to_string();
     if current == name {
         return Err("不能删除当前分支，请先切换到其他分支".to_string());
     }
     let flag = if force { "-D" } else { "-d" };
-    run_git_mutation(&args_of(&["branch", flag, &name]), &repo.root, WRITE_TIMEOUT)
+    run_git_mutation(
+        &args_of(&["branch", flag, &name]),
+        &repo.root,
+        WRITE_TIMEOUT,
+    )
 }
 
 /// 删除本地分支。force=false 走 `-d`（未合并会被拒绝），前端二次确认后传 true 走 `-D`。
@@ -1412,7 +1508,10 @@ fn git_pull_impl(cwd: Option<String>, mode: Option<String>) -> Result<GitCommand
 }
 
 #[tauri::command]
-pub async fn git_pull(cwd: Option<String>, mode: Option<String>) -> Result<GitCommandOutput, String> {
+pub async fn git_pull(
+    cwd: Option<String>,
+    mode: Option<String>,
+) -> Result<GitCommandOutput, String> {
     tauri::async_runtime::spawn_blocking(move || git_pull_impl(cwd, mode))
         .await
         .map_err(|e| format!("git 拉取任务异常：{e}"))?
@@ -1435,7 +1534,9 @@ fn git_operation_impl(
     match action.as_str() {
         "merge" | "rebase" => {
             let name = check_ref_name(
-                branch.as_deref().ok_or_else(|| "缺少目标分支".to_string())?,
+                branch
+                    .as_deref()
+                    .ok_or_else(|| "缺少目标分支".to_string())?,
                 "分支名",
             )?;
             // 只接受本地分支：让它以 refs/heads 全名验证，同名文件/标签不会混淆
@@ -1519,7 +1620,11 @@ fn git_commit_files_impl(cwd: Option<String>, hash: String) -> Result<Vec<GitCom
     let stats = parse_numstat(&raw);
     let mut files: Vec<GitCommitFile> = stats
         .into_iter()
-        .map(|(path, (added, removed))| GitCommitFile { path, added, removed })
+        .map(|(path, (added, removed))| GitCommitFile {
+            path,
+            added,
+            removed,
+        })
         .collect();
     files.sort_by(|left, right| {
         (right.added + right.removed)
@@ -1530,7 +1635,10 @@ fn git_commit_files_impl(cwd: Option<String>, hash: String) -> Result<Vec<GitCom
 }
 
 #[tauri::command]
-pub async fn git_commit_files(cwd: Option<String>, hash: String) -> Result<Vec<GitCommitFile>, String> {
+pub async fn git_commit_files(
+    cwd: Option<String>,
+    hash: String,
+) -> Result<Vec<GitCommitFile>, String> {
     tauri::async_runtime::spawn_blocking(move || git_commit_files_impl(cwd, hash))
         .await
         .map_err(|e| format!("读取提交详情任务异常：{e}"))?
@@ -1577,7 +1685,8 @@ fn count_untracked_lines(root: &Path, paths: &[String]) -> HashMap<String, i64> 
         budget = budget.saturating_sub(bytes.len());
         let text = String::from_utf8_lossy(&bytes);
         // 文件末尾无换行时 git 的行数语义是「换行符数 + 1」
-        let added = text.matches('\n').count() as i64 + i64::from(!text.is_empty() && !text.ends_with('\n'));
+        let added = text.matches('\n').count() as i64
+            + i64::from(!text.is_empty() && !text.ends_with('\n'));
         counts.insert(path.clone(), added);
     }
     counts
@@ -1592,14 +1701,20 @@ fn synthesize_untracked_patch(path: &str, bytes: &[u8]) -> Result<(String, i64, 
         return Err("二进制文件没有可预览的文本差异".to_string());
     }
     if bytes.len() > UNTRACKED_STAT_MAX_BYTES {
-        return Err(format!("文件超过 {} KB，差异过大已省略", UNTRACKED_STAT_MAX_BYTES / 1024));
+        return Err(format!(
+            "文件超过 {} KB，差异过大已省略",
+            UNTRACKED_STAT_MAX_BYTES / 1024
+        ));
     }
     let text = String::from_utf8_lossy(bytes);
     let ends_with_newline = text.is_empty() || text.ends_with('\n');
     let body = if text.is_empty() {
         Vec::new()
     } else {
-        text.trim_end_matches('\n').split('\n').map(|line| format!("+{line}")).collect()
+        text.trim_end_matches('\n')
+            .split('\n')
+            .map(|line| format!("+{line}"))
+            .collect()
     };
     let line_count = body.len();
     let mut patch = vec![
@@ -1660,7 +1775,11 @@ fn diff_result(path: &str, patch: String) -> GitDiffResult {
     }
 }
 
-fn git_diff_impl(cwd: Option<String>, path: String, section: String) -> Result<GitDiffResult, String> {
+fn git_diff_impl(
+    cwd: Option<String>,
+    path: String,
+    section: String,
+) -> Result<GitDiffResult, String> {
     let workspace = project_root(cwd.as_deref())?;
     let repo = locate_repo(&workspace)?;
     let rel = repo_relative_paths(std::slice::from_ref(&path))?
@@ -1673,24 +1792,34 @@ fn git_diff_impl(cwd: Option<String>, path: String, section: String) -> Result<G
         let target = resolve_inside_repo(&repo.root, &rel)?;
         // 与 count_untracked_lines 同一道闸：先判大小再读，
         // 否则一个超大未跟踪文件会在合成 patch 之前先撑爆内存
-        let size = std::fs::metadata(&target).map(|meta| meta.len()).unwrap_or(0);
+        let size = std::fs::metadata(&target)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
         if size > UNTRACKED_STAT_MAX_BYTES as u64 {
             return Ok(GitDiffResult {
                 path: rel,
                 availability: "truncated".to_string(),
-                summary: format!("文件超过 {} KB，差异过大已省略", UNTRACKED_STAT_MAX_BYTES / 1024),
+                summary: format!(
+                    "文件超过 {} KB，差异过大已省略",
+                    UNTRACKED_STAT_MAX_BYTES / 1024
+                ),
                 patch: String::new(),
                 added: 0,
                 removed: 0,
             });
         }
-        let bytes = std::fs::read(&target)
-            .map_err(|err| format!("读取未跟踪文件失败：{err}"))?;
+        let bytes = std::fs::read(&target).map_err(|err| format!("读取未跟踪文件失败：{err}"))?;
         let (patch, _, _) = synthesize_untracked_patch(&rel, &bytes)?;
         return Ok(diff_result(&rel, patch));
     }
 
-    let mut args = args_of(&["diff", "--no-ext-diff", "--no-color", "--binary", "--find-renames"]);
+    let mut args = args_of(&[
+        "diff",
+        "--no-ext-diff",
+        "--no-color",
+        "--binary",
+        "--find-renames",
+    ]);
     if section == "staged" {
         args.push("--cached".to_string());
     } else if section == "branch" {
@@ -1799,7 +1928,11 @@ pub async fn git_branch_changes(cwd: Option<String>) -> Result<Vec<GitFileChange
 
 // ---------------------------------------------------------------- 丢弃与推送
 
-fn git_discard_impl(cwd: Option<String>, paths: Vec<String>, untracked: bool) -> Result<GitCommandOutput, String> {
+fn git_discard_impl(
+    cwd: Option<String>,
+    paths: Vec<String>,
+    untracked: bool,
+) -> Result<GitCommandOutput, String> {
     let workspace = project_root(cwd.as_deref())?;
     let repo = locate_repo(&workspace)?;
     let paths = repo_relative_paths(&paths)?;
@@ -1865,6 +1998,676 @@ pub async fn git_discard(
         .map_err(|e| format!("git 丢弃改动任务异常：{e}"))?
 }
 
+// ---------------------------------------------------------------- 会话检查点（撤销文件改动）
+
+/// 检查点 ref 统一命名空间：前端只给后缀，Rust 负责前缀与字符校验，
+/// 避免渲染层借参数写入任意 ref。
+const CHECKPOINT_REF_PREFIX: &str = "refs/omp/checkpoints/";
+
+fn checkpoint_ref(name: &str) -> Result<String, String> {
+    let name = name.trim().replace('\\', "/");
+    let name = name.strip_prefix("refs/omp/checkpoints/").unwrap_or(&name);
+    let valid = !name.is_empty()
+        && name.len() <= 200
+        && !name.contains("..")
+        && !name.starts_with('/')
+        && !name.ends_with('/')
+        && name.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/')
+        });
+    if !valid {
+        return Err("检查点名称非法".to_string());
+    }
+    Ok(format!("{CHECKPOINT_REF_PREFIX}{name}"))
+}
+
+/// 项目目录在仓库内的前缀（`sub/dir`，仓库根为空串）。
+/// 用 `git rev-parse --show-prefix` 而不是路径比较：Windows 下盘符大小写
+/// 与分隔符都可能让 `strip_prefix` 误判。
+fn workspace_repo_prefix(workspace: &Path) -> Result<String, String> {
+    let output = run_git_text(
+        &args_of(&["rev-parse", "--show-prefix"]),
+        workspace,
+        READ_TIMEOUT,
+    )?;
+    Ok(output.trim().trim_end_matches('/').replace('\\', "/"))
+}
+
+/// 把「相对项目目录」的路径转成「相对仓库根」；面板里的路径都是前者。
+fn repo_path_of_workspace_path(prefix: &str, path: &str) -> String {
+    let normalized = path.trim().replace('\\', "/");
+    if prefix.is_empty() {
+        normalized
+    } else {
+        format!("{prefix}/{normalized}")
+    }
+}
+
+/// 持久化检查点清单：会话链与撤销历史都放在仓库自己的目录，不写进工作区。
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CheckpointEntry {
+    name: String,
+    #[serde(rename = "refName")]
+    ref_name: String,
+    #[serde(rename = "treeOid")]
+    tree_oid: String,
+    #[serde(rename = "createdAt")]
+    created_at: u64,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    files: Vec<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CheckpointRewindRecord {
+    #[serde(rename = "redoRef")]
+    redo_ref: String,
+    paths: Vec<String>,
+    #[serde(rename = "targetRef")]
+    target_ref: String,
+    #[serde(rename = "verifyRef")]
+    verify_ref: String,
+    #[serde(rename = "createdAt")]
+    created_at: u64,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct CheckpointManifest {
+    session: String,
+    #[serde(rename = "workspacePath")]
+    workspace_path: String,
+    entries: Vec<CheckpointEntry>,
+    #[serde(default)]
+    history: Vec<CheckpointRewindRecord>,
+}
+
+#[derive(Serialize)]
+pub struct CheckpointChain {
+    #[serde(rename = "sessionKey")]
+    pub session_key: String,
+    pub entries: Vec<CheckpointEntry>,
+    pub history: Vec<CheckpointRewindRecord>,
+}
+
+fn checkpoint_store_dir(repo: &RepoLocation) -> PathBuf {
+    repo.git_dir.join("omp-checkpoints")
+}
+
+fn checkpoint_manifest_path(repo: &RepoLocation, session: &str) -> PathBuf {
+    checkpoint_store_dir(repo).join(format!("{session}.json"))
+}
+
+fn load_checkpoint_manifest(repo: &RepoLocation, session: &str) -> Result<CheckpointManifest, String> {
+    let path = checkpoint_manifest_path(repo, session);
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| format!("检查点清单损坏：{error}")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(CheckpointManifest::default()),
+        Err(error) => Err(format!("读取检查点清单失败：{error}")),
+    }
+}
+
+static CHECKPOINT_MANIFEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn save_checkpoint_manifest(repo: &RepoLocation, manifest: &CheckpointManifest) -> Result<(), String> {
+    let dir = checkpoint_store_dir(repo);
+    std::fs::create_dir_all(&dir).map_err(|error| format!("创建检查点目录失败：{error}"))?;
+    let path = checkpoint_manifest_path(repo, &manifest.session);
+    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    let bytes = serde_json::to_vec_pretty(manifest).map_err(|error| format!("序列化检查点失败：{error}"))?;
+    std::fs::write(&temporary, bytes).map_err(|error| format!("写入检查点失败：{error}"))?;
+    if let Err(error) = std::fs::rename(&temporary, &path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(format!("提交检查点清单失败：{error}"));
+    }
+    Ok(())
+}
+
+fn update_checkpoint_manifest(
+    repo: &RepoLocation,
+    session: &str,
+    update: impl FnOnce(&mut CheckpointManifest) -> Result<(), String>,
+) -> Result<(), String> {
+    let _guard = CHECKPOINT_MANIFEST_LOCK
+        .lock()
+        .map_err(|_| "检查点清单锁已损坏".to_string())?;
+    let mut manifest = load_checkpoint_manifest(repo, session)?;
+    if manifest.session.is_empty() {
+        manifest.session = session.to_string();
+    }
+    update(&mut manifest)?;
+    save_checkpoint_manifest(repo, &manifest)
+}
+
+fn checkpoint_files_between(repo: &RepoLocation, before: &str, after: &str) -> Vec<String> {
+    let mut args = args_of(&["diff-tree", "--no-commit-id", "--name-only", "-r", "-z"]);
+    args.push(before.to_string());
+    args.push(after.to_string());
+    args.push("--".to_string());
+    run_git(&args, &repo.root, READ_TIMEOUT)
+        .ok()
+        .filter(|output| output.code == Some(0))
+        .map(|output| {
+            output.stdout.split('\0').filter(|item| !item.is_empty()).map(str::to_string).collect()
+        })
+        .unwrap_or_default()
+}
+
+fn git_checkpoint_snapshot_impl(
+    cwd: Option<String>,
+    name: String,
+) -> Result<String, String> {
+    git_checkpoint_snapshot_with_kind(cwd, name, "change")
+}
+
+fn git_checkpoint_snapshot_with_kind(
+    cwd: Option<String>,
+    name: String,
+    kind: &str,
+) -> Result<String, String> {
+    let workspace = project_root(cwd.as_deref())?;
+    let repo = locate_repo(&workspace)?;
+    // 传入 `<session>/<checkpoint>`；清单按 session 分组。
+    let (session, _) = name.split_once('/').ok_or("检查点名称必须包含会话前缀")?;
+    checkpoint_ref(&name)?;
+    let prefix = workspace_repo_prefix(&workspace)?;
+    let pathspec = if prefix.is_empty() { ".".to_string() } else { prefix.clone() };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    let index_path = std::env::temp_dir().join(format!(
+        "omp-checkpoint-{}-{}.index", std::process::id(), now
+    ));
+    let index = index_path.to_string_lossy().to_string();
+    let envs = [("GIT_INDEX_FILE", index.as_str())];
+    let result = (|| -> Result<String, String> {
+        // 复制真实 index，再在临时副本上 add -A；既保留暂存语义，也不碰用户 index。
+        let copied = run_git_text(&args_of(&["rev-parse", "--git-path", "index"]), &repo.root, READ_TIMEOUT)
+            .ok()
+            .and_then(|value| {
+                let source = repo.root.join(value.trim());
+                std::fs::copy(source, &index_path).ok().map(|_| true)
+            })
+            .unwrap_or(false);
+        if !copied {
+            // 只有 unborn 仓库才能退到空 index；有 HEAD 时仍按 HEAD 保留基线语义。
+            let head = run_git(&args_of(&["rev-parse", "--verify", "HEAD"]), &repo.root, READ_TIMEOUT)?;
+            let tree_ref = if head.code == Some(0) { "HEAD" } else { "--empty" };
+            let tree = run_git_env(&args_of(&["read-tree", tree_ref]), &repo.root, WRITE_TIMEOUT, &envs);
+            if let Ok(output) = tree {
+                if output.code != Some(0) {
+                    return Err(git_failure(&args_of(&["read-tree", tree_ref]), &output));
+                }
+            }
+        }
+        let add = run_git_env(&{
+            let mut args = args_of(&["add", "-A", "--"]);
+            args.push(pathspec);
+            args
+        }, &repo.root, WRITE_TIMEOUT, &envs)?;
+        if add.code != Some(0) {
+            return Err(git_failure(&args_of(&["add", "-A"]), &add));
+        }
+        let tree = run_git_env(&args_of(&["write-tree"]), &repo.root, WRITE_TIMEOUT, &envs)?;
+        if tree.code != Some(0) {
+            return Err(git_failure(&args_of(&["write-tree"]), &tree));
+        }
+        let tree_oid = tree.stdout.trim().to_string();
+        if tree_oid.is_empty() { return Err("检查点快照为空".to_string()); }
+        let ref_name = checkpoint_ref(&name)?;
+        let update = run_git(&args_of(&["update-ref", &ref_name, &tree_oid]), &repo.root, WRITE_TIMEOUT)?;
+        if update.code != Some(0) {
+            return Err(git_failure(&args_of(&["update-ref"]), &update));
+        }
+        update_checkpoint_manifest(&repo, session, |manifest| {
+            if manifest.workspace_path.is_empty() {
+                manifest.workspace_path = workspace.to_string_lossy().to_string();
+            }
+            let previous_tree = manifest.entries.iter().rev().find(|entry| entry.kind != "redo").map(|entry| entry.tree_oid.clone());
+            // 基线快照不需要文件清单：前端只显示变更条目，全仓库 ls-tree 既慢
+            // 又会让每次 chain 回传整棵树的路径。
+            let repo_files = previous_tree
+                .as_deref()
+                .map(|before| checkpoint_files_between(&repo, before, &tree_oid))
+                .unwrap_or_default();
+            let strip_workspace = |path: String| {
+                if prefix.is_empty() { path } else { path.strip_prefix(&format!("{prefix}/")).unwrap_or(&path).to_string() }
+            };
+            manifest.entries.retain(|entry| entry.name != name);
+            manifest.entries.push(CheckpointEntry {
+                name: name.to_string(), ref_name: ref_name.clone(), tree_oid,
+                created_at: now as u64, kind: kind.to_string(), files: repo_files.into_iter().map(strip_workspace).collect(),
+            });
+            manifest.entries.sort_by_key(|entry| entry.created_at);
+            Ok(())
+        })?;
+        Ok(ref_name)
+    })();
+    let _ = std::fs::remove_file(&index_path);
+    result
+}
+
+#[tauri::command]
+pub async fn git_checkpoint_snapshot(
+    cwd: Option<String>,
+    name: String,
+    kind: Option<String>,
+) -> Result<String, String> {
+    let kind = kind.unwrap_or_else(|| "change".to_string());
+    tauri::async_runtime::spawn_blocking(move || git_checkpoint_snapshot_with_kind(cwd, name, &kind))
+        .await
+        .map_err(|e| format!("创建检查点任务异常：{e}"))?
+}
+
+#[tauri::command]
+pub async fn git_checkpoint_chain(cwd: Option<String>, session: String) -> Result<CheckpointChain, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let workspace = project_root(cwd.as_deref())?;
+        let repo = locate_repo(&workspace)?;
+        checkpoint_ref(&format!("{session}/chain"))?;
+        let manifest = load_checkpoint_manifest(&repo, &session)?;
+        Ok(CheckpointChain { session_key: session, entries: manifest.entries, history: manifest.history })
+    }).await.map_err(|error| format!("读取检查点任务异常：{error}"))?
+}
+
+#[tauri::command]
+pub async fn git_checkpoint_record_rewind(
+    cwd: Option<String>,
+    session: String,
+    redo_ref: String,
+    target_ref: String,
+    verify_ref: String,
+    paths: Vec<String>,
+) -> Result<GitCommandOutput, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let workspace = project_root(cwd.as_deref())?;
+        let repo = locate_repo(&workspace)?;
+        checkpoint_ref(&format!("{session}/chain"))?;
+        checkpoint_ref(&redo_ref)?;
+        checkpoint_ref(&target_ref)?;
+        checkpoint_ref(&verify_ref)?;
+        update_checkpoint_manifest(&repo, &session, |manifest| {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|value| value.as_nanos()).unwrap_or(0);
+            manifest.history.push(CheckpointRewindRecord {
+                redo_ref, paths, target_ref, verify_ref, created_at: now as u64,
+            });
+            Ok(())
+        })?;
+        Ok(GitCommandOutput { ok: true, output: String::new(), exit_code: Some(0) })
+    }).await.map_err(|error| format!("记录撤销任务异常：{error}"))?
+}
+
+#[derive(Serialize)]
+pub struct CheckpointPreviewFile {
+    pub path: String,
+    /// safe / new / deleted 可撤销；modified / type-mismatch / read-failed 不可写；ignored 跳过。
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+}
+
+fn checkpoint_is_ignored(repo: &RepoLocation, path: &str) -> bool {
+    run_git(
+        &args_of(&["check-ignore", "--quiet", "--", path]),
+        &repo.root,
+        READ_TIMEOUT,
+    )
+    .map(|output| output.code == Some(0))
+    .unwrap_or(false)
+}
+
+fn checkpoint_ref_exists(repo: &RepoLocation, name: &str) -> Result<bool, String> {
+    let ref_name = checkpoint_ref(name)?;
+    let kind = run_git(
+        &args_of(&["cat-file", "-t", &ref_name]),
+        &repo.root,
+        READ_TIMEOUT,
+    )?;
+    Ok(kind.code == Some(0) && kind.stdout.trim() == "tree")
+}
+
+fn is_git_meta_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    #[cfg(windows)]
+    let normalized = normalized.to_ascii_lowercase();
+    normalized == ".git" || normalized.starts_with(".git/")
+}
+
+fn checkpoint_path_within_repo(repo: &RepoLocation, path: &str) -> bool {
+    // .git 下的对象不是工作区文件：删一个 .git/HEAD 就是损坏仓库。
+    if is_git_meta_path(path) {
+        return false;
+    }
+    let root = match repo.root.canonicalize() {
+        Ok(root) => root,
+        Err(_) => return false,
+    };
+    let git_dir = match repo.git_dir.canonicalize() {
+        Ok(git_dir) => git_dir,
+        Err(_) => return false,
+    };
+    let abs = repo.root.join(path);
+    let mut ancestor = abs.parent();
+    while let Some(candidate) = ancestor {
+        if candidate.exists() {
+            return candidate.canonicalize().is_ok_and(|real| {
+                real.starts_with(&root) && !real.starts_with(&git_dir)
+            });
+        }
+        ancestor = candidate.parent();
+    }
+    false
+}
+
+/// 解析 `rev-parse --verify <ref>:<path>`：退出码非 0 = 快照里没有该路径；
+/// 进程失败或输出被截断 = 无法判断，必须 Err，调用方不能当成「文件不存在」删盘。
+fn parse_verify_oid(result: Result<GitOutput, String>) -> Result<Option<String>, String> {
+    let output = result?;
+    if output.truncated {
+        return Err("git 输出被截断".to_string());
+    }
+    if output.code != Some(0) {
+        return Ok(None);
+    }
+    let oid = output.stdout.trim().to_string();
+    Ok((!oid.is_empty()).then_some(oid))
+}
+
+fn checkpoint_entry_state(repo: &RepoLocation, verify_ref: &str, path: &str) -> CheckpointPreviewFile {
+    if !checkpoint_path_within_repo(repo, path) {
+        return CheckpointPreviewFile {
+            path: path.to_string(),
+            state: "type-mismatch".to_string(),
+            reason: Some("文件路径经符号链接超出仓库范围".to_string()),
+            action: None,
+        };
+    }
+    let abs = repo.root.join(path);
+    let meta = std::fs::symlink_metadata(&abs);
+    let expected = match parse_verify_oid(run_git(
+        &args_of(&["rev-parse", "--verify", &format!("{verify_ref}:{path}")]),
+        &repo.root,
+        READ_TIMEOUT,
+    )) {
+        Ok(value) => value,
+        Err(error) => {
+            return CheckpointPreviewFile {
+                path: path.to_string(),
+                state: "read-failed".to_string(),
+                reason: Some(format!("读取会话快照失败：{error}")),
+                action: None,
+            };
+        }
+    };
+    let mode = run_git(
+        &args_of(&["ls-tree", verify_ref, "--", path]),
+        &repo.root,
+        READ_TIMEOUT,
+    ).ok().filter(|output| output.code == Some(0)).map(|output| output.stdout).unwrap_or_default();
+    let expected_symlink = mode.starts_with("120000 ");
+    let actual_symlink = meta.as_ref().map(|value| value.file_type().is_symlink()).unwrap_or(false);
+    let actual_dir = meta.as_ref().map(|value| value.is_dir()).unwrap_or(false);
+    let (state, reason) = match meta {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if expected.is_some() {
+                ("deleted".to_string(), Some("会话已删除，撤销将恢复".to_string()))
+            } else {
+                ("safe".to_string(), Some("工作区文件不存在，无需修改".to_string()))
+            }
+        }
+        Err(error) => ("read-failed".to_string(), Some(format!("读取工作区文件失败：{error}"))),
+        Ok(_) if actual_dir || expected_symlink != actual_symlink => (
+            "type-mismatch".to_string(),
+            Some("文件类型或符号链接类型与会话快照不一致".to_string()),
+        ),
+        Ok(_) if expected.is_none() => ("new".to_string(), Some("会话新增文件，撤销将删除".to_string())),
+        Ok(_) => {
+            let oid = expected.unwrap();
+            if expected_symlink {
+                let target = std::fs::read_link(&abs)
+                    .ok()
+                    .map(|path| path.as_os_str().to_string_lossy().into_owned());
+                let stored = run_git(
+                    &args_of(&["cat-file", "blob", &oid]),
+                    &repo.root,
+                    READ_TIMEOUT,
+                )
+                .ok()
+                .filter(|output| output.code == Some(0))
+                .map(|output| output.stdout.trim_end_matches(['\r', '\n']).to_string());
+                return match (target, stored) {
+                    (Some(target), Some(stored)) if target == stored => CheckpointPreviewFile {
+                        path: path.to_string(), state: "safe".to_string(), reason: None, action: Some("restore".to_string()),
+                    },
+                    _ => CheckpointPreviewFile {
+                        path: path.to_string(), state: "modified".to_string(),
+                        reason: Some("符号链接目标与会话最后快照不一致".to_string()), action: None,
+                    },
+                };
+            }
+            // 按路径 attribute 比较，避免 Windows 换行风格造成误判。
+            let mut args = args_of(&["hash-object"]);
+            args.push(format!("--path={path}"));
+            args.extend(args_of(&["--", path]));
+            match run_git(&args, &repo.root, READ_TIMEOUT) {
+                Ok(output) if output.code == Some(0) && output.stdout.trim() == oid => ("safe".to_string(), None),
+                _ => ("modified".to_string(), Some("文件内容与会话最后快照不一致".to_string())),
+            }
+        }
+    };
+    let action = match state.as_str() {
+        "deleted" | "safe" => Some("restore".to_string()),
+        "new" => Some("delete".to_string()),
+        _ => None,
+    };
+    CheckpointPreviewFile { path: path.to_string(), reason, state, action }
+}
+
+#[tauri::command]
+pub async fn git_checkpoint_drop_rewind(
+    cwd: Option<String>,
+    session: String,
+    redo_ref: String,
+    paths: Option<Vec<String>>,
+) -> Result<GitCommandOutput, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let workspace = project_root(cwd.as_deref())?;
+        let repo = locate_repo(&workspace)?;
+        checkpoint_ref(&format!("{session}/chain"))?;
+        update_checkpoint_manifest(&repo, &session, |manifest| {
+            if let Some(paths) = paths {
+                for item in &mut manifest.history {
+                    if item.redo_ref == redo_ref {
+                        item.paths.retain(|path| !paths.contains(path));
+                    }
+                }
+                manifest.history.retain(|item| !item.paths.is_empty());
+            } else {
+                manifest.history.retain(|item| item.redo_ref != redo_ref);
+            }
+            Ok(())
+        })?;
+        Ok(GitCommandOutput { ok: true, output: String::new(), exit_code: Some(0) })
+    })
+    .await
+    .map_err(|error| format!("更新撤销历史任务异常：{error}"))?
+}
+
+fn git_checkpoint_preview_impl(
+    cwd: Option<String>,
+    verify_ref: String,
+    paths: Vec<String>,
+) -> Result<Vec<CheckpointPreviewFile>, String> {
+    let workspace = project_root(cwd.as_deref())?;
+    let repo = locate_repo(&workspace)?;
+    let verify = checkpoint_ref(&verify_ref)?;
+    let prefix = workspace_repo_prefix(&workspace)?;
+    let paths = repo_relative_paths(&paths)?;
+    if !checkpoint_ref_exists(&repo, &verify)? {
+        return Err("校验检查点不存在或已损坏".to_string());
+    }
+    Ok(paths
+        .into_iter()
+        .map(|path| {
+            let repo_path = repo_path_of_workspace_path(&prefix, &path);
+            let mut file = checkpoint_entry_state(&repo, &verify, &repo_path);
+            if checkpoint_is_ignored(&repo, &repo_path) {
+                file.state = "ignored".to_string();
+                file.reason = Some("文件被 .gitignore 排除，不自动撤销".to_string());
+                file.action = None;
+            }
+            file.path = path;
+            file
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub async fn git_checkpoint_preview(
+    cwd: Option<String>,
+    verify_ref: String,
+    paths: Vec<String>,
+) -> Result<Vec<CheckpointPreviewFile>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        git_checkpoint_preview_impl(cwd, verify_ref, paths)
+    })
+    .await
+    .map_err(|e| format!("检查点预检任务异常：{e}"))?
+}
+
+#[derive(Serialize)]
+pub struct CheckpointRewindResult {
+    pub ok: bool,
+    pub output: String,
+    pub files: Vec<CheckpointPreviewFile>,
+}
+
+fn git_checkpoint_rewind_impl(
+    cwd: Option<String>,
+    target_ref: String,
+    verify_ref: Option<String>,
+    paths: Vec<String>,
+    dry_run: bool,
+) -> Result<CheckpointRewindResult, String> {
+    let workspace = project_root(cwd.as_deref())?;
+    let repo = locate_repo(&workspace)?;
+    let target = checkpoint_ref(&target_ref)?;
+    let verify = verify_ref.map(|name| checkpoint_ref(&name)).transpose()?;
+    let prefix = workspace_repo_prefix(&workspace)?;
+    let paths = repo_relative_paths(&paths)?;
+    if !checkpoint_ref_exists(&repo, &target)? {
+        return Err("目标检查点不存在或已损坏".to_string());
+    }
+    if let Some(verify) = &verify {
+        if !checkpoint_ref_exists(&repo, verify)? {
+            return Err("校验检查点不存在或已损坏".to_string());
+        }
+    }
+    let files: Vec<CheckpointPreviewFile> = paths
+        .iter()
+        .map(|path| {
+            let repo_path = repo_path_of_workspace_path(&prefix, path);
+            let mut file = checkpoint_entry_state(&repo, verify.as_deref().unwrap_or(&target), &repo_path);
+            if checkpoint_is_ignored(&repo, &repo_path) {
+                file.state = "ignored".to_string();
+                file.reason = Some("文件被 .gitignore 排除，不自动撤销".to_string());
+                file.action = None;
+            }
+            file.path = path.clone();
+            file
+        })
+        .collect();
+    let is_safe = |state: &str| matches!(state, "safe" | "new" | "deleted" | "ignored");
+    let unsafe_count = files.iter().filter(|item| !is_safe(&item.state)).count();
+    if dry_run || unsafe_count > 0 {
+        return Ok(CheckpointRewindResult {
+            ok: unsafe_count == 0,
+            output: if unsafe_count > 0 {
+                format!("{unsafe_count} 个文件不能安全撤销，未写入任何文件")
+            } else {
+                String::new()
+            },
+            files,
+        });
+    }
+    let mut failures: Vec<String> = Vec::new();
+    for path in &paths {
+        let repo_path = repo_path_of_workspace_path(&prefix, path);
+        if checkpoint_is_ignored(&repo, &repo_path) {
+            continue;
+        }
+        if !checkpoint_path_within_repo(&repo, &repo_path) {
+            failures.push(format!("{path}：文件路径经符号链接超出仓库范围"));
+            continue;
+        }
+        let in_target = match parse_verify_oid(run_git(
+            &args_of(&[
+                "rev-parse",
+                "--verify",
+                &format!("{target}:{repo_path}"),
+            ]),
+            &repo.root,
+            READ_TIMEOUT,
+        )) {
+            Ok(value) => value,
+            Err(error) => {
+                // 读不到快照时宁可不撤销，也不能把「未知」当成「快照里没有」删文件。
+                failures.push(format!("{path}：读取快照失败：{error}"));
+                continue;
+            }
+        };
+        if in_target.is_some() {
+            let restore = run_git(
+                &args_of(&["restore", "--source", &target, "--worktree", "--", &repo_path]),
+                &repo.root,
+                WRITE_TIMEOUT,
+            )?;
+            if restore.code != Some(0) {
+                failures.push(format!("{path}：{}", git_failure(&args_of(&["restore"]), &restore)));
+            }
+        } else {
+            let abs = repo.root.join(&repo_path);
+            if abs.is_file() || abs.is_symlink() {
+                if let Err(err) = std::fs::remove_file(&abs) {
+                    failures.push(format!("{path}：{err}"));
+                }
+            }
+        }
+    }
+    if failures.is_empty() {
+        log::info!("检查点恢复 {} 个文件到 {}", paths.len(), target);
+        Ok(CheckpointRewindResult {
+            ok: true,
+            output: String::new(),
+            files,
+        })
+    } else {
+        Ok(CheckpointRewindResult {
+            ok: false,
+            output: failures.join("\n"),
+            files,
+        })
+    }
+}
+
+#[tauri::command]
+pub async fn git_checkpoint_rewind(
+    cwd: Option<String>,
+    target_ref: String,
+    verify_ref: Option<String>,
+    paths: Vec<String>,
+    dry_run: bool,
+) -> Result<CheckpointRewindResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        git_checkpoint_rewind_impl(cwd, target_ref, verify_ref, paths, dry_run)
+    })
+    .await
+    .map_err(|e| format!("检查点恢复任务异常：{e}"))?
+}
+
 /// 推送目标解析：`branch.<name>.remote` → `remote.pushDefault` → 名为 origin 的
 /// remote → 仓库里唯一的 remote。都没有就让用户自己配，不要瞎猜。
 fn resolve_push_remote(root: &Path, branch: &str) -> Option<String> {
@@ -1884,7 +2687,11 @@ fn resolve_push_remote(root: &Path, branch: &str) -> Option<String> {
         return Some(remote);
     }
     let listed = run_git_text(&args_of(&["remote"]), root, READ_TIMEOUT).unwrap_or_default();
-    let remotes: Vec<&str> = listed.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    let remotes: Vec<&str> = listed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
     if remotes.iter().any(|remote| *remote == "origin") {
         return Some("origin".to_string());
     }
@@ -1907,8 +2714,12 @@ fn git_remote_url_impl(cwd: Option<String>) -> Result<String, String> {
         // 不是 git 仓库不是错误：会话同步允许纯目录项目
         Err(_) => return Ok(String::new()),
     };
-    let raw = run_git_text(&args_of(&["config", "--get", "remote.origin.url"]), &root, READ_TIMEOUT)
-        .unwrap_or_default();
+    let raw = run_git_text(
+        &args_of(&["config", "--get", "remote.origin.url"]),
+        &root,
+        READ_TIMEOUT,
+    )
+    .unwrap_or_default();
     Ok(normalize_remote_url(&raw))
 }
 
@@ -1974,7 +2785,10 @@ fn git_push_impl(cwd: Option<String>, force: bool) -> Result<GitCommandOutput, S
 
 /// force=true 走 `--force-with-lease`（远端被他人更新过时仍会拒绝）。
 #[tauri::command]
-pub async fn git_push(cwd: Option<String>, force: Option<bool>) -> Result<GitCommandOutput, String> {
+pub async fn git_push(
+    cwd: Option<String>,
+    force: Option<bool>,
+) -> Result<GitCommandOutput, String> {
     let force = force.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || git_push_impl(cwd, force))
         .await
@@ -1998,7 +2812,10 @@ fn omp_worktree_base() -> Result<PathBuf, String> {
 /// 纯函数形态：便于单测直接喂参数，不用改进程级环境变量（影响并行测试的其他线程）。
 /// 空串也算缺失：CMD 的 `set X=` 会留下空值。**先逐个 filter 再 or**——若先 `.or()`
 /// 再 filter，`Some("")` 会短路掉 HOME，回退永远轮不到（回调测试踩过这个顺序坑）。
-fn worktree_base_in(userprofile: Option<std::ffi::OsString>, home: Option<std::ffi::OsString>) -> Result<PathBuf, String> {
+fn worktree_base_in(
+    userprofile: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Result<PathBuf, String> {
     let home = userprofile
         .filter(|v| !v.is_empty())
         .or_else(|| home.filter(|v| !v.is_empty()))
@@ -2063,7 +2880,9 @@ fn parse_worktree_list(raw: &str) -> Vec<RawWorktree> {
             });
             continue;
         }
-        let Some(item) = current.as_mut() else { continue };
+        let Some(item) = current.as_mut() else {
+            continue;
+        };
         if let Some(rest) = line.strip_prefix("HEAD ") {
             item.head = Some(rest.trim().to_string());
         } else if let Some(rest) = line.strip_prefix("branch ") {
@@ -2113,7 +2932,9 @@ fn git_worktree_list_impl(cwd: Option<String>) -> Result<Vec<GitWorktreeEntry>, 
         &repo.root,
         READ_TIMEOUT,
     )?;
-    let base = omp_worktree_base().ok().and_then(|path| path.canonicalize().ok());
+    let base = omp_worktree_base()
+        .ok()
+        .and_then(|path| path.canonicalize().ok());
     Ok(parse_worktree_list(&raw)
         .into_iter()
         .enumerate()
@@ -2173,16 +2994,26 @@ fn git_worktree_create_impl(
     // rev-parse HEAD 在空仓库里 exit 128。错误原因可能有多种（git 未安装、超时、
     // .git 损坏、索引锁……），不能全吞成「没有提交」——那会把用户引去 commit 而不是
     // 排查仓库。保留原始报错并追加空仓库提示，高频场景可读，其余场景不失真。
-    let base_commit = run_git_text(&args_of(&["rev-parse", "--verify", "HEAD"]), &repo.root, READ_TIMEOUT)
-        .map_err(|e| format!("无法读取 HEAD（若仓库还没有任何提交则无法分叉）：{e}"))?
-        .trim()
-        .to_string();
+    let base_commit = run_git_text(
+        &args_of(&["rev-parse", "--verify", "HEAD"]),
+        &repo.root,
+        READ_TIMEOUT,
+    )
+    .map_err(|e| format!("无法读取 HEAD（若仓库还没有任何提交则无法分叉）：{e}"))?
+    .trim()
+    .to_string();
 
     // 路径 = ~/.omp/wt/<branch slug>-<主仓库路径 hash>，与 omp 命名规则一致；
     // 主仓库路径 hash 用同样截断的简单指纹即可——只求唯一性，不求与 omp 逐位相同
     let slug: String = branch
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
     let hash_input = repo.root.to_string_lossy();
     let hash: u64 = hash_input.bytes().fold(0xcbf29ce484222325u64, |acc, b| {
@@ -2225,9 +3056,11 @@ pub async fn git_worktree_create(
     new_branch: Option<String>,
     checkout_branch: Option<String>,
 ) -> Result<SessionWorktreeCreated, String> {
-    tauri::async_runtime::spawn_blocking(move || git_worktree_create_impl(cwd, new_branch, checkout_branch))
-        .await
-        .map_err(|e| format!("git worktree 创建任务异常：{e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        git_worktree_create_impl(cwd, new_branch, checkout_branch)
+    })
+    .await
+    .map_err(|e| format!("git worktree 创建任务异常：{e}"))?
 }
 
 /// 删除会话级 worktree：目录先原子改名到同卷的 `.trash-*`，再 `git worktree prune`
@@ -2381,7 +3214,10 @@ fn worktree_trash_path(base: &Path) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos())
         .unwrap_or(0);
-    base.join(format!("{WORKTREE_TRASH_PREFIX}{nanos}-{}", std::process::id()))
+    base.join(format!(
+        "{WORKTREE_TRASH_PREFIX}{nanos}-{}",
+        std::process::id()
+    ))
 }
 
 /// 目录内容在后台慢慢删；失败只记日志，残留由下一次删除前扫掉。
@@ -2410,18 +3246,381 @@ fn sweep_worktree_trash(base: &Path) {
 
 /// 删除指定 worktree（路径必须在 ~/.omp/wt 内）；分支是否删除由 git 的分支状态决定由前端另行处理。
 #[tauri::command]
-pub async fn git_worktree_remove(cwd: Option<String>, path: String) -> Result<GitCommandOutput, String> {
+pub async fn git_worktree_remove(
+    cwd: Option<String>,
+    path: String,
+) -> Result<GitCommandOutput, String> {
     tauri::async_runtime::spawn_blocking(move || git_worktree_remove_impl(cwd, path))
         .await
         .map_err(|e| format!("git worktree 删除任务异常：{e}"))?
 }
-
 
 // ---------------------------------------------------------------- 单测
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verify_oid_treats_git_failures_as_unknown() {
+        let out = |code: Option<i32>, stdout: &str, truncated: bool| GitOutput {
+            code,
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+            truncated,
+        };
+        assert_eq!(
+            parse_verify_oid(Ok(out(Some(0), "abc123\n", false))),
+            Ok(Some("abc123".to_string()))
+        );
+        assert_eq!(parse_verify_oid(Ok(out(Some(1), "", false))), Ok(None));
+        assert!(
+            parse_verify_oid(Ok(out(Some(0), "abc123", true))).is_err(),
+            "截断输出不可信"
+        );
+        assert!(
+            parse_verify_oid(Err("timeout".to_string())).is_err(),
+            "进程失败必须中止撤销"
+        );
+    }
+
+    #[test]
+    fn git_meta_paths_are_never_rewind_targets() {
+        assert!(is_git_meta_path(".git"));
+        assert!(is_git_meta_path(".git/HEAD"));
+        assert!(is_git_meta_path(".git\\index"));
+        assert!(!is_git_meta_path(".gitignore"));
+        assert!(!is_git_meta_path("src/.git/HEAD"));
+    }
+
+    #[test]
+    fn checkpoint_refs_stay_inside_our_namespace() {
+        assert_eq!(
+            checkpoint_ref("session-1/baseline").unwrap(),
+            "refs/omp/checkpoints/session-1/baseline"
+        );
+        assert_eq!(
+            checkpoint_ref("refs/omp/checkpoints/session-1/baseline").unwrap(),
+            "refs/omp/checkpoints/session-1/baseline"
+        );
+        assert!(checkpoint_ref("").is_err());
+        assert!(checkpoint_ref("../escape").is_err());
+        assert!(checkpoint_ref("a b").is_err());
+        assert!(checkpoint_ref("session/../../x").is_err());
+        assert!(checkpoint_ref("session/").is_err());
+    }
+
+    #[test]
+    fn repo_paths_reject_non_normal_components() {
+        assert!(repo_relative_paths(&["./a.txt".to_string()]).is_err());
+        assert!(repo_relative_paths(&["a/./b.txt".to_string()]).is_err());
+        #[cfg(windows)]
+        {
+            assert!(repo_relative_paths(&["/outside.txt".to_string()]).is_err());
+            assert!(repo_relative_paths(&["C:outside.txt".to_string()]).is_err());
+        }
+    }
+
+    #[test]
+    fn workspace_paths_are_prefixed_for_subdirectory_workspaces() {
+        assert_eq!(repo_path_of_workspace_path("", "src/a.ts"), "src/a.ts");
+        assert_eq!(
+            repo_path_of_workspace_path("app", "src\\a.ts"),
+            "app/src/a.ts"
+        );
+    }
+
+    fn ckpt_git(dir: &Path, args: &[&str]) {
+        let mut command = std::process::Command::new("git");
+        // 提交钩子可能注入 GIT_DIR/GIT_INDEX_FILE；测试仓库必须完全隔离，
+        // 否则 git init/add 会操作真实仓库并递归触发 pre-commit。
+        for name in GIT_LOCAL_ENV_VARS {
+            command.env_remove(name);
+        }
+        let output = command
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("spawn git");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn checkpoint_round_trip_restores_and_deletes_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "omp-ckpt-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = Some(dir.to_string_lossy().to_string());
+        ckpt_git(&dir, &["init", "-q"]);
+        ckpt_git(&dir, &["config", "user.email", "ckpt@test.local"]);
+        ckpt_git(&dir, &["config", "user.name", "ckpt"]);
+        std::fs::write(dir.join("a.txt"), "A\n").unwrap();
+        ckpt_git(&dir, &["add", "a.txt"]);
+        ckpt_git(&dir, &["commit", "-qm", "init"]);
+
+        // 基线：A；会话修改后：a.txt = B，并新增 b.txt
+        git_checkpoint_snapshot_impl(cwd.clone(), "test/baseline".to_string()).unwrap();
+        std::fs::write(dir.join("a.txt"), "B\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "new\n").unwrap();
+        git_checkpoint_snapshot_impl(cwd.clone(), "test/after".to_string()).unwrap();
+
+        let preview = git_checkpoint_preview_impl(
+            cwd.clone(),
+            "test/after".to_string(),
+            vec!["a.txt".to_string(), "b.txt".to_string()],
+        )
+        .unwrap();
+        assert_eq!(preview[0].state, "safe");
+        assert_eq!(preview[1].state, "safe");
+
+        let result = git_checkpoint_rewind_impl(
+            cwd.clone(),
+            "test/baseline".to_string(),
+            Some("test/after".to_string()),
+            vec!["a.txt".to_string(), "b.txt".to_string()],
+            false,
+        )
+        .unwrap();
+        assert!(result.ok, "rewind failed: {}", result.output);
+        // Windows 上 autocrlf 可能把恢复内容写成 CRLF，只比较去掉行尾后的正文
+        let restored = std::fs::read_to_string(dir.join("a.txt")).unwrap();
+        assert_eq!(restored.trim_end(), "A");
+        assert!(!dir.join("b.txt").exists(), "新增文件应在撤销后删除");
+
+        // 回滚后再对照 after：已被改动，不能再次安全撤销
+        let preview = git_checkpoint_preview_impl(
+            cwd.clone(),
+            "test/after".to_string(),
+            vec!["a.txt".to_string()],
+        )
+        .unwrap();
+        assert_eq!(preview[0].state, "modified");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkpoint_supports_repositories_without_commits() {
+        let dir = std::env::temp_dir().join(format!(
+            "omp-ckpt-unborn-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = Some(dir.to_string_lossy().to_string());
+        ckpt_git(&dir, &["init", "-q"]);
+        std::fs::write(dir.join("a.txt"), "A\n").unwrap();
+        git_checkpoint_snapshot_impl(cwd.clone(), "unborn/baseline".to_string()).unwrap();
+        std::fs::write(dir.join("a.txt"), "B\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "new\n").unwrap();
+        git_checkpoint_snapshot_impl(cwd.clone(), "unborn/after".to_string()).unwrap();
+
+        let preview = git_checkpoint_preview_impl(
+            cwd.clone(),
+            "unborn/after".to_string(),
+            vec!["a.txt".to_string(), "b.txt".to_string()],
+        )
+        .unwrap();
+        assert!(preview.iter().all(|item| item.state == "safe"));
+        let result = git_checkpoint_rewind_impl(
+            cwd,
+            "unborn/baseline".to_string(),
+            Some("unborn/after".to_string()),
+            vec!["a.txt".to_string(), "b.txt".to_string()],
+            false,
+        )
+        .unwrap();
+        assert!(result.ok, "{}", result.output);
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap().trim_end(), "A");
+        assert!(!dir.join("b.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checkpoint_rejects_case_variant_git_metadata() {
+        let dir = std::env::temp_dir().join(format!(
+            "omp-ckpt-gitdir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        ckpt_git(&dir, &["init", "-q"]);
+        let repo = locate_repo(&dir).unwrap();
+        assert!(!checkpoint_path_within_repo(&repo, ".GIT/HEAD"));
+        assert!(!checkpoint_path_within_repo(&repo, ".Git/config"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_compares_symlink_target_without_following_it() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!(
+            "omp-ckpt-link-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = Some(dir.to_string_lossy().to_string());
+        ckpt_git(&dir, &["init", "-q"]);
+        ckpt_git(&dir, &["config", "user.email", "ckpt@test.local"]);
+        ckpt_git(&dir, &["config", "user.name", "ckpt"]);
+        symlink("target.txt", dir.join("link")).unwrap();
+        ckpt_git(&dir, &["add", "link"]);
+        ckpt_git(&dir, &["commit", "-qm", "init"]);
+        git_checkpoint_snapshot_with_kind(cwd.clone(), "link/baseline".into(), "baseline").unwrap();
+        std::fs::remove_file(dir.join("link")).unwrap();
+        symlink("other.txt", dir.join("link")).unwrap();
+        git_checkpoint_snapshot_with_kind(cwd.clone(), "link/after".into(), "change").unwrap();
+        let preview = git_checkpoint_preview_impl(cwd.clone(), "link/after".into(), vec!["link".into()]).unwrap();
+        assert_eq!(preview[0].state, "safe");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_rejects_parent_symlink_escape() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!(
+            "omp-ckpt-escape-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let outside = std::env::temp_dir().join(format!(
+            "omp-ckpt-outside-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let cwd = Some(dir.to_string_lossy().to_string());
+        ckpt_git(&dir, &["init", "-q"]);
+        ckpt_git(&dir, &["config", "user.email", "ckpt@test.local"]);
+        ckpt_git(&dir, &["config", "user.name", "ckpt"]);
+        std::fs::write(dir.join("a.txt"), "A\n").unwrap();
+        ckpt_git(&dir, &["add", "."]);
+        ckpt_git(&dir, &["commit", "-qm", "init"]);
+        git_checkpoint_snapshot_with_kind(cwd.clone(), "escape/baseline".into(), "baseline").unwrap();
+        symlink(&outside, dir.join("escape")).unwrap();
+        std::fs::write(outside.join("secret.txt"), "keep\n").unwrap();
+        git_checkpoint_snapshot_with_kind(cwd.clone(), "escape/after".into(), "change").unwrap();
+        let preview = git_checkpoint_preview_impl(cwd.clone(), "escape/after".into(), vec!["escape/secret.txt".into()]).unwrap();
+        assert_eq!(preview[0].state, "type-mismatch");
+        let result = git_checkpoint_rewind_impl(cwd, "escape/baseline".into(), Some("escape/after".into()), vec!["escape/secret.txt".into()], false).unwrap();
+        assert!(!result.ok);
+        assert_eq!(std::fs::read_to_string(outside.join("secret.txt")).unwrap().trim_end(), "keep");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn checkpoint_chain_round_trip_and_safety_classes() {
+        let dir = std::env::temp_dir().join(format!(
+            "omp-ckpt-chain-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = Some(dir.to_string_lossy().to_string());
+        ckpt_git(&dir, &["init", "-q"]);
+        ckpt_git(&dir, &["config", "user.email", "ckpt@test.local"]);
+        ckpt_git(&dir, &["config", "user.name", "ckpt"]);
+        std::fs::write(dir.join("a.txt"), "A\n").unwrap();
+        std::fs::write(dir.join(".gitignore"), "ignored.txt\n").unwrap();
+        ckpt_git(&dir, &["add", "."]);
+        ckpt_git(&dir, &["commit", "-qm", "init"]);
+        git_checkpoint_snapshot_with_kind(cwd.clone(), "chain/baseline".into(), "baseline").unwrap();
+        std::fs::write(dir.join("a.txt"), "B\n").unwrap();
+        git_checkpoint_snapshot_with_kind(cwd.clone(), "chain/one".into(), "change").unwrap();
+        std::fs::write(dir.join("a.txt"), "C\n").unwrap();
+        std::fs::write(dir.join("new.txt"), "N\n").unwrap();
+        std::fs::write(dir.join("ignored.txt"), "I\n").unwrap();
+        git_checkpoint_snapshot_with_kind(cwd.clone(), "chain/two".into(), "change").unwrap();
+
+        let restored = load_checkpoint_manifest(&locate_repo(&dir).unwrap(), "chain").unwrap();
+        assert_eq!(restored.entries.len(), 3);
+        // 基线不带整仓库文件清单：chain 每次全量回传会让大仓库膨胀
+        assert_eq!(restored.entries[0].kind, "baseline");
+        assert!(restored.entries[0].files.is_empty());
+        // 变更条目仍要列出相对上一快照的变更文件
+        assert!(restored.entries[1].files.iter().any(|path| path == "a.txt"));
+        assert!(restored.entries[2].files.iter().any(|path| path == "new.txt"));
+
+        let preview = git_checkpoint_preview_impl(cwd.clone(), "chain/two".into(), vec!["a.txt".into(), "new.txt".into(), "ignored.txt".into()]).unwrap();
+        assert_eq!(preview.iter().map(|item| item.state.as_str()).collect::<Vec<_>>(), ["safe", "safe", "ignored"]);
+
+        let first = git_checkpoint_rewind_impl(cwd.clone(), "chain/one".into(), Some("chain/two".into()), vec!["a.txt".into()], false).unwrap();
+        assert!(first.ok, "{}", first.output);
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap().trim_end(), "B");
+        git_checkpoint_snapshot_with_kind(cwd.clone(), "chain/rewound".into(), "rewound").unwrap();
+        let second = git_checkpoint_rewind_impl(cwd.clone(), "chain/baseline".into(), Some("chain/rewound".into()), vec!["a.txt".into()], false).unwrap();
+        assert!(second.ok, "{}", second.output);
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap().trim_end(), "A");
+
+        std::fs::write(dir.join("a.txt"), "EXTERNAL\n").unwrap();
+        let blocked = git_checkpoint_rewind_impl(cwd.clone(), "chain/baseline".into(), Some("chain/rewound".into()), vec!["a.txt".into()], false).unwrap();
+        assert!(!blocked.ok);
+        assert_eq!(blocked.files[0].state, "modified");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap().trim_end(), "EXTERNAL");
+
+        std::fs::remove_file(dir.join("a.txt")).unwrap();
+        std::fs::create_dir(dir.join("a.txt")).unwrap();
+        let mismatch = git_checkpoint_preview_impl(cwd.clone(), "chain/two".into(), vec!["a.txt".into()]).unwrap();
+        assert_eq!(mismatch[0].state, "type-mismatch");
+
+        assert!(git_checkpoint_preview_impl(cwd.clone(), "chain/missing".into(), vec!["new.txt".into()]).is_err());
+        assert!(git_checkpoint_rewind_impl(cwd.clone(), "chain/missing".into(), None, vec!["new.txt".into()], false).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_checkpoint_snapshots_do_not_lose_manifest_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "omp-ckpt-concurrent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = Some(dir.to_string_lossy().to_string());
+        ckpt_git(&dir, &["init", "-q"]);
+        ckpt_git(&dir, &["config", "user.email", "ckpt@test.local"]);
+        ckpt_git(&dir, &["config", "user.name", "ckpt"]);
+        std::fs::write(dir.join("a.txt"), "A\n").unwrap();
+        ckpt_git(&dir, &["add", "."]);
+        ckpt_git(&dir, &["commit", "-qm", "init"]);
+        git_checkpoint_snapshot_with_kind(cwd.clone(), "concurrent/baseline".into(), "baseline").unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let workers: Vec<_> = (0..8).map(|index| {
+            let cwd = cwd.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                git_checkpoint_snapshot_with_kind(cwd, format!("concurrent/node-{index}"), "change").unwrap();
+            })
+        }).collect();
+        for worker in workers { worker.join().unwrap(); }
+        let manifest = load_checkpoint_manifest(&locate_repo(&dir).unwrap(), "concurrent").unwrap();
+        assert_eq!(manifest.entries.len(), 9, "并发快照不能丢检查点节点");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// 实测样本（`git status --porcelain=v2 --branch -z`）：
     /// 记录 2 表头是**新**路径，原路径是紧随其后的 NUL 字段
@@ -2457,7 +3656,9 @@ mod tests {
     fn worktree_branch_name_matches_omp_format() {
         // 与 omp defaultSessionWorktreeBranch 同口径：wt/<yyyymmdd-hhmmss>
         use chrono::TimeZone;
-        let now = chrono::Local.with_ymd_and_hms(2026, 10, 9, 15, 4, 7).unwrap();
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 10, 9, 15, 4, 7)
+            .unwrap();
         assert_eq!(session_worktree_branch_name(now), "wt/20261009-150407");
     }
 
@@ -2471,18 +3672,32 @@ mod tests {
         // 空串同样算缺失（CMD 里 `set X=` 会留下空值）
         assert!(worktree_base_in(Some("".into()), None).is_err());
         // 空串的 USERPROFILE 必须回退到 HOME（此前 .or() 先于 filter 短路，回退轮不到）
-        let fallback = worktree_base_in(Some("".into()), Some("/home/tester".into())).expect("空串应回退 HOME");
-        assert_eq!(fallback, PathBuf::from("/home/tester").join(".omp").join("wt"));
+        let fallback = worktree_base_in(Some("".into()), Some("/home/tester".into()))
+            .expect("空串应回退 HOME");
+        assert_eq!(
+            fallback,
+            PathBuf::from("/home/tester").join(".omp").join("wt")
+        );
     }
 
     #[test]
     fn worktree_base_prefers_userprofile_then_home() {
-        let from_profile = worktree_base_in(Some("C:\\Users\\tester".into()), Some("/home/tester".into()))
-            .expect("有 USERPROFILE 时应成功");
-        assert_eq!(from_profile, PathBuf::from("C:\\Users\\tester").join(".omp").join("wt"));
+        let from_profile = worktree_base_in(
+            Some("C:\\Users\\tester".into()),
+            Some("/home/tester".into()),
+        )
+        .expect("有 USERPROFILE 时应成功");
+        assert_eq!(
+            from_profile,
+            PathBuf::from("C:\\Users\\tester").join(".omp").join("wt")
+        );
         // 非 Windows（或 USERPROFILE 缺失）回退 HOME
-        let from_home = worktree_base_in(None, Some("/home/tester".into())).expect("回退 HOME 应成功");
-        assert_eq!(from_home, PathBuf::from("/home/tester").join(".omp").join("wt"));
+        let from_home =
+            worktree_base_in(None, Some("/home/tester".into())).expect("回退 HOME 应成功");
+        assert_eq!(
+            from_home,
+            PathBuf::from("/home/tester").join(".omp").join("wt")
+        );
     }
 
     #[test]
@@ -2514,7 +3729,11 @@ mod tests {
         assert_eq!(entries[1].locked.as_deref(), Some("reason here"));
         assert!(entries[2].detached);
         assert_eq!(entries[2].branch, None);
-        assert!(entries[2].prunable.as_deref().unwrap().contains("non-existent"));
+        assert!(entries[2]
+            .prunable
+            .as_deref()
+            .unwrap()
+            .contains("non-existent"));
     }
 
     #[test]
@@ -2522,9 +3741,13 @@ mod tests {
         // 显式传入的分支名原样负责：空白 / '-' 开头 / 二选一冲突都在碰仓库之前报错。
         // 此前空白名被静默换成 wt/<时间戳>：想新建却得到一个没听过的分支名。
         let err = |new_branch: Option<&str>, checkout_branch: Option<&str>| {
-            git_worktree_create_impl(None, new_branch.map(str::to_string), checkout_branch.map(str::to_string))
-                .err()
-                .unwrap_or_default()
+            git_worktree_create_impl(
+                None,
+                new_branch.map(str::to_string),
+                checkout_branch.map(str::to_string),
+            )
+            .err()
+            .unwrap_or_default()
         };
         assert!(err(Some("  "), None).contains("不能为空"));
         assert!(err(None, Some("  ")).contains("不能为空"));
@@ -2559,21 +3782,45 @@ mod tests {
         let raw = "1 MM N... 100644 100644 100644 a b both.txt";
         let parsed = parse_status(raw);
         let sections = section_kind(&parsed.entries[0]);
-        assert_eq!(sections, vec![("staged", "modified"), ("unstaged", "modified")]);
+        assert_eq!(
+            sections,
+            vec![("staged", "modified"), ("unstaged", "modified")]
+        );
     }
 
     #[test]
     fn classifies_added_deleted_and_conflicted() {
-        assert_eq!(section_kind(&entry_with("1 A. N... 100644 100644 100644 a b path.txt")), vec![("staged", "added")]);
-        assert_eq!(section_kind(&entry_with("1 .D N... 100644 100644 100644 a b path.txt")), vec![("unstaged", "deleted")]);
-        assert_eq!(section_kind(&entry_with("1 .A N... 100644 100644 100644 a b path.txt")), vec![("unstaged", "added")]);
-        assert_eq!(section_kind(&entry_with("u UU N... 100644 100644 100644 100644 a b c path.txt")), vec![("conflicted", "modified")]);
-        assert_eq!(section_kind(&entry_with("? path.txt")), vec![("untracked", "added")]);
+        assert_eq!(
+            section_kind(&entry_with("1 A. N... 100644 100644 100644 a b path.txt")),
+            vec![("staged", "added")]
+        );
+        assert_eq!(
+            section_kind(&entry_with("1 .D N... 100644 100644 100644 a b path.txt")),
+            vec![("unstaged", "deleted")]
+        );
+        assert_eq!(
+            section_kind(&entry_with("1 .A N... 100644 100644 100644 a b path.txt")),
+            vec![("unstaged", "added")]
+        );
+        assert_eq!(
+            section_kind(&entry_with(
+                "u UU N... 100644 100644 100644 100644 a b c path.txt"
+            )),
+            vec![("conflicted", "modified")]
+        );
+        assert_eq!(
+            section_kind(&entry_with("? path.txt")),
+            vec![("untracked", "added")]
+        );
     }
 
     /// 走真实解析器取第一条记录：测试辅助不再复刻一遍字段计数逻辑
     fn entry_with(record: &str) -> RawEntry {
-        parse_status(record).entries.into_iter().next().expect("应解析出记录")
+        parse_status(record)
+            .entries
+            .into_iter()
+            .next()
+            .expect("应解析出记录")
     }
 
     #[test]
@@ -2587,7 +3834,14 @@ mod tests {
     /// 原路径与新路径各占一个字段，且**原路径在前**（与 status 的 2 记录相反）
     #[test]
     fn parses_numstat_with_renames() {
-        let raw = ["0\t0\t", "delete me.txt", "renamed 中文.txt", "1\t0\tstaged.txt", ""].join("\0");
+        let raw = [
+            "0\t0\t",
+            "delete me.txt",
+            "renamed 中文.txt",
+            "1\t0\tstaged.txt",
+            "",
+        ]
+        .join("\0");
         let stats = parse_numstat(&raw);
         assert_eq!(stats.get("renamed 中文.txt"), Some(&(0, 0)));
         assert_eq!(stats.get("staged.txt"), Some(&(1, 0)));
@@ -2613,12 +3867,24 @@ mod tests {
         let renamed = changes.iter().find(|item| item.kind == "renamed").unwrap();
         assert_eq!(renamed.section, "staged");
         assert_eq!(renamed.original_path.as_deref(), Some("delete me.txt"));
-        let added = changes.iter().find(|item| item.path == "staged.txt").unwrap();
+        let added = changes
+            .iter()
+            .find(|item| item.path == "staged.txt")
+            .unwrap();
         assert_eq!((added.section.as_str(), added.added), ("staged", 1));
         let modified = changes.iter().find(|item| item.path == "a.txt").unwrap();
-        assert_eq!((modified.section.as_str(), modified.removed), ("unstaged", 1));
-        let untracked = changes.iter().find(|item| item.path == "untracked.txt").unwrap();
-        assert_eq!((untracked.section.as_str(), untracked.added), ("untracked", 0));
+        assert_eq!(
+            (modified.section.as_str(), modified.removed),
+            ("unstaged", 1)
+        );
+        let untracked = changes
+            .iter()
+            .find(|item| item.path == "untracked.txt")
+            .unwrap();
+        assert_eq!(
+            (untracked.section.as_str(), untracked.added),
+            ("untracked", 0)
+        );
     }
 
     #[test]
@@ -2639,7 +3905,10 @@ mod tests {
         // 正文多行不能把记录拆散
         assert_eq!(entry.body, "第一行正文\n第二行");
         // 泳道图靠父提交判断分叉与合并
-        assert_eq!(entry.parents, vec!["def456".to_string(), "abc123".to_string()]);
+        assert_eq!(
+            entry.parents,
+            vec!["def456".to_string(), "abc123".to_string()]
+        );
     }
 
     #[test]
@@ -2722,7 +3991,9 @@ mod tests {
         assert_eq!(branches.len(), 2);
         assert!(branches.iter().all(|branch| branch.kind == "remote"));
         // 远程分支没有可比较的上游，ahead/behind 恒 0
-        assert!(branches.iter().all(|branch| branch.ahead == 0 && branch.behind == 0));
+        assert!(branches
+            .iter()
+            .all(|branch| branch.ahead == 0 && branch.behind == 0));
         assert!(branches.iter().all(|branch| !branch.is_current));
         assert_eq!(branches[0].name, "origin/main");
     }
@@ -2791,7 +4062,10 @@ mod tests {
             let key = worktree_path_key(&real.canonicalize().unwrap().to_string_lossy());
             assert!(worktree_entry_matches(&link.to_string_lossy(), &key));
             // 目录已删且字面不同：不匹配
-            assert!(!worktree_entry_matches(&base.join("gone").to_string_lossy(), &key));
+            assert!(!worktree_entry_matches(
+                &base.join("gone").to_string_lossy(),
+                &key
+            ));
             std::fs::remove_dir(&link).unwrap();
         }
         std::fs::remove_dir_all(&base).ok();
@@ -2800,7 +4074,8 @@ mod tests {
     #[test]
     fn validates_worktree_target_inside_base() {
         let base = std::env::temp_dir().join(format!("ompdesktop-wt-base-{}", std::process::id()));
-        let outside = std::env::temp_dir().join(format!("ompdesktop-wt-out-{}", std::process::id()));
+        let outside =
+            std::env::temp_dir().join(format!("ompdesktop-wt-out-{}", std::process::id()));
         std::fs::create_dir_all(base.join("live")).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         let base_canonical = base.canonicalize().unwrap();
@@ -2815,7 +4090,9 @@ mod tests {
 
         // 基目录外与穿越路径一律拒绝
         assert!(canonical_worktree_target(&base_canonical, &outside).is_err());
-        assert!(canonical_worktree_target(&base_canonical, &base.join("..").join("escape")).is_err());
+        assert!(
+            canonical_worktree_target(&base_canonical, &base.join("..").join("escape")).is_err()
+        );
         // 基目录本身不是 worktree：改名删除会把整棵树搬走（旧实现靠 git 拒绝，现在要自己挡）
         assert!(canonical_worktree_target(&base_canonical, &base).is_err());
 
@@ -2913,10 +4190,16 @@ mod tests {
         std::fs::write(dir.join("empty.txt"), "").unwrap();
         std::fs::write(dir.join("bin.dat"), [0u8, 1, 2]).unwrap();
 
-        let paths = ["two.txt", "no-newline.txt", "empty.txt", "bin.dat", "missing.txt"]
-            .iter()
-            .map(|value| value.to_string())
-            .collect::<Vec<_>>();
+        let paths = [
+            "two.txt",
+            "no-newline.txt",
+            "empty.txt",
+            "bin.dat",
+            "missing.txt",
+        ]
+        .iter()
+        .map(|value| value.to_string())
+        .collect::<Vec<_>>();
         let counts = count_untracked_lines(&dir, &paths);
 
         assert_eq!(counts.get("two.txt"), Some(&2));
@@ -2942,7 +4225,8 @@ mod tests {
     #[test]
     fn symlink_escaping_repo_is_not_read() {
         let dir = std::env::temp_dir().join(format!("omp-symlink-{}", std::process::id()));
-        let outside_dir = std::env::temp_dir().join(format!("omp-symlink-out-{}", std::process::id()));
+        let outside_dir =
+            std::env::temp_dir().join(format!("omp-symlink-out-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::create_dir_all(&outside_dir).unwrap();
 
@@ -2957,7 +4241,9 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(outside_dir.join("secret.txt"), dir.join("link.txt")).unwrap();
         #[cfg(windows)]
-        if std::os::windows::fs::symlink_file(outside_dir.join("secret.txt"), dir.join("link.txt")).is_err() {
+        if std::os::windows::fs::symlink_file(outside_dir.join("secret.txt"), dir.join("link.txt"))
+            .is_err()
+        {
             eprintln!("跳过符号链接用例：本机没有创建链接的权限");
             std::fs::remove_dir_all(&dir).ok();
             std::fs::remove_dir_all(&outside_dir).ok();
@@ -2972,7 +4258,10 @@ mod tests {
         );
         // count_untracked_lines 走同一道闸：这类文件直接被跳过
         let counts = count_untracked_lines(&dir, &["link.txt".to_string()]);
-        assert!(counts.is_empty(), "越界链接不该出现在行数统计里：{counts:?}");
+        assert!(
+            counts.is_empty(),
+            "越界链接不该出现在行数统计里：{counts:?}"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
         std::fs::remove_dir_all(&outside_dir).ok();

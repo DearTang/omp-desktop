@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
 use crate::lock_util::lock;
+use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct SessionMeta {
@@ -175,11 +175,7 @@ fn read_text_at(file: &mut File, start: u64, len: u64) -> Option<String> {
 ///
 /// - `change`：位置最后一条 `model_change` 的模型（事件，权威）
 /// - `message`：位置最后一条 assistant 消息的 `provider/model`（兜底）
-fn collect_model_evidence(
-    line: &str,
-    change: &mut Option<String>,
-    message: &mut Option<String>,
-) {
+fn collect_model_evidence(line: &str, change: &mut Option<String>, message: &mut Option<String>) {
     if line.contains("model_change") {
         if let Ok(event) = serde_json::from_str::<ModelChangeEvent>(line) {
             if event.kind == "model_change" && !event.model.is_empty() {
@@ -203,7 +199,9 @@ fn assistant_message_model(line: &str) -> Option<String> {
     }
     let value: serde_json::Value = serde_json::from_str(line).ok()?;
     let message = value.get("message")?;
-    let provider = message.get("provider").and_then(serde_json::Value::as_str)?;
+    let provider = message
+        .get("provider")
+        .and_then(serde_json::Value::as_str)?;
     let model = message.get("model").and_then(serde_json::Value::as_str)?;
     if provider.is_empty() || model.is_empty() {
         return None;
@@ -349,9 +347,13 @@ fn read_last_model_change(path: &PathBuf, size: u64) -> String {
 /// 普通会话相反。谁先出现就用谁。
 fn fallback_title_from_head(text: &str) -> String {
     for line in text.lines() {
-        let Ok(entry) = serde_json::from_str::<FirstUserLine>(line) else { continue };
+        let Ok(entry) = serde_json::from_str::<FirstUserLine>(line) else {
+            continue;
+        };
         if entry.kind == "message" {
-            let Some(message) = entry.message else { continue };
+            let Some(message) = entry.message else {
+                continue;
+            };
             if message.role != "user" {
                 continue;
             }
@@ -433,11 +435,15 @@ struct FirstUserMessage {
 
 /// 从 content 里抽出纯文本（图片等非 text 部件不参与）。
 pub(crate) fn message_text(content: &Option<serde_json::Value>) -> String {
-    let Some(value) = content else { return String::new() };
+    let Some(value) = content else {
+        return String::new();
+    };
     if let Some(text) = value.as_str() {
         return text.to_string();
     }
-    let Some(parts) = value.as_array() else { return String::new() };
+    let Some(parts) = value.as_array() else {
+        return String::new();
+    };
     parts
         .iter()
         .filter_map(|part| part.get("text").and_then(|text| text.as_str()))
@@ -520,7 +526,9 @@ pub(crate) fn strip_file_tags(text: &str) -> Option<&str> {
     let mut rest = text.trim_start();
     let mut stripped = false;
     while let Some(body) = rest.strip_prefix("<file") {
-        let Some(end) = body.find("</file>") else { break };
+        let Some(end) = body.find("</file>") else {
+            break;
+        };
         rest = body[end + "</file>".len()..].trim_start();
         stripped = true;
     }
@@ -570,16 +578,15 @@ fn read_session_meta(path: &PathBuf, modified: f64, size: u64) -> Option<Session
         // 从头读：第一次 take 已把光标推到 64KiB 处，不 seek 的话这次读的是
         // [64KiB, 320KiB)，超长 skill-prompt 行的开头正好被跳过
         file.seek(std::io::SeekFrom::Start(0)).ok()?;
-        (&file).take(FALLBACK_HEAD_BYTES).read_to_end(&mut wide).ok()?;
+        (&file)
+            .take(FALLBACK_HEAD_BYTES)
+            .read_to_end(&mut wide)
+            .ok()?;
         title = fallback_title_from_head(&String::from_utf8_lossy(&wide));
     }
     let file_name = path.file_name()?.to_string_lossy().to_string();
     let timestamp = if header.timestamp.is_empty() {
-        file_name
-            .split('_')
-            .next()
-            .unwrap_or_default()
-            .to_string()
+        file_name.split('_').next().unwrap_or_default().to_string()
     } else {
         header.timestamp
     };
@@ -646,7 +653,12 @@ fn cache_path() -> Option<PathBuf> {
     } else {
         std::env::var("HOME").ok().map(PathBuf::from)
     }?;
-    Some(home.join(".omp").join("agent").join(".ompdesktop").join("sessions-index.json"))
+    Some(
+        home.join(".omp")
+            .join("agent")
+            .join(".ompdesktop")
+            .join("sessions-index.json"),
+    )
 }
 
 fn read_cache() -> Option<SessionCache> {
@@ -691,7 +703,10 @@ fn write_cache(sessions: &[SessionMeta]) {
 
 /// 增量合并：mtime 与 size 都未变的文件直接复用缓存条目，其余重新解析。
 /// 返回合并后的列表，并保持 `files` 的既有顺序（已按 mtime 倒序）。
-fn merge_with_cache(files: &[(f64, u64, PathBuf)], cached: &mut HashMap<String, SessionMeta>) -> Vec<SessionMeta> {
+fn merge_with_cache(
+    files: &[(f64, u64, PathBuf)],
+    cached: &mut HashMap<String, SessionMeta>,
+) -> Vec<SessionMeta> {
     let mut sessions = Vec::with_capacity(files.len());
     for (modified, size, path) in files {
         let key = path.to_string_lossy().to_string();
@@ -750,7 +765,11 @@ fn family_root_of(
         if chain.iter().any(|seen| seen == parent) {
             // 成环（异常数据）：环上没有唯一「根」，取字典序最小者，
             // 保证从环上任何节点进入都得到同一个值
-            root = chain.iter().min().cloned().unwrap_or_else(|| id.to_string());
+            root = chain
+                .iter()
+                .min()
+                .cloned()
+                .unwrap_or_else(|| id.to_string());
             break;
         }
         chain.push(parent.clone());
@@ -1002,7 +1021,9 @@ pub async fn list_sessions(
 /// 列出被折叠的会话副本（回收站「重复副本」分区）。
 /// 同样走 spawn_blocking，理由同 [`list_sessions`]。
 #[tauri::command]
-pub async fn list_session_duplicates(limit: Option<usize>) -> Result<Vec<SessionDuplicate>, String> {
+pub async fn list_session_duplicates(
+    limit: Option<usize>,
+) -> Result<Vec<SessionDuplicate>, String> {
     let cap = limit.unwrap_or(500).min(2000);
     tauri::async_runtime::spawn_blocking(move || list_session_duplicates_impl(cap))
         .await
@@ -1011,7 +1032,9 @@ pub async fn list_session_duplicates(limit: Option<usize>) -> Result<Vec<Session
 
 /// 运行期记账：把桌面端此刻持有（RPC 报出的 sessionFile）的会话写入白名单。
 #[tauri::command]
-pub async fn mark_desktop_session(files: Vec<String>) -> Result<crate::desktop_sessions::DesktopSessionsState, String> {
+pub async fn mark_desktop_session(
+    files: Vec<String>,
+) -> Result<crate::desktop_sessions::DesktopSessionsState, String> {
     tauri::async_runtime::spawn_blocking(move || crate::desktop_sessions::mark(&files))
         .await
         .map_err(|e| format!("会话白名单写入任务失败：{e}"))?
@@ -1019,7 +1042,8 @@ pub async fn mark_desktop_session(files: Vec<String>) -> Result<crate::desktop_s
 
 /// 白名单状态（设置页展示基线时间与纳管条数）。
 #[tauri::command]
-pub async fn desktop_sessions_state() -> Result<crate::desktop_sessions::DesktopSessionsState, String> {
+pub async fn desktop_sessions_state(
+) -> Result<crate::desktop_sessions::DesktopSessionsState, String> {
     tauri::async_runtime::spawn_blocking(crate::desktop_sessions::state)
         .await
         .map_err(|e| format!("会话白名单读取任务失败：{e}"))
@@ -1083,10 +1107,7 @@ fn delete_sessions_at(root: &Path, files: &[String]) -> usize {
     if deleted > 0 {
         log::info!("彻底删除会话文件 {deleted} 个（请求 {} 个）", files.len());
         if let Some(cache) = read_cache() {
-            let removed: Vec<String> = files
-                .iter()
-                .map(|file| file.replace('\\', "/"))
-                .collect();
+            let removed: Vec<String> = files.iter().map(|file| file.replace('\\', "/")).collect();
             let kept: Vec<SessionMeta> = cache
                 .sessions
                 .into_iter()
@@ -1120,13 +1141,13 @@ pub async fn delete_sessions(files: Vec<String>) -> Result<usize, String> {
 /// （`Bun.randomUUIDv7()`）同形。id 会被 omp 当作**租约文件名**与前缀匹配键，
 /// 形态不同就会落到另一套租约上，所以这里照抄它的位布局。
 fn new_session_id() -> String {
-    use rand::RngCore;
+    use rand::Rng;
     let millis = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|since| since.as_millis() as u64)
         .unwrap_or(0);
     let mut bytes = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     bytes[..6].copy_from_slice(&millis.to_be_bytes()[2..]);
     bytes[6] = (bytes[6] & 0x0f) | 0x70;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
@@ -1203,7 +1224,9 @@ fn copy_session_at(root: &Path, file: &str) -> Result<SessionMeta, String> {
         .position(|line| {
             serde_json::from_str::<serde_json::Value>(line.trim_end_matches(['\r', '\n']))
                 .ok()
-                .is_some_and(|value| value.get("type").and_then(|kind| kind.as_str()) == Some("session"))
+                .is_some_and(|value| {
+                    value.get("type").and_then(|kind| kind.as_str()) == Some("session")
+                })
         })
         .ok_or("会话文件缺少会话头")?;
 
@@ -1214,7 +1237,10 @@ fn copy_session_at(root: &Path, file: &str) -> Result<SessionMeta, String> {
     let timestamp = now_iso_millis();
     let object = header.as_object_mut().ok_or("会话头不是 JSON 对象")?;
     object.insert("id".into(), serde_json::Value::String(new_id.clone()));
-    object.insert("timestamp".into(), serde_json::Value::String(timestamp.clone()));
+    object.insert(
+        "timestamp".into(),
+        serde_json::Value::String(timestamp.clone()),
+    );
     for key in [
         "parentSession",
         "previousSessionFiles",
@@ -1223,7 +1249,8 @@ fn copy_session_at(root: &Path, file: &str) -> Result<SessionMeta, String> {
     ] {
         object.remove(key);
     }
-    let header_line = serde_json::to_string(&header).map_err(|e| format!("会话头序列化失败：{e}"))?;
+    let header_line =
+        serde_json::to_string(&header).map_err(|e| format!("会话头序列化失败：{e}"))?;
 
     let mut body = String::with_capacity(text.len() + header_line.len());
     for (index, line) in lines.iter().enumerate() {
@@ -1236,7 +1263,11 @@ fn copy_session_at(root: &Path, file: &str) -> Result<SessionMeta, String> {
     }
 
     let dir = source.parent().ok_or("会话文件缺少上级目录")?;
-    let target = dir.join(format!("{}_{}.jsonl", timestamp.replace([':', '.'], "-"), new_id));
+    let target = dir.join(format!(
+        "{}_{}.jsonl",
+        timestamp.replace([':', '.'], "-"),
+        new_id
+    ));
     if target.exists() {
         return Err("目标会话文件已存在".into());
     }
@@ -1351,7 +1382,8 @@ pub fn prune_subagent_sessions(root: &Path, now_secs: f64, ttl_secs: f64) -> Pru
             };
             for child in children.flatten() {
                 let path = child.path();
-                if !path.is_file() || path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+                if !path.is_file() || path.extension().and_then(|ext| ext.to_str()) != Some("jsonl")
+                {
                     continue;
                 }
                 let Some(modified) = file_mtime_secs(&path) else {
@@ -1559,10 +1591,13 @@ impl SessionUsage {
     /// 账本里 `elapsed_ms` 只记已结算的轮，当前轮单独放在 `open_turn`：两者相加
     /// 才是界面要展示的「本会话用时」。用同一个方法合成，避免调用点各拼一遍。
     pub fn total_elapsed_ms(&self) -> u64 {
-        let open = self.open_turn.as_ref().map(OpenTurn::partial_ms).unwrap_or(0);
+        let open = self
+            .open_turn
+            .as_ref()
+            .map(OpenTurn::partial_ms)
+            .unwrap_or(0);
         self.elapsed_ms.saturating_add(open)
     }
-
 }
 
 /// 把一轮 assistant 的用量并进「按模型」列表。
@@ -1576,7 +1611,10 @@ fn fold_model_into(list: &mut Vec<ModelUsage>, model: &str, tokens: &UsageTokens
     let index = match list.iter().position(|entry| entry.model == model) {
         Some(index) => index,
         None => {
-            list.push(ModelUsage { model: model.to_string(), ..Default::default() });
+            list.push(ModelUsage {
+                model: model.to_string(),
+                ..Default::default()
+            });
             list.len() - 1
         }
     };
@@ -1598,7 +1636,10 @@ fn merge_model_into(list: &mut Vec<ModelUsage>, source: &ModelUsage) {
     let index = match list.iter().position(|entry| entry.model == source.model) {
         Some(index) => index,
         None => {
-            list.push(ModelUsage { model: source.model.clone(), ..Default::default() });
+            list.push(ModelUsage {
+                model: source.model.clone(),
+                ..Default::default()
+            });
             list.len() - 1
         }
     };
@@ -1647,7 +1688,12 @@ fn usage_ledger_path() -> Option<PathBuf> {
     } else {
         std::env::var("HOME").ok().map(PathBuf::from)
     }?;
-    Some(home.join(".omp").join("agent").join(".ompdesktop").join("session-usage.json"))
+    Some(
+        home.join(".omp")
+            .join("agent")
+            .join(".ompdesktop")
+            .join("session-usage.json"),
+    )
 }
 
 /// 解析账本文本。任何坏数据都退化成空账本 —— 账本是**可重算的缓存**，
@@ -1827,11 +1873,14 @@ fn fold_usage_line(text: &str, usage: &mut SessionUsage) {
         // timestamp 缺失/为 0 的 user 行不能开轮：`end` 是真实 epoch 毫秒，
         // 拿 0 当起点会让这一轮贡献 τ（约 1.79e12 ms），且账本只增量累加、
         // 不会再重算，等于永久污染累计用时。宁可这一轮不计时。
-        usage.open_turn = message.timestamp.filter(|value| *value > 0).map(|start| OpenTurn {
-            open: true,
-            start,
-            ..OpenTurn::default()
-        });
+        usage.open_turn = message
+            .timestamp
+            .filter(|value| *value > 0)
+            .map(|start| OpenTurn {
+                open: true,
+                start,
+                ..OpenTurn::default()
+            });
         return;
     }
     if message.role != "assistant" {
@@ -1903,7 +1952,8 @@ fn scan_usage_from(path: &PathBuf, usage: &mut SessionUsage) -> Result<(), Strin
     // size 增长是正常的追加，走增量分支。
     let mut from = usage.bytes_scanned;
     let mtime_changed = (modified - usage.modified).abs() >= 0.001;
-    let mut rewritten = size < from || (size <= usage.file_size && mtime_changed && usage.file_size > 0);
+    let mut rewritten =
+        size < from || (size <= usage.file_size && mtime_changed && usage.file_size > 0);
     // **变大也可能是重写**（压缩重写后又追加、换了会话头）：只看 size 增长的判定会
     // 把 `from` 留在新内容的中间。此时 read_line 读到的首行是残行，解析失败被静默
     // 跳过，而 bytes_scanned 仍推进到 EOF——那批用量被永久吞掉。用「前一个字节是不是
@@ -2007,7 +2057,8 @@ fn scan_child_from(path: &Path, child: &mut ChildUsage) -> Result<(), String> {
         .unwrap_or(0.0);
     let mut from = child.bytes_scanned;
     let mtime_changed = (modified - child.modified).abs() >= 0.001;
-    let mut rewritten = size < from || (size <= child.file_size && mtime_changed && child.file_size > 0);
+    let mut rewritten =
+        size < from || (size <= child.file_size && mtime_changed && child.file_size > 0);
     if !rewritten && from > 0 && from < size && !at_line_boundary(&mut file, from) {
         rewritten = true;
     }
@@ -2048,7 +2099,9 @@ fn scan_child_from(path: &Path, child: &mut ChildUsage) -> Result<(), String> {
 /// 删掉会让总量回缩。目录不存在（普通会话）直接跳过。
 fn scan_child_sessions(parent: &Path, usage: &mut SessionUsage) {
     let dir = parent.with_extension("");
-    let Ok(entries) = fs::read_dir(&dir) else { return };
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
     let mut paths: Vec<PathBuf> = entries
         .flatten()
         .map(|entry| entry.path())
@@ -2095,7 +2148,11 @@ fn session_usage_impl(file: String) -> Result<SessionUsage, String> {
             // 新会话刚启动时 jsonl 还没落盘（引擎要等第一条消息才写文件），
             // 此时报错纯属把正常状态当故障。把账本里的旧值原样交回，统计不归零。
             let ledger = read_ledger();
-            let known = ledger.by_session.get(&ledger_key(&path)).cloned().unwrap_or_default();
+            let known = ledger
+                .by_session
+                .get(&ledger_key(&path))
+                .cloned()
+                .unwrap_or_default();
             let mut reported = with_children(&known);
             reported.elapsed_ms = reported.total_elapsed_ms();
             reported.open_turn = None;
@@ -2139,7 +2196,11 @@ fn session_usage_impl(file: String) -> Result<SessionUsage, String> {
     let previous = ledger.by_session.get(&key).cloned();
     // 重读到的版本若已被别人推进（bytes_scanned 更大），说明同一会话有并发扫描；
     // 本次结果基于旧起点，丢弃写入以免把对方推进的进度回退。返回本次读数即可。
-    let stale = previous.as_ref().map(|entry| entry.bytes_scanned).unwrap_or(0) > stored.bytes_scanned;
+    let stale = previous
+        .as_ref()
+        .map(|entry| entry.bytes_scanned)
+        .unwrap_or(0)
+        > stored.bytes_scanned;
     // 没变化就不重写账本：回合进行中前端 3s 轮询一次，空写会把 IO 放大十倍。
     // 比较时忽略 updated_at（它每次扫描都会变，否则等于没比较）。
     let changed = if stale {
@@ -2197,9 +2258,11 @@ const TAIL_WINDOW_MAX: usize = 1024 * 1024;
 /// 可解析的 message（调用方按「无法判定」跳过，宁可漏报不误报）。
 #[tauri::command]
 pub async fn get_session_tail_state(file: String) -> Result<Option<bool>, String> {
-    tauri::async_runtime::spawn_blocking(move || session_tail_incomplete(std::path::Path::new(&file)))
-        .await
-        .map_err(|e| format!("会话尾部探测失败：{e}"))
+    tauri::async_runtime::spawn_blocking(move || {
+        session_tail_incomplete(std::path::Path::new(&file))
+    })
+    .await
+    .map_err(|e| format!("会话尾部探测失败：{e}"))
 }
 
 /// 读会话文件尾部，取最后一条完整 `type=message` 行判定回合状态。
@@ -2325,10 +2388,18 @@ mod tests {
         let path = dir.join("mid.jsonl");
         // 头部一条（启动时），中段一条（用户后来切的），尾部再垫满无事件的正文
         let mut text = format!("{}\n", model_change_line("wu-gateway/deepseek-v4.1-flash"));
-        pad_to(&mut text, (MODEL_HEAD_WINDOW as usize) + 4096, "x".repeat(120).as_str());
+        pad_to(
+            &mut text,
+            (MODEL_HEAD_WINDOW as usize) + 4096,
+            "x".repeat(120).as_str(),
+        );
         text.push_str(&model_change_line("stepFun/step-5-preview"));
         text.push('\n');
-        pad_to(&mut text, (MODEL_TAIL_LIMIT as usize) - MODEL_BAND as usize, "y".repeat(200).as_str());
+        pad_to(
+            &mut text,
+            (MODEL_TAIL_LIMIT as usize) - MODEL_BAND as usize,
+            "y".repeat(200).as_str(),
+        );
         let size = write_text_file(&path, &text);
         assert_eq!(
             read_last_model_change(&path, size),
@@ -2347,7 +2418,11 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("event-first.jsonl");
         let mut text = format!("{}\n", model_change_line("wu-gateway/deepseek-v4.1-flash"));
-        pad_to(&mut text, (MODEL_HEAD_WINDOW as usize) + 4096, "x".repeat(120).as_str());
+        pad_to(
+            &mut text,
+            (MODEL_HEAD_WINDOW as usize) + 4096,
+            "x".repeat(120).as_str(),
+        );
         text.push_str(&model_change_line("stepFun/step-5-preview"));
         text.push('\n');
         for _ in 0..3 {
@@ -2397,7 +2472,10 @@ mod tests {
             "事件行必须横跨段边界（start={event_start}, end={}, boundary={boundary}）",
             event_start + event.len()
         );
-        assert!(event_start as u64 > MODEL_HEAD_WINDOW, "事件必须落在头部窗口之外");
+        assert!(
+            event_start as u64 > MODEL_HEAD_WINDOW,
+            "事件必须落在头部窗口之外"
+        );
         assert_eq!(
             read_last_model_change(&path, size),
             "stepFun/step-5-preview",
@@ -2437,7 +2515,11 @@ mod tests {
         let path = dir.join("msg.jsonl");
         // 头部只有会话头，全文无事件；文件超过一个 BAND，确认不是「小文件捷径」
         let mut text = String::from("{\"type\":\"session\",\"id\":\"a\"}\n");
-        pad_to(&mut text, (MODEL_BAND as usize) + 4096, "x".repeat(120).as_str());
+        pad_to(
+            &mut text,
+            (MODEL_BAND as usize) + 4096,
+            "x".repeat(120).as_str(),
+        );
         text.push_str(&assistant_msg_line("wu-gateway", "deepseek-v4.1-flash"));
         text.push('\n');
         let size = write_text_file(&path, &text);
@@ -2458,7 +2540,11 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("noprov.jsonl");
         let mut text = format!("{}\n", model_change_line("zhipu-coding-plan/glm-5.3"));
-        pad_to(&mut text, (MODEL_BAND as usize) + 4096, "x".repeat(120).as_str());
+        pad_to(
+            &mut text,
+            (MODEL_BAND as usize) + 4096,
+            "x".repeat(120).as_str(),
+        );
         text.push_str(
             "{\"type\":\"message\",\"id\":\"m1\",\"message\":{\"role\":\"assistant\",\"content\":[],\"model\":\"deepseek-v4.1-flash\"}}\n",
         );
@@ -2479,7 +2565,11 @@ mod tests {
         let path = dir.join("tail.jsonl");
         // 头部只有会话头，之后垫满超过头部窗口的填充，尾部放 model_change
         let mut text = String::from("{\"type\":\"session\",\"id\":\"a\"}\n");
-        pad_to(&mut text, (MODEL_HEAD_WINDOW as usize) + 4096, "x".repeat(120).as_str());
+        pad_to(
+            &mut text,
+            (MODEL_HEAD_WINDOW as usize) + 4096,
+            "x".repeat(120).as_str(),
+        );
         text.push_str(&model_change_line("wu-gateway/deepseek-v4.1-flash"));
         text.push('\n');
         let size = write_text_file(&path, &text);
@@ -2504,7 +2594,11 @@ mod tests {
         let path = dir.join("head.jsonl");
         let mut text = format!("{}\n", model_change_line("stepFun/step-5-preview"));
         // 之后全是无事件的正文，且远超扫描上限：只有头部那条可用
-        pad_to(&mut text, (MODEL_TAIL_LIMIT as usize) + 4096, "y".repeat(200).as_str());
+        pad_to(
+            &mut text,
+            (MODEL_TAIL_LIMIT as usize) + 4096,
+            "y".repeat(200).as_str(),
+        );
         let size = write_text_file(&path, &text);
         assert_eq!(
             read_last_model_change(&path, size),
@@ -2523,7 +2617,11 @@ mod tests {
         let path = dir.join("dir.jsonl");
         // 头部一条、距尾一个 BAND 处一条：应取后者（更靠近用户最后的使用）
         let mut text = format!("{}\n", model_change_line("zhipu-coding-plan/glm-5.3"));
-        pad_to(&mut text, (MODEL_BAND as usize) + 4096, "z".repeat(200).as_str());
+        pad_to(
+            &mut text,
+            (MODEL_BAND as usize) + 4096,
+            "z".repeat(200).as_str(),
+        );
         text.push_str(&model_change_line("wu-gateway/deepseek-v4.1-flash"));
         text.push('\n');
         let size = write_text_file(&path, &text);
@@ -2547,7 +2645,11 @@ mod tests {
         pad_to(&mut text, MODEL_BAND as usize, "q".repeat(200).as_str());
         text.push_str(&model_change_line("wu-gateway/hy4-preview-f"));
         text.push('\n');
-        pad_to(&mut text, (MODEL_BAND as usize) * 2, "w".repeat(200).as_str());
+        pad_to(
+            &mut text,
+            (MODEL_BAND as usize) * 2,
+            "w".repeat(200).as_str(),
+        );
         text.push_str(&model_change_line("stepFun/step-5-preview"));
         text.push('\n');
         let size = write_text_file(&path, &text);
@@ -2590,7 +2692,10 @@ mod tests {
 
     #[test]
     fn empty_file_yields_empty_string() {
-        assert_eq!(read_last_model_change(&PathBuf::from("nonexistent.jsonl"), 0), "");
+        assert_eq!(
+            read_last_model_change(&PathBuf::from("nonexistent.jsonl"), 0),
+            ""
+        );
     }
 
     /// 非 model_change 的事件行即使带 model 字段也不能被采纳
@@ -2698,10 +2803,17 @@ mod tests {
         let mut usage = SessionUsage::default();
         scan_usage_from(&path, &mut usage).expect("扫描应成功");
 
-        assert_eq!(usage.reasoning, 42, "reasoningTokens 必须被读到，否则推理统计恒为 0");
+        assert_eq!(
+            usage.reasoning, 42,
+            "reasoningTokens 必须被读到，否则推理统计恒为 0"
+        );
         // 分布口径同源
         let entry = usage.by_model.first();
-        assert_eq!(entry.map(|item| item.reasoning), None, "该行没有 model，不进分布");
+        assert_eq!(
+            entry.map(|item| item.reasoning),
+            None,
+            "该行没有 model，不进分布"
+        );
     }
 
     /// 回归：user 行 timestamp 缺失/为 0 时不能开轮。
@@ -2776,7 +2888,10 @@ mod tests {
 
         // 窗口 B：同一轮的工具往返（分两次追加，模拟多个扫描周期）
         let mut text = std::fs::read_to_string(&path).unwrap();
-        text.push_str(&format!("{}\n", msg_line("assistant", 5_000, 100, Some(5_000))));
+        text.push_str(&format!(
+            "{}\n",
+            msg_line("assistant", 5_000, 100, Some(5_000))
+        ));
         std::fs::write(&path, &text).unwrap();
         scan_usage_from(&path, &mut usage).expect("增量扫描 1");
         for _ in 0..5 {
@@ -2786,13 +2901,20 @@ mod tests {
         assert_eq!(usage.elapsed_ms, 0, "下一问到来前不结算");
         assert_eq!(usage.total_elapsed_ms(), 4_000, "当前轮按最新证据实时累计");
 
-        text.push_str(&format!("{}\n", msg_line("assistant", 31_000, 200, Some(31_000))));
+        text.push_str(&format!(
+            "{}\n",
+            msg_line("assistant", 31_000, 200, Some(31_000))
+        ));
         std::fs::write(&path, &text).unwrap();
         scan_usage_from(&path, &mut usage).expect("增量扫描 2");
 
         // 扫描器实例化重建（等价于应用重启后读账本）也必须延续
         assert_eq!(usage.elapsed_ms, 0);
-        assert_eq!(usage.total_elapsed_ms(), 30_000, "整轮 1000→31000 一口算出，不碎成片段");
+        assert_eq!(
+            usage.total_elapsed_ms(),
+            30_000,
+            "整轮 1000→31000 一口算出，不碎成片段"
+        );
 
         // 下一问到来才结算，且只结算一次
         text.push_str(&format!("{}\n", msg_line("user", 40_000, 0, None)));
@@ -2812,11 +2934,29 @@ mod tests {
             &[
                 msg_line("user", 1_000, 0, None),
                 // 同一模型两轮（工具往返拆成两条 assistant）
-                msg_line_with_model("assistant", 2_000, 700, Some(2_000), "zhipu-coding-plan/glm-5.3"),
-                msg_line_with_model("assistant", 3_000, 300, Some(3_000), "zhipu-coding-plan/glm-5.3"),
+                msg_line_with_model(
+                    "assistant",
+                    2_000,
+                    700,
+                    Some(2_000),
+                    "zhipu-coding-plan/glm-5.3",
+                ),
+                msg_line_with_model(
+                    "assistant",
+                    3_000,
+                    300,
+                    Some(3_000),
+                    "zhipu-coding-plan/glm-5.3",
+                ),
                 msg_line("user", 5_000, 0, None),
                 // 中途换了模型
-                msg_line_with_model("assistant", 6_000, 500, Some(6_000), "wu-gateway/deepseek-v4.1"),
+                msg_line_with_model(
+                    "assistant",
+                    6_000,
+                    500,
+                    Some(6_000),
+                    "wu-gateway/deepseek-v4.1",
+                ),
                 // 老行没有 model 字段：进总量，但不进模型分布（避免出现一个假的 'unknown' 分项）
                 msg_line("assistant", 8_000, 400, Some(8_000)),
             ],
@@ -2829,11 +2969,19 @@ mod tests {
         assert_eq!(usage.total_tokens, 1900);
         assert_eq!(usage.by_model.len(), 2, "只有带 model 的行进分布");
 
-        let glm = usage.by_model.iter().find(|entry| entry.model == "zhipu-coding-plan/glm-5.3").expect("应有 glm 分项");
+        let glm = usage
+            .by_model
+            .iter()
+            .find(|entry| entry.model == "zhipu-coding-plan/glm-5.3")
+            .expect("应有 glm 分项");
         assert_eq!(glm.turns, 2);
         assert_eq!(glm.total_tokens, 1000);
 
-        let deepseek = usage.by_model.iter().find(|entry| entry.model == "wu-gateway/deepseek-v4.1").expect("应有 deepseek 分项");
+        let deepseek = usage
+            .by_model
+            .iter()
+            .find(|entry| entry.model == "wu-gateway/deepseek-v4.1")
+            .expect("应有 deepseek 分项");
         assert_eq!(deepseek.turns, 1);
         assert_eq!(deepseek.total_tokens, 500);
 
@@ -2846,7 +2994,13 @@ mod tests {
     #[test]
     fn usage_scan_is_incremental_and_never_double_counts() {
         let path = temp_path("incremental");
-        write_lines(&path, &[msg_line("user", 1_000, 0, None), msg_line("assistant", 2_000, 400, Some(2_000))]);
+        write_lines(
+            &path,
+            &[
+                msg_line("user", 1_000, 0, None),
+                msg_line("assistant", 2_000, 400, Some(2_000)),
+            ],
+        );
 
         let mut usage = SessionUsage::default();
         scan_usage_from(&path, &mut usage).expect("首次扫描");
@@ -2862,7 +3016,10 @@ mod tests {
         // 追加一轮：只读新增的字节
         let mut text = std::fs::read_to_string(&path).expect("读取");
         text.push_str(&format!("{}\n", msg_line("user", 5_000, 0, None)));
-        text.push_str(&format!("{}\n", msg_line("assistant", 6_000, 250, Some(6_000))));
+        text.push_str(&format!(
+            "{}\n",
+            msg_line("assistant", 6_000, 250, Some(6_000))
+        ));
         std::fs::write(&path, text).expect("追加");
 
         scan_usage_from(&path, &mut usage).expect("增量扫描");
@@ -2885,7 +3042,11 @@ mod tests {
         assert_eq!(usage.turns, 0);
         assert_eq!(usage.total_tokens, 0);
         // 偏移停在最后一个完整行尾，半行留给下次
-        assert_eq!(usage.bytes_scanned as usize, std::fs::read_to_string(&path).unwrap().len() - msg_line("assistant", 2_000, 999, Some(2_000)).len());
+        assert_eq!(
+            usage.bytes_scanned as usize,
+            std::fs::read_to_string(&path).unwrap().len()
+                - msg_line("assistant", 2_000, 999, Some(2_000)).len()
+        );
     }
 
     #[test]
@@ -2894,9 +3055,9 @@ mod tests {
         // 而不是带着残缺数据继续算（那会让统计悄悄错掉）。
         for broken in [
             "{\"version\":1,\"by_session\":{\"a\":{\"total_token", // 截断在字段中间
-            "",                                                              // 空文件
+            "",                                                    // 空文件
             "not json at all",
-            "{\"version\":999,\"by_session\":{}}",                        // 版本不符
+            "{\"version\":999,\"by_session\":{}}", // 版本不符
         ] {
             let ledger = parse_ledger(broken);
             assert!(
@@ -2910,7 +3071,10 @@ mod tests {
         let path = temp_path("corrupt");
         write_lines(
             &path,
-            &[msg_line("user", 1_000, 0, None), msg_line("assistant", 2_000, 400, Some(2_000))],
+            &[
+                msg_line("user", 1_000, 0, None),
+                msg_line("assistant", 2_000, 400, Some(2_000)),
+            ],
         );
         let mut usage = SessionUsage::default();
         scan_usage_from(&path, &mut usage).expect("空账本下全量扫");
@@ -2926,7 +3090,12 @@ mod tests {
             text.push_str(&format!("{}\n", msg_line("user", round * 1000, 0, None)));
             text.push_str(&format!(
                 "{}\n",
-                msg_line("assistant", round * 1000 + 500, 300, Some(round * 1000 + 500))
+                msg_line(
+                    "assistant",
+                    round * 1000 + 500,
+                    300,
+                    Some(round * 1000 + 500)
+                )
             ));
         }
         std::fs::write(&path, text).expect("写入");
@@ -2943,7 +3112,12 @@ mod tests {
             more.push_str(&format!("{}\n", msg_line("user", round * 1000, 0, None)));
             more.push_str(&format!(
                 "{}\n",
-                msg_line("assistant", round * 1000 + 500, 300, Some(round * 1000 + 500))
+                msg_line(
+                    "assistant",
+                    round * 1000 + 500,
+                    300,
+                    Some(round * 1000 + 500)
+                )
             ));
         }
         std::fs::write(
@@ -2964,14 +3138,23 @@ mod tests {
         let path = temp_path("shrink");
         write_lines(
             &path,
-            &[msg_line("user", 1_000, 0, None), msg_line("assistant", 2_000, 400, Some(2_000))],
+            &[
+                msg_line("user", 1_000, 0, None),
+                msg_line("assistant", 2_000, 400, Some(2_000)),
+            ],
         );
         let mut usage = SessionUsage::default();
         scan_usage_from(&path, &mut usage).expect("首次扫描");
         assert_eq!(usage.total_tokens, 400);
 
         // 文件被重写成更短的内容（旧偏移失效，必须从头来而不是错位解析）
-        write_lines(&path, &[msg_line("user", 1_000, 0, None), msg_line("assistant", 1_500, 1, Some(1_500))]);
+        write_lines(
+            &path,
+            &[
+                msg_line("user", 1_000, 0, None),
+                msg_line("assistant", 1_500, 1, Some(1_500)),
+            ],
+        );
         scan_usage_from(&path, &mut usage).expect("重扫");
 
         assert_eq!(usage.total_tokens, 1);
@@ -3034,11 +3217,18 @@ mod tests {
 
         let mut forked = meta("fork.jsonl", 1.0, 1);
         forked.parent_session = "01a14858-fbe4-7000-8e7f-1016f4b68065".to_string();
-        assert!(!forked.is_subagent(), "fork 的 parentSession 是 id，必须保持可见");
+        assert!(
+            !forked.is_subagent(),
+            "fork 的 parentSession 是 id，必须保持可见"
+        );
 
         let mut nested = meta("nested.jsonl", 1.0, 1);
-        nested.parent_session = r"C:\Users\t\.omp\agent\sessions\--b--\2026-10-17T02-37-58-260Z_x.jsonl".to_string();
-        assert!(nested.is_subagent(), "路径型 parentSession = omp 原生子代理转录");
+        nested.parent_session =
+            r"C:\Users\t\.omp\agent\sessions\--b--\2026-10-17T02-37-58-260Z_x.jsonl".to_string();
+        assert!(
+            nested.is_subagent(),
+            "路径型 parentSession = omp 原生子代理转录"
+        );
     }
 
     /// resume 一次就在盘上多一个同内容副本（omp 的 --resume 会 fork 新文件），
@@ -3130,8 +3320,11 @@ mod tests {
     /// 最小者，任何入口都收敛到同一值。
     #[test]
     fn family_root_is_entry_point_independent_on_cycles() {
-        let parents: HashMap<String, String> =
-            HashMap::from([("a".to_string(), "b".to_string()), ("b".to_string(), "c".to_string()), ("c".to_string(), "a".to_string())]);
+        let parents: HashMap<String, String> = HashMap::from([
+            ("a".to_string(), "b".to_string()),
+            ("b".to_string(), "c".to_string()),
+            ("c".to_string(), "a".to_string()),
+        ]);
 
         let mut memo = HashMap::new();
         let from_a = family_root_of("a", &parents, &mut memo);
@@ -3236,8 +3429,12 @@ mod tests {
     /// 把文件 mtime 推到 `secs_ago` 秒前（`File::set_times` 自 Rust 1.75 稳定）
     fn set_mtime_ago(path: &Path, secs_ago: u64) {
         let when = std::time::SystemTime::now() - Duration::from_secs(secs_ago);
-        let file = fs::OpenOptions::new().write(true).open(path).expect("打开待改时间文件");
-        file.set_times(fs::FileTimes::new().set_modified(when)).expect("设置 mtime");
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("打开待改时间文件");
+        file.set_times(fs::FileTimes::new().set_modified(when))
+            .expect("设置 mtime");
     }
 
     fn session_line(title: &str, parent: Option<&str>) -> String {
@@ -3276,10 +3473,18 @@ mod tests {
 
         // 平铺的代理会话（标题带前缀）：旧 → 删，新 → 留
         let stale_flat = bucket.join("stale.jsonl");
-        fs::write(&stale_flat, session_line(&format!("{SUBAGENT_SESSION_PREFIX}run"), None)).unwrap();
+        fs::write(
+            &stale_flat,
+            session_line(&format!("{SUBAGENT_SESSION_PREFIX}run"), None),
+        )
+        .unwrap();
         set_mtime_ago(&stale_flat, 2 * 86_400);
         let fresh_flat = bucket.join("fresh.jsonl");
-        fs::write(&fresh_flat, session_line(&format!("{SUBAGENT_SESSION_PREFIX}run"), None)).unwrap();
+        fs::write(
+            &fresh_flat,
+            session_line(&format!("{SUBAGENT_SESSION_PREFIX}run"), None),
+        )
+        .unwrap();
 
         // 普通会话即使很旧也必须保留
         let user_session = bucket.join("user.jsonl");
@@ -3288,7 +3493,11 @@ mod tests {
 
         // fork 出来的会话（id 型 parentSession）即使很旧也必须保留
         let fork = bucket.join("fork.jsonl");
-        fs::write(&fork, session_line("分叉会话", Some("01a14858-fbe4-7000-8e7f-1016f4b68065"))).unwrap();
+        fs::write(
+            &fork,
+            session_line("分叉会话", Some("01a14858-fbe4-7000-8e7f-1016f4b68065")),
+        )
+        .unwrap();
         set_mtime_ago(&fork, 30 * 86_400);
 
         let outcome = prune_subagent_sessions(&root, now_secs(), ttl);
@@ -3308,24 +3517,37 @@ mod tests {
         // 真实落盘形态：转录直接位于 `<bucket>/<父会话目录>/*.jsonl`
         let with_artifact =
             bucket.join("2026-10-17T02-37-58-260Z_01a147b9-2472-7000-a3c0-d0c87910a66d");
-        let only_transcript = bucket.join("2026-10-16T01-35-53-240Z_01a14259-f197-7000-8faa-02a4e93101c8f");
+        let only_transcript =
+            bucket.join("2026-10-16T01-35-53-240Z_01a14259-f197-7000-8faa-02a4e93101c8f");
         fs::create_dir_all(&with_artifact).unwrap();
         fs::create_dir_all(&only_transcript).unwrap();
         let parent_header =
             bucket.join("2026-10-17T02-37-58-260Z_01a147b9-2472-7000-a3c0-d0c87910a66d.jsonl");
 
         let stale = with_artifact.join("Scout.jsonl");
-        fs::write(&stale, session_line("", Some(parent_header.to_string_lossy().as_ref()))).unwrap();
+        fs::write(
+            &stale,
+            session_line("", Some(parent_header.to_string_lossy().as_ref())),
+        )
+        .unwrap();
         set_mtime_ago(&stale, 2 * 86_400);
         let artifact = with_artifact.join("Scout.md");
         fs::write(&artifact, "# 报告").unwrap();
 
         let stale_only = only_transcript.join("Audit.jsonl");
-        fs::write(&stale_only, session_line("", Some(parent_header.to_string_lossy().as_ref()))).unwrap();
+        fs::write(
+            &stale_only,
+            session_line("", Some(parent_header.to_string_lossy().as_ref())),
+        )
+        .unwrap();
         set_mtime_ago(&stale_only, 2 * 86_400);
 
         let fresh = with_artifact.join("Fresh.jsonl");
-        fs::write(&fresh, session_line("", Some(parent_header.to_string_lossy().as_ref()))).unwrap();
+        fs::write(
+            &fresh,
+            session_line("", Some(parent_header.to_string_lossy().as_ref())),
+        )
+        .unwrap();
 
         let outcome = prune_subagent_sessions(&root, now_secs(), SUBAGENT_SESSION_TTL_SECS);
         assert_eq!(outcome.removed_files, 2, "两个过期转录应被删除");
@@ -3381,10 +3603,9 @@ mod tests {
         assert_eq!(parsed.version, CACHE_VERSION);
         assert_eq!(parsed.sessions.len(), 1);
 
-        let other: SessionCache = serde_json::from_str(&text.replace(
-            &format!("\"version\":{CACHE_VERSION}"),
-            "\"version\":999",
-        ))
+        let other: SessionCache = serde_json::from_str(
+            &text.replace(&format!("\"version\":{CACHE_VERSION}"), "\"version\":999"),
+        )
         .unwrap();
         assert_ne!(other.version, CACHE_VERSION, "旧版本缓存应被丢弃");
     }
@@ -3472,7 +3693,9 @@ mod tests {
         );
         // 两个附件标签连排
         assert_eq!(
-            first_user_title("<file name=\"a.png\"></file>\n<file name=\"b.png\"></file>\n对比两张图"),
+            first_user_title(
+                "<file name=\"a.png\"></file>\n<file name=\"b.png\"></file>\n对比两张图"
+            ),
             "对比两张图"
         );
         // 用户自己引用指令措辞：不在段首就保留（宁可标题糙一点也不吃掉用户内容）
@@ -3744,7 +3967,10 @@ mod tests {
         let restored = parse_ledger(&text);
         assert_eq!(restored.version, USAGE_LEDGER_VERSION);
         assert_eq!(
-            restored.by_session.get(&key).map(|entry| (entry.turns, entry.bytes_scanned)),
+            restored
+                .by_session
+                .get(&key)
+                .map(|entry| (entry.turns, entry.bytes_scanned)),
             Some((7, 4_096)),
             "盖章后账本必须能被读回并复用，而不是每次退化成全量重扫"
         );
@@ -3801,20 +4027,25 @@ mod tests {
         ));
         let bucket = dir.join("--demo--");
         std::fs::create_dir_all(&bucket).unwrap();
-        let source = bucket.join("2026-01-01T00-00-00-000Z_01a11111-1111-7000-8000-111111111111.jsonl");
+        let source =
+            bucket.join("2026-01-01T00-00-00-000Z_01a11111-1111-7000-8000-111111111111.jsonl");
         let title = title_slot_line("原会话");
         let header = "{\"type\":\"session\",\"version\":3,\"id\":\"01a11111-1111-7000-8000-111111111111\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":\"F:/demo\",\"parentSession\":\"01a00000-0000-7000-8000-000000000000\",\"previousSessionFiles\":[\"a.jsonl\"],\"providerPromptCacheKey\":\"cache-1\",\"taskPromptCacheKey\":\"task-1\",\"title\":\"原会话\"}\n";
         let entry = "{\"type\":\"message\",\"timestamp\":\"2026-01-01T00:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"第一问\"}]}}\n";
         std::fs::write(&source, format!("{title}{header}{entry}")).unwrap();
         // 产物目录（兄弟目录）也要跟着复制
-        let artifacts = bucket.join("2026-01-01T00-00-00-000Z_01a11111-1111-7000-8000-111111111111");
+        let artifacts =
+            bucket.join("2026-01-01T00-00-00-000Z_01a11111-1111-7000-8000-111111111111");
         std::fs::create_dir_all(artifacts.join("out")).unwrap();
         std::fs::write(artifacts.join("out").join("a.txt"), "payload").unwrap();
 
         let root = dir.canonicalize().unwrap();
         let meta = copy_session_at(&root, source.to_str().unwrap()).expect("复制应成功");
 
-        assert_ne!(meta.id, "01a11111-1111-7000-8000-111111111111", "副本必须是新 id");
+        assert_ne!(
+            meta.id, "01a11111-1111-7000-8000-111111111111",
+            "副本必须是新 id"
+        );
         assert_eq!(meta.title, "原会话", "标题沿用来源");
         assert_eq!(meta.cwd, "F:/demo");
 
@@ -3825,12 +4056,15 @@ mod tests {
             source.canonicalize().unwrap().parent(),
             "副本与原会话同目录"
         );
-        assert!(copy_path
-            .file_name()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .contains(&meta.id), "文件名带新 id");
+        assert!(
+            copy_path
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains(&meta.id),
+            "文件名带新 id"
+        );
 
         let copied = std::fs::read_to_string(&copy_path).unwrap();
         let lines: Vec<&str> = copied.split_inclusive('\n').collect();
@@ -3840,7 +4074,10 @@ mod tests {
         let head: serde_json::Value =
             serde_json::from_str(lines[1].trim_end_matches('\n')).unwrap();
         assert_eq!(head["id"], meta.id.as_str());
-        assert_ne!(head["timestamp"], "2026-01-01T00:00:00.000Z", "时间戳必须是复制时刻");
+        assert_ne!(
+            head["timestamp"], "2026-01-01T00:00:00.000Z",
+            "时间戳必须是复制时刻"
+        );
         for key in [
             "parentSession",
             "previousSessionFiles",
@@ -3872,7 +4109,8 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let source = dir.join("2026-01-01T00-00-00-000Z_01a22222-2222-7000-8000-222222222222.jsonl");
+        let source =
+            dir.join("2026-01-01T00-00-00-000Z_01a22222-2222-7000-8000-222222222222.jsonl");
         std::fs::write(
             &source,
             format!(
@@ -3908,7 +4146,8 @@ mod tests {
         ));
         std::fs::write(&outside, "{}\n").unwrap();
 
-        let error = match copy_session_at(&root.canonicalize().unwrap(), outside.to_str().unwrap()) {
+        let error = match copy_session_at(&root.canonicalize().unwrap(), outside.to_str().unwrap())
+        {
             Ok(_) => panic!("越界路径必须拒绝"),
             Err(error) => error,
         };
@@ -3926,8 +4165,13 @@ mod tests {
     #[test]
     #[ignore = "修改进程级 USERPROFILE，需单线程手动运行"]
     fn copy_session_command_creates_visible_independent_session() {
-        let home = std::env::temp_dir().join(format!("ompdesktop-copy-home-{}", std::process::id()));
-        let bucket = home.join(".omp").join("agent").join("sessions").join("--demo--");
+        let home =
+            std::env::temp_dir().join(format!("ompdesktop-copy-home-{}", std::process::id()));
+        let bucket = home
+            .join(".omp")
+            .join("agent")
+            .join("sessions")
+            .join("--demo--");
         fs::create_dir_all(&bucket).unwrap();
         let original_id = "01a33333-3333-7000-8000-333333333333";
         let source = bucket.join(format!("2026-02-02T00-00-00-000Z_{original_id}.jsonl"));
@@ -3945,10 +4189,14 @@ mod tests {
         let previous = std::env::var_os("USERPROFILE");
         std::env::set_var("USERPROFILE", &home);
 
-        let copied = tauri::async_runtime::block_on(copy_session(source.to_string_lossy().into_owned()))
-            .expect("命令应成功");
+        let copied =
+            tauri::async_runtime::block_on(copy_session(source.to_string_lossy().into_owned()))
+                .expect("命令应成功");
         assert_ne!(copied.id, original_id);
-        assert!(copied.parent_session.is_empty(), "副本不能带父会话（会被侧栏折叠）");
+        assert!(
+            copied.parent_session.is_empty(),
+            "副本不能带父会话（会被侧栏折叠）"
+        );
 
         // 列表里两条都在：原会话与副本各自出现在同一 bucket
         let listed = list_sessions_impl(50, true).expect("列表应成功");
@@ -3975,9 +4223,11 @@ mod tests {
         ));
         let bucket = root.join("--demo--");
         fs::create_dir_all(&bucket).unwrap();
-        let alive = bucket.join("2026-02-02T00-00-00-000Z_01a44444-4444-7000-8000-444444444444.jsonl");
+        let alive =
+            bucket.join("2026-02-02T00-00-00-000Z_01a44444-4444-7000-8000-444444444444.jsonl");
         fs::write(&alive, "{}\n").unwrap();
-        let gone = bucket.join("2026-01-01T00-00-00-000Z_01a55555-5555-7000-8000-555555555555.jsonl");
+        let gone =
+            bucket.join("2026-01-01T00-00-00-000Z_01a55555-5555-7000-8000-555555555555.jsonl");
         let outside = std::env::temp_dir().join(format!(
             "ompdesktop-session-delete-out-{}.jsonl",
             std::process::id()
@@ -4023,8 +4273,15 @@ mod tests {
             outside.to_string_lossy().into_owned(),
             non_jsonl.to_string_lossy().into_owned(),
         ];
-        assert_eq!(delete_sessions_at(&root, &files), 0, "越界与非 jsonl 都不算数");
-        assert!(outside.exists() && non_jsonl.exists(), "两个文件都必须原样留在原地");
+        assert_eq!(
+            delete_sessions_at(&root, &files),
+            0,
+            "越界与非 jsonl 都不算数"
+        );
+        assert!(
+            outside.exists() && non_jsonl.exists(),
+            "两个文件都必须原样留在原地"
+        );
 
         fs::remove_file(&outside).ok();
         fs::remove_dir_all(&root).ok();
@@ -4035,10 +4292,8 @@ mod tests {
     /// 子文件被重写时只重置自己那一项。
     #[test]
     fn 子智能体转录并进父会话读数且增量不重复() {
-        let root = std::env::temp_dir().join(format!(
-            "ompdesktop-child-usage-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("ompdesktop-child-usage-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let parent = root.join("s.jsonl");
@@ -4054,7 +4309,13 @@ mod tests {
         let child = child_dir.join("Architecture.jsonl");
         write_lines(
             &child,
-            &[msg_line_with_model("assistant", 2_000, 200, Some(2_000), "magpie/a")],
+            &[msg_line_with_model(
+                "assistant",
+                2_000,
+                200,
+                Some(2_000),
+                "magpie/a",
+            )],
         );
 
         let mut usage = SessionUsage::default();
@@ -4065,7 +4326,10 @@ mod tests {
         assert_eq!(merged.turns, 2);
         assert_eq!(usage.total_elapsed_ms(), 4_000, "用时只按父文件算");
         assert_eq!(merged.by_model.len(), 1);
-        assert_eq!(merged.by_model[0].total_tokens, 500, "模型分布要把子代理并进去");
+        assert_eq!(
+            merged.by_model[0].total_tokens, 500,
+            "模型分布要把子代理并进去"
+        );
 
         // 重复扫描：子文件游标已推进，不得重复累加
         scan_child_sessions(&parent, &mut usage);
@@ -4084,11 +4348,24 @@ mod tests {
         // 子文件被重写（变小）：只重置该子项，父会话累计不受影响
         write_lines(
             &child,
-            &[msg_line_with_model("assistant", 6_000, 50, Some(6_000), "magpie/a")],
+            &[msg_line_with_model(
+                "assistant",
+                6_000,
+                50,
+                Some(6_000),
+                "magpie/a",
+            )],
         );
         scan_child_sessions(&parent, &mut usage);
-        assert_eq!(with_children(&usage).total_tokens, 350, "父 300 保留，子代理重算为 50");
-        assert_eq!(usage.total_tokens, 300, "账本里的父会话原始累计不被子文件重写影响");
+        assert_eq!(
+            with_children(&usage).total_tokens,
+            350,
+            "父 300 保留，子代理重算为 50"
+        );
+        assert_eq!(
+            usage.total_tokens, 300,
+            "账本里的父会话原始累计不被子文件重写影响"
+        );
 
         fs::remove_dir_all(&root).ok();
     }
@@ -4129,12 +4406,23 @@ mod tests {
         let done = dir.join("done.jsonl");
         write_text_file(
             &done,
-            &format!("{}\n{}\n", message_line("user", ""), message_line("assistant", "stop")),
+            &format!(
+                "{}\n{}\n",
+                message_line("user", ""),
+                message_line("assistant", "stop")
+            ),
         );
-        assert_eq!(session_tail_incomplete(&done), Some(false), "正常收尾不能判异常");
+        assert_eq!(
+            session_tail_incomplete(&done),
+            Some(false),
+            "正常收尾不能判异常"
+        );
 
         let aborted = dir.join("aborted.jsonl");
-        write_text_file(&aborted, &format!("{}\n", message_line("assistant", "aborted")));
+        write_text_file(
+            &aborted,
+            &format!("{}\n", message_line("assistant", "aborted")),
+        );
         assert_eq!(
             session_tail_incomplete(&aborted),
             Some(false),
@@ -4150,7 +4438,11 @@ mod tests {
             &events,
             "{\"type\":\"custom\",\"customType\":\"session_exit\"}\n",
         );
-        assert_eq!(session_tail_incomplete(&events), None, "只有事件行时无法判定");
+        assert_eq!(
+            session_tail_incomplete(&events),
+            None,
+            "只有事件行时无法判定"
+        );
 
         fs::remove_dir_all(&dir).ok();
     }
@@ -4174,4 +4466,3 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 }
-

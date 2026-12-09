@@ -39,7 +39,9 @@ import { discardTempPrompts } from './temp-prompts'
 import { useOmpQueueStore } from '@/stores/modules/omp-queue'
 import { startAutoCompact, stopAutoCompact } from '@/composables/useAutoCompact'
 import { attachAutoRetry } from '@/services/omp/auto-retry'
+import { attachEmptyTurnResume } from '@/services/omp/empty-turn'
 import { attachDoneNotice } from '@/services/omp/done-notice'
+import { forgetDesktopActivitySession, setDesktopActivitySession } from '@/services/omp/desktop-activity'
 import { attachRunLog, failedRunRecords, INTERRUPTED_REASON, reconcileOnStart, reconcileUnfinishedSessions, rekeyRunLog } from '@/services/omp/session-run-log'
 import { SessionRecovery, awaitTurnStart, type RecoveryRequest } from '@/services/omp/session-recovery'
 import { claimPendingSessionMemories, rekeySessionMemories, sessionMemoryPromptFor } from '@/services/omp/session-memories'
@@ -298,7 +300,6 @@ async function autoNameSession(session: OmpSession | null, _taskId: string, rawT
   if (!title) return
   const boundTabId = session.tabId
   task.title = title
-  // 会话文件 id 可能尚未回填（新建会话）：补拉一次状态再登记名称覆盖
   let sessionId = session.state.status.sessionId
   if (!sessionId) {
     await session.refreshState().catch(() => undefined)
@@ -306,6 +307,7 @@ async function autoNameSession(session: OmpSession | null, _taskId: string, rawT
   }
   // refreshState 期间任务可能已被关闭/替换；旧回调不能再写侧栏或当前会话。
   if (openTasks.value.find((item) => item.tabId === boundTabId) !== task) return
+  setDesktopActivitySession(boundTabId, title)
   // 侧栏按会话文件 id 显示名称覆盖；omp 侧同步写回会话文件
   projectsStore.setSessionName(sessionId || task.taskId, title)
   await session.renameSession(title).catch(() => undefined)
@@ -439,6 +441,7 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
     // 会话态模板直接消失、用户被弹回欢迎态。exit 后要回看 transcript 的路径是侧栏
     // 重新 resume（route watcher 会重建条目），不需要它继续占位。
     openTasks.value = openTasks.value.filter((item) => item.tabId !== tabId)
+    forgetDesktopActivitySession(tabId)
     if (code === null || code === 0) {
       // 当前正停在这个会话上：显式跳欢迎态，别让 onActivated 的「恢复最近会话」
       // 把一个刚退出的 taskId 又拉回来（closeTask 里同一处理）。
@@ -608,6 +611,8 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
   bindTaskSession(options.taskId, tabId)
   // 错误码自动重试：回合失败（stopReason=error）后由引擎按设置决定是否重发
   attachAutoRetry(session)
+  // 空回合兜底：回合「正常完成」却只有思考、没有正文和工具调用时自动催一次
+  attachEmptyTurnResume(session)
   // 完成提醒：窗口不在前台时出声 + 任务栏闪烁（同样链式包装，保留上面的回调）
   attachDoneNotice(session)
   // 运行记录：回合开始/结束与异常退出落盘（须在 attachAutoRetry 之后，链式保留它的回调）
@@ -654,6 +659,8 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
     maxCost: options.maxCost ?? taskMaxCosts.get(tabId),
   }
   openTasks.value.push(openTask)
+  // 桌面操作提示按 tabId 取会话标题：新会话先用占位名，自动命名后再更新
+  setDesktopActivitySession(tabId, openTask.title)
   if (options.remoteHostId) {
     tasksStore.upsertRemoteTask({
       id: options.taskId,
@@ -780,7 +787,12 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
       session.refreshState().then(async () => {
         // 恢复的会话用 omp 里的名称覆盖侧栏标题（新会话保持默认名等首条消息）
         const name = session.state.status.sessionName
-        if (name && options.resumeId) openTask.title = name
+        if (name && options.resumeId) {
+          openTask.title = name
+          if (!session.isDisposed && openTasks.value.includes(openTask)) {
+            setDesktopActivitySession(openTask.tabId, name)
+          }
+        }
         // 标题槽为空的会话 omp 也没有名字：占位标题留着，等用户在本会话发
         // 第一条消息时由 autoNameSession 补命名（pendingUnnamedTitle）
         // 新建会话：把 new-<ts> 临时 taskId 统一成 omp 会话文件 id（见 adoptSessionFileId）
@@ -859,6 +871,7 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
     removeSession(tabId)
     const openTask = openTasks.value.find((item) => item.tabId === tabId)
     openTasks.value = openTasks.value.filter((item) => item.tabId !== tabId)
+    forgetDesktopActivitySession(tabId)
     // 只删除尚未落盘的占位条目；恢复失败的远端会话要保留侧栏记录供重连。
     if (openTask?.remoteHostId && openTask.taskId.startsWith('new-')) {
       tasksStore.removeRemoteTask(openTask.taskId)
@@ -1480,6 +1493,8 @@ function releaseTaskResources(task: OpenTask, options: { preserveQueue?: boolean
   // 这里兜住关闭后台会话的情况，防快照泄漏与恢复时串稿）。快照键是 tabId。
   discardComposerState(composerStateKey(task.tabId))
   discardSessionUi(task.tabId)
+  // 桌面操作提示的 per-session 记账随会话关闭回收
+  forgetDesktopActivitySession(task.tabId)
   discardTranscriptCollapse(task.tabId)
   // 临时提示词同批回收：会话已关，「仅本次有效」的条目不该留在 sessionStorage 里
   discardTempPrompts(task.tabId)

@@ -21,24 +21,39 @@ const MANIFEST_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 /// 宠物缓存根目录：`app_data_dir/pets/<slug>/sprite.webp`
 fn pet_cache_path(app: &tauri::AppHandle, slug: &str) -> Result<std::path::PathBuf, String> {
     // slug 只允许字母数字与连字符，防止路径穿越
-    let safe: String = slug.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    let safe: String = slug
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
     if safe.is_empty() {
         return Err("无效的宠物 slug".into());
     }
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?.join("pets").join(safe);
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("pets")
+        .join(safe);
     Ok(dir.join("sprite.webp"))
 }
 
 /// 后台线程写缓存（下载成功但写盘失败时，调用方仍可用已下载字节渲染，故错误向上返回）。
 /// `display_name` 非空时随缓存写 meta.json，供本地宠物库直接显示宠物名（本地导入 /
 /// 清单未覆盖的宠物没有清单名可查）。
-fn pet_cache_store(app: &tauri::AppHandle, slug: &str, bytes: &[u8], display_name: &str) -> Result<(), String> {
+fn pet_cache_store(
+    app: &tauri::AppHandle,
+    slug: &str,
+    bytes: &[u8],
+    display_name: &str,
+) -> Result<(), String> {
     let path = pet_cache_path(app, slug)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
         if !display_name.is_empty() {
-            if let Ok(text) = serde_json::to_string(&serde_json::json!({ "displayName": display_name })) {
+            if let Ok(text) =
+                serde_json::to_string(&serde_json::json!({ "displayName": display_name }))
+            {
                 let _ = std::fs::write(parent.join("meta.json"), text);
             }
         }
@@ -145,7 +160,9 @@ fn read_manifest_cache(app: &tauri::AppHandle) -> Option<ManifestCache> {
 }
 
 fn write_manifest_cache(app: &tauri::AppHandle, cache: &ManifestCache) {
-    let Ok(path) = manifest_cache_path(app) else { return };
+    let Ok(path) = manifest_cache_path(app) else {
+        return;
+    };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -173,13 +190,19 @@ pub async fn pet_manifest(app: tauri::AppHandle) -> Result<PetManifestInfo, Stri
     .map_err(|e| format!("清单缓存读取失败：{e}"))?;
 
     if let Some(cache) = &cached {
-        if now_ms().saturating_sub(cache.saved_at) < MANIFEST_TTL_MS as i64 && cache.pets.is_array() {
-            return Ok(PetManifestInfo { pets: cache.pets.clone(), cached_at: cache.saved_at });
+        if now_ms().saturating_sub(cache.saved_at) < MANIFEST_TTL_MS as i64 && cache.pets.is_array()
+        {
+            return Ok(PetManifestInfo {
+                pets: cache.pets.clone(),
+                cached_at: cache.saved_at,
+            });
         }
     }
 
     let client = crate::http::client();
-    let mut request = client.get(MANIFEST_URL).timeout(std::time::Duration::from_secs(30));
+    let mut request = client
+        .get(MANIFEST_URL)
+        .timeout(std::time::Duration::from_secs(30));
     if let Some(etag) = cached.as_ref().and_then(|cache| cache.etag.as_deref()) {
         request = request.header(reqwest::header::IF_NONE_MATCH, etag);
     }
@@ -195,19 +218,33 @@ pub async fn pet_manifest(app: tauri::AppHandle) -> Result<PetManifestInfo, Stri
         if let Some(mut cache) = cached {
             cache.saved_at = now_ms();
             cache.etag = etag.or(cache.etag);
-            let info = PetManifestInfo { pets: cache.pets.clone(), cached_at: cache.saved_at };
+            let info = PetManifestInfo {
+                pets: cache.pets.clone(),
+                cached_at: cache.saved_at,
+            };
             let app2 = app.clone();
-            let _ = tauri::async_runtime::spawn_blocking(move || write_manifest_cache(&app2, &cache)).await;
+            let _ =
+                tauri::async_runtime::spawn_blocking(move || write_manifest_cache(&app2, &cache))
+                    .await;
             return Ok(info);
         }
     }
     if response.status().is_success() {
         let body: serde_json::Value = response.json().await.map_err(|e| e.to_string())?;
         if body.get("pets").is_some_and(|pets| pets.is_array()) {
-            let cache = ManifestCache { saved_at: now_ms(), etag, pets: body["pets"].clone() };
-            let info = PetManifestInfo { pets: cache.pets.clone(), cached_at: cache.saved_at };
+            let cache = ManifestCache {
+                saved_at: now_ms(),
+                etag,
+                pets: body["pets"].clone(),
+            };
+            let info = PetManifestInfo {
+                pets: cache.pets.clone(),
+                cached_at: cache.saved_at,
+            };
             let app2 = app.clone();
-            let _ = tauri::async_runtime::spawn_blocking(move || write_manifest_cache(&app2, &cache)).await;
+            let _ =
+                tauri::async_runtime::spawn_blocking(move || write_manifest_cache(&app2, &cache))
+                    .await;
             return Ok(info);
         }
     }
@@ -215,7 +252,10 @@ pub async fn pet_manifest(app: tauri::AppHandle) -> Result<PetManifestInfo, Stri
     // 刷新失败（304 无缓存可续 / 非 200 / 响应异常）：退回旧盘缓存
     if let Some(cache) = cached {
         if cache.pets.is_array() {
-            return Ok(PetManifestInfo { pets: cache.pets, cached_at: cache.saved_at });
+            return Ok(PetManifestInfo {
+                pets: cache.pets,
+                cached_at: cache.saved_at,
+            });
         }
     }
     Err("宠物清单拉取失败（petdex.dev 不可达且无本地缓存）".into())
@@ -289,7 +329,10 @@ pub async fn pet_cache_list(app: tauri::AppHandle) -> Result<Vec<PetCacheEntry>,
 #[tauri::command]
 pub async fn pet_cache_remove(app: tauri::AppHandle, slug: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let safe: String = slug.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+        let safe: String = slug
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
         if safe.is_empty() {
             return Err("无效的宠物 slug".into());
         }
@@ -321,14 +364,19 @@ pub struct PetImportResult {
 
 /// 精灵图字节是否为浏览器可解的图片（webp / png 魔数），防止把任意文件导入当精灵图
 fn looks_like_spritesheet(bytes: &[u8]) -> bool {
-    bytes.len() >= 12 && (bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" || bytes.starts_with(b"\x89PNG\r\n\x1a\n"))
+    bytes.len() >= 12
+        && (bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP"
+            || bytes.starts_with(b"\x89PNG\r\n\x1a\n"))
 }
 
 /// 从本地宠物文件夹导入缓存：文件夹需包含精灵图（pet.json 的 spritesheetPath 或
 /// sprite/spritesheet.webp|png），pet.json 可选（提供 id/slug 与 displayName）。
 /// 典型来源是 petdex 官方桌面端的安装目录（~/.petdex/pets/<slug>/）。
 #[tauri::command]
-pub async fn pet_cache_import(app: tauri::AppHandle, path: String) -> Result<PetImportResult, String> {
+pub async fn pet_cache_import(
+    app: tauri::AppHandle,
+    path: String,
+) -> Result<PetImportResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let dir = std::path::PathBuf::from(&path);
         if !dir.is_dir() {
@@ -366,17 +414,24 @@ pub async fn pet_cache_import(app: tauri::AppHandle, path: String) -> Result<Pet
             }
         }
         let slug = slug.unwrap_or_else(|| {
-            dir.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
+            dir.file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default()
         });
 
         // 精灵图：pet.json 指定优先，否则按常见命名回退
         let sheet_path = sheet_rel
             .map(|rel| dir.join(rel))
             .or_else(|| {
-                ["spritesheet.webp", "sprite.webp", "spritesheet.png", "sprite.png"]
-                    .iter()
-                    .map(|name| dir.join(name))
-                    .find(|p| p.is_file())
+                [
+                    "spritesheet.webp",
+                    "sprite.webp",
+                    "spritesheet.png",
+                    "sprite.png",
+                ]
+                .iter()
+                .map(|name| dir.join(name))
+                .find(|p| p.is_file())
             })
             .ok_or_else(|| "文件夹里没找到精灵图（spritesheet.webp / sprite.png 等）".to_owned())?;
 
@@ -390,7 +445,11 @@ pub async fn pet_cache_import(app: tauri::AppHandle, path: String) -> Result<Pet
         }
         let size = bytes.len() as u64;
         pet_cache_store(&app, &slug, &bytes, &display_name)?;
-        Ok(PetImportResult { slug, display_name, bytes: size })
+        Ok(PetImportResult {
+            slug,
+            display_name,
+            bytes: size,
+        })
     })
     .await
     .map_err(|e| format!("本地导入任务失败：{e}"))?

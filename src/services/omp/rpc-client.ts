@@ -36,6 +36,7 @@ import {
 } from './transcript'
 import type { BtwRecordView, ChatMessage, SessionTreeView, TodoPhaseView, TranscriptState } from './transcript'
 import { notifyPetTool } from './pet-bridge'
+import { reportDesktopToolStart } from './desktop-activity'
 import { MESSAGE_UPDATES_MODE, SESSION_EVENT_ALLOWLIST } from './session-events'
 import { stashSessionTodos } from './session-registry'
 import { markOwnedSession } from './desktop-sessions'
@@ -115,8 +116,6 @@ interface PendingRequest {
 const DEFAULT_TIMEOUT_MS = 180_000
 /** 慢 RPC 阈值：超过它记一条 info，用于发现引擎侧慢性卡顿（UI 卡死另有窗口错误日志） */
 const SLOW_RPC_MS = 5_000
-/** UI 应答（extension_ui_response）的短超时：omp 对部分方法不回帧，等太久没有意义 */
-const UI_RESPONSE_TIMEOUT_MS = 8_000
 /**
  * 命令清单拉取超时：可选增强，等不到就退回内置兜底清单。
  * omp 启动本身要约 3s，启动瞬间并发下发的命令要到 ready 之后才被处理（实测总耗时约 7-8s），
@@ -984,7 +983,8 @@ export class OmpSession {
   private failAllPending(reason: string): void {
     for (const [id, request] of this.pending) {
       clearTimeout(request.timer)
-      logError('session', 'RPC 请求失败', { tabId: this.tabId, requestType: request.type, requestId: id, code: 'runtime_released', message: reason })
+      // 会话关闭时在途请求被清算属预期，记 warn：它不代表功能故障
+      logWarn('session', 'RPC 请求失败', { tabId: this.tabId, requestType: request.type, requestId: id, code: 'runtime_released', message: reason })
       request.reject(new Error(reason))
     }
     this.pending.clear()
@@ -1043,7 +1043,10 @@ export class OmpSession {
     if (this.loggedFrameErrors.has(key)) return
     if (this.loggedFrameErrors.size >= 512) this.loggedFrameErrors.clear()
     this.loggedFrameErrors.add(key)
-    logError('session', '会话事件错误', {
+    // 工具非零退出属会话内预期事件（模型或用户自己发的命令失败），记 warn；
+    // 只有 provider/扩展侧的错误才是应用故障，保持 error
+    const record = isToolError ? logWarn : logError
+    record('session', '会话事件错误', {
       tabId: this.tabId,
       sessionId,
       toolCallId: toolCallId || undefined,
@@ -1099,6 +1102,8 @@ export class OmpSession {
     const startedTool = str(frame, 'toolName', 'name')
     if (frame.type === 'tool_execution_start' && startedTool) {
       void notifyPetTool(startedTool)
+      // 桌面操作提示：命中内置技能 pc 的动作，在右下角小窗说明会话与目标
+      reportDesktopToolStart(this.tabId, startedTool, frame)
     }
     if (!mirrored) this.safeVoid('flushSilentRequests', () => this.flushSilentRequests())
     if (frame.type === 'message_end' || frame.type === 'agent_end') this.scheduleStatsRefresh()
@@ -1165,7 +1170,7 @@ export class OmpSession {
     const pending = [...this.state.silentRequests]
     this.state.silentRequests = []
     for (const request of pending) {
-      void this.send('extension_ui_response', { id: request.id, confirmed: true }).catch(() => undefined)
+      void this.notify('extension_ui_response', { id: request.id, confirmed: true }).catch(() => undefined)
     }
   }
 
@@ -1237,6 +1242,22 @@ export class OmpSession {
       throw error
     }
     return promise
+  }
+
+  /**
+   * 只写 stdin、不建 pending 的一次性下发。
+   *
+   * `extension_ui_response` 是协议上的单向应答：实测 omp 从不回响应帧
+   * （2026-12 日志取证：7 天内 796 条 `RPC 请求超时` 全是该类型，零成功回帧）。
+   * 用 `send` 等它只会在 8 秒后超时落一条 ERROR，还会把已自动应答的 ask
+   * 请求按「应答未确认」退回弹窗。UI 应答按尽力而为处理，只有写 stdin
+   * 本身失败才算失败。
+   */
+  protected async notify(type: string, payload: Record<string, unknown> = {}): Promise<void> {
+    await this.waitUntilReady()
+    if (this.disposed || this.state.status.exited) throw new Error('会话已退出')
+    const id = typeof payload.id === 'string' ? payload.id : `ui-${this.seq++}`
+    await sendAgentInput(this.tabId, JSON.stringify({ id, type, ...payload }))
   }
 
   /* ---------- 面向页面的命令封装 ---------- */
@@ -1599,9 +1620,8 @@ export class OmpSession {
 
   async respondUi(requestId: string, fields: Record<string, unknown>): Promise<void> {
     this.state.uiRequests = this.state.uiRequests.filter((request) => request.id !== requestId)
-    // UI 应答按尽力而为处理：实测 omp 对部分扩展方法不回响应帧，等满默认超时
-    // 只会把拒绝漏成「未处理的 Promise 拒绝」刷日志；失败只记 warn，不再向上抛
-    await this.send('extension_ui_response', { id: requestId, ...fields }, UI_RESPONSE_TIMEOUT_MS).catch((error) => {
+    // UI 应答是单向帧（见 notify）：只写 stdin、不等响应帧；写失败只记 warn，不向上抛
+    await this.notify('extension_ui_response', { id: requestId, ...fields }).catch((error) => {
       logWarn('session', 'extension_ui_response 应答未确认', { requestId, message: error instanceof Error ? error.message : String(error) })
     })
   }
@@ -1633,7 +1653,7 @@ export class OmpSession {
       const data = autoFormData(request.form?.sections ?? [])
       if (!data) return
       this.state.uiRequests = this.state.uiRequests.filter((item) => item.id !== requestId)
-      void this.send('extension_ui_response', { id: requestId, data }, UI_RESPONSE_TIMEOUT_MS).catch((error) => {
+      void this.notify('extension_ui_response', { id: requestId, data }).catch((error) => {
         logWarn('session', '完全访问档自动应答 form 失败，退回弹窗', {
           requestId,
           message: error instanceof Error ? error.message : String(error),
@@ -1644,7 +1664,7 @@ export class OmpSession {
     }
     const answers = autoAskAnswers(request.questions, i18n.global.t('omp.askAutoAnswerNote'))
     this.state.uiRequests = this.state.uiRequests.filter((item) => item.id !== requestId)
-    void this.send('extension_ui_response', { id: requestId, answers }, UI_RESPONSE_TIMEOUT_MS).catch((error) => {
+    void this.notify('extension_ui_response', { id: requestId, answers }).catch((error) => {
       logWarn('session', '完全访问档自动应答 ask 失败，退回弹窗', {
         requestId,
         message: error instanceof Error ? error.message : String(error),
@@ -1986,9 +2006,11 @@ export class OmpSession {
    * 提一个侧问（omp RPC btw）。
    * `recordId` 省略 = 新话题；给出 = 在该话题下追问。
    * 回答经 btw_delta / btw_record 帧流式回到 state.btw，不进主转录。
+   * `inject` 让 omp 在回答里额外起草一段可注入主会话的 steering 指令
+   * （btw_record 的 `inject` 字段回传；omp 19.4.3+）。
    */
-  async btw(question: string, recordId?: string): Promise<void> {
-    await this.send('btw', { question, ...(recordId ? { recordId } : {}) })
+  async btw(question: string, recordId?: string, inject?: boolean): Promise<void> {
+    await this.send('btw', { question, ...(recordId ? { recordId } : {}), ...(inject ? { inject } : {}) })
   }
 
   /** 取消运行中的侧问（recordId 省略 = 取消当前运行的那个）。返回是否真的取消了 */

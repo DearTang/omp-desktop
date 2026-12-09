@@ -62,9 +62,9 @@ fn default_port() -> u16 {
 }
 
 fn new_device_id() -> String {
-    use rand::RngCore;
+    use rand::Rng;
     let mut bytes = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     format!("desktop-{}", hex_bytes(&bytes))
 }
 
@@ -126,7 +126,9 @@ fn validate_host(host: &RemoteHost) -> Result<(), String> {
         return Err("主机名称必填且不能超过 80 个字符".into());
     }
     if !is_safe_token(&host.host) || host.host.starts_with('-') {
-        return Err("主机地址只能包含字母、数字、点、下划线、连字符或冒号，且不能以连字符开头".into());
+        return Err(
+            "主机地址只能包含字母、数字、点、下划线、连字符或冒号，且不能以连字符开头".into(),
+        );
     }
     if let Some(user) = &host.user {
         if !is_safe_token(user) || user.starts_with('-') {
@@ -186,7 +188,9 @@ fn load<R: Runtime>(app: &AppHandle<R>) -> Result<RemoteHostsFile, String> {
 fn load_locked<R: Runtime>(app: &AppHandle<R>) -> Result<RemoteHostsFile, String> {
     let path = settings_path(app)?;
     match fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| format!("远程主机配置损坏：{error}")),
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).map_err(|error| format!("远程主机配置损坏：{error}"))
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let config = default_hosts_file();
             save_locked(app, &config)?;
@@ -206,7 +210,8 @@ fn save_locked<R: Runtime>(app: &AppHandle<R>, config: &RemoteHostsFile) -> Resu
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| format!("创建远程主机配置目录失败：{error}"))?;
     }
-    let bytes = serde_json::to_vec_pretty(config).map_err(|error| format!("序列化远程主机配置失败：{error}"))?;
+    let bytes = serde_json::to_vec_pretty(config)
+        .map_err(|error| format!("序列化远程主机配置失败：{error}"))?;
     // 主机文件含服务器地址、用户名与私钥路径：按凭据文件口径收紧权限（Unix 0600）。
     atomic_write_credential(&path, &bytes)
 }
@@ -252,7 +257,12 @@ pub fn ssh_base(host: &RemoteHost) -> Command {
         .arg("UpdateHostKeys=no")
         .arg("-p")
         .arg(host.port.to_string());
-    if let Some(identity) = host.identity_file.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+    if let Some(identity) = host
+        .identity_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
         command.arg("-i").arg(identity);
     }
     command
@@ -260,9 +270,7 @@ pub fn ssh_base(host: &RemoteHost) -> Command {
 
 pub fn ssh_command(host: &RemoteHost, remote_args: &[String]) -> Command {
     let mut command = ssh_base(host);
-    command
-        .arg("--")
-        .arg(remote_destination(host));
+    command.arg("--").arg(remote_destination(host));
     // OpenSSH 把 argv 用空格拼成一行交给远端 shell，不会保留参数边界。
     // 因此每个参数先按 POSIX shell 规则转义，最后作为一个字符串发送。
     command.arg(
@@ -323,7 +331,10 @@ fn drain_pipe<R: std::io::Read + Send + 'static>(
                 overflowed = true;
             }
         }
-        Ok(PipeCapture { bytes: buffer, overflowed })
+        Ok(PipeCapture {
+            bytes: buffer,
+            overflowed,
+        })
     })
 }
 
@@ -337,7 +348,10 @@ fn join_pipe(
             .map_err(|error| format!("读取 ssh 输出失败：{error}"))
             .and_then(|capture| {
                 if capture.overflowed {
-                    Err(format!("SSH 输出超过 {} MB 上限", MAX_CAPTURE_BYTES / 1024 / 1024))
+                    Err(format!(
+                        "SSH 输出超过 {} MB 上限",
+                        MAX_CAPTURE_BYTES / 1024 / 1024
+                    ))
                 } else {
                     Ok(capture.bytes)
                 }
@@ -360,7 +374,11 @@ fn run_output_with_input_timeout(
     input: Option<Vec<u8>>,
     timeout: Duration,
 ) -> Result<Output, String> {
-    command.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
+    command.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -393,7 +411,11 @@ fn run_output_with_input_timeout(
                 }
                 let stdout = stdout?;
                 let stderr = stderr?;
-                return Ok(Output { status, stdout, stderr });
+                return Ok(Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
             }
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
             Ok(None) => {
@@ -444,7 +466,10 @@ pub fn recommended_version() -> Option<String> {
 }
 
 fn version_tuple(raw: &str) -> Option<(u64, u64, u64)> {
-    let value = raw.trim().trim_start_matches("omp/").trim_start_matches('v');
+    let value = raw
+        .trim()
+        .trim_start_matches("omp/")
+        .trim_start_matches('v');
     let core = value.split('-').next()?;
     let mut parts = core.split('.');
     let major = parts.next()?.parse().ok()?;
@@ -541,10 +566,11 @@ pub(crate) fn probe_remote(host: &RemoteHost) -> Result<RemoteProbe, String> {
         }
         None => None,
     };
-    let python3_valid = match run_output(ssh_command(host, &remote_shell_script("python3 --version"))) {
-        Ok(output) => Some(output.status.success()),
-        Err(_) => Some(false),
-    };
+    let python3_valid =
+        match run_output(ssh_command(host, &remote_shell_script("python3 --version"))) {
+            Ok(output) => Some(output.status.success()),
+            Err(_) => Some(false),
+        };
     let mut message = if workspace_valid == Some(false) {
         "远端工作区不存在或不可访问".to_string()
     } else {
@@ -879,7 +905,11 @@ pub async fn remote_host_list_dirs(
 }
 
 #[tauri::command]
-pub async fn remote_path_resolve(app: AppHandle, host_id: String, path: String) -> Result<String, String> {
+pub async fn remote_path_resolve(
+    app: AppHandle,
+    host_id: String,
+    path: String,
+) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let host = find_host(&app, &host_id)?;
         let path = normalize_remote_path(&path)?;
@@ -936,7 +966,14 @@ fn parse_ssh_config(text: &str) -> Vec<SshConfigHost> {
         match key.as_str() {
             "host" => {
                 if !aliases.is_empty() {
-                    push_ssh_host(&mut result, &aliases, &hostname, user.take(), port, identity.take());
+                    push_ssh_host(
+                        &mut result,
+                        &aliases,
+                        &hostname,
+                        user.take(),
+                        port,
+                        identity.take(),
+                    );
                 }
                 aliases = value.split_whitespace().map(str::to_string).collect();
                 hostname.clear();
@@ -969,7 +1006,11 @@ fn push_ssh_host(
         }
         result.push(SshConfigHost {
             alias: alias.clone(),
-            host: if hostname.is_empty() { alias.clone() } else { hostname.to_string() },
+            host: if hostname.is_empty() {
+                alias.clone()
+            } else {
+                hostname.to_string()
+            },
             user: user.clone(),
             port,
             identity_file: identity.clone(),
@@ -980,7 +1021,10 @@ fn push_ssh_host(
 pub fn workspace_lock_key(workspace: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(workspace.as_bytes());
-    digest[..16].iter().map(|byte| format!("{byte:02x}")).collect()
+    digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 pub fn lock_root() -> &'static str {
@@ -1024,7 +1068,11 @@ pub(crate) fn lease_guard_script() -> &'static str {
      }"
 }
 
-pub fn acquire_script(workspace: &str, owner_json: &str, owner_token: &str) -> Result<String, String> {
+pub fn acquire_script(
+    workspace: &str,
+    owner_json: &str,
+    owner_token: &str,
+) -> Result<String, String> {
     let lock = lock_dir(workspace);
     let owner = shell_quote(owner_json);
     let token = shell_quote(owner_token);
@@ -1092,11 +1140,9 @@ pub fn acquire_lease(
     let script = remote_shell_script(
         &acquire_script(workspace, owner_json, owner_token).map_err(LeaseError::Failed)?,
     );
-    acquire_lease_with(|| {
-        match run_output(ssh_command(host, &script)) {
-            Ok(output) => Ok((output.status.code(), output_text(&output))),
-            Err(error) => Err(error),
-        }
+    acquire_lease_with(|| match run_output(ssh_command(host, &script)) {
+        Ok(output) => Ok((output.status.code(), output_text(&output))),
+        Err(error) => Err(error),
     })
 }
 
@@ -1117,7 +1163,9 @@ where
                 last = text.trim().to_string();
                 if attempt + 1 < RETRIES {
                     // 退避 100→700ms：旧会话的远端清理要过 SSH，窗口通常在 1 秒内。
-                    std::thread::sleep(std::time::Duration::from_millis(100 * (attempt + 1) as u64));
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        100 * (attempt + 1) as u64,
+                    ));
                     continue;
                 }
             }
@@ -1168,7 +1216,11 @@ pub fn remote_path_setup(path: &str) -> String {
 
 pub fn workspace_exists(host: &RemoteHost, workspace: &str) -> Result<bool, String> {
     let script = format!("{}\ntest -d \"$_omp_path\"", remote_path_setup(workspace));
-    Ok(run_output(ssh_command(host, &remote_shell_script(&script)))?.status.success())
+    Ok(
+        run_output(ssh_command(host, &remote_shell_script(&script)))?
+            .status
+            .success(),
+    )
 }
 
 pub fn write_remote_text(host: &RemoteHost, path: &str, content: &str) -> Result<(), String> {
@@ -1219,13 +1271,22 @@ pub fn device_id<R: Runtime>(app: &AppHandle<R>) -> Result<String, String> {
 
 pub fn canonical_workspace_script(workspace: &str) -> Result<String, String> {
     let path = normalize_remote_path(workspace)?;
-    Ok(format!("{}\ncd \"$_omp_path\" && pwd -P", remote_path_setup(&path)))
+    Ok(format!(
+        "{}\ncd \"$_omp_path\" && pwd -P",
+        remote_path_setup(&path)
+    ))
 }
 
 pub fn canonical_workspace(host: &RemoteHost, workspace: &str) -> Result<String, String> {
-    let output = run_output(ssh_command(host, &remote_shell_script(&canonical_workspace_script(workspace)?)))?;
+    let output = run_output(ssh_command(
+        host,
+        &remote_shell_script(&canonical_workspace_script(workspace)?),
+    ))?;
     if !output.status.success() {
-        return Err(format!("无法规范化远端工作区路径：{}", output_error(&output)));
+        return Err(format!(
+            "无法规范化远端工作区路径：{}",
+            output_error(&output)
+        ));
     }
     let canonical = output_text(&output);
     let canonical = canonical.trim_end_matches(['\r', '\n']);
@@ -1250,7 +1311,10 @@ pub(crate) fn terminate_process_tree_script() -> &'static str {
 pub fn cleanup_lease(host: &RemoteHost, workspace: &str, owner_token: &str) -> Result<(), String> {
     let script = cleanup_script(workspace, owner_token);
     let output = run_output(ssh_command(host, &remote_shell_script(&script))).map_err(|error| {
-        log::warn!("清理远端工作区锁失败 host={} workspace={workspace}: {error}", host.name);
+        log::warn!(
+            "清理远端工作区锁失败 host={} workspace={workspace}: {error}",
+            host.name
+        );
         error
     })?;
     if output.status.success() {
@@ -1314,7 +1378,10 @@ pub fn force_release_lease(host: &RemoteHost, workspace: &str) -> Result<(), Str
     if output.status.success() {
         Ok(())
     } else {
-        Err(format!("工作区仍有活跃会话（PID {}），不能强制接管", output_text(&output).trim()))
+        Err(format!(
+            "工作区仍有活跃会话（PID {}），不能强制接管",
+            output_text(&output).trim()
+        ))
     }
 }
 
@@ -1390,7 +1457,8 @@ mod tests {
     fn run_output_with_input_times_out_without_hanging() {
         let mut command = Command::new("sh");
         command.arg("-c").arg("sleep 5");
-        let error = run_output_with_input_timeout(command, None, Duration::from_millis(50)).unwrap_err();
+        let error =
+            run_output_with_input_timeout(command, None, Duration::from_millis(50)).unwrap_err();
         assert!(error.contains("超时"), "{error}");
     }
 
@@ -1419,7 +1487,10 @@ mod tests {
 
     #[test]
     fn workspace_lock_is_stable_and_not_the_raw_path() {
-        assert_eq!(workspace_lock_key("/srv/app"), workspace_lock_key("/srv/app"));
+        assert_eq!(
+            workspace_lock_key("/srv/app"),
+            workspace_lock_key("/srv/app")
+        );
         assert_ne!(workspace_lock_key("/srv/app"), "/srv/app");
     }
 
@@ -1435,7 +1506,10 @@ mod tests {
             let home = std::env::temp_dir().join(format!(
                 "omp-lease-test-{}-{}-{}",
                 std::process::id(),
-                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
                 nonce
             ));
             let fixture = Self {
@@ -1447,7 +1521,9 @@ mod tests {
         }
 
         fn lock(&self) -> PathBuf {
-            self.home.join(".omp/agent/locks").join(format!("{}.lock", workspace_lock_key(&self.workspace)))
+            self.home
+                .join(".omp/agent/locks")
+                .join(format!("{}.lock", workspace_lock_key(&self.workspace)))
         }
 
         fn seed_owner(&self, owner: &str) {
@@ -1468,7 +1544,10 @@ mod tests {
             let mut lines = std::io::BufReader::new(holder.stdout.take().unwrap()).lines();
             let pid = lines.next().unwrap().unwrap().trim().to_string();
             let start = lines.next().unwrap().unwrap();
-            assert!(!pid.is_empty() && !start.trim().is_empty(), "测试 shell 未启动");
+            assert!(
+                !pid.is_empty() && !start.trim().is_empty(),
+                "测试 shell 未启动"
+            );
             (holder, pid, start)
         }
 
@@ -1499,34 +1578,57 @@ mod tests {
     }
 
     fn assert_exit(output: &Output, code: i32) {
-        assert_eq!(output.status.code(), Some(code), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
     fn lease_scripts_acquire_and_owner_release() {
         let fixture = LeaseFixture::new();
         let owner = r#"{"deviceId":"owner-a"}"#;
-        let acquired = fixture.run(&acquire_script(&fixture.workspace, owner, "session-a").unwrap());
+        let acquired =
+            fixture.run(&acquire_script(&fixture.workspace, owner, "session-a").unwrap());
         assert_exit(&acquired, 0);
         assert_eq!(acquired.stdout, b"acquired\n");
-        assert_eq!(fs::read_to_string(fixture.lock().join("owner.json")).unwrap(), owner);
+        assert_eq!(
+            fs::read_to_string(fixture.lock().join("owner.json")).unwrap(),
+            owner
+        );
         assert!(fixture.lock().join("pid").is_file());
-        assert_eq!(fs::read_to_string(fixture.lock().join("token")).unwrap(), "session-a");
+        assert_eq!(
+            fs::read_to_string(fixture.lock().join("token")).unwrap(),
+            "session-a"
+        );
 
-        assert_exit(&fixture.run(&release_script(&fixture.workspace, "session-a")), 0);
+        assert_exit(
+            &fixture.run(&release_script(&fixture.workspace, "session-a")),
+            0,
+        );
         assert!(!fixture.lock().exists());
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "Git Bash 无法稳定查看原生进程 PID；POSIX 远端脚本由 Unix 测试覆盖")]
+    #[cfg_attr(
+        windows,
+        ignore = "Git Bash 无法稳定查看原生进程 PID；POSIX 远端脚本由 Unix 测试覆盖"
+    )]
     fn lease_scripts_reject_lock_held_by_live_pid() {
         let fixture = LeaseFixture::new();
         let (mut holder, pid, start) = fixture.spawn_shell("sleep 30");
         fixture.seed_owner(r#"{"deviceId":"owner-a"}"#);
         fixture.seed_live_pid(&pid, &start);
 
-        let output = fixture.run(&acquire_script(&fixture.workspace, r#"{"deviceId":"owner-b"}"#, "session-b").unwrap());
-        let _ = Command::new("sh").arg("-c").arg(format!("kill {} 2>/dev/null || true", pid.trim())).status();
+        let output = fixture.run(
+            &acquire_script(&fixture.workspace, r#"{"deviceId":"owner-b"}"#, "session-b").unwrap(),
+        );
+        let _ = Command::new("sh")
+            .arg("-c")
+            .arg(format!("kill {} 2>/dev/null || true", pid.trim()))
+            .status();
         let _ = holder.wait();
         assert_exit(&output, 11);
         assert_eq!(output.stdout, format!("busy\t{}", pid).as_bytes());
@@ -1539,9 +1641,14 @@ mod tests {
         fixture.seed_owner(r#"{"deviceId":"owner-a"}"#);
         fs::write(fixture.lock().join("pid"), "99999999").unwrap();
 
-        let output = fixture.run(&acquire_script(&fixture.workspace, r#"{"deviceId":"owner-b"}"#, "session-b").unwrap());
+        let output = fixture.run(
+            &acquire_script(&fixture.workspace, r#"{"deviceId":"owner-b"}"#, "session-b").unwrap(),
+        );
         assert_exit(&output, 12);
-        assert_eq!(output.stdout, format!("stale\t{}\n", r#"{"deviceId":"owner-a"}"#).as_bytes());
+        assert_eq!(
+            output.stdout,
+            format!("stale\t{}\n", r#"{"deviceId":"owner-a"}"#).as_bytes()
+        );
         assert!(fixture.lock().exists());
     }
 
@@ -1551,8 +1658,14 @@ mod tests {
         fixture.seed_owner(r#"{"deviceId":"owner-a"}"#);
         fs::write(fixture.lock().join("pid"), "99999999").unwrap();
 
-        assert_exit(&fixture.run(&release_script(&fixture.workspace, "session-b")), 0);
-        assert_eq!(fs::read_to_string(fixture.lock().join("owner.json")).unwrap(), r#"{"deviceId":"owner-a"}"#);
+        assert_exit(
+            &fixture.run(&release_script(&fixture.workspace, "session-b")),
+            0,
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.lock().join("owner.json")).unwrap(),
+            r#"{"deviceId":"owner-a"}"#
+        );
         assert!(fixture.lock().join("pid").exists());
     }
 
@@ -1566,13 +1679,19 @@ mod tests {
                 fs::write(fixture.lock().join("pid"), pid).unwrap();
             }
 
-            let acquire = fixture.run(&acquire_script(&fixture.workspace, r#"{"deviceId":"owner-b"}"#, "session-b").unwrap());
+            let acquire = fixture.run(
+                &acquire_script(&fixture.workspace, r#"{"deviceId":"owner-b"}"#, "session-b")
+                    .unwrap(),
+            );
             assert_exit(&acquire, 11);
             assert_eq!(acquire.stdout, b"busy\tinitializing\n");
             let force = fixture.run(&force_release_script(&fixture.workspace));
             assert_exit(&force, 11);
             assert_eq!(force.stdout, b"busy\tinitializing\n");
-            assert_eq!(fs::read_to_string(fixture.lock().join("token")).unwrap(), "session-a");
+            assert_eq!(
+                fs::read_to_string(fixture.lock().join("token")).unwrap(),
+                "session-a"
+            );
         }
     }
 
@@ -1632,24 +1751,37 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "Git Bash 无法稳定查看原生进程 PID；POSIX 远端脚本由 Unix 测试覆盖")]
+    #[cfg_attr(
+        windows,
+        ignore = "Git Bash 无法稳定查看原生进程 PID；POSIX 远端脚本由 Unix 测试覆盖"
+    )]
     fn lease_cleanup_terminates_owned_process_and_releases() {
         let fixture = LeaseFixture::new();
         fixture.seed_owner(r#"{"deviceId":"owner-a"}"#);
         fs::write(fixture.lock().join("token"), "session-a").unwrap();
-        let (mut holder, pid, start) = fixture.spawn_shell("bash -c \"exec -a 'omp --mode rpc-ui' sleep 30\"");
+        let (mut holder, pid, start) =
+            fixture.spawn_shell("bash -c \"exec -a 'omp --mode rpc-ui' sleep 30\"");
         fixture.seed_owner(r#"{"deviceId":"owner-a"}"#);
         fixture.seed_live_pid(&pid, &start);
 
-        assert_exit(&fixture.run(&cleanup_script(&fixture.workspace, "session-a")), 0);
-        let status = Command::new("sh").arg("-c").arg(format!("kill -0 {} 2>/dev/null", pid.trim())).status();
+        assert_exit(
+            &fixture.run(&cleanup_script(&fixture.workspace, "session-a")),
+            0,
+        );
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg(format!("kill -0 {} 2>/dev/null", pid.trim()))
+            .status();
         assert_eq!(status.unwrap().code(), Some(1));
         assert!(!fixture.lock().exists());
         let _ = holder.wait();
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "Git Bash 无法稳定查看原生进程 PID；POSIX 远端脚本由 Unix 测试覆盖")]
+    #[cfg_attr(
+        windows,
+        ignore = "Git Bash 无法稳定查看原生进程 PID；POSIX 远端脚本由 Unix 测试覆盖"
+    )]
     fn lease_cleanup_terminates_owned_process_tree_and_releases() {
         let fixture = LeaseFixture::new();
         fixture.seed_owner(r#"{"deviceId":"owner-a"}"#);
@@ -1658,43 +1790,69 @@ mod tests {
         fixture.seed_live_pid(&pid, &start);
         let child = Command::new("sh")
             .arg("-c")
-            .arg(format!("ps -eo pid=,ppid= | awk -v p={pid} '$2 == p {{print $1}}'"))
+            .arg(format!(
+                "ps -eo pid=,ppid= | awk -v p={pid} '$2 == p {{print $1}}'"
+            ))
             .output()
             .unwrap();
         let descendant = String::from_utf8_lossy(&child.stdout).trim().to_string();
         assert!(!descendant.is_empty(), "测试必须真实启动子进程");
 
-        assert_exit(&fixture.run(&cleanup_script(&fixture.workspace, "session-a")), 0);
-        let status = Command::new("sh").arg("-c").arg(format!("kill -0 {} 2>/dev/null", pid.trim())).status();
+        assert_exit(
+            &fixture.run(&cleanup_script(&fixture.workspace, "session-a")),
+            0,
+        );
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg(format!("kill -0 {} 2>/dev/null", pid.trim()))
+            .status();
         assert_eq!(status.unwrap().code(), Some(1));
-        let descendant = Command::new("sh").arg("-c").arg(format!("kill -0 {descendant} 2>/dev/null")).status();
+        let descendant = Command::new("sh")
+            .arg("-c")
+            .arg(format!("kill -0 {descendant} 2>/dev/null"))
+            .status();
         assert_eq!(descendant.unwrap().code(), Some(1));
         assert!(!fixture.lock().exists());
         let _ = holder.wait();
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "Git Bash 无法稳定查看原生进程 PID；POSIX 远端脚本由 Unix 测试覆盖")]
+    #[cfg_attr(
+        windows,
+        ignore = "Git Bash 无法稳定查看原生进程 PID；POSIX 远端脚本由 Unix 测试覆盖"
+    )]
     fn lease_cleanup_refuses_reused_pid_of_unrelated_process() {
         let fixture = LeaseFixture::new();
         fixture.seed_owner(r#"{"deviceId":"owner-a"}"#);
         fs::write(fixture.lock().join("token"), "session-a").unwrap();
         let (mut holder, pid, _) = fixture.spawn_shell("sleep 30");
         fixture.seed_mismatched_pid(&pid);
-        assert_exit(&fixture.run(&cleanup_script(&fixture.workspace, "session-a")), 6);
-        assert!(Command::new("sh").arg("-c").arg(format!("kill -0 {pid} 2>/dev/null")).status().unwrap().success());
+        assert_exit(
+            &fixture.run(&cleanup_script(&fixture.workspace, "session-a")),
+            6,
+        );
+        assert!(Command::new("sh")
+            .arg("-c")
+            .arg(format!("kill -0 {pid} 2>/dev/null"))
+            .status()
+            .unwrap()
+            .success());
         let _ = holder.kill();
         let _ = holder.wait();
         assert!(fixture.lock().exists());
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "Git Bash 无法稳定查看原生进程 PID；POSIX 远端脚本由 Unix 测试覆盖")]
+    #[cfg_attr(
+        windows,
+        ignore = "Git Bash 无法稳定查看原生进程 PID；POSIX 远端脚本由 Unix 测试覆盖"
+    )]
     fn lease_cleanup_preserves_lock_taken_over_while_stopping() {
         let fixture = LeaseFixture::new();
         fixture.seed_owner(r#"{"deviceId":"owner-a"}"#);
         fs::write(fixture.lock().join("token"), "session-a").unwrap();
-        let (mut holder, pid, start) = fixture.spawn_shell("bash -c \"exec -a 'omp --mode rpc-ui' sleep 30\"");
+        let (mut holder, pid, start) =
+            fixture.spawn_shell("bash -c \"exec -a 'omp --mode rpc-ui' sleep 30\"");
         fixture.seed_live_pid(&pid, &start);
         let lock = fixture.lock();
         let harness = format!(
@@ -1719,7 +1877,10 @@ mod tests {
         let _ = holder.kill();
         let _ = holder.wait();
         assert_eq!(fs::read_to_string(lock.join("token")).unwrap(), "session-b");
-        assert_eq!(fs::read_to_string(lock.join("owner.json")).unwrap(), r#"{"deviceId":"owner-b"}"#);
+        assert_eq!(
+            fs::read_to_string(lock.join("owner.json")).unwrap(),
+            r#"{"deviceId":"owner-b"}"#
+        );
     }
 
     #[test]
@@ -1730,7 +1891,11 @@ mod tests {
             fs::write(fixture.lock().join("token"), "session-a").unwrap();
             fs::write(fixture.lock().join("pid"), "99999999").unwrap();
             let lock = fixture.lock();
-            let script = if force { force_release_script(&fixture.workspace) } else { release_script(&fixture.workspace, "session-a") };
+            let script = if force {
+                force_release_script(&fixture.workspace)
+            } else {
+                release_script(&fixture.workspace, "session-a")
+            };
             let harness = format!(
                 "mv() {{\n\
                    command mv \"$@\" || return $?\n\
@@ -1746,7 +1911,10 @@ mod tests {
             let output = fixture.run(&harness);
             assert_exit(&output, 0);
             assert_eq!(fs::read_to_string(lock.join("token")).unwrap(), "session-b");
-            assert_eq!(fs::read_to_string(lock.join("owner.json")).unwrap(), r#"{"deviceId":"owner-b"}"#);
+            assert_eq!(
+                fs::read_to_string(lock.join("owner.json")).unwrap(),
+                r#"{"deviceId":"owner-b"}"#
+            );
         }
     }
 
@@ -1772,7 +1940,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "Git Bash 无法稳定查看原生进程 PID；POSIX 远端脚本由 Unix 测试覆盖")]
+    #[cfg_attr(
+        windows,
+        ignore = "Git Bash 无法稳定查看原生进程 PID；POSIX 远端脚本由 Unix 测试覆盖"
+    )]
     fn force_release_script_rejects_live_pid() {
         let fixture = LeaseFixture::new();
         let (mut holder, pid, start) = fixture.spawn_shell("sleep 30");
@@ -1780,7 +1951,10 @@ mod tests {
         fixture.seed_live_pid(&pid, &start);
 
         let output = fixture.run(&force_release_script(&fixture.workspace));
-        let _ = Command::new("sh").arg("-c").arg(format!("kill {} 2>/dev/null || true", pid.trim())).status();
+        let _ = Command::new("sh")
+            .arg("-c")
+            .arg(format!("kill {} 2>/dev/null || true", pid.trim()))
+            .status();
         let _ = holder.wait();
         assert_exit(&output, 11);
         assert_eq!(output.stdout, format!("busy\t{}", pid).as_bytes());
@@ -1795,7 +1969,10 @@ mod tests {
 
         let output = fixture.run(&force_release_script(&fixture.workspace));
         assert_exit(&output, 0);
-        assert_eq!(output.stdout, format!("released\t{}\n", r#"{"deviceId":"owner-a"}"#).as_bytes());
+        assert_eq!(
+            output.stdout,
+            format!("released\t{}\n", r#"{"deviceId":"owner-a"}"#).as_bytes()
+        );
         assert!(!fixture.lock().exists());
     }
 

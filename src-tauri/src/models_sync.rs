@@ -64,8 +64,8 @@ pub fn encrypt_providers(root: &Yaml, passphrase: &str) -> Result<String, String
 /// 解密一段 base64 → `providers` 子树（YAML 值，可直接合并）。
 pub fn decrypt_providers(payload: &str, passphrase: &str) -> Result<Yaml, String> {
     let plain = decrypt_bytes(payload, passphrase)?;
-    let json: Value =
-        serde_json::from_slice(&plain).map_err(|error| format!("解密后的配置不是合法 JSON：{error}"))?;
+    let json: Value = serde_json::from_slice(&plain)
+        .map_err(|error| format!("解密后的配置不是合法 JSON：{error}"))?;
     to_yaml(&json)
 }
 
@@ -119,11 +119,16 @@ fn heal_guards(root: &mut Yaml) {
     };
     for (provider_key, node) in providers.iter_mut() {
         let provider_id = provider_key.as_str().unwrap_or_default().to_string();
-        let Some(models) = node.get_mut(models::key("models")).and_then(Yaml::as_sequence_mut) else {
+        let Some(models) = node
+            .get_mut(models::key("models"))
+            .and_then(Yaml::as_sequence_mut)
+        else {
             continue;
         };
         for model in models.iter_mut() {
-            let Some(map) = model.as_mapping_mut() else { continue };
+            let Some(map) = model.as_mapping_mut() else {
+                continue;
+            };
             let id = models::as_str(map.get(models::key("id")));
             if id.is_empty() {
                 continue;
@@ -215,8 +220,14 @@ providers:
     fn ciphertext_contains_no_plaintext_secrets() {
         let root = sample_root();
         let payload = encrypt_providers(&root, "passphrase-a").unwrap();
-        assert!(!payload.contains("sk-secret-key"), "密文里出现了明文 apiKey");
-        assert!(!payload.contains("gw.example.com"), "密文里出现了明文 baseUrl");
+        assert!(
+            !payload.contains("sk-secret-key"),
+            "密文里出现了明文 apiKey"
+        );
+        assert!(
+            !payload.contains("gw.example.com"),
+            "密文里出现了明文 baseUrl"
+        );
         // 解出来也不该是原文本身
         let raw = b64_decode(&payload).unwrap();
         let text = String::from_utf8_lossy(&raw);
@@ -294,8 +305,14 @@ shared:
         let providers = root.get("providers").unwrap().as_mapping().unwrap();
         // 同名段被整体替换：不是把 models 塞进旧段
         let shared = providers.get(models::key("shared")).unwrap();
-        assert_eq!(shared.get("baseUrl").and_then(Yaml::as_str), Some("https://new.example.com"));
-        assert!(shared.get("models").is_some(), "替换后应带上推送方的 models");
+        assert_eq!(
+            shared.get("baseUrl").and_then(Yaml::as_str),
+            Some("https://new.example.com")
+        );
+        assert!(
+            shared.get("models").is_some(),
+            "替换后应带上推送方的 models"
+        );
         // 本机独有项保留：合并语义不是全量替换
         assert!(providers.get(models::key("local-only")).is_some());
     }
@@ -402,7 +419,11 @@ providers:
             .and_then(|compat| compat.get("reasoningEffortMap"))
             .and_then(Yaml::as_mapping)
             .unwrap();
-        assert_eq!(effort.get("high").and_then(Yaml::as_str), Some("max"), "用户显式值不能被覆盖");
+        assert_eq!(
+            effort.get("high").and_then(Yaml::as_str),
+            Some("max"),
+            "用户显式值不能被覆盖"
+        );
         assert!(effort.get("low").is_none(), "不该混入恒等档位");
     }
 

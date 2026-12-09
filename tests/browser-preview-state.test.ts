@@ -8,7 +8,8 @@ function state(): SessionUiState {
     hudProcOpen: true, hudTerminalOpen: false, hudAgentsOpen: true, hudMyTerminalOpen: false,
     focusedAgentId: '', sideTabs: ['git'], sideTab: 'git', previewUrl: '', previewScreenshot: '',
     focusedRunId: '', focusedFilePath: '', focusedFileRoot: '', focusedFileLine: 0,
-    focusedFileEndLine: 0, fileDraftDirty: false, selectedSubagentId: '', forceExpanded: null,
+    focusedFileEndLine: 0, changePreselect: null, changeRequest: 0,
+    fileDraftDirty: false, selectedSubagentId: '', forceExpanded: null,
     infoBarExpanded: null, infoOpen: false, proseOnly: false, planNotes: {},
   }
 }

@@ -147,6 +147,37 @@ boom: something broke
       at ood (cli.js:1:2)`
     expect(errorLine(stderr)).toBe('boom: something broke')
   })
+
+  it('只剩 hook 信息行时没有退出原因：那是扩展日志，不是进程死因', () => {
+    // 实测：omp 19.4.9 因 RPC 输出 spool 超 128MiB 自行 exit(1)，stderr 只有 mem0 hook
+    // 的 console.error；修前弹窗文案是「会话进程已退出（code 1）：[mem0-bridge] recall 注入 4 条」
+    const stderr = '[mem0-bridge] recall 注入 4 条\n'
+    expect(errorLine(stderr)).toBe('')
+    expect(fallbackExitDetail(stderr)).toBe('')
+  })
+
+  it('hook 信息行在前、真错误在后：取真错误', () => {
+    const stderr = '[mem0-bridge] recall 注入 4 条\nerror: RPC output spool limit exceeded'
+    expect(errorLine(stderr)).toBe('RPC output spool limit exceeded')
+  })
+
+  it('hook 错误行与带方括号的扩展错误不会被当成普通日志过滤', () => {
+    expect(errorLine('[error] RPC output spool limit exceeded')).toBe('[error] RPC output spool limit exceeded')
+    expect(errorLine('[warn] upstream disconnected')).toBe('[warn] upstream disconnected')
+    expect(errorLine('[ollama] connect ECONNREFUSED')).toBe('[ollama] connect ECONNREFUSED')
+  })
+
+  it('hook 行里的 TypeError / unhandledRejection 也算错误原因', () => {
+    expect(errorLine('[ext] TypeError: cannot read properties of undefined')).toBe(
+      '[ext] TypeError: cannot read properties of undefined',
+    )
+    expect(errorLine('[ext] unhandledRejection: boom')).toBe('[ext] unhandledRejection: boom')
+  })
+
+  it('过滤只跳过 hook 行，不吞后续的普通错误文本', () => {
+    const stderr = '[mem0-bridge] recall 注入 4 条\nsome unrelated failure'
+    expect(errorLine(stderr)).toBe('some unrelated failure')
+  })
 })
 
 describe('restoreFailedModel', () => {

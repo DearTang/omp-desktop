@@ -118,7 +118,6 @@ fn compact_style(window: &tauri::WebviewWindow, width: f64, height: f64) {
                         log::warn!("float: 窗口样式收紧未生效（SetWindowPos 失败）");
                     }
                 }
-
             }
         }
     }
@@ -160,8 +159,12 @@ fn spawn_ball(app: tauri::AppHandle) -> Result<(), String> {
 /// 创建与每次显示都要走这里——球拖走后旧坐标就失效了。
 /// 面板高度随配额档位自适应后可能很高：贴住屏幕底缘，不让面板伸出屏幕。
 fn reposition_panel(app: &tauri::AppHandle, panel: &tauri::WebviewWindow) {
-    let Some(ball) = app.get_webview_window("float-ball") else { return };
-    let Ok(scale) = ball.scale_factor() else { return };
+    let Some(ball) = app.get_webview_window("float-ball") else {
+        return;
+    };
+    let Ok(scale) = ball.scale_factor() else {
+        return;
+    };
     if let (Ok(pos), Ok(size)) = (ball.outer_position(), ball.outer_size()) {
         let panel_w = 252.0 * scale;
         let x = if pos.x as f64 - panel_w - 8.0 > 0.0 {
@@ -316,14 +319,16 @@ pub fn float_panel_pinned() -> bool {
 /// 没有这个信号面板会在鼠标还在球上时把自己收掉。
 #[tauri::command]
 pub fn ball_enter(app: tauri::AppHandle) -> Result<(), String> {
-    app.emit("float://ball-enter", ()).map_err(|e| e.to_string())
+    app.emit("float://ball-enter", ())
+        .map_err(|e| e.to_string())
 }
 
 /// 球上鼠标离开 → 通知面板延迟隐藏（两窗跨域 hover 需经后端广播，
 /// 前端 JS emit 不保证投递到其他 webview）
 #[tauri::command]
 pub fn ball_leave(app: tauri::AppHandle) -> Result<(), String> {
-    app.emit("float://ball-leave", ()).map_err(|e| e.to_string())
+    app.emit("float://ball-leave", ())
+        .map_err(|e| e.to_string())
 }
 
 /* ---------- 拖动：全局输入监视（不依赖 webview 的按下事件） ----------
@@ -359,7 +364,8 @@ fn left_button_down() -> bool {
 /// 系统光标是否落在窗口矩形内（物理像素，与 `outer_position` 同坐标系）。
 #[cfg(windows)]
 fn cursor_inside(window: &tauri::WebviewWindow) -> bool {
-    let (Some((x, y)), Ok(pos), Ok(size)) = (cursor_pos(), window.outer_position(), window.outer_size())
+    let (Some((x, y)), Ok(pos), Ok(size)) =
+        (cursor_pos(), window.outer_position(), window.outer_size())
     else {
         return false;
     };
@@ -377,7 +383,8 @@ pub fn start_drag_watch(app: tauri::AppHandle) {
         std::thread::spawn(move || {
             use std::time::Duration;
             // (label, 窗口, 拖动起点窗口坐标, 拖动起点光标)
-            let mut drag: Option<(&'static str, tauri::WebviewWindow, (i32, i32), (i32, i32))> = None;
+            let mut drag: Option<(&'static str, tauri::WebviewWindow, (i32, i32), (i32, i32))> =
+                None;
             let mut was_down = false;
             loop {
                 std::thread::sleep(Duration::from_millis(16));

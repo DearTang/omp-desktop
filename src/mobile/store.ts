@@ -557,6 +557,22 @@ class MobileRemote {
   }
 
   /**
+   * 单向下发（`extension_ui_response`）：omp 不回该帧的响应，不能按请求等它 ——
+   * 远程端等满 180s 才 reject，既挂住 pending 表，又让界面收到一次没来由的失败。
+   * 投递成功即算完成，只有「尚未连接到桌面端」才失败。
+   */
+  private notify(tab: string, type: string, payload: Record<string, unknown> = {}): Promise<void> {
+    const transport = this.transport
+    if (!transport) return Promise.reject(new Error('尚未连接到桌面端'))
+    const envelope = buildEnvelope(type, payload, nextEnvelopeId(this.seq++, Date.now()))
+    // 未握手/断线时发送被静默丢弃；此时 resolve 会让界面把「已投递」当真。
+    if (!transport.sendToTab(tab, JSON.stringify(envelope))) {
+      return Promise.reject(new Error('尚未连接到桌面端'))
+    }
+    return Promise.resolve()
+  }
+
+  /**
    * 会话宿主适配器：把「一个远程会话」呈现成桌面组件认识的 `TranscriptHost`。
    *
    * 桌面组件（审批弹窗）原先吃 `OmpSession` 类，那个类的模块图会把 Tauri 命令层
@@ -831,7 +847,7 @@ class MobileRemote {
   respondUi(tab: string, requestId: string, fields: Record<string, unknown>): Promise<void> {
     const state = this.sessions.get(tab)
     if (state) state.uiRequests = state.uiRequests.filter((request) => request.id !== requestId)
-    return this.request(tab, 'extension_ui_response', { id: requestId, ...fields }).then(() => undefined)
+    return this.notify(tab, 'extension_ui_response', { id: requestId, ...fields })
   }
 
   /**

@@ -36,6 +36,7 @@ function daemonUnit(overrides: Partial<AppPerfDaemonUnit> = {}): AppPerfDaemonUn
     scopeKind: 'project',
     scopeName: 'F:/demo',
     pids: [1234],
+    workingSetBytes: 0,
     leases: 1,
     idleMs: 300_000,
     idleAt: null,
@@ -141,15 +142,19 @@ describe('资源占用面板', () => {
     expect(rowsAfter(wrapper, '各会话占用')).toHaveLength(10)
   })
 
-  it('daemon 单元独立展示租约、作用域和运行状态', () => {
+  it('daemon 单元独立展示租约、作用域、内存与运行状态', () => {
     const wrapper = mountPanel({
-      daemonUnits: [daemonUnit(), daemonUnit({ id: 'mcp-1', kind: 'mcp', label: 'mcp obsidian', leases: 0 })],
+      daemonUnits: [
+        daemonUnit(),
+        daemonUnit({ id: 'mcp-1', kind: 'mcp', label: 'mcp obsidian', leases: 0, workingSetBytes: 412 * 1024 * 1024 }),
+      ],
     })
     const rows = rowsAfter(wrapper, 'omp 共享服务（不计入上方总量）')
     expect(rows).toHaveLength(2)
     expect(rows[0]).toContain('语言服务 · typescript-language-server')
     expect(rows[0]).toContain('1 个租约')
     expect(rows[0]).toContain('|ready')
+    expect(rows[1]).toContain('412 MB')
     expect(wrapper.find('.perf-panel-row--daemon .perf-panel-name').attributes('title')).toBe('F:/demo · ready')
     expect(wrapper.find('.perf-panel-total').text()).toBe('4 GB')
   })

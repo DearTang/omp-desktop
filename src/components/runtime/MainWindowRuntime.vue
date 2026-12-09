@@ -18,9 +18,11 @@ import {
 import { useLocale } from '@/composables/useLocale'
 import { useOmpHealth } from '@/composables/useOmpHealth'
 import { usePluginUpdates } from '@/composables/usePluginUpdates'
+import { useTelemetry } from '@/composables/useTelemetry'
 import { logError } from '@/services/logger'
 import UiRequestDialog from '@/views/workbench/components/UiRequestDialog.vue'
 import OmpInstallGuideDialog from '@/components/OmpInstallGuideDialog/index.vue'
+import TelemetryConsentDialog from '@/components/TelemetryConsentDialog.vue'
 import { uiCarrierSession } from '@/services/omp/session-registry'
 
 defineOptions({ name: 'MainWindowRuntime' })
@@ -31,6 +33,7 @@ const authStore = useAuthStore()
 const settingsStore = useOmpSettingsStore()
 const health = useOmpHealth()
 const pluginUpdates = usePluginUpdates()
+const telemetry = useTelemetry()
 
 const AppUpdateNotice = defineAsyncComponent(() => import('@/components/AppUpdateNotice/index.vue'))
 // omp 安装 / 修复的进度卡：安装一开始引导对话框就收起，进度由这张左下角常驻卡接管
@@ -389,6 +392,7 @@ async function autoInstallOmpUpdate(): Promise<void> {
 }
 
 onMounted(() => {
+  if (isTauriRuntime() || import.meta.env.DEV) run('telemetry-status', telemetry.load())
   if (authStore.token) run('auth-fetch-me', authStore.fetchMe())
   run('omp-health', health.ensureNotified())
   run('plugin-updates', pluginUpdates.ensureNotified())
@@ -444,6 +448,7 @@ onBeforeUnmount(() => {
   </Teleport>
   <UiRequestDialog :session="uiCarrierSession" />
   <OmpInstallGuideDialog v-model="guideOpen" />
+  <TelemetryConsentDialog />
   <!-- 迁移中全屏遮罩：阻塞交互，明确告诉用户别关应用 -->
   <Teleport to="body">
     <div v-if="configMigrationBusy" class="omp-config-migrating-mask" role="status" aria-live="assertive">

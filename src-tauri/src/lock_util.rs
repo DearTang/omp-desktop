@@ -38,5 +38,7 @@ use std::sync::{Mutex, MutexGuard};
 /// 一次 panic 不该让子系统永久不可用——这与 `models.rs` / `context_files.rs`
 /// 里既有的 `unwrap_or_else(|poisoned| poisoned.into_inner())` 是同一个取舍。
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }

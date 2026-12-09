@@ -60,6 +60,7 @@ import AppImageViewer from '@/components/AppImageViewer.vue'
 import SlashCommandMenu from './SlashCommandMenu.vue'
 import ComposerTextarea from './ComposerTextarea.vue'
 import FileMentionMenu from './FileMentionMenu.vue'
+import SessionChangesPill from './SessionChangesPill.vue'
 import { fileMentionListboxId, fileMentionOptionId, useFileMentions } from './use-file-mentions'
 import QueueEditDialog from './QueueEditDialog.vue'
 import QueueConsolidationDialog from './QueueConsolidationDialog.vue'
@@ -97,6 +98,8 @@ const props = defineProps<{
   taskId?: string
   /** 远端会话的文件域；有值时 @ 搜索只查服务器。 */
   remoteScope?: RemoteFileScope
+  /** 工作台共享的会话变更统计；胶囊与副窗口读同一份结果。 */
+  sessionChanges?: import('../composables/use-session-changes').SessionChangesView
   ready?: boolean
   /** 斜杠命令面板的高度天花板（会话态传顶部项目行），透传给 SlashCommandMenu */
   menuCeiling?: HTMLElement | null
@@ -146,6 +149,8 @@ const emit = defineEmits<{
   'manage-models': []
   /** 展开底部终端面板（「我的终端」计数芯片；面板已开着则由宿主聚焦） */
   'open-terminal': []
+  'open-session-changes': []
+  'open-session-change': [root: string, path: string]
   /** 把当前会话存成流程（宿主打开流程库并预填编辑器） */
   'save-flow': []
 }>()
@@ -1976,6 +1981,14 @@ defineExpose({
     <div v-if="$slots.prompts" class="composer-prompts">
       <slot name="prompts" />
     </div>
+
+    <SessionChangesPill
+      v-if="sessionChanges && sessionChanges.changes.changes.length"
+      :changes="sessionChanges"
+      :workspace="remoteScope?.workspace ?? session?.cwd"
+      @open-all="emit('open-session-changes')"
+      @open-file="(root, path) => emit('open-session-change', root, path)"
+    />
 
     <!-- 目标模式（goal）：常驻挂载（内部仅在已有目标时渲染芯片）；
          无目标时点下方控件行的目标按钮即可新建。 -->

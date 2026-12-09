@@ -7,12 +7,16 @@ const bridge = vi.hoisted(() => ({
   invokeCommand: vi.fn<(cmd: string, args?: Record<string, unknown>) => Promise<void>>(),
 }))
 
+
 vi.mock('@/api/omp/bridge', () => ({
   isTauriRuntime: () => bridge.tauri,
   canInvokeCommands: () => bridge.bridged,
   getTauriWindowLabel: () => bridge.label,
   invokeCommand: bridge.invokeCommand,
 }))
+
+// 错误上报属于独立服务；本测试只验证日志聚合行为，不启动网络调用。
+vi.mock('@/services/omp/telemetry-errors', () => ({ reportTelemetryError: vi.fn() }))
 
 const plugin = vi.hoisted(() => ({
   debug: vi.fn<(line: string) => Promise<void>>(),

@@ -16,6 +16,17 @@ import ExpertLibraryDialog from './ExpertLibraryDialog.vue'
 const { t } = useLocale()
 const settings = useOmpSettingsStore()
 
+/** 编辑对话框的草稿（字符串形态便于直接绑定输入框；保存时再拆成列表） */
+interface SubagentDraftForm {
+  name: string
+  description: string
+  tools: string
+  model: string
+  mcp: string
+  skills: string
+  systemPrompt: string
+}
+
 const entries = ref<SubagentEntry[]>([])
 const loading = ref(false)
 const loadError = ref('')
@@ -26,7 +37,7 @@ const libraryOpen = ref(false)
 
 const dialogVisible = ref(false)
 const editing = ref<SubagentEntry | null>(null)
-const draft = ref({ name: '', description: '', tools: '', model: '', systemPrompt: '' })
+const draft = ref<SubagentDraftForm>({ name: '', description: '', tools: '', model: '', mcp: '', skills: '', systemPrompt: '' })
 
 const sourceOptions = computed(() => {
   const present = new Set(entries.value.map((entry) => entry.source))
@@ -94,7 +105,7 @@ async function refresh() {
 
 function openCreate() {
   editing.value = null
-  draft.value = { name: '', description: '', tools: '', model: '', systemPrompt: '' }
+  draft.value = { name: '', description: '', tools: '', model: '', mcp: '', skills: '', systemPrompt: '' }
   dialogVisible.value = true
 }
 
@@ -105,6 +116,8 @@ function openEdit(entry: SubagentEntry) {
     description: entry.description,
     tools: entry.tools.join(', '),
     model: entry.model ?? '',
+    mcp: entry.mcp ?? '',
+    skills: entry.skills ?? '',
     systemPrompt: entry.systemPrompt,
   }
   dialogVisible.value = true
@@ -123,6 +136,8 @@ async function confirmSave() {
       description,
       tools: draft.value.tools.split(/[,，]/).map((tool) => tool.trim()).filter(Boolean),
       model: draft.value.model.trim() || undefined,
+      mcp: draft.value.mcp.trim() || undefined,
+      skills: draft.value.skills.trim() || undefined,
       systemPrompt: draft.value.systemPrompt,
       // 编辑既有条目时把 GUI 表达不了的字段原样带回：Rust 侧整份重写文件，
       // 缺省即抹掉（专家团主理人的 spawns、思考等级都在这里）
@@ -251,6 +266,12 @@ async function remove(entry: SubagentEntry) {
         </el-form-item>
         <el-form-item :label="t('omp.subagentModel')">
           <el-input v-model="draft.model" :placeholder="t('omp.subagentModelPlaceholder')" />
+        </el-form-item>
+        <el-form-item :label="t('omp.subagentMcp')">
+          <el-input v-model="draft.mcp" :placeholder="t('omp.subagentMcpPlaceholder')" />
+        </el-form-item>
+        <el-form-item :label="t('omp.subagentSkills')">
+          <el-input v-model="draft.skills" :placeholder="t('omp.subagentSkillsPlaceholder')" />
         </el-form-item>
         <el-form-item :label="t('omp.subagentPrompt')">
           <el-input v-model="draft.systemPrompt" type="textarea" :rows="7" :placeholder="t('omp.subagentPromptPlaceholder')" />

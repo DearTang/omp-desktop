@@ -408,25 +408,8 @@ fn hosts(text: &str) -> Vec<Span> {
 
 /// 常见文件扩展名。结构上与域名不可区分，但文件名不是敏感信息。
 const FILE_EXTENSIONS: [&str; 19] = [
-    "js",
-    "mjs",
-    "cjs",
-    "ts",
-    "json",
-    "jsonl",
-    "yml",
-    "yaml",
-    "toml",
-    "log",
-    "txt",
-    "md",
-    "vue",
-    "rs",
-    "exe",
-    "dll",
-    "html",
-    "bak",
-    "tmp",
+    "js", "mjs", "cjs", "ts", "json", "jsonl", "yml", "yaml", "toml", "log", "txt", "md", "vue",
+    "rs", "exe", "dll", "html", "bak", "tmp",
 ];
 
 fn is_file_extension(label: &str) -> bool {
@@ -643,7 +626,9 @@ mod tests {
         let out = scrub("远程控制：连接 relay wss://relay.example.com:1688/ws");
         assert!(!out.contains("relay.example.com"), "内部域名应遮：{out}");
         let out = scrub("git 命令：commit -m release: v1.2.3（cwd=F:\\projects\\x）");
-        assert_eq!(out, "git 命令：commit -m release: v1.2.3（cwd=F:\\projects\\x）");
+        assert_eq!(
+            out,
+            "git 命令：commit -m release: v1.2.3（cwd=F:\\projects\\x）"
+        );
     }
 }
-

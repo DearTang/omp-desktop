@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,8 +18,8 @@ use crate::approval_overlay::OverlayLockExt;
 use crate::lock_util::lock;
 use crate::remote_host::{self, RemoteHost};
 use crate::session_process::{
-    spawn_omp_session, spawn_remote_omp_session, spawn_session_command, SessionChildStdin, SessionExit,
-    SessionJob, SessionProcess, SessionSpawn,
+    spawn_omp_session, spawn_remote_omp_session, spawn_session_command, SessionChildStdin,
+    SessionExit, SessionJob, SessionProcess, SessionSpawn,
 };
 
 #[derive(Debug, Clone)]
@@ -46,12 +47,19 @@ impl RemoteSessionMeta {
             }
         }
         let mut cleaned = removed;
-        if let Err(error) = remote_host::cleanup_lease(&self.host, &self.workspace, &self.owner_token) {
+        if let Err(error) =
+            remote_host::cleanup_lease(&self.host, &self.workspace, &self.owner_token)
+        {
             cleaned = false;
             // 保留一次重试：远端临时不可达时，不让清理标记永久吞掉失败。
             log::warn!("远端会话清理失败，将重试一次：{error}");
-            if let Err(retry) = remote_host::cleanup_lease(&self.host, &self.workspace, &self.owner_token) {
-                log::error!("远端会话清理重试仍失败 workspace={}: {retry}", self.workspace);
+            if let Err(retry) =
+                remote_host::cleanup_lease(&self.host, &self.workspace, &self.owner_token)
+            {
+                log::error!(
+                    "远端会话清理重试仍失败 workspace={}: {retry}",
+                    self.workspace
+                );
             } else {
                 cleaned = removed;
             }
@@ -322,8 +330,11 @@ impl MessageUpdateCoalescer {
             }
         }
         let held_len = self.pending.as_ref().map_or(0, String::len);
-        let interval_ms = (held_len as u64 / 1000).clamp(COALESCE_MIN_INTERVAL_MS, COALESCE_MAX_INTERVAL_MS);
-        let held_ms = self.pending_since.map_or(0, |at| now.saturating_duration_since(at).as_millis() as u64);
+        let interval_ms =
+            (held_len as u64 / 1000).clamp(COALESCE_MIN_INTERVAL_MS, COALESCE_MAX_INTERVAL_MS);
+        let held_ms = self
+            .pending_since
+            .map_or(0, |at| now.saturating_duration_since(at).as_millis() as u64);
         if held_ms >= interval_ms || self.dropped_bytes >= COALESCE_DROP_CAP_BYTES {
             self.flush(emit);
         }
@@ -335,6 +346,53 @@ impl MessageUpdateCoalescer {
         }
         self.pending_since = None;
         self.dropped_bytes = 0;
+    }
+}
+
+/// 读线程 → GUI 投递线程的队列项。
+enum Outgoing {
+    Frame(String),
+    Log(String),
+}
+
+/// 投递队列容量。合流后 message_update 约 8 帧/秒，512 帧可扛约一分钟的 GUI 卡顿；
+/// 按 39KB 中位帧计，队列内存上限约 20MB。
+const OUTGOING_QUEUE_CAPACITY: usize = 512;
+
+/// 起一个 GUI 投递线程并返回入队端。
+///
+/// 为什么必须解耦：`app.emit_to` 要拿 Tauri 的 webview 读锁与 JS 监听表锁，主线程
+/// 卡住（大会话重建、WebView2 脚本积压）时，读线程会跟着停在 emit 上，不再消费
+/// omp 的 stdout。omp 的 RPC 输出在写流 backpressure 时转存磁盘，未投递字节超过
+/// 128MiB 就 `process.exit(1)`——界面表现为「会话进程已退出（code 1）」，且 stderr
+/// 里没有任何错误可展示（2026-12-09 实测：同一会话恢复后 46–58 秒内必退）。
+fn spawn_frame_dispatcher(app: AppHandle, tab_id: String) -> SyncSender<Outgoing> {
+    let (tx, rx) = sync_channel::<Outgoing>(OUTGOING_QUEUE_CAPACITY);
+    thread::spawn(move || {
+        for item in rx {
+            match item {
+                Outgoing::Frame(line) => emit_frame(&app, &tab_id, &line),
+                Outgoing::Log(line) => emit_log(&app, &tab_id, &line),
+            }
+        }
+    });
+    tx
+}
+
+/// 入队一条投递项。队列满 = GUI 已经卡住：message_update 与 stderr 日志直接丢弃
+/// （前者由合流器保证只保留最新全量帧，最终内容由 message_end 兜底；后者只是诊断
+/// 文本），其余帧阻塞等待——工具卡终态、审批请求这类帧丢了会让界面与引擎分叉。
+fn enqueue_outgoing(tx: &SyncSender<Outgoing>, item: Outgoing) {
+    match tx.try_send(item) {
+        Ok(()) => {}
+        Err(TrySendError::Full(item)) => match item {
+            Outgoing::Log(_) => {}
+            Outgoing::Frame(line) if line.starts_with(MESSAGE_UPDATE_PREFIX) => {}
+            other => {
+                let _ = tx.send(other);
+            }
+        },
+        Err(TrySendError::Disconnected(_)) => {}
     }
 }
 
@@ -513,7 +571,10 @@ pub(crate) fn start_agent_process(
             .unwrap_or("-")
     );
 
-    let remote = match (options.remote_host_id.as_deref(), options.remote_workspace.as_deref()) {
+    let remote = match (
+        options.remote_host_id.as_deref(),
+        options.remote_workspace.as_deref(),
+    ) {
         (Some(host_id), Some(workspace)) => Some((host_id, workspace)),
         (None, None) => None,
         _ => return Err("远程会话必须同时提供主机与远端工作区".into()),
@@ -528,7 +589,10 @@ pub(crate) fn start_agent_process(
         let workspace = remote_host::canonical_workspace(&host, remote_workspace)?;
         let probe = remote_host::probe_remote(&host)?;
         if !probe.ok {
-            return Err(format!("远程连接失败（{}）：{}", probe.stage, probe.message));
+            return Err(format!(
+                "远程连接失败（{}）：{}",
+                probe.stage, probe.message
+            ));
         }
         if !remote_host::workspace_exists(&host, &workspace)? {
             return Err(format!("远端工作区不存在或不可访问：{workspace}"));
@@ -662,32 +726,32 @@ pub(crate) fn start_agent_process(
     let guard_env: Vec<(&str, &str)> = if remote_host.is_some() {
         Vec::new()
     } else {
-    match crate::path_guard::normalize_guard_paths(
-        options.guard_paths.as_deref(),
-    ) {
-        Some(json) => {
-            let extension = crate::path_guard::ensure_extension(&app)?;
-            args.push(crate::path_guard::extension_flag(&extension));
-            // 护栏「配了却不生效」最难查，这里留一条可 grep 的记录：扩展挂了没、允许了几条
-            let count = serde_json::from_str::<Vec<String>>(json).map(|list| list.len()).unwrap_or(0);
-            let locale = options
-                .guard_locale
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty());
-            log::info!(
-                "路径护栏已挂载 tab={tab_id} 扩展={} 允许路径 {count} 条 语言={}",
-                extension.display(),
-                locale.unwrap_or("(默认中文)")
-            );
-            let mut env = vec![(crate::path_guard::GUARD_ENV_KEY, json)];
-            if let Some(locale) = locale {
-                env.push((crate::path_guard::GUARD_LOCALE_ENV_KEY, locale));
+        match crate::path_guard::normalize_guard_paths(options.guard_paths.as_deref()) {
+            Some(json) => {
+                let extension = crate::path_guard::ensure_extension(&app)?;
+                args.push(crate::path_guard::extension_flag(&extension));
+                // 护栏「配了却不生效」最难查，这里留一条可 grep 的记录：扩展挂了没、允许了几条
+                let count = serde_json::from_str::<Vec<String>>(json)
+                    .map(|list| list.len())
+                    .unwrap_or(0);
+                let locale = options
+                    .guard_locale
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                log::info!(
+                    "路径护栏已挂载 tab={tab_id} 扩展={} 允许路径 {count} 条 语言={}",
+                    extension.display(),
+                    locale.unwrap_or("(默认中文)")
+                );
+                let mut env = vec![(crate::path_guard::GUARD_ENV_KEY, json)];
+                if let Some(locale) = locale {
+                    env.push((crate::path_guard::GUARD_LOCALE_ENV_KEY, locale));
+                }
+                env
             }
-            env
+            None => Vec::new(),
         }
-        None => Vec::new(),
-    }
     };
     // 本机路径护栏未挂载；远端沿用服务器自己的规则，静默降级会误导用户。
     if remote_host.is_some() {
@@ -759,7 +823,7 @@ pub(crate) fn start_agent_process(
     let remote_meta = if let Some((host, workspace)) = &remote_host {
         let device_id = remote_host::device_id(app)?;
         let mut token_bytes = [0u8; 16];
-        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut token_bytes);
+        rand::Rng::fill_bytes(&mut rand::rng(), &mut token_bytes);
         let owner_token = remote_host::hex_bytes(&token_bytes);
         let owner_json = serde_json::json!({
             "deviceId": device_id,
@@ -777,14 +841,17 @@ pub(crate) fn start_agent_process(
                     return Err("[remote-lease-stale] 检测到残留工作区锁。请确认原会话已结束后重试并选择接管".to_string());
                 }
                 remote_host::force_release_lease(host, workspace)?;
-                remote_host::acquire_lease(host, workspace, &owner_json, &owner_token)
-                    .map_err(|error| match error {
+                remote_host::acquire_lease(host, workspace, &owner_json, &owner_token).map_err(
+                    |error| match error {
                         remote_host::LeaseError::Busy(detail) => {
                             format!("接管工作区失败：原会话仍可能处于活跃状态{detail}")
                         }
-                        remote_host::LeaseError::Stale => "接管工作区失败：残留锁未能释放".to_string(),
+                        remote_host::LeaseError::Stale => {
+                            "接管工作区失败：残留锁未能释放".to_string()
+                        }
                         remote_host::LeaseError::Failed(error) => error,
-                    })?;
+                    },
+                )?;
             }
             Err(remote_host::LeaseError::Busy(detail)) => {
                 return Err(format!(
@@ -864,7 +931,10 @@ pub(crate) fn start_agent_process(
         let path = if let Some(remote) = &remote_meta {
             use sha2::{Digest, Sha256};
             let digest = Sha256::digest(tab_id.as_bytes());
-            let key: String = digest[..16].iter().map(|byte| format!("{byte:02x}")).collect();
+            let key: String = digest[..16]
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
             let path = format!("~/.omp/agent/session-injects/{key}.ompdesktop.txt");
             if let Err(error) = remote_host::write_remote_text(&remote.host, &path, text) {
                 if let Err(cleanup) = remote_host::remove_remote_text(&remote.host, &path) {
@@ -985,16 +1055,23 @@ pub(crate) fn start_agent_process(
         pending_since: None,
         dropped_bytes: 0,
     });
+    // GUI 投递线程：读流线程只入队（见 spawn_frame_dispatcher 的注释）。workflow
+    // actor 的帧不投 UI，不需要线程与队列。
+    let outgoing = (!workflow_actor).then(|| spawn_frame_dispatcher(app.clone(), tab_id.clone()));
+
+    let frame_tx = outgoing.clone();
     pipe_lines(
         app.clone(),
         tab_id.clone(),
         stdout,
-        move |app, tab, line| {
-            if !workflow_actor {
+        move |_app, _tab, line| {
+            if let Some(tx) = &frame_tx {
                 // 锁冲突（不该发生）时退化为直传：宁可多发，不可丢帧
                 match frame_coalescer.try_lock() {
-                    Ok(mut coalescer) => coalescer.push(line, Instant::now(), &mut |l| emit_frame(app, tab, l)),
-                    Err(_) => emit_frame(app, tab, line),
+                    Ok(mut coalescer) => coalescer.push(line, Instant::now(), &mut |l| {
+                        enqueue_outgoing(tx, Outgoing::Frame(l.to_string()))
+                    }),
+                    Err(_) => enqueue_outgoing(tx, Outgoing::Frame(line.to_string())),
                 }
             }
             if let Some(observer) = &stdout_observer {
@@ -1002,20 +1079,18 @@ pub(crate) fn start_agent_process(
             }
         },
     );
-    pipe_lines(
-        app.clone(),
-        tab_id.clone(),
-        stderr,
-        {
-            let tail = stderr_tail.clone();
-            move |app, tab, line| {
-                tail.push(line);
-                if !workflow_actor {
-                    emit_log(app, tab, line);
-                }
+    pipe_lines(app.clone(), tab_id.clone(), stderr, {
+        let tail = stderr_tail.clone();
+        let log_tx = outgoing.clone();
+        move |_app, _tab, line| {
+            tail.push(line);
+            if let Some(tx) = &log_tx {
+                // 截断留在读线程：Log 项进队列后可能滞留，1MiB 的单行不该整条进内存
+                let clipped: String = line.chars().take(400).collect();
+                enqueue_outgoing(tx, Outgoing::Log(clipped));
             }
-        },
-    );
+        }
+    });
 
     // 退出监视：短持有锁轮询，避免阻塞 kill 命令；watcher 不持有 Job。
     let watch_child = Arc::clone(&child);
@@ -1132,15 +1207,31 @@ fn stop_agent_process_inner(registry: &AgentRegistry, tab_id: &str, graceful: bo
     if let Some(process) = process {
         process.notify_exit(None);
         if graceful && close_stdin(&process) {
-            log::info!("会话 stdin 已关闭，等待 omp 正常释放 tab={tab_id} pid={}", process.pid);
-            if wait_until(process.pid, GRACEFUL_STOP_TIMEOUT, || process_exited(&process), "omp 优雅退出") {
+            log::info!(
+                "会话 stdin 已关闭，等待 omp 正常释放 tab={tab_id} pid={}",
+                process.pid
+            );
+            if wait_until(
+                process.pid,
+                GRACEFUL_STOP_TIMEOUT,
+                || process_exited(&process),
+                "omp 优雅退出",
+            ) {
                 terminate_process(&process);
                 // 根进程已退出时不能再用 job_empty：Job 最后一个句柄随 process 释放，
                 // Windows 会异步回收后代，此时查询仍可能短暂报告活动进程。
-                wait_until(process.pid, STOP_WAIT_TIMEOUT, || job_empty(&process.job, process.pid), "omp 会话整树释放");
+                wait_until(
+                    process.pid,
+                    STOP_WAIT_TIMEOUT,
+                    || job_empty(&process.job, process.pid),
+                    "omp 会话整树释放",
+                );
                 return true;
             }
-            log::warn!("会话优雅退出超时，改为强制终止 tab={tab_id} pid={}", process.pid);
+            log::warn!(
+                "会话优雅退出超时，改为强制终止 tab={tab_id} pid={}",
+                process.pid
+            );
         }
         terminate_process(&process);
         wait_for_release(&process, STOP_WAIT_TIMEOUT);
@@ -1224,8 +1315,12 @@ pub async fn agent_start(
             let stdout_tab = remote_tab.clone();
             let exit_tab = remote_tab;
             AgentObservers {
-                on_stdout: Some(Arc::new(move |line: String| hub.on_agent_frame(&stdout_tab, &line))),
-                on_exit: Some(Arc::new(move |code: Option<i32>| exit_hub.on_agent_exit(&exit_tab, code))),
+                on_stdout: Some(Arc::new(move |line: String| {
+                    hub.on_agent_frame(&stdout_tab, &line)
+                })),
+                on_exit: Some(Arc::new(move |code: Option<i32>| {
+                    exit_hub.on_agent_exit(&exit_tab, code)
+                })),
             }
         };
         start_agent_process(
@@ -1382,7 +1477,10 @@ fn wait_for_release(process: &AgentProcess, timeout: std::time::Duration) -> boo
             return true;
         }
         if std::time::Instant::now() >= deadline {
-            log::warn!("等待 omp 会话整树释放超时 pid={}（{timeout:?}）", process.pid);
+            log::warn!(
+                "等待 omp 会话整树释放超时 pid={}（{timeout:?}）",
+                process.pid
+            );
             return false;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -1475,11 +1573,24 @@ mod tests {
         };
 
         assert!(close_stdin(&agent), "应关闭 stdin");
-        assert!(wait_until(agent.pid, Duration::from_secs(5), || process_exited(&agent), "EOF 退出"), "EOF 后进程应自行退出");
+        assert!(
+            wait_until(
+                agent.pid,
+                Duration::from_secs(5),
+                || process_exited(&agent),
+                "EOF 退出"
+            ),
+            "EOF 后进程应自行退出"
+        );
         // 进程退出与 Job 计数清零不是同一时刻（句柄全部关闭前仍计入 active），
         // 这里等它最终清空，而不是在退出瞬间立即断言。
         assert!(
-            wait_until(agent.pid, Duration::from_secs(5), || job_empty(&agent.job, agent.pid), "Job 释放"),
+            wait_until(
+                agent.pid,
+                Duration::from_secs(5),
+                || job_empty(&agent.job, agent.pid),
+                "Job 释放"
+            ),
             "进程退出后 Job 应清空"
         );
     }
@@ -1513,8 +1624,14 @@ mod tests {
         let mut out: Vec<String> = Vec::new();
         let now = Instant::now();
         coalescer.push(&mu_line(10), now, &mut |l| out.push(l.to_string()));
-        coalescer.push("{\"type\":\"message_end\"}", now, &mut |l| out.push(l.to_string()));
-        assert_eq!(out.len(), 2, "message_end 前必须先冲掉扣住的 message_update");
+        coalescer.push("{\"type\":\"message_end\"}", now, &mut |l| {
+            out.push(l.to_string())
+        });
+        assert_eq!(
+            out.len(),
+            2,
+            "message_end 前必须先冲掉扣住的 message_update"
+        );
         assert!(out[0].starts_with(MESSAGE_UPDATE_PREFIX));
         assert!(out[1].starts_with("{\"type\":\"message_end\""));
     }
@@ -1530,13 +1647,23 @@ mod tests {
         let mut out: Vec<String> = Vec::new();
         // 200KB 的帧 → interval = 200ms（在 120~2000 区间内）
         let first = Instant::now();
-        coalescer.push(&mu_line(200 * 1024), first, &mut |l| out.push(l.to_string()));
+        coalescer.push(&mu_line(200 * 1024), first, &mut |l| {
+            out.push(l.to_string())
+        });
         assert!(out.is_empty(), "刚扣住时不得冲刷");
         // +150ms：未到 200ms，继续扣
-        coalescer.push(&mu_line(200 * 1024), first + Duration::from_millis(150), &mut |l| out.push(l.to_string()));
+        coalescer.push(
+            &mu_line(200 * 1024),
+            first + Duration::from_millis(150),
+            &mut |l| out.push(l.to_string()),
+        );
         assert!(out.is_empty());
         // +250ms（自扣住起）：超过 200ms → 冲刷，且只剩最新一帧
-        coalescer.push(&mu_line(200 * 1024), first + Duration::from_millis(250), &mut |l| out.push(l.to_string()));
+        coalescer.push(
+            &mu_line(200 * 1024),
+            first + Duration::from_millis(250),
+            &mut |l| out.push(l.to_string()),
+        );
         assert_eq!(out.len(), 1);
     }
 
@@ -1570,10 +1697,69 @@ mod tests {
         let mut out: Vec<String> = Vec::new();
         let now = Instant::now();
         coalescer.push(&mu_line(10), now, &mut |l| out.push(l.to_string()));
-        coalescer.push("{\"type\":\"unknown\", \"x\":1}", now, &mut |l| out.push(l.to_string()));
+        coalescer.push("{\"type\":\"unknown\", \"x\":1}", now, &mut |l| {
+            out.push(l.to_string())
+        });
         assert_eq!(out.len(), 2);
         // 再来一个不以预期前缀开头但确是 message_update 语义的行（key 序变了）：直传不合并
-        coalescer.push("{\"message\":{\"content\":[]},\"type\":\"message_update\"}", now, &mut |l| out.push(l.to_string()));
+        coalescer.push(
+            "{\"message\":{\"content\":[]},\"type\":\"message_update\"}",
+            now,
+            &mut |l| out.push(l.to_string()),
+        );
         assert_eq!(out.len(), 3, "前缀不命中时必须直传，不能吞帧");
+    }
+
+    /// GUI 卡住（投递队列满）时 message_update 必须丢弃而不是阻塞读线程：
+    /// 读线程一停，omp 的 RPC 输出 spool 就会涨到 128MiB 上限并杀掉会话。
+    #[test]
+    fn full_outgoing_queue_drops_message_update() {
+        let (tx, rx) = sync_channel::<Outgoing>(1);
+        enqueue_outgoing(&tx, Outgoing::Frame("{\"type\":\"message_end\"}".into()));
+        enqueue_outgoing(
+            &tx,
+            Outgoing::Frame(String::from(MESSAGE_UPDATE_PREFIX) + "}"),
+        );
+        match rx.recv() {
+            Ok(Outgoing::Frame(line)) => {
+                assert!(line.starts_with("{\"type\":\"message_end\""))
+            }
+            _ => panic!("应先取到 message_end"),
+        }
+        assert!(rx.try_recv().is_err(), "message_update 不得留在队列里");
+    }
+
+    /// 队列满时非 message_update 帧阻塞等待消费者腾位，顺序不变：
+    /// 工具终态 / 审批请求这类帧丢了会让界面与引擎分叉。
+    #[test]
+    fn full_outgoing_queue_blocks_other_frames_until_consumed() {
+        let (tx, rx) = sync_channel::<Outgoing>(1);
+        enqueue_outgoing(&tx, Outgoing::Frame("first".into()));
+        let writer = {
+            let tx = tx.clone();
+            thread::spawn(move || enqueue_outgoing(&tx, Outgoing::Frame("second".into())))
+        };
+        match rx.recv() {
+            Ok(Outgoing::Frame(line)) => assert_eq!(line, "first"),
+            _ => panic!("应先取到 first"),
+        }
+        writer.join().unwrap();
+        match rx.recv() {
+            Ok(Outgoing::Frame(line)) => assert_eq!(line, "second"),
+            _ => panic!("second 应在队列中"),
+        }
+    }
+
+    /// stderr 日志在队列满时直接丢弃：诊断文本不能反过来堵住读线程。
+    #[test]
+    fn full_outgoing_queue_drops_logs() {
+        let (tx, rx) = sync_channel::<Outgoing>(1);
+        enqueue_outgoing(&tx, Outgoing::Log("keep".into()));
+        enqueue_outgoing(&tx, Outgoing::Log("drop".into()));
+        match rx.recv() {
+            Ok(Outgoing::Log(line)) => assert_eq!(line, "keep"),
+            _ => panic!("应先取到 keep"),
+        }
+        assert!(rx.try_recv().is_err());
     }
 }

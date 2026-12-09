@@ -66,6 +66,23 @@ describe('isExpectedFailure：失败性质判定', () => {
     expect(isExpectedFailure('agent_send', '尚未登录')).toBe(false)
   })
 
+  it('非 git 目录下的 git 读命令是预期性失败', () => {
+    const message = 'fatal: not a git repository (or any of the parent directories): .git'
+    for (const cmd of ['git_status', 'git_branches', 'git_worktree_list']) {
+      expect(isExpectedFailure(cmd, message)).toBe(true)
+    }
+    // 仓库损坏等真故障仍按 ERROR
+    expect(isExpectedFailure('git_status', 'fatal: bad object HEAD')).toBe(false)
+    // 分级只对白名单命令生效
+    expect(isExpectedFailure('git_push', message)).toBe(false)
+  })
+
+  it('daemon 探针超时是可选增强项失败', () => {
+    expect(isExpectedFailure('omp_daemon_units', '读取 omp daemon 探针超时')).toBe(true)
+    // 探针写入失败是真故障（目录不可写）
+    expect(isExpectedFailure('omp_daemon_units', '写入 omp daemon 探针失败：拒绝访问')).toBe(false)
+  })
+
   it('白名单覆盖全部轮询类命令', () => {
     for (const cmd of ['quota_query_test', 'quota_refresh_all', 'minimax_reset_status', 'zcode_reset_status']) {
       expect(EXPECTED_FAILURE_COMMANDS[cmd]).toBe(true)

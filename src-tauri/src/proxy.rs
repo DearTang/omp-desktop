@@ -109,10 +109,7 @@ impl ProxySettings {
                 percent_encode(&self.password)
             )
         };
-        format!(
-            "{}://{}{}:{}",
-            self.scheme, userinfo, self.host, self.port
-        )
+        format!("{}://{}{}:{}", self.scheme, userinfo, self.host, self.port)
     }
 }
 
@@ -121,7 +118,23 @@ fn percent_encode(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for byte in raw.bytes() {
         let keep = byte.is_ascii_alphanumeric()
-            || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=');
+            || matches!(
+                byte,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+            );
         if keep {
             out.push(byte as char);
         } else {
@@ -272,7 +285,10 @@ pub fn redact_url(url: &str) -> String {
 /// - SOCKS：返回本地桥的 `http://<token>:@127.0.0.1:<port>`（桥没起来就现起一次）；
 /// - HTTP/HTTPS：原样返回，凭据段交给 Bun 自己转成 `Proxy-Authorization`。
 pub fn effective_url(override_url: Option<&str>) -> Option<String> {
-    if let Some(raw) = override_url.map(str::trim).filter(|value| !value.is_empty()) {
+    if let Some(raw) = override_url
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
         return Some(raw.to_string());
     }
     let settings = current_settings();
@@ -354,7 +370,10 @@ fn start_bridge(settings: &ProxySettings) -> Option<u16> {
                 return;
             }
         };
-        log::info!("SOCKS5 本地桥已启动：127.0.0.1:{port} → {}", upstream.display());
+        log::info!(
+            "SOCKS5 本地桥已启动：127.0.0.1:{port} → {}",
+            upstream.display()
+        );
         loop {
             // 配置换代（改地址 / 关闭代理）后旧循环必须退出，否则会继续用旧上游转发
             if BRIDGE_GENERATION.load(Ordering::SeqCst) != generation {
@@ -386,12 +405,7 @@ fn start_bridge(settings: &ProxySettings) -> Option<u16> {
 /// 只清「仍记着自己这个端口」的情况：配置变更后新桥可能已经写入了新端口，
 /// 旧桥退出时不能把新桥的记录抹掉。
 fn clear_bridge_port(port: u16) {
-    let _ = BRIDGE_PORT.compare_exchange(
-        port as u64,
-        0,
-        Ordering::SeqCst,
-        Ordering::SeqCst,
-    );
+    let _ = BRIDGE_PORT.compare_exchange(port as u64, 0, Ordering::SeqCst, Ordering::SeqCst);
 }
 
 /// 重建桥：配置变更后调用（关掉旧的、按新配置起新的）。
@@ -431,15 +445,17 @@ pub async fn connect_tunnel(host: &str, port: u16) -> io::Result<Box<dyn TunnelS
         let endpoint = SocksEndpoint::from_settings(&settings)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "SOCKS5 代理地址无效"))?;
         log::info!("出站连接经 SOCKS5 代理 {}:{}", endpoint.host, endpoint.port);
-        let stream = socks5_connect(&endpoint, host, port).await.map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!(
-                    "经 SOCKS5 代理 {}:{} 连接失败：{error}",
-                    endpoint.host, endpoint.port
-                ),
-            )
-        })?;
+        let stream = socks5_connect(&endpoint, host, port)
+            .await
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "经 SOCKS5 代理 {}:{} 连接失败：{error}",
+                        endpoint.host, endpoint.port
+                    ),
+                )
+            })?;
         return Ok(Box::new(no_delay(stream)?));
     }
     log::info!(
@@ -488,9 +504,11 @@ fn no_delay(stream: TcpStream) -> io::Result<TcpStream> {
 /// 裸字节管道，不需要代理帮忙改写请求。
 fn validate_tunnel_host(host: &str) -> io::Result<()> {
     if host.is_empty()
-        || host
-            .chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '/' | '\\' | '@' | '#' | '?' | '[' | ']'))
+        || host.chars().any(|ch| {
+            ch.is_control()
+                || ch.is_whitespace()
+                || matches!(ch, '/' | '\\' | '@' | '#' | '?' | '[' | ']')
+        })
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -561,7 +579,11 @@ struct PrefixedStream<S> {
 
 impl<S> PrefixedStream<S> {
     fn new(inner: S, buffered: Vec<u8>) -> Self {
-        Self { inner, buffered, offset: 0 }
+        Self {
+            inner,
+            buffered,
+            offset: 0,
+        }
     }
 }
 
@@ -590,11 +612,17 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
         std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
     }
 
-    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
         std::pin::Pin::new(&mut self.inner).poll_flush(cx)
     }
 
-    fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
         std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
@@ -654,7 +682,11 @@ impl SocksEndpoint {
 }
 
 /// 与 SOCKS5 上游握手并连到 `target_host:target_port`（RFC 1928 + RFC 1929）。
-async fn socks5_connect(endpoint: &SocksEndpoint, target_host: &str, target_port: u16) -> io::Result<TcpStream> {
+async fn socks5_connect(
+    endpoint: &SocksEndpoint,
+    target_host: &str,
+    target_port: u16,
+) -> io::Result<TcpStream> {
     let future = async {
         let mut stream = TcpStream::connect((endpoint.host.as_str(), endpoint.port)).await?;
 
@@ -670,7 +702,10 @@ async fn socks5_connect(endpoint: &SocksEndpoint, target_host: &str, target_port
         let mut choice = [0u8; 2];
         stream.read_exact(&mut choice).await?;
         if choice[0] != 0x05 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "上游不是 SOCKS5 代理"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "上游不是 SOCKS5 代理",
+            ));
         }
         match choice[1] {
             0x00 => {}
@@ -724,7 +759,10 @@ async fn socks5_connect(endpoint: &SocksEndpoint, target_host: &str, target_port
                 Err(_) => {
                     let host = target_host.as_bytes();
                     if host.len() > 255 {
-                        return Err(io::Error::new(io::ErrorKind::InvalidInput, "目标主机名过长"));
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "目标主机名过长",
+                        ));
                     }
                     request.push(0x03);
                     request.push(host.len() as u8);
@@ -833,7 +871,10 @@ async fn read_head<S: AsyncRead + Unpin>(client: &mut S) -> io::Result<(Vec<u8>,
     loop {
         let read = client.read(&mut chunk).await?;
         if read == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "客户端提前断开"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "客户端提前断开",
+            ));
         }
         buffer.extend_from_slice(&chunk[..read]);
         if let Some(index) = find_head_end(&buffer) {
@@ -847,7 +888,10 @@ async fn read_head<S: AsyncRead + Unpin>(client: &mut S) -> io::Result<(Vec<u8>,
 
 /// `\r\n\r\n` 结束位置之后的下标（头块含空行的总长度）
 fn find_head_end(buffer: &[u8]) -> Option<usize> {
-    buffer.windows(4).position(|window| window == b"\r\n\r\n").map(|index| index + 4)
+    buffer
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|index| index + 4)
 }
 
 /// 头块里是否带本地桥令牌。
@@ -868,13 +912,19 @@ fn request_has_bridge_token(head: &[u8]) -> bool {
     let text = String::from_utf8_lossy(head);
     let expected: Vec<String> = [bridge_token().to_string(), format!("{}:", bridge_token())]
         .into_iter()
-        .map(|value| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(value)))
+        .map(|value| {
+            format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(value)
+            )
+        })
         .collect();
     text.split("\r\n").any(|line| {
         let Some((name, value)) = line.split_once(':') else {
             return false;
         };
-        name.trim().eq_ignore_ascii_case("proxy-authorization") && expected.iter().any(|candidate| value.trim() == candidate)
+        name.trim().eq_ignore_ascii_case("proxy-authorization")
+            && expected.iter().any(|candidate| value.trim() == candidate)
     })
 }
 
@@ -912,10 +962,7 @@ fn split_host_port(authority: &str, fallback: u16) -> io::Result<(String, u16)> 
         return Ok((host.to_string(), port));
     }
     match authority.rsplit_once(':') {
-        Some((host, port)) => Ok((
-            host.to_string(),
-            port.parse::<u16>().unwrap_or(fallback),
-        )),
+        Some((host, port)) => Ok((host.to_string(), port.parse::<u16>().unwrap_or(fallback))),
         None => Ok((authority.to_string(), fallback)),
     }
 }
@@ -942,7 +989,12 @@ fn rewrite_head(head: &[u8], path: &str, host: &str, port: u16) -> String {
         if line.is_empty() {
             continue;
         }
-        let name = line.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
+        let name = line
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
         if name == "proxy-connection" || name == "proxy-authorization" || name == "connection" {
             continue;
         }
@@ -993,7 +1045,8 @@ pub fn proxy_settings_set(settings: ProxySettings) -> Result<ProxySettings, Stri
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| format!("创建配置目录失败：{error}"))?;
     }
-    let payload = serde_json::to_string_pretty(&settings).map_err(|error| format!("序列化失败：{error}"))?;
+    let payload =
+        serde_json::to_string_pretty(&settings).map_err(|error| format!("序列化失败：{error}"))?;
     // 含代理密码：落盘后收紧权限（见 atomic_write_credential 的说明）
     crate::file_storage::atomic_write_credential(&path, payload.as_bytes())?;
     store(&settings);
@@ -1047,7 +1100,12 @@ pub async fn proxy_test_connection(settings: ProxySettings) -> Result<ProxyTestR
     let outcome: Result<(), String> = if settings.is_socks() {
         match SocksEndpoint::from_settings(&settings) {
             None => Err("SOCKS5 地址或端口无效".to_string()),
-            Some(endpoint) => match tokio::time::timeout(PROBE_TIMEOUT, socks5_connect(&endpoint, PROBE_HOST, PROBE_PORT)).await {
+            Some(endpoint) => match tokio::time::timeout(
+                PROBE_TIMEOUT,
+                socks5_connect(&endpoint, PROBE_HOST, PROBE_PORT),
+            )
+            .await
+            {
                 Ok(Ok(_stream)) => Ok(()),
                 Ok(Err(error)) => Err(error.to_string()),
                 Err(_) => Err("连接超时（10 秒）".to_string()),
@@ -1235,9 +1293,18 @@ mod tests {
 
     #[test]
     fn split_host_port_handles_ipv6_and_defaults() {
-        assert_eq!(split_host_port("example.com", 443).unwrap(), ("example.com".into(), 443));
-        assert_eq!(split_host_port("example.com:8443", 443).unwrap(), ("example.com".into(), 8443));
-        assert_eq!(split_host_port("[::1]:8080", 443).unwrap(), ("::1".into(), 8080));
+        assert_eq!(
+            split_host_port("example.com", 443).unwrap(),
+            ("example.com".into(), 443)
+        );
+        assert_eq!(
+            split_host_port("example.com:8443", 443).unwrap(),
+            ("example.com".into(), 8443)
+        );
+        assert_eq!(
+            split_host_port("[::1]:8080", 443).unwrap(),
+            ("::1".into(), 8080)
+        );
         assert_eq!(split_host_port("[::1]", 443).unwrap(), ("::1".into(), 443));
         assert!(split_host_port("   ", 443).is_err());
     }
@@ -1246,7 +1313,10 @@ mod tests {
     fn rewrite_head_switches_to_origin_form_and_strips_proxy_headers() {
         let head = b"GET http://example.com/a/b?c=1 HTTP/1.1\r\nProxy-Connection: Keep-Alive\r\nProxy-Authorization: Basic xxx\r\nUser-Agent: Bun/1.3\r\n\r\n";
         let rewritten = rewrite_head(head, "/a/b?c=1", "example.com", 80);
-        assert!(rewritten.starts_with("GET /a/b?c=1 HTTP/1.1\r\n"), "{rewritten}");
+        assert!(
+            rewritten.starts_with("GET /a/b?c=1 HTTP/1.1\r\n"),
+            "{rewritten}"
+        );
         assert!(!rewritten.to_lowercase().contains("proxy-connection"));
         assert!(!rewritten.to_lowercase().contains("proxy-authorization"));
         assert!(rewritten.contains("User-Agent: Bun/1.3"));
@@ -1272,7 +1342,10 @@ mod tests {
     /// 返回（监听地址, 记录到的用户名密码）
     async fn fake_socks5_server(
         require_auth: bool,
-    ) -> (std::net::SocketAddr, tokio::sync::oneshot::Receiver<(String, String)>) {
+    ) -> (
+        std::net::SocketAddr,
+        tokio::sync::oneshot::Receiver<(String, String)>,
+    ) {
         let listener = TokioListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1395,7 +1468,9 @@ mod tests {
         let port = start_bridge(&settings).expect("桥应能启动");
 
         // CONNECT：拿到 200 后隧道里的字节被回显
-        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
         client
             .write_all(
                 format!(
@@ -1433,7 +1508,9 @@ mod tests {
         };
         let port = start_bridge(&settings).expect("桥应能启动");
 
-        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
         client
             .write_all(
                 format!(
@@ -1473,7 +1550,9 @@ mod tests {
             "Proxy-Authorization: Basic {}",
             base64::engine::general_purpose::STANDARD.encode(format!("{}:", bridge_token()))
         );
-        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
         client
             .write_all(
                 format!("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n{colon_header}\r\n\r\n").as_bytes(),
@@ -1481,7 +1560,10 @@ mod tests {
             .await
             .unwrap();
         let response = read_until_head_end(&mut client).await;
-        assert!(response.starts_with("HTTP/1.1 200"), "带尾冒号的令牌头应畅通：{response}");
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "带尾冒号的令牌头应畅通：{response}"
+        );
     }
 
     /// 桥必须有令牌才能用：否则本机任意进程都能借用户的 SOCKS 凭据出去
@@ -1498,7 +1580,9 @@ mod tests {
         let port = start_bridge(&settings).expect("桥应能启动");
 
         // 不带令牌：403，且不会去连上游
-        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
         client
             .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
             .await
@@ -1507,9 +1591,13 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 403"), "{response}");
 
         // 令牌不对：同样 403
-        let mut wrong = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+        let mut wrong = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
         wrong
-            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic d3Jvbmc=\r\n\r\n")
+            .write_all(
+                b"CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic d3Jvbmc=\r\n\r\n",
+            )
             .await
             .unwrap();
         let response = read_until_head_end(&mut wrong).await;
@@ -1523,7 +1611,10 @@ mod tests {
         // bridge_url 依赖进程内 CONFIG/BRIDGE_PORT，这里只校验拼装规则本身
         let token = bridge_token();
         assert!(!token.is_empty());
-        assert!(token.chars().all(|c| c.is_ascii_hexdigit()), "令牌应为十六进制：{token}");
+        assert!(
+            token.chars().all(|c| c.is_ascii_hexdigit()),
+            "令牌应为十六进制：{token}"
+        );
         let url = format!("http://{token}:@127.0.0.1:1234");
         assert!(url.contains(":@"), "userinfo 必须带冒号：{url}");
         assert!(!url.contains("//{token}@"), "不能省略冒号：{url}");
@@ -1548,7 +1639,8 @@ mod tests {
         let reqwest_sends = base64::engine::general_purpose::STANDARD.encode(format!("{token}:"));
         assert_ne!(bun_sends, reqwest_sends, "有/无尾冒号是两种不同的编码");
         assert!(request_has_bridge_token(
-            format!("GET / HTTP/1.1\r\nProxy-Authorization: Basic {reqwest_sends}\r\n\r\n").as_bytes()
+            format!("GET / HTTP/1.1\r\nProxy-Authorization: Basic {reqwest_sends}\r\n\r\n")
+                .as_bytes()
         ));
         // 无头 / 错误令牌
         assert!(!request_has_bridge_token(b"GET / HTTP/1.1\r\n\r\n"));
@@ -1586,7 +1678,10 @@ mod tests {
         // 正确用法：只喂头块 —— 请求体不得出现在改写结果里
         let good = rewrite_head(&raw[..consumed], "/api", "example.com", 80);
         assert!(good.ends_with("\r\n\r\n"), "{good}");
-        assert!(!good.contains("{\"a\":\"b\"}"), "头块里不该有请求体：{good}");
+        assert!(
+            !good.contains("{\"a\":\"b\"}"),
+            "头块里不该有请求体：{good}"
+        );
         assert_eq!(good.matches("Content-Length").count(), 1, "{good}");
 
         // 反例（旧写法）：整块喂进去 → 请求体被当成头行追加
@@ -1741,9 +1836,14 @@ mod tests {
         tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let (head, _) = read_head(&mut stream).await.unwrap();
-            tx.send(String::from_utf8_lossy(&head).to_string()).await.unwrap();
+            tx.send(String::from_utf8_lossy(&head).to_string())
+                .await
+                .unwrap();
             // 故意把 CONNECT 响应与目标首字节放在同一次写入，复现预读丢失。
-            stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\nserver-first").await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\nserver-first")
+                .await
+                .unwrap();
             let mut buffer = [0u8; 4];
             stream.read_exact(&mut buffer).await.unwrap();
             stream.write_all(&buffer).await.unwrap();
@@ -1783,10 +1883,22 @@ mod tests {
     /// authority 会原样进入 CONNECT 请求头：控制字符与路径分隔符必须提前拒绝
     #[test]
     fn tunnel_host_rejects_header_injection_and_authority_noise() {
-        for host in ["", "relay.example.com\r\nX-Injected: 1", "relay example.com", "a/b", "a@b", "[::1]"] {
+        for host in [
+            "",
+            "relay.example.com\r\nX-Injected: 1",
+            "relay example.com",
+            "a/b",
+            "a@b",
+            "[::1]",
+        ] {
             assert!(validate_tunnel_host(host).is_err(), "{host:?} 应被拒绝");
         }
-        for host in ["relay.example.com", "127.0.0.1", "::1", "xn--bcher-kva.example"] {
+        for host in [
+            "relay.example.com",
+            "127.0.0.1",
+            "::1",
+            "xn--bcher-kva.example",
+        ] {
             assert!(validate_tunnel_host(host).is_ok(), "{host:?} 应放行");
         }
     }
@@ -1813,10 +1925,22 @@ mod tests {
     /// 回环目标永不过代理；名字相近的公网域名要照常走代理
     #[test]
     fn loopback_hosts_bypass_proxy_but_lookalikes_do_not() {
-        for host in ["localhost", "LOCALHOST", "127.0.0.1", "127.0.0.2", "::1", "[::1]"] {
+        for host in [
+            "localhost",
+            "LOCALHOST",
+            "127.0.0.1",
+            "127.0.0.2",
+            "::1",
+            "[::1]",
+        ] {
             assert!(is_loopback_host(host), "应判为回环：{host}");
         }
-        for host in ["relay.example.com", "127.0.0.1.evil.com", "localhost.evil", "10.0.0.1"] {
+        for host in [
+            "relay.example.com",
+            "127.0.0.1.evil.com",
+            "localhost.evil",
+            "10.0.0.1",
+        ] {
             assert!(!is_loopback_host(host), "不该判为回环：{host}");
         }
     }

@@ -194,12 +194,16 @@ fn under_agent_sessions(path: &Path) -> bool {
     if let Some(root) = USAGE_ROOT_OVERRIDE.with(|root| root.borrow().clone()) {
         return path.starts_with(root);
     }
-    let Some(root) = agent_sessions_dir() else { return false };
+    let Some(root) = agent_sessions_dir() else {
+        return false;
+    };
     if path.starts_with(&root) {
         return true;
     }
     // 巡检的 root 可能是 canonicalize 过的（Windows 长路径带 `\\?\`）
-    root.canonicalize().map(|canonical| path.starts_with(canonical)).unwrap_or(false)
+    root.canonicalize()
+        .map(|canonical| path.starts_with(canonical))
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -221,7 +225,9 @@ fn local_date(epoch_ms: i64) -> String {
 
 /// ISO-8601 串 → 毫秒时间戳
 fn parse_iso_ms(value: &str) -> Option<i64> {
-    DateTime::parse_from_rfc3339(value).ok().map(|dt| dt.timestamp_millis())
+    DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|dt| dt.timestamp_millis())
 }
 
 /* ---------- 会话解析 ---------- */
@@ -282,7 +288,12 @@ fn usage_archive_path() -> Option<PathBuf> {
     } else {
         std::env::var("HOME").ok().map(PathBuf::from)
     }?;
-    Some(home.join(".omp").join("agent").join(".ompdesktop").join("usage-archive.json"))
+    Some(
+        home.join(".omp")
+            .join("agent")
+            .join(".ompdesktop")
+            .join("usage-archive.json"),
+    )
 }
 
 /// 测试专用覆写（**线程级**，仅 `#[cfg(test)]` 编译）。
@@ -330,8 +341,12 @@ fn read_usage_archive() -> UsageArchive {
 
 /// 写账本：临时文件 + rename（同 `sessions.rs` 账本口径，强杀不留半截 JSON）。
 fn write_usage_archive(archive: &UsageArchive) {
-    let Some(path) = usage_archive_path() else { return };
-    let Ok(text) = serde_json::to_string(archive) else { return };
+    let Some(path) = usage_archive_path() else {
+        return;
+    };
+    let Ok(text) = serde_json::to_string(archive) else {
+        return;
+    };
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -365,11 +380,15 @@ fn archive_missing_files(present: &[PathBuf], cache_guard: &mut HashMap<PathBuf,
     for path in missing {
         let empty = cache_guard.get(&path).is_none_or(|agg| agg.rows.is_empty());
         // 入账后即可从解析缓存里去掉：文件已不在，留着只会让下次扫描反复判定「缺失」
-        let Some(agg) = cache_guard.remove(&path) else { continue };
+        let Some(agg) = cache_guard.remove(&path) else {
+            continue;
+        };
         if empty {
             continue;
         }
-        archive.by_file.insert(path.to_string_lossy().to_string(), agg.rows);
+        archive
+            .by_file
+            .insert(path.to_string_lossy().to_string(), agg.rows);
         archived += 1;
     }
     if archived > 0 {
@@ -384,7 +403,9 @@ fn unarchive_revived_files(present: &[PathBuf]) {
     let _guard = lock(&ARCHIVE_LOCK);
     let mut archive = read_usage_archive();
     let before = archive.by_file.len();
-    archive.by_file.retain(|path, _| !present.contains(&PathBuf::from(path)));
+    archive
+        .by_file
+        .retain(|path, _| !present.contains(&PathBuf::from(path)));
     if archive.by_file.len() != before {
         write_usage_archive(&archive);
     }
@@ -413,7 +434,9 @@ pub(crate) fn archive_subagent_usage(path: &Path, nested: bool) {
     let _guard = lock(&ARCHIVE_LOCK);
     let mut archive = read_usage_archive();
     // 同一路径覆盖写：扫描侧若已把这份文件记为「消失」，内容相同，不会重复计。
-    archive.by_file.insert(path.to_string_lossy().to_string(), agg.rows);
+    archive
+        .by_file
+        .insert(path.to_string_lossy().to_string(), agg.rows);
     write_usage_archive(&archive);
 }
 
@@ -500,7 +523,9 @@ fn parse_session(path: &Path) -> SessionAgg {
         mtime_ms,
         size,
     };
-    let Ok(file) = File::open(path) else { return agg };
+    let Ok(file) = File::open(path) else {
+        return agg;
+    };
 
     let mut header = SessionHeader::default();
 
@@ -528,11 +553,15 @@ fn parse_session(path: &Path) -> SessionAgg {
         if !line.contains("\"usage\"") {
             continue;
         }
-        let Ok(envelope) = serde_json::from_str::<MessageEnvelope>(line) else { continue };
+        let Ok(envelope) = serde_json::from_str::<MessageEnvelope>(line) else {
+            continue;
+        };
         if envelope.message.role != "assistant" {
             continue;
         }
-        let Some(usage) = envelope.message.usage else { continue };
+        let Some(usage) = envelope.message.usage else {
+            continue;
+        };
         let tokens = usage.total();
         if tokens == 0 {
             continue;
@@ -542,7 +571,11 @@ fn parse_session(path: &Path) -> SessionAgg {
             .timestamp
             .or_else(|| parse_iso_ms(&envelope.timestamp));
         let date = at.map(local_date).unwrap_or_default();
-        let model = if envelope.message.model.is_empty() { "unknown".to_string() } else { envelope.message.model };
+        let model = if envelope.message.model.is_empty() {
+            "unknown".to_string()
+        } else {
+            envelope.message.model
+        };
         let provider = if envelope.message.provider.is_empty() {
             "unknown".to_string()
         } else {
@@ -570,7 +603,10 @@ fn parse_session(path: &Path) -> SessionAgg {
         });
     }
     agg.session_id = if header.id.is_empty() {
-        path.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default().to_string()
+        path.file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or_default()
+            .to_string()
     } else {
         header.id
     };
@@ -595,23 +631,32 @@ fn collect_files(root: &Path) -> Vec<ScanFile> {
     if !root.is_dir() {
         return files;
     }
-    let Ok(buckets) = fs::read_dir(root) else { return files };
+    let Ok(buckets) = fs::read_dir(root) else {
+        return files;
+    };
     for bucket in buckets.flatten() {
         let bucket_path = bucket.path();
         if !bucket_path.is_dir() {
             continue;
         }
-        let Ok(children) = fs::read_dir(&bucket_path) else { continue };
+        let Ok(children) = fs::read_dir(&bucket_path) else {
+            continue;
+        };
         for child in children.flatten() {
             let path = child.path();
             if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
-                files.push(ScanFile { path, nested: false });
+                files.push(ScanFile {
+                    path,
+                    nested: false,
+                });
                 continue;
             }
             if !path.is_dir() {
                 continue;
             }
-            let Ok(kids) = fs::read_dir(&path) else { continue };
+            let Ok(kids) = fs::read_dir(&path) else {
+                continue;
+            };
             for kid in kids.flatten() {
                 let path = kid.path();
                 if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
@@ -755,9 +800,22 @@ fn get_usage_stats_impl() -> Result<UsageStats, String> {
     let (buckets, mut sessions) = scan(&root);
     sessions.sort_by_key(|session| std::cmp::Reverse(session.started_at));
     // 日期边界取全局桶：账本那部分已并入其中
-    let first_date = buckets.iter().map(|bucket| bucket.date.clone()).min().unwrap_or_default();
-    let last_date = buckets.iter().map(|bucket| bucket.date.clone()).max().unwrap_or_default();
-    Ok(UsageStats { buckets, sessions, first_date, last_date })
+    let first_date = buckets
+        .iter()
+        .map(|bucket| bucket.date.clone())
+        .min()
+        .unwrap_or_default();
+    let last_date = buckets
+        .iter()
+        .map(|bucket| bucket.date.clone())
+        .max()
+        .unwrap_or_default();
+    Ok(UsageStats {
+        buckets,
+        sessions,
+        first_date,
+        last_date,
+    })
 }
 
 /// 会扫描全部会话文件：异步 + spawn_blocking，避免首次统计冻结 UI 线程。
@@ -790,7 +848,10 @@ mod tests {
     ///    `scan` 把它们判定成「消失的文件」并入账，于是别处的用例数据渗进来
     ///    （实测 `副本里的重复消息不重复计入` 因此多出 10 token）。
     fn isolate_usage_archive(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ompdesktop-usage-archive-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "ompdesktop-usage-archive-{tag}-{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("建账本隔离目录");
         let path = dir.join("usage-archive.json");
@@ -805,11 +866,21 @@ mod tests {
 
     #[test]
     fn 总量优先取_totaltokens_缺失时求和() {
-        let summed = UsageNumbers { input: 10, output: 20, cache_read: 30, ..Default::default() };
+        let summed = UsageNumbers {
+            input: 10,
+            output: 20,
+            cache_read: 30,
+            ..Default::default()
+        };
         assert_eq!(summed.total(), 60);
 
-        let explicit =
-            UsageNumbers { input: 10, output: 20, cache_read: 30, total_tokens: 999, ..Default::default() };
+        let explicit = UsageNumbers {
+            input: 10,
+            output: 20,
+            cache_read: 30,
+            total_tokens: 999,
+            ..Default::default()
+        };
         assert_eq!(explicit.total(), 999);
     }
 
@@ -852,11 +923,16 @@ mod tests {
         assert_eq!(sum(|b| b.cache_write), 8);
         assert_eq!(sum(|b| b.reasoning), 3);
         assert_eq!(sum(|b| b.total), 123);
-        assert!((agg.rows.iter().map(|row| row.bucket.cost).sum::<f64>() - 0.75).abs() < f64::EPSILON);
+        assert!(
+            (agg.rows.iter().map(|row| row.bucket.cost).sum::<f64>() - 0.75).abs() < f64::EPSILON
+        );
         // 起点取会话头时间（02:00:00），终点取最后一条用量消息（02:00:09）
         let header = agg.header_ms.expect("会话头时间可解析");
         let last = agg.rows[1].at.expect("末行时间可解析");
-        assert_eq!(local_date(header), local_date(parse_iso_ms("2026-09-17T02:00:00.000Z").unwrap()));
+        assert_eq!(
+            local_date(header),
+            local_date(parse_iso_ms("2026-09-17T02:00:00.000Z").unwrap())
+        );
         assert_eq!(last - header, 9_000);
 
         let _ = fs::remove_dir_all(&dir);
@@ -910,7 +986,12 @@ mod tests {
         assert_eq!(buckets[0].total, 123, "副本里的 a1 / a2 不得再计一遍");
         assert_eq!(buckets[0].messages, 2);
         // 完全重复的副本不产出会话条目：侧栏把它折叠成一条，统计也不该算两场对话
-        assert_eq!(sessions.len(), 1, "完全重复的副本不应占用会话条目：{:?}", sessions);
+        assert_eq!(
+            sessions.len(),
+            1,
+            "完全重复的副本不应占用会话条目：{:?}",
+            sessions
+        );
         assert_eq!(sessions[0].id, "src", "保留首次出现的那个文件");
 
         restore_usage_archive_root();
@@ -921,7 +1002,8 @@ mod tests {
     /// 副本先共享前缀、之后各自往下走：只去重重叠部分，新增的用量照常计入。
     #[test]
     fn 副本的新增部分照常计入() {
-        let dir = std::env::temp_dir().join(format!("ompdesktop-usage-dup2-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("ompdesktop-usage-dup2-{}", std::process::id()));
         // 与其它用例共用进程级解析缓存：串行跑，否则互相入账
         let _serial = SERIAL.lock().expect("串行闸门");
         let archive_path = isolate_usage_archive("dup2");
@@ -967,14 +1049,18 @@ mod tests {
     /// （缓存命中会跳过解析，若把去重表状态漏掉就会得到不同的结果。）
     #[test]
     fn 重复扫描结果稳定() {
-        let dir = std::env::temp_dir().join(format!("ompdesktop-usage-stable-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("ompdesktop-usage-stable-{}", std::process::id()));
         // 与其它用例共用进程级解析缓存：串行跑，否则互相入账
         let _serial = SERIAL.lock().expect("串行闸门");
         let archive_path = isolate_usage_archive("stable");
         let bucket = dir.join("--demo--");
         let _ = fs::create_dir_all(&bucket);
         let shared = r#"{"type":"message","id":"a1","timestamp":"2026-09-17T02:00:02.000Z","message":{"role":"assistant","model":"glm-5.1","provider":"zhipu","usage":{"input":10,"output":5,"totalTokens":15}}}"#;
-        for name in ["2026-09-17T02-00-00-000Z_src.jsonl", "2026-09-17T03-00-00-000Z_dup.jsonl"] {
+        for name in [
+            "2026-09-17T02-00-00-000Z_src.jsonl",
+            "2026-09-17T03-00-00-000Z_dup.jsonl",
+        ] {
             fs::write(
                 bucket.join(name),
                 format!(
@@ -1048,7 +1134,11 @@ mod tests {
 
         // 删除后：账本接住那 50 token，总量不变，会话条目只剩存活的那条
         let (after, after_sessions) = scan(&dir);
-        assert_eq!(after.iter().map(|b| b.total).sum::<u64>(), 150, "删除不能让总量缩水");
+        assert_eq!(
+            after.iter().map(|b| b.total).sum::<u64>(),
+            150,
+            "删除不能让总量缩水"
+        );
         assert_eq!(after_sessions.len(), 1, "已删除的会话不再占会话条目");
         assert_eq!(after_sessions[0].id, "keep");
         // 全局桶是唯一的事实来源：「含已删除会话」只是它身上的一个标记，
@@ -1073,7 +1163,8 @@ mod tests {
     /// 那段历史已由存活文件计过，账本只该补「存活文件里再也没有」的行。
     #[test]
     fn 账本不重复吐出任存活文件已计过的用量() {
-        let dir = std::env::temp_dir().join(format!("ompdesktop-usage-del2-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("ompdesktop-usage-del2-{}", std::process::id()));
         // 与其它用例共用进程级解析缓存：串行跑，否则互相入账
         let _serial = SERIAL.lock().expect("串行闸门");
         let archive_path = isolate_usage_archive("del2");
@@ -1119,7 +1210,8 @@ mod tests {
     /// 但不新增会话条目、也不计入对话条数。
     #[test]
     fn 子智能体转录计入用量但不新增会话() {
-        let dir = std::env::temp_dir().join(format!("ompdesktop-usage-child-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("ompdesktop-usage-child-{}", std::process::id()));
         // 与其它用例共用进程级解析缓存：串行跑，否则互相入账
         let _serial = SERIAL.lock().expect("串行闸门");
         let archive_path = isolate_usage_archive("child");
@@ -1167,7 +1259,8 @@ mod tests {
     /// 直接删掉的那批 token 会永久消失（子代理转录闲置 24h 即删）。
     #[test]
     fn 子智能体转录清理前先入账() {
-        let dir = std::env::temp_dir().join(format!("ompdesktop-usage-prune-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("ompdesktop-usage-prune-{}", std::process::id()));
         let _serial = SERIAL.lock().expect("串行闸门");
         let archive_path = isolate_usage_archive("prune");
         let bucket = dir.join("--demo--");

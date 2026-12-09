@@ -115,7 +115,11 @@ pub fn setup(app: &App) -> tauri::Result<()> {
         .on_tray_icon_event(|tray, event| {
             // 左键双击打开主窗口。单击留给「取消最小化」之外的默认行为（无），
             // 不在单击时也打开窗口：左键单击弹菜单关掉后，用户多点一下会误开窗口。
-            if let tauri::tray::TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } = event {
+            if let tauri::tray::TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } = event
+            {
                 crate::focus_main_window(tray.app_handle());
             }
         })
@@ -244,7 +248,8 @@ fn metric_label(metric: &serde_json::Value) -> String {
             if kind == "credits" {
                 "积分".to_string()
             } else {
-                window_label(metric.get("window").and_then(|v| v.as_str()).unwrap_or("")).to_string()
+                window_label(metric.get("window").and_then(|v| v.as_str()).unwrap_or(""))
+                    .to_string()
             }
         }
     }
@@ -280,7 +285,11 @@ fn line_text(metric: &serde_json::Value, mode: DisplayMode) -> String {
             }
         }
         if let Some(remaining) = metric.get("remaining").and_then(|v| v.as_f64()) {
-            let unit = metric.get("unit").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let unit = metric
+                .get("unit")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             return if unit.is_empty() {
                 format!("{label}剩余: {remaining:.2}")
             } else {
@@ -338,7 +347,9 @@ fn build_menu<M: Manager<R>, R: tauri::Runtime>(
             true,
             None::<&str>,
         )?));
-        kinds.push(MenuItemKind::Predefined(PredefinedMenuItem::separator(app)?));
+        kinds.push(MenuItemKind::Predefined(PredefinedMenuItem::separator(
+            app,
+        )?));
     }
 
     kinds.push(MenuItemKind::MenuItem(MenuItem::with_id(
@@ -387,8 +398,10 @@ fn build_menu<M: Manager<R>, R: tauri::Runtime>(
         None::<&str>,
     )?));
 
-    let items: Vec<&dyn IsMenuItem<R>> =
-        kinds.iter().map(|kind| kind as &dyn IsMenuItem<R>).collect();
+    let items: Vec<&dyn IsMenuItem<R>> = kinds
+        .iter()
+        .map(|kind| kind as &dyn IsMenuItem<R>)
+        .collect();
     Menu::with_items(app, &items)
 }
 
@@ -406,7 +419,10 @@ fn visible_snapshots<'a>(
 ) -> Vec<&'a serde_json::Value> {
     let mut out: Vec<&'a serde_json::Value> = Vec::new();
     if let Some(id) = primary {
-        if let Some(found) = snapshots.iter().find(|snapshot| provider_id_of(snapshot) == id) {
+        if let Some(found) = snapshots
+            .iter()
+            .find(|snapshot| provider_id_of(snapshot) == id)
+        {
             out.push(found);
         }
     }
@@ -515,12 +531,22 @@ const TOOLTIP_MAX_CHARS: usize = 120;
 /// **档位数值行优先占位**（「每5小时已用 1%」是用户真正要看的），
 /// 「重置」行只在剩余预算够时才补——否则第三档会被整体截掉，
 /// 又变成用户抱怨过的「少一档」。最后仍留一道硬截断兜底。
-fn tooltip_text(snapshots: &[serde_json::Value], primary: Option<&str>, mode: DisplayMode) -> String {
+fn tooltip_text(
+    snapshots: &[serde_json::Value],
+    primary: Option<&str>,
+    mode: DisplayMode,
+) -> String {
     let target = snapshots
         .iter()
         .find(|snapshot| {
             primary
-                .map(|id| snapshot.get("providerId").and_then(|v| v.as_str()).unwrap_or("") == id)
+                .map(|id| {
+                    snapshot
+                        .get("providerId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        == id
+                })
                 .unwrap_or(false)
         })
         .or_else(|| snapshots.first());
@@ -544,7 +570,10 @@ fn tooltip_text(snapshots: &[serde_json::Value], primary: Option<&str>, mode: Di
         .collect();
     // 每档的数值行与（可选的）时间行分开准备：先保证数值行全部进得去。
     // credits 档的时间戳是额度**到期**时刻（上游只给 expire_at），不是重置时刻。
-    let value_lines: Vec<String> = metrics.iter().map(|metric| line_text(metric, mode)).collect();
+    let value_lines: Vec<String> = metrics
+        .iter()
+        .map(|metric| line_text(metric, mode))
+        .collect();
     let reset_lines: Vec<Option<String>> = metrics
         .iter()
         .map(|metric| {
@@ -642,7 +671,10 @@ mod tests {
     #[test]
     fn remaining_mode_inverts_percent_and_keeps_absolute_lines() {
         let metric = json!({ "window": "fiveHour", "usedPercent": 37.4, "unit": "%" });
-        assert_eq!(line_text(&metric, DisplayMode::Remaining), "每5小时剩余: 63%");
+        assert_eq!(
+            line_text(&metric, DisplayMode::Remaining),
+            "每5小时剩余: 63%"
+        );
 
         // 打满时剩余 0%，未用时剩余 100%——两端都不能出现负值或超出
         let full = json!({ "window": "week", "usedPercent": 100.0, "unit": "%" });
@@ -651,7 +683,10 @@ mod tests {
         assert_eq!(line_text(&empty, DisplayMode::Remaining), "每周剩余: 100%");
 
         let money = json!({ "window": "none", "remaining": 12.5, "unit": "USD" });
-        assert_eq!(line_text(&money, DisplayMode::Remaining), "额度剩余: 12.50 USD");
+        assert_eq!(
+            line_text(&money, DisplayMode::Remaining),
+            "额度剩余: 12.50 USD"
+        );
         assert_eq!(line_text(&money, DisplayMode::Used), "额度剩余: 12.50 USD");
     }
 
@@ -689,15 +724,25 @@ mod tests {
             "key": "creditsUsed", "kind": "amount", "window": "month",
             "label": "已用积分", "unit": "Credit", "remaining": 1155781433.0
         });
-        assert_eq!(line_text(&used, DisplayMode::Used), "已用积分: 1155781433 Credit");
+        assert_eq!(
+            line_text(&used, DisplayMode::Used),
+            "已用积分: 1155781433 Credit"
+        );
         let avail = json!({
             "key": "creditsAvail", "kind": "amount", "window": "month",
             "label": "可用积分", "unit": "Credit", "remaining": 6844218567.0
         });
-        assert_eq!(line_text(&avail, DisplayMode::Remaining), "可用积分: 6844218567 Credit");
+        assert_eq!(
+            line_text(&avail, DisplayMode::Remaining),
+            "可用积分: 6844218567 Credit"
+        );
         // 无 label 的余额档仍带「剩余」前缀
-        let balance = json!({ "kind": "amount", "window": "none", "unit": "CNY", "remaining": 16.0 });
-        assert_eq!(line_text(&balance, DisplayMode::Used), "额度剩余: 16.00 CNY");
+        let balance =
+            json!({ "kind": "amount", "window": "none", "unit": "CNY", "remaining": 16.0 });
+        assert_eq!(
+            line_text(&balance, DisplayMode::Used),
+            "额度剩余: 16.00 CNY"
+        );
     }
 
     /// 协议自带的 label 优先于时间窗推导：智谱的月度工具调用档 window=month
@@ -706,7 +751,10 @@ mod tests {
     #[test]
     fn metric_label_prefers_protocol_label_over_window() {
         let tool_calls = json!({ "window": "month", "label": "工具调用", "usedPercent": 1.0 });
-        assert_eq!(line_text(&tool_calls, DisplayMode::Used), "工具调用已用: 1%");
+        assert_eq!(
+            line_text(&tool_calls, DisplayMode::Used),
+            "工具调用已用: 1%"
+        );
         // label 缺失 / 全空白时回落时间窗名
         let blank = json!({ "window": "month", "label": "   ", "usedPercent": 1.0 });
         assert_eq!(line_text(&blank, DisplayMode::Used), "每月已用: 1%");
@@ -750,11 +798,21 @@ mod tests {
             ],
         })];
         let tip = tooltip_text(&snapshots, Some("zhipu-coding-plan"), DisplayMode::Used);
-        let five = tip.find("每5小时已用: 1%").expect("5 小时档必须在 tooltip 里");
+        let five = tip
+            .find("每5小时已用: 1%")
+            .expect("5 小时档必须在 tooltip 里");
         let week = tip.find("每周已用: 48%").expect("周档必须在 tooltip 里");
-        let month = tip.find("工具调用已用: 1%").expect("工具调用档必须在 tooltip 里");
-        assert!(five < week && week < month, "顺序应为 5小时 → 周 → 工具调用：{tip}");
-        assert!(tip.chars().count() <= TOOLTIP_MAX_CHARS + 1, "长度应受控：{tip}");
+        let month = tip
+            .find("工具调用已用: 1%")
+            .expect("工具调用档必须在 tooltip 里");
+        assert!(
+            five < week && week < month,
+            "顺序应为 5小时 → 周 → 工具调用：{tip}"
+        );
+        assert!(
+            tip.chars().count() <= TOOLTIP_MAX_CHARS + 1,
+            "长度应受控：{tip}"
+        );
     }
 
     /// 预算装配：三档 + 三行重置放不下时，**先牺牲重置行而不是档位**。
@@ -850,7 +908,10 @@ mod tests {
             "error": "部分档位缺失",
         });
         let tip = tooltip_text(&[mixed], Some("p"), DisplayMode::Used);
-        assert!(tip.contains("每周已用: 30%"), "数值行不能被错误提示挤掉：{tip}");
+        assert!(
+            tip.contains("每周已用: 30%"),
+            "数值行不能被错误提示挤掉：{tip}"
+        );
         assert!(tip.contains("查询失败: 部分档位缺失"), "{tip}");
     }
 
@@ -860,12 +921,22 @@ mod tests {
     fn absolute_metrics_ignore_display_mode_and_always_show_remaining() {
         let money = json!({ "window": "none", "kind": "amount", "remaining": 16.0, "unit": "CNY" });
         assert_eq!(line_text(&money, DisplayMode::Used), "额度剩余: 16.00 CNY");
-        assert_eq!(line_text(&money, DisplayMode::Remaining), "额度剩余: 16.00 CNY");
+        assert_eq!(
+            line_text(&money, DisplayMode::Remaining),
+            "额度剩余: 16.00 CNY"
+        );
 
-        let credits = json!({ "window": "none", "kind": "credits", "remaining": 750.0, "unit": "积分" });
+        let credits =
+            json!({ "window": "none", "kind": "credits", "remaining": 750.0, "unit": "积分" });
         // credits 档位名叫「积分」而不是「额度」
-        assert_eq!(line_text(&credits, DisplayMode::Used), "积分剩余: 750.00 积分");
-        assert_eq!(line_text(&credits, DisplayMode::Remaining), "积分剩余: 750.00 积分");
+        assert_eq!(
+            line_text(&credits, DisplayMode::Used),
+            "积分剩余: 750.00 积分"
+        );
+        assert_eq!(
+            line_text(&credits, DisplayMode::Remaining),
+            "积分剩余: 750.00 积分"
+        );
     }
 
     /// 绝对量档缺 remaining（供应商只给 used/total）时退化到剩余百分比。
@@ -881,7 +952,8 @@ mod tests {
     /// 占比档仍受口径开关控制——这条规则只对绝对量档生效。
     #[test]
     fn percent_metrics_still_follow_display_mode() {
-        let five = json!({ "window": "fiveHour", "kind": "percent", "usedPercent": 37.0, "unit": "%" });
+        let five =
+            json!({ "window": "fiveHour", "kind": "percent", "usedPercent": 37.0, "unit": "%" });
         assert_eq!(line_text(&five, DisplayMode::Used), "每5小时已用: 37%");
         assert_eq!(line_text(&five, DisplayMode::Remaining), "每5小时剩余: 63%");
     }
@@ -917,7 +989,10 @@ mod tests {
         assert_eq!(supplements_of(&snapshot).len(), 1, "补充指标要能读出来");
         // tooltip 只讲主配额
         let tip = tooltip_text(&[snapshot.clone()], Some("p"), DisplayMode::Used);
-        assert!(!tip.contains("工具调用"), "补充指标不该占 tooltip 预算：{tip}");
+        assert!(
+            !tip.contains("工具调用"),
+            "补充指标不该占 tooltip 预算：{tip}"
+        );
     }
 
     /// 旧版本广播载荷没有 supplements 字段：读成空数组而不是崩。

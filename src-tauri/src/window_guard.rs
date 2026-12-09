@@ -45,6 +45,9 @@ const DESKTOP_PET_COMMANDS: &[&str] = &[
     "show_main_window",
 ];
 
+/// 桌面操作提示小窗只需要补显与隐藏自己；展示内容由主窗口触发。
+const DESKTOP_ACTIVITY_COMMANDS: &[&str] = &["desktop_activity_latest", "desktop_activity_hide"];
+
 /// 按真实 Tauri 窗口标签校验应用命令。
 ///
 /// 主窗口是受信任的设置/会话宿主；辅助窗口只能调用各自 UI 明确需要的命令。
@@ -59,6 +62,7 @@ pub fn authorize_command(command: &str, window_label: &str) -> Result<(), String
         "float-ball" => FLOAT_BALL_COMMANDS.contains(&command),
         "float-panel" => FLOAT_PANEL_COMMANDS.contains(&command),
         "desktop-pet" => DESKTOP_PET_COMMANDS.contains(&command),
+        "desktop-activity" => DESKTOP_ACTIVITY_COMMANDS.contains(&command),
         _ => {
             return Err(format!(
                 "权限拒绝：未知窗口标签“{window_label}”无权调用应用命令"
@@ -117,6 +121,9 @@ mod tests {
             "save_models_provider",
             "open_url",
             "open_html_export",
+            "cc_safety_net_state",
+            "cc_safety_net_open_gui",
+            "cc_safety_net_create_proposal",
         ] {
             assert!(
                 authorize_command(command, "main").is_ok(),
@@ -127,7 +134,7 @@ mod tests {
 
     #[test]
     fn auxiliary_windows_cannot_call_main_only_commands() {
-        for label in ["float-ball", "float-panel", "desktop-pet"] {
+        for label in ["float-ball", "float-panel", "desktop-pet", "desktop-activity"] {
             for command in [
                 "agent_start",
                 "agent_send",
@@ -141,6 +148,9 @@ mod tests {
                 "save_models_provider",
                 "open_url",
                 "open_html_export",
+                "cc_safety_net_state",
+                "cc_safety_net_open_gui",
+                "cc_safety_net_create_proposal",
             ] {
                 let error = authorize_command(command, label)
                     .expect_err("auxiliary window should not be able to call a main-only command");
@@ -174,6 +184,11 @@ mod tests {
 
         assert!(authorize_command("hide_float_panel", "float-ball").is_err());
         assert!(authorize_command("last_quota", "desktop-pet").is_err());
+        // 桌面操作提示窗只补显/隐藏自己；触发新提示留在主窗口
+        assert!(authorize_command("desktop_activity_latest", "desktop-activity").is_ok());
+        assert!(authorize_command("desktop_activity_hide", "desktop-activity").is_ok());
+        assert!(authorize_command("desktop_activity_show", "desktop-activity").is_err());
+        assert!(authorize_command("desktop_activity_latest", "float-ball").is_err());
         // 重置额度不属于其它辅助窗口的 UI 能力，保持最小权限
         assert!(authorize_command("zcode_reset_status", "float-ball").is_err());
         assert!(authorize_command("zcode_reset_use", "desktop-pet").is_err());
@@ -182,7 +197,12 @@ mod tests {
     #[test]
     fn external_content_windows_cannot_call_app_commands() {
         for label in ["login-capture-zhipu", "project-preview"] {
-            for command in ["read_models_config", "agent_start", "pty_start", "open_login_capture"] {
+            for command in [
+                "read_models_config",
+                "agent_start",
+                "pty_start",
+                "open_login_capture",
+            ] {
                 let error = authorize_command(command, label)
                     .expect_err("external content must never inherit main-window commands");
                 assert!(error.contains("权限拒绝"), "{error}");

@@ -119,7 +119,11 @@ pub fn normalize_path(value: &str) -> String {
 /// 给会话清单打 `owned` 标记（与 `sessions.rs` 的扫描出口同批调用）。
 pub fn annotate(sessions: &mut [SessionMeta]) {
     let file = read();
-    let owned: HashSet<String> = file.files.into_iter().map(|path| normalize_path(&path)).collect();
+    let owned: HashSet<String> = file
+        .files
+        .into_iter()
+        .map(|path| normalize_path(&path))
+        .collect();
     for session in sessions {
         session.owned = owned.contains(&normalize_path(&session.file));
     }
@@ -172,7 +176,10 @@ fn mark_at(path: &Path, files: &[String]) -> Result<DesktopSessionsState, String
 ///
 /// 已是当前版本时幂等返回。`sessions` 是当前可见会话全量；`running` 是此刻
 /// 打开着的会话文件（可能还没写进会话目录，重建时一并纳管）。
-pub fn enable(sessions: &[SessionMeta], running: &[String]) -> Result<DesktopSessionsState, String> {
+pub fn enable(
+    sessions: &[SessionMeta],
+    running: &[String],
+) -> Result<DesktopSessionsState, String> {
     let path = whitelist_path().ok_or("无法定位用户主目录")?;
     enable_at(&path, sessions, running)
 }
@@ -252,8 +259,14 @@ mod tests {
 
     #[test]
     fn normalize_strips_verbatim_and_separators() {
-        assert_eq!(normalize_path(r"\\?\C:\Users\x\.omp\a.jsonl"), "c:/users/x/.omp/a.jsonl");
-        assert_eq!(normalize_path("C:\\Users\\X\\.omp\\a.jsonl"), "c:/users/x/.omp/a.jsonl");
+        assert_eq!(
+            normalize_path(r"\\?\C:\Users\x\.omp\a.jsonl"),
+            "c:/users/x/.omp/a.jsonl"
+        );
+        assert_eq!(
+            normalize_path("C:\\Users\\X\\.omp\\a.jsonl"),
+            "c:/users/x/.omp/a.jsonl"
+        );
         assert_eq!(normalize_path("C:/Users/x/.omp/"), "c:/users/x/.omp");
     }
 
@@ -311,7 +324,10 @@ mod tests {
         let state = mark_at(&path, &["f:/p/new.jsonl".to_string()]).unwrap();
         let file = read_at(&path);
         assert_eq!(state.count, 2);
-        assert_eq!(file.version, 1, "版本升级留给 enable，否则旧白名单不会被重建");
+        assert_eq!(
+            file.version, 1,
+            "版本升级留给 enable，否则旧白名单不会被重建"
+        );
         assert_eq!(file.baseline_at, 7.0);
         assert!(file.files.contains(&"f:/p/old.jsonl".to_string()));
         assert!(file.files.contains(&"f:/p/new.jsonl".to_string()));

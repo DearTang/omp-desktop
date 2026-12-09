@@ -26,9 +26,31 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=BUILD_ID");
     println!("cargo:rerun-if-env-changed=GITHUB_SHA");
+    println!("cargo:rerun-if-env-changed=OMP_TELEMETRY_ENDPOINT");
+    println!("cargo:rerun-if-env-changed=OMP_TELEMETRY_KEY");
+    if let Some(path) = std::env::var_os("OMP_TELEMETRY_CA_PATH").filter(|value| !value.is_empty())
+    {
+        println!("cargo:rerun-if-changed={}", PathBuf::from(path).display());
+    }
+    println!("cargo:rerun-if-env-changed=OMP_TELEMETRY_CA_PATH");
+    println!("cargo:rerun-if-env-changed=OMP_TELEMETRY_SPKI_SHA256");
     println!("cargo:rerun-if-changed=../dist/version.json");
 
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR must be set"));
+    let ca_path = std::env::var_os("OMP_TELEMETRY_CA_PATH")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let ca_pem = match ca_path {
+        Some(path) => std::fs::read(&path).unwrap_or_else(|error| {
+            panic!(
+                "failed to read OMP_TELEMETRY_CA_PATH {}: {error}",
+                path.display()
+            )
+        }),
+        None => Vec::new(),
+    };
+    std::fs::write(out_dir.join("omp_telemetry_ca.pem"), ca_pem)
+        .expect("failed to write embedded telemetry CA");
     let frontend_build = read_frontend_build_id();
     let id = build_id(
         env!("CARGO_PKG_VERSION"),
@@ -36,8 +58,7 @@ fn main() {
         std::env::var("BUILD_ID").ok(),
         std::env::var("GITHUB_SHA").ok(),
     );
-    std::fs::write(out_dir.join("omp_build_id"), id)
-        .expect("failed to write OMP_BUILD_ID");
+    std::fs::write(out_dir.join("omp_build_id"), id).expect("failed to write OMP_BUILD_ID");
 }
 
 fn read_frontend_build_id() -> Option<String> {
@@ -56,11 +77,21 @@ mod tests {
     #[test]
     fn build_id_prefers_env_then_frontend_metadata() {
         assert_eq!(
-            build_id("1.2.3", Some("frontend".into()), Some("local".into()), Some("sha".into())),
+            build_id(
+                "1.2.3",
+                Some("frontend".into()),
+                Some("local".into()),
+                Some("sha".into())
+            ),
             "local"
         );
         assert_eq!(
-            build_id("1.2.3", Some("frontend".into()), Some(" ".into()), Some("sha".into())),
+            build_id(
+                "1.2.3",
+                Some("frontend".into()),
+                Some(" ".into()),
+                Some("sha".into())
+            ),
             "sha"
         );
         assert_eq!(

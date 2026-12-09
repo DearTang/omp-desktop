@@ -19,7 +19,7 @@ use std::fs;
 use std::time::Duration;
 
 use crate::file_storage::atomic_write;
-use crate::skill_security::{OmpSessionRun, run_omp_session};
+use crate::skill_security::{run_omp_session, OmpSessionRun};
 
 /// 存储文件名（Tauri app data 目录下）
 const STORE_FILE: &str = "npm-desc-zh.json";
@@ -137,7 +137,10 @@ pub async fn npm_translations_get(
 }
 
 /// 过滤掉已缓存的条目，剩下的才需要真去翻译
-fn pending_requests<'a>(requests: &'a [TranslateRequest], cache: &BTreeMap<String, String>) -> Vec<&'a TranslateRequest> {
+fn pending_requests<'a>(
+    requests: &'a [TranslateRequest],
+    cache: &BTreeMap<String, String>,
+) -> Vec<&'a TranslateRequest> {
     requests
         .iter()
         .filter(|item| !cache.contains_key(&translation_key(&item.name, &item.version)))
@@ -184,12 +187,15 @@ fn parse_translations(text: &str) -> Result<BTreeMap<String, String>, String> {
         }
     }
     let items = items.ok_or_else(|| {
-        parse_error.unwrap_or_else(|| "翻译输出中未找到 JSON 对象（模型可能没有按格式回复）".to_string())
+        parse_error
+            .unwrap_or_else(|| "翻译输出中未找到 JSON 对象（模型可能没有按格式回复）".to_string())
     })?;
 
     let mut out = BTreeMap::new();
     for (index, item) in items.iter().enumerate() {
-        let object = item.as_object().ok_or_else(|| format!("items[{index}] 必须是对象"))?;
+        let object = item
+            .as_object()
+            .ok_or_else(|| format!("items[{index}] 必须是对象"))?;
         let name = object
             .get("name")
             .and_then(JsonValue::as_str)
@@ -402,7 +408,10 @@ pub async fn npm_descriptions_translate(
         }
         save_cache(&app, &merged)?;
         // 只回本次真正翻出来的：前端要的是「新增了哪些」，不是整份缓存
-        let keys: Vec<String> = pending.iter().map(|item| translation_key(&item.name, &item.version)).collect();
+        let keys: Vec<String> = pending
+            .iter()
+            .map(|item| translation_key(&item.name, &item.version))
+            .collect();
         let out: Vec<TranslationEntry> = keys
             .into_iter()
             .filter_map(|key| {
@@ -528,7 +537,13 @@ mod tests {
         // 断言口径：batch_chunks 保证单批原文 <= MAX_BATCH_SOURCE_CHARS，
         // 所以「切批后的满预算批次」才是要守上限的对象。
         let batch: Vec<TranslateRequest> = (0..MAX_BATCH)
-            .map(|index| request(&format!("pkg-{index}"), "1.0.0", &"e".repeat(MAX_SOURCE_CHARS)))
+            .map(|index| {
+                request(
+                    &format!("pkg-{index}"),
+                    "1.0.0",
+                    &"e".repeat(MAX_SOURCE_CHARS),
+                )
+            })
             .collect();
         let refs: Vec<&TranslateRequest> = batch.iter().collect();
         for chunk in batch_chunks(&refs) {
@@ -546,11 +561,21 @@ mod tests {
     fn batch_chunks_splits_by_char_budget() {
         // 每条 600 字符：预算 6000 时最多 10 条一批，20 条必须切成多批
         let batch: Vec<TranslateRequest> = (0..MAX_BATCH)
-            .map(|index| request(&format!("pkg-{index}"), "1.0.0", &"e".repeat(MAX_SOURCE_CHARS)))
+            .map(|index| {
+                request(
+                    &format!("pkg-{index}"),
+                    "1.0.0",
+                    &"e".repeat(MAX_SOURCE_CHARS),
+                )
+            })
             .collect();
         let refs: Vec<&TranslateRequest> = batch.iter().collect();
         let chunks = batch_chunks(&refs);
-        assert!(chunks.len() >= 2, "20 条长描述应切成至少 2 批，实际 {}", chunks.len());
+        assert!(
+            chunks.len() >= 2,
+            "20 条长描述应切成至少 2 批，实际 {}",
+            chunks.len()
+        );
         for chunk in &chunks {
             let total: usize = chunk
                 .iter()

@@ -828,11 +828,10 @@ describe('推荐插件（不进市场也能装）', () => {
     await wrapper.findAll('.plugin-seg-item')[1]!.trigger('click')
     await flushPromises()
 
-    // 已装的那条（npm 段 name 是不带前缀的裸名）必须消失；
-    // 未装的仍要留在推荐区
-    const section = wrapper.find('.recommended-plugins')
-    expect(section.exists()).toBe(true)
-    expect(section.text()).not.toContain('npm:cc-safety-net')
+    // 推荐列表只有 cc-safety-net 一项：它已装（npm 段 name 是不带前缀的裸名）后，
+    // 过滤结果为空，推荐区按 v-if 整体隐藏，目标串不得再出现在页面任何位置。
+    expect(wrapper.find('.recommended-plugins').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('npm:cc-safety-net')
   })
 
   it('推荐插件安装失败时展示真实原因', async () => {

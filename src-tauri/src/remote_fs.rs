@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 
 use crate::remote_host::{
-    host_by_id, normalize_remote_path, output_error, output_text, remote_path_setup, remote_shell_script,
-    run_output, run_output_with_input, shell_quote, ssh_command,
+    host_by_id, normalize_remote_path, output_error, output_text, remote_path_setup,
+    remote_shell_script, run_output, run_output_with_input, shell_quote, ssh_command,
 };
 
 const MAX_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
@@ -233,7 +233,10 @@ pub async fn remote_file_read(
         let host = host_by_id(&app, &host_id)?;
         let (setup, rel) = remote_path_target(&workspace, &path)?;
         // 单次读取：文件内容 + 长度 + mtime；revision 与写入校验使用同一口径。
-        let output = run_output(ssh_command(&host, &remote_shell_script(&remote_file_read_script(&setup, &rel))))?;
+        let output = run_output(ssh_command(
+            &host,
+            &remote_shell_script(&remote_file_read_script(&setup, &rel)),
+        ))?;
         if !output.status.success() {
             return Err(output_error(&output));
         }
@@ -252,7 +255,11 @@ pub async fn remote_file_read(
         }
         let binary = body.contains(&0);
         let utf8_valid = std::str::from_utf8(body).is_ok();
-        let content = if binary { String::new() } else { String::from_utf8_lossy(body).into_owned() };
+        let content = if binary {
+            String::new()
+        } else {
+            String::from_utf8_lossy(body).into_owned()
+        };
         use sha2::{Digest, Sha256};
         let digest = Sha256::digest(body);
         let revision: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -271,7 +278,9 @@ pub async fn remote_file_read(
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|window| window == needle)
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 #[tauri::command]
@@ -286,7 +295,13 @@ pub async fn remote_file_write(
     tauri::async_runtime::spawn_blocking(move || {
         let host = host_by_id(&app, &host_id)?;
         let (setup, rel) = remote_path_target(&workspace, &path)?;
-        write_remote_atomic(&host, content.as_bytes(), expected_revision.trim(), &setup, &rel)
+        write_remote_atomic(
+            &host,
+            content.as_bytes(),
+            expected_revision.trim(),
+            &setup,
+            &rel,
+        )
     })
     .await
     .map_err(|error| format!("写入远端文件任务异常：{error}"))?
@@ -331,22 +346,66 @@ fn parse_git_status(raw: &str) -> Result<RemoteGitStatus, String> {
     let mut sections = raw.splitn(3, '\n');
     let repo_root = sections.next().unwrap_or("").to_string();
     if repo_root == "NOT_REPO" {
-        return Ok(RemoteGitStatus { repo_root: String::new(), is_repository: false, branch: String::new(), changes: Vec::new() });
+        return Ok(RemoteGitStatus {
+            repo_root: String::new(),
+            is_repository: false,
+            branch: String::new(),
+            changes: Vec::new(),
+        });
     }
-    let branch = sections.next().unwrap_or("").strip_prefix("BRANCH\t").unwrap_or("").to_string();
+    let branch = sections
+        .next()
+        .unwrap_or("")
+        .strip_prefix("BRANCH\t")
+        .unwrap_or("")
+        .to_string();
     let mut changes = Vec::new();
     // porcelain -z 的记录以 NUL 分隔；路径中的空格与换行都属于路径本身。
-    for record in sections.next().unwrap_or("").split('\0').filter(|record| !record.is_empty()) {
+    for record in sections
+        .next()
+        .unwrap_or("")
+        .split('\0')
+        .filter(|record| !record.is_empty())
+    {
         let bytes = record.as_bytes();
-        if bytes.len() < 4 || bytes[2] != b' ' { continue; }
-        let Some(path) = record.get(3..) else { continue };
+        if bytes.len() < 4 || bytes[2] != b' ' {
+            continue;
+        }
+        let Some(path) = record.get(3..) else {
+            continue;
+        };
         let x = bytes[0] as char;
         let y = bytes[1] as char;
-        let section = if x == '?' { "untracked" } else if x == 'U' || y == 'U' { "conflicted" } else if x != ' ' { "staged" } else { "unstaged" };
-        let kind = if x == '?' { "added" } else if x == 'D' || y == 'D' { "deleted" } else if x == 'A' || y == 'A' { "added" } else { "modified" };
-        changes.push(RemoteGitChange { path: path.to_string(), section: section.into(), kind: kind.into() });
+        let section = if x == '?' {
+            "untracked"
+        } else if x == 'U' || y == 'U' {
+            "conflicted"
+        } else if x != ' ' {
+            "staged"
+        } else {
+            "unstaged"
+        };
+        let kind = if x == '?' {
+            "added"
+        } else if x == 'D' || y == 'D' {
+            "deleted"
+        } else if x == 'A' || y == 'A' {
+            "added"
+        } else {
+            "modified"
+        };
+        changes.push(RemoteGitChange {
+            path: path.to_string(),
+            section: section.into(),
+            kind: kind.into(),
+        });
     }
-    Ok(RemoteGitStatus { repo_root, is_repository: true, branch, changes })
+    Ok(RemoteGitStatus {
+        repo_root,
+        is_repository: true,
+        branch,
+        changes,
+    })
 }
 
 #[tauri::command]
@@ -368,19 +427,26 @@ pub async fn remote_git_diff(
         }
         let raw = output_text(&output);
         let (truncated, patch) = match raw.split_once('\n') {
-            Some((marker, body)) if marker.starts_with("TRUNCATED\t") => (
-                marker == "TRUNCATED\t1",
-                body.to_string(),
-            ),
+            Some((marker, body)) if marker.starts_with("TRUNCATED\t") => {
+                (marker == "TRUNCATED\t1", body.to_string())
+            }
             _ => {
                 let truncated = raw.len() > limit;
                 (
                     truncated,
-                    if truncated { raw.chars().take(limit / 4).collect() } else { raw },
+                    if truncated {
+                        raw.chars().take(limit / 4).collect()
+                    } else {
+                        raw
+                    },
                 )
             }
         };
-        Ok(RemoteGitDiff { path, patch, truncated })
+        Ok(RemoteGitDiff {
+            path,
+            patch,
+            truncated,
+        })
     })
     .await
     .map_err(|error| format!("读取远端 Git diff 任务异常：{error}"))?
@@ -424,8 +490,12 @@ pub async fn remote_search_files(
         let host = host_by_id(&app, &host_id)?;
         let workspace = normalize_remote_path(&workspace)?;
         let query = query.trim().to_string();
-        if query.is_empty() { return Ok(Vec::new()); }
-        if query.contains(['\0', '\n', '\r']) { return Err("搜索词包含控制字符".into()); }
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        if query.contains(['\0', '\n', '\r']) {
+            return Err("搜索词包含控制字符".into());
+        }
         let setup = remote_path_setup(&workspace);
         let script = format!(
             "{setup}\npython3 -c {script} \"$_omp_path\" {query}",
@@ -433,10 +503,18 @@ pub async fn remote_search_files(
             query = shell_quote(&query),
         );
         let output = run_output(ssh_command(&host, &remote_shell_script(&script)))?;
-        if !output.status.success() { return Err(output_error(&output)); }
+        if !output.status.success() {
+            return Err(output_error(&output));
+        }
         let rows: Vec<RemoteSearchRow> = serde_json::from_str(&output_text(&output))
             .map_err(|error| format!("远端文件搜索响应损坏：{error}"))?;
-        Ok(rows.into_iter().map(|row| crate::file_search::FileSearchHit { path: row.path, is_dir: row.is_dir }).collect())
+        Ok(rows
+            .into_iter()
+            .map(|row| crate::file_search::FileSearchHit {
+                path: row.path,
+                is_dir: row.is_dir,
+            })
+            .collect())
     })
     .await
     .map_err(|error| format!("搜索远端文件任务异常：{error}"))?
@@ -503,15 +581,18 @@ pub async fn remote_sessions_list(
             return Err(output_error(&output));
         }
         let raw = output_text(&output);
-        let rows: Vec<RemoteSessionRow> = serde_json::from_str(&raw)
-            .map_err(|error| format!("远端会话列表响应损坏：{error}"))?;
-        Ok(rows.into_iter().map(|row| RemoteSessionMeta {
-            id: row.id,
-            title: row.title,
-            cwd: row.cwd,
-            timestamp: row.timestamp,
-            modified: row.modified,
-        }).collect())
+        let rows: Vec<RemoteSessionRow> =
+            serde_json::from_str(&raw).map_err(|error| format!("远端会话列表响应损坏：{error}"))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| RemoteSessionMeta {
+                id: row.id,
+                title: row.title,
+                cwd: row.cwd,
+                timestamp: row.timestamp,
+                modified: row.modified,
+            })
+            .collect())
     })
     .await
     .map_err(|error| format!("读取远端会话列表任务异常：{error}"))?
@@ -593,7 +674,9 @@ mod tests {
 
     #[test]
     fn git_status_parses_staged_unstaged_and_untracked() {
-        let status = parse_git_status("/srv/app\nBRANCH\tmain\n M src/a.ts\0A  src/b.ts\0?? new.txt\0").unwrap();
+        let status =
+            parse_git_status("/srv/app\nBRANCH\tmain\n M src/a.ts\0A  src/b.ts\0?? new.txt\0")
+                .unwrap();
         assert_eq!(status.branch, "main");
         assert_eq!(status.changes.len(), 3);
         assert_eq!(status.changes[0].section, "unstaged");
@@ -611,7 +694,9 @@ mod tests {
 
     #[test]
     fn git_status_parses_nul_records_without_splitting_filenames() {
-        let status = parse_git_status("/srv/app\nBRANCH\tmain\n M src/with space.ts\0?? new\nfile.ts\0").unwrap();
+        let status =
+            parse_git_status("/srv/app\nBRANCH\tmain\n M src/with space.ts\0?? new\nfile.ts\0")
+                .unwrap();
         assert_eq!(status.branch, "main");
         assert_eq!(status.changes.len(), 2);
         assert_eq!(status.changes[0].path, "src/with space.ts");
@@ -641,7 +726,12 @@ mod tests {
     /// 钩子会通过 GIT_INDEX_FILE 指向主仓库索引；临时仓库测试不能继承它。
     fn isolated_test_command(program: &str) -> Command {
         let mut command = Command::new(program);
-        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"] {
+        for name in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+        ] {
             command.env_remove(name);
         }
         command
@@ -658,13 +748,20 @@ mod tests {
             let root = std::env::temp_dir().join(format!(
                 "omp-write-test-{}-{}",
                 std::process::id(),
-                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
             ));
             let workspace = root.join("workspace");
             fs::create_dir_all(&workspace).unwrap();
             let target = workspace.join("file.txt");
             fs::write(&target, b"original").unwrap();
-            Self { home: root.join("home"), workspace, target }
+            Self {
+                home: root.join("home"),
+                workspace,
+                target,
+            }
         }
 
         fn forward(path: &Path) -> String {
@@ -677,7 +774,10 @@ mod tests {
 
         fn revision(&self) -> String {
             use sha2::{Digest, Sha256};
-            Sha256::digest(fs::read(&self.target).unwrap()).iter().map(|byte| format!("{byte:02x}")).collect()
+            Sha256::digest(fs::read(&self.target).unwrap())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
         }
 
         fn run(&self, expected_revision: &str, content: &[u8]) -> Output {
@@ -685,7 +785,8 @@ mod tests {
         }
 
         fn run_at(&self, rel: &str, expected_revision: &str, content: &[u8]) -> Output {
-            let script = write_remote_atomic_script(expected_revision, &self.setup(), &shell_quote(rel));
+            let script =
+                write_remote_atomic_script(expected_revision, &self.setup(), &shell_quote(rel));
             let mut child = isolated_test_command("sh")
                 .arg("-c")
                 .arg(script)
@@ -713,7 +814,12 @@ mod tests {
         let revision = fixture.revision();
         let output = fixture.run(&revision, b"updated");
 
-        assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert_eq!(fs::read(&fixture.target).unwrap(), b"updated");
     }
 
@@ -723,7 +829,12 @@ mod tests {
         let fixture = WriteFixture::new();
         let output = fixture.run("stale-revision", b"updated");
 
-        assert_eq!(output.status.code(), Some(14), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(
+            output.status.code(),
+            Some(14),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert_eq!(fs::read(&fixture.target).unwrap(), b"original");
         assert_eq!(fs::read_dir(&fixture.workspace).unwrap().count(), 1);
     }
@@ -733,17 +844,32 @@ mod tests {
         let root = std::env::temp_dir().join(format!(
             "omp-diff-test-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("new.txt"), b"hello\n").unwrap();
-        let git = isolated_test_command("git").args(["init", "-q"]).current_dir(&root).status().unwrap();
+        let git = isolated_test_command("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap();
         assert!(git.success());
 
         let script = remote_git_diff_script(&WriteFixture::forward(&root), "new.txt", 4096);
-        let output = isolated_test_command("sh").arg("-c").arg(script).output().unwrap();
+        let output = isolated_test_command("sh")
+            .arg("-c")
+            .arg(script)
+            .output()
+            .unwrap();
         let text = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert!(text.contains("TRUNCATED\t0"), "{text}");
         assert!(text.contains("+++ b/new.txt"), "{text}");
         assert!(text.contains("+hello"), "{text}");
@@ -757,12 +883,19 @@ mod tests {
         let root = std::env::temp_dir().join(format!(
             "omp-diff-sub-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         let sub = root.join("packages").join("app");
         fs::create_dir_all(&sub).unwrap();
         fs::write(sub.join("a.ts"), b"one\n").unwrap();
-        let git = isolated_test_command("git").args(["init", "-q"]).current_dir(&root).status().unwrap();
+        let git = isolated_test_command("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap();
         assert!(git.success());
         let add = isolated_test_command("git")
             .args(["add", "-A"])
@@ -773,10 +906,19 @@ mod tests {
         fs::write(sub.join("a.ts"), b"two\n").unwrap();
 
         // 前端口径：仓库根相对路径 = packages/app/a.ts
-        let script = remote_git_diff_script(&WriteFixture::forward(&sub), "packages/app/a.ts", 4096);
-        let output = isolated_test_command("sh").arg("-c").arg(script).output().unwrap();
+        let script =
+            remote_git_diff_script(&WriteFixture::forward(&sub), "packages/app/a.ts", 4096);
+        let output = isolated_test_command("sh")
+            .arg("-c")
+            .arg(script)
+            .output()
+            .unwrap();
         let text = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert!(text.contains("packages/app/a.ts"), "{text}");
         assert!(text.contains("-one"), "{text}");
         assert!(text.contains("+two"), "{text}");
@@ -797,7 +939,11 @@ mod tests {
             .output()
             .unwrap();
 
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(text.contains("BYTES\t8\n"));
         assert!(text.ends_with("\nCONTENT\noriginal"));
@@ -817,11 +963,16 @@ mod tests {
             .current_dir(&fixture.workspace)
             .output()
             .unwrap();
-        assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+        assert!(
+            link.status.success(),
+            "{}",
+            String::from_utf8_lossy(&link.stderr)
+        );
 
         // Windows Git Bash 的 realpath 不解析原生 symlink；这里直接验证最终防线：
         // 目标不在工作区内时必须拒绝写入，任何平台都不能落盘。
-        let script = write_remote_atomic_script("", &fixture.setup(), &shell_quote("../outside.txt"));
+        let script =
+            write_remote_atomic_script("", &fixture.setup(), &shell_quote("../outside.txt"));
         let mut child = Command::new("sh")
             .arg("-c")
             .arg(script)
@@ -834,7 +985,12 @@ mod tests {
         child.stdin.take().unwrap().write_all(b"updated").unwrap();
         let output = child.wait_with_output().unwrap();
 
-        assert!(matches!(output.status.code(), Some(1)), "status={:?} stderr={}", output.status.code(), String::from_utf8_lossy(&output.stderr));
+        assert!(
+            matches!(output.status.code(), Some(1)),
+            "status={:?} stderr={}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert_eq!(fs::read(&outside).unwrap(), b"outside");
     }
 
@@ -851,7 +1007,11 @@ mod tests {
             .current_dir(&fixture.workspace)
             .output()
             .unwrap();
-        assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+        assert!(
+            link.status.success(),
+            "{}",
+            String::from_utf8_lossy(&link.stderr)
+        );
 
         let output = fixture.run_at("linked/file.txt", "", b"updated");
         assert!(!output.status.success());

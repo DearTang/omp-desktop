@@ -2580,7 +2580,7 @@ function confirmForm(): void {
   }
 }
 
-.ui-request-form {
+.ui-request-keys {
   display: flex;
   align-items: center;
   gap: $space-4;
@@ -2721,8 +2721,15 @@ function confirmForm(): void {
   display: flex;
   flex-direction: column;
   gap: $space-3;
-  /* 高度交给弹窗 body 统一滚动。长说明在外部独立限高，选项不被顶出视口。
-     键盘操作（↑↓/Enter/Esc）需要焦点落在卡片上，但卡片本身只是内容容器：
+  /* 卡片可收缩但不能压扁题头与选项：空间不足时在卡片内滚动。 */
+  overflow-y: auto;
+  overscroll-behavior: contain;
+
+  > * {
+    flex-shrink: 0;
+  }
+
+  /* 键盘操作（↑↓/Enter/Esc）需要焦点落在卡片上，但卡片本身只是内容容器：
      不画框——键盘位置由选项的高亮 / 选中底色表达。 */
   outline: none;
 }
