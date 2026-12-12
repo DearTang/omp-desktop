@@ -10,7 +10,7 @@
 //!
 //! 每会话一个文件（`<app_data>/approval-overlays/<tab>.yml`），互不干扰，
 //! 也不污染用户的 `~/.omp/agent/config.yml` 与项目 `.omp/config.yml`。
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -193,6 +193,7 @@ pub(crate) fn write(
     disabled_agents: &[String],
     disabled_extensions: &[String],
     task_max_concurrency: Option<u64>,
+    agent_model_overrides: &BTreeMap<String, String>,
 ) -> Result<PathBuf, String> {
     if let Some(mode) = mode {
         if !is_valid_mode(mode) {
@@ -209,10 +210,80 @@ pub(crate) fn write(
             disabled_agents,
             disabled_extensions,
             task_max_concurrency,
+            agent_model_overrides,
         )
         .as_bytes(),
     )?;
     Ok(path)
+}
+
+/// 展开并合并本会话的 `task.agentModelOverrides`。
+///
+/// 约定：
+/// - 保留键 `"*"` 表示将当前工作区全部已发现子智能体统一指向该模型（用于「全部同主模型」与「统一指定模型」）；
+/// - 其它键按子智能体名覆盖（用于单子代理「同主模型」动态跟随当前主模型）；
+/// - 若本次传入为空，返回空映射（不在 overlay 中写出该段，继续沿用 config.yml）。
+pub(crate) fn agent_model_overrides_for_session(
+    session_overrides: Option<&BTreeMap<String, String>>,
+    cwd: Option<&str>,
+) -> BTreeMap<String, String> {
+    let Some(overrides) = session_overrides else {
+        return BTreeMap::new();
+    };
+    let mut cleaned: BTreeMap<String, String> = BTreeMap::new();
+    for (k, v) in overrides {
+        let key = k.trim();
+        let val = v.trim();
+        if !key.is_empty() && !val.is_empty() {
+            cleaned.insert(key.to_string(), val.to_string());
+        }
+    }
+    if cleaned.is_empty() {
+        return BTreeMap::new();
+    }
+    if let Some(wildcard) = cleaned.remove("*") {
+        let mut expanded = BTreeMap::new();
+        for name in crate::capabilities::all_subagent_names(cwd) {
+            expanded.insert(name, wildcard.clone());
+        }
+        for (name, model) in cleaned {
+            expanded.insert(name, model);
+        }
+        return expanded;
+    }
+    // 非通配模式：先保留全局/项目已有的静态覆写，再覆盖本次会话动态条目
+    let mut merged = read_agent_model_overrides(cwd);
+    for (name, model) in cleaned {
+        merged.insert(name, model);
+    }
+    merged
+}
+
+fn read_agent_model_overrides(cwd: Option<&str>) -> BTreeMap<String, String> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = crate::capabilities::agent_dir() {
+        paths.push(crate::file_storage::config_path_in(&dir));
+    }
+    if let Some(cwd) = cwd.map(str::trim).filter(|value| !value.is_empty()) {
+        paths.push(crate::file_storage::config_path_in(
+            &std::path::Path::new(cwd).join(".omp"),
+        ));
+    }
+    let mut out = BTreeMap::new();
+    for path in paths {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(value) = serde_yaml::from_str::<serde_yaml::Value>(&text) else {
+            continue;
+        };
+        for (name, model) in
+            crate::capabilities::config_string_map(&value, &["task", "agentModelOverrides"])
+        {
+            out.insert(name, model);
+        }
+    }
+    out
 }
 
 /// 本会话该注入的 `task.maxConcurrency`：用户全局/项目配置都没显式设置时给默认 5。
@@ -450,6 +521,7 @@ pub(crate) fn render_overlay(
     disabled_agents: &[String],
     disabled_extensions: &[String],
     task_max_concurrency: Option<u64>,
+    agent_model_overrides: &BTreeMap<String, String>,
 ) -> String {
     let mut yaml = String::new();
     if let Some(mode) = mode {
@@ -461,9 +533,12 @@ pub(crate) fn render_overlay(
     if memory_off {
         yaml.push_str("memory:\n  backend: off\n");
     }
-    // 两个键同属 `task:` 段，必须合并写出：各写一个顶层 `task:` 是重复键，
+    // 三个键同属 `task:` 段，必须合并写出：各写一个顶层 `task:` 是重复键，
     // 严格解析要么报错要么后者覆盖前者。
-    if task_max_concurrency.is_some() || !disabled_agents.is_empty() {
+    if task_max_concurrency.is_some()
+        || !disabled_agents.is_empty()
+        || !agent_model_overrides.is_empty()
+    {
         yaml.push_str("task:\n");
         if let Some(limit) = task_max_concurrency {
             yaml.push_str(&format!("  maxConcurrency: {limit}\n"));
@@ -472,6 +547,16 @@ pub(crate) fn render_overlay(
             yaml.push_str("  disabledAgents:\n");
             for item in disabled_agents {
                 yaml.push_str(&format!("    - {}\n", yaml_quote(item)));
+            }
+        }
+        if !agent_model_overrides.is_empty() {
+            yaml.push_str("  agentModelOverrides:\n");
+            for (name, model) in agent_model_overrides {
+                yaml.push_str(&format!(
+                    "    {}: {}\n",
+                    yaml_quote(name),
+                    yaml_quote(model)
+                ));
             }
         }
     }
@@ -605,6 +690,7 @@ pub async fn set_approval_overlay(
         let disabled = disabled_extensions_in_file(&path);
         let agents = disabled_agents_in_file(&path);
         let concurrency = task_max_concurrency_in_file(&path);
+        let model_overrides = agent_model_overrides_in_file(&path);
         crate::file_storage::atomic_write(
             &path,
             render_overlay(
@@ -614,6 +700,7 @@ pub async fn set_approval_overlay(
                 &agents,
                 &disabled,
                 concurrency,
+                &model_overrides,
             )
             .as_bytes(),
         )
@@ -650,6 +737,7 @@ pub async fn set_plan_pending(
         let disabled = disabled_extensions_in_file(&path);
         let agents = disabled_agents_in_file(&path);
         let concurrency = task_max_concurrency_in_file(&path);
+        let model_overrides = agent_model_overrides_in_file(&path);
         crate::file_storage::atomic_write(
             &path,
             render_overlay(
@@ -659,6 +747,7 @@ pub async fn set_plan_pending(
                 &agents,
                 &disabled,
                 concurrency,
+                &model_overrides,
             )
             .as_bytes(),
         )
@@ -703,6 +792,7 @@ pub async fn set_session_mcp_allowed(
         let disabled = disabled_extensions_for_session(Some(&allowed), workspace.as_deref());
         let agents = disabled_agents_in_file(&path);
         let concurrency = task_max_concurrency_in_file(&path);
+        let model_overrides = agent_model_overrides_in_file(&path);
         crate::file_storage::atomic_write(
             &path,
             render_overlay(
@@ -712,6 +802,7 @@ pub async fn set_session_mcp_allowed(
                 &agents,
                 &disabled,
                 concurrency,
+                &model_overrides,
             )
             .as_bytes(),
         )
@@ -719,6 +810,53 @@ pub async fn set_session_mcp_allowed(
     })
     .await
     .map_err(|error| format!("会话 MCP 名单写入任务异常：{error}"))?
+}
+
+/// 会话级子代理模型覆写热更新：主会话切换模型或策略变更时更新本会话 overlay 中的
+/// `task.agentModelOverrides`（omp 会在 200ms 内热重载，无需重启会话）。
+#[tauri::command]
+pub async fn set_session_agent_model_overrides(
+    app: tauri::AppHandle,
+    tab_id: String,
+    workspace: Option<String>,
+    overrides: BTreeMap<String, String>,
+) -> Result<(), String> {
+    let lock = lock_handle(&tab_id);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = lock.lock_ignore_poison();
+        let dir = overlay_dir(&app)?;
+        let path = dir.join(format!("{}.yml", safe_tab_id(&tab_id)));
+        if !path.is_file() {
+            return Ok(());
+        }
+        let memory_off = memory_off_in_file(&path);
+        let mode = approval_mode_in_file(&path);
+        let pending = plan_pending_in_file(&path);
+        let disabled = disabled_extensions_in_file(&path);
+        let agents = disabled_agents_in_file(&path);
+        let concurrency = task_max_concurrency_in_file(&path);
+        let resolved = if overrides.is_empty() {
+            BTreeMap::new()
+        } else {
+            agent_model_overrides_for_session(Some(&overrides), workspace.as_deref())
+        };
+        crate::file_storage::atomic_write(
+            &path,
+            render_overlay(
+                mode.as_deref(),
+                memory_off,
+                pending,
+                &agents,
+                &disabled,
+                concurrency,
+                &resolved,
+            )
+            .as_bytes(),
+        )
+        .map_err(|error| format!("写入会话子代理模型覆盖失败：{error}"))
+    })
+    .await
+    .map_err(|error| format!("会话子代理模型覆盖任务异常：{error}"))?
 }
 
 /// 读回 overlay 里「记忆已关」的标记。
@@ -866,6 +1004,17 @@ fn disabled_agents_in_file(path: &std::path::Path) -> Vec<String> {
     out
 }
 
+/// 读回 overlay 里的 `task.agentModelOverrides` 映射，确保其它热重写路径保留该段。
+fn agent_model_overrides_in_file(path: &std::path::Path) -> BTreeMap<String, String> {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return BTreeMap::new();
+    };
+    let Ok(value) = serde_yaml::from_str::<serde_yaml::Value>(&content) else {
+        return BTreeMap::new();
+    };
+    crate::capabilities::config_string_map(&value, &["task", "agentModelOverrides"])
+}
+
 /// 读回 overlay 里的 `task.maxConcurrency`（`task:` 段下的标量）。
 ///
 /// 三处热重写都是整份重写，读漏这个键就等于把桌面端的默认并发限制在会话中途
@@ -912,6 +1061,13 @@ fn unquote_yaml_scalar(value: &str) -> String {
     trimmed.to_string()
 }
 
+/// 供跨项目协作等内部模块读取某个运行中会话当前的实时审批档位（不持写锁，只读一次文件）。
+pub(crate) fn approval_mode_for_tab(app: &tauri::AppHandle, tab_id: &str) -> Option<String> {
+    let dir = overlay_dir(app).ok()?;
+    let path = dir.join(format!("{}.yml", safe_tab_id(tab_id)));
+    approval_mode_in_file(&path)
+}
+
 /// 读回 overlay 里的审批档位（`tools:` 段下 `approvalMode: <值>`）。
 ///
 /// `set_plan_pending` 重写文件时要原样保留档位：它拿不到 mode 参数（那次调用
@@ -948,7 +1104,7 @@ mod tests {
         safe_tab_id, OverlayLockExt,
     };
 
-    /// 旧签名垫片：绝大多数用例不关心并发上限（不传该键）。
+    /// 旧签名垫片：绝大多数用例不关心并发上限与子代理模型覆盖。
     fn render_overlay(
         mode: Option<&str>,
         memory_off: bool,
@@ -963,6 +1119,7 @@ mod tests {
             disabled_agents,
             disabled_extensions,
             None,
+            &std::collections::BTreeMap::new(),
         )
     }
 
@@ -1685,11 +1842,12 @@ mod tests {
     /// 合并成同一个 `task:` 顶层键（重复键会让 --config 的严格解析失败）。
     #[test]
     fn task_concurrency_merges_with_disabled_agents() {
-        let only = render_overlay_full(None, false, false, &[], &[], Some(5));
+        let empty_models = std::collections::BTreeMap::new();
+        let only = render_overlay_full(None, false, false, &[], &[], Some(5), &empty_models);
         assert_eq!(only, "task:\n  maxConcurrency: 5\n");
 
         let agents = vec!["team-marketing-lead".to_string()];
-        let both = render_overlay_full(None, false, false, &agents, &[], Some(5));
+        let both = render_overlay_full(None, false, false, &agents, &[], Some(5), &empty_models);
         assert_eq!(
             both.matches("task:").count(),
             1,
@@ -1714,7 +1872,10 @@ mod tests {
         );
 
         // 不传该键时整段不出现（不能凭空写 0 或空值）
-        assert_eq!(render_overlay_full(None, false, false, &[], &[], None), "");
+        assert_eq!(
+            render_overlay_full(None, false, false, &[], &[], None, &empty_models),
+            ""
+        );
     }
 
     /// 三处热重写都必须把 `task.maxConcurrency` 原样带回。
@@ -1729,10 +1890,11 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("建临时目录");
         let path = dir.join("wb-test.yml");
+        let empty_models = std::collections::BTreeMap::new();
         let agents = vec!["team-a-lead".to_string()];
         std::fs::write(
             &path,
-            render_overlay_full(Some("yolo"), true, true, &agents, &[], Some(5)),
+            render_overlay_full(Some("yolo"), true, true, &agents, &[], Some(5), &empty_models),
         )
         .expect("写 overlay");
         assert_eq!(
@@ -1756,6 +1918,7 @@ mod tests {
                 &read_agents,
                 &disabled,
                 concurrency,
+                &empty_models,
             ),
         )
         .expect("重写 overlay");
@@ -1833,6 +1996,42 @@ mod tests {
             );
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_model_overrides_render_and_survive_rewrite() {
+        let dir = std::env::temp_dir().join(format!(
+            "omp-overlay-test-models-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let path = dir.join("wb-models.yml");
+        let mut overrides = std::collections::BTreeMap::new();
+        overrides.insert("scout".to_string(), "zhipu/glm-5.4".to_string());
+        overrides.insert("reviewer".to_string(), "@slow".to_string());
+        let rendered = render_overlay_full(
+            Some("write"),
+            false,
+            false,
+            &[],
+            &[],
+            Some(5),
+            &overrides,
+        );
+        assert_eq!(rendered.matches("task:").count(), 1, "task 段只能出现一次");
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&rendered).expect("YAML 合法");
+        assert_eq!(
+            parsed
+                .get("task")
+                .and_then(|t| t.get("agentModelOverrides"))
+                .and_then(|m| m.get("scout"))
+                .and_then(serde_yaml::Value::as_str),
+            Some("zhipu/glm-5.4")
+        );
+        std::fs::write(&path, &rendered).expect("写 overlay");
+        let read_back = super::agent_model_overrides_in_file(&path);
+        assert_eq!(read_back, overrides, "切档重写时应完整读回 agentModelOverrides");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -976,6 +976,81 @@ pub async fn plugin_set_enabled(
     .map_err(|err| format!("插件启停任务异常：{err}"))?
 }
 
+fn is_safe_package_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && !segment.contains(['/', '\\', ':', '\0'])
+}
+
+/// 区分非 scoped 插件的 `@version`/`@tag` 与市场后缀 `@marketplace`。
+fn looks_like_npm_version_spec(spec: &str) -> bool {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.bytes().next().is_some_and(|byte| {
+        byte.is_ascii_digit() || matches!(byte, b'^' | b'~' | b'=' | b'>' | b'<' | b'*')
+    }) || matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "latest" | "next" | "canary" | "beta" | "alpha" | "rc"
+    )
+}
+
+/// 解析待升级目标对应的 `node_modules` 相对路径；拒绝路径穿越，剥离 npm 版本说明符。
+/// 返回 `Ok(None)` 表示市场插件（`name@marketplace`），不在 `node_modules` 下。
+fn upgrade_node_modules_relative(name: &str) -> Result<Option<PathBuf>, String> {
+    if name.starts_with('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.split('/').any(|part| part == "..")
+    {
+        return Err(format!("插件名包含非法路径字符：{name}"));
+    }
+    if name.starts_with('@') {
+        let Some((scope, rest)) = name.split_once('/') else {
+            return Err(format!("插件名格式非法：{name}"));
+        };
+        let pkg = rest.split_once('@').map_or(rest, |(pkg, _)| pkg);
+        if !is_safe_package_segment(scope) || !is_safe_package_segment(pkg) {
+            return Err(format!("插件名包含非法路径字符：{name}"));
+        }
+        return Ok(Some(PathBuf::from(scope).join(pkg)));
+    }
+    if let Some((pkg, suffix)) = name.split_once('@') {
+        if !is_safe_package_segment(pkg) {
+            return Err(format!("插件名包含非法路径字符：{name}"));
+        }
+        if !looks_like_npm_version_spec(suffix) {
+            return Ok(None);
+        }
+        return Ok(Some(PathBuf::from(pkg)));
+    }
+    if !is_safe_package_segment(name) {
+        return Err(format!("插件名包含非法路径字符：{name}"));
+    }
+    Ok(Some(PathBuf::from(name)))
+}
+
+/// 拦截不允许走普通 npm 升级的单插件目标（应用内置或本地链接插件）。
+fn reject_unmanaged_upgrade_in(plugins_root: &Path, name: &str) -> Result<(), String> {
+    let Some(relative) = upgrade_node_modules_relative(name)? else {
+        return Ok(());
+    };
+    let path = plugins_root.join("node_modules").join(relative);
+    if fs::symlink_metadata(&path).is_err() {
+        return Ok(());
+    }
+    let (linked, managed_by) = plugin_origin(&path.to_string_lossy());
+    if managed_by == "ompDesktop" {
+        return Err("应用内置插件随应用版本更新，不支持单独升级".to_string());
+    }
+    if linked {
+        return Err("本地链接插件不支持单独升级".to_string());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn plugin_upgrade(
     name: Option<String>,
@@ -988,7 +1063,11 @@ pub async fn plugin_upgrade(
             .map(str::trim)
             .filter(|item| !item.is_empty())
         {
-            args.push(validate_arg("插件名", raw)?);
+            let validated = validate_arg("插件名", raw)?;
+            if let Some(root) = plugins_dir() {
+                reject_unmanaged_upgrade_in(&root, &validated)?;
+            }
+            args.push(validated);
         }
         let scope = normalize_scope(scope.as_deref())?;
         if let Some(scope) = scope {
@@ -1022,50 +1101,69 @@ fn json_string_array(value: &JsonValue) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// 查询 / 修改插件的可开关能力（omp plugin features --enable/--disable）。
-/// 未声明能力的插件 available_features 为空，GUI 据此显示「无独立开关项」。
-#[tauri::command]
-pub async fn plugin_features(
+fn run_plugin_features(
     name: String,
     enable: Option<Vec<String>>,
     disable: Option<Vec<String>>,
 ) -> Result<PluginFeaturesResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let name = validate_arg("插件名", &name)?;
-        // `--json` 不能漏：该命令默认输出人读文本（"Features for ..."），
-        // run_omp_json 会因解析失败把整个能力面板打成「不支持」（前端把错误吞成
-        // supported:false，界面上只是开关消失，不会报错）。
-        let mut args = vec![arg("plugin"), arg("features"), name, arg("--json")];
-        // 能力名进命令行，与插件名同款校验（拒绝 NUL/换行注入）
-        for (flag, list) in [
-            ("--enable", enable.as_deref()),
-            ("--disable", disable.as_deref()),
-        ] {
-            let Some(items) = list else { continue };
-            let joined = items
-                .iter()
-                .map(|item| validate_arg("能力名", item))
-                .collect::<Result<Vec<_>, _>>()?
-                .join(",");
-            if joined.is_empty() {
-                continue;
-            }
-            args.push(arg(flag));
-            args.push(joined);
+    let name = validate_arg("插件名", &name)?;
+    // `--json` 不能漏：该命令默认输出人读文本（"Features for ..."），
+    // run_omp_json 会因解析失败把整个能力面板打成「不支持」（前端把错误吞成
+    // supported:false，界面上只是开关消失，不会报错）。
+    let mut args = vec![arg("plugin"), arg("features"), name, arg("--json")];
+    // 能力名进命令行，与插件名同款校验（拒绝 NUL/换行注入）
+    for (flag, list) in [
+        ("--enable", enable.as_deref()),
+        ("--disable", disable.as_deref()),
+    ] {
+        let Some(items) = list else { continue };
+        let joined = items
+            .iter()
+            .map(|item| validate_arg("能力名", item))
+            .collect::<Result<Vec<_>, _>>()?
+            .join(",");
+        if joined.is_empty() {
+            continue;
         }
-        let value = run_omp_json(&args, MUTATE_TIMEOUT)?;
-        Ok(PluginFeaturesResult {
-            plugin: field(&value, "plugin"),
-            enabled_features: json_string_array(
-                value.get("enabledFeatures").unwrap_or(&JsonValue::Null),
-            ),
-            available_features: json_string_array(
-                value.get("availableFeatures").unwrap_or(&JsonValue::Null),
-            ),
-        })
+        args.push(arg(flag));
+        args.push(joined);
+    }
+    let timeout = if enable.is_some() || disable.is_some() {
+        MUTATE_TIMEOUT
+    } else {
+        QUERY_TIMEOUT
+    };
+    let value = run_omp_json(&args, timeout)?;
+    Ok(PluginFeaturesResult {
+        plugin: field(&value, "plugin"),
+        enabled_features: json_string_array(
+            value.get("enabledFeatures").unwrap_or(&JsonValue::Null),
+        ),
+        available_features: json_string_array(
+            value.get("availableFeatures").unwrap_or(&JsonValue::Null),
+        ),
     })
-    .await
-    .map_err(|err| format!("插件能力任务异常：{err}"))?
+}
+
+/// 只读查询插件的可开关能力（`omp plugin features <name> --json`）。
+/// 写操作拆到 `plugin_set_features`，保证远程只读模式不能越权改插件配置。
+#[tauri::command]
+pub async fn plugin_features(name: String) -> Result<PluginFeaturesResult, String> {
+    tauri::async_runtime::spawn_blocking(move || run_plugin_features(name, None, None))
+        .await
+        .map_err(|err| format!("插件能力任务异常：{err}"))?
+}
+
+/// 修改插件的可开关能力（`omp plugin features --enable/--disable`），需写权限。
+#[tauri::command]
+pub async fn plugin_set_features(
+    name: String,
+    enable: Option<Vec<String>>,
+    disable: Option<Vec<String>>,
+) -> Result<PluginFeaturesResult, String> {
+    tauri::async_runtime::spawn_blocking(move || run_plugin_features(name, enable, disable))
+        .await
+        .map_err(|err| format!("插件能力任务异常：{err}"))?
 }
 
 #[tauri::command]
@@ -1216,30 +1314,43 @@ pub async fn plugin_check_updates() -> PluginUpdateCheck {
         })
 }
 
+fn run_plugin_doctor(fix: bool) -> Result<Vec<PluginDoctorCheck>, String> {
+    let mut args = vec![arg("plugin"), arg("doctor"), arg("--json")];
+    if fix {
+        args.push(arg("--fix"));
+    }
+    let timeout = if fix { MUTATE_TIMEOUT } else { QUERY_TIMEOUT };
+    let value = run_omp_json(&args, timeout)?;
+    let items = value.as_array().cloned().unwrap_or_default();
+    Ok(items
+        .iter()
+        .map(|item| PluginDoctorCheck {
+            name: field(item, "name"),
+            status: field(item, "status"),
+            message: field(item, "message"),
+            fixed: item
+                .get("fixed")
+                .and_then(|node| node.as_bool())
+                .unwrap_or(false),
+        })
+        .collect())
+}
+
+/// 只读插件体检（`omp plugin doctor --json`）。
+/// 自动修复拆到 `plugin_doctor_fix`，保证远程只读模式不会修改磁盘状态。
 #[tauri::command]
-pub async fn plugin_doctor(fix: bool) -> Result<Vec<PluginDoctorCheck>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut args = vec![arg("plugin"), arg("doctor"), arg("--json")];
-        if fix {
-            args.push(arg("--fix"));
-        }
-        let value = run_omp_json(&args, MUTATE_TIMEOUT)?;
-        let items = value.as_array().cloned().unwrap_or_default();
-        Ok(items
-            .iter()
-            .map(|item| PluginDoctorCheck {
-                name: field(item, "name"),
-                status: field(item, "status"),
-                message: field(item, "message"),
-                fixed: item
-                    .get("fixed")
-                    .and_then(|node| node.as_bool())
-                    .unwrap_or(false),
-            })
-            .collect())
-    })
-    .await
-    .map_err(|err| format!("插件体检任务异常：{err}"))?
+pub async fn plugin_doctor() -> Result<Vec<PluginDoctorCheck>, String> {
+    tauri::async_runtime::spawn_blocking(|| run_plugin_doctor(false))
+        .await
+        .map_err(|err| format!("插件体检任务异常：{err}"))?
+}
+
+/// 执行插件体检并自动修复（`omp plugin doctor --json --fix`），需写权限。
+#[tauri::command]
+pub async fn plugin_doctor_fix() -> Result<Vec<PluginDoctorCheck>, String> {
+    tauri::async_runtime::spawn_blocking(|| run_plugin_doctor(true))
+        .await
+        .map_err(|err| format!("插件体检修复任务异常：{err}"))?
 }
 
 #[cfg(test)]
@@ -1463,5 +1574,65 @@ mod tests {
         // 其它前缀（reinstall / validate）不算「有新版本」，不能混进更新列表
         let output = "[dry-run] Would reinstall foo@bar (user); the new version is known only after fetching its source\n";
         assert!(parse_dry_run_upgrades(output).is_empty());
+    }
+
+    #[test]
+    fn reject_unmanaged_upgrade_blocks_builtin_and_allows_normal_npm_or_market() {
+        let root = test_dir("upgrade-guard");
+        let builtin = root.join("node_modules/@quintinshaw/pi-dynamic-workflows");
+        fs::create_dir_all(&builtin).unwrap();
+        fs::write(
+            builtin.join("package.json"),
+            r#"{"name":"@quintinshaw/pi-dynamic-workflows","omp":{"managedBy":"ompDesktop"}}"#,
+        )
+        .unwrap();
+        let normal = root.join("node_modules/demo-plugin");
+        fs::create_dir_all(&normal).unwrap();
+        fs::write(normal.join("package.json"), r#"{"name":"demo-plugin"}"#).unwrap();
+
+        let linked_target = root.join("linked-src");
+        fs::create_dir_all(&linked_target).unwrap();
+        fs::write(linked_target.join("package.json"), r#"{"name":"local-dev"}"#).unwrap();
+        let linked = root.join("node_modules/local-dev");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let status = std::process::Command::new("cmd")
+                .raw_arg(format!(
+                    "/D /C mklink /J \"{}\" \"{}\"",
+                    linked.display(),
+                    linked_target.display()
+                ))
+                .output()
+                .unwrap();
+            assert!(status.status.success());
+        }
+        #[cfg(not(windows))]
+        {
+            std::os::unix::fs::symlink(&linked_target, &linked).unwrap();
+        }
+
+        let err = reject_unmanaged_upgrade_in(&root, "@quintinshaw/pi-dynamic-workflows")
+            .expect_err("应拒绝应用内置插件单独升级");
+        assert!(err.contains("应用内置"));
+        // 带 @version / @tag 后缀时同样必须命中内置与本地链接插件拦截，不能绕过
+        let err_tag = reject_unmanaged_upgrade_in(&root, "@quintinshaw/pi-dynamic-workflows@latest")
+            .expect_err("带 @latest 后缀也应拒绝应用内置插件升级");
+        assert!(err_tag.contains("应用内置"));
+        let err_ver = reject_unmanaged_upgrade_in(&root, "@quintinshaw/pi-dynamic-workflows@4.0.0")
+            .expect_err("带版本号后缀也应拒绝应用内置插件升级");
+        assert!(err_ver.contains("应用内置"));
+        let err_linked = reject_unmanaged_upgrade_in(&root, "local-dev@latest")
+            .expect_err("带 @latest 后缀的本地链接插件也应拒绝单独升级");
+        assert!(err_linked.contains("本地链接"));
+        // 含路径穿越或盘符/绝对路径的非法输入必须拒绝，不得跳出 node_modules
+        assert!(reject_unmanaged_upgrade_in(&root, "../../outside").is_err());
+        assert!(reject_unmanaged_upgrade_in(&root, "@scope/../../outside").is_err());
+        assert!(reject_unmanaged_upgrade_in(&root, "C:/Windows/System32").is_err());
+        assert!(reject_unmanaged_upgrade_in(&root, "demo-plugin").is_ok());
+        assert!(reject_unmanaged_upgrade_in(&root, "demo-plugin@latest").is_ok());
+        assert!(reject_unmanaged_upgrade_in(&root, "foo@market").is_ok());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

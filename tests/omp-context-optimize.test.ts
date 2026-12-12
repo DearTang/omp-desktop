@@ -70,9 +70,11 @@ describe('上下文优化的段落级校验', () => {
 describe('优化流程豁免自进化挂接行', () => {
   const content = '# 全局规则\n\n## Windows 工具约定\n- 用 glob 列目录\n\n@AGENTS.evolved.md\n'
 
-  it('识别挂接行：整行 trim 后精确相等', () => {
+  it('识别挂接行：整行 trim 后精确相等（兼容同目录与项目根目录相对路径）', () => {
     expect(isImportLine('@AGENTS.evolved.md')).toBe(true)
     expect(isImportLine('  @AGENTS.evolved.md  ')).toBe(true)
+    expect(isImportLine('@.omp/AGENTS.evolved.md')).toBe(true)
+    expect(isImportLine('  @.omp/AGENTS.evolved.md  ')).toBe(true)
     expect(isImportLine('@AGENTS-evolved.md')).toBe(false)
     expect(isImportLine('指令见 @AGENTS.evolved.md')).toBe(false)
     expect(isImportLine('- @AGENTS.evolved.md')).toBe(false)
@@ -83,6 +85,12 @@ describe('优化流程豁免自进化挂接行', () => {
     expect(splitImportLine(sections)).toEqual({
       body: ['# 全局规则', '## Windows 工具约定\n- 用 glob 列目录'],
       importLine: '@AGENTS.evolved.md',
+    })
+    // 项目根目录 AGENTS.md 挂接 .omp/AGENTS.evolved.md 时同样原样摘出
+    const rootSections = splitSections('# 项目说明\n\n@.omp/AGENTS.evolved.md\n')
+    expect(splitImportLine(rootSections)).toEqual({
+      body: ['# 项目说明'],
+      importLine: '@.omp/AGENTS.evolved.md',
     })
     // 没有挂接行时原样返回，不造一行
     expect(splitImportLine(['# A', '- b'])).toEqual({ body: ['# A', '- b'], importLine: '' })

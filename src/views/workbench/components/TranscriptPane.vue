@@ -160,6 +160,9 @@ const pendingPlanId = computed(() => props.remoteSession ? null : findPendingPla
 /** 提问已发出、omp 尚无任何回应：消息流末尾展示「思考中」占位（见 pending-row） */
 const awaitingResponse = computed(() => (status.value.awaitingResponse === true || status.value.recoveryPhase === 'recovering') && !status.value.exited)
 
+/** omp 19.4.10+：主回合边界正在等待顾问模型审查赶上 */
+const advisorCatchup = computed(() => status.value.advisorCatchup === true && !status.value.exited)
+
 /**
  * 自动重试进行中且用户还看不到产出。
  *
@@ -218,6 +221,12 @@ const pendingLabel = computed<{ key: string; params: Record<string, number | str
     return retryInFlight.value
       ? { key: 'omp.retryInFlight', params: { attempt, total, seconds: retryElapsedSeconds.value } }
       : { key: 'omp.retryPendingCountdown', params: { attempt, total, seconds: Math.max(1, retrySecondsLeft.value) } }
+  }
+  if (advisorCatchup.value) {
+    const names = status.value.advisorCatchupNames ?? []
+    return names.length > 0
+      ? { key: 'omp.advisorCatchupPendingNamed', params: { list: names.join(t('omp.listSeparator')) } }
+      : { key: 'omp.advisorCatchupPending', params: {} }
   }
   return { key: 'omp.thinkingPending', params: {} as Record<string, string | number> }
 })
@@ -1847,6 +1856,7 @@ watch(
         :force-expanded="forceExpanded"
         :collapsed-by-default="row.collapsedByDefault"
         :hide-tools="sessionUi.proseOnly"
+        :cwd="props.session.cwd"
         :remote-session="props.remoteSession"
         :collapse-state="collapseStateFor(row.message.id)"
         :plan-notes="sessionUi.planNotes[row.message.id] ?? null"
@@ -1868,7 +1878,7 @@ watch(
       <!-- 提问已发出、omp 还没有任何回应：先给出「思考中」占位并滚动到位，
            否则用户消息下面一片空白，看不出任务到底有没有在跑。
            自动重试期同样走这里（退避倒计时 / 在途已等秒数），两段都只靠占位表达。 -->
-      <div v-if="awaitingResponse || retryActive || status.recoveryPhase === 'failed'" class="assistant-row pending-row">
+      <div v-if="awaitingResponse || retryActive || advisorCatchup || status.recoveryPhase === 'failed'" class="assistant-row pending-row">
         <span class="thinking-block is-pending">
           <MyIcon :name="status.recoveryPhase === 'failed' ? 'Warning' : 'Loading'" :class="{ 'is-spin': status.recoveryPhase !== 'failed' }" />
           <span class="thinking-label">{{ t(pendingLabel.key, pendingLabel.params) }}</span>

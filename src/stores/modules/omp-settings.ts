@@ -7,7 +7,7 @@ import { defineStore } from 'pinia'
 import piniaPersistConfig from '@/stores/helper/persist'
 import type { OmpChatMode } from '@/config/ompPrompts'
 import type { OmpOpenTarget } from '@/config/ompOpen'
-import type { OmpOutputLanguage } from '@/config/ompSettings'
+import type { OmpOutputLanguage, SubagentModelPolicy } from '@/config/ompSettings'
 import type { QuotaDisplayMode } from '@/utils/quota'
 import { readModelsConfig } from '@/api/omp/commands'
 import { isTauriRuntime } from '@/api/omp/bridge'
@@ -280,6 +280,12 @@ export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
      * 一行写进 task 工具的描述，直接影响模型选人与 prompt 体积，需要单独评估后再放行。
      */
     expertLibraryEnabled: false,
+    /** 子代理模型全局策略：按各自配置 / 全部同主模型 / 统一指定模型 */
+    subagentModelPolicy: 'custom' as SubagentModelPolicy,
+    /** 全局策略为 fixed 时的统一子代理模型选择器或 @role */
+    subagentFixedModel: '',
+    /** 全局策略为 custom 时，配置为「同主模型」的子代理名称清单 */
+    subagentFollowMainNames: [] as string[],
     /** 禁用记忆工具（会话启动映射为 --tools 白名单） */
     memoryToolsDisabled: false,
     /**
@@ -326,6 +332,10 @@ export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
      */
     askTimeoutEnabled: false,
     askTimeoutMinutes: 5,
+    /** 跨项目会话协作开关：允许 A 项目会话主动发起已登记的 B 项目会话并多轮对话修复 */
+    crossSessionEnabled: true,
+    /** 跨项目派生会话的默认对话模式：inherit = 继承发起方当前模式，或指定固定档位 */
+    crossSessionDefaultMode: 'inherit' as 'inherit' | OmpChatMode,
     /**
      * 同时保留的存活会话进程上限（LRU）：超出后最旧的**空闲**会话被降级为
      * transcript snapshot（进程结束、记录保留，切回时几秒 resume 重建）。
@@ -610,6 +620,13 @@ export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
       if (!trimmed) return
       this.activeWorkspace = trimmed
       this.recentWorkspaces = [trimmed, ...this.recentWorkspaces.filter((item) => item !== trimmed)].slice(0, 8)
+    },
+    setSubagentFollowMain(name: string, follow: boolean) {
+      const trimmed = name.trim()
+      if (!trimmed) return
+      const next = this.subagentFollowMainNames.filter((item) => item !== trimmed)
+      if (follow) next.push(trimmed)
+      this.subagentFollowMainNames = next
     },
     /* ---------- 供应商与模型档案 ---------- */
 

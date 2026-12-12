@@ -11,7 +11,15 @@ import { useOmpAutoswitchStore } from '@/stores/modules/omp-autoswitch'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { useOmpTerminalStore } from '@/stores/modules/omp-terminal'
 import { worktreeOwnerOf } from '@/services/omp/worktree-owners'
-import { askToolAppendPrompt, challengeGateAppendPrompt, communicationAppendPrompt, outputLanguageAppendPrompt, sessionInjectSoftLimit, verificationLoopAppendPrompt } from '@/config/ompSettings'
+import {
+  askToolAppendPrompt,
+  challengeGateAppendPrompt,
+  communicationAppendPrompt,
+  outputLanguageAppendPrompt,
+  resolveSubagentModelOverrides,
+  sessionInjectSoftLimit,
+  verificationLoopAppendPrompt,
+} from '@/config/ompSettings'
 import { composePersonaPromptFor, resolveSessionPersona, rekeySessionPersona, setSessionPersona } from '@/stores/modules/omp-personas'
 import { CHAT_MODE_APPROVAL_TIER, normalizeChatMode } from '@/config/ompPrompts'
 import { OmpSession } from '@/services/omp/rpc-client'
@@ -49,6 +57,7 @@ import { logError, logInfo, logWarn } from '@/services/logger'
 import type { RemoteHost } from '@/services/omp/remote-dev'
 import { stripRemoteErrorCode } from '@/services/omp/remote-dev'
 import type { AbnormalSessionItem } from './AbnormalSessionsDialog.vue'
+import { isTemporaryTaskId } from './use-workbench-welcome'
 import type { CreateSessionOptions, CreatedSession, OpenTask } from './workbench-types'
 
 export type WorkbenchSessions = ReturnType<typeof buildWorkbenchSessions>
@@ -59,10 +68,12 @@ export function restartOptionsForTask(
   sessionId: string,
   restoreInterrupted?: boolean,
 ): CreateSessionOptions {
+  // 临时占位 id（new-<ts>-<seq>）在 omp 磁盘上并不存在：不能作为 --resume 下发，否则启动 7s 后必报 Session not found
+  const resumeId = isTemporaryTaskId(sessionId) ? undefined : sessionId
   return {
     taskId: sessionId,
     title: task.title,
-    resumeId: sessionId,
+    ...(resumeId ? { resumeId } : {}),
     workspace: task.workspace,
     maxCost: task.maxCost,
     remoteHostId: task.remoteHostId,
@@ -649,6 +660,13 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
   // 运行记录：回合开始/结束与异常退出落盘（须在 attachAutoRetry 之后，链式保留它的回调）
   attachRunLog(session, options.taskId)
   if (session instanceof OmpSession && !session.mirrored && !options.remoteHostId) {
+    session.resolveAgentModelOverrides = (activeModel) =>
+      resolveSubagentModelOverrides(
+        settings.subagentModelPolicy,
+        settings.subagentFixedModel,
+        settings.subagentFollowMainNames,
+        activeModel || settings.defaultModel || '',
+      )
     const recovery = new SessionRecovery(session, {
       recover: (request) => recoverStalledSession(session, request),
       attemptsChanged: (attempts) => {
@@ -804,6 +822,15 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
       guardLocale: options.remoteHostId ? undefined : locale.value,
       // 引擎级审批档位：与上面按当前对话模式求的是同一个值（Rust 端写 overlay 并下发 --config）
       approvalMode: options.remoteHostId ? undefined : spawnApprovalMode,
+      // 子代理模型覆写（全局同主模型 / 统一模型 / 单子代理同主模型）
+      agentModelOverrides: options.remoteHostId
+        ? undefined
+        : resolveSubagentModelOverrides(
+            settings.subagentModelPolicy,
+            settings.subagentFixedModel,
+            settings.subagentFollowMainNames,
+            spawnModel.model || settings.defaultModel || '',
+          ),
       // 不传 proxy：Rust 侧按自己的网络代理配置解析（HTTP/HTTPS 透传、SOCKS5 经本地桥）
     })
     // start 之后仍要等 omp ready、状态快照和历史分页完成；用户可以先输入，
@@ -1575,8 +1602,8 @@ function closeTask(taskId: string) {
 
 /** 路由 query 驱动：打开历史任务；t 是同任务重新打开的意图令牌，必须显式监听 */
 watch(
-  () => [route.query.task, route.query.cwd, route.query.t, route.query.restore, route.query.files],
-  async ([task, cwd, , restore, files]) => {
+  () => [route.query.task, route.query.cwd, route.query.t, route.query.files],
+  async ([task, cwd, , files]) => {
     if (route.path !== '/workbench') return
     if (!task || task === 'new') return
     const taskId = String(task)
@@ -1668,6 +1695,11 @@ watch(
       })
       return
     }
+    // 临时占位 id 对应的进程已不在册：omp 磁盘上不存在该会话文件，直接回欢迎页，绝不拿它去 --resume
+    if (isTemporaryTaskId(taskId)) {
+      if (activeTaskId.value === taskId) await router.replace({ path: '/workbench', query: { task: 'new' } })
+      return
+    }
     if (!previewMode) {
       const meta: SessionMeta = {
         id: taskId,
@@ -1682,19 +1714,13 @@ watch(
         size: 0,
       }
       try {
-        // restore=1：把「继续上次中断的工作」的意图带进本次恢复（会话起来后下发 /retry）。
-        // 消费后立刻从 URL 抹掉：它是**一次性**意图，刷新页面不该再续跑一回
-        // （会重复产生费用）。
-        const wantsRestore = restore === '1'
-        if (wantsRestore) {
-          void router.replace({ path: '/workbench', query: { task: taskId, cwd: String(cwd || ''), files: route.query.files } })
-        }
+        // 打开历史会话默认只读回看：续跑（/retry 会产生费用）只由异常恢复链路显式触发，
+        // 不再从 URL 带意图，避免任何链接都能让引擎重跑一回合。
         await createSession({
           taskId,
           title: meta.title,
           resumeId: meta.id,
           workspace: meta.cwd,
-          restoreInterrupted: wantsRestore,
         })
       } catch (error) {
         startFailedToast(error)

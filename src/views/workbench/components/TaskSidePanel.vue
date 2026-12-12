@@ -625,6 +625,12 @@ function focusRun(id: string): void {
   flex-direction: column;
   min-height: 0;
   flex: 1 1 auto;
+  /* 内容承载框：面板本身是半透明玻璃，内容直接铺上去会透出壁纸
+     （Markdown 阅读视图尤其明显，正文压在背景图上）。给内容一块实底，
+     比面板深一档，圆角与面板内缘对齐，裁掉子面板的方角。 */
+  background: var(--bg-surface);
+  border-radius: $radius-md;
+  overflow: hidden;
 }
 
 /* 项目文件 tab：树与预览二选一，都铺满这块 tab。

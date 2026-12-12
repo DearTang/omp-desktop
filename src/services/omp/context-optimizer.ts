@@ -235,15 +235,14 @@ export async function reviewContext(
 }
 
 /**
- * `@AGENTS.evolved.md` 挂接行：自进化专属文件靠它进入上下文，但它对模型
- * 只是「一行没信息量的 @路径」，而提示词又要求「去掉空话与重复」——
+ * `@AGENTS.evolved.md` / `@.omp/AGENTS.evolved.md` 挂接行：自进化专属文件靠它进入上下文，
+ * 但它对模型只是「一行没信息量的 @路径」，而提示词又要求「去掉空话与重复」——
  * 不豁免的话模型会删它、改它或并进段落，届时全部自进化规则静默失效。
  */
-const IMPORT_LINE = '@AGENTS.evolved.md'
-
-/** 是否是挂接行（整行 trim 后精确相等，与 Rust 侧 has_import 同口径） */
+/** 是否是挂接行（整行 trim 后精确相等，与 Rust 侧同口径） */
 export function isImportLine(section: string): boolean {
-  return section.trim() === IMPORT_LINE
+  const trimmed = section.trim()
+  return trimmed === '@AGENTS.evolved.md' || trimmed === '@.omp/AGENTS.evolved.md'
 }
 
 /**

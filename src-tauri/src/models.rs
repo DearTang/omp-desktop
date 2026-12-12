@@ -779,12 +779,24 @@ pub async fn delete_models_provider(id: String) -> Result<(), String> {
         .map_err(|e| format!("模型配置删除任务失败：{e}"))?
 }
 
+/// 过滤失效的工作区目录：`omp models --json` 以全局模型目录为主，历史记录里残留的
+/// 已删除目录 / 已清理 worktree 直接传给 `current_dir` 会在 Windows 报 os error 267
+/// （目录名称无效），回落为 `None` 即可正常拉取模型目录。
+fn effective_models_cwd(cwd: Option<&str>) -> Option<&str> {
+    let dir = cwd?.trim();
+    if dir.is_empty() {
+        return None;
+    }
+    std::path::Path::new(dir).is_dir().then_some(dir)
+}
+
 /// `omp models --json`（实现体）：内置目录 + 已配置供应商的模型元数据
 ///
 /// 必须带 `--kind all`：不带时 omp 只回 chat，生图 / 语音 / 向量模型在桌面端
 /// 完全不可见（模型管理列不出、也无法按类型新增）。
 fn list_omp_models_impl(cwd: Option<String>) -> Result<Vec<OmpCatalogModel>, String> {
-    let mut command = spawn_omp(&["models", "--kind", "all", "--json"], cwd.as_deref());
+    let effective_cwd = effective_models_cwd(cwd.as_deref());
+    let mut command = spawn_omp(&["models", "--kind", "all", "--json"], effective_cwd);
     let proxy_url = crate::proxy::effective_url(None);
     crate::session_process::apply_proxy_env(&mut command, proxy_url.as_deref());
     hide_window(&mut command);
@@ -2388,6 +2400,20 @@ mod probe_tests {
         assert_eq!(
             join_api_path("https://api.example.com", "/models"),
             "https://api.example.com/v1/models"
+        );
+    }
+
+    #[test]
+    fn effective_models_cwd_drops_missing_or_blank_paths() {
+        use super::effective_models_cwd;
+        let existing = std::env::temp_dir();
+        let existing_str = existing.to_string_lossy().into_owned();
+        assert_eq!(effective_models_cwd(Some(&existing_str)), Some(existing_str.as_str()));
+        assert_eq!(effective_models_cwd(None), None);
+        assert_eq!(effective_models_cwd(Some("   ")), None);
+        assert_eq!(
+            effective_models_cwd(Some("Z:/definitely-missing-ompdesktop-models-cwd-xyz")),
+            None
         );
     }
 }

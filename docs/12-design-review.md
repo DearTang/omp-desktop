@@ -66,9 +66,9 @@
 | 函数 | 作用 |
 |------|------|
 | `outputLanguageAppendPrompt()` | 输出语言强约束：点名最终回复 + 工具调用前后的进度旁白 + thinking，声明上下文里的英文代码/日志不构成切换理由，并要求发送前自检 |
-| `askToolAppendPrompt()` | 可枚举决策走 ask 工具，禁正文列编号问题 |
-| `verificationLoopAppendPrompt()` | 交付验收闭环：视觉产物渲染后亲眼确认；无视觉能力时改程序化探针并如实说明；同一指标 3 次无变化即停测 |
-| `communicationAppendPrompt()` | 表达约定：首句给结论、禁箭头链、结论落最后一条文本消息 |
+| `askToolAppendPrompt()` | 可枚举决策走 ask 工具，禁正文列编号问题；覆盖 `grilling` 等 `mattpocock-skills` 问答技能改走 `ask` 表单（多轮访谈允许设计阶段按轮次调用） |
+| `verificationLoopAppendPrompt()` | 交付验收闭环：视觉产物渲染后亲眼确认并在最终回复用 Markdown 图片展示关键落盘截图；无视觉能力时改程序化探针并如实说明；同一指标 3 次无变化即停测 |
+| `communicationAppendPrompt()` | 表达约定：首句给结论、禁箭头链、复杂架构/流程/计划按需附 ```` ```svg ```` 图示、结论落最后一条文本消息 |
 
 调用点：`src/views/workbench/index.vue`（新会话）与 `src/services/omp/schedule-runner.ts`（定时任务）。
 

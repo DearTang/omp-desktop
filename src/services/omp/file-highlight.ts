@@ -1,16 +1,16 @@
 /**
- * 文件预览的逐行语法高亮。
+ * 文件预览的语法高亮：整块高亮后按行拆开。
  *
  * 复用 markdown 正文已有的 hljs 语言包清单（typescript / javascript / python /
  * json / bash / yaml / xml / markdown），不新增依赖、不引入全量 hljs。
  *
- * 为什么逐行而不是整块高亮：预览正文带行号槽，且要支持「划选若干行拖进输入框」，
- * 行号必须与行内容一一对齐。hljs 的整块高亮会把跨行 token（块注释、模板字符串）
- * 的着色带进相邻行，逐行则每个 `<span>` 都在自己那行里——代价是跨行 token
- * 的颜色在换行处断开。
+ * 整块高亮再拆行，是为了在行号槽与行内容一一对齐的前提下，让跨行 token
+ * （块注释、模板字符串）的着色不断开——逐行高亮时块注释的中间行不着色，
+ * 方法的视觉边界就没了。拆行时把上一行没闭合的 `<span>` 在下一行重开。
  *
- * shortcut: 跨行 token（块注释 / 模板字符串 / 正则字面量）着色在换行处断开，
- * 需要连续着色时改为整块高亮 + 自行按 \n 拆 span（要维护 token 归属行号）。
+ * 编辑态每敲一个键都要重算，而整块高亮的成本随全文增长（2500 行约 120ms）：
+ * 草稿超过 EDIT_BLOCK_MAX_LINES 行时退回逐行高亮 + 按行内容缓存，只重算
+ * 内容变过的行。
  */
 
 /** 与 markdown.ts 的 loadRenderer 收窄同款：只用 highlight 与 registerLanguage 两个签名 */
@@ -125,24 +125,88 @@ export async function ensureFileHighlight(): Promise<boolean> {
   return loadHighlight()
 }
 
+/** 草稿超过这个行数就不再整块高亮（每键全量重算会卡输入） */
+export const EDIT_BLOCK_MAX_LINES = 500
+
+const lineCache = new Map<string, string>()
+
+/** 逐行高亮并缓存：同一行内容（同语言）只算一次 */
+function highlightLineCached(line: string, language: string): string {
+  const instance = hljs
+  if (!line || !instance || !language) return escapeHtml(line)
+  const key = `${language}\n${line}`
+  const hit = lineCache.get(key)
+  if (hit !== undefined) return hit
+  let html: string
+  try {
+    const value = instance.highlight(line, { language }).value
+    // hljs 的单行输出不含换行；万一带了（异常文法）就退回转义，别让 DOM 错位
+    html = value.includes('\n') ? escapeHtml(line) : value
+  } catch {
+    html = escapeHtml(line)
+  }
+  if (lineCache.size >= 20_000) lineCache.clear()
+  lineCache.set(key, html)
+  return html
+}
+
 /**
- * 逐行高亮。返回与 `lines` 等长的 HTML 数组（每项是**单行**内容，
+ * 把整块高亮的 HTML 按换行拆成等长的行数组：行尾闭合所有未闭合的 `<span>`，
+ * 下一行开头原样重开，跨行 token 的颜色因此延续到下一行。
+ * 换行数与行数对不上（异常输出）返回 null，由调用方回落逐行。
+ */
+function splitHighlighted(html: string, count: number): string[] | null {
+  const out: string[] = []
+  const open: string[] = []
+  let current = ''
+  for (const part of html.split(/(<span[^>]*>|<\/span>)/)) {
+    if (part.startsWith('<span')) {
+      open.push(part)
+      current += part
+    } else if (part === '</span>') {
+      open.pop()
+      current += part
+    } else {
+      const segments = part.split('\n')
+      for (let index = 0; index < segments.length; index += 1) {
+        if (index > 0) {
+          out.push(current + '</span>'.repeat(open.length))
+          current = open.join('')
+        }
+        current += segments[index] ?? ''
+      }
+    }
+  }
+  out.push(current + '</span>'.repeat(open.length))
+  return out.length === count ? out : null
+}
+
+/**
+ * 高亮若干行。返回与 `lines` 等长的 HTML 数组（每项是**单行**内容，
  * 已转义，可直接进 `v-html` 或拼进行号槽）。
  *
- * 失败 / 语言未登记 / 单行解析抛错都回落该行的转义纯文本——
+ * 语言未登记时整段回落转义纯文本；整块解析抛错或行数对不上时回落逐行。
  * 预览是次要界面，不值得为它弹错。
  */
 export function highlightLines(lines: readonly string[], language: string): string[] {
+  if (!lines.length) return []
   const instance = hljs
   if (!instance || !language) return lines.map(escapeHtml)
-  return lines.map((line) => {
-    if (!line) return ''
-    try {
-      const value = instance.highlight(line, { language }).value
-      // hljs 的单行输出不含换行；万一带了（异常文法）就退回转义，别让 DOM 错位
-      return value.includes('\n') ? escapeHtml(line) : value
-    } catch {
-      return escapeHtml(line)
-    }
-  })
+  try {
+    const html = instance.highlight(lines.join('\n'), { language }).value
+    return splitHighlighted(html, lines.length) ?? lines.map((line) => highlightLineCached(line, language))
+  } catch {
+    return lines.map((line) => highlightLineCached(line, language))
+  }
+}
+
+/**
+ * 编辑态草稿的高亮：每键重算，文件大时改走逐行缓存。
+ *
+ * shortcut: 大于 EDIT_BLOCK_MAX_LINES 行的草稿跨行 token 断色，需要连续着色时改为按安全行边界做增量整块高亮。
+ */
+export function highlightDraft(lines: readonly string[], language: string): string[] {
+  return lines.length > EDIT_BLOCK_MAX_LINES
+    ? lines.map((line) => highlightLineCached(line, language))
+    : highlightLines(lines, language)
 }

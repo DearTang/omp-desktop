@@ -297,4 +297,65 @@ describe('侧问附件（粘贴 / 选择）', () => {
     expect(wrapper.find('.btw-attach-chip').exists()).toBe(false)
     wrapper.unmount()
   })
+
+  it('起草可注入主会话复选框与添加附件按钮在同一操作条内', () => {
+    const { wrapper } = mountWithSpy()
+    const bar = wrapper.find('.btw-compose-bar')
+    expect(bar.find('.btw-attach-btn').exists()).toBe(true)
+    expect(bar.find('.btw-inject-toggle').exists()).toBe(true)
+    expect(bar.find('.btw-send-btn').exists()).toBe(true)
+    wrapper.unmount()
+  })
 })
+
+describe('侧问可注入指令卡片', () => {
+  it('展示可注入指令卡片并剥离正文 <inject> 标签，点击发送到主会话触发 session.steer', async () => {
+    setActivePinia(createPinia())
+    const steered: string[] = []
+    const wrapper = mount(BtwPanel, {
+      props: {
+        session: {
+          state: {
+            btw: [
+              {
+                id: 'r-inject',
+                question: '帮我起草纠偏指令',
+                answer: '这是正文说明。\n\n<inject>暂停重构，先修单测。</inject>',
+                status: 'complete' as const,
+                createdAt: 1,
+                updatedAt: 2,
+                inject: '暂停重构，先修单测。',
+                followUps: [],
+              },
+            ],
+          },
+          steer: async (text: string) => {
+            steered.push(text)
+          },
+          btwHistory: async () => {},
+        } as never,
+        modelValue: true,
+        embedded: true,
+      },
+      global: { plugins: [i18n, ElementPlus] },
+    })
+
+    await renderMarkdown('warmup')
+    for (let i = 0; i < 20; i += 1) {
+      await wrapper.vm.$nextTick()
+      if (wrapper.find('.message-prose').exists()) break
+    }
+    await wrapper.vm.$nextTick()
+
+    // 正文不再裸露 <inject> 标签，内容只在卡片里展示
+    expect(wrapper.find('.message-prose').text()).toContain('这是正文说明。')
+    expect(wrapper.find('.message-prose').text()).not.toContain('<inject>')
+    expect(wrapper.find('.btw-inject-text').text()).toBe('暂停重构，先修单测。')
+
+    // 点击「发送到主会话」调用 session.steer
+    await wrapper.find('.btw-inject .my-button').trigger('click')
+    expect(steered).toEqual(['暂停重构，先修单测。'])
+    wrapper.unmount()
+  })
+})
+

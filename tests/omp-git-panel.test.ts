@@ -644,7 +644,42 @@ describe('GitPanel', () => {
     mocks.confirmDialog.mockResolvedValue(true)
     discardButton.click()
     await flushPromises()
-    expect(mocks.gitDiscard).toHaveBeenCalledWith('F:/demo', ['src/a.ts'], false)
+    expect(mocks.gitDiscard).toHaveBeenCalledWith('F:/demo', ['src/a.ts'], false, false, [])
+  })
+
+  it('「已暂存」分组的丢弃要求后端连 index 一起还原', async () => {
+    // 内容在暂存区里：只 restore --worktree 等于什么都不做（2026-12-12 实测）
+    mocks.gitStatus.mockResolvedValue(
+      status({ changes: [{ path: 'src/a.ts', kind: 'modified', section: 'staged', added: 1, removed: 0 }] }),
+    )
+    mocks.confirmDialog.mockResolvedValue(true)
+    mountPanel()
+    await flushPromises()
+    const discardButton = [...document.querySelectorAll<HTMLButtonElement>('.git-group-head button')].find(
+      (button) => (button.textContent ?? '').includes('丢弃'),
+    )!
+    discardButton.click()
+    await flushPromises()
+    expect(mocks.gitDiscard).toHaveBeenCalledWith('F:/demo', ['src/a.ts'], false, true, [])
+  })
+
+  it('丢弃改名记录时把原路径一并交给后端（否则原文件留在删除态）', async () => {
+    mocks.gitStatus.mockResolvedValue(
+      status({
+        changes: [
+          { path: 'src/new.ts', originalPath: 'src/old.ts', kind: 'renamed', section: 'staged', added: 0, removed: 0 },
+        ],
+      }),
+    )
+    mocks.confirmDialog.mockResolvedValue(true)
+    mountPanel()
+    await flushPromises()
+    const discardButton = [...document.querySelectorAll<HTMLButtonElement>('.git-group-head button')].find(
+      (button) => (button.textContent ?? '').includes('丢弃'),
+    )!
+    discardButton.click()
+    await flushPromises()
+    expect(mocks.gitDiscard).toHaveBeenCalledWith('F:/demo', ['src/new.ts'], false, true, ['src/old.ts'])
   })
 
   it('对比上游区段独立拉取，展开时按 branch 取 diff', async () => {

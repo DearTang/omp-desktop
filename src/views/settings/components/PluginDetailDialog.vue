@@ -31,6 +31,8 @@ const props = defineProps<{
     skillCount: number
     enabledFeatures: string[]
     availableFeatures: string[]
+    managedBy?: string
+    isLinked?: boolean
   } | null
   securityStatus: PluginSecurityStatus | undefined
   skillVerdicts: SkillSecurityVerdict[]
@@ -111,6 +113,15 @@ const securityBadge = computed(() => {
 /** 被隔离的技能数：这些技能在 omp 侧被 disabledExtensions 硬禁用，列出来也调不动 */
 const quarantinedCount = computed(() => props.securityStatus?.quarantinedSkills.length ?? 0)
 
+const pluginSourceLabel = computed(() => {
+  const plugin = props.plugin
+  if (!plugin) return ''
+  if (plugin.kind !== 'npm') return `${t('omp.pluginSourceMarket')} · ${plugin.marketplace}`
+  if (plugin.managedBy === 'ompDesktop') return t('omp.pluginSourceBuiltin')
+  if (plugin.isLinked) return t('omp.pluginSourceLinked')
+  return t('omp.pluginSourceNpm')
+})
+
 /** 能力开关：omp plugin features --enable/--disable（全量 set 语义） */
 async function toggleFeature(name: string, enabled: boolean): Promise<void> {
   if (!props.plugin || featuresBusy.value) return
@@ -156,7 +167,7 @@ async function toggleFeature(name: string, enabled: boolean): Promise<void> {
         <h4 class="pd-title">{{ t('omp.pluginDetailOverview') }}</h4>
         <div class="pd-grid">
           <span class="pd-label">{{ t('omp.pluginDetailSource') }}</span>
-          <span>{{ plugin.kind === 'npm' ? t('omp.pluginSourceNpm') : t('omp.pluginSourceMarket') + ' · ' + plugin.marketplace }}</span>
+          <span>{{ pluginSourceLabel }}</span>
           <span class="pd-label">{{ t('omp.pluginDetailScope') }}</span>
           <span>{{ plugin.scope }}</span>
           <span class="pd-label">{{ t('omp.pluginDetailPath') }}</span>

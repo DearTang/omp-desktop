@@ -219,6 +219,11 @@ export interface OmpUiRequest {
   /** 可勾选项数（不含 Other / Next / Chat 等协议项） */
   markableCount?: number
   /**
+   * 显式权限审批标记（omp 19.5.1+ RPC `select` 帧的 `approval: true`）。
+   * 老版本缺省时，UiRequestDialog 仍以正文 `Allow tool:` 行兜底识别。
+   */
+  approval?: boolean
+  /**
    * form 请求（omp 19.1.0+ 的 ask 工具 / ui.formDialog）携带的解析结果。
    *
    * 只在 kind === 'form' 时非空；DOMParser 不可用的环境退化为空分区 +
@@ -1480,6 +1485,8 @@ export interface SubagentEntry {
   /** 工具白名单（空 = 继承全部工具） */
   tools: string[]
   model?: string
+  /** config.yml `task.agentModelOverrides.<name>` 的静态覆写（优先于 agent 定义中的 model） */
+  modelOverride?: string
   /** `mcp:` 白名单（omp 19.4.9+）："none" = 全部禁用，CSV = 名单，空 = 继承 */
   mcp?: string
   /** `skills:` 白名单（omp 19.4.7+）：同上 */
@@ -2425,6 +2432,8 @@ export interface EvolutionCandidateSample {
   cwd: string
   ompVersion?: string
   appBuild?: string
+  /** 同会话紧随该失败后改写并执行成功的替代命令 */
+  recoveryCmd?: string
 }
 
 export interface EvolutionScanResult {
@@ -2446,6 +2455,12 @@ export interface EvolutionCandidate {
   firstSeen: number
   lastSeen: number
   samples: EvolutionCandidateSample[]
+  /** 该指纹全部匹配记录的去重非空工作区列表 */
+  cwds?: string[]
+  /** 问题分类：app_env（环境与工具诊断）| session_habit（会话行为习惯） */
+  issueCategory?: 'app_env' | 'session_habit' | string
+  /** 当 issueCategory === 'app_env' 时的诊断目标（如 mcp:<tool> / missing_exec / port_conflict） */
+  diagnosticTarget?: string
   /** 样本中包含无法识别 omp 版本的记录 */
   unknownVersionIncluded?: boolean
 }
@@ -2467,6 +2482,8 @@ export interface EvolutionSuggestion {
   appliedAt: number
   /** 实际写入的文件绝对路径 */
   targetPath: string
+  /** 项目级建议关联的目标工作区目录（保存草案或超预算降级时留存） */
+  targetCwd?: string
   /** 插入后的行号（1 起），0 = 定位不到 */
   lineNo: number
   /** 证据快照：这条规则从哪几次失败提炼而来 */
@@ -2475,11 +2492,13 @@ export interface EvolutionSuggestion {
   appliedAppBuild?: string
   /** 规则写入时的 omp 版本；历史条目可能为空 */
   appliedOmpVersion?: string
+  /** 若已升级为 omp TTSR 流规则，记录对应的 learned-*.md 绝对路径 */
+  ttsrPath?: string
   /** 同指纹、同 omp 版本的应用前后统计；只描述相关性，不证明因果 */
   impact?: EvolutionRuleImpact
 }
 
-/** 规则生效前后各最多 7 天的失败统计 */
+/** 规则生效前后各最多 7 天的失败与发生率统计 */
 export interface EvolutionRuleImpact {
   beforeCount: number
   afterCount: number
@@ -2489,6 +2508,38 @@ export interface EvolutionRuleImpact {
   changePercent: number | null
   beforeDays: number
   afterDays: number
+  /** 应用前 7 天内的同类工具总调用数 */
+  beforeCalls?: number
+  /** 应用后观察期内的同类工具总调用数 */
+  afterCalls?: number
+  /** 应用前每千次工具调用失败率 */
+  beforePer1k?: number
+  /** 应用后每千次工具调用失败率 */
+  afterPer1k?: number
+  /** 按发生率计算的降幅比例（正数表示下降） */
+  rateChangePercent?: number | null
+  /** 健康度代谢建议 */
+  health?: 'insufficient' | 'effective' | 'stale_zero' | 'ineffective' | string
+}
+
+/** 升级为 omp TTSR 流规则前的预览与历史回测结果 */
+export interface EvolutionTtsrPreview {
+  suggestionId: string
+  name: string
+  scope: string
+  condition: string
+  body: string
+  targetPath: string
+  matchCount: number
+  scannedCommands: number
+  matchedSamples: string[]
+}
+
+/** 升级为 omp TTSR 流规则后的落盘结果 */
+export interface EvolutionTtsrPromoteResult {
+  suggestionId: string
+  targetPath: string
+  removedFromEvolved: boolean
 }
 
 /** 自动写入的当日运行状态（引擎据此决定开机要不要跑） */

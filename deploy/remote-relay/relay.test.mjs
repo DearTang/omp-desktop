@@ -1548,6 +1548,49 @@ test('会话列表索引原样转发给手机', async () => {
   phone.socket.close()
 })
 
+test('侧栏账本随 index 原样转发：远程端的排序/归档/置顶/运行态全靠它', async () => {
+  const device = await connectDevice()
+  device.send({ t: 'room_create', view_only: false, content_public_key: CONTENT_PUBLIC_KEY })
+  const { room, key } = (await device.wait(isRoom)).link
+  const phone = await connectPhone(room, key)
+  await phone.wait(isHelloOk)
+
+  const tabs = [{ id: 't1', title: '示例', cwd: 'C:/x', status: 'running', unread: false, runState: 'running' }]
+  const sidebar = {
+    activeWorkspace: 'C:/x',
+    projectOrder: ['C:/x', 'C:/y'],
+    pinnedSessionIds: ['sess-1'],
+    archivedSessionIds: ['sess-3'],
+    archivedProjectPaths: ['C:/old'],
+    sessionNames: { 'sess-1': '改名了' },
+    handledFailures: { 'sess-3': 1700000000000 },
+  }
+  device.send({ t: 'index', tabs, sidebar })
+  const idx = await phone.wait((f) => f.t === 'index')
+  assert.deepEqual(idx.tabs, tabs)
+  // relay 不解析会话内容，但账本是明文元数据，必须逐字段保留——
+  // 少一个字段手机侧栏就退回本地默认（另一张表），且不报错。
+  assert.deepEqual(idx.sidebar, sidebar)
+
+  device.socket.close()
+  phone.socket.close()
+})
+
+test('桌面端不带 sidebar 时手机收到不带该字段的帧：旧客户端不被塞空账本', async () => {
+  const device = await connectDevice()
+  device.send({ t: 'room_create', view_only: false, content_public_key: CONTENT_PUBLIC_KEY })
+  const { room, key } = (await device.wait(isRoom)).link
+  const phone = await connectPhone(room, key)
+  await phone.wait(isHelloOk)
+
+  device.send({ t: 'index', tabs: [{ id: 't1', title: '示例', cwd: 'C:/x', status: 'idle' }] })
+  const idx = await phone.wait((f) => f.t === 'index')
+  assert.equal(idx.sidebar, undefined, '缺省必须省略，而不是空对象')
+
+  device.socket.close()
+  phone.socket.close()
+})
+
 test('桌面端断线保留房间：手机不掉线、重连免换链接', async () => {
   const device = await connectDevice({ deviceId: 'dev-keep' })
   device.send({ t: 'room_create', view_only: false, content_public_key: CONTENT_PUBLIC_KEY })

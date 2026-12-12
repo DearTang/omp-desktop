@@ -41,6 +41,7 @@ import { relativeTimeKey, useOmpTasksStore } from '@/stores/modules/omp-tasks'
 import { useOmpProjectsStore, type SidebarViewMode } from '@/stores/modules/omp-projects'
 import {
   allSessions,
+  clearTaskFailure,
   displayRunState,
   idleLiveSessions,
   isSessionKeepAlive,
@@ -707,12 +708,8 @@ const sessionMenuItems = (taskId: string): MyDropdownItem[] => {
     label: projectsStore.isSessionPinned(taskId) ? t('omp.taskUnpin') : t('omp.taskPin'),
   })
   items.push(...labelMenuItems(projectsStore.sessionLabelOf(taskId)))
-  // 「继续上次中断的工作」只在**没在跑**且有失败/中断记录时给：
-  // 它会重新跑那一回合（产生费用），对正在跑的会话点它没有意义。
-  // `displayRunState` 可能返回 done（进程在册+空闲+有历史），此时 `isTaskAlive`
-  // 必为 true，所以 done 分支在这里不可达——不可达的来源是 `!isTaskAlive` 这个合取支。
-  if (!remoteTask && !isTaskAlive(taskId) && displayRunState(taskId) === 'failed') {
-    items.push({ command: 'restore', label: t('omp.menuRestoreSession') })
+  if (!remoteTask && displayRunState(taskId) === 'failed') {
+    items.push({ command: 'clearAbnormal', label: t('omp.menuClearAbnormal') })
   }
   items.push(
     { command: 'rename', label: t('omp.menuRenameSession') },
@@ -1712,7 +1709,7 @@ async function archiveProject(group: { cwd: string; project: string; tasks?: Arr
 async function onTaskCommand(item: MyDropdownItem, task: { id: string; title: string; cwd: string; file: string }) {
   // 远端会话只允许不触碰本机会话文件的动作；stop/keepAlive 仍走会话注册表。
   const remote = tasksStore.remoteTasks.some((item) => item.id === task.id)
-  if (remote && ['copyPath', 'copy', 'sync', 'archive', 'restore'].includes(String(item.command))) return
+  if (remote && ['copyPath', 'copy', 'sync', 'archive'].includes(String(item.command))) return
   switch (item.command) {
     case 'stop':
       killSession(task.id)
@@ -1727,9 +1724,10 @@ async function onTaskCommand(item: MyDropdownItem, task: { id: string; title: st
     case 'pin':
       projectsStore.toggleSessionPin(task.id)
       break
-    case 'restore':
+    case 'clearAbnormal':
       if (tasksStore.remoteTasks.some((remote) => remote.id === task.id)) return
-      await restoreInterruptedSession(task)
+      clearTaskFailure(task.id)
+      toast(t('omp.abnormalMarkCleared'), { type: 'success' })
       break
     case 'rename':
       await renameSession(task)
@@ -1823,29 +1821,6 @@ function labelColorOfCommand(command: MyDropdownItem['command']): LabelColor | n
   if (typeof command !== 'object' || command === null) return null
   const color = (command as { kind?: unknown; color?: unknown }).color
   return isLabelColor(color) ? color : null
-}
-
-/**
- * 「继续上次中断的工作」（恢复会话 + RPC `/retry`）。
- *
- * 二次确认不是客套：这个动作会**重新跑**上次中断的那一回合，直接产生 token
- * 费用，用户此前并未授权这次调用。
- *
- * 意图经 URL 的 restore=1 传给工作台（侧栏不直接起进程，会话创建只有工作台一处）。
- */
-async function restoreInterruptedSession(task: { id: string; cwd: string }) {
-  const confirmed = await confirmDialog({
-    title: t('omp.menuRestoreSession'),
-    message: t('omp.restoreSessionConfirm'),
-    type: 'warning',
-    confirmButtonText: t('omp.restoreSessionConfirmAction'),
-    cancelButtonText: t('common.cancel'),
-  })
-  if (!confirmed) return
-  await router.push({
-    path: '/workbench',
-    query: { task: task.id, cwd: task.cwd, restore: '1', t: String(Date.now()) },
-  })
 }
 
 async function renameSession(task: { id: string; title: string }) {

@@ -12,7 +12,7 @@
 // 否则会在语言模块与本文件之间形成循环依赖。语言模块自身零 import，方向是单向的。
 import zh from '@/languages/modules/zh'
 import en from '@/languages/modules/en'
-import type { OmpAskAnswer, OmpAskQuestion, OmpFormField, OmpFormSection } from '@/api/omp/types'
+import type { OmpAskAnswer, OmpAskQuestion, OmpFormField, OmpFormMedia, OmpFormSection } from '@/api/omp/types'
 import type { OmpApprovalMode } from '@/config/ompSettings'
 
 export type OmpChatMode = 'plan' | 'confirm' | 'edit' | 'full'
@@ -131,6 +131,105 @@ export function formChoiceValue(
   chosen: string[],
 ): string | string[] | undefined {
   return field.multi && field.options.length > 1 ? chosen : chosen[0]
+}
+
+/** 表单分页后的单个渲染单元（保留原始 sectionIndex，供插图键复用） */
+export interface FormPageUnit {
+  sectionIndex: number
+  title: string
+  fields: OmpFormField[]
+  media: OmpFormMedia[]
+}
+
+const FORM_SINGLE_PAGE_MAX_UNITS = 3
+/** 短问卷（≤3 题）保持单页不翻页的行数阈值（兼容 3 题轻量组）；进入分页后每页限制 6 行尽量零滚屏 */
+const FORM_SINGLE_PAGE_MAX_ROWS = 9
+const FORM_PAGE_MAX_LIGHT_UNITS = 2
+const FORM_PAGE_MAX_ROWS = 6
+const FORM_HEAVY_ROW_THRESHOLD = 4
+
+function unitVisualRows(unit: FormPageUnit): number {
+  return unit.fields.reduce((sum, field) => {
+    if (field.kind === 'choice') return sum + field.options.length + (field.other ? 1 : 0)
+    return sum + (field.multiline ? 3 : 1)
+  }, 0)
+}
+
+function isHeavyFormUnit(unit: FormPageUnit): boolean {
+  if (unit.media.length > 0) return true
+  if (unit.fields.length >= 2) return true
+  if (unit.fields.some((field) => field.multiline)) return true
+  return unitVisualRows(unit) > FORM_HEAVY_ROW_THRESHOLD
+}
+
+/**
+ * 将 `ask` 表单（omp 19.1.0+）的分区自适应拆页：
+ * - 单页免翻页：总题数 ≤ 3、无重题且总选项数 ≤ 10 时保持一页看完；
+ * - 多题分页：轻量题每页最多 2 题（且同页选项数不超过 8），重题（选项超过 5 个、
+ *   含多行文本框、含插图/SVG 或含多控件组合）独占 1 页，避免在 70dvh 弹窗里反复滚动。
+ * - 若模型未写 `<fieldset>` 直接铺了 4 个以上顶层无标题字段，按单个字段拆成单元再分页。
+ */
+export function paginateFormSections(sections: readonly OmpFormSection[]): FormPageUnit[][] {
+  if (!sections.length) return []
+  const units: FormPageUnit[] = []
+  if (sections.length === 1 && !sections[0].title && sections[0].fields.length >= 4) {
+    const only = sections[0]
+    only.fields.forEach((field, idx) => {
+      units.push({
+        sectionIndex: 0,
+        title: '',
+        fields: [field],
+        media: idx === only.fields.length - 1 ? only.media : [],
+      })
+    })
+  } else {
+    sections.forEach((section, sectionIndex) => {
+      units.push({
+        sectionIndex,
+        title: section.title,
+        fields: section.fields,
+        media: section.media,
+      })
+    })
+  }
+
+  if (units.length <= 1) return [units]
+  const totalRows = units.reduce((sum, unit) => sum + unitVisualRows(unit), 0)
+  if (
+    units.length <= FORM_SINGLE_PAGE_MAX_UNITS &&
+    !units.some(isHeavyFormUnit) &&
+    totalRows <= FORM_SINGLE_PAGE_MAX_ROWS
+  ) {
+    return [units]
+  }
+
+  const pages: FormPageUnit[][] = []
+  let current: FormPageUnit[] = []
+  let currentRows = 0
+  const flush = (): void => {
+    if (!current.length) return
+    pages.push(current)
+    current = []
+    currentRows = 0
+  }
+  for (const unit of units) {
+    const rows = unitVisualRows(unit)
+    if (isHeavyFormUnit(unit)) {
+      flush()
+      pages.push([unit])
+      continue
+    }
+    if (
+      current.length >= FORM_PAGE_MAX_LIGHT_UNITS ||
+      (current.length > 0 && currentRows + rows > FORM_PAGE_MAX_ROWS)
+    ) {
+      flush()
+    }
+    current.push(unit)
+    currentRows += rows
+  }
+  flush()
+  return pages
 }
 
 /** 模式 → i18n 键（标签/说明/正文指令前缀） */

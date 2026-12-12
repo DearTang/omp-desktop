@@ -1674,6 +1674,7 @@ fn run_actor(
             guard_locale: None,
             // workflow actor 用工具白名单收紧权限，审批档位交给 omp 自己（不下发 flag）
             approval_mode: None,
+            agent_model_overrides: None,
             // 工作流 actor 不套用项目的专家团白名单：工作流定义里已写死要派发的
             // 成员名，收紧反而会让本团工作流在项目内跑不起来
             expert_agents: None,
@@ -1683,6 +1684,7 @@ fn run_actor(
             remote_host_id: None,
             remote_workspace: None,
             remote_force: None,
+            cross_session_depth: 0,
         },
         AgentObservers {
             on_stdout: Some(stdout_observer),
@@ -2571,6 +2573,7 @@ pub async fn workflow_write_pending_script(
     name: String,
     script: String,
 ) -> Result<String, String> {
+    crate::managed_workflow_plugin::wait_startup_ready(std::time::Duration::from_secs(5)).await;
     tauri::async_runtime::spawn_blocking(move || write_pending_script_impl(&cwd, &name, &script))
         .await
         .map_err(|error| format!("写入工作流脚本任务异常：{error}"))?

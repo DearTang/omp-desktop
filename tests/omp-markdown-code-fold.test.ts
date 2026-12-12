@@ -318,4 +318,63 @@ describe('计划确认卡片位置', () => {
     expect(wrapper.findAll('.plan-card button')).toHaveLength(0)
     expect(wrapper.find('.plan-badge').exists()).toBe(true)
   })
+
+  it('超长无列表计划消息不会被折叠，包含大 SVG 的短回答也不被误折', async () => {
+    const longPlan: ChatMessage = {
+      id: 'm-long-plan',
+      role: 'assistant',
+      text: `## 实施计划\n\n${'详细的背景与步骤说明。'.repeat(500)}`,
+      thinking: '',
+      tools: [],
+      streaming: false,
+    } as ChatMessage
+    const planWrapper = mount(MessageRow, {
+      props: { message: longPlan, summary: null, busy: false, pendingPlanId: 'm-long-plan' },
+      global: { plugins: [i18n, ElementPlus] },
+      attachTo: document.body,
+    })
+    await flushPromises()
+    expect(planWrapper.find('.long-text-toggle').exists()).toBe(false)
+    expect(planWrapper.find('.is-collapsed-preview').exists()).toBe(false)
+
+    const svgReply: ChatMessage = {
+      id: 'm-svg-reply',
+      role: 'assistant',
+      text: `架构说明如下：\n\n\`\`\`svg\n<svg viewBox="0 0 100 100">${'<rect width="10" height="10"/>'.repeat(350)}</svg>\n\`\`\`\n\n总结完毕。`,
+      thinking: '',
+      tools: [],
+      streaming: false,
+    } as ChatMessage
+    const svgWrapper = mount(MessageRow, {
+      props: { message: svgReply, summary: null, busy: false, pendingPlanId: null },
+      global: { plugins: [i18n, ElementPlus] },
+      attachTo: document.body,
+    })
+    await flushPromises()
+    expect(svgWrapper.find('.long-text-toggle').exists()).toBe(false)
+  })
+
+  it('超过纯散文阈值的无结构超长裸文本保留首部预览并支持一键展开', async () => {
+    const rawDump: ChatMessage = {
+      id: 'm-dump',
+      role: 'assistant',
+      text: `首句结论：已定位到日志异常。\n\n${'raw log output line '.repeat(450)}`,
+      thinking: '',
+      tools: [],
+      streaming: false,
+    } as ChatMessage
+    const wrapper = mount(MessageRow, {
+      props: { message: rawDump, summary: null, busy: false, pendingPlanId: null },
+      global: { plugins: [i18n, ElementPlus] },
+      attachTo: document.body,
+    })
+    await vi.waitFor(() => {
+      expect(wrapper.find('.message-prose').exists()).toBe(true)
+    })
+    expect(wrapper.find('.is-collapsed-preview').exists()).toBe(true)
+    expect(wrapper.find('.message-prose').text()).toContain('首句结论')
+    await wrapper.find('.long-text-toggle').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.is-collapsed-preview').exists()).toBe(false)
+  })
 })

@@ -18,7 +18,7 @@ import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import MessageRow from './MessageRow.vue'
 import { clipboardFilePaths, pickFiles } from '@/api/omp/commands'
 import type { OmpSession } from '@/services/omp/rpc-client'
-import type { BtwRecordView, ChatMessage } from '@/services/omp/transcript'
+import { stripBtwInject, type BtwRecordView, type ChatMessage } from '@/services/omp/transcript'
 
 const props = withDefaults(
   defineProps<{ session: OmpSession | null; modelValue: boolean; embedded?: boolean }>(),
@@ -63,8 +63,13 @@ watch(
   },
 )
 
+/** 取话题最新一轮的状态（有追问时看末条追问，否则看首轮） */
+function latestStatus(record: BtwRecordView): BtwRecordView['status'] {
+  return record.followUps[record.followUps.length - 1]?.status ?? record.status
+}
+
 /** 有任一话题仍在运行时禁用新提问（omp 一次只跑一个侧问，避免请求被拒） */
-const busy = computed(() => records.value.some((record) => record.status === 'running'))
+const busy = computed(() => records.value.some((record) => latestStatus(record) === 'running'))
 
 /**
  * 侧问记录 → 与主转录同构的消息序列（问题 user / 回答 assistant）。
@@ -88,13 +93,16 @@ const btwMessages = computed<ChatMessage[]>(() => {
       streaming: false,
       timestamp: record.createdAt,
     })
+    const hasFollowUps = record.followUps.length > 0
     out.push(q(`${record.id}:q`, record.question))
-    // 首轮回答：status=running 且 answer 为空时不出这条消息（否则回答区挂一个空壳）
-    if (record.answer || record.status !== 'running') {
+    // 首轮是最新轮且已抽出可注入卡片时，剥离正文里的 <inject> 块避免重复与裸露标签
+    const firstText = !hasFollowUps && record.inject ? stripBtwInject(record.answer) : record.answer
+    // status=running 且无文本、或整条回复只有 <inject> 块（由下方卡片承载）时不出空壳
+    if (firstText || (record.status !== 'running' && !(!hasFollowUps && record.inject))) {
       out.push({
         id: `${record.id}:a`,
         role: 'assistant',
-        text: record.answer,
+        text: firstText,
         thinking: '',
         tools: [],
         streaming: record.status === 'running',
@@ -103,11 +111,13 @@ const btwMessages = computed<ChatMessage[]>(() => {
     }
     for (const [index, turn] of record.followUps.entries()) {
       out.push(q(`${record.id}:f${index}:q`, turn.question))
-      if (turn.answer) {
+      const isLast = index === record.followUps.length - 1
+      const turnText = isLast && record.inject ? stripBtwInject(turn.answer) : turn.answer
+      if (turnText) {
         out.push({
           id: `${record.id}:f${index}:a`,
           role: 'assistant',
-          text: turn.answer,
+          text: turnText,
           thinking: '',
           tools: [],
           streaming: turn.status === 'running',
@@ -338,15 +348,16 @@ onBeforeUnmount(() => {
               :key="message.id"
               :message="message"
               :summary="null"
-              :busy="record.status === 'running'"
+              :busy="latestStatus(record) === 'running'"
               :pending-plan-id="null"
               hide-plan-card
+              :remote-session="Boolean(props.session?.mirrored)"
             />
           </div>
           <div class="btw-meta">
-            <span class="btw-status">{{ statusLabel(record.status) }}</span>
+            <span class="btw-status">{{ statusLabel(latestStatus(record)) }}</span>
             <span class="btw-flex" />
-            <MyButton v-if="record.status === 'running'" size="small" variant="secondary" outline @click="cancel(record.id)">
+            <MyButton v-if="latestStatus(record) === 'running'" size="small" variant="secondary" outline @click="cancel(record.id)">
               {{ t('common.cancel') }}
             </MyButton>
             <MyButton v-else size="small" variant="secondary" outline @click="replyTo(record.id)">
@@ -402,20 +413,20 @@ onBeforeUnmount(() => {
               </button>
             </span>
           </div>
-          <!-- 本次提问附带一段可注入主会话的指令（omp btw.inject，19.4.3+）。
-               独占一行：窄面板里和附件/发送按钮挤一行会把发送键压扁。 -->
-          <label class="btw-inject-toggle">
-            <input v-model="injectDraft" type="checkbox" :disabled="busy || sending" />
-            <span>{{ t('omp.btwInjectDraft') }}</span>
-          </label>
           <div class="btw-compose-bar">
             <MyTooltip :content="t('omp.attachFiles')" placement="top">
               <button type="button" class="btw-attach-btn" :disabled="busy || sending" :aria-label="t('omp.attachFiles')" @click="attach">
                 <MyIcon name="Plus" :size="13" decorative />
               </button>
             </MyTooltip>
+            <!-- 本次提问起草可注入主会话的指令（omp btw.inject，19.4.3+）：与附件键同一操作行 -->
+            <label class="btw-inject-toggle">
+              <input v-model="injectDraft" type="checkbox" :disabled="busy || sending" />
+              <span>{{ t('omp.btwInjectDraft') }}</span>
+            </label>
             <span class="btw-flex" />
             <MyButton
+              class="btw-send-btn"
               size="small"
               variant="primary"
               :disabled="!draft.trim() || busy || sending"
@@ -614,12 +625,16 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: $space-1;
+  min-width: 0;
   font-size: $fs-xs;
+  line-height: 1.4;
   color: var(--text-tertiary);
   cursor: pointer;
   user-select: none;
 
   input {
+    margin: 0;
+    flex-shrink: 0;
     accent-color: var(--accent);
   }
 }
@@ -679,7 +694,12 @@ onBeforeUnmount(() => {
 .btw-compose-bar {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: $space-2;
+}
+
+.btw-send-btn {
+  flex-shrink: 0;
 }
 
 /* 附件芯片：与主输入栏的附件行同语言（文档图标 + 文件名 + 删除） */
@@ -721,13 +741,15 @@ onBeforeUnmount(() => {
   }
 }
 
-/* 添加附件：与发送键同一操作条，贴左端（发送键贴右） */
+/* 添加附件：与起草勾选、发送键同一操作条，贴左端（发送键贴右） */
 .btw-attach-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   width: 22px;
   height: 22px;
+
   padding: 0;
   border: none;
   border-radius: $radius-sm;

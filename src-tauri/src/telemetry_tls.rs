@@ -31,18 +31,24 @@ pub fn apply(builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder, 
         .redirect(reqwest::redirect::Policy::none())
         .https_only(!cfg!(debug_assertions));
 
-    let Some(ca_pem) = config.ca_pem.as_deref() else {
+    if config.ca_pem.is_none() {
         return if config.pins.is_empty() {
             Ok(builder)
         } else {
             build_pinned(builder, &config)
         };
-    };
+    }
 
     if config.pins.is_empty() {
-        let certificate = reqwest::Certificate::from_pem(ca_pem)
-            .map_err(|error| format!("{CA_ENV}: invalid PEM certificate: {error}"))?;
-        return Ok(builder.add_root_certificate(certificate));
+        // 显式嵌入 CA 时关闭内置百余家公共根，只信任嵌入 PEM 束中的根证书。
+        let certificates = config.read_ca()?.unwrap_or_default();
+        let mut builder = builder.tls_built_in_root_certs(false);
+        for certificate in certificates {
+            let cert = reqwest::Certificate::from_der(certificate.as_ref())
+                .map_err(|error| format!("{CA_ENV}: invalid CA certificate: {error}"))?;
+            builder = builder.add_root_certificate(cert);
+        }
+        return Ok(builder);
     }
     build_pinned(builder, &config)
 }
@@ -105,14 +111,16 @@ impl Configuration {
 fn parse_ca_certificates(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, String> {
     use rustls::pki_types::pem::PemObject;
 
-    // Keep reqwest's PEM parsing at the trust boundary; reject empty/invalid bundles.
-    reqwest::Certificate::from_pem(pem)
-        .map_err(|error| format!("{CA_ENV}: invalid PEM certificate: {error}"))?;
     let certificates = CertificateDer::pem_reader_iter(pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("{CA_ENV}: invalid PEM certificate: {error}"))?;
     if certificates.is_empty() {
         return Err(format!("{CA_ENV}: no CA certificates found"));
+    }
+    // 逐张经过 reqwest DER 解析边界校验，兼容单证书与多根 PEM 束（例如 ISRG Root X1 + X2）。
+    for certificate in &certificates {
+        reqwest::Certificate::from_der(certificate.as_ref())
+            .map_err(|error| format!("{CA_ENV}: invalid PEM certificate: {error}"))?;
     }
     Ok(certificates)
 }
@@ -209,18 +217,25 @@ impl ServerCertVerifier for PinnedVerifier {
     }
 }
 
+fn build_root_store(config: &Configuration) -> Result<RootCertStore, String> {
+    let mut roots = RootCertStore::empty();
+    if let Some(certificates) = config.read_ca()? {
+        for certificate in certificates {
+            roots
+                .add(certificate)
+                .map_err(|error| format!("{CA_ENV}: invalid CA certificate: {error}"))?;
+        }
+    } else {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+    Ok(roots)
+}
+
 fn build_pinned(
     builder: reqwest::ClientBuilder,
     config: &Configuration,
 ) -> Result<reqwest::ClientBuilder, String> {
-    let certificates = config.read_ca()?.unwrap_or_default();
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    for certificate in certificates {
-        roots
-            .add(certificate)
-            .map_err(|error| format!("{CA_ENV}: invalid CA certificate: {error}"))?;
-    }
+    let roots = build_root_store(config)?;
     let provider = rustls::crypto::CryptoProvider::get_default()
         .cloned()
         .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
@@ -283,5 +298,17 @@ mod tests {
         };
         assert!(!config.has_trust());
         assert!(config.read_ca().unwrap().is_none());
+        let roots = build_root_store(&config).unwrap();
+        assert_eq!(roots.len(), webpki_roots::TLS_SERVER_ROOTS.len());
+    }
+
+    #[test]
+    fn parse_ca_certificates_rejects_empty_and_corrupted_pem() {
+        assert!(parse_ca_certificates(b"").is_err());
+        assert!(parse_ca_certificates(b"not a pem").is_err());
+        assert!(parse_ca_certificates(
+            b"-----BEGIN CERTIFICATE-----\nnot-valid-der\n-----END CERTIFICATE-----\n"
+        )
+        .is_err());
     }
 }

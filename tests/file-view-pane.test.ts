@@ -20,6 +20,7 @@ import ElementPlus from 'element-plus'
 import { setupMyUII18n } from 'myui'
 import { i18n } from '@/languages'
 import FileViewPane from '@/views/workbench/components/FileViewPane.vue'
+import type * as MyUIModule from '@/components/MyUI'
 import { readProjectFile, writeProjectFile, type ProjectFilePreview } from '@/services/omp/file-tree'
 import { readRemoteFile, remoteGitDiff, remoteGitStatus } from '@/services/omp/remote-dev'
 import type { RemoteFilePreview } from '@/services/omp/remote-dev'
@@ -55,11 +56,21 @@ vi.mock('@/services/omp/file-tree', () => ({
 const mocks = vi.hoisted(() => ({
   gitStatus: vi.fn(),
   gitDiff: vi.fn(),
+  gitStage: vi.fn(),
+  gitDiscard: vi.fn(),
   readImageFile: vi.fn(async () => ({ data: 'aGk=', mimeType: 'image/png' })),
 }))
 
-// 变更页查询走真实 IPC 会在测试环境里 unhandled reject；一律 mock
+// 变更页查询与回滚走真实 IPC 会在测试环境里 unhandled reject；一律 mock
 vi.mock('@/api/omp/commands', () => mocks)
+
+const dialogs = vi.hoisted(() => ({ confirm: vi.fn(), toast: vi.fn() }))
+// 回滚要经过确认框并弹结果提示：替换掉真弹层，才好断言文案与调用时序
+vi.mock('@/components/MyUI', async (importOriginal) => ({
+  ...(await importOriginal<typeof MyUIModule>()),
+  confirmDialog: dialogs.confirm,
+  toast: dialogs.toast,
+}))
 
 function statusOf(changes: GitFileChange[]): GitStatus {
   return {
@@ -92,6 +103,10 @@ beforeEach(() => {
   // 默认无变更：既有用例只看源码预览这一面（分段控件不渲染）
   mocks.gitStatus.mockResolvedValue(statusOf([]))
   mocks.gitDiff.mockReset()
+  mocks.gitStage.mockReset().mockResolvedValue({ ok: true, output: '', exitCode: 0 })
+  mocks.gitDiscard.mockReset().mockResolvedValue({ ok: true, output: '', exitCode: 0 })
+  dialogs.confirm.mockReset().mockResolvedValue(true)
+  dialogs.toast.mockReset()
   vi.mocked(remoteGitStatus).mockReset()
   vi.mocked(remoteGitDiff).mockReset()
 })
@@ -490,5 +505,353 @@ describe('文件预览面板', () => {
     expect(tabs[1]!.attributes('title')).toContain('非 UTF-8')
     expect(tabs[1]!.attributes('aria-label')).toContain('非 UTF-8')
     wrapper.unmount()
+  })
+})
+
+describe('文件预览编辑态', () => {
+  function openEditor() {
+    vi.mocked(readProjectFile).mockResolvedValueOnce({ ...PREVIEW, path: 'src/a.ts', content: 'const a = 1\nconst b = 2' })
+    return mountPane('src/a.ts')
+  }
+
+  it('按源码视图渲染：行号与高亮行跟随草稿，长行不软换行', async () => {
+    const wrapper = openEditor()
+    await flushPromises()
+    await tabByText(wrapper, '编辑').trigger('click')
+
+    expect(wrapper.findAll('.file-view-editor-layer code')).toHaveLength(2)
+    expect(wrapper.find('.file-view-editor-gutter').text()).toBe('1\n2')
+    expect(wrapper.find('textarea').attributes('wrap')).toBe('off')
+
+    await wrapper.find('textarea').setValue('const a = 1\n// 注释\nconst b = 2\nconst c = 3')
+    expect(wrapper.findAll('.file-view-editor-layer code')).toHaveLength(4)
+    expect(wrapper.find('.file-view-editor-gutter').text()).toBe('1\n2\n3\n4')
+    wrapper.unmount()
+  })
+
+  it('做真正的语法高亮，跨行注释连续着色', async () => {
+    const wrapper = openEditor()
+    await flushPromises()
+    await tabByText(wrapper, '编辑').trigger('click')
+    await wrapper.find('textarea').setValue('/**\n * 说明\n */\nconst a = 1')
+    await vi.waitFor(() => {
+      const codes = wrapper.findAll('.file-view-editor-layer code')
+      expect(codes[0]!.html()).toContain('hljs-comment')
+      expect(codes[1]!.html()).toContain('hljs-comment')
+      expect(codes[2]!.html()).toContain('hljs-comment')
+      expect(codes[3]!.html()).toContain('hljs-keyword')
+    })
+    wrapper.unmount()
+  })
+
+  it('编辑区 Tab 缩进两格、Shift+Tab 反缩进，焦点留在编辑区', async () => {
+    const wrapper = openEditor()
+    await flushPromises()
+    await tabByText(wrapper, '编辑').trigger('click')
+    const textarea = wrapper.find('textarea')
+    const element = textarea.element as HTMLTextAreaElement
+
+    // 行首缩进两格，Shift+Tab 再删回去
+    element.setSelectionRange(0, 0)
+    await textarea.trigger('keydown', { key: 'Tab' })
+    expect(element.value).toBe('  const a = 1\nconst b = 2')
+
+    element.setSelectionRange(2, 2)
+    await textarea.trigger('keydown', { key: 'Tab', shiftKey: true })
+    expect(element.value).toBe('const a = 1\nconst b = 2')
+
+    // 行中按 Tab 同样是插入两格，不是移动焦点
+    element.setSelectionRange(6, 6)
+    await textarea.trigger('keydown', { key: 'Tab' })
+    expect(element.value).toBe('const   a = 1\nconst b = 2')
+    wrapper.unmount()
+  })
+
+  it('编辑区选中多行按 Tab 整块缩进', async () => {
+    const wrapper = openEditor()
+    await flushPromises()
+    await tabByText(wrapper, '编辑').trigger('click')
+    const textarea = wrapper.find('textarea')
+    const element = textarea.element as HTMLTextAreaElement
+
+    element.setSelectionRange(0, 20)
+    await textarea.trigger('keydown', { key: 'Tab' })
+    expect(element.value).toBe('  const a = 1\n  const b = 2')
+    wrapper.unmount()
+  })
+
+  it('未保存的改动切到别的视图也留着保存入口，「编辑」分段标出未保存', async () => {
+    const wrapper = openEditor()
+    await flushPromises()
+    // 没进过编辑、也没有草稿：头部不出现保存
+    expect(wrapper.find('.file-view-save').exists()).toBe(false)
+
+    await tabByText(wrapper, '编辑').trigger('click')
+    expect((wrapper.find('.file-view-save').element as HTMLButtonElement).disabled).toBe(true)
+
+    await wrapper.find('textarea').setValue('const a = 2\nconst b = 2')
+    await tabByText(wrapper, '源码').trigger('click')
+    const save = wrapper.find('.file-view-save')
+    expect(save.exists()).toBe(true)
+    expect((save.element as HTMLButtonElement).disabled).toBe(false)
+    expect(tabByText(wrapper, '编辑').find('.file-view-dirty-dot').exists()).toBe(true)
+    expect(tabByText(wrapper, '编辑').attributes('aria-label')).toBe('编辑：未保存')
+    wrapper.unmount()
+  })
+
+  it('原本干净的文件保存后立刻出现「变更」分段，视图仍停在编辑态', async () => {
+    const wrapper = openEditor()
+    await flushPromises()
+    await tabByText(wrapper, '编辑').trigger('click')
+    expect(wrapper.findAll('.file-view-tab').map((tab) => tab.text())).not.toContain('变更')
+
+    // 保存之后 git 才报出这个文件的未暂存改动
+    mocks.gitStatus.mockResolvedValue(
+      statusOf([{ path: 'src/a.ts', kind: 'modified', section: 'unstaged', added: 1, removed: 0 }]),
+    )
+    await wrapper.find('textarea').setValue('const a = 2\nconst b = 2')
+    await wrapper.find('.file-view-save').trigger('click')
+    await flushPromises()
+
+    expect(tabByText(wrapper, '变更').exists()).toBe(true)
+    // 刷新不重置视图：用户还在编辑态，没有被动跳走
+    expect(tabByText(wrapper, '编辑').attributes('aria-pressed')).toBe('true')
+    expect(wrapper.find('.file-view-save').exists()).toBe(true)
+    wrapper.unmount()
+  })
+})
+
+describe('变更页回滚', () => {
+  function changeOf(path: string, kind: GitFileChange['kind'], section: GitFileChange['section']): GitFileChange {
+    return { path, kind, section, added: 1, removed: 1 }
+  }
+
+  function openChanged(path: string, changes: GitFileChange[], extra: Record<string, unknown> = {}) {
+    mocks.gitStatus.mockResolvedValue(statusOf(changes))
+    mocks.gitDiff.mockResolvedValue(patchOf(path, '+new'))
+    return mountPane(path, { initialView: 'changes', ...extra })
+  }
+
+  it('未暂存的改动：确认后才回滚，取消不留痕，并通知其他面板重拉', async () => {
+    const dispatched: Event[] = []
+    const dispatch = window.dispatchEvent.bind(window)
+    vi.spyOn(window, 'dispatchEvent').mockImplementation((event) => {
+      dispatched.push(event)
+      return dispatch(event)
+    })
+    const wrapper = openChanged('src/a.ts', [changeOf('src/a.ts', 'modified', 'unstaged')])
+    await flushPromises()
+    await flushPromises()
+    expect(wrapper.find('.file-view-diff-tag').text()).toBe('未暂存的改动')
+    expect(wrapper.find('.file-view-revert').text()).toBe('回滚改动')
+
+    dialogs.confirm.mockResolvedValueOnce(false)
+    await wrapper.find('.file-view-revert').trigger('click')
+    await flushPromises()
+    expect(mocks.gitDiscard).not.toHaveBeenCalled()
+    expect(dialogs.confirm.mock.calls[0]![0].message).toContain('恢复为上次提交的版本')
+
+    await wrapper.find('.file-view-revert').trigger('click')
+    await flushPromises()
+    expect(mocks.gitDiscard).toHaveBeenCalledWith('F:/demo', ['src/a.ts'], false)
+    expect(mocks.gitStage).not.toHaveBeenCalled()
+    expect(dialogs.toast).toHaveBeenCalledWith('已回滚 src/a.ts', { type: 'success' })
+    expect(dispatched.some((event) => event.type === 'omp:git-workspace-changed')).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('同文件另有已暂存改动时，说明只会退到已暂存的版本', async () => {
+    const wrapper = openChanged('src/a.ts', [
+      changeOf('src/a.ts', 'modified', 'staged'),
+      changeOf('src/a.ts', 'modified', 'unstaged'),
+    ])
+    await flushPromises()
+    await flushPromises()
+    await wrapper.find('.file-view-revert').trigger('click')
+    await flushPromises()
+    expect(dialogs.confirm.mock.calls[0]![0].message).toContain('恢复为已暂存的版本')
+    wrapper.unmount()
+  })
+
+  it('已暂存的改动：先取消暂存，再还原到上次提交', async () => {
+    const wrapper = openChanged('src/a.ts', [changeOf('src/a.ts', 'modified', 'staged')])
+    await flushPromises()
+    await flushPromises()
+    await wrapper.find('.file-view-revert').trigger('click')
+    await flushPromises()
+    expect(mocks.gitStage).toHaveBeenCalledWith('F:/demo', ['src/a.ts'], false)
+    expect(mocks.gitDiscard).toHaveBeenCalledWith('F:/demo', ['src/a.ts'], false)
+    expect(mocks.gitStage.mock.invocationCallOrder[0]!).toBeLessThan(mocks.gitDiscard.mock.invocationCallOrder[0]!)
+    wrapper.unmount()
+  })
+
+  it('已暂存的新增文件只取消暂存，不删也不还原', async () => {
+    const wrapper = openChanged('src/new.ts', [changeOf('src/new.ts', 'added', 'staged')])
+    await flushPromises()
+    await flushPromises()
+    expect(wrapper.find('.file-view-revert').text()).toBe('取消暂存')
+    await wrapper.find('.file-view-revert').trigger('click')
+    await flushPromises()
+    expect(dialogs.confirm.mock.calls[0]![0].title).toBe('取消暂存')
+    expect(mocks.gitStage).toHaveBeenCalledWith('F:/demo', ['src/new.ts'], false)
+    expect(mocks.gitDiscard).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('未跟踪的新文件：删除后关闭预览', async () => {
+    const wrapper = openChanged('src/new.ts', [changeOf('src/new.ts', 'added', 'untracked')])
+    await flushPromises()
+    await flushPromises()
+    expect(wrapper.find('.file-view-revert').text()).toBe('删除文件')
+    await wrapper.find('.file-view-revert').trigger('click')
+    await flushPromises()
+    expect(mocks.gitDiscard).toHaveBeenCalledWith('F:/demo', ['src/new.ts'], true)
+    expect(wrapper.emitted('close')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('查看期间文件又变了：换成最新差异，不执行回滚', async () => {
+    const wrapper = openChanged('src/a.ts', [changeOf('src/a.ts', 'modified', 'unstaged')])
+    await flushPromises()
+    await flushPromises()
+    expect(wrapper.find('.file-view-diff').text()).toContain('+new')
+    mocks.gitDiff.mockResolvedValueOnce(patchOf('src/a.ts', '+newer'))
+
+    await wrapper.find('.file-view-revert').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.file-view-diff').text()).toContain('+newer')
+    expect(dialogs.confirm).not.toHaveBeenCalled()
+    expect(mocks.gitDiscard).not.toHaveBeenCalled()
+    expect(dialogs.toast).toHaveBeenCalledWith(expect.stringContaining('查看期间'), { type: 'info' })
+    wrapper.unmount()
+  })
+
+  it('有未保存的草稿时不给回滚，提示先保存或放弃', async () => {
+    const wrapper = openChanged('src/a.ts', [changeOf('src/a.ts', 'modified', 'unstaged')])
+    await flushPromises()
+    await flushPromises()
+    await tabByText(wrapper, '编辑').trigger('click')
+    await wrapper.find('textarea').setValue('const a = 2')
+    await tabByText(wrapper, '变更').trigger('click')
+    const revert = wrapper.find('.file-view-revert')
+    expect((revert.element as HTMLButtonElement).disabled).toBe(true)
+    expect(revert.attributes('title')).toContain('未保存')
+    wrapper.unmount()
+  })
+
+  it('回滚失败时把 git 的原话交给用户，并绕过在途去重刷新状态', async () => {
+    const wrapper = openChanged('src/a.ts', [changeOf('src/a.ts', 'modified', 'unstaged')])
+    await flushPromises()
+    await flushPromises()
+    mocks.gitDiscard.mockResolvedValue({ ok: false, output: 'error: pathspec', exitCode: 1 })
+    mocks.gitStatus.mockClear()
+    await wrapper.find('.file-view-revert').trigger('click')
+    await flushPromises()
+    expect(dialogs.toast).toHaveBeenCalledWith('回滚失败：error: pathspec', { type: 'error' })
+    expect(mocks.gitStatus).toHaveBeenCalledWith('F:/demo', true)
+    wrapper.unmount()
+  })
+
+  it('这些情况不给回滚入口：冲突文件、已暂存的改名记录、远程会话', async () => {
+    const conflicted = openChanged('c.ts', [changeOf('c.ts', 'modified', 'conflicted')])
+    await flushPromises()
+    await flushPromises()
+    expect(conflicted.find('.file-view-diff').exists()).toBe(true)
+    expect(conflicted.find('.file-view-revert').exists()).toBe(false)
+    conflicted.unmount()
+
+    const renamed = openChanged('d.ts', [changeOf('d.ts', 'renamed', 'staged')])
+    await flushPromises()
+    await flushPromises()
+    expect(renamed.find('.file-view-diff').exists()).toBe(true)
+    expect(renamed.find('.file-view-revert').exists()).toBe(false)
+    renamed.unmount()
+
+    vi.mocked(readRemoteFile).mockResolvedValue({ ...PREVIEW, content: 'remote', revision: 'r1', mtimeMs: 0 })
+    vi.mocked(remoteGitStatus).mockResolvedValue({
+      repoRoot: '/srv/app', isRepository: true, branch: 'main',
+      changes: [changeOf('src/a.ts', 'modified', 'unstaged')],
+    })
+    vi.mocked(remoteGitDiff).mockResolvedValue({ path: 'src/a.ts', patch: '--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+remote', truncated: false })
+    const remote = openChanged('src/a.ts', [], { remoteScope: { hostId: 'host-a', workspace: '/srv/app' } })
+    await flushPromises()
+    await flushPromises()
+    expect(remote.find('.file-view-diff').text()).toContain('+remote')
+    expect(remote.find('.file-view-revert').exists()).toBe(false)
+    remote.unmount()
+  })
+
+  it('确认框开着时切走了文件：再点确认也不执行', async () => {
+    const wrapper = openChanged('src/a.ts', [changeOf('src/a.ts', 'modified', 'unstaged')])
+    await flushPromises()
+    await flushPromises()
+    const pendingConfirm = Promise.withResolvers<boolean>()
+    dialogs.confirm.mockReturnValueOnce(pendingConfirm.promise)
+    await wrapper.find('.file-view-revert').trigger('click')
+    await flushPromises()
+    expect(dialogs.confirm).toHaveBeenCalledTimes(1)
+
+    vi.mocked(readProjectFile).mockResolvedValueOnce({ ...PREVIEW, path: 'src/b.ts', content: 'b' })
+    await wrapper.setProps({ path: 'src/b.ts' })
+    await flushPromises()
+    pendingConfirm.resolve(true)
+    await flushPromises()
+
+    expect(mocks.gitDiscard).not.toHaveBeenCalled()
+    expect(dialogs.toast).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('确认框开着时切到另一工作区的同名文件：再点确认也不执行', async () => {
+    const wrapper = openChanged('src/a.ts', [changeOf('src/a.ts', 'modified', 'unstaged')])
+    await flushPromises()
+    await flushPromises()
+    const pendingConfirm = Promise.withResolvers<boolean>()
+    dialogs.confirm.mockReturnValueOnce(pendingConfirm.promise)
+    await wrapper.find('.file-view-revert').trigger('click')
+    await flushPromises()
+    expect(dialogs.confirm).toHaveBeenCalledTimes(1)
+
+    vi.mocked(readProjectFile).mockResolvedValueOnce({ ...PREVIEW, path: 'src/a.ts', content: 'other' })
+    await wrapper.setProps({ cwd: 'F:/other', path: 'src/a.ts' })
+    await flushPromises()
+    pendingConfirm.resolve(true)
+    await flushPromises()
+
+    expect(mocks.gitDiscard).not.toHaveBeenCalled()
+    expect(dialogs.toast).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('查看期间文件在外部变为冲突或新增暂存段：回滚前同步刷新状态', async () => {
+    // 1. 外部变为冲突文件：即使 patch 相同，也必须拦下回滚
+    const conflicted = openChanged('src/a.ts', [changeOf('src/a.ts', 'modified', 'unstaged')])
+    await flushPromises()
+    await flushPromises()
+    mocks.gitStatus.mockResolvedValueOnce(statusOf([changeOf('src/a.ts', 'modified', 'conflicted')]))
+    await conflicted.find('.file-view-revert').trigger('click')
+    await flushPromises()
+    expect(dialogs.confirm).not.toHaveBeenCalled()
+    expect(mocks.gitDiscard).not.toHaveBeenCalled()
+    expect(dialogs.toast).toHaveBeenCalledWith(expect.stringContaining('查看期间'), { type: 'info' })
+    conflicted.unmount()
+
+    // 2. 外部新增已暂存段（变 MM）：确认文案必须更新为「恢复为已暂存的版本」
+    dialogs.confirm.mockReset().mockResolvedValue(false)
+    dialogs.toast.mockReset()
+    const mm = openChanged('src/a.ts', [changeOf('src/a.ts', 'modified', 'unstaged')])
+    await flushPromises()
+    await flushPromises()
+    mocks.gitStatus.mockResolvedValueOnce(
+      statusOf([
+        changeOf('src/a.ts', 'modified', 'staged'),
+        changeOf('src/a.ts', 'modified', 'unstaged'),
+      ]),
+    )
+    await mm.find('.file-view-revert').trigger('click')
+    await flushPromises()
+    expect(dialogs.confirm).toHaveBeenCalledTimes(1)
+    expect(dialogs.confirm.mock.calls[0]![0].message).toContain('恢复为已暂存的版本')
+    mm.unmount()
   })
 })

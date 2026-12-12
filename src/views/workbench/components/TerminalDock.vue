@@ -175,7 +175,7 @@ onBeforeUnmount(() => {
       </MyTooltip>
       <MyTooltip :content="t('omp.closeTerminal')" placement="top">
         <button type="button" class="dock-btn" :aria-label="t('omp.closeTerminal')" @click="terminalStore.close()">
-          <MyIcon name="ArrowDown" />
+          <MyIcon name="Close" />
         </button>
       </MyTooltip>
     </header>

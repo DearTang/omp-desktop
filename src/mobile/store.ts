@@ -41,6 +41,7 @@ import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { injectHandledFailures } from '@/services/omp/session-run-log'
 import { injectRemoteRunStates } from '@/services/omp/session-registry'
+import { runStatesOf } from './tab-run-states'
 
 /**
  * selector → omp `set_model` 载荷（与 rpc-client 的同名纯函数逐字同构）。
@@ -368,13 +369,19 @@ class MobileRemote {
    * 的话侧栏会按「各组最新会话 mtime」排、归档会话照常显示、置顶失效，与桌面端
    * 看到的两张不同的表。注入的是桌面侧栏组件**已经在读**的那几个 store，所以桌面
    * 侧栏的排序/过滤逻辑一行都不用改，两边自然同源。
+   *
+   * 运行态**不依赖 `sidebar`**：账本是另一路元数据，relay 没转发（旧 relay）时
+   * 侧栏小点与项目头计数仍必须准——否则整张侧栏看起来什么都没在跑。
    */
   private applyIndex(tabs: RemoteTab[], sidebar?: SidebarSnapshot): void {
     const next = tabs.map(toTabView)
     const previous = this.tabs.value
     this.tabs.value = next
 
-    if (sidebar) this.applySidebar(sidebar, next)
+    // 键 = 侧栏行 id = 会话文件 id（toTabView 已把缺失的 sessionId 回落成 id）
+    injectRemoteRunStates(runStatesOf(next))
+
+    if (sidebar) this.applySidebar(sidebar)
 
     // 迁移：当前查看的历史会话现在有运行中条目了
     const active = this.activeTab.value
@@ -410,7 +417,7 @@ class MobileRemote {
    * 归档列表用 id 集合而不是整表：桌面端只推 id，完整条目（标题/文件路径）对
    * 侧栏过滤没有意义，少推几百个对象。
    */
-  private applySidebar(snapshot: SidebarSnapshot, tabs: TabView[]): void {
+  private applySidebar(snapshot: SidebarSnapshot): void {
     try {
       const projects = useOmpProjectsStore()
       const settings = useOmpSettingsStore()
@@ -431,13 +438,6 @@ class MobileRemote {
     } catch {
       // 运行记录模块不可用：红点不撤，只是不同步
     }
-    // 运行态逐条下发（键 = 侧栏行 id = 会话文件 id）。本地注册表查不到时，
-    // 侧栏小点从这里读——远程端没有桌面那份注册表，这是唯一的口径来源。
-    const runStates: Record<string, string> = {}
-    for (const tab of tabs) {
-      if (tab.runState) runStates[tab.sessionId] = tab.runState
-    }
-    injectRemoteRunStates(runStates)
   }
 
   /** 会话键迁移：把解析出的状态搬到新键下（旧键彻底删除，避免两份继续吃帧） */

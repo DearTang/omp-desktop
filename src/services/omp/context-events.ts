@@ -28,3 +28,37 @@ export function onContextChanged(handler: (payload: ContextChangedPayload) => vo
   window.addEventListener(EVENT_NAME, listener)
   return () => window.removeEventListener(EVENT_NAME, listener)
 }
+
+export interface ContextFocusPayload {
+  kind: 'agents' | 'evolved' | 'rules' | 'system' | 'appendSystem'
+  scope: 'user' | 'project'
+  openOptimize?: boolean
+}
+
+const FOCUS_EVENT_NAME = 'omp:context-focus'
+let pendingFocus: ContextFocusPayload | null = null
+
+/** 请求上下文面板切换到指定文件（并可选打开优化对话框），兼容目标面板尚未挂载的场景 */
+export function emitContextFocus(payload: ContextFocusPayload): void {
+  pendingFocus = payload
+  window.dispatchEvent(new CustomEvent<ContextFocusPayload>(FOCUS_EVENT_NAME, { detail: payload }))
+}
+
+/** 消费最近一次待处理的聚焦请求（目标面板挂载或激活时调用） */
+export function consumePendingContextFocus(): ContextFocusPayload | null {
+  const value = pendingFocus
+  pendingFocus = null
+  return value
+}
+
+export function onContextFocus(handler: (payload: ContextFocusPayload) => void): () => void {
+  const listener = (event: Event): void => {
+    const detail = (event as CustomEvent<ContextFocusPayload>).detail
+    if (detail) {
+      pendingFocus = null
+      handler(detail)
+    }
+  }
+  window.addEventListener(FOCUS_EVENT_NAME, listener)
+  return () => window.removeEventListener(FOCUS_EVENT_NAME, listener)
+}

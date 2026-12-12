@@ -119,6 +119,8 @@ const DENY: &[&str] = &[
     "set_approval_overlay",
     "set_plan_pending",
     "set_session_mcp_allowed",
+    "set_session_agent_model_overrides",
+    "cross_session_sync_config",
     "broadcast_quota",
     "save_transcript_output",
     "open_login_capture",
@@ -179,6 +181,7 @@ const WRITE_EXPLICIT: &[&str] = &[
     "save_subagent",
     "delete_subagent",
     "set_subagent_enabled",
+    "set_subagent_model_override",
     "save_mcp_server",
     "delete_mcp_server",
     "set_mcp_enabled",
@@ -209,6 +212,7 @@ const WRITE_EXPLICIT: &[&str] = &[
     "evolution_save_suggestions",
     "evolution_apply",
     "evolution_reject",
+    "evolution_promote_ttsr",
     "git_stage",
     "git_commit",
     "git_create_branch",
@@ -224,6 +228,8 @@ const WRITE_EXPLICIT: &[&str] = &[
     "plugin_install",
     "plugin_uninstall",
     "plugin_set_enabled",
+    "plugin_set_features",
+    "plugin_doctor_fix",
     "plugin_upgrade",
     "plugin_marketplace_add",
     "plugin_marketplace_remove",
@@ -288,6 +294,7 @@ const READ_EXPLICIT: &[&str] = &[
     "evolution_auto_state",
     "evolution_blocklist",
     "evolution_list_suggestions",
+    "evolution_preview_ttsr",
     "workflow_list_saved",
     "workflow_get_saved",
     "workflow_list_runs",
@@ -496,6 +503,13 @@ mod tests {
         assert!(remote_cmd_allowed("future_command", false).is_ok());
         assert!(remote_cmd_allowed("future_command", true).is_err());
         assert!(remote_cmd_allowed("read_image_file", false).is_err());
+        // 插件查询与写操作必须分离：只读链接只能查能力/体检，不能改特性或自动修复。
+        assert!(remote_cmd_allowed("plugin_features", true).is_ok());
+        assert!(remote_cmd_allowed("plugin_doctor", true).is_ok());
+        assert!(remote_cmd_allowed("plugin_set_features", true).is_err());
+        assert!(remote_cmd_allowed("plugin_doctor_fix", true).is_err());
+        assert!(remote_cmd_allowed("plugin_set_features", false).is_ok());
+        assert!(remote_cmd_allowed("plugin_doctor_fix", false).is_ok());
     }
 
     #[test]

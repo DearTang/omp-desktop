@@ -31,9 +31,9 @@ export const COMPACT_CONFIG_KEYS = {
   idleTimeoutSeconds: 'compaction.idleTimeoutSeconds',
 } as const
 
-/** 引擎空闲压缩默认值（omp `compaction.idle*` 的内置默认，用于「未设置」判定） */
+/** 引擎空闲压缩默认值（omp 19.5.0+ `compaction.idle*` 内置默认，idleEnabled 默认开启） */
 export const ENGINE_IDLE_DEFAULTS = {
-  enabled: false,
+  enabled: true,
   thresholdTokens: 200_000,
   timeoutSeconds: 300,
 } as const

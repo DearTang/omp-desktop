@@ -27,6 +27,7 @@ import { getSessionTailState } from '@/api/omp/commands'
 import { isTauriRuntime } from '@/api/omp/bridge'
 import { logError, logInfo, logWarn } from '@/services/logger'
 import type { OmpSession } from './rpc-client'
+import { fallbackExitDetail } from './session-exit-reason'
 
 /** 失败红点的保留时长：超过 1 天的失败不再展示 */
 export const FAILURE_TTL_MS = 86_400_000
@@ -57,7 +58,7 @@ const records = ref<Record<string, SessionRunRecord>>({})
 /**
  * 已查看水位线：taskId → 用户查看该会话失败的时刻。
  *
- * 失败记录本身**不删**——它还喂给右键菜单的「继续上次中断的工作」，删了就恢复不了。
+ * 失败记录本身**不删**——异常会话恢复与右键菜单都靠它判定，删了就恢复不了。
  * 展示层按「失败时刻 ≤ 水位线」判定为已处理：看过的不再挂红点，之后新失败
  * （时刻更晚）重新提示。
  */
@@ -210,6 +211,25 @@ export function clearRunRecord(taskId: string): void {
   if (!records.value[taskId]) return
   delete records.value[taskId]
   persist()
+}
+
+/**
+ * 手动取消异常会话标识：清掉失败记录与已查看水位线，并记入 userStops，
+ * 防止下次启动时文件尾部兜底把同一个会话重新判为异常。
+ */
+export function clearAbnormalMark(taskId: string): void {
+  if (!taskId) return
+  if (records.value[taskId]) {
+    delete records.value[taskId]
+    persist()
+  }
+  if (handledFailures.value[taskId] !== undefined) {
+    delete handledFailures.value[taskId]
+    persistHandled()
+  }
+  const now = Date.now()
+  userStops.value[taskId] = Math.max(userStops.value[taskId] ?? 0, now)
+  persistUserStops()
 }
 
 /**
@@ -443,10 +463,6 @@ export function pruneExpired(now = Date.now()): number {
 /** 每个会话的记账键（可变：新建会话的 new-<ts> 临时 id 在文件 id 就位后会迁移） */
 const runKeys = new WeakMap<object, { id: string }>()
 
-/** 取首行非空文本作原因摘要（omp 的报错常带整段堆栈，只留最有用的一行） */
-function firstLine(text: string): string {
-  return text.split('\n').map((line) => line.trim()).find(Boolean) ?? ''
-}
 
 /**
  * 把运行记录的记账键迁移到会话文件 id（openTasks/注册表同批迁移，见 workbench 的 rekey）。
@@ -512,7 +528,7 @@ export function attachRunLog(session: OmpSession, taskId: string): void {
       markRunFailed(
         keyOf(),
         status.lastErrorStatus,
-        session.state.lastError || firstLine(session.stderrText),
+        session.state.lastError || fallbackExitDetail(session.stderrText),
         status.lastFailureAt || Date.now(),
       )
     } else {
@@ -525,7 +541,7 @@ export function attachRunLog(session: OmpSession, taskId: string): void {
   session.onExit = (code) => {
     // 用户主动关闭不会走到这里（rpc-client 已按 disposed 过滤）：能到这里就是异常退出
     if (code !== null && code !== 0) {
-      markRunFailed(keyOf(), session.state.status.lastErrorStatus, firstLine(session.stderrText))
+      markRunFailed(keyOf(), session.state.status.lastErrorStatus, fallbackExitDetail(session.stderrText))
     } else {
       // code===0 = 引擎正常收尾。**必须**清掉「进行中」：不写终态就等于把
       // markRunStarted 写下的 running 永久悬空，下次启动 reconcileOnStart 会把它

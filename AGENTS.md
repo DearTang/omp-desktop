@@ -150,4 +150,4 @@
   （不能 `git checkout`，会丢未提交改动），重建后 Read 核对中文段落。
 - 跑完诊断主动 `git status` 核对，用 node 脚本清掉自己产生的垃圾文件。
 
-@AGENTS.evolved.md
+@.omp/AGENTS.evolved.md

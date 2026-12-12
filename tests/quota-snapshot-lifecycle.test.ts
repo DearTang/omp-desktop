@@ -56,7 +56,8 @@ vi.mock('@/api/omp/bridge', () => ({
   listenChannel: vi.fn(async () => () => undefined),
 }))
 
-import { useQuotaStore } from '@/stores/modules/quota'
+import { quotaQueryTest } from '@/api/omp/commands'
+import { quotaIntervalMs, useQuotaStore } from '@/stores/modules/quota'
 
 function source(providerId: string, enabled = true): QuotaSource {
   return {
@@ -192,5 +193,39 @@ describe('配额快照生命周期', () => {
     expect(quota.snapshots.minimax.error).toBeUndefined()
     expect(quota.errors.minimax).toBeUndefined()
     expect(quota.snapshots.minimax.metrics[0]?.usedPercent).toBe(37)
+  })
+
+  it('失败源降频到 5 分钟，且 refreshDue 只刷已到期源不连带重刷失败源', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date('2026-12-12T10:00:00Z'))
+      const quota = useQuotaStore()
+      quota.sources = [source('healthy'), source('broken')]
+      queries.set('healthy', { ok: true, metrics: 20 })
+      queries.set('broken', { ok: false, error: '请先填写 API Key' })
+
+      const queryMock = vi.mocked(quotaQueryTest)
+      queryMock.mockClear()
+
+      await quota.refreshAll()
+      expect(quotaIntervalMs(quota.snapshots.healthy)).toBe(30_000)
+      expect(quotaIntervalMs(quota.snapshots.broken)).toBe(5 * 60_000)
+      expect(queryMock).toHaveBeenCalledTimes(2)
+
+      // 30 秒后只有正常源到期：失败源仍在 5 分钟退避窗内，不得被连带重刷
+      vi.advanceTimersByTime(30_000)
+      await quota.refreshDue()
+      expect(queryMock).toHaveBeenCalledTimes(3)
+      expect(queryMock.mock.calls[2][0].providerId).toBe('healthy')
+
+      // 满 5 分钟后失败源重新到期
+      vi.advanceTimersByTime(4 * 60_000 + 30_000)
+      await quota.refreshDue()
+      const calledAfter5m = queryMock.mock.calls.slice(3).map((call) => call[0].providerId)
+      expect(calledAfter5m).toContain('broken')
+    } finally {
+      useQuotaStore().stopPolling()
+      vi.useRealTimers()
+    }
   })
 })

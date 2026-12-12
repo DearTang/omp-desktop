@@ -20,7 +20,7 @@ describe('omp 19.4 桌面适配', () => {
     const remote = JSON.parse(readFileSync(resolve(root, 'omp-recommended.json'), 'utf8')) as {
       recommendedOmpVersion: string
     }
-    expect(OMP_RECOMMENDED_VERSION).toBe('19.4.1')
+    expect(compareVersions(OMP_RECOMMENDED_VERSION, '19.4.1')).toBeGreaterThanOrEqual(0)
     expect(remote.recommendedOmpVersion).toBe(OMP_RECOMMENDED_VERSION)
     const rust = readFileSync(resolve(root, 'src-tauri/src/remote_host.rs'), 'utf8')
     expect(rust).toContain('include_str!("../../omp-recommended.json")')

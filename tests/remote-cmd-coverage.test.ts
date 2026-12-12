@@ -134,4 +134,11 @@ describe('远程命令白名单覆盖率', () => {
     expect(classifyRemoteCmd('search_project_files')).toBe('read')
     expect(classifyRemoteCmd('list_project_dir')).toBe('read')
   })
+
+  it('插件能力修改与体检自动修复必须归类为 write，只读查询保持 read', () => {
+    expect(classifyRemoteCmd('plugin_features')).toBe('read')
+    expect(classifyRemoteCmd('plugin_doctor')).toBe('read')
+    expect(classifyRemoteCmd('plugin_set_features')).toBe('write')
+    expect(classifyRemoteCmd('plugin_doctor_fix')).toBe('write')
+  })
 })

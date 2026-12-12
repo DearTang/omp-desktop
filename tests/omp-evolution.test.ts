@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { extractJsonArray, unwrapJson, toSuggestion } from '@/services/omp/evolution'
+import {
+  buildInstruction,
+  extractJsonArray,
+  extractRuleLines,
+  extractRulesFromContextFiles,
+  toSuggestion,
+  unwrapJson,
+} from '@/services/omp/evolution'
 import type { EvolutionCandidate } from '@/api/omp/types'
 
 const candidate: EvolutionCandidate = {
@@ -79,5 +86,49 @@ describe('演化蒸馏输出的读侧解析', () => {
     )
     expect(suggestion!.fp).toBe(candidate.fp)
     expect(suggestion!.id).toContain(candidate.fp.replace(/[^\w-]/g, '-'))
+  })
+
+  it('从上下文文件中提取精简规则行并去重，忽略标题与导入行', () => {
+    const rules = extractRuleLines([
+      '# 标题\n\n- 禁止 node -e\n* 禁止 findstr\n\n@.omp/AGENTS.evolved.md\n',
+      '- 禁止 NODE -E\n- 本机无 Chrome stable\n',
+    ])
+    expect(rules).toEqual(['- 禁止 node -e', '- 禁止 findstr', '- 本机无 Chrome stable'])
+  })
+
+  it('蒸馏提示词在传入已有规则时附带语义去重说明，否则省略该段落', () => {
+    const withoutExisting = buildInstruction([candidate], [])
+    expect(withoutExisting).not.toContain('已有规则（仅用于语义去重）')
+
+    const withExisting = buildInstruction(
+      [
+        {
+          ...candidate,
+          cwds: ['F:/RepoA', 'F:/RepoB'],
+          samples: [{ ...candidate.samples[0]!, recoveryCmd: 'rg foo src' }],
+        },
+      ],
+      ['- 本机无 Chrome stable'],
+    )
+    expect(withExisting).toContain('已有规则（仅用于语义去重）')
+    expect(withExisting).toContain('- 本机无 Chrome stable')
+    expect(withExisting).toContain('"repoCount": 2')
+    expect(withExisting).toContain('"recoveryCmd": "rg foo src"')
+  })
+
+  it('从上下文文件列表提取规则时优先保留 evolved，不被长手写 AGENTS.md 挤掉', () => {
+    const hugeProjectAgents = Array.from(
+      { length: 70 },
+      (_, idx) => `- 项目导航说明条目 ${idx + 1}：${'说明'.repeat(25)}`,
+    ).join('\n')
+    const rules = extractRulesFromContextFiles([
+      { kind: 'agents', scope: 'project', exists: true, readable: true, content: hugeProjectAgents },
+      { kind: 'agents', scope: 'user', exists: true, readable: true, content: '- 用户手写规则 A' },
+      { kind: 'evolved', scope: 'user', exists: true, readable: true, content: '- 用户自进化核心规则 1' },
+      { kind: 'evolved', scope: 'project', exists: true, readable: true, content: '- 项目自进化核心规则 2' },
+    ])
+    expect(rules[0]).toBe('- 用户自进化核心规则 1')
+    expect(rules[1]).toBe('- 项目自进化核心规则 2')
+    expect(rules[2]).toBe('- 用户手写规则 A')
   })
 })

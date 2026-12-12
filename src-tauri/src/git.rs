@@ -1934,24 +1934,88 @@ pub async fn git_branch_changes(cwd: Option<String>) -> Result<Vec<GitFileChange
 
 // ---------------------------------------------------------------- 丢弃与推送
 
+/// 丢弃改动要传给 `git restore` 的 pathspec。
+///
+/// 选中路径与改名前的原路径合成一份，统一过仓库相对路径校验，再逐条加
+/// `:(literal)`：文件名里的 `*?[]` 默认按通配解释，`a[1].txt` 会连带命中
+/// `a1.txt`，把没选中的文件一起还原；原路径里的 `..` 则让整条 restore 失败。
+fn restore_targets(paths: &[String], originals: &[String]) -> Result<Vec<String>, String> {
+    let mut targets = repo_relative_paths(paths)?;
+    for original in originals {
+        let original = original.trim();
+        if original.is_empty() {
+            continue;
+        }
+        for normalized in repo_relative_paths(&[original.to_string()])? {
+            if !targets.contains(&normalized) {
+                targets.push(normalized);
+            }
+        }
+    }
+    Ok(targets
+        .into_iter()
+        .map(|target| format!(":(literal){target}"))
+        .collect())
+}
+
+/// 空树对象：unborn 仓库（`git init` 后未提交）没有 HEAD，`restore --source=HEAD`
+/// 会直接 fatal；空树与「一切都是新增」等价，是丢弃暂存的正确基线。
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// HEAD 是否存在。`Err` 必须向上传播：git 起不来 / 超时 / 输出超限时当作
+/// 「没有 HEAD」会切到空树源，把已暂存的修改从 index 抹掉——失败要关闭，不能
+/// 静默换一个更具破坏性的还原基线。
+fn repo_has_head(root: &Path) -> Result<bool, String> {
+    let out = run_git(&args_of(&["rev-parse", "--verify", "HEAD"]), root, READ_TIMEOUT)?;
+    Ok(out.code == Some(0))
+}
+
+/// 丢弃已跟踪改动的 `git restore` 参数。
+///
+/// 两个分组语义不同：
+/// - 已暂存：连 index 一起回 HEAD，改名必须带上原路径，否则旧文件留在删除态；
+/// - 未暂存：只丢工作区。改名已进 index、原路径不在 index，混进 pathspec 会让
+///   `git restore --worktree -- <old>` 整条 fatal（连带同一批合法路径也不生效）。
+fn restore_args(
+    paths: &[String],
+    originals: &[String],
+    staged: bool,
+    has_head: bool,
+) -> Result<Vec<String>, String> {
+    let targets = if staged {
+        restore_targets(paths, originals)?
+    } else {
+        restore_targets(paths, &[])?
+    };
+    let mut args = if staged {
+        let source = if has_head { "HEAD" } else { EMPTY_TREE };
+        args_of(&["restore", &format!("--source={source}"), "--staged", "--worktree", "--"])
+    } else {
+        args_of(&["restore", "--worktree", "--"])
+    };
+    args.extend(targets);
+    Ok(args)
+}
+
 fn git_discard_impl(
     cwd: Option<String>,
     paths: Vec<String>,
     untracked: bool,
+    staged: bool,
+    originals: Vec<String>,
 ) -> Result<GitCommandOutput, String> {
     let workspace = project_root(cwd.as_deref())?;
     let repo = locate_repo(&workspace)?;
     let paths = repo_relative_paths(&paths)?;
     if !untracked {
-        return run_git_mutation(
-            &{
-                let mut args = args_of(&["restore", "--worktree", "--"]);
-                args.extend(paths);
-                args
-            },
-            &repo.root,
-            WRITE_TIMEOUT,
-        );
+        // 「已暂存」分组：内容在 index 里、工作区与之一致，只还原工作区等于什么都没做，
+        // 必须连 index 一起回到 HEAD。「未暂存」分组只丢工作区，保留已暂存的部分。
+        // 改名记录：restore 要的是被删掉的原路径。只传新路径会把原文件留在删除态，
+        // 仓库停在不完整状态（2026-12-12 实测）。
+        // 只有已暂存分组需要判 HEAD：未暂存分组不读 source
+        let has_head = staged && repo_has_head(&repo.root)?;
+        let args = restore_args(&paths, &originals, staged, has_head)?;
+        return run_git_mutation(&args, &repo.root, WRITE_TIMEOUT);
     }
     // 丢弃未跟踪改动 = 删文件，Rust 侧逐个删：git 没有「丢弃未跟踪」的子命令
     let mut failed: Vec<String> = Vec::new();
@@ -1998,8 +2062,14 @@ pub async fn git_discard(
     cwd: Option<String>,
     paths: Vec<String>,
     untracked: bool,
+    // 旧调用方不传：默认只还原工作区（未暂存分组的语义）
+    staged: Option<bool>,
+    // 改名记录的原路径：restore 需要它才能把被删的原文件恢复回来
+    originals: Option<Vec<String>>,
 ) -> Result<GitCommandOutput, String> {
-    tauri::async_runtime::spawn_blocking(move || git_discard_impl(cwd, paths, untracked))
+    let staged = staged.unwrap_or(false);
+    let originals = originals.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || git_discard_impl(cwd, paths, untracked, staged, originals))
         .await
         .map_err(|e| format!("git 丢弃改动任务异常：{e}"))?
 }
@@ -3460,6 +3530,73 @@ mod tests {
             assert!(repo_relative_paths(&["/outside.txt".to_string()]).is_err());
             assert!(repo_relative_paths(&["C:outside.txt".to_string()]).is_err());
         }
+    }
+
+    #[test]
+    fn restore_targets_rejects_escaping_original() {
+        // 原路径来自 git status，但请求体可伪造：`..` 不能逃出仓库
+        let error = restore_targets(&["src/a.ts".to_string()], &["../outside.txt".to_string()])
+            .expect_err("越界原路径必须被拒");
+        // 非 Normal 组件先被规范化校验拦下，具体文案不是契约
+        assert!(error.contains("仓库"), "{error}");
+    }
+
+    #[test]
+    fn restore_args_skip_originals_when_unstaged() {
+        // 未暂存分组：改名已进 index，旧路径混进 `restore --worktree` 会整条 fatal
+        let args = restore_args(
+            &["src/new.rs".to_string()],
+            &["src/old.rs".to_string()],
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(args[0], "restore");
+        assert!(
+            !args.iter().any(|arg| arg.contains("old.rs")),
+            "{args:?}"
+        );
+        assert!(args.iter().any(|arg| arg == ":(literal)src/new.rs"), "{args:?}");
+    }
+
+    #[test]
+    fn restore_args_use_empty_tree_for_unborn_repository() {
+        let args = restore_args(&["a.txt".to_string()], &[], true, false).unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "restore",
+                "--source=4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+                "--staged",
+                "--worktree",
+                "--",
+                ":(literal)a.txt",
+            ]
+        );
+        // 有 HEAD 时仍按 HEAD 还原，空树只是 unborn 仓库的兜底
+        assert_eq!(
+            restore_args(&["a.txt".to_string()], &[], true, true).unwrap()[1],
+            "--source=HEAD"
+        );
+    }
+
+    #[test]
+    fn restore_targets_use_literal_pathspecs_for_renames() {
+        // 修前：原路径不校验、不加字面前缀 —— `a[1].txt` 会连带命中 `a1.txt`，
+        // `..` 直接拼进 pathspec 让整条 restore 失败。这两条断言在修前必挂。
+        let targets = restore_targets(
+            &["src/new name.rs".to_string()],
+            &["src/a[1].txt".to_string(), "src/old.rs".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            targets,
+            vec![
+                ":(literal)src/new name.rs",
+                ":(literal)src/a[1].txt",
+                ":(literal)src/old.rs",
+            ]
+        );
     }
 
     #[test]

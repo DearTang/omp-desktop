@@ -74,6 +74,8 @@ import type {
   EvolutionAutoApplyResult,
   EvolutionAutoState,
   EvolutionBlockEntry,
+  EvolutionTtsrPreview,
+  EvolutionTtsrPromoteResult,
   ImportedProviderInfo,
   LogSettings,
   LogTail,
@@ -151,6 +153,8 @@ export interface AgentStartOptions {
   guardLocale?: string
   /** 引擎级工具审批档位（Rust 端写进本会话的 --config overlay）；留空 = 交给 omp 自己的 config.yml */
   approvalMode?: string
+  /** 本会话的子代理模型覆写（键 `*` 由 Rust 展开为全部已发现子代理，用于同主模型与统一模型策略） */
+  agentModelOverrides?: Record<string, string>
   /**
    * 本会话允许使用的专家团成员（子智能体名白名单）。
    *
@@ -244,6 +248,38 @@ export function stopAgent(tabId: string): Promise<void> {
  */
 export function setApprovalOverlay(tabId: string, mode: string): Promise<void> {
   return invokeCommand('set_approval_overlay', { tabId, mode })
+}
+
+/**
+ * 热更新会话 overlay 中的 `task.agentModelOverrides`（主会话切换模型或修改子代理模型策略时调用）。
+ */
+export function setSessionAgentModelOverrides(
+  tabId: string,
+  overrides: Record<string, string>,
+  workspace?: string,
+): Promise<void> {
+  return invokeCommand('set_session_agent_model_overrides', {
+    tabId,
+    workspace: workspace || undefined,
+    overrides,
+  })
+}
+
+export interface CrossSessionProjectEntry {
+  path: string
+  name: string
+}
+
+export interface CrossSessionSyncPayload {
+  enabled: boolean
+  defaultMode: string
+  outputLanguage: string
+  projects: CrossSessionProjectEntry[]
+}
+
+/** 将已登记的本机项目列表与跨项目协作设置同步给 Rust 本地桥接服务 */
+export function crossSessionSyncConfig(config: CrossSessionSyncPayload): Promise<void> {
+  return invokeCommand('cross_session_sync_config', { config })
 }
 
 /**
@@ -928,7 +964,7 @@ export function updatePluginMarketplace(name?: string): Promise<PluginCommandRes
 }
 
 export function pluginDoctor(fix = false): Promise<PluginDoctorCheck[]> {
-  return invokeCommand<PluginDoctorCheck[]>('plugin_doctor', { fix })
+  return invokeCommand<PluginDoctorCheck[]>(fix ? 'plugin_doctor_fix' : 'plugin_doctor')
 }
 
 /**
@@ -1016,13 +1052,17 @@ export interface PluginFeaturesResult {
   availableFeatures: string[]
 }
 
-/** 查询/修改插件可开关能力（omp plugin features --enable/--disable） */
+/** 查询/修改插件可开关能力（只读走 plugin_features，写操作走 plugin_set_features） */
 export function pluginFeatures(
   name: string,
   enable?: string[],
   disable?: string[],
 ): Promise<PluginFeaturesResult> {
-  return invokeCommand<PluginFeaturesResult>('plugin_features', {
+  const writing = enable !== undefined || disable !== undefined
+  if (!writing) {
+    return invokeCommand<PluginFeaturesResult>('plugin_features', { name })
+  }
+  return invokeCommand<PluginFeaturesResult>('plugin_set_features', {
     name,
     enable: enable?.length ? enable : null,
     disable: disable?.length ? disable : null,
@@ -1113,6 +1153,14 @@ export function deleteSubagent(name: string): Promise<void> {
 
 export function setSubagentEnabled(name: string, enabled: boolean): Promise<void> {
   return invokeCommand('set_subagent_enabled', { name, enabled })
+}
+
+/** 写入或清除单个子智能体在 config.yml 中的静态模型覆写（task.agentModelOverrides.<name>） */
+export function setSubagentModelOverride(name: string, model: string | null): Promise<void> {
+  return invokeCommand('set_subagent_model_override', {
+    name,
+    model: model && model.trim() ? model.trim() : null,
+  })
 }
 
 // ============ Dynamic Workflow ============
@@ -1437,6 +1485,38 @@ export function evolutionReject(id: string): Promise<void> {
   return invokeCommand<void>('evolution_reject', { id })
 }
 
+/** 预览某条已生效规则升级为 omp TTSR 流规则的草案，并对历史命令做命中回测 */
+export function evolutionPreviewTtsr(
+  id: string,
+  cwd?: string,
+  conditionOverride?: string,
+): Promise<EvolutionTtsrPreview> {
+  return invokeCommand<EvolutionTtsrPreview>('evolution_preview_ttsr', {
+    id,
+    cwd: cwd || null,
+    conditionOverride: conditionOverride || null,
+  })
+}
+
+/** 将一条已生效规则落盘为 omp TTSR 流规则（learned-*.md），可选同步移除原常驻文本 */
+export function evolutionPromoteTtsr(params: {
+  id: string
+  condition: string
+  scope: string
+  body: string
+  removeFromEvolved: boolean
+  cwd?: string
+}): Promise<EvolutionTtsrPromoteResult> {
+  return invokeCommand<EvolutionTtsrPromoteResult>('evolution_promote_ttsr', {
+    id: params.id,
+    condition: params.condition,
+    scope: params.scope,
+    body: params.body,
+    removeFromEvolved: params.removeFromEvolved,
+    cwd: params.cwd || null,
+  })
+}
+
 /** 自动写入开关（默认关；开启会让新会话的常驻指令被自动改动） */
 export function evolutionSetAutoEnabled(enabled: boolean): Promise<void> {
   return invokeCommand<void>('evolution_set_auto_enabled', { enabled })
@@ -1691,9 +1771,26 @@ export function gitOperation(
   })
 }
 
-/** 丢弃改动：untracked=false 还原已跟踪文件到 HEAD，untracked=true 直接删文件 */
-export function gitDiscard(cwd: string | undefined, paths: string[], untracked: boolean): Promise<GitCommandOutput> {
-  return invokeCommand<GitCommandOutput>('git_discard', { cwd: cwd || null, paths, untracked })
+/**
+ * 丢弃改动：untracked=true 直接删文件；否则还原已跟踪文件。
+ * staged=true 连暂存区一起回到 HEAD（「已暂存」分组的丢弃），
+ * 默认只还原工作区、保留 index 里已暂存的部分（「未暂存」分组）。
+ */
+export function gitDiscard(
+  cwd: string | undefined,
+  paths: string[],
+  untracked: boolean,
+  staged = false,
+  /** 改名记录的原路径：restore 靠它把被删的原文件恢复回来 */
+  originals: string[] = [],
+): Promise<GitCommandOutput> {
+  return invokeCommand<GitCommandOutput>('git_discard', {
+    cwd: cwd || null,
+    paths,
+    untracked,
+    staged,
+    originals,
+  })
 }
 
 /** safe 内容与会话最后快照一致；modified 被其他改动改过；new 会话新建（撤销即删）；deleted 会话删除（撤销即恢复） */

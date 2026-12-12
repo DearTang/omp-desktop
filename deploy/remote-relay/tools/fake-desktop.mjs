@@ -261,6 +261,37 @@ socket.on('message', (raw) => {
     } catch {
       return
     }
+    if (payload?.t === 'cmd_request') {
+      // 远程端工作台的侧栏由 `list_sessions` 喂，运行态账本（runState）按
+      // **会话文件 id** 注入。只应答握手的话侧栏是空的，就看不出「运行中点」。
+      const sessions = [
+        { id: 'sess-t1', title: '修复配额查询超时', cwd: 'F:/projects/ompDesktop', modified: Date.now() / 1000, model: 'anthropic/claude-sonnet-4-5' },
+        { id: 'sess-t2', title: '调研 Tauri 权限模型', cwd: 'F:/projects/ompDesktop', modified: Date.now() / 1000 - 3600, model: '' },
+        { id: 'sess-t3', title: '桌宠动画掉帧排查', cwd: 'F:/work/pet', modified: Date.now() / 1000 - 7200, model: '' },
+      ].map((item) => ({
+        ...item,
+        file: `F:/sessions/${item.id}.jsonl`,
+        timestamp: new Date(item.modified * 1000).toISOString(),
+        size: 2048,
+        owned: true,
+      }))
+      const results = {
+        desktop_sessions_state: { baselineAt: Date.now(), count: sessions.length },
+        list_sessions: sessions,
+      }
+      const result = Object.hasOwn(results, payload.cmd) ? results[payload.cmd] : undefined
+      send({
+        t: 'data',
+        tab: '__cmd__',
+        payload: JSON.stringify(
+          result === undefined
+            ? { t: 'cmd_response', reqId: payload.reqId, ok: false, error: `e2e 未实现 ${payload.cmd}` }
+            : { t: 'cmd_response', reqId: payload.reqId, ok: true, result },
+        ),
+      })
+      console.log('CMD_REQUEST ' + payload.cmd + (result === undefined ? ' (unsupported)' : ''))
+      return
+    }
     if (payload?.t !== 'cmd_handshake') return
     send({
       t: 'data',

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::file_storage::atomic_write;
@@ -44,6 +45,48 @@ impl EnsureResult {
     }
 }
 
+/// 启动期受管插件异步注册的就绪通知：避免在 setup 里同步阻塞主窗口拉起，
+/// 会话/工作流启动前可按需短暂等待。
+static STARTUP_READY: OnceLock<tokio::sync::watch::Receiver<bool>> = OnceLock::new();
+
+pub(crate) fn spawn_startup_ensure() {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    if STARTUP_READY.set(rx).is_err() {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let result = ensure_for_app().await;
+        log::info!(
+            "受管动态工作流插件：status={} version={} reason={}",
+            result.status,
+            result.version,
+            result.reason
+        );
+        if result.status == "skipped"
+            && (result.reason.contains("失败") || result.reason.contains("异常"))
+        {
+            crate::telemetry::record_internal_error(
+                crate::telemetry::ErrorCode::Unclassified,
+                crate::telemetry::ErrorScope::App,
+                crate::telemetry::ErrorStage::Startup,
+                Some(true),
+            );
+        }
+        let _ = tx.send(true);
+    });
+}
+
+/// 等待启动期受管插件注册落位（最多等 `timeout`）。已完成或未启动时零等待返回。
+pub(crate) async fn wait_startup_ready(timeout: Duration) {
+    let Some(mut rx) = STARTUP_READY.get().cloned() else {
+        return;
+    };
+    if *rx.borrow() {
+        return;
+    }
+    let _ = tokio::time::timeout(timeout, rx.wait_for(|done| *done)).await;
+}
+
 pub(crate) async fn ensure_for_app() -> EnsureResult {
     let omp = crate::omp_env::check_omp_install().await;
     if !omp.installed {
@@ -58,6 +101,45 @@ pub(crate) async fn ensure_for_app() -> EnsureResult {
     tauri::async_runtime::spawn_blocking(move || ensure_embedded(&home.join(".omp/plugins")))
         .await
         .unwrap_or_else(|error| EnsureResult::skipped(format!("受管插件安装任务异常：{error}")))
+}
+
+/// 严格核验目标插件是否为当前构建随包内置且未被篡改的受管动态工作流插件。
+/// 绝不单信 package.json 里的 managedBy 字段：必须同时校验包名、规范化路径落在
+/// 托管版本目录，且磁盘文件树的实时 SHA-256 与编译期嵌入摘要逐字节一致。
+pub(crate) fn is_verified_managed_plugin(name: &str, path: &str) -> bool {
+    let Some(home) = crate::plugins::user_home() else {
+        return false;
+    };
+    is_verified_managed_plugin_with(
+        MANAGED_WORKFLOW_PLUGIN_ASSETS,
+        &home.join(".omp/plugins"),
+        name,
+        Path::new(path),
+    )
+}
+
+fn is_verified_managed_plugin_with(
+    assets: &[ManagedAsset],
+    plugins_root: &Path,
+    name: &str,
+    path: &Path,
+) -> bool {
+    if name != PLUGIN_NAME {
+        return false;
+    }
+    let Ok((expected_version, expected_revision)) = embedded_metadata(assets, PLUGIN_NAME) else {
+        return false;
+    };
+    let expected_target = plugins_root
+        .join("managed")
+        .join(MANAGED_DIR)
+        .join(&expected_version);
+    if !expected_target.is_dir() || !same_target_path(path, &expected_target) {
+        return false;
+    }
+    managed_revision(&expected_target)
+        .map(|actual| actual == expected_revision)
+        .unwrap_or(false)
 }
 
 fn omp_version_supported(raw: &str) -> bool {
@@ -841,5 +923,66 @@ mod tests {
         assert!(omp_version_supported("omp/19.5.1"));
         assert!(omp_version_supported("20.0.0"));
         assert!(!omp_version_supported("18.14.0"));
+    }
+
+    #[test]
+    fn verified_managed_plugin_requires_matching_path_and_unmodified_content() {
+        let root = temp_dir("verify-managed");
+        let plugins = root.join("plugins");
+        fs::create_dir_all(&plugins).unwrap();
+        const PKG: &[u8] = br#"{"name":"@quintinshaw/pi-dynamic-workflows","version":"3.16.0","omp":{"managedBy":"ompDesktop","extensions":["extensions/workflow.ts"]},"pi":{"extensions":["extensions/workflow.ts"]}}"#;
+        const EXT: &[u8] = b"export default () => {}\n";
+        const ASSETS: &[ManagedAsset] = &[
+            ManagedAsset { path: "package.json", content: PKG },
+            ManagedAsset { path: "extensions/workflow.ts", content: EXT },
+            ManagedAsset { path: "dist/pi-extension.js", content: EXT },
+        ];
+        let link_path = plugins.join("node_modules").join(PLUGIN_NAME);
+        let outcome = ensure_embedded_with(ASSETS, &plugins, |target| {
+            create_test_link(target, &link_path)
+        });
+        assert_eq!(outcome.status, "installed");
+        assert!(is_verified_managed_plugin_with(
+            ASSETS,
+            &plugins,
+            PLUGIN_NAME,
+            &link_path
+        ));
+        assert!(!is_verified_managed_plugin_with(
+            ASSETS,
+            &plugins,
+            "other-plugin",
+            &link_path
+        ));
+
+        // 第三方目录即使伪造完全相同的内容和 managedBy，不在受管目录内也必须拒绝。
+        let spoof = root.join("spoof");
+        fs::create_dir_all(spoof.join("extensions")).unwrap();
+        fs::create_dir_all(spoof.join("dist")).unwrap();
+        fs::write(spoof.join("package.json"), PKG).unwrap();
+        fs::write(spoof.join("extensions/workflow.ts"), EXT).unwrap();
+        fs::write(spoof.join("dist/pi-extension.js"), EXT).unwrap();
+        assert!(!is_verified_managed_plugin_with(
+            ASSETS,
+            &plugins,
+            PLUGIN_NAME,
+            &spoof
+        ));
+
+        // 托管目录中任意文件被改动 1 字节，即使 .omp-revision 未变也必须校验失败。
+        let target_ext = plugins
+            .join("managed")
+            .join(MANAGED_DIR)
+            .join("3.16.0")
+            .join("extensions/workflow.ts");
+        fs::write(&target_ext, b"export default () => { /* tampered */ }\n").unwrap();
+        assert!(!is_verified_managed_plugin_with(
+            ASSETS,
+            &plugins,
+            PLUGIN_NAME,
+            &link_path
+        ));
+
+        fs::remove_dir_all(root).unwrap();
     }
 }

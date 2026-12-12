@@ -140,6 +140,7 @@ pub fn install_panic_hook() {
         // 线索就丢了（实测 Windows 事件日志里只有 0xc0000409，没有 panic 文本）。
         // 直接用 std::fs 写：不依赖任何插件，且不持锁，abort 前一定落盘。
         write_panic_fallback(&message);
+        crate::telemetry::record_panic_nonblocking();
         PANIC_HOOK_ACTIVE.store(0, Ordering::SeqCst);
         previous(info);
     }));

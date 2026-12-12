@@ -29,14 +29,15 @@ interface QuotaState {
  * 「换个供应商就换个刷新率」没有可解释的收益，只让用户对数字的新鲜度失去预期——
  * 面板/球/托盘同屏却不同步，缺的数字是按哪个源的节奏算的说不清。统一 30 秒。 */
 const QUOTA_REFRESH_MS = 30_000
-/** 配额打满后的降频间隔（毫秒）：额度到顶后不会自己回落，等重置窗口即可 */
+/** 配额打满或查询失败后的降频间隔（毫秒）：额度到顶或配置/订阅报错不会在 30 秒内自愈，放宽到 5 分钟 */
 const DRAINED_INTERVAL_MS = 5 * 60_000
 /** 同时最多并发几个源：供应商多时不至于一次性打满连接池 */
 const MAX_CONCURRENCY = 3
 
-function intervalMs(snapshot?: QuotaSnapshot | null): number {
-  // 耗尽态降频：正常节奏统一，打满后放宽到 5 分钟（重置时刻一到，手动/下轮查询自然恢复）
-  return snapshotDrained(snapshot) ? DRAINED_INTERVAL_MS : QUOTA_REFRESH_MS
+export function quotaIntervalMs(snapshot?: QuotaSnapshot | null): number {
+  // 耗尽态或失败态降频：正常节奏统一 30 秒，打满或报错后放宽到 5 分钟
+  // （改配置 saveSources 或手动 refreshAll 仍立即刷新）
+  return snapshot?.error || snapshotDrained(snapshot) ? DRAINED_INTERVAL_MS : QUOTA_REFRESH_MS
 }
 
 /**
@@ -314,9 +315,8 @@ export const useQuotaStore = defineStore('omp-quota', {
       }
     },
 
-    /** 刷新全部启用的源（托盘「刷新配额」与启动时都走这里） */
-    async refreshAll(): Promise<void> {
-      const sources = this.enabledSources
+    /** 分批并发刷新指定源清单并更新各自的下次到期时刻 */
+    async refreshSources(sources: QuotaSource[]): Promise<void> {
       if (sources.length === 0) return
       this.loading = true
       try {
@@ -325,15 +325,20 @@ export const useQuotaStore = defineStore('omp-quota', {
           const batch = sources.slice(i, i + MAX_CONCURRENCY)
           await Promise.all(batch.map((source) => this.refreshOne(source)))
           const now = Date.now()
-          // 节奏全局统一 30 秒，仅耗尽的源放宽到 5 分钟
+          // 正常源 30 秒，耗尽或失败的源放宽到 5 分钟
           for (const source of batch) {
-            dueAt.set(source.providerId, now + intervalMs(this.snapshots[source.providerId]))
+            dueAt.set(source.providerId, now + quotaIntervalMs(this.snapshots[source.providerId]))
           }
         }
         this.broadcast()
       } finally {
         this.loading = false
       }
+    },
+
+    /** 刷新全部启用的源（托盘「刷新配额」与启动时都走这里） */
+    async refreshAll(): Promise<void> {
+      await this.refreshSources(this.enabledSources)
     },
 
     /** 把当前全部快照广播给托盘 / 悬浮球 / 面板（单一数据源） */
@@ -375,12 +380,12 @@ export const useQuotaStore = defineStore('omp-quota', {
       }, Math.max(1000, Math.min(soonest - now, 10 * 60_000)))
     },
 
-    /** 跑到期的源；没有到期的就只重排 */
+    /** 只跑已到期的源：不能转调 refreshAll，否则任意一个 30 秒正常源到期就会连带重刷 5 分钟降频的失败/耗尽源 */
     async refreshDue(): Promise<void> {
       const now = Date.now()
       const due = this.enabledSources.filter((source) => (dueAt.get(source.providerId) ?? 0) <= now)
       if (due.length > 0) {
-        await this.refreshAll()
+        await this.refreshSources(due)
       } else {
         this.broadcast()
       }

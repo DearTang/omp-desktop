@@ -2,6 +2,8 @@
  * 浏览器开发预览的 mock 层：模拟 omp RPC 会话与本地 PTY 的最小行为，
  * 让 pnpm dev 无 Tauri 运行时也能完整浏览 UI。桌面运行时不加载本模块逻辑。
  */
+import { OMP_RECOMMENDED_VERSION } from '@/config/ompInstall'
+
 type EventPayload = Record<string, unknown>
 type EventHandler = (payload: EventPayload) => void
 
@@ -804,6 +806,9 @@ const ptyActive = new Set<string>()
 const MOCK_CAPABILITIES: EventPayload = {
   subagents: [
     { name: 'scout', description: 'Fast read-only scout for exploratory codebase research (mock)', tools: ['read', 'grep', 'glob', 'web_search'], model: '@smol', source: 'bundled', disabled: false },
+    { name: 'designer', description: 'UI/UX implementation, accessibility and visual polish specialist (mock)', tools: [], model: '@designer', source: 'bundled', disabled: false },
+    { name: 'reviewer', description: 'Code review specialist for quality/security analysis (mock)', tools: ['read', 'grep', 'glob', 'bash', 'lsp'], model: '@slow', source: 'bundled', disabled: false },
+    { name: 'librarian', description: 'Source-verified research for external libraries and APIs (mock)', tools: ['read', 'grep', 'glob', 'web_search'], model: '@smol', source: 'bundled', disabled: false },
     { name: 'task', description: 'General-purpose subagent with full capabilities (mock)', tools: [], model: '@task', source: 'bundled', disabled: false },
     { name: 'demo-writer', description: '预览用自定义子智能体示例', tools: ['read', 'write'], model: '', source: 'user', disabled: false, filePath: 'C:\\Users\\you\\.omp\\agent\\agents\\demo-writer.md' },
     // 插件来源示例：验证「插件 · <插件名>」标签与来源筛选（真实数据来自 claude-code-workflows）
@@ -1074,7 +1079,7 @@ let MOCK_OMP_ENTRIES: EventPayload[] = [
   { key: 'display.showTokenUsage', tab: 'appearance', kind: 'boolean', options: [], value: '', set: false, redacted: false },
   { key: 'tui.maxInlineImages', tab: 'appearance', kind: 'number', options: [], value: '8', set: true, redacted: false },
   { key: 'statusLine.leftSegments', tab: 'appearance', kind: 'array', options: [], value: '["vim","model"]', set: true, redacted: false },
-  { key: 'edit.mode', tab: 'files', kind: 'enum', options: ['apply_patch', 'hashline', 'patch', 'replace', 'sloppy'], value: 'hashline', set: true, redacted: false },
+  { key: 'edit.mode', tab: 'files', kind: 'enum', options: ['apply_patch', 'hashline', 'patch', 'replace', 'sloppy', 'magic', 'none'], value: 'sloppy', set: true, redacted: false },
   { key: 'edit.fuzzyThreshold', tab: 'files', kind: 'number', options: [], value: '0.95', set: true, redacted: false },
   { key: 'modelRoles', tab: 'internal', kind: 'record', options: [], value: '{"default":"zhipu-coding-plan/glm-5.3-flash:high"}', set: true, redacted: false },
   { key: 'tools.approvalMode', tab: 'interaction', kind: 'enum', options: ['always-ask', 'write', 'yolo'], value: 'yolo', set: true, redacted: false },
@@ -1644,9 +1649,15 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
               record: { id: recordId, question, answer: '', status: 'running', createdAt: Date.now(), updatedAt: Date.now() },
             })
           })
+          const injectText = parsed.inject === true ? '预览：暂停当前重构，先修复失败的测试再继续。' : ''
           const parts = queueAnswer || flowAnswer
             ? [answer]
-            : ['这是预览模式下的', '示例回答：', '侧问不打断主回合。']
+            : [
+                '这是预览模式下的',
+                '示例回答：',
+                '侧问不打断主回合。',
+                ...(injectText ? [`\n\n<inject>${injectText}</inject>`] : []),
+              ]
           parts.forEach((part, index) => {
             later(160 + index * 120, () => {
               if (btwMock.get(recordId) !== record || record.status !== 'running') return
@@ -1657,6 +1668,7 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
           later(160 + parts.length * 120, () => {
             if (btwMock.get(recordId) !== record || record.status !== 'running') return
             record.status = 'complete'
+            // 与 omp 19.4.3+ rpc-btw.ts 对齐：inject 在 btw_record 帧顶层，不在 record 内
             frame(tabId, {
               type: 'btw_record',
               record: {
@@ -1666,12 +1678,11 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
                 status: 'complete',
                 createdAt: Date.now(),
                 updatedAt: Date.now(),
-                ...(parsed.inject === true
-                  ? { inject: '预览：这是从侧问回答里提取的可注入指令。' }
-                  : {}),
               },
+              ...(injectText ? { inject: injectText } : {}),
             })
           })
+
           later(60, () => response(tabId, id, true, { record: { id: recordId, question, answer: '', status: 'running' } }))
           break
         }
@@ -2140,7 +2151,7 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
       return { ...MOCK_OMP_CONFIG, exists: true } as T
     }
     case 'get_omp_info':
-      return { version: '19.4.1 (web 预览)', configDir: '', configYml: '# 浏览器预览模式：无本地配置', home: '' } as T
+      return { version: `${OMP_RECOMMENDED_VERSION} (web 预览)`, configDir: '', configYml: '# 浏览器预览模式：无本地配置', home: '' } as T
     case 'read_models_config':
       return { path: 'C:\\Users\\you\\.omp\\agent\\models.yml', providers: MOCK_CUSTOM_PROVIDERS } as T
     case 'list_omp_models':
@@ -2165,16 +2176,16 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
         command,
         output: `（浏览器预览）已模拟静默执行：${command}`,
         exitCode: 0,
-        versionBefore: '19.4.0',
-        versionAfter: '19.4.1',
+        versionBefore: '19.4.9',
+        versionAfter: OMP_RECOMMENDED_VERSION,
         error: '',
       } as T
     }
     case 'check_omp_install':
       return {
         installed: true,
-        version: '19.4.1',
-        rawVersion: 'omp 19.4.1 (web 预览)',
+        version: OMP_RECOMMENDED_VERSION,
+        rawVersion: `omp ${OMP_RECOMMENDED_VERSION} (web 预览)`,
         path: 'C:\\Users\\you\\.bun\\bin\\omp',
         channel: 'bun',
         platform: 'windows',
@@ -2319,7 +2330,35 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
       return items as T
     }
     case 'plugin_doctor':
+    case 'plugin_doctor_fix':
       return MOCK_PLUGIN_DOCTOR as T
+    case 'plugin_features':
+    case 'plugin_set_features': {
+      const name = String(args.name ?? '')
+      const npmList = Array.isArray(MOCK_PLUGINS.npm)
+        ? (MOCK_PLUGINS.npm as Array<{ name?: string; enabledFeatures?: string[]; availableFeatures?: string[] }>)
+        : []
+      const entry = npmList.find((item) => item.name === name)
+      const available = entry?.availableFeatures ?? []
+      let enabled = [...(entry?.enabledFeatures ?? [])]
+      if (cmd === 'plugin_set_features') {
+        const enableArg = Array.isArray(args.enable) ? args.enable.map(String) : null
+        const disableArg = Array.isArray(args.disable) ? args.disable.map(String) : null
+        if (enableArg !== null) {
+          enabled = [...new Set(enableArg)]
+        }
+        if (disableArg !== null) {
+          const disabled = new Set(disableArg)
+          enabled = enabled.filter((item) => !disabled.has(item))
+        }
+        if (entry) entry.enabledFeatures = [...enabled]
+      }
+      return {
+        plugin: name,
+        enabledFeatures: [...enabled],
+        availableFeatures: [...available],
+      } as T
+    }
     case 'plugin_install':
     case 'market_skill_search': {
       const source = String(args.source ?? 'modelscope')
@@ -2607,6 +2646,17 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
     case 'save_subagent':
     case 'delete_subagent':
     case 'set_subagent_enabled':
+    case 'set_session_agent_model_overrides':
+    case 'cross_session_sync_config':
+      return undefined as T
+    case 'set_subagent_model_override': {
+      const target = String(args.name ?? '')
+      const model = typeof args.model === 'string' && args.model.trim() ? args.model.trim() : undefined
+      const list = MOCK_CAPABILITIES.subagents as Array<Record<string, unknown>>
+      const hit = list.find((item) => item.name === target)
+      if (hit) hit.modelOverride = model
+      return undefined as T
+    }
     case 'save_mcp_server':
     case 'delete_mcp_server':
     case 'set_mcp_enabled':

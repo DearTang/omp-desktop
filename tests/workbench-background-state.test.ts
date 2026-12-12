@@ -344,5 +344,9 @@ describe('工作台后台轮询与关闭回收', () => {
       restoreInterrupted: true,
     })
     expect(restartOptionsForTask(task, 'sess-1')).not.toHaveProperty('restoreInterrupted')
+    // 临时占位 id 不存在于 omp 磁盘，不得作为 --resume 传入
+    const tempRestart = restartOptionsForTask(task, 'new-1797061093758-4')
+    expect(tempRestart.taskId).toBe('new-1797061093758-4')
+    expect(tempRestart.resumeId).toBeUndefined()
   })
 })

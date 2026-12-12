@@ -9,20 +9,26 @@
  * 设计依据 `docs/agent-evolution.md` §5。
  */
 import { i18n } from '@/languages'
+import { listContextFiles } from '@/api/omp/commands'
 import { OmpSession } from './rpc-client'
 import type { ChatMessage } from './transcript'
-import type { EvolutionCandidate, EvolutionSuggestion } from '@/api/omp/types'
+import type { EvolutionCandidate, EvolutionSuggestion, OmpContextFile } from '@/api/omp/types'
 
 const POLL_INTERVAL_MS = 200
 const DISTILL_TIMEOUT_MS = 120_000
 /** 一次最多送多少条候选：证据越多输出越长，超过这个量模型会开始稀释 */
 const MAX_CANDIDATES = 12
+/** 语义去重时带给模型的已有规则上限：控成本，防止超大文件撑爆提示词 */
+const MAX_EXISTING_RULES = 60
+const MAX_EXISTING_CHARS = 4000
 
 // 候选与建议的类型统一从 `@/api/omp/types` 取（与 Rust 侧字段一一对应），
 // 此处只声明本模块的入参契约。
 export interface DistillOptions {
   cwd?: string
   model?: string
+  /** 已有规则行（仅用于语义去重）；省略时自动读取用户/项目 AGENTS(.evolved).md */
+  existingRules?: string[]
 }
 
 function sleep(ms: number): Promise<void> {
@@ -75,26 +81,96 @@ export function extractJsonArray(text: string): unknown | null {
   return null
 }
 
-function buildInstruction(candidates: EvolutionCandidate[]): string {
+/** 从上下文文件正文里提取精简的规则条目（去重、限条数与总字符，用于蒸馏语义去重） */
+export function extractRuleLines(contents: string[]): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  let totalChars = 0
+  for (const content of contents) {
+    for (const raw of content.split(/\r?\n/)) {
+      const trimmed = raw.trim()
+      if (!trimmed.startsWith('- ') && !trimmed.startsWith('* ')) continue
+      const rule = trimmed.slice(2).trim()
+      if (!rule) continue
+      const key = rule.toLowerCase()
+      if (seen.has(key)) continue
+      if (out.length >= MAX_EXISTING_RULES || totalChars + rule.length > MAX_EXISTING_CHARS) {
+        return out
+      }
+      seen.add(key)
+      out.push(`- ${rule}`)
+      totalChars += rule.length
+    }
+  }
+  return out
+}
+
+function contextRulePriority(entry: { kind: string; scope: string }): number {
+  if (entry.kind === 'evolved' && entry.scope === 'user') return 0
+  if (entry.kind === 'evolved' && entry.scope === 'project') return 1
+  if (entry.kind === 'agents' && entry.scope === 'user') return 2
+  return 3
+}
+
+/**
+ * 按优先级从上下文文件列表提取已有规则：
+ * `evolved`（用户级 → 项目级）永远排在手写 `agents` 之前，避免项目说明的长文档列表吃满截断配额把自进化规则挤掉。
+ */
+export function extractRulesFromContextFiles(
+  entries: ReadonlyArray<Pick<OmpContextFile, 'kind' | 'scope' | 'exists' | 'readable' | 'content'>>,
+): string[] {
+  const ordered = entries
+    .filter(
+      (entry) =>
+        entry.exists && entry.readable && (entry.kind === 'evolved' || entry.kind === 'agents'),
+    )
+    .slice()
+    .sort((a, b) => contextRulePriority(a) - contextRulePriority(b))
+  return extractRuleLines(ordered.map((entry) => entry.content))
+}
+
+async function loadExistingRules(cwd?: string): Promise<string[]> {
+  try {
+    const entries = await listContextFiles(cwd)
+    return extractRulesFromContextFiles(entries)
+  } catch {
+    // 读取失败绝不阻断蒸馏：降级为仅靠后端精确去重
+    return []
+  }
+}
+
+export function buildInstruction(
+  candidates: EvolutionCandidate[],
+  existingRules: string[] = [],
+): string {
   const payload = candidates.map((item) => ({
     fp: item.fp,
+    category: item.issueCategory || 'session_habit',
     occurrences: item.occurrences,
     sessions: item.sessions,
     days: item.days,
-    samples: item.samples.slice(0, 2).map((sample) => ({ cmd: sample.cmd, err: sample.err })),
+    repoCount: item.cwds?.length ?? 0,
+    samples: item.samples.slice(0, 2).map((sample) => ({
+      cmd: sample.cmd,
+      err: sample.err,
+      ...(sample.recoveryCmd ? { recoveryCmd: sample.recoveryCmd } : {}),
+    })),
   }))
-  const { instructions, scopeRule, anchorRule } = distillationPrompt()
-  return [
-    instructions,
-    scopeRule,
-    anchorRule,
-    '---',
-    '候选证据（JSON）：',
-    JSON.stringify(payload, null, 1),
-  ].join('\n\n')
+  const { instructions, scopeRule, anchorRule, dedupeHeader } = distillationPrompt()
+  const parts = [instructions, scopeRule, anchorRule]
+  if (existingRules.length > 0) {
+    parts.push('---', dedupeHeader, existingRules.join('\n'))
+  }
+  parts.push('---', '候选证据（JSON）：', JSON.stringify(payload, null, 1))
+  return parts.join('\n\n')
 }
 
-type DistillPromptText = { instructions: string; scopeRule: string; anchorRule: string }
+type DistillPromptText = {
+  instructions: string
+  scopeRule: string
+  anchorRule: string
+  dedupeHeader: string
+}
 
 /** 输出契约随界面语言：规则正文用目标语言写更符合用户阅读的 AGENTS.md */
 function distillationPrompt(): DistillPromptText {
@@ -103,23 +179,27 @@ function distillationPrompt(): DistillPromptText {
   return zh
     ? {
         instructions:
-          '你在把「反复出现的工具失败」整理成给编码 agent 的常驻规则。\n只输出 JSON 数组，不要任何解释文字或代码围栏。',
+          '你在把「反复出现的工具失败」整理成给编码 agent 的常驻规则。\n只输出 JSON 数组，不要任何解释文字或代码围栏；若所有候选都已被已有规则覆盖或不值得固化，输出空数组 []。',
         scopeRule:
           '每条形如 {"fp":"<候选里存在的指纹>","scope":"user|project","anchor":"## 小节标题","text":"一行规则","rationale":"依据"}\n' +
-          '规则：text 不超过 200 字符、不超过 2 行；必须含具体命令或明确禁令，不得使用「注意/尽量/建议/考虑/最好」这类空话；只能新增一行，禁止整体重写文件；每条必须引用输入里存在的 fp。',
+          '规则：text 不超过 200 字符、不超过 2 行；必须含具体命令或明确禁令，不得使用「注意/尽量/建议/考虑/最好」这类空话；样本含 recoveryCmd 时优先采纳其中已验证成功的替代写法；只能新增一行，禁止整体重写或改写已有规则；每条必须引用输入里存在的 fp。',
         anchorRule:
-          'scope：跨项目恒真的环境事实用 user；与具体仓库相关的用 project。\n' +
+          'scope：跨项目恒真的环境事实（或 repoCount > 1）用 user；仅与单一仓库相关的用 project。\n' +
           'anchor：填已存在的二级标题（如 "## Shell 与命令执行"）；文件里没有合适小节就填空串。',
+        dedupeHeader:
+          '已有规则（仅用于语义去重）：如果某条候选对应的问题已被下列任意规则覆盖，直接跳过不要再生成同义或换壳规则；禁止改写或删除已有规则。',
       }
     : {
         instructions:
-          'Turn repeated tool failures into standing rules for a coding agent.\nOutput a JSON array only — no prose, no code fences.',
+          'Turn repeated tool failures into standing rules for a coding agent.\nOutput a JSON array only — no prose, no code fences; output [] if every candidate is already covered or not worth saving.',
         scopeRule:
           'Each item: {"fp":"<from the candidates>","scope":"user|project","anchor":"## Heading","text":"one-line rule","rationale":"why"}\n' +
-          'Rules: text ≤200 chars and ≤2 lines; must name a concrete command or an explicit prohibition; never use vague hedges; add one line only; every fp must exist in the input.',
+          'Rules: text ≤200 chars and ≤2 lines; must name a concrete command or an explicit prohibition; never use vague hedges; when recoveryCmd is present, prefer that verified recovery command as the replacement; add one line only and never rewrite existing rules; every fp must exist in the input.',
         anchorRule:
-          'scope: "user" for facts true across projects, "project" for repo-specific ones.\n' +
+          'scope: "user" for facts true across projects (or when repoCount > 1), "project" for single-repo rules.\n' +
           'anchor: an existing "## " heading, or an empty string when none fits.',
+        dedupeHeader:
+          'Existing rules (semantic deduplication only): skip any candidate already covered by the rules below instead of paraphrasing it; never modify or delete existing rules.',
       }
 }
 
@@ -174,6 +254,7 @@ export async function distillCandidates(
   const input = candidates.slice(0, MAX_CANDIDATES)
   if (!input.length) return []
 
+  const existingRules = options.existingRules ?? (await loadExistingRules(options.cwd))
   const session = new OmpSession(`evo-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
   const deadline = Date.now() + DISTILL_TIMEOUT_MS
   try {
@@ -183,7 +264,7 @@ export async function distillCandidates(
       thinking: 'minimal',
       cliFlags: ['--no-session', '--no-title'],
     })
-    await session.prompt(buildInstruction(input))
+    await session.prompt(buildInstruction(input, existingRules))
 
     let sawStreaming = false
     let completed = false

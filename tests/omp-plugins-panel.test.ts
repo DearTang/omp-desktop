@@ -5,6 +5,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import ElementPlus from 'element-plus'
 import { setupMyUII18n } from 'myui'
 import PluginsPanel from '@/views/settings/components/PluginsPanel.vue'
+import { invokeMock } from '@/api/omp/mock'
 import { i18n } from '@/languages'
 import type { PluginCommandResult, PluginSecurityStatus, SkillSecurityState, SkillScanOutcome } from '@/api/omp/types'
 import type { SkillCatalogUserPatch } from '@/config/skillCatalog'
@@ -25,6 +26,7 @@ const commandMocks = vi.hoisted(() => ({
   scanPluginSkills: vi.fn(),
   setPluginEnabled: vi.fn(),
   upgradePlugins: vi.fn(),
+  pluginFeatures: vi.fn(),
   confirmDialog: vi.fn(),
   toast: vi.fn(),
   notify: vi.fn(),
@@ -179,6 +181,7 @@ beforeEach(() => {
   commandMocks.setPluginEnabled.mockResolvedValue({ ok: true })
   commandMocks.installPlugin.mockResolvedValue({ ok: true, command: '', output: '', exitCode: 0, error: '' })
   commandMocks.upgradePlugins.mockResolvedValue({ ok: true, command: '', output: '', exitCode: 0, error: '' })
+  commandMocks.pluginFeatures.mockResolvedValue({ plugin: '', enabledFeatures: [], availableFeatures: [] })
 })
 
 it('插件命令失败时展示真实原因，而不是「命令退出码 N」这类壳信息', async () => {
@@ -1035,5 +1038,61 @@ describe('插件升级入口按需显示', () => {
     for (let i = 0; i < 10; i++) await flushPromises()
 
     expect(updateMocks.upgradeAll).toHaveBeenCalledTimes(1)
+  })
+
+  it('应用内置与本地链接插件在详情弹窗中显示正确来源，不误标为 npm', async () => {
+    commandMocks.listPlugins.mockResolvedValue({
+      npm: [
+        { ...npmEntry('@quintinshaw/pi-dynamic-workflows', '3.16.0'), managedBy: 'ompDesktop', isLinked: true },
+        { ...npmEntry('local-dev-plugin', '0.1.0'), isLinked: true },
+      ],
+      marketplace: [],
+      error: '',
+    })
+
+    const wrapper = await mountPanel()
+    for (let i = 0; i < 6; i++) await flushPromises()
+
+    const detailButtons = wrapper
+      .findAllComponents({ name: 'MyButton' })
+      .filter((button) => button.text().trim() === '详情')
+    expect(detailButtons).toHaveLength(2)
+
+    detailButtons[0]!.vm.$emit('click')
+    await flushPromises()
+    const builtinDialog = openDialog('@quintinshaw/pi-dynamic-workflows')
+    expect(builtinDialog.textContent).toContain('应用内置')
+
+    detailButtons[1]!.vm.$emit('click')
+    await flushPromises()
+    const linkedDialog = openDialog('local-dev-plugin')
+    expect(linkedDialog.textContent).toContain('本地链接')
+  })
+
+  it('预览 mock 的 plugin_set_features 支持禁用全部能力并持久化回读', async () => {
+    const initial = await invokeMock<{ enabledFeatures: string[]; availableFeatures: string[] }>(
+      'plugin_features',
+      { name: 'demo-toolkit' },
+    )
+    expect(initial.enabledFeatures).toEqual(['web'])
+    try {
+      const disabled = await invokeMock<{ enabledFeatures: string[] }>('plugin_set_features', {
+        name: 'demo-toolkit',
+        enable: null,
+        disable: ['web'],
+      })
+      expect(disabled.enabledFeatures).toEqual([])
+
+      const after = await invokeMock<{ enabledFeatures: string[] }>('plugin_features', {
+        name: 'demo-toolkit',
+      })
+      expect(after.enabledFeatures).toEqual([])
+    } finally {
+      await invokeMock('plugin_set_features', {
+        name: 'demo-toolkit',
+        enable: initial.enabledFeatures,
+        disable: null,
+      })
+    }
   })
 })

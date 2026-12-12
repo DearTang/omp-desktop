@@ -257,6 +257,21 @@ fn daemon_client_module(entry: &str) -> Option<std::path::PathBuf> {
     module.is_file().then_some(module)
 }
 
+/// 解析 daemon 探针输出：空 stdout（进程在 omp 更新期间或异常退出时未输出 JSON）不再
+/// 吐出晦涩的 JSON EOF，而是附带 stderr 摘要归入探针未返回有效数据。
+fn parse_daemon_probe_output(stdout: &[u8], stderr: &[u8]) -> Result<DaemonProbeSnapshot, String> {
+    let trimmed = stdout.trim_ascii();
+    if trimmed.is_empty() {
+        let err = crate::omp_bin::decode_child_output(stderr);
+        let first = err.lines().map(str::trim).find(|line| !line.is_empty());
+        return match first {
+            Some(detail) => Err(format!("omp daemon 探针未返回有效数据：{detail}")),
+            None => Err("omp daemon 探针未返回有效数据".into()),
+        };
+    }
+    serde_json::from_slice(trimmed).map_err(|error| format!("解析 omp daemon 探针失败：{error}"))
+}
+
 fn read_daemon_probe(
     program: &str,
     script: &std::path::Path,
@@ -274,20 +289,24 @@ fn read_daemon_probe(
         .stdout
         .take()
         .ok_or("无法读取 omp daemon 探针 stdout")?;
-    let stderr = child.stderr.take();
-    if let Some(mut stderr) = stderr {
+    let stderr_rx = child.stderr.take().map(|stderr| {
+        let (stx, srx) = std::sync::mpsc::channel();
         thread::spawn(move || {
-            let mut sink = std::io::sink();
-            let _ = std::io::copy(&mut stderr, &mut sink);
+            let mut limited = std::io::Read::take(stderr, 4096);
+            let mut bytes = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut limited, &mut bytes);
+            let _ = stx.send(bytes);
         });
-    }
+        srx
+    });
     let (tx, rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
         let mut bytes = Vec::new();
         let result = std::io::Read::read_to_end(&mut stdout, &mut bytes);
         let _ = tx.send(result.map(|_| bytes));
     });
-    let read = rx.recv_timeout(Duration::from_secs(3));
+    // Windows 下 bun 冷启动探针偶尔在 3s 边界超时，放宽到 6s 避免启动期频繁误报
+    let read = rx.recv_timeout(Duration::from_secs(6));
     let _ = job.terminate();
     let _ = child.kill();
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -302,8 +321,12 @@ fn read_daemon_probe(
         thread::sleep(Duration::from_millis(25));
     }
     match read {
-        Ok(Ok(bytes)) => serde_json::from_slice(&bytes)
-            .map_err(|error| format!("解析 omp daemon 探针失败：{error}")),
+        Ok(Ok(bytes)) => {
+            let stderr_bytes = stderr_rx
+                .and_then(|srx| srx.recv_timeout(Duration::from_millis(200)).ok())
+                .unwrap_or_default();
+            parse_daemon_probe_output(&bytes, &stderr_bytes)
+        }
         Ok(Err(error)) => Err(format!("读取 omp daemon 探针失败：{error}")),
         Err(_) => Err("读取 omp daemon 探针超时".into()),
     }
@@ -1205,5 +1228,22 @@ mod tests {
             ),
             ProcCategory::Engine
         );
+    }
+
+    #[test]
+    fn daemon_probe_empty_stdout_reports_readable_reason_instead_of_json_eof() {
+        use super::parse_daemon_probe_output;
+        let err = parse_daemon_probe_output(b"  \n", b"boom line\nsecond line")
+            .err()
+            .expect("空 stdout 应返回可读错误");
+        assert_eq!(err, "omp daemon 探针未返回有效数据：boom line");
+        let empty_err = parse_daemon_probe_output(b"", b"")
+            .err()
+            .expect("空 stdout 与空 stderr 应返回可读错误");
+        assert_eq!(empty_err, "omp daemon 探针未返回有效数据");
+        let parsed = parse_daemon_probe_output(br#"{"available":false,"units":[]}"#, b"")
+            .ok()
+            .expect("合法 JSON 应正常解析");
+        assert!(!parsed.available);
     }
 }

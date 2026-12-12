@@ -342,26 +342,27 @@ describe('消息组件点击委托', () => {
     expect(openExternalUrlMock).toHaveBeenCalledWith('https://example.com/docs')
   })
 
-  // 长正文折叠：工具输出有落盘兜底，正文没有。把几百行 grep/read 结果原样
-  // 粘进回复时（实测单条 21k 字符），markdown 当普通段落铺开，整条回答被顶出视野。
-  it('超长正文默认折叠：只留一行摘要，正文整棵不建', async () => {
-    const wrapper = mountMessage('x'.repeat(4000))
+  // 长正文折叠：阈值提高至 8000 字符 / 120 行纯散文（剔除代码块与 SVG），
+  // 折叠态保留前部预览与底部渐隐遮罩，让首句结论始终可见。
+  it('超长无结构裸正文默认折叠为首部预览，含展开按钮', async () => {
+    const wrapper = mountMessage('x'.repeat(9000))
     await flushPromises()
 
     const toggle = wrapper.find('.long-text-toggle')
     expect(toggle.exists()).toBe(true)
     expect(toggle.attributes('aria-expanded')).toBe('false')
-    // 折叠态下正文段落一个都不渲染
-    expect(wrapper.find('.message-prose').exists()).toBe(false)
+    expect(wrapper.find('.is-collapsed-preview').exists()).toBe(true)
+    expect(wrapper.find('.long-text-fade').exists()).toBe(true)
   })
 
-  it('展开后正文铺开，末尾有收起入口', async () => {
-    const wrapper = mountMessage('x'.repeat(4000))
+  it('展开后退出预览态并铺开正文，末尾有收起入口', async () => {
+    const wrapper = mountMessage('x'.repeat(9000))
     await flushPromises()
 
     await wrapper.find('.long-text-toggle').trigger('click')
     await flushPromises()
 
+    expect(wrapper.find('.is-collapsed-preview').exists()).toBe(false)
     expect(wrapper.find('.message-prose').exists()).toBe(true)
     const collapse = wrapper.findAll('.long-text-toggle').at(-1)!
     expect(collapse.classes()).toContain('is-collapse')
@@ -369,49 +370,47 @@ describe('消息组件点击委托', () => {
   })
 
   it('用户手动展开后不再被阈值重新折起', async () => {
-    const wrapper = mountMessage('x'.repeat(4000))
+    const wrapper = mountMessage('x'.repeat(9000))
     await flushPromises()
     await wrapper.find('.long-text-toggle').trigger('click')
     await flushPromises()
 
     // 流式继续追加：仍保持展开
-    await wrapper.setProps({ text: 'x'.repeat(5000) })
+    await wrapper.setProps({ text: 'x'.repeat(11000) })
     await flushPromises()
 
+    expect(wrapper.find('.is-collapsed-preview').exists()).toBe(false)
     expect(wrapper.find('.message-prose').exists()).toBe(true)
   })
 
-  // 用户 2026-10-17 反馈：实施计划与审查报告被当成长文本折叠了。两者都是
-  // 读者要逐条读完的交付物，藏进「展开」后面看起来像卡住没输出。
-  // 断言看**是否处于折叠态**（正文树建没建），不看折叠条在不在——展开态本来
-  // 就挂一条收起入口，那是长内容的既有交互，与本豁免无关。
+  // 实施计划与审查报告等结构化长文不进入折叠预览态
   it('结构化清单（实施计划 / 审查报告）超长也不折叠', async () => {
     const plan = `## 实施计划\n\n${Array.from({ length: 300 }, (_, i) => `- 步骤 ${i}：${'说明'.repeat(6)}`).join('\n')}`
     const planWrapper = mountMessage(plan)
     await flushPromises()
-    expect(planWrapper.find('.message-prose').exists(), '计划正文应直接可见').toBe(true)
+    expect(planWrapper.find('.is-collapsed-preview').exists(), '计划正文应直接展开可见').toBe(false)
 
     const report = `## 代码审查结果\n\n${Array.from({ length: 300 }, (_, i) => `- P1 问题 ${i}：${'描述'.repeat(6)}`).join('\n')}`
     const reportWrapper = mountMessage(report)
     await flushPromises()
-    expect(reportWrapper.find('.message-prose').exists(), '审查报告正文应直接可见').toBe(true)
+    expect(reportWrapper.find('.is-collapsed-preview').exists(), '审查报告正文应直接展开可见').toBe(false)
 
     const table = `## 审查结论\n\n| 文件 | 严重度 |\n| --- | --- |\n${Array.from({ length: 200 }, (_, i) => `| f${i}.ts | P1 |`).join('\n')}`
     const tableWrapper = mountMessage(table)
     await flushPromises()
-    expect(tableWrapper.find('.message-prose').exists(), '表格型报告也应豁免').toBe(true)
+    expect(tableWrapper.find('.is-collapsed-preview').exists(), '表格型报告也应豁免').toBe(false)
 
-    // 判据是结构不是关键词：没有二级标题的同长度长文仍照折（保护没被削弱）
+    // 判据是结构不是关键词：没有标题的同长度裸长文仍折叠为首部预览
     const plain = mountMessage(Array.from({ length: 400 }, (_, i) => `第 ${i} 行工具输出`).join('\n'))
     await flushPromises()
     expect(plain.find('.long-text-toggle').exists(), '裸长文仍应折叠').toBe(true)
-    expect(plain.find('.message-prose').exists(), '折叠态正文不建树').toBe(false)
+    expect(plain.find('.is-collapsed-preview').exists(), '裸长文进入首部预览态').toBe(true)
 
-    // 代码块内的列表/标题不算：围栏之外没有清单结构就不该豁免
-    const withCode = `## 说明\n\n\`\`\`\n- 这不是计划清单\n\`\`\`\n\n${'x'.repeat(4000)}`
+    // 代码块内的列表/标题不算：围栏之外没有清单结构且纯散文超长时不豁免
+    const withCode = `## 说明\n\n\`\`\`\n- 这不是计划清单\n\`\`\`\n\n${'x'.repeat(9000)}`
     const codeWrapper = mountMessage(withCode)
     await flushPromises()
-    expect(codeWrapper.find('.long-text-toggle').exists(), '代码块内的列表不该豁免').toBe(true)
+    expect(codeWrapper.find('.is-collapsed-preview').exists(), '代码块内的列表不该豁免').toBe(true)
   })
 
   it('短正文照常直出，不带折叠条', async () => {

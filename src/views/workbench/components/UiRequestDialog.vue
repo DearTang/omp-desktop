@@ -17,7 +17,7 @@ import {
   ASK_TIMEOUT_MINUTES_MIN,
   useOmpSettingsStore,
 } from '@/stores/modules/omp-settings'
-import { formChoiceValue } from '@/config/ompPrompts'
+import { formChoiceValue, paginateFormSections, type FormPageUnit } from '@/config/ompPrompts'
 import type { OmpAskAnswer, OmpFormField, OmpFormSection, OmpUiRequest } from '@/api/omp/types'
 import type { TranscriptHost } from '@/services/omp/session-contract'
 
@@ -221,9 +221,17 @@ const approval = computed(() => {
   }
 })
 
-/** 头部标题：审批 →「操作需要授权：工具名」，其余沿用引擎标题 */
+/** 权限审批态：优先认 omp 19.5.1+ 的显式 `approval: true`，老版本回落 `Allow tool:` 正文解析 */
+const isApproval = computed(() => request.value?.approval === true || Boolean(approval.value.tool))
+
+/** 头部标题：审批 →「操作需要授权：工具名」（或通用权限标题），其余沿用引擎标题 */
 const dialogTitle = computed(() => {
   if (approval.value.tool) return t('omp.approvalTitle', { tool: approval.value.tool })
+  if (request.value?.approval) {
+    return request.value.title && request.value.title !== 'OMP'
+      ? request.value.title
+      : t('omp.approvalTitleGeneric')
+  }
   // 提问卡片的标题统一为「待用户确认问题」：引擎标题恒为 OMP，用户要的是
   // 「这个框在等我回答」，不是宿主进程名
   if (request.value?.kind === 'ask' || request.value?.kind === 'form') return t('omp.askDialogTitle')
@@ -274,12 +282,13 @@ const optionViews = computed(() =>
       // 危险选项约定：label 以 ⚠ 开头的项（如护栏的「本会话允许所有项目外文件」）
       // 常驻标红——用户点它之前就该看到风险，不依赖键盘高亮碰巧停在哪一项。
       const warning = cleanOptionLabel(option.label).startsWith('⚠')
-      const session = APPROVAL_SESSION_OPTION.test(option.label)
+      const sessionMatch = APPROVAL_SESSION_OPTION.exec(option.label)
       const allow = /^\s*(allow|approve)\b/i.test(option.label)
       let desc = option.description ?? ''
-      if (!desc && approval.value.tool) {
+      if (!desc && isApproval.value) {
+        const toolName = approval.value.tool || sessionMatch?.[1] || ''
         if (deny) desc = t('omp.approvalHintDeny')
-        else if (session) desc = t('omp.approvalHintSession', { tool: approval.value.tool })
+        else if (sessionMatch && toolName) desc = t('omp.approvalHintSession', { tool: toolName })
         else if (allow) desc = t('omp.approvalHintOnce')
       }
       // rawLabel 保留原文：勾选匹配（checkedIndices→label）必须用 omp 的
@@ -1135,18 +1144,35 @@ function onFormKeydown(event: KeyboardEvent): void {
     // 多选卡片：Enter 保留原生切换勾选（多选要能连续勾多项），
     // 交卷走页脚按钮或焦点在空白处按 Enter
     if (card?.getAttribute('role') === 'checkbox') return
-    // 单选卡片：Enter = 选中焦点项并交卷。原生 Enter 只点选不提交，
-    // 用户按回车以为已经确认（2026-11-28 用户报）
+    // 单选卡片：若同页下方还有独立题目分区，先移焦到本页下一题；处于本页末题时再推进下一页或提交
     if (card) {
       event.preventDefault()
+      cancelFocusFormChecked()
       card.click()
-      confirmForm()
+      const currentSection = card.closest<HTMLElement>('.form-section')
+      const nextSection = currentSection?.nextElementSibling
+      if (nextSection instanceof HTMLElement && nextSection.classList.contains('form-section')) {
+        const focusTarget =
+          nextSection.querySelector<HTMLElement>('.ui-request-card[aria-checked="true"]') ??
+          nextSection.querySelector<HTMLElement>('.ui-request-card, input, textarea')
+        if (focusTarget) {
+          focusTarget.focus()
+          return
+        }
+      }
+      formAdvance()
       return
     }
-    // 页脚按钮（取消 / 确认）保留原生激活
+    // 页脚按钮（取消 / 上一页 / 下一页 / 确认）保留原生激活
     if (target.closest('button')) return
     event.preventDefault()
-    confirmForm()
+    formAdvance()
+    return
+  }
+  if (event.altKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+    if (formPages.value.length <= 1 || target.closest('input, textarea, select')) return
+    event.preventDefault()
+    formGoPage(event.key === 'ArrowRight' ? 1 : -1)
     return
   }
   if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
@@ -1207,8 +1233,39 @@ interface FormDraft {
 }
 
 const formDrafts = ref<Record<string, FormDraft>>({})
+const formPage = ref(0)
+
+const formPages = computed<FormPageUnit[][]>(() => paginateFormSections(request.value?.form?.sections ?? []))
+const formTotalUnits = computed(() => formPages.value.reduce((sum, page) => sum + page.length, 0))
+const formCurrentPageUnits = computed<FormPageUnit[]>(() => formPages.value[formPage.value] ?? [])
+const formHasNext = computed(() => formPage.value < formPages.value.length - 1)
+
+function formGoPage(delta: number): void {
+  const next = formPage.value + delta
+  if (next < 0 || next >= formPages.value.length) return
+  formJumpPage(next)
+}
+
+function formJumpPage(pageIndex: number): void {
+  if (pageIndex < 0 || pageIndex >= formPages.value.length) return
+  formPage.value = pageIndex
+  void nextTick(() => {
+    const scroller = formCard.value?.closest<HTMLElement>('.ui-request-content')
+    if (scroller) scroller.scrollTop = 0
+    focusFormChecked()
+  })
+}
+
+function formAdvance(): void {
+  if (formHasNext.value) {
+    formGoPage(1)
+    return
+  }
+  confirmForm()
+}
 
 function resetFormDrafts(): void {
+  formPage.value = 0
   const drafts: Record<string, FormDraft> = {}
   for (const section of request.value?.form?.sections ?? []) {
     for (const field of section.fields) {
@@ -1328,9 +1385,25 @@ function clearFormMedia(): void {
  * 光标停在第一项而不是推荐/已勾的那项，上下键看起来「从第一个开始」
  * （2026-11-28 用户报）。rAF 晚于 reka 的聚焦，避免被它覆盖。
  */
+let focusFormRaf: number | null = null
+let focusFormGen = 0
+
+function cancelFocusFormChecked(): void {
+  focusFormGen += 1
+  if (focusFormRaf !== null) {
+    window.cancelAnimationFrame(focusFormRaf)
+    focusFormRaf = null
+  }
+}
+
 function focusFormChecked(): void {
+  cancelFocusFormChecked()
+  const gen = focusFormGen
   void nextTick(() => {
-    window.requestAnimationFrame(() => {
+    if (gen !== focusFormGen) return
+    focusFormRaf = window.requestAnimationFrame(() => {
+      focusFormRaf = null
+      if (gen !== focusFormGen) return
       const node = formCard.value?.querySelector<HTMLElement>('.ui-request-card[aria-checked="true"]')
       node?.focus()
     })
@@ -1606,19 +1679,27 @@ function fieldHasOwnLabel(field: OmpFormField): boolean {
  * omp 19.2 起表单校验只标记缺失项、照样收下应答；禁用提交会让用户无法
  * 用一句空答案回话（19.2 的明确行为）。
  */
-const formIncomplete = computed(() => {
-  for (const section of request.value?.form?.sections ?? []) {
-    for (const field of section.fields) {
-      if (!field.required) continue
-      const draft = formDraft(field.name)
-      if (field.kind === 'choice' && draft.choice.length === 0 && !(field.other && draft.custom.trim())) {
-        return true
-      }
-      if (field.kind === 'text' && !draft.text.trim()) return true
-    }
+function isFieldMissingRequired(field: OmpFormField): boolean {
+  if (!field.required) return false
+  const draft = formDraft(field.name)
+  if (field.kind === 'choice') {
+    return draft.choice.length === 0 && !(field.other && draft.custom.trim())
   }
-  return false
+  return !draft.text.trim()
+}
+
+/** 含有未填必填项的页码（0 基索引），用于分页指示器高亮与一键跳转 */
+const formIncompletePages = computed<number[]>(() => {
+  const missing: number[] = []
+  formPages.value.forEach((units, pageIndex) => {
+    if (units.some((unit) => unit.fields.some(isFieldMissingRequired))) {
+      missing.push(pageIndex)
+    }
+  })
+  return missing
 })
+
+const formIncomplete = computed(() => formIncompletePages.value.length > 0)
 
 /**
  * 组装 data：number/range 发数字（omp lpl 的 II 强转），choice 单选发字符串、
@@ -1938,13 +2019,63 @@ function confirmForm(): void {
         </div>
       </div>
 
-      <!-- form：omp 19.1.0+ 的 ask 工具（单个 HTML 表单）。分区标题 + 逐字段
-           渲染，choice 复用选项卡片（radio/checkbox 语义），text 走输入框。 -->
+      <!-- form：omp 19.1.0+ 的 ask 工具（单个 HTML 表单）。题多时按自适应页分组呈现，
+           草稿跨页保留，提交时仍一次性汇总整份 data。 -->
       <div v-else-if="request.kind === 'form'" ref="formCard" class="ui-request-form">
         <template v-if="request.form?.sections?.length">
+          <div v-if="formPages.length > 1" class="form-pager-bar">
+            <div class="form-pager-summary">
+              <span>{{ t('omp.formPageProgress', { current: formPage + 1, total: formPages.length, count: formTotalUnits }) }}</span>
+              <button
+                v-if="formIncompletePages.length && !formIncompletePages.includes(formPage)"
+                type="button"
+                class="form-pager-jump-missing"
+                @click="formJumpPage(formIncompletePages[0])"
+              >
+                {{ t('omp.formMissingPageHint', { page: formIncompletePages[0] + 1 }) }}
+              </button>
+            </div>
+            <div class="ask-pager">
+              <MyButton
+                variant="ghost"
+                size="small"
+                :disabled="formPage === 0"
+                :aria-label="t('omp.formPrevPage')"
+                @click="formGoPage(-1)"
+              >
+                <MyIcon name="ArrowLeft" />
+              </MyButton>
+              <div v-if="formPages.length <= 8" class="form-pager-dots">
+                <button
+                  v-for="(_, idx) in formPages"
+                  :key="idx"
+                  type="button"
+                  class="form-pager-dot"
+                  :class="{
+                    'is-active': idx === formPage,
+                    'is-missing': formIncompletePages.includes(idx),
+                  }"
+                  :aria-current="idx === formPage ? 'page' : undefined"
+                  @click="formJumpPage(idx)"
+                >
+                  {{ idx + 1 }}
+                </button>
+              </div>
+              <span v-else class="ask-pager-count">{{ formPage + 1 }} / {{ formPages.length }}</span>
+              <MyButton
+                variant="ghost"
+                size="small"
+                :disabled="!formHasNext"
+                :aria-label="t('omp.formNextPage')"
+                @click="formGoPage(1)"
+              >
+                <MyIcon name="ArrowRight" />
+              </MyButton>
+            </div>
+          </div>
           <div
-            v-for="(section, sectionIndex) in request.form.sections"
-            :key="section.title || section.fields[0]?.name || `media-${sectionIndex}`"
+            v-for="(section, unitIndex) in formCurrentPageUnits"
+            :key="`${formPage}-${section.sectionIndex}-${section.fields[0]?.name || unitIndex}`"
             class="form-section"
           >
             <p v-if="section.title" class="form-section-title">{{ section.title }}</p>
@@ -2055,16 +2186,16 @@ function confirmForm(): void {
             <!-- 插图：http/data 直接显示；本地图经 read_image_file 读成 data URL；
                  内联 SVG 转成图片文档；加载不了的显示文件名占位 -->
             <div v-if="section.media.length" class="form-media">
-              <template v-for="(item, mediaIndex) in section.media" :key="`${sectionIndex}-${mediaIndex}`">
+              <template v-for="(item, mediaIndex) in section.media" :key="`${section.sectionIndex}-${mediaIndex}`">
                 <button
-                  v-if="formMediaUrls[mediaKey(sectionIndex, mediaIndex)]"
+                  v-if="formMediaUrls[mediaKey(section.sectionIndex, mediaIndex)]"
                   type="button"
                   class="form-media-thumb"
                   :title="t('omp.messageImageZoom')"
-                  @click="openMediaPreview(sectionIndex, mediaIndex, $event.currentTarget)"
+                  @click="openMediaPreview(section.sectionIndex, mediaIndex, $event.currentTarget)"
                 >
                   <img
-                    :src="formMediaUrls[mediaKey(sectionIndex, mediaIndex)]"
+                    :src="formMediaUrls[mediaKey(section.sectionIndex, mediaIndex)]"
                     :alt="item.kind === 'img' ? (item.alt || t('omp.messageImageAlt')) : 'SVG'"
                     loading="lazy"
                     referrerpolicy="no-referrer"
@@ -2147,13 +2278,16 @@ function confirmForm(): void {
         <div class="ui-request-footer">
           <div class="ui-request-keys">
             <span><kbd>Esc</kbd> {{ t('omp.approvalKeysCancel') }}</span>
+            <span v-if="formPages.length > 1">{{ t('omp.formPageShortcutHint') }}</span>
           </div>
           <div class="ui-request-actions">
             <MyButton variant="secondary" @click="cancel">{{ t('common.cancel') }}</MyButton>
-            <!-- omp 19.2 起必填/pattern 只标记不拦截：按钮始终可点，
-                 未填项由上方提示说明，用户可以用空答案直接回话 -->
-            <MyButton variant="primary" @click="confirmForm">
-              {{ t('common.confirm') }}
+            <MyButton v-if="formPages.length > 1 && formPage > 0" variant="secondary" @click="formGoPage(-1)">
+              {{ t('omp.formPrevPage') }}
+            </MyButton>
+            <!-- 非末页显示「下一页」，末页（或单页）显示「确认」提交整份答案 -->
+            <MyButton variant="primary" @click="formAdvance">
+              {{ formHasNext ? t('omp.formNextPage') : t('common.confirm') }}
             </MyButton>
           </div>
         </div>
@@ -2257,6 +2391,86 @@ function confirmForm(): void {
   flex-direction: column;
   gap: $space-4;
   padding-right: $space-1;
+}
+
+.form-pager-bar {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $space-2;
+  flex-wrap: wrap;
+  padding: $space-2 $space-3;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-md;
+  background: var(--bg-surface);
+}
+
+.form-pager-summary {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  font-size: $fs-xs;
+  color: var(--text-secondary);
+}
+
+.form-pager-jump-missing {
+  padding: 1px $space-2;
+  border: 1px solid color-mix(in oklab, var(--warning) 45%, transparent);
+  border-radius: $radius-full;
+  background: transparent;
+  font-size: $fs-xs;
+  color: var(--warning);
+  cursor: pointer;
+
+  &:hover {
+    background: color-mix(in oklab, var(--warning) 12%, transparent);
+  }
+}
+
+.form-pager-dots {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.form-pager-dot {
+  position: relative;
+  min-width: 24px;
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-sm;
+  background: var(--bg-base);
+  font-size: $fs-xs;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+
+  &:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  &.is-active {
+    border-color: var(--accent);
+    background: color-mix(in oklab, var(--accent) 14%, transparent);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  &.is-missing::after {
+    content: '';
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--warning);
+  }
 }
 
 .form-section {

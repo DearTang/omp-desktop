@@ -358,4 +358,92 @@ describe('UiRequestDialog form 分支', () => {
     expect(respondUi, '多选 Enter 是勾选动作，不是交卷').not.toHaveBeenCalled()
     wrapper.unmount()
   })
+
+  it('多题表单自动分页（每页 2 轻题），跨页切换保留草稿并在末页统一提交整份答案', async () => {
+    const multiFormHtml = `<form>
+      <fieldset><legend>问题 1</legend><label><input type="radio" name="q1" value="a1" checked> A1</label><label><input type="radio" name="q1" value="b1"> B1</label></fieldset>
+      <fieldset><legend>问题 2</legend><label><input type="radio" name="q2" value="a2" checked> A2</label><label><input type="radio" name="q2" value="b2"> B2</label></fieldset>
+      <fieldset><legend>问题 3</legend><label><input type="radio" name="q3" value="a3" checked> A3</label><label><input type="radio" name="q3" value="b3"> B3</label></fieldset>
+      <fieldset><legend>问题 4</legend><label><input type="radio" name="q4" value="a4" checked> A4</label><label><input type="radio" name="q4" value="b4"> B4</label></fieldset>
+    </form>`
+    const { respondUi, state } = sessionWithForm(multiFormHtml)
+    const wrapper = mountDialog({ state, respondUi })
+    await flushPromises()
+
+    // 第 1 页只显示问题 1 与问题 2
+    const page1Titles = [...document.querySelectorAll('.form-section-title')].map((n) => n.textContent ?? '')
+    expect(page1Titles).toEqual(['问题 1', '问题 2'])
+    expect(document.querySelector('.form-pager-bar')).not.toBeNull()
+
+    // 第 1 页改选 B1
+    const b1 = [...document.querySelectorAll<HTMLButtonElement>('.ui-request-card')].find((n) =>
+      (n.textContent ?? '').includes('B1'),
+    )
+    b1?.click()
+    await flushPromises()
+
+    // 点击「下一页」切到第 2 页（问题 3、问题 4）
+    const nextBtn = [...document.querySelectorAll<HTMLButtonElement>('.my-button')].find((n) =>
+      (n.textContent ?? '').includes('下一页'),
+    )
+    expect(nextBtn).toBeDefined()
+    nextBtn?.click()
+    await flushPromises()
+
+    const page2Titles = [...document.querySelectorAll('.form-section-title')].map((n) => n.textContent ?? '')
+    expect(page2Titles).toEqual(['问题 3', '问题 4'])
+    const b4 = [...document.querySelectorAll<HTMLButtonElement>('.ui-request-card')].find((n) =>
+      (n.textContent ?? '').includes('B4'),
+    )
+    b4?.click()
+    await flushPromises()
+
+    // 末页点「确认」汇总两页全部草稿提交
+    const submitBtn = [...document.querySelectorAll<HTMLButtonElement>('.my-button')].find((n) =>
+      (n.textContent ?? '').includes('确认'),
+    )
+    submitBtn?.click()
+    await flushPromises()
+
+    expect(respondUi).toHaveBeenCalledTimes(1)
+    const [, fields] = respondUi.mock.calls[0] as [string, { data: Record<string, unknown> }]
+    expect(fields.data).toEqual({ q1: 'b1', q2: 'a2', q3: 'a3', q4: 'b4' })
+    wrapper.unmount()
+  })
+
+  it('同页含两道独立题时，第 1 题单选按 Enter 先聚焦到第 2 题，不跳过第 2 题直接翻页', async () => {
+    const multiFormHtml = `<form>
+      <fieldset><legend>问题 1</legend><label><input type="radio" name="q1" value="a1" checked> A1</label><label><input type="radio" name="q1" value="b1"> B1</label></fieldset>
+      <fieldset><legend>问题 2</legend><label><input type="radio" name="q2" value="a2" checked> A2</label><label><input type="radio" name="q2" value="b2"> B2</label></fieldset>
+      <fieldset><legend>问题 3</legend><label><input type="radio" name="q3" value="a3" checked> A3</label><label><input type="radio" name="q3" value="b3"> B3</label></fieldset>
+      <fieldset><legend>问题 4</legend><label><input type="radio" name="q4" value="a4" checked> A4</label><label><input type="radio" name="q4" value="b4"> B4</label></fieldset>
+    </form>`
+    const { respondUi, state } = sessionWithForm(multiFormHtml)
+    const wrapper = mountDialog({ state, respondUi })
+    await flushPromises()
+
+    const sections = [...document.querySelectorAll('.form-section')]
+    expect(sections).toHaveLength(2)
+    const firstRadio = sections[0]!.querySelector<HTMLButtonElement>('.ui-request-card')!
+    firstRadio.focus()
+    firstRadio.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    await flushPromises()
+
+    // 仍停在第 1 页，且焦点已落在第 2 题的已选项上
+    expect([...document.querySelectorAll('.form-section-title')].map((n) => n.textContent ?? '')).toEqual([
+      '问题 1',
+      '问题 2',
+    ])
+    expect(sections[1]!.contains(document.activeElement)).toBe(true)
+    expect(respondUi).not.toHaveBeenCalled()
+
+    // 在第 2 题按 Enter 才推进到第 2 页
+    ;(document.activeElement as HTMLElement).dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    await flushPromises()
+    expect([...document.querySelectorAll('.form-section-title')].map((n) => n.textContent ?? '')).toEqual([
+      '问题 3',
+      '问题 4',
+    ])
+    wrapper.unmount()
+  })
 })

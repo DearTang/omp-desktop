@@ -1226,6 +1226,21 @@ describe('omp transcript 归并', () => {
     expect(state.messages[0].text).toContain('service-tier')
   })
 
+  it('租约守护进程暂时断连的 notice 译为中文进会话流，但不弹右上角通知', () => {
+    const notifyMock = vi.fn<(payload: { title: string; message: string }) => void>()
+    setTranscriptNoticeHandler(notifyMock)
+    const state = createTranscriptState()
+    applyFrame(state, frame('notice', {
+      source: 'session-persistence',
+      message: 'Session persistence failed: Session lease daemon connection was lost. Writes are retried; unsaved entries stay in memory until the store accepts them again.',
+    }))
+    expect(state.messages).toHaveLength(1)
+    expect(state.messages[0].role).toBe('system')
+    expect(state.messages[0].text).toContain('租约守护进程')
+    expect(notifyMock).not.toHaveBeenCalled()
+    setTranscriptNoticeHandler(null)
+  })
+
   it('未识别的 notice 原文透传，不被吞掉', () => {
     const notifyMock = vi.fn<(payload: { title: string; message: string }) => void>()
     setTranscriptNoticeHandler(notifyMock)
@@ -1234,6 +1249,39 @@ describe('omp transcript 归并', () => {
     expect(state.messages[0].text).toBe('Session x blew up in a brand new way.')
     expect(notifyMock).not.toHaveBeenCalled()
     setTranscriptNoticeHandler(null)
+  })
+
+  it('omp 折叠工具调用后的孤立历史 toolResult 静默跳过，非折叠场景仍告警', () => {
+    // 必须 spy 模块导出而不是 console.warn：transcript 的 logWarn 走 logger 内部扒下的
+    // 原生 console 快照，后打的 console 补丁抓不到，断言会永远为 false（假绿灯）。
+    const warned = vi.spyOn(logger, 'logWarn').mockImplementation(() => undefined)
+    try {
+      const collapsed = createTranscriptState()
+      mergeHistoryPage(collapsed, [
+        { role: 'assistant', content: [{ type: 'text', text: '先查资料\n[collapsed 2 tool calls (read×2) — recover: local://10.log]' }] },
+        { role: 'toolResult', toolCallId: 'call_collapsed_1', content: [{ type: 'text', text: 'ok' }] },
+        { role: 'toolResult', toolCallId: 'call_collapsed_2', content: [{ type: 'text', text: 'ok' }] },
+      ])
+      expect(warned, '折叠会话的孤立 toolResult 属正常形态，不该刷告警').not.toHaveBeenCalled()
+
+      // 没有折叠标记的历史里孤立结果仍要留痕（排查真实丢卡时不能一并静默）
+      const orphan = createTranscriptState()
+      mergeHistoryPage(orphan, [{ role: 'toolResult', toolCallId: 'call_orphan', content: [{ type: 'text', text: 'ok' }] }])
+      expect(warned).toHaveBeenCalledWith('transcript', '历史 toolResult 挂靠失败（找不到对应工具卡）', { toolCallId: 'call_orphan' })
+
+      // 折叠块之后若又出现真正的孤立结果（新一轮 assistant 未折叠），仍要告警
+      const warnedAgain = warned.mockClear()
+      const trailing = createTranscriptState()
+      mergeHistoryPage(trailing, [
+        { role: 'assistant', content: [{ type: 'text', text: '[collapsed 1 tool call (read) — recover: local://9.log]' }] },
+        { role: 'toolResult', toolCallId: 'call_in_collapsed', content: [{ type: 'text', text: 'ok' }] },
+        { role: 'assistant', content: [{ type: 'text', text: '普通回复，没有折叠' }] },
+        { role: 'toolResult', toolCallId: 'call_after_collapsed', content: [{ type: 'text', text: 'ok' }] },
+      ])
+      expect(warnedAgain.mock.calls.map((call) => call[2])).toEqual([{ toolCallId: 'call_after_collapsed' }])
+    } finally {
+      warned.mockRestore()
+    }
   })
 
   it('实测 v18 帧形态：无 id 消息 + assistantMessageEvent 增量', () => {

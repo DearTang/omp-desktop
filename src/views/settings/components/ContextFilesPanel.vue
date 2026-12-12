@@ -13,7 +13,13 @@ import { useRouter, onBeforeRouteLeave } from 'vue-router'
 import { useLocale } from '@/composables/useLocale'
 import { MyButton, MyIcon, MySelect, MyTextArea, confirmDialog, toast } from '@/components/MyUI'
 import { listContextFiles, pickFolder, saveContextFile } from '@/api/omp/commands'
-import { emitContextChanged, onContextChanged } from '@/services/omp/context-events'
+import {
+  consumePendingContextFocus,
+  emitContextChanged,
+  onContextChanged,
+  onContextFocus,
+  type ContextFocusPayload,
+} from '@/services/omp/context-events'
 import ContextOptimizeDialog from './ContextOptimizeDialog.vue'
 import { isTauriRuntime , canInvokeCommands } from '@/api/omp/bridge'
 import { allSessions } from '@/services/omp/session-registry'
@@ -209,6 +215,12 @@ async function load(syncRevisions = false): Promise<void> {
     if (!workspace && selected.value.scope === 'project') {
       selected.value = { kind: selected.value.kind, scope: 'user' }
     }
+    if (pendingOpenOptimize.value) {
+      pendingOpenOptimize.value = false
+      if (currentEntry.value?.exists && editable.value) {
+        optimizeOpen.value = true
+      }
+    }
   } catch (error) {
     if (
       isLatestRequest(requestKey, generation) &&
@@ -226,12 +238,33 @@ async function load(syncRevisions = false): Promise<void> {
   }
 }
 
-onMounted(load)
-// 设置页用 KeepAlive 缓存本面板：切回来时磁盘可能已被自进化写入或另一个窗口改过，
+/** 跨面板跳来要求拉起优化弹窗：挂在状态上等最后胜出的 load() 兑现，防 onMounted+onActivated 竞态吞掉 */
+const pendingOpenOptimize = ref(false)
+/** 优化对话框开关：只在当前槽位存在文件时可用（没有文件就没有备份可回滚） */
+const optimizeOpen = ref(false)
+
+async function applyFocusRequest(payload: ContextFocusPayload): Promise<void> {
+  const scope = payload.scope === 'project' && !effectiveWorkspace.value ? 'user' : payload.scope
+  selected.value = { kind: payload.kind, scope }
+  pendingOpenOptimize.value = Boolean(payload.openOptimize)
+  await load()
+}
+
+onMounted(() => {
+  const pending = consumePendingContextFocus()
+  if (pending) void applyFocusRequest(pending)
+  else void load()
+})
+// 设置页用 KeepAlive 缓存本面板：切回来时磁盘可能已被自学习规则写入或另一个窗口改过，
 // 只挂 onMounted 的话列表会一直停在打开那一刻
-onActivated(() => void load())
-// 同屏的自进化面板写入后立即刷新（反过来同理）
+onActivated(() => {
+  const pending = consumePendingContextFocus()
+  if (pending) void applyFocusRequest(pending)
+  else void load()
+})
+// 同屏的自学习规则面板写入后立即刷新（反过来同理）
 const offContextChanged = onContextChanged(() => void load())
+const offContextFocus = onContextFocus((payload) => void applyFocusRequest(payload))
 
 // 工作区切换后重拉：面板先于工作区选择打开时项目级条目是占位，选完工作区必须补齐。
 // 面板内改选项目同样走这里——项目级路径必须跟着下拉走。
@@ -239,9 +272,6 @@ watch(
   effectiveWorkspace,
   () => void load(),
 )
-
-/** 优化对话框开关：只在当前槽位存在文件时可用（没有文件就没有备份可回滚） */
-const optimizeOpen = ref(false)
 
 /** 优化或回滚写入后：推进基线与指纹，避免下一次保存被判成并发冲突 */
 function onOptimized(entry: OmpContextFile): void {
@@ -451,6 +481,7 @@ window.addEventListener('beforeunload', onBeforeUnload)
 onBeforeUnmount(() => {
   window.removeEventListener('beforeunload', onBeforeUnload)
   offContextChanged()
+  offContextFocus()
 })
 </script>
 

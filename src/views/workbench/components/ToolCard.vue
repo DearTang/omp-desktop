@@ -16,6 +16,7 @@ import { statusCssStyle, toolStatusSemantics } from '@/services/omp/status-seman
 import TranscriptRawOutput from './TranscriptRawOutput.vue'
 
 import { toolCategoryOf, type ToolCategory } from '@/services/omp/tool-category'
+import { countSloppyAddedLines, extractEditInputPaths } from '@/services/omp/session-changes'
 
 const props = withDefaults(
   defineProps<{
@@ -261,6 +262,17 @@ const askPairs = computed<AskPair[] | null>(() => {
 /** 单行摘要：类别相关字段优先，兜底第一个字符串值 / 参数原文。
   * 失败时改用输出首行错误摘要——收起态就得看出错在哪，不必展开翻原文
   * （对齐 opencode 失败行内联错误展示）。 */
+/** 编辑类工具自由格式载荷（omp 19.5 默认 sloppy / apply_patch / hashline）里的目标文件列表 */
+const editInputPaths = computed<string[]>(() => {
+  if (category.value !== 'edit') return []
+  const record = parsedArgs.value
+  if (!record) return []
+  let payload = ''
+  if (typeof record.input === 'string') payload = record.input
+  else if (typeof record.patch === 'string') payload = record.patch
+  return payload ? extractEditInputPaths(payload) : []
+})
+
 const headline = computed(() => {
   // 失败优先：错误摘要必须压过一切类别摘要，否则 ask 之类的卡片收起时
   // 只看得到问题、看不到它挂了（与 opencode 失败行内联错误一致）
@@ -280,6 +292,11 @@ const headline = computed(() => {
     for (const key of HEADLINE_KEYS[category.value]) {
       const value = record[key]
       if (typeof value === 'string' && value.trim()) return basename(value).slice(0, 120)
+    }
+    if (editInputPaths.value.length > 0) {
+      const first = basename(editInputPaths.value[0])
+      const summary = editInputPaths.value.length > 1 ? `${first} (+${editInputPaths.value.length - 1})` : first
+      return summary.slice(0, 120)
     }
     for (const value of Object.values(record)) {
       if (typeof value === 'string' && value.trim()) return basename(value).slice(0, 120)
@@ -321,10 +338,15 @@ const filePath = computed<string>(() => {
     if (!trimmed || trimmed.includes('://') || trimmed.includes('*')) continue
     return trimmed
   }
+  for (const candidate of editInputPaths.value) {
+    const trimmed = candidate.trim()
+    if (!trimmed || trimmed.includes('://') || trimmed.includes('*')) continue
+    return trimmed
+  }
   return ''
 })
 
-/** 编辑类新增行数（new_string / content / edits[].new_text 的总行数）→ 绿色 +N */
+/** 编辑类新增行数（new_string / content / edits[].new_text 或 sloppy 替换块总行数）→ 绿色 +N */
 const addedLines = computed<number | null>(() => {
   if (category.value !== 'edit') return null
   const record = parsedArgs.value
@@ -336,6 +358,9 @@ const addedLines = computed<number | null>(() => {
     for (const edit of edits) {
       if (edit && typeof edit === 'object') total += countLines((edit as Record<string, unknown>).new_text)
     }
+  }
+  if (total === 0 && typeof record.input === 'string') {
+    total = countSloppyAddedLines(record.input)
   }
   return total > 0 ? total : null
 })

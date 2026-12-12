@@ -1,15 +1,23 @@
 <script setup lang="ts">
 /**
- * 自进化链路（会话扫描 → 候选 → 蒸馏 → 人工确认 → 写上下文文件）。
+ * 自学习规则面板（会话扫描 → 环境诊断 / 会话习惯分流 → 蒸馏 → 确认落盘 → 发生率成效 / 流规则升级）。
  *
  * 数据来自 omp 会话文件（Rust 侧 `evolution.rs` 扫 ~/.omp/agent/sessions），
- * 本面板只做三件事：触发扫描、把候选交给一次性会话蒸馏成规则、展示待审阅项。
- *
- * 手动路径由用户确认后落盘；自动路径仅在版本过滤完整时写入（docs/agent-evolution.md）。
+ * 手动路径由用户确认后落盘；自动路径仅沉淀会话行为习惯且需版本过滤完整（docs/agent-evolution.md）。
  */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, MyTag, MyTextArea, MyToggle, confirmDialog, notify, toast } from '@/components/MyUI'
+import {
+  MyButton,
+  MyDialog,
+  MyInput,
+  MyTag,
+  MyTextArea,
+  MyToggle,
+  confirmDialog,
+  notify,
+  toast,
+} from '@/components/MyUI'
 import {
   evolutionApply,
   evolutionAutoApply,
@@ -21,6 +29,8 @@ import {
   evolutionDisable,
   evolutionEnable,
   evolutionListSuggestions,
+  evolutionPreviewTtsr,
+  evolutionPromoteTtsr,
   evolutionReject,
   evolutionSaveSuggestions,
   evolutionScan,
@@ -29,9 +39,9 @@ import {
   evolutionStatus,
   evolutionUnblock,
 } from '@/api/omp/commands'
-import { emitContextChanged, onContextChanged } from '@/services/omp/context-events'
+import { emitContextChanged, emitContextFocus, onContextChanged } from '@/services/omp/context-events'
 import { distillCandidates } from '@/services/omp/evolution'
-import { isTauriRuntime , canInvokeCommands } from '@/api/omp/bridge'
+import { canInvokeCommands } from '@/api/omp/bridge'
 import { formatDateTime } from '@/utils/format'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import type {
@@ -41,9 +51,14 @@ import type {
   EvolutionRuleImpact,
   EvolutionStatus,
   EvolutionSuggestion,
+  EvolutionTtsrPreview,
 } from '@/api/omp/types'
 
 defineOptions({ name: 'EvolutionPanel' })
+
+const emit = defineEmits<{
+  (event: 'navigate', section: 'mcp' | 'context'): void
+}>()
 
 const { t } = useLocale()
 const settings = useOmpSettingsStore()
@@ -69,6 +84,12 @@ const enabled = computed({
   set: (value: boolean) => void toggleEnabled(value),
 })
 
+const appEnvCandidates = computed(() =>
+  candidates.value.filter((item) => item.issueCategory === 'app_env'),
+)
+const sessionCandidates = computed(() =>
+  candidates.value.filter((item) => item.issueCategory !== 'app_env'),
+)
 const proposed = computed(() => suggestions.value.filter((item) => item.status === 'proposed'))
 const applied = computed(() => suggestions.value.filter((item) => item.status === 'applied'))
 
@@ -79,6 +100,8 @@ async function toggleEnabled(value: boolean): Promise<void> {
     // 面板上的统计与目录会一直空着。重新拉一次，拿真实状态。
     if (status.value) status.value = { ...status.value, enabled: value }
     else await refresh()
+    // 总开关直接决定 autoState.due，同步刷新避免残留「今日待运行」提示
+    await refreshAuto()
     if (value) toast(t('omp.evolutionEnabled'), { type: 'success' })
   } catch (err) {
     toast(t('common.actionFailed', { reason: messageOf(err) }), { type: 'error' })
@@ -134,21 +157,22 @@ async function scan(): Promise<void> {
   }
 }
 
-async function distill(): Promise<void> {
+async function distill(targets?: EvolutionCandidate[]): Promise<void> {
   busy.value = 'distill'
   error.value = ''
   try {
-    if (!candidates.value.length) {
+    if (!targets && !candidates.value.length) {
       await scan()
       // scan() 的 finally 会把 busy 清空，这里必须重新置位，否则「生成建议」
       // 按钮在真正蒸馏期间不再转圈
       busy.value = 'distill'
     }
-    if (!candidates.value.length) {
+    const pool = targets ?? (sessionCandidates.value.length ? sessionCandidates.value : candidates.value)
+    if (!pool.length) {
       toast(t('omp.evolutionNoCandidates'), { type: 'info' })
       return
     }
-    const drafts = await distillCandidates(candidates.value, {
+    const drafts = await distillCandidates(pool, {
       cwd: settings.activeWorkspace || undefined,
     })
     if (!drafts.length) {
@@ -164,6 +188,27 @@ async function distill(): Promise<void> {
   } finally {
     busy.value = ''
   }
+}
+
+async function blockCandidate(fp: string): Promise<void> {
+  try {
+    await evolutionBlock(fp, settings.activeWorkspace || undefined)
+    candidates.value = candidates.value.filter((item) => item.fp !== fp)
+    toast(t('omp.evolutionBlocked'), { type: 'info' })
+    await refresh()
+    await refreshAuto()
+  } catch (err) {
+    toast(t('common.actionFailed', { reason: messageOf(err) }), { type: 'error' })
+  }
+}
+
+function openMcpSettings(): void {
+  emit('navigate', 'mcp')
+}
+
+function organizeEvolvedRules(): void {
+  emitContextFocus({ kind: 'evolved', scope: 'user', openOptimize: true })
+  emit('navigate', 'context')
 }
 
 /** 确认蒸馏结果：Rust 侧逐条校验（长度/禁用词/指纹存在/去重），返回丢弃原因 */
@@ -197,11 +242,16 @@ async function savePending(): Promise<void> {
   }
 }
 
+/** 项目级建议是否已有可解析的目标仓库（留存共识目录、历史 targetPath 或当前活跃工作区） */
+function hasProjectTarget(item: EvolutionSuggestion): boolean {
+  return Boolean(item.targetCwd?.trim() || item.targetPath?.trim() || settings.activeWorkspace)
+}
+
 async function apply(id: string): Promise<void> {
   const item = suggestions.value.find((entry) => entry.id === id)
-  // 项目级落点在 <工作区>/.omp/，没有工作区时 Rust 侧会拒绝——
+  // 项目级落点在 <工作区>/.omp/，既无留存目标目录也无当前工作区时 Rust 侧会拒绝——
   // 先在这里说清原因，避免用户看到一句「需要工作区路径」
-  if (item?.scope === 'project' && !settings.activeWorkspace) {
+  if (item?.scope === 'project' && !hasProjectTarget(item)) {
     toast(t('omp.contextNeedWorkspace'), { type: 'warning' })
     return
   }
@@ -255,22 +305,133 @@ function percent(value: number): string {
   return new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(value)
 }
 
+function hasRateBasis(impact: EvolutionRuleImpact): boolean {
+  return (impact.beforeCalls ?? 0) >= 20 && (impact.afterCalls ?? 0) >= 20
+}
+
 function impactSample(impact: EvolutionRuleImpact): string {
+  if (hasRateBasis(impact)) {
+    return t('omp.evolutionImpactRateSample', {
+      before: impact.beforeCount,
+      after: impact.afterCount,
+      beforeRate: percent(impact.beforePer1k ?? 0),
+      afterRate: percent(impact.afterPer1k ?? 0),
+      beforeCalls: impact.beforeCalls ?? 0,
+      afterCalls: impact.afterCalls ?? 0,
+    })
+  }
   return t('omp.evolutionImpactSample', {
     before: impact.beforeCount,
     after: impact.afterCount,
-    beforePerDay: percent(impact.beforePerDay),
-    afterPerDay: percent(impact.afterPerDay),
+    beforeRate: percent(impact.beforePerDay),
+    afterRate: percent(impact.afterPerDay),
     beforeDays: impact.beforeDays,
     afterDays: impact.afterDays,
   })
 }
 
 function impactChange(impact: EvolutionRuleImpact): string {
+  if (impact.rateChangePercent !== undefined && impact.rateChangePercent !== null) {
+    return impact.rateChangePercent >= 0
+      ? t('omp.evolutionImpactRateDown', { percent: percent(impact.rateChangePercent) })
+      : t('omp.evolutionImpactRateUp', { percent: percent(Math.abs(impact.rateChangePercent)) })
+  }
   if (impact.changePercent === null) return t('omp.evolutionImpactInsufficient')
   return impact.changePercent >= 0
     ? t('omp.evolutionImpactChange', { percent: percent(impact.changePercent) })
     : t('omp.evolutionImpactIncrease', { percent: percent(Math.abs(impact.changePercent)) })
+}
+
+function healthMeta(impact?: EvolutionRuleImpact): { label: string; type: 'success' | 'warning' | 'danger' } | null {
+  switch (impact?.health) {
+    case 'effective':
+      return { label: t('omp.evolutionHealthEffective'), type: 'success' }
+    case 'stale_zero':
+      return { label: t('omp.evolutionHealthStaleZero'), type: 'warning' }
+    case 'ineffective':
+      return { label: t('omp.evolutionHealthIneffective'), type: 'danger' }
+    default:
+      return null
+  }
+}
+
+/* ---------- TTSR 流规则升级预览弹窗 ---------- */
+const ttsrDialogOpen = ref(false)
+const ttsrPreview = ref<EvolutionTtsrPreview | null>(null)
+const ttsrCondition = ref('')
+const ttsrScope = ref('tool:bash')
+const ttsrBody = ref('')
+const ttsrRemoveFromEvolved = ref(true)
+const ttsrBusy = ref<'preview' | 'promote' | ''>('')
+const ttsrError = ref('')
+const ttsrTargetItem = ref<EvolutionSuggestion | null>(null)
+
+async function openTtsrDialog(item: EvolutionSuggestion): Promise<void> {
+  ttsrTargetItem.value = item
+  ttsrPreview.value = null
+  ttsrCondition.value = ''
+  ttsrScope.value = 'tool:bash'
+  ttsrBody.value = item.text.replace(/^-\s*/, '').trim()
+  ttsrError.value = ''
+  ttsrBusy.value = 'preview'
+  ttsrDialogOpen.value = true
+  ttsrRemoveFromEvolved.value = true
+  try {
+    const preview = await evolutionPreviewTtsr(item.id, settings.activeWorkspace || undefined)
+    ttsrPreview.value = preview
+    ttsrCondition.value = preview.condition
+    ttsrScope.value = preview.scope
+    ttsrBody.value = preview.body
+  } catch (err) {
+    ttsrError.value = messageOf(err)
+  } finally {
+    ttsrBusy.value = ''
+  }
+}
+
+async function retestTtsrCondition(): Promise<void> {
+  if (!ttsrTargetItem.value) return
+  ttsrError.value = ''
+  ttsrBusy.value = 'preview'
+  try {
+    const preview = await evolutionPreviewTtsr(
+      ttsrTargetItem.value.id,
+      settings.activeWorkspace || undefined,
+      ttsrCondition.value,
+    )
+    ttsrPreview.value = preview
+  } catch (err) {
+    ttsrError.value = messageOf(err)
+  } finally {
+    ttsrBusy.value = ''
+  }
+}
+
+async function confirmPromoteTtsr(): Promise<void> {
+  if (!ttsrTargetItem.value) return
+  ttsrError.value = ''
+  ttsrBusy.value = 'promote'
+  try {
+    const item = ttsrTargetItem.value
+    const result = await evolutionPromoteTtsr({
+      id: item.id,
+      condition: ttsrCondition.value,
+      scope: ttsrScope.value,
+      body: ttsrBody.value,
+      removeFromEvolved: ttsrRemoveFromEvolved.value,
+      cwd: settings.activeWorkspace || undefined,
+    })
+    toast(t('omp.evolutionTtsrPromoted'), { type: 'success' })
+    if (result.removedFromEvolved) {
+      emitContextChanged({ kind: 'evolved', scope: item.scope, path: item.targetPath })
+    }
+    ttsrDialogOpen.value = false
+    await refresh()
+  } catch (err) {
+    ttsrError.value = messageOf(err)
+  } finally {
+    ttsrBusy.value = ''
+  }
 }
 
 function lastScanLabel(): string {
@@ -338,10 +499,12 @@ async function runAutoNow(): Promise<void> {
     versionFilterComplete.value = scan.versionFilterComplete
     hasScanned.value = true
     if (!scan.candidates.length) {
+      await refreshAuto()
       toast(t('omp.evolutionNoCandidates'), { type: 'info' })
       return
     }
     if (!scan.versionFilterComplete) {
+      await refreshAuto()
       toast(t('omp.evolutionVersionUnknown'), { type: 'warning' })
       return
     }
@@ -349,6 +512,8 @@ async function runAutoNow(): Promise<void> {
       cwd: settings.activeWorkspace || undefined,
     })
     if (!drafts.length) {
+      await evolutionAutoApply([], settings.activeWorkspace || undefined)
+      await refreshAuto()
       toast(t('omp.evolutionDistillEmpty'), { type: 'info' })
       return
     }
@@ -374,9 +539,9 @@ async function runAutoNow(): Promise<void> {
 async function act(kind: 'disable' | 'enable' | 'delete' | 'block', item: EvolutionSuggestion): Promise<void> {
   rowBusyId.value = item.id
   const cwd = settings.activeWorkspace || undefined
-  // 项目级落点在 <工作区>/.omp/，没有工作区时 Rust 侧会拒绝——
+  // 项目级落点在 <工作区>/.omp/，既无留存目标目录也无当前工作区时 Rust 侧会拒绝——
   // 先在这里说清原因，与 apply() 同口径
-  if (item.scope === 'project' && !cwd) {
+  if (item.scope === 'project' && !hasProjectTarget(item)) {
     rowBusyId.value = ''
     toast(t('omp.contextNeedWorkspace'), { type: 'warning' })
     return
@@ -462,12 +627,14 @@ onBeforeUnmount(offContextChanged)
       <!-- 标题由设置页页头给（独立分区），这里只放开关与状态，不再重复一遍标题 -->
       <div class="evo-title-row">
         <span class="evo-state">{{ lastScanLabel() }}</span>
-        <MyToggle
-          v-model="enabled"
-          :active-text="t('omp.evolutionToggle')"
-          size="small"
-          :disabled="!canInvokeCommands()"
-        />
+        <label class="evo-toggle">
+          <span class="evo-toggle-label">{{ t('omp.evolutionToggle') }}</span>
+          <MyToggle
+            v-model="enabled"
+            size="small"
+            :disabled="!canInvokeCommands()"
+          />
+        </label>
       </div>
       <p class="block-hint">{{ t('omp.evolutionHint') }}</p>
       <p v-if="status?.sessionsDir" class="block-hint evo-path">{{ status.sessionsDir }}</p>
@@ -483,7 +650,7 @@ onBeforeUnmount(offContextChanged)
           variant="primary"
           :loading="busy === 'distill'"
           :disabled="!enabled"
-          @click="distill"
+          @click="distill()"
         >
           {{ t('omp.evolutionDistill') }}
         </MyButton>
@@ -497,15 +664,18 @@ onBeforeUnmount(offContextChanged)
     <!-- 自动写入：每天开机后跑一次，人工只做巡检与清理 -->
     <section v-if="canInvokeCommands()" class="evo-auto">
       <div class="evo-title-row">
-        <MyToggle
-          v-model="autoEnabled"
-          :active-text="t('omp.evolutionAutoToggle')"
-          size="small"
-        />
+        <label class="evo-toggle">
+          <MyToggle
+            v-model="autoEnabled"
+            size="small"
+            :disabled="!enabled"
+          />
+          <span class="evo-toggle-label">{{ t('omp.evolutionAutoToggle') }}</span>
+        </label>
         <MyButton
           size="small"
           :loading="busy === 'auto'"
-          :disabled="!autoEnabled"
+          :disabled="!enabled || !autoEnabled"
           @click="runAutoNow"
         >
           {{ t('omp.evolutionAutoRunNow') }}
@@ -522,16 +692,18 @@ onBeforeUnmount(offContextChanged)
       </p>
     </section>
 
-    <div v-if="!canInvokeCommands()" class="evo-state">{{ t('omp.previewBanner') }}</div>
+    <div v-if="!canInvokeCommands()" class="evo-empty">{{ t('omp.previewBanner') }}</div>
 
     <template v-else>
-      <!-- 候选证据：扫描结果的直接呈现，让「为什么提出这条规则」可见 -->
-      <div v-if="candidates.length" class="evo-section">
+      <!-- 应用/环境与工具诊断：区分出该修环境/配 MCP 的问题，不混同会话行为规则 -->
+      <div v-if="appEnvCandidates.length" class="evo-section">
         <h4 class="evo-section-title">
-          {{ t('omp.evolutionCandidates', { n: candidates.length }) }}
+          {{ t('omp.evolutionAppDiagnostics', { n: appEnvCandidates.length }) }}
         </h4>
-        <article v-for="item in candidates" :key="item.fp" class="evo-item">
+        <p class="block-hint evo-section-hint">{{ t('omp.evolutionAppDiagnosticsHint') }}</p>
+        <article v-for="item in appEnvCandidates" :key="item.fp" class="evo-item">
           <header class="evo-item-head">
+            <MyTag size="small" type="warning">{{ t('omp.evolutionTagAppEnv') }}</MyTag>
             <code class="evo-fp">{{ item.fp }}</code>
             <MyTag size="small" type="primary">{{ t('omp.evolutionHit', { n: item.occurrences }) }}</MyTag>
             <MyTag size="small" type="info">
@@ -541,10 +713,60 @@ onBeforeUnmount(offContextChanged)
           <p v-if="item.unknownVersionIncluded" class="block-hint evo-error">
             {{ t('omp.evolutionUnknownVersionSample') }}
           </p>
-          <pre v-for="(sample, index) in item.samples" :key="index" class="evo-sample">{{
-            sample.cmd
-          }}
+          <div v-for="(sample, index) in item.samples" :key="index" class="evo-sample-group">
+            <pre class="evo-sample">{{ sample.cmd }}
 → {{ sample.err }}</pre>
+            <pre v-if="sample.recoveryCmd" class="evo-recovery">✓ {{ t('omp.evolutionRecoveryLabel') }} {{ sample.recoveryCmd }}</pre>
+          </div>
+          <div class="evo-actions">
+            <MyButton
+              v-if="item.diagnosticTarget?.startsWith('mcp:')"
+              size="small"
+              variant="primary"
+              @click="openMcpSettings"
+            >
+              {{ t('omp.evolutionOpenMcp') }}
+            </MyButton>
+            <MyButton
+              size="small"
+              :loading="busy === 'distill'"
+              :disabled="!enabled"
+              @click="distill([item])"
+            >
+              {{ t('omp.evolutionDistillSelected') }}
+            </MyButton>
+            <MyButton size="small" @click="blockCandidate(item.fp)">
+              {{ t('omp.evolutionBlock') }}
+            </MyButton>
+          </div>
+        </article>
+      </div>
+
+      <!-- 会话行为候选：跨会话复现的命令与仓库习惯 -->
+      <div v-if="sessionCandidates.length" class="evo-section">
+        <h4 class="evo-section-title">
+          {{ t('omp.evolutionSessionCandidates', { n: sessionCandidates.length }) }}
+        </h4>
+        <article v-for="item in sessionCandidates" :key="item.fp" class="evo-item">
+          <header class="evo-item-head">
+            <MyTag size="small" type="info">{{ t('omp.evolutionTagSessionHabit') }}</MyTag>
+            <code class="evo-fp">{{ item.fp }}</code>
+            <MyTag size="small" type="primary">{{ t('omp.evolutionHit', { n: item.occurrences }) }}</MyTag>
+            <MyTag size="small" type="info">
+              {{ t('omp.evolutionSpread', { sessions: item.sessions, days: item.days }) }}
+            </MyTag>
+            <MyTag v-if="(item.cwds?.length ?? 0) > 0" size="small">
+              {{ t('omp.evolutionRepoCount', { n: item.cwds?.length ?? 0 }) }}
+            </MyTag>
+          </header>
+          <p v-if="item.unknownVersionIncluded" class="block-hint evo-error">
+            {{ t('omp.evolutionUnknownVersionSample') }}
+          </p>
+          <div v-for="(sample, index) in item.samples" :key="index" class="evo-sample-group">
+            <pre class="evo-sample">{{ sample.cmd }}
+→ {{ sample.err }}</pre>
+            <pre v-if="sample.recoveryCmd" class="evo-recovery">✓ {{ t('omp.evolutionRecoveryLabel') }} {{ sample.recoveryCmd }}</pre>
+          </div>
         </article>
       </div>
 
@@ -600,25 +822,40 @@ onBeforeUnmount(offContextChanged)
         </article>
       </div>
 
-      <div v-if="!proposed.length && !pending.length && !candidates.length" class="evo-state">
+      <div v-if="!proposed.length && !pending.length && !candidates.length" class="evo-empty">
         {{ t('omp.evolutionEmpty') }}
       </div>
 
-      <!-- 已生效：每条都能追溯到来源证据，并可停用 / 删除 / 永久拉黑 -->
+      <!-- 已生效：每条都能追溯到来源证据、发生率健康度，并可整理瘦身 / 升级为流规则 / 停用 / 删除 / 永久拉黑 -->
       <div v-if="applied.length" class="evo-section">
-        <h4 class="evo-section-title">{{ t('omp.evolutionAppliedRules', { n: applied.length }) }}</h4>
+        <div class="evo-section-head">
+          <h4 class="evo-section-title">{{ t('omp.evolutionAppliedRules', { n: applied.length }) }}</h4>
+          <MyButton size="small" @click="organizeEvolvedRules">
+            {{ t('omp.evolutionOrganizeRules') }}
+          </MyButton>
+        </div>
         <article v-for="item in applied" :key="item.id" class="evo-item">
           <header class="evo-item-head">
             <code class="evo-fp">{{ item.fp }}</code>
             <span class="evo-target">{{ scopeLabel(item) }} · {{ fileLabel(item) }}</span>
             <MyTag v-if="item.lineNo" size="small" type="info">L{{ item.lineNo }}</MyTag>
+            <MyTag v-if="item.ttsrPath" size="small" type="success">
+              {{ t('omp.evolutionTtsrActive') }}
+            </MyTag>
+            <MyTag v-if="healthMeta(item.impact)" size="small" :type="healthMeta(item.impact)!.type">
+              {{ healthMeta(item.impact)!.label }}
+            </MyTag>
             <MyTag v-if="evidenceCount(item)" size="small">
               {{ t('omp.evolutionEvidenceCount', { n: evidenceCount(item) }) }}
             </MyTag>
           </header>
           <p class="evo-applied-text">{{ item.text }}</p>
+          <!-- lineNo = 0 表示定位不到：路径仍是唯一线索，不能一起藏掉 -->
           <p v-if="item.targetPath" class="block-hint evo-path">
             {{ item.targetPath }}<template v-if="item.lineNo">:{{ item.lineNo }}</template>
+          </p>
+          <p v-if="item.ttsrPath" class="block-hint evo-path">
+            TTSR · {{ item.ttsrPath }}
           </p>
           <p class="block-hint">
             {{
@@ -646,6 +883,15 @@ onBeforeUnmount(offContextChanged)
                   ? t('omp.evolutionEvidenceHide')
                   : t('omp.evolutionEvidenceShow')
               }}
+            </MyButton>
+            <MyButton
+              v-if="item.kind === 'evolved'"
+              size="small"
+              :variant="item.impact?.health === 'ineffective' && !item.ttsrPath ? 'primary' : 'secondary'"
+              :disabled="rowBusyId === item.id"
+              @click="openTtsrDialog(item)"
+            >
+              {{ t('omp.evolutionTtsrPromote') }}
             </MyButton>
             <MyButton
               size="small"
@@ -712,6 +958,77 @@ onBeforeUnmount(offContextChanged)
         </article>
       </div>
     </template>
+
+    <!-- TTSR 流规则升级预览弹窗：展示触发正则、历史命令回测命中与同步移除选项 -->
+    <MyDialog
+      v-model="ttsrDialogOpen"
+      :title="t('omp.evolutionTtsrTitle')"
+      width="min(560px, 92vw)"
+    >
+      <div class="evo-ttsr-dialog">
+        <p class="block-hint">{{ t('omp.evolutionTtsrHint') }}</p>
+        <p v-if="ttsrPreview?.targetPath" class="block-hint evo-path">{{ ttsrPreview.targetPath }}</p>
+
+        <label class="evo-ttsr-field">
+          <span class="evo-ttsr-label">{{ t('omp.evolutionTtsrCondition') }}</span>
+          <div class="evo-ttsr-row">
+            <MyInput v-model="ttsrCondition" class="evo-editor" />
+            <MyButton size="small" :loading="ttsrBusy === 'preview'" @click="retestTtsrCondition">
+              {{ t('omp.evolutionTtsrRetest') }}
+            </MyButton>
+          </div>
+        </label>
+
+        <label class="evo-ttsr-field">
+          <span class="evo-ttsr-label">{{ t('omp.evolutionTtsrScope') }}</span>
+          <MyInput v-model="ttsrScope" class="evo-editor" />
+        </label>
+
+        <label class="evo-ttsr-field">
+          <span class="evo-ttsr-label">{{ t('omp.evolutionTtsrBody') }}</span>
+          <MyTextArea v-model="ttsrBody" :rows="3" />
+        </label>
+
+        <div v-if="ttsrPreview" class="evo-ttsr-backtest">
+          <p class="evo-impact-line">
+            {{
+              t('omp.evolutionTtsrBacktest', {
+                matched: ttsrPreview.matchCount,
+                scanned: ttsrPreview.scannedCommands,
+              })
+            }}
+          </p>
+          <p v-if="ttsrPreview.matchCount === 0" class="block-hint evo-error">
+            {{ t('omp.evolutionTtsrBacktestEmpty') }}
+          </p>
+          <pre
+            v-for="(cmd, idx) in ttsrPreview.matchedSamples"
+            :key="idx"
+            class="evo-sample"
+          >{{ cmd }}</pre>
+        </div>
+
+        <label class="evo-toggle">
+          <MyToggle v-model="ttsrRemoveFromEvolved" size="small" />
+          <span class="evo-toggle-label">{{ t('omp.evolutionTtsrRemoveEvolved') }}</span>
+        </label>
+
+        <p v-if="ttsrError" class="block-hint evo-error">{{ ttsrError }}</p>
+      </div>
+
+      <template #footer>
+        <MyButton size="small" @click="ttsrDialogOpen = false">{{ t('common.cancel') }}</MyButton>
+        <MyButton
+          size="small"
+          variant="primary"
+          :loading="ttsrBusy === 'promote'"
+          :disabled="!ttsrCondition.trim() || !ttsrBody.trim()"
+          @click="confirmPromoteTtsr"
+        >
+          {{ t('omp.evolutionTtsrConfirm') }}
+        </MyButton>
+      </template>
+    </MyDialog>
   </section>
 </template>
 
@@ -720,6 +1037,10 @@ onBeforeUnmount(offContextChanged)
   display: flex;
   flex-direction: column;
   gap: $space-3;
+
+  .block-hint {
+    margin: 0;
+  }
 }
 
 .evo-head {
@@ -728,14 +1049,38 @@ onBeforeUnmount(offContextChanged)
   gap: $space-2;
 }
 
+.evo-auto {
+  display: flex;
+  flex-direction: column;
+  gap: $space-2;
+  padding: $space-3;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-md;
+  background: var(--surface-translucent);
+}
+
 .evo-title-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: $space-3;
+  flex-wrap: wrap;
 }
 
-/* 状态行（上次扫描时间等）：替代原来的第二段说明，与开关同行 */
+.evo-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: $space-2;
+  cursor: pointer;
+}
+
+.evo-toggle-label {
+  font-size: $fs-xs;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+/* 状态行（上次扫描时间等）：与右侧开关同行紧凑对齐 */
 .evo-state {
   min-width: 0;
   font-size: $fs-xs;
@@ -754,17 +1099,75 @@ onBeforeUnmount(offContextChanged)
 
 .evo-section {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr));
   gap: $space-2;
   padding-top: $space-3;
   border-top: 1px solid var(--border-subtle);
   align-items: stretch;
 }
 
+.evo-section-head {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $space-2;
+}
+
 .evo-section-title {
   grid-column: 1 / -1;
   font-size: $fs-sm;
   color: var(--text-secondary);
+  margin: 0;
+}
+
+.evo-section-hint {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+
+.evo-ttsr-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: $space-3;
+}
+
+.evo-ttsr-field {
+  display: flex;
+  flex-direction: column;
+  gap: $space-1;
+}
+
+.evo-ttsr-label {
+  font-size: $fs-xs;
+  color: var(--text-secondary);
+}
+
+.evo-ttsr-row {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+
+  > .evo-editor {
+    flex: 1;
+    min-width: 0;
+  }
+
+  > :last-child {
+    flex-shrink: 0;
+  }
+}
+
+.evo-ttsr-backtest {
+  display: flex;
+  flex-direction: column;
+  gap: $space-2;
+  max-height: 200px;
+  overflow-y: auto;
+  padding: $space-2 $space-3;
+  border-radius: $radius-sm;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
 }
 
 .evo-item {
@@ -772,10 +1175,15 @@ onBeforeUnmount(offContextChanged)
   flex-direction: column;
   gap: $space-2;
   min-width: 0;
-  padding: $space-2 $space-3;
+  padding: $space-3;
   border: 1px solid var(--border-subtle);
   border-radius: $radius-md;
   background: var(--surface-translucent);
+
+  > .evo-actions {
+    margin-top: auto;
+    padding-top: $space-1;
+  }
 }
 
 .evo-item-head {
@@ -797,6 +1205,12 @@ onBeforeUnmount(offContextChanged)
   color: var(--text-secondary);
 }
 
+.evo-sample-group {
+  display: flex;
+  flex-direction: column;
+  gap: $space-1;
+}
+
 .evo-sample {
   margin: 0;
   padding: $space-2;
@@ -809,14 +1223,35 @@ onBeforeUnmount(offContextChanged)
   overflow-wrap: anywhere;
 }
 
+.evo-recovery {
+  margin: 0;
+  padding: $space-1 $space-2;
+  border-radius: $radius-sm;
+  border-left: 2px solid var(--success);
+  background: var(--bg-surface);
+  font-family: $font-mono;
+  font-size: $fs-xs;
+  color: var(--success);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .evo-editor {
   font-family: $font-mono;
 }
 
-.evo-rationale,
-.evo-applied-text {
+.evo-rationale {
+  margin: 0;
   font-size: $fs-xs;
   color: var(--text-tertiary);
+  line-height: 1.6;
+}
+
+.evo-applied-text {
+  margin: 0;
+  font-size: $fs-sm;
+  font-weight: 500;
+  color: var(--text-primary);
   line-height: 1.6;
 }
 
@@ -843,7 +1278,7 @@ onBeforeUnmount(offContextChanged)
   margin: 0;
 }
 
-.evo-state {
+.evo-empty {
   padding: $space-4 0;
   text-align: center;
   font-size: $fs-sm;

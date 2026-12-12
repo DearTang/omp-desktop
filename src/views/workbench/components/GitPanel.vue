@@ -337,7 +337,17 @@ async function discard(group: { id: GitChangeSection; changes: GitFileChange[] }
 
   busyPath.value = 'discard'
   try {
-    await mutate(() => gitDiscard(props.workspace, group.changes.map((change) => change.path), untracked))
+    // 「已暂存」分组必须连 index 一起还原：只丢工作区等于什么都没做。
+    // 改名记录还要带上原路径，否则原文件留在删除态。
+    await mutate(() =>
+      gitDiscard(
+        props.workspace,
+        group.changes.map((change) => change.path),
+        untracked,
+        group.id === 'staged',
+        group.changes.map((change) => change.originalPath).filter((path): path is string => !!path),
+      ),
+    )
   } finally {
     busyPath.value = ''
   }

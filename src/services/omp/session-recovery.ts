@@ -49,6 +49,8 @@ const PROGRESS_FRAMES: Record<string, true> = {
   manual_compaction_end: true,
   auto_retry_start: true,
   auto_retry_end: true,
+  advisor_catchup_start: true,
+  advisor_catchup_end: true,
 }
 
 export function noteTurnStart(previous: TurnActivity, now: number): TurnActivity {
@@ -80,6 +82,7 @@ export function diagnoseTurnStall(
   const status = state.status
   if (status.exited || status.exitCode != null || (!status.streaming && !status.awaitingResponse)) return null
   if (state.uiRequests.length > 0 || status.retrying || status.compacting) return null
+  if (status.advisorCatchup && hasRecentActivity([status.advisorCatchupStartedAt, activity.lastProgressAt], state.lastFrameAt, now)) return null
   if (status.hasPendingAsyncWork && hasRecentActivity([activity.lastProgressAt], activity.lastProgressAt, now)) return null
   if (state.subagents.some((agent) => agent.status === 'running' && hasRecentActivity([agent.lastUpdate], state.lastFrameAt, now))) return null
   for (const message of state.messages ?? []) {

@@ -62,6 +62,9 @@ pub struct SubagentEntry {
     pub description: String,
     pub tools: Vec<String>,
     pub model: Option<String>,
+    /// `task.agentModelOverrides.<name>` 中的静态覆写（优先级高于 agent 定义中的 model）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_override: Option<String>,
     pub spawns: Option<String>,
     /// `mcp:` 白名单（omp 19.4.9+）：`"none"` = 一个都不给，CSV = 名单，None = 继承。
     pub mcp: Option<String>,
@@ -265,6 +268,87 @@ pub(crate) fn config_string_list(config: &serde_yaml::Value, keys: &[&str]) -> V
     }
 }
 
+/// 读取 config.yml 中 `a.b: { k: v }` 形式的字符串映射（键顺序即嵌套层级）。
+pub(crate) fn config_string_map(
+    config: &serde_yaml::Value,
+    keys: &[&str],
+) -> BTreeMap<String, String> {
+    let mut node = config;
+    for key in keys {
+        node = match node.get(key) {
+            Some(next) => next,
+            None => return BTreeMap::new(),
+        };
+    }
+    match node.as_mapping() {
+        Some(mapping) => mapping
+            .iter()
+            .filter_map(|(k, v)| {
+                let name = k.as_str()?.trim().to_string();
+                let value = v.as_str()?.trim().to_string();
+                (!name.is_empty() && !value.is_empty()).then_some((name, value))
+            })
+            .collect(),
+        None => BTreeMap::new(),
+    }
+}
+
+/// 写回 config.yml 中 `a.b.<entry>`（value 为 None/空串时删除该条目；映射清空时顺带清理空父段）。
+pub(crate) fn set_config_string_map_entry(
+    config: &mut serde_yaml::Value,
+    keys: &[&str],
+    entry_key: &str,
+    value: Option<&str>,
+) -> Result<(), String> {
+    let mut map = config_string_map(config, keys);
+    let trimmed = value.map(str::trim).filter(|v| !v.is_empty());
+    match trimmed {
+        Some(val) => {
+            map.insert(entry_key.to_string(), val.to_string());
+        }
+        None => {
+            map.remove(entry_key);
+        }
+    }
+    let (last, parents) = keys.split_last().ok_or("配置键为空")?;
+    let mut node = &mut *config;
+    for key in parents {
+        if node.get(*key).map(|child| child.is_mapping()) != Some(true) {
+            if map.is_empty() {
+                return Ok(());
+            }
+            node.as_mapping_mut().ok_or("config.yml 结构异常")?.insert(
+                serde_yaml::Value::String((*key).to_string()),
+                serde_yaml::Value::Mapping(serde_yaml::Mapping::new()),
+            );
+        }
+        node = node.get_mut(*key).ok_or("config.yml 结构异常")?;
+    }
+    let remove_parent = {
+        let mapping = node.as_mapping_mut().ok_or("config.yml 结构异常")?;
+        let key = serde_yaml::Value::String((*last).to_string());
+        if map.is_empty() {
+            mapping.remove(&key);
+            !parents.is_empty() && mapping.is_empty()
+        } else {
+            let mut target = serde_yaml::Mapping::new();
+            for (k, v) in map {
+                target.insert(serde_yaml::Value::String(k), serde_yaml::Value::String(v));
+            }
+            mapping.insert(key, serde_yaml::Value::Mapping(target));
+            return Ok(());
+        }
+    };
+    if remove_parent {
+        let parent_key = serde_yaml::Value::String(parents[parents.len() - 1].to_string());
+        config
+            .as_mapping_mut()
+            .ok_or("config.yml 结构异常")?
+            .remove(&parent_key);
+    }
+    Ok(())
+}
+
 /// 写回 config.yml 中 `a.b: [..]`（空列表则移除该键；父映射随之清空时一并移除，避免残留 `task: {}`）
 pub(crate) fn set_config_string_list(
     config: &mut serde_yaml::Value,
@@ -453,7 +537,7 @@ fn yaml_tools(value: &serde_yaml::Value) -> Vec<String> {
 
 // ============ 子智能体 ============
 
-/** 内置子智能体（omp v18 内嵌定义，agents-hub 同源） */
+/** 内置子智能体（omp 内嵌定义，agents-hub 同源，含 19.x 的 designer 与 librarian） */
 fn bundled_subagents() -> Vec<SubagentEntry> {
     let entry = |name: &str,
                  description: &str,
@@ -464,6 +548,7 @@ fn bundled_subagents() -> Vec<SubagentEntry> {
         description: description.to_string(),
         tools: tools.iter().map(|tool| tool.to_string()).collect(),
         model: model.map(str::to_string),
+        model_override: None,
         spawns: spawns.map(str::to_string),
         mcp: None,
         skills: None,
@@ -484,6 +569,13 @@ fn bundled_subagents() -> Vec<SubagentEntry> {
             None,
         ),
         entry(
+            "designer",
+            "UI/UX implementation, accessibility and visual polish specialist",
+            &[],
+            Some("@designer"),
+            None,
+        ),
+        entry(
             "reviewer",
             "Code review specialist for quality/security analysis",
             &["read", "grep", "glob", "bash", "lsp", "web_search", "ast_grep"],
@@ -495,6 +587,13 @@ fn bundled_subagents() -> Vec<SubagentEntry> {
             "Read-only security specialist for evidence-backed repository vulnerability discovery",
             &["read", "grep", "glob", "lsp", "ast_grep"],
             None,
+            None,
+        ),
+        entry(
+            "librarian",
+            "Source-verified research for external libraries and APIs",
+            &["read", "grep", "glob", "web_search"],
+            Some("@smol"),
             None,
         ),
         entry(
@@ -528,6 +627,7 @@ fn load_agent_file(path: &Path, source: &str) -> Option<SubagentEntry> {
         description: yaml_string(&front, &["description"]).unwrap_or_default(),
         tools: yaml_tools(&front),
         model: yaml_string(&front, &["model"]),
+        model_override: None,
         spawns: yaml_string(&front, &["spawns"]),
         mcp: yaml_allow_list(&front, "mcp"),
         skills: yaml_allow_list(&front, "skills"),
@@ -1542,10 +1642,49 @@ fn scan_tools(dirs: &[(PathBuf, String)], disabled: &[String]) -> Vec<ResourceEn
 ///
 /// 插件中文摘要单独留在命令层：它要读 app_data 下的安检 store，纯函数里拿不到
 /// AppHandle；测试对那部分走 `plugin_skill_summaries_from_text` 的单元断言。
+/// 收集工作区可见的全部子智能体名称（项目 + 用户 + 插件 + 内置，去重保序），
+/// 供会话 overlay 展开全局模型覆盖策略（如「全部同主模型」）使用。
+pub(crate) fn all_subagent_names(cwd: Option<&str>) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    let project_dir = cwd
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| Path::new(value).join(".omp").join("agents"));
+    if let Some(dir) = project_dir {
+        for entry in load_agents_from_dir(&dir, "project") {
+            if seen.insert(entry.name.clone()) {
+                names.push(entry.name);
+            }
+        }
+    }
+    if let Some(agent) = agent_dir() {
+        for entry in load_agents_from_dir(&agent.join("agents"), "user") {
+            if seen.insert(entry.name.clone()) {
+                names.push(entry.name);
+            }
+        }
+    }
+    if let Some(home) = home_dir() {
+        for entry in plugin_agent_entries(&home.join(".omp").join("plugins")) {
+            if seen.insert(entry.name.clone()) {
+                names.push(entry.name);
+            }
+        }
+    }
+    for entry in bundled_subagents() {
+        if seen.insert(entry.name.clone()) {
+            names.push(entry.name);
+        }
+    }
+    names
+}
+
 fn list_capabilities_impl_pure(cwd: Option<String>) -> Result<CapabilitiesSnapshot, String> {
     let agent = agent_dir().ok_or("无法定位用户主目录")?;
     let config = read_config_yaml()?;
     let disabled_agents = config_string_list(&config, &["task", "disabledAgents"]);
+    let model_overrides = config_string_map(&config, &["task", "agentModelOverrides"]);
     let ignored_skills = config_string_list(&config, &["skills", "ignoredSkills"]);
     let disabled_resources = config_string_list(&config, &["disabledExtensions"]);
 
@@ -1597,6 +1736,9 @@ fn list_capabilities_impl_pure(cwd: Option<String>) -> Result<CapabilitiesSnapsh
             bundled.disabled = disabled_agents.iter().any(|name| name == &bundled.name);
             subagents.push(bundled);
         }
+    }
+    for entry in &mut subagents {
+        entry.model_override = model_overrides.get(&entry.name).cloned();
     }
 
     // MCP：项目 > 用户，同名去重
@@ -1943,6 +2085,29 @@ pub async fn set_subagent_enabled(name: String, enabled: bool) -> Result<(), Str
     tauri::async_runtime::spawn_blocking(move || set_subagent_enabled_impl(name, enabled))
         .await
         .map_err(|e| format!("子智能体操作任务失败：{e}"))?
+}
+
+fn set_subagent_model_override_impl(name: String, model: Option<String>) -> Result<(), String> {
+    let name = name.trim().to_string();
+    validate_entry_name("子智能体名", &name)?;
+    let mut config = read_config_yaml()?;
+    set_config_string_map_entry(
+        &mut config,
+        &["task", "agentModelOverrides"],
+        &name,
+        model.as_deref(),
+    )?;
+    write_config_yaml(&config)
+}
+
+#[tauri::command]
+pub async fn set_subagent_model_override(
+    name: String,
+    model: Option<String>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || set_subagent_model_override_impl(name, model))
+        .await
+        .map_err(|e| format!("子智能体模型设置失败：{e}"))?
 }
 
 // ============ MCP CRUD ============

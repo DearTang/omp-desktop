@@ -716,7 +716,8 @@ impl RemoteHub {
         if let Some(phone) = phone_id.filter(|value| !value.is_empty()) {
             map.insert("phoneId".to_string(), serde_json::json!(phone));
         }
-        if !cmd_policy::authorize_command_frame(&mut frame, *lock(&self.view_only)) {
+        let view_only = *lock(&self.view_only);
+        if !cmd_policy::authorize_command_frame(&mut frame, view_only) {
             if let Some(response) = frame.get("remoteDeniedResponse") {
                 let payload = serde_json::to_string(response)
                     .unwrap_or_else(|_| "{\"t\":\"cmd_response\",\"ok\":false}".to_string());
@@ -725,7 +726,9 @@ impl RemoteHub {
                     payload,
                 });
             }
-            log::warn!("远程命令被 Rust 策略拒绝");
+            let frame_kind = frame.get("t").and_then(|value| value.as_str()).unwrap_or("unknown");
+            let cmd = frame.get("cmd").and_then(|value| value.as_str()).unwrap_or("-");
+            log::warn!("远程命令被 Rust 策略拒绝：type={frame_kind} cmd={cmd} view_only={view_only}");
             return;
         }
         if frame.get("t").and_then(|value| value.as_str()) == Some("cmd_handshake") {

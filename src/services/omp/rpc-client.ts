@@ -10,7 +10,7 @@ import { i18n } from '@/languages'
 import { notify, toast } from '@/components/MyUI'
 import { logError, logInfo, logWarn } from '@/services/logger'
 import { listenChannel, parseFrame } from '@/api/omp/bridge'
-import { sendAgentInput, setApprovalOverlay, startAgent, stopAgent } from '@/api/omp/commands'
+import { sendAgentInput, setApprovalOverlay, setSessionAgentModelOverrides, startAgent, stopAgent } from '@/api/omp/commands'
 import type { OmpGoalState, OmpImageContent, OmpLoginProvider, OmpLogoutAccount, RawFrame } from '@/api/omp/types'
 import {
   applyCommands,
@@ -82,6 +82,8 @@ export interface OmpSessionStartOptions {
   /** 引擎级工具审批档位（always-ask | write | yolo）：Rust 端写进本会话的 --config overlay
    *  并随进程下发；omp 的配置 watcher 会热重载该文件，运行中切档不需要重启 */
   approvalMode?: string
+  /** 本会话的子代理模型覆写（键 `*` 由 Rust 展开为全部已发现子代理） */
+  agentModelOverrides?: Record<string, string>
   /**
    * 本会话允许使用的专家团成员（子智能体名白名单）。
    *
@@ -564,6 +566,9 @@ export class OmpSession {
    * 在输入框里做了别的打算。
    */
   onModelSwitched?: () => void
+  /** 动态计算本会话子代理模型覆写（用于「同主模型」在启动后与切模型后热同步 overlay） */
+  resolveAgentModelOverrides?: (activeModel: string) => Record<string, string>
+  private lastAgentModelOverridesKey = ''
 
   /**
    * 用户主动打断标记：abort/abortAndPrompt 会把当前回合作废，
@@ -589,6 +594,8 @@ export class OmpSession {
   private rejectReady!: (error: Error) => void
   /** 宿主初始状态/历史加载完成后才允许用户消息真正下发。 */
   private initialLoadPromise: Promise<void> = Promise.resolve()
+  /** 正在 waitForInputReady 排队等待下发的用户输入数（防冷启动期间被当成空闲误杀）。 */
+  private pendingInputs = 0
 
   private statsTimer: ReturnType<typeof setTimeout> | null = null
   private stateTimer: ReturnType<typeof setTimeout> | null = null
@@ -624,6 +631,16 @@ export class OmpSession {
   /** omp 已发出 ready 握手帧。 */
   get isReady(): boolean {
     return this.readyState.value
+  }
+
+  /**
+   * 会话正在冷启动握手、历史初始分页加载或有待发输入排队等待就绪。
+   * 三项都有硬性上界（READY_TIMEOUT_MS / HISTORY_MAX_ELAPSED_MS / releaseRuntime 清零），
+   * 不会永久锁死空闲回收，但能挡住 enforceLiveLimit 把刚启动几秒的新会话当空闲杀掉。
+   */
+  get isStarting(): boolean {
+    if (this.disposed || this.state.status.exitCode !== null) return false
+    return (this.started && !this.readySettled) || this.pendingInputs > 0 || this.historyProgress.value.loading
   }
 
   /** 宿主把初始状态与历史加载 promise 交给会话；用户发送会自动等待它。 */
@@ -709,6 +726,10 @@ export class OmpSession {
         guardPaths: options.guardPaths?.trim() || undefined,
         guardLocale: options.guardLocale || undefined,
         approvalMode: options.approvalMode || undefined,
+        agentModelOverrides:
+          options.agentModelOverrides && Object.keys(options.agentModelOverrides).length
+            ? options.agentModelOverrides
+            : undefined,
         expertAgents: options.expertAgents?.length ? options.expertAgents : undefined,
         // 空数组是有效值（全禁），不能折成 undefined：undefined = 不做白名单控制
         mcpAllowed: options.mcpAllowed,
@@ -720,6 +741,7 @@ export class OmpSession {
       this.failReady(error instanceof Error ? error.message : String(error))
       throw error
     }
+    this.lastAgentModelOverridesKey = JSON.stringify(options.agentModelOverrides ?? {})
     // 会话（含 resume 恢复的历史会话）以启动时刻作为空闲计时起点
     this.state.lastFrameAt = Date.now()
     // 协商 RPC 协议 v2：让 omp 对超过 1MiB 的大响应（长会话的 get_tree / 命令清单）
@@ -789,6 +811,9 @@ export class OmpSession {
           this.readyState.value = false
           // 进程已死：占位不能留着转（否则永远转不完）
           this.state.status.awaitingResponse = false
+          this.state.status.advisorCatchup = false
+          this.state.status.advisorCatchupNames = []
+          this.state.status.advisorCatchupStartedAt = 0
           // ready 前退出时，正在等待的用户发送要立即失败，不能等握手超时。
           this.failReady('会话在 ready 前退出')
           // 进程已死：在途命令立即失败，不能挂到各自 30-180s 超时
@@ -958,6 +983,9 @@ export class OmpSession {
     this.state.status.exited = true
     this.state.status.streaming = false
     this.state.status.awaitingResponse = false
+    this.state.status.advisorCatchup = false
+    this.state.status.advisorCatchupNames = []
+    this.state.status.advisorCatchupStartedAt = 0
     this.state.status.recoveryPhase = 'idle'
     this.state.status.recoveryAttempt = 0
     this.failReady(reason)
@@ -971,6 +999,7 @@ export class OmpSession {
     this.chunkReassembler.reset()
     this.failAllPending(reason)
     this.initialLoadPromise = Promise.resolve()
+    this.pendingInputs = 0
     try {
       this.onRuntimeRelease?.(reason)
     } catch (error) {
@@ -1270,15 +1299,20 @@ export class OmpSession {
   ): Promise<void> {
     // 用户意图先记录；真正写入 RPC 前仍要等 omp ready 与宿主初始加载结束。
     this.onUserInput?.()
-    await this.waitForInputReady()
-    if (!this.state.status.streaming) this.recoveryState?.beginTurn()
-    // 记录原文：本地斜杠命令的输出帧不带命令名，用它标注输出块来源。
-    // silent 的内部命令（`/mcp reload` 等）连输出一起静默，见 state.silentCommand。
-    this.state.lastPrompt = message
-    this.state.silentCommand = silent
-    // 问题已发出、等首个回应帧：这段空窗期界面上要有「思考中」占位，
-    // 否则用户消息下面一片空白，看不出任务在不在跑
-    this.state.status.awaitingResponse = true
+    this.pendingInputs += 1
+    try {
+      await this.waitForInputReady()
+      if (!this.state.status.streaming) this.recoveryState?.beginTurn()
+      // 记录原文：本地斜杠命令的输出帧不带命令名，用它标注输出块来源。
+      // silent 的内部命令（`/mcp reload` 等）连输出一起静默，见 state.silentCommand。
+      this.state.lastPrompt = message
+      this.state.silentCommand = silent
+      // 问题已发出、等首个回应帧：这段空窗期界面上要有「思考中」占位，
+      // 否则用户消息下面一片空白，看不出任务在不在跑
+      this.state.status.awaitingResponse = true
+    } finally {
+      this.pendingInputs = Math.max(0, this.pendingInputs - 1)
+    }
     try {
       await this.send('prompt', {
         message,
@@ -1299,11 +1333,16 @@ export class OmpSession {
   async abortAndPrompt(message: string, images?: OmpImageContent[]): Promise<void> {
     // 用户已用新消息顶掉这一轮：被打断回合的收尾不该触发自动重试
     this.onUserInput?.()
-    await this.waitForInputReady()
-    this.recoveryState?.beginTurn()
-    this.userAborted = true
-    this.state.lastPrompt = message
-    this.state.status.awaitingResponse = true
+    this.pendingInputs += 1
+    try {
+      await this.waitForInputReady()
+      this.recoveryState?.beginTurn()
+      this.userAborted = true
+      this.state.lastPrompt = message
+      this.state.status.awaitingResponse = true
+    } finally {
+      this.pendingInputs = Math.max(0, this.pendingInputs - 1)
+    }
     try {
       await this.send('abort_and_prompt', {
         message,
@@ -1319,20 +1358,30 @@ export class OmpSession {
   /** 追加一条「插话」（omp steer）：立即插入当前回合，可打断剩余工具调用 */
   async steer(message: string, images?: OmpImageContent[]): Promise<void> {
     this.onUserInput?.()
-    await this.waitForInputReady()
-    if (!this.state.status.streaming) this.recoveryState?.beginTurn()
-    this.state.lastPrompt = message
+    this.pendingInputs += 1
+    try {
+      await this.waitForInputReady()
+      if (!this.state.status.streaming) this.recoveryState?.beginTurn()
+      this.state.lastPrompt = message
+    } finally {
+      this.pendingInputs = Math.max(0, this.pendingInputs - 1)
+    }
     await this.send('steer', { message, ...(images?.length ? { images } : {}) })
   }
 
   /** 追加一条「追问」（omp follow_up）：当前回合结束后再处理（追问属于新问题） */
   async followUp(message: string, images?: OmpImageContent[]): Promise<void> {
     this.onUserInput?.()
-    await this.waitForInputReady()
-    if (!this.state.status.streaming) this.recoveryState?.beginTurn()
-    this.state.lastPrompt = message
-    // 追问同样要等 omp 起新回合：空窗期也要给出「思考中」占位
-    this.state.status.awaitingResponse = true
+    this.pendingInputs += 1
+    try {
+      await this.waitForInputReady()
+      if (!this.state.status.streaming) this.recoveryState?.beginTurn()
+      this.state.lastPrompt = message
+      // 追问同样要等 omp 起新回合：空窗期也要给出「思考中」占位
+      this.state.status.awaitingResponse = true
+    } finally {
+      this.pendingInputs = Math.max(0, this.pendingInputs - 1)
+    }
     try {
       await this.send('follow_up', { message, ...(images?.length ? { images } : {}) })
     } catch (error) {
@@ -1436,11 +1485,16 @@ export class OmpSession {
    * 返回 omp 是否真的开始重试（false = 没有可重试的失败回合）。
    */
   async retryTurn(): Promise<boolean> {
-    await this.waitForInputReady()
-    this.recoveryState?.cancel()
-    if (!this.state.status.streaming) this.recoveryState?.beginTurn()
-    // 重试同样是「发出后等回应」：空窗期也要有「思考中」占位
-    this.state.status.awaitingResponse = true
+    this.pendingInputs += 1
+    try {
+      await this.waitForInputReady()
+      this.recoveryState?.cancel()
+      if (!this.state.status.streaming) this.recoveryState?.beginTurn()
+      // 重试同样是「发出后等回应」：空窗期也要有「思考中」占位
+      this.state.status.awaitingResponse = true
+    } finally {
+      this.pendingInputs = Math.max(0, this.pendingInputs - 1)
+    }
     let payload: Record<string, unknown>
     try {
       payload = await this.send('prompt', { message: '/retry' })
@@ -1486,6 +1540,26 @@ export class OmpSession {
     // 兼容两种包裹：{state:{...}} 与直接返回 state 本体
     const snapshot = payload.state ?? payload
     applySnapshot(this.state, contextGeneration === this.contextSnapshotGeneration ? snapshot : withoutContextSnapshot(snapshot))
+    void this.syncAgentModelOverrides()
+  }
+
+  /**
+   * 同步本会话 overlay 中的 `task.agentModelOverrides`。
+   * 主会话拿到最新活动模型、用户切模型或设置页切换策略时调用；签名无变化时跳过写盘。
+   */
+  async syncAgentModelOverrides(force = false, activeModelOverride?: string): Promise<void> {
+    if (this.disposed || Boolean(this.remoteHostState.value) || !this.resolveAgentModelOverrides) return
+    const activeModel = (activeModelOverride ?? this.state.status.model ?? '').trim()
+    const next = this.resolveAgentModelOverrides(activeModel)
+    const key = JSON.stringify(next)
+    if (!force && key === this.lastAgentModelOverridesKey) return
+    try {
+      await setSessionAgentModelOverrides(this.tabId, next, this.cwd || undefined)
+      // 写盘成功才记签名：失败时保留旧值，下一次状态/策略变化会重试
+      this.lastAgentModelOverridesKey = key
+    } catch {
+      // 不抛：调用方多为帧驱动的 void 调用，失败只影响 overlay，下一帧自然重试
+    }
   }
 
   async refreshModels(): Promise<void> {
@@ -1526,6 +1600,9 @@ export class OmpSession {
       throw new Error(i18n.global.t('omp.modelSwitchNotFound', { model: selector.trim() }))
     }
     await this.send('set_model', payload)
+    // 切换模型成功后立即按目标主模型刷新 overlay（不等待下一帧 get_state）
+    const switched = payload.provider ? `${payload.provider}/${payload.modelId}` : selector.trim()
+    void this.syncAgentModelOverrides(false, switched)
     this.safeVoid('onModelSwitched', () => this.onModelSwitched?.())
   }
 
@@ -2024,7 +2101,7 @@ export class OmpSession {
     const payload = await this.send('get_btw_history')
     const records = payload.records
     if (!Array.isArray(records)) return
-    const parsed = records.map(parseBtwRecord).filter((item): item is BtwRecordView => item !== null)
+    const parsed = records.map((item) => parseBtwRecord(item)).filter((item): item is BtwRecordView => item !== null)
     // 服务端按新到旧返回；面板按时间正序展示，这里翻过来保持「先后」直觉
     this.state.btw = parsed.reverse()
   }

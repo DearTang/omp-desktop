@@ -27,6 +27,130 @@ type Root = { path: string }
 const PATH_KEYS = ['path', 'file_path', 'filePath', 'filename', 'file']
 const EDIT_PATH_KEYS = ['path', 'file_path', 'filePath']
 
+/** omp 19.5+ 编辑载荷的方言识别（对齐 `@oh-my-pi/pi-utils/edit-input-paths`） */
+type EditInputDialect = 'sloppy' | 'historical_sloppy' | 'apply_patch' | 'hashline'
+
+const SLOPPY_START = /^(?:[ \t]*\r?\n)*@@:(?:begin(?=\r?\n|$)|open(?= |\r?\n|$))/
+const STARRED_START =
+  /^(?:[ \t]*\r?\n)*(?:\*{3}[ \t]+Begin Patch[ \t]*\r?\n(?:[ \t]*\r?\n)*)?\*{3}[ \t]+(Edit|Add|Update|Delete)[ \t]+File:/i
+// 对齐 omp tools/hashline-format.ts：文件头必须带 4 位十六进制 #TAG，操作行匹配行号或 REM/MV，
+// 防止普通 INI/HTTP 文本（如 `[api]\nPUT /users`）被误判成 hashline 文件编辑。
+const HASHLINE_HEADER = /^\[([^\[\]\r\n]+?)#[0-9A-Fa-f]{4}\]$/
+const HASHLINE_OP = /^(?:(?:PUT|CUT)\s+\d+|REM$|MV\s+\S)/
+
+function decodeQuotedPath(raw: string): string | undefined {
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  if (trimmed.startsWith('"')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed)
+      return typeof parsed === 'string' && parsed !== '' ? parsed : undefined
+    } catch {
+      return undefined
+    }
+  }
+  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1) || undefined
+  }
+  return trimmed
+}
+
+function sloppyOpenPath(line: string): string | undefined {
+  if (!line.startsWith('@@:open ')) return undefined
+  const raw = line.slice(8).trim()
+  return /(?:^|\s)all$/i.test(raw) ? undefined : decodeQuotedPath(raw)
+}
+
+function detectEditInputDialect(input: string): EditInputDialect | undefined {
+  const text = input.startsWith('\uFEFF') ? input.slice(1) : input
+  if (SLOPPY_START.test(text)) return 'sloppy'
+  const starred = STARRED_START.exec(text)
+  if (starred) return starred[1]!.toLowerCase() === 'edit' ? 'historical_sloppy' : 'apply_patch'
+  const lines = text.split('\n')
+  const firstNonEmpty = lines.find((line) => line.trim().length > 0)?.replace(/\r$/, '').trimEnd()
+  if (firstNonEmpty && HASHLINE_HEADER.test(firstNonEmpty) && lines.some((line) => HASHLINE_OP.test(line.trim()))) {
+    return 'hashline'
+  }
+  return undefined
+}
+
+/**
+ * 从自由格式编辑载荷（sloppy / historical_sloppy / apply_patch / hashline）提取目标路径。
+ * 首个文件头决定方言，避免正文中转义或示例标记被误当成目标路径。
+ */
+export function extractEditInputPaths(input: string): string[] {
+  if (!input) return []
+  const text = input.startsWith('\uFEFF') ? input.slice(1) : input
+  const dialect = detectEditInputDialect(text)
+  if (!dialect) return []
+  const out: string[] = []
+  const seen = new Set<string>()
+  const push = (value: string | undefined): void => {
+    if (!value || seen.has(value)) return
+    seen.add(value)
+    out.push(value)
+  }
+  if (dialect === 'sloppy') {
+    for (const rawLine of text.split('\n')) {
+      const line = rawLine.replace(/\r$/, '')
+      if (line === '@@:end') break
+      if (line.startsWith('@@:open ')) push(sloppyOpenPath(line))
+    }
+    return out
+  }
+  if (dialect === 'historical_sloppy') {
+    for (const rawLine of text.split('\n')) {
+      const line = rawLine.replace(/\r$/, '')
+      const match = /^\*{3}[ \t]+Edit[ \t]+File:[ \t]*(.+)$/i.exec(line)
+      if (match) push(decodeQuotedPath(match[1]!.trim().replace(/\s+all$/i, '')))
+    }
+    return out
+  }
+  if (dialect === 'apply_patch') {
+    for (const rawLine of text.split('\n')) {
+      const line = rawLine.replace(/\r$/, '')
+      const match = /^\*{3}[ \t]+(?:(?:Add|Update|Delete)[ \t]+File:|Move[ \t]+to:)[ \t]*(.+)$/i.exec(line)
+      if (match) push(decodeQuotedPath(match[1]!))
+    }
+    return out
+  }
+  // hashline: `[path#tag]` 或 `[path]` 后跟 `MV dest`
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.replace(/\r$/, '').trimEnd()
+    const header = HASHLINE_HEADER.exec(line)
+    if (header) {
+      push(decodeQuotedPath(header[1]!))
+      continue
+    }
+    const trimmed = line.trim()
+    if (trimmed.startsWith('MV ')) push(decodeQuotedPath(trimmed.slice(3)))
+  }
+  return out
+}
+
+/** 统计 sloppy 载荷中替换 / 插入操作体（@@:rep / @@:repn / @@:before / @@:after）的新增行数。 */
+export function countSloppyAddedLines(input: string): number {
+  if (!input) return 0
+  const text = (input.startsWith('\uFEFF') ? input.slice(1) : input).replace(/\r?\n$/, '')
+  if (detectEditInputDialect(text) !== 'sloppy') return 0
+  let inAdded = false
+  let count = 0
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.replace(/\r$/, '')
+    if (line === '@@:end') break
+    if (/^@@:(?:rep|repn|before|after)$/.test(line)) {
+      inAdded = true
+      continue
+    }
+    if (line.startsWith('@@:')) {
+      inAdded = false
+      continue
+    }
+    if (inAdded) count += 1
+  }
+  return count
+}
+
 function record(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -79,27 +203,28 @@ function targetsOf(tool: ToolCallView, roots: readonly Root[]): Array<{ root: st
     const target = sessionFileTarget(value, roots)
     if (target) out.push(target)
   }
-  const patch = typeof args.patch === 'string' ? args.patch : typeof args.input === 'string' ? args.input : ''
-  if (/apply_patch|str_replace_editor/i.test(tool.name) && patch) {
-    // OpenAI apply_patch 的多文件形态：每个 Update/Add/Delete File 段独立计数。
-    const sections = patch.split(/^(?=\*\*\* (?:Update|Add|Delete) File: )/m)
-    if (sections.length > 1) {
-      for (const section of sections) {
-        const match = /^\*\*\* (Update|Add|Delete) File: (.+)$/m.exec(section)
-        if (match) add(match[2]!.trim())
-      }
-      return out
-    }
-    // str_replace_editor 的 instance_id 形态：[Tool: str_replace_editor] 之后的首个参数。
-    const instance = /\[Tool: str_replace_editor\]\s*\n\s*([^\n]+)/.exec(patch)
-    if (instance) add(instance[1]!.trim())
-  }
+  // 显式结构化路径优先：避免工具同时传 path 与文本参数时被正文里的标记反客为主。
   const edits = Array.isArray(args.edits) ? args.edits : []
   for (const item of edits) {
     const edit = record(item)
     if (edit) for (const key of EDIT_PATH_KEYS) add(edit[key])
   }
   for (const key of PATH_KEYS) add(args[key])
+  if (out.length > 0) return out
+  const patch = typeof args.patch === 'string' ? args.patch : typeof args.input === 'string' ? args.input : ''
+  if (patch) {
+    // omp 19.5 默认编辑模式为 sloppy（edit 工具仅传 input），同时兼容 apply_patch / hashline。
+    const extracted = extractEditInputPaths(patch)
+    if (extracted.length > 0) {
+      for (const file of extracted) add(file)
+      return out
+    }
+    // str_replace_editor 的 instance_id 形态：[Tool: str_replace_editor] 之后的首个参数。
+    if (/str_replace_editor/i.test(tool.name)) {
+      const instance = /\[Tool: str_replace_editor\]\s*\n\s*([^\n]+)/.exec(patch)
+      if (instance) add(instance[1]!.trim())
+    }
+  }
   return out
 }
 

@@ -12,6 +12,7 @@ import {
   communicationAppendPrompt,
   normalizeOutputLanguage,
   outputLanguageAppendPrompt,
+  resolveSubagentModelOverrides,
   verificationLoopAppendPrompt,
 } from '@/config/ompSettings'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
@@ -198,5 +199,28 @@ describe('设置项默认值', () => {
     const settings = useOmpSettingsStore()
     expect(settings.outputLanguage).toBe('zh')
     expect(OMP_OUTPUT_LANGUAGES).toEqual(['zh', 'en'])
+  })
+
+  it('ask 提示词覆写 grilling 等技能走 ask 表单，视觉与表达提示词包含 SVG 和截图引导', () => {
+    expect(askToolAppendPrompt('zh')).toContain('grilling')
+    expect(askToolAppendPrompt('en')).toContain('grilling')
+    expect(communicationAppendPrompt('zh')).toContain('```svg')
+    expect(communicationAppendPrompt('en')).toContain('```svg')
+    expect(verificationLoopAppendPrompt('zh')).toContain('Markdown 图片')
+    expect(verificationLoopAppendPrompt('en')).toContain('Markdown image')
+  })
+
+  it('子代理模型策略按全局优先解析（follow-main / fixed / custom）', () => {
+    expect(resolveSubagentModelOverrides('follow-main', 'other/m', ['scout'], 'zhipu/glm-5.4')).toEqual({
+      '*': 'zhipu/glm-5.4',
+    })
+    expect(resolveSubagentModelOverrides('fixed', '@slow', ['scout'], 'zhipu/glm-5.4')).toEqual({
+      '*': '@slow',
+    })
+    expect(resolveSubagentModelOverrides('custom', '@slow', ['scout', 'reviewer'], 'zhipu/glm-5.4')).toEqual({
+      scout: 'zhipu/glm-5.4',
+      reviewer: 'zhipu/glm-5.4',
+    })
+    expect(resolveSubagentModelOverrides('custom', '', [], 'zhipu/glm-5.4')).toEqual({})
   })
 })

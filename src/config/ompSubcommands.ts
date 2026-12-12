@@ -26,7 +26,7 @@ export interface OmpSubcommandGroup {
 }
 
 /** 清单版本：对应整理时参考的 omp 版本，升级 omp 后如子命令有变需同步更新 */
-export const OMP_SUBCOMMAND_CATALOG_VERSION = '18.1'
+export const OMP_SUBCOMMAND_CATALOG_VERSION = '19.5'
 
 /** 父命令名（小写）→ 子命令清单 */
 export const OMP_SUBCOMMAND_GROUPS: Record<string, OmpSubcommandGroup> = {
@@ -84,9 +84,22 @@ export const OMP_SUBCOMMAND_GROUPS: Record<string, OmpSubcommandGroup> = {
     command: 'compact',
     aboutKey: 'omp.compactAbout',
     subcommands: [
-      { name: 'soft', args: '[focus]', usageKey: 'omp.compactUsageSoft' },
       { name: 'remote', args: '[focus]', usageKey: 'omp.compactUsageRemote' },
-      { name: 'snapcompact', args: '[focus]', usageKey: 'omp.compactUsageSnapcompact' },
+      { name: 'snapcompact', args: '', usageKey: 'omp.compactUsageSnapcompact' },
+      { name: 'handoff', args: '[focus]', usageKey: 'omp.compactUsageHandoff' },
+      { name: 'spotlight', args: '[focus]', usageKey: 'omp.compactUsageSpotlight' },
+      { name: 'shake', args: '', usageKey: 'omp.compactUsageShake' },
+      { name: 'smolscan', args: '[focus]', usageKey: 'omp.compactUsageSmolscan' },
+      { name: 'soft', args: '[focus]', usageKey: 'omp.compactUsageSoft' },
+    ],
+  },
+  shake: {
+    command: 'shake',
+    aboutKey: 'omp.shakeAbout',
+    subcommands: [
+      { name: 'elide', args: '', usageKey: 'omp.shakeUsageElide' },
+      { name: 'images', args: '', usageKey: 'omp.shakeUsageImages' },
+      { name: 'thinking', args: '', usageKey: 'omp.shakeUsageThinking' },
     ],
   },
 }

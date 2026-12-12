@@ -130,6 +130,8 @@ interface PluginDetailRow {
   skillCount: number
   enabledFeatures: string[]
   availableFeatures: string[]
+  managedBy?: string
+  isLinked?: boolean
 }
 
 const view = ref<ViewKey>('installed')
@@ -751,6 +753,8 @@ function npmDetailOf(entry: PluginNpmEntry): PluginDetailRow {
     skillCount: entry.skillCount,
     enabledFeatures: entry.enabledFeatures,
     availableFeatures: entry.availableFeatures,
+    managedBy: entry.managedBy,
+    isLinked: entry.isLinked,
   }
 }
 

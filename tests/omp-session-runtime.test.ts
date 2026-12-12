@@ -9,13 +9,13 @@ const bridge = vi.hoisted(() => ({
 const commands = vi.hoisted(() => ({
   startAgent: vi.fn(async () => undefined),
   stopAgent: vi.fn(async () => undefined),
-  sendAgentInput: vi.fn(async ({ tabId, line }: { tabId: string; line: string }) => {
+  sendAgentInput: vi.fn(async (tabId: string, line: string) => {
     const message = JSON.parse(line) as { id?: string }
     if (!message.id) return
     queueMicrotask(() => {
       bridge.handlers['omp-frame']?.({
         tabId,
-        frame: JSON.stringify({ type: 'response', id: message.id, result: {} }),
+        frame: JSON.stringify({ type: 'response', id: message.id, success: true, result: {} }),
       })
     })
   }),
@@ -173,6 +173,32 @@ describe('OmpSession runtime 生命周期', () => {
     await pending
     expect(done).toBe(true)
     expect(session.isDisposed).toBe(true)
+  })
+
+  it('冷启动握手与待发 prompt 排队期间 isStarting 为 true，就绪或关闭后回落 false', async () => {
+    const session = new OmpSession('starting-guard')
+    expect(session.isStarting).toBe(false)
+
+    await session.start({ cwd: 'C:/work' })
+    expect(session.isStarting).toBe(true)
+
+    let releaseInit!: () => void
+    session.setInitialLoadPromise(new Promise<void>((resolve) => {
+      releaseInit = resolve
+    }))
+    const promptTask = session.prompt('你好')
+    // 收到 ready 帧后仍卡在 initialLoadPromise 上：pendingInputs > 0，isStarting 保持 true
+    emitFrame('starting-guard', { type: 'ready' })
+    expect(session.isReady).toBe(true)
+    expect(session.isStarting).toBe(true)
+
+    releaseInit()
+    await promptTask
+    expect(session.isStarting).toBe(false)
+    expect(session.state.status.awaitingResponse).toBe(true)
+
+    session.dispose()
+    expect(session.isStarting).toBe(false)
   })
 })
 

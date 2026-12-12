@@ -3,7 +3,7 @@
 //!
 //! workflow actor 也复用这里的进程生命周期；普通标签仍只通过 `omp-frame` /
 //! `omp-log` / `omp-exit` 与前端通信，带保留前缀的 actor 则额外交给 Rust observer。
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
@@ -157,6 +157,8 @@ pub struct AgentStartOptions {
     /// 写入「已装的全部 `team-` 团队型子智能体 − 这份名单」，其余团成员在本会话
     /// 不可见。只收窄 `team-` 前缀，用户手写与散装导入的角色不受影响。
     pub expert_agents: Option<Vec<String>>,
+    /// 本会话的子代理模型覆写（键 `"*"` 展开为全部已发现子智能体，用于「同主模型」与「统一指定模型」）。
+    pub agent_model_overrides: Option<BTreeMap<String, String>>,
     /// 本会话允许加载的 MCP 服务器名（白名单）。
     ///
     /// Rust 端反算成 `--config` overlay 的 `disabledExtensions`：写入
@@ -175,6 +177,8 @@ pub struct AgentStartOptions {
     pub remote_workspace: Option<String>,
     /// 用户已确认接管残留锁时才为 true。
     pub remote_force: Option<bool>,
+    /// 跨项目协作派生深度（普通桌面会话为 0；由 A 会话拉起的 B 会话为 1，不再挂载跨项目工具防循环）。
+    pub cross_session_depth: u32,
 }
 
 #[derive(Serialize, Clone)]
@@ -720,39 +724,43 @@ pub(crate) fn start_agent_process(
             return Err(format!("未知的审批模式：{mode}"));
         }
     }
-    // 路径护栏：把内嵌的扩展脚本挂进这个 omp 进程，允许列表走 env。
-    // 远端会话的护栏扩展是本机绝对路径，不可挂载；审批与 MCP 名单同样
-    // 以远端配置为准，不在本机生成 overlay 后试图让远端读取。
-    let guard_env: Vec<(&str, &str)> = if remote_host.is_some() {
-        Vec::new()
-    } else {
-        match crate::path_guard::normalize_guard_paths(options.guard_paths.as_deref()) {
-            Some(json) => {
-                let extension = crate::path_guard::ensure_extension(&app)?;
-                args.push(crate::path_guard::extension_flag(&extension));
-                // 护栏「配了却不生效」最难查，这里留一条可 grep 的记录：扩展挂了没、允许了几条
-                let count = serde_json::from_str::<Vec<String>>(json)
-                    .map(|list| list.len())
-                    .unwrap_or(0);
-                let locale = options
-                    .guard_locale
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty());
-                log::info!(
-                    "路径护栏已挂载 tab={tab_id} 扩展={} 允许路径 {count} 条 语言={}",
-                    extension.display(),
-                    locale.unwrap_or("(默认中文)")
-                );
-                let mut env = vec![(crate::path_guard::GUARD_ENV_KEY, json)];
-                if let Some(locale) = locale {
-                    env.push((crate::path_guard::GUARD_LOCALE_ENV_KEY, locale));
-                }
-                env
+    // 路径护栏与跨项目协作扩展：把内嵌扩展脚本挂进本机 omp 进程，配置走 env。
+    // 远端会话无法挂载本机绝对路径扩展；workflow actor 属内部步骤执行器，不挂跨项目工具。
+    let mut extra_env_owned: Vec<(String, String)> = Vec::new();
+    if remote_host.is_none() {
+        if let Some(json) = crate::path_guard::normalize_guard_paths(options.guard_paths.as_deref()) {
+            let extension = crate::path_guard::ensure_extension(&app)?;
+            args.push(crate::path_guard::extension_flag(&extension));
+            let count = serde_json::from_str::<Vec<String>>(json)
+                .map(|list| list.len())
+                .unwrap_or(0);
+            let locale = options
+                .guard_locale
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            log::info!(
+                "路径护栏已挂载 tab={tab_id} 扩展={} 允许路径 {count} 条 语言={}",
+                extension.display(),
+                locale.unwrap_or("(默认中文)")
+            );
+            extra_env_owned.push((crate::path_guard::GUARD_ENV_KEY.to_string(), json.to_string()));
+            if let Some(locale) = locale {
+                extra_env_owned.push((
+                    crate::path_guard::GUARD_LOCALE_ENV_KEY.to_string(),
+                    locale.to_string(),
+                ));
             }
-            None => Vec::new(),
         }
-    };
+        if !is_workflow_actor_tab_id(&tab_id) {
+            if let Some((ext_path, env_pairs)) =
+                crate::cross_session::spawn_attachment(app, &tab_id, options.cross_session_depth)
+            {
+                args.push(crate::path_guard::extension_flag(&ext_path));
+                extra_env_owned.extend(env_pairs);
+            }
+        }
+    }
     // 本机路径护栏未挂载；远端沿用服务器自己的规则，静默降级会误导用户。
     if remote_host.is_some() {
         log::info!("远程会话未挂载本机路径护栏，审批与项目规则以远端为准 tab={tab_id}");
@@ -803,6 +811,15 @@ pub(crate) fn start_agent_process(
         None
     } else {
         crate::approval_overlay::task_max_concurrency_for_session(workspace)
+    };
+    // 子智能体模型覆写：支持「同主模型」动态跟随与「统一指定模型」，不污染用户 config.yml。
+    let agent_model_overrides = if remote_host.is_some() {
+        BTreeMap::new()
+    } else {
+        crate::approval_overlay::agent_model_overrides_for_session(
+            options.agent_model_overrides.as_ref(),
+            workspace,
+        )
     };
     if let Some(allowed) = options.allowed_tools {
         if allowed.is_empty() {
@@ -902,7 +919,8 @@ pub(crate) fn start_agent_process(
             || memory_off
             || !disabled_extensions.is_empty()
             || !disabled_agents.is_empty()
-            || task_max_concurrency.is_some())
+            || task_max_concurrency.is_some()
+            || !agent_model_overrides.is_empty())
     {
         // overlay 必须先落盘：omp 对 --config 是严格加载，文件缺失直接拒绝启动。
         // 写失败就得让会话启动失败——静默回落会让界面宣称的档位与引擎实际不符。
@@ -917,6 +935,7 @@ pub(crate) fn start_agent_process(
             &disabled_agents,
             &disabled_extensions,
             task_max_concurrency,
+            &agent_model_overrides,
         )?;
         args.push("--config".into());
         args.push(path.to_string_lossy().to_string());
@@ -975,7 +994,11 @@ pub(crate) fn start_agent_process(
             Some(remote_host::lock_dir(&remote.workspace).as_str()),
         )
     } else {
-        spawn_omp_session(&arg_refs, workspace, proxy_url, &guard_env)
+        let extra_env_refs: Vec<(&str, &str)> = extra_env_owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        spawn_omp_session(&arg_refs, workspace, proxy_url, &extra_env_refs)
     } {
         Ok(spawned) => spawned,
         Err(error) => {
@@ -1291,12 +1314,15 @@ pub async fn agent_start(
     guard_paths: Option<String>,
     guard_locale: Option<String>,
     approval_mode: Option<String>,
+    agent_model_overrides: Option<BTreeMap<String, String>>,
     expert_agents: Option<Vec<String>>,
     mcp_allowed: Option<Vec<String>>,
     remote_host_id: Option<String>,
     remote_workspace: Option<String>,
     remote_force: Option<bool>,
 ) -> Result<(), String> {
+    // 若启动期受管工作流插件仍在异步落位，最多短暂等待后再起 omp 会话。
+    crate::managed_workflow_plugin::wait_startup_ready(std::time::Duration::from_secs(5)).await;
     // tab_id 会被 move 进 AgentStartOptions，observer 闭包需要自己那份
     let remote_tab = tab_id.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -1342,11 +1368,13 @@ pub async fn agent_start(
                 guard_paths,
                 guard_locale,
                 approval_mode,
+                agent_model_overrides,
                 expert_agents,
                 mcp_allowed,
                 remote_host_id,
                 remote_workspace,
                 remote_force,
+                cross_session_depth: 0,
             },
             observers,
         )

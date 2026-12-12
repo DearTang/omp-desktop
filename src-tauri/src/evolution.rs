@@ -43,6 +43,9 @@ const AUTO_MIN_SESSIONS: usize = 3;
 const AUTO_MIN_DAYS: usize = 3;
 /// 单轮自动写入上限：一次刷满预算会让 AGENTS.evolved.md 变成噪声
 const AUTO_MAX_WRITES: usize = 3;
+/// 会话解析器版本号：当版本提取、噪声过滤、纠偏对采集或调用基数统计升级时递增，
+/// 首次扫描会自动重扫旧缓存文件刷新字段，避免残留旧缓存。
+const PARSER_VERSION: u8 = 6;
 
 /// 上下文文件预算：写入后超限即拒绝
 const BUDGET_USER_LINES: usize = 150;
@@ -83,6 +86,9 @@ pub struct EvolutionState {
     /// 上次自动运行的失败原因；成功的自动运行会把它清空
     #[serde(default)]
     pub last_auto_error: String,
+    /// 留存历史会话汇总的每日工具调用基数（键：`"YYYY-MM-DD|<omp主版本>"`），供发生率成效统计使用
+    #[serde(default)]
+    pub daily_tool_calls: BTreeMap<String, usize>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
@@ -90,6 +96,14 @@ pub struct EvolutionState {
 pub struct FileStamp {
     pub size: u64,
     pub mtime_ms: i64,
+    #[serde(default)]
+    pub parser_version: u8,
+    /// 上次解析产出的有效失败条数：0 表示“干净会话”，下次即使 raw.jsonl 中无行也可直接命中缓存
+    #[serde(default)]
+    pub record_count: usize,
+    /// 该会话内按 `"YYYY-MM-DD|<omp主版本>"` 统计的 shell/MCP 工具总调用次数（缓存命中时直接复用）
+    #[serde(default)]
+    pub daily_calls: BTreeMap<String, usize>,
 }
 
 /// 一条失败记录（已脱敏、已归一）
@@ -111,11 +125,14 @@ pub struct FailureRecord {
     /// 扫描时的桌面应用构建 ID
     #[serde(default)]
     pub app_build: String,
+    /// 同会话紧随该失败后 1~2 次同类工具调用执行成功的替代命令（脱敏限长）
+    #[serde(default)]
+    pub recovery_cmd: String,
 }
 
 /// 聚合后的候选（前端蒸馏的输入）
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Candidate {
     pub fp: String,
     pub occurrences: usize,
@@ -124,6 +141,15 @@ pub struct Candidate {
     pub first_seen: i64,
     pub last_seen: i64,
     pub samples: Vec<CandidateSample>,
+    /// 该指纹全部匹配记录的去重非空工作区列表（不限于前 3 条 samples），用于精确判定项目级共识目录
+    #[serde(default)]
+    pub cwds: Vec<String>,
+    /// 问题分类：`app_env`（应用/环境/工具诊断）或 `session_habit`（会话行为习惯）
+    #[serde(default)]
+    pub issue_category: String,
+    /// 当 `issue_category == "app_env"` 时的诊断目标（如 `mcp:<tool>`、`missing_exec`、`port_conflict`）
+    #[serde(default)]
+    pub diagnostic_target: String,
     /// 候选包含版本未知的旧记录，不能断言已完成版本过滤
     #[serde(default)]
     pub unknown_version_included: bool,
@@ -142,6 +168,9 @@ pub struct CandidateSample {
     /// 扫描时的桌面应用构建 ID
     #[serde(default)]
     pub app_build: String,
+    /// 同会话紧随该失败之后改写并执行成功的替代命令
+    #[serde(default)]
+    pub recovery_cmd: String,
 }
 
 #[derive(Serialize)]
@@ -170,7 +199,7 @@ pub struct ScanResult {
 
 /// 规则应用前后的失败统计。只描述相关性，不证明因果。
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct RuleImpact {
     pub before_count: usize,
     pub after_count: usize,
@@ -181,6 +210,42 @@ pub struct RuleImpact {
     /// 窗口内经过的自然日数，含没有失败的日子（各最多 7）
     pub before_days: usize,
     pub after_days: usize,
+    /// 规则应用前 7 天内的同类工具总调用数（0 表示尚无调用基数，回落日均次数）
+    pub before_calls: usize,
+    /// 规则应用后观察期内的同类工具总调用数
+    pub after_calls: usize,
+    /// 应用前每千次工具调用失败率
+    pub before_per_1k: f64,
+    /// 应用后每千次工具调用失败率
+    pub after_per_1k: f64,
+    /// 按发生率计算的降幅百分比（正数表示下降；调用基数不足或观察期未满时为 null）
+    pub rate_change_percent: Option<f64>,
+    /// 健康度代谢建议：`insufficient` | `effective` | `stale_zero` | `ineffective`
+    pub health: String,
+}
+
+/// 升级为 omp TTSR 流规则时的预览与历史命令回测结果
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct TtsrPreview {
+    pub suggestion_id: String,
+    pub name: String,
+    pub scope: String,
+    pub condition: String,
+    pub body: String,
+    pub target_path: String,
+    pub match_count: usize,
+    pub scanned_commands: usize,
+    pub matched_samples: Vec<String>,
+}
+
+/// 升级为 omp TTSR 流规则后的落盘结果
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct TtsrPromoteResult {
+    pub suggestion_id: String,
+    pub target_path: String,
+    pub removed_from_evolved: bool,
 }
 
 /// 蒸馏产物：一条待确认的规则
@@ -209,6 +274,9 @@ pub struct Suggestion {
     /// 实际写入的文件绝对路径
     #[serde(default)]
     pub target_path: String,
+    /// 项目级建议对应的目标工作区目录（保存草案或超预算降级时留存，供人工接受时精准落盘）
+    #[serde(default)]
+    pub target_cwd: String,
     /// 插入后的行号（1 起）；「停用」靠它回到原锚点附近
     #[serde(default)]
     pub line_no: usize,
@@ -221,6 +289,9 @@ pub struct Suggestion {
     /// 应用时的 omp 版本；旧记录可能为空
     #[serde(default)]
     pub applied_omp_version: String,
+    /// 若已升级为 omp TTSR 流规则，记录对应 `learned-*.md` 绝对路径
+    #[serde(default)]
+    pub ttsr_path: String,
     /// 读取建议时按原始记录计算，不落盘
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub impact: Option<RuleImpact>,
@@ -243,13 +314,15 @@ pub struct SuggestionsFile {
 /// 全是确定性字符串匹配（与 `redact.rs` 同口径：不引 regex 依赖）。
 pub(crate) fn is_noise(error: &str) -> bool {
     const PATTERNS: &[&str] = &[
-        // 网络
+        // 网络 / 远端连接中断
         "etimedout",
         "econnrefused",
         "eai_again",
         "socket hang up",
         "fetch failed",
         "econnreset",
+        "connection_lost",
+        "连接中断或进程被信号终止",
         // 限流 / 鉴权
         "rate limit",
         "quota",
@@ -257,20 +330,31 @@ pub(crate) fn is_noise(error: &str) -> bool {
         "invalid api key",
         "unauthorized",
         "forbidden",
-        // 中断 / 超时
+        // 中断 / 超时（避免用宽泛的 "timeout " 误杀 `--timeout` 参数校验错或长驻服务禁 timeout 提示）
         "aborted",
         "interrupted",
         "canceled",
         "cancelled",
         "用户中止",
         "timed out",
-        // 编译 / 类型（代码问题，不是工具习惯）
+        "timeouterror",
+        "request timeout",
+        "connection timeout",
+        "read timeout",
+        "gateway timeout",
+        "timeout after",
+        // 编译 / 类型 / 测试断言（正常研发过程，不是工具习惯）
         "error ts",
         "syntaxerror",
         "error[",
+        "assertionerror",
+        "assertion failed",
+        "panicked at",
+        "expected [",
     ];
     let text = error.to_ascii_lowercase();
     PATTERNS.iter().any(|pattern| text.contains(pattern))
+        || (text.contains("timeout") && text.contains("exceeded"))
 }
 
 /// 只有这些工具的错误才可能沉淀成"环境/命令用法"规则
@@ -281,21 +365,224 @@ pub(crate) fn is_shell_tool(tool: &str) -> bool {
     )
 }
 
-/// 命令指纹：把「参数不同的同一种用法」归并成一类。
-///
-/// 例：`dir | head`、`ls | head`、`cat x | head` → 同一指纹
-/// （规则是「管道接 head」，不是具体哪个命令）。
-pub(crate) fn fingerprint(command: &str) -> String {
+/// MCP 工具名判定：仅收集明确的环境缺失或参数校验失败，排除网络/业务波动。
+fn is_mcp_tool(tool: &str) -> bool {
+    tool.to_ascii_lowercase().starts_with("mcp__")
+}
+
+fn is_mcp_actionable_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    let missing_exec = lower.contains("could not find")
+        && (lower.contains("executable")
+            || lower.contains("chrome")
+            || lower.contains("browser"));
+    let bad_args = lower.contains("validationerror")
+        || lower.contains("validation failed")
+        || lower.contains("missing required argument")
+        || lower.contains("unknown option")
+        || lower.contains("invalid argument")
+        || lower.contains("unrecognized key");
+    missing_exec || bad_args
+}
+
+/// 纯端口/进程状态探活命令返回 `(no output)` 时，退出码 1 代表“当前无监听/无匹配”，
+/// 属于正常探测结果而非工具用法故障。注意保留 `ls | grep`、`find | grep`、`cd && grep` 等源码检索错误。
+pub(crate) fn is_probe_no_output(command: &str, err: &str) -> bool {
+    if classify_error(err) != "no_output" {
+        return false;
+    }
+    let lower = command.to_ascii_lowercase();
+    if lower.contains("get-nettcpconnection")
+        || lower.contains("get-process")
+        || lower.contains("test-netconnection")
+    {
+        return true;
+    }
+    if lower.contains('|') && (lower.contains("grep") || lower.contains("findstr")) {
+        let head = lower.split('|').next().unwrap_or("").trim();
+        return head.starts_with("netstat")
+            || head.starts_with("ss ")
+            || head == "ss"
+            || head.starts_with("lsof")
+            || head.starts_with("tasklist")
+            || head.starts_with("pgrep")
+            || head.starts_with("ps ");
+    }
+    false
+}
+
+/// 内部 QA 上报命令（`report_issue`）以及仅输出三位 HTTP 状态码或 `端口:状态码` 的 `curl` 探活失败，
+/// 均不属于用户开发习惯，直接排除以免污染候选列表。
+pub(crate) fn is_internal_or_status_probe(command: &str, err: &str) -> bool {
+    let first_tok = command.split_whitespace().next().unwrap_or("");
+    if first_tok.eq_ignore_ascii_case("report_issue") {
+        return true;
+    }
+    let lower = command.to_ascii_lowercase();
+    if lower.contains("curl") {
+        let trimmed = err.trim();
+        let is_three_digits =
+            trimmed.len() == 3 && trimmed.bytes().all(|byte| byte.is_ascii_digit());
+        let is_port_status = trimmed
+            .split_once(':')
+            .map(|(port, code)| {
+                !port.is_empty()
+                    && port.bytes().all(|byte| byte.is_ascii_digit())
+                    && code.len() == 3
+                    && code.bytes().all(|byte| byte.is_ascii_digit())
+            })
+            .unwrap_or(false);
+        if is_three_digits || is_port_status {
+            return true;
+        }
+    }
+    false
+}
+
+/// 常规研发测试/构建命令（如 vitest、cargo test、tsc）：
+/// 业务代码红灯不是“坏习惯”，除非错误本身属于明确的环境/工具用法问题（如命令不存在、管道无输出）。
+pub(crate) fn is_dev_noise_command(command: &str, err: &str) -> bool {
+    const DEV_CMDS: &[&str] = &[
+        "vitest",
+        "jest",
+        "pytest",
+        "cargo test",
+        "cargo check",
+        "cargo clippy",
+        "pnpm test",
+        "npm test",
+        "vue-tsc",
+        "pnpm build",
+        "pnpm check",
+        "pnpm typecheck",
+        "eslint",
+    ];
+    let lower = command.to_ascii_lowercase();
+    let has_tsc_token = lower
+        .split(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '\'' | '"'))
+        .any(|tok| tok == "tsc");
+    if !has_tsc_token && !DEV_CMDS.iter().any(|needle| lower.contains(needle)) {
+        return false;
+    }
+    !matches!(
+        classify_error(err),
+        "not_found"
+            | "module_missing"
+            | "missing_exec"
+            | "port_busy"
+            | "service_mode"
+            | "no_output"
+            | "blocked"
+    )
+}
+
+/// 错误首行的确定性类别签名：把同命令骨架下的“环境/模块/端口/无输出/参数”错误区分开，
+/// 避免业务断言失败与真正工具陷阱撞进同一个指纹桶。
+pub(crate) fn classify_error(err: &str) -> &'static str {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("could not find google chrome")
+        || (lower.contains("could not find") && lower.contains("executable"))
+    {
+        return "missing_exec";
+    }
+    if lower.contains("already accepts connections")
+        || lower.contains("eaddrinuse")
+        || lower.contains("address already in use")
+    {
+        return "port_busy";
+    }
+    if lower.contains("require a service name") || lower.contains("service mode") {
+        return "service_mode";
+    }
+    if lower.contains("cannot find module")
+        || lower.contains("cjs/loader")
+        || lower.contains("err_module_not_found")
+        || lower.contains("enoent")
+    {
+        return "module_missing";
+    }
+    if lower.contains("不是内部或外部命令")
+        || lower.contains("command not found")
+        || lower.contains("no such file or directory")
+        || lower.contains("系统找不到指定的路径")
+        || lower.contains("系统找不到指定的文件")
+    {
+        return "not_found";
+    }
+    if lower.contains("unsupported option")
+        || lower.contains("unknown option")
+        || lower.contains("missing required argument")
+        || lower.contains("validation failed")
+        || lower.contains("validationerror")
+        || lower.contains("无法识别")
+        || lower.contains("缺少终止符")
+        || lower.contains("缺少变量名称")
+        || lower.contains("意外的标记")
+        || lower.contains("missing the terminator")
+        || lower.contains("unexpected token")
+    {
+        return "invalid_arg";
+    }
+    if lower.trim() == "(no output)" || lower.contains("(no output)") {
+        return "no_output";
+    }
+    if lower.contains("blocked by") {
+        return "blocked";
+    }
+    "other"
+}
+
+fn command_key(command: &str) -> String {
     let collapsed = collapse_whitespace(command);
     let normalized = normalize_tokens(&strip_quoted(&collapsed));
     let ops = shell_skeleton(&normalized);
     let tools = piped_tools(&normalized);
-    let key = if ops.is_empty() && tools.is_empty() {
-        normalized.clone()
+    if ops.is_empty() && tools.is_empty() {
+        normalized
     } else {
         format!("{ops}|{tools}")
-    };
+    }
+}
+
+/// 命令指纹：把「参数不同的同一种用法」归并成一类。
+///
+/// 例：`dir | head`、`ls | head`、`cat x | head` → 同一指纹
+/// （规则是「管道接 head」，不是具体哪个命令）。
+///
+/// 生产路径一律用 `fingerprint_for`（带错误特征）；这个不带特征的版本
+/// 只用来验证 `command_key` 的归并契约。
+#[cfg(test)]
+pub(crate) fn fingerprint(command: &str) -> String {
+    let key = command_key(command);
     format!("{}::{}", key, fnv1a_base36(&key))
+}
+
+/// 命令 + 错误特征复合指纹：防止同一命令骨架把毫不相干的错误原因撞进同一个桶。
+pub(crate) fn fingerprint_for(command: &str, err: &str) -> String {
+    let key = format!("{}#{}", command_key(command), classify_error(err));
+    format!("{}::{}", key, fnv1a_base36(&key))
+}
+
+/// 判定指纹是否落在未识别的 `#other` 大杂烩桶中：
+/// 无人审核的自动路径仅放行明确归类的错误模式，`#other` 保留给人工扫描审阅。
+///
+/// 按结构解析 `<命令骨架>#<错误特征>::<hash>`，不能对整串做 `contains`：
+/// 命令正文本身含 `#other::` 时会被当成未知桶误过滤。
+pub(crate) fn is_unknown_error_fp(fp: &str) -> bool {
+    fp.rsplit_once("::")
+        .and_then(|(key, _)| key.rsplit_once('#'))
+        .is_some_and(|(_, class)| class == "other")
+}
+
+/// 自动路径只放行「已归入明确错误类别（排除 `#other`）」且属于「会话行为习惯（`session_habit`）」的候选；
+/// 应用/环境诊断（`app_env`，如缺 Chrome、故障 MCP、端口冲突）留在面板诊断区提示修环境或手动兜底。
+fn filter_auto_candidates(candidates: Vec<Candidate>) -> Vec<Candidate> {
+    candidates
+        .into_iter()
+        .filter(|candidate| {
+            !is_unknown_error_fp(&candidate.fp) && candidate.issue_category != "app_env"
+        })
+        .collect()
 }
 
 /// 管道 / 重定向后实际用到的工具名（去掉参数与数字）。
@@ -426,15 +713,129 @@ fn to_base36(mut value: u32) -> String {
     String::from_utf8(buf).unwrap_or_default()
 }
 
-/// 只取错误首行并截断：错误正文可能上万字符，且多行里只有首行是签名。
+/// 取错误文本的第一条非空行并截断：跳过前导空行（如 vitest 输出），避免空签名绕过噪声过滤。
 pub(crate) fn first_line_limited(text: &str) -> String {
-    let line = text.lines().next().unwrap_or("").trim();
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    truncate_error_line(line)
+}
+
+fn truncate_error_line(line: &str) -> String {
     let line = line.trim_start_matches("Error: ").trim();
     if line.chars().count() <= MAX_TEXT_CHARS {
         return line.to_string();
     }
     let cut: String = line.chars().take(MAX_TEXT_CHARS).collect();
     format!("{cut}…")
+}
+
+/// 取脱敏后错误正文的前 12 行（上限 1200 字符）供噪声检测使用：
+/// Node 24 等运行时会在真正的 `Timeout`/`fetch failed`/`ECONNREFUSED` 之前固定打印 3 行定位头，
+/// 只扫第 1 行会让瞬态网络和超时噪声集体漏网。
+fn noise_sample(text: &str) -> String {
+    const MAX_LINES: usize = 12;
+    const MAX_CHARS: usize = 1200;
+    let mut out = String::new();
+    let mut chars = 0usize;
+    let mut lines = 0usize;
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if lines >= MAX_LINES || chars >= MAX_CHARS {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+            chars += 1;
+        }
+        let remain = MAX_CHARS.saturating_sub(chars);
+        let piece: String = trimmed.chars().take(remain).collect();
+        chars += piece.chars().count();
+        out.push_str(&piece);
+        lines += 1;
+    }
+    out
+}
+
+fn is_caret_line(line: &str) -> bool {
+    !line.is_empty() && line.chars().all(|ch| matches!(ch, '^' | '~' | '-' | ' '))
+}
+
+/// 识别脚本文件定位行（如 `file:///F:/tmp/a.mjs:117`、`F:\tmp\a.js:12`、`node:internal/...:107`）。
+fn is_source_location_header(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    if lower.starts_with("node:internal/") {
+        return true;
+    }
+    let has_script_ext = [".mjs:", ".js:", ".cjs:", ".ts:", ".mts:", ".cts:", ".ps1:"]
+        .iter()
+        .any(|ext| lower.contains(ext));
+    if !has_script_ext && !lower.starts_with("file:///") {
+        return false;
+    }
+    // 末尾应为 `:行号`（可带 `:列号`），避免误判包含脚本路径的普通错误句
+    lower
+        .rsplit_once(':')
+        .map(|(_, tail)| !tail.is_empty() && tail.bytes().all(|byte| byte.is_ascii_digit()))
+        .unwrap_or(false)
+}
+
+fn is_stack_boilerplate_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    is_source_location_header(line)
+        || lower.starts_with("triggeruncaughtexception")
+        || lower == "throw err;"
+        || lower == "throw er;"
+        || lower.starts_with("traceback (most recent call last):")
+        || lower.starts_with("at ")
+        || lower.starts_with("at line:")
+        || line.starts_with("所在位置 ")
+        || line.starts_with("+ ")
+        || line == "+"
+        || lower.starts_with("file \"")
+        || lower.starts_with("node.js v")
+        || lower.starts_with("[took ")
+        || lower.starts_with("[exit code ")
+        || is_caret_line(line)
+}
+
+/// 从多行错误文本中提取最有信息量的摘要行：
+/// 跳过 Node 脚本文件行号头及其紧跟的源码摘录与 `^` 指示行、PowerShell 定位与 `+ ` 回显行、Python Traceback 等外壳行，
+/// 直达真正包含错误原因的行；若全为外壳行则回落 `first_line_limited`。
+pub(crate) fn extract_error_summary(text: &str) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let mut index = 0usize;
+    while index < lines.len() {
+        let line = lines[index];
+        // Node/ESM 报错常见固定结构：`<file:line>` → `<1~2 行脚本源码>` → `^` → `<真正 Error 行>`
+        if is_source_location_header(line) {
+            if let Some(offset) = lines[index + 1..]
+                .iter()
+                .take(4)
+                .position(|candidate| is_caret_line(candidate))
+            {
+                index += offset + 2;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        if is_stack_boilerplate_line(line) {
+            index += 1;
+            continue;
+        }
+        return truncate_error_line(line);
+    }
+    first_line_limited(text)
 }
 
 /// 凭据遮罩：写盘前执行，磁盘上永不出现明文凭据。
@@ -584,17 +985,35 @@ fn looks_assignment(key: &str) -> bool {
     KEYS.iter().any(|name| lower == *name)
 }
 
-/// 从会话文件中提取 `(callId → (tool, command))` 与失败结果。
-///
-/// 宽容解析：任何一行解析失败都跳过；缺 `isError` 时不判定为失败（保守）。
-pub(crate) fn parse_session_text(
+fn daily_call_key(ts: i64, omp_version: &str) -> String {
+    let day = day_of(ts);
+    if day.is_empty() {
+        return String::new();
+    }
+    format!("{day}|{}", major_version(omp_version))
+}
+
+/// 从会话文件中提取失败记录与按「自然日|主版本」累计的工具调用总数，
+/// 同时捕捉紧随失败后 1~2 次同类调用内改写并执行成功的 `recovery_cmd` 纠偏对。
+pub(crate) fn parse_session_with_stats(
     text: &str,
     file: &str,
     fallback_ts: i64,
     fallback_cwd: &str,
-) -> Vec<FailureRecord> {
-    let mut starts: HashMap<String, (String, String)> = HashMap::new();
-    let mut records = Vec::new();
+) -> (Vec<FailureRecord>, BTreeMap<String, usize>) {
+    struct PendingRecovery {
+        record_idx: usize,
+        is_mcp: bool,
+        tool_name: String,
+        failed_cmd: String,
+        failed_at_line: usize,
+        remaining_steps: u8,
+    }
+
+    let mut starts: HashMap<String, (String, String, usize)> = HashMap::new();
+    let mut records: Vec<FailureRecord> = Vec::new();
+    let mut daily_calls: BTreeMap<String, usize> = BTreeMap::new();
+    let mut pending: Vec<PendingRecovery> = Vec::new();
     // 会话头可能没有 runtime；先取文件里第一次出现的版本作为缺省值，
     // 后续无版本的行仍沿用真实来源，而不是猜成当前安装版本。
     let mut header_version = String::new();
@@ -608,7 +1027,7 @@ pub(crate) fn parse_session_text(
         }
     }
 
-    for line in text.lines() {
+    for (line_idx, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
@@ -635,13 +1054,35 @@ pub(crate) fn parse_session_text(
                 .get("toolName")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let command = data
-                .get("args")
-                .and_then(|args| args.get("command"))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if !call_id.is_empty() && !command.trim().is_empty() {
-                starts.insert(call_id.to_string(), (tool.to_string(), command.to_string()));
+            if call_id.is_empty() {
+                continue;
+            }
+            if is_shell_tool(tool) {
+                let command = data
+                    .get("args")
+                    .and_then(|args| args.get("command"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if !command.trim().is_empty() {
+                    starts.insert(
+                        call_id.to_string(),
+                        (tool.to_string(), command.to_string(), line_idx),
+                    );
+                }
+            } else if is_mcp_tool(tool) {
+                // MCP 工具只记工具名 + 排序后的参数键，避免把长 SQL 或凭据值带入命令串
+                let mut keys: Vec<String> = data
+                    .get("args")
+                    .and_then(Value::as_object)
+                    .map(|map| map.keys().cloned().collect())
+                    .unwrap_or_default();
+                keys.sort();
+                let summary = if keys.is_empty() {
+                    tool.to_string()
+                } else {
+                    format!("{tool} {}", keys.join(" "))
+                };
+                starts.insert(call_id.to_string(), (tool.to_string(), summary, line_idx));
             }
             continue;
         }
@@ -655,27 +1096,18 @@ pub(crate) fn parse_session_text(
         if message.get("role").and_then(Value::as_str) != Some("toolResult") {
             continue;
         }
-        // isError 缺键 != 成功，但也无法判定失败：按"非失败"处理
-        if message.get("isError").and_then(Value::as_bool) != Some(true) {
-            continue;
-        }
         let call_id = message
             .get("toolCallId")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let Some((tool, command)) = starts.get(call_id) else {
+        let Some((tool, command, start_line)) = starts.get(call_id) else {
             // 压缩/分支后起点可能已不在文件里：没有命令就无从归一，跳过
             continue;
         };
-        if !is_shell_tool(tool) {
-            continue;
-        }
-        let err_text = content_text(message.get("content"));
-        if err_text.trim().is_empty() {
-            continue;
-        }
-        let err = first_line_limited(&redact(&err_text));
-        if is_noise(&err) {
+        let start_line = *start_line;
+        let is_shell = is_shell_tool(tool);
+        let is_mcp = is_mcp_tool(tool);
+        if !is_shell && !is_mcp {
             continue;
         }
         let ts = value
@@ -683,22 +1115,122 @@ pub(crate) fn parse_session_text(
             .and_then(Value::as_str)
             .and_then(parse_rfc3339_ms)
             .unwrap_or(fallback_ts);
+        let omp_version = runtime_version(&value).unwrap_or_else(|| header_version.clone());
+        let call_key = daily_call_key(ts, &omp_version);
+        if !call_key.is_empty() {
+            *daily_calls.entry(call_key).or_insert(0) += 1;
+        }
+
+        let is_err = message.get("isError").and_then(Value::as_bool) == Some(true);
+        let redacted_cmd = first_line_limited(&redact(command));
+        if !is_err {
+            // 仅把「在失败结果出现之后新发起」的 1~2 次同类成功调用记为实证恢复命令，
+            // 排除同一轮并行发出的兄弟工具调用误配；MCP 要求同名工具才算参数改写。
+            pending.retain_mut(|item| {
+                if item.is_mcp != is_mcp || start_line <= item.failed_at_line {
+                    return true;
+                }
+                if is_mcp && item.tool_name != *tool {
+                    return true;
+                }
+                if !redacted_cmd.is_empty() && redacted_cmd != item.failed_cmd {
+                    if let Some(rec) = records.get_mut(item.record_idx) {
+                        if rec.recovery_cmd.is_empty() {
+                            rec.recovery_cmd = redacted_cmd.clone();
+                        }
+                    }
+                    return false;
+                }
+                item.remaining_steps = item.remaining_steps.saturating_sub(1);
+                item.remaining_steps > 0
+            });
+            continue;
+        }
+
+        // 同类工具再次失败也消耗追踪步数，避免把很晚之后的无关成功误当成恢复命令
+        pending.retain_mut(|item| {
+            if item.is_mcp == is_mcp {
+                item.remaining_steps = item.remaining_steps.saturating_sub(1);
+            }
+            item.remaining_steps > 0
+        });
+
+        let err_text = content_text(message.get("content"));
+        if err_text.trim().is_empty() {
+            continue;
+        }
+        let redacted_err = redact(&err_text);
+        if is_noise(&noise_sample(&redacted_err)) {
+            continue;
+        }
+        let err = extract_error_summary(&redacted_err);
+        if err.is_empty() || is_noise(&err) {
+            continue;
+        }
+        if is_shell
+            && (is_internal_or_status_probe(command, &err)
+                || is_dev_noise_command(command, &err)
+                || is_probe_no_output(command, &err))
+        {
+            continue;
+        }
+        if is_mcp && !is_mcp_actionable_error(&err) {
+            continue;
+        }
         let cwd = fallback_cwd.to_string();
+        let err_class = classify_error(&err);
+        // MCP 工具的环境缺失错误（如缺少 Chrome 可执行文件）与入参键名无关，只按工具名算指纹防止分裂；
+        // 通过 bash CLI 直接调用 `mcp__*` 且命中 `missing_exec` 时同样归并到工具首词，与直接 MCP 调用合流。
+        let shell_mcp_head = if is_shell && err_class == "missing_exec" {
+            command
+                .split_whitespace()
+                .next()
+                .filter(|head| is_mcp_tool(head))
+        } else {
+            None
+        };
+        let fp_command = if is_mcp && err_class != "invalid_arg" {
+            tool.as_str()
+        } else if let Some(head) = shell_mcp_head {
+            head
+        } else {
+            command.as_str()
+        };
+        let record_idx = records.len();
         records.push(FailureRecord {
             file: file.to_string(),
             ts,
             sid: session_id_of(file),
             cwd,
             tool: tool.clone(),
-            fp: fingerprint(command),
-            cmd: first_line_limited(&redact(command)),
+            fp: fingerprint_for(fp_command, &err),
+            cmd: redacted_cmd.clone(),
             err,
-            omp_version: runtime_version(&value).unwrap_or_else(|| header_version.clone()),
+            omp_version,
             app_build: crate::logging::app_build_id().to_string(),
+            recovery_cmd: String::new(),
+        });
+        pending.push(PendingRecovery {
+            record_idx,
+            is_mcp,
+            tool_name: tool.clone(),
+            failed_cmd: redacted_cmd,
+            failed_at_line: line_idx,
+            remaining_steps: 2,
         });
     }
 
-    records
+    (records, daily_calls)
+}
+
+/// 从会话文件中提取失败记录（保留既有签名供单测复用）。
+pub(crate) fn parse_session_text(
+    text: &str,
+    file: &str,
+    fallback_ts: i64,
+    fallback_cwd: &str,
+) -> Vec<FailureRecord> {
+    parse_session_with_stats(text, file, fallback_ts, fallback_cwd).0
 }
 
 fn runtime_version(value: &Value) -> Option<String> {
@@ -805,7 +1337,29 @@ pub(crate) fn aggregate_with(
     aggregate_filtered(records, rejected, thresholds, "", &[]).0
 }
 
-/// 当前 omp 版本已知时排除异版本记录；未知版本保留并标记，不能宣称过滤完成。
+/// 提取语义化版本号的主版本段（如 `19.5.1` -> `19`），无效格式返回空串。
+pub(crate) fn major_version(version: &str) -> &str {
+    let head = version.trim().split('.').next().unwrap_or("");
+    if !head.is_empty() && head.bytes().all(|byte| byte.is_ascii_digit()) {
+        head
+    } else {
+        ""
+    }
+}
+
+/// 按主版本比对（例如 `19.4.9` 与 `19.5.1` 视为兼容同一代 omp），
+/// 避免高频补丁升级导致 3 天阈值永远无法凑齐或中断 7 天观察期。
+fn same_major_version(left: &str, right: &str) -> bool {
+    let left_major = major_version(left);
+    let right_major = major_version(right);
+    if !left_major.is_empty() && !right_major.is_empty() {
+        left_major == right_major
+    } else {
+        left.trim() == right.trim()
+    }
+}
+
+/// 当前 omp 版本已知时按主版本过滤（排除跨主版本记录）；未知版本保留并标记，不能宣称过滤完成。
 /// 已应用（含停用）的指纹不再进入候选，但原始记录仍供成效统计使用。
 fn aggregate_filtered(
     records: &[FailureRecord],
@@ -818,6 +1372,7 @@ fn aggregate_filtered(
         occurrences: usize,
         sessions: BTreeSet<String>,
         days: BTreeSet<String>,
+        cwds: BTreeMap<String, String>,
         first_seen: i64,
         last_seen: i64,
         samples: Vec<CandidateSample>,
@@ -831,10 +1386,10 @@ fn aggregate_filtered(
         {
             continue;
         }
-        // 只有明确的异版本才排除；版本未知的记录保留并标记，避免静默漏掉旧客户端数据。
+        // 只排除明确的跨主版本记录；同主版本的小/补丁升级合并聚合，版本未知记录保留并标记。
         if !current_version.is_empty()
             && !record.omp_version.is_empty()
-            && record.omp_version != current_version
+            && !same_major_version(&record.omp_version, current_version)
         {
             continue;
         }
@@ -843,6 +1398,7 @@ fn aggregate_filtered(
             occurrences: 0,
             sessions: BTreeSet::new(),
             days: BTreeSet::new(),
+            cwds: BTreeMap::new(),
             first_seen: record.ts,
             last_seen: record.ts,
             samples: Vec::new(),
@@ -852,17 +1408,31 @@ fn aggregate_filtered(
         bucket.occurrences += 1;
         bucket.sessions.insert(record.sid.clone());
         bucket.days.insert(day_of(record.ts));
+        let trimmed_cwd = record.cwd.trim();
+        if !trimmed_cwd.is_empty() {
+            bucket
+                .cwds
+                .entry(normalize_cwd_key(trimmed_cwd))
+                .or_insert_with(|| trimmed_cwd.to_string());
+        }
         bucket.first_seen = bucket.first_seen.min(record.ts);
         bucket.last_seen = bucket.last_seen.max(record.ts);
+        let sample = CandidateSample {
+            cmd: record.cmd.clone(),
+            err: record.err.clone(),
+            ts: record.ts,
+            cwd: record.cwd.clone(),
+            omp_version: record.omp_version.clone(),
+            app_build: record.app_build.clone(),
+            recovery_cmd: record.recovery_cmd.clone(),
+        };
         if bucket.samples.len() < 3 {
-            bucket.samples.push(CandidateSample {
-                cmd: record.cmd.clone(),
-                err: record.err.clone(),
-                ts: record.ts,
-                cwd: record.cwd.clone(),
-                omp_version: record.omp_version.clone(),
-                app_build: record.app_build.clone(),
-            });
+            bucket.samples.push(sample);
+        } else if !sample.recovery_cmd.is_empty()
+            && bucket.samples.iter().all(|s| s.recovery_cmd.is_empty())
+        {
+            // 保证至少一条包含实证恢复命令的样本进入前 3 展示与蒸馏输入
+            bucket.samples[2] = sample;
         }
     }
 
@@ -873,15 +1443,22 @@ fn aggregate_filtered(
                 && bucket.sessions.len() >= thresholds.sessions
                 && bucket.days.len() >= thresholds.days
         })
-        .map(|(fp, bucket)| Candidate {
-            fp,
-            occurrences: bucket.occurrences,
-            sessions: bucket.sessions.len(),
-            days: bucket.days.len(),
-            first_seen: bucket.first_seen,
-            last_seen: bucket.last_seen,
-            samples: bucket.samples,
-            unknown_version_included: bucket.unknown_version,
+        .map(|(fp, bucket)| {
+            let (issue_category, diagnostic_target) =
+                classify_issue_category(&fp, &bucket.samples);
+            Candidate {
+                fp,
+                occurrences: bucket.occurrences,
+                sessions: bucket.sessions.len(),
+                days: bucket.days.len(),
+                first_seen: bucket.first_seen,
+                last_seen: bucket.last_seen,
+                samples: bucket.samples,
+                cwds: bucket.cwds.into_values().collect(),
+                issue_category,
+                diagnostic_target,
+                unknown_version_included: bucket.unknown_version,
+            }
         })
         .collect();
     out.sort_by(|a, b| b.occurrences.cmp(&a.occurrences).then(a.fp.cmp(&b.fp)));
@@ -896,28 +1473,124 @@ fn applied_fps(items: &[Suggestion]) -> Vec<String> {
         .collect()
 }
 
-/// 同指纹、同应用 omp 版本的原始记录；基线固定 7 天，观察期最多 7 天且只计已过去部分。
-fn rule_impact(item: &Suggestion, records: &[FailureRecord], last_scan_at: i64) -> RuleImpact {
-    rule_impact_at(
+/// 区分候选属于「应用/环境与工具诊断（`app_env`）」还是「会话行为习惯（`session_habit`）」。
+///
+/// 确定性口径：
+/// - `missing_exec`、MCP 工具重复报错（`mcp__*`）以及常驻开发端口冲突（`port_busy`）属于环境/工具底座问题；
+/// - 其余跨会话复现的命令用法、模块缺失、管道无输出与语法习惯属于会话行为问题。
+pub(crate) fn classify_issue_category(fp: &str, samples: &[CandidateSample]) -> (String, String) {
+    let err_class = fp
+        .rsplit_once("::")
+        .map(|(head, _)| head)
+        .unwrap_or(fp)
+        .rsplit_once('#')
+        .map(|(_, class)| class)
+        .unwrap_or("");
+    let mcp_head = samples
+        .iter()
+        .find_map(|sample| {
+            sample
+                .cmd
+                .split_whitespace()
+                .next()
+                .filter(|token| is_mcp_tool(token))
+        })
+        .or_else(|| {
+            fp.split(['#', ':', ' '])
+                .next()
+                .filter(|token| is_mcp_tool(token))
+        });
+
+    if let Some(mcp_tool) = mcp_head {
+        return ("app_env".to_string(), format!("mcp:{mcp_tool}"));
+    }
+    if err_class == "missing_exec" {
+        return ("app_env".to_string(), "missing_exec".to_string());
+    }
+    if err_class == "port_busy" {
+        return ("app_env".to_string(), "port_conflict".to_string());
+    }
+    ("session_habit".to_string(), String::new())
+}
+
+/// 统计给定时间窗口 `[start_ms, end_ms)` 内的自然日工具调用总次数，按应用 omp 主版本过滤。
+fn sum_window_calls(
+    daily_tool_calls: &BTreeMap<String, usize>,
+    start_ms: i64,
+    end_ms: i64,
+    applied_omp_version: &str,
+) -> usize {
+    if daily_tool_calls.is_empty() || end_ms <= start_ms {
+        return 0;
+    }
+    let Some(start_date) = chrono::DateTime::from_timestamp_millis(start_ms).map(|v| v.date_naive())
+    else {
+        return 0;
+    };
+    let Some(end_date) =
+        chrono::DateTime::from_timestamp_millis(end_ms.saturating_sub(1)).map(|v| v.date_naive())
+    else {
+        return 0;
+    };
+    let target_major = major_version(applied_omp_version);
+    let mut total = 0usize;
+    for (key, count) in daily_tool_calls {
+        let Some((day_str, major)) = key.split_once('|') else {
+            continue;
+        };
+        if !target_major.is_empty() && !major.is_empty() && major != target_major {
+            continue;
+        }
+        let Ok(date) = chrono::NaiveDate::parse_from_str(day_str, "%Y-%m-%d") else {
+            continue;
+        };
+        if date >= start_date && date <= end_date {
+            total = total.saturating_add(*count);
+        }
+    }
+    total
+}
+
+/// 同指纹、同应用 omp 主版本的原始记录与每千次调用发生率统计；基线固定 7 天，观察期最多 7 天。
+fn rule_impact(
+    item: &Suggestion,
+    records: &[FailureRecord],
+    daily_tool_calls: &BTreeMap<String, usize>,
+    last_scan_at: i64,
+) -> RuleImpact {
+    rule_impact_at_with_calls(
         item,
         records,
+        daily_tool_calls,
         chrono::Utc::now().timestamp_millis(),
         last_scan_at,
     )
 }
 
+#[cfg(test)]
 fn rule_impact_at(
     item: &Suggestion,
     records: &[FailureRecord],
     now: i64,
     last_scan_at: i64,
 ) -> RuleImpact {
+    rule_impact_at_with_calls(item, records, &BTreeMap::new(), now, last_scan_at)
+}
+
+fn rule_impact_at_with_calls(
+    item: &Suggestion,
+    records: &[FailureRecord],
+    daily_tool_calls: &BTreeMap<String, usize>,
+    now: i64,
+    last_scan_at: i64,
+) -> RuleImpact {
     const WINDOW_MS: i64 = 7 * 86_400_000;
-    let matched = |record: &FailureRecord| {
-        record.fp == item.fp
-            && record.ts < item.applied_at
-            && (item.applied_omp_version.is_empty()
-                || record.omp_version == item.applied_omp_version)
+    const STALE_AGE_MS: i64 = 30 * 86_400_000;
+    const MIN_RATE_CALLS: usize = 20;
+
+    let version_matches = |record: &FailureRecord| {
+        item.applied_omp_version.is_empty()
+            || same_major_version(&record.omp_version, &item.applied_omp_version)
     };
     let before_days = if item.applied_at <= 0 { 0 } else { 7 };
     let observed_through = now.min(last_scan_at);
@@ -935,9 +1608,16 @@ fn rule_impact_at(
             .unwrap_or(0);
         (observed_day.saturating_sub(applied_day) + 1).min(7) as usize
     };
+    let before_start = item.applied_at.saturating_sub(WINDOW_MS);
+    let after_end = item.applied_at.saturating_add(WINDOW_MS).min(now);
     let before_count = records
         .iter()
-        .filter(|record| matched(record) && record.ts >= item.applied_at.saturating_sub(WINDOW_MS))
+        .filter(|record| {
+            record.fp == item.fp
+                && record.ts < item.applied_at
+                && record.ts >= before_start
+                && version_matches(record)
+        })
         .count();
     let after_count = records
         .iter()
@@ -946,8 +1626,7 @@ fn rule_impact_at(
                 && record.ts >= item.applied_at
                 && record.ts < item.applied_at.saturating_add(WINDOW_MS)
                 && record.ts <= now
-                && (item.applied_omp_version.is_empty()
-                    || record.omp_version == item.applied_omp_version)
+                && version_matches(record)
         })
         .count();
     let before_per_day = if before_days == 0 {
@@ -960,15 +1639,85 @@ fn rule_impact_at(
     } else {
         after_count as f64 / after_days as f64
     };
-    let change_percent = if before_count == 0
-        || after_days < 7
-        || observed_through - item.applied_at < WINDOW_MS
-        || before_days == 0
-    {
+    let window_complete = before_count > 0
+        && before_days > 0
+        && after_days >= 7
+        && observed_through.saturating_sub(item.applied_at) >= WINDOW_MS;
+    let change_percent = if !window_complete {
         None
     } else {
         Some((1.0 - after_per_day / before_per_day) * 100.0)
     };
+
+    let before_calls = if item.applied_at > 0 {
+        sum_window_calls(
+            daily_tool_calls,
+            before_start,
+            item.applied_at,
+            &item.applied_omp_version,
+        )
+    } else {
+        0
+    };
+    let after_calls = if item.applied_at > 0 && after_days > 0 && !item.applied_omp_version.is_empty()
+    {
+        sum_window_calls(
+            daily_tool_calls,
+            item.applied_at,
+            after_end.max(item.applied_at.saturating_add(1)),
+            &item.applied_omp_version,
+        )
+    } else {
+        0
+    };
+    let before_per_1k = if before_calls > 0 {
+        before_count as f64 * 1000.0 / before_calls as f64
+    } else {
+        0.0
+    };
+    let after_per_1k = if after_calls > 0 && !item.applied_omp_version.is_empty() {
+        after_count as f64 * 1000.0 / after_calls as f64
+    } else {
+        0.0
+    };
+    let rate_change_percent = if window_complete
+        && before_calls >= MIN_RATE_CALLS
+        && after_calls >= MIN_RATE_CALLS
+        && before_per_1k > 0.0
+    {
+        Some((1.0 - after_per_1k / before_per_1k) * 100.0)
+    } else {
+        None
+    };
+
+    // 健康度代谢：
+    // 1. 生效满 30 天且最近 7 天零复发 -> stale_zero（可考虑停用瘦身释放预算）
+    // 2. 观察期满且有效降幅 >= 30%（或复发 < 2 且未恶化）-> effective
+    // 3. 观察期满仍高频复发且降幅不足 30% -> ineffective（建议升级为 TTSR 流规则硬拦截）
+    // 4. 其余 -> insufficient
+    let recent_7d_failures = records
+        .iter()
+        .filter(|record| {
+            record.fp == item.fp
+                && record.ts >= observed_through.saturating_sub(WINDOW_MS)
+                && record.ts <= observed_through
+                && version_matches(record)
+        })
+        .count();
+    let health = if item.applied_at > 0
+        && observed_through.saturating_sub(item.applied_at) >= STALE_AGE_MS
+        && recent_7d_failures == 0
+    {
+        "stale_zero"
+    } else {
+        match rate_change_percent.or(change_percent) {
+            None => "insufficient",
+            Some(pct) if pct >= 30.0 || (pct >= 0.0 && after_count < 2) => "effective",
+            Some(_) => "ineffective",
+        }
+    }
+    .to_string();
+
     RuleImpact {
         before_count,
         after_count,
@@ -977,6 +1726,12 @@ fn rule_impact_at(
         change_percent,
         before_days,
         after_days,
+        before_calls,
+        after_calls,
+        before_per_1k,
+        after_per_1k,
+        rate_change_percent,
+        health,
     }
 }
 
@@ -1304,7 +2059,91 @@ fn stamp_of(path: &Path) -> Option<FileStamp> {
     Some(FileStamp {
         size: meta.len(),
         mtime_ms,
+        parser_version: PARSER_VERSION,
+        record_count: 0,
+        daily_calls: BTreeMap::new(),
     })
+}
+
+/// 从当前留存的全部文件戳汇总每日工具调用基数（保证与留存 90 天历史完全一致、不重复累加）。
+fn rebuild_daily_tool_calls(files: &BTreeMap<String, FileStamp>) -> BTreeMap<String, usize> {
+    let mut totals: BTreeMap<String, usize> = BTreeMap::new();
+    for stamp in files.values() {
+        for (key, count) in &stamp.daily_calls {
+            *totals.entry(key.clone()).or_insert(0) += *count;
+        }
+    }
+    totals
+}
+
+/// 缓存命中判定：文件大小/mtime 与解析器版本均未变化，且：
+/// - 若上次解析为 0 条有效记录（干净会话），即使 `raw.jsonl` 中无行也可直接复用，避免永久缓存穿透；
+/// - 若上次解析有记录，则要求 `grouped` 中实际留存条数一致（防止 `raw.jsonl` 被删空后漏扫）。
+fn can_reuse_cached_file(
+    cached_stamp: Option<&FileStamp>,
+    current_stamp: &FileStamp,
+    cached_record_count: Option<usize>,
+) -> bool {
+    let Some(cached) = cached_stamp else {
+        return false;
+    };
+    if cached.size != current_stamp.size
+        || cached.mtime_ms != current_stamp.mtime_ms
+        || cached.parser_version != PARSER_VERSION
+    {
+        return false;
+    }
+    if cached.record_count == 0 {
+        true
+    } else {
+        cached_record_count == Some(cached.record_count)
+    }
+}
+
+/// 历史库保留策略：7 天自动扫描不裁剪 90 天内仍存在于磁盘的历史文件，
+/// 只淘汰超过 90 天窗口、已从磁盘删除、或超出 `max_files` 封顶（优先保留本次 `seen` 与最新 mtime）的记录，
+/// 既保住成效统计基线又防止高频使用下 `raw.jsonl` 无限膨胀。
+fn retain_history_files(
+    grouped: &mut BTreeMap<String, Vec<FailureRecord>>,
+    stamps: &mut BTreeMap<String, FileStamp>,
+    seen: &BTreeSet<String>,
+    retain_cutoff_ms: i64,
+    max_files: usize,
+    exists_fn: impl Fn(&str) -> bool,
+) {
+    let all_files: BTreeSet<String> = grouped.keys().chain(stamps.keys()).cloned().collect();
+    let mut ranked: Vec<(bool, i64, String)> = Vec::new();
+    for file in all_files {
+        let in_seen = seen.contains(&file);
+        let latest_ts = stamps
+            .get(&file)
+            .map(|value| value.mtime_ms)
+            .or_else(|| {
+                grouped
+                    .get(&file)
+                    .and_then(|list| list.iter().map(|record| record.ts).max())
+            })
+            .unwrap_or(0);
+        if !in_seen && (!exists_fn(&file) || latest_ts < retain_cutoff_ms) {
+            continue;
+        }
+        ranked.push((in_seen, latest_ts, file));
+    }
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+    let limit = max_files.max(seen.len());
+    ranked.truncate(limit);
+    let kept_files: BTreeSet<String> = ranked.into_iter().map(|(_, _, file)| file).collect();
+    grouped.retain(|file, _| kept_files.contains(file));
+    stamps.retain(|file, _| kept_files.contains(file));
+}
+
+/// 按时间窗口截取参与本次聚合的记录（全量历史仍留在 raw.jsonl 供成效统计）。
+fn filter_records_since(records: &[FailureRecord], cutoff_ms: i64) -> Vec<FailureRecord> {
+    records
+        .iter()
+        .filter(|record| record.ts >= cutoff_ms)
+        .cloned()
+        .collect()
 }
 
 /// 从会话头读 cwd（`{"type":"session","cwd":"..."}`）；取不到就回落工作区。
@@ -1323,13 +2162,14 @@ fn session_cwd(text: &str, fallback: &str) -> String {
 }
 
 fn scan_impl(app: &tauri::AppHandle, age_days: i64) -> Result<ScanResult, String> {
-    scan_impl_with(app, age_days, &MANUAL_THRESHOLDS)
+    scan_impl_with(app, age_days, &MANUAL_THRESHOLDS, false)
 }
 
 fn scan_impl_with(
     app: &tauri::AppHandle,
     age_days: i64,
     thresholds: &Thresholds,
+    exclude_other: bool,
 ) -> Result<ScanResult, String> {
     let mut state = read_state(app);
     if !state.enabled {
@@ -1351,14 +2191,17 @@ fn scan_impl_with(
 
     for path in files {
         let key = path.to_string_lossy().to_string();
-        let Some(stamp) = stamp_of(&path) else {
+        let Some(mut stamp) = stamp_of(&path) else {
             skipped += 1;
             continue;
         };
         seen.insert(key.clone());
-        // 未变化且记录仍在：沿用。两个条件都要满足——只比时间戳的话，
-        // raw.jsonl 被删过一次（或备份还原）就会永久漏掉这批文件。
-        if state.files.get(&key) == Some(&stamp) && grouped.contains_key(&key) {
+        // 未变化、记录计数一致且解析器版本对齐：沿用（0 记录干净会话同样命中，不再重复读盘）。
+        if can_reuse_cached_file(
+            state.files.get(&key),
+            &stamp,
+            grouped.get(&key).map(Vec::len),
+        ) {
             scanned += 1;
             continue;
         }
@@ -1367,17 +2210,28 @@ fn scan_impl_with(
             continue;
         };
         let fallback_cwd = session_cwd(&text, "");
-        let records = parse_session_text(&text, &key, stamp.mtime_ms, &fallback_cwd);
+        let (records, daily_calls) =
+            parse_session_with_stats(&text, &key, stamp.mtime_ms, &fallback_cwd);
+        stamp.record_count = records.len();
+        stamp.daily_calls = daily_calls;
         // 空结果也要覆盖：文件可能被压缩重写，旧记录已失效
         grouped.insert(key.clone(), records);
         state.files.insert(key, stamp);
         scanned += 1;
     }
 
-    // 文件已被删除/回收：丢弃对应记录与时间戳
-    grouped.retain(|file, _| seen.contains(file));
-    state.files.retain(|file, _| seen.contains(file));
-    state.last_scan_at = chrono::Utc::now().timestamp_millis();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let retain_cutoff = now_ms - MAX_SESSION_AGE_DAYS * 86_400_000;
+    retain_history_files(
+        &mut grouped,
+        &mut state.files,
+        &seen,
+        retain_cutoff,
+        MAX_SESSION_FILES,
+        |file| Path::new(file).is_file(),
+    );
+    state.daily_tool_calls = rebuild_daily_tool_calls(&state.files);
+    state.last_scan_at = now_ms;
 
     let records: Vec<FailureRecord> = grouped.into_values().flatten().collect();
     // 解析阶段可能跑几十秒，不能整段持锁挡住接受/拒绝；落盘前再取锁，
@@ -1390,20 +2244,28 @@ fn scan_impl_with(
         return Err("演化功能已关闭，本次扫描结果未保存".to_string());
     }
     latest.files = state.files;
+    latest.daily_tool_calls = state.daily_tool_calls;
     latest.last_scan_at = state.last_scan_at;
     write_records(app, &records)?;
     write_state(app, &latest)?;
 
+    // 聚合仅取本次扫描窗口内的记录（例如自动扫描只看近 7 天），全量 90 天记录留在磁盘供成效统计
+    let window_records = filter_records_since(&records, now_ms - age_days * 86_400_000);
     let current_version = current_omp_version();
-    let (candidates, unknown_version) = aggregate_filtered(
-        &records,
+    let (raw_candidates, _) = aggregate_filtered(
+        &window_records,
         &suggestions.rejected_fps,
         thresholds,
         &current_version,
         &applied_fps(&suggestions.items),
     );
+    let candidates = if exclude_other {
+        filter_auto_candidates(raw_candidates)
+    } else {
+        raw_candidates
+    };
+    // 仅看当前版本已知且真正晋级的候选不含未知版本样本，避免单条未达阈值的孤立旧记录连坐熔断
     let version_filter_complete = !current_version.is_empty()
-        && !unknown_version
         && !candidates.iter().any(|item| item.unknown_version_included);
     Ok(ScanResult {
         candidates,
@@ -1502,7 +2364,7 @@ fn auto_state(state: &EvolutionState) -> AutoRunState {
         last_run_date: state.last_auto_run_date.clone(),
         last_summary: state.last_auto_summary.clone(),
         last_error: state.last_auto_error.clone(),
-        due: state.auto_enabled && state.last_auto_run_date != today(),
+        due: state.enabled && state.auto_enabled && state.last_auto_run_date != today(),
     }
 }
 
@@ -1539,6 +2401,7 @@ pub async fn evolution_blocklist(app: tauri::AppHandle) -> Result<Vec<BlockEntry
                     cwd: record.cwd.clone(),
                     omp_version: record.omp_version.clone(),
                     app_build: record.app_build.clone(),
+                    recovery_cmd: record.recovery_cmd.clone(),
                 })
                 .collect();
             out.push(BlockEntry {
@@ -1582,6 +2445,7 @@ pub async fn evolution_block(
         for item in file.items.iter_mut().filter(|item| item.fp == fp) {
             if item.status != "rejected" {
                 item.status = "rejected".to_string();
+                item.ttsr_path.clear();
             }
         }
         if !file.rejected_fps.iter().any(|value| value == &fp) {
@@ -1641,20 +2505,103 @@ pub async fn evolution_delete_suggestion(
     .map_err(|err| format!("删除演化建议任务异常：{err}"))?
 }
 
-/// 把一条已应用规则从专属文件里移除（停用 / 删除 / 拉黑共用）。
+/// 解析一条项目级建议真实归属的工作区目录（停用 / 重新启用 / 删除 / 拉黑 / 应用共用）：
+/// 1. 优先使用留存的 `item.target_cwd`；
+/// 2. 对升级前未记 `target_cwd` 的老条目，从 `item.target_path`（`<repo>/.omp/AGENTS.evolved.md`）反推项目根目录；
+/// 3. 仍取不到时回落前端传入的当前活跃工作区 `fallback`。
+fn suggestion_cwd(item: &Suggestion, fallback: Option<&str>) -> Option<String> {
+    let fallback_clean = fallback
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if item.scope != "project" {
+        return fallback_clean;
+    }
+    let stored = item.target_cwd.trim();
+    if !stored.is_empty() {
+        return Some(stored.to_string());
+    }
+    let target_path = item.target_path.trim();
+    if !target_path.is_empty() {
+        let path = Path::new(target_path);
+        if let Some(parent) = path.parent() {
+            if parent.file_name().and_then(|name| name.to_str()) == Some(".omp") {
+                if let Some(repo_root) = parent.parent() {
+                    let root = repo_root.to_string_lossy().trim().to_string();
+                    if !root.is_empty() {
+                        return Some(root);
+                    }
+                }
+            } else {
+                let dir = parent.to_string_lossy().trim().to_string();
+                if !dir.is_empty() {
+                    return Some(dir);
+                }
+            }
+        }
+    }
+    fallback_clean
+}
+
+/// 仅允许清理本模块落盘的 `learned-*.md` 流规则文件，严防路径越界误删任意文件。
+pub(crate) fn is_owned_ttsr_path(path: &Path) -> bool {
+    let Some(file_name) = path.file_name().and_then(|v| v.to_str()) else {
+        return false;
+    };
+    if !file_name.starts_with("learned-") || !file_name.ends_with(".md") {
+        return false;
+    }
+    let Some(rules_dir) = path.parent() else {
+        return false;
+    };
+    if rules_dir.file_name().and_then(|v| v.to_str()) != Some("rules") {
+        return false;
+    }
+    let Some(holder) = rules_dir.parent().and_then(|v| v.file_name()).and_then(|v| v.to_str())
+    else {
+        return false;
+    };
+    holder == ".omp" || holder == "agent"
+}
+
+fn remove_ttsr_file_if_owned(path_str: &str) -> Result<bool, String> {
+    let trimmed = path_str.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    let path = Path::new(trimmed);
+    if !is_owned_ttsr_path(path) {
+        return Err(format!("拒绝删除非自学习流规则路径：{}", path.display()));
+    }
+    if !path.exists() {
+        return Ok(false);
+    }
+    std::fs::remove_file(path).map_err(|err| format!("移除流规则文件失败：{err}"))?;
+    Ok(true)
+}
+
+/// 把一条已应用规则从专属文件（及关联的流规则文件）里移除（停用 / 删除 / 拉黑共用）。
 ///
-/// 只在专属文件上操作：手写 AGENTS.md 一行都不碰。
-///
-/// 找不到原文时返回 `Err` 而不是 `Ok(())`：静默成功会让用户改过措辞的那行
-/// 永久留在文件里，且再也不会有任何 applied 记录指向它（重新启用时还会按
-/// 存储的原文再插一份，文件里同时存在改写版与原始版）。
+/// 只在专属文件与 `learned-*.md` 上操作：手写 AGENTS.md 一行都不碰。
 fn remove_applied_rule(item: &Suggestion, cwd: Option<&str>) -> Result<(), String> {
+    let has_ttsr = !item.ttsr_path.trim().is_empty();
+    if has_ttsr {
+        remove_ttsr_file_if_owned(&item.ttsr_path)?;
+        // 升级为流规则时已同步移除文本行（line_no == 0）：流规则删完即清理完毕
+        if item.line_no == 0 {
+            return Ok(());
+        }
+    }
     if item.kind != crate::context_files::EVOLVED_KIND {
         // 拆分前的历史条目写在手写文件里，自动动它就是改用户正文——拒绝并说明
         return Err("这条规则是文件拆分前写入手写 AGENTS.md 的，请手动清理".to_string());
     }
-    let entry =
-        crate::context_files::load_entry(crate::context_files::EVOLVED_KIND, &item.scope, cwd)?;
+    let effective_cwd = suggestion_cwd(item, cwd);
+    let entry = crate::context_files::load_entry(
+        crate::context_files::EVOLVED_KIND,
+        &item.scope,
+        effective_cwd.as_deref(),
+    )?;
     // 文件不存在或已空：规则本来就不在生效，无需清理
     if !entry.exists || entry.content.trim().is_empty() {
         return Ok(());
@@ -1670,7 +2617,7 @@ fn remove_applied_rule(item: &Suggestion, cwd: Option<&str>) -> Result<(), Strin
         crate::context_files::EVOLVED_KIND,
         &item.scope,
         next,
-        cwd,
+        effective_cwd.as_deref(),
         Some(entry.revision.clone()),
     )?;
     Ok(())
@@ -1695,6 +2642,7 @@ pub async fn evolution_disable(
         let item = file.items[index].clone();
         remove_applied_rule(&item, cwd.as_deref())?;
         file.items[index].status = "disabled".to_string();
+        file.items[index].ttsr_path.clear();
         write_suggestions(&app, &file)
     })
     .await
@@ -1719,11 +2667,12 @@ pub async fn evolution_enable(
         }
         let item = file.items[index].clone();
         let current_version = current_omp_version();
-        crate::context_files::ensure_import(&item.scope, cwd.as_deref())?;
+        let effective_cwd = suggestion_cwd(&item, cwd.as_deref());
+        crate::context_files::ensure_import(&item.scope, effective_cwd.as_deref())?;
         let entry = crate::context_files::load_entry(
             crate::context_files::EVOLVED_KIND,
             &item.scope,
-            cwd.as_deref(),
+            effective_cwd.as_deref(),
         )?;
         let next = insert_rule(&entry.content, &item.anchor, &item.text);
         if let Some(reason) = over_budget(&item.scope, &next) {
@@ -1737,7 +2686,7 @@ pub async fn evolution_enable(
                 crate::context_files::EVOLVED_KIND,
                 &item.scope,
                 next,
-                cwd.as_deref(),
+                effective_cwd.as_deref(),
                 Some(entry.revision.clone()),
             )?
         };
@@ -1747,6 +2696,9 @@ pub async fn evolution_enable(
         file.items[index].applied_app_build = crate::logging::app_build_id().to_string();
         file.items[index].applied_omp_version = current_version;
         file.items[index].target_path = saved.path.clone();
+        if item.scope == "project" && file.items[index].target_cwd.trim().is_empty() {
+            file.items[index].target_cwd = effective_cwd.unwrap_or_default();
+        }
         file.items[index].line_no = line_no;
         write_suggestions(&app, &file)?;
         Ok(saved)
@@ -1756,13 +2708,142 @@ pub async fn evolution_enable(
 }
 
 /// 自动路径的扫描：只看最近 7 天，且用更严的阈值（无人审核兜底）。
+/// 若今日无达标候选或版本过滤不完整，顺手落账当日运行日期与摘要，避免同日重启反复空扫。
 #[tauri::command]
 pub async fn evolution_auto_scan(app: tauri::AppHandle) -> Result<ScanResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        scan_impl_with(&app, AUTO_SESSION_AGE_DAYS, &AUTO_THRESHOLDS)
+        let result = scan_impl_with(&app, AUTO_SESSION_AGE_DAYS, &AUTO_THRESHOLDS, true)?;
+        if result.candidates.is_empty() || !result.version_filter_complete {
+            let _guard = lock_store();
+            let mut state = read_state(&app);
+            if state.enabled && state.auto_enabled {
+                state.last_auto_run_date = today();
+                // 与前端 runAutoNow 同序：先判无候选，有候选时再判版本过滤不完整
+                state.last_auto_summary = if result.candidates.is_empty() {
+                    "今日无新增达标候选".to_string()
+                } else {
+                    "版本过滤不完整，本次已跳过".to_string()
+                };
+                state.last_auto_error.clear();
+                let _ = write_state(&app, &state);
+            }
+        }
+        Ok(result)
     })
     .await
     .map_err(|err| format!("自动扫描任务异常：{err}"))?
+}
+
+/// 路径归一化键：用于判断多个样本 cwd 是否指向同一个仓库目录（Windows 盘符与斜杠不敏感）。
+fn normalize_cwd_key(cwd: &str) -> String {
+    let trimmed = cwd.trim().trim_end_matches(['/', '\\']);
+    let unified = trimmed.replace('\\', "/");
+    if cfg!(windows) {
+        unified.to_ascii_lowercase()
+    } else {
+        unified
+    }
+}
+
+/// 判定目录是否属于临时目录或 omp 临时 worktree，禁止把项目级规则落进此类目录。
+fn is_ephemeral_project_dir(dir: &str) -> bool {
+    let norm = normalize_cwd_key(dir);
+    if norm.is_empty() {
+        return true;
+    }
+    if norm.contains("/.omp/wt/") || norm.ends_with("/.omp/wt") {
+        return true;
+    }
+    let sys_temp = normalize_cwd_key(&std::env::temp_dir().to_string_lossy());
+    if !sys_temp.is_empty() && (norm == sys_temp || norm.starts_with(&format!("{sys_temp}/"))) {
+        return true;
+    }
+    if norm == "/tmp" || norm.starts_with("/tmp/") {
+        return true;
+    }
+    // 盘符根下的裸 tmp/temp 目录（如 f:/tmp、c:/temp）
+    let bytes = norm.as_bytes();
+    if bytes.len() >= 6 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
+        let rest = &norm[3..];
+        if rest == "tmp"
+            || rest.starts_with("tmp/")
+            || rest == "temp"
+            || rest.starts_with("temp/")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 作用域与目标工作区共识收口（自动写入与手动保存共用）：
+/// 当模型标为 `project` 时，优先依据该候选全部匹配记录的 `cwds`（缺省时回落 `samples`）判断：
+/// - 仅当全部来源指向同一个**真实存在且非临时/非 worktree** 的仓库目录时，以该共识目录作为项目级写入目标；
+/// - 若共识目录已删除或属于临时/worktree 目录，绝不调用 `create_dir_all` 复活僵尸目录，直接收敛为 `user`；
+/// - 若样本分散在多个仓库目录，同样自动收敛为 `user`。
+fn resolve_auto_target(
+    scope: &str,
+    cwds: &[String],
+    samples: &[CandidateSample],
+    fallback_cwd: Option<&str>,
+) -> (String, Option<String>) {
+    resolve_auto_target_with(scope, cwds, samples, fallback_cwd, |dir| {
+        Path::new(dir).is_dir()
+    })
+}
+
+fn resolve_auto_target_with(
+    scope: &str,
+    cwds: &[String],
+    samples: &[CandidateSample],
+    fallback_cwd: Option<&str>,
+    exists_fn: impl Fn(&str) -> bool,
+) -> (String, Option<String>) {
+    let fallback = fallback_cwd
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if scope != "project" {
+        return ("user".to_string(), fallback);
+    }
+    let mut unique: BTreeMap<String, String> = BTreeMap::new();
+    if !cwds.is_empty() {
+        for raw in cwds {
+            let dir = raw.trim();
+            if dir.is_empty() {
+                continue;
+            }
+            unique
+                .entry(normalize_cwd_key(dir))
+                .or_insert_with(|| dir.to_string());
+        }
+    } else {
+        for sample in samples {
+            let dir = sample.cwd.trim();
+            if dir.is_empty() {
+                continue;
+            }
+            unique
+                .entry(normalize_cwd_key(dir))
+                .or_insert_with(|| dir.to_string());
+        }
+    }
+    let valid_project_dir = |dir: &str| !is_ephemeral_project_dir(dir) && exists_fn(dir);
+    match unique.len() {
+        1 => {
+            let consensus = unique.into_values().next().unwrap_or_default();
+            if valid_project_dir(&consensus) {
+                ("project".to_string(), Some(consensus))
+            } else {
+                ("user".to_string(), fallback)
+            }
+        }
+        0 => match fallback {
+            Some(dir) if valid_project_dir(&dir) => ("project".to_string(), Some(dir)),
+            _ => ("user".to_string(), None),
+        },
+        _ => ("user".to_string(), fallback),
+    }
 }
 
 /// 自动应用的结果：写了几条、被拒几条（带原因）
@@ -1775,6 +2856,17 @@ pub struct AutoApplyResult {
 
 /// 自动写入：直接落盘，不等人工确认。
 ///
+/// 自动写入前置门禁：总开关与自动开关必须同时开启，防止蒸馏期间关掉总开关后仍落盘。
+fn ensure_auto_apply_enabled(state: &EvolutionState) -> Result<(), String> {
+    if !state.enabled {
+        return Err("演化功能未启用".to_string());
+    }
+    if !state.auto_enabled {
+        return Err("自动写入未开启".to_string());
+    }
+    Ok(())
+}
+
 /// 安全边界全在这里：目标固定为专属文件（`EVOLVED_KIND`）、必须先有导入行、
 /// 每条都过 `validate_suggestion`、单轮条数上限、预算超限转补审阅而不是丢弃。
 #[tauri::command]
@@ -1786,37 +2878,52 @@ pub async fn evolution_auto_apply(
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = lock_store();
         let mut state = read_state(&app);
-        if !state.auto_enabled {
-            return Err("自动写入未开启".to_string());
-        }
+        ensure_auto_apply_enabled(&state)?;
         let records = read_records(&app);
+        let window_records = filter_records_since(
+            &records,
+            chrono::Utc::now().timestamp_millis() - AUTO_SESSION_AGE_DAYS * 86_400_000,
+        );
         let mut file = read_suggestions(&app)?;
         let current_version = current_omp_version();
-        let (candidates, unknown_version) = aggregate_filtered(
-            &records,
+        let (raw_candidates, _) = aggregate_filtered(
+            &window_records,
             &file.rejected_fps,
             &AUTO_THRESHOLDS,
             &current_version,
             &applied_fps(&file.items),
         );
+        let candidates = filter_auto_candidates(raw_candidates);
         if current_version.is_empty()
-            || unknown_version
             || candidates.iter().any(|item| item.unknown_version_included)
         {
             return Err("当前 omp 版本或候选版本未知，自动写入已跳过".into());
         }
 
+        let input_empty = items.is_empty();
         let mut applied = 0usize;
+        let mut suggestions_dirty = false;
         let mut rejected: Vec<String> = Vec::new();
         // 同一次运行里按作用域分别累计，避免两个 scope 互相吃预算
         for mut item in items.into_iter().take(AUTO_MAX_WRITES) {
             item.kind = crate::context_files::EVOLVED_KIND.to_string();
             item.status = "proposed".to_string();
             item.created_at = chrono::Utc::now().timestamp_millis();
-            item.scope = if item.scope == "project" {
-                "project".into()
+            let matched_candidate = candidates.iter().find(|candidate| candidate.fp == item.fp);
+            // 证据快照：没有它，事后无法回答「这条规则是从哪几次失败来的」
+            item.evidence = matched_candidate
+                .map(|candidate| candidate.samples.clone())
+                .unwrap_or_default();
+            let candidate_cwds = matched_candidate
+                .map(|candidate| candidate.cwds.as_slice())
+                .unwrap_or(&[]);
+            let (resolved_scope, target_cwd) =
+                resolve_auto_target(&item.scope, candidate_cwds, &item.evidence, cwd.as_deref());
+            item.scope = resolved_scope;
+            item.target_cwd = if item.scope == "project" {
+                target_cwd.clone().unwrap_or_default()
             } else {
-                "user".into()
+                String::new()
             };
             item.id = format!(
                 "evo-{}-{}-{}",
@@ -1833,16 +2940,10 @@ pub async fn evolution_auto_apply(
                 rejected.push(format!("{}：已存在同一来源的建议", item.fp));
                 continue;
             }
-            // 证据快照：没有它，事后无法回答「这条规则是从哪几次失败来的」
-            item.evidence = candidates
-                .iter()
-                .find(|candidate| candidate.fp == item.fp)
-                .map(|candidate| candidate.samples.clone())
-                .unwrap_or_default();
             let entry = match crate::context_files::load_entry(
                 crate::context_files::EVOLVED_KIND,
                 &item.scope,
-                cwd.as_deref(),
+                target_cwd.as_deref(),
             ) {
                 Ok(entry) => entry,
                 Err(reason) => {
@@ -1856,13 +2957,16 @@ pub async fn evolution_auto_apply(
             }
             let next = insert_rule(&entry.content, &item.anchor, &item.text);
             if let Some(reason) = over_budget(&item.scope, &next) {
-                // 预算超限不写盘，但条目留下等人工处理——静默丢弃等于白跑一次
+                // 预算超限不写盘，但条目连同 target_cwd 留下等人工处理——静默丢弃等于白跑一次
                 rejected.push(format!("{}：{reason}", item.fp));
                 item.status = "proposed".to_string();
                 file.items.push(item);
+                suggestions_dirty = true;
                 continue;
             }
-            if let Err(reason) = crate::context_files::ensure_import(&item.scope, cwd.as_deref()) {
+            if let Err(reason) =
+                crate::context_files::ensure_import(&item.scope, target_cwd.as_deref())
+            {
                 rejected.push(format!("{}：{reason}", item.fp));
                 continue;
             }
@@ -1871,7 +2975,7 @@ pub async fn evolution_auto_apply(
                 crate::context_files::EVOLVED_KIND,
                 &item.scope,
                 next,
-                cwd.as_deref(),
+                target_cwd.as_deref(),
                 Some(entry.revision.clone()),
             ) {
                 Ok(saved) => saved,
@@ -1888,11 +2992,18 @@ pub async fn evolution_auto_apply(
             item.line_no = line_no;
             file.items.push(item);
             applied += 1;
+            suggestions_dirty = true;
         }
 
-        write_suggestions(&app, &file)?;
+        if suggestions_dirty {
+            write_suggestions(&app, &file)?;
+        }
         state.last_auto_run_date = today();
-        state.last_auto_summary = format!("自动写入 {applied} 条，{} 条未通过校验", rejected.len());
+        state.last_auto_summary = if input_empty {
+            "今日蒸馏无新增规则".to_string()
+        } else {
+            format!("自动写入 {applied} 条，{} 条未通过校验", rejected.len())
+        };
         state.last_auto_error = if applied == 0 && !rejected.is_empty() {
             rejected.join("；")
         } else {
@@ -1918,7 +3029,12 @@ pub async fn evolution_list_suggestions(app: tauri::AppHandle) -> Result<Suggest
         let mut file = read_suggestions(&app)?;
         for item in &mut file.items {
             if item.status == "applied" && item.applied_at > 0 {
-                item.impact = Some(rule_impact(item, &records, state.last_scan_at));
+                item.impact = Some(rule_impact(
+                    item,
+                    &records,
+                    &state.daily_tool_calls,
+                    state.last_scan_at,
+                ));
             }
         }
         Ok(file)
@@ -1958,13 +3074,24 @@ pub async fn evolution_save_suggestions(
         for mut item in items {
             item.status = "proposed".to_string();
             item.created_at = chrono::Utc::now().timestamp_millis();
-            item.scope = if item.scope == "project" {
-                "project".into()
-            } else {
-                "user".into()
-            };
             // 目标类型由后端定死：模型的输出不可信，写错类型就会覆盖用户手写正文
             item.kind = crate::context_files::EVOLVED_KIND.to_string();
+            // 模型输出的 evidence 不可信；原始记录按候选指纹补齐，并据此收口项目级目标目录
+            let matched_candidate = candidates.iter().find(|candidate| candidate.fp == item.fp);
+            item.evidence = matched_candidate
+                .map(|candidate| candidate.samples.clone())
+                .unwrap_or_default();
+            let candidate_cwds = matched_candidate
+                .map(|candidate| candidate.cwds.as_slice())
+                .unwrap_or(&[]);
+            let (resolved_scope, target_cwd) =
+                resolve_auto_target(&item.scope, candidate_cwds, &item.evidence, cwd.as_deref());
+            item.scope = resolved_scope;
+            item.target_cwd = if item.scope == "project" {
+                target_cwd.clone().unwrap_or_default()
+            } else {
+                String::new()
+            };
             // id 由「来源指纹 + 作用域 + 类型」唯一决定：同一条证据可能同时产出
             // 用户级与项目级两条规则，只用指纹会把后者挡掉；而只用前端传来的 id
             // 又挡不住模型换措辞重复提同一条
@@ -1983,15 +3110,10 @@ pub async fn evolution_save_suggestions(
                 rejected.push(format!("{}：已存在同一来源的建议", item.fp));
                 continue;
             }
-            // 模型输出的 evidence 不可信；原始记录按候选指纹补齐，最多 3 条。
-            item.evidence = candidates
-                .iter()
-                .find(|candidate| candidate.fp == item.fp)
-                .map(|candidate| candidate.samples.clone())
-                .unwrap_or_default();
-            // 项目级去重必须读**该项目**的文件：不传 cwd 时 load_entry 必然失败，
+            // 项目级去重必须读**共识目标项目**的文件：不传 cwd 时 load_entry 必然失败，
             // 去重会静默失效、同一规则被反复提议
-            let entry = crate::context_files::load_entry(&item.kind, &item.scope, cwd.as_deref());
+            let entry =
+                crate::context_files::load_entry(&item.kind, &item.scope, target_cwd.as_deref());
             let existing_text = match entry {
                 Ok(entry) => entry.content,
                 Err(reason) if item.scope == "project" => {
@@ -2008,7 +3130,9 @@ pub async fn evolution_save_suggestions(
                 Err(reason) => rejected.push(format!("{}：{reason}", item.fp)),
             }
         }
-        write_suggestions(&app, &file)?;
+        if saved > 0 {
+            write_suggestions(&app, &file)?;
+        }
         Ok((saved, rejected))
     })
     .await
@@ -2041,13 +3165,15 @@ pub async fn evolution_apply(
         let item = file.items[index].clone();
         let text = text_override.unwrap_or_else(|| item.text.clone());
         let current_version = current_omp_version();
+        // 项目级建议优先写回保存/超预算降级时留存的共识目标仓库，避免用户切换工作区后写错项目
+        let effective_cwd = suggestion_cwd(&item, cwd.as_deref());
 
         // 先确保导入行存在：没有 `@AGENTS.evolved.md` 时，专属文件写得再对也不生效
-        let imported = crate::context_files::ensure_import(&item.scope, cwd.as_deref())?;
+        let imported = crate::context_files::ensure_import(&item.scope, effective_cwd.as_deref())?;
         let entry = crate::context_files::load_entry(
             crate::context_files::EVOLVED_KIND,
             &item.scope,
-            cwd.as_deref(),
+            effective_cwd.as_deref(),
         )?;
         let next = insert_rule(&entry.content, &item.anchor, &text);
         // 内容没变 = 这条规则已经在文件里（手工加过，或上次写入后状态没来得及更新）：
@@ -2071,7 +3197,7 @@ pub async fn evolution_apply(
             crate::context_files::EVOLVED_KIND,
             &item.scope,
             next,
-            cwd.as_deref(),
+            effective_cwd.as_deref(),
             Some(entry.revision.clone()),
         )?;
 
@@ -2119,6 +3245,352 @@ pub async fn evolution_reject(app: tauri::AppHandle, id: String) -> Result<(), S
 }
 
 /* ------------------------------------------------------------------ *
+ * TTSR 流规则升级（平时 0 token，命中即拦截重发）
+ * ------------------------------------------------------------------ */
+
+fn sanitize_ttsr_slug(raw: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= 36 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    let body = if trimmed.is_empty() { "rule" } else { trimmed };
+    format!("learned-{body}")
+}
+
+fn ttsr_rule_path(scope: &str, name: &str, cwd: Option<&str>) -> Result<PathBuf, String> {
+    let safe_name = sanitize_ttsr_slug(name.trim_start_matches("learned-"));
+    if scope == "project" {
+        let dir = cwd
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| "项目级流规则需要有效的工作区路径".to_string())?;
+        if is_ephemeral_project_dir(dir) || !Path::new(dir).is_dir() {
+            return Err(format!("项目目录无效或为临时目录：{dir}"));
+        }
+        return Ok(Path::new(dir)
+            .join(".omp")
+            .join("rules")
+            .join(format!("{safe_name}.md")));
+    }
+    let root = crate::capabilities::agent_dir()
+        .ok_or_else(|| "无法定位 ~/.omp/agent 目录".to_string())?;
+    Ok(root.join("rules").join(format!("{safe_name}.md")))
+}
+
+/// 根据规则指纹与来源证据推导保守、可读的 TTSR 草案 `(name, scope, condition)`。
+pub(crate) fn suggest_ttsr_draft(item: &Suggestion) -> (String, String, String) {
+    let sample_cmd = item
+        .evidence
+        .first()
+        .map(|s| s.cmd.as_str())
+        .unwrap_or("");
+    let lower_cmd = sample_cmd.to_ascii_lowercase();
+    let head = sample_cmd.split_whitespace().next().unwrap_or("");
+    let name = sanitize_ttsr_slug(&item.fp);
+
+    if is_mcp_tool(head) {
+        return (name, format!("tool:{head}"), regex::escape(head));
+    }
+    if lower_cmd.contains("powershell")
+        && (lower_cmd.contains("-command") || lower_cmd.contains(" -c "))
+    {
+        return (
+            name,
+            "tool:bash".to_string(),
+            r"powershell(?:\.exe)?\b[^\n]*-(?:Command|c)\b".to_string(),
+        );
+    }
+    if lower_cmd.contains("node -e") || lower_cmd.contains("node.exe -e") {
+        return (
+            name,
+            "tool:bash".to_string(),
+            r"\bnode(?:\.exe)?\s+-e\b".to_string(),
+        );
+    }
+    if lower_cmd.contains("findstr") {
+        return (
+            name,
+            "tool:bash".to_string(),
+            r"\bfindstr\b".to_string(),
+        );
+    }
+    if lower_cmd.contains("| grep") || lower_cmd.contains("|grep") {
+        return (
+            name,
+            "tool:bash".to_string(),
+            r"\b(?:ls|find|dir)\b[^\n]*\|\s*grep\b".to_string(),
+        );
+    }
+    if lower_cmd.contains("cd ") && lower_cmd.contains("&&") && lower_cmd.contains("grep") {
+        return (
+            name,
+            "tool:bash".to_string(),
+            r"\bcd\b[^\n]*&&\s*grep\b".to_string(),
+        );
+    }
+    if sample_cmd.contains(';') {
+        return (
+            name,
+            "tool:bash".to_string(),
+            r";\s*(?:curl|echo|grep|sleep)\b".to_string(),
+        );
+    }
+    let tokens: Vec<&str> = sample_cmd
+        .split_whitespace()
+        .filter(|t| !t.is_empty() && !t.starts_with('-') && !t.contains('/') && !t.contains('\\'))
+        .take(2)
+        .collect();
+    let condition = if tokens.len() == 2 {
+        format!(
+            r"\b{}\s+{}\b",
+            regex::escape(tokens[0]),
+            regex::escape(tokens[1])
+        )
+    } else if tokens.len() == 1 {
+        format!(r"\b{}\b", regex::escape(tokens[0]))
+    } else {
+        regex::escape(item.fp.split(['#', ':']).next().unwrap_or(&item.fp))
+    };
+    (name, "tool:bash".to_string(), condition)
+}
+
+fn yaml_single_quote(value: &str) -> String {
+    let single_line = value.replace(['\r', '\n'], " ");
+    format!("'{}'", single_line.trim().replace('\'', "''"))
+}
+
+/// 渲染符合 omp 官方规范的 TTSR 流规则 Markdown 文件。
+pub(crate) fn render_ttsr_markdown(
+    description: &str,
+    condition: &str,
+    scope: &str,
+    body: &str,
+) -> String {
+    let desc = if description.trim().is_empty() {
+        "Auto-learned guardrail rule"
+    } else {
+        description.trim()
+    };
+    let scopes: Vec<&str> = scope
+        .split([',', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut out = String::from("---\n");
+    out.push_str(&format!("description: {}\n", yaml_single_quote(desc)));
+    out.push_str(&format!("condition: {}\n", yaml_single_quote(condition)));
+    if !scopes.is_empty() {
+        out.push_str("scope:\n");
+        for item in scopes {
+            out.push_str(&format!("  - {}\n", yaml_single_quote(item)));
+        }
+    }
+    out.push_str("---\n\n");
+    out.push_str(body.trim());
+    out.push('\n');
+    out
+}
+
+/// 用近 90 天已记录的历史命令对 TTSR 正则做一次匹配回测，提前暴露过宽正则的误报风险。
+pub(crate) fn backtest_ttsr_condition(
+    condition: &str,
+    records: &[FailureRecord],
+) -> Result<(usize, usize, Vec<String>), String> {
+    let trimmed = condition.trim();
+    if trimmed.is_empty() {
+        return Err("触发正则不能为空".to_string());
+    }
+    let re = regex::RegexBuilder::new(trimmed)
+        .size_limit(1 << 20)
+        .build()
+        .map_err(|err| format!("正则表达式不合法：{err}"))?;
+    let mut unique_cmds: BTreeSet<&str> = BTreeSet::new();
+    for record in records {
+        let cmd = record.cmd.trim();
+        if !cmd.is_empty() {
+            unique_cmds.insert(cmd);
+        }
+    }
+    let mut match_count = 0usize;
+    let mut samples = Vec::new();
+    for cmd in &unique_cmds {
+        if re.is_match(cmd) {
+            match_count += 1;
+            if samples.len() < 5 {
+                samples.push((*cmd).to_string());
+            }
+        }
+    }
+    Ok((unique_cmds.len(), match_count, samples))
+}
+
+/// 预览某条已学习规则升级为 omp TTSR 流规则的草案，并对历史命令做命中回测。
+#[tauri::command]
+pub async fn evolution_preview_ttsr(
+    app: tauri::AppHandle,
+    id: String,
+    cwd: Option<String>,
+    condition_override: Option<String>,
+) -> Result<TtsrPreview, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let file = read_suggestions(&app)?;
+        let Some(item) = file.items.iter().find(|entry| entry.id == id) else {
+            return Err(format!("建议不存在：{id}"));
+        };
+        let (name, scope, default_condition) = suggest_ttsr_draft(item);
+        let condition = condition_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .unwrap_or(default_condition);
+        let effective_cwd = suggestion_cwd(item, cwd.as_deref());
+        let target_scope = if item.scope == "project"
+            && effective_cwd
+                .as_deref()
+                .map(|d| !is_ephemeral_project_dir(d) && Path::new(d).is_dir())
+                .unwrap_or(false)
+        {
+            "project"
+        } else {
+            "user"
+        };
+        let target_path = ttsr_rule_path(target_scope, &name, effective_cwd.as_deref())?;
+        let records = read_records(&app);
+        let (scanned_commands, match_count, matched_samples) =
+            backtest_ttsr_condition(&condition, &records)?;
+        Ok(TtsrPreview {
+            suggestion_id: item.id.clone(),
+            name,
+            scope,
+            condition,
+            body: normalize_rule_line(&item.text)
+                .trim_start_matches("- ")
+                .to_string(),
+            target_path: target_path.to_string_lossy().into_owned(),
+            match_count,
+            scanned_commands,
+            matched_samples,
+        })
+    })
+    .await
+    .map_err(|err| format!("预览流规则任务异常：{err}"))?
+}
+
+/// 将一条已学习规则正式写入 `~/.omp/agent/rules/learned-*.md` 或 `<repo>/.omp/rules/learned-*.md`，
+/// 可选同步从 `AGENTS.evolved.md` 移除原常驻文本以释放上下文预算。
+#[tauri::command]
+pub async fn evolution_promote_ttsr(
+    app: tauri::AppHandle,
+    id: String,
+    condition: String,
+    scope: String,
+    body: String,
+    remove_from_evolved: bool,
+    cwd: Option<String>,
+) -> Result<TtsrPromoteResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = lock_store();
+        let mut file = read_suggestions(&app)?;
+        let Some(index) = file.items.iter().position(|entry| entry.id == id) else {
+            return Err(format!("建议不存在：{id}"));
+        };
+        let item = file.items[index].clone();
+        if item.status != "applied" {
+            return Err("只有已生效规则可以升级为流规则".to_string());
+        }
+        let trimmed_cond = condition.trim();
+        let trimmed_body = body.trim();
+        if trimmed_cond.is_empty() {
+            return Err("触发正则不能为空".to_string());
+        }
+        if trimmed_body.is_empty() {
+            return Err("规则说明不能为空".to_string());
+        }
+        regex::RegexBuilder::new(trimmed_cond)
+            .size_limit(1 << 20)
+            .build()
+            .map_err(|err| format!("正则表达式不合法：{err}"))?;
+
+        let (name, default_scope, _) = suggest_ttsr_draft(&item);
+        let effective_scope = if scope.trim().is_empty() {
+            default_scope
+        } else {
+            scope.trim().to_string()
+        };
+        let effective_cwd = suggestion_cwd(&item, cwd.as_deref());
+        let target_scope = if item.scope == "project"
+            && effective_cwd
+                .as_deref()
+                .map(|d| !is_ephemeral_project_dir(d) && Path::new(d).is_dir())
+                .unwrap_or(false)
+        {
+            "project"
+        } else {
+            "user"
+        };
+        let target_path = ttsr_rule_path(target_scope, &name, effective_cwd.as_deref())?;
+        if let Some(parent) = target_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|err| format!("创建流规则目录失败：{err}"))?;
+        }
+        let description = first_line_limited(trimmed_body);
+        let markdown =
+            render_ttsr_markdown(&description, trimmed_cond, &effective_scope, trimmed_body);
+        atomic_write(&target_path, markdown.as_bytes())?;
+
+        // 可选同步移除 AGENTS.evolved.md 原文本行以节省常驻上下文 token
+        let mut removed_from_evolved = false;
+        if remove_from_evolved
+            && item.kind == crate::context_files::EVOLVED_KIND
+            && item.line_no > 0
+        {
+            let entry = crate::context_files::load_entry(
+                crate::context_files::EVOLVED_KIND,
+                &item.scope,
+                effective_cwd.as_deref(),
+            )?;
+            if entry.exists && !entry.content.trim().is_empty() {
+                let next = remove_rule(&entry.content, &item.text);
+                if next != entry.content {
+                    crate::context_files::save_entry(
+                        crate::context_files::EVOLVED_KIND,
+                        &item.scope,
+                        next,
+                        effective_cwd.as_deref(),
+                        Some(entry.revision.clone()),
+                    )?;
+                    removed_from_evolved = true;
+                    file.items[index].line_no = 0;
+                }
+            }
+        }
+
+        let target_str = target_path.to_string_lossy().into_owned();
+        file.items[index].ttsr_path = target_str.clone();
+        write_suggestions(&app, &file)?;
+
+        Ok(TtsrPromoteResult {
+            suggestion_id: item.id,
+            target_path: target_str,
+            removed_from_evolved,
+        })
+    })
+    .await
+    .map_err(|err| format!("升级为流规则任务异常：{err}"))?
+}
+
+/* ------------------------------------------------------------------ *
  * 单测
  * ------------------------------------------------------------------ */
 
@@ -2142,6 +3614,7 @@ mod tests {
             err: "'head' 不是内部或外部命令".to_string(),
             omp_version: version.to_string(),
             app_build: "build-1".to_string(),
+            recovery_cmd: String::new(),
         }
     }
 
@@ -2195,10 +3668,7 @@ mod tests {
             occurrences: 3,
             sessions: 2,
             days: 2,
-            first_seen: 0,
-            last_seen: 0,
-            samples: Vec::new(),
-            unknown_version_included: false,
+            ..Candidate::default()
         }];
         assert!(validate_suggestion(&suggestion, &candidates, "").is_ok());
         // 写手写 AGENTS.md 的旧类型必须被挡掉：那会覆盖用户正文
@@ -2239,8 +3709,42 @@ mod tests {
         assert!(is_noise("Error: connect ETIMEDOUT 1.2.3.4:443"));
         assert!(is_noise("429 Too Many Requests"));
         assert!(is_noise("request aborted by user"));
+        assert!(is_noise("连接中断或进程被信号终止（error_kind=connection_lost）"));
+        assert!(is_noise("AssertionError: expected 1 to equal 2"));
+        assert!(is_noise("expected [\"a\"] actual [\"b\"]"));
         assert!(!is_noise("'head' 不是内部或外部命令"));
         assert!(!is_noise("系统找不到指定的路径"));
+    }
+
+    #[test]
+    fn dev_noise_command_drops_test_red_but_keeps_env_errors() {
+        assert!(is_dev_noise_command(
+            "pnpm exec vitest run tests/a.test.ts",
+            "FAIL tests/a.test.ts > should work"
+        ));
+        assert!(is_dev_noise_command(
+            "cd F:/proj && cargo check --lib",
+            "error: expected one of `)`"
+        ));
+        assert!(!is_dev_noise_command(
+            "pnpm exec vitest run tests/a.test.ts -t '中文'",
+            "'中文' 不是内部或外部命令"
+        ));
+        assert!(!is_dev_noise_command(
+            "pnpm build 2>&1 | findstr error",
+            "(no output)"
+        ));
+    }
+
+    #[test]
+    fn fingerprint_for_separates_distinct_error_classes() {
+        let missing = fingerprint_for("node scripts/a.mjs", "Cannot find module 'x'");
+        let other = fingerprint_for("node scripts/b.mjs", "exit code 1");
+        assert_ne!(missing, other, "模块缺失与常规业务失败不能撞进同一个桶");
+
+        let no_out = fingerprint_for("pnpm build 2>&1 | findstr x", "(no output)");
+        let svc = fingerprint_for("VAR= cargo run 2>&1", "ready and env require a service name");
+        assert_ne!(no_out, svc, "无输出与服务模式报错不能撞进同一个桶");
     }
 
     #[test]
@@ -2278,6 +3782,11 @@ mod tests {
     #[test]
     fn first_line_only() {
         assert_eq!(first_line_limited("boom\nstack line"), "boom");
+        assert_eq!(
+            first_line_limited("\n   \n  Error: vitest failed\nstack"),
+            "vitest failed",
+            "前导空行应跳过，避免空摘要绕过噪声过滤"
+        );
         let long = "x".repeat(400);
         assert!(first_line_limited(&long).chars().count() <= 301);
     }
@@ -2356,21 +3865,20 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_filters_known_mismatched_versions() {
+    fn aggregate_filters_by_major_version() {
         let day = 86_400_000i64;
         let records = vec![
-            record_version(0, "a", "f1", "18.12.2"),
-            record_version(day, "a", "f1", "18.12.2"),
-            record_version(2 * day, "b", "f1", "18.12.2"),
-            record_version(0, "a", "f2", "18.11.0"),
-            record_version(day, "a", "f2", "18.12.2"),
-            record_version(2 * day, "b", "f2", "18.12.2"),
-            record_version(0, "a", "f3", "18.11.0"),
-            record_version(day, "a", "f3", "18.11.0"),
-            record_version(2 * day, "b", "f3", "18.11.0"),
+            // 同主版本不同补丁号（19.4.8 / 19.4.9 / 19.5.1）应合并聚合，不再因频繁升小版本死锁
+            record_version(0, "a", "f1", "19.4.8"),
+            record_version(day, "a", "f1", "19.4.9"),
+            record_version(2 * day, "b", "f1", "19.5.1"),
+            // 跨主版本（18.12.2）应被排除
+            record_version(0, "a", "f3", "18.12.2"),
+            record_version(day, "a", "f3", "18.12.2"),
+            record_version(2 * day, "b", "f3", "18.12.2"),
         ];
         let (candidates, unknown) =
-            aggregate_filtered(&records, &[], &MANUAL_THRESHOLDS, "18.12.2", &[]);
+            aggregate_filtered(&records, &[], &MANUAL_THRESHOLDS, "19.5.1", &[]);
         assert!(!unknown);
         assert!(candidates.iter().all(|item| item.fp != "f3"));
         assert_eq!(
@@ -2384,14 +3892,14 @@ mod tests {
 
         // 已应用指纹不再进入候选，但记录本身没有被删除或改写。
         let mut records = records;
-        records.push(record_version(0, "a", "f4", "18.12.2"));
-        records.push(record_version(day, "a", "f4", "18.12.2"));
-        records.push(record_version(2 * day, "b", "f4", "18.12.2"));
+        records.push(record_version(0, "a", "f4", "19.5.1"));
+        records.push(record_version(day, "a", "f4", "19.5.1"));
+        records.push(record_version(2 * day, "b", "f4", "19.5.1"));
         let (candidates, _) = aggregate_filtered(
             &records,
             &[],
             &MANUAL_THRESHOLDS,
-            "18.12.2",
+            "19.5.1",
             &["f4".to_string()],
         );
         assert!(candidates.iter().all(|item| item.fp != "f4"));
@@ -2411,7 +3919,7 @@ mod tests {
             record_version(base + 2 * day, "b", "f2", "18.11.0"),
         ];
         let (candidates, unknown) =
-            aggregate_filtered(&records, &[], &MANUAL_THRESHOLDS, "18.12.2", &[]);
+            aggregate_filtered(&records, &[], &MANUAL_THRESHOLDS, "19.5.1", &[]);
         assert!(unknown, "版本未知记录进入候选，不能宣称过滤完成");
         assert_eq!(candidates.len(), 1, "{candidates:?}");
         assert!(candidates[0].unknown_version_included);
@@ -2432,7 +3940,7 @@ mod tests {
     }
 
     #[test]
-    fn impact_uses_seven_day_windows_and_same_fingerprint_version() {
+    fn impact_uses_seven_day_windows_and_same_major_version() {
         let day = 86_400_000i64;
         let applied_at = 30 * day + 43_200_000;
         let now = applied_at + 7 * day;
@@ -2440,21 +3948,21 @@ mod tests {
             fp: "f1".to_string(),
             status: "applied".to_string(),
             applied_at,
-            applied_omp_version: "18.12.2".to_string(),
+            applied_omp_version: "19.4.8".to_string(),
             ..Suggestion::default()
         };
         let mut records = vec![
-            record_version(applied_at - day, "a", "f1", "18.12.2"),
-            record_version(applied_at - 2 * day, "a", "f1", "18.12.2"),
-            record_version(applied_at - 3 * day, "a", "f1", "18.12.2"),
-            record_version(applied_at - 4 * day, "a", "f1", "18.12.2"),
-            record_version(applied_at + day, "a", "f1", "18.12.2"),
-            record_version(applied_at + 2 * day, "a", "f1", "18.12.2"),
+            record_version(applied_at - day, "a", "f1", "19.4.6"),
+            record_version(applied_at - 2 * day, "a", "f1", "19.4.8"),
+            record_version(applied_at - 3 * day, "a", "f1", "19.4.8"),
+            record_version(applied_at - 4 * day, "a", "f1", "19.4.9"),
+            record_version(applied_at + day, "a", "f1", "19.4.9"),
+            record_version(applied_at + 2 * day, "a", "f1", "19.5.1"),
         ];
-        // 边界外、异版本、异指纹都不计入。
-        records.push(record_version(applied_at - 8 * day, "a", "f1", "18.12.2"));
-        records.push(record_version(applied_at + day, "a", "f1", "18.11.0"));
-        records.push(record_version(applied_at + day, "a", "f2", "18.12.2"));
+        // 边界外、跨主版本（18.x）、异指纹都不计入。
+        records.push(record_version(applied_at - 8 * day, "a", "f1", "19.4.8"));
+        records.push(record_version(applied_at + day, "a", "f1", "18.12.2"));
+        records.push(record_version(applied_at + day, "a", "f2", "19.5.1"));
         let impact = rule_impact_at(&item, &records, now, applied_at + 7 * day);
         assert_eq!(impact.before_count, 4);
         assert_eq!(impact.after_count, 2);
@@ -2493,10 +4001,74 @@ mod tests {
         assert_eq!(legacy.change_percent, None);
 
         // 长时间未扫描：旧记录不能充当观察期数据，否则零失败会伪造 100% 改善。
-        item.applied_omp_version = "18.12.2".to_string();
+        item.applied_omp_version = "19.4.8".to_string();
         let stale = rule_impact_at(&item, &records, now, applied_at + 2 * day);
         assert_eq!(stale.after_days, 3);
         assert_eq!(stale.change_percent, None);
+    }
+
+    #[test]
+    fn auto_scan_history_retention_preserves_90d_records_while_window_filters_7d() {
+        let day = 86_400_000i64;
+        let now = 100 * day;
+        let retain_cutoff = now - 90 * day;
+        let mut grouped = BTreeMap::new();
+        grouped.insert("recent.jsonl".to_string(), vec![record(now - 2 * day, "r", "f1")]);
+        grouped.insert("mid30d.jsonl".to_string(), vec![record(now - 30 * day, "m", "f1")]);
+        grouped.insert("expired.jsonl".to_string(), vec![record(now - 95 * day, "e", "f1")]);
+        grouped.insert("deleted.jsonl".to_string(), vec![record(now - 10 * day, "d", "f1")]);
+
+        let mut stamps = BTreeMap::new();
+        stamps.insert("recent.jsonl".to_string(), FileStamp { size: 1, mtime_ms: now - 2 * day, parser_version: PARSER_VERSION, record_count: 1, ..FileStamp::default() });
+        stamps.insert("mid30d.jsonl".to_string(), FileStamp { size: 1, mtime_ms: now - 30 * day, parser_version: PARSER_VERSION, record_count: 1, ..FileStamp::default() });
+        stamps.insert("expired.jsonl".to_string(), FileStamp { size: 1, mtime_ms: now - 95 * day, parser_version: PARSER_VERSION, record_count: 1, ..FileStamp::default() });
+        stamps.insert("deleted.jsonl".to_string(), FileStamp { size: 1, mtime_ms: now - 10 * day, parser_version: PARSER_VERSION, record_count: 1, ..FileStamp::default() });
+
+        // 7 天自动扫描的 seen 里只有 recent.jsonl
+        let seen = BTreeSet::from(["recent.jsonl".to_string()]);
+        retain_history_files(
+            &mut grouped,
+            &mut stamps,
+            &seen,
+            retain_cutoff,
+            MAX_SESSION_FILES,
+            |file| file != "deleted.jsonl",
+        );
+
+        assert!(grouped.contains_key("recent.jsonl"));
+        assert!(grouped.contains_key("mid30d.jsonl"), "30 天内仍在磁盘的历史记录不能被 7 天自动扫描洗掉");
+        assert!(!grouped.contains_key("expired.jsonl"), "超 90 天应淘汰");
+        assert!(!grouped.contains_key("deleted.jsonl"), "已删除文件应淘汰");
+
+        // 历史库文件数封顶：优先保留 seen 与最新 mtime 文件
+        grouped.insert("older50d.jsonl".to_string(), vec![record(now - 50 * day, "o", "f1")]);
+        stamps.insert(
+            "older50d.jsonl".to_string(),
+            FileStamp { size: 1, mtime_ms: now - 50 * day, parser_version: PARSER_VERSION, record_count: 1, ..FileStamp::default() },
+        );
+        retain_history_files(&mut grouped, &mut stamps, &seen, retain_cutoff, 2, |_| true);
+        assert_eq!(grouped.len(), 2);
+        assert!(grouped.contains_key("recent.jsonl"));
+        assert!(grouped.contains_key("mid30d.jsonl"));
+        assert!(!grouped.contains_key("older50d.jsonl"), "超出文件数封顶时应先淘汰最老历史文件");
+
+        // 聚合阶段按 7 天窗口截取：只有 recent.jsonl 的记录进入自动候选
+        let all: Vec<FailureRecord> = grouped.into_values().flatten().collect();
+        let win7 = filter_records_since(&all, now - 7 * day);
+        assert_eq!(win7.len(), 1);
+        assert_eq!(win7[0].sid, "r");
+    }
+
+    #[test]
+    fn cache_reuse_requires_current_parser_version_and_handles_zero_error_files() {
+        let current = FileStamp { size: 100, mtime_ms: 1000, parser_version: PARSER_VERSION, record_count: 0, ..FileStamp::default() };
+        let cached_zero = FileStamp { size: 100, mtime_ms: 1000, parser_version: PARSER_VERSION, record_count: 0, ..FileStamp::default() };
+        let cached_two = FileStamp { size: 100, mtime_ms: 1000, parser_version: PARSER_VERSION, record_count: 2, ..FileStamp::default() };
+        let legacy = FileStamp { size: 100, mtime_ms: 1000, parser_version: 0, record_count: 0, ..FileStamp::default() };
+        assert!(!can_reuse_cached_file(Some(&legacy), &current, Some(0)), "旧解析器缓存必须强制重扫");
+        assert!(can_reuse_cached_file(Some(&cached_zero), &current, None), "零错误干净会话即使不在 raw.jsonl 也必须命中缓存");
+        assert!(can_reuse_cached_file(Some(&cached_two), &current, Some(2)), "有记录文件条数对齐时应命中缓存");
+        assert!(!can_reuse_cached_file(Some(&cached_two), &current, None), "raw.jsonl 被删空时有记录文件必须强制重扫");
     }
 
     #[test]
@@ -2554,13 +4126,445 @@ mod tests {
     }
 
     #[test]
-    fn parse_ignores_non_shell_tools() {
+    fn parse_ignores_non_shell_tools_except_actionable_mcp_errors() {
         let text = [
             r#"{"type":"custom","customType":"tool_execution_start","data":{"toolCallId":"c1","toolName":"read","args":{"path":"a.ts"}}}"#,
             r#"{"type":"message","message":{"role":"toolResult","toolCallId":"c1","toolName":"read","isError":true,"content":[{"type":"text","text":"ENOENT"}]}}"#,
+            r#"{"type":"custom","customType":"tool_execution_start","data":{"toolCallId":"c2","toolName":"mcp__chrome_devtools_new_page","args":{"url":"http://127.0.0.1:5199"}}}"#,
+            r#"{"type":"message","message":{"role":"toolResult","toolCallId":"c2","toolName":"mcp__chrome_devtools_new_page","isError":true,"content":[{"type":"text","text":"Could not find Google Chrome executable for channel 'stable'"}]}}"#,
+            r#"{"type":"custom","customType":"tool_execution_start","data":{"toolCallId":"c3","toolName":"mcp__myshell_ssh_exec","args":{"connection":"srv","command":"ls"}}}"#,
+            r#"{"type":"message","message":{"role":"toolResult","toolCallId":"c3","toolName":"mcp__myshell_ssh_exec","isError":true,"content":[{"type":"text","text":"连接中断或进程被信号终止（error_kind=connection_lost）"}]}}"#,
         ]
         .join("\n");
-        assert!(parse_session_text(&text, "/x/s.jsonl", 0, "").is_empty());
+        let records = parse_session_text(&text, "/x/s.jsonl", 0, "");
+        assert_eq!(records.len(), 1, "应仅收录 MCP 环境缺失错，忽略 read 与 SSH 断连");
+        assert_eq!(records[0].tool, "mcp__chrome_devtools_new_page");
+        assert_eq!(records[0].cmd, "mcp__chrome_devtools_new_page url");
+        assert!(records[0].fp.starts_with("mcp__chrome_devtools_new_page#missing_exec::"));
+    }
+
+    #[test]
+    fn parse_filters_node24_multiline_noise_and_extracts_real_error_line() {
+        let text = [
+            r#"{"type":"custom","customType":"tool_execution_start","data":{"toolCallId":"c1","toolName":"bash","args":{"command":"node F:/tmp/probe.mjs"}}}"#,
+            r#"{"type":"message","message":{"role":"toolResult","toolCallId":"c1","toolName":"bash","isError":true,"content":[{"type":"text","text":"node:internal/modules/run_main:107\n    triggerUncaughtException(\n    ^\n\npage.goto: Timeout 30000ms exceeded.\n    at F:\\tmp\\probe.mjs:10:12"}]}}"#,
+            r#"{"type":"custom","customType":"tool_execution_start","data":{"toolCallId":"c2","toolName":"bash","args":{"command":"node F:/tmp/probe.mjs"}}}"#,
+            r#"{"type":"message","message":{"role":"toolResult","toolCallId":"c2","toolName":"bash","isError":true,"content":[{"type":"text","text":"node:internal/modules/run_main:107\n    triggerUncaughtException(\n    ^\n\n[TypeError: fetch failed] {\n  [cause]: Error: connect ECONNREFUSED 127.0.0.1:9011\n}"}]}}"#,
+            r#"{"type":"custom","customType":"tool_execution_start","data":{"toolCallId":"c3","toolName":"bash","args":{"command":"node F:/tmp/missing.mjs"}}}"#,
+            r#"{"type":"message","message":{"role":"toolResult","toolCallId":"c3","toolName":"bash","isError":true,"content":[{"type":"text","text":"node:internal/modules/cjs/loader:1476\n  throw err;\n  ^\n\nError: Cannot find module 'F:\\tmp\\missing.mjs'"}]}}"#,
+        ]
+        .join("\n");
+        let records = parse_session_text(&text, "/x/s.jsonl", 0, "F:/proj");
+        assert_eq!(records.len(), 1, "Node 24 的 Timeout 和 fetch failed 必须被拦截，只保留模块缺失");
+        assert!(records[0].err.contains("Cannot find module"), "摘要应跳过堆栈定位头：{}", records[0].err);
+        assert!(records[0].fp.contains("#module_missing::"));
+    }
+
+    #[test]
+    fn parse_filters_port_probe_no_output_but_keeps_code_grep_no_output() {
+        let text = [
+            r#"{"type":"custom","customType":"tool_execution_start","data":{"toolCallId":"c1","toolName":"bash","args":{"command":"netstat -ano | grep -E ':5199'"}}}"#,
+            r#"{"type":"message","message":{"role":"toolResult","toolCallId":"c1","toolName":"bash","isError":true,"content":[{"type":"text","text":"(no output)"}]}}"#,
+            r#"{"type":"custom","customType":"tool_execution_start","data":{"toolCallId":"c2","toolName":"bash","args":{"command":"powershell -NoProfile -Command \"Get-NetTCPConnection -LocalPort 1420\""}}}"#,
+            r#"{"type":"message","message":{"role":"toolResult","toolCallId":"c2","toolName":"bash","isError":true,"content":[{"type":"text","text":"(no output)"}]}}"#,
+            r#"{"type":"custom","customType":"tool_execution_start","data":{"toolCallId":"c3","toolName":"bash","args":{"command":"ls src | grep foo"}}}"#,
+            r#"{"type":"message","message":{"role":"toolResult","toolCallId":"c3","toolName":"bash","isError":true,"content":[{"type":"text","text":"(no output)"}]}}"#,
+        ]
+        .join("\n");
+        let records = parse_session_text(&text, "/x/s.jsonl", 0, "F:/proj");
+        assert_eq!(records.len(), 1, "端口探活 (no output) 应过滤，ls|grep 仍保留");
+        assert_eq!(records[0].cmd, "ls src | grep foo");
+    }
+
+    #[test]
+    fn mcp_missing_exec_fingerprint_does_not_split_by_arg_keys() {
+        let text = [
+            r#"{"type":"custom","customType":"tool_execution_start","data":{"toolCallId":"c1","toolName":"mcp__chrome_devtools_new_page","args":{"url":"http://a"}}}"#,
+            r#"{"type":"message","message":{"role":"toolResult","toolCallId":"c1","toolName":"mcp__chrome_devtools_new_page","isError":true,"content":[{"type":"text","text":"Could not find Google Chrome executable for channel 'stable'"}]}}"#,
+            r#"{"type":"custom","customType":"tool_execution_start","data":{"toolCallId":"c2","toolName":"mcp__chrome_devtools_new_page","args":{"url":"http://b","timeout":5000}}}"#,
+            r#"{"type":"message","message":{"role":"toolResult","toolCallId":"c2","toolName":"mcp__chrome_devtools_new_page","isError":true,"content":[{"type":"text","text":"Could not find Google Chrome executable for channel 'stable'"}]}}"#,
+        ]
+        .join("\n");
+        let records = parse_session_text(&text, "/x/s.jsonl", 0, "");
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].fp, records[1].fp, "同类 missing_exec 不应按参数键分裂指纹");
+    }
+
+    #[test]
+    fn auto_state_due_requires_master_enabled_and_auto_filters_other_bucket() {
+        let disabled_master = EvolutionState {
+            enabled: false,
+            auto_enabled: true,
+            last_auto_run_date: "2026-12-01".to_string(),
+            ..EvolutionState::default()
+        };
+        assert!(!auto_state(&disabled_master).due, "总开关关闭时不应判定为到期");
+        assert!(
+            ensure_auto_apply_enabled(&disabled_master)
+                .expect_err("总开关关闭时自动写入必须被拒绝")
+                .contains("未启用")
+        );
+        let disabled_auto = EvolutionState {
+            enabled: true,
+            auto_enabled: false,
+            ..EvolutionState::default()
+        };
+        assert!(
+            ensure_auto_apply_enabled(&disabled_auto)
+                .expect_err("自动开关关闭时自动写入必须被拒绝")
+                .contains("自动写入未开启")
+        );
+        let both_enabled = EvolutionState {
+            enabled: true,
+            auto_enabled: true,
+            ..EvolutionState::default()
+        };
+        assert!(ensure_auto_apply_enabled(&both_enabled).is_ok());
+
+        let known = Candidate {
+            fp: "node PATH#module_missing::abc".to_string(),
+            occurrences: 6,
+            sessions: 3,
+            days: 3,
+            first_seen: 1,
+            last_seen: 2,
+            issue_category: "session_habit".to_string(),
+            ..Candidate::default()
+        };
+        let app_env = Candidate {
+            fp: "mcp__chrome_devtools_new_page#missing_exec::gvkyuw".to_string(),
+            issue_category: "app_env".to_string(),
+            diagnostic_target: "mcp:mcp__chrome_devtools_new_page".to_string(),
+            ..known.clone()
+        };
+        let other = Candidate {
+            fp: "node PATH#other::xyz".to_string(),
+            ..known.clone()
+        };
+        let kept = filter_auto_candidates(vec![known.clone(), app_env, other]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].fp, known.fp);
+    }
+
+    #[test]
+    fn parse_session_captures_recovery_cmd_and_daily_tool_calls() {
+        let text = [
+            r#"{"type":"session","id":"s1","cwd":"F:/repo"}"#,
+            r#"{"type":"custom","customType":"tool_execution_start","data":{"toolCallId":"c1","toolName":"bash","args":{"command":"ls src | grep foo"}}}"#,
+            r#"{"type":"message","timestamp":"2026-12-10T10:00:00Z","runtime":{"version":"19.5.1"},"message":{"role":"toolResult","toolCallId":"c1","toolName":"bash","isError":true,"content":[{"type":"text","text":"(no output)"}]}}"#,
+            r#"{"type":"custom","customType":"tool_execution_start","data":{"toolCallId":"c2","toolName":"bash","args":{"command":"rg foo src"}}}"#,
+            r#"{"type":"message","timestamp":"2026-12-10T10:00:05Z","runtime":{"version":"19.5.1"},"message":{"role":"toolResult","toolCallId":"c2","toolName":"bash","isError":false,"content":[{"type":"text","text":"src/a.ts:1:foo"}]}}"#,
+        ]
+        .join("\n");
+        let (records, calls) = parse_session_with_stats(&text, "s1.jsonl", 0, "F:/repo");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].recovery_cmd, "rg foo src");
+        assert_eq!(calls.get("2026-12-10|19").copied(), Some(2));
+    }
+
+    #[test]
+    fn parse_session_ignores_parallel_sibling_call_as_recovery() {
+        let log = [
+            r#"{"type":"session","timestamp":"2026-12-12T08:00:00Z","runtime":{"version":"19.5.1"}}"#,
+            // c1 与 c2 在同一轮并行启动（都在 c1 报错之前发起），c2 成功不能误记为 c1 的纠偏命令
+            r#"{"type":"custom","customType":"tool_execution_start","data":{"toolCallId":"c1","toolName":"bash","args":{"command":"ls src | grep foo"}}}"#,
+            r#"{"type":"custom","customType":"tool_execution_start","data":{"toolCallId":"c2","toolName":"bash","args":{"command":"rg foo src"}}}"#,
+            r#"{"type":"message","timestamp":"2026-12-12T08:00:01Z","message":{"role":"toolResult","toolCallId":"c1","toolName":"bash","isError":true,"content":[{"type":"text","text":"(no output)"}]}}"#,
+            r#"{"type":"message","timestamp":"2026-12-12T08:00:02Z","message":{"role":"toolResult","toolCallId":"c2","toolName":"bash","isError":false,"content":[{"type":"text","text":"src/a.ts:1:foo"}]}}"#,
+        ]
+        .join("\n");
+        let (records, _) = parse_session_with_stats(&log, "s-parallel.jsonl", 0, "F:/repo");
+        assert_eq!(records.len(), 1);
+        assert!(
+            records[0].recovery_cmd.is_empty(),
+            "并行兄弟调用不应误配为 recovery_cmd，实际={}",
+            records[0].recovery_cmd
+        );
+    }
+
+    #[test]
+    fn classify_issue_category_splits_app_env_and_session_habit() {
+        let mcp_sample = CandidateSample {
+            cmd: "mcp__chrome_devtools_new_page url".to_string(),
+            ..CandidateSample::default()
+        };
+        assert_eq!(
+            classify_issue_category(
+                "mcp__chrome_devtools_new_page#missing_exec::gvkyuw",
+                &[mcp_sample],
+            ),
+            (
+                "app_env".to_string(),
+                "mcp:mcp__chrome_devtools_new_page".to_string(),
+            )
+        );
+        assert_eq!(
+            classify_issue_category("&&|pnpm+dev#port_busy::xyz", &[]),
+            ("app_env".to_string(), "port_conflict".to_string())
+        );
+        assert_eq!(
+            classify_issue_category("&&|grep#no_output::xyz", &[]),
+            ("session_habit".to_string(), String::new())
+        );
+    }
+
+    #[test]
+    fn rule_impact_computes_per_1k_rate_and_health_states() {
+        let day = 86_400_000i64;
+        let applied_at = 1_796_000_000_000i64;
+        let item = Suggestion {
+            id: "s1".into(),
+            fp: "f1".into(),
+            status: "applied".into(),
+            applied_at,
+            applied_omp_version: "19.5.1".into(),
+            ..Suggestion::default()
+        };
+        let make_rec = |offset_days: i64| FailureRecord {
+            fp: "f1".into(),
+            ts: applied_at + offset_days * day,
+            omp_version: "19.5.1".into(),
+            ..FailureRecord::default()
+        };
+        let records = vec![
+            make_rec(-5),
+            make_rec(-4),
+            make_rec(-3),
+            make_rec(-2),
+            make_rec(2),
+        ];
+        let mut calls = BTreeMap::new();
+        calls.insert(format!("{}|19", day_of(applied_at - 3 * day)), 200);
+        calls.insert(format!("{}|19", day_of(applied_at + 2 * day)), 200);
+        let impact = rule_impact_at_with_calls(
+            &item,
+            &records,
+            &calls,
+            applied_at + 8 * day,
+            applied_at + 8 * day,
+        );
+        assert_eq!(impact.before_calls, 200);
+        assert_eq!(impact.after_calls, 200);
+        assert!((impact.before_per_1k - 20.0).abs() < 0.01);
+        assert!((impact.after_per_1k - 5.0).abs() < 0.01);
+        assert!((impact.rate_change_percent.unwrap() - 75.0).abs() < 0.01);
+        assert_eq!(impact.health, "effective");
+
+        let stale = rule_impact_at_with_calls(
+            &item,
+            &records,
+            &calls,
+            applied_at + 35 * day,
+            applied_at + 35 * day,
+        );
+        assert_eq!(stale.health, "stale_zero");
+
+        let bad_records = vec![
+            make_rec(-3),
+            make_rec(-2),
+            make_rec(1),
+            make_rec(2),
+            make_rec(3),
+            make_rec(4),
+        ];
+        let bad = rule_impact_at_with_calls(
+            &item,
+            &bad_records,
+            &calls,
+            applied_at + 8 * day,
+            applied_at + 8 * day,
+        );
+        assert_eq!(bad.health, "ineffective");
+    }
+
+    #[test]
+    fn ttsr_render_backtest_and_owned_path_guard() {
+        let md = render_ttsr_markdown(
+            "禁止 node -e 内联",
+            r"\bnode\s+-e\b",
+            "tool:bash",
+            "请先写 .mjs 文件再 node 执行",
+        );
+        assert!(md.contains("condition: '\\bnode\\s+-e\\b'"));
+        assert!(md.contains("  - 'tool:bash'"));
+        assert!(md.ends_with("请先写 .mjs 文件再 node 执行\n"));
+
+        let records = vec![
+            FailureRecord {
+                cmd: "node -e \"console.log(1)\"".into(),
+                ..FailureRecord::default()
+            },
+            FailureRecord {
+                cmd: "node scripts/check.mjs".into(),
+                ..FailureRecord::default()
+            },
+        ];
+        let (scanned, matched, samples) =
+            backtest_ttsr_condition(r"\bnode\s+-e\b", &records).unwrap();
+        assert_eq!(scanned, 2);
+        assert_eq!(matched, 1);
+        assert_eq!(samples.len(), 1);
+        assert!(backtest_ttsr_condition("[invalid(", &records).is_err());
+
+        assert!(is_owned_ttsr_path(Path::new(
+            "/home/u/.omp/agent/rules/learned-foo.md"
+        )));
+        assert!(is_owned_ttsr_path(Path::new(
+            "F:/repo/.omp/rules/learned-bar.md"
+        )));
+        assert!(!is_owned_ttsr_path(Path::new(
+            "/home/u/.omp/agent/rules/handwritten.md"
+        )));
+        assert!(!is_owned_ttsr_path(Path::new(
+            "F:/repo/src/learned-foo.md"
+        )));
+    }
+
+    #[test]
+    fn unknown_error_fp_matches_error_class_not_command_text() {
+        // 命令正文里恰好含 `#other::` 时，仍按错误特征判定，不能被误当成未知桶过滤
+        let explicit = fingerprint_for("echo #other::x", "'echo' 不是内部或外部命令");
+        assert!(explicit.contains("#other::"));
+        assert!(!is_unknown_error_fp(&explicit));
+        assert_eq!(classify_error("'echo' 不是内部或外部命令"), "not_found");
+
+        // 真正未归类（#other）的指纹仍必须被自动路径排除
+        let unknown = fingerprint_for("echo hi", "boom");
+        assert_eq!(classify_error("boom"), "other");
+        assert!(is_unknown_error_fp(&unknown));
+    }
+
+    #[test]
+    fn resolve_auto_target_uses_full_cwds_even_when_first_three_samples_share_one_repo() {
+        let sample = |cwd: &str| CandidateSample {
+            cmd: "cmd".into(),
+            err: "err".into(),
+            ts: 1,
+            cwd: cwd.into(),
+            omp_version: "19.5.1".into(),
+            app_build: "dev".into(),
+            recovery_cmd: String::new(),
+        };
+        // 单一共识目录且真实存在：忽略开机停留的无关项目 B，直接落到项目 A
+        let (scope_a, dir_a) = resolve_auto_target_with(
+            "project",
+            &["F:/ProjectA".into(), "F:\\ProjectA\\".into()],
+            &[sample("F:/ProjectA")],
+            Some("F:/ProjectB"),
+            |_| true,
+        );
+        assert_eq!(scope_a, "project");
+        assert_eq!(dir_a.as_deref(), Some("F:/ProjectA"));
+
+        // 共识目录已不存在（如已删 worktree）或属于临时目录：禁止复活僵尸目录，直接收敛为 user
+        let (scope_gone, _) = resolve_auto_target_with(
+            "project",
+            &["C:/Users/argus/.omp/wt/main-dead".into()],
+            &[],
+            Some("F:/ProjectB"),
+            |dir| !dir.contains("dead"),
+        );
+        assert_eq!(scope_gone, "user");
+
+        let (scope_tmp, _) = resolve_auto_target_with(
+            "project",
+            &["F:/tmp".into()],
+            &[],
+            Some("F:/ProjectB"),
+            |_| true,
+        );
+        assert_eq!(scope_tmp, "user");
+
+        // 前 3 条样本恰好都在 ProjectA，但全量 cwds 跨多个仓库：必须收敛为 user
+        let (scope_multi, _) = resolve_auto_target_with(
+            "project",
+            &["F:/ProjectA".into(), "F:/ProjectC".into()],
+            &[sample("F:/ProjectA"), sample("F:/ProjectA"), sample("F:/ProjectA")],
+            Some("F:/ProjectB"),
+            |_| true,
+        );
+        assert_eq!(scope_multi, "user");
+
+        // 样本无 cwd 且无 fallback：安全收敛为 user
+        let (scope_none, dir_none) =
+            resolve_auto_target_with("project", &[], &[sample("")], None, |_| true);
+        assert_eq!(scope_none, "user");
+        assert_eq!(dir_none, None);
+    }
+
+    #[test]
+    fn suggestion_cwd_prefers_stored_then_infers_from_target_path() {
+        let with_stored = Suggestion {
+            scope: "project".into(),
+            target_cwd: "F:/ProjectA".into(),
+            target_path: "F:/ProjectA/.omp/AGENTS.evolved.md".into(),
+            ..Suggestion::default()
+        };
+        assert_eq!(
+            suggestion_cwd(&with_stored, Some("F:/ProjectB")).as_deref(),
+            Some("F:/ProjectA")
+        );
+
+        // 历史老条目没有 target_cwd 时，从 .omp/AGENTS.evolved.md 反推原仓库目录，不误用当前工作区 B
+        let legacy = Suggestion {
+            scope: "project".into(),
+            target_cwd: String::new(),
+            target_path: "F:/ProjectA/.omp/AGENTS.evolved.md".into(),
+            ..Suggestion::default()
+        };
+        let inferred = suggestion_cwd(&legacy, Some("F:/ProjectB")).unwrap();
+        assert_eq!(normalize_cwd_key(&inferred), normalize_cwd_key("F:/ProjectA"));
+    }
+
+    #[test]
+    fn timeout_filter_does_not_drop_tool_usage_or_mcp_arg_errors() {
+        assert!(is_noise("page.goto: Timeout 30000ms exceeded."));
+        assert!(is_noise("TimeoutError: waiting for selector"));
+        assert!(!is_noise(
+            "`name` starts a long-lived service, which takes no command timeout. Omit `name` for a finite command."
+        ));
+        assert!(!is_noise(
+            "Invalid arguments for mcp__myshell_ssh_wait: Validation failed for tool: timeout must be <= 600"
+        ));
+    }
+
+    #[test]
+    fn summary_penetrates_script_location_and_powershell_headers() {
+        let node_err = "file:///F:/tmp/probe.mjs:117\n  check(x.y)\n  ^\n\nTypeError: Cannot read properties of undefined\n    at file:///F:/tmp/probe.mjs:117:9";
+        assert_eq!(
+            extract_error_summary(node_err),
+            "TypeError: Cannot read properties of undefined"
+        );
+
+        let ps_err = "所在位置 行:1 字符: 30\n+ ='SilentlyContinue'; foreach( in @('a')) {\n+                              ~\nforeach 后面缺少变量名称。\n    + CategoryInfo          : ParserError";
+        let ps_summary = extract_error_summary(ps_err);
+        assert_eq!(ps_summary, "foreach 后面缺少变量名称。");
+        assert_eq!(classify_error(&ps_summary), "invalid_arg");
+    }
+
+    #[test]
+    fn dev_cmd_tsc_cli_mcp_merge_and_internal_probe_filters() {
+        assert!(is_dev_noise_command("npx tsc", "error TS2322: bad type"));
+        assert!(is_dev_noise_command("pnpm exec tsc", "some type failure"));
+        assert!(!is_dev_noise_command("npx etcd", "some failure"));
+
+        let text = [
+            r#"{"type":"custom","customType":"tool_execution_start","data":{"toolCallId":"c1","toolName":"bash","args":{"command":"report_issue edit: bad arg"}}}"#,
+            r#"{"type":"message","message":{"role":"toolResult","toolCallId":"c1","toolName":"bash","isError":true,"content":[{"type":"text","text":"unexpected argument"}]}}"#,
+            r#"{"type":"custom","customType":"tool_execution_start","data":{"toolCallId":"c2","toolName":"bash","args":{"command":"curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5197/"}}}"#,
+            r#"{"type":"message","message":{"role":"toolResult","toolCallId":"c2","toolName":"bash","isError":true,"content":[{"type":"text","text":"200"}]}}"#,
+            r#"{"type":"custom","customType":"tool_execution_start","data":{"toolCallId":"c3","toolName":"bash","args":{"command":"mcp__chrome_devtools_new_page --url \"http://127.0.0.1:5199\""}}}"#,
+            r#"{"type":"message","message":{"role":"toolResult","toolCallId":"c3","toolName":"bash","isError":true,"content":[{"type":"text","text":"Could not find Google Chrome executable for channel 'stable'"}]}}"#,
+            r#"{"type":"custom","customType":"tool_execution_start","data":{"toolCallId":"c4","toolName":"mcp__chrome_devtools_new_page","args":{"url":"http://127.0.0.1:5199"}}}"#,
+            r#"{"type":"message","message":{"role":"toolResult","toolCallId":"c4","toolName":"mcp__chrome_devtools_new_page","isError":true,"content":[{"type":"text","text":"Could not find Google Chrome executable for channel 'stable'"}]}}"#,
+        ]
+        .join("\n");
+        let records = parse_session_text(&text, "/x/s.jsonl", 0, "F:/proj");
+        assert_eq!(records.len(), 2, "report_issue 与纯状态码 curl 应被过滤，仅留两条 Chrome 缺失");
+        assert_eq!(
+            records[0].fp, records[1].fp,
+            "bash CLI 调 mcp__* 与直接 MCP 调用的 missing_exec 应合并为同一指纹"
+        );
     }
 
     #[test]
@@ -2678,10 +4682,7 @@ mod tests {
             occurrences: 3,
             sessions: 2,
             days: 2,
-            first_seen: 0,
-            last_seen: 0,
-            samples: Vec::new(),
-            unknown_version_included: false,
+            ..Candidate::default()
         }];
         let mut suggestion = Suggestion {
             id: "x".into(),

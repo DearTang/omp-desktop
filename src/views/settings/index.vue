@@ -115,6 +115,11 @@ const defaultModeOptions = computed(() =>
   CHAT_MODES.map((mode) => ({ value: mode, label: t(CHAT_MODE_META[mode].labelKey) })),
 )
 
+const crossSessionModeOptions = computed(() => [
+  { value: 'inherit', label: t('omp.crossSessionModeInherit') },
+  ...CHAT_MODES.map((mode) => ({ value: mode, label: t(CHAT_MODE_META[mode].labelKey) })),
+])
+
 /** 会话输出语言：读取时归一兜底（异常持久化值回落中文）；写入值由 MySelect 选项收敛 */
 const outputLanguageValue = computed({
   get: () => normalizeOutputLanguage(settings.outputLanguage),
@@ -1360,6 +1365,26 @@ function backToWorkbench() {
           </template>
           <p v-if="settings.askTimeoutEnabled" class="block-hint">{{ t('omp.askTimeoutHint') }}</p>
 
+          <!-- 跨项目会话协作：允许 A 项目会话主动在已登记的 B 项目发起可见会话、等待结果并多轮修复 -->
+          <div class="field-row">
+            <span class="field-label">{{ t('omp.crossSessionToggle') }}</span>
+            <div class="field-control">
+              <MyToggle v-model="settings.crossSessionEnabled" :aria-label="t('omp.crossSessionToggle')" />
+            </div>
+          </div>
+          <div v-if="settings.crossSessionEnabled" class="field-row">
+            <span class="field-label">{{ t('omp.crossSessionDefaultModeLabel') }}</span>
+            <div class="field-control">
+              <MySelect
+                v-model="settings.crossSessionDefaultMode"
+                :options="crossSessionModeOptions"
+                :clearable="false"
+                :aria-label="t('omp.crossSessionDefaultModeLabel')"
+              />
+            </div>
+          </div>
+          <p class="block-hint">{{ t('omp.crossSessionHint') }}</p>
+
           <!-- 存活会话数上限：同时保留的 omp 进程数，超出后最旧的空闲会话降级为快照 -->
           <div class="field-row">
             <span class="field-label">{{ t('omp.maxLiveSessionsLabel') }}</span>
@@ -1760,9 +1785,12 @@ function backToWorkbench() {
         <ContextFilesPanel v-else-if="activeKey === 'context'" />
       </KeepAlive>
 
-      <!-- 自进化建议：独立分区（无编辑器草稿，不需要 KeepAlive）。
-           2026-10-30 前它挂在上下文分区下方，一页里两块内容。 -->
-      <EvolutionPanel v-if="activeKey === 'evolution'" />
+      <!-- 自学习规则：独立分区（无编辑器草稿，不需要 KeepAlive）。
+           支持一键跳转至 MCP 配置或上下文文件整理面板。 -->
+      <EvolutionPanel
+        v-if="activeKey === 'evolution'"
+        @navigate="(section) => (activeKey = section)"
+      />
 
       <template v-if="activeKey === 'autoSwitch'">
         <AutoSwitchPanel />

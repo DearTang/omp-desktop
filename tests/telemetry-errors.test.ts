@@ -33,6 +33,11 @@ describe('前端错误结构化分类与限流', () => {
     expect(classifyTelemetryError('vue')).toEqual({ code: 'VUE', scope: 'ui', stage: 'render' })
     // Rust ErrorScope 是 #[serde(rename_all = "lowercase")]：AppUpdate → "appupdate"
     expect(classifyTelemetryError('app_update')).toEqual({ code: 'UPDATE', scope: 'appupdate', stage: 'update' })
+    expect(classifyTelemetryError('session')).toEqual({ code: 'IPC', scope: 'ipc', stage: 'ipc' })
+    expect(classifyTelemetryError('terminal')).toEqual({ code: 'IPC', scope: 'ipc', stage: 'runtime' })
+    expect(classifyTelemetryError('remote')).toEqual({ code: 'NETWORK', scope: 'app', stage: 'runtime' })
+    expect(classifyTelemetryError('model-sync')).toEqual({ code: 'NETWORK', scope: 'app', stage: 'runtime' })
+    expect(classifyTelemetryError('composer')).toEqual({ code: 'UNCLASSIFIED', scope: 'ui', stage: 'runtime' })
     expect(classifyTelemetryError('updates')).toEqual({ code: 'UNCLASSIFIED', scope: 'unknown', stage: 'runtime' })
   })
 
@@ -44,40 +49,41 @@ describe('前端错误结构化分类与限流', () => {
     expect(telemetryErrorHttpStatus({ status: 500 })).toBeUndefined()
   })
 
-  it('同一分类五分钟只报一次，窗口结束后可再报', () => {
+  it('同键 1 秒短节流、跨秒可继续送入 Rust 聚合计数，且不同 HTTP 状态不互相吞掉', () => {
     const send = vi.fn()
     let now = 1_000_000
     const report = createTelemetryErrorLimiter(send, () => now)
     const extra = { message: 'private/path', stack: 'secret', httpStatus: 502, url: 'https://secret' }
     report('window', extra)
-    report('window', { message: 'different but same classification' })
+    report('window', { message: 'burst within 1s', httpStatus: 502 })
     expect(send).toHaveBeenCalledTimes(1)
     expect(send.mock.calls[0][0]).toEqual({ code: 'RENDER', scope: 'window', stage: 'runtime', httpStatus: 502 })
     expect(JSON.stringify(send.mock.calls)).not.toMatch(/private|secret|https/)
-    now += 5 * 60_000
-    report('window', extra)
+    // 同分类但不同 HTTP 状态应独立放行
+    report('window', { httpStatus: 429 })
     expect(send).toHaveBeenCalledTimes(2)
+    expect(send.mock.calls[1][0]).toEqual({ code: 'RENDER', scope: 'window', stage: 'runtime', httpStatus: 429 })
+    // 跨过 1 秒短节流后允许再次送入后端累计真实 count
+    now += 1_000
+    report('window', extra)
+    expect(send).toHaveBeenCalledTimes(3)
   })
 
-  it('五分钟最多十次调用，未知分类也不能绕过额度', () => {
+  it('五分钟最多三十次调用，洪峰与未知分类都不能绕过额度', () => {
     const send = vi.fn()
     let now = 1_000_000
     const report = createTelemetryErrorLimiter(send, () => now)
     for (let index = 0; index < 25; index += 1) report('window')
     expect(send).toHaveBeenCalledTimes(1)
     now += 5 * 60_000
-    for (const [scope, httpStatus] of [
-      ['window', 500], ['console', 501], ['promise', 502], ['runtime', 503], ['logger', 504],
-      ['csp', 505], ['resource', 506], ['vue', 507], ['ui', 508], ['update', 509], ['ipc', 510], ['telemetry', 511],
-    ] as const) report(scope, { httpStatus })
-    // HTTP 状态只补充字段，不参与分类键；十次额度耗尽后即使不同状态也丢弃。
-    expect(send).toHaveBeenCalledTimes(11)
+    for (let index = 0; index < 40; index += 1) {
+      report(`scope-${index}`, { httpStatus: 500 + index })
+    }
+    // 窗口内最多放行 30 次，超出后全部丢弃
+    expect(send).toHaveBeenCalledTimes(31)
     now += 5 * 60_000
-    report('scope-24')
-    expect(send).toHaveBeenCalledTimes(12)
-    now += 5 * 60_000
-    report('scope-0')
-    expect(send).toHaveBeenCalledTimes(13)
+    report('scope-after-window')
+    expect(send).toHaveBeenCalledTimes(32)
   })
 
   it('上报失败与递归调用不破坏日志，也不继续发请求', () => {

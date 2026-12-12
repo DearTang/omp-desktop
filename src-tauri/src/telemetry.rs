@@ -21,6 +21,8 @@ const MAX_STATE_BYTES: u64 = 256 * 1024;
 // 服务端批次上限 64 KiB；16 条给单事件元数据留足余量。
 const MAX_BATCH: usize = 16;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(15);
+const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 const RETRY_BASE_SECS: i64 = 30;
 const RETRY_MAX_SECS: i64 = 60 * 60;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
@@ -71,7 +73,7 @@ struct ErrorWindow {
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-enum ErrorCode {
+pub(crate) enum ErrorCode {
     Unclassified,
     Ipc,
     Network,
@@ -88,7 +90,7 @@ enum ErrorCode {
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum ErrorScope {
+pub(crate) enum ErrorScope {
     App,
     Window,
     Logger,
@@ -101,7 +103,7 @@ enum ErrorScope {
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum ErrorStage {
+pub(crate) enum ErrorStage {
     Startup,
     Runtime,
     Update,
@@ -331,7 +333,13 @@ impl State {
             .ok()
             .and_then(|value| value.as_str().map(str::to_string))
             .unwrap_or_else(|| "runtime".into());
-        let key = format!("{code}:{scope}:{stage}");
+        let http_status = input
+            .http_status
+            .filter(|status| (100..=599).contains(status));
+        let key = match http_status {
+            Some(status) => format!("{code}:{scope}:{stage}:{status}"),
+            None => format!("{code}:{scope}:{stage}:"),
+        };
         if self.error_windows.len() >= MAX_ERROR_KEYS && !self.error_windows.contains_key(&key) {
             return;
         }
@@ -346,6 +354,7 @@ impl State {
                     && event["properties"]["code"] == code
                     && event["properties"]["scope"] == scope
                     && event["properties"]["stage"] == stage
+                    && event["properties"]["httpStatus"].as_u64() == http_status.map(u64::from)
             })
         } else {
             None
@@ -367,10 +376,7 @@ impl State {
             "stage": stage,
             "count": 1,
         });
-        if let Some(status) = input
-            .http_status
-            .filter(|status| (100..=599).contains(status))
-        {
+        if let Some(status) = http_status {
             properties["httpStatus"] = json!(status);
         }
         if let Some(retryable) = input.retryable {
@@ -416,11 +422,15 @@ impl State {
             self.queue.clear();
             self.error_windows.clear();
         } else {
-            self.last_heartbeat_day.clear();
             if first_notice {
                 self.push("app_start", json!({}));
             }
-            self.push("$heartbeat", json!({}));
+            if configured() {
+                self.push("$heartbeat", json!({}));
+                self.last_heartbeat_day = today();
+            } else {
+                self.last_heartbeat_day.clear();
+            }
         }
         self.next_retry_at = 0;
         self.last_error.clear();
@@ -536,6 +546,10 @@ fn rejected_indexes(
 }
 
 async fn flush() {
+    flush_with_timeout(FLUSH_TIMEOUT).await;
+}
+
+async fn flush_with_timeout(timeout: Duration) {
     let _guard = FLUSH_LOCK.lock().await;
     let Some(events) = snapshot_batch() else {
         return;
@@ -553,7 +567,7 @@ async fn flush() {
             .build()
             .map_err(|error| error.to_string())?
             .post(&url)
-            .timeout(Duration::from_secs(15))
+            .timeout(timeout)
             .json(&json!({ "website": SITE, "key": key, "events": events }))
             .send()
             .await
@@ -614,10 +628,14 @@ fn sanitize_flush_error(error: &str) -> String {
     "上报传输失败".to_string()
 }
 
-/// app_error 的聚合键：同键事件共用一条队列项与窗口计数。
+/// app_error 的聚合键：同键事件共用一条队列项与窗口计数（区分不同 httpStatus）。
 fn error_key(event: &Value) -> String {
+    let status = event["properties"]["httpStatus"]
+        .as_u64()
+        .map(|value| value.to_string())
+        .unwrap_or_default();
     format!(
-        "{}:{}:{}",
+        "{}:{}:{}:{status}",
         event["properties"]["code"].as_str().unwrap_or(""),
         event["properties"]["scope"].as_str().unwrap_or(""),
         event["properties"]["stage"].as_str().unwrap_or("")
@@ -720,7 +738,7 @@ pub fn initialize(app: &AppHandle, crash_count: usize) {
     let mut state = load(session_id.clone());
     apply_installation_policy(&mut state, &app.config().identifier, allow_test_build());
     state.push("app_start", json!({}));
-    if state.last_heartbeat_day != today() {
+    if state.last_heartbeat_day != today() && state.enabled && state.notice_shown && configured() {
         state.push("$heartbeat", json!({}));
         state.last_heartbeat_day = today();
     }
@@ -754,7 +772,11 @@ pub fn initialize(app: &AppHandle, crash_count: usize) {
                 heartbeat_check_at = now + HEARTBEAT_INTERVAL.as_millis() as i64;
                 if let Ok(mut guard) = STATE.lock() {
                     if let Some(state) = guard.as_mut() {
-                        if state.last_heartbeat_day != today() {
+                        if state.last_heartbeat_day != today()
+                            && state.enabled
+                            && state.notice_shown
+                            && configured()
+                        {
                             state.push("$heartbeat", json!({}));
                             state.last_heartbeat_day = today();
                         }
@@ -772,8 +794,11 @@ pub fn initialize(app: &AppHandle, crash_count: usize) {
 pub fn shutdown() {
     record("app_exit", json!({}));
     if configured() {
-        // 退出回调后进程马上结束，后台任务等不到；这里只等一个有 15 秒上限的补发。
-        tauri::async_runtime::block_on(flush());
+        // 退出阶段最多等待 2 秒（含锁竞争与网络），超时直接退出，未发出的事件留在本地队列下次补发。
+        let _ = tauri::async_runtime::block_on(tokio::time::timeout(
+            SHUTDOWN_FLUSH_TIMEOUT,
+            flush_with_timeout(SHUTDOWN_FLUSH_TIMEOUT),
+        ));
     }
 }
 
@@ -833,6 +858,40 @@ pub fn telemetry_acknowledge(enabled: bool) -> Result<TelemetryStatus, String> {
 #[tauri::command]
 pub fn telemetry_record_error(input: TelemetryErrorInput) {
     record_error(input);
+}
+
+/// Rust 后端结构化错误上报：复用同一白名单枚举与配额，绝不携带自由文本。
+pub(crate) fn record_internal_error(
+    code: ErrorCode,
+    scope: ErrorScope,
+    stage: ErrorStage,
+    retryable: Option<bool>,
+) {
+    record_error(TelemetryErrorInput {
+        code,
+        scope,
+        stage,
+        http_status: None,
+        retryable,
+    });
+}
+
+/// panic 钩子专用非阻塞记录：只尝试 `try_lock`，拿不到锁直接跳过，避免 panic 发生在持锁期间引发死锁。
+pub(crate) fn record_panic_nonblocking() {
+    let Ok(mut guard) = STATE.try_lock() else {
+        return;
+    };
+    let Some(state) = guard.as_mut() else {
+        return;
+    };
+    state.record_error(TelemetryErrorInput {
+        code: ErrorCode::Unclassified,
+        scope: ErrorScope::App,
+        stage: ErrorStage::Runtime,
+        http_status: None,
+        retryable: Some(false),
+    });
+    let _ = save(state);
 }
 
 /// 发送失败只保留本地分类；经同一个已确认的队列上报，避免递归和原始错误外泄。
@@ -1010,11 +1069,13 @@ mod tests {
         assert!(!state.status().consent_required);
         assert!(state.enabled);
         if configured() {
-            // 已配置接收端：同意即记录启动与心跳。
+            // 已配置接收端：同意即记录启动与心跳，并回写当天心跳日期防止同日重复发送。
             assert_eq!(state.queue.len(), 2);
+            assert_eq!(state.last_heartbeat_day, today());
         } else {
             // 未配置接收端时确认只保存选择，不产生待发数据。
             assert!(state.queue.is_empty());
+            assert!(state.last_heartbeat_day.is_empty());
         }
     }
 
@@ -1145,6 +1206,23 @@ mod tests {
         assert!(event["properties"].get("stack").is_none());
         assert!(event["properties"].get("path").is_none());
         assert!(serde_json::to_string(event).unwrap().len() < 2048);
+
+        // 不同 httpStatus 独立聚合，不能互相覆盖。
+        state.record_error_at(
+            TelemetryErrorInput {
+                code: ErrorCode::Update,
+                scope: ErrorScope::AppUpdate,
+                stage: ErrorStage::Update,
+                http_status: Some(429),
+                retryable: Some(true),
+            },
+            1_200,
+        );
+        assert_eq!(state.queue.len(), 2);
+        assert_eq!(state.queue[0]["properties"]["httpStatus"], 503);
+        assert_eq!(state.queue[0]["properties"]["count"], 2);
+        assert_eq!(state.queue[1]["properties"]["httpStatus"], 429);
+        assert_eq!(state.queue[1]["properties"]["count"], 1);
     }
 
     /// 快照后到结算前的聚合不能留下第二条事件：服务端按 eventId 去重会失败，

@@ -42,6 +42,14 @@ describe('isSessionBusy', () => {
     expect(isSessionBusy(session)).toBe(true)
   })
 
+  it('冷启动握手或待发输入排队等待就绪时算忙（防 enforceLiveLimit 误杀刚建新会话）', () => {
+    const starting = Object.assign(fakeSession(), { isStarting: true })
+    expect(isSessionBusy(starting)).toBe(true)
+
+    const exitedStarting = Object.assign(fakeSession((state) => { state.status.exitCode = 1 }), { isStarting: true })
+    expect(isSessionBusy(exitedStarting)).toBe(false)
+  })
+
   it('卡在待应答 extension_ui_request 上算忙', () => {
     const session = fakeSession((state) => {
       state.uiRequests.push({ id: 'r1', type: 'confirm' } as never)

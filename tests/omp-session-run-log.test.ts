@@ -9,6 +9,7 @@ import {
   FAILURE_TTL_MS,
   INTERRUPTED_REASON,
   attachRunLog,
+  clearAbnormalMark,
   clearRunRecord,
   clearRunningRecord,
   getRunRecord,
@@ -230,14 +231,15 @@ describe('进程正常退出（code 0）不留「进行中」残留', () => {
     expect(reconcileOnStart(5000)).toEqual([])
   })
 
-  it('异常退出（非 0）仍然记失败，不受正常退出分支影响', () => {
+  it('异常退出（非 0）仍然记失败，并过滤 hook 扩展日志行不污染失败原因', () => {
     const session = makeSession()
+    session.stderrText = '[mem0-bridge] recall 注入 4 条\n[mem0-bridge] retain 已写入\n'
     attachRunLog(session as unknown as OmpSession, 'crashed-task')
     markRunStarted('crashed-task', 1000)
 
     session.onExit?.(1)
 
-    expect(getRunRecord('crashed-task')).toMatchObject({ status: 'failed' })
+    expect(getRunRecord('crashed-task')).toMatchObject({ status: 'failed', reason: '' })
   })
 
   it('正常退出不清掉上一回合的真实失败记录（那是要回看的信息）', () => {
@@ -368,5 +370,17 @@ describe('失败「已查看」水位线', () => {
 
     // 记录的时刻必须落在真实失败时刻上：水位线按这个时刻比较才对得上
     expect(getRunRecord('t1')?.at).toBe(2000)
+  })
+
+  it('clearAbnormalMark 清掉失败记录与已查看水位线，并写 userStops', () => {
+    markRunFailed('t1', 500, 'Server error', 2000)
+    markFailureHandled('t1', 3000)
+
+    clearAbnormalMark('t1')
+
+    expect(getRunRecord('t1')).toBeUndefined()
+    expect(isFailureHandled('t1', 2000)).toBe(false)
+    const stops = JSON.parse(localStorage.getItem('ompdesktop-session-stops') || '{}')
+    expect(stops.t1).toBeGreaterThanOrEqual(2000)
   })
 })

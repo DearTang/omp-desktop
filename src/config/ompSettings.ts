@@ -4,8 +4,52 @@
  * 取值来源：omp 官方设置参考 docs/settings.md ——
  * modelRoles 角色名、symbolPreset / memory.backend / tools.approvalMode 枚举。
  */
-export const OMP_MODEL_ROLES = ['default', 'smol', 'slow', 'vision', 'plan', 'commit', 'tiny', 'task', 'advisor'] as const
+export const OMP_MODEL_ROLES = ['default', 'smol', 'slow', 'vision', 'plan', 'commit', 'tiny', 'task', 'advisor', 'designer'] as const
 export type OmpModelRole = (typeof OMP_MODEL_ROLES)[number]
+
+/** 子代理模型全局策略：custom = 按各子代理单独配置 / follow-main = 全部同主模型 / fixed = 全部统一指定模型 */
+export type SubagentModelPolicy = 'custom' | 'follow-main' | 'fixed'
+
+/** 单子代理下拉选项中的哨兵值：表示该子代理动态跟随当前会话主模型 */
+export const SUBAGENT_FOLLOW_MAIN_VALUE = '__follow_main__'
+
+export function normalizeSubagentModelPolicy(value: unknown): SubagentModelPolicy {
+  if (value === 'follow-main' || value === 'fixed') return value
+  return 'custom'
+}
+
+/**
+ * 计算某个会话应当写入 `--config` overlay 的 `task.agentModelOverrides`。
+ *
+ * 约定键 `"*"` 由 Rust 侧展开为当前工作区全部已发现子智能体（内置 + 插件 + 项目 + 用户）。
+ * 全局策略优先（方案 A）：
+ * - follow-main：全部子代理跟随当前会话主模型；
+ * - fixed：全部子代理统一使用指定模型（支持具体 selector 或 @role）；
+ * - custom：仅把单子代理标记为「同主模型」的条目映射到当前主模型，其余走 config.yml 静态配置。
+ */
+export function resolveSubagentModelOverrides(
+  policy: unknown,
+  fixedModel: string,
+  followMainNames: readonly string[],
+  sessionModel: string,
+): Record<string, string> {
+  const mode = normalizeSubagentModelPolicy(policy)
+  const main = sessionModel.trim()
+  if (mode === 'follow-main') {
+    return main ? { '*': main } : {}
+  }
+  if (mode === 'fixed') {
+    const target = fixedModel.trim()
+    return target ? { '*': target } : {}
+  }
+  if (!main || !followMainNames.length) return {}
+  const overrides: Record<string, string> = {}
+  for (const raw of followMainNames) {
+    const name = raw.trim()
+    if (name) overrides[name] = main
+  }
+  return overrides
+}
 
 export const OMP_SYMBOL_PRESETS = ['unicode', 'nerd', 'ascii'] as const
 export type OmpSymbolPreset = (typeof OMP_SYMBOL_PRESETS)[number]
@@ -43,6 +87,7 @@ type OmpI18nKey =
   | 'omp.roleTiny'
   | 'omp.roleTask'
   | 'omp.roleAdvisor'
+  | 'omp.roleDesigner'
   | 'omp.symbolUnicode'
   | 'omp.symbolNerd'
   | 'omp.symbolAscii'
@@ -72,6 +117,7 @@ export const OMP_ROLE_LABEL_KEYS: Record<OmpModelRole, OmpI18nKey> = {
   tiny: 'omp.roleTiny',
   task: 'omp.roleTask',
   advisor: 'omp.roleAdvisor',
+  designer: 'omp.roleDesigner',
 }
 
 export const OMP_SYMBOL_LABEL_KEYS: Record<OmpSymbolPreset, OmpI18nKey> = {
@@ -165,8 +211,8 @@ export function outputLanguageAppendPrompt(language: unknown): string {
  * 才能覆盖所有档位。档位指令里的同款措辞是**加强**（消息里离模型更近）。
  */
 const ASK_TOOL_APPEND_PROMPTS: Record<OmpOutputLanguage, string> = {
-  zh: '提问方式：可枚举的取舍走 ask 工具，且只在设计阶段调用——即尚未产出实施计划之前，把待拍板的问题一次问完（每题 2–5 个短选项，用 description 写明取舍，用 recommended 标出推荐项），不要在回复正文里罗列编号问题让用户手打答案；一旦计划已获确认、或本就是无需计划的简单任务而你开始执行，即进入执行阶段：此后禁止调用 ask，遇到取舍自行决定并在最终说明里列出。能从代码或工具里查到的事实自己查，不要问用户。若当前对话模式另有明确限定，以该限定为准。若本会话工具集里没有 ask 工具，本条不适用。',
-  en: 'Asking the user: enumerable trade-offs go through the ask tool, and only during the design phase — before an implementation plan exists, submit all pending questions in one call (2-5 short options per question, tradeoffs in each option description, recommended index on the preferred one); do not list numbered questions in your reply for the user to type answers to. Once the plan is confirmed, or once you start a simple task that needs no plan, you are in the execution phase: do not call the ask tool from then on — decide trade-offs yourself and list them in the final summary. Look up any fact you can get from code or tools yourself instead of asking. If the current conversation mode states otherwise, follow that. If this session has no ask tool, ignore this instruction.',
+  zh: '提问方式：可枚举的取舍走 ask 工具，且只在设计阶段调用——即尚未产出实施计划之前，把待拍板的问题一次问完（每题 2–5 个短选项，用 description 写明取舍，用 recommended 标出推荐项），不要在回复正文里罗列编号问题让用户手打答案；即使已加载的技能（例如 grilling、tdd、prototype、code-review、wizard、diagnosing-bugs、domain-modeling 等）示例了纯文本编号问卷（如 Q1/Q2）或口头确认，只要本会话有 ask 工具，一律改用 ask 表单承载每轮提问，多轮访谈类技能（如 grilling）在设计阶段允许按决策树轮次多次调用 ask（每轮只提交当前前沿待决问题）；一旦计划已获确认、或本就是无需计划的简单任务而你开始执行，即进入执行阶段：此后禁止调用 ask，遇到取舍自行决定并在最终说明里列出。能从代码或工具里查到的事实自己查，不要问用户。若当前对话模式另有明确限定，以该限定为准。若本会话工具集里没有 ask 工具，本条不适用。',
+  en: 'Asking the user: enumerable trade-offs go through the ask tool, and only during the design phase — before an implementation plan exists, submit all pending questions in one call (2-5 short options per question, tradeoffs in each option description, recommended index on the preferred one); do not list numbered questions in your reply for the user to type answers to. Even when a loaded skill (such as grilling, tdd, prototype, code-review, wizard, diagnosing-bugs, or domain-modeling) shows plain-text numbered questions (like Q1/Q2) or verbal confirmations, always use the ask form instead whenever the ask tool is available; multi-round interview skills such as grilling may call ask once per design-tree round during the design phase, submitting only the current frontier questions in each call. Once the plan is confirmed, or once you start a simple task that needs no plan, you are in the execution phase: do not call the ask tool from then on — decide trade-offs yourself and list them in the final summary. Look up any fact you can get from code or tools yourself instead of asking. If the current conversation mode states otherwise, follow that. If this session has no ask tool, ignore this instruction.',
 }
 
 export function askToolAppendPrompt(language: unknown): string {
@@ -222,8 +268,8 @@ export function challengeGateAppendPrompt(language: unknown): string {
  * 单行：注入文本经 Windows `cmd /C` 转发（同 outputLanguageAppendPrompt）。
  */
 const VERIFICATION_LOOP_APPEND_PROMPTS: Record<OmpOutputLanguage, string> = {
-  zh: '交付验收闭环：产物是页面、动画、图表、幻灯片或任何用户将要观看的视觉内容时，必须先渲染再亲眼确认（浏览器打开、截图、或读取渲染结果），不得只凭几何推算与代码审阅就宣告完成；确认后只修真实缺陷，不追逐无关差异。若当前模型无法查看图像、或本机没有可用渲染环境，改用程序化探针验证（DOM 审计、几何量扫描、功能用例），并在最终说明里如实写明「未做视觉确认」与已完成的替代验证，不要默默假定产物正确。同一指标连续 3 次读数无变化即停止测量——那说明它已稳定，剩余偏差通常是几何固有量（例如脚掌长度导致的偏心），不是待修缺陷；发现自己在重复测量同一件事时立刻停下。',
-  en: 'Verification loop before delivering: when the deliverable is something the user will watch — a page, animation, chart, slide deck or any visual output — render it first and confirm with your own eyes (open it in a browser, take a screenshot, or read the rendered result); do not declare it done from geometry and code review alone. After confirming, fix only real defects and do not chase unrelated differences. If you cannot view images, or no renderer is available on this machine, verify with programmatic probes instead (DOM audit, geometric sweep, functional cases) and state plainly in your final message that visual confirmation was not performed and what you verified instead — never silently assume the output is correct. Stop measuring once the same metric reads the same value three times in a row: that means it is stable, and the remaining offset is usually an intrinsic geometric quantity (for example the eccentricity caused by foot length), not a defect to fix. If you notice you are re-measuring the same thing, stop immediately.',
+  zh: '交付验收闭环：产物是页面、动画、图表、幻灯片或任何用户将要观看的视觉内容时，必须先渲染再亲眼确认（浏览器打开、截图、或读取渲染结果），不得只凭几何推算与代码审阅就宣告完成；完成验收并把关键截图落盘后，在最终回复中用 Markdown 图片语法（![说明](图片路径)）直接展示关键结果截图供用户查验，确认后只修真实缺陷，不追逐无关差异。若当前模型无法查看图像、或本机没有可用渲染环境，改用程序化探针验证（DOM 审计、几何量扫描、功能用例），并在最终说明里如实写明「未做视觉确认」与已完成的替代验证，不要默默假定产物正确。同一指标连续 3 次读数无变化即停止测量——那说明它已稳定，剩余偏差通常是几何固有量（例如脚掌长度导致的偏心），不是待修缺陷；发现自己在重复测量同一件事时立刻停下。',
+  en: 'Verification loop before delivering: when the deliverable is something the user will watch — a page, animation, chart, slide deck or any visual output — render it first and confirm with your own eyes (open it in a browser, take a screenshot, or read the rendered result); do not declare it done from geometry and code review alone. Once visual verification succeeds and key screenshots are saved to disk, embed the key screenshot(s) in your final reply using Markdown image syntax (![caption](image-path)) so the user can inspect the outcome directly. After confirming, fix only real defects and do not chase unrelated differences. If you cannot view images, or no renderer is available on this machine, verify with programmatic probes instead (DOM audit, geometric sweep, functional cases) and state plainly in your final message that visual confirmation was not performed and what you verified instead — never silently assume the output is correct. Stop measuring once the same metric reads the same value three times in a row: that means it is stable, and the remaining offset is usually an intrinsic geometric quantity (for example the eccentricity caused by foot length), not a defect to fix. If you notice you are re-measuring the same thing, stop immediately.',
 }
 
 export function verificationLoopAppendPrompt(language: unknown): string {
@@ -242,8 +288,8 @@ export function verificationLoopAppendPrompt(language: unknown): string {
  * 本轮全部结论必须在最后一条文本消息里，工具调用之后的补充文本可能不展示。
  */
 const COMMUNICATION_APPEND_PROMPTS: Record<OmpOutputLanguage, string> = {
-  zh: '表达约定：最终回复的第一句直接给出结论或结果（用户只想知道「发生了什么 / 做出来了什么」），支撑细节与推理放在之后。正文用完整句子书写，不要用「A → B → 失败」这类箭头链、不要用自造简写或编号标签让读者回头对照，需要说明的概念就地写全。本轮的全部答案、结论与交付说明必须写在最后一条文本消息里，且其后不再有工具调用——工具调用之间穿插的文本可能不会展示给用户；中途出现的重要信息要在最终消息里重述。',
-  en: 'Communication style: open your final message with the outcome or result — the thing the user would ask for if they wanted the short version — and put supporting detail and reasoning after it. Write in complete sentences: no arrow chains such as "A → B → fails", no shorthand or numbered labels you invented that force the reader to look back, and spell out any concept where it is needed. Everything the user needs from this turn — answers, findings, conclusions and deliverables — must be in your final text message, with no tool calls after it, because text between tool calls may not be shown; restate anything important that only appeared mid-turn.',
+  zh: '表达约定：最终回复的第一句直接给出结论或结果（用户只想知道「发生了什么 / 做出来了什么」），支撑细节与推理放在之后。正文用完整句子书写，不要用「A → B → 失败」这类箭头链、不要用自造简写或编号标签让读者回头对照，需要说明的概念就地写全。当前界面原生将 ```svg 代码块直接渲染为矢量图并支持 Markdown 本地图片预览：讲解多模块架构、状态流转、排障链路或复杂实施计划时，按需附一张简洁清晰的 ```svg 流程图或结构图帮助理解，简单单点问答无需画图。本轮的全部答案、结论与交付说明必须写在最后一条文本消息里，且其后不再有工具调用——工具调用之间穿插的文本可能不会展示给用户；中途出现的重要信息要在最终消息里重述。',
+  en: 'Communication style: open your final message with the outcome or result — the thing the user would ask for if they wanted the short version — and put supporting detail and reasoning after it. Write in complete sentences: no arrow chains such as "A → B → fails", no shorthand or numbered labels you invented that force the reader to look back, and spell out any concept where it is needed. This client natively renders fenced ```svg code blocks as vector diagrams and previews local Markdown images: when explaining multi-module architecture, state flows, troubleshooting chains, or complex implementation plans, include a clean ```svg diagram when helpful (skip diagrams for simple single-point answers). Everything the user needs from this turn — answers, findings, conclusions and deliverables — must be in your final text message, with no tool calls after it, because text between tool calls may not be shown; restate anything important that only appeared mid-turn.',
 }
 
 export function communicationAppendPrompt(language: unknown): string {

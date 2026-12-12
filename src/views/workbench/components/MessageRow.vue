@@ -72,6 +72,8 @@ const props = defineProps<{
    * 待确认语义（pendingPlanId 恒为空），徽标点不动反而像漏了一步。
    */
   hidePlanCard?: boolean
+  /** 当前会话工作区目录：用于解析助手 Markdown 中的相对路径本地图片 */
+  cwd?: string
   /** 远程会话：正文路径不得调用本机默认程序 */
   remoteSession?: boolean
   /** 虚拟滚动行卸载后保留的手动折叠选择 */
@@ -365,6 +367,8 @@ async function clearNotes(): Promise<void> {
       :streaming="props.message.streaming"
       :annotatable="planPending"
       :noted-blocks="notedBlocks"
+      :fold-long-text="!isPlanMessage(props.message)"
+      :cwd="props.cwd"
       :remote-session="props.remoteSession"
       :controlled-collapsed="props.collapseState?.markdown"
       @plan-block-click="onBlockClick"

@@ -112,7 +112,9 @@ export async function invokeCommand<T>(cmd: string, args?: EventPayload): Promis
  */
 export function isExpectedFailure(cmd: string, message: string): boolean {
   if (EXPECTED_FAILURE_COMMANDS[cmd] !== true) return false
-  return EXPECTED_FAILURE_PATTERNS.some((pattern) => pattern.test(message))
+  if (EXPECTED_FAILURE_PATTERNS.some((pattern) => pattern.test(message))) return true
+  const scoped = SCOPED_EXPECTED_FAILURE_PATTERNS[cmd]
+  return Boolean(scoped?.some((pattern) => pattern.test(message)))
 }
 
 /** 会返回「未配置/未登录/环境不满足」这类预期性失败的命令（轮询或状态查询，失败不影响其它功能） */
@@ -139,16 +141,29 @@ export const EXPECTED_FAILURE_PATTERNS = [
   /未配置/,
   /请先登录/,
   /请先在/,
+  /请先填写/,
   /还是空的/,
   // Base URL 填成相对路径（最常见：只写了 /api/user/self）：
   // Rust 侧文案是「查询地址不是合法的 URL：…（relative URL without a base）」
   /不是合法的 URL/,
   /只支持 http\/https/,
+  // 套餐订阅态缺失（MiniMax code 2062 / 未订阅 Coding Plan）：配置/账号状态，非程序故障
+  /no active token plan subscription/i,
+  /未订阅 Coding Plan/,
   // 非 git 项目：git_status / git_branches / git_worktree_list 的原生文案
   /not a git repository/,
-  // omp daemon 探针超时：daemon 未运行或正忙，可选增强项降级
+  // omp daemon 探针超时或未输出有效数据：daemon 未运行、正在更新或正忙，可选增强项降级
   /读取 omp daemon 探针超时/,
+  /omp daemon 探针未返回有效数据/,
 ]
+
+/** 仅对特定只读探测命令生效的预期性失败模式（不放进全局表，避免配额/启动等命令误命中）。 */
+const GIT_MISSING_WORKSPACE = /工作区目录不存在或不可访问/
+export const SCOPED_EXPECTED_FAILURE_PATTERNS: Record<string, readonly RegExp[]> = {
+  git_status: [GIT_MISSING_WORKSPACE],
+  git_branches: [GIT_MISSING_WORKSPACE],
+  git_worktree_list: [GIT_MISSING_WORKSPACE],
+}
 
 /** 预期性失败的限流窗：同一命令 + 同一文案在此窗口内只落一条 */
 const EXPECTED_FAILURE_DEDUPE_MS = 10 * 60_000

@@ -8,7 +8,7 @@
 import { computed, ref, shallowRef } from 'vue'
 import type { OmpSession } from './rpc-client'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
-import { getRunRecord, isExpired, clearRunningRecord, isFailureHandled, markFailureHandled } from './session-run-log'
+import { getRunRecord, isExpired, clearRunningRecord, clearAbnormalMark, isFailureHandled, markFailureHandled } from './session-run-log'
 import { appWorkingSetBytes } from './memory-pressure'
 import { findPendingPlanId } from './turn-stats'
 import { transcriptTextChars, type TodoPhaseView } from './transcript'
@@ -871,7 +871,11 @@ export function isSessionBusy(session: OmpSession | null | undefined): boolean {
   if (!session || session.isDisposed) return false
   const status = session.state.status
   if (status.exitCode !== null) return false
+  if (session.isStarting === true) return true
   if (status.streaming || status.awaitingResponse) return true
+  if (status.advisorCatchup && !isStaleBusy(status.advisorCatchupStartedAt || session.state.lastFrameAt, Date.now())) {
+    return true
+  }
   if (hasPendingUiRequest(session)) return true
   if (hasRunningTool(session)) return true
   if (hasRunningSubagent(session)) return true
@@ -989,6 +993,10 @@ export function hasLiveWork(session: OmpSession | null | undefined): boolean {
   if (status.exitCode != null) return false
   if (status.recoveryPhase === 'recovering') return true
   if (status.streaming || status.awaitingResponse) return true
+  if (status.advisorCatchup) {
+    const anchor = status.advisorCatchupStartedAt || session.state.lastFrameAt
+    if (!anchor || Date.now() - anchor < STALE_TOOL_MS) return true
+  }
   // subagents / messages 走 ?? []：本函数被界面多处与测试直接调用，
   // 不能假设调用方构造的是完整的 createTranscriptState（缺字段时判成不在跑，
   // 表现为指示器整枚消失——宁可少判也不能抛错崩掉整条 computed 链）。
@@ -1156,7 +1164,8 @@ function failureAt(taskId: string, session: OmpSession | undefined): number {
  * 否则它会一直挂在列表里，第二次失败时还会让人误以为是同一次。
  *
  * 与 `displayRunState` 的差别只在失败这一态：展示层隐藏已处理的失败，
- * 右键菜单的「继续上次中断的工作」仍按原始记录判定（那条能力不能被红点消失顺带砍掉）。
+ * 右键菜单的「取消异常标识」与异常会话恢复仍按原始记录判定
+ * （红点消失不该顺带把恢复能力一起砍掉）。
  *
  * **桌面回落来的 failed 不再过这道门**：桌面推下来的 `runState` 已经是它自己
  * `visibleRunState` 的结果（看过即撤算过了），远程端没有失败时刻可判
@@ -1184,4 +1193,17 @@ export function acknowledgeTaskFailure(taskId: string): void {
   const at = failureAt(taskId, session)
   if (!at) return
   markFailureHandled(taskId, Math.max(Date.now(), at))
+}
+
+/**
+ * 手动取消异常会话标识：同时清除持久化失败记录与内存会话的实时失败态。
+ */
+export function clearTaskFailure(taskId: string): void {
+  if (!taskId) return
+  clearAbnormalMark(taskId)
+  const session = resolveTaskSession(taskId)
+  if (session) {
+    session.state.status.lastRunFailed = false
+    session.state.status.lastFailureAt = 0
+  }
 }

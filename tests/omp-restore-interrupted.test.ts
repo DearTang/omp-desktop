@@ -1,20 +1,20 @@
 /**
- * 「继续上次中断的工作」的接线契约。
+ * 续跑（/retry）的接线契约。
  *
- * 这条链路上有三个会静默失效的环节，各自留一个断言：
+ * 这条链路上有几个会静默失效的环节，各自留一个断言：
  * 1. **绝不能下发 `--restore`**：引擎在 `--mode`（含 `--mode rpc`）下硬拒该 flag
  *    （cli/args.ts 的 validateRestoreLaunch：「--restore requires an interactive
  *    terminal (not --print or --mode)」），桌面端带它必定启动即退（exit 2）。
  *    且 RPC 协议没有 restore 命令，该 flag 的语义在 RPC 下拿不到。
  * 2. **只在显式意图 + 有 resumeId 时续跑**。续跑会重新跑那一回合（产生费用），
  *    所以普通恢复路径默认绝不能触发。
- * 3. restore=1 是**一次性**意图：消费后立刻从 URL 抹掉，否则刷新页面会重复续跑。
+ * 3. 路由不再承载续跑意图：任何 URL 都能让引擎重跑一回合太危险，
+ *    续跑只由卡死/异常恢复链路显式触发。
  */
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
-const workbench = readFileSync(resolve(process.cwd(), 'src/views/workbench/index.vue'), 'utf8')
 const sessions = readFileSync(resolve(process.cwd(), 'src/views/workbench/components/use-workbench-sessions.ts'), 'utf8')
 const sidebar = readFileSync(resolve(process.cwd(), 'src/layouts/WorkbenchSidebar.vue'), 'utf8')
 
@@ -52,25 +52,24 @@ describe('继续上次中断的工作', () => {
     expect(body).toContain('restoreNothingToResume')
   })
 
-  it('restore 是路由上的一次性意图：消费后立刻从 URL 抹掉', () => {
-    // 不抹掉的话刷新页面会再次续跑一回（重复费用）
-    expect(sessions).toMatch(/const wantsRestore = restore === '1'/)
-    const wipeAt = sessions.indexOf('const wantsRestore = restore')
-    const replaceAt = sessions.indexOf('router.replace', wipeAt)
-    expect(replaceAt).toBeGreaterThan(wipeAt)
-    // 抹掉后不得把 restore 写回 query
-    const replaceLine = sessions.slice(replaceAt, sessions.indexOf(')', replaceAt))
-    expect(replaceLine).not.toContain('restore')
+  it('路由不再承载续跑意图：打开历史会话不会自动 /retry', () => {
+    // 消费后抹掉 URL 只挡刷新；任何外链仍能带 restore=1 让引擎重跑一回合（重复费用）。
+    // 续跑只保留给异常恢复链路，路由不再读这个参数。
+    expect(sessions).not.toMatch(/restore === '1'/)
+    expect(sessions).not.toMatch(/route\.query\.restore/)
+    expect(sessions).not.toMatch(/wantsRestore/)
   })
 
-  it('菜单入口先二次确认（会重新产生模型费用）', () => {
-    expect(sidebar).toMatch(/case 'restore':[\s\S]{0,200}restoreInterruptedSession/)
-    const fn = sidebar.indexOf('async function restoreInterruptedSession')
-    expect(fn).toBeGreaterThan(-1)
-    const body = sidebar.slice(fn, sidebar.indexOf('\n}', fn))
-    expect(body).toContain('confirmDialog')
-    // 确认之后才带 restore=1 跳工作台
-    expect(body).toMatch(/if \(!confirmed\) return[\s\S]{0,300}restore: '1'/)
+  it('右键菜单不再提供「继续上次中断的工作」，改为「取消异常标识」', () => {
+    // 用户可能只是想让红点消失：以前唯一的入口会重新产生模型费用，语义被误用。
+    expect(sidebar).toContain("command: 'clearAbnormal'")
+    expect(sidebar).not.toContain("case 'restore':")
+    expect(sidebar).not.toContain('restoreInterruptedSession')
+    expect(sidebar).toContain('clearTaskFailure')
+  })
+
+  it('续跑能力本身保留：卡死/异常恢复仍按 /retry 续跑', () => {
+    expect(sessions).toMatch(/restartOptionsForTask\(task, sessionId, !request\.hadResponse\)/)
   })
 })
 

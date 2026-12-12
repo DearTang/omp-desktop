@@ -52,8 +52,10 @@ const KINDS: &[(&str, &str)] = &[
 /// 自进化写入的目标类型（唯一）：写手写正文会与用户编辑互相覆盖
 pub(crate) const EVOLVED_KIND: &str = "evolved";
 
-/// 挂接记号：必须与 `omp` 的 `@path` 语法完全一致，多一个空格就不生效
+/// 挂接记号：必须与 `omp` 的 `@path` 语法完全一致，多一个空格就不生效。
+/// 同目录（用户级或项目 `.omp/AGENTS.md`）用前者；项目根目录 `AGENTS.md` 挂接 `.omp/AGENTS.evolved.md` 时用后者。
 const EVOLVED_IMPORT: &str = "@AGENTS.evolved.md";
+const EVOLVED_IMPORT_FROM_ROOT: &str = "@.omp/AGENTS.evolved.md";
 
 fn kind_file(kind: &str) -> Result<&'static str, String> {
     KINDS
@@ -202,41 +204,91 @@ pub(crate) fn load_entry(
     entry_of(kind, scope, cwd)
 }
 
-/// 手写 AGENTS.md 是否已挂接自进化专属文件。
-pub(crate) fn has_import(content: &str) -> bool {
-    content.lines().any(|line| line.trim() == EVOLVED_IMPORT)
+/// 根据手写 `AGENTS.md` 与 `AGENTS.evolved.md` 的实际路径计算相对导入行。
+/// omp 的 `@path` 按包含它的文件所在目录解析：同目录用 `@AGENTS.evolved.md`，
+/// 项目根目录 `AGENTS.md` 挂接 `.omp/AGENTS.evolved.md` 时必须用 `@.omp/AGENTS.evolved.md`。
+fn import_line_for(agents_path: &Path, scope: &str, cwd: Option<&str>) -> &'static str {
+    let same_dir = candidates(EVOLVED_KIND, scope, cwd)
+        .ok()
+        .and_then(|paths| paths.into_iter().next())
+        .map(|evolved_path| evolved_path.parent() == agents_path.parent())
+        .unwrap_or(true);
+    if same_dir {
+        EVOLVED_IMPORT
+    } else {
+        EVOLVED_IMPORT_FROM_ROOT
+    }
 }
 
-/// 内存里补上导入行（纯函数，不落盘）：`ensure_import` 的正文加工版。
+fn has_import_for(content: &str, target: &str) -> bool {
+    content.lines().any(|line| line.trim() == target)
+}
+
+/// 手写 AGENTS.md 是否已挂接同目录自进化专属文件。
+/// 生产路径按实际路径选目标行（`has_import_for`）；这里固定同目录版本供契约测试。
+#[cfg(test)]
+pub(crate) fn has_import(content: &str) -> bool {
+    has_import_for(content, EVOLVED_IMPORT)
+}
+
+/// 内存里补上或迁移为目标导入行（纯函数，不落盘）。
 ///
-/// 给「任何覆盖手写 AGENTS.md 的写入路径」用：那些路径拿不到也管不了
-/// scope/cwd（快照回滚只认一个路径），但同样不能把导入行写丢。
-pub(crate) fn ensure_import_line(content: &str) -> String {
-    if has_import(content) {
+/// 当目标为项目根目录导入行 `@.omp/AGENTS.evolved.md` 且文件里残留旧版 `@AGENTS.evolved.md` 时，
+/// 就地替换为正确路径，避免留下失效导入行或出现重复行。
+pub(crate) fn ensure_import_line_for(content: &str, target: &str) -> String {
+    if has_import_for(content, target) {
         return content.to_string();
+    }
+    if target == EVOLVED_IMPORT_FROM_ROOT && has_import_for(content, EVOLVED_IMPORT) {
+        let mut out = String::with_capacity(content.len() + 6);
+        let mut replaced = false;
+        for chunk in content.split_inclusive('\n') {
+            let (body, ending) = match chunk.strip_suffix("\r\n") {
+                Some(b) => (b, "\r\n"),
+                None => match chunk.strip_suffix('\n') {
+                    Some(b) => (b, "\n"),
+                    None => (chunk, ""),
+                },
+            };
+            if !replaced && body.trim() == EVOLVED_IMPORT {
+                out.push_str(EVOLVED_IMPORT_FROM_ROOT);
+                out.push_str(ending);
+                replaced = true;
+            } else {
+                out.push_str(chunk);
+            }
+        }
+        return out;
     }
     let mut next = content.trim_end().to_string();
     if !next.is_empty() {
         next.push_str("\n\n");
     }
-    next.push_str(EVOLVED_IMPORT);
+    next.push_str(target);
     next.push('\n');
     next
 }
 
-/// 确保手写 AGENTS.md 里存在 `@AGENTS.evolved.md` 导入行，返回「这次是否追加了」。
+/// 同目录导入行补齐（`ensure_import_line_for` 的默认版本），供契约测试。
+#[cfg(test)]
+pub(crate) fn ensure_import_line(content: &str) -> String {
+    ensure_import_line_for(content, EVOLVED_IMPORT)
+}
+
+/// 确保手写 AGENTS.md 里存在指向 `AGENTS.evolved.md` 的正确相对导入行，返回「这次是否修改了文件」。
 ///
-/// 自进化每次写入前都要确认这一行存在：缺了它专属文件的内容对新会话完全不生效，
-/// 而面板上看起来一切正常——静默失效比报错更糟。
+/// 自进化每次写入前都要确认这一行存在：缺了它（或根目录写了错误相对路径）
+/// 专属文件的内容对新会话完全不生效，而面板上看起来一切正常——静默失效比报错更糟。
 pub(crate) fn ensure_import(scope: &str, cwd: Option<&str>) -> Result<bool, String> {
     let entry = load_entry("agents", scope, cwd)?;
     if !entry.readable {
         return Err("AGENTS.md 当前不可读（可能被占用），已阻止追加导入行".to_string());
     }
-    if has_import(&entry.content) {
+    let target = import_line_for(Path::new(&entry.path), scope, cwd);
+    if has_import_for(&entry.content, target) {
         return Ok(false);
     }
-    let next = ensure_import_line(&entry.content);
+    let next = ensure_import_line_for(&entry.content, target);
     save_entry(
         "agents",
         scope,
@@ -338,7 +390,8 @@ fn save_context_file_locked(
     // AGENTS.evolved.md 里全部自进化规则对新会话静默失效，而面板看起来一切正常。
     // 位置不挑：`@path` 按包含它的文件解析，放哪一行都能挂上。
     let content = if kind == "agents" {
-        ensure_import_line(&content)
+        let target = import_line_for(&path, scope, cwd.as_deref());
+        ensure_import_line_for(&content, target)
     } else {
         content
     };
@@ -421,8 +474,9 @@ fn restore_context_backup_impl(
     // 回滚到一份旧快照可能把导入行送回「还没挂接自进化」的年代，
     // 之后所有自进化规则对新会话静默失效。回滚后按当前内容补一次。
     let (content, readable, revision) = read_entry(&path);
-    if kind == "agents" && readable && !has_import(&content) {
-        let next = ensure_import_line(&content);
+    let target = import_line_for(&path, scope, cwd);
+    if kind == "agents" && readable && !has_import_for(&content, target) {
+        let next = ensure_import_line_for(&content, target);
         if crate::file_storage::atomic_write(&path, next.as_bytes()).is_ok() {
             let (fixed, fixed_readable, fixed_revision) = read_entry(&path);
             return Ok(ContextFileEntry {
@@ -714,6 +768,40 @@ mod tests {
         // 已有即原样返回（含 CRLF、前后空白等形态都不动）
         let existing = "a\r\n\r\n  @AGENTS.evolved.md  \r\n";
         assert_eq!(ensure_import_line(existing), existing);
+        // 根目录 AGENTS.md 残留旧 @AGENTS.evolved.md 时，应原地迁移为 @.omp/AGENTS.evolved.md
+        assert_eq!(
+            ensure_import_line_for("a\r\n\r\n@AGENTS.evolved.md\r\n", EVOLVED_IMPORT_FROM_ROOT),
+            "a\r\n\r\n@.omp/AGENTS.evolved.md\r\n"
+        );
+    }
+
+    /// 仓库根目录存在 AGENTS.md（没有 .omp/AGENTS.md）时，导入行必须写 `@.omp/AGENTS.evolved.md`
+    /// 才能让 omp 正确加载 `.omp/AGENTS.evolved.md`；旧版写错的 `@AGENTS.evolved.md` 应自动迁移。
+    #[test]
+    fn root_project_agents_uses_dot_omp_relative_import() {
+        let dir = temp_project("root-import");
+        let root_agents = dir.join("AGENTS.md");
+        fs::write(&root_agents, "# 项目说明\n\n@AGENTS.evolved.md\n").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+
+        assert!(
+            ensure_import("project", Some(&cwd)).expect("应把根目录旧导入行迁移为相对路径")
+        );
+        let text = fs::read_to_string(&root_agents).unwrap();
+        assert_eq!(text, "# 项目说明\n\n@.omp/AGENTS.evolved.md\n");
+        assert!(
+            !ensure_import("project", Some(&cwd)).expect("二次调用应幂等无操作")
+        );
+
+        // 保存根目录 AGENTS.md 时去掉导入行，也会自动补回 @.omp/AGENTS.evolved.md
+        let saved = save(&dir, "# 新正文\n", None).expect("保存应成功");
+        assert_eq!(saved.path, root_agents.to_string_lossy().into_owned());
+        assert_eq!(
+            fs::read_to_string(&root_agents).unwrap(),
+            "# 新正文\n\n@.omp/AGENTS.evolved.md\n"
+        );
+
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// 回滚到「还没挂接自进化」的旧快照后必须补回导入行：

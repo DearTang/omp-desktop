@@ -33,6 +33,11 @@ export function nextTemporaryTaskId(): string {
   return `new-${Date.now()}-${temporaryTaskSeq}`
 }
 
+/** 是否为新建会话尚未迁移成本地文件 id 前的临时占位 taskId（永远不存在于 omp 磁盘会话中）。 */
+export function isTemporaryTaskId(id: string | null | undefined): boolean {
+  return typeof id === 'string' && /^new-\d+-\d+$/.test(id)
+}
+
 interface WelcomeOptions {
   route: ReturnType<typeof useRoute>
   router: ReturnType<typeof useRouter>
@@ -264,7 +269,8 @@ export function useWorkbenchWelcome(options: WelcomeOptions) {
       // 消息的完整回合会让欢迎页在冷启动 + 历史加载期间停住，失败回填也拿不到
       // 会话态才有的 composerRef。
       await sessionReady
-      if (String(route.query.task ?? '') === taskAtRoute) {
+      // 等待就绪期间会话已被关闭/退出时不得再跳过去：否则路由监听会把 new-<ts> 当历史会话 --resume 必崩
+      if (!session.isDisposed && !session.state.status.exited && String(route.query.task ?? '') === taskAtRoute) {
         // 路由要指向**当前**的会话 id：推旧键会让路由监听按「历史会话」处理——
         // 查不到在册条目就当成历史会话去 resume，刚建好的会话被重开一遍。
         // 路由失败（重复导航/被中止）只降级为停在欢迎态，不能连坐草稿消费。
@@ -309,7 +315,7 @@ export function useWorkbenchWelcome(options: WelcomeOptions) {
             const retryPrompt = retriedSession.prompt(retryMessage, 'followUp', remoteHostId ? [] : extras.buildImages())
             void retryPrompt.catch(() => undefined)
             await retriedReady
-            if (String(route.query.task ?? '') === taskAtRoute) {
+            if (!retriedSession.isDisposed && !retriedSession.state.status.exited && String(route.query.task ?? '') === taskAtRoute) {
               // 与主路径同一口径：临时 taskId 已在 initialLoad 里迁成真实会话 id。
               const routeTaskId = retriedSession.state?.status?.sessionId || taskId
               await router.push({ path: '/workbench', query: { task: routeTaskId, cwd: workspace } }).catch(() => undefined)

@@ -35,7 +35,7 @@ describe('设置分区拆分', () => {
 
   it('四个面板各挂在自己的 activeKey 上，不再同页混排', () => {
     expect(settings).toMatch(/<ContextFilesPanel v-else-if="activeKey === 'context'" \/>/)
-    expect(settings).toMatch(/<EvolutionPanel v-if="activeKey === 'evolution'" \/>/)
+    expect(settings).toMatch(/<EvolutionPanel\b[\s\S]*?v-if="activeKey === 'evolution'"/)
     expect(settings).toMatch(/<PromptsPanel \/>/)
     expect(settings).toMatch(/<PersonasPanel v-if="activeKey === 'personas'" \/>/)
     // 旧的混排写法：自进化挂在 context 下、人格与提示词同页。

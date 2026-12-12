@@ -35,8 +35,21 @@ describe('isExpectedFailure：失败性质判定', () => {
     ).toBe(true)
   })
 
-  it('配额类的「未配置查询地址」是预期性失败', () => {
+  it('配额类的「未配置查询地址」「请先填写 API Key」「未订阅套餐」是预期性失败', () => {
     expect(isExpectedFailure('quota_query_test', '未配置查询地址')).toBe(true)
+    expect(isExpectedFailure('quota_query_test', '请先填写 API Key')).toBe(true)
+    expect(
+      isExpectedFailure(
+        'quota_query_test',
+        'MiniMax 接口错误（code 2062）：no active token plan subscription',
+      ),
+    ).toBe(true)
+    expect(
+      isExpectedFailure(
+        'quota_query_test',
+        '响应里没有编程套餐（general）额度：该 Key 可能未订阅 Coding Plan',
+      ),
+    ).toBe(true)
   })
 
   it('带接口名前缀的未配置文案同样命中（Rust 侧会带「接口「self」的」前缀）', () => {
@@ -66,19 +79,24 @@ describe('isExpectedFailure：失败性质判定', () => {
     expect(isExpectedFailure('agent_send', '尚未登录')).toBe(false)
   })
 
-  it('非 git 目录下的 git 读命令是预期性失败', () => {
+  it('非 git 目录或已删除工作区下的 git 读命令是预期性失败', () => {
     const message = 'fatal: not a git repository (or any of the parent directories): .git'
+    const missing = '工作区目录不存在或不可访问：C:\\Users\\argus\\.omp\\wt\\main-123'
     for (const cmd of ['git_status', 'git_branches', 'git_worktree_list']) {
       expect(isExpectedFailure(cmd, message)).toBe(true)
+      expect(isExpectedFailure(cmd, missing)).toBe(true)
     }
     // 仓库损坏等真故障仍按 ERROR
     expect(isExpectedFailure('git_status', 'fatal: bad object HEAD')).toBe(false)
-    // 分级只对白名单命令生效
+    // 分级只对白名单命令生效（会话启动遇到缺失目录仍是真故障）
     expect(isExpectedFailure('git_push', message)).toBe(false)
+    expect(isExpectedFailure('agent_start', missing)).toBe(false)
   })
 
-  it('daemon 探针超时是可选增强项失败', () => {
+  it('daemon 探针超时与空输出是可选增强项失败', () => {
     expect(isExpectedFailure('omp_daemon_units', '读取 omp daemon 探针超时')).toBe(true)
+    expect(isExpectedFailure('omp_daemon_units', 'omp daemon 探针未返回有效数据')).toBe(true)
+    expect(isExpectedFailure('omp_daemon_units', 'omp daemon 探针未返回有效数据：cannot find module')).toBe(true)
     // 探针写入失败是真故障（目录不可写）
     expect(isExpectedFailure('omp_daemon_units', '写入 omp daemon 探针失败：拒绝访问')).toBe(false)
   })

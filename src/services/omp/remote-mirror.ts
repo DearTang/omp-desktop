@@ -56,6 +56,8 @@ export interface MirrorRequest {
   cwd: string
   /** 恢复历史会话时的会话文件 id；新会话为空 */
   resume?: string
+  /** 可选展示标题（跨项目协作会话初始标题） */
+  title?: string
 }
 
 /**
@@ -134,7 +136,7 @@ export async function mirrorRemoteSession(request: MirrorRequest): Promise<OmpSe
   emitChannelRequest(REMOTE_SESSION_STARTED_EVENT, {
     tabId,
     taskId: initialTaskId,
-    title: session.state.status.sessionName || '',
+    title: session.state.status.sessionName || request.title || '',
     workspace: request.cwd,
   })
   return session

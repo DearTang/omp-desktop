@@ -12,22 +12,27 @@
  * 拖进会话输入框（`use-text-drag`）。行容器登记起点行、区间与选中文本快照，
  * pointerdown 即交给拖拽模块——单击仍是单击（只移动光标，不打开任何东西）。
  *
- * 高亮逐行做（`file-highlight.ts`）：行号槽与行内容必须一一对齐，
- * 代价是跨行 token 的着色在换行处断开（该模块的 shortcut 注释已说明）。
+ * 高亮见 `file-highlight.ts`：整块高亮后按行拆开，行号槽与行内容一一对齐，
+ * 跨行 token（块注释 / 模板字符串）的着色不断开。
+ *
+ * 编辑态与源码视图同一套渲染：透明 textarea 叠在高亮层上，两层同字体同行高；
+ * 滚动只由 textarea 驱动，高亮层与行号反向平移跟随。
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useLocale } from '@/composables/useLocale'
 import { MyButton, MyIcon, MyAlert, confirmDialog, toast } from '@/components/MyUI'
 import { readProjectFile, writeProjectFile } from '@/services/omp/file-tree'
 import { readRemoteFile, remoteGitDiff, remoteGitStatus, sameRemoteScope, writeRemoteFile, type RemoteFileScope } from '@/services/omp/remote-dev'
-import { ensureFileHighlight, highlightLanguageOf, highlightLines } from '@/services/omp/file-highlight'
-import { gitDiff, gitStatus, readImageFile } from '@/api/omp/commands'
-import type { GitChangeSection, GitDiffResult } from '@/api/omp/types'
+import { ensureFileHighlight, highlightDraft, highlightLanguageOf, highlightLines } from '@/services/omp/file-highlight'
+import { gitDiff, gitDiscard, gitStage, gitStatus, readImageFile } from '@/api/omp/commands'
+import type { GitChangeSection, GitCommandOutput, GitDiffResult, GitStatus } from '@/api/omp/types'
 import { escapeHtml } from '@/utils/html'
 import { inlineDiffOf } from '@/services/omp/diff-lines'
 import {
   GIT_PANEL_OPEN_EVENT,
+  GIT_WORKSPACE_CHANGED_EVENT,
   toRepoRelativePath,
+  toWorkspaceRelative,
   workspaceStatusOf,
   type WorkspaceChange,
 } from '@/services/omp/git-workspace'
@@ -218,6 +223,8 @@ const diffLoading = ref(false)
 let diffSeq = 0
 /** 变更页实际展示的段（多段时按优先序试，第一个有内容的胜出） */
 const diffSection = ref<GitChangeSection>('unstaged')
+/** 同文件另有已暂存改动（MM）：回滚未暂存段退到的是暂存版本，确认文案据此二选一 */
+const stagedAlso = ref(false)
 /** 入口只消费一次：后续手动切页不被重新初始化覆盖。 */
 let initialViewPending = props.initialView === 'changes'
 
@@ -244,10 +251,12 @@ const SECTION_TAG_KEY: Record<GitChangeSection, string> = {
   branch: 'omp.gitSectionBranch',
 }
 
-async function loadChange(): Promise<void> {
+async function loadChange(fresh = false): Promise<void> {
   const cwd = props.cwd
   const seq = ++changeSeq
-  change.value = null
+  // 回滚后的刷新不清旧条目：它只会换成新条目或消失，「变更」分段不闪
+  if (!fresh) change.value = null
+  stagedAlso.value = false
   changeLoading.value = true
   view.value = isMarkdown.value ? 'read' : 'source'
   diff.value = null
@@ -262,12 +271,10 @@ async function loadChange(): Promise<void> {
     return
   }
   try {
-    const status = await gitStatus(cwd)
+    // 写操作后的刷新要绕过在途去重，否则可能共享回滚前发出的旧状态
+    const status = await gitStatus(cwd, fresh)
     if (seq !== changeSeq) return
-    repoRoot.value = status.repoRoot
-    change.value = status.isRepository
-      ? (workspaceStatusOf(status, cwd).changes.get(props.path) ?? null)
-      : null
+    applyChangeStatus(status, cwd)
     // 有变更就直接拉 diff：源码视图要叠行级标记，不能等用户点「变更」才发请求
     if (change.value) void loadDiff().then(() => {
       if (seq === changeSeq) applyInitialView()
@@ -280,6 +287,41 @@ async function loadChange(): Promise<void> {
     applyInitialView()
   } finally {
     if (seq === changeSeq) changeLoading.value = false
+  }
+}
+
+/** 把一份仓库状态落到当前文件：变更条目，以及同文件是否另有已暂存改动 */
+function applyChangeStatus(status: GitStatus, cwd: string): void {
+  repoRoot.value = status.repoRoot
+  const changes = status.isRepository ? workspaceStatusOf(status, cwd).changes : null
+  change.value = changes?.get(props.path) ?? null
+  stagedAlso.value = !!changes && status.changes.some(
+    (item) => item.section === 'staged' && toWorkspaceRelative(status.repoRoot, cwd, item.path) === props.path,
+  )
+}
+
+/**
+ * 保存后的变更状态刷新：口径与打开时相同，但不重置视图——用户还在编辑态。
+ * 不刷新的话，原本干净的文件保存后「变更」分段不出现，刚存的改动要关掉
+ * 预览重开才找得到回滚入口，源码视图的行级标记也停在旧 diff 上。
+ */
+async function refreshChange(): Promise<void> {
+  // 远端文件没有本机 git 仓库可查：守卫必须在取数之前，否则每次远端保存都白跑一次 IPC
+  if (props.remoteScope) return
+  const cwd = props.cwd
+  if (!cwd) return
+  const path = props.path
+  const seq = ++changeSeq
+  // 保存发生在文件已打开之后：在途的只可能是更早那次查询的收尾，不等它
+  changeLoading.value = false
+  try {
+    const status = await gitStatus(cwd, true)
+    if (seq !== changeSeq || path !== props.path || cwd !== props.cwd) return
+    applyChangeStatus(status, cwd)
+    if (change.value) void loadDiff()
+    else diff.value = null
+  } catch {
+    // 查不到变更只是不显示变更页，不打断编辑
   }
 }
 
@@ -374,6 +416,134 @@ function openGitPanel(): void {
   window.dispatchEvent(new Event(GIT_PANEL_OPEN_EVENT))
 }
 
+/* ---------- 变更页回滚：撤掉这个文件当前展示的那一段改动 ---------- */
+
+type RevertAction = 'revert-unstaged' | 'delete-untracked' | 'revert-staged' | 'unstage'
+
+/**
+ * 按实际展示的段决定可做的回滚。远程会话没有写通道；冲突文件保留哪一边
+ * 不止一种解法，交给 Git 面板；改名 / 删除的已暂存记录没有「上一个版本」可回。
+ */
+const revertAction = computed<RevertAction | null>(() => {
+  if (props.remoteScope || !change.value || change.value.section === 'conflicted') return null
+  if (diff.value?.availability !== 'patch') return null
+  switch (diffSection.value) {
+    case 'unstaged': return 'revert-unstaged'
+    case 'untracked': return 'delete-untracked'
+    // 新增后暂存的文件取消暂存就是未跟踪文件，不替用户删
+    case 'staged': {
+      if (change.value.kind === 'added') return 'unstage'
+      if (change.value.kind === 'modified') return 'revert-staged'
+      return null
+    }
+    default: return null
+  }
+})
+
+const revertLabel = computed(() => {
+  if (revertAction.value === 'delete-untracked') return t('omp.fileViewRevertDelete')
+  if (revertAction.value === 'unstage') return t('omp.fileViewUnstage')
+  return t('omp.fileViewRevert')
+})
+
+const revertTitle = computed(() => {
+  if (revertAction.value === 'delete-untracked') return t('omp.fileViewRevertDeleteTitle')
+  if (revertAction.value === 'unstage') return t('omp.fileViewUnstage')
+  return t('omp.fileViewRevertTitle')
+})
+
+/** 有未保存的草稿时，回滚后重新读盘会把草稿冲掉：先让用户保存或放弃 */
+const revertBlockedHint = computed(() => (dirty.value ? t('omp.fileViewRevertDirty') : ''))
+const reverting = ref(false)
+
+function runRevert(action: RevertAction, cwd: string, repoPath: string): Promise<GitCommandOutput> {
+  if (action === 'delete-untracked') return gitDiscard(cwd, [repoPath], true)
+  if (action === 'revert-unstaged') return gitDiscard(cwd, [repoPath], false)
+  // git restore --worktree 只还原工作区、内容取自暂存区：改动全部已暂存时它什么都不改变，
+  // 所以先取消暂存（暂存区退回上次提交），再把工作区还原过去
+  return gitStage(cwd, [repoPath], false).then((unstage) => {
+    if (!unstage.ok || action === 'unstage') return unstage
+    return gitDiscard(cwd, [repoPath], false)
+  })
+}
+
+async function revert(): Promise<void> {
+  const action = revertAction.value
+  const cwd = props.cwd
+  if (!action || !cwd || reverting.value || diffLoading.value || dirty.value) return
+  const targetPath = props.path
+  const sameTarget = (): boolean => targetPath === props.path && cwd === props.cwd && !props.remoteScope
+  reverting.value = true
+  try {
+    // 预览是打开时的快照：回滚前同时重拉仓库状态与差异，
+    // 查看期间状态变化（如变冲突、新增暂存段）或新冒出来的改动不能没看过就丢
+    const seen = { patch: diff.value?.patch, section: diffSection.value, action }
+    try {
+      const status = await gitStatus(cwd, true)
+      if (!sameTarget()) return
+      applyChangeStatus(status, cwd)
+    } catch (cause) {
+      if (!sameTarget()) return
+      toast(t('omp.fileViewRevertFailed', { reason: cause instanceof Error ? cause.message : String(cause) }), { type: 'error' })
+      return
+    }
+    if (change.value) await loadDiff()
+    else diff.value = null
+    if (!sameTarget()) return
+    if (diffError.value) {
+      toast(t('omp.fileViewRevertFailed', { reason: diffError.value }), { type: 'error' })
+      return
+    }
+    if (
+      revertAction.value !== seen.action ||
+      diff.value?.availability !== 'patch' ||
+      diff.value.patch !== seen.patch ||
+      diffSection.value !== seen.section
+    ) {
+      toast(t('omp.fileViewRevertStale', { path: targetPath }), { type: 'info' })
+      return
+    }
+    const repoPath = toRepoRelativePath(repoRoot.value, cwd, targetPath)
+    const message = {
+      'revert-unstaged': stagedAlso.value
+        ? t('omp.fileViewRevertUnstagedKeepStaged', { path: targetPath })
+        : t('omp.fileViewRevertUnstaged', { path: targetPath }),
+      'delete-untracked': t('omp.fileViewRevertUntracked', { path: targetPath }),
+      'revert-staged': t('omp.fileViewRevertStaged', { path: targetPath }),
+      unstage: t('omp.fileViewUnstageMessage', { path: targetPath }),
+    }[action]
+    const confirmed = await confirmDialog({
+      title: revertTitle.value,
+      message,
+      confirmButtonText: revertLabel.value,
+      cancelButtonText: t('common.cancel'),
+      type: 'warning',
+    })
+    if (!confirmed || !sameTarget() || dirty.value) return
+    const result = await runRevert(action, cwd, repoPath)
+    if (!result.ok) {
+      toast(
+        t('omp.fileViewRevertFailed', { reason: result.output || t('omp.gitExitCode', { code: result.exitCode ?? '?' }) }),
+        { type: 'error' },
+      )
+    } else if (action === 'unstage') {
+      toast(t('omp.fileViewUnstagedDone', { path: targetPath }), { type: 'success' })
+    } else {
+      toast(t('omp.fileViewRevertDone', { path: targetPath }), { type: 'success' })
+    }
+    // 写操作后让文件树 / Git 面板 / 本会话变更立即重拉，不等它们的轮询
+    window.dispatchEvent(new Event(GIT_WORKSPACE_CHANGED_EVENT))
+    if (!sameTarget()) return
+    if (result.ok && action === 'delete-untracked') {
+      emit('close')
+      return
+    }
+    await Promise.all([load(targetPath), loadChange(true)])
+  } finally {
+    reverting.value = false
+  }
+}
+
 const diffTag = computed(() => (diff.value ? t(SECTION_TAG_KEY[diffSection.value]) : ''))
 
 const lines = computed(() => (content.value ? content.value.split('\n') : []))
@@ -383,6 +553,36 @@ const highlighted = computed(() => {
   void hljsReady.value
   return highlightLines(lines.value, language.value)
 })
+
+/* ---------- 编辑态：透明 textarea 叠在语法高亮层上 ---------- */
+
+const draftLines = computed(() => draft.value.split('\n'))
+const draftHighlighted = computed(() => {
+  void hljsReady.value
+  return highlightDraft(draftLines.value, language.value)
+})
+/** 行号是一整段文本：上万行也只有一个文本节点，每键重建不心疼 */
+const editorLineNumbers = computed(() => draftLines.value.map((_, index) => index + 1).join('\n'))
+/** 等宽数字才不会在滚动时左右抖；+1ch 留出行号与代码的间隔 */
+const editorGutterWidth = computed(() => `${String(draftLines.value.length).length + 1}ch`)
+/** 输入法组合期间 textarea 的值还不进草稿（v-model 等组合结束），高亮层跟不上 */
+const composing = ref(false)
+const editorTextareaRef = ref<HTMLTextAreaElement>()
+const editorGutterRef = ref<HTMLElement>()
+const editorCanvasRef = ref<HTMLElement>()
+
+/** 滚动只由 textarea 驱动：高亮层与行号反向平移跟随，两层始终逐像素重叠 */
+function syncEditorScroll(): void {
+  const scroller = editorTextareaRef.value
+  if (!scroller) return
+  if (editorCanvasRef.value) {
+    editorCanvasRef.value.style.transform = `translate(${-scroller.scrollLeft}px, ${-scroller.scrollTop}px)`
+  }
+  if (editorGutterRef.value) editorGutterRef.value.style.transform = `translateY(${-scroller.scrollTop}px)`
+}
+
+// 删行后滚动位置会被浏览器夹回去，不一定派发 scroll 事件：草稿行数一变就手动对一次
+watch(draftLines, () => void nextTick(syncEditorScroll))
 
 const selection = useSelectionDrag()
 
@@ -486,6 +686,15 @@ const editBlockedHint = computed(() => {
   if (!utf8Valid.value) return t('omp.fileViewEditEncoding')
   return ''
 })
+
+/** 「编辑」分段的读屏名：button 上的 aria-label 会盖住子节点，原因与未保存提示都并进来 */
+const editTabLabel = computed(() =>
+  [
+    t('omp.fileViewTabEdit'),
+    editBlockedHint.value,
+    dirty.value && view.value !== 'edit' ? t('omp.fileViewUnsaved') : '',
+  ].filter(Boolean).join('：'),
+)
 
 /**
  * 保存 md 编辑。
@@ -593,6 +802,7 @@ async function save(): Promise<void> {
   bytes.value = new Blob([payload]).size
   saveError.value = ''
   toast(t('omp.fileViewSaved'), { type: 'success' })
+  void refreshChange()
 }
 
 /** 关闭入口统一走这里：有未保存的草稿先确认，避免误触 Esc/返回丢改动 */
@@ -614,6 +824,30 @@ function onRootKeydown(event: KeyboardEvent): void {
   if (event.key !== 'Escape') return
   event.stopPropagation()
   void requestClose()
+}
+
+/**
+ * 编辑区 Tab 缩进两格（与 tab-size 一致）、Shift+Tab 反缩进。
+ * 有选区时整块处理选区覆盖的每一行；焦点留在编辑区——原生 Tab 会跳到窗口按钮。
+ */
+function onEditorTab(event: KeyboardEvent): void {
+  const textarea = editorTextareaRef.value
+  if (!textarea || composing.value) return
+  const value = textarea.value
+  const { selectionStart: start, selectionEnd: end } = textarea
+  const blockStart = start > 0 ? value.lastIndexOf('\n', start - 1) + 1 : 0
+  const lineBreak = value.indexOf('\n', end)
+  const blockEnd = lineBreak === -1 ? value.length : lineBreak
+  if (!event.shiftKey && start === end) {
+    textarea.setRangeText('  ', start, end, 'end')
+  } else if (!event.shiftKey) {
+    const block = value.slice(blockStart, blockEnd).replace(/^/gm, '  ')
+    textarea.setRangeText(block, blockStart, blockEnd, 'select')
+  } else {
+    const block = value.slice(blockStart, blockEnd).replace(/^[ \t]{1,2}/gm, '')
+    textarea.setRangeText(block, blockStart, blockEnd, 'preserve')
+  }
+  textarea.dispatchEvent(new Event('input', { bubbles: true }))
 }
 
 onBeforeUnmount(() => {
@@ -681,9 +915,10 @@ function rowAttrs(index: number) {
       <span class="file-view-path" :title="path">{{ props.remoteScope ? `${props.remoteScope.hostId}:${path}` : path }}</span>
       <span v-if="props.remoteScope" class="file-view-meta">{{ t('omp.remoteDev.sourceRemote') }}</span>
       <span class="file-view-meta">{{ metaText }}</span>
-      <!-- 视图分段：文本给「源码 / 编辑」，md 额外给「阅读」；有未提交变更时追加「变更」 -->
+      <!-- 视图分段：文本给「源码 / 编辑」，md 额外给「阅读」；有未提交变更时追加「变更」。
+           加载期不占位：干净文件打开时不闪一下「变更」再消失，头部也就不跳 -->
       <div
-        v-if="!imagePreview && (isMarkdown || !!props.remoteScope || canEdit || change || changeLoading)"
+        v-if="!imagePreview && (isMarkdown || !!props.remoteScope || canEdit || change)"
         class="file-view-tabs"
         role="group"
         :aria-label="t('omp.fileViewViewToggle')"
@@ -712,11 +947,14 @@ function rowAttrs(index: number) {
           :aria-pressed="view === 'edit'"
           :disabled="!canEdit"
           :title="editBlockedHint"
-          :aria-label="editBlockedHint ? `${t('omp.fileViewTabEdit')}：${editBlockedHint}` : t('omp.fileViewTabEdit')"
+          :aria-label="editTabLabel"
           @click="view = 'edit'"
-        >{{ t('omp.fileViewTabEdit') }}</button>
+        >
+          {{ t('omp.fileViewTabEdit') }}
+          <span v-if="dirty && view !== 'edit'" class="file-view-dirty-dot" aria-hidden="true" />
+        </button>
         <button
-          v-if="change || changeLoading"
+          v-if="change"
           type="button"
           class="file-view-tab"
           :class="{ active: view === 'changes' }"
@@ -725,21 +963,20 @@ function rowAttrs(index: number) {
           @click="view = 'changes'"
         >{{ t('omp.fileViewTabChanges') }}</button>
       </div>
-      <!-- 编辑态才有保存入口；无改动时禁用，未保存时点标提示 -->
-      <button
-        v-if="view === 'edit' && canEdit"
-        type="button"
+      <!-- 保存入口：编辑态常驻，无改动时禁用；草稿没保存就切到别的视图时继续显示
+           （强调色），否则用户看着旧的源码视图找不到改动去哪了 -->
+      <MyButton
+        v-if="canEdit && (view === 'edit' || dirty)"
         class="file-view-save"
-        :class="{ 'is-dirty': dirty }"
+        size="small"
+        :variant="dirty ? 'primary' : 'secondary'"
         :disabled="!dirty || saving"
+        :loading="saving"
         :title="t('omp.fileViewSaveHint')"
         @click="save"
       >
-        <MyIcon name="Check" />
-        <span>{{ t('common.save') }}</span>
-        <span v-if="dirty" class="file-view-dirty-dot" aria-hidden="true" />
-      </button>
-      <span class="file-view-flex" />
+        {{ t('common.save') }}
+      </MyButton>
       <button
         type="button"
         class="file-view-btn"
@@ -790,25 +1027,59 @@ function rowAttrs(index: number) {
         </div>
       </div>
     </template>
-    <!-- 编辑：非二进制 / 未截断 / UTF-8 文本都可保存，本机带 revision 防覆盖 -->
+    <!-- 编辑：与源码视图同一套渲染（行号 + 语法高亮），透明 textarea 叠在高亮层上。
+         非二进制 / 未截断 / UTF-8 文本都可保存，本机带 revision 防覆盖 -->
     <div v-else-if="view === 'edit'" class="file-view-edit">
       <div v-if="!canEdit" class="file-view-empty">
         {{ editBlockedHint || t('omp.fileViewFailed') }}
       </div>
-      <textarea
-        v-else
-        v-model="draft"
-        class="file-view-textarea"
-        spellcheck="false"
-        :aria-label="t('omp.fileViewTitle', { path })"
-        @keydown.ctrl.s.prevent="save"
-        @keydown.meta.s.prevent="save"
-      />
+      <div v-else class="file-view-editor" :class="{ 'is-composing': composing }">
+        <div class="file-view-gutter file-view-editor-gutter" :style="{ width: editorGutterWidth }" aria-hidden="true">
+          <div ref="editorGutterRef" class="file-view-editor-offset">{{ editorLineNumbers }}</div>
+        </div>
+        <div class="file-view-editor-text">
+          <div class="file-view-editor-layer" aria-hidden="true">
+            <div ref="editorCanvasRef" class="file-view-editor-offset">
+              <code v-for="(html, index) in draftHighlighted" :key="index" class="hljs" v-html="html || '&#8203;'" />
+            </div>
+          </div>
+          <textarea
+            ref="editorTextareaRef"
+            v-model="draft"
+            class="file-view-textarea"
+            wrap="off"
+            spellcheck="false"
+            :aria-label="t('omp.fileViewTitle', { path })"
+            @scroll="syncEditorScroll"
+            @compositionstart="composing = true"
+            @compositionend="composing = false"
+            @keydown.ctrl.s.prevent="save"
+            @keydown.meta.s.prevent="save"
+            @keydown.tab.prevent="onEditorTab"
+          />
+        </div>
+      </div>
     </div>
     <!-- 变更页：行级 diff（GitDiffView 只做行着色，与 Git 面板同渲染）。
-         全段 empty 时给空态 + 引去 Git 面板，不静默白屏。 -->
+         全段 empty 时给空态 + 引去 Git 面板，不静默白屏；
+         展示中的那段有明确退路时，右上角给「回滚」。 -->
     <div v-else class="file-view-diff">
-      <p v-if="diffTag" class="file-view-diff-tag">{{ diffTag }}</p>
+      <div v-if="diffTag || revertAction" class="file-view-diff-bar">
+        <p v-if="diffTag" class="file-view-diff-tag">{{ diffTag }}</p>
+        <MyButton
+          v-if="revertAction"
+          class="file-view-revert"
+          size="small"
+          :variant="revertAction === 'unstage' ? 'secondary' : 'ghost-danger'"
+          :disabled="reverting || !!revertBlockedHint"
+          :loading="reverting"
+          :title="revertBlockedHint || undefined"
+          @click="revert"
+        >
+          <MyIcon v-if="revertAction !== 'unstage'" name="RefreshLeft" />
+          {{ revertLabel }}
+        </MyButton>
+      </div>
       <div v-if="diff && diff.availability === 'empty'" class="file-view-diff-empty">
         <p class="file-view-diff-empty-text">{{ t('omp.fileViewNoChanges') }}</p>
         <MyButton size="small" variant="secondary" @click="openGitPanel">
@@ -879,6 +1150,10 @@ function rowAttrs(index: number) {
   padding: $space-1;
   border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
+  /* 头部按容器宽度而不是内容宽度定尺寸：否则副窗口拖窄时内容把头部自己撑开，
+     文件名没机会收缩，关闭键被挤出可视区。下面的「让位」规则靠它量宽度 */
+  container-type: inline-size;
+  container-name: file-view-head;
 }
 
 .file-view-icon {
@@ -905,8 +1180,36 @@ function rowAttrs(index: number) {
   color: var(--text-tertiary);
 }
 
-.file-view-flex {
-  flex: 1;
+/*
+ * 副窗口最窄 320px 时，头部放不下「分段 + 保存 + 行数体积 + 可读的文件名」，
+ * 由行数与体积让位（远端来源标记不让：它是文件的出处）。容器量的是头部的内容宽度
+ * （不含内边距），低于阈值就隐藏。阈值 = 固定控件 + 一段典型行数体积（66px）
+ * + 44px 文件名，按标签数与有无保存按钮各取一档。
+ * 固定控件实测（12px 字号）：返回 22 + 图标 12 + 每个分段 42 + 保存 51 + 关闭 22 + 间距 24。
+ * 标签最多三个（阅读 / 源码 / 编辑 + 变更），所以只分「有无变更分段 × 有无保存」。
+ */
+@container file-view-head (width < 285px) {
+  .file-view-meta:last-of-type {
+    display: none;
+  }
+}
+
+@container file-view-head (width < 327px) {
+  .file-view-head:has(.file-view-tab:nth-child(3)) .file-view-meta:last-of-type {
+    display: none;
+  }
+}
+
+@container file-view-head (width < 336px) {
+  .file-view-head:has(.file-view-save) .file-view-meta:last-of-type {
+    display: none;
+  }
+}
+
+@container file-view-head (width < 379px) {
+  .file-view-head:has(.file-view-save):has(.file-view-tab:nth-child(3)) .file-view-meta:last-of-type {
+    display: none;
+  }
 }
 
 .file-view-btn {
@@ -1029,15 +1332,20 @@ function rowAttrs(index: number) {
   font-size: $fs-xs;
 }
 
-/* ---------- 阅读视图（md 渲染正文）：直接铺在面板上，滚动交给它自己 ---------- */
+/* ---------- 阅读视图（md 渲染正文）：滚动交给它自己 ---------- */
 .file-view-read {
   flex: 1 1 auto;
   min-height: 0;
   overflow: auto;
   padding: 0 $space-1 $space-2;
+  /* 阅读视图没有代码区的深底，透明时正文直接压在壁纸上：
+     自己带实底，换宿主也不会糊 */
+  background: var(--bg-surface);
 }
 
-/* ---------- 编辑视图：无框 textarea，等宽字形与源码视图对齐 ---------- */
+/* ---------- 编辑视图：与源码视图同一套渲染（行号 + 语法高亮） ----------
+   透明 textarea 叠在高亮层上：两层必须同字体、同行高、同 padding
+   （.file-view-editor-offset 与 .file-view-textarea），否则文字与颜色错位。 */
 .file-view-edit {
   display: flex;
   flex: 1 1 auto;
@@ -1045,56 +1353,92 @@ function rowAttrs(index: number) {
   min-width: 0;
 }
 
-.file-view-textarea {
+.file-view-editor {
+  position: relative;
+  display: flex;
   flex: 1 1 auto;
+  min-width: 0;
   min-height: 0;
-  width: 100%;
-  resize: none;
-  border: 0;
-  outline: none;
-  padding: $space-2;
-  background: transparent;
-  color: var(--text-primary);
+  overflow: hidden;
+  /* 深底固定，与源码视图（hljs github-dark 的 #0d1117）同色 */
+  background: #0d1117;
+  color: #c9d1d9;
   font-family: $font-mono;
   font-size: $fs-xs;
   line-height: 1.55;
   tab-size: 2;
 }
 
-/* ---------- 保存按钮（编辑态） ---------- */
-.file-view-save {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  flex-shrink: 0;
-  padding: 2px 6px;
-  border: 1px solid var(--border-subtle);
-  border-radius: $radius-sm;
+.file-view-editor-gutter {
+  overflow: hidden;
+}
+
+.file-view-editor-offset {
+  padding: $space-1 $space-2 $space-1 $space-1;
+  white-space: pre;
+}
+
+.file-view-editor-gutter .file-view-editor-offset {
+  padding: 0;
+}
+
+.file-view-editor-text {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+
+.file-view-editor-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+
+  code {
+    display: block;
+    font: inherit;
+    background: transparent;
+    padding: 0;
+  }
+}
+
+.file-view-textarea {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  padding: $space-1 $space-2 $space-1 $space-1;
+  border: 0;
+  outline: none;
+  resize: none;
+  overflow: auto;
   background: transparent;
-  color: var(--text-secondary);
+  /* 文字交给下面的高亮层画，这里只留光标与选区 */
+  color: transparent;
+  caret-color: #c9d1d9;
   font: inherit;
-  font-size: $fs-xs;
-  cursor: pointer;
+  tab-size: 2;
 
-  &:hover:not(:disabled) {
-    color: var(--text-primary);
-    border-color: var(--accent);
+  &::selection {
+    color: transparent;
+    background: color-mix(in srgb, var(--accent) 40%, transparent);
+  }
+}
+
+/* 输入法组合期间 textarea 的值还没进草稿：显示它自己的文字，藏起跟不上的高亮层 */
+.file-view-editor.is-composing {
+  .file-view-editor-layer {
+    visibility: hidden;
   }
 
-  &.is-dirty {
-    color: var(--accent);
-    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  .file-view-textarea {
+    color: #c9d1d9;
   }
+}
 
-  &:disabled {
-    cursor: default;
-    opacity: 0.55;
-  }
-
-  &:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 1px;
-  }
+/* ---------- 保存按钮：有未保存改动时是强调色主按钮，否则禁用的次要按钮 ---------- */
+.file-view-save {
+  flex-shrink: 0;
 }
 
 .file-view-dirty-dot {
@@ -1116,6 +1460,9 @@ function rowAttrs(index: number) {
 }
 
 .file-view-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   border: 0;
   background: transparent;
   color: var(--text-secondary);
@@ -1156,9 +1503,16 @@ function rowAttrs(index: number) {
   max-height: none;
 }
 
+.file-view-diff-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $space-1;
+  flex-shrink: 0;
+}
+
 .file-view-diff-tag {
   margin: 0;
-  flex-shrink: 0;
   font-size: $fs-xs;
   color: var(--text-tertiary);
 }

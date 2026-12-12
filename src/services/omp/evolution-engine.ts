@@ -32,15 +32,14 @@ async function runOnce(): Promise<boolean> {
   // 不能用 useLocale()：它内部的 useI18n() 依赖组件实例，定时回调里没有
   const t = i18n.global.t
   const scan = await evolutionAutoScan()
-  // 当前 omp 版本未知时无法证明候选只来自当前版本；无人审阅的自动写入先跳过。
-  if (!scan.versionFilterComplete) return true
+  // 先判无候选，再判版本过滤完整性（与 Rust 侧 evolution_auto_scan 和设置面板同序）。
   if (!scan.candidates.length) return true
+  if (!scan.versionFilterComplete) return true
 
   const drafts = await distillCandidates(scan.candidates, {
     cwd: settings.activeWorkspace || undefined,
   })
-  if (!drafts.length) return true
-
+  // 蒸馏正常完成但全部被已有规则覆盖/无需固化时，也要通知后端落账今日日期，避免同日反复重跑
   const result = await evolutionAutoApply(drafts, settings.activeWorkspace || undefined)
   // 自动跑完属于「用户不在看时会发生的异步事件」：走右上角通知
   if (result.applied > 0) {

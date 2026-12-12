@@ -529,6 +529,12 @@ export interface AgentStatus {
   streaming: boolean
   /** 引擎正在压缩上下文；压缩期间主回合可能暂时没有新帧，不按卡住恢复。 */
   compacting: boolean
+  /** omp 19.4.10+：主回合边界正在等待顾问模型审查赶上，期间不按卡住恢复。 */
+  advisorCatchup: boolean
+  /** 正在等待的具名顾问列表（默认顾问不列名，此时为空数组）。 */
+  advisorCatchupNames: string[]
+  /** 本次等待顾问审查开始时刻（ms，0 = 未等待；供忙态与卡死恢复做存活上界）。 */
+  advisorCatchupStartedAt: number
   /** 自动恢复状态；只驱动既有消息流占位，不另开面板。 */
   recoveryPhase: 'idle' | 'recovering' | 'failed'
   recoveryAttempt: number
@@ -780,6 +786,9 @@ export function createTranscriptState(): TranscriptState {
       thinkingLevels: [],
       streaming: false,
       compacting: false,
+      advisorCatchup: false,
+      advisorCatchupNames: [],
+      advisorCatchupStartedAt: 0,
       recoveryPhase: 'idle',
       recoveryAttempt: 0,
       sessionId: '',
@@ -1688,6 +1697,8 @@ function parseUiRequest(record: RawFrame): OmpUiRequest {
         ? (field(record, 'markableCount') as number)
         : undefined,
     url: str(record, 'url', 'link') || undefined,
+    // 显式权限审批标记（omp 19.5.1+ RPC select 携带 approval: true）
+    approval: kind === 'select' && bool(record, 'approval') === true ? true : undefined,
     // 掩码请求（ctx.ui.input({ secret: true })）：只在 input 上有意义，其它类型忽略
     secret: kind === 'input' && bool(record, 'secret') === true ? true : undefined,
     // form 的原始 HTML 与解析结果：仅 form 请求携带（omp 19.1.0+ 的 ask 工具）
@@ -1718,6 +1729,7 @@ export function applySnapshot(state: TranscriptState, snapshot: unknown): void {
     status.thinkingLevels = levels
   }
   if (typeof snapshot.isStreaming === 'boolean') status.streaming = snapshot.isStreaming
+  if (snapshot.isSettled === true || snapshot.isStreaming === false) clearAdvisorCatchup(status)
   if (typeof snapshot.sessionId === 'string') status.sessionId = snapshot.sessionId
   if (typeof snapshot.sessionName === 'string') status.sessionName = snapshot.sessionName
   if (typeof snapshot.sessionFile === 'string') {
@@ -2052,6 +2064,9 @@ function completedAtOf(raw: Record<string, unknown>): number | undefined {
  * 计时证据一并带出：assistant 消息的 `completedAt`（omp 在 message_end 打的本地完成时刻）
  * 与 toolResult 消息的 `timestamp`（挂回发起该调用的工具卡，作为被打断轮的结束证据）。
  */
+/** omp 19.x 折叠历史工具调用后写入 assistant 文本的占位摘要（原始 toolCall 块已移除，但分页仍会带出 toolResult）。 */
+const COLLAPSED_TOOL_CALLS_MARKER = /\[collapsed \d+ tool calls?\b/i
+
 export function mergeHistoryPage(
   state: TranscriptState,
   messages: unknown,
@@ -2059,6 +2074,14 @@ export function mergeHistoryPage(
 ): void {
   if (!Array.isArray(messages)) return
   let index = startIndex
+  // 判据取「上一条 assistant 是否折叠」而不是整段历史：既覆盖分页顺序里 toolResult
+  // 紧跟折叠 assistant 的常态，又保留折叠块之后真实丢卡的诊断能力。
+  let previousAssistantCollapsed = false
+  for (let i = state.messages.length - 1; i >= 0; i -= 1) {
+    if (state.messages[i].role !== 'assistant') continue
+    previousAssistantCollapsed = COLLAPSED_TOOL_CALLS_MARKER.test(state.messages[i].text)
+    break
+  }
   for (const raw of messages) {
     if (!isRecord(raw)) continue
     // 磁盘 entry 形态（type:"custom_message"）没有 role：此前整条被丢弃，
@@ -2095,10 +2118,11 @@ export function mergeHistoryPage(
         // 取结束时刻而非 now：历史条目的「已运行时长」从这一帧才算起，
         // 与实时路径「start 帧到达即记」的语义一致（都是该条目第一次有时刻证据）。
         tool.startedAt ??= endedAt ?? Date.now()
-      } else if (resultCallId) {
+      } else if (resultCallId && !previousAssistantCollapsed) {
         // 历史分页丢 toolResult 与实时路径不同：这里没有 nearestRunningTool 兜底
         // （历史页不该有 running 卡），但纯静默丢弃会让「恢复会话后工具输出丢了」
-        // 无从排查——至少留一条日志（ocr 第三轮审计）
+        // 无从排查——至少留一条日志（ocr 第三轮审计）。
+        // omp 已折叠 toolCall 块的会话会保留孤立 toolResult，属正常形态，跳过告警防一次加载刷数百条 WARN。
         logWarn('transcript', '历史 toolResult 挂靠失败（找不到对应工具卡）', { toolCallId: resultCallId })
       }
       continue
@@ -2143,6 +2167,7 @@ export function mergeHistoryPage(
     const usage = sub(raw, 'usage')
     const tokens = usageTotalOf(usage)
     if (tokens !== null) message.usage = tokens
+    if (role === 'assistant') previousAssistantCollapsed = COLLAPSED_TOOL_CALLS_MARKER.test(message.text)
     state.messages.push(message)
   }
   // 历史合并是「一次性灌入」的入口：分页可能带回整段会话，超预算时在此裁掉最旧的整轮。
@@ -2421,7 +2446,7 @@ const TOOL_FRAMES = new Set(['tool_execution_start', 'tool_execution_update', 't
 /** session 帧族的成员清单（applyFrame 按它分派） */
 const SESSION_FRAMES = new Set(['session_info_update', 'model_changed', 'thinking_level_changed', 'fast_mode_changed', 'available_commands_update'])
 /** engine 帧族的成员清单（applyFrame 按它分派） */
-const ENGINE_FRAMES = new Set(['auto_compaction_start', 'auto_compaction_end', 'manual_compaction_start', 'manual_compaction_end', 'auto_retry_start', 'auto_retry_end', 'retry_fallback_applied', 'retry_fallback_succeeded', 'command_output', 'prompt_result', 'session_settled', 'todo_auto_clear', 'notice', 'extension_error', 'ttsr_triggered', 'config_warnings_changed', 'advisor_yielded'])
+const ENGINE_FRAMES = new Set(['auto_compaction_start', 'auto_compaction_end', 'manual_compaction_start', 'manual_compaction_end', 'auto_retry_start', 'auto_retry_end', 'retry_fallback_applied', 'retry_fallback_succeeded', 'command_output', 'prompt_result', 'session_settled', 'todo_auto_clear', 'notice', 'extension_error', 'ttsr_triggered', 'config_warnings_changed', 'advisor_yielded', 'advisor_catchup_start', 'advisor_catchup_end'])
 /** subagent 帧族的成员清单（applyFrame 按它分派） */
 const SUBAGENT_FRAMES = new Set(['subagent_lifecycle', 'subagent_progress', 'btw_record', 'btw_delta', 'goal_updated'])
 /** extension 帧族的成员清单（applyFrame 按它分派） */
@@ -2430,10 +2455,17 @@ const EXTENSION_FRAMES = new Set(['extension_ui_request'])
 /**
  * agent 帧族的处理分支：从 `applyFrame` 逐字搬来的若干 case。
  */
+function clearAdvisorCatchup(status: AgentStatus): void {
+  status.advisorCatchup = false
+  status.advisorCatchupNames = []
+  status.advisorCatchupStartedAt = 0
+}
+
 function applyAgentEventGroup(state: TranscriptState, frame: RawFrame, type: string): void {
   switch (type) {
     case 'agent_start': {
       state.status.streaming = true
+      clearAdvisorCatchup(state.status)
       // 新回合开始 = 退避已结束。auto_retry_end 是正常路径，但退避被新回合顶掉时
       // 它可能永不到达（此时 retrying 会挂到会话结束，而 exited 守卫只覆盖进程死亡）。
       //
@@ -2463,6 +2495,7 @@ function applyAgentEventGroup(state: TranscriptState, frame: RawFrame, type: str
       }
       if (bool(frame, 'isTerminal') !== false) {
         state.status.streaming = false
+        clearAdvisorCatchup(state.status)
         // 兜底收 saga：某些终止路径（上游直接结束、扩展报错）不发 auto_retry_end，
         // 不清的话 retryStartedAt 会留到下一次失败，把「已等待 N 秒」从旧起点算起。
         // 只清非退避期（retrying=true 说明退避还在，settle 只是上一回合的收尾）。
@@ -2528,8 +2561,9 @@ function applyToolEventGroup(state: TranscriptState, frame: RawFrame, type: stri
       // 记起始时刻（重复 start 帧不覆盖，保证已运行时长单调）
       tool.startedAt ??= Date.now()
       tool.lastActivityAt = Date.now()
-      // 工具卡片已经可见 = 有产出了，撤掉「等待回应」占位
+      // 工具卡片已经可见 = 有产出了，撤掉「等待回应」与顾问等待占位
       state.status.awaitingResponse = false
+      clearAdvisorCatchup(state.status)
       // 重试回合里出现工具卡同样算产出：卡片在走，占位不该再压在上面
       if (state.status.retryStartedAt > 0) state.status.retryProduced = true
       break
@@ -2628,7 +2662,13 @@ function applyEngineEventGroup(state: TranscriptState, frame: RawFrame, type: st
   switch (type) {
     case 'auto_compaction_start': {
       state.status.compacting = true
-      pushSystem(state, i18n.global.t('omp.engineCompactRunning'))
+      // 19.5.0 起 compaction.idleEnabled 默认开启：空闲冷恢复触发压缩时给出明确说明，
+      // 避免用户看到「上下文接近上限」的旧提示而误解。
+      const reason = str(frame, 'reason')
+      pushSystem(
+        state,
+        i18n.global.t(reason === 'idle' ? 'omp.engineCompactIdleRunning' : 'omp.engineCompactRunning'),
+      )
       break
     }
     case 'auto_compaction_end': {
@@ -2821,7 +2861,10 @@ function applyEngineEventGroup(state: TranscriptState, frame: RawFrame, type: st
     }
     case 'session_settled': {
       // 整个 session 静默才是最终兜底；若新一轮已进入 streaming，迟到的旧 settled 不能清掉它的等待态。
-      if (!state.status.streaming) state.status.awaitingResponse = false
+      if (!state.status.streaming) {
+        state.status.awaitingResponse = false
+        clearAdvisorCatchup(state.status)
+      }
       // 这帧同时带着「后台是否仍有活干」——settled 不等于做完了，可能只是暂时没有轮次。
       // 丢了它，界面就无法区分「在等子代理」和「卡死」。
       assignPendingAsyncWork(state.status, frame, 'hasPendingAsyncWork')
@@ -2845,12 +2888,11 @@ function applyEngineEventGroup(state: TranscriptState, frame: RawFrame, type: st
         if (!localized) {
           logWarn('transcript', 'notice 未命中已知句式，按原文透传', { source: str(frame, 'source'), text: raw.slice(0, 200) })
         }
-        pushSystem(state, localized ?? raw)
-        // 会话文件被别的进程占着只是「存到别处」，对话本身不受影响；但用户不加理会
-        // 以为记录丢了或被覆盖，属于需要用户关注的异步事件 → 右上角通知（非 toast：
-        // 解释性长文 3 秒就没了）。未识别的 notice 只进会话流，不弹。
-        if (localized) {
-          noticeHandler?.({ title: i18n.global.t('omp.sessionFileDivertedTitle'), message: localized })
+        pushSystem(state, localized?.text ?? raw)
+        // 会话文件改存他处属于需要用户关注的异步事件 → 右上角通知；
+        // 租约守护进程暂时断连（自动重试）与未识别的 notice 只进会话流，不弹窗打扰。
+        if (localized?.notify) {
+          noticeHandler?.({ title: i18n.global.t('omp.sessionFileDivertedTitle'), message: localized.text })
         }
       }
       break
@@ -2904,6 +2946,16 @@ function applyEngineEventGroup(state: TranscriptState, frame: RawFrame, type: st
       pushSystem(state, i18n.global.t('omp.advisorYielded'))
       break
     }
+    case 'advisor_catchup_start': {
+      state.status.advisorCatchup = true
+      state.status.advisorCatchupNames = stringsOf(list(frame, 'advisors')) ?? []
+      state.status.advisorCatchupStartedAt = Date.now()
+      break
+    }
+    case 'advisor_catchup_end': {
+      clearAdvisorCatchup(state.status)
+      break
+    }
   }
 }
 
@@ -2918,8 +2970,9 @@ function applySubagentEventGroup(state: TranscriptState, frame: RawFrame, type: 
       break
     }
     case 'btw_record': {
-      // 每次生命周期变化推全量记录（末帧胜出），所以直接覆盖即可
-      const record = parseBtwRecord(field(frame, 'record'))
+      // 每次生命周期变化推全量记录（末帧胜出），所以直接覆盖即可；
+      // omp 19.4.3+ 把解析出的 steering prompt 放在帧顶层 frame.inject（不在 record 内）
+      const record = parseBtwRecord(field(frame, 'record'), str(frame, 'inject'))
       if (record) upsertBtwRecord(state, record)
       break
     }
@@ -2957,16 +3010,6 @@ function applyExtensionEventGroup(state: TranscriptState, frame: RawFrame, type:
         trimToLimit(state.silentRequests, MAX_SILENT_REQUESTS)
         break
       }
-      // 调试取证（2026-11-19）：用户报 ask 弹窗仍显示 Other 选项且无自定义回答卡，
-      // 但源码里的过滤与模板确认无误。帧的原始形状（method 与 questions/options
-      // 的有无）是唯一能定案的证据——桌面日志此前完全不记 UI 请求原文。
-      // 只打形状不打内容（题干可能含敏感文本），长度足够定位分支走向。
-      logWarn('session', 'extension_ui_request 帧形状', {
-        method,
-        kindKey: str(frame, 'kind'),
-        questions: (list(frame, 'questions') ?? []).length,
-        options: (list(frame, 'options') ?? list(frame, 'choices') ?? []).length,
-      })
       state.uiRequests.push(parseUiRequest(frame))
       trimToLimit(state.uiRequests, MAX_UI_REQUESTS)
       break
@@ -3299,21 +3342,25 @@ function isDeviceRosterNotice(frame: RawFrame, raw: string): boolean {
  * 引擎只给英文原文 + 两个文件路径，桌面端按项目提示规范不得把天书直接甩给用户。
  * 句式随 omp 版本可能变，因此未命中一律返回 null，由调用方回退原文（绝不吞消息）。
  */
-function persistenceNoticeText(raw: string): string | null {
+function persistenceNoticeText(raw: string): { text: string; notify: boolean } | null {
   const t = i18n.global.t
   // 「写入位置被别的进程占用 → 改存新文件」
   const diverted = raw.match(
     /^Session (.+) is open for writing in another omp process, so this session now saves to (.+) instead of/,
   )
-  if (diverted) return t('omp.sessionFileDivertedOpen', { from: diverted[1], to: diverted[2] })
+  if (diverted) return { text: t('omp.sessionFileDivertedOpen', { from: diverted[1], to: diverted[2] }), notify: true }
   // 「磁盘上的文件已不是本会话 → 原文件让给别人」
   const replaced = raw.match(
     /^Session (.+) changed on disk and no longer reads as this session; it is left untouched and this session now saves to (.+)\./,
   )
-  if (replaced) return t('omp.sessionFileDivertedReplaced', { from: replaced[1], to: replaced[2] })
+  if (replaced) return { text: t('omp.sessionFileDivertedReplaced', { from: replaced[1], to: replaced[2] }), notify: true }
   // 「第三方持续写入 → 主动让出」
   const contested = raw.match(/^Another program kept writing to session (.+); it is left to that writer and this session now saves to (.+)\./)
-  if (contested) return t('omp.sessionFileDivertedContested', { from: contested[1], to: contested[2] })
+  if (contested) return { text: t('omp.sessionFileDivertedContested', { from: contested[1], to: contested[2] }), notify: true }
+  // 「租约守护进程暂时断连 → 自动重试，未保存条目留在内存」：仅进会话流，不弹右上角打扰
+  if (/^Session persistence failed: Session lease daemon connection was lost\b/.test(raw)) {
+    return { text: t('omp.sessionPersistenceLeaseLost'), notify: false }
+  }
   return null
 }
 
@@ -3507,9 +3554,10 @@ function applyMessageEvent(state: TranscriptState, phase: string, frame: RawFram
     applyAssistantEventDelta(target, event)
   }
 
-  // 助手开始产出可见内容（思考/正文/工具卡片）→ 「等待回应」占位交给真实内容接管
+  // 助手开始产出可见内容（思考/正文/工具卡片）→ 「等待回应」与顾问等待占位交给真实内容接管
   if (target.thinking || target.text || target.tools.length) {
     state.status.awaitingResponse = false
+    clearAdvisorCatchup(state.status)
     // 重试回合真的开始出内容了：消息流末尾的「重试中」占位让位给正文
     if (state.status.retryStartedAt > 0) state.status.retryProduced = true
   }
@@ -3663,13 +3711,65 @@ export interface BtwRecordView {
 }
 
 const BTW_STATUSES = new Set(['running', 'complete', 'cancelled', 'error', 'interrupted'])
+const BTW_INJECT_OPEN = '<inject>'
+const BTW_INJECT_CLOSE = '</inject>'
 
 function parseBtwStatus(raw: string): BtwStatus {
   return BTW_STATUSES.has(raw) ? (raw as BtwStatus) : 'unknown'
 }
 
+interface BtwInjectParts {
+  before: string
+  inject: string
+  after: string
+  closed: boolean
+}
+
+/**
+ * 拆分侧问回答里最后一个已闭合的 `<inject>…</inject>` 块（与 omp btw-history-model 同口径）：
+ * 找最后一个 `</inject>` 之前的最后一个 `<inject>`，再配对它之后的第一个 `</inject>`；
+ * 正文里顺口提到标签字样不会误吞真正的指令块。
+ */
+function splitBtwInject(answer: string): BtwInjectParts | undefined {
+  const lastClose = answer.lastIndexOf(BTW_INJECT_CLOSE)
+  const open = lastClose >= BTW_INJECT_OPEN.length
+    ? answer.lastIndexOf(BTW_INJECT_OPEN, lastClose - BTW_INJECT_OPEN.length)
+    : -1
+  if (open !== -1) {
+    const close = answer.indexOf(BTW_INJECT_CLOSE, open + BTW_INJECT_OPEN.length)
+    return {
+      before: answer.slice(0, open),
+      inject: answer.slice(open + BTW_INJECT_OPEN.length, close),
+      after: answer.slice(close + BTW_INJECT_CLOSE.length),
+      closed: true,
+    }
+  }
+  const streaming = answer.lastIndexOf(BTW_INJECT_OPEN)
+  if (streaming === -1) return undefined
+  return {
+    before: answer.slice(0, streaming),
+    inject: answer.slice(streaming + BTW_INJECT_OPEN.length),
+    after: '',
+    closed: false,
+  }
+}
+
+/** 从回答正文提取已闭合且非空的 `<inject>…</inject>` 指令文本 */
+export function extractBtwInject(answer: string): string | undefined {
+  const parts = splitBtwInject(answer)
+  const text = parts?.closed ? parts.inject.trim() : ''
+  return text || undefined
+}
+
+/** 剥离回答正文里已提取成卡片的 `<inject>…</inject>` 块，避免正文裸露标签且与卡片重复 */
+export function stripBtwInject(answer: string): string {
+  const parts = splitBtwInject(answer)
+  if (!parts?.closed || !parts.inject.trim()) return answer
+  return [parts.before.trimEnd(), parts.after.trimStart()].filter(Boolean).join('\n\n')
+}
+
 /** btw_record.record → 视图。缺 id 返回 null（没有 id 就无法与增量帧归并） */
-export function parseBtwRecord(raw: unknown): BtwRecordView | null {
+export function parseBtwRecord(raw: unknown, frameInject?: string): BtwRecordView | null {
   if (!isRecord(raw)) return null
   const id = str(raw, 'id')
   if (!id) return null
@@ -3682,15 +3782,24 @@ export function parseBtwRecord(raw: unknown): BtwRecordView | null {
       status: parseBtwStatus(str(item, 'status')),
     })
   }
+  const answer = str(raw, 'answer')
+  const status = parseBtwStatus(str(raw, 'status'))
+  // 优先用帧顶层 inject（btw_record），兼容旧 record.inject；
+  // get_btw_history 落盘记录不带顶层 inject，从最新已完结轮次的 <inject> 块兜底提取
+  const latest = followUps[followUps.length - 1]
+  const latestStatus = latest ? latest.status : status
+  const latestAnswer = latest ? latest.answer : answer
+  const explicitInject = frameInject?.trim() || str(raw, 'inject').trim()
+  const inject = explicitInject || (latestStatus === 'complete' ? extractBtwInject(latestAnswer) : undefined)
   return {
     id,
     question: str(raw, 'question'),
-    answer: str(raw, 'answer'),
-    status: parseBtwStatus(str(raw, 'status')),
+    answer,
+    status,
     createdAt: num(raw, 'createdAt') ?? 0,
     updatedAt: num(raw, 'updatedAt') ?? 0,
     error: str(raw, 'error') || undefined,
-    inject: str(raw, 'inject') || undefined,
+    inject: inject || undefined,
     followUps,
   }
 }

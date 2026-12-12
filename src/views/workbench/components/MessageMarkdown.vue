@@ -11,15 +11,52 @@
  * 输出原样粘进回复时（实测单条 21k 字符），markdown 会把它当普通段落铺开，
  * 整条回答被顶出视野且无从收起。代码块有折叠，正文此前没有，是同一类噪音的漏网路径。
  */
-import { computed, ref, watch, onBeforeUnmount } from 'vue'
-import { openExternalUrl, openInApp } from '@/api/omp/commands'
+import { computed, ref, shallowRef, watch, onBeforeUnmount } from 'vue'
+import { openExternalUrl, openInApp, readImageFile } from '@/api/omp/commands'
 import { toast, MyIcon } from '@/components/MyUI'
+import AppImageViewer from '@/components/AppImageViewer.vue'
 import { useI18n } from 'vue-i18n'
 import { renderMarkdown, isSvgChartSegment, type MarkdownSegment } from '@/services/omp/markdown'
 import { numberPlanSegments, PLAN_BLOCK_ATTR, type NumberedSegment } from '@/services/omp/plan-annotations'
 import { FILE_PREVIEW_OPEN_EVENT } from '@/services/omp/file-tree'
 import MarkdownCodeBlock from './MarkdownCodeBlock.vue'
 import SvgChartBlock from './SvgChartBlock.vue'
+
+/**
+ * 本地图片 data URL 缓存（按解析后的绝对路径缓存，限制 60 条防内存无限增长）。
+ * 流式渲染每 120ms 重建 HTML 段，缓存可避免重复经 IPC 读同一张本地截图。
+ */
+const LOCAL_IMAGE_CACHE_LIMIT = 60
+const localImageCache = new Map<string, string>()
+
+function cacheLocalImage(path: string, dataUrl: string): void {
+  if (localImageCache.size >= LOCAL_IMAGE_CACHE_LIMIT) {
+    const oldest = localImageCache.keys().next().value
+    if (oldest !== undefined) localImageCache.delete(oldest)
+  }
+  localImageCache.set(path, dataUrl)
+}
+
+function resolveLocalImagePath(src: string, cwd: string): string {
+  const trimmed = src.trim()
+  if (!trimmed || /^(?:data:|https?:|blob:)/i.test(trimmed)) return ''
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^file:/i.test(trimmed)) return ''
+  let raw = trimmed
+  if (/^file:\/\//i.test(raw)) {
+    raw = raw.replace(/^file:\/\//i, '')
+    if (/^\/[A-Za-z]:\//.test(raw)) raw = raw.slice(1)
+  }
+  try {
+    raw = decodeURIComponent(raw)
+  } catch {
+    // 非法百分号编码保持原样，交给后端报错
+  }
+  if (/^[A-Za-z]:[\\/]/.test(raw) || raw.startsWith('/') || raw.startsWith('\\\\')) return raw
+  const base = cwd.trim()
+  if (!base) return ''
+  const rel = raw.replace(/^\.[\\/]/, '')
+  return `${base.replace(/[\\/]+$/, '')}/${rel}`
+}
 
 const { t } = useI18n()
 
@@ -33,9 +70,11 @@ const props = withDefaults(
     annotatable?: boolean
     /** 已写过批注的块序号（用于高亮） */
     notedBlocks?: number[]
-    /** 长文默认折叠。文件阅读视图关掉它：整篇文档收成一行摘要没有意义 */
+    /** 长文默认折叠。文件阅读视图与计划消息关掉它 */
     foldLongText?: boolean
-    /** 远程会话：禁止把服务器路径交给本机默认程序打开 */
+    /** 当前会话工作区目录（用于解析 Markdown 中的相对路径本地截图） */
+    cwd?: string
+    /** 远程会话：禁止把服务器路径交给本机默认程序或本地读图命令 */
     remoteSession?: boolean
     /** 虚拟滚动恢复的手动折叠选择 */
     controlledCollapsed?: { collapsed: boolean; userToggled: boolean }
@@ -50,6 +89,7 @@ const props = withDefaults(
     annotatable: false,
     notedBlocks: () => [],
     foldLongText: true,
+    cwd: '',
     remoteSession: false,
   },
 )
@@ -75,17 +115,16 @@ const numbered = computed<{ items: NumberedSegment[]; excerpts: Map<number, stri
 /** 可批注块的正文摘录：点击时随事件交给宿主（宿主据此填批注条目） */
 const blockExcerpts = computed(() => numbered.value.excerpts)
 
-/** 超长正文折叠阈值：与代码块的 12 行/3000 字节同一量级，按字符数近似 */
-const LONG_TEXT_CHARS = 3000
-
 /**
- * 长正文折叠态。用户手动点过之后就交给他自己，不再被阈值覆盖。
- *
- * **折叠只看长度，不看轮次**：这条阈值是防「把几百行 grep/read 输出原样粘进回复」
- * （实测单条 21k 字符）把整条回答顶出视野——那份保护对最新一轮同样必要，
- * 按轮次放开反而会把当前正在读的回复撑爆。短正文则从不折叠（模板三处门控都要求
- * isLong），老轮次里一两行的短回复摊着也不占地方。
+ * 超长纯正文折叠阈值（仅衡量剥除代码块与 SVG 后的散文部分）：
+ * 代码块有独立的 12 行折叠外壳，SVG 会渲染为图形，二者不应把普通回答拖进整条折叠。
+ * 阈值只兜底真正刷屏的超长裸日志/原始输出，不再误伤常规深度问答。
  */
+const LONG_TEXT_CHARS = 8000
+const LONG_TEXT_LINES = 120
+/** 折叠态仅渲染前 2 个分段作为首部预览，既直接露出结论，又省去海量刷屏 DOM 建树 */
+const COLLAPSED_PREVIEW_SEGMENTS = 2
+
 const collapsed = ref(false)
 const userToggled = ref(false)
 watch(() => props.controlledCollapsed, (state) => {
@@ -93,47 +132,65 @@ watch(() => props.controlledCollapsed, (state) => {
   collapsed.value = state.collapsed
   userToggled.value = state.userToggled
 }, { immediate: true })
-const isLong = computed(() => props.foldLongText && props.text.length > LONG_TEXT_CHARS)
 
 /**
- * 实施计划 / 审查报告这类**结构化清单**不折叠（用户 2026-10-17 反馈）。
- *
- * 折叠阈值防的是「几百行 grep/read 输出原样铺开」（实测单条 21k 字符）；
- * 而计划与报告天然就是长文，且读者正是要逐条读它——按长度收起来等于把结论
- * 藏进「展开」后面，看起来像卡住/没输出。
- *
- * 判据取结构特征而非关键词：正文有二级标题（`## `），且含列表行或表格行。
- * 这样标题里恰好提到「计划」二字的其他长文不会跟着被豁免（关键词判据的坑），
- * 而真正的计划 / 审查报告一律不折。
- * 代码块不参与：这里的 text 是原始 markdown，围栏内的列表/标题不该带整篇正文
- * 进豁免，所以判据只看围栏之外的部分。
- *
- * 列表行**不锚行尾**（没有 `[ \t]*$`）：`\S` 已吃到行尾，尾部空白组无可回溯，
- * 加上就让所有列表行都判不中（实测 plan/table 全 false）。行首 + 列表记号足够
- * 判别，正文里的普通段落不会命中。
- */
-const STRUCTURED_LIST_RE = /^[ \t]*(?:[-*+][ \t]+\S|\d+[.)][ \t]+\S|\|[^\n]*\|)/m
-const STRUCTURED_PLAN_RE = /^##[ \t]+\S/m
-/**
  * 围栏代码块剥离（含流式未闭合的那一段）。
- *
- * 两个都要认：```` ``` ```` 与 `~~~`；未闭合的围栏（流式中常见——正文还在长）
- * 必须一路吃到结尾，否则代码块里的 `## 标题` + `- 列表` 会把整条消息误判成
- * 结构化清单而不折叠，长代码回复直接铺满屏。
+ * 两个都要认：```` ``` ```` 与 `~~~`；未闭合的围栏一路吃到结尾。
  */
 const FENCE_RE = /^(?:[ \t]*)(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n[ \t]*\1[^\n]*(?:\n|$)|$)/gm
-function isStructuredPlan(text: string): boolean {
-  const outside = text.includes('```') || text.includes('~~~') ? text.replace(FENCE_RE, '') : text
-  return STRUCTURED_PLAN_RE.test(outside) && STRUCTURED_LIST_RE.test(outside)
+function stripCodeFences(text: string): string {
+  return text.includes('```') || text.includes('~~~') ? text.replace(FENCE_RE, '') : text
+}
+
+const proseOutsideFences = computed(() => stripCodeFences(props.text))
+
+const isLong = computed(() => {
+  if (!props.foldLongText) return false
+  const prose = proseOutsideFences.value
+  if (prose.length > LONG_TEXT_CHARS) return true
+  let lines = 1
+  for (let i = 0; i < prose.length; i += 1) {
+    if (prose.charCodeAt(i) === 10) {
+      lines += 1
+      if (lines > LONG_TEXT_LINES) return true
+    }
+  }
+  return false
+})
+
+/**
+ * 实施计划 / 审查报告 / 分节问答这类**结构化长文**默认不折叠：
+ * - 含 1~3 级标题且伴随列表或表格行；或
+ * - 含至少 2 个 1~3 级标题（清晰分节的说明与解答）。
+ */
+const STRUCTURED_LIST_RE = /^[ \t]*(?:[-*+][ \t]+\S|\d+[.)][ \t]+\S|\|[^\n]*\|)/m
+const STRUCTURED_HEADING_RE = /^#{1,3}[ \t]+\S/gm
+function isStructuredDoc(outside: string): boolean {
+  const headings = outside.match(STRUCTURED_HEADING_RE)
+  if (!headings || headings.length === 0) return false
+  if (headings.length >= 2) return true
+  return STRUCTURED_LIST_RE.test(outside)
 }
 
 watch(
-  [() => props.text, isLong],
+  [proseOutsideFences, isLong],
   () => {
-    if (!userToggled.value) collapsed.value = isLong.value && !isStructuredPlan(props.text)
+    if (!userToggled.value) collapsed.value = isLong.value && !isStructuredDoc(proseOutsideFences.value)
   },
   { immediate: true },
 )
+
+const isCollapsedPreview = computed(() => isLong.value && effectiveCollapsed.value)
+const visibleItems = computed(() =>
+  isCollapsedPreview.value ? numbered.value.items.slice(0, COLLAPSED_PREVIEW_SEGMENTS) : numbered.value.items,
+)
+
+/* ---------- 正文图片点击放大预览 ---------- */
+const rootRef = ref<HTMLElement | null>(null)
+const imagePreviewOpen = ref(false)
+const imagePreviewUrls = ref<string[]>([])
+const imagePreviewIndex = ref(0)
+const imagePreviewTrigger = shallowRef<HTMLElement | null>(null)
 
 /**
  * 消息流的「全部展开 / 全部折叠」下压值。ownForce 是本地覆盖：用户手动点过
@@ -178,12 +235,65 @@ let timer: ReturnType<typeof setTimeout> | null = null
  */
 let renderGeneration = 0
 
+/**
+ * 将 Markdown HTML 段中的本地图片路径经 `readImageFile` 转为 data URL。
+ * 远程会话跳过（不读本机磁盘）。缺失或不可读的图片保留原节点由浏览器 alt 占位。
+ */
+async function resolveSegmentImages(
+  rendered: MarkdownSegment[],
+  generation: number,
+): Promise<MarkdownSegment[]> {
+  if (props.remoteSession || typeof DOMParser === 'undefined') return rendered
+  if (!rendered.some((seg) => seg.kind === 'html' && seg.html.includes('<img'))) return rendered
+  const cwd = props.cwd || ''
+  const next: MarkdownSegment[] = []
+  let changed = false
+  for (const seg of rendered) {
+    if (seg.kind !== 'html' || !seg.html.includes('<img')) {
+      next.push(seg)
+      continue
+    }
+    const doc = new DOMParser().parseFromString(seg.html, 'text/html')
+    const imgs = Array.from(doc.body.querySelectorAll('img'))
+    let segChanged = false
+    for (const img of imgs) {
+      const rawSrc = img.getAttribute('src') ?? ''
+      const localPath = resolveLocalImagePath(rawSrc, cwd)
+      if (!localPath) continue
+      let dataUrl = localImageCache.get(localPath)
+      if (!dataUrl) {
+        try {
+          const file = await readImageFile(localPath)
+          if (generation !== renderGeneration) return rendered
+          dataUrl = `data:${file.mimeType};base64,${file.data}`
+          cacheLocalImage(localPath, dataUrl)
+        } catch {
+          continue
+        }
+      }
+      img.setAttribute('src', dataUrl)
+      img.setAttribute('data-local-src', localPath)
+      segChanged = true
+    }
+    if (segChanged) {
+      changed = true
+      next.push({ kind: 'html', html: doc.body.innerHTML })
+    } else {
+      next.push(seg)
+    }
+  }
+  return changed ? next : rendered
+}
+
 function render(text: string) {
   const generation = ++renderGeneration
   void renderMarkdown(text)
-    .then((rendered) => {
+    .then(async (rendered) => {
       if (generation !== renderGeneration) return
       segments.value = rendered
+      const hydrated = await resolveSegmentImages(rendered, generation)
+      if (generation !== renderGeneration || hydrated === rendered) return
+      segments.value = hydrated
     })
     .catch(() => {
       if (generation !== renderGeneration) return
@@ -239,7 +349,24 @@ onBeforeUnmount(() => {
  * - `[data-plan-block]`（可批注的计划正文）：点块 → 通知宿主加一条批注。
  */
 function onContentClick(event: MouseEvent) {
-  const anchor = (event.target as HTMLElement).closest('a')
+  const target = event.target as HTMLElement
+  // 点击助手正文图片：拉起统一的大图预览器（排除 SVG 卡片内部的按钮与图）
+  const img = target.closest('.message-prose img')
+  if (img instanceof HTMLImageElement && img.src) {
+    const allImgs = Array.from(rootRef.value?.querySelectorAll<HTMLImageElement>('.message-prose img') ?? []).filter(
+      (node) => Boolean(node.src),
+    )
+    const urls = allImgs.map((node) => node.src)
+    const idx = allImgs.indexOf(img)
+    if (urls.length) {
+      imagePreviewUrls.value = urls
+      imagePreviewIndex.value = idx >= 0 ? idx : 0
+      imagePreviewTrigger.value = img
+      imagePreviewOpen.value = true
+      return
+    }
+  }
+  const anchor = target.closest('a')
   if (!anchor) {
     if (props.annotatable) onPlanBlockClick(event)
     return
@@ -318,15 +445,44 @@ function onPlanBlockClick(event: MouseEvent) {
 
 <template>
   <div
+    ref="rootRef"
     class="message-markdown"
-    :class="{ annotatable: props.annotatable }"
+    :class="{ annotatable: props.annotatable, 'is-collapsed-preview': isCollapsedPreview }"
     data-testid="message-markdown"
     @click="onContentClick"
     @dblclick="onContentDblClick"
   >
-    <!-- 超长正文：折叠态只留一行摘要（规模 + 展开按钮），正文整棵不建 -->
+    <div class="message-markdown-body" :class="{ 'is-preview': isCollapsedPreview }">
+      <template v-for="(item, index) in visibleItems" :key="index">
+        <div
+          v-if="item.segment.kind === 'html'"
+          class="message-prose markdown-body"
+          :class="{
+            'is-first': index === 0,
+            'is-last': index === visibleItems.length - 1,
+            'is-caret': !isCollapsedPreview && props.streaming && index === segments.length - 1,
+          }"
+          v-html="item.segment.html"
+        />
+        <div
+          v-else-if="item.segment.kind === 'code' && item.block !== null"
+          class="code-segment"
+          :class="{ 'is-noted': notedBlocks.includes(item.block) }"
+          :data-plan-block="item.block"
+        >
+          <SvgChartBlock v-if="isSvgChartSegment(item.segment)" :block="item.segment" />
+          <MarkdownCodeBlock v-else :block="item.segment" />
+        </div>
+        <template v-else-if="item.segment.kind === 'code'">
+          <SvgChartBlock v-if="isSvgChartSegment(item.segment)" :block="item.segment" />
+          <MarkdownCodeBlock v-else :block="item.segment" />
+        </template>
+      </template>
+      <div v-if="isCollapsedPreview" class="long-text-fade" aria-hidden="true" />
+    </div>
+    <!-- 超长正文：折叠态保留首部预览 + 底部展开按钮；展开态提供收起抓手 -->
     <button
-      v-if="isLong && effectiveCollapsed"
+      v-if="isCollapsedPreview"
       type="button"
       class="long-text-toggle"
       :aria-expanded="false"
@@ -335,41 +491,6 @@ function onPlanBlockClick(event: MouseEvent) {
       <MyIcon name="ArrowRight" />
       <span>{{ t('omp.longTextCollapsed', { n: segments.length }) }}</span>
     </button>
-    <template v-for="(item, index) in numbered.items" :key="index">
-      <!-- 正文段：净化后的 HTML 已在服务层过 DOMPurify，这里只做展示。
-           首/末段才做首尾 margin 归零——段与段之间（文字↔代码块）要留自然间距，
-           每段都归零会把两者之间的间隔一起吃掉。
-           is-caret 只挂在最后一段且正在流式输出时：光标要落在**文字末尾**，
-           挂在代码块后面会变成「代码块在打字」，语义是错的。
-           折叠态下正文整棵不渲染（v-if，非 v-show）：几百行 HTML 的解析与建树
-           是这类消息的主要开销，不该在收起时照付。 -->
-      <div
-        v-if="item.segment.kind === 'html' && !(isLong && effectiveCollapsed)"
-        class="message-prose markdown-body"
-        :class="{
-          'is-first': index === 0,
-          'is-last': index === segments.length - 1,
-          'is-caret': props.streaming && index === segments.length - 1,
-        }"
-        v-html="item.segment.html"
-      />
-      <!-- 代码段也算一块：外层套 data-plan-block 才能点击写批注（属性落在包装层，
-           不侵入 MarkdownCodeBlock 的根节点与其自身样式） -->
-      <div
-        v-else-if="item.segment.kind === 'code' && !(isLong && effectiveCollapsed) && item.block !== null"
-        class="code-segment"
-        :class="{ 'is-noted': notedBlocks.includes(item.block) }"
-        :data-plan-block="item.block"
-      >
-        <SvgChartBlock v-if="isSvgChartSegment(item.segment)" :block="item.segment" />
-        <MarkdownCodeBlock v-else :block="item.segment" />
-      </div>
-      <template v-else-if="item.segment.kind === 'code' && !(isLong && effectiveCollapsed)">
-        <SvgChartBlock v-if="isSvgChartSegment(item.segment)" :block="item.segment" />
-        <MarkdownCodeBlock v-else :block="item.segment" />
-      </template>
-    </template>
-    <!-- 展开态的收起入口：长内容一旦铺开，用户需要一个不滚动就能折回去的抓手 -->
     <button
       v-if="isLong && !effectiveCollapsed"
       type="button"
@@ -380,6 +501,13 @@ function onPlanBlockClick(event: MouseEvent) {
       <MyIcon name="ArrowDown" />
       <span>{{ t('omp.longTextCollapse') }}</span>
     </button>
+    <AppImageViewer
+      v-if="imagePreviewOpen && imagePreviewUrls.length"
+      :urls="imagePreviewUrls"
+      :initial-index="imagePreviewIndex"
+      :opener="imagePreviewTrigger"
+      @close="imagePreviewOpen = false"
+    />
   </div>
 </template>
 
@@ -590,6 +718,7 @@ function onPlanBlockClick(event: MouseEvent) {
   :deep(img) {
     max-width: 100%;
     border-radius: $radius-md;
+    cursor: zoom-in;
   }
 }
 
@@ -632,14 +761,26 @@ function onPlanBlockClick(event: MouseEvent) {
   }
 }
 
-/* 超长正文的折叠条：一行摘要 + 箭头，与 MarkdownCodeBlock 的标题栏同一视觉重量。
-   折叠态不是「内容消失了」——摘要行必须说清规模（n 段），
-   否则用户会以为这条回答本身就是这么短。 */
+.message-markdown-body.is-preview {
+  position: relative;
+  max-height: 260px;
+  overflow: hidden;
+}
+
+.long-text-fade {
+  position: absolute;
+  inset: auto 0 0 0;
+  height: 56px;
+  pointer-events: none;
+  background: linear-gradient(to bottom, transparent, var(--bg-base));
+}
+
+/* 超长正文的折叠条：首部预览下方的展开入口 / 展开态末尾的收起抓手 */
 .long-text-toggle {
   display: inline-flex;
   align-items: center;
   gap: $space-1;
-  margin: 0 0 $space-3;
+  margin: $space-2 0 0;
   padding: 2px 6px;
   border: 1px solid var(--border-subtle);
   border-radius: $radius-sm;

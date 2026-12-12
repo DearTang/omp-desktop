@@ -1415,9 +1415,22 @@ pub async fn update_omp(
     channel: String,
     target_version: Option<String>,
 ) -> Result<OmpUpdateResult, String> {
-    tauri::async_runtime::spawn_blocking(move || run_update(&channel, target_version.as_deref()))
-        .await
-        .unwrap_or_else(|err| Err(format!("更新任务异常：{err}")))
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        run_update(&channel, target_version.as_deref())
+    })
+    .await
+    .unwrap_or_else(|err| Err(format!("更新任务异常：{err}")))?;
+    if result.ok {
+        // 升级到 19.x 后立即补注册随包动态工作流插件，不必重启应用。
+        let ensured = crate::managed_workflow_plugin::ensure_for_app().await;
+        log::info!(
+            "omp 更新后同步受管动态工作流插件：status={} version={} reason={}",
+            ensured.status,
+            ensured.version,
+            ensured.reason
+        );
+    }
+    Ok(result)
 }
 
 /* ---------- 一键安装 / 修复（未装引导与「装了起不来」修复共用） ---------- */
@@ -2517,9 +2530,20 @@ pub struct OmpInstallResult {
 /// install / repair 模式标识，命令由白名单映射。
 #[tauri::command]
 pub async fn install_omp(mode: String) -> Result<OmpInstallResult, String> {
-    tauri::async_runtime::spawn_blocking(move || run_install(&mode))
+    let result = tauri::async_runtime::spawn_blocking(move || run_install(&mode))
         .await
-        .unwrap_or_else(|err| Err(format!("安装任务异常：{err}")))
+        .unwrap_or_else(|err| Err(format!("安装任务异常：{err}")))?;
+    if result.ok {
+        // 首次安装/修复 omp 后立即注册随包动态工作流插件，不必重启应用。
+        let ensured = crate::managed_workflow_plugin::ensure_for_app().await;
+        log::info!(
+            "omp 安装后同步受管动态工作流插件：status={} version={} reason={}",
+            ensured.status,
+            ensured.version,
+            ensured.reason
+        );
+    }
+    Ok(result)
 }
 
 /* ---------- omp gc：存储垃圾回收（复用 run_quiet 的等待 / 树杀 / 截断） ---------- */

@@ -527,6 +527,8 @@ function createRoom(viewOnly, code, device, ttlDays, publicKey) {
     deviceId: device,
     phone: null,
     tabs: [],
+    /** 侧栏外观账本；桌面端随 index 帧推下来，原样转发给手机（见 sendIndex）。 */
+    sidebar: null,
     createdAt: now,
     /** 本房间的有效期（毫秒），建房档位，刷新沿用 */
     ttlMs,
@@ -605,6 +607,23 @@ const cleanTabs = (value) => {
     return []
   }
   return out
+}
+
+/**
+ * 给房间里的手机发一份会话列表。
+ *
+ * `sidebar` 是桌面端推下来的侧栏账本（项目顺序 / 归档 / 置顶 / 改名 / 名字 /
+ * 失败水位线），**必须原样转发**：远程端的排序、归档过滤、置顶、改名与侧栏
+ * 运行态注入全靠它。漏掉这一层，手机侧栏就是另一张表——项目顺序按组内
+ * mtime 排、归档会话照常显示、置顶失效、状态点全灭，而且不会报错。
+ *
+ * 旧桌面端 / 某些轮次不带该字段时保持省略（旧手机端按缺省处理），不塞空对象。
+ */
+function sendIndex(entry) {
+  if (!entry.phone) return
+  const frame = { t: 'index', tabs: entry.tabs }
+  if (entry.sidebar) frame.sidebar = entry.sidebar
+  send(entry.phone, frame)
 }
 
 function send(socket, payload) {
@@ -2193,7 +2212,9 @@ wss.on('connection', (socket, request) => {
         case 'index': {
           if (!entry) break
           entry.tabs = cleanTabs(frame.tabs)
-          if (entry.phone) send(entry.phone, { t: 'index', tabs: entry.tabs })
+          // 缺省时沿用上一份：中途某一轮没带（旧桌面端）不该把手机手里的账本清空。
+          entry.sidebar = frame.sidebar ?? entry.sidebar ?? null
+          sendIndex(entry)
           break
         }
         case 'data': {
@@ -2205,7 +2226,9 @@ wss.on('connection', (socket, request) => {
         case 'secret_ready': {
           if (entry?.phone) {
             send(entry.phone, { t: 'secret_ready' })
-            send(entry.phone, { t: 'index', tabs: entry.tabs })
+            // 手机在 secret_ready 之前收到的 index 会被丢弃（内容未解密），
+            // 所以这里必须补一份完整列表（连同侧栏账本）。
+            sendIndex(entry)
           }
           break
         }

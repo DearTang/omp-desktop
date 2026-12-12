@@ -101,7 +101,7 @@ describe('空闲压缩：只写改过的键', () => {
     reset()
     listed = []
     const state = await readCompactIdleState()
-    expect(state).toEqual({ enabled: false, thresholdTokens: 200_000, timeoutSeconds: 300 })
+    expect(state).toEqual({ enabled: true, thresholdTokens: 200_000, timeoutSeconds: 300 })
   })
 
   it('一个键都没改时不写盘', async () => {

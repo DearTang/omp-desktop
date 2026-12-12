@@ -541,6 +541,8 @@ struct ScanTarget {
     source: String,
     roots: Vec<PathBuf>,
     error: String,
+    /// 已通过托管目录与构建嵌入哈希双校验的随包内置插件（非单信 package.json 字段）。
+    verified_managed: bool,
 }
 
 fn validate_plugin_id(value: &str) -> Result<String, String> {
@@ -620,6 +622,8 @@ fn collect_scan_targets() -> Result<Vec<ScanTarget>, String> {
             Ok(roots) => (roots, String::new()),
             Err(err) => (Vec::new(), err),
         };
+        let verified_managed =
+            crate::managed_workflow_plugin::is_verified_managed_plugin(&entry.name, &entry.path);
         targets.push(ScanTarget {
             plugin_id,
             name: entry.name.clone(),
@@ -627,6 +631,7 @@ fn collect_scan_targets() -> Result<Vec<ScanTarget>, String> {
             source: "npm".to_string(),
             roots,
             error,
+            verified_managed,
         });
     }
     for entry in &snapshot.marketplace {
@@ -645,6 +650,7 @@ fn collect_scan_targets() -> Result<Vec<ScanTarget>, String> {
             source: "marketplace".to_string(),
             roots,
             error,
+            verified_managed: false,
         });
     }
     Ok(targets)
@@ -2501,6 +2507,10 @@ fn security_state_impl(app: &tauri::AppHandle) -> Result<SkillSecurityState, Str
                     .map(|item| item.name.clone())
                     .collect();
             }
+        } else if target.verified_managed {
+            // 随包内置且经内容哈希实时验证未篡改的受管插件直接视为 clean，
+            // 避免禁用后重开被当成未扫描第三方插件拦截；内容一旦变动立刻退回常规安检。
+            status = "clean";
         } else {
             match record {
                 Some(record) if record.error.is_empty() => {

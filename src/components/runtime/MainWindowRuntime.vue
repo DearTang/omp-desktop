@@ -351,6 +351,14 @@ async function startRuntimeServices(): Promise<void> {
   // 每天首次启动拉一次共享模型配置（内部查日期戳与同步开关，失败静默）
   startModelSyncEngine()
   runtimeDisposers.push(stopModelSyncEngine)
+  const { startCrossSessionBridge } = await import('@/services/omp/cross-session')
+  if (disposed) return
+  const stopCrossSession = await startCrossSessionBridge()
+  if (disposed) {
+    stopCrossSession()
+    return
+  }
+  runtimeDisposers.push(stopCrossSession)
   await autoInstallOmpUpdate()
 }
 

@@ -3,8 +3,10 @@ import { isTauriRuntime } from '@/api/omp/bridge'
 import type { TelemetryErrorCode, TelemetryErrorInput, TelemetryErrorScope } from '@/api/omp/types'
 
 const WINDOW_MS = 5 * 60_000
-const MAX_KEYS = 20
-const MAX_CALLS = 10
+/** 同键短节流：挡住同一渲染/循环风暴刷爆 IPC，同时让跨秒重复报错进 Rust 累加真实 count。 */
+const COALESCE_WINDOW_MS = 1_000
+const MAX_KEYS = 32
+const MAX_CALLS = 30
 
 /** 只认白名单分类；日志正文与 extra 的其余字段绝不进入遥测。 */
 const SCOPE_MAP: Record<string, { scope: TelemetryErrorScope; code: TelemetryErrorCode; stage?: TelemetryErrorInput['stage'] }> = {
@@ -19,6 +21,18 @@ const SCOPE_MAP: Record<string, { scope: TelemetryErrorScope; code: TelemetryErr
   logger: { scope: 'logger', code: 'UNCLASSIFIED' },
   invoke: { scope: 'ipc', code: 'IPC', stage: 'ipc' },
   ipc: { scope: 'ipc', code: 'IPC', stage: 'ipc' },
+  bridge: { scope: 'ipc', code: 'IPC', stage: 'ipc' },
+  session: { scope: 'ipc', code: 'IPC', stage: 'ipc' },
+  terminal: { scope: 'ipc', code: 'IPC', stage: 'runtime' },
+  remote: { scope: 'app', code: 'NETWORK', stage: 'runtime' },
+  sync: { scope: 'app', code: 'NETWORK', stage: 'runtime' },
+  'model-sync': { scope: 'app', code: 'NETWORK', stage: 'runtime' },
+  composer: { scope: 'ui', code: 'UNCLASSIFIED', stage: 'runtime' },
+  palette: { scope: 'ui', code: 'UNCLASSIFIED', stage: 'runtime' },
+  settings: { scope: 'ui', code: 'UNCLASSIFIED', stage: 'runtime' },
+  feedback: { scope: 'app', code: 'UNCLASSIFIED', stage: 'runtime' },
+  queue: { scope: 'app', code: 'UNCLASSIFIED', stage: 'runtime' },
+  schedule: { scope: 'app', code: 'UNCLASSIFIED', stage: 'runtime' },
   app_update: { scope: 'appupdate', code: 'UPDATE', stage: 'update' },
   update: { scope: 'appupdate', code: 'UPDATE', stage: 'update' },
   telemetry: { scope: 'telemetry', code: 'TELEMETRY_STATE', stage: 'flush' },
@@ -55,10 +69,10 @@ export function createTelemetryErrorLimiter(
     const input = classifyTelemetryError(scope)
     const httpStatus = telemetryErrorHttpStatus(extra)
     if (httpStatus !== undefined) input.httpStatus = httpStatus
-    const key = `${input.code}:${input.scope}:${input.stage}`
+    const key = `${input.code}:${input.scope}:${input.stage}:${input.httpStatus ?? ''}`
     const at = now()
     const previous = lastSent.get(key)
-    if (previous !== undefined && at >= previous && at - previous < WINDOW_MS) return
+    if (previous !== undefined && at >= previous && at - previous < COALESCE_WINDOW_MS) return
     while (calls.length > 0 && at - calls[0] >= WINDOW_MS) calls.shift()
     if (calls.length >= MAX_CALLS) return
     if (lastSent.size >= MAX_KEYS) lastSent.delete(lastSent.keys().next().value!)

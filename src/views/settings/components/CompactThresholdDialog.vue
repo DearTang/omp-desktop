@@ -30,6 +30,7 @@ import {
   type CompactTier,
 } from '@/config/compactTiers'
 import {
+  ENGINE_IDLE_DEFAULTS,
   readCompactIdleState,
   readCompactThresholds,
   saveCompactIdleState,
@@ -223,17 +224,9 @@ watch(
 
 /* ---------- 引擎空闲压缩 ---------- */
 
-const idleState = ref<CompactIdleState>({
-  enabled: false,
-  thresholdTokens: 200_000,
-  timeoutSeconds: 300,
-})
+const idleState = ref<CompactIdleState>({ ...ENGINE_IDLE_DEFAULTS })
 /** 空闲压缩上次读入的快照（保存失败回滚用） */
-const savedIdle = ref<CompactIdleState>({
-  enabled: false,
-  thresholdTokens: 200_000,
-  timeoutSeconds: 300,
-})
+const savedIdle = ref<CompactIdleState>({ ...ENGINE_IDLE_DEFAULTS })
 
 /**
  * 有没有未保存编辑（含分档规则与空闲压缩）。

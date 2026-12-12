@@ -1,7 +1,8 @@
-# Agent 自进化链路 · 开发指引
+# Agent 自学习规则链路 · 开发指引（原「自进化建议」）
 
-本文是「让 agent 从自己的踩坑记录里长规则」的唯一实施依据。后续改动以本文为准，
-代码与本文冲突时先改本文再改代码。
+本文是「自学习规则（让 agent 从历史踩坑记录里分流诊断并沉淀规则）」的唯一实施依据。
+界面更名为「自学习规则」（英文 `Auto-learned rules`），内部命令名与 `AGENTS.evolved.md`
+保持兼容不变。后续改动以本文为准，代码与本文冲突时先改本文再改代码。
 
 ## 1. 目标与边界
 
@@ -13,7 +14,7 @@
 | 层 | 负责 | 实现 |
 |---|---|---|
 | 0 · omp 原生记忆 | 模糊项目知识自动沉淀 | `memory.backend = local` + `autolearn.enabled`（用户自行在设置里开） |
-| 1 · TTSR 规则 | 固定命令模式的运行时拦截 | `~/.omp/agent/rules/*.md`（手工或演化产出，用户确认后放入） |
+| 1 · TTSR 流规则 | 固定命令模式的运行时拦截（平时 0 token） | `~/.omp/agent/rules/learned-*.md` / `<repo>/.omp/rules/learned-*.md`（面板「升级为流规则」经历史回测确认后写入） |
 | 2 · 会话扫描 | 采集「重复失败的命令」 | `src-tauri/src/evolution.rs` |
 | 3 · 蒸馏 + 审阅 | 生成候选规则、人工确认 | `src/services/omp/evolution.ts` + `EvolutionPanel.vue` |
 | 4 · 写入 + 成效 | 落 AGENTS.evolved.md，按版本统计应用前后失败 | `evolution_apply` + `context_files::save_context_file` + `evolution_list_suggestions` |
@@ -80,13 +81,17 @@
 
 | 类别 | 匹配 |
 |---|---|
-| 网络 | `ETIMEDOUT` `ECONNREFUSED` `EAI_AGAIN` `socket hang up` `fetch failed` |
+| 网络/远端连接 | `ETIMEDOUT` `ECONNREFUSED` `EAI_AGAIN` `socket hang up` `fetch failed` `connection_lost` `连接中断或进程被信号终止` |
 | 限流/鉴权 | `429` `rate limit` `quota` `401` `403` `invalid api key` |
 | 中断 | `aborted` `interrupted` `canceled` `用户中止` |
-| 超时 | `timed out` `timeout` |
-| 编译/类型 | `error TS` `SyntaxError` `error[E` |
+| 超时 | `timed out` `TimeoutError` `request timeout` `connection timeout` `read timeout` `gateway timeout` `timeout after` 以及同时包含 `timeout` 与 `exceeded`（避免误杀 `--timeout` 参数错与长驻服务提示） |
+| 编译/类型/测试断言 | `error TS` `SyntaxError` `error[E` `AssertionError` `assertion failed` `panicked at` `expected [` |
+| 正常研发测试/构建命令 | `vitest` / `jest` / `pytest` / `cargo test` / `cargo check` / `cargo clippy` / `tsc`（按词边界匹配）/ `vue-tsc` / `pnpm build` 等命令的常规失败（若错误本身是命令不存在、模块缺失、端口占用、无输出过滤等环境/用法问题则保留） |
+| 端口/进程状态探活与内部命令 | `netstat`/`ss`/`lsof`/`tasklist`/`ps`/`pgrep` 管道过滤或 `Get-NetTCPConnection`/`Get-Process` 返回 `(no output)`、`report_issue` 内部上报命令、以及仅输出三位 HTTP 状态码或 `端口:状态码` 的 `curl` 探活失败 |
 
-只保留 `bash` / `shell` / `powershell` / `cmd` 类工具的错误。
+噪声检测对脱敏后错误正文的前 12 行（上限 1,200 字符）执行匹配，防止 Node 24 等运行时在真实 `Timeout` / `fetch failed` / `ECONNREFUSED` 前固定打印多行堆栈定位头绕过过滤。
+
+保留 `bash` / `shell` / `powershell` / `cmd` 类工具的错误，以及 `mcp__*` 工具中明确的环境缺失或参数校验错误（如缺可执行文件、`ValidationError`、`missing required argument`）；其中 MCP 环境缺失错误（含经由 `bash` CLI 调用 `mcp__*`）统一按工具名算指纹，不因入参键差异分裂。
 
 ### 3.2 命令指纹
 
@@ -96,7 +101,8 @@
 3. 含 / 或 \ 的 token → PATH；纯数字 → NUM
    （占位符刻意用普通词而非 <path>：`<`/`>` 会被操作符扫描当成重定向，把指纹算错）
 4. 取操作符骨架（| && || > >> ;）与「操作符之后实际用到的工具名」
-5. 指纹 = 「骨架|工具」+ FNV-1a 32bit base36
+5. 按错误首行（跳过前导空行）归类错误特征（not_found / module_missing / missing_exec / port_busy / service_mode / invalid_arg / no_output / blocked / other）
+6. 指纹 = 「骨架|工具#错误特征」+ FNV-1a 32bit base36
 ```
 
 无操作符时退回按整条归一（否则所有 `node script.mjs` 会被并成一条）。
@@ -126,7 +132,7 @@ JWT 与家目录用户名当前**未遮**（`redact.rs` 有更完整的形态识
 这里只做命令/错误串的最小集）。若后续发现会话里出现这类敏感内容，
 应改为复用 `crate::redact::scrub` 而不是各自扩规则。
 
-错误文本只取**第一行**，截断 300 字符。
+错误摘要取**首条有信息量的非空行**（跳过前导空行、Node 脚本文件行号头与其后的源码摘录及 `^` 指示行、PowerShell `所在位置`/`At line:` 与 `+ ` 回显行、`node:internal/...`、`triggerUncaughtException`、`throw err;`、`Traceback`、`at ...` 等外壳行，全为外壳行时回落首条非空行），截断 300 字符。
 
 ## 4. 聚合与晋级
 
@@ -141,10 +147,7 @@ days        >= 2
 三者同时满足才成为候选。单次事故是偶发，跨天说明是习惯。
 
 版本过滤：扫描时通过 `omp_env::version_probe_sync` 获取当前 omp 版本。
-当前版本已知时，**只聚合与当前版本一致的原始记录**；版本未知的旧记录保留但标记，
-不能宣称已过滤。当前版本也未知时保留全部记录并标记，自动蒸馏/写入直接跳过，
-避免无人审阅时混入异版本习惯。面板展示当前版本、`versionFilterComplete` 与候选的
-`unknownVersionIncluded`，未知版本明确提示“样本含未知版本”。
+当前版本已知时，**按主版本（如 `19.x`）匹配聚合**（避免补丁号每 1–2 天升级一次导致 3 天阈值永远无法凑齐）；跨主版本记录排除，版本未知的旧记录保留但标记，不能宣称已过滤。当前版本也未知时保留全部记录并标记，自动蒸馏/写入直接跳过，避免无人审阅时混入异版本习惯。增量缓存带解析器版本号 `parserVersion`，版本升级时自动重扫旧文件刷新字段，避免残留空版本记录永久熔断。面板展示当前版本、`versionFilterComplete` 与候选的 `unknownVersionIncluded`，未知版本明确提示“样本含未知版本”。
 
 `FailureRecord` 持久化 `ompVersion` 与扫描时的 `appBuild`，旧记录由 serde 默认值兼容；
 应用建议时记录 `appliedAppBuild` / `appliedOmpVersion`。已 `applied` / `disabled` 的指纹
@@ -170,8 +173,8 @@ await session.prompt(instruction)
 
 ### 5.1 输入
 
-只给候选证据（指纹、样例命令、错误首行、命中数、会话数、天数）。
-**不给现有规则全文**——输出后再做去重比对，token 从数千降到数百。
+给候选证据（指纹、样例命令、错误摘要、命中数、会话数、天数、涉及仓库数 `repoCount`），并附带当前已生效的精简规则行列表（按 `user evolved → project evolved → user agents → project agents` 优先级提取，确保自进化规则永不被长项目文档挤出截断上限）。
+模型若判断某候选已被已有规则语义覆盖，直接跳过不输出，避免同一类问题换个命令骨架反复长出同义规则；仍保持只新增一行、不自动改写或删除既有规则的安全边界。
 
 ### 5.2 输出契约
 
@@ -212,9 +215,12 @@ await session.prompt(instruction)
 `kind` 由后端定死、不信模型输出；手写 `AGENTS.md` / `RULES.md` 一律不碰。
 `validate_suggestion` 的 kind 白名单只放行 `evolved`，其余整条丢弃。
 
-`AGENTS.evolved.md` 靠自己被 `AGENTS.md` 里一行 `@AGENTS.evolved.md` 导入生效
+`AGENTS.evolved.md` 靠 `AGENTS.md` 里的一行 `@path` 导入生效
 （`ensure_import` 每次写入前确认，缺则追加）。omp 的 `@path` 导入按包含它的文件
-解析相对路径，嵌套最多 5 层；实测 18.12.3 两个文件的内容同时进入上下文。
+解析相对路径：两者同目录（用户级 `~/.omp/agent/` 或项目级 `.omp/`）用 `@AGENTS.evolved.md`；
+若项目级手写 `AGENTS.md` 位于仓库根目录而专属文件在 `.omp/AGENTS.evolved.md`，
+则必须用 `@.omp/AGENTS.evolved.md`（写错成 `@AGENTS.evolved.md` 时会自动迁移修正）。
+嵌套最多 5 层；实测两个文件的内容同时进入上下文。
 
 **导入行的存亡由后端兜底，不靠用户自觉。** 除 `ensure_import` 外，
 `save_context_file_impl` 对 `kind == "agents"` 的每一次落盘都会用
@@ -308,16 +314,23 @@ await session.prompt(instruction)
 
 - 判断依据是 `state.lastAutoRunDate != 今天`，**不是 cron**——需求是「每天首次开机」，
   应用整天开着不会在午夜突然改用户提示词；
+- 自动运行到期判定要求总开关与自动开关同时开启（`enabled && autoEnabled`）；总开关关闭时禁用自动写入区操作并停止后台触发；
+- 自动扫描只增量更新近 7 天会话并在聚合时取近 7 天窗口，**不裁剪 90 天历史库**（仅淘汰超 90 天、已删除或超出 400 文件封顶的最老记录），避免把成效基线洗空且防止历史库无限膨胀；
+- 主动拆分 `issueCategory`：**应用/环境与工具诊断（`app_env`）**（`missing_exec`、MCP 工具重复报错、`port_busy`）与 **会话行为习惯（`session_habit`）**；每日无人审核自动写入仅沉淀已归类（排除 `#other`）的 `session_habit`，`app_env` 留在面板诊断区提示前往 MCP 配置、排查环境或手动兜底；
+- 会话解析同步捕捉同会话失败后 1~2 次同类调用内改写成功的 `recoveryCmd`（供蒸馏优先提炼实证替代写法），并按「自然日|omp 主版本」累计工具调用总数，供成效统计计算**每千次调用发生率**及健康度（`effective` / `stale_zero` / `ineffective` / `insufficient`）；
+- 自动写入与手动保存 `project` 规则时，均按该指纹全部匹配记录的去重 `cwds` 判定共识目录并留存 `targetCwd`，同时拒绝写入已不存在或临时/worktree（如 `.omp/wt/`、`tmp`）目录；跨多个仓库或仅来自临时/已删目录时自动收敛为 `user`；停用、重新启用、删除与拉黑均优先回溯 `targetCwd`（或老条目的 `targetPath`）定位原仓库，避免跨工作区操作留下孤儿规则；
+- 增量缓存 `FileStamp` 记录 `recordCount`：0 条有效记录的干净会话直接命中缓存不再重复读盘，有记录文件在 `raw.jsonl` 条数不符时自动重扫；
+- 当日无达标候选、版本过滤不完整跳过、或蒸馏正常结束无产出时，均更新 `lastAutoRunDate = 今天` 与摘要（先判无候选、再判版本过滤完整性，前后端同序），防止同日反复空扫；仅蒸馏异常抛错时不落日期以便下次启动重试；
 - 跨天不补跑；失败只写 `state.lastAutoError`，不弹错误框打断用户；
 - 阈值提高到 5 次 / 3 会话 / 3 天（无人审核兜底），单轮最多 3 条；
-- `versionFilterComplete=false`（当前 omp 版本未知或候选含未知版本样本）时跳过蒸馏与写入；
+- `versionFilterComplete=false`（当前 omp 版本未知或晋级候选含未知版本样本，不再被未达阈值的孤立旧记录连坐）时跳过蒸馏与写入；
 - 预算超限不写盘，条目转 `proposed` 等人工处理，不静默丢弃。
 
 ## 9. 前端
 
 ### 7.3 成效口径（impact）
 
-`evolution_list_suggestions` 为 applied 条目读取同指纹、同应用 omp 版本的原始记录，
+`evolution_list_suggestions` 为 applied 条目读取同指纹、同应用主版本的原始记录，
 按 `appliedAt` 前 7 天为基线、后最多 7 天为观察期计算：
 
 - `beforeCount` / `afterCount`：两个半开窗口 `[appliedAt-7d, appliedAt)`、

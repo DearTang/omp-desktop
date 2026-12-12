@@ -16,6 +16,7 @@ mod cc_safety_net;
 mod clipboard_files;
 mod context_files;
 mod crash_marker;
+mod cross_session;
 mod desktop_activity;
 mod desktop_sessions;
 mod engine_caps;
@@ -229,18 +230,13 @@ pub fn run() {
             system::bootstrap(app.handle());
             // 路径护栏扩展预置：写进应用自己的 app_data，不碰用户的 ~/.omp
             path_guard::initialize(app.handle());
+            // 跨项目会话协作桥接：落盘扩展并起 127.0.0.1 随机端口本地服务
+            cross_session::initialize(app.handle().clone());
             // 内置技能：缺失才写入用户技能目录，已存在不覆盖（用户可能改过）
             builtin_skills::initialize();
-            // 动态工作流是桌面端功能的执行后端：先注册随包版本，再允许会话启动。
-            // 失败只记日志并保留旧插件，不阻断应用其他功能。
-            let workflow_plugin =
-                tauri::async_runtime::block_on(managed_workflow_plugin::ensure_for_app());
-            log::info!(
-                "受管动态工作流插件：status={} version={} reason={}",
-                workflow_plugin.status,
-                workflow_plugin.version,
-                workflow_plugin.reason
-            );
+            // 动态工作流是桌面端功能的执行后端：后台异步注册随包版本，避免阻塞窗口拉起；
+            // 会话与工作流启动前通过 wait_startup_ready 短暂等待落位。
+            managed_workflow_plugin::spawn_startup_ensure();
             // 审批档位 overlay：清掉上次进程遗留的文件（会话进程随本进程退出而终止）
             approval_overlay::initialize(app.handle());
             // 会话注入文件（--append-system-prompt 的落盘载体）：同样清遗留
@@ -268,6 +264,12 @@ pub fn run() {
             }
             if let Err(error) = workflow::initialize(app.handle()) {
                 log::error!("工作流存储初始化失败：{error}");
+                telemetry::record_internal_error(
+                    telemetry::ErrorCode::Unclassified,
+                    telemetry::ErrorScope::App,
+                    telemetry::ErrorStage::Startup,
+                    Some(false),
+                );
             }
             // 启动窗口尺寸；屏幕放不下时直接铺满（最大化）
             if let Some(window) = app.get_webview_window("main") {
@@ -342,6 +344,8 @@ pub fn run() {
                 approval_overlay::set_approval_overlay,
                 approval_overlay::set_plan_pending,
                 approval_overlay::set_session_mcp_allowed,
+                approval_overlay::set_session_agent_model_overrides,
+                cross_session::cross_session_sync_config,
                 session_plan::save_session_plan,
                 session_plan::load_session_plan,
                 session_plan::remove_session_plan,
@@ -401,6 +405,7 @@ pub fn run() {
                 capabilities::save_subagent,
                 capabilities::delete_subagent,
                 capabilities::set_subagent_enabled,
+                capabilities::set_subagent_model_override,
                 capabilities::save_mcp_server,
                 capabilities::delete_mcp_server,
                 capabilities::set_mcp_enabled,
@@ -444,6 +449,8 @@ pub fn run() {
                 evolution::evolution_save_suggestions,
                 evolution::evolution_apply,
                 evolution::evolution_reject,
+                evolution::evolution_preview_ttsr,
+                evolution::evolution_promote_ttsr,
                 git::git_status,
                 git::git_branches,
                 git::git_log,
@@ -485,7 +492,9 @@ pub fn run() {
                 plugins::plugin_marketplace_remove,
                 plugins::plugin_marketplace_update,
                 plugins::plugin_features,
+                plugins::plugin_set_features,
                 plugins::plugin_doctor,
+                plugins::plugin_doctor_fix,
                 plugins::plugin_check_updates,
                 skill_security::skill_security_state,
                 cc_safety_net::cc_safety_net_state,

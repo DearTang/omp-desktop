@@ -6,9 +6,26 @@
  */
 import { computed, ref } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, MyDialog, MyIcon, MyToggle, confirmDialog, toast } from '@/components/MyUI'
+import { MyButton, MyDialog, MyIcon, MySegmented, MyToggle, confirmDialog, toast } from '@/components/MyUI'
 import type { SubagentEntry } from '@/api/omp/types'
-import { deleteSubagent, listCapabilities, saveSubagent, setSubagentEnabled } from '@/api/omp/commands'
+import {
+  deleteSubagent,
+  listCapabilities,
+  listOmpModels,
+  saveSubagent,
+  setSubagentEnabled,
+  setSubagentModelOverride,
+} from '@/api/omp/commands'
+import {
+  OMP_MODEL_ROLES,
+  OMP_ROLE_LABEL_KEYS,
+  SUBAGENT_FOLLOW_MAIN_VALUE,
+  normalizeSubagentModelPolicy,
+  type SubagentModelPolicy,
+} from '@/config/ompSettings'
+import { filterDisabledSelectors } from '@/config/ompProviders'
+import { selectorDisplayName } from '@/utils/provider-name'
+import { allSessions } from '@/services/omp/session-registry'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { useWorkspaceScopedRefresh } from '@/composables/useWorkspaceScopedRefresh'
 import ExpertLibraryDialog from './ExpertLibraryDialog.vue'
@@ -38,6 +55,125 @@ const libraryOpen = ref(false)
 const dialogVisible = ref(false)
 const editing = ref<SubagentEntry | null>(null)
 const draft = ref<SubagentDraftForm>({ name: '', description: '', tools: '', model: '', mcp: '', skills: '', systemPrompt: '' })
+const modelSelectors = ref<string[]>([])
+
+const policyOptions = computed(() => [
+  { value: 'custom', label: t('omp.subagentModelPolicyCustom') },
+  { value: 'follow-main', label: t('omp.subagentModelPolicyFollowMain') },
+  { value: 'fixed', label: t('omp.subagentModelPolicyFixed') },
+])
+
+const modelPolicy = computed<SubagentModelPolicy>({
+  get: () => normalizeSubagentModelPolicy(settings.subagentModelPolicy),
+  set: (value) => {
+    settings.subagentModelPolicy = value
+    syncRunningSessions()
+  },
+})
+
+const fixedModel = computed<string>({
+  get: () => settings.subagentFixedModel,
+  set: (value) => {
+    settings.subagentFixedModel = value?.trim() ?? ''
+    syncRunningSessions()
+  },
+})
+
+const roleAliasOptions = computed(() =>
+  OMP_MODEL_ROLES.map((role) => ({
+    value: `@${role}`,
+    label: `@${role} · ${t(OMP_ROLE_LABEL_KEYS[role])}`,
+  })),
+)
+
+const modelSelectorLabels = computed<Record<string, string>>(() => {
+  const aliases = settings.providerAliasMap
+  const map: Record<string, string> = {}
+  for (const selector of modelSelectors.value) {
+    map[selector] = selectorDisplayName(selector, aliases)
+  }
+  return map
+})
+
+function formatModelLabel(selector: string): string {
+  const trimmed = selector.trim()
+  if (!trimmed) return ''
+  return modelSelectorLabels.value[trimmed] || selectorDisplayName(trimmed, settings.providerAliasMap) || trimmed
+}
+
+/** 策略变更时同步全部存活本地会话的 overlay（无需重启即可生效于后续子代理） */
+function syncRunningSessions(): void {
+  for (const session of allSessions()) {
+    void session.syncAgentModelOverrides(true)
+  }
+}
+
+async function fetchModelSelectors(): Promise<void> {
+  const current = selectorGeneration()
+  try {
+    const models = await listOmpModels(settings.activeWorkspace || undefined)
+    if (current !== selectorGeneration()) return // 工作区已切换，迟到的清单丢弃
+    const selectors = models.map((model) => model.selector).filter(Boolean)
+    modelSelectors.value = filterDisabledSelectors(selectors, settings.disabledProviders)
+  } catch {
+    if (current !== selectorGeneration()) return
+    modelSelectors.value = []
+  }
+}
+
+// 模型清单按工作区取（项目级供应商配置不同），与条目列表同一套世代刷新
+const selectorGeneration = useWorkspaceScopedRefresh(fetchModelSelectors)
+
+/** 当前子代理在「按各自配置」模式下展示的下拉值 */
+function entryModelChoice(entry: SubagentEntry): string {
+  if (settings.subagentFollowMainNames.includes(entry.name)) return SUBAGENT_FOLLOW_MAIN_VALUE
+  return entry.modelOverride ?? ''
+}
+
+/** 子代理定义自身的默认模型说明（用于下拉占位提示） */
+function entryDefaultPlaceholder(entry: SubagentEntry): string {
+  if (entry.model?.trim()) {
+    return t('omp.subagentModelUseDefault', { model: formatModelLabel(entry.model) })
+  }
+  return t('omp.subagentModelInheritDefault')
+}
+
+/** 全局策略接管时的单行展示文案 */
+const globalOverrideBanner = computed(() => {
+  if (modelPolicy.value === 'follow-main') return t('omp.subagentModelGlobalFollowMain')
+  if (modelPolicy.value === 'fixed') {
+    return fixedModel.value
+      ? t('omp.subagentModelGlobalFixed', { model: formatModelLabel(fixedModel.value) })
+      : t('omp.subagentModelGlobalFixedUnset')
+  }
+  return ''
+})
+
+async function onEntryModelChange(entry: SubagentEntry, raw: string | null | undefined): Promise<void> {
+  const value = (raw ?? '').trim()
+  try {
+    if (value === SUBAGENT_FOLLOW_MAIN_VALUE) {
+      // 先写盘再改本地标记：失败时界面不能显示成已生效
+      if (entry.modelOverride) {
+        await setSubagentModelOverride(entry.name, null)
+        entry.modelOverride = undefined
+      }
+      settings.setSubagentFollowMain(entry.name, true)
+      syncRunningSessions()
+      toast(t('omp.subagentModelUpdated'), { type: 'success' })
+      return
+    }
+    await setSubagentModelOverride(entry.name, value || null)
+    if (settings.subagentFollowMainNames.includes(entry.name)) {
+      settings.setSubagentFollowMain(entry.name, false)
+    }
+    entry.modelOverride = value || undefined
+    syncRunningSessions()
+    toast(t('omp.subagentModelUpdated'), { type: 'success' })
+  } catch (error) {
+    toast(error instanceof Error ? error.message : t('omp.capLoadFailed'), { type: 'error' })
+  }
+}
 
 const sourceOptions = computed(() => {
   const present = new Set(entries.value.map((entry) => entry.source))
@@ -202,6 +338,38 @@ async function remove(entry: SubagentEntry) {
       </div>
     </div>
 
+    <!-- 子代理模型策略：全局三档（按各自配置 / 全部同主模型 / 统一指定模型），与下方每条覆写配合 -->
+    <div class="subagent-model-policy">
+      <div class="policy-head">
+        <span class="policy-label">{{ t('omp.subagentModelPolicyLabel') }}</span>
+        <MySegmented v-model="modelPolicy" :options="policyOptions" size="small" />
+        <el-select
+          v-if="modelPolicy === 'fixed'"
+          v-model="fixedModel"
+          class="policy-model-select"
+          size="small"
+          filterable
+          allow-create
+          clearable
+          default-first-option
+          :placeholder="t('omp.subagentModelFixedPlaceholder')"
+        >
+          <el-option-group :label="t('omp.subagentModelGroupRoles')">
+            <el-option v-for="role in roleAliasOptions" :key="role.value" :label="role.label" :value="role.value" />
+          </el-option-group>
+          <el-option-group v-if="modelSelectors.length" :label="t('omp.subagentModelGroupModels')">
+            <el-option
+              v-for="selector in modelSelectors"
+              :key="selector"
+              :label="modelSelectorLabels[selector] || selector"
+              :value="selector"
+            />
+          </el-option-group>
+        </el-select>
+      </div>
+      <p class="policy-hint">{{ t('omp.subagentModelPolicyHint') }}</p>
+    </div>
+
     <!-- 专家库功能门（默认关闭）：关掉只藏入口，服务与弹窗代码保留 -->
     <div class="cap-feature-row">
       <span class="cap-feature-label">{{ t('omp.expertLibraryFeatureToggle') }}</span>
@@ -242,6 +410,37 @@ async function remove(entry: SubagentEntry) {
           </div>
           <p class="cap-desc">{{ entry.description || '—' }}</p>
           <p v-if="fileBacked(entry) && entry.tools.length" class="cap-tools mono">{{ entry.tools.join(' · ') }}</p>
+          <!-- 单子代理模型配置：支持内置、插件、项目与用户全部来源 -->
+          <div class="cap-model-row">
+            <span class="cap-model-label">{{ t('omp.subagentModel') }}</span>
+            <span v-if="modelPolicy !== 'custom'" class="cap-model-global">{{ globalOverrideBanner }}</span>
+            <el-select
+              v-else
+              :model-value="entryModelChoice(entry)"
+              class="cap-model-select"
+              size="small"
+              filterable
+              allow-create
+              clearable
+              default-first-option
+              :placeholder="entryDefaultPlaceholder(entry)"
+              @update:model-value="(val: string) => onEntryModelChange(entry, val)"
+            >
+              <el-option :label="entryDefaultPlaceholder(entry)" value="" />
+              <el-option :label="t('omp.subagentModelFollowMainOption')" :value="SUBAGENT_FOLLOW_MAIN_VALUE" />
+              <el-option-group :label="t('omp.subagentModelGroupRoles')">
+                <el-option v-for="role in roleAliasOptions" :key="role.value" :label="role.label" :value="role.value" />
+              </el-option-group>
+              <el-option-group v-if="modelSelectors.length" :label="t('omp.subagentModelGroupModels')">
+                <el-option
+                  v-for="selector in modelSelectors"
+                  :key="selector"
+                  :label="modelSelectorLabels[selector] || selector"
+                  :value="selector"
+                />
+              </el-option-group>
+            </el-select>
+          </div>
         </div>
         <div class="cap-row-actions">
           <el-switch :model-value="!entry.disabled" size="small" @change="(value: string | number | boolean) => toggle(entry, Boolean(value))" />
@@ -264,8 +463,30 @@ async function remove(entry: SubagentEntry) {
         <el-form-item :label="t('omp.subagentTools')">
           <el-input v-model="draft.tools" :placeholder="t('omp.subagentToolsPlaceholder')" />
         </el-form-item>
-        <el-form-item :label="t('omp.subagentModel')">
-          <el-input v-model="draft.model" :placeholder="t('omp.subagentModelPlaceholder')" />
+        <el-form-item :label="t('omp.subagentModel')" class="dialog-model-item">
+          <el-select
+            v-model="draft.model"
+            class="dialog-model-select"
+            popper-class="subagent-dialog-select-popper"
+            :teleported="false"
+            filterable
+            allow-create
+            clearable
+            default-first-option
+            :placeholder="t('omp.subagentModelPlaceholder')"
+          >
+            <el-option-group :label="t('omp.subagentModelGroupRoles')">
+              <el-option v-for="role in roleAliasOptions" :key="role.value" :label="role.label" :value="role.value" />
+            </el-option-group>
+            <el-option-group v-if="modelSelectors.length" :label="t('omp.subagentModelGroupModels')">
+              <el-option
+                v-for="selector in modelSelectors"
+                :key="selector"
+                :label="modelSelectorLabels[selector] || selector"
+                :value="selector"
+              />
+            </el-option-group>
+          </el-select>
         </el-form-item>
         <el-form-item :label="t('omp.subagentMcp')">
           <el-input v-model="draft.mcp" :placeholder="t('omp.subagentMcpPlaceholder')" />
@@ -301,6 +522,84 @@ async function remove(entry: SubagentEntry) {
   justify-content: space-between;
   gap: $space-3;
   flex-wrap: wrap;
+}
+
+.subagent-model-policy {
+  display: flex;
+  flex-direction: column;
+  gap: $space-1;
+  padding: $space-3;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-md;
+  background: var(--bg-surface);
+}
+
+.policy-head {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  flex-wrap: wrap;
+}
+
+.policy-label {
+  font-size: $fs-sm;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.policy-model-select {
+  min-width: 240px;
+  max-width: 340px;
+  flex: 1;
+}
+
+.policy-hint {
+  margin: 0;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+}
+
+.cap-model-row {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  margin-top: $space-2;
+}
+
+.cap-model-label {
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+}
+
+.cap-model-global {
+  font-size: $fs-xs;
+  color: var(--accent);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cap-model-select {
+  flex: 1;
+  min-width: 0;
+}
+
+.dialog-model-item {
+  position: relative;
+  z-index: 10;
+}
+
+.dialog-model-select {
+  width: 100%;
+}
+
+/* 弹窗内下拉不 teleport 到 body 之外，抬升所在表单项层级并用实底令牌避免透出下方表单文字 */
+:global(.el-popper.subagent-dialog-select-popper),
+:global(.el-popper.is-light.subagent-dialog-select-popper) {
+  --el-bg-color-overlay: var(--bg-overlay);
+  z-index: 4000 !important;
+  background: var(--bg-overlay) !important;
 }
 
 /* 功能门行：标签 + 开关 + 说明，与列表区分开 */

@@ -83,6 +83,9 @@ export const SESSION_EVENT_ALLOWLIST: readonly string[] = [
   'ttsr_triggered',
   'config_warnings_changed',
   'advisor_yielded',
+  // 19.4.10+：主回合边界等待顾问审查赶上，期间界面需提示等待且不触发卡死恢复
+  'advisor_catchup_start',
+  'advisor_catchup_end',
 ] as const
 
 /**

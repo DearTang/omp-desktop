@@ -179,11 +179,51 @@ describe('btw 侧问帧归并', () => {
     expect(parsed?.status).toBe('unknown')
   })
 
-  it('inject 字段透传（omp 19.4.3+ 侧问可注入主会话）', () => {
-    const parsed = parseBtwRecord({ id: 'r5', status: 'complete', inject: '继续把测试跑完' })
-    expect(parsed?.inject).toBe('继续把测试跑完')
-    expect(parseBtwRecord({ id: 'r6', status: 'complete' })?.inject).toBeUndefined()
+  it('btw_record 帧顶层 inject 字段落到记录（omp 19.4.3+ 真实协议位置）', () => {
+    const state = createTranscriptState()
+    applyFrame(
+      state,
+      frame('btw_record', {
+        record: {
+          id: 'r-top',
+          question: '帮我起草指令',
+          answer: '说明文字\n\n<inject>暂停重构，先修单测</inject>',
+          status: 'complete',
+          createdAt: 1,
+          updatedAt: 2,
+        },
+        inject: '暂停重构，先修单测',
+      }),
+    )
+    expect(state.btw).toHaveLength(1)
+    expect(state.btw[0].inject).toBe('暂停重构，先修单测')
   })
+
+  it('无顶层 inject 时（如 get_btw_history 恢复），从最新已完结轮次的 <inject> 块兜底提取', () => {
+    // 首轮已完结
+    const single = parseBtwRecord({
+      id: 'r5',
+      status: 'complete',
+      answer: '解释里提了 <inject> 语法，真正草稿如下：\n<inject>继续把测试跑完</inject>',
+    })
+    expect(single?.inject).toBe('继续把测试跑完')
+
+    // 追问轮覆盖首轮：取最新轮（末条 followUp）
+    const withFollowUp = parseBtwRecord({
+      id: 'r5b',
+      status: 'complete',
+      answer: '首轮\n<inject>旧指令</inject>',
+      followUps: [{ question: '改一下', answer: '更新后\n<inject>新指令</inject>', status: 'complete' }],
+    })
+    expect(withFollowUp?.inject).toBe('新指令')
+
+    // 未闭合 / 空白 / 运行中不提取
+    expect(parseBtwRecord({ id: 'r6', status: 'complete', answer: '<inject>未闭合' })?.inject).toBeUndefined()
+    expect(parseBtwRecord({ id: 'r7', status: 'complete', answer: '<inject>   </inject>' })?.inject).toBeUndefined()
+    expect(parseBtwRecord({ id: 'r8', status: 'running', answer: '<inject>运行中</inject>' })?.inject).toBeUndefined()
+    expect(parseBtwRecord({ id: 'r9', status: 'complete' })?.inject).toBeUndefined()
+  })
+
 
   it('followUps 被解析为追问轮次', () => {
     const parsed = parseBtwRecord({
